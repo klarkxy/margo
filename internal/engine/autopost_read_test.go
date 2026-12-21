@@ -15,7 +15,7 @@ import (
 )
 
 func TestAutoPostDefersDeniedGetPR(t *testing.T) {
-	for _, phase := range []string{"preflight", "wire", "scheduler"} {
+	for _, phase := range []string{"preflight", "wire", "scheduler", "response429"} {
 		t.Run(phase, func(t *testing.T) {
 			h := newHarness(t)
 			h.cfg.GitHub.User = "me"
@@ -31,7 +31,11 @@ func TestAutoPostDefersDeniedGetPR(t *testing.T) {
 					w.Header().Set("Retry-After", "180")
 					http.Error(w, "rate limited", 429)
 				case "GET /repos/o/r/pulls/1":
-					reads.Add(1)
+					if reads.Add(1) == 1 && phase == "response429" {
+						w.Header().Set("Retry-After", "180")
+						http.Error(w, "limited", 429)
+						return
+					}
 					fmt.Fprint(w, `{"number":1,"state":"open","head":{"sha":"aaa111"},"base":{"repo":{"full_name":"o/r"}},"user":{"login":"author"},"author_association":"MEMBER","requested_reviewers":[]}`)
 				case "POST /repos/o/r/pulls/1/reviews":
 					writes.Add(1)
@@ -43,7 +47,7 @@ func TestAutoPostDefersDeniedGetPR(t *testing.T) {
 			}))
 			defer server.Close()
 			client := &gh.Client{BaseURL: server.URL, HTTP: server.Client(), User: "me"}
-			if phase == "scheduler" {
+			if phase == "scheduler" || phase == "response429" {
 				client.Scheduler = gh.NewReadSchedulerWithClock(h.clock.Now, func(delay time.Duration) <-chan time.Time {
 					h.clock.Advance(delay)
 					ready := make(chan time.Time, 1)
@@ -56,12 +60,16 @@ func TestAutoPostDefersDeniedGetPR(t *testing.T) {
 			h.engine.reads = policy.NewGitHubReadGate(h.clock.Now, func(time.Duration) time.Duration { return 0 })
 			block := func() {
 				ctx := gh.WithReadLimits(h.engine.readContext(h.ctx), time.Minute, h.clock.Now)
-				if _, err := client.GetPR(ctx, "o", "r", 2); err == nil {
+				seed := client
+				if phase == "wire" {
+					seed = &gh.Client{BaseURL: server.URL, HTTP: server.Client(), User: "me"}
+				}
+				if _, err := seed.GetPR(ctx, "o", "r", 2); err == nil {
 					t.Error("expected rate limit")
 				}
 			}
 			h.engine.publisher = RunnerPublisher{GitHub: client, Book: h.book, LoadForPost: func() (store.Config, error) {
-				if starts.Add(1) == 1 && phase != "preflight" {
+				if starts.Add(1) == 1 && phase != "preflight" && phase != "response429" {
 					block()
 				}
 				return h.cfg, nil
@@ -89,13 +97,17 @@ func TestAutoPostDefersDeniedGetPR(t *testing.T) {
 			}
 			wait(PublicationDeferred)
 			decideAll(h)
-			if reads.Load() != 0 || writes.Load() != 0 || phase == "preflight" && starts.Load() != 0 {
+			var initial int32
+			if phase == "response429" {
+				initial = 1
+			}
+			if reads.Load() != initial || writes.Load() != 0 || phase == "preflight" && starts.Load() != 0 {
 				t.Fatalf("during cooldown: starts=%d reads=%d writes=%d", starts.Load(), reads.Load(), writes.Load())
 			}
 			h.advance(3 * time.Minute)
 			wait("posted")
 			decideAll(h)
-			if reads.Load() != 1 || writes.Load() != 1 {
+			if reads.Load() != initial+1 || writes.Load() != 1 {
 				t.Fatalf("after recovery: reads=%d writes=%d", reads.Load(), writes.Load())
 			}
 		})

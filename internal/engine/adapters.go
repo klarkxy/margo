@@ -212,8 +212,11 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
-	// Only a denied initial GetPR is safe to retry. Reconciliation and
+	// Only the initial GetPR can be deferred here. Reconciliation and
 	// uncertain writes retain their normal failure handling.
+	if failure, ok := gh.ReadFailureOf(err); !posted.ReviewAttempted && ok && failure.Operation == "get_pr" && failure.Kind == gh.ReadRateLimit {
+		return state.Publication{Status: PublicationDeferred, Reason: "github_read_rate_limit"}
+	}
 	var held *heldRead
 	var limited *gh.APIError
 	if !posted.ReviewAttempted && errors.Is(err, gh.ErrReadHeld) && ((errors.As(err, &held) && held.key.Operation == "get_pr") || (errors.As(err, &limited) && limited.Path == "get_pr")) {

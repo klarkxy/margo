@@ -50,6 +50,47 @@ func TestCanceledRecheckCannotReopen(t *testing.T) {
 	assertNoClaim(t, h)
 }
 
+func TestRestartHeldRetryKeepsOrdinal(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		t.Run(fmt.Sprintf("manual=%t", manual), func(t *testing.T) {
+			h := newHarness(t)
+			h.cfg.Watch.Debounce = "1ms"
+			now := h.clock.Now()
+			key := state.NewPRKey("o", "r", 1)
+			ev := state.AttemptEvent{Ev: state.EvStarted, ID: "0000000000001aaaa", At: now, PR: key.String(), Head: "abc", Trigger: "watch", Retry: 2}
+			if manual {
+				ev.Trigger = "manual"
+				ev.RequestID = "existing"
+				if err := h.book.SetRequest(key, state.Request{ID: ev.RequestID, RequestedAt: now}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := h.store.AppendAttempt(ev); err != nil {
+				t.Fatal(err)
+			}
+			h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "abc"))}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			h.advance(time.Millisecond)
+			first := h.awaitStarted()
+			if first.Retry != 2 {
+				t.Fatal(first)
+			}
+			h.finishAndWait(first.ID, ExecResult{Err: gh.ErrReadHeld})
+			h.advance(time.Second)
+			resumed := h.awaitStarted()
+			if resumed.Retry != 2 || resumed.RequestID != ev.RequestID || resumed.Head != "abc" {
+				t.Fatalf("resumed %+v", resumed)
+			}
+			h.finishAndWait(resumed.ID, ExecResult{Err: &llm.HTTPError{StatusCode: 503}})
+			if v := h.engine.Snapshot().PRs[0]; !v.At.Equal(h.clock.Now().Add(policy.Backoff(3))) {
+				t.Fatalf("next deadline %+v", v)
+			}
+		})
+	}
+}
+
 func TestHeldExecutorPreservesRetry(t *testing.T) {
 	for _, manual := range []bool{false, true} {
 		t.Run(fmt.Sprintf("manual=%t", manual), func(t *testing.T) {

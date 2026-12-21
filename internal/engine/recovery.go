@@ -39,7 +39,7 @@ func (pr *prState) isRecoveredAttempt(d policy.Decision) bool {
 }
 
 func (pr *prState) recoveredDecision(d policy.Decision, now time.Time) policy.Decision {
-	if pr.recovery == nil || d.Action != policy.ActionRun || !pr.isRecoveredAttempt(d) {
+	if d.Action != policy.ActionRun {
 		return d
 	}
 	// Resume an interrupted retry at its original ordinal. Only a completed
@@ -53,6 +53,9 @@ func (pr *prState) recoveredDecision(d policy.Decision, now time.Time) policy.De
 			d.Retry = max(d.Retry, a.Retry)
 		}
 		break
+	}
+	if pr.recovery == nil || !pr.isRecoveredAttempt(d) {
+		return d
 	}
 	if next := *pr.recovery.next; next.After(now) {
 		d.Action, d.Reason, d.At = policy.ActionWait, policy.ReasonRetryBackoff, next
