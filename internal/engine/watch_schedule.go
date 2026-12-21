@@ -304,7 +304,7 @@ func (e *Engine) startPoll(ctx context.Context) {
 						(result.Me != "" && e.me != "" && !strings.EqualFold(result.Me, e.me)) {
 						return nil, nil
 					}
-					return e.planProbes(missing, versions, result.Repos), nil
+					return e.planProbes(missing, versions, result), nil
 				})
 				if prober, ok := poller.(PRProber); ok && callErr == nil && len(approved) != 0 {
 					probed = prober.ProbePRs(pollCtx, approved)

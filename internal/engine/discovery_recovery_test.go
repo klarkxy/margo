@@ -56,6 +56,24 @@ func TestSharedProbePrefersEligiblePullInOtherRepo(t *testing.T) {
 	testCanceledDiscovery(t, true, pullResult("o/other", "o", "other", openPull(9, "me", "new")).Repos...)
 }
 
+func TestIncompleteScanYieldsClosureProbe(t *testing.T) {
+	for _, source := range []string{"mixed", "duplicate-page"} {
+		t.Run(source, func(t *testing.T) {
+			var pulls []gh.Pull
+			for i := 9; i < 29; i++ {
+				pulls = append(pulls, openPull(i, "me", "new"))
+			}
+			list := pullResult("o/other", "o", "other", pulls...).Repos[0]
+			invalid := gh.Pull{Number: 9, State: "open"}
+			if source == "mixed" {
+				list.Pulls = append(list.Pulls, invalid)
+			} else {
+				list.UpdatedCache.Pages = []gh.PullsPage{{Pulls: pulls}, {Pulls: []gh.Pull{invalid}}}
+			}
+			testCanceledDiscovery(t, true, list)
+		})
+	}
+}
 func testCanceledDiscovery(t *testing.T, empty bool, other ...watch.RepoPulls) {
 	h := newHarness(t)
 	h.cfg.Watch.Debounce = "1ms"
@@ -92,6 +110,11 @@ func testCanceledDiscovery(t *testing.T, empty bool, other ...watch.RepoPulls) {
 	c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
 	e := h.engine
 	done := make(chan error, 5)
+	for _, list := range other {
+		if !list.ValidRows() {
+			h.watcher.scopes[list.Repo] = policy.RepoScope{Watched: true, WriteReview: true, AutoHoldReason: string(policy.ReasonScanUnverified)}
+		}
+	}
 	e.watcher = recoveryWatcher{localReads{h.watcher, c}, done, other}
 	e.reads = policy.NewGitHubReadGate(h.clock.Now, func(time.Duration) time.Duration { return 0 })
 	ctx := gh.WithReadLimits(e.readContext(h.ctx), time.Minute, h.clock.Now)
@@ -149,7 +172,17 @@ func testCanceledDiscovery(t *testing.T, empty bool, other ...watch.RepoPulls) {
 		if len(other) > 0 {
 			h.advance(time.Millisecond)
 			v, ok := findPRView(e.Snapshot(), state.NewPRKey("o", "other", 9))
-			if !other[0].Pulls[0].Draft {
+			if !other[0].ValidRows() {
+				for _, pull := range other[0].Pulls {
+					if !pull.ValidOpen() {
+						continue
+					}
+					observed, found := findPRView(e.Snapshot(), state.NewPRKey("o", "other", pull.Number))
+					if !found || observed.Head != pull.HeadSHA || observed.Reason != policy.ReasonScanUnverified {
+						t.Fatalf("partial observation: %+v", observed)
+					}
+				}
+			} else if !other[0].Pulls[0].Draft {
 				a := h.awaitStarted()
 				if a.PR != state.NewPRKey("o", "other", 9) || old.Load() != 3 || details.Load() != 2 {
 					t.Fatalf("attempt=%+v old=%d new=%d", a, old.Load(), details.Load())
@@ -157,7 +190,7 @@ func testCanceledDiscovery(t *testing.T, empty bool, other ...watch.RepoPulls) {
 				h.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "other", 9, a.Head)})
 				return
 			}
-			if !ok || v.Eligible || v.State != "open" {
+			if other[0].ValidRows() && (!ok || v.Eligible || v.State != "open") {
 				t.Fatalf("unrelated PR: %+v", v)
 			}
 		}

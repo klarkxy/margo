@@ -123,7 +123,7 @@ func pullNext(header http.Header) (string, error) {
 }
 
 func validListedPull(p Pull) bool {
-	return p.State == "open" && p.Number > 0 && strings.TrimSpace(p.HeadSHA) != "" && p.ReviewersKnown == (p.RequestedReviewers != nil)
+	return p.ValidOpen() && p.ReviewersKnown == (p.RequestedReviewers != nil)
 }
 
 func (c *Client) validPullCache(first string, cache PullsCache) bool {
@@ -156,6 +156,7 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 	ctx = context.WithValue(ctx, pullPageKey{}, pullListing{first, metrics})
 	valid := c.validPullCache(first, cache)
 	var pulls []Pull
+	var incomplete []int
 	chain := pullChain{pages: map[int]int{}}
 	updated := PullsCache{Version: PullsCacheVersion}
 	for path := first; path != ""; {
@@ -209,7 +210,7 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 					return nil, cache, fmt.Errorf("unexpected pull repository on page %d", i+1)
 				}
 				page.Pulls[j] = pullFromPayload(item)
-				if !validListedPull(page.Pulls[j]) {
+				if page.Pulls[j].Number <= 0 || page.Pulls[j].State != "open" {
 					return nil, cache, fmt.Errorf("invalid pull on page %d", i+1)
 				}
 			}
@@ -221,12 +222,25 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 		}
 		page.RepoID = chain.id
 		for _, pull := range page.Pulls {
+			// Preserve malformed duplicates in the raw pages for ValidRows.
+			// Only usable observations participate in overlap detection.
+			if !pull.ValidOpen() {
+				incomplete = append(incomplete, pull.Number)
+				continue
+			}
 			fresh, err := chain.add(pull, i+1)
 			if err != nil {
 				return nil, cache, err
 			}
 			if fresh {
 				pulls = append(pulls, pull)
+			}
+		}
+		if page.Next == "" {
+			for _, number := range incomplete {
+				if _, ok := chain.pages[number]; !ok {
+					return nil, cache, fmt.Errorf("invalid open pull %d", number)
+				}
 			}
 		}
 		updated.Pages = append(updated.Pages, page)

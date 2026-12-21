@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/perf"
@@ -655,11 +656,15 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 		defer cancel()
 		req = req.WithContext(ctx)
 	}
-	if pullPage && ctx.Err() != nil {
+	probe, _ := ctx.Value(prAttemptKey{}).(*bool)
+	if (pullPage || probe != nil) && ctx.Err() != nil {
 		if release != nil {
 			release(0, nil, nil)
 		}
 		return 0, nil, nil, ctx.Err()
+	}
+	if probe != nil {
+		*probe = true
 	}
 	var sent time.Time
 	if metrics != nil {
@@ -755,6 +760,16 @@ func (c *Client) do(ctx context.Context, method, path string, payload any, out a
 		return fmt.Errorf("decode GitHub response: %w", err)
 	}
 	return nil
+}
+
+type prAttemptKey struct{}
+
+// ProbePR reports whether GetPR reached HTTP dispatch. In-flight timeouts
+// count as attempts, but explicit cancellation does not.
+func (c *Client) ProbePR(ctx context.Context, owner, repo string, number int) (PR, error, bool) {
+	var attempted bool
+	pr, err := c.GetPR(context.WithValue(ctx, prAttemptKey{}, &attempted), owner, repo, number)
+	return pr, err, attempted && !errors.Is(err, context.Canceled)
 }
 
 func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR, error) {
@@ -1031,6 +1046,10 @@ type Pull struct {
 	ReviewersKnown     bool      `json:"reviewers_known"`
 	RequestedReviewers []string  `json:"requested_reviewers"`
 	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+func (p Pull) ValidOpen() bool {
+	return p.Number > 0 && p.State == "open" && p.HeadSHA != "" && strings.IndexFunc(p.HeadSHA, unicode.IsSpace) < 0
 }
 
 type PullsPage struct {

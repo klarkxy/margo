@@ -129,6 +129,16 @@ margo doctor --quick @daily
 margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 ```
 
+### 在托盘中单独监控一个外部仓库
+
+1. 打开 **仓库 > 自动发现**，查看来源名单。假设登录账号是 `reviewer`，来源是 `team`，保留这份名单即可，无需添加 `outside`。
+2. 打开 **仓库列表 > 添加仓库**，输入 `outside/project`，选择 **始终监控**。在仓库详情里选择 **仅存本地草稿**，再应用更改。以后切换全局自动发布或恢复审查参数，都会保留该仓库的发布选择。
+3. 试着改选 **跟随自动发现**，查看选项下方的说明。该仓库会退出监控。在应用前撤回这项修改，即可保留 **始终监控**。
+
+在 **自动审查范围** 中，PR 需同时满足账号关系和作者角色两个条件。即使选择 **不限关系**，角色为 `CONTRIBUTOR` 的外部贡献者仍在默认角色名单之外。扩大角色名单会影响所有监控仓库。在 **高级 · 例外规则** 中试算模型只会展示参数，不改变初筛资格。
+
+323 个开放 PR 中可能包含未通过初筛的 PR，不能直接当作待审数。写权限未知时，能否发布仍待确认。部分来源不可用时，预览可能只涵盖部分影响。
+
 ### 仓库级审查配置与每日 Token 预算
 
 可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`max_lines`、`inline_min_severity`、`auto_post`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
@@ -235,6 +245,8 @@ Git 仍是唯一必需的外部运行时。默认 `worktree` 跳过 LayerFS 探�
 外部项目示例为 `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature`。默认从分叉点比较，可用 `--base` 指定基线。也可将分支选项换成 `--base A --head B` 比较两个明确的引用。只审查已提交内容，外部项目没有 Git 兜底。外部检索会跳过二进制文件，上游省略的大补丁会标记为超出大小限制。托管快照跳过大于 8 MiB 的文件，检索可能遗漏这些文件。需要完整 Git 检索范围时使用 `--snapshot-backend worktree`。
 
 ## 开发与测试
+
+参见[仓库配置任务索引与测试命令](repo-settings-acceptance.md)。
 
 ```sh
 gofmt -l cmd internal prompts

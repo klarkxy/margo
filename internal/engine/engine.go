@@ -123,9 +123,12 @@ type runningAttempt struct {
 type prState struct {
 	recovery            *recoveryPlan
 	observationSeq      uint64
+	explicitProbeSeq    uint64
 	verificationPending bool
 	verificationReason  string
 	lastProbe           time.Time
+	probeRetry          probeRetry
+	probeFact           *watch.ProbedPR
 	cleanup             *closeCleanup
 	key                 state.PRKey
 	title               string

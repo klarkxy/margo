@@ -9,6 +9,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 var errReadHeld = gh.ErrReadHeld
@@ -131,6 +132,12 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 			return d
 		}
 	}
+	if pr.verificationPending && (d.Action == policy.ActionRun || d.Reason == policy.ReasonVerificationPending) {
+		if due := e.probeDue(pr); due.After(now) && due.After(status.Until) {
+			d.Action, d.Reason, d.At, d.NeedChecks = policy.ActionWait, policy.ReasonVerificationPending, due, false
+			return d
+		}
+	}
 	if status.Probe && e.readProbe != nil {
 		d.Action, d.Reason, d.At, d.NeedChecks = policy.ActionWait, "github_read_permit", time.Time{}, false
 		return d
@@ -151,10 +158,6 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 	if pr.detail != nil || e.probeActive(pr.key) || status.Probe || (pr.obs == nil || pr.verificationPending) && e.readClient() != nil {
 		d.Action, d.Reason = policy.ActionWait, policy.ReasonVerificationPending
 		if pr.detail == nil && !e.probeActive(pr.key) && e.readClient() != nil {
-			if due := pr.lastProbe.Add(e.settings.Interval); pr.verificationPending && due.After(now) && !status.Probe {
-				d.At = due
-				return d
-			}
 			if status.Probe {
 				e.readProbe = pr
 			}
@@ -205,7 +208,8 @@ func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detai
 	e.bgWG.Add(1)
 	go func() {
 		defer e.bgWG.Done()
-		live, err := client.GetPR(gh.WithReadClass(ctx, gh.ReadInteractive), key.Owner, key.Repo, key.Number)
+		started := time.Now()
+		live, err, sent := client.ProbePR(gh.WithReadClass(ctx, gh.ReadInteractive), key.Owner, key.Repo, key.Number)
 		e.send(func() {
 			for _, stop := range r.stops {
 				stop()
@@ -222,16 +226,18 @@ func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detai
 				defer e.wakeReads()
 			}
 			r.err = errReadHeld
-			if !e.shutdown && r.wanted() && !errors.Is(ctx.Err(), context.Canceled) && active == e.readClient() && version == e.pullVersion(key) && pr == e.prs[key] {
+			if sent && !e.shutdown && r.wanted() && !errors.Is(ctx.Err(), context.Canceled) && active == e.readClient() && version == e.pullVersion(key) && pr == e.prs[key] {
+				pr.lastProbe = e.clock.Now()
 				if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "open" && live.HeadSHA != "" {
 					e.observeOpenPull(key, live.Pull(), e.clock.Now())
+					pr.probeFact = &watch.ProbedPR{Detail: &live, Started: started}
+					defer func() { pr.probeFact = nil }()
 					r.err = nil
 				} else if !reopen && !errors.Is(err, errReadHeld) {
 					if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "closed" {
 						_ = e.closePull(key)
 					} else {
-						pr.lastProbe = e.clock.Now()
-						pr.awaitVerification("detail_unavailable")
+						e.probeFailed(pr, watch.ClassifyPR(key, live, err).Reason, pr.lastProbe)
 					}
 				}
 			}
