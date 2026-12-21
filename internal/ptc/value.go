@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/json/jsontext"
+	"errors"
 	"io"
 	"strconv"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 )
@@ -17,23 +19,8 @@ func (s *execution) decode(raw json.RawMessage) (goja.Value, string) {
 	if len(raw) > maxBytes {
 		return nil, "limit"
 	}
-	d := jsontext.NewDecoder(bytes.NewReader(raw))
-	for {
-		token, err := d.ReadToken()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, "value"
-		}
-		if d.StackDepth() > maxDepth {
-			return nil, "limit"
-		}
-		if token.Kind() == '0' {
-			if _, err := token.Float(); err != nil {
-				return nil, "value"
-			}
-		}
+	if kind := checkJSONTokens(raw); kind != "" {
+		return nil, kind
 	}
 	v, err := s.parse(goja.Undefined(), s.vm.ToValue(string(raw)))
 	if err != nil {
@@ -42,9 +29,41 @@ func (s *execution) decode(raw json.RawMessage) (goja.Value, string) {
 	return v, ""
 }
 
+// ValidateStore checks a host write without including its key or value in errors.
+func ValidateStore(key string, raw json.RawMessage) error {
+	if len(key) == 0 || len(key) > maxStoreKey || !utf8.ValidString(key) {
+		return errors.New("invalid store key")
+	}
+	if len(raw) > maxStoreValue || !utf8.Valid(raw) || !json.Valid(raw) || checkJSONTokens(raw) != "" {
+		return errors.New("invalid store value")
+	}
+	return nil
+}
+
+func checkJSONTokens(raw json.RawMessage) string {
+	d := jsontext.NewDecoder(bytes.NewReader(raw))
+	for {
+		token, err := d.ReadToken()
+		if err == io.EOF {
+			return ""
+		}
+		if err != nil {
+			return "value"
+		}
+		if d.StackDepth() > maxDepth {
+			return "limit"
+		}
+		if token.Kind() == '0' {
+			if _, err := token.Float(); err != nil {
+				return "value"
+			}
+		}
+	}
+}
+
 // Walk only plain data. Exporting an entire object graph first would let
 // repeated references expand beyond the budget before we could reject it.
-func (s *execution) encode(v goja.Value) (json.RawMessage, string) {
+func (s *execution) encode(v goja.Value, limit int) (json.RawMessage, string) {
 	var buf bytes.Buffer
 	active := make(map[*goja.Object]bool)
 	scalar := func(x any) string {
@@ -52,7 +71,7 @@ func (s *execution) encode(v goja.Value) (json.RawMessage, string) {
 		if err != nil {
 			return "value"
 		}
-		if len(raw) > maxBytes-buf.Len() {
+		if len(raw) > limit-buf.Len() {
 			return "limit"
 		}
 		buf.Write(raw)
@@ -60,7 +79,7 @@ func (s *execution) encode(v goja.Value) (json.RawMessage, string) {
 	}
 	var visit func(goja.Value) string
 	visit = func(v goja.Value) string {
-		if buf.Len() >= maxBytes {
+		if buf.Len() >= limit {
 			return "limit"
 		}
 		if v == nil || goja.IsUndefined(v) {
@@ -71,7 +90,7 @@ func (s *execution) encode(v goja.Value) (json.RawMessage, string) {
 		}
 		obj, ok := v.(*goja.Object)
 		if !ok {
-			if str, ok := v.(goja.String); ok && str.Length() > maxBytes-buf.Len() {
+			if str, ok := v.(goja.String); ok && str.Length() > limit-buf.Len() {
 				return "limit"
 			}
 			if str, ok := v.(goja.String); ok && !validString(str) {
@@ -104,7 +123,7 @@ func (s *execution) encode(v goja.Value) (json.RawMessage, string) {
 				return "value"
 			}
 			n := obj.Get("length").ToInteger()
-			if n > maxBytes/2 {
+			if n > int64(limit)/2 {
 				return "limit"
 			}
 			keys := obj.Keys()
@@ -138,7 +157,7 @@ func (s *execution) encode(v goja.Value) (json.RawMessage, string) {
 			n := int(keys.Get("length").ToInteger())
 			for i := 0; i < n; i++ {
 				key := keys.Get(strconv.Itoa(i)).(goja.String)
-				if key.Length() > maxBytes-buf.Len() {
+				if key.Length() > limit-buf.Len() {
 					return "limit"
 				}
 				if !validString(key) {
@@ -148,7 +167,7 @@ func (s *execution) encode(v goja.Value) (json.RawMessage, string) {
 				if i > 0 {
 					buf.WriteByte(',')
 				}
-				if len(k) > maxBytes-buf.Len() {
+				if len(k) > limit-buf.Len() {
 					return "limit"
 				}
 				if kind := scalar(k); kind != "" {
@@ -163,7 +182,7 @@ func (s *execution) encode(v goja.Value) (json.RawMessage, string) {
 		default:
 			return "value"
 		}
-		if buf.Len() > maxBytes {
+		if buf.Len() > limit {
 			return "limit"
 		}
 		return ""

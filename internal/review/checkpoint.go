@@ -1,6 +1,7 @@
 package review
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -135,6 +136,10 @@ func (s *CheckpointStore) Load(key string) (*Checkpoint, error) {
 }
 
 func (s *CheckpointStore) Save(cp *Checkpoint) error {
+	return s.save(context.Background(), cp)
+}
+
+func (s *CheckpointStore) save(ctx context.Context, cp *Checkpoint) error {
 	if s == nil || cp == nil {
 		return nil
 	}
@@ -156,6 +161,11 @@ func (s *CheckpointStore) Save(cp *Checkpoint) error {
 	}
 	tmpPath := filepath.Join(s.dir, fmt.Sprintf(".%s.%s.tmp", cp.Key, hex.EncodeToString(rnd[:])))
 	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	target := filepath.Join(s.dir, cp.Key+".json")
@@ -308,12 +318,18 @@ type checkpointCoordinator struct {
 	endpoint             string
 	mu                   sync.Mutex
 	cp                   Checkpoint
+	closed               bool
 }
 
 func newCheckpointCoordinator(store *CheckpointStore, key, endpoint string, fresh bool) *checkpointCoordinator {
 	if store == nil {
 		return nil
 	}
+	return openCheckpoint(store, key, endpoint, fresh)
+}
+
+// openCheckpoint also supports a memory-only PTC review with a nil store.
+func openCheckpoint(store *CheckpointStore, key, endpoint string, fresh bool) *checkpointCoordinator {
 	if fresh {
 		_ = store.Delete(key)
 	}
@@ -344,26 +360,34 @@ func newCheckpointCoordinator(store *CheckpointStore, key, endpoint string, fres
 }
 
 func (c *checkpointCoordinator) persistLocked() {
-	if c == nil || c.store == nil {
+	if c == nil || c.store == nil || c.closed {
 		return
 	}
+	_ = c.saveLocked(context.Background(), &c.cp)
+}
+
+func (c *checkpointCoordinator) saveLocked(ctx context.Context, cp *Checkpoint) error {
 	if c.outputs != nil {
-		c.cp.Outputs = c.outputs.Sources()
+		cp.Outputs = c.outputs.Sources()
 	}
 	if c.discussionIncomplete != nil && c.discussionIncomplete() {
-		c.cp.DiscussionIncomplete = true
+		cp.DiscussionIncomplete = true
 	}
-	c.cp.UpdatedAt = time.Now().UTC()
-	if c.store.Save(&c.cp) == nil {
-		c.retained = c.cp.Outputs
+	cp.UpdatedAt = time.Now().UTC()
+	if err := c.store.save(ctx, cp); err != nil {
+		return err
 	}
+	c.retained = cp.Outputs
+	return nil
 }
 
 func (c *checkpointCoordinator) clear() {
-	if c == nil || c.store == nil {
+	if c == nil {
 		return
 	}
 	c.mu.Lock()
+	c.closed = true
+	clear(c.cp.InProgressAgents)
 	key := c.cp.Key
 	c.mu.Unlock()
 	_ = c.store.Delete(key)
@@ -377,6 +401,7 @@ func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int,
 	var resume *agent.TurnCheckpoint
 	if existing, ok := c.cp.InProgressAgents[agentName]; ok && existing.ValidFor(strings.TrimSpace(endpoint), baseHistoryLen) {
 		copyCP := existing
+		copyCP.PTC = nil // Private values are restored only through beginPTC.
 		copyCP.Messages = agent.CloneMessagesWithCacheMarks(existing.Messages, existing.CacheMarks)
 		resume = &copyCP
 	}
@@ -385,6 +410,10 @@ func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int,
 	onCheckpoint := func(next agent.TurnCheckpoint) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		if c.closed {
+			return
+		}
+		next.PTC = nil
 		c.cp.InProgressAgents[agentName] = next
 		c.persistLocked()
 	}
