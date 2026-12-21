@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-
-	"github.com/klarkxy/margo/internal/agent"
 	"strings"
 	"testing"
+
+	"github.com/klarkxy/margo/internal/agent"
 )
 
 func TestMetadataJSON(t *testing.T) {

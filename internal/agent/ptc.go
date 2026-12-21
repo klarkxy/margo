@@ -11,6 +11,8 @@ import (
 	"github.com/klarkxy/margo/internal/structured"
 )
 
+var ErrReadBudget = errors.New("read budget too small for required metadata; increase budget before retrying")
+
 type structuredReadTool interface {
 	Tool
 	ReadJSON(context.Context, json.RawMessage, int) (json.RawMessage, error)
@@ -54,6 +56,9 @@ func (cfg RunConfig) PTCHost() ptcworker.Host {
 			data, err = t.ReadJSON(ctx, args, cfg.ToolOutputCap)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			if errors.Is(err, ErrReadBudget) {
+				return nil, ErrReadBudget
 			}
 			if err != nil || cfg.ToolOutputCap > 0 && len(data) > cfg.ToolOutputCap {
 				return nil, errors.New("read failed")

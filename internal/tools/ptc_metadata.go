@@ -7,6 +7,8 @@ import (
 	"math"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/klarkxy/margo/internal/agent"
 )
 
 type fileMetrics struct {
@@ -155,15 +157,22 @@ func (env Env) blameData(ctx context.Context, raw json.RawMessage) (metadataData
 	return metadataData{path: rel, notes: notes, history: out, lines: lines, start: start, end: end}, nil
 }
 
+type metadataPage struct {
+	Items     []metadataItem `json:"items"`
+	Truncated bool           `json:"truncated"`
+	Next      int            `json:"next_start_line,omitempty"`
+}
+
 type metadataItem struct {
-	Stats      *fileMetrics `json:"stats,omitempty"`
-	Path       string       `json:"path"`
-	Version    string       `json:"version"`
-	Kind       string       `json:"kind"`
-	Line       int          `json:"line,omitempty"`
-	Text       *string      `json:"text,omitempty"`
-	Summary    string       `json:"summary,omitempty"`
-	Characters *int         `json:"characters,omitempty"`
+	TextClipped bool         `json:"text_clipped,omitempty"`
+	Stats       *fileMetrics `json:"stats,omitempty"`
+	Path        string       `json:"path"`
+	Version     string       `json:"version"`
+	Kind        string       `json:"kind"`
+	Line        int          `json:"line,omitempty"`
+	Text        *string      `json:"text,omitempty"`
+	Summary     string       `json:"summary,omitempty"`
+	Characters  *int         `json:"characters,omitempty"`
 }
 
 func (env Env) metadataJSON(ctx context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
@@ -188,11 +197,7 @@ func (env Env) metadataJSON(ctx context.Context, name string, raw json.RawMessag
 	} else if d.blob.FromBase {
 		item.Version = "base"
 	}
-	page := struct {
-		Items     []metadataItem `json:"items"`
-		Truncated bool           `json:"truncated"`
-		Next      int            `json:"next_start_line,omitempty"`
-	}{Items: []metadataItem{}}
+	page := metadataPage{Items: []metadataItem{}}
 	budget := env.cap()
 	add := func(row metadataItem) bool {
 		encoded, _ := json.Marshal(row)
@@ -242,6 +247,9 @@ func (env Env) metadataJSON(ctx context.Context, name string, raw json.RawMessag
 				line++
 			}
 			if !add(item) {
+				if name == "blame" && len(page.Items) == 0 {
+					return clippedBlamePage(item, d.end, env.cap())
+				}
 				break
 			}
 		}
@@ -263,7 +271,43 @@ func (env Env) metadataJSON(ctx context.Context, name string, raw json.RawMessag
 			}
 			return nil, fmt.Errorf("metadata output cap too small")
 		}
+		if name == "blame" && n == 1 {
+			return clippedBlamePage(page.Items[0], d.end, env.cap())
+		}
 		page.Truncated, page.Next = true, page.Items[n-1].Line
 		page.Items = page.Items[:n-1]
 	}
+}
+
+// Fit the first row including its attribution, clipping flag and cursor. JSON
+// escaping can expand a single source byte into six bytes on the wire.
+func clippedBlamePage(row metadataItem, end, limit int) (json.RawMessage, error) {
+	source := *row.Text
+	prefix := ""
+	row.Text = &prefix
+	row.TextClipped = true
+	page := metadataPage{Items: []metadataItem{row}, Truncated: true}
+	if row.Line < end {
+		page.Next = row.Line + 1
+	}
+	best, err := json.Marshal(page)
+	if err != nil || len(best) > limit {
+		return nil, agent.ErrReadBudget
+	}
+	lo, hi := 0, min(len(source), limit-len(best))
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		prefix = source[:trimIncompleteUTF8(source, mid)]
+		data, err := json.Marshal(page)
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > limit {
+			hi = mid - 1
+		} else {
+			lo = mid
+			best = data
+		}
+	}
+	return best, nil
 }
