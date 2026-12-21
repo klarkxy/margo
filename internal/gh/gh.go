@@ -96,6 +96,7 @@ type PR struct {
 	Title              string
 	Body               string
 	Author             string
+	AuthorID           int64
 	AuthorAssociation  string
 	State              string
 	Draft              bool
@@ -768,6 +769,7 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		HTMLURL            string            `json:"html_url"`
 		AuthorAssociation  string            `json:"author_association"`
 		User               struct {
+			ID    int64  `json:"id"`
 			Login string `json:"login"`
 		} `json:"user"`
 		Head struct {
@@ -791,6 +793,7 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		Title:             payload.Title,
 		Body:              payload.Body,
 		Author:            payload.User.Login,
+		AuthorID:          payload.User.ID,
 		AuthorAssociation: payload.AuthorAssociation,
 		State:             payload.State,
 		Draft:             payload.Draft,
@@ -1413,6 +1416,7 @@ type PullComment struct {
 	ID          int64
 	ReviewID    int64
 	AuthorID    int64
+	AuthorType  string
 	InReplyToID int64
 	Author      string
 	Body        string
@@ -1432,11 +1436,12 @@ type pullCommentPayload struct {
 	User        struct {
 		ID    int64  `json:"id"`
 		Login string `json:"login"`
+		Type  string `json:"type"`
 	} `json:"user"`
 }
 
 func pullCommentFromPayload(payload pullCommentPayload) PullComment {
-	return PullComment{ID: payload.ID, ReviewID: payload.ReviewID, AuthorID: payload.User.ID, InReplyToID: payload.InReplyToID, Author: payload.User.Login, Body: payload.Body, Path: payload.Path, Line: payload.Line, CreatedAt: payload.CreatedAt}
+	return PullComment{ID: payload.ID, ReviewID: payload.ReviewID, AuthorID: payload.User.ID, AuthorType: payload.User.Type, InReplyToID: payload.InReplyToID, Author: payload.User.Login, Body: payload.Body, Path: payload.Path, Line: payload.Line, CreatedAt: payload.CreatedAt}
 }
 
 func (c *Client) listPullComments(ctx context.Context, path string) ([]PullComment, error) {

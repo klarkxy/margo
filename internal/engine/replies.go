@@ -92,7 +92,11 @@ func (e *Engine) startReplies() {
 			if ctx.Err() != nil || c.ViewerID(login) != viewer {
 				break
 			}
-			if err := followup.Poll(ctx, e.store, c, login, repo, idx, enabled); err != nil && ctx.Err() == nil {
+			err := followup.Poll(ctx, e.store, c, login, repo, idx, enabled)
+			if err == nil {
+				err = followup.QueueRechecks(ctx, e.store, e.book, c, login, repo, idx)
+			}
+			if err != nil && ctx.Err() == nil {
 				code := gh.ReadErrorCode(err)
 				e.send(func() { e.logf("reply discovery %s: %s", repo, code) })
 				if code == "rate_limited" || c.ReadBlockedUntil("core").After(e.clock.Now()) {

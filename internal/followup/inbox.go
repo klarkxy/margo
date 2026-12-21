@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"time"
 
@@ -25,6 +24,7 @@ type Inbox struct {
 	Covered   []int64             `json:"covered_roots,omitempty"`   // Legacy roots shared Since.
 	RootSince map[int64]time.Time `json:"root_since,omitempty"`
 	Pending   map[int64][]gh.ReplyComment
+	Rechecks  []Recheck `json:",omitempty"`
 }
 
 func inboxName(host string, viewer int64, repo string) string {
@@ -32,7 +32,7 @@ func inboxName(host string, viewer int64, repo string) string {
 }
 
 func LoadInbox(st *state.Store, host string, viewer int64, repo string) (Inbox, error) {
-	data, err := os.ReadFile(filepath.Join(st.Dir(), inboxName(host, viewer, repo)))
+	data, err := st.ReadFile(inboxName(host, viewer, repo))
 	if err != nil {
 		return Inbox{}, err
 	}

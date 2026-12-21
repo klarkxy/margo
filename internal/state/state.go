@@ -351,6 +351,16 @@ func validateStoreFileName(name string) error {
 	return nil
 }
 
+// ReadFile shares WriteFileAtomic's lock so a Windows reader cannot race a replacement.
+func (s *Store) ReadFile(name string) ([]byte, error) {
+	if err := validateStoreFileName(name); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return os.ReadFile(filepath.Join(s.dir, name))
+}
+
 func (s *Store) WriteFileAtomic(name string, data []byte) error {
 	if err := validateStoreFileName(name); err != nil {
 		return err
