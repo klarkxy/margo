@@ -129,6 +129,16 @@ Inspect effective settings and rule attribution for any repository, author, and 
 margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 ```
 
+### Watch one external repository in the tray
+
+1. In **Repositories > Discovery**, check the owners you follow. If you sign in as `reviewer` and follow `team`, leave `outside` off the list.
+2. Open **Repository list > Add repository**. Enter `outside/project` and choose **Always watch**. In the repository details, select **Local draft only** before you apply changes. This choice survives changes to global auto-post and resets of review parameters.
+3. To check the effect of **Follow discovery**, select it and read the explanation below the selector. This repository would leave monitoring. Undo the pending edit before applying to keep **Always watch**.
+
+Under **Auto-review scope**, a PR must match both the account relationship and the author role. Even with **Any relationship**, the default roles exclude an external author with the `CONTRIBUTOR` role. Expanding the role list affects all watched repositories. A model preview in **Advanced · Exceptions** leaves screening rules unchanged.
+
+An open count of 323 includes PRs that may fail screening. Unknown write access leaves publishing unconfirmed. If a source is unavailable, the preview may cover only part of the change.
+
 ### Repository-Level Settings and Daily Token Budgets
 
 Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, `tokens_per_day`, `max_lines`, `inline_min_severity`, and `auto_post`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
@@ -235,6 +245,8 @@ Build [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c2
 For an external store, run `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature`. The comparison starts at the fork point unless you specify `--base`. Replace the branch option with `--base A --head B` to compare explicit refs. Only committed data is reviewed. External projects have no Git fallback. LayerFS skips binary files in external searches and can omit large patches. Margo marks omitted patches as size exclusions. Managed snapshots skip blobs over 8 MiB, so snapshot searches can miss those files. Use `--snapshot-backend worktree` for full Git search coverage.
 
 ## Development
+
+See the [repository settings task index and test commands](docs/repo-settings-acceptance.md).
 
 ```sh
 gofmt -l cmd internal prompts
