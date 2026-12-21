@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,11 +19,12 @@ import (
 // Pending contains only local thread candidates. Readers must recheck ownership
 // and the current reply before acting on a version.
 type Inbox struct {
-	Enabled time.Time
-	Since   time.Time
-	ETag    string  `json:"empty_page_etag,omitempty"` // Older validators may cover skipped rows.
-	Covered []int64 `json:"covered_roots,omitempty"`
-	Pending map[int64][]gh.ReplyComment
+	Enabled   time.Time
+	Since     time.Time
+	ETag      string              `json:"empty_page_etag,omitempty"` // Older validators may cover skipped rows.
+	Covered   []int64             `json:"covered_roots,omitempty"`   // Legacy roots shared Since.
+	RootSince map[int64]time.Time `json:"root_since,omitempty"`
+	Pending   map[int64][]gh.ReplyComment
 }
 
 func inboxName(host string, viewer int64, repo string) string {
@@ -76,17 +76,32 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 	if err != nil {
 		return err
 	}
-	// Since only covers roots present at the last completed scan. A delayed
-	// publication can expose older replies. Replay the original window once for
-	// all new roots, keeping the durable cursor intact until the scan succeeds.
-	roots := slices.Sorted(maps.Keys(idx.roots))
-	since := b.Since
-	for _, root := range roots {
-		if _, ok := slices.BinarySearch(b.Covered, root); !ok {
-			since = b.Enabled.Add(-overlap)
-			b.ETag = ""
-			break
+	if b.RootSince == nil {
+		b.RootSince = make(map[int64]time.Time)
+		for _, root := range b.Covered {
+			b.RootSince[root] = b.Since
 		}
+		b.Covered = nil
+	}
+	// Inactive roots keep their last complete window. For a new root, GitHub's
+	// review submission precedes any public reply. Legacy records without it
+	// need the entire enabled window. All roots share one list request.
+	var since time.Time
+	for root, thread := range idx.roots {
+		boundary, ok := b.RootSince[root]
+		if !ok {
+			boundary = b.Enabled
+			if thread.PostedAt.After(boundary) {
+				boundary = thread.PostedAt
+			}
+			boundary = boundary.UTC().Truncate(time.Second).Add(-overlap)
+		}
+		if since.IsZero() || boundary.Before(since) {
+			since = boundary
+		}
+	}
+	if !since.Equal(b.Since) {
+		b.ETag = ""
 	}
 	// Offset pagination can silently drop a row when an earlier comment moves
 	// during the scan. Require two matching passes before advancing a paged range.
@@ -134,12 +149,17 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 			if page.Next == "" {
 				single := next == "" && pass == 0
 				if single || slices.Equal(previous, current) {
-					b.Covered = roots
 					b.ETag = ""
+					if since.After(b.Since) {
+						b.Since = since
+					}
 					if len(current) > 0 && cutoff.After(b.Since) {
 						b.Since = cutoff
 					} else if single && len(current) == 0 && since.Equal(b.Since) {
 						b.ETag = page.ETag
+					}
+					for root := range idx.roots {
+						b.RootSince[root] = b.Since
 					}
 					return save()
 				}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -176,9 +177,18 @@ func TestReplyFilterAndETag(t *testing.T) {
 }
 
 func TestReplyDelayedRegistration(t *testing.T) {
+	var calls atomic.Int32
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	c := replyClient(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Date", start.Format(http.TimeFormat))
+		w.Header().Set("Date", start.Add(time.Duration(calls.Add(1))*5*time.Minute).Format(http.TimeFormat))
+		since, err := time.Parse(time.RFC3339, r.URL.Query().Get("since"))
+		if err != nil {
+			t.Error(err)
+		}
+		if !start.After(since) {
+			fmt.Fprint(w, "[]")
+			return
+		}
 		w.Header().Set("ETag", `"same"`)
 		if r.Header.Get("If-None-Match") != "" {
 			w.WriteHeader(304)
@@ -300,5 +310,95 @@ func TestReplyRegistrationAfterRestart(t *testing.T) {
 	}
 	if requests.Load() != 5 {
 		t.Fatal(requests.Load())
+	}
+}
+
+func TestReplyBoundedCatchup(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	recent := start.Add(30 * 24 * time.Hour)
+	var calls, phase atomic.Int32
+	c := replyClient(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		round := phase.Load()
+		q := r.URL.Query()
+		since, err := time.Parse(time.RFC3339, q.Get("since"))
+		if err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("Date", recent.Add(time.Duration(round)*5*time.Minute).Format(http.TimeFormat))
+		if round == 2 && !since.Equal(recent.Add(-4*time.Minute)) {
+			t.Errorf("new root since=%v", since)
+		}
+		if round == 4 && !since.Equal(recent.Add(9*time.Minute)) {
+			t.Errorf("returning root since=%v", since)
+		}
+		page, _ := strconv.Atoi(q.Get("page"))
+		if page == 0 {
+			page = 1
+		}
+		var rows = []map[string]any{}
+		add := func(id, root int, at time.Time) {
+			if at.After(since) {
+				rows = append(rows, map[string]any{"id": id, "in_reply_to_id": root, "created_at": at, "updated_at": at, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7"})
+			}
+		}
+		for i := range 1001 {
+			add(10000+i, 99, start.Add(time.Hour))
+		}
+		if round >= 2 {
+			add(5001, 77, recent.Add(-3*time.Minute))
+		}
+		if round >= 3 {
+			add(5002, 11, recent.Add(11*time.Minute))
+		}
+		if len(rows) > page*100 {
+			q.Set("page", strconv.Itoa(page+1))
+			w.Header().Set("Link", "<"+r.URL.Path+"?"+q.Encode()+`>; rel="next"`)
+		}
+		json.NewEncoder(w).Encode(rows[(page-1)*100 : min(len(rows), page*100)])
+	})
+	dir := t.TempDir()
+	doc, _ := fixture()
+	doc.Drafts[0].Posted.PostedAt = start
+	for round, want := range []int32{22, 1, 1, 1, 1, 1} {
+		phase.Store(int32(round))
+		calls.Store(0)
+		if round == 2 {
+			other, _ := fixture()
+			d := other.Drafts[0]
+			d.ID = "recent"
+			d.Posted.ReviewID = 33
+			d.Posted.PostedAt = recent.Add(-3 * time.Minute)
+			d.Posted.RootCommentIDs = map[string]int64{"recent": 77}
+			d.Findings[0].ID = "recent"
+			row := other.Findings[0]
+			row.Finding.ID = "recent"
+			row.PostedDraftID = d.ID
+			row.CommentID = 77
+			doc.Drafts = append(doc.Drafts, d)
+			doc.Findings = append(doc.Findings, row)
+		}
+		idx := Registered(registeredBook(t, doc), 9, func(state.PRKey) bool { return true })["o/r"]
+		if round == 3 {
+			delete(idx.roots, 11)
+		}
+		db, err := state.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Poll(t.Context(), db, c, "me", "o/r", idx, start); err != nil {
+			t.Fatal(err)
+		}
+		b, err := LoadInbox(db, c.BaseURL, 9, "o/r")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("round %d GETs=%d pending=%d", round, calls.Load(), len(b.Pending))
+		if calls.Load() != want {
+			t.Errorf("round %d got %d GETs want %d", round, calls.Load(), want)
+		}
+		if round >= 2 && len(b.Pending[5001]) != 1 || round == 3 && len(b.Pending[5002]) != 0 || round >= 4 && len(b.Pending[5002]) != 1 {
+			t.Fatal("missing or duplicate reply", b.Pending)
+		}
 	}
 }

@@ -51,7 +51,7 @@ func Registered(book *state.Book, viewerID int64, active func(state.PRKey) bool)
 				if slices.Contains(p.Dropped, f.ID) || !sink.InlineFinding(d, f) {
 					continue
 				}
-				idx.roots[root] = Thread{PR: k, PublisherID: viewerID, ReviewID: p.ReviewID, RootID: root, DraftID: d.ID, Finding: f, TechnicalStatus: row.Status}
+				idx.roots[root] = Thread{PR: k, PublisherID: viewerID, ReviewID: p.ReviewID, RootID: root, DraftID: d.ID, PostedAt: p.PostedAt, Finding: f, TechnicalStatus: row.Status}
 			}
 		}
 		if len(idx.roots) > 0 {
