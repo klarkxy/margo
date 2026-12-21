@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,7 +22,8 @@ import (
 type Inbox struct {
 	Enabled time.Time
 	Since   time.Time
-	ETag    string `json:"empty_page_etag,omitempty"` // Older validators may cover skipped rows.
+	ETag    string  `json:"empty_page_etag,omitempty"` // Older validators may cover skipped rows.
+	Covered []int64 `json:"covered_roots,omitempty"`
 	Pending map[int64][]gh.ReplyComment
 }
 
@@ -74,6 +76,18 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 	if err != nil {
 		return err
 	}
+	// Since only covers roots present at the last completed scan. A delayed
+	// publication can expose older replies. Replay the original window once for
+	// all new roots, keeping the durable cursor intact until the scan succeeds.
+	roots := slices.Sorted(maps.Keys(idx.roots))
+	since := b.Since
+	for _, root := range roots {
+		if _, ok := slices.BinarySearch(b.Covered, root); !ok {
+			since = b.Enabled.Add(-overlap)
+			b.ETag = ""
+			break
+		}
+	}
 	// Offset pagination can silently drop a row when an earlier comment moves
 	// during the scan. Require two matching passes before advancing a paged range.
 	type stamp struct {
@@ -88,7 +102,7 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 			if ctx.Err() != nil || c.ViewerID(login) != viewer {
 				return context.Canceled
 			}
-			page, err := c.ReplyPage(ctx, repo, b.Since, next, tag)
+			page, err := c.ReplyPage(ctx, repo, since, next, tag)
 			if err != nil {
 				return err
 			}
@@ -120,10 +134,11 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 			if page.Next == "" {
 				single := next == "" && pass == 0
 				if single || slices.Equal(previous, current) {
+					b.Covered = roots
 					b.ETag = ""
 					if len(current) > 0 && cutoff.After(b.Since) {
 						b.Since = cutoff
-					} else if single && len(current) == 0 {
+					} else if single && len(current) == 0 && since.Equal(b.Since) {
 						b.ETag = page.ETag
 					}
 					return save()

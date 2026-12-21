@@ -205,3 +205,100 @@ func TestReplyDelayedRegistration(t *testing.T) {
 		t.Fatal(err, b)
 	}
 }
+
+func TestReplyRegistrationAfterRestart(t *testing.T) {
+	start := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	at := start.Add(30 * time.Second)
+	var requests atomic.Int32
+	c := replyClient(t, func(w http.ResponseWriter, r *http.Request) {
+		n := requests.Add(1)
+		w.Header().Set("Date", start.Add(time.Duration(2+5*(n-1))*time.Minute).Format(http.TimeFormat))
+		since, err := time.Parse(time.RFC3339, r.URL.Query().Get("since"))
+		if err != nil {
+			t.Error(err)
+		}
+		t.Logf("GET %d since=%s", n, since)
+		if n == 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if n == 5 && !since.After(at) {
+			t.Error("continued replay after successful catch-up")
+		}
+		if !at.After(since) {
+			w.Header().Set("ETag", `"empty"`)
+			fmt.Fprint(w, "[]")
+			return
+		}
+		if r.Header.Get("If-None-Match") != "" {
+			t.Error("validator from later window")
+		}
+		rows := []map[string]any{}
+		for i, root := range []int{77, 11, 99, 77} {
+			created := at
+			if i == 3 {
+				created = start.Add(-time.Hour)
+			}
+			rows = append(rows, map[string]any{"id": 5001 + i, "in_reply_to_id": root, "created_at": created, "updated_at": at, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7"})
+		}
+		json.NewEncoder(w).Encode(rows)
+	})
+	dir := t.TempDir()
+	doc, _ := fixture()
+	late, _ := fixture()
+	d := late.Drafts[0]
+	row := late.Findings[0]
+	d.ID = "late"
+	d.Posted.ReviewID = 33
+	d.Posted.PublisherID = 0
+	d.Posted.RootCommentIDs = nil
+	d.Findings[0].ID = "late"
+	row.Finding.ID = "late"
+	row.PostedDraftID = d.ID
+	row.CommentID = 0
+	doc.Drafts = append(doc.Drafts, d)
+	doc.Findings = append(doc.Findings, row)
+	for round := range 5 {
+		db, err := state.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if round == 2 {
+			doc.Drafts[1].Posted.PublisherID = 9
+			doc.Drafts[1].Posted.RootCommentIDs = map[string]int64{"late": 77}
+			doc.Findings[1].CommentID = 77
+		}
+		if round == 0 || round == 2 {
+			if err := db.SavePR(doc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		book, err := state.OpenBook(db, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx := Registered(book, 9, func(state.PRKey) bool { return true })["o/r"]
+		err = Poll(t.Context(), db, c, "me", "o/r", idx, start.Add(time.Duration(round)*5*time.Minute))
+		if round == 2 {
+			if gh.ReadErrorCode(err) != "http_503" {
+				t.Fatal("expected catch-up failure", err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		b, err := LoadInbox(db, c.BaseURL, 9, "o/r")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 0
+		if round >= 3 {
+			want = 1
+		}
+		if len(b.Pending[5001]) != want || len(b.Pending[5002]) != 1 || len(b.Pending) != 1+want || !b.Since.After(at) {
+			t.Fatalf("round %d: since=%s pending=%d versions[5001]=%d", round, b.Since, len(b.Pending), len(b.Pending[5001]))
+		}
+	}
+	if requests.Load() != 5 {
+		t.Fatal(requests.Load())
+	}
+}
