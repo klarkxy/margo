@@ -221,8 +221,8 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 	e.bgWG.Add(1)
 	go func() {
 		defer e.bgWG.Done()
-		started := time.Now()
 		live, err, sent := client.ProbePR(gh.WithReadClass(ctx, class), key.Owner, key.Repo, key.Number)
+		receivedAt := time.Now()
 		e.send(func() {
 			for _, stop := range r.stops {
 				stop()
@@ -251,7 +251,7 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 						live.Title = r.updatedTitle
 					}
 					e.observeOpenPull(key, live.Pull(), e.clock.Now())
-					pr.probeFact = &watch.ProbedPR{Detail: &live, Started: started}
+					pr.probeFact = &watch.ProbedPR{Detail: &live, Started: receivedAt}
 					defer func() { pr.probeFact = nil }()
 					r.err = nil
 				} else if !reopen && !errors.Is(err, errReadHeld) {

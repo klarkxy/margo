@@ -414,14 +414,14 @@ func (w *Watcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PR
 					return
 				}
 				key := batch[i]
-				started := time.Now()
 				pr, err, sent := ghClient.ProbePR(ctx, key.Owner, key.Repo, key.Number)
+				receivedAt := time.Now()
 				if !sent {
 					continue
 				}
 				probed := ClassifyPR(key, pr, err)
 				if probed.State == ProbeOpen {
-					probed.Detail, probed.Started = &pr, started
+					probed.Detail, probed.Started = &pr, receivedAt
 				}
 				outMu.Lock()
 				out[key] = probed
