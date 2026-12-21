@@ -799,14 +799,15 @@ func TestReplyClosedRetryRejectedAfterPush(t *testing.T) {
 }
 
 func TestReplyLateClosedExpansion(t *testing.T) {
-	for _, restart := range []bool{false, true} {
-		t.Run(map[bool]string{true: "restart", false: "live"}[restart], func(t *testing.T) {
+	for _, mode := range []string{"live", "restart", "restart_ready", "disabled", "unconsumed", "new_head"} {
+		t.Run(mode, func(t *testing.T) {
+			restart := mode == "restart"
 			h, c, actor, scan := setupRecheckInbox(t)
 			e := h.engine
 			k := state.NewPRKey("o", "r", 7)
 			scan(0)
 			before := e.book.PublishedPR(k)
-			actor(func() { e.executor = targetExecutor{h.exec}; e.cfg.Watch.AutoPost = true })
+			actor(func() { e.executor = targetExecutor{h.exec}; e.cfg.Watch.AutoPost = true; h.cfg.Watch.AutoPost = true })
 			scan(17)
 			first := h.awaitStarted()
 			h.finishAndWait(first.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckRebutted}}, Usage: &state.Usage{Output: 7}})
@@ -834,8 +835,8 @@ func TestReplyLateClosedExpansion(t *testing.T) {
 				actor(func() { e.settings.PerHour = 2 })
 			}
 			v := h.finishAndWait(push.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 11}})
-			if v.Publish == nil || v.Publish.Status != "skipped" || len(h.publisher.posts) != 0 {
-				t.Fatal("published before handoff", v.Publish)
+			if v.Publish == nil || v.Publish.Status != PublicationDeferred || len(h.publisher.posts) != 0 {
+				t.Error("missing durable publication hold", v.Publish)
 			}
 			saved, err := e.book.LoadDraft(v.DraftID)
 			if err != nil || len(saved.Rechecks) != 1 || saved.Rechecks[0].ID != "f1" {
@@ -846,6 +847,7 @@ func TestReplyLateClosedExpansion(t *testing.T) {
 				<-e.loopDone
 				e.bgWG.Wait()
 				r, _ := recoverFinishForTest(t, h)
+				r.publisher = h.publisher
 				r.watcher = e.watcher
 				r.executor = e.executor
 				r.me = "me"
@@ -877,6 +879,57 @@ func TestReplyLateClosedExpansion(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			if mode == "restart_ready" {
+				setAutoHold(h, string(policy.ReasonScanUnverified))
+			}
+			if mode == "disabled" {
+				actor(func() { e.cfg.Watch.AutoPost = false; e.decideAndDispatch(nil); e.cfg.Watch.AutoPost = true })
+			}
+			if mode == "unconsumed" {
+				h.finishAndWait(next.ID, ExecResult{Err: context.DeadlineExceeded})
+				actor(func() { e.decideAndDispatch(nil) })
+				expectNoPost(h)
+				return
+			}
+			if mode == "new_head" {
+				actor(func() {
+					pr := e.prs[k]
+					pr.obs.HeadSHA = "third"
+					pr.obs.HeadSeenAt = h.clock.Now().Add(-time.Hour)
+					e.decideAndDispatch(nil)
+				})
+				h.exec.waitCanceled(t, next.ID)
+				h.finishAndWait(next.ID, ExecResult{Err: context.Canceled})
+				third := h.awaitStarted()
+				if third.Trigger != policy.TriggerWatch || third.Head != "third" || len(third.Pending) != 1 || third.Pending[0].Key() != q.Key() {
+					t.Fatal("H3 lost evidence", third)
+				}
+				expectNoPost(h)
+				scan(20)
+				h3 := draftFor("o", "r", 7, "third")
+				h3.ID = "third-draft"
+				thirdView := h.finishAndWait(third.ID, ExecResult{Draft: h3})
+				if thirdView.Publish == nil || thirdView.Publish.Status != PublicationDeferred {
+					t.Fatal("H3 did not wait", thirdView)
+				}
+				retry := h.awaitStarted()
+				if retry.Head != "third" || retry.Trigger != triggerRecheck {
+					t.Fatal("stale H2 execution", retry)
+				}
+				h.finishAndWait(retry.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen, Note: "H3 read A2"}}})
+				select {
+				case posted := <-h.publisher.posts:
+					if posted != thirdView.DraftID {
+						t.Fatal("posted stale draft", posted)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("H3 not released")
+				}
+				e.pubWG.Wait()
+				h.barrier()
+				expectNoPost(h)
+				return
+			}
 			final := finding.Recheck{ID: "f2", Status: finding.RecheckOpen, Note: "checked A2 on H2"}
 			v = h.finishAndWait(next.ID, ExecResult{Rechecks: []finding.Recheck{final}, Usage: &state.Usage{Output: 13}})
 			if v.Outcome != state.OutcomeSucceeded {
@@ -902,6 +955,61 @@ func TestReplyLateClosedExpansion(t *testing.T) {
 			}
 			for _, a := range []Attempt{first, push, next} {
 				assertSingleFinishedEvent(t, h.store, a.ID)
+			}
+			if mode == "restart_ready" {
+				expectNoPost(h)
+				h.cancel()
+				<-e.loopDone
+				e.bgWG.Wait()
+				setAutoHold(h, "")
+				r, _ := recoverFinishForTest(t, h)
+				r.publisher = h.publisher
+				r.watcher = e.watcher
+				r.executor = e.executor
+				r.me = "me"
+				r.discovery.inventory = e.discovery.inventory
+				r.pr(k).obs = e.prs[k].obs
+				r.settings = e.settings
+				e = r
+				h.engine = r
+				ctx, cancel := context.WithCancel(t.Context())
+				go r.loop(ctx)
+				defer func() { cancel(); <-r.loopDone; r.bgWG.Wait() }()
+				if err := r.call(ctx, func() error { r.decideAndDispatch(nil); return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "disabled" {
+				expectNoPost(h)
+				return
+			}
+			select {
+			case id := <-h.publisher.posts:
+				if id != saved.ID {
+					t.Fatalf("posted %s want %s", id, saved.ID)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("H2 was never published after A2")
+			}
+			e.pubWG.Wait()
+			h.barrier()
+			if err := e.call(t.Context(), func() error {
+				e.decideAndDispatch(nil)
+				if len(e.deferred) != 0 {
+					t.Error("publication still pending")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			expectNoPost(h)
+			replayed, _ := recoverFinishForTest(t, h)
+			if len(replayed.deferred) != 0 {
+				t.Fatal("posted attempt restored as pending")
+			}
+			updated, err := e.book.LoadDraft(saved.ID)
+			if err != nil || len(updated.Rechecks) != 2 || updated.Rechecks[0].ID != "f1" || updated.Rechecks[1] != final {
+				t.Fatal("wrong draft on release", updated.Rechecks, err)
 			}
 			h.expectNoStart()
 		})

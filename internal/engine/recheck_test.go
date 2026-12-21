@@ -88,6 +88,10 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			http.NotFound(w, r)
 			return
 		case "/repos/o/r/pulls/7":
+			if n == 20 {
+				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"third"}}`)
+				return
+			}
 			if n == 10 || (n >= 13 && n != 17) {
 				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"next"}}`)
 				return

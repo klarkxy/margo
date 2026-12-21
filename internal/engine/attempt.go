@@ -167,7 +167,6 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	var outcome, errText string
 	var errClass policy.ErrorClass
 	var draftID string
-	var pendingHandoff bool
 	saveDraft := false
 
 	if result.Err == nil {
@@ -228,15 +227,25 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if outcome == state.OutcomeSucceeded && result.Draft != nil {
 		draft := *result.Draft
 		unread := e.protectUnread(pr, ra.attempt, &draft)
-		pendingHandoff = len(unread) > 0
+		// Persist the hold with the draft finish so a crash before the publication
+		// journal entry cannot strand a completed watch review.
+		if ra.attempt.Trigger == policy.TriggerWatch && e.cfg.EffectiveAutoPost(key.FullName()) && !draft.IsIncomplete() {
+			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
+		}
 		if err := e.book.SaveDraftWithRecheckHandoff(&draft, ev, consumedRechecks(ra.attempt, draft), unread); err != nil {
 			outcome = state.OutcomeFailed
 			errClass = policy.ErrClassInternal
+			ev.Publish = nil
 			errText = fmt.Sprintf("save draft: %v", err)
 			ev.Outcome, ev.ErrorClass, ev.Error = outcome, string(errClass), errText
 		} else {
 			draftID = draft.ID
 			ev.DraftID = draftID
+			if len(draft.PendingRechecks) == 0 {
+				ev.Publish = nil
+			} else {
+				pr.rechecks = e.pendingRechecks(key)
+			}
 		}
 	}
 	if err := e.store.AppendAttempt(ev); err != nil {
@@ -324,8 +333,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		incomplete := result.Draft != nil && result.Draft.IsIncomplete()
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), ra.attempt.Trigger)
 		switch {
-		case pendingHandoff:
-			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Warnings: []string{"New reply evidence awaits targeted recheck on this head."}})
+		case ev.Publish != nil:
+			e.queueDeferred(pr, id, draftID, head, ra.attempt.Trigger, *ev.Publish)
 		case !ok:
 			// A hold that can clear later keeps the draft queued for a retry.
 			if deferrableAutoPostReason(reason) && !incomplete {

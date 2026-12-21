@@ -175,6 +175,63 @@ func TestBookRecheckPushWatermark(t *testing.T) {
 	}
 }
 
+func TestBookRecheckHandoffNextPush(t *testing.T) {
+	b, k, key := recheckBook(t)
+	var unread []RecheckKey
+	for i, id := range []string{"f1", "f2"} {
+		key.FindingID, key.RootID, key.GroupID = id, int64(i+1), int64(i+10)
+		members := []RecheckTrigger{{CommentID: 3, UpdatedAt: key.UpdatedAt}, {CommentID: 4, UpdatedAt: key.UpdatedAt}}
+		first := key.WithTriggers(members[:1])
+		row, _ := b.RecheckTarget(k, first)
+		result := finding.Recheck{ID: id, Status: finding.RecheckResolved}
+		if ok, err := b.ApplyRecheck(k, first, row, result, recheckFinish(k, first)); !ok || err != nil {
+			t.Fatalf("close %s = %v, %v", id, ok, err)
+		}
+		unread = append(unread, key.WithTriggers(members))
+	}
+	push := func(head string, keys []RecheckKey) store.Draft {
+		t.Helper()
+		d := bookTestDraft()
+		d.HeadSHA = head
+		finish := recheckFinish(k, key)
+		finish.ID, finish.Head = head, head
+		if err := b.SaveDraftWithRecheckHandoff(&d, finish, nil, keys); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(d.PendingRechecks, []string{"f1", "f2"}) {
+			t.Fatalf("%s pending = %v", head, d.PendingRechecks)
+		}
+		return d
+	}
+	h2 := push("H2", unread)
+	before, _ := b.RecheckTarget(k, unread[0])
+	h3 := push("H3", nil)
+	b, err := OpenBook(b.store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := finding.Recheck{ID: "f1", Status: finding.RecheckOpen}
+	finish := recheckFinish(k, unread[0])
+	finish.Head = "H2"
+	if ok, err := b.ApplyRecheck(k, unread[0], before, result, finish); ok || err != nil {
+		t.Fatalf("stale apply = %v, %v", ok, err)
+	}
+	expanded := unread[0].WithTriggers([]RecheckTrigger{{CommentID: 3, UpdatedAt: key.UpdatedAt}, {CommentID: 4, UpdatedAt: key.UpdatedAt}, {CommentID: 5, UpdatedAt: key.UpdatedAt}})
+	row, _ := b.RecheckTarget(k, expanded)
+	finish.Head = "H3"
+	if ok, err := b.ApplyRecheck(k, expanded, row, result, finish); !ok || err != nil {
+		t.Fatalf("expanded apply = %v, %v", ok, err)
+	}
+	stale, err := b.LoadDraft(h2.ID)
+	if err != nil || stale.Status != store.DraftStale || len(stale.PendingRechecks) != 2 || len(stale.Rechecks) != 0 {
+		t.Fatalf("stale draft = %+v, %v", stale, err)
+	}
+	current, err := b.LoadDraft(h3.ID)
+	if err != nil || !reflect.DeepEqual(current.PendingRechecks, []string{"f2"}) || !reflect.DeepEqual(current.Rechecks, []finding.Recheck{result}) {
+		t.Fatalf("current draft = %+v, %v", current, err)
+	}
+}
+
 func TestBookRecheckHandoff(t *testing.T) {
 	for _, mode := range []string{"apply", "cancel", "draft decision", "other group", "open"} {
 		t.Run(mode, func(t *testing.T) {
@@ -225,6 +282,10 @@ func TestBookRecheckHandoff(t *testing.T) {
 				if err := b.CancelRecheck(k, second); err != nil {
 					t.Fatal(err)
 				}
+				saved, err := b.LoadDraft(d.ID)
+				if err != nil || !reflect.DeepEqual(saved.PendingRechecks, []string{key.FindingID}) || len(saved.Rechecks) != 0 {
+					t.Fatalf("canceled draft = %+v, %v", saved, err)
+				}
 				if _, ok := b.RecheckTarget(k, third); ok {
 					t.Fatal("canceled group still eligible")
 				}
@@ -242,6 +303,10 @@ func TestBookRecheckHandoff(t *testing.T) {
 			b, err = OpenBook(b.store, nil)
 			if err != nil {
 				t.Fatal(err)
+			}
+			saved, err := b.LoadDraft(d.ID)
+			if err != nil || len(saved.PendingRechecks) != 0 || !reflect.DeepEqual(saved.Rechecks, []finding.Recheck{result}) {
+				t.Fatalf("completed draft = %+v, %v", saved, err)
 			}
 			if got, ok := b.RecheckResult(k, second); !ok || got != result {
 				t.Fatalf("original key lookup = %+v, %v", got, ok)

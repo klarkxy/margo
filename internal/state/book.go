@@ -375,6 +375,13 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 			}
 		}
 	}
+	if finish != nil {
+		doc.consumeRechecks(consumed)
+		doc.handoffRechecks(d, unread)
+		if len(d.PendingRechecks) == 0 {
+			finish.Publish = nil
+		}
+	}
 	replaced := false
 	for i := range doc.Drafts {
 		if doc.Drafts[i].ID == d.ID {
@@ -391,8 +398,6 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 		finish.PR = key.String()
 		finish.DraftID = d.ID
 		doc.stageAttemptFinish(*finish)
-		doc.consumeRechecks(consumed)
-		doc.handoffRechecks(d, unread)
 	}
 	tx.dirty[key] = true
 	if err := tx.commit(); err != nil {

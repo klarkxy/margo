@@ -61,6 +61,9 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		view.Model = ev.Model
 		view.ModelSource = ev.ModelSource
 		view.DraftID = ev.DraftID
+		if view.Publish == nil && ev.Publish != nil && ev.Publish.Status == PublicationDeferred {
+			view.Publish = ev.Publish
+		}
 		view.LogDir = ev.LogDir
 		view.Usage = ev.Usage
 		view.Perf = ev.Perf

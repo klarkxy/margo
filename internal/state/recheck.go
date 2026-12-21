@@ -97,14 +97,19 @@ type recheckState struct {
 }
 
 type recheckHandoff struct {
-	Key  RecheckKey `json:"key"`
-	Head string     `json:"head"`
+	Key     RecheckKey `json:"key"`
+	Head    string     `json:"head"`
+	DraftID string     `json:"draft_id,omitempty"`
+}
+
+func (h recheckHandoff) matches(key RecheckKey) bool {
+	return h.Head != "" && (key == h.Key || key.expands(h.Key))
 }
 
 // RecheckHead keeps the inbox key stable when a push advances execution.
 func (row FindingEntry) RecheckHead(key RecheckKey) string {
 	if r := row.Recheck; r != nil {
-		if h := r.Handoff; h.Head != "" && (key == h.Key || key.expands(h.Key)) {
+		if h := r.Handoff; h.matches(key) {
 			return h.Head
 		}
 		if r.AppliedHead != "" && r.Applied == r.Consumed && key.expands(r.Applied) {
@@ -115,15 +120,32 @@ func (row FindingEntry) RecheckHead(key RecheckKey) string {
 }
 
 func (doc *PRDoc) handoffRechecks(d *store.Draft, unread []RecheckKey) {
+	if d.Status != store.DraftOpen || d.HeadSHA == "" {
+		return
+	}
+	unread = slices.Clip(unread)
+	// A later push may have started with the unread group already in flight.
+	for _, row := range doc.Findings {
+		if row.ClosedByRecheck() && row.Recheck.Handoff.Head != "" {
+			unread = append(unread, row.Recheck.Handoff.Key)
+		}
+	}
 	for _, key := range unread {
 		i := doc.recheckIndex(key)
-		if i < 0 || !doc.Findings[i].ClosedByRecheck() || d.HeadSHA == "" || d.HeadSHA == key.Head {
+		if i < 0 || !doc.Findings[i].ClosedByRecheck() || d.HeadSHA == key.Head {
 			continue
 		}
 		if slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == key.FindingID }) {
 			continue
 		}
-		doc.Findings[i].Recheck.Handoff = recheckHandoff{Key: key, Head: d.HeadSHA}
+		r := doc.Findings[i].Recheck
+		if r.Handoff.Head != "" && !r.Handoff.matches(key) {
+			continue
+		}
+		r.Handoff = recheckHandoff{Key: key, Head: d.HeadSHA, DraftID: d.ID}
+		if !slices.Contains(d.PendingRechecks, key.FindingID) {
+			d.PendingRechecks = append(d.PendingRechecks, key.FindingID)
+		}
 	}
 }
 
@@ -216,6 +238,12 @@ func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result
 	if now := b.now().UTC(); now.After(row.UpdatedAt) {
 		row.UpdatedAt = now
 	}
+	if row.Recheck != nil {
+		h := row.Recheck.Handoff
+		if h.DraftID != "" && h.Head == finish.Head && h.matches(key) {
+			doc.completeDraftRecheck(h, result)
+		}
+	}
 	row.Recheck = &recheckState{Consumed: key, Applied: key, Result: result}
 	if finish.Head != key.Head {
 		row.Recheck.AppliedHead = finish.Head
@@ -224,6 +252,26 @@ func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result
 	tx.dirty[k] = true
 	err := tx.commit()
 	return err == nil, err
+}
+
+func (doc *PRDoc) completeDraftRecheck(h recheckHandoff, result finding.Recheck) {
+	for i := range doc.Drafts {
+		d := &doc.Drafts[i]
+		if d.ID != h.DraftID || d.HeadSHA != h.Head || d.Status != store.DraftOpen || d.PublishIntent != nil || d.Posted != nil {
+			continue
+		}
+		pending := slices.Index(d.PendingRechecks, result.ID)
+		if pending < 0 {
+			return
+		}
+		d.PendingRechecks = slices.Delete(d.PendingRechecks, pending, pending+1)
+		if j := slices.IndexFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == result.ID }); j >= 0 {
+			d.Rechecks[j] = result
+		} else {
+			d.Rechecks = append(d.Rechecks, result)
+		}
+		return
+	}
 }
 
 func (b *Book) RecheckResult(k PRKey, key RecheckKey) (finding.Recheck, bool) {

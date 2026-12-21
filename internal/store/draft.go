@@ -85,6 +85,7 @@ type Draft struct {
 	Since                string              `json:"since,omitempty"`
 	FullReason           string              `json:"full_reason,omitempty"`
 	Rechecks             []finding.Recheck   `json:"rechecks,omitempty"`
+	PendingRechecks      []string            `json:"pending_rechecks,omitempty"`
 	// InlineMinSeverity is the resolved threshold used when rendering this
 	// draft. It is derived per read and is not persisted on the draft itself.
 	InlineMinSeverity string `json:"-"`
