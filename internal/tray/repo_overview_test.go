@@ -618,3 +618,30 @@ func TestRepoExcludedPreferencePendingIdentity(t *testing.T) {
 		t.Fatal(v.Texts())
 	}
 }
+
+func TestRepoRecoversTemporaryIdentityError(t *testing.T) {
+	m, f := overviewFixture(t, "en", "post-unknown")
+	c := &ghAuthFakeClient{fakeClient: f, auth: api.GitHubAuthStatus{IdentityError: "temporarily unavailable"}}
+	m.client = c
+	m.ensureGitHubAuthStatus()
+	waitPhaseB(t, func() bool {
+		st, loaded, _, _, _, _, err := m.gitHubAuthSnapshot()
+		return loaded && err == "" && st.IdentityError != "" && st.VerifiedLogin == ""
+	})
+	c.mu.Lock()
+	// Hold the fake response until the pending frame has rendered.
+	v := ui.NewTester(m.View, 480, 750)
+	v.Frame()
+	c.auth = api.GitHubAuthStatus{VerifiedLogin: "reviewer[bot]"}
+	c.mu.Unlock()
+	if !v.HasText(m.Text("setupIdentityPending")) || strings.Contains(strings.Join(v.Texts(), " "), "@reviewer[bot]") {
+		t.Fatal(v.Texts())
+	}
+	waitPhaseB(t, func() bool {
+		v.Frame()
+		return strings.Contains(strings.Join(v.Texts(), " "), "@reviewer[bot] · "+m.Text("repoPostUnknown"))
+	})
+	if m.ActivePage() != PageRepos || f.saveCalls != 0 {
+		t.Fatal("recovery changed page or saved configuration")
+	}
+}

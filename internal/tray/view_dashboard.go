@@ -714,7 +714,7 @@ func (m *Model) reposPage(c *ui.Context) {
 			}
 		}
 		mismatch := verified && !strings.EqualFold(auth.VerifiedLogin, login)
-		if mismatch && auth.VerifiedLogin != "" && login != "" && !busy {
+		if mismatch && login != "" && !busy && (auth.VerifiedLogin != "" || auth.IdentityError != "") {
 			m.refreshRepoIdentity(login)
 		}
 		if busy || snap.RestartRequired || freshness.err != nil || status.Health != nil && status.Health.PollSummary != nil && status.Health.PollSummary.FailureKind == "identity" || snap.ActiveGitHubUser != "" && !strings.EqualFold(snap.ActiveGitHubUser, login) || verified && (auth.IdentityError != "" || auth.RestartRequired || mismatch) {
