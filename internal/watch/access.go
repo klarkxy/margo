@@ -65,6 +65,7 @@ func (w *Watcher) CheckWatchedRepoAccess(ctx context.Context, cfg store.Config, 
 		}
 		return
 	}
+	ctx = gh.WithRepoProgress(ctx, make(gh.RepoProgress))
 	w.refreshDiscoveredRepos(ctx, cfg, outcome, w.openRepos)
 	if w.ProbeAccess(ctx, cfg) {
 		w.refreshDiscoveredRepos(ctx, cfg, outcome, w.openRepos)

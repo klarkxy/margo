@@ -190,7 +190,7 @@ func (e *Engine) startPoll(ctx context.Context) {
 	}
 	cfg, paused, revision := e.cfg, e.paused, e.scopeRevision
 	pauseGeneration := d.pausedGeneration
-	pollCtx, commitAffiliated := gh.StageAffiliatedRepos(policy.WithDiscoveryReads(e.readContext(e.bgCtx)))
+	pollCtx, commitAffiliated := gh.StageAffiliatedRepos(watch.WithScanGate(policy.WithDiscoveryReads(e.readContext(e.bgCtx)), e.reads))
 	e.polling = true
 	e.publishSnapshot("")
 	// Accept only a result for the config and pause generation that requested

@@ -3,14 +3,19 @@ package watch
 import (
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[string]bool) (Result, error) {
-	outcome := &PollOutcome{}
+	parent := ctx
+	started := w.now()
+	outcome := &PollOutcome{RoundBudget: w.roundBudget}
+	defer func() { outcome.Elapsed = w.now().Sub(started) }()
 	byOwner := func() (map[string][]string, error) {
 		grouped := map[string][]string{}
 		for name := range openRepos {
@@ -31,8 +36,38 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	}
 	// Bound preparatory work as well, so repeatedly slow enumeration or
 	// permission checks cannot consume every chance to read known PR lists.
-	prepare, done := context.WithTimeout(ctx, (w.roundBudget-w.probeReserve)/2)
-	w.refreshDiscoveredRepos(prepare, cfg, outcome, byOwner)
+	budget := w.roundBudget - w.probeReserve
+	sourceBudget := budget / 4
+	w.mu.Lock()
+	if !w.currentLocked(checkFor(ctx)) {
+		w.mu.Unlock()
+		outcome.Cancelled = true
+		return Result{Outcome: outcome}, context.Canceled
+	}
+	progress := maps.Clone(w.discovery.progress)
+	if progress == nil {
+		progress = make(gh.RepoProgress)
+	}
+	previousProgress := w.discovery.progress
+	w.discovery.progress = nil // Only a current, uncanceled poll can return these cursors.
+
+	now := w.now()
+	for _, owner := range WatchedOwners(cfg) {
+		row := w.discovery.owners[strings.ToLower(owner)]
+		if row.State != "complete" && (w.discovery.force || !now.Before(row.NextDiscoveryAt)) &&
+			(row.Primary.ErrorCode == "timeout" || row.Affiliated.ErrorCode == "timeout") {
+			sourceBudget = progress.VerificationBudget(budget)
+			break
+		}
+	}
+	w.mu.Unlock()
+	// Even extended verification leaves 5% for access and 15% for lists.
+	prepare, done := context.WithTimeout(ctx, max(budget/2, sourceBudget+budget/20))
+	prepare = gh.WithRepoProgress(prepare, progress)
+	sources, finishSources := context.WithTimeout(prepare, sourceBudget)
+	w.refreshDiscoveredRepos(sources, cfg, outcome, byOwner)
+	outcome.recordDeadline(sources)
+	finishSources()
 	if w.ProbeAccess(prepare, cfg) {
 		w.refreshDiscoveredRepos(prepare, cfg, outcome, byOwner)
 	}
@@ -61,7 +96,26 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	fetched, valid := w.FetchAllPulls(ctx, repos, outcome)
 	w.mu.Lock()
 	current := w.currentLocked(check)
+	if current && !errors.Is(ctx.Err(), context.Canceled) && len(progress) > 0 {
+		w.discovery.progress = progress
+		w.discovery.progressIdentity = check
+		if progress.PendingVerification() {
+			start := func() { progress.StartVerification(w.readContext(parent), check) }
+			if w.staged {
+				w.launchVerification = start
+			} else {
+				start()
+			}
+		}
+	}
 	w.mu.Unlock()
+	if !w.staged {
+		if !current || errors.Is(ctx.Err(), context.Canceled) {
+			previousProgress.CancelExcept(nil)
+		} else {
+			previousProgress.CancelExcept(progress)
+		}
+	}
 	if !current || errors.Is(ctx.Err(), context.Canceled) {
 		outcome.Cancelled = true
 		return Result{Outcome: outcome}, context.Canceled
@@ -88,6 +142,9 @@ func (w *Watcher) PollDiscoveryOnly(ctx context.Context, cfg store.Config) error
 	if err != nil {
 		return err
 	}
+	// A paused refresh always enumerates from scratch, with the same
+	// duplicate checks as a normal poll and no resumable output.
+	ctx = gh.WithRepoProgress(ctx, make(gh.RepoProgress))
 	w.refreshDiscoveredRepos(ctx, cfg, nil, w.openRepos)
 	if w.ProbeAccess(ctx, cfg) {
 		w.refreshDiscoveredRepos(ctx, cfg, nil, w.openRepos)
@@ -97,6 +154,12 @@ func (w *Watcher) PollDiscoveryOnly(ctx context.Context, cfg store.Config) error
 	if !w.currentLocked(checkFor(ctx)) {
 		return context.Canceled
 	}
+	// This generation enumerated from scratch. Its predecessor cannot resume.
+	if !w.staged {
+		w.discovery.progress.CancelExcept(nil)
+	}
+	w.discovery.progress = nil
+	w.discovery.progressIdentity = nil
 	w.discovery.force = false
 	w.initialAccessProbed = true
 	return ctx.Err()

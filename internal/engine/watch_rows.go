@@ -145,6 +145,8 @@ func watchRows(cfg store.Config, src watch.DiscoverySnapshot, retained map[strin
 				v.Summary.RateLimited++
 			case "failed":
 				v.Summary.Failed++
+			case "cooldown":
+				v.Summary.NotAttempted++
 			default:
 				r.Scan = "not_attempted"
 				v.Summary.NotAttempted++
@@ -154,6 +156,7 @@ func watchRows(cfg store.Config, src watch.DiscoverySnapshot, retained map[strin
 			}
 		}
 		r.LastSuccessAt = watchTime(scan.LastSuccessAt)
+		r.NextRetryAt = watchTime(scan.NextRetryAt)
 		if r.Scan != "success" && r.LastSuccessAt != nil {
 			r.LastOpenCount = &scan.LastOpenCount
 			r.Stale = true

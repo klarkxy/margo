@@ -20,6 +20,12 @@ type readLimits struct {
 }
 
 type limitsKey struct{}
+type repoPageTimeoutKey struct{}
+
+// WithRepoPageTimeout applies only to repository enumeration, including verification.
+func WithRepoPageTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	return context.WithValue(ctx, repoPageTimeoutKey{}, timeout)
+}
 
 // WithReadLimits applies only to the watcher's GitHub reads. Each page has
 // its own deadline, including reading the response body.
@@ -133,7 +139,7 @@ func (c *Client) ListOwnerRepos(ctx context.Context, owner string) OwnerRepos {
 }
 
 // One AccessCheck belongs to one round. Even a partial affiliated response
-// is shared by all owners, but only complete responses may cross rounds.
+// is shared by all owners. Only a complete listing enters the client cache.
 func (a *AccessCheck) ListOwnerRepos(ctx context.Context, owner string) OwnerRepos {
 	invalid := func() OwnerRepos {
 		var source RepoSource
@@ -145,18 +151,31 @@ func (a *AccessCheck) ListOwnerRepos(ctx context.Context, owner string) OwnerRep
 	}
 	var result OwnerRepos
 	path, err := a.client.ownerReposPath(ctx, owner, a.login)
+	loadAffiliated := func() RepoSource {
+		source := a.affiliated.get(ctx, func() (RepoSource, bool) {
+			source := a.client.affiliatedRepos(ctx, a.login)
+			a.listed.Store(true)
+			return source, ctx.Err() == nil && a.Valid()
+		})
+		if ctx.Err() != nil {
+			source.failed(ctx, ctx.Err())
+		}
+		return source
+	}
+	// A reverse pass may consume the entire slice. Read the shared source
+	// first so a completed primary never needs to survive a failed round.
+	progress, _ := ctx.Value(repoProgressKey{}).(RepoProgress)
+	verifying := progress[path].checkLast
+	if verifying {
+		result.Affiliated = loadAffiliated()
+	}
 	if err != nil {
 		result.Primary.failed(ctx, err)
 	} else {
 		result.Primary = a.client.listReposAt(ctx, path)
 	}
-	result.Affiliated = a.affiliated.get(ctx, func() (RepoSource, bool) {
-		source := a.client.affiliatedRepos(ctx, a.login)
-		a.listed.Store(true)
-		return source, ctx.Err() == nil && a.Valid()
-	})
-	if ctx.Err() != nil {
-		result.Affiliated.failed(ctx, ctx.Err())
+	if !verifying {
+		result.Affiliated = loadAffiliated()
 	}
 	if !a.Valid() {
 		return invalid()
@@ -250,16 +269,189 @@ func nextPage(path string, page int) bool {
 	return err == nil && u.Query().Get("page") == strconv.Itoa(page)
 }
 
+// RepoProgress is owned by one poll. Keys include the initial query so that
+// the reviewer's own repositories and the shared affiliation list stay separate.
+type RepoProgress map[string]repoCursor
+type repoCursor struct {
+	source    RepoSource
+	next      string
+	pages     []repoPage
+	extended  bool
+	checkLast bool
+	offload   verificationState
+	job       *repoVerification
+}
+type verificationState uint8
+
+const (
+	inlineVerification verificationState = iota
+	waitForRetry
+	readyToVerify
+)
+
+type repoPage struct {
+	path, next string
+	start, end int
+}
+type repoProgressKey struct{}
+
+// A verification job owns its own page walk. Only a completed walk may be
+// consumed, and only by the discovery generation retaining this cursor.
+type repoVerification struct {
+	done   chan struct{}
+	result RepoSource
+	cancel context.CancelFunc
+}
+
+// CancelExcept retires work only when its owning generation is replaced.
+func (p RepoProgress) CancelExcept(next RepoProgress) {
+	for key, cur := range p {
+		if cur.job != nil && cur.job != next[key].job {
+			cur.job.cancel()
+		}
+	}
+}
+
+func (p RepoProgress) PendingVerification() bool {
+	for _, cur := range p {
+		if cur.offload == readyToVerify && cur.job == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// StartVerification runs after PR scanning and acceptance of the staged poll.
+// The parent carries the service lifetime and the normal read admission gate.
+func (p RepoProgress) StartVerification(parent context.Context, check *AccessCheck) {
+	for _, cur := range p {
+		if cur.job != nil {
+			select {
+			case <-cur.job.done:
+				continue
+			default:
+				return
+			}
+		}
+	}
+	for key, cur := range p {
+		if cur.offload != readyToVerify {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(parent, time.Duration(len(cur.pages)+1)*30*time.Second)
+		job := &repoVerification{done: make(chan struct{}), cancel: cancel}
+		cur.job = job
+		p[key] = cur
+		go func() {
+			defer close(job.done)
+			defer cancel()
+			if !check.Valid() {
+				job.result.failed(ctx, context.Canceled)
+				return
+			}
+			// Reuse the same full reverse verifier on a private immutable snapshot.
+			cur.job = nil
+			cur.offload = inlineVerification
+			private := RepoProgress{key: cur}
+			job.result = check.client.listReposAt(WithRepoProgress(ctx, private), key)
+			if !check.Valid() || ctx.Err() != nil {
+				job.result.Complete = false
+				job.result.failed(ctx, context.Canceled)
+			}
+		}()
+		return
+	}
+}
+
+// VerificationBudget reserves a single pass over all saved pages. A retry
+// that already exhausted its verification window may use a larger slice.
+func (p RepoProgress) VerificationBudget(budget time.Duration) time.Duration {
+	window := budget * 2 / 5
+	for _, cursor := range p {
+		if cursor.extended {
+			return budget * 4 / 5
+		}
+		if cursor.checkLast {
+			window = budget * 9 / 20
+		}
+	}
+	return window
+}
+
+func WithRepoProgress(ctx context.Context, progress RepoProgress) context.Context {
+	return context.WithValue(ctx, repoProgressKey{}, progress)
+}
+
 func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
+	if timeout, ok := ctx.Value(repoPageTimeoutKey{}).(time.Duration); ok && timeout > 0 {
+		limits, _ := ctx.Value(limitsKey{}).(readLimits)
+		if limits.now == nil {
+			limits.now = time.Now
+		}
+		ctx = WithReadLimits(ctx, timeout, limits.now)
+	}
+	first := path
+	progress, _ := ctx.Value(repoProgressKey{}).(RepoProgress)
 	var src RepoSource
-	for path != "" {
-		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
+	// Never carry a partially completed reverse pass to another round.
+	verify := 0
+	cursor, resumed := progress[first]
+	if resumed {
+		delete(progress, first)
+		src, path = cursor.source, cursor.next
+		// A superseded poll must never append into its parent's saved prefix.
+		src.Repos = slices.Clone(src.Repos)
+		cursor.pages = slices.Clone(cursor.pages)
+		if cursor.offload != inlineVerification {
+			cursor.offload = readyToVerify
+			if cursor.job != nil {
+				select {
+				case <-cursor.job.done:
+					return cursor.job.result
+				default:
+				}
+			}
+			progress[first] = cursor
+			src.failed(ctx, ErrReadHeld)
+			return src
+		}
+		if cursor.checkLast {
+			verify = len(cursor.pages) - 1
+		}
+	}
+	seen := make(map[string]bool, len(src.Repos))
+	for _, repo := range src.Repos {
+		seen[strings.ToLower(repo.FullName)] = true
+	}
+	// Offset pages can shift between rounds. Finish the tail first, then
+	// re-read saved pages in reverse order, ending with the first page.
+	for path != "" || verify > 0 || cursor.checkLast {
+		request := path
+		index := verify - 1
+		if path == "" {
+			if verify == 0 {
+				index = len(cursor.pages) - 1
+			}
+			request = cursor.pages[index].path
+		}
+		status, header, data, err := c.doRaw(ctx, http.MethodGet, request, nil, nil)
 		if err != nil {
+			failure, _ := ReadFailureOf(err)
+			retryable := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReadHeld) || IsLocalRateReserve(err) || resumed && (failure.Kind == ReadServer || failure.Kind == ReadRateLimit)
+			if progress != nil && src.Pages > 0 && retryable {
+				cursor.source, cursor.next = src, path
+				if cursor.extended && path == "" && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					cursor.offload = waitForRetry
+				}
+				cursor.extended = cursor.extended || (cursor.checkLast && errors.Is(err, context.DeadlineExceeded))
+				cursor.checkLast = path == ""
+				progress[first] = cursor
+			}
 			src.failed(ctx, err)
 			return src
 		}
 		if status != http.StatusOK {
-			src.failed(ctx, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken()))
+			src.failed(ctx, parseAPIError(http.MethodGet, request, status, header, data, c.currentToken()))
 			return src
 		}
 		var payload []struct {
@@ -271,15 +463,48 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 			src.failed(ctx, errors.New("invalid GitHub repository page"))
 			return src
 		}
+		page := make([]Repo, 0, len(payload))
 		for _, r := range payload {
 			if r.FullName == "" {
 				src.failed(ctx, errors.New("missing repository full name"))
 				return src
 			}
-			src.Repos = append(src.Repos, Repo{Name: r.Name, FullName: r.FullName, Fork: r.Fork, Archived: r.Archived, Disabled: r.Disabled, Private: r.Private})
+			page = append(page, Repo{Name: r.Name, FullName: r.FullName, Fork: r.Fork, Archived: r.Archived, Disabled: r.Disabled, Private: r.Private})
 		}
+		next := linkNext(header)
+		if path == "" {
+			saved := cursor.pages[index]
+			if saved.next != next || !slices.Equal(src.Repos[saved.start:saved.end], page) {
+				src.failed(ctx, errors.New("repository page changed during enumeration"))
+				return src
+			}
+			if verify > 0 {
+				verify--
+			} else {
+				cursor.checkLast = false
+			}
+			continue
+		}
+		if progress != nil {
+			for _, repo := range page {
+				key := strings.ToLower(repo.FullName)
+				if seen[key] {
+					src.failed(ctx, errors.New("duplicate repository in listing"))
+					return src
+				}
+				seen[key] = true
+			}
+			// Every page before the terminal response determined an offset,
+			// including pages fetched after resuming. Verify them all before
+			// accepting the listing.
+			if next == "" {
+				verify = len(cursor.pages)
+			}
+			cursor.pages = append(cursor.pages, repoPage{path, next, len(src.Repos), len(src.Repos) + len(page)})
+		}
+		src.Repos = append(src.Repos, page...)
 		src.Pages++
-		path = linkNext(header)
+		path = next
 		if !nextPage(path, src.Pages+1) {
 			src.failed(ctx, fmt.Errorf("invalid next repository page after %d", src.Pages))
 			return src
