@@ -123,3 +123,33 @@ func TestRepoAdvancedInvalidDraftFocus(t *testing.T) {
 		})
 	}
 }
+
+func TestRepoAdvancedApplyReturnsFromSimulation(t *testing.T) {
+	const name = "klarkxy/margo"
+	m, _ := repoTaskFixture(t, "en")
+	m.openRepoList(name)
+	v := ui.NewTester(m.View, 1164, 751)
+	v.Frame()
+	m.repoQuery = "margo"
+	previous := routePreviewState{runPreviewRepo: "other/sample", runPreviewAuthor: "alice", runPreviewRoleIdx: 1, previewOpen: true, previewDetails: true}
+	m.routePreviewState = previous
+	m.cfgForm.RepoTokenInputs = map[string]string{name: "5x"}
+	m.stageConfigEdit()
+	m.openRepoSettings(name, reposRoutes)
+	v.Frame()
+	m.saveForm()
+	v.Frame()
+	v.Frame()
+	if m.routePreviewState != previous || m.repoQuery != "margo" || m.repoTab != reposList {
+		t.Fatalf("lost simulation or filter: %+v %q", m.routePreviewState, m.repoQuery)
+	}
+	if active, _ := v.TextInputActive(); !active {
+		t.Fatal("budget did not receive focus")
+	}
+	v.Key(ui.Cmd, ui.KeyA)
+	v.Type("123")
+	v.Frame()
+	if m.cfgForm.RepoTokenInputs[name] != "123" {
+		t.Fatalf("repair missed the draft: %v", m.cfgForm.RepoTokenInputs)
+	}
+}

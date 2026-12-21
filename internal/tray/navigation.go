@@ -151,6 +151,13 @@ func (m *Model) openRepoList(query string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.repoTab = reposList
+	if back := m.repoReturn; back != nil {
+		m.routePreviewState = back.preview
+		if query != "" && store.RepoKey(query) == store.RepoKey(back.name) && strings.HasPrefix(m.focusConfigKey, "repos") {
+			m.activePage = PageRepos
+			return
+		}
+	}
 	m.repoReturn, m.repoResume, m.repoMissing = nil, nil, ""
 	m.repoScroll.Y = 0
 	m.selectRepoLocked(store.RepoKey(query))

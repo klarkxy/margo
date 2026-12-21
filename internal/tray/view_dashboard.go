@@ -561,6 +561,10 @@ func (m *Model) resumeRepoList(c *ui.Context, pal palette, d discoveryRead, lega
 	if !missingWatchRoute(d.err) && (d.err != nil || !found && (d.inventory.State != "complete" || d.updating)) {
 		return
 	}
+	if found && !visible && strings.HasPrefix(m.focusConfigKey, "repos") {
+		m.openRepoList(back.name)
+		return
+	}
 	m.SetExpanded("inventory:"+store.RepoKey(back.name), visible)
 	if found && !visible {
 		ui.Row(c).FillWidth().Wrap().Padding(6, 12, 6, 12).Gap(6).Children(func() {
