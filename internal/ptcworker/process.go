@@ -204,6 +204,12 @@ func (h Host) invoke(ctx context.Context, f frame) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	select {
+	case callbacks <- struct{}{}:
+		defer func() { <-callbacks }()
+	default:
+		return nil, ErrBusy
+	}
 	if err := h.Validate(ctx, f.Tool, f.Data); err != nil {
 		return nil, err
 	}
@@ -295,16 +301,10 @@ func exchange(parent context.Context, w io.WriteCloser, r io.Reader, request fra
 				if err := clock.switchTo(ctx, true); err != nil {
 					return nil, err
 				}
-				select {
-				case callbacks <- struct{}{}:
-				default:
-					return nil, ErrBusy
-				}
 				last, active = f.Call, f.Call
 				results := make(chan message, 1)
 				pending = results
 				go func() {
-					defer func() { <-callbacks }()
 					data, err := host.invoke(ctx, f)
 					results <- message{frame{Version: version, Request: f.Request, Kind: "result", Call: f.Call, Data: data}, err}
 				}()

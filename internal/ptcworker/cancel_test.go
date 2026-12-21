@@ -119,3 +119,51 @@ func TestBlockedHost(t *testing.T) {
 		})
 	}
 }
+
+func TestCallbackPermit(t *testing.T) {
+	// Keep all but one permit occupied by canceled calls that have not returned.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan struct{}, cap(callbacks))
+	release := make(chan struct{})
+	done := make(chan error, cap(callbacks))
+	blocked := echo()
+	blocked.Call = func(ctx context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+		entered <- struct{}{}
+		<-release
+		return nil, ctx.Err()
+	}
+	var running int
+	defer func() {
+		close(release)
+		for range running {
+			<-done
+		}
+	}()
+	for range cap(callbacks) - 1 {
+		go func() { _, err := blocked.invoke(ctx, frame{}); done <- err }()
+		select {
+		case <-entered:
+			running++
+		case err := <-done:
+			t.Fatalf("blocked call returned early: %v", err)
+		case <-time.After(time.Second):
+			t.Fatal("callback did not start")
+		}
+	}
+	cancel()
+	healthy := echo()
+	healthy.Call = func(ctx context.Context, _ string, data json.RawMessage) (json.RawMessage, error) {
+		if _, err := echo().invoke(ctx, frame{}); !errors.Is(err, ErrBusy) {
+			return nil, errors.New("full pool admitted another callback")
+		}
+		return data, nil
+	}
+	results := make(chan error, 1)
+	for i := range 100 {
+		go func() { _, err := healthy.invoke(t.Context(), frame{Data: json.RawMessage(`{}`)}); results <- err }()
+		if err := <-results; err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+	}
+}
