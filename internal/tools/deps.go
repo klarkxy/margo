@@ -90,11 +90,16 @@ func (env Env) dependencyFallbackNote() string {
 }
 
 func (env Env) baseDependencyBlobs(ctx context.Context, path string, recursive bool) ([]dependencyFile, error) {
+	return env.treeBlobs(ctx, env.Base, recursive, path)
+}
+
+func (env Env) treeBlobs(ctx context.Context, rev string, recursive bool, paths ...string) ([]dependencyFile, error) {
 	args := []string{"--literal-pathspecs", "ls-tree", "-z", "--full-tree"}
 	if recursive {
 		args = append(args, "-r")
 	}
-	out, err := env.git(ctx, env.RepoDir, append(args, env.Base, "--", path)...)
+	args = append(args, rev, "--")
+	out, err := env.git(ctx, env.RepoDir, append(args, paths...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +117,14 @@ func (env Env) baseDependencyBlobs(ctx context.Context, path string, recursive b
 	return files, nil
 }
 
+func (env Env) localDependencyGlob(glob string) bool {
+	return dependencyGlob(glob) && (env.Snapshot == nil || env.Snapshot.GitDir != "" || env.MainDir != "")
+}
+
 func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult, error) {
+	if env.Snapshot != nil {
+		env.RepoDir = env.MainDir
+	}
 	cleanGlob := strings.ReplaceAll(glob, "\\", "/")
 	parts := strings.Split(cleanGlob, "/")
 	literal := make([]string, 0, len(parts))
@@ -126,24 +138,40 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 	if err != nil {
 		return depWalkResult{}, err
 	}
-	base, err := fileRoot(env.RepoDir)
-	if err != nil {
-		return depWalkResult{}, err
-	}
-	root, err := env.secureJoin(base, prefix)
-	if err != nil {
-		return depWalkResult{}, err
-	}
-	out := depWalkResult{root: base}
-	if st, err := os.Stat(root); err != nil || !st.IsDir() {
-		if !os.IsNotExist(err) || !env.canFallbackDependency(prefix) {
-			return out, nil
-		}
-		files, err := env.baseDependencyBlobs(ctx, prefix, true)
+	var root string
+	var out depWalkResult
+	if env.RepoDir != "" || env.Snapshot == nil {
+		out.root, err = fileRoot(env.RepoDir)
 		if err != nil {
 			return out, err
 		}
-		out.base = true
+		root, err = env.secureJoin(out.root, prefix)
+		if err != nil {
+			return out, err
+		}
+	}
+	if st, statErr := os.Stat(root); statErr != nil || !st.IsDir() {
+		if !os.IsNotExist(statErr) || !env.canFallbackDependency(prefix) {
+			return out, nil
+		}
+		var files []dependencyFile
+		if s := env.Snapshot; s != nil {
+			if s.GitDir == "" {
+				return out, nil
+			}
+			env.RepoDir, env.Base = s.GitDir, s.BaseSHA
+			files, err = env.treeBlobs(ctx, s.HeadSHA, true, prefix)
+			if err != nil {
+				return out, err
+			}
+		}
+		if len(files) == 0 {
+			files, err = env.baseDependencyBlobs(ctx, prefix, true)
+			if err != nil {
+				return out, err
+			}
+			out.base = true
+		}
 		for i, file := range files {
 			if i >= walkEntryCap {
 				out.hit = true
@@ -257,8 +285,12 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 	for _, file := range res.files {
 		rel := file.path
 		var f io.ReadCloser
-		if res.base {
-			content, err := env.git(ctx, env.RepoDir, "cat-file", "blob", file.oid)
+		if file.oid != "" {
+			dir := env.RepoDir
+			if env.Snapshot != nil {
+				dir = env.Snapshot.GitDir
+			}
+			content, err := env.git(ctx, dir, "cat-file", "blob", file.oid)
 			if err != nil {
 				return "", err
 			}

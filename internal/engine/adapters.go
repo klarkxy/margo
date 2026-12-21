@@ -63,7 +63,7 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
-		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity,
+		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
 	}
 	req.MaxLines = requestMaxLines(cfg, a)
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)

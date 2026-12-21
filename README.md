@@ -217,6 +217,23 @@ Key invariants:
 - If a draft is marked reconciliation pending after an interrupted publish, run `margo post <draft-id> --reconcile` to look up the original review without posting a duplicate.
 - Stop `margo serve` and `margo-tray` and back up the state directory before upgrading. Verify the running build with `margo serve status`.
 
+### Optional LayerFS snapshots
+
+Git remains the only required external runtime. The default `worktree` skips LayerFS detection. Local working tree reviews, including `review --base X`, always read disk. For committed ranges, PRs and service reviews, add these top-level settings to `config.json`.
+
+```json
+{
+  "snapshot_backend": "auto",
+  "layerfs": {"command": "", "wsl_distro": "", "sync_timeout": "60s", "call_timeout": "15s"}
+}
+```
+
+`auto` tries LayerFS quietly. `layerfs` warns on fallback. A failed probe or sync uses a detached Git worktree. A failed tool read uses the same Git commit directly. Override the setting with `--snapshot-backend` on `review` or `pr`. CLI-only `layerfs-strict` fails on backend errors. Run `margo doctor` to check an enabled installation.
+
+Build [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c24de70d217fa95e510c85beb2575ecfc6) from source. Margo invokes the 2.x JSON CLI directly, without MCP or FUSE. Set `command` to an executable path or leave it empty for PATH lookup on Linux/macOS and WSL2 on Windows. Choose a distribution with `wsl_distro`. Keep the WSL store on native Linux storage under `$HOME/.cache/margo/layerfs`, outside `/mnt`. The managed `margo/layerfs` cache contains tracked file contents. Treat it as private and rebuildable from Git. SQLite WAL in NORMAL mode offers no power-loss durability guarantee.
+
+For an external store, run `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature`. The comparison starts at the fork point unless you specify `--base`. Replace the branch option with `--base A --head B` to compare explicit refs. Only committed data is reviewed. External projects have no Git fallback. LayerFS skips binary files in external searches and can omit large patches. Margo marks omitted patches as size exclusions. Managed snapshots skip blobs over 8 MiB, so snapshot searches can miss those files. Use `--snapshot-backend worktree` for full Git search coverage.
+
 ## Development
 
 ```sh

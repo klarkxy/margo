@@ -112,13 +112,14 @@ func (k PRKey) fileName() string {
 }
 
 type ReviewParams struct {
-	Model     string `json:"model,omitempty"`
-	Effort    string `json:"effort,omitempty"`
-	Plan      string `json:"plan,omitempty"`
-	Timeout   string `json:"timeout,omitempty"`
-	Full      bool   `json:"full,omitempty"`
-	Fresh     bool   `json:"fresh,omitempty"`
-	Intensity string `json:"intensity,omitempty"`
+	Model           string `json:"model,omitempty"`
+	Effort          string `json:"effort,omitempty"`
+	Plan            string `json:"plan,omitempty"`
+	Timeout         string `json:"timeout,omitempty"`
+	Full            bool   `json:"full,omitempty"`
+	Fresh           bool   `json:"fresh,omitempty"`
+	Intensity       string `json:"intensity,omitempty"`
+	SnapshotBackend string `json:"snapshot_backend,omitempty"`
 }
 
 type Request struct {

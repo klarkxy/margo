@@ -189,6 +189,11 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 	writePart("v3")
 	if in := opts.Input; in != nil {
 		writePart("input")
+		if s := in.Snapshot; s != nil && s.GitDir == "" {
+			writePart("layerfs")
+			writePart(s.Root)
+			writePart(s.Project)
+		}
 		root := in.MainDir
 		if root == "" {
 			root = in.RepoDir

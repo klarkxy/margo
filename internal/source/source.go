@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,6 +20,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/pathx"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/repopath"
@@ -31,6 +33,7 @@ const (
 	ModeWorktree Mode = iota
 	ModeRange
 	ModePR
+	ModeLayerFS
 )
 
 const LiveInputNotice = "Live working tree input: edits made during review may differ from the captured diff."
@@ -75,6 +78,7 @@ type PriorFinding struct {
 }
 
 type ReviewInput struct {
+	Snapshot          *layerfs.Snapshot
 	Mode              Mode
 	RepoDir           string
 	MainDir           string
@@ -116,19 +120,26 @@ func (input *ReviewInput) SensitivePaths() []string {
 }
 
 type Options struct {
-	RepoDir string
-	Base    string
-	Head    string
+	SnapshotBackend string
+	LayerFS         layerfs.Config
+	LayerFSProject  string
+	LayerFSBranch   string
+	LayerFSRoot     string
+	RepoDir         string
+	Base            string
+	Head            string
 }
 
 type PROptions struct {
-	RepoDir        string
-	Remote         string
-	PR             *PRRef
-	Since          string
-	SinceMergeBase string
-	HeadSHA        string
-	BaseSHA        string
+	SnapshotBackend string
+	LayerFS         layerfs.Config
+	RepoDir         string
+	Remote          string
+	PR              *PRRef
+	Since           string
+	SinceMergeBase  string
+	HeadSHA         string
+	BaseSHA         string
 }
 
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -216,6 +227,9 @@ func headCommit(ctx context.Context, dir string) (string, bool) {
 }
 
 func Prepare(ctx context.Context, opts Options) (*ReviewInput, func(), error) {
+	if opts.LayerFSProject != "" {
+		return prepareExternal(ctx, opts)
+	}
 	dir := opts.RepoDir
 	if dir == "" {
 		var err error
@@ -399,10 +413,11 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	if !strings.EqualFold(fetchedHead, opts.HeadSHA) {
 		return nil, nil, fmt.Errorf("PR head changed while fetching; run again")
 	}
-	input, cleanup, err := prepareCommittedRange(ctx, abs, opts.BaseSHA, opts.HeadSHA, ModePR, opts.PR)
-	if err != nil || opts.Since == "" {
-		return input, cleanup, err
-	}
+	opts.Remote = remote
+	return prepareCommittedRange(ctx, abs, opts)
+}
+
+func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input *ReviewInput) error {
 	reason := ""
 	rebased := false
 	switch {
@@ -411,8 +426,7 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	case !commitExists(ctx, abs, opts.Since):
 		unlockSince, lockErr := lockRepo(ctx, abs)
 		if lockErr != nil {
-			cleanup()
-			return nil, nil, lockErr
+			return lockErr
 		}
 		_, fetchErr := gitFetch(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.Since)
 		unlockSince()
@@ -433,8 +447,7 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	if reason == "" {
 		merges, err := gitRun(ctx, abs, "rev-list", "--merges", opts.Since+".."+opts.HeadSHA)
 		if err != nil {
-			cleanup()
-			return nil, nil, err
+			return err
 		}
 		if strings.TrimSpace(merges) != "" {
 			reason = "merge commits since the last published review"
@@ -450,21 +463,19 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 				input.Diff = incremental
 				input.Since = opts.Since
 				input.IncrementalReason = reason
-				return input, cleanup, nil
+				return nil
 			}
 		}
 		input.FullReason = reason
-		return input, cleanup, nil
+		return nil
 	}
 	set, err := readDiff(ctx, abs, opts.Since, opts.HeadSHA)
 	if err != nil {
-		cleanup()
-		return nil, nil, err
+		return err
 	}
 	set.Sort()
-	if err := applyExclusions(ctx, input.RepoDir, set); err != nil {
-		cleanup()
-		return nil, nil, err
+	if err := committedExclusions(ctx, input, set); err != nil {
+		return err
 	}
 	propagateSensitiveExclusions(set, input.Diff, false)
 	propagateSensitiveExclusions(input.Diff, set, true)
@@ -472,7 +483,7 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	input.Diff = set
 	input.Base = opts.Since
 	input.Since = opts.Since
-	return input, cleanup, nil
+	return nil
 }
 
 func propagateSensitiveExclusions(dst, src *diff.Set, includeMissing bool) {
@@ -580,7 +591,7 @@ func prepareRange(ctx context.Context, dir string, opts Options) (*ReviewInput, 
 	if err != nil {
 		return nil, nil, err
 	}
-	return prepareCommittedRange(ctx, dir, baseSHA, headSHA, ModeRange, nil)
+	return prepareCommittedRange(ctx, dir, PROptions{BaseSHA: baseSHA, HeadSHA: headSHA, SnapshotBackend: opts.SnapshotBackend, LayerFS: opts.LayerFS})
 }
 
 func PruneWorktrees(ctx context.Context, repoDir string) {
@@ -597,19 +608,54 @@ func PruneWorktrees(ctx context.Context, repoDir string) {
 	cleanStaleWorktrees(filepath.Join(cache, "worktrees"), 24*time.Hour)
 }
 
-func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mode Mode, pr *PRRef) (*ReviewInput, func(), error) {
+func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (*ReviewInput, func(), error) {
+	baseSHA, headSHA := opts.BaseSHA, opts.HeadSHA
 	mergeBase, err := gitRun(ctx, dir, "merge-base", baseSHA, headSHA)
 	if err != nil {
 		return nil, nil, err
 	}
 	mergeBase = strings.TrimSpace(mergeBase)
-	cache, err := store.CacheDir()
+	if opts.SnapshotBackend == "auto" || opts.SnapshotBackend == "layerfs" || opts.SnapshotBackend == "layerfs-strict" {
+		input, err := committedInput(ctx, dir, dir, mergeBase, opts)
+		if err == nil {
+			var release func()
+			input.Snapshot, release, err = syncSnapshot(ctx, input, opts)
+			if err == nil {
+				return input, release, nil
+			}
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if opts.SnapshotBackend == "layerfs-strict" {
+			return nil, nil, fmt.Errorf("prepare LayerFS snapshot: %w", err)
+		}
+		if opts.SnapshotBackend == "layerfs" {
+			logf("warning: LayerFS unavailable, using git worktree: %v", err)
+		} else {
+			slog.Debug("LayerFS unavailable, using git worktree", "error", err)
+		}
+	}
+	path, cleanup, err := addWorktree(ctx, dir, headSHA)
 	if err != nil {
 		return nil, nil, err
 	}
+	input, err := committedInput(ctx, dir, path, mergeBase, opts)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return input, cleanup, nil
+}
+
+func addWorktree(ctx context.Context, dir, headSHA string) (string, func(), error) {
+	cache, err := store.CacheDir()
+	if err != nil {
+		return "", nil, err
+	}
 	worktrees := filepath.Join(cache, "worktrees")
 	if err := ensurePrivateDir(worktrees); err != nil {
-		return nil, nil, err
+		return "", nil, err
 	}
 	headLabel := headSHA
 	if len(headLabel) > 12 {
@@ -618,7 +664,7 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 	path := filepath.Join(worktrees, fmt.Sprintf("%s-%d-%d-%d", headLabel, time.Now().UnixNano(), os.Getpid(), worktreeSeq.Add(1)))
 	unlock, err := lockRepo(ctx, dir)
 	if err != nil {
-		return nil, nil, err
+		return "", nil, err
 	}
 	_, _ = gitRun(ctx, dir, "worktree", "prune")
 	_, wtErr := gitRun(ctx, dir, "worktree", "add", "--detach", path, headSHA)
@@ -631,31 +677,49 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 	unlock()
 	cleanStaleWorktrees(worktrees, 24*time.Hour)
 	if wtErr != nil {
-		return nil, nil, wtErr
+		return "", nil, wtErr
 	}
 	_ = os.Chmod(path, 0o700)
 	cleanup := func() { removeWorktree(dir, path) }
-	set, err := readDiff(ctx, dir, mergeBase, headSHA)
+	return path, cleanup, nil
+}
+
+func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROptions) (*ReviewInput, error) {
+	set, err := readDiff(ctx, dir, mergeBase, opts.HeadSHA)
 	if err != nil {
-		cleanup()
-		return nil, nil, err
+		return nil, err
 	}
 	set.Sort()
-	if err := applyExclusions(ctx, path, set); err != nil {
-		cleanup()
-		return nil, nil, err
+	input := &ReviewInput{Mode: ModeRange, RepoDir: path, MainDir: dir, Base: mergeBase, MergeBase: mergeBase, Head: opts.HeadSHA, Diff: set}
+	if err := committedExclusions(ctx, input, set); err != nil {
+		return nil, err
 	}
-	rules, err := loadRules(ctx, dir, mergeBase)
+	input.Rules, err = loadRules(ctx, dir, mergeBase)
 	if err != nil {
-		cleanup()
-		return nil, nil, err
+		return nil, err
 	}
-	input := &ReviewInput{Mode: mode, RepoDir: path, MainDir: dir, Base: mergeBase, MergeBase: mergeBase, Head: headSHA, Diff: set, Rules: rules}
-	if pr != nil {
-		prCopy := *pr
+	if opts.PR != nil {
+		prCopy := *opts.PR
 		input.PR = &prCopy
+		input.Mode = ModePR
+		if opts.Since != "" {
+			if err := prepareSince(ctx, dir, opts.Remote, opts, input); err != nil {
+				return nil, err
+			}
+		}
 	}
-	return input, cleanup, nil
+	return input, nil
+}
+
+func committedExclusions(ctx context.Context, input *ReviewInput, set *diff.Set) error {
+	if input.RepoDir != input.MainDir {
+		return applyExclusions(ctx, input.RepoDir, set)
+	}
+	generated, err := checkGeneratedAttrs(ctx, input.MainDir, input.Head, set.Files)
+	if err != nil {
+		return err
+	}
+	return excludeFiles(set, generated)
 }
 
 // removeWorktree drops a temporary worktree. The repository lock is waited for
@@ -898,6 +962,10 @@ func applyExclusionsAt(ctx context.Context, dir, sourceRev string, set *diff.Set
 	if err != nil {
 		return err
 	}
+	return excludeFiles(set, generated)
+}
+
+func excludeFiles(set *diff.Set, generated map[string]bool) error {
 	total := 0
 	for _, f := range set.Files {
 		switch {

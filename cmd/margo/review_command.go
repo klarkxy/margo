@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"flag"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -76,6 +78,18 @@ func reviewProgress(w io.Writer, structured bool) func(string) {
 func runReview(args []string) int {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	backend := snapshotFlag(fs)
+	var opts source.Options
+	fs.Func("layerfs-project", "external LayerFS <store>/<project>", func(value string) error {
+		storeName, project, ok := strings.Cut(value, "/")
+		if !ok || strings.TrimSpace(storeName) == "" || strings.TrimSpace(project) == "" || strings.Contains(project, "/") {
+			return fmt.Errorf("expected <store>/<project>")
+		}
+		opts.LayerFSProject = value
+		return nil
+	})
+	fs.StringVar(&opts.LayerFSBranch, "layerfs-branch", "", "external LayerFS branch")
+	fs.StringVar(&opts.LayerFSRoot, "layerfs-root", "", "external LayerFS home directory")
 	base := fs.String("base", "", "base revision; without --head the working tree is compared against merge-base(REV, HEAD)")
 	head := fs.String("head", "", "head revision; requires --base and reviews committed changes only")
 	asJSON := fs.Bool("json", false, "write JSON")
@@ -93,6 +107,20 @@ func runReview(args []string) int {
 	if fs.NArg() != 0 {
 		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", fs.Arg(0))
 		return 2
+	}
+	if opts.LayerFSProject == "" && (opts.LayerFSBranch != "" || opts.LayerFSRoot != "") {
+		fmt.Fprintln(os.Stderr, "--layerfs-branch and --layerfs-root require --layerfs-project")
+		return 2
+	}
+	if opts.LayerFSProject != "" && *backend == "worktree" {
+		fmt.Fprintln(os.Stderr, "--layerfs-project cannot use --snapshot-backend=worktree")
+		return 2
+	}
+	if opts.LayerFSProject != "" {
+		if *head == "" && opts.LayerFSBranch == "" || *head != "" && (*base == "" || opts.LayerFSBranch != "") {
+			fmt.Fprintln(os.Stderr, "--layerfs-project requires either --layerfs-branch or --base with --head")
+			return 2
+		}
 	}
 	if !store.ValidIntensity(*intensityFlag) {
 		fmt.Fprintf(os.Stderr, "unknown intensity %q (must be light, medium, or heavy)\n", *intensityFlag)
@@ -115,22 +143,20 @@ func runReview(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cwd, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+	scope := store.RunScope{Flags: store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag, Plan: *planFlag, Intensity: *intensityFlag}}
+	if opts.LayerFSProject == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		scope.Repo, scope.RepoName, scope.RepoPath, err = runner.ResolveLocalRepoIdentity(ctx, cfg, cwd)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 	}
-	repoEntry, repoName, topDir, err := runner.ResolveLocalRepoIdentity(ctx, cfg, cwd)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	settings, err := store.ResolveRunFor(cfg, store.RunScope{
-		Repo:     repoEntry,
-		RepoName: repoName,
-		RepoPath: topDir,
-		Flags:    store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag, Plan: *planFlag, Intensity: *intensityFlag},
-	})
+	settings, err := store.ResolveRunFor(cfg, scope)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -155,7 +181,10 @@ func runReview(args []string) int {
 	}
 	reviewOpts.Progress = reviewProgress(os.Stderr, *asJSON || *asMarkdown)
 	reviewOpts.Progress("prepare")
-	input, cleanup, err := source.Prepare(ctx, source.Options{Base: *base, Head: *head})
+	opts.Base, opts.Head = *base, *head
+	opts.SnapshotBackend = cmp.Or(*backend, cfg.SnapshotBackend, "worktree")
+	opts.LayerFS = cfg.LayerFS
+	input, cleanup, err := source.Prepare(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

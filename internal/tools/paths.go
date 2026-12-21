@@ -295,6 +295,21 @@ func (env Env) cleanPath(input string) (string, string, error) {
 	return clean, "", err
 }
 
+// AllowedSnapshotPath accepts only canonical, reviewable repository file names.
+func AllowedSnapshotPath(rel string, sensitive []string) bool {
+	clean, err := cleanRel(rel)
+	if err != nil || rel != clean {
+		return false
+	}
+	key := sensitivePathKey(rel)
+	for _, p := range sensitive {
+		if sensitivePathKey(p) == key {
+			return false
+		}
+	}
+	return true
+}
+
 func deniedPath(p string) bool {
 	return repopath.Denied(p)
 }

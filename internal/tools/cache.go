@@ -7,10 +7,7 @@ import (
 	"time"
 )
 
-type cachedHeadFile struct {
-	content  string
-	fromBase bool
-}
+type cachedHeadFile = FileBlob
 
 type cacheFlight[T any] struct {
 	done     chan struct{}
