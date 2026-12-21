@@ -351,6 +351,23 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 			t.Fatal("role expansion missing")
 		}
 		journeyPreview(t, m, v, f)
+		// The scope page stays mounted behind the dialog. Check the complete impact row inside its content area.
+		title := visibleLabel(t, v, m.Text("discoveryConfirm"), 1164, 1300)
+		cancel := visibleLabel(t, v, m.Text("cancel"), 1164, 1300)
+		added := []string{m.Text("roleContrib"), m.Text("roleFirstContrib"), m.Text("roleFirstTimer"), m.Text("roleNone")}
+		top := title.Y + title.H
+		for _, text := range []string{
+			m.Text("impactPR"),
+			m.Text("repoScopeGlobal") + " · " + m.Text("cfgAuthors"),
+			fmt.Sprintf(m.Text("impactMoreAuthors"), strings.Join(added, m.Text("pickerRoleSep"))),
+			m.Text("cfgEffortAuto") + " · OWNER, MEMBER, COLLABORATOR → " + m.Text("pickerAllRoles"),
+		} {
+			r := visibleLabel(t, v, text, 1164, 1300)
+			if r.X < title.X || r.X+r.W > title.X+title.W || r.Y < top || r.Y+r.H > cancel.Y {
+				t.Fatalf("%q outside the ordered confirmation content: %+v", text, r)
+			}
+			top = r.Y + r.H
+		}
 		click("cancel")
 		if m.confirmAutoPost != nil || !m.cfgDirty || f.saveCalls != 0 || decide().Action != policy.ActionRun {
 			t.Fatal("cancel saved or discarded edits")
