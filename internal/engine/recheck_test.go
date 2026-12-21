@@ -37,6 +37,7 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 		t.Fatal(err)
 	}
 	var stage atomic.Int32
+	var retry atomic.Bool
 	now := h.clock.Now()
 	const cmd = "/margo recheck"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -50,11 +51,11 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			fmt.Fprint(w, `{"id":9,"login":"me"}`)
 			return
 		case "/repos/o/r/collaborators/alice/permission":
-			if n == 5 || n == 8 {
+			if n == 5 || n == 8 || (n >= 11 && !retry.Swap(true)) {
 				fmt.Fprint(w, `{`)
 				return
 			}
-			if n == 6 || n == 7 || n == 9 || n == 10 {
+			if n == 6 || n == 7 || n == 9 || n == 10 || n >= 11 {
 				if n == 7 {
 					permissionBarrier[0]()
 				}
@@ -89,6 +90,27 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 		if (n == 6 || n == 9) && r.URL.Path == "/repos/o/r/pulls/comments" {
 			w.Header().Set("Date", now.Add(11*time.Minute).Format(http.TimeFormat))
 			fmt.Fprint(w, `[]`)
+			return
+		}
+		if n >= 11 {
+			w.Header().Set("Date", now.Add(3*time.Minute).Format(http.TimeFormat))
+			for _, r := range rows {
+				r["updated_at"] = now
+			}
+			add(25, 2, 42, cmd+"\nB")
+			rows[len(rows)-1]["updated_at"] = now.Add(time.Minute)
+			add(29, 2, 43, cmd+"\nA")
+			rows[len(rows)-1]["updated_at"] = now.Add(time.Minute)
+			if n == 11 {
+				rows[len(rows)-1]["updated_at"] = now.Add(2 * time.Minute)
+			}
+			if retry.Load() {
+				add(50, 2, 42, cmd+"\nafter closure")
+				rows[len(rows)-1]["updated_at"] = now.Add(3 * time.Minute)
+			}
+			if err := json.NewEncoder(w).Encode(rows); err != nil {
+				t.Error(err)
+			}
 			return
 		}
 		if n >= 5 {

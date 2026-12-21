@@ -621,3 +621,81 @@ func TestReplyPushAfterModelInput(t *testing.T) {
 	assertSingleFinishedEvent(t, h.store, next.ID)
 	h.expectNoStart()
 }
+
+func TestTargetClosedGroupRetry(t *testing.T) {
+	for i, name := range []string{"newer_time", "same_time_higher_id"} {
+		t.Run(name, func(t *testing.T) {
+			h, c, actor, scan := setupRecheckInbox(t)
+			e := h.engine
+			k := state.NewPRKey("o", "r", 7)
+			scan(0)
+			before := e.book.PublishedPR(k)
+			actor(func() { e.executor = targetExecutor{h.exec} })
+			scan(int32(11 + i))
+			a := h.awaitStarted()
+			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
+			old, ok := b.Request(25)
+			if err != nil || !ok || len(old.Triggers) != 1 || len(b.Pending[29]) != 1 {
+				t.Fatalf("missing pending A before B closes: %v %v", b.Rechecks, err)
+			}
+			status := []string{finding.RecheckResolved, finding.RecheckRebutted}[i]
+			if v := h.finishAndWait(a.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: status}}, Usage: &state.Usage{Output: 7}}); v.Outcome != state.OutcomeSucceeded {
+				t.Fatal(v)
+			}
+			h.cancel()
+			<-e.loopDone
+			e.bgWG.Wait()
+			restarted, book := recoverFinishForTest(t, h)
+			restarted.watcher = e.watcher
+			restarted.executor = e.executor
+			restarted.me = "me"
+			restarted.settings = e.settings
+			restarted.discovery.inventory = e.discovery.inventory
+			restarted.pr(k).obs = e.prs[k].obs
+			h.engine = restarted
+			ctx, cancel := context.WithCancel(t.Context())
+			go restarted.loop(ctx)
+			defer func() { cancel(); <-restarted.loopDone; restarted.bgWG.Wait() }()
+			if err := restarted.call(ctx, func() error { restarted.startReplies(); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			restarted.bgWG.Wait()
+			h.barrier()
+			b, err = followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
+			q, ok := b.Request(29)
+			_, late := b.Request(50)
+			if err != nil || !ok || q.ID != 25 || len(q.Triggers) != 2 || q.Key().CommentID != 29 || late || len(b.Pending[50]) != 0 || len(b.Pending[29]) != 0 {
+				t.Fatalf("retry A found=%v pending=%d late=%v err=%v", ok, len(b.Pending[29]), late, err)
+			}
+			second := h.awaitStarted()
+			final := finding.Recheck{ID: "f2", Status: finding.RecheckOpen, Note: "checked A and B"}
+			if v := h.finishAndWait(second.ID, ExecResult{Rechecks: []finding.Recheck{final}, Usage: &state.Usage{Output: 11}}); v.Outcome != state.OutcomeSucceeded {
+				t.Fatal(v)
+			}
+			if got, ok := book.RecheckResult(k, q.Key()); !ok || got != final {
+				t.Fatal(got)
+			}
+			if _, ok := book.RecheckResult(k, old.Key()); ok {
+				t.Fatal("old result still current")
+			}
+			after := book.PublishedPR(k)
+			if !reflect.DeepEqual(before.Drafts, after.Drafts) || !reflect.DeepEqual(before.Findings[0], after.Findings[0]) {
+				t.Fatal("baseline or other blocker changed")
+			}
+			if err := restarted.call(ctx, func() error {
+				if g, r := restarted.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 18 || r != 18 {
+					t.Error(g, r)
+				}
+				if len(restarted.pendingRechecks(k)) != 0 {
+					t.Error("duplicate retry")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			assertSingleFinishedEvent(t, h.store, a.ID)
+			assertSingleFinishedEvent(t, h.store, second.ID)
+			h.expectNoStart()
+		})
+	}
+}

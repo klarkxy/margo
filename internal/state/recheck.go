@@ -52,7 +52,8 @@ func (k RecheckKey) WithTriggers(triggers []RecheckTrigger) RecheckKey {
 }
 
 func (k RecheckKey) expands(last RecheckKey) bool {
-	if k.GroupID != last.GroupID || k.Head != last.Head || k.Members == last.Members {
+	if k.GroupID <= 0 || k.GroupID != last.GroupID || k.Head != last.Head ||
+		k.DraftID != last.DraftID || k.RootID != last.RootID || k.FindingID != last.FindingID || k.Members == last.Members {
 		return false
 	}
 	var old, next []RecheckTrigger
@@ -114,19 +115,24 @@ func (doc *PRDoc) recheckIndex(key RecheckKey) int {
 				return -1
 			}
 		}
-		if row.Recheck != nil {
-			last := row.Recheck.Consumed
-			if last.RootID == key.RootID && last.DraftID == key.DraftID && key.CompareVersion(last) <= 0 {
-				if key.CompareVersion(last) != 0 || !key.expands(last) {
-					return -1
-				}
-				if row.ClosedByRecheck() {
-					return i
-				}
+		// A pending reply can advance the maximum version or leave it unchanged.
+		// Closed threads only retry a strict extension of the group that closed them.
+		if row.ClosedByRecheck() {
+			if key.expands(row.Recheck.Applied) {
+				return i
 			}
+			return -1
 		}
 		if row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear {
 			return -1
+		}
+		if row.Recheck != nil {
+			last := row.Recheck.Consumed
+			if last.RootID == key.RootID && last.DraftID == key.DraftID {
+				if order := key.CompareVersion(last); order < 0 || order == 0 && !key.expands(last) {
+					return -1
+				}
+			}
 		}
 		return i
 	}
