@@ -253,6 +253,7 @@ type Engine struct {
 	tokenSpends          []tokenSpend
 	polling              bool
 	pollTimer            func() bool
+	replies              replySchedule
 	checkWindow          checkWindow
 	readProbe            *prState
 	reads                *policy.GitHubReadGate

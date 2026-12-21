@@ -224,6 +224,7 @@ func (e *Engine) SetPaused(ctx context.Context, paused bool) error {
 		}
 		if e.paused != paused {
 			e.paused = paused
+			e.stopReplies()
 			e.discovery.pausedGeneration++
 			if !paused {
 				e.discovery.awaitingCoverage = true

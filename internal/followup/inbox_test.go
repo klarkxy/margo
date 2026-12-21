@@ -1,0 +1,181 @@
+package followup
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/sink"
+	"github.com/klarkxy/margo/internal/state"
+)
+
+func replyClient(t *testing.T, handler http.HandlerFunc) *gh.Client {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			t.Errorf("unexpected %s", r.Method)
+		}
+		if r.URL.Path == "/user" {
+			fmt.Fprint(w, `{"id":9,"login":"me"}`)
+			return
+		}
+		handler(w, r)
+	}))
+	t.Cleanup(s.Close)
+	c := &gh.Client{BaseURL: s.URL, HTTP: s.Client()}
+	if _, err := c.CurrentUser(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestReplyRestartAndMovingPages(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := start.Add(24 * time.Hour)
+	var requests atomic.Int32
+	c := replyClient(t, func(w http.ResponseWriter, r *http.Request) {
+		n := requests.Add(1)
+		if n == 1 {
+			fmt.Fprint(w, "[]")
+			return
+		}
+		q := r.URL.Query()
+		if q.Get("since") != start.Add(-time.Minute).Format(time.RFC3339) {
+			t.Errorf("skipped range %v", q)
+		}
+		page2 := q.Get("page") == "2"
+		if n == 3 {
+			if !page2 {
+				t.Error("expected page two")
+			}
+			w.WriteHeader(503)
+			return
+		}
+		// During recovery the first comment moves to the end, displacing
+		// comment 101 onto page one between requests 4 and 5.
+		first, last := 1, 100
+		if page2 {
+			first, last = 1, 1
+		} else {
+			if n >= 6 {
+				first, last = 2, 101
+			}
+			w.Header().Set("Link", "<"+r.URL.RequestURI()+`&page=2>; rel="next"`)
+		}
+		rows := []map[string]any{}
+		for i := first; i <= last; i++ {
+			body := "ordinary reply"
+			if i == 101 {
+				body = "@margo check"
+			}
+			if i == 1 && page2 {
+				body = "edited in the same second"
+			}
+			rows = append(rows, map[string]any{"id": 1000 + i, "in_reply_to_id": 11, "body": body, "created_at": at, "updated_at": at, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7"})
+		}
+		json.NewEncoder(w).Encode(rows)
+	})
+	dir := t.TempDir()
+	open := func() *state.Store {
+		db, err := state.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	doc, _ := fixture()
+	idx := Registered(registeredBook(t, doc), 9, func(state.PRKey) bool { return true })["o/r"]
+	poll := func(now time.Time) error { return Poll(t.Context(), db, c, "me", "o/r", idx, start, now) }
+	if err := poll(start); err != nil {
+		t.Fatal(err)
+	}
+	if err := poll(at); gh.ReadErrorCode(err) != "http_503" {
+		t.Fatalf("page 2: %v", err)
+	}
+	db = open()
+	b, err := LoadInbox(db, c.BaseURL, 9, "o/r")
+	if err != nil || len(b.Pending) != 100 || !b.Since.Equal(start.Add(-time.Minute)) {
+		t.Fatal(err, len(b.Pending), b.Since)
+	}
+	if err := poll(at.Add(5 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	b, err = LoadInbox(open(), c.BaseURL, 9, "o/r")
+	if err != nil || len(b.Pending) != 101 || len(b.Pending[1001]) != 2 || len(b.Pending[1101]) != 1 || b.Pending[1101][0].Body != "@margo check" || requests.Load() != 9 {
+		t.Fatal(err, len(b.Pending), requests.Load())
+	}
+	for id, versions := range b.Pending {
+		if id != 1001 && len(versions) != 1 {
+			t.Errorf("id %d repeated", id)
+		}
+	}
+	t.Logf("GETs %d: initial 1, interrupted 2 (one 503), restart 2 + moving-page verification 4", requests.Load())
+}
+
+func TestReplyFilterAndETag(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var calls atomic.Int32
+	c := replyClient(t, func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 2 {
+			if r.Header.Get("If-None-Match") != `"tag"` {
+				t.Error("missing validator")
+			}
+			w.WriteHeader(304)
+			return
+		}
+		if n == 4 && r.Header.Get("If-None-Match") != "" {
+			t.Error("reused validator across since change")
+		}
+		w.Header().Set("ETag", `"tag"`)
+		var rows []map[string]any
+		for i, root := range []int{11, 77, 11, 11, 11, 11} {
+			created := start
+			if i == 0 {
+				created = start.Add(-time.Hour)
+			}
+			number := 7
+			if i == 3 {
+				number = 8
+			}
+			body := "irrelevant"
+			if i == 5 {
+				body = sink.ResolvedReply("en", "f1", "aaaaaaa", "fixed")
+			}
+			if i == 4 {
+				body = "ordinary"
+			}
+			rows = append(rows, map[string]any{"id": 10 + i, "in_reply_to_id": root, "body": body, "created_at": created, "updated_at": start, "pull_request_url": fmt.Sprintf("http://%s/repos/o/r/pulls/%d", r.Host, number)})
+		}
+		json.NewEncoder(w).Encode(rows)
+	})
+	doc, _ := fixture()
+	idx := Registered(registeredBook(t, doc), 9, func(state.PRKey) bool { return true })["o/r"]
+	db, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		if err := Poll(t.Context(), db, c, "me", "o/r", idx, start, start.Add(time.Duration(i)*5*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := LoadInbox(db, c.BaseURL, 9, "o/r")
+	if err != nil || len(b.Pending) != 1 || len(b.Pending[14]) != 1 || b.Pending[14][0].Body != "ordinary" {
+		t.Fatal(err, b)
+	}
+	if _, err := LoadInbox(db, c.BaseURL, 8, "o/r"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if _, err := LoadInbox(db, c.BaseURL, 9, "o/s"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+}

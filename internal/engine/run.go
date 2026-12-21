@@ -459,6 +459,7 @@ func (e *Engine) runningAttempts() []*runningAttempt {
 
 func (e *Engine) beginShutdown() {
 	e.shutdown = true
+	e.stopReplies()
 	if e.readStop != nil {
 		e.readStop()
 	}

@@ -31,6 +31,7 @@ func (e *Engine) reloadConfig() {
 			pr.cancelChecks()
 			pr.cancelDetail()
 		}
+		e.stopReplies()
 		e.scopeRevision++
 	}
 	e.discovery.revision = revision

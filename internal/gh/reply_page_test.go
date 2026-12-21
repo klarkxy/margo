@@ -1,0 +1,148 @@
+package gh
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const replyQuery = "since=2026-01-01T00%3A00%3A00Z&sort=updated&direction=asc&per_page=100"
+const replyNext = "/repos/o/r/pulls/comments?" + replyQuery + "&page=2"
+const replyRow = `{"id":42,"pull_request_review_id":12,"in_reply_to_id":10,"user":{"id":6,"login":"alice"},"body":"reply","path":"main.go","line":7,"created_at":"2026-01-02T00:00:00Z","updated_at":"2026-01-03T00:00:00Z","pull_request_url":"https://api.github.com/repos/o/r/pulls/9"}`
+
+func TestReplyPage(t *testing.T) {
+	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.Method != "GET" || r.URL.Path != "/repos/o/r/pulls/comments" || q.Get("since") != "2026-01-01T00:00:00Z" || q.Get("sort") != "updated" || q.Get("direction") != "asc" || q.Get("per_page") != "100" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}
+		if q.Get("page") == "2" {
+			if r.Header.Get("If-None-Match") != `"two"` {
+				t.Error("missing page validator")
+			}
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if q.Has("page") || r.Header.Get("If-None-Match") != "" {
+			t.Error("unexpected first page or validator")
+		}
+		w.Header().Set("Link", `<https://api.github.com`+replyNext+`>; rel="next", <https://api.github.com`+replyNext+`>; rel="last"`)
+		w.Header().Set("ETag", `"one"`)
+		fmt.Fprint(w, "["+replyRow+"]")
+	}))
+	defer server.Close()
+	c := realHostTestClient(t, server)
+	page, err := c.ReplyPage(t.Context(), "o/r", since, "", "")
+	if err != nil || page.Next != "https://api.github.com"+replyNext || page.ETag != `"one"` || page.NotModified || len(page.Comments) != 1 {
+		t.Fatalf("page=%+v err=%v", page, err)
+	}
+	want := ReplyComment{PullComment: PullComment{ID: 42, ReviewID: 12, InReplyToID: 10, AuthorID: 6, Author: "alice", Body: "reply", Path: "main.go", Line: 7, CreatedAt: since.Add(24 * time.Hour)}, UpdatedAt: since.Add(48 * time.Hour), Number: 9}
+	b, err := json.Marshal(page.Comments[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored ReplyComment
+	if err := json.Unmarshal(b, &restored); err != nil || restored != want {
+		t.Fatalf("restored=%+v err=%v", restored, err)
+	}
+	second, err := c.ReplyPage(t.Context(), "o/r", since, page.Next, `"two"`)
+	if err != nil || !second.NotModified || second.ETag != `"two"` || len(second.Comments) != 0 {
+		t.Fatalf("second=%+v err=%v", second, err)
+	}
+}
+
+func TestReplyPageRejectsInvalidData(t *testing.T) {
+	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct{ body, link string }{
+		{"null", ""}, {"[null]", ""}, {"[", ""}, {"[" + replyRow + ",{}]", ""},
+		{"[" + strings.Replace(replyRow, "pulls/9", "pulls/0", 1) + "]", ""},
+		{"[" + strings.Replace(replyRow, "updated_at", "missing", 1) + "]", ""},
+		{"[" + replyRow + "]", `<>; rel="next"`},
+	} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if tc.link != "" {
+				w.Header().Set("Link", tc.link)
+			}
+			fmt.Fprint(w, tc.body)
+		}))
+		page, err := realHostTestClient(t, s).ReplyPage(t.Context(), "o/r", since, "", "")
+		s.Close()
+		if err == nil || !reflect.DeepEqual(page, ReplyPage{}) {
+			t.Fatalf("accepted %+v: %+v", tc, page)
+		}
+	}
+}
+
+func TestReplyPageRejectsChangedScope(t *testing.T) {
+	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, next := range []string{"https://example.invalid" + replyNext, strings.Replace(replyNext, "o/r", "o/x", 1), strings.Replace(replyNext, "asc", "desc", 1), strings.Replace(replyNext, "2026", "2025", 1), replyNext + "&page=3", replyNext + "&extra=1", strings.Replace(replyNext, "page=2", "page=1", 1)} {
+		var calls atomic.Int32
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Link", "<"+next+`>; rel="next"`)
+			fmt.Fprint(w, "["+replyRow+"]")
+		}))
+		c := realHostTestClient(t, s)
+		_, linkErr := c.ReplyPage(t.Context(), "o/r", since, "", "")
+		_, resumeErr := c.ReplyPage(t.Context(), "o/r", since, next, "")
+		s.Close()
+		if linkErr == nil || resumeErr == nil || calls.Load() != 1 {
+			t.Fatalf("next=%s link=%v resume=%v calls=%d", next, linkErr, resumeErr, calls.Load())
+		}
+	}
+}
+
+func TestReplyPageSharesReadLimits(t *testing.T) {
+	var calls atomic.Int32
+	var now func() time.Time
+	a, b, _ := pacedServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("X-RateLimit-Remaining", "10")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(now().Unix()+20, 10))
+		fmt.Fprint(w, "[]")
+	})
+	now = a.Scheduler.now
+	ctx := WithReadLimits(t.Context(), time.Second, now)
+	if err := a.do(ctx, "GET", "/user", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err := b.ReplyPage(ctx, "o/r", now(), "", "")
+	f, _ := ReadFailureOf(err)
+	if f.Kind != ReadRateLimit || !f.RetryAt.Equal(now().Add(20*time.Second)) || calls.Load() != 1 {
+		t.Fatalf("failure=%+v err=%v requests=%d", f, err, calls.Load())
+	}
+}
+
+func TestReplyPageRateRecovery(t *testing.T) {
+	var requests atomic.Int32
+	a, b, advance := pacedServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			w.Header().Set("Retry-After", "300")
+			w.WriteHeader(429)
+			return
+		}
+		fmt.Fprint(w, "[]")
+	})
+	since := a.Scheduler.now()
+	ctx := WithReadLimits(t.Context(), time.Second, a.Scheduler.now)
+	_, err := a.ReplyPage(ctx, "o/r", since, "", "")
+	if f, ok := ReadFailureOf(err); !ok || f.Kind != ReadRateLimit || f.Operation != "list_review_comments" {
+		t.Fatal(err, f)
+	}
+	advance(299 * time.Second)
+	if _, err = b.ReplyPage(ctx, "o/s", since, "", ""); err == nil || requests.Load() != 1 {
+		t.Fatal(err, requests.Load())
+	}
+	advance(time.Second)
+	if _, err = a.ReplyPage(ctx, "o/r", since, "", ""); err != nil || requests.Load() != 2 {
+		t.Fatal(err, requests.Load())
+	}
+}

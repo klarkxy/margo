@@ -40,6 +40,8 @@ type Client struct {
 	verifiedLogin    string
 	verifiedToken    string
 	identityVerified bool
+	viewer           Identity
+	viewerToken      string
 
 	mu            sync.Mutex
 	rateRemaining int
@@ -1279,11 +1281,25 @@ type Identity struct {
 }
 
 func (c *Client) CurrentIdentity(ctx context.Context) (Identity, error) {
+	token := c.currentToken()
 	var user Identity
 	if err := c.do(ctx, http.MethodGet, "/user", nil, &user); err != nil {
 		return Identity{}, err
 	}
+	c.identityMu.Lock()
+	c.viewer, c.viewerToken = user, token
+	c.identityMu.Unlock()
 	return user, nil
+}
+
+// ViewerID reuses discovery's /user response only for its original credential.
+func (c *Client) ViewerID(login string) int64 {
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	if login == "" || !strings.EqualFold(c.viewer.Login, login) || c.viewerToken != c.currentToken() {
+		return 0
+	}
+	return c.viewer.ID
 }
 
 func (c *Client) CurrentUser(ctx context.Context) (string, error) {
