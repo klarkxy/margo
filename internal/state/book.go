@@ -464,6 +464,10 @@ func (b *Book) ClaimDraft(id string) (store.Draft, string, error) {
 	_, doc, idx := b.findDraft(id)
 	if doc != nil {
 		draft := doc.Drafts[idx]
+		// Existing intents must remain available for receipt reconciliation.
+		if draft.Status == store.DraftOpen && draft.PublishIntent == nil && len(draft.PendingRechecks) > 0 {
+			return store.Draft{}, "", fmt.Errorf("%w: %s", store.ErrRecheckPending, id)
+		}
 		c, claimed := b.claims[id]
 		active := claimed && c.at >= reclaimBefore
 		if (draft.Status == store.DraftOpen || draft.PublishIntent != nil) && !active {
@@ -671,6 +675,9 @@ func (b *Book) BeginPublish(id, token string, intent store.PublishIntent) (store
 	}
 	if draft.Status != store.DraftOpen || draft.Posted != nil {
 		return store.PublishIntent{}, store.ErrDraftNotOpen
+	}
+	if len(draft.PendingRechecks) > 0 {
+		return store.PublishIntent{}, fmt.Errorf("%w: %s", store.ErrRecheckPending, id)
 	}
 	doc := b.docs[key]
 	pendingID := ""

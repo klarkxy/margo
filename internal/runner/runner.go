@@ -614,9 +614,7 @@ func claimPostError(id string, err error) error {
 	switch {
 	case errors.Is(err, store.ErrDraftPosted):
 		return fmt.Errorf("%w: draft %q has already been posted", ErrRefused, id)
-	case errors.Is(err, store.ErrDraftNotOpen):
-		return fmt.Errorf("%w: %w", ErrRefused, err)
-	case errors.Is(err, store.ErrDraftBusy):
+	case errors.Is(err, store.ErrDraftNotOpen), errors.Is(err, store.ErrDraftBusy), errors.Is(err, store.ErrRecheckPending):
 		return fmt.Errorf("%w: %w", ErrRefused, err)
 	default:
 		return err

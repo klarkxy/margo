@@ -21,6 +21,7 @@ var (
 	ErrDraftPosted    = errors.New("draft already posted")
 	ErrDraftNotOpen   = errors.New("draft is not open")
 	ErrDraftBusy      = errors.New("draft is being posted")
+	ErrRecheckPending = errors.New("draft is waiting for rechecks")
 )
 
 type DraftExcluded struct {

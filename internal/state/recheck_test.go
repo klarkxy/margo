@@ -1,7 +1,9 @@
 package state
 
 import (
+	"errors"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -320,5 +322,70 @@ func TestBookRecheckHandoff(t *testing.T) {
 				t.Fatal("unrelated closed group eligible")
 			}
 		})
+	}
+}
+
+func TestBookRecheckClaimRace(t *testing.T) {
+	b, k, key := recheckBook(t)
+	key.GroupID = 3
+	members := []RecheckTrigger{{CommentID: 3, UpdatedAt: key.UpdatedAt}, {CommentID: 4, UpdatedAt: key.UpdatedAt}}
+	first, expanded := key.WithTriggers(members[:1]), key.WithTriggers(members)
+	row, _ := b.RecheckTarget(k, first)
+	if ok, err := b.ApplyRecheck(k, first, row, finding.Recheck{ID: key.FindingID, Status: finding.RecheckRebutted}, recheckFinish(k, first)); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	d := bookTestDraft()
+	d.HeadSHA = "H2"
+	finish := recheckFinish(k, expanded)
+	finish.ID, finish.Head = "push", d.HeadSHA
+	if err := b.SaveDraftWithRecheckHandoff(&d, finish, nil, []RecheckKey{expanded}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := OpenBook(b.store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, ok := b.RecheckTarget(k, expanded)
+	if !ok {
+		t.Fatal("missing handoff")
+	}
+	final := finding.Recheck{ID: key.FindingID, Status: finding.RecheckOpen, Note: "latest evidence"}
+	finish.ID = "complete"
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			<-start
+			got, token, err := b.ClaimDraft(d.ID)
+			if errors.Is(err, store.ErrRecheckPending) || errors.Is(err, store.ErrDraftBusy) {
+				return
+			}
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer b.ReleaseDraft(d.ID, token)
+			if got.HeadSHA != d.HeadSHA || len(got.PendingRechecks) != 0 || !reflect.DeepEqual(got.Rechecks, []finding.Recheck{final}) {
+				t.Error("claim observed stale draft")
+			}
+		})
+	}
+	close(start)
+	applied, err := b.ApplyRecheck(k, expanded, row, final, finish)
+	wg.Wait()
+	if err != nil || !applied {
+		t.Fatal(applied, err)
+	}
+	reopened, err := OpenBook(b.store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, token, err := reopened.ClaimDraft(d.ID)
+	if err != nil || len(got.PendingRechecks) != 0 || !reflect.DeepEqual(got.Rechecks, []finding.Recheck{final}) {
+		t.Fatal(got, err)
+	}
+	defer reopened.ReleaseDraft(d.ID, token)
+	if _, err := reopened.BeginPublish(d.ID, token, store.PublishIntent{Rechecks: got.Rechecks}); err != nil {
+		t.Fatal(err)
 	}
 }

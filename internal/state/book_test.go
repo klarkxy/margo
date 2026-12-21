@@ -860,3 +860,56 @@ func TestBookListDraftSummariesCopiesRetryDrops(t *testing.T) {
 		t.Fatalf("mutating summary aliased stored RetryDrops: %#v", loaded.RetryDrops)
 	}
 }
+
+func TestBookPendingRecheckPublication(t *testing.T) {
+	for _, phase := range []string{"claim", "begin_after_claim"} {
+		t.Run(phase, func(t *testing.T) {
+			b := openTestBook(t)
+			d := bookTestDraft()
+			k := NewPRKey(d.Owner, d.Repo, d.Number)
+			if err := b.SaveDraft(&d); err != nil {
+				t.Fatal(err)
+			}
+			var token string
+			var err error
+			if phase == "begin_after_claim" {
+				_, token, err = b.ClaimDraft(d.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.PendingRechecks = []string{"f1"}
+			if err := b.SaveDraft(&d); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "claim" {
+				b, err = OpenBook(b.store, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw := func() string {
+				data, err := os.ReadFile(filepath.Join(b.store.Dir(), "prs", k.fileName()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(data)
+			}
+			bytes, version := raw(), b.DraftsVersion()
+			if phase == "claim" {
+				_, token, err = b.ClaimDraft(d.ID)
+				if token != "" {
+					t.Error("pending draft was claimed")
+				}
+			} else {
+				_, err = b.BeginPublish(d.ID, token, store.PublishIntent{})
+			}
+			if !errors.Is(err, store.ErrRecheckPending) {
+				t.Errorf("pending evidence refusal = %v", err)
+			}
+			if raw() != bytes || b.DraftsVersion() != version {
+				t.Error("refusal mutated PR bytes or claims")
+			}
+		})
+	}
+}
