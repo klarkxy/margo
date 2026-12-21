@@ -169,6 +169,61 @@ func (e *Engine) finishTarget(pr *prState, ra *runningAttempt, result ExecResult
 	}
 }
 
+// Snapshot only after an active writer has checkpointed. The actor never waits
+// on the worker, and cancellation releases the worker even during shutdown.
+func (e *Engine) refreshPending(ctx context.Context, pr *prState, ra *runningAttempt) ([]followup.Recheck, error) {
+	for {
+		var pending []followup.Recheck
+		var wait chan struct{}
+		err := e.call(ctx, func() error {
+			if pr.running != ra || ra.cause != "" || ra.version.scope != e.scopeRevision {
+				return context.Canceled
+			}
+			if e.replies.writing[pr.key.FullName()] {
+				wait = make(chan struct{})
+				e.replies.afterWrite = append(e.replies.afterWrite, func() { close(wait) })
+				return nil
+			}
+			pending = e.pendingRechecks(pr.key)
+			ra.attempt.Pending = pending
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if wait == nil {
+			return pending, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-wait:
+		}
+	}
+}
+
+// Evidence arriving after the model's final input belongs to the next target.
+// A draft based on an older snapshot must not close that thread.
+func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft) {
+	if len(pr.rechecks) == 0 {
+		return
+	}
+	for _, q := range latestTargets(e.pendingRechecks(pr.key)) {
+		key := q.Key()
+		if !strings.EqualFold(q.Head, d.HeadSHA) || slices.ContainsFunc(a.Pending, func(p followup.Recheck) bool { return p.Key() == key }) {
+			continue
+		}
+		// Publication will project the current ledger status instead of replaying
+		// a stale decision over the subsequent targeted result.
+		for i, r := range d.Rechecks {
+			if r.ID == q.FindingID {
+				d.Rechecks = slices.Delete(d.Rechecks, i, i+1)
+				break
+			}
+		}
+	}
+}
+
 func consumedRechecks(a Attempt, draft store.Draft) []state.RecheckKey {
 	var keys []state.RecheckKey
 	for _, q := range latestTargets(a.Pending) {

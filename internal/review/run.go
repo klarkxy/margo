@@ -24,6 +24,7 @@ import (
 )
 
 type Options struct {
+	RefreshPrior    func(context.Context) ([]source.PriorFinding, error)
 	Discussions     *tools.Discussions
 	TargetOnly      bool   // Recheck exactly one prior finding in isolation.
 	OriginalHead    string // Commit on which the target was reported.
@@ -267,7 +268,13 @@ func runReview(ctx context.Context, opts Options) (Result, error) {
 	recheckStarted := false
 	recheckCtx, cancelRecheck := context.WithCancel(ctx)
 	defer cancelRecheck()
+	var deferredSurvey *agent.Result
+	recheckCP := cp
 	startRecheck := func(survey *agent.Result) {
+		if opts.RefreshPrior != nil {
+			deferredSurvey = survey
+			return
+		}
 		if len(opts.Input.Prior) == 0 || recheckStarted {
 			return
 		}
@@ -281,7 +288,7 @@ func runReview(ctx context.Context, opts Options) (Result, error) {
 			// Rebuttals require a direct numbered read of the current head.
 			recheckEnv := env
 			recheckEnv.VisibleHead = nil
-			recheckCh <- runRecheckWithCheckpoint(recheckCtx, opts, common, tools.All(recheckEnv), artifacts, cp, addUsage, historyFor)
+			recheckCh <- runRecheckWithCheckpoint(recheckCtx, opts, common, tools.All(recheckEnv), artifacts, recheckCP, addUsage, historyFor)
 		}()
 	}
 	var finalizeOnce sync.Once
@@ -434,6 +441,22 @@ func runReview(ctx context.Context, opts Options) (Result, error) {
 	result.Agents = append(result.Agents, reviewerAgents...)
 	if err != nil {
 		cancelRecheck()
+	}
+	if opts.RefreshPrior != nil && err == nil && !budgetFired() {
+		fresh, refreshErr := opts.RefreshPrior(ctx)
+		if refreshErr != nil {
+			err = refreshErr
+		} else {
+			// A saved recheck or resumed tool turn describes only the original evidence.
+			if RecheckTask(fresh, opts.Language) != RecheckTask(opts.Input.Prior, opts.Language) {
+				recheckCP = nil
+			}
+			input := *opts.Input
+			input.Prior = fresh
+			opts.Input = &input
+			opts.RefreshPrior = nil
+			startRecheck(deferredSurvey)
+		}
 	}
 	var recheckErr error
 	if recheckStarted {

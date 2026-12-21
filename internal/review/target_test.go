@@ -1,6 +1,7 @@
 package review
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -97,5 +98,22 @@ func TestTargetOnlyRequiresOnePrior(t *testing.T) {
 		if _, err := Run(t.Context(), Options{TargetOnly: true, Input: &source.ReviewInput{Prior: prior}, Artifacts: &Artifacts{}}); err == nil {
 			t.Fatalf("accepted %d priors", len(prior))
 		}
+	}
+}
+
+func TestRecheckFreshPrior(t *testing.T) {
+	prior := source.PriorFinding{Finding: findingForTest("target")}
+	input := &source.ReviewInput{Mode: source.ModePR, Diff: &diff.Set{}, Prior: []source.PriorFinding{prior}}
+	client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("submit_rechecks", `{"rechecks":[{"id":"target","status":"open","note":"checked"}]}`)}}
+	res, err := Run(t.Context(), Options{Input: input, Client: client, Model: "fake", Artifacts: &Artifacts{Dir: t.TempDir()}, RefreshPrior: func(context.Context) ([]source.PriorFinding, error) {
+		prior.Replies = []source.ThreadReply{{Body: "late evidence in caller.go:42"}}
+		return []source.PriorFinding{prior}, nil
+	}})
+	if err != nil || len(client.requests) != 1 || len(res.Rechecks) != 1 || res.Usage.Output != 2 {
+		t.Fatal(err, res)
+	}
+	raw, _ := json.Marshal(client.requests[0].Messages)
+	if !strings.Contains(string(raw), "late evidence in caller.go:42") {
+		t.Fatal("recheck missed late evidence")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
@@ -100,6 +101,9 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 		go e.executeTarget(execCtx, cfg, attempt, target)
 		return true
 	}
+	if e.monitorsReplies(pr.key.FullName()) {
+		attempt.RefreshPending = func(ctx context.Context) ([]followup.Recheck, error) { return e.refreshPending(ctx, pr, ra) }
+	}
 	if fact := pr.probeFact; fact != nil && fact.Detail != nil && strings.EqualFold(head, fact.Detail.HeadSHA) {
 		execCtx = runner.WithPreparePR(execCtx, ra.version.host, ra.version.identity, *fact.Detail, fact.Started)
 	}
@@ -150,7 +154,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		return
 	}
 	ra := pr.running
-	if ra.target != nil && result.Err == nil && ra.cause == "" && e.replies.writing[key.FullName()] {
+	if result.Err == nil && ra.cause == "" && e.replies.writing[key.FullName()] {
 		e.replies.afterWrite = append(e.replies.afterWrite, func() { e.finishAttempt(key, id, result) })
 		return
 	}
@@ -222,6 +226,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	if outcome == state.OutcomeSucceeded && result.Draft != nil {
 		draft := *result.Draft
+		e.protectUnread(pr, ra.attempt, &draft)
 		if err := e.book.SaveDraftWithAttemptFinish(&draft, ev, consumedRechecks(ra.attempt, draft)...); err != nil {
 			outcome = state.OutcomeFailed
 			errClass = policy.ErrClassInternal

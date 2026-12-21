@@ -17,6 +17,7 @@ import (
 )
 
 type ReviewOptions struct {
+	RefreshPrior      func(context.Context) ([]source.PriorFinding, error)
 	Discussions       *tools.Discussions
 	TargetOnly        bool
 	OriginalHead      string
@@ -211,6 +212,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			}
 			res, err := review.Run(ctx, review.Options{
 				TargetOnly:      opts.TargetOnly,
+				RefreshPrior:    opts.RefreshPrior,
 				OriginalHead:    opts.OriginalHead,
 				Input:           input,
 				Discussions:     opts.Discussions,

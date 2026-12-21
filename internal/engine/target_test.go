@@ -463,3 +463,161 @@ func TestReplyWriterPushHandoff(t *testing.T) {
 	assertSingleFinishedEvent(t, h.store, a.ID)
 	h.expectNoStart()
 }
+
+func TestTargetExpandedGroup(t *testing.T) {
+	for _, phase := range []string{"running", "finished", "closed"} {
+		t.Run(phase, func(t *testing.T) {
+			h, c, actor, scan := setupRecheckInbox(t)
+			e := h.engine
+			k := state.NewPRKey("o", "r", 7)
+			scan(0)
+			before := e.book.PublishedPR(k)
+			actor(func() { e.executor = targetExecutor{h.exec} })
+			scan(8)
+			a := h.awaitStarted()
+			first := finding.Recheck{ID: "f2", Status: finding.RecheckOpen}
+			if phase != "finished" {
+				first.Status = finding.RecheckRebutted
+			}
+			if phase == "running" {
+				scan(9)
+			}
+			v := h.finishAndWait(a.ID, ExecResult{Rechecks: []finding.Recheck{first}, Usage: &state.Usage{Output: 7}})
+			if phase == "running" {
+				if v.Outcome != state.OutcomeSuperseded {
+					t.Fatalf("old group returned %s", v.Outcome)
+				}
+			} else {
+				if v.Outcome != state.OutcomeSucceeded {
+					t.Fatal(v)
+				}
+				scan(9)
+			}
+			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
+			q, ok := b.Request(29)
+			if err != nil || !ok || len(q.Triggers) != 2 || q.Key().CommentID != 25 {
+				t.Fatalf("missing expanded group: %+v %v", q, err)
+			}
+			actor(func() {
+				if r := e.prs[k].running; r == nil || r.target == nil || len(r.target.request.Triggers) != 2 {
+					t.Error("expanded group not dispatched")
+				}
+			})
+			if t.Failed() {
+				return
+			}
+			second := h.awaitStarted()
+			final := finding.Recheck{ID: "f2", Status: finding.RecheckOpen, Note: "both replies checked"}
+			h.finishAndWait(second.ID, ExecResult{Rechecks: []finding.Recheck{final}, Usage: &state.Usage{Output: 11}})
+			if got, ok := e.book.RecheckResult(k, q.Key()); !ok || got != final {
+				t.Fatal(got)
+			}
+			after := e.book.PublishedPR(k)
+			if !reflect.DeepEqual(before.Drafts, after.Drafts) || !reflect.DeepEqual(before.Findings[0], after.Findings[0]) {
+				t.Fatal("baseline or other blocker changed")
+			}
+			actor(func() {
+				if g, r := e.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 18 || r != 18 {
+					t.Error(g, r)
+				}
+				if len(e.pendingRechecks(k)) != 0 {
+					t.Error("unconsumed group")
+				}
+			})
+			assertSingleFinishedEvent(t, h.store, a.ID)
+			assertSingleFinishedEvent(t, h.store, second.ID)
+			h.expectNoStart()
+		})
+	}
+}
+
+func TestReplyPushFirst(t *testing.T) {
+	for _, status := range []string{finding.RecheckResolved, finding.RecheckOpen} {
+		t.Run(status, func(t *testing.T) {
+			h, _, actor, scan := setupRecheckInbox(t)
+			e := h.engine
+			k := state.NewPRKey("o", "r", 7)
+			scan(0)
+			actor(func() {
+				e.executor = targetExecutor{h.exec}
+				pr := e.prs[k]
+				pr.obs.HeadSHA = "next"
+				pr.obs.HeadSeenAt = h.clock.Now().Add(-time.Hour)
+				e.decideAndDispatch([]state.PRKey{k})
+			})
+			a := h.awaitStarted()
+			if a.Head != "next" || a.Trigger != policy.TriggerWatch || len(a.Pending) != 0 || a.RefreshPending == nil {
+				t.Fatal("expected push before poll")
+			}
+			scan(10)
+			canceled, cancel := context.WithCancel(t.Context())
+			cancel()
+			if pending, err := a.RefreshPending(canceled); err != context.Canceled || pending != nil {
+				t.Fatalf("canceled refresh: %v %v", pending, err)
+			}
+			pending, err := a.RefreshPending(t.Context())
+			if err != nil || len(pending) != 1 || len(pending[0].Triggers) != 2 || pending[0].Head != "next" {
+				t.Fatalf("refresh %+v %v", pending, err)
+			}
+			d := draftFor("o", "r", 7, "next")
+			d.Rechecks = []finding.Recheck{{ID: "f2", Status: status}}
+			v := h.finishAndWait(a.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 17}})
+			saved, err := e.book.LoadDraft(v.DraftID)
+			if err != nil || len(saved.Rechecks) != 1 || saved.Rechecks[0].Status != status {
+				t.Fatal(saved, err)
+			}
+			actor(func() {
+				if len(e.pendingRechecks(k)) != 0 || len(e.watchStarts) != 1 {
+					t.Error("extra recheck")
+				}
+				if g, r := e.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 17 || r != 17 {
+					t.Error(g, r)
+				}
+			})
+			assertSingleFinishedEvent(t, h.store, a.ID)
+			h.expectNoStart()
+		})
+	}
+}
+
+func TestReplyPushAfterModelInput(t *testing.T) {
+	h, _, actor, scan := setupRecheckInbox(t)
+	e := h.engine
+	k := state.NewPRKey("o", "r", 7)
+	scan(0)
+	actor(func() {
+		e.executor = targetExecutor{h.exec}
+		pr := e.prs[k]
+		pr.obs.HeadSHA = "next"
+		pr.obs.HeadSeenAt = h.clock.Now().Add(-time.Hour)
+		e.decideAndDispatch([]state.PRKey{k})
+	})
+	a := h.awaitStarted()
+	if pending, err := a.RefreshPending(t.Context()); err != nil || len(pending) != 0 {
+		t.Fatal(pending, err)
+	}
+	scan(10)
+	d := draftFor("o", "r", 7, "next")
+	d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckResolved}, {ID: "f1", Status: finding.RecheckOpen}}
+	v := h.finishAndWait(a.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 7}})
+	saved, err := e.book.LoadDraft(v.DraftID)
+	if err != nil || len(saved.Rechecks) != 1 || saved.Rechecks[0].ID != "f1" {
+		t.Fatal(saved, err)
+	}
+	next := h.awaitStarted()
+	if next.Trigger != triggerRecheck || next.RequestID != "f2" {
+		t.Fatal(next)
+	}
+	h.finishAndWait(next.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen}}, Usage: &state.Usage{Output: 11}})
+	actor(func() {
+		if len(e.pendingRechecks(k)) != 0 {
+			t.Error("unread evidence lost")
+		}
+		if g, r := e.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 18 || r != 18 {
+			t.Error(g, r)
+		}
+	})
+	assertSingleFinishedEvent(t, h.store, a.ID)
+	assertSingleFinishedEvent(t, h.store, next.ID)
+	h.expectNoStart()
+}

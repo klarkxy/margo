@@ -28,8 +28,19 @@ func recheckTarget(ledger Ledger, rows []store.PRFinding, req PRRequest) (store.
 	}
 	root := d.Posted.RootCommentIDs[q.FindingID]
 	for _, row := range rows {
-		if row.Finding.ID != q.FindingID || row.PostedDraftID != q.DraftID || (row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear) {
+		if row.Finding.ID != q.FindingID || row.PostedDraftID != q.DraftID {
 			continue
+		}
+		if row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear {
+			book, ok := ledger.(interface {
+				RecheckTarget(state.PRKey, state.RecheckKey) (state.FindingEntry, bool)
+			})
+			if !ok {
+				continue
+			}
+			if _, eligible := book.RecheckTarget(key, q.Key()); !eligible {
+				continue
+			}
 		}
 		if (root != 0 && root != q.RootID) || (row.CommentID != 0 && row.CommentID != q.RootID) {
 			break

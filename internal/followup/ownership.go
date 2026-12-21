@@ -41,7 +41,19 @@ type Index struct {
 	Skipped  map[string]string // finding ID or reply:<ID> to diagnostic
 }
 
+func (t Thread) retryOnly() bool {
+	return t.TechnicalStatus == store.PRFindingResolved || t.TechnicalStatus == store.PRFindingRebutted
+}
+
 func (i Index) Lookup(reply gh.PullComment) (Thread, bool) {
+	t, ok := i.lookupPending(reply)
+	if t.retryOnly() {
+		return Thread{}, false
+	}
+	return t, ok
+}
+
+func (i Index) lookupPending(reply gh.PullComment) (Thread, bool) {
 	t, ok := i.roots[reply.InReplyToID]
 	if !ok || reply.ID <= 0 || reply.ID == t.RootID || i.receipts[reply.ID] == t.RootID || sink.IsResolvedReply(reply.Body) {
 		return Thread{}, false
@@ -127,7 +139,7 @@ func Build(doc state.PRDoc, s Snapshot) Index {
 		switch {
 		case s.Ignored[id] || row.Status == store.PRFindingDismissed:
 			idx.Skipped[id] = "locally ignored"
-		case row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear:
+		case row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear && !row.ClosedByRecheck():
 			idx.Skipped[id] = "technical status ineligible"
 		case !ok || id == "" || !strings.EqualFold(row.Repo, k.FullName()) || row.Number != k.Number:
 			idx.Skipped[id] = "missing local publication"

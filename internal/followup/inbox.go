@@ -88,6 +88,9 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 	// need the entire enabled window. All roots share one list request.
 	var since time.Time
 	for root, thread := range idx.roots {
+		if thread.retryOnly() {
+			continue
+		}
 		boundary, ok := b.RootSince[root]
 		if !ok {
 			boundary = b.Enabled
@@ -99,6 +102,9 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 		if since.IsZero() || boundary.Before(since) {
 			since = boundary
 		}
+	}
+	if since.IsZero() {
+		return nil
 	}
 	if !since.Equal(b.Since) {
 		b.ETag = ""
@@ -158,8 +164,10 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 					} else if single && len(current) == 0 && since.Equal(b.Since) {
 						b.ETag = page.ETag
 					}
-					for root := range idx.roots {
-						b.RootSince[root] = b.Since
+					for root, thread := range idx.roots {
+						if !thread.retryOnly() {
+							b.RootSince[root] = b.Since
+						}
 					}
 					return save()
 				}

@@ -29,7 +29,7 @@ func Registered(book *state.Book, viewerID int64, active func(state.PRKey) bool)
 		}
 		rows := make(map[string]state.FindingEntry)
 		for _, row := range doc.Findings {
-			if (row.Status == store.PRFindingOpen || row.Status == store.PRFindingUnclear) && row.Number == k.Number && strings.EqualFold(row.Repo, repo) {
+			if (row.Status == store.PRFindingOpen || row.Status == store.PRFindingUnclear || row.ClosedByRecheck()) && row.Number == k.Number && strings.EqualFold(row.Repo, repo) {
 				rows[row.Finding.ID] = row
 			}
 		}

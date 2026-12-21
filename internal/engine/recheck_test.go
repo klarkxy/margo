@@ -50,11 +50,11 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			fmt.Fprint(w, `{"id":9,"login":"me"}`)
 			return
 		case "/repos/o/r/collaborators/alice/permission":
-			if n == 5 {
+			if n == 5 || n == 8 {
 				fmt.Fprint(w, `{`)
 				return
 			}
-			if n == 6 || n == 7 {
+			if n == 6 || n == 7 || n == 9 || n == 10 {
 				if n == 7 {
 					permissionBarrier[0]()
 				}
@@ -68,6 +68,10 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			fmt.Fprint(w, `{}`)
 			return
 		case "/repos/o/r/pulls/7":
+			if n == 10 {
+				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"next"}}`)
+				return
+			}
 			fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"same"}}`)
 			return
 		case "/repos/o/r/pulls/comments", "/repos/o/r/pulls/7/comments":
@@ -82,7 +86,7 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 		}
 		add(1, 0, 9, "root")
 		add(2, 0, 9, "root")
-		if n == 6 && r.URL.Path == "/repos/o/r/pulls/comments" {
+		if (n == 6 || n == 9) && r.URL.Path == "/repos/o/r/pulls/comments" {
 			w.Header().Set("Date", now.Add(11*time.Minute).Format(http.TimeFormat))
 			fmt.Fprint(w, `[]`)
 			return
@@ -93,6 +97,9 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			}
 			add(29, 2, 43, cmd+"\nolder")
 			rows[len(rows)-1]["updated_at"] = now.Add(time.Minute)
+			if n >= 8 {
+				rows[len(rows)-1]["updated_at"] = now.Add(6 * time.Minute)
+			}
 			add(25, 2, 42, cmd+"\nnewer")
 			rows[len(rows)-1]["updated_at"] = now.Add(8 * time.Minute)
 			w.Header().Set("Date", now.Add(10*time.Minute).Format(http.TimeFormat))

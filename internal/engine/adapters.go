@@ -71,7 +71,7 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		OnFailover:        x.OnFailover,
 	}
 	req := runner.PRRequest{
-		Target: target, Pending: a.Pending,
+		Target: target, Pending: a.Pending, RefreshPending: a.RefreshPending,
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,

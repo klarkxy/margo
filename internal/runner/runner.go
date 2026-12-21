@@ -77,6 +77,7 @@ type Deps struct {
 }
 
 type PRRequest struct {
+	RefreshPending func(context.Context) ([]followup.Recheck, error)
 	// ExpectedHead pins batch reviews to the selected commit.
 	ExpectedHead string
 	Target       *followup.Recheck
@@ -367,6 +368,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	var metaWG sync.WaitGroup
 	var priors []source.PriorFinding
 	var discussionErr error
+	var discussion []gh.PullComment
 	newHead := baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA)
 	if len(priorRows) > 0 && (newHead || len(req.Pending) > 0) {
 		metaWG.Add(1)
@@ -385,6 +387,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 					return
 				}
 			}
+			discussion = comments
 			for _, row := range priorRows {
 				prior, requested := threadPrior(req, pr.HTMLURL, row, comments)
 				if newHead || requested {
@@ -461,7 +464,25 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if d.Tracker != nil {
 		progress = d.Tracker.Stage
 	}
+	var refresh func(context.Context) ([]source.PriorFinding, error)
+	if req.Target == nil && req.RefreshPending != nil && len(priorRows) > 0 && newHead {
+		refresh = func(ctx context.Context) ([]source.PriorFinding, error) {
+			pending, err := req.RefreshPending(ctx)
+			if err != nil {
+				return nil, err
+			}
+			fresh := req
+			fresh.Pending = pending
+			updated := make([]source.PriorFinding, 0, len(priorRows))
+			for _, row := range priorRows {
+				prior, _ := threadPrior(fresh, pr.HTMLURL, row, discussion)
+				updated = append(updated, prior)
+			}
+			return updated, nil
+		}
+	}
 	result, err := executeReview(ctx, d.Config, ReviewOptions{
+		RefreshPrior:      refresh,
 		Discussions:       reviewDiscussions(client, input.PR),
 		TargetOnly:        req.Target != nil,
 		OriginalHead:      originalHead,

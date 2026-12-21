@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/state"
@@ -21,21 +20,11 @@ type Recheck struct {
 	Triggers                 []Trigger
 }
 
-type Trigger struct {
-	CommentID, AuthorID int64
-	UpdatedAt           time.Time
-	Body, Reason        string
-}
+type Trigger = state.RecheckTrigger
 
 func (q Recheck) Key() state.RecheckKey {
-	key := state.RecheckKey{FindingID: q.FindingID, DraftID: q.DraftID, RootID: q.RootID, Head: q.Head}
-	for i, t := range q.Triggers {
-		v := state.RecheckKey{CommentID: t.CommentID, UpdatedAt: t.UpdatedAt.UTC()}
-		if i == 0 || v.CompareVersion(key) > 0 {
-			key.CommentID, key.UpdatedAt = v.CommentID, v.UpdatedAt
-		}
-	}
-	return key
+	key := state.RecheckKey{GroupID: q.ID, FindingID: q.FindingID, DraftID: q.DraftID, RootID: q.RootID, Head: q.Head}
+	return key.WithTriggers(q.Triggers)
 }
 
 func (b Inbox) Request(commentID int64) (Recheck, bool) {
@@ -49,9 +38,9 @@ func (b Inbox) Request(commentID int64) (Recheck, bool) {
 	return Recheck{}, false
 }
 
-const mergeWindow = 5 * time.Minute
+const mergeWindow = state.RecheckMergeWindow
 
-func (b *Inbox) enqueue(thread Thread, head string, t Trigger) {
+func (b *Inbox) mergeGroup(thread Thread, head string, t Trigger) *Recheck {
 	var group *Recheck
 	for i := range b.Rechecks {
 		q := &b.Rechecks[i]
@@ -65,7 +54,11 @@ func (b *Inbox) enqueue(thread Thread, head string, t Trigger) {
 			group = q
 		}
 	}
-	if group != nil {
+	return group
+}
+
+func (b *Inbox) enqueue(thread Thread, head string, t Trigger) {
+	if group := b.mergeGroup(thread, head, t); group != nil {
 		group.Triggers = append(group.Triggers, t)
 		return
 	}
@@ -90,7 +83,7 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 			continue
 		}
 		r := versions[len(versions)-1]
-		thread, ok := idx.Lookup(r.PullComment)
+		thread, ok := idx.lookupPending(r.PullComment)
 		if !ok || thread.PublisherID != viewer || thread.PR.FullName() != repo || thread.PR.Number != r.Number || r.ID != id {
 			continue
 		}
@@ -159,7 +152,7 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 				continue
 			}
 			r := current[row.ID]
-			thread, ok := live.Lookup(r)
+			thread, ok := live.lookupPending(r)
 			delete(b.Pending, row.ID)
 			dirty = true
 			if !ok || r.InReplyToID != row.InReplyToID || r.Body != row.Body || r.AuthorID != row.AuthorID || row.CreatedAt.Before(b.Enabled) {
@@ -169,6 +162,18 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 			if !command {
 				continue
 			}
+			t := Trigger{CommentID: r.ID, AuthorID: r.AuthorID, UpdatedAt: row.UpdatedAt, Body: r.Body, Reason: reason}
+			if thread.retryOnly() {
+				group := b.mergeGroup(thread, pr.HeadSHA, t)
+				if group == nil {
+					continue
+				}
+				expanded := *group
+				expanded.Triggers = append(slices.Clone(group.Triggers), t)
+				if _, ok := book.RecheckTarget(k, expanded.Key()); !ok {
+					continue
+				}
+			}
 			allowed, err := c.CanRecheck(ctx, pr, r)
 			if err != nil {
 				b.Pending[row.ID] = []gh.ReplyComment{row}
@@ -176,7 +181,7 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 				continue
 			}
 			if allowed {
-				b.enqueue(thread, pr.HeadSHA, Trigger{CommentID: r.ID, AuthorID: r.AuthorID, UpdatedAt: row.UpdatedAt, Body: r.Body, Reason: reason})
+				b.enqueue(thread, pr.HeadSHA, t)
 			}
 		}
 	}

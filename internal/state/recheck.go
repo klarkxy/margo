@@ -2,21 +2,80 @@ package state
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/store"
 )
 
+const RecheckMergeWindow = 5 * time.Minute
+
+type RecheckTrigger struct {
+	CommentID, AuthorID int64
+	UpdatedAt           time.Time
+	Body, Reason        string
+}
+
 type RecheckKey struct {
+	GroupID   int64     `json:"group_id,omitempty"`
+	Members   string    `json:"members,omitempty"`
 	FindingID string    `json:"finding_id"`
 	DraftID   string    `json:"draft_id"`
 	Head      string    `json:"head"`
 	RootID    int64     `json:"root_id"`
 	CommentID int64     `json:"comment_id"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// WithTriggers keeps exact evidence comparable across inbox and book reloads.
+func (k RecheckKey) WithTriggers(triggers []RecheckTrigger) RecheckKey {
+	members := slices.Clone(triggers)
+	slices.SortFunc(members, func(a, b RecheckTrigger) int { return cmp.Compare(a.CommentID, b.CommentID) })
+	for i := range members {
+		t := &members[i]
+		t.UpdatedAt = t.UpdatedAt.UTC()
+		v := RecheckKey{CommentID: t.CommentID, UpdatedAt: t.UpdatedAt}
+		if i == 0 || v.CompareVersion(k) > 0 {
+			k.CommentID, k.UpdatedAt = v.CommentID, v.UpdatedAt
+		}
+	}
+	data, err := json.Marshal(members)
+	if err != nil {
+		return RecheckKey{}
+	}
+	k.Members = string(data)
+	return k
+}
+
+func (k RecheckKey) expands(last RecheckKey) bool {
+	if k.GroupID != last.GroupID || k.Head != last.Head || k.Members == last.Members {
+		return false
+	}
+	var old, next []RecheckTrigger
+	if json.Unmarshal([]byte(last.Members), &old) != nil || json.Unmarshal([]byte(k.Members), &next) != nil || len(old) == 0 || len(next) <= len(old) {
+		return false
+	}
+	j := 0
+	for i, t := range next {
+		if t.CommentID <= 0 || (i > 0 && t.CommentID <= next[i-1].CommentID) || k.UpdatedAt.Sub(t.UpdatedAt) >= RecheckMergeWindow || t.UpdatedAt.After(k.UpdatedAt) {
+			return false
+		}
+		if j < len(old) && t == old[j] {
+			j++
+		}
+	}
+	return j == len(old)
+}
+
+func (row FindingEntry) ClosedByRecheck() bool {
+	r := row.Recheck
+	return (row.Status == store.PRFindingResolved || row.Status == store.PRFindingRebutted) &&
+		r != nil && r.Result.Status == row.Status && r.Applied.Members != "" &&
+		r.Applied.Head == row.LastCheckedHead && r.Applied.DraftID == row.PostedDraftID && r.Applied == r.Consumed
 }
 
 // CompareVersion orders replies independently of authorization and polling order.
@@ -55,14 +114,19 @@ func (doc *PRDoc) recheckIndex(key RecheckKey) int {
 				return -1
 			}
 		}
-		if row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear {
-			return -1
-		}
 		if row.Recheck != nil {
 			last := row.Recheck.Consumed
 			if last.RootID == key.RootID && last.DraftID == key.DraftID && key.CompareVersion(last) <= 0 {
-				return -1
+				if key.CompareVersion(last) != 0 || !key.expands(last) {
+					return -1
+				}
+				if row.ClosedByRecheck() {
+					return i
+				}
 			}
+		}
+		if row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear {
+			return -1
 		}
 		return i
 	}

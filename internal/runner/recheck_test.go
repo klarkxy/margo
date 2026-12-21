@@ -83,6 +83,13 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 			}
 			return review.Result{Usage: llm.Usage{Output: 9}, Rechecks: []finding.Recheck{{ID: f.ID, Status: finding.RecheckOpen}}}, nil
 		}
+		if opts.RefreshPrior == nil {
+			t.Fatal("push missing refresh")
+		}
+		refreshed, err := opts.RefreshPrior(t.Context())
+		if err != nil || len(refreshed) != 2 || !strings.Contains(fmt.Sprint(refreshed[0].Replies), "arrived during review") {
+			t.Fatal(refreshed, err)
+		}
 		if opts.TargetOnly || len(in.Known) != 2 || len(in.Prior) != 2 || in.Since != base {
 			t.Fatalf("push context %+v", in)
 		}
@@ -97,6 +104,11 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 		t.Fatalf("stale target: %v", err)
 	}
 	req.Target, req.Pending = nil, []followup.Recheck{q}
+	req.RefreshPending = func(context.Context) ([]followup.Recheck, error) {
+		expanded := q
+		expanded.Triggers = append(expanded.Triggers, followup.Trigger{CommentID: 111, Body: "arrived during review"})
+		return []followup.Recheck{expanded}, nil
+	}
 	res, err = PreparePRReview(t.Context(), deps, req)
 	if err != nil || len(res.Draft.Findings) != 1 || !strings.Contains(res.Draft.Findings[0].Scenario, "https://example.test/o/r/pull/7#discussion_r44") {
 		t.Fatalf("push result %+v, err %v", res, err)
