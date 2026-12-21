@@ -42,7 +42,7 @@ func repoJourney(t *testing.T, lang string, joined, globalPost bool) (*Model, *f
 	}
 	inv := &api.WatchInventory{
 		Login: "reviewer", InventoryVersion: "sample.1", ConfigRevision: "current", State: "complete",
-		Owners:  []api.WatchOwner{{Name: "team", State: "complete"}},
+		Owners:  []api.WatchOwner{{Name: "team", State: "complete", Persistence: "ok"}},
 		Summary: api.WatchSummary{Discovered: 5, InScope: 3, Success: 1, Blocked: 1, NotAttempted: 1},
 		Repos: []api.WatchRepo{
 			{Name: "team/core", InScope: true, WatchMode: "include", ScopeReason: "explicit_include", Scan: "success", ReadPulls: "available", OpenCount: new(0), WriteReview: "allowed"},
@@ -465,8 +465,33 @@ func repoJourneyViews(t *testing.T) {
 	}
 }
 
+type ownerPreviewClient struct {
+	*fakeClient
+	requestedOwners []string
+}
+
+func (f *ownerPreviewClient) PreviewWatch(ctx context.Context, cfg store.Config, revision string) (api.WatchPreview, error) {
+	p, err := f.fakeClient.PreviewWatch(ctx, cfg, revision)
+	if err != nil {
+		return p, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requestedOwners = slices.Clone(cfg.Watch.Owners)
+	for _, name := range cfg.Watch.Owners {
+		if !slices.ContainsFunc(f.inventory.Owners, func(o api.WatchOwner) bool {
+			return strings.EqualFold(o.Name, name) && o.State == "complete" && o.Persistence == "ok"
+		}) {
+			p.UnknownOwners = append(p.UnknownOwners, name)
+		}
+	}
+	return p, nil
+}
+
 func checkRepoWindow(t *testing.T, dir, name, lang string, mode, w, h int) {
 	m, f := repoJourney(t, lang, true, true)
+	service := &ownerPreviewClient{fakeClient: f}
+	m.client = service
 	m.SetThemeMode(mode)
 	v := ui.NewTester(m.View, w, h)
 	show := func(state string, want ...string) {
@@ -553,14 +578,34 @@ func checkRepoWindow(t *testing.T, dir, name, lang string, mode, w, h int) {
 	}
 	m.openRepoList("team/blocked")
 	show("blocked", m.Text("overviewReadDenied"))
-	m.cfgForm.WatchOwners = "team, missing"
-	m.stageConfigEdit()
-	f.preview.UnknownOwners = []string{"missing"}
+	click("repoDiscoveryTab")
+	for _, a := range v.AccessAll() {
+		if a.Role == ui.RoleTextField && a.Placeholder == "org-or-user" && !a.Disabled && !a.Offscreen && a.Value == "team" {
+			b := a.Bounds
+			v.ClickAt(b.X+b.W/2, b.Y+b.H/2)
+			break
+		}
+	}
+	if active, _ := v.TextInputActive(); !active {
+		t.Fatal("source editor did not receive focus")
+	}
+	v.Key(ui.Cmd, ui.KeyA)
+	const rawOwners = "team, TEAM,  missing"
+	v.Type(rawOwners)
+	v.Frame()
 	journeyPreview(t, m, v, f)
-	show("confirm", fmt.Sprintf(m.Text("impactCounts"), "0", "0"),
-		m.Text("discoveryUnknownOwners")+" · missing · "+m.Text("impactDiscover"))
+	service.mu.Lock()
+	owners := slices.Clone(service.requestedOwners)
+	service.mu.Unlock()
+	if !slices.Equal(owners, []string{"team", "missing"}) {
+		t.Fatalf("PreviewWatch received owners %q", owners)
+	}
+	warning := m.Text("discoveryUnknownOwners") + " · missing · " + m.Text("impactDiscover")
+	show("confirm", fmt.Sprintf(m.Text("impactCounts"), "0", "0"), warning)
+	visibleLabel(t, v, warning, float32(w), float32(h))
 	click("cancel")
-	if m.confirmAutoPost != nil || f.saveCalls != 0 {
-		t.Fatal("cancel failed")
+	if m.confirmAutoPost != nil || f.saveCalls != 0 || !m.cfgDirty ||
+		m.cfgForm.WatchOwners != rawOwners || !slices.Equal(f.cfgSnapshot().Watch.Owners, []string{"team"}) {
+		t.Fatal("cancel saved changes or lost the source draft")
 	}
 }
