@@ -1,0 +1,242 @@
+package review
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/ptc"
+	"github.com/klarkxy/margo/internal/ptcworker"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/tools"
+)
+
+type fakeExecutor struct {
+	probes, calls int
+	reason        string
+	fail          bool
+}
+
+func (f *fakeExecutor) Probe(context.Context) error {
+	f.probes++
+	if f.reason != "" {
+		return errors.New(f.reason)
+	}
+	return nil
+}
+func (f *fakeExecutor) Reason() string { return f.reason }
+func (f *fakeExecutor) Execute(_ context.Context, _ json.RawMessage, _ ptcworker.Host, state map[string]json.RawMessage) (ptc.Result, error) {
+	f.calls++
+	if f.fail {
+		f.reason = "worker isolation lost"
+		return ptc.Result{}, errors.New(f.reason)
+	}
+	if f.calls == 1 {
+		return ptc.Result{Stores: map[string]json.RawMessage{"key": json.RawMessage(`42`)}, Emits: []json.RawMessage{json.RawMessage(`true`)}}, nil
+	}
+	return ptc.Result{Emits: []json.RawMessage{state["key"]}}, nil
+}
+
+func checkCatalog(t *testing.T, req llm.Request, common CommonPrompts, enabled bool) {
+	t.Helper()
+	native := tools.All(tools.Env{Outputs: &agent.OutputStore{}})
+	want := common.System
+	if enabled {
+		native = append(native, &scriptTool{})
+		want += "\n\n" + template("ptc.md")
+	}
+	if req.System != want || strings.Contains(req.System, "run_code") != enabled || len(req.Tools) != len(native) {
+		t.Fatalf("wrong system or catalog for enabled=%v, tools=%d", enabled, len(req.Tools))
+	}
+	for i, tool := range native {
+		got := req.Tools[i]
+		if got.Name != tool.Name() || got.Description != tool.Description() || string(got.Schema) != string(tool.Schema()) {
+			t.Fatalf("tool %d = %s, want %s", i, got.Name, tool.Name())
+		}
+	}
+	parts := req.Messages[0].Parts
+	if len(parts) < 2 || parts[0].Text != common.Repository || parts[1].Text != common.Change || !parts[1].Cache {
+		t.Fatal("changed repository/change prefix or missing L2 cache mark")
+	}
+}
+
+func TestPTCCatalog(t *testing.T) {
+	in := surveyTestInput(t)
+	common := BuildCommon(in, "zh")
+	var ids []string
+	for _, mode := range []string{"off", "on", "unavailable"} {
+		f := &fakeExecutor{}
+		if mode == "unavailable" {
+			f.reason = "no isolation"
+		}
+		s := &surveyRoleStreamer{}
+		result, err := Run(t.Context(), Options{Input: in, Client: s, Model: "fake", PTC: mode != "off", PTCSession: &PTCSession{executor: f}})
+		if err != nil || len(s.requests) != 4 || result.PTC.Enabled != (mode == "on") || result.PTC.Reason != f.reason || result.PTC.Requested != (mode != "off") || (f.probes == 0) != (mode == "off") {
+			t.Fatalf("%s: %+v %v probes=%d", mode, result.PTC, err, f.probes)
+		}
+		data, err := os.ReadFile(filepath.Join(result.LogDir, "ptc.json"))
+		var status PTCStatus
+		if err != nil || json.Unmarshal(data, &status) != nil || status != result.PTC {
+			t.Fatalf("status %s %v", data, err)
+		}
+		for _, req := range s.requests {
+			checkCatalog(t, req, common, mode == "on")
+			if !reflect.DeepEqual(req.Tools, s.requests[0].Tools) {
+				t.Fatal("catalog drift")
+			}
+		}
+		ids = append(ids, s.requests[0].SessionID)
+	}
+	if ids[0] == ids[1] || ids[0] != ids[2] {
+		t.Fatalf("effective mode fingerprints %v", ids)
+	}
+}
+
+func ptcCall(id, name, args string) []llm.Event {
+	return []llm.Event{
+		{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: id, Name: name}},
+		{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: args}},
+		{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
+		{Kind: llm.EventDone, StopReason: "tool_use"},
+	}
+}
+func TestPTCTurnsAndFallback(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		in := surveyTestInput(t)
+		in.Diff.Files = in.Diff.Files[:1]
+		if err := os.WriteFile(filepath.Join(in.RepoDir, "extra.go"), []byte("package extra\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		f := &fakeExecutor{fail: fail}
+		o := Options{Input: in, Model: "fake", PTC: true, PTCSession: &PTCSession{executor: f}}
+		var requests []llm.Request
+		o.Client = &routeStreamer{handler: func(req llm.Request) []llm.Event {
+			requests = append(requests, req)
+			o.PTC = false
+			switch len(requests) {
+			case 1:
+				return ptcCall("s1", "run_code", `{"code":"store('key',42);emit(true)"}`)
+			case 2:
+				if !fail {
+					return ptcCall("s2", "run_code", `{"code":"emit(load('key'))"}`)
+				}
+				return ptcCall("native", "read_file", `{"path":"extra.go"}`)
+			default:
+				return terminalEvents("", `{"findings":[]}`)
+			}
+		}}
+		res, err := Run(t.Context(), o)
+		if err != nil || len(requests) != 3 || f.calls == 0 || !res.PTC.Enabled {
+			t.Fatalf("calls=%d requests=%d status=%+v %v", f.calls, len(requests), res.PTC, err)
+		}
+		for _, req := range requests {
+			checkCatalog(t, req, BuildCommon(in, "zh"), true)
+		}
+		last := func(i int) string { ms := requests[i].Messages; return ms[len(ms)-1].Parts[0].ToolResult.Content }
+		if fail {
+			if !strings.Contains(last(1), f.reason) || !strings.Contains(last(1), "native") || !strings.Contains(last(2), "package extra") || res.PTC.Reason == "" {
+				t.Fatalf("fallback %q %q", last(1), last(2))
+			}
+		} else if !strings.Contains(last(2), "42") {
+			t.Fatal(last(2))
+		}
+		o.Plan = "groups"
+		res, err = Run(t.Context(), o)
+		if err != nil || res.PTC.Enabled || f.probes != 1 {
+			t.Fatalf("next review %+v %v", res.PTC, err)
+		}
+		checkCatalog(t, requests[3], BuildCommon(in, "zh"), false)
+	}
+}
+
+func TestPTCGroupAndRecheck(t *testing.T) {
+	in := surveyTestInput(t)
+	in.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
+	common := BuildCommon(in, "zh")
+	client := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		checkCatalog(t, req, common, true)
+		parts := req.Messages[len(req.Messages)-1].Parts
+		if strings.Contains(parts[len(parts)-1].Text, "rechecker") {
+			return terminalEvents("", `{"rechecks":[{"id":"f1","status":"resolved","note":"fixed"}]}`)
+		}
+		return terminalEvents("", `{"findings":[]}`)
+	}}
+	res, err := Run(t.Context(), Options{Input: in, Model: "fake", Plan: "groups", Client: client, PTC: true, PTCSession: &PTCSession{executor: &fakeExecutor{}}})
+	if err != nil || len(res.Rechecks) != 1 || res.Rechecks[0].Status != "resolved" || len(res.Agents) < 2 {
+		t.Fatalf("%+v %v", res.Agents, err)
+	}
+}
+
+func TestPTCCheckpointModesAndFailover(t *testing.T) {
+	in := surveyTestInput(t)
+	common := BuildCommon(in, "zh")
+	o := Options{Input: in, Model: "primary", Checkpoints: NewCheckpointStore(t.TempDir()), RetryIncomplete: true}
+	f := &fakeExecutor{}
+	o.PTCSession = &PTCSession{executor: f}
+	for _, enabled := range []bool{false, true} {
+		s := &checkpointTestStreamer{failD2Turn2: true, protocol: llm.ProtocolAnthropic}
+		o.PTC = enabled
+		o.Client = s
+		if _, err := Run(t.Context(), o); err == nil || s.surveyCalls != 1 || s.planCalls != 1 || s.d1Calls != 1 {
+			t.Fatalf("mode %v reused a different checkpoint: survey=%d planner=%d d1=%d err=%v", enabled, s.surveyCalls, s.planCalls, s.d1Calls, err)
+		}
+		for _, req := range s.requests {
+			checkCatalog(t, req, common, enabled)
+		}
+	}
+	backup := &checkpointTestStreamer{protocol: llm.ProtocolOpenAIResponses}
+	o.Client = backup
+	o.Model = "backup"
+	o.RetryIncomplete = false
+	if _, err := Run(t.Context(), o); err != nil || len(backup.requests) != 2 || backup.surveyCalls != 0 || backup.planCalls != 0 || backup.d1Calls != 0 || f.probes != 1 {
+		t.Fatalf("failover: requests=%d probes=%d err=%v", len(backup.requests), f.probes, err)
+	}
+	for _, req := range backup.requests {
+		checkCatalog(t, req, common, true)
+	}
+}
+
+func TestPTCWorkerReview(t *testing.T) {
+	in := surveyTestInput(t)
+	in.Diff.Files = in.Diff.Files[:1]
+	for _, name := range []string{"alpha", "beta"} {
+		if err := os.WriteFile(filepath.Join(in.RepoDir, name+".go"), []byte("package "+name+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &sequenceStreamer{responses: [][]llm.Event{
+		ptcCall("a", "run_code", `{"code":"const r=batch(inputs.paths.map(path=>({tool:'read_file',args:{path}})));store('paths',r.map(p=>p.items[0].path));emit(r.length)","inputs":{"paths":["alpha.go","beta.go"]}}`),
+		ptcCall("missing", "run_code", `{"code":"emit(load('absent').length)"}`),
+		ptcCall("b", "run_code", `{"code":"emit(load('paths')); load('absent')"}`),
+		terminalEvents("", `{"findings":[]}`),
+	}}
+	res, err := Run(t.Context(), Options{Input: in, Model: "fake", PTC: true, Client: s, Checkpoints: NewCheckpointStore(t.TempDir())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.PTC.Enabled {
+		if runtime.GOOS == "windows" {
+			t.Fatal(res.PTC)
+		}
+		t.Skip(res.PTC.Reason)
+	}
+	if len(s.requests) != 4 {
+		t.Fatalf("requests=%d", len(s.requests))
+	}
+	ms := s.requests[3].Messages
+	if !strings.Contains(ms[4].Parts[0].ToolResult.Content, agent.PTCRequery) {
+		t.Fatal(ms[4])
+	}
+	got := ms[len(ms)-1].Parts[0].ToolResult.Content
+	if !strings.Contains(got, `["alpha.go","beta.go"]`) || !strings.Contains(got, agent.PTCRequery) {
+		t.Fatalf("read=%s load=%s", ms[2].Parts[0].ToolResult.Content, got)
+	}
+}

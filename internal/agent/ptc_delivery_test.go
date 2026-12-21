@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"unicode/utf8"
@@ -317,4 +318,23 @@ func TestPTCConcurrentDeliveryBudget(t *testing.T) {
 			t.Fatalf("%v %v balance=%d reads=%d", a, b, d.budget.remaining, d.reads)
 		}
 	})
+}
+
+func TestPTCConcurrentReadAccounting(t *testing.T) {
+	cfg := RunConfig{Tools: []Tool{deliveryRead{stubTool{"grep", `{"items":[]}`}}}}
+	d := cfg.NewPTCDelivery()
+	h := d.Host()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if _, err := h.Call(t.Context(), "grep", json.RawMessage(`{}`)); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	p := d.Finish(t.Context(), "id", ptc.Result{Emits: []json.RawMessage{json.RawMessage(`true`)}}, nil)
+	if !strings.Contains(p.ToolResult.Content, "reads=8 ") {
+		t.Fatal(p.ToolResult)
+	}
 }

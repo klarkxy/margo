@@ -24,6 +24,16 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func ptcOverride(fs *flag.FlagSet, value *bool) *bool {
+	var override *bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "ptc" {
+			override = value
+		}
+	})
+	return override
+}
+
 func printExcluded(excluded []sink.ExcludedFile) {
 	if len(excluded) == 0 {
 		return
@@ -97,6 +107,7 @@ func runReview(args []string) int {
 	verbose := fs.Bool("v", false, "verbose output")
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
+	ptc := fs.Bool("ptc", false, "enable programmatic tool calling")
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
 	timeoutFlag := fs.String("timeout", "", "active review time limit (time waiting for a worker slot does not count)")
 	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, or heavy")
@@ -143,7 +154,7 @@ func runReview(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	scope := store.RunScope{Flags: store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag, Plan: *planFlag, Intensity: *intensityFlag}}
+	scope := store.RunScope{Flags: store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag, Plan: *planFlag, PTC: ptcOverride(fs, ptc), Intensity: *intensityFlag}}
 	if opts.LayerFSProject == "" {
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -171,6 +182,7 @@ func runReview(args []string) int {
 		EffortSource: settings.EffortSource,
 		Language:     settings.Language,
 		Plan:         settings.Plan,
+		PTC:          settings.PTC,
 		Intensity:    settings.Intensity,
 		ModelSource:  settings.ModelSource,
 		IdleTimeout:  settings.IdleTimeout,

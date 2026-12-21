@@ -83,8 +83,8 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprint(os.Stderr, `Usage:
-  margo review [--snapshot-backend BACKEND] [--layerfs-project STORE/PROJECT [--layerfs-branch BRANCH] [--layerfs-root DIR]] [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--fresh]
-  margo pr <owner/repo#N | PR URL> [--snapshot-backend BACKEND] [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh]
+  margo review [--snapshot-backend BACKEND] [--layerfs-project STORE/PROJECT [--layerfs-branch BRANCH] [--layerfs-root DIR]] [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--ptc=true|false] [--intensity light|medium|heavy] [--timeout DURATION] [--fresh]
+  margo pr <owner/repo#N | PR URL> [--snapshot-backend BACKEND] [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--ptc=true|false] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh]
   margo drafts [--all] [draft ID] [--json]
   margo drafts preview <draft ID> [--drop finding-id[,finding-id...]] [--json]
   margo post <draft ID> [--reconcile | [--drop finding-id[,finding-id...]] [--yes]] [--json]

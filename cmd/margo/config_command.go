@@ -142,6 +142,7 @@ func runConfigExplain(args []string) int {
 	effort := fs.String("effort", "", "effort override")
 	timeout := fs.String("timeout", "", "timeout override")
 	intensity := fs.String("intensity", "", "intensity override")
+	ptc := fs.Bool("ptc", false, "enable programmatic tool calling")
 	plan := fs.String("plan", "", "plan override")
 	jsonOut := fs.Bool("json", false, "json output")
 	if err := fs.Parse(args); err != nil {
@@ -161,7 +162,7 @@ func runConfigExplain(args []string) int {
 		return 1
 	}
 	scope := store.ExplainScope{RepoIndex: -1, PersonIndex: -1}
-	scope.Flags = store.RunFlags{Model: *model, Effort: *effort, Timeout: *timeout, Plan: *plan, Intensity: *intensity}
+	scope.Flags = store.RunFlags{Model: *model, Effort: *effort, Timeout: *timeout, Plan: *plan, PTC: ptcOverride(fs, ptc), Intensity: *intensity}
 	if *repoName != "" {
 		owner, repo, ok := runner.SplitRepoName(*repoName)
 		if !ok || !store.ValidRepoName(*repoName) {

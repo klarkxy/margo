@@ -63,7 +63,7 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 	}
 	req := runner.PRRequest{
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
-		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan,
+		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan, PTC: a.Params.PTC,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
 		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
 	}

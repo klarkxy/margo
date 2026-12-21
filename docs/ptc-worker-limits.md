@@ -1,6 +1,8 @@
 # PTC worker resource limits
 
-P03 protects the private protocol probe. Production `run_code` stays disabled. The service integration must create one `*ptcworker.Review` per review and pass that pointer to all its agents and retries. `Review.Run` returns a result only after a clean protocol end and process exit. `Review.Stats()` snapshots cumulative usage, successes, script failures, cancellations, exhausted budgets, host failures, unavailable isolation and capacity rejections. `LastError` is a category or budget reason. The returned error carries the platform detail.
+Experimental `run_code` defaults to off. Set `"ptc": true` in the global configuration or pass `--ptc` to `margo review` or `margo pr`. Use `--ptc=false` for a native-only run. Remove the setting or save it as false before rolling back. Each review records its requested and effective mode and any isolation failure in `ptc.json`. All agents and model retries share a single probe and worker budget. If the probe fails, the catalog stays native. A later isolation failure leaves the catalog intact and directs the model to native reads.
+
+`Review.Run` returns a result only after a clean protocol end and process exit. `Review.Stats()` snapshots cumulative usage, successes, script failures, cancellations, exhausted budgets, host failures, unavailable isolation and capacity rejections. `LastError` is a category or budget reason. The returned error carries the platform detail.
 
 ## Admission and memory
 

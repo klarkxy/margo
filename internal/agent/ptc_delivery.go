@@ -234,13 +234,27 @@ func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, 
 	}
 	d.finished = true
 	if runErr != nil || ctx.Err() != nil {
-		return fail("PTC execution failed; retry with a smaller read")
+		if errors.Is(runErr, ptcworker.ErrBusy) || errors.Is(runErr, ptcworker.ErrBudget) {
+			return fail("run_code capacity or budget exhausted. Continue with native tools.")
+		}
+		if runErr != nil {
+			if worker, ok := findTool(d.cfg.Tools, "run_code").(interface{ Reason() string }); ok && worker.Reason() != "" {
+				return fail("run_code unavailable: " + worker.Reason() + ". Continue with native tools.")
+			}
+			if result.Missing {
+				return fail(PTCRequery)
+			}
+		}
+		return fail("PTC execution failed. Continue with native tools or narrow the query.")
 	}
 	if len(result.Emits) == 0 {
 		return fail("PTC requires an explicit emit")
 	}
 	var out strings.Builder
 	out.WriteString(coverage + " Use native read_file for unverified evidence.\n")
+	if result.Missing {
+		out.WriteString(PTCRequery + "\n")
+	}
 	var windows []ReadWindow
 	limit := min(ptcEmitLimit, d.budget.remaining)
 	for _, raw := range result.Emits {
