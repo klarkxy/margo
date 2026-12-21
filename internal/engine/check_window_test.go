@@ -399,3 +399,55 @@ func TestChecksWindowCanceledProbeWakesEarlierWaiter(t *testing.T) {
 		t.Fatalf("reads=%v", h.watcher.checksKeys)
 	}
 }
+
+func TestChecksWindowDispatchesExpiredPending(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 2
+	h.cfg.Watch.WaitForChecks = new(true)
+	h.cfg.Watch.Limits.PerHour = 1
+	h.watcher.checksState = gh.ChecksFailed
+	h.watcher.checksGate = make(chan struct{})
+	h.start()
+	defer h.stop()
+	h.awaitPollStarted()
+	e, now := h.engine, h.clock.Now()
+	if err := e.call(h.ctx, func() error {
+		for n, sha := range []string{"retry", "due", "later"} {
+			key := state.NewPRKey("o", "r", n+1)
+			e.observeOpenPull(key, openPull(n+1, "me", sha), now.Add(-policy.ChecksPendingLimit+time.Second))
+			p := e.prs[key]
+			p.checksSha = sha
+			p.checks = policy.RecordChecks(nil, gh.ChecksPending, nil, now.Add(-10*time.Minute))
+			if n == 0 {
+				p.checks = policy.RecordChecks(nil, gh.ChecksFailed, nil, now.Add(-11*time.Minute))
+			}
+		}
+		e.decideAndDispatch(nil)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-h.watcher.checksStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing active retry")
+	}
+	// The clock reaches the pending deadline while its timer callback is still queued.
+	h.clock.mu.Lock()
+	h.clock.now = now.Add(time.Second)
+	h.clock.mu.Unlock()
+	close(h.watcher.checksGate)
+	select {
+	case a := <-h.exec.started:
+		if a.Head != "due" {
+			t.Fatalf("started %s first", a.Head)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("no dispatch before timer callback: %+v", e.Snapshot().PRs[1])
+	}
+	h.advance(0)
+	h.barrier()
+	if s := e.Snapshot(); s.Running != 1 || len(e.Attempts("", 10)) != 1 || s.PRs[2].Reason != policy.ReasonQuotaHour || h.watcher.checksCallCount() != 1 {
+		t.Fatalf("running=%d later=%+v reads=%d", s.Running, s.PRs[2], h.watcher.checksCallCount())
+	}
+}

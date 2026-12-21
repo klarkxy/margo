@@ -47,9 +47,10 @@ func nextCheck(queue []*prState, last string) int {
 	return best
 }
 
-func (e *Engine) planChecks(keys []state.PRKey, now time.Time) {
+// A newly ready PR needs dispatch or counts against the reserve on the next pass.
+func (e *Engine) planChecks(keys []state.PRKey, now time.Time) bool {
 	if e.paused || !e.settings.WaitForChecks {
-		return
+		return false
 	}
 	w := &e.checkWindow
 	slots := max(0, e.concurrency()-e.runningCount()) + 1
@@ -85,11 +86,11 @@ func (e *Engine) planChecks(keys []state.PRKey, now time.Time) {
 	}
 	// Due rechecks have their own single lane. Pending heads don't reserve
 	// review capacity while asleep, even when every review slot is busy.
-	e.fillChecks(retries, retrySlots, &w.lastRetry, now)
-	e.fillChecks(fresh, slots, &w.lastFresh, now)
+	return e.fillChecks(retries, retrySlots, &w.lastRetry, now) ||
+		e.fillChecks(fresh, slots, &w.lastFresh, now)
 }
 
-func (e *Engine) fillChecks(queue []*prState, slots int, last *string, now time.Time) {
+func (e *Engine) fillChecks(queue []*prState, slots int, last *string, now time.Time) bool {
 	for slots > 0 && len(queue) > 0 {
 		i := nextCheck(queue, *last)
 		p := queue[i]
@@ -98,6 +99,9 @@ func (e *Engine) fillChecks(queue []*prState, slots int, last *string, now time.
 		// quota change, cooldown or the end of their retry lifetime.
 		d := policy.Decide(e.input(p, now))
 		e.applyDecision(p, d, now)
+		if p.ready {
+			return true
+		}
 		if !p.decision.NeedChecks {
 			continue
 		}
@@ -109,7 +113,7 @@ func (e *Engine) fillChecks(queue []*prState, slots int, last *string, now time.
 		}
 		if status.Probe {
 			if e.readProbe != nil {
-				return
+				return false
 			}
 			e.readProbe = p
 		}
@@ -117,6 +121,7 @@ func (e *Engine) fillChecks(queue []*prState, slots int, last *string, now time.
 		e.joinCheck(p)
 		slots--
 	}
+	return false
 }
 
 func (e *Engine) joinCheck(p *prState) {

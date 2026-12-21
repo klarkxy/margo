@@ -307,6 +307,15 @@ func (e *Engine) dispatch(now time.Time) {
 		keys = append(keys, k)
 	}
 	prKeyOrder(keys)
+	e.dispatchReady(keys, now)
+	// Planning can consume a pending deadline before its timer callback.
+	// Dispatch before reserving more reads against the old capacity.
+	for e.planChecks(keys, now) {
+		e.dispatchReady(keys, now)
+	}
+}
+
+func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 	watchStarted := false
 	for e.runningCount() < e.concurrency() {
 		var pick *prState
@@ -346,7 +355,6 @@ func (e *Engine) dispatch(now time.Time) {
 			e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
 		}
 	}
-	e.planChecks(keys, now)
 }
 
 func attemptClass(d policy.Decision) int {
