@@ -231,7 +231,7 @@ func (e *Engine) restoreDeferredPublications() {
 	for _, id := range e.order {
 		view := e.attempts[id]
 		if view == nil || view.Publish == nil || view.Publish.Status != PublicationDeferred ||
-			view.DraftID == "" || view.Trigger != policy.TriggerWatch {
+			view.DraftID == "" || (view.Trigger != policy.TriggerWatch && view.Trigger != triggerRecheck) {
 			continue
 		}
 		key, err := state.ParsePRKey(view.PR)
@@ -239,7 +239,7 @@ func (e *Engine) restoreDeferredPublications() {
 			continue
 		}
 		e.deferredDrafts()[id] = deferredPublication{
-			key: key, draftID: view.DraftID, head: view.Head, trigger: view.Trigger,
+			key: key, draftID: view.DraftID, head: view.Head, trigger: policy.TriggerWatch,
 		}
 	}
 }

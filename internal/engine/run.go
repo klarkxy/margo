@@ -83,6 +83,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		}
 		pr := e.pr(key)
 		if view.Trigger == triggerRecheck {
+			e.indexDraft(view)
 			return
 		}
 		e.indexFinishedAttempt(pr, view)

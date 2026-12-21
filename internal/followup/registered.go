@@ -35,11 +35,11 @@ func Registered(book *state.Book, viewerID int64, active func(state.PRKey) bool)
 		}
 		for _, d := range doc.Drafts {
 			p := d.Posted
-			if d.ID == "" || p.ReviewID <= 0 || state.NewPRKey(d.Owner, d.Repo, d.Number) != k {
+			if d.ID == "" || state.NewPRKey(d.Owner, d.Repo, d.Number) != k {
 				continue
 			}
 			maps.Copy(idx.receipts, p.ReplyIDs)
-			if p.PublisherID != viewerID {
+			if d.Reply != nil || p.ReviewID <= 0 || p.PublisherID != viewerID {
 				continue
 			}
 			for _, f := range d.Findings {

@@ -39,8 +39,11 @@ type PRProber interface {
 var ErrStopped = errors.New("engine stopped")
 
 type Attempt struct {
+	replyLogin     string
+	replyViewer    int64
 	RefreshPending func(context.Context) ([]followup.Recheck, error)
 	Preflight      *gh.PR
+	closedRequests map[int64]bool
 	Pending        []followup.Recheck
 	ExpectedHead   string
 	ID             string
@@ -56,18 +59,20 @@ type Attempt struct {
 type Progress struct{ Stage, Head string }
 
 type ExecResult struct {
-	RecheckInput []followup.Recheck
-	Rechecks     []finding.Recheck
-	Draft        *store.Draft
-	Usage        *state.Usage
-	Perf         *state.Perf
-	Model        string
-	ModelSource  string
-	LogDir       string
-	ClosedPR     *gh.PR
-	PRUnverified bool
-	Pull         *gh.Pull
-	Err          error
+	closedRequests map[int64]bool
+	RecheckInput   []followup.Recheck
+	Language       string
+	Rechecks       []finding.Recheck
+	Draft          *store.Draft
+	Usage          *state.Usage
+	Perf           *state.Perf
+	Model          string
+	ModelSource    string
+	LogDir         string
+	ClosedPR       *gh.PR
+	PRUnverified   bool
+	Pull           *gh.Pull
+	Err            error
 }
 
 type Executor interface {

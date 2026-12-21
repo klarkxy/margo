@@ -70,6 +70,37 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		IsEndpointHealthy: x.IsEndpointHealthy,
 		OnFailover:        x.OnFailover,
 	}
+	closed := map[int64]bool{}
+	verify := func(ctx context.Context, pending []followup.Recheck) ([]followup.Recheck, error) {
+		for _, q := range pending {
+			q.Head = a.Head
+			err := followup.VerifyReply(ctx, deps.GitHub, a.replyLogin, a.replyViewer, q)
+			if errors.Is(err, followup.ErrThreadClosed) {
+				closed[q.ID] = true
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		return pending, nil
+	}
+	initial := a.Pending
+	if target != nil && len(initial) == 0 {
+		initial = []followup.Recheck{*target}
+	}
+	if _, err := verify(ctx, initial); err != nil {
+		return ExecResult{Err: err, PRUnverified: true}
+	}
+	if refresh := a.RefreshPending; refresh != nil {
+		a.RefreshPending = func(ctx context.Context) ([]followup.Recheck, error) {
+			pending, err := refresh(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return verify(ctx, pending)
+		}
+	}
 	req := runner.PRRequest{
 		Target: target, Pending: a.Pending, RefreshPending: a.RefreshPending,
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
@@ -81,14 +112,16 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	req.MaxLines = requestMaxLines(cfg, a)
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
-		Rechecks:     result.Review.Rechecks,
-		Model:        result.Model,
-		ModelSource:  result.ModelSource,
-		LogDir:       result.Review.LogDir,
-		ClosedPR:     result.ClosedPR,
-		PRUnverified: result.PRUnverified,
-		Pull:         result.Pull,
-		Err:          err,
+		closedRequests: closed,
+		Language:       result.Language,
+		Rechecks:       result.Review.Rechecks,
+		Model:          result.Model,
+		ModelSource:    result.ModelSource,
+		LogDir:         result.Review.LogDir,
+		ClosedPR:       result.ClosedPR,
+		PRUnverified:   result.PRUnverified,
+		Pull:           result.Pull,
+		Err:            err,
 	}
 	if err == nil && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
 		draft := result.Draft
@@ -236,6 +269,9 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	if !posted.ReviewAttempted && errors.Is(err, gh.ErrReadHeld) && ((errors.As(err, &held) && held.key.Operation == "get_pr") || (errors.As(err, &limited) && limited.Path == "get_pr")) {
 		return state.Publication{Status: PublicationDeferred, Reason: "github_read_permit"}
 	}
+	if errors.Is(err, followup.ErrThreadClosed) {
+		return state.Publication{Status: "skipped", Reason: "thread_closed"}
+	}
 	if errors.Is(err, runner.ErrAutoPostSkipped) {
 		return state.Publication{Status: "skipped", Warnings: []string{"Auto-post skipped: review eligibility could not be confirmed. The draft remains local."}}
 	}
@@ -270,7 +306,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		}
 		return out
 	}
-	if posted.ReviewID == 0 {
+	if posted.ReviewID == 0 && posted.HTMLURL == "" {
 		out.Status = "failed"
 	}
 	return out

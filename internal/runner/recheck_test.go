@@ -63,7 +63,7 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 	}
 	q := followup.Recheck{PR: state.NewPRKey("o", "r", 7), Head: head, DraftID: d.ID, RootID: 42, FindingID: f.ID,
 		Triggers: []followup.Trigger{{CommentID: 101, Body: body, Reason: "caller verifies input"}, {CommentID: 110, Body: "second snapshot"}}}
-	deps := Deps{Config: store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r"}}}, Ledger: book,
+	deps := Deps{Config: store.Config{Model: "fake", Language: "en", Repos: []store.RepoConfig{{Name: "o/r"}}}, Ledger: book,
 		GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, Checkpoints: &review.CheckpointStore{}}
 	bound := q
 	bound.Head = base
@@ -106,7 +106,7 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 		return review.Result{Findings: []finding.Finding{resolved.Finding}}, nil
 	}
 	res, err := PreparePRReview(t.Context(), deps, req)
-	if err != nil || res.Draft.HeadSHA != "" || len(res.Review.Rechecks) != 1 || res.Review.Usage.Output != 9 {
+	if err != nil || res.Language != "en" || res.Draft.HeadSHA != "" || len(res.Review.Rechecks) != 1 || res.Review.Usage.Output != 9 {
 		t.Fatalf("target result %+v, err %v", res, err)
 	}
 	q.Head = base

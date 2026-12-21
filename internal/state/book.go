@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -262,7 +263,7 @@ func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, b
 	var best store.Draft
 	found := false
 	for _, d := range doc.Drafts {
-		if d.Status != store.DraftPosted || d.Posted == nil {
+		if d.Reply != nil || d.Status != store.DraftPosted || d.Posted == nil {
 			continue
 		}
 		if !found || d.Posted.PostedAt.After(best.Posted.PostedAt) ||
@@ -278,7 +279,7 @@ func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, b
 }
 
 func (b *Book) SaveDraft(d *store.Draft) error {
-	return b.saveDraftWithFinish(d, nil, nil, nil)
+	return b.saveDraftWithFinish(d, nil, nil, nil, nil)
 }
 
 func (e AttemptEvent) isSuccessfulFinish() bool {
@@ -293,27 +294,33 @@ func (b *Book) SaveDraftWithAttemptFinish(d *store.Draft, finish AttemptEvent, c
 
 // SaveDraftWithRecheckHandoff records unread closed-group expansions alongside the draft.
 func (b *Book) SaveDraftWithRecheckHandoff(d *store.Draft, finish AttemptEvent, consumed, unread []RecheckKey) error {
+	return b.SaveDraftWithReplies(d, finish, consumed, unread, nil)
+}
+
+func (b *Book) SaveDraftWithReplies(d *store.Draft, finish AttemptEvent, consumed, unread []RecheckKey, replies []store.Draft) error {
 	if !finish.isSuccessfulFinish() {
 		return fmt.Errorf("invalid draft completion event")
 	}
-	return b.saveDraftWithFinish(d, &finish, consumed, unread)
+	return b.saveDraftWithFinish(d, &finish, consumed, unread, replies)
 }
 
-func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey) error {
+func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey, replies []store.Draft) error {
 	if d == nil {
 		return fmt.Errorf("draft is nil")
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	saved := cloneDraft(*d)
-	if err := b.saveDraft(&saved, finish, consumed, unread); err != nil {
+	staged := slices.Clone(replies)
+	if err := b.saveDraft(&saved, finish, consumed, unread, staged); err != nil {
 		return err
 	}
+	copy(replies, staged)
 	*d = saved
 	return nil
 }
 
-func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey) error {
+func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey, replies []store.Draft) error {
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = b.now()
 	}
@@ -367,10 +374,10 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 			return fmt.Errorf("%w: %s", store.ErrPublishPending, d.ID)
 		}
 	}
-	if isNew && d.Status == store.DraftOpen {
+	if isNew && d.Status == store.DraftOpen && d.Reply == nil {
 		for i := range doc.Drafts {
 			other := &doc.Drafts[i]
-			if other.ID != d.ID && other.Status == store.DraftOpen && other.PublishIntent == nil {
+			if other.Reply == nil && other.ID != d.ID && other.Status == store.DraftOpen && other.PublishIntent == nil {
 				other.Status = store.DraftStale
 			}
 		}
@@ -382,6 +389,15 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 			finish.Publish = nil
 		}
 	}
+	if err := b.stageReplies(doc, d.HeadSHA, replies, nil); err != nil {
+		return err
+	}
+	for _, reply := range replies {
+		if reply.ID == d.ID {
+			return fmt.Errorf("reply conflicts with review %s", d.ID)
+		}
+	}
+	linkReplies(d, replies)
 	replaced := false
 	for i := range doc.Drafts {
 		if doc.Drafts[i].ID == d.ID {
@@ -404,6 +420,9 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 		return err
 	}
 	b.ids[d.ID] = key
+	for _, r := range replies {
+		b.ids[r.ID] = key
+	}
 	return nil
 }
 
@@ -682,7 +701,7 @@ func (b *Book) BeginPublish(id, token string, intent store.PublishIntent) (store
 	doc := b.docs[key]
 	pendingID := ""
 	for _, other := range doc.Drafts {
-		if other.ID != id && other.PublishIntent != nil && strings.EqualFold(other.HeadSHA, draft.HeadSHA) {
+		if draft.Reply == nil && other.Reply == nil && other.ID != id && other.PublishIntent != nil && strings.EqualFold(other.HeadSHA, draft.HeadSHA) {
 			pendingID = other.ID
 			break
 		}
@@ -852,8 +871,10 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 		for _, entry := range entries {
 			upsertFindingEntry(clone, entry, publishedAt, record.ReviewID)
 		}
-		for _, recheck := range work.Rechecks {
-			setFindingStatus(clone, recheck.ID, recheck.Status, work.HeadSHA, publishedAt, record.ReviewID)
+		if work.Reply == nil {
+			for _, recheck := range work.Rechecks {
+				setFindingStatus(clone, recheck.ID, recheck.Status, work.HeadSHA, publishedAt, record.ReviewID)
+			}
 		}
 		rec := record
 		work.Posted = &rec
@@ -1129,6 +1150,9 @@ func (b *Book) Facts(k PRKey) (tracked, hasPostedDraft bool, reviewedHeads map[s
 	}
 	tracked = doc.Tracked
 	for _, d := range doc.Drafts {
+		if d.Reply != nil {
+			continue
+		}
 		if d.Status == store.DraftPosted {
 			hasPostedDraft = true
 		}

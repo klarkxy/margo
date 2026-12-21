@@ -58,7 +58,23 @@ type PublishIntent struct {
 	InlineMinSeverity     string            `json:"inline_min_severity,omitempty"`
 }
 
+type ReplyTrigger struct {
+	CommentID, AuthorID int64
+	UpdatedAt           time.Time
+	Body, Reason        string
+}
+
+type ReplyDraft struct {
+	LocalReason                               string `json:"local_reason,omitempty"`
+	RequestID, RootID, ViewerID               int64
+	Login, BaseURL, Body, OriginID, FindingID string
+	Triggers                                  []ReplyTrigger
+}
+
 type Draft struct {
+	ReplyDraftIDs        []string            `json:"reply_draft_ids,omitempty"`
+	Reply                *ReplyDraft         `json:"reply,omitempty"`
+	ReplyRequests        map[string]int64    `json:"reply_requests,omitempty"`
 	ID                   string              `json:"id"`
 	Owner                string              `json:"owner"`
 	Repo                 string              `json:"repo"`

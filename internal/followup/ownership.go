@@ -103,10 +103,9 @@ func Build(doc state.PRDoc, s Snapshot) Index {
 	originals := map[origin]finding.Finding{}
 	for _, d := range doc.Drafts {
 		p := d.Posted
-		if d.ID == "" || d.Status != store.DraftPosted || p == nil || p.ReviewID <= 0 || state.NewPRKey(d.Owner, d.Repo, d.Number) != k {
+		if d.ID == "" || d.Status != store.DraftPosted || p == nil || state.NewPRKey(d.Owner, d.Repo, d.Number) != k {
 			continue
 		}
-		drafts[d.ID] = d
 		for id, root := range p.ReplyIDs {
 			idx.receipts[id] = root
 		}
@@ -122,6 +121,10 @@ func Build(doc state.PRDoc, s Snapshot) Index {
 				}
 			}
 		}
+		if d.Reply != nil || p.ReviewID <= 0 {
+			continue
+		}
+		drafts[d.ID] = d
 		for _, f := range d.Findings {
 			if !slices.Contains(p.Dropped, f.ID) && sink.InlineFinding(d, f) {
 				originals[origin{p.ReviewID, f.ID}] = f

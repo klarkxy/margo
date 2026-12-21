@@ -9,6 +9,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 // The first reply ID identifies the request within a viewer's repository inbox.
@@ -26,6 +27,11 @@ type Trigger = state.RecheckTrigger
 func (q Recheck) Key() state.RecheckKey {
 	key := state.RecheckKey{PendingFrom: q.PendingFrom, GroupID: q.ID, FindingID: q.FindingID, DraftID: q.DraftID, RootID: q.RootID, Head: q.Head}
 	return key.WithTriggers(q.Triggers)
+}
+
+func DraftRequest(d store.Draft) Recheck {
+	r := d.Reply
+	return Recheck{ID: r.RequestID, RootID: r.RootID, PR: state.NewPRKey(d.Owner, d.Repo, d.Number), FindingID: r.FindingID, DraftID: r.OriginID, Head: d.HeadSHA, Triggers: r.Triggers}
 }
 
 func (b Inbox) Request(commentID int64) (Recheck, bool) {

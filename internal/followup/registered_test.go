@@ -27,6 +27,27 @@ func registeredBook(t *testing.T, docs ...state.PRDoc) *state.Book {
 	return book
 }
 
+func TestStandaloneReplyReceipt(t *testing.T) {
+	doc, snapshot := fixture()
+	doc.Drafts = append(doc.Drafts, store.Draft{
+		ID: "reply-11-13", Owner: "o", Repo: "r", Number: 7, Status: store.DraftPosted,
+		Reply:  &store.ReplyDraft{RootID: 11, RequestID: 13, OriginID: "local", FindingID: "f1"},
+		Posted: &store.PostRecord{PublisherID: 9, ReplyIDs: map[int64]int64{99: 11}},
+	})
+	book := registeredBook(t, doc)
+	registered := Registered(book, 9, func(state.PRKey) bool { return true })["o/r"]
+	for _, idx := range []Index{registered, Build(book.PublishedPR(doc.Key), snapshot)} {
+		reply := gh.PullComment{ID: 99, InReplyToID: 11, AuthorID: 9, Body: "/margo recheck"}
+		if _, ok := idx.Lookup(reply); ok {
+			t.Fatal("edited standalone reply triggered a recheck")
+		}
+		reply.ID = 17
+		if _, ok := idx.Lookup(reply); !ok {
+			t.Fatal("unrelated reply suppressed")
+		}
+	}
+}
+
 func TestRegisteredEvidence(t *testing.T) {
 	doc, _ := fixture()
 	doc.Findings[0].CommentID = 0

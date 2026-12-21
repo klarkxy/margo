@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/followup"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -98,7 +100,7 @@ func TestTargetDispatch(t *testing.T) {
 				})
 			}
 			doc := book.PublishedPR(k)
-			if len(doc.Drafts) != 1 || len(doc.Findings) != 2 || len(h.publisher.posts) != 0 || book.HasPendingDraft(k) {
+			if len(doc.Drafts) != 1 || len(doc.Findings) != 2 || len(h.publisher.posts) != 0 || book.HasPendingDraft(k) != (scenario == "rebutted") {
 				t.Fatal(doc)
 			}
 			for _, r := range doc.Findings {
@@ -322,7 +324,7 @@ func TestTargetFinishReplay(t *testing.T) {
 				if global, repo := recovered.dailyTokenUsage(h.clock.Now(), k.FullName()); global != 17 || repo != 17 {
 					t.Fatalf("replayed usage = %d/%d", global, repo)
 				}
-				if got, ok := recovered.attemptByID(a.ID); !ok || got.Outcome != state.OutcomeSucceeded || got.DraftID != "" || recovered.lastFinished(k) != nil {
+				if got, ok := recovered.attemptByID(a.ID); !ok || got.Outcome != state.OutcomeSucceeded || got.DraftID == "" || recovered.lastFinished(k) != nil {
 					t.Fatal(got)
 				}
 				if len(book.PendingAttemptFinishes()) != 0 {
@@ -972,6 +974,16 @@ func TestReplyLateClosedExpansion(t *testing.T) {
 			scan(17)
 			first := h.awaitStarted()
 			h.finishAndWait(first.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckRebutted}}, Usage: &state.Usage{Output: 7}})
+			select {
+			case got := <-h.publisher.posts:
+				if got != state.ReplyID(2, 25) {
+					t.Fatal(got)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("missing first reply")
+			}
+			e.pubWG.Wait()
+			h.barrier()
 			actor(func() {
 				pr := e.prs[k]
 				pr.obs.HeadSHA = "next"
@@ -1298,5 +1310,104 @@ func TestFullReviewWriterDrain(t *testing.T) {
 			assertSingleFinishedEvent(t, h.store, a.ID)
 			expectNoPost(h)
 		})
+	}
+}
+
+func TestTargetReplyPolicy(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		t.Run(map[bool]string{true: "automatic", false: "manual"}[auto], func(t *testing.T) {
+			h, _, actor, scan := setupRecheckInbox(t)
+			e := h.engine
+			scan(0)
+			actor(func() { e.executor = targetExecutor{h.exec}; e.settings.PerHour = 1; e.cfg.Watch.AutoPost = auto })
+			scan(1)
+			a := h.awaitStarted()
+			v := h.finishAndWait(a.ID, ExecResult{Language: "zh", Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen, Note: "a.go:1 nil input"}}})
+			e.pubWG.Wait()
+			h.barrier()
+			d, err := e.book.LoadDraft(v.DraftID)
+			if err != nil || d.Reply == nil || d.Reply.RequestID != 21 || !strings.Contains(d.Reply.Body, "仍可触发") || !strings.Contains(d.Reply.Body, "a.go:1") {
+				t.Fatalf("draft %+v err %v", d, err)
+			}
+			if auto {
+				select {
+				case got := <-h.publisher.posts:
+					if got != d.ID {
+						t.Fatal(got)
+					}
+				default:
+					t.Fatalf("no auto reply: %+v", v.Publish)
+				}
+			} else {
+				if v.Publish == nil || v.Publish.Reason != ReasonAutoPostDisabled {
+					t.Fatalf("missing skip reason: %+v", v.Publish)
+				}
+				if err := e.book.DiscardDraft(d.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			scan(1)
+			if len(h.publisher.posts) != 0 {
+				t.Fatal("unexpected extra reply")
+			}
+			actor(func() {
+				if len(e.pendingRechecks(a.PR)) != 1 || e.lastFinished(a.PR) != nil {
+					t.Error("reply changed review history or requeued")
+				}
+			})
+		})
+	}
+}
+
+func TestTargetReplyReceiptIsolation(t *testing.T) {
+	h, _, actor, scan := setupRecheckInbox(t)
+	e := h.engine
+	scan(0)
+	actor(func() { e.executor = targetExecutor{h.exec}; e.settings.PerHour = 1 })
+	scan(1)
+	a := h.awaitStarted()
+	v := h.finishAndWait(a.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen, Note: "a.go:1"}}})
+	b := e.book
+	other := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: "other"}
+	if err := b.SaveDraft(&other); err != nil {
+		t.Fatal(err)
+	}
+	d, token, err := b.ClaimDraft(v.DraftID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := b.BeginPublish(d.ID, token, store.PublishIntent{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetPRFindingStatus("o/r", 7, "f2", store.PRFindingResolved, "later"); err != nil {
+		t.Fatal(err)
+	}
+	receipt := store.PostRecord{PublisherID: 9, PostedAt: time.Now(), PublishID: intent.ID, ReplyIDs: map[int64]int64{99: 2}}
+	if err := b.FinishPublish(d.ID, token, receipt, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ReleaseDraft(d.ID, token); err != nil {
+		t.Fatal(err)
+	}
+	if latest, ok, err := b.LatestPostedDraft("o", "r", 7); err != nil || !ok || latest.ID != "posted" {
+		t.Fatal(latest.ID, err)
+	}
+	if saved, err := b.LoadDraft(other.ID); err != nil || saved.Status != store.DraftOpen {
+		t.Fatal(saved, err)
+	}
+	rows, err := b.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 2 || rows[1].Status != store.PRFindingResolved || rows[1].LastCheckedHead != "later" {
+		t.Fatal(rows, err)
+	}
+	if err := b.SetPRFindingStatus("o/r", 7, "f2", store.PRFindingOpen, "later2"); err != nil {
+		t.Fatal(err)
+	}
+	idx := followup.Registered(b, 9, func(state.PRKey) bool { return true })["o/r"]
+	if _, ok := idx.Lookup(gh.PullComment{ID: 100, InReplyToID: 2}); !ok {
+		t.Fatal("lost original thread")
+	}
+	if _, ok := idx.Lookup(gh.PullComment{ID: 99, InReplyToID: 2}); ok {
+		t.Fatal("reply triggered itself")
 	}
 }
