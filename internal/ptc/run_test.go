@@ -250,3 +250,36 @@ func TestPublicNames(t *testing.T) {
 	}
 	checkJSON(t, got.Emits[0], `["emit","grep",false]`)
 }
+
+func TestCaughtGetterException(t *testing.T) {
+	got, e := Run(Request{Code: `try {emit({get x(){emit(2);throw 3}})}catch{} emit(4)`}, nil)
+	if e != nil || len(got.Emits) != 2 {
+		t.Fatalf("%+v %v", got, e)
+	}
+	checkJSON(t, got.Emits[0], `2`)
+	checkJSON(t, got.Emits[1], `4`)
+}
+
+func TestHostPanicPropagates(t *testing.T) {
+	marker := errors.New("host panic")
+	defer func() {
+		if recover() != marker {
+			t.Fatal("expected original host panic")
+		}
+	}()
+	Run(Request{Code: `try{grep({})}catch{emit(1)}`}, func(string, json.RawMessage) (json.RawMessage, error) { panic(marker) })
+}
+
+func TestCumulativeExactBudget(t *testing.T) {
+	half := json.RawMessage(`"` + strings.Repeat("a", maxBytes/2-2) + `"`)
+	host := func(string, json.RawMessage) (json.RawMessage, error) { return half, nil }
+	const code = `emit(grep({}));emit(grep({}));`
+	if got, e := Run(Request{Code: code}, host); e != nil || len(got.Emits) != 2 {
+		t.Fatalf("%d emits, %v", len(got.Emits), e)
+	}
+	for _, more := range []string{`emit(0)`, `grep({})`} {
+		if got, e := Run(Request{Code: code + more}, host); e == nil || e.Kind != "limit" || len(got.Emits) != 0 {
+			t.Fatalf("%s: %v", more, e)
+		}
+	}
+}

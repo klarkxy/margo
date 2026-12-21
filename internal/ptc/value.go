@@ -3,8 +3,10 @@ package ptc
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"io"
 	"strconv"
+	"unicode/utf16"
 
 	"github.com/dop251/goja"
 )
@@ -15,24 +17,22 @@ func (s *execution) decode(raw json.RawMessage) (goja.Value, string) {
 	if len(raw) > maxBytes {
 		return nil, "limit"
 	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	depth := 0
+	d := jsontext.NewDecoder(bytes.NewReader(raw))
 	for {
-		token, err := d.Token()
+		token, err := d.ReadToken()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return nil, "value"
 		}
-		switch token {
-		case json.Delim('{'), json.Delim('['):
-			depth++
-			if depth > maxDepth {
-				return nil, "limit"
+		if d.StackDepth() > maxDepth {
+			return nil, "limit"
+		}
+		if token.Kind() == '0' {
+			if _, err := token.Float(); err != nil {
+				return nil, "value"
 			}
-		case json.Delim('}'), json.Delim(']'):
-			depth--
 		}
 	}
 	v, err := s.parse(goja.Undefined(), s.vm.ToValue(string(raw)))
@@ -73,6 +73,9 @@ func (s *execution) encode(v goja.Value) (json.RawMessage, string) {
 		if !ok {
 			if str, ok := v.(goja.String); ok && str.Length() > maxBytes-buf.Len() {
 				return "limit"
+			}
+			if str, ok := v.(goja.String); ok && !validString(str) {
+				return "value"
 			}
 			switch x := v.Export().(type) {
 			case bool, int64, float64, string:
@@ -126,7 +129,22 @@ func (s *execution) encode(v goja.Value) (json.RawMessage, string) {
 				return "value"
 			}
 			buf.WriteByte('{')
-			for i, k := range obj.Keys() {
+			// Object.Keys converts to Go strings before we can validate UTF-16.
+			names, err := s.keys(goja.Undefined(), obj)
+			if err != nil {
+				return "value"
+			}
+			keys := names.ToObject(s.vm)
+			n := int(keys.Get("length").ToInteger())
+			for i := 0; i < n; i++ {
+				key := keys.Get(strconv.Itoa(i)).(goja.String)
+				if key.Length() > maxBytes-buf.Len() {
+					return "limit"
+				}
+				if !validString(key) {
+					return "value"
+				}
+				k := key.String()
 				if i > 0 {
 					buf.WriteByte(',')
 				}
@@ -152,4 +170,19 @@ func (s *execution) encode(v goja.Value) (json.RawMessage, string) {
 	}
 	kind := visit(v)
 	return buf.Bytes(), kind
+}
+
+// Go strings would silently replace a lone UTF-16 surrogate with U+FFFD.
+func validString(s goja.String) bool {
+	for i := 0; i < s.Length(); i++ {
+		r := rune(s.CharAt(i))
+		if !utf16.IsSurrogate(r) {
+			continue
+		}
+		i++
+		if i >= s.Length() || utf16.DecodeRune(r, rune(s.CharAt(i))) == '\uFFFD' {
+			return false
+		}
+	}
+	return true
 }

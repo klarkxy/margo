@@ -23,6 +23,8 @@ type Request struct {
 	Inputs json.RawMessage `json:"inputs,omitempty"`
 }
 
+// Host must return failures as errors. A panic is a host programming error and
+// propagates to the caller. Run never converts panic payloads into JS values.
 // Host serves read-only calls. Both sides exchange JSON snapshots only.
 type Host func(name string, args json.RawMessage) (json.RawMessage, error)
 
@@ -42,7 +44,11 @@ type Error struct {
 }
 
 func (e *Error) Error() string {
-	return fmt.Sprintf("run_code %s %s at %d:%d", e.Kind, e.Tool, e.Line, e.Column)
+	label := e.Kind
+	if e.Tool != "" {
+		label += " " + e.Tool
+	}
+	return fmt.Sprintf("run_code %s at %d:%d", label, e.Line, e.Column)
 }
 
 func failure(kind string, frames []goja.StackFrame) *Error {
@@ -57,10 +63,13 @@ func failure(kind string, frames []goja.StackFrame) *Error {
 }
 
 // Inputs defaults to {}. grep(args) and read_files(args) return host JSON or
-// {ok:false} on a child failure. batch([{tool,args}]) runs in order.
+// {ok:false, items:[]} on a child failure. batch([{tool,args}]) runs in order.
 // store(key,value) snapshots a value and load(key) returns a fresh copy or
 // undefined. A pending final Promise or unhandled rejection rolls back all writes.
 //
+// Discarded pending promises are not awaited. Only the final value is checked
+// for pending work. Reads and staged payloads each allow up to 1 MiB inclusive.
+// Staged bytes count encoded values, store keys and failed tool records.
 // Run evaluates a script, not a function body. Only emit produces output.
 // Each runtime belongs to the calling goroutine. Interrupt alone cannot stop
 // native functions. Hard time and memory limits require worker supervision.
@@ -91,6 +100,7 @@ func Run(req Request, host Host) (Result, *Error) {
 	vm.SetMaxCallStackSize(maxStack)
 	s := &execution{vm: vm, host: host, remaining: maxBytes, readBytes: maxBytes, result: Result{Stores: make(map[string]json.RawMessage)}}
 	s.parse, _ = goja.AssertFunction(vm.Get("JSON").ToObject(vm).Get("parse"))
+	s.keys, _ = goja.AssertFunction(vm.Get("Object").ToObject(vm).Get("keys"))
 	s.objectProto = vm.NewObject().Prototype()
 	s.arrayProto = vm.NewArray().Prototype()
 	if req.Inputs == nil {
@@ -102,16 +112,13 @@ func Run(req Request, host Host) (Result, *Error) {
 	}
 	vm.Set("inputs", input)
 	for _, name := range []string{"grep", "read_files", "batch", "emit", "store", "load"} {
-		vm.Set(name, func(call goja.FunctionCall) goja.Value { return s.call(name, call) })
-	}
-	rejected := make(map[*goja.Promise]*Error)
-	vm.SetPromiseRejectionTracker(func(p *goja.Promise, op goja.PromiseRejectionOperation) {
-		if op == goja.PromiseRejectionReject {
-			rejected[p] = failure("runtime", vm.CaptureCallStack(0, nil))
-		} else {
-			delete(rejected, p)
+		fn := vm.ToValue(func(call goja.FunctionCall) goja.Value { return s.call(name, call) }).ToObject(vm)
+		if err := fn.DefineDataProperty("name", vm.ToValue(name), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE); err != nil {
+			return Result{}, failure("runtime", nil)
 		}
-	})
+		vm.Set(name, fn)
+	}
+	firstRejection := trackRejections(vm)
 	value, err := vm.RunProgram(program)
 	if s.err != nil {
 		return Result{}, s.err
@@ -125,7 +132,7 @@ func Run(req Request, host Host) (Result, *Error) {
 	default:
 		return Result{}, failure("runtime", nil)
 	}
-	for _, e := range rejected {
+	if e := firstRejection(); e != nil {
 		return Result{}, e
 	}
 	if value != nil && value.ExportType() == reflect.TypeFor[*goja.Promise]() {
@@ -146,7 +153,7 @@ func Run(req Request, host Host) (Result, *Error) {
 type execution struct {
 	vm                      *goja.Runtime
 	host                    Host
-	parse                   goja.Callable
+	parse, keys             goja.Callable
 	objectProto, arrayProto *goja.Object
 	remaining, readBytes    int
 	result                  Result
@@ -171,6 +178,9 @@ func (s *execution) call(name string, c goja.FunctionCall) goja.Value {
 		if k.Length() > 1024 {
 			return s.abort("limit", name)
 		}
+		if !validString(k) {
+			return s.abort("value", name)
+		}
 		key = k.String()
 		if name == "load" {
 			raw, ok := s.result.Stores[key]
@@ -181,18 +191,28 @@ func (s *execution) call(name string, c goja.FunctionCall) goja.Value {
 		}
 		v = c.Argument(1)
 	}
+	// Getters may emit recursively or throw a catchable JS exception.
+	slot := len(s.result.Emits)
+	if name == "emit" {
+		s.result.Emits = append(s.result.Emits, nil)
+		defer func() {
+			if s.result.Emits[slot] == nil {
+				s.result.Emits = append(s.result.Emits[:slot], s.result.Emits[slot+1:]...)
+			}
+		}()
+	}
 	raw, kind := s.encode(v)
 	if kind != "" {
 		return s.abort(kind, name)
 	}
 	switch name {
 	case "emit", "store":
-		s.remaining -= len(raw) + len(key) + 1
+		s.remaining -= len(raw) + len(key)
 		if s.remaining < 0 {
 			return s.abort("limit", name)
 		}
 		if name == "emit" {
-			s.result.Emits = append(s.result.Emits, raw)
+			s.result.Emits[slot] = raw
 		} else {
 			s.result.Stores[key] = raw
 		}
@@ -230,7 +250,7 @@ func (s *execution) read(name string, args json.RawMessage) goja.Value {
 	}
 	if s.host != nil {
 		if data, err := s.host(name, args); err == nil {
-			s.readBytes -= len(data) + 1
+			s.readBytes -= len(data)
 			if s.readBytes < 0 {
 				return s.abort("limit", name)
 			}
@@ -243,7 +263,7 @@ func (s *execution) read(name string, args json.RawMessage) goja.Value {
 	}
 	s.result.Partial = true
 	s.result.Failed = append(s.result.Failed, name)
-	return s.fromJSON(json.RawMessage(`{"ok":false}`), name)
+	return s.fromJSON(json.RawMessage(`{"ok":false,"items":[]}`), name)
 }
 
 func (s *execution) fromJSON(raw json.RawMessage, tool string) goja.Value {
