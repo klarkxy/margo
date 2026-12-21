@@ -39,16 +39,30 @@ func sourceWindows(call *llm.ToolUse, text string) []ReadWindow {
 	}
 	var windows []ReadWindow
 	for _, s := range sections {
-		w := ReadWindow{Path: strings.Clone(s.Path), First: s.First}
+		path := strings.Clone(s.Path)
 		pos, no := s.Offset, s.First
+		var bounds []int
+		flush := func() {
+			if len(bounds) > 0 {
+				windows = append(windows, ReadWindow{Path: path, First: no - len(bounds), Bounds: append(bounds, pos)})
+				bounds = nil
+			}
+		}
 		for line := range strings.Lines(s.Output) {
 			if strings.HasPrefix(line, "[dependency fallback:") {
 				break
 			}
-			if strings.HasPrefix(line, fmt.Sprintf("%5d  ", no)) && strings.HasSuffix(line, "\n") {
-				w.Bounds = append(w.Bounds, pos)
+			if strings.HasPrefix(line, "[Same as diff: head lines ") {
+				var first, last int
+				if _, err := fmt.Sscanf(line, "[Same as diff: head lines %d-%d]", &first, &last); err != nil || first != no || last < first || last > s.Last || line != fmt.Sprintf("[Same as diff: head lines %d-%d]\n", first, last) {
+					break
+				}
+				flush()
+				no = last + 1
+			} else if strings.HasPrefix(line, fmt.Sprintf("%5d  ", no)) && strings.HasSuffix(line, "\n") {
+				bounds = append(bounds, pos)
 				no++
-			} else if len(w.Bounds) > 0 {
+			} else if len(bounds) > 0 {
 				break
 			}
 			pos += len(line)
@@ -56,10 +70,7 @@ func sourceWindows(call *llm.ToolUse, text string) []ReadWindow {
 				break
 			}
 		}
-		if len(w.Bounds) > 0 {
-			w.Bounds = append(w.Bounds, pos)
-			windows = append(windows, w)
-		}
+		flush()
 	}
 	return windows
 }

@@ -137,6 +137,17 @@ func (p preparedRead) renderBody(limit int) string {
 	shown := 0
 	truncated := false
 	for no := p.lo; no <= p.hi; no++ {
+		if end, marker := p.foldAt(no); marker != "" {
+			if shown > 0 && used+len(marker)+readFooterReserve > limit {
+				truncated = true
+				break
+			}
+			body.WriteString(marker)
+			used += len(marker)
+			shown += end - no + 1
+			no = end
+			continue
+		}
 		text := p.lines[no-1]
 		if !p.wide {
 			text = clipLine(text)
@@ -146,7 +157,7 @@ func (p preparedRead) renderBody(limit int) string {
 				break
 			}
 			header := fmt.Sprintf("%s [line %d exceeds output limit; use start_line=%d to continue]\n", p.prefix, no, no+1)
-			return capOutput(header+text[:min(len(text), limit+1)], limit)
+			return fitBudget(header+fmt.Sprintf("%5d  ", no)+text[:min(len(text), limit)]+"\n", limit)
 		}
 		line := fmt.Sprintf("%5d  %s\n", no, text)
 		if shown > 0 && used+len(line)+readFooterReserve > limit {
@@ -165,7 +176,11 @@ func (p preparedRead) renderBody(limit int) string {
 	for _, n := range p.extra {
 		out.WriteString(n + "\n")
 	}
-	out.WriteString(p.compactBody(body.String()))
+	if p.wide {
+		out.WriteString(body.String())
+	} else {
+		out.WriteString(p.compactBody(body.String()))
+	}
 	switch {
 	case p.limited:
 		out.WriteString(fmt.Sprintf("Output capped. Showing lines %d-%d of %d. Use start_line=%d to continue.\n", first, last, total, last+1))

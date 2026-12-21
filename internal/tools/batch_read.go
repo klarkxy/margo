@@ -229,6 +229,11 @@ func (p preparedRead) renderBudget(limit int) int {
 		return min(size, limit)
 	}
 	for no := p.lo; no <= p.hi && size < limit; no++ {
+		if end, marker := p.foldAt(no); marker != "" {
+			size += len(marker)
+			no = end
+			continue
+		}
 		size += len(p.lines[no-1]) + 8
 		if no >= 100000 {
 			size += len(strconv.Itoa(no)) - 5

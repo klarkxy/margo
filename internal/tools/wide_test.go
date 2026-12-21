@@ -67,3 +67,31 @@ func TestReadFilesSparseOutlineSharesBudget(t *testing.T) {
 		t.Fatalf("sparse outline starved a sibling (%d bytes)", len(out))
 	}
 }
+
+func TestReadFilesFoldedBudget(t *testing.T) {
+	dir := t.TempDir()
+	line := strings.Repeat("x", 8191)
+	writeFile(t, dir, "body", strings.Repeat(line+"\n", 1008))
+	writeFile(t, dir, "fold", strings.Repeat(line+"\n", 24))
+	visible := map[int]string{}
+	for i := 1; i <= 24; i++ {
+		visible[i] = line
+	}
+	env := Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap, VisibleHead: map[string]map[int]string{"fold": visible}}
+	out := callTool(t, env, "read_files", `{"files":[{"path":"body"},{"path":"fold"}]}`)
+	if len(out) > 8<<20 || !strings.Contains(out, "body (lines 1-1008 of 1008)") || !strings.Contains(out, "[Same as diff: head lines 1-24]") || strings.Contains(out, "Output capped") {
+		t.Fatalf("unnecessary pagination (%d bytes)", len(out))
+	}
+}
+
+func TestReadFilesOversizeBoundary(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "first", strings.Repeat("x", 524150))
+	writeFile(t, dir, "other", strings.Repeat(strings.Repeat("y", 8192)+"\n", 80))
+	args := `{"files":[{"path":"first"}` + strings.Repeat(`,{"path":"other"}`, 15) + `]}`
+	out := callTool(t, Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap}, "read_files", args)
+	windows := agent.BatchHeadReadWindows(json.RawMessage(args), out)
+	if len(out) > 8<<20 || len(windows) != 15 || !strings.Contains(out, "\n=== [2/16] ===\n") {
+		t.Fatalf("%d windows, %d bytes", len(windows), len(out))
+	}
+}

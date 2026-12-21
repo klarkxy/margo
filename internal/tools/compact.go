@@ -67,3 +67,23 @@ func (p preparedRead) compactBody(body string) string {
 	flush(no - 1)
 	return out.String()
 }
+
+// Wide reads charge a visible run once, at its rendered size, before pagination.
+func (p preparedRead) foldAt(first int) (int, string) {
+	if !p.wide || len(p.visible) == 0 {
+		return first, ""
+	}
+	end, size := first-1, 0
+	for no := first; no <= p.hi; no++ {
+		text, ok := p.visible[no]
+		if !ok || text != p.lines[no-1] {
+			break
+		}
+		end = no
+		size += len(text) + max(5, len(strconv.Itoa(no))) + 3
+	}
+	if size < 256 {
+		return first, ""
+	}
+	return end, fmt.Sprintf("[Same as diff: head lines %d-%d]\n", first, end)
+}

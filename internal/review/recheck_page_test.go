@@ -3,10 +3,12 @@ package review
 import (
 	"encoding/json"
 	"fmt"
+	cacheStore "github.com/klarkxy/margo/internal/store"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/finding"
@@ -119,7 +121,9 @@ func TestRecheckPageCheckpointResume(t *testing.T) {
 	if err := os.WriteFile(path, []byte("first\n"+strings.Repeat("x", 70<<10)+"\nlast\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
+	cache := t.TempDir()
+	defer cacheStore.SetCacheDirForTest(cache)()
+	dir := filepath.Join(cache, "checkpoints")
 	store := NewCheckpointStore(dir)
 	phase, reads := 0, 0
 	var id string
@@ -185,6 +189,27 @@ func TestRecheckPageCheckpointResume(t *testing.T) {
 		if err != nil || cp == nil {
 			t.Fatal("missing checkpoint")
 		}
+		if phase == 0 {
+			now := time.Now()
+			old := now.Add(-20 * 24 * time.Hour)
+			payload := filepath.Join(dir, key+"."+id+".tmp")
+			orphan := filepath.Join(dir, key+"."+strings.Repeat("Z", 26)+".tmp")
+			if err := os.WriteFile(orphan, []byte("unused"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range []string{payload, orphan} {
+				if err := os.Chtimes(file, old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cacheStore.CleanupLogs(now, cacheStore.LogSettings{KeepDays: 14})
+			if _, err := os.Stat(payload); err != nil {
+				t.Fatal("deleted referenced result")
+			}
+			if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+				t.Fatal("orphan retained")
+			}
+		}
 		saved := agent.ResumeOutputs(dir, key, input.Head, cp.Outputs)
 		r := &recheckFileReader{head: input.Head, outputs: saved}
 		turn := cp.InProgressAgents["recheck"]
@@ -203,5 +228,67 @@ func TestRecheckPageCheckpointResume(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 		t.Fatalf("left checkpoint files: %v %v", entries, err)
+	}
+}
+
+func TestRecheckFoldedPage(t *testing.T) {
+	dir := t.TempDir()
+	line := strings.Repeat("a", 300)
+	visible := map[int]string{}
+	for i := 1; i <= 20; i++ {
+		visible[i] = line
+	}
+	text := strings.Repeat(line+"\n", 20) + strings.Repeat("z", 70<<10) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "x.go"), []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := &agent.OutputStore{Dir: t.TempDir(), Head: "head"}
+	defer store.Close()
+	env := tools.Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap, Outputs: store, VisibleHead: map[string]map[int]string{"x.go": visible}}
+	stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		if len(req.Messages) == 1 {
+			return []llm.Event{{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "one", Name: "read_file"}}, {Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: `{"path":"x.go"}`}}, {Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}}, {Kind: llm.EventDone, StopReason: "tool_use"}}
+		}
+		return terminalEvents("", "done")
+	}}
+	res, err := agent.Run(t.Context(), stream, agent.RunConfig{Model: "fake", Tools: tools.All(env)}, []llm.Part{{Kind: llm.PartText, Text: "survey"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview := res.Messages[2].Parts[0].ToolResult.Content
+	if !strings.Contains(preview, "[Same as diff: head lines 1-20]") {
+		t.Fatal("missing fold")
+	}
+	_, hint, _ := strings.Cut(preview, "[read_result id=")
+	id, _, _ := strings.Cut(hint, " ")
+	r := &recheckFileReader{head: "head"}
+	ev := rebuttalEvidence{Path: "x.go", Line: 21}
+	for offset := 0; ; {
+		args := json.RawMessage(fmt.Sprintf(`{"id":%q,"offset":%d}`, id, offset))
+		body, err := store.Call(t.Context(), args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, ok := store.DeliveredPage(args, body)
+		if !ok {
+			t.Fatal("missing source")
+		}
+		r.recordPage(page)
+		var frame struct {
+			Next *int `json:"next_offset"`
+		}
+		if err := json.Unmarshal([]byte(body), &frame); err != nil {
+			t.Fatal(err)
+		}
+		if frame.Next == nil {
+			break
+		}
+		if ev.readPath(r.reads) != "" {
+			t.Fatal("partial line recorded")
+		}
+		offset = *frame.Next
+	}
+	if ev.readPath(r.reads) != "x.go" || (rebuttalEvidence{Path: "x.go", Line: 20}).readPath(r.reads) != "" {
+		t.Fatal("wrong evidence after fold")
 	}
 }
