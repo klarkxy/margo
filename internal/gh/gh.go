@@ -701,9 +701,15 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	return status, header, data, err
 }
 
+// ErrResponseDecode marks a successful HTTP response with an unusable body.
+var ErrResponseDecode = errors.New("decode GitHub response")
+
 func (c *Client) do(ctx context.Context, method, path string, payload any, out any) error {
 	status, header, data, err := c.doRaw(ctx, method, path, payload, nil)
 	if err != nil {
+		if status == http.StatusOK && out != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrReadHeld) {
+			return fmt.Errorf("%w: %w", ErrResponseDecode, err)
+		}
 		return err
 	}
 	if status < 200 || status >= 300 {
@@ -713,7 +719,7 @@ func (c *Client) do(ctx context.Context, method, path string, payload any, out a
 		return nil
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("decode GitHub response: %w", err)
+		return fmt.Errorf("%w: %w", ErrResponseDecode, err)
 	}
 	return nil
 }

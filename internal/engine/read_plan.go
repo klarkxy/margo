@@ -206,6 +206,7 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 	}
 	key := pr.key
 	version := e.pullVersion(key)
+	initialTitle := pr.title
 	active := e.readClient()
 	ctx, cancel := context.WithTimeout(gh.WithReadLimits(e.readContext(e.bgCtx), time.Minute, e.clock.Now), time.Minute)
 	r := &detailRead{cancel: cancel, done: make(chan struct{})}
@@ -240,7 +241,8 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 			r.err = errReadHeld
 			if !e.shutdown && r.wanted() && !errors.Is(ctx.Err(), context.Canceled) && active == e.readClient() && version == e.pullVersion(key) && pr == e.prs[key] {
 				if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "open" && live.HeadSHA != "" {
-					if r.updatedTitle != "" {
+					// Only replace a title that still reflects the pre-poll snapshot.
+					if r.updatedTitle != "" && (live.Title == initialTitle || live.Title == "") {
 						live.Title = r.updatedTitle
 					}
 					e.observeOpenPull(key, live.Pull(), e.clock.Now())

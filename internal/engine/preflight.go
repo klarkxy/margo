@@ -40,7 +40,7 @@ func (e *Engine) failPreflight(pr *prState, d policy.Decision, err error) {
 	class := policy.ErrClassUnverified
 	if err == nil {
 		err = errors.New("cannot verify GitHub PR identity, state or head")
-	} else {
+	} else if !errors.Is(err, gh.ErrResponseDecode) {
 		class = policy.ClassifyError(err)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {

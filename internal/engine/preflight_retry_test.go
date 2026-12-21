@@ -80,6 +80,11 @@ func TestPreflightUnverifiedManualWaitsForConfirmation(t *testing.T) {
 	}{
 		{"404", 404, "", false}, {"410", 410, "", false},
 		{"listed-404", 404, "", true}, {"listed-410", 410, "", true},
+		{"syntax", 200, `{bad}`, true},
+		{"type", 200, `{"number":"one"}`, true},
+		{"empty", 200, "", true},
+		{"truncated", 200, `{"number":1`, true},
+		{"short-read", 200, `{"number":1`, true},
 		{"wrong-identity", 200, `{"number":1,"base":{"repo":{"full_name":"other/r"}},"state":"closed"}`, true},
 		{"missing-head", 200, `{"number":1,"base":{"repo":{"full_name":"o/r"}},"state":"open"}`, true},
 		{"unknown-state", 200, `{"number":1,"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"abc"},"state":"unknown"}`, true},
@@ -98,6 +103,9 @@ func TestPreflightUnverifiedManualWaitsForConfirmation(t *testing.T) {
 					}
 					gets.Add(1)
 					if !available.Load() {
+						if tc.name == "short-read" {
+							w.Header().Set("Content-Length", "100")
+						}
 						w.WriteHeader(tc.status)
 						fmt.Fprint(w, tc.body)
 						return

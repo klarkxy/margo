@@ -34,7 +34,7 @@ func (tr lateTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func TestLatePreflightSuccess(t *testing.T) {
-	for _, change := range []string{"retarget", "base-sha", "title", "reviewer-order", "reviewer-change", "unchanged", "draft", "cancel", "head", "config", "pause-resume"} {
+	for _, change := range []string{"retarget", "base-sha", "title", "title-newer-detail", "reviewer-order", "reviewer-change", "unchanged", "draft", "cancel", "head", "config", "pause-resume"} {
 		t.Run(change, func(t *testing.T) {
 			h := newHarness(t)
 			h.cfg.Watch.Debounce = "1ms"
@@ -53,6 +53,8 @@ func TestLatePreflightSuccess(t *testing.T) {
 				observed.BaseRef, observed.BaseSHA = "release", "new-base"
 			case "base-sha":
 				observed.BaseSHA = "new-base"
+			case "title-newer-detail":
+				observed.Title = "title-1"
 			case "title":
 				observed.Title = "edited title"
 			case "reviewer-order":
@@ -82,6 +84,9 @@ func TestLatePreflightSuccess(t *testing.T) {
 					<-release
 					head, title = initial.HeadSHA, initial.Title
 					ref, base = initial.BaseRef, initial.BaseSHA
+					if change == "title-newer-detail" {
+						title = "title-2"
+					}
 				} else {
 					<-fresh
 				}
@@ -120,7 +125,7 @@ func TestLatePreflightSuccess(t *testing.T) {
 				if err := h.engine.Cancel(h.ctx, key); err != nil {
 					t.Fatal(err)
 				}
-			case "head", "draft", "unchanged", "title", "retarget", "base-sha", "reviewer-order", "reviewer-change":
+			case "head", "draft", "unchanged", "title", "title-newer-detail", "retarget", "base-sha", "reviewer-order", "reviewer-change":
 				h.advance(10 * time.Minute)
 				h.releasePoll()
 			case "config":
@@ -142,7 +147,7 @@ func TestLatePreflightSuccess(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("late preflight was not processed")
 			}
-			if change == "unchanged" || change == "title" || change == "reviewer-order" {
+			if change == "unchanged" || change == "title" || change == "title-newer-detail" || change == "reviewer-order" {
 				allowFresh()
 				a := h.awaitStarted()
 				h.finishAndWait(a.ID, successResult(next))
@@ -150,8 +155,12 @@ func TestLatePreflightSuccess(t *testing.T) {
 					t.Fatal("missing detail")
 				}
 				prompt := review.BuildCommon(&source.ReviewInput{Mode: source.ModePR, Diff: &diff.Set{}, PR: &source.PRRef{Title: a.Preflight.Title}}, "en")
-				if !strings.Contains(prompt.Change, "Title: "+observed.Title+"\n") {
-					t.Errorf("prompt title = %q, want %q", a.Preflight.Title, observed.Title)
+				wantTitle := observed.Title
+				if change == "title-newer-detail" {
+					wantTitle = "title-2"
+				}
+				if !strings.Contains(prompt.Change, "Title: "+wantTitle+"\n") {
+					t.Errorf("prompt title = %q, want %q", a.Preflight.Title, wantTitle)
 				}
 				if reads.Load() != 1 || len(h.engine.Attempts("", 10)) != 1 {
 					t.Fatalf("detail GETs=%d attempts=%d, want 1 each", reads.Load(), len(h.engine.Attempts("", 10)))
