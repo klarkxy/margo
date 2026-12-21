@@ -100,6 +100,7 @@ type RepoScope struct {
 }
 
 type Observation struct {
+	BaseRef, BaseSHA   string
 	State              string
 	Draft, Locked      bool
 	Author             string

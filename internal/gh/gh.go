@@ -117,7 +117,7 @@ func (pr PR) Matches(owner, repo string, number int) bool {
 func (pr PR) Pull() Pull {
 	return Pull{
 		Number: pr.Number, Title: pr.Title, Author: pr.Author, AuthorAssociation: pr.AuthorAssociation,
-		State: pr.State, HTMLURL: pr.HTMLURL, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef,
+		State: pr.State, HTMLURL: pr.HTMLURL, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef, BaseSHA: pr.BaseSHA,
 		Draft: pr.Draft, Locked: pr.Locked,
 		ReviewersKnown: pr.ReviewersKnown, RequestedReviewers: pr.RequestedReviewers,
 	}
@@ -974,6 +974,7 @@ type Pull struct {
 	HTMLURL            string    `json:"html_url"`
 	HeadSHA            string    `json:"head_sha"`
 	BaseRef            string    `json:"base_ref"`
+	BaseSHA            string    `json:"base_sha"`
 	Draft              bool      `json:"draft"`
 	Locked             bool      `json:"locked"`
 	ReviewersKnown     bool      `json:"reviewers_known"`
@@ -989,7 +990,8 @@ type PullsPage struct {
 }
 
 // v1 lost the distinction between an absent reviewer field and explicit [].
-const PullsCacheVersion = 2
+// v2 omitted the target commit used to validate a preflight.
+const PullsCacheVersion = 3
 
 type PullsCache struct {
 	Version int         `json:"version"`
@@ -1027,6 +1029,7 @@ type pullPayload struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
 	Base struct {
+		SHA string `json:"sha"`
 		Ref string `json:"ref"`
 	} `json:"base"`
 	RequestedReviewers []reviewerPayload `json:"requested_reviewers"`
@@ -1044,6 +1047,7 @@ func pullFromPayload(payload pullPayload) Pull {
 		HTMLURL:            payload.HTMLURL,
 		HeadSHA:            payload.Head.SHA,
 		BaseRef:            payload.Base.Ref,
+		BaseSHA:            payload.Base.SHA,
 		Draft:              payload.Draft,
 		Locked:             payload.Locked,
 		UpdatedAt:          payload.UpdatedAt,

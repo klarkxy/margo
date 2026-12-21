@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/watch"
 )
@@ -30,7 +34,7 @@ func (tr lateTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func TestLatePreflightSuccess(t *testing.T) {
-	for _, change := range []string{"unchanged", "draft", "cancel", "head", "config", "pause-resume"} {
+	for _, change := range []string{"retarget", "base-sha", "title", "reviewer-order", "reviewer-change", "unchanged", "draft", "cancel", "head", "config", "pause-resume"} {
 		t.Run(change, func(t *testing.T) {
 			h := newHarness(t)
 			h.cfg.Watch.Debounce = "1ms"
@@ -38,10 +42,27 @@ func TestLatePreflightSuccess(t *testing.T) {
 			if change == "head" {
 				next = "bbb222"
 			}
-			observed := openPull(1, "me", next)
+			initial := openPull(1, "me", "aaa111")
+			initial.BaseRef, initial.BaseSHA = "main", "old-base"
+			initial.ReviewersKnown = true
+			initial.RequestedReviewers = []string{"amy", "bob"}
+			observed := initial
+			observed.HeadSHA = next
+			switch change {
+			case "retarget":
+				observed.BaseRef, observed.BaseSHA = "release", "new-base"
+			case "base-sha":
+				observed.BaseSHA = "new-base"
+			case "title":
+				observed.Title = "edited title"
+			case "reviewer-order":
+				observed.RequestedReviewers = []string{"bob", "amy"}
+			case "reviewer-change":
+				observed.RequestedReviewers = []string{"bob"}
+			}
 			observed.Draft = change == "draft"
 			h.watcher.results = []watch.Result{
-				pullResult("o/r", "o", "r", openPull(1, "me", "aaa111")),
+				pullResult("o/r", "o", "r", initial),
 				pullResult("o/r", "o", "r", observed),
 			}
 			started := make(chan struct{})
@@ -55,14 +76,16 @@ func TestLatePreflightSuccess(t *testing.T) {
 					return
 				}
 				head, title := next, "fresh"
+				ref, base := observed.BaseRef, observed.BaseSHA
 				if reads.Add(1) == 1 {
 					close(started)
 					<-release
-					head, title = "aaa111", "stale"
+					head, title = initial.HeadSHA, initial.Title
+					ref, base = initial.BaseRef, initial.BaseSHA
 				} else {
 					<-fresh
 				}
-				fmt.Fprintf(w, `{"number":1,"state":"open","title":%q,"head":{"sha":%q},"user":{"login":"me"},"author_association":"MEMBER","base":{"repo":{"full_name":"o/r"}}}`, title, head)
+				fmt.Fprintf(w, `{"number":1,"state":"open","title":%q,"head":{"sha":%q},"user":{"login":"me"},"author_association":"MEMBER","base":{"repo":{"full_name":"o/r"},"ref":%q,"sha":%q}}`, title, head, ref, base)
 			}))
 			defer srv.Close()
 			unblock := sync.OnceFunc(func() { close(release) })
@@ -97,7 +120,7 @@ func TestLatePreflightSuccess(t *testing.T) {
 				if err := h.engine.Cancel(h.ctx, key); err != nil {
 					t.Fatal(err)
 				}
-			case "head", "draft", "unchanged":
+			case "head", "draft", "unchanged", "title", "retarget", "base-sha", "reviewer-order", "reviewer-change":
 				h.advance(10 * time.Minute)
 				h.releasePoll()
 			case "config":
@@ -119,10 +142,17 @@ func TestLatePreflightSuccess(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("late preflight was not processed")
 			}
-			if change == "unchanged" {
+			if change == "unchanged" || change == "title" || change == "reviewer-order" {
 				allowFresh()
 				a := h.awaitStarted()
 				h.finishAndWait(a.ID, successResult(next))
+				if a.Preflight == nil {
+					t.Fatal("missing detail")
+				}
+				prompt := review.BuildCommon(&source.ReviewInput{Mode: source.ModePR, Diff: &diff.Set{}, PR: &source.PRRef{Title: a.Preflight.Title}}, "en")
+				if !strings.Contains(prompt.Change, "Title: "+observed.Title+"\n") {
+					t.Errorf("prompt title = %q, want %q", a.Preflight.Title, observed.Title)
+				}
 				if reads.Load() != 1 || len(h.engine.Attempts("", 10)) != 1 {
 					t.Fatalf("detail GETs=%d attempts=%d, want 1 each", reads.Load(), len(h.engine.Attempts("", 10)))
 				}
@@ -135,7 +165,7 @@ func TestLatePreflightSuccess(t *testing.T) {
 			allowFresh()
 			h.advance(time.Second)
 			a := h.awaitStarted()
-			if a.Head != next || a.Preflight == nil || a.Preflight.HeadSHA != next || a.Preflight.Title != "fresh" {
+			if a.Head != next || a.Preflight == nil || a.Preflight.HeadSHA != next || a.Preflight.Title != "fresh" || a.Preflight.BaseRef != observed.BaseRef || a.Preflight.BaseSHA != observed.BaseSHA || reads.Load() != 2 {
 				t.Fatalf("attempt head %q, preflight %+v, want fresh %s", a.Head, a.Preflight, next)
 			}
 			h.finishAndWait(a.ID, successResult(next))

@@ -215,7 +215,7 @@ func TestE2ERepoWriteGuard(t *testing.T) {
 }
 
 func pullJSON(number int) string {
-	return fmt.Sprintf(`{"number":%d,"title":"pr%d","state":"open","html_url":"url","author_association":"MEMBER","draft":true,"updated_at":"2026-01-02T03:04:05Z","user":{"login":"alice"},"head":{"sha":"head"},"base":{"ref":"main"},"requested_reviewers":[{"login":"bob"},{"login":"carol"}]}`, number, number)
+	return fmt.Sprintf(`{"number":%d,"title":"pr%d","state":"open","html_url":"url","author_association":"MEMBER","draft":true,"updated_at":"2026-01-02T03:04:05Z","user":{"login":"alice"},"head":{"sha":"head"},"base":{"ref":"main","sha":"target"},"requested_reviewers":[{"login":"bob"},{"login":"carol"}]}`, number, number)
 }
 
 func TestListOpenPullsPaginationCacheAndFields(t *testing.T) {
@@ -256,7 +256,7 @@ func TestListOpenPullsPaginationCacheAndFields(t *testing.T) {
 		t.Fatalf("first result pulls=%#v cache=%#v", pulls, cache)
 	}
 	first := pulls[0]
-	if first.Number != 1 || first.Author != "alice" || first.AuthorAssociation != "MEMBER" || !first.Draft || first.HeadSHA != "head" || first.BaseRef != "main" || len(first.RequestedReviewers) != 2 || first.RequestedReviewers[1] != "carol" || first.UpdatedAt.IsZero() {
+	if first.Number != 1 || first.Author != "alice" || first.AuthorAssociation != "MEMBER" || !first.Draft || first.HeadSHA != "head" || first.BaseRef != "main" || first.BaseSHA != "target" || len(first.RequestedReviewers) != 2 || first.RequestedReviewers[1] != "carol" || first.UpdatedAt.IsZero() {
 		t.Fatalf("bad pull mapping %#v", first)
 	}
 	pulls, cache2, err := client.ListOpenPulls(context.Background(), "o", "r", cache)

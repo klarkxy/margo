@@ -174,12 +174,13 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 }
 
 type detailRead struct {
-	waiters  []context.Context
-	stops    []func() bool
-	cancel   context.CancelFunc
-	canceled bool
-	done     chan struct{}
-	err      error
+	updatedTitle string
+	waiters      []context.Context
+	stops        []func() bool
+	cancel       context.CancelFunc
+	canceled     bool
+	done         chan struct{}
+	err          error
 }
 
 func (r *detailRead) wanted() bool {
@@ -245,6 +246,9 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 			r.err = errReadHeld
 			if !e.shutdown && r.wanted() && !errors.Is(ctx.Err(), context.Canceled) && active == e.readClient() && version == e.pullVersion(key) && pr == e.prs[key] {
 				if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "open" && live.HeadSHA != "" {
+					if r.updatedTitle != "" {
+						live.Title = r.updatedTitle
+					}
 					e.observeOpenPull(key, live.Pull(), e.clock.Now())
 					if !reopen && client == e.preflightClient() && ctx.Err() == nil {
 						pr.prepared = &live

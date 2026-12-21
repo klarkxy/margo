@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -426,7 +427,13 @@ func openObservation(previous *policy.Observation, pull gh.Pull, now time.Time) 
 			reviewers, known = previous.RequestedReviewers, true
 		}
 	}
+	// GitHub may list the same reviewers in a different order on each poll.
+	if !slices.IsSorted(reviewers) {
+		reviewers = slices.Clone(reviewers)
+		slices.Sort(reviewers)
+	}
 	return &policy.Observation{
+		BaseRef: pull.BaseRef, BaseSHA: pull.BaseSHA,
 		State:              "open",
 		Draft:              pull.Draft,
 		Locked:             pull.Locked,
@@ -452,8 +459,13 @@ func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time, versions map
 		// An unchanged list response must not supersede a slower detail read.
 		if pr != nil && pr.detail != nil && e.preparing[key.FullName()] == pr.detail &&
 			!pr.verificationPending && pr.cleanup == nil &&
-			(pull.Title == "" || pull.Title == pr.title) && (pull.HTMLURL == "" || pull.HTMLURL == pr.htmlURL) &&
+			(pull.HTMLURL == "" || pull.HTMLURL == pr.htmlURL) &&
 			reflect.DeepEqual(pr.obs, openObservation(pr.obs, pull, now)) {
+			if pull.Title != "" && pull.Title != pr.title {
+				pr.title = pull.Title
+				pr.detail.updatedTitle = pull.Title
+				pr.dirty = true
+			}
 			continue
 		}
 		e.observeOpenPull(key, pull, now)

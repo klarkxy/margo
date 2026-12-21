@@ -30,7 +30,7 @@ func TestDiscovery_T27ReviewerPresence(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		i := step.Load()
 		tc := cases[i]
-		body := `{"number":1,"state":"open","head":{"sha":"abc"},"base":{"repo":{"full_name":"o/r"}}` + tc.field + `}`
+		body := `{"number":1,"state":"open","head":{"sha":"abc"},"base":{"ref":"main","sha":"target","repo":{"full_name":"o/r"}}` + tc.field + `}`
 		switch r.URL.Path {
 		case "/repos/o/r/pulls":
 			if got := r.Header.Get("If-None-Match"); got != tc.etag {
@@ -62,7 +62,7 @@ func TestDiscovery_T27ReviewerPresence(t *testing.T) {
 			t.Fatal(err)
 		}
 		cache = PullsCache{}
-		if err := json.Unmarshal(data, &cache); err != nil || cache.Version != 2 {
+		if err := json.Unmarshal(data, &cache); err != nil || cache.Version != PullsCacheVersion {
 			t.Fatalf("cache: %s (%v)", data, err)
 		}
 		detail, err := c.GetPR(context.Background(), "o", "r", 1)
@@ -70,6 +70,9 @@ func TestDiscovery_T27ReviewerPresence(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, p := range []Pull{pulls[0], cache.Pages[0].Pulls[0], detail.Pull()} {
+			if p.BaseRef != "main" || p.BaseSHA != "target" {
+				t.Fatalf("step %d: lost target %+v", i, p)
+			}
 			if p.ReviewersKnown != (tc.want != nil) || (p.RequestedReviewers == nil) != (tc.want == nil) || !slices.Equal(p.RequestedReviewers, tc.want) {
 				t.Fatalf("step %d: %+v expected %v", i, p, tc.want)
 			}
