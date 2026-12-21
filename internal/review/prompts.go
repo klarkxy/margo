@@ -74,6 +74,8 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 	description := "Uncommitted changes in the working tree, compared with the last commit. " + source.LiveInputNotice
 	if input.Mode == source.ModeRange || input.Mode == source.ModePR {
 		description = "Committed changes between two revisions, compared at their merge base."
+	} else if input.Mode == source.ModeLayerFS {
+		description = "Committed changes in a LayerFS project at fixed revisions."
 	}
 	if input.Since != "" && input.IncrementalReason != "" {
 		description = "Incremental review after the pull request was rebased or its base changed: the diff below shows the whole pull-request diff for only the files whose changes differ from Margo's last published review. The file list covers the whole pull request."

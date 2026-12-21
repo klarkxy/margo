@@ -152,6 +152,23 @@ func (f configForm) changedFields(base store.Config) ([]string, error) {
 	return slices.Compact(fields), nil
 }
 
+// A trailing empty field separates a dotted repository name such as org/app.model
+// from the model field of org/app in the draft summary.
+func repoRowChangeKey(name string) string {
+	if dot := strings.LastIndexByte(name, '.'); dot >= 0 && (dot == len(name)-1 || isRepoField(name[dot+1:])) {
+		return "repos." + name + "."
+	}
+	return "repos." + name
+}
+
+func isRepoField(part string) bool {
+	switch part {
+	case "name", "watch", "model", "effort", "intensity", "plan", "timeout", "idle_timeout", "max_lines", "inline_min_severity", "language", "tokens_per_day", "auto_post":
+		return true
+	}
+	return false
+}
+
 func changedRepoFields(before, after []store.RepoConfig) []string {
 	index := make(map[string]int, len(before))
 	for i, repo := range before {
@@ -168,7 +185,7 @@ func changedRepoFields(before, after []store.RepoConfig) []string {
 		prefix := "repos." + key
 		i, exists := index[key]
 		if !exists {
-			fields = append(fields, prefix)
+			fields = append(fields, repoRowChangeKey(key))
 			continue
 		}
 		delete(index, key)
@@ -218,7 +235,7 @@ func changedRepoFields(before, after []store.RepoConfig) []string {
 		}
 	}
 	for key := range index {
-		fields = append(fields, "repos."+key)
+		fields = append(fields, repoRowChangeKey(key))
 	}
 	return fields
 }

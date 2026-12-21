@@ -282,6 +282,34 @@ func parseOptInt(s, field string) (int, error) {
 	return n, nil
 }
 
+func (f configForm) reviewDraft(base store.Config) store.Config {
+	// Start from the confirmed snapshot, not the display defaults. Keep this
+	// projection shared by preview, staged changes and the full Apply request.
+	cfg := base
+	cfg.Model = draftText(base.Model, f.Model)
+	cfg.Effort = draftChoice(base.Effort, effortValues, f.EffortIdx)
+	cfg.Language = draftChoice(base.Language, langValues, f.LangIdx)
+	cfg.Plan = draftChoice(base.Plan, planValues, f.PlanIdx)
+	cfg.Intensity = draftChoice(base.Intensity, intensityValues, f.IntensityIdx)
+	cfg.InlineMinSeverity = draftChoice(base.InlineMinSeverity, inlineSeverityValues, f.InlineMinSeverityIdx)
+	cfg.IdleTimeout = draftText(base.IdleTimeout, f.IdleTimeout)
+	cfg.Timeout = draftText(base.Timeout, f.Timeout)
+	cfg.Models = maps.Clone(f.Models)
+	cfg.Pools = clonePoolsMap(f.Pools)
+	cfg.Routes = cloneRoutesSlice(f.Routes)
+	for i := range cfg.Routes {
+		original := ""
+		if i < len(f.routeOriginalNames) {
+			original = f.routeOriginalNames[i]
+		}
+		cfg.Routes[i].Name = draftText(original, cfg.Routes[i].Name)
+	}
+	cfg.Providers = slices.Clone(f.Providers)
+	cfg.Repos = draftRepos(base.Repos, f.Repos)
+	cfg.People = slices.Clone(f.People)
+	return cfg
+}
+
 func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	if len(f.emptyLimits) > 0 {
 		key := slices.Min(slices.Collect(maps.Keys(f.emptyLimits)))
@@ -322,31 +350,9 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 		return store.Config{}, err
 	}
 
-	// Start from the confirmed snapshot, not the display defaults. Keep this
-	// projection shared by preview, staged changes and the full Apply request.
-	cfg := base
-	cfg.Model = draftText(base.Model, f.Model)
-	cfg.Effort = draftChoice(base.Effort, effortValues, f.EffortIdx)
-	cfg.Language = draftChoice(base.Language, langValues, f.LangIdx)
-	cfg.Plan = draftChoice(base.Plan, planValues, f.PlanIdx)
-	cfg.Intensity = draftChoice(base.Intensity, intensityValues, f.IntensityIdx)
-	cfg.InlineMinSeverity = draftChoice(base.InlineMinSeverity, inlineSeverityValues, f.InlineMinSeverityIdx)
+	cfg := f.reviewDraft(base)
 	cfg.Concurrency = concurrency
-	cfg.IdleTimeout = draftText(base.IdleTimeout, f.IdleTimeout)
-	cfg.Timeout = draftText(base.Timeout, f.Timeout)
 	cfg.MaxLines = maxLines
-	cfg.Models = maps.Clone(f.Models)
-	cfg.Pools = clonePoolsMap(f.Pools)
-	cfg.Routes = cloneRoutesSlice(f.Routes)
-	for i := range cfg.Routes {
-		original := ""
-		if i < len(f.routeOriginalNames) {
-			original = f.routeOriginalNames[i]
-		}
-		cfg.Routes[i].Name = draftText(original, cfg.Routes[i].Name)
-	}
-	cfg.Providers = slices.Clone(f.Providers)
-	cfg.Repos = draftRepos(base.Repos, f.Repos)
 	if len(f.RepoTokenInputs) > 0 {
 		for _, key := range slices.Sorted(maps.Keys(f.RepoTokenInputs)) {
 			ids := store.RepoIndices(store.Config{Repos: cfg.Repos}, key)
@@ -377,7 +383,6 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 			}
 		}
 	}
-	cfg.People = slices.Clone(f.People)
 	cfg.Watch.Interval = draftText(base.Watch.Interval, f.WatchInterval)
 	cfg.Watch.Who = draftChoice(base.Watch.Who, whoValues, f.WatchWhoIdx)
 	cfg.Watch.Authors = authors
@@ -703,6 +708,9 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 			m.cfgDirty = false
 		}
 		if pending.explicit && !pending.saved {
+			m.mu.Lock()
+			maps.DeleteFunc(m.expanded, func(key string, _ bool) bool { return strings.HasPrefix(key, "repo-advanced:") })
+			m.mu.Unlock()
 			m.customProvOpen = false
 			m.resetProviderAddError()
 			m.poolAddOpen = false
@@ -711,7 +719,6 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 			clear(m.providerKeyEditing)
 			clear(m.providerKeyInputs)
 			clear(m.routeEditing)
-			clear(m.repoMoreOpen)
 		}
 		if pending.saved {
 			m.cfgSavedKey = "configSaved"
@@ -1187,6 +1194,10 @@ func (m *Model) saveForm() {
 	}
 	if err != nil {
 		m.recordConfigApplyError(err, m.cfgDraftRev)
+		var field *configFieldError
+		if errors.As(err, &field) && (strings.HasPrefix(field.field, "repos.") || strings.HasPrefix(field.field, "repos[")) {
+			m.jumpToConfigField(field.field)
+		}
 		return
 	}
 	if watchMayExpand(m.cfgBase, cfg) {

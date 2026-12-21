@@ -408,6 +408,7 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 			t.Fatalf("conflict merge mismatch: %+v", m.cfgForm.Repos)
 		}
 		row := repoRow{Name: "org/app", Owner: "org", Index: 0, Mode: m.cfgForm.Repos[0].EffectiveWatchMode()}
+		m.SetExpanded("repo-advanced:org/app:model", true)
 		rv := ui.NewTester(func(c *ui.Context) {
 			if next := m.repoEditor(c, pal(c), row); next != nil {
 				next()
@@ -516,18 +517,17 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 		cfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude, Model: "m1", Effort: "high"}}
 		m, f := discoveryT10Fixture(t, cfg, discoveryF58(false))
 		before := store.CloneRepos(m.cfgForm.Repos)
-		repo := store.CloneRepoConfig(m.cfgForm.Repos[0])
-		m.removeRepo = &repo
+		m.openRepoAction(repoRemove, m.cfgForm.Repos[0])
 		v := ui.NewTester(m.configConfirmDialog, 480, 750)
 		texts := strings.Join(v.Texts(), " | ")
-		if !strings.Contains(texts, m.Text("discoveryKeep")) || !strings.Contains(texts, m.Text("discoveryRemoveStaged")) || !strings.Contains(texts, m.Text("repoRemovalInherit")) {
+		if !strings.Contains(texts, m.Text("discoveryKeep")) || !strings.Contains(texts, m.Text("discoveryRemoveStaged")) || !strings.Contains(texts, fmt.Sprintf(m.Text("watchVia"), "klarkxy")) {
 			t.Fatalf("remove dialog missing retention impact: %q", texts)
 		}
 		if err := v.Click(m.Text("cancel")); err != nil {
 			t.Fatal(err)
 		}
 		v.Frame()
-		if m.removeRepo != nil || !slices.EqualFunc(m.cfgForm.Repos, before, store.EqualRepoConfig) || f.saveCalls != 0 {
+		if m.repoAction != nil || !slices.EqualFunc(m.cfgForm.Repos, before, store.EqualRepoConfig) || f.saveCalls != 0 {
 			t.Fatalf("cancel changed repository draft or saved: %+v saves=%d", m.cfgForm.Repos, f.saveCalls)
 		}
 	})

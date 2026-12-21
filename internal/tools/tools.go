@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/layerfs"
 )
 
 type Env struct {
+	Snapshot       *layerfs.Snapshot
 	RepoDir        string
 	MainDir        string
 	Base           string
@@ -49,6 +51,12 @@ func (env Env) WithReadCache() Env {
 }
 
 func All(env Env) []agent.Tool {
+	if env.Worktree {
+		env.Snapshot = nil
+	}
+	if s := env.Snapshot; s != nil && env.Base == "" {
+		env.Base = s.BaseSHA
+	}
 	if len(env.SensitivePaths) != 0 {
 		env.sensitive = make(map[string]bool, len(env.SensitivePaths))
 		for _, path := range env.SensitivePaths {

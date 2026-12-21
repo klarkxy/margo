@@ -192,6 +192,7 @@ func TestWorkbenchShots(t *testing.T) {
 	m.repoTab = reposScope
 	shot("scope", 1180, 760)
 	m.repoTab = reposRoutes
+	m.previewOpen = true
 	m.runPreviewRepo = "klarkxy/margo"
 	m.runPreviewAuthor = "alice"
 	for i, role := range knownRoles {

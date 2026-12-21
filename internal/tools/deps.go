@@ -15,6 +15,8 @@ import (
 	"github.com/klarkxy/margo/internal/pathx"
 )
 
+const localDependencyNote = "[dependency fallback: local installation]"
+
 const walkEntryCap = 200000
 
 func dependencyGlob(glob string) bool {
@@ -90,11 +92,16 @@ func (env Env) dependencyFallbackNote() string {
 }
 
 func (env Env) baseDependencyBlobs(ctx context.Context, path string, recursive bool) ([]dependencyFile, error) {
+	return env.treeBlobs(ctx, env.Base, recursive, path)
+}
+
+func (env Env) treeBlobs(ctx context.Context, rev string, recursive bool, paths ...string) ([]dependencyFile, error) {
 	args := []string{"--literal-pathspecs", "ls-tree", "-z", "--full-tree"}
 	if recursive {
 		args = append(args, "-r")
 	}
-	out, err := env.git(ctx, env.RepoDir, append(args, env.Base, "--", path)...)
+	args = append(args, rev, "--")
+	out, err := env.git(ctx, env.RepoDir, append(args, paths...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +119,14 @@ func (env Env) baseDependencyBlobs(ctx context.Context, path string, recursive b
 	return files, nil
 }
 
+func (env Env) localDependencyGlob(glob string) bool {
+	return dependencyGlob(glob) && (env.Snapshot == nil || env.Snapshot.GitDir != "" || env.MainDir != "")
+}
+
 func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult, error) {
+	if env.Snapshot != nil {
+		env.RepoDir = env.MainDir
+	}
 	cleanGlob := strings.ReplaceAll(glob, "\\", "/")
 	parts := strings.Split(cleanGlob, "/")
 	literal := make([]string, 0, len(parts))
@@ -126,18 +140,47 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 	if err != nil {
 		return depWalkResult{}, err
 	}
-	base, err := fileRoot(env.RepoDir)
-	if err != nil {
-		return depWalkResult{}, err
+	var root string
+	var out depWalkResult
+	pinned := make(map[string]bool)
+	if s := env.Snapshot; s != nil && s.GitDir != "" {
+		gitEnv := env
+		gitEnv.RepoDir = s.GitDir
+		files, err := gitEnv.treeBlobs(ctx, s.HeadSHA, true, prefix)
+		if err != nil {
+			return out, err
+		}
+		for i, file := range files {
+			if i >= walkEntryCap {
+				out.hit = true
+				return out, nil
+			}
+			if matchGlobSegments(glob, file.path) {
+				pinned[file.path] = true
+				out.files = append(out.files, file)
+			}
+		}
 	}
-	root, err := env.secureJoin(base, prefix)
-	if err != nil {
-		return depWalkResult{}, err
+
+	if env.RepoDir != "" || env.Snapshot == nil {
+		out.root, err = fileRoot(env.RepoDir)
+		if err != nil {
+			return out, err
+		}
+		root, err = env.secureJoin(out.root, prefix)
+		if err != nil {
+			return out, err
+		}
 	}
-	out := depWalkResult{root: base}
-	if st, err := os.Stat(root); err != nil || !st.IsDir() {
-		if !os.IsNotExist(err) || !env.canFallbackDependency(prefix) {
+	if st, statErr := os.Stat(root); statErr != nil || !st.IsDir() {
+		if len(out.files) > 0 || !os.IsNotExist(statErr) || !env.canFallbackDependency(prefix) {
 			return out, nil
+		}
+		if s := env.Snapshot; s != nil {
+			if s.GitDir == "" {
+				return out, nil
+			}
+			env.RepoDir, env.Base = s.GitDir, s.BaseSHA
 		}
 		files, err := env.baseDependencyBlobs(ctx, prefix, true)
 		if err != nil {
@@ -156,7 +199,7 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 		sort.Slice(out.files, func(i, j int) bool { return out.files[i].path < out.files[j].path })
 		return out, nil
 	}
-	count := 0
+	count := len(pinned)
 	active := map[string]bool{}
 	var walk func(dir, logicalDir string)
 	walk = func(dir, logicalDir string) {
@@ -211,7 +254,7 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 			if !info.Mode().IsRegular() {
 				continue
 			}
-			if matchGlobSegments(glob, rel) {
+			if !pinned[rel] && matchGlobSegments(glob, rel) {
 				out.files = append(out.files, dependencyFile{path: rel})
 			}
 		}
@@ -231,7 +274,11 @@ func (env Env) findDependencyFiles(ctx context.Context, glob string) (string, er
 		b.WriteString(env.dependencyFallbackNote() + "\n")
 	}
 	for _, file := range res.files {
-		b.WriteString(file.path + "\n")
+		b.WriteString(file.path)
+		if env.Snapshot != nil && file.oid == "" {
+			b.WriteString(" " + localDependencyNote)
+		}
+		b.WriteByte('\n')
 	}
 	if res.hit {
 		b.WriteString(fmt.Sprintf("[stopped after %d entries]\n", walkEntryCap))
@@ -256,9 +303,17 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 	var counts []pathCount
 	for _, file := range res.files {
 		rel := file.path
+		label := rel
+		if env.Snapshot != nil && file.oid == "" {
+			label = localDependencyNote + " " + rel
+		}
 		var f io.ReadCloser
-		if res.base {
-			content, err := env.git(ctx, env.RepoDir, "cat-file", "blob", file.oid)
+		if file.oid != "" {
+			dir := env.RepoDir
+			if env.Snapshot != nil {
+				dir = env.Snapshot.GitDir
+			}
+			content, err := env.git(ctx, dir, "cat-file", "blob", file.oid)
 			if err != nil {
 				return "", err
 			}
@@ -286,13 +341,13 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 			if re.MatchString(text) {
 				matched[i] = true
 				count++
-				entries = append(entries, grepEntry{path: rel, line: i + 1, text: text, match: true})
+				entries = append(entries, grepEntry{path: label, line: i + 1, text: text, match: true})
 			}
 		}
 		if count == 0 {
 			continue
 		}
-		counts = append(counts, pathCount{path: rel, count: count})
+		counts = append(counts, pathCount{path: label, count: count})
 		if o.context <= 0 {
 			continue
 		}
@@ -303,7 +358,7 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 			if !nearMatch(matched, i, o.context) {
 				continue
 			}
-			entries = append(entries, grepEntry{path: rel, line: i + 1, text: text})
+			entries = append(entries, grepEntry{path: label, line: i + 1, text: text})
 		}
 	}
 	if res.base {

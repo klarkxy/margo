@@ -74,6 +74,9 @@ func (m *Model) changeImpact(fields []string) repoImpact {
 			if strings.HasPrefix(field, "repos.") && strings.Contains(change.object, "/") {
 				name := store.RepoKey(change.object)
 				part := strings.TrimPrefix(field, "repos."+name)
+				if part == "." {
+					part = ""
+				}
 				lookup := func(rows []store.RepoConfig) store.RepoConfig {
 					for _, r := range rows {
 						if store.RepoKey(r.Name) == name {
@@ -157,7 +160,7 @@ func (m *Model) renderImpact(c *ui.Context, groups repoImpact, editable bool) {
 					ui.Text(c, row.from+" → "+row.to).FillWidth().FontSize(12).TextColor(colors.TextMuted)
 				})
 				undoLabel := m.Text("cfgRevertOne")
-				if row.field == "repos."+store.RepoKey(row.object) {
+				if row.field == repoRowChangeKey(store.RepoKey(row.object)) {
 					undoLabel = m.Text("impactUndoRule")
 				}
 				if row.undo != nil && uiButtonSmall(c, undoLabel, btnSecondary).Label(undoLabel+" · "+row.label()).Disabled(!editable).Clicked() {

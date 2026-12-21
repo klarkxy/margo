@@ -1146,8 +1146,8 @@ func (m *Model) publishDialog(c *ui.Context) {
 }
 
 func (m *Model) configConfirmDialog(c *ui.Context) {
-	if m.removeRepo != nil {
-		m.removeDialog(c)
+	if m.repoAction != nil {
+		m.repoActionDialog(c)
 		return
 	}
 	reload := m.confirmReload

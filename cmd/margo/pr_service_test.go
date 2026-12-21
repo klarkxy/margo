@@ -25,6 +25,7 @@ type prStubService struct {
 	attempts     map[string]engine.AttemptView
 	view         engine.PRView
 	attemptID    string
+	params       state.ReviewParams
 	onReview     func()
 	onPull       func(w http.ResponseWriter) bool
 	onAttempt    func(id string, w http.ResponseWriter) bool
@@ -47,6 +48,9 @@ func newPRStubService(t *testing.T) *prStubService {
 	mux.HandleFunc("POST /api/reviews", func(w http.ResponseWriter, r *http.Request) {
 		svc.reviewCalls.Add(1)
 		svc.mu.Lock()
+		if err := json.NewDecoder(r.Body).Decode(&svc.params); err != nil {
+			t.Errorf("decode review request: %v", err)
+		}
 		onReview := svc.onReview
 		id := svc.attemptID
 		svc.mu.Unlock()
