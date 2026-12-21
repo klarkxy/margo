@@ -140,7 +140,7 @@ func TestGitToolsUseRelativePaths(t *testing.T) {
 
 func TestToolOrderAndSchemas(t *testing.T) {
 	tools := All(Env{})
-	want := []string{"read_file", "read_base_file", "grep", "find_files", "git_log", "blame", "file_stats", "read_files"}
+	want := []string{"read_file", "read_base_file", "grep", "find_files", "git_log", "blame", "file_stats", "read_files", "read_discussion"}
 	if len(tools) != len(want) {
 		t.Fatalf("got %d tools", len(tools))
 	}

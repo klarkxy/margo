@@ -10,6 +10,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -21,6 +22,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		head = pr.obs.HeadSHA
 	}
 	attempt := Attempt{
+		Preflight: pr.preparedDetail(),
 		ID:        newAttemptID(now),
 		PR:        pr.key,
 		Head:      head,
@@ -85,6 +87,9 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	e.indexStartedAttempt(view)
 	cfg := e.cfg
 	execCtx := e.readContext(attemptCtx)
+	if fact := pr.probeFact; fact != nil && fact.Detail != nil && strings.EqualFold(head, fact.Detail.HeadSHA) {
+		execCtx = runner.WithPreparePR(execCtx, ra.version.host, ra.version.identity, *fact.Detail, fact.Started)
+	}
 	go func() {
 		result := e.executor.Run(execCtx, cfg, attempt, func(p Progress) {
 			e.send(func() {
@@ -264,7 +269,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if verifiedClosed {
 		_ = e.closePull(key)
 	} else if errClass == policy.ErrClassUnverified && (current || (ra.version.requested && ra.version.requestID == e.pullVersion(key).requestID)) {
-		pr.awaitVerification("execution_unverified")
+		pr.requireVerification("execution_unverified")
 	} else if current && result.Pull != nil && result.Pull.Number == key.Number && result.Pull.State == "open" && result.Pull.HeadSHA != "" {
 		e.observeOpenPull(key, *result.Pull, now)
 	}
@@ -377,7 +382,7 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 			default:
 				e.recordPublication(pr, attemptID, draftID, publication)
 				if publication.Status == "failed" && version == e.pullVersion(key) && needsVerification(publication.Error) {
-					pr.awaitVerification("publication_unverified")
+					pr.requireVerification("publication_unverified")
 				}
 			}
 			if e.shutdown {

@@ -44,22 +44,35 @@ type IssueComment struct {
 }
 
 type LinkedIssue struct {
-	Number   int
-	Title    string
-	State    string
-	Author   string
-	Body     string
-	Comments []IssueComment
+	CreatedAt       string
+	UpdatedAt       string
+	Relation        string
+	Source          string
+	ReadError       string
+	CommentCount    int
+	DiscussionError string
+	Number          int
+	Title           string
+	State           string
+	Author          string
+	Body            string
+	Comments        []IssueComment
+}
+
+func (i LinkedIssue) IsRequirement() bool {
+	// Evaluation fixtures predating the directory contain fully loaded issues.
+	return i.Relation == "" || i.Relation == "closing" || i.Relation == "requirement"
 }
 
 type PRRef struct {
-	Owner  string
-	Repo   string
-	Number int
-	Title  string
-	Body   string
-	Author string
-	Issues []LinkedIssue
+	Owner         string
+	Repo          string
+	Number        int
+	Title         string
+	Body          string
+	Author        string
+	Issues        []LinkedIssue
+	DiscoveryNote string
 }
 
 type RuleFile struct {

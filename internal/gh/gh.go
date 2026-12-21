@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/perf"
@@ -39,6 +40,10 @@ type Client struct {
 	verifiedLogin    string
 	verifiedToken    string
 	identityVerified bool
+	viewer           Identity
+	viewerToken      string
+	viewerDate       time.Time
+	viewerReceived   time.Time
 
 	mu            sync.Mutex
 	rateRemaining int
@@ -117,7 +122,7 @@ func (pr PR) Matches(owner, repo string, number int) bool {
 func (pr PR) Pull() Pull {
 	return Pull{
 		Number: pr.Number, Title: pr.Title, Author: pr.Author, AuthorAssociation: pr.AuthorAssociation,
-		State: pr.State, HTMLURL: pr.HTMLURL, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef,
+		State: pr.State, HTMLURL: pr.HTMLURL, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef, BaseSHA: pr.BaseSHA,
 		Draft: pr.Draft, Locked: pr.Locked,
 		ReviewersKnown: pr.ReviewersKnown, RequestedReviewers: pr.RequestedReviewers,
 	}
@@ -500,12 +505,16 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 		return 0, nil, nil, err
 	}
 	var record func(error)
+	var admitted bool
 	read := !writeRequest(method, displayPath, body)
 	limits, limited := ctx.Value(limitsKey{}).(readLimits)
 	if read {
 		parent := ctx
 		defer func() {
 			if err != nil {
+				if !admitted && parent.Value(checksBudgetKey{}) != nil && errors.Is(err, context.DeadlineExceeded) {
+					err = errors.Join(ErrReadHeld, err)
+				}
 				err = classifyRead(parent, displayPath, err)
 			}
 			if record != nil {
@@ -597,7 +606,7 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 			var api *APIError
 			if errors.As(err, &api) {
 				api.Method, api.Path = method, readOperation(displayPath)
-				if admit != nil && api.RateLimited {
+				if (admit != nil || ctx.Value(checksBudgetKey{}) != nil) && api.RateLimited {
 					err = errors.Join(ErrReadHeld, err)
 				}
 			}
@@ -614,11 +623,29 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 		}
 		record = finish
 	}
+	admitted = true
+	if budget, ok := ctx.Value(checksBudgetKey{}).(*checksBudget); read && ok && budget.ctx == nil {
+		budget.ctx, budget.cancel = context.WithTimeout(ctx, budget.timeout)
+		if budget.started != nil {
+			budget.started()
+		}
+		ctx = budget.ctx
+		req = req.WithContext(ctx)
+	}
 	if read && limited {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, limits.timeout)
 		defer cancel()
 		req = req.WithContext(ctx)
+	}
+	if probe, _ := ctx.Value(prAttemptKey{}).(*bool); probe != nil {
+		if err := ctx.Err(); err != nil {
+			if release != nil {
+				release(0, nil, nil)
+			}
+			return 0, nil, nil, err
+		}
+		*probe = true
 	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
@@ -688,10 +715,23 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	return status, header, data, err
 }
 
+// ErrResponseDecode marks a successful HTTP response with an unusable body.
+var ErrResponseDecode = errors.New("decode GitHub response")
+
 func (c *Client) do(ctx context.Context, method, path string, payload any, out any) error {
+	return c.doWithDate(ctx, method, path, payload, out, nil)
+}
+
+func (c *Client) doWithDate(ctx context.Context, method, path string, payload any, out any, date *time.Time) error {
 	status, header, data, err := c.doRaw(ctx, method, path, payload, nil)
 	if err != nil {
+		if status == http.StatusOK && out != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrReadHeld) {
+			return fmt.Errorf("%w: %w", ErrResponseDecode, err)
+		}
 		return err
+	}
+	if date != nil {
+		*date, _ = http.ParseTime(header.Get("Date"))
 	}
 	if status < 200 || status >= 300 {
 		return parseAPIError(method, path, status, header, data, c.currentToken())
@@ -700,9 +740,19 @@ func (c *Client) do(ctx context.Context, method, path string, payload any, out a
 		return nil
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("decode GitHub response: %w", err)
+		return fmt.Errorf("%w: %w", ErrResponseDecode, err)
 	}
 	return nil
+}
+
+type prAttemptKey struct{}
+
+// ProbePR reports whether GetPR reached HTTP dispatch. In-flight timeouts
+// count as attempts, but explicit cancellation does not.
+func (c *Client) ProbePR(ctx context.Context, owner, repo string, number int) (PR, error, bool) {
+	var attempted bool
+	pr, err := c.GetPR(context.WithValue(ctx, prAttemptKey{}, &attempted), owner, repo, number)
+	return pr, err, attempted && !errors.Is(err, context.Canceled)
 }
 
 func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR, error) {
@@ -860,7 +910,7 @@ func stripCodeSpans(body string) string {
 			out.WriteString("\n")
 			continue
 		}
-		if inFence {
+		if inFence || strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
 			out.WriteString("\n")
 			continue
 		}
@@ -871,12 +921,18 @@ func stripCodeSpans(body string) string {
 
 var inlineCodePattern = regexp.MustCompile("`+[^`]*`+")
 
-func IssueRefs(body, owner, repo string, self int) []int {
-	body = stripCodeSpans(body)
+var githubRefLink = regexp.MustCompile(`(?i)\[[^\]\n]*\]\((https://github\.com/[^/\s]+/[^/\s]+/(?:issues|pull)/[0-9]+)[^\s)]*\)`)
+
+var closingKeyword = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b:?[ \t]+$`)
+
+func bodyIssueRefs(body, owner, repo string, self int) []IssueRef {
+	body = githubRefLink.ReplaceAllString(stripCodeSpans(body), "$1")
 	matches := issueRefPattern.FindAllStringSubmatchIndex(body, -1)
-	seen := map[int]bool{}
-	var out []int
+	var out []IssueRef
+	previous := 0
 	for _, m := range matches {
+		prefix := body[previous:m[0]]
+		previous = m[1]
 		numberText := ""
 		sameRepo := false
 		switch {
@@ -903,14 +959,16 @@ func IssueRefs(body, owner, repo string, self int) []int {
 			continue
 		}
 		n, err := parsePositiveInt(numberText)
-		if err != nil || n == self || seen[n] {
+		if err != nil || n == self {
 			continue
 		}
-		seen[n] = true
-		out = append(out, n)
-		if len(out) == 3 {
-			break
+		relation := "mention"
+		if m[2] >= 0 && strings.EqualFold(body[m[5]+1:m[6]-1], "pull") {
+			relation = "related PR"
+		} else if closingKeyword.MatchString(prefix) {
+			relation = "requirement"
 		}
+		out = append(out, IssueRef{Number: n, Relation: relation, Source: "body"})
 	}
 	return out
 }
@@ -920,49 +978,112 @@ func (c *Client) GetIssue(ctx context.Context, owner, repo string, number int) (
 	escapedRepo := url.PathEscape(repo)
 	path := fmt.Sprintf("/repos/%s/%s/issues/%d", escapedOwner, escapedRepo, number)
 	var payload struct {
-		Number int    `json:"number"`
-		Title  string `json:"title"`
-		Body   string `json:"body"`
-		State  string `json:"state"`
-		User   struct {
+		Number       int       `json:"number"`
+		Title        string    `json:"title"`
+		Body         string    `json:"body"`
+		State        string    `json:"state"`
+		CreatedAt    string    `json:"created_at"`
+		UpdatedAt    string    `json:"updated_at"`
+		CommentCount *int      `json:"comments"`
+		PullRequest  *struct{} `json:"pull_request"`
+		User         struct {
 			Login string `json:"login"`
 		} `json:"user"`
 	}
 	if err := c.do(ctx, http.MethodGet, path, nil, &payload); err != nil {
 		return Issue{}, err
 	}
-	issue := Issue{Number: payload.Number, Title: payload.Title, Body: payload.Body, State: payload.State, Author: payload.User.Login}
-	var comments []struct {
-		Body string `json:"body"`
-		User struct {
-			Login string `json:"login"`
-		} `json:"user"`
+	if payload.Number != number {
+		return Issue{}, fmt.Errorf("GitHub returned issue #%d for #%d", payload.Number, number)
 	}
-	commentsPath := fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=5", escapedOwner, escapedRepo, number)
-	if err := c.do(ctx, http.MethodGet, commentsPath, nil, &comments); err != nil {
-		return Issue{}, err
+	issue := Issue{
+		Number: payload.Number, Title: payload.Title, Body: payload.Body, State: payload.State,
+		Author: payload.User.Login, IsPR: payload.PullRequest != nil, CommentCount: -1,
+		CreatedAt: payload.CreatedAt, UpdatedAt: payload.UpdatedAt,
 	}
-	if len(comments) > 5 {
-		comments = comments[:5]
+	if payload.CommentCount != nil {
+		issue.CommentCount = *payload.CommentCount
 	}
-	for _, comment := range comments {
-		issue.Comments = append(issue.Comments, IssueComment{Author: comment.User.Login, Body: comment.Body})
+	if issue.IsPR || issue.CommentCount == 0 {
+		return issue, nil
+	}
+	const limit = 5
+	page := 1
+	if issue.CommentCount > 0 {
+		page += (issue.CommentCount - 1) / limit
+	}
+	// The final page may contain fewer than five comments.
+	for last := page; page > 0 && page >= last-1 && len(issue.Comments) < limit; page-- {
+		var comments []struct {
+			Body string
+			User struct{ Login string }
+		}
+		commentsPath := fmt.Sprintf("%s/comments?per_page=%d&page=%d", path, limit, page)
+		if err := c.do(ctx, http.MethodGet, commentsPath, nil, &comments); err != nil {
+			issue.DiscussionError = IssueReadError(err)
+			break
+		}
+		start := max(0, len(comments)+len(issue.Comments)-limit)
+		var earlier []IssueComment
+		for _, comment := range comments[start:] {
+			earlier = append(earlier, IssueComment{Author: comment.User.Login, Body: comment.Body})
+		}
+		issue.Comments = append(earlier, issue.Comments...)
 	}
 	return issue, nil
 }
 
 type Issue struct {
-	Number   int
-	Title    string
-	State    string
-	Author   string
-	Body     string
-	Comments []IssueComment
+	Number          int
+	Title           string
+	State           string
+	Author          string
+	Body            string
+	CreatedAt       string
+	UpdatedAt       string
+	Comments        []IssueComment
+	IsPR            bool
+	CommentCount    int // -1 when GitHub omitted the count.
+	DiscussionError string
 }
 
 type IssueComment struct {
 	Author string
 	Body   string
+}
+
+type DiscussionComment struct {
+	ID        int64
+	Author    string
+	Body      string
+	CreatedAt string
+	UpdatedAt string
+}
+
+// DiscussionPage reads one page of up to 20 issue or pull request comments.
+func (c *Client) DiscussionPage(ctx context.Context, owner, repo string, number, page int) ([]DiscussionComment, error) {
+	path := fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=20&page=%d", url.PathEscape(owner), url.PathEscape(repo), number, page)
+	var payload []struct {
+		ID        int64
+		User      struct{ Login string }
+		Body      string
+		CreatedAt string `json:"created_at"`
+		UpdatedAt string `json:"updated_at"`
+	}
+	if err := c.do(ctx, http.MethodGet, path, nil, &payload); err != nil {
+		return nil, err
+	}
+	if payload == nil || len(payload) > 20 {
+		return nil, fmt.Errorf("invalid GitHub discussion page")
+	}
+	comments := make([]DiscussionComment, len(payload))
+	for i, item := range payload {
+		comments[i] = DiscussionComment{
+			ID: item.ID, Author: item.User.Login, Body: item.Body,
+			CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt,
+		}
+	}
+	return comments, nil
 }
 
 type Pull struct {
@@ -974,11 +1095,16 @@ type Pull struct {
 	HTMLURL            string    `json:"html_url"`
 	HeadSHA            string    `json:"head_sha"`
 	BaseRef            string    `json:"base_ref"`
+	BaseSHA            string    `json:"base_sha"`
 	Draft              bool      `json:"draft"`
 	Locked             bool      `json:"locked"`
 	ReviewersKnown     bool      `json:"reviewers_known"`
 	RequestedReviewers []string  `json:"requested_reviewers"`
 	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+func (p Pull) ValidOpen() bool {
+	return p.Number > 0 && p.State == "open" && p.HeadSHA != "" && strings.IndexFunc(p.HeadSHA, unicode.IsSpace) < 0
 }
 
 type PullsPage struct {
@@ -989,7 +1115,8 @@ type PullsPage struct {
 }
 
 // v1 lost the distinction between an absent reviewer field and explicit [].
-const PullsCacheVersion = 2
+// v2 omitted the target commit used to validate a preflight.
+const PullsCacheVersion = 3
 
 type PullsCache struct {
 	Version int         `json:"version"`
@@ -1027,6 +1154,7 @@ type pullPayload struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
 	Base struct {
+		SHA string `json:"sha"`
 		Ref string `json:"ref"`
 	} `json:"base"`
 	RequestedReviewers []reviewerPayload `json:"requested_reviewers"`
@@ -1044,6 +1172,7 @@ func pullFromPayload(payload pullPayload) Pull {
 		HTMLURL:            payload.HTMLURL,
 		HeadSHA:            payload.Head.SHA,
 		BaseRef:            payload.Base.Ref,
+		BaseSHA:            payload.Base.SHA,
 		Draft:              payload.Draft,
 		Locked:             payload.Locked,
 		UpdatedAt:          payload.UpdatedAt,
@@ -1073,7 +1202,7 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 	}
 	path := fmt.Sprintf("/repos/%s/%s/pulls?state=open&per_page=100", url.PathEscape(owner), url.PathEscape(repo))
 	var pulls []Pull
-	seen := map[int]bool{}
+	seen := map[int]int{}
 	updated := PullsCache{Version: PullsCacheVersion}
 	for pageIndex := 0; path != ""; pageIndex++ {
 		headers := map[string]string{}
@@ -1083,7 +1212,7 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 			candidate := cache.Pages[pageIndex]
 			valid := candidate.ETag != "" && candidate.Path == path && nextPage(candidate.Next, pageIndex+2) && (candidate.Next == "") == (pageIndex+1 == len(cache.Pages))
 			for _, pull := range candidate.Pulls {
-				if pull.Number == 0 || pull.HeadSHA == "" || pull.ReviewersKnown != (pull.RequestedReviewers != nil) {
+				if !pull.ValidOpen() || pull.ReviewersKnown != (pull.RequestedReviewers != nil) {
 					valid = false
 					break
 				}
@@ -1138,11 +1267,16 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 		if !nextPage(next, pageIndex+2) {
 			return nil, inputCache, fmt.Errorf("invalid next pull page after %d", pageIndex+1)
 		}
+		// Keep raw pages for coverage checks. Prefer the first usable observation per number.
 		for _, pull := range page.Pulls {
-			if !seen[pull.Number] {
-				pulls = append(pulls, pull)
-				seen[pull.Number] = true
+			if i, ok := seen[pull.Number]; ok {
+				if !pulls[i].ValidOpen() && pull.ValidOpen() {
+					pulls[i] = pull
+				}
+				continue
 			}
+			seen[pull.Number] = len(pulls)
+			pulls = append(pulls, pull)
 		}
 		updated.Pages = append(updated.Pages, page)
 		path = next
@@ -1231,18 +1365,54 @@ func (c *Client) ownerReposPath(ctx context.Context, owner, login string) (strin
 	return fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", escaped), nil
 }
 
+type Identity struct {
+	ID    int64  `json:"id"`
+	Login string `json:"login"`
+}
+
+func (c *Client) CurrentIdentity(ctx context.Context) (Identity, error) {
+	token := c.currentToken()
+	var user Identity
+	var date time.Time
+	if err := c.doWithDate(ctx, http.MethodGet, "/user", nil, &user, &date); err != nil {
+		return Identity{}, err
+	}
+	c.identityMu.Lock()
+	c.viewer, c.viewerToken = user, token
+	c.viewerDate, c.viewerReceived = date, time.Now()
+	c.identityMu.Unlock()
+	return user, nil
+}
+
+// ViewerTime estimates GitHub time from the identity response and monotonic elapsed time.
+func (c *Client) ViewerTime(login string) time.Time {
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	if c.viewerDate.IsZero() || !strings.EqualFold(c.viewer.Login, login) || c.viewerToken != c.currentToken() {
+		return time.Time{}
+	}
+	return c.viewerDate.Add(time.Since(c.viewerReceived)).UTC().Truncate(time.Second)
+}
+
+// ViewerID reuses discovery's /user response only for its original credential.
+func (c *Client) ViewerID(login string) int64 {
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	if login == "" || !strings.EqualFold(c.viewer.Login, login) || c.viewerToken != c.currentToken() {
+		return 0
+	}
+	return c.viewer.ID
+}
+
 func (c *Client) CurrentUser(ctx context.Context) (string, error) {
-	var payload struct {
-		Login string `json:"login"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/user", nil, &payload); err != nil {
-		return "", err
-	}
-	return payload.Login, nil
+	user, err := c.CurrentIdentity(ctx)
+	return user.Login, err
 }
 
 type PullComment struct {
 	ID          int64
+	ReviewID    int64
+	AuthorID    int64
 	InReplyToID int64
 	Author      string
 	Body        string
@@ -1253,18 +1423,20 @@ type PullComment struct {
 
 type pullCommentPayload struct {
 	ID          int64     `json:"id"`
+	ReviewID    int64     `json:"pull_request_review_id"`
 	InReplyToID int64     `json:"in_reply_to_id"`
 	Body        string    `json:"body"`
 	Path        string    `json:"path"`
 	Line        int       `json:"line"`
 	CreatedAt   time.Time `json:"created_at"`
 	User        struct {
+		ID    int64  `json:"id"`
 		Login string `json:"login"`
 	} `json:"user"`
 }
 
 func pullCommentFromPayload(payload pullCommentPayload) PullComment {
-	return PullComment{ID: payload.ID, InReplyToID: payload.InReplyToID, Author: payload.User.Login, Body: payload.Body, Path: payload.Path, Line: payload.Line, CreatedAt: payload.CreatedAt}
+	return PullComment{ID: payload.ID, ReviewID: payload.ReviewID, AuthorID: payload.User.ID, InReplyToID: payload.InReplyToID, Author: payload.User.Login, Body: payload.Body, Path: payload.Path, Line: payload.Line, CreatedAt: payload.CreatedAt}
 }
 
 func (c *Client) listPullComments(ctx context.Context, path string) ([]PullComment, error) {

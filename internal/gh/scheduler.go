@@ -20,6 +20,7 @@ const (
 	ReadInteractive
 	ReadPrepare
 	ReadCI
+	ReadFollowup // Runs only when the regular queues are empty.
 	readClassCount
 )
 
@@ -86,12 +87,12 @@ func (g *readGroup) notify() {
 }
 
 func (g *readGroup) first() *list.Element {
-	for i := range readClassCount {
-		if e := g.queues[(g.next+i)%readClassCount].Front(); e != nil {
+	for i := range ReadFollowup {
+		if e := g.queues[(g.next+i)%ReadFollowup].Front(); e != nil {
 			return e
 		}
 	}
-	return nil
+	return g.queues[ReadFollowup].Front()
 }
 
 // Caller holds s.mu and has checked for shutdown.
@@ -155,7 +156,9 @@ func (s *ReadScheduler) acquire(ctx, life context.Context, host, identity, resou
 		if !g.busy && g.first() == entry {
 			if !now.Before(g.startAt) {
 				g.busy = true
-				g.next = (class + 1) % readClassCount
+				if class != ReadFollowup {
+					g.next = (class + 1) % ReadFollowup
+				}
 				g.startAt = now.Add(time.Second)
 				g.tick = nil
 				return func(status int, header http.Header, data []byte) *APIError {

@@ -1,13 +1,11 @@
 package engine
 
 import (
-	"context"
-	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -34,6 +32,7 @@ func (e *Engine) reloadConfig() {
 			pr.cancelChecks()
 			pr.cancelDetail()
 		}
+		e.stopReplies()
 		e.scopeRevision++
 	}
 	e.discovery.revision = revision
@@ -157,6 +156,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	}
 	globalUsed, repoUsed := e.dailyTokenUsage(now, pr.key.FullName())
 	in := policy.Input{
+		RecheckRetryCI:      e.preflightClient() != nil,
 		VerificationPending: pr.verificationPending,
 		Now:                 now,
 		Settings:            e.settings,
@@ -194,6 +194,10 @@ func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 			keys = append(keys, k)
 		}
 		prKeyOrder(keys)
+		// Let a different PR confirm recovery when only one detail endpoint fails.
+		if e.preflightClient() != nil {
+			slices.SortStableFunc(keys, func(a, b state.PRKey) int { return e.prs[a].lastProbe.Compare(e.prs[b].lastProbe) })
+		}
 	}
 	for _, key := range keys {
 		pr, ok := e.prs[key]
@@ -209,10 +213,18 @@ func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 }
 
 func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
+	if !d.NeedChecks && pr.checksCancel != nil {
+		pr.cancelChecks()
+	}
 	d = e.nextAction(pr, pr.recoveredDecision(d, now), now)
-	if d.Reason == policy.ReasonVerificationPending && !pr.lastProbe.IsZero() && pr.detail == nil && !e.probeActive(pr.key) && !e.paused && d.At.IsZero() {
-		if at := pr.lastProbe.Add(e.settings.Interval); at.After(now) {
-			d.At = at
+	if d.NeedChecks && pr.checksHeldUntil.After(now) {
+		d.NeedChecks = false
+		d.At = pr.checksHeldUntil
+		if d.Reason == policy.ReasonChecksPending {
+			deadline := pr.obs.HeadSeenAt.Add(policy.ChecksPendingLimit)
+			if deadline.Before(d.At) {
+				d.At = deadline
+			}
 		}
 	}
 	if pr.decision != d {
@@ -265,12 +277,6 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 			})
 		})
 	}
-	if !e.shutdown && !e.paused && d.NeedChecks && pr.obs != nil && pr.checksCancel == nil {
-		if pr.checks == nil || !strings.EqualFold(pr.checksSha, pr.obs.HeadSHA) ||
-			!now.Before(pr.checks.At.Add(policy.CheckInterval(e.settings.Interval))) {
-			e.fetchChecks(pr)
-		}
-	}
 	if d.Action == policy.ActionRun && !pr.ready {
 		pr.ready = true
 		pr.readyAt = now
@@ -282,65 +288,16 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 
 func (pr *prState) invalidateChecks() {
 	pr.checks = nil
+	pr.checksHeldUntil = time.Time{}
 	pr.cancelChecks()
 }
 
 // A pause cancels pending reads without forgetting a failed head or its backoff.
 func (pr *prState) cancelChecks() {
-	pr.checksEpoch++
 	if pr.checksCancel != nil {
 		pr.checksCancel()
 		pr.checksCancel = nil
 	}
-}
-
-func (e *Engine) fetchChecks(pr *prState) {
-	key, sha, me := pr.key, pr.obs.HeadSHA, e.me
-	epoch, interval := pr.checksEpoch, policy.CheckInterval(e.settings.Interval)
-	version, gen := e.pullVersion(key), pr.gen
-	client := e.readClient()
-	ctx, cancel := context.WithCancel(e.readContext(e.bgCtx))
-	pr.checksCancel = cancel
-	e.bgWG.Add(1)
-	go func() {
-		defer e.bgWG.Done()
-		defer cancel()
-		result, err := e.watcher.HeadChecks(ctx, interval, key.Owner, key.Repo, sha)
-		e.send(func() {
-			p := e.prs[key]
-			if e.readProbe == pr && p == pr && p.checksEpoch == epoch {
-				e.readProbe = nil
-				defer e.wakeReads()
-			}
-			if e.shutdown || p != pr || p.checksEpoch != epoch {
-				return
-			}
-			p.checksCancel = nil
-			current := e.pullVersion(key)
-			if client != e.readClient() || gen != p.gen || version.scope != current.scope || version.requestID != current.requestID || !strings.EqualFold(me, e.me) || p.obs == nil || !strings.EqualFold(p.obs.HeadSHA, sha) {
-				e.decideAndDispatch([]state.PRKey{key})
-				return
-			}
-			if errors.Is(err, errReadHeld) {
-				e.decideAndDispatch([]state.PRKey{key})
-				return
-			}
-			logKey := "checks:" + key.String()
-			if err != nil {
-				if !errors.Is(err, context.Canceled) {
-					e.logOnce(logKey, "head checks %s: %v", key, err)
-				}
-				if p.checks != nil && strings.EqualFold(p.checksSha, sha) && p.checks.State == gh.ChecksFailed {
-					result = gh.ChecksFailed
-				}
-			} else {
-				delete(e.loggedOnce, logKey)
-			}
-			p.checks = policy.RecordChecks(p.checks, result, err, e.clock.Now())
-			p.checksSha = sha
-			e.decideAndDispatch([]state.PRKey{key})
-		})
-	}()
 }
 
 func (e *Engine) dispatch(now time.Time) {
@@ -352,18 +309,28 @@ func (e *Engine) dispatch(now time.Time) {
 		keys = append(keys, k)
 	}
 	prKeyOrder(keys)
+	e.dispatchReady(keys, now)
+	// Planning can consume a pending deadline before its timer callback.
+	// Dispatch before reserving more reads against the old capacity.
+	for e.planChecks(keys, now) {
+		e.dispatchReady(keys, now)
+	}
+}
+
+func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 	watchStarted := false
-	for e.runningCount() < e.concurrency() {
+	for slots := e.concurrency() - e.runningCount(); slots > 0; {
 		var pick *prState
-		for class := 0; class < 3 && pick == nil; class++ {
-			for _, k := range keys {
-				pr := e.prs[k]
-				if !pr.ready || pr.running != nil || pr.publishing || attemptClass(pr.decision) != class {
-					continue
-				}
-				if pick == nil || pr.readyAt.Before(pick.readyAt) {
-					pick = pr
-				}
+		for _, k := range keys {
+			pr := e.prs[k]
+			if !pr.ready || pr.running != nil || pr.publishing {
+				continue
+			}
+			if pr.preparedDetail() == nil && e.preflightClient() != nil && (len(e.preparing) >= slots || e.preparing[k.FullName()] != nil) {
+				continue
+			}
+			if pick == nil || e.beforeCandidate(pr, pick) {
+				pick = pr
 			}
 		}
 		if pick == nil {
@@ -374,11 +341,36 @@ func (e *Engine) dispatch(now time.Time) {
 		if pick.decision.Action != policy.ActionRun {
 			continue
 		}
+		repo := pick.key.FullName()
+		if client := e.preflightClient(); client != nil {
+			if client != e.readClient() {
+				pick.ready = false
+				continue
+			}
+			if pick.decision.Trigger == policy.TriggerWatch && pick.refreshChecks && e.settings.WaitForChecks && pick.checks != nil {
+				pick.invalidateChecks()
+				e.applyDecision(pick, policy.Decide(e.input(pick, now)), now)
+				continue
+			}
+			if pick.preparedDetail() == nil {
+				if e.preparing == nil {
+					e.preparing = make(map[string]*detailRead)
+				}
+				decision := pick.decision
+				e.preparing[repo] = e.readDetail(pick, client, false, &decision)
+				pick.ready = false
+				e.lastRepo = repo
+				continue
+			}
+		}
 		if !e.startAttempt(pick, now) {
 			pick.ready = false
 			continue
 		}
+		slots--
+		e.lastRepo = repo
 		if d.Trigger == policy.TriggerWatch {
+			e.preferFresh = pick.decision.Retry > 0
 			watchStarted = true
 		}
 	}
@@ -393,11 +385,11 @@ func (e *Engine) dispatch(now time.Time) {
 	}
 }
 
-func attemptClass(d policy.Decision) int {
+func (e *Engine) attemptClass(d policy.Decision) int {
 	if d.Trigger == policy.TriggerManual {
 		return 0
 	}
-	if d.Retry > 0 {
+	if (d.Retry == 0) == e.preferFresh {
 		return 1
 	}
 	return 2

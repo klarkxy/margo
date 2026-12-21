@@ -24,6 +24,7 @@ import (
 )
 
 type Options struct {
+	Discussions     *tools.Discussions
 	Input           *source.ReviewInput
 	Client          agent.Streamer
 	Model           string
@@ -109,6 +110,20 @@ func (opts Options) checkpointEndpoint() string {
 
 func Run(ctx context.Context, opts Options) (Result, error) {
 	result, err := runReview(ctx, opts)
+	if err == nil && opts.Discussions.Incomplete() {
+		note := "Some requirement discussions could not be read. Acceptance criteria may be incomplete."
+		switch opts.Language {
+		case "zh":
+			note = "部分需求讨论读取失败，验收条件可能不完整。"
+		case "ja":
+			note = "要件の議論を一部取得できず、受け入れ条件が不完全な可能性があります。"
+		}
+		result.Assessment = finding.CloneAssessment(result.Assessment)
+		if result.Assessment == nil {
+			result.Assessment = &finding.Assessment{}
+		}
+		result.Assessment.Summary = strings.TrimSpace(result.Assessment.Summary + " " + note)
+	}
 	if opts.Input != nil {
 		if failure := opts.Input.Snapshot.Err(); failure != nil {
 			return Result{}, failure
@@ -184,6 +199,12 @@ func runReview(ctx context.Context, opts Options) (Result, error) {
 	// whole review (including resumed turns) by its stable input identity.
 	opts.sessionID = fingerprint[:32]
 	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
+	if cp != nil && opts.Discussions != nil {
+		cp.discussionIncomplete = opts.Discussions.Incomplete
+		if cp.cp.DiscussionIncomplete {
+			opts.Discussions.MarkIncomplete()
+		}
+	}
 
 	outputs := &agent.OutputStore{Dir: artifacts.Dir, Head: opts.Input.Head}
 	if cp != nil {
@@ -197,7 +218,7 @@ func runReview(ctx context.Context, opts Options) (Result, error) {
 			outputs.Close()
 		}
 	}()
-	env := tools.Env{Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
+	env := tools.Env{Discussions: opts.Discussions, Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
 	if common.FullDiff {
 		env.VisibleHead = visibleDiffLines(opts.Input.Diff.Reviewed(), nil)
 	}

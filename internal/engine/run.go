@@ -90,6 +90,10 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 
 	_, scanErr := e.store.ScanAttempts(func(ev state.AttemptEvent) error {
 		switch ev.Ev {
+		case state.EvPreflightFailed:
+			if key, err := state.ParsePRKey(ev.PR); err == nil {
+				e.indexPreflightFailure(e.pr(key), ev)
+			}
 		case state.EvStarted:
 			key, err := state.ParsePRKey(ev.PR)
 			if err != nil {
@@ -428,6 +432,13 @@ func (e *Engine) loop(ctx context.Context) {
 		if e.shutdown && ((len(e.runningAttempts()) == 0 && e.inFlightPubs == 0) || e.shutdownGraceExpired) {
 			return
 		}
+		// A canceled probe can disappear before admission, so the gate may
+		// never signal. Revisit earlier waiters after the whole actor event.
+		if p := e.readProbe; !e.shutdown && p != nil && p.detail == nil && p.checksCancel == nil {
+			e.readProbe = nil
+			e.wakeReads()
+			continue
+		}
 		select {
 		case <-e.readChanged:
 			e.wakeReads()
@@ -452,6 +463,7 @@ func (e *Engine) runningAttempts() []*runningAttempt {
 
 func (e *Engine) beginShutdown() {
 	e.shutdown = true
+	e.stopReplies()
 	if e.readStop != nil {
 		e.readStop()
 	}

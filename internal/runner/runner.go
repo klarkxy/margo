@@ -22,6 +22,7 @@ import (
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 type Tracker interface {
@@ -43,7 +44,7 @@ type Ledger interface {
 	MarkPublishRateLimited(id, token, publishID string) error
 	CancelPublish(id, token, publishID string) error
 	FinishPublish(id, token string, record store.PostRecord, entries []store.PRFinding, keepIntent bool) error
-	SavePublishEffects(id, token, publishID string, labelsSynced bool, pendingReplies map[string]int64, complete bool) error
+	SavePublishEffects(id, token, publishID string, labelsSynced bool, pendingReplies map[string]int64, replies map[int64]int64, complete bool) error
 }
 
 func (d Deps) newGitHub(ctx context.Context) (*gh.Client, error) {
@@ -246,7 +247,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			return out, err
 		}
 	}
-	pr, err := client.GetPR(ctx, req.Owner, req.Repo, req.Number)
+	pr, err := preparePR(ctx, client, req, time.Now())
 	if err != nil {
 		// Access failures can conceal a PR. Transport errors and throttling
 		// (including secondary limits reported as 403) use normal retry policy.
@@ -392,27 +393,11 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			priors = built
 		}()
 	}
-	issueNums := gh.IssueRefs(pr.Body, req.Owner, req.Repo, req.Number)
-	fetchedIssues := make([]*source.LinkedIssue, len(issueNums))
-	for i, issueNumber := range issueNums {
-		i, issueNumber := i, issueNumber
-		metaWG.Add(1)
-		go func() {
-			defer metaWG.Done()
-			issue, ierr := client.GetIssue(metaCtx, req.Owner, req.Repo, issueNumber)
-			if ierr != nil {
-				if !errors.Is(ierr, context.Canceled) && !errors.Is(ierr, context.DeadlineExceeded) {
-					warnf("warning: could not fetch linked issue #%d: %v\n", issueNumber, ierr)
-				}
-				return
-			}
-			linked := source.LinkedIssue{Number: issue.Number, Title: issue.Title, State: issue.State, Author: issue.Author, Body: issue.Body}
-			for _, comment := range issue.Comments {
-				linked.Comments = append(linked.Comments, source.IssueComment{Author: comment.Author, Body: comment.Body})
-			}
-			fetchedIssues[i] = &linked
-		}()
-	}
+	var fetchedIssues []source.LinkedIssue
+	var discoveryNote string
+	metaWG.Go(func() {
+		fetchedIssues, discoveryNote = linkedIssues(metaCtx, client, *prRef)
+	})
 	skippedFiles := baselineOK && !req.Full && skippedUnreviewedFiles(baseline)
 	incremental := baselineOK && !req.Full && !skippedFiles
 	opts := source.PROptions{
@@ -455,11 +440,8 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		}
 	}
 	if input.PR != nil {
-		for _, linked := range fetchedIssues {
-			if linked != nil {
-				input.PR.Issues = append(input.PR.Issues, *linked)
-			}
-		}
+		input.PR.Issues = fetchedIssues
+		input.PR.DiscoveryNote = discoveryNote
 	}
 	input.Known = known
 	if baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA) {
@@ -476,6 +458,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		progress = d.Tracker.Stage
 	}
 	result, err := executeReview(ctx, d.Config, ReviewOptions{
+		Discussions:       reviewDiscussions(client, input.PR),
 		Model:             settings.Model,
 		Effort:            settings.Effort,
 		EffortSource:      settings.EffortSource,
@@ -804,7 +787,7 @@ func PreviewDraft(ledger Ledger, d store.Draft, drop map[string]bool) (string, e
 }
 
 func publishMarker(id string) string {
-	return "<!-- margo-publish:" + id + " -->"
+	return sink.PublishMarker(id)
 }
 
 func reconciliationError(id string, err error) error {
@@ -1155,10 +1138,33 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	if len(comments) != 0 {
 		var reviewComments []gh.PullComment
 		reviewComments, commentsErr = client.ListReviewComments(ctx, draft.Owner, draft.Repo, draft.Number, record.ReviewID)
-		for _, comment := range reviewComments {
-			if id, ok := sink.ParseFindingMetadata(comment.Body); ok && comment.ID > 0 {
-				postedCommentIDs[id] = comment.ID
+		expectedIDs := make(map[string]bool, len(comments))
+		for _, expected := range comments {
+			if id, ok := sink.ParseFindingMetadata(expected.Body); ok {
+				expectedIDs[id] = true
 			}
+		}
+		publisherID := record.PublisherID
+		for _, comment := range reviewComments {
+			if comment.ID <= 0 || comment.InReplyToID != 0 || (comment.ReviewID != 0 && comment.ReviewID != record.ReviewID) {
+				continue
+			}
+			id, ok := sink.ParseFindingMetadata(comment.Body)
+			if !ok || !expectedIDs[id] {
+				continue
+			}
+			if _, seen := postedCommentIDs[id]; seen || (record.RootCommentIDs[id] != 0 && record.RootCommentIDs[id] != comment.ID) {
+				postedCommentIDs[id] = 0
+				continue
+			}
+			if comment.AuthorID > 0 {
+				if publisherID != 0 && publisherID != comment.AuthorID {
+					clear(postedCommentIDs)
+					break
+				}
+				publisherID = comment.AuthorID
+			}
+			postedCommentIDs[id] = comment.ID
 		}
 		if commentsErr == nil {
 			for _, expected := range comments {
@@ -1171,6 +1177,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 		if commentsErr != nil {
 			warn("could not read posted review comments: %v", commentsErr)
+		} else {
+			record.PublisherID = publisherID
+			record.RootCommentIDs = postedCommentIDs
 		}
 	}
 	entries := make([]store.PRFinding, 0, len(postedFindings)+len(skippedFindings))
@@ -1209,13 +1218,16 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 		saveEffects := func(complete bool) error {
 			return retryPublishWrite(func() error {
-				return d.Ledger.SavePublishEffects(draftID, token, record.PublishID, labelsSynced, resolutionCommentIDs, complete)
+				return d.Ledger.SavePublishEffects(draftID, token, record.PublishID, labelsSynced, resolutionCommentIDs, record.ReplyIDs, complete)
 			})
 		}
 		if !labelsSynced {
 			labelsSynced = syncReviewLabels(effectsCtx, client, d.Config.Labels, draft, record.Verdict, permanentWriteError, warn)
 		}
-		effectsErr := finishResolutionReplies(effectsCtx, client, draft, record.PublishID, resolutionCommentIDs, func() error { return saveEffects(false) }, permanentWriteError, warn)
+		if record.ReplyIDs == nil {
+			record.ReplyIDs = make(map[int64]int64)
+		}
+		effectsErr := finishResolutionReplies(effectsCtx, client, draft, record.PublishID, resolutionCommentIDs, record.ReplyIDs, func() error { return saveEffects(false) }, permanentWriteError, warn)
 		if effectsErr == nil {
 			complete := commentsErr == nil && labelsSynced && len(resolutionCommentIDs) == 0
 			effectsErr = saveEffects(complete)
@@ -1235,7 +1247,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	return result, nil
 }
 
-func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, pending map[string]int64, save func() error, permanentWriteError func(error) bool, warn func(string, ...any)) error {
+func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, pending map[string]int64, replies map[int64]int64, save func() error, permanentWriteError func(error) bool, warn func(string, ...any)) error {
 	if len(pending) == 0 {
 		return nil
 	}
@@ -1255,8 +1267,9 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			return nil
 		}
 	}
-	normalize := func(body string) string {
-		return strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
+	var publisher int64
+	if draft.Posted != nil {
+		publisher = draft.Posted.PublisherID
 	}
 	for _, recheck := range draft.Rechecks {
 		commentID := pending[recheck.ID]
@@ -1265,16 +1278,19 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 		}
 		body := sink.ResolvedReply(draft.Language, recheck.ID, draft.HeadSHA, recheck.Note)
 		marked := body + "\n\n" + publishMarker(publishID)
-		wantMarked, wantBody := normalize(marked), normalize(body)
-		found := slices.ContainsFunc(existing, func(comment gh.PullComment) bool {
-			if comment.InReplyToID != commentID {
-				return false
+		matched, found := sink.MatchResolution(existing, commentID, publisher, body, publishID)
+		if found {
+			if matched == 0 {
+				warn("cannot uniquely identify existing reply to finding %s", recheck.ID)
+				continue
 			}
-			existingBody := normalize(comment.Body)
-			return existingBody == wantMarked || existingBody == wantBody
-		})
+			replies[matched] = commentID
+		}
 		if !found && !resolvedThreads[commentID] {
 			id, err := client.ReplyToComment(ctx, draft.Owner, draft.Repo, draft.Number, commentID, marked)
+			if err == nil && id > 0 {
+				replies[id] = commentID
+			}
 			if err == nil && id <= 0 {
 				err = errors.New("GitHub did not return a reply ID")
 			}
@@ -1325,4 +1341,51 @@ func skippedUnreviewedReasons(d store.Draft) []diff.ExclusionReason {
 		}
 	}
 	return out
+}
+
+func reviewDiscussions(client *gh.Client, pr *source.PRRef) *tools.Discussions {
+	if client == nil || pr == nil || pr.Number <= 0 {
+		return nil
+	}
+	bodies := make(map[int]gh.DiscussionComment)
+	for _, issue := range pr.Issues {
+		if issue.ReadError == "" && (issue.Relation == "closing" || issue.Relation == "requirement") {
+			bodies[issue.Number] = gh.DiscussionComment{Author: issue.Author, Body: issue.Body, CreatedAt: issue.CreatedAt, UpdatedAt: issue.UpdatedAt}
+		}
+	}
+	return tools.NewDiscussions(client, pr.Owner, pr.Repo, pr.Number, bodies)
+}
+
+func linkedIssues(ctx context.Context, client *gh.Client, pr source.PRRef) ([]source.LinkedIssue, string) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	refs, note := client.DiscoverIssues(ctx, pr.Owner, pr.Repo, pr.Number, pr.Body)
+	issues := make([]source.LinkedIssue, len(refs))
+	var wg sync.WaitGroup
+	for i, ref := range refs {
+		wg.Go(func() {
+			item := &issues[i]
+			item.Number, item.Relation, item.Source = ref.Number, ref.Relation, ref.Source
+			issue, err := client.GetIssue(ctx, pr.Owner, pr.Repo, ref.Number)
+			if err != nil {
+				item.ReadError = gh.IssueReadError(err)
+				return
+			}
+			item.Title, item.State, item.Author = issue.Title, issue.State, issue.Author
+			item.CreatedAt, item.UpdatedAt = issue.CreatedAt, issue.UpdatedAt
+			item.CommentCount, item.DiscussionError = issue.CommentCount, issue.DiscussionError
+			if issue.IsPR {
+				item.Relation = "related PR"
+				return
+			}
+			if item.IsRequirement() {
+				item.Body = issue.Body
+			}
+			for _, comment := range issue.Comments {
+				item.Comments = append(item.Comments, source.IssueComment{Author: comment.Author, Body: comment.Body})
+			}
+		})
+	}
+	wg.Wait()
+	return issues, note
 }

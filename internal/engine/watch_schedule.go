@@ -208,6 +208,7 @@ func (e *Engine) startPoll(ctx context.Context) {
 			login = w.DiscoveryLogin()
 		}
 		if w, ok := e.watcher.(*watch.Watcher); ok && (w.DiscoveryIdentityExpired() || (login != "" && e.me != "" && !strings.EqualFold(login, e.me))) {
+			e.stopReplies()
 			w.ForgetDiscoveryIdentity()
 			e.clearReviewerFacts()
 			e.me = ""
@@ -304,7 +305,7 @@ func (e *Engine) startPoll(ctx context.Context) {
 						(result.Me != "" && e.me != "" && !strings.EqualFold(result.Me, e.me)) {
 						return nil, nil
 					}
-					return e.planProbes(missing, versions, result.Repos), nil
+					return e.planProbes(missing, versions, result), nil
 				})
 				if prober, ok := poller.(PRProber); ok && callErr == nil && len(approved) != 0 {
 					probed = prober.ProbePRs(pollCtx, approved)

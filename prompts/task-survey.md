@@ -5,6 +5,7 @@ Before anyone reviews this change, you build a shared understanding of it. Sever
 Find out the facts:
 
 - What the change sets out to do, as stated in the pull request description, linked issues, commit messages, comments, and documentation.
+- When the snapshot leaves requirements unclear, use `read_discussion` to check linked requirement bodies and comments. Cite the source URL and date for each acceptance criterion and tradeoff. Separate agreed decisions from obsolete proposals. Record unresolved contradictions and failed or partial reads as open questions.
 - For each changed part: its entry points and callers, where its inputs come from, and where its results go. Read the code; do not infer it from names.
 - What the base version did where the change rewrites existing logic. Use `read_base_file`.
 - How the change fits the existing architecture: which module or boundary currently owns this responsibility, whether an existing helper or mechanism already handles similar cases, and what new state, layers, or cross-module coupling the change introduces.
