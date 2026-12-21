@@ -44,6 +44,7 @@ func (cp *TurnCheckpoint) ReplayInlineReads(head string, record func(ReadPage)) 
 
 type TurnCheckpoint struct {
 	InlineReads         []InlineRead   `json:"inline_reads,omitempty"`
+	PTC                 *PTCSnapshot   `json:"ptc,omitempty"`
 	Model               string         `json:"model,omitempty"`
 	CompletedTurns      int            `json:"completed_turns"`
 	BaseHistoryLen      int            `json:"base_history_len"`

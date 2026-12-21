@@ -34,6 +34,23 @@ func TestProcessReexecPeer(t *testing.T) {
 	}
 	call := frame{Version: 1, Request: start.Request, Call: 1, Kind: "call", Tool: "probe", Data: json.RawMessage(`{}`)}
 	switch mode {
+	case "memory":
+		b := make([]byte, memoryLimit+32<<20)
+		for i := 0; i < len(b); i += 4096 {
+			b[i] = 1
+		}
+		os.Stdout.Write(b[:1])
+		os.Exit(8)
+	case "script_error", "state":
+		send(frame{Version: 1, Request: start.Request, Kind: mode, Data: json.RawMessage(`{}`)})
+		os.Exit(0)
+	case "cooperate":
+		send(call)
+		f, e := readFrame(os.Stdin)
+		if e == nil && f.Kind == "cancel" && f.Request == start.Request && f.Call == 1 {
+			os.WriteFile(marker+".cancel", nil, 0600)
+		}
+		os.Exit(0)
 	case "crash":
 		os.Exit(5)
 	case "half":
@@ -86,6 +103,11 @@ func TestProcessReexecPeer(t *testing.T) {
 		send(call)
 	}
 	send(frame{Version: 1, Request: start.Request, Kind: "done", Data: json.RawMessage(`{}`)})
+	if mode == "late" {
+		os.Stdin.Read(make([]byte, 1))
+		os.WriteFile(marker+".done", nil, 0600)
+		time.Sleep(time.Minute)
+	}
 	os.Exit(0)
 }
 
@@ -131,7 +153,8 @@ func TestProcess(t *testing.T) {
 				},
 			}
 			cmd := []string{exe, "-test.run=^TestProcessReexecPeer$", "--", mode, marker}
-			out, err := run(ctx, cmd, json.RawMessage(`{}`), host)
+			out, err := new(Review).run(ctx, cmd, json.RawMessage(`{}`), host, defaults)
+			requireIsolation(t, err)
 			if mode == "success" {
 				if err != nil || string(out) != "{}" {
 					t.Fatalf("got %s, %v", out, err)
@@ -139,7 +162,7 @@ func TestProcess(t *testing.T) {
 			} else if err == nil {
 				t.Fatalf("unexpected success %s", out)
 			}
-			if (ctx.Err() == context.DeadlineExceeded) != (mode == "hang" || mode == "hang-after-done") {
+			if (errors.Is(err, context.DeadlineExceeded)) != (mode == "hang" || mode == "hang-after-done") {
 				t.Errorf("unexpected context state %v, run error %v", ctx.Err(), err)
 			}
 			var want int32
