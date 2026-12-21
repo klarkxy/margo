@@ -14,6 +14,55 @@ import (
 	"github.com/klarkxy/margo/internal/source"
 )
 
+func linkedIssuesTimeoutClient(t *testing.T, timeoutPath string) *gh.Client {
+	transport := postTestTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer r.Body.Close()
+		}
+		w := httptest.NewRecorder()
+		switch r.URL.Path {
+		case timeoutPath:
+			return nil, context.DeadlineExceeded
+		case "/graphql":
+			fmt.Fprint(w, `{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[{"number":42,"repository":{"nameWithOwner":"o/r"}}]}}}}}`)
+		case "/repos/o/r/issues/2":
+			fmt.Fprint(w, `{"number":2,"title":"sibling","comments":0,"body":"keep this requirement"}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			return nil, fmt.Errorf("unexpected request %s", r.URL)
+		}
+		return w.Result(), nil
+	})
+	return &gh.Client{BaseURL: "https://github.invalid", HTTP: &http.Client{Transport: transport}}
+}
+
+func TestLinkedIssuesDiscoveryTimeoutKeepsBodyRefs(t *testing.T) {
+	client := linkedIssuesTimeoutClient(t, "/graphql")
+	pr := source.PRRef{Owner: "o", Repo: "r", Number: 7, Body: "Fixes #2"}
+	issues, note := linkedIssues(context.Background(), client, pr)
+	if note != "GitHub closing issue discovery incomplete (unavailable)" {
+		t.Errorf("discovery note = %q", note)
+	}
+	if len(issues) != 1 || issues[0].Number != 2 || issues[0].Source != "body" || issues[0].Relation != "requirement" || issues[0].Body != "keep this requirement" || issues[0].ReadError != "" {
+		t.Fatalf("body reference after discovery timeout: %+v", issues)
+	}
+}
+
+func TestLinkedIssuesIssueTimeoutPreservesSibling(t *testing.T) {
+	client := linkedIssuesTimeoutClient(t, "/repos/o/r/issues/42")
+	pr := source.PRRef{Owner: "o", Repo: "r", Number: 7, Body: "Fixes #2"}
+	issues, note := linkedIssues(context.Background(), client, pr)
+	if note != "" || len(issues) != 2 {
+		t.Fatalf("issues = %+v, discovery note = %q", issues, note)
+	}
+	if failed := issues[0]; failed.Number != 42 || failed.Relation != "closing" || failed.ReadError != "unavailable" {
+		t.Errorf("timed out issue: %+v", failed)
+	}
+	if sibling := issues[1]; sibling.Number != 2 || sibling.Body != "keep this requirement" || sibling.ReadError != "" {
+		t.Errorf("sibling issue: %+v", sibling)
+	}
+}
+
 func TestLinkedIssuesSnapshot(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
