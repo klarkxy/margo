@@ -16,12 +16,10 @@ import (
 
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/readlimit"
 )
 
-const (
-	maxBatchReadFiles   = 16
-	maxBatchReadWorkers = 4
-)
+const maxBatchReadFiles = 16
 
 var maxBatchBlobBytes int64 = 64 << 20
 
@@ -76,16 +74,31 @@ func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedB
 		}
 	}
 
+	ctx = readlimit.WithLimit(ctx, readlimit.RoundLimit)
 	var preloadedErrs map[string]error
 	if len(uncachedBase) >= 2 {
-		preloadedErrs = env.backend().PreloadBase(ctx, uncachedBase)
+		release, err := readlimit.Acquire(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		func() {
+			defer release()
+			paths, finish := env.cache.reserveBase(uncachedBase)
+			defer finish()
+			if len(paths) > 0 {
+				preloadedErrs = env.backend().PreloadBase(ctx, paths)
+			}
+		}()
 	}
 
 	outcomes := make([]batchItemOutcome, len(items))
-	sem := make(chan struct{}, maxBatchReadWorkers)
 	var wg sync.WaitGroup
 	for i, item := range items {
-		i, item := i, item
+		release, err := readlimit.AcquireFile(ctx, len(items))
+		if err != nil {
+			wg.Wait()
+			return nil, nil, err
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -94,19 +107,9 @@ func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedB
 					outcomes[i] = batchItemOutcome{err: fmt.Errorf("read_files worker panic: %v", r)}
 				}
 			}()
+			defer release()
 			if err := ctx.Err(); err != nil {
-				outcomes[i] = batchItemOutcome{err: err}
-				return
-			}
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				outcomes[i] = batchItemOutcome{err: ctx.Err()}
-				return
-			}
-			if err := ctx.Err(); err != nil {
-				outcomes[i] = batchItemOutcome{err: err}
+				outcomes[i].err = err
 				return
 			}
 			rArgs := rangeArgs{
@@ -349,6 +352,7 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 	br := bufio.NewReader(stdout)
 	errs := map[string]error{}
 	for i, rel := range rels {
+		readlimit.Record(ctx, false)
 		line, err := br.ReadString('\n')
 		if err != nil {
 			return errs

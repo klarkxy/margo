@@ -18,7 +18,7 @@ const (
 var errProtocol = errors.New("invalid PTC worker message")
 
 // The index is the wire tag. Append new tags only within a compatible version.
-var kinds = [...]string{"run", "call", "result", "cancel", "done", "state", "script_error"}
+var kinds = [...]string{"run", "call", "result", "cancel", "done", "state", "script_error", "budget"}
 
 type frame struct {
 	Version       uint8
@@ -38,7 +38,7 @@ func (f frame) valid() bool {
 		return false
 	}
 	switch f.Kind {
-	case "run", "done", "state", "script_error":
+	case "run", "done", "state", "script_error", "budget":
 		return f.Call == 0 && f.Tool == ""
 	case "call":
 		return f.Call != 0 && f.Tool != ""

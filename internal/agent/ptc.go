@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/klarkxy/margo/internal/ptc"
@@ -11,7 +12,7 @@ import (
 	"github.com/klarkxy/margo/internal/structured"
 )
 
-var ErrReadBudget = errors.New("read budget too small for required metadata; increase budget before retrying")
+var ErrReadBudget = fmt.Errorf("%w: read budget too small for required metadata; increase budget before retrying", ptcworker.ErrBudget)
 
 type structuredReadTool interface {
 	Tool

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/klarkxy/margo/internal/readlimit"
 )
 
 type cachedHeadFile = FileBlob
@@ -23,6 +25,7 @@ type fileReadCache struct {
 	head         map[string]cachedHeadFile
 	base         map[string]string
 	headInflight map[string]*cacheFlight[cachedHeadFile]
+	preloading   map[string]chan struct{}
 	baseInflight map[string]*cacheFlight[string]
 }
 
@@ -31,6 +34,7 @@ func newFileReadCache() *fileReadCache {
 		head:         map[string]cachedHeadFile{},
 		base:         map[string]string{},
 		headInflight: map[string]*cacheFlight[cachedHeadFile]{},
+		preloading:   map[string]chan struct{}{},
 		baseInflight: map[string]*cacheFlight[string]{},
 	}
 }
@@ -66,16 +70,18 @@ func (c *fileReadCache) putBase(rel, content string) {
 
 func (c *fileReadCache) loadHead(ctx context.Context, rel string, loader func(context.Context) (cachedHeadFile, error)) (cachedHeadFile, error) {
 	if c == nil {
+		readlimit.Record(ctx, false)
 		return loader(ctx)
 	}
-	return loadFlight(ctx, &c.mu, c.head, c.headInflight, rel, loader)
+	return loadFlight(ctx, &c.mu, c.head, c.headInflight, nil, rel, loader)
 }
 
 func (c *fileReadCache) loadBase(ctx context.Context, rel string, loader func(context.Context) (string, error)) (string, error) {
 	if c == nil {
+		readlimit.Record(ctx, false)
 		return loader(ctx)
 	}
-	return loadFlight(ctx, &c.mu, c.base, c.baseInflight, rel, loader)
+	return loadFlight(ctx, &c.mu, c.base, c.baseInflight, c.preloading, rel, loader)
 }
 
 func loadFlight[T any](
@@ -83,6 +89,7 @@ func loadFlight[T any](
 	mu *sync.RWMutex,
 	entries map[string]T,
 	inflight map[string]*cacheFlight[T],
+	preloading map[string]chan struct{},
 	key string,
 	loader func(context.Context) (T, error),
 ) (T, error) {
@@ -93,6 +100,7 @@ func loadFlight[T any](
 	mu.RLock()
 	if v, ok := entries[key]; ok {
 		mu.RUnlock()
+		readlimit.Record(ctx, true)
 		return v, nil
 	}
 	mu.RUnlock()
@@ -104,12 +112,32 @@ func loadFlight[T any](
 	}
 	if v, ok := entries[key]; ok {
 		mu.Unlock()
+		readlimit.Record(ctx, true)
 		return v, nil
+	}
+	for pending := preloading[key]; pending != nil; pending = preloading[key] {
+		mu.Unlock()
+		select {
+		case <-pending:
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		}
+		mu.Lock()
+		if v, ok := entries[key]; ok {
+			mu.Unlock()
+			readlimit.Record(ctx, true)
+			return v, nil
+		}
+		if err := ctx.Err(); err != nil {
+			mu.Unlock()
+			return zero, err
+		}
 	}
 	f := inflight[key]
 	if f != nil && !f.canceled {
 		f.waiters++
 		mu.Unlock()
+		readlimit.Record(ctx, true)
 	} else {
 		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		f = &cacheFlight[T]{
@@ -140,6 +168,7 @@ func loadFlight[T any](
 				flight.cancel()
 				close(flight.done)
 			}()
+			readlimit.Record(lctx, false)
 			val, err = loader(lctx)
 		}(f, flightCtx)
 	}
@@ -159,5 +188,29 @@ func loadFlight[T any](
 		}
 		mu.Unlock()
 		return zero, ctx.Err()
+	}
+}
+
+// Reserve only misses not already being loaded. The caller holds a leaf permit
+// through completion, so waiting readers never block the preload from starting.
+func (c *fileReadCache) reserveBase(paths []string) ([]string, func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	done := make(chan struct{})
+	var owned []string
+	for _, path := range paths {
+		if _, ok := c.base[path]; ok || c.baseInflight[path] != nil || c.preloading[path] != nil {
+			continue
+		}
+		owned = append(owned, path)
+		c.preloading[path] = done
+	}
+	return owned, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for _, path := range owned {
+			delete(c.preloading, path)
+		}
+		close(done)
 	}
 }

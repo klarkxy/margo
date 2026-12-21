@@ -24,7 +24,7 @@ type Host struct {
 	Call     func(context.Context, string, json.RawMessage) (json.RawMessage, error)
 }
 
-// Run starts the protocol probe. All agents must use the same Review.
+// Run starts a disposable worker. All agents must use the same Review.
 func (r *Review) Run(ctx context.Context, input json.RawMessage, host Host) (json.RawMessage, error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -202,7 +202,10 @@ func receive(ctx context.Context, r io.Reader) <-chan message {
 	return ch
 }
 
-func (h Host) invoke(ctx context.Context, f frame) (data json.RawMessage, err error) {
+func (h Host) invoke(ctx context.Context, f frame) (json.RawMessage, error) {
+	return withCallback(ctx, func() (json.RawMessage, error) { return h.read(ctx, f) })
+}
+func withCallback(ctx context.Context, run func() (json.RawMessage, error)) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -211,6 +214,13 @@ func (h Host) invoke(ctx context.Context, f frame) (data json.RawMessage, err er
 		defer func() { <-callbacks }()
 	default:
 		return nil, ErrBusy
+	}
+	return run()
+}
+
+func (h Host) read(ctx context.Context, f frame) (data json.RawMessage, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	defer func() {
 		if recover() != nil {
@@ -306,6 +316,8 @@ func exchange(parent context.Context, w io.WriteCloser, r io.Reader, request fra
 				}
 				done = f.Data
 			case "state": // Charge each serialized snapshot before any later commit.
+			case "budget":
+				return nil, ErrBudget
 			case "script_error":
 				return nil, ErrScript
 			case "call":
@@ -316,7 +328,7 @@ func exchange(parent context.Context, w io.WriteCloser, r io.Reader, request fra
 				results := make(chan message, 1)
 				pending = results
 				go func() {
-					data, err := host.invoke(ctx, f)
+					data, err := m.review.dispatch(ctx, host, f)
 					results <- message{frame{Version: version, Request: f.Request, Kind: "result", Call: f.Call, Data: data}, err}
 				}()
 			default:
