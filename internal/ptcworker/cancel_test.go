@@ -72,9 +72,13 @@ func TestBlockedHost(t *testing.T) {
 				},
 			}
 			result := make(chan error, 1)
-			go func() { _, err := run(ctx, cmd, json.RawMessage(`{}`), host); result <- err }()
+			go func() { _, err := new(Review).run(ctx, cmd, json.RawMessage(`{}`), host, defaults); result <- err }()
 			select {
 			case <-entered:
+			case err := <-result:
+				close(release)
+				requireIsolation(t, err)
+				t.Fatalf("worker returned before callback: %v", err)
 			case <-ctx.Done():
 				close(release)
 				t.Fatal("callback never started")
@@ -111,6 +115,82 @@ func TestBlockedHost(t *testing.T) {
 			}
 			if mode != "blocked-call" && mode != "completion-race" && calls.Load() != 0 {
 				t.Error("called host after canceled validation")
+			}
+		})
+	}
+}
+
+func TestCallbackPermit(t *testing.T) {
+	// Keep all but one permit occupied by canceled calls that have not returned.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan struct{}, cap(callbacks))
+	release := make(chan struct{})
+	done := make(chan error, cap(callbacks))
+	blocked := echo()
+	blocked.Call = func(ctx context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+		entered <- struct{}{}
+		<-release
+		return nil, ctx.Err()
+	}
+	var running int
+	defer func() {
+		close(release)
+		for range running {
+			<-done
+		}
+	}()
+	for range cap(callbacks) - 1 {
+		go func() { _, err := blocked.invoke(ctx, frame{}); done <- err }()
+		select {
+		case <-entered:
+			running++
+		case err := <-done:
+			t.Fatalf("blocked call returned early: %v", err)
+		case <-time.After(time.Second):
+			t.Fatal("callback did not start")
+		}
+	}
+	cancel()
+	healthy := echo()
+	healthy.Call = func(ctx context.Context, _ string, data json.RawMessage) (json.RawMessage, error) {
+		if _, err := echo().invoke(ctx, frame{}); !errors.Is(err, ErrBusy) {
+			return nil, errors.New("full pool admitted another callback")
+		}
+		return data, nil
+	}
+	results := make(chan error, 1)
+	for i := range 100 {
+		go func() { _, err := healthy.invoke(t.Context(), frame{Data: json.RawMessage(`{}`)}); results <- err }()
+		if err := <-results; err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+	}
+}
+
+func TestHostPanic(t *testing.T) {
+	for _, phase := range []string{"validate", "call"} {
+		t.Run(phase, func(t *testing.T) {
+			h := echo()
+			if phase == "validate" {
+				h.Validate = func(context.Context, string, json.RawMessage) error { panic("private") }
+			} else {
+				h.Call = func(context.Context, string, json.RawMessage) (json.RawMessage, error) { panic("private") }
+			}
+			r := new(Review)
+			out, err := r.run(t.Context(), peer(t, "success"), json.RawMessage(`{}`), h, defaults)
+			requireIsolation(t, err)
+			if out != nil || !errors.Is(err, ErrHostPanic) || err.Error() != ErrHostPanic.Error() {
+				t.Fatalf("panic result %s, %v", out, err)
+			}
+			if s := r.Stats(); s.HostErrors != 1 || s.LastError != ErrHostPanic.Error() {
+				t.Fatal(s)
+			}
+			if len(callbacks) != 0 || len(workers) != 0 {
+				t.Fatal("permit leak")
+			}
+			if _, err := new(Review).run(t.Context(), peer(t, "success"), json.RawMessage(`{}`), echo(), defaults); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

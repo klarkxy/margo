@@ -54,7 +54,7 @@ func TestDuplicateResult(t *testing.T) {
 func TestStartFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if _, err := run(ctx, []string{filepath.Join(t.TempDir(), "missing")}, json.RawMessage(`{}`), probeHost()); !errors.Is(err, os.ErrNotExist) && !errors.Is(err, exec.ErrNotFound) {
+	if _, err := new(Review).run(ctx, []string{filepath.Join(t.TempDir(), "missing")}, json.RawMessage(`{}`), probeHost(), defaults); !errors.Is(err, os.ErrNotExist) && !errors.Is(err, exec.ErrNotFound) {
 		t.Fatal(err)
 	}
 }
@@ -119,7 +119,8 @@ func TestReleaseWorker(t *testing.T) {
 	if err := cmd.Wait(); err == nil || ctx.Err() != nil || cmd.ProcessState.ExitCode() != 1 {
 		t.Fatalf("parent close: %v %v", err, ctx.Err())
 	}
-	data, err := run(ctx, []string{path, Entry}, input, probeHost())
+	data, err := new(Review).run(ctx, []string{path, Entry}, input, probeHost(), defaults)
+	requireIsolation(t, err)
 	if err != nil || string(data) != `{"output":2}` {
 		t.Fatalf("round trip: %s %v", data, err)
 	}
