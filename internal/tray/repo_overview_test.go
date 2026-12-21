@@ -745,3 +745,41 @@ func TestRepoLegacyIdentityRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestRepoIdentityAfterExternalSetup(t *testing.T) {
+	m, f := overviewFixture(t, "en", "post-unknown")
+	c := &ghAuthFakeClient{fakeClient: f}
+	m.client = c
+	c.inventory.Login = ""
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.ensureGitHubAuthStatus()
+	waitPhaseB(t, func() bool { _, loaded, _, _, _, _, _ := m.gitHubAuthSnapshot(); return loaded })
+	v := ui.NewTester(m.View, 480, 750)
+	v.Frame()
+	if !v.HasText(m.Text("setupIdentityPending")) {
+		t.Fatal(v.Texts())
+	}
+	c.mu.Lock()
+	c.cfg.GitHub.User = "NewBot"
+	c.inventory.Login = "newbot"
+	c.mu.Unlock()
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	v.Frame()
+	c.auth.VerifiedLogin = "newbot"
+	c.mu.Unlock()
+	if !v.HasText(m.Text("setupIdentityPending")) || strings.Contains(strings.Join(v.Texts(), " "), "@newbot") {
+		t.Fatal(v.Texts())
+	}
+	waitPhaseB(t, func() bool {
+		v.Frame()
+		return strings.Contains(strings.Join(v.Texts(), " "), "@newbot · "+m.Text("repoPostUnknown"))
+	})
+	if m.ActivePage() != PageRepos || f.saveCalls != 0 {
+		t.Fatal("unexpected navigation or save")
+	}
+}

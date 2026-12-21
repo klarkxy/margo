@@ -704,7 +704,8 @@ func (m *Model) reposPage(c *ui.Context) {
 		fallback := missingWatchRoute(discovery.err)
 		auth, loaded, _, busy, legacyAuth, _, loadErr := m.gitHubAuthSnapshot()
 		// A transport failure leaves the previous identity response intact.
-		hasIdentity := loaded && !legacyAuth && (loadErr == "" || auth.VerifiedLogin != "" || auth.IdentityError != "" || auth.RestartRequired)
+		configuredLogin := !fallback && login != "" && strings.EqualFold(snap.ActiveGitHubUser, login)
+		hasIdentity := loaded && !legacyAuth && (configuredLogin || loadErr == "" || auth.VerifiedLogin != "" || auth.IdentityError != "" || auth.RestartRequired)
 		if fallback {
 			login = snap.ActiveGitHubUser
 			if login == "" && !legacyAuth {
@@ -716,7 +717,7 @@ func (m *Model) reposPage(c *ui.Context) {
 			}
 		}
 		mismatch := hasIdentity && !strings.EqualFold(auth.VerifiedLogin, login)
-		if hasIdentity && login != "" && !busy && (auth.IdentityError != "" || mismatch && auth.VerifiedLogin != "") {
+		if hasIdentity && login != "" && !busy && (auth.IdentityError != "" || mismatch && (auth.VerifiedLogin != "" || configuredLogin)) {
 			m.refreshRepoIdentity(login)
 		}
 		if busy || snap.RestartRequired || freshness.err != nil || status.Health != nil && status.Health.PollSummary != nil && status.Health.PollSummary.FailureKind == "identity" || snap.ActiveGitHubUser != "" && !strings.EqualFold(snap.ActiveGitHubUser, login) || hasIdentity && (auth.IdentityError != "" || auth.RestartRequired || mismatch) {
