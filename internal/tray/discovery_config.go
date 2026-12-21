@@ -215,6 +215,7 @@ func (m *Model) addRepoDraft() error {
 
 // The selected source for each field is explicit; no first/last winner.
 // watch_mode and the legacy watch bit are one logical field.
+// Choices are one-based positions within the candidates for this repository.
 type repoChoices struct {
 	Name, Mode, Model, Effort                                                                            int
 	Intensity, Plan, Timeout, IdleTimeout, Language, TokensPerDay, MaxLines, InlineMinSeverity, AutoPost int
@@ -248,9 +249,9 @@ func (m *Model) conflictEditor(c *ui.Context, pal palette, name string, ids []in
 		column := func(label string, selected *int, value func(store.RepoConfig) string) {
 			ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
 				ui.Text(c, label).FontSize(12).TextColor(pal.TextMuted)
-				for _, id := range ids {
-					if uiButtonChoice(c, fmt.Sprintf("[%d] %q", id, value(m.cfgForm.Repos[id])), *selected == id+1).Clicked() {
-						*selected = id + 1
+				for pos, id := range ids {
+					if uiButtonChoice(c, fmt.Sprintf("[%d] %q", id, value(m.cfgForm.Repos[id])), *selected == pos+1).Clicked() {
+						*selected = pos + 1
 					}
 				}
 			})
@@ -269,7 +270,7 @@ func (m *Model) conflictEditor(c *ui.Context, pal palette, name string, ids []in
 				}
 			}
 			if !differs {
-				*selected = ids[0] + 1
+				*selected = 1
 				return
 			}
 			column(label, selected, value)
@@ -389,10 +390,10 @@ func (m *Model) repoResolutionSummary(res repoResolution) string {
 func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 	repos := m.cfgForm.Repos
 	pick := func(sel int) int {
-		if sel <= 0 || sel > len(repos) {
+		if sel <= 0 || sel > len(ids) {
 			return ids[0]
 		}
-		return sel - 1
+		return ids[sel-1]
 	}
 	r := store.RepoConfig{
 		Name:              repos[pick(choice.Name)].Name,
