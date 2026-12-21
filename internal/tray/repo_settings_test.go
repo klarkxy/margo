@@ -294,7 +294,7 @@ func TestRepoCollapsedSummaryMoreAutoOpenAndUndoMode(t *testing.T) {
 			}},
 		},
 	}
-	v := ui.NewTester(func(c *ui.Context) { m.inventoryList(c, pal(c), d, nil) }, 960, 700)
+	v := ui.NewTester(func(c *ui.Context) { m.inventoryList(c, pal(c), d, nil, false) }, 960, 700)
 	summary := m.repoOverrideSummary(cfg.Repos[0])
 	if !v.HasText(summary) || !strings.Contains(summary, "openai/gpt-5") || !strings.Contains(summary, "2M/d") {
 		t.Fatalf("collapsed inventory row missing summary %q: %v", summary, v.Texts())

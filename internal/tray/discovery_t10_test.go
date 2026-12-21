@@ -48,7 +48,7 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 		cfg.Watch.Owners = []string{"klarkxy"}
 		cfg.Watch.Who = "requested"
 		m, _ := discoveryT10Fixture(t, cfg, discoveryF58(false))
-		m.repoTab, m.advRepoRulesOpen = reposScope, true
+		m.repoTab = reposScope
 		v := ui.NewTester(m.View, 1180, 1400)
 		v.Frame()
 

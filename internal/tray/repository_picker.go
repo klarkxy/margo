@@ -129,36 +129,39 @@ func (m *Model) addRepoFromSource(src store.RepoConfig) error {
 
 func (m *Model) repoScopeSummary() string {
 	f := &m.cfgForm
-	who := m.Text([]string{"whoMine", "whoReq", "whoAll"}[f.WatchWhoIdx])
-	authors := splitCSV(f.WatchAuthors)
-	roles := strings.Join(authors, ", ")
-	var unknown []string
-	for _, a := range authors {
-		if !store.IsGitHubAuthorRole(a) {
-			unknown = append(unknown, a)
+	who := m.Text([]string{"pickerMine", "pickerRequested", "pickerAll"}[f.WatchWhoIdx])
+	roles, invalid := parseAuthorRoles(f.WatchAuthors)
+	if invalid != "" {
+		return fmt.Sprintf(m.Text("pickerRoleUnknown"), invalid) + " " + m.Text("repoRolesEmpty")
+	}
+	if m.roleRepairPending() {
+		return m.Text("pickerRepair")
+	}
+	if len(roles) == 0 {
+		return m.Text("repoRolesEmpty")
+	}
+	if whoValues[f.WatchWhoIdx] == "requested" {
+		who += " " + m.Text("pickerTracked")
+	}
+	authors := m.Text("pickerAllRoles")
+	if !f.allAuthorsSelected() {
+		for i, role := range roles {
+			roles[i] = m.roleLabel(role)
+		}
+		list := roles[0]
+		if last := len(roles) - 1; last > 0 {
+			list = strings.Join(roles[:last], m.Text("pickerRoleSep")) + m.Text("pickerRoleOr") + roles[last]
+		}
+		authors = fmt.Sprintf(m.Text("pickerIntersection"), list)
+		if f.usesDefaultAuthors() {
+			authors += " " + m.Text("pickerDefaultFilter")
 		}
 	}
-	note := ""
-	switch {
-	case len(unknown) > 0:
-		note = fmt.Sprintf(m.Text("pickerRoleUnknown"), strings.Join(unknown, ", "))
-	case len(authors) == 0:
-		roles = m.Text("repoRolesEmpty")
-	case f.usesDefaultAuthors():
-		roles = m.Text("pickerRoleDefault") + " · " + roles
-		if whoValues[f.WatchWhoIdx] == "all" && !hasCSVRole(f.WatchAuthors, "CONTRIBUTOR") {
-			note = m.Text("pickerDefaultFilter")
-		}
-	}
-	result := fmt.Sprintf(m.Text("pickerIntersection"), who, roles)
-	if note != "" {
-		result += "\n" + note
-	}
-	return result
+	return who + " " + authors + "\n" + m.Text("pickerRuntime")
 }
 
 func (m *Model) pickerScope(c *ui.Context, pal palette, name string) {
-	ui.Text(c, m.repoScopeSummary()).FontSize(12).TextColor(pal.TextMuted)
+	ui.Text(c, m.repoScopeSummary()).FillWidth().FontSize(12).TextColor(pal.TextMuted)
 	ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 		if uiButtonSmall(c, m.Text("pickerEditScope"), btnSecondary).Clicked() {
 			m.openRepoSettings(name, reposScope)

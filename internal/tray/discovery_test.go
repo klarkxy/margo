@@ -148,7 +148,7 @@ func TestDiscovery_T23(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Watch.Owners = []string{"klarkxy"}
 	inv := discoveryF58(false)
-	f := &fakeClient{cfg: cfg, inventory: inv, hasCfg: true}
+	f := &fakeClient{cfg: cfg, inventory: inv, hasCfg: true, preview: api.WatchPreview{Added: []string{}, Removed: []string{}}}
 	m := NewModel(f)
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
@@ -205,7 +205,7 @@ func TestDiscovery_T24(t *testing.T) {
 	}
 	for _, scenario := range []string{"form", "identity", "credentials", "revision", "inventory", "diff", "cancel", "old-service"} {
 		t.Run(scenario, func(t *testing.T) {
-			f := &fakeClient{githubLogin: "reviewer[bot]", cfg: base, hasCfg: true, inventory: discoveryF58(false), preview: api.WatchPreview{Added: []string{"klarkxy/DeepSeek-Bot"}, UnknownOwners: []string{"new-org"}, RequiresConfirmation: true}}
+			f := &fakeClient{githubLogin: "reviewer[bot]", cfg: base, hasCfg: true, inventory: discoveryF58(false), preview: api.WatchPreview{Added: []string{"klarkxy/DeepSeek-Bot"}, Removed: []string{}, UnknownOwners: []string{"new-org"}, RequiresConfirmation: true}}
 			m := NewModel(f)
 			m.SetActivePage(PageRepos)
 			m.SetWindowVisible(true)
