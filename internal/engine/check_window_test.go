@@ -1,0 +1,267 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/watch"
+)
+
+func startChecksWindow(h *harness, result watch.Result) {
+	h.t.Helper()
+	h.cfg.Concurrency = 3
+	h.cfg.Watch.WaitForChecks = new(true)
+	h.cfg.Watch.Debounce = "1ms"
+	h.watcher.results = []watch.Result{result}
+	h.start()
+	h.t.Cleanup(h.stop)
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+}
+
+func TestChecksWindowFollowsReviewCapacity(t *testing.T) {
+	h := newHarness(t)
+	pulls := make([]gh.Pull, 248)
+	for i := range pulls {
+		pulls[i] = openPull(i+1, "me", fmt.Sprintf("%040x", i+1))
+	}
+	gate := make(chan struct{})
+	h.watcher.checksGate = gate
+	startChecksWindow(h, pullResult("o/r", "o", "r", pulls...))
+	if n := len(h.engine.Snapshot().PRs); n != len(pulls) {
+		t.Fatalf("observed %d PRs, want %d", n, len(pulls))
+	}
+	for range 4 {
+		select {
+		case <-h.watcher.checksStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("initial window did not fill")
+		}
+	}
+	h.barrier()
+	first := h.watcher.checksCallCount()
+	t.Logf("PRs=%d slots=%d first checks=%d", len(pulls), h.engine.Snapshot().Concurrency, first)
+	if first > 4 {
+		t.Fatalf("first batch exceeded four checks: %d", first)
+	}
+	close(gate)
+	waitForReserve := func(want int) string {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; {
+			s := h.engine.Snapshot()
+			var ready []string
+			for _, pr := range s.PRs {
+				if pr.Running == nil && pr.Action == policy.ActionRun {
+					ready = append(ready, pr.Head)
+				}
+			}
+			calls := h.watcher.checksCallCount()
+			if calls > want || time.Now().After(deadline) {
+				t.Fatalf("checks=%d running=%d reserve=%d, want %d/3/1", calls, s.Running, len(ready), want)
+			}
+			if calls == want && s.Running == 3 && len(ready) == 1 {
+				t.Logf("at %v checks=%d running=%d reserve=%d", h.clock.Now(), calls, s.Running, len(ready))
+				return ready[0]
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	a := h.awaitStarted()
+	h.awaitStarted()
+	h.awaitStarted()
+	reserve := waitForReserve(4)
+	h.advance(10 * time.Minute)
+	if calls := h.watcher.checksCallCount(); calls != 4 {
+		t.Fatalf("checks before slot release=%d, want 4", calls)
+	}
+	h.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "r", a.PR.Number, a.Head)})
+	if next := h.awaitStarted(); next.Head != reserve {
+		t.Fatalf("started %s, want reserve %s", next.Head, reserve)
+	}
+	if next := waitForReserve(5); next == reserve || next == a.Head {
+		t.Fatalf("reused head %s as reserve", next)
+	}
+}
+
+type pendingRepoWatcher struct{ *fakeWatcher }
+
+func (w pendingRepoWatcher) HeadChecks(ctx context.Context, interval time.Duration, owner, repo, sha string) (gh.ChecksState, error) {
+	result, err := w.fakeWatcher.HeadChecks(ctx, interval, owner, repo, sha)
+	if repo == "big" {
+		return gh.ChecksPending, nil
+	}
+	return result, err
+}
+
+func TestChecksWindowPendingRepoAllowsSmallRepo(t *testing.T) {
+	h := newHarness(t)
+	h.engine.watcher = pendingRepoWatcher{h.watcher}
+	gate := make(chan struct{})
+	h.watcher.checksGate = gate
+	var pulls []gh.Pull
+	for n := 1; n <= 20; n++ {
+		pulls = append(pulls, openPull(n, "me", fmt.Sprintf("big%d", n)))
+	}
+	result := pullResult("o/big", "o", "big", pulls...)
+	result.Repos = append(result.Repos, watch.RepoPulls{Repo: "o/small", Owner: "o", RepoName: "small", Pulls: []gh.Pull{openPull(1, "me", "small")}})
+	startChecksWindow(h, result)
+	for range 4 {
+		select {
+		case <-h.watcher.checksStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("window did not fill")
+		}
+	}
+	h.watcher.mu.Lock()
+	batch := append([]string(nil), h.watcher.checksKeys...)
+	h.watcher.mu.Unlock()
+	close(gate)
+	if !slices.Contains(batch, "o/small@small") {
+		t.Fatalf("small repository missed first window: %v", batch)
+	}
+	if a := h.awaitStarted(); a.PR != state.NewPRKey("o", "small", 1) {
+		t.Fatalf("started %v while big repo checks pending", a.PR)
+	}
+}
+
+func TestChecksWindowSharesRepoHead(t *testing.T) {
+	h := newHarness(t)
+	startChecksWindow(h, pullResult("o/r", "o", "r", openPull(1, "me", "abc"), openPull(2, "me", "abc")))
+	a, b := h.awaitStarted(), h.awaitStarted()
+	if calls := h.watcher.checksCallCount(); calls != 1 || a.PR == b.PR || a.Head != "abc" || b.Head != "abc" {
+		t.Fatalf("checks=%d attempts=%+v %+v", calls, a, b)
+	}
+}
+
+func TestChecksWindowIgnoresOldHeadSuccess(t *testing.T) {
+	h := newHarness(t)
+	gate := make(chan struct{})
+	h.watcher.checksGate, h.watcher.checksGateSHA = gate, "old"
+	startChecksWindow(h, pullResult("o/r", "o", "r", openPull(1, "me", "old")))
+	select {
+	case <-h.watcher.checksStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("old head checks never started")
+	}
+	h.watcher.mu.Lock()
+	h.watcher.checksState = gh.ChecksPending
+	h.watcher.mu.Unlock()
+	if err := h.injectOpenPull(state.NewPRKey("o", "r", 1), openPull(1, "me", "new")); err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	h.advance(2 * time.Millisecond)
+	h.expectNoStart()
+	if v := h.engine.Snapshot().PRs[0]; v.Head != "new" || v.Reason != policy.ReasonChecksPending || h.watcher.checksCallCount() != 2 {
+		t.Fatalf("checks=%d new head=%+v", h.watcher.checksCallCount(), v)
+	}
+}
+
+func TestChecksWindowHeldWithoutGate(t *testing.T) {
+	h := newHarness(t)
+	h.watcher.checksErr = gh.ErrReadHeld
+	startChecksWindow(h, pullResult("o/r", "o", "r", openPull(1, "me", "abc")))
+	for end := time.Now().Add(3 * time.Second); ; {
+		v := h.engine.Snapshot().PRs[0]
+		if v.Reason == policy.ReasonChecksUnknown && v.At.After(h.clock.Now()) {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("missing permission wake: %+v", v)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.watcher.mu.Lock()
+	h.watcher.checksErr = nil
+	h.watcher.checksState = gh.ChecksNone
+	h.watcher.mu.Unlock()
+	h.advance(10*time.Minute - time.Nanosecond)
+	if h.watcher.checksCallCount() != 1 {
+		t.Fatal("immediate retry after denied read")
+	}
+	assertNoClaim(t, h)
+	h.advance(time.Nanosecond)
+	if a := h.awaitStarted(); a.Head != "abc" || h.watcher.checksCallCount() != 2 {
+		t.Fatalf("retry: %+v", a)
+	}
+}
+
+func TestChecksWindowLateRetryCannotReopenFailure(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.WaitForChecks = new(true)
+	h.cfg.Watch.Debounce = "1ms"
+	gate := make(chan struct{})
+	h.watcher.checksGate = gate
+	h.watcher.checksState = gh.ChecksPassed
+	h.start()
+	defer h.stop()
+	h.awaitPollStarted()
+	e, now := h.engine, h.clock.Now()
+	key := state.NewPRKey("o", "r", 1)
+	if err := e.call(h.ctx, func() error {
+		e.observeOpenPull(key, openPull(1, "me", "abc"), now.Add(-24*time.Hour))
+		p := e.prs[key]
+		p.checksSha = "abc"
+		p.checks = policy.RecordChecks(nil, gh.ChecksFailed, nil, now.Add(-10*time.Minute))
+		p.checks.FirstFailure = now.Add(-24*time.Hour + time.Second)
+		e.decideAndDispatch(nil)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-h.watcher.checksStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("retry did not start")
+	}
+	h.advance(time.Second)
+	close(gate)
+	for end := time.Now().Add(3 * time.Second); ; {
+		v := e.Snapshot().PRs[0]
+		if v.Reason == policy.ReasonChecksFailed && v.Action == policy.ActionIdle {
+			break
+		}
+		if time.Now().After(end) || v.Running != nil {
+			t.Fatalf("late retry: %+v", v)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	assertNoClaim(t, h)
+}
+
+func TestChecksWindowLocalGates(t *testing.T) {
+	for _, wait := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wait=%t", wait), func(t *testing.T) {
+			h := newHarness(t)
+			h.cfg.Watch.WaitForChecks = &wait
+			h.cfg.Watch.Limits.PerHour = 1
+			h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "abc"))}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			if err := h.engine.call(h.ctx, func() error {
+				h.engine.watchStarts = []time.Time{h.clock.Now()}
+				h.engine.decideAndDispatch(nil)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			h.advance(5 * time.Minute)
+			if v := h.engine.Snapshot().PRs[0]; v.Reason != policy.ReasonQuotaHour || h.watcher.checksCallCount() != 0 {
+				t.Fatalf("quota: %+v calls=%d", v, h.watcher.checksCallCount())
+			}
+			h.advance(55 * time.Minute)
+			h.awaitStarted()
+			n := h.watcher.checksCallCount()
+			if wait && n != 1 || !wait && n != 0 {
+				t.Fatalf("wait=%t checks=%d", wait, n)
+			}
+		})
+	}
+}

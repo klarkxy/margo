@@ -2,10 +2,12 @@ package gh
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func checksServer(t *testing.T, runs, status string, statusCode int) *Client {
@@ -28,6 +30,33 @@ func checksServer(t *testing.T, runs, status string, statusCode int) *Client {
 	}))
 	t.Cleanup(server.Close)
 	return &Client{BaseURL: server.URL, Token: "t", HTTP: server.Client()}
+}
+
+func TestHeadChecksAdmissionBudget(t *testing.T) {
+	c := checksServer(t, `{"check_runs":[]}`, `{"statuses":[]}`, 0)
+	var started time.Time
+	var admissions int
+	ctx := WithReadAdmission(context.Background(), func(ctx context.Context, _, _, _, _ string) (func(error), error) {
+		admissions++
+		deadline, ok := ctx.Deadline()
+		if admissions == 1 {
+			if ok || !started.IsZero() {
+				t.Fatal("budget started before admission")
+			}
+		} else if !ok || started.IsZero() || deadline.After(started.Add(time.Minute)) || !deadline.After(started) {
+			t.Fatalf("second read deadline %v, started %v", deadline, started)
+		}
+		return nil, nil
+	})
+	ctx = WithChecksBudget(ctx, time.Minute, func() {
+		if !started.IsZero() {
+			t.Fatal("budget restarted")
+		}
+		started = time.Now()
+	})
+	if _, err := c.HeadChecks(ctx, "o", "r", "sha1"); err != nil || admissions != 2 {
+		t.Fatalf("admissions=%d err=%v", admissions, err)
+	}
 }
 
 func TestHeadChecksStateMapping(t *testing.T) {
@@ -68,5 +97,23 @@ func TestHeadChecksUnreadableIsNotAnEmptyResult(t *testing.T) {
 		if err == nil || got != ChecksNone {
 			t.Fatalf("HTTP %d: got %v err %v", code, got, err)
 		}
+	}
+}
+
+func TestHeadChecksBudgetExpiresBetweenReads(t *testing.T) {
+	c := checksServer(t, `{"check_runs":[]}`, `{"statuses":[]}`, 0)
+	now := time.Now()
+	c.Scheduler = NewReadSchedulerWithClock(func() time.Time { return now }, func(time.Duration) <-chan time.Time { return nil })
+	defer c.Scheduler.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	admissions := 0
+	ctx = WithReadAdmission(ctx, func(context.Context, string, string, string, string) (func(error), error) {
+		admissions++
+		return nil, nil
+	})
+	_, err := c.HeadChecks(WithChecksBudget(ctx, 200*time.Millisecond, nil), "o", "r", "sha1")
+	if admissions != 1 || !errors.Is(err, ErrReadHeld) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("admissions=%d err=%v", admissions, err)
 	}
 }

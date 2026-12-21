@@ -148,9 +148,6 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 		}
 		return d
 	}
-	if status.Probe && d.NeedChecks && pr.checksCancel == nil && !e.paused {
-		e.readProbe = pr
-	}
 	if d.Action != policy.ActionRun && !(status.Probe && d.Reason == policy.ReasonVerificationPending && !e.paused) {
 		return d
 	}

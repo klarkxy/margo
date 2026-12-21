@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 )
 
 type ChecksState int
@@ -30,10 +31,34 @@ func (s ChecksState) String() string {
 	return "none"
 }
 
+type checksBudgetKey struct{}
+
+type checksBudget struct {
+	timeout time.Duration
+	started func()
+	ctx     context.Context
+	cancel  context.CancelFunc
+}
+
+// WithChecksBudget starts a single deadline for all pages after the first
+// scheduler and policy admission. Each HeadChecks call owns its own timer.
+func WithChecksBudget(ctx context.Context, timeout time.Duration, started func()) context.Context {
+	return context.WithValue(ctx, checksBudgetKey{}, checksBudget{timeout: timeout, started: started})
+}
+
 // GitHub reports a combined status of "pending" with an empty statuses array
 // when no statuses exist, so state alone never decides.
 func (c *Client) HeadChecks(ctx context.Context, owner, repo, sha string) (ChecksState, error) {
 	base := fmt.Sprintf("/repos/%s/%s/commits/%s/", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha))
+	budget, ok := ctx.Value(checksBudgetKey{}).(checksBudget)
+	if ok {
+		ctx = context.WithValue(ctx, checksBudgetKey{}, &budget)
+		defer func() {
+			if budget.cancel != nil {
+				budget.cancel()
+			}
+		}()
+	}
 	state := ChecksNone
 	for _, endpoint := range []string{"check-runs", "status"} {
 		received, expected := 0, 0
@@ -44,6 +69,9 @@ func (c *Client) HeadChecks(ctx context.Context, owner, repo, sha string) (Check
 			path := base + endpoint + "?per_page=100"
 			if page > 1 {
 				path += "&page=" + strconv.Itoa(page)
+			}
+			if budget.ctx != nil {
+				ctx = budget.ctx
 			}
 			status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
 			if err != nil {
