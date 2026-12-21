@@ -893,7 +893,7 @@ func stripCodeSpans(body string) string {
 			out.WriteString("\n")
 			continue
 		}
-		if inFence {
+		if inFence || strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
 			out.WriteString("\n")
 			continue
 		}
@@ -904,12 +904,18 @@ func stripCodeSpans(body string) string {
 
 var inlineCodePattern = regexp.MustCompile("`+[^`]*`+")
 
-func IssueRefs(body, owner, repo string, self int) []int {
-	body = stripCodeSpans(body)
+var githubRefLink = regexp.MustCompile(`(?i)\[[^\]\n]*\]\((https://github\.com/[^/\s]+/[^/\s]+/(?:issues|pull)/[0-9]+)[^\s)]*\)`)
+
+var closingKeyword = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b:?[ \t]+$`)
+
+func bodyIssueRefs(body, owner, repo string, self int) []IssueRef {
+	body = githubRefLink.ReplaceAllString(stripCodeSpans(body), "$1")
 	matches := issueRefPattern.FindAllStringSubmatchIndex(body, -1)
-	seen := map[int]bool{}
-	var out []int
+	var out []IssueRef
+	previous := 0
 	for _, m := range matches {
+		prefix := body[previous:m[0]]
+		previous = m[1]
 		numberText := ""
 		sameRepo := false
 		switch {
@@ -936,14 +942,16 @@ func IssueRefs(body, owner, repo string, self int) []int {
 			continue
 		}
 		n, err := parsePositiveInt(numberText)
-		if err != nil || n == self || seen[n] {
+		if err != nil || n == self {
 			continue
 		}
-		seen[n] = true
-		out = append(out, n)
-		if len(out) == 3 {
-			break
+		relation := "mention"
+		if m[2] >= 0 && strings.EqualFold(body[m[5]+1:m[6]-1], "pull") {
+			relation = "related PR"
+		} else if closingKeyword.MatchString(prefix) {
+			relation = "requirement"
 		}
+		out = append(out, IssueRef{Number: n, Relation: relation, Source: "body"})
 	}
 	return out
 }
@@ -953,44 +961,62 @@ func (c *Client) GetIssue(ctx context.Context, owner, repo string, number int) (
 	escapedRepo := url.PathEscape(repo)
 	path := fmt.Sprintf("/repos/%s/%s/issues/%d", escapedOwner, escapedRepo, number)
 	var payload struct {
-		Number int    `json:"number"`
-		Title  string `json:"title"`
-		Body   string `json:"body"`
-		State  string `json:"state"`
-		User   struct {
+		Number       int       `json:"number"`
+		Title        string    `json:"title"`
+		Body         string    `json:"body"`
+		State        string    `json:"state"`
+		CommentCount *int      `json:"comments"`
+		PullRequest  *struct{} `json:"pull_request"`
+		User         struct {
 			Login string `json:"login"`
 		} `json:"user"`
 	}
 	if err := c.do(ctx, http.MethodGet, path, nil, &payload); err != nil {
 		return Issue{}, err
 	}
-	issue := Issue{Number: payload.Number, Title: payload.Title, Body: payload.Body, State: payload.State, Author: payload.User.Login}
-	var comments []struct {
-		Body string `json:"body"`
-		User struct {
-			Login string `json:"login"`
-		} `json:"user"`
+	issue := Issue{Number: payload.Number, Title: payload.Title, Body: payload.Body, State: payload.State, Author: payload.User.Login, IsPR: payload.PullRequest != nil, CommentCount: -1}
+	if payload.CommentCount != nil {
+		issue.CommentCount = *payload.CommentCount
 	}
-	commentsPath := fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=5", escapedOwner, escapedRepo, number)
-	if err := c.do(ctx, http.MethodGet, commentsPath, nil, &comments); err != nil {
-		return Issue{}, err
+	if issue.IsPR || issue.CommentCount == 0 {
+		return issue, nil
 	}
-	if len(comments) > 5 {
-		comments = comments[:5]
+	const limit = 5
+	page := 1
+	if issue.CommentCount > 0 {
+		page += (issue.CommentCount - 1) / limit
 	}
-	for _, comment := range comments {
-		issue.Comments = append(issue.Comments, IssueComment{Author: comment.User.Login, Body: comment.Body})
+	// The final page may contain fewer than five comments.
+	for last := page; page > 0 && page >= last-1 && len(issue.Comments) < limit; page-- {
+		var comments []struct {
+			Body string
+			User struct{ Login string }
+		}
+		commentsPath := fmt.Sprintf("%s/comments?per_page=%d&page=%d", path, limit, page)
+		if err := c.do(ctx, http.MethodGet, commentsPath, nil, &comments); err != nil {
+			issue.DiscussionError = IssueReadError(err)
+			break
+		}
+		start := max(0, len(comments)+len(issue.Comments)-limit)
+		var earlier []IssueComment
+		for _, comment := range comments[start:] {
+			earlier = append(earlier, IssueComment{Author: comment.User.Login, Body: comment.Body})
+		}
+		issue.Comments = append(earlier, issue.Comments...)
 	}
 	return issue, nil
 }
 
 type Issue struct {
-	Number   int
-	Title    string
-	State    string
-	Author   string
-	Body     string
-	Comments []IssueComment
+	Number          int
+	Title           string
+	State           string
+	Author          string
+	Body            string
+	Comments        []IssueComment
+	IsPR            bool
+	CommentCount    int // -1 when GitHub omitted the count.
+	DiscussionError string
 }
 
 type IssueComment struct {
