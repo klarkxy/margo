@@ -16,6 +16,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/sink"
@@ -24,6 +25,7 @@ import (
 )
 
 var prPollInterval = time.Second
+var prepareLocalPR = runner.PreparePRReview
 
 const maxPRPollErrors = 5
 
@@ -69,6 +71,10 @@ func runPRContext(parent context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+	if *queue && *backend == "layerfs-strict" {
+		fmt.Fprintln(os.Stderr, "--snapshot-backend=layerfs-strict cannot be used with --queue")
+		return 2
+	}
 	cfg, err := store.LoadConfig()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -83,6 +89,17 @@ func runPRContext(parent context.Context, args []string) int {
 
 	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if req.SnapshotBackend == "layerfs-strict" {
+		gitx.SetGitHubUser(cfg.GitHub.User)
+		// Local reviews have no service attempt or persisted draft.
+		deps := runner.Deps{Config: cfg, Ledger: &state.Book{}, Stderr: os.Stderr}
+		pr, err := prepareLocalPR(ctx, deps, req)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, llm.SanitizeErrorText(err.Error()))
+			return exitCode(err)
+		}
+		return printLocalResult(pr.Review, pr.Model, false, *asJSON, false, *verbose)
+	}
 	client, code := mustServiceClient(ctx, os.Stderr)
 	if client == nil {
 		return code

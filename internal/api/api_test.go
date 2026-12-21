@@ -407,7 +407,14 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 	if _, _, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{SnapshotBackend: "bogus"}, ""); err == nil {
 		t.Fatal("invalid snapshot backend accepted")
 	}
-	key, id, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Fresh: true, SnapshotBackend: "layerfs-strict"}, "")
+	for _, via := range []string{"", "cli", "tray"} {
+		_, _, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{SnapshotBackend: "layerfs-strict"}, via)
+		var apiErr *Error
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest {
+			t.Fatalf("strict backend via %q: want HTTP 400, got %v", via, err)
+		}
+	}
+	key, id, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Fresh: true, SnapshotBackend: "layerfs"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +425,7 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 		t.Fatal("manual request did not start immediately")
 	}
 	attempt := f.harness.AwaitStarted()
-	if attempt.Params.SnapshotBackend != "layerfs-strict" {
+	if attempt.Params.SnapshotBackend != "layerfs" {
 		t.Fatal("lost snapshot override")
 	}
 	if attempt.ID != id || !attempt.Params.Fresh {

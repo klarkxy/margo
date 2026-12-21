@@ -199,12 +199,15 @@ func runReview(args []string) int {
 		}
 		return 1
 	}
-	actualModel := reviewOpts.Model
+	return printLocalResult(result, reviewOpts.Model, input.Mode == source.ModeWorktree, *asJSON, *asMarkdown, *verbose)
+}
+
+func printLocalResult(result review.Result, actualModel string, liveInput, asJSON, asMarkdown, verbose bool) int {
 	if result.Model != "" {
 		actualModel = result.Model
 	}
-	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Assessment: finding.CloneAssessment(result.Assessment), Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir, LiveInput: input.Mode == source.ModeWorktree}
-	return printLocalReview(result, meta, *asJSON, *asMarkdown, *verbose)
+	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Assessment: finding.CloneAssessment(result.Assessment), Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir, LiveInput: liveInput}
+	return printLocalReview(result, meta, asJSON, asMarkdown, verbose)
 }
 
 func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdown, verbose bool) int {

@@ -15,6 +15,8 @@ import (
 	"github.com/klarkxy/margo/internal/pathx"
 )
 
+const localDependencyNote = "[dependency fallback: local installation]"
+
 const walkEntryCap = 200000
 
 func dependencyGlob(glob string) bool {
@@ -140,6 +142,26 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 	}
 	var root string
 	var out depWalkResult
+	pinned := make(map[string]bool)
+	if s := env.Snapshot; s != nil && s.GitDir != "" {
+		gitEnv := env
+		gitEnv.RepoDir = s.GitDir
+		files, err := gitEnv.treeBlobs(ctx, s.HeadSHA, true, prefix)
+		if err != nil {
+			return out, err
+		}
+		for i, file := range files {
+			if i >= walkEntryCap {
+				out.hit = true
+				return out, nil
+			}
+			if matchGlobSegments(glob, file.path) {
+				pinned[file.path] = true
+				out.files = append(out.files, file)
+			}
+		}
+	}
+
 	if env.RepoDir != "" || env.Snapshot == nil {
 		out.root, err = fileRoot(env.RepoDir)
 		if err != nil {
@@ -151,27 +173,20 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 		}
 	}
 	if st, statErr := os.Stat(root); statErr != nil || !st.IsDir() {
-		if !os.IsNotExist(statErr) || !env.canFallbackDependency(prefix) {
+		if len(out.files) > 0 || !os.IsNotExist(statErr) || !env.canFallbackDependency(prefix) {
 			return out, nil
 		}
-		var files []dependencyFile
 		if s := env.Snapshot; s != nil {
 			if s.GitDir == "" {
 				return out, nil
 			}
 			env.RepoDir, env.Base = s.GitDir, s.BaseSHA
-			files, err = env.treeBlobs(ctx, s.HeadSHA, true, prefix)
-			if err != nil {
-				return out, err
-			}
 		}
-		if len(files) == 0 {
-			files, err = env.baseDependencyBlobs(ctx, prefix, true)
-			if err != nil {
-				return out, err
-			}
-			out.base = true
+		files, err := env.baseDependencyBlobs(ctx, prefix, true)
+		if err != nil {
+			return out, err
 		}
+		out.base = true
 		for i, file := range files {
 			if i >= walkEntryCap {
 				out.hit = true
@@ -184,7 +199,7 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 		sort.Slice(out.files, func(i, j int) bool { return out.files[i].path < out.files[j].path })
 		return out, nil
 	}
-	count := 0
+	count := len(pinned)
 	active := map[string]bool{}
 	var walk func(dir, logicalDir string)
 	walk = func(dir, logicalDir string) {
@@ -239,7 +254,7 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 			if !info.Mode().IsRegular() {
 				continue
 			}
-			if matchGlobSegments(glob, rel) {
+			if !pinned[rel] && matchGlobSegments(glob, rel) {
 				out.files = append(out.files, dependencyFile{path: rel})
 			}
 		}
@@ -259,7 +274,11 @@ func (env Env) findDependencyFiles(ctx context.Context, glob string) (string, er
 		b.WriteString(env.dependencyFallbackNote() + "\n")
 	}
 	for _, file := range res.files {
-		b.WriteString(file.path + "\n")
+		b.WriteString(file.path)
+		if env.Snapshot != nil && file.oid == "" {
+			b.WriteString(" " + localDependencyNote)
+		}
+		b.WriteByte('\n')
 	}
 	if res.hit {
 		b.WriteString(fmt.Sprintf("[stopped after %d entries]\n", walkEntryCap))
@@ -284,6 +303,10 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 	var counts []pathCount
 	for _, file := range res.files {
 		rel := file.path
+		label := rel
+		if env.Snapshot != nil && file.oid == "" {
+			label = localDependencyNote + " " + rel
+		}
 		var f io.ReadCloser
 		if file.oid != "" {
 			dir := env.RepoDir
@@ -318,13 +341,13 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 			if re.MatchString(text) {
 				matched[i] = true
 				count++
-				entries = append(entries, grepEntry{path: rel, line: i + 1, text: text, match: true})
+				entries = append(entries, grepEntry{path: label, line: i + 1, text: text, match: true})
 			}
 		}
 		if count == 0 {
 			continue
 		}
-		counts = append(counts, pathCount{path: rel, count: count})
+		counts = append(counts, pathCount{path: label, count: count})
 		if o.context <= 0 {
 			continue
 		}
@@ -335,7 +358,7 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 			if !nearMatch(matched, i, o.context) {
 				continue
 			}
-			entries = append(entries, grepEntry{path: rel, line: i + 1, text: text})
+			entries = append(entries, grepEntry{path: label, line: i + 1, text: text})
 		}
 	}
 	if res.base {

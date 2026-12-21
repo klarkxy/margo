@@ -212,13 +212,13 @@ func buildPreparedRead(prefix, content, pathNote string, a rangeArgs, extra []st
 }
 
 func (env Env) prepareHeadRead(ctx context.Context, rel, pathNote string, a rangeArgs) (preparedRead, error) {
-	content, fromBase, err := env.readHeadFile(ctx, rel)
+	content, origin, err := env.readHeadFile(ctx, rel)
 	if err != nil {
 		return preparedRead{}, err
 	}
 	var extra []string
-	if fromBase {
-		extra = append(extra, env.dependencyFallbackNote())
+	if origin != "" {
+		extra = append(extra, origin)
 	}
 	return buildPreparedRead(rel, content, pathNote, a, extra)
 }
@@ -282,12 +282,22 @@ func (env Env) headBlob(ctx context.Context, rel string) (FileBlob, error) {
 	})
 }
 
-func (env Env) readHeadFile(ctx context.Context, rel string) (string, bool, error) {
+func (env Env) readHeadFile(ctx context.Context, rel string) (string, string, error) {
 	blob, err := env.headBlob(ctx, rel)
 	if err == nil && blob.Binary {
-		return "", false, fmt.Errorf("read %s: binary file (%d bytes)", rel, blob.Size)
+		return "", "", fmt.Errorf("read %s: binary file (%d bytes)", rel, blob.Size)
 	}
-	return blob.Content, blob.FromBase, err
+	return blob.Content, env.dependencyOrigin(blob), err
+}
+
+func (env Env) dependencyOrigin(blob FileBlob) string {
+	if blob.Local {
+		return localDependencyNote
+	}
+	if blob.FromBase {
+		return env.dependencyFallbackNote()
+	}
+	return ""
 }
 
 func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -316,7 +326,7 @@ func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, erro
 	if blob.Binary {
 		return capOutput(notesText(notes)+fmt.Sprintf("%s: binary file, %d bytes\n", rel, blob.Size), env.cap()), nil
 	}
-	content, fromBase := blob.Content, blob.FromBase
+	content := blob.Content
 	lines := splitLines(content)
 	longest := 0
 	for _, line := range lines {
@@ -328,8 +338,8 @@ func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, erro
 	b.WriteString(notesText(notes))
 	b.WriteString(fmt.Sprintf("%s: %d lines, %d characters, %d bytes, longest line %d chars\n",
 		rel, len(lines), utf8.RuneCountInString(content), len(content), longest))
-	if fromBase {
-		b.WriteString(env.dependencyFallbackNote() + "\n")
+	if origin := env.dependencyOrigin(blob); origin != "" {
+		b.WriteString(origin + "\n")
 	}
 	limit := env.cap()
 	if a.StartLine != nil || a.EndLine != nil {
@@ -443,11 +453,11 @@ func (env Env) blame(ctx context.Context, raw json.RawMessage) (string, error) {
 	// The range of a blame must name lines that exist. An end_line of 0
 	// means "to the end of the file", which git does not accept as a line
 	// number, so the range is clamped to the lines of the file.
-	content, fromBase, readErr := env.readHeadFile(ctx, rel)
+	content, origin, readErr := env.readHeadFile(ctx, rel)
 	if readErr != nil {
 		return "", fmt.Errorf("blame %s: %s", rel, env.sanitize(readErr.Error()))
 	}
-	if fromBase {
+	if origin != "" {
 		return "", fmt.Errorf("blame %s: file is missing from the reviewed head", rel)
 	}
 	total := len(splitLines(content))

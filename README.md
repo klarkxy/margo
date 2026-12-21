@@ -228,7 +228,7 @@ Git remains the only required external runtime. The default `worktree` skips Lay
 }
 ```
 
-`auto` tries LayerFS quietly. `layerfs` warns on fallback. A failed probe or sync uses a detached Git worktree. A failed tool read uses the same Git commit directly. Override the setting with `--snapshot-backend` on `review` or `pr`. CLI-only `layerfs-strict` fails on backend errors. Run `margo doctor` to check an enabled installation.
+`auto` tries LayerFS quietly. `layerfs` warns on fallback. A failed probe or sync uses a detached Git worktree. A failed tool read uses the same Git commit directly. Override the setting with `--snapshot-backend` on `review` or `pr`. CLI-only `layerfs-strict` fails on backend errors. Strict PR reviews run in the foreground and print the result locally, with no service history or saved draft. The service API and `--queue` reject strict mode. Dependency searches prefer the pinned commit and label supplemental files from local installations. A truncated read needs a continuous byte offset and a proof from LayerFS to resume safely. Run `margo doctor` to check an enabled installation.
 
 Build [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c24de70d217fa95e510c85beb2575ecfc6) from source. Margo invokes the 2.x JSON CLI directly, without MCP or FUSE. Set `command` to an executable path or leave it empty for PATH lookup on Linux/macOS and WSL2 on Windows. Choose a distribution with `wsl_distro`. Keep the WSL store on native Linux storage under `$HOME/.cache/margo/layerfs`, outside `/mnt`. The managed `margo/layerfs` cache contains tracked file contents. Treat it as private and rebuildable from Git. SQLite WAL in NORMAL mode offers no power-loss durability guarantee.
 

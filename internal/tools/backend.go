@@ -10,9 +10,9 @@ import (
 )
 
 type FileBlob struct {
-	Content          string
-	Size             int64
-	Binary, FromBase bool
+	Content                 string
+	Size                    int64
+	Binary, FromBase, Local bool
 }
 
 type GrepRequest struct {

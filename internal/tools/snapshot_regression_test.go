@@ -45,6 +45,17 @@ func TestSnapshotDependencyPrecedence(t *testing.T) {
 	}
 }
 
+func TestSnapshotStrictMissingTrackedDependency(t *testing.T) {
+	s := busySnapshot(t, "layerfs-strict")
+	s.Client = layerStub(func([]string) (string, error) { return "", &layerfs.Error{Code: "NotFound"} })
+	dir := t.TempDir()
+	writeFile(t, dir, "vendor/pkg/common.js", "shadow")
+	got, err := All(Env{Snapshot: s, MainDir: dir})[0].Call(t.Context(), []byte(`{"path":"vendor/pkg/common.js"}`))
+	if err == nil || s.Err() == nil || got != "" {
+		t.Fatal(got, err, s.Err())
+	}
+}
+
 func TestSnapshotBusyBaseReads(t *testing.T) {
 	for _, mode := range []string{"layerfs-strict", "auto", "layerfs"} {
 		s := busySnapshot(t, mode)
@@ -61,6 +72,26 @@ func TestSnapshotBusyBaseReads(t *testing.T) {
 			} else if err != nil || snap.Err() != nil || !strings.Contains(got, "committed") || tc.index == 7 && !strings.Contains(got, "fixed") {
 				t.Errorf("%s: %q %v", mode, got, err)
 			}
+		}
+	}
+}
+
+func TestSnapshotLongLine(t *testing.T) {
+	chunk := strings.Repeat("a", 48<<10)
+	for _, gitDir := range []string{"", t.TempDir()} {
+		s := &layerfs.Snapshot{Backend: "layerfs-strict", GitDir: gitDir, Project: "s/p", Head: "main", HeadSHA: "abcdef12"}
+		s.Client = layerStub(func(args []string) (string, error) {
+			if !slices.Contains(args, "--offset") {
+				return fmt.Sprintf(`{"size":%d,"text":%q,"line_truncated":true,"next_line":1,"next_offset":%d,"next_offset_proof":"signed","commit":"abcdef12"}`, len(chunk)+4, chunk, len(chunk)), nil
+			}
+			if !slices.Equal(args[5:], []string{"--at", "abcdef12", "--line", "1", "--offset", "49152", "--offset-proof", "signed"}) {
+				return "", fmt.Errorf("bad args %q", args)
+			}
+			return fmt.Sprintf(`{"size":%d,"text":"end\n"}`, len(chunk)+4), nil
+		})
+		got, err := All(Env{Snapshot: s})[6].Call(t.Context(), []byte(`{"path":"long.js"}`))
+		if err != nil || !strings.Contains(got, "49156 bytes, longest line 49155 chars") {
+			t.Fatal(got, err)
 		}
 	}
 }

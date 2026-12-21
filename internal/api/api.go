@@ -550,6 +550,10 @@ func NewServer(b Backend) *Handler {
 		if !decode(w, r, &body) {
 			return
 		}
+		if body.SnapshotBackend == "layerfs-strict" {
+			writeError(w, fmt.Errorf("%w: layerfs-strict requires a foreground CLI review", runner.ErrUsage))
+			return
+		}
 		owner, repo, number, err := gh.ParseRef(body.PR)
 		if err != nil {
 			writeError(w, fmt.Errorf("%w: %v", runner.ErrUsage, err))

@@ -228,7 +228,7 @@ Git 仍是唯一必需的外部运行时。默认 `worktree` 跳过 LayerFS 探�
 }
 ```
 
-`auto` 静默回退，`layerfs` 回退时输出警告。探测或同步失败时创建分离式 Git Worktree，工具读取失败时直接查询同一 Git 提交。`review` 和 `pr` 可用 `--snapshot-backend` 覆盖配置。仅命令行支持的 `layerfs-strict` 在后端出错时返回失败。启用后可用 `margo doctor` 检查安装状态。
+`auto` 静默回退，`layerfs` 回退时输出警告。探测或同步失败时创建分离式 Git Worktree，工具读取失败时直接查询同一 Git 提交。`review` 和 `pr` 可用 `--snapshot-backend` 覆盖配置。仅命令行支持的 `layerfs-strict` 在后端出错时返回失败。严格模式的 PR 审查在前台运行并直接输出结果，不写入服务历史或持久草稿。服务 API 和 `--queue` 均拒绝严格模式。依赖检索优先使用固定提交，来自本地安装目录的补充文件会标明来源。长行截断后，只有 LayerFS 返回连续字节偏移及对应证明时才能安全续读。启用后可用 `margo doctor` 检查安装状态。
 
 从源码构建 [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c24de70d217fa95e510c85beb2575ecfc6)。Margo 直连 2.x JSON CLI，无需 MCP 或 FUSE。`command` 可指定可执行文件路径，留空时 Linux/macOS 从 PATH 查找，Windows 通过 WSL2 运行，`wsl_distro` 可指定发行版。WSL 的 Store 使用 Linux 原生目录 `$HOME/.cache/margo/layerfs`，避开 `/mnt`。托管缓存 `margo/layerfs` 含受跟踪文件内容，应限制访问权限。SQLite WAL 的 NORMAL 模式无法保证断电持久性，缓存可从 Git 重建。
 

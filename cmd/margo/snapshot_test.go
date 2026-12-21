@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -35,8 +38,28 @@ func TestSnapshotPRStrictOverride(t *testing.T) {
 	})
 	svc.mu.Lock()
 	defer svc.mu.Unlock()
-	if code != 0 || svc.params.SnapshotBackend != "layerfs-strict" {
+	if code != 2 || svc.reviewCalls.Load() != 0 || !strings.Contains(stderr, "--queue") {
 		t.Fatalf("exit %d, params %+v, %q", code, svc.params, stderr)
+	}
+}
+
+func TestSnapshotPRStrictForeground(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	svc := newPRStubService(t)
+	old := prepareLocalPR
+	t.Cleanup(func() { prepareLocalPR = old })
+	prepareLocalPR = func(ctx context.Context, deps runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		if req.SnapshotBackend != "layerfs-strict" || req.Owner != "o" || req.Repo != "r" || req.Number != 7 || !req.Fresh || deps.Ledger == nil {
+			t.Fatalf("local request: %+v", req)
+		}
+		return runner.PRResult{Model: "local-model"}, nil
+	}
+	var code int
+	stdout, stderr := captureOutput(t, func() {
+		code = runPR([]string{"o/r#7", "--snapshot-backend=layerfs-strict", "--fresh", "--json"})
+	})
+	if code != 0 || !json.Valid([]byte(stdout)) || !strings.Contains(stdout, "local-model") || svc.reviewCalls.Load() != 0 || svc.pullCalls.Load() != 0 {
+		t.Fatalf("exit %d, stdout %q, stderr %q, service reviews %d", code, stdout, stderr, svc.reviewCalls.Load())
 	}
 }
 

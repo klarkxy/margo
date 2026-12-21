@@ -65,6 +65,9 @@ func TestToolOutputIsDeterministicAcrossSnapshots(t *testing.T) {
 			if a[3] == "base" {
 				data = old
 			}
+			if a[4] == "/z.go" {
+				data = "package p\n"
+			}
 			return fmt.Sprintf(`{"text":%q,"size":%d}`, data, len(data)), nil
 		case "glob":
 			if slices.Contains(a, "--cursor") {

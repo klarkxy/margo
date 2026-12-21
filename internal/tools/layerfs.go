@@ -58,6 +58,14 @@ func (b layerfsBackend) fallback(ctx context.Context, err error) bool {
 func (b layerfsBackend) read(ctx context.Context, rel string, base bool) (FileBlob, error) {
 	args := b.args("read", "/"+rel, base)
 	var text strings.Builder
+	var pinned string
+	if b.Snapshot.GitDir == "" {
+		pinned = b.Snapshot.HeadSHA
+		if base {
+			pinned = b.Snapshot.BaseSHA
+		}
+	}
+	var size int64
 	for line := 1; ; {
 		var page struct {
 			Text      *string
@@ -70,12 +78,21 @@ func (b layerfsBackend) read(ctx context.Context, rel string, base bool) (FileBl
 			Truncated bool   `json:"line_truncated"`
 		}
 		if err := b.Snapshot.Client.Call(ctx, nil, &page, args...); err != nil {
+			if text.Len() > 0 && layerfs.IsCode(err, "InvalidInput") {
+				return FileBlob{}, errors.New("layerfs rejected read continuation")
+			}
 			return FileBlob{}, err
+		}
+		if text.Len() == 0 {
+			size = page.Size
+		}
+		if page.Size != size || size < 0 || page.Binary && text.Len() > 0 || page.Commit != "" && pinned != "" && page.Commit != pinned {
+			return FileBlob{}, errors.New("inconsistent layerfs read page")
 		}
 		if page.Binary {
 			return FileBlob{Binary: true, Size: page.Size}, nil
 		}
-		if page.Text == nil || page.Truncated {
+		if page.Text == nil || page.Truncated && page.Next == 0 {
 			return FileBlob{}, errors.New("incomplete layerfs file read")
 		}
 		text.WriteString(*page.Text)
@@ -85,9 +102,15 @@ func (b layerfsBackend) read(ctx context.Context, rel string, base bool) (FileBl
 			}
 			return FileBlob{Content: text.String(), Size: page.Size}, nil
 		}
-		if page.Next <= line || page.Commit == "" {
+		// Offset proofs are opaque. LayerFS authenticates them against the pinned
+		// commit, path, line and byte position on the following call.
+		consumed := int64(text.Len())
+		if page.Next < line || page.Commit == "" || *page.Text == "" || consumed >= size ||
+			(page.Next == line && !page.Truncated) || (page.Truncated && page.Offset == 0) ||
+			(page.Offset != 0 && (page.Offset != consumed || page.Proof == "")) || (page.Offset == 0 && page.Proof != "") {
 			return FileBlob{}, errors.New("invalid layerfs read continuation")
 		}
+		pinned = page.Commit
 		line = page.Next
 		args = b.args("read", "/"+rel, base)
 		if b.RepoDir != "" {
@@ -125,6 +148,19 @@ func (b layerfsBackend) ReadHead(ctx context.Context, rel string) (FileBlob, err
 		blob, err = b.gitBlob(ctx, b.rev, rel)
 	}
 	if (errors.Is(err, os.ErrNotExist) || layerfs.IsCode(err, "NotFound")) && dependencyPath(rel) {
+		// Strict mode may inspect Git metadata, but must not substitute disk
+		// contents for a tracked file missing from the LayerFS projection.
+		if b.Snapshot.Backend == "layerfs-strict" && b.RepoDir != "" {
+			files, e := b.treeBlobs(ctx, b.rev, false, rel)
+			if e != nil {
+				return FileBlob{}, e
+			}
+			if len(files) > 0 {
+				failure := errors.New("tracked dependency missing from LayerFS snapshot")
+				b.Snapshot.Fail(failure)
+				return FileBlob{}, failure
+			}
+		}
 		if b.MainDir != "" {
 			root, e := fileRoot(b.MainDir)
 			if e != nil {
@@ -135,7 +171,7 @@ func (b layerfsBackend) ReadHead(ctx context.Context, rel string) (FileBlob, err
 				return FileBlob{}, e
 			}
 			if data, e := os.ReadFile(path); e == nil {
-				return FileBlob{Content: string(data), Size: int64(len(data))}, nil
+				return FileBlob{Content: string(data), Size: int64(len(data)), Local: true}, nil
 			}
 		}
 		if b.Snapshot.BaseSHA != "" {
@@ -159,7 +195,7 @@ func (b layerfsBackend) ReadBase(ctx context.Context, rel string) (FileBlob, err
 
 func (b layerfsBackend) PreloadBase(ctx context.Context, rels []string) map[string]error {
 	// The batch workers load misses concurrently, including external snapshots.
-	if b.RepoDir == "" || b.Base == "" {
+	if b.Snapshot.Backend == "layerfs-strict" || b.RepoDir == "" || b.Base == "" {
 		return nil
 	}
 	blobs, err := b.treeBlobs(ctx, b.Base, false, rels...)

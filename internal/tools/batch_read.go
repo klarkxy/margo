@@ -129,6 +129,9 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 		}()
 	}
 	wg.Wait()
+	if err := env.Snapshot.Err(); err != nil {
+		return "", err
+	}
 
 	var firstErr error
 	succeeded := 0
