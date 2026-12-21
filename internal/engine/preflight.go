@@ -17,11 +17,18 @@ func (e *Engine) preflightClient() *gh.Client {
 	return nil
 }
 
+func (pr *prState) preparedDetail() *gh.PR {
+	if pr.probeFact == nil {
+		return nil
+	}
+	return pr.probeFact.Detail
+}
+
 // Rotate through repositories within a priority class. A completed read is
 // usable only in this dispatch, before another observation can supersede it.
 func (e *Engine) beforeCandidate(a, b *prState) bool {
-	if (a.prepared != nil) != (b.prepared != nil) {
-		return a.prepared != nil
+	if (a.preparedDetail() != nil) != (b.preparedDetail() != nil) {
+		return a.preparedDetail() != nil
 	}
 	x, y := a.key.FullName(), b.key.FullName()
 	if x == y {
@@ -66,7 +73,7 @@ func (e *Engine) failPreflight(pr *prState, d policy.Decision, err error) {
 	}
 	e.indexPreflightFailure(pr, ev)
 	if class == policy.ErrClassUnverified {
-		pr.awaitVerification("execution_unverified")
+		pr.requireVerification("execution_unverified")
 	}
 }
 

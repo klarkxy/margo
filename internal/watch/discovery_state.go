@@ -257,6 +257,9 @@ func (w *Watcher) recordScans(ctx context.Context, cfg store.Config, repos []sto
 			if scan.ErrorCode == "rate_limited" {
 				scan.State = "rate_limited"
 			}
+		case !res.ValidRows():
+			scan.State, scan.ErrorCode = "failed", "invalid_pull"
+			outcome.RepoFailure(key, errors.New("invalid open pull row"), now)
 		default:
 			scan.State = "success"
 			scan.LastSuccessAt = now

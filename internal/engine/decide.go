@@ -226,11 +226,6 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 			}
 		}
 	}
-	if d.Reason == policy.ReasonVerificationPending && !pr.lastProbe.IsZero() && pr.detail == nil && !e.probeActive(pr.key) && !e.paused && d.At.IsZero() {
-		if at := pr.lastProbe.Add(e.settings.Interval); at.After(now) {
-			d.At = at
-		}
-	}
 	if pr.decision != d {
 		pr.dirty = true
 	}
@@ -338,7 +333,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 				if !pr.ready || pr.running != nil || pr.publishing || attemptClass(pr.decision) != class {
 					continue
 				}
-				if pr.prepared == nil && e.preflightClient() != nil && (len(e.preparing) >= e.concurrency() || e.preparing[k.FullName()] != nil) {
+				if pr.preparedDetail() == nil && e.preflightClient() != nil && (len(e.preparing) >= e.concurrency() || e.preparing[k.FullName()] != nil) {
 					continue
 				}
 				if pick == nil || e.beforeCandidate(pr, pick) {
@@ -365,7 +360,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 				e.applyDecision(pick, policy.Decide(e.input(pick, now)), now)
 				continue
 			}
-			if pick.prepared == nil {
+			if pick.preparedDetail() == nil {
 				if e.preparing == nil {
 					e.preparing = make(map[string]*detailRead)
 				}

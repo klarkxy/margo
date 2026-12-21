@@ -122,13 +122,15 @@ type runningAttempt struct {
 }
 
 type prState struct {
-	prepared            *gh.PR
 	refreshChecks       bool
 	recovery            *recoveryPlan
 	observationSeq      uint64
+	explicitProbeSeq    uint64
 	verificationPending bool
 	verificationReason  string
 	lastProbe           time.Time
+	probeRetry          probeRetry
+	probeFact           *watch.ProbedPR
 	cleanup             *closeCleanup
 	key                 state.PRKey
 	title               string
