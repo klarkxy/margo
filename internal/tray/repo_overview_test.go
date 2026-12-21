@@ -681,3 +681,67 @@ func TestRepoRecoversTemporaryIdentityError(t *testing.T) {
 		})
 	}
 }
+
+func TestRepoLegacyIdentityRetry(t *testing.T) {
+	for _, kind := range []string{"timeout", "identity", "unsupported"} {
+		t.Run(kind, func(t *testing.T) {
+			m, f := overviewFixture(t, "en", "legacy")
+			m.ghAuth = gitHubAuthUIState{}
+			c := &ghAuthFakeClient{fakeClient: f}
+			m.client = c
+			switch kind {
+			case "timeout":
+				c.authErr = context.DeadlineExceeded
+			case "identity":
+				c.auth.IdentityError = "temporarily unavailable"
+			case "unsupported":
+				c.authErr = &api.Error{Status: 404}
+			}
+			c.status.RepoAccess = []gh.RepoAccess{{Repo: "orbit/core", Reviewer: "old", WriteReview: gh.AccessNoAccess}, {Repo: "orbit/core", Reviewer: "reviewer[bot]", ReadPulls: gh.AccessNoAccess, Blocked: true}}
+			if _, err := m.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			v := ui.NewTester(m.View, 480, 750)
+			v.Frame()
+			waitPhaseB(t, func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.ghAuth.loaded && !m.ghAuth.loading })
+			m.mu.Lock()
+			gen := m.ghAuth.gen
+			m.mu.Unlock()
+			c.mu.Lock()
+			c.authErr = nil
+			c.auth = api.GitHubAuthStatus{VerifiedLogin: "reviewer[bot]"}
+			c.mu.Unlock()
+			for range 5 {
+				v.Frame()
+				if !v.HasText(m.Text("setupIdentityPending")) || v.HasText(m.Text("overviewReadDenied")) || v.HasText(m.Text("overviewWriteDenied")) {
+					t.Fatal(v.Texts())
+				}
+			}
+			m.mu.Lock()
+			early := m.ghAuth.gen != gen
+			m.ghAuth.repoRetryAt = time.Now().Add(-time.Second)
+			m.mu.Unlock()
+			if early {
+				t.Fatal("retried before cooldown")
+			}
+			v.Frame()
+			if kind == "unsupported" {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				if m.ghAuth.gen != gen {
+					t.Fatal("retried unsupported auth route")
+				}
+				return
+			}
+			waitPhaseB(t, func() bool { v.Frame(); return v.HasText(m.Text("overviewReadDenied")) })
+			if v.HasText(m.Text("overviewWriteDenied")) || !v.HasText(m.Text("repoPostAccount")) || m.ActivePage() != PageRepos {
+				t.Fatal(v.Texts())
+			}
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.ghAuth.gen != gen+1 {
+				t.Fatal("expected exactly one retry")
+			}
+		})
+	}
+}

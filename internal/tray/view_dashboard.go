@@ -707,11 +707,12 @@ func (m *Model) reposPage(c *ui.Context) {
 		hasIdentity := loaded && !legacyAuth && (loadErr == "" || auth.VerifiedLogin != "" || auth.IdentityError != "" || auth.RestartRequired)
 		if fallback {
 			login = snap.ActiveGitHubUser
-			if login == "" && !loaded {
-				m.ensureGitHubAuthStatus()
-			}
-			if login == "" && hasIdentity && loadErr == "" {
-				login = auth.VerifiedLogin
+			if login == "" && !legacyAuth {
+				if !loaded || loadErr != "" || auth.IdentityError != "" {
+					m.refreshRepoIdentity("")
+				} else {
+					login = auth.VerifiedLogin
+				}
 			}
 		}
 		mismatch := hasIdentity && !strings.EqualFold(auth.VerifiedLogin, login)
