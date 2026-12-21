@@ -15,7 +15,7 @@ import (
 )
 
 func TestSourceOffset(t *testing.T) {
-	for _, mode := range []string{"shift", "tail-shift", "duplicate", "exported", "paused", "discard"} {
+	for _, mode := range []string{"shift", "fresh-shift", "tail-shift", "duplicate", "exported", "paused", "discard"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				phase := 0
@@ -39,7 +39,7 @@ func TestSourceOffset(t *testing.T) {
 							return nil, r.Context().Err()
 						}
 						names := [][]string{{"a", "b"}, {"target"}}
-						if mode == "tail-shift" {
+						if mode == "tail-shift" || mode == "fresh-shift" {
 							names = [][]string{{"a", "b"}, {"c", "d"}, {"target"}}
 						}
 						if paused {
@@ -49,7 +49,7 @@ func TestSourceOffset(t *testing.T) {
 							switch mode {
 							case "shift":
 								names = [][]string{{"b", "target"}}
-							case "tail-shift":
+							case "tail-shift", "fresh-shift":
 								if n == 3 {
 									phase = 3
 								}
@@ -86,7 +86,9 @@ func TestSourceOffset(t *testing.T) {
 				}
 				phase = 1
 				time.Sleep(time.Hour)
-				roundPoll(t, w, cfg)
+				if mode != "fresh-shift" {
+					roundPoll(t, w, cfg)
+				}
 				phase = 2
 				if mode == "paused" || mode == "discard" {
 					late, lateCommit := w.StageDiscovery()
@@ -198,6 +200,61 @@ func TestPausedInitialOwnerPages(t *testing.T) {
 			if s.Owners["owner"].State != "complete" || s.LastFullCoverageAt.IsZero() || s.Scans["owner/b"].State != "success" || pulls.Load() != 2 {
 				t.Fatalf("resume: %+v", s)
 			}
+		})
+	}
+}
+
+func TestAffiliatedTimeoutRefreshesPrimary(t *testing.T) {
+	for _, added := range []bool{true, false} {
+		t.Run(fmt.Sprintf("added=%t", added), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var primary, affiliated int
+				client := &gh.Client{BaseURL: "http://localhost", HTTP: &http.Client{Transport: accessTransport(func(r *http.Request) (*http.Response, error) {
+					body := "[]"
+					switch r.URL.Path {
+					case "/user":
+						body = `{"login":"owner"}`
+					case "/user/repos":
+						if r.URL.Query().Has("affiliation") {
+							affiliated++
+							if affiliated <= 2 {
+								<-r.Context().Done()
+								return nil, r.Context().Err()
+							}
+						} else {
+							primary++
+							body = `[{"full_name":"owner/a"}]`
+							if added && affiliated >= 2 {
+								body = `[{"full_name":"owner/a"},{"full_name":"owner/new"}]`
+							}
+						}
+					case "/graphql":
+						return &http.Response{StatusCode: 404, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}}
+				w := New(Options{GitHub: client})
+				cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"owner"}}}
+				for round := 1; round <= 3; round++ {
+					roundPoll(t, w, cfg)
+					s := w.DiscoverySnapshot()
+					_, hasNew := s.Repositories["owner/new"]
+					t.Logf("round=%d primary=%d affiliated=%d state=%s new=%t", round, primary, affiliated, s.Owners["owner"].State, hasNew)
+					if round < 3 {
+						if !s.LastFullCoverageAt.IsZero() || s.Owners["owner"].State == "complete" {
+							t.Fatal("premature coverage")
+						}
+					} else if hasNew != added || s.LastFullCoverageAt.IsZero() || s.Owners["owner"].State != "complete" || added && s.Scans["owner/new"].State != "success" {
+						t.Fatal("stale primary accepted")
+					}
+					time.Sleep(2 * time.Minute)
+				}
+				before := primary
+				roundPoll(t, w, cfg)
+				if primary != before || affiliated != 3 {
+					t.Fatal("fresh complete sources rescanned")
+				}
+			})
 		})
 	}
 }

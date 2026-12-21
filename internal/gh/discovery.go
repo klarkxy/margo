@@ -145,26 +145,34 @@ func (a *AccessCheck) ListOwnerRepos(ctx context.Context, owner string) OwnerRep
 	}
 	var result OwnerRepos
 	path, err := a.client.ownerReposPath(ctx, owner, a.login)
+	loadAffiliated := func() RepoSource {
+		source := a.affiliated.get(ctx, func() (RepoSource, bool) {
+			source := a.client.affiliatedRepos(ctx, a.login)
+			a.listed.Store(true)
+			return source, ctx.Err() == nil && a.Valid()
+		})
+		if ctx.Err() != nil {
+			source.failed(ctx, ctx.Err())
+		}
+		return source
+	}
+	// A reverse pass may consume the entire slice. Read the shared source
+	// first so a completed primary never needs to survive a failed round.
+	progress, _ := ctx.Value(repoProgressKey{}).(RepoProgress)
+	verifying := progress[path].verify > 0
+	if verifying {
+		result.Affiliated = loadAffiliated()
+	}
 	if err != nil {
 		result.Primary.failed(ctx, err)
 	} else {
 		result.Primary = a.client.listReposAt(ctx, path)
 	}
-	result.Affiliated = a.affiliated.get(ctx, func() (RepoSource, bool) {
-		source := a.client.affiliatedRepos(ctx, a.login)
-		a.listed.Store(true)
-		return source, ctx.Err() == nil && a.Valid()
-	})
-	if ctx.Err() != nil {
-		result.Affiliated.failed(ctx, ctx.Err())
+	if !verifying {
+		result.Affiliated = loadAffiliated()
 	}
 	if !a.Valid() {
 		return invalid()
-	}
-	// A primary listing can finish exactly as the shared listing runs out
-	// of time. Keep it only until the other half of this refresh finishes.
-	if progress, _ := ctx.Value(repoProgressKey{}).(RepoProgress); progress != nil && result.Primary.Complete && result.Affiliated.ErrorCode == "timeout" {
-		progress[path] = repoCursor{source: result.Primary}
 	}
 	for _, s := range []*RepoSource{&result.Primary, &result.Affiliated} {
 		var filtered []Repo
@@ -282,9 +290,6 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 	if resumed {
 		delete(progress, first)
 		src, path = cursor.source, cursor.next
-		if src.Complete {
-			return src
-		}
 		// A superseded poll must never append into its parent's saved prefix.
 		src.Repos = slices.Clone(src.Repos)
 		cursor.pages = slices.Clone(cursor.pages)
@@ -336,7 +341,7 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 		if path == "" {
 			saved := cursor.pages[cursor.verify-1]
 			if saved.next != next || !slices.Equal(src.Repos[saved.start:saved.end], page) {
-				src.failed(ctx, errors.New("repository page changed during resume"))
+				src.failed(ctx, errors.New("repository page changed during enumeration"))
 				return src
 			}
 			cursor.verify--
@@ -354,7 +359,7 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 			// Every page before the terminal response determined an offset,
 			// including pages fetched after resuming. Freeze the verification
 			// range once, so later rounds can continue a partial reverse pass.
-			if resumed && next == "" {
+			if next == "" {
 				cursor.verify = len(cursor.pages)
 			}
 			cursor.pages = append(cursor.pages, repoPage{path, next, len(src.Repos), len(src.Repos) + len(page)})
