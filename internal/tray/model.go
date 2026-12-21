@@ -342,9 +342,7 @@ type Model struct {
 	routeEditing           map[string]bool
 	routeMove              routeReorder
 	prPreview              prPreviewPicker
-	runPreviewRepo         string
-	runPreviewAuthor       string
-	runPreviewRoleIdx      int
+	routePreviewState
 
 	cfgFormInit       bool
 	cfgDirty          bool
