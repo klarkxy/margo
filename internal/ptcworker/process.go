@@ -329,7 +329,12 @@ func exchange(parent context.Context, w io.WriteCloser, r io.Reader, request fra
 				pending = results
 				go func() {
 					data, err := m.review.dispatch(ctx, host, f)
-					results <- message{frame{Version: version, Request: f.Request, Kind: "result", Call: f.Call, Data: data}, err}
+					reply := frame{Version: version, Request: f.Request, Kind: "result", Call: f.Call, Data: data}
+					if err == errReadFailed {
+						reply.Kind = "read_error"
+						err = nil
+					}
+					results <- message{reply, err}
 				}()
 			default:
 				return nil, errProtocol

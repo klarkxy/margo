@@ -121,3 +121,30 @@ func TestBatchSharedCapacity(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectReadPipe(t *testing.T) {
+	req, _ := json.Marshal(ptc.Request{Code: `emit([read_file({}),read_file({path:'a'})])`})
+	ordinary := errors.New("ordinary read failure")
+	for _, failure := range []error{ordinary, ErrBudget, context.Canceled, context.DeadlineExceeded, errProtocol, ErrHostPanic} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			h := Host{Validate: func(context.Context, string, json.RawMessage) error { return nil }, Call: func(_ context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
+				if string(args) == "{}" {
+					return nil, failure
+				}
+				return []byte(`null`), nil
+			}}
+			var r Review
+			data, err := pipeBatch(t, &r, req, h, defaults)
+			if failure != ordinary {
+				if !errors.Is(err, failure) || data != nil || r.Stats().Calls != 1 {
+					t.Fatalf("%s %v %+v", data, err, r.Stats())
+				}
+				return
+			}
+			var got ptc.Result
+			if err != nil || json.Unmarshal(data, &got) != nil || !got.Partial || len(got.Failed) != 1 || got.Failed[0] != "read_file" || len(got.Emits) != 1 || string(got.Emits[0]) != `[{"ok":false,"items":[]},null]` {
+				t.Fatalf("%s %v", data, err)
+			}
+		})
+	}
+}

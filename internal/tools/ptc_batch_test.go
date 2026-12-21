@@ -34,3 +34,23 @@ func TestPTCBatchRealFiles(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestPTCDirectReadRecovery(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "a", "valid\n")
+	h := agent.RunConfig{Tools: All(Env{RepoDir: dir, Worktree: true})}.PTCHost()
+	for _, expr := range []string{`read_file({})`, `batch([{tool:'read_file',args:{}}])[0]`} {
+		t.Run(expr, func(t *testing.T) {
+			var review ptcworker.Review
+			req, _ := json.Marshal(ptc.Request{Code: `const bad=` + expr + `;const good=read_file({path:'a'});emit([bad,good.items[0].text.trim()])`})
+			data, err := review.Run(t.Context(), req, h)
+			if errors.Is(err, ptcworker.ErrIsolation) {
+				t.Skip(err)
+			}
+			var got ptc.Result
+			if err != nil || json.Unmarshal(data, &got) != nil || !got.Partial || len(got.Failed) != 1 || got.Failed[0] != "read_file" || len(got.Emits) != 1 || string(got.Emits[0]) != `[{"ok":false,"items":[]},"valid"]` || review.Stats().Calls != 2 {
+				t.Fatalf("%s %v %+v", data, err, review.Stats())
+			}
+		})
+	}
+}

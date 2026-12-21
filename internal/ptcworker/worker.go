@@ -76,6 +76,9 @@ func serveScript(in io.Reader, out io.Writer, id uint64, req ptc.Request) error 
 		if transport != nil {
 			return nil, transport
 		}
+		if reply.Request == id && reply.Call == seq && reply.Kind == "read_error" && ptc.IsReadTool(name) {
+			return nil, errReadFailed
+		}
 		if reply.Request != id || reply.Call != seq || reply.Kind != "result" {
 			transport = errProtocol
 			return nil, transport

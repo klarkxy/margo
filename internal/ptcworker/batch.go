@@ -10,6 +10,8 @@ import (
 	"github.com/klarkxy/margo/internal/readlimit"
 )
 
+var errReadFailed = errors.New("PTC read failed")
+
 func (r *Review) countRead(hit bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -29,7 +31,13 @@ func (r *Review) invoke(ctx context.Context, h Host, name string, args json.RawM
 	if name == "read_file" || name == "read_base_file" {
 		ctx = readlimit.WithSinglePermit(ctx)
 	}
-	return h.read(ctx, frame{Tool: name, Data: args})
+	data, err = h.read(ctx, frame{Tool: name, Data: args})
+	if err == nil || !ptc.IsReadTool(name) ||
+		errors.Is(err, ErrBudget) || errors.Is(err, ErrBusy) || errors.Is(err, ErrHostPanic) ||
+		errors.Is(err, errProtocol) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return data, err
+	}
+	return nil, errReadFailed
 }
 
 // A read_files coordinator takes permits at the leaves, including base preload.
@@ -95,11 +103,10 @@ func (r *Review) execute(ctx context.Context, h Host, f frame) (json.RawMessage,
 		wg.Go(func() {
 			defer release()
 			data, e := r.invoke(ctx, h, item.Tool, item.Args)
-			if errors.Is(e, ErrBusy) || errors.Is(e, ErrBudget) || errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
-				cancel(e)
-				return
-			}
 			if e != nil {
+				if e != errReadFailed {
+					cancel(e)
+				}
 				return
 			}
 			if len(data) > maxFrame-header {
