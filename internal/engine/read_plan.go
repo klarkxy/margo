@@ -121,9 +121,6 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 		op = "get"
 	}
 	status := e.readStatus(pr.key.FullName(), op)
-	if e.readProbe != nil && e.readProbe.detail == nil && e.readProbe.checksCancel == nil {
-		e.readProbe = nil
-	}
 	// At the pending limit policy stops needing CI. Recheck the next operation
 	// then, even when a check read would still be blocked.
 	if d.Reason == policy.ReasonChecksPending && (!status.Allowed || status.Probe && e.readProbe != nil) {
@@ -150,9 +147,6 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 			}
 		}
 		return d
-	}
-	if status.Probe && d.NeedChecks && pr.checksCancel == nil && !e.paused {
-		e.readProbe = pr
 	}
 	if d.Action != policy.ActionRun && !(status.Probe && d.Reason == policy.ReasonVerificationPending && !e.paused) {
 		return d

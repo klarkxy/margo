@@ -432,6 +432,13 @@ func (e *Engine) loop(ctx context.Context) {
 		if e.shutdown && ((len(e.runningAttempts()) == 0 && e.inFlightPubs == 0) || e.shutdownGraceExpired) {
 			return
 		}
+		// A canceled probe can disappear before admission, so the gate may
+		// never signal. Revisit earlier waiters after the whole actor event.
+		if p := e.readProbe; !e.shutdown && p != nil && p.detail == nil && p.checksCancel == nil {
+			e.readProbe = nil
+			e.wakeReads()
+			continue
+		}
 		select {
 		case <-e.readChanged:
 			e.wakeReads()
