@@ -19,6 +19,7 @@ import (
 type recoveryWatcher struct {
 	localReads
 	completed chan error
+	other     []watch.RepoPulls
 }
 
 func (w recoveryWatcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PRKey]watch.ProbedPR {
@@ -32,7 +33,9 @@ func (w recoveryWatcher) Poll(ctx context.Context, cfg store.Config, open map[st
 	}
 	pulls, _, err := w.client.ListOpenPulls(ctx, "o", "r", gh.PullsCache{})
 	w.completed <- err
-	return pullResult("o/r", "o", "r", pulls...), err
+	result := pullResult("o/r", "o", "r", pulls...)
+	result.Repos = append(result.Repos, w.other...)
+	return result, err
 }
 
 func TestDiscoveryAfterAllProbeCandidatesCanceled(t *testing.T) {
@@ -43,7 +46,17 @@ func TestCanceledClosureAfterSharedCooldown(t *testing.T) {
 	testCanceledDiscovery(t, true)
 }
 
-func testCanceledDiscovery(t *testing.T, empty bool) {
+func TestCanceledClosureWithUnrelatedOpenPull(t *testing.T) {
+	unrelated := openPull(9, "someone", "unrelated")
+	unrelated.Draft = true
+	testCanceledDiscovery(t, true, pullResult("o/other", "o", "other", unrelated).Repos...)
+}
+
+func TestSharedProbePrefersEligiblePullInOtherRepo(t *testing.T) {
+	testCanceledDiscovery(t, true, pullResult("o/other", "o", "other", openPull(9, "me", "new")).Repos...)
+}
+
+func testCanceledDiscovery(t *testing.T, empty bool, other ...watch.RepoPulls) {
 	h := newHarness(t)
 	h.cfg.Watch.Debounce = "1ms"
 	var lists, details, old atomic.Int32
@@ -58,6 +71,9 @@ func testCanceledDiscovery(t *testing.T, empty bool) {
 				return
 			}
 			fmt.Fprint(w, `[{"number":2,"state":"open","user":{"login":"me"},"head":{"sha":"new"},"author_association":"MEMBER"}]`)
+		case "/repos/o/other/pulls/9":
+			details.Add(1)
+			fmt.Fprint(w, `{"number":9,"state":"open","user":{"login":"me"},"head":{"sha":"new"},"base":{"repo":{"full_name":"o/other"}},"author_association":"MEMBER"}`)
 		case "/repos/o/r/pulls/2":
 			details.Add(1)
 			fmt.Fprint(w, `{"number":2,"state":"open","user":{"login":"me"},"head":{"sha":"new"},"base":{"repo":{"full_name":"o/r"}},"author_association":"MEMBER"}`)
@@ -76,7 +92,7 @@ func testCanceledDiscovery(t *testing.T, empty bool) {
 	c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
 	e := h.engine
 	done := make(chan error, 5)
-	e.watcher = recoveryWatcher{localReads{h.watcher, c}, done}
+	e.watcher = recoveryWatcher{localReads{h.watcher, c}, done, other}
 	e.reads = policy.NewGitHubReadGate(h.clock.Now, func(time.Duration) time.Duration { return 0 })
 	ctx := gh.WithReadLimits(e.readContext(h.ctx), time.Minute, h.clock.Now)
 	for _, repo := range []string{"r", "s", "t"} {
@@ -130,6 +146,21 @@ func testCanceledDiscovery(t *testing.T, empty bool) {
 	}
 	h.barrier()
 	if empty {
+		if len(other) > 0 {
+			h.advance(time.Millisecond)
+			v, ok := findPRView(e.Snapshot(), state.NewPRKey("o", "other", 9))
+			if !other[0].Pulls[0].Draft {
+				a := h.awaitStarted()
+				if a.PR != state.NewPRKey("o", "other", 9) || old.Load() != 3 || details.Load() != 2 {
+					t.Fatalf("attempt=%+v old=%d new=%d", a, old.Load(), details.Load())
+				}
+				h.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "other", 9, a.Head)})
+				return
+			}
+			if !ok || v.Eligible || v.State != "open" {
+				t.Fatalf("unrelated PR: %+v", v)
+			}
+		}
 		key := state.NewPRKey("o", "r", 1)
 		v, ok := findPRView(e.Snapshot(), key)
 		if !ok || v.State != "closed" || v.VerificationPending || lists.Load() != 1 || old.Load() != 4 || details.Load() != 0 {
