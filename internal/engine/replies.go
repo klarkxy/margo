@@ -13,7 +13,7 @@ import (
 const replyInterval = 5 * time.Minute
 
 type replySchedule struct {
-	writing    string
+	writing    map[string]bool
 	afterWrite []func()
 	timer      func() bool
 	cancel     context.CancelFunc
@@ -88,25 +88,24 @@ func (e *Engine) startReplies() {
 	}
 	ctx, cancel := context.WithCancel(gh.WithReadLimits(e.readContext(e.bgCtx), 30*time.Second, e.clock.Now))
 	r.cancel = cancel
+	// Reserve before launching the writer. It must be able to finish without
+	// waiting for an actor turn, even while background work is draining.
+	r.writing = monitored
 	e.bgWG.Add(1)
 	go func() {
 		defer e.bgWG.Done()
 		defer cancel()
 		repos := followup.Registered(e.book, viewer, func(k state.PRKey) bool { return monitored[k.FullName()] && !closed[k] })
+		queued := make(map[state.PRKey][]followup.Recheck)
+		failures := make(map[string]string)
 		for repo, idx := range repos {
 			if ctx.Err() != nil || c.ViewerID(login) != viewer {
 				break
 			}
 			err := followup.Poll(ctx, e.store, c, login, repo, idx, enabled)
 			if err == nil {
-				// The actor grants the single writer exclusive access before it reads
-				// finding eligibility. Never hold the actor across GitHub requests.
-				err = e.call(ctx, func() error { r.writing = repo; return nil })
-				if err == nil {
-					err = followup.QueueRechecks(ctx, e.store, e.book, c, login, repo, idx)
-				}
+				err = followup.QueueRechecks(ctx, e.store, e.book, c, login, repo, idx)
 			}
-			queued := make(map[state.PRKey][]followup.Recheck)
 			if b, loadErr := followup.LoadInbox(e.store, c.BaseURL, viewer, repo); loadErr == nil {
 				for _, q := range b.Rechecks {
 					if !closed[q.PR] && q.PR.FullName() == repo && len(q.Triggers) > 0 {
@@ -114,38 +113,33 @@ func (e *Engine) startReplies() {
 					}
 				}
 			}
-			e.send(func() {
-				// Release on error and cancellation too. The next writer must wait
-				// for this actor turn, including all deferred result commits.
-				flush := r.afterWrite
-				r.writing, r.afterWrite = "", nil
-				keys := make([]state.PRKey, 0, len(queued))
-				if epoch == r.epoch && c.ViewerID(login) == viewer {
-					for k, requests := range queued {
-						if pr := e.prs[k]; pr != nil {
-							pr.rechecks = requests
-							keys = append(keys, k)
-						}
-					}
-				}
-				for _, finish := range flush {
-					finish()
-				}
-				prKeyOrder(keys)
-				e.dispatchRechecks(keys, e.clock.Now())
-				if len(keys) > 0 {
-					e.publishSnapshot("")
-				}
-			})
 			if err != nil && ctx.Err() == nil {
 				code := gh.ReadErrorCode(err)
-				e.send(func() { e.logf("reply discovery %s: %s", repo, code) })
+				failures[repo] = code
 				if code == "rate_limited" || c.ReadBlockedUntil("core").After(e.clock.Now()) {
 					break
 				}
 			}
 		}
 		e.send(func() {
+			for repo, code := range failures {
+				e.logf("reply discovery %s: %s", repo, code)
+			}
+			flush := r.afterWrite
+			r.writing, r.afterWrite = nil, nil
+			if epoch == r.epoch && c.ViewerID(login) == viewer {
+				for k, requests := range queued {
+					if pr := e.prs[k]; pr != nil {
+						pr.rechecks = requests
+					}
+				}
+			}
+			for _, finish := range flush {
+				finish()
+			}
+			// Resume due full reviews first, including those whose poll produced no commands.
+			e.dispatch(e.clock.Now())
+			e.publishSnapshot("")
 			r.cancel = nil
 			if r.timer == nil && !e.discovery.awaitingCoverage {
 				e.startReplies()

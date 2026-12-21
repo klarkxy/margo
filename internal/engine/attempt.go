@@ -150,7 +150,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		return
 	}
 	ra := pr.running
-	if ra.target != nil && result.Err == nil && ra.cause == "" && e.replies.writing == key.FullName() {
+	if ra.target != nil && result.Err == nil && ra.cause == "" && e.replies.writing[key.FullName()] {
 		e.replies.afterWrite = append(e.replies.afterWrite, func() { e.finishAttempt(key, id, result) })
 		return
 	}

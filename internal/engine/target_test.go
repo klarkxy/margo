@@ -407,3 +407,59 @@ func TestTargetMergedVersion(t *testing.T) {
 		t.Fatalf("merged version = %d", got)
 	}
 }
+
+func TestReplyWriterPushHandoff(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	h, _, actor, scan := setupRecheckInbox(t, sync.OnceFunc(func() { close(entered); <-release }))
+	defer unblock()
+	e := h.engine
+	k := state.NewPRKey("o", "r", 7)
+	scan(0)
+	actor(func() { e.executor = targetExecutor{h.exec} })
+	done := make(chan struct{})
+	go func() { defer close(done); scan(7) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("authorization never started")
+	}
+	actor(func() {
+		pr := e.prs[k]
+		pr.obs.HeadSHA = "next"
+		pr.obs.HeadSeenAt = h.clock.Now().Add(-time.Hour)
+		e.decideAndDispatch([]state.PRKey{k})
+		if !pr.ready || pr.running != nil || len(e.watchStarts) != 0 {
+			t.Errorf("review did not wait for inbox: %+v", pr.decision)
+		}
+	})
+	unblock()
+	<-done
+	a := h.awaitStarted()
+	if a.Head != "next" || a.Trigger != policy.TriggerWatch || len(a.Pending) != 2 {
+		t.Fatalf("head %s, trigger %s, evidence groups %d", a.Head, a.Trigger, len(a.Pending))
+	}
+	seen := map[int64]bool{}
+	for _, q := range a.Pending {
+		if q.Head != "same" || q.FindingID != "f2" {
+			t.Fatal(q)
+		}
+		seen[q.ID] = true
+	}
+	if !seen[29] || !seen[25] {
+		t.Fatal(seen)
+	}
+	draft := draftFor("o", "r", 7, "next")
+	draft.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen}}
+	h.finishAndWait(a.ID, ExecResult{Draft: draft, Usage: &state.Usage{Output: 17}})
+	actor(func() {
+		if len(e.pendingRechecks(k)) != 0 || len(e.watchStarts) != 1 {
+			t.Error("push did not consume both triggers once")
+		}
+		if g, r := e.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 17 || r != 17 {
+			t.Error(g, r)
+		}
+	})
+	assertSingleFinishedEvent(t, h.store, a.ID)
+	h.expectNoStart()
+}

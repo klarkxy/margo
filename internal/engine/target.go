@@ -78,7 +78,7 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 	}
 	for _, k := range keys {
 		pr := e.prs[k]
-		if pr == nil || e.replies.writing == k.FullName() || pr.ready || pr.running != nil || pr.publishing || len(pr.rechecks) == 0 {
+		if pr == nil || e.replies.writing[k.FullName()] || pr.ready || pr.running != nil || pr.publishing || len(pr.rechecks) == 0 {
 			continue
 		}
 		// Preflight clears ready while the due review still owns the evidence.

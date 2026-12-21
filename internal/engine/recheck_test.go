@@ -54,7 +54,10 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 				fmt.Fprint(w, `{`)
 				return
 			}
-			if n == 6 {
+			if n == 6 || n == 7 {
+				if n == 7 {
+					permissionBarrier[0]()
+				}
 				fmt.Fprint(w, `{"role_name":"maintain","user":{"id":43,"login":"alice"}}`)
 				return
 			}

@@ -324,7 +324,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		var pick *prState
 		for _, k := range keys {
 			pr := e.prs[k]
-			if !pr.ready || pr.running != nil || pr.publishing {
+			if !pr.ready || pr.running != nil || pr.publishing || e.replies.writing[k.FullName()] {
 				continue
 			}
 			if pr.preparedDetail() == nil && e.preflightClient() != nil && (len(e.preparing) >= slots || e.preparing[k.FullName()] != nil) {
