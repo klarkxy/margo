@@ -236,9 +236,9 @@ func exchange(parent context.Context, w io.WriteCloser, r io.Reader, request fra
 			// Arm escalation before writing to a potentially full pipe.
 			clock.cancel(err)
 			f := frame{Version: version, Request: request.Request, Kind: "cancel", Call: active}
-			if m.frame(f) == nil {
-				writeFrame(w, f)
-			}
+			// Each admitted exchange reserves one payload-free cancel (4 + header
+			// bytes) outside both IPC quotas. Preserve the original failure.
+			_ = writeFrame(w, f)
 		}
 		if pending != nil {
 			// A stuck callback cannot hold the process or directory indefinitely.

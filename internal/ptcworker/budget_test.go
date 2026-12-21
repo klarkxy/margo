@@ -252,3 +252,34 @@ func TestCancelAfterDone(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelWithExhaustedIPC(t *testing.T) {
+	// The run and probe consume the last ordinary byte. The reply must fail.
+	const used = int64(2*(4+header+len(`{}`)) + len("probe"))
+	for _, scope := range []string{"invocation", "review"} {
+		t.Run(scope, func(t *testing.T) {
+			l := defaults
+			if scope == "invocation" {
+				l.call.IPC = used
+			} else {
+				l.review.IPC = used
+			}
+			r := new(Review)
+			cmd := peer(t, "cooperate")
+			out, err := r.run(t.Context(), cmd, json.RawMessage(`{}`), echo(), l)
+			requireIsolation(t, err)
+			if out != nil || !errors.Is(err, ErrBudget) || !strings.Contains(err.Error(), scope+" IPC") {
+				t.Fatalf("got %s, %v", out, err)
+			}
+			if s := r.Stats(); s.IPC != used || s.Exhausted != 1 || s.Calls != 1 {
+				t.Fatal(s)
+			}
+			if _, err := os.Stat(cmd[4] + ".cancel"); err != nil {
+				t.Fatalf("missing cooperative cancellation: %v", err)
+			}
+			if len(workers) != 0 || len(callbacks) != 0 {
+				t.Fatal("permit leak")
+			}
+		})
+	}
+}

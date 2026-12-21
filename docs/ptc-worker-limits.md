@@ -23,7 +23,7 @@ The earlier of the parent deadline and 20 seconds covers startup and all phases.
 | Serialized `state` snapshots | 128 KiB | 512 KiB |
 | `done` payloads | 256 KiB | 1 MiB |
 
-The review allows four full investigations across all agents. The data allowance fits sixteen 256 KiB reads including arguments within that allowance. Extra IPC space covers control traffic, state and output. Snapshots are charged on every write including overwrites. P03 accounts for `state` and `script_error` frames in the supervisor only. The probe has no persistent state or script evaluator. Future adapters must send snapshots before committing them. Accepted work stays charged on failure to bound retries. Rejected charges are atomic and consume no partial quota. A fresh review starts at zero.
+The review allows four full investigations across all agents. The data allowance fits sixteen 256 KiB reads including arguments within that allowance. Extra IPC space covers ordinary framing, state and output. Each admitted invocation reserves one additional 23-byte cancel frame outside both IPC quotas. The watchdog bounds this single cleanup attempt. Snapshots are charged on every write including overwrites. P03 accounts for `state` and `script_error` frames in the supervisor only. The probe has no persistent state or script evaluator. Future adapters must send snapshots before committing them. Accepted work stays charged on failure to bound retries. Rejected charges are atomic and consume no partial quota. A fresh review starts at zero.
 
 ## Verification
 

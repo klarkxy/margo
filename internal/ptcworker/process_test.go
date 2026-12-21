@@ -47,7 +47,7 @@ func TestProcessReexecPeer(t *testing.T) {
 	case "cooperate":
 		send(call)
 		f, e := readFrame(os.Stdin)
-		if e == nil && f.Kind == "cancel" && f.Call == 1 {
+		if e == nil && f.Kind == "cancel" && f.Request == start.Request && f.Call == 1 {
 			os.WriteFile(marker+".cancel", nil, 0600)
 		}
 		os.Exit(0)
