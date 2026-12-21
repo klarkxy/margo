@@ -151,3 +151,25 @@ func TestPTCSourceScope(t *testing.T) {
 		}
 	}
 }
+
+func TestPTCSerializedLimit(t *testing.T) {
+	cfg := RunConfig{}
+	finish := func(raw ...json.RawMessage) *llm.ToolResult {
+		return cfg.NewPTCDelivery().Finish(t.Context(), "id", ptc.Result{Emits: raw}, nil).ToolResult
+	}
+	zero := json.RawMessage(`0`)
+	overhead := len(finish(zero).Content) - 1
+	for _, delta := range []int{0, 1} {
+		payload, _ := json.Marshal(strings.Repeat("x", ptcEmitLimit-overhead-2+delta))
+		if got := finish(payload); got.IsError != (delta > 0) {
+			t.Errorf("serialized size %d error=%v", ptcEmitLimit+delta, got.IsError)
+		}
+	}
+	many := make([]json.RawMessage, 600000)
+	for i := range many {
+		many[i] = zero
+	}
+	if !finish(many...).IsError {
+		t.Error("emit separators bypassed limit")
+	}
+}

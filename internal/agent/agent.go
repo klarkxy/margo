@@ -2,10 +2,12 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +50,7 @@ type RunConfig struct {
 	Logger          Logger
 	OnFirstResponse func()
 	OnReadPage      func(ReadPage)
+	onInlineRead    func(int, string, string, ReadPage)
 }
 
 const maxFormatRetries = 2
@@ -96,6 +99,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	cpModel := cfg.checkpointIdentity()
 
 	var messages []llm.Message
+	var inlineReads []InlineRead
 	var deltaUsage llm.Usage
 	var priorUsage llm.Usage
 	stats := Stats{ToolCalls: map[string]int{}}
@@ -105,6 +109,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 
 	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
+		inlineReads = slices.Clone(cfg.Resume.InlineReads)
 		priorUsage = cfg.Resume.PriorUsage
 		stats.Turns = cfg.Resume.CompletedTurns
 		for k, v := range cfg.Resume.ToolCalls {
@@ -122,6 +127,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 	}
 
+	if cfg.OnCheckpoint != nil {
+		cfg.onInlineRead = func(index int, id, text string, page ReadPage) {
+			inlineReads = append(inlineReads, InlineRead{Message: len(messages), Part: index, CallID: id, Digest: sha256.Sum256([]byte(text)), Page: page})
+		}
+	}
 	logged := len(messages)
 	cumulativeUsage := func() llm.Usage {
 		u := priorUsage
@@ -141,7 +151,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if cfg.OnCheckpoint == nil {
 			return
 		}
-		cfg.OnCheckpoint(buildTurnCheckpoint(
+		cp := buildTurnCheckpoint(
 			cpModel,
 			completedTurn,
 			baseHistoryLen,
@@ -150,7 +160,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			stats,
 			limitReminderUsed,
 			limitReminderActive,
-		))
+		)
+		cp.InlineReads = slices.Clone(inlineReads)
+		cfg.OnCheckpoint(cp)
 	}
 
 	var slowest time.Duration
@@ -313,7 +325,7 @@ func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, ca
 			return
 		}
 		if calls[i].Name == "run_code" {
-			results[i] = cfg.executePTC(ctx, calls[i], &remaining)
+			results[i] = cfg.executePTC(ctx, calls[i], i, &remaining)
 			return
 		}
 		results[i] = executeOne(ctx, cfg, calls[i])

@@ -28,7 +28,7 @@ type ptcExecutor interface {
 	ExecutePTC(context.Context, json.RawMessage, ptcworker.Host) (ptc.Result, error)
 }
 
-func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, remaining *int) (part llm.Part) {
+func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index int, remaining *int) (part llm.Part) {
 	defer func() {
 		if recover() != nil {
 			part = toolResultPart(*call, "PTC execution failed", true)
@@ -43,6 +43,7 @@ func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, remainin
 	}
 	d := cfg.NewPTCDelivery()
 	d.remaining = remaining
+	d.index = index
 	result, err := executor.ExecutePTC(ctx, call.Args, d.Host())
 	return d.Finish(ctx, call.ID, result, err)
 }
@@ -53,6 +54,7 @@ type PTCDelivery struct {
 	cfg                          RunConfig
 	sources                      map[string][]ReadWindow
 	remaining                    *int
+	index                        int
 	reads, incomplete, truncated int
 	finished                     bool
 }
@@ -181,15 +183,14 @@ func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, 
 	var out strings.Builder
 	out.WriteString(coverage + " Use native read_file for unverified evidence.\n")
 	var windows []ReadWindow
-	emitted := 0
+	limit := min(ptcEmitLimit, *d.remaining)
 	for _, raw := range result.Emits {
-		if len(raw) > ptcEmitLimit-emitted || len(raw)+1 > *d.remaining-out.Len() {
+		if len(raw) >= limit-out.Len() {
 			return fail("PTC output budget exceeded")
 		}
 		if !ptcText(raw) {
 			return fail("invalid or binary PTC output omitted")
 		}
-		emitted += len(raw)
 		for _, w := range d.sources[string(raw)] {
 			bounds := make([]int, len(w.Bounds))
 			for i, n := range w.Bounds {
@@ -206,7 +207,11 @@ func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, 
 	part := modelOutputWithWindows(ctx, d.cfg, &call, text, windows)
 	if len(windows) > 0 && d.cfg.OnReadPage != nil && !part.ToolResult.IsError && part.ToolResult.Content == text {
 		if store, ok := findTool(d.cfg.Tools, "read_result").(*OutputStore); ok && store.Head != "" {
-			d.cfg.OnReadPage(ReadPage{ID: rand.Text(), Head: store.Head, End: len(text), Windows: windows})
+			page := ReadPage{ID: rand.Text(), Head: store.Head, End: len(text), Windows: windows}
+			d.cfg.OnReadPage(page)
+			if d.cfg.onInlineRead != nil {
+				d.cfg.onInlineRead(d.index, id, text, page)
+			}
 		}
 	}
 	return part
