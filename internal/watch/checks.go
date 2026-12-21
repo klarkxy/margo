@@ -32,7 +32,7 @@ func (w *Watcher) HeadChecks(ctx context.Context, interval time.Duration, owner,
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	state, err := ghClient.HeadChecks(w.readContext(ctx), owner, repo, sha)
+	state, err := ghClient.HeadChecks(gh.WithReadClass(w.readContext(ctx), gh.ReadCI), owner, repo, sha)
 	if err != nil {
 		return gh.ChecksNone, err
 	}

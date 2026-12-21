@@ -286,21 +286,14 @@ func TestWorkbenchEmptyHeroQuickActionsNavigate(t *testing.T) {
 	}
 }
 
-func TestReposPageAuthorRolesFoldedUnderMoreRules(t *testing.T) {
+func TestReposPageAuthorRolesVisibleByDefault(t *testing.T) {
 	cfg := store.DefaultConfig()
 	m, _ := phaseBFixture(t, cfg)
 	m.SetActivePage(PageRepos)
 	m.repoTab = reposScope
 	view := ui.NewTester(m.View, 1180, 900)
-	if view.HasText(m.Text("cfgAuthors")) {
-		t.Fatal("author roles should be folded under Advanced by default")
-	}
-	if err := view.Click(m.Text("advancedToggle")); err != nil {
-		t.Fatalf("click Advanced toggle: %v", err)
-	}
-	view.Frame()
-	if !view.HasText(m.Text("cfgAuthors")) {
-		t.Fatalf("author roles missing after expanding Advanced: %q", view.Texts())
+	if !view.HasText(m.Text("cfgAuthors")) || !view.HasText(m.Text("repoRolesDefault")) {
+		t.Fatalf("author choices missing from scope page: %q", view.Texts())
 	}
 }
 

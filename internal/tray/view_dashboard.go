@@ -444,7 +444,6 @@ func noAccessOrPending(access gh.AccessState) bool {
 }
 
 func repoAccessActionable(status gh.RepoAccess) bool {
-
 	return status.Blocked || noAccessOrPending(status.ReadPulls) || noAccessOrPending(status.WriteReview)
 }
 
@@ -526,15 +525,55 @@ func (m *Model) renderConfigNotices(c *ui.Context, pal palette, notices []store.
 	})
 }
 
-func (m *Model) restoreRepoList(back *repoReturnState, d discoveryRead, legacy []repoRow) {
-	m.repoReturn = nil
-	m.repoQuery, m.repoShortcutQuery = back.query, back.shortcut
-	m.inventoryFilter, m.repoDetailScroll.Y = back.filter, back.scrollY
-	key := store.RepoKey(back.name)
-	found := len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, key)) > 0 ||
-		slices.ContainsFunc(d.inventory.Repos, func(r api.WatchRepo) bool { return store.RepoKey(r.Name) == key }) ||
-		slices.ContainsFunc(legacy, func(r repoRow) bool { return store.RepoKey(r.Name) == key })
-	m.SetExpanded("inventory:"+key, found)
+func (m *Model) repoTarget(name string, d discoveryRead, legacy []repoRow) (found, visible bool) {
+	key := store.RepoKey(name)
+	if missingWatchRoute(d.err) {
+		found = slices.ContainsFunc(legacy, func(r repoRow) bool { return store.RepoKey(r.Name) == key })
+		return found, found && strings.Contains(key, store.RepoKey(m.repoQuery))
+	}
+	for _, r := range d.inventory.Repos {
+		if store.RepoKey(r.Name) == key {
+			return true, len(selectInventory([]api.WatchRepo{r}, m.inventoryFilter, m.repoQuery).rows) > 0
+		}
+	}
+	for _, r := range repoRows(m.cfgForm, nil) {
+		if store.RepoKey(r.Name) == key {
+			return true, stagedMatches(r, m.inventoryFilter) && strings.Contains(key, store.RepoKey(m.repoQuery))
+		}
+	}
+	return false, false
+}
+
+func (m *Model) resumeRepoList(c *ui.Context, pal palette, d discoveryRead, legacy []repoRow) {
+	if m.repoMissing != "" {
+		if found, _ := m.repoTarget(m.repoMissing, d, legacy); found {
+			m.repoMissing = ""
+		}
+	}
+	back := m.repoResume
+	if back == nil {
+		return
+	}
+	if m.repoQuery != back.query || m.inventoryFilter != back.filter {
+		m.repoResume = nil
+		return
+	}
+	found, visible := m.repoTarget(back.name, d, legacy)
+	if !missingWatchRoute(d.err) && (d.err != nil || !found && (d.inventory.State != "complete" || d.updating)) {
+		return
+	}
+	m.SetExpanded("inventory:"+store.RepoKey(back.name), visible)
+	if found && !visible {
+		ui.Row(c).FillWidth().Wrap().Padding(6, 12, 6, 12).Gap(6).Children(func() {
+			ui.Text(c, fmt.Sprintf(m.Text("repoFilteredTarget"), back.name)).FontSize(12).TextColor(pal.TextMuted)
+			if uiButtonSmall(c, m.Text("repoShowTarget"), btnSecondary).Clicked() {
+				m.openRepoList(back.name)
+			}
+		})
+		return
+	}
+	m.repoResume = nil
+	m.repoDetailScroll.Y = back.scrollY
 	if !found {
 		m.repoMissing = back.name
 		m.repoScroll.Y = 0
@@ -554,17 +593,8 @@ func (m *Model) reposPage(c *ui.Context) {
 		savedMsg = m.Text("cfgApplied")
 	}
 
-	roleLabelMap := map[string]string{
-		"OWNER":                  m.Text("roleOwner"),
-		"MEMBER":                 m.Text("roleMember"),
-		"COLLABORATOR":           m.Text("roleCollab"),
-		"CONTRIBUTOR":            m.Text("roleContrib"),
-		"FIRST_TIME_CONTRIBUTOR": m.Text("roleFirstContrib"),
-		"FIRST_TIMER":            m.Text("roleFirstTimer"),
-		"NONE":                   m.Text("roleNone"),
-	}
-
 	discovery := m.discoverySnapshot()
+	discovery.inventory.Paused = discovery.inventory.Paused || status.Paused
 	snap, _ := m.ConfigAndMetrics()
 	var legacy []repoRow
 	if missingWatchRoute(discovery.err) && (m.repoTab == reposList || m.repoReturn != nil) {
@@ -580,37 +610,45 @@ func (m *Model) reposPage(c *ui.Context) {
 			})
 		}
 		if m.repoTab == reposList {
-			m.restoreRepoList(back, discovery, legacy)
+			m.repoReturn, m.repoResume = nil, back
+			m.repoQuery, m.repoShortcutQuery, m.inventoryFilter = back.query, back.shortcut, back.filter
 		}
 	}
-	if m.repoTab != reposList {
+	if m.repoTab == reposList && ready {
+		m.resumeRepoList(c, pal, discovery, legacy)
+	} else if m.repoTab != reposList {
 		m.repoMissing = ""
 	}
-	content := func() {
+	showConfigState := func() {
+		notices := m.ConfigNotices()
+		activeRevision := snap.ActiveRevision != "" && (snap.ActiveRevision != snap.Revision || len(snap.Issues) > 0)
+		if activeRevision || len(snap.Issues) > 0 || len(notices) > 0 {
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
+				if activeRevision {
+					ui.Text(c, fmt.Sprintf(m.Text("repoActiveRevision"), snap.ActiveRevision)).TextColor(pal.TextMuted).FontSize(12)
+				}
+				for _, issue := range snap.Issues {
+					ui.Text(c, issue.Field+": "+issue.Message).TextColor(pal.Danger).FontSize(12)
+				}
+				m.renderConfigNotices(c, pal, notices)
+			})
+		}
+
+		if !ready || freshness.err != nil {
+			m.renderConfigLoadState(c, freshness, path, ready)
+		}
+	}
+	content := func(split bool) {
 		ui.Column(c).Key("page:repos").Padding(24, 24, 24, 24).Gap(10).Transition(uiPanelTransition).Children(func() {
 			if m.repoMissing != "" {
 				ui.Text(c, fmt.Sprintf(m.Text("repoReturnMissing"), m.repoMissing)).FontSize(13).TextColor(pal.Warning)
 			}
-			notices := m.ConfigNotices()
-			activeRevision := snap.ActiveRevision != "" && (snap.ActiveRevision != snap.Revision || len(snap.Issues) > 0)
-			if activeRevision || len(snap.Issues) > 0 || len(notices) > 0 {
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					if activeRevision {
-						ui.Text(c, fmt.Sprintf(m.Text("repoActiveRevision"), snap.ActiveRevision)).TextColor(pal.TextMuted).FontSize(12)
-					}
-					for _, issue := range snap.Issues {
-						ui.Text(c, issue.Field+": "+issue.Message).TextColor(pal.Danger).FontSize(12)
-					}
-					m.renderConfigNotices(c, pal, notices)
-				})
-			}
-
+			showConfigState()
 			if m.repoTab == reposList && missingWatchRoute(discovery.err) {
 				ui.Text(c, m.discoveryState(discovery)).FontSize(12).TextColor(pal.TextMuted)
-				m.repoAccessPanel(c, status.RepoAccess)
-			}
-			if !ready || freshness.err != nil {
-				m.renderConfigLoadState(c, freshness, path, ready)
+				if !split {
+					m.repoAccessPanel(c, status.RepoAccess)
+				}
 			}
 			if !ready {
 				return
@@ -627,10 +665,10 @@ func (m *Model) reposPage(c *ui.Context) {
 						drawPanel(p, r, pal.Surface, pal.Border)
 					}).Children(func() {
 						m.ownerField(c, pal)
-						ui.Text(c, m.Text("cfgOwnersHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+						m.sourceList(c, pal, discovery)
 					})
 				case reposScope:
-					m.repoWatchScope(c, pal, roleLabelMap)
+					m.repoWatchScope(c, pal, discovery)
 				case reposRoutes:
 					m.configRepoExceptions(c, pal)
 					m.runPreviewPanel(c, pal)
@@ -638,30 +676,54 @@ func (m *Model) reposPage(c *ui.Context) {
 					if missingWatchRoute(discovery.err) {
 						m.repositoryList(c, pal, legacy)
 					} else {
-						m.inventoryList(c, pal, discovery, status.RepoAccess)
+						m.inventoryList(c, pal, discovery, status.RepoAccess, split)
 					}
 				}
 			})
 		})
 	}
 	if m.repoTab == reposList && ready {
-		auth, loaded, _, busy, legacyAuth, _, _ := m.gitHubAuthSnapshot()
 		login := discovery.inventory.Login
-		if busy || snap.RestartRequired || freshness.err != nil ||
-			status.Health != nil && status.Health.PollSummary != nil && status.Health.PollSummary.FailureKind == "identity" ||
-			snap.ActiveGitHubUser != "" && !strings.EqualFold(snap.ActiveGitHubUser, login) ||
-			loaded && !legacyAuth && (auth.IdentityError != "" || auth.RestartRequired || auth.VerifiedLogin == "" || !strings.EqualFold(auth.VerifiedLogin, login)) {
-			discovery.inventory.Login = ""
-			status.RepoAccess = nil
+		fallback := missingWatchRoute(discovery.err)
+		auth, loaded, _, busy, legacyAuth, _, loadErr := m.gitHubAuthSnapshot()
+		verified := loaded && !legacyAuth && loadErr == ""
+		if fallback {
+			login = snap.ActiveGitHubUser
+			if login == "" && verified {
+				login = auth.VerifiedLogin
+			}
 		}
-		m.repoPanes(c, pal, discovery, legacy, status.RepoAccess, canSave, content)
+		mismatch := verified && !strings.EqualFold(auth.VerifiedLogin, login)
+		if mismatch && auth.VerifiedLogin != "" && login != "" && !busy {
+			m.refreshRepoIdentity(login)
+		}
+		if busy || snap.RestartRequired || freshness.err != nil || status.Health != nil && status.Health.PollSummary != nil && status.Health.PollSummary.FailureKind == "identity" || snap.ActiveGitHubUser != "" && !strings.EqualFold(snap.ActiveGitHubUser, login) || verified && (auth.IdentityError != "" || auth.RestartRequired || mismatch) {
+			login = ""
+		}
+		discovery.inventory.Login = login
+		if login == "" {
+			status.RepoAccess = nil
+			discovery.inventory.Repos = slices.Clone(discovery.inventory.Repos)
+			for i, r := range discovery.inventory.Repos {
+				discovery.inventory.Repos[i] = api.WatchRepo{Name: r.Name, WatchMode: r.WatchMode, InScope: r.InScope, Sources: r.Sources, Scan: "pending_discovery"}
+			}
+		} else {
+			var filtered []gh.RepoAccess
+			for _, a := range status.RepoAccess {
+				if strings.EqualFold(a.Reviewer, login) || (!fallback && a.Reviewer == "") {
+					filtered = append(filtered, a)
+				}
+			}
+			status.RepoAccess = filtered
+		}
+		m.repoPanes(c, pal, discovery, legacy, status.RepoAccess, canSave, content, showConfigState)
 	} else {
-		ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).MinHeight(0).Background(pal.Canvas).Children(content)
+		ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).MinHeight(0).Background(pal.Canvas).Children(func() { content(false) })
 	}
 	m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
 }
 
-func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[string]string) {
+func (m *Model) repoWatchScope(c *ui.Context, pal palette, discovery discoveryRead) {
 	ui.Column(c).
 		FillWidth().
 		Padding(14, 16, 14, 16).
@@ -670,62 +732,51 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
 		Children(func() {
+			ui.Text(c, m.Text("repoScopeGlobal")).FillWidth().FontSize(14).Bold().TextColor(pal.Accent)
 			ui.Column(c).FillWidth().Gap(6).Children(func() {
-				ui.Text(c, m.Text("cfgWho")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				prevWho := m.cfgForm.WatchWhoIdx
-				uiSegmented(c, &m.cfgForm.WatchWhoIdx, []string{
-					m.Text("whoMine"),
-					m.Text("whoReq"),
-					m.Text("discoveryAllAuthors"),
-				}, "repos-who-seg")
-				if m.cfgForm.WatchWhoIdx != prevWho {
-					m.stageConfigEdit()
+				ui.Text(c, m.Text("cfgWho")).FillWidth().FontSize(14).Bold().TextColor(pal.Text)
+				account := m.Text("repoScopePending")
+				if discovery.err != nil {
+					account = m.Text("serviceUnknownVersion") + " · " + m.discoveryState(discovery)
+				} else if login := strings.TrimSpace(discovery.inventory.Login); login != "" {
+					account = "@" + login
 				}
+				ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), account)).FillWidth().FontSize(12).TextColor(pal.TextMuted)
+				ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+					for i, key := range []string{"whoMine", "whoReq", "discoveryAllAuthors"} {
+						active := m.cfgForm.WatchWhoIdx == i
+						if uiButtonChoice(c, m.Text(key), active).Clicked() && !active {
+							m.cfgForm.WatchWhoIdx = i
+							m.stageConfigEdit()
+						}
+					}
+				})
 				m.whoRoleNote(c, pal)
 			})
-
 			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-
-			// Which author roles qualify.
-			showAdvRules := m.advRepoRulesOpen || !m.cfgForm.usesDefaultAuthors() || m.roleRepairPending()
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				if uiDisclosure(c, m.Text("advancedToggle"), showAdvRules).Clicked() {
-					m.advRepoRulesOpen = !m.advRepoRulesOpen
-				}
-				ui.Spacer(c)
-			})
-
-			if showAdvRules {
-				ui.Column(c).FillWidth().Gap(7).Children(func() {
-					ui.Text(c, m.Text("cfgAuthors")).FontSize(12).Bold().TextColor(pal.TextMuted)
-					m.roleMode(c, pal)
-					ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-						for _, role := range allDisplayRoles(m.cfgForm.WatchAuthors) {
-							role := role
-							lbl := roleLabelMap[role]
-							if lbl == "" {
-								lbl = role
+			ui.Column(c).FillWidth().Gap(7).Children(func() {
+				ui.Text(c, m.Text("cfgAuthors")).FillWidth().FontSize(14).Bold().TextColor(pal.Text)
+				m.roleMode(c, pal)
+				ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+					for _, role := range allDisplayRoles(m.cfgForm.WatchAuthors) {
+						active := hasCSVRole(m.cfgForm.WatchAuthors, role)
+						if uiButtonChoice(c, m.roleLabel(role), active).Clicked() {
+							m.customAuthorSelection = false
+							m.cfgForm.ConfirmRoleRepair = false
+							m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
+							if m.cfgForm.usesDefaultAuthors() {
+								m.cfgForm.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
 							}
-							active := hasCSVRole(m.cfgForm.WatchAuthors, role)
-							if uiButtonChoice(c, lbl, active).Clicked() {
-								m.cfgForm.ConfirmRoleRepair = false
-								m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
-								if m.cfgForm.usesDefaultAuthors() {
-									m.cfgForm.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
-								}
-								m.stageConfigEdit()
-							}
+							m.stageConfigEdit()
 						}
-					})
+					}
 				})
-			}
-
+			})
 			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-
 			// Effective scope summary.
 			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				ui.Text(c, m.Text("repoScopeSummaryLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				ui.Text(c, m.repoScopeSummary()).FontSize(12).TextColor(pal.TextMuted)
+				ui.Text(c, m.repoScopeSummary()).FillWidth().FontSize(12).TextColor(pal.TextMuted)
 			})
 		})
 }
@@ -749,7 +800,7 @@ func (m *Model) configRepoExceptions(c *ui.Context, pal palette) {
 func (m *Model) whoRoleNote(c *ui.Context, pal palette) {
 	keys := []string{"whoMineHint", "whoReqHint", "whoAllHint"}
 	idx := max(0, min(m.cfgForm.WatchWhoIdx, len(keys)-1))
-	ui.Text(c, m.Text(keys[idx])).FontSize(12).TextColor(pal.TextMuted)
+	ui.Text(c, m.Text(keys[idx])).FillWidth().FontSize(12).TextColor(pal.TextMuted)
 }
 
 func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
@@ -798,6 +849,19 @@ func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 		return
 	}
 	m.repoListRows(c, pal, rows)
+}
+
+func (m *Model) repoWatchSelector(c *ui.Context, pal palette, index *int, key string) {
+	ui.Text(c, m.Text("repoWatchMode")).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
+	labels := make([]string, len(repoWatchModes))
+	for i, mode := range repoWatchModes {
+		labels[i] = m.modeLabel(mode)
+	}
+	uiSegmentedCompact(c, index, labels, key)
+}
+
+func (m *Model) showRepoWatchImpact(c *ui.Context, pal palette, name, mode, reason string) {
+	ui.Text(c, m.Text("discoveryAfter")+": "+m.repoWatchImpact(name, mode, reason)).FontSize(12).TextColor(pal.Accent)
 }
 
 func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
@@ -858,23 +922,13 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 						}
 					})
 				}
-				modeIdx := 0
-				switch row.Mode {
-				case store.RepoWatchInclude:
-					modeIdx = 1
-				case store.RepoWatchExclude:
-					modeIdx = 2
-				}
+				modeIdx := slices.Index(repoWatchModes, row.Mode)
 				prevModeIdx := modeIdx
-				ui.Text(c, m.Text("repoWatchMode")).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
-				uiSegmented(c, &modeIdx, []string{
-					m.Text("repoWatchInherit"),
-					m.Text("repoWatchInclude"),
-					m.Text("repoWatchExclude"),
-				}, "repo-watch-mode:"+row.Name)
+				m.repoWatchSelector(c, pal, &modeIdx, "repo-watch-mode:"+row.Name)
 				if modeIdx != prevModeIdx {
 					repo = m.ensureRepoConfig(row)
 					m.applyRepoWatchMode(repo, modeIdx)
+					row.Mode = repo.EffectiveWatchMode()
 				}
 				if row.Inventory {
 					ui.Spacer(c)
@@ -896,8 +950,11 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 			}
 			if invalidName {
 				rename = m.repoNameRepair(c, pal, row.Index)
-			} else if !row.Inventory {
-				m.pickerScope(c, pal, row.Name)
+			} else {
+				m.showRepoWatchImpact(c, pal, row.Name, row.Mode, m.inheritedRepoReason(row.Name))
+				if !row.Inventory {
+					m.pickerScope(c, pal, row.Name)
+				}
 			}
 			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchExclude {
 				key := "repoRemovalOutside"

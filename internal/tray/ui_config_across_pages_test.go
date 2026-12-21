@@ -556,7 +556,7 @@ func TestUIConfigLocateJumpsByFieldType(t *testing.T) {
 		needsFocus bool
 		prepare    func()
 	}{
-		{"watch.authors", PageRepos, -1, func() bool { return m.repoTab == reposScope && m.advRepoRulesOpen }, false, nil},
+		{"watch.authors", PageRepos, -1, func() bool { return m.repoTab == reposScope }, false, nil},
 		{"watch.owners", PageRepos, -1, func() bool { return m.repoTab == reposDiscovery }, true, nil},
 		{"repos.acme/app.timeout", PageRepos, -1, func() bool { return m.repoMoreOpen["acme/app"] && m.repoQuery == "acme/app" }, true, nil},
 		{"provider.url.svc", PageConfig, ConfigSubModel, func() bool {

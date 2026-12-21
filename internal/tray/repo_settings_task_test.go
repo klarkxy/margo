@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"errors"
 	"fmt"
 	"image/png"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -37,9 +39,13 @@ func TestRepoTaskShots(t *testing.T) {
 	}
 	for _, lang := range []string{"zh", "ja", "en"} {
 		for _, size := range [][2]int{{1164, 751}, {480, 750}, {360, 550}} {
-			for name, tab := range map[string]int{"list": reposList, "discovery": reposDiscovery, "scope": reposScope, "routes": reposRoutes} {
+			for name, tab := range map[string]int{"filtered": reposList, "list": reposList, "discovery": reposDiscovery, "scope": reposScope, "routes": reposRoutes} {
 				m, _ := repoTaskFixture(t, lang)
 				m.repoTab = tab
+				if name == "filtered" {
+					m.inventoryFilter = inventoryIssues
+					m.repoResume = &repoReturnState{name: "klarkxy/margo", filter: inventoryIssues}
+				}
 				w, h := size[0], size[1]
 				img := ui.Render(m.View, w, h, 1)
 				file, err := os.Create(filepath.Join(dir, fmt.Sprintf("r01-%s-%s-%dx%d.png", lang, name, w, h)))
@@ -61,6 +67,7 @@ func TestRepoTaskShots(t *testing.T) {
 func TestRepoSettingsTaskNavigation(t *testing.T) {
 	t.Run("default model shortcut", func(t *testing.T) {
 		m, _ := repoTaskFixture(t, "en")
+		m.openRepoSettings("klarkxy/margo", reposScope)
 		m.navigate(navModels)
 		v := ui.NewTester(m.View, 1164, 751)
 		v.Frame()
@@ -68,7 +75,7 @@ func TestRepoSettingsTaskNavigation(t *testing.T) {
 			t.Fatal(err)
 		}
 		v.Frame()
-		if m.ActivePage() != PageRepos || m.repoTab != reposRoutes || !v.HasText(m.Text("routesSectionTitle")) {
+		if m.ActivePage() != PageRepos || m.repoTab != reposRoutes || v.HasText(m.Text("repoBackToList")) || !v.HasText(m.Text("routesSectionTitle")) {
 			t.Fatal("model shortcut missed repository exceptions")
 		}
 	})
@@ -104,7 +111,6 @@ func TestRepoSettingsTaskNavigation(t *testing.T) {
 		cfg := store.DefaultConfig()
 		cfg.People = []store.PersonConfig{{Login: "alice", Effort: "high"}}
 		m, _ := discoveryT10Fixture(t, cfg, discoveryF58(false))
-		m.advRepoRulesOpen = true
 		v := ui.NewTester(m.View, 1164, 2100)
 		for _, tc := range []struct {
 			field string
@@ -237,5 +243,90 @@ func testRepoTaskReturn(t *testing.T) {
 	click("repoBackToList")
 	if m.repoTab != reposList || m.repoQuery != "" || m.IsExpanded("inventory:"+name) || !v.HasText(fmt.Sprintf(m.Text("repoReturnMissing"), name)) {
 		t.Fatalf("missing repository not explained: %q", v.Texts())
+	}
+
+	m.mu.Lock()
+	m.discovery.inventory = *discoveryF58(false)
+	m.mu.Unlock()
+	v.Frame()
+	if v.HasText(fmt.Sprintf(m.Text("repoReturnMissing"), name)) {
+		t.Fatal("stale removal notice")
+	}
+}
+
+func TestRepoReturnHiddenDraft(t *testing.T) {
+	const name = "team/draft"
+	m, _ := repoTaskFixture(t, "en")
+	m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{Name: name, WatchMode: store.RepoWatchInclude})
+	m.stageConfigEdit()
+	m.repoQuery, m.inventoryFilter = "other", inventoryAll
+	m.openRepoSettings(name, reposRoutes)
+	v := ui.NewTester(m.View, 360, 550)
+	v.Frame()
+	if err := v.Click(m.Text("repoBackToList")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if m.repoQuery != "other" || v.HasText(m.Text("pickerEditRoutes")) {
+		t.Fatal("return ignored the saved search")
+	}
+	if err := v.Click(m.Text("repoShowTarget")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if !v.HasText(name) || !v.HasText(m.Text("pickerEditRoutes")) {
+		t.Fatal("draft editor did not reopen")
+	}
+}
+
+func TestRepoReturnRefresh(t *testing.T) {
+	const name = "team/project"
+	for _, offline := range []bool{true, false} {
+		t.Run(fmt.Sprintf("offline=%t", offline), func(t *testing.T) {
+			inv := discoveryF58(false)
+			inv.Repos = []api.WatchRepo{{Name: name, Scan: "failed", InScope: true}}
+			m, _ := discoveryT10Fixture(t, store.DefaultConfig(), inv)
+			m.repoQuery, m.inventoryFilter = "project", inventoryIssues
+			m.SetExpanded("inventory:"+name, true)
+			v := ui.NewTester(m.View, 1164, 751)
+			v.Frame()
+			v.Scroll(600, 480, 0, 70)
+			v.Frame()
+			pos := visibleLabel(t, v, m.Text("pickerEditRoutes"), 1164, 751)
+			click := func(k string) {
+				t.Helper()
+				if err := v.Click(m.Text(k)); err != nil {
+					t.Fatal(err)
+				}
+				v.Frame()
+			}
+			click("pickerEditRoutes")
+			m.mu.Lock()
+			if offline {
+				m.discovery = discoveryRead{err: errors.New("offline")}
+			} else {
+				m.discovery.inventory.Repos = []api.WatchRepo{{Name: name, InScope: true, Scan: "success"}}
+			}
+			m.mu.Unlock()
+			click("repoBackToList")
+			if m.repoQuery != "project" || m.inventoryFilter != inventoryIssues || v.HasText(fmt.Sprintf(m.Text("repoReturnMissing"), name)) {
+				t.Fatal("return lost filter or reported a false removal")
+			}
+			if offline {
+				m.mu.Lock()
+				m.discovery = discoveryRead{inventory: *inv}
+				m.mu.Unlock()
+				v.Frame()
+				v.Frame()
+				if got := visibleLabel(t, v, m.Text("pickerEditRoutes"), 1164, 751); got.Y != pos.Y {
+					t.Fatalf("position changed %v -> %v", pos, got)
+				}
+			} else {
+				click("repoShowTarget")
+				if !v.HasText(name) || !v.HasText(m.Text("pickerEditRoutes")) {
+					t.Fatal("target editor hidden")
+				}
+			}
+		})
 	}
 }

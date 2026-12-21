@@ -118,7 +118,7 @@ func TestRateLimitRecordsLastResponse(t *testing.T) {
 	}
 }
 
-func TestTokenRefreshRetriesOnceWithSameBody(t *testing.T) {
+func TestTokenRefreshDoesNotReplayWrite(t *testing.T) {
 	var calls atomic.Int32
 	var authorizations []string
 	var bodies []string
@@ -140,6 +140,14 @@ func TestTokenRefreshRetriesOnceWithSameBody(t *testing.T) {
 	client.TokenFunc = func(context.Context) (string, error) { return "new-token", nil }
 	var out struct {
 		OK bool `json:"ok"`
+	}
+	err := client.do(t.Context(), http.MethodPost, "/repos/o/r/thing", map[string]string{"body": "same"}, &out)
+	var api *APIError
+	if !errors.As(err, &api) || api.Status != 401 || calls.Load() != 1 {
+		t.Fatalf("first write: calls=%d err=%v", calls.Load(), err)
+	}
+	if _, ok := ReadFailureOf(err); ok {
+		t.Fatal("write reported as read failure")
 	}
 	if err := client.do(context.Background(), http.MethodPost, "/repos/o/r/thing", map[string]string{"body": "same"}, &out); err != nil {
 		t.Fatal(err)
@@ -820,7 +828,7 @@ func TestListOwnerReposProbeFailureIsFatal(t *testing.T) {
 	}
 }
 
-func TestVerifyIdentityRetriesAfterSelfRefresh401(t *testing.T) {
+func TestVerifyIdentityUsesRefreshedTokenOnNextCall(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Header.Get("Authorization") {
 		case "Bearer new-token":
@@ -835,6 +843,9 @@ func TestVerifyIdentityRetriesAfterSelfRefresh401(t *testing.T) {
 	c.User = "me"
 	c.Token = "old-token"
 	c.TokenFunc = func(ctx context.Context) (string, error) { return "new-token", nil }
+	if _, err := c.VerifyIdentity(t.Context()); err == nil {
+		t.Fatal("expected initial 401")
+	}
 	login, err := c.VerifyIdentity(context.Background())
 	if err != nil {
 		t.Fatal(err)

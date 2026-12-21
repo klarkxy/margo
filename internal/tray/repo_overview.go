@@ -10,9 +10,9 @@ import (
 )
 
 type repoOverviewPolicy struct {
-	mode, scope, destination             string
-	roles                                string
-	empty, excluded, autoPost, inherited bool
+	mode, scope, destination   string
+	roles                      string
+	empty, autoPost, inherited bool
 }
 
 func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy {
@@ -30,18 +30,12 @@ func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy
 	if roles == nil {
 		roles = store.DefaultWatchAuthors()
 	}
-	roleKeys := map[string]string{
-		"OWNER": "roleOwner", "MEMBER": "roleMember", "COLLABORATOR": "roleCollab",
-		"CONTRIBUTOR": "roleContrib", "FIRST_TIME_CONTRIBUTOR": "roleFirstContrib",
-		"FIRST_TIMER": "roleFirstTimer", "NONE": "roleNone",
-	}
 	var labels []string
 	for _, role := range roles {
-		key := roleKeys[strings.ToUpper(strings.TrimSpace(role))]
-		if key == "" {
-			key = "overviewInvalidRole"
+		if role != strings.TrimSpace(role) || !store.IsGitHubAuthorRole(role) {
+			return repoOverviewPolicy{inherited: repo == nil || repo.AutoPost == nil, mode: mode, scope: m.Text("overviewInvalidRole") + " · " + m.Text("repoRolesEmpty"), destination: destination, autoPost: autoPost, empty: true}
 		}
-		labels = append(labels, m.Text(key))
+		labels = append(labels, m.roleLabel(strings.ToUpper(role)))
 	}
 	scope := m.Text("repoRolesEmpty")
 	if len(labels) > 0 {
@@ -53,35 +47,34 @@ func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy
 			scope = m.Text(who) + " · " + labels[0]
 		}
 	}
-	return repoOverviewPolicy{
-		empty: len(labels) == 0, excluded: mode == store.RepoWatchExclude,
-		mode: m.modeLabel(mode), scope: scope, roles: strings.Join(labels, ", "),
-		destination: destination, autoPost: autoPost, inherited: repo == nil || repo.AutoPost == nil,
-	}
+	return repoOverviewPolicy{inherited: repo == nil || repo.AutoPost == nil, autoPost: autoPost, empty: len(labels) == 0, mode: mode, scope: scope, destination: destination, roles: strings.Join(labels, ", ")}
 }
 
-func (m *Model) legacyOverview(c *ui.Context, pal palette, row repoRow) {
+func fallbackOverviewRow(row repoRow, legacy bool) api.WatchRepo {
 	r := api.WatchRepo{Name: row.Name, InScope: row.Watched, Scan: "legacy", Sources: []string{"config"}}
 	if row.Status == repoRowWatchedByOwner {
 		r.Sources = []string{"owner"}
 	}
-	if row.Preview || !missingWatchRoute(m.discoverySnapshot().err) {
+	if row.Preview || !legacy {
 		r.Scan = "pending_discovery"
 		r.InScope = false
 	}
-	m.repoOverview(c, pal, r, row, api.WatchInventory{}, false)
+	return r
 }
 
 func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row repoRow, inv api.WatchInventory, accessBlocked bool) {
 	current := m.overviewPolicy(r.Name, m.cfgBase)
-	if r.WatchMode != "" {
-		current.mode = m.modeLabel(r.WatchMode)
+	if r.WatchMode != "" || r.ScopeReason == "config_conflict" {
+		current.mode = r.WatchMode
 	}
 	after := current
+	afterInScope := r.InScope
 	if m.cfgDirty {
 		f := m.cfgForm
 		draft := store.Config{Repos: f.Repos, Watch: f.repoWatchConfig()}
-		draft.Watch.Who = whoValues[f.WatchWhoIdx]
+		if f.WatchWhoIdx >= 0 && f.WatchWhoIdx < len(whoValues) {
+			draft.Watch.Who = whoValues[f.WatchWhoIdx]
+		}
 		if !f.usesDefaultAuthors() {
 			draft.Watch.Authors = append([]string{}, splitCSV(f.WatchAuthors)...)
 		}
@@ -91,31 +84,34 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 			current.scope += " · " + current.roles
 			after.scope += " · " + after.roles
 		}
-		if len(row.ConfigIndices) > 1 {
-			after.mode = m.Text("discovery_config_conflict")
+		owner, _, _ := strings.Cut(r.Name, "/")
+		if len(row.ConfigIndices) > 1 || !store.ValidRepoName(r.Name) {
+			after.mode = ""
+		}
+		if after.mode != current.mode || (after.mode == store.RepoWatchInherit && draft.Watch.HasOwner(owner) != m.cfgBase.Watch.HasOwner(owner)) {
+			afterInScope = after.mode == store.RepoWatchInclude || (after.mode == store.RepoWatchInherit && m.inheritedRepoReason(r.Name) == "owner")
 		}
 	}
-	if inv.Login == "" {
-		r.ReadPulls, r.WriteReview = "", ""
-	}
-	writeDenied := r.WriteReview == "no_access" || r.WriteReview == "pending_invitation"
-	blocked := accessBlocked || inv.Login == "" || scanDenied(r) || inv.Paused || inv.State == "paused" || r.AutoHoldReason != "" || writeDenied
+	writeLimited := r.WriteReview == "no_access" || r.WriteReview == "pending_invitation"
+	blocked := (inv.ConfigRevision != "" && inv.ConfigRevision != m.cfgRevision) || scanDenied(r) || inv.Paused || inv.State == "paused" || r.AutoHoldReason != ""
 	qualify := func(p *repoOverviewPolicy, excluded bool) {
 		if current.inherited != after.inherited && p.inherited {
 			p.destination = fmt.Sprintf(m.Text("repoPostGlobal"), p.destination)
 		}
-		if blocked || excluded || p.empty {
+		if blocked || excluded || p.empty || (p.autoPost && (inv.Login == "" || accessBlocked || writeLimited)) {
 			p.destination = m.Text("overviewInactive") + " · " + p.destination
 		}
 	}
 	qualify(&current, !r.InScope)
-	qualify(&after, (m.cfgDirty && after.excluded) || (!r.InScope && after.mode == current.mode))
+	qualify(&after, !afterInScope)
 	state := m.Text("discoveryWatched")
 	if !r.InScope {
 		state = m.Text("discoveryExcluded")
-		if r.ScopeReason != "" {
+		if r.ScopeReason == "pending_discovery" {
+			state = m.Text("overviewUnknown")
+		} else if r.ScopeReason != "" {
 			state += " · " + m.discoveryLabel(r.ScopeReason)
-		} else if r.Scan == "pending_discovery" || r.Scan == "legacy" && row.Mode != store.RepoWatchExclude {
+		} else if (r.Scan == "pending_discovery" || r.Scan == "legacy") && row.Mode != store.RepoWatchExclude {
 			state = m.Text("overviewUnknown")
 		}
 	}
@@ -130,7 +126,7 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 	} else if r.AutoHoldReason != "" {
 		warn(m.Text("discoveryHeld") + " · " + m.discoveryLabel(r.AutoHoldReason))
 	}
-	if writeDenied {
+	if writeLimited {
 		warn(m.Text("overviewWriteDenied"))
 	}
 	if r.ErrorCode != nil {
@@ -143,7 +139,7 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 		}
 		ui.Text(c, text).FillWidth().FontSize(13).TextColor(pal.Text)
 	}
-	fact("overviewMode", current.mode, after.mode)
+	fact("overviewMode", m.modeLabel(current.mode), m.modeLabel(after.mode))
 	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() { fact("overviewScope", current.scope, after.scope) })
 		if uiButtonSmall(c, m.Text("pickerEditScope"), btnSecondary).Clicked() {
@@ -163,13 +159,13 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 		permission := m.Text("setupIdentityPending")
 		if inv.Login != "" {
 			permission = fmt.Sprintf(m.Text("repoAccessOperations"), m.Text("repoAccess_"+orDefault(r.ReadPulls, "undetermined")), m.Text("repoAccess_"+orDefault(r.WriteReview, "undetermined")))
-			if current.autoPost && r.ReadPulls == "available" && !writeDenied && r.WriteReview != "available" {
+			if current.autoPost && r.ReadPulls == "available" && !writeLimited && r.WriteReview != "available" {
 				permission = m.Text("repoPostUnknown")
 			}
 			permission = "@" + inv.Login + " · " + permission
 		}
 		ui.Text(c, permission).FontSize(12).TextColor(pal.TextMuted)
-		if inv.Login == "" || scanDenied(r) || writeDenied {
+		if inv.Login == "" || scanDenied(r) || writeLimited {
 			if uiButtonSmall(c, m.Text("repoPostAccount"), btnSecondary).Clicked() {
 				m.JumpToPublishSettings()
 			}

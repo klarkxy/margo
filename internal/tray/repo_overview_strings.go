@@ -2,6 +2,7 @@ package tray
 
 func init() {
 	for key, labels := range map[string][3]string{
+		"overviewSkipped":     {"Fork %d · 已归档 %d", "Forks %d · Archived %d", "フォーク %d · アーカイブ済み %d"},
 		"overviewInactive":    {"仅配置去向", "Configured destination only", "設定上の送信先のみ"},
 		"overviewRoles":       {"已选 %d 种作者角色", "%d selected author roles", "選択した作成者の役割 %d 件"},
 		"overviewTeam":        {"仓库团队成员", "Repository team members", "リポジトリのチームメンバー"},
@@ -18,7 +19,7 @@ func init() {
 		"repoPostConditions":  {"手动审查和不完整的结果仅存本地草稿。自动审查满足发布条件时才会尝试提交。", "Manual reviews and incomplete results stay as local drafts. Only eligible automatic reviews can post.", "手動レビューと未完了の結果はローカル下書きに保存します。条件を満たす自動レビューのみ投稿を試みます。"},
 		"overviewDiagnostics": {"扫描与权限", "Scan and permissions", "スキャンと権限"},
 		"overviewReadDenied":  {"无法读取 PR，请检查审查账号的仓库权限", "Cannot read PRs. Check the review account’s repository access.", "PR を読み取れません。レビュー用アカウントの権限を確認してください。"},
-		"overviewWriteDenied": {"无法提交审查，请检查写入权限", "Cannot post reviews. Check write access.", "レビューを投稿できません。書き込み権限を確認してください。"},
+		"overviewWriteDenied": {"请检查仓库写入权限", "Check repository write access.", "リポジトリへの書き込み権限を確認してください。"},
 		"overviewInvalidRole": {"请检查作者角色", "Check author roles", "作成者の役割を確認してください"},
 		"overviewUnknown":     {"监控状态待确认", "Watch status unconfirmed", "監視状況は未確認"},
 	} {

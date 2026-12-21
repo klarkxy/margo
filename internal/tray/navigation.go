@@ -133,6 +133,9 @@ func (m *Model) jumpToConfigNotice(notice store.ConfigNotice) {
 		if m.repoShortcutQuery {
 			m.clearRepoQuery()
 		}
+		if m.activePage != PageRepos {
+			m.repoReturn, m.repoResume = nil, nil
+		}
 		m.activePage = PageRepos
 		m.repoTab = reposRoutes
 		m.mu.Unlock()
@@ -148,7 +151,7 @@ func (m *Model) openRepoList(query string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.repoTab = reposList
-	m.repoReturn, m.repoMissing = nil, ""
+	m.repoReturn, m.repoResume, m.repoMissing = nil, nil, ""
 	m.repoScroll.Y = 0
 	m.selectRepoLocked(store.RepoKey(query))
 	m.repoQuery = query
@@ -174,7 +177,7 @@ func (m *Model) openRepoSettings(name string, tab int) {
 		}
 	}
 	m.repoTab = tab
-	m.repoMissing = ""
+	m.repoResume, m.repoMissing = nil, ""
 }
 
 func (m *Model) clearRepoQuery() {

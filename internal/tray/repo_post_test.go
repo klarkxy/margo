@@ -91,7 +91,14 @@ func TestRepoPostDestinationAndPermission(t *testing.T) {
 				m.cfgForm.WatchAutoPost = !global
 				m.stageConfigEdit()
 				view.Frame()
-				if strings.Contains(strings.Join(view.Texts(), " "), m.Text("discoveryAfter")) != (tc.value == nil) {
+				var destination string
+				for _, text := range view.Texts() {
+					if strings.HasPrefix(text, m.Text("overviewDestination")+"   ") {
+						destination = text
+						break
+					}
+				}
+				if destination == "" || strings.Contains(destination, m.Text("discoveryAfter")) != (tc.value == nil) {
 					t.Fatal(view.Texts())
 				}
 			})

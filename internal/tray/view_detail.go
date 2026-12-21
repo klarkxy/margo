@@ -1175,7 +1175,7 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 		ui.Column(c).Fill().Padding(18).Gap(10).Children(func() {
 			ui.Text(c, title).FontSize(15).Bold().TextColor(pal.Text)
 			ui.Scroll(c).FillWidth().Grow(1).Children(func() {
-				ui.Column(c).FillWidth().Gap(8).Children(func() {
+				ui.Column(c).FillWidth().Padding(0, 12, 0, 0).Gap(8).Children(func() {
 					switch {
 					case reload:
 						ui.Text(c, m.Text("cfgReloadWarning")).TextColor(pal.Text)
@@ -1189,11 +1189,8 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 							ui.Text(c, firstLine(identity.previewErr.Error())).TextColor(pal.Text)
 						}
 					default:
-						ui.Text(c, m.Text("cfgAutoPostWarning")).TextColor(pal.Text)
-						ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), "@"+identity.login)).Bold().TextColor(pal.Text)
 						if identity.scope.cfg.AnyAutoPostEnabled() {
 							ui.Text(c, fmt.Sprintf(m.Text("discoveryPublishIdentity"), "@"+identity.login)).Bold().TextColor(pal.Warning)
-							ui.Text(c, m.Text("discoveryScopeImpact")).FontSize(12).TextColor(pal.TextMuted)
 						}
 						m.scopeDetails(c, identity.scope)
 						ui.Text(c, m.Text("cfgAutoPostExisting")).TextColor(pal.Text)
@@ -1210,6 +1207,9 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 					}
 				})
 			})
+			if !reload && (identity.previewErr != nil || identity.enableErr != nil) {
+				ui.Text(c, m.Text("impactRetry")).FillWidth().Shrink(0).FontSize(13).TextColor(pal.Danger)
+			}
 			ui.Row(c).FillWidth().Wrap().Shrink(0).Gap(10).AlignItems(ui.Center).Children(func() {
 				ui.Spacer(c)
 				if !identity.enabling && uiButton(c, m.Text("cancel"), btnSecondary).Clicked() {
@@ -1219,7 +1219,7 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 				if reload {
 					confirmVariant = btnDangerSolid
 				}
-				if (reload || identity.login != "" && !identity.enabling && identity.enableErr == nil) && uiButton(c, confirm, confirmVariant).Clicked() && open {
+				if (reload || identity.login != "" && !identity.enabling && !identity.enableDone && identity.enableErr == nil) && uiButton(c, confirm, confirmVariant).Clicked() && open {
 					if reload {
 						m.Run(m.prepareConfigReload())
 						open = false

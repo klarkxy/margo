@@ -14,6 +14,8 @@ import (
 )
 
 type gitHubAuthUIState struct {
+	repoRefreshLogin string
+
 	loaded          bool
 	loading         bool
 	discovering     bool
@@ -58,6 +60,18 @@ func (m *Model) gitHubAuthSnapshot() (api.GitHubAuthStatus, bool, bool, bool, bo
 	return st, m.ghAuth.loaded, m.ghAuth.discovering, m.ghAuth.busy, m.ghAuth.legacy, m.ghAuth.actionErr, loadErrText
 }
 
+// Retry once per changed inventory identity, never once per frame.
+func (m *Model) refreshRepoIdentity(login string) {
+	m.mu.Lock()
+	if m.ghAuth.loading || strings.EqualFold(m.ghAuth.repoRefreshLogin, login) {
+		m.mu.Unlock()
+		return
+	}
+	m.ghAuth.repoRefreshLogin = login
+	m.mu.Unlock()
+	m.loadGitHubAuthStatus(true, false)
+}
+
 func (m *Model) ensureGitHubAuthStatus() {
 	m.loadGitHubAuthStatus(false, false)
 }
@@ -68,6 +82,7 @@ func (m *Model) syncConfigAfterGitHubMutation(ctx context.Context) {
 	snap, err := m.client.Config(ctx)
 	m.mu.Lock()
 	m.cfgGen++
+	m.clearDiscoveryLocked()
 	if m.applyConfigReadLocked(snap, err, nil) {
 		m.cfgSaveTip = ""
 		m.cfgApplyErr = nil
@@ -119,6 +134,9 @@ func (m *Model) loadGitHubAuthStatus(force, discoverGH bool) {
 			return
 		}
 		m.ghAuth.loading = false
+		if err == nil && strings.EqualFold(st.VerifiedLogin, m.ghAuth.repoRefreshLogin) {
+			m.ghAuth.repoRefreshLogin = ""
+		}
 		if discoverGH {
 			m.ghAuth.discovering = false
 		}

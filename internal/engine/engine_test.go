@@ -224,6 +224,23 @@ func TestTransientRetryAndQuota(t *testing.T) {
 	h.barrier()
 }
 
+func TestThreeConcurrentReviewAttempts(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Concurrency = 3
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "h1"), openPull(2, "me", "h2"), openPull(3, "me", "h3"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	// Keep all three fake model tasks live until the last one starts.
+	attempts := []Attempt{h.awaitStarted(), h.awaitStarted(), h.awaitStarted()}
+	for _, a := range attempts {
+		h.exec.finish(a.ID, ExecResult{})
+	}
+	h.barrier()
+}
+
 func TestConcurrencyLimitAndOrdering(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.Watch.Debounce = "1ms"
