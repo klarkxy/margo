@@ -50,6 +50,7 @@ type Watcher struct {
 	mu                     sync.Mutex
 	ownersMu               sync.Mutex
 	checksCache            map[string]headChecksEntry
+	checksFlights          map[checksKey]*checksFlight
 	user                   string
 	initialAccessProbed    bool
 	repoAccess             map[string]gh.RepoAccess
