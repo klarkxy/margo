@@ -457,16 +457,70 @@ func (m *Model) moveRepoGroups(oldKey, newKey string) {
 
 func (m *Model) deleteRepoRule(idx int) {
 	key := store.RepoKey(m.cfgForm.Repos[idx].Name)
+	m.moveRepoGroups(key, "")
+	delete(m.repoChoices, key)
+	m.clearRepoOverrides(key)
+	m.cfgForm.Repos = slices.Delete(m.cfgForm.Repos, idx, idx+1)
+}
+
+func (m *Model) clearRepoOverrides(key string) {
 	delete(m.cfgForm.RepoTokenInputs, key)
 	delete(m.cfgForm.RepoMaxLinesInputs, key)
 	delete(m.repoResolutions, key)
-	m.moveRepoGroups(key, "")
-	m.cfgForm.Repos = slices.Delete(m.cfgForm.Repos, idx, idx+1)
-	m.repoChoices = nil
 }
 
-func (m *Model) removeDialog(c *ui.Context) {
-	repo := *m.removeRepo
+type repoActionKind uint8
+
+const (
+	repoReset repoActionKind = iota + 1
+	repoRemove
+	repoActionStale
+)
+
+type pendingRepoAction struct {
+	kind          repoActionKind
+	repo          store.RepoConfig
+	tokens, lines string
+}
+
+func (f configForm) canResetRepo(repo store.RepoConfig) bool {
+	repo.AutoPost = nil
+	key := store.RepoKey(repo.Name)
+	return repo.HasReviewOverrides() || f.RepoTokenInputs[key] != "" || f.RepoMaxLinesInputs[key] != ""
+}
+
+func (m *Model) openRepoAction(kind repoActionKind, repo store.RepoConfig) {
+	key := store.RepoKey(repo.Name)
+	m.repoAction = &pendingRepoAction{
+		kind: kind, repo: store.CloneRepoConfig(repo),
+		tokens: m.cfgForm.RepoTokenInputs[key], lines: m.cfgForm.RepoMaxLinesInputs[key],
+	}
+}
+
+func (m *Model) applyRepoAction(a *pendingRepoAction) bool {
+	f := &m.cfgForm
+	r := a.repo
+	key := store.RepoKey(r.Name)
+	ids := store.RepoIndices(store.Config{Repos: f.Repos}, key)
+	if len(ids) != 1 || !store.EqualRepoConfig(f.Repos[ids[0]], r) || f.RepoTokenInputs[key] != a.tokens || f.RepoMaxLinesInputs[key] != a.lines {
+		return false
+	}
+	switch a.kind {
+	case repoReset:
+		f.Repos[ids[0]] = store.RepoConfig{Name: r.Name, Watch: r.Watch, WatchMode: r.WatchMode, AutoPost: r.AutoPost}
+		m.clearRepoOverrides(key)
+	case repoRemove:
+		m.deleteRepoRule(ids[0])
+	default:
+		return false
+	}
+	m.stageConfigEdit()
+	return true
+}
+
+func (m *Model) repoActionDialog(c *ui.Context) {
+	a := m.repoAction
+	repo := a.repo
 	pal := pal(c)
 	open := true
 	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
@@ -474,12 +528,41 @@ func (m *Model) removeDialog(c *ui.Context) {
 		width, _ := c.Size()
 		panel.Width(min(465, max(1, width-32)))
 		ui.Column(c).FillWidth().Gap(10).Padding(16).Children(func() {
-			ui.Text(c, m.Text("discoveryRemove")+" "+repo.Name).Bold().TextColor(pal.Text)
-			ui.Text(c, m.Text("discoveryLose")).TextColor(pal.Danger)
-			if owner, _, ok := strings.Cut(strings.TrimSpace(repo.Name), "/"); ok && m.cfgForm.repoWatchConfig().HasOwner(owner) {
-				ui.Text(c, m.Text("repoRemovalInherit")).FontSize(12).TextColor(pal.TextMuted)
+			if a.kind == repoActionStale {
+				ui.Text(c, repo.Name).Bold().TextColor(pal.Text)
+				ui.Text(c, m.Text("repoActionChanged")).FillWidth().TextColor(pal.Warning)
+				if uiButton(c, m.Text("repoActionDismiss"), btnSecondary).Clicked() {
+					open = false
+				}
+				return
+			}
+			title, confirm, style := "discoveryRemove", "cfgDelete", btnDangerSolid
+			if a.kind == repoReset {
+				title, confirm, style = "repoResetSettings", "repoResetConfirm", btnSecondary
+			}
+			ui.Text(c, m.Text(title)+" "+repo.Name).Bold().TextColor(pal.Text)
+			post := func(on bool) string {
+				if on {
+					return m.Text("repoAutoPostSummaryOn")
+				}
+				return m.Text("repoAutoPostSummaryOff")
+			}
+			if a.kind == repoReset {
+				choice := m.Text("followDefault") + " · " + post(m.cfgForm.WatchAutoPost)
+				if repo.AutoPost != nil {
+					choice = post(*repo.AutoPost)
+				}
+				ui.Text(c, fmt.Sprintf(m.Text("repoResetKeep"), m.modeLabel(repo.EffectiveWatchMode()), choice)).TextColor(pal.Accent)
+				ui.Text(c, m.Text("repoResetSource")).FontSize(12).TextColor(pal.TextMuted)
 			} else {
-				ui.Text(c, m.Text("repoRemovalOutside")).FontSize(12).TextColor(pal.TextMuted)
+				ui.Text(c, m.Text("discoveryLose")).TextColor(pal.Danger)
+				reason := m.inheritedRepoReason(strings.TrimSpace(repo.Name))
+				impact := m.repoWatchImpact(repo.Name, store.RepoWatchInherit, reason)
+				if reason == "pending_discovery" {
+					impact = m.Text("repoRemovalInherit")
+				}
+				ui.Text(c, impact).FontSize(12).TextColor(pal.TextMuted)
+				ui.Text(c, fmt.Sprintf(m.Text("repoRemovalPost"), post(m.cfgForm.WatchAutoPost))).FontSize(12).TextColor(pal.TextMuted)
 			}
 			ui.Text(c, m.Text("discoveryKeep")).FontSize(12).TextColor(pal.TextMuted)
 			ui.Text(c, m.Text("discoveryRemoveStaged")).FontSize(12).TextColor(pal.TextMuted)
@@ -499,16 +582,20 @@ func (m *Model) removeDialog(c *ui.Context) {
 			if repo.IdleTimeout != "" {
 				items = append(items, [2]string{"qIdleTimeout", repo.IdleTimeout})
 			}
-			if repo.TokensPerDay > 0 {
+			if a.tokens != "" {
+				items = append(items, [2]string{"quotaTokensDay", a.tokens})
+			} else if repo.TokensPerDay > 0 {
 				items = append(items, [2]string{"quotaTokensDay", formatEditableTokenBudget(repo.TokensPerDay)})
 			}
-			if repo.MaxLines > 0 {
+			if a.lines != "" {
+				items = append(items, [2]string{"qMaxLines", a.lines})
+			} else if repo.MaxLines > 0 {
 				items = append(items, [2]string{"qMaxLines", intToStr(repo.MaxLines)})
 			}
 			if repo.InlineMinSeverity != "" {
 				items = append(items, [2]string{"inlineMinSeverityLabel", m.inlineMinSeverityLabel(repo.InlineMinSeverity)})
 			}
-			if repo.AutoPost != nil {
+			if a.kind == repoRemove && repo.AutoPost != nil {
 				val := m.Text("cfgOff")
 				if *repo.AutoPost {
 					val = m.Text("cfgOn")
@@ -516,26 +603,28 @@ func (m *Model) removeDialog(c *ui.Context) {
 				items = append(items, [2]string{"repoAutoPostLabel", val})
 			}
 			for _, item := range items {
-				ui.Text(c, m.Text(item[0])+": "+orDefault(item[1], "—")).TextColor(pal.Text)
+				if item[1] != "" {
+					ui.Text(c, m.Text(item[0])+": "+item[1]).TextColor(pal.Text)
+				}
 			}
 			ui.Row(c).FillWidth().Gap(8).Children(func() {
 				ui.Spacer(c)
 				if uiButton(c, m.Text("cancel"), btnSecondary).Clicked() {
 					open = false
 				}
-				if uiButton(c, m.Text("cfgDelete"), btnDangerSolid).Clicked() && open {
-					idx := slices.IndexFunc(m.cfgForm.Repos, func(r store.RepoConfig) bool { return store.EqualRepoConfig(r, repo) })
-					if idx >= 0 {
-						m.deleteRepoRule(idx)
-						m.stageConfigEdit()
+				if uiButton(c, m.Text(confirm), style).Clicked() && open {
+					if m.applyRepoAction(a) {
+						open = false
+					} else {
+						a.kind = repoActionStale
+						c.Invalidate()
 					}
-					open = false
 				}
 			})
 		})
 	})
 	if !open {
-		m.removeRepo = nil
+		m.repoAction = nil
 	}
 }
 

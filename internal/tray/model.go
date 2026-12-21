@@ -304,7 +304,7 @@ type Model struct {
 	searchQuery           string
 	repoQuery             string
 	inventoryFilter       int
-	removeRepo            *store.RepoConfig
+	repoAction            *pendingRepoAction
 	legacyNoticesOpen     bool
 	repoShortcutQuery     bool
 	filterTab             int

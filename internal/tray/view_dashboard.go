@@ -838,7 +838,6 @@ func (m *Model) showRepoWatchImpact(c *ui.Context, pal palette, name, mode, reas
 }
 
 func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
-	removeIdx := -1
 	ids := store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, row.Name)
 	if len(ids) > 1 {
 		return m.conflictEditor(c, pal, row.Name, ids)
@@ -906,8 +905,8 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				if row.Inventory {
 					ui.Spacer(c)
 				}
-				if row.Index >= 0 && uiButtonSmall(c, m.Text("repoRemoveSettings"), btnDanger).Tooltip(m.Text("repoRemoveSettingsHint")).Clicked() {
-					removeIdx = row.Index
+				if repo != nil && m.cfgForm.canResetRepo(*repo) && uiButtonSmall(c, m.Text("repoResetSettings"), btnSecondary).Clicked() {
+					m.openRepoAction(repoReset, *repo)
 				}
 			})
 
@@ -1324,17 +1323,11 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 					}
 				})
 			})
+			if repo != nil && uiButtonSmall(c, m.Text("repoRemoveSettings"), btnDanger).Tooltip(m.Text("repoRemoveSettingsHint")).Clicked() {
+				m.openRepoAction(repoRemove, *repo)
+			}
 		})
-	if rename != nil {
-		return rename
-	}
-	if removeIdx >= 0 {
-		return func() {
-			repo := store.CloneRepoConfig(m.cfgForm.Repos[removeIdx])
-			m.removeRepo = &repo
-		}
-	}
-	return nil
+	return rename
 }
 
 func (m *Model) repoDayTokensUsed(repoName string) int64 {

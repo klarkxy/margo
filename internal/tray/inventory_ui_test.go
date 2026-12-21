@@ -291,7 +291,7 @@ func TestUIInventoryNoticesAndEditorRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if m.removeRepo == nil || !v.HasText(m.Text("repoRemovalInherit")) {
+	if m.repoAction == nil || !v.HasText(fmt.Sprintf(m.Text("watchVia"), "klarkxy")) {
 		t.Fatalf("remove dialog did not explain the restored account source: %q", v.Texts())
 	}
 	if err := v.Click(m.Text("cancel")); err != nil {
