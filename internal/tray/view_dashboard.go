@@ -703,21 +703,22 @@ func (m *Model) reposPage(c *ui.Context) {
 		login := discovery.inventory.Login
 		fallback := missingWatchRoute(discovery.err)
 		auth, loaded, _, busy, legacyAuth, _, loadErr := m.gitHubAuthSnapshot()
-		verified := loaded && !legacyAuth && loadErr == ""
+		// A transport failure leaves the previous identity response intact.
+		hasIdentity := loaded && !legacyAuth && (loadErr == "" || auth.VerifiedLogin != "" || auth.IdentityError != "" || auth.RestartRequired)
 		if fallback {
 			login = snap.ActiveGitHubUser
 			if login == "" && !loaded {
 				m.ensureGitHubAuthStatus()
 			}
-			if login == "" && verified {
+			if login == "" && hasIdentity && loadErr == "" {
 				login = auth.VerifiedLogin
 			}
 		}
-		mismatch := verified && !strings.EqualFold(auth.VerifiedLogin, login)
-		if mismatch && login != "" && !busy && (auth.VerifiedLogin != "" || auth.IdentityError != "") {
+		mismatch := hasIdentity && !strings.EqualFold(auth.VerifiedLogin, login)
+		if hasIdentity && login != "" && !busy && (auth.IdentityError != "" || mismatch && auth.VerifiedLogin != "") {
 			m.refreshRepoIdentity(login)
 		}
-		if busy || snap.RestartRequired || freshness.err != nil || status.Health != nil && status.Health.PollSummary != nil && status.Health.PollSummary.FailureKind == "identity" || snap.ActiveGitHubUser != "" && !strings.EqualFold(snap.ActiveGitHubUser, login) || verified && (auth.IdentityError != "" || auth.RestartRequired || mismatch) {
+		if busy || snap.RestartRequired || freshness.err != nil || status.Health != nil && status.Health.PollSummary != nil && status.Health.PollSummary.FailureKind == "identity" || snap.ActiveGitHubUser != "" && !strings.EqualFold(snap.ActiveGitHubUser, login) || hasIdentity && (auth.IdentityError != "" || auth.RestartRequired || mismatch) {
 			login = ""
 		}
 		discovery.inventory.Login = login

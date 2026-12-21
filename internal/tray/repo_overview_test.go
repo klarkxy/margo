@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image/png"
@@ -621,46 +622,62 @@ func TestRepoExcludedPreferencePendingIdentity(t *testing.T) {
 }
 
 func TestRepoRecoversTemporaryIdentityError(t *testing.T) {
-	m, f := overviewFixture(t, "en", "post-unknown")
-	c := &ghAuthFakeClient{fakeClient: f, auth: api.GitHubAuthStatus{IdentityError: "temporarily unavailable"}}
-	m.client = c
-	m.ensureGitHubAuthStatus()
-	waitPhaseB(t, func() bool {
-		st, loaded, _, _, _, _, err := m.gitHubAuthSnapshot()
-		return loaded && err == "" && st.IdentityError != "" && st.VerifiedLogin == ""
-	})
-	v := ui.NewTester(m.View, 480, 750)
-	v.Frame()
-	waitPhaseB(t, func() bool {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		return !m.ghAuth.loading && m.ghAuth.repoRefreshLogin == "reviewer[bot]"
-	})
-	m.mu.Lock()
-	gen := m.ghAuth.gen
-	m.mu.Unlock()
-	for range 5 {
-		v.Frame()
-	}
-	m.mu.Lock()
-	retried := m.ghAuth.gen != gen
-	m.ghAuth.repoRetryAt = time.Now().Add(-time.Second)
-	m.mu.Unlock()
-	if retried {
-		t.Fatal("redraw retried during cooldown")
-	}
-	c.mu.Lock()
-	v.Frame()
-	c.auth = api.GitHubAuthStatus{VerifiedLogin: "reviewer[bot]"}
-	c.mu.Unlock()
-	if !v.HasText(m.Text("setupIdentityPending")) || strings.Contains(strings.Join(v.Texts(), " "), "@reviewer[bot]") {
-		t.Fatal(v.Texts())
-	}
-	waitPhaseB(t, func() bool {
-		v.Frame()
-		return strings.Contains(strings.Join(v.Texts(), " "), "@reviewer[bot] · "+m.Text("repoPostUnknown"))
-	})
-	if m.ActivePage() != PageRepos || f.saveCalls != 0 {
-		t.Fatal("recovery changed page or saved configuration")
+	for _, timeout := range []bool{false, true} {
+		t.Run(fmt.Sprintf("timeout=%t", timeout), func(t *testing.T) {
+			m, f := overviewFixture(t, "en", "post-unknown")
+			c := &ghAuthFakeClient{fakeClient: f, auth: api.GitHubAuthStatus{IdentityError: "temporarily unavailable"}}
+			if timeout {
+				c.auth = api.GitHubAuthStatus{VerifiedLogin: "previous"}
+			}
+			m.client = c
+			m.ensureGitHubAuthStatus()
+			waitPhaseB(t, func() bool {
+				st, loaded, _, _, _, _, err := m.gitHubAuthSnapshot()
+				return loaded && err == "" && (st.IdentityError != "" || st.VerifiedLogin == "previous")
+			})
+			if timeout {
+				c.mu.Lock()
+				c.authErr = context.DeadlineExceeded
+				c.mu.Unlock()
+			}
+			v := ui.NewTester(m.View, 480, 750)
+			v.Frame()
+			waitPhaseB(t, func() bool {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				return !m.ghAuth.loading && m.ghAuth.repoRefreshLogin == "reviewer[bot]"
+			})
+			m.mu.Lock()
+			gen := m.ghAuth.gen
+			m.mu.Unlock()
+			for range 5 {
+				v.Frame()
+				if !v.HasText(m.Text("setupIdentityPending")) || strings.Contains(strings.Join(v.Texts(), " "), "@reviewer[bot]") {
+					t.Fatal("permissions exposed during cooldown")
+				}
+			}
+			m.mu.Lock()
+			retried := m.ghAuth.gen != gen
+			m.ghAuth.repoRetryAt = time.Now().Add(-time.Second)
+			m.mu.Unlock()
+			if retried {
+				t.Fatal("redraw retried during cooldown")
+			}
+			c.mu.Lock()
+			v.Frame()
+			c.authErr = nil
+			c.auth = api.GitHubAuthStatus{VerifiedLogin: "reviewer[bot]"}
+			c.mu.Unlock()
+			if !v.HasText(m.Text("setupIdentityPending")) || strings.Contains(strings.Join(v.Texts(), " "), "@reviewer[bot]") {
+				t.Fatal(v.Texts())
+			}
+			waitPhaseB(t, func() bool {
+				v.Frame()
+				return strings.Contains(strings.Join(v.Texts(), " "), "@reviewer[bot] · "+m.Text("repoPostUnknown"))
+			})
+			if m.ActivePage() != PageRepos || f.saveCalls != 0 {
+				t.Fatal("recovery changed page or saved configuration")
+			}
+		})
 	}
 }
