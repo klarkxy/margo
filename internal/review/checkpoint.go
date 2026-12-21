@@ -52,9 +52,10 @@ type CompletedReviewer struct {
 }
 
 type Checkpoint struct {
-	Version   int       `json:"version"`
-	Key       string    `json:"key"`
-	UpdatedAt time.Time `json:"updated_at"`
+	DiscussionIncomplete bool      `json:"discussion_incomplete,omitempty"`
+	Version              int       `json:"version"`
+	Key                  string    `json:"key"`
+	UpdatedAt            time.Time `json:"updated_at"`
 
 	SurveyDone     bool          `json:"survey_done,omitempty"`
 	SurveyEndpoint string        `json:"survey_endpoint,omitempty"`
@@ -295,10 +296,11 @@ func writeCheckpointDiff(writePart func(string), set *diff.Set) {
 }
 
 type checkpointCoordinator struct {
-	store    *CheckpointStore
-	endpoint string
-	mu       sync.Mutex
-	cp       Checkpoint
+	discussionIncomplete func() bool
+	store                *CheckpointStore
+	endpoint             string
+	mu                   sync.Mutex
+	cp                   Checkpoint
 }
 
 func newCheckpointCoordinator(store *CheckpointStore, key, endpoint string, fresh bool) *checkpointCoordinator {
@@ -336,6 +338,9 @@ func newCheckpointCoordinator(store *CheckpointStore, key, endpoint string, fres
 func (c *checkpointCoordinator) persistLocked() {
 	if c == nil || c.store == nil {
 		return
+	}
+	if c.discussionIncomplete != nil && c.discussionIncomplete() {
+		c.cp.DiscussionIncomplete = true
 	}
 	c.cp.UpdatedAt = time.Now().UTC()
 	_ = c.store.Save(&c.cp)

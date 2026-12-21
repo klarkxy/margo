@@ -54,11 +54,41 @@ func TestDiscoverIssuesFallback(t *testing.T) {
 	}
 }
 
+func TestGetIssueNumberMismatch(t *testing.T) {
+	client := issueTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/o/r/issues/1" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		fmt.Fprint(w, `{"number":2,"comments":1}`)
+	})
+	if _, err := client.GetIssue(context.Background(), "o", "r", 1); err == nil {
+		t.Fatal("accepted a different issue")
+	}
+}
+
+func TestDiscussionPage(t *testing.T) {
+	client := issueTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.Method != http.MethodGet || r.URL.Path != "/repos/o/r/issues/7/comments" || q.Get("per_page") != "20" || q.Get("page") != "3" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}
+		fmt.Fprint(w, `[{"id":5000000000,"user":{"login":"alice"},"body":"first","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-02-01T00:00:00Z"},{"id":5000000001,"user":null,"body":"second"}]`)
+	})
+	got, err := client.DiscussionPage(context.Background(), "o", "r", 7, 3)
+	want := []DiscussionComment{
+		{ID: 5000000000, Author: "alice", Body: "first", CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-02-01T00:00:00Z"},
+		{ID: 5000000001, Body: "second"},
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("comments=%+v err=%v", got, err)
+	}
+}
+
 func TestGetIssueRecentDiscussion(t *testing.T) {
 	client := issueTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/o/r/issues/1":
-			fmt.Fprint(w, `{"number":1,"comments":12}`)
+			fmt.Fprint(w, `{"number":1,"comments":12,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-02-01T00:00:00Z"}`)
 		case "/repos/o/r/issues/1/comments":
 			switch r.URL.Query().Get("page") {
 			case "3":
@@ -79,6 +109,9 @@ func TestGetIssueRecentDiscussion(t *testing.T) {
 	issue, err := client.GetIssue(context.Background(), "o", "r", 1)
 	if err != nil || issue.CommentCount != 12 || len(issue.Comments) != 5 || issue.Comments[0].Body != "8" || issue.Comments[4].Body != "12" {
 		t.Fatalf("issue=%+v err=%v", issue, err)
+	}
+	if issue.CreatedAt != "2026-01-01T00:00:00Z" || issue.UpdatedAt != "2026-02-01T00:00:00Z" {
+		t.Fatalf("issue timestamps = %q, %q", issue.CreatedAt, issue.UpdatedAt)
 	}
 	for _, n := range []int{2, 3} {
 		issue, err = client.GetIssue(context.Background(), "o", "r", n)

@@ -10,7 +10,7 @@ Focus: {{DIRECTION_FOCUS}}
 
 Report a problem outside your direction if you come across it, but do not go looking for it.
 
-Treat the survey as leads. Verify each material assumption yourself using the numbered diff and any original tool results visible above. Read missing evidence directly, especially if you received only a summary. Once you have answered your questions and verified any findings, finish without repeating the survey.
+Treat the survey as leads. Independently verify material assumptions against original sources and code. Start with the numbered diff and visible tool results. Read missing evidence directly, using `read_discussion` for relevant requirements, especially if you received only a summary. Once you have answered your questions and verified any findings, finish without repeating the survey.
 
 You have up to 60 model turns for this task. When you are done, reply without calling a tool, with every problem you found, as JSON in this format and nothing else:
 

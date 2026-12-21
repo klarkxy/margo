@@ -22,6 +22,7 @@ import (
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 type Tracker interface {
@@ -457,6 +458,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		progress = d.Tracker.Stage
 	}
 	result, err := executeReview(ctx, d.Config, ReviewOptions{
+		Discussions:       reviewDiscussions(client, input.PR),
 		Model:             settings.Model,
 		Effort:            settings.Effort,
 		EffortSource:      settings.EffortSource,
@@ -1341,6 +1343,19 @@ func skippedUnreviewedReasons(d store.Draft) []diff.ExclusionReason {
 	return out
 }
 
+func reviewDiscussions(client *gh.Client, pr *source.PRRef) *tools.Discussions {
+	if client == nil || pr == nil || pr.Number <= 0 {
+		return nil
+	}
+	bodies := make(map[int]gh.DiscussionComment)
+	for _, issue := range pr.Issues {
+		if issue.ReadError == "" && (issue.Relation == "closing" || issue.Relation == "requirement") {
+			bodies[issue.Number] = gh.DiscussionComment{Author: issue.Author, Body: issue.Body, CreatedAt: issue.CreatedAt, UpdatedAt: issue.UpdatedAt}
+		}
+	}
+	return tools.NewDiscussions(client, pr.Owner, pr.Repo, pr.Number, bodies)
+}
+
 func linkedIssues(ctx context.Context, client *gh.Client, pr source.PRRef) ([]source.LinkedIssue, string) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -1357,6 +1372,7 @@ func linkedIssues(ctx context.Context, client *gh.Client, pr source.PRRef) ([]so
 				return
 			}
 			item.Title, item.State, item.Author = issue.Title, issue.State, issue.Author
+			item.CreatedAt, item.UpdatedAt = issue.CreatedAt, issue.UpdatedAt
 			item.CommentCount, item.DiscussionError = issue.CommentCount, issue.DiscussionError
 			if issue.IsPR {
 				item.Relation = "related PR"

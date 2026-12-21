@@ -13,9 +13,11 @@ import (
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 type ReviewOptions struct {
+	Discussions       *tools.Discussions
 	Model             string
 	Effort            string
 	EffortSource      string
@@ -205,6 +207,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			}
 			res, err := review.Run(ctx, review.Options{
 				Input:           input,
+				Discussions:     opts.Discussions,
 				Client:          resolved.Client,
 				Model:           resolved.Model,
 				EndpointModel:   candidate,

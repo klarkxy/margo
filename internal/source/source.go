@@ -44,6 +44,8 @@ type IssueComment struct {
 }
 
 type LinkedIssue struct {
+	CreatedAt       string
+	UpdatedAt       string
 	Relation        string
 	Source          string
 	ReadError       string
