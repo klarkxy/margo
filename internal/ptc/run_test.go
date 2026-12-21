@@ -46,6 +46,21 @@ if (ranges.length) {
 		t.Fatalf("result %+v, error %v", got, err)
 	}
 	checkJSON(t, got.Emits[0], `[{"ok":true,"text":"timeout"}]`)
+	for _, failed := range []string{"grep", "read_files"} {
+		t.Run(failed, func(t *testing.T) {
+			got, e := Run(Request{Code: `store("seen",true);emit(1);` + code}, func(name string, args json.RawMessage) (json.RawMessage, error) {
+				if name == failed {
+					return nil, errors.New("private")
+				}
+				return host(name, args)
+			})
+			if e != nil || !got.Partial || !reflect.DeepEqual(got.Failed, []string{failed}) || len(got.Emits) != 2 || string(got.Stores["seen"]) != "true" {
+				t.Fatalf("partial=%+v err=%v", got, e)
+			}
+			checkJSON(t, got.Emits[0], `1`)
+			checkJSON(t, got.Emits[1], `[]`)
+		})
+	}
 }
 
 func TestRunIsolation(t *testing.T) {
@@ -177,4 +192,61 @@ func TestSnapshots(t *testing.T) {
 			checkJSON(t, got.Emits[2], `null`)
 		})
 	}
+}
+
+func TestUnicodeBoundary(t *testing.T) {
+	for _, code := range []string{`store("\uFFFD",1);store("\uD83D",2);emit(1)`, `store("\uFFFD",1);emit(load("\uD83D"))`, `emit("\uDC00")`, `emit({["\uD83D"]:1,["\uFFFD"]:2})`, `emit({["\uD83D"]:1})`, `emit({s:"\uD83D!"})`} {
+		if got, e := Run(Request{Code: code}, nil); e == nil || e.Kind != "value" || len(got.Stores) > 0 {
+			t.Errorf("%s: %v", code, e)
+		}
+	}
+	for _, raw := range []string{`{"\uD83D":0}`, `["\uDE00"]`, `"\uD83D\uD83D"`} {
+		if _, e := Run(Request{Code: `emit(1)`, Inputs: json.RawMessage(raw)}, nil); e == nil || e.Kind != "value" {
+			t.Errorf("input %s: %v", raw, e)
+		}
+		if _, e := Run(Request{Code: `grep({});emit(1)`}, func(string, json.RawMessage) (json.RawMessage, error) { return json.RawMessage(raw), nil }); e == nil || e.Kind != "value" || e.Tool != "grep" {
+			t.Errorf("host %s: %v", raw, e)
+		}
+	}
+	const valid = `{"\ud83d\ude00":"\ud83d\ude00","\ufffd":"\\ud800"}`
+	got, e := Run(Request{Code: `const k="\ud83d\ude00";store(k,inputs);emit(load(k));emit(grep({}))`, Inputs: json.RawMessage(valid)}, func(string, json.RawMessage) (json.RawMessage, error) { return json.RawMessage(valid), nil })
+	if e != nil || len(got.Emits) != 2 {
+		t.Fatal(e)
+	}
+	for _, raw := range got.Emits {
+		checkJSON(t, raw, valid)
+	}
+	checkJSON(t, got.Stores["\U0001F600"], valid)
+}
+
+func TestExactPayloadBudget(t *testing.T) {
+	for _, n := range []int{maxBytes - 1, maxBytes, maxBytes + 1} {
+		raw := json.RawMessage(`"` + strings.Repeat("a", n-2) + `"`)
+		for _, code := range []string{`emit('a'.repeat(inputs))`, `grep({});emit(1)`} {
+			size, _ := json.Marshal(n - 2)
+			_, e := Run(Request{Code: code, Inputs: size}, func(string, json.RawMessage) (json.RawMessage, error) { return raw, nil })
+			if (n <= maxBytes && e != nil) || (n > maxBytes && (e == nil || e.Kind != "limit")) {
+				t.Errorf("%s bytes=%d: %v", code, n, e)
+			}
+		}
+	}
+}
+
+func TestEmitCallOrder(t *testing.T) {
+	got, e := Run(Request{Code: `emit({get x(){emit(2);return 1}})`}, nil)
+	if e != nil || len(got.Emits) != 2 {
+		t.Fatal(e)
+	}
+	checkJSON(t, got.Emits[0], `{"x":1}`)
+	checkJSON(t, got.Emits[1], `2`)
+}
+func TestPublicNames(t *testing.T) {
+	if _, e := Run(Request{Code: `throw 1`}, nil); e == nil || strings.Contains(e.Error(), "  ") {
+		t.Fatalf("%v", e)
+	}
+	got, e := Run(Request{Code: `emit([emit.name,grep.name,String(load).includes("github.com")])`}, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	checkJSON(t, got.Emits[0], `["emit","grep",false]`)
 }
