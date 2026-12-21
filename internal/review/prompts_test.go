@@ -272,7 +272,7 @@ func TestPullRequestDescriptionEmptyAndTruncated(t *testing.T) {
 func TestLinkedIssuesRenderAndTruncate(t *testing.T) {
 	issue := source.LinkedIssue{Number: 2, Title: "bug", State: "open", Author: "bob", Body: strings.Repeat("b", 8001), Comments: []source.IssueComment{{Author: "c", Body: strings.Repeat("c", 2001)}}}
 	got := renderPullRequest(&source.PRRef{Title: "t", Author: "a", Body: "body", Issues: []source.LinkedIssue{issue}})
-	for _, part := range []string{"## Linked issues", "### #2: bug (open, by bob)", "[issue truncated]", "#### Comment by c", "[comment truncated]"} {
+	for _, part := range []string{"## Linked issues", "bug (open, by bob)", "### #2", "[issue truncated]", "#### Comment by c", "[comment truncated]"} {
 		if !strings.Contains(got, part) {
 			t.Fatalf("missing %q in\n%s", part, got)
 		}

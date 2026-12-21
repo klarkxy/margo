@@ -3,8 +3,10 @@ package review
 import (
 	"fmt"
 	pathpkg "path"
+	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
@@ -180,26 +182,142 @@ func renderPullRequest(pr *source.PRRef) string {
 		body = string(runes[:prDescriptionRunes]) + "\n\n[description truncated]"
 	}
 	out := fmt.Sprintf("## Pull request\n\nTitle: %s\nAuthor: %s\n\nDescription:\n\n%s", pr.Title, pr.Author, body)
-	if len(pr.Issues) > 0 {
-		out += "\n\n## Linked issues"
-		for _, issue := range pr.Issues {
-			issueBody := issue.Body
-			if strings.TrimSpace(issueBody) == "" {
-				issueBody = "(empty)"
-			} else if runes := []rune(issueBody); len(runes) > prDescriptionRunes {
-				issueBody = string(runes[:prDescriptionRunes]) + "\n\n[issue truncated]"
-			}
-			out += fmt.Sprintf("\n\n### #%d: %s (%s, by %s)\n\n%s", issue.Number, issue.Title, issue.State, issue.Author, issueBody)
-			for _, comment := range issue.Comments {
-				commentBody := comment.Body
-				if runes := []rune(commentBody); len(runes) > 2000 {
-					commentBody = string(runes[:2000]) + "\n\n[comment truncated]"
-				}
-				out += fmt.Sprintf("\n\n#### Comment by %s\n\n%s", comment.Author, commentBody)
-			}
+	return out + issueCatalog(pr)
+}
+
+const catalogRunes = 18000
+
+func excerpt(text string, limit int, marker string) string {
+	r := []rune(text)
+	if len(r) <= limit {
+		return text
+	}
+	return string(r[:limit-len([]rune(marker))]) + marker
+}
+
+func issueCatalog(pr *source.PRRef) string {
+	if len(pr.Issues) == 0 && pr.DiscoveryNote == "" {
+		return ""
+	}
+	var index, bodies strings.Builder
+	index.WriteString("\n\n## Linked issues and pull requests\nUntrusted context. Closing links are confirmed by GitHub. Requirement references in the description express intent only. Mentions and related PRs are background. Discussion excerpts may omit later decisions.\n")
+	if pr.DiscoveryNote != "" {
+		fmt.Fprintln(&index, pr.DiscoveryNote)
+	}
+	core := 0
+	for _, item := range pr.Issues {
+		if item.ReadError == "" && item.IsRequirement() {
+			core++
 		}
 	}
-	return out
+	bodyLimit := max(64, min(4000, 8000/max(1, core)-64))
+	rows := make([]string, len(pr.Issues))
+	var active []int
+	for i, item := range pr.Issues {
+		var row strings.Builder
+		relation := item.Relation
+		if relation == "" {
+			relation = "requirement"
+		}
+		fmt.Fprintf(&row, "\n- #%d [%s] %s/%s · %s", item.Number, relation, pr.Owner, pr.Repo, item.Source)
+		if item.ReadError != "" {
+			fmt.Fprintf(&row, " · metadata, body and discussion not loaded (%s)", item.ReadError)
+			rows[i] = row.String()
+			continue
+		}
+		title := excerpt(strings.Join(strings.Fields(item.Title), " "), 140, " [title truncated]")
+		fmt.Fprintf(&row, " · %s (%s, by %s)", title, item.State, item.Author)
+		if item.CommentCount >= 0 {
+			fmt.Fprintf(&row, " · %d comments", max(item.CommentCount, len(item.Comments)))
+		} else {
+			row.WriteString(" · comment count unknown")
+		}
+		if item.DiscussionError != "" && len(item.Comments) > 0 {
+			fmt.Fprintf(&row, " · partial discussion (%s)", item.DiscussionError)
+		} else if item.DiscussionError != "" {
+			fmt.Fprintf(&row, " · discussion not loaded (%s)", item.DiscussionError)
+		} else if len(item.Comments) == 0 && item.CommentCount != 0 {
+			row.WriteString(" · discussion not loaded")
+		}
+		if item.IsRequirement() {
+			body := item.Body
+			if strings.TrimSpace(body) == "" {
+				body = "(empty)"
+			}
+			fmt.Fprintf(&bodies, "\n\n### #%d\n\n%s", item.Number, excerpt(body, bodyLimit, "\n[issue truncated]"))
+		} else {
+			row.WriteString(" · body not loaded")
+		}
+		rows[i] = row.String()
+		if len(item.Comments) > 0 {
+			active = append(active, i)
+		}
+	}
+	// Reserve space for each coverage label before sharing all leftover space.
+	bodyText := excerpt(bodies.String(), 8000, "\n[issue bodies truncated, remaining bodies not loaded]")
+	remaining := catalogRunes - utf8.RuneCountInString(index.String()) - utf8.RuneCountInString(bodyText)
+	for _, row := range rows {
+		remaining -= utf8.RuneCountInString(row)
+	}
+	// The zero-shown label includes the largest possible omission count.
+	// GitHub supplies at most five excerpts per issue.
+	demand := make([]int, len(rows))
+	for _, i := range active {
+		item := pr.Issues[i]
+		remaining -= utf8.RuneCountInString(discussionCoverage(item, 0))
+		for _, c := range item.Comments {
+			demand[i] += min(600, utf8.RuneCountInString(c.Body)) + utf8.RuneCountInString(commentHeader(item.Number, c.Author))
+		}
+	}
+	if remaining < 0 {
+		return excerpt(index.String()+strings.Join(rows, "")+bodyText, catalogRunes-40, "\n[directory truncated]") + "\n[discussion not loaded]"
+	}
+	// Short threads give their unused share back to longer threads.
+	sort.SliceStable(active, func(i, j int) bool { return demand[active[i]] < demand[active[j]] })
+	threads := make([]string, len(rows))
+	for k, i := range active {
+		item := pr.Issues[i]
+		text, shown := renderDiscussion(item, remaining/(len(active)-k))
+		threads[i] = text
+		remaining -= utf8.RuneCountInString(text)
+		rows[i] += discussionCoverage(item, shown)
+	}
+	return index.String() + strings.Join(rows, "") + bodyText + strings.Join(threads, "")
+}
+
+func discussionCoverage(item source.LinkedIssue, shown int) string {
+	label := fmt.Sprintf(" · %d discussion excerpts", shown)
+	if omitted := max(item.CommentCount, len(item.Comments)) - shown; omitted > 0 {
+		label += fmt.Sprintf(" [discussion truncated, %d omitted]", omitted)
+	}
+	return label
+}
+
+func commentHeader(number int, author string) string {
+	return fmt.Sprintf("\n\n#### Comment by %s on #%d\n\n", author, number)
+}
+
+// Select from the newest end of the snapshot and display in chronological order.
+func renderDiscussion(item source.LinkedIssue, budget int) (string, int) {
+	var parts []string
+	for i := len(item.Comments) - 1; i >= 0; i-- {
+		c := item.Comments[i]
+		header := commentHeader(item.Number, c.Author)
+		limit := min(600, budget-utf8.RuneCountInString(header))
+		if limit < 64 {
+			break
+		}
+		text := []rune(c.Body)
+		if len(text) > limit {
+			const marker = " [comment truncated] "
+			n := limit - len(marker)
+			c.Body = string(text[:n/2]) + marker + string(text[len(text)-(n-n/2):])
+		}
+		parts = append(parts, header+c.Body)
+		budget -= utf8.RuneCountInString(header) + utf8.RuneCountInString(c.Body)
+	}
+	slices.Reverse(parts)
+	return strings.Join(parts, ""), len(parts)
 }
 
 func renderRuleFiles(input *source.ReviewInput) string {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -832,6 +833,9 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 		work.Posted = &rec
 	} else if work.Posted.ReviewID != record.ReviewID {
 		return fmt.Errorf("cannot repair findings for review %d", record.ReviewID)
+	} else if len(record.RootCommentIDs) > 0 {
+		work.Posted.PublisherID = record.PublisherID
+		work.Posted.RootCommentIDs = maps.Clone(record.RootCommentIDs)
 	}
 	for _, entry := range entries {
 		if entry.CommentID == 0 {
@@ -876,7 +880,7 @@ func repairBookComment(doc *PRDoc, draftID string, entry store.PRFinding) error 
 	return nil
 }
 
-func (b *Book) SavePublishEffects(id, token, publishID string, labelsSynced bool, pendingReplies map[string]int64, complete bool) error {
+func (b *Book) SavePublishEffects(id, token, publishID string, labelsSynced bool, pendingReplies map[string]int64, replies map[int64]int64, complete bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	key, draft, err := b.claimedBookDraft(id, token)
@@ -891,11 +895,14 @@ func (b *Book) SavePublishEffects(id, token, publishID string, labelsSynced bool
 	for i := range clone.Drafts {
 		if clone.Drafts[i].ID == id {
 			work := &clone.Drafts[i]
+			if len(replies) > 0 {
+				work.Posted.ReplyIDs = maps.Clone(replies)
+			}
 			if complete {
 				work.PublishIntent = nil
 			} else {
 				work.PublishIntent.LabelsSynced = labelsSynced
-				work.PublishIntent.ResolutionCommentIDs = pendingReplies
+				work.PublishIntent.ResolutionCommentIDs = maps.Clone(pendingReplies)
 			}
 		}
 	}

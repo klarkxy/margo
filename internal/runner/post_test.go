@@ -674,6 +674,10 @@ func testPostWritesPRFindingsAndRepliesResolvedBody(t *testing.T, lf ledgerFacto
 	if byID["f1"].CommentID != 501 || byID["f1"].Status != store.PRFindingOpen || byID["f1"].PostedDraftID != d.ID {
 		t.Fatalf("new row %#v", byID["f1"])
 	}
+	loaded, err := db.LoadDraft(d.ID)
+	if err != nil || loaded.Posted == nil || loaded.Posted.ReplyIDs[88] != 42 {
+		t.Fatalf("missing local reply receipt: %#v, %v", loaded.Posted, err)
+	}
 	if byID["old"].Status != store.PRFindingResolved || byID["old"].LastCheckedHead != head {
 		t.Fatalf("old row %#v", byID["old"])
 	}
@@ -1050,6 +1054,10 @@ func testPostReplyFailure(t *testing.T, lf ledgerFactory, status int, loseRespon
 	ts.mu.Unlock()
 	if result, err := Reconcile(context.Background(), postDeps(db, ts), d.ID, loaded.PublishIntent.ID); err != nil || !result.Reconciled {
 		t.Fatalf("reply recovery: %#v, %v", result, err)
+	}
+	loaded, err = db.LoadDraft(d.ID)
+	if err != nil || loaded.PublishIntent != nil || loaded.Posted == nil || loaded.Posted.ReplyIDs[88] != 42 {
+		t.Fatalf("missing recovered reply: %#v, %v", loaded.Posted, err)
 	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
