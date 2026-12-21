@@ -62,17 +62,15 @@ func TestZZShotsRepoExceptions(t *testing.T) {
 			if w == 360 {
 				m.cfgForm.Repos[0].TokensPerDay = 731000
 				m.stageConfigEdit()
-				m.repoTab = reposList
-				v.Frame()
-				if err := v.Click(m.Text("pickerEditRoutes")); err != nil {
-					t.Fatal(err)
-				}
-				v.Frame()
-				if m.runPreviewRepo != repo || !m.previewOpen {
-					t.Fatal("missing repository context")
-				}
-			} else {
-				m.openRepoSettings(repo, reposRoutes)
+			}
+			m.repoTab = reposList
+			v.Frame()
+			if err := v.Click(m.Text("pickerEditRoutes")); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			if m.runPreviewRepo != repo || !m.previewOpen {
+				t.Fatal("missing repository context")
 			}
 			m.runPreviewAuthor = "alice"
 			save("preview")

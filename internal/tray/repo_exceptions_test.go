@@ -42,6 +42,19 @@ func TestRepoExceptionsContextAndPreview(t *testing.T) {
 			}
 		})
 	}
+	t.Run("compact repository preview", func(t *testing.T) {
+		m, _ := repoTaskFixture(t, "en")
+		m.repoQuery = "margo"
+		m.SetExpanded("inventory:klarkxy/margo", true)
+		v := ui.NewTester(m.View, 360, 550)
+		v.Frame()
+		click(t, v, m.Text("pickerEditRoutes"))
+		visibleLabel(t, v, m.Text("repoBackToList"), 360, 550)
+		visibleLabel(t, v, m.Text("routeTryHint"), 360, 550)
+		if m.runPreviewRepo != "klarkxy/margo" {
+			t.Fatal("missing repository sample")
+		}
+	})
 	t.Run("reorder and return to excluded repository", func(t *testing.T) {
 		const repo = "klarkxy/archive-01"
 		cfg := store.DefaultConfig()
