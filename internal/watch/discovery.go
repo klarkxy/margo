@@ -24,6 +24,7 @@ func (w *Watcher) RefreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 			return
 		}
 	}
+	ctx = gh.WithRepoProgress(ctx, make(gh.RepoProgress))
 	w.refreshDiscoveredRepos(ctx, cfg, outcome, w.openRepos)
 }
 

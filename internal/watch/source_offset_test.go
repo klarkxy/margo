@@ -15,7 +15,7 @@ import (
 )
 
 func TestSourceOffset(t *testing.T) {
-	for _, mode := range []string{"shift", "duplicate", "paused", "discard"} {
+	for _, mode := range []string{"shift", "tail-shift", "duplicate", "exported", "paused", "discard"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				phase := 0
@@ -39,6 +39,9 @@ func TestSourceOffset(t *testing.T) {
 							return nil, r.Context().Err()
 						}
 						names := [][]string{{"a", "b"}, {"target"}}
+						if mode == "tail-shift" {
+							names = [][]string{{"a", "b"}, {"c", "d"}, {"target"}}
+						}
 						if paused {
 							names = [][]string{{"a"}, {"b"}, {"target"}}
 						}
@@ -46,7 +49,14 @@ func TestSourceOffset(t *testing.T) {
 							switch mode {
 							case "shift":
 								names = [][]string{{"b", "target"}}
-							case "duplicate":
+							case "tail-shift":
+								if n == 3 {
+									phase = 3
+								}
+								if phase == 3 {
+									names = [][]string{{"a", "b"}, {"d", "target"}}
+								}
+							case "duplicate", "exported":
 								names = [][]string{{"a", "b"}, {"B"}}
 							case "paused", "discard":
 								names = [][]string{{"new"}, {"fresh"}, {"target"}}
@@ -104,6 +114,14 @@ func TestSourceOffset(t *testing.T) {
 					time.Sleep(2 * time.Minute)
 				}
 				requests = nil
+				if mode == "exported" {
+					w.RefreshDiscoveredRepos(t.Context(), cfg, nil)
+					row := w.DiscoverySnapshot().Owners["owner"]
+					if row.State == "complete" || row.Primary.Complete {
+						t.Fatalf("exported refresh accepted overlap: %+v", row)
+					}
+					return
+				}
 				res, err := w.Poll(t.Context(), cfg, map[string]bool{"owner/target": true})
 				if err != nil {
 					t.Fatal(err)
@@ -122,7 +140,7 @@ func TestSourceOffset(t *testing.T) {
 					}
 					return
 				}
-				if s.Owners["owner"].State == "complete" || !s.LastFullCoverageAt.Equal(base) || s.Repositories["owner/target"].FullName == "" || len(res.Vanished) != 0 {
+				if s.Owners["owner"].Primary.Complete || s.Owners["owner"].State == "complete" || !s.LastFullCoverageAt.Equal(base) || s.Repositories["owner/target"].FullName == "" || len(res.Vanished) != 0 {
 					t.Fatal("unstable listing became authoritative")
 				}
 				phase = 0

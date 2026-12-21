@@ -288,9 +288,6 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 		// A superseded poll must never append into its parent's saved prefix.
 		src.Repos = slices.Clone(src.Repos)
 		cursor.pages = slices.Clone(cursor.pages)
-		if path != "" {
-			cursor.verify = len(cursor.pages)
-		}
 	}
 	seen := make(map[string]bool, len(src.Repos))
 	for _, repo := range src.Repos {
@@ -353,6 +350,12 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 					return src
 				}
 				seen[key] = true
+			}
+			// Every page before the terminal response determined an offset,
+			// including pages fetched after resuming. Freeze the verification
+			// range once, so later rounds can continue a partial reverse pass.
+			if resumed && next == "" {
+				cursor.verify = len(cursor.pages)
 			}
 			cursor.pages = append(cursor.pages, repoPage{path, next, len(src.Repos), len(src.Repos) + len(page)})
 		}

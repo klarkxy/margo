@@ -209,7 +209,7 @@ func TestSlowOwnerPages(t *testing.T) {
 }
 
 func TestOwnerCursor(t *testing.T) {
-	for _, mode := range []string{"long", "boundary", "force", "identity", "config", "cancel", "affiliated", "server"} {
+	for _, mode := range []string{"long", "five", "boundary", "force", "identity", "config", "cancel", "affiliated", "server"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				login := "viewer"
@@ -219,6 +219,10 @@ func TestOwnerCursor(t *testing.T) {
 					delay = 10 * time.Second
 				}
 				count := 4
+				if mode == "five" {
+					count = 5
+					delay = 11 * time.Second
+				}
 				if mode == "force" {
 					count = 5
 				}
@@ -306,17 +310,18 @@ func TestOwnerCursor(t *testing.T) {
 				if mode == "force" && len(pages) < count {
 					t.Fatalf("force lost recovery budget: %v", pages)
 				}
-				for retry := 0; retry < 2 && s.LastFullCoverageAt.IsZero(); retry++ {
+				rounds := 2
+				for ; rounds < 5 && s.LastFullCoverageAt.IsZero(); rounds++ {
 					time.Sleep(2 * time.Minute)
 					roundPoll(t, w, cfg)
 					s = w.DiscoverySnapshot()
 				}
-				t.Logf("including prefix checks %v", pages)
-				if len(pages) != count+before || len(s.Repositories) != count || s.LastFullCoverageAt.IsZero() || s.Scans[fmt.Sprintf("owner/r%d", count)].State != "success" {
+				t.Logf("rounds=%d including offset checks %v", rounds, pages)
+				if len(pages) != 2*count-1 || len(s.Repositories) != count || s.LastFullCoverageAt.IsZero() || s.Scans[fmt.Sprintf("owner/r%d", count)].State != "success" {
 					t.Fatalf("incomplete: pages=%v owner=%s", pages, s.Owners["owner"].State)
 				}
 				for i, n := range pages[count:] {
-					if n != before-i {
+					if n != count-1-i {
 						t.Fatalf("wrong prefix check: %v", pages)
 					}
 				}
