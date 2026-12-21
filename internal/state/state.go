@@ -112,16 +112,18 @@ func (k PRKey) fileName() string {
 }
 
 type ReviewParams struct {
-	Model     string `json:"model,omitempty"`
-	Effort    string `json:"effort,omitempty"`
-	Plan      string `json:"plan,omitempty"`
-	Timeout   string `json:"timeout,omitempty"`
-	Full      bool   `json:"full,omitempty"`
-	Fresh     bool   `json:"fresh,omitempty"`
-	Intensity string `json:"intensity,omitempty"`
+	Model           string `json:"model,omitempty"`
+	Effort          string `json:"effort,omitempty"`
+	Plan            string `json:"plan,omitempty"`
+	Timeout         string `json:"timeout,omitempty"`
+	Full            bool   `json:"full,omitempty"`
+	Fresh           bool   `json:"fresh,omitempty"`
+	Intensity       string `json:"intensity,omitempty"`
+	SnapshotBackend string `json:"snapshot_backend,omitempty"`
 }
 
 type Request struct {
+	Head        string       `json:"head,omitempty"`
 	ID          string       `json:"id,omitempty"`
 	Params      ReviewParams `json:"params"`
 	RequestedAt time.Time    `json:"requested_at"`
@@ -135,6 +137,7 @@ type FindingEntry struct {
 }
 
 type PRDoc struct {
+	CanceledHead           string                  `json:"canceled_head,omitempty"`
 	Key                    PRKey                   `json:"-"`
 	Repo                   string                  `json:"repo"`
 	Number                 int                     `json:"number"`
@@ -187,7 +190,8 @@ const (
 )
 
 type Publication struct {
-	Status string `json:"status"`
+	RetryAt time.Time `json:"retry_at,omitzero"`
+	Status  string    `json:"status"`
 	// Reason carries the policy.Reason code (or an engine-side code) that
 	// decided a deferred or skipped automatic publication.
 	Reason   string   `json:"reason,omitempty"`

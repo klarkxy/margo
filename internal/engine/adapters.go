@@ -63,8 +63,9 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
-		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity,
+		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
 	}
+	req.ExpectedHead = a.ExpectedHead
 	req.MaxLines = requestMaxLines(cfg, a)
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
@@ -211,6 +212,16 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
+	// Only the initial GetPR can be deferred here. Reconciliation and
+	// uncertain writes retain their normal failure handling.
+	if failure, ok := gh.ReadFailureOf(err); !posted.ReviewAttempted && ok && failure.Operation == "get_pr" && gh.IsTransient(err) {
+		return state.Publication{Status: PublicationDeferred, Reason: "github_read_" + string(failure.Kind), RetryAt: failure.RetryAt}
+	}
+	var held *heldRead
+	var limited *gh.APIError
+	if !posted.ReviewAttempted && errors.Is(err, gh.ErrReadHeld) && ((errors.As(err, &held) && held.key.Operation == "get_pr") || (errors.As(err, &limited) && limited.Path == "get_pr")) {
+		return state.Publication{Status: PublicationDeferred, Reason: "github_read_permit"}
+	}
 	if errors.Is(err, runner.ErrAutoPostSkipped) {
 		return state.Publication{Status: "skipped", Warnings: []string{"Auto-post skipped: review eligibility could not be confirmed. The draft remains local."}}
 	}

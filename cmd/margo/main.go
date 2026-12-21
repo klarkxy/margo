@@ -77,8 +77,8 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprint(os.Stderr, `Usage:
-  margo review [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--fresh]
-  margo pr <owner/repo#N | PR URL> [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh]
+  margo review [--snapshot-backend BACKEND] [--layerfs-project STORE/PROJECT [--layerfs-branch BRANCH] [--layerfs-root DIR]] [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--fresh]
+  margo pr <owner/repo#N | PR URL> [--snapshot-backend BACKEND] [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh]
   margo drafts [--all] [draft ID] [--json]
   margo drafts preview <draft ID> [--drop finding-id[,finding-id...]] [--json]
   margo post <draft ID> [--reconcile | [--drop finding-id[,finding-id...]] [--yes]] [--json]
@@ -100,7 +100,8 @@ func usage() {
   margo doctor [--quick] [model]
 
 With no command, margo review is implied.
-Without --head, margo review compares the working tree (staged, unstaged and untracked changes) against HEAD, or against merge-base(--base, HEAD) when --base is given. Pass --base REV --head REV to review committed changes only.
+With --layerfs-project, margo review reads committed changes directly from LayerFS.
+Without --layerfs-project or --head, margo review compares the working tree (staged, unstaged and untracked changes) against HEAD, or against merge-base(--base, HEAD) when --base is given. Pass --base REV --head REV to review committed changes only.
 `)
 }
 
@@ -271,6 +272,7 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	ctx := context.Background()
+	doctorLayerFS(ctx, stdout, cfg)
 	accessCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	statuses, accessErr := doctorRepoAccess(accessCtx, cfg)
 	cancel()

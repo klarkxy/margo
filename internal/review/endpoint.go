@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -10,6 +11,13 @@ import (
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
 )
+
+// A missing model or endpoint cannot be repaired by changing the review
+// task. Let the runner select a backup or report the upstream failure.
+func missingModelEndpoint(err error) bool {
+	var e *llm.HTTPError
+	return errors.As(err, &e) && e.StatusCode == http.StatusNotFound
+}
 
 type Endpoint struct {
 	Name          string

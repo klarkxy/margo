@@ -136,7 +136,7 @@ func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []
 					if !wide && d.err != nil {
 						ui.Text(c, m.discoveryState(d)).FontSize(12).TextColor(pal.Warning)
 					}
-					i := slices.IndexFunc(access, func(a gh.RepoAccess) bool { return store.RepoKey(a.Repo) == key })
+					i := slices.IndexFunc(access, func(a gh.RepoAccess) bool { return d.inventory.Login != "" && store.RepoKey(a.Repo) == key })
 					accessBlocked := i >= 0 && access[i].Blocked
 					if live == nil {
 						fallback := fallbackOverviewRow(row, missingWatchRoute(d.err))
@@ -146,7 +146,16 @@ func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []
 						}
 						m.repoOverview(c, pal, fallback, row, d.inventory, accessBlocked)
 					} else {
-						m.repoOverview(c, pal, *live, row, d.inventory, accessBlocked)
+						r := *live
+						if i >= 0 {
+							if noAccessOrPending(access[i].ReadPulls) {
+								r.ReadPulls = string(access[i].ReadPulls)
+							}
+							if noAccessOrPending(access[i].WriteReview) {
+								r.WriteReview = string(access[i].WriteReview)
+							}
+						}
+						m.repoOverview(c, pal, r, row, d.inventory, accessBlocked)
 					}
 					if i >= 0 && repoAccessActionable(access[i]) {
 						m.repoAccessPanel(c, access[i:i+1])

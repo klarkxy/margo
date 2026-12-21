@@ -66,15 +66,16 @@ type identityPullsCache struct {
 }
 
 type RepoPulls struct {
-	AttemptedAt time.Time
-	Reviewer    string
-	Repo        string
-	Owner       string
-	RepoName    string
-	Config      store.RepoConfig
-	Pulls       []gh.Pull
-	Err         error
-	Skipped     bool
+	AttemptedAt   time.Time
+	Reviewer      string
+	Repo          string
+	Owner         string
+	RepoName      string
+	Config        store.RepoConfig
+	Pulls         []gh.Pull
+	Err           error
+	Skipped       bool
+	admissionHeld bool
 
 	OldCacheText string
 	UpdatedCache gh.PullsCache
@@ -232,6 +233,8 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 			}
 			results[i].Err = nil
 			results[i].Skipped = true
+		case errors.Is(results[i].Err, gh.ErrReadHeld):
+			results[i] = RepoPulls{Skipped: true, admissionHeld: true, Config: repos[i], Repo: store.RepoKey(repos[i].Name)}
 		case !fetched[i] && reserved:
 			if outcome != nil {
 				outcome.RateLimited(reset, w.now())
@@ -393,6 +396,9 @@ func (w *Watcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PR
 				}
 				key := batch[i]
 				pr, err := ghClient.GetPR(ctx, key.Owner, key.Repo, key.Number)
+				if errors.Is(err, gh.ErrReadHeld) {
+					continue
+				}
 				probed := ClassifyPR(key, pr, err)
 				outMu.Lock()
 				out[key] = probed

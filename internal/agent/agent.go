@@ -188,9 +188,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				})
 			}
 		}
-		if startTurn > 1 && turn == startTurn {
-			fireFirstResp()
-		}
 		events, retryUsage, err := callWithRetries(ctx, client, req, fireFirstResp)
 		deltaUsage.Add(retryUsage)
 		if elapsed := time.Since(reqStart); elapsed > slowest {

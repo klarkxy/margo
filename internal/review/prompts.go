@@ -74,6 +74,8 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 	description := "Uncommitted changes in the working tree, compared with the last commit. " + source.LiveInputNotice
 	if input.Mode == source.ModeRange || input.Mode == source.ModePR {
 		description = "Committed changes between two revisions, compared at their merge base."
+	} else if input.Mode == source.ModeLayerFS {
+		description = "Committed changes in a LayerFS project at fixed revisions."
 	}
 	if input.Since != "" && input.IncrementalReason != "" {
 		description = "Incremental review after the pull request was rebased or its base changed: the diff below shows the whole pull-request diff for only the files whose changes differ from Margo's last published review. The file list covers the whole pull request."
@@ -88,6 +90,41 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 		"KNOWN_FINDINGS":     renderKnownFindings(input.Known),
 	})
 	return CommonPrompts{System: system, Repository: repo, Change: change, FullDiff: fullInL2, DiffBytes: len(full)}
+}
+
+// Use structured hunks only. A PR description or source line can imitate
+// a numbered diff header, and a split file can span multiple agents.
+func visibleDiffLines(files []*diff.File, items []plan.Item) map[string]map[int]string {
+	visible := make(map[string]map[int]string)
+	add := func(f *diff.File, h *diff.Hunk) {
+		if f.Status == diff.StatusDeleted || f.ExcludedReason != "" {
+			return
+		}
+		for _, line := range h.Lines {
+			if line.Kind != diff.LineContext && line.Kind != diff.LineAdded {
+				continue
+			}
+			if visible[f.Path] == nil {
+				visible[f.Path] = make(map[int]string)
+			}
+			visible[f.Path][line.HeadLine] = line.Text
+		}
+	}
+	for _, item := range items {
+		if item.Hunks == nil {
+			files = append(files, item.File)
+			continue
+		}
+		for _, i := range item.Hunks {
+			add(item.File, item.File.Hunks[i])
+		}
+	}
+	for _, f := range files {
+		for _, h := range f.Hunks {
+			add(f, h)
+		}
+	}
+	return visible
 }
 
 func renderKnownFindings(known []finding.Finding) string {

@@ -217,6 +217,23 @@ margo jobs retry <attempt-id>
 - 发布中断后若草稿标记为待核对，运行 `margo post <draft-id> --reconcile` 核对原审查结果，不会重复提交。
 - 升级前先停止 `margo serve` 与 `margo-tray` 并备份状态目录，重启后用 `margo serve status` 核对运行版本。
 
+### 可选的 LayerFS 快照
+
+Git 仍是唯一必需的外部运行时。默认 `worktree` 跳过 LayerFS 探测。本地工作区审查（包括只传 `review --base X`）始终读磁盘。要为提交区间、PR 和服务审查启用快照，在 `config.json` 顶层加入以下设置。
+
+```json
+{
+  "snapshot_backend": "auto",
+  "layerfs": {"command": "", "wsl_distro": "", "sync_timeout": "60s", "call_timeout": "15s"}
+}
+```
+
+`auto` 静默回退，`layerfs` 回退时输出警告。探测或同步失败时创建分离式 Git Worktree，工具读取失败时直接查询同一 Git 提交。`review` 和 `pr` 可用 `--snapshot-backend` 覆盖配置。仅命令行支持的 `layerfs-strict` 在后端出错时返回失败。严格模式的 PR 审查在前台运行并直接输出结果，不写入服务历史或持久草稿。服务 API 和 `--queue` 均拒绝严格模式。依赖检索优先使用固定提交，来自本地安装目录的补充文件会标明来源。长行截断后，只有 LayerFS 返回连续字节偏移及对应证明时才能安全续读。启用后可用 `margo doctor` 检查安装状态。
+
+从源码构建 [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c24de70d217fa95e510c85beb2575ecfc6)。Margo 直连 2.x JSON CLI，无需 MCP 或 FUSE。`command` 可指定可执行文件路径，留空时 Linux/macOS 从 PATH 查找，Windows 通过 WSL2 运行，`wsl_distro` 可指定发行版。WSL 的 Store 使用 Linux 原生目录 `$HOME/.cache/margo/layerfs`，避开 `/mnt`。托管缓存 `margo/layerfs` 含受跟踪文件内容，应限制访问权限。SQLite WAL 的 NORMAL 模式无法保证断电持久性，缓存可从 Git 重建。
+
+外部项目示例为 `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature`。默认从分叉点比较，可用 `--base` 指定基线。也可将分支选项换成 `--base A --head B` 比较两个明确的引用。只审查已提交内容，外部项目没有 Git 兜底。外部检索会跳过二进制文件，上游省略的大补丁会标记为超出大小限制。托管快照跳过大于 8 MiB 的文件，检索可能遗漏这些文件。需要完整 Git 检索范围时使用 `--snapshot-backend worktree`。
+
 ## 开发与测试
 
 ```sh

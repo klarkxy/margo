@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -72,6 +74,10 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			ts = view.StartedAt
 		}
 		e.recordTokenSpend(ts, key.FullName(), ev.Usage, now)
+		if view.ErrorClass == readHeldClass {
+			e.refundHeldStart(view)
+			return
+		}
 		pr := e.pr(key)
 		e.indexFinishedAttempt(pr, view)
 		pr.summaries = append(pr.summaries, policy.AttemptSummary{
@@ -185,19 +191,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			recoverFailed = true
 			continue
 		}
-		view.Outcome = state.OutcomeInterrupted
-		view.FinishedAt = now
-		key, err := state.ParsePRKey(view.PR)
-		if err == nil {
-			pr := e.pr(key)
-			e.indexFinishedAttempt(pr, view)
-			pr.summaries = append(pr.summaries, policy.AttemptSummary{
-				ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
-				RequestID: requestIDs[view.ID],
-				Outcome:   state.OutcomeInterrupted,
-				StartedAt: view.StartedAt, FinishedAt: now,
-			})
-		}
+		applyFinish(view, ev)
 	}
 	if recoverFailed {
 		readiness = "recovery_failed"
@@ -214,7 +208,13 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	for _, key := range e.book.Keys() {
 		e.pr(key)
 	}
+	var nextRecovery time.Time
 	for _, pr := range e.prs {
+		if req := e.book.Request(pr.key); req != nil {
+			pr.recovery = &recoveryPlan{next: &nextRecovery, requestID: req.ID, manual: true}
+		} else if len(pr.summaries) > 0 {
+			pr.recovery = &recoveryPlan{next: &nextRecovery}
+		}
 		if pr.obs != nil || len(pr.summaries) == 0 {
 			continue
 		}
@@ -235,11 +235,9 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			if err != nil || draft.PublishIntent == nil {
 				continue
 			}
-			intentID := draft.PublishIntent.ID
-			e.inFlightPubs++
-			e.pubWG.Add(1)
-			go e.reconcilePending(draftID, intentID)
+			e.reconciles = append(e.reconciles, pendingReconcile{draftID: draftID, intentID: draft.PublishIntent.ID, repo: draft.Owner + "/" + draft.Repo})
 		}
+		e.resumeReconciles()
 	}
 
 	if e.haveConfig {
@@ -253,7 +251,46 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	return readiness
 }
 
-func (e *Engine) reconcilePending(draftID, intentID string) {
+type pendingReconcile struct {
+	draftID, intentID, repo string
+	blocked                 *policy.GitHubReadKey
+	notBefore               time.Time
+}
+
+// Leave held drafts unclaimed. Independent repositories can still make progress.
+func (e *Engine) resumeReconciles() {
+	if e.shutdown || e.recoveryFailed || e.reconciling || len(e.reconciles) == 0 {
+		return
+	}
+	for i, job := range e.reconciles {
+		status := e.readStatus(job.repo, "get")
+		if status.Allowed && job.blocked != nil {
+			if c := e.readClient(); c == nil {
+				status = e.reads.Check(*job.blocked)
+			} else if host, id := c.ReadIdentity(); host == job.blocked.Host && id == job.blocked.Identity {
+				status = e.readStatus(job.blocked.Repo, job.blocked.Operation)
+			}
+		}
+		if job.notBefore.After(e.clock.Now()) && job.notBefore.After(status.Until) {
+			status.Allowed, status.Until = false, job.notBefore
+		}
+		if !status.Allowed {
+			e.watchRead(status)
+			continue
+		}
+		job.notBefore = time.Time{}
+		job.blocked = nil
+		e.reconciles = slices.Delete(e.reconciles, i, i+1)
+		e.reconciling = true
+		e.inFlightPubs++
+		e.pubWG.Add(1)
+		go e.reconcilePending(job)
+		return
+	}
+}
+
+func (e *Engine) reconcilePending(job pendingReconcile) {
+	draftID, intentID := job.draftID, job.intentID
 	defer e.pubWG.Done()
 	var lastErr error
 	for attempt := 0; attempt <= len(reconcileBackoffs); attempt++ {
@@ -267,10 +304,17 @@ func (e *Engine) reconcilePending(draftID, intentID string) {
 			case <-timer.C:
 			}
 		}
-		callCtx, cancel := context.WithTimeout(e.pubCtx, 2*time.Minute)
+		callCtx, cancel := context.WithTimeout(gh.WithReadLimits(e.readContext(e.pubCtx), 2*time.Minute, e.clock.Now), 2*time.Minute)
 		err := e.publisher.Reconcile(callCtx, draftID, intentID)
 		cancel()
 		lastErr = err
+		var api *gh.APIError
+		if errors.As(err, &api) && api.RateLimited {
+			if at := api.RetryNotBefore(e.clock.Now()); !at.IsZero() {
+				job.notBefore = at
+				break
+			}
+		}
 		if err == nil || !gh.IsTransient(err) || e.bgCtx.Err() != nil {
 			break
 		}
@@ -286,6 +330,16 @@ finish:
 	k, kerr := e.draftKey(draftID)
 	e.send(func() {
 		e.inFlightPubs--
+		e.reconciling = false
+		defer e.resumeReconciles()
+		var held *heldRead
+		if !e.shutdown && (errors.As(lastErr, &held) || !job.notBefore.IsZero()) {
+			if held != nil {
+				job.blocked = &held.key
+			}
+			e.reconciles = append(e.reconciles, job)
+			return
+		}
 		if lastErr != nil {
 			e.logf("reconcile publish %s: %v", draftID, lastErr)
 		} else if posted != nil {
@@ -375,6 +429,8 @@ func (e *Engine) loop(ctx context.Context) {
 			return
 		}
 		select {
+		case <-e.readChanged:
+			e.wakeReads()
 		case fn := <-e.events:
 			fn()
 		case <-done:
@@ -396,6 +452,9 @@ func (e *Engine) runningAttempts() []*runningAttempt {
 
 func (e *Engine) beginShutdown() {
 	e.shutdown = true
+	if e.readStop != nil {
+		e.readStop()
+	}
 	e.bgCancel()
 	if e.pollTimer != nil {
 		e.pollTimer()

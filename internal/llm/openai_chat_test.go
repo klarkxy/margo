@@ -3,9 +3,12 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -160,6 +163,60 @@ func TestStickySessionIDHeaderWithoutChatPromptCacheKey(t *testing.T) {
 	}
 }
 
+func TestGrokChatCacheRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name, model string
+		status      int
+		body        string
+	}{
+		{"accepted", "auto/grok-4.6", 0, ""},
+		{"message", "grok-4.6", 400, `{"error":{"message":"unknown parameter prompt_cache_key"}}`},
+		{"loc", "grok-4.6", 400, `{"detail":[{"loc":["body","prompt_cache_key"],"msg":"extra field"}]}`},
+		{"param", "grok-4.6", 422, `{"error":{"param":"prompt_cache_key","message":"unsupported field"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if got := r.Header.Get("session_id"); got != "review-id" {
+					t.Errorf("session header = %q", got)
+				}
+				if tc.status == 0 || n == 1 {
+					if got := body["prompt_cache_key"]; got != "review-id" {
+						t.Errorf("cache key = %v", got)
+					}
+				} else if _, ok := body["prompt_cache_key"]; ok {
+					t.Error("retried rejected field")
+				}
+				if tc.status != 0 && n == 1 {
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+			c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+			req := Request{Model: tc.model, SessionID: "review-id", Messages: []Message{TextMessage("user", "shared")}}
+			collectEvents(t, c, req)
+			req.Messages = append(req.Messages, TextMessage("assistant", "response"), TextMessage("user", "follow up"))
+			collectEvents(t, c, req)
+			want := int32(2)
+			if tc.status != 0 {
+				want++
+			}
+			if calls.Load() != want {
+				t.Fatalf("requests = %d, want %d", calls.Load(), want)
+			}
+		})
+	}
+}
+
 func TestUsageReasoningShare(t *testing.T) {
 	u := Usage{UncachedInput: 50, CacheRead: 30, Output: 120, Reasoning: 100}
 	if got := u.ReasoningShare(); got != 0.5 {
@@ -167,5 +224,55 @@ func TestUsageReasoningShare(t *testing.T) {
 	}
 	if got := (Usage{}).ReasoningShare(); got != 0 {
 		t.Fatalf("empty ReasoningShare = %v, want 0", got)
+	}
+}
+
+func TestGrokChatCacheRejectionFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, param string
+		want        int32
+	}{
+		{"unrelated", "model", 1},
+		{"retry fails", "prompt_cache_key", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if _, has := body["prompt_cache_key"]; has != (n == 1 || n > tc.want) {
+					t.Errorf("request %d cache key present = %v", n, has)
+				}
+				if n > tc.want {
+					fmt.Fprint(w, "data: [DONE]\n\n")
+					return
+				}
+				w.WriteHeader(400)
+				fmt.Fprintf(w, `{"error":{"param":%q,"message":"invalid field","input":{"prompt_cache_key":"private-payload"}}}`, tc.param)
+			}))
+			defer srv.Close()
+			c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+			req := Request{Model: "grok-4.6", SessionID: "review-id", Messages: []Message{TextMessage("user", "shared")}}
+			var got error
+			for _, err := range c.Stream(t.Context(), req) {
+				if err != nil {
+					got = err
+				}
+			}
+			var e *HTTPError
+			if !errors.As(got, &e) || e.StatusCode != 400 || strings.Contains(e.Body+got.Error(), "private-payload") {
+				t.Fatal("expected sanitized HTTP 400")
+			}
+			if calls.Load() != tc.want {
+				t.Fatalf("requests = %d, want %d", calls.Load(), tc.want)
+			}
+			collectEvents(t, c, req)
+			if calls.Load() != tc.want+1 {
+				t.Fatal("unexpected follow-up retry")
+			}
+		})
 	}
 }

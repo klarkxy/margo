@@ -10,14 +10,15 @@ import (
 )
 
 type repoOverviewPolicy struct {
-	mode, scope, destination string
-	roles                    string
-	empty, autoPost          bool
+	mode, scope, destination   string
+	roles                      string
+	empty, autoPost, inherited bool
 }
 
 func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy {
 	mode := store.RepoWatchInherit
-	if repo := store.FindRepo(cfg, name); repo != nil {
+	repo := store.FindRepo(cfg, name)
+	if repo != nil {
 		mode = repo.EffectiveWatchMode()
 	}
 	destination := m.Text("overviewLocal")
@@ -32,7 +33,7 @@ func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy
 	var labels []string
 	for _, role := range roles {
 		if role != strings.TrimSpace(role) || !store.IsGitHubAuthorRole(role) {
-			return repoOverviewPolicy{mode: mode, scope: m.Text("overviewInvalidRole") + " · " + m.Text("repoRolesEmpty"), destination: destination, autoPost: autoPost, empty: true}
+			return repoOverviewPolicy{inherited: repo == nil || repo.AutoPost == nil, mode: mode, scope: m.Text("overviewInvalidRole") + " · " + m.Text("repoRolesEmpty"), destination: destination, autoPost: autoPost, empty: true}
 		}
 		labels = append(labels, m.roleLabel(strings.ToUpper(role)))
 	}
@@ -46,7 +47,7 @@ func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy
 			scope = m.Text(who) + " · " + labels[0]
 		}
 	}
-	return repoOverviewPolicy{autoPost: autoPost, empty: len(labels) == 0, mode: mode, scope: scope, destination: destination, roles: strings.Join(labels, ", ")}
+	return repoOverviewPolicy{inherited: repo == nil || repo.AutoPost == nil, autoPost: autoPost, empty: len(labels) == 0, mode: mode, scope: scope, destination: destination, roles: strings.Join(labels, ", ")}
 }
 
 func fallbackOverviewRow(row repoRow, legacy bool) api.WatchRepo {
@@ -94,7 +95,10 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 	writeLimited := r.WriteReview == "no_access" || r.WriteReview == "pending_invitation"
 	blocked := (inv.ConfigRevision != "" && inv.ConfigRevision != m.cfgRevision) || scanDenied(r) || inv.Paused || inv.State == "paused" || r.AutoHoldReason != ""
 	qualify := func(p *repoOverviewPolicy, excluded bool) {
-		if blocked || excluded || p.empty || (p.autoPost && (accessBlocked || writeLimited)) {
+		if current.inherited != after.inherited && p.inherited {
+			p.destination = fmt.Sprintf(m.Text("repoPostGlobal"), p.destination)
+		}
+		if blocked || excluded || p.empty || (p.autoPost && (inv.Login == "" || accessBlocked || writeLimited)) {
 			p.destination = m.Text("overviewInactive") + " · " + p.destination
 		}
 	}
@@ -146,6 +150,25 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() { fact("overviewDestination", current.destination, after.destination) })
 		if uiButtonSmall(c, m.Text("pickerEditRoutes"), btnSecondary).Clicked() {
 			m.openRepoSettings(r.Name, reposRoutes)
+		}
+	})
+	if !r.InScope && (r.Scan != "pending_discovery" || current.mode == store.RepoWatchExclude || r.ScopeReason == "explicit_exclude") {
+		ui.Text(c, m.Text("repoPostRetained")).FontSize(12).TextColor(pal.TextMuted)
+	}
+	ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+		permission := m.Text("setupIdentityPending")
+		if inv.Login != "" {
+			permission = fmt.Sprintf(m.Text("repoAccessOperations"), m.Text("repoAccess_"+orDefault(r.ReadPulls, "undetermined")), m.Text("repoAccess_"+orDefault(r.WriteReview, "undetermined")))
+			if current.autoPost && r.ReadPulls == "available" && !writeLimited && r.WriteReview != "available" {
+				permission = m.Text("repoPostUnknown")
+			}
+			permission = "@" + inv.Login + " · " + permission
+		}
+		ui.Text(c, permission).FontSize(12).TextColor(pal.TextMuted)
+		if inv.Login == "" || scanDenied(r) || writeLimited {
+			if uiButtonSmall(c, m.Text("repoPostAccount"), btnSecondary).Clicked() {
+				m.JumpToPublishSettings()
+			}
 		}
 	})
 	if r.Scan == "legacy" || r.Scan == "pending_discovery" {

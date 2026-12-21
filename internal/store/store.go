@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/providerurl"
 )
 
@@ -341,6 +342,8 @@ func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID
 }
 
 type Config struct {
+	SnapshotBackend   string                   `json:"snapshot_backend,omitempty"`
+	LayerFS           layerfs.Config           `json:"layerfs,omitzero"`
 	Model             string                   `json:"model"`
 	Effort            string                   `json:"effort"`
 	Language          string                   `json:"language"`
@@ -908,7 +911,32 @@ func configReplacementMode(mode os.FileMode, goos string) os.FileMode {
 	return mode
 }
 
+func ValidSnapshotBackend(s string) bool {
+	return s == "worktree" || s == "auto" || s == "layerfs"
+}
+
 func validateConfig(cfg Config) error {
+	if cfg.SnapshotBackend != "" && !ValidSnapshotBackend(cfg.SnapshotBackend) {
+		return fmt.Errorf("invalid snapshot_backend %q (must be worktree, auto, or layerfs)", cfg.SnapshotBackend)
+	}
+	for _, field := range []struct{ name, value string }{
+		{"sync_timeout", cfg.LayerFS.SyncTimeout},
+		{"call_timeout", cfg.LayerFS.CallTimeout},
+	} {
+		if field.value != "" {
+			if d, err := time.ParseDuration(field.value); err != nil || d <= 0 {
+				return fmt.Errorf("layerfs.%s must be a positive duration, got %q", field.name, field.value)
+			}
+		}
+	}
+	for _, field := range []struct{ name, value string }{
+		{"command", cfg.LayerFS.Command},
+		{"wsl_distro", cfg.LayerFS.WSLDistro},
+	} {
+		if field.value != "" && (strings.TrimSpace(field.value) == "" || strings.ContainsAny(field.value, "\x00\r\n")) {
+			return fmt.Errorf("invalid layerfs.%s", field.name)
+		}
+	}
 	if cfg.Language != "" && cfg.Language != "zh" && cfg.Language != "en" && cfg.Language != "ja" {
 		return fmt.Errorf("invalid language %q (must be zh, ja, or en)", cfg.Language)
 	}

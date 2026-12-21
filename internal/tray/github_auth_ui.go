@@ -14,6 +14,9 @@ import (
 )
 
 type gitHubAuthUIState struct {
+	repoRefreshLogin string
+	repoRetryAt      time.Time
+
 	loaded          bool
 	loading         bool
 	discovering     bool
@@ -58,6 +61,20 @@ func (m *Model) gitHubAuthSnapshot() (api.GitHubAuthStatus, bool, bool, bool, bo
 	return st, m.ghAuth.loaded, m.ghAuth.discovering, m.ghAuth.busy, m.ghAuth.legacy, m.ghAuth.actionErr, loadErrText
 }
 
+// A changed inventory login can retry immediately. Throttle redraws for the same login.
+func (m *Model) refreshRepoIdentity(login string) {
+	m.mu.Lock()
+	cooling := strings.EqualFold(m.ghAuth.repoRefreshLogin, login) && time.Now().Before(m.ghAuth.repoRetryAt)
+	if m.ghAuth.pollingWeb || m.ghAuth.loading || m.ghAuth.busy || cooling {
+		m.mu.Unlock()
+		return
+	}
+	m.ghAuth.repoRefreshLogin = login
+	m.ghAuth.repoRetryAt = time.Now().Add(30 * time.Second)
+	m.mu.Unlock()
+	m.loadGitHubAuthStatus(true, false)
+}
+
 func (m *Model) ensureGitHubAuthStatus() {
 	m.loadGitHubAuthStatus(false, false)
 }
@@ -79,7 +96,7 @@ func (m *Model) syncConfigAfterGitHubMutation(ctx context.Context) {
 
 func (m *Model) loadGitHubAuthStatus(force, discoverGH bool) {
 	m.mu.Lock()
-	if m.ghAuth.legacy {
+	if m.ghAuth.legacy || m.ghAuth.pollingWeb {
 		m.mu.Unlock()
 		return
 	}
@@ -120,6 +137,9 @@ func (m *Model) loadGitHubAuthStatus(force, discoverGH bool) {
 			return
 		}
 		m.ghAuth.loading = false
+		if err == nil && st.IdentityError == "" && strings.EqualFold(st.VerifiedLogin, m.ghAuth.repoRefreshLogin) {
+			m.ghAuth.repoRefreshLogin = ""
+		}
 		if discoverGH {
 			m.ghAuth.discovering = false
 		}
@@ -201,6 +221,7 @@ func (m *Model) pollGitHubWebLogin(gen uint64) {
 			m.mu.Lock()
 			if m.ghAuth.gen == gen {
 				m.ghAuth.actionErr = err.Error()
+				m.ghAuth.pollingWeb = false
 				if m.ghAuth.status.WebLogin.InProgress() {
 					m.ghAuth.status.WebLogin.State = gh.WebLoginFailed
 					m.ghAuth.status.WebLogin.Error = err.Error()
@@ -231,6 +252,9 @@ func (m *Model) pollGitHubWebLogin(gen uint64) {
 			completed = true
 		}
 		stillRunning := st.WebLogin.InProgress()
+		if !stillRunning {
+			m.ghAuth.pollingWeb = false
+		}
 		m.mu.Unlock()
 
 		if completed {
@@ -276,6 +300,10 @@ func (m *Model) runGitHubAuthMutation(op func(context.Context) (api.GitHubAuthSt
 		m.ghAuth.busy = false
 		if err != nil {
 			m.ghAuth.actionErr = err.Error()
+			if m.ghAuth.status.WebLogin.InProgress() && !m.ghAuth.pollingWeb {
+				m.ghAuth.pollingWeb = true
+				go m.pollGitHubWebLogin(m.ghAuth.gen)
+			}
 			m.mu.Unlock()
 			return nil
 		}
@@ -370,6 +398,10 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 
 			ui.Text(c, m.Text("ghAuthIsolationHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(2)
 
+			loginPending := auth.WebLogin.InProgress()
+			if loginPending {
+				ui.Text(c, m.Text("ghAuthWaitToImport")).FillWidth().FontSize(12).TextColor(pal.TextMuted)
+			}
 			blockedByDraft := m.cfgDirty || m.configSaveInFlight()
 			if blockedByDraft {
 				ui.Text(c, m.Text("ghAuthApplyFirst")).FontSize(12).TextColor(pal.Warning).MaxLines(2)
@@ -380,7 +412,7 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 			} else if loadErrText != "" {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 					ui.Text(c, loadErrText).FontSize(12).TextColor(pal.Danger).MaxLines(3).Grow(1)
-					if uiButtonSmall(c, m.Text("refresh"), btnSecondary).Disabled(busy).Clicked() {
+					if uiButtonSmall(c, m.Text("refresh"), btnSecondary).Disabled(busy || loginPending).Clicked() {
 						m.loadGitHubAuthStatus(true, false)
 					}
 				})
@@ -499,7 +531,7 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 						return m.client.StartGitHubWebLogin(ctx)
 					})
 				}
-				if uiButtonSmall(c, m.Text("ghAuthImportDefault"), btnSecondary).Disabled(disabled).Clicked() {
+				if uiButtonSmall(c, m.Text("ghAuthImportDefault"), btnSecondary).Disabled(disabled || loginPending).Clicked() {
 					m.ghAuth.importPanelOpen = !m.ghAuth.importPanelOpen
 					if m.ghAuth.importPanelOpen {
 						m.loadGitHubAuthStatus(true, true)
@@ -526,7 +558,7 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 					Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
 							ui.Text(c, m.Text("ghAuthDefaultAccounts")).FontSize(12).Bold().TextColor(pal.TextMuted).Grow(1)
-							if uiButtonSmall(c, m.Text("refresh"), btnSecondary).Disabled(discovering || busy).Clicked() {
+							if uiButtonSmall(c, m.Text("refresh"), btnSecondary).Disabled(discovering || busy || loginPending).Clicked() {
 								m.loadGitHubAuthStatus(true, true)
 							}
 						})
@@ -556,7 +588,7 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 									if storedSet[strings.ToLower(cand.Login)] {
 										actionKey = "ghAuthReimportAction"
 									}
-									if uiButtonSmall(c, fmt.Sprintf(m.Text(actionKey), cand.Login), btnPrimary).Disabled(disabled).Clicked() {
+									if uiButtonSmall(c, fmt.Sprintf(m.Text(actionKey), cand.Login), btnPrimary).Disabled(disabled || loginPending).Clicked() {
 										login := cand.Login
 										m.runGitHubAuthMutation(func(ctx context.Context) (api.GitHubAuthStatus, error) {
 											return m.client.ImportDefaultGitHub(ctx, login)

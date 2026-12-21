@@ -511,6 +511,55 @@ func TestDecideQuota(t *testing.T) {
 	}
 }
 
+func TestUnifiedPullNextAction(t *testing.T) {
+	in := baseInput()
+	in.Pull.HeadSeenAt = testNow
+	in.Settings.WaitForChecks = true
+	in.BreakerOpenUntil = testNow.Add(8 * time.Minute)
+	in.Settings.PerHour, in.Settings.PerDay = 1, 3
+	in.WatchStarts = []time.Time{testNow.Add(-10 * time.Minute), testNow.Add(-22 * time.Hour), testNow.Add(-30 * time.Minute)}
+	in.TokenBudget.RepoLimit, in.TokenBudget.RepoUsed = 1, 1
+	wantWait := func(reason Reason, at time.Time) {
+		t.Helper()
+		if d := Decide(in); d.Action != ActionWait || d.Reason != reason || !d.At.Equal(at) || d.NeedChecks {
+			t.Fatalf("want %s until %v, got %+v", reason, at, d)
+		}
+	}
+	in.Paused = true
+	wantWait(ReasonPaused, time.Time{})
+	in.Paused = false
+	wantWait(ReasonTokenBudgetRepo, testNow.Add(12*time.Hour))
+	in.TokenBudget.RepoUsed = 0
+	wantWait(ReasonQuotaDay, testNow.Add(2*time.Hour))
+	in.Settings.PerDay = 0
+	wantWait(ReasonQuotaHour, testNow.Add(50*time.Minute))
+	in.WatchStarts = nil
+	wantWait(ReasonBreakerOpen, in.BreakerOpenUntil)
+	in.Checks = &Checks{Failed: true, At: testNow, RetryNotBefore: testNow.Add(10 * time.Minute)}
+	wantWait(ReasonChecksUnknown, in.Checks.RetryNotBefore)
+	in.Attempts = []AttemptSummary{{Trigger: TriggerWatch, Head: in.Pull.HeadSHA, Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient, FinishedAt: testNow}}
+	wantWait(ReasonBreakerOpen, in.BreakerOpenUntil)
+	in.Now = in.BreakerOpenUntil
+	if d := Decide(in); d.Action != ActionRun || d.Retry != 1 || d.Trigger != TriggerWatch {
+		t.Fatalf("due retry %+v", d)
+	}
+}
+
+func TestPendingChecksKeepObservationDeadline(t *testing.T) {
+	in := baseInput()
+	in.Settings.WaitForChecks = true
+	in.Pull.HeadSeenAt = testNow.Add(-10 * time.Minute)
+	in.Checks = &Checks{State: gh.ChecksPending, At: testNow}
+	in.Now = testNow.Add(2 * time.Minute)
+	if d := Decide(in); d.NeedChecks || !d.At.Equal(testNow.Add(5*time.Minute)) {
+		t.Fatalf("repeated observation moved next poll %+v", d)
+	}
+	in.Now = testNow.Add(5 * time.Minute)
+	if d := Decide(in); !d.NeedChecks || d.Reason != ReasonChecksPending {
+		t.Fatalf("due poll %+v", d)
+	}
+}
+
 func TestDayWindow(t *testing.T) {
 	loc := time.FixedZone("UTC+8", 8*3600)
 	now := time.Date(2025, 6, 15, 14, 30, 45, 123, loc)

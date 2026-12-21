@@ -499,6 +499,7 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	if err := checkWriteGuard(method, displayPath, body, requestHost); err != nil {
 		return 0, nil, nil, err
 	}
+	var record func(error)
 	read := !writeRequest(method, displayPath, body)
 	limits, limited := ctx.Value(limitsKey{}).(readLimits)
 	if read {
@@ -506,6 +507,9 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 		defer func() {
 			if err != nil {
 				err = classifyRead(parent, displayPath, err)
+			}
+			if record != nil {
+				record(err)
 			}
 		}()
 		if err := ctx.Err(); err != nil {
@@ -581,15 +585,34 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	if method == http.MethodPost && strings.EqualFold(displayPath, "/graphql") {
 		resource = "graphql"
 	}
+	admit, _ := ctx.Value(readAdmissionKey{}).(readAdmission)
+	host := strings.ToLower(req.URL.Host)
+	var identity string
+	if read && (c.Scheduler != nil || admit != nil) {
+		identity = c.Scheduler.identity(host, c.User, token)
+	}
 	if read && c.Scheduler != nil {
-		release, err = c.Scheduler.acquire(ctx, c.readLifetime(token), req.URL.Host, c.Scheduler.identity(req.URL.Host, c.User, token), resource)
+		release, err = c.Scheduler.acquire(ctx, c.readLifetime(token), host, identity, resource)
 		if err != nil {
 			var api *APIError
 			if errors.As(err, &api) {
 				api.Method, api.Path = method, readOperation(displayPath)
+				if admit != nil && api.RateLimited {
+					err = errors.Join(ErrReadHeld, err)
+				}
 			}
 			return 0, nil, nil, err
 		}
+	}
+	if read && admit != nil {
+		finish, denied := admit(ctx, host, identity, readRepo(displayPath, body), readOperation(displayPath))
+		if denied != nil {
+			if release != nil {
+				release(0, nil, nil)
+			}
+			return 0, nil, nil, denied
+		}
+		record = finish
 	}
 	if read && limited {
 		var cancel context.CancelFunc

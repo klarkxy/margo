@@ -10,7 +10,7 @@ Focus: {{DIRECTION_FOCUS}}
 
 Report a problem outside your direction if you come across it, but do not go looking for it.
 
-Your survey above is a set of facts and open questions; it decides nothing. Use its facts, and check yourself anything a finding depends on. Answer the questions of your direction, and investigate further wherever your direction needs it; that is the main part of this task.
+Treat the survey as leads. Verify each material assumption yourself using the numbered diff and any original tool results visible above. Read missing evidence directly, especially if you received only a summary. Once you have answered your questions and verified any findings, finish without repeating the survey.
 
 You have up to 60 model turns for this task. When you are done, reply without calling a tool, with every problem you found, as JSON in this format and nothing else:
 

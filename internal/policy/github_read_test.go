@@ -168,6 +168,38 @@ func TestGitHubReadPersistent(t *testing.T) {
 	}
 }
 
+func TestQuotaProbeAfterOriginalCallerLeaves(t *testing.T) {
+	f := newReadFixture(t, 429, "")
+	f.take(t, readA).Record(f.failure(t, readA))
+	f.seconds.Store(60)
+	other := readB
+	other.Operation = "list_pulls"
+	probe := f.take(t, other)
+	if f.Check(readA).Allowed {
+		t.Fatal("second probe admitted")
+	}
+	probe.Record(nil)
+	f.take(t, readB).Record(nil)
+	if s := f.Check(readA); !s.Allowed || s.Probe {
+		t.Fatalf("quota did not recover: %+v", s)
+	}
+}
+
+func TestProbeNotFoundDoesNotSpin(t *testing.T) {
+	f := newReadFixture(t, 503, "")
+	missing := newReadFixture(t, 404, "")
+	f.take(t, readA).Record(f.failure(t, readA))
+	f.seconds.Store(60)
+	f.take(t, readA).Record(missing.failure(t, readA))
+	if s := f.Check(readA); s.Allowed || !s.Until.Equal(f.now().Add(time.Minute)) {
+		t.Fatalf("404: %+v", s)
+	}
+	f.seconds.Store(120)
+	if !f.Check(readA).Probe {
+		t.Fatal("probe not rearmed")
+	}
+}
+
 func TestGitHubReadDeadlines(t *testing.T) {
 	for _, code := range []int{503, 429} {
 		f := newReadFixture(t, code, "1800")

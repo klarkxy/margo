@@ -198,10 +198,14 @@ func Capped(files []*diff.File, budget, maxBudget, maxGroups int) (kept, dropped
 		budget = DefaultGroupDiffBudget
 	}
 	groups := Groups(files, budget)
+	// Heavy reviews have no group limit. They still benefit from sharing
+	// a reviewer when adjacent directory groups fit the original budget.
+	if len(groups) > 1 {
+		groups = pack(groups, budget)
+	}
 	if maxGroups <= 0 || len(groups) <= maxGroups {
 		return groups, nil
 	}
-	groups = pack(groups, budget)
 	for len(groups) > maxGroups && budget < maxBudget {
 		budget = min(budget*2, maxBudget)
 		groups = pack(Groups(files, budget), budget)
@@ -238,7 +242,7 @@ func pack(groups []Group, budget int) []Group {
 	size := 0
 	for _, g := range groups {
 		gs := g.Size()
-		if len(out) > 0 && size+gs <= budget {
+		if len(out) > 0 && size+1+gs <= budget {
 			prev := &out[len(out)-1]
 			prev.Items = mergeItems(prev.Items, g.Items)
 			size = prev.Size()

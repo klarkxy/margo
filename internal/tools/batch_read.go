@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
-	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/perf"
 )
@@ -82,7 +82,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 
 	var preloadedErrs map[string]error
 	if len(uncachedBase) >= 2 {
-		preloadedErrs = env.preloadBaseFiles(ctx, uncachedBase)
+		preloadedErrs = env.backend().PreloadBase(ctx, uncachedBase)
 	}
 
 	outcomes := make([]batchItemOutcome, len(items))
@@ -133,6 +133,9 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 		}()
 	}
 	wg.Wait()
+	if err := env.Snapshot.Err(); err != nil {
+		return "", err
+	}
 
 	var firstErr error
 	succeeded := 0
@@ -175,7 +178,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 			continue
 		}
 		bodyLimit := max(1, totalBudget-len(headers[i]))
-		sections[i] = headers[i] + o.prepared.render(bodyLimit, totalBudget == agent.ProgramOutputCap)
+		sections[i] = headers[i] + o.prepared.render(bodyLimit)
 		sizes[i] = len(sections[i])
 	}
 
@@ -194,7 +197,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 				continue
 			}
 			bodyLimit := max(1, budgets[i]-len(headers[i]))
-			rendered := headers[i] + o.prepared.render(bodyLimit, totalBudget == agent.ProgramOutputCap)
+			rendered := headers[i] + o.prepared.render(bodyLimit)
 			if len(rendered) > budgets[i] {
 				rendered = fitBudget(rendered, budgets[i])
 			}
@@ -334,6 +337,10 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 		}
 		if delim, err := br.ReadByte(); err != nil || delim != '\n' {
 			return errs
+		}
+		if env.Snapshot != nil && (bytes.IndexByte(buf, 0) >= 0 || !utf8.Valid(buf)) {
+			errs[rel] = fmt.Errorf("read base %s: binary file (%d bytes)", rel, size)
+			continue
 		}
 		env.cache.putBase(rel, string(buf))
 	}

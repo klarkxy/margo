@@ -90,6 +90,15 @@ func (e *Engine) recordPublication(pr *prState, attemptID, draftID string, publi
 // Only a watch draft of a repository that still has auto-post enabled may
 // wait; anything else ends as a terminal skipped publication.
 func (e *Engine) deferAutoPost(pr *prState, attemptID, draftID, head string, trigger policy.Trigger, reason string) {
+	pub := state.Publication{Status: PublicationDeferred, Reason: reason}
+	if isReadWait(policy.Reason(reason)) {
+		pub.RetryAt = e.readStatus(pr.key.FullName(), "get_pr").Until
+	}
+	e.queueDeferred(pr, attemptID, draftID, head, trigger, pub)
+}
+
+func (e *Engine) queueDeferred(pr *prState, attemptID, draftID, head string, trigger policy.Trigger, pub state.Publication) {
+	reason := pub.Reason
 	if trigger != policy.TriggerWatch || !e.cfg.EffectiveAutoPost(pr.key.FullName()) {
 		if trigger != policy.TriggerWatch {
 			reason = string(policy.ReasonManualRequest)
@@ -100,14 +109,11 @@ func (e *Engine) deferAutoPost(pr *prState, attemptID, draftID, head string, tri
 		e.logf("attempt %s: auto-post skipped (%s)", attemptID, reason)
 		return
 	}
-	e.recordPublication(pr, attemptID, draftID, state.Publication{
-		Status: PublicationDeferred,
-		Reason: reason,
-	})
+	e.recordPublication(pr, attemptID, draftID, pub)
 	e.deferredDrafts()[attemptID] = deferredPublication{
 		key: pr.key, draftID: draftID, head: head, trigger: trigger,
 	}
-	e.logf("attempt %s: auto-post deferred (%s)", attemptID, reason)
+	e.logf("attempt %s: auto-post deferred (%s)", attemptID, pub.Reason)
 }
 
 // retryDeferredPublications re-evaluates every deferred auto-post. A cleared
@@ -183,7 +189,10 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 			e.abandonDeferred(pr, id, d, string(reason))
 			continue
 		}
-		delete(e.deferred, id)
+		if view := e.attempts[id]; view != nil && view.Publish != nil && view.Publish.RetryAt.After(now) {
+			e.watchRead(policy.GitHubReadStatus{Until: view.Publish.RetryAt})
+			continue
+		}
 		e.startAutoPost(pr, id, d.draftID, d.head, d.trigger)
 	}
 }

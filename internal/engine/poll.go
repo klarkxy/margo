@@ -27,6 +27,7 @@ func needsVerification(text string) bool {
 
 type pullVersion struct {
 	scope, seq uint64
+	head       string
 	requestID  string
 	requested  bool
 }
@@ -35,6 +36,9 @@ func (e *Engine) pullVersion(key state.PRKey) pullVersion {
 	v := pullVersion{scope: e.scopeRevision}
 	if pr := e.prs[key]; pr != nil {
 		v.seq = pr.observationSeq
+		if pr.obs != nil {
+			v.head = pr.obs.HeadSHA
+		}
 	}
 	if req := e.book.Request(key); req != nil {
 		v.requestID = req.ID
@@ -96,7 +100,7 @@ func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey
 			scope = e.watcher.Scope(e.cfg, repo)
 			scopes[repo] = scope
 		}
-		if scope.Blocked {
+		if scope.Blocked || pr.detail != nil {
 			continue
 		}
 		local := pr.running != nil || pr.verificationPending || e.hasOpenWork(key) || e.hasRecentFailure(pr, now)
@@ -150,6 +154,96 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 	return missing
 }
 
+// The list may have been in flight while the actor observed a new head or
+// replaced a request. Only spend probe budget on the surviving candidates.
+func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pullVersion, lists []watch.RepoPulls) []state.PRKey {
+	var approved []state.PRKey
+	emptyRepos := make(map[string]bool)
+	for _, list := range lists {
+		if list.Skipped || list.Err != nil {
+			continue
+		}
+		emptyRepos[store.RepoKey(list.Repo)] = len(list.Pulls) == 0
+	}
+	var closure *prState
+	probeSelected := e.readProbe != nil
+	for _, key := range missing {
+		version, ok := versions[key]
+		pr := e.prs[key]
+		if !ok || pr == nil || pr.detail != nil || version != e.pullVersion(key) || (pr.obs != nil && pr.obs.State == "closed") {
+			continue
+		}
+		s := e.readStatus(key.FullName(), "get_pr")
+		// Keep one closure candidate in reserve until active work has had first choice.
+		if version.head != "" && strings.EqualFold(version.head, e.book.CanceledHead(key)) && s.Scope == "shared" {
+			if s.Allowed && s.Probe && closure == nil && emptyRepos[key.FullName()] {
+				closure = pr
+			}
+			e.watchRead(s)
+			continue
+		}
+		pr.awaitVerification("awaiting_probe")
+		if !s.Allowed {
+			e.watchRead(s)
+			continue
+		} else if s.Probe {
+			if probeSelected {
+				continue
+			}
+			probeSelected = true
+		}
+		approved = append(approved, key)
+	}
+	if closure != nil && !probeSelected && len(approved) == 0 && !e.hasListedCandidate(lists, versions) {
+		closure.awaitVerification("awaiting_probe")
+		approved = append(approved, closure.key)
+	}
+	if len(approved) != 0 {
+		e.discovery.probing = approved
+		e.publishSnapshot("")
+	}
+	return approved
+}
+
+// Evaluate staged observations without changing the PRs until the poll commits.
+func (e *Engine) hasListedCandidate(lists []watch.RepoPulls, versions map[state.PRKey]pullVersion) bool {
+	now := e.clock.Now()
+	for _, list := range lists {
+		if list.Skipped || list.Err != nil {
+			continue
+		}
+		for _, pull := range list.Pulls {
+			if pull.State != "open" || pull.HeadSHA == "" || pull.Number <= 0 {
+				continue
+			}
+			key := state.NewPRKey(list.Owner, list.RepoName, pull.Number)
+			if strings.EqualFold(e.book.CanceledHead(key), pull.HeadSHA) {
+				continue
+			}
+			pr := e.prs[key]
+			if pr == nil {
+				pr = &prState{key: key}
+			} else if versions[key] != e.pullVersion(key) {
+				continue
+			}
+			in := e.input(pr, now)
+			in.VerificationPending = false
+			// A successful staged list supersedes the previous round's coverage hold.
+			if in.Repo.AutoHoldReason == string(policy.ReasonScanUnverified) {
+				in.Repo.AutoHoldReason = ""
+			}
+			in.Pull = openObservation(pr.obs, pull, now)
+			if pr.obs == nil || !strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA) {
+				in.Checks = nil
+			}
+			if d := policy.Decide(in); d.Action == policy.ActionRun || d.Eligible && d.Action == policy.ActionWait && (d.NeedChecks || !d.At.IsZero()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *Engine) openRepos(now time.Time) map[string]bool {
 	open := map[string]bool{}
 	for key, pr := range e.prs {
@@ -177,6 +271,7 @@ func (e *Engine) openRepos(now time.Time) map[string]bool {
 func (e *Engine) clearReviewerFacts() {
 	for _, pr := range e.prs {
 		pr.invalidateChecks()
+		pr.cancelDetail()
 		if pr.obs != nil {
 			pr.obs.ReviewersKnown = false
 			pr.obs.RequestedReviewers = nil
@@ -304,20 +399,33 @@ func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
 		pr.cleanup.cancelRef()
 	}
 	pr.cleanup = nil
-	headSeen := now
-	reviewers, known := pull.RequestedReviewers, pull.ReviewersKnown
-	if pr.obs != nil && pr.obs.State == "open" && strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA) {
-		if !pr.obs.HeadSeenAt.IsZero() {
-			headSeen = pr.obs.HeadSeenAt
-		}
-		if !known && pr.obs.ReviewersKnown {
-			reviewers, known = pr.obs.RequestedReviewers, true
-		}
-	} else {
+	if pr.obs == nil || pr.obs.State != "open" || !strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA) {
 		pr.invalidateChecks()
+		pr.cancelDetail()
 		pr.gen++
 	}
-	pr.obs = &policy.Observation{
+	pr.obs = openObservation(pr.obs, pull, now)
+	if pull.Title != "" {
+		pr.title = pull.Title
+	}
+	if pull.HTMLURL != "" {
+		pr.htmlURL = pull.HTMLURL
+	}
+	pr.dirty = true
+}
+
+func openObservation(previous *policy.Observation, pull gh.Pull, now time.Time) *policy.Observation {
+	headSeen := now
+	reviewers, known := pull.RequestedReviewers, pull.ReviewersKnown
+	if previous != nil && previous.State == "open" && strings.EqualFold(previous.HeadSHA, pull.HeadSHA) {
+		if !previous.HeadSeenAt.IsZero() {
+			headSeen = previous.HeadSeenAt
+		}
+		if !known && previous.ReviewersKnown {
+			reviewers, known = previous.RequestedReviewers, true
+		}
+	}
+	return &policy.Observation{
 		State:              "open",
 		Draft:              pull.Draft,
 		Locked:             pull.Locked,
@@ -328,13 +436,6 @@ func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
 		HeadSHA:            pull.HeadSHA,
 		HeadSeenAt:         headSeen,
 	}
-	if pull.Title != "" {
-		pr.title = pull.Title
-	}
-	if pull.HTMLURL != "" {
-		pr.htmlURL = pull.HTMLURL
-	}
-	pr.dirty = true
 }
 
 func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time, versions map[state.PRKey]pullVersion) {
@@ -368,6 +469,7 @@ func (e *Engine) closePull(key state.PRKey) error {
 	pr.obs = &policy.Observation{State: "closed"}
 	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed}
 	pr.invalidateChecks()
+	pr.cancelDetail()
 	pr.dirty = true
 	if pr.running != nil && (pr.running.cause == "" || pr.running.cause == causeSuperseded) {
 		pr.running.cause = causeStopped
