@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,7 +16,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 )
 
-const discussionSchema = `{"type":"object","additionalProperties":false,"required":["number","kind"],"properties":{"number":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["body","comments"]},"page":{"type":"integer","minimum":1,"maximum":20},"keyword":{"type":"string","maxLength":128},"offset":{"type":"integer","minimum":0}}}`
+const discussionSchema = `{"type":"object","additionalProperties":false,"required":["number","kind"],"properties":{"number":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["body","comments"]},"page":{"type":"integer","minimum":1,"maximum":20},"keyword":{"type":"string","maxLength":128},"offset":{"type":"integer","minimum":0},"cursor":{"type":"string"}}}`
 
 // Discussions belongs to one review, including its endpoint retries.
 type Discussions struct {
@@ -70,6 +72,7 @@ type discussionResult struct {
 	Scanned    int               `json:"scanned"`
 	Matches    int               `json:"matches"`
 	NextPage   int               `json:"next_page,omitempty"`
+	NextCursor string            `json:"next_cursor,omitempty"`
 	NextOffset int               `json:"next_offset,omitempty"`
 	Entries    []discussionEntry `json:"entries"`
 }
@@ -80,8 +83,8 @@ func (env Env) readDiscussion(ctx context.Context, raw json.RawMessage) (string,
 		return "GitHub discussion unavailable for this review", nil
 	}
 	var q struct {
-		Number, Page, Offset int
-		Kind, Keyword        string
+		Number, Page, Offset  int
+		Kind, Keyword, Cursor string
 	}
 	q.Page = 1
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
@@ -125,15 +128,30 @@ func (env Env) readDiscussion(ctx context.Context, raw json.RawMessage) (string,
 	default:
 		return "Invalid discussion kind", nil
 	}
-	return out.render(rows, q.Keyword, q.Offset, env.cap())
+	if q.Offset > 0 && q.Cursor != out.cursor(rows, q.Kind, q.Keyword, q.Offset) {
+		d.MarkIncomplete()
+		return "Missing or stale discussion cursor. Coverage is uncertain. Discard earlier fragments and reread this page from offset 0 without a cursor.", nil
+	}
+	return out.render(rows, q.Kind, q.Keyword, q.Offset, env.cap())
 }
 
-func (out discussionResult) render(rows []gh.DiscussionComment, keyword string, offset, limit int) (string, error) {
+// Include unfiltered rows so edits that change membership also invalidate a continuation.
+func (out discussionResult) cursor(rows []gh.DiscussionComment, kind, keyword string, offset int) string {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	_ = enc.Encode([]any{out.Source, kind, out.Page, keyword, offset})
+	for _, row := range rows {
+		_ = enc.Encode(row)
+	}
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+}
+
+func (out discussionResult) render(rows []gh.DiscussionComment, kind, keyword string, offset, limit int) (string, error) {
 	out.Scanned = len(rows)
-	keyword = strings.ToLower(keyword)
+	filter := strings.ToLower(keyword)
 	matches := make([]gh.DiscussionComment, 0, len(rows))
 	for _, row := range rows {
-		if keyword == "" || strings.Contains(strings.ToLower(row.Body), keyword) {
+		if keyword == "" || strings.Contains(strings.ToLower(row.Body), filter) {
 			matches = append(matches, row)
 		}
 	}
@@ -185,6 +203,7 @@ func (out discussionResult) render(rows []gh.DiscussionComment, keyword string, 
 	}
 	if out.NextOffset > 0 {
 		out.NextPage = 0
+		out.NextCursor = out.cursor(rows, kind, keyword, out.NextOffset)
 	}
 	if len(out.Entries) == 0 && (out.Matches > 0 || offset != 0) {
 		return "Invalid offset or output limit too small", nil

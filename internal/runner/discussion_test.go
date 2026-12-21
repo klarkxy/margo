@@ -130,10 +130,12 @@ func TestDiscussionResumeEscapedBody(t *testing.T) {
 	text := strings.Repeat("规则<&\n", 6000)
 	d := reviewDiscussions(&gh.Client{}, &source.PRRef{Owner: "o", Repo: "r", Number: 7, Issues: []source.LinkedIssue{{Number: 42, Relation: "requirement", Body: text}}})
 	var got strings.Builder
+	var cursor string
 	for offset := 0; ; {
-		raw := discussionCall(t, d, fmt.Sprintf(`{"number":42,"kind":"body","offset":%d}`, offset))
+		raw := discussionCall(t, d, fmt.Sprintf(`{"number":42,"kind":"body","offset":%d,"cursor":%q}`, offset, cursor))
 		var chunk struct {
-			Next    int `json:"next_offset"`
+			Cursor  string `json:"next_cursor"`
+			Next    int    `json:"next_offset"`
 			Entries []struct {
 				Text string `json:"untrusted_text"`
 			}
@@ -149,8 +151,58 @@ func TestDiscussionResumeEscapedBody(t *testing.T) {
 			t.Fatal("offset did not advance")
 		}
 		offset = chunk.Next
+		cursor = chunk.Cursor
 	}
 	if got.String() != text {
 		t.Fatal("lost body text")
+	}
+}
+
+func TestDiscussionResumeRevision(t *testing.T) {
+	original := "DECISION A " + strings.Repeat("x", 20000) + " tail"
+	snapshot := func(body string) *tools.Discussions {
+		return reviewDiscussions(&gh.Client{}, &source.PRRef{Owner: "o", Repo: "r", Number: 7, Issues: []source.LinkedIssue{{Number: 42, Relation: "closing", Body: body}}})
+	}
+	first := discussionCall(t, snapshot(original), `{"number":42,"kind":"body","keyword":"DECISION"}`)
+	var chunk struct {
+		Next   int    `json:"next_offset"`
+		Cursor string `json:"next_cursor"`
+	}
+	if json.Unmarshal([]byte(first), &chunk) != nil || chunk.Next <= 0 {
+		t.Fatal("expected partial body")
+	}
+	args := func(keyword string, offset int) string {
+		q := map[string]any{"kind": "body", "number": 42, "keyword": keyword, "offset": offset}
+		if chunk.Cursor != "" {
+			q["cursor"] = chunk.Cursor
+		}
+		b, _ := json.Marshal(q)
+		return string(b)
+	}
+	for _, tc := range []struct {
+		name, body, keyword string
+		offset              int
+	}{
+		{"insert", "DECISION B " + original, "DECISION", chunk.Next},
+		{"edit", strings.Replace(original, "DECISION A", "DECISION B", 1), "DECISION", chunk.Next},
+		{"filter", original, "tail", chunk.Next},
+		{"offset", original, "DECISION", chunk.Next + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := snapshot(tc.body)
+			got := discussionCall(t, d, args(tc.keyword, tc.offset))
+			if !d.Incomplete() || !strings.Contains(got, "offset 0") || json.Valid([]byte(got)) {
+				t.Errorf("offset=%d incomplete=%v result=%.100s", chunk.Next, d.Incomplete(), got)
+			}
+			reread := discussionCall(t, d, `{"number":42,"kind":"body"}`)
+			if !strings.Contains(reread, tc.body[:10]) || !d.Incomplete() {
+				t.Error("restart lost the decision or the uncertainty flag")
+			}
+		})
+	}
+	d := snapshot(original)
+	got := discussionCall(t, d, args("DECISION", chunk.Next))
+	if d.Incomplete() || !strings.Contains(got, " tail") {
+		t.Fatalf("unchanged resume: %.100s", got)
 	}
 }
