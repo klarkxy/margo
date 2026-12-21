@@ -20,13 +20,43 @@ type PullMetrics struct {
 
 type pullMetricsKey struct{}
 type pullPageKey struct{}
+type pullListing struct {
+	first   string
+	metrics *PullMetrics
+}
+
+// A named first request anchors the chain. Bind the numeric alias from
+// base.repo or the first same-origin Link and reject subsequent changes.
+type pullChain struct {
+	id    int64
+	pages map[int]int
+}
+
+func (chain *pullChain) bind(id int64) bool {
+	if id <= 0 || chain.id != 0 && chain.id != id {
+		return false
+	}
+	chain.id = id
+	return true
+}
+
+func (chain *pullChain) add(p Pull, page int) (fresh bool, err error) {
+	if prev, ok := chain.pages[p.Number]; ok {
+		if prev != page {
+			return false, fmt.Errorf("overlapping pull pages %d and %d", prev, page)
+		}
+		return false, nil
+	}
+	chain.pages[p.Number] = page
+	return true, nil
+}
 
 // WithPullMetrics attaches a caller-owned counter. Read it after ListOpenPulls returns.
 func WithPullMetrics(ctx context.Context, m *PullMetrics) context.Context {
 	return context.WithValue(ctx, pullMetricsKey{}, m)
 }
 
-func (c *Client) checkPullNext(first, next string, number int) error {
+func (c *Client) checkPullNext(first, next string, number int, chain *pullChain) error {
 	if next == "" {
 		return nil
 	}
@@ -39,9 +69,18 @@ func (c *Client) checkPullNext(first, next string, number int) error {
 		return err
 	}
 	endpoint, _, _ := strings.Cut(first, "?")
+	base := strings.TrimSuffix(c.BaseURL, "/")
+	target := u.Scheme + "://" + u.Host + u.EscapedPath()
+	if target != base+endpoint {
+		alias, ok := strings.CutPrefix(target, base+"/repositories/")
+		idText, suffix := strings.CutSuffix(alias, "/pulls")
+		id, parseErr := strconv.ParseInt(idText, 10, 64)
+		if !ok || !suffix || parseErr != nil || strconv.FormatInt(id, 10) != idText || !chain.bind(id) {
+			return fmt.Errorf("invalid pull repository after page %d", number-1)
+		}
+	}
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil || u.User != nil || strings.Contains(next, "#") ||
-		strings.TrimSuffix(c.BaseURL, "/")+endpoint != u.Scheme+"://"+u.Host+u.EscapedPath() ||
 		len(q["page"]) != 1 || q.Get("page") != strconv.Itoa(number) {
 		return fmt.Errorf("invalid next pull page after %d", number-1)
 	}
@@ -91,14 +130,18 @@ func (c *Client) validPullCache(first string, cache PullsCache) bool {
 	if cache.Version != PullsCacheVersion {
 		return false
 	}
+	chain := pullChain{pages: map[int]int{}}
 	path := first
 	for i, page := range cache.Pages {
+		if page.RepoID != 0 && !chain.bind(page.RepoID) {
+			return false
+		}
 		if page.Path != path || strings.TrimSpace(page.ETag) == "" || page.Pulls == nil ||
-			(page.Next == "") != (i+1 == len(cache.Pages)) || c.checkPullNext(first, page.Next, i+2) != nil {
+			(page.Next == "") != (i+1 == len(cache.Pages)) || c.checkPullNext(first, page.Next, i+2, &chain) != nil {
 			return false
 		}
 		for _, p := range page.Pulls {
-			if !validListedPull(p) {
+			if _, err := chain.add(p, i+1); err != nil || !validListedPull(p) {
 				return false
 			}
 		}
@@ -109,11 +152,11 @@ func (c *Client) validPullCache(first string, cache PullsCache) bool {
 
 func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache PullsCache) ([]Pull, PullsCache, error) {
 	metrics, _ := ctx.Value(pullMetricsKey{}).(*PullMetrics)
-	ctx = context.WithValue(ctx, pullPageKey{}, metrics)
 	first := fmt.Sprintf("/repos/%s/%s/pulls?state=open&per_page=100", url.PathEscape(owner), url.PathEscape(repo))
+	ctx = context.WithValue(ctx, pullPageKey{}, pullListing{first, metrics})
 	valid := c.validPullCache(first, cache)
 	var pulls []Pull
-	seen := map[int]bool{}
+	chain := pullChain{pages: map[int]int{}}
 	updated := PullsCache{Version: PullsCacheVersion}
 	for path := first; path != ""; {
 		i := len(updated.Pages)
@@ -140,6 +183,9 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 				return nil, cache, fmt.Errorf("GitHub returned 304 for uncached pulls page %d", i+1)
 			}
 			cached := cache.Pages[i]
+			if cached.RepoID != 0 && !chain.bind(cached.RepoID) {
+				return nil, cache, errors.New("cached pull repository changed")
+			}
 			if len(header.Values("Link")) == 0 {
 				page.Next = cached.Next
 			}
@@ -157,6 +203,11 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 			}
 			page.Pulls = make([]Pull, len(payload))
 			for j, item := range payload {
+				base := item.Base.Repo
+				if (base.FullName != "" && !strings.EqualFold(base.FullName, owner+"/"+repo)) ||
+					(base.ID != 0 && !chain.bind(base.ID)) {
+					return nil, cache, fmt.Errorf("unexpected pull repository on page %d", i+1)
+				}
 				page.Pulls[j] = pullFromPayload(item)
 				if !validListedPull(page.Pulls[j]) {
 					return nil, cache, fmt.Errorf("invalid pull on page %d", i+1)
@@ -165,13 +216,17 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 		default:
 			return nil, cache, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
 		}
-		if err := c.checkPullNext(first, page.Next, i+2); err != nil {
+		if err := c.checkPullNext(first, page.Next, i+2, &chain); err != nil {
 			return nil, cache, err
 		}
+		page.RepoID = chain.id
 		for _, pull := range page.Pulls {
-			if !seen[pull.Number] {
+			fresh, err := chain.add(pull, i+1)
+			if err != nil {
+				return nil, cache, err
+			}
+			if fresh {
 				pulls = append(pulls, pull)
-				seen[pull.Number] = true
 			}
 		}
 		updated.Pages = append(updated.Pages, page)

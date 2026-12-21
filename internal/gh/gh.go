@@ -499,6 +499,11 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	if err := checkWriteGuard(method, displayPath, body, requestHost); err != nil {
 		return 0, nil, nil, err
 	}
+	listing, pullPage := ctx.Value(pullPageKey{}).(pullListing)
+	if pullPage {
+		// Numeric pagination URLs belong to the original repository admission key.
+		displayPath = listing.first
+	}
 	var record func(error)
 	read := !writeRequest(method, displayPath, body)
 	limits, limited := ctx.Value(limitsKey{}).(readLimits)
@@ -591,7 +596,7 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	if read && (c.Scheduler != nil || admit != nil) {
 		identity = c.Scheduler.identity(host, c.User, token)
 	}
-	metrics, pullPage := ctx.Value(pullPageKey{}).(*PullMetrics)
+	metrics := listing.metrics
 	var queued time.Time
 	if metrics != nil && (c.Scheduler != nil || admit != nil) {
 		queued = time.Now()
@@ -1016,10 +1021,11 @@ type Pull struct {
 }
 
 type PullsPage struct {
-	Path  string `json:"path,omitempty"`
-	ETag  string `json:"etag"`
-	Next  string `json:"next,omitempty"`
-	Pulls []Pull `json:"pulls"`
+	RepoID int64  `json:"repo_id,omitempty"`
+	Path   string `json:"path,omitempty"`
+	ETag   string `json:"etag"`
+	Next   string `json:"next,omitempty"`
+	Pulls  []Pull `json:"pulls"`
 }
 
 // v1 lost the distinction between an absent reviewer field and explicit [].
@@ -1061,6 +1067,10 @@ type pullPayload struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
 	Base struct {
+		Repo struct {
+			ID       int64  `json:"id"`
+			FullName string `json:"full_name"`
+		} `json:"repo"`
 		Ref string `json:"ref"`
 	} `json:"base"`
 	RequestedReviewers []reviewerPayload `json:"requested_reviewers"`
