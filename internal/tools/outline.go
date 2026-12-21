@@ -2,6 +2,7 @@ package tools
 
 import (
 	"fmt"
+	"iter"
 	"path"
 	"strings"
 )
@@ -157,6 +158,54 @@ func isOutlineLine(line string, allowMarkdownHeading bool) bool {
 	return false
 }
 
+func outlineLines(relPath string, lines []string, lo, hi int) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		total := len(lines)
+		isMD := isMarkdownPath(relPath)
+		inFence := false
+		fenceChar := byte(0)
+		if isMD {
+			for no := 1; no < lo && no <= total; no++ {
+				t := strings.TrimSpace(lines[no-1])
+				if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+					ch := t[0]
+					if !inFence {
+						inFence = true
+						fenceChar = ch
+					} else if ch == fenceChar {
+						inFence = false
+						fenceChar = 0
+					}
+				}
+			}
+		}
+
+		for no := lo; no <= hi; no++ {
+			line := lines[no-1]
+			if isMD {
+				t := strings.TrimSpace(line)
+				if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+					ch := t[0]
+					if !inFence {
+						inFence = true
+						fenceChar = ch
+					} else if ch == fenceChar {
+						inFence = false
+						fenceChar = 0
+					}
+					continue
+				}
+			}
+			if !isOutlineLine(line, isMD && !inFence) {
+				continue
+			}
+			if !yield(no) {
+				return
+			}
+		}
+	}
+}
+
 func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extra []string) string {
 	total := len(lines)
 	relPath := strings.TrimPrefix(prefix, "base version of ")
@@ -172,25 +221,6 @@ func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extr
 		return out.String()
 	}
 
-	isMD := isMarkdownPath(relPath)
-	inFence := false
-	fenceChar := byte(0)
-	if isMD {
-		for no := 1; no < lo && no <= total; no++ {
-			t := strings.TrimSpace(lines[no-1])
-			if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-				ch := t[0]
-				if !inFence {
-					inFence = true
-					fenceChar = ch
-				} else if ch == fenceChar {
-					inFence = false
-					fenceChar = 0
-				}
-			}
-		}
-	}
-
 	notesStr := notesText(notes)
 	var extraBuf strings.Builder
 	for _, n := range extra {
@@ -204,25 +234,8 @@ func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extr
 	matched := 0
 	truncated := false
 	lastShown := lo - 1
-	for no := lo; no <= hi; no++ {
+	for no := range outlineLines(relPath, lines, lo, hi) {
 		line := lines[no-1]
-		if isMD {
-			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-				ch := t[0]
-				if !inFence {
-					inFence = true
-					fenceChar = ch
-				} else if ch == fenceChar {
-					inFence = false
-					fenceChar = 0
-				}
-				continue
-			}
-		}
-		if !isOutlineLine(line, isMD && !inFence) {
-			continue
-		}
 		entry := fmt.Sprintf("%5d  %s\n", no, clipLine(line))
 		if matched > 0 && used+len(entry)+readFooterReserve > limit {
 			truncated = true

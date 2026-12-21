@@ -7,6 +7,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/parser"
@@ -23,6 +24,10 @@ type Request struct {
 	Code   string          `json:"code"`
 	Inputs json.RawMessage `json:"inputs,omitempty"`
 }
+
+var readNames = []string{"grep", "find_files", "read_file", "read_base_file", "read_files", "file_stats", "git_log", "blame"}
+
+func IsReadTool(name string) bool { return slices.Contains(readNames, name) }
 
 // Host must return failures as errors. A panic is a host programming error and
 // propagates to the caller. Run never converts panic payloads into JS values.
@@ -63,7 +68,7 @@ func failure(kind string, frames []goja.StackFrame) *Error {
 	return e
 }
 
-// Inputs defaults to {}. grep(args) and read_files(args) return host JSON or
+// Inputs defaults to {}. Read functions return host JSON or
 // {ok:false, items:[]} on a child failure. batch([{tool,args}]) runs in order.
 // Only the exact field names tool and args are accepted on batch entries.
 // store(key,value) snapshots a value and load(key) returns a fresh copy or
@@ -113,7 +118,7 @@ func Run(req Request, host Host) (Result, *Error) {
 		return Result{}, failure(kind, nil)
 	}
 	vm.Set("inputs", input)
-	for _, name := range []string{"grep", "read_files", "batch", "emit", "store", "load"} {
+	for _, name := range append([]string{"batch", "emit", "store", "load"}, readNames...) {
 		fn := vm.ToValue(func(call goja.FunctionCall) goja.Value { return s.call(name, call) }).ToObject(vm)
 		if err := fn.DefineDataProperty("name", vm.ToValue(name), goja.FLAG_FALSE, goja.FLAG_TRUE, goja.FLAG_FALSE); err != nil {
 			return Result{}, failure("runtime", nil)
@@ -244,7 +249,7 @@ func (s *execution) call(name string, c goja.FunctionCall) goja.Value {
 }
 
 func (s *execution) read(name string, args json.RawMessage) goja.Value {
-	if name != "grep" && name != "read_files" {
+	if !IsReadTool(name) {
 		return s.abort("value", "batch")
 	}
 	if len(args) == 0 || args[0] != '{' {

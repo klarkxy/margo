@@ -282,6 +282,16 @@ func (env Env) readBaseContent(ctx context.Context, rel string) (string, error) 
 }
 
 func (env Env) headBlob(ctx context.Context, rel string) (FileBlob, error) {
+	// A cached workspace name may now resolve through a different link.
+	if _, cached := env.cache.getHead(rel); cached && env.Snapshot == nil {
+		root, err := fileRoot(env.RepoDir)
+		if err != nil {
+			return FileBlob{}, err
+		}
+		if _, err := env.secureJoin(root, rel); err != nil {
+			return FileBlob{}, err
+		}
+	}
 	return env.cache.loadHead(ctx, rel, func(lctx context.Context) (FileBlob, error) {
 		return env.backend().ReadHead(lctx, rel)
 	})
@@ -306,66 +316,25 @@ func (env Env) dependencyOrigin(blob FileBlob) string {
 }
 
 func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, error) {
-	var a struct {
-		Path      string `json:"path"`
-		StartLine *int   `json:"start_line"`
-		EndLine   *int   `json:"end_line"`
-	}
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return "", fmt.Errorf("arguments are not valid JSON: %v", err)
-	}
-	rel, pathNote, err := env.cleanPath(a.Path)
+	d, err := env.fileStatsData(ctx, raw)
 	if err != nil {
 		return "", err
 	}
-	var notes []string
-	if pathNote != "" {
-		notes = append(notes, pathNote)
-	}
-	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
-	notes = append(notes, rangeNotes...)
-	blob, err := env.headBlob(ctx, rel)
-	if err != nil {
-		return "", err
-	}
+	rel, blob, notes := d.path, d.blob, d.notes
 	if blob.Binary {
 		return capOutput(notesText(notes)+fmt.Sprintf("%s: binary file, %d bytes\n", rel, blob.Size), env.cap()), nil
 	}
-	content := blob.Content
-	lines := splitLines(content)
-	longest := 0
-	for _, line := range lines {
-		if n := utf8.RuneCountInString(line); n > longest {
-			longest = n
-		}
-	}
 	var b strings.Builder
 	b.WriteString(notesText(notes))
-	b.WriteString(fmt.Sprintf("%s: %d lines, %d characters, %d bytes, longest line %d chars\n",
-		rel, len(lines), utf8.RuneCountInString(content), len(content), longest))
+	b.WriteString(d.summary + "\n")
 	if origin := env.dependencyOrigin(blob); origin != "" {
 		b.WriteString(origin + "\n")
 	}
 	limit := env.cap()
-	if a.StartLine != nil || a.EndLine != nil {
-		if len(lines) == 0 {
-			if start > 1 {
-				return "", fmt.Errorf("start_line %d is beyond the end of the file (0 lines)", start)
-			}
-		} else {
-			if start > len(lines) {
-				return "", fmt.Errorf("start_line %d is beyond the end of the file (%d lines)", start, len(lines))
-			}
-			hi := end
-			if hi <= 0 || hi > len(lines) {
-				hi = len(lines)
-			}
-			for i := start; i <= hi; i++ {
-				b.WriteString(fmt.Sprintf("%d:%d\n", i, utf8.RuneCountInString(lines[i-1])))
-				if b.Len() > limit {
-					break
-				}
-			}
+	for i := d.start; i > 0 && i <= d.end; i++ {
+		b.WriteString(fmt.Sprintf("%d:%d\n", i, utf8.RuneCountInString(d.lines[i-1])))
+		if b.Len() > limit {
+			break
 		}
 	}
 	text := b.String()
@@ -382,21 +351,13 @@ func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, erro
 }
 
 func (env Env) findFiles(ctx context.Context, raw json.RawMessage) (string, error) {
-	var a struct {
-		Glob string `json:"glob"`
-	}
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return "", fmt.Errorf("arguments are not valid JSON: %v", err)
-	}
-	if env.localDependencyGlob(a.Glob) {
-		return env.findDependencyFiles(ctx, a.Glob)
-	}
-	lines, err := env.backend().FindFiles(ctx, a.Glob)
+	lines, deps, err := env.queryFiles(ctx, raw)
 	if err != nil {
 		return "", err
 	}
-	lines = env.filterAllowedPaths(lines)
-	sort.Strings(lines)
+	if deps != nil {
+		return env.renderDependencyFiles(*deps), nil
+	}
 	for i, p := range lines {
 		if strings.ContainsAny(p, "\r\n\t\\\"") {
 			lines[i] = strconv.Quote(p)
@@ -410,80 +371,19 @@ func (env Env) findFiles(ctx context.Context, raw json.RawMessage) (string, erro
 }
 
 func (env Env) gitLog(ctx context.Context, raw json.RawMessage) (string, error) {
-	var a struct {
-		Path string `json:"path"`
-		Max  *int   `json:"max"`
-	}
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return "", fmt.Errorf("arguments are not valid JSON: %v", err)
-	}
-	rel, pathNote, err := env.cleanPath(a.Path)
+	d, err := env.gitLogData(ctx, raw, false)
 	if err != nil {
 		return "", err
 	}
-	var notes []string
-	if pathNote != "" {
-		notes = append(notes, pathNote)
-	}
-	max := 20
-	if a.Max != nil {
-		if *a.Max < 1 {
-			notes = append(notes, adjust("max", *a.Max, max))
-		} else {
-			max = *a.Max
-		}
-	}
-	out, err := env.backend().GitLog(ctx, rel, max)
-	if err != nil {
-		return "", err
-	}
-	return capOutput(notesText(notes)+out, env.cap()), nil
+	return capOutput(notesText(d.notes)+d.history, env.cap()), nil
 }
 
 func (env Env) blame(ctx context.Context, raw json.RawMessage) (string, error) {
-	var a rangeArgs
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return "", fmt.Errorf("arguments are not valid JSON: %v", err)
-	}
-	rel, pathNote, err := env.cleanPath(a.Path)
+	d, err := env.blameData(ctx, raw)
 	if err != nil {
 		return "", err
 	}
-	var notes []string
-	if pathNote != "" {
-		notes = append(notes, pathNote)
-	}
-	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
-	notes = append(notes, rangeNotes...)
-	// The range of a blame must name lines that exist. An end_line of 0
-	// means "to the end of the file", which git does not accept as a line
-	// number, so the range is clamped to the lines of the file.
-	content, origin, readErr := env.readHeadFile(ctx, rel)
-	if readErr != nil {
-		return "", fmt.Errorf("blame %s: %s", rel, env.sanitize(readErr.Error()))
-	}
-	if origin != "" {
-		return "", fmt.Errorf("blame %s: file is missing from the reviewed head", rel)
-	}
-	total := len(splitLines(content))
-	if total == 0 {
-		return "", fmt.Errorf("blame %s: the file has no lines", rel)
-	}
-	if start > total {
-		notes = append(notes, adjust("start_line", start, total))
-		start = total
-	}
-	if end <= 0 {
-		end = total
-	} else if end > total {
-		notes = append(notes, adjust("end_line", end, total))
-		end = total
-	}
-	out, err := env.backend().Blame(ctx, rel, start, end)
-	if err != nil {
-		return "", err
-	}
-	return capOutput(notesText(notes)+out, env.cap()), nil
+	return capOutput(notesText(d.notes)+d.history, env.cap()), nil
 }
 
 type grepOptions struct {
@@ -571,10 +471,11 @@ func parseGrepArgs(raw json.RawMessage) (grepOptions, []string, error) {
 }
 
 type grepEntry struct {
-	path  string
-	line  int
-	text  string
-	match bool
+	binary bool
+	path   string
+	line   int
+	text   string
+	match  bool
 }
 
 type grepUnit struct {
@@ -593,44 +494,11 @@ func (env Env) grep(ctx context.Context, raw json.RawMessage) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if env.localDependencyGlob(o.glob) {
-		return env.grepDependencyFiles(ctx, o, notes)
-	}
-	matches, err := env.backend().Grep(ctx, GrepRequest{Pattern: o.pattern, Glob: o.glob, IgnoreCase: o.ignoreCase, Context: o.context, Mode: o.mode})
+	result, err := env.queryGrep(ctx, o, notes, true)
 	if err != nil {
 		return "", err
 	}
-	var entries []grepEntry
-	counts := map[string]int{}
-	for _, m := range matches {
-		if env.deniedPath(m.Path) {
-			continue
-		}
-		if o.mode == "content" {
-			if m.Binary {
-				m.Text = "[binary file matches]"
-			}
-			entries = append(entries, grepEntry{path: m.Path, line: m.Line, text: m.Text, match: m.IsHit})
-		} else if m.IsHit {
-			counts[m.Path] += max(1, m.Count)
-		}
-	}
-	if o.mode == "content" {
-		return renderGrepContent(o, buildGrepUnits(entries, o.context), notes, env.cap()), nil
-	}
-	files := make([]string, 0, len(counts))
-	for name := range counts {
-		files = append(files, name)
-	}
-	sort.Strings(files)
-	if o.mode == "files" {
-		return renderGrepFiles(o, files, notes, env.cap()), nil
-	}
-	rows := make([]pathCount, 0, len(files))
-	for _, name := range files {
-		rows = append(rows, pathCount{name, counts[name]})
-	}
-	return renderGrepCount(o, rows, notes, env.cap()), nil
+	return result.render(o, env.cap()), nil
 }
 
 func (env Env) filterAllowedPaths(paths []string) []string {
@@ -650,7 +518,7 @@ func (env worktreeBackend) knownPaths(ctx context.Context, glob string) map[stri
 	} else if glob != "" {
 		args = append(args, "--", ":(glob)"+glob)
 	}
-	out, err := env.git(ctx, env.RepoDir, args...)
+	out, err := env.git(ctx, env.RepoDir, append([]string{"-c", "core.quotePath=false"}, args...)...)
 	if err != nil {
 		return nil
 	}
@@ -732,10 +600,10 @@ func parseBinaryGrepLine(raw string, known map[string]bool) (grepEntry, bool, bo
 	binPath := raw[len(binaryMatchPrefix):end]
 	_, lineOK, _ := parseGrepLine(raw, known)
 	if known == nil {
-		return grepEntry{path: binPath, line: 1, text: "[binary file matches]", match: true}, true, lineOK
+		return grepEntry{path: binPath, binary: true, line: 1, text: "[binary file matches]", match: true}, true, lineOK
 	}
 	if known[binPath] {
-		return grepEntry{path: binPath, line: 1, text: "[binary file matches]", match: true}, true, false
+		return grepEntry{path: binPath, binary: true, line: 1, text: "[binary file matches]", match: true}, true, false
 	}
 	return grepEntry{}, false, false
 }
