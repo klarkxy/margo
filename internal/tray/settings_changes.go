@@ -271,9 +271,13 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		return group("cfgModelOverrides", b.Models, f.Models, func() { f.Models = b.Models })
 	case "routes":
 		return group("routesTab", b.Routes, f.Routes, func() {
+			if m.canUndoRouteMove() && m.routeMove.origin == m.routePreviewOrigin() {
+				m.routePreviewState = m.routeMove.before
+			}
 			f.Routes = b.Routes
 			f.routeOriginalNames = b.routeOriginalNames
-			clear(m.routeEditing)
+			m.clearIndexedRouteEditors()
+			m.routeMove = routeReorder{}
 		})
 	case "repos":
 		return group("cfgReposSec", b.Repos, f.Repos, func() {
@@ -441,7 +445,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	a, z = index(before, name), index(f.Repos, name)
 	if a < 0 && z >= 0 && part == "tokens_per_day" {
 		r := &f.Repos[z]
-		to := m.Text("tokenUnlimited")
+		to := m.Text("repoAdvNoBudget")
 		if raw, ok := f.RepoTokenInputs[name]; ok {
 			to = raw
 		} else if r.TokensPerDay > 0 {
@@ -450,7 +454,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 		return draftChange{
 			object: r.Name,
 			title:  m.Text("quotaTokensDay"),
-			from:   m.Text("tokenUnlimited"),
+			from:   m.Text("repoAdvNoBudget"),
 			to:     to,
 			undo: undoRow(func(z int) {
 				r := &f.Repos[z]
@@ -529,7 +533,11 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	case "idle_timeout":
 		return change("qIdleTimeout", old.IdleTimeout, r.IdleTimeout, func(r *store.RepoConfig) { r.IdleTimeout = old.IdleTimeout })
 	case "max_lines":
-		return change("qMaxLines", intToStr(old.MaxLines), intToStr(r.MaxLines), func(r *store.RepoConfig) {
+		to := intToStr(r.MaxLines)
+		if raw, ok := f.RepoMaxLinesInputs[name]; ok {
+			to = raw
+		}
+		return change("qMaxLines", orDefault(intToStr(old.MaxLines), m.Text("followDefault")), orDefault(to, m.Text("followDefault")), func(r *store.RepoConfig) {
 			r.MaxLines = old.MaxLines
 			delete(f.RepoMaxLinesInputs, name)
 		})
@@ -544,11 +552,11 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	case "language":
 		return change("cfgLanguage", old.Language, r.Language, func(r *store.RepoConfig) { r.Language = old.Language })
 	case "tokens_per_day":
-		from := m.Text("tokenUnlimited")
+		from := m.Text("repoAdvNoBudget")
 		if old.TokensPerDay > 0 {
 			from = formatEditableTokenBudget(old.TokensPerDay)
 		}
-		to := m.Text("tokenUnlimited")
+		to := m.Text("repoAdvNoBudget")
 		if raw, ok := f.RepoTokenInputs[name]; ok {
 			if n, err := store.ParseTokenCount(raw); err != nil {
 				to = raw
