@@ -116,7 +116,8 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 		return d
 	}
 	op := "get_pr"
-	if d.NeedChecks || d.Reason == policy.ReasonChecksPending || d.Reason == policy.ReasonChecksFailed {
+	switch d.Reason {
+	case policy.ReasonChecksUnknown, policy.ReasonChecksPending, policy.ReasonChecksFailed:
 		op = "get"
 	}
 	status := e.readStatus(pr.key.FullName(), op)
