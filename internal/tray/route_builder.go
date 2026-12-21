@@ -275,6 +275,23 @@ func (m *Model) canUndoRouteMove() bool {
 	return move.from != move.to && move.generation == m.cfgFormGen && move.edit == m.cfgEditRev && max(move.from, move.to) < len(m.cfgForm.Routes)
 }
 
+func (m *Model) routeMoveControls(c *ui.Context, colors palette) {
+	if !m.canUndoRouteMove() {
+		return
+	}
+	move := m.routeMove
+	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+		ui.Text(c, m.Text("routeOrderChange")).FontSize(12).Bold().TextColor(colors.Accent)
+		if uiButtonSmall(c, m.Text("routeUndoMove"), btnSecondary).Clicked() {
+			m.cfgForm.swapRoutes(move.from, move.to)
+			m.clearIndexedRouteEditors()
+			m.routePreviewState = move.before
+			m.routeMove = routeReorder{}
+			m.stageConfigEdit()
+		}
+	})
+}
+
 // Recompute both sides from the same sample, even after editing its author.
 // A new config generation or any subsequent draft edit expires the comparison.
 func (m *Model) routeComparison(c *ui.Context, colors palette, after runPreview) {
@@ -293,16 +310,6 @@ func (m *Model) routeComparison(c *ui.Context, colors palette, after runPreview)
 		ui.Text(c, firstLine(err.Error())).FontSize(12).TextColor(colors.Danger)
 		return
 	}
-	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-		ui.Text(c, m.Text("routeOrderChange")).FontSize(12).Bold().TextColor(colors.Accent)
-		if uiButtonSmall(c, m.Text("routeUndoMove"), btnSecondary).Clicked() {
-			m.cfgForm.swapRoutes(move.from, move.to)
-			m.clearIndexedRouteEditors()
-			m.routePreviewState = move.before
-			m.routeMove = routeReorder{}
-			m.stageConfigEdit()
-		}
-	})
 	prev := m.runPreviewRows(before)
 	changed := false
 	for i, row := range m.runPreviewRows(after) {

@@ -832,10 +832,12 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 		}
 		resolved, err := m.resolveRunPreview()
 		if err != nil {
+			m.routeMoveControls(c, pal)
 			ui.Text(c, firstLine(err.Error())).FontSize(12).TextColor(pal.Danger).MaxLines(3)
 			return
 		}
 		ui.Text(c, m.routeMatches()).FontSize(12.5).Bold().TextColor(pal.Accent)
+		m.routeMoveControls(c, pal)
 		m.routeComparison(c, pal, resolved)
 		for _, row := range m.runPreviewRows(resolved) {
 			if !m.previewDetails && !row.exception && !row.unknown {

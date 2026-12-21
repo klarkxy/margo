@@ -55,6 +55,27 @@ func TestRepoExceptionsContextAndPreview(t *testing.T) {
 			t.Fatal("missing repository sample")
 		}
 	})
+	t.Run("undo only the move with an invalid draft", func(t *testing.T) {
+		m, _ := repoTaskFixture(t, "en")
+		m.repoTab = reposRoutes
+		cfg := m.cfgBase
+		cfg.Routes = []store.RouteConfig{{Name: "team", Model: "first"}, {Name: "other", Model: "second"}}
+		m.cfgBase, m.cfgForm = cfg, newConfigForm(cfg)
+		m.cfgForm.Routes[0].Effort = "high"
+		m.cfgForm.WatchTimeout = "0s"
+		m.stageConfigEdit()
+		before := slices.Clone(m.cfgForm.Routes)
+		v := ui.NewTester(m.View, 1164, 1500)
+		v.Frame()
+		clickAccessByName(t, v, m.Text("poolMoveUp")+" #2")
+		if m.cfgForm.Routes[0].Name != "other" || !v.HasText("watch.job_timeout") || v.HasText(m.Text("routeAllResults")) {
+			t.Fatal(v.Texts())
+		}
+		click(t, v, m.Text("routeUndoMove"))
+		if !reflect.DeepEqual(m.cfgForm.Routes, before) || m.cfgForm.WatchTimeout != "0s" || !m.cfgDirty || m.previewOpen {
+			t.Fatal("undo lost earlier edits or preview state")
+		}
+	})
 	t.Run("reorder and return to excluded repository", func(t *testing.T) {
 		const repo = "klarkxy/archive-01"
 		cfg := store.DefaultConfig()
