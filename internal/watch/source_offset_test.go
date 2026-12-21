@@ -260,7 +260,7 @@ func TestAffiliatedTimeoutRefreshesPrimary(t *testing.T) {
 }
 
 func TestSavedTerminalPage(t *testing.T) {
-	for _, mode := range []string{"added", "next", "stable"} {
+	for _, mode := range []string{"added", "next", "stable", "middle"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var pages []int
@@ -278,14 +278,17 @@ func TestSavedTerminalPage(t *testing.T) {
 						n, _ := strconv.Atoi(r.URL.Query().Get("page"))
 						n = max(1, n)
 						pages = append(pages, n)
-						if len(pages) == 3 && n == 1 {
+						if n == 1 && len(pages) > 1 && !changed {
 							<-r.Context().Done()
 							return nil, r.Context().Err()
 						}
-						if n == 1 || n == 2 && changed && mode == "next" {
+						if n == 1 || n == 2 && (mode == "middle" || changed && mode == "next") {
 							h.Set("Link", fmt.Sprintf(`</user/repos?type=owner&page=%d>; rel="next"`, n+1))
 						}
 						body = fmt.Sprintf(`[{"full_name":"owner/r%d"}]`, n)
+						if n == 2 && changed && mode == "middle" {
+							body = `[{"full_name":"owner/r2b"}]`
+						}
 						if n == 2 && changed && mode == "added" {
 							body = `[{"full_name":"owner/r2"},{"full_name":"owner/r3"}]`
 						}
@@ -295,7 +298,11 @@ func TestSavedTerminalPage(t *testing.T) {
 				w := New(Options{GitHub: client})
 				cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"owner"}}}
 				roundPoll(t, w, cfg)
-				if fmt.Sprint(pages) != "[1 2 1]" || !w.DiscoverySnapshot().LastFullCoverageAt.IsZero() {
+				want := "[1 2 1]"
+				if mode == "middle" {
+					want = "[1 2 3 2 1]"
+				}
+				if fmt.Sprint(pages) != want || !w.DiscoverySnapshot().LastFullCoverageAt.IsZero() {
 					t.Fatalf("initial %v", pages)
 				}
 				changed = true
@@ -310,11 +317,14 @@ func TestSavedTerminalPage(t *testing.T) {
 					return
 				}
 				if !s.LastFullCoverageAt.IsZero() || s.Owners["owner"].Primary.Complete || s.Owners["owner"].State == "complete" {
-					t.Fatal("stale terminal page accepted")
+					t.Fatal("stale saved page accepted")
 				}
 				time.Sleep(2 * time.Minute)
 				roundPoll(t, w, cfg)
 				s = w.DiscoverySnapshot()
+				if mode == "middle" && (s.Scans["owner/r2b"].State != "success" || s.Repositories["owner/r2"].FullName != "") {
+					t.Fatal("replacement not reconciled")
+				}
 				if s.LastFullCoverageAt.IsZero() || s.Scans["owner/r3"].State != "success" {
 					t.Fatal("new repository missing after refresh")
 				}

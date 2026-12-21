@@ -313,14 +313,22 @@ func TestOwnerCursor(t *testing.T) {
 				rounds := 2
 				for ; rounds < 5 && s.LastFullCoverageAt.IsZero(); rounds++ {
 					time.Sleep(2 * time.Minute)
+					start := time.Now()
+					offset := len(pages)
 					roundPoll(t, w, cfg)
+					if mode == "five" && rounds == 3 && time.Since(start) != 33750*time.Millisecond {
+						t.Fatalf("verification window %v", time.Since(start))
+					}
+					if mode == "five" && rounds == 4 && fmt.Sprint(pages[offset:]) != "[4 3 2 1 5]" {
+						t.Fatalf("mixed verification rounds %v", pages[offset:])
+					}
 					s = w.DiscoverySnapshot()
 				}
 				t.Logf("rounds=%d including offset checks %v", rounds, pages)
-				if len(pages) != 2*count || pages[len(pages)-1] != count || len(s.Repositories) != count || s.LastFullCoverageAt.IsZero() || s.Scans[fmt.Sprintf("owner/r%d", count)].State != "success" {
+				if len(pages) < 2*count || pages[len(pages)-1] != count || len(s.Repositories) != count || s.LastFullCoverageAt.IsZero() || s.Scans[fmt.Sprintf("owner/r%d", count)].State != "success" {
 					t.Fatalf("incomplete: pages=%v owner=%s", pages, s.Owners["owner"].State)
 				}
-				for i, n := range pages[count : len(pages)-1] {
+				for i, n := range pages[len(pages)-count : len(pages)-1] {
 					if n != count-1-i {
 						t.Fatalf("wrong prefix check: %v", pages)
 					}

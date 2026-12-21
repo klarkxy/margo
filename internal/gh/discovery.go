@@ -159,7 +159,7 @@ func (a *AccessCheck) ListOwnerRepos(ctx context.Context, owner string) OwnerRep
 	// A reverse pass may consume the entire slice. Read the shared source
 	// first so a completed primary never needs to survive a failed round.
 	progress, _ := ctx.Value(repoProgressKey{}).(RepoProgress)
-	verifying := progress[path].verify > 0 || progress[path].checkLast
+	verifying := progress[path].checkLast
 	if verifying {
 		result.Affiliated = loadAffiliated()
 	}
@@ -270,7 +270,7 @@ type repoCursor struct {
 	source    RepoSource
 	next      string
 	pages     []repoPage
-	verify    int
+	extended  bool
 	checkLast bool
 }
 type repoPage struct {
@@ -279,14 +279,19 @@ type repoPage struct {
 }
 type repoProgressKey struct{}
 
-// NeedsTerminalCheck reports an interrupted reverse pass with a saved last page.
-func (p RepoProgress) NeedsTerminalCheck() bool {
+// VerificationBudget reserves a single pass over all saved pages. A retry
+// that already exhausted its verification window may use a larger slice.
+func (p RepoProgress) VerificationBudget(budget time.Duration) time.Duration {
+	window := budget * 2 / 5
 	for _, cursor := range p {
+		if cursor.extended {
+			return budget * 4 / 5
+		}
 		if cursor.checkLast {
-			return true
+			window = budget * 9 / 20
 		}
 	}
-	return false
+	return window
 }
 
 func WithRepoProgress(ctx context.Context, progress RepoProgress) context.Context {
@@ -297,6 +302,8 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 	first := path
 	progress, _ := ctx.Value(repoProgressKey{}).(RepoProgress)
 	var src RepoSource
+	// Verification evidence belongs only to this invocation.
+	verify := 0
 	cursor, resumed := progress[first]
 	if resumed {
 		delete(progress, first)
@@ -304,6 +311,9 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 		// A superseded poll must never append into its parent's saved prefix.
 		src.Repos = slices.Clone(src.Repos)
 		cursor.pages = slices.Clone(cursor.pages)
+		if cursor.checkLast {
+			verify = len(cursor.pages) - 1
+		}
 	}
 	seen := make(map[string]bool, len(src.Repos))
 	for _, repo := range src.Repos {
@@ -311,11 +321,11 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 	}
 	// Offset pages can shift between rounds. Finish the tail first, then
 	// re-read saved pages in reverse order, ending with the first page.
-	for path != "" || cursor.verify > 0 || cursor.checkLast {
+	for path != "" || verify > 0 || cursor.checkLast {
 		request := path
-		index := cursor.verify - 1
+		index := verify - 1
 		if path == "" {
-			if cursor.verify == 0 {
+			if verify == 0 {
 				index = len(cursor.pages) - 1
 			}
 			request = cursor.pages[index].path
@@ -326,6 +336,7 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 			retryable := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReadHeld) || IsLocalRateReserve(err) || resumed && (failure.Kind == ReadServer || failure.Kind == ReadRateLimit)
 			if progress != nil && src.Pages > 0 && retryable {
 				cursor.source, cursor.next = src, path
+				cursor.extended = cursor.extended || (cursor.checkLast && errors.Is(err, context.DeadlineExceeded))
 				cursor.checkLast = path == ""
 				progress[first] = cursor
 			}
@@ -360,8 +371,8 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 				src.failed(ctx, errors.New("repository page changed during enumeration"))
 				return src
 			}
-			if cursor.verify > 0 {
-				cursor.verify--
+			if verify > 0 {
+				verify--
 			} else {
 				cursor.checkLast = false
 			}
@@ -377,10 +388,10 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 				seen[key] = true
 			}
 			// Every page before the terminal response determined an offset,
-			// including pages fetched after resuming. Freeze the verification
-			// range once, so later rounds can continue a partial reverse pass.
+			// including pages fetched after resuming. Verify them all before
+			// accepting the listing.
 			if next == "" {
-				cursor.verify = len(cursor.pages)
+				verify = len(cursor.pages)
 			}
 			cursor.pages = append(cursor.pages, repoPage{path, next, len(src.Repos), len(src.Repos) + len(page)})
 		}

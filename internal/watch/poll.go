@@ -35,14 +35,11 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	}
 	// Bound preparatory work as well, so repeatedly slow enumeration or
 	// permission checks cannot consume every chance to read known PR lists.
-	prepare, done := context.WithTimeout(ctx, (w.roundBudget-w.probeReserve)/2)
-	// Bound retries within preparation, retaining time for access checks.
 	budget := w.roundBudget - w.probeReserve
 	sourceBudget := budget / 4
 	w.mu.Lock()
 	if !w.currentLocked(checkFor(ctx)) {
 		w.mu.Unlock()
-		done()
 		outcome.Cancelled = true
 		return Result{Outcome: outcome}, context.Canceled
 	}
@@ -51,22 +48,20 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 		progress = make(gh.RepoProgress)
 	}
 	w.discovery.progress = nil // Only a current, uncanceled poll can return these cursors.
-	prepare = gh.WithRepoProgress(prepare, progress)
+
 	now := w.now()
 	for _, owner := range WatchedOwners(cfg) {
 		row := w.discovery.owners[strings.ToLower(owner)]
 		if row.State == "partial" && (w.discovery.force || !now.Before(row.NextDiscoveryAt)) &&
 			(row.Primary.ErrorCode == "timeout" || row.Affiliated.ErrorCode == "timeout") {
-			sourceBudget = budget * 2 / 5
-			// A suspended reverse pass also needs a final terminal read.
-			// Keep the last tenth of preparation for permissions.
-			if progress.NeedsTerminalCheck() {
-				sourceBudget = budget * 9 / 20
-			}
+			sourceBudget = progress.VerificationBudget(budget)
 			break
 		}
 	}
 	w.mu.Unlock()
+	// Even extended verification leaves 5% for access and 15% for lists.
+	prepare, done := context.WithTimeout(ctx, max(budget/2, sourceBudget+budget/20))
+	prepare = gh.WithRepoProgress(prepare, progress)
 	sources, finishSources := context.WithTimeout(prepare, sourceBudget)
 	w.refreshDiscoveredRepos(sources, cfg, outcome, byOwner)
 	outcome.recordDeadline(sources)
