@@ -123,6 +123,16 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 	if e.readProbe != nil && e.readProbe.detail == nil && e.readProbe.checksCancel == nil {
 		e.readProbe = nil
 	}
+	// At the pending limit policy stops needing CI. Recheck the next operation
+	// then, even when a check read would still be blocked.
+	if d.Reason == policy.ReasonChecksPending && (!status.Allowed || status.Probe && e.readProbe != nil) {
+		deadline := pr.obs.HeadSeenAt.Add(policy.ChecksPendingLimit)
+		if !status.Until.After(now) || !status.Until.Before(deadline) {
+			e.watchRead(status)
+			d.At, d.NeedChecks = deadline, false
+			return d
+		}
+	}
 	if status.Probe && e.readProbe != nil {
 		d.Action, d.Reason, d.At, d.NeedChecks = policy.ActionWait, "github_read_permit", time.Time{}, false
 		return d
