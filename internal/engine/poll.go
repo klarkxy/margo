@@ -73,9 +73,15 @@ func (e *Engine) hasRecentFailure(pr *prState, now time.Time) bool {
 	return view != nil && view.Publish != nil && view.Publish.Status == "failed"
 }
 
+// A list entry cannot establish that the detail endpoint is readable again.
+func (e *Engine) needsDetailConfirmation(pr *prState) bool {
+	return pr.verificationPending && len(pr.summaries) > 0 && pr.summaries[len(pr.summaries)-1].ErrorClass == policy.ErrClassUnverified && e.preflightClient() != nil
+}
+
 type probeCandidate struct {
-	key       state.PRKey
-	localWork bool
+	confirmDetail bool
+	key           state.PRKey
+	localWork     bool
 }
 
 // Freeze work and versions on the actor. The background poll never reads e.prs.
@@ -107,7 +113,7 @@ func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey
 		}
 		local := pr.running != nil || pr.verificationPending || e.hasOpenWork(key) || e.hasRecentFailure(pr, now)
 		if local || (pr.obs != nil && scope.Watched) {
-			keys = append(keys, probeCandidate{key: key, localWork: local})
+			keys = append(keys, probeCandidate{key: key, localWork: local, confirmDetail: e.needsDetailConfirmation(pr)})
 		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
@@ -141,7 +147,7 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 	var missing []state.PRKey
 	for _, candidate := range candidates {
 		key := candidate.key
-		if seen[key] {
+		if seen[key] && !candidate.confirmDetail {
 			continue
 		}
 		// The inventory can change during Poll. Only real local work warrants
@@ -453,7 +459,7 @@ func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time, versions map
 		}
 		key := state.NewPRKey(res.Owner, res.RepoName, pull.Number)
 		pr := e.prs[key]
-		if pr != nil && versions[key] != e.pullVersion(key) {
+		if pr != nil && (versions[key] != e.pullVersion(key) || e.needsDetailConfirmation(pr)) {
 			continue
 		}
 		// An unchanged list response must not supersede a slower detail read.

@@ -72,9 +72,20 @@ func TestPreflightFailureStopsAndReplays(t *testing.T) {
 }
 
 func TestPreflightUnverifiedManualWaitsForConfirmation(t *testing.T) {
-	for _, status := range []int{404, 410} {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		listed bool
+	}{
+		{"404", 404, "", false}, {"410", 410, "", false},
+		{"listed-404", 404, "", true}, {"listed-410", 410, "", true},
+		{"wrong-identity", 200, `{"number":1,"base":{"repo":{"full_name":"other/r"}},"state":"closed"}`, true},
+		{"missing-head", 200, `{"number":1,"base":{"repo":{"full_name":"o/r"}},"state":"open"}`, true},
+		{"unknown-state", 200, `{"number":1,"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"abc"},"state":"unknown"}`, true},
+	} {
 		for _, confirmed := range []string{"open", "closed"} {
-			t.Run(fmt.Sprintf("%d/%s", status, confirmed), func(t *testing.T) {
+			t.Run(tc.name+"/"+confirmed, func(t *testing.T) {
 				h := newHarness(t)
 				key := state.NewPRKey("o", "r", 1)
 				var available atomic.Bool
@@ -87,7 +98,8 @@ func TestPreflightUnverifiedManualWaitsForConfirmation(t *testing.T) {
 					}
 					gets.Add(1)
 					if !available.Load() {
-						http.Error(w, "unavailable", status)
+						w.WriteHeader(tc.status)
+						fmt.Fprint(w, tc.body)
 						return
 					}
 					fmt.Fprintf(w, `{"number":1,"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"abc"},"state":%q}`, confirmed)
@@ -97,6 +109,11 @@ func TestPreflightUnverifiedManualWaitsForConfirmation(t *testing.T) {
 				h.engine.executor = queueExecutor{h.exec, client}
 				h.engine.watcher = &httpProbeWatcher{fakeWatcher: h.watcher, probe: watch.New(watch.Options{GitHub: client, Now: h.clock.Now})}
 				h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "abc"))}
+				if tc.listed {
+					for range policy.MaxRetries + 2 {
+						h.watcher.results = append(h.watcher.results, pullResult("o/r", "o", "r", openPull(1, "me", "abc")))
+					}
+				}
 				h.start()
 				defer h.stop()
 				h.releasePoll()
@@ -128,11 +145,17 @@ func TestPreflightUnverifiedManualWaitsForConfirmation(t *testing.T) {
 				if gets.Load() != 1 {
 					t.Fatalf("GETs during backoff=%d", gets.Load())
 				}
-				h.advance(3 * time.Minute)
-				h.releasePoll()
-				checkHeld()
-				if gets.Load() != 2 {
-					t.Fatalf("missing verification probe, GETs=%d", gets.Load())
+				for round := 0; round <= policy.MaxRetries; round++ {
+					if round == 0 {
+						h.advance(3 * time.Minute)
+					} else {
+						h.advance(10 * time.Minute)
+					}
+					h.releasePoll()
+					checkHeld()
+					if gets.Load() != int32(round+2) {
+						t.Fatalf("round %d: GETs=%d", round, gets.Load())
+					}
 				}
 				available.Store(true)
 				h.advance(10 * time.Minute)

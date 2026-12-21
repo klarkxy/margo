@@ -37,10 +37,12 @@ func (e *Engine) failPreflight(pr *prState, d policy.Decision, err error) {
 	if failure, ok := gh.ReadFailureOf(err); ok && failure.Kind == gh.ReadRateLimit {
 		return
 	}
+	class := policy.ErrClassUnverified
 	if err == nil {
 		err = errors.New("cannot verify GitHub PR identity, state or head")
+	} else {
+		class = policy.ClassifyError(err)
 	}
-	class := policy.ClassifyError(err)
 	if errors.Is(err, context.DeadlineExceeded) {
 		class = policy.ErrClassGitHubTransient
 	}
