@@ -4,6 +4,7 @@ package ptc
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"reflect"
 
@@ -64,6 +65,7 @@ func failure(kind string, frames []goja.StackFrame) *Error {
 
 // Inputs defaults to {}. grep(args) and read_files(args) return host JSON or
 // {ok:false, items:[]} on a child failure. batch([{tool,args}]) runs in order.
+// Only the exact field names tool and args are accepted on batch entries.
 // store(key,value) snapshots a value and load(key) returns a fresh copy or
 // undefined. A pending final Promise or unhandled rejection rolls back all writes.
 //
@@ -222,7 +224,7 @@ func (s *execution) call(name string, c goja.FunctionCall) goja.Value {
 			Tool string          `json:"tool"`
 			Args json.RawMessage `json:"args"`
 		}
-		if raw[0] != '[' || json.Unmarshal(raw, &calls) != nil {
+		if raw[0] != '[' || jsonv2.Unmarshal(raw, &calls, jsonv2.RejectUnknownMembers(true)) != nil {
 			return s.abort("value", name)
 		}
 		out := s.vm.NewArray()
