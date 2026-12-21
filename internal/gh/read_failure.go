@@ -70,6 +70,9 @@ func readOperation(path string) string {
 		case 4:
 			return "list_pulls"
 		case 5:
+			if parts[4] == "comments" {
+				return "list_review_comments"
+			}
 			return "get_pr"
 		}
 	}

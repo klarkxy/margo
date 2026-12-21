@@ -100,6 +100,7 @@ type RepoScope struct {
 }
 
 type Observation struct {
+	BaseRef, BaseSHA   string
 	State              string
 	Draft, Locked      bool
 	Author             string
@@ -145,6 +146,7 @@ type TokenBudget struct {
 }
 
 type Input struct {
+	RecheckRetryCI      bool
 	VerificationPending bool
 	Now                 time.Time
 	Settings            store.WatchSettings
@@ -522,7 +524,7 @@ func Decide(in Input) Decision {
 		d.Action, d.Reason = ActionWait, Reason(in.Repo.AutoHoldReason)
 		return d
 	}
-	if !watchSeq.retryPending && in.Settings.WaitForChecks {
+	if (!watchSeq.retryPending || in.RecheckRetryCI) && in.Settings.WaitForChecks {
 		switch {
 		case in.Checks == nil:
 			d.Action, d.Reason, d.NeedChecks = ActionWait, ReasonChecksUnknown, true

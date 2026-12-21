@@ -208,6 +208,7 @@ func (e *Engine) startPoll(ctx context.Context) {
 			login = w.DiscoveryLogin()
 		}
 		if w, ok := e.watcher.(*watch.Watcher); ok && (w.DiscoveryIdentityExpired() || (login != "" && e.me != "" && !strings.EqualFold(login, e.me))) {
+			e.stopReplies()
 			w.ForgetDiscoveryIdentity()
 			e.clearReviewerFacts()
 			e.me = ""

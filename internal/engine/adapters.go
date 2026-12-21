@@ -31,6 +31,8 @@ type RunnerExecutor struct {
 	OnFailover        func(failedModel string, err error)
 }
 
+func (x RunnerExecutor) PreflightClient() *gh.Client { return x.githubClient() }
+
 func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, progress func(Progress)) ExecResult {
 	pj := &perf.Job{}
 	var untrack func()

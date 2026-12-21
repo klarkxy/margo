@@ -90,6 +90,10 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 
 	_, scanErr := e.store.ScanAttempts(func(ev state.AttemptEvent) error {
 		switch ev.Ev {
+		case state.EvPreflightFailed:
+			if key, err := state.ParsePRKey(ev.PR); err == nil {
+				e.indexPreflightFailure(e.pr(key), ev)
+			}
 		case state.EvStarted:
 			key, err := state.ParsePRKey(ev.PR)
 			if err != nil {
@@ -459,6 +463,7 @@ func (e *Engine) runningAttempts() []*runningAttempt {
 
 func (e *Engine) beginShutdown() {
 	e.shutdown = true
+	e.stopReplies()
 	if e.readStop != nil {
 		e.readStop()
 	}

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ func (e *Engine) reloadConfig() {
 			pr.cancelChecks()
 			pr.cancelDetail()
 		}
+		e.stopReplies()
 		e.scopeRevision++
 	}
 	e.discovery.revision = revision
@@ -154,6 +156,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	}
 	globalUsed, repoUsed := e.dailyTokenUsage(now, pr.key.FullName())
 	in := policy.Input{
+		RecheckRetryCI:      e.preflightClient() != nil,
 		VerificationPending: pr.verificationPending,
 		Now:                 now,
 		Settings:            e.settings,
@@ -191,6 +194,10 @@ func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 			keys = append(keys, k)
 		}
 		prKeyOrder(keys)
+		// Let a different PR confirm recovery when only one detail endpoint fails.
+		if e.preflightClient() != nil {
+			slices.SortStableFunc(keys, func(a, b state.PRKey) int { return e.prs[a].lastProbe.Compare(e.prs[b].lastProbe) })
+		}
 	}
 	for _, key := range keys {
 		pr, ok := e.prs[key]
@@ -312,17 +319,18 @@ func (e *Engine) dispatch(now time.Time) {
 
 func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 	watchStarted := false
-	for e.runningCount() < e.concurrency() {
+	for slots := e.concurrency() - e.runningCount(); slots > 0; {
 		var pick *prState
-		for class := 0; class < 3 && pick == nil; class++ {
-			for _, k := range keys {
-				pr := e.prs[k]
-				if !pr.ready || pr.running != nil || pr.publishing || attemptClass(pr.decision) != class {
-					continue
-				}
-				if pick == nil || pr.readyAt.Before(pick.readyAt) {
-					pick = pr
-				}
+		for _, k := range keys {
+			pr := e.prs[k]
+			if !pr.ready || pr.running != nil || pr.publishing {
+				continue
+			}
+			if pr.preparedDetail() == nil && e.preflightClient() != nil && (len(e.preparing) >= slots || e.preparing[k.FullName()] != nil) {
+				continue
+			}
+			if pick == nil || e.beforeCandidate(pr, pick) {
+				pick = pr
 			}
 		}
 		if pick == nil {
@@ -333,11 +341,36 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		if pick.decision.Action != policy.ActionRun {
 			continue
 		}
+		repo := pick.key.FullName()
+		if client := e.preflightClient(); client != nil {
+			if client != e.readClient() {
+				pick.ready = false
+				continue
+			}
+			if pick.decision.Trigger == policy.TriggerWatch && pick.refreshChecks && e.settings.WaitForChecks && pick.checks != nil {
+				pick.invalidateChecks()
+				e.applyDecision(pick, policy.Decide(e.input(pick, now)), now)
+				continue
+			}
+			if pick.preparedDetail() == nil {
+				if e.preparing == nil {
+					e.preparing = make(map[string]*detailRead)
+				}
+				decision := pick.decision
+				e.preparing[repo] = e.readDetail(pick, client, false, &decision)
+				pick.ready = false
+				e.lastRepo = repo
+				continue
+			}
+		}
 		if !e.startAttempt(pick, now) {
 			pick.ready = false
 			continue
 		}
+		slots--
+		e.lastRepo = repo
 		if d.Trigger == policy.TriggerWatch {
+			e.preferFresh = pick.decision.Retry > 0
 			watchStarted = true
 		}
 	}
@@ -352,11 +385,11 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 	}
 }
 
-func attemptClass(d policy.Decision) int {
+func (e *Engine) attemptClass(d policy.Decision) int {
 	if d.Trigger == policy.TriggerManual {
 		return 0
 	}
-	if d.Retry > 0 {
+	if (d.Retry == 0) == e.preferFresh {
 		return 1
 	}
 	return 2

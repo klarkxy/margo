@@ -914,6 +914,11 @@ func inlineComment(f finding.Finding, threshold finding.Severity) bool {
 	return postableInline(f) && !belowInlineThreshold(f, threshold)
 }
 
+// InlineFinding reports whether the published threshold and location allow an inline root.
+func InlineFinding(d store.Draft, f finding.Finding) bool {
+	return inlineComment(f, inlineThreshold(d))
+}
+
 // foldedBefore reports a finding an earlier review already posted inline and
 // that this review would only fold. Announcing it again would duplicate the
 // earlier comment and overwrite the comment ID the ledger tracks it by.

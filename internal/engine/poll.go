@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -82,6 +84,11 @@ func (e *Engine) hasRecentFailure(pr *prState, now time.Time) bool {
 	return view != nil && view.Publish != nil && view.Publish.Status == "failed"
 }
 
+// A list entry cannot establish that the detail endpoint is readable again.
+func (e *Engine) needsDetailConfirmation(pr *prState) bool {
+	return pr.verificationPending && len(pr.summaries) > 0 && pr.summaries[len(pr.summaries)-1].ErrorClass == policy.ErrClassUnverified && e.preflightClient() != nil
+}
+
 type probeRetry struct {
 	version  pullVersion
 	failures int
@@ -109,9 +116,10 @@ func (e *Engine) probeFailed(pr *prState, reason string, now time.Time) {
 }
 
 type probeCandidate struct {
-	key       state.PRKey
-	localWork bool
-	explicit  bool
+	confirmDetail bool
+	key           state.PRKey
+	localWork     bool
+	explicit      bool
 }
 
 // Freeze work and versions on the actor. The background poll never reads e.prs.
@@ -146,7 +154,7 @@ func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey
 			// Failure reasons change on retry. Cancellation and fresh observations
 			// advance the sequence and retire the original verification request.
 			explicit := pr.verificationPending && pr.explicitProbeSeq != 0 && pr.explicitProbeSeq == pr.observationSeq
-			keys = append(keys, probeCandidate{key: key, localWork: local, explicit: explicit})
+			keys = append(keys, probeCandidate{key: key, localWork: local, explicit: explicit, confirmDetail: e.needsDetailConfirmation(pr)})
 		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
@@ -190,7 +198,7 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 	var missing []state.PRKey
 	for _, candidate := range candidates {
 		key := candidate.key
-		if seen[key] {
+		if seen[key] && !candidate.confirmDetail {
 			continue
 		}
 		// The inventory can change during Poll. Only real local work warrants
@@ -444,6 +452,7 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 	e.watcher.ReconcileDone(watched, openNow, vanishedSet, unwatchedSet, failed)
 	e.watcher.RecordPoll(ctx, *outcome)
 	e.schedulePoll(ctx)
+	e.startReplies()
 	e.decideAndDispatch(nil)
 }
 
@@ -487,7 +496,13 @@ func openObservation(previous *policy.Observation, pull gh.Pull, now time.Time) 
 			reviewers, known = previous.RequestedReviewers, true
 		}
 	}
+	// GitHub may list the same reviewers in a different order on each poll.
+	if !slices.IsSorted(reviewers) {
+		reviewers = slices.Clone(reviewers)
+		slices.Sort(reviewers)
+	}
 	return &policy.Observation{
+		BaseRef: pull.BaseRef, BaseSHA: pull.BaseSHA,
 		State:              "open",
 		Draft:              pull.Draft,
 		Locked:             pull.Locked,
@@ -506,7 +521,20 @@ func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time, versions map
 			continue
 		}
 		key := state.NewPRKey(res.Owner, res.RepoName, pull.Number)
-		if e.prs[key] != nil && versions[key] != e.pullVersion(key) {
+		pr := e.prs[key]
+		if pr != nil && (versions[key] != e.pullVersion(key) || e.needsDetailConfirmation(pr)) {
+			continue
+		}
+		// An unchanged list response must not supersede a slower detail read.
+		if pr != nil && pr.detail != nil && !pr.detail.canceled &&
+			!pr.verificationPending && pr.cleanup == nil &&
+			(pull.HTMLURL == "" || pull.HTMLURL == pr.htmlURL) &&
+			reflect.DeepEqual(pr.obs, openObservation(pr.obs, pull, now)) {
+			if pull.Title != "" && pull.Title != pr.title {
+				pr.title = pull.Title
+				pr.detail.updatedTitle = pull.Title
+				pr.dirty = true
+			}
 			continue
 		}
 		e.observeOpenPull(key, pull, now)

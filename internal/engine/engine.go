@@ -37,6 +37,7 @@ type PRProber interface {
 var ErrStopped = errors.New("engine stopped")
 
 type Attempt struct {
+	Preflight    *gh.PR
 	ExpectedHead string
 	ID           string
 	PR           state.PRKey
@@ -121,6 +122,7 @@ type runningAttempt struct {
 }
 
 type prState struct {
+	refreshChecks       bool
 	recovery            *recoveryPlan
 	observationSeq      uint64
 	explicitProbeSeq    uint64
@@ -219,6 +221,9 @@ type tokenSpend struct {
 }
 
 type Engine struct {
+	preparing     map[string]*detailRead
+	lastRepo      string
+	preferFresh   bool
 	scopeRevision uint64
 	discovery     discoveryCoordinator
 	loadActive    func() (store.Config, string, error)
@@ -253,6 +258,7 @@ type Engine struct {
 	tokenSpends          []tokenSpend
 	polling              bool
 	pollTimer            func() bool
+	replies              replySchedule
 	checkWindow          checkWindow
 	readProbe            *prState
 	reads                *policy.GitHubReadGate

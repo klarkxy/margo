@@ -14,6 +14,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/ptcworker"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
@@ -28,6 +29,11 @@ func run(args []string) int {
 		return runReview(args)
 	}
 	switch args[0] {
+	case ptcworker.Entry:
+		if len(args) != 1 || ptcworker.Main() != nil {
+			return 1
+		}
+		return 0
 	case "review":
 		return runReview(args[1:])
 	case "pr":

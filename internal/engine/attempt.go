@@ -22,6 +22,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		head = pr.obs.HeadSHA
 	}
 	attempt := Attempt{
+		Preflight: pr.preparedDetail(),
 		ID:        newAttemptID(now),
 		PR:        pr.key,
 		Head:      head,

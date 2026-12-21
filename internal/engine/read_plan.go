@@ -45,7 +45,7 @@ func (e *Engine) readClient() *gh.Client {
 	if w, ok := e.watcher.(interface{ GitHub() *gh.Client }); ok {
 		return w.GitHub()
 	}
-	return nil
+	return e.preflightClient()
 }
 
 func (e *Engine) readStatus(repo, operation string) policy.GitHubReadStatus {
@@ -143,6 +143,9 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 		return d
 	}
 	if !status.Allowed {
+		if op == "get_pr" && pr.checks != nil && e.preflightClient() != nil {
+			pr.refreshChecks = true
+		}
 		e.watchRead(status)
 		if d.NeedChecks || !d.At.After(status.Until) || !status.Until.After(now) {
 			d.Action, d.Reason, d.At, d.NeedChecks = policy.ActionWait, policy.Reason("github_read_"+status.Reason), status.Until, false
@@ -155,7 +158,7 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 	if d.Action != policy.ActionRun && !(status.Probe && d.Reason == policy.ReasonVerificationPending && !e.paused) {
 		return d
 	}
-	if pr.detail != nil || e.probeActive(pr.key) || status.Probe || (pr.obs == nil || pr.verificationPending) && e.readClient() != nil {
+	if pr.detail != nil || e.probeActive(pr.key) || status.Probe || (pr.obs == nil || pr.verificationPending) && e.readClient() != nil && e.preflightClient() == nil {
 		d.Action, d.Reason = policy.ActionWait, policy.ReasonVerificationPending
 		if pr.detail == nil && !e.probeActive(pr.key) && e.readClient() != nil {
 			if status.Probe {
@@ -168,12 +171,13 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 }
 
 type detailRead struct {
-	waiters  []context.Context
-	stops    []func() bool
-	cancel   context.CancelFunc
-	canceled bool
-	done     chan struct{}
-	err      error
+	updatedTitle string
+	waiters      []context.Context
+	stops        []func() bool
+	cancel       context.CancelFunc
+	canceled     bool
+	done         chan struct{}
+	err          error
 }
 
 func (r *detailRead) wanted() bool {
@@ -193,6 +197,10 @@ func (pr *prState) cancelDetail() {
 }
 
 func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detailRead {
+	return e.readDetail(pr, client, reopen, nil)
+}
+
+func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare *policy.Decision) *detailRead {
 	if pr.detail != nil && !pr.detail.wanted() {
 		pr.cancelDetail()
 	}
@@ -201,27 +209,36 @@ func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detai
 	}
 	key := pr.key
 	version := e.pullVersion(key)
+	initialTitle := pr.title
 	active := e.readClient()
 	ctx, cancel := context.WithTimeout(gh.WithReadLimits(e.readContext(e.bgCtx), time.Minute, e.clock.Now), time.Minute)
 	r := &detailRead{cancel: cancel, done: make(chan struct{})}
+	class := gh.ReadInteractive
+	if prepare != nil {
+		class = gh.ReadPrepare
+	}
 	pr.detail = r
 	e.bgWG.Add(1)
 	go func() {
 		defer e.bgWG.Done()
-		started := time.Now()
-		live, err, sent := client.ProbePR(gh.WithReadClass(ctx, gh.ReadInteractive), key.Owner, key.Repo, key.Number)
+		live, err, sent := client.ProbePR(gh.WithReadClass(ctx, class), key.Owner, key.Repo, key.Number)
+		receivedAt := time.Now()
 		e.send(func() {
 			for _, stop := range r.stops {
 				stop()
 			}
 			defer close(r.done)
 			defer cancel()
+			if prepare != nil {
+				delete(e.preparing, key.FullName())
+			}
 			if pr.detail != r {
 				r.err = context.Canceled
 				return
 			}
 			pr.detail = nil
-			if e.readProbe == pr {
+			probe := e.readProbe == pr
+			if probe {
 				e.readProbe = nil
 				defer e.wakeReads()
 			}
@@ -229,14 +246,20 @@ func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detai
 			if sent && !e.shutdown && r.wanted() && !errors.Is(ctx.Err(), context.Canceled) && active == e.readClient() && version == e.pullVersion(key) && pr == e.prs[key] {
 				pr.lastProbe = e.clock.Now()
 				if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "open" && live.HeadSHA != "" {
+					// Only replace a title that still reflects the pre-poll snapshot.
+					if r.updatedTitle != "" && (live.Title == initialTitle || live.Title == "") {
+						live.Title = r.updatedTitle
+					}
 					e.observeOpenPull(key, live.Pull(), e.clock.Now())
-					pr.probeFact = &watch.ProbedPR{Detail: &live, Started: started}
+					pr.probeFact = &watch.ProbedPR{Detail: &live, Started: receivedAt}
 					defer func() { pr.probeFact = nil }()
 					r.err = nil
 				} else if !reopen && !errors.Is(err, errReadHeld) {
 					if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "closed" {
 						_ = e.closePull(key)
-					} else {
+					} else if prepare != nil {
+						e.failPreflight(pr, *prepare, err)
+					} else if !probe || e.readStatus(key.FullName(), "get_pr").Allowed {
 						e.probeFailed(pr, watch.ClassifyPR(key, live, err).Reason, pr.lastProbe)
 					}
 				}

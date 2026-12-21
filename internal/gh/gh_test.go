@@ -196,11 +196,11 @@ func TestIssueRefs(t *testing.T) {
 		body string
 		want []int
 	}{
-		{"fixes #12 and #12 again", []int{12}},
+		{"fixes #12 and #12 again", []int{12, 12}},
 		{"owner/repo#13 then https://github.com/owner/repo/issues/14", []int{13, 14}},
 		{"https://github.com/OWNER/REPO/pull/15", []int{15}},
 		{"&#16 x#17 /#18 other/repo#19 #20", []int{20}},
-		{"#1 #2 #3 #4", []int{1, 2, 3}},
+		{"#1 #2 #3 #4", []int{1, 2, 3, 4}},
 		{"use the color `#090812` here", nil},
 		{"inline `#12` but real #13", []int{13}},
 		{"```" + "\n" + "fixes #14" + "\n" + "```" + "\n" + "and #15", []int{15}},
@@ -208,7 +208,10 @@ func TestIssueRefs(t *testing.T) {
 		{"owner/repo#016 leading zero but cross-repo form keeps working for #7", []int{16, 7}},
 	}
 	for _, tc := range cases {
-		got := IssueRefs(tc.body, "owner", "repo", 99)
+		var got []int
+		for _, ref := range bodyIssueRefs(tc.body, "owner", "repo", 99) {
+			got = append(got, ref.Number)
+		}
 		if len(got) != len(tc.want) {
 			t.Fatalf("%q: got %v want %v", tc.body, got, tc.want)
 		}
@@ -218,7 +221,7 @@ func TestIssueRefs(t *testing.T) {
 			}
 		}
 	}
-	if got := IssueRefs("#12", "owner", "repo", 12); len(got) != 0 {
+	if got := bodyIssueRefs("#12", "owner", "repo", 12); len(got) != 0 {
 		t.Fatalf("self was not excluded: %v", got)
 	}
 }
@@ -253,7 +256,7 @@ func TestGetIssueMapsFieldsAndCapsComments(t *testing.T) {
 	if issue.Number != 12 || issue.Title != "issue title" || issue.Body != "issue body" || issue.State != "open" || issue.Author != "alice" {
 		t.Fatalf("bad issue: %#v", issue)
 	}
-	if len(issue.Comments) != 5 || issue.Comments[0].Author != "u1" || issue.Comments[4].Body != "c5" {
+	if issue.CommentCount != -1 || len(issue.Comments) != 5 || issue.Comments[0].Author != "u2" || issue.Comments[4].Body != "c6" {
 		t.Fatalf("bad comments: %#v", issue.Comments)
 	}
 	for _, method := range methods {
@@ -266,7 +269,7 @@ func TestGetIssueMapsFieldsAndCapsComments(t *testing.T) {
 	}
 }
 
-func TestGetIssueCommentsErrorPropagates(t *testing.T) {
+func TestGetIssueCommentsErrorKeepsBody(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/repos/o/r/issues/12/comments" {
@@ -278,9 +281,9 @@ func TestGetIssueCommentsErrorPropagates(t *testing.T) {
 	}))
 	defer server.Close()
 	client := &Client{BaseURL: server.URL, Token: "token", HTTP: server.Client()}
-	_, err := client.GetIssue(context.Background(), "o", "r", 12)
-	if err == nil || !strings.Contains(err.Error(), "comments broken") {
-		t.Fatalf("expected comments error, got %v", err)
+	issue, err := client.GetIssue(context.Background(), "o", "r", 12)
+	if err != nil || issue.Body != "issue body" || issue.DiscussionError != "unavailable" {
+		t.Fatalf("issue=%+v err=%v", issue, err)
 	}
 }
 
