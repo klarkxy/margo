@@ -488,7 +488,9 @@ func (m *Model) repoNameRepair(c *ui.Context, pal palette, idx int) func() {
 	ui.Column(c).Key("rename:" + key).FillWidth().Gap(6).Children(func() {
 		ui.Text(c, m.Text("repoRenameHint")).FontSize(12).TextColor(pal.TextMuted)
 		ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-			if uiField(c, "", &choice.Rename, "owner/repo").Changed() {
+			input := uiField(c, "", &choice.Rename, "owner/repo")
+			m.focusConfigEditor(fmt.Sprintf("repos[%d].name", idx), input)
+			if input.Changed() {
 				m.cfgEditRev++
 			}
 			name := strings.TrimSpace(choice.Rename)
@@ -505,9 +507,9 @@ func (m *Model) repoNameRepair(c *ui.Context, pal palette, idx int) func() {
 			if uiButtonSmall(c, m.Text("repoRename"), btnPrimary).Clicked() {
 				stage = func() {
 					f.Repos[idx].Name = name
+					m.moveRepoGroups(key, store.RepoKey(name))
 					m.SetExpanded("inventory:"+store.RepoKey(name), true)
 					delete(m.repoChoices, key)
-					delete(m.repoMoreOpen, key)
 					delete(f.RepoTokenInputs, key)
 					delete(f.RepoMaxLinesInputs, key)
 					m.clearRepoQuery()

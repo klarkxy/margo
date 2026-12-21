@@ -408,6 +408,7 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 			t.Fatalf("conflict merge mismatch: %+v", m.cfgForm.Repos)
 		}
 		row := repoRow{Name: "org/app", Owner: "org", Index: 0, Mode: m.cfgForm.Repos[0].EffectiveWatchMode()}
+		m.SetExpanded("repo-advanced:org/app:model", true)
 		rv := ui.NewTester(func(c *ui.Context) {
 			if next := m.repoEditor(c, pal(c), row); next != nil {
 				next()

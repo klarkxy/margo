@@ -355,7 +355,6 @@ type Model struct {
 	cfgRevision       string
 	cfgRecovery       bool
 	cfgForm           configForm
-	repoMoreOpen      map[string]bool
 	cfgActiveFields   map[string]*cfgFieldEdit
 	cfgDiscardPressed bool
 	confirmReload     bool

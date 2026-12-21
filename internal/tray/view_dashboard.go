@@ -561,6 +561,10 @@ func (m *Model) resumeRepoList(c *ui.Context, pal palette, d discoveryRead, lega
 	if !missingWatchRoute(d.err) && (d.err != nil || !found && (d.inventory.State != "complete" || d.updating)) {
 		return
 	}
+	if found && !visible && strings.HasPrefix(m.focusConfigKey, "repos") {
+		m.openRepoList(back.name)
+		return
+	}
 	m.SetExpanded("inventory:"+store.RepoKey(back.name), visible)
 	if found && !visible {
 		ui.Row(c).FillWidth().Wrap().Padding(6, 12, 6, 12).Gap(6).Children(func() {
@@ -932,36 +936,6 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 				ui.Text(c, m.Text(key)).FontSize(12).TextColor(pal.TextMuted)
 			}
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-				ui.Text(c, m.Text("repoModelLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				currentModel := ""
-				if repo != nil {
-					currentModel = strings.TrimSpace(repo.Model)
-				}
-				if uiButtonChoice(c, m.Text("followDefault"), currentModel == "").Clicked() && repo != nil && currentModel != "" {
-					repo.Model = ""
-					m.stageConfigEdit()
-				}
-				label := currentModel
-				pickerKey := "repo:" + row.Name
-				if uiButtonStyled(c, m.Text("modelChange"), btnSecondary, 9, 3.5, 12.5).Clicked() {
-					m.modelPickerOpen[pickerKey] = !m.modelPickerOpen[pickerKey]
-				}
-				if label != "" {
-					ui.Text(c, label).FontSize(12).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
-				}
-				if m.modelPickerOpen[pickerKey] {
-					m.modelPicker(c, pickerKey, currentModel, true, func(next string) {
-						target := m.ensureRepoConfig(row)
-						if row.Index < 0 {
-							target.SetWatchMode(store.RepoWatchInherit)
-						}
-						target.Model = next
-						m.stageConfigEdit()
-					})
-				}
-			})
-
 			ensure := func() *store.RepoConfig {
 				existed := len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, row.Name)) == 1
 				target := m.ensureRepoConfig(row)
@@ -970,117 +944,6 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 				return target
 			}
-
-			curIntensity := ""
-			if repo != nil {
-				curIntensity = strings.TrimSpace(repo.Intensity)
-			}
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-				ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				for _, opt := range [][2]string{
-					{"", m.Text("followDefault")},
-					{store.IntensityLight, m.Text("intensityLight")},
-					{store.IntensityMedium, m.Text("intensityMedium")},
-					{store.IntensityHeavy, m.Text("intensityHeavy")},
-				} {
-					selected := curIntensity == opt[0]
-					if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
-						target := ensure()
-						target.Intensity = opt[0]
-						m.stageConfigEdit()
-					}
-				}
-			})
-
-			curEffort := ""
-			if repo != nil {
-				curEffort = strings.TrimSpace(repo.Effort)
-			}
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-				ui.Text(c, m.Text("cfgEffort")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				for _, opt := range [][2]string{
-					{"", m.Text("followDefault")},
-					{"low", m.Text("effortLow")},
-					{"medium", m.Text("effortMed")},
-					{"high", m.Text("effortHigh")},
-				} {
-					selected := curEffort == opt[0]
-					if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
-						target := ensure()
-						target.Effort = opt[0]
-						m.stageConfigEdit()
-					}
-				}
-			})
-
-			tokenFieldKey := "repos." + repoKey + ".tokens_per_day"
-			tokenRaw := ""
-			hasTokenInput := false
-			if raw, ok := m.cfgForm.RepoTokenInputs[repoKey]; ok {
-				tokenRaw = raw
-				hasTokenInput = true
-			} else if repo != nil && repo.TokensPerDay > 0 {
-				tokenRaw = formatEditableTokenBudget(repo.TokensPerDay)
-			}
-			tokenParsed, tokenParseErr := parseOptTokenBudget(tokenRaw, tokenFieldKey)
-			ui.Column(c).FillWidth().Gap(4).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-					ui.Text(c, m.Text("quotaTokensDay")).FontSize(12).Bold().TextColor(pal.TextMuted)
-					for _, opt := range [][2]string{
-						{"0", m.Text("tokenUnlimited")},
-						{"500K", "500K"},
-						{"2M", "2M"},
-						{"5M", "5M"},
-					} {
-						optVal, _ := store.ParseTokenCount(opt[0])
-						selected := tokenParseErr == nil && tokenParsed == optVal
-						if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
-							target := ensure()
-							target.TokensPerDay = optVal
-							delete(m.cfgForm.RepoTokenInputs, repoKey)
-							m.stageConfigEdit()
-						}
-					}
-					tokenEdit := tokenRaw
-					tokenInput := uiField(c, "", &tokenEdit, "500K / 2M / 0").Label(row.Name + " · " + m.Text("quotaTokensDay"))
-					m.focusConfigEditor(tokenFieldKey, tokenInput)
-					if tokenInput.Changed() {
-						target := ensure()
-						if m.cfgForm.RepoTokenInputs == nil {
-							m.cfgForm.RepoTokenInputs = map[string]string{}
-						}
-						m.cfgForm.RepoTokenInputs[repoKey] = tokenEdit
-						if n, err := store.ParseTokenCount(tokenEdit); err == nil {
-							target.TokensPerDay = n
-						}
-						m.stageConfigEdit()
-					}
-				})
-				if hasTokenInput && tokenParseErr != nil {
-					ui.Text(c, tokenParseErr.Error()).FontSize(12).TextColor(pal.Danger).MaxLines(3)
-				} else {
-					m.configFieldError(c, tokenFieldKey)
-				}
-				usedTokens := m.repoDayTokensUsed(row.Name)
-				limitTokens := int64(0)
-				if repo != nil {
-					limitTokens = repo.TokensPerDay
-				}
-				if usedTokens > 0 || limitTokens > 0 {
-					if limitTokens > 0 {
-						usageColor := pal.TextMuted
-						if usedTokens >= limitTokens {
-							usageColor = pal.Warning
-						}
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
-							ui.Text(c, fmt.Sprintf(m.Text("repoTokenUsageWithLimit"), store.FormatTokenCount(usedTokens), store.FormatTokenCount(limitTokens))).FontSize(12).TextColor(usageColor)
-							uiMeter(c, float32(usedTokens)/float32(limitTokens), 140, 4)
-						})
-					} else {
-						ui.Text(c, fmt.Sprintf(m.Text("repoTokenUsage"), store.FormatTokenCount(usedTokens))).FontSize(12).TextColor(pal.TextMuted)
-					}
-				}
-			})
 
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
 				ui.Text(c, m.Text("repoAutoPostLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
@@ -1118,203 +981,349 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 			})
 
-			curInline := ""
-			if repo != nil {
-				curInline = repo.InlineMinSeverity
+			v := m.repoAdvancedValues(row.Name)
+			value := func(text string) {
+				ui.Text(c, text).FillWidth().FontSize(12).TextColor(pal.TextMuted)
 			}
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-				ui.Text(c, m.Text("inlineMinSeverityLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				for _, opt := range []struct {
-					value, label string
-				}{
-					{"", m.Text("followDefault")},
-					{store.InlineMinSeverityCritical, m.Text("severityCritical")},
-					{store.InlineMinSeverityHigh, m.Text("severityHigh")},
-					{store.InlineMinSeverityMedium, m.Text("severityMedium")},
-					{store.InlineMinSeverityLow, m.Text("severityLow")},
-					{store.InlineMinSeverityInfo, m.Text("severityInfo")},
-				} {
-					selected := curInline == opt.value
-					if uiButtonChoice(c, opt.label, selected).Clicked() && !selected {
-						target := ensure()
-						target.InlineMinSeverity = opt.value
-						m.stageConfigEdit()
-					}
-				}
-			})
-
-			timeoutFieldKey := "repos." + repoKey + ".timeout"
-			idleFieldKey := "repos." + repoKey + ".idle_timeout"
-			maxLinesFieldKey := "repos." + repoKey + ".max_lines"
-			hasMore := repo != nil && (repo.Plan != "" || repo.Timeout != "" || repo.IdleTimeout != "" || repo.Language != "" || repo.MaxLines > 0)
-			hasMoreErr := m.hasConfigFieldError(timeoutFieldKey) || m.hasConfigFieldError(idleFieldKey) ||
-				m.hasConfigFieldError(maxLinesFieldKey) ||
-				m.focusConfigKey == timeoutFieldKey || m.focusConfigKey == idleFieldKey || m.focusConfigKey == maxLinesFieldKey
-			moreOpen, toggled := m.repoMoreOpen[repoKey]
-			if !toggled {
-				moreOpen = hasMore
-			}
-			if hasMoreErr {
-				moreOpen = true
-			}
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				if uiDisclosure(c, m.Text("repoMoreSettings"), moreOpen).Clicked() {
-					if m.repoMoreOpen == nil {
-						m.repoMoreOpen = map[string]bool{}
-					}
-					m.repoMoreOpen[repoKey] = !moreOpen
-				}
-				ui.Spacer(c)
-			})
-			if moreOpen {
-				ui.Column(c).FillWidth().Gap(8).Padding(4, 0, 0, 10).Children(func() {
-					curPlan := ""
-					if repo != nil {
-						curPlan = strings.TrimSpace(repo.Plan)
-					}
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-						ui.Text(c, m.Text("cfgPlan")).FontSize(12).Bold().TextColor(pal.TextMuted)
-						for _, opt := range [][2]string{
-							{"", m.Text("followDefault")},
-							{"survey", m.Text("planSurvey")},
-							{"groups", m.Text("planGroups")},
-						} {
-							selected := curPlan == opt[0]
-							if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
-								target := ensure()
-								target.Plan = opt[0]
-								m.stageConfigEdit()
-							}
-						}
-					})
-
-					curLang := ""
-					if repo != nil {
-						curLang = strings.TrimSpace(repo.Language)
-					}
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-						ui.Text(c, m.Text("cfgLanguage")).FontSize(12).Bold().TextColor(pal.TextMuted)
-						for _, opt := range [][2]string{
-							{"", m.Text("followDefault")},
-							{"zh", "zh"},
-							{"ja", "ja"},
-							{"en", "en"},
-						} {
-							selected := curLang == opt[0]
-							if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
-								target := ensure()
-								target.Language = opt[0]
-								m.stageConfigEdit()
-							}
-						}
-					})
-
-					curTimeout := ""
-					if repo != nil {
-						curTimeout = repo.Timeout
-					}
-					ui.Column(c).FillWidth().Gap(4).Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-							ui.Text(c, m.Text("cfgTimeout")).FontSize(12).Bold().TextColor(pal.TextMuted)
-							for _, opt := range [][2]string{
-								{"", m.Text("followDefault")},
-								{"0s", "0s"},
-								{"10m", "10m"},
-								{"20m", "20m"},
-								{"45m", "45m"},
-							} {
-								selected := strings.TrimSpace(curTimeout) == "" && opt[0] == "" ||
-									strings.TrimSpace(curTimeout) != "" && opt[0] != "" && choiceValuesEqual(curTimeout, opt[0])
-								if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
-									target := ensure()
-									target.Timeout = opt[0]
-									m.stageConfigEdit()
-								}
-							}
-							timeoutEdit := curTimeout
-							timeoutInput := uiField(c, "", &timeoutEdit, m.Text("followDefault")).Label(row.Name + " · " + m.Text("cfgTimeout"))
-							m.focusConfigEditor(timeoutFieldKey, timeoutInput)
-							if timeoutInput.Changed() {
-								target := ensure()
-								target.Timeout = timeoutEdit
-								m.stageConfigEdit()
-							}
-							ui.Text(c, durationUnits).FontSize(12).TextColor(pal.TextMuted)
-						})
-						m.configFieldError(c, timeoutFieldKey)
-					})
-
-					maxLinesRaw := ""
-					if raw, ok := m.cfgForm.RepoMaxLinesInputs[repoKey]; ok {
-						maxLinesRaw = raw
-					} else if repo != nil && repo.MaxLines > 0 {
-						maxLinesRaw = intToStr(repo.MaxLines)
-					}
-					_, maxLinesParseErr := parseOptInt(maxLinesRaw, maxLinesFieldKey)
-					ui.Column(c).FillWidth().Gap(4).Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-							ui.Text(c, m.Text("qMaxLines")).FontSize(12).Bold().TextColor(pal.TextMuted)
-							maxLinesEdit := maxLinesRaw
-							maxLinesInput := uiField(c, "", &maxLinesEdit, m.Text("followDefault")).Label(row.Name + " · " + m.Text("qMaxLines"))
-							m.focusConfigEditor(maxLinesFieldKey, maxLinesInput)
-							if maxLinesInput.Changed() {
-								target := ensure()
-								if m.cfgForm.RepoMaxLinesInputs == nil {
-									m.cfgForm.RepoMaxLinesInputs = map[string]string{}
-								}
-								m.cfgForm.RepoMaxLinesInputs[repoKey] = maxLinesEdit
-								// Parse the text this frame produced. The value above
-								// belongs to the previous frame, so it would lag one
-								// frame and keep an old value after clearing an
-								// invalid entry.
-								if n, err := parseOptInt(maxLinesEdit, maxLinesFieldKey); err == nil {
-									target.MaxLines = n
-								}
-								m.stageConfigEdit()
-							}
-						})
-						if maxLinesParseErr != nil {
-							ui.Text(c, maxLinesParseErr.Error()).FontSize(12).TextColor(pal.Danger).MaxLines(3)
-						} else {
-							m.configFieldError(c, maxLinesFieldKey)
-						}
-					})
-					curIdle := ""
-					if repo != nil {
-						curIdle = repo.IdleTimeout
-					}
-					ui.Column(c).FillWidth().Gap(4).Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-							ui.Text(c, m.Text("qIdleTimeout")).FontSize(12).Bold().TextColor(pal.TextMuted)
-							for _, opt := range [][2]string{
-								{"", m.Text("followDefault")},
-								{"1m", "1m"},
-								{"2m", "2m"},
-								{"5m", "5m"},
-							} {
-								selected := strings.TrimSpace(curIdle) == "" && opt[0] == "" ||
-									strings.TrimSpace(curIdle) != "" && opt[0] != "" && choiceValuesEqual(curIdle, opt[0])
-								if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
-									target := ensure()
-									target.IdleTimeout = opt[0]
-									m.stageConfigEdit()
-								}
-							}
-							idleEdit := curIdle
-							idleInput := uiField(c, "", &idleEdit, m.Text("followDefault")).Label(row.Name + " · " + m.Text("qIdleTimeout"))
-							m.focusConfigEditor(idleFieldKey, idleInput)
-							if idleInput.Changed() {
-								target := ensure()
-								target.IdleTimeout = idleEdit
-								m.stageConfigEdit()
-							}
-							ui.Text(c, durationUnits).FontSize(12).TextColor(pal.TextMuted)
-						})
-						m.configFieldError(c, idleFieldKey)
-					})
-
+			heading := func(label, text string) {
+				ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
+					ui.Text(c, m.Text(label)).FontSize(12).Bold().TextColor(pal.TextMuted)
+					ui.Text(c, text).MinWidth(0).FontSize(12).TextColor(pal.TextMuted)
 				})
 			}
+			group := func(id, title, summary string, render func()) {
+				key := "repo-advanced:" + repoKey + ":" + id
+				open := m.IsExpanded(key)
+				ui.Column(c).Key(key).FillWidth().Gap(5).Children(func() {
+					if uiDisclosure(c, m.Text(title), open).Clicked() {
+						open = !open
+						m.SetExpanded(key, open)
+					}
+					if open {
+						ui.Column(c).FillWidth().Gap(6).Children(render)
+					} else {
+						value(summary)
+					}
+				})
+			}
+			group("model", "repoAdvancedModel", v.ModelSummary, func() {
+				heading("repoModelLabel", v.Model)
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+					currentModel := ""
+					if repo != nil {
+						currentModel = strings.TrimSpace(repo.Model)
+					}
+					if uiButtonChoice(c, m.Text("followDefault"), currentModel == "").Clicked() && repo != nil && currentModel != "" {
+						repo.Model = ""
+						m.stageConfigEdit()
+					}
+					pickerKey := "repo:" + row.Name
+					if uiButtonStyled(c, m.Text("modelChange"), btnSecondary, 9, 3.5, 12.5).Clicked() {
+						m.modelPickerOpen[pickerKey] = !m.modelPickerOpen[pickerKey]
+					}
+					if m.modelPickerOpen[pickerKey] {
+						m.modelPicker(c, pickerKey, currentModel, true, func(next string) {
+							ensure().Model = next
+							m.stageConfigEdit()
+						})
+					}
+				})
+				if v.FullModel != "" {
+					if !strings.Contains(v.Model, v.FullModel) {
+						value(v.FullModel)
+					}
+					if uiButtonSmall(c, m.Text("repoAdvancedCopy"), btnSecondary).Tooltip(v.FullModel).Clicked() {
+						c.WriteClipboard(v.FullModel)
+					}
+				}
+				heading("cfgIntensity", v.Intensity)
+				curIntensity := ""
+				if repo != nil {
+					curIntensity = strings.TrimSpace(repo.Intensity)
+				}
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+					for _, opt := range [][2]string{
+						{"", m.Text("followDefault")},
+						{store.IntensityLight, m.Text("intensityLight")},
+						{store.IntensityMedium, m.Text("intensityMedium")},
+						{store.IntensityHeavy, m.Text("intensityHeavy")},
+					} {
+						selected := curIntensity == opt[0]
+						if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
+							target := ensure()
+							target.Intensity = opt[0]
+							m.stageConfigEdit()
+						}
+					}
+				})
+				heading("cfgEffort", v.Effort)
+				curEffort := ""
+				if repo != nil {
+					curEffort = strings.TrimSpace(repo.Effort)
+				}
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+					for _, opt := range [][2]string{
+						{"", m.Text("followDefault")},
+						{"low", m.Text("effortLow")},
+						{"medium", m.Text("effortMed")},
+						{"high", m.Text("effortHigh")},
+					} {
+						selected := curEffort == opt[0]
+						if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
+							target := ensure()
+							target.Effort = opt[0]
+							m.stageConfigEdit()
+						}
+					}
+				})
+				heading("cfgPlan", v.Plan)
+				curPlan := ""
+				if repo != nil {
+					curPlan = strings.TrimSpace(repo.Plan)
+				}
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+					for _, opt := range [][2]string{
+						{"", m.Text("followDefault")},
+						{"survey", m.Text("planSurvey")},
+						{"groups", m.Text("planGroups")},
+					} {
+						selected := curPlan == opt[0]
+						if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
+							target := ensure()
+							target.Plan = opt[0]
+							m.stageConfigEdit()
+						}
+					}
+				})
+				heading("cfgLanguage", v.Language)
+				curLang := ""
+				if repo != nil {
+					curLang = strings.TrimSpace(repo.Language)
+				}
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+					for _, opt := range [][2]string{
+						{"", m.Text("followDefault")},
+						{"zh", "zh"},
+						{"ja", "ja"},
+						{"en", "en"},
+					} {
+						selected := curLang == opt[0]
+						if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
+							target := ensure()
+							target.Language = opt[0]
+							m.stageConfigEdit()
+						}
+					}
+				})
+				ui.Text(c, m.Text("repoAdvancedContext")).FillWidth().FontSize(12).TextColor(pal.TextMuted)
+				if uiButtonSmall(c, m.Text("repoAdvancedPreview"), btnSecondary).Disabled(invalidName).Clicked() {
+					m.openRepoSettings(row.Name, reposRoutes)
+					m.focusConfigKey = "repo-preview-author"
+				}
+			})
+			group("resources", "repoAdvancedResources", v.ResourceSummary, func() {
+				timeoutFieldKey := "repos." + repoKey + ".timeout"
+				idleFieldKey := "repos." + repoKey + ".idle_timeout"
+				maxLinesFieldKey := "repos." + repoKey + ".max_lines"
+				heading("quotaTokensDay", v.Budget)
+				tokenFieldKey := "repos." + repoKey + ".tokens_per_day"
+				tokenRaw := ""
+				hasTokenInput := false
+				if raw, ok := m.cfgForm.RepoTokenInputs[repoKey]; ok {
+					tokenRaw = raw
+					hasTokenInput = true
+				} else if repo != nil && repo.TokensPerDay > 0 {
+					tokenRaw = formatEditableTokenBudget(repo.TokensPerDay)
+				}
+				tokenParsed, tokenParseErr := parseOptTokenBudget(tokenRaw, tokenFieldKey)
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+						for _, opt := range [][2]string{
+							{"0", m.Text("repoAdvNoBudget")},
+							{"500K", "500K"},
+							{"2M", "2M"},
+							{"5M", "5M"},
+						} {
+							optVal, _ := store.ParseTokenCount(opt[0])
+							selected := tokenParseErr == nil && tokenParsed == optVal
+							if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
+								target := ensure()
+								target.TokensPerDay = optVal
+								delete(m.cfgForm.RepoTokenInputs, repoKey)
+								m.stageConfigEdit()
+							}
+						}
+						tokenEdit := tokenRaw
+						tokenInput := uiField(c, "", &tokenEdit, "500K / 2M / 0").Label(row.Name + " · " + m.Text("quotaTokensDay"))
+						m.focusConfigEditor(tokenFieldKey, tokenInput)
+						if tokenInput.Changed() {
+							target := ensure()
+							if m.cfgForm.RepoTokenInputs == nil {
+								m.cfgForm.RepoTokenInputs = map[string]string{}
+							}
+							m.cfgForm.RepoTokenInputs[repoKey] = tokenEdit
+							if n, err := store.ParseTokenCount(tokenEdit); err == nil {
+								target.TokensPerDay = n
+							}
+							m.stageConfigEdit()
+						}
+					})
+					if hasTokenInput && tokenParseErr != nil {
+						ui.Text(c, tokenParseErr.Error()).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+					} else {
+						m.configFieldError(c, tokenFieldKey)
+					}
+					usedTokens := m.repoDayTokensUsed(row.Name)
+					limitTokens := int64(0)
+					if tokenParseErr == nil {
+						limitTokens = tokenParsed
+					}
+					if usedTokens > 0 || limitTokens > 0 {
+						if limitTokens > 0 {
+							usageColor := pal.TextMuted
+							if usedTokens >= limitTokens {
+								usageColor = pal.Warning
+							}
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
+								ui.Text(c, fmt.Sprintf(m.Text("repoTokenUsageWithLimit"), store.FormatTokenCount(usedTokens), store.FormatTokenCount(limitTokens))).FontSize(12).TextColor(usageColor)
+								uiMeter(c, float32(usedTokens)/float32(limitTokens), 140, 4)
+							})
+						} else {
+							ui.Text(c, fmt.Sprintf(m.Text("repoTokenUsage"), store.FormatTokenCount(usedTokens))).FontSize(12).TextColor(pal.TextMuted)
+						}
+					}
+				})
+				value(m.Text("repoAdvancedBudgetHint"))
+				heading("qMaxLines", v.MaxLines)
+				maxLinesRaw := ""
+				if raw, ok := m.cfgForm.RepoMaxLinesInputs[repoKey]; ok {
+					maxLinesRaw = raw
+				} else if repo != nil && repo.MaxLines > 0 {
+					maxLinesRaw = intToStr(repo.MaxLines)
+				}
+				_, maxLinesParseErr := parseOptInt(maxLinesRaw, maxLinesFieldKey)
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+						maxLinesEdit := maxLinesRaw
+						maxLinesInput := uiField(c, "", &maxLinesEdit, m.Text("followDefault")).Label(row.Name + " · " + m.Text("qMaxLines"))
+						m.focusConfigEditor(maxLinesFieldKey, maxLinesInput)
+						if maxLinesInput.Changed() {
+							target := ensure()
+							if m.cfgForm.RepoMaxLinesInputs == nil {
+								m.cfgForm.RepoMaxLinesInputs = map[string]string{}
+							}
+							m.cfgForm.RepoMaxLinesInputs[repoKey] = maxLinesEdit
+							// Parse the text this frame produced. The value above
+							// belongs to the previous frame, so it would lag one
+							// frame and keep an old value after clearing an
+							// invalid entry.
+							if n, err := parseOptInt(maxLinesEdit, maxLinesFieldKey); err == nil {
+								target.MaxLines = n
+							}
+							m.stageConfigEdit()
+						}
+					})
+					if maxLinesParseErr != nil {
+						ui.Text(c, maxLinesParseErr.Error()).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+					} else {
+						m.configFieldError(c, maxLinesFieldKey)
+					}
+				})
+				value(m.Text("repoAdvancedLinesHint"))
+				heading("cfgTimeout", v.Timeout)
+				curTimeout := ""
+				if repo != nil {
+					curTimeout = repo.Timeout
+				}
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+						for _, opt := range [][2]string{
+							{"", m.Text("followDefault")},
+							{"0s", "0s"},
+							{"10m", "10m"},
+							{"20m", "20m"},
+							{"45m", "45m"},
+						} {
+							selected := strings.TrimSpace(curTimeout) == "" && opt[0] == "" ||
+								strings.TrimSpace(curTimeout) != "" && opt[0] != "" && choiceValuesEqual(curTimeout, opt[0])
+							if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
+								target := ensure()
+								target.Timeout = opt[0]
+								m.stageConfigEdit()
+							}
+						}
+						timeoutEdit := curTimeout
+						timeoutInput := uiField(c, "", &timeoutEdit, m.Text("followDefault")).Label(row.Name + " · " + m.Text("cfgTimeout"))
+						m.focusConfigEditor(timeoutFieldKey, timeoutInput)
+						if timeoutInput.Changed() {
+							target := ensure()
+							target.Timeout = timeoutEdit
+							m.stageConfigEdit()
+						}
+						ui.Text(c, durationUnits).FontSize(12).TextColor(pal.TextMuted)
+					})
+					m.repoDurationError(c, timeoutFieldKey, curTimeout)
+				})
+				heading("qIdleTimeout", v.IdleTimeout)
+				curIdle := ""
+				if repo != nil {
+					curIdle = repo.IdleTimeout
+				}
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+						for _, opt := range [][2]string{
+							{"", m.Text("followDefault")},
+							{"1m", "1m"},
+							{"2m", "2m"},
+							{"5m", "5m"},
+						} {
+							selected := strings.TrimSpace(curIdle) == "" && opt[0] == "" ||
+								strings.TrimSpace(curIdle) != "" && opt[0] != "" && choiceValuesEqual(curIdle, opt[0])
+							if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
+								target := ensure()
+								target.IdleTimeout = opt[0]
+								m.stageConfigEdit()
+							}
+						}
+						idleEdit := curIdle
+						idleInput := uiField(c, "", &idleEdit, m.Text("followDefault")).Label(row.Name + " · " + m.Text("qIdleTimeout"))
+						m.focusConfigEditor(idleFieldKey, idleInput)
+						if idleInput.Changed() {
+							target := ensure()
+							target.IdleTimeout = idleEdit
+							m.stageConfigEdit()
+						}
+						ui.Text(c, durationUnits).FontSize(12).TextColor(pal.TextMuted)
+					})
+					m.repoDurationError(c, idleFieldKey, curIdle)
+				})
+			})
+			group("inline", "repoAdvancedInline", v.InlineSummary, func() {
+				heading("inlineMinSeverityLabel", v.Inline)
+				curInline := ""
+				if repo != nil {
+					curInline = repo.InlineMinSeverity
+				}
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+					for _, opt := range []struct {
+						value, label string
+					}{
+						{"", m.Text("followDefault")},
+						{store.InlineMinSeverityCritical, m.Text("severityCritical")},
+						{store.InlineMinSeverityHigh, m.Text("severityHigh")},
+						{store.InlineMinSeverityMedium, m.Text("severityMedium")},
+						{store.InlineMinSeverityLow, m.Text("severityLow")},
+						{store.InlineMinSeverityInfo, m.Text("severityInfo")},
+					} {
+						selected := curInline == opt.value
+						if uiButtonChoice(c, opt.label, selected).Clicked() && !selected {
+							target := ensure()
+							target.InlineMinSeverity = opt.value
+							m.stageConfigEdit()
+						}
+					}
+				})
+			})
 		})
 	if rename != nil {
 		return rename
