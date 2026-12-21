@@ -21,13 +21,13 @@ import (
 
 const outsideProject = "outside/project"
 
-func repoJourney(t *testing.T, lang string, joined bool) (*Model, *fakeClient) {
+func repoJourney(t *testing.T, lang string, joined, globalPost bool) (*Model, *fakeClient) {
 	t.Helper()
 	cfg := store.DefaultConfig()
 	cfg.GitHub.User = "reviewer"
 	cfg.Watch.Owners = []string{"team"}
 	cfg.Watch.Who = "all"
-	cfg.Watch.AutoPost = true
+	cfg.Watch.AutoPost = globalPost
 	cfg.Model = "p/default"
 	cfg.Providers = []store.ProviderConfig{{Name: "p", BaseURL: "https://p.example/v1"}}
 	cfg.People = []store.PersonConfig{{Login: "sam", Effort: "low"}}
@@ -145,7 +145,7 @@ func (f *journeyStore) SaveConfig(_ context.Context, cfg store.Config, expected 
 
 func TestRepoSettingsEndToEnd(t *testing.T) {
 	t.Run("add and reload", func(t *testing.T) {
-		m, f := repoJourney(t, "en", false)
+		m, f := repoJourney(t, "en", false, true)
 		before := f.cfgSnapshot()
 		v := ui.NewTester(m.View, 1164, 1500)
 		v.Frame()
@@ -166,10 +166,13 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 		if m.cfgForm.NewRepoName != outsideProject {
 			t.Fatal("typing missed the repository field")
 		}
-		if err := v.Click(m.Text("discoverySetAlways")); err != nil {
-			t.Fatal(err)
+		if repoWatchModeAt(m.cfgForm.NewRepoMode) != store.RepoWatchInherit {
+			t.Fatal("expected Follow discovery before choosing Always watch")
 		}
-		v.Frame()
+		journeyClick(t, v, m.Text("repoWatchInclude"))
+		if repoWatchModeAt(m.cfgForm.NewRepoMode) != store.RepoWatchInclude {
+			t.Fatal("Always watch did not select explicit inclusion")
+		}
 		clickLowestButton(t, v, m.Text("cfgAddRepo"))
 		v.Frame()
 		if m.repoQuery != outsideProject || f.saveCalls != 0 {
@@ -237,7 +240,7 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 		}
 	})
 	t.Run("local draft and emergency stop", func(t *testing.T) {
-		m, f := repoJourney(t, "en", true)
+		m, f := repoJourney(t, "en", true, false)
 		m.openRepoList(outsideProject)
 		v := ui.NewTester(m.View, 1164, 1600)
 		v.Frame()
@@ -247,38 +250,46 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 		v.Frame()
 		journeyClick(t, v, m.Text("repoResetSettings"))
 		journeyClick(t, v, m.Text("repoResetConfirm"))
-		for _, global := range []bool{false, true} {
-			m.cfgForm.WatchAutoPost = global
-			m.stageConfigEdit()
-			cfg, err := m.cfgForm.toConfig(m.cfgBase)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r := findRepoConfig(cfg.Repos, outsideProject)
-			if r.TokensPerDay != 0 || r.WatchMode != "include" || r.AutoPost == nil || cfg.EffectiveAutoPost(outsideProject) || !cfg.EffectiveAutoPost("team/core") || cfg.EffectiveAutoPost("team/fork") || cfg.EffectiveAutoPost("team/blocked") != global {
-				t.Fatal("reset or global toggle changed overrides")
-			}
-		}
 		if f.saveCalls != 0 {
 			t.Fatal("saved before apply")
 		}
 		clickConfigApply(t, m, v)
 		waitPhaseB(t, func() bool { v.Frame(); return !m.cfgDirty })
-		if f.saveCalls != 1 || f.cfgSnapshot().EffectiveAutoPost(outsideProject) {
-			t.Fatal("local draft was not persisted")
+		checkPost := func(global bool, saves int) {
+			t.Helper()
+			cfg := f.cfgSnapshot()
+			if f.saveCalls != saves || cfg.Watch.AutoPost != global || !reflect.DeepEqual(m.cfgBase, cfg) {
+				t.Fatalf("expected global auto-post %t after %d saves", global, saves)
+			}
+			r := findRepoConfig(cfg.Repos, outsideProject)
+			if r == nil || r.TokensPerDay != 0 || r.EffectiveWatchMode() != store.RepoWatchInclude || r.AutoPost == nil || *r.AutoPost {
+				t.Fatal("local draft or watch selection was lost")
+			}
+			if !cfg.EffectiveAutoPost("team/core") || cfg.EffectiveAutoPost("team/fork") || cfg.EffectiveAutoPost("team/blocked") != global ||
+				findRepoConfig(cfg.Repos, "team/blocked").AutoPost != nil {
+				t.Fatal("changed another repository's publishing policy")
+			}
 		}
+		checkPost(false, 1)
 		journeyClick(t, v, m.Text("navConfig"))
 		journeyClick(t, v, m.Text("subPublish"))
+		journeyClick(t, v, m.Text("cfgAutoPost"))
+		waitPhaseB(t, func() bool { return m.autoPostState().done })
+		v.Frame()
+		checkPost(false, 1)
+		journeyClick(t, v, m.Text("cfgAutoPostEnable"))
+		waitPhaseB(t, func() bool { v.Frame(); return m.confirmAutoPost == nil && m.cfgBase.Watch.AutoPost })
+		checkPost(true, 2)
 		journeyClick(t, v, m.Text("cfgStopAutoPost"))
 		waitPhaseB(t, func() bool { v.Frame(); return !m.configSaveInFlight() && !m.cfgBase.AnyAutoPostEnabled() })
 		saved := f.cfgSnapshot()
 		r := findRepoConfig(saved.Repos, outsideProject)
-		if saved.AnyAutoPostEnabled() || r.AutoPost == nil || *r.AutoPost || r.WatchMode != "include" {
+		if f.saveCalls != 3 || saved.AnyAutoPostEnabled() || r.AutoPost == nil || *r.AutoPost || r.WatchMode != "include" {
 			t.Fatal("emergency stop lost opt-out or left publishing enabled")
 		}
 	})
 	t.Run("screening and exceptions", func(t *testing.T) {
-		m, f := repoJourney(t, "en", true)
+		m, f := repoJourney(t, "en", true, true)
 		m.openRepoList(outsideProject)
 		v := ui.NewTester(m.View, 1164, 1300)
 		v.Frame()
@@ -328,7 +339,7 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 	})
 	for _, change := range []string{"identity", "revision"} {
 		t.Run(change, func(t *testing.T) {
-			_, f := repoJourney(t, "en", true)
+			_, f := repoJourney(t, "en", true, true)
 			const token = "revision-31"
 			f.inventory.ConfigRevision = token
 			service := &journeyStore{fakeClient: f, revision: token}
@@ -408,7 +419,7 @@ func repoJourneyViews(t *testing.T) {
 }
 
 func checkRepoWindow(t *testing.T, dir, name, lang string, mode, w, h int) {
-	m, f := repoJourney(t, lang, true)
+	m, f := repoJourney(t, lang, true, true)
 	m.SetThemeMode(mode)
 	v := ui.NewTester(m.View, w, h)
 	show := func(state string, want ...string) {
@@ -484,9 +495,9 @@ func checkRepoWindow(t *testing.T, dir, name, lang string, mode, w, h int) {
 	m.cfgForm.WatchOwners = "team, missing"
 	m.stageConfigEdit()
 	f.preview.UnknownOwners = []string{"missing"}
-	f.preview.Added = nil
 	journeyPreview(t, m, v, f)
-	show("confirm", fmt.Sprintf(m.Text("impactCounts"), m.Text("impactUnknown"), "0"))
+	show("confirm", fmt.Sprintf(m.Text("impactCounts"), "0", "0"),
+		m.Text("discoveryUnknownOwners")+" · missing · "+m.Text("impactDiscover"))
 	click("cancel")
 	if m.confirmAutoPost != nil || f.saveCalls != 0 {
 		t.Fatal("cancel failed")
