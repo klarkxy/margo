@@ -95,3 +95,34 @@ func TestOutputLimitsAreLocalToEachCall(t *testing.T) {
 		t.Fatal("persisted a rejected result")
 	}
 }
+
+func TestOutputResumeScopesAndExpiredPayload(t *testing.T) {
+	dir := t.TempDir()
+	key := strings.Repeat("a", 64)
+	s := ResumeOutputs(dir, key, "head", nil)
+	id := s.save(t.Context(), &llm.ToolUse{Name: "read_file", Args: json.RawMessage(`{"path":"x.go"}`)}, "x.go (lines 1-1 of 1)\n    1  guard\n")
+	if id == "" {
+		t.Fatal("save failed")
+	}
+	sources := s.Sources()
+	args := json.RawMessage(fmt.Sprintf(`{"id":%q}`, id))
+	s.CloseKeeping(sources)
+	if _, err := ResumeOutputs(dir, key, "other", sources).Call(t.Context(), args); err == nil {
+		t.Fatal("cross-head read")
+	}
+	if _, err := ResumeOutputs(dir, strings.Repeat("b", 64), "head", sources).Call(t.Context(), args); err == nil {
+		t.Fatal("cross-checkpoint read")
+	}
+	page, err := ResumeOutputs(dir, key, "head", sources).Call(t.Context(), args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	DeleteResults(dir, key, sources)
+	expired := ResumeOutputs(dir, key, "head", sources)
+	if _, err := expired.Call(t.Context(), args); err == nil {
+		t.Fatal("expired payload still readable")
+	}
+	if got, ok := expired.DeliveredPage(args, page); !ok || len(got.Windows) != 1 {
+		t.Fatal("lost previously delivered evidence")
+	}
+}

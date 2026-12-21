@@ -73,6 +73,7 @@ type Checkpoint struct {
 	Rechecks      []finding.Recheck `json:"rechecks,omitempty"`
 	RecheckReport *AgentReport      `json:"recheck_report,omitempty"`
 
+	Outputs          map[string]agent.ResultSource   `json:"outputs,omitempty"`
 	InProgressAgents map[string]agent.TurnCheckpoint `json:"in_progress_agents,omitempty"`
 }
 
@@ -171,7 +172,11 @@ func (s *CheckpointStore) Delete(key string) error {
 	if err := validateCheckpointKey(key); err != nil {
 		return err
 	}
+	cp, _ := s.Load(key)
 	err := os.Remove(filepath.Join(s.dir, key+".json"))
+	if err == nil && cp != nil {
+		agent.DeleteResults(s.dir, key, cp.Outputs)
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -295,6 +300,8 @@ func writeCheckpointDiff(writePart func(string), set *diff.Set) {
 }
 
 type checkpointCoordinator struct {
+	outputs  *agent.OutputStore
+	retained map[string]agent.ResultSource
 	store    *CheckpointStore
 	endpoint string
 	mu       sync.Mutex
@@ -328,6 +335,7 @@ func newCheckpointCoordinator(store *CheckpointStore, key, endpoint string, fres
 	}
 	return &checkpointCoordinator{
 		store:    store,
+		retained: cp.Outputs,
 		endpoint: strings.TrimSpace(endpoint),
 		cp:       cp,
 	}
@@ -337,8 +345,13 @@ func (c *checkpointCoordinator) persistLocked() {
 	if c == nil || c.store == nil {
 		return
 	}
+	if c.outputs != nil {
+		c.cp.Outputs = c.outputs.Sources()
+	}
 	c.cp.UpdatedAt = time.Now().UTC()
-	_ = c.store.Save(&c.cp)
+	if c.store.Save(&c.cp) == nil {
+		c.retained = c.cp.Outputs
+	}
 }
 
 func (c *checkpointCoordinator) clear() {

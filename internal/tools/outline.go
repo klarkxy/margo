@@ -2,6 +2,7 @@ package tools
 
 import (
 	"fmt"
+	"iter"
 	"path"
 	"strings"
 )
@@ -159,7 +160,6 @@ func isOutlineLine(line string, allowMarkdownHeading bool) bool {
 
 func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extra []string) string {
 	total := len(lines)
-	relPath := strings.TrimPrefix(prefix, "base version of ")
 	limited := hi < total && hi-lo+1 >= defaultReadLines
 	if total == 0 {
 		var out strings.Builder
@@ -170,25 +170,6 @@ func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extr
 		}
 		out.WriteString("(End of file - total 0 lines)\n")
 		return out.String()
-	}
-
-	isMD := isMarkdownPath(relPath)
-	inFence := false
-	fenceChar := byte(0)
-	if isMD {
-		for no := 1; no < lo && no <= total; no++ {
-			t := strings.TrimSpace(lines[no-1])
-			if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-				ch := t[0]
-				if !inFence {
-					inFence = true
-					fenceChar = ch
-				} else if ch == fenceChar {
-					inFence = false
-					fenceChar = 0
-				}
-			}
-		}
 	}
 
 	notesStr := notesText(notes)
@@ -204,26 +185,8 @@ func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extr
 	matched := 0
 	truncated := false
 	lastShown := lo - 1
-	for no := lo; no <= hi; no++ {
-		line := lines[no-1]
-		if isMD {
-			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-				ch := t[0]
-				if !inFence {
-					inFence = true
-					fenceChar = ch
-				} else if ch == fenceChar {
-					inFence = false
-					fenceChar = 0
-				}
-				continue
-			}
-		}
-		if !isOutlineLine(line, isMD && !inFence) {
-			continue
-		}
-		entry := fmt.Sprintf("%5d  %s\n", no, clipLine(line))
+	for no, line := range outlineLines(prefix, lines, lo, hi) {
+		entry := fmt.Sprintf("%5d  %s\n", no, line)
 		if matched > 0 && used+len(entry)+readFooterReserve > limit {
 			truncated = true
 			break
@@ -258,4 +221,32 @@ func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extr
 		out.WriteString(fmt.Sprintf("(Outline: %d entries in lines %d-%d of %d)\n", matched, lo, hi, total))
 	}
 	return out.String()
+}
+
+func outlineLines(prefix string, lines []string, lo, hi int) iter.Seq2[int, string] {
+	return func(yield func(int, string) bool) {
+		isMD := isMarkdownPath(strings.TrimPrefix(prefix, "base version of "))
+		start := lo
+		if isMD {
+			start = 1
+		} // A fence can begin before the requested range.
+		var fence byte
+		for no := start; no <= hi; no++ {
+			line := lines[no-1]
+			if isMD {
+				t := strings.TrimSpace(line)
+				if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+					if fence == 0 {
+						fence = t[0]
+					} else if fence == t[0] {
+						fence = 0
+					}
+					continue
+				}
+			}
+			if no >= lo && isOutlineLine(line, isMD && fence == 0) && !yield(no, clipLine(line)) {
+				return
+			}
+		}
+	}
 }

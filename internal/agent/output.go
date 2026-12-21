@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -23,9 +24,10 @@ const (
 
 // OutputStore owns only results produced by this review. Model input never becomes a path.
 type OutputStore struct {
-	Dir   string
-	Head  string
-	files sync.Map // opaque ID -> savedResult
+	Dir        string
+	Head       string
+	checkpoint string
+	files      sync.Map // opaque ID -> savedResult
 }
 
 func (*OutputStore) Name() string   { return "read_result" }
@@ -37,10 +39,14 @@ func (*OutputStore) Schema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"offset":{"type":"integer","minimum":0}}}`)
 }
 
-func (s *OutputStore) Close() {
+func (s *OutputStore) Close() { s.CloseKeeping(nil) }
+
+func (s *OutputStore) CloseKeeping(retained map[string]ResultSource) {
 	s.files.Range(func(key, value any) bool {
 		s.files.Delete(key)
-		os.Remove(value.(savedResult).name)
+		if _, keep := retained[key.(string)]; !keep && value.(savedResult).name != "" {
+			os.Remove(value.(savedResult).name)
+		}
 		return true
 	})
 }
@@ -49,7 +55,17 @@ func (s *OutputStore) save(ctx context.Context, call *llm.ToolUse, text string) 
 	if s.Dir == "" || ctx.Err() != nil {
 		return ""
 	}
-	f, err := os.CreateTemp(s.Dir, "result-*")
+	id := rand.Text()
+	var f *os.File
+	var err error
+	if s.checkpoint == "" {
+		f, err = os.CreateTemp(s.Dir, "result-*")
+	} else {
+		if err = os.MkdirAll(s.Dir, 0700); err != nil {
+			return ""
+		}
+		f, err = os.OpenFile(s.resultPath(id), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	}
 	if err != nil {
 		return ""
 	}
@@ -58,7 +74,6 @@ func (s *OutputStore) save(ctx context.Context, call *llm.ToolUse, text string) 
 		os.Remove(f.Name())
 		return ""
 	}
-	id := rand.Text()
 	s.files.Store(id, savedResult{f.Name(), s.Head, sourceWindows(call, text)})
 	return id
 }
@@ -84,6 +99,9 @@ func (s *OutputStore) readPage(ctx context.Context, raw json.RawMessage, limit i
 		return "", unavailable
 	}
 	saved := name.(savedResult)
+	if saved.name == "" {
+		return "", unavailable
+	}
 	f, err := os.Open(saved.name)
 	if err != nil {
 		return "", unavailable
@@ -174,4 +192,72 @@ func modelOutput(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out stri
 		return toolResultPart(*call, err.Error(), true)
 	}
 	return toolResultPart(*call, compactOutput(out, limit-len(hint))+hint, false)
+}
+
+// ResultSource keeps host file paths out of checkpoint data. Only host-issued result IDs
+// are resolved inside the checkpoint directory.
+type ResultSource struct {
+	Head    string       `json:"head"`
+	Windows []ReadWindow `json:"windows,omitempty"`
+}
+
+func (s *OutputStore) resultPath(id string) string {
+	return filepath.Join(s.Dir, s.checkpoint+"."+id+".tmp")
+}
+
+func validResultID(id string) bool {
+	return len(id) >= 26 && len(id) <= 64 && strings.Trim(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") == ""
+}
+
+func ResumeOutputs(dir, key, head string, sources map[string]ResultSource) *OutputStore {
+	s := &OutputStore{Dir: dir, Head: head, checkpoint: key}
+	for id, src := range sources {
+		if src.Head != head || !validResultID(id) {
+			continue
+		}
+		name := s.resultPath(id)
+		if info, err := os.Lstat(name); err != nil || !info.Mode().IsRegular() || info.Size() > maxToolResult {
+			// History can still establish delivered evidence after the payload expires.
+			name = ""
+		}
+		s.files.Store(id, savedResult{name, head, src.Windows})
+	}
+	return s
+}
+
+func (s *OutputStore) Sources() map[string]ResultSource {
+	sources := make(map[string]ResultSource)
+	s.files.Range(func(key, value any) bool {
+		saved := value.(savedResult)
+		sources[key.(string)] = ResultSource{saved.head, saved.windows}
+		return true
+	})
+	return sources
+}
+
+func DeleteResults(dir, key string, sources map[string]ResultSource) {
+	s := OutputStore{Dir: dir, checkpoint: key}
+	for id := range sources {
+		if validResultID(id) {
+			os.Remove(s.resultPath(id))
+		}
+	}
+}
+
+// Replay only the bytes actually returned in a completed turn, never the preview.
+func (s *OutputStore) DeliveredPage(args json.RawMessage, content string) (ReadPage, bool) {
+	var request struct {
+		ID     string
+		Offset int
+	}
+	var frame struct{ Body string }
+	if json.Unmarshal(args, &request) != nil || json.Unmarshal([]byte(content), &frame) != nil || len(frame.Body) == 0 || request.Offset < 0 || request.Offset > maxToolResult-len(frame.Body) {
+		return ReadPage{}, false
+	}
+	v, ok := s.files.Load(request.ID)
+	if !ok {
+		return ReadPage{}, false
+	}
+	saved := v.(savedResult)
+	return ReadPage{request.ID, saved.head, request.Offset, request.Offset + len(frame.Body), saved.windows}, true
 }

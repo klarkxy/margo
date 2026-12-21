@@ -219,6 +219,15 @@ func (p preparedRead) renderBudget(limit int) int {
 	for _, note := range p.extra {
 		size += len(note) + 1
 	}
+	if p.outline {
+		for no, line := range outlineLines(p.prefix, p.lines, p.lo, p.hi) {
+			size += max(5, len(strconv.Itoa(no))) + 3 + len(line)
+			if size >= limit {
+				return limit
+			}
+		}
+		return min(size, limit)
+	}
 	for no := p.lo; no <= p.hi && size < limit; no++ {
 		size += len(p.lines[no-1]) + 8
 		if no >= 100000 {

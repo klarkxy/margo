@@ -56,3 +56,14 @@ func TestReadFilesSharedMaterializationBudget(t *testing.T) {
 		t.Fatalf("allocated bytes for one range=%d, sixteen ranges=%d", single, batch)
 	}
 }
+
+func TestReadFilesSparseOutlineSharesBudget(t *testing.T) {
+	dir := t.TempDir()
+	env := Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap}
+	writeFile(t, dir, "body.txt", strings.Repeat(strings.Repeat("x", 8191)+"\n", 768))
+	writeFile(t, dir, "sparse.go", strings.Repeat("//"+strings.Repeat("x", 8189)+"\n", 768)+"func Last() {}\n")
+	out := callTool(t, env, "read_files", `{"files":[{"path":"body.txt"},{"path":"sparse.go","outline":true}]}`)
+	if len(out) > 8<<20 || !strings.Contains(out, "body.txt (lines 1-768 of 768)") || !strings.Contains(out, "  769  func Last() {}") || strings.Contains(out, "Output capped") {
+		t.Fatalf("sparse outline starved a sibling (%d bytes)", len(out))
+	}
+}

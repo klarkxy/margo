@@ -186,7 +186,17 @@ func runReview(ctx context.Context, opts Options) (Result, error) {
 	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
 
 	outputs := &agent.OutputStore{Dir: artifacts.Dir, Head: opts.Input.Head}
-	defer outputs.Close()
+	if cp != nil {
+		outputs = agent.ResumeOutputs(cp.store.dir, fingerprint, opts.Input.Head, cp.cp.Outputs)
+		cp.outputs = outputs
+	}
+	defer func() {
+		if cp != nil {
+			outputs.CloseKeeping(cp.retained)
+		} else {
+			outputs.Close()
+		}
+	}()
 	env := tools.Env{Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
 	if common.FullDiff {
 		env.VisibleHead = visibleDiffLines(opts.Input.Diff.Reviewed(), nil)
@@ -615,8 +625,8 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 	}
 	toolset, fileReader := trackRecheckReads(toolset)
 	resume, onCheckpoint := cp.agentHooks("recheck", len(history), slot.Name)
-	fileReader.seedFromResumedTurnCheckpoint(ctx, resume)
 	fileReader.head = opts.Input.Head
+	fileReader.seedFromResumedTurnCheckpoint(ctx, resume)
 	cfg := agent.RunConfig{
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,

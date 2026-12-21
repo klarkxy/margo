@@ -39,6 +39,7 @@ type recheckRead struct {
 
 type recheckFileReader struct {
 	agent.Tool
+	outputs   *agent.OutputStore
 	batchTool agent.Tool
 	mu        sync.Mutex
 	reads     []recheckRead
@@ -56,6 +57,8 @@ func trackRecheckReads(toolset []agent.Tool) ([]agent.Tool, *recheckFileReader) 
 	cloned := false
 	for i, tool := range toolset {
 		switch tool.Name() {
+		case "read_result":
+			reader.outputs, _ = tool.(*agent.OutputStore)
 		case "read_file":
 			if !cloned {
 				toolset = slices.Clone(toolset)
@@ -84,7 +87,7 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, c
 		for _, part := range msg.Parts {
 			switch part.Kind {
 			case llm.PartToolUse:
-				if part.ToolUse != nil && (part.ToolUse.Name == "read_file" || part.ToolUse.Name == "read_files") {
+				if part.ToolUse != nil && (part.ToolUse.Name == "read_file" || part.ToolUse.Name == "read_files" || part.ToolUse.Name == "read_result") {
 					callsByID[part.ToolUse.ID] = part.ToolUse
 				}
 			case llm.PartToolResult:
@@ -97,6 +100,12 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, c
 				}
 				content := part.ToolResult.Content
 				switch tu.Name {
+				case "read_result":
+					if r.outputs != nil {
+						if page, ok := r.outputs.DeliveredPage(tu.Args, content); ok {
+							r.recordPage(page)
+						}
+					}
 				case "read_file":
 					if p, first, last, ok := agent.HeadReadWindow(tu.Args, content); ok {
 						r.mu.Lock()
@@ -112,7 +121,7 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, c
 							r.reads = append(r.reads, recheckRead{path: w.Path, output: w.Output, first: w.First, last: w.Last})
 						}
 						r.mu.Unlock()
-					} else if strings.Contains(content, "[Unchanged in context:") && r.batchTool != nil {
+					} else if !strings.HasSuffix(content, "\n[output truncated]\n") && strings.Contains(content, "[Unchanged in context:") && r.batchTool != nil {
 						if out, err := r.batchTool.Call(ctx, tu.Args); err == nil {
 							if windows := agent.BatchHeadReadWindows(tu.Args, out); len(windows) > 0 {
 								r.mu.Lock()
