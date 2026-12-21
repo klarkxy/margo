@@ -155,7 +155,7 @@ func parseReadHeader(content string) (prefix string, first, last, total int, ok 
 }
 
 func splitBatchReadSections(content string, count int) ([]string, bool) {
-	if count <= 0 {
+	if count <= 0 || strings.HasSuffix(content, compactedSuffix) {
 		return nil, false
 	}
 	firstHeader := fmt.Sprintf("=== [1/%d] ===\n", count)
@@ -210,6 +210,7 @@ func HeadReadWindow(raw json.RawMessage, output string) (path string, first, las
 }
 
 type HeadReadSection struct {
+	Offset int
 	Path   string
 	Output string
 	First  int
@@ -226,14 +227,17 @@ func BatchHeadReadWindows(raw json.RawMessage, output string) []HeadReadSection 
 		return nil
 	}
 	var out []HeadReadSection
+	pos := 0
 	for i, sec := range sections {
+		start := pos + len(fmt.Sprintf("=== [%d/%d] ===\n", i+1, len(sections)))
+		pos = start + len(sec)
 		item := args.Files[i]
 		if item.Base || item.Outline {
 			continue
 		}
 		path, first, last, _, ok := parseReadHeader(sec)
 		if ok && headerMatchesCall("read_file", item.Path, path) {
-			out = append(out, HeadReadSection{Path: path, Output: sec, First: first, Last: last})
+			out = append(out, HeadReadSection{Offset: start, Path: path, Output: sec, First: first, Last: last})
 		}
 	}
 	return out

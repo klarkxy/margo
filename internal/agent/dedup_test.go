@@ -170,7 +170,7 @@ func TestExecuteCallsBoundsParallelToolConcurrency(t *testing.T) {
 	cfg := RunConfig{
 		ToolOutputCap: 20000,
 		Tools: []Tool{
-			funcTool{name: "slow_read", fn: func(_ context.Context, _ json.RawMessage) (string, error) {
+			parallelReadFake{funcTool{name: "slow_read", fn: func(_ context.Context, _ json.RawMessage) (string, error) {
 				cur := inFlight.Add(1)
 				for {
 					prev := peak.Load()
@@ -181,7 +181,7 @@ func TestExecuteCallsBoundsParallelToolConcurrency(t *testing.T) {
 				time.Sleep(15 * time.Millisecond)
 				inFlight.Add(-1)
 				return "ok", nil
-			}},
+			}}},
 		},
 	}
 
