@@ -150,6 +150,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		return
 	}
 	ra := pr.running
+	if ra.target != nil && result.Err == nil && ra.cause == "" && e.replies.writing == key.FullName() {
+		e.replies.afterWrite = append(e.replies.afterWrite, func() { e.finishAttempt(key, id, result) })
+		return
+	}
 	pr.running = nil
 	defer ra.cancel()
 	pr.dirty = true
@@ -268,6 +272,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	view.Usage = result.Usage
 	view.Perf = result.Perf
 	e.recordTokenSpend(now, key.FullName(), ev.Usage, now)
+	if e.recoveryFailed && (ra.target != nil || errClass == readHeldClass) {
+		e.publishSnapshot("recovery_failed")
+		return
+	}
 	if errClass == readHeldClass {
 		e.refundHeldStart(view)
 		e.decideAndDispatch(nil)

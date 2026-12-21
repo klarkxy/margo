@@ -20,7 +20,7 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func setupRecheckInbox(t *testing.T) (*harness, *gh.Client, func(func()), func(int32)) {
+func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh.Client, func(func()), func(int32)) {
 	h := newHarness(t)
 	e := h.engine
 	k := state.NewPRKey("o", "r", 7)
@@ -50,6 +50,9 @@ func setupRecheckInbox(t *testing.T) (*harness, *gh.Client, func(func()), func(i
 			fmt.Fprint(w, `{"id":9,"login":"me"}`)
 			return
 		case "/repos/o/r/collaborators/alice/permission":
+			if len(permissionBarrier) > 0 {
+				permissionBarrier[0]()
+			}
 			w.WriteHeader(http.StatusServiceUnavailable)
 			fmt.Fprint(w, `{}`)
 			return

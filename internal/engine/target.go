@@ -54,12 +54,12 @@ func (e *Engine) pendingRechecks(k state.PRKey) []followup.Recheck {
 }
 
 func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
-	if _, ok := e.executor.(recheckExecutor); !ok || e.paused || e.shutdown {
+	if _, ok := e.executor.(recheckExecutor); !ok || e.paused || e.shutdown || e.recoveryFailed {
 		return
 	}
 	for _, k := range keys {
 		pr := e.prs[k]
-		if pr == nil || pr.ready || pr.running != nil || pr.publishing || len(pr.rechecks) == 0 {
+		if pr == nil || e.replies.writing == k.FullName() || pr.ready || pr.running != nil || pr.publishing || len(pr.rechecks) == 0 {
 			continue
 		}
 		// Preflight clears ready while the due review still owns the evidence.

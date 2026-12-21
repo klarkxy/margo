@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -203,13 +205,72 @@ func TestTargetPreflight(t *testing.T) {
 	h.expectNoStart()
 }
 
+func TestTargetInboxInterleaving(t *testing.T) {
+	for _, status := range []string{finding.RecheckResolved, finding.RecheckRebutted} {
+		t.Run(status, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			h, _, actor, scan := setupRecheckInbox(t, sync.OnceFunc(func() { close(entered); <-release }))
+			defer unblock()
+			e := h.engine
+			k := state.NewPRKey("o", "r", 7)
+			scan(0)
+			actor(func() { e.executor = targetExecutor{h.exec}; e.settings.PerHour = 1 })
+			scan(1)
+			a := h.awaitStarted()
+			before := e.book.PublishedPR(k)
+			done := make(chan struct{})
+			go func() { defer close(done); scan(3) }()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("new command never reached authorization")
+			}
+			// Deliver the old completion synchronously while QueueRechecks owns a live
+			// snapshot but has not yet checkpointed comment 22.
+			actor(func() {
+				e.finishAttempt(k, a.ID, ExecResult{Rechecks: []finding.Recheck{{ID: a.RequestID, Status: status, Note: "guard a.go:1"}}, Usage: &state.Usage{Output: 17}})
+			})
+			unblock()
+			<-done
+			h.exec.finish(a.ID, ExecResult{Err: context.Canceled})
+			if v := h.waitFinish(a.ID); v.Outcome != state.OutcomeSuperseded {
+				t.Errorf("old outcome = %s", v.Outcome)
+			}
+			if !reflect.DeepEqual(before, e.book.PublishedPR(k)) {
+				t.Error("old result changed findings or published baseline")
+			}
+			actor(func() {
+				pending := e.pendingRechecks(k)
+				found := false
+				for _, q := range pending {
+					if q.FindingID == a.RequestID && targetKey(q).CommentID == 22 {
+						found = true
+					}
+				}
+				if !found {
+					t.Error("new trigger ineligible")
+				}
+				if global, repo := e.dailyTokenUsage(h.clock.Now(), k.FullName()); global != 17 || repo != 17 {
+					t.Errorf("usage = %d/%d", global, repo)
+				}
+			})
+			assertSingleFinishedEvent(t, h.store, a.ID)
+		})
+	}
+}
+
 func TestTargetFinishReplay(t *testing.T) {
 	for _, window := range []string{"before_append", "before_ack"} {
 		t.Run(window, func(t *testing.T) {
 			h, _, actor, scan := setupRecheckInbox(t)
 			k := state.NewPRKey("o", "r", 7)
 			scan(0)
-			actor(func() { h.engine.executor = targetExecutor{h.exec}; h.engine.settings.PerHour = 1 })
+			actor(func() {
+				h.engine.executor = targetExecutor{h.exec}
+				h.engine.settings.PerHour = 1
+				h.engine.publishSnapshot("ready")
+			})
 			scan(1)
 			a := h.awaitStarted()
 			journal := filepath.Join(h.store.Dir(), "attempts", h.clock.Now().UTC().Format("2006-01")+".jsonl")
@@ -223,6 +284,18 @@ func TestTargetFinishReplay(t *testing.T) {
 			if v.Outcome != state.OutcomeInterrupted {
 				t.Fatal(v)
 			}
+			if got := h.engine.Snapshot().Readiness; got != "recovery_failed" {
+				t.Errorf("readiness = %s after journal failure", got)
+			}
+			actor(func() {
+				e := h.engine
+				e.settings.PerHour = 0
+				e.dispatch(h.clock.Now())
+				e.dispatchRechecks([]state.PRKey{k}, h.clock.Now())
+				if e.prs[k].running != nil || len(e.watchStarts) != 1 {
+					t.Error("dispatch continued after journal failure")
+				}
+			})
 			h.cancel()
 			<-h.engine.loopDone
 			h.engine.bgWG.Wait()
