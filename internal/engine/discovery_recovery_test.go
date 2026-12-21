@@ -1,0 +1,106 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
+)
+
+type recoveryWatcher struct {
+	localReads
+	completed chan error
+}
+
+func (w recoveryWatcher) Poll(ctx context.Context, cfg store.Config, open map[string]bool) (watch.Result, error) {
+	if _, err := w.client.VerifyIdentity(ctx); err != nil {
+		w.completed <- err
+		return watch.Result{}, err
+	}
+	pulls, _, err := w.client.ListOpenPulls(ctx, "o", "r", gh.PullsCache{})
+	w.completed <- err
+	return pullResult("o/r", "o", "r", pulls...), err
+}
+
+func TestDiscoveryAfterAllProbeCandidatesCanceled(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.Debounce = "1ms"
+	var lists, details atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case "/repos/o/r/pulls":
+			lists.Add(1)
+			fmt.Fprint(w, `[{"number":2,"state":"open","user":{"login":"me"},"head":{"sha":"new"},"author_association":"MEMBER"}]`)
+		case "/repos/o/r/pulls/2":
+			details.Add(1)
+			fmt.Fprint(w, `{"number":2,"state":"open","user":{"login":"me"},"head":{"sha":"new"},"base":{"repo":{"full_name":"o/r"}},"author_association":"MEMBER"}`)
+		default:
+			http.Error(w, "down", 503)
+		}
+	}))
+	defer server.Close()
+	c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	e := h.engine
+	done := make(chan error, 5)
+	e.watcher = recoveryWatcher{localReads{h.watcher, c}, done}
+	e.reads = policy.NewGitHubReadGate(h.clock.Now, func(time.Duration) time.Duration { return 0 })
+	ctx := gh.WithReadLimits(e.readContext(h.ctx), time.Minute, h.clock.Now)
+	for _, repo := range []string{"r", "s", "t"} {
+		if _, err := c.GetPR(ctx, "o", repo, 1); err == nil {
+			t.Fatal("expected 503")
+		}
+	}
+	h.start()
+	defer h.stop()
+	wait := func() error {
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(3 * time.Second):
+			t.Fatal("no poll")
+			return nil
+		}
+	}
+	if wait() == nil {
+		t.Fatal("early discovery")
+	}
+	h.barrier()
+	for _, repo := range []string{"r", "s", "t"} {
+		key := state.NewPRKey("o", repo, 1)
+		if err := h.injectOpenPull(key, openPull(1, "me", "old")); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Cancel(h.ctx, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.advance(time.Minute - time.Nanosecond)
+	assertNoClaim(t, h)
+	h.advance(time.Nanosecond)
+	if err := wait(); err != nil {
+		t.Fatalf("discovery still blocked: %v", err)
+	}
+	select {
+	case <-h.watcher.recorded:
+	case <-time.After(3 * time.Second):
+		t.Fatal("list not applied")
+	}
+	h.barrier()
+	h.advance(time.Millisecond)
+	a := h.awaitStarted()
+	if a.PR.Number != 2 || a.Head != "new" || lists.Load() != 1 || details.Load() != 2 || len(e.Attempts("", 10)) != 1 {
+		t.Fatalf("attempt=%+v lists=%d probes=%d", a, lists.Load(), details.Load())
+	}
+	h.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "r", 2, a.Head)})
+}

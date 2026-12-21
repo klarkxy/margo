@@ -154,10 +154,26 @@ func (c *readCooldown) canConfirm(key GitHubReadKey) bool {
 	return c.operation == key.Operation || c.reason == string(gh.ReadRateLimit)
 }
 
+type discoveryReadKey struct{}
+
+// WithDiscoveryReads allows a discovery round to find new probe candidates
+// after the original work disappeared. It grants no recovery confirmation.
+func WithDiscoveryReads(ctx context.Context) context.Context {
+	return context.WithValue(ctx, discoveryReadKey{}, true)
+}
+
 func (g *GitHubReadGate) Acquire(ctx context.Context, key GitHubReadKey) (*GitHubReadPermit, GitHubReadStatus) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	s := g.status(key, g.now())
+	now := g.now()
+	s := g.status(key, now)
+	if !s.Allowed && s.Scope == "shared" && s.Reason == string(gh.ReadServer) && !now.Before(s.Until) && ctx.Value(discoveryReadKey{}) == true {
+		switch key.Operation {
+		case "current_user", "list_repos", "list_pulls", "graphql", "get":
+			// Use the same exclusive lease. Record only confirms the failed operation.
+			s.Allowed, s.Probe = true, true
+		}
+	}
 	if ctx.Err() != nil {
 		s.Allowed, s.Probe = false, false
 	}

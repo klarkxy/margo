@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
@@ -189,7 +190,7 @@ func (e *Engine) startPoll(ctx context.Context) {
 	}
 	cfg, paused, revision := e.cfg, e.paused, e.scopeRevision
 	pauseGeneration := d.pausedGeneration
-	pollCtx, commitAffiliated := gh.StageAffiliatedRepos(e.readContext(e.bgCtx))
+	pollCtx, commitAffiliated := gh.StageAffiliatedRepos(policy.WithDiscoveryReads(e.readContext(e.bgCtx)))
 	e.polling = true
 	e.publishSnapshot("")
 	// Accept only a result for the config and pause generation that requested
