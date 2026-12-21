@@ -982,6 +982,8 @@ func (c *Client) GetIssue(ctx context.Context, owner, repo string, number int) (
 		Title        string    `json:"title"`
 		Body         string    `json:"body"`
 		State        string    `json:"state"`
+		CreatedAt    string    `json:"created_at"`
+		UpdatedAt    string    `json:"updated_at"`
 		CommentCount *int      `json:"comments"`
 		PullRequest  *struct{} `json:"pull_request"`
 		User         struct {
@@ -991,7 +993,14 @@ func (c *Client) GetIssue(ctx context.Context, owner, repo string, number int) (
 	if err := c.do(ctx, http.MethodGet, path, nil, &payload); err != nil {
 		return Issue{}, err
 	}
-	issue := Issue{Number: payload.Number, Title: payload.Title, Body: payload.Body, State: payload.State, Author: payload.User.Login, IsPR: payload.PullRequest != nil, CommentCount: -1}
+	if payload.Number != number {
+		return Issue{}, fmt.Errorf("GitHub returned issue #%d for #%d", payload.Number, number)
+	}
+	issue := Issue{
+		Number: payload.Number, Title: payload.Title, Body: payload.Body, State: payload.State,
+		Author: payload.User.Login, IsPR: payload.PullRequest != nil, CommentCount: -1,
+		CreatedAt: payload.CreatedAt, UpdatedAt: payload.UpdatedAt,
+	}
 	if payload.CommentCount != nil {
 		issue.CommentCount = *payload.CommentCount
 	}
@@ -1030,6 +1039,8 @@ type Issue struct {
 	State           string
 	Author          string
 	Body            string
+	CreatedAt       string
+	UpdatedAt       string
 	Comments        []IssueComment
 	IsPR            bool
 	CommentCount    int // -1 when GitHub omitted the count.
@@ -1039,6 +1050,40 @@ type Issue struct {
 type IssueComment struct {
 	Author string
 	Body   string
+}
+
+type DiscussionComment struct {
+	ID        int64
+	Author    string
+	Body      string
+	CreatedAt string
+	UpdatedAt string
+}
+
+// DiscussionPage reads one page of up to 20 issue or pull request comments.
+func (c *Client) DiscussionPage(ctx context.Context, owner, repo string, number, page int) ([]DiscussionComment, error) {
+	path := fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=20&page=%d", url.PathEscape(owner), url.PathEscape(repo), number, page)
+	var payload []struct {
+		ID        int64
+		User      struct{ Login string }
+		Body      string
+		CreatedAt string `json:"created_at"`
+		UpdatedAt string `json:"updated_at"`
+	}
+	if err := c.do(ctx, http.MethodGet, path, nil, &payload); err != nil {
+		return nil, err
+	}
+	if payload == nil || len(payload) > 20 {
+		return nil, fmt.Errorf("invalid GitHub discussion page")
+	}
+	comments := make([]DiscussionComment, len(payload))
+	for i, item := range payload {
+		comments[i] = DiscussionComment{
+			ID: item.ID, Author: item.User.Login, Body: item.Body,
+			CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt,
+		}
+	}
+	return comments, nil
 }
 
 type Pull struct {
