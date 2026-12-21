@@ -593,7 +593,7 @@ func reposWithoutAccount(rows []api.WatchRepo) []api.WatchRepo {
 		case "invitation_only", "retained_blocked":
 			r.ScopeReason = "pending_discovery"
 		}
-		sources := slices.DeleteFunc(slices.Clone(r.Sources), func(src string) bool { return src == "invitation" })
+		sources := slices.DeleteFunc(slices.Clone(r.Sources), func(src string) bool { return src == "invitation" || src == "blocked" })
 		out[i] = api.WatchRepo{Name: r.Name, WatchMode: r.WatchMode, InScope: r.InScope, Sources: sources, Flags: r.Flags, ScopeReason: r.ScopeReason, Scan: "pending_discovery"}
 	}
 	return out
@@ -723,6 +723,7 @@ func (m *Model) reposPage(c *ui.Context) {
 		discovery.inventory.Login = login
 		if login == "" {
 			status.RepoAccess = nil
+			discovery.inventory.Summary.Blocked = 0
 			discovery.inventory.Repos = reposWithoutAccount(discovery.inventory.Repos)
 		} else {
 			var filtered []gh.RepoAccess

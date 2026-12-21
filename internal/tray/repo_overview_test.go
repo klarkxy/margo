@@ -509,8 +509,10 @@ func TestRepoPendingIdentityKeepsIssues(t *testing.T) {
 	m, _ := overviewFixture(t, "en", "denied")
 	m.inventoryFilter = inventoryIssues
 	rows := []api.WatchRepo{{Name: "orbit/core", ScopeReason: "config_conflict", Scan: "blocked", ReadPulls: "no_access", WriteReview: "no_access", AutoHoldReason: "access_blocked"}, {Name: "orbit/archive", ScopeReason: "archived"}, {Name: "orbit/fork", ScopeReason: "fork"}}
+	rows[0].Sources = []string{"config", "blocked"}
 	m.discovery.inventory.Repos = rows
-	v := ui.NewTester(m.View, 480, 750)
+	m.discovery.inventory.Summary = api.WatchSummary{InScope: 1, Blocked: 1}
+	v := ui.NewTester(m.View, 1164, 751)
 	v.Frame()
 	if !v.HasText(m.Text("overviewReadDenied")) {
 		t.Fatal(v.Texts())
@@ -519,7 +521,7 @@ func TestRepoPendingIdentityKeepsIssues(t *testing.T) {
 	v.Frame()
 	v.Frame()
 	text := strings.Join(v.Texts(), " ")
-	if !m.IsExpanded("inventory:orbit/core") || !strings.Contains(text, m.Text("discovery_config_conflict")) || !v.HasText(m.Text("setupIdentityPending")) || v.HasText(m.Text("overviewReadDenied")) || v.HasText(m.Text("overviewWriteDenied")) {
+	if strings.Contains(text, m.Text("discoveryAllBlocked")) || strings.Contains(text, m.Text("discovery_blocked")) || !m.IsExpanded("inventory:orbit/core") || !strings.Contains(text, m.Text("discovery_config_conflict")) || !v.HasText(m.Text("setupIdentityPending")) || v.HasText(m.Text("overviewReadDenied")) || v.HasText(m.Text("overviewWriteDenied")) {
 		t.Fatal(text)
 	}
 	got := selectInventory(reposWithoutAccount(rows), inventoryIssues, "")
@@ -538,4 +540,36 @@ func TestRepoLegacyFirstVisit(t *testing.T) {
 	}
 	v := ui.NewTester(m.View, 480, 750)
 	waitPhaseB(t, func() bool { v.Frame(); return v.HasText(m.Text("overviewReadDenied")) })
+}
+
+func TestRepoIdentityDuringWebLogin(t *testing.T) {
+	m, f := overviewFixture(t, "en", "current")
+	c := &ghAuthFakeClient{fakeClient: f}
+	m.client = c
+	c.auth.VerifiedLogin = "interim"
+	c.auth.WebLogin = gh.WebLoginSnapshot{SessionID: "one", State: gh.WebLoginAwaiting}
+	m.ensureGitHubAuthStatus()
+	waitPhaseB(t, func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.ghAuth.pollingWeb })
+	m.mu.Lock()
+	gen := m.ghAuth.gen
+	m.mu.Unlock()
+	v := ui.NewTester(m.View, 480, 750)
+	v.Frame()
+	v.Frame()
+	m.mu.Lock()
+	unchanged := m.ghAuth.gen == gen && m.ghAuth.pollingWeb
+	m.mu.Unlock()
+	if !unchanged {
+		t.Fatal("repository view replaced the active login poll")
+	}
+	c.mu.Lock()
+	c.auth.WebLogin.State = gh.WebLoginSucceeded
+	c.auth.VerifiedLogin = "new-login"
+	c.cfg.GitHub.User = "new-login"
+	c.mu.Unlock()
+	waitPhaseB(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return !m.ghAuth.pollingWeb && m.ghAuth.gen == gen && m.ghAuth.status.VerifiedLogin == "new-login" && m.configSnap.ActiveGitHubUser == "new-login"
+	})
 }

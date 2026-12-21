@@ -63,7 +63,7 @@ func (m *Model) gitHubAuthSnapshot() (api.GitHubAuthStatus, bool, bool, bool, bo
 // Retry once per changed inventory identity, never once per frame.
 func (m *Model) refreshRepoIdentity(login string) {
 	m.mu.Lock()
-	if m.ghAuth.loading || strings.EqualFold(m.ghAuth.repoRefreshLogin, login) {
+	if m.ghAuth.pollingWeb || m.ghAuth.loading || strings.EqualFold(m.ghAuth.repoRefreshLogin, login) {
 		m.mu.Unlock()
 		return
 	}
@@ -93,7 +93,7 @@ func (m *Model) syncConfigAfterGitHubMutation(ctx context.Context) {
 
 func (m *Model) loadGitHubAuthStatus(force, discoverGH bool) {
 	m.mu.Lock()
-	if m.ghAuth.legacy {
+	if m.ghAuth.legacy || m.ghAuth.pollingWeb {
 		m.mu.Unlock()
 		return
 	}
