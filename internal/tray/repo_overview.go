@@ -31,12 +31,10 @@ func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy
 	}
 	var labels []string
 	for _, role := range roles {
-		role = strings.ToUpper(strings.TrimSpace(role))
-		label := m.roleLabel(role)
-		if !store.IsGitHubAuthorRole(role) {
-			label = m.Text("overviewInvalidRole")
+		if role != strings.TrimSpace(role) || !store.IsGitHubAuthorRole(role) {
+			return repoOverviewPolicy{mode: mode, scope: m.Text("overviewInvalidRole") + " · " + m.Text("repoRolesEmpty"), destination: destination, autoPost: autoPost, empty: true}
 		}
-		labels = append(labels, label)
+		labels = append(labels, m.roleLabel(strings.ToUpper(role)))
 	}
 	scope := m.Text("repoRolesEmpty")
 	if len(labels) > 0 {
@@ -51,16 +49,16 @@ func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy
 	return repoOverviewPolicy{autoPost: autoPost, empty: len(labels) == 0, mode: mode, scope: scope, destination: destination, roles: strings.Join(labels, ", ")}
 }
 
-func (m *Model) legacyOverview(c *ui.Context, pal palette, row repoRow) {
+func fallbackOverviewRow(row repoRow, legacy bool) api.WatchRepo {
 	r := api.WatchRepo{Name: row.Name, InScope: row.Watched, Scan: "legacy", Sources: []string{"config"}}
 	if row.Status == repoRowWatchedByOwner {
 		r.Sources = []string{"owner"}
 	}
-	if row.Preview || !missingWatchRoute(m.discoverySnapshot().err) {
+	if row.Preview || !legacy {
 		r.Scan = "pending_discovery"
 		r.InScope = false
 	}
-	m.repoOverview(c, pal, r, row, api.WatchInventory{})
+	return r
 }
 
 func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row repoRow, inv api.WatchInventory) {
@@ -94,7 +92,7 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 		}
 	}
 	writeLimited := r.WriteReview == "no_access" || r.WriteReview == "pending_invitation"
-	blocked := scanDenied(r) || inv.Paused || inv.State == "paused" || r.AutoHoldReason != ""
+	blocked := (inv.ConfigRevision != "" && inv.ConfigRevision != m.cfgRevision) || scanDenied(r) || inv.Paused || inv.State == "paused" || r.AutoHoldReason != ""
 	qualify := func(p *repoOverviewPolicy, excluded bool) {
 		if blocked || excluded || p.empty || (p.autoPost && writeLimited) {
 			p.destination = m.Text("overviewInactive") + " · " + p.destination

@@ -128,17 +128,26 @@ func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []
 			scroll.Children(func() {
 				if !wide {
 					showConfigState()
+					if d.err == nil && d.inventory.ConfigRevision != "" && d.inventory.ConfigRevision != m.cfgRevision {
+						ui.Text(c, m.Text("discoverySync")).FontSize(13).TextColor(pal.Accent)
+					}
 				}
 				ui.Column(c).FillWidth().Padding(14, 16, 24, 16).Gap(10).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
 					if !wide && d.err != nil {
 						ui.Text(c, m.discoveryState(d)).FontSize(12).TextColor(pal.Warning)
 					}
+					i := slices.IndexFunc(access, func(a gh.RepoAccess) bool { return store.RepoKey(a.Repo) == key })
 					if live == nil {
-						m.legacyOverview(c, pal, row)
+						fallback := fallbackOverviewRow(row, missingWatchRoute(d.err))
+						if i >= 0 {
+							fallback.ReadPulls = string(access[i].ReadPulls)
+							fallback.WriteReview = string(access[i].WriteReview)
+						}
+						m.repoOverview(c, pal, fallback, row, d.inventory)
 					} else {
 						m.repoOverview(c, pal, *live, row, d.inventory)
 					}
-					if i := slices.IndexFunc(access, func(a gh.RepoAccess) bool { return store.RepoKey(a.Repo) == key && repoAccessActionable(a) }); i >= 0 {
+					if i >= 0 && repoAccessActionable(access[i]) {
 						m.repoAccessPanel(c, access[i:i+1])
 					}
 					if live != nil && len(row.ConfigIndices) < 2 {

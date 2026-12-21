@@ -593,6 +593,7 @@ func (m *Model) reposPage(c *ui.Context) {
 	}
 
 	discovery := m.discoverySnapshot()
+	discovery.inventory.Paused = discovery.inventory.Paused || status.Paused
 	snap, _ := m.ConfigAndMetrics()
 	var legacy []repoRow
 	if missingWatchRoute(discovery.err) && (m.repoTab == reposList || m.repoReturn != nil) {

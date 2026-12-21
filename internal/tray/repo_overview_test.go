@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -30,6 +31,9 @@ func overviewFixture(t *testing.T, lang, scenario string) (*Model, *fakeClient) 
 	}
 	r := &inv.Repos[1]
 	switch scenario {
+	case "invalid-roles":
+		cfg.Watch.Authors = []string{"FUTURE_ROLE", "CONTRIBUTOR"}
+		cfg.Watch.AutoPost = true
 	case "migrated":
 		cfg.Watch.Authors = []string{"MANNEQUIN"}
 		cfg.Repos[0].SetWatchMode(store.RepoWatchInherit)
@@ -399,5 +403,47 @@ func TestRepoOverviewWriteLimited(t *testing.T) {
 		if !strings.Contains(text, prefix+m.Text("overviewGitHub")) || strings.Contains(text, prefix+m.Text("overviewLocal")) {
 			t.Fatalf("%s: %s", access, text)
 		}
+	}
+}
+
+func TestRepoOverviewBlockers(t *testing.T) {
+	for _, scenario := range []string{"invalid-roles", "legacy", "paused", "outdated"} {
+		t.Run(scenario, func(t *testing.T) {
+			m, f := overviewFixture(t, "en", scenario)
+			expected := "overviewInvalidRole"
+			switch scenario {
+			case "legacy":
+				f.mu.Lock()
+				f.status.Paused = true
+				f.status.RepoAccess = []gh.RepoAccess{{Repo: "orbit/core", ReadPulls: gh.AccessNoAccess, Blocked: true}}
+				f.mu.Unlock()
+				if _, err := m.Refresh(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				expected = "overviewReadDenied"
+			case "paused":
+				m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{Name: "new/project", WatchMode: store.RepoWatchInclude})
+				m.openRepoList("new/project")
+				expected = "discoveryPaused"
+			case "outdated":
+				m.mu.Lock()
+				m.discovery.inventory.ConfigRevision = "previous"
+				m.mu.Unlock()
+				expected = "discoverySync"
+			}
+			if scenario != "invalid-roles" {
+				m.cfgForm.WatchAutoPost = true
+				m.stageConfigEdit()
+			}
+			v := ui.NewTester(m.View, 480, 750)
+			v.Frame()
+			text := strings.Join(v.Texts(), " ")
+			if !strings.Contains(text, m.Text(expected)) || !strings.Contains(text, m.Text("overviewInactive")+" · "+m.Text("overviewGitHub")) || scenario == "legacy" && !v.HasText(m.Text("discoveryPaused")) {
+				t.Fatal(text)
+			}
+			if scenario == "outdated" {
+				visibleLabel(t, v, m.Text(expected), 480, 722)
+			}
+		})
 	}
 }
