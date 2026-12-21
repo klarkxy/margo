@@ -439,10 +439,11 @@ func repoAccessHeading(status gh.RepoAccess) string {
 	return heading
 }
 
+func noAccessOrPending(access gh.AccessState) bool {
+	return access == gh.AccessNoAccess || access == gh.AccessPending
+}
+
 func repoAccessActionable(status gh.RepoAccess) bool {
-	noAccessOrPending := func(access gh.AccessState) bool {
-		return access == gh.AccessNoAccess || access == gh.AccessPending
-	}
 	return status.Blocked || noAccessOrPending(status.ReadPulls) || noAccessOrPending(status.WriteReview)
 }
 
@@ -585,6 +586,19 @@ func (m *Model) resumeRepoList(c *ui.Context, pal palette, d discoveryRead, lega
 	}
 }
 
+func reposWithoutAccount(rows []api.WatchRepo) []api.WatchRepo {
+	out := make([]api.WatchRepo, len(rows))
+	for i, r := range rows {
+		switch r.ScopeReason {
+		case "invitation_only", "retained_blocked":
+			r.ScopeReason = "pending_discovery"
+		}
+		sources := slices.DeleteFunc(slices.Clone(r.Sources), func(src string) bool { return src == "invitation" || src == "blocked" })
+		out[i] = api.WatchRepo{Name: r.Name, WatchMode: r.WatchMode, InScope: r.InScope, Sources: sources, Flags: r.Flags, ScopeReason: r.ScopeReason, Scan: "pending_discovery"}
+	}
+	return out
+}
+
 func (m *Model) reposPage(c *ui.Context) {
 	pal := pal(c)
 	status, _, pulls, _, _, _ := m.Snapshot()
@@ -686,6 +700,43 @@ func (m *Model) reposPage(c *ui.Context) {
 		})
 	}
 	if m.repoTab == reposList && ready {
+		login := discovery.inventory.Login
+		fallback := missingWatchRoute(discovery.err)
+		auth, loaded, _, busy, legacyAuth, _, loadErr := m.gitHubAuthSnapshot()
+		// A transport failure leaves the previous identity response intact.
+		configuredLogin := !fallback && login != "" && strings.EqualFold(snap.ActiveGitHubUser, login)
+		hasIdentity := loaded && !legacyAuth && (configuredLogin || loadErr == "" || auth.VerifiedLogin != "" || auth.IdentityError != "" || auth.RestartRequired)
+		if fallback {
+			login = snap.ActiveGitHubUser
+			if login == "" && !legacyAuth {
+				if !loaded || loadErr != "" || auth.IdentityError != "" {
+					m.refreshRepoIdentity("")
+				} else {
+					login = auth.VerifiedLogin
+				}
+			}
+		}
+		mismatch := hasIdentity && !strings.EqualFold(auth.VerifiedLogin, login)
+		if hasIdentity && login != "" && !busy && (auth.IdentityError != "" || mismatch && (auth.VerifiedLogin != "" || configuredLogin)) {
+			m.refreshRepoIdentity(login)
+		}
+		if busy || snap.RestartRequired || freshness.err != nil || status.Health != nil && status.Health.PollSummary != nil && status.Health.PollSummary.FailureKind == "identity" || snap.ActiveGitHubUser != "" && !strings.EqualFold(snap.ActiveGitHubUser, login) || hasIdentity && (auth.IdentityError != "" || auth.RestartRequired || mismatch) {
+			login = ""
+		}
+		discovery.inventory.Login = login
+		if login == "" {
+			status.RepoAccess = nil
+			discovery.inventory.Summary.Blocked = 0
+			discovery.inventory.Repos = reposWithoutAccount(discovery.inventory.Repos)
+		} else {
+			var filtered []gh.RepoAccess
+			for _, a := range status.RepoAccess {
+				if strings.EqualFold(a.Reviewer, login) || (!fallback && a.Reviewer == "") {
+					filtered = append(filtered, a)
+				}
+			}
+			status.RepoAccess = filtered
+		}
 		m.repoPanes(c, pal, discovery, legacy, status.RepoAccess, canSave, content, showConfigState)
 	} else {
 		ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).MinHeight(0).Background(pal.Canvas).Children(func() { content(false) })
@@ -946,6 +997,10 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
 				ui.Text(c, m.Text("repoAutoPostLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				global := m.Text("overviewLocal")
+				if m.cfgForm.WatchAutoPost {
+					global = m.Text("repoPostGitHub")
+				}
 				curAutoPost := 0
 				if repo != nil && repo.AutoPost != nil {
 					if *repo.AutoPost {
@@ -958,9 +1013,9 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 					idx   int
 					label string
 				}{
-					{0, m.Text("followDefault")},
-					{1, m.Text("cfgOn")},
-					{2, m.Text("cfgOff")},
+					{0, fmt.Sprintf(m.Text("repoPostGlobal"), global)},
+					{2, m.Text("overviewLocal")},
+					{1, m.Text("repoPostGitHub")},
 				} {
 					selected := curAutoPost == opt.idx
 					if uiButtonChoice(c, opt.label, selected).Clicked() && !selected {
@@ -980,6 +1035,7 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 			})
 
+			ui.Text(c, m.Text("repoPostConditions")).FillWidth().FontSize(12).TextColor(pal.TextMuted)
 			v := m.repoAdvancedValues(row.Name)
 			value := func(text string) {
 				ui.Text(c, text).FillWidth().FontSize(12).TextColor(pal.TextMuted)

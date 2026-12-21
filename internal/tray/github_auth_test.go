@@ -521,3 +521,63 @@ func TestRunGitHubAuthMutationSkipsConcurrentLoadAndInvalidatesStaleGet(t *testi
 		t.Fatal("expected ensureGitHubAuthStatus to skip loading while mutation is busy")
 	}
 }
+
+type failedLoginCancelClient struct {
+	*ghAuthFakeClient
+	polls    int
+	canceled bool
+}
+
+func (c *failedLoginCancelClient) CancelGitHubWebLogin(context.Context, string) (api.GitHubAuthStatus, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.canceled = true
+	return api.GitHubAuthStatus{}, errors.New("cancel timeout")
+}
+func (c *failedLoginCancelClient) GitHubAuth(context.Context, bool, bool) (api.GitHubAuthStatus, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.canceled {
+		c.polls++
+		c.auth.WebLogin.State = gh.WebLoginCanceled
+	}
+	return c.snapshotLocked(), nil
+}
+func TestRepoLoginCancelFailureResumesPolling(t *testing.T) {
+	m, f := overviewFixture(t, "en", "current")
+	c := &failedLoginCancelClient{ghAuthFakeClient: &ghAuthFakeClient{fakeClient: f}}
+	m.client = c
+	if _, err := c.StartGitHubWebLogin(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.ghAuth.importPanelOpen = true
+	v := ui.NewTester(func(ctx *ui.Context) { m.renderGitHubAccountPanel(ctx, api.ConfigSnapshot{}) }, 900, 1400)
+	v.Frame()
+	waitPhaseB(t, func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.ghAuth.pollingWeb })
+	v.Frame()
+	if err := v.Click(m.Text("cancel")); err != nil {
+		t.Fatal(err)
+	}
+	waitPhaseB(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.ghAuth.actionErr == "cancel timeout" && !m.ghAuth.busy
+	})
+	waitPhaseB(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.ghAuth.status.WebLogin.State == gh.WebLoginCanceled && !m.ghAuth.pollingWeb
+	})
+	v.Frame()
+	for _, key := range []string{"ghAuthImportDefault", "refresh"} {
+		b, ok := v.AccessByRole(ui.RoleButton, m.Text(key))
+		if !ok || b.Disabled {
+			t.Fatalf("%s unavailable after cancellation", key)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.polls != 1 {
+		t.Fatalf("got %d post-cancel polls", c.polls)
+	}
+}

@@ -428,27 +428,23 @@ func TestRepoAutoPostDraftCloneUndoAndSummary(t *testing.T) {
 	// Tri-state editor clicks cycle inherit -> on -> off -> inherit on a discovered repo.
 	row := repoRow{Name: "org/new", Owner: "org", Index: -1, Mode: store.RepoWatchInherit, Watched: true, Status: repoRowWatchedByOwner}
 	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 900)
-	if err := v.Click(m.Text("cfgOn")); err != nil {
+	if err := v.Click(m.Text("repoPostGitHub")); err != nil {
 		t.Fatal(err)
 	}
 	v.Frame()
 	if len(m.cfgForm.Repos) != 2 || m.cfgForm.Repos[1].AutoPost == nil || !*m.cfgForm.Repos[1].AutoPost {
 		t.Fatalf("clicking On did not set AutoPost=true: %+v", m.cfgForm.Repos)
 	}
-	if err := v.Click(m.Text("cfgOff")); err != nil {
+	if err := v.Click(m.Text("overviewLocal")); err != nil {
 		t.Fatal(err)
 	}
 	v.Frame()
 	if m.cfgForm.Repos[1].AutoPost == nil || *m.cfgForm.Repos[1].AutoPost {
 		t.Fatalf("clicking Off did not set AutoPost=false: %+v", m.cfgForm.Repos[1].AutoPost)
 	}
-	// Click followDefault inside the auto-post row (sits horizontally between repoAutoPostLabel and cfgOn).
-	labelRect, ok1 := v.Find(m.Text("repoAutoPostLabel"))
-	onRect, ok2 := v.Find(m.Text("cfgOn"))
-	if !ok1 || !ok2 {
-		t.Fatalf("missing auto-post row bounds: %v", v.Texts())
+	if err := v.Click(fmt.Sprintf(m.Text("repoPostGlobal"), m.Text("overviewLocal"))); err != nil {
+		t.Fatal(err)
 	}
-	v.ClickAt((labelRect.X+labelRect.W+onRect.X)/2, onRect.Y+onRect.H/2)
 	v.Frame()
 	if m.cfgForm.Repos[1].AutoPost != nil {
 		t.Fatalf("clicking followDefault did not reset AutoPost to nil: %+v", m.cfgForm.Repos[1].AutoPost)

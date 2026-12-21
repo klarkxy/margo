@@ -266,7 +266,7 @@ var stringTable = map[string]map[string]string{
 		"repoMoreSettings":        "更多设置",
 		"repoTokenUsage":          "今日已用 %s",
 		"repoTokenUsageWithLimit": "今日已用 %s / %s",
-		"repoAutoPostLabel":       "自动发布",
+		"repoAutoPostLabel":       "审查完成后怎么办？",
 		"repoAutoPostOnList":      "单独开启自动发布",
 		"repoAutoPostOffList":     "单独关闭自动发布",
 		"repoAutoPostSummaryOn":   "自动发布：开",

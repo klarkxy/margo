@@ -260,7 +260,7 @@ var stringsJA = map[string]string{
 	"repoMoreSettings":        "詳細設定",
 	"repoTokenUsage":          "本日の使用量 %s",
 	"repoTokenUsageWithLimit": "本日の使用量 %s / %s",
-	"repoAutoPostLabel":       "自動投稿",
+	"repoAutoPostLabel":       "レビュー完了後の処理",
 	"repoAutoPostOnList":      "個別に自動投稿をオン",
 	"repoAutoPostOffList":     "個別に自動投稿をオフ",
 	"repoAutoPostSummaryOn":   "自動投稿: オン",
