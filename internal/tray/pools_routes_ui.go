@@ -693,12 +693,17 @@ func (m *Model) resolveRunPreview() (runPreview, error) {
 	return m.resolveRoutePreview(cfg)
 }
 
-func (m *Model) resolveRoutePreview(cfg store.Config) (runPreview, error) {
+func (m *Model) previewRoutes(routes []store.RouteConfig) []store.RouteConfig {
 	if m.routeAddOpen {
 		if r := m.cfgForm.newRouteDraft(); routeHasOverrides(r) {
-			cfg.Routes = append(cfg.Routes, r)
+			return append(slices.Clip(routes), r)
 		}
 	}
+	return routes
+}
+
+func (m *Model) resolveRoutePreview(cfg store.Config) (runPreview, error) {
+	cfg.Routes = m.previewRoutes(cfg.Routes)
 	if err := store.ValidateModelTransition(m.cfgBase, cfg); err != nil {
 		return runPreview{}, fieldConfigError("model", err)
 	}
@@ -715,7 +720,7 @@ func (m *Model) sampleScope() store.RunScope {
 
 type previewRow struct {
 	label, value, source string
-	unknown              bool
+	unknown, exception   bool
 }
 
 func (m *Model) runPreviewRows(p runPreview) []previewRow {
@@ -723,7 +728,10 @@ func (m *Model) runPreviewRows(p runPreview) []previewRow {
 		if f.Unknown != "" {
 			return previewRow{label: m.Text(key), value: m.Text(f.Unknown), unknown: true}
 		}
-		return previewRow{label: m.Text(key), value: value, source: m.localizedResolutionSource(f.Source)}
+		return previewRow{
+			label: m.Text(key), value: value, source: m.localizedResolutionSource(f.Source),
+			exception: strings.HasPrefix(f.Source, "routes[") || strings.HasPrefix(f.Source, "people["),
+		}
 	}
 	groups := m.Text("previewUncapped")
 	if n := store.IntensityMaxGroups(p.Intensity.Value); n > 0 {
@@ -774,35 +782,77 @@ func (m *Model) runPreviewInputs(c *ui.Context, pal palette, roleKey string) {
 
 }
 
+func (m *Model) routeMatches() string {
+	cfg := store.Config{Routes: m.previewRoutes(m.cfgForm.Routes)}
+	s := previewScope(cfg, m.sampleScope())
+	matches := store.MatchRoutes(cfg, store.RouteContext{RepoName: s.RepoName, Author: s.Author, AuthorAssociation: s.AuthorAssociation})
+	var confirmed, pending []string
+	matched := make([]bool, len(cfg.Routes))
+	for _, match := range matches {
+		matched[match.Index] = true
+	}
+	for i, r := range cfg.Routes {
+		number := fmt.Sprintf("#%d", i+1)
+		if uncertainRoute(r, s) != "" {
+			pending = append(pending, number)
+		} else if matched[i] {
+			confirmed = append(confirmed, number)
+		}
+	}
+	var parts []string
+	if len(confirmed) > 0 {
+		parts = append(parts, fmt.Sprintf(m.Text("routeMatched"), strings.Join(confirmed, ", ")))
+	}
+	if len(pending) > 0 {
+		parts = append(parts, fmt.Sprintf(m.Text("routeUncertain"), strings.Join(pending, ", ")))
+	}
+	if len(parts) == 0 {
+		return m.Text("routeNoMatch")
+	}
+	return strings.Join(parts, " · ")
+}
+
 func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawPanel(p, r, pal.Surface, pal.Border)
 	}).Children(func() {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, m.Text("runPreviewTitle")).FontSize(13.5).Bold().TextColor(pal.Text)
+			if uiDisclosure(c, m.Text("routeTry"), true).Clicked() {
+				m.previewOpen = false
+			}
 			ui.Spacer(c)
 			if m.cfgDirty {
 				ui.Text(c, m.Text("runPreviewDirty")).FontSize(12).Bold().TextColor(pal.Warning)
 			}
 		})
+		ui.Text(c, m.Text("routeTryHint")).FontSize(12).TextColor(pal.TextMuted)
 		m.runPreviewInputs(c, pal, "run-preview-role")
 		if m.routeAddOpen && routeHasOverrides(m.cfgForm.newRouteDraft()) {
 			ui.Text(c, m.Text("routePendingPreview")).FontSize(12).TextColor(pal.Warning)
 		}
 		resolved, err := m.resolveRunPreview()
 		if err != nil {
+			m.routeMoveControls(c, pal)
 			ui.Text(c, firstLine(err.Error())).FontSize(12).TextColor(pal.Danger).MaxLines(3)
 			return
 		}
+		ui.Text(c, m.routeMatches()).FontSize(12.5).Bold().TextColor(pal.Accent)
+		m.routeMoveControls(c, pal)
 		m.routeComparison(c, pal, resolved)
 		for _, row := range m.runPreviewRows(resolved) {
+			if !m.previewDetails && !row.exception && !row.unknown {
+				continue
+			}
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, row.label).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106).MaxLines(2)
-				ui.Text(c, row.value).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0).MaxLines(2).Ellipsis("...")
+				ui.Text(c, row.label).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106)
+				ui.Text(c, row.value).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0)
 				if row.source != "" {
-					ui.Text(c, row.source).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(38).MaxLines(2).Ellipsis("...")
+					ui.Text(c, row.source).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(38)
 				}
 			})
+		}
+		if uiDisclosure(c, m.Text("routeAllResults"), m.previewDetails).Clicked() {
+			m.previewDetails = !m.previewDetails
 		}
 	})
 }
@@ -945,6 +995,10 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 				ui.Text(c, m.Text("routesSectionTitle")).FontSize(13.5).Bold().TextColor(pal.Text)
 				ui.Spacer(c)
+				if !m.previewOpen && uiButtonSmall(c, m.Text("routeTry"), btnSecondary).Clicked() {
+					m.previewOpen = true
+					m.previewDetails = false
+				}
 				if uiButtonSmall(c, "+ "+m.Text("routeAddToggle"), btnSecondary).Clicked() {
 					m.routeAddOpen = !m.routeAddOpen
 					if !m.routeAddOpen {
@@ -953,7 +1007,9 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 					}
 				}
 			})
-			ui.Text(c, m.Text("routesSectionHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+			if len(m.cfgForm.Routes) > 0 || m.routeAddOpen {
+				ui.Text(c, m.Text("routesSectionHint")).FontSize(12).TextColor(pal.TextMuted)
+			}
 
 			if len(m.cfgForm.Routes) == 0 && !m.routeAddOpen {
 				ui.Text(c, m.Text("routesEmpty")).FontSize(12).TextColor(pal.TextMuted)

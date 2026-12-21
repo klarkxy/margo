@@ -610,6 +610,7 @@ func (m *Model) reposPage(c *ui.Context) {
 		}
 		if m.repoTab == reposList {
 			m.repoReturn, m.repoResume = nil, back
+			m.routePreviewState = back.preview
 			m.repoQuery, m.repoShortcutQuery, m.inventoryFilter = back.query, back.shortcut, back.filter
 		}
 	}
@@ -670,7 +671,6 @@ func (m *Model) reposPage(c *ui.Context) {
 					m.repoWatchScope(c, pal, discovery)
 				case reposRoutes:
 					m.configRepoExceptions(c, pal)
-					m.runPreviewPanel(c, pal)
 				default:
 					if missingWatchRoute(discovery.err) {
 						m.repositoryList(c, pal, legacy)
@@ -748,6 +748,9 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, discovery discoveryRe
 }
 
 func (m *Model) configRepoExceptions(c *ui.Context, pal palette) {
+	if m.previewOpen {
+		m.runPreviewPanel(c, pal)
+	}
 	m.configRoutesSection(c, pal)
 	if len(m.cfgForm.People) > 0 {
 		ui.Column(c).

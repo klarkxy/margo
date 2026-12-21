@@ -130,6 +130,10 @@ func TestRunPreviewDraftFailureClearsPanelWithoutClient(t *testing.T) {
 	cfg := store.Config{Model: "plain", Timeout: "12m"}
 	m := &Model{cfgBase: cfg, cfgForm: newConfigForm(cfg), status: api.Status{Language: "en"}}
 	v := ui.NewTester(func(c *ui.Context) { m.runPreviewPanel(c, lightPalette) }, 480, 750)
+	if err := v.Click(m.Text("routeAllResults")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
 	if !v.HasText("plain") {
 		t.Fatal(v.Texts())
 	}
@@ -159,9 +163,17 @@ func TestRunPreviewKeyboardAndLocales(t *testing.T) {
 		m := &Model{cfgBase: cfg, cfgForm: newConfigForm(cfg), status: api.Status{Language: lang}}
 		v := ui.NewTester(func(c *ui.Context) { m.runPreviewPanel(c, lightPalette) }, 480, 750)
 		v.Key(0, ui.KeyTab)
+		v.Key(0, ui.KeyTab)
 		v.Type("org/app")
 		v.Key(0, ui.KeyTab)
 		v.Type("alex")
+		v.Frame()
+		if !v.HasText("personal") || v.HasText("45m0s") {
+			t.Fatal(v.Texts())
+		}
+		if err := v.Click(m.Text("routeAllResults")); err != nil {
+			t.Fatal(err)
+		}
 		v.Frame()
 		if m.runPreviewRepo != "org/app" || m.runPreviewAuthor != "alex" || !v.HasText("personal") || !v.HasText("6") || !v.HasText("45m0s") || m.cfgDirty {
 			t.Fatalf("%s: %q, %q, %q", lang, m.runPreviewRepo, m.runPreviewAuthor, v.Texts())
