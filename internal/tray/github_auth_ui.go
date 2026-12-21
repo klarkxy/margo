@@ -297,6 +297,10 @@ func (m *Model) runGitHubAuthMutation(op func(context.Context) (api.GitHubAuthSt
 		m.ghAuth.busy = false
 		if err != nil {
 			m.ghAuth.actionErr = err.Error()
+			if m.ghAuth.status.WebLogin.InProgress() && !m.ghAuth.pollingWeb {
+				m.ghAuth.pollingWeb = true
+				go m.pollGitHubWebLogin(m.ghAuth.gen)
+			}
 			m.mu.Unlock()
 			return nil
 		}
