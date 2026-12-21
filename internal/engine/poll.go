@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -444,7 +445,15 @@ func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time, versions map
 			continue
 		}
 		key := state.NewPRKey(res.Owner, res.RepoName, pull.Number)
-		if e.prs[key] != nil && versions[key] != e.pullVersion(key) {
+		pr := e.prs[key]
+		if pr != nil && versions[key] != e.pullVersion(key) {
+			continue
+		}
+		// An unchanged list response must not supersede a slower detail read.
+		if pr != nil && pr.detail != nil && e.preparing[key.FullName()] == pr.detail &&
+			!pr.verificationPending && pr.cleanup == nil &&
+			(pull.Title == "" || pull.Title == pr.title) && (pull.HTMLURL == "" || pull.HTMLURL == pr.htmlURL) &&
+			reflect.DeepEqual(pr.obs, openObservation(pr.obs, pull, now)) {
 			continue
 		}
 		e.observeOpenPull(key, pull, now)

@@ -30,7 +30,7 @@ func (tr lateTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func TestLatePreflightSuccess(t *testing.T) {
-	for _, change := range []string{"cancel", "head", "config", "pause-resume"} {
+	for _, change := range []string{"unchanged", "draft", "cancel", "head", "config", "pause-resume"} {
 		t.Run(change, func(t *testing.T) {
 			h := newHarness(t)
 			h.cfg.Watch.Debounce = "1ms"
@@ -38,9 +38,11 @@ func TestLatePreflightSuccess(t *testing.T) {
 			if change == "head" {
 				next = "bbb222"
 			}
+			observed := openPull(1, "me", next)
+			observed.Draft = change == "draft"
 			h.watcher.results = []watch.Result{
 				pullResult("o/r", "o", "r", openPull(1, "me", "aaa111")),
-				pullResult("o/r", "o", "r", openPull(1, "me", next)),
+				pullResult("o/r", "o", "r", observed),
 			}
 			started := make(chan struct{})
 			release := make(chan struct{})
@@ -95,7 +97,7 @@ func TestLatePreflightSuccess(t *testing.T) {
 				if err := h.engine.Cancel(h.ctx, key); err != nil {
 					t.Fatal(err)
 				}
-			case "head":
+			case "head", "draft", "unchanged":
 				h.advance(10 * time.Minute)
 				h.releasePoll()
 			case "config":
@@ -117,8 +119,17 @@ func TestLatePreflightSuccess(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("late preflight was not processed")
 			}
+			if change == "unchanged" {
+				allowFresh()
+				a := h.awaitStarted()
+				h.finishAndWait(a.ID, successResult(next))
+				if reads.Load() != 1 || len(h.engine.Attempts("", 10)) != 1 {
+					t.Fatalf("detail GETs=%d attempts=%d, want 1 each", reads.Load(), len(h.engine.Attempts("", 10)))
+				}
+				return
+			}
 			assertNoClaim(t, h)
-			if change == "cancel" {
+			if change == "draft" || change == "cancel" {
 				return
 			}
 			allowFresh()
