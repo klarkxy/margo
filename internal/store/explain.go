@@ -96,6 +96,19 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		priority, prioSource, prioExplicit = cfg.ProcessPriority, "config", cfg.ProcessPriority
 	}
 	add("process_priority", priority, prioSource, prioExplicit)
+	for _, setting := range []struct{ key, value, fallback string }{
+		{"snapshot_backend", cfg.SnapshotBackend, "worktree"},
+		{"layerfs.command", cfg.LayerFS.Command, "layerfs"},
+		{"layerfs.wsl_distro", cfg.LayerFS.WSLDistro, "(default)"},
+		{"layerfs.sync_timeout", cfg.LayerFS.SyncTimeout, "60s"},
+		{"layerfs.call_timeout", cfg.LayerFS.CallTimeout, "15s"},
+	} {
+		if setting.value == "" {
+			add(setting.key, setting.fallback, "default", "")
+		} else {
+			add(setting.key, setting.value, "config", setting.value)
+		}
+	}
 
 	add("timeout", duration(run.Timeout, "no limit"), run.TimeoutSource, run.TimeoutExplicit)
 	add("idle_timeout", duration(run.IdleTimeout, "no limit"), run.IdleSource, run.IdleExplicit)

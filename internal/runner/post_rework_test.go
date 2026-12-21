@@ -37,6 +37,7 @@ func TestValidatePRRequest(t *testing.T) {
 	for _, req := range []PRRequest{
 		{Plan: "missing"},
 		{Intensity: "extreme"},
+		{SnapshotBackend: "invalid"},
 		{Timeout: "not-a-duration"},
 		{Timeout: "-1s"},
 		{Model: "provider/"},
@@ -44,6 +45,9 @@ func TestValidatePRRequest(t *testing.T) {
 		if err := ValidatePRRequest(store.Config{}, req); !errors.Is(err, ErrUsage) {
 			t.Fatalf("ValidatePRRequest(%#v) error %v", req, err)
 		}
+	}
+	if err := ValidatePRRequest(store.Config{}, PRRequest{SnapshotBackend: "layerfs-strict"}); err != nil {
+		t.Fatal(err)
 	}
 	if err := ValidatePRRequest(store.Config{}, PRRequest{Intensity: store.IntensityHeavy}); err != nil {
 		t.Fatal(err)

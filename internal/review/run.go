@@ -107,10 +107,23 @@ func (opts Options) checkpointEndpoint() string {
 }
 
 func Run(ctx context.Context, opts Options) (Result, error) {
+	result, err := runReview(ctx, opts)
+	if opts.Input != nil {
+		if failure := opts.Input.Snapshot.Err(); failure != nil {
+			return Result{}, failure
+		}
+	}
+	return result, err
+}
+
+func runReview(ctx context.Context, opts Options) (Result, error) {
 	started := time.Now()
 	parent := ctx
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
+	if opts.Input != nil && opts.Input.Snapshot != nil {
+		defer opts.Input.Snapshot.Bind(cancel)()
+	}
 	var budget *timeBudget
 	if opts.Timeout > 0 {
 		budget = newTimeBudget(parent, opts.Timeout, cancel)
@@ -168,7 +181,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	fingerprint := ComputeInputFingerprint(common, opts, groups, fastPath)
 	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
 
-	toolset := tools.All(tools.Env{RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()})
+	toolset := tools.All(tools.Env{Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()})
 	usageByAgent := map[string]llm.Usage{}
 	var usageMu sync.Mutex
 	addUsage := func(name string, usage llm.Usage) {
