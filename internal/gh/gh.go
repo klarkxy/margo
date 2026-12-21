@@ -40,6 +40,10 @@ type Client struct {
 	verifiedLogin    string
 	verifiedToken    string
 	identityVerified bool
+	viewer           Identity
+	viewerToken      string
+	viewerDate       time.Time
+	viewerReceived   time.Time
 
 	mu            sync.Mutex
 	rateRemaining int
@@ -712,9 +716,16 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 }
 
 func (c *Client) do(ctx context.Context, method, path string, payload any, out any) error {
+	return c.doWithDate(ctx, method, path, payload, out, nil)
+}
+
+func (c *Client) doWithDate(ctx context.Context, method, path string, payload any, out any, date *time.Time) error {
 	status, header, data, err := c.doRaw(ctx, method, path, payload, nil)
 	if err != nil {
 		return err
+	}
+	if date != nil {
+		*date, _ = http.ParseTime(header.Get("Date"))
 	}
 	if status < 200 || status >= 300 {
 		return parseAPIError(method, path, status, header, data, c.currentToken())
@@ -1305,11 +1316,37 @@ type Identity struct {
 }
 
 func (c *Client) CurrentIdentity(ctx context.Context) (Identity, error) {
+	token := c.currentToken()
 	var user Identity
-	if err := c.do(ctx, http.MethodGet, "/user", nil, &user); err != nil {
+	var date time.Time
+	if err := c.doWithDate(ctx, http.MethodGet, "/user", nil, &user, &date); err != nil {
 		return Identity{}, err
 	}
+	c.identityMu.Lock()
+	c.viewer, c.viewerToken = user, token
+	c.viewerDate, c.viewerReceived = date, time.Now()
+	c.identityMu.Unlock()
 	return user, nil
+}
+
+// ViewerTime estimates GitHub time from the identity response and monotonic elapsed time.
+func (c *Client) ViewerTime(login string) time.Time {
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	if c.viewerDate.IsZero() || !strings.EqualFold(c.viewer.Login, login) || c.viewerToken != c.currentToken() {
+		return time.Time{}
+	}
+	return c.viewerDate.Add(time.Since(c.viewerReceived)).UTC().Truncate(time.Second)
+}
+
+// ViewerID reuses discovery's /user response only for its original credential.
+func (c *Client) ViewerID(login string) int64 {
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	if login == "" || !strings.EqualFold(c.viewer.Login, login) || c.viewerToken != c.currentToken() {
+		return 0
+	}
+	return c.viewer.ID
 }
 
 func (c *Client) CurrentUser(ctx context.Context) (string, error) {

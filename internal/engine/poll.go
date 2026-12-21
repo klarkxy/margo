@@ -444,6 +444,7 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 	e.watcher.ReconcileDone(watched, openNow, vanishedSet, unwatchedSet, failed)
 	e.watcher.RecordPoll(ctx, *outcome)
 	e.schedulePoll(ctx)
+	e.startReplies()
 	e.decideAndDispatch(nil)
 }
 

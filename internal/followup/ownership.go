@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
@@ -28,6 +29,7 @@ type Thread struct {
 	PR                            state.PRKey
 	PublisherID, ReviewID, RootID int64
 	DraftID                       string
+	PostedAt                      time.Time
 	Finding                       finding.Finding
 	TechnicalStatus               string
 	DiscussionClosed              bool

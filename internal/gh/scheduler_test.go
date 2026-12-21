@@ -191,7 +191,7 @@ func TestSharedReadLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		order := make(chan ReadClass, 6)
-		for _, k := range []ReadClass{ReadPoll, ReadPoll, ReadCI, ReadPrepare, ReadInteractive} {
+		for _, k := range []ReadClass{ReadFollowup, ReadPoll, ReadPoll, ReadCI, ReadPrepare, ReadInteractive} {
 			go func() {
 				done, e := take(WithReadClass(ctx, k))
 				if e != nil {
@@ -205,10 +205,10 @@ func TestSharedReadLifecycle(t *testing.T) {
 		synctest.Wait()
 		release(200, nil, nil)
 		var got []ReadClass
-		for range 5 {
+		for range 6 {
 			got = append(got, <-order)
 		}
-		if !slices.Equal(got, []ReadClass{ReadInteractive, ReadPrepare, ReadCI, ReadPoll, ReadPoll}) {
+		if !slices.Equal(got, []ReadClass{ReadInteractive, ReadPrepare, ReadCI, ReadPoll, ReadPoll, ReadFollowup}) {
 			t.Fatal(got)
 		}
 		release, err = take(ctx)
