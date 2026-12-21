@@ -257,8 +257,18 @@ func (env Env) metadataJSON(ctx context.Context, name string, raw json.RawMessag
 			page.Truncated, page.Next = true, line
 		}
 	}
-	// Account for the envelope and cursor after encoding complete rows.
+	// A range page must fit the summary and at least one complete line count.
+	minimum := 0
+	if name == "file_stats" {
+		minimum = 1
+		if d.start > 0 && d.start <= d.end {
+			minimum++
+		}
+	}
 	for {
+		if len(page.Items) < minimum {
+			return nil, agent.ErrReadBudget
+		}
 		out, err := json.Marshal(page)
 		if len(out) <= env.cap() {
 			return out, err

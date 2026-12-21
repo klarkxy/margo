@@ -123,3 +123,69 @@ func TestPTCBlameCursor(t *testing.T) {
 		t.Fatalf("unusable budget: %s %v", data, err)
 	}
 }
+
+func TestPTCStatsCursor(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "a.txt", "a\nb\nc\n")
+	set := All(Env{RepoDir: dir})
+	for _, limit := range []int{64, 200, 251, 252, 300, 512} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			host := agent.RunConfig{Tools: set, ToolOutputCap: limit}.PTCHost()
+			for start := 0; start <= 3; {
+				args := `{"path":"a.txt"}`
+				if start > 0 {
+					args = fmt.Sprintf(`{"path":"a.txt","start_line":%d,"end_line":3}`, start)
+				}
+				raw, err := host.Call(t.Context(), "file_stats", []byte(args))
+				if limit < 200 || start == 1 && limit < 252 {
+					if err != agent.ErrReadBudget || raw != nil {
+						t.Fatalf("start=%d expected budget error, got %s %v", start, raw, err)
+					}
+					if start == 0 {
+						start++
+						continue
+					}
+					return
+				}
+				var p metadataPage
+				if err != nil || len(raw) > limit || json.Unmarshal(raw, &p) != nil || len(p.Items) == 0 {
+					t.Fatalf("start=%d %s %v", start, raw, err)
+				}
+				for _, row := range p.Items {
+					if row.Path != "a.txt" || row.Version != "head" || row.Kind != "file_stats" {
+						t.Fatal(string(raw))
+					}
+				}
+				stats := p.Items[0].Stats
+				if stats == nil || stats.Lines != 3 || stats.Bytes != 6 {
+					t.Fatal(string(raw))
+				}
+				if start == 0 {
+					if len(p.Items) != 1 || p.Truncated || p.Next != 0 {
+						t.Fatal(string(raw))
+					}
+					start++
+					continue
+				}
+				if len(p.Items) < 2 {
+					t.Fatal(string(raw))
+				}
+				for _, row := range p.Items[1:] {
+					if row.Line != start || row.Characters == nil || *row.Characters != 1 {
+						t.Fatal(string(raw))
+					}
+					start++
+				}
+				if start > 3 {
+					if start != 4 || p.Truncated || p.Next != 0 {
+						t.Fatal(string(raw))
+					}
+					return
+				}
+				if !p.Truncated || p.Next != start {
+					t.Fatal(string(raw))
+				}
+			}
+		})
+	}
+}
