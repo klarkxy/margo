@@ -14,10 +14,13 @@ import (
 )
 
 const (
-	maxCode  = 64 << 10
-	maxBytes = 1 << 20
-	maxDepth = 32
-	maxStack = 256
+	maxCode       = 64 << 10
+	maxBytes      = 1 << 20
+	maxDepth      = 32
+	maxStack      = 256
+	maxStoreKey   = 128
+	maxStoreValue = 64 << 10
+	maxStores     = 64
 )
 
 type Request struct {
@@ -42,11 +45,13 @@ type Result struct {
 	Stores  map[string]json.RawMessage
 	Partial bool
 	Failed  []string
+	Missing bool `json:"Missing,omitempty"`
 }
 
 type Error struct {
 	Kind, Tool   string
 	Line, Column int
+	Missing      bool `json:"Missing,omitempty"`
 }
 
 func (e *Error) Error() string {
@@ -81,6 +86,12 @@ func failure(kind string, frames []goja.StackFrame) *Error {
 // Each runtime belongs to the calling goroutine. Interrupt alone cannot stop
 // native functions. Hard time and memory limits require worker supervision.
 func Run(req Request, host Host) (Result, *Error) {
+	return RunWithState(req, host, nil)
+}
+
+// RunWithState reads a host snapshot after checking this run's writes.
+// The caller keeps state immutable during execution. Only writes are returned in Stores.
+func RunWithState(req Request, host Host, state map[string]json.RawMessage) (result Result, runErr *Error) {
 	if len(req.Code) > maxCode || len(req.Inputs) > maxBytes {
 		return Result{}, failure("limit", nil)
 	}
@@ -105,7 +116,7 @@ func Run(req Request, host Host) (Result, *Error) {
 	vm := goja.New()
 	vm.SetParserOptions(parser.WithDisableSourceMaps)
 	vm.SetMaxCallStackSize(maxStack)
-	s := &execution{vm: vm, host: host, remaining: maxBytes, readBytes: maxBytes, result: Result{Stores: make(map[string]json.RawMessage)}}
+	s := &execution{vm: vm, host: host, state: state, remaining: maxBytes, readBytes: maxBytes, result: Result{Stores: make(map[string]json.RawMessage)}}
 	s.parse, _ = goja.AssertFunction(vm.Get("JSON").ToObject(vm).Get("parse"))
 	s.keys, _ = goja.AssertFunction(vm.Get("Object").ToObject(vm).Get("keys"))
 	s.objectProto = vm.NewObject().Prototype()
@@ -126,6 +137,11 @@ func Run(req Request, host Host) (Result, *Error) {
 		vm.Set(name, fn)
 	}
 	firstRejection := trackRejections(vm)
+	defer func() {
+		if runErr != nil {
+			runErr.Missing = s.result.Missing
+		}
+	}()
 	value, err := vm.RunProgram(program)
 	if s.err != nil {
 		return Result{}, s.err
@@ -161,6 +177,7 @@ type execution struct {
 	vm                      *goja.Runtime
 	host                    Host
 	parse, keys             goja.Callable
+	state                   map[string]json.RawMessage
 	objectProto, arrayProto *goja.Object
 	remaining, readBytes    int
 	result                  Result
@@ -176,26 +193,38 @@ func (s *execution) abort(kind, tool string) goja.Value {
 
 func (s *execution) call(name string, c goja.FunctionCall) goja.Value {
 	v := c.Argument(0)
+	limit := maxBytes
 	var key string
 	if name == "store" || name == "load" {
 		k, ok := v.(goja.String)
 		if !ok || k.Length() == 0 {
 			return s.abort("value", name)
 		}
-		if k.Length() > 1024 {
+		if k.Length() > maxStoreKey {
 			return s.abort("limit", name)
 		}
 		if !validString(k) {
 			return s.abort("value", name)
 		}
 		key = k.String()
+		if len(key) > maxStoreKey {
+			return s.abort("limit", name)
+		}
 		if name == "load" {
 			raw, ok := s.result.Stores[key]
 			if !ok {
+				raw, ok = s.state[key]
+			}
+			if !ok {
+				s.result.Missing = true
 				return goja.Undefined()
+			}
+			if len(raw) > maxStoreValue {
+				return s.abort("limit", name)
 			}
 			return s.fromJSON(raw, name)
 		}
+		limit = maxStoreValue
 		v = c.Argument(1)
 	}
 	// Getters may emit recursively or throw a catchable JS exception.
@@ -208,7 +237,7 @@ func (s *execution) call(name string, c goja.FunctionCall) goja.Value {
 			}
 		}()
 	}
-	raw, kind := s.encode(v)
+	raw, kind := s.encode(v, limit)
 	if kind != "" {
 		return s.abort(kind, name)
 	}
@@ -221,6 +250,9 @@ func (s *execution) call(name string, c goja.FunctionCall) goja.Value {
 		if name == "emit" {
 			s.result.Emits[slot] = raw
 		} else {
+			if _, exists := s.result.Stores[key]; !exists && len(s.result.Stores) >= maxStores {
+				return s.abort("limit", name)
+			}
 			s.result.Stores[key] = raw
 		}
 		return goja.Undefined()

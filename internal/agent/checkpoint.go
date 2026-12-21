@@ -8,6 +8,7 @@ import (
 )
 
 type TurnCheckpoint struct {
+	PTC                 *PTCSnapshot   `json:"ptc,omitempty"`
 	Model               string         `json:"model,omitempty"`
 	CompletedTurns      int            `json:"completed_turns"`
 	BaseHistoryLen      int            `json:"base_history_len"`
