@@ -61,6 +61,7 @@ func restoreOwnerEntries[V any](staged, current map[string]V, owner string) map[
 func (w *Watcher) StageDiscovery() (*Watcher, func(*PollOutcome) bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	baseRound := w.discovery.round
 	copy := &Watcher{
 		github: w.github, now: w.now, logf: w.logf, wake: func() {}, openRepos: w.openRepos,
 		readTimeout: w.readTimeout, pullTimeout: w.pullTimeout, roundBudget: w.roundBudget, probeReserve: w.probeReserve,
@@ -84,7 +85,10 @@ func (w *Watcher) StageDiscovery() (*Watcher, func(*PollOutcome) bool) {
 	return copy, func(outcome *PollOutcome) bool {
 		w.ownersMu.Lock()
 		defer w.ownersMu.Unlock()
-		if w.GitHub() != copy.github || (copy.discovery.round != nil && !copy.discovery.round.Valid()) {
+		w.mu.Lock()
+		stale := w.discovery.round != baseRound || w.github != copy.github
+		w.mu.Unlock()
+		if stale || (copy.discovery.round != nil && !copy.discovery.round.Valid()) {
 			return false
 		}
 		for owner, value := range owners.pending {
@@ -119,7 +123,7 @@ func (w *Watcher) StageDiscovery() (*Watcher, func(*PollOutcome) bool) {
 		}
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		if w.github != copy.github || (copy.discovery.round != nil && !copy.discovery.round.Valid()) {
+		if w.discovery.round != baseRound || w.github != copy.github || (copy.discovery.round != nil && !copy.discovery.round.Valid()) {
 			return false
 		}
 		if w.user != copy.user {

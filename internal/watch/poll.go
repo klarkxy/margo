@@ -126,6 +126,9 @@ func (w *Watcher) PollDiscoveryOnly(ctx context.Context, cfg store.Config) error
 	if err != nil {
 		return err
 	}
+	// A paused refresh always enumerates from scratch, with the same
+	// duplicate checks as a normal poll and no resumable output.
+	ctx = gh.WithRepoProgress(ctx, make(gh.RepoProgress))
 	w.refreshDiscoveredRepos(ctx, cfg, nil, w.openRepos)
 	if w.ProbeAccess(ctx, cfg) {
 		w.refreshDiscoveredRepos(ctx, cfg, nil, w.openRepos)
@@ -135,6 +138,9 @@ func (w *Watcher) PollDiscoveryOnly(ctx context.Context, cfg store.Config) error
 	if !w.currentLocked(checkFor(ctx)) {
 		return context.Canceled
 	}
+	// This generation enumerated from scratch. Its predecessor cannot resume.
+	w.discovery.progress = nil
+	w.discovery.progressIdentity = nil
 	w.discovery.force = false
 	w.initialAccessProbed = true
 	return ctx.Err()

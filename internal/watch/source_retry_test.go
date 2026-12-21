@@ -190,7 +190,7 @@ func TestSlowOwnerPages(t *testing.T) {
 				}
 				time.Sleep(2 * time.Minute)
 				roundPoll(t, w, cfg)
-				if mode == "retry" && (first.Load() != 1 || second.Load() != 1 || w.DiscoverySnapshot().LastFullCoverageAt.IsZero()) {
+				if mode == "retry" && (first.Load() != 2 || second.Load() != 1 || w.DiscoverySnapshot().LastFullCoverageAt.IsZero()) {
 					t.Fatal("first due retry did not complete coverage")
 				}
 				if mode != "retry" && (first.Load() != 2 || second.Load() != 0) {
@@ -303,15 +303,24 @@ func TestOwnerCursor(t *testing.T) {
 				if mode == "server" && (unavailable || !s.LastFullCoverageAt.IsZero()) {
 					t.Fatal("503 incorrectly accepted")
 				}
-				if (mode == "boundary" || mode == "server") && s.LastFullCoverageAt.IsZero() {
+				if mode == "force" && len(pages) < count {
+					t.Fatalf("force lost recovery budget: %v", pages)
+				}
+				for retry := 0; retry < 2 && s.LastFullCoverageAt.IsZero(); retry++ {
 					time.Sleep(2 * time.Minute)
 					roundPoll(t, w, cfg)
 					s = w.DiscoverySnapshot()
 				}
-				if len(pages) != count || len(s.Repositories) != count || s.LastFullCoverageAt.IsZero() || s.Scans[fmt.Sprintf("owner/r%d", count)].State != "success" {
+				t.Logf("including prefix checks %v", pages)
+				if len(pages) != count+before || len(s.Repositories) != count || s.LastFullCoverageAt.IsZero() || s.Scans[fmt.Sprintf("owner/r%d", count)].State != "success" {
 					t.Fatalf("incomplete: pages=%v owner=%s", pages, s.Owners["owner"].State)
 				}
-				for i, n := range pages {
+				for i, n := range pages[count:] {
+					if n != before-i {
+						t.Fatalf("wrong prefix check: %v", pages)
+					}
+				}
+				for i, n := range pages[:count] {
 					if n != i+1 {
 						t.Fatalf("restarted: %v", pages)
 					}

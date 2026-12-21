@@ -261,6 +261,12 @@ type RepoProgress map[string]repoCursor
 type repoCursor struct {
 	source RepoSource
 	next   string
+	pages  []repoPage
+	verify int
+}
+type repoPage struct {
+	path, next string
+	start, end int
 }
 type repoProgressKey struct{}
 
@@ -281,20 +287,35 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 		}
 		// A superseded poll must never append into its parent's saved prefix.
 		src.Repos = slices.Clone(src.Repos)
+		cursor.pages = slices.Clone(cursor.pages)
+		if path != "" {
+			cursor.verify = len(cursor.pages)
+		}
 	}
-	for path != "" {
-		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
+	seen := make(map[string]bool, len(src.Repos))
+	for _, repo := range src.Repos {
+		seen[strings.ToLower(repo.FullName)] = true
+	}
+	// Offset pages can shift between rounds. Finish the tail first, then
+	// re-read saved pages in reverse order, ending with the first page.
+	for path != "" || cursor.verify > 0 {
+		request := path
+		if path == "" {
+			request = cursor.pages[cursor.verify-1].path
+		}
+		status, header, data, err := c.doRaw(ctx, http.MethodGet, request, nil, nil)
 		if err != nil {
 			failure, _ := ReadFailureOf(err)
 			retryable := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReadHeld) || IsLocalRateReserve(err) || resumed && (failure.Kind == ReadServer || failure.Kind == ReadRateLimit)
 			if progress != nil && src.Pages > 0 && retryable {
-				progress[first] = repoCursor{src, path}
+				cursor.source, cursor.next = src, path
+				progress[first] = cursor
 			}
 			src.failed(ctx, err)
 			return src
 		}
 		if status != http.StatusOK {
-			src.failed(ctx, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken()))
+			src.failed(ctx, parseAPIError(http.MethodGet, request, status, header, data, c.currentToken()))
 			return src
 		}
 		var payload []struct {
@@ -306,15 +327,38 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 			src.failed(ctx, errors.New("invalid GitHub repository page"))
 			return src
 		}
+		page := make([]Repo, 0, len(payload))
 		for _, r := range payload {
 			if r.FullName == "" {
 				src.failed(ctx, errors.New("missing repository full name"))
 				return src
 			}
-			src.Repos = append(src.Repos, Repo{Name: r.Name, FullName: r.FullName, Fork: r.Fork, Archived: r.Archived, Disabled: r.Disabled, Private: r.Private})
+			page = append(page, Repo{Name: r.Name, FullName: r.FullName, Fork: r.Fork, Archived: r.Archived, Disabled: r.Disabled, Private: r.Private})
 		}
+		next := linkNext(header)
+		if path == "" {
+			saved := cursor.pages[cursor.verify-1]
+			if saved.next != next || !slices.Equal(src.Repos[saved.start:saved.end], page) {
+				src.failed(ctx, errors.New("repository page changed during resume"))
+				return src
+			}
+			cursor.verify--
+			continue
+		}
+		if progress != nil {
+			for _, repo := range page {
+				key := strings.ToLower(repo.FullName)
+				if seen[key] {
+					src.failed(ctx, errors.New("duplicate repository in listing"))
+					return src
+				}
+				seen[key] = true
+			}
+			cursor.pages = append(cursor.pages, repoPage{path, next, len(src.Repos), len(src.Repos) + len(page)})
+		}
+		src.Repos = append(src.Repos, page...)
 		src.Pages++
-		path = linkNext(header)
+		path = next
 		if !nextPage(path, src.Pages+1) {
 			src.failed(ctx, fmt.Errorf("invalid next repository page after %d", src.Pages))
 			return src
