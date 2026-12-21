@@ -3,6 +3,7 @@ package gh
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -40,4 +41,17 @@ func (c *Client) CanRecheck(ctx context.Context, pr PR, reply PullComment) (bool
 	return result.User.ID == reply.AuthorID && strings.EqualFold(result.User.Login, login) &&
 		(result.User.Type == "" || result.User.Type == "User") &&
 		(result.Role == "maintain" || result.Role == "admin"), nil
+}
+
+// PullCommentDeleted confirms a gap in an otherwise accessible PR's comment
+// list. A successful lookup proves presence only, never thread ownership.
+func (c *Client) PullCommentDeleted(ctx context.Context, repo string, id int64) (bool, error) {
+	path := fmt.Sprintf("/repos/%s/pulls/comments/%d", repo, id)
+	var comment pullCommentPayload
+	err := c.do(WithReadClass(ctx, ReadFollowup), http.MethodGet, path, nil, &comment)
+	var api *APIError
+	if errors.As(err, &api) && api.Status == http.StatusNotFound {
+		return true, nil
+	}
+	return false, err
 }

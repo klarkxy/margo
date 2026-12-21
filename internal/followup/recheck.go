@@ -115,7 +115,32 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 			}
 			return cmp.Compare(a.ID, b.ID)
 		})
+		// Offset pagination can skip a live row after an earlier deletion. Share
+		// one probe per missing ID and retry from a fresh PR snapshot next poll.
+		deleted := make(map[int64]bool)
 		for _, row := range rows {
+			incomplete := false
+			for _, id := range []int64{row.InReplyToID, row.ID} {
+				if _, present := current[id]; present {
+					continue
+				}
+				incomplete = true
+				if _, checked := deleted[id]; !checked {
+					gone, err := c.PullCommentDeleted(ctx, k.FullName(), id)
+					deleted[id] = gone
+					if err != nil {
+						readErr = errors.Join(readErr, err)
+					}
+				}
+				if deleted[id] {
+					delete(b.Pending, row.ID)
+					dirty = true
+					break
+				}
+			}
+			if incomplete {
+				continue
+			}
 			r := current[row.ID]
 			thread, ok := live.Lookup(r)
 			delete(b.Pending, row.ID)
