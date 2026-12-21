@@ -9,6 +9,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 // Only the actor changes membership. A PR can leave a shared read without
@@ -24,6 +25,7 @@ type checkMember struct {
 }
 
 type checkFlight struct {
+	fresh   bool
 	cancel  context.CancelFunc
 	members map[*prState]checkMember
 }
@@ -133,7 +135,10 @@ func (e *Engine) joinCheck(p *prState) {
 			w.active = make(map[checkKey]*checkFlight)
 		}
 		ctx, cancel := context.WithCancel(e.readContext(e.bgCtx))
-		f = &checkFlight{cancel: cancel, members: make(map[*prState]checkMember)}
+		if p.refreshChecks {
+			ctx = watch.WithFreshHeadChecks(ctx)
+		}
+		f = &checkFlight{fresh: p.refreshChecks, cancel: cancel, members: make(map[*prState]checkMember)}
 		w.active[key] = f
 		interval, pr, sha := policy.CheckInterval(e.settings.Interval), p.key, p.obs.HeadSHA
 		e.bgWG.Add(1)
@@ -194,6 +199,9 @@ func (e *Engine) finishChecks(key checkKey, f *checkFlight, result gh.ChecksStat
 			}
 		} else {
 			delete(e.loggedOnce, logKey)
+		}
+		if f.fresh {
+			p.refreshChecks = false
 		}
 		p.checks = policy.RecordChecks(p.checks, state, err, now)
 		p.checksSha = current.head

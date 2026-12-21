@@ -335,6 +335,11 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 	var att0 AttemptView
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
+		if att0ID == "" {
+			if history := eng.Attempts("", 1); len(history) > 0 {
+				att0ID = history[0].ID
+			}
+		}
 		v, ok := eng.Attempt(att0ID)
 		if ok && v.Outcome != "" {
 			att0 = v

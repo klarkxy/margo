@@ -122,7 +122,7 @@ func (pr PR) Matches(owner, repo string, number int) bool {
 func (pr PR) Pull() Pull {
 	return Pull{
 		Number: pr.Number, Title: pr.Title, Author: pr.Author, AuthorAssociation: pr.AuthorAssociation,
-		State: pr.State, HTMLURL: pr.HTMLURL, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef,
+		State: pr.State, HTMLURL: pr.HTMLURL, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef, BaseSHA: pr.BaseSHA,
 		Draft: pr.Draft, Locked: pr.Locked,
 		ReviewersKnown: pr.ReviewersKnown, RequestedReviewers: pr.RequestedReviewers,
 	}
@@ -715,6 +715,9 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	return status, header, data, err
 }
 
+// ErrResponseDecode marks a successful HTTP response with an unusable body.
+var ErrResponseDecode = errors.New("decode GitHub response")
+
 func (c *Client) do(ctx context.Context, method, path string, payload any, out any) error {
 	return c.doWithDate(ctx, method, path, payload, out, nil)
 }
@@ -722,6 +725,9 @@ func (c *Client) do(ctx context.Context, method, path string, payload any, out a
 func (c *Client) doWithDate(ctx context.Context, method, path string, payload any, out any, date *time.Time) error {
 	status, header, data, err := c.doRaw(ctx, method, path, payload, nil)
 	if err != nil {
+		if status == http.StatusOK && out != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrReadHeld) {
+			return fmt.Errorf("%w: %w", ErrResponseDecode, err)
+		}
 		return err
 	}
 	if date != nil {
@@ -734,7 +740,7 @@ func (c *Client) doWithDate(ctx context.Context, method, path string, payload an
 		return nil
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("decode GitHub response: %w", err)
+		return fmt.Errorf("%w: %w", ErrResponseDecode, err)
 	}
 	return nil
 }
@@ -1044,6 +1050,7 @@ type Pull struct {
 	HTMLURL            string    `json:"html_url"`
 	HeadSHA            string    `json:"head_sha"`
 	BaseRef            string    `json:"base_ref"`
+	BaseSHA            string    `json:"base_sha"`
 	Draft              bool      `json:"draft"`
 	Locked             bool      `json:"locked"`
 	ReviewersKnown     bool      `json:"reviewers_known"`
@@ -1063,7 +1070,8 @@ type PullsPage struct {
 }
 
 // v1 lost the distinction between an absent reviewer field and explicit [].
-const PullsCacheVersion = 2
+// v2 omitted the target commit used to validate a preflight.
+const PullsCacheVersion = 3
 
 type PullsCache struct {
 	Version int         `json:"version"`
@@ -1101,6 +1109,7 @@ type pullPayload struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
 	Base struct {
+		SHA string `json:"sha"`
 		Ref string `json:"ref"`
 	} `json:"base"`
 	RequestedReviewers []reviewerPayload `json:"requested_reviewers"`
@@ -1118,6 +1127,7 @@ func pullFromPayload(payload pullPayload) Pull {
 		HTMLURL:            payload.HTMLURL,
 		HeadSHA:            payload.Head.SHA,
 		BaseRef:            payload.Base.Ref,
+		BaseSHA:            payload.Base.SHA,
 		Draft:              payload.Draft,
 		Locked:             payload.Locked,
 		UpdatedAt:          payload.UpdatedAt,
