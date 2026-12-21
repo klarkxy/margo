@@ -1,6 +1,7 @@
 package state
 
 import (
+	"cmp"
 	"fmt"
 	"reflect"
 	"time"
@@ -16,6 +17,14 @@ type RecheckKey struct {
 	RootID    int64     `json:"root_id"`
 	CommentID int64     `json:"comment_id"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// CompareVersion orders replies independently of authorization and polling order.
+func (k RecheckKey) CompareVersion(other RecheckKey) int {
+	if n := k.UpdatedAt.Compare(other.UpdatedAt); n != 0 {
+		return n
+	}
+	return cmp.Compare(k.CommentID, other.CommentID)
 }
 
 // A push can consume a newer trigger without producing a standalone result.
@@ -51,7 +60,7 @@ func (doc *PRDoc) recheckIndex(key RecheckKey) int {
 		}
 		if row.Recheck != nil {
 			last := row.Recheck.Consumed
-			if last.RootID == key.RootID && last.DraftID == key.DraftID && (key.UpdatedAt.Before(last.UpdatedAt) || key.UpdatedAt.Equal(last.UpdatedAt) && key.CommentID <= last.CommentID) {
+			if last.RootID == key.RootID && last.DraftID == key.DraftID && key.CompareVersion(last) <= 0 {
 				return -1
 			}
 		}

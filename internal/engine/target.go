@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,8 +27,26 @@ type targetJob struct {
 }
 
 func targetKey(q followup.Recheck) state.RecheckKey {
-	t := q.Triggers[len(q.Triggers)-1]
-	return state.RecheckKey{FindingID: q.FindingID, DraftID: q.DraftID, Head: q.Head, RootID: q.RootID, CommentID: t.CommentID, UpdatedAt: t.UpdatedAt.UTC()}
+	return q.Key()
+}
+
+// Keep all groups for push evidence, but only the latest eligible version per
+// finding can run or commit a standalone result.
+func latestTargets(requests []followup.Recheck) []followup.Recheck {
+	latest := make(map[string]int)
+	var out []followup.Recheck
+	for _, q := range requests {
+		if i, ok := latest[q.FindingID]; ok {
+			if q.Key().CompareVersion(out[i].Key()) > 0 {
+				out[i] = q
+			}
+		} else {
+			latest[q.FindingID] = len(out)
+			out = append(out, q)
+		}
+	}
+	slices.SortFunc(out, func(a, b followup.Recheck) int { return a.Key().CompareVersion(b.Key()) })
+	return out
 }
 
 // Read the durable inbox again on normal dispatch and completion. Either may
@@ -72,6 +91,7 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 			return
 		}
 		viewer := c.ViewerID(e.me)
+		pr.rechecks = latestTargets(pr.rechecks)
 		for len(pr.rechecks) > 0 {
 			i := len(pr.rechecks) - 1
 			q := pr.rechecks[i]
@@ -129,9 +149,7 @@ func (e *Engine) finishTarget(pr *prState, ra *runningAttempt, result ExecResult
 		return
 	}
 	key := targetKey(job.request)
-	pending := e.pendingRechecks(pr.key)
-	for i := len(pending) - 1; i >= 0; i-- {
-		q := pending[i]
+	for _, q := range latestTargets(e.pendingRechecks(pr.key)) {
 		if q.FindingID != key.FindingID {
 			continue
 		}
@@ -153,7 +171,7 @@ func (e *Engine) finishTarget(pr *prState, ra *runningAttempt, result ExecResult
 
 func consumedRechecks(a Attempt, draft store.Draft) []state.RecheckKey {
 	var keys []state.RecheckKey
-	for _, q := range a.Pending {
+	for _, q := range latestTargets(a.Pending) {
 		for _, r := range draft.Rechecks {
 			if r.ID == q.FindingID {
 				keys = append(keys, targetKey(q))

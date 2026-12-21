@@ -50,6 +50,14 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			fmt.Fprint(w, `{"id":9,"login":"me"}`)
 			return
 		case "/repos/o/r/collaborators/alice/permission":
+			if n == 5 {
+				fmt.Fprint(w, `{`)
+				return
+			}
+			if n == 6 {
+				fmt.Fprint(w, `{"role_name":"maintain","user":{"id":43,"login":"alice"}}`)
+				return
+			}
 			if len(permissionBarrier) > 0 {
 				permissionBarrier[0]()
 			}
@@ -71,6 +79,25 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 		}
 		add(1, 0, 9, "root")
 		add(2, 0, 9, "root")
+		if n == 6 && r.URL.Path == "/repos/o/r/pulls/comments" {
+			w.Header().Set("Date", now.Add(11*time.Minute).Format(http.TimeFormat))
+			fmt.Fprint(w, `[]`)
+			return
+		}
+		if n >= 5 {
+			for _, r := range rows {
+				r["updated_at"] = now
+			}
+			add(29, 2, 43, cmd+"\nolder")
+			rows[len(rows)-1]["updated_at"] = now.Add(time.Minute)
+			add(25, 2, 42, cmd+"\nnewer")
+			rows[len(rows)-1]["updated_at"] = now.Add(8 * time.Minute)
+			w.Header().Set("Date", now.Add(10*time.Minute).Format(http.TimeFormat))
+			if err := json.NewEncoder(w).Encode(rows); err != nil {
+				t.Error(err)
+			}
+			return
+		}
 		add(11, 1, 42, []string{"ordinary", cmd + "\ncheck lock", cmd + "\nchanged", cmd, cmd}[n])
 		add(12, 1, 42, "@margo")
 		add(13, 1, 42, "/margo review")

@@ -335,3 +335,75 @@ func TestTargetFinishReplay(t *testing.T) {
 		})
 	}
 }
+
+func TestTargetDelayedAuthorization(t *testing.T) {
+	for _, phase := range []string{"before_dispatch", "during_attempt"} {
+		t.Run(phase, func(t *testing.T) {
+			h, c, actor, scan := setupRecheckInbox(t)
+			e := h.engine
+			k := state.NewPRKey("o", "r", 7)
+			scan(0)
+			before := e.book.PublishedPR(k)
+			enable := func() { e.executor = targetExecutor{h.exec} }
+			if phase == "during_attempt" {
+				actor(enable)
+			}
+			scan(5)
+			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
+			if err != nil || len(b.Pending[29]) == 0 || len(b.Rechecks) != 1 || b.Rechecks[0].ID != 25 {
+				t.Fatalf("initial inbox %+v %v", b.Rechecks, err)
+			}
+			if phase == "before_dispatch" {
+				actor(enable)
+			}
+			scan(6)
+			b, err = followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
+			if err != nil || len(b.Rechecks) != 2 || len(b.Pending[29]) != 0 {
+				t.Fatalf("retried inbox %+v %v", b.Rechecks, err)
+			}
+			a := h.awaitStarted()
+			actor(func() {
+				if q := e.prs[k].running.target.request; q.ID != 25 {
+					t.Errorf("dispatched %d instead of 25", q.ID)
+				}
+			})
+			if b.Rechecks[0].ID != 25 || b.Rechecks[1].ID != 29 {
+				t.Fatal("expected newer request persisted first")
+			}
+			keys := consumedRechecks(Attempt{Pending: b.Rechecks}, store.Draft{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen}}})
+			if len(keys) != 1 || keys[0].CommentID != 25 {
+				t.Fatalf("push watermark %+v", keys)
+			}
+			result := finding.Recheck{ID: "f2", Status: finding.RecheckOpen, Note: "new evidence"}
+			v := h.finishAndWait(a.ID, ExecResult{Rechecks: []finding.Recheck{result}, Usage: &state.Usage{Output: 17}})
+			if v.Outcome != state.OutcomeSucceeded {
+				t.Errorf("new result %s", v.Outcome)
+			}
+			q, _ := b.Request(25)
+			if got, ok := e.book.RecheckResult(k, targetKey(q)); !ok || got != result {
+				t.Error("new result lost")
+			}
+			after := e.book.PublishedPR(k)
+			if !reflect.DeepEqual(before.Drafts, after.Drafts) || !reflect.DeepEqual(before.Findings[0], after.Findings[0]) {
+				t.Fatal("baseline or other blocker changed")
+			}
+			actor(func() {
+				if len(e.pendingRechecks(k)) != 0 || len(e.watchStarts) != 1 {
+					t.Error("older trigger remained eligible")
+				}
+				if g, r := e.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 17 || r != 17 {
+					t.Error(g, r)
+				}
+			})
+			assertSingleFinishedEvent(t, h.store, a.ID)
+			h.expectNoStart()
+		})
+	}
+}
+func TestTargetMergedVersion(t *testing.T) {
+	at := time.Now().UTC()
+	q := followup.Recheck{Triggers: []followup.Trigger{{CommentID: 25, UpdatedAt: at}, {CommentID: 24, UpdatedAt: at}, {CommentID: 29, UpdatedAt: at.Add(-time.Minute)}}}
+	if got := targetKey(q).CommentID; got != 25 {
+		t.Fatalf("merged version = %d", got)
+	}
+}

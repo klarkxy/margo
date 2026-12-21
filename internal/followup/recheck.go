@@ -1,7 +1,6 @@
 package followup
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,6 +27,17 @@ type Trigger struct {
 	Body, Reason        string
 }
 
+func (q Recheck) Key() state.RecheckKey {
+	key := state.RecheckKey{FindingID: q.FindingID, DraftID: q.DraftID, RootID: q.RootID, Head: q.Head}
+	for i, t := range q.Triggers {
+		v := state.RecheckKey{CommentID: t.CommentID, UpdatedAt: t.UpdatedAt.UTC()}
+		if i == 0 || v.CompareVersion(key) > 0 {
+			key.CommentID, key.UpdatedAt = v.CommentID, v.UpdatedAt
+		}
+	}
+	return key
+}
+
 func (b Inbox) Request(commentID int64) (Recheck, bool) {
 	for _, q := range b.Rechecks {
 		for _, t := range q.Triggers {
@@ -42,12 +52,22 @@ func (b Inbox) Request(commentID int64) (Recheck, bool) {
 const mergeWindow = 5 * time.Minute
 
 func (b *Inbox) enqueue(thread Thread, head string, t Trigger) {
-	for i := len(b.Rechecks) - 1; i >= 0; i-- {
+	var group *Recheck
+	for i := range b.Rechecks {
 		q := &b.Rechecks[i]
-		if len(q.Triggers) > 0 && q.RootID == thread.RootID && q.PR == thread.PR && q.Head == head && t.UpdatedAt.Sub(q.Triggers[0].UpdatedAt).Abs() < mergeWindow {
-			q.Triggers = append(q.Triggers, t)
-			return
+		if len(q.Triggers) == 0 || q.RootID != thread.RootID || q.PR != thread.PR || q.Head != head || q.DraftID != thread.DraftID || q.FindingID != thread.Finding.ID {
+			continue
 		}
+		if slices.ContainsFunc(q.Triggers, func(old Trigger) bool { return t.UpdatedAt.Sub(old.UpdatedAt).Abs() >= mergeWindow }) {
+			continue
+		}
+		if group == nil || q.Key().CompareVersion(group.Key()) > 0 {
+			group = q
+		}
+	}
+	if group != nil {
+		group.Triggers = append(group.Triggers, t)
+		return
 	}
 	b.Rechecks = append(b.Rechecks, Recheck{ID: t.CommentID, RootID: thread.RootID, PR: thread.PR, FindingID: thread.Finding.ID, DraftID: thread.DraftID, Head: head, Triggers: []Trigger{t}})
 }
@@ -110,10 +130,7 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 			current[r.ID] = r
 		}
 		slices.SortFunc(rows, func(a, b gh.ReplyComment) int {
-			if n := a.UpdatedAt.Compare(b.UpdatedAt); n != 0 {
-				return n
-			}
-			return cmp.Compare(a.ID, b.ID)
+			return (state.RecheckKey{UpdatedAt: a.UpdatedAt, CommentID: a.ID}).CompareVersion(state.RecheckKey{UpdatedAt: b.UpdatedAt, CommentID: b.ID})
 		})
 		// Offset pagination can skip a live row after an earlier deletion. Share
 		// one probe per missing ID and retry from a fresh PR snapshot next poll.
