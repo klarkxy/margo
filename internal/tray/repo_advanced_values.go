@@ -3,6 +3,7 @@ package tray
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -18,25 +19,58 @@ func (m *Model) repoAdvancedValues(name string) repoAdvancedView {
 	// typo in a quota doesn't hide the model or revive a previous limit.
 	f := m.cfgForm
 	key := strings.ToLower(strings.TrimSpace(name))
-	f.RepoTokenInputs, f.RepoMaxLinesInputs = nil, nil
-	cfg, draftErr := f.toConfig(m.cfgBase)
-	err := draftErr
+	cfg := f.reviewDraft(m.cfgBase)
 	var repo store.RepoConfig
-	if ids := store.RepoIndices(store.Config{Repos: f.Repos}, name); len(ids) == 1 {
-		repo = f.Repos[ids[0]]
+	ids := store.RepoIndices(cfg, name)
+	if len(ids) == 1 {
+		repo = cfg.Repos[ids[0]]
 	}
+	var budgetErr, linesErr error
+	cfg.Watch.Limits.TokensPerDay, budgetErr = parseOptTokenBudget(f.LimitTokensPerDay, "watch.limits.tokens_per_day")
+	cfg.MaxLines, linesErr = parseOptInt(f.MaxLines, "max_lines")
 	var badTokens, badLines bool
 	if raw, ok := m.cfgForm.RepoTokenInputs[key]; ok {
 		n, e := parseOptTokenBudget(raw, "repos."+key+".tokens_per_day")
-		repo.TokensPerDay, badTokens = n, e != nil
+		badTokens = e != nil
+		if !badTokens {
+			repo.TokensPerDay = n
+		}
 	}
 	if raw, ok := m.cfgForm.RepoMaxLinesInputs[key]; ok {
 		n, e := parseOptInt(raw, "repos."+key+".max_lines")
-		repo.MaxLines, badLines = n, e != nil
+		badLines = e != nil
+		if !badLines {
+			repo.MaxLines = n
+		}
 	}
-	var p runPreview
-	if err == nil {
-		p, err = resolveRunPreview(cfg, store.RunScope{RepoName: name})
+	// Preserve precedence while an incomplete duration is being typed. Mask it
+	// only when that source wins over rules, models and repository overrides.
+	sanitize := func(raw *string) bool {
+		if *raw == "" {
+			return false
+		}
+		d, e := time.ParseDuration(*raw)
+		if e == nil && d >= 0 {
+			return false
+		}
+		*raw = "0s"
+		return true
+	}
+	badTimeout, badIdle := sanitize(&cfg.Timeout), sanitize(&cfg.IdleTimeout)
+	var localTimeout, localIdle bool
+	if len(ids) == 1 {
+		r := &cfg.Repos[ids[0]]
+		localTimeout, localIdle = sanitize(&r.Timeout), sanitize(&r.IdleTimeout)
+	}
+	p, err := resolveReviewFields(cfg, store.RunScope{RepoName: name}, true)
+	if p.Model.Value == "" && p.Model.Unknown == "" {
+		p.Model.Unknown = "repoAdvNoModel"
+	}
+	if badTimeout && p.Timeout.Source == "config" || localTimeout && strings.HasPrefix(p.Timeout.Source, "repos[") {
+		p.Timeout.Unknown = "repoAdvUnavailable"
+	}
+	if badIdle && p.IdleTimeout.Source == "config" || localIdle && strings.HasPrefix(p.IdleTimeout.Source, "repos[") {
+		p.IdleTimeout.Unknown = "repoAdvUnavailable"
 	}
 	invalid := m.Text("repoAdvUnavailable")
 	field := func(f previewField, value string) string {
@@ -96,7 +130,7 @@ func (m *Model) repoAdvancedValues(name string) repoAdvancedView {
 			budget = global
 		}
 	}
-	if badTokens {
+	if badTokens || budgetErr != nil {
 		budget, v.Budget = invalid, invalid
 	}
 	lines := m.Text("repoAdvNoLines")
@@ -104,15 +138,11 @@ func (m *Model) repoAdvancedValues(name string) repoAdvancedView {
 		lines = fmt.Sprintf(m.Text("repoAdvLines"), n)
 	}
 	v.MaxLines = lines + " · " + origin(repo.MaxLines > 0, cfg.MaxLines > 0)
-	if badLines {
+	if badLines || linesErr != nil && repo.MaxLines == 0 {
 		lines, v.MaxLines = invalid, invalid
 	}
 	inline := m.inlineMinSeverityLabel(store.InlineMinSeverityFor(cfg, &repo))
 	v.Inline = inline + " · " + origin(repo.InlineMinSeverity != "", cfg.InlineMinSeverity != "") + " · " + m.Text("repoAdvInlineHint")
-	if draftErr != nil {
-		budget, lines, inline = invalid, invalid, invalid
-		v.Budget, v.MaxLines, v.Inline = invalid, invalid, invalid
-	}
 	summary := func(text string, overrides ...bool) string {
 		count := 0
 		for _, set := range overrides {

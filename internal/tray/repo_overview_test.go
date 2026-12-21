@@ -368,6 +368,7 @@ func TestRepoOverviewActiveRevision(t *testing.T) {
 
 func TestRepoOverviewFilterRestoresSelection(t *testing.T) {
 	m, _ := overviewFixture(t, "en", "current")
+	m.SetExpanded("repo-advanced:orbit/core:resources", true)
 	v := ui.NewTester(m.View, 1164, 751)
 	v.Frame()
 	for _, filter := range []bool{true, false} {

@@ -3,6 +3,7 @@ package tray
 import (
 	"fmt"
 	"maps"
+	"strconv"
 	"strings"
 	"time"
 
@@ -138,13 +139,27 @@ func (m *Model) jumpToConfigField(key string) {
 			repoName = rest[:dot]
 			field = rest[dot+1:]
 		}
+		prefix := "repo-advanced:" + store.RepoKey(repoName) + ":"
 		switch field {
+		case "model", "intensity", "effort", "plan", "language":
+			m.SetExpanded(prefix+"model", true)
+		case "inline_min_severity":
+			m.SetExpanded(prefix+"inline", true)
 		case "timeout", "idle_timeout", "max_lines", "tokens_per_day":
-			m.SetExpanded("repo-advanced:"+store.RepoKey(repoName)+":resources", true)
+			m.SetExpanded(prefix+"resources", true)
 		}
 		m.openRepoList(repoName)
 		return
 	case strings.HasPrefix(key, "repos["):
+		index, ok := strings.CutSuffix(strings.TrimPrefix(key, "repos["), "].name")
+		if i, err := strconv.Atoi(index); ok && err == nil && i >= 0 && i < len(m.cfgForm.Repos) {
+			name := strings.TrimSpace(m.cfgForm.Repos[i].Name)
+			if len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, name)) > 1 {
+				m.focusConfigKey = ""
+			}
+			m.openRepoList(name)
+			return
+		}
 		m.focusConfigKey = ""
 		m.openRepoList("")
 		return

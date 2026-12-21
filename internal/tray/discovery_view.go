@@ -442,11 +442,25 @@ func (m *Model) inventoryDetails(c *ui.Context, pal palette, r api.WatchRepo) {
 	}
 }
 
+func (m *Model) moveRepoGroups(oldKey, newKey string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, group := range []string{"model", "resources", "inline"} {
+		id := "repo-advanced:" + oldKey + ":" + group
+		open := m.expanded[id]
+		delete(m.expanded, id)
+		if newKey != "" && open {
+			m.expanded["repo-advanced:"+newKey+":"+group] = true
+		}
+	}
+}
+
 func (m *Model) deleteRepoRule(idx int) {
 	key := store.RepoKey(m.cfgForm.Repos[idx].Name)
 	delete(m.cfgForm.RepoTokenInputs, key)
 	delete(m.cfgForm.RepoMaxLinesInputs, key)
 	delete(m.repoResolutions, key)
+	m.moveRepoGroups(key, "")
 	m.cfgForm.Repos = slices.Delete(m.cfgForm.Repos, idx, idx+1)
 	m.repoChoices = nil
 }

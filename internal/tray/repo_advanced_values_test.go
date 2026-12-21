@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -86,5 +87,33 @@ func TestRepoAdvancedValuesAndOrigins(t *testing.T) {
 				t.Fatalf("invalid timeout: %+v", v)
 			}
 		})
+	}
+}
+
+func TestRepoAdvancedPartialDraft(t *testing.T) {
+	const name = "org/app"
+	cfg := store.DefaultConfig()
+	cfg.Model = ""
+	cfg.Repos = []store.RepoConfig{{Name: name, Language: "ja", Plan: "groups", Timeout: "12m", MaxLines: 42, TokensPerDay: 900}, {Name: "org/other", IdleTimeout: "bad"}}
+	m := &Model{cfgBase: cfg, cfgForm: newConfigForm(cfg), status: api.Status{Language: "en"}}
+	v := m.repoAdvancedValues(name)
+	if v.FullModel != "" || v.Model != m.Text("repoAdvNoModel") || !strings.Contains(v.Language, "日本語") || !strings.Contains(v.Timeout, "12m") || !strings.Contains(v.Plan, m.Text("sourceRepoShort")) {
+		t.Fatalf("missing model hid resolved values: %+v", v)
+	}
+	f := &m.cfgForm
+	f.Model = "review"
+	f.Repos[0].Timeout = "10"
+	f.Concurrency = "bad"
+	partial := m.repoAdvancedValues(name)
+	if partial.FullModel != "review" || partial.Timeout != m.Text("repoAdvUnavailable") || partial.Language != v.Language || partial.Plan != v.Plan || partial.Budget != v.Budget || partial.MaxLines != v.MaxLines || partial.Inline != v.Inline {
+		t.Fatalf("partial draft hid unrelated settings: %+v", partial)
+	}
+	f.RepoTokenInputs = map[string]string{name: "5x"}
+	f.RepoMaxLinesInputs = map[string]string{name: "-8"}
+	if got := m.repoAdvancedValues(name).ResourceSummary; !strings.Contains(got, fmt.Sprintf(m.Text("repoAdvCount"), 3)) {
+		t.Fatal(got)
+	}
+	if f.Repos[0].Timeout != "10" || f.Repos[1].IdleTimeout != "bad" {
+		t.Fatal("preview changed draft")
 	}
 }

@@ -36,6 +36,19 @@ func resolveRunPreview(cfg store.Config, scope store.RunScope) (runPreview, erro
 	if err != nil {
 		return runPreview{}, fieldConfigError("watch", err)
 	}
+	p, err := resolveReviewFields(cfg, scope, false)
+	if err != nil {
+		return runPreview{}, err
+	}
+	jobSource := "default"
+	if cfg.Watch.JobTimeout != "" {
+		jobSource = "config"
+	}
+	p.JobTimeout = previewField{Value: watch.JobTimeout.String(), Source: jobSource}
+	return p, nil
+}
+
+func resolveReviewFields(cfg store.Config, scope store.RunScope, allowMissingModel bool) (runPreview, error) {
 	scope = previewScope(cfg, scope)
 	run, err := store.ResolveRunFor(cfg, scope)
 	if err != nil && run.ModelExplain == "default" {
@@ -43,7 +56,7 @@ func resolveRunPreview(cfg store.Config, scope store.RunScope) (runPreview, erro
 		// store.ExplainConfig, resolve unrelated fields without any model defaults.
 		var probe runPreview
 		probe.maskMissingContext(cfg, scope)
-		if probe.Model.Unknown == "" {
+		if !allowMissingModel && probe.Model.Unknown == "" {
 			return runPreview{}, fieldConfigError("model", err)
 		}
 		fallback := cfg
@@ -62,10 +75,6 @@ func resolveRunPreview(cfg store.Config, scope store.RunScope) (runPreview, erro
 	if !store.ValidIntensity(run.Intensity) {
 		return runPreview{}, fieldConfigError("intensity", fmt.Errorf("invalid intensity %q", run.Intensity))
 	}
-	jobSource := "default"
-	if cfg.Watch.JobTimeout != "" {
-		jobSource = "config"
-	}
 	p := runPreview{
 		Model:       previewField{Value: run.Model, Source: run.ModelExplain},
 		Effort:      previewField{Value: run.Effort, Source: run.EffortSource},
@@ -74,7 +83,6 @@ func resolveRunPreview(cfg store.Config, scope store.RunScope) (runPreview, erro
 		Language:    previewField{Value: run.Language, Source: run.LanguageSource},
 		Timeout:     previewField{Value: run.Timeout.String(), Source: run.TimeoutSource},
 		IdleTimeout: previewField{Value: run.IdleTimeout.String(), Source: run.IdleSource},
-		JobTimeout:  previewField{Value: watch.JobTimeout.String(), Source: jobSource},
 	}
 	p.maskMissingContext(cfg, scope)
 	if p.Model.Unknown != "" {

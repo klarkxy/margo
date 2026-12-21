@@ -2,6 +2,7 @@ package tray
 
 func init() {
 	registerPoolsRoutesStrings("zh", map[string]string{
+		"repoAdvNoModel":      "尚未配置模型",
 		"repoAdvUnavailable":  "请检查配置",
 		"repoAdvNoBudget":     "本仓库未单独设限",
 		"repoAdvGlobalBudget": "全局配额 %s Token/天仍适用",
@@ -11,6 +12,7 @@ func init() {
 		"repoAdvCount":        "单仓修改 %d 项",
 	})
 	registerPoolsRoutesStrings("en", map[string]string{
+		"repoAdvNoModel":      "Model not configured",
 		"repoAdvUnavailable":  "Check configuration",
 		"repoAdvNoBudget":     "No separate repository limit",
 		"repoAdvGlobalBudget": "Global quota of %s tokens/day still applies",
@@ -20,6 +22,7 @@ func init() {
 		"repoAdvCount":        "Repo overrides: %d",
 	})
 	registerPoolsRoutesStrings("ja", map[string]string{
+		"repoAdvNoModel":      "モデル未設定",
 		"repoAdvUnavailable":  "設定を確認してください",
 		"repoAdvNoBudget":     "このリポジトリ固有の上限なし",
 		"repoAdvGlobalBudget": "全体の上限 %s トークン/日も適用",
