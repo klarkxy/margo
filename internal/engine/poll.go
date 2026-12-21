@@ -207,11 +207,11 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 
 // The list may have been in flight while the actor observed a new head or
 // replaced a request. Only spend probe budget on the surviving candidates.
-func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pullVersion, lists []watch.RepoPulls) []state.PRKey {
+func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pullVersion, result watch.Result) []state.PRKey {
 	var approved []state.PRKey
 	emptyRepos := make(map[string]bool)
-	for _, list := range lists {
-		if list.Skipped || list.Err != nil {
+	for _, list := range result.Repos {
+		if !completeList(list, result.Me) {
 			continue
 		}
 		emptyRepos[store.RepoKey(list.Repo)] = len(list.Pulls) == 0
@@ -250,7 +250,7 @@ func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pull
 		}
 		approved = append(approved, key)
 	}
-	if closure != nil && !probeSelected && len(approved) == 0 && !e.hasListedCandidate(lists, versions) {
+	if closure != nil && !probeSelected && len(approved) == 0 && !e.hasListedCandidate(result, versions) {
 		closure.awaitVerification("awaiting_probe")
 		approved = append(approved, closure.key)
 	}
@@ -262,16 +262,13 @@ func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pull
 }
 
 // Evaluate staged observations without changing the PRs until the poll commits.
-func (e *Engine) hasListedCandidate(lists []watch.RepoPulls, versions map[state.PRKey]pullVersion) bool {
+func (e *Engine) hasListedCandidate(result watch.Result, versions map[state.PRKey]pullVersion) bool {
 	now := e.clock.Now()
-	for _, list := range lists {
-		if list.Skipped || list.Err != nil {
+	for _, list := range result.Repos {
+		if !completeList(list, result.Me) {
 			continue
 		}
 		for _, pull := range list.Pulls {
-			if !pull.ValidOpen() {
-				continue
-			}
 			key := state.NewPRKey(list.Owner, list.RepoName, pull.Number)
 			if strings.EqualFold(e.book.CanceledHead(key), pull.HeadSHA) {
 				continue
