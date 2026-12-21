@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -157,6 +158,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	}
 	globalUsed, repoUsed := e.dailyTokenUsage(now, pr.key.FullName())
 	in := policy.Input{
+		RecheckRetryCI:      e.preflightClient() != nil,
 		VerificationPending: pr.verificationPending,
 		Now:                 now,
 		Settings:            e.settings,
@@ -194,6 +196,10 @@ func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 			keys = append(keys, k)
 		}
 		prKeyOrder(keys)
+		// Let a different PR confirm recovery when only one detail endpoint fails.
+		if e.preflightClient() != nil {
+			slices.SortStableFunc(keys, func(a, b state.PRKey) int { return e.prs[a].lastProbe.Compare(e.prs[b].lastProbe) })
+		}
 	}
 	for _, key := range keys {
 		pr, ok := e.prs[key]
@@ -336,6 +342,7 @@ func (e *Engine) fetchChecks(pr *prState) {
 			} else {
 				delete(e.loggedOnce, logKey)
 			}
+			p.refreshChecks = false
 			p.checks = policy.RecordChecks(p.checks, result, err, e.clock.Now())
 			p.checksSha = sha
 			e.decideAndDispatch([]state.PRKey{key})
@@ -353,15 +360,29 @@ func (e *Engine) dispatch(now time.Time) {
 	}
 	prKeyOrder(keys)
 	watchStarted := false
+	refreshing := false
 	for e.runningCount() < e.concurrency() {
 		var pick *prState
-		for class := 0; class < 3 && pick == nil; class++ {
+		classes := [3]int{0, 1, 2}
+		if e.preferFresh {
+			classes[1], classes[2] = 2, 1
+		}
+		for _, class := range classes {
+			if pick != nil {
+				break
+			}
 			for _, k := range keys {
 				pr := e.prs[k]
 				if !pr.ready || pr.running != nil || pr.publishing || attemptClass(pr.decision) != class {
 					continue
 				}
-				if pick == nil || pr.readyAt.Before(pick.readyAt) {
+				if refreshing && pr.refreshChecks {
+					continue
+				}
+				if pr.prepared == nil && e.preflightClient() != nil && (len(e.preparing) >= e.concurrency() || e.preparing[k.FullName()] != nil) {
+					continue
+				}
+				if pick == nil || e.beforeCandidate(pr, pick) {
 					pick = pr
 				}
 			}
@@ -374,11 +395,37 @@ func (e *Engine) dispatch(now time.Time) {
 		if pick.decision.Action != policy.ActionRun {
 			continue
 		}
+		repo := pick.key.FullName()
+		if client := e.preflightClient(); client != nil {
+			if client != e.readClient() {
+				pick.ready = false
+				continue
+			}
+			if pick.decision.Trigger == policy.TriggerWatch && pick.refreshChecks && e.settings.WaitForChecks && pick.checks != nil {
+				pick.invalidateChecks()
+				e.applyDecision(pick, policy.Decide(e.input(pick, now)), now)
+				// Refresh one deferred CI result per dispatch, leaving healthy work eligible.
+				refreshing = true
+				continue
+			}
+			if pick.prepared == nil {
+				if e.preparing == nil {
+					e.preparing = make(map[string]*detailRead)
+				}
+				decision := pick.decision
+				e.preparing[repo] = e.readDetail(pick, client, false, &decision)
+				pick.ready = false
+				e.lastRepo = repo
+				continue
+			}
+		}
 		if !e.startAttempt(pick, now) {
 			pick.ready = false
 			continue
 		}
+		e.lastRepo = repo
 		if d.Trigger == policy.TriggerWatch {
+			e.preferFresh = pick.decision.Retry > 0
 			watchStarted = true
 		}
 	}

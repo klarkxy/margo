@@ -1,0 +1,71 @@
+package engine
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/watch"
+)
+
+func TestPreflightFailureStopsAndReplays(t *testing.T) {
+	h := newHarness(t)
+	key := state.NewPRKey("o", "r", 1)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		panic(http.ErrAbortHandler)
+	}))
+	defer srv.Close()
+	client := &gh.Client{HTTP: srv.Client(), BaseURL: srv.URL}
+	h.engine.executor = queueExecutor{h.exec, client}
+	h.engine.watcher = localReads{h.watcher, client}
+	h.cfg.Watch.Debounce = "1ms"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "abc"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(time.Millisecond)
+	for retry := 0; retry <= policy.MaxRetries; retry++ {
+		if retry > 0 {
+			h.advance(policy.Backoff(retry))
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			views := h.engine.Attempts("", 10)
+			if len(views) == retry+1 && views[0].Retry == retry && views[0].ErrorClass == policy.ErrClassGitHubTransient {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("retry %d: %+v", retry, views)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	h.advance(policy.Backoff(policy.MaxRetries))
+	if got := h.engine.Snapshot().PRs[0].Reason; got != policy.ReasonFailed || requests.Load() != policy.MaxRetries+1 {
+		t.Fatalf("reason=%s requests=%d", got, requests.Load())
+	}
+	h.stop()
+	replay, _ := recoverFinishForTest(t, h)
+	replay.watcher = h.watcher
+	replay.observeOpenPull(key, openPull(1, "me", "abc"), h.clock.Now())
+	pr := replay.prs[key]
+	if len(replay.watchStarts) != 0 || len(pr.summaries) != policy.MaxRetries+1 {
+		t.Fatalf("starts=%v history=%+v", replay.watchStarts, pr.summaries)
+	}
+	in := replay.input(pr, h.clock.Now())
+
+	if d := policy.Decide(in); d.Reason != policy.ReasonFailed {
+		t.Fatalf("replayed: %+v", d)
+	}
+	in.Pull.HeadSHA = "new"
+	if d := policy.Decide(in); d.Reason == policy.ReasonFailed || d.Retry != 0 {
+		t.Fatalf("new head: %+v", d)
+	}
+}

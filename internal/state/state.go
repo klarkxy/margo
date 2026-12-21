@@ -184,9 +184,10 @@ type Legacy struct {
 }
 
 const (
-	EvStarted   = "started"
-	EvFinished  = "finished"
-	EvPublished = "published"
+	EvPreflightFailed = "preflight_failed"
+	EvStarted         = "started"
+	EvFinished        = "finished"
+	EvPublished       = "published"
 )
 
 type Publication struct {

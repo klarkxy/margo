@@ -44,7 +44,7 @@ func (e *Engine) readClient() *gh.Client {
 	if w, ok := e.watcher.(interface{ GitHub() *gh.Client }); ok {
 		return w.GitHub()
 	}
-	return nil
+	return e.preflightClient()
 }
 
 func (e *Engine) readStatus(repo, operation string) policy.GitHubReadStatus {
@@ -139,6 +139,9 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 		return d
 	}
 	if !status.Allowed {
+		if op == "get_pr" && pr.checks != nil && e.preflightClient() != nil {
+			pr.refreshChecks = true
+		}
 		e.watchRead(status)
 		if d.NeedChecks || !d.At.After(status.Until) || !status.Until.After(now) {
 			d.Action, d.Reason, d.At, d.NeedChecks = policy.ActionWait, policy.Reason("github_read_"+status.Reason), status.Until, false
@@ -154,7 +157,7 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 	if d.Action != policy.ActionRun && !(status.Probe && d.Reason == policy.ReasonVerificationPending && !e.paused) {
 		return d
 	}
-	if pr.detail != nil || e.probeActive(pr.key) || status.Probe || (pr.obs == nil || pr.verificationPending) && e.readClient() != nil {
+	if pr.detail != nil || e.probeActive(pr.key) || status.Probe || (pr.obs == nil || pr.verificationPending) && e.readClient() != nil && e.preflightClient() == nil {
 		d.Action, d.Reason = policy.ActionWait, policy.ReasonVerificationPending
 		if pr.detail == nil && !e.probeActive(pr.key) && e.readClient() != nil {
 			if due := pr.lastProbe.Add(e.settings.Interval); pr.verificationPending && due.After(now) && !status.Probe {
@@ -196,6 +199,10 @@ func (pr *prState) cancelDetail() {
 }
 
 func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detailRead {
+	return e.readDetail(pr, client, reopen, nil)
+}
+
+func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare *policy.Decision) *detailRead {
 	if pr.detail != nil && !pr.detail.wanted() {
 		pr.cancelDetail()
 	}
@@ -207,23 +214,31 @@ func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detai
 	active := e.readClient()
 	ctx, cancel := context.WithTimeout(gh.WithReadLimits(e.readContext(e.bgCtx), time.Minute, e.clock.Now), time.Minute)
 	r := &detailRead{cancel: cancel, done: make(chan struct{})}
+	class := gh.ReadInteractive
+	if prepare != nil {
+		class = gh.ReadPrepare
+	}
 	pr.detail = r
 	e.bgWG.Add(1)
 	go func() {
 		defer e.bgWG.Done()
-		live, err := client.GetPR(gh.WithReadClass(ctx, gh.ReadInteractive), key.Owner, key.Repo, key.Number)
+		live, err := client.GetPR(gh.WithReadClass(ctx, class), key.Owner, key.Repo, key.Number)
 		e.send(func() {
 			for _, stop := range r.stops {
 				stop()
 			}
 			defer close(r.done)
 			defer cancel()
+			if prepare != nil {
+				delete(e.preparing, key.FullName())
+			}
 			if pr.detail != r {
 				r.err = context.Canceled
 				return
 			}
 			pr.detail = nil
-			if e.readProbe == pr {
+			probe := e.readProbe == pr
+			if probe {
 				e.readProbe = nil
 				defer e.wakeReads()
 			}
@@ -231,10 +246,19 @@ func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detai
 			if !e.shutdown && r.wanted() && !errors.Is(ctx.Err(), context.Canceled) && active == e.readClient() && version == e.pullVersion(key) && pr == e.prs[key] {
 				if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "open" && live.HeadSHA != "" {
 					e.observeOpenPull(key, live.Pull(), e.clock.Now())
+					if !reopen && client == e.preflightClient() && ctx.Err() == nil {
+						pr.prepared = &live
+						defer func() { pr.prepared = nil }()
+					}
 					r.err = nil
 				} else if !reopen && !errors.Is(err, errReadHeld) {
 					if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "closed" {
 						_ = e.closePull(key)
+					} else if prepare != nil {
+						pr.lastProbe = e.clock.Now()
+						e.failPreflight(pr, *prepare, err)
+					} else if probe && !e.readStatus(key.FullName(), "get_pr").Allowed {
+						pr.lastProbe = e.clock.Now()
 					} else {
 						pr.lastProbe = e.clock.Now()
 						pr.awaitVerification("detail_unavailable")

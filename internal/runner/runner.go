@@ -75,6 +75,9 @@ type Deps struct {
 }
 
 type PRRequest struct {
+	// Preflight is the GetPR result fetched by the engine for this attempt.
+	Preflight *gh.PR
+
 	// ExpectedHead pins batch reviews to the selected commit.
 	ExpectedHead string
 
@@ -246,7 +249,12 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			return out, err
 		}
 	}
-	pr, err := client.GetPR(ctx, req.Owner, req.Repo, req.Number)
+	var pr gh.PR
+	if req.Preflight != nil {
+		pr = *req.Preflight
+	} else {
+		pr, err = client.GetPR(ctx, req.Owner, req.Repo, req.Number)
+	}
 	if err != nil {
 		// Access failures can conceal a PR. Transport errors and throttling
 		// (including secondary limits reported as 403) use normal retry policy.

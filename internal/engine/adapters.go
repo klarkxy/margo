@@ -31,6 +31,8 @@ type RunnerExecutor struct {
 	OnFailover        func(failedModel string, err error)
 }
 
+func (x RunnerExecutor) PreflightClient() *gh.Client { return x.githubClient() }
+
 func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, progress func(Progress)) ExecResult {
 	pj := &perf.Job{}
 	var untrack func()
@@ -65,6 +67,7 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
 		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
 	}
+	req.Preflight = a.Preflight
 	req.ExpectedHead = a.ExpectedHead
 	req.MaxLines = requestMaxLines(cfg, a)
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)

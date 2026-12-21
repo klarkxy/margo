@@ -37,6 +37,7 @@ type PRProber interface {
 var ErrStopped = errors.New("engine stopped")
 
 type Attempt struct {
+	Preflight    *gh.PR
 	ExpectedHead string
 	ID           string
 	PR           state.PRKey
@@ -121,6 +122,8 @@ type runningAttempt struct {
 }
 
 type prState struct {
+	prepared            *gh.PR
+	refreshChecks       bool
 	recovery            *recoveryPlan
 	observationSeq      uint64
 	verificationPending bool
@@ -216,6 +219,9 @@ type tokenSpend struct {
 }
 
 type Engine struct {
+	preparing     map[string]*detailRead
+	lastRepo      string
+	preferFresh   bool
 	scopeRevision uint64
 	discovery     discoveryCoordinator
 	loadActive    func() (store.Config, string, error)
