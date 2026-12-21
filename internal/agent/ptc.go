@@ -1,0 +1,69 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+
+	"github.com/klarkxy/margo/internal/ptc"
+	"github.com/klarkxy/margo/internal/ptcworker"
+	"github.com/klarkxy/margo/internal/structured"
+)
+
+var ErrReadBudget = errors.New("read budget too small for required metadata; increase budget before retrying")
+
+type structuredReadTool interface {
+	Tool
+	ReadJSON(context.Context, json.RawMessage, int) (json.RawMessage, error)
+}
+
+// PTCHost binds only the read capabilities of this invocation. Call also
+// validates independently so a caller cannot skip the worker's preflight.
+func (cfg RunConfig) PTCHost() ptcworker.Host {
+	tools := slices.Clone(cfg.Tools)
+	resolve := func(name string, args json.RawMessage) (structuredReadTool, error) {
+		t, ok := findTool(tools, name).(structuredReadTool)
+		if !ok || !ptc.IsReadTool(name) {
+			return nil, errors.New("read tool unavailable")
+		}
+		if err := structured.Validate(args, t.Schema()); err != nil {
+			return nil, errors.New("invalid read arguments")
+		}
+		return t, nil
+	}
+	return ptcworker.Host{
+		Validate: func(ctx context.Context, name string, args json.RawMessage) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			_, err := resolve(name, args)
+			return err
+		},
+		Call: func(ctx context.Context, name string, args json.RawMessage) (data json.RawMessage, err error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			defer func() {
+				if recover() != nil {
+					data, err = nil, errors.New("read failed")
+				}
+			}()
+			t, err := resolve(name, args)
+			if err != nil {
+				return nil, err
+			}
+			data, err = t.ReadJSON(ctx, args, cfg.ToolOutputCap)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(err, ErrReadBudget) {
+				return nil, ErrReadBudget
+			}
+			if err != nil || cfg.ToolOutputCap > 0 && len(data) > cfg.ToolOutputCap {
+				return nil, errors.New("read failed")
+			}
+			return data, nil
+		},
+	}
+}

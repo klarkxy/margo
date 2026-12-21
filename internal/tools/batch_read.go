@@ -48,16 +48,12 @@ type batchItemOutcome struct {
 	err      error
 }
 
-func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, error) {
-	var a batchRangeArgs
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return "", fmt.Errorf("arguments are not valid JSON: %v", err)
-	}
+func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedBatchItem, []batchItemOutcome, error) {
 	if len(a.Files) == 0 {
-		return "", fmt.Errorf("files must have at least 1 item")
+		return nil, nil, fmt.Errorf("files must have at least 1 item")
 	}
 	if len(a.Files) > maxBatchReadFiles {
-		return "", fmt.Errorf("files must have at most %d items", maxBatchReadFiles)
+		return nil, nil, fmt.Errorf("files must have at most %d items", maxBatchReadFiles)
 	}
 	if env.cache == nil {
 		env.cache = newFileReadCache()
@@ -69,7 +65,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 	for i, item := range a.Files {
 		rel, pathNote, err := env.cleanPath(item.Path)
 		if err != nil {
-			return "", err
+			return nil, nil, err
 		}
 		items[i] = validatedBatchItem{raw: item, rel: rel, pathNote: pathNote}
 		if item.Base && env.Base != "" && !strings.ContainsAny(rel, "\r\n") && !seenBase[rel] {
@@ -134,27 +130,41 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 	}
 	wg.Wait()
 	if err := env.Snapshot.Err(); err != nil {
-		return "", err
+		return nil, nil, err
 	}
 
-	var firstErr error
-	succeeded := 0
 	for _, o := range outcomes {
 		if o.err == nil {
-			succeeded++
 			continue
 		}
 		if isPolicyError(o.err) || errors.Is(o.err, context.Canceled) || errors.Is(o.err, context.DeadlineExceeded) {
-			return "", o.err
-		}
-		if firstErr == nil {
-			firstErr = o.err
+			return nil, nil, o.err
 		}
 	}
-	if succeeded == 0 && firstErr != nil {
-		return "", firstErr
-	}
+	return items, outcomes, nil
+}
 
+func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a batchRangeArgs
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return "", fmt.Errorf("arguments are not valid JSON: %v", err)
+	}
+	items, outcomes, err := env.prepareFiles(ctx, a)
+	if err != nil {
+		return "", err
+	}
+	if outcomes[0].err != nil {
+		allFailed := true
+		for _, o := range outcomes {
+			if o.err == nil {
+				allFailed = false
+				break
+			}
+		}
+		if allFailed {
+			return "", outcomes[0].err
+		}
+	}
 	totalBudget := env.cap()
 	n := len(items)
 	headers := make([]string, n)

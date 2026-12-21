@@ -101,8 +101,9 @@ func (env worktreeBackend) ReadHead(ctx context.Context, rel string) (FileBlob, 
 
 func (env worktreeBackend) history(ctx context.Context, rel string, args ...string) (string, error) {
 	if env.rev != "" {
-		args = append([]string{"--literal-pathspecs"}, append(args, env.rev)...)
+		args = append(args, env.rev)
 	}
+	args = append([]string{"--literal-pathspecs"}, args...)
 	return env.git(ctx, env.RepoDir, append(args, "--", rel)...)
 }
 
@@ -120,7 +121,7 @@ func (env worktreeBackend) FindFiles(ctx context.Context, glob string) ([]string
 }
 
 func (env worktreeBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
-	args := []string{"-c", "color.ui=false", "-c", "color.grep=false", "grep", "--no-color", "-n", "-E"}
+	args := []string{"-c", "core.quotePath=false", "-c", "color.ui=false", "-c", "color.grep=false", "grep", "--no-color", "-n", "-E"}
 	if o.IgnoreCase {
 		args = append(args, "-i")
 	}
@@ -179,7 +180,7 @@ func (env worktreeBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch
 			entries, _ = parseGrepContent(out, env.knownPaths(ctx, o.Glob))
 		}
 		for _, e := range entries {
-			matches = append(matches, GrepMatch{Path: e.path, Line: e.line, Text: e.text, IsHit: e.match})
+			matches = append(matches, GrepMatch{Path: e.path, Line: e.line, Text: e.text, Binary: e.binary, IsHit: e.match})
 		}
 	}
 	return matches, nil
