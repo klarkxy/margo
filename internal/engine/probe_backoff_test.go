@@ -322,3 +322,56 @@ func TestInvalidPullRowKeepsValidObservationsOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeDuplicatePageOnlyExplicitTarget(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.Debounce = "24h"
+	var details atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/pulls":
+			if r.URL.Query().Get("page") == "2" {
+				fmt.Fprint(w, `[{"number":1,"state":"open"}]`)
+				return
+			}
+			w.Header().Set("Link", `</repos/o/r/pulls?page=2>; rel="next"`)
+			fmt.Fprint(w, `[{"number":1,"state":"open","head":{"sha":"new"}}]`)
+		case "/repos/o/r/pulls/3":
+			details.Add(1)
+			fmt.Fprint(w, `{"number":3,"state":"open","head":{"sha":"verified"},"base":{"repo":{"full_name":"o/r"}}}`)
+		default:
+			t.Errorf("unexpected detail GET %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	pulls, pages, err := c.ListOpenPulls(t.Context(), "o", "r", gh.PullsCache{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial := pullResult("o/r", "o", "r", pulls...)
+	partial.Repos[0].UpdatedCache = pages
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "old"), openPull(2, "me", "absent"), openPull(3, "me", "check")), partial}
+	h.engine.watcher = &httpProbeWatcher{fakeWatcher: h.watcher, probe: watch.New(watch.Options{GitHub: c})}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	if err := h.engine.call(h.ctx, func() error {
+		h.engine.pr(state.NewPRKey("o", "r", 3)).requireVerification("execution_unverified")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(10 * time.Minute)
+	h.releasePoll()
+	for i, head := range []string{"new", "absent", "verified"} {
+		v, ok := findPRView(h.engine.Snapshot(), state.NewPRKey("o", "r", i+1))
+		if !ok || v.Head != head || v.VerificationPending {
+			t.Errorf("want head %s, got %+v", head, v)
+		}
+	}
+	if details.Load() != 1 || h.watcher.savedCaches != 1 {
+		t.Fatalf("explicit GETs=%d cache writes=%d", details.Load(), h.watcher.savedCaches)
+	}
+}

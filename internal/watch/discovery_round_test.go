@@ -740,6 +740,7 @@ func TestInvalidPullRowPreservesCoverageAndCache(t *testing.T) {
 	now := time.Unix(1733000000, 0)
 	cache := NewMemoryPullsCache()
 	var invalid atomic.Bool
+	var reverse atomic.Bool
 	w := roundWatcher(t, Options{Pulls: cache, Now: func() time.Time { return now }}, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/user":
@@ -750,7 +751,15 @@ func TestInvalidPullRowPreservesCoverageAndCache(t *testing.T) {
 			fmt.Fprint(w, "[]")
 		default:
 			if invalid.Load() && r.URL.Path == "/repos/o/r/pulls" {
-				fmt.Fprint(w, `[{"number":1,"state":"open"},{"number":2,"state":"open","head":{"sha":"new"}}]`)
+				second := r.URL.Query().Get("page") == "2"
+				if !second {
+					w.Header().Set("Link", `</repos/o/r/pulls?page=2>; rel="next"`)
+				}
+				if second != reverse.Load() {
+					fmt.Fprint(w, `[{"number":1,"state":"open"}]`)
+				} else {
+					fmt.Fprint(w, `[{"number":1,"state":"open","head":{"sha":"new"}}]`)
+				}
 				return
 			}
 			fmt.Fprint(w, `[{"number":1,"state":"open","head":{"sha":"old"}}]`)
@@ -760,6 +769,9 @@ func TestInvalidPullRowPreservesCoverageAndCache(t *testing.T) {
 	poll := func() DiscoverySnapshot {
 		result := roundPoll(t, w, cfg)
 		for _, res := range result.Repos {
+			if invalid.Load() && res.Repo == "o/r" && (len(res.UpdatedCache.Pages) != 2 || len(res.Pulls) != 1 || res.Pulls[0].HeadSHA != "new") {
+				t.Fatalf("lost valid observation: %+v", res)
+			}
 			if err := w.SavePullsCache(res); err != nil {
 				t.Fatal(err)
 			}
@@ -782,6 +794,11 @@ func TestInvalidPullRowPreservesCoverageAndCache(t *testing.T) {
 	}
 	if summary := w.Health().PollSummary; summary == nil || summary.FailedRepos != 1 {
 		t.Fatalf("summary=%+v", summary)
+	}
+	reverse.Store(true)
+	now = now.Add(time.Minute)
+	if reversed := poll(); reversed.Scans["o/r"].State != "failed" || !reversed.LastFullCoverageAt.Equal(first.LastFullCoverageAt) {
+		t.Fatal("invalid first row hidden")
 	}
 	invalid.Store(false)
 	now = now.Add(time.Minute)

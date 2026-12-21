@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
@@ -143,14 +142,17 @@ type invalidRepoError struct{ name string }
 
 func (e *invalidRepoError) Error() string { return "invalid repo name " + strconv.Quote(e.name) }
 
-func ValidOpenPull(p gh.Pull) bool {
-	return p.Number > 0 && p.State == "open" && p.HeadSHA != "" && strings.IndexFunc(p.HeadSHA, unicode.IsSpace) < 0
-}
-
 // Valid rows can update individual PRs even if the list cannot prove absence.
 func (res RepoPulls) ValidRows() bool {
+	for _, page := range res.UpdatedCache.Pages {
+		for _, p := range page.Pulls {
+			if !p.ValidOpen() {
+				return false
+			}
+		}
+	}
 	for _, p := range res.Pulls {
-		if !ValidOpenPull(p) {
+		if !p.ValidOpen() {
 			return false
 		}
 	}

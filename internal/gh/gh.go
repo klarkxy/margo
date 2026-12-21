@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/perf"
@@ -1000,6 +1001,10 @@ type Pull struct {
 	UpdatedAt          time.Time `json:"updated_at"`
 }
 
+func (p Pull) ValidOpen() bool {
+	return p.Number > 0 && p.State == "open" && p.HeadSHA != "" && strings.IndexFunc(p.HeadSHA, unicode.IsSpace) < 0
+}
+
 type PullsPage struct {
 	Path  string `json:"path,omitempty"`
 	ETag  string `json:"etag"`
@@ -1092,7 +1097,7 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 	}
 	path := fmt.Sprintf("/repos/%s/%s/pulls?state=open&per_page=100", url.PathEscape(owner), url.PathEscape(repo))
 	var pulls []Pull
-	seen := map[int]bool{}
+	seen := map[int]int{}
 	updated := PullsCache{Version: PullsCacheVersion}
 	for pageIndex := 0; path != ""; pageIndex++ {
 		headers := map[string]string{}
@@ -1102,7 +1107,7 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 			candidate := cache.Pages[pageIndex]
 			valid := candidate.ETag != "" && candidate.Path == path && nextPage(candidate.Next, pageIndex+2) && (candidate.Next == "") == (pageIndex+1 == len(cache.Pages))
 			for _, pull := range candidate.Pulls {
-				if pull.Number == 0 || pull.HeadSHA == "" || pull.ReviewersKnown != (pull.RequestedReviewers != nil) {
+				if !pull.ValidOpen() || pull.ReviewersKnown != (pull.RequestedReviewers != nil) {
 					valid = false
 					break
 				}
@@ -1157,11 +1162,16 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 		if !nextPage(next, pageIndex+2) {
 			return nil, inputCache, fmt.Errorf("invalid next pull page after %d", pageIndex+1)
 		}
+		// Keep raw pages for coverage checks. Prefer the first usable observation per number.
 		for _, pull := range page.Pulls {
-			if !seen[pull.Number] {
-				pulls = append(pulls, pull)
-				seen[pull.Number] = true
+			if i, ok := seen[pull.Number]; ok {
+				if !pulls[i].ValidOpen() && pull.ValidOpen() {
+					pulls[i] = pull
+				}
+				continue
 			}
+			seen[pull.Number] = len(pulls)
+			pulls = append(pulls, pull)
 		}
 		updated.Pages = append(updated.Pages, page)
 		path = next

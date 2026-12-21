@@ -181,7 +181,7 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 			continue
 		}
 		for _, p := range res.Pulls {
-			if !listed[repo] && !watch.ValidOpenPull(p) {
+			if !listed[repo] && !p.ValidOpen() {
 				continue
 			}
 			seen[state.NewPRKey(res.Owner, res.RepoName, p.Number)] = true
@@ -269,7 +269,7 @@ func (e *Engine) hasListedCandidate(lists []watch.RepoPulls, versions map[state.
 			continue
 		}
 		for _, pull := range list.Pulls {
-			if !watch.ValidOpenPull(pull) {
+			if !pull.ValidOpen() {
 				continue
 			}
 			key := state.NewPRKey(list.Owner, list.RepoName, pull.Number)
@@ -505,7 +505,7 @@ func openObservation(previous *policy.Observation, pull gh.Pull, now time.Time) 
 
 func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time, versions map[state.PRKey]pullVersion) {
 	for _, pull := range res.Pulls {
-		if !watch.ValidOpenPull(pull) {
+		if !pull.ValidOpen() {
 			continue
 		}
 		key := state.NewPRKey(res.Owner, res.RepoName, pull.Number)
