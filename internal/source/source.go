@@ -144,6 +144,7 @@ type Options struct {
 }
 
 type PROptions struct {
+	TargetOnly      bool
 	SnapshotBackend string
 	LayerFS         layerfs.Config
 	RepoDir         string
@@ -698,6 +699,18 @@ func addWorktree(ctx context.Context, dir, headSHA string) (string, func(), erro
 }
 
 func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROptions) (*ReviewInput, error) {
+	if opts.TargetOnly {
+		// Preserve sensitive rename boundaries without materializing a PR patch.
+		raw, err := gitRun(ctx, dir, "diff", "--raw", "-z", "--find-renames", "--no-relative", "--no-ext-diff", mergeBase, opts.HeadSHA)
+		if err != nil {
+			return nil, err
+		}
+		set, err := parseReviewPaths(raw)
+		if err != nil {
+			return nil, err
+		}
+		return &ReviewInput{Mode: ModePR, RepoDir: path, MainDir: dir, Base: mergeBase, MergeBase: mergeBase, Head: opts.HeadSHA, Diff: set}, nil
+	}
 	set, err := readDiff(ctx, dir, mergeBase, opts.HeadSHA)
 	if err != nil {
 		return nil, err
@@ -803,10 +816,36 @@ func parseReviewDiff(out string) (*diff.Set, error) {
 	if err != nil {
 		return nil, err
 	}
-	fields := strings.Split(raw, "\x00")
-	type rawKey struct {
-		path string
-		move byte
+	oldPaths, sensitivePaths, err := rawReviewPaths(raw)
+	if err != nil {
+		return nil, err
+	}
+	return applyReviewPaths(set, oldPaths, sensitivePaths)
+}
+
+type rawKey struct {
+	path string
+	move byte
+}
+
+func parseReviewPaths(raw string) (*diff.Set, error) {
+	old, sensitive, err := rawReviewPaths(strings.TrimSuffix(raw, "\x00"))
+	if err != nil {
+		return nil, err
+	}
+	set := &diff.Set{}
+	for key, src := range old {
+		if sensitive[key.path] {
+			set.Files = append(set.Files, &diff.File{Path: key.path, OldPath: src, ExcludedReason: sensitivePathReason})
+		}
+	}
+	return set, nil
+}
+
+func rawReviewPaths(raw string) (map[rawKey]string, map[string]bool, error) {
+	var fields []string
+	if raw != "" {
+		fields = strings.Split(raw, "\x00")
 	}
 	oldPaths := make(map[rawKey]string)
 	sensitivePaths := make(map[string]bool)
@@ -818,7 +857,7 @@ func parseReviewDiff(out string) (*diff.Set, error) {
 		var move byte
 		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
 			if len(fields) == 0 {
-				return nil, fmt.Errorf("missing destination path in Git diff")
+				return nil, nil, fmt.Errorf("missing destination path in Git diff")
 			}
 			oldPath, path, fields = path, fields[0], fields[1:]
 			move = status[0]
@@ -829,8 +868,12 @@ func parseReviewDiff(out string) (*diff.Set, error) {
 		}
 	}
 	if len(fields) != 0 {
-		return nil, fmt.Errorf("raw path records do not match Git diff")
+		return nil, nil, fmt.Errorf("raw path records do not match Git diff")
 	}
+	return oldPaths, sensitivePaths, nil
+}
+
+func applyReviewPaths(set *diff.Set, oldPaths map[rawKey]string, sensitivePaths map[string]bool) (*diff.Set, error) {
 	seenSensitive := make(map[string]*diff.File)
 	kept := set.Files[:0]
 	for _, f := range set.Files {

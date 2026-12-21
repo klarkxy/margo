@@ -1,0 +1,104 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/followup"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestPreparePRReviewThreadRecheck(t *testing.T) {
+	_, base, head := setupReviewPRRepo(t)
+	body := strings.Repeat("a", 2100) + " guard at caller.go:42"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/7":
+			fmt.Fprintf(w, `{"number":7,"state":"open","body":"unrelated PR content","html_url":"https://example.test/o/r/pull/7","user":{"login":"alice"},"head":{"sha":%q},"base":{"repo":{"full_name":"o/r"},"sha":%q,"ref":"main"}}`, head, base)
+		case "/repos/o/r/pulls/7/comments":
+			var comments []map[string]any
+			for i, text := range []string{"early discussion", body, "one", "two", "three", "four", "five", "other thread"} {
+				root := 42
+				if i == 7 {
+					root = 43
+				}
+				comments = append(comments, map[string]any{"id": 100 + i, "in_reply_to_id": root, "body": text, "user": map[string]string{"login": "bob"}})
+			}
+			json.NewEncoder(w).Encode(comments)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	book := openBookLedger(t)
+	f := postTestFinding()
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, BaseSHA: base, HeadSHA: base, Model: "fake", Findings: []finding.Finding{f}}
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.MarkDraftPosted(d.ID, store.PostRecord{ReviewID: 1, PostedAt: time.Now(), RootCommentIDs: map[string]int64{f.ID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	row := store.PRFinding{Repo: "o/r", Number: 7, Finding: f, CommentID: 42, PostedDraftID: d.ID, Status: store.PRFindingOpen, LastCheckedHead: head}
+	other := row
+	other.Finding.ID, other.CommentID = "other", 43
+	resolved := row
+	resolved.Finding.ID, resolved.CommentID, resolved.Status = "resolved", 44, store.PRFindingResolved
+	if err := book.UpsertPRFindings([]store.PRFinding{row, other, resolved}); err != nil {
+		t.Fatal(err)
+	}
+	q := followup.Recheck{PR: state.NewPRKey("o", "r", 7), Head: head, DraftID: d.ID, RootID: 42, FindingID: f.ID,
+		Triggers: []followup.Trigger{{CommentID: 101, Body: body, Reason: "caller verifies input"}, {CommentID: 110, Body: "second snapshot"}}}
+	deps := Deps{Config: store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r"}}}, Ledger: book,
+		GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, Checkpoints: &review.CheckpointStore{}}
+	req := PRRequest{Owner: "o", Repo: "r", Number: 7, Target: &q}
+	old := executeReview
+	defer func() { executeReview = old }()
+	executeReview = func(_ context.Context, _ store.Config, opts ReviewOptions, in *source.ReviewInput) (review.Result, error) {
+		if in.Head != head || len(in.Prior) == 0 || in.Prior[0].Finding.ID != f.ID {
+			t.Fatalf("head %s priors %+v", in.Head, in.Prior)
+		}
+		text := fmt.Sprint(in.Prior[0].Replies)
+		for _, want := range []string{"https://example.test/o/r/pull/7#discussion_r101", "caller verifies input", body, "second snapshot"} {
+			if strings.Count(text, want) != 1 {
+				t.Fatalf("missing or repeated evidence: %s", text)
+			}
+		}
+		if req.Target != nil {
+			if len(in.Diff.Reviewed()) != 0 || !opts.TargetOnly || opts.OriginalHead != base || opts.Checkpoints != nil || len(in.Prior) != 1 || len(in.Known) != 0 || in.PR != nil || in.Since != "" || !strings.Contains(text, "early discussion") || strings.Contains(text, "other thread") {
+				t.Fatalf("target context leaked or incomplete: %+v %+v", opts, in)
+			}
+			return review.Result{Usage: llm.Usage{Output: 9}, Rechecks: []finding.Recheck{{ID: f.ID, Status: finding.RecheckOpen}}}, nil
+		}
+		if opts.TargetOnly || len(in.Known) != 2 || len(in.Prior) != 2 || in.Since != base {
+			t.Fatalf("push context %+v", in)
+		}
+		return review.Result{Findings: []finding.Finding{resolved.Finding}}, nil
+	}
+	res, err := PreparePRReview(t.Context(), deps, req)
+	if err != nil || res.Draft.HeadSHA != "" || len(res.Review.Rechecks) != 1 || res.Review.Usage.Output != 9 {
+		t.Fatalf("target result %+v, err %v", res, err)
+	}
+	q.Head = base
+	if _, err := PreparePRReview(t.Context(), deps, req); !errors.Is(err, ErrRefused) {
+		t.Fatalf("stale target: %v", err)
+	}
+	req.Target, req.Pending = nil, []followup.Recheck{q}
+	res, err = PreparePRReview(t.Context(), deps, req)
+	if err != nil || len(res.Draft.Findings) != 1 || !strings.Contains(res.Draft.Findings[0].Scenario, "https://example.test/o/r/pull/7#discussion_r44") {
+		t.Fatalf("push result %+v, err %v", res, err)
+	}
+}

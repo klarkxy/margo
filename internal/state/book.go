@@ -283,28 +283,28 @@ func (b *Book) SaveDraft(d *store.Draft) error {
 
 // SaveDraftWithAttemptFinish commits a successful draft and its journal handoff
 // in the same PR document. Recovery can replay an unacknowledged handoff.
-func (b *Book) SaveDraftWithAttemptFinish(d *store.Draft, finish AttemptEvent) error {
+func (b *Book) SaveDraftWithAttemptFinish(d *store.Draft, finish AttemptEvent, consumed ...RecheckKey) error {
 	if finish.Ev != EvFinished || finish.ID == "" || finish.At.IsZero() || finish.Outcome != OutcomeSucceeded {
 		return fmt.Errorf("invalid draft completion event")
 	}
-	return b.saveDraftWithFinish(d, &finish)
+	return b.saveDraftWithFinish(d, &finish, consumed...)
 }
 
-func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent) error {
+func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consumed ...RecheckKey) error {
 	if d == nil {
 		return fmt.Errorf("draft is nil")
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	saved := cloneDraft(*d)
-	if err := b.saveDraft(&saved, finish); err != nil {
+	if err := b.saveDraft(&saved, finish, consumed); err != nil {
 		return err
 	}
 	*d = saved
 	return nil
 }
 
-func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent) error {
+func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed []RecheckKey) error {
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = b.now()
 	}
@@ -385,6 +385,7 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent) error {
 		finish.PR = key.String()
 		finish.DraftID = d.ID
 		doc.PendingAttemptFinishes[finish.ID] = *finish
+		doc.consumeRechecks(consumed)
 	}
 	tx.dirty[key] = true
 	if err := tx.commit(); err != nil {

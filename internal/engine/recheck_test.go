@@ -20,7 +20,7 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func TestRecheckInbox(t *testing.T) {
+func setupRecheckInbox(t *testing.T) (*harness, *gh.Client, func(func()), func(int32)) {
 	h := newHarness(t)
 	e := h.engine
 	k := state.NewPRKey("o", "r", 7)
@@ -99,7 +99,7 @@ func TestRecheckInbox(t *testing.T) {
 			t.Error(err)
 		}
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
 	c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
 	if _, err := c.CurrentUser(t.Context()); err != nil {
 		t.Fatal(err)
@@ -118,7 +118,7 @@ func TestRecheckInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	go e.loop(h.ctx)
-	defer func() { h.cancel(); <-e.loopDone; e.bgWG.Wait(); e.pubCancel() }()
+	t.Cleanup(func() { h.cancel(); <-e.loopDone; e.bgWG.Wait(); e.pubCancel() })
 	actor := func(fn func()) {
 		t.Helper()
 		if err := e.call(t.Context(), func() error { fn(); return nil }); err != nil {
@@ -132,6 +132,15 @@ func TestRecheckInbox(t *testing.T) {
 		e.bgWG.Wait()
 		h.barrier()
 	}
+	return h, c, actor, scan
+}
+
+func TestRecheckInbox(t *testing.T) {
+	h, c, actor, scan := setupRecheckInbox(t)
+	e := h.engine
+	k := state.NewPRKey("o", "r", 7)
+	pr := e.prs[k]
+	now := h.clock.Now()
 	scan(0)
 	if _, err := e.RecheckByComment(t.Context(), k, 11); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)

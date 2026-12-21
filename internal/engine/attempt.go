@@ -15,8 +15,11 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
+func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) bool {
 	d := pr.decision
+	if target != nil {
+		d = policy.Decision{Trigger: triggerRecheck, Head: target.request.Head}
+	}
 	head := d.Head
 	if head == "" && pr.obs != nil {
 		head = pr.obs.HeadSHA
@@ -35,6 +38,11 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
 	}
+	if target != nil {
+		attempt.ExpectedHead = head
+	} else {
+		attempt.Pending = e.pendingRechecks(pr.key)
+	}
 	ev := state.AttemptEvent{
 		Ev: state.EvStarted, ID: attempt.ID, At: now,
 		PR: pr.key.String(), Head: head, Gen: pr.gen,
@@ -52,13 +60,13 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		e.logf("start attempt %s: %v", attempt.ID, err)
 		return false
 	}
-	if pr.recovery != nil {
+	if target == nil && pr.recovery != nil {
 		if pr.isRecoveredAttempt(d) {
 			*pr.recovery.next = now.Add(time.Second)
 		}
 		pr.recovery = nil
 	}
-	if attempt.Trigger == policy.TriggerWatch {
+	if attempt.Trigger == policy.TriggerWatch || target != nil {
 		e.pruneWatchStarts(now)
 		e.watchStarts = append(e.watchStarts, now)
 	}
@@ -71,6 +79,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		attemptCtx, cancel = context.WithCancel(context.Background())
 	}
 	ra := &runningAttempt{
+		target:    target,
 		version:   e.pullVersion(pr.key),
 		attempt:   attempt,
 		cancel:    cancel,
@@ -87,6 +96,10 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	e.indexStartedAttempt(view)
 	cfg := e.cfg
 	execCtx := e.readContext(attemptCtx)
+	if target != nil {
+		go e.executeTarget(execCtx, cfg, attempt, target)
+		return true
+	}
 	if fact := pr.probeFact; fact != nil && fact.Detail != nil && strings.EqualFold(head, fact.Detail.HeadSHA) {
 		execCtx = runner.WithPreparePR(execCtx, ra.version.host, ra.version.identity, *fact.Detail, fact.Started)
 	}
@@ -198,9 +211,14 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		Stage: ra.stage, Model: result.Model, ModelSource: result.ModelSource,
 		LogDir: result.LogDir, Usage: result.Usage, Perf: result.Perf,
 	}
+	if ra.target != nil {
+		result.Draft = nil
+		e.finishTarget(pr, ra, result, &ev)
+		outcome, errClass, errText = ev.Outcome, policy.ErrorClass(ev.ErrorClass), ev.Error
+	}
 	if outcome == state.OutcomeSucceeded && result.Draft != nil {
 		draft := *result.Draft
-		if err := e.book.SaveDraftWithAttemptFinish(&draft, ev); err != nil {
+		if err := e.book.SaveDraftWithAttemptFinish(&draft, ev, consumedRechecks(ra.attempt, draft)...); err != nil {
 			outcome = state.OutcomeFailed
 			errClass = policy.ErrClassInternal
 			errText = fmt.Sprintf("save draft: %v", err)
@@ -252,6 +270,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	e.recordTokenSpend(now, key.FullName(), ev.Usage, now)
 	if errClass == readHeldClass {
 		e.refundHeldStart(view)
+		e.decideAndDispatch(nil)
+		return
+	}
+	if ra.target != nil {
 		e.decideAndDispatch(nil)
 		return
 	}

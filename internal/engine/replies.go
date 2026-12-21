@@ -23,6 +23,9 @@ type replySchedule struct {
 func (e *Engine) stopReplies() {
 	r := &e.replies
 	r.epoch++
+	for _, pr := range e.prs {
+		pr.rechecks = nil
+	}
 	if r.timer != nil {
 		r.timer()
 		r.timer = nil
@@ -88,6 +91,7 @@ func (e *Engine) startReplies() {
 		defer e.bgWG.Done()
 		defer cancel()
 		repos := followup.Registered(e.book, viewer, func(k state.PRKey) bool { return monitored[k.FullName()] && !closed[k] })
+		queued := make(map[state.PRKey][]followup.Recheck)
 		for repo, idx := range repos {
 			if ctx.Err() != nil || c.ViewerID(login) != viewer {
 				break
@@ -95,6 +99,13 @@ func (e *Engine) startReplies() {
 			err := followup.Poll(ctx, e.store, c, login, repo, idx, enabled)
 			if err == nil {
 				err = followup.QueueRechecks(ctx, e.store, e.book, c, login, repo, idx)
+			}
+			if b, loadErr := followup.LoadInbox(e.store, c.BaseURL, viewer, repo); loadErr == nil {
+				for _, q := range b.Rechecks {
+					if !closed[q.PR] && q.PR.FullName() == repo && len(q.Triggers) > 0 {
+						queued[q.PR] = append(queued[q.PR], q)
+					}
+				}
 			}
 			if err != nil && ctx.Err() == nil {
 				code := gh.ReadErrorCode(err)
@@ -106,6 +117,20 @@ func (e *Engine) startReplies() {
 		}
 		e.send(func() {
 			r.cancel = nil
+			if epoch == r.epoch && c.ViewerID(login) == viewer {
+				keys := make([]state.PRKey, 0, len(queued))
+				for k, requests := range queued {
+					if pr := e.prs[k]; pr != nil {
+						pr.rechecks = requests
+						keys = append(keys, k)
+					}
+				}
+				prKeyOrder(keys)
+				e.dispatchRechecks(keys, e.clock.Now())
+				if len(keys) > 0 {
+					e.publishSnapshot("")
+				}
+			}
 			if r.timer == nil && !e.discovery.awaitingCoverage {
 				e.startReplies()
 			}

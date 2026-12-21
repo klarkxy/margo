@@ -1,0 +1,95 @@
+package review
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
+)
+
+func TestTargetOnly(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init")
+	commit := func(body string) string {
+		if err := os.WriteFile(filepath.Join(dir, "caller.go"), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "caller.go")
+		git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "test")
+		return git("rev-parse", "HEAD")
+	}
+	beforeDeletion := commit("package caller\nunsafe()\nif ok { call() }\n")
+	old := commit("package caller\ncall()\n")
+	head := commit("package caller\nif ok { call() }\n")
+	input := &source.ReviewInput{
+		RepoDir: dir, MainDir: dir, Head: head, Mode: source.ModePR,
+		PR:    &source.PRRef{Body: "unrelated-description"},
+		Diff:  &diff.Set{Files: []*diff.File{{Path: "unrelated-file.go"}}},
+		Prior: []source.PriorFinding{{Finding: findingForTest("target"), Replies: []source.ThreadReply{{Body: "Check caller guard"}}}},
+	}
+	input.Prior[0].Finding.Evidence = []finding.Ref{{Path: "original.go", StartLine: 3, EndLine: 7, Note: "original call"}}
+	for _, tc := range []struct {
+		name, original, status, note, want string
+		line                               int
+	}{
+		{"deletion", beforeDeletion, "resolved", "Removed unchecked call", "resolved", 2},
+		{"fix", old, "resolved", "Added guard", "resolved", 2},
+		{"same head", head, "resolved", "Added guard", "unclear", 2},
+		{"unchanged line", old, "resolved", "Added guard", "unclear", 1},
+		{"claim only", old, "resolved", "Author says fixed", "unclear", 0},
+		{"rebuttal", head, "rebutted", "The guard prevents the call", "rebutted", 2},
+		{"citation only", head, "rebutted", "caller.go:2", "unclear", 2},
+		{"partial fix", old, "open", "A second path is unguarded", "open", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &sequenceStreamer{}
+			evidence := ""
+			if tc.line > 0 {
+				client.responses = append(client.responses, []llm.Event{
+					{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "read", Name: "read_file"}},
+					{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: `{"path":"caller.go","start_line":1,"end_line":2}`}},
+					{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
+					{Kind: llm.EventDone, StopReason: "tool_use"},
+				})
+				evidence = fmt.Sprintf(`,"evidence":{"path":"caller.go","line":%d}`, tc.line)
+			}
+			client.responses = append(client.responses, terminalEvents("submit_rechecks", fmt.Sprintf(`{"rechecks":[{"id":"target","status":%q,"note":%q%s}]}`, tc.status, tc.note, evidence)))
+			result, err := Run(t.Context(), Options{TargetOnly: true, OriginalHead: tc.original, Input: input, Client: client, Model: "fake", Artifacts: &Artifacts{}})
+			if err != nil || len(result.Rechecks) != 1 || result.Rechecks[0].Status != tc.want {
+				t.Fatalf("rechecks = %+v, err = %v", result.Rechecks, err)
+			}
+			if len(result.Agents) != 1 || result.Agents[0].Name != "recheck" || len(result.UsageByAgent) != 1 || result.UsageByAgent["recheck"].Output != 2 || result.Usage.UncachedInput != 10 || len(client.requests) != len(client.responses) {
+				t.Fatalf("unexpected agents or usage: %+v", result)
+			}
+			raw, err := json.Marshal(client.requests[0].Messages)
+			if err != nil || strings.Contains(string(raw), "unrelated-") || !strings.Contains(string(raw), "Check caller guard") || !strings.Contains(string(raw), "original.go:3-7 original call") {
+				t.Fatalf("unexpected target context: %s (%v)", raw, err)
+			}
+		})
+	}
+}
+
+func TestTargetOnlyRequiresOnePrior(t *testing.T) {
+	for _, prior := range [][]source.PriorFinding{nil, {{Finding: findingForTest("a")}, {Finding: findingForTest("b")}}} {
+		if _, err := Run(t.Context(), Options{TargetOnly: true, Input: &source.ReviewInput{Prior: prior}, Artifacts: &Artifacts{}}); err == nil {
+			t.Fatalf("accepted %d priors", len(prior))
+		}
+	}
+}

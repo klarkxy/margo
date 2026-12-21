@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/review"
@@ -38,6 +40,7 @@ var ErrStopped = errors.New("engine stopped")
 
 type Attempt struct {
 	Preflight    *gh.PR
+	Pending      []followup.Recheck
 	ExpectedHead string
 	ID           string
 	PR           state.PRKey
@@ -52,6 +55,7 @@ type Attempt struct {
 type Progress struct{ Stage, Head string }
 
 type ExecResult struct {
+	Rechecks     []finding.Recheck
 	Draft        *store.Draft
 	Usage        *state.Usage
 	Perf         *state.Perf
@@ -111,6 +115,7 @@ const (
 )
 
 type runningAttempt struct {
+	target    *targetJob
 	version   pullVersion
 	attempt   Attempt
 	cancel    context.CancelFunc
@@ -123,6 +128,7 @@ type runningAttempt struct {
 
 type prState struct {
 	refreshChecks       bool
+	rechecks            []followup.Recheck
 	recovery            *recoveryPlan
 	observationSeq      uint64
 	explicitProbeSeq    uint64

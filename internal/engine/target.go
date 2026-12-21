@@ -1,0 +1,163 @@
+package engine
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/margo/internal/followup"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+const triggerRecheck policy.Trigger = "recheck"
+
+type recheckExecutor interface {
+	RunRecheck(context.Context, store.Config, Attempt, followup.Recheck) ExecResult
+}
+
+type targetJob struct {
+	request followup.Recheck
+	before  state.FindingEntry
+	client  *gh.Client
+	viewer  int64
+}
+
+func targetKey(q followup.Recheck) state.RecheckKey {
+	t := q.Triggers[len(q.Triggers)-1]
+	return state.RecheckKey{FindingID: q.FindingID, DraftID: q.DraftID, Head: q.Head, RootID: q.RootID, CommentID: t.CommentID, UpdatedAt: t.UpdatedAt}
+}
+
+// Read the durable inbox again on normal dispatch and completion. Either may
+// race a poll whose actor callback has not run yet.
+func (e *Engine) pendingRechecks(k state.PRKey) []followup.Recheck {
+	c := e.readClient()
+	if c == nil || c.ViewerID(e.me) <= 0 {
+		return nil
+	}
+	b, err := followup.LoadInbox(e.store, c.BaseURL, c.ViewerID(e.me), k.FullName())
+	if err != nil {
+		return nil
+	}
+	var out []followup.Recheck
+	for _, q := range b.Rechecks {
+		if q.PR != k || len(q.Triggers) == 0 {
+			continue
+		}
+		if _, ok := e.book.RecheckTarget(k, targetKey(q)); ok {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
+	if _, ok := e.executor.(recheckExecutor); !ok || e.paused || e.shutdown {
+		return
+	}
+	for _, k := range keys {
+		pr := e.prs[k]
+		if pr == nil || pr.ready || pr.running != nil || pr.publishing || len(pr.rechecks) == 0 {
+			continue
+		}
+		// A scheduled push owns the pending evidence even during debounce.
+		if pr.decision.Action == policy.ActionWait {
+			continue
+		}
+		c := e.readClient()
+		if c == nil {
+			return
+		}
+		viewer := c.ViewerID(e.me)
+		for len(pr.rechecks) > 0 {
+			i := len(pr.rechecks) - 1
+			q := pr.rechecks[i]
+			if pr.obs == nil || !strings.EqualFold(pr.obs.HeadSHA, q.Head) {
+				pr.rechecks = pr.rechecks[:i]
+				continue
+			}
+			before, ok := e.book.RecheckTarget(k, targetKey(q))
+			if !ok {
+				pr.rechecks = pr.rechecks[:i]
+				continue
+			}
+			if e.recheckStatus(q, viewer).Reason != policy.ReasonReady {
+				break
+			}
+			pr.rechecks = pr.rechecks[:i]
+			e.startAttempt(pr, now, &targetJob{request: q, before: before, client: c, viewer: viewer})
+			break
+		}
+	}
+}
+
+func (e *Engine) executeTarget(ctx context.Context, cfg store.Config, a Attempt, job *targetJob) {
+	ctx = gh.WithReadClass(ctx, gh.ReadFollowup)
+	result := e.executor.(recheckExecutor).RunRecheck(ctx, cfg, a, job.request)
+	if result.Err == nil {
+		live, err := job.client.GetPR(ctx, a.PR.Owner, a.PR.Repo, a.PR.Number)
+		if err != nil {
+			result.Err = err
+		} else if live.State != "open" || !live.Matches(a.PR.Owner, a.PR.Repo, a.PR.Number) || !strings.EqualFold(live.HeadSHA, a.Head) {
+			result.Err = context.Canceled
+			result.PRUnverified = true
+		}
+	}
+	e.send(func() { e.finishAttempt(a.PR, a.ID, result) })
+}
+
+func (e *Engine) finishTarget(pr *prState, ra *runningAttempt, result ExecResult, ev *state.AttemptEvent) {
+	job := ra.target
+	if result.PRUnverified && ra.cause == "" {
+		pr.requireVerification("execution_unverified")
+	}
+	if ev.Outcome != state.OutcomeSucceeded {
+		return
+	}
+	ev.Outcome = state.OutcomeSuperseded
+	c := e.readClient()
+	if e.shutdown || e.paused || ra.causeCtx.Err() != nil || ra.cause != "" || ra.version.scope != e.scopeRevision {
+		return
+	}
+	if pr.verificationPending || pr.obs == nil || pr.obs.State != "open" || !strings.EqualFold(pr.obs.HeadSHA, ra.attempt.Head) {
+		return
+	}
+	if c == nil || c.BaseURL != job.client.BaseURL || c.ViewerID(e.me) != job.viewer || !e.monitorsReplies(pr.key.FullName()) {
+		return
+	}
+	key := targetKey(job.request)
+	pending := e.pendingRechecks(pr.key)
+	for i := len(pending) - 1; i >= 0; i-- {
+		q := pending[i]
+		if q.FindingID != key.FindingID {
+			continue
+		}
+		if targetKey(q) != key || len(result.Rechecks) != 1 || result.Rechecks[0].ID != key.FindingID {
+			return
+		}
+		ok, err := e.book.ApplyRecheck(pr.key, key, job.before, result.Rechecks[0])
+		if err != nil {
+			ev.Outcome = state.OutcomeFailed
+			ev.ErrorClass = string(policy.ErrClassInternal)
+			ev.Error = err.Error()
+		} else if ok {
+			ev.Outcome = state.OutcomeSucceeded
+		}
+		return
+	}
+}
+
+func consumedRechecks(a Attempt, draft store.Draft) []state.RecheckKey {
+	var keys []state.RecheckKey
+	for _, q := range a.Pending {
+		for _, r := range draft.Rechecks {
+			if r.ID == q.FindingID {
+				keys = append(keys, targetKey(q))
+				break
+			}
+		}
+	}
+	return keys
+}

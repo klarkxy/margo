@@ -1,0 +1,112 @@
+package runner
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/sink"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func recheckTarget(ledger Ledger, rows []store.PRFinding, req PRRequest) (store.PRFinding, string, error) {
+	q := req.Target
+	key := state.NewPRKey(req.Owner, req.Repo, req.Number)
+	if q.PR != key || q.RootID <= 0 || q.DraftID == "" || q.FindingID == "" || len(q.Triggers) == 0 {
+		return store.PRFinding{}, "", refusedErrorf("invalid recheck target")
+	}
+	d, err := ledger.LoadDraft(q.DraftID)
+	if err != nil {
+		return store.PRFinding{}, "", err
+	}
+	if d.Status != store.DraftPosted || d.Posted == nil || d.HeadSHA == "" || state.NewPRKey(d.Owner, d.Repo, d.Number) != key {
+		return store.PRFinding{}, "", refusedErrorf("missing published recheck origin")
+	}
+	root := d.Posted.RootCommentIDs[q.FindingID]
+	for _, row := range rows {
+		if row.Finding.ID != q.FindingID || row.PostedDraftID != q.DraftID || (row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear) {
+			continue
+		}
+		if (root != 0 && root != q.RootID) || (row.CommentID != 0 && row.CommentID != q.RootID) {
+			break
+		}
+		for _, f := range d.Findings {
+			if f.ID == q.FindingID {
+				row.Finding, row.CommentID = f, q.RootID
+				return row, d.HeadSHA, nil
+			}
+		}
+	}
+	return store.PRFinding{}, "", refusedErrorf("recheck target is no longer eligible")
+}
+
+func commentLink(req PRRequest, url string, id int64) string {
+	if url == "" {
+		url = fmt.Sprintf("https://github.com/%s/%s/pull/%d", req.Owner, req.Repo, req.Number)
+	}
+	return fmt.Sprintf("%s#discussion_r%d", url, id)
+}
+
+func threadPrior(req PRRequest, url string, row store.PRFinding, comments []gh.PullComment) (source.PriorFinding, bool) {
+	prior := source.PriorFinding{Finding: row.Finding}
+	triggers := make(map[int64]bool)
+	for _, q := range req.Pending {
+		if q.PR != state.NewPRKey(req.Owner, req.Repo, req.Number) || q.FindingID != row.Finding.ID || q.DraftID != row.PostedDraftID || (row.CommentID != 0 && q.RootID != row.CommentID) {
+			continue
+		}
+		row.CommentID = q.RootID
+		for _, trigger := range q.Triggers {
+			if triggers[trigger.CommentID] {
+				continue
+			}
+			triggers[trigger.CommentID] = true
+			prior.Replies = append(prior.Replies, source.ThreadReply{
+				Author: fmt.Sprintf("Recheck request by user %d", trigger.AuthorID),
+				Body:   fmt.Sprintf("%s\nReason: %s\n%s", commentLink(req, url, trigger.CommentID), trigger.Reason, trigger.Body),
+			})
+		}
+	}
+	if row.CommentID == 0 {
+		return prior, false
+	}
+	var replies []gh.PullComment
+	for _, c := range comments {
+		if c.InReplyToID == row.CommentID && !triggers[c.ID] && !sink.IsResolvedReply(c.Body) {
+			replies = append(replies, c)
+		}
+	}
+	slices.SortStableFunc(replies, func(a, b gh.PullComment) int { return a.CreatedAt.Compare(b.CreatedAt) })
+	if req.Target == nil && len(replies) > 5 {
+		replies = replies[len(replies)-5:]
+	}
+	for _, c := range replies {
+		if req.Target == nil {
+			if runes := []rune(c.Body); len(runes) > 2000 {
+				c.Body = string(runes[:2000]) + "\n\n[reply truncated]"
+			}
+		}
+		if c.ID > 0 {
+			c.Author += " " + commentLink(req, url, c.ID)
+		}
+		prior.Replies = append(prior.Replies, source.ThreadReply{Author: c.Author, Body: c.Body})
+	}
+	return prior, len(triggers) > 0
+}
+
+func linkResolvedHistory(found []finding.Finding, rows []store.PRFinding, req PRRequest, url string) {
+	for i, f := range found {
+		for _, row := range rows {
+			if row.Status == store.PRFindingResolved && row.CommentID > 0 && finding.BaseID(f.ID) == finding.BaseID(row.Finding.ID) {
+				link := commentLink(req, url, row.CommentID)
+				if !strings.Contains(f.Scenario, link) {
+					found[i].Scenario += "\n\n" + link
+				}
+				break
+			}
+		}
+	}
+}

@@ -79,6 +79,9 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			return
 		}
 		pr := e.pr(key)
+		if view.Trigger == triggerRecheck {
+			return
+		}
 		e.indexFinishedAttempt(pr, view)
 		pr.summaries = append(pr.summaries, policy.AttemptSummary{
 			ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
@@ -100,7 +103,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 				return nil
 			}
 			trigger := policy.Trigger(ev.Trigger)
-			if trigger != policy.TriggerManual {
+			if trigger != policy.TriggerManual && trigger != triggerRecheck {
 				trigger = policy.TriggerWatch
 			}
 			var paramsCopy *state.ReviewParams
@@ -122,7 +125,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			requestIDs[ev.ID] = ev.RequestID
 			pr := e.pr(key)
 			pr.gen = 0
-			if trigger == policy.TriggerWatch && now.Sub(ev.At) < 24*time.Hour {
+			if trigger != policy.TriggerManual && now.Sub(ev.At) < 24*time.Hour {
 				e.watchStarts = append(e.watchStarts, ev.At)
 			}
 			if finEv, ok := finished[ev.ID]; ok {

@@ -12,7 +12,6 @@ var _ Ledger = (*state.Book)(nil)
 
 type testLedger interface {
 	Ledger
-	LoadDraft(id string) (store.Draft, error)
 	UpsertPRFindings(entries []store.PRFinding) error
 	SetPRFindingStatus(repo string, number int, findingID, status, head string) error
 	DiscardDraft(id string) error
