@@ -18,10 +18,14 @@ type checkKey struct {
 	user, repo, sha string
 }
 
+type checkMember struct {
+	pullVersion
+	retry bool
+}
+
 type checkFlight struct {
-	retry   bool
 	cancel  context.CancelFunc
-	members map[*prState]pullVersion
+	members map[*prState]checkMember
 }
 
 type checkWindow struct {
@@ -70,10 +74,13 @@ func (e *Engine) planChecks(keys []state.PRKey, now time.Time) {
 		}
 	}
 	for _, f := range w.active {
-		if f.retry {
-			retrySlots--
-		} else {
-			slots -= len(f.members)
+		// Members share the read but each occupies its own admission lane.
+		for _, member := range f.members {
+			if member.retry {
+				retrySlots--
+			} else {
+				slots--
+			}
 		}
 	}
 	// Due rechecks have their own single lane. Pending heads don't reserve
@@ -121,7 +128,7 @@ func (e *Engine) joinCheck(p *prState) {
 			w.active = make(map[checkKey]*checkFlight)
 		}
 		ctx, cancel := context.WithCancel(e.readContext(e.bgCtx))
-		f = &checkFlight{retry: p.checks != nil, cancel: cancel, members: make(map[*prState]pullVersion)}
+		f = &checkFlight{cancel: cancel, members: make(map[*prState]checkMember)}
 		w.active[key] = f
 		interval, pr, sha := policy.CheckInterval(e.settings.Interval), p.key, p.obs.HeadSHA
 		e.bgWG.Add(1)
@@ -132,7 +139,7 @@ func (e *Engine) joinCheck(p *prState) {
 			e.send(func() { e.finishChecks(key, f, result, err) })
 		}()
 	}
-	f.members[p] = e.pullVersion(p.key)
+	f.members[p] = checkMember{pullVersion: e.pullVersion(p.key), retry: p.checks != nil}
 	p.checksCancel = func() {
 		delete(f.members, p)
 		if len(f.members) == 0 {

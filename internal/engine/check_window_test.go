@@ -265,3 +265,59 @@ func TestChecksWindowLocalGates(t *testing.T) {
 		})
 	}
 }
+
+func TestChecksWindowMixedMembers(t *testing.T) {
+	for _, retryFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("retryFirst=%t", retryFirst), func(t *testing.T) {
+			h := newHarness(t)
+			h.cfg.Concurrency = 1
+			h.cfg.Watch.WaitForChecks = new(true)
+			h.watcher.checksGate = make(chan struct{})
+			h.watcher.checksState = gh.ChecksPending
+			h.start()
+			defer h.stop()
+			defer close(h.watcher.checksGate)
+			h.awaitPollStarted()
+			e, now := h.engine, h.clock.Now()
+			if err := e.call(h.ctx, func() error {
+				add := func(n int, sha string, retry bool) *prState {
+					key := state.NewPRKey("o", "r", n)
+					at := now.Add(-10 * time.Minute)
+					e.observeOpenPull(key, openPull(n, "me", sha), at)
+					p := e.prs[key]
+					if retry {
+						p.checksSha = sha
+						p.checks = policy.RecordChecks(nil, gh.ChecksPending, nil, at)
+					}
+					e.decideAndDispatch(nil)
+					return p
+				}
+				first := add(1, "shared", retryFirst)
+				second := add(2, "shared", !retryFirst)
+				spare := add(3, "spare", false)
+				fresh := add(4, "fresh", false)
+				retry := add(5, "retry", true)
+				if first.checksCancel == nil || second.checksCancel == nil || spare.checksCancel == nil || fresh.checksCancel != nil || retry.checksCancel != nil {
+					return fmt.Errorf("admitted shared=%t/%t spare=%t extra fresh=%t extra retry=%t", first.checksCancel != nil, second.checksCancel != nil, spare.checksCancel != nil, fresh.checksCancel != nil, retry.checksCancel != nil)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				select {
+				case <-h.watcher.checksStarted:
+				case <-time.After(3 * time.Second):
+					t.Fatal("missing shared or spare read")
+				}
+			}
+			h.watcher.mu.Lock()
+			calls := slices.Clone(h.watcher.checksKeys)
+			h.watcher.mu.Unlock()
+			slices.Sort(calls)
+			if !slices.Equal(calls, []string{"o/r@shared", "o/r@spare"}) {
+				t.Fatalf("reads=%v", calls)
+			}
+		})
+	}
+}
