@@ -318,7 +318,7 @@ func (e *Engine) dispatch(now time.Time) {
 
 func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 	watchStarted := false
-	for e.runningCount() < e.concurrency() {
+	for slots := e.concurrency() - e.runningCount(); slots > 0; {
 		var pick *prState
 		classes := [3]int{0, 1, 2}
 		if e.preferFresh {
@@ -333,7 +333,8 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 				if !pr.ready || pr.running != nil || pr.publishing || attemptClass(pr.decision) != class {
 					continue
 				}
-				if pr.preparedDetail() == nil && e.preflightClient() != nil && (len(e.preparing) >= e.concurrency() || e.preparing[k.FullName()] != nil) {
+				// Each pending preflight can fill one vacancy. Completed reads can still start immediately.
+				if pr.preparedDetail() == nil && e.preflightClient() != nil && (len(e.preparing) >= slots || e.preparing[k.FullName()] != nil) {
 					continue
 				}
 				if pick == nil || e.beforeCandidate(pr, pick) {
@@ -375,6 +376,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			pick.ready = false
 			continue
 		}
+		slots--
 		e.lastRepo = repo
 		if d.Trigger == policy.TriggerWatch {
 			e.preferFresh = pick.decision.Retry > 0
