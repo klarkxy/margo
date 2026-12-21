@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image/png"
@@ -74,13 +75,81 @@ func repoJourney(t *testing.T, lang string, joined bool) (*Model, *fakeClient) {
 	return m, f
 }
 
+func journeyClick(t *testing.T, v *ui.Tester, label string) {
+	t.Helper()
+	if err := v.Click(label); err != nil {
+		t.Fatal(err, v.Texts())
+	}
+	v.Frame()
+}
+
+func journeyPreview(t *testing.T, m *Model, v *ui.Tester, f *fakeClient) {
+	t.Helper()
+	if !m.cfgDirty || f.saveCalls != 0 || m.confirmAutoPost != nil {
+		t.Fatal("expected an unsaved draft before Apply")
+	}
+	clickConfigApply(t, m, v)
+	waitPhaseB(t, func() bool { return m.autoPostState().done })
+	v.Frame()
+	v.Frame()
+	if !v.HasText(m.Text("discoveryConfirm")) || !m.cfgDirty || f.saveCalls != 0 {
+		t.Fatal("preview must leave the draft unsaved")
+	}
+}
+
+func journeyConfirm(t *testing.T, m *Model, v *ui.Tester) {
+	t.Helper()
+	// The footer and the dialog both say Apply. Only the dialog shares a row with Cancel.
+	cancel, ok := v.Find(m.Text("cancel"))
+	if !ok {
+		t.Fatal("missing dialog cancel")
+	}
+	y := cancel.Y + cancel.H/2
+	for _, a := range v.AccessAll() {
+		b := a.Bounds
+		if a.Role != ui.RoleButton || a.Name != m.Text("cfgApplyChanges") || a.Disabled || !a.Focusable {
+			continue
+		}
+		if b.X >= cancel.X+cancel.W && b.Y <= y && y < b.Y+b.H {
+			v.ClickAt(b.X+b.W/2, b.Y+b.H/2)
+			return
+		}
+	}
+	t.Fatal("missing enabled confirmation button")
+}
+
+type journeyStore struct {
+	*fakeClient
+	revision string
+	attempts []string
+}
+
+func (f *journeyStore) Config(context.Context) (api.ConfigSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return api.ConfigSnapshot{Config: f.cfg, Revision: f.revision}, nil
+}
+
+func (f *journeyStore) SaveConfig(_ context.Context, cfg store.Config, expected string) (api.ConfigSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.attempts = append(f.attempts, expected)
+	if expected != f.revision {
+		return api.ConfigSnapshot{}, store.ErrConfigConflict
+	}
+	f.cfg = cfg
+	f.saveCalls++
+	f.revision = fmt.Sprintf("saved-%d", f.saveCalls)
+	return api.ConfigSnapshot{Config: cfg, Revision: f.revision}, nil
+}
+
 func TestRepoSettingsEndToEnd(t *testing.T) {
 	t.Run("add and reload", func(t *testing.T) {
 		m, f := repoJourney(t, "en", false)
 		before := f.cfgSnapshot()
-		m.openRepositoryPicker()
 		v := ui.NewTester(m.View, 1164, 1500)
 		v.Frame()
+		journeyClick(t, v, m.Text("cfgAddRepo"))
 		label := visibleLabel(t, v, m.Text("pickerInput"), 1164, 1500)
 		for _, a := range v.AccessAll() {
 			if a.Role == ui.RoleTextField && a.Bounds.Y > label.Y {
@@ -107,18 +176,32 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 			t.Fatal("add did not locate the draft")
 		}
 		f.preview.Added = []string{outsideProject}
-		m.saveForm()
-		waitPhaseB(t, func() bool { return m.autoPostState().done })
-		m.enableAutoPost()
-		waitPhaseB(t, func() bool { return m.autoPostState().enableDone })
-		if err := m.autoPostState().enableErr; err != nil {
-			t.Fatal(err)
+		journeyPreview(t, m, v, f)
+		if !reflect.DeepEqual(f.cfgSnapshot(), before) {
+			t.Fatal("changed stored configuration before confirmation")
 		}
-		v.Frame()
-		if err := m.reloadConfig(t.Context(), m.cfgEditRev); err != nil {
-			t.Fatal(err)
+		journeyConfirm(t, m, v)
+		waitPhaseB(t, func() bool { v.Frame(); return !m.cfgDirty && m.confirmAutoPost == nil })
+		saved := f.cfgSnapshot()
+		added := findRepoConfig(saved.Repos, outsideProject)
+		if f.saveCalls != 1 || added == nil || added.EffectiveWatchMode() != store.RepoWatchInclude || !reflect.DeepEqual(m.cfgBase, saved) {
+			t.Fatal("confirmed repository was not saved exactly once")
 		}
-		v.Frame()
+		// A service-only change distinguishes a real reload from resetting to the cached form.
+		f.mu.Lock()
+		f.cfg.Repos = store.CloneRepos(saved.Repos)
+		findRepoConfig(f.cfg.Repos, outsideProject).TokensPerDay = 731000
+		f.mu.Unlock()
+		journeyClick(t, v, m.Text("repoWatchInherit"))
+		journeyClick(t, v, m.Text("cfgDiscardReload"))
+		if !m.confirmReload || !m.cfgDirty || findRepoConfig(m.cfgForm.Repos, outsideProject).TokensPerDay != 0 {
+			t.Fatal("discard skipped the reload confirmation")
+		}
+		journeyClick(t, v, m.Text("cfgReloadDiscard"))
+		waitPhaseB(t, func() bool { v.Frame(); return !m.cfgDirty && !m.confirmReload })
+		if findRepoConfig(m.cfgForm.Repos, outsideProject).TokensPerDay != 731000 || !reflect.DeepEqual(m.cfgBase, f.cfgSnapshot()) {
+			t.Fatal("reload did not read the latest service configuration")
+		}
 		got := m.cfgBase
 		if f.saveCalls != 1 || !slices.Equal(got.Watch.Owners, []string{"team"}) || len(got.Repos) != 4 {
 			t.Fatal("expected one save for a single repository, with team as the only owner")
@@ -137,14 +220,18 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 		if r == nil || r.WatchMode != "include" {
 			t.Fatal("missing explicit inclusion")
 		}
-		m.applyRepoWatchMode(r, 0)
-		v.Frame()
+		journeyClick(t, v, m.Text("repoWatchInherit"))
+		if !m.cfgDirty || findRepoConfig(m.cfgForm.Repos, outsideProject).EffectiveWatchMode() != store.RepoWatchInherit {
+			t.Fatal("follow did not change the draft")
+		}
 		if !strings.Contains(strings.Join(v.Texts(), " "), "Automatic discovery excludes outside") {
 			t.Fatal("missing exit explanation")
 		}
-		base := newConfigForm(got)
-		m.configChange("repos.outside/project.watch", &base).undo()
-		m.stageConfigEdit()
+		journeyClick(t, v, fmt.Sprintf(m.Text("cfgChangeCount"), 1))
+		journeyClick(t, v, m.Text("cfgRevertOne"))
+		if m.cfgDirty || v.HasText(m.Text("cfgApplyChanges")) {
+			t.Fatal("undo left pending changes")
+		}
 		if findRepoConfig(m.cfgForm.Repos, outsideProject).WatchMode != "include" || f.saveCalls != 1 {
 			t.Fatal("undo lost manual inclusion")
 		}
@@ -158,8 +245,8 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		v.Frame()
-		m.openRepoAction(repoReset, *findRepoConfig(m.cfgForm.Repos, outsideProject))
-		m.applyRepoAction(m.repoAction)
+		journeyClick(t, v, m.Text("repoResetSettings"))
+		journeyClick(t, v, m.Text("repoResetConfirm"))
 		for _, global := range []bool{false, true} {
 			m.cfgForm.WatchAutoPost = global
 			m.stageConfigEdit()
@@ -172,11 +259,18 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 				t.Fatal("reset or global toggle changed overrides")
 			}
 		}
-		m.saveForm()
-		waitPhaseB(t, func() bool { v.Frame(); return !m.cfgDirty })
-		if err := m.prepareStopAutoPost()(t.Context()); err != nil {
-			t.Fatal(err)
+		if f.saveCalls != 0 {
+			t.Fatal("saved before apply")
 		}
+		clickConfigApply(t, m, v)
+		waitPhaseB(t, func() bool { v.Frame(); return !m.cfgDirty })
+		if f.saveCalls != 1 || f.cfgSnapshot().EffectiveAutoPost(outsideProject) {
+			t.Fatal("local draft was not persisted")
+		}
+		journeyClick(t, v, m.Text("navConfig"))
+		journeyClick(t, v, m.Text("subPublish"))
+		journeyClick(t, v, m.Text("cfgStopAutoPost"))
+		waitPhaseB(t, func() bool { v.Frame(); return !m.configSaveInFlight() && !m.cfgBase.AnyAutoPostEnabled() })
 		saved := f.cfgSnapshot()
 		r := findRepoConfig(saved.Repos, outsideProject)
 		if saved.AnyAutoPostEnabled() || r.AutoPost == nil || *r.AutoPost || r.WatchMode != "include" {
@@ -226,10 +320,7 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 		if !v.HasText(m.Text("repoScopeGlobal")) || decide().Action != policy.ActionRun {
 			t.Fatal("role expansion missing")
 		}
-		m.saveForm()
-		waitPhaseB(t, func() bool { return m.autoPostState().done })
-		v.Frame()
-		v.Frame()
+		journeyPreview(t, m, v, f)
 		click("cancel")
 		if m.confirmAutoPost != nil || !m.cfgDirty || f.saveCalls != 0 || decide().Action != policy.ActionRun {
 			t.Fatal("cancel saved or discarded edits")
@@ -237,24 +328,61 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 	})
 	for _, change := range []string{"identity", "revision"} {
 		t.Run(change, func(t *testing.T) {
-			m, f := repoJourney(t, "en", true)
-			m.cfgForm.WatchAuthors = strings.Join(knownRoles, ", ")
-			m.cfgForm.UseDefaultAuthors = false
-			m.stageConfigEdit()
-			m.saveForm()
-			waitPhaseB(t, func() bool { return m.autoPostState().done })
-			f.mu.Lock()
-			if change == "identity" {
-				f.githubLogin = "second"
-			} else {
-				f.saveErr = store.ErrConfigConflict
+			_, f := repoJourney(t, "en", true)
+			const token = "revision-31"
+			f.inventory.ConfigRevision = token
+			service := &journeyStore{fakeClient: f, revision: token}
+			m := NewModel(service)
+			m.SetActivePage(PageRepos)
+			m.SetWindowVisible(true)
+			if _, err := m.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
 			}
-			f.mu.Unlock()
-			m.enableAutoPost()
+			v := ui.NewTester(m.View, 1164, 1100)
+			v.Frame()
+			journeyClick(t, v, m.Text("repoScopeTab"))
+			journeyClick(t, v, m.Text("repoRolesAll"))
+			journeyPreview(t, m, v, f)
+			draftRoles := m.cfgForm.WatchAuthors
+			if m.autoPostState().scope.preview.Revision != token || len(splitCSV(draftRoles)) != len(knownRoles) {
+				t.Fatal("wrong preview revision")
+			}
+			original, _ := service.Config(t.Context())
+			want := original
+			if original.Revision != token || len(service.attempts) != 0 {
+				t.Fatal("preview unexpectedly wrote configuration")
+			}
+			if change == "identity" {
+				f.mu.Lock()
+				f.githubLogin = "second"
+				f.mu.Unlock()
+			} else {
+				// Discovery still serves the preview snapshot while another writer updates the config.
+				other := original.Config
+				other.Model = "p/external"
+				var err error
+				want, err = service.SaveConfig(t.Context(), other, original.Revision)
+				if err != nil || want.Revision == token {
+					t.Fatalf("external write did not advance revision: %v", err)
+				}
+			}
+			if current, _ := service.Config(t.Context()); !reflect.DeepEqual(current, want) || current.Revision == token && change == "revision" {
+				t.Fatal("unexpected service state before confirming")
+			}
+			journeyConfirm(t, m, v)
 			waitPhaseB(t, func() bool { return m.autoPostState().enableDone })
 			err := m.autoPostState().enableErr
-			if err == nil || change == "revision" && !errors.Is(err, store.ErrConfigConflict) || f.saveCalls != 0 || !m.cfgDirty {
-				t.Fatalf("stale confirmation: %v", err)
+			v.Frame()
+			got, _ := service.Config(t.Context())
+			if err == nil || !reflect.DeepEqual(got, want) || !m.cfgDirty || m.cfgForm.UseDefaultAuthors || m.cfgForm.WatchAuthors != draftRoles {
+				t.Fatalf("lost draft or overwrote configuration: %v", err)
+			}
+			if change == "revision" {
+				if !errors.Is(err, store.ErrConfigConflict) || !slices.Equal(service.attempts, []string{token, token}) || f.saveCalls != 1 || got.Config.Model != "p/external" {
+					t.Fatalf("expected rejection of stale token, attempts %v, error %v", service.attempts, err)
+				}
+			} else if len(service.attempts) != 0 {
+				t.Fatal("changed identity reached save")
 			}
 		})
 	}
@@ -357,8 +485,7 @@ func checkRepoWindow(t *testing.T, dir, name, lang string, mode, w, h int) {
 	m.stageConfigEdit()
 	f.preview.UnknownOwners = []string{"missing"}
 	f.preview.Added = nil
-	m.saveForm()
-	waitPhaseB(t, func() bool { return m.autoPostState().done })
+	journeyPreview(t, m, v, f)
 	show("confirm", fmt.Sprintf(m.Text("impactCounts"), m.Text("impactUnknown"), "0"))
 	click("cancel")
 	if m.confirmAutoPost != nil || f.saveCalls != 0 {

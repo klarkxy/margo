@@ -14,7 +14,7 @@
 | R08 恢复默认、停止监控与移除配置 | [#270](https://github.com/klarkxy/margo/issues/270) | [#303](https://github.com/klarkxy/margo/pull/303) |
 | R09 例外规则试算 | [#271](https://github.com/klarkxy/margo/issues/271) | [#298](https://github.com/klarkxy/margo/pull/298) |
 | R10 应用前的影响预览 | [#272](https://github.com/klarkxy/margo/issues/272) | [#301](https://github.com/klarkxy/margo/pull/301) |
-| R11 跨页回归与新手操作 | [#273](https://github.com/klarkxy/margo/issues/273) | 本次交付 |
+| R11 跨页回归与新手操作 | [#273](https://github.com/klarkxy/margo/issues/273) | [#311](https://github.com/klarkxy/margo/pull/311) |
 
 ## 复现步骤
 
@@ -40,7 +40,9 @@ go test -race ./internal/tray
 | 1164 × 751 | [写权限未知](assets/repo-settings/detail-1164x751.png) | [前后对照](assets/repo-settings/compare-1164x751.png) |
 | 480 × 750 | [写权限未知](assets/repo-settings/detail-480x750.png) | [前后对照](assets/repo-settings/compare-480x750.png) |
 
-- A · 输入 `outside/project` 后始终监控，只添加单仓。重载后改选跟随，查看退出监控的提示，再撤回。
+- A · 输入 `outside/project` 后始终监控，只添加单仓。点击底栏的应用按钮，检查此时尚未保存。点击弹窗中的确认按钮后只写入一次。改选跟随，丢弃修改并重载，核对服务端更新的预算。再次改选跟随，从变更列表撤回。
 - B · 选择仅存本地草稿，恢复审查参数并切换全局发布。检查其他仓库的选择，再紧急停用自动发布。
 - C · 用外部贡献者的非草稿 PR 试算。两条例外分别提供模型和推理强度，初筛仍按作者角色跳过。扩大角色范围后取消确认，保留草稿。
 - D · 区分开放数、读取受阻、写入未知和写入被拒。暂停后检查状态提示，来源不完整时确认预览标出未知影响。
+
+并发检查在角色预览后由另一写入者更新模型并推进配置版本。确认时托盘仍提交预览时的版本，服务端拒绝旧版本，保留新模型和本地角色草稿。另测预览后切换账号，确认请求应在写入前停止。
