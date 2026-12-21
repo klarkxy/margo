@@ -9,6 +9,14 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 )
 
+type freshHeadChecksKey struct{}
+
+// WithFreshHeadChecks bypasses the previous result for a recovery read.
+// The new result retains the normal cache lifetime.
+func WithFreshHeadChecks(ctx context.Context) context.Context {
+	return context.WithValue(ctx, freshHeadChecksKey{}, true)
+}
+
 type headChecksEntry struct {
 	user      string
 	client    *gh.Client
@@ -22,6 +30,9 @@ func (w *Watcher) HeadChecks(ctx context.Context, interval time.Duration, owner,
 	now := w.now()
 	w.mu.Lock()
 	user, ghClient := w.user, w.github
+	if ctx.Value(freshHeadChecksKey{}) == true {
+		delete(w.checksCache, key)
+	}
 	entry, ok := w.checksCache[key]
 	w.mu.Unlock()
 	if ok && entry.client == ghClient && entry.user == user && now.Sub(entry.at) < interval {

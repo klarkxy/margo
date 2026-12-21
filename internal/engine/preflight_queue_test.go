@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -21,7 +22,19 @@ type queueExecutor struct {
 
 func (x queueExecutor) PreflightClient() *gh.Client { return x.client }
 
+type cachedQueueWatcher struct {
+	localReads
+	checks *watch.Watcher
+}
+
+func (w cachedQueueWatcher) HeadChecks(ctx context.Context, interval time.Duration, owner, repo, sha string) (gh.ChecksState, error) {
+	return w.checks.HeadChecks(ctx, interval, owner, repo, sha)
+}
+
 type prepareQueue struct {
+	ciState atomic.Value
+	ciReads atomic.Int32
+	checks  *watch.Watcher
 	*harness
 	failed, healthy, recovered atomic.Int32
 	online                     atomic.Bool
@@ -31,6 +44,12 @@ func newPrepareQueue(t *testing.T, repos map[string]int, waitForChecks bool) *pr
 	t.Helper()
 	q := &prepareQueue{harness: newHarness(t)}
 	mux := http.NewServeMux()
+	q.ciState.Store("success")
+	mux.HandleFunc("GET /repos/o/bad/commits/abc/check-runs", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"check_runs":[]}`) })
+	mux.HandleFunc("GET /repos/o/bad/commits/abc/status", func(w http.ResponseWriter, r *http.Request) {
+		q.ciReads.Add(1)
+		fmt.Fprintf(w, `{"state":%[1]q,"total_count":1,"statuses":[{"state":%[1]q}]}`, q.ciState.Load())
+	})
 	mux.HandleFunc("GET /repos/o/{repo}/pulls/{number}", func(w http.ResponseWriter, r *http.Request) {
 		repo := r.PathValue("repo")
 		if repo == "healthy" {
@@ -48,7 +67,8 @@ func newPrepareQueue(t *testing.T, repos map[string]int, waitForChecks bool) *pr
 	t.Cleanup(srv.Close)
 	client := &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}
 	q.engine.executor = queueExecutor{q.exec, client}
-	q.engine.watcher = localReads{q.watcher, client}
+	q.checks = watch.New(watch.Options{GitHub: client, Now: q.clock.Now})
+	q.engine.watcher = cachedQueueWatcher{localReads{q.watcher, client}, q.checks}
 	q.engine.reads = policy.NewGitHubReadGate(q.clock.Now, func(time.Duration) time.Duration { return 0 })
 	q.cfg.Concurrency = 3
 	q.cfg.Watch.WaitForChecks = &waitForChecks
@@ -190,25 +210,38 @@ func TestGitHubPrepareCrossRepoPromotionAndRecovery(t *testing.T) {
 }
 
 func TestGitHubPrepareRecoveryRechecksCI(t *testing.T) {
-	q := newPrepareQueue(t, map[string]int{"bad": 1}, true)
-	q.waitCooldown("o/bad", "repo", time.Minute)
-	q.watcher.mu.Lock()
-	q.watcher.checksState = gh.ChecksPending
-	q.watcher.mu.Unlock()
-	q.online.Store(true)
-	q.advance(time.Minute)
-	deadline := time.Now().Add(5 * time.Second)
-	for q.engine.Snapshot().PRs[0].Reason != policy.ReasonChecksPending {
-		if time.Now().After(deadline) {
-			t.Fatalf("recovered PR: %+v", q.engine.Snapshot().PRs[0])
-		}
-		time.Sleep(time.Millisecond)
+	for _, tc := range []struct {
+		status string
+		reason policy.Reason
+		checks gh.ChecksState
+	}{{"pending", policy.ReasonChecksPending, gh.ChecksPending}, {"failure", policy.ReasonChecksFailed, gh.ChecksFailed}} {
+		t.Run(tc.status, func(t *testing.T) {
+			q := newPrepareQueue(t, map[string]int{"bad": 1}, true)
+			q.waitCooldown("o/bad", "repo", time.Minute)
+			assertCached := func(want gh.ChecksState, n int32) {
+				t.Helper()
+				got, err := q.checks.HeadChecks(t.Context(), 10*time.Minute, "o", "bad", "abc")
+				if err != nil || got != want || q.ciReads.Load() != n {
+					t.Fatalf("checks=%v err=%v status GETs=%d want %v/%d", got, err, q.ciReads.Load(), want, n)
+				}
+			}
+			q.ciState.Store(tc.status)
+			assertCached(gh.ChecksPassed, 1)
+			q.online.Store(true)
+			q.advance(time.Minute)
+			deadline := time.Now().Add(5 * time.Second)
+			for q.engine.Snapshot().PRs[0].Reason != tc.reason {
+				if q.engine.Snapshot().Running > 0 || time.Now().After(deadline) {
+					t.Fatalf("recovered PR: %+v status GETs=%d", q.engine.Snapshot().PRs[0], q.ciReads.Load())
+				}
+				time.Sleep(time.Millisecond)
+			}
+			q.checkStarts(0)
+			q.ciState.Store("success")
+			assertCached(tc.checks, 2)
+			q.advance(10 * time.Minute)
+			q.finishDraft()
+			q.checkStarts(1)
+		})
 	}
-	q.checkStarts(0)
-	q.watcher.mu.Lock()
-	q.watcher.checksState = gh.ChecksPassed
-	q.watcher.mu.Unlock()
-	q.advance(10 * time.Minute)
-	q.finishDraft()
-	q.checkStarts(1)
 }

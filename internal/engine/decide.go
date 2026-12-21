@@ -12,6 +12,7 @@ import (
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 func (e *Engine) reloadConfig() {
@@ -306,6 +307,9 @@ func (e *Engine) fetchChecks(pr *prState) {
 	version, gen := e.pullVersion(key), pr.gen
 	client := e.readClient()
 	ctx, cancel := context.WithCancel(e.readContext(e.bgCtx))
+	if pr.refreshChecks {
+		ctx = watch.WithFreshHeadChecks(ctx)
+	}
 	pr.checksCancel = cancel
 	e.bgWG.Add(1)
 	go func() {
