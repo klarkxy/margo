@@ -153,6 +153,10 @@ func TestUIInventoryNineRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Frame()
+	if err := v.Click(m.Text("repoAdvancedModel")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
 	if err := v.Click(m.Text("effortHigh")); err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +196,7 @@ func TestUIInventoryDeniedNoZero(t *testing.T) {
 
 func TestUIInventoryNoticesAndEditorRoundTrip(t *testing.T) {
 	m, _ := inventoryPageFixture(t, discoveryF58(false), store.DefaultConfig(), nil)
-	v := ui.NewTester(m.View, 1180, 1800)
+	v := ui.NewTester(m.View, 1180, 2200)
 	v.Frame()
 
 	folded := fmt.Sprintf(m.Text("legacyNoticesFold"), 2)
@@ -236,7 +240,13 @@ func TestUIInventoryNoticesAndEditorRoundTrip(t *testing.T) {
 	if !m.IsExpanded("inventory:klarkxy/ds-dot") {
 		t.Fatal("clicking the row did not expand its facts and editor")
 	}
-	order := []string{"repoWatchMode", "repoAutoPostLabel", "repoModelLabel", "cfgIntensity", "cfgEffort", "quotaTokensDay"}
+	for _, key := range []string{"repoAdvancedModel", "repoAdvancedResources", "repoAdvancedInline"} {
+		if err := v.Click(m.Text(key)); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+	}
+	order := []string{"repoWatchMode", "repoAutoPostLabel", "repoModelLabel", "cfgIntensity", "cfgEffort", "cfgPlan", "cfgLanguage", "quotaTokensDay", "qMaxLines", "cfgTimeout", "qIdleTimeout", "inlineMinSeverityLabel"}
 	var lastY float32 = -1
 	for _, key := range order {
 		r, ok := v.Find(m.Text(key))
@@ -245,22 +255,6 @@ func TestUIInventoryNoticesAndEditorRoundTrip(t *testing.T) {
 		}
 		if r.Y <= lastY {
 			t.Fatalf("editor field %q out of order: y=%g after %g", key, r.Y, lastY)
-		}
-		lastY = r.Y
-	}
-	if err := v.Click(m.Text("repoMoreSettings")); err != nil {
-		t.Fatal(err)
-	}
-	v.Frame()
-	more := []string{"cfgPlan", "cfgLanguage", "cfgTimeout", "qMaxLines", "qIdleTimeout"}
-	lastY = -1
-	for _, key := range more {
-		r, ok := v.Find(m.Text(key))
-		if !ok || r.W <= 0 || r.H <= 0 {
-			t.Fatalf("more settings missing %q: %q", key, v.Texts())
-		}
-		if r.Y <= lastY {
-			t.Fatalf("more settings field %q out of order: y=%g after %g", key, r.Y, lastY)
 		}
 		lastY = r.Y
 	}
@@ -297,7 +291,7 @@ func TestUIInventoryNoticesAndEditorRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if m.removeRepo == nil || !v.HasText(m.Text("repoRemovalInherit")) {
+	if m.repoAction == nil || !v.HasText(fmt.Sprintf(m.Text("watchVia"), "klarkxy")) {
 		t.Fatalf("remove dialog did not explain the restored account source: %q", v.Texts())
 	}
 	if err := v.Click(m.Text("cancel")); err != nil {

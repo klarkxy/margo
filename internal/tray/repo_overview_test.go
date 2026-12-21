@@ -146,6 +146,7 @@ func TestRepoOverviewAndScanFacts(t *testing.T) {
 					click("atlas/core")
 				}
 				click("orbit/core")
+				m.SetExpanded("repo-advanced:orbit/core:resources", true)
 				f.mu.Lock()
 				rows := f.inventory.Repos
 				rows[0], rows[1] = rows[1], rows[0]
@@ -377,6 +378,7 @@ func TestRepoOverviewActiveRevision(t *testing.T) {
 
 func TestRepoOverviewFilterRestoresSelection(t *testing.T) {
 	m, _ := overviewFixture(t, "en", "current")
+	m.SetExpanded("repo-advanced:orbit/core:resources", true)
 	v := ui.NewTester(m.View, 1164, 751)
 	v.Frame()
 	for _, filter := range []bool{true, false} {
@@ -501,4 +503,39 @@ func TestRepoPostPermissionIdentity(t *testing.T) {
 			t.Fatal(v.Texts())
 		}
 	}
+}
+
+func TestRepoPendingIdentityKeepsIssues(t *testing.T) {
+	m, _ := overviewFixture(t, "en", "denied")
+	m.inventoryFilter = inventoryIssues
+	rows := []api.WatchRepo{{Name: "orbit/core", ScopeReason: "config_conflict", Scan: "blocked", ReadPulls: "no_access", WriteReview: "no_access", AutoHoldReason: "access_blocked"}, {Name: "orbit/archive", ScopeReason: "archived"}, {Name: "orbit/fork", ScopeReason: "fork"}}
+	m.discovery.inventory.Repos = rows
+	v := ui.NewTester(m.View, 480, 750)
+	v.Frame()
+	if !v.HasText(m.Text("overviewReadDenied")) {
+		t.Fatal(v.Texts())
+	}
+	m.configSnap.ActiveGitHubUser = "another"
+	v.Frame()
+	v.Frame()
+	text := strings.Join(v.Texts(), " ")
+	if !m.IsExpanded("inventory:orbit/core") || !strings.Contains(text, m.Text("discovery_config_conflict")) || !v.HasText(m.Text("setupIdentityPending")) || v.HasText(m.Text("overviewReadDenied")) || v.HasText(m.Text("overviewWriteDenied")) {
+		t.Fatal(text)
+	}
+	got := selectInventory(reposWithoutAccount(rows), inventoryIssues, "")
+	if got.archived != 1 || got.forks != 1 || len(got.rows) != 1 || rows[0].Scan != "blocked" {
+		t.Fatal(got)
+	}
+}
+func TestRepoLegacyFirstVisit(t *testing.T) {
+	m, f := overviewFixture(t, "en", "legacy")
+	m.ghAuth = gitHubAuthUIState{}
+	f.mu.Lock()
+	f.status.RepoAccess = []gh.RepoAccess{{Repo: "orbit/core", Reviewer: "reviewer[bot]", ReadPulls: gh.AccessNoAccess, Blocked: true}}
+	f.mu.Unlock()
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	v := ui.NewTester(m.View, 480, 750)
+	waitPhaseB(t, func() bool { v.Frame(); return v.HasText(m.Text("overviewReadDenied")) })
 }

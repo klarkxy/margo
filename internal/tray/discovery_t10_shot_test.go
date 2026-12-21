@@ -138,8 +138,7 @@ func TestDiscoveryT10Shots(t *testing.T) {
 	render(confirm, "t10-confirm-360x550", 360, 550)
 
 	remove, _ := newModel(scopeCfg, discoveryF58(false))
-	repo := store.CloneRepoConfig(remove.cfgForm.Repos[0])
-	remove.removeRepo = &repo
+	remove.openRepoAction(repoRemove, remove.cfgForm.Repos[0])
 	render(remove, "t10-remove-480x750", 480, 750)
 	_ = fmt.Sprint(confirm.autoPostState().scope)
 }

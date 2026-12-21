@@ -230,6 +230,8 @@ func (m *Model) routeConditions(c *ui.Context, key string, r *store.RouteConfig,
 }
 
 type routeReorder struct {
+	before           routePreviewState
+	origin           string
 	from, to         int
 	generation, edit uint64
 }
@@ -247,7 +249,8 @@ func (m *Model) moveRoute(from, to int) {
 	m.cfgForm.swapRoutes(from, to)
 	m.clearIndexedRouteEditors()
 	m.stageConfigEdit()
-	m.routeMove = routeReorder{from: from, to: to, generation: m.cfgFormGen, edit: m.cfgEditRev}
+	m.routeMove = routeReorder{origin: m.routePreviewOrigin(), before: m.routePreviewState, from: from, to: to, generation: m.cfgFormGen, edit: m.cfgEditRev}
+	m.previewOpen = true
 	// Seed only an empty simulator. Never replace a manually entered sample.
 	if m.runPreviewRepo == "" && m.runPreviewAuthor == "" && m.runPreviewRoleIdx == 0 {
 		for _, r := range []store.RouteConfig{routes[to], routes[from]} {
@@ -268,11 +271,42 @@ func (m *Model) moveRoute(from, to int) {
 	}
 }
 
+func (m *Model) routePreviewOrigin() string {
+	if m.repoReturn != nil {
+		return store.RepoKey(m.repoReturn.name)
+	}
+	return ""
+}
+
+func (m *Model) canUndoRouteMove() bool {
+	move := m.routeMove
+	return move.from != move.to && move.generation == m.cfgFormGen && move.edit == m.cfgEditRev && max(move.from, move.to) < len(m.cfgForm.Routes)
+}
+
+func (m *Model) routeMoveControls(c *ui.Context, colors palette) {
+	if !m.canUndoRouteMove() {
+		return
+	}
+	move := m.routeMove
+	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+		ui.Text(c, m.Text("routeOrderChange")).FontSize(12).Bold().TextColor(colors.Accent)
+		if uiButtonSmall(c, m.Text("routeUndoMove"), btnSecondary).Clicked() {
+			m.cfgForm.swapRoutes(move.from, move.to)
+			m.clearIndexedRouteEditors()
+			if move.origin == m.routePreviewOrigin() {
+				m.routePreviewState = move.before
+			}
+			m.routeMove = routeReorder{}
+			m.stageConfigEdit()
+		}
+	})
+}
+
 // Recompute both sides from the same sample, even after editing its author.
 // A new config generation or any subsequent draft edit expires the comparison.
 func (m *Model) routeComparison(c *ui.Context, colors palette, after runPreview) {
 	move := m.routeMove
-	if move.from == move.to || move.generation != m.cfgFormGen || move.edit != m.cfgEditRev || max(move.from, move.to) >= len(m.cfgForm.Routes) {
+	if !m.canUndoRouteMove() {
 		return
 	}
 	beforeCfg, err := m.cfgForm.toConfig(m.cfgBase)
@@ -286,7 +320,6 @@ func (m *Model) routeComparison(c *ui.Context, colors palette, after runPreview)
 		ui.Text(c, firstLine(err.Error())).FontSize(12).TextColor(colors.Danger)
 		return
 	}
-	ui.Text(c, m.Text("routeOrderChange")).FontSize(12).Bold().TextColor(colors.Accent)
 	prev := m.runPreviewRows(before)
 	changed := false
 	for i, row := range m.runPreviewRows(after) {

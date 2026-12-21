@@ -62,21 +62,13 @@ func discoveredRepoRow() repoRow {
 	return repoRow{Name: "org/app", Owner: "org", Index: -1, Mode: store.RepoWatchInherit, Watched: true, Status: repoRowWatchedByOwner}
 }
 
-func openMoreSettings(t *testing.T, v *ui.Tester, m *Model) {
-	t.Helper()
-	if err := v.Click(m.Text("repoMoreSettings")); err != nil {
-		t.Fatalf("open more settings: %v; texts=%v", err, v.Texts())
-	}
-	v.Frame()
-}
-
 func TestRepoEditorMaxLinesUsesCurrentFrameText(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Watch.Owners = []string{"org"}
 	m, _ := phaseBFixture(t, cfg)
 	row := discoveredRepoRow()
+	m.SetExpanded("repo-advanced:org/app:resources", true)
 	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 900)
-	openMoreSettings(t, v, m)
 	label := row.Name + " · " + m.Text("qMaxLines")
 
 	editLimit(t, v, label, "800")
@@ -108,8 +100,8 @@ func TestMaxLinesUndoOnDiscoveredRepoDropsEmptyShell(t *testing.T) {
 	cfg.Watch.Owners = []string{"org"}
 	m, _ := phaseBFixture(t, cfg)
 	row := discoveredRepoRow()
+	m.SetExpanded("repo-advanced:org/app:resources", true)
 	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 900)
-	openMoreSettings(t, v, m)
 	editLimit(t, v, row.Name+" · "+m.Text("qMaxLines"), "abc")
 	if len(m.cfgForm.Repos) != 1 {
 		t.Fatalf("expected an inherit shell, got %#v", m.cfgForm.Repos)

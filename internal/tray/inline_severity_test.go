@@ -78,6 +78,7 @@ func TestInlineMinSeverityPublishSelectorAndRepoEditor(t *testing.T) {
 	checkDraftFields(t, m, "inline_min_severity")
 
 	row := repoRow{Name: "org/app", Owner: "org", Index: 0, Mode: store.RepoWatchInclude, Watched: true, Status: repoRowWatchedAlways}
+	m.SetExpanded("repo-advanced:org/app:inline", true)
 	repoView := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 1700)
 	if !repoView.HasText(m.Text("inlineMinSeverityLabel")) {
 		t.Fatalf("repo editor missing inline severity selector: %v", repoView.Texts())

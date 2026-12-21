@@ -125,6 +125,7 @@ func TestUIConfigAcrossPages(t *testing.T) {
 	m.SetActivePage(PageRepos)
 	view.Frame()
 	click("acme/app")
+	click(m.Text("repoAdvancedModel"))
 	click(m.Text("effortHigh"))
 	if m.cfgForm.Repos[0].Effort != "high" {
 		t.Fatalf("repository edit was not staged: %+v", m.cfgForm.Repos)
@@ -181,6 +182,8 @@ func TestUIConfigAcrossPages(t *testing.T) {
 	// Collapse the summary to expose the effort control below the destination.
 	click(fmt.Sprintf(m.Text("cfgChangeCount"), 2))
 	m.SetActivePage(PageRepos)
+	view.Frame()
+	view.Scroll(850, 350, 0, 180)
 	view.Frame()
 	click(m.Text("effortHigh"))
 	checkDraftFields(t, m, "concurrency", "model", "repos.acme/app.effort")
@@ -558,7 +561,9 @@ func TestUIConfigLocateJumpsByFieldType(t *testing.T) {
 	}{
 		{"watch.authors", PageRepos, -1, func() bool { return m.repoTab == reposScope }, false, nil},
 		{"watch.owners", PageRepos, -1, func() bool { return m.repoTab == reposDiscovery }, true, nil},
-		{"repos.acme/app.timeout", PageRepos, -1, func() bool { return m.repoMoreOpen["acme/app"] && m.repoQuery == "acme/app" }, true, nil},
+		{"repos.acme/app.timeout", PageRepos, -1, func() bool {
+			return m.IsExpanded("repo-advanced:acme/app:resources") && m.repoQuery == "acme/app"
+		}, true, nil},
 		{"provider.url.svc", PageConfig, ConfigSubModel, func() bool {
 			return m.selectedProvider == "svc" && !m.customProvOpen && m.providerAddKey == "" && m.providerDetailAdvanced
 		}, true, func() {

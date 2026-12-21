@@ -271,9 +271,13 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		return group("cfgModelOverrides", b.Models, f.Models, func() { f.Models = b.Models })
 	case "routes":
 		return group("routesTab", b.Routes, f.Routes, func() {
+			if m.canUndoRouteMove() && m.routeMove.origin == m.routePreviewOrigin() {
+				m.routePreviewState = m.routeMove.before
+			}
 			f.Routes = b.Routes
 			f.routeOriginalNames = b.routeOriginalNames
-			clear(m.routeEditing)
+			m.clearIndexedRouteEditors()
+			m.routeMove = routeReorder{}
 		})
 	case "repos":
 		return group("cfgReposSec", b.Repos, f.Repos, func() {
@@ -396,16 +400,30 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 		}
 		return draftChange{object: m.Text("cfgReposSec"), title: m.Text("cfgRepoOrder"), from: names(after), to: names(f.Repos), undo: func() { f.Repos = store.CloneRepos(after) }}
 	}
-	a, z := index(before, name), index(f.Repos, name)
-	if a < 0 && z >= 0 {
-		row := f.Repos[z].Name
-		return draftChange{object: row, title: m.Text("cfgReposSec"), from: "–", to: row, undo: func() {
-			m.deleteRepoRule(z)
-		}}
+	undoRow := func(edit func(int)) func() {
+		return func() {
+			ids := store.RepoIndices(store.Config{Repos: f.Repos}, name)
+			if len(ids) == 1 {
+				edit(ids[0])
+			}
+		}
 	}
-	if a >= 0 && z < 0 {
+	dot := strings.LastIndexByte(name, '.')
+	rowKey := dot < 0 || !isRepoField(name[dot+1:])
+	if strings.HasSuffix(name, ".") && repoRowChangeKey(strings.TrimSuffix(name, ".")) == key {
+		name = strings.TrimSuffix(name, ".")
+	}
+	a, z := index(before, name), index(f.Repos, name)
+	if rowKey && a < 0 && z >= 0 {
+		row := f.Repos[z].Name
+		return draftChange{object: row, title: m.Text("cfgReposSec"), from: "–", to: row, undo: undoRow(m.deleteRepoRule)}
+	}
+	if rowKey && a >= 0 && z < 0 {
 		row := before[a].Name
 		return draftChange{object: row, title: m.Text("cfgReposSec"), from: row, to: "–", undo: func() {
+			if index(f.Repos, name) >= 0 {
+				return
+			}
 			// Keep the relative position of the restored row even when earlier
 			// rows have also been deleted.
 			pos := len(f.Repos)
@@ -427,7 +445,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	a, z = index(before, name), index(f.Repos, name)
 	if a < 0 && z >= 0 && part == "tokens_per_day" {
 		r := &f.Repos[z]
-		to := m.Text("tokenUnlimited")
+		to := m.Text("repoAdvNoBudget")
 		if raw, ok := f.RepoTokenInputs[name]; ok {
 			to = raw
 		} else if r.TokensPerDay > 0 {
@@ -436,15 +454,16 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 		return draftChange{
 			object: r.Name,
 			title:  m.Text("quotaTokensDay"),
-			from:   m.Text("tokenUnlimited"),
+			from:   m.Text("repoAdvNoBudget"),
 			to:     to,
-			undo: func() {
+			undo: undoRow(func(z int) {
+				r := &f.Repos[z]
 				r.TokensPerDay = 0
 				delete(f.RepoTokenInputs, name)
 				if r.EffectiveWatchMode() == store.RepoWatchInherit && !r.HasReviewOverrides() {
 					m.deleteRepoRule(z)
 				}
-			},
+			}),
 		}
 	}
 	if a < 0 && z >= 0 && part == "max_lines" {
@@ -460,13 +479,14 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			title:  m.Text("qMaxLines"),
 			from:   m.Text("followDefault"),
 			to:     to,
-			undo: func() {
+			undo: undoRow(func(z int) {
+				r := &f.Repos[z]
 				r.MaxLines = 0
 				delete(f.RepoMaxLinesInputs, name)
 				if r.EffectiveWatchMode() == store.RepoWatchInherit && !r.HasReviewOverrides() {
 					m.deleteRepoRule(z)
 				}
-			},
+			}),
 		}
 	}
 	if a < 0 || z < 0 {
@@ -479,16 +499,19 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 		}
 		return value
 	}
-	change := func(label, from, to string, undo func()) draftChange {
-		return draftChange{object: old.Name, title: m.Text(label), from: show(from), to: show(to), undo: undo}
+	undoField := func(edit func(*store.RepoConfig)) func() {
+		return undoRow(func(i int) { edit(&f.Repos[i]) })
+	}
+	change := func(label, from, to string, edit func(*store.RepoConfig)) draftChange {
+		return draftChange{object: old.Name, title: m.Text(label), from: show(from), to: show(to), undo: undoField(edit)}
 	}
 	switch part {
 	case "name":
-		return change("cfgReposSec", old.Name, r.Name, func() { r.Name = old.Name })
+		return change("cfgReposSec", old.Name, r.Name, func(r *store.RepoConfig) { r.Name = old.Name })
 	case "model":
-		return change("repoModelLabel", old.Model, r.Model, func() { r.Model = old.Model })
+		return change("repoModelLabel", old.Model, r.Model, func(r *store.RepoConfig) { r.Model = old.Model })
 	case "effort":
-		return change("cfgEffort", old.Effort, r.Effort, func() { r.Effort = old.Effort })
+		return change("cfgEffort", old.Effort, r.Effort, func(r *store.RepoConfig) { r.Effort = old.Effort })
 	case "intensity":
 		format := func(v string) string {
 			if v == "" {
@@ -496,7 +519,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			}
 			return m.intensityValueLabel(v)
 		}
-		return change("cfgIntensity", format(old.Intensity), format(r.Intensity), func() { r.Intensity = old.Intensity })
+		return change("cfgIntensity", format(old.Intensity), format(r.Intensity), func(r *store.RepoConfig) { r.Intensity = old.Intensity })
 	case "plan":
 		format := func(v string) string {
 			if v == "" {
@@ -504,13 +527,17 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			}
 			return m.planValueLabel(v)
 		}
-		return change("cfgPlan", format(old.Plan), format(r.Plan), func() { r.Plan = old.Plan })
+		return change("cfgPlan", format(old.Plan), format(r.Plan), func(r *store.RepoConfig) { r.Plan = old.Plan })
 	case "timeout":
-		return change("cfgTimeout", old.Timeout, r.Timeout, func() { r.Timeout = old.Timeout })
+		return change("cfgTimeout", old.Timeout, r.Timeout, func(r *store.RepoConfig) { r.Timeout = old.Timeout })
 	case "idle_timeout":
-		return change("qIdleTimeout", old.IdleTimeout, r.IdleTimeout, func() { r.IdleTimeout = old.IdleTimeout })
+		return change("qIdleTimeout", old.IdleTimeout, r.IdleTimeout, func(r *store.RepoConfig) { r.IdleTimeout = old.IdleTimeout })
 	case "max_lines":
-		return change("qMaxLines", intToStr(old.MaxLines), intToStr(r.MaxLines), func() {
+		to := intToStr(r.MaxLines)
+		if raw, ok := f.RepoMaxLinesInputs[name]; ok {
+			to = raw
+		}
+		return change("qMaxLines", orDefault(intToStr(old.MaxLines), m.Text("followDefault")), orDefault(to, m.Text("followDefault")), func(r *store.RepoConfig) {
 			r.MaxLines = old.MaxLines
 			delete(f.RepoMaxLinesInputs, name)
 		})
@@ -521,15 +548,15 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			}
 			return m.severityText(finding.Severity(v))
 		}
-		return change("inlineMinSeverityLabel", format(old.InlineMinSeverity), format(r.InlineMinSeverity), func() { r.InlineMinSeverity = old.InlineMinSeverity })
+		return change("inlineMinSeverityLabel", format(old.InlineMinSeverity), format(r.InlineMinSeverity), func(r *store.RepoConfig) { r.InlineMinSeverity = old.InlineMinSeverity })
 	case "language":
-		return change("cfgLanguage", old.Language, r.Language, func() { r.Language = old.Language })
+		return change("cfgLanguage", old.Language, r.Language, func(r *store.RepoConfig) { r.Language = old.Language })
 	case "tokens_per_day":
-		from := m.Text("tokenUnlimited")
+		from := m.Text("repoAdvNoBudget")
 		if old.TokensPerDay > 0 {
 			from = formatEditableTokenBudget(old.TokensPerDay)
 		}
-		to := m.Text("tokenUnlimited")
+		to := m.Text("repoAdvNoBudget")
 		if raw, ok := f.RepoTokenInputs[name]; ok {
 			if n, err := store.ParseTokenCount(raw); err != nil {
 				to = raw
@@ -544,10 +571,10 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			title:  m.Text("quotaTokensDay"),
 			from:   from,
 			to:     to,
-			undo: func() {
+			undo: undoField(func(r *store.RepoConfig) {
 				r.TokensPerDay = old.TokensPerDay
 				delete(f.RepoTokenInputs, name)
-			},
+			}),
 		}
 	case "auto_post":
 		format := func(v *bool) string {
@@ -564,12 +591,12 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			title:  m.Text("repoAutoPostLabel"),
 			from:   format(old.AutoPost),
 			to:     format(r.AutoPost),
-			undo: func() {
+			undo: undoField(func(r *store.RepoConfig) {
 				r.AutoPost = cloneBoolPtr(old.AutoPost)
-			},
+			}),
 		}
 	case "watch":
-		return change("cfgWho", old.EffectiveWatchMode(), r.EffectiveWatchMode(), func() {
+		return change("cfgWho", old.EffectiveWatchMode(), r.EffectiveWatchMode(), func(r *store.RepoConfig) {
 			r.Watch, r.WatchMode = old.Watch, old.WatchMode
 		})
 	}

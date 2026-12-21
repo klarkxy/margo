@@ -109,7 +109,13 @@ func TestRepoSettingsEditorControlsValidationAndUsage(t *testing.T) {
 
 	// Discovered repo not yet in cfg.Repos (row.Index == -1).
 	row := repoRow{Name: "org/app", Owner: "org", Index: -1, Mode: store.RepoWatchInherit, Watched: true, Status: repoRowWatchedByOwner}
-	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 900)
+	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 1500)
+	if v.HasText(m.Text("planGroups")) || v.HasText(m.Text("quotaTokensDay")) {
+		t.Fatal("model and resource settings should start collapsed")
+	}
+	m.SetExpanded("repo-advanced:org/app:model", true)
+	m.SetExpanded("repo-advanced:org/app:resources", true)
+	v.Frame()
 
 	// Today's repo usage renders even before a limit is set.
 	if !v.HasText(fmt.Sprintf(m.Text("repoTokenUsage"), "1.5M")) {
@@ -165,14 +171,6 @@ func TestRepoSettingsEditorControlsValidationAndUsage(t *testing.T) {
 		t.Fatalf("undo did not clear invalid token input: %v", err)
 	}
 
-	// More settings disclosure is closed by default, opens on click, and edits Plan/Language/Timeout/IdleTimeout.
-	if v.HasText(m.Text("planGroups")) {
-		t.Fatal("more settings should start closed when no advanced repo overrides are set")
-	}
-	if err := v.Click(m.Text("repoMoreSettings")); err != nil {
-		t.Fatal(err)
-	}
-	v.Frame()
 	if err := v.Click(m.Text("planGroups")); err != nil {
 		t.Fatal(err)
 	}
@@ -188,12 +186,11 @@ func TestRepoSettingsEditorControlsValidationAndUsage(t *testing.T) {
 		t.Fatalf("invalid repo timeout not blocked: err=%v saves=%d", m.configApplyError(), f.saveCalls)
 	}
 
-	// jumpToConfigField navigates to Repos page and opens More settings for timeout errors.
 	m.SetActivePage(PageConfig)
-	m.repoMoreOpen = nil
+	m.SetExpanded("repo-advanced:org/app:resources", false)
 	m.jumpToConfigField("repos.org/app.timeout")
-	if m.ActivePage() != PageRepos || !m.repoMoreOpen["org/app"] || m.repoQuery != "org/app" {
-		t.Fatalf("jumpToConfigField failed: page=%d more=%v query=%q", m.ActivePage(), m.repoMoreOpen, m.repoQuery)
+	if m.ActivePage() != PageRepos || !m.IsExpanded("repo-advanced:org/app:resources") || m.repoQuery != "org/app" {
+		t.Fatalf("timeout jump missed repository resources: page=%d query=%q", m.ActivePage(), m.repoQuery)
 	}
 }
 
@@ -202,6 +199,7 @@ func TestUndoInvalidTokenOnDiscoveredRepoDropsEmptyShell(t *testing.T) {
 	cfg.Watch.Owners = []string{"org"}
 	m, _ := phaseBFixture(t, cfg)
 	row := repoRow{Name: "org/app", Owner: "org", Index: -1, Mode: store.RepoWatchInherit, Watched: true, Status: repoRowWatchedByOwner}
+	m.SetExpanded("repo-advanced:org/app:resources", true)
 	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 900)
 	editLimit(t, v, "org/app · "+m.Text("quotaTokensDay"), "bad-tok")
 	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].EffectiveWatchMode() != store.RepoWatchInherit {
@@ -267,7 +265,7 @@ func TestUndoInvalidTokenOnDiscoveredRepoDropsEmptyShell(t *testing.T) {
 	}
 }
 
-func TestRepoCollapsedSummaryMoreAutoOpenAndUndoMode(t *testing.T) {
+func TestRepoCollapsedSummaryAndUndoMode(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Watch.Owners = []string{"org"}
 	cfg.Repos = []store.RepoConfig{{
@@ -300,11 +298,15 @@ func TestRepoCollapsedSummaryMoreAutoOpenAndUndoMode(t *testing.T) {
 		t.Fatalf("collapsed inventory row missing summary %q: %v", summary, v.Texts())
 	}
 
-	// More settings auto-opens when Plan is non-empty.
 	row := repoRow{Name: "org/app", Owner: "org", Index: 0, Mode: store.RepoWatchInherit, Watched: true}
 	ed := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 900)
+	if ed.HasText(m.Text("planGroups")) {
+		t.Fatal("a plan override should leave model settings collapsed")
+	}
+	m.SetExpanded("repo-advanced:org/app:model", true)
+	ed.Frame()
 	if !ed.HasText(m.Text("planGroups")) {
-		t.Fatalf("more settings did not auto-open for non-empty Plan: %v", ed.Texts())
+		t.Fatalf("expanded model settings missing plan: %v", ed.Texts())
 	}
 
 	// undoMode keeps an unsaved repo entry if it still has review overrides (e.g. TokensPerDay).
