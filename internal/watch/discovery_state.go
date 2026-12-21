@@ -232,8 +232,17 @@ func (w *Watcher) recordScans(ctx context.Context, cfg store.Config, repos []sto
 	for i, repo := range repos {
 		key := store.RepoKey(repo.Name)
 		scan := w.discovery.scans[key]
-		scan.ErrorCode = ""
 		res := fetched[i]
+		if res.admissionHeld && !w.repoAccess[key].Blocked {
+			// No new observation. Keep the previous facts without advancing coverage.
+			if scan.State == "" {
+				scan.State = "not_attempted"
+			}
+			next[key] = scan
+			complete = false
+			continue
+		}
+		scan.ErrorCode = ""
 		switch {
 		case w.repoAccess[key].Blocked:
 			scan.State = "blocked"

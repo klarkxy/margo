@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -410,6 +411,10 @@ func Decide(in Input) Decision {
 		return d
 	}
 
+	if in.Request != nil && in.Request.Head != "" && head != "" && !strings.EqualFold(head, in.Request.Head) {
+		d.ClearRequest = true
+		in.Request = nil
+	}
 	if in.Request != nil {
 		manualSeq := manualAttempts(in.Attempts, in.Request)
 		seq := analyzeSequence(manualSeq)
@@ -517,75 +522,65 @@ func Decide(in Input) Decision {
 		d.Action, d.Reason = ActionWait, Reason(in.Repo.AutoHoldReason)
 		return d
 	}
-	retry := 0
-	if watchSeq.retryPending {
-		if in.Now.Before(watchSeq.due) {
-			d.Action, d.Reason = ActionWait, ReasonRetryBackoff
-			d.Trigger = TriggerWatch
-			d.Retry = watchSeq.nextRetry
-			d.At = watchSeq.due
-			return d
-		}
-		retry = watchSeq.nextRetry
-	}
-	if retry == 0 {
-		if in.Now.Before(in.Pull.HeadSeenAt.Add(in.Settings.Debounce)) {
-			d.Action, d.Reason = ActionWait, ReasonDebounce
-			d.At = in.Pull.HeadSeenAt.Add(in.Settings.Debounce)
-			return d
-		}
-		if in.Settings.WaitForChecks {
-			switch {
-			case in.Checks == nil:
-				d.Action, d.Reason = ActionWait, ReasonChecksUnknown
-				d.NeedChecks = true
+	if !watchSeq.retryPending && in.Settings.WaitForChecks {
+		switch {
+		case in.Checks == nil:
+			d.Action, d.Reason, d.NeedChecks = ActionWait, ReasonChecksUnknown, true
+		case in.Checks.State == gh.ChecksFailed || in.Checks.Failed:
+			d = in.Checks.retryChecks(d, in.Now, in.Settings.Interval)
+			if d.Action == ActionIdle {
 				return d
-			case in.Checks.State == gh.ChecksFailed || in.Checks.Failed:
-				return in.Checks.retryChecks(d, in.Now, in.Settings.Interval)
-			case in.Checks.State == gh.ChecksPending:
-				if in.Now.Sub(in.Pull.HeadSeenAt) < ChecksPendingLimit {
-					d.Action, d.Reason = ActionWait, ReasonChecksPending
+			}
+		case in.Checks.State == gh.ChecksPending:
+			deadline := in.Pull.HeadSeenAt.Add(ChecksPendingLimit)
+			if in.Now.Before(deadline) {
+				d.Action, d.Reason = ActionWait, ReasonChecksPending
+				interval := CheckInterval(in.Settings.Interval)
+				d.At = in.Checks.At.Add(interval)
+				if !d.At.After(in.Now) {
 					d.NeedChecks = true
-					deadline := in.Pull.HeadSeenAt.Add(ChecksPendingLimit)
-					d.At = in.Now.Add(CheckInterval(in.Settings.Interval))
-					if deadline.Before(d.At) {
-						d.At = deadline
-					}
-					return d
+					d.At = in.Now.Add(interval)
+				}
+				if deadline.Before(d.At) {
+					d.At = deadline
 				}
 			}
 		}
 	}
-	if in.BreakerOpenUntil.After(in.Now) {
-		d.Action, d.Reason = ActionWait, ReasonBreakerOpen
-		d.At = in.BreakerOpenUntil
-		return d
+
+	// A due CI read can wait until all other constraints lift. Its fallback
+	// poll time only applies if we actually request the read now.
+	waitUntil := func(at time.Time, reason Reason) {
+		if at.After(in.Now) && (d.NeedChecks || at.After(d.At)) {
+			d.Action, d.Reason, d.At, d.NeedChecks = ActionWait, reason, at, false
+		}
 	}
+	if watchSeq.retryPending {
+		d.Trigger, d.Retry = TriggerWatch, watchSeq.nextRetry
+		waitUntil(watchSeq.due, ReasonRetryBackoff)
+	} else {
+		waitUntil(in.Pull.HeadSeenAt.Add(in.Settings.Debounce), ReasonDebounce)
+	}
+	waitUntil(in.BreakerOpenUntil, ReasonBreakerOpen)
 	if at, ok := quotaWait(in.WatchStarts, in.Now, time.Hour, in.Settings.PerHour); ok {
-		d.Action, d.Reason = ActionWait, ReasonQuotaHour
-		d.At = at
-		return d
+		waitUntil(at, ReasonQuotaHour)
 	}
 	if at, ok := quotaWait(in.WatchStarts, in.Now, 24*time.Hour, in.Settings.PerDay); ok {
-		d.Action, d.Reason = ActionWait, ReasonQuotaDay
-		d.At = at
-		return d
+		waitUntil(at, ReasonQuotaDay)
 	}
 	_, nextDay := DayWindow(in.Now)
 	if in.Settings.TokensPerDay > 0 && in.TokenBudget.GlobalUsed >= in.Settings.TokensPerDay {
-		d.Action, d.Reason = ActionWait, ReasonTokenBudgetGlobal
-		d.At = nextDay
-		return d
+		waitUntil(nextDay, ReasonTokenBudgetGlobal)
 	}
 	if in.TokenBudget.RepoLimit > 0 && in.TokenBudget.RepoUsed >= in.TokenBudget.RepoLimit {
-		d.Action, d.Reason = ActionWait, ReasonTokenBudgetRepo
-		d.At = nextDay
+		waitUntil(nextDay, ReasonTokenBudgetRepo)
+	}
+	if d.Action == ActionWait {
 		return d
 	}
 	d.Action, d.Reason = ActionRun, ReasonReady
 	d.Trigger = TriggerWatch
 	d.Head = head
-	d.Retry = retry
 	return d
 }
 
@@ -610,7 +605,18 @@ func quotaWait(starts []time.Time, now time.Time, window time.Duration, limit in
 			earliest = start
 		}
 	}
-	if count > 0 && count >= limit {
+	if count > limit {
+		// A lowered quota needs multiple starts to expire before another fits.
+		active := make([]time.Time, 0, count)
+		for _, start := range starts {
+			if !start.After(now) && start.After(now.Add(-window)) {
+				active = append(active, start)
+			}
+		}
+		slices.SortFunc(active, time.Time.Compare)
+		return active[count-limit].Add(window), true
+	}
+	if count == limit {
 		return earliest.Add(window), true
 	}
 	return time.Time{}, false

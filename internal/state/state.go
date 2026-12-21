@@ -123,6 +123,7 @@ type ReviewParams struct {
 }
 
 type Request struct {
+	Head        string       `json:"head,omitempty"`
 	ID          string       `json:"id,omitempty"`
 	Params      ReviewParams `json:"params"`
 	RequestedAt time.Time    `json:"requested_at"`
@@ -136,6 +137,7 @@ type FindingEntry struct {
 }
 
 type PRDoc struct {
+	CanceledHead           string                  `json:"canceled_head,omitempty"`
 	Key                    PRKey                   `json:"-"`
 	Repo                   string                  `json:"repo"`
 	Number                 int                     `json:"number"`
@@ -188,7 +190,8 @@ const (
 )
 
 type Publication struct {
-	Status string `json:"status"`
+	RetryAt time.Time `json:"retry_at,omitzero"`
+	Status  string    `json:"status"`
 	// Reason carries the policy.Reason code (or an engine-side code) that
 	// decided a deferred or skipped automatic publication.
 	Reason   string   `json:"reason,omitempty"`

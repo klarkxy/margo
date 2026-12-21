@@ -75,6 +75,9 @@ type Deps struct {
 }
 
 type PRRequest struct {
+	// ExpectedHead pins batch reviews to the selected commit.
+	ExpectedHead string
+
 	Owner   string
 	Repo    string
 	Number  int
@@ -276,6 +279,9 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	pull := pr.Pull()
 	out.Pull = &pull
+	if req.ExpectedHead != "" && !strings.EqualFold(req.ExpectedHead, pr.HeadSHA) {
+		return out, refusedErrorf("PR %s/%s#%d head changed from %s to %s", req.Owner, req.Repo, req.Number, req.ExpectedHead, pr.HeadSHA)
+	}
 	if pr.Locked {
 		writable := false
 		if d.CanWriteReview != nil {

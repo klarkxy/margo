@@ -30,6 +30,9 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		Params:    d.Params,
 		Gen:       pr.gen,
 	}
+	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
+		attempt.ExpectedHead = req.Head
+	}
 	ev := state.AttemptEvent{
 		Ev: state.EvStarted, ID: attempt.ID, At: now,
 		PR: pr.key.String(), Head: head, Gen: pr.gen,
@@ -46,6 +49,12 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	if err := e.store.AppendAttempt(ev); err != nil {
 		e.logf("start attempt %s: %v", attempt.ID, err)
 		return false
+	}
+	if pr.recovery != nil {
+		if pr.isRecoveredAttempt(d) {
+			*pr.recovery.next = now.Add(time.Second)
+		}
+		pr.recovery = nil
 	}
 	if attempt.Trigger == policy.TriggerWatch {
 		e.pruneWatchStarts(now)
@@ -75,8 +84,9 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	}
 	e.indexStartedAttempt(view)
 	cfg := e.cfg
+	execCtx := e.readContext(attemptCtx)
 	go func() {
-		result := e.executor.Run(attemptCtx, cfg, attempt, func(p Progress) {
+		result := e.executor.Run(execCtx, cfg, attempt, func(p Progress) {
 			e.send(func() {
 				current, ok := e.prs[pr.key]
 				if !ok || current.running == nil || current.running.attempt.ID != attempt.ID {
@@ -153,6 +163,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			outcome = state.OutcomeSuperseded
 		case ra.cause == causeShutdown:
 			outcome = state.OutcomeInterrupted
+		case errors.Is(result.Err, gh.ErrReadHeld):
+			outcome, errClass = state.OutcomeInterrupted, readHeldClass
 		case errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded):
 			outcome = state.OutcomeTimedOut
 			errClass = policy.ErrClassTimeout
@@ -233,6 +245,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	view.Usage = result.Usage
 	view.Perf = result.Perf
 	e.recordTokenSpend(now, key.FullName(), ev.Usage, now)
+	if errClass == readHeldClass {
+		e.refundHeldStart(view)
+		e.decideAndDispatch(nil)
+		return
+	}
 	e.indexFinishedAttempt(pr, view)
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
 		ID: id, Head: head, Trigger: ra.attempt.Trigger, Retry: ra.attempt.Retry,
@@ -294,6 +311,14 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 // new publish intent starts.
 func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, trigger policy.Trigger) {
 	key := pr.key
+	if status := e.readStatus(key.FullName(), "get_pr"); !status.Allowed {
+		e.watchRead(status)
+		if _, waiting := e.deferred[attemptID]; !waiting {
+			e.deferAutoPost(pr, attemptID, draftID, head, trigger, "github_read_"+status.Reason)
+		}
+		return
+	}
+	delete(e.deferred, attemptID)
 	pr.publishing = true
 	pr.dirty = true
 	version := e.pullVersion(key)
@@ -301,7 +326,7 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 	e.pubWG.Add(1)
 	go func() {
 		defer e.pubWG.Done()
-		ctx, cancel := context.WithTimeout(e.pubCtx, 2*time.Minute)
+		ctx, cancel := context.WithTimeout(e.readContext(e.pubCtx), 2*time.Minute)
 		publication := state.Publication{Status: "skipped"}
 		// A refused gate is settled on the actor: a hold that can still clear
 		// keeps the draft deferred instead of recording a terminal skip.
@@ -338,6 +363,15 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 				p.dirty = true
 			}
 			switch {
+			case publication.Status == PublicationDeferred:
+				status := e.readStatus(key.FullName(), "get_pr")
+				if status.Until.After(publication.RetryAt) {
+					publication.RetryAt = status.Until
+				}
+				if !publication.RetryAt.After(e.clock.Now()) && publication.Reason != "github_read_permit" {
+					publication.RetryAt = e.clock.Now().Add(time.Minute)
+				}
+				e.queueDeferred(pr, attemptID, draftID, head, trigger, publication)
 			case refused != nil:
 				e.settleAutoPost(pr, attemptID, draftID, head, trigger, *refused, publication)
 			default:

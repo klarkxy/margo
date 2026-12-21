@@ -45,12 +45,13 @@ type ReadScheduler struct {
 }
 
 type readGroup struct {
-	queues  [readClassCount]list.List
-	next    ReadClass
-	busy    bool
-	startAt time.Time
-	tick    <-chan time.Time
-	changed chan struct{}
+	identity string
+	queues   [readClassCount]list.List
+	next     ReadClass
+	busy     bool
+	startAt  time.Time
+	tick     <-chan time.Time
+	changed  chan struct{}
 
 	reserve   map[string]time.Time
 	secondary time.Time
@@ -58,11 +59,14 @@ type readGroup struct {
 }
 
 func NewReadScheduler() *ReadScheduler {
+	return NewReadSchedulerWithClock(time.Now, time.After)
+}
+
+func NewReadSchedulerWithClock(now func() time.Time, after func(time.Duration) <-chan time.Time) *ReadScheduler {
 	return &ReadScheduler{
 		groups: make(map[readKey]*readGroup),
 		done:   make(chan struct{}),
-		now:    time.Now,
-		after:  time.After,
+		now:    now, after: after,
 	}
 }
 
@@ -94,7 +98,7 @@ func (g *readGroup) first() *list.Element {
 func (s *ReadScheduler) group(key readKey) *readGroup {
 	g := s.groups[key]
 	if g == nil {
-		g = &readGroup{changed: make(chan struct{}), reserve: make(map[string]time.Time)}
+		g = &readGroup{identity: key.identity, changed: make(chan struct{}), reserve: make(map[string]time.Time)}
 		s.groups[key] = g
 	}
 	return g
@@ -254,11 +258,11 @@ func (s *ReadScheduler) identity(host, user, token string) string {
 	login := strings.ToLower(strings.TrimSpace(user))
 	fingerprint := sha256.Sum256([]byte(token))
 	credential := "credential:" + string(fingerprint[:])
-	if login == "" {
-		return credential
-	}
 	named := "login:" + login
-	if token == "" {
+	if login == "" {
+		named = credential
+	}
+	if s == nil || token == "" && login == "" {
 		return named
 	}
 	host = strings.ToLower(host)
@@ -268,14 +272,17 @@ func (s *ReadScheduler) identity(host, user, token string) string {
 		return named
 	}
 	byLogin, byToken := readKey{host, named}, readKey{host, credential}
+	if token == "" || login == "" {
+		return s.group(byLogin).identity
+	}
 	if g := s.groups[byToken]; g != nil {
 		if s.groups[byLogin] == nil {
 			s.groups[byLogin] = g
 		}
-		return credential
+		return g.identity
 	}
 	s.groups[byToken] = s.group(byLogin)
-	return named
+	return s.groups[byToken].identity
 }
 
 // RetireReads revokes queued and future reads when the service replaces a client.

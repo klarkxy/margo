@@ -1027,6 +1027,33 @@ func (b *Book) SetRequest(k PRKey, r Request) error {
 	doc := t.doc(k)
 	req := r
 	doc.Request = &req
+	doc.CanceledHead = ""
+	t.dirty[k] = true
+	return t.commit()
+}
+
+func (b *Book) CanceledHead(k PRKey) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if doc, ok := b.docs[k]; ok {
+		return doc.CanceledHead
+	}
+	return ""
+}
+
+func (b *Book) CancelRequest(k PRKey, head string) error {
+	if head == "" {
+		return b.ClearRequest(k)
+	}
+	if err := ValidatePRKey(k); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	t := b.tx()
+	doc := t.doc(k)
+	doc.Request = nil
+	doc.CanceledHead = head
 	t.dirty[k] = true
 	return t.commit()
 }
