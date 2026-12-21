@@ -1,0 +1,95 @@
+package review
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
+)
+
+func TestIssueCatalogBudget(t *testing.T) {
+	pr := &source.PRRef{Owner: "o", Repo: "r", DiscoveryNote: "formal links unavailable", Issues: []source.LinkedIssue{
+		{Number: 1, Relation: "mention", Body: "hidden mention"},
+		{Number: 2, Relation: "related PR", Body: "hidden PR"},
+		{Number: 3, Relation: "mention", ReadError: "permission denied"},
+	}}
+	for i := 4; i <= 12; i++ {
+		pr.Issues = append(pr.Issues, source.LinkedIssue{Number: i, Relation: "closing", Title: strings.Repeat("题", 160), Body: strings.Repeat("文", 9000), CommentCount: 80, Comments: []source.IssueComment{{Body: strings.Repeat("讨", 2000)}}})
+	}
+	got := issueCatalog(pr)
+	if !utf8.ValidString(got) || utf8.RuneCountInString(got) > catalogRunes || strings.Contains(got, "hidden") {
+		t.Fatalf("invalid catalog (%d bytes)", len(got))
+	}
+	for _, s := range []string{"formal links unavailable", "#1 [mention]", "#2 [related PR]", "body not loaded", "permission denied", "#12 [closing]", "### #12\n\n文", "80 comments", "[issue truncated]", "[comment truncated]", "discussion truncated"} {
+		if !strings.Contains(got, s) {
+			t.Errorf("missing %q", s)
+		}
+	}
+}
+
+func TestIssueCatalogSharedAcrossReviewPaths(t *testing.T) {
+	for _, path := range []string{"survey", "groups", "fast", "empty"} {
+		t.Run(path, func(t *testing.T) {
+			in := surveyTestInput(t)
+			in.Mode = source.ModePR
+			in.PR = &source.PRRef{Owner: "o", Repo: "r", Number: 7}
+			if path != "empty" {
+				in.PR.Issues = []source.LinkedIssue{{Number: 12, Relation: "closing", Source: "GitHub", Body: "fixed requirement", DiscussionError: "permission denied"}}
+			}
+			if path == "fast" || path == "empty" {
+				in.Diff.Files = in.Diff.Files[:1]
+			}
+			artifacts, err := NewArtifacts()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
+			opts := Options{Input: in, Client: stream, Model: "fake", Plan: "survey", Artifacts: artifacts, Language: "en"}
+			survey := &surveyRoleStreamer{}
+			if path == "groups" {
+				opts.Plan = "groups"
+			}
+			if path == "survey" {
+				opts.Client = survey
+			}
+			common := BuildCommon(in, "en")
+			if _, err := Run(context.Background(), opts); err != nil {
+				t.Fatal(err)
+			}
+			requests, want := stream.requests, 1
+			if path == "survey" {
+				requests, want = survey.requests, 4
+			}
+			if len(requests) != want {
+				t.Fatalf("got %d requests, want %d", len(requests), want)
+			}
+			for _, req := range requests {
+				parts := req.Messages[0].Parts
+				if req.System != common.System || parts[0].Text != common.Repository || parts[1].Text != common.Change {
+					t.Fatal("shared prefix changed")
+				}
+				if path == "empty" {
+					if strings.Contains(parts[1].Text, "## Linked issues") {
+						t.Fatal("empty catalog")
+					}
+					continue
+				}
+				for _, text := range []string{"#12 [closing]", "fixed requirement", "discussion not loaded (permission denied)"} {
+					if !strings.Contains(parts[1].Text, text) {
+						t.Errorf("missing %q", text)
+					}
+				}
+			}
+			if path != "empty" {
+				before := ComputeInputFingerprint(common, opts, nil, false)
+				in.PR.Issues[0].Body = "changed requirement"
+				if before == ComputeInputFingerprint(BuildCommon(in, "en"), opts, nil, false) {
+					t.Fatal("reused stale checkpoint")
+				}
+			}
+		})
+	}
+}

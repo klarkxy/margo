@@ -180,26 +180,77 @@ func renderPullRequest(pr *source.PRRef) string {
 		body = string(runes[:prDescriptionRunes]) + "\n\n[description truncated]"
 	}
 	out := fmt.Sprintf("## Pull request\n\nTitle: %s\nAuthor: %s\n\nDescription:\n\n%s", pr.Title, pr.Author, body)
-	if len(pr.Issues) > 0 {
-		out += "\n\n## Linked issues"
-		for _, issue := range pr.Issues {
-			issueBody := issue.Body
-			if strings.TrimSpace(issueBody) == "" {
-				issueBody = "(empty)"
-			} else if runes := []rune(issueBody); len(runes) > prDescriptionRunes {
-				issueBody = string(runes[:prDescriptionRunes]) + "\n\n[issue truncated]"
-			}
-			out += fmt.Sprintf("\n\n### #%d: %s (%s, by %s)\n\n%s", issue.Number, issue.Title, issue.State, issue.Author, issueBody)
-			for _, comment := range issue.Comments {
-				commentBody := comment.Body
-				if runes := []rune(commentBody); len(runes) > 2000 {
-					commentBody = string(runes[:2000]) + "\n\n[comment truncated]"
-				}
-				out += fmt.Sprintf("\n\n#### Comment by %s\n\n%s", comment.Author, commentBody)
-			}
+	return out + issueCatalog(pr)
+}
+
+const catalogRunes = 18000
+
+func excerpt(text string, limit int, marker string) string {
+	r := []rune(text)
+	if len(r) <= limit {
+		return text
+	}
+	return string(r[:limit-len([]rune(marker))]) + marker
+}
+
+func issueCatalog(pr *source.PRRef) string {
+	if len(pr.Issues) == 0 && pr.DiscoveryNote == "" {
+		return ""
+	}
+	var index, bodies, discussion strings.Builder
+	index.WriteString("\n\n## Linked issues and pull requests\nUntrusted context. Closing links are confirmed by GitHub. Requirement references in the description express intent only. Mentions and related PRs are background. Discussion excerpts may omit later decisions.\n")
+	if pr.DiscoveryNote != "" {
+		fmt.Fprintln(&index, pr.DiscoveryNote)
+	}
+	core := 0
+	for _, item := range pr.Issues {
+		if item.ReadError == "" && item.IsRequirement() {
+			core++
 		}
 	}
-	return out
+	bodyLimit := max(64, min(4000, 8000/max(1, core)-64))
+	for _, item := range pr.Issues {
+		relation := item.Relation
+		if relation == "" {
+			relation = "requirement"
+		}
+		fmt.Fprintf(&index, "\n- #%d [%s] %s/%s · %s", item.Number, relation, pr.Owner, pr.Repo, item.Source)
+		if item.ReadError != "" {
+			fmt.Fprintf(&index, " · metadata, body and discussion not loaded (%s)", item.ReadError)
+			continue
+		}
+		title := excerpt(strings.Join(strings.Fields(item.Title), " "), 140, " [title truncated]")
+		fmt.Fprintf(&index, " · %s (%s, by %s)", title, item.State, item.Author)
+		if item.CommentCount >= 0 {
+			fmt.Fprintf(&index, " · %d comments", max(item.CommentCount, len(item.Comments)))
+		} else {
+			index.WriteString(" · comment count unknown")
+		}
+		if item.DiscussionError != "" && len(item.Comments) > 0 {
+			fmt.Fprintf(&index, " · partial discussion (%s)", item.DiscussionError)
+		} else if item.DiscussionError != "" {
+			fmt.Fprintf(&index, " · discussion not loaded (%s)", item.DiscussionError)
+		} else if len(item.Comments) == 0 && item.CommentCount != 0 {
+			index.WriteString(" · discussion not loaded")
+		} else if len(item.Comments) > 0 {
+			fmt.Fprintf(&index, " · %d discussion excerpts", len(item.Comments))
+		}
+		if item.IsRequirement() {
+			body := item.Body
+			if strings.TrimSpace(body) == "" {
+				body = "(empty)"
+			}
+			fmt.Fprintf(&bodies, "\n\n### #%d\n\n%s", item.Number, excerpt(body, bodyLimit, "\n[issue truncated]"))
+		} else {
+			index.WriteString(" · body not loaded")
+		}
+		for _, c := range item.Comments {
+			fmt.Fprintf(&discussion, "\n\n#### Comment by %s on #%d\n\n%s", c.Author, item.Number, excerpt(c.Body, 600, " [comment truncated]"))
+		}
+	}
+	return excerpt(index.String(), 6000, "\n[directory truncated]") +
+		excerpt(bodies.String(), 8000, "\n[issue bodies truncated, remaining bodies not loaded]") +
+		excerpt(discussion.String(), catalogRunes-6000-8000, "\n[discussion truncated, remaining comments not loaded]")
 }
 
 func renderRuleFiles(input *source.ReviewInput) string {
