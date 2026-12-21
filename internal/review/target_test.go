@@ -35,6 +35,12 @@ func TestTargetOnly(t *testing.T) {
 		git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "test")
 		return git("rev-parse", "HEAD")
 	}
+	first := commit("unsafe()\npackage caller\n")
+	after := commit("package caller\n")
+	opts := Options{OriginalHead: first, Input: &source.ReviewInput{Head: after, RepoDir: dir}}
+	if targetLineChanged(t.Context(), opts, "caller.go", 0) || !targetLineChanged(t.Context(), opts, "caller.go", 1) {
+		t.Fatal("first-line deletion must cite the surviving first line, never line zero")
+	}
 	beforeDeletion := commit("package caller\nunsafe()\nif ok { call() }\n")
 	old := commit("package caller\ncall()\n")
 	head := commit("package caller\nif ok { call() }\n")

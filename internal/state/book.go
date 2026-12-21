@@ -281,10 +281,14 @@ func (b *Book) SaveDraft(d *store.Draft) error {
 	return b.saveDraftWithFinish(d, nil)
 }
 
+func (e AttemptEvent) isSuccessfulFinish() bool {
+	return e.Ev == EvFinished && e.ID != "" && !e.At.IsZero() && e.Outcome == OutcomeSucceeded
+}
+
 // SaveDraftWithAttemptFinish commits a successful draft and its journal handoff
 // in the same PR document. Recovery can replay an unacknowledged handoff.
 func (b *Book) SaveDraftWithAttemptFinish(d *store.Draft, finish AttemptEvent, consumed ...RecheckKey) error {
-	if finish.Ev != EvFinished || finish.ID == "" || finish.At.IsZero() || finish.Outcome != OutcomeSucceeded {
+	if !finish.isSuccessfulFinish() {
 		return fmt.Errorf("invalid draft completion event")
 	}
 	return b.saveDraftWithFinish(d, &finish, consumed...)
@@ -379,12 +383,9 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed []Rechec
 	}
 	sortDocDrafts(doc)
 	if finish != nil {
-		if doc.PendingAttemptFinishes == nil {
-			doc.PendingAttemptFinishes = make(map[string]AttemptEvent)
-		}
 		finish.PR = key.String()
 		finish.DraftID = d.ID
-		doc.PendingAttemptFinishes[finish.ID] = *finish
+		doc.stageAttemptFinish(*finish)
 		doc.consumeRechecks(consumed)
 	}
 	tx.dirty[key] = true
@@ -395,8 +396,14 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed []Rechec
 	return nil
 }
 
-// PendingAttemptFinishes returns committed drafts whose completion journal write
-// may not have completed. The journal is reconciled before scheduling starts.
+func (doc *PRDoc) stageAttemptFinish(finish AttemptEvent) {
+	if doc.PendingAttemptFinishes == nil {
+		doc.PendingAttemptFinishes = make(map[string]AttemptEvent)
+	}
+	doc.PendingAttemptFinishes[finish.ID] = finish
+}
+
+// PendingAttemptFinishes returns draft and recheck completions awaiting journal acknowledgment.
 func (b *Book) PendingAttemptFinishes() []AttemptEvent {
 	b.mu.Lock()
 	defer b.mu.Unlock()

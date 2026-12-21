@@ -234,7 +234,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		errClass = policy.ErrClassInternal
 		errText = "could not save attempt completion; restart the service to recover"
 		e.recoveryFailed = true
-	} else if draftID != "" {
+	} else if draftID != "" || (ra.target != nil && outcome == state.OutcomeSucceeded) {
 		if err := e.book.AcknowledgeAttemptFinish(key, id); err != nil {
 			e.logf("acknowledge finish %s: %v", id, err)
 		}

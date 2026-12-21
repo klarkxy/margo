@@ -77,7 +77,7 @@ func (b *Book) RecheckTarget(k PRKey, key RecheckKey) (FindingEntry, bool) {
 	return row, true
 }
 
-func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result finding.Recheck) (bool, error) {
+func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result finding.Recheck, finish AttemptEvent) (bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	doc := b.docs[k]
@@ -93,14 +93,19 @@ func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result
 	default:
 		return false, fmt.Errorf("invalid recheck status %q", result.Status)
 	}
+	if !finish.isSuccessfulFinish() || finish.PR != k.String() || finish.Head != key.Head || finish.DraftID != "" {
+		return false, fmt.Errorf("invalid recheck completion event")
+	}
 	tx := b.tx()
-	row := &tx.doc(k).Findings[i]
+	doc = tx.doc(k)
+	row := &doc.Findings[i]
 	row.Status = result.Status
 	row.LastCheckedHead = key.Head
 	if now := b.now().UTC(); now.After(row.UpdatedAt) {
 		row.UpdatedAt = now
 	}
 	row.Recheck = &recheckState{Consumed: key, Applied: key, Result: result}
+	doc.stageAttemptFinish(finish)
 	tx.dirty[k] = true
 	err := tx.commit()
 	return err == nil, err

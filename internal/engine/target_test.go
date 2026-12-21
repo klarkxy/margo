@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -113,6 +115,9 @@ func TestTargetDispatch(t *testing.T) {
 				if restarted.recoverStartup(t.Context()) != "ready" || len(restarted.prs[k].summaries) != 0 || restarted.lastFinished(k) != nil || len(restarted.watchStarts) != 1 {
 					t.Fatal("incorrect replay of target journal")
 				}
+				if global, repo := restarted.dailyTokenUsage(h.clock.Now(), k.FullName()); global != 17 || repo != 17 {
+					t.Fatalf("restart usage = %d/%d", global, repo)
+				}
 				restarted.me = "me"
 				if len(restarted.pendingRechecks(k)) != 2 {
 					t.Fatal("lost canceled trigger on reopen")
@@ -145,12 +150,115 @@ func TestTargetDispatch(t *testing.T) {
 				})
 			}
 			if scenario == "rebutted" {
+				if len(book.PendingAttemptFinishes()) != 0 {
+					t.Fatal("journaled target was not acknowledged")
+				}
 				s, err := e.RecheckByComment(t.Context(), k, 21)
 				if err != nil || s.Result == nil || s.Result.Note != "guard a.go:1" {
 					t.Fatal(s, err)
 				}
 			}
 			h.expectNoStart()
+		})
+	}
+}
+
+func TestTargetKeyUTC(t *testing.T) {
+	at := time.Now()
+	q := followup.Recheck{Triggers: []followup.Trigger{{UpdatedAt: at}}}
+	a := targetKey(q)
+	q.Triggers[0].UpdatedAt = at.In(time.FixedZone("offset", 8*3600))
+	if a != targetKey(q) || a.UpdatedAt.Location() != time.UTC {
+		t.Fatal("same trigger instant yielded distinct keys")
+	}
+}
+
+func TestTargetPreflight(t *testing.T) {
+	h, _, actor, scan := setupRecheckInbox(t)
+	k := state.NewPRKey("o", "r", 7)
+	scan(0)
+	scan(1)
+	actor(func() {
+		e := h.engine
+		e.executor = targetExecutor{h.exec}
+		pr := e.prs[k]
+		pr.decision = policy.Decision{Action: policy.ActionRun, Trigger: policy.TriggerWatch, Head: pr.obs.HeadSHA}
+		pr.ready = false
+		pr.detail = &detailRead{cancel: func() {}}
+		e.preparing = map[string]*detailRead{k.FullName(): pr.detail}
+		e.dispatch(h.clock.Now())
+		if pr.running != nil || len(pr.rechecks) != 2 || len(e.watchStarts) != 0 {
+			t.Error("target took the due review's slot during preflight")
+			return
+		}
+		delete(e.preparing, k.FullName())
+		pr.detail = nil
+		e.startAttempt(pr, h.clock.Now(), nil)
+	})
+	a := h.awaitStarted()
+	if a.Trigger != policy.TriggerWatch || len(a.Pending) != 2 {
+		t.Errorf("handoff trigger=%s pending=%d", a.Trigger, len(a.Pending))
+	}
+	h.finishAndWait(a.ID, ExecResult{Draft: &store.Draft{ID: "due", Owner: "o", Repo: "r", Number: 7, HeadSHA: "same", Rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckOpen}, {ID: "f2", Status: finding.RecheckUnclear}}}})
+	h.expectNoStart()
+}
+
+func TestTargetFinishReplay(t *testing.T) {
+	for _, window := range []string{"before_append", "before_ack"} {
+		t.Run(window, func(t *testing.T) {
+			h, _, actor, scan := setupRecheckInbox(t)
+			k := state.NewPRKey("o", "r", 7)
+			scan(0)
+			actor(func() { h.engine.executor = targetExecutor{h.exec}; h.engine.settings.PerHour = 1 })
+			scan(1)
+			a := h.awaitStarted()
+			journal := filepath.Join(h.store.Dir(), "attempts", h.clock.Now().UTC().Format("2006-01")+".jsonl")
+			if err := os.Rename(journal, journal+".saved"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(journal, 0700); err != nil {
+				t.Fatal(err)
+			}
+			v := h.finishAndWait(a.ID, ExecResult{Rechecks: []finding.Recheck{{ID: a.RequestID, Status: finding.RecheckOpen}}, Usage: &state.Usage{Output: 17}})
+			if v.Outcome != state.OutcomeInterrupted {
+				t.Fatal(v)
+			}
+			h.cancel()
+			<-h.engine.loopDone
+			h.engine.bgWG.Wait()
+			if err := os.Remove(journal); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(journal+".saved", journal); err != nil {
+				t.Fatal(err)
+			}
+			if window == "before_ack" {
+				pending := h.engine.book.PendingAttemptFinishes()
+				if len(pending) != 1 {
+					t.Fatalf("pending finishes = %d", len(pending))
+				}
+				if err := h.store.AppendAttempt(pending[0]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				recovered, book := recoverFinishForTest(t, h)
+				if global, repo := recovered.dailyTokenUsage(h.clock.Now(), k.FullName()); global != 17 || repo != 17 {
+					t.Fatalf("replayed usage = %d/%d", global, repo)
+				}
+				if got, ok := recovered.attemptByID(a.ID); !ok || got.Outcome != state.OutcomeSucceeded || got.DraftID != "" || recovered.lastFinished(k) != nil {
+					t.Fatal(got)
+				}
+				if len(book.PendingAttemptFinishes()) != 0 {
+					t.Fatal("unacknowledged finish")
+				}
+				recovered.watcher = h.engine.watcher
+				recovered.me = "me"
+				if pending := recovered.pendingRechecks(k); len(pending) != 1 || pending[0].FindingID == a.RequestID {
+					t.Fatal("consumption was lost")
+				}
+				assertSingleFinishedEvent(t, h.store, a.ID)
+			}
 		})
 	}
 }

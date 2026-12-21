@@ -10,6 +10,9 @@ import (
 
 // A newer head alone says nothing about the code cited as the fix.
 func targetLineChanged(ctx context.Context, opts Options, path string, line int) bool {
+	if line < 1 {
+		return false
+	}
 	old, head := strings.TrimSpace(opts.OriginalHead), strings.TrimSpace(opts.Input.Head)
 	if old == "" || head == "" || strings.EqualFold(old, head) {
 		return false

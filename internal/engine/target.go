@@ -27,7 +27,7 @@ type targetJob struct {
 
 func targetKey(q followup.Recheck) state.RecheckKey {
 	t := q.Triggers[len(q.Triggers)-1]
-	return state.RecheckKey{FindingID: q.FindingID, DraftID: q.DraftID, Head: q.Head, RootID: q.RootID, CommentID: t.CommentID, UpdatedAt: t.UpdatedAt}
+	return state.RecheckKey{FindingID: q.FindingID, DraftID: q.DraftID, Head: q.Head, RootID: q.RootID, CommentID: t.CommentID, UpdatedAt: t.UpdatedAt.UTC()}
 }
 
 // Read the durable inbox again on normal dispatch and completion. Either may
@@ -62,8 +62,9 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 		if pr == nil || pr.ready || pr.running != nil || pr.publishing || len(pr.rechecks) == 0 {
 			continue
 		}
-		// A scheduled push owns the pending evidence even during debounce.
-		if pr.decision.Action == policy.ActionWait {
+		// Preflight clears ready while the due review still owns the evidence.
+		if pr.decision.Action == policy.ActionWait || pr.decision.Action == policy.ActionRun ||
+			(pr.detail != nil && e.preparing[k.FullName()] == pr.detail) {
 			continue
 		}
 		c := e.readClient()
@@ -137,13 +138,14 @@ func (e *Engine) finishTarget(pr *prState, ra *runningAttempt, result ExecResult
 		if targetKey(q) != key || len(result.Rechecks) != 1 || result.Rechecks[0].ID != key.FindingID {
 			return
 		}
-		ok, err := e.book.ApplyRecheck(pr.key, key, job.before, result.Rechecks[0])
+		ev.Outcome = state.OutcomeSucceeded
+		ok, err := e.book.ApplyRecheck(pr.key, key, job.before, result.Rechecks[0], *ev)
 		if err != nil {
 			ev.Outcome = state.OutcomeFailed
 			ev.ErrorClass = string(policy.ErrClassInternal)
 			ev.Error = err.Error()
-		} else if ok {
-			ev.Outcome = state.OutcomeSucceeded
+		} else if !ok {
+			ev.Outcome = state.OutcomeSuperseded
 		}
 		return
 	}
