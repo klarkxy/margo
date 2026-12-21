@@ -36,8 +36,12 @@ func TestRepoAdvancedDisclosuresAndPreview(t *testing.T) {
 				click(pair[0])
 			}
 			click("repoAdvancedModel")
+			m.runPreviewRepo = "previous/sample"
 			click("repoAdvancedPreview")
-			if m.repoTab != reposRoutes || m.runPreviewRepo != name || !v.HasText(m.Text("runPreviewTitle")) {
+			if m.repoReturn == nil || m.repoReturn.preview.runPreviewRepo != "previous/sample" {
+				t.Fatal("navigation replaced the previous simulation")
+			}
+			if m.repoTab != reposRoutes || m.runPreviewRepo != name || !v.HasText(m.Text("runPreviewAuthor")) {
 				t.Fatal("simulator did not open with the selected repository")
 			}
 			f.mu.Lock()

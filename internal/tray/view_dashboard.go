@@ -1113,7 +1113,6 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				})
 				ui.Text(c, m.Text("repoAdvancedContext")).FillWidth().FontSize(12).TextColor(pal.TextMuted)
 				if uiButtonSmall(c, m.Text("repoAdvancedPreview"), btnSecondary).Disabled(invalidName).Clicked() {
-					m.runPreviewRepo = row.Name
 					m.openRepoSettings(row.Name, reposRoutes)
 					m.focusConfigKey = "repo-preview-author"
 				}
