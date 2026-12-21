@@ -32,8 +32,8 @@ func repoJourney(t *testing.T, lang string, joined, globalPost bool) (*Model, *f
 	cfg.Providers = []store.ProviderConfig{{Name: "p", BaseURL: "https://p.example/v1"}}
 	cfg.People = []store.PersonConfig{{Login: "sam", Effort: "low"}}
 	cfg.Routes = []store.RouteConfig{
-		{Name: "external", Repos: []string{"outside/*"}, Model: "p/review"},
-		{Name: "depth", Repos: []string{outsideProject}, Effort: "high"},
+		{Name: "external", Repos: []string{"outside/*"}, Authors: []string{"@guest"}, Model: "p/review"},
+		{Name: "depth", Repos: []string{outsideProject}, Authors: []string{"CONTRIBUTOR"}, Effort: "high"},
 	}
 	cfg.Repos = []store.RepoConfig{
 		{Name: "team/core", Watch: true, AutoPost: new(true)},
@@ -317,17 +317,36 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 			t.Fatal(d)
 		}
 		click("pickerEditRoutes")
-		m.runPreviewAuthor = "guest"
-		resolved, err := m.resolveRunPreview()
-		if err != nil || resolved.Model.Value != "p/review" || resolved.Effort.Value != "high" || decide().Reason != policy.ReasonAuthorNotAllowed {
-			t.Fatalf("exception preview %v %v", resolved, err)
+		visibleLabel(t, v, m.Text("routeTryHint"), 1164, 1300)
+		enterGuestPreview(t, m, v)
+		visibleLabel(t, v, fmt.Sprintf(m.Text("routeMatched"), "#1, #2"), 1164, 1300)
+		checkRow := func(key, value, source string) {
+			t.Helper()
+			label := visibleLabel(t, v, m.Text(key), 1164, 1300)
+			for _, text := range []string{value, source} {
+				r := visibleLabel(t, v, text, 1164, 1300)
+				if r.Y >= label.Y+label.H || r.Y+r.H <= label.Y {
+					t.Fatalf("%s is not on the %s row", text, key)
+				}
+			}
+		}
+		checkRow("runPreviewModel", "p/review", fmt.Sprintf(m.Text("sourceRoute"), "external"))
+		checkRow("runPreviewEffort", m.Text("effortHigh"), fmt.Sprintf(m.Text("sourceRoute"), "depth"))
+		if d := decide(); d.Reason != policy.ReasonAuthorNotAllowed || m.cfgDirty || f.saveCalls != 0 {
+			t.Fatalf("preview changed screening or configuration: %v", d)
 		}
 		click("repoBackToList")
 		if m.repoQuery != outsideProject || !m.IsExpanded("inventory:"+outsideProject) {
 			t.Fatal("lost repository")
 		}
 		click("pickerEditScope")
+		roles := m.Text("roleOwner") + m.Text("pickerRoleSep") + m.Text("roleMember") + m.Text("pickerRoleOr") + m.Text("roleCollab")
+		explanation := m.Text("pickerAll") + " " + fmt.Sprintf(m.Text("pickerIntersection"), roles) + " " + m.Text("pickerDefaultFilter") + "\n" + m.Text("pickerRuntime")
+		visibleLabel(t, v, explanation, 1164, 1300)
 		click("repoRolesAll")
+		if v.HasText(explanation) || !strings.Contains(strings.Join(v.Texts(), " "), m.Text("pickerAllRoles")) {
+			t.Fatal("scope summary did not change after expanding roles")
+		}
 		if !v.HasText(m.Text("repoScopeGlobal")) || decide().Action != policy.ActionRun {
 			t.Fatal("role expansion missing")
 		}
@@ -398,6 +417,34 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 		})
 	}
 	t.Run("views", repoJourneyViews)
+}
+
+func enterGuestPreview(t *testing.T, m *Model, v *ui.Tester) {
+	t.Helper()
+	modelSource := fmt.Sprintf(m.Text("sourceRoute"), "external")
+	effortSource := fmt.Sprintf(m.Text("sourceRoute"), "depth")
+	if v.HasText(modelSource) || v.HasText(effortSource) {
+		t.Fatal("rules matched before author or role was supplied")
+	}
+	for _, a := range v.AccessAll() {
+		if a.Role == ui.RoleTextField && a.Placeholder == "@login" && !a.Disabled && !a.Offscreen {
+			b := a.Bounds
+			v.ClickAt(b.X+b.W/2, b.Y+b.H/2)
+			break
+		}
+	}
+	if active, _ := v.TextInputActive(); !active {
+		t.Fatal("missing preview author input")
+	}
+	v.Type("guest")
+	v.Frame()
+	if !v.HasText(modelSource) || v.HasText(effortSource) {
+		t.Fatal("guest should match only the model rule", v.Texts())
+	}
+	journeyClick(t, v, m.Text("roleContrib"))
+	v.Advance(100 * time.Millisecond)
+	v.Advance(time.Second)
+	v.Frame()
 }
 
 func repoJourneyViews(t *testing.T) {
@@ -475,6 +522,20 @@ func checkRepoWindow(t *testing.T, dir, name, lang string, mode, w, h int) {
 	}
 	m.openRepoList(outsideProject)
 	show("detail", m.Text("discoveryColOpen")+" 323", m.Text("repoPostUnknown"))
+	click("pickerEditRoutes")
+	enterGuestPreview(t, m, v)
+	if w == 360 {
+		v.Scroll(float32(w)/2, float32(h)*0.7, 0, 160)
+		v.Frame()
+		v.Advance(100 * time.Millisecond)
+		v.Advance(time.Second)
+		v.Frame()
+	}
+	show("preview", fmt.Sprintf(m.Text("routeMatched"), "#1, #2"))
+	for _, label := range []string{"p/review", m.Text("effortHigh"), fmt.Sprintf(m.Text("sourceRoute"), "external"), fmt.Sprintf(m.Text("sourceRoute"), "depth")} {
+		visibleLabel(t, v, label, float32(w), float32(h)-28)
+	}
+	click("repoBackToList")
 	m.mu.Lock()
 	m.discovery.inventory.Repos = slices.Clone(m.discovery.inventory.Repos)
 	m.discovery.inventory.Repos[len(m.discovery.inventory.Repos)-1].WriteReview = "no_access"
