@@ -225,6 +225,12 @@ type preparedRead struct {
 	extra           []string
 }
 
+func (p preparedRead) renderSingle(limit int) string {
+	// The counter saturates at its argument. Probe one byte beyond an exact fit.
+	p.complete = p.renderBudget(limit+1) <= limit
+	return fitBudget(p.render(limit), limit)
+}
+
 func (p preparedRead) render(limit int) string {
 	if p.outline {
 		return renderOutline(p.prefix, p.lines, p.lo, p.hi, limit, p.notes, p.extra, p.reserve())
@@ -305,7 +311,7 @@ func (env Env) readFile(ctx context.Context, raw json.RawMessage) (string, error
 	if err != nil {
 		return "", err
 	}
-	return p.render(env.cap()), nil
+	return p.renderSingle(env.cap()), nil
 }
 
 func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -321,7 +327,7 @@ func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, e
 	if err != nil {
 		return "", err
 	}
-	return p.render(env.cap()), nil
+	return p.renderSingle(env.cap()), nil
 }
 
 func (env Env) readBaseContent(ctx context.Context, rel string) (string, error) {

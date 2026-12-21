@@ -165,3 +165,47 @@ func TestReadFilesExactWaterFill(t *testing.T) {
 		t.Fatalf("unfair split: %d windows, %d bytes", len(windows), len(got))
 	}
 }
+
+func TestSingleReadExactBoundary(t *testing.T) {
+	dir := initRepo(t)
+	const limit = 8 << 20
+	const footer = "(End of file - total 2 lines)\n"
+	tail := strings.Repeat("界", 64) + "end"
+	for _, base := range []bool{true, false} {
+		tool, prefix := "read_file", ""
+		if base {
+			tool, prefix = "read_base_file", "base version of "
+		}
+		for _, delta := range []int{-1, 0, 1} {
+			name := fmt.Sprintf("file%d.txt", delta)
+			header := prefix + name + " (lines 1-2 of 2)\n    1  "
+			last := "\n    2  " + tail + "\n" + footer
+			line := strings.Repeat("x", limit+delta-len(header)-len(last))
+			writeFile(t, dir, name, line+"\n"+tail+"\n")
+		}
+		if base {
+			gitRun(t, dir, "add", "-A")
+			gitRun(t, dir, "commit", "-m", "base")
+		}
+		env := Env{RepoDir: dir, MainDir: dir, Base: "HEAD", Worktree: true, OutputCap: limit}.WithReadCache()
+		for _, delta := range []int{-1, 0, 1} {
+			name := fmt.Sprintf("file%d.txt", delta)
+			got := callTool(t, env, tool, fmt.Sprintf(`{"path":%q}`, name))
+			if len(got) > limit || !utf8.ValidString(got) {
+				t.Fatalf("%s delta=%d invalid output", tool, delta)
+			}
+			if delta <= 0 {
+				if len(got) != limit+delta || !strings.HasSuffix(got, "\n    2  "+tail+"\n"+footer) || !strings.HasPrefix(got, prefix+name+" (lines 1-2 of 2)\n") {
+					t.Errorf("%s delta=%d lost complete output (%d bytes)", tool, delta, len(got))
+				}
+			} else if !strings.Contains(got, "start_line=2") || strings.Contains(got, footer) {
+				t.Errorf("%s missing continuation", tool)
+			} else {
+				next := callTool(t, env, tool, fmt.Sprintf(`{"path":%q,"start_line":2}`, name))
+				if next != prefix+name+" (lines 2-2 of 2)\n    2  "+tail+"\n"+footer {
+					t.Errorf("%s lost trailing line", tool)
+				}
+			}
+		}
+	}
+}
