@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"strings"
@@ -125,6 +126,31 @@ func openAIChatMessages(req Request) []any {
 	return out
 }
 
+func chatCacheKeyFieldError(body []byte) bool {
+	var failure struct {
+		Error struct {
+			Param string `json:"param"`
+		} `json:"error"`
+		Detail []struct {
+			Loc []any `json:"loc"`
+		} `json:"detail"`
+	}
+	if json.Unmarshal(body, &failure) != nil {
+		return false
+	}
+	if failure.Error.Param == "prompt_cache_key" {
+		return true
+	}
+	for _, detail := range failure.Detail {
+		for _, field := range detail.Loc {
+			if field == "prompt_cache_key" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	payload := openAIChatPayload(req)
 	session := effectiveSessionID(req)
@@ -136,12 +162,13 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 		payload["prompt_cache_key"] = session
 	}
 	resp, err := c.post(ctx, ProtocolOpenAIChat, payload, session)
-	if e, ok := err.(*HTTPError); withKey && ok && (e.StatusCode == 400 || e.StatusCode == 422) && strings.Contains(strings.ToLower(e.Body), "prompt_cache_key") {
-		// A strict gateway rejected the field before streaming. Remember
-		// this on the shared client, including for other agents in this run.
-		c.chatCacheKeyRejected.Store(true)
+	var e *HTTPError
+	if withKey && errors.As(err, &e) && e.chatCacheKeyRejected {
 		delete(payload, "prompt_cache_key")
 		resp, err = c.post(ctx, ProtocolOpenAIChat, payload, session)
+		if err == nil {
+			c.chatCacheKeyRejected.Store(true)
+		}
 	}
 	if err != nil {
 		return func(yield func(Event, error) bool) { yield(Event{}, err) }

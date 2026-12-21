@@ -149,6 +149,8 @@ type Event struct {
 type HTTPError struct {
 	StatusCode int
 	Body       string
+
+	chatCacheKeyRejected bool
 }
 
 func (e *HTTPError) Error() string {
