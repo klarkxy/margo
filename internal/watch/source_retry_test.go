@@ -1,6 +1,8 @@
 package watch
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -121,6 +123,86 @@ func TestSourceUnavailableRetriesAfterCooldown(t *testing.T) {
 			if primary.Load() != 2 || affiliated.Load() != 1 || invites.Load() != 1 || w.DiscoverySnapshot().Owners["o"].State != "complete" {
 				t.Fatalf("recovery: %+v", w.DiscoverySnapshot())
 			}
+		})
+	}
+}
+
+func TestSlowOwnerPages(t *testing.T) {
+	for _, mode := range []string{"retry", "identity", "config", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var first, second atomic.Int32
+				login := "viewer"
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				client := &gh.Client{BaseURL: "http://localhost", HTTP: &http.Client{Transport: accessTransport(func(r *http.Request) (*http.Response, error) {
+					body := "[]"
+					h := http.Header{}
+					switch r.URL.Path {
+					case "/user":
+						body = fmt.Sprintf(`{"login":%q}`, login)
+					case "/users/owner":
+						body = `{"type":"User"}`
+					case "/users/owner/repos":
+						next := r.URL.Query().Get("page") == "2"
+						if next && mode == "cancel" && first.Load() == 1 {
+							cancel()
+						}
+						select {
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						case <-time.After(10 * time.Second):
+						}
+						if next {
+							second.Add(1)
+							body = `[{"full_name":"owner/second"}]`
+						} else {
+							first.Add(1)
+							h.Set("Link", `</users/owner/repos?page=2>; rel="next"`)
+							body = `[{"full_name":"owner/first"}]`
+						}
+					case "/graphql":
+						var q struct{ Variables map[string]string }
+						_ = json.NewDecoder(r.Body).Decode(&q)
+						body = fmt.Sprintf(`{"data":{"viewer":{"login":%q},"repository":{"nameWithOwner":"owner/%s","isPrivate":false,"viewerPermission":"WRITE","pullRequests":{"totalCount":0}}}}`, login, q.Variables["name"])
+					}
+					return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}}
+				w := New(Options{GitHub: client})
+				cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"owner"}}}
+				staged, commit := w.StageDiscovery()
+				res, err := staged.Poll(ctx, cfg, nil)
+				if mode == "cancel" {
+					if err != context.Canceled {
+						t.Fatalf("cancel: %v", err)
+					}
+				} else if err != nil || !commit(res.Outcome) {
+					t.Fatalf("first poll: %v", err)
+				}
+				if !w.DiscoverySnapshot().LastFullCoverageAt.IsZero() || second.Load() != 0 {
+					t.Fatal("partial coverage accepted")
+				}
+				if mode == "identity" {
+					login = "other"
+				} else if mode == "config" {
+					roundPoll(t, w, store.Config{})
+				}
+				time.Sleep(2 * time.Minute)
+				roundPoll(t, w, cfg)
+				if mode == "retry" && (first.Load() != 2 || second.Load() != 1 || w.DiscoverySnapshot().LastFullCoverageAt.IsZero()) {
+					t.Fatal("first due retry did not complete coverage")
+				}
+				if mode != "retry" && (first.Load() != 2 || second.Load() != 0) {
+					t.Fatalf("stale retry reused: first=%d second=%d", first.Load(), second.Load())
+				}
+				time.Sleep(2 * time.Minute)
+				roundPoll(t, w, cfg)
+				s := w.DiscoverySnapshot()
+				t.Logf("first=%d second=%d owner=%s", first.Load(), second.Load(), s.Owners["owner"].State)
+				if second.Load() != 1 || s.Repositories["owner/second"].FullName == "" || s.Scans["owner/second"].State != "success" || s.LastFullCoverageAt.IsZero() || s.Access["owner/second"].WriteReview != gh.AccessAvailable {
+					t.Fatal("slow owner never covered")
+				}
+			})
 		})
 	}
 }

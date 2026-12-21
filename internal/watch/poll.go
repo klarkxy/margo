@@ -34,8 +34,22 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	// Bound preparatory work as well, so repeatedly slow enumeration or
 	// permission checks cannot consume every chance to read known PR lists.
 	prepare, done := context.WithTimeout(ctx, (w.roundBudget-w.probeReserve)/2)
-	// Keep time for permission checks even when a listing stalls.
-	sources, finishSources := context.WithTimeout(prepare, (w.roundBudget-w.probeReserve)/4)
+	// Retry a timed-out multi-page listing from page one. Leave at least
+	// one fifth of preparation for permissions and keep the scan reserve intact.
+	budget := w.roundBudget - w.probeReserve
+	sourceBudget := budget / 4
+	w.mu.Lock()
+	now := w.now()
+	for _, owner := range WatchedOwners(cfg) {
+		row := w.discovery.owners[strings.ToLower(owner)]
+		if row.State == "partial" && !now.Before(row.NextDiscoveryAt) &&
+			(row.Primary.ErrorCode == "timeout" || row.Affiliated.ErrorCode == "timeout") {
+			sourceBudget = budget * 2 / 5
+			break
+		}
+	}
+	w.mu.Unlock()
+	sources, finishSources := context.WithTimeout(prepare, sourceBudget)
 	w.refreshDiscoveredRepos(sources, cfg, outcome, byOwner)
 	outcome.recordDeadline(sources)
 	finishSources()
