@@ -156,8 +156,20 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 
 // The list may have been in flight while the actor observed a new head or
 // replaced a request. Only spend probe budget on the surviving candidates.
-func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pullVersion) []state.PRKey {
+func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pullVersion, lists []watch.RepoPulls) []state.PRKey {
 	var approved []state.PRKey
+	emptyRepos := make(map[string]bool)
+	for _, list := range lists {
+		if list.Skipped || list.Err != nil {
+			continue
+		}
+		if len(list.Pulls) > 0 {
+			emptyRepos = nil
+			break
+		}
+		emptyRepos[store.RepoKey(list.Repo)] = true
+	}
+	var closure *prState
 	probeSelected := e.readProbe != nil
 	for _, key := range missing {
 		version, ok := versions[key]
@@ -166,8 +178,11 @@ func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pull
 			continue
 		}
 		s := e.readStatus(key.FullName(), "get_pr")
-		// Canceled heads still need closure checks, but must not take the shared recovery probe.
+		// Keep one closure candidate in reserve until active work has had first choice.
 		if version.head != "" && strings.EqualFold(version.head, e.book.CanceledHead(key)) && s.Scope == "shared" {
+			if s.Allowed && s.Probe && closure == nil && emptyRepos[key.FullName()] {
+				closure = pr
+			}
 			e.watchRead(s)
 			continue
 		}
@@ -182,6 +197,10 @@ func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pull
 			probeSelected = true
 		}
 		approved = append(approved, key)
+	}
+	if closure != nil && !probeSelected && len(approved) == 0 {
+		closure.awaitVerification("awaiting_probe")
+		approved = append(approved, closure.key)
 	}
 	if len(approved) != 0 {
 		e.discovery.probing = approved

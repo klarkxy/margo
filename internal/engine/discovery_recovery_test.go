@@ -36,6 +36,14 @@ func (w recoveryWatcher) Poll(ctx context.Context, cfg store.Config, open map[st
 }
 
 func TestDiscoveryAfterAllProbeCandidatesCanceled(t *testing.T) {
+	testCanceledDiscovery(t, false)
+}
+
+func TestCanceledClosureAfterSharedCooldown(t *testing.T) {
+	testCanceledDiscovery(t, true)
+}
+
+func testCanceledDiscovery(t *testing.T, empty bool) {
 	h := newHarness(t)
 	h.cfg.Watch.Debounce = "1ms"
 	var lists, details, old atomic.Int32
@@ -45,12 +53,20 @@ func TestDiscoveryAfterAllProbeCandidatesCanceled(t *testing.T) {
 			fmt.Fprint(w, `{"login":"me"}`)
 		case "/repos/o/r/pulls":
 			lists.Add(1)
+			if empty {
+				fmt.Fprint(w, "[]")
+				return
+			}
 			fmt.Fprint(w, `[{"number":2,"state":"open","user":{"login":"me"},"head":{"sha":"new"},"author_association":"MEMBER"}]`)
 		case "/repos/o/r/pulls/2":
 			details.Add(1)
 			fmt.Fprint(w, `{"number":2,"state":"open","user":{"login":"me"},"head":{"sha":"new"},"base":{"repo":{"full_name":"o/r"}},"author_association":"MEMBER"}`)
 		default:
 			if old.Add(1) > 3 {
+				if empty && r.URL.Path == "/repos/o/r/pulls/1" && r.Method == http.MethodGet {
+					fmt.Fprint(w, `{"number":1,"state":"closed","base":{"repo":{"full_name":"o/r"}}}`)
+					return
+				}
 				w.Header().Set("Retry-After", "3600")
 			}
 			http.Error(w, "down", 503)
@@ -66,6 +82,12 @@ func TestDiscoveryAfterAllProbeCandidatesCanceled(t *testing.T) {
 	for _, repo := range []string{"r", "s", "t"} {
 		if _, err := c.GetPR(ctx, "o", repo, 1); err == nil {
 			t.Fatal("expected 503")
+		}
+	}
+	draft := store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "old"}
+	if empty {
+		if err := h.book.SaveDraft(&draft); err != nil {
+			t.Fatal(err)
 		}
 	}
 	h.start()
@@ -94,6 +116,9 @@ func TestDiscoveryAfterAllProbeCandidatesCanceled(t *testing.T) {
 	}
 	h.advance(time.Minute - time.Nanosecond)
 	assertNoClaim(t, h)
+	if lists.Load() != 0 || old.Load() != 3 {
+		t.Fatal("early recovery read")
+	}
 	h.advance(time.Nanosecond)
 	if err := wait(); err != nil {
 		t.Fatalf("discovery still blocked: %v", err)
@@ -104,6 +129,26 @@ func TestDiscoveryAfterAllProbeCandidatesCanceled(t *testing.T) {
 		t.Fatal("list not applied")
 	}
 	h.barrier()
+	if empty {
+		key := state.NewPRKey("o", "r", 1)
+		v, ok := findPRView(e.Snapshot(), key)
+		if !ok || v.State != "closed" || v.VerificationPending || lists.Load() != 1 || old.Load() != 4 || details.Load() != 0 {
+			t.Fatalf("closure=%+v lists=%d recovery reads=%d", v, lists.Load(), old.Load()-3)
+		}
+		saved, err := h.book.LoadDraft(draft.ID)
+		if err != nil || saved.Status != store.DraftStale || h.book.HasOpenDraft(key) {
+			t.Fatalf("draft=%+v err=%v", saved, err)
+		}
+		open, err := callActor(e, h.ctx, func() (bool, error) { return e.openRepos(h.clock.Now())[key.FullName()], nil })
+		if err != nil || open {
+			t.Fatalf("open=%v err=%v", open, err)
+		}
+		if s := e.readStatus(key.FullName(), "get_pr"); !s.Probe || !s.Allowed {
+			t.Fatalf("first successful probe must still require confirmation: %+v", s)
+		}
+		assertNoClaim(t, h)
+		return
+	}
 	if old.Load() != 3 {
 		t.Fatalf("canceled probes=%d", old.Load()-3)
 	}
