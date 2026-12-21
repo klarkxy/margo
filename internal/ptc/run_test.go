@@ -283,3 +283,35 @@ func TestCumulativeExactBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchRejectsAliasesBeforeDispatch(t *testing.T) {
+	for _, item := range []string{
+		`{tool:'grep',Tool:'read_files',args:{}}`, `{Tool:'read_files',tool:'grep',args:{}}`,
+		`{tool:'grep',args:{id:1},Args:{id:2}}`, `{tool:'grep',Args:{id:2},args:{id:1}}`,
+		`{tool:'grep',tOoL:'read_files',args:{}}`, `{aRGs:{},args:{},tool:'grep'}`,
+		`{TOOL:'grep',args:{}}`, `{tool:'grep',ARGS:{}}`,
+	} {
+		t.Run(item, func(t *testing.T) {
+			var calls []string
+			got, e := Run(Request{Code: `store('draft',1);emit(1);batch([{tool:'grep',args:{}},` + item + `])`}, func(name string, args json.RawMessage) (json.RawMessage, error) {
+				calls = append(calls, name+string(args))
+				return json.RawMessage(`{}`), nil
+			})
+			if e == nil || e.Kind != "value" || e.Tool != "batch" || len(calls) != 0 || !reflect.DeepEqual(got, Result{}) {
+				t.Fatalf("calls=%v result=%+v error=%v", calls, got, e)
+			}
+		})
+	}
+}
+
+func TestBatchExactFields(t *testing.T) {
+	var calls []string
+	got, e := Run(Request{Code: `emit(batch([{args:{Tool:1},tool:'read_files'},{tool:'grep',args:{Args:2}}]))`}, func(name string, args json.RawMessage) (json.RawMessage, error) {
+		calls = append(calls, name)
+		return args, nil
+	})
+	if e != nil || !reflect.DeepEqual(calls, []string{"read_files", "grep"}) || len(got.Emits) != 1 {
+		t.Fatalf("calls=%v error=%v", calls, e)
+	}
+	checkJSON(t, got.Emits[0], `[{"Tool":1},{"Args":2}]`)
+}
