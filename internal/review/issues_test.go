@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -88,6 +89,42 @@ func TestIssueCatalogSharedAcrossReviewPaths(t *testing.T) {
 				in.PR.Issues[0].Body = "changed requirement"
 				if before == ComputeInputFingerprint(BuildCommon(in, "en"), opts, nil, false) {
 					t.Fatal("reused stale checkpoint")
+				}
+			}
+		})
+	}
+}
+
+func TestIssueCatalogFairDiscussion(t *testing.T) {
+	for _, n := range []int{2, 12} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			pr := &source.PRRef{Owner: "o", Repo: "r"}
+			for i := 1; i <= n; i++ {
+				item := source.LinkedIssue{Number: i, Relation: "closing", CommentCount: 5}
+				if n == 12 {
+					item.Body = strings.Repeat("需", 5000)
+				}
+				for j := 1; j <= 5; j++ {
+					item.Comments = append(item.Comments, source.IssueComment{Author: "alice", Body: fmt.Sprintf("决定%d-%d%s结论%d-%d", i, j, strings.Repeat("字", 580), i, j)})
+				}
+				pr.Issues = append(pr.Issues, item)
+			}
+			got := issueCatalog(pr)
+			if !utf8.ValidString(got) || utf8.RuneCountInString(got) > 18000 {
+				t.Fatal("invalid catalog")
+			}
+			for i := 1; i <= n; i++ {
+				count := strings.Count(got, fmt.Sprintf("#### Comment by alice on #%d\n", i))
+				_, row, ok := strings.Cut(got, fmt.Sprintf("- #%d [", i))
+				row, _, _ = strings.Cut(row, "\n")
+				if !ok || !strings.Contains(row, fmt.Sprintf("%d discussion excerpts", count)) || !strings.Contains(got, fmt.Sprintf("决定%d-5", i)) || !strings.Contains(got, fmt.Sprintf("结论%d-5", i)) {
+					t.Fatalf("issue #%d rendered %d, row %q, latest decision missing or count wrong", i, count, row)
+				}
+				if n == 2 && count != 5 {
+					t.Errorf("spare budget unused for #%d", i)
+				}
+				if n == 12 && (count == 0 || count >= 5 || !strings.Contains(row, fmt.Sprintf("%d omitted", 5-count))) {
+					t.Errorf("inaccurate coverage for #%d: %s", i, row)
 				}
 			}
 		})
