@@ -159,7 +159,7 @@ func (a *AccessCheck) ListOwnerRepos(ctx context.Context, owner string) OwnerRep
 	// A reverse pass may consume the entire slice. Read the shared source
 	// first so a completed primary never needs to survive a failed round.
 	progress, _ := ctx.Value(repoProgressKey{}).(RepoProgress)
-	verifying := progress[path].verify > 0
+	verifying := progress[path].verify > 0 || progress[path].checkLast
 	if verifying {
 		result.Affiliated = loadAffiliated()
 	}
@@ -267,16 +267,27 @@ func nextPage(path string, page int) bool {
 // the reviewer's own repositories and the shared affiliation list stay separate.
 type RepoProgress map[string]repoCursor
 type repoCursor struct {
-	source RepoSource
-	next   string
-	pages  []repoPage
-	verify int
+	source    RepoSource
+	next      string
+	pages     []repoPage
+	verify    int
+	checkLast bool
 }
 type repoPage struct {
 	path, next string
 	start, end int
 }
 type repoProgressKey struct{}
+
+// NeedsTerminalCheck reports an interrupted reverse pass with a saved last page.
+func (p RepoProgress) NeedsTerminalCheck() bool {
+	for _, cursor := range p {
+		if cursor.checkLast {
+			return true
+		}
+	}
+	return false
+}
 
 func WithRepoProgress(ctx context.Context, progress RepoProgress) context.Context {
 	return context.WithValue(ctx, repoProgressKey{}, progress)
@@ -300,10 +311,14 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 	}
 	// Offset pages can shift between rounds. Finish the tail first, then
 	// re-read saved pages in reverse order, ending with the first page.
-	for path != "" || cursor.verify > 0 {
+	for path != "" || cursor.verify > 0 || cursor.checkLast {
 		request := path
+		index := cursor.verify - 1
 		if path == "" {
-			request = cursor.pages[cursor.verify-1].path
+			if cursor.verify == 0 {
+				index = len(cursor.pages) - 1
+			}
+			request = cursor.pages[index].path
 		}
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, request, nil, nil)
 		if err != nil {
@@ -311,6 +326,7 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 			retryable := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReadHeld) || IsLocalRateReserve(err) || resumed && (failure.Kind == ReadServer || failure.Kind == ReadRateLimit)
 			if progress != nil && src.Pages > 0 && retryable {
 				cursor.source, cursor.next = src, path
+				cursor.checkLast = path == ""
 				progress[first] = cursor
 			}
 			src.failed(ctx, err)
@@ -339,12 +355,16 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 		}
 		next := linkNext(header)
 		if path == "" {
-			saved := cursor.pages[cursor.verify-1]
+			saved := cursor.pages[index]
 			if saved.next != next || !slices.Equal(src.Repos[saved.start:saved.end], page) {
 				src.failed(ctx, errors.New("repository page changed during enumeration"))
 				return src
 			}
-			cursor.verify--
+			if cursor.verify > 0 {
+				cursor.verify--
+			} else {
+				cursor.checkLast = false
+			}
 			continue
 		}
 		if progress != nil {

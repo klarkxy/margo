@@ -258,3 +258,67 @@ func TestAffiliatedTimeoutRefreshesPrimary(t *testing.T) {
 		})
 	}
 }
+
+func TestSavedTerminalPage(t *testing.T) {
+	for _, mode := range []string{"added", "next", "stable"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var pages []int
+				changed := false
+				client := &gh.Client{BaseURL: "http://localhost", HTTP: &http.Client{Transport: accessTransport(func(r *http.Request) (*http.Response, error) {
+					body := "[]"
+					h := http.Header{}
+					if r.URL.Path == "/user" {
+						body = `{"login":"owner"}`
+					}
+					if r.URL.Path == "/graphql" {
+						return &http.Response{StatusCode: 404, Body: http.NoBody}, nil
+					}
+					if r.URL.Path == "/user/repos" && !r.URL.Query().Has("affiliation") {
+						n, _ := strconv.Atoi(r.URL.Query().Get("page"))
+						n = max(1, n)
+						pages = append(pages, n)
+						if len(pages) == 3 && n == 1 {
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						}
+						if n == 1 || n == 2 && changed && mode == "next" {
+							h.Set("Link", fmt.Sprintf(`</user/repos?type=owner&page=%d>; rel="next"`, n+1))
+						}
+						body = fmt.Sprintf(`[{"full_name":"owner/r%d"}]`, n)
+						if n == 2 && changed && mode == "added" {
+							body = `[{"full_name":"owner/r2"},{"full_name":"owner/r3"}]`
+						}
+					}
+					return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}}
+				w := New(Options{GitHub: client})
+				cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"owner"}}}
+				roundPoll(t, w, cfg)
+				if fmt.Sprint(pages) != "[1 2 1]" || !w.DiscoverySnapshot().LastFullCoverageAt.IsZero() {
+					t.Fatalf("initial %v", pages)
+				}
+				changed = true
+				time.Sleep(2 * time.Minute)
+				roundPoll(t, w, cfg)
+				s := w.DiscoverySnapshot()
+				t.Logf("pages=%v state=%s", pages, s.Owners["owner"].State)
+				if mode == "stable" {
+					if s.LastFullCoverageAt.IsZero() || s.Owners["owner"].State != "complete" {
+						t.Fatal("stable listing rejected")
+					}
+					return
+				}
+				if !s.LastFullCoverageAt.IsZero() || s.Owners["owner"].Primary.Complete || s.Owners["owner"].State == "complete" {
+					t.Fatal("stale terminal page accepted")
+				}
+				time.Sleep(2 * time.Minute)
+				roundPoll(t, w, cfg)
+				s = w.DiscoverySnapshot()
+				if s.LastFullCoverageAt.IsZero() || s.Scans["owner/r3"].State != "success" {
+					t.Fatal("new repository missing after refresh")
+				}
+			})
+		})
+	}
+}

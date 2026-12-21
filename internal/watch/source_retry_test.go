@@ -317,10 +317,10 @@ func TestOwnerCursor(t *testing.T) {
 					s = w.DiscoverySnapshot()
 				}
 				t.Logf("rounds=%d including offset checks %v", rounds, pages)
-				if len(pages) != 2*count-1 || len(s.Repositories) != count || s.LastFullCoverageAt.IsZero() || s.Scans[fmt.Sprintf("owner/r%d", count)].State != "success" {
+				if len(pages) != 2*count || pages[len(pages)-1] != count || len(s.Repositories) != count || s.LastFullCoverageAt.IsZero() || s.Scans[fmt.Sprintf("owner/r%d", count)].State != "success" {
 					t.Fatalf("incomplete: pages=%v owner=%s", pages, s.Owners["owner"].State)
 				}
-				for i, n := range pages[count:] {
+				for i, n := range pages[count : len(pages)-1] {
 					if n != count-1-i {
 						t.Fatalf("wrong prefix check: %v", pages)
 					}

@@ -36,8 +36,7 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	// Bound preparatory work as well, so repeatedly slow enumeration or
 	// permission checks cannot consume every chance to read known PR lists.
 	prepare, done := context.WithTimeout(ctx, (w.roundBudget-w.probeReserve)/2)
-	// Resume timed-out listings with a larger bounded budget. Leave at least
-	// one fifth of preparation for permissions and keep the scan reserve intact.
+	// Bound retries within preparation, retaining time for access checks.
 	budget := w.roundBudget - w.probeReserve
 	sourceBudget := budget / 4
 	w.mu.Lock()
@@ -59,6 +58,11 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 		if row.State == "partial" && (w.discovery.force || !now.Before(row.NextDiscoveryAt)) &&
 			(row.Primary.ErrorCode == "timeout" || row.Affiliated.ErrorCode == "timeout") {
 			sourceBudget = budget * 2 / 5
+			// A suspended reverse pass also needs a final terminal read.
+			// Keep the last tenth of preparation for permissions.
+			if progress.NeedsTerminalCheck() {
+				sourceBudget = budget * 9 / 20
+			}
 			break
 		}
 	}
