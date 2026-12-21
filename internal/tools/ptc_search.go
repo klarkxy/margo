@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"unicode/utf8"
+
+	"github.com/klarkxy/margo/internal/agent"
 )
 
 func (env Env) queryFiles(ctx context.Context, raw json.RawMessage) ([]string, *depWalkResult, error) {
@@ -225,7 +227,7 @@ func searchPageJSON(ctx context.Context, limit, offset, maxResults, total int, p
 				data, _ = json.Marshal(item)
 			}
 			if len(data) > budget {
-				return nil, fmt.Errorf("search result exceeds output cap")
+				return nil, agent.ErrReadBudget
 			}
 			incomplete = true
 		}
@@ -239,7 +241,7 @@ func searchPageJSON(ctx context.Context, limit, offset, maxResults, total int, p
 	}
 	data, err := json.Marshal(page)
 	if len(data) > limit {
-		return nil, fmt.Errorf("search result exceeds output cap")
+		return nil, agent.ErrReadBudget
 	}
 	return data, err
 }

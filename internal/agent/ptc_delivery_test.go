@@ -173,3 +173,66 @@ func TestPTCSerializedLimit(t *testing.T) {
 		t.Error("emit separators bypassed limit")
 	}
 }
+
+type budgetPager struct {
+	stubTool
+	limits   []int
+	oversize bool
+}
+
+func (p *budgetPager) ReadJSON(_ context.Context, _ json.RawMessage, limit int) (json.RawMessage, error) {
+	p.limits = append(p.limits, limit)
+	const prefix = `{"truncated":true,"next_offset":1,"items":["`
+	const suffix = `"]}`
+	if limit <= len(prefix)+len(suffix) {
+		return nil, ErrReadBudget
+	}
+	n := limit - len(prefix) - len(suffix)
+	if len(p.limits) == 8 {
+		n = 128 - len(prefix) - len(suffix)
+	}
+	if len(p.limits) == 9 {
+		n -= 8
+	}
+	if p.oversize {
+		n++
+	}
+	return json.RawMessage(prefix + strings.Repeat("x", n) + suffix), nil
+}
+func TestPTCRemainingReadBudget(t *testing.T) {
+	pager := &budgetPager{stubTool: stubTool{name: "grep"}}
+	run := RunConfig{Tools: []Tool{pager}}.NewPTCDelivery()
+	call := run.Host().Call
+	for i := 0; i < 9; i++ {
+		data, err := call(t.Context(), "grep", json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatalf("read %d cap %d: %v", i+1, pager.limits[i], err)
+		}
+		if i == 8 && (pager.limits[i] != ptcReadLimit-128 || len(data) != ptcReadLimit-136 || !strings.Contains(string(data), `"next_offset":1`)) {
+			t.Fatalf("limits %v, page %d", pager.limits, len(data))
+		}
+	}
+	for range 3 {
+		if _, err := call(t.Context(), "grep", json.RawMessage(`{}`)); !errors.Is(err, ErrReadBudget) {
+			t.Fatalf("expected exhausted budget, got %v", err)
+		}
+	}
+	if len(pager.limits) != 10 || pager.limits[9] != 8 {
+		t.Fatalf("unexpected renders %v", pager.limits)
+	}
+	bad := &budgetPager{stubTool: stubTool{name: "grep"}, oversize: true}
+	failed := RunConfig{Tools: []Tool{bad}}.NewPTCDelivery()
+	host := failed.Host()
+	for range 2 {
+		if data, err := host.Call(t.Context(), "grep", json.RawMessage(`{}`)); err == nil || data != nil {
+			t.Fatal("accepted oversized response")
+		}
+	}
+	out := failed.Finish(t.Context(), "id", ptc.Result{Emits: []json.RawMessage{json.RawMessage("0")}}, nil).ToolResult
+	if out.IsError || !strings.Contains(out.Content, "read budget exhausted") {
+		t.Fatal(out)
+	}
+	if len(bad.limits) != 1 {
+		t.Fatal("repeated oversized render")
+	}
+}

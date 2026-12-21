@@ -316,7 +316,7 @@ func toolUses(m llm.Message) []*llm.ToolUse {
 const maxParallelToolCalls = 4
 
 func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse) []llm.Part {
-	remaining := ptcRoundLimit
+	budget := ptcBudget{remaining: ptcRoundLimit}
 	priorReads := collectContextReads(messages)
 	results := make([]llm.Part, len(calls))
 	scheduleCalls(cfg.Tools, calls, func(i int) {
@@ -325,7 +325,7 @@ func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, ca
 			return
 		}
 		if calls[i].Name == "run_code" {
-			results[i] = cfg.executePTC(ctx, calls[i], i, &remaining)
+			results[i] = cfg.executePTC(ctx, calls[i], i, &budget)
 			return
 		}
 		results[i] = executeOne(ctx, cfg, calls[i])

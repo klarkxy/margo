@@ -30,6 +30,10 @@ func StructuredRead(ctx context.Context, tool Tool, raw json.RawMessage, limit i
 // PTCHost binds only the read capabilities of this invocation. Call also
 // validates independently so a caller cannot skip the worker's preflight.
 func (cfg RunConfig) PTCHost() ptcworker.Host {
+	return cfg.ptcHost(func() int { return cfg.ToolOutputCap })
+}
+
+func (cfg RunConfig) ptcHost(readLimit func() int) ptcworker.Host {
 	tools := slices.Clone(cfg.Tools)
 	resolve := func(name string, args json.RawMessage) (structuredReadTool, error) {
 		t, ok := findTool(tools, name).(structuredReadTool)
@@ -62,14 +66,18 @@ func (cfg RunConfig) PTCHost() ptcworker.Host {
 			if err != nil {
 				return nil, err
 			}
-			data, err = t.ReadJSON(ctx, args, cfg.ToolOutputCap)
+			limit := readLimit()
+			data, err = t.ReadJSON(ctx, args, limit)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			if errors.Is(err, ErrReadBudget) {
 				return nil, ErrReadBudget
 			}
-			if err != nil || cfg.ToolOutputCap > 0 && len(data) > cfg.ToolOutputCap {
+			if limit > 0 && len(data) > limit {
+				return nil, ErrReadBudget
+			}
+			if err != nil {
 				return nil, errors.New("read failed")
 			}
 			return data, nil

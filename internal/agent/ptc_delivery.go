@@ -28,7 +28,13 @@ type ptcExecutor interface {
 	ExecutePTC(context.Context, json.RawMessage, ptcworker.Host) (ptc.Result, error)
 }
 
-func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index int, remaining *int) (part llm.Part) {
+// Reads share a round budget. A failed render must not consume bytes reserved for emits.
+type ptcBudget struct {
+	remaining      int
+	readsExhausted bool
+}
+
+func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index int, budget *ptcBudget) (part llm.Part) {
 	defer func() {
 		if recover() != nil {
 			part = toolResultPart(*call, "PTC execution failed", true)
@@ -38,11 +44,11 @@ func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index in
 	if !ok || structured.Validate(call.Args, executor.Schema()) != nil {
 		return toolResultPart(*call, "PTC unavailable or invalid arguments", true)
 	}
-	if *remaining <= 0 {
+	if budget.remaining <= 0 {
 		return toolResultPart(*call, "PTC round budget exceeded", true)
 	}
 	d := cfg.NewPTCDelivery()
-	d.remaining = remaining
+	d.budget = budget
 	d.index = index
 	result, err := executor.ExecutePTC(ctx, call.Args, d.Host())
 	return d.Finish(ctx, call.ID, result, err)
@@ -53,37 +59,39 @@ func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index in
 type PTCDelivery struct {
 	cfg                          RunConfig
 	sources                      map[string][]ReadWindow
-	remaining                    *int
+	budget                       *ptcBudget
 	index                        int
 	reads, incomplete, truncated int
 	finished                     bool
 }
 
 func (cfg RunConfig) NewPTCDelivery() *PTCDelivery {
-	budget := ptcRoundLimit
-	return &PTCDelivery{cfg: cfg, remaining: &budget, sources: make(map[string][]ReadWindow)}
+	return &PTCDelivery{cfg: cfg, budget: &ptcBudget{remaining: ptcRoundLimit}, sources: make(map[string][]ReadWindow)}
 }
 
 func (d *PTCDelivery) Host() ptcworker.Host {
-	cfg := d.cfg
-	cfg.ToolOutputCap = ptcReadLimit
-	host := cfg.PTCHost()
+	host := d.cfg.ptcHost(func() int { return min(ptcReadLimit, d.budget.remaining) })
 	read := host.Call
 	host.Call = func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
-		if d.finished || *d.remaining <= 0 {
+		if d.finished || d.budget.readsExhausted || d.budget.remaining <= 0 {
 			d.incomplete++
-			return nil, errors.New("PTC read budget exhausted")
+			return nil, ErrReadBudget
 		}
 		data, err := read(ctx, name, args)
+		if errors.Is(err, ErrReadBudget) || len(data) > d.budget.remaining {
+			d.budget.readsExhausted = true
+			d.incomplete++
+			return nil, ErrReadBudget
+		}
 		if err != nil {
 			d.incomplete++
 			return nil, err
 		}
-		if len(data) > *d.remaining || !ptcText(data) {
+		if !ptcText(data) {
 			d.incomplete++
 			return nil, errors.New("PTC read unavailable")
 		}
-		*d.remaining -= len(data)
+		d.budget.remaining -= len(data)
 		d.observe(name, data)
 		return data, nil
 	}
@@ -169,6 +177,9 @@ func (d *PTCDelivery) observe(name string, data json.RawMessage) {
 func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, runErr error) llm.Part {
 	call := llm.ToolUse{Name: "run_code", ID: id}
 	coverage := fmt.Sprintf("[host reads=%d incomplete=%d truncated=%d partial=%t]", d.reads, d.incomplete, d.truncated, result.Partial || d.incomplete > 0 || d.truncated > 0 || runErr != nil)
+	if d.budget.readsExhausted {
+		coverage += " [PTC read budget exhausted]"
+	}
 	fail := func(reason string) llm.Part { return toolResultPart(call, coverage+" "+reason, true) }
 	if d.finished {
 		return fail("PTC result already delivered")
@@ -183,7 +194,7 @@ func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, 
 	var out strings.Builder
 	out.WriteString(coverage + " Use native read_file for unverified evidence.\n")
 	var windows []ReadWindow
-	limit := min(ptcEmitLimit, *d.remaining)
+	limit := min(ptcEmitLimit, d.budget.remaining)
 	for _, raw := range result.Emits {
 		if len(raw) >= limit-out.Len() {
 			return fail("PTC output budget exceeded")
@@ -202,7 +213,7 @@ func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, 
 		out.Write(raw)
 		out.WriteByte('\n')
 	}
-	*d.remaining -= out.Len()
+	d.budget.remaining -= out.Len()
 	text := out.String()
 	part := modelOutputWithWindows(ctx, d.cfg, &call, text, windows)
 	if len(windows) > 0 && d.cfg.OnReadPage != nil && !part.ToolResult.IsError && part.ToolResult.Content == text {
