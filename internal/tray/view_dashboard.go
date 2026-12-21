@@ -524,17 +524,55 @@ func (m *Model) renderConfigNotices(c *ui.Context, pal palette, notices []store.
 	})
 }
 
-func (m *Model) restoreRepoList(back *repoReturnState, d discoveryRead, legacy []repoRow) {
-	m.repoReturn = nil
-	m.routePreviewState = back.preview
-	m.routeMove = routeReorder{}
-	m.repoQuery, m.repoShortcutQuery = back.query, back.shortcut
-	m.inventoryFilter, m.repoDetailScroll.Y = back.filter, back.scrollY
-	key := store.RepoKey(back.name)
-	found := len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, key)) > 0 ||
-		slices.ContainsFunc(d.inventory.Repos, func(r api.WatchRepo) bool { return store.RepoKey(r.Name) == key }) ||
-		slices.ContainsFunc(legacy, func(r repoRow) bool { return store.RepoKey(r.Name) == key })
-	m.SetExpanded("inventory:"+key, found)
+func (m *Model) repoTarget(name string, d discoveryRead, legacy []repoRow) (found, visible bool) {
+	key := store.RepoKey(name)
+	if missingWatchRoute(d.err) {
+		found = slices.ContainsFunc(legacy, func(r repoRow) bool { return store.RepoKey(r.Name) == key })
+		return found, found && strings.Contains(key, store.RepoKey(m.repoQuery))
+	}
+	for _, r := range d.inventory.Repos {
+		if store.RepoKey(r.Name) == key {
+			return true, len(selectInventory([]api.WatchRepo{r}, m.inventoryFilter, m.repoQuery).rows) > 0
+		}
+	}
+	for _, r := range repoRows(m.cfgForm, nil) {
+		if store.RepoKey(r.Name) == key {
+			return true, stagedMatches(r, m.inventoryFilter) && strings.Contains(key, store.RepoKey(m.repoQuery))
+		}
+	}
+	return false, false
+}
+
+func (m *Model) resumeRepoList(c *ui.Context, pal palette, d discoveryRead, legacy []repoRow) {
+	if m.repoMissing != "" {
+		if found, _ := m.repoTarget(m.repoMissing, d, legacy); found {
+			m.repoMissing = ""
+		}
+	}
+	back := m.repoResume
+	if back == nil {
+		return
+	}
+	if m.repoQuery != back.query || m.inventoryFilter != back.filter {
+		m.repoResume = nil
+		return
+	}
+	found, visible := m.repoTarget(back.name, d, legacy)
+	if !missingWatchRoute(d.err) && (d.err != nil || !found && (d.inventory.State != "complete" || d.updating)) {
+		return
+	}
+	m.SetExpanded("inventory:"+store.RepoKey(back.name), visible)
+	if found && !visible {
+		ui.Row(c).FillWidth().Wrap().Padding(6, 12, 6, 12).Gap(6).Children(func() {
+			ui.Text(c, fmt.Sprintf(m.Text("repoFilteredTarget"), back.name)).FontSize(12).TextColor(pal.TextMuted)
+			if uiButtonSmall(c, m.Text("repoShowTarget"), btnSecondary).Clicked() {
+				m.openRepoList(back.name)
+			}
+		})
+		return
+	}
+	m.repoResume = nil
+	m.repoDetailScroll.Y = back.scrollY
 	if !found {
 		m.repoMissing = back.name
 		m.repoScroll.Y = 0
@@ -580,10 +618,15 @@ func (m *Model) reposPage(c *ui.Context) {
 			})
 		}
 		if m.repoTab == reposList {
-			m.restoreRepoList(back, discovery, legacy)
+			m.repoReturn, m.repoResume = nil, back
+			m.routePreviewState = back.preview
+			m.routeMove = routeReorder{}
+			m.repoQuery, m.repoShortcutQuery, m.inventoryFilter = back.query, back.shortcut, back.filter
 		}
 	}
-	if m.repoTab != reposList {
+	if m.repoTab == reposList && ready {
+		m.resumeRepoList(c, pal, discovery, legacy)
+	} else if m.repoTab != reposList {
 		m.repoMissing = ""
 	}
 	content := func() {
@@ -793,6 +836,19 @@ func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 	m.repoListRows(c, pal, rows)
 }
 
+func (m *Model) repoWatchSelector(c *ui.Context, pal palette, index *int, key string) {
+	ui.Text(c, m.Text("repoWatchMode")).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
+	labels := make([]string, len(repoWatchModes))
+	for i, mode := range repoWatchModes {
+		labels[i] = m.modeLabel(mode)
+	}
+	uiSegmentedCompact(c, index, labels, key)
+}
+
+func (m *Model) showRepoWatchImpact(c *ui.Context, pal palette, name, mode, reason string) {
+	ui.Text(c, m.Text("discoveryAfter")+": "+m.repoWatchImpact(name, mode, reason)).FontSize(12).TextColor(pal.Accent)
+}
+
 func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 	removeIdx := -1
 	ids := store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, row.Name)
@@ -851,23 +907,13 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 						}
 					})
 				}
-				modeIdx := 0
-				switch row.Mode {
-				case store.RepoWatchInclude:
-					modeIdx = 1
-				case store.RepoWatchExclude:
-					modeIdx = 2
-				}
+				modeIdx := slices.Index(repoWatchModes, row.Mode)
 				prevModeIdx := modeIdx
-				ui.Text(c, m.Text("repoWatchMode")).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
-				uiSegmented(c, &modeIdx, []string{
-					m.Text("repoWatchInherit"),
-					m.Text("repoWatchInclude"),
-					m.Text("repoWatchExclude"),
-				}, "repo-watch-mode:"+row.Name)
+				m.repoWatchSelector(c, pal, &modeIdx, "repo-watch-mode:"+row.Name)
 				if modeIdx != prevModeIdx {
 					repo = m.ensureRepoConfig(row)
 					m.applyRepoWatchMode(repo, modeIdx)
+					row.Mode = repo.EffectiveWatchMode()
 				}
 				if row.Inventory {
 					ui.Spacer(c)
@@ -889,8 +935,11 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 			}
 			if invalidName {
 				rename = m.repoNameRepair(c, pal, row.Index)
-			} else if !row.Inventory {
-				m.pickerScope(c, pal, row.Name)
+			} else {
+				m.showRepoWatchImpact(c, pal, row.Name, row.Mode, m.inheritedRepoReason(row.Name))
+				if !row.Inventory {
+					m.pickerScope(c, pal, row.Name)
+				}
 			}
 			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchExclude {
 				key := "repoRemovalOutside"
