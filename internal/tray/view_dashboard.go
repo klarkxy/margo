@@ -528,7 +528,7 @@ func (m *Model) repoTarget(name string, d discoveryRead, legacy []repoRow) (foun
 	key := store.RepoKey(name)
 	if missingWatchRoute(d.err) {
 		found = slices.ContainsFunc(legacy, func(r repoRow) bool { return store.RepoKey(r.Name) == key })
-		return found, found
+		return found, found && strings.Contains(key, store.RepoKey(m.repoQuery))
 	}
 	for _, r := range d.inventory.Repos {
 		if store.RepoKey(r.Name) == key {
@@ -561,7 +561,7 @@ func (m *Model) resumeRepoList(c *ui.Context, pal palette, d discoveryRead, lega
 	if !missingWatchRoute(d.err) && (d.err != nil || !found && (d.inventory.State != "complete" || d.updating)) {
 		return
 	}
-	m.SetExpanded("inventory:"+store.RepoKey(back.name), found)
+	m.SetExpanded("inventory:"+store.RepoKey(back.name), visible)
 	if found && !visible {
 		ui.Row(c).FillWidth().Wrap().Padding(6, 12, 6, 12).Gap(6).Children(func() {
 			ui.Text(c, fmt.Sprintf(m.Text("repoFilteredTarget"), back.name)).FontSize(12).TextColor(pal.TextMuted)
@@ -572,7 +572,7 @@ func (m *Model) resumeRepoList(c *ui.Context, pal palette, d discoveryRead, lega
 		return
 	}
 	m.repoResume = nil
-	m.repoScroll.Y = back.scrollY
+	m.repoDetailScroll.Y = back.scrollY
 	if !found {
 		m.repoMissing = back.name
 		m.repoScroll.Y = 0
@@ -593,6 +593,7 @@ func (m *Model) reposPage(c *ui.Context) {
 	}
 
 	discovery := m.discoverySnapshot()
+	discovery.inventory.Paused = discovery.inventory.Paused || status.Paused
 	snap, _ := m.ConfigAndMetrics()
 	var legacy []repoRow
 	if missingWatchRoute(discovery.err) && (m.repoTab == reposList || m.repoReturn != nil) {
@@ -614,38 +615,39 @@ func (m *Model) reposPage(c *ui.Context) {
 	}
 	if m.repoTab == reposList && ready {
 		m.resumeRepoList(c, pal, discovery, legacy)
-	}
-	scroll := ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).MinHeight(0).Background(pal.Canvas)
-	if m.repoTab == reposList {
-		scroll.TrackScroll(&m.repoScroll)
-	} else {
+	} else if m.repoTab != reposList {
 		m.repoMissing = ""
 	}
-	scroll.Children(func() {
+	showConfigState := func() {
+		notices := m.ConfigNotices()
+		activeRevision := snap.ActiveRevision != "" && (snap.ActiveRevision != snap.Revision || len(snap.Issues) > 0)
+		if activeRevision || len(snap.Issues) > 0 || len(notices) > 0 {
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
+				if activeRevision {
+					ui.Text(c, fmt.Sprintf(m.Text("repoActiveRevision"), snap.ActiveRevision)).TextColor(pal.TextMuted).FontSize(12)
+				}
+				for _, issue := range snap.Issues {
+					ui.Text(c, issue.Field+": "+issue.Message).TextColor(pal.Danger).FontSize(12)
+				}
+				m.renderConfigNotices(c, pal, notices)
+			})
+		}
+
+		if !ready || freshness.err != nil {
+			m.renderConfigLoadState(c, freshness, path, ready)
+		}
+	}
+	content := func(split bool) {
 		ui.Column(c).Key("page:repos").Padding(24, 24, 24, 24).Gap(10).Transition(uiPanelTransition).Children(func() {
 			if m.repoMissing != "" {
 				ui.Text(c, fmt.Sprintf(m.Text("repoReturnMissing"), m.repoMissing)).FontSize(13).TextColor(pal.Warning)
 			}
-			notices := m.ConfigNotices()
-			activeRevision := snap.ActiveRevision != "" && (snap.ActiveRevision != snap.Revision || len(snap.Issues) > 0)
-			if activeRevision || len(snap.Issues) > 0 || len(notices) > 0 {
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					if activeRevision {
-						ui.Text(c, fmt.Sprintf(m.Text("repoActiveRevision"), snap.ActiveRevision)).TextColor(pal.TextMuted).FontSize(12)
-					}
-					for _, issue := range snap.Issues {
-						ui.Text(c, issue.Field+": "+issue.Message).TextColor(pal.Danger).FontSize(12)
-					}
-					m.renderConfigNotices(c, pal, notices)
-				})
-			}
-
+			showConfigState()
 			if m.repoTab == reposList && missingWatchRoute(discovery.err) {
 				ui.Text(c, m.discoveryState(discovery)).FontSize(12).TextColor(pal.TextMuted)
-				m.repoAccessPanel(c, status.RepoAccess)
-			}
-			if !ready || freshness.err != nil {
-				m.renderConfigLoadState(c, freshness, path, ready)
+				if !split {
+					m.repoAccessPanel(c, status.RepoAccess)
+				}
 			}
 			if !ready {
 				return
@@ -673,12 +675,17 @@ func (m *Model) reposPage(c *ui.Context) {
 					if missingWatchRoute(discovery.err) {
 						m.repositoryList(c, pal, legacy)
 					} else {
-						m.inventoryList(c, pal, discovery, status.RepoAccess)
+						m.inventoryList(c, pal, discovery, status.RepoAccess, split)
 					}
 				}
 			})
 		})
-	})
+	}
+	if m.repoTab == reposList && ready {
+		m.repoPanes(c, pal, discovery, legacy, status.RepoAccess, canSave, content, showConfigState)
+	} else {
+		ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).MinHeight(0).Background(pal.Canvas).Children(func() { content(false) })
+	}
 	m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
 }
 
@@ -778,7 +785,7 @@ func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 			watchedCount++
 		}
 	}
-	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, m.Text("cfgReposSec")).FontSize(13.5).Bold().TextColor(pal.Text)
 		ui.Text(c, fmt.Sprintf(m.Text("repoListCount"), savedCount, watchedCount)).FontSize(12).TextColor(pal.TextMuted)
 		ui.Spacer(c)
@@ -807,15 +814,7 @@ func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 		}
 		return
 	}
-	var change func()
-	for _, row := range rows {
-		if next := m.repoEditor(c, pal, row); next != nil {
-			change = next
-		}
-	}
-	if change != nil {
-		change()
-	}
+	m.repoListRows(c, pal, rows)
 }
 
 func (m *Model) repoWatchSelector(c *ui.Context, pal palette, index *int, key string) {
@@ -919,7 +918,9 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				rename = m.repoNameRepair(c, pal, row.Index)
 			} else {
 				m.showRepoWatchImpact(c, pal, row.Name, row.Mode, m.inheritedRepoReason(row.Name))
-				m.pickerScope(c, pal, row.Name)
+				if !row.Inventory {
+					m.pickerScope(c, pal, row.Name)
+				}
 			}
 			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchExclude {
 				key := "repoRemovalOutside"

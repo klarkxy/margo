@@ -124,6 +124,7 @@ func TestUIConfigAcrossPages(t *testing.T) {
 	// Repository page: override the effort for acme/app.
 	m.SetActivePage(PageRepos)
 	view.Frame()
+	click("acme/app")
 	click(m.Text("effortHigh"))
 	if m.cfgForm.Repos[0].Effort != "high" {
 		t.Fatalf("repository edit was not staged: %+v", m.cfgForm.Repos)

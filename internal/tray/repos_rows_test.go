@@ -162,6 +162,10 @@ func TestReposPageShowsEffectiveDiscoveredStateAndMaterializesExclude(t *testing
 		default:
 		}
 	}
+	if err := tester.Click("klarkxy/ds-dot"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Frame()
 	if err := tester.Click(m.Text("repoWatchExclude")); err != nil {
 		t.Fatalf("click never review: %v", err)
 	}

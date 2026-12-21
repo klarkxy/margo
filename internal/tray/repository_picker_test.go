@@ -139,7 +139,7 @@ func TestPickerScanAndBlocker(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if m.manualRepoOpen || m.repoQuery != "klarkxy/restricted" || !m.IsExpanded("inventory:klarkxy/restricted") || !strings.Contains(strings.Join(v.Texts(), " "), m.Text("repoAccess_no_access")) {
+	if m.manualRepoOpen || m.repoQuery != "klarkxy/restricted" || !m.IsExpanded("inventory:klarkxy/restricted") || !strings.Contains(strings.Join(v.Texts(), " "), m.Text("overviewReadDenied")) {
 		t.Fatal("did not locate denied repository")
 	}
 }
@@ -323,6 +323,10 @@ func TestRepoWatchModeReopen(t *testing.T) {
 	} {
 		m, f := discoveryT10Fixture(t, cfg, nil)
 		v := ui.NewTester(m.View, 480, 750)
+		v.Frame()
+		if err := v.Click(name); err != nil {
+			t.Fatal(err)
+		}
 		v.Frame()
 		if err := v.Click(m.Text(tc.key)); err != nil {
 			t.Fatal(err)

@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -88,6 +89,9 @@ func (m *Model) previewRows(rows []repoRow) []repoRow {
 	if !m.cfgDirty {
 		return rows
 	}
+	rows = slices.DeleteFunc(rows, func(row repoRow) bool {
+		return !store.ValidRepoName(row.Name) && len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, row.Name)) == 0
+	})
 	seen := map[string]bool{}
 	for _, r := range rows {
 		seen[store.RepoKey(r.Name)] = true

@@ -3270,6 +3270,10 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 	if !tester.HasText(fmt.Sprintf(m.Text("repoStatusOwner"), "acme")) {
 		t.Fatalf("expected owner-discovery status on repos page")
 	}
+	if err := tester.Click("acme/inherited"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Frame()
 	if err := tester.Click(m.Text("repoWatchExclude")); err != nil {
 		t.Fatalf("click exclude: %v", err)
 	}

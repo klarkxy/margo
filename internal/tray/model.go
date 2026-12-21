@@ -285,6 +285,8 @@ type Model struct {
 	customAuthorSelection bool
 	repoTab               int
 	repoScroll            ui.ScrollState
+	repoDetailScroll      ui.ScrollState
+	repoSelection         string
 	repoReturn            *repoReturnState
 	repoResume            *repoReturnState
 	repoMissing           string
@@ -1109,6 +1111,14 @@ func (m *Model) IsExpanded(id string) bool {
 func (m *Model) SetExpanded(id string, open bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if key, ok := strings.CutPrefix(id, "inventory:"); ok {
+		if open {
+			m.selectRepoLocked(key)
+		} else if key == m.repoSelection {
+			m.selectRepoLocked("")
+		}
+		return
+	}
 	if m.expanded == nil {
 		m.expanded = make(map[string]bool)
 	}

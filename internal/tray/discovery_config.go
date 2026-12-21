@@ -505,6 +505,7 @@ func (m *Model) repoNameRepair(c *ui.Context, pal palette, idx int) func() {
 			if uiButtonSmall(c, m.Text("repoRename"), btnPrimary).Clicked() {
 				stage = func() {
 					f.Repos[idx].Name = name
+					m.SetExpanded("inventory:"+store.RepoKey(name), true)
 					delete(m.repoChoices, key)
 					delete(m.repoMoreOpen, key)
 					delete(f.RepoTokenInputs, key)
