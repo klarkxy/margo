@@ -1,0 +1,117 @@
+package ptcworker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestCancellationAtValidationReturn(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	host := Host{
+		Validate: func(context.Context, string, json.RawMessage) error { cancel(); return nil },
+		Call: func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+			t.Fatal("called host after canceled validation")
+			return nil, nil
+		},
+	}
+	if _, err := host.invoke(ctx, frame{}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+func TestBlockedHost(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"cancel-validation", "deadline-validation", "blocked-call", "completion-race"} {
+		t.Run(mode, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "cwd")
+			cmd := []string{exe, "-test.run=^TestProcessReexecPeer$", "--", "success", marker}
+			timeout := 5 * time.Second
+			want := context.Canceled
+			if mode == "deadline-validation" {
+				timeout = time.Second
+				want = context.DeadlineExceeded
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			finished := make(chan struct{})
+			var calls atomic.Int32
+			host := Host{
+				Validate: func(validationCtx context.Context, tool string, data json.RawMessage) error {
+					if mode == "blocked-call" || mode == "completion-race" {
+						return nil
+					}
+					close(entered)
+					defer close(finished)
+					if mode == "deadline-validation" {
+						<-validationCtx.Done()
+					} else {
+						<-release
+					}
+					return nil
+				},
+				Call: func(callCtx context.Context, tool string, data json.RawMessage) (json.RawMessage, error) {
+					calls.Add(1)
+					if mode == "blocked-call" || mode == "completion-race" {
+						close(entered)
+						defer close(finished)
+						<-release
+					}
+					return data, nil
+				},
+			}
+			result := make(chan error, 1)
+			go func() { _, err := run(ctx, cmd, json.RawMessage(`{}`), host); result <- err }()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				close(release)
+				t.Fatal("callback never started")
+			}
+			if mode == "completion-race" {
+				go cancel()
+				close(release)
+			} else if mode != "deadline-validation" {
+				cancel()
+			}
+			<-ctx.Done()
+			select {
+			case err := <-result:
+				if !errors.Is(err, want) && !(mode == "completion-race" && err == nil) {
+					t.Errorf("got %v, want %v", err, want)
+				}
+			case <-time.After(time.Second):
+				t.Error("worker still waiting for callback after cancellation")
+			}
+			dir, err := os.ReadFile(marker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(string(dir)); !os.IsNotExist(err) {
+				t.Error("worker directory still exists")
+			}
+			if mode != "completion-race" {
+				close(release)
+			}
+			select {
+			case <-finished:
+			case <-time.After(time.Second):
+				t.Fatal("callback still running")
+			}
+			if mode != "blocked-call" && mode != "completion-race" && calls.Load() != 0 {
+				t.Error("called host after canceled validation")
+			}
+		})
+	}
+}

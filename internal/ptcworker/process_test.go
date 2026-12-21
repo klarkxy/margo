@@ -45,6 +45,10 @@ func TestProcessReexecPeer(t *testing.T) {
 		time.Sleep(time.Minute)
 	case "hang":
 		time.Sleep(time.Minute)
+	case "hang-after-done":
+		send(frame{Version: 1, Request: start.Request, Kind: "done", Data: json.RawMessage(`{}`)})
+		os.Stdout.Close()
+		time.Sleep(time.Minute)
 	case "foreign":
 		call.Request = ^call.Request | 1
 	case "version":
@@ -91,7 +95,7 @@ func TestProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("MARGO_PROCESS_SENTINEL", "parent-only")
-	for _, mode := range []string{"crash", "duplicate", "stale", "foreign", "half", "oversized", "version", "invalid", "hang", "cancel", "crash-in-call", "success"} {
+	for _, mode := range []string{"crash", "duplicate", "stale", "foreign", "half", "oversized", "version", "invalid", "hang", "hang-after-done", "cancel", "crash-in-call", "success"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -99,7 +103,7 @@ func TestProcess(t *testing.T) {
 			var calls, validations atomic.Int32
 			stopped := make(chan struct{})
 			host := Host{
-				Validate: func(tool string, data json.RawMessage) error {
+				Validate: func(_ context.Context, tool string, data json.RawMessage) error {
 					validations.Add(1)
 					if mode == "invalid" || tool != "probe" || string(data) != "{}" {
 						return errors.New("invalid probe")
@@ -135,7 +139,7 @@ func TestProcess(t *testing.T) {
 			} else if err == nil {
 				t.Fatalf("unexpected success %s", out)
 			}
-			if (ctx.Err() == context.DeadlineExceeded) != (mode == "hang") {
+			if (ctx.Err() == context.DeadlineExceeded) != (mode == "hang" || mode == "hang-after-done") {
 				t.Errorf("unexpected context state %v, run error %v", ctx.Err(), err)
 			}
 			var want int32

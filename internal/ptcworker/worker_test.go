@@ -60,7 +60,7 @@ func TestStartFailure(t *testing.T) {
 }
 
 func probeHost() Host {
-	return Host{Validate: func(name string, data json.RawMessage) error {
+	return Host{Validate: func(_ context.Context, name string, data json.RawMessage) error {
 		if name != "probe" || string(data) != `{"input":1}` {
 			return errProtocol
 		}
