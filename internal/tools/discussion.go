@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,8 +26,8 @@ type Discussions struct {
 	pr          int
 	bodies      map[int]gh.DiscussionComment
 	mu          sync.RWMutex
-	pages       map[string][]gh.DiscussionComment
-	pending     map[string]*cacheFlight[[]gh.DiscussionComment]
+	pages       map[string]discussionPage
+	pending     map[string]*cacheFlight[discussionPage]
 	requests    atomic.Int32
 	failed      atomic.Bool
 }
@@ -34,8 +35,8 @@ type Discussions struct {
 func NewDiscussions(client *gh.Client, owner, repo string, pr int, bodies map[int]gh.DiscussionComment) *Discussions {
 	return &Discussions{
 		client: client, owner: owner, repo: repo, pr: pr, bodies: bodies,
-		pages:   make(map[string][]gh.DiscussionComment),
-		pending: make(map[string]*cacheFlight[[]gh.DiscussionComment]),
+		pages:   make(map[string]discussionPage),
+		pending: make(map[string]*cacheFlight[discussionPage]),
 	}
 }
 
@@ -43,17 +44,40 @@ func (d *Discussions) MarkIncomplete() { d.failed.Store(true) }
 
 func (d *Discussions) Incomplete() bool { return d != nil && d.failed.Load() }
 
-func (d *Discussions) comments(ctx context.Context, number, page int) ([]gh.DiscussionComment, error) {
+type discussionPage struct {
+	rows       []gh.DiscussionComment
+	contiguous bool
+}
+
+func (d *Discussions) fetchPage(ctx context.Context, number, page int) ([]gh.DiscussionComment, error) {
+	if d.requests.Add(1) > 20 {
+		return nil, fmt.Errorf("discussion request limit reached")
+	}
+	return d.client.DiscussionPage(ctx, d.owner, d.repo, number, page)
+}
+
+func (d *Discussions) comments(ctx context.Context, number, page int) (discussionPage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	key := fmt.Sprintf("%d/%d", number, page)
-	return loadFlight(ctx, &d.mu, d.pages, d.pending, key, func(ctx context.Context) ([]gh.DiscussionComment, error) {
-		if d.requests.Add(1) > 20 {
-			return nil, fmt.Errorf("discussion request limit reached")
-		}
+	return loadFlight(ctx, &d.mu, d.pages, d.pending, key, func(ctx context.Context) (discussionPage, error) {
 		ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
-		return d.client.DiscussionPage(ctx, d.owner, d.repo, number, page)
+		d.mu.RLock()
+		prev := d.pages[fmt.Sprintf("%d/%d", number, page-1)]
+		d.mu.RUnlock()
+		rows, err := d.fetchPage(ctx, number, page)
+		if err != nil {
+			return discussionPage{}, err
+		}
+		result := discussionPage{rows: rows, contiguous: page == 1}
+		// GitHub uses offsets. Recheck the preceding page after fetching this one
+		// so a deletion before the boundary cannot silently skip a comment.
+		if prev.contiguous && len(prev.rows) == 20 {
+			current, err := d.fetchPage(ctx, number, page-1)
+			result.contiguous = err == nil && slices.Equal(prev.rows, current)
+		}
+		return result, nil
 	})
 }
 
@@ -111,13 +135,17 @@ func (env Env) readDiscussion(ctx context.Context, raw json.RawMessage) (string,
 		rows = []gh.DiscussionComment{body}
 		out.Coverage = "Issue body only"
 	case "comments":
-		var err error
-		rows, err = d.comments(ctx, q.Number, q.Page)
+		page, err := d.comments(ctx, q.Number, q.Page)
 		if err != nil {
 			d.MarkIncomplete()
 			return fmt.Sprintf("%s comments page %d unavailable (%s); coverage unknown. Continue code review and note uncertainty.", out.Source, q.Page, gh.IssueReadError(err)), nil
 		}
 		out.Coverage = "Only this page of ordinary comments, up to 20; no other pages searched"
+		rows = page.rows
+		if !page.contiguous {
+			d.MarkIncomplete()
+			out.Coverage += ". Cross-page coverage incomplete: comments may have shifted. Start a fresh review and reread from page 1."
+		}
 		if len(rows) == 20 {
 			if q.Page < 20 {
 				out.NextPage = q.Page + 1

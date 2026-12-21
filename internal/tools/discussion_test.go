@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -122,5 +123,69 @@ func TestDiscussionWaitLimit(t *testing.T) {
 	elapsed := time.Since(start)
 	if elapsed < 7500*time.Millisecond || elapsed > 11*time.Second || !d.Incomplete() || err != nil || !strings.Contains(got, "unavailable") {
 		t.Fatalf("wait=%v incomplete=%v result=%s err=%v", elapsed, d.Incomplete(), got, err)
+	}
+}
+
+func TestDiscussionPageContinuity(t *testing.T) {
+	for _, mode := range []string{"stable", "deleted", "recheck failed"} {
+		t.Run(mode, func(t *testing.T) {
+			var shift, firstCalls, secondCalls atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				page := r.URL.Query().Get("page")
+				start := 1 + int(shift.Load())
+				if page == "2" {
+					secondCalls.Add(1)
+					start += 20
+				} else if firstCalls.Add(1) > 1 && mode == "recheck failed" {
+					http.Error(w, "unavailable", 403)
+					return
+				}
+				rows := []map[string]any{}
+				for id := start; id < start+20 && id <= 31; id++ {
+					rows = append(rows, map[string]any{"id": id, "body": fmt.Sprintf("decision %d", id)})
+				}
+				json.NewEncoder(w).Encode(rows)
+			}))
+			defer s.Close()
+			d := NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, nil)
+			read := func(page int) discussionResult {
+				text, err := (Env{Discussions: d}).readDiscussion(context.Background(), json.RawMessage(fmt.Sprintf(`{"number":7,"kind":"comments","page":%d}`, page)))
+				var result discussionResult
+				if err != nil || json.Unmarshal([]byte(text), &result) != nil {
+					t.Fatalf("page %d: %s %v", page, text, err)
+				}
+				return result
+			}
+			first := read(1)
+			if first.NextPage != 2 || len(first.Entries) != 20 {
+				t.Fatal("bad first page")
+			}
+			if mode == "deleted" {
+				shift.Store(1)
+			}
+			var wg sync.WaitGroup
+			for range 12 {
+				wg.Go(func() {
+					if _, err := d.comments(context.Background(), 7, first.NextPage); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			wg.Wait()
+			second := read(first.NextPage)
+			if firstCalls.Load() != 2 || secondCalls.Load() != 1 {
+				t.Fatalf("first page reads=%d second=%d", firstCalls.Load(), secondCalls.Load())
+			}
+			if len(second.Entries) == 0 {
+				t.Fatal("lost available comments")
+			}
+			if mode != "stable" {
+				if !d.Incomplete() || !strings.Contains(second.Coverage, "incomplete") || !strings.Contains(second.Coverage, "reread") {
+					t.Fatalf("first result=%q incomplete=%t coverage=%q", second.Entries[0].Text, d.Incomplete(), second.Coverage)
+				}
+			} else if d.Incomplete() || second.Entries[0].Text != "decision 21" {
+				t.Fatal("stable boundary lost")
+			}
+		})
 	}
 }
