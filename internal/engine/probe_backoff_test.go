@@ -297,3 +297,28 @@ func TestExplicitProbeDuringListFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestInvalidPullRowKeepsValidObservationsOnly(t *testing.T) {
+	for _, invalid := range []gh.Pull{{Number: 1, State: "open"}, {Number: 1, State: "open", HeadSHA: " "}, {Number: 0, State: "open", HeadSHA: "bad"}, {Number: 1, State: "closed", HeadSHA: "bad"}} {
+		h := newHarness(t)
+		h.cfg.Watch.Debounce = "24h"
+		key := state.NewPRKey("o", "r", 1)
+		pw := h.verifyClosed(key)
+		h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "trusted"), openPull(2, "me", "old"), openPull(3, "me", "absent")), pullResult("o/r", "o", "r", invalid, openPull(2, "me", "new"))}
+		h.start()
+		h.releasePoll()
+		h.advance(10 * time.Minute)
+		h.releasePoll()
+		snap := h.engine.Snapshot()
+		h.stop()
+		for n, head := range []string{"trusted", "new", "absent"} {
+			v, ok := findPRView(snap, state.NewPRKey("o", "r", n+1))
+			if !ok || v.Head != head || v.VerificationPending {
+				t.Fatalf("invalid=%+v view=%+v", invalid, v)
+			}
+		}
+		if h.watcher.savedCaches != 1 || len(pw.probeCalls) != 0 {
+			t.Fatalf("invalid=%+v writes=%d probes=%v", invalid, h.watcher.savedCaches, pw.probeCalls)
+		}
+	}
+}

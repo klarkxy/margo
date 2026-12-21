@@ -735,3 +735,57 @@ func TestServerRateLimitIsNotLocalReserve(t *testing.T) {
 		t.Fatalf("identity verification fell back on actual server failure: %v", err)
 	}
 }
+
+func TestInvalidPullRowPreservesCoverageAndCache(t *testing.T) {
+	now := time.Unix(1733000000, 0)
+	cache := NewMemoryPullsCache()
+	var invalid atomic.Bool
+	w := roundWatcher(t, Options{Pulls: cache, Now: func() time.Time { return now }}, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"o"}`)
+		case "/graphql":
+			w.WriteHeader(503)
+		case "/user/repository_invitations":
+			fmt.Fprint(w, "[]")
+		default:
+			if invalid.Load() && r.URL.Path == "/repos/o/r/pulls" {
+				fmt.Fprint(w, `[{"number":1,"state":"open"},{"number":2,"state":"open","head":{"sha":"new"}}]`)
+				return
+			}
+			fmt.Fprint(w, `[{"number":1,"state":"open","head":{"sha":"old"}}]`)
+		}
+	})
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/r", Watch: true}, {Name: "o/good", Watch: true}}}
+	poll := func() DiscoverySnapshot {
+		result := roundPoll(t, w, cfg)
+		for _, res := range result.Repos {
+			if err := w.SavePullsCache(res); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w.RecordPoll(t.Context(), *result.Outcome)
+		return w.DiscoverySnapshot()
+	}
+	first := poll()
+	before, _ := cache.GetPullsCache("o/r")
+	if before == "" || !first.LastFullCoverageAt.Equal(now) {
+		t.Fatal("missing trusted baseline")
+	}
+	invalid.Store(true)
+	now = now.Add(time.Minute)
+	second := poll()
+	after, _ := cache.GetPullsCache("o/r")
+	bad := second.Scans["o/r"]
+	if bad.State != "failed" || !bad.LastSuccessAt.Equal(first.LastFullCoverageAt) || bad.LastOpenCount != 1 || !second.LastFullCoverageAt.Equal(first.LastFullCoverageAt) || before != after || second.AutoHolds["o/r"] != "scan_unverified" || !second.Scans["o/good"].LastSuccessAt.Equal(now) {
+		t.Fatalf("scan=%+v coverage=%v cache changed=%v", bad, second.LastFullCoverageAt, before != after)
+	}
+	if summary := w.Health().PollSummary; summary == nil || summary.FailedRepos != 1 {
+		t.Fatalf("summary=%+v", summary)
+	}
+	invalid.Store(false)
+	now = now.Add(time.Minute)
+	if !poll().LastFullCoverageAt.Equal(now) {
+		t.Fatal("valid round did not restore coverage")
+	}
+}

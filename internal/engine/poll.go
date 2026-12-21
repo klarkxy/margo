@@ -163,6 +163,10 @@ func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey
 }
 
 func completeList(res watch.RepoPulls, login string) bool {
+	return matchingList(res, login) && res.ValidRows()
+}
+
+func matchingList(res watch.RepoPulls, login string) bool {
 	return !res.Skipped && res.Err == nil && strings.EqualFold(res.Repo, res.Owner+"/"+res.RepoName) &&
 		(res.Reviewer == "" || login == "" || strings.EqualFold(res.Reviewer, login))
 }
@@ -173,13 +177,12 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 	for _, res := range result.Repos {
 		repo := store.RepoKey(res.Repo)
 		listed[repo] = completeList(res, result.Me)
-		if !listed[repo] {
+		if !listed[repo] && !matchingList(res, result.Me) {
 			continue
 		}
 		for _, p := range res.Pulls {
-			if p.Number <= 0 || p.State != "open" || p.HeadSHA == "" {
-				listed[repo] = false
-				break
+			if !listed[repo] && !watch.ValidOpenPull(p) {
+				continue
 			}
 			seen[state.NewPRKey(res.Owner, res.RepoName, p.Number)] = true
 		}
@@ -266,7 +269,7 @@ func (e *Engine) hasListedCandidate(lists []watch.RepoPulls, versions map[state.
 			continue
 		}
 		for _, pull := range list.Pulls {
-			if pull.State != "open" || pull.HeadSHA == "" || pull.Number <= 0 {
+			if !watch.ValidOpenPull(pull) {
 				continue
 			}
 			key := state.NewPRKey(list.Owner, list.RepoName, pull.Number)
@@ -390,11 +393,14 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 			outcome.RepoFailure(res.Repo, res.Err, now)
 			continue
 		}
-		if !completeList(res, e.me) {
+		if !matchingList(res, e.me) {
+			continue
+		}
+		e.applyRepoPulls(res, now, versions)
+		if !res.ValidRows() {
 			continue
 		}
 		delete(e.loggedOnce, "pulls:"+res.Repo)
-		e.applyRepoPulls(res, now, versions)
 		if err := e.watcher.SavePullsCache(res); err != nil {
 			e.logf("save pulls cache %s: %v", res.Repo, err)
 		}
@@ -499,7 +505,7 @@ func openObservation(previous *policy.Observation, pull gh.Pull, now time.Time) 
 
 func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time, versions map[state.PRKey]pullVersion) {
 	for _, pull := range res.Pulls {
-		if pull.State != "open" || pull.HeadSHA == "" || pull.Number <= 0 {
+		if !watch.ValidOpenPull(pull) {
 			continue
 		}
 		key := state.NewPRKey(res.Owner, res.RepoName, pull.Number)
