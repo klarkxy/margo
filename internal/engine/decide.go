@@ -220,11 +220,6 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 			}
 		}
 	}
-	if d.Reason == policy.ReasonVerificationPending && !pr.lastProbe.IsZero() && pr.detail == nil && !e.probeActive(pr.key) && !e.paused && d.At.IsZero() {
-		if at := pr.lastProbe.Add(e.settings.Interval); at.After(now) {
-			d.At = at
-		}
-	}
 	if pr.decision != d {
 		pr.dirty = true
 	}

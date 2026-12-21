@@ -246,7 +246,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			return out, err
 		}
 	}
-	pr, err := client.GetPR(ctx, req.Owner, req.Repo, req.Number)
+	pr, err := preparePR(ctx, client, req, time.Now())
 	if err != nil {
 		// Access failures can conceal a PR. Transport errors and throttling
 		// (including secondary limits reported as 403) use normal retry policy.
