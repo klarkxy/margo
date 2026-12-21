@@ -158,7 +158,7 @@ func isOutlineLine(line string, allowMarkdownHeading bool) bool {
 	return false
 }
 
-func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extra []string, reserve int) string {
+func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extra []string, complete bool) string {
 	total := len(lines)
 	limited := hi < total && hi-lo+1 >= defaultReadLines
 	if total == 0 {
@@ -178,16 +178,18 @@ func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extr
 		extraBuf.WriteString(n + "\n")
 	}
 	extraStr := extraBuf.String()
-	headerReserve := len(notesStr) + len(fmt.Sprintf("%s [outline] (lines %d-%d of %d)\n", prefix, lo, hi, total)) + len(extraStr)
+	header := func(last int) string {
+		return fmt.Sprintf("%s [outline] (lines %d-%d of %d)\n", prefix, lo, last, total)
+	}
 
 	var body strings.Builder
-	used := headerReserve
+	used := len(notesStr) + len(extraStr)
 	matched := 0
 	truncated := false
 	lastShown := lo - 1
 	for no, line := range outlineLines(prefix, lines, lo, hi) {
 		entry := fmt.Sprintf("%5d  %s\n", no, line)
-		if matched > 0 && used+len(entry)+reserve > limit {
+		if !complete && matched > 0 && used+len(entry)+len(header(no))+len(outlineFooter(lo, hi, total, matched+1, no, limited, true)) > limit {
 			truncated = true
 			break
 		}
@@ -204,7 +206,7 @@ func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extr
 
 	var out strings.Builder
 	out.WriteString(notesStr)
-	out.WriteString(fmt.Sprintf("%s [outline] (lines %d-%d of %d)\n", prefix, lo, headerEnd, total))
+	out.WriteString(header(headerEnd))
 	out.WriteString(extraStr)
 	out.WriteString(body.String())
 

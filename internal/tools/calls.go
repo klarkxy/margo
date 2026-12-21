@@ -20,7 +20,6 @@ const (
 	hardMaxContext    = 10
 	defaultReadLines  = 2000
 	maxLineChars      = 2000
-	readFooterReserve = 128
 	binaryMatchPrefix = "Binary file "
 	binaryMatchSuffix = " matches"
 )
@@ -123,56 +122,46 @@ func (p preparedRead) renderBody(limit int) string {
 		out.WriteString("(End of file - total 0 lines)\n")
 		return out.String()
 	}
-	first := p.lo
-	last := p.hi
-	header := fmt.Sprintf("%s (lines %d-%d of %d)", p.prefix, first, last, total)
-	used := out.Len() + len(header) + 1
+	fixed := out.Len()
 	for _, n := range p.extra {
-		used += len(n) + 1
+		fixed += len(n) + 1
 	}
 	var body strings.Builder
-	if p.wide && p.hi >= p.lo {
-		body.Grow(min(limit, len(p.lines[p.lo-1])+8))
-	}
-	shown := 0
-	truncated := false
+	last := p.lo - 1
 	for no := p.lo; no <= p.hi; no++ {
-		if end, marker := p.foldAt(no); marker != "" {
-			if shown > 0 && used+len(marker)+p.reserve() > limit {
-				truncated = true
+		end, marker := p.foldAt(no)
+		text := marker
+		width := len(marker)
+		if marker == "" {
+			text = p.lines[no-1]
+			if !p.wide {
+				text = clipLine(text)
+			}
+			width = len(text) + max(5, len(strconv.Itoa(no))) + 3
+		}
+		if !p.complete {
+			candidate := p
+			candidate.limited = end < p.hi || p.limited
+			if fixed+body.Len()+width+len(p.header(end))+len(candidate.footer(end)) > limit {
+				if last < p.lo {
+					header := fmt.Sprintf("%s [line %d exceeds output limit; use start_line=%d to continue]\n", p.prefix, no, end+1)
+					return fitBudget(header+fmt.Sprintf("%5d  ", no)+text[:min(len(text), limit)]+"\n", limit)
+				}
+				p.limited = true
 				break
 			}
+		}
+		if marker != "" {
 			body.WriteString(marker)
-			used += len(marker)
-			shown += end - no + 1
-			no = end
-			continue
+		} else {
+			fmt.Fprintf(&body, "%5d  ", no)
+			body.WriteString(text)
+			body.WriteByte('\n')
 		}
-		text := p.lines[no-1]
-		if !p.wide {
-			text = clipLine(text)
-		} else if len(text) > limit-p.reserve()-used {
-			if shown > 0 {
-				truncated = true
-				break
-			}
-			header := fmt.Sprintf("%s [line %d exceeds output limit; use start_line=%d to continue]\n", p.prefix, no, no+1)
-			return fitBudget(header+fmt.Sprintf("%5d  ", no)+text[:min(len(text), limit)]+"\n", limit)
-		}
-		line := fmt.Sprintf("%5d  %s\n", no, text)
-		if shown > 0 && used+len(line)+p.reserve() > limit {
-			truncated = true
-			break
-		}
-		body.WriteString(line)
-		used += len(line)
-		shown++
+		last = end
+		no = end
 	}
-	if truncated {
-		p.limited = true
-		last = first + shown - 1
-	}
-	out.WriteString(fmt.Sprintf("%s (lines %d-%d of %d)\n", p.prefix, first, last, total))
+	out.WriteString(p.header(last))
 	for _, n := range p.extra {
 		out.WriteString(n + "\n")
 	}
@@ -196,11 +185,8 @@ func (p preparedRead) footer(last int) string {
 	return ""
 }
 
-func (p preparedRead) reserve() int {
-	if p.complete {
-		return 0
-	}
-	return readFooterReserve
+func (p preparedRead) header(last int) string {
+	return fmt.Sprintf("%s (lines %d-%d of %d)\n", p.prefix, p.lo, last, len(p.lines))
 }
 
 func notesText(notes []string) string {
@@ -233,7 +219,7 @@ func (p preparedRead) renderSingle(limit int) string {
 
 func (p preparedRead) render(limit int) string {
 	if p.outline {
-		return renderOutline(p.prefix, p.lines, p.lo, p.hi, limit, p.notes, p.extra, p.reserve())
+		return renderOutline(p.prefix, p.lines, p.lo, p.hi, limit, p.notes, p.extra, p.complete)
 	}
 	return p.renderBody(limit)
 }

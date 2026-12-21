@@ -209,3 +209,49 @@ func TestSingleReadExactBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestSingleReadPageBoundary(t *testing.T) {
+	dir := initRepo(t)
+	const limit = 8 << 20
+	const footer = "Output capped. Showing lines 1-1 of 2. Use start_line=2 to continue.\n"
+	tail := strings.Repeat("y", 4096)
+	for _, tool := range []string{"read_base_file", "read_file"} {
+		prefix := ""
+		if tool == "read_base_file" {
+			prefix = "base version of "
+		}
+		for _, room := range []int{100, len(footer), -10} {
+			name := fmt.Sprintf("page%d.txt", room)
+			header := prefix + name + " (lines 1-1 of 2)\n    1  "
+			line := strings.Repeat("x", limit-room-len(header)-1-len("界")) + "界"
+			writeFile(t, dir, name, line+"\n"+tail+"\n")
+			if tool == "read_base_file" {
+				gitRun(t, dir, "add", name)
+				gitRun(t, dir, "commit", "-m", "base page")
+			}
+			env := Env{RepoDir: dir, MainDir: dir, Base: "HEAD", Worktree: true, OutputCap: limit}.WithReadCache()
+			args := fmt.Sprintf(`{"path":%q}`, name)
+			got := callTool(t, env, tool, args)
+			if len(got) > limit || !utf8.ValidString(got) {
+				t.Fatalf("%s room %d: invalid page", tool, room)
+			}
+			if room >= len(footer) {
+				if got != header+line+"\n"+footer {
+					t.Errorf("%s room %d lost numbered first line (%d bytes)", tool, room, len(got))
+				}
+			} else if !strings.Contains(got, "exceeds output limit; use start_line=2") {
+				t.Errorf("%s missing oversized continuation", tool)
+			}
+			if tool == "read_file" {
+				path, lo, hi, ok := agent.HeadReadWindow(json.RawMessage(args), got)
+				if ok != (room >= len(footer)) || ok && (path != name || lo != 1 || hi != 1) {
+					t.Errorf("room %d: wrong evidence window", room)
+				}
+			}
+			next := callTool(t, env, tool, fmt.Sprintf(`{"path":%q,"start_line":2}`, name))
+			if next != prefix+name+" (lines 2-2 of 2)\n    2  "+tail+"\n(End of file - total 2 lines)\n" {
+				t.Errorf("%s room %d lost second page", tool, room)
+			}
+		}
+	}
+}
