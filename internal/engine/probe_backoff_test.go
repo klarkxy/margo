@@ -10,6 +10,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/watch"
 )
@@ -208,5 +209,91 @@ func TestProbeRejectsIncompleteOrForeignList(t *testing.T) {
 	defer pw.probeMu.Unlock()
 	if len(pw.probeCalls) != 0 {
 		t.Fatalf("unexpected detail requests: %v", pw.probeCalls)
+	}
+}
+
+func TestExplicitProbeDuringListFailure(t *testing.T) {
+	for _, source := range []string{"execution", "publication"} {
+		for _, final := range []string{"open", "closed", "cancel"} {
+			t.Run(source+"/"+final, func(t *testing.T) {
+				h := newHarness(t)
+				key := state.NewPRKey("o", "r", 1)
+				h.cfg.Watch.Debounce = "24h"
+				if source == "publication" {
+					h.cfg.Watch.AutoPost = true
+					h.cfg.Watch.Debounce = "1ms"
+					h.publisher.publication = state.Publication{Status: "failed", Error: "PR not found"}
+				}
+				sibling := openPull(2, "me", "other")
+				sibling.Draft = true
+				h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "abc123"), sibling)}
+				for range 3 {
+					failed := pullResult("o/r", "o", "r")
+					failed.Repos[0].Err = &gh.APIError{Status: 503}
+					h.watcher.results = append(h.watcher.results, failed)
+				}
+				pw := h.verifyClosed(key)
+				pw.probed[key] = watch.ProbedPR{State: watch.ProbeUnknown, Reason: "http_503"}
+				h.start()
+				defer h.stop()
+				h.releasePoll()
+				if source == "execution" {
+					if _, err := h.engine.Request(h.ctx, key, state.ReviewParams{}, "tray"); err != nil {
+						t.Fatal(err)
+					}
+					h.finishAndWait(h.awaitStarted().ID, ExecResult{Err: fmt.Errorf("%w: PR not found", runner.ErrRefused)})
+				} else {
+					h.advance(2 * time.Millisecond)
+					h.finishAndWait(h.awaitStarted().ID, ExecResult{Draft: draftFor("o", "r", 1, "abc123")})
+				}
+				for deadline := time.Now().Add(5 * time.Second); ; {
+					v, _ := findPRView(h.engine.Snapshot(), key)
+					if v.VerificationReason == source+"_unverified" {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("missing explicit verification: %+v", v)
+					}
+					time.Sleep(time.Millisecond)
+				}
+				check := func(n int) {
+					t.Helper()
+					h.releasePoll()
+					pw.probeMu.Lock()
+					defer pw.probeMu.Unlock()
+					if len(pw.probeCalls) != n {
+						t.Fatalf("want %d calls, got %v", n, pw.probeCalls)
+					}
+					for _, keys := range pw.probeCalls {
+						if len(keys) != 1 || keys[0] != key {
+							t.Fatalf("unexpected targets: %v", keys)
+						}
+					}
+				}
+				h.advance(10 * time.Minute)
+				check(1)
+				if _, err := h.engine.RefreshWatch(h.ctx); err != nil {
+					t.Fatal(err)
+				}
+				check(1)
+				if final == "cancel" {
+					if err := h.engine.Cancel(h.ctx, key); err != nil {
+						t.Fatal(err)
+					}
+					h.advance(10 * time.Minute)
+					check(1)
+					return
+				}
+				pw.probeMu.Lock()
+				pw.probed[key] = watch.ClassifyPR(key, gh.PR{Number: 1, BaseRepo: "o/r", State: final, HeadSHA: "abc123"}, nil)
+				pw.probeMu.Unlock()
+				h.advance(10 * time.Minute)
+				check(2)
+				v, _ := findPRView(h.engine.Snapshot(), key)
+				if v.State != final || v.VerificationPending {
+					t.Fatalf("unresolved: %+v", v)
+				}
+			})
+		}
 	}
 }

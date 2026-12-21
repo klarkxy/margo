@@ -54,6 +54,7 @@ func (e *Engine) pullVersion(key state.PRKey) pullVersion {
 // A list already in flight cannot resolve a newer execution refusal.
 func (pr *prState) requireVerification(reason string) {
 	pr.observationSeq++
+	pr.explicitProbeSeq = pr.observationSeq
 	pr.awaitVerification(reason)
 }
 
@@ -110,6 +111,7 @@ func (e *Engine) probeFailed(pr *prState, reason string, now time.Time) {
 type probeCandidate struct {
 	key       state.PRKey
 	localWork bool
+	explicit  bool
 }
 
 // Freeze work and versions on the actor. The background poll never reads e.prs.
@@ -141,7 +143,10 @@ func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey
 		}
 		local := pr.running != nil || e.hasOpenWork(key) || e.hasRecentFailure(pr, now)
 		if local || (scope.Watched && (pr.obs != nil || pr.verificationPending)) {
-			keys = append(keys, probeCandidate{key: key, localWork: local})
+			// Failure reasons change on retry. Cancellation and fresh observations
+			// advance the sequence and retire the original verification request.
+			explicit := pr.verificationPending && pr.explicitProbeSeq != 0 && pr.explicitProbeSeq == pr.observationSeq
+			keys = append(keys, probeCandidate{key: key, localWork: local, explicit: explicit})
 		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
@@ -190,7 +195,7 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 		// is not evidence that any individual PR went missing.
 		repo := key.FullName()
 		complete, attempted := listed[repo]
-		if complete || (!attempted && !result.Watched[repo] && candidate.localWork) {
+		if candidate.explicit || complete || (!attempted && !result.Watched[repo] && candidate.localWork) {
 			missing = append(missing, key)
 		}
 	}
