@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -131,6 +132,54 @@ func TestSourceOffset(t *testing.T) {
 					t.Fatal("clean rescan did not recover")
 				}
 			})
+		})
+	}
+}
+
+func TestPausedInitialOwnerPages(t *testing.T) {
+	for _, duplicate := range []bool{true, false} {
+		t.Run(fmt.Sprintf("duplicate=%t", duplicate), func(t *testing.T) {
+			var overlap atomic.Bool
+			overlap.Store(duplicate)
+			var pulls atomic.Int32
+			w := roundWatcher(t, Options{}, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/user":
+					fmt.Fprint(w, `{"login":"owner"}`)
+					return
+				case r.URL.Path == "/user/repos" && !r.URL.Query().Has("affiliation"):
+					name := "a"
+					if !r.URL.Query().Has("page") {
+						w.Header().Set("Link", `</user/repos?type=owner&page=2>; rel="next"`)
+					} else if overlap.Load() {
+						name = "A"
+					} else {
+						name = "b"
+					}
+					fmt.Fprintf(w, `[{"full_name":"owner/%s"}]`, name)
+					return
+				case r.URL.Path == "/graphql":
+					w.WriteHeader(404)
+					return
+				case strings.HasSuffix(r.URL.Path, "/pulls"):
+					pulls.Add(1)
+				}
+				fmt.Fprint(w, "[]")
+			})
+			cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"owner"}}}
+			w.PausedPoll(t.Context(), cfg)
+			s := w.DiscoverySnapshot()
+			row := s.Owners["owner"]
+			if (row.State == "complete") == duplicate || row.Primary.Complete == duplicate || !s.LastFullCoverageAt.IsZero() || pulls.Load() != 0 {
+				t.Fatalf("paused state=%s primary=%t pulls=%d", row.State, row.Primary.Complete, pulls.Load())
+			}
+			overlap.Store(false)
+			w.InvalidateDiscovery()
+			roundPoll(t, w, cfg)
+			s = w.DiscoverySnapshot()
+			if s.Owners["owner"].State != "complete" || s.LastFullCoverageAt.IsZero() || s.Scans["owner/b"].State != "success" || pulls.Load() != 2 {
+				t.Fatalf("resume: %+v", s)
+			}
 		})
 	}
 }
