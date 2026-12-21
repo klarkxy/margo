@@ -1055,6 +1055,10 @@ func testPostReplyFailure(t *testing.T, lf ledgerFactory, status int, loseRespon
 	if result, err := Reconcile(context.Background(), postDeps(db, ts), d.ID, loaded.PublishIntent.ID); err != nil || !result.Reconciled {
 		t.Fatalf("reply recovery: %#v, %v", result, err)
 	}
+	loaded, err = db.LoadDraft(d.ID)
+	if err != nil || loaded.PublishIntent != nil || loaded.Posted == nil || loaded.Posted.ReplyIDs[88] != 42 {
+		t.Fatalf("missing recovered reply: %#v, %v", loaded.Posted, err)
+	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	if ts.replyPosts != 1 || ts.posts != 1 {

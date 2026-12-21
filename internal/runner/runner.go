@@ -804,7 +804,7 @@ func PreviewDraft(ledger Ledger, d store.Draft, drop map[string]bool) (string, e
 }
 
 func publishMarker(id string) string {
-	return "<!-- margo-publish:" + id + " -->"
+	return sink.PublishMarker(id)
 }
 
 func reconciliationError(id string, err error) error {
@@ -1284,8 +1284,9 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			return nil
 		}
 	}
-	normalize := func(body string) string {
-		return strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
+	var publisher int64
+	if draft.Posted != nil {
+		publisher = draft.Posted.PublisherID
 	}
 	for _, recheck := range draft.Rechecks {
 		commentID := pending[recheck.ID]
@@ -1294,14 +1295,14 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 		}
 		body := sink.ResolvedReply(draft.Language, recheck.ID, draft.HeadSHA, recheck.Note)
 		marked := body + "\n\n" + publishMarker(publishID)
-		wantMarked, wantBody := normalize(marked), normalize(body)
-		found := slices.ContainsFunc(existing, func(comment gh.PullComment) bool {
-			if comment.InReplyToID != commentID {
-				return false
+		matched, found := sink.MatchResolution(existing, commentID, publisher, body, publishID)
+		if found {
+			if matched == 0 {
+				warn("cannot uniquely identify existing reply to finding %s", recheck.ID)
+				continue
 			}
-			existingBody := normalize(comment.Body)
-			return existingBody == wantMarked || existingBody == wantBody
-		})
+			replies[matched] = commentID
+		}
 		if !found && !resolvedThreads[commentID] {
 			id, err := client.ReplyToComment(ctx, draft.Owner, draft.Repo, draft.Number, commentID, marked)
 			if err == nil && id > 0 {

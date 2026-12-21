@@ -2,6 +2,7 @@
 package followup
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -35,12 +36,12 @@ type Thread struct {
 type Index struct {
 	roots    map[int64]Thread
 	receipts map[int64]int64
-	Skipped  map[string]string // finding ID to diagnostic
+	Skipped  map[string]string // finding ID or reply:<ID> to diagnostic
 }
 
 func (i Index) Lookup(reply gh.PullComment) (Thread, bool) {
 	t, ok := i.roots[reply.InReplyToID]
-	if !ok || reply.ID <= 0 || reply.ID == t.RootID || i.receipts[reply.ID] == t.RootID {
+	if !ok || reply.ID <= 0 || reply.ID == t.RootID || i.receipts[reply.ID] == t.RootID || sink.IsResolvedReply(reply.Body) {
 		return Thread{}, false
 	}
 	return t, true
@@ -62,9 +63,13 @@ func Build(doc state.PRDoc, s Snapshot) Index {
 		}
 		return idx
 	}
+	byRoot := map[int64][]gh.PullComment{}
 	roots := map[int64]gh.PullComment{}
 	candidates := map[origin]int64{}
 	for _, c := range s.Comments {
+		if c.InReplyToID > 0 && sink.IsResolvedReply(c.Body) {
+			byRoot[c.InReplyToID] = append(byRoot[c.InReplyToID], c)
+		}
 		if c.InReplyToID != 0 || c.ID <= 0 || c.ReviewID <= 0 {
 			continue
 		}
@@ -89,9 +94,28 @@ func Build(doc state.PRDoc, s Snapshot) Index {
 		for id, root := range p.ReplyIDs {
 			idx.receipts[id] = root
 		}
+		if len(p.ReplyIDs) == 0 && (p.PublisherID == 0 || p.PublisherID == s.ViewerID) {
+			for _, r := range p.Rechecks {
+				root := p.RecheckCommentIDs[r.ID]
+				if root <= 0 || r.Status != finding.RecheckResolved {
+					continue
+				}
+				body := sink.ResolvedReply(d.Language, r.ID, d.HeadSHA, r.Note)
+				if id, _ := sink.MatchResolution(byRoot[root], root, s.ViewerID, body, p.PublishID); id > 0 {
+					idx.receipts[id] = root
+				}
+			}
+		}
 		for _, f := range d.Findings {
 			if !slices.Contains(p.Dropped, f.ID) && sink.InlineFinding(d, f) {
 				originals[origin{p.ReviewID, f.ID}] = f
+			}
+		}
+	}
+	for root, comments := range byRoot {
+		for _, c := range comments {
+			if c.ID <= 0 || idx.receipts[c.ID] != root {
+				idx.Skipped[fmt.Sprintf("reply:%d", c.ID)] = "unverified or ambiguous resolution reply"
 			}
 		}
 	}

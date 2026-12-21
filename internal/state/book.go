@@ -902,7 +902,7 @@ func (b *Book) SavePublishEffects(id, token, publishID string, labelsSynced bool
 				work.PublishIntent = nil
 			} else {
 				work.PublishIntent.LabelsSynced = labelsSynced
-				work.PublishIntent.ResolutionCommentIDs = pendingReplies
+				work.PublishIntent.ResolutionCommentIDs = maps.Clone(pendingReplies)
 			}
 		}
 	}
