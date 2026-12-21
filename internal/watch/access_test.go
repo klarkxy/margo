@@ -1,11 +1,15 @@
 package watch
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -138,4 +142,42 @@ func TestEffectiveWatchReposExplicitEntryWins(t *testing.T) {
 	if repos[1].Name != "o/b" || !repos[1].Watch {
 		t.Fatalf("discovered entry %#v", repos[1])
 	}
+}
+
+type accessTransport func(*http.Request) (*http.Response, error)
+
+func (f accessTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestProbeAccessDelayedAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := gh.NewReadScheduler()
+		defer s.Close()
+		start := time.Now()
+		transport := accessTransport(func(r *http.Request) (*http.Response, error) {
+			body := `{"login":"me"}`
+			if r.URL.Path == "/graphql" {
+				body = `{"data":{"viewer":{"login":"me"},"repository":{"nameWithOwner":"o/r","isPrivate":false,"viewerPermission":"WRITE","pullRequests":{"totalCount":0}}}}`
+			}
+			if time.Since(start) > 0 {
+				deadline, ok := r.Context().Deadline()
+				if !ok || time.Until(deadline) != 100*time.Millisecond {
+					t.Errorf("HTTP budget %v", time.Until(deadline))
+				}
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		c := &gh.Client{BaseURL: "http://localhost", HTTP: &http.Client{Transport: transport}, Scheduler: s}
+		if _, err := c.CurrentUser(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		w := New(Options{GitHub: c, ReadTimeout: 100 * time.Millisecond})
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		w.ProbeRepoAccess(ctx, []store.RepoConfig{{Name: "o/r"}}, nil, nil)
+		got := w.RepoAccess()
+		if len(got) != 1 || got[0].WriteReview != gh.AccessAvailable || time.Since(start) != 2*time.Second {
+			t.Fatalf("after %v: %+v", time.Since(start), got)
+		}
+		t.Logf("identity and GraphQL admitted at +1s and +2s with 100ms each")
+	})
 }

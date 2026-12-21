@@ -26,11 +26,14 @@ import (
 )
 
 type Client struct {
-	BaseURL   string
-	Token     string
-	HTTP      *http.Client
-	TokenFunc func(ctx context.Context) (string, error)
-	User      string
+	Scheduler   *ReadScheduler
+	readLife    context.Context
+	cancelReads context.CancelFunc
+	BaseURL     string
+	Token       string
+	HTTP        *http.Client
+	TokenFunc   func(ctx context.Context) (string, error)
+	User        string
 
 	identityMu       sync.Mutex
 	verifiedLogin    string
@@ -56,6 +59,7 @@ type APIError struct {
 	Status       int
 	Message      string
 	RetryAfter   time.Duration
+	retryAt      time.Time
 	RateLimited  bool
 	localReserve bool
 	ResetAt      time.Time
@@ -63,6 +67,11 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("GitHub %s %s: HTTP %d: %s", e.Method, e.Path, e.Status, e.Message)
+}
+
+func isAPIError(err error) bool {
+	var api *APIError
+	return errors.As(err, &api)
 }
 
 func (e *APIError) Transient() bool {
@@ -266,12 +275,7 @@ func (c *Client) recordRateLimit(header http.Header) {
 	if err != nil {
 		return
 	}
-	var reset time.Time
-	if resetText := header.Get("X-RateLimit-Reset"); resetText != "" {
-		if unix, err := strconv.ParseInt(resetText, 10, 64); err == nil {
-			reset = time.Unix(unix, 0)
-		}
-	}
+	reset := quotaReset(header.Get("X-RateLimit-Reset"))
 	c.mu.Lock()
 	if c.rateOK && reset.Equal(c.rateReset) && !reset.IsZero() && remaining > c.rateRemaining {
 		c.mu.Unlock()
@@ -297,6 +301,10 @@ func (c *Client) setToken(token string) {
 	c.mu.Lock()
 	if c.Token != token {
 		c.rateOK = false
+		if c.cancelReads != nil && c.readLife.Err() == nil {
+			c.cancelReads()
+			c.readLife, c.cancelReads = context.WithCancel(context.Background())
+		}
 	}
 	c.Token = token
 	c.mu.Unlock()
@@ -419,6 +427,10 @@ func checkWriteGuard(method, path string, body []byte, host string) error {
 }
 
 func parseAPIError(method, path string, status int, header http.Header, data []byte, token string) *APIError {
+	return parseAPIErrorAt(method, path, status, header, data, token, time.Now())
+}
+
+func parseAPIErrorAt(method, path string, status int, header http.Header, data []byte, token string, now time.Time) *APIError {
 	var payload struct {
 		Message string          `json:"message"`
 		Errors  json.RawMessage `json:"errors"`
@@ -435,20 +447,26 @@ func parseAPIError(method, path string, status int, header http.Header, data []b
 	if message == "" {
 		message = http.StatusText(status)
 	}
+	if u, err := url.Parse(path); err == nil {
+		path = u.EscapedPath()
+	} else {
+		path = "[redacted]"
+	}
+	if strings.Contains(strings.ToLower(message), "authorization") {
+		message = http.StatusText(status)
+	}
 	if token != "" {
+		path = strings.ReplaceAll(path, token, "[redacted]")
 		message = strings.ReplaceAll(message, token, "[redacted]")
 	}
 	apiErr := &APIError{Method: method, Path: path, Status: status, Message: message}
-	if retryText := header.Get("Retry-After"); retryText != "" {
-		if seconds, err := strconv.Atoi(retryText); err == nil {
-			apiErr.RetryAfter = time.Duration(seconds) * time.Second
-		}
+	apiErr.RetryAfter = retryDelay(header.Get("Retry-After"), now)
+	if apiErr.RetryAfter > 0 {
+		apiErr.retryAt = now.Add(apiErr.RetryAfter)
 	}
 	quotaExhausted := strings.TrimSpace(header.Get("X-RateLimit-Remaining")) == "0"
 	if quotaExhausted {
-		if unix, err := strconv.ParseInt(header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
-			apiErr.ResetAt = time.Unix(unix, 0)
-		}
+		apiErr.ResetAt = quotaReset(header.Get("X-RateLimit-Reset"))
 	}
 	reason := strings.ToLower(payload.Message)
 	apiErr.RateLimited = status == http.StatusTooManyRequests || (status == http.StatusForbidden &&
@@ -459,34 +477,10 @@ func parseAPIError(method, path string, status int, header http.Header, data []b
 }
 
 func (c *Client) doRaw(ctx context.Context, method, path string, payload any, headers map[string]string) (int, http.Header, []byte, error) {
-	if limits, ok := ctx.Value(limitsKey{}).(readLimits); ok && (method == http.MethodGet || path == "/graphql") {
-		if method == http.MethodGet {
-			if err := c.reserveRead(limits.now()); err != nil {
-				return 0, nil, nil, err
-			}
-			defer c.finishRead()
-		}
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, limits.timeout)
-		defer cancel()
-	}
-	status, header, data, err := c.doRawTracked(ctx, method, path, payload, headers, nil)
-	if _, limited := ctx.Value(limitsKey{}).(readLimits); limited && method == http.MethodGet && (status == http.StatusTooManyRequests || status == http.StatusForbidden) {
-		if retry := parseAPIError(method, path, status, header, data, c.currentToken()).RetryAfter; retry > 0 {
-			reset := readTime(ctx).Add(retry)
-			c.mu.Lock()
-			if !c.rateOK || c.rateRemaining > 10 || reset.After(c.rateReset) {
-				c.rateRemaining = 0
-				c.rateOK = true
-				c.rateReset = reset
-			}
-			c.mu.Unlock()
-		}
-	}
-	return status, header, data, err
+	return c.doRawTracked(ctx, method, path, payload, headers, nil)
 }
 
-func (c *Client) doRawTracked(ctx context.Context, method, path string, payload any, headers map[string]string, attempted *bool) (int, http.Header, []byte, error) {
+func (c *Client) doRawTracked(ctx context.Context, method, path string, payload any, headers map[string]string, attempted *bool) (status int, header http.Header, data []byte, err error) {
 	fullURL, displayPath, err := c.requestURL(path)
 	if err != nil {
 		return 0, nil, nil, err
@@ -505,105 +499,170 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	if err := checkWriteGuard(method, displayPath, body, requestHost); err != nil {
 		return 0, nil, nil, err
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		if err := c.verifyWriteIdentity(ctx, method, displayPath, body); err != nil {
-			return 0, nil, nil, err
-		}
-		token := ""
-		if writeRequest(method, displayPath, body) && c.User != "" {
-			for verify := 0; verify < 3; verify++ {
-				token = c.currentToken()
-				c.identityMu.Lock()
-				bound := c.identityVerified && c.verifiedToken == token
-				c.identityMu.Unlock()
-				if bound {
-					break
-				}
-				c.identityMu.Lock()
-				c.identityVerified = false
-				c.identityMu.Unlock()
-				if _, err := c.VerifyIdentity(ctx); err != nil {
-					return 0, nil, nil, err
-				}
+	read := !writeRequest(method, displayPath, body)
+	limits, limited := ctx.Value(limitsKey{}).(readLimits)
+	if read {
+		parent := ctx
+		defer func() {
+			if err != nil {
+				err = classifyRead(parent, displayPath, err)
 			}
-			c.identityMu.Lock()
-			bound := c.identityVerified && c.verifiedToken == token
-			c.identityMu.Unlock()
-			if !bound {
-				return 0, nil, nil, fmt.Errorf("GitHub identity for the current token keeps changing; refusing to write")
-			}
-		} else {
-			token = c.currentToken()
-		}
-		var reader io.Reader
-		if payload != nil {
-			reader = bytes.NewReader(body)
-		}
-		req, err := http.NewRequestWithContext(ctx, method, fullURL, reader)
-		if err != nil {
-			return 0, nil, nil, err
-		}
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-		req.Header.Set("User-Agent", "margo")
-		for key, value := range headers {
-			req.Header.Set(key, value)
-		}
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
+		}()
 		if err := ctx.Err(); err != nil {
 			return 0, nil, nil, err
 		}
-		var gotConn atomic.Bool
-		if attempted != nil {
-			*attempted = true
-			req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
-				GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
-			}))
+		if limited && c.Scheduler == nil {
+			if method == http.MethodGet {
+				if err := c.reserveRead(limits.now()); err != nil {
+					return 0, nil, nil, err
+				}
+				defer c.finishRead()
+			}
 		}
-		resp, err := c.httpClient().Do(req)
+	}
+	if err := c.verifyWriteIdentity(ctx, method, displayPath, body); err != nil {
+		return 0, nil, nil, err
+	}
+	token := ""
+	if !read && c.User != "" {
+		for verify := 0; verify < 3; verify++ {
+			token = c.currentToken()
+			c.identityMu.Lock()
+			bound := c.identityVerified && c.verifiedToken == token
+			c.identityMu.Unlock()
+			if bound {
+				break
+			}
+			c.identityMu.Lock()
+			c.identityVerified = false
+			c.identityMu.Unlock()
+			if _, err := c.VerifyIdentity(ctx); err != nil {
+				return 0, nil, nil, err
+			}
+		}
+		c.identityMu.Lock()
+		bound := c.identityVerified && c.verifiedToken == token
+		c.identityMu.Unlock()
+		if !bound {
+			return 0, nil, nil, fmt.Errorf("GitHub identity for the current token keeps changing; refusing to write")
+		}
+	} else {
+		token = c.currentToken()
+	}
+	var reader io.Reader
+	if payload != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, reader)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "margo")
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, nil, err
+	}
+	var gotConn atomic.Bool
+	if attempted != nil {
+		*attempted = true
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
+		}))
+	}
+	var release func(int, http.Header, []byte) *APIError
+	resource := "core"
+	if method == http.MethodPost && strings.EqualFold(displayPath, "/graphql") {
+		resource = "graphql"
+	}
+	if read && c.Scheduler != nil {
+		release, err = c.Scheduler.acquire(ctx, c.readLifetime(token), req.URL.Host, c.Scheduler.identity(req.URL.Host, c.User, token), resource)
 		if err != nil {
-			var opErr *net.OpError
-			var dnsErr *net.DNSError
-			if attempted != nil && !gotConn.Load() && ((errors.As(err, &opErr) && opErr.Op == "dial") || errors.As(err, &dnsErr)) {
-				*attempted = false
+			var api *APIError
+			if errors.As(err, &api) {
+				api.Method, api.Path = method, readOperation(displayPath)
 			}
 			return 0, nil, nil, err
 		}
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
-		header := resp.Header.Clone()
-		status := resp.StatusCode
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return status, header, data, readErr
-		}
-		if len(data) > 4<<20 {
-			return status, header, nil, fmt.Errorf("GitHub %s %s: response larger than 4 MiB", method, path)
-		}
-		c.recordRateLimit(header)
-		if status == http.StatusUnauthorized && attempt == 0 && c.TokenFunc != nil {
-			newToken, tokenErr := c.TokenFunc(ctx)
-			if tokenErr == nil {
-				newToken = strings.TrimSpace(newToken)
-			}
-			if tokenErr == nil && newToken != "" && newToken != token {
-				c.setToken(newToken)
-				gitx.InvalidateCloneTokenCache()
-				c.identityMu.Lock()
-				c.identityVerified = false
-				c.verifiedLogin = ""
-				c.verifiedToken = ""
-				c.identityMu.Unlock()
-				if attempted != nil {
-					*attempted = false
-				}
-				continue
-			}
-		}
-		return status, header, data, nil
 	}
-	panic("unreachable")
+	if read && limited {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, limits.timeout)
+		defer cancel()
+		req = req.WithContext(ctx)
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		if release != nil {
+			release(0, nil, nil)
+		}
+		var opErr *net.OpError
+		var dnsErr *net.DNSError
+		if attempted != nil && !gotConn.Load() && ((errors.As(err, &opErr) && opErr.Op == "dial") || errors.As(err, &dnsErr)) {
+			*attempted = false
+		}
+		return 0, nil, nil, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	header = resp.Header.Clone()
+	status = resp.StatusCode
+	_ = resp.Body.Close()
+	if !read && c.Scheduler != nil {
+		c.Scheduler.observeWrite(req.URL.Host, c.Scheduler.identity(req.URL.Host, c.User, token), resource, status, header, data)
+	}
+	if release != nil {
+		if rate := release(status, header, data); rate != nil {
+			rate.Method, rate.Path = method, readOperation(displayPath)
+			return status, header, data, rate
+		}
+	}
+	if readErr != nil {
+		return status, header, data, readErr
+	}
+	if len(data) > 4<<20 {
+		return status, header, nil, fmt.Errorf("GitHub %s %s: response larger than 4 MiB", method, path)
+	}
+	if resource == "core" {
+		c.recordRateLimit(header)
+	}
+	if (read && status >= 300 && !(method == http.MethodGet && status == http.StatusNotModified)) || status == http.StatusUnauthorized {
+		now := readTime(ctx)
+		api := parseAPIErrorAt(method, path, status, header, data, token, now)
+		err = api
+		if c.Scheduler == nil && limited && method == http.MethodGet && api.RateLimited && api.RetryAfter > 0 {
+			reset := api.RetryNotBefore(now)
+			c.mu.Lock()
+			if !c.rateOK || c.rateRemaining > 10 || reset.After(c.rateReset) {
+				c.rateRemaining = 0
+				c.rateOK = true
+				c.rateReset = reset
+			}
+			c.mu.Unlock()
+		}
+	}
+	// Refresh for the next explicit call. Never replay the rejected request.
+	if status == http.StatusUnauthorized && c.TokenFunc != nil {
+		newToken, tokenErr := c.TokenFunc(ctx)
+		if tokenErr == nil {
+			newToken = strings.TrimSpace(newToken)
+		}
+		if tokenErr == nil && newToken != "" && newToken != token {
+			c.setToken(newToken)
+			gitx.InvalidateCloneTokenCache()
+			c.identityMu.Lock()
+			c.identityVerified = false
+			c.verifiedLogin = ""
+			c.verifiedToken = ""
+			c.identityMu.Unlock()
+		}
+	}
+	return status, header, data, err
 }
 
 func (c *Client) do(ctx context.Context, method, path string, payload any, out any) error {
@@ -692,7 +751,7 @@ func (c *Client) CreateReview(ctx context.Context, owner, repo string, number in
 	if err != nil {
 		if !attempted {
 			err = &ReviewNotSentError{Err: err}
-		} else if status >= 300 && status < 500 {
+		} else if status >= 300 && status < 500 && !isAPIError(err) {
 			err = fmt.Errorf("%w: reading response body: %w", parseAPIError(http.MethodPost, path, status, header, data, c.currentToken()), err)
 		}
 		return ReviewResult{}, err
@@ -1313,6 +1372,9 @@ func (c *Client) ThreadResolution(ctx context.Context, owner, repo string, numbe
 }
 
 func IsTransient(err error) bool {
+	if f, ok := ReadFailureOf(err); ok {
+		return f.Kind == ReadTimeout || f.Kind == ReadTransport || f.Kind == ReadServer || f.Kind == ReadRateLimit
+	}
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}

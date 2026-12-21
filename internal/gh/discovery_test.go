@@ -1,12 +1,16 @@
 package gh
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestEnumerationAndPulls101WithOverlappingPages(t *testing.T) {
@@ -82,5 +86,76 @@ func TestListOpenPulls304RecoversOnlyOnceAndKeepsCompleteCache(t *testing.T) {
 	pulls, after, err := c.ListOpenPulls(t.Context(), "o", "r", cache)
 	if err == nil || pulls != nil || hits.Load() != 4 || !reflect.DeepEqual(cache, after) {
 		t.Fatalf("invalid page reused: %+v %v", pulls, err)
+	}
+}
+
+func TestRoundReadWaiterRetriesAfterPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var read roundRead[string]
+		entered, release := make(chan struct{}), make(chan struct{})
+		recovered := make(chan any, 1)
+		go func() {
+			defer func() { recovered <- recover() }()
+			read.get(t.Context(), func() (string, bool) {
+				close(entered)
+				<-release
+				panic("load failed")
+			})
+		}()
+		<-entered
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		result := make(chan string, 1)
+		go func() { result <- read.get(ctx, func() (string, bool) { return "loaded", true }) }()
+		synctest.Wait()
+		select {
+		case <-result:
+			t.Fatal("waiter returned before first load finished")
+		default:
+		}
+		close(release)
+		if p := <-recovered; p != "load failed" {
+			t.Fatalf("recovered %v", p)
+		}
+		if got := <-result; got != "loaded" || ctx.Err() != nil {
+			t.Fatalf("waiter returned %q, context error %v", got, ctx.Err())
+		}
+	})
+}
+
+func TestAffiliatedRetriesCanceledReadInSameRound(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	first, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case r.URL.Path == "/user/repos" && !r.URL.Query().Has("affiliation"):
+			fmt.Fprint(w, "[]")
+		case r.URL.Path == "/user/repos":
+			if calls.Add(1) == 1 {
+				cancel()
+				<-r.Context().Done()
+				return
+			}
+			fmt.Fprint(w, `[{"full_name":"me/recovered"}]`)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := &Client{BaseURL: server.URL, HTTP: server.Client()}
+	round := client.NewAccessCheck(ctx)
+	failed := round.ListOwnerRepos(first, "me")
+	if !failed.Primary.Complete || failed.Affiliated.Complete || !errors.Is(failed.Affiliated.Err, context.Canceled) || calls.Load() != 1 {
+		t.Fatalf("first read: %+v, calls=%d", failed, calls.Load())
+	}
+	recovered := round.ListOwnerRepos(ctx, "me")
+	if !recovered.Complete() || recovered.Err() != nil || calls.Load() != 2 || len(recovered.Affiliated.Repos) != 1 || recovered.Affiliated.Repos[0].FullName != "me/recovered" {
+		t.Fatalf("second read: %+v, calls=%d", recovered, calls.Load())
 	}
 }

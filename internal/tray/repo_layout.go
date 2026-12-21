@@ -91,11 +91,13 @@ func (m *Model) selectedRepoRow(d discoveryRead, legacy []repoRow) (repoRow, *ap
 	return repoRow{}, nil
 }
 
-func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []repoRow, access []gh.RepoAccess, canSave bool, list func()) {
+func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []repoRow, access []gh.RepoAccess, canSave bool, list func(bool), showConfigState func()) {
 	row, live := m.selectedRepoRow(d, legacy)
 	key := m.repoSelection
-	if key != "" && row.Name == "" && (d.err != nil || d.inventory.State == "complete") {
-		m.SetExpanded("inventory:"+key, false)
+	if key != "" && row.Name == "" && (missingWatchRoute(d.err) || d.err == nil && !d.updating && d.inventory.State == "complete") {
+		if found, _ := m.repoTarget(key, d, legacy); !found {
+			m.SetExpanded("inventory:"+key, false)
+		}
 	}
 	width, _ := c.Size()
 	wide := width >= inventoryFullWidth
@@ -108,7 +110,7 @@ func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []
 			} else {
 				pane.Width(380).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(pal.Border)
 			}
-			pane.Children(list)
+			pane.Children(func() { list(row.Name != "") })
 		}
 		if row.Name == "" || key != m.repoSelection {
 			return
@@ -124,16 +126,29 @@ func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []
 			scroll := ui.Scroll(c).Key("repos:detail:" + key).Fill().Grow(1).MinHeight(0)
 			scroll.TrackScroll(&m.repoDetailScroll)
 			scroll.Children(func() {
+				if !wide {
+					showConfigState()
+					if d.err == nil && d.inventory.ConfigRevision != "" && d.inventory.ConfigRevision != m.cfgRevision {
+						ui.Text(c, m.Text("discoverySync")).FontSize(13).TextColor(pal.Accent)
+					}
+				}
 				ui.Column(c).FillWidth().Padding(14, 16, 24, 16).Gap(10).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
-					if d.err != nil {
+					if !wide && d.err != nil {
 						ui.Text(c, m.discoveryState(d)).FontSize(12).TextColor(pal.Warning)
 					}
+					i := slices.IndexFunc(access, func(a gh.RepoAccess) bool { return store.RepoKey(a.Repo) == key })
+					accessBlocked := i >= 0 && access[i].Blocked
 					if live == nil {
-						m.legacyOverview(c, pal, row)
+						fallback := fallbackOverviewRow(row, missingWatchRoute(d.err))
+						if i >= 0 {
+							fallback.ReadPulls = string(access[i].ReadPulls)
+							fallback.WriteReview = string(access[i].WriteReview)
+						}
+						m.repoOverview(c, pal, fallback, row, d.inventory, accessBlocked)
 					} else {
-						m.repoOverview(c, pal, *live, row, d.inventory)
+						m.repoOverview(c, pal, *live, row, d.inventory, accessBlocked)
 					}
-					if i := slices.IndexFunc(access, func(a gh.RepoAccess) bool { return store.RepoKey(a.Repo) == key && repoAccessActionable(a) }); i >= 0 {
+					if i >= 0 && repoAccessActionable(access[i]) {
 						m.repoAccessPanel(c, access[i:i+1])
 					}
 					if live != nil && len(row.ConfigIndices) < 2 {

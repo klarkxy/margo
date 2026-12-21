@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"errors"
 	"fmt"
 	"image/png"
 	"os"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -29,6 +31,12 @@ func overviewFixture(t *testing.T, lang, scenario string) (*Model, *fakeClient) 
 	}
 	r := &inv.Repos[1]
 	switch scenario {
+	case "invalid-roles":
+		cfg.Watch.Authors = []string{"FUTURE_ROLE", "CONTRIBUTOR"}
+		cfg.Watch.AutoPost = true
+	case "migrated":
+		cfg.Watch.Authors = []string{"MANNEQUIN"}
+		cfg.Repos[0].SetWatchMode(store.RepoWatchInherit)
 	case "zero":
 		*r.OpenCount = 0
 	case "old":
@@ -246,5 +254,217 @@ func TestRepoOverviewStates(t *testing.T) {
 				t.Fatal("overview saved configuration")
 			}
 		})
+	}
+}
+
+func TestRepoOverviewRecovery(t *testing.T) {
+	m, _ := discoveryT10Fixture(t, store.DefaultConfig(), discoveryF58(false))
+	m.SetExpanded("inventory:klarkxy/margo", true)
+	v := ui.NewTester(m.View, 1180, 760)
+	v.Frame()
+	saved := m.discoverySnapshot()
+	m.mu.Lock()
+	m.discovery = discoveryRead{err: errors.New("offline")}
+	m.mu.Unlock()
+	v.Frame()
+	if v.HasText(m.Text("pickerEditScope")) {
+		t.Fatal("stale editor")
+	}
+	m.mu.Lock()
+	m.discovery = saved
+	m.mu.Unlock()
+	v.Frame()
+	v.Frame()
+	if !v.HasText(m.Text("pickerEditScope")) {
+		t.Fatal("lost selection after refresh")
+	}
+}
+func TestRepoOverviewDraftScope(t *testing.T) {
+	for _, tc := range []struct {
+		mode, owners, after string
+		active, willWatch   bool
+	}{
+		{store.RepoWatchExclude, "atlas", store.RepoWatchInherit, false, false},
+		{store.RepoWatchInherit, "atlas", store.RepoWatchInherit, true, false},
+		{store.RepoWatchInherit, "atlas,orbit", store.RepoWatchInherit, false, true},
+	} {
+		m, _ := overviewFixture(t, "en", "current")
+		m.inventoryFilter = inventoryAll
+		m.cfgBase.Repos[0].SetWatchMode(tc.mode)
+		m.cfgBase.Watch.AutoPost = true
+		m.cfgForm.WatchAutoPost = true
+		if !tc.active {
+			m.cfgBase.Watch.Owners = []string{"atlas"}
+		}
+		m.cfgForm.WatchOwners = tc.owners
+		m.cfgForm.Repos[0].SetWatchMode(tc.after)
+		m.cfgDirty = true
+		m.mu.Lock()
+		r := &m.discovery.inventory.Repos[1]
+		r.WatchMode = tc.mode
+		r.InScope = tc.active
+		m.discovery.inventory.ConfigRevision = m.cfgRevision
+		m.mu.Unlock()
+		v := ui.NewTester(m.View, 480, 750)
+		v.Frame()
+		text := strings.Join(v.Texts(), " ")
+		want := m.Text("overviewGitHub")
+		if !tc.willWatch {
+			want = m.Text("overviewInactive") + " · " + want
+		}
+		if tc.active != tc.willWatch {
+			want = m.Text("discoveryAfter") + " · " + want
+		}
+		if !strings.Contains(text, want) {
+			t.Fatalf("%+v missing %q: %s", tc, want, text)
+		}
+	}
+}
+
+func TestRepoOverviewScopeReasons(t *testing.T) {
+	for _, lang := range []string{"zh", "en", "ja"} {
+		m, _ := overviewFixture(t, lang, "migrated")
+		m.inventoryFilter = inventoryAll
+
+		for _, reason := range []string{"pending_discovery", "config_conflict"} {
+			m.mu.Lock()
+			r := &m.discovery.inventory.Repos[1]
+			r.InScope = false
+			r.ScopeReason = reason
+			r.WatchMode = store.RepoWatchInherit
+			if reason == "config_conflict" {
+				r.WatchMode = ""
+			}
+			m.mu.Unlock()
+			v := ui.NewTester(m.View, 480, 750)
+			v.Frame()
+			text := strings.Join(v.Texts(), " ")
+			want := m.Text("overviewUnknown")
+			if reason == "config_conflict" {
+				want = m.Text("overviewMode") + "   " + m.Text("discovery_config_conflict")
+			}
+			if !strings.Contains(text, want) || !strings.Contains(text, m.Text("roleMannequin")) {
+				t.Fatalf("%s %s: %s", lang, reason, text)
+			}
+		}
+	}
+}
+
+func TestRepoOverviewActiveRevision(t *testing.T) {
+	m, _ := overviewFixture(t, "en", "current")
+	m.mu.Lock()
+	m.configSnap.ActiveRevision = "previous"
+	m.mu.Unlock()
+	for _, w := range []int{480, 1164} {
+		v := ui.NewTester(m.View, w, 750)
+		v.Frame()
+		label := fmt.Sprintf(m.Text("repoActiveRevision"), "previous")
+		visibleLabel(t, v, label, float32(w), 722)
+		if exactTextCount(v.Texts(), label) != 1 || !v.HasText(m.Text("pickerEditScope")) {
+			t.Fatalf("missing or repeated revision on %d: %q", w, v.Texts())
+		}
+	}
+}
+
+func TestRepoOverviewFilterRestoresSelection(t *testing.T) {
+	m, _ := overviewFixture(t, "en", "current")
+	v := ui.NewTester(m.View, 1164, 751)
+	v.Frame()
+	for _, filter := range []bool{true, false} {
+		if filter {
+			m.inventoryFilter = inventoryExcluded
+		} else {
+			m.repoQuery = "atlas"
+		}
+		v.Frame()
+		v.Frame()
+		if v.HasText(m.Text("pickerEditScope")) {
+			t.Fatal("hidden row still has an editor")
+		}
+		m.inventoryFilter, m.repoQuery = inventoryAll, ""
+		v.Frame()
+		v.Frame()
+		if _, ok := v.AccessByRole(ui.RoleTextField, "orbit/core · "+m.Text("quotaTokensDay")); !ok {
+			t.Fatal("lost selection when clearing filter")
+		}
+	}
+}
+func TestRepoOverviewWriteLimited(t *testing.T) {
+	for _, access := range []string{"no_access", "pending_invitation"} {
+		m, _ := overviewFixture(t, "en", "current")
+		m.mu.Lock()
+		m.discovery.inventory.Repos[1].WriteReview = access
+		m.mu.Unlock()
+		m.cfgForm.WatchAutoPost = true
+		m.stageConfigEdit()
+		v := ui.NewTester(m.View, 480, 750)
+		v.Frame()
+		text := strings.Join(v.Texts(), " ")
+		prefix := m.Text("overviewInactive") + " · "
+		if !strings.Contains(text, prefix+m.Text("overviewGitHub")) || strings.Contains(text, prefix+m.Text("overviewLocal")) {
+			t.Fatalf("%s: %s", access, text)
+		}
+	}
+}
+
+func TestRepoOverviewBlockers(t *testing.T) {
+	for _, scenario := range []string{"invalid-roles", "legacy", "paused", "outdated"} {
+		t.Run(scenario, func(t *testing.T) {
+			m, f := overviewFixture(t, "en", scenario)
+			expected := "overviewInvalidRole"
+			switch scenario {
+			case "legacy":
+				f.mu.Lock()
+				f.status.Paused = true
+				f.status.RepoAccess = []gh.RepoAccess{{Repo: "orbit/core", ReadPulls: gh.AccessNoAccess, Blocked: true}}
+				f.mu.Unlock()
+				if _, err := m.Refresh(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				expected = "overviewReadDenied"
+			case "paused":
+				m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{Name: "new/project", WatchMode: store.RepoWatchInclude})
+				m.openRepoList("new/project")
+				expected = "discoveryPaused"
+			case "outdated":
+				m.mu.Lock()
+				m.discovery.inventory.ConfigRevision = "previous"
+				m.mu.Unlock()
+				expected = "discoverySync"
+			}
+			if scenario != "invalid-roles" {
+				m.cfgForm.WatchAutoPost = true
+				m.stageConfigEdit()
+			}
+			v := ui.NewTester(m.View, 480, 750)
+			v.Frame()
+			text := strings.Join(v.Texts(), " ")
+			if !strings.Contains(text, m.Text(expected)) || !strings.Contains(text, m.Text("overviewInactive")+" · "+m.Text("overviewGitHub")) || scenario == "legacy" && !v.HasText(m.Text("discoveryPaused")) {
+				t.Fatal(text)
+			}
+			if scenario == "outdated" {
+				visibleLabel(t, v, m.Text(expected), 480, 722)
+			}
+		})
+	}
+}
+
+func TestRepoOverviewLegacyBlockedRecheck(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		m, f := overviewFixture(t, "en", "legacy")
+		f.mu.Lock()
+		f.status.RepoAccess = []gh.RepoAccess{{Repo: "orbit/core", ReadPulls: gh.AccessUndetermined, WriteReview: gh.AccessUndetermined, Blocked: blocked}}
+		f.mu.Unlock()
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.cfgForm.WatchAutoPost = true
+		m.stageConfigEdit()
+		v := ui.NewTester(m.View, 480, 750)
+		v.Frame()
+		text := strings.Join(v.Texts(), " ")
+		if !strings.Contains(text, m.Text("overviewGitHub")) || strings.Contains(text, m.Text("overviewInactive")+" · "+m.Text("overviewGitHub")) != blocked || v.HasText(m.Text("overviewReadDenied")) {
+			t.Fatalf("blocked=%t: %s", blocked, text)
+		}
 	}
 }

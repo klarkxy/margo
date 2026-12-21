@@ -667,6 +667,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		// reloads, saved responses or recovery replace the draft under them.
 		if pending.explicit || pending.recovered || !m.cfgFormInit {
 			m.modelEditorGen++
+			m.customAuthorSelection = false
 		}
 		m.cfgApplyErr = nil
 	}
@@ -828,6 +829,15 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	}
 	if write.guard != nil {
 		if err := write.guard(ctx, expected); err != nil {
+			return err
+		}
+		m.mu.Lock()
+		stale := draftRev != m.cfgDraftRev || formGen != m.cfgFormGen || seq != m.cfgSaveSeq
+		m.mu.Unlock()
+		if stale {
+			return errors.New(m.Text("discoveryChanged"))
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
@@ -1166,7 +1176,7 @@ func (m *Model) saveForm() {
 	if m.configSaveInFlight() {
 		return
 	}
-	if state := m.autoPostState(); state.enabling || state.enableDone && state.enableErr == nil && !state.applied {
+	if m.confirmAutoPost != nil {
 		return
 	}
 	m.cfgDirty = true

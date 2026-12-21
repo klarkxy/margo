@@ -29,7 +29,17 @@ import (
 var ErrAlreadyRunning = errors.New("margo serve is already running")
 
 func Run(ctx context.Context, logw io.Writer) error {
-	return run(ctx, logw, gh.NewClientFor, nil)
+	scheduler := gh.NewReadScheduler()
+	defer scheduler.Close()
+	stop := context.AfterFunc(ctx, scheduler.Close)
+	defer stop()
+	return run(ctx, logw, func(ctx context.Context, user string) (*gh.Client, error) {
+		client, err := gh.NewClientFor(ctx, user)
+		if client != nil {
+			client.Scheduler = scheduler
+		}
+		return client, err
+	}, nil)
 }
 
 func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, string) (*gh.Client, error), executor engine.Executor) error {
@@ -128,7 +138,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		return pool.InUse(), pool.Limit(), eng.Snapshot().Running
 	})
 	if executor == nil {
-		executor = &engine.RunnerExecutor{GitHub: github, GitHubFunc: getGitHub, Book: book, Pool: pool, Sampler: sampler, Logf: logf, CanWriteReview: w.CanWriteReview}
+		executor = &engine.RunnerExecutor{GitHub: github, GitHubFunc: getGitHub, NewGitHub: newGitHub, Book: book, Pool: pool, Sampler: sampler, Logf: logf, CanWriteReview: w.CanWriteReview}
 	}
 	lastPriority := ""
 	eng, err = engine.New(engine.Options{
@@ -137,7 +147,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		Watcher:  w,
 		Executor: executor,
 		Publisher: &engine.RunnerPublisher{
-			GitHub: github, GitHubFunc: getGitHub, Book: book, LoadForPost: loadForPost,
+			GitHub: github, GitHubFunc: getGitHub, NewGitHub: newGitHub, Book: book, LoadForPost: loadForPost,
 			CanWriteReview: w.CanWriteReview, WriteReviewAvailable: w.WriteReviewAvailable, Logf: logf,
 		},
 		LoadConfig: loadRuntimeConfig,
@@ -166,6 +176,9 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		Engine: eng, Watcher: w, GitHub: github, NewGitHub: newGitHub,
 		OnGitHubChanged: func(_ context.Context, client *gh.Client, ghCfg store.GitHubConfig) {
 			ghStateMu.Lock()
+			if currentGitHub != nil && currentGitHub != client {
+				currentGitHub.RetireReads()
+			}
 			currentGitHub = client
 			activeGitHubCfg = ghCfg
 			ghStateMu.Unlock()

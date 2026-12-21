@@ -9,6 +9,18 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+type ownerInputError struct {
+	index int
+	login string
+}
+
+func (e ownerInputError) Error() string {
+	if strings.HasPrefix(e.login, "@") {
+		return fmt.Sprintf("watch.owners[%d]: remove the @ prefix", e.index)
+	}
+	return fmt.Sprintf("watch.owners[%d]: expected one GitHub login", e.index)
+}
+
 // Owner separators belong to this editor only. Config files contain one
 // login per element; generic route and author CSV syntax is not changed.
 func parseWatchOwners(raw string) (owners, duplicates []string, err error) {
@@ -21,12 +33,9 @@ func parseWatchOwners(raw string) (owners, duplicates []string, err error) {
 		login := strings.TrimSpace(s)
 		if !store.ValidOwner(login) {
 			// Retain valid logins on either side of an incomplete token for
-			// the path hint only. watchInputs still rejects the entire write.
+			// display. watchInputs still rejects the entire write.
 			if err == nil {
-				err = fmt.Errorf("watch.owners[%d]: expected one GitHub login", i)
-				if strings.HasPrefix(login, "@") {
-					err = fmt.Errorf("watch.owners[%d]: remove the @ prefix", i)
-				}
+				err = ownerInputError{i, login}
 			}
 			continue
 		}
@@ -93,7 +102,8 @@ func parseAuthorRoles(raw string) ([]string, string) {
 
 func (m *Model) ownerField(c *ui.Context, pal palette) {
 	f := &m.cfgForm
-	ui.Text(c, m.Text("cfgOwners")).FontSize(12).Bold().TextColor(pal.TextMuted)
+	ui.Text(c, m.Text("cfgOwners")).FontSize(14).Bold().TextColor(pal.Text)
+	ui.Text(c, m.Text("cfgOwnersHint")).FontSize(12).TextColor(pal.TextMuted)
 	ownersInput := ui.TextAreaBase(c, &f.WatchOwners).FillWidth().Height(52).Padding(8).Background(pal.Surface).Border(1, pal.BorderStrong).Radius(6).Placeholder("org-or-user").FontSize(13).TextColor(pal.Text)
 	m.focusConfigEditor("watch.owners", ownersInput)
 	if ownersInput.Changed() {
@@ -101,8 +111,12 @@ func (m *Model) ownerField(c *ui.Context, pal palette) {
 		m.stageConfigEdit()
 	}
 	owners, duplicates, err := parseWatchOwners(f.WatchOwners)
-	if err != nil {
-		ui.Text(c, err.Error()).FontSize(12).TextColor(pal.Danger)
+	if invalid, ok := err.(ownerInputError); ok {
+		key := "sourceInvalid"
+		if strings.HasPrefix(invalid.login, "@") {
+			key = "sourcePrefix"
+		}
+		ui.Text(c, fmt.Sprintf(m.Text(key), invalid.index+1, invalid.login)).FontSize(12).TextColor(pal.Danger)
 		return
 	}
 	if len(duplicates) > 0 {
@@ -120,47 +134,56 @@ func (m *Model) ownerField(c *ui.Context, pal palette) {
 	}
 }
 
+func (f configForm) allAuthorsSelected() bool {
+	return normalizeCSVRoles(f.WatchAuthors) == normalizeCSVRoles(strings.Join(knownRoles, ", "))
+}
+
 func (m *Model) roleMode(c *ui.Context, pal palette) {
 	f := &m.cfgForm
 	roles, invalid := parseAuthorRoles(f.WatchAuthors)
 	isDefault := f.usesDefaultAuthors()
 	isNone := !isDefault && invalid == "" && len(roles) == 0
-	isCustom := !isDefault && !isNone
+	isAll := !m.customAuthorSelection && invalid == "" && len(roles) >= len(knownRoles)
+	for _, role := range knownRoles {
+		isAll = isAll && slices.Contains(roles, role)
+	}
+	isCustom := !isDefault && !isNone && !isAll
+	selectRoles := func(raw string, inherit bool) {
+		m.customAuthorSelection = false
+		f.ConfirmRoleRepair = false
+		f.UseDefaultAuthors = inherit
+		f.WatchAuthors = raw
+		m.stageConfigEdit()
+	}
 	ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
 		if uiButtonChoice(c, m.Text("repoRolesDefault"), isDefault).Clicked() && !isDefault {
-			f.ConfirmRoleRepair = false
-			m.advRepoRulesOpen = true // Keep any pending repair confirmation visible.
-			f.UseDefaultAuthors = true
-			f.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
-			m.stageConfigEdit()
+			selectRoles(strings.Join(store.DefaultWatchAuthors(), ", "), true)
 		}
-		if uiButtonChoice(c, m.Text("repoRolesNone"), isNone).Clicked() && !isNone {
-			f.ConfirmRoleRepair = false
-			m.advRepoRulesOpen = true
-			f.UseDefaultAuthors = false
-			f.WatchAuthors = ""
-			m.stageConfigEdit()
+		if uiButtonChoice(c, m.Text("repoRolesAll"), isAll).Clicked() && !isAll {
+			selected := slices.DeleteFunc(allDisplayRoles(f.WatchAuthors), func(role string) bool { return !store.IsGitHubAuthorRole(role) })
+			selectRoles(strings.Join(selected, ", "), false)
 		}
 		if uiButtonChoice(c, m.Text("repoRolesCustom"), isCustom).Clicked() && !isCustom {
-			f.ConfirmRoleRepair = false
-			m.advRepoRulesOpen = true
-			f.UseDefaultAuthors = false
-			if strings.TrimSpace(f.WatchAuthors) == "" {
-				f.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
+			if isAll {
+				m.customAuthorSelection = true
+			} else {
+				selectRoles(strings.Join(store.DefaultWatchAuthors(), ", "), false)
 			}
-			m.stageConfigEdit()
+		}
+		if uiButtonChoice(c, m.Text("repoRolesNone"), isNone).Clicked() && !isNone {
+			selectRoles("", false)
 		}
 	})
 	if invalid != "" {
-		ui.Text(c, fmt.Sprintf(m.Text("repoInvalidRole"), invalid)).FontSize(12).TextColor(pal.Danger)
+		ui.Text(c, fmt.Sprintf(m.Text("repoInvalidRole"), invalid)).FillWidth().FontSize(12).TextColor(pal.Danger)
 		return
 	}
 	if isNone {
-		ui.Text(c, m.Text("repoRolesEmpty")).FontSize(12).TextColor(pal.Danger)
+		ui.Text(c, m.Text("repoRolesEmpty")).FillWidth().FontSize(12).TextColor(pal.Danger)
 	}
 	for _, issue := range store.ConfigIssues(m.cfgBase) {
 		if issue.Code == "invalid_role" && !f.ConfirmRoleRepair {
-			ui.Text(c, fmt.Sprintf("%q → %q", m.cfgBase.Watch.Authors, roles)).FontSize(12).TextColor(pal.Text)
+			ui.Text(c, fmt.Sprintf("%q → %q", m.cfgBase.Watch.Authors, roles)).FillWidth().FontSize(12).TextColor(pal.Text)
 			if uiButtonSmall(c, m.Text("repoConfirmRoles"), btnSecondary).Clicked() {
 				f.ConfirmRoleRepair = true
 				m.stageConfigEdit()
@@ -181,14 +204,8 @@ func (m *Model) addRepoDraft() error {
 		m.repoQuery = name
 	} else {
 		r := store.RepoConfig{Name: name}
-		switch f.NewRepoMode {
-		case 1:
-			r.SetWatchMode(store.RepoWatchInclude)
-		case 2:
-			r.SetWatchMode(store.RepoWatchExclude)
-		}
 		f.Repos = append(f.Repos, r)
-		m.stageConfigEdit()
+		m.applyRepoWatchMode(&f.Repos[len(f.Repos)-1], f.NewRepoMode)
 	}
 	f.NewRepoName, f.NewRepoMode = "", 0
 	m.manualRepoOpen = false

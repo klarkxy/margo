@@ -1076,6 +1076,8 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 
 func (m *Model) roleLabel(role string) string {
 	switch role {
+	case "MANNEQUIN":
+		return m.Text("roleMannequin")
 	case "OWNER":
 		return m.Text("roleOwner")
 	case "MEMBER":

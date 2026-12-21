@@ -20,6 +20,7 @@ type watchConfirmation struct {
 	editRev        uint64
 	apply          bool
 	preview        api.WatchPreview
+	impact         repoImpact
 	current, after []string
 }
 
@@ -134,6 +135,9 @@ func (m *Model) watchPreview(ctx context.Context, scope watchConfirmation) (watc
 		return scope, errors.New(m.Text("discoveryChanged"))
 	}
 	scope.preview = p
+	if inv.Repos != nil {
+		scope.current = []string{}
+	}
 	added := map[string]string{}
 	for _, r := range inv.Repos {
 		if r.InScope {
@@ -141,6 +145,10 @@ func (m *Model) watchPreview(ctx context.Context, scope watchConfirmation) (watc
 			added[store.RepoKey(r.Name)] = r.Name
 		}
 	}
+	if inv.Repos == nil || p.Added == nil || p.Removed == nil {
+		return scope, nil
+	}
+	scope.after = []string{}
 	for _, name := range p.Removed {
 		delete(added, store.RepoKey(name))
 	}
@@ -159,6 +167,24 @@ func (m *Model) prepareWatchConfirmation(cfg store.Config, apply bool) func(cont
 		return nil
 	}
 	scope := watchConfirmation{cfg: cfg, revision: m.cfgRevision, editRev: m.cfgEditRev, apply: apply}
+	if apply {
+		scope.impact = m.changeImpact(m.pendingConfigFields())
+		scope.impact[impactOther] = nil
+		for _, rows := range scope.impact {
+			for i := range rows {
+				rows[i].undo = nil
+				if rows[i].field == "watch.owners" {
+					rows[i].note = ""
+				}
+			}
+		}
+	} else {
+		scope.impact[impactPublish] = []impactRow{{
+			field: "watch.auto_post",
+			draftChange: draftChange{object: m.Text("impactDefault"), title: m.Text("cfgAutoPost"),
+				from: m.Text("cfgOff"), to: m.Text("cfgOn")},
+		}}
+	}
 	confirmation := &autoPostConfirmation{scope: scope}
 	m.confirmAutoPost = confirmation
 	return func(ctx context.Context) error {
@@ -196,7 +222,7 @@ func (m *Model) enableAutoPost() {
 	m.mu.Lock()
 	confirmation.enableErr = err
 	confirmation.enabling = err == nil
-	confirmation.enableDone = false
+	confirmation.enableDone = err != nil
 	m.mu.Unlock()
 	if err != nil {
 		return
@@ -214,7 +240,7 @@ func (m *Model) enableAutoPost() {
 		if err != nil {
 			return err
 		}
-		if !reflect.DeepEqual(next.preview, scope.preview) || !slices.Equal(next.current, scope.current) || !slices.Equal(next.after, scope.after) {
+		if expected != scope.revision || !reflect.DeepEqual(next.preview, scope.preview) || !reflect.DeepEqual(next.current, scope.current) || !reflect.DeepEqual(next.after, scope.after) {
 			return errors.New(m.Text("discoveryChanged"))
 		}
 		return nil
@@ -238,8 +264,18 @@ func (m *Model) scopeDetails(c *ui.Context, scope watchConfirmation) {
 	cfg := scope.cfg
 	settings, _ := store.ResolveWatch(cfg)
 	who := map[string]string{"mine": "whoMine", "requested": "whoReq", "all": "discoveryAllAuthors"}
+	count := func(names []string) string {
+		if names == nil {
+			return m.Text("impactUnknown")
+		}
+		return fmt.Sprint(len(names))
+	}
 	list := func(key string, names []string) {
-		ui.Text(c, fmt.Sprintf("%s (%d): %s", m.Text(key), len(names), orDefault(strings.Join(names, ", "), m.Text("cfgScopeNone")))).FontSize(13).TextColor(colors.Text)
+		if names == nil && key != "cfgOwners" && key != "cfgAuthors" {
+			ui.Text(c, m.Text(key)+" · "+m.Text("impactUnknown")).FillWidth().FontSize(13).TextColor(colors.Warning)
+			return
+		}
+		ui.Text(c, fmt.Sprintf("%s (%d): %s", m.Text(key), len(names), orDefault(strings.Join(names, ", "), m.Text("cfgScopeNone")))).FillWidth().FontSize(13).TextColor(colors.Text)
 	}
 
 	var autoPostOn, autoPostOff []string
@@ -266,6 +302,16 @@ func (m *Model) scopeDetails(c *ui.Context, scope watchConfirmation) {
 	sortNames(autoPostOff)
 
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
+		p := scope.preview
+		ui.Text(c, fmt.Sprintf(m.Text("impactCounts"), count(p.Added), count(p.Removed))).FillWidth().Bold().TextColor(colors.Text)
+		if len(p.UnknownOwners) > 0 {
+			ui.Text(c, m.Text("discoveryUnknownOwners")+" · "+strings.Join(p.UnknownOwners, ", ")+" · "+m.Text("impactDiscover")).FillWidth().TextColor(colors.Warning)
+		} else if p.UnknownOwners == nil {
+			list("discoveryUnknownOwners", nil)
+		}
+		m.renderImpact(c, scope.impact, false)
+		ui.Text(c, m.Text("discoveryScopeImpact")).FillWidth().FontSize(12).TextColor(colors.TextMuted)
+		ui.Text(c, m.Text("cfgAutoPostWarning")).FillWidth().TextColor(colors.Text)
 		ui.Text(c, m.Text("cfgWho")+": "+m.Text(who[settings.Who])).TextColor(colors.Text)
 		list("cfgAuthors", settings.Authors)
 		list("cfgOwners", cfg.Watch.Owners)
@@ -278,7 +324,6 @@ func (m *Model) scopeDetails(c *ui.Context, scope watchConfirmation) {
 		if len(autoPostOff) > 0 {
 			list("repoAutoPostOffList", autoPostOff)
 		}
-		list("discoveryUnknownOwners", scope.preview.UnknownOwners)
 		list("discoveryAdded", scope.preview.Added)
 		list("discoveryRemoved", scope.preview.Removed)
 		list("discoveryCurrent", scope.current)

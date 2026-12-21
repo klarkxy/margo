@@ -3,7 +3,6 @@ package watch
 import (
 	"context"
 	"errors"
-	"net/http"
 	"strings"
 	"time"
 
@@ -70,17 +69,9 @@ func (o *PollOutcome) RateLimited(reset, now time.Time) {
 
 func (o *PollOutcome) RecordRateError(err error, now time.Time) {
 	var apiErr *gh.APIError
-	if !errors.As(err, &apiErr) {
-		return
+	if errors.As(err, &apiErr) && apiErr.RateLimited {
+		o.RateLimited(apiErr.RetryNotBefore(now), now)
 	}
-	if !apiErr.RateLimited && !(apiErr.Status == http.StatusForbidden && strings.Contains(strings.ToLower(apiErr.Message), "rate limit")) {
-		return
-	}
-	reset := apiErr.ResetAt
-	if apiErr.RetryAfter > 0 {
-		reset = now.Add(apiErr.RetryAfter)
-	}
-	o.RateLimited(reset, now)
 }
 
 func (o *PollOutcome) OwnerFailure(err error, now time.Time) {
