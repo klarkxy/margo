@@ -591,6 +591,16 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	if read && (c.Scheduler != nil || admit != nil) {
 		identity = c.Scheduler.identity(host, c.User, token)
 	}
+	metrics, pullPage := ctx.Value(pullPageKey{}).(*PullMetrics)
+	var queued time.Time
+	if metrics != nil && (c.Scheduler != nil || admit != nil) {
+		queued = time.Now()
+		defer func() {
+			if !queued.IsZero() {
+				metrics.Queue += time.Since(queued)
+			}
+		}()
+	}
 	if read && c.Scheduler != nil {
 		release, err = c.Scheduler.acquire(ctx, c.readLifetime(token), host, identity, resource)
 		if err != nil {
@@ -614,14 +624,35 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 		}
 		record = finish
 	}
-	if read && limited {
+	if !queued.IsZero() {
+		metrics.Queue += time.Since(queued)
+		queued = time.Time{}
+	}
+	if pullPage && (!limited || limits.timeout > 30*time.Second) {
+		limits.timeout = 30 * time.Second
+	}
+	if read && (limited || pullPage) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, limits.timeout)
 		defer cancel()
 		req = req.WithContext(ctx)
 	}
+	if pullPage && ctx.Err() != nil {
+		if release != nil {
+			release(0, nil, nil)
+		}
+		return 0, nil, nil, ctx.Err()
+	}
+	var sent time.Time
+	if metrics != nil {
+		sent = time.Now()
+		metrics.Requests++
+	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
+		if metrics != nil {
+			metrics.HTTP += time.Since(sent)
+		}
 		if release != nil {
 			release(0, nil, nil)
 		}
@@ -636,6 +667,9 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	header = resp.Header.Clone()
 	status = resp.StatusCode
 	_ = resp.Body.Close()
+	if metrics != nil {
+		metrics.HTTP += time.Since(sent)
+	}
 	if !read && c.Scheduler != nil {
 		c.Scheduler.observeWrite(req.URL.Host, c.Scheduler.identity(req.URL.Host, c.User, token), resource, status, header, data)
 	}
@@ -1064,90 +1098,6 @@ func linkNext(header http.Header) string {
 		}
 	}
 	return ""
-}
-
-func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache PullsCache) ([]Pull, PullsCache, error) {
-	inputCache := cache
-	if cache.Version != PullsCacheVersion {
-		cache = PullsCache{}
-	}
-	path := fmt.Sprintf("/repos/%s/%s/pulls?state=open&per_page=100", url.PathEscape(owner), url.PathEscape(repo))
-	var pulls []Pull
-	seen := map[int]bool{}
-	updated := PullsCache{Version: PullsCacheVersion}
-	for pageIndex := 0; path != ""; pageIndex++ {
-		headers := map[string]string{}
-		var cached PullsPage
-		hasCache := false
-		if pageIndex < len(cache.Pages) {
-			candidate := cache.Pages[pageIndex]
-			valid := candidate.ETag != "" && candidate.Path == path && nextPage(candidate.Next, pageIndex+2) && (candidate.Next == "") == (pageIndex+1 == len(cache.Pages))
-			for _, pull := range candidate.Pulls {
-				if pull.Number == 0 || pull.HeadSHA == "" || pull.ReviewersKnown != (pull.RequestedReviewers != nil) {
-					valid = false
-					break
-				}
-			}
-			if valid {
-				cached = candidate
-				hasCache = true
-				if cached.ETag != "" {
-					headers["If-None-Match"] = cached.ETag
-				}
-			}
-		}
-		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, headers)
-		if err != nil {
-			return nil, inputCache, err
-		}
-		if status == http.StatusNotModified && !hasCache {
-			status, header, data, err = c.doRaw(ctx, http.MethodGet, path, nil, nil)
-			if err != nil {
-				return nil, inputCache, err
-			}
-		}
-		page := PullsPage{Path: path}
-		next := linkNext(header)
-		switch {
-		case status == http.StatusNotModified && hasCache:
-			page.ETag = cached.ETag
-			if etag := header.Get("ETag"); etag != "" {
-				page.ETag = etag
-			}
-			page.Next = cached.Next
-			page.Pulls = append([]Pull(nil), cached.Pulls...)
-			next = cached.Next
-		case status >= 200 && status < 300:
-			var payload []pullPayload
-			if err := json.Unmarshal(data, &payload); err != nil {
-				return nil, inputCache, fmt.Errorf("decode GitHub response: %w", err)
-			}
-			if payload == nil {
-				return nil, inputCache, errors.New("invalid null pull page")
-			}
-			page.ETag = header.Get("ETag")
-			page.Next = next
-			for _, item := range payload {
-				page.Pulls = append(page.Pulls, pullFromPayload(item))
-			}
-		case status == http.StatusNotModified:
-			return nil, inputCache, fmt.Errorf("GitHub returned 304 for uncached pulls page %d", pageIndex+1)
-		default:
-			return nil, inputCache, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
-		}
-		if !nextPage(next, pageIndex+2) {
-			return nil, inputCache, fmt.Errorf("invalid next pull page after %d", pageIndex+1)
-		}
-		for _, pull := range page.Pulls {
-			if !seen[pull.Number] {
-				pulls = append(pulls, pull)
-				seen[pull.Number] = true
-			}
-		}
-		updated.Pages = append(updated.Pages, page)
-		path = next
-	}
-	return pulls, updated, nil
 }
 
 type labelPayload struct {

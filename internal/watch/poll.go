@@ -10,7 +10,9 @@ import (
 )
 
 func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[string]bool) (Result, error) {
-	outcome := &PollOutcome{}
+	started := w.now()
+	outcome := &PollOutcome{RoundBudget: w.roundBudget}
+	defer func() { outcome.Elapsed = w.now().Sub(started) }()
 	byOwner := func() (map[string][]string, error) {
 		grouped := map[string][]string{}
 		for name := range openRepos {
@@ -32,7 +34,11 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	// Bound preparatory work as well, so repeatedly slow enumeration or
 	// permission checks cannot consume every chance to read known PR lists.
 	prepare, done := context.WithTimeout(ctx, (w.roundBudget-w.probeReserve)/2)
-	w.refreshDiscoveredRepos(prepare, cfg, outcome, byOwner)
+	// Keep time for permission checks even when a listing stalls.
+	sources, finishSources := context.WithTimeout(prepare, (w.roundBudget-w.probeReserve)/4)
+	w.refreshDiscoveredRepos(sources, cfg, outcome, byOwner)
+	outcome.recordDeadline(sources)
+	finishSources()
 	if w.ProbeAccess(prepare, cfg) {
 		w.refreshDiscoveredRepos(prepare, cfg, outcome, byOwner)
 	}

@@ -37,15 +37,15 @@ type Options struct {
 }
 
 type Watcher struct {
-	discovery                              discoveryState
-	readTimeout, roundBudget, probeReserve time.Duration
-	github                                 *gh.Client
-	owners                                 OwnerSnapshots
-	pulls                                  PullsCache
-	now                                    func() time.Time
-	logf                                   func(format string, args ...any)
-	wake                                   func()
-	openRepos                              func() (map[string][]string, error)
+	discovery                                           discoveryState
+	readTimeout, pullTimeout, roundBudget, probeReserve time.Duration
+	github                                              *gh.Client
+	owners                                              OwnerSnapshots
+	pulls                                               PullsCache
+	now                                                 func() time.Time
+	logf                                                func(format string, args ...any)
+	wake                                                func()
+	openRepos                                           func() (map[string][]string, error)
 
 	mu                     sync.Mutex
 	ownersMu               sync.Mutex
@@ -73,7 +73,9 @@ func New(opts Options) *Watcher {
 	if opts.Wake == nil {
 		opts.Wake = func() {}
 	}
+	pullTimeout := opts.ReadTimeout
 	if opts.ReadTimeout <= 0 {
+		pullTimeout = 30 * time.Second
 		opts.ReadTimeout = 15 * time.Second
 	}
 	if opts.RoundBudget <= 0 {
@@ -83,7 +85,7 @@ func New(opts Options) *Watcher {
 		opts.ProbeReserve = opts.RoundBudget / 6
 	}
 	return &Watcher{
-		discovery: newDiscoveryState(), readTimeout: opts.ReadTimeout, roundBudget: opts.RoundBudget, probeReserve: opts.ProbeReserve,
+		discovery: newDiscoveryState(), readTimeout: opts.ReadTimeout, pullTimeout: pullTimeout, roundBudget: opts.RoundBudget, probeReserve: opts.ProbeReserve,
 		github: opts.GitHub, owners: opts.Owners, pulls: opts.Pulls,
 		now: opts.Now, logf: opts.Logf, wake: opts.Wake, openRepos: opts.OpenRepos,
 		discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{},

@@ -196,6 +196,7 @@ func TestPartialOwnerScanNeverAuthorizesNewAutomation(t *testing.T) {
 				t.Fatalf("stale %+v", snap)
 			}
 			phase.Store(3)
+			now = now.Add(time.Minute)
 			res := roundPoll(t, w, cfg)
 			if snap := w.DiscoverySnapshot(); snap.Owners["o"].State != "partial" || snap.AutoHolds["o/other"] != "partial_discovery" || snap.AutoHolds["o/old"] != "" || !res.Watched["o/old"] || res.Watched["o/retired"] || res.Watched["o/new"] {
 				t.Fatalf("second page %+v, watched=%v", snap, res.Watched)
@@ -547,7 +548,8 @@ func TestBudgetLeavesUnstartedReposForNextRound(t *testing.T) {
 
 func TestFailedAffiliationSharedPerRoundAndScopedByOwner(t *testing.T) {
 	var shared, primary atomic.Int32
-	w := roundWatcher(t, Options{}, func(w http.ResponseWriter, r *http.Request) {
+	now := time.Unix(1733000000, 0)
+	w := roundWatcher(t, Options{Now: func() time.Time { return now }}, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/user":
 			fmt.Fprint(w, `{"login":"viewer"}`)
@@ -574,6 +576,7 @@ func TestFailedAffiliationSharedPerRoundAndScopedByOwner(t *testing.T) {
 	for range 2 {
 		roundPoll(t, w, cfg)
 		s := w.DiscoverySnapshot()
+		now = now.Add(time.Minute)
 		if len(s.Repositories) != 2 || s.Owners["a"].Affiliated.Pages != 1 || s.Owners["b"].State != "partial" || len(s.AutoHolds) != 2 {
 			t.Fatalf("partial affiliation: %+v", s)
 		}
@@ -593,7 +596,7 @@ func TestPrepareTimeoutKeepsKnownPullsWithoutReportingSuccess(t *testing.T) {
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
 		case "/repos/o/app/pulls":
-			fmt.Fprint(w, `[{"number":1,"state":"open"}]`)
+			fmt.Fprint(w, `[{"number":1,"state":"open","head":{"sha":"abc"}}]`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}

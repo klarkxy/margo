@@ -1,0 +1,126 @@
+package watch
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestSourceTimeoutRetriesOnlyDueOwner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var slow, healthy, invites, probes, pulls atomic.Int32
+		transport := accessTransport(func(r *http.Request) (*http.Response, error) {
+			body := "[]"
+			switch r.URL.Path {
+			case "/user":
+				body = `{"login":"viewer"}`
+			case "/users/a", "/users/b":
+				body = `{"type":"User"}`
+			case "/users/a/repos":
+				if slow.Add(1) == 2 {
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				}
+				body = `[{"full_name":"a/app"}]`
+			case "/users/b/repos":
+				healthy.Add(1)
+			case "/user/repos":
+			case "/user/repository_invitations":
+				invites.Add(1)
+			case "/graphql":
+				probes.Add(1)
+				body = `{"data":{"viewer":{"login":"viewer"},"repository":{"nameWithOwner":"a/app","isPrivate":false,"viewerPermission":"WRITE","pullRequests":{"totalCount":1}}}}`
+			case "/repos/a/app/pulls":
+				pulls.Add(1)
+				body = `[{"number":1,"state":"open","head":{"sha":"abc"},"requested_reviewers":[]}]`
+			default:
+				t.Errorf("unexpected request %s", r.URL)
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		client := &gh.Client{BaseURL: "http://localhost", HTTP: &http.Client{Transport: transport}}
+		w := New(Options{GitHub: client, RoundBudget: 12 * time.Second, ProbeReserve: 2 * time.Second})
+		cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"a", "b"}}}
+		roundPoll(t, w, cfg)
+		covered := w.DiscoverySnapshot().LastFullCoverageAt
+		time.Sleep(time.Hour)
+		res := roundPoll(t, w, cfg)
+		s := w.DiscoverySnapshot()
+		row := s.Owners["a"]
+		if row.Primary.ErrorCode != "timeout" || !row.NextDiscoveryAt.After(time.Now()) || res.Outcome.Summary.FailureKind != "timeout" {
+			t.Fatalf("timeout: %+v %+v", row, res.Outcome)
+		}
+		if res.Outcome.RoundBudget != 12*time.Second || res.Outcome.Elapsed <= 0 || res.Outcome.Elapsed >= res.Outcome.RoundBudget {
+			t.Fatalf("poll timing: %+v", res.Outcome)
+		}
+		if probes.Load() != 2 || pulls.Load() != 2 || s.Scans["a/app"].LastOpenCount != 1 || !s.LastFullCoverageAt.Equal(covered) {
+			t.Fatalf("lost access or scan after timeout: %+v", s)
+		}
+		time.Sleep(time.Until(row.NextDiscoveryAt) - time.Second)
+		res = roundPoll(t, w, cfg)
+		if slow.Load() != 2 || healthy.Load() != 2 || pulls.Load() != 3 || res.Outcome.Summary.FailedOwners != 1 || !w.DiscoverySnapshot().LastFullCoverageAt.Equal(covered) {
+			t.Fatalf("before retry: %+v %+v", w.DiscoverySnapshot(), res.Outcome)
+		}
+		time.Sleep(time.Second)
+		roundPoll(t, w, cfg)
+		s = w.DiscoverySnapshot()
+		if slow.Load() != 3 || healthy.Load() != 2 || invites.Load() != 2 || pulls.Load() != 4 || s.Owners["a"].State != "complete" || !s.LastFullCoverageAt.Equal(time.Now()) {
+			t.Fatalf("recovery: %+v", s)
+		}
+	})
+}
+
+func TestSourceUnavailableRetriesAfterCooldown(t *testing.T) {
+	for _, hint := range []string{"", "120"} {
+		t.Run("Retry-After="+hint, func(t *testing.T) {
+			now := time.Unix(1733000000, 0)
+			var primary, affiliated, invites atomic.Int32
+			w := roundWatcher(t, Options{Now: func() time.Time { return now }}, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/user":
+					fmt.Fprint(w, `{"login":"o"}`)
+					return
+				case "/user/repos":
+					if r.URL.Query().Has("affiliation") {
+						affiliated.Add(1)
+					} else if primary.Add(1) == 1 {
+						if hint != "" {
+							w.Header().Set("Retry-After", hint)
+						}
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+				case "/user/repository_invitations":
+					invites.Add(1)
+				default:
+					t.Errorf("unexpected request %s", r.URL)
+				}
+				fmt.Fprint(w, "[]")
+			})
+			cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}
+			roundPoll(t, w, cfg)
+			due := w.DiscoverySnapshot().Owners["o"].NextDiscoveryAt
+			if !due.After(now) || hint != "" && !due.Equal(now.Add(2*time.Minute)) {
+				t.Fatalf("retry at %v, now %v", due, now)
+			}
+			now = due.Add(-time.Second)
+			roundPoll(t, w, cfg)
+			if primary.Load() != 1 {
+				t.Fatal("retried before cooldown expired")
+			}
+			now = due
+			roundPoll(t, w, cfg)
+			if primary.Load() != 2 || affiliated.Load() != 1 || invites.Load() != 1 || w.DiscoverySnapshot().Owners["o"].State != "complete" {
+				t.Fatalf("recovery: %+v", w.DiscoverySnapshot())
+			}
+		})
+	}
+}

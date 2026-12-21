@@ -11,6 +11,8 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+const sourceRetryInterval = time.Minute
+
 func (w *Watcher) RefreshDiscoveredRepos(ctx context.Context, cfg store.Config, outcome *PollOutcome) {
 	if len(WatchedOwners(cfg)) != 0 || len(cfg.Repos) != 0 {
 		var err error
@@ -98,9 +100,15 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 		row := w.discovery.owners[key]
 		old := w.discovered[key]
 		wasAuthoritative := w.discoveryAuthoritative[key]
-		at := w.discoveryAt[key]
-		due := at.IsZero() || now.Sub(at) >= time.Hour || row.State != "complete"
+		invalidated := w.discoveryAt[key].IsZero() && (row.State == "complete" || w.discovery.force)
+		due := invalidated || !now.Before(row.NextDiscoveryAt)
 		w.mu.Unlock()
+		if !due && row.State != "complete" {
+			if outcome != nil {
+				outcome.Summary.FailedOwners++
+			}
+			continue
+		}
 		if !due && row.Persistence != "failed" {
 			continue
 		}
@@ -112,7 +120,6 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 				}
 				break
 			}
-			refreshInvites = true
 			row.Name = owner
 			row.LastAttemptAt = now
 			result := check.ListOwnerRepos(ctx, owner)
@@ -142,8 +149,14 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 					}
 				}
 				repos, _ = gh.MergeRepos(old, repos)
-				row.NextDiscoveryAt = w.now()
-				if remaining, reset, ok := w.GitHub().RateLimit(); ok && remaining <= 10 && reset.After(w.now()) {
+				failedAt := w.now()
+				row.NextDiscoveryAt = failedAt.Add(sourceRetryInterval)
+				for _, source := range []gh.RepoSource{result.Primary, result.Affiliated} {
+					if failure, ok := gh.ReadFailureOf(source.Err); ok && failure.RetryAt.After(row.NextDiscoveryAt) {
+						row.NextDiscoveryAt = failure.RetryAt
+					}
+				}
+				if remaining, reset, ok := w.GitHub().RateLimit(); ok && remaining <= 10 && reset.After(row.NextDiscoveryAt) {
 					row.NextDiscoveryAt = reset
 				}
 				if outcome != nil {

@@ -63,7 +63,7 @@ func (w *Watcher) StageDiscovery() (*Watcher, func(*PollOutcome) bool) {
 	defer w.mu.Unlock()
 	copy := &Watcher{
 		github: w.github, now: w.now, logf: w.logf, wake: func() {}, openRepos: w.openRepos,
-		readTimeout: w.readTimeout, roundBudget: w.roundBudget, probeReserve: w.probeReserve,
+		readTimeout: w.readTimeout, pullTimeout: w.pullTimeout, roundBudget: w.roundBudget, probeReserve: w.probeReserve,
 		discovery: w.copyDiscoveryLocked(), user: w.user, initialAccessProbed: w.initialAccessProbed,
 		repoAccess: maps.Clone(w.repoAccess), discovered: maps.Clone(w.discovered),
 		discoveryAt: maps.Clone(w.discoveryAt), discoveryAuthoritative: maps.Clone(w.discoveryAuthoritative),
