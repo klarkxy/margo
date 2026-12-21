@@ -63,6 +63,7 @@ func (w *Watcher) StageDiscovery() (*Watcher, func(*PollOutcome) bool) {
 	defer w.mu.Unlock()
 	baseRound := w.discovery.round
 	copy := &Watcher{
+		staged: true,
 		github: w.github, now: w.now, logf: w.logf, wake: func() {}, openRepos: w.openRepos,
 		readTimeout: w.readTimeout, pullTimeout: w.pullTimeout, roundBudget: w.roundBudget, probeReserve: w.probeReserve,
 		discovery: w.copyDiscoveryLocked(), user: w.user, initialAccessProbed: w.initialAccessProbed,
@@ -130,10 +131,14 @@ func (w *Watcher) StageDiscovery() (*Watcher, func(*PollOutcome) bool) {
 			clear(w.checksCache)
 		}
 		w.user, w.initialAccessProbed = copy.user, copy.initialAccessProbed
+		w.discovery.progress.CancelExcept(copy.discovery.progress)
 		w.discovery, w.repoAccess, w.discovered = copy.discovery, copy.repoAccess, copy.discovered
 		w.discoveryAt, w.discoveryAuthoritative = copy.discoveryAt, copy.discoveryAuthoritative
 		w.vanishedPrivate, w.vanishedUnknown, w.pendingReconcile = copy.vanishedPrivate, copy.vanishedUnknown, copy.pendingReconcile
 		w.health, w.logged = copy.health, copy.logged
+		if copy.launchVerification != nil {
+			copy.launchVerification()
+		}
 		return true
 	}
 }

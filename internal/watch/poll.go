@@ -12,6 +12,7 @@ import (
 )
 
 func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[string]bool) (Result, error) {
+	parent := ctx
 	started := w.now()
 	outcome := &PollOutcome{RoundBudget: w.roundBudget}
 	defer func() { outcome.Elapsed = w.now().Sub(started) }()
@@ -47,6 +48,7 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	if progress == nil {
 		progress = make(gh.RepoProgress)
 	}
+	previousProgress := w.discovery.progress
 	w.discovery.progress = nil // Only a current, uncanceled poll can return these cursors.
 
 	now := w.now()
@@ -97,8 +99,23 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	if current && !errors.Is(ctx.Err(), context.Canceled) && len(progress) > 0 {
 		w.discovery.progress = progress
 		w.discovery.progressIdentity = check
+		if progress.PendingVerification() {
+			start := func() { progress.StartVerification(w.readContext(parent), check) }
+			if w.staged {
+				w.launchVerification = start
+			} else {
+				start()
+			}
+		}
 	}
 	w.mu.Unlock()
+	if !w.staged {
+		if !current || errors.Is(ctx.Err(), context.Canceled) {
+			previousProgress.CancelExcept(nil)
+		} else {
+			previousProgress.CancelExcept(progress)
+		}
+	}
 	if !current || errors.Is(ctx.Err(), context.Canceled) {
 		outcome.Cancelled = true
 		return Result{Outcome: outcome}, context.Canceled
@@ -138,6 +155,9 @@ func (w *Watcher) PollDiscoveryOnly(ctx context.Context, cfg store.Config) error
 		return context.Canceled
 	}
 	// This generation enumerated from scratch. Its predecessor cannot resume.
+	if !w.staged {
+		w.discovery.progress.CancelExcept(nil)
+	}
 	w.discovery.progress = nil
 	w.discovery.progressIdentity = nil
 	w.discovery.force = false

@@ -37,6 +37,8 @@ type Options struct {
 }
 
 type Watcher struct {
+	staged                                              bool
+	launchVerification                                  func()
 	discovery                                           discoveryState
 	readTimeout, pullTimeout, roundBudget, probeReserve time.Duration
 	github                                              *gh.Client

@@ -209,7 +209,7 @@ func TestSlowOwnerPages(t *testing.T) {
 }
 
 func TestOwnerCursor(t *testing.T) {
-	for _, mode := range []string{"long", "five", "seven", "longer", "changed", "between", "boundary", "force", "identity", "config", "cancel", "affiliated", "server"} {
+	for _, mode := range []string{"long", "five", "seven", "longer", "changed", "between", "nonanchor", "slowtail", "boundary", "force", "identity", "config", "cancel", "affiliated", "server"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				login := "viewer"
@@ -219,8 +219,12 @@ func TestOwnerCursor(t *testing.T) {
 					delay = 10 * time.Second
 				}
 				count := 4
-				wide := mode == "seven" || mode == "longer" || mode == "changed" || mode == "between"
-				replace := false
+				wide := mode == "seven" || mode == "longer" || mode == "changed" || mode == "between" || mode == "nonanchor" || mode == "slowtail"
+				var replace atomic.Bool
+				target := 4
+				if mode == "nonanchor" {
+					target = 2
+				}
 				if wide {
 					count = 7
 					delay = 9 * time.Second
@@ -247,6 +251,9 @@ func TestOwnerCursor(t *testing.T) {
 					case "/user":
 						body = fmt.Sprintf(`{"login":%q}`, login)
 					case "/users/owner":
+						if mode == "slowtail" {
+							time.Sleep(100 * time.Millisecond)
+						}
 						body = `{"type":"User"}`
 					case "/users/owner/repos", "/user/repos":
 						if (mode == "affiliated") != (r.URL.Path == "/user/repos") {
@@ -258,20 +265,24 @@ func TestOwnerCursor(t *testing.T) {
 							unavailable = false
 							return &http.Response{StatusCode: 503, Header: header, Body: http.NoBody}, nil
 						}
+						pageDelay := delay
+						if mode == "slowtail" && (page == 1 || page == 4 || page == 6 || page == 7) {
+							pageDelay = 14980 * time.Millisecond
+						}
 						if stop && page == 4 {
 							cancel()
 						}
 						select {
 						case <-r.Context().Done():
 							return nil, r.Context().Err()
-						case <-time.After(delay):
+						case <-time.After(pageDelay):
 						}
 						pages = append(pages, page)
 						if page < count {
 							header.Set("Link", fmt.Sprintf(`<%s?page=%d>; rel="next"`, r.URL.Path, page+1))
 						}
 						body = fmt.Sprintf(`[{"full_name":"owner/r%d"}]`, page)
-						if replace && page == 4 {
+						if replace.Load() && page == target {
 							body = `[{"full_name":"owner/replacement"}]`
 						}
 					case "/graphql":
@@ -333,30 +344,50 @@ func TestOwnerCursor(t *testing.T) {
 					for ; rounds < limit && s.LastFullCoverageAt.IsZero(); rounds++ {
 						time.Sleep(2 * time.Minute)
 						start := time.Now()
-						offset := len(pages)
-						roundPoll(t, w, cfg)
+						staged, commit := w.StageDiscovery()
+						res := roundPoll(t, staged, cfg)
+						if !commit(res.Outcome) {
+							t.Fatal("staged poll rejected")
+						}
+						synctest.Wait()
+						if (mode == "between" || mode == "nonanchor") && rounds == 5 {
+							replace.Store(true)
+						}
 						elapsed := time.Since(start)
 						s = w.DiscoverySnapshot()
-						t.Logf("round=%d time=%v pages=%v state=%s", rounds+1, elapsed, pages[offset:], s.Owners["owner"].State)
+						t.Logf("round=%d time=%v state=%s", rounds+1, elapsed, s.Owners["owner"].State)
 						if elapsed > 60*time.Second {
 							t.Fatal("source budget exceeded")
 						}
-						if replace && s.Owners["owner"].Primary.ErrorCode == "read_failed" {
+						if replace.Load() && s.Owners["owner"].Primary.ErrorCode == "read_failed" {
 							rejected = true
 						}
 						if elapsed == 60*time.Second {
-							extendedBefore := extended
 							extended = true
-							if mode == "changed" || mode == "between" && extendedBefore {
-								replace = true
+							if mode == "changed" {
+								replace.Store(true)
 							}
 						}
-						if !s.LastFullCoverageAt.IsZero() && replace && (!rejected || s.Scans["owner/replacement"].State != "success" || s.Repositories["owner/r4"].FullName != "") {
+						if !s.LastFullCoverageAt.IsZero() && replace.Load() && (!rejected || s.Scans["owner/replacement"].State != "success" || s.Repositories[fmt.Sprintf("owner/r%d", target)].FullName != "") {
 							t.Fatal("stale middle accepted")
 						}
 					}
-					if mode == "between" && !rejected {
+					if (mode == "between" || mode == "nonanchor") && !rejected {
 						t.Fatal("missed change between segments")
+					}
+					if len(pages) < count {
+						t.Fatal("missing verification")
+					}
+					last := pages[len(pages)-count:]
+					t.Logf("final independent pass %v", last)
+					for i, n := range last {
+						want := count - 1 - i
+						if i == count-1 {
+							want = count
+						}
+						if n != want {
+							t.Fatalf("incomplete final pass: %v", last)
+						}
 					}
 					if !extended || s.LastFullCoverageAt.IsZero() || len(s.Repositories) != count || s.Scans[fmt.Sprintf("owner/r%d", count)].State != "success" {
 						t.Fatal("failed to converge")

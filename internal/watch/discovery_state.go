@@ -169,6 +169,9 @@ func (w *Watcher) currentLocked(check *gh.AccessCheck) bool {
 }
 
 func (w *Watcher) clearIdentityLocked() {
+	if !w.staged {
+		w.discovery.progress.CancelExcept(nil)
+	}
 	w.user = ""
 	w.discovery = newDiscoveryState()
 	clear(w.discovered)
@@ -218,6 +221,9 @@ func (w *Watcher) startRound(ctx context.Context, cfg store.Config) (context.Con
 		scope = append(scope, r.Name, string(r.EffectiveWatchMode()))
 	}
 	if !slices.Equal(scope, w.discovery.progressScope) || w.discovery.progressIdentity != nil && !w.discovery.progressIdentity.Valid() {
+		if !w.staged {
+			w.discovery.progress.CancelExcept(nil)
+		}
 		w.discovery.progress = nil
 	}
 	w.discovery.progressScope = scope

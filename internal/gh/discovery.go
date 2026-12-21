@@ -272,24 +272,89 @@ type repoCursor struct {
 	pages     []repoPage
 	extended  bool
 	checkLast bool
-	// One-based next page for the segmented pass, zero during normal verification.
-	segment int
+	offload   verificationState
+	job       *repoVerification
 }
+type verificationState uint8
+
+const (
+	inlineVerification verificationState = iota
+	waitForRetry
+	readyToVerify
+)
+
 type repoPage struct {
 	path, next string
 	start, end int
 }
 type repoProgressKey struct{}
 
-// Compare every saved page and its next link again. Each slice overlaps the
-// preceding slice by one page. Close with the first, middle and terminal pages.
-func (c repoCursor) segmentChecks() []int {
-	last := len(c.pages) - 1
-	var checks []int
-	for i := max(0, c.segment-2); i < last; i++ {
-		checks = append(checks, i)
+// A verification job owns its own page walk. Only a completed walk may be
+// consumed, and only by the discovery generation retaining this cursor.
+type repoVerification struct {
+	done   chan struct{}
+	result RepoSource
+	cancel context.CancelFunc
+}
+
+// CancelExcept retires work only when its owning generation is replaced.
+func (p RepoProgress) CancelExcept(next RepoProgress) {
+	for key, cur := range p {
+		if cur.job != nil && cur.job != next[key].job {
+			cur.job.cancel()
+		}
 	}
-	return append(checks, 0, last/2, last)
+}
+
+func (p RepoProgress) PendingVerification() bool {
+	for _, cur := range p {
+		if cur.offload == readyToVerify && cur.job == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// StartVerification runs after PR scanning and acceptance of the staged poll.
+// The parent carries the service lifetime and the normal read admission gate.
+func (p RepoProgress) StartVerification(parent context.Context, check *AccessCheck) {
+	for _, cur := range p {
+		if cur.job != nil {
+			select {
+			case <-cur.job.done:
+				continue
+			default:
+				return
+			}
+		}
+	}
+	for key, cur := range p {
+		if cur.offload != readyToVerify {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(parent, time.Duration(len(cur.pages)+1)*30*time.Second)
+		job := &repoVerification{done: make(chan struct{}), cancel: cancel}
+		cur.job = job
+		p[key] = cur
+		go func() {
+			defer close(job.done)
+			defer cancel()
+			if !check.Valid() {
+				job.result.failed(ctx, context.Canceled)
+				return
+			}
+			// Reuse the same full reverse verifier on a private immutable snapshot.
+			cur.job = nil
+			cur.offload = inlineVerification
+			private := RepoProgress{key: cur}
+			job.result = check.client.listReposAt(WithRepoProgress(ctx, private), key)
+			if !check.Valid() || ctx.Err() != nil {
+				job.result.Complete = false
+				job.result.failed(ctx, context.Canceled)
+			}
+		}()
+		return
+	}
 }
 
 // VerificationBudget reserves a single pass over all saved pages. A retry
@@ -317,7 +382,6 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 	var src RepoSource
 	// Never carry a partially completed reverse pass to another round.
 	verify := 0
-	var checks []int
 	cursor, resumed := progress[first]
 	if resumed {
 		delete(progress, first)
@@ -325,9 +389,20 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 		// A superseded poll must never append into its parent's saved prefix.
 		src.Repos = slices.Clone(src.Repos)
 		cursor.pages = slices.Clone(cursor.pages)
-		if cursor.segment > 0 {
-			checks = cursor.segmentChecks()
-		} else if cursor.checkLast {
+		if cursor.offload != inlineVerification {
+			cursor.offload = readyToVerify
+			if cursor.job != nil {
+				select {
+				case <-cursor.job.done:
+					return cursor.job.result
+				default:
+				}
+			}
+			progress[first] = cursor
+			src.failed(ctx, ErrReadHeld)
+			return src
+		}
+		if cursor.checkLast {
 			verify = len(cursor.pages) - 1
 		}
 	}
@@ -341,9 +416,7 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 		request := path
 		index := verify - 1
 		if path == "" {
-			if len(checks) > 0 {
-				index = checks[0]
-			} else if verify == 0 {
+			if verify == 0 {
 				index = len(cursor.pages) - 1
 			}
 			request = cursor.pages[index].path
@@ -354,10 +427,8 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 			retryable := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReadHeld) || IsLocalRateReserve(err) || resumed && (failure.Kind == ReadServer || failure.Kind == ReadRateLimit)
 			if progress != nil && src.Pages > 0 && retryable {
 				cursor.source, cursor.next = src, path
-				if cursor.extended && cursor.segment == 0 && path == "" && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					// Discard the interrupted pass. Start a new forward comparison
-					// bound to the immutable page contents and links.
-					cursor.segment = 1
+				if cursor.extended && path == "" && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					cursor.offload = waitForRetry
 				}
 				cursor.extended = cursor.extended || (cursor.checkLast && errors.Is(err, context.DeadlineExceeded))
 				cursor.checkLast = path == ""
@@ -394,11 +465,7 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 				src.failed(ctx, errors.New("repository page changed during enumeration"))
 				return src
 			}
-			if len(checks) > 0 {
-				checks = checks[1:]
-				cursor.segment = max(cursor.segment, index+2)
-				cursor.checkLast = len(checks) > 0
-			} else if verify > 0 {
+			if verify > 0 {
 				verify--
 			} else {
 				cursor.checkLast = false
