@@ -22,7 +22,7 @@ func (env Env) cap() int {
 	if env.OutputCap <= 0 {
 		return 20000
 	}
-	return env.OutputCap
+	return min(env.OutputCap, agent.ProgramOutputCap)
 }
 
 type simpleTool struct {
@@ -39,6 +39,15 @@ func (t simpleTool) Call(ctx context.Context, args json.RawMessage) (string, err
 	return t.call(ctx, args)
 }
 
+// read_files already runs its own workers. Keep it exclusive at the agent level.
+func (t simpleTool) ReadOnly() bool {
+	switch t.name {
+	case "read_file", "read_base_file", "grep", "find_files", "git_log", "blame", "file_stats":
+		return true
+	}
+	return false
+}
+
 func All(env Env) []agent.Tool {
 	if len(env.SensitivePaths) != 0 {
 		env.sensitive = make(map[string]bool, len(env.SensitivePaths))
@@ -53,8 +62,8 @@ func All(env Env) []agent.Tool {
 		env.cache = newFileReadCache()
 	}
 	return []agent.Tool{
-		simpleTool{"read_file", "Read a file from the head version of the repository. The first line names the path and the window that is shown, the body keeps numbered lines. Optional start_line and end_line select a range: a range without start_line starts at line 1, and without end_line (or with end_line=0) returns at most 2000 lines starting at start_line. Optional outline=true returns only top-level declarations and headings with line numbers. Lines longer than 2000 characters are cut.", rangeSchema(), env.readFile},
-		simpleTool{"read_base_file", "Read a file as it was in the base version, before the change. The first line names the path and the window that is shown, the body keeps numbered lines. Optional start_line and end_line select a range: a range without start_line starts at line 1, and without end_line (or with end_line=0) returns at most 2000 lines starting at start_line. Optional outline=true returns only top-level declarations and headings with line numbers. Lines longer than 2000 characters are cut.", rangeSchema(), env.readBaseFile},
+		simpleTool{"read_file", "Read a file from the head version of the repository. The first line names the path and the window that is shown, the body keeps numbered lines. Optional start_line and end_line select a range: a range without start_line starts at line 1, and without end_line (or with end_line=0) returns at most 2000 lines starting at start_line. Optional outline=true returns only top-level declarations and headings with line numbers. Large results may be shortened. Use read_result when a saved result ID is shown.", rangeSchema(), env.readFile},
+		simpleTool{"read_base_file", "Read a file as it was in the base version, before the change. The first line names the path and the window that is shown, the body keeps numbered lines. Optional start_line and end_line select a range: a range without start_line starts at line 1, and without end_line (or with end_line=0) returns at most 2000 lines starting at start_line. Optional outline=true returns only top-level declarations and headings with line numbers. Large results may be shortened. Use read_result when a saved result ID is shown.", rangeSchema(), env.readBaseFile},
 		simpleTool{"grep", "Search files in the head version with an extended regular expression. Optional context adds that many lines around every match (0 by default, 10 at most), ignore_case matches case-insensitively, mode selects content (default), files or count, offset skips the first results and max_results caps one page (100 by default, 500 at most). Optionally restrict to files matching a glob such as src/**/*.ts. Searches tracked files, or installed dependencies when the glob passes through a node_modules/ or vendor/ directory.", grepSchema(), env.grep},
 		simpleTool{"find_files", "List files in the head version that match a glob such as **/*_test.go. Lists tracked files, or installed dependencies when the glob passes through a node_modules/ or vendor/ directory.", findSchema(), env.findFiles},
 		simpleTool{"git_log", "Show recent commits that touched a path, one line each. Optional max caps the number of commits (20 by default).", logSchema(), env.gitLog},

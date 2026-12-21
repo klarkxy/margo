@@ -84,8 +84,11 @@ func capOutput(s string, cap int) string {
 	if len(s) <= cap {
 		return s
 	}
-	end := trimIncompleteUTF8(s, cap)
-	return s[:end] + "\n[output truncated]\n"
+	const suffix = "\n[output truncated]\n"
+	if cap > len(suffix) {
+		cap -= len(suffix)
+	}
+	return s[:trimIncompleteUTF8(s, cap)] + suffix
 }
 
 func splitLines(text string) []string {

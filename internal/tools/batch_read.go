@@ -13,13 +13,14 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/perf"
 )
 
 const (
 	maxBatchReadFiles   = 16
-	maxBatchReadWorkers = 8
+	maxBatchReadWorkers = 4
 )
 
 var maxBatchBlobBytes int64 = 64 << 20
@@ -108,6 +109,10 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 				outcomes[i] = batchItemOutcome{err: ctx.Err()}
 				return
 			}
+			if err := ctx.Err(); err != nil {
+				outcomes[i] = batchItemOutcome{err: err}
+				return
+			}
 			rArgs := rangeArgs{
 				Path:      item.raw.Path,
 				StartLine: item.raw.StartLine,
@@ -170,7 +175,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 			continue
 		}
 		bodyLimit := max(1, totalBudget-len(headers[i]))
-		sections[i] = headers[i] + o.prepared.render(bodyLimit)
+		sections[i] = headers[i] + o.prepared.render(bodyLimit, totalBudget == agent.ProgramOutputCap)
 		sizes[i] = len(sections[i])
 	}
 
@@ -189,7 +194,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 				continue
 			}
 			bodyLimit := max(1, budgets[i]-len(headers[i]))
-			rendered := headers[i] + o.prepared.render(bodyLimit)
+			rendered := headers[i] + o.prepared.render(bodyLimit, totalBudget == agent.ProgramOutputCap)
 			if len(rendered) > budgets[i] {
 				rendered = fitBudget(rendered, budgets[i])
 			}

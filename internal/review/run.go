@@ -168,7 +168,10 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	fingerprint := ComputeInputFingerprint(common, opts, groups, fastPath)
 	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
 
-	toolset := tools.All(tools.Env{RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()})
+	outputs := &agent.OutputStore{Dir: artifacts.Dir}
+	defer outputs.Close()
+	toolset := tools.All(tools.Env{OutputCap: agent.ProgramOutputCap, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()})
+	toolset = append(toolset, outputs)
 	usageByAgent := map[string]llm.Usage{}
 	var usageMu sync.Mutex
 	addUsage := func(name string, usage llm.Usage) {

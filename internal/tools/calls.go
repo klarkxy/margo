@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/klarkxy/margo/internal/agent"
 )
 
 const (
@@ -110,7 +112,7 @@ func clipLine(text string) string {
 	return text[:i] + fmt.Sprintf("... (line truncated to %d chars)", maxLineChars)
 }
 
-func renderRead(prefix string, lines []string, lo, hi, limit int, atEOF, limited bool, notes, extra []string) string {
+func renderRead(prefix string, lines []string, lo, hi, limit int, atEOF, limited, wide bool, notes, extra []string) string {
 	total := len(lines)
 	var out strings.Builder
 	out.WriteString(notesText(notes))
@@ -133,7 +135,17 @@ func renderRead(prefix string, lines []string, lo, hi, limit int, atEOF, limited
 	shown := 0
 	truncated := false
 	for no := lo; no <= hi; no++ {
-		line := fmt.Sprintf("%5d  %s\n", no, clipLine(lines[no-1]))
+		text := lines[no-1]
+		if !wide {
+			text = clipLine(text)
+		} else if len(text) > limit-readFooterReserve-used {
+			if shown > 0 {
+				truncated = true
+				break
+			}
+			return capOutput(fmt.Sprintf("%s [line %d exceeds output limit; use start_line=%d to continue]\n", prefix, no, no+1)+text, limit)
+		}
+		line := fmt.Sprintf("%5d  %s\n", no, text)
 		if shown > 0 && used+len(line)+readFooterReserve > limit {
 			truncated = true
 			break
@@ -179,17 +191,20 @@ type preparedRead struct {
 	extra   []string
 }
 
-func (p preparedRead) render(limit int) string {
+func (p preparedRead) render(limit int, wide bool) string {
 	if p.outline {
 		return renderOutline(p.prefix, p.lines, p.lo, p.hi, limit, p.notes, p.extra)
 	}
-	return renderRead(p.prefix, p.lines, p.lo, p.hi, limit, p.atEOF, p.limited, p.notes, p.extra)
+	return renderRead(p.prefix, p.lines, p.lo, p.hi, limit, p.atEOF, p.limited, wide, p.notes, p.extra)
 }
 
 func buildPreparedRead(prefix, content, pathNote string, a rangeArgs, extra []string) (preparedRead, error) {
 	var notes []string
 	if pathNote != "" {
 		notes = append(notes, pathNote)
+	}
+	if strings.ContainsRune(content, 0) {
+		return preparedRead{}, errors.New("binary file omitted")
 	}
 	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
 	notes = append(notes, rangeNotes...)
@@ -249,7 +264,7 @@ func (env Env) readFile(ctx context.Context, raw json.RawMessage) (string, error
 	if err != nil {
 		return "", err
 	}
-	return p.render(env.cap()), nil
+	return p.render(env.cap(), env.cap() == agent.ProgramOutputCap), nil
 }
 
 func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -265,7 +280,7 @@ func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, e
 	if err != nil {
 		return "", err
 	}
-	return p.render(env.cap()), nil
+	return p.render(env.cap(), env.cap() == agent.ProgramOutputCap), nil
 }
 
 func (env Env) readBaseContent(ctx context.Context, rel string) (string, error) {

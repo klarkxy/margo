@@ -126,9 +126,14 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, c
 	}
 }
 
+func (r *recheckFileReader) ReadOnly() bool {
+	t, ok := r.Tool.(interface{ ReadOnly() bool })
+	return ok && t.ReadOnly()
+}
+
 func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (string, error) {
 	output, err := r.Tool.Call(ctx, raw)
-	if err != nil {
+	if err != nil || len(output) > agent.ModelOutputCap || strings.ContainsRune(output, 0) {
 		return output, err
 	}
 	if path, first, last, ok := agent.HeadReadWindow(raw, output); ok {
@@ -141,7 +146,7 @@ func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (stri
 
 func (r *recheckBatchFileReader) Call(ctx context.Context, raw json.RawMessage) (string, error) {
 	output, err := r.Tool.Call(ctx, raw)
-	if err != nil {
+	if err != nil || len(output) > agent.ModelOutputCap || strings.ContainsRune(output, 0) {
 		return output, err
 	}
 	if windows := agent.BatchHeadReadWindows(raw, output); len(windows) > 0 {

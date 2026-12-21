@@ -83,7 +83,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		cfg.MaxTurns = 40
 	}
 	if cfg.ToolOutputCap == 0 {
-		cfg.ToolOutputCap = 20000
+		cfg.ToolOutputCap = ModelOutputCap
 	}
 	start := time.Now()
 	deadline, hasDeadline := ctx.Deadline()
@@ -301,27 +301,13 @@ const maxParallelToolCalls = 4
 func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse) []llm.Part {
 	priorReads := collectContextReads(messages)
 	results := make([]llm.Part, len(calls))
-	sem := make(chan struct{}, maxParallelToolCalls)
-	var wg sync.WaitGroup
-	for i, call := range calls {
-		i, call := i, call
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := ctx.Err(); err != nil {
-				results[i] = toolResultPart(*call, err.Error(), true)
-				return
-			}
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-				results[i] = executeOne(ctx, cfg, call)
-			case <-ctx.Done():
-				results[i] = toolResultPart(*call, ctx.Err().Error(), true)
-			}
-		}()
-	}
-	wg.Wait()
+	scheduleCalls(cfg.Tools, calls, func(i int) {
+		if err := ctx.Err(); err != nil {
+			results[i] = toolResultPart(*calls[i], err.Error(), true)
+			return
+		}
+		results[i] = executeOne(ctx, cfg, calls[i])
+	})
 	for i, call := range calls {
 		if results[i].ToolResult != nil && !results[i].ToolResult.IsError {
 			results[i].ToolResult.Content, priorReads = dedupAndRecordCallResult(call, results[i].ToolResult.Content, priorReads)
@@ -349,14 +335,16 @@ func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm
 	if err != nil {
 		return toolResultPart(*call, err.Error(), true)
 	}
-	if len(out) > cfg.ToolOutputCap {
-		end := trimIncompleteUTF8(out, cfg.ToolOutputCap)
-		out = out[:end] + "\n[output truncated]\n"
+	if err := ctx.Err(); err != nil {
+		return toolResultPart(*call, err.Error(), true)
 	}
-	return toolResultPart(*call, out, false)
+	return modelOutput(ctx, cfg, call, out)
 }
 
 func toolResultPart(call llm.ToolUse, content string, isError bool) llm.Part {
+	if isError && len(content) > ModelOutputCap {
+		content = llm.SanitizeErrorText(content)
+	}
 	return llm.Part{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: call.ID, Content: content, IsError: isError}}
 }
 
