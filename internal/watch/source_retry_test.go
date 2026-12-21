@@ -209,7 +209,7 @@ func TestSlowOwnerPages(t *testing.T) {
 }
 
 func TestOwnerCursor(t *testing.T) {
-	for _, mode := range []string{"long", "five", "boundary", "force", "identity", "config", "cancel", "affiliated", "server"} {
+	for _, mode := range []string{"long", "five", "seven", "longer", "changed", "between", "boundary", "force", "identity", "config", "cancel", "affiliated", "server"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				login := "viewer"
@@ -219,6 +219,15 @@ func TestOwnerCursor(t *testing.T) {
 					delay = 10 * time.Second
 				}
 				count := 4
+				wide := mode == "seven" || mode == "longer" || mode == "changed" || mode == "between"
+				replace := false
+				if wide {
+					count = 7
+					delay = 9 * time.Second
+					if mode == "longer" {
+						count = 16
+					}
+				}
 				if mode == "five" {
 					count = 5
 					delay = 11 * time.Second
@@ -262,6 +271,9 @@ func TestOwnerCursor(t *testing.T) {
 							header.Set("Link", fmt.Sprintf(`<%s?page=%d>; rel="next"`, r.URL.Path, page+1))
 						}
 						body = fmt.Sprintf(`[{"full_name":"owner/r%d"}]`, page)
+						if replace && page == 4 {
+							body = `[{"full_name":"owner/replacement"}]`
+						}
 					case "/graphql":
 						var q struct{ Variables map[string]string }
 						_ = json.NewDecoder(r.Body).Decode(&q)
@@ -311,6 +323,46 @@ func TestOwnerCursor(t *testing.T) {
 					t.Fatalf("force lost recovery budget: %v", pages)
 				}
 				rounds := 2
+				if wide {
+					limit := 8
+					if mode != "seven" {
+						limit = 22
+					}
+					extended := false
+					rejected := false
+					for ; rounds < limit && s.LastFullCoverageAt.IsZero(); rounds++ {
+						time.Sleep(2 * time.Minute)
+						start := time.Now()
+						offset := len(pages)
+						roundPoll(t, w, cfg)
+						elapsed := time.Since(start)
+						s = w.DiscoverySnapshot()
+						t.Logf("round=%d time=%v pages=%v state=%s", rounds+1, elapsed, pages[offset:], s.Owners["owner"].State)
+						if elapsed > 60*time.Second {
+							t.Fatal("source budget exceeded")
+						}
+						if replace && s.Owners["owner"].Primary.ErrorCode == "read_failed" {
+							rejected = true
+						}
+						if elapsed == 60*time.Second {
+							extendedBefore := extended
+							extended = true
+							if mode == "changed" || mode == "between" && extendedBefore {
+								replace = true
+							}
+						}
+						if !s.LastFullCoverageAt.IsZero() && replace && (!rejected || s.Scans["owner/replacement"].State != "success" || s.Repositories["owner/r4"].FullName != "") {
+							t.Fatal("stale middle accepted")
+						}
+					}
+					if mode == "between" && !rejected {
+						t.Fatal("missed change between segments")
+					}
+					if !extended || s.LastFullCoverageAt.IsZero() || len(s.Repositories) != count || s.Scans[fmt.Sprintf("owner/r%d", count)].State != "success" {
+						t.Fatal("failed to converge")
+					}
+					return
+				}
 				for ; rounds < 5 && s.LastFullCoverageAt.IsZero(); rounds++ {
 					time.Sleep(2 * time.Minute)
 					start := time.Now()

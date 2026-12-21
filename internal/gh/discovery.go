@@ -272,12 +272,25 @@ type repoCursor struct {
 	pages     []repoPage
 	extended  bool
 	checkLast bool
+	// One-based next page for the segmented pass, zero during normal verification.
+	segment int
 }
 type repoPage struct {
 	path, next string
 	start, end int
 }
 type repoProgressKey struct{}
+
+// Compare every saved page and its next link again. Each slice overlaps the
+// preceding slice by one page. Close with the first, middle and terminal pages.
+func (c repoCursor) segmentChecks() []int {
+	last := len(c.pages) - 1
+	var checks []int
+	for i := max(0, c.segment-2); i < last; i++ {
+		checks = append(checks, i)
+	}
+	return append(checks, 0, last/2, last)
+}
 
 // VerificationBudget reserves a single pass over all saved pages. A retry
 // that already exhausted its verification window may use a larger slice.
@@ -302,8 +315,9 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 	first := path
 	progress, _ := ctx.Value(repoProgressKey{}).(RepoProgress)
 	var src RepoSource
-	// Verification evidence belongs only to this invocation.
+	// Never carry a partially completed reverse pass to another round.
 	verify := 0
+	var checks []int
 	cursor, resumed := progress[first]
 	if resumed {
 		delete(progress, first)
@@ -311,7 +325,9 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 		// A superseded poll must never append into its parent's saved prefix.
 		src.Repos = slices.Clone(src.Repos)
 		cursor.pages = slices.Clone(cursor.pages)
-		if cursor.checkLast {
+		if cursor.segment > 0 {
+			checks = cursor.segmentChecks()
+		} else if cursor.checkLast {
 			verify = len(cursor.pages) - 1
 		}
 	}
@@ -325,7 +341,9 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 		request := path
 		index := verify - 1
 		if path == "" {
-			if verify == 0 {
+			if len(checks) > 0 {
+				index = checks[0]
+			} else if verify == 0 {
 				index = len(cursor.pages) - 1
 			}
 			request = cursor.pages[index].path
@@ -336,6 +354,11 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 			retryable := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReadHeld) || IsLocalRateReserve(err) || resumed && (failure.Kind == ReadServer || failure.Kind == ReadRateLimit)
 			if progress != nil && src.Pages > 0 && retryable {
 				cursor.source, cursor.next = src, path
+				if cursor.extended && cursor.segment == 0 && path == "" && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					// Discard the interrupted pass. Start a new forward comparison
+					// bound to the immutable page contents and links.
+					cursor.segment = 1
+				}
 				cursor.extended = cursor.extended || (cursor.checkLast && errors.Is(err, context.DeadlineExceeded))
 				cursor.checkLast = path == ""
 				progress[first] = cursor
@@ -371,7 +394,11 @@ func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
 				src.failed(ctx, errors.New("repository page changed during enumeration"))
 				return src
 			}
-			if verify > 0 {
+			if len(checks) > 0 {
+				checks = checks[1:]
+				cursor.segment = max(cursor.segment, index+2)
+				cursor.checkLast = len(checks) > 0
+			} else if verify > 0 {
 				verify--
 			} else {
 				cursor.checkLast = false
