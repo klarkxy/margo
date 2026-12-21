@@ -12,7 +12,7 @@ import (
 type repoOverviewPolicy struct {
 	mode, scope, destination string
 	roles                    string
-	empty                    bool
+	empty, autoPost          bool
 }
 
 func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy {
@@ -21,7 +21,8 @@ func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy
 		mode = repo.EffectiveWatchMode()
 	}
 	destination := m.Text("overviewLocal")
-	if cfg.EffectiveAutoPost(name) {
+	autoPost := cfg.EffectiveAutoPost(name)
+	if autoPost {
 		destination = m.Text("overviewGitHub")
 	}
 	roles := cfg.Watch.Authors
@@ -47,7 +48,7 @@ func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy
 			scope = m.Text(who) + " · " + labels[0]
 		}
 	}
-	return repoOverviewPolicy{empty: len(labels) == 0, mode: mode, scope: scope, destination: destination, roles: strings.Join(labels, ", ")}
+	return repoOverviewPolicy{autoPost: autoPost, empty: len(labels) == 0, mode: mode, scope: scope, destination: destination, roles: strings.Join(labels, ", ")}
 }
 
 func (m *Model) legacyOverview(c *ui.Context, pal palette, row repoRow) {
@@ -92,9 +93,10 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 			afterInScope = after.mode == store.RepoWatchInclude || (after.mode == store.RepoWatchInherit && m.inheritedRepoReason(r.Name) == "owner")
 		}
 	}
+	writeLimited := r.WriteReview == "no_access" || r.WriteReview == "pending_invitation"
 	blocked := scanDenied(r) || inv.Paused || inv.State == "paused" || r.AutoHoldReason != ""
 	qualify := func(p *repoOverviewPolicy, excluded bool) {
-		if blocked || excluded || p.empty {
+		if blocked || excluded || p.empty || (p.autoPost && writeLimited) {
 			p.destination = m.Text("overviewInactive") + " · " + p.destination
 		}
 	}
@@ -122,7 +124,7 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 	} else if r.AutoHoldReason != "" {
 		warn(m.Text("discoveryHeld") + " · " + m.discoveryLabel(r.AutoHoldReason))
 	}
-	if r.WriteReview == "no_access" || r.WriteReview == "pending_invitation" {
+	if writeLimited {
 		warn(m.Text("overviewWriteDenied"))
 	}
 	if r.ErrorCode != nil {

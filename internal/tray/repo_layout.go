@@ -95,7 +95,9 @@ func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []
 	row, live := m.selectedRepoRow(d, legacy)
 	key := m.repoSelection
 	if key != "" && row.Name == "" && (missingWatchRoute(d.err) || d.err == nil && !d.updating && d.inventory.State == "complete") {
-		m.SetExpanded("inventory:"+key, false)
+		if found, _ := m.repoTarget(key, d, legacy); !found {
+			m.SetExpanded("inventory:"+key, false)
+		}
 	}
 	width, _ := c.Size()
 	wide := width >= inventoryFullWidth

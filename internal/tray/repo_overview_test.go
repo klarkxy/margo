@@ -360,3 +360,44 @@ func TestRepoOverviewActiveRevision(t *testing.T) {
 		}
 	}
 }
+
+func TestRepoOverviewFilterRestoresSelection(t *testing.T) {
+	m, _ := overviewFixture(t, "en", "current")
+	v := ui.NewTester(m.View, 1164, 751)
+	v.Frame()
+	for _, filter := range []bool{true, false} {
+		if filter {
+			m.inventoryFilter = inventoryExcluded
+		} else {
+			m.repoQuery = "atlas"
+		}
+		v.Frame()
+		v.Frame()
+		if v.HasText(m.Text("pickerEditScope")) {
+			t.Fatal("hidden row still has an editor")
+		}
+		m.inventoryFilter, m.repoQuery = inventoryAll, ""
+		v.Frame()
+		v.Frame()
+		if _, ok := v.AccessByRole(ui.RoleTextField, "orbit/core · "+m.Text("quotaTokensDay")); !ok {
+			t.Fatal("lost selection when clearing filter")
+		}
+	}
+}
+func TestRepoOverviewWriteLimited(t *testing.T) {
+	for _, access := range []string{"no_access", "pending_invitation"} {
+		m, _ := overviewFixture(t, "en", "current")
+		m.mu.Lock()
+		m.discovery.inventory.Repos[1].WriteReview = access
+		m.mu.Unlock()
+		m.cfgForm.WatchAutoPost = true
+		m.stageConfigEdit()
+		v := ui.NewTester(m.View, 480, 750)
+		v.Frame()
+		text := strings.Join(v.Texts(), " ")
+		prefix := m.Text("overviewInactive") + " · "
+		if !strings.Contains(text, prefix+m.Text("overviewGitHub")) || strings.Contains(text, prefix+m.Text("overviewLocal")) {
+			t.Fatalf("%s: %s", access, text)
+		}
+	}
+}
