@@ -279,7 +279,7 @@ func (env Env) metadataJSON(ctx context.Context, name string, raw json.RawMessag
 				page.Next = 0
 				continue
 			}
-			return nil, fmt.Errorf("metadata output cap too small")
+			return nil, agent.ErrReadBudget
 		}
 		if name == "blame" && n == 1 {
 			return clippedBlamePage(page.Items[0], d.end, env.cap())
