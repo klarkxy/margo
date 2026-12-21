@@ -315,3 +315,97 @@ func TestPTCTransientSaveRecovery(t *testing.T) {
 	}
 	check(4, "4")
 }
+
+// rejectedOutput simulates worker output that cannot cross the JSON transport.
+type rejectedOutput struct {
+	fakeExecutor
+	raw json.RawMessage
+}
+
+func (e *rejectedOutput) Execute(_ context.Context, args json.RawMessage, _ ptcworker.Host, state map[string]json.RawMessage) (ptc.Result, error) {
+	var req ptc.Request
+	if err := json.Unmarshal(args, &req); err != nil {
+		return ptc.Result{}, err
+	}
+	result, err := ptc.RunWithState(req, nil, state)
+	if err != nil {
+		return ptc.Result{}, err
+	}
+	if string(result.Stores["k"]) == "99" {
+		result.Emits = []json.RawMessage{e.raw}
+	}
+	return result, nil
+}
+
+func TestPTCRejectedDeliveryRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		raw          json.RawMessage
+	}{
+		{"workerNUL", "binary", nil},
+		{"invalidUTF8", "binary", json.RawMessage{'"', 0xff, '"'}},
+		{"budget", "budget", json.RawMessage(`"` + strings.Repeat("a", 1<<20) + `"`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewCheckpointStore(t.TempDir())
+			key := strings.Repeat("e", 64)
+			run := func(start int, scripts ...string) []*llm.ToolResult {
+				t.Helper()
+				o := Options{PTC: true}
+				if tc.raw != nil {
+					o.PTCSession = &PTCSession{executor: &rejectedOutput{raw: tc.raw}}
+				}
+				if status := o.preparePTC(t.Context()); !status.Enabled {
+					if runtime.GOOS == "windows" || tc.raw != nil {
+						t.Fatal(status)
+					}
+					t.Skip(status.Reason)
+				}
+				cp := openCheckpoint(store, key, "a", false)
+				resume, save := cp.agentHooks("one", 0, "a")
+				client := &sequenceStreamer{}
+				for i, code := range scripts {
+					args, _ := json.Marshal(ptc.Request{Code: code})
+					client.responses = append(client.responses, ptcCall(fmt.Sprint(start+i), "run_code", string(args)))
+				}
+				client.responses = append(client.responses, terminalEvents("", "done"))
+				cfg := agent.RunConfig{Model: "a", CheckpointModel: "a", Resume: resume, OnCheckpoint: save}
+				_, err := o.runAgent(t.Context(), cp, "one", client, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var results []*llm.ToolResult
+				for _, req := range client.requests[1:] {
+					ms := req.Messages
+					results = append(results, ms[len(ms)-1].Parts[0].ToolResult)
+				}
+				return results
+			}
+			check := func(turn int, want string) {
+				t.Helper()
+				saved, err := store.Load(key)
+				if err != nil || saved == nil {
+					t.Fatal(err)
+				}
+				cp := saved.InProgressAgents["one"]
+				if cp.PTC == nil || string(cp.PTC.Values["k"]) != want || cp.CompletedTurns != turn || cp.ToolCalls["run_code"] != turn {
+					t.Fatalf("turn %d: snapshot=%+v calls=%v", turn, cp.PTC, cp.ToolCalls)
+				}
+			}
+			const load = `emit(load('k'))`
+			got := run(1, `store('k',1);emit(true)`, `store('k',99);emit('hidden');emit('\u0000')`, load)
+			if got[0].IsError || !got[1].IsError || !strings.Contains(got[1].Content, tc.reason) || strings.Contains(got[1].Content, "hidden") {
+				t.Fatalf("rejection: %+v", got[1])
+			}
+			if got[2].IsError || !strings.HasSuffix(got[2].Content, "\n1\n") {
+				t.Fatalf("next turn: %+v", got[2])
+			}
+			check(3, "1")
+			got = run(4, load, `store('k',2);emit(true)`)
+			if got[0].IsError || !strings.HasSuffix(got[0].Content, "\n1\n") || got[1].IsError {
+				t.Fatalf("restart: %+v", got[0])
+			}
+			check(5, "2")
+		})
+	}
+}

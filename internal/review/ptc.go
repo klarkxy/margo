@@ -98,6 +98,8 @@ func (*scriptTool) Schema() json.RawMessage {
 func (*scriptTool) Call(context.Context, json.RawMessage) (string, error) {
 	return "", errors.New("run_code requires a read host")
 }
+func (t *scriptTool) AbortPTCTurn() { t.tx = nil }
+
 func (t *scriptTool) ExecutePTC(ctx context.Context, args json.RawMessage, h ptcworker.Host) (ptc.Result, error) {
 	if t.tx == nil {
 		return ptc.Result{}, agent.ErrPTCTurn
@@ -109,9 +111,6 @@ func (t *scriptTool) ExecutePTC(ctx context.Context, args json.RawMessage, h ptc
 		result, err = t.Execute(ctx, args, h, state)
 		return result, err
 	})
-	if err != nil {
-		t.tx = nil
-	}
 	result.Missing = hint != ""
 	return result, err
 }

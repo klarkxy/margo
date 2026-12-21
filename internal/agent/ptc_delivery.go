@@ -64,6 +64,15 @@ func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index in
 	d := cfg.NewPTCDelivery()
 	d.budget = budget
 	d.index = index
+	// The worker can stage writes before Finish rejects its output. Abort the
+	// whole turn before another call or the checkpoint callback can see them.
+	if tx, ok := executor.(interface{ AbortPTCTurn() }); ok {
+		defer func() {
+			if part.ToolResult == nil || part.ToolResult.IsError {
+				tx.AbortPTCTurn()
+			}
+		}()
+	}
 	result, err := executor.ExecutePTC(ctx, call.Args, d.Host())
 	return d.Finish(ctx, call.ID, result, err)
 }
