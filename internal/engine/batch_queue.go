@@ -17,7 +17,11 @@ func (e *Engine) saveBatch(b *retryBatch) error {
 	if err != nil {
 		return err
 	}
-	return e.store.WriteFileAtomic("retry-"+b.Commit.PreviewID+".json", data)
+	if err := e.store.WriteFileAtomic("retry-"+b.Commit.PreviewID+".json", data); err != nil {
+		return err
+	}
+	b.pendingErrorID = ""
+	return nil
 }
 
 func (e *Engine) restoreBatches() error {
@@ -65,11 +69,27 @@ func (e *Engine) deferredAttempts() map[string]bool {
 	return ids
 }
 
+func (e *Engine) hasBatchWork() bool {
+	for _, b := range e.batches {
+		if b.pendingErrorID != "" {
+			return true
+		}
+		if !b.Stopped {
+			for _, i := range b.Items {
+				if i.Status == "deferred" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (e *Engine) armBatchTimer() {
 	if e.shutdown || e.recoveryFailed || e.batchTimer != nil {
 		return
 	}
-	if len(e.batchCleanup) == 0 && len(e.deferredAttempts()) == 0 {
+	if len(e.batchCleanup) == 0 && !e.hasBatchWork() {
 		return
 	}
 	e.batchTimer = e.clock.AfterFunc(batchStartInterval, func() { e.send(func() { e.batchTimer = nil; e.pumpBatches() }) })
@@ -91,7 +111,9 @@ func (e *Engine) saveBatchPump(b *retryBatch) error {
 	return nil
 }
 
-func (e *Engine) pumpBatches() {
+func (e *Engine) pumpBatches() { e.pumpBatchRequests(e.book.SetRequest) }
+
+func (e *Engine) pumpBatchRequests(setRequest func(state.PRKey, state.Request) error) {
 	if e.shutdown || e.recoveryFailed {
 		return
 	}
@@ -104,12 +126,21 @@ func (e *Engine) pumpBatches() {
 		}
 		e.publishSnapshot("")
 	}
+	// Flush the exact error, even while paused or signed out. The queued claim
+	// is already durable, so retrying SetRequest would risk duplicate work.
+	for _, b := range e.batches {
+		if b.pendingErrorID != "" {
+			if err := e.saveBatch(b); err != nil {
+				e.logf("save retry failure: %v", err)
+			}
+		}
+	}
 	now := e.clock.Now()
 	if e.me == "" || now.Before(e.nextBatch) {
 		return
 	}
 	for _, b := range e.batches {
-		if b.Stopped {
+		if b.Stopped || b.pendingErrorID != "" {
 			continue
 		}
 		for n := range b.Items {
@@ -149,8 +180,9 @@ func (e *Engine) pumpBatches() {
 			}
 			e.nextBatch = now.Add(batchStartInterval)
 			req := state.Request{ID: i.RequestID, Head: i.Head, Params: i.Params, RequestedAt: now, Via: "batch_retry", BatchAccount: b.Commit.Account, BatchAttemptID: i.AttemptID}
-			if err := e.book.SetRequest(i.Key, req); err != nil {
+			if err := setRequest(i.Key, req); err != nil {
 				i.Status, i.Reason = "error", err.Error()
+				b.pendingErrorID = i.RequestID
 				if saveErr := e.saveBatch(b); saveErr != nil {
 					e.logf("save retry failure: %v", saveErr)
 				}

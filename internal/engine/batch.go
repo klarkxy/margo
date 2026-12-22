@@ -67,10 +67,11 @@ type BatchProgress struct {
 }
 
 type retryBatch struct {
-	pendingSkips map[int]string
-	Commit       BatchCommit
-	Items        []BatchItem
-	Stopped      bool
+	pendingErrorID string
+	pendingSkips   map[int]string
+	Commit         BatchCommit
+	Items          []BatchItem
+	Stopped        bool
 }
 
 func (e *Engine) PreviewBatchRetry(ctx context.Context, f BatchFilter) (BatchPreview, error) {
@@ -245,6 +246,11 @@ func (e *Engine) batchProgress(b *retryBatch) BatchProgress {
 	p := BatchProgress{BatchID: b.Commit.BatchID, Account: b.Commit.Account, Stopped: b.Stopped, Done: true, Items: slices.Clone(b.Items)}
 	for n := range p.Items {
 		i := &p.Items[n]
+		if b.pendingErrorID != "" && i.RequestID == b.pendingErrorID {
+			i.Status, i.Reason = "deferred", "storage"
+			p.Done = false
+			continue
+		}
 		if i.Status != "deferred" && i.Status != "queued" {
 			continue
 		}
