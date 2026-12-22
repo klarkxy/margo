@@ -8,6 +8,61 @@ import (
 	"github.com/klarkxy/margo/internal/agent"
 )
 
+type ptcSize struct{ keys, bytes int }
+
+// Count growth above durable snapshots. A shrink only frees space after save,
+// since a failed save must still be able to restore the old values.
+func (c *checkpointCoordinator) fitsPTCLocked(name string, size ptcSize) bool {
+	for branch, other := range c.cp.InProgressAgents {
+		if branch != name {
+			k, n := other.PTC.Size()
+			size.keys += k
+			size.bytes += n
+		}
+	}
+	for branch, extra := range c.ptcGrowth {
+		if branch != name {
+			size.keys += extra.keys
+			size.bytes += extra.bytes
+		}
+	}
+	return size.keys <= agent.MaxReviewKeys && size.bytes <= agent.MaxReviewBytes
+}
+
+func (c *checkpointCoordinator) reservePTC(name string, keys, bytes int) (func(bool), error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, agent.ErrPTCTurn
+	}
+	if !c.fitsPTCLocked(name, ptcSize{keys, bytes}) {
+		return nil, agent.ErrPTCQuota
+	}
+	oldKeys, oldBytes := c.cp.InProgressAgents[name].PTC.Size()
+	prior := c.ptcGrowth[name]
+	growth := ptcSize{max(0, keys-oldKeys), max(0, bytes-oldBytes)}
+	if c.ptcGrowth == nil {
+		c.ptcGrowth = make(map[string]ptcSize)
+	}
+	// Keep the previous call's reservation until this delivery succeeds.
+	c.ptcGrowth[name] = ptcSize{max(prior.keys, growth.keys), max(prior.bytes, growth.bytes)}
+	return func(ok bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if ok {
+			c.ptcGrowth[name] = growth
+		} else {
+			c.ptcGrowth[name] = prior
+		}
+	}, nil
+}
+
+func (c *checkpointCoordinator) releasePTC(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.ptcGrowth, name)
+}
+
 // beginPTC is the opt-in companion to agentHooks. Use the returned accept
 // function instead of the ordinary checkpoint callback for this turn.
 // Permissions is a stable host identity for the effective read scope.
@@ -53,14 +108,7 @@ func (c *checkpointCoordinator) beginPTC(name string, base int, endpoint, permis
 			return agent.ErrPTCTurn
 		}
 		keys, size := snapshot.Size()
-		for branch, other := range c.cp.InProgressAgents {
-			if branch != name {
-				k, n := other.PTC.Size()
-				keys += k
-				size += n
-			}
-		}
-		if keys > agent.MaxReviewKeys || size > agent.MaxReviewBytes {
+		if !c.fitsPTCLocked(name, ptcSize{keys, size}) {
 			return agent.ErrPTCQuota
 		}
 		next.PTC = snapshot
@@ -73,6 +121,7 @@ func (c *checkpointCoordinator) beginPTC(name string, base int, endpoint, permis
 		if err := c.saveLocked(ctx, &candidate); err != nil {
 			return err
 		}
+		delete(c.ptcGrowth, name)
 		c.cp = candidate
 		return nil
 	}

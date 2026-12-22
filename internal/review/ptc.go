@@ -84,9 +84,10 @@ func writeToolContract(write func(string), enabled bool) {
 // and availability are shared across the review.
 type scriptTool struct {
 	ptcExecutor
-	tx     *agent.PTCTurn
-	call   int
-	commit func()
+	tx      *agent.PTCTurn
+	call    int
+	finish  func(bool)
+	reserve func(int, int) (func(bool), error)
 }
 
 func (*scriptTool) Name() string { return "run_code" }
@@ -100,10 +101,10 @@ func (*scriptTool) Call(context.Context, json.RawMessage) (string, error) {
 	return "", errors.New("run_code requires a read host")
 }
 func (t *scriptTool) FinishPTCCall(accepted bool) {
-	if accepted && t.commit != nil {
-		t.commit()
+	if t.finish != nil {
+		t.finish(accepted)
+		t.finish = nil
 	}
-	t.commit = nil
 }
 
 func (t *scriptTool) ExecutePTC(ctx context.Context, args json.RawMessage, h ptcworker.Host) (ptc.Result, error) {
@@ -112,12 +113,12 @@ func (t *scriptTool) ExecutePTC(ctx context.Context, args json.RawMessage, h ptc
 	}
 	t.call++
 	var result ptc.Result
-	commit, hint, err := t.tx.StageCall(ctx, t.call, func(ctx context.Context, state map[string]json.RawMessage) (ptc.Result, error) {
+	finish, hint, err := t.tx.StageCall(ctx, t.call, t.reserve, func(ctx context.Context, state map[string]json.RawMessage) (ptc.Result, error) {
 		var err error
 		result, err = t.Execute(ctx, args, h, state)
 		return result, err
 	})
-	t.commit = commit
+	t.finish = finish
 	result.Missing = hint != ""
 	return result, err
 }
@@ -126,10 +127,15 @@ func (o Options) runAgent(ctx context.Context, cp *checkpointCoordinator, name s
 	if o.executor == nil {
 		return agent.Run(ctx, client, cfg, initial)
 	}
+	quota := cp
 	if cfg.OnCheckpoint == nil {
 		cp = openCheckpoint(nil, o.sessionID, cfg.CheckpointModel, false)
 	}
-	tool := &scriptTool{ptcExecutor: o.executor}
+	if quota == nil {
+		quota = cp
+	}
+	defer quota.releasePTC(name)
+	tool := &scriptTool{ptcExecutor: o.executor, reserve: func(keys, bytes int) (func(bool), error) { return quota.reservePTC(name, keys, bytes) }}
 	cfg.Tools = append(slices.Clip(cfg.Tools), tool)
 	var accept func(context.Context, agent.TurnCheckpoint) error
 	begin := func(turn int) {
@@ -142,11 +148,8 @@ func (o Options) runAgent(ctx context.Context, cp *checkpointCoordinator, name s
 			return
 		}
 		err := accept(ctx, next)
-		if errors.Is(err, agent.ErrPTCQuota) {
-			begin(next.CompletedTurns)
-			if accept != nil {
-				err = accept(ctx, next)
-			}
+		if err != nil && quota == cp {
+			cp.releasePTC(name)
 		}
 		if err != nil && cfg.Logger != nil {
 			cfg.Logger.Log("ptc_checkpoint_failed", map[string]any{"turn": next.CompletedTurns, "quota": errors.Is(err, agent.ErrPTCQuota)})

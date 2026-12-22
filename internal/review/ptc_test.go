@@ -410,14 +410,34 @@ func TestPTCRejectedDeliveryRollback(t *testing.T) {
 	}
 }
 
+func fillPTCExceptLastKey(t *testing.T, c *checkpointCoordinator) {
+	t.Helper()
+	// Other branches leave exactly one key for this agent.
+	for i := range 4 {
+		tx, accept := startPTC(t, c, fmt.Sprint(i))
+		n := 64
+		if i == 3 {
+			n--
+		}
+		runPTC(t, tx, 1, fmt.Sprintf(`for(let i=0;i<%d;i++)store(String(i),0);emit(0)`, n), "0")
+		if err := accept(t.Context(), ptcCP(1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestPTCSameTurnRecovery(t *testing.T) {
 	for _, tc := range []struct{ name, code, reason string }{
+		{"reviewQuota", `store('k',9);store('extra',2);emit(true)`, "storage"},
 		{"budget", `store('k',99);emit(true)`, "budget"},
 		{"delivery", `store('k',99);emit('\u0000')`, "binary"},
 		{"missingEmit", `store('k',99)`, "emit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o := Options{PTC: true}
+			if tc.name == "reviewQuota" {
+				o.PTCSession = &PTCSession{executor: &rejectedOutput{}}
+			}
 			if tc.name == "budget" {
 				o.PTCSession = &PTCSession{executor: &rejectedOutput{raw: json.RawMessage(`"` + strings.Repeat("x", 1<<20) + `"`)}}
 			}
@@ -429,6 +449,9 @@ func TestPTCSameTurnRecovery(t *testing.T) {
 			}
 			store := NewCheckpointStore(t.TempDir())
 			key := strings.Repeat("f", 64)
+			if tc.name == "reviewQuota" {
+				fillPTCExceptLastKey(t, openCheckpoint(store, key, "a", false))
+			}
 			run := func(scripts ...string) []llm.Part {
 				t.Helper()
 				c := openCheckpoint(store, key, "a", false)
@@ -474,6 +497,103 @@ func TestPTCSameTurnRecovery(t *testing.T) {
 			if got := run(load)[0].ToolResult; got.IsError || !strings.HasSuffix(got.Content, "\n1\n") {
 				t.Fatalf("resume: %+v", got)
 			}
+		})
+	}
+}
+
+type quotaLogger struct{ failures int }
+
+func (l *quotaLogger) Log(kind string, _ any) {
+	if kind == "ptc_checkpoint_failed" {
+		l.failures++
+	}
+}
+
+func TestPTCReviewQuotaReceipt(t *testing.T) {
+	for _, failSave := range []bool{false, true} {
+		t.Run(fmt.Sprintf("saveFailure=%t", failSave), func(t *testing.T) {
+			dir := t.TempDir()
+			store := NewCheckpointStore(dir)
+			key := strings.Repeat("d", 64)
+			c := openCheckpoint(store, key, "a", false)
+			fillPTCExceptLastKey(t, c)
+			logger := &quotaLogger{}
+			o := Options{executor: &rejectedOutput{}}
+			run := func(restart bool) {
+				resume, save := c.agentHooks("one", 0, "a")
+				cfg := agent.RunConfig{Model: "a", CheckpointModel: "a", Resume: resume, OnCheckpoint: save, Logger: logger}
+				step := 0
+				client := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+					step++
+					last := req.Messages[len(req.Messages)-1].Parts[0].ToolResult
+					call := func(code string) []llm.Event {
+						args, _ := json.Marshal(ptc.Request{Code: code})
+						return ptcCall(fmt.Sprint(len(req.Messages)), "run_code", string(args))
+					}
+					if restart && step == 1 {
+						return call(`emit([load('k'),load('extra')===undefined])`)
+					}
+					if !restart {
+						switch step {
+						case 1:
+							return call(`store('k',1);emit(true)`)
+						case 2:
+							if last.IsError {
+								t.Fatal(last)
+							}
+							if failSave {
+								c.store = NewCheckpointStore(filepath.Join(dir, key+".json"))
+							}
+							return call(`store('k',9);store('extra',2);emit('false success')`)
+						case 3:
+							c.store = store
+							saved, err := store.Load(key)
+							if err != nil || saved == nil {
+								t.Fatal(err)
+							}
+							prior := saved.InProgressAgents["one"]
+							if failSave {
+								if prior.CompletedTurns != 1 {
+									t.Fatal("failed save advanced checkpoint")
+								}
+							} else {
+								if prior.CompletedTurns != 2 {
+									t.Fatal("quota rejection not persisted")
+								}
+								receipt := prior.Messages[len(prior.Messages)-1].Parts[0].ToolResult
+								if receipt == nil || !receipt.IsError || !strings.Contains(receipt.Content, "storage") {
+									t.Fatalf("saved receipt: %+v", receipt)
+								}
+							}
+							if !last.IsError || !strings.Contains(last.Content, "native") || !strings.Contains(last.Content, "storage") || strings.Contains(last.Content, "false success") {
+								t.Errorf("quota receipt: %+v", last)
+							}
+							return call(`emit([load('k'),load('extra')===undefined])`)
+						}
+					}
+					if last.IsError || !strings.HasSuffix(last.Content, "\n[1,true]\n") {
+						t.Fatalf("restart=%t: %+v", restart, last)
+					}
+					return terminalEvents("", "done")
+				}}
+				if _, err := o.runAgent(t.Context(), c, "one", client, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run(false)
+			wantFailures := 0
+			if failSave {
+				wantFailures = 1
+			}
+			if logger.failures != wantFailures {
+				t.Fatalf("save failures %d", logger.failures)
+			}
+			c = openCheckpoint(store, key, "a", false)
+			cp := c.cp.InProgressAgents["one"]
+			if cp.CompletedTurns != 3 || cp.ToolCalls["run_code"] != 3 || cp.PTC == nil || string(cp.PTC.Values["k"]) != "1" {
+				t.Fatalf("saved: %+v", cp)
+			}
+			run(true)
 		})
 	}
 }

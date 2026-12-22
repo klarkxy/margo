@@ -312,6 +312,7 @@ func writeCheckpointDiff(writePart func(string), set *diff.Set) {
 }
 
 type checkpointCoordinator struct {
+	ptcGrowth            map[string]ptcSize
 	outputs              *agent.OutputStore
 	retained             map[string]agent.ResultSource
 	discussionIncomplete func() bool

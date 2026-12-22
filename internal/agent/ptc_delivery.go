@@ -238,6 +238,9 @@ func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, 
 	}
 	d.finished = true
 	if runErr != nil || ctx.Err() != nil {
+		if errors.Is(runErr, ErrPTCQuota) {
+			return fail("PTC storage quota exceeded. No writes from this call were accepted. Continue with native tools or emit without storing.")
+		}
 		if errors.Is(runErr, ptcworker.ErrNoEmit) {
 			return fail("PTC requires an explicit emit(value). Retry with emit or use native tools.")
 		}

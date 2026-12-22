@@ -93,7 +93,7 @@ func BeginPTCTurn(input, branch, endpoint, permissions string, turn int, resume 
 
 // StageCall consumes a call number even on failure. The candidate shares the
 // immutable input snapshot and replaces it only after successful delivery.
-func (t *PTCTurn) StageCall(ctx context.Context, call int, run func(context.Context, map[string]json.RawMessage) (ptc.Result, error)) (func(), string, error) {
+func (t *PTCTurn) StageCall(ctx context.Context, call int, reserve func(int, int) (func(bool), error), run func(context.Context, map[string]json.RawMessage) (ptc.Result, error)) (func(bool), string, error) {
 	t.mu.Lock()
 	if t.next == 0 || t.next != call {
 		t.mu.Unlock()
@@ -106,10 +106,16 @@ func (t *PTCTurn) StageCall(ctx context.Context, call int, run func(context.Cont
 	if err != nil {
 		return nil, hint, err
 	}
-	return func() {
+	finish, err := reserve(candidate.state.Size())
+	if err != nil {
+		return nil, hint, err
+	}
+	return func(accepted bool) {
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		if t.next == call+1 && ctx.Err() == nil {
+		accepted = accepted && t.next == call+1 && ctx.Err() == nil
+		finish(accepted)
+		if accepted {
 			t.state = candidate.state
 		}
 	}, hint, nil
