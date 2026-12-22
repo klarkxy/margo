@@ -161,40 +161,85 @@ func TestBatchRetryRevalidate(t *testing.T) {
 }
 
 func TestBatchRetryInterruptedDoesNotReplay(t *testing.T) {
-	h := newHarness(t)
-	now := h.clock.Now()
-	k := state.NewPRKey("o", "bad", 2)
-	req := state.Request{ID: "claimed", Head: "abc", BatchAccount: "me", BatchAttemptID: "failure", Via: "batch_retry", RequestedAt: now}
-	if err := h.book.SetRequest(k, req); err != nil {
-		t.Fatal(err)
-	}
-	c := BatchCommit{Account: "me", All: true, PreviewID: "saved", BatchID: "once"}
-	if err := h.engine.saveBatch(&retryBatch{Commit: c, Items: []BatchItem{{Key: k, Head: req.Head, Status: "queued", RequestID: req.ID, AttemptID: req.BatchAttemptID}}}); err != nil {
-		t.Fatal(err)
-	}
-	for _, ev := range []state.AttemptEvent{
-		{Ev: state.EvPreflightFailed, ID: req.BatchAttemptID, At: now.Add(-time.Hour), PR: k.String(), Head: req.Head, Outcome: state.OutcomeFailed},
-		{Ev: state.EvStarted, ID: "started", At: now, PR: k.String(), Head: req.Head, RequestID: req.ID, Trigger: req.Via},
+	for _, tc := range []struct {
+		name, trigger string
+		retry         int
+		batch         bool
+	}{
+		{"manual_control", "manual", policy.MaxRetries, false},
+		{"manual_interrupted", "manual", policy.MaxRetries, true},
+		{"exhausted_watch", "watch", policy.MaxRetries, true},
+		{"pending_watch", "watch", 0, true},
 	} {
-		if err := h.store.AppendAttempt(ev); err != nil {
-			t.Fatal(err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			now := h.clock.Now()
+			k := state.NewPRKey("o", "bad", 2)
+			req := state.Request{ID: "claimed", Head: "abc", BatchAccount: "me", BatchAttemptID: "failure", Via: "batch_retry", RequestedAt: now}
+			c := BatchCommit{Account: "me", All: true, PreviewID: "saved", BatchID: "once"}
+			failedAt := now.Add(-20 * time.Second)
+			events := []state.AttemptEvent{
+				{Ev: state.EvStarted, ID: req.BatchAttemptID, At: failedAt.Add(-time.Minute), PR: k.String(), Head: req.Head, Trigger: tc.trigger, Retry: tc.retry},
+				{Ev: state.EvFinished, ID: req.BatchAttemptID, At: failedAt, PR: k.String(), Head: req.Head, Outcome: state.OutcomeFailed, ErrorClass: "github_transient"},
+			}
+			if tc.batch {
+				if err := h.book.SetRequest(k, req); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.engine.saveBatch(&retryBatch{Commit: c, Items: []BatchItem{{Key: k, Head: req.Head, Status: "queued", RequestID: req.ID, AttemptID: req.BatchAttemptID}}}); err != nil {
+					t.Fatal(err)
+				}
+				events = append(events, state.AttemptEvent{Ev: state.EvStarted, ID: "started", At: now, PR: k.String(), Head: req.Head, RequestID: req.ID, Trigger: req.Via})
+			}
+			for _, ev := range events {
+				if err := h.store.AppendAttempt(ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.cfg.Watch.AutoPost = true
+			h.watcher.results = []watch.Result{pullResult("o/bad", "o", "bad", openPull(2, "me", "abc")), pullResult("o/bad", "o", "bad", openPull(2, "me", "def"))}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			if tc.batch {
+				p, err := h.engine.CommitBatchRetry(h.ctx, c)
+				if err != nil || !p.Done || p.Items[0].Reason != state.OutcomeInterrupted || h.book.Request(k) != nil {
+					t.Fatalf("recovered: %+v %v", p, err)
+				}
+				v, ok := h.engine.Attempt("started")
+				if !ok || v.Trigger != policy.TriggerBatchRetry {
+					t.Fatalf("trigger changed: %+v", v)
+				}
+			}
+			if tc.retry == 0 {
+				h.advance(failedAt.Add(policy.Backoff(1)).Sub(now) - time.Millisecond)
+				h.expectNoStart()
+				h.advance(time.Millisecond)
+				if a := h.awaitStarted(); a.Trigger != policy.TriggerWatch || a.Retry != 1 || a.RequestID != "" {
+					t.Fatal(a)
+				}
+				return
+			}
+			h.advance(6 * time.Minute)
+			select {
+			case a := <-h.exec.started:
+				t.Errorf("extra start %s retry=%d", a.Trigger, a.Retry)
+				h.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "bad", 2, "abc")})
+			case <-time.After(200 * time.Millisecond):
+			}
+			select {
+			case id := <-h.publisher.posts:
+				t.Fatalf("unexpected publish %s", id)
+			case <-time.After(50 * time.Millisecond):
+			}
+			h.advance(4 * time.Minute)
+			h.releasePoll()
+			h.advance(5 * time.Minute)
+			if next := h.awaitStarted(); next.Head != "def" || next.Trigger != policy.TriggerWatch || next.Retry != 0 {
+				t.Fatal(next)
+			}
+		})
 	}
-	h.cfg.Watch.AutoPost = true
-	h.watcher.results = []watch.Result{pullResult("o/bad", "o", "bad", openPull(2, "me", "abc"))}
-	h.start()
-	defer h.stop()
-	h.releasePoll()
-	h.advance(10 * time.Second)
-	p, err := h.engine.CommitBatchRetry(h.ctx, c)
-	if err != nil || !p.Done || p.Items[0].Reason != state.OutcomeInterrupted || h.book.Request(k) != nil {
-		t.Fatalf("recovered: %+v %v", p, err)
-	}
-	v, ok := h.engine.Attempt("started")
-	if !ok || v.Trigger != policy.TriggerBatchRetry {
-		t.Fatalf("trigger changed: %+v", v)
-	}
-	h.expectNoStart()
 }
 
 func TestBatchRetryExpiryAndReservation(t *testing.T) {

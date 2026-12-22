@@ -502,11 +502,11 @@ func Decide(in Input) Decision {
 	headAttempts := attemptsOnHead(in.Attempts, head, false)
 	headSeq := analyzeSequence(headAttempts)
 	watchSeq := analyzeSequence(attemptsOnHead(headAttempts, head, true))
-	// A failed batch item can neither create a watch retry nor consume one.
+	// Failed or interrupted batch items cannot create or consume watch retries.
 	// Only an existing watch sequence owns the retry ordinal and deadline.
 	if n := len(headAttempts); n > 0 {
 		last := headAttempts[n-1]
-		if last.Trigger == TriggerBatchRetry && (last.Outcome == state.OutcomeFailed || last.Outcome == state.OutcomeTimedOut) {
+		if last.Trigger == TriggerBatchRetry && (last.Outcome == state.OutcomeFailed || last.Outcome == state.OutcomeTimedOut || last.Outcome == state.OutcomeInterrupted) {
 			headSeq = watchSeq
 			if watchSeq.neutral {
 				headSeq = seqAnalysis{terminal: true, outcome: last.Outcome}
