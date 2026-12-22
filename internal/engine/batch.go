@@ -185,36 +185,59 @@ func (e *Engine) StopBatchRetry(ctx context.Context, id string) (BatchProgress, 
 				return BatchProgress{}, err
 			}
 		}
-		if err := e.clearStopped(b); err != nil {
-			return BatchProgress{}, err
-		}
+		err := e.clearStopped(b)
+		e.armBatchTimer()
 		e.publishSnapshot("")
-		return e.batchProgress(b), nil
+		return e.batchProgress(b), err
 	})
 }
 
 func (e *Engine) clearStopped(b *retryBatch) error {
+	var first error
 	for _, i := range b.Items {
 		if i.Status != "queued" {
 			continue
 		}
-		pr := e.prs[i.Key]
-		r := e.book.Request(i.Key)
-		if r == nil || r.ID != i.RequestID || (pr != nil && pr.running != nil) {
-			continue
-		}
-		if err := e.book.ClearRequest(i.Key); err != nil {
-			return err
-		}
-		if pr != nil && e.haveConfig {
-			pr.cancelDetail()
-			pr.cancelChecks()
-			pr.dirty = true
-			pr.ready = false
-			e.applyDecision(pr, policy.Decide(e.input(pr, e.clock.Now())), e.clock.Now())
+		if err := e.clearBatchRequest(i.Key, i.RequestID); err != nil && first == nil {
+			first = err
 		}
 	}
-	return nil
+	return first
+}
+
+// The durable stop fences the exact request until its PR document is writable.
+func (e *Engine) clearBatchRequest(key state.PRKey, id string) error {
+	r := e.book.Request(key)
+	if r == nil || r.ID != id || r.Via != string(policy.TriggerBatchRetry) {
+		if e.batchCleanup[key] == id {
+			delete(e.batchCleanup, key)
+		}
+		return nil
+	}
+	pr := e.prs[key]
+	if pr != nil && pr.running != nil && pr.running.attempt.RequestID == id {
+		return nil
+	}
+	if pr != nil && pr.running == nil {
+		pr.cancelDetail()
+		pr.cancelChecks()
+		pr.dirty = true
+		pr.ready = false
+	}
+	err := e.book.ClearRequest(key)
+	if err != nil {
+		if e.batchCleanup == nil {
+			e.batchCleanup = make(map[state.PRKey]string)
+		}
+		e.batchCleanup[key] = id
+	} else {
+		delete(e.batchCleanup, key)
+	}
+	if pr != nil && e.haveConfig && pr.running == nil {
+		now := e.clock.Now()
+		e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
+	}
+	return err
 }
 
 func (e *Engine) batchProgress(b *retryBatch) BatchProgress {
@@ -240,6 +263,13 @@ func (e *Engine) batchProgress(b *retryBatch) BatchProgress {
 			}
 			if i.Status == "finished" {
 				continue
+			}
+			if b.Stopped && e.batchCleanup[i.Key] == i.RequestID {
+				if r := e.book.Request(i.Key); r != nil && r.ID == i.RequestID {
+					i.Status, i.Reason = "deferred", "storage"
+					p.Done = false
+					continue
+				}
 			}
 			if !b.Stopped {
 				if r := e.book.Request(i.Key); r == nil || r.ID != i.RequestID {

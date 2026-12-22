@@ -105,3 +105,16 @@ func TestBatchFailurePreservesWatchBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchTerminalEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		trigger       Trigger
+		outcome, want string
+	}{{TriggerWatch, state.OutcomeInterrupted, "prior"}, {TriggerWatch, state.OutcomeFailed, "prior"}, {TriggerManual, state.OutcomeInterrupted, "prior"}, {TriggerManual, state.OutcomeFailed, "batch"}} {
+		in := baseInput()
+		in.Attempts = []AttemptSummary{{ID: "prior", Head: in.Pull.HeadSHA, Trigger: tc.trigger, Retry: MaxRetries, Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient}, {ID: "batch", Head: in.Pull.HeadSHA, Trigger: TriggerBatchRetry, Outcome: tc.outcome, ErrorClass: ErrClassGitHubTransient}}
+		if d := Decide(in); d.Reason != ReasonFailed || d.FailedAttemptID != tc.want {
+			t.Fatalf("%+v: %+v", tc, d)
+		}
+	}
+}

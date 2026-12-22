@@ -225,6 +225,7 @@ type tokenSpend struct {
 }
 
 type Engine struct {
+	batchCleanup   map[state.PRKey]string
 	batches        map[string]*retryBatch
 	previews       map[string]BatchPreview
 	batchTimer     func() bool

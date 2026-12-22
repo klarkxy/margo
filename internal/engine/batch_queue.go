@@ -43,7 +43,7 @@ func (e *Engine) restoreBatches() error {
 		}
 		if b.Stopped {
 			if err = e.clearStopped(&b); err != nil {
-				return err
+				e.logf("retry stopped batch cleanup: %v", err)
 			}
 		}
 		e.batches[b.Commit.BatchID] = &b
@@ -69,17 +69,10 @@ func (e *Engine) armBatchTimer() {
 	if e.shutdown || e.recoveryFailed || e.batchTimer != nil {
 		return
 	}
-	for _, b := range e.batches {
-		if b.Stopped {
-			continue
-		}
-		for _, i := range b.Items {
-			if i.Status == "deferred" {
-				e.batchTimer = e.clock.AfterFunc(batchStartInterval, func() { e.send(func() { e.batchTimer = nil; e.pumpBatches() }) })
-				return
-			}
-		}
+	if len(e.batchCleanup) == 0 && len(e.deferredAttempts()) == 0 {
+		return
 	}
+	e.batchTimer = e.clock.AfterFunc(batchStartInterval, func() { e.send(func() { e.batchTimer = nil; e.pumpBatches() }) })
 }
 
 // Keep skip decisions across write failures even if the conflicting request
@@ -103,6 +96,14 @@ func (e *Engine) pumpBatches() {
 		return
 	}
 	defer e.armBatchTimer()
+	if len(e.batchCleanup) > 0 {
+		for key, id := range e.batchCleanup {
+			if err := e.clearBatchRequest(key, id); err != nil {
+				e.logf("retry stopped request %s: %v", key, err)
+			}
+		}
+		e.publishSnapshot("")
+	}
 	now := e.clock.Now()
 	if e.me == "" || now.Before(e.nextBatch) {
 		return

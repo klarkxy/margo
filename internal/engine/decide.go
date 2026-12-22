@@ -214,6 +214,9 @@ func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 }
 
 func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
+	if d.Trigger == policy.TriggerBatchRetry && d.RequestID != "" && e.batchCleanup[pr.key] == d.RequestID {
+		d = policy.Decision{Action: policy.ActionWait, Reason: policy.ReasonPersistenceFailed}
+	}
 	if !d.NeedChecks && pr.checksCancel != nil {
 		pr.cancelChecks()
 	}
