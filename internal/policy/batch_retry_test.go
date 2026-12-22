@@ -69,3 +69,39 @@ func TestBatchRetryTerminal(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchFailurePreservesWatchBudget(t *testing.T) {
+	for retry := -1; retry <= MaxRetries; retry++ {
+		in := baseInput()
+		prior := AttemptSummary{ID: "prior", Head: "abc123", Trigger: TriggerWatch, Retry: retry, Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient, FinishedAt: in.Now.Add(-20 * time.Second)}
+		if retry < 0 {
+			prior.Trigger = TriggerManual
+			prior.Retry = 0
+		}
+		in.Attempts = []AttemptSummary{prior, {ID: "batch", RequestID: "req", Head: "ABC123", Trigger: TriggerBatchRetry, Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient, FinishedAt: in.Now}}
+		in.LastFinishedID = "batch"
+		in.Request = &state.Request{ID: "req", Via: string(TriggerBatchRetry), BatchAttemptID: prior.ID, BatchAccount: in.Me, Head: prior.Head}
+		for _, clear := range []bool{true, false} {
+			d := Decide(in)
+			if d.ClearRequest != clear {
+				t.Fatal(d)
+			}
+			if retry < 0 || retry == MaxRetries {
+				if d.Action != ActionIdle || d.Reason != ReasonFailed {
+					t.Fatalf("retry=%d: %+v", retry, d)
+				}
+			} else {
+				due := prior.FinishedAt.Add(Backoff(retry + 1))
+				if d.Action != ActionWait || d.Reason != ReasonRetryBackoff || d.Retry != retry+1 || !d.At.Equal(due) {
+					t.Fatalf("retry=%d want due %v: %+v", retry, due, d)
+				}
+				ready := in
+				ready.Now = due
+				if d := Decide(ready); d.Action != ActionRun || d.Trigger != TriggerWatch || d.Retry != retry+1 || d.RequestID != "" {
+					t.Fatalf("retry=%d: %+v", retry, d)
+				}
+			}
+			in.Request = nil
+		}
+	}
+}

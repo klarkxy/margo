@@ -310,11 +310,6 @@ func analyzeSequence(seq []AttemptSummary) seqAnalysis {
 	case state.OutcomeSucceeded:
 		return seqAnalysis{terminal: true, outcome: last.Outcome}
 	case state.OutcomeFailed:
-		// A batch item is one explicit attempt. Its failure must not create
-		// a fresh watch sequence after request cleanup or journal replay.
-		if last.Trigger == TriggerBatchRetry {
-			return seqAnalysis{terminal: true, outcome: last.Outcome}
-		}
 		// While verification is pending Decide holds the request. A later
 		// open observation must not reset the same head/request's retry budget.
 		// too_large and refused are settled per head: the same head is not
@@ -504,8 +499,20 @@ func Decide(in Input) Decision {
 	}
 
 	lowerHead := strings.ToLower(head)
-	headSeq := analyzeSequence(attemptsOnHead(in.Attempts, head, false))
-	watchSeq := analyzeSequence(attemptsOnHead(in.Attempts, head, true))
+	headAttempts := attemptsOnHead(in.Attempts, head, false)
+	headSeq := analyzeSequence(headAttempts)
+	watchSeq := analyzeSequence(attemptsOnHead(headAttempts, head, true))
+	// A failed batch item can neither create a watch retry nor consume one.
+	// Only an existing watch sequence owns the retry ordinal and deadline.
+	if n := len(headAttempts); n > 0 {
+		last := headAttempts[n-1]
+		if last.Trigger == TriggerBatchRetry && (last.Outcome == state.OutcomeFailed || last.Outcome == state.OutcomeTimedOut) {
+			headSeq = watchSeq
+			if watchSeq.neutral {
+				headSeq = seqAnalysis{terminal: true, outcome: last.Outcome}
+			}
+		}
+	}
 	if in.Doc.ReviewedHeads[lowerHead] ||
 		(headSeq.terminal && headSeq.outcome == state.OutcomeSucceeded) ||
 		(headSeq.neutral && watchSeq.terminal && watchSeq.outcome == state.OutcomeSucceeded) {

@@ -223,12 +223,20 @@ func TestBatchRetryExpiryAndReservation(t *testing.T) {
 }
 
 func TestBatchRetryTerminalAcrossRestart(t *testing.T) {
-	for _, outcome := range []string{state.OutcomeFailed, state.OutcomeSucceeded} {
-		t.Run(outcome, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, trigger, outcome string
+		retry                  int
+	}{
+		{"exhausted", "watch", state.OutcomeFailed, policy.MaxRetries},
+		{"no_watch", "manual", state.OutcomeFailed, 0},
+		{"private_draft", "watch", state.OutcomeSucceeded, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome := tc.outcome
 			q := newPrepareQueue(t, nil, false)
 			q.online.Store(true)
 			k := state.NewPRKey("o", "bad", 2)
-			ev := state.AttemptEvent{Ev: state.EvPreflightFailed, ID: "exhausted", PR: k.String(), Head: "abc", At: q.clock.Now().Add(-time.Hour), Trigger: "watch", Retry: policy.MaxRetries, Outcome: state.OutcomeFailed, ErrorClass: "github_transient"}
+			ev := state.AttemptEvent{Ev: state.EvPreflightFailed, ID: "prior", PR: k.String(), Head: "abc", At: q.clock.Now().Add(-time.Hour), Trigger: tc.trigger, Retry: tc.retry, Outcome: state.OutcomeFailed, ErrorClass: "github_transient"}
 			if err := q.engine.call(q.ctx, func() error {
 				q.engine.cfg.Watch.AutoPost = true
 				if err := q.store.AppendAttempt(ev); err != nil {
@@ -295,6 +303,74 @@ func TestBatchRetryTerminalAcrossRestart(t *testing.T) {
 			h.releasePoll()
 			h.advance(5 * time.Minute)
 			if next := h.awaitStarted(); next.Head != "def" || next.Trigger != policy.TriggerWatch || next.Retry != 0 {
+				t.Fatal(next)
+			}
+		})
+	}
+}
+
+func TestBatchFailurePreservesWatchDeadline(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			q := newPrepareQueue(t, nil, false)
+			q.online.Store(true)
+			k := state.NewPRKey("o", "bad", 2)
+			ev := state.AttemptEvent{Ev: state.EvPreflightFailed, ID: "initial", PR: k.String(), Head: "abc", At: q.clock.Now().Add(-20 * time.Second), Trigger: "watch", Outcome: state.OutcomeFailed, ErrorClass: "github_transient"}
+			if err := q.engine.call(q.ctx, func() error {
+				q.engine.cfg.Watch.AutoPost = true
+				if err := q.store.AppendAttempt(ev); err != nil {
+					return err
+				}
+				q.engine.indexPreflightFailure(q.engine.pr(k), ev)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			p, err := q.engine.PreviewBatchRetry(q.ctx, BatchFilter{})
+			if err != nil || p.Verify != 1 {
+				t.Fatalf("preview %+v %v", p, err)
+			}
+			c := BatchCommit{PreviewID: p.ID, Account: p.Account, BatchID: "pending", All: true}
+			if _, err = q.engine.CommitBatchRetry(q.ctx, c); err != nil {
+				t.Fatal(err)
+			}
+			a := q.awaitStarted()
+			if a.Trigger != policy.TriggerBatchRetry {
+				t.Fatal(a)
+			}
+			v := q.finishAndWait(a.ID, ExecResult{Err: &gh.APIError{Status: 503}})
+			if v.ErrorClass != policy.ErrClassGitHubTransient || v.Publish != nil || q.book.Request(k) != nil {
+				t.Fatal(v)
+			}
+			h := q.harness
+			if restart {
+				q.stop()
+				h = newHarness(t)
+				h.engine.store = q.store
+				h.book, err = state.OpenBook(q.store, h.clock.Now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.engine.book = h.book
+				h.cfg.Watch.AutoPost = true
+				h.watcher.results = []watch.Result{pullResult("o/bad", "o", "bad", openPull(2, "me", "abc"))}
+				h.start()
+				defer h.stop()
+				h.releasePoll()
+			}
+			due := ev.At.Add(policy.Backoff(1))
+			h.advance(due.Sub(h.clock.Now()) - time.Millisecond)
+			h.expectNoStart()
+			if h.book.Request(k) != nil {
+				t.Fatal("request retained")
+			}
+			select {
+			case id := <-h.publisher.posts:
+				t.Fatalf("batch published %s", id)
+			default:
+			}
+			h.advance(time.Millisecond)
+			if next := h.awaitStarted(); next.Trigger != policy.TriggerWatch || next.Retry != 1 || next.RequestID != "" || next.Head != "abc" {
 				t.Fatal(next)
 			}
 		})
