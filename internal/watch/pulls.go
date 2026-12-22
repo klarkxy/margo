@@ -67,7 +67,17 @@ type identityPullsCache struct {
 	gh.PullsCache
 }
 
+type scanGateKey struct{}
+
+// WithScanGate lets the scan queue consult the same cooldowns as wire admission.
+func WithScanGate(ctx context.Context, gate *policy.GitHubReadGate) context.Context {
+	return context.WithValue(ctx, scanGateKey{}, gate)
+}
+
 type RepoPulls struct {
+	Metrics       gh.PullMetrics
+	RetryAt       time.Time
+	WaitReason    string
 	AttemptedAt   time.Time
 	Reviewer      string
 	Repo          string
@@ -102,7 +112,7 @@ func (w *Watcher) FetchPulls(ctx context.Context, repoCfg store.RepoConfig) Repo
 	if ghClient == nil {
 		return RepoPulls{Config: repoCfg, Repo: repo, Owner: owner, RepoName: repoName, Err: errors.New("github client not configured")}
 	}
-	ctx = w.readContext(ctx)
+	ctx = gh.WithReadLimits(ctx, w.pullTimeout, w.now)
 	w.mu.Lock()
 	reviewer := w.user
 	previous := w.discovery.scans[repo]
@@ -118,9 +128,15 @@ func (w *Watcher) FetchPulls(ctx context.Context, repoCfg store.RepoConfig) Repo
 			}
 		}
 	}
+	var metrics gh.PullMetrics
+	ctx = gh.WithPullMetrics(ctx, &metrics)
 	at := w.now()
 	pulls, updatedCache, err := ghClient.ListOpenPulls(ctx, owner, repoName, cache)
+	if metrics.Requests == 0 {
+		at = time.Time{}
+	}
 	return RepoPulls{
+		Metrics:      metrics,
 		Config:       repoCfg,
 		Repo:         repo,
 		Owner:        owner,
@@ -205,9 +221,8 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 	slices.SortFunc(queue, func(i, j int) int {
 		a, b := store.RepoKey(repos[i].Name), store.RepoKey(repos[j].Name)
 		first, second := w.discovery.scans[a], w.discovery.scans[b]
-		untriedA, untriedB := first.State == "not_attempted" || first.LastAttemptAt.IsZero(), second.State == "not_attempted" || second.LastAttemptAt.IsZero()
-		if untriedA != untriedB {
-			if untriedA {
+		if first.lastRound != second.lastRound {
+			if first.lastRound < second.lastRound {
 				return -1
 			}
 			return 1
@@ -222,6 +237,20 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 	if remaining, reset, ok := rateLimit(); ok && reset.After(w.now()) {
 		workers = min(workers, max(0, remaining-10))
 	}
+	gate, _ := ctx.Value(scanGateKey{}).(*policy.GitHubReadGate)
+	var host, identity string
+	if gate != nil && ghClient != nil {
+		host, identity = ghClient.ReadIdentity()
+		// The service serializes reads per account. Dispatch in rotation order
+		// instead of letting queued goroutines race for the last slot.
+		workers = min(workers, 1)
+	}
+	status := func(repo string) policy.GitHubReadStatus {
+		if gate == nil || ghClient == nil {
+			return policy.GitHubReadStatus{Allowed: true}
+		}
+		return gate.Check(policy.GitHubReadKey{Host: host, Identity: identity, Repo: repo, Operation: "list_pulls"})
+	}
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	for range workers {
@@ -235,7 +264,12 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 					return
 				}
 				i := queue[idx]
-				results[i] = w.FetchPulls(ctx, repos[i])
+				key := store.RepoKey(repos[i].Name)
+				if st := status(key); !st.Allowed && st.Until.After(w.now()) {
+					results[i] = RepoPulls{Repo: key, Config: repos[i], Skipped: true, WaitReason: st.Reason, RetryAt: st.Until}
+				} else {
+					results[i] = w.FetchPulls(ctx, repos[i])
+				}
 				fetched[i] = true
 			}
 		})
@@ -244,6 +278,20 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 	remaining, reset, ok := rateLimit()
 	reserved := ok && remaining <= 10 && reset.After(w.now())
 	for _, i := range queue {
+		res := &results[i]
+		if res.Err != nil || res.Skipped {
+			st := status(res.Repo)
+			res.RetryAt = st.Until
+			if errors.Is(res.Err, gh.ErrReadHeld) || res.Metrics.Requests == 0 && errors.Is(res.Err, context.DeadlineExceeded) {
+				res.Skipped, res.WaitReason = true, st.Reason
+				if res.WaitReason == "" {
+					res.WaitReason = "permit"
+				}
+			}
+			if failure, ok := gh.ReadFailureOf(res.Err); ok && failure.RetryAt.After(res.RetryAt) {
+				res.RetryAt = failure.RetryAt
+			}
+		}
 		switch {
 		case gh.IsLocalRateReserve(results[i].Err):
 			// A page was withheld locally. Retain the attempt for fair rotation.
@@ -252,13 +300,21 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 			}
 			results[i].Err = nil
 			results[i].Skipped = true
-		case errors.Is(results[i].Err, gh.ErrReadHeld):
-			results[i] = RepoPulls{Skipped: true, admissionHeld: true, Config: repos[i], Repo: store.RepoKey(repos[i].Name)}
+			res.RetryAt = reset
+		case res.Skipped:
+			if errors.Is(res.Err, gh.ErrReadHeld) {
+				// Only a busy permit with no HTTP attempt preserves the prior observation.
+				res.admissionHeld = res.Metrics.Requests == 0 && res.WaitReason == "permit" && ctx.Err() == nil
+				res.Err = nil
+			}
+			if outcome != nil && res.WaitReason == string(gh.ReadRateLimit) {
+				outcome.RateLimited(res.RetryAt, w.now())
+			}
 		case !fetched[i] && reserved:
 			if outcome != nil {
 				outcome.RateLimited(reset, w.now())
 			}
-			results[i] = RepoPulls{Skipped: true, Config: repos[i], Repo: store.RepoKey(repos[i].Name)}
+			results[i] = RepoPulls{Skipped: true, RetryAt: reset, Config: repos[i], Repo: store.RepoKey(repos[i].Name)}
 			fetched[i] = true
 		default:
 			continue

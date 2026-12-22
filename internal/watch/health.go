@@ -47,10 +47,11 @@ func (w *Watcher) Health() Health {
 }
 
 type PollOutcome struct {
-	OpenPullsErr error
-	Summary      PollSummary
-	FailedRepos  map[string]struct{}
-	Cancelled    bool
+	RoundBudget, Elapsed time.Duration
+	OpenPullsErr         error
+	Summary              PollSummary
+	FailedRepos          map[string]struct{}
+	Cancelled            bool
 }
 
 // Budget expiry preserves incremental results, but is not a successful poll.

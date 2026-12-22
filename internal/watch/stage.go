@@ -61,9 +61,11 @@ func restoreOwnerEntries[V any](staged, current map[string]V, owner string) map[
 func (w *Watcher) StageDiscovery() (*Watcher, func(*PollOutcome) bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	baseRound := w.discovery.round
 	copy := &Watcher{
+		staged: true, repoPageTimeout: w.repoPageTimeout,
 		github: w.github, now: w.now, logf: w.logf, wake: func() {}, openRepos: w.openRepos,
-		readTimeout: w.readTimeout, roundBudget: w.roundBudget, probeReserve: w.probeReserve,
+		readTimeout: w.readTimeout, pullTimeout: w.pullTimeout, roundBudget: w.roundBudget, probeReserve: w.probeReserve,
 		discovery: w.copyDiscoveryLocked(), user: w.user, initialAccessProbed: w.initialAccessProbed,
 		repoAccess: maps.Clone(w.repoAccess), discovered: maps.Clone(w.discovered),
 		discoveryAt: maps.Clone(w.discoveryAt), discoveryAuthoritative: maps.Clone(w.discoveryAuthoritative),
@@ -84,7 +86,10 @@ func (w *Watcher) StageDiscovery() (*Watcher, func(*PollOutcome) bool) {
 	return copy, func(outcome *PollOutcome) bool {
 		w.ownersMu.Lock()
 		defer w.ownersMu.Unlock()
-		if w.GitHub() != copy.github || (copy.discovery.round != nil && !copy.discovery.round.Valid()) {
+		w.mu.Lock()
+		stale := w.discovery.round != baseRound || w.github != copy.github
+		w.mu.Unlock()
+		if stale || (copy.discovery.round != nil && !copy.discovery.round.Valid()) {
 			return false
 		}
 		for owner, value := range owners.pending {
@@ -119,17 +124,21 @@ func (w *Watcher) StageDiscovery() (*Watcher, func(*PollOutcome) bool) {
 		}
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		if w.github != copy.github || (copy.discovery.round != nil && !copy.discovery.round.Valid()) {
+		if w.discovery.round != baseRound || w.github != copy.github || (copy.discovery.round != nil && !copy.discovery.round.Valid()) {
 			return false
 		}
 		if w.user != copy.user {
 			clear(w.checksCache)
 		}
 		w.user, w.initialAccessProbed = copy.user, copy.initialAccessProbed
+		w.discovery.progress.CancelExcept(copy.discovery.progress)
 		w.discovery, w.repoAccess, w.discovered = copy.discovery, copy.repoAccess, copy.discovered
 		w.discoveryAt, w.discoveryAuthoritative = copy.discoveryAt, copy.discoveryAuthoritative
 		w.vanishedPrivate, w.vanishedUnknown, w.pendingReconcile = copy.vanishedPrivate, copy.vanishedUnknown, copy.pendingReconcile
 		w.health, w.logged = copy.health, copy.logged
+		if copy.launchVerification != nil {
+			copy.launchVerification()
+		}
 		return true
 	}
 }

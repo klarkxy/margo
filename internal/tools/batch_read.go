@@ -16,12 +16,10 @@ import (
 
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/readlimit"
 )
 
-const (
-	maxBatchReadFiles   = 16
-	maxBatchReadWorkers = 4
-)
+const maxBatchReadFiles = 16
 
 var maxBatchBlobBytes int64 = 64 << 20
 
@@ -48,16 +46,12 @@ type batchItemOutcome struct {
 	err      error
 }
 
-func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, error) {
-	var a batchRangeArgs
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return "", fmt.Errorf("arguments are not valid JSON: %v", err)
-	}
+func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedBatchItem, []batchItemOutcome, error) {
 	if len(a.Files) == 0 {
-		return "", fmt.Errorf("files must have at least 1 item")
+		return nil, nil, fmt.Errorf("files must have at least 1 item")
 	}
 	if len(a.Files) > maxBatchReadFiles {
-		return "", fmt.Errorf("files must have at most %d items", maxBatchReadFiles)
+		return nil, nil, fmt.Errorf("files must have at most %d items", maxBatchReadFiles)
 	}
 	if env.cache == nil {
 		env.cache = newFileReadCache()
@@ -69,7 +63,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 	for i, item := range a.Files {
 		rel, pathNote, err := env.cleanPath(item.Path)
 		if err != nil {
-			return "", err
+			return nil, nil, err
 		}
 		items[i] = validatedBatchItem{raw: item, rel: rel, pathNote: pathNote}
 		if item.Base && env.Base != "" && !strings.ContainsAny(rel, "\r\n") && !seenBase[rel] {
@@ -80,16 +74,31 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 		}
 	}
 
+	ctx = readlimit.WithLimit(ctx, readlimit.RoundLimit)
 	var preloadedErrs map[string]error
 	if len(uncachedBase) >= 2 {
-		preloadedErrs = env.backend().PreloadBase(ctx, uncachedBase)
+		release, err := readlimit.Acquire(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		func() {
+			defer release()
+			paths, finish := env.cache.reserveBase(uncachedBase)
+			defer finish()
+			if len(paths) > 0 {
+				preloadedErrs = env.backend().PreloadBase(ctx, paths)
+			}
+		}()
 	}
 
 	outcomes := make([]batchItemOutcome, len(items))
-	sem := make(chan struct{}, maxBatchReadWorkers)
 	var wg sync.WaitGroup
 	for i, item := range items {
-		i, item := i, item
+		release, err := readlimit.AcquireFile(ctx, len(items))
+		if err != nil {
+			wg.Wait()
+			return nil, nil, err
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -98,19 +107,10 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 					outcomes[i] = batchItemOutcome{err: fmt.Errorf("read_files worker panic: %v", r)}
 				}
 			}()
+			ctx, release := readlimit.Bind(ctx, release)
+			defer release()
 			if err := ctx.Err(); err != nil {
-				outcomes[i] = batchItemOutcome{err: err}
-				return
-			}
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				outcomes[i] = batchItemOutcome{err: ctx.Err()}
-				return
-			}
-			if err := ctx.Err(); err != nil {
-				outcomes[i] = batchItemOutcome{err: err}
+				outcomes[i].err = err
 				return
 			}
 			rArgs := rangeArgs{
@@ -134,27 +134,41 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 	}
 	wg.Wait()
 	if err := env.Snapshot.Err(); err != nil {
-		return "", err
+		return nil, nil, err
 	}
 
-	var firstErr error
-	succeeded := 0
 	for _, o := range outcomes {
 		if o.err == nil {
-			succeeded++
 			continue
 		}
 		if isPolicyError(o.err) || errors.Is(o.err, context.Canceled) || errors.Is(o.err, context.DeadlineExceeded) {
-			return "", o.err
-		}
-		if firstErr == nil {
-			firstErr = o.err
+			return nil, nil, o.err
 		}
 	}
-	if succeeded == 0 && firstErr != nil {
-		return "", firstErr
-	}
+	return items, outcomes, nil
+}
 
+func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a batchRangeArgs
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return "", fmt.Errorf("arguments are not valid JSON: %v", err)
+	}
+	items, outcomes, err := env.prepareFiles(ctx, a)
+	if err != nil {
+		return "", err
+	}
+	if outcomes[0].err != nil {
+		allFailed := true
+		for _, o := range outcomes {
+			if o.err == nil {
+				allFailed = false
+				break
+			}
+		}
+		if allFailed {
+			return "", outcomes[0].err
+		}
+	}
 	totalBudget := env.cap()
 	n := len(items)
 	headers := make([]string, n)
@@ -339,6 +353,7 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 	br := bufio.NewReader(stdout)
 	errs := map[string]error{}
 	for i, rel := range rels {
+		readlimit.Record(ctx, false)
 		line, err := br.ReadString('\n')
 		if err != nil {
 			return errs

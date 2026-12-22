@@ -151,6 +151,9 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 			return out, err
 		}
 		for i, file := range files {
+			if err := ctx.Err(); err != nil {
+				return out, err
+			}
 			if i >= walkEntryCap {
 				out.hit = true
 				return out, nil
@@ -188,6 +191,9 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 		}
 		out.base = true
 		for i, file := range files {
+			if err := ctx.Err(); err != nil {
+				return out, err
+			}
 			if i >= walkEntryCap {
 				out.hit = true
 				break
@@ -217,6 +223,9 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 			return
 		}
 		for _, entry := range entries {
+			if ctx.Err() != nil {
+				return
+			}
 			if count >= walkEntryCap {
 				out.hit = true
 				return
@@ -260,6 +269,9 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 		}
 	}
 	walk(root, filepath.FromSlash(prefix))
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
 	sort.Slice(out.files, func(i, j int) bool { return out.files[i].path < out.files[j].path })
 	return out, nil
 }
@@ -269,6 +281,10 @@ func (env Env) findDependencyFiles(ctx context.Context, glob string) (string, er
 	if err != nil {
 		return "", err
 	}
+	return env.renderDependencyFiles(res), nil
+}
+
+func (env Env) renderDependencyFiles(res depWalkResult) string {
 	var b strings.Builder
 	if res.base {
 		b.WriteString(env.dependencyFallbackNote() + "\n")
@@ -283,28 +299,51 @@ func (env Env) findDependencyFiles(ctx context.Context, glob string) (string, er
 	if res.hit {
 		b.WriteString(fmt.Sprintf("[stopped after %d entries]\n", walkEntryCap))
 	}
-	return capOutput(b.String(), env.cap()), nil
+	return capOutput(b.String(), env.cap())
 }
 
 func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []string) (string, error) {
+	result, err := env.queryDependencyGrep(ctx, o, notes, true)
+	if err != nil {
+		return "", err
+	}
+	return result.render(o, env.cap()), nil
+}
+
+func (res depWalkResult) version(file dependencyFile) string {
+	if res.base {
+		return "base"
+	}
+	if file.oid == "" {
+		return "local"
+	}
+	return "head"
+}
+
+func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []string, native bool) (grepResult, error) {
 	pattern := o.pattern
 	if o.ignoreCase {
 		pattern = "(?i)" + pattern
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
-		return "", fmt.Errorf("invalid regular expression: %v", err)
+		return grepResult{}, fmt.Errorf("invalid regular expression: %v", err)
 	}
 	res, err := env.dependencyFiles(ctx, o.glob)
 	if err != nil {
-		return "", err
+		return grepResult{}, err
 	}
+	result := grepResult{hit: res.hit, versions: make(map[string]string)}
 	var entries []grepEntry
 	var counts []pathCount
 	for _, file := range res.files {
+		if err := ctx.Err(); err != nil {
+			return grepResult{}, err
+		}
 		rel := file.path
+		result.versions[rel] = res.version(file)
 		label := rel
-		if env.Snapshot != nil && file.oid == "" {
+		if native && env.Snapshot != nil && file.oid == "" {
 			label = localDependencyNote + " " + rel
 		}
 		var f io.ReadCloser
@@ -315,7 +354,7 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 			}
 			content, err := env.git(ctx, dir, "cat-file", "blob", file.oid)
 			if err != nil {
-				return "", err
+				return grepResult{}, err
 			}
 			f = io.NopCloser(strings.NewReader(content))
 		} else {
@@ -332,12 +371,22 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 		scanner.Buffer(make([]byte, 4096), 1024*1024)
 		var lines []string
 		for scanner.Scan() {
+			if err := ctx.Err(); err != nil {
+				_ = f.Close()
+				return grepResult{}, err
+			}
 			lines = append(lines, scanner.Text())
 		}
 		_ = f.Close()
+		if scanner.Err() != nil {
+			result.hit = true
+		}
 		matched := make([]bool, len(lines))
 		count := 0
 		for i, text := range lines {
+			if err := ctx.Err(); err != nil {
+				return grepResult{}, err
+			}
 			if re.MatchString(text) {
 				matched[i] = true
 				count++
@@ -352,6 +401,9 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 			continue
 		}
 		for i, text := range lines {
+			if err := ctx.Err(); err != nil {
+				return grepResult{}, err
+			}
 			if matched[i] {
 				continue
 			}
@@ -367,18 +419,12 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 	if res.hit {
 		notes = append(notes, fmt.Sprintf("[stopped after %d entries]", walkEntryCap))
 	}
-	switch o.mode {
-	case "files":
-		files := make([]string, 0, len(counts))
-		for _, c := range counts {
-			files = append(files, c.path)
-		}
-		return renderGrepFiles(o, files, notes, env.cap()), nil
-	case "count":
-		return renderGrepCount(o, counts, notes, env.cap()), nil
-	default:
-		return renderGrepContent(o, buildGrepUnits(entries, o.context), notes, env.cap()), nil
+	result.notes = notes
+	result.counts = counts
+	if o.mode == "content" {
+		result.units = buildGrepUnits(entries, o.context)
 	}
+	return result, ctx.Err()
 }
 
 func nearMatch(matched []bool, i, context int) bool {

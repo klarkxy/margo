@@ -8,6 +8,7 @@ import (
 )
 
 type RunFlags struct {
+	PTC       *bool
 	Model     string
 	Effort    string
 	Timeout   string
@@ -16,6 +17,7 @@ type RunFlags struct {
 }
 
 type RunSettings struct {
+	PTC         bool
 	Model       string
 	Effort      string
 	ModelSource string
@@ -127,6 +129,10 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 	routeTimeout, routeTimeoutRun, routeTimeoutExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Timeout })
 
 	settings := ResolvedRun{}
+	settings.PTC = cfg.PTC
+	if flags.PTC != nil {
+		settings.PTC = *flags.PTC
+	}
 	switch {
 	case flags.Model != "":
 		settings.Model = flags.Model

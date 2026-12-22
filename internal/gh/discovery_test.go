@@ -14,6 +14,7 @@ import (
 )
 
 func TestEnumerationAndPulls101WithOverlappingPages(t *testing.T) {
+	var overlap atomic.Bool
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -34,6 +35,9 @@ func TestEnumerationAndPulls101WithOverlappingPages(t *testing.T) {
 		start, end := 1, 100
 		if r.URL.Query().Get("page") == "2" {
 			start, end = 100, 101
+			if r.URL.Path == "/repos/me/r1/pulls" && !overlap.Load() {
+				start = 101
+			}
 		} else {
 			w.Header().Set("Link", `<`+server.URL+r.URL.Path+`?page=2>; rel="next"`)
 		}
@@ -59,6 +63,11 @@ func TestEnumerationAndPulls101WithOverlappingPages(t *testing.T) {
 	pulls, _, err := c.ListOpenPulls(t.Context(), "me", "r1", PullsCache{})
 	if err != nil || len(pulls) != 101 || pulls[100].Number != 101 {
 		t.Fatalf("pulls: %d: %v", len(pulls), err)
+	}
+	overlap.Store(true)
+	pulls, cache, err := c.ListOpenPulls(t.Context(), "me", "r1", PullsCache{})
+	if err == nil || pulls != nil || len(cache.Pages) != 0 {
+		t.Fatalf("overlap: %d pulls, %d pages, %v", len(pulls), len(cache.Pages), err)
 	}
 }
 

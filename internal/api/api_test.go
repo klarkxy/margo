@@ -414,7 +414,7 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 			t.Fatalf("strict backend via %q: want HTTP 400, got %v", via, err)
 		}
 	}
-	key, id, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Fresh: true, SnapshotBackend: "layerfs"}, "")
+	key, id, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Fresh: true, PTC: new(false), SnapshotBackend: "layerfs"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,6 +425,9 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 		t.Fatal("manual request did not start immediately")
 	}
 	attempt := f.harness.AwaitStarted()
+	if attempt.Params.PTC == nil || *attempt.Params.PTC {
+		t.Fatal("lost explicit --ptc=false")
+	}
 	if attempt.Params.SnapshotBackend != "layerfs" {
 		t.Fatal("lost snapshot override")
 	}

@@ -60,7 +60,7 @@ func (d *Discussions) comments(ctx context.Context, number, page int) (discussio
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	key := fmt.Sprintf("%d/%d", number, page)
-	return loadFlight(ctx, &d.mu, d.pages, d.pending, key, func(ctx context.Context) (discussionPage, error) {
+	return loadFlight(ctx, &d.mu, d.pages, d.pending, nil, key, func(ctx context.Context) (discussionPage, error) {
 		ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
 		d.mu.RLock()

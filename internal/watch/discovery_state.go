@@ -28,6 +28,9 @@ type SourceStatus struct {
 }
 
 type RepoScan struct {
+	lastRound                    uint64
+	NextRetryAt                  time.Time
+	Metrics                      gh.PullMetrics
 	State, ErrorCode             string
 	LastAttemptAt, LastSuccessAt time.Time
 	LastOpenCount                int
@@ -45,6 +48,10 @@ type DiscoverySnapshot struct {
 }
 
 type discoveryState struct {
+	progress                                    gh.RepoProgress
+	progressScope                               []string
+	progressIdentity                            *gh.AccessCheck
+	scanRound                                   uint64
 	owners                                      map[string]OwnerDiscovery
 	confirmed, invited, explicit                map[string]bool
 	scans                                       map[string]RepoScan
@@ -147,7 +154,7 @@ func (w *Watcher) InvalidateDiscovery() {
 }
 
 func (w *Watcher) readContext(ctx context.Context) context.Context {
-	return gh.WithReadLimits(ctx, w.readTimeout, w.now)
+	return gh.WithRepoPageTimeout(gh.WithReadLimits(ctx, w.readTimeout, w.now), w.repoPageTimeout)
 }
 
 type roundKey struct{}
@@ -162,6 +169,9 @@ func (w *Watcher) currentLocked(check *gh.AccessCheck) bool {
 }
 
 func (w *Watcher) clearIdentityLocked() {
+	if !w.staged {
+		w.discovery.progress.CancelExcept(nil)
+	}
 	w.user = ""
 	w.discovery = newDiscoveryState()
 	clear(w.discovered)
@@ -206,6 +216,17 @@ func (w *Watcher) startRound(ctx context.Context, cfg store.Config) (context.Con
 		w.clearIdentityLocked()
 		client.InvalidateAffiliatedRepos()
 	}
+	scope := append(WatchedOwners(cfg), "/"+cfg.GitHub.User)
+	for _, r := range cfg.Repos {
+		scope = append(scope, r.Name, string(r.EffectiveWatchMode()))
+	}
+	if !slices.Equal(scope, w.discovery.progressScope) || w.discovery.progressIdentity != nil && !w.discovery.progressIdentity.Valid() {
+		if !w.staged {
+			w.discovery.progress.CancelExcept(nil)
+		}
+		w.discovery.progress = nil
+	}
+	w.discovery.progressScope = scope
 	w.user = check.Reviewer()
 	w.discovery.round = check
 	w.discovery.explicit = explicitlyWatchedRepos(cfg)
@@ -228,6 +249,7 @@ func (w *Watcher) recordScans(ctx context.Context, cfg store.Config, repos []sto
 			complete = false
 		}
 	}
+	w.discovery.scanRound++
 	next := map[string]RepoScan{}
 	for i, repo := range repos {
 		key := store.RepoKey(repo.Name)
@@ -243,6 +265,7 @@ func (w *Watcher) recordScans(ctx context.Context, cfg store.Config, repos []sto
 			continue
 		}
 		scan.ErrorCode = ""
+		scan.Metrics, scan.NextRetryAt = res.Metrics, res.RetryAt
 		switch {
 		case w.repoAccess[key].Blocked:
 			scan.State = "blocked"
@@ -250,7 +273,14 @@ func (w *Watcher) recordScans(ctx context.Context, cfg store.Config, repos []sto
 			scan.State = "not_attempted"
 			outcome.Summary.SkippedRepos++
 		case res.Skipped:
-			scan.State = "rate_limited"
+			switch res.WaitReason {
+			case "", string(gh.ReadRateLimit):
+				scan.State = "rate_limited"
+			case string(gh.ReadServer):
+				scan.State, scan.ErrorCode = "cooldown", "server_cooldown"
+			default:
+				scan.State, scan.ErrorCode = "not_attempted", "permit"
+			}
 		case res.Err != nil:
 			scan.State = "failed"
 			scan.ErrorCode = gh.ReadErrorCode(res.Err)
@@ -271,10 +301,17 @@ func (w *Watcher) recordScans(ctx context.Context, cfg store.Config, repos []sto
 			}
 		}
 		if !res.AttemptedAt.IsZero() {
+			scan.lastRound = w.discovery.scanRound
 			scan.LastAttemptAt = res.AttemptedAt
 		}
 		if scan.State != "success" {
 			complete = false
+			if res.Metrics.Pages > 0 {
+				if scan.ErrorCode == "" {
+					scan.ErrorCode = scan.State
+				}
+				scan.ErrorCode = "partial_" + scan.ErrorCode
+			}
 		}
 		next[key] = scan
 	}

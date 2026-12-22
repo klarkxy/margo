@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -110,7 +111,7 @@ func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParam
 		if existing, ok := e.prs[k]; ok && existing.obs != nil && existing.obs.State == "closed" {
 			return "", fmt.Errorf("%w: PR %s is closed; only open PRs can be reviewed", runner.ErrRefused, k)
 		}
-		if pending := e.book.Request(k); pending != nil && pending.Params == p && pending.Via == via {
+		if pending := e.book.Request(k); pending != nil && reflect.DeepEqual(pending.Params, p) && pending.Via == via {
 			if pr := e.prs[k]; pr != nil && pr.running != nil && pr.running.attempt.RequestID == pending.ID {
 				return pr.running.attempt.ID, nil
 			}

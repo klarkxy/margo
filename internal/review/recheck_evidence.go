@@ -82,12 +82,13 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, c
 	if r == nil || cp == nil || cp.BaseHistoryLen < 0 || cp.BaseHistoryLen >= len(cp.Messages) {
 		return
 	}
+	cp.ReplayInlineReads(r.head, r.recordPage)
 	callsByID := map[string]*llm.ToolUse{}
 	for _, msg := range cp.Messages[cp.BaseHistoryLen:] {
 		for _, part := range msg.Parts {
 			switch part.Kind {
 			case llm.PartToolUse:
-				if part.ToolUse != nil && (part.ToolUse.Name == "read_file" || part.ToolUse.Name == "read_files" || part.ToolUse.Name == "read_result") {
+				if part.ToolUse != nil && (part.ToolUse.Name == "read_file" || part.ToolUse.Name == "read_files" || part.ToolUse.Name == "read_result" || part.ToolUse.Name == "run_code") {
 					callsByID[part.ToolUse.ID] = part.ToolUse
 				}
 			case llm.PartToolResult:
@@ -136,6 +137,14 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, c
 			}
 		}
 	}
+}
+
+func (r *recheckFileReader) ReadJSON(ctx context.Context, raw json.RawMessage, cap int) (json.RawMessage, error) {
+	return agent.StructuredRead(ctx, r.Tool, raw, cap)
+}
+
+func (r *recheckBatchFileReader) ReadJSON(ctx context.Context, raw json.RawMessage, cap int) (json.RawMessage, error) {
+	return agent.StructuredRead(ctx, r.Tool, raw, cap)
 }
 
 func (r *recheckFileReader) ReadOnly() bool {

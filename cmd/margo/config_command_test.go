@@ -27,6 +27,36 @@ func writeTestConfig(t *testing.T, content string) {
 	}
 }
 
+func TestConfigExplainPTC(t *testing.T) {
+	isolateConfigTest(t)
+	for _, tc := range []struct{ config, flag, value, source string }{
+		{`{}`, "", "false", "default"},
+		{`{"ptc":true}`, "", "true", "config"},
+		{`{"ptc":true}`, "--ptc=false", "false", "flag"},
+		{`{"ptc":false}`, "--ptc=true", "true", "flag"},
+	} {
+		writeTestConfig(t, tc.config)
+		args := []string{"explain", "--json"}
+		if tc.flag != "" {
+			args = append(args, tc.flag)
+		}
+		out := captureStdout(t, func() { runConfig(args) })
+		var got struct{ Settings []store.EffectiveSetting }
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatal(err)
+		}
+		var ptc store.EffectiveSetting
+		for _, s := range got.Settings {
+			if s.Key == "ptc" {
+				ptc = s
+			}
+		}
+		if ptc.Value != tc.value || ptc.Source != tc.source {
+			t.Errorf("%s %s: got %+v", tc.config, tc.flag, ptc)
+		}
+	}
+}
+
 func TestConfigPathCommand(t *testing.T) {
 	isolateConfigTest(t)
 	out := captureStdout(t, func() {
