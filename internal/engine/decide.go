@@ -171,7 +171,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 			HasPostedDraft: hasPosted,
 			ReviewedHeads:  reviewedHeads,
 		},
-		LastFinishedID:   pr.lastFinishedID,
+		LastFinishedID:   e.batchBasis(pr),
 		Attempts:         pr.summaries,
 		Request:          e.book.Request(pr.key),
 		WatchStarts:      watchStarts,

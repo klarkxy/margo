@@ -123,6 +123,16 @@ func TestBatchStopHeld(t *testing.T) {
 			if q.book.Request(a.PR) != nil {
 				t.Fatal("stopped request retained")
 			}
+			originalID := p.Items[0].AttemptID
+			preview := func(h *harness) BatchPreview {
+				t.Helper()
+				p, err := h.engine.PreviewBatchRetry(h.ctx, BatchFilter{})
+				if err != nil || len(p.Items) != 1 || p.Retryable != 1 || p.Items[0].AttemptID != originalID {
+					t.Errorf("retry preview: %+v %v", p, err)
+				}
+				return p
+			}
+			preview(q.harness)
 			q.stop()
 			h := newHarness(t)
 			h.engine.store = q.store
@@ -131,6 +141,8 @@ func TestBatchStopHeld(t *testing.T) {
 				t.Fatal(err)
 			}
 			h.engine.book = h.book
+			h.engine.executor = queueExecutor{h.exec, q.checks.GitHub()}
+			h.engine.watcher = localReads{h.watcher, q.checks.GitHub()}
 			h.watcher.results = []watch.Result{pullResult("o/bad", "o", "bad", openPull(2, "me", "abc"))}
 			h.start()
 			defer h.stop()
@@ -140,6 +152,26 @@ func TestBatchStopHeld(t *testing.T) {
 			p, err = h.engine.BatchRetryProgress(h.ctx, c.BatchID)
 			if err != nil || !p.Done || p.Items[0].Status != "stopped" {
 				t.Fatalf("restart: %+v %v", p, err)
+			}
+			fresh := preview(h)
+			next, err := h.engine.CommitBatchRetry(h.ctx, BatchCommit{PreviewID: fresh.ID, BatchID: "explicit-new", Account: fresh.Account, All: true})
+			if err != nil || len(next.Items) != 1 || next.Items[0].RequestID == "" || next.Items[0].RequestID == a.RequestID {
+				t.Fatalf("new batch: %+v %v", next, err)
+			}
+			retry := h.awaitStarted()
+			if retry.Trigger != policy.TriggerBatchRetry || retry.RequestID != next.Items[0].RequestID || retry.ExpectedHead != a.Head {
+				t.Fatal(retry)
+			}
+			if result := h.finishAndWait(retry.ID, ExecResult{Draft: draftFor("o", "bad", 2, "abc")}); result.Outcome != state.OutcomeSucceeded || result.DraftID == "" || result.Publish != nil {
+				t.Fatal(result)
+			}
+			if after, err := h.engine.PreviewBatchRetry(h.ctx, BatchFilter{}); err != nil || after.Retryable != 0 || after.Skipped["succeeded"] != 1 {
+				t.Fatalf("after success: %+v %v", after, err)
+			}
+			h.advance(2 * batchStartInterval)
+			h.expectNoStart()
+			if old, err := h.engine.CommitBatchRetry(h.ctx, c); err != nil || !old.Stopped || !old.Done || old.Items[0].Status != "stopped" {
+				t.Fatalf("old batch: %+v %v", old, err)
 			}
 		})
 	}

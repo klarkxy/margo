@@ -81,6 +81,25 @@ func (e *Engine) batchPreview(f BatchFilter) (BatchPreview, error) {
 	return p, nil
 }
 
+// A stopped read hold stays in history to suppress automatic restarts, but
+// it did not review the PR. Use the latest other completion in start order.
+func (e *Engine) batchBasis(pr *prState) string {
+	last := e.attempts[pr.lastFinishedID]
+	if last == nil || last.Trigger != policy.TriggerBatchRetry || last.ErrorClass != stoppedHeldClass {
+		return pr.lastFinishedID
+	}
+	var id string
+	for _, a := range pr.summaries {
+		if a.Trigger == policy.TriggerBatchRetry && a.ErrorClass == stoppedHeldClass {
+			continue
+		}
+		if id == "" || e.attemptPositions[a.ID] > e.attemptPositions[id] {
+			id = a.ID
+		}
+	}
+	return id
+}
+
 func (e *Engine) batchReason(i BatchItem) string {
 	v := e.attempts[i.AttemptID]
 	if v == nil || !strings.EqualFold(v.PR, i.Key.String()) || !strings.EqualFold(v.Head, i.Head) {
@@ -116,8 +135,8 @@ func (e *Engine) batchReason(i BatchItem) string {
 	if pr.ready || pr.decision.Action == policy.ActionRun || e.book.Request(i.Key) != nil {
 		return "queued"
 	}
-	if pr.lastFinishedID != i.AttemptID {
-		last := e.attempts[pr.lastFinishedID]
+	if id := e.batchBasis(pr); id != i.AttemptID {
+		last := e.attempts[id]
 		if last != nil && strings.EqualFold(last.Head, i.Head) {
 			if last.Outcome == state.OutcomeSucceeded {
 				return "succeeded"
