@@ -15,6 +15,8 @@ import (
 // The first reply ID identifies the request within a viewer's repository inbox.
 // A trigger's text is evidence only. It never supplies review parameters.
 type Recheck struct {
+	// Execution may use fewer comments than the durable inbox snapshot.
+	inboxKey                 *state.RecheckKey
 	PendingFrom              int64 `json:",omitempty"`
 	ID, RootID               int64
 	PR                       state.PRKey
@@ -25,6 +27,9 @@ type Recheck struct {
 type Trigger = state.RecheckTrigger
 
 func (q Recheck) Key() state.RecheckKey {
+	if q.inboxKey != nil {
+		return *q.inboxKey
+	}
 	key := state.RecheckKey{PendingFrom: q.PendingFrom, GroupID: q.ID, FindingID: q.FindingID, DraftID: q.DraftID, RootID: q.RootID, Head: q.Head}
 	return key.WithTriggers(q.Triggers)
 }

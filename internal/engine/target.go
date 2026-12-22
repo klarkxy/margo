@@ -209,6 +209,14 @@ func (e *Engine) finishTarget(pr *prState, ra *runningAttempt, result ExecResult
 		}
 		var replies []store.Draft
 		for _, request := range requests {
+			if result.RecheckInput != nil {
+				i := slices.IndexFunc(result.RecheckInput, func(p followup.Recheck) bool { return p.Key() == request.Key() })
+				if i < 0 {
+					ev.Outcome = state.OutcomeSuperseded
+					return
+				}
+				request = result.RecheckInput[i]
+			}
 			request.Head = ev.Head
 			d := newReplyDraft(request, job.before.Finding, result.Rechecks[0], result.Language, e.me, job.viewer, c.BaseURL)
 			d.Model, d.LogDir = result.Model, result.LogDir

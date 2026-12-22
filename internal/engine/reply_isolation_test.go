@@ -1,11 +1,18 @@
 package engine
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/followup"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -75,5 +82,141 @@ func TestPushReplyIsolationRefresh(t *testing.T) {
 	}
 	if _, err := checks.verify(t.Context(), []followup.Recheck{revoked}, true); !errors.Is(err, followup.ErrInvalidTrigger) {
 		t.Fatalf("target: %v", err)
+	}
+}
+
+func TestMergedReplyEvidence(t *testing.T) {
+	h, c, _, scan := setupRecheckInbox(t)
+	scan(0)
+	scan(8)
+	scan(9)
+	inbox, err := followup.LoadInbox(h.store, c.BaseURL, 9, "o/r")
+	q, ok := inbox.Request(29)
+	if err != nil || !ok || len(q.Triggers) != 2 || q.ID != 25 {
+		t.Fatal(inbox.Rechecks, err)
+	}
+	original := q.Key()
+	for _, mode := range []string{"edited", "revoked", "temporary", "first edited"} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reverse=%v", mode, reverse), func(t *testing.T) {
+				group := q
+				group.Triggers = slices.Clone(q.Triggers)
+				if reverse {
+					slices.Reverse(group.Triggers)
+				}
+				bad, good := int64(29), int64(25)
+				if mode == "first edited" {
+					bad, good = good, bad
+				}
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.Method + " " + r.URL.Path {
+					case "GET /user":
+						fmt.Fprint(w, `{"id":9,"login":"me"}`)
+					case "GET /repos/o/r/pulls/7":
+						fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"next"}}`)
+					case "GET /repos/o/r/pulls/7/comments":
+						fmt.Fprint(w, `[{"id":2,"user":{"id":9}}`)
+						for _, tr := range group.Triggers {
+							body := tr.Body
+							if tr.CommentID == bad && mode != "revoked" && mode != "temporary" {
+								body = "edited"
+							}
+							fmt.Fprintf(w, `,{"id":%d,"in_reply_to_id":2,"user":{"id":%d,"type":"User","login":"alice"},"body":%q,"updated_at":%q}`, tr.CommentID, tr.AuthorID, body, tr.UpdatedAt.Format(time.RFC3339Nano))
+						}
+						fmt.Fprint(w, `]`)
+					case "GET /repos/o/r/collaborators/alice/permission":
+						if mode == "temporary" {
+							w.WriteHeader(503)
+							return
+						}
+						role := "maintain"
+						if mode == "revoked" {
+							role = "read"
+						}
+						fmt.Fprintf(w, `{"role_name":%q,"user":{"id":43,"login":"alice"}}`, role)
+					case "POST /graphql":
+						fmt.Fprint(w, `{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"isResolved":false,"viewerCanReply":true,"comments":{"nodes":[{"databaseId":2}]}}]}}}}}`)
+					default:
+						t.Errorf("unexpected request %s", r.URL)
+					}
+				}))
+				defer server.Close()
+				checks := replyChecks{client: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, attempt: Attempt{Head: "next", replyLogin: "me", replyViewer: 9}, closed: map[int64]bool{}, rejected: map[state.RecheckKey]bool{}, excluded: map[int64]bool{}}
+				checks.attempt.Pending = []followup.Recheck{group}
+				checks.attempt.RefreshPending = func(context.Context) ([]followup.Recheck, error) { return []followup.Recheck{group}, nil }
+				for _, phase := range []string{"initial", "refresh", "target"} {
+					var req runner.PRRequest
+					var target *followup.Recheck
+					if phase == "target" {
+						target = &group
+					}
+					err := checks.prepare(t.Context(), &req, target)
+					accepted := req.Pending
+					if err == nil && phase == "refresh" {
+						accepted, err = req.RefreshPending(t.Context())
+					}
+					if mode == "temporary" {
+						if err == nil || len(accepted) > 0 || len(checks.rejected) > 0 {
+							t.Fatal("partial authorization")
+						}
+						continue
+					}
+					if err != nil || len(accepted) != 1 || len(accepted[0].Triggers) != 1 || accepted[0].Triggers[0].CommentID != good || !checks.excluded[bad] || checks.excluded[good] || len(checks.rejected) > 0 {
+						t.Fatalf("accepted %v excluded %v err %v", accepted, checks.excluded, err)
+					}
+					filtered := accepted[0]
+					if filtered.Key() != original || filtered.ID != q.ID || len(group.Triggers) != 2 {
+						t.Fatal("lost original version")
+					}
+					if phase == "target" && (req.Target == nil || len(req.Target.Triggers) != 1 || req.Target.Triggers[0].CommentID != good) {
+						t.Fatal("unfiltered target")
+					}
+					if !req.ExcludedReplies[bad] || req.ExcludedReplies[good] {
+						t.Fatal("ordinary discussion fallback")
+					}
+					if got := consumedRechecks(Attempt{Pending: accepted}, store.Draft{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen}}}); len(got) != 1 || got[0] != original {
+						t.Fatal("wrong consumption key", got)
+					}
+					filtered.Head = "next"
+					d := newReplyDraft(filtered, finding.Finding{}, finding.Recheck{ID: "f2"}, "en", "me", 9, server.URL)
+					if phase == "refresh" {
+						st, err := state.Open(t.TempDir())
+						if err != nil {
+							t.Fatal(err)
+						}
+						doc := h.engine.book.PublishedPR(q.PR)
+						if err := st.SavePR(doc); err != nil {
+							t.Fatal(err)
+						}
+						book, err := state.OpenBook(st, h.clock.Now)
+						if err != nil {
+							t.Fatal(err)
+						}
+						parent := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: "next", Rechecks: d.Rechecks}
+						finish := state.AttemptEvent{ID: "push", Ev: state.EvFinished, Head: "next", At: h.clock.Now(), Outcome: state.OutcomeSucceeded}
+						if err := book.SaveDraftWithReplies(&parent, finish, []state.RecheckKey{filtered.Key()}, nil, []store.Draft{d}); err != nil {
+							t.Fatal(err)
+						}
+						reopened, err := state.OpenBook(st, h.clock.Now)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if _, pending := reopened.RecheckTarget(q.PR, original); pending {
+							t.Fatal("merged group replayed")
+						}
+						if len(parent.ReplyDraftIDs) != 1 || parent.ReplyDraftIDs[0] != state.ReplyID(q.RootID, q.ID) {
+							t.Fatal(parent.ReplyDraftIDs)
+						}
+						d, err = reopened.LoadDraft(parent.ReplyDraftIDs[0])
+						if err != nil || d.Reply == nil || len(d.Reply.Triggers) != 1 || d.Reply.Triggers[0].CommentID != good {
+							t.Fatal(d, err)
+						}
+					}
+					if err := followup.VerifyReply(t.Context(), checks.client, "me", 9, followup.DraftRequest(d)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		}
 	}
 }

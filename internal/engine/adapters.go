@@ -71,29 +71,15 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		OnFailover:        x.OnFailover,
 	}
 	checks := replyChecks{client: deps.GitHub, attempt: a, closed: map[int64]bool{}, rejected: map[state.RecheckKey]bool{}, excluded: map[int64]bool{}}
-	initial := a.Pending
-	if target != nil && len(initial) == 0 {
-		initial = []followup.Recheck{*target}
-	}
-	accepted, err := checks.verify(ctx, initial, target != nil)
-	if err != nil {
-		return ExecResult{Err: err, PRUnverified: true}
-	}
 	req := runner.PRRequest{
-		Target: target, Pending: accepted, ExcludedReplies: checks.excluded,
+
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan, PTC: a.Params.PTC,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
 		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
 	}
-	if refresh := a.RefreshPending; refresh != nil {
-		req.RefreshPending = func(ctx context.Context) ([]followup.Recheck, error) {
-			pending, err := refresh(ctx)
-			if err != nil {
-				return nil, err
-			}
-			return checks.verify(ctx, pending, false)
-		}
+	if err := checks.prepare(ctx, &req, target); err != nil {
+		return ExecResult{Err: err, PRUnverified: true}
 	}
 	req.ExpectedHead = a.ExpectedHead
 	req.MaxLines = requestMaxLines(cfg, a)
@@ -110,6 +96,9 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		PRUnverified:   result.PRUnverified,
 		Pull:           result.Pull,
 		Err:            err,
+	}
+	if target != nil {
+		out.RecheckInput = req.Pending
 	}
 	if err == nil && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
 		draft := result.Draft
@@ -344,9 +333,7 @@ func (v replyChecks) verify(ctx context.Context, pending []followup.Recheck, tar
 	clear(v.excluded)
 	var accepted []followup.Recheck
 	for _, q := range pending {
-		live := q
-		live.Head = v.attempt.Head
-		err := followup.VerifyReply(ctx, v.client, v.attempt.replyLogin, v.attempt.replyViewer, live)
+		filtered, err := followup.FilterReply(ctx, v.client, v.attempt.replyLogin, v.attempt.replyViewer, q, v.attempt.Head, v.excluded)
 		switch {
 		case errors.Is(err, followup.ErrThreadClosed):
 			v.closed[q.ID] = true
@@ -359,7 +346,42 @@ func (v replyChecks) verify(ctx context.Context, pending []followup.Recheck, tar
 		case err != nil:
 			return nil, err
 		}
-		accepted = append(accepted, q)
+		accepted = append(accepted, filtered)
 	}
 	return accepted, nil
+}
+
+func (checks replyChecks) prepare(ctx context.Context, req *runner.PRRequest, target *followup.Recheck) error {
+	a := checks.attempt
+	initial := a.Pending
+	if target != nil && len(initial) == 0 {
+		initial = []followup.Recheck{*target}
+	}
+	accepted, err := checks.verify(ctx, initial, target != nil)
+	if err != nil {
+		return err
+	}
+	if target != nil {
+		key := target.Key()
+		for i := range accepted {
+			if accepted[i].Key() == key {
+				req.Target = &accepted[i]
+				break
+			}
+		}
+	}
+	if target != nil && req.Target == nil {
+		return followup.ErrInvalidTrigger
+	}
+	req.Pending, req.ExcludedReplies = accepted, checks.excluded
+	if refresh := a.RefreshPending; refresh != nil {
+		req.RefreshPending = func(ctx context.Context) ([]followup.Recheck, error) {
+			pending, err := refresh(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return checks.verify(ctx, pending, false)
+		}
+	}
+	return nil
 }
