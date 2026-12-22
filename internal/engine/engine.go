@@ -160,6 +160,7 @@ type prState struct {
 	checksCancel        context.CancelFunc
 
 	runs           runIndex
+	historyRev     uint64
 	summaries      []policy.AttemptSummary
 	lastFinishedID string
 	decision       policy.Decision
@@ -208,6 +209,10 @@ type PRView struct {
 	Last                *AttemptView   `json:"last,omitempty"`
 	Publishing          bool           `json:"publishing"`
 	AuthorAssociation   string         `json:"author_association,omitempty"`
+	// AttemptsRevision changes whenever any attempt of this pull request
+	// changes, including a deferred publication that later posts or is
+	// skipped. A detail view uses it to refresh its own history.
+	AttemptsRevision uint64 `json:"attempts_revision,omitempty"`
 }
 
 type AttemptView struct {

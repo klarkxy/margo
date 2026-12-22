@@ -42,6 +42,9 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 	if showObject {
 		scrollKey = "notification:" + target.pullURL()
 	}
+	// The newest global page can end before this pull request's attempts.
+	// Fill the history from the local API so the detail stays complete.
+	item.Attempts = m.detailAttemptsFor(item)
 	ui.Column(c).Fill().MinHeight(0).Children(func() {
 		ui.Scroll(c).Key("review:" + scrollKey).Grow(1).MinHeight(0).Background(pal.Canvas).Children(func() {
 			ui.Column(c).Padding(20, 24, 24, 24).Gap(14).Children(func() {
@@ -513,6 +516,7 @@ func (m *Model) attemptPublication(c *ui.Context, attempt engine.AttemptView) {
 	if reason := m.publicationReasonText(attempt.Publish.Reason); reason != "" {
 		ui.Text(c, reason).FontSize(12).TextColor(pal.TextMuted)
 	}
+	m.publicationTiming(c, attempt)
 	for _, warning := range attempt.Publish.Warnings {
 		ui.Text(c, warning).FontSize(12).TextColor(pal.Text)
 	}

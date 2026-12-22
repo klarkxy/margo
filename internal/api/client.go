@@ -258,6 +258,26 @@ func (c *Client) PR(ctx context.Context, key state.PRKey) (engine.PRView, error)
 	return out.Pull, c.do(ctx, "GET", path, nil, &out)
 }
 
+// PRAttempts reads one pull request's history from the complete index rather
+// than the newest page.
+func (c *Client) PRAttempts(ctx context.Context, key state.PRKey, limit int) ([]engine.AttemptView, error) {
+	q := url.Values{}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := fmt.Sprintf("/api/pulls/%s/%s/%d/attempts", url.PathEscape(key.Owner), url.PathEscape(key.Repo), key.Number)
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var out struct {
+		Attempts []engine.AttemptView `json:"attempts"`
+	}
+	if err := c.do(ctx, "GET", path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Attempts, nil
+}
+
 func (c *Client) RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
 	var out struct {
 		PR        string `json:"pr"`

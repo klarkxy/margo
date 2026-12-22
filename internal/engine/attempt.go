@@ -365,7 +365,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			} else {
 				ok, reason := policy.ShouldAutoPost(e.input(pr, now), policy.TriggerWatch)
 				if ok {
-					e.startAutoPost(pr, id, draftID, head, policy.TriggerWatch)
+					e.startAutoPost(pr, id, draftID, head, policy.TriggerWatch, e.publishingAccount(id))
 				} else if deferrableAutoPostReason(reason) {
 					e.deferAutoPost(pr, id, draftID, head, policy.TriggerWatch, string(reason))
 				} else {
@@ -442,7 +442,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			// for the next start, which confirms the scope before publishing.
 			e.deferAutoPost(pr, id, draftID, head, ra.attempt.Trigger, ReasonShutdown)
 		default:
-			e.startAutoPost(pr, id, draftID, head, ra.attempt.Trigger)
+			e.startAutoPost(pr, id, draftID, head, ra.attempt.Trigger, "")
 		}
 	}
 	if breakerChanged || (ev.Usage != nil && ev.Usage.Total() > 0 && e.hasAnyTokenBudget()) {
@@ -455,10 +455,17 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 // startAutoPost publishes a completed draft through the publisher. Eligibility
 // is checked before dispatch and again with the runner's live GetPR before a
 // new publish intent starts.
-func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, trigger policy.Trigger) {
+func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, trigger policy.Trigger, account string) {
 	key := pr.key
 	if status := e.readStatus(key.FullName(), "get_pr"); !status.Allowed {
 		e.watchRead(status)
+		// A permission hold clears only after the account gains access, so it
+		// ends the publication instead of queueing a retry that cannot publish.
+		if refusal, handled := autoPostReadRefusal(status); handled {
+			e.recordPublication(pr, attemptID, draftID, refusal)
+			e.logf("attempt %s: auto-post skipped (%s)", attemptID, refusal.Reason)
+			return
+		}
 		if _, waiting := e.deferred[attemptID]; !waiting {
 			e.deferAutoPost(pr, attemptID, draftID, head, trigger, "github_read_"+status.Reason)
 		}
@@ -481,6 +488,12 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 		// before starting a new publish intent. No extra network read.
 		allow := func(live *gh.PR) bool {
 			gate, err := callActorDuringDrain(e, ctx, live != nil, func() (autoPostGate, error) {
+				// A deferred draft may only resume under its own account. The
+				// check runs again here, after the queue was read, so a switch
+				// during the wait cannot publish the old draft.
+				if reason := e.accountRefusal(account); reason != "" {
+					return autoPostGate{reason: reason}, nil
+				}
 				return e.autoPostGate(pr, key, version, trigger, head, live), nil
 			})
 			if err != nil {

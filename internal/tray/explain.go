@@ -3,6 +3,7 @@ package tray
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/policy"
@@ -103,13 +104,30 @@ func (m *Model) attemptErrorText(a engine.AttemptView) string {
 // publicationReasonKeys maps the engine-side publication reason codes that
 // policy does not name to their localized keys.
 var publicationReasonKeys = map[string]string{
-	engine.ReasonShutdown:         "pubReason_shutdown",
-	engine.ReasonHeadChanged:      "pubReason_head_changed",
-	engine.ReasonDraftHandled:     "pubReason_draft_handled",
-	engine.ReasonDraftUnavailable: "pubReason_draft_unavailable",
-	engine.ReasonDraftIncomplete:  "pubReason_draft_incomplete",
-	engine.ReasonAutoPostDisabled: "pubReason_auto_post_disabled",
-	engine.ReasonScopeChanged:     "pubReason_scope_changed",
+	engine.ReasonShutdown:          "pubReason_shutdown",
+	engine.ReasonHeadChanged:       "pubReason_head_changed",
+	engine.ReasonDraftHandled:      "pubReason_draft_handled",
+	engine.ReasonDraftUnavailable:  "pubReason_draft_unavailable",
+	engine.ReasonDraftIncomplete:   "pubReason_draft_incomplete",
+	engine.ReasonAutoPostDisabled:  "pubReason_auto_post_disabled",
+	engine.ReasonScopeChanged:      "pubReason_scope_changed",
+	engine.ReasonCanceledHead:      "pubReason_canceled_head",
+	engine.ReasonAccountChanged:    "pubReason_account_changed",
+	engine.ReasonAccountUnverified: "pubReason_account_unverified",
+	engine.ReasonDraftBusy:         "pubReason_draft_busy",
+}
+
+// publicationReadReasonKeys localizes the github_read_<kind> codes a
+// temporary read hold produces. A kind neither layer knows still renders the
+// generic wait text instead of an unknown code.
+var publicationReadReasonKeys = map[string]string{
+	"server":     "pubReason_read_server",
+	"rate_limit": "pubReason_read_rate_limit",
+	"permit":     "pubReason_read_permit",
+	"timeout":    "pubReason_read_timeout",
+	"transport":  "pubReason_read_transport",
+	"canceled":   "pubReason_read_canceled",
+	"permission": "pubReason_read_permission",
 }
 
 // publicationReasonText renders the structured reason of a deferred or
@@ -124,6 +142,12 @@ func (m *Model) publicationReasonText(reason string) string {
 	}
 	if key, ok := publicationReasonKeys[reason]; ok {
 		return m.Text(key)
+	}
+	if kind, ok := strings.CutPrefix(reason, "github_read_"); ok {
+		if key, known := publicationReadReasonKeys[kind]; known {
+			return m.Text(key)
+		}
+		return m.Text("pubReason_read_wait")
 	}
 	return m.Text("serviceUnknownVersion")
 }
