@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/watch"
@@ -218,5 +219,84 @@ func TestBatchRetryExpiryAndReservation(t *testing.T) {
 	again, err := e.PreviewBatchRetry(q.ctx, BatchFilter{})
 	if err != nil || again.Skipped["queued"] != 1 {
 		t.Fatalf("reserved: %+v %v", again, err)
+	}
+}
+
+func TestBatchRetryTerminalAcrossRestart(t *testing.T) {
+	for _, outcome := range []string{state.OutcomeFailed, state.OutcomeSucceeded} {
+		t.Run(outcome, func(t *testing.T) {
+			q := newPrepareQueue(t, nil, false)
+			q.online.Store(true)
+			k := state.NewPRKey("o", "bad", 2)
+			ev := state.AttemptEvent{Ev: state.EvPreflightFailed, ID: "exhausted", PR: k.String(), Head: "abc", At: q.clock.Now().Add(-time.Hour), Trigger: "watch", Retry: policy.MaxRetries, Outcome: state.OutcomeFailed, ErrorClass: "github_transient"}
+			if err := q.engine.call(q.ctx, func() error {
+				q.engine.cfg.Watch.AutoPost = true
+				if err := q.store.AppendAttempt(ev); err != nil {
+					return err
+				}
+				q.engine.indexPreflightFailure(q.engine.pr(k), ev)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			p, err := q.engine.PreviewBatchRetry(q.ctx, BatchFilter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := BatchCommit{PreviewID: p.ID, Account: p.Account, BatchID: "terminal", All: true}
+			if _, err = q.engine.CommitBatchRetry(q.ctx, c); err != nil {
+				t.Fatal(err)
+			}
+			a := q.awaitStarted()
+			if a.Trigger != policy.TriggerBatchRetry {
+				t.Fatal(a)
+			}
+			result := ExecResult{Err: &gh.APIError{Status: 503}}
+			if outcome == state.OutcomeSucceeded {
+				result = ExecResult{Draft: draftFor("o", "bad", 2, "abc")}
+			}
+			v := q.finishAndWait(a.ID, result)
+			if v.Outcome != outcome || v.Publish != nil || outcome == state.OutcomeFailed && v.ErrorClass != policy.ErrClassGitHubTransient || outcome == state.OutcomeSucceeded && v.DraftID == "" {
+				t.Fatal(v)
+			}
+			check := func(h *harness) {
+				t.Helper()
+				h.advance(6 * time.Minute)
+				h.expectNoStart()
+				if h.book.Request(k) != nil {
+					t.Fatal("request retained")
+				}
+				select {
+				case id := <-h.publisher.posts:
+					t.Fatalf("published %s", id)
+				default:
+				}
+				progress, err := h.engine.BatchRetryProgress(h.ctx, c.BatchID)
+				if err != nil || !progress.Done || progress.Items[0].Reason != outcome {
+					t.Fatalf("%+v %v", progress, err)
+				}
+			}
+			check(q.harness)
+			q.stop()
+			h := newHarness(t)
+			h.engine.store = q.store
+			h.book, err = state.OpenBook(q.store, h.clock.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.engine.book = h.book
+			h.cfg.Watch.AutoPost = true
+			h.watcher.results = []watch.Result{pullResult("o/bad", "o", "bad", openPull(2, "me", "abc")), pullResult("o/bad", "o", "bad", openPull(2, "me", "def"))}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			check(h)
+			h.advance(4 * time.Minute)
+			h.releasePoll()
+			h.advance(5 * time.Minute)
+			if next := h.awaitStarted(); next.Head != "def" || next.Trigger != policy.TriggerWatch || next.Retry != 0 {
+				t.Fatal(next)
+			}
+		})
 	}
 }

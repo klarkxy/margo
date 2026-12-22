@@ -45,3 +45,27 @@ func TestBatchRetryLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchRetryTerminal(t *testing.T) {
+	for _, class := range []ErrorClass{ErrClassGitHubTransient, ErrClassProviderTransient, ErrClassUnverified} {
+		in := baseInput()
+		in.Attempts = []AttemptSummary{{ID: "watch", Head: "abc123", Trigger: TriggerWatch, Retry: MaxRetries, Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient}, {ID: "batch", Head: "ABC123", Trigger: TriggerBatchRetry, RequestID: "req", Outcome: state.OutcomeFailed, ErrorClass: class}}
+		in.LastFinishedID = "batch"
+		in.Request = &state.Request{ID: "req", Via: string(TriggerBatchRetry), Head: "abc123", BatchAccount: in.Me, BatchAttemptID: "watch"}
+		for _, clear := range []bool{true, false} {
+			d := Decide(in)
+			if d.ClearRequest != clear || d.Action != ActionIdle || d.Reason != ReasonFailed {
+				t.Errorf("%s clear=%v: %+v", class, clear, d)
+			}
+			in.Request = nil
+		}
+		in.Attempts[1].Outcome = state.OutcomeSucceeded
+		if d := Decide(in); d.Action != ActionIdle || d.Reason != ReasonAlreadyReviewed {
+			t.Fatal(d)
+		}
+		in.Pull.HeadSHA = "new"
+		if d := Decide(in); d.Trigger != TriggerWatch || d.Action != ActionRun || d.Retry != 0 {
+			t.Fatal(d)
+		}
+	}
+}

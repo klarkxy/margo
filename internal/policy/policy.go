@@ -310,6 +310,11 @@ func analyzeSequence(seq []AttemptSummary) seqAnalysis {
 	case state.OutcomeSucceeded:
 		return seqAnalysis{terminal: true, outcome: last.Outcome}
 	case state.OutcomeFailed:
+		// A batch item is one explicit attempt. Its failure must not create
+		// a fresh watch sequence after request cleanup or journal replay.
+		if last.Trigger == TriggerBatchRetry {
+			return seqAnalysis{terminal: true, outcome: last.Outcome}
+		}
 		// While verification is pending Decide holds the request. A later
 		// open observation must not reset the same head/request's retry budget.
 		// too_large and refused are settled per head: the same head is not
