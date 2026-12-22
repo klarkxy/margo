@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -121,9 +122,87 @@ func TestDetailAttemptsLoadsPerPRHistory(t *testing.T) {
 
 type detailHistoryClient struct {
 	*fakeClient
+	mu      sync.Mutex
 	history []engine.AttemptView
+	calls   int
 }
 
 func (c *detailHistoryClient) PRAttempts(context.Context, state.PRKey, int) ([]engine.AttemptView, error) {
-	return c.history, nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	return append([]engine.AttemptView(nil), c.history...), nil
+}
+
+func (c *detailHistoryClient) callCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+func (c *detailHistoryClient) setHistory(attempts []engine.AttemptView) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.history = attempts
+}
+
+// A cached history must refresh when the same attempt's publication changes,
+// even though its ID and outcome stay the same, and must not refetch while the
+// revision is unchanged.
+func TestDetailAttemptsRefreshAfterPublicationChange(t *testing.T) {
+	pr := testPRView("o/r", 7)
+	deferred := testAttempt("page-newest", "o/r", 7, state.OutcomeSucceeded)
+	deferred.Publish = &state.Publication{Status: engine.PublicationDeferred, Reason: "github_read_server"}
+	pr.Last = &deferred
+	pr.AttemptsRevision = 1
+	f := &detailHistoryClient{
+		fakeClient: &fakeClient{
+			status:   api.Status{Language: "zh"},
+			prs:      []engine.PRView{pr},
+			attempts: []engine.AttemptView{deferred},
+		},
+		history: []engine.AttemptView{deferred},
+	}
+	m := NewModel(f)
+	// The page holds no record for this pull request, so the rendered history
+	// can only come from the per-PR read.
+	item := PRItem{Repo: "o/r", Number: 7, HeadSHA: pr.Head, View: pr}
+
+	waitFor := func(want func(engine.AttemptView) bool, what string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if got := m.detailAttemptsFor(item); len(got) == 1 && want(got[0]) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("cached history never showed %s: %+v", what, m.detailAttemptsFor(item))
+	}
+	waitFor(func(a engine.AttemptView) bool {
+		return a.Publish != nil && a.Publish.Status == engine.PublicationDeferred
+	}, "the deferred publication")
+
+	// The publication posts and the engine moves its revision. The page still
+	// carries the deferred record, so only a refreshed history can show the
+	// receipt.
+	posted := deferred
+	posted.Publish = &state.Publication{Status: "posted", ReviewID: 42}
+	f.setHistory([]engine.AttemptView{posted})
+	pr.AttemptsRevision = 2
+	item.View = pr
+	waitFor(func(a engine.AttemptView) bool {
+		return a.Publish != nil && a.Publish.Status == "posted" && a.Publish.ReviewID == 42
+	}, "the posted receipt")
+
+	// A settled revision must not keep asking the service.
+	settled := f.callCount()
+	for range 5 {
+		if got := m.detailAttemptsFor(item); len(got) != 1 || got[0].Publish == nil || got[0].Publish.Status != "posted" {
+			t.Fatalf("settled history = %+v", got)
+		}
+	}
+	if after := f.callCount(); after != settled {
+		t.Fatalf("settled history issued %d extra requests", after-settled)
+	}
 }

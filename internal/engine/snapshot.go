@@ -83,6 +83,7 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 	}
 	view.Last = e.lastFinished(pr.key)
 	view.Current = e.currentRun(pr, view)
+	view.AttemptsRevision = pr.historyRev
 	return view
 }
 
@@ -95,12 +96,18 @@ func (e *Engine) indexStartedAttempt(view *AttemptView) {
 	e.attemptPositions[view.ID] = len(e.order)
 	e.attempts[view.ID] = view
 	e.order = append(e.order, view.ID)
+	if key, err := state.ParsePRKey(view.PR); err == nil {
+		if pr, ok := e.prs[key]; ok {
+			pr.historyRev++
+		}
+	}
 }
 
 func (e *Engine) indexFinishedAttempt(pr *prState, view *AttemptView) {
 	if view.Outcome == "" {
 		return
 	}
+	pr.historyRev++
 	position := e.attemptPositions[view.ID]
 	// Completions may be replayed out of order. Original history order is by
 	// started event position, not by completion timestamp.

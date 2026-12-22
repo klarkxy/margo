@@ -2,7 +2,9 @@ package tray
 
 import (
 	"context"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/state"
@@ -16,14 +18,36 @@ type detailAttemptsClient interface {
 
 const detailAttemptsLimit = 50
 
-// detailAttemptVersion changes when the pull request gains an attempt or its
-// newest attempt finishes, so a cached history is replaced exactly then.
+// detailAttemptVersion changes when any attempt of the pull request changes,
+// so a cached history is replaced exactly then. The engine revision covers
+// records outside the newest page, including one whose publication later
+// posts, is skipped or gets a new retry time.
 func detailAttemptVersion(item PRItem) string {
-	last := ""
-	if item.View.Last != nil {
-		last = item.View.Last.ID + ":" + item.View.Last.Outcome
+	return strings.Join([]string{
+		prRef(item.Repo, item.Number),
+		item.HeadSHA,
+		strconv.FormatUint(item.View.AttemptsRevision, 10),
+		attemptHistorySignature(item.View.Last),
+	}, "|")
+}
+
+// attemptHistorySignature captures one attempt's record and publication. A
+// service that predates the revision still refreshes the newest attempt.
+func attemptHistorySignature(attempt *engine.AttemptView) string {
+	if attempt == nil {
+		return ""
 	}
-	return strings.Join([]string{prRef(item.Repo, item.Number), item.HeadSHA, last}, "|")
+	pub := ""
+	if attempt.Publish != nil {
+		pub = strings.Join([]string{
+			attempt.Publish.Status,
+			attempt.Publish.Reason,
+			attempt.Publish.RetryAt.UTC().Format(time.RFC3339),
+			strconv.FormatInt(attempt.Publish.ReviewID, 10),
+			attempt.Publish.Error,
+		}, "~")
+	}
+	return strings.Join([]string{attempt.ID, attempt.Outcome, string(attempt.ErrorClass), attempt.Error, pub}, "|")
 }
 
 func detailAttemptWanted(item PRItem) bool {

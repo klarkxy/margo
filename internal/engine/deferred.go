@@ -126,6 +126,7 @@ func (e *Engine) recordPublication(pr *prState, attemptID, draftID string, publi
 	}
 	if pr != nil {
 		pr.dirty = true
+		pr.historyRev++
 	}
 }
 
