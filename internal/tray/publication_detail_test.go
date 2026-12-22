@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -285,4 +286,71 @@ func TestPublicationNextStepFollowsTheReason(t *testing.T) {
 			t.Fatalf("%s: waiting for a manual publish reads like an offer to publish", lang)
 		}
 	}
+}
+
+// A persistent failure is remembered for the revision that produced it: a
+// redraw must not re-request, and a new revision must try again.
+func TestDetailAttemptsCacheAFailedRead(t *testing.T) {
+	pr := testPRView("o/r", 7)
+	last := testAttempt("page-newest", "o/r", 7, state.OutcomeSucceeded)
+	pr.Last = &last
+	pr.AttemptsRevision = 4
+	f := &failingDetailClient{
+		fakeClient: &fakeClient{status: api.Status{Language: "zh"}, prs: []engine.PRView{pr}},
+		err:        errors.New("service unavailable"),
+	}
+	m := NewModel(f)
+	item := PRItem{Repo: "o/r", Number: 7, HeadSHA: pr.Head, View: pr}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for f.callCount() == 0 && time.Now().Before(deadline) {
+		_ = m.detailAttemptsFor(item)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := f.callCount(); got != 1 {
+		t.Fatalf("failed read issued %d requests, want 1", got)
+	}
+	time.Sleep(30 * time.Millisecond)
+	for range 5 {
+		if got := m.detailAttemptsFor(item); len(got) != 0 {
+			t.Fatalf("failed read kept a history: %+v", got)
+		}
+	}
+	// A request started by one of those draws would land after the last call.
+	time.Sleep(100 * time.Millisecond)
+	if got := f.callCount(); got != 1 {
+		t.Fatalf("a persistent failure issued %d requests, want 1", got)
+	}
+
+	// A new revision is a new question.
+	pr.AttemptsRevision = 5
+	item.View = pr
+	deadline = time.Now().Add(2 * time.Second)
+	for f.callCount() < 2 && time.Now().Before(deadline) {
+		_ = m.detailAttemptsFor(item)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := f.callCount(); got != 2 {
+		t.Fatalf("a new revision issued %d requests in total, want 2", got)
+	}
+}
+
+type failingDetailClient struct {
+	*fakeClient
+	mu    sync.Mutex
+	calls int
+	err   error
+}
+
+func (c *failingDetailClient) PRAttempts(context.Context, state.PRKey, int) ([]engine.AttemptView, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	return nil, c.err
+}
+
+func (c *failingDetailClient) callCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
 }

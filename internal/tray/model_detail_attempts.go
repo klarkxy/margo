@@ -110,6 +110,10 @@ func (m *Model) cachedDetailAttempts(item PRItem) ([]engine.AttemptView, error) 
 			m.mu.Unlock()
 			return attempts, nil
 		}
+	}
+	// A failed read is cached for the same revision too, so a persistent error
+	// does not turn every redraw into another request. A new revision retries.
+	if m.detailAttemptsErrKey[key] == version {
 		if err, ok := m.detailAttemptsErr[key]; ok {
 			m.mu.Unlock()
 			return nil, err
