@@ -56,6 +56,7 @@ type Attempt struct {
 type Progress struct{ Stage, Head string }
 
 type ExecResult struct {
+	RecheckInput []followup.Recheck
 	Rechecks     []finding.Recheck
 	Draft        *store.Draft
 	Usage        *state.Usage

@@ -101,6 +101,7 @@ type PRRequest struct {
 }
 
 type PRResult struct {
+	RecheckInput []followup.Recheck
 	Draft        store.Draft
 	Review       review.Result
 	Model        string
@@ -486,6 +487,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if d.Tracker != nil {
 		progress = d.Tracker.Stage
 	}
+	recheckInput := req.Pending
 	var refresh func(context.Context) ([]source.PriorFinding, error)
 	if req.Target == nil && req.RefreshPending != nil && len(rows) > 0 && newHead {
 		refresh = func(ctx context.Context) ([]source.PriorFinding, error) {
@@ -508,6 +510,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 				prior, _ := threadPrior(fresh, pr.HTMLURL, row, discussion)
 				updated = append(updated, prior)
 			}
+			recheckInput = accepted
 			return updated, nil
 		}
 	}
@@ -536,6 +539,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		IsEndpointHealthy: d.IsEndpointHealthy,
 		OnFailover:        d.OnFailover,
 	}, input)
+	out.RecheckInput = recheckInput
 	out.Review = result
 	if result.Model != "" {
 		out.Model = result.Model

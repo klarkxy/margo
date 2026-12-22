@@ -39,12 +39,20 @@ func (b Inbox) Request(commentID int64) (Recheck, bool) {
 	return Recheck{}, false
 }
 
+func (q Recheck) withTrigger(t Trigger) Recheck {
+	q.Triggers = append(slices.Clone(q.Triggers), t)
+	return q
+}
+
 const mergeWindow = state.RecheckMergeWindow
 
 func (b *Inbox) mergeGroup(thread Thread, head string, t Trigger) *Recheck {
 	var group *Recheck
 	for i := range b.Rechecks {
 		q := &b.Rechecks[i]
+		if thread.retryOnly() && q.PendingFrom != thread.closedGroup {
+			continue
+		}
 		if len(q.Triggers) == 0 || q.RootID != thread.RootID || q.PR != thread.PR || q.Head != head || q.DraftID != thread.DraftID || q.FindingID != thread.Finding.ID {
 			continue
 		}
@@ -165,7 +173,7 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 			}
 			t := Trigger{CommentID: r.ID, AuthorID: r.AuthorID, UpdatedAt: row.UpdatedAt, Body: r.Body, Reason: reason}
 			var group *Recheck
-			var independent *Recheck
+			var candidate Recheck
 			if thread.retryOnly() {
 				// The live PR determines authorization, but the pending reply belongs
 				// to the exact group that closed this thread, even after a push.
@@ -179,16 +187,17 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 				if group == nil {
 					continue
 				}
-				expanded := *group
-				expanded.Triggers = append(slices.Clone(group.Triggers), t)
-				if _, ok := book.RecheckTarget(k, expanded.Key()); !ok {
-					// Discovery excludes closed threads. Only an already pending reply can
-					// enter this path, and the original group must remain unchanged.
-					independent = &Recheck{
-						ID: t.CommentID, PendingFrom: group.ID, PR: k, RootID: group.RootID,
-						DraftID: group.DraftID, FindingID: group.FindingID, Head: group.Head, Triggers: []Trigger{t},
+				candidate = group.withTrigger(t)
+				if _, ok := book.RecheckTarget(k, candidate.Key()); !ok {
+					// Outside the closing group, batch only siblings from that same closure.
+					group = b.mergeGroup(thread, thread.closedHead, t)
+					if group != nil {
+						candidate = group.withTrigger(t)
+					} else {
+						candidate = Recheck{ID: t.CommentID, PendingFrom: thread.closedGroup, PR: k, RootID: thread.RootID,
+							DraftID: thread.DraftID, FindingID: thread.Finding.ID, Head: thread.closedHead, Triggers: []Trigger{t}}
 					}
-					if _, eligible := book.RecheckTarget(k, independent.Key()); !eligible {
+					if _, eligible := book.RecheckTarget(k, candidate.Key()); !eligible {
 						continue
 					}
 				}
@@ -200,8 +209,8 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 				continue
 			}
 			if allowed {
-				if independent != nil {
-					b.Rechecks = append(b.Rechecks, *independent)
+				if thread.retryOnly() && group == nil {
+					b.Rechecks = append(b.Rechecks, candidate)
 				} else if group != nil {
 					group.Triggers = append(group.Triggers, t)
 				} else {

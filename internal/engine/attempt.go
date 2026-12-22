@@ -237,13 +237,17 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	if outcome == state.OutcomeSucceeded && result.Draft != nil {
 		draft := *result.Draft
-		unread := e.protectUnread(pr, ra.attempt, &draft)
+		checked := ra.attempt
+		if result.RecheckInput != nil {
+			checked.Pending = result.RecheckInput
+		}
+		unread := e.protectUnread(pr, checked, &draft)
 		var consumed []state.RecheckKey
 		if stale {
 			draft.Status = store.DraftStale
 			unread = nil
 		} else {
-			consumed = consumedRechecks(ra.attempt, draft)
+			consumed = consumedRechecks(checked, draft)
 		}
 		// Persist the hold with the draft finish so a crash before the publication
 		// journal entry cannot strand a completed watch review.

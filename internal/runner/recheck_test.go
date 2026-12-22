@@ -144,7 +144,14 @@ func TestPushClosedExpansion(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	book := openBookLedger(t).(bookLedger).Book
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, err := state.OpenBook(st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	k := state.NewPRKey("o", "r", 7)
 	at := time.Now().UTC()
 	f := postTestFinding()
@@ -211,6 +218,44 @@ func TestPushClosedExpansion(t *testing.T) {
 		}
 	}
 
+	t.Run("separate pending groups", func(t *testing.T) {
+		reopened, err := state.OpenBook(st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deps := deps
+		deps.Ledger = reopened
+		a, b := q, q
+		a.ID, a.PendingFrom = 32, q.ID
+		b.ID, b.PendingFrom = 33, q.ID
+		a.Triggers = []followup.Trigger{{CommentID: 32, UpdatedAt: at.Add(5 * time.Minute), Body: "first independent"}}
+		b.Triggers = []followup.Trigger{{CommentID: 33, UpdatedAt: at.Add(10 * time.Minute), Body: "second independent"}}
+		invalid.Triggers[0].UpdatedAt = at.Add(15 * time.Minute)
+		req := PRRequest{Owner: "o", Repo: "r", Number: 7, Pending: []followup.Recheck{a, b}, RefreshPending: func(context.Context) ([]followup.Recheck, error) { return []followup.Recheck{b, invalid, a}, nil }}
+		executeReview = func(ctx context.Context, _ store.Config, opts ReviewOptions, in *source.ReviewInput) (review.Result, error) {
+			if len(in.Prior) != 1 || !strings.Contains(in.Prior[0].Replies[1].Body, "second independent") {
+				t.Fatal(in.Prior)
+			}
+			priors, err := opts.RefreshPrior(ctx)
+			if err != nil || len(priors) != 1 || len(priors[0].Replies) != 4 || !strings.Contains(priors[0].Replies[0].Body, "second independent") || !strings.Contains(priors[0].Replies[1].Body, "first independent") {
+				t.Fatal(priors, err)
+			}
+			return review.Result{Rechecks: []finding.Recheck{{ID: f.ID, Status: finding.RecheckOpen}}}, nil
+		}
+		res, err := PreparePRReview(t.Context(), deps, req)
+		if err != nil || len(res.RecheckInput) != 2 || res.RecheckInput[0].Key() != b.Key() || res.RecheckInput[1].Key() != a.Key() {
+			t.Fatal(res.RecheckInput, err)
+		}
+		req.Pending = res.RecheckInput
+		comments := make([]gh.PullComment, 8)
+		for i := range comments {
+			comments[i] = gh.PullComment{ID: int64(100 + i), InReplyToID: 42, Body: strings.Repeat("x", 2100)}
+		}
+		prior, _ := threadPrior(req, "", row, comments)
+		if len(prior.Replies) != 7 || !strings.Contains(prior.Replies[0].Body, "second independent") || !strings.Contains(prior.Replies[1].Body, "first independent") || !strings.HasSuffix(prior.Replies[6].Body, "[reply truncated]") {
+			t.Fatal("discussion displaced trigger evidence")
+		}
+	})
 	q.Triggers = append(q.Triggers, followup.Trigger{CommentID: 31, UpdatedAt: at.Add(2 * time.Minute), Body: "A2 after refresh"})
 	req := PRRequest{Owner: "o", Repo: "r", Number: 7, Target: &q, ExpectedHead: head}
 	if _, err := PreparePRReview(t.Context(), deps, req); !errors.Is(err, ErrRefused) {

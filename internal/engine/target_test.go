@@ -630,6 +630,9 @@ func TestTargetClosedGroupRetry(t *testing.T) {
 		scan         int32
 	}{
 		{"newer_time", finding.RecheckResolved, 11}, {"same_time_higher_id", finding.RecheckRebutted, 12},
+		{"pair_resolved", finding.RecheckResolved, 27}, {"pair_rebutted", finding.RecheckRebutted, 27},
+		{"split_forward_resolved", finding.RecheckResolved, 28}, {"split_forward_rebutted", finding.RecheckRebutted, 28},
+		{"split_reverse_resolved", finding.RecheckResolved, 29}, {"split_reverse_rebutted", finding.RecheckRebutted, 29},
 		{"denied_360", finding.RecheckResolved, 26},
 		{"resolved_299", finding.RecheckResolved, 23}, {"resolved_300", finding.RecheckResolved, 24}, {"resolved_360", finding.RecheckResolved, 25},
 		{"rebutted_299", finding.RecheckRebutted, 23}, {"rebutted_300", finding.RecheckRebutted, 24}, {"rebutted_360", finding.RecheckRebutted, 25},
@@ -646,7 +649,15 @@ func TestTargetClosedGroupRetry(t *testing.T) {
 			a := h.awaitStarted()
 			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
 			old, ok := b.Request(25)
-			if err != nil || !ok || len(old.Triggers) != 1 || len(b.Pending[29]) != 1 {
+			if tc.scan >= 27 {
+				// The first 503 holds further permission reads in that engine pass.
+				idx := followup.Registered(e.book, 9, func(state.PRKey) bool { return true })[k.FullName()]
+				if err := followup.QueueRechecks(t.Context(), h.store, e.book, c, "me", k.FullName(), idx); err == nil || probes.Load() != 3 {
+					t.Fatalf("initial probes=%d err=%v", probes.Load(), err)
+				}
+				b, err = followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
+			}
+			if err != nil || !ok || len(old.Triggers) != 1 || len(b.Pending[29]) != 1 || (tc.scan >= 27 && len(b.Pending[28]) != 1) {
 				t.Fatalf("missing pending A before B closes: %v %v", b.Rechecks, err)
 			}
 			status := tc.status
@@ -667,11 +678,24 @@ func TestTargetClosedGroupRetry(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			go restarted.loop(ctx)
 			defer func() { cancel(); <-restarted.loopDone; restarted.bgWG.Wait() }()
-			if err := restarted.call(ctx, func() error { restarted.startReplies(); return nil }); err != nil {
-				t.Fatal(err)
+			poll := func() {
+				if err := restarted.call(ctx, func() error { restarted.stopReplies(); restarted.startReplies(); return nil }); err != nil {
+					t.Fatal(err)
+				}
+				restarted.bgWG.Wait()
+				h.barrier()
 			}
-			restarted.bgWG.Wait()
-			h.barrier()
+			poll()
+			if tc.scan >= 28 {
+				stale := h.awaitStarted()
+				poll()
+				if v := h.finishAndWait(stale.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen}}}); v.Outcome != state.OutcomeSuperseded {
+					t.Fatalf("stale result applied: %+v", v)
+				}
+				if _, ok := book.RecheckResult(k, old.Key()); !ok {
+					t.Fatal("stale result changed ledger")
+				}
+			}
 			b, err = followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
 			q, ok := b.Request(29)
 			_, late := b.Request(50)
@@ -679,7 +703,16 @@ func TestTargetClosedGroupRetry(t *testing.T) {
 			if tc.scan >= 24 {
 				wantID, wantMembers = 29, 1
 			}
-			if tc.scan >= 23 && probes.Load() != 2 {
+			if tc.scan >= 27 {
+				wantID, wantMembers = 28, 2
+				if tc.scan == 29 {
+					wantID = 29
+				}
+				other, found := b.Request(28)
+				if !found || other.Key() != q.Key() || q.PendingFrom != 25 || len(b.Pending[28]) != 0 || len(b.Rechecks) != 2 || probes.Load() != min(tc.scan-22, 6) {
+					t.Fatalf("pair split or missing: %+v probes=%d", b.Rechecks, probes.Load())
+				}
+			} else if tc.scan >= 23 && probes.Load() != 2 {
 				t.Errorf("permission probes=%d", probes.Load())
 			}
 			if tc.scan == 26 {
@@ -693,6 +726,14 @@ func TestTargetClosedGroupRetry(t *testing.T) {
 				t.Fatalf("retry A found=%v pending=%d late=%v err=%v", ok, len(b.Pending[29]), late, err)
 			}
 			second := h.awaitStarted()
+			if err := restarted.call(ctx, func() error {
+				if restarted.pr(k).running.target.request.Key() != q.Key() {
+					t.Error("incomplete execution evidence")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			final := finding.Recheck{ID: "f2", Status: finding.RecheckOpen, Note: "checked A and B"}
 			if v := h.finishAndWait(second.ID, ExecResult{Rechecks: []finding.Recheck{final}, Usage: &state.Usage{Output: 11}}); v.Outcome != state.OutcomeSucceeded {
 				t.Fatal(v)
@@ -729,7 +770,7 @@ func TestReplyExpandedPush(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		advance, include bool
-	}{{"missing", false, false}, {"covered", false, true}, {"advanced_missing", true, false}, {"advanced_covered", true, true}} {
+	}{{"missing", false, false}, {"covered", false, true}, {"advanced_missing", true, false}, {"advanced_covered", true, true}, {"filtered_input", true, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			include := tc.include
 			h, c, actor, scan := setupRecheckInbox(t)
@@ -779,9 +820,14 @@ func TestReplyExpandedPush(t *testing.T) {
 			if include {
 				d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen}}
 			}
-			h.finishAndWait(a.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 11}})
+			result := ExecResult{Draft: d, Usage: &state.Usage{Output: 11}}
+			if tc.name == "filtered_input" {
+				d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen}}
+				result.RecheckInput = []followup.Recheck{}
+			}
+			h.finishAndWait(a.ID, result)
 			actor(func() {
-				if (len(e.pendingRechecks(k)) == 0) != include || len(e.watchStarts) != 2 {
+				if (len(e.pendingRechecks(k)) == 0) != include || (tc.name != "filtered_input" && len(e.watchStarts) != 2) {
 					t.Error("consumption did not match draft")
 				}
 				if g, r := e.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 18 || r != 18 {
@@ -794,6 +840,15 @@ func TestReplyExpandedPush(t *testing.T) {
 			}
 			assertSingleFinishedEvent(t, h.store, first.ID)
 			assertSingleFinishedEvent(t, h.store, a.ID)
+			if tc.name == "filtered_input" {
+				retry := h.awaitStarted()
+				actor(func() {
+					if e.prs[k].running.target.request.Key() != q.Key() {
+						t.Error("wrong retry evidence")
+					}
+				})
+				h.finishAndWait(retry.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen}}})
+			}
 			h.expectNoStart()
 		})
 	}

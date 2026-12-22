@@ -93,6 +93,7 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	if err == nil && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
 		draft := result.Draft
 		out.Draft = &draft
+		out.RecheckInput = append([]followup.Recheck{}, result.RecheckInput...)
 	}
 	if hasUsage(result.Review.Usage) {
 		out.Usage = &state.Usage{

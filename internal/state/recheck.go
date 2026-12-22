@@ -74,26 +74,34 @@ func (k RecheckKey) expands(last RecheckKey) bool {
 }
 
 func (k RecheckKey) pendingAfter(last RecheckKey) bool {
-	if k.PendingFrom <= 0 || k.PendingFrom != last.GroupID || k.GroupID != k.CommentID || k.GroupID == last.GroupID ||
+	if k.PendingFrom <= 0 || k.PendingFrom != last.GroupID || k.GroupID <= 0 || k.GroupID == last.GroupID ||
 		k.Head != last.Head || k.DraftID != last.DraftID || k.RootID != last.RootID ||
 		k.FindingID != last.FindingID || k.CompareVersion(last) <= 0 {
 		return false
 	}
 	var old, next []RecheckTrigger
 	if json.Unmarshal([]byte(last.Members), &old) != nil || json.Unmarshal([]byte(k.Members), &next) != nil ||
-		len(next) != 1 || next[0].CommentID != k.CommentID || !next[0].UpdatedAt.Equal(k.UpdatedAt) {
+		len(old) == 0 || len(next) == 0 || k.WithTriggers(next) != k {
 		return false
 	}
-	outside := false
+	earliest := last.UpdatedAt
+	seen := make(map[int64]bool, len(old)+len(next))
 	for _, t := range old {
-		if t.CommentID == k.CommentID {
-			return false
-		}
-		if k.UpdatedAt.Sub(t.UpdatedAt) >= RecheckMergeWindow {
-			outside = true
+		seen[t.CommentID] = true
+		if t.UpdatedAt.Before(earliest) {
+			earliest = t.UpdatedAt
 		}
 	}
-	return outside
+	if seen[k.GroupID] {
+		return false
+	}
+	for _, t := range next {
+		if t.CommentID <= 0 || seen[t.CommentID] || t.UpdatedAt.Sub(earliest) < RecheckMergeWindow || k.UpdatedAt.Sub(t.UpdatedAt) >= RecheckMergeWindow {
+			return false
+		}
+		seen[t.CommentID] = true
+	}
+	return seen[k.GroupID]
 }
 
 func (row FindingEntry) ClosedByRecheck() bool {

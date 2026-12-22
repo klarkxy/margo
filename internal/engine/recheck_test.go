@@ -38,6 +38,7 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 	}
 	var stage atomic.Int32
 	var retry atomic.Bool
+	var aliceReads, bobReads atomic.Int32
 	now := h.clock.Now()
 	const cmd = "/margo recheck"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +52,19 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			fmt.Fprint(w, `{"id":9,"login":"me"}`)
 			return
 		case "/repos/o/r/collaborators/bob/permission":
+			if n >= 27 {
+				permissionBarrier[0]()
+				probe := bobReads.Add(1)
+				if probe == 2 || (n == 29 && probe == 3) {
+					fmt.Fprint(w, `{`)
+					return
+				}
+				if probe == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprint(w, `{}`)
+					return
+				}
+			}
 			if n < 19 {
 				fmt.Fprint(w, `{`)
 			} else {
@@ -60,7 +74,16 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 		case "/repos/o/r/collaborators/alice/permission":
 			if n >= 23 {
 				permissionBarrier[0]()
-				if !retry.Swap(true) {
+				first := !retry.Swap(true)
+				if n >= 27 {
+					probe := aliceReads.Add(1)
+					if n == 28 && probe == 2 {
+						fmt.Fprint(w, `{`)
+						return
+					}
+					first = probe == 1
+				}
+				if first {
 					w.WriteHeader(http.StatusServiceUnavailable)
 					fmt.Fprint(w, `{}`)
 					return
@@ -119,13 +142,18 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 		add(1, 0, 9, "root")
 		add(2, 0, 9, "root")
 		if n >= 23 {
-			delta := []time.Duration{299, 300, 360, 360}[n-23] * time.Second
+			delta := []time.Duration{299, 300, 360, 360}[min(n, 26)-23] * time.Second
 			w.Header().Set("Date", now.Add(7*time.Minute).Format(http.TimeFormat))
 			for _, r := range rows {
 				r["updated_at"] = now
 			}
 			add(25, 2, 42, cmd+"\nB")
 			rows[len(rows)-1]["updated_at"] = now
+			if n >= 27 {
+				add(28, 2, 44, cmd+"\nC")
+				rows[len(rows)-1]["user"].(map[string]any)["login"] = "bob"
+				rows[len(rows)-1]["updated_at"] = now.Add(5 * time.Minute)
+			}
 			add(29, 2, 43, cmd+"\nA")
 			rows[len(rows)-1]["updated_at"] = now.Add(delta)
 			if retry.Load() {

@@ -104,6 +104,15 @@ func TestRecheckPendingSource(t *testing.T) {
 			t.Fatalf("source=%d id=%d eligible=%v", tc.source, tc.id, ok)
 		}
 	}
+	q.ID, q.PendingFrom = 19, 18
+	a := Trigger{CommentID: 19, UpdatedAt: at.Add(5 * time.Minute)}
+	b := Trigger{CommentID: 20, UpdatedAt: at.Add(6 * time.Minute)}
+	for _, bad := range [][]Trigger{{a, a}, {b}, {a, {CommentID: 17, UpdatedAt: b.UpdatedAt}}, {a, {CommentID: 20, UpdatedAt: at.Add(10 * time.Minute)}}, {a, {CommentID: 20, UpdatedAt: at.Add(299 * time.Second)}}} {
+		q.Triggers = bad
+		if _, ok := book.RecheckTarget(doc.Key, q.Key()); ok {
+			t.Fatalf("accepted invalid pending group: %+v", bad)
+		}
+	}
 }
 
 func TestClosedGroupPendingAuthorization(t *testing.T) {

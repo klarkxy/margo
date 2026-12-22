@@ -138,6 +138,7 @@ func pushRecheckRows(ledger Ledger, rows, regular []store.PRFinding, req PRReque
 		byID[row.Finding.ID] = row
 	}
 	selected := slices.Clone(regular)
+	added := make(map[string]bool)
 	var accepted []followup.Recheck
 	for _, q := range req.Pending {
 		row, ok := byID[q.FindingID]
@@ -157,9 +158,11 @@ func pushRecheckRows(ledger Ledger, rows, regular []store.PRFinding, req PRReque
 			if err != nil {
 				return nil, nil, err
 			}
-			selected = append(selected, original)
+			if !added[q.FindingID] {
+				selected = append(selected, original)
+				added[q.FindingID] = true
+			}
 			accepted = append(accepted, q)
-			delete(byID, q.FindingID)
 		}
 	}
 	return selected, accepted, nil
