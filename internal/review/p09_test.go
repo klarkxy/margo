@@ -334,13 +334,20 @@ func (d debitClient) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.
 }
 
 func TestDebitInvestigation(t *testing.T) {
-	data, err := os.ReadFile("../../eval/cases/ptc/debits.json")
+	data, err := os.ReadFile("../../eval/cases/ptc/debits.jsonl")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var cases []debitCase
-	if err = json.Unmarshal(data, &cases); err != nil || len(cases) != 7 {
-		t.Fatal(err)
+	for line := range bytes.Lines(data) {
+		var c debitCase
+		if err := json.Unmarshal(line, &c); err != nil {
+			t.Fatal(err)
+		}
+		cases = append(cases, c)
+	}
+	if len(cases) != 7 {
+		t.Fatalf("got %d cases, want 7", len(cases))
 	}
 	dir := debitRepo(t)
 	model := "offline"

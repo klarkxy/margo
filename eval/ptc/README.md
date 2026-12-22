@@ -6,7 +6,7 @@ In this small controlled workload it preserved the expected evidence but require
 
 ## Design
 
-Run on 2026-12-22, Go 1.27.4, Windows amd64, P08 `047faa5381cef7d772b837cef5e1ebc599af0837` plus these evaluation files. Both arms include #310 `61410ff0503fecc2778c0a8aca6b608ef136b17c`. Same native scheduler, default output caps and pagination. [Ground truth](../cases/ptc/debits.json) and `debitRepo` define one synthetic staged Git snapshot. The repository contains only synthetic source. No GitHub accounts or publishing steps are involved.
+Run on 2026-12-22, Go 1.27.4, Windows amd64, P08 `047faa5381cef7d772b837cef5e1ebc599af0837` plus these evaluation files. Both arms include #310 `61410ff0503fecc2778c0a8aca6b608ef136b17c`. Same native scheduler, default output caps and pagination. [Ground truth](../cases/ptc/debits.jsonl) and `debitRepo` define one synthetic staged Git snapshot. The repository contains only synthetic source. No GitHub accounts or publishing steps are involved.
 
 N uses native tools. P adds the production `ptc.md` and `run_code`, retaining native tools. Same single-agent task and JSON verdict instructions, `magpie/remote-magpie/group/deepseek-v4.1-flash` over OpenAI Chat, low effort, one sample at a time, 9 agent turns including seeded actions, 64,000 cumulative token threshold and 90 s per sample. The fixture supplies initial tool calls through the agent stream to control the investigation path. The real model sees their results, can make further calls and decides the verdict. Seed actions cost no generation tokens. This measures investigation and follow-up, not autonomous planning, script generation cost or full PR review quality. Recheck is one prior claim in the prompt. Resume stops at the first turn limit and reopens the disk checkpoint.
 
@@ -38,6 +38,7 @@ Each entry is N / P, summed over four samples per arm except nearest-rank p95 in
 From the repository root with Git and Go, run offline replay and aggregate the [recorded samples](samples.jsonl) with Python 3. Use the isolation prerequisites in the [README](../../README.md). A skipped isolation test does not validate PTC.
 
 ```sh
+go test ./cmd/margo-eval -run TestCommittedCases -count=1
 go test ./internal/review -run '^(TestDebitInvestigation|TestPTC)' -count=1 -v
 python eval/ptc/summarize.py
 ```

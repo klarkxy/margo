@@ -5,7 +5,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-cases = json.loads((Path(__file__).parent.parent / 'cases/ptc/debits.json').read_text())
+case_file = Path(__file__).parent.parent / 'cases/ptc/debits.jsonl'
+cases = [json.loads(line) for line in case_file.read_text(encoding='utf-8').splitlines()]
 expected = Counter((c['id'], arm, warm) for c in cases for arm in (False, True) for warm in (False, True))
 rows = []
 runs = {}
