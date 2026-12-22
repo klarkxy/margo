@@ -229,12 +229,12 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	// Only the initial GetPR can be deferred here. Reconciliation and
 	// uncertain writes retain their normal failure handling.
 	if failure, ok := gh.ReadFailureOf(err); !posted.ReviewAttempted && ok && failure.Operation == "get_pr" && gh.IsTransient(err) {
-		return state.Publication{Status: PublicationDeferred, Reason: "github_read_" + string(failure.Kind), RetryAt: failure.RetryAt}
+		return state.Publication{Status: PublicationDeferred, Reason: "github_read_" + string(failure.Kind), RetryAt: failure.RetryAt, Account: publishAccountOf(cfg, ghClient)}
 	}
 	var held *heldRead
 	var limited *gh.APIError
 	if !posted.ReviewAttempted && errors.Is(err, gh.ErrReadHeld) && ((errors.As(err, &held) && held.key.Operation == "get_pr") || (errors.As(err, &limited) && limited.Path == "get_pr")) {
-		return state.Publication{Status: PublicationDeferred, Reason: "github_read_permit"}
+		return state.Publication{Status: PublicationDeferred, Reason: "github_read_permit", Account: publishAccountOf(cfg, ghClient)}
 	}
 	if errors.Is(err, runner.ErrAutoPostSkipped) {
 		return state.Publication{Status: "skipped", Warnings: []string{"Auto-post skipped: review eligibility could not be confirmed. The draft remains local."}}
@@ -244,6 +244,12 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		// pull that turned draft never reaches the gate. Map it to the same
 		// reason the gate reports.
 		return state.Publication{Status: "skipped", Reason: string(policy.ReasonDraftPR)}
+	}
+	if !posted.ReviewAttempted && errors.Is(err, store.ErrDraftBusy) {
+		// A manual publish owns the draft: nothing was written yet, so wait
+		// for its receipt instead of recording a failure the user cannot act
+		// on.
+		return state.Publication{Status: PublicationDeferred, Reason: ReasonDraftBusy, Account: publishAccountOf(cfg, ghClient)}
 	}
 	if errors.Is(err, runner.ErrRefused) {
 		text := err.Error()
@@ -259,6 +265,9 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		out.Error = llm.SanitizeErrorText(err.Error())
 		var pending *store.PublishPendingError
 		if errors.As(err, &pending) {
+			// The write result is unknown and the intent is still on the draft:
+			// the user reconciles before any new publish.
+			out.Reconcile = true
 			out.Warnings = append(out.Warnings, "To reconcile without reposting the review, run: "+pending.Command())
 		} else if posted.ReviewAttempted && !errors.Is(err, runner.ErrRefused) {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("The review may already be on GitHub. Check the PR first; if the review is absent and the draft is still open, retry with: margo post %s", draftID))
@@ -286,6 +295,17 @@ func (p RunnerPublisher) Reconcile(ctx context.Context, draftID, intentID string
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, intentID)
 	return err
+}
+
+// publishAccountOf names the account that may publish a draft the publisher
+// just deferred. The verified client login wins over the configured name.
+func publishAccountOf(cfg store.Config, client *gh.Client) string {
+	if client != nil {
+		if login := strings.TrimSpace(client.User); login != "" {
+			return login
+		}
+	}
+	return strings.TrimSpace(cfg.GitHub.User)
 }
 
 func (p RunnerPublisher) loadForPost() (store.Config, error) {

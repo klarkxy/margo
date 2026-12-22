@@ -83,6 +83,7 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 	}
 	view.Last = e.lastFinished(pr.key)
 	view.Current = e.currentRun(pr, view)
+	view.AttemptsRevision = pr.historyRev
 	return view
 }
 
@@ -95,12 +96,18 @@ func (e *Engine) indexStartedAttempt(view *AttemptView) {
 	e.attemptPositions[view.ID] = len(e.order)
 	e.attempts[view.ID] = view
 	e.order = append(e.order, view.ID)
+	if key, err := state.ParsePRKey(view.PR); err == nil {
+		if pr, ok := e.prs[key]; ok {
+			pr.historyRev++
+		}
+	}
 }
 
 func (e *Engine) indexFinishedAttempt(pr *prState, view *AttemptView) {
 	if view.Outcome == "" {
 		return
 	}
+	pr.historyRev++
 	position := e.attemptPositions[view.ID]
 	// Completions may be replayed out of order. Original history order is by
 	// started event position, not by completion timestamp.
@@ -143,6 +150,29 @@ func (e *Engine) attemptsPage(beforeID string, limit int) []AttemptView {
 		if view := e.attempts[e.order[i]]; view != nil {
 			out = append(out, *view)
 		}
+	}
+	return out
+}
+
+// prAttemptsPage lists one pull request's attempts from the complete history
+// index. A detail view then finds its own records even when they fall outside
+// the newest global page.
+func (e *Engine) prAttemptsPage(key state.PRKey, beforeID string, limit int) []AttemptView {
+	end := len(e.order)
+	if beforeID != "" {
+		var ok bool
+		if end, ok = e.attemptPositions[beforeID]; !ok {
+			return []AttemptView{}
+		}
+	}
+	want := key.String()
+	out := make([]AttemptView, 0, min(end, 32))
+	for i := end - 1; i >= 0 && (limit <= 0 || len(out) < limit); i-- {
+		view := e.attempts[e.order[i]]
+		if view == nil || view.PR != want {
+			continue
+		}
+		out = append(out, *view)
 	}
 	return out
 }

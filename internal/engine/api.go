@@ -298,6 +298,30 @@ func (e *Engine) Attempts(beforeID string, limit int) []AttemptView {
 	}
 }
 
+// PRAttempts returns one pull request's attempts from the complete history
+// index instead of the newest page.
+func (e *Engine) PRAttempts(key state.PRKey, beforeID string, limit int) []AttemptView {
+	reply := make(chan []AttemptView, 1)
+	select {
+	case e.events <- func() {
+		reply <- e.prAttemptsPage(key, beforeID, limit)
+	}:
+	case <-e.loopDone:
+		return e.prAttemptsPage(key, beforeID, limit)
+	}
+	select {
+	case out := <-reply:
+		return out
+	case <-e.loopDone:
+		select {
+		case out := <-reply:
+			return out
+		default:
+			return e.prAttemptsPage(key, beforeID, limit)
+		}
+	}
+}
+
 type attemptLookup struct {
 	view AttemptView
 	ok   bool

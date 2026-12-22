@@ -191,7 +191,7 @@ func TestDeferredAutoPostWaitsForFirstObservationAfterRestart(t *testing.T) {
 		{Ev: state.EvStarted, ID: id, At: at.Add(-2 * time.Minute), PR: "o/r#1", Head: "aaa111", Trigger: "watch"},
 		{Ev: state.EvFinished, ID: id, At: at.Add(-time.Minute), Head: "aaa111", Outcome: state.OutcomeSucceeded, DraftID: draft.ID},
 		{Ev: state.EvPublished, ID: id, At: at.Add(-time.Minute), DraftID: draft.ID, Publish: &state.Publication{
-			Status: PublicationDeferred, Reason: string(policy.ReasonScanUnverified),
+			Status: PublicationDeferred, Reason: string(policy.ReasonScanUnverified), Account: "me",
 		}},
 	} {
 		if err := h.store.AppendAttempt(ev); err != nil {
@@ -256,7 +256,7 @@ func TestDeferredAutoPostAbandonedWithoutObservation(t *testing.T) {
 				{Ev: state.EvStarted, ID: id, At: at.Add(-2 * time.Minute), PR: "o/r#1", Head: "aaa111", Trigger: "watch"},
 				{Ev: state.EvFinished, ID: id, At: at.Add(-time.Minute), Head: "aaa111", Outcome: state.OutcomeSucceeded, DraftID: draft.ID},
 				{Ev: state.EvPublished, ID: id, At: at.Add(-time.Minute), DraftID: draft.ID, Publish: &state.Publication{
-					Status: PublicationDeferred, Reason: ReasonShutdown,
+					Status: PublicationDeferred, Reason: ReasonShutdown, Account: "me",
 				}},
 			} {
 				if err := h.store.AppendAttempt(ev); err != nil {

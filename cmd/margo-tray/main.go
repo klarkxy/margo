@@ -30,6 +30,13 @@ type clientHolder struct {
 	c  *api.Client
 }
 
+// The tray asks for a pull request's own history through this holder. Keep the
+// method set explicit so dropping it fails the build instead of silently
+// falling back to the newest page.
+var _ interface {
+	PRAttempts(context.Context, state.PRKey, int) ([]engine.AttemptView, error)
+} = (*clientHolder)(nil)
+
 func (h *clientHolder) set(c *api.Client) { h.mu.Lock(); h.c = c; h.mu.Unlock() }
 func (h *clientHolder) get() (*api.Client, error) {
 	h.mu.RLock()
@@ -67,6 +74,17 @@ func (h *clientHolder) Attempts(ctx context.Context, limit int, before string) (
 	}
 	return c.Attempts(ctx, limit, before)
 }
+
+// PRAttempts forwards one pull request's own history. Every tray read goes
+// through this holder, so the method must exist here as well as on api.Client.
+func (h *clientHolder) PRAttempts(ctx context.Context, key state.PRKey, limit int) ([]engine.AttemptView, error) {
+	c, e := h.get()
+	if e != nil {
+		return nil, e
+	}
+	return c.PRAttempts(ctx, key, limit)
+}
+
 func (h *clientHolder) Attempt(ctx context.Context, id string) (engine.AttemptView, error) {
 	c, e := h.get()
 	if e != nil {
