@@ -77,7 +77,8 @@ type Deps struct {
 }
 
 type PRRequest struct {
-	RefreshPending func(context.Context) ([]followup.Recheck, error)
+	ExcludedReplies map[int64]bool
+	RefreshPending  func(context.Context) ([]followup.Recheck, error)
 	// ExpectedHead pins batch reviews to the selected commit.
 	ExpectedHead string
 	Target       *followup.Recheck

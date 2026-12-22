@@ -247,7 +247,15 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			checked.Pending = result.RecheckInput
 		}
 		consumed := consumedRechecks(checked, draft)
-		unread := e.protectUnread(pr, checked, &draft)
+		unread := e.protectUnread(pr, checked, &draft, result.rejected)
+		var rejected []state.RecheckKey
+		for k := range result.rejected {
+			rejected = append(rejected, k)
+			if draft.ReplyRequests == nil {
+				draft.ReplyRequests = map[string]int64{}
+			}
+			draft.ReplyRequests[k.FindingID] = k.GroupID
+		}
 		if stale {
 			draft.Status = store.DraftStale
 			unread = nil
@@ -260,7 +268,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 		checked.closedRequests = result.closedRequests
 		replies := e.reviewReplies(checked, draft, consumed)
-		if err := e.book.SaveDraftWithReplies(&draft, ev, consumed, unread, replies); err != nil {
+		if err := e.book.SaveDraftWithReplies(&draft, ev, consumed, unread, replies, rejected...); err != nil {
 			outcome = state.OutcomeFailed
 			errClass = policy.ErrClassInternal
 			ev.Publish = nil

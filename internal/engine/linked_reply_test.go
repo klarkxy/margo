@@ -44,7 +44,7 @@ func (p *replyRecoveryPublisher) AutoPost(ctx context.Context, id string, allow 
 }
 
 func TestLinkedReplyRecovery(t *testing.T) {
-	for _, mode := range []string{"receipt", "defer", "closed", "disabled", "manual"} {
+	for _, mode := range []string{"receipt", "defer", "closed", "disabled", "manual", "head"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newHarness(t)
 			parent := draftFor("o", "r", 1, "aaa111")
@@ -73,6 +73,10 @@ func TestLinkedReplyRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			pub := &replyRecoveryPublisher{fakePublisher: newFakePublisher(), t: t}
+			head := "aaa111"
+			if mode == "head" {
+				head = "bbb222"
+			}
 			run := func(enabled bool) store.Draft {
 				b, err := state.OpenBook(h.store, h.clock.Now)
 				if err != nil {
@@ -82,7 +86,7 @@ func TestLinkedReplyRecovery(t *testing.T) {
 				cfg := h.cfg
 				cfg.Watch.AutoPost = enabled
 				w := newFakeWatcher()
-				w.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "aaa111"))}
+				w.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", head))}
 				e, err := New(Options{Store: h.store, Book: b, Watcher: w, Executor: h.exec, Publisher: pub, Clock: h.clock, LoadConfig: func() (store.Config, error) { return cfg, nil }})
 				if err != nil {
 					t.Fatal(err)
@@ -123,9 +127,10 @@ func TestLinkedReplyRecovery(t *testing.T) {
 				pub.publication = state.Publication{Status: "skipped", Reason: "thread_closed"}
 			}
 			d := run(mode != "disabled")
+			head = "aaa111"
 			pub.publication = state.Publication{Status: "posted"}
 			run(true)
-			want := map[string]string{"disabled": ReasonAutoPostDisabled, "closed": "thread_closed"}[mode]
+			want := map[string]string{"head": ReasonHeadChanged, "disabled": ReasonAutoPostDisabled, "closed": "thread_closed"}[mode]
 			if d.Reply.AutoPending || d.Reply.LocalReason != want || d.Reply.Body != "result" {
 				t.Fatal(d.Reply)
 			}

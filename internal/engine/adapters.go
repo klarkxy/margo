@@ -70,49 +70,37 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		IsEndpointHealthy: x.IsEndpointHealthy,
 		OnFailover:        x.OnFailover,
 	}
-	closed := map[int64]bool{}
-	verify := func(ctx context.Context, pending []followup.Recheck) ([]followup.Recheck, error) {
-		for _, q := range pending {
-			q.Head = a.Head
-			err := followup.VerifyReply(ctx, deps.GitHub, a.replyLogin, a.replyViewer, q)
-			if errors.Is(err, followup.ErrThreadClosed) {
-				closed[q.ID] = true
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-		}
-		return pending, nil
-	}
+	checks := replyChecks{client: deps.GitHub, attempt: a, closed: map[int64]bool{}, rejected: map[state.RecheckKey]bool{}, excluded: map[int64]bool{}}
 	initial := a.Pending
 	if target != nil && len(initial) == 0 {
 		initial = []followup.Recheck{*target}
 	}
-	if _, err := verify(ctx, initial); err != nil {
+	accepted, err := checks.verify(ctx, initial, target != nil)
+	if err != nil {
 		return ExecResult{Err: err, PRUnverified: true}
 	}
-	if refresh := a.RefreshPending; refresh != nil {
-		a.RefreshPending = func(ctx context.Context) ([]followup.Recheck, error) {
-			pending, err := refresh(ctx)
-			if err != nil {
-				return nil, err
-			}
-			return verify(ctx, pending)
-		}
-	}
 	req := runner.PRRequest{
-		Target: target, Pending: a.Pending, RefreshPending: a.RefreshPending,
+		Target: target, Pending: accepted, ExcludedReplies: checks.excluded,
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan, PTC: a.Params.PTC,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
 		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
 	}
+	if refresh := a.RefreshPending; refresh != nil {
+		req.RefreshPending = func(ctx context.Context) ([]followup.Recheck, error) {
+			pending, err := refresh(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return checks.verify(ctx, pending, false)
+		}
+	}
 	req.ExpectedHead = a.ExpectedHead
 	req.MaxLines = requestMaxLines(cfg, a)
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
-		closedRequests: closed,
+		closedRequests: checks.closed,
+		rejected:       checks.rejected,
 		Language:       result.Language,
 		Rechecks:       result.Review.Rechecks,
 		Model:          result.Model,
@@ -340,4 +328,38 @@ func (p RunnerPublisher) githubClient() *gh.Client {
 		return p.GitHubFunc()
 	}
 	return p.GitHub
+}
+
+type replyChecks struct {
+	client   *gh.Client
+	attempt  Attempt
+	closed   map[int64]bool
+	rejected map[state.RecheckKey]bool
+	excluded map[int64]bool
+}
+
+// Keep the original inbox key. Only the live check follows the push head.
+func (v replyChecks) verify(ctx context.Context, pending []followup.Recheck, targeted bool) ([]followup.Recheck, error) {
+	clear(v.rejected)
+	clear(v.excluded)
+	var accepted []followup.Recheck
+	for _, q := range pending {
+		live := q
+		live.Head = v.attempt.Head
+		err := followup.VerifyReply(ctx, v.client, v.attempt.replyLogin, v.attempt.replyViewer, live)
+		switch {
+		case errors.Is(err, followup.ErrThreadClosed):
+			v.closed[q.ID] = true
+		case !targeted && errors.Is(err, followup.ErrInvalidTrigger):
+			v.rejected[q.Key()] = true
+			for _, t := range q.Triggers {
+				v.excluded[t.CommentID] = true
+			}
+			continue
+		case err != nil:
+			return nil, err
+		}
+		accepted = append(accepted, q)
+	}
+	return accepted, nil
 }

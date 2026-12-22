@@ -1467,6 +1467,8 @@ func (c *Client) ReplyToComment(ctx context.Context, owner, repo string, number 
 
 const reviewThreadsQuery = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{isResolved comments(first:1){nodes{databaseId}}}}}}}`
 
+var ErrReplyUnavailable = errors.New("GitHub review thread unavailable")
+
 var ErrThreadResolutionForbidden = errors.New("GitHub GraphQL: cannot read thread resolution")
 
 func (c *Client) ThreadResolution(ctx context.Context, owner, repo string, number int) (map[int64]bool, error) {
@@ -1481,7 +1483,7 @@ func (c *Client) ReplyOpen(ctx context.Context, owner, repo string, number int, 
 	}
 	resolved, found := threads[root]
 	if !found {
-		return false, errors.New("GitHub review thread missing")
+		return false, fmt.Errorf("%w: GitHub review thread missing", ErrReplyUnavailable)
 	}
 	return !resolved, nil
 }
@@ -1558,7 +1560,7 @@ func (c *Client) threadResolution(ctx context.Context, owner, repo string, numbe
 					return nil, errors.New("GitHub review thread state ambiguous")
 				}
 				if !*thread.IsResolved && !*thread.ViewerCanReply {
-					return nil, errors.New("GitHub review thread reply forbidden")
+					return nil, fmt.Errorf("%w: GitHub review thread reply forbidden", ErrReplyUnavailable)
 				}
 			}
 			if thread.IsResolved != nil {

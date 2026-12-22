@@ -266,10 +266,13 @@ func (e *Engine) refreshPending(ctx context.Context, pr *prState, ra *runningAtt
 
 // Evidence arriving after the model's final input belongs to the next target.
 // A draft based on an older snapshot must not close that thread.
-func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft) []state.RecheckKey {
+func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft, rejected map[state.RecheckKey]bool) []state.RecheckKey {
 	var unread []state.RecheckKey
 	// Filter exact inputs before choosing a handoff: an older group can arrive last.
 	pending := slices.DeleteFunc(e.pendingRechecks(pr.key), func(q followup.Recheck) bool {
+		if rejected[q.Key()] {
+			return true
+		}
 		if !slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == q.FindingID && !r.ExecutionFailed }) {
 			return false
 		}

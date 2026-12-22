@@ -3,21 +3,31 @@ package followup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/gh"
 )
 
+var ErrInvalidTrigger = errors.New("invalid recheck evidence")
+
 var ErrThreadClosed = errors.New("review thread resolved")
 
 // VerifyReply checks the queued evidence against GitHub immediately before a reply.
-func VerifyReply(ctx context.Context, c *gh.Client, login string, viewer int64, q Recheck) error {
+func VerifyReply(ctx context.Context, c *gh.Client, login string, viewer int64, q Recheck) (err error) {
 	k := q.PR
 	if c == nil || login == "" || viewer <= 0 || q.RootID <= 0 || q.Head == "" || len(q.Triggers) == 0 || k.Number <= 0 || k.Owner == "" || k.Repo == "" {
 		return errors.New("incomplete reply evidence")
 	}
 	ctx = gh.WithReadClass(ctx, gh.ReadFollowup)
 	token := c.CurrentToken()
+	defer func() {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if token != c.CurrentToken() {
+			err = errors.New("GitHub credential changed during reply verification")
+		}
+	}()
 	user, err := c.FreshIdentity(ctx)
 	if err != nil {
 		return err
@@ -44,30 +54,30 @@ func VerifyReply(ctx context.Context, c *gh.Client, login string, viewer int64, 
 		live[r.ID] = r
 	}
 	if root := live[q.RootID]; root.InReplyToID != 0 || root.AuthorID != viewer {
-		return errors.New("missing or foreign review root")
+		return fmt.Errorf("%w: missing or foreign review root", ErrInvalidTrigger)
 	}
 	for _, t := range q.Triggers {
 		r := live[t.CommentID]
 		if t.CommentID <= 0 || r.InReplyToID != q.RootID || r.AuthorID != t.AuthorID || r.Body != t.Body || t.UpdatedAt.IsZero() || !r.LastUpdatedAt.Equal(t.UpdatedAt) {
-			return errors.New("recheck trigger changed")
+			return fmt.Errorf("%w: recheck trigger changed", ErrInvalidTrigger)
 		}
 		if _, ok := ParseRecheck(r.Body); !ok {
-			return errors.New("invalid recheck command")
+			return fmt.Errorf("%w: invalid recheck command", ErrInvalidTrigger)
 		}
 		allowed, err := c.CanRecheck(ctx, pr, r)
 		if err != nil {
 			return err
 		}
 		if !allowed {
-			return errors.New("recheck author no longer authorized")
+			return fmt.Errorf("%w: recheck author no longer authorized", ErrInvalidTrigger)
 		}
 	}
 	open, err := c.ReplyOpen(ctx, k.Owner, k.Repo, k.Number, q.RootID)
+	if errors.Is(err, gh.ErrReplyUnavailable) {
+		return fmt.Errorf("%w: %w", ErrInvalidTrigger, err)
+	}
 	if err != nil {
 		return err
-	}
-	if token != c.CurrentToken() {
-		return errors.New("GitHub credential changed during reply verification")
 	}
 	if !open {
 		return ErrThreadClosed

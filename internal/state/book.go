@@ -297,14 +297,14 @@ func (b *Book) SaveDraftWithRecheckHandoff(d *store.Draft, finish AttemptEvent, 
 	return b.SaveDraftWithReplies(d, finish, consumed, unread, nil)
 }
 
-func (b *Book) SaveDraftWithReplies(d *store.Draft, finish AttemptEvent, consumed, unread []RecheckKey, replies []store.Draft) error {
+func (b *Book) SaveDraftWithReplies(d *store.Draft, finish AttemptEvent, consumed, unread []RecheckKey, replies []store.Draft, rejected ...RecheckKey) error {
 	if !finish.isSuccessfulFinish() {
 		return fmt.Errorf("invalid draft completion event")
 	}
-	return b.saveDraftWithFinish(d, &finish, consumed, unread, replies)
+	return b.saveDraftWithFinish(d, &finish, consumed, unread, replies, rejected...)
 }
 
-func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey, replies []store.Draft) error {
+func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey, replies []store.Draft, rejected ...RecheckKey) error {
 	if d == nil {
 		return fmt.Errorf("draft is nil")
 	}
@@ -312,7 +312,7 @@ func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consume
 	defer b.mu.Unlock()
 	saved := cloneDraft(*d)
 	staged := slices.Clone(replies)
-	if err := b.saveDraft(&saved, finish, consumed, unread, staged); err != nil {
+	if err := b.saveDraft(&saved, finish, consumed, unread, staged, rejected); err != nil {
 		return err
 	}
 	copy(replies, staged)
@@ -320,7 +320,7 @@ func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consume
 	return nil
 }
 
-func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey, replies []store.Draft) error {
+func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey, replies []store.Draft, rejected []RecheckKey) error {
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = b.now()
 	}
@@ -384,7 +384,7 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 	}
 	if finish != nil {
 		doc.consumeRechecks(consumed, unread...)
-		doc.handoffRechecks(d, unread)
+		doc.handoffRechecks(d, unread, rejected)
 		if len(d.PendingRechecks) == 0 {
 			finish.Publish = nil
 		}

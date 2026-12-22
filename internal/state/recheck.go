@@ -158,7 +158,7 @@ func (row FindingEntry) BoundRecheck(key RecheckKey) bool {
 	return row.HasRecheckHandoff() && row.Recheck.Handoff.matches(key)
 }
 
-func (doc *PRDoc) handoffRechecks(d *store.Draft, unread []RecheckKey) {
+func (doc *PRDoc) handoffRechecks(d *store.Draft, unread, rejected []RecheckKey) {
 	if d.Status != store.DraftOpen || d.HeadSHA == "" {
 		return
 	}
@@ -166,7 +166,10 @@ func (doc *PRDoc) handoffRechecks(d *store.Draft, unread []RecheckKey) {
 	// A later push may have started with the unread group already in flight.
 	for _, row := range doc.Findings {
 		if row.Recheck != nil && row.Recheck.Handoff.Head != "" {
-			unread = append(unread, row.Recheck.Handoff.Key)
+			// An invalid input is neither consumed nor a reason to hold this push.
+			if !slices.ContainsFunc(rejected, row.Recheck.Handoff.matches) {
+				unread = append(unread, row.Recheck.Handoff.Key)
+			}
 		}
 	}
 	for _, key := range unread {

@@ -298,7 +298,7 @@ func TestBookDraftRepliesAtomic(t *testing.T) {
 }
 
 func TestBookRecheckHandoff(t *testing.T) {
-	for _, mode := range []string{"apply", "cancel", "cancel restart", "draft decision", "other group", "open"} {
+	for _, mode := range []string{"apply", "cancel", "cancel restart", "draft decision", "other group", "open", "rejected"} {
 		t.Run(mode, func(t *testing.T) {
 			b, k, key := recheckBook(t)
 			key.GroupID = 10
@@ -333,6 +333,23 @@ func TestBookRecheckHandoff(t *testing.T) {
 			row, ok := b.RecheckTarget(k, second)
 			if !ok || row.LastCheckedHead != key.Head {
 				t.Fatalf("unread target = %+v, %v", row, ok)
+			}
+			if mode == "rejected" {
+				next := bookTestDraft()
+				next.ID = ""
+				next.HeadSHA = "H3"
+				finish.ID = "next"
+				finish.Head = next.HeadSHA
+				if err := b.SaveDraftWithReplies(&next, finish, nil, nil, nil, second); err != nil {
+					t.Fatal(err)
+				}
+				if len(next.PendingRechecks) != 0 || len(next.ReplyDraftIDs) != 0 {
+					t.Fatal("invalid trigger held the new review")
+				}
+				if _, ok := b.RecheckTarget(k, second); !ok {
+					t.Fatal("invalid trigger counted as reviewed")
+				}
+				return
 			}
 			if mode == "draft decision" || mode == "other group" || mode == "open" {
 				if row.RecheckHead(unread) != key.Head {

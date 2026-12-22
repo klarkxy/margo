@@ -93,11 +93,14 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 			}
 			return review.Result{Usage: llm.Usage{Output: 9}, Rechecks: []finding.Recheck{{ID: f.ID, Status: finding.RecheckOpen}}}, nil
 		}
+		if strings.Contains(text, "discussion_r106") {
+			t.Fatal("excluded comment returned as ordinary evidence")
+		}
 		if opts.RefreshPrior == nil {
 			t.Fatal("push missing refresh")
 		}
 		refreshed, err := opts.RefreshPrior(t.Context())
-		if err != nil || len(refreshed) != 2 || !strings.Contains(fmt.Sprint(refreshed[0].Replies), "arrived during review") {
+		if err != nil || len(refreshed) != 2 || strings.Contains(fmt.Sprint(refreshed), "discussion_r106") || !strings.Contains(fmt.Sprint(refreshed[0].Replies), "arrived during review") {
 			t.Fatal(refreshed, err)
 		}
 		if opts.TargetOnly || len(in.Known) != 2 || len(in.Prior) != 2 || in.Since != base {
@@ -114,6 +117,7 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 		t.Fatalf("stale target: %v", err)
 	}
 	req.Target, req.Pending = nil, []followup.Recheck{q}
+	req.ExcludedReplies = map[int64]bool{106: true}
 	req.RefreshPending = func(context.Context) ([]followup.Recheck, error) {
 		expanded := q
 		expanded.Triggers = append(expanded.Triggers, followup.Trigger{CommentID: 111, Body: "arrived during review"})
