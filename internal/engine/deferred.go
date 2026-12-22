@@ -21,14 +21,18 @@ const PublicationDeferred = "deferred"
 // Engine-side reason codes for an automatic publication that policy does not
 // name. They travel in Publication.Reason next to the policy.Reason codes.
 const (
-	ReasonRecheckPending   = "recheck_pending"
-	ReasonShutdown         = "shutdown"
-	ReasonHeadChanged      = "head_changed"
-	ReasonDraftHandled     = "draft_handled"
-	ReasonDraftUnavailable = "draft_unavailable"
-	ReasonDraftIncomplete  = "draft_incomplete"
-	ReasonAutoPostDisabled = "auto_post_disabled"
-	ReasonScopeChanged     = "scope_changed"
+	ReasonRecheckPending    = "recheck_pending"
+	ReasonShutdown          = "shutdown"
+	ReasonHeadChanged       = "head_changed"
+	ReasonDraftHandled      = "draft_handled"
+	ReasonDraftUnavailable  = "draft_unavailable"
+	ReasonDraftIncomplete   = "draft_incomplete"
+	ReasonAutoPostDisabled  = "auto_post_disabled"
+	ReasonScopeChanged      = "scope_changed"
+	ReasonCanceledHead      = "canceled_head"
+	ReasonAccountChanged    = "account_changed"
+	ReasonAccountUnverified = "account_unverified"
+	ReasonDraftBusy         = "draft_busy"
 )
 
 // deferredPublication is a succeeded watch review whose auto-post was blocked
@@ -39,6 +43,45 @@ type deferredPublication struct {
 	draftID string
 	head    string
 	trigger policy.Trigger
+	// account is the GitHub login that may publish this draft. An empty
+	// value means the producing account cannot be confirmed.
+	account string
+}
+
+// publishingAccount is the login that produced one attempt's draft. The
+// attempt's own journal entry wins; the polled identity covers attempts
+// recorded before the login was journaled.
+func (e *Engine) publishingAccount(attemptID string) string {
+	if view := e.attempts[attemptID]; view != nil && view.login != "" {
+		return view.login
+	}
+	return e.publishAccount()
+}
+
+// publishAccount is the GitHub login that may publish a deferred draft. The
+// polled identity wins; before the first poll the configured account stands in.
+func (e *Engine) publishAccount() string {
+	if me := strings.TrimSpace(e.me); me != "" {
+		return me
+	}
+	return strings.TrimSpace(e.cfg.GitHub.User)
+}
+
+// accountRefusal reports why the current identity may not publish a draft
+// produced by account. An empty expected account skips the check; an
+// unestablished identity keeps the publication waiting instead of guessing.
+func (e *Engine) accountRefusal(account string) policy.Reason {
+	if account == "" {
+		return ""
+	}
+	current := e.publishAccount()
+	if current == "" {
+		return policy.ReasonIdentityUnknown
+	}
+	if !strings.EqualFold(current, account) {
+		return policy.Reason(ReasonAccountChanged)
+	}
+	return ""
 }
 
 // deferrableAutoPostReason reports whether a blocked auto-post can still
@@ -110,9 +153,14 @@ func (e *Engine) queueDeferred(pr *prState, attemptID, draftID, head string, tri
 		e.logf("attempt %s: auto-post skipped (%s)", attemptID, reason)
 		return
 	}
+	// Record which account may resume this draft; a later restart or account
+	// switch is judged against it.
+	if pub.Account == "" {
+		pub.Account = e.publishingAccount(attemptID)
+	}
 	e.recordPublication(pr, attemptID, draftID, pub)
 	e.deferredDrafts()[attemptID] = deferredPublication{
-		key: pr.key, draftID: draftID, head: head, trigger: trigger,
+		key: pr.key, draftID: draftID, head: head, trigger: trigger, account: pub.Account,
 	}
 	e.logf("attempt %s: auto-post deferred (%s)", attemptID, pub.Reason)
 }
@@ -146,6 +194,12 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 				continue
 			}
 		}
+		// A cancel is final for this head: the user already decided the draft
+		// must not go out, so a later retry must not revive it.
+		if d.head != "" && strings.EqualFold(e.book.CanceledHead(d.key), d.head) {
+			e.abandonDeferred(pr, id, d, ReasonCanceledHead)
+			continue
+		}
 		// Local facts need no observation: a manually handled draft or a
 		// disabled auto-post switch must end the deferral even while paused or
 		// before the first poll, or the draft could be published later.
@@ -177,6 +231,20 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 			e.abandonDeferred(pr, id, d, ReasonAutoPostDisabled)
 			continue
 		}
+		// A draft may only resume under the account that produced it. An
+		// account that cannot be confirmed is terminal; a missing current
+		// identity keeps waiting for the first poll.
+		if d.account == "" {
+			e.abandonDeferred(pr, id, d, ReasonAccountUnverified)
+			continue
+		}
+		if e.publishAccount() == "" {
+			continue
+		}
+		if reason := e.accountRefusal(d.account); reason != "" {
+			e.abandonDeferred(pr, id, d, string(reason))
+			continue
+		}
 		// A cold start has no observation yet. Wait for the first poll
 		// instead of reading the missing observation as a lost scope.
 		if pr.obs == nil || pr.running != nil {
@@ -197,7 +265,7 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 			e.watchRead(policy.GitHubReadStatus{Until: view.Publish.RetryAt})
 			continue
 		}
-		e.startAutoPost(pr, id, d.draftID, d.head, d.trigger)
+		e.startAutoPost(pr, id, d.draftID, d.head, d.trigger, d.account)
 	}
 }
 
@@ -238,8 +306,13 @@ func (e *Engine) restoreDeferredPublications() {
 		if err != nil {
 			continue
 		}
+		// An older journal may carry only the attempt's login.
+		account := view.Publish.Account
+		if account == "" {
+			account = view.login
+		}
 		e.deferredDrafts()[id] = deferredPublication{
-			key: key, draftID: view.DraftID, head: view.Head, trigger: view.Trigger,
+			key: key, draftID: view.DraftID, head: view.Head, trigger: view.Trigger, account: account,
 		}
 	}
 }
@@ -262,6 +335,11 @@ type autoPostGate struct {
 func (e *Engine) autoPostGate(pr *prState, key state.PRKey, version pullVersion, trigger policy.Trigger, head string, live *gh.PR) autoPostGate {
 	if version != e.pullVersion(key) || e.prs[key] != pr {
 		return autoPostGate{changed: true, reason: policy.Reason(ReasonScopeChanged)}
+	}
+	// A cancel recorded while the publication was queued is final for this
+	// head, even when the hold that deferred it has just cleared.
+	if head != "" && strings.EqualFold(e.book.CanceledHead(key), head) {
+		return autoPostGate{reason: policy.Reason(ReasonCanceledHead)}
 	}
 	if live != nil {
 		if !live.Matches(key.Owner, key.Repo, key.Number) {

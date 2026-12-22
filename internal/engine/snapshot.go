@@ -147,6 +147,29 @@ func (e *Engine) attemptsPage(beforeID string, limit int) []AttemptView {
 	return out
 }
 
+// prAttemptsPage lists one pull request's attempts from the complete history
+// index. A detail view then finds its own records even when they fall outside
+// the newest global page.
+func (e *Engine) prAttemptsPage(key state.PRKey, beforeID string, limit int) []AttemptView {
+	end := len(e.order)
+	if beforeID != "" {
+		var ok bool
+		if end, ok = e.attemptPositions[beforeID]; !ok {
+			return []AttemptView{}
+		}
+	}
+	want := key.String()
+	out := make([]AttemptView, 0, min(end, 32))
+	for i := end - 1; i >= 0 && (limit <= 0 || len(out) < limit); i-- {
+		view := e.attempts[e.order[i]]
+		if view == nil || view.PR != want {
+			continue
+		}
+		out = append(out, *view)
+	}
+	return out
+}
+
 func (e *Engine) attemptByID(id string) (AttemptView, bool) {
 	view, ok := e.attempts[id]
 	if !ok {

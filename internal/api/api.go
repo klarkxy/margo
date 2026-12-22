@@ -534,6 +534,35 @@ func NewServer(b Backend) *Handler {
 		writeError(w, fmt.Errorf("%w: %s", errNotFound, key))
 	})
 
+	// One pull request's history from the complete index, so a detail view
+	// keeps its own records when they fall outside the newest global page.
+	h.mux.HandleFunc("GET /api/pulls/{owner}/{repo}/{number}/attempts", func(w http.ResponseWriter, r *http.Request) {
+		number, err := strconv.Atoi(r.PathValue("number"))
+		if err != nil || number <= 0 {
+			writeError(w, fmt.Errorf("%w: invalid number %q", runner.ErrUsage, r.PathValue("number")))
+			return
+		}
+		limit := 50
+		if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+			parsed, parseErr := strconv.Atoi(rawLimit)
+			if parseErr != nil || parsed < 1 {
+				writeError(w, fmt.Errorf("%w: invalid limit %q", runner.ErrUsage, rawLimit))
+				return
+			}
+			limit = parsed
+		}
+		if limit > 200 {
+			limit = 200
+		}
+		key := state.NewPRKey(r.PathValue("owner"), r.PathValue("repo"), number)
+		before := r.URL.Query().Get("before")
+		snap := eng.Snapshot()
+		if checkETagMatch(w, r, fmt.Sprintf("pr-a-%d-%d-%s-%s", snap.Version, limit, before, key)) {
+			return
+		}
+		writeJSON(w, 200, map[string]any{"attempts": eng.PRAttempts(key, before, limit)})
+	})
+
 	h.mux.HandleFunc("POST /api/reviews", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			PR              string `json:"pr"`

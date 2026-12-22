@@ -1,0 +1,103 @@
+package tray
+
+import (
+	"context"
+	"strings"
+
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/state"
+)
+
+// detailAttemptsClient is the optional local-API call that returns one pull
+// request's complete history. A test double without it keeps the page history.
+type detailAttemptsClient interface {
+	PRAttempts(ctx context.Context, key state.PRKey, limit int) ([]engine.AttemptView, error)
+}
+
+const detailAttemptsLimit = 50
+
+// detailAttemptVersion changes when the pull request gains an attempt or its
+// newest attempt finishes, so a cached history is replaced exactly then.
+func detailAttemptVersion(item PRItem) string {
+	last := ""
+	if item.View.Last != nil {
+		last = item.View.Last.ID + ":" + item.View.Last.Outcome
+	}
+	return strings.Join([]string{prRef(item.Repo, item.Number), item.HeadSHA, last}, "|")
+}
+
+func detailAttemptWanted(item PRItem) bool {
+	return item.Repo != "" && (item.View.Last != nil || len(item.Attempts) > 0)
+}
+
+// detailAttempts returns the history to render for one pull request. The
+// newest global page can end before this pull request's records, so the
+// detail asks the local API for its own history and keeps the page attempts
+// until that arrives.
+func (m *Model) detailAttemptsFor(item PRItem) []engine.AttemptView {
+	if !detailAttemptWanted(item) {
+		return item.Attempts
+	}
+	if attempts, err := m.cachedDetailAttempts(item); err == nil && len(attempts) > 0 {
+		return attempts
+	}
+	return item.Attempts
+}
+
+func (m *Model) cachedDetailAttempts(item PRItem) ([]engine.AttemptView, error) {
+	key := prRef(item.Repo, item.Number)
+	version := detailAttemptVersion(item)
+	m.mu.Lock()
+	if m.detailAttemptsKeys[key] == version {
+		if attempts, ok := m.detailAttempts[key]; ok {
+			m.mu.Unlock()
+			return attempts, nil
+		}
+		if err, ok := m.detailAttemptsErr[key]; ok {
+			m.mu.Unlock()
+			return nil, err
+		}
+	}
+	load := m.detailAttemptsLoad[key]
+	if !load {
+		m.detailAttemptsLoad[key] = true
+	}
+	m.mu.Unlock()
+	if !load {
+		m.requestDetailAttempts(key, version)
+	}
+	return nil, nil
+}
+
+func (m *Model) requestDetailAttempts(key, version string) {
+	reader, ok := m.client.(detailAttemptsClient)
+	prKey, err := state.ParsePRKey(key)
+	if !ok || err != nil {
+		m.mu.Lock()
+		delete(m.detailAttemptsLoad, key)
+		m.mu.Unlock()
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
+		attempts, err := reader.PRAttempts(ctx, prKey, detailAttemptsLimit)
+		cancel()
+		m.mu.Lock()
+		delete(m.detailAttemptsLoad, key)
+		if err != nil {
+			m.detailAttemptsErr[key] = err
+			m.detailAttemptsErrKey[key] = version
+			delete(m.detailAttempts, key)
+			delete(m.detailAttemptsKeys, key)
+		} else {
+			m.detailAttempts[key] = attempts
+			m.detailAttemptsKeys[key] = version
+			delete(m.detailAttemptsErr, key)
+			delete(m.detailAttemptsErrKey, key)
+		}
+		m.mu.Unlock()
+		if m.Redraw != nil {
+			m.Redraw()
+		}
+	}()
+}

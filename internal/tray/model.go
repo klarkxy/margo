@@ -241,26 +241,34 @@ type Model struct {
 	fullDraftErr     map[string]error
 	fullDraftErrKeys map[string]string
 	fullDraftLoad    map[string]bool
-	configSnap       api.ConfigSnapshot
-	configReady      bool
-	configRepair     bool
-	cfgGen           uint64
-	cfgSaveSeq       uint64
-	cfgSaveInFlight  int
-	cfgReloads       int
-	stopAutoPostBusy bool
-	stopAutoPostErr  error
-	cfgFormGen       uint64
-	modelEditorGen   uint64 // guarded by mu; resets model editor temp inputs
-	cfgSaveFormGen   uint64
-	cfgSaveTip       string
-	pendingCfg       *pendingConfig
-	metrics          api.Metrics
-	perf             perf.Snapshot
-	lastErr          error
-	actionErr        error
-	online           bool
-	windowVisible    bool
+
+	// Per-PR attempt history, so a detail view keeps its own records when the
+	// newest global page ends before them.
+	detailAttempts       map[string][]engine.AttemptView
+	detailAttemptsKeys   map[string]string
+	detailAttemptsErr    map[string]error
+	detailAttemptsErrKey map[string]string
+	detailAttemptsLoad   map[string]bool
+	configSnap           api.ConfigSnapshot
+	configReady          bool
+	configRepair         bool
+	cfgGen               uint64
+	cfgSaveSeq           uint64
+	cfgSaveInFlight      int
+	cfgReloads           int
+	stopAutoPostBusy     bool
+	stopAutoPostErr      error
+	cfgFormGen           uint64
+	modelEditorGen       uint64 // guarded by mu; resets model editor temp inputs
+	cfgSaveFormGen       uint64
+	cfgSaveTip           string
+	pendingCfg           *pendingConfig
+	metrics              api.Metrics
+	perf                 perf.Snapshot
+	lastErr              error
+	actionErr            error
+	online               bool
+	windowVisible        bool
 
 	configConnectionErr error
 	effectiveSettings   map[string]store.EffectiveSetting
@@ -423,6 +431,11 @@ func NewModel(client Client) *Model {
 		draftNotificationAttempts: map[string]engine.AttemptView{},
 		drops:                     map[string]map[string]bool{},
 		draftGenerations:          map[string]uint64{},
+		detailAttempts:            map[string][]engine.AttemptView{},
+		detailAttemptsKeys:        map[string]string{},
+		detailAttemptsErr:         map[string]error{},
+		detailAttemptsErrKey:      map[string]string{},
+		detailAttemptsLoad:        map[string]bool{},
 		cfgActiveFields:           map[string]*cfgFieldEdit{},
 		providerKeyEditing:        map[string]bool{},
 		providerKeyInputs:         map[string]string{},
