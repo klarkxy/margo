@@ -253,7 +253,7 @@ func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft) []state.R
 	var unread []state.RecheckKey
 	// Filter exact inputs before choosing a handoff: an older group can arrive last.
 	pending := slices.DeleteFunc(e.pendingRechecks(pr.key), func(q followup.Recheck) bool {
-		if slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == q.FindingID && r.ExecutionFailed }) {
+		if !slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == q.FindingID && !r.ExecutionFailed }) {
 			return false
 		}
 		key := q.Key()

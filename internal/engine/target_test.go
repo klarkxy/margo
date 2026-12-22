@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/policy"
@@ -770,7 +771,7 @@ func TestReplyExpandedPush(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		advance, include bool
-	}{{"missing", false, false}, {"covered", false, true}, {"advanced_missing", true, false}, {"advanced_covered", true, true}, {"filtered_input", true, false}} {
+	}{{"missing", false, false}, {"covered", false, true}, {"advanced_missing", true, false}, {"advanced_covered", true, true}, {"filtered_input", true, false}, {"budget", true, false}, {"budget_incomplete", true, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			include := tc.include
 			h, c, actor, scan := setupRecheckInbox(t)
@@ -803,6 +804,11 @@ func TestReplyExpandedPush(t *testing.T) {
 			}
 			actor(func() {
 				e.executor = targetExecutor{h.exec}
+				if tc.name == "budget" || tc.name == "budget_incomplete" {
+					e.cfg.Watch.AutoPost = true
+					h.cfg.Watch.AutoPost = true
+					e.settings.PerHour = 2
+				}
 				pr := e.prs[k]
 				pr.obs.HeadSHA = "next"
 				pr.obs.HeadSeenAt = h.clock.Now().Add(-time.Hour)
@@ -825,9 +831,81 @@ func TestReplyExpandedPush(t *testing.T) {
 				d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen}}
 				result.RecheckInput = []followup.Recheck{}
 			}
+			if tc.name == "budget" || tc.name == "budget_incomplete" {
+				other := finding.Recheck{ID: "f1", Status: finding.RecheckOpen, Note: "keep blocker"}
+				d.Rechecks = []finding.Recheck{other}
+				result.RecheckInput = a.Pending
+				incomplete := tc.name == "budget_incomplete"
+				if incomplete {
+					d.Excluded = []store.DraftExcluded{{Path: "z/z.go", Reason: diff.ExclusionTimedOut}}
+				}
+				v := h.finishAndWait(a.ID, result)
+				if !incomplete && (v.Publish == nil || v.Publish.Status != PublicationDeferred) {
+					t.Fatalf("missing hold: %+v", v.Publish)
+				}
+				expectNoPost(h)
+				h.cancel()
+				<-e.loopDone
+				e.bgWG.Wait()
+				r, book := recoverFinishForTest(t, h)
+				r.watcher = e.watcher
+				r.publisher = h.publisher
+				r.executor = e.executor
+				r.me = "me"
+				r.settings = e.settings
+				r.settings.PerHour = 10
+				r.discovery.inventory = e.discovery.inventory
+				r.pr(k).obs = e.prs[k].obs
+				h.engine = r
+				saved, err := book.LoadDraft(v.DraftID)
+				if err != nil || !reflect.DeepEqual(saved.PendingRechecks, []string{"f2"}) || !reflect.DeepEqual(saved.Rechecks, []finding.Recheck{other}) {
+					t.Fatal(saved, err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				go r.loop(ctx)
+				defer func() { cancel(); <-r.loopDone; r.bgWG.Wait() }()
+				if err := r.call(ctx, func() error { r.startReplies(); return nil }); err != nil {
+					t.Fatal(err)
+				}
+				retry := h.awaitStarted()
+				if retry.Head != "next" || retry.RequestID != "f2" || retry.Trigger != triggerRecheck {
+					t.Fatal(retry)
+				}
+				expectNoPost(h)
+				final := finding.Recheck{ID: "f2", Status: finding.RecheckOpen, Note: "H2 checked"}
+				if done := h.finishAndWait(retry.ID, ExecResult{Rechecks: []finding.Recheck{final}}); done.Outcome != state.OutcomeSucceeded {
+					t.Fatal(done)
+				}
+				if !incomplete {
+					select {
+					case id := <-h.publisher.posts:
+						if id != v.DraftID {
+							t.Fatal(id)
+						}
+					case <-time.After(3 * time.Second):
+						t.Fatal("missing simulated post")
+					}
+				}
+				r.pubWG.Wait()
+				h.barrier()
+				saved, err = book.LoadDraft(v.DraftID)
+				if err != nil || len(saved.PendingRechecks) != 0 || !reflect.DeepEqual(saved.Rechecks, []finding.Recheck{other, final}) {
+					t.Fatal(saved, err)
+				}
+				after := book.PublishedPR(k)
+				if !reflect.DeepEqual(before.Findings[0], after.Findings[0]) || !reflect.DeepEqual(before.Drafts, after.Drafts) {
+					t.Fatal("baseline or blocker changed")
+				}
+				if err := r.call(ctx, func() error { r.decideAndDispatch(nil); return nil }); err != nil {
+					t.Fatal(err)
+				}
+				expectNoPost(h)
+				h.expectNoStart()
+				return
+			}
 			h.finishAndWait(a.ID, result)
 			actor(func() {
-				if (len(e.pendingRechecks(k)) == 0) != include || (tc.name != "filtered_input" && len(e.watchStarts) != 2) {
+				if (len(e.pendingRechecks(k)) == 0) != include || (include && len(e.watchStarts) != 2) {
 					t.Error("consumption did not match draft")
 				}
 				if g, r := e.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 18 || r != 18 {
@@ -840,8 +918,11 @@ func TestReplyExpandedPush(t *testing.T) {
 			}
 			assertSingleFinishedEvent(t, h.store, first.ID)
 			assertSingleFinishedEvent(t, h.store, a.ID)
-			if tc.name == "filtered_input" {
+			if !include {
 				retry := h.awaitStarted()
+				if retry.Head != "next" || retry.RequestID != "f2" || retry.Trigger != triggerRecheck {
+					t.Fatal(retry)
+				}
 				actor(func() {
 					if e.prs[k].running.target.request.Key() != q.Key() {
 						t.Error("wrong retry evidence")
