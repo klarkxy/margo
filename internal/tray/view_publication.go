@@ -47,6 +47,11 @@ func publicationNextStepKey(pub *state.Publication) string {
 		}
 		return "autoPostNextOptional"
 	case "failed":
+		// A failed write whose result is unknown must be reconciled before
+		// anything is published again; the draft still carries the intent.
+		if pub.Reconcile {
+			return "autoPostNextReconcile"
+		}
 		return "autoPostNextManual"
 	}
 	return ""

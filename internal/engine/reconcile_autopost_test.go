@@ -53,6 +53,9 @@ func TestRunnerPublisherReconcilesUnknownWriteWithoutReposting(t *testing.T) {
 	if res.Status != "failed" || !strings.Contains(strings.Join(res.Warnings, " "), "reconcile") {
 		t.Fatalf("unknown write result = %+v, want a failed publication with a reconcile step", res)
 	}
+	if !res.Reconcile {
+		t.Fatalf("unknown write result = %+v, want the publication marked for reconciliation", res)
+	}
 	if got := reviews.Load(); got != 1 {
 		t.Fatalf("unknown write result sent %d reviews, want 1", got)
 	}

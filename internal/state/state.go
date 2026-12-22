@@ -205,6 +205,9 @@ type Publication struct {
 	// Account is the GitHub login that produced the draft. A deferred
 	// publication may only resume under the same account.
 	Account string `json:"account,omitempty"`
+	// Reconcile marks a failed publication whose write result is unknown and
+	// whose publish intent is still on the draft.
+	Reconcile bool `json:"reconcile,omitempty"`
 }
 
 const (

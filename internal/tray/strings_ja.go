@@ -688,6 +688,7 @@ var stringsJA = map[string]string{
 	"autoPostNextOptional":   "次の手順：今すぐ下書きを手動で投稿することもできます。",
 	"autoPostNextWaitManual": "次の手順：実行中の手動投稿の完了を待ち、結果を確認してください。",
 	"autoPostNextManual":     "次の手順：投稿が必要な場合は下書きから手動で投稿してください。",
+	"autoPostNextReconcile":  "次の手順：このレビューが投稿済みか確認し、照合で確定するまで再投稿しないでください。",
 
 	"repoAccessTitle":               "レビューアカウントのリポジトリアクセス",
 	"repoAccessOperations":          "PR の読み取り：%s · レビューの送信：%s",

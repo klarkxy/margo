@@ -688,6 +688,7 @@ var stringsEN = map[string]string{
 	"autoPostNextOptional":   "Next step: you can also publish this draft manually now.",
 	"autoPostNextWaitManual": "Next step: wait for the running manual publish and check its result.",
 	"autoPostNextManual":     "Next step: publish the draft manually if it still needs to go out.",
+	"autoPostNextReconcile":  "Next step: check whether this review is already posted, confirm with reconciliation, and publish nothing before it.",
 
 	"repoAccessTitle":               "Reviewer repository access",
 	"repoAccessOperations":          "Read PRs: %s · Submit reviews: %s",

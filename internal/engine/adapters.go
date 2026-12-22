@@ -265,6 +265,9 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		out.Error = llm.SanitizeErrorText(err.Error())
 		var pending *store.PublishPendingError
 		if errors.As(err, &pending) {
+			// The write result is unknown and the intent is still on the draft:
+			// the user reconciles before any new publish.
+			out.Reconcile = true
 			out.Warnings = append(out.Warnings, "To reconcile without reposting the review, run: "+pending.Command())
 		} else if posted.ReviewAttempted && !errors.Is(err, runner.ErrRefused) {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("The review may already be on GitHub. Check the PR first; if the review is absent and the draft is still open, retry with: margo post %s", draftID))

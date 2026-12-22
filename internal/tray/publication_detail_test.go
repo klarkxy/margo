@@ -264,6 +264,7 @@ func TestPublicationNextStepFollowsTheReason(t *testing.T) {
 		{"read hold", &state.Publication{Status: engine.PublicationDeferred, Reason: "github_read_server"}, "autoPostNextOptional"},
 		{"shutdown", &state.Publication{Status: engine.PublicationDeferred, Reason: engine.ReasonShutdown}, "autoPostNextOptional"},
 		{"failed", &state.Publication{Status: "failed", Error: "cannot verify PR"}, "autoPostNextManual"},
+		{"failed waiting for reconciliation", &state.Publication{Status: "failed", Reconcile: true}, "autoPostNextReconcile"},
 		{"posted", &state.Publication{Status: "posted"}, ""},
 		{"skipped", &state.Publication{Status: "skipped", Reason: engine.ReasonCanceledHead}, ""},
 	}
@@ -277,13 +278,16 @@ func TestPublicationNextStepFollowsTheReason(t *testing.T) {
 	}
 	for _, lang := range []string{"zh", "en", "ja"} {
 		m := &Model{status: api.Status{Language: lang}}
-		for _, key := range []string{"autoPostNextOptional", "autoPostNextWaitManual", "autoPostNextManual", "autoPostNoRetry", "autoPostRetryAt", "autoPostRetryPending"} {
+		for _, key := range []string{"autoPostNextOptional", "autoPostNextWaitManual", "autoPostNextManual", "autoPostNextReconcile", "autoPostNoRetry", "autoPostRetryAt", "autoPostRetryPending"} {
 			if strings.TrimSpace(m.Text(key)) == "" {
 				t.Fatalf("%s is missing %s", lang, key)
 			}
 		}
 		if m.Text("autoPostNextWaitManual") == m.Text("autoPostNextOptional") {
 			t.Fatalf("%s: waiting for a manual publish reads like an offer to publish", lang)
+		}
+		if m.Text("autoPostNextReconcile") == m.Text("autoPostNextManual") {
+			t.Fatalf("%s: reconciling reads like a manual publish", lang)
 		}
 	}
 }
