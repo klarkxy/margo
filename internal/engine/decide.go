@@ -171,6 +171,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 			HasPostedDraft: hasPosted,
 			ReviewedHeads:  reviewedHeads,
 		},
+		LastFinishedID:   e.batchBasis(pr),
 		Attempts:         pr.summaries,
 		Request:          e.book.Request(pr.key),
 		WatchStarts:      watchStarts,
@@ -213,6 +214,9 @@ func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 }
 
 func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
+	if d.Trigger == policy.TriggerBatchRetry && d.RequestID != "" && e.batchCleanup[pr.key] == d.RequestID {
+		d = policy.Decision{Action: policy.ActionWait, Reason: policy.ReasonPersistenceFailed}
+	}
 	if !d.NeedChecks && pr.checksCancel != nil {
 		pr.cancelChecks()
 	}
@@ -327,6 +331,9 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			if !pr.ready || pr.running != nil || pr.publishing || e.replies.writing[k.FullName()] {
 				continue
 			}
+			if pr.decision.Trigger == policy.TriggerBatchRetry && (!e.batchSlotAvailable() || !pr.batchPrepared && now.Before(e.lastBatchStart.Add(batchStartInterval))) {
+				continue
+			}
 			if pr.preparedDetail() == nil && e.preflightClient() != nil && (len(e.preparing) >= slots || e.preparing[k.FullName()] != nil) {
 				continue
 			}
@@ -358,6 +365,12 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 					e.preparing = make(map[string]*detailRead)
 				}
 				decision := pick.decision
+				if decision.Trigger == policy.TriggerBatchRetry {
+					if e.readStatus(repo, "get_pr").Probe {
+						e.readProbe = pick
+					}
+					e.markBatchStart(now)
+				}
 				e.preparing[repo] = e.readDetail(pick, client, false, &decision)
 				pick.ready = false
 				e.lastRepo = repo
@@ -370,6 +383,9 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		}
 		slots--
 		e.lastRepo = repo
+		if d.Trigger == policy.TriggerBatchRetry {
+			watchStarted = true
+		}
 		if d.Trigger == policy.TriggerWatch {
 			e.preferFresh = pick.decision.Retry > 0
 			watchStarted = true
@@ -390,10 +406,18 @@ func (e *Engine) attemptClass(d policy.Decision) int {
 	if d.Trigger == policy.TriggerManual {
 		return 0
 	}
-	if (d.Retry == 0) == e.preferFresh {
-		return 1
+	// Alternate with watch starts while keeping explicit manual work first.
+	batchTurn := len(e.watchStarts) > 0 && e.watchStarts[len(e.watchStarts)-1].After(e.lastBatchStart)
+	if d.Trigger == policy.TriggerBatchRetry {
+		if batchTurn {
+			return 1
+		}
+		return 4
 	}
-	return 2
+	if (d.Retry == 0) == e.preferFresh {
+		return 2
+	}
+	return 3
 }
 
 func (e *Engine) runningCount() int {

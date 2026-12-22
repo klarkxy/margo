@@ -107,6 +107,9 @@ func (e *Engine) RecheckClosed(ctx context.Context, k state.PRKey, client *gh.Cl
 }
 
 func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParams, via string) (string, error) {
+	if via == string(policy.TriggerBatchRetry) {
+		return "", ErrBatchInvalid
+	}
 	return callActor(e, ctx, func() (string, error) {
 		if existing, ok := e.prs[k]; ok && existing.obs != nil && existing.obs.State == "closed" {
 			return "", fmt.Errorf("%w: PR %s is closed; only open PRs can be reviewed", runner.ErrRefused, k)

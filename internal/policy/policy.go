@@ -31,8 +31,9 @@ const (
 type Trigger string
 
 const (
-	TriggerWatch  Trigger = "watch"
-	TriggerManual Trigger = "manual"
+	TriggerWatch      Trigger = "watch"
+	TriggerManual     Trigger = "manual"
+	TriggerBatchRetry Trigger = "batch_retry"
 )
 
 type Reason string
@@ -157,6 +158,7 @@ type Input struct {
 	Pull                *Observation
 	Checks              *Checks
 	Doc                 DocFacts
+	LastFinishedID      string
 	Attempts            []AttemptSummary
 	Request             *state.Request
 
@@ -403,6 +405,14 @@ func Decide(in Input) Decision {
 		d.Action, d.Reason = ActionWait, ReasonAccessBlocked
 		return d
 	}
+	if req := in.Request; req != nil && req.Via == string(TriggerBatchRetry) {
+		if req.BatchAttemptID == in.LastFinishedID {
+			return batchRetry(in, d)
+		}
+		// A completed retry or newer attempt consumes the pinned request.
+		d.ClearRequest = true
+		in.Request = nil
+	}
 	if in.VerificationPending && (in.Request == nil || awaitingAccess(in.Attempts, in.Request)) {
 		d.Action, d.Reason = ActionWait, ReasonVerificationPending
 		if !in.Repo.Watched {
@@ -492,9 +502,31 @@ func Decide(in Input) Decision {
 
 	lowerHead := strings.ToLower(head)
 	onHead := attemptsOnHead(in.Attempts, head, false)
-	watched := attemptsOnHead(in.Attempts, head, true)
-	headSeq := analyzeSequence(onHead)
-	watchSeq := analyzeSequence(watched)
+	watched := attemptsOnHead(onHead, head, true)
+	headSeq, watchSeq := analyzeSequence(onHead), analyzeSequence(watched)
+	var failedID string
+	if n := len(onHead); n > 0 {
+		last := onHead[n-1]
+		failedID = last.ID
+		if last.Trigger == TriggerBatchRetry && (last.Outcome == state.OutcomeFailed || last.Outcome == state.OutcomeTimedOut || last.Outcome == state.OutcomeInterrupted) {
+			headSeq = watchSeq
+			if watchSeq.terminal {
+				failedID = watched[len(watched)-1].ID
+			}
+			if watchSeq.neutral {
+				headSeq = seqAnalysis{terminal: true, outcome: last.Outcome}
+				if last.Outcome == state.OutcomeInterrupted {
+					failedID = ""
+					for i := n - 2; i >= 0; i-- {
+						if onHead[i].Outcome == state.OutcomeFailed || onHead[i].Outcome == state.OutcomeTimedOut {
+							failedID = onHead[i].ID
+							break
+						}
+					}
+				}
+			}
+		}
+	}
 	if in.Doc.ReviewedHeads[lowerHead] ||
 		(headSeq.terminal && headSeq.outcome == state.OutcomeSucceeded) ||
 		(headSeq.neutral && watchSeq.terminal && watchSeq.outcome == state.OutcomeSucceeded) {
@@ -507,7 +539,7 @@ func Decide(in Input) Decision {
 			d.Reason = ReasonCanceled
 		} else {
 			d.Reason = ReasonFailed
-			d.FailedAttemptID = onHead[len(onHead)-1].ID
+			d.FailedAttemptID = failedID
 		}
 		return d
 	}
@@ -612,6 +644,39 @@ func RecheckGate(in Input) (Reason, time.Time) {
 		}
 	})
 	return reason, at
+}
+
+func batchRetry(in Input, d Decision) Decision {
+	req := in.Request
+	d.Trigger, d.RequestID, d.Head, d.Params = TriggerBatchRetry, req.ID, req.Head, req.Params
+	d.Params.Fresh = false
+	d.Action = ActionWait
+	switch {
+	case req.ID == "" || req.Head == "" || req.BatchAccount == "" || req.BatchAttemptID == "",
+		in.Me != "" && !strings.EqualFold(in.Me, req.BatchAccount),
+		in.Pull != nil && in.Pull.HeadSHA != "" && !strings.EqualFold(in.Pull.HeadSHA, req.Head):
+		d.Action, d.Reason, d.ClearRequest = ActionIdle, ReasonCanceled, true
+	case in.Me == "":
+		d.Reason = ReasonIdentityUnknown
+	case in.Pull != nil && in.Pull.Locked && !in.Repo.WriteReview:
+		d.Action, d.Reason, d.ClearRequest = ActionIdle, ReasonLockedNoAccess, true
+	case in.Doc.ReviewedHeads[strings.ToLower(req.Head)]:
+		d.Action, d.Reason, d.ClearRequest = ActionIdle, ReasonCanceled, true
+	case in.Repo.Hold:
+		d.Reason = ReasonHeld
+	case in.Paused:
+		d.Reason = ReasonPaused
+	default:
+		watchLimits(in, func(at time.Time, reason Reason) {
+			if at.After(in.Now) && at.After(d.At) {
+				d.At, d.Reason = at, reason
+			}
+		})
+		if d.At.IsZero() {
+			d.Action, d.Reason = ActionRun, ReasonManualRequest
+		}
+	}
+	return d
 }
 
 func DayWindow(now time.Time) (start, next time.Time) {

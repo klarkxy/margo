@@ -1,0 +1,120 @@
+package policy
+
+import (
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/state"
+)
+
+func TestBatchRetryLimits(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	in := Input{Now: now, Me: "me", LastFinishedID: "failed", AutoPost: true, Request: &state.Request{ID: "request", Via: "batch_retry", Head: "abc", BatchAttemptID: "failed", BatchAccount: "Me", Params: state.ReviewParams{Fresh: true}}}
+	d := Decide(in)
+	if d.Action != ActionRun || d.Head != "abc" || d.Params.Fresh || d.Trigger != TriggerBatchRetry {
+		t.Fatal(d)
+	}
+	if ok, _ := ShouldAutoPost(in, d.Trigger); ok {
+		t.Fatal("batch retry may publish")
+	}
+	for _, tc := range []struct {
+		reason Reason
+		change func(*Input)
+	}{
+		{ReasonPaused, func(i *Input) { i.Paused = true }},
+		{ReasonIdentityUnknown, func(i *Input) { i.Me = "" }},
+		{ReasonAccessBlocked, func(i *Input) { i.Repo.Blocked = true }},
+		{ReasonHeld, func(i *Input) { i.Repo.Hold = true }},
+		{ReasonQuotaHour, func(i *Input) { i.Settings.PerHour = 1; i.WatchStarts = []time.Time{now} }},
+		{ReasonQuotaDay, func(i *Input) { i.Settings.PerDay = 1; i.WatchStarts = []time.Time{now} }},
+		{ReasonTokenBudgetGlobal, func(i *Input) { i.Settings.TokensPerDay = 1; i.TokenBudget.GlobalUsed = 1 }},
+		{ReasonTokenBudgetRepo, func(i *Input) { i.TokenBudget = TokenBudget{RepoLimit: 1, RepoUsed: 1} }},
+		{ReasonBreakerOpen, func(i *Input) { i.BreakerOpenUntil = now.Add(time.Minute) }},
+	} {
+		i := in
+		tc.change(&i)
+		if d := Decide(i); d.Action != ActionWait || d.Reason != tc.reason || d.ClearRequest {
+			t.Errorf("want %s, got %+v", tc.reason, d)
+		}
+	}
+	for _, change := range []func(*Input){func(i *Input) { i.Me = "other" }, func(i *Input) { i.LastFinishedID = "new" }, func(i *Input) { i.Pull = &Observation{HeadSHA: "changed", State: "open"} }, func(i *Input) { i.Pull = &Observation{State: "closed"} }} {
+		i := in
+		change(&i)
+		if d := Decide(i); d.Action == ActionRun || !d.ClearRequest {
+			t.Errorf("stale retry: %+v", d)
+		}
+	}
+}
+
+func TestBatchRetryTerminal(t *testing.T) {
+	for _, class := range []ErrorClass{ErrClassGitHubTransient, ErrClassProviderTransient, ErrClassUnverified} {
+		in := baseInput()
+		in.Attempts = []AttemptSummary{{ID: "watch", Head: "abc123", Trigger: TriggerWatch, Retry: MaxRetries, Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient}, {ID: "batch", Head: "ABC123", Trigger: TriggerBatchRetry, RequestID: "req", Outcome: state.OutcomeFailed, ErrorClass: class}}
+		in.LastFinishedID = "batch"
+		in.Request = &state.Request{ID: "req", Via: string(TriggerBatchRetry), Head: "abc123", BatchAccount: in.Me, BatchAttemptID: "watch"}
+		for _, clear := range []bool{true, false} {
+			d := Decide(in)
+			if d.ClearRequest != clear || d.Action != ActionIdle || d.Reason != ReasonFailed {
+				t.Errorf("%s clear=%v: %+v", class, clear, d)
+			}
+			in.Request = nil
+		}
+		in.Attempts[1].Outcome = state.OutcomeSucceeded
+		if d := Decide(in); d.Action != ActionIdle || d.Reason != ReasonAlreadyReviewed {
+			t.Fatal(d)
+		}
+		in.Pull.HeadSHA = "new"
+		if d := Decide(in); d.Trigger != TriggerWatch || d.Action != ActionRun || d.Retry != 0 {
+			t.Fatal(d)
+		}
+	}
+}
+
+func TestBatchFailurePreservesWatchBudget(t *testing.T) {
+	for retry := -1; retry <= MaxRetries; retry++ {
+		in := baseInput()
+		prior := AttemptSummary{ID: "prior", Head: "abc123", Trigger: TriggerWatch, Retry: retry, Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient, FinishedAt: in.Now.Add(-20 * time.Second)}
+		if retry < 0 {
+			prior.Trigger = TriggerManual
+			prior.Retry = 0
+		}
+		in.Attempts = []AttemptSummary{prior, {ID: "batch", RequestID: "req", Head: "ABC123", Trigger: TriggerBatchRetry, Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient, FinishedAt: in.Now}}
+		in.LastFinishedID = "batch"
+		in.Request = &state.Request{ID: "req", Via: string(TriggerBatchRetry), BatchAttemptID: prior.ID, BatchAccount: in.Me, Head: prior.Head}
+		for _, clear := range []bool{true, false} {
+			d := Decide(in)
+			if d.ClearRequest != clear {
+				t.Fatal(d)
+			}
+			if retry < 0 || retry == MaxRetries {
+				if d.Action != ActionIdle || d.Reason != ReasonFailed {
+					t.Fatalf("retry=%d: %+v", retry, d)
+				}
+			} else {
+				due := prior.FinishedAt.Add(Backoff(retry + 1))
+				if d.Action != ActionWait || d.Reason != ReasonRetryBackoff || d.Retry != retry+1 || !d.At.Equal(due) {
+					t.Fatalf("retry=%d want due %v: %+v", retry, due, d)
+				}
+				ready := in
+				ready.Now = due
+				if d := Decide(ready); d.Action != ActionRun || d.Trigger != TriggerWatch || d.Retry != retry+1 || d.RequestID != "" {
+					t.Fatalf("retry=%d: %+v", retry, d)
+				}
+			}
+			in.Request = nil
+		}
+	}
+}
+
+func TestBatchTerminalEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		trigger       Trigger
+		outcome, want string
+	}{{TriggerWatch, state.OutcomeInterrupted, "prior"}, {TriggerWatch, state.OutcomeFailed, "prior"}, {TriggerManual, state.OutcomeInterrupted, "prior"}, {TriggerManual, state.OutcomeFailed, "batch"}} {
+		in := baseInput()
+		in.Attempts = []AttemptSummary{{ID: "prior", Head: in.Pull.HeadSHA, Trigger: tc.trigger, Retry: MaxRetries, Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient}, {ID: "batch", Head: in.Pull.HeadSHA, Trigger: TriggerBatchRetry, Outcome: tc.outcome, ErrorClass: ErrClassGitHubTransient}}
+		if d := Decide(in); d.Reason != ReasonFailed || d.FailedAttemptID != tc.want {
+			t.Fatalf("%+v: %+v", tc, d)
+		}
+	}
+}

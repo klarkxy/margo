@@ -9,10 +9,11 @@ import (
 )
 
 const readHeldClass policy.ErrorClass = "github_read_held"
+const stoppedHeldClass policy.ErrorClass = "batch_stopped_read_held"
 
 // A wire-time denial finishes the journal entry but leaves the previous retry sequence intact.
 func (e *Engine) refundHeldStart(v *AttemptView) {
-	if v.Trigger != policy.TriggerWatch && v.Trigger != triggerRecheck {
+	if v.Trigger != policy.TriggerWatch && v.Trigger != policy.TriggerBatchRetry && v.Trigger != triggerRecheck {
 		return
 	}
 	for i, at := range e.watchStarts {
@@ -32,7 +33,7 @@ type recoveryPlan struct {
 }
 
 func (pr *prState) isRecoveredAttempt(d policy.Decision) bool {
-	if d.Trigger == policy.TriggerManual {
+	if d.Trigger == policy.TriggerManual || d.Trigger == policy.TriggerBatchRetry {
 		return pr.recovery.manual && pr.recovery.requestID == d.RequestID
 	}
 	return len(pr.summaries) > 0 && strings.EqualFold(pr.summaries[len(pr.summaries)-1].Head, d.Head)
