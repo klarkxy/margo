@@ -364,7 +364,12 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 		}
 		effective, source := selected, "doctor probing"
 		if native != "" {
-			effective, source = native, "magpie native_endpoints"
+			if resolved, failedNative, fellBack := llm.ResolveNativeProtocol(native, selected, results); fellBack {
+				effective = resolved
+				source = fmt.Sprintf("doctor fallback; magpie native_endpoints %s failed check: system=%v tools=%v", native, failedNative.SystemOK, failedNative.ToolsOK)
+			} else {
+				effective, source = native, "magpie native_endpoints"
+			}
 		}
 		if provider.Protocol != "" {
 			effective, source = provider.Protocol, "configured protocol"

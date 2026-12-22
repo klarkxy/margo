@@ -25,9 +25,12 @@ func TestNativeProtocol(t *testing.T) {
 	}{
 		{"grok responses", "klarkxy/grok-4.6", []string{"/v1/responses"}, ProtocolOpenAIResponses},
 		{"claude messages", "klarkxy/claude-sonnet-5-5", []string{"/v1/messages"}, ProtocolAnthropic},
-		{"deepseek all", "klarkxy/deepseek-v4.1-flash", []string{"/v1/responses", "/v1/messages", "/v1/chat/completions"}, ProtocolOpenAIResponses},
+		{"deepseek all prefers guessed chat", "klarkxy/deepseek-v4.1-flash", []string{"/v1/responses", "/v1/messages", "/v1/chat/completions"}, ProtocolOpenAIChat},
+		{"remote magpie deepseek group", "remote-magpie/group/deepseek-v4.1-flash", []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"}, ProtocolOpenAIChat},
+		{"gpt prefers guessed responses", "openai/gpt-6.2-astra", []string{"/v1/chat/completions", "/v1/responses"}, ProtocolOpenAIResponses},
 		{"swe chat", "devin/swe-2-1", []string{"/v1/chat/completions"}, ProtocolOpenAIChat},
 		{"claude prefers messages", "klarkxy/claude-sonnet-5-5", []string{"/v1/responses", "/v1/messages"}, ProtocolAnthropic},
+		{"claude fallback respects endpoint order", "klarkxy/claude-sonnet-5-5", []string{"/v1/chat/completions", "/v1/responses"}, ProtocolOpenAIChat},
 		{"empty", "klarkxy/grok-4.6", nil, ""},
 		{"unknown only", "klarkxy/grok-4.6", []string{"/v1/unknown"}, ""},
 	}
@@ -289,6 +292,7 @@ func TestProviderOperationsReportMissingKeyEnvironmentVariable(t *testing.T) {
 func TestClientForModelMagpieNativeEndpointsSkipsDoctor(t *testing.T) {
 	restore := store.SetCacheDirForTest(t.TempDir())
 	t.Cleanup(restore)
+	store.IsolateUserDirsForTest(t)
 	var modelListCalls, postCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
@@ -324,6 +328,154 @@ func TestClientForModelMagpieNativeEndpointsSkipsDoctor(t *testing.T) {
 	}
 	if got := modelListCalls.Load(); got != 1 {
 		t.Fatalf("/v1/models was called %d times", got)
+	}
+}
+
+func TestResolveNativeProtocol(t *testing.T) {
+	t.Run("keeps healthy native", func(t *testing.T) {
+		results := []store.DoctorResult{
+			doctorResultForProtocol(ProtocolOpenAIResponses, true, true, false),
+			doctorResultForProtocol(ProtocolOpenAIChat, true, true, true),
+		}
+		got, _, fellBack := ResolveNativeProtocol(ProtocolOpenAIResponses, ProtocolOpenAIChat, results)
+		if fellBack || got != ProtocolOpenAIResponses {
+			t.Fatalf("got (%q, %v), want (%q, false)", got, fellBack, ProtocolOpenAIResponses)
+		}
+	})
+	t.Run("falls back when native fails system check", func(t *testing.T) {
+		results := []store.DoctorResult{
+			doctorResultForProtocol(ProtocolOpenAIResponses, false, true, true),
+			doctorResultForProtocol(ProtocolOpenAIChat, true, true, false),
+		}
+		got, failed, fellBack := ResolveNativeProtocol(ProtocolOpenAIResponses, ProtocolOpenAIChat, results)
+		if !fellBack || got != ProtocolOpenAIChat || failed.SystemOK {
+			t.Fatalf("got (%q, %+v, %v), want (%q, SystemOK=false, true)", got, failed, fellBack, ProtocolOpenAIChat)
+		}
+	})
+	t.Run("keeps native when no better candidate", func(t *testing.T) {
+		results := []store.DoctorResult{
+			doctorResultForProtocol(ProtocolOpenAIResponses, false, true, false),
+			doctorResultForProtocol(ProtocolOpenAIChat, false, false, false),
+		}
+		got, _, fellBack := ResolveNativeProtocol(ProtocolOpenAIResponses, ProtocolOpenAIChat, results)
+		if fellBack || got != ProtocolOpenAIResponses {
+			t.Fatalf("got (%q, %v), want (%q, false)", got, fellBack, ProtocolOpenAIResponses)
+		}
+	})
+}
+
+func TestClientForModelFallsBackWhenCachedDoctorFailedForNative(t *testing.T) {
+	restore := store.SetCacheDirForTest(t.TempDir())
+	t.Cleanup(restore)
+	store.IsolateUserDirsForTest(t)
+	now := time.Now().UTC()
+	if err := store.SaveDoctorState(store.DoctorState{Results: []store.DoctorResult{
+		{Provider: "magpie", Model: "klarkxy/grok-4.6", Protocol: ProtocolOpenAIResponses, SystemOK: false, ToolsOK: true, CacheOK: true, CheckedAt: now},
+		{Provider: "magpie", Model: "klarkxy/grok-4.6", Protocol: ProtocolAnthropic, SystemOK: false, ToolsOK: true, CacheOK: false, CheckedAt: now},
+		{Provider: "magpie", Model: "klarkxy/grok-4.6", Protocol: ProtocolOpenAIChat, SystemOK: true, ToolsOK: true, CacheOK: true, CheckedAt: now},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var postCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			postCalls.Add(1)
+			http.Error(w, "unexpected doctor probe", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"klarkxy/grok-4.6","tool_call":true,"context_window":500000,"native_endpoints":["/v1/responses"]}]}`))
+	}))
+	defer server.Close()
+	cfg := store.Config{Providers: []store.ProviderConfig{{Name: "magpie", BaseURL: server.URL}}}
+	resolved, err := ClientForModel(context.Background(), cfg, "magpie/klarkxy/grok-4.6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Protocol != ProtocolOpenAIChat || resolved.Provider.Protocol != ProtocolOpenAIChat {
+		t.Fatalf("protocol %q provider %q, want %q", resolved.Protocol, resolved.Provider.Protocol, ProtocolOpenAIChat)
+	}
+	if len(resolved.Warnings) == 0 || !strings.Contains(resolved.Warnings[0], ProtocolOpenAIResponses) || !strings.Contains(resolved.Warnings[0], ProtocolOpenAIChat) {
+		t.Fatalf("expected fallback warning, got %#v", resolved.Warnings)
+	}
+	if got := postCalls.Load(); got != 0 {
+		t.Fatalf("expected cached doctor fallback without POST probes, got %d", got)
+	}
+}
+
+func TestClientForModelKeepsNativeWhenCachedDoctorHealthy(t *testing.T) {
+	restore := store.SetCacheDirForTest(t.TempDir())
+	t.Cleanup(restore)
+	store.IsolateUserDirsForTest(t)
+	now := time.Now().UTC()
+	if err := store.SaveDoctorState(store.DoctorState{Results: []store.DoctorResult{
+		{Provider: "magpie", Model: "klarkxy/grok-4.6", Protocol: ProtocolOpenAIResponses, SystemOK: true, ToolsOK: true, CacheOK: false, CheckedAt: now},
+		{Provider: "magpie", Model: "klarkxy/grok-4.6", Protocol: ProtocolOpenAIChat, SystemOK: true, ToolsOK: true, CacheOK: true, CheckedAt: now},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var postCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			postCalls.Add(1)
+			http.Error(w, "unexpected doctor probe", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"klarkxy/grok-4.6","tool_call":true,"context_window":500000,"native_endpoints":["/v1/responses"]}]}`))
+	}))
+	defer server.Close()
+	cfg := store.Config{Providers: []store.ProviderConfig{{Name: "magpie", BaseURL: server.URL}}}
+	resolved, err := ClientForModel(context.Background(), cfg, "magpie/klarkxy/grok-4.6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Protocol != ProtocolOpenAIResponses {
+		t.Fatalf("protocol %q, want %q", resolved.Protocol, ProtocolOpenAIResponses)
+	}
+	if got := postCalls.Load(); got != 0 {
+		t.Fatalf("unexpected POST probes: %d", got)
+	}
+}
+
+func TestClientForModelKeepsExplicitProtocolEvenWhenDoctorFailed(t *testing.T) {
+	restore := store.SetCacheDirForTest(t.TempDir())
+	t.Cleanup(restore)
+	store.IsolateUserDirsForTest(t)
+	now := time.Now().UTC()
+	if err := store.SaveDoctorState(store.DoctorState{Results: []store.DoctorResult{
+		{Provider: "magpie", Model: "klarkxy/grok-4.6", Protocol: ProtocolOpenAIResponses, SystemOK: false, ToolsOK: false, CheckedAt: now},
+		{Provider: "magpie", Model: "klarkxy/grok-4.6", Protocol: ProtocolOpenAIChat, SystemOK: true, ToolsOK: true, CacheOK: true, CheckedAt: now},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var postCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			postCalls.Add(1)
+			http.Error(w, "unexpected doctor probe", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"klarkxy/grok-4.6","tool_call":true,"context_window":500000,"native_endpoints":["/v1/responses"]}]}`))
+	}))
+	defer server.Close()
+	cfg := store.Config{
+		Providers: []store.ProviderConfig{{Name: "magpie", BaseURL: server.URL}},
+		Models:    map[string]store.ModelSettings{"magpie/klarkxy/grok-4.6": {Protocol: ProtocolOpenAIResponses}},
+	}
+	resolved, err := ClientForModel(context.Background(), cfg, "magpie/klarkxy/grok-4.6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Protocol != ProtocolOpenAIResponses {
+		t.Fatalf("protocol %q, want explicit %q", resolved.Protocol, ProtocolOpenAIResponses)
+	}
+	if len(resolved.Warnings) != 0 {
+		t.Fatalf("expected no fallback warning, got %#v", resolved.Warnings)
+	}
+	if got := postCalls.Load(); got != 0 {
+		t.Fatalf("unexpected POST probes: %d", got)
 	}
 }
 
