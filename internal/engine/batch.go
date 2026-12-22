@@ -67,9 +67,10 @@ type BatchProgress struct {
 }
 
 type retryBatch struct {
-	Commit  BatchCommit
-	Items   []BatchItem
-	Stopped bool
+	pendingSkips map[int]string
+	Commit       BatchCommit
+	Items        []BatchItem
+	Stopped      bool
 }
 
 func (e *Engine) PreviewBatchRetry(ctx context.Context, f BatchFilter) (BatchPreview, error) {

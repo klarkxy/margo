@@ -82,6 +82,22 @@ func (e *Engine) armBatchTimer() {
 	}
 }
 
+// Keep skip decisions across write failures even if the conflicting request
+// disappears before the next tick. Only durable skips may report completion.
+func (e *Engine) saveBatchPump(b *retryBatch) error {
+	for n, reason := range b.pendingSkips {
+		b.Items[n].Status, b.Items[n].Reason = "skipped", reason
+	}
+	if err := e.saveBatch(b); err != nil {
+		for n := range b.pendingSkips {
+			b.Items[n].Status, b.Items[n].Reason = "deferred", "storage"
+		}
+		return err
+	}
+	b.pendingSkips = nil
+	return nil
+}
+
 func (e *Engine) pumpBatches() {
 	if e.shutdown || e.recoveryFailed {
 		return
@@ -95,10 +111,12 @@ func (e *Engine) pumpBatches() {
 		if b.Stopped {
 			continue
 		}
-		dirty := false
 		for n := range b.Items {
 			i := &b.Items[n]
 			if i.Status != "deferred" {
+				continue
+			}
+			if _, pending := b.pendingSkips[n]; pending {
 				continue
 			}
 			reason := e.batchReason(*i)
@@ -106,8 +124,10 @@ func (e *Engine) pumpBatches() {
 				reason = "account_changed"
 			}
 			if reason != "" && reason != "verify" {
-				i.Status, i.Reason = "skipped", reason
-				dirty = true
+				if b.pendingSkips == nil {
+					b.pendingSkips = make(map[int]string)
+				}
+				b.pendingSkips[n] = reason
 				continue
 			}
 			if e.paused {
@@ -121,7 +141,7 @@ func (e *Engine) pumpBatches() {
 			// Persist ownership before touching the PR document. A crash between
 			// files must never recreate a request that was cleared or replaced.
 			i.Status, i.Reason = "queued", ""
-			if err := e.saveBatch(b); err != nil {
+			if err := e.saveBatchPump(b); err != nil {
 				i.Status, i.Reason = "deferred", "storage"
 				e.logf("save retry batch: %v", err)
 				return
@@ -140,8 +160,8 @@ func (e *Engine) pumpBatches() {
 			e.decideAndDispatch([]state.PRKey{i.Key})
 			return
 		}
-		if dirty {
-			if err := e.saveBatch(b); err != nil {
+		if len(b.pendingSkips) > 0 {
+			if err := e.saveBatchPump(b); err != nil {
 				e.logf("save retry skips: %v", err)
 			}
 		}

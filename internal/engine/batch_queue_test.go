@@ -376,3 +376,87 @@ func TestBatchFailurePreservesWatchDeadline(t *testing.T) {
 		})
 	}
 }
+
+func TestBatchSkipSaveFailure(t *testing.T) {
+	for _, count := range []int{1, 2} {
+		t.Run(fmt.Sprintf("items=%d", count), func(t *testing.T) {
+			h := newHarness(t)
+			h.watcher.results = []watch.Result{pullResult("o/bad", "o", "bad")}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			c := seedBatch(t, h, count)
+			e := h.engine
+			if err := e.call(h.ctx, func() error { e.nextBatch = h.clock.Now().Add(batchStartInterval); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			p, err := e.CommitBatchRetry(h.ctx, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := p.Items[0].Key
+			if err = h.book.SetRequest(first, state.Request{ID: "other", Via: "tray", RequestedAt: h.clock.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			// Block only the batch file's atomic replacement on the first pump.
+			path := filepath.Join(h.dir, "retry-"+c.PreviewID+".json")
+			if err = os.Rename(path, path+".saved"); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			h.advance(batchStartInterval)
+			if err = os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.Rename(path+".saved", path); err != nil {
+				t.Fatal(err)
+			}
+			pending, err := e.BatchRetryProgress(h.ctx, c.BatchID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pending.Done || pending.Items[0].Status != "deferred" || pending.Items[0].Reason != "storage" {
+				t.Errorf("failed save exposed status=%s done=%v", pending.Items[0].Status, pending.Done)
+			}
+			if count == 2 && h.book.Request(p.Items[1].Key) != nil {
+				t.Fatal("queued before durable receipt")
+			}
+			if err = h.book.ClearRequest(first); err != nil {
+				t.Fatal(err)
+			}
+			h.advance(batchStartInterval)
+			check := func(h *harness) {
+				t.Helper()
+				got, err := h.engine.CommitBatchRetry(h.ctx, c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Items[0].Status != "skipped" || got.Items[0].Reason != "queued" || h.book.Request(first) != nil || got.Done != (count == 1) {
+					t.Fatalf("skip not retained: %+v", got)
+				}
+				if count == 2 {
+					if r := h.book.Request(p.Items[1].Key); r == nil || r.ID != p.Items[1].RequestID {
+						t.Fatalf("second request: %+v", r)
+					}
+				}
+			}
+			check(h)
+			h.stop()
+			h2 := newHarness(t)
+			h2.engine.store = h.store
+			h2.book, err = state.OpenBook(h.store, h2.clock.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h2.engine.book = h2.book
+			h2.watcher.results = []watch.Result{pullResult("o/bad", "o", "bad")}
+			h2.start()
+			defer h2.stop()
+			h2.releasePoll()
+			h2.advance(2 * batchStartInterval)
+			check(h2)
+		})
+	}
+}
