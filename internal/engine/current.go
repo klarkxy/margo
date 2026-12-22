@@ -137,8 +137,10 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 		v.Reason == policy.ReasonAccessBlocked, v.VerificationPending && v.Request == nil:
 		s.State = "verify"
 	case v.Reason == policy.ReasonFailed:
-		if s.LastFailure != nil {
+		if s.LastFailure != nil && s.LastFailure.ID == pr.decision.FailedAttemptID && pr.decision.FailedAttemptID != "" {
 			s.State = "failed"
+		} else {
+			s.Reason = ""
 		}
 	case v.Reason == policy.ReasonAlreadyReviewed:
 		if v.Last == nil || s.Latest != nil && s.Latest.Outcome == state.OutcomeSucceeded {

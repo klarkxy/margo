@@ -72,7 +72,7 @@ func TestCurrentRunScope(t *testing.T) {
 	now := h.clock.Now()
 	e.observeOpenPull(key, openPull(1, "me", "abc"), now)
 	e.indexPreflightFailure(pr, state.AttemptEvent{ID: "first", PR: key.String(), Head: "ABC", At: now, Trigger: string(policy.TriggerManual), RequestID: "old", Outcome: state.OutcomeFailed})
-	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonFailed}
+	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonFailed, FailedAttemptID: "first"}
 	if got := e.buildPRView(pr).Current; got.State != "failed" || got.Attempts != 1 {
 		t.Fatalf("same head: %+v", got)
 	}
@@ -184,5 +184,36 @@ func TestCurrentRunRetryOwnership(t *testing.T) {
 	e.indexPreflightFailure(pr, ev)
 	if s := e.buildPRView(pr).Current; s.State != "unknown" || !s.NextAt.IsZero() || s.LastFailure == nil || s.LastFailure.ID != "bob-failure" {
 		t.Fatalf("earlier own failure must not authorize another login's retry: %+v", s)
+	}
+}
+
+func TestCurrentRunReplayMixedFailure(t *testing.T) {
+	h := newHarness(t)
+	key := state.NewPRKey("o", "r", 1)
+	for i, login := range []string{"alice", "bob"} {
+		class := policy.ErrClassGitHubTransient
+		if i == 1 {
+			class = policy.ErrClassInternal
+		}
+		ev := state.AttemptEvent{Ev: state.EvPreflightFailed, ID: "failure-" + login, Login: login, PR: key.String(), Head: "abc", Trigger: string(policy.TriggerWatch), At: h.clock.Now(), Outcome: state.OutcomeFailed, ErrorClass: string(class)}
+		if err := h.store.AppendAttempt(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e, _ := recoverFinishForTest(t, h)
+	e.watcher = h.watcher
+	e.observeOpenPull(key, openPull(1, "me", "abc"), h.clock.Now())
+	pr := e.prs[key]
+	for _, login := range []string{"alice", "bob"} {
+		e.me = login
+		pr.decision = policy.Decide(e.input(pr, h.clock.Now()))
+		got := e.buildPRView(pr).Current
+		want := "unknown"
+		if login == "bob" {
+			want = "failed"
+		}
+		if pr.decision.Reason != policy.ReasonFailed || got.State != want || got.LastFailure == nil || got.LastFailure.ID != "failure-"+login || got.Attempts != 1 || len(e.attemptsPage("", 10)) != 2 || want == "unknown" && got.Reason != "" {
+			t.Errorf("%s: decision=%s status=%+v", login, pr.decision.Reason, got)
+		}
 	}
 }

@@ -166,6 +166,8 @@ type Input struct {
 }
 
 type Decision struct {
+	FailedAttemptID string // Evidence for ReasonFailed in the current PR snapshot.
+
 	Action    Action
 	Reason    Reason
 	Trigger   Trigger
@@ -489,8 +491,10 @@ func Decide(in Input) Decision {
 	}
 
 	lowerHead := strings.ToLower(head)
-	headSeq := analyzeSequence(attemptsOnHead(in.Attempts, head, false))
-	watchSeq := analyzeSequence(attemptsOnHead(in.Attempts, head, true))
+	onHead := attemptsOnHead(in.Attempts, head, false)
+	watched := attemptsOnHead(in.Attempts, head, true)
+	headSeq := analyzeSequence(onHead)
+	watchSeq := analyzeSequence(watched)
 	if in.Doc.ReviewedHeads[lowerHead] ||
 		(headSeq.terminal && headSeq.outcome == state.OutcomeSucceeded) ||
 		(headSeq.neutral && watchSeq.terminal && watchSeq.outcome == state.OutcomeSucceeded) {
@@ -503,6 +507,7 @@ func Decide(in Input) Decision {
 			d.Reason = ReasonCanceled
 		} else {
 			d.Reason = ReasonFailed
+			d.FailedAttemptID = onHead[len(onHead)-1].ID
 		}
 		return d
 	}
@@ -512,6 +517,7 @@ func Decide(in Input) Decision {
 			d.Reason = ReasonCanceled
 		} else {
 			d.Reason = ReasonFailed
+			d.FailedAttemptID = watched[len(watched)-1].ID
 		}
 		return d
 	}

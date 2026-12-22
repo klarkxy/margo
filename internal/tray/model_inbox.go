@@ -160,7 +160,7 @@ func relevantError(view engine.PRView, resolved map[string]bool) bool {
 // Publishing recovery works on the existing draft; a refusal needs its cause fixed;
 // a too_large skip is a policy decision, and a manual retry must not undo it.
 func canRetryPR(view engine.PRView) bool {
-	if view.Current != nil && view.Current.State != "failed" {
+	if view.Action == policy.ActionWait || view.Current != nil && view.Current.State != "failed" {
 		return false
 	}
 	last := view.Last

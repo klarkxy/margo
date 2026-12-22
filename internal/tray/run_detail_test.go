@@ -88,3 +88,19 @@ func TestRunDetailStateTranslations(t *testing.T) {
 		}
 	}
 }
+
+func TestRunDetailLegacyWait(t *testing.T) {
+	m := jobsModel(t, &fakeClient{})
+	pr := errorPRView("o/r", 7, "legacy")
+	pr.Action, pr.Reason = policy.ActionWait, "github_read_server"
+	v := ui.NewTester(func(c *ui.Context) { m.jobDetail(c, *pr.Last, []engine.PRView{pr}, nil, nil) }, 480, 750)
+	for _, wait := range []bool{true, false} {
+		if !wait {
+			pr.Action, pr.Reason = policy.ActionIdle, policy.ReasonFailed
+		}
+		v.Frame()
+		if !v.HasText(m.Text("runNext_unknown")) || canRetryPR(pr) == wait || v.HasText(m.Text("jobRetryOriginal")) == wait || v.HasText(m.Text("jobRerunCurrent")) == wait {
+			t.Errorf("wait=%v: %q", wait, v.Texts())
+		}
+	}
+}
