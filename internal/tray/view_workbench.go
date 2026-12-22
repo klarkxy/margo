@@ -59,15 +59,10 @@ func (m *Model) returnToList() {
 	m.mu.Unlock()
 }
 
-func activeRunCount(attempts []engine.AttemptView, prs []engine.PRView) int {
+func activeRunCount(_ []engine.AttemptView, prs []engine.PRView) int {
 	count := 0
-	for _, attempt := range attempts {
-		if attemptRunning(attempt) {
-			count++
-		}
-	}
 	for _, view := range prs {
-		if prQueuedOrRetrying(view) {
+		if matchesQueueFilter(view, queueFilterActive) {
 			count++
 		}
 	}

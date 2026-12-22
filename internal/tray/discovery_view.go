@@ -433,7 +433,10 @@ func (m *Model) inventoryDetails(c *ui.Context, pal palette, r api.WatchRepo) {
 		line(m.discoveryLabel(r.ScopeReason))
 	}
 	line(fmt.Sprintf(m.Text("repoAccessOperations"), m.Text("repoAccess_"+orDefault(r.ReadPulls, "undetermined")), m.Text("repoAccess_"+orDefault(r.WriteReview, "undetermined"))))
-	line(fmt.Sprintf(m.Text("discoveryTimes"), watchTime(r.LastSuccessAt), watchTime(r.NextRetryAt)))
+	line(m.scanProgress(r, m.discoverySnapshot()))
+	if r.InScope && !scanDenied(r) && uiButtonSmall(c, m.Text("repoScopeTab"), btnQuiet).AlignSelf(ui.Start).Clicked() {
+		m.openRepoSettings(r.Name, reposScope)
+	}
 	if r.ErrorCode != nil {
 		ui.Text(c, m.discoveryReadError(*r.ErrorCode)).FontSize(12).TextColor(pal.Danger)
 	}

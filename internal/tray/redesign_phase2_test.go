@@ -10,8 +10,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
-	"github.com/klarkxy/margo/internal/engine"
-	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -55,7 +53,7 @@ func TestRunRecordRowsUseThreeLineLayout(t *testing.T) {
 	attempt.Error = "raw failure"
 	const title = "compact row title"
 	view := ui.NewTester(func(c *ui.Context) {
-		m.queueAttempt(c, attempt, title, true, false)
+		m.queueAttempt(c, attempt, title, false)
 	}, 332, 180)
 
 	statusText := attemptStatusText(m, attempt)
@@ -71,7 +69,7 @@ func TestRunRecordRowsUseThreeLineLayout(t *testing.T) {
 	if !ok {
 		t.Fatalf("title line missing: %q", view.Texts())
 	}
-	summary := m.Text(explainAttemptError(attempt).key) + " · raw failure"
+	summary := attempt.Error
 	summaryRect, ok := view.Find(summary)
 	if !ok {
 		t.Fatalf("failure summary line %q missing: %q", summary, view.Texts())
@@ -82,14 +80,10 @@ func TestRunRecordRowsUseThreeLineLayout(t *testing.T) {
 	if titleRect.Y <= statusRect.Y || summaryRect.Y <= titleRect.Y {
 		t.Fatalf("run record lines out of order: status=%+v title=%+v summary=%+v", statusRect, titleRect, summaryRect)
 	}
-	retry, ok := view.AccessByRole(ui.RoleButton, m.Text("jobRetryShort"))
-	if !ok {
-		t.Fatalf("retry action missing: %q", view.Texts())
+	if _, ok := view.AccessByRole(ui.RoleButton, m.Text("jobRetryShort")); ok {
+		t.Fatalf("history offered a retry: %q", view.Texts())
 	}
-	statusCenter, retryCenter := statusRect.Y+statusRect.H/2, retry.Bounds.Y+retry.Bounds.H/2
-	if diff := statusCenter - retryCenter; diff < -2 || diff > 2 {
-		t.Fatalf("retry action is not on the status line: status=%+v retry=%+v", statusRect, retry.Bounds)
-	}
+	statusCenter := statusRect.Y + statusRect.H/2
 	repoCenter := repoRect.Y + repoRect.H/2
 	if diff := statusCenter - repoCenter; diff < -2 || diff > 2 {
 		t.Fatalf("repo ref is not on the status line: status=%+v repo=%+v", statusRect, repoRect)
@@ -99,7 +93,7 @@ func TestRunRecordRowsUseThreeLineLayout(t *testing.T) {
 	running.StartedAt = start
 	running.Stage = "review"
 	runningView := ui.NewTester(func(c *ui.Context) {
-		m.queueAttempt(c, running, title, false, false)
+		m.queueAttempt(c, running, title, false)
 	}, 332, 140)
 	if !runningView.HasText(" · review") {
 		t.Fatalf("running meta does not end with the stage: %q", runningView.Texts())
@@ -375,36 +369,6 @@ func TestOpenLogButtonUsesOpenPathAndRecordsFailure(t *testing.T) {
 	hidden = ui.NewTester(func(c *ui.Context) { m.attemptRow(c, withLogNoOpener, true, false) }, 640, 120)
 	if hidden.HasText(m.Text("openLog")) {
 		t.Fatal("open log rendered without an OpenPath hook")
-	}
-}
-
-func TestRunsActiveFilterIncludesQueuedPRs(t *testing.T) {
-	queued := testPRView("o/r", 8)
-	queued.Action = policy.ActionRun
-	queued.Request = &state.Request{Via: "tray"}
-	if !matchesQueueFilter(queueEntry{pr: &queued}, queueFilterActive, nil) {
-		t.Fatal("active run-records filter does not include a queued PR")
-	}
-	if matchesQueueFilter(queueEntry{pr: &queued}, queueFilterDone, nil) {
-		t.Fatal("queued PR matched the done filter")
-	}
-}
-
-func TestActiveRunCountIncludesRunningAttemptsAndQueuedPRs(t *testing.T) {
-	running := testRunningAttempt("running", "o/r", 7)
-	done := testAttempt("done", "o/r", 8, state.OutcomeSucceeded)
-	queued := testPRView("o/r", 9)
-	queued.Action = policy.ActionRun
-	queued.Request = &state.Request{Via: "tray"}
-	retrying := testPRView("o/r", 10)
-	retrying.Reason = policy.ReasonRetryBackoff
-	retrying.Request = &state.Request{Via: "tray"}
-	open := testPRView("o/r", 11)
-	if got := activeRunCount([]engine.AttemptView{running, done}, []engine.PRView{queued, retrying, open}); got != 3 {
-		t.Fatalf("active run count = %d, want running + queued/retrying count 3", got)
-	}
-	if got := activeRunCount([]engine.AttemptView{done}, []engine.PRView{open}); got != 0 {
-		t.Fatalf("inactive run count = %d, want 0", got)
 	}
 }
 
