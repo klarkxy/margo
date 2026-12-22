@@ -20,8 +20,16 @@ func (e *Engine) saveBatch(b *retryBatch) error {
 	if err := e.store.WriteFileAtomic("retry-"+b.Commit.PreviewID+".json", data); err != nil {
 		return err
 	}
-	b.pendingErrorID = ""
+	b.pendingReceipts = nil
 	return nil
+}
+
+func (b *retryBatch) stageReceipt(n int, status, reason string) {
+	if b.pendingReceipts == nil {
+		b.pendingReceipts = make(map[int]bool)
+	}
+	b.pendingReceipts[n] = true
+	b.Items[n].Status, b.Items[n].Reason = status, reason
 }
 
 func (e *Engine) restoreBatches() error {
@@ -71,7 +79,7 @@ func (e *Engine) deferredAttempts() map[string]bool {
 
 func (e *Engine) hasBatchWork() bool {
 	for _, b := range e.batches {
-		if b.pendingErrorID != "" {
+		if len(b.pendingReceipts) > 0 {
 			return true
 		}
 		if !b.Stopped {
@@ -126,10 +134,10 @@ func (e *Engine) pumpBatchRequests(setRequest func(state.PRKey, state.Request) e
 		}
 		e.publishSnapshot("")
 	}
-	// Flush the exact error, even while paused or signed out. The queued claim
+	// Flush pending receipts, even while paused or signed out. The queued claim
 	// is already durable, so retrying SetRequest would risk duplicate work.
 	for _, b := range e.batches {
-		if b.pendingErrorID != "" {
+		if len(b.pendingReceipts) > 0 {
 			if err := e.saveBatch(b); err != nil {
 				e.logf("save retry failure: %v", err)
 			}
@@ -140,7 +148,7 @@ func (e *Engine) pumpBatchRequests(setRequest func(state.PRKey, state.Request) e
 		return
 	}
 	for _, b := range e.batches {
-		if b.Stopped || b.pendingErrorID != "" {
+		if b.Stopped || len(b.pendingReceipts) > 0 {
 			continue
 		}
 		for n := range b.Items {
@@ -181,8 +189,7 @@ func (e *Engine) pumpBatchRequests(setRequest func(state.PRKey, state.Request) e
 			e.nextBatch = now.Add(batchStartInterval)
 			req := state.Request{ID: i.RequestID, Head: i.Head, Params: i.Params, RequestedAt: now, Via: "batch_retry", BatchAccount: b.Commit.Account, BatchAttemptID: i.AttemptID}
 			if err := setRequest(i.Key, req); err != nil {
-				i.Status, i.Reason = "error", err.Error()
-				b.pendingErrorID = i.RequestID
+				b.stageReceipt(n, "error", err.Error())
 				if saveErr := e.saveBatch(b); saveErr != nil {
 					e.logf("save retry failure: %v", saveErr)
 				}

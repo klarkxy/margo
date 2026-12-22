@@ -115,9 +115,143 @@ func TestBatchErrorReceipt(t *testing.T) {
 				check(h2, "error", original, true)
 			} else {
 				// The queued claim survives a crash before the error is durable; its cause does not.
-				check(h2, "skipped", "superseded", true)
+				check(h2, "skipped", "request_missing", true)
 			}
 			h2.expectNoStart()
 		})
+	}
+}
+
+func TestBatchMissingClaimReceipt(t *testing.T) {
+	h := newHarness(t)
+	c := BatchCommit{PreviewID: "missing", BatchID: "original", Account: "me", All: true}
+	key := state.NewPRKey("o", "bad", 2)
+	item := BatchItem{Key: key, Head: "abc", Status: "queued", RequestID: "lost", AttemptID: "failure"}
+	if err := h.store.AppendAttempt(state.AttemptEvent{Ev: state.EvPreflightFailed, ID: item.AttemptID, At: h.clock.Now(), PR: key.String(), Head: item.Head, Trigger: "manual", Outcome: state.OutcomeFailed, ErrorClass: "github_transient"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.engine.saveBatch(&retryBatch{Commit: c, Items: []BatchItem{item}}); err != nil {
+		t.Fatal(err)
+	}
+	start := func(h *harness) {
+		h.watcher.results = []watch.Result{pullResult("o/bad", "o", "bad")}
+		h.start()
+		t.Cleanup(h.stop)
+		h.releasePoll()
+	}
+	start(h)
+	first, err := h.engine.BatchRetryProgress(h.ctx, c.BatchID)
+	if err != nil || !first.Done || len(first.Items) != 1 {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	if first.Items[0].Status != "skipped" || first.Items[0].Reason != "request_missing" {
+		t.Fatal(first)
+	}
+	if _, err = h.engine.Request(h.ctx, key, state.ReviewParams{}, "tray"); err != nil {
+		t.Fatal(err)
+	}
+	replacement := h.book.Request(key)
+	if replacement == nil || replacement.ID == item.RequestID {
+		t.Fatal(replacement)
+	}
+	check := func(h *harness) {
+		t.Helper()
+		got, err := h.engine.BatchRetryProgress(h.ctx, c.BatchID)
+		if err != nil || !got.Done || got.Items[0] != first.Items[0] {
+			t.Errorf("query: %+v %v", got, err)
+		}
+		got, err = h.engine.CommitBatchRetry(h.ctx, c)
+		if err != nil || !got.Done || got.Items[0] != first.Items[0] {
+			t.Errorf("replay: %+v %v", got, err)
+		}
+		if r := h.book.Request(key); r == nil || r.ID != replacement.ID {
+			t.Fatalf("replacement changed: %+v", r)
+		}
+	}
+	check(h)
+	h.stop()
+	h2 := newHarness(t)
+	h2.engine.store = h.store
+	h2.book, err = state.OpenBook(h.store, h2.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2.engine.book = h2.book
+	start(h2)
+	h2.advance(2 * batchStartInterval)
+	check(h2)
+	data, err := os.ReadFile(filepath.Join(h.dir, "retry-missing.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk retryBatch
+	if err = json.Unmarshal(data, &disk); err != nil || disk.Items[0] != first.Items[0] {
+		t.Errorf("disk: %+v %v", disk.Items, err)
+	}
+}
+
+func TestBatchMissingClaimSaveFailure(t *testing.T) {
+	h := newHarness(t)
+	c := BatchCommit{PreviewID: "blocked", BatchID: "old", Account: "me", All: true}
+	b := retryBatch{Commit: c, Items: []BatchItem{{Key: state.NewPRKey("o", "bad", 1), RequestID: "r1", Status: "queued"}, {Key: state.NewPRKey("o", "bad", 2), RequestID: "r2", Status: "queued"}}}
+	if err := h.engine.saveBatch(&b); err != nil {
+		t.Fatal(err)
+	}
+	h.watcher.results = []watch.Result{pullResult("o/bad", "o", "bad")}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	path := filepath.Join(h.dir, "retry-blocked.json")
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check := func(done bool) {
+		t.Helper()
+		for _, read := range []func() (BatchProgress, error){func() (BatchProgress, error) { return h.engine.BatchRetryProgress(h.ctx, c.BatchID) }, func() (BatchProgress, error) { return h.engine.CommitBatchRetry(h.ctx, c) }} {
+			p, err := read()
+			if err != nil || p.Done != done || len(p.Items) != 2 {
+				t.Fatalf("progress %+v %v", p, err)
+			}
+			for n, i := range p.Items {
+				if i.RequestID != b.Items[n].RequestID || h.book.Request(i.Key) != nil {
+					t.Fatal(i)
+				}
+				if done {
+					if i.Status != "skipped" || i.Reason != "request_missing" {
+						t.Fatal(i)
+					}
+				} else if i.Status != "deferred" || i.Reason != "storage" {
+					t.Fatal(i)
+				}
+			}
+		}
+	}
+	check(false)
+	h.advance(batchStartInterval)
+	check(false)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".saved", path); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(batchStartInterval)
+	check(true)
+	h.expectNoStart()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved retryBatch
+	if err = json.Unmarshal(data, &saved); err != nil || len(saved.Items) != 2 {
+		t.Fatal(err)
+	}
+	for _, i := range saved.Items {
+		if i.Status != "skipped" || i.Reason != "request_missing" {
+			t.Fatal(i)
+		}
 	}
 }

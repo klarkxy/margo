@@ -67,11 +67,11 @@ type BatchProgress struct {
 }
 
 type retryBatch struct {
-	pendingErrorID string
-	pendingSkips   map[int]string
-	Commit         BatchCommit
-	Items          []BatchItem
-	Stopped        bool
+	pendingReceipts map[int]bool
+	pendingSkips    map[int]string
+	Commit          BatchCommit
+	Items           []BatchItem
+	Stopped         bool
 }
 
 func (e *Engine) PreviewBatchRetry(ctx context.Context, f BatchFilter) (BatchPreview, error) {
@@ -244,13 +244,9 @@ func (e *Engine) clearBatchRequest(key state.PRKey, id string) error {
 
 func (e *Engine) batchProgress(b *retryBatch) BatchProgress {
 	p := BatchProgress{BatchID: b.Commit.BatchID, Account: b.Commit.Account, Stopped: b.Stopped, Done: true, Items: slices.Clone(b.Items)}
+	changed := false
 	for n := range p.Items {
 		i := &p.Items[n]
-		if b.pendingErrorID != "" && i.RequestID == b.pendingErrorID {
-			i.Status, i.Reason = "deferred", "storage"
-			p.Done = false
-			continue
-		}
 		if i.Status != "deferred" && i.Status != "queued" {
 			continue
 		}
@@ -280,10 +276,11 @@ func (e *Engine) batchProgress(b *retryBatch) BatchProgress {
 			}
 			if !b.Stopped {
 				if r := e.book.Request(i.Key); r == nil || r.ID != i.RequestID {
-					i.Status, i.Reason = "skipped", "superseded"
-					if reason := e.batchReason(*i); reason != "" && reason != "verify" {
-						i.Reason = reason
-					}
+					// The claim survived, but neither the request nor a matching
+					// outcome did. Later PR activity cannot explain that gap.
+					b.stageReceipt(n, "skipped", "request_missing")
+					*i = b.Items[n]
+					changed = true
 					continue
 				}
 				if pr != nil && pr.decision.Action == policy.ActionWait {
@@ -296,6 +293,16 @@ func (e *Engine) batchProgress(b *retryBatch) BatchProgress {
 		} else {
 			p.Done = false
 		}
+	}
+	if changed {
+		if err := e.saveBatch(b); err != nil {
+			e.logf("save missing batch claims: %v", err)
+			e.armBatchTimer()
+		}
+	}
+	for n := range b.pendingReceipts {
+		p.Items[n].Status, p.Items[n].Reason = "deferred", "storage"
+		p.Done = false
 	}
 	return p
 }
