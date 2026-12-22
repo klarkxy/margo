@@ -152,3 +152,122 @@ func TestPushRecheckExecutionFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestRecheckIndependentGroupHandoff(t *testing.T) {
+	h, _, actor, scan := setupRecheckInbox(t)
+	e := h.engine
+	k := state.NewPRKey("o", "r", 7)
+	scan(0)
+	before := e.book.PublishedPR(k)
+	scan(5)
+	actor(func() {
+		e.cfg.Watch.AutoPost = true
+		h.cfg.Watch.AutoPost = true
+		e.settings.PerHour = 1
+		pr := e.prs[k]
+		pr.obs.HeadSHA = "next"
+		pr.obs.HeadSeenAt = h.clock.Now().Add(-time.Hour)
+		e.decideAndDispatch([]state.PRKey{k})
+	})
+	push := h.awaitStarted()
+	if len(push.Pending) != 1 || push.Pending[0].ID != 25 {
+		t.Fatal(push)
+	}
+	d := draftFor("o", "r", 7, "next")
+	d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckUnclear, ExecutionFailed: true}, {ID: "f1", Status: finding.RecheckOpen}}
+	v := h.finishAndWait(push.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 17}})
+	scan(21)
+	actor(func() {
+		if len(e.pendingRechecks(k)) != 2 {
+			t.Error("missing A or B")
+		}
+	})
+	expectNoPost(h)
+	h.cancel()
+	<-e.loopDone
+	e.bgWG.Wait()
+	r, book := recoverFinishForTest(t, h)
+	r.watcher = e.watcher
+	r.publisher = h.publisher
+	r.executor = targetExecutor{h.exec}
+	r.me = "me"
+	r.settings = e.settings
+	r.settings.PerHour = 10
+	r.discovery.inventory = e.discovery.inventory
+	r.pr(k).obs = e.prs[k].obs
+	h.engine = r
+	ctx, cancel := context.WithCancel(t.Context())
+	go r.loop(ctx)
+	defer func() { cancel(); <-r.loopDone; r.bgWG.Wait() }()
+	if err := r.call(ctx, func() error { r.startReplies(); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	retry := h.awaitStarted()
+	if retry.Head != "next" || retry.RequestID != "f2" {
+		t.Fatal(retry)
+	}
+	seen := map[int64]bool{}
+	for _, q := range retry.Pending {
+		seen[q.ID] = true
+	}
+	if !seen[25] || !seen[61] {
+		t.Error("target missing one of A and B", seen)
+	}
+	final := finding.Recheck{ID: "f2", Status: finding.RecheckOpen, Note: "both groups checked"}
+	for _, q := range retry.Pending {
+		if q.ID == 61 {
+			row, ok := book.RecheckTarget(k, q.Key())
+			if !ok {
+				t.Fatal("missing B")
+			}
+			applied, err := book.ApplyRecheck(k, q.Key(), row, final, state.AttemptEvent{Ev: state.EvFinished, ID: "only-b", PR: k.String(), Head: retry.Head, At: h.clock.Now(), Outcome: state.OutcomeSucceeded})
+			if err != nil || applied {
+				t.Fatal("B alone displaced A", applied, err)
+			}
+		}
+	}
+	h.finishAndWait(retry.ID, ExecResult{Rechecks: []finding.Recheck{final}, Usage: &state.Usage{Output: 11}})
+	reopened, err := state.OpenBook(h.store, h.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range retry.Pending {
+		if got, ok := reopened.RecheckResult(k, group.Key()); !ok || got != final {
+			t.Fatalf("lost result for %d: %+v", group.ID, got)
+		}
+	}
+	saved, err := book.LoadDraft(v.DraftID)
+	if err != nil || len(saved.PendingRechecks) != 0 || len(saved.Rechecks) != 2 || saved.Rechecks[0] != final || saved.Rechecks[1].ID != "f1" {
+		t.Fatalf("draft stranded: pending=%v results=%v err=%v", saved.PendingRechecks, saved.Rechecks, err)
+	}
+	select {
+	case posted := <-h.publisher.posts:
+		if posted != saved.ID {
+			t.Fatal(posted)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("not posted")
+	}
+	r.pubWG.Wait()
+	h.barrier()
+	after := book.PublishedPR(k)
+	if !reflect.DeepEqual(before.Drafts, after.Drafts) || !reflect.DeepEqual(before.Findings[0], after.Findings[0]) {
+		t.Fatal("unrelated change")
+	}
+	if err := r.call(ctx, func() error {
+		r.decideAndDispatch(nil)
+		if len(r.pendingRechecks(k)) != 0 || len(r.watchStarts) != 2 {
+			t.Error("unexpected replay")
+		}
+		if g, p := r.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 28 || p != 28 {
+			t.Error(g, p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertSingleFinishedEvent(t, h.store, push.ID)
+	assertSingleFinishedEvent(t, h.store, retry.ID)
+	expectNoPost(h)
+	h.expectNoStart()
+}

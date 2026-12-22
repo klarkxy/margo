@@ -346,7 +346,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		}
 		originalHead = head
 		priorRows = []store.PRFinding{row}
-		req.Pending = []followup.Recheck{*q}
+		req.Pending = append(slices.Clone(req.Pending), *q)
 		d.Checkpoints = nil
 	} else {
 		for _, row := range rows {

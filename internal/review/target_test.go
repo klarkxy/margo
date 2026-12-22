@@ -81,7 +81,7 @@ func TestTargetOnly(t *testing.T) {
 				evidence = fmt.Sprintf(`,"evidence":{"path":"caller.go","line":%d}`, tc.line)
 			}
 			client.responses = append(client.responses, terminalEvents("submit_rechecks", fmt.Sprintf(`{"rechecks":[{"id":"target","status":%q,"note":%q%s}]}`, tc.status, tc.note, evidence)))
-			result, err := Run(t.Context(), Options{TargetOnly: true, OriginalHead: tc.original, Input: input, Client: client, Model: "fake", Artifacts: &Artifacts{}})
+			result, err := Run(t.Context(), Options{TargetOnly: true, OriginalHead: tc.original, Input: input, Client: client, Model: "fake", Artifacts: &Artifacts{Dir: t.TempDir()}})
 			if tc.want == "incomplete" {
 				if err == nil || len(result.Rechecks) != 0 || result.Usage.Output != 2 {
 					t.Fatalf("missing evidence: err=%v decisions=%+v usage=%+v", err, result.Rechecks, result.Usage)
@@ -104,7 +104,7 @@ func TestTargetOnly(t *testing.T) {
 
 func TestTargetOnlyRequiresOnePrior(t *testing.T) {
 	for _, prior := range [][]source.PriorFinding{nil, {{Finding: findingForTest("a")}, {Finding: findingForTest("b")}}} {
-		if _, err := Run(t.Context(), Options{TargetOnly: true, Input: &source.ReviewInput{Prior: prior}, Artifacts: &Artifacts{}}); err == nil {
+		if _, err := Run(t.Context(), Options{TargetOnly: true, Input: &source.ReviewInput{Prior: prior}, Artifacts: &Artifacts{Dir: t.TempDir()}}); err == nil {
 			t.Fatalf("accepted %d priors", len(prior))
 		}
 	}
@@ -124,5 +124,19 @@ func TestRecheckFreshPrior(t *testing.T) {
 	raw, _ := json.Marshal(client.requests[0].Messages)
 	if !strings.Contains(string(raw), "late evidence in caller.go:42") {
 		t.Fatal("recheck missed late evidence")
+	}
+}
+
+func TestTargetPTCCatalog(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		input := &source.ReviewInput{Mode: source.ModePR, Diff: &diff.Set{}, Prior: []source.PriorFinding{{Finding: findingForTest("target")}}}
+		common := BuildCommon(&source.ReviewInput{Mode: input.Mode, Diff: &diff.Set{}}, "zh")
+		common.Change = "Recheck only the supplied finding at the current head."
+		client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[{"id":"target","status":"open"}]}`)}}
+		res, err := Run(t.Context(), Options{TargetOnly: true, Input: input, Client: client, Model: "fake", Artifacts: &Artifacts{Dir: t.TempDir()}, PTC: enabled, PTCSession: &PTCSession{executor: &fakeExecutor{}}})
+		if err != nil || len(client.requests) != 1 || res.PTC.Enabled != enabled || len(res.Rechecks) != 1 {
+			t.Fatal(err, res.PTC)
+		}
+		checkCatalog(t, client.requests[0], common, enabled)
 	}
 }

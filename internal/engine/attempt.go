@@ -42,6 +42,9 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 	}
 	if target != nil {
 		attempt.ExpectedHead = head
+		if target.bound != nil {
+			attempt.Pending = []followup.Recheck{*target.bound, target.request}
+		}
 	} else {
 		attempt.Pending = e.pendingRechecks(pr.key)
 	}

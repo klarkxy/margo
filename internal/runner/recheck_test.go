@@ -65,7 +65,13 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 		Triggers: []followup.Trigger{{CommentID: 101, Body: body, Reason: "caller verifies input"}, {CommentID: 110, Body: "second snapshot"}}}
 	deps := Deps{Config: store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r"}}}, Ledger: book,
 		GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, Checkpoints: &review.CheckpointStore{}}
-	req := PRRequest{Owner: "o", Repo: "r", Number: 7, Target: &q}
+	bound := q
+	bound.Head = base
+	bound.Triggers = []followup.Trigger{{CommentID: 121, Body: "bound A evidence"}}
+	wrong := bound
+	wrong.RootID = 43
+	wrong.Triggers = []followup.Trigger{{CommentID: 122, Body: "wrong root"}}
+	req := PRRequest{Owner: "o", Repo: "r", Number: 7, Target: &q, Pending: []followup.Recheck{bound, q, wrong}}
 	old := executeReview
 	defer func() { executeReview = old }()
 	executeReview = func(_ context.Context, _ store.Config, opts ReviewOptions, in *source.ReviewInput) (review.Result, error) {
@@ -79,6 +85,9 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 			}
 		}
 		if req.Target != nil {
+			if strings.Count(text, "bound A evidence") != 1 || strings.Contains(text, "wrong root") {
+				t.Fatal(text)
+			}
 			if len(in.Diff.Reviewed()) != 0 || !opts.TargetOnly || opts.OriginalHead != base || opts.Checkpoints != nil || len(in.Prior) != 1 || len(in.Known) != 0 || in.PR != nil || in.Since != "" || !strings.Contains(text, "early discussion") || strings.Contains(text, "other thread") {
 				t.Fatalf("target context leaked or incomplete: %+v %+v", opts, in)
 			}

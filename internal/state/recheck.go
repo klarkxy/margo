@@ -89,6 +89,7 @@ func (k RecheckKey) CompareVersion(other RecheckKey) int {
 
 // A push can consume a newer trigger without producing a standalone result.
 type recheckState struct {
+	AlsoApplied RecheckKey      `json:"also_applied,omitzero"`
 	Handoff     recheckHandoff  `json:"handoff,omitzero"`
 	AppliedHead string          `json:"applied_head,omitempty"`
 	Consumed    RecheckKey      `json:"consumed"`
@@ -118,6 +119,14 @@ func (row FindingEntry) RecheckHead(key RecheckKey) string {
 		}
 	}
 	return key.Head
+}
+
+func (row FindingEntry) HasRecheckHandoff() bool {
+	return row.Recheck != nil && row.Recheck.Handoff.DraftID != ""
+}
+
+func (row FindingEntry) BoundRecheck(key RecheckKey) bool {
+	return row.HasRecheckHandoff() && row.Recheck.Handoff.matches(key)
 }
 
 func (doc *PRDoc) handoffRechecks(d *store.Draft, unread []RecheckKey) {
@@ -221,13 +230,23 @@ func (b *Book) RecheckTarget(k PRKey, key RecheckKey) (FindingEntry, bool) {
 	return row, true
 }
 
-func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result finding.Recheck, finish AttemptEvent) (bool, error) {
+func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result finding.Recheck, finish AttemptEvent, included ...RecheckKey) (bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	doc := b.docs[k]
 	i := doc.recheckIndex(key)
 	if i < 0 || !reflect.DeepEqual(doc.Findings[i], before) {
 		return false, nil
+	}
+	var also RecheckKey
+	// A newer independent group may advance the watermark only if the same
+	// execution verified the outstanding draft evidence too.
+	if before.HasRecheckHandoff() && !before.BoundRecheck(key) {
+		if len(included) != 1 || !before.BoundRecheck(included[0]) || doc.recheckIndex(included[0]) != i ||
+			before.RecheckHead(included[0]) != finish.Head || key.CompareVersion(included[0]) <= 0 {
+			return false, nil
+		}
+		also = included[0]
 	}
 	if result.ExecutionFailed {
 		return false, fmt.Errorf("cannot apply failed recheck for %q", key.FindingID)
@@ -253,11 +272,11 @@ func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result
 	}
 	if row.Recheck != nil {
 		h := row.Recheck.Handoff
-		if h.DraftID != "" && h.Head == finish.Head && h.matches(key) {
+		if h.DraftID != "" && h.Head == finish.Head && (h.matches(key) || also.GroupID != 0) {
 			doc.completeDraftRecheck(h, result)
 		}
 	}
-	row.Recheck = &recheckState{Consumed: key, Applied: key, Result: result}
+	row.Recheck = &recheckState{Consumed: key, Applied: key, AlsoApplied: also, Result: result}
 	if finish.Head != key.Head {
 		row.Recheck.AppliedHead = finish.Head
 	}
@@ -296,7 +315,7 @@ func (b *Book) RecheckResult(k PRKey, key RecheckKey) (finding.Recheck, bool) {
 			if row.Finding.ID == key.FindingID && row.Recheck != nil && row.Recheck.Result.ID != "" {
 				applied := row.Recheck.Applied
 				applied.UpdatedAt = applied.UpdatedAt.UTC()
-				if applied == key {
+				if applied == key || (row.Recheck.AlsoApplied.GroupID != 0 && row.Recheck.AlsoApplied == key) {
 					return row.Recheck.Result, true
 				}
 			}
@@ -314,7 +333,7 @@ func (b *Book) CancelRecheck(k PRKey, key RecheckKey) error {
 	}
 	tx := b.tx()
 	doc := tx.doc(k)
-	if r := doc.Findings[i].Recheck; r != nil && r.Handoff.DraftID != "" && r.Handoff.matches(key) {
+	if r := doc.Findings[i].Recheck; r != nil && r.Handoff.DraftID != "" {
 		// Invalidate the canceled attempt's snapshot while the draft waits for a retry.
 		r.Handoff.Generation++
 	} else {

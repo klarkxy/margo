@@ -21,6 +21,7 @@ type recheckExecutor interface {
 }
 
 type targetJob struct {
+	bound   *followup.Recheck
 	request followup.Recheck
 	before  state.FindingEntry
 	client  *gh.Client
@@ -106,7 +107,19 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 				break
 			}
 			pr.rechecks = pr.rechecks[:i]
-			e.startAttempt(pr, now, &targetJob{request: q, before: before, client: c, viewer: viewer})
+			job := &targetJob{request: q, before: before, client: c, viewer: viewer}
+			if before.HasRecheckHandoff() && !before.BoundRecheck(key) {
+				for _, p := range e.pendingRechecks(k) {
+					if before.BoundRecheck(p.Key()) && before.RecheckHead(p.Key()) == pr.obs.HeadSHA {
+						job.bound = &p
+						break
+					}
+				}
+				if job.bound == nil {
+					continue
+				}
+			}
+			e.startAttempt(pr, now, job)
 			break
 		}
 	}
@@ -159,7 +172,16 @@ func (e *Engine) finishTarget(pr *prState, ra *runningAttempt, result ExecResult
 		return
 	}
 	key := targetKey(job.request)
-	for _, q := range latestTargets(e.pendingRechecks(pr.key)) {
+	pending := e.pendingRechecks(pr.key)
+	var included []state.RecheckKey
+	if job.bound != nil {
+		bound := job.bound.Key()
+		if !slices.ContainsFunc(pending, func(current followup.Recheck) bool { return current.Key() == bound }) {
+			return
+		}
+		included = []state.RecheckKey{bound}
+	}
+	for _, q := range latestTargets(pending) {
 		if q.FindingID != key.FindingID {
 			continue
 		}
@@ -167,7 +189,7 @@ func (e *Engine) finishTarget(pr *prState, ra *runningAttempt, result ExecResult
 			return
 		}
 		ev.Outcome = state.OutcomeSucceeded
-		ok, err := e.book.ApplyRecheck(pr.key, key, job.before, result.Rechecks[0], *ev)
+		ok, err := e.book.ApplyRecheck(pr.key, key, job.before, result.Rechecks[0], *ev, included...)
 		if err != nil {
 			ev.Outcome = state.OutcomeFailed
 			ev.ErrorClass = string(policy.ErrClassInternal)

@@ -110,6 +110,17 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 		}
 		add(1, 0, 9, "root")
 		add(2, 0, 9, "root")
+		if n == 21 || n == 22 {
+			for _, r := range rows {
+				r["updated_at"] = now
+			}
+			add(61, 2, 42, cmd+"\nindependent B")
+			rows[len(rows)-1]["updated_at"] = now.Add(18 * time.Minute)
+			if err := json.NewEncoder(w).Encode(rows); err != nil {
+				t.Error(err)
+			}
+			return
+		}
 		if (n == 6 || n == 9) && r.URL.Path == "/repos/o/r/pulls/comments" {
 			w.Header().Set("Date", now.Add(11*time.Minute).Format(http.TimeFormat))
 			fmt.Fprint(w, `[]`)
