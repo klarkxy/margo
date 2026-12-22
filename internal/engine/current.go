@@ -147,6 +147,18 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 			s.State = "done"
 		}
 	case v.Action == policy.ActionIdle:
+		// Clearing a finished manual request restores the watch policy, not the run result.
+		if a := s.Latest; v.Reason == policy.ReasonNotWatched && v.Request == nil &&
+			a != nil && a.Trigger == policy.TriggerManual && v.Last != nil && v.Last.ID == a.ID {
+			switch a.Outcome {
+			case state.OutcomeSucceeded:
+				s.State, s.Reason = "done", ""
+				return s
+			case state.OutcomeFailed, state.OutcomeTimedOut:
+				s.State, s.Reason = "failed", string(policy.ReasonFailed)
+				return s
+			}
+		}
 		if v.Head != "" || v.Reason == policy.ReasonClosed {
 			s.State = "filtered"
 		}

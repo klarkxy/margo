@@ -217,3 +217,63 @@ func TestCurrentRunReplayMixedFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestCurrentRunUnwatchedManual(t *testing.T) {
+	for _, tc := range []struct{ outcome, want string }{{state.OutcomeFailed, "failed"}, {state.OutcomeSucceeded, "done"}} {
+		t.Run(tc.want, func(t *testing.T) {
+			h := newHarness(t)
+			key := state.NewPRKey("ext", "repo", 1)
+			now := h.clock.Now()
+			h.watcher.scopes[key.FullName()] = policy.RepoScope{WriteReview: true}
+			if err := h.book.SetRequest(key, state.Request{ID: "manual-1", Head: "abc", RequestedAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			start := state.AttemptEvent{Ev: state.EvStarted, ID: "manual-attempt", Login: "alice", PR: key.String(), Head: "abc", Trigger: string(policy.TriggerManual), RequestID: "manual-1", At: now}
+			finish := state.AttemptEvent{Ev: state.EvFinished, ID: start.ID, At: now, Head: "abc", Outcome: tc.outcome}
+			if tc.want == "failed" {
+				finish.ErrorClass = string(policy.ErrClassInternal)
+			}
+			for _, ev := range []state.AttemptEvent{start, finish} {
+				if err := h.store.AppendAttempt(ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e, _ := recoverFinishForTest(t, h)
+			e.me = "alice"
+			e.watcher = h.watcher
+			e.observeOpenPull(key, openPull(1, "author", "abc"), now)
+			pr := e.prs[key]
+			decide := func() *PRView {
+				e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
+				return e.buildPRView(pr)
+			}
+			for range 2 {
+				v := decide()
+				s := v.Current
+				if v.Action != policy.ActionIdle || v.Reason != policy.ReasonNotWatched || v.Request != nil ||
+					s.State != tc.want || s.Reason == string(policy.ReasonNotWatched) || s.Attempts != 1 ||
+					s.Latest == nil || s.Latest.ID != start.ID || (s.LastFailure != nil) != (tc.want == "failed") {
+					t.Fatalf("decision=%s/%s request=%v current=%+v", v.Action, v.Reason, v.Request, s)
+				}
+			}
+			e.me = "bob"
+			if s := decide().Current; s.State == tc.want || s.Attempts != 0 {
+				t.Fatalf("other login: %+v", s)
+			}
+			e.me = "alice"
+			if err := e.book.SetRequest(key, state.Request{ID: "manual-2", Head: "abc", RequestedAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			if s := decide().Current; s.State != "candidate" || s.Latest != nil || s.Attempts != 0 {
+				t.Fatalf("new request: %+v", s)
+			}
+			if err := e.book.ClearRequest(key); err != nil {
+				t.Fatal(err)
+			}
+			e.observeOpenPull(key, openPull(1, "author", "def"), now)
+			if s := decide().Current; s.State != "filtered" || s.Latest != nil || s.Attempts != 0 {
+				t.Fatalf("new head: %+v", s)
+			}
+		})
+	}
+}
