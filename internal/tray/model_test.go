@@ -146,6 +146,11 @@ func (f *fakeClient) Attempts(_ context.Context, limit int, before string) ([]en
 	out := append([]engine.AttemptView(nil), f.attempts...)
 	return out, f.attemptsErr
 }
+func (f *fakeClient) PRAttempts(context.Context, state.PRKey, int) ([]engine.AttemptView, error) {
+	// Tests that need a pull request's own history use detailHistoryClient; the
+	// plain fake keeps the newest page as the only history.
+	return nil, nil
+}
 func (f *fakeClient) Attempt(_ context.Context, id string) (engine.AttemptView, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

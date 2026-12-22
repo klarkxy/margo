@@ -46,6 +46,7 @@ type Client interface {
 	Status(ctx context.Context) (api.Status, error)
 	PRs(ctx context.Context) ([]engine.PRView, error)
 	Attempts(ctx context.Context, limit int, before string) ([]engine.AttemptView, error)
+	PRAttempts(ctx context.Context, key state.PRKey, limit int) ([]engine.AttemptView, error)
 	Attempt(ctx context.Context, id string) (engine.AttemptView, error)
 	RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error)
 	CancelReview(ctx context.Context, pr string) error
@@ -244,31 +245,33 @@ type Model struct {
 
 	// Per-PR attempt history, so a detail view keeps its own records when the
 	// newest global page ends before them.
-	detailAttempts       map[string][]engine.AttemptView
-	detailAttemptsKeys   map[string]string
-	detailAttemptsErr    map[string]error
-	detailAttemptsErrKey map[string]string
-	detailAttemptsLoad   map[string]bool
-	configSnap           api.ConfigSnapshot
-	configReady          bool
-	configRepair         bool
-	cfgGen               uint64
-	cfgSaveSeq           uint64
-	cfgSaveInFlight      int
-	cfgReloads           int
-	stopAutoPostBusy     bool
-	stopAutoPostErr      error
-	cfgFormGen           uint64
-	modelEditorGen       uint64 // guarded by mu; resets model editor temp inputs
-	cfgSaveFormGen       uint64
-	cfgSaveTip           string
-	pendingCfg           *pendingConfig
-	metrics              api.Metrics
-	perf                 perf.Snapshot
-	lastErr              error
-	actionErr            error
-	online               bool
-	windowVisible        bool
+	detailAttempts           map[string][]engine.AttemptView
+	detailAttemptsKeys       map[string]string
+	detailAttemptsErr        map[string]error
+	detailAttemptsErrKey     map[string]string
+	detailAttemptsErrAt      map[string]time.Time
+	detailAttemptsLoad       map[string]bool
+	detailAttemptsRetryAfter time.Duration
+	configSnap               api.ConfigSnapshot
+	configReady              bool
+	configRepair             bool
+	cfgGen                   uint64
+	cfgSaveSeq               uint64
+	cfgSaveInFlight          int
+	cfgReloads               int
+	stopAutoPostBusy         bool
+	stopAutoPostErr          error
+	cfgFormGen               uint64
+	modelEditorGen           uint64 // guarded by mu; resets model editor temp inputs
+	cfgSaveFormGen           uint64
+	cfgSaveTip               string
+	pendingCfg               *pendingConfig
+	metrics                  api.Metrics
+	perf                     perf.Snapshot
+	lastErr                  error
+	actionErr                error
+	online                   bool
+	windowVisible            bool
 
 	configConnectionErr error
 	effectiveSettings   map[string]store.EffectiveSetting
@@ -435,7 +438,9 @@ func NewModel(client Client) *Model {
 		detailAttemptsKeys:        map[string]string{},
 		detailAttemptsErr:         map[string]error{},
 		detailAttemptsErrKey:      map[string]string{},
+		detailAttemptsErrAt:       map[string]time.Time{},
 		detailAttemptsLoad:        map[string]bool{},
+		detailAttemptsRetryAfter:  defaultDetailAttemptsRetryAfter,
 		cfgActiveFields:           map[string]*cfgFieldEdit{},
 		providerKeyEditing:        map[string]bool{},
 		providerKeyInputs:         map[string]string{},
@@ -755,6 +760,13 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		if draftsFresh && len(m.fullDraftErr) > 0 {
 			clear(m.fullDraftErr)
 			clear(m.fullDraftErrKeys)
+		}
+		// A failed per-PR history read must be reachable again after the
+		// service returns, even when the revision did not move.
+		if len(m.detailAttemptsErr) > 0 {
+			clear(m.detailAttemptsErr)
+			clear(m.detailAttemptsErrKey)
+			clear(m.detailAttemptsErrAt)
 		}
 		if m.providerStatusesErr != nil {
 			m.providerStatusLoaded = false

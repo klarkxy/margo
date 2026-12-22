@@ -695,6 +695,7 @@ var stringTable = map[string]map[string]string{
 		"autoPostNextWaitManual": "下一步：等待这次手动发布完成并核对结果。",
 		"autoPostNextManual":     "下一步：如仍需发布，请在草稿中手动发布。",
 		"autoPostNextReconcile":  "下一步：先核实这条意见是否已发布，可用对账确认，确认前不要重复发布。",
+		"autoPostNextPermission": "下一步：先补上该 PR 的读取权限，再手动发布草稿。",
 
 		"repoAccessTitle":               "审查账号的仓库访问权限",
 		"repoAccessOperations":          "读取 PR：%s · 提交审查：%s",

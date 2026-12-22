@@ -265,6 +265,7 @@ func TestPublicationNextStepFollowsTheReason(t *testing.T) {
 		{"shutdown", &state.Publication{Status: engine.PublicationDeferred, Reason: engine.ReasonShutdown}, "autoPostNextOptional"},
 		{"failed", &state.Publication{Status: "failed", Error: "cannot verify PR"}, "autoPostNextManual"},
 		{"failed waiting for reconciliation", &state.Publication{Status: "failed", Reconcile: true}, "autoPostNextReconcile"},
+		{"permission hold", &state.Publication{Status: "skipped", Reason: "github_read_permission"}, "autoPostNextPermission"},
 		{"posted", &state.Publication{Status: "posted"}, ""},
 		{"skipped", &state.Publication{Status: "skipped", Reason: engine.ReasonCanceledHead}, ""},
 	}
@@ -278,7 +279,7 @@ func TestPublicationNextStepFollowsTheReason(t *testing.T) {
 	}
 	for _, lang := range []string{"zh", "en", "ja"} {
 		m := &Model{status: api.Status{Language: lang}}
-		for _, key := range []string{"autoPostNextOptional", "autoPostNextWaitManual", "autoPostNextManual", "autoPostNextReconcile", "autoPostNoRetry", "autoPostRetryAt", "autoPostRetryPending"} {
+		for _, key := range []string{"autoPostNextOptional", "autoPostNextWaitManual", "autoPostNextManual", "autoPostNextReconcile", "autoPostNextPermission", "autoPostNoRetry", "autoPostRetryAt", "autoPostRetryPending"} {
 			if strings.TrimSpace(m.Text(key)) == "" {
 				t.Fatalf("%s is missing %s", lang, key)
 			}
@@ -288,6 +289,9 @@ func TestPublicationNextStepFollowsTheReason(t *testing.T) {
 		}
 		if m.Text("autoPostNextReconcile") == m.Text("autoPostNextManual") {
 			t.Fatalf("%s: reconciling reads like a manual publish", lang)
+		}
+		if m.Text("autoPostNextPermission") == m.Text("autoPostNextManual") {
+			t.Fatalf("%s: a permission hold reads like a manual publish", lang)
 		}
 	}
 }
@@ -341,20 +345,200 @@ func TestDetailAttemptsCacheAFailedRead(t *testing.T) {
 
 type failingDetailClient struct {
 	*fakeClient
-	mu    sync.Mutex
-	calls int
-	err   error
+	mu      sync.Mutex
+	calls   int
+	err     error
+	history []engine.AttemptView
 }
 
 func (c *failingDetailClient) PRAttempts(context.Context, state.PRKey, int) ([]engine.AttemptView, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.calls++
-	return nil, c.err
+	return append([]engine.AttemptView(nil), c.history...), c.err
+}
+
+func (c *failingDetailClient) setResult(err error, history []engine.AttemptView) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.err = err
+	c.history = history
 }
 
 func (c *failingDetailClient) callCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.calls
+}
+
+// A transient failure of the per-PR read must be retried after a cooldown with
+// the same revision: the redraw stays quiet, but a recovered service is not
+// blocked forever by the cached error.
+func TestDetailAttemptsRetryAfterAFailedReadRecovers(t *testing.T) {
+	pr := testPRView("o/r", 7)
+	last := testAttempt("page-newest", "o/r", 7, state.OutcomeSucceeded)
+	pr.Last = &last
+	pr.AttemptsRevision = 7
+	recovered := testAttempt("recovered-record", "o/r", 7, state.OutcomeSucceeded)
+	recovered.StartedAt = last.StartedAt.Add(-time.Hour)
+	f := &failingDetailClient{
+		fakeClient: &fakeClient{status: api.Status{Language: "zh"}, prs: []engine.PRView{pr}},
+		err:        errors.New("service unavailable"),
+	}
+	m := NewModel(f)
+	m.mu.Lock()
+	m.detailAttemptsRetryAfter = 40 * time.Millisecond
+	m.mu.Unlock()
+	item := PRItem{Repo: "o/r", Number: 7, HeadSHA: pr.Head, View: pr}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for f.callCount() == 0 && time.Now().Before(deadline) {
+		_ = m.detailAttemptsFor(item)
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Within the cooldown a redraw must not ask again.
+	for range 5 {
+		_ = m.detailAttemptsFor(item)
+	}
+	time.Sleep(10 * time.Millisecond)
+	if got := f.callCount(); got != 1 {
+		t.Fatalf("a redraw inside the cooldown issued %d requests, want 1", got)
+	}
+
+	// The service recovers without a new revision; the next draw retries once.
+	f.setResult(nil, []engine.AttemptView{recovered})
+	time.Sleep(60 * time.Millisecond)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := m.detailAttemptsFor(item); len(got) == 1 && got[0].ID == recovered.ID {
+			if calls := f.callCount(); calls != 2 {
+				t.Fatalf("recovery used %d requests, want exactly 2", calls)
+			}
+			for range 3 {
+				_ = m.detailAttemptsFor(item)
+			}
+			if calls := f.callCount(); calls != 2 {
+				t.Fatalf("a recovered history issued %d requests, want 2", calls)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("the recovered history never reached the detail: %+v", m.detailAttemptsFor(item))
+}
+
+// A failure of a later read must not empty the detail: the last history that
+// loaded stays visible while the newest page still contributes its records.
+func TestDetailAttemptsKeepTheLastHistoryAfterAFailure(t *testing.T) {
+	pr := testPRView("o/r", 7)
+	last := testAttempt("page-newest", "o/r", 7, state.OutcomeSucceeded)
+	pr.Last = &last
+	pr.AttemptsRevision = 3
+	kept := testAttempt("kept-record", "o/r", 7, state.OutcomeSucceeded)
+	kept.StartedAt = last.StartedAt.Add(-time.Hour)
+	f := &failingDetailClient{
+		fakeClient: &fakeClient{status: api.Status{Language: "zh"}, prs: []engine.PRView{pr}},
+		history:    []engine.AttemptView{kept},
+	}
+	m := NewModel(f)
+	item := PRItem{Repo: "o/r", Number: 7, HeadSHA: pr.Head, View: pr, Attempts: []engine.AttemptView{last}}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := m.detailAttemptsFor(item); len(got) == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := m.detailAttemptsFor(item); len(got) != 2 || got[1].ID != kept.ID {
+		t.Fatalf("loaded history = %+v, want kept-record merged with the page", got)
+	}
+
+	// The next read fails on a newer revision. The cooldown keeps it from
+	// re-requesting, and the kept history must still describe the PR.
+	f.setResult(errors.New("service unavailable"), nil)
+	pr.AttemptsRevision = 4
+	item.View = pr
+	deadline = time.Now().Add(2 * time.Second)
+	for f.callCount() < 2 && time.Now().Before(deadline) {
+		_ = m.detailAttemptsFor(item)
+		time.Sleep(5 * time.Millisecond)
+	}
+	for range 5 {
+		got := m.detailAttemptsFor(item)
+		if len(got) != 2 {
+			t.Fatalf("a failed read dropped the kept history: %+v", got)
+		}
+		found := false
+		for _, attempt := range got {
+			if attempt.ID == kept.ID {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("a failed read dropped %s: %+v", kept.ID, got)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := f.callCount(); got != 2 {
+		t.Fatalf("the cached failure issued %d requests, want 2", got)
+	}
+}
+
+// Coming back online clears the cached history failure, so the same revision
+// reloads the records that sit outside the newest page.
+func TestDetailAttemptsErrorClearedWhenTheServiceReturns(t *testing.T) {
+	pr := testPRView("o/r", 7)
+	last := testAttempt("page-newest", "o/r", 7, state.OutcomeSucceeded)
+	pr.Last = &last
+	pr.AttemptsRevision = 6
+	recovered := testAttempt("outside-the-page", "o/r", 7, state.OutcomeSucceeded)
+	recovered.StartedAt = last.StartedAt.Add(-time.Hour)
+	f := &failingDetailClient{
+		fakeClient: &fakeClient{
+			status: api.Status{Language: "zh", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion, Version: "dev"},
+			prs:    []engine.PRView{pr},
+		},
+		err: errors.New("service unavailable"),
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	item := PRItem{Repo: "o/r", Number: 7, HeadSHA: pr.Head, View: pr, Attempts: []engine.AttemptView{last}}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for f.callCount() == 0 && time.Now().Before(deadline) {
+		_ = m.detailAttemptsFor(item)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := f.callCount(); got != 1 {
+		t.Fatalf("failed read issued %d requests, want 1", got)
+	}
+	m.mu.Lock()
+	if _, ok := m.detailAttemptsErr["o/r#7"]; !ok {
+		m.mu.Unlock()
+		t.Fatal("the failed read was not cached")
+	}
+	// A restart interrupts the service, then it answers again.
+	m.online = false
+	m.mu.Unlock()
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	if len(m.detailAttemptsErr) != 0 {
+		m.mu.Unlock()
+		t.Fatalf("online refresh kept %d cached history errors", len(m.detailAttemptsErr))
+	}
+	m.mu.Unlock()
+
+	// The revision did not move; the detail still reaches the record.
+	f.setResult(nil, []engine.AttemptView{recovered})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := m.detailAttemptsFor(item); len(got) == 2 && got[1].ID == recovered.ID {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("the recovered history never reached the detail: %+v", m.detailAttemptsFor(item))
 }

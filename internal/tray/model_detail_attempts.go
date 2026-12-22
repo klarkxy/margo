@@ -19,6 +19,11 @@ type detailAttemptsClient interface {
 
 const detailAttemptsLimit = 50
 
+// defaultDetailAttemptsRetryAfter is how long a failed history read stays
+// cached. It keeps a single redraw from re-requesting while still letting a
+// recovered service answer again without a new attempt.
+const defaultDetailAttemptsRetryAfter = 15 * time.Second
+
 // detailAttemptVersion changes when any attempt of the pull request changes,
 // so a cached history is replaced exactly then. The engine revision covers
 // records outside the newest page, including one whose publication later
@@ -63,10 +68,26 @@ func (m *Model) detailAttemptsFor(item PRItem) []engine.AttemptView {
 	if !detailAttemptWanted(item) {
 		return item.Attempts
 	}
-	if attempts, err := m.cachedDetailAttempts(item); err == nil && len(attempts) > 0 {
+	attempts, _ := m.cachedDetailAttempts(item)
+	if len(attempts) > 0 {
 		return mergeDetailAttempts(attempts, item.Attempts)
 	}
+	// While a new revision loads, or after its read failed, the last complete
+	// history still describes the pull request better than the newest page.
+	if kept, ok := m.keptDetailAttempts(item.Repo, item.Number); ok {
+		return mergeDetailAttempts(kept, item.Attempts)
+	}
 	return item.Attempts
+}
+
+// keptDetailAttempts returns the last history that loaded for this pull
+// request, regardless of the revision it was read for. A failed read keeps it
+// so the detail does not drop back to the newest page.
+func (m *Model) keptDetailAttempts(repo string, number int) ([]engine.AttemptView, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	attempts, ok := m.detailAttempts[prRef(repo, number)]
+	return attempts, ok && len(attempts) > 0
 }
 
 // mergeDetailAttempts keeps the records the newest page already shows when the
@@ -112,11 +133,22 @@ func (m *Model) cachedDetailAttempts(item PRItem) ([]engine.AttemptView, error) 
 		}
 	}
 	// A failed read is cached for the same revision too, so a persistent error
-	// does not turn every redraw into another request. A new revision retries.
+	// does not turn every redraw into another request. After the cooldown the
+	// next draw asks once more, so a recovered service is reachable again.
 	if m.detailAttemptsErrKey[key] == version {
 		if err, ok := m.detailAttemptsErr[key]; ok {
-			m.mu.Unlock()
-			return nil, err
+			retryAfter := m.detailAttemptsRetryAfter
+			if retryAfter <= 0 {
+				retryAfter = defaultDetailAttemptsRetryAfter
+			}
+			at, seen := m.detailAttemptsErrAt[key]
+			if !seen || time.Since(at) < retryAfter {
+				m.mu.Unlock()
+				return nil, err
+			}
+			delete(m.detailAttemptsErr, key)
+			delete(m.detailAttemptsErrKey, key)
+			delete(m.detailAttemptsErrAt, key)
 		}
 	}
 	load := m.detailAttemptsLoad[key]
@@ -148,13 +180,16 @@ func (m *Model) requestDetailAttempts(key, version string) {
 		if err != nil {
 			m.detailAttemptsErr[key] = err
 			m.detailAttemptsErrKey[key] = version
-			delete(m.detailAttempts, key)
-			delete(m.detailAttemptsKeys, key)
+			m.detailAttemptsErrAt[key] = time.Now()
+			// Keep the last history that loaded, so a transient failure does
+			// not empty the detail; the stale key makes the next draw retry
+			// once the cooldown passes.
 		} else {
 			m.detailAttempts[key] = attempts
 			m.detailAttemptsKeys[key] = version
 			delete(m.detailAttemptsErr, key)
 			delete(m.detailAttemptsErrKey, key)
+			delete(m.detailAttemptsErrAt, key)
 		}
 		m.mu.Unlock()
 		if m.Redraw != nil {

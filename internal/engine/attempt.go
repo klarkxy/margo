@@ -394,6 +394,13 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 	key := pr.key
 	if status := e.readStatus(key.FullName(), "get_pr"); !status.Allowed {
 		e.watchRead(status)
+		// A permission hold clears only after the account gains access, so it
+		// ends the publication instead of queueing a retry that cannot publish.
+		if refusal, handled := autoPostReadRefusal(status); handled {
+			e.recordPublication(pr, attemptID, draftID, refusal)
+			e.logf("attempt %s: auto-post skipped (%s)", attemptID, refusal.Reason)
+			return
+		}
 		if _, waiting := e.deferred[attemptID]; !waiting {
 			e.deferAutoPost(pr, attemptID, draftID, head, trigger, "github_read_"+status.Reason)
 		}

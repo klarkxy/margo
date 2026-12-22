@@ -53,6 +53,12 @@ func publicationNextStepKey(pub *state.Publication) string {
 			return "autoPostNextReconcile"
 		}
 		return "autoPostNextManual"
+	case "skipped":
+		// A permission hold ends the publication; the draft needs access, not
+		// another attempt.
+		if pub.Reason == "github_read_permission" {
+			return "autoPostNextPermission"
+		}
 	}
 	return ""
 }

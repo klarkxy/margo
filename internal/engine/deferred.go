@@ -105,6 +105,20 @@ func deferrableAutoPostReason(reason policy.Reason) bool {
 	return false
 }
 
+// terminalReadHold reports a read hold that waiting cannot clear: the account
+// has to gain access again before the same read can succeed.
+func terminalReadHold(reason string) bool { return reason == string(gh.ReadPermission) }
+
+// autoPostReadRefusal maps a blocked pre-publish read onto the publication it
+// forces. handled marks a hold that waiting cannot clear; the caller records
+// that publication instead of queueing a retry that could never publish.
+func autoPostReadRefusal(status policy.GitHubReadStatus) (state.Publication, bool) {
+	if !terminalReadHold(status.Reason) {
+		return state.Publication{}, false
+	}
+	return state.Publication{Status: "skipped", Reason: "github_read_" + status.Reason}, true
+}
+
 func (e *Engine) deferredDrafts() map[string]deferredPublication {
 	if e.deferred == nil {
 		e.deferred = make(map[string]deferredPublication)
@@ -201,6 +215,12 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		// must not go out, so a later retry must not revive it.
 		if d.head != "" && strings.EqualFold(e.book.CanceledHead(d.key), d.head) {
 			e.abandonDeferred(pr, id, d, ReasonCanceledHead)
+			continue
+		}
+		// A hold that waiting cannot clear must not keep a draft queued: older
+		// journals may still carry one.
+		if view := e.attempts[id]; view != nil && view.Publish != nil && terminalReadHold(strings.TrimPrefix(view.Publish.Reason, "github_read_")) {
+			e.abandonDeferred(pr, id, d, view.Publish.Reason)
 			continue
 		}
 		// Local facts need no observation: a manually handled draft or a
