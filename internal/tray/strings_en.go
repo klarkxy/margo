@@ -682,11 +682,12 @@ var stringsEN = map[string]string{
 	"pubReason_read_permission":    "The account cannot read this pull request, so the draft is not auto-posted.",
 	"pubReason_read_wait":          "Waiting for GitHub reads to recover; the draft is retried later.",
 
-	"autoPostRetryAt":      "Retries automatically at %s. No action needed.",
-	"autoPostRetryPending": "Retries automatically once the hold clears. No action needed.",
-	"autoPostNoRetry":      "It will not retry automatically.",
-	"autoPostNextOptional": "Next step: you can also publish this draft manually now.",
-	"autoPostNextManual":   "Next step: publish the draft manually if it still needs to go out.",
+	"autoPostRetryAt":        "Retries automatically at %s. No action needed.",
+	"autoPostRetryPending":   "Retries automatically once the hold clears. No action needed.",
+	"autoPostNoRetry":        "It will not retry automatically.",
+	"autoPostNextOptional":   "Next step: you can also publish this draft manually now.",
+	"autoPostNextWaitManual": "Next step: wait for the running manual publish and check its result.",
+	"autoPostNextManual":     "Next step: publish the draft manually if it still needs to go out.",
 
 	"repoAccessTitle":               "Reviewer repository access",
 	"repoAccessOperations":          "Read PRs: %s · Submit reviews: %s",

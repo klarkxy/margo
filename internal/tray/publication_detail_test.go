@@ -249,3 +249,40 @@ func TestDetailAttemptsKeepPageRecordsOutsideThePerPRRead(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// The next step follows the reason: a draft held by a manual publish asks the
+// user to wait for that result, while a deferred read hold still offers a
+// manual publish. All three languages keep both lines.
+func TestPublicationNextStepFollowsTheReason(t *testing.T) {
+	cases := []struct {
+		name string
+		pub  *state.Publication
+		key  string
+	}{
+		{"draft busy", &state.Publication{Status: engine.PublicationDeferred, Reason: engine.ReasonDraftBusy}, "autoPostNextWaitManual"},
+		{"read hold", &state.Publication{Status: engine.PublicationDeferred, Reason: "github_read_server"}, "autoPostNextOptional"},
+		{"shutdown", &state.Publication{Status: engine.PublicationDeferred, Reason: engine.ReasonShutdown}, "autoPostNextOptional"},
+		{"failed", &state.Publication{Status: "failed", Error: "cannot verify PR"}, "autoPostNextManual"},
+		{"posted", &state.Publication{Status: "posted"}, ""},
+		{"skipped", &state.Publication{Status: "skipped", Reason: engine.ReasonCanceledHead}, ""},
+	}
+	for _, tc := range cases {
+		if got := publicationNextStepKey(tc.pub); got != tc.key {
+			t.Fatalf("%s next step = %q, want %q", tc.name, got, tc.key)
+		}
+	}
+	if got := publicationNextStepKey(nil); got != "" {
+		t.Fatalf("nil publication next step = %q", got)
+	}
+	for _, lang := range []string{"zh", "en", "ja"} {
+		m := &Model{status: api.Status{Language: lang}}
+		for _, key := range []string{"autoPostNextOptional", "autoPostNextWaitManual", "autoPostNextManual", "autoPostNoRetry", "autoPostRetryAt", "autoPostRetryPending"} {
+			if strings.TrimSpace(m.Text(key)) == "" {
+				t.Fatalf("%s is missing %s", lang, key)
+			}
+		}
+		if m.Text("autoPostNextWaitManual") == m.Text("autoPostNextOptional") {
+			t.Fatalf("%s: waiting for a manual publish reads like an offer to publish", lang)
+		}
+	}
+}

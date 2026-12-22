@@ -688,11 +688,12 @@ var stringTable = map[string]map[string]string{
 		"pubReason_read_permission":    "读取该 PR 的权限不足，不再自动发布。",
 		"pubReason_read_wait":          "等待 GitHub 恢复可读，稍后自动补发。",
 
-		"autoPostRetryAt":      "将于 %s 自动重试，无需操作。",
-		"autoPostRetryPending": "条件解除后自动重试，无需操作。",
-		"autoPostNoRetry":      "不会自动重试。",
-		"autoPostNextOptional": "下一步：也可以现在手动发布该草稿。",
-		"autoPostNextManual":   "下一步：如仍需发布，请在草稿中手动发布。",
+		"autoPostRetryAt":        "将于 %s 自动重试，无需操作。",
+		"autoPostRetryPending":   "条件解除后自动重试，无需操作。",
+		"autoPostNoRetry":        "不会自动重试。",
+		"autoPostNextOptional":   "下一步：也可以现在手动发布该草稿。",
+		"autoPostNextWaitManual": "下一步：等待这次手动发布完成并核对结果。",
+		"autoPostNextManual":     "下一步：如仍需发布，请在草稿中手动发布。",
 
 		"repoAccessTitle":               "审查账号的仓库访问权限",
 		"repoAccessOperations":          "读取 PR：%s · 提交审查：%s",

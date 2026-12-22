@@ -682,11 +682,12 @@ var stringsJA = map[string]string{
 	"pubReason_read_permission":    "この PR を読む権限がないため、自動投稿しません。",
 	"pubReason_read_wait":          "GitHub の読み取り回復を待って、後で自動投稿します。",
 
-	"autoPostRetryAt":      "%s に自動で再試行します。操作は不要です。",
-	"autoPostRetryPending": "条件が解除されると自動で再試行します。操作は不要です。",
-	"autoPostNoRetry":      "自動では再試行しません。",
-	"autoPostNextOptional": "次の手順：今すぐ下書きを手動で投稿することもできます。",
-	"autoPostNextManual":   "次の手順：投稿が必要な場合は下書きから手動で投稿してください。",
+	"autoPostRetryAt":        "%s に自動で再試行します。操作は不要です。",
+	"autoPostRetryPending":   "条件が解除されると自動で再試行します。操作は不要です。",
+	"autoPostNoRetry":        "自動では再試行しません。",
+	"autoPostNextOptional":   "次の手順：今すぐ下書きを手動で投稿することもできます。",
+	"autoPostNextWaitManual": "次の手順：実行中の手動投稿の完了を待ち、結果を確認してください。",
+	"autoPostNextManual":     "次の手順：投稿が必要な場合は下書きから手動で投稿してください。",
 
 	"repoAccessTitle":               "レビューアカウントのリポジトリアクセス",
 	"repoAccessOperations":          "PR の読み取り：%s · レビューの送信：%s",
