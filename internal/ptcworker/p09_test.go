@@ -108,7 +108,7 @@ func p09Parallel(t *testing.T, command []string) {
 		done[i] = make(chan error, 1)
 		go func() {
 			host := Host{
-				Validate: func(name string, args json.RawMessage) error {
+				Validate: func(_ context.Context, name string, args json.RawMessage) error {
 					if name != "read_file" || string(args) != `{"path":"x.go"}` {
 						return errProtocol
 					}

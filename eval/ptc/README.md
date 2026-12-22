@@ -1,6 +1,8 @@
 # P09 paired investigation results
 
-Keep PTC opt-in. In this small controlled workload it preserved the expected evidence but required more turns, input, output and wall time. Keep native reads for small tasks. Next, try narrower calls that emit exact paths and line ranges and measure how often the model verifies them again. Expand the trial only after independently repeated, unguided reviews show lower cost without worse tail latency, recall or withdrawals. Default enablement needs a separate decision.
+**Keep PTC opt-in.** The 56 model samples in this report and in `samples.jsonl` are historical measurements from pre-merge P08 `047faa53`. The release checks and worker probes below were rerun on merged master `c433b920e7bdd18a507cf7c3ecd37455576ddc40` plus the P09 tests. Current model quality, provider tokens and model latency remain unmeasured.
+
+In this small controlled workload it preserved the expected evidence but required more turns, input, output and wall time. Keep native reads for small tasks. Next, try narrower calls that emit exact paths and line ranges and measure how often the model verifies them again. Expand the trial only after independently repeated, unguided reviews show lower cost without worse tail latency, recall or withdrawals. Default enablement needs a separate decision.
 
 ## Design
 
@@ -10,7 +12,7 @@ N uses native tools. P adds the production `ptc.md` and `run_code`, retaining na
 
 Two runs, each N cold, P cold, P warm, N warm per case. Cold means a new Margo read cache, warm reuses that arm's cache for that case. OS and provider caches were not flushed. A warm label does not guarantee a hit. Raw provider usage is recorded independently. All 56 model samples valid, 0 failed. A separate setup run failed before provider dispatch on all 28 attempts due to isolated test configuration and is excluded. A valid sample requires completed execution and a parseable verdict with a line number. Wrong answers stay in the denominator. Reproduction requires exact head path, line and source text. Each positive has one target. A wrong nonzero answer counts as a false positive and misses the target.
 
-## Results
+## Historical model results (047faa53)
 
 Each entry is N / P, summed over four samples per arm except nearest-rank p95 in ms. With four observations the per-case p95 is the maximum. Input separates uncached and cache-read tokens. Reported cache writes were zero throughout. No pricing or monetary savings inferred.
 
@@ -40,9 +42,11 @@ go test ./internal/review -run '^(TestDebitInvestigation|TestPTC)' -count=1 -v
 python eval/ptc/summarize.py
 ```
 
-To repeat the live Windows experiment with a configured tool-capable provider, run in a fresh PowerShell session. Only this block uses model quota. The helper resolves normal Margo provider settings outside the test process. No API key goes into logs or fixtures.
+To run the same live Windows protocol on the checked-out revision with a configured tool-capable provider, run in a fresh PowerShell session. Only this block uses model quota. The helper resolves normal Margo provider settings outside the test process. No API key goes into logs or fixtures.
 
 ```powershell
+$ErrorActionPreference='Stop'
+$PSNativeCommandUseErrorActionPreference=$true
 go build -o .p09/client.exe ./eval/ptc
 $env:MARGO_DEBIT_CLIENT=(Resolve-Path .p09/client.exe).Path
 $env:MARGO_DEBIT_APPDATA=$env:APPDATA
@@ -54,7 +58,23 @@ foreach ($n in 1,2) {
 python eval/ptc/summarize.py .p09/run1.txt .p09/run2.txt
 ```
 
-## Offline release checks
+## Current offline replay (c433b920)
+
+Each platform ran 28 cells (seven cases, two arms, cold and warm) with a scripted terminal response. All passed the evidence and execution checks. These checks demonstrate delivery to the agent transcript. They do not grade a model. The values below are per cell and matched across both platforms and cache states. The native arm has no structured host calls. On this revision `perf.Job` counts native executions, so the harness also counts actual script executor entries, excluding the isolation probe. The scripted requests all executed once.
+
+| Case | Top-level executions N/P | P host calls | P internal bytes | Visible bytes N/P |
+|---|---:|---:|---:|---:|
+| Single | 1/1 | 0 | 0 | 73/73 |
+| Callers | 1/1 | 3 | 1943 | 2401/256 |
+| Middle | 3/1 | 3 | 10177 | 2154/191 |
+| Delta | 2/1 | 2 | 375 | 203/479 |
+| Resume | 1/2 | 1 | 176 | 76/385 |
+| Recheck | 1/1 | 0 | 0 | 84/84 |
+| Fallback | 1/2 | 0 | 0 | 75/197 |
+
+The middle-page filter and caller filter reduced initial visible bytes. Base/head and checkpoint scripts increased them. A scripted fallback followed every injected error. These observations alone cannot predict how much evidence a model will request again.
+
+## Offline release checks (c433b920)
 
 Windows 10.0.26200 amd64 and WSL Ubuntu Linux 6.6.114.1 amd64 both passed. `TestP09` gets two PRs from loopback GitHub fixtures with `gh.Client`, runs both `review --base ... --head ...` processes in parallel against a loopback model, checks script delivery and disabled catalogs, then runs the #310 binary on the same first repository and configuration with `--fresh`. This covers snapshot review, not the remote PR queue. `MARGO_PTC_OLD` must be set for actual rollback. The isolated worker tests exercise two concurrent reviews, a busy third, cancellation during a host call, sibling success, script error, 300,000-byte output and infinite-loop limits, post-error recovery and incompatible wire exit 1. Linux also passed automatic native fallback with no delegation. No real PR was reviewed. No OS OOM stress or legacy checkpoint migration was measured.
 
@@ -62,8 +82,8 @@ Three separate `emit(true)` probes per platform. Start includes isolation setup 
 
 | Platform | Start µs | Round trip µs | Peak bytes |
 |---|---|---|---|
-| Windows | 21477, 18192, 20868 | 53343, 45697, 58878 | 50630656, 50200576, 50339840 |
-| Linux | 2448, 2253, 1844 | 83764, 86551, 80094 | 16973824, 16896000, 16494592 |
+| Windows | 18885, 19575, 20678 | 47417, 44993, 48896 | 50544640, 50544640, 50536448 |
+| Linux | 2377, 2158, 2052 | 85594, 80881, 84170 | 17276928, 17448960, 17596416 |
 
 PowerShell 7 from a clean checkout with #310 history, WSL and systemd user delegation. Use a fresh shell separate from the live run. Check each native exit code. The transient service enables memory accounting only inside its own delegated subtree.
 
@@ -82,11 +102,13 @@ $env:GOOS='linux'
 go build -o .p09/margo ./cmd/margo
 go build -C .p09/old -o ../old-linux ./cmd/margo
 go test -c -o .p09/worker.test ./internal/ptcworker
+go test -c -o .p09/review.test ./internal/review
 wsl -e systemd-run --user --wait --pipe --collect --working-directory="$(wsl wslpath -a .)" -p Delegate=memory -p DelegateSubgroup=host sh -ec '
   d=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/..
   echo +memory > "$d/cgroup.subtree_control"
   export MARGO_PTC_CGROUP=$d MARGO_PTC_BINARY=$PWD/.p09/margo MARGO_PTC_OLD=$PWD/.p09/old-linux
   .p09/worker.test -test.run "^(TestP09|TestReleaseWorker)$" -test.v
+  (cd internal/review && ../../.p09/review.test -test.run "^(TestDebitInvestigation|TestPTC)" -test.v)
   unset MARGO_PTC_CGROUP
   .p09/worker.test -test.run "^TestP09$/fallback" -test.v'
 ```

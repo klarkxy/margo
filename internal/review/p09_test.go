@@ -47,10 +47,11 @@ type sample struct {
 
 type meterExecutor struct {
 	*ptcworker.Executor
-	calls, bytes atomic.Int64
+	scripts, calls, bytes atomic.Int64
 }
 
 func (m *meterExecutor) Execute(ctx context.Context, args json.RawMessage, h ptcworker.Host, state map[string]json.RawMessage) (ptc.Result, error) {
+	m.scripts.Add(1)
 	call := h.Call
 	h.Call = func(ctx context.Context, name string, a json.RawMessage) (json.RawMessage, error) {
 		m.calls.Add(1)
@@ -222,7 +223,8 @@ func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agen
 	if live != nil {
 		row.Usage = &r.Usage
 	}
-	row.Executed = job.Summary().ToolCalls
+	// perf counts native dispatch only. The embedded isolation probe bypasses this meter.
+	row.Executed = job.Summary().ToolCalls + m.scripts.Load()
 	row.Host = m.calls.Load()
 	row.Internal = m.bytes.Load()
 	names := map[string]string{}
@@ -280,7 +282,7 @@ func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agen
 		if on && c.ID == "fallback" {
 			expected = 1
 		}
-		if row.Errors != expected || row.Fallback != expected || c.ID == "middle" && on && row.Host != 3 {
+		if row.Executed != int64(row.Native+row.Scripts) || row.Errors != expected || row.Fallback != expected || c.ID == "middle" && on && row.Host != 3 {
 			row.Failure = "unexpected execution path"
 			return row
 		}

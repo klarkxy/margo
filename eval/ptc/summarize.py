@@ -8,15 +8,18 @@ from pathlib import Path
 cases = json.loads((Path(__file__).parent.parent / 'cases/ptc/debits.json').read_text())
 expected = Counter((c['id'], arm, warm) for c in cases for arm in (False, True) for warm in (False, True))
 rows = []
+runs = {}
 for path in sys.argv[1:] or [Path(__file__).with_name('samples.jsonl')]:
     for line in Path(path).read_text(encoding='utf-8').splitlines():
         pos = line.find('{"Case":')
         if pos >= 0:
-            rows.append(json.loads(line[pos:]))
+            row = json.loads(line[pos:])
+            rows.append(row)
+            run = (path, row.get('Run', 1))
+            runs.setdefault(run, Counter())[(row['Case'], row['PTC'], row['Warm'])] += 1
 
-counts = Counter((r['Case'], r['PTC'], r['Warm']) for r in rows)
-if not rows or counts != Counter({k: len(rows) // len(expected) for k in expected}):
-    sys.exit('Incomplete matrix or unknown case')
+if not rows or any(counts != expected for counts in runs.values()):
+    sys.exit('Incomplete run, duplicate cell or unknown case')
 if any(r['Valid'] and r['Usage'] is None for r in rows):
     sys.exit('Offline replay has no model verdicts')
 
@@ -34,6 +37,14 @@ for case in [c['id'] for c in cases] + ['all']:
         print(case, 'P' if arm else 'N', len(valid), len(group) - len(valid), total('Turns'), *usage,
               sum(times), times[math.ceil(.95 * len(times))-1] if times else '-', total('Native') + total('Scripts'),
               *(total(k) for k in 'Executed Host Internal Visible Reread FollowupReads Scripts Errors Fallback Found FalsePositive Reproduced'.split()))
+for run, counts in runs.items():
+    print('run', run[1], 'cells', sum(counts.values()))
+for arm in (False, True):
+    observed = [r for r in rows if r['PTC'] == arm and r['Valid'] and 'FollowupReads' in r]
+    print('P' if arm else 'N', 'instrumented samples', len(observed),
+          'executions', sum(r['Executed'] for r in observed),
+          'with follow-up', sum(r['FollowupReads'] > 0 for r in observed),
+          'follow-up calls', sum(r['FollowupReads'] for r in observed))
 for r in rows:
     if not r['Valid'] or r['FalsePositive'] or (r['Case'] != 'recheck' and not r['Found']):
         print('CHECK', r)
