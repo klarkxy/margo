@@ -14,6 +14,7 @@ import (
 // The first reply ID identifies the request within a viewer's repository inbox.
 // A trigger's text is evidence only. It never supplies review parameters.
 type Recheck struct {
+	PendingFrom              int64 `json:",omitempty"`
 	ID, RootID               int64
 	PR                       state.PRKey
 	FindingID, DraftID, Head string
@@ -23,7 +24,7 @@ type Recheck struct {
 type Trigger = state.RecheckTrigger
 
 func (q Recheck) Key() state.RecheckKey {
-	key := state.RecheckKey{GroupID: q.ID, FindingID: q.FindingID, DraftID: q.DraftID, RootID: q.RootID, Head: q.Head}
+	key := state.RecheckKey{PendingFrom: q.PendingFrom, GroupID: q.ID, FindingID: q.FindingID, DraftID: q.DraftID, RootID: q.RootID, Head: q.Head}
 	return key.WithTriggers(q.Triggers)
 }
 
@@ -164,6 +165,7 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 			}
 			t := Trigger{CommentID: r.ID, AuthorID: r.AuthorID, UpdatedAt: row.UpdatedAt, Body: r.Body, Reason: reason}
 			var group *Recheck
+			var independent *Recheck
 			if thread.retryOnly() {
 				// The live PR determines authorization, but the pending reply belongs
 				// to the exact group that closed this thread, even after a push.
@@ -180,7 +182,15 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 				expanded := *group
 				expanded.Triggers = append(slices.Clone(group.Triggers), t)
 				if _, ok := book.RecheckTarget(k, expanded.Key()); !ok {
-					continue
+					// Discovery excludes closed threads. Only an already pending reply can
+					// enter this path, and the original group must remain unchanged.
+					independent = &Recheck{
+						ID: t.CommentID, PendingFrom: group.ID, PR: k, RootID: group.RootID,
+						DraftID: group.DraftID, FindingID: group.FindingID, Head: group.Head, Triggers: []Trigger{t},
+					}
+					if _, eligible := book.RecheckTarget(k, independent.Key()); !eligible {
+						continue
+					}
 				}
 			}
 			allowed, err := c.CanRecheck(ctx, pr, r)
@@ -190,7 +200,9 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 				continue
 			}
 			if allowed {
-				if group != nil {
+				if independent != nil {
+					b.Rechecks = append(b.Rechecks, *independent)
+				} else if group != nil {
 					group.Triggers = append(group.Triggers, t)
 				} else {
 					b.enqueue(thread, pr.HeadSHA, t)

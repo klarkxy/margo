@@ -354,6 +354,11 @@ func TestBookRecheckHandoff(t *testing.T) {
 			if !ok || !row.ClosedByRecheck() || row.LastCheckedHead != "H2" || row.RecheckHead(third) != "H2" || row.RecheckHead(second) != key.Head {
 				t.Fatalf("third target = %+v, %v", row, ok)
 			}
+			pending := key.WithTriggers([]RecheckTrigger{{CommentID: 11, UpdatedAt: key.UpdatedAt.Add(RecheckMergeWindow)}})
+			pending.GroupID, pending.PendingFrom = 11, second.GroupID
+			if target, ok := b.RecheckTarget(k, pending); !ok || target.RecheckHead(pending) != "H2" {
+				t.Fatalf("pending target = %+v, %v", target, ok)
+			}
 			third.GroupID++
 			if _, ok := b.RecheckTarget(k, third); ok {
 				t.Fatal("unrelated closed group eligible")

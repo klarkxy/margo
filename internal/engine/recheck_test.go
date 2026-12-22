@@ -58,11 +58,19 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			}
 			return
 		case "/repos/o/r/collaborators/alice/permission":
+			if n >= 23 {
+				permissionBarrier[0]()
+				if !retry.Swap(true) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprint(w, `{}`)
+					return
+				}
+			}
 			if n == 5 || n == 8 || (n >= 11 && !retry.Swap(true)) {
 				fmt.Fprint(w, `{`)
 				return
 			}
-			if n == 14 {
+			if n == 14 || n == 26 {
 				fmt.Fprint(w, `{"role_name":"read","user":{"id":43,"login":"alice"}}`)
 				return
 			}
@@ -92,7 +100,7 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"third"}}`)
 				return
 			}
-			if n == 10 || (n >= 13 && n != 17) {
+			if n == 10 || (n >= 13 && n < 23 && n != 17) {
 				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"next"}}`)
 				return
 			}
@@ -110,6 +118,25 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 		}
 		add(1, 0, 9, "root")
 		add(2, 0, 9, "root")
+		if n >= 23 {
+			delta := []time.Duration{299, 300, 360, 360}[n-23] * time.Second
+			w.Header().Set("Date", now.Add(7*time.Minute).Format(http.TimeFormat))
+			for _, r := range rows {
+				r["updated_at"] = now
+			}
+			add(25, 2, 42, cmd+"\nB")
+			rows[len(rows)-1]["updated_at"] = now
+			add(29, 2, 43, cmd+"\nA")
+			rows[len(rows)-1]["updated_at"] = now.Add(delta)
+			if retry.Load() {
+				add(50, 2, 42, cmd+"\nafter closure")
+				rows[len(rows)-1]["updated_at"] = now.Add(7 * time.Minute)
+			}
+			if err := json.NewEncoder(w).Encode(rows); err != nil {
+				t.Error(err)
+			}
+			return
+		}
 		if n == 21 || n == 22 {
 			for _, r := range rows {
 				r["updated_at"] = now

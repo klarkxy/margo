@@ -91,6 +91,21 @@ func TestRecheckExpandedAfterCompletion(t *testing.T) {
 	}
 }
 
+func TestRecheckPendingSource(t *testing.T) {
+	doc, _ := fixture()
+	book := registeredBook(t, doc)
+	at := time.Now().UTC()
+	q := Recheck{PR: doc.Key, ID: 18, RootID: 11, Head: "current", FindingID: "f1", DraftID: "local", Triggers: []Trigger{{CommentID: 18, UpdatedAt: at}, {CommentID: 17, UpdatedAt: at}}}
+	completeGroup(t, book, q, finding.RecheckResolved)
+	for _, tc := range []struct{ source, id int64 }{{0, 19}, {20, 19}, {18, 17}, {18, 18}, {18, 19}} {
+		q.PendingFrom, q.ID = tc.source, tc.id
+		q.Triggers = []Trigger{{CommentID: tc.id, UpdatedAt: at.Add(6 * time.Minute)}}
+		if _, ok := book.RecheckTarget(doc.Key, q.Key()); ok != (tc.source == 18 && tc.id == 19) {
+			t.Fatalf("source=%d id=%d eligible=%v", tc.source, tc.id, ok)
+		}
+	}
+}
+
 func TestClosedGroupPendingAuthorization(t *testing.T) {
 	doc, _ := fixture()
 	st, err := state.Open(t.TempDir())

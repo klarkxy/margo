@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -624,22 +625,31 @@ func TestReplyPushAfterModelInput(t *testing.T) {
 }
 
 func TestTargetClosedGroupRetry(t *testing.T) {
-	for i, name := range []string{"newer_time", "same_time_higher_id"} {
-		t.Run(name, func(t *testing.T) {
-			h, c, actor, scan := setupRecheckInbox(t)
+	for _, tc := range []struct {
+		name, status string
+		scan         int32
+	}{
+		{"newer_time", finding.RecheckResolved, 11}, {"same_time_higher_id", finding.RecheckRebutted, 12},
+		{"denied_360", finding.RecheckResolved, 26},
+		{"resolved_299", finding.RecheckResolved, 23}, {"resolved_300", finding.RecheckResolved, 24}, {"resolved_360", finding.RecheckResolved, 25},
+		{"rebutted_299", finding.RecheckRebutted, 23}, {"rebutted_300", finding.RecheckRebutted, 24}, {"rebutted_360", finding.RecheckRebutted, 25},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes atomic.Int32
+			h, c, actor, scan := setupRecheckInbox(t, func() { probes.Add(1) })
 			e := h.engine
 			k := state.NewPRKey("o", "r", 7)
 			scan(0)
 			before := e.book.PublishedPR(k)
 			actor(func() { e.executor = targetExecutor{h.exec} })
-			scan(int32(11 + i))
+			scan(tc.scan)
 			a := h.awaitStarted()
 			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
 			old, ok := b.Request(25)
 			if err != nil || !ok || len(old.Triggers) != 1 || len(b.Pending[29]) != 1 {
 				t.Fatalf("missing pending A before B closes: %v %v", b.Rechecks, err)
 			}
-			status := []string{finding.RecheckResolved, finding.RecheckRebutted}[i]
+			status := tc.status
 			if v := h.finishAndWait(a.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: status}}, Usage: &state.Usage{Output: 7}}); v.Outcome != state.OutcomeSucceeded {
 				t.Fatal(v)
 			}
@@ -665,7 +675,21 @@ func TestTargetClosedGroupRetry(t *testing.T) {
 			b, err = followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
 			q, ok := b.Request(29)
 			_, late := b.Request(50)
-			if err != nil || !ok || q.ID != 25 || len(q.Triggers) != 2 || q.Key().CommentID != 29 || late || len(b.Pending[50]) != 0 || len(b.Pending[29]) != 0 {
+			wantID, wantMembers := int64(25), 2
+			if tc.scan >= 24 {
+				wantID, wantMembers = 29, 1
+			}
+			if tc.scan >= 23 && probes.Load() != 2 {
+				t.Errorf("permission probes=%d", probes.Load())
+			}
+			if tc.scan == 26 {
+				if err != nil || ok || late || len(b.Pending[29]) != 0 || len(b.Pending[50]) != 0 || len(b.Rechecks) != 1 {
+					t.Fatalf("denied retry: %+v, %v", b, err)
+				}
+				h.expectNoStart()
+				return
+			}
+			if err != nil || !ok || q.ID != wantID || len(q.Triggers) != wantMembers || q.Key().CommentID != 29 || late || len(b.Pending[50]) != 0 || len(b.Pending[29]) != 0 {
 				t.Fatalf("retry A found=%v pending=%d late=%v err=%v", ok, len(b.Pending[29]), late, err)
 			}
 			second := h.awaitStarted()

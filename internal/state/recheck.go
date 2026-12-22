@@ -21,14 +21,15 @@ type RecheckTrigger struct {
 }
 
 type RecheckKey struct {
-	GroupID   int64     `json:"group_id,omitempty"`
-	Members   string    `json:"members,omitempty"`
-	FindingID string    `json:"finding_id"`
-	DraftID   string    `json:"draft_id"`
-	Head      string    `json:"head"`
-	RootID    int64     `json:"root_id"`
-	CommentID int64     `json:"comment_id"`
-	UpdatedAt time.Time `json:"updated_at"`
+	PendingFrom int64     `json:"pending_from,omitempty"`
+	GroupID     int64     `json:"group_id,omitempty"`
+	Members     string    `json:"members,omitempty"`
+	FindingID   string    `json:"finding_id"`
+	DraftID     string    `json:"draft_id"`
+	Head        string    `json:"head"`
+	RootID      int64     `json:"root_id"`
+	CommentID   int64     `json:"comment_id"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // WithTriggers keeps exact evidence comparable across inbox and book reloads.
@@ -52,7 +53,7 @@ func (k RecheckKey) WithTriggers(triggers []RecheckTrigger) RecheckKey {
 }
 
 func (k RecheckKey) expands(last RecheckKey) bool {
-	if k.GroupID <= 0 || k.GroupID != last.GroupID || k.Head != last.Head ||
+	if k.GroupID <= 0 || k.GroupID != last.GroupID || k.PendingFrom != last.PendingFrom || k.Head != last.Head ||
 		k.DraftID != last.DraftID || k.RootID != last.RootID || k.FindingID != last.FindingID || k.Members == last.Members {
 		return false
 	}
@@ -70,6 +71,29 @@ func (k RecheckKey) expands(last RecheckKey) bool {
 		}
 	}
 	return j == len(old)
+}
+
+func (k RecheckKey) pendingAfter(last RecheckKey) bool {
+	if k.PendingFrom <= 0 || k.PendingFrom != last.GroupID || k.GroupID != k.CommentID || k.GroupID == last.GroupID ||
+		k.Head != last.Head || k.DraftID != last.DraftID || k.RootID != last.RootID ||
+		k.FindingID != last.FindingID || k.CompareVersion(last) <= 0 {
+		return false
+	}
+	var old, next []RecheckTrigger
+	if json.Unmarshal([]byte(last.Members), &old) != nil || json.Unmarshal([]byte(k.Members), &next) != nil ||
+		len(next) != 1 || next[0].CommentID != k.CommentID || !next[0].UpdatedAt.Equal(k.UpdatedAt) {
+		return false
+	}
+	outside := false
+	for _, t := range old {
+		if t.CommentID == k.CommentID {
+			return false
+		}
+		if k.UpdatedAt.Sub(t.UpdatedAt) >= RecheckMergeWindow {
+			outside = true
+		}
+	}
+	return outside
 }
 
 func (row FindingEntry) ClosedByRecheck() bool {
@@ -114,7 +138,7 @@ func (row FindingEntry) RecheckHead(key RecheckKey) string {
 		if h := r.Handoff; h.matches(key) {
 			return h.Head
 		}
-		if r.AppliedHead != "" && r.Applied == r.Consumed && key.expands(r.Applied) {
+		if r.AppliedHead != "" && r.Applied == r.Consumed && (key.expands(r.Applied) || (row.ClosedByRecheck() && key.pendingAfter(r.Applied))) {
 			return r.AppliedHead
 		}
 	}
@@ -190,9 +214,9 @@ func (doc *PRDoc) recheckIndex(key RecheckKey) int {
 			}
 		}
 		// A pending reply can advance the maximum version or leave it unchanged.
-		// Closed threads only retry a strict extension of the group that closed them.
+		// A pre-closure pending command outside the merge window keeps its own identity.
 		if row.ClosedByRecheck() {
-			if key.expands(row.Recheck.Applied) {
+			if key.expands(row.Recheck.Applied) || key.pendingAfter(row.Recheck.Applied) {
 				return i
 			}
 			return -1
