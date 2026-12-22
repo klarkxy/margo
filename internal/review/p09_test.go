@@ -174,6 +174,81 @@ func recipe(id string, on bool) *investigation {
 	return s
 }
 
+func validDelta(on bool, names map[string]string, results []llm.ToolResult) bool {
+	if !on {
+		var base, head bool
+		for _, r := range results {
+			if r.IsError {
+				return false
+			}
+			for line := range strings.Lines(r.Content) {
+				fields := strings.Fields(line)
+				if len(fields) != 2 || fields[0] != "2" {
+					continue
+				}
+				switch names[r.ToolUseID] {
+				case "read_base_file":
+					base = fields[1] == "charge(3);"
+				case "read_file":
+					head = fields[1] == "charge(-3);"
+				}
+			}
+		}
+		return len(results) == 2 && base && head
+	}
+	if len(results) != 1 || results[0].IsError || names[results[0].ToolUseID] != "run_code" {
+		return false
+	}
+	_, body, ok := strings.Cut(results[0].Content, "\n")
+	var pages []struct {
+		Items []struct {
+			OK                  bool
+			Path, Version, Text string
+			Start               int `json:"start_line"`
+			End                 int `json:"end_line"`
+		}
+	}
+	if !ok || json.Unmarshal([]byte(body), &pages) != nil || len(pages) != 2 {
+		return false
+	}
+	for i, version := range []string{"base", "head"} {
+		if len(pages[i].Items) != 1 {
+			return false
+		}
+		item := pages[i].Items[0]
+		lines := strings.Split(item.Text, "\n")
+		if !item.OK || item.Path != "delta.js" || item.Version != version || item.Start != 1 || item.End != 2 || len(lines) != 2 || lines[1] != []string{"charge(3);", "charge(-3);"}[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestDeltaEvidence(t *testing.T) {
+	names := map[string]string{"b": "read_base_file", "h": "read_file", "s": "run_code"}
+	native := []llm.ToolResult{{ToolUseID: "h", Content: "    2  charge(-3);\n"}, {ToolUseID: "b", Content: "    2  charge(3);\n"}}
+	if !validDelta(false, names, native) {
+		t.Fatal("correct native results in reverse arrival order rejected")
+	}
+	native[0].ToolUseID, native[1].ToolUseID = "b", "h"
+	if validDelta(false, names, native) {
+		t.Fatal("swapped native result IDs accepted")
+	}
+	page := func(version, text string) string {
+		return fmt.Sprintf(`{"items":[{"ok":true,"path":"delta.js","version":%q,"start_line":1,"end_line":2,"text":%q}]}`, version, "charge(-8);\n"+text)
+	}
+	base, head := page("base", "charge(3);"), page("head", "charge(-3);")
+	for _, tc := range []struct {
+		first, second string
+		want          bool
+	}{{base, head, true}, {head, base, false}, {page("base", "charge(-3);"), page("head", "charge(3);"), false}} {
+		result := llm.ToolResult{ToolUseID: "s", Content: "[host reads=2]\n[" + tc.first + "," + tc.second + "]\n"}
+		if validDelta(true, names, []llm.ToolResult{result}) != tc.want {
+			t.Fatalf("unexpected PTC verdict for %s", result.Content)
+		}
+	}
+}
+
 func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agent.Streamer, model string) sample {
 	row := sample{Case: c.ID, PTC: on, Warm: warm}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
@@ -231,6 +306,7 @@ func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agen
 	failed := false
 	seen := map[string]bool{}
 	var visible strings.Builder
+	var delta []llm.ToolResult
 	for _, msg := range r.Messages {
 		for _, p := range msg.Parts {
 			if u := p.ToolUse; u != nil {
@@ -256,6 +332,9 @@ func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agen
 			if v := p.ToolResult; v != nil {
 				row.Visible += len(v.Content)
 				visible.WriteString(v.Content)
+				if live == nil && c.ID == "delta" {
+					delta = append(delta, *v)
+				}
 				if v.IsError && names[v.ToolUseID] == "run_code" {
 					row.Errors++
 					failed = true
@@ -273,7 +352,11 @@ func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agen
 		t.Fatal(e)
 	}
 	line := strings.Split(string(raw), "\n")[max(0, c.Line-1)]
-	if live == nil && (!strings.Contains(visible.String(), line) || (c.ID == "delta" && !strings.Contains(visible.String(), "charge(3);"))) {
+	if live == nil && c.ID == "delta" && !validDelta(on, names, delta) {
+		row.Failure = "expected delta.js:2 charge(3); in base and charge(-3); in head"
+		return row
+	}
+	if live == nil && c.ID != "delta" && !strings.Contains(visible.String(), line) {
 		row.Failure = "missing evidence: " + visible.String()[:min(230, visible.Len())]
 		return row
 	}
