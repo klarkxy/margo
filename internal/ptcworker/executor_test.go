@@ -81,3 +81,38 @@ func TestExecutorUnavailable(t *testing.T) {
 		t.Fatalf("retried: %v, %+v", err, e.review.Stats())
 	}
 }
+
+func TestExecutorMissingEmit(t *testing.T) {
+	e := NewExecutor()
+	ctx := t.Context()
+	err := e.Probe(ctx)
+	requireIsolation(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := e.review.Stats()
+	out, err := e.Execute(ctx, []byte(`{"code":"store('k',99)"}`), echo(), nil)
+	if !errors.Is(err, ErrNoEmit) || !errors.Is(err, ErrScript) || len(out.Stores) != 0 || e.Reason() != "" {
+		t.Fatalf("missing emit: %+v %v %s", out, err, e.Reason())
+	}
+	mid := e.review.Stats()
+	out, err = e.Execute(ctx, []byte(`{"code":"emit(1)"}`), echo(), nil)
+	after := e.review.Stats()
+	if err != nil || len(out.Emits) != 1 || string(out.Emits[0]) != "1" || mid.ScriptErrors != before.ScriptErrors+1 || mid.IPC <= before.IPC || after.IPC <= mid.IPC || after.Success != before.Success+1 {
+		t.Fatalf("retry: %v stats %+v -> %+v -> %+v", err, before, mid, after)
+	}
+}
+
+func TestExecutorReplyClassification(t *testing.T) {
+	e := NewExecutor()
+	out, err := e.decodeResult([]byte(`{"Emits":[],"Stores":{"k":99}}`))
+	if !errors.Is(err, ErrNoEmit) || len(out.Stores) != 0 || e.Reason() != "" {
+		t.Fatalf("empty emits: %+v %v", out, err)
+	}
+	if _, err = e.decodeResult([]byte(`{"Emits":`)); !errors.Is(err, ErrIsolation) || e.Reason() == "" {
+		t.Fatalf("corrupt reply: %v", err)
+	}
+	if _, err = e.Execute(t.Context(), []byte(`{"code":"emit(1)"}`), echo(), nil); !errors.Is(err, ErrIsolation) {
+		t.Fatalf("breaker reopened: %v", err)
+	}
+}

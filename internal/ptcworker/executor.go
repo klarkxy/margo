@@ -99,10 +99,19 @@ func (e *Executor) Execute(ctx context.Context, args json.RawMessage, host Host,
 		e.disabled.Store(true)
 		return ptc.Result{}, ErrIsolation
 	}
-	var result ptc.Result
-	if json.Unmarshal(data, &result) != nil || len(result.Emits) == 0 {
+	return e.decodeResult(data)
+}
+
+var ErrNoEmit = fmt.Errorf("%w: explicit emit required", ErrScript)
+
+func (e *Executor) decodeResult(data []byte) (ptc.Result, error) {
+	var result *ptc.Result
+	if json.Unmarshal(data, &result) != nil || result == nil {
 		e.disabled.Store(true)
 		return ptc.Result{}, ErrIsolation
 	}
-	return result, nil
+	if len(result.Emits) == 0 {
+		return ptc.Result{}, ErrNoEmit
+	}
+	return *result, nil
 }

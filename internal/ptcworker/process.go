@@ -326,8 +326,17 @@ func exchange(parent context.Context, w io.WriteCloser, r io.Reader, request fra
 			case "budget":
 				return nil, ErrBudget
 			case "script_error":
-				var failure struct{ Missing bool }
-				if json.Unmarshal(f.Data, &failure) == nil && failure.Missing {
+				var failure struct {
+					Missing bool
+					Kind    string
+				}
+				if json.Unmarshal(f.Data, &failure) != nil {
+					return nil, errProtocol
+				}
+				if failure.Kind == "no_output" {
+					return nil, ErrNoEmit
+				}
+				if failure.Missing {
 					return nil, errors.Join(ErrScript, &ptc.Error{Kind: "runtime", Missing: true})
 				}
 				return nil, ErrScript

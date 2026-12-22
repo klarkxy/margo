@@ -409,3 +409,71 @@ func TestPTCRejectedDeliveryRollback(t *testing.T) {
 		})
 	}
 }
+
+func TestPTCSameTurnRecovery(t *testing.T) {
+	for _, tc := range []struct{ name, code, reason string }{
+		{"budget", `store('k',99);emit(true)`, "budget"},
+		{"delivery", `store('k',99);emit('\u0000')`, "binary"},
+		{"missingEmit", `store('k',99)`, "emit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := Options{PTC: true}
+			if tc.name == "budget" {
+				o.PTCSession = &PTCSession{executor: &rejectedOutput{raw: json.RawMessage(`"` + strings.Repeat("x", 1<<20) + `"`)}}
+			}
+			if status := o.preparePTC(t.Context()); !status.Enabled {
+				if runtime.GOOS == "windows" {
+					t.Fatal(status)
+				}
+				t.Skip(status.Reason)
+			}
+			store := NewCheckpointStore(t.TempDir())
+			key := strings.Repeat("f", 64)
+			run := func(scripts ...string) []llm.Part {
+				t.Helper()
+				c := openCheckpoint(store, key, "a", false)
+				resume, save := c.agentHooks("one", 0, "a")
+				cfg := agent.RunConfig{Model: "a", CheckpointModel: "a", Resume: resume, OnCheckpoint: save}
+				var events []llm.Event
+				for i, code := range scripts {
+					args, _ := json.Marshal(ptc.Request{Code: code})
+					calls := ptcCall(fmt.Sprintf("%d-%d", len(scripts), i), "run_code", string(args))
+					for _, ev := range calls[:3] {
+						ev.ToolCall.Index = i
+						events = append(events, ev)
+					}
+				}
+				events = append(events, llm.Event{Kind: llm.EventDone, StopReason: "tool_use"})
+				client := &sequenceStreamer{responses: [][]llm.Event{events, terminalEvents("", "done")}}
+				_, err := o.runAgent(t.Context(), c, "one", client, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ms := client.requests[1].Messages
+				return ms[len(ms)-1].Parts
+			}
+			const load = `emit(load('k'))`
+			parts := run(`store('k',1);emit(true)`, tc.code, load)
+			if len(parts) != 3 || parts[0].ToolResult.IsError || !parts[1].ToolResult.IsError {
+				t.Fatalf("unexpected results: %+v", parts)
+			}
+			if got := parts[2].ToolResult; got.IsError || !strings.HasSuffix(got.Content, "\n1\n") {
+				t.Fatalf("third call: %+v", got)
+			}
+			if !strings.Contains(parts[1].ToolResult.Content, tc.reason) {
+				t.Fatal(parts[1].ToolResult)
+			}
+			saved, err := store.Load(key)
+			if err != nil || saved == nil {
+				t.Fatal(err)
+			}
+			cp := saved.InProgressAgents["one"]
+			if cp.CompletedTurns != 1 || cp.ToolCalls["run_code"] != 3 || cp.PTC == nil || string(cp.PTC.Values["k"]) != "1" {
+				t.Fatalf("checkpoint: %+v", cp)
+			}
+			if got := run(load)[0].ToolResult; got.IsError || !strings.HasSuffix(got.Content, "\n1\n") {
+				t.Fatalf("resume: %+v", got)
+			}
+		})
+	}
+}

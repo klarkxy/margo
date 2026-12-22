@@ -64,14 +64,9 @@ func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index in
 	d := cfg.NewPTCDelivery()
 	d.budget = budget
 	d.index = index
-	// The worker can stage writes before Finish rejects its output. Abort the
-	// whole turn before another call or the checkpoint callback can see them.
-	if tx, ok := executor.(interface{ AbortPTCTurn() }); ok {
-		defer func() {
-			if part.ToolResult == nil || part.ToolResult.IsError {
-				tx.AbortPTCTurn()
-			}
-		}()
+	// Only a delivered result may publish this call's writes to later calls.
+	if tx, ok := executor.(interface{ FinishPTCCall(bool) }); ok {
+		defer func() { tx.FinishPTCCall(part.ToolResult != nil && !part.ToolResult.IsError) }()
 	}
 	result, err := executor.ExecutePTC(ctx, call.Args, d.Host())
 	return d.Finish(ctx, call.ID, result, err)
@@ -243,6 +238,9 @@ func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, 
 	}
 	d.finished = true
 	if runErr != nil || ctx.Err() != nil {
+		if errors.Is(runErr, ptcworker.ErrNoEmit) {
+			return fail("PTC requires an explicit emit(value). Retry with emit or use native tools.")
+		}
 		if errors.Is(runErr, ptcworker.ErrBusy) || errors.Is(runErr, ptcworker.ErrBudget) {
 			return fail("run_code capacity or budget exhausted. Continue with native tools.")
 		}

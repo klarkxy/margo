@@ -91,6 +91,30 @@ func BeginPTCTurn(input, branch, endpoint, permissions string, turn int, resume 
 	return t, nil
 }
 
+// StageCall consumes a call number even on failure. The candidate shares the
+// immutable input snapshot and replaces it only after successful delivery.
+func (t *PTCTurn) StageCall(ctx context.Context, call int, run func(context.Context, map[string]json.RawMessage) (ptc.Result, error)) (func(), string, error) {
+	t.mu.Lock()
+	if t.next == 0 || t.next != call {
+		t.mu.Unlock()
+		return nil, "", ErrPTCTurn
+	}
+	candidate := PTCTurn{next: call, state: t.state}
+	t.next++
+	t.mu.Unlock()
+	_, hint, err := candidate.Invoke(ctx, call, run)
+	if err != nil {
+		return nil, hint, err
+	}
+	return func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.next == call+1 && ctx.Err() == nil {
+			t.state = candidate.state
+		}
+	}, hint, nil
+}
+
 // Invoke passes a detached snapshot to the worker adapter. Only emitted data
 // and the recovery hint may enter model history. Loads are not tool reads.
 func (t *PTCTurn) Invoke(ctx context.Context, call int, run func(context.Context, map[string]json.RawMessage) (ptc.Result, error)) ([]json.RawMessage, string, error) {

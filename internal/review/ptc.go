@@ -84,8 +84,9 @@ func writeToolContract(write func(string), enabled bool) {
 // and availability are shared across the review.
 type scriptTool struct {
 	ptcExecutor
-	tx   *agent.PTCTurn
-	call int
+	tx     *agent.PTCTurn
+	call   int
+	commit func()
 }
 
 func (*scriptTool) Name() string { return "run_code" }
@@ -98,7 +99,12 @@ func (*scriptTool) Schema() json.RawMessage {
 func (*scriptTool) Call(context.Context, json.RawMessage) (string, error) {
 	return "", errors.New("run_code requires a read host")
 }
-func (t *scriptTool) AbortPTCTurn() { t.tx = nil }
+func (t *scriptTool) FinishPTCCall(accepted bool) {
+	if accepted && t.commit != nil {
+		t.commit()
+	}
+	t.commit = nil
+}
 
 func (t *scriptTool) ExecutePTC(ctx context.Context, args json.RawMessage, h ptcworker.Host) (ptc.Result, error) {
 	if t.tx == nil {
@@ -106,11 +112,12 @@ func (t *scriptTool) ExecutePTC(ctx context.Context, args json.RawMessage, h ptc
 	}
 	t.call++
 	var result ptc.Result
-	_, hint, err := t.tx.Invoke(ctx, t.call, func(ctx context.Context, state map[string]json.RawMessage) (ptc.Result, error) {
+	commit, hint, err := t.tx.StageCall(ctx, t.call, func(ctx context.Context, state map[string]json.RawMessage) (ptc.Result, error) {
 		var err error
 		result, err = t.Execute(ctx, args, h, state)
 		return result, err
 	})
+	t.commit = commit
 	result.Missing = hint != ""
 	return result, err
 }
@@ -131,10 +138,6 @@ func (o Options) runAgent(ctx context.Context, cp *checkpointCoordinator, name s
 	}
 	begin(0)
 	cfg.OnCheckpoint = func(next agent.TurnCheckpoint) {
-		// Discard the failed turn's staged writes, retaining the last accepted state.
-		if tool.tx == nil {
-			begin(next.CompletedTurns)
-		}
 		if accept == nil {
 			return
 		}
@@ -142,8 +145,11 @@ func (o Options) runAgent(ctx context.Context, cp *checkpointCoordinator, name s
 		if errors.Is(err, agent.ErrPTCQuota) {
 			begin(next.CompletedTurns)
 			if accept != nil {
-				_ = accept(ctx, next)
+				err = accept(ctx, next)
 			}
+		}
+		if err != nil && cfg.Logger != nil {
+			cfg.Logger.Log("ptc_checkpoint_failed", map[string]any{"turn": next.CompletedTurns, "quota": errors.Is(err, agent.ErrPTCQuota)})
 		}
 		// A failed save leaves the durable snapshot unchanged, but the agent advances.
 		begin(next.CompletedTurns + 1)
