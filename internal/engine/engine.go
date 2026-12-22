@@ -111,14 +111,15 @@ const (
 )
 
 type runningAttempt struct {
-	version   pullVersion
-	attempt   Attempt
-	cancel    context.CancelFunc
-	startedAt time.Time
-	stage     string
-	stageAt   time.Time
-	cause     cancelCause
-	causeCtx  context.Context
+	stopAfterHold bool
+	version       pullVersion
+	attempt       Attempt
+	cancel        context.CancelFunc
+	startedAt     time.Time
+	stage         string
+	stageAt       time.Time
+	cause         cancelCause
+	causeCtx      context.Context
 }
 
 type prState struct {

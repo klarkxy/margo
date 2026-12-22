@@ -9,6 +9,7 @@ import (
 )
 
 const readHeldClass policy.ErrorClass = "github_read_held"
+const stoppedHeldClass policy.ErrorClass = "batch_stopped_read_held"
 
 // A wire-time denial finishes the journal entry but leaves the previous retry sequence intact.
 func (e *Engine) refundHeldStart(v *AttemptView) {

@@ -78,9 +78,11 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			ts = view.StartedAt
 		}
 		e.recordTokenSpend(ts, key.FullName(), ev.Usage, now)
-		if view.ErrorClass == readHeldClass {
+		if view.ErrorClass == readHeldClass || view.ErrorClass == stoppedHeldClass {
 			e.refundHeldStart(view)
-			return
+			if view.ErrorClass == readHeldClass {
+				return
+			}
 		}
 		pr := e.pr(key)
 		e.indexFinishedAttempt(pr, view)

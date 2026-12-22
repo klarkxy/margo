@@ -180,6 +180,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			outcome = state.OutcomeInterrupted
 		case errors.Is(result.Err, gh.ErrReadHeld):
 			outcome, errClass = state.OutcomeInterrupted, readHeldClass
+			if ra.stopAfterHold {
+				errClass = stoppedHeldClass
+			}
 		case errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded):
 			outcome = state.OutcomeTimedOut
 			errClass = policy.ErrClassTimeout
@@ -260,10 +263,13 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	view.Usage = result.Usage
 	view.Perf = result.Perf
 	e.recordTokenSpend(now, key.FullName(), ev.Usage, now)
-	if errClass == readHeldClass {
+	if errClass == readHeldClass || errClass == stoppedHeldClass {
 		e.refundHeldStart(view)
-		e.decideAndDispatch(nil)
-		return
+		if errClass == readHeldClass {
+			e.decideAndDispatch(nil)
+			return
+		}
+
 	}
 	e.indexFinishedAttempt(pr, view)
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
@@ -272,6 +278,15 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		Outcome:   outcome, UserCanceled: userCanceled, ErrorClass: errClass,
 		StartedAt: ra.startedAt, FinishedAt: now,
 	})
+	if errClass == stoppedHeldClass {
+		// Retain the interrupted batch in policy history so it cannot seed a watch.
+		if err := e.clearBatchRequest(key, ra.attempt.RequestID); err != nil {
+			e.logf("clear stopped held batch request %s: %v", key, err)
+			e.armBatchTimer()
+		}
+		e.decideAndDispatch(nil)
+		return
+	}
 	if e.recoveryFailed {
 		e.publishSnapshot("recovery_failed")
 		return

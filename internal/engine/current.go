@@ -52,6 +52,13 @@ func (e *Engine) currentOwner(pr *prState, a *AttemptView) bool {
 	return a.login != "" || pos >= e.replayedAttempts
 }
 
+func requestTrigger(req *state.Request) policy.Trigger {
+	if req.Via == string(policy.TriggerBatchRetry) {
+		return policy.TriggerBatchRetry
+	}
+	return policy.TriggerManual
+}
+
 func (e *Engine) runHistory(pr *prState, v *PRView) runHistory {
 	idx := &pr.runs
 	if !strings.EqualFold(idx.login, e.me) {
@@ -93,7 +100,7 @@ func (e *Engine) runHistory(pr *prState, v *PRView) runHistory {
 		if head == "" {
 			head = strings.ToLower(req.Head)
 		}
-		k := runKey{head, req.ID, policy.TriggerManual}
+		k := runKey{head, req.ID, requestTrigger(req)}
 		return idx.byRun[k]
 	}
 	if head == "" {
@@ -101,6 +108,23 @@ func (e *Engine) runHistory(pr *prState, v *PRView) runHistory {
 	}
 	if pr.decision.Trigger == policy.TriggerWatch || v.Running != nil && v.Running.Trigger == policy.TriggerWatch && strings.EqualFold(v.Running.Head, head) {
 		return idx.byRun[runKey{head: head, trigger: policy.TriggerWatch}]
+	}
+	// A failed batch may leave an older watch or manual failure authoritative.
+	// Resolve the exact decision evidence inside the current owner's run index.
+	if id := pr.decision.FailedAttemptID; v.Reason == policy.ReasonFailed && id != "" && idx.byRun[idx.byHead[head]].failure != id {
+		for n := len(pr.summaries) - 1; n >= 0; n-- {
+			a := pr.summaries[n]
+			if a.ID != id {
+				continue
+			}
+			if strings.EqualFold(a.Head, head) && e.currentOwner(pr, e.attempts[id]) {
+				h := idx.byRun[runKey{head, a.RequestID, a.Trigger}]
+				if h.failure == id {
+					return h
+				}
+			}
+			break
+		}
 	}
 	return idx.byRun[idx.byHead[head]]
 }
@@ -116,7 +140,7 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 	}
 	if a := v.Running; e.currentOwner(pr, a) &&
 		(v.Head == "" || strings.EqualFold(a.Head, v.Head)) &&
-		(v.Request == nil || a.Trigger == policy.TriggerManual && pr.running.attempt.RequestID == v.Request.ID && (v.Request.ID != "" || !a.StartedAt.Before(v.Request.RequestedAt))) {
+		(v.Request == nil || a.Trigger == requestTrigger(v.Request) && pr.running.attempt.RequestID == v.Request.ID && (v.Request.ID != "" || !a.StartedAt.Before(v.Request.RequestedAt))) {
 		s.State, s.Reason, s.Latest = "running", "", a
 		s.Attempts++
 		return s

@@ -216,6 +216,7 @@ func (e *Engine) clearBatchRequest(key state.PRKey, id string) error {
 	}
 	pr := e.prs[key]
 	if pr != nil && pr.running != nil && pr.running.attempt.RequestID == id {
+		pr.running.stopAfterHold = true
 		return nil
 	}
 	if pr != nil && pr.running == nil {
@@ -256,7 +257,7 @@ func (e *Engine) batchProgress(b *retryBatch) BatchProgress {
 			}
 			if pr != nil {
 				for _, s := range pr.summaries {
-					if s.RequestID == i.RequestID {
+					if s.RequestID == i.RequestID && s.ErrorClass != stoppedHeldClass {
 						i.Status, i.Reason = "finished", s.Outcome
 					}
 				}
