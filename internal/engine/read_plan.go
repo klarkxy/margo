@@ -227,6 +227,7 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 		r.batch = prepare.Trigger == policy.TriggerBatchRetry
 	}
 	pr.detail = r
+	pr.dirty = true
 	e.bgWG.Add(1)
 	go func() {
 		defer e.bgWG.Done()
@@ -246,6 +247,7 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 				return
 			}
 			pr.detail = nil
+			pr.dirty = true
 			probe := e.readProbe == pr
 			if probe {
 				e.readProbe = nil

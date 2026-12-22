@@ -28,7 +28,7 @@ func (e *Engine) publishSnapshot(readiness string) {
 	views := make([]*PRView, 0, len(keys))
 	for _, key := range keys {
 		pr := e.prs[key]
-		if prev, ok := prevByKey[key]; ok && pr.view == prev && !pr.dirty {
+		if prev, ok := prevByKey[key]; ok && pr.view == prev && !pr.dirty && previous.Me == e.me {
 			views = append(views, prev)
 			continue
 		}
@@ -82,6 +82,7 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 		}
 	}
 	view.Last = e.lastFinished(pr.key)
+	view.Current = e.currentRun(pr, view)
 	return view
 }
 

@@ -113,6 +113,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 				paramsCopy = &p
 			}
 			view := &AttemptView{
+				login:     ev.Login,
 				ID:        ev.ID,
 				PR:        ev.PR,
 				Head:      ev.Head,
@@ -155,6 +156,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		}
 		return nil
 	})
+	e.replayedAttempts = len(e.order)
 	if scanErr != nil {
 		e.logf("scan attempt log: %v", scanErr)
 		readiness = "recovery_failed"

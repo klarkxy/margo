@@ -1000,7 +1000,7 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateError || !matchesQueueFilter(queueEntry{attempt: &attempt}, 2, resolvedDrafts(testSummaries(f.drafts))) {
+	if m.TrayState() != StateError || resolvedDrafts(testSummaries(f.drafts))[d.ID] {
 		t.Fatal("expected an active publication failure before posting")
 	}
 	if err := m.PreparePublish(ctx, d.ID); err != nil {
@@ -1013,7 +1013,7 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 need attention") || matchesQueueFilter(queueEntry{attempt: &attempt}, 2, resolvedDrafts(testSummaries(f.drafts))) {
+	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 need attention") || !resolvedDrafts(testSummaries(f.drafts))[d.ID] {
 		t.Fatalf("publication failure still active: state=%v tooltip=%q", m.TrayState(), m.Tooltip())
 	}
 	groups := m.Groups()
@@ -1098,7 +1098,7 @@ func TestPostedDraftWithPendingIntentKeepsAutoPostFailureVisible(t *testing.T) {
 	if event, ok := events[0].(EventReviewError); !ok || event.AttemptID != attempt.ID || event.Error != attempt.Publish.Error || !event.Publish {
 		t.Fatalf("missing publish failure event: %#v", events)
 	}
-	if m.TrayState() != StateError || !matchesQueueFilter(queueEntry{attempt: &attempt}, 3, resolvedDrafts(testSummaries(f.drafts))) || m.Groups()[0].Items[0].Badge != BadgeError {
+	if m.TrayState() != StateError || resolvedDrafts(testSummaries(f.drafts))[d.ID] || m.Groups()[0].Items[0].Badge != BadgeError {
 		t.Fatal("pending reconciliation hid the auto-post failure")
 	}
 }

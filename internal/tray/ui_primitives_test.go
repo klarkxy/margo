@@ -475,7 +475,7 @@ func TestQueueRowShowsDeferredPublicationWithoutExtraLines(t *testing.T) {
 	}
 
 	v := ui.NewTester(func(c *ui.Context) {
-		m.queueAttempt(c, attempt, "", false, false)
+		m.queueAttempt(c, attempt, "", false)
 	}, 640, 300)
 	if !v.HasText(m.Text("autoPostDeferred")) {
 		t.Fatalf("queue row dropped the deferred publication: %q", v.Texts())

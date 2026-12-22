@@ -179,7 +179,6 @@ func (m *Model) jobRuntimePanel(c *ui.Context, attempt engine.AttemptView) {
 			{label: m.Text("jobFinished"), value: jobTime(attempt.FinishedAt)},
 			{label: m.Text("jobDuration"), value: attemptDurationText(attempt, time.Now())},
 			{label: m.Text("jobTrigger"), value: attemptTriggerText(m, attempt.Trigger)},
-			{label: m.Text("jobRetryCount"), value: fmt.Sprint(attempt.Retry)},
 			{label: m.Text("jobModel"), value: attempt.Model},
 		}
 		if source := m.localizedModelSource(attempt.ModelSource); source != "" {
@@ -290,8 +289,7 @@ func (m *Model) jobResult(c *ui.Context, attempt engine.AttemptView, data jobDra
 	}
 	jobPanel(c, m.Text("jobResult"), func() {
 		if attemptError(attempt) {
-			ex := explainAttemptError(attempt)
-			ui.Text(c, m.Text(ex.key)).FontSize(13).Bold().TextColor(pal.Danger)
+			ui.Text(c, m.runFailureLabel(attempt)).FontSize(13).Bold().TextColor(pal.Danger)
 			if attempt.Error != "" {
 				ui.Text(c, m.attemptErrorText(attempt)).FontSize(12.5).LineHeight(1.4).TextColor(pal.Text)
 			}
@@ -370,6 +368,14 @@ func (m *Model) jobActions(c *ui.Context, attempt engine.AttemptView, repo strin
 	canRetry := canRetryAttempt(attempt, pr)
 	showPR := jobPRInGroups(repo, number, groups)
 	showCancel := attemptRunning(attempt)
+	if s := pr.Current; s != nil {
+		latest := queueLatest(pr)
+		selected := latest != nil && latest.ID == attempt.ID
+		canRetry = canRetry && selected
+		showCancel = showCancel && selected && s.State == "running"
+	} else if pr.Head != "" && !strings.EqualFold(pr.Head, attempt.Head) {
+		showCancel = false
+	}
 	if !showPR && !showCancel && !canRetry {
 		return
 	}
@@ -403,6 +409,9 @@ func (m *Model) jobDetail(c *ui.Context, attempt engine.AttemptView, prs []engin
 	pal := pal(c)
 	repo, number := attemptPRParts(attempt)
 	pr, _ := jobPR(attempt, prs)
+	if latest := queueLatest(pr); latest != nil && latest.ID == attempt.ID && attemptRunning(attempt) && !attemptRunning(*latest) {
+		attempt = *latest
+	}
 	data := m.jobDraftData(attempt, drafts)
 	title := pr.Title
 	if title == "" && data.loaded {
@@ -420,6 +429,7 @@ func (m *Model) jobDetail(c *ui.Context, attempt engine.AttemptView, prs []engin
 						if attemptRunning(attempt) && m.WindowVisible() {
 							ui.Spinner(c).Size(13, 13).TextColor(pal.Accent)
 						}
+						ui.Text(c, m.Text("runSelectedAttempt")).FontSize(12).TextColor(pal.TextMuted)
 						uiBadge(c, attemptStatusText(m, attempt), attemptTone(attempt)).Tooltip(attempt.ID)
 						if repo != "" {
 							ui.Text(c, prRef(repo, number)).FontSize(14).Bold().TextColor(pal.Accent)
@@ -433,6 +443,8 @@ func (m *Model) jobDetail(c *ui.Context, attempt engine.AttemptView, prs []engin
 						ui.Text(c, title).FontSize(18).Bold().TextColor(pal.Text).LineHeight(1.3)
 					}
 				})
+				m.runDecision(c, pr, attempt)
+				m.runPublishCheck(c, pr, attempt, data.sum, groups)
 				m.jobResult(c, attempt, data)
 				m.jobActions(c, attempt, repo, number, pr, groups)
 				m.jobRuntimePanel(c, attempt)

@@ -42,7 +42,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		attempt.ExpectedHead = req.Head
 	}
 	ev := state.AttemptEvent{
-		Ev: state.EvStarted, ID: attempt.ID, At: now,
+		Ev: state.EvStarted, ID: attempt.ID, At: now, Login: e.me,
 		PR: pr.key.String(), Head: head, Gen: pr.gen,
 		Trigger: string(attempt.Trigger), Retry: attempt.Retry,
 		RequestID: attempt.RequestID,
@@ -90,7 +90,8 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	pr.ready = false
 	pr.dirty = true
 	view := &AttemptView{
-		ID: attempt.ID, PR: pr.key.String(), Head: head, Trigger: attempt.Trigger,
+		login: ev.Login,
+		ID:    attempt.ID, PR: pr.key.String(), Head: head, Trigger: attempt.Trigger,
 		Retry: attempt.Retry, Params: paramsCopy, StartedAt: now,
 	}
 	e.indexStartedAttempt(view)

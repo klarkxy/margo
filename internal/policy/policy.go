@@ -168,6 +168,8 @@ type Input struct {
 }
 
 type Decision struct {
+	FailedAttemptID string // Evidence for ReasonFailed in the current PR snapshot.
+
 	Action    Action
 	Reason    Reason
 	Trigger   Trigger
@@ -499,17 +501,29 @@ func Decide(in Input) Decision {
 	}
 
 	lowerHead := strings.ToLower(head)
-	headAttempts := attemptsOnHead(in.Attempts, head, false)
-	headSeq := analyzeSequence(headAttempts)
-	watchSeq := analyzeSequence(attemptsOnHead(headAttempts, head, true))
-	// Failed or interrupted batch items cannot create or consume watch retries.
-	// Only an existing watch sequence owns the retry ordinal and deadline.
-	if n := len(headAttempts); n > 0 {
-		last := headAttempts[n-1]
+	onHead := attemptsOnHead(in.Attempts, head, false)
+	watched := attemptsOnHead(onHead, head, true)
+	headSeq, watchSeq := analyzeSequence(onHead), analyzeSequence(watched)
+	var failedID string
+	if n := len(onHead); n > 0 {
+		last := onHead[n-1]
+		failedID = last.ID
 		if last.Trigger == TriggerBatchRetry && (last.Outcome == state.OutcomeFailed || last.Outcome == state.OutcomeTimedOut || last.Outcome == state.OutcomeInterrupted) {
 			headSeq = watchSeq
+			if watchSeq.terminal {
+				failedID = watched[len(watched)-1].ID
+			}
 			if watchSeq.neutral {
 				headSeq = seqAnalysis{terminal: true, outcome: last.Outcome}
+				if last.Outcome == state.OutcomeInterrupted {
+					failedID = ""
+					for i := n - 2; i >= 0; i-- {
+						if onHead[i].Outcome == state.OutcomeFailed || onHead[i].Outcome == state.OutcomeTimedOut {
+							failedID = onHead[i].ID
+							break
+						}
+					}
+				}
 			}
 		}
 	}
@@ -525,6 +539,7 @@ func Decide(in Input) Decision {
 			d.Reason = ReasonCanceled
 		} else {
 			d.Reason = ReasonFailed
+			d.FailedAttemptID = failedID
 		}
 		return d
 	}
@@ -534,6 +549,7 @@ func Decide(in Input) Decision {
 			d.Reason = ReasonCanceled
 		} else {
 			d.Reason = ReasonFailed
+			d.FailedAttemptID = watched[len(watched)-1].ID
 		}
 		return d
 	}

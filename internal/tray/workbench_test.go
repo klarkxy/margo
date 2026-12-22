@@ -39,6 +39,7 @@ func TestQueuedRunRecordOpensPRDetail(t *testing.T) {
 	other.Title = "unrelated open PR"
 	pr := testPRView("o/r", 8)
 	pr.Request = &state.Request{Via: "tray"}
+	pr.Current = &engine.RunStatus{State: "candidate"}
 	m := NewModel(&fakeClient{prs: []engine.PRView{other, pr}})
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)

@@ -143,6 +143,7 @@ type prState struct {
 	checksHeldUntil     time.Time
 	checksCancel        context.CancelFunc
 
+	runs           runIndex
 	summaries      []policy.AttemptSummary
 	lastFinishedID string
 	decision       policy.Decision
@@ -172,6 +173,7 @@ type Snapshot struct {
 }
 
 type PRView struct {
+	Current             *RunStatus     `json:"current,omitempty"`
 	VerificationPending bool           `json:"verification_pending,omitempty"`
 	VerificationReason  string         `json:"verification_reason,omitempty"`
 	Key                 state.PRKey    `json:"pr"`
@@ -193,6 +195,7 @@ type PRView struct {
 }
 
 type AttemptView struct {
+	login       string              // Journal owner, used only to scope the current run.
 	ID          string              `json:"id"`
 	PR          string              `json:"pr"`
 	Head        string              `json:"head,omitempty"`
@@ -258,6 +261,7 @@ type Engine struct {
 	attempts             map[string]*AttemptView
 	order                []string
 	attemptPositions     map[string]int
+	replayedAttempts     int
 	lastByDraft          map[string]string
 	deferred             map[string]deferredPublication
 	watchStarts          []time.Time

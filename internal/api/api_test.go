@@ -353,7 +353,7 @@ func TestPullsEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(prs) != 1 || prs[0].Key.Number != 1 || prs[0].Head != "aaa111" || prs[0].State != "open" {
+	if len(prs) != 1 || prs[0].Key.Number != 1 || prs[0].Head != "aaa111" || prs[0].State != "open" || prs[0].Current == nil || prs[0].Current.State == "" {
 		t.Fatalf("prs: %+v", prs)
 	}
 	raw := f.request(t, "GET", "/api/pulls", "Bearer "+f.token, f.addr, "")
