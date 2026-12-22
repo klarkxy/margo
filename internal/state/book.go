@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -262,7 +263,7 @@ func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, b
 	var best store.Draft
 	found := false
 	for _, d := range doc.Drafts {
-		if d.Status != store.DraftPosted || d.Posted == nil {
+		if d.Reply != nil || d.Status != store.DraftPosted || d.Posted == nil {
 			continue
 		}
 		if !found || d.Posted.PostedAt.After(best.Posted.PostedAt) ||
@@ -278,7 +279,7 @@ func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, b
 }
 
 func (b *Book) SaveDraft(d *store.Draft) error {
-	return b.saveDraftWithFinish(d, nil, nil, nil)
+	return b.saveDraftWithFinish(d, nil, nil, nil, nil)
 }
 
 func (e AttemptEvent) isSuccessfulFinish() bool {
@@ -293,27 +294,33 @@ func (b *Book) SaveDraftWithAttemptFinish(d *store.Draft, finish AttemptEvent, c
 
 // SaveDraftWithRecheckHandoff records unread closed-group expansions alongside the draft.
 func (b *Book) SaveDraftWithRecheckHandoff(d *store.Draft, finish AttemptEvent, consumed, unread []RecheckKey) error {
+	return b.SaveDraftWithReplies(d, finish, consumed, unread, nil)
+}
+
+func (b *Book) SaveDraftWithReplies(d *store.Draft, finish AttemptEvent, consumed, unread []RecheckKey, replies []store.Draft, rejected ...RecheckKey) error {
 	if !finish.isSuccessfulFinish() {
 		return fmt.Errorf("invalid draft completion event")
 	}
-	return b.saveDraftWithFinish(d, &finish, consumed, unread)
+	return b.saveDraftWithFinish(d, &finish, consumed, unread, replies, rejected...)
 }
 
-func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey) error {
+func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey, replies []store.Draft, rejected ...RecheckKey) error {
 	if d == nil {
 		return fmt.Errorf("draft is nil")
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	saved := cloneDraft(*d)
-	if err := b.saveDraft(&saved, finish, consumed, unread); err != nil {
+	staged := slices.Clone(replies)
+	if err := b.saveDraft(&saved, finish, consumed, unread, staged, rejected); err != nil {
 		return err
 	}
+	copy(replies, staged)
 	*d = saved
 	return nil
 }
 
-func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey) error {
+func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey, replies []store.Draft, rejected []RecheckKey) error {
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = b.now()
 	}
@@ -367,21 +374,30 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 			return fmt.Errorf("%w: %s", store.ErrPublishPending, d.ID)
 		}
 	}
-	if isNew && d.Status == store.DraftOpen {
+	if isNew && d.Status == store.DraftOpen && d.Reply == nil {
 		for i := range doc.Drafts {
 			other := &doc.Drafts[i]
-			if other.ID != d.ID && other.Status == store.DraftOpen && other.PublishIntent == nil {
+			if other.Reply == nil && other.ID != d.ID && other.Status == store.DraftOpen && other.PublishIntent == nil {
 				other.Status = store.DraftStale
 			}
 		}
 	}
 	if finish != nil {
 		doc.consumeRechecks(consumed, unread...)
-		doc.handoffRechecks(d, unread)
+		doc.handoffRechecks(d, unread, rejected)
 		if len(d.PendingRechecks) == 0 {
 			finish.Publish = nil
 		}
 	}
+	if err := b.stageReplies(doc, d.HeadSHA, replies, nil); err != nil {
+		return err
+	}
+	for _, reply := range replies {
+		if reply.ID == d.ID {
+			return fmt.Errorf("reply conflicts with review %s", d.ID)
+		}
+	}
+	doc.linkReplies(d, replies)
 	replaced := false
 	for i := range doc.Drafts {
 		if doc.Drafts[i].ID == d.ID {
@@ -404,6 +420,9 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 		return err
 	}
 	b.ids[d.ID] = key
+	for _, r := range replies {
+		b.ids[r.ID] = key
+	}
 	return nil
 }
 
@@ -682,7 +701,7 @@ func (b *Book) BeginPublish(id, token string, intent store.PublishIntent) (store
 	doc := b.docs[key]
 	pendingID := ""
 	for _, other := range doc.Drafts {
-		if other.ID != id && other.PublishIntent != nil && strings.EqualFold(other.HeadSHA, draft.HeadSHA) {
+		if draft.Reply == nil && other.Reply == nil && other.ID != id && other.PublishIntent != nil && strings.EqualFold(other.HeadSHA, draft.HeadSHA) {
 			pendingID = other.ID
 			break
 		}
@@ -852,11 +871,27 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 		for _, entry := range entries {
 			upsertFindingEntry(clone, entry, publishedAt, record.ReviewID)
 		}
-		for _, recheck := range work.Rechecks {
-			setFindingStatus(clone, recheck.ID, recheck.Status, work.HeadSHA, publishedAt, record.ReviewID)
+		if work.Reply == nil {
+			for _, recheck := range work.Rechecks {
+				setFindingStatus(clone, recheck.ID, recheck.Status, work.HeadSHA, publishedAt, record.ReviewID)
+			}
 		}
 		rec := record
 		work.Posted = &rec
+		if work.Reply != nil {
+			work.Reply.AutoPending = false
+			work.Reply.RetryAt = time.Time{}
+			work.Reply.LocalReason = ""
+		} else if work.PublishIntent.AutoReplies && record.ReviewID > 0 {
+			// The receipt and the authorization to resume its replies must survive together.
+			for i := range clone.Drafts {
+				child := &clone.Drafts[i]
+				r := child.Reply
+				if r != nil && r.ParentID == id && child.HeadSHA == work.HeadSHA && child.Status == store.DraftOpen && child.PublishIntent == nil && r.LocalReason == "" && slices.Contains(work.ReplyDraftIDs, child.ID) {
+					r.AutoPending = true
+				}
+			}
+		}
 	} else if work.Posted.ReviewID != record.ReviewID {
 		return fmt.Errorf("cannot repair findings for review %d", record.ReviewID)
 	} else if len(record.RootCommentIDs) > 0 {
@@ -1129,6 +1164,9 @@ func (b *Book) Facts(k PRKey) (tracked, hasPostedDraft bool, reviewedHeads map[s
 	}
 	tracked = doc.Tracked
 	for _, d := range doc.Drafts {
+		if d.Reply != nil {
+			continue
+		}
 		if d.Status == store.DraftPosted {
 			hasPostedDraft = true
 		}
@@ -1194,4 +1232,55 @@ func (b *Book) hasMatchingDraft(k PRKey, matches func(*store.Draft) bool) bool {
 		}
 	}
 	return false
+}
+
+// PendingAutoReplies omits uncertain writes: only intent reconciliation owns those.
+func (b *Book) PendingAutoReplies(parent string) []store.Draft {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []store.Draft
+	collect := func(doc *PRDoc) {
+		for _, d := range doc.Drafts {
+			if d.Reply != nil && d.Reply.AutoPending && (parent == "" || d.Reply.ParentID == parent) && d.Status == store.DraftOpen && d.PublishIntent == nil {
+				out = append(out, cloneDraft(d))
+			}
+		}
+	}
+	if parent != "" {
+		_, doc, i := b.findDraft(parent)
+		if doc != nil && doc.Drafts[i].Posted != nil && len(doc.Drafts[i].ReplyDraftIDs) > 0 {
+			collect(doc)
+		}
+	} else {
+		for _, doc := range b.docs {
+			collect(doc)
+		}
+	}
+	return out
+}
+
+func (b *Book) RecordAutoReply(id string, p Publication) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	k, doc, i := b.findDraft(id)
+	if doc == nil {
+		return store.ErrDraftNotFound
+	}
+	d := doc.Drafts[i]
+	if d.Reply == nil || !d.Reply.AutoPending || d.Posted != nil || d.PublishIntent != nil {
+		return nil
+	}
+	tx := b.tx()
+	r := tx.doc(k).Drafts[i].Reply
+	r.AutoPending = p.Status == "deferred"
+	r.RetryAt = p.RetryAt
+	r.LocalReason = p.Reason
+	if r.LocalReason == "" {
+		r.LocalReason = p.Error
+	}
+	if r.LocalReason == "" {
+		r.LocalReason = p.Status
+	}
+	tx.dirty[k] = true
+	return tx.commit()
 }

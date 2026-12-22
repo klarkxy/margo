@@ -70,25 +70,35 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		IsEndpointHealthy: x.IsEndpointHealthy,
 		OnFailover:        x.OnFailover,
 	}
+	checks := replyChecks{client: deps.GitHub, attempt: a, closed: map[int64]bool{}, rejected: map[state.RecheckKey]bool{}, excluded: map[int64]bool{}}
 	req := runner.PRRequest{
-		Target: target, Pending: a.Pending, RefreshPending: a.RefreshPending,
+
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan, PTC: a.Params.PTC,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
 		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
 	}
+	if err := checks.prepare(ctx, &req, target); err != nil {
+		return ExecResult{Err: err, PRUnverified: true}
+	}
 	req.ExpectedHead = a.ExpectedHead
 	req.MaxLines = requestMaxLines(cfg, a)
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
-		Rechecks:     result.Review.Rechecks,
-		Model:        result.Model,
-		ModelSource:  result.ModelSource,
-		LogDir:       result.Review.LogDir,
-		ClosedPR:     result.ClosedPR,
-		PRUnverified: result.PRUnverified,
-		Pull:         result.Pull,
-		Err:          err,
+		closedRequests: checks.closed,
+		rejected:       checks.rejected,
+		Language:       result.Language,
+		Rechecks:       result.Review.Rechecks,
+		Model:          result.Model,
+		ModelSource:    result.ModelSource,
+		LogDir:         result.Review.LogDir,
+		ClosedPR:       result.ClosedPR,
+		PRUnverified:   result.PRUnverified,
+		Pull:           result.Pull,
+		Err:            err,
+	}
+	if target != nil {
+		out.RecheckInput = req.Pending
 	}
 	if err == nil && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
 		draft := result.Draft
@@ -199,12 +209,14 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		return state.Publication{Status: "failed", Error: llm.SanitizeErrorText(err.Error())}
 	}
 	if !cfg.AnyAutoPostEnabled() {
-		return state.Publication{Status: "skipped"}
+		return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 	}
+	isReply := false
 	if p.Book != nil {
 		if draft, derr := p.Book.LoadDraft(draftID); derr == nil {
+			isReply = draft.Reply != nil
 			if !cfg.EffectiveAutoPost(draft.Owner + "/" + draft.Repo) {
-				return state.Publication{Status: "skipped"}
+				return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 			}
 			if draft.IsIncomplete() {
 				warn := incompleteAutoPostWarning(draftID)
@@ -226,15 +238,21 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
-	// Only the initial GetPR can be deferred here. Reconciliation and
-	// uncertain writes retain their normal failure handling.
-	if failure, ok := gh.ReadFailureOf(err); !posted.ReviewAttempted && ok && failure.Operation == "get_pr" && gh.IsTransient(err) {
+	// Reviews defer only the initial GetPR; replies also verify identity,
+	// permissions and the thread before writing.
+	if failure, ok := gh.ReadFailureOf(err); !posted.ReviewAttempted && ok && (isReply || failure.Operation == "get_pr") && gh.IsTransient(err) {
 		return state.Publication{Status: PublicationDeferred, Reason: "github_read_" + string(failure.Kind), RetryAt: failure.RetryAt, Account: publishAccountOf(cfg, ghClient)}
+	}
+	if isReply && !posted.ReviewAttempted && errors.Is(err, gh.ErrReadHeld) {
+		return state.Publication{Status: PublicationDeferred, Reason: "github_read_reply", Account: publishAccountOf(cfg, ghClient)}
 	}
 	var held *heldRead
 	var limited *gh.APIError
 	if !posted.ReviewAttempted && errors.Is(err, gh.ErrReadHeld) && ((errors.As(err, &held) && held.key.Operation == "get_pr") || (errors.As(err, &limited) && limited.Path == "get_pr")) {
 		return state.Publication{Status: PublicationDeferred, Reason: "github_read_permit", Account: publishAccountOf(cfg, ghClient)}
+	}
+	if errors.Is(err, followup.ErrThreadClosed) {
+		return state.Publication{Status: "skipped", Reason: "thread_closed"}
 	}
 	if errors.Is(err, runner.ErrAutoPostSkipped) {
 		return state.Publication{Status: "skipped", Warnings: []string{"Auto-post skipped: review eligibility could not be confirmed. The draft remains local."}}
@@ -279,7 +297,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		}
 		return out
 	}
-	if posted.ReviewID == 0 {
+	if posted.ReviewID == 0 && posted.HTMLURL == "" {
 		out.Status = "failed"
 	}
 	return out
@@ -320,4 +338,71 @@ func (p RunnerPublisher) githubClient() *gh.Client {
 		return p.GitHubFunc()
 	}
 	return p.GitHub
+}
+
+type replyChecks struct {
+	client   *gh.Client
+	attempt  Attempt
+	closed   map[int64]bool
+	rejected map[state.RecheckKey]bool
+	excluded map[int64]bool
+}
+
+// Keep the original inbox key. Only the live check follows the push head.
+func (v replyChecks) verify(ctx context.Context, pending []followup.Recheck, targeted bool) ([]followup.Recheck, error) {
+	clear(v.rejected)
+	clear(v.excluded)
+	var accepted []followup.Recheck
+	for _, q := range pending {
+		filtered, err := followup.FilterReply(ctx, v.client, v.attempt.replyLogin, v.attempt.replyViewer, q, v.attempt.Head, v.excluded)
+		switch {
+		case errors.Is(err, followup.ErrThreadClosed):
+			v.closed[q.ID] = true
+		case !targeted && errors.Is(err, followup.ErrInvalidTrigger):
+			v.rejected[q.Key()] = true
+			for _, t := range q.Triggers {
+				v.excluded[t.CommentID] = true
+			}
+			continue
+		case err != nil:
+			return nil, err
+		}
+		accepted = append(accepted, filtered)
+	}
+	return accepted, nil
+}
+
+func (checks replyChecks) prepare(ctx context.Context, req *runner.PRRequest, target *followup.Recheck) error {
+	a := checks.attempt
+	initial := a.Pending
+	if target != nil && len(initial) == 0 {
+		initial = []followup.Recheck{*target}
+	}
+	accepted, err := checks.verify(ctx, initial, target != nil)
+	if err != nil {
+		return err
+	}
+	if target != nil {
+		key := target.Key()
+		for i := range accepted {
+			if accepted[i].Key() == key {
+				req.Target = &accepted[i]
+				break
+			}
+		}
+	}
+	if target != nil && req.Target == nil {
+		return followup.ErrInvalidTrigger
+	}
+	req.Pending, req.ExcludedReplies = accepted, checks.excluded
+	if refresh := a.RefreshPending; refresh != nil {
+		req.RefreshPending = func(ctx context.Context) ([]followup.Recheck, error) {
+			pending, err := refresh(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return checks.verify(ctx, pending, false)
+		}
+	}
+	return nil
 }

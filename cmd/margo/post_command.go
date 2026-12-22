@@ -102,7 +102,11 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprint(stdout, preview)
 		}
 		if !*yes {
-			fmt.Fprintf(stdout, "Post this review to %s/%s#%d? [y/N] ", draft.Owner, draft.Repo, draft.Number)
+			if draft.Reply != nil {
+				fmt.Fprintf(stdout, "\nReply to comment %d on %s/%s#%d? [y/N] ", draft.Reply.RootID, draft.Owner, draft.Repo, draft.Number)
+			} else {
+				fmt.Fprintf(stdout, "Post this review to %s/%s#%d? [y/N] ", draft.Owner, draft.Repo, draft.Number)
+			}
 			answer, readErr := bufio.NewReader(stdin).ReadString('\n')
 			if readErr != nil && len(answer) == 0 {
 				fmt.Fprintln(stdout, "Post aborted.")
@@ -128,7 +132,7 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if result.ReviewID == 0 {
 			return code
 		}
-	} else if result.ReviewID == 0 && !*reconcile {
+	} else if result.ReviewID == 0 && result.HTMLURL == "" && !*reconcile {
 		code = exitCode(runner.ErrRefused)
 	}
 	for _, warning := range result.Warnings {
@@ -147,7 +151,9 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, string(data))
 		return code
 	}
-	if result.ReviewID != 0 {
+	if draft.Reply != nil && result.HTMLURL != "" {
+		fmt.Fprintln(stdout, "Reply:", result.HTMLURL)
+	} else if result.ReviewID != 0 {
 		if err != nil {
 			fmt.Fprintf(stdout, "GitHub review %d: %s\n", result.ReviewID, result.HTMLURL)
 		} else if result.Reconciled {

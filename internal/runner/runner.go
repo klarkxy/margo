@@ -77,7 +77,8 @@ type Deps struct {
 }
 
 type PRRequest struct {
-	RefreshPending func(context.Context) ([]followup.Recheck, error)
+	ExcludedReplies map[int64]bool
+	RefreshPending  func(context.Context) ([]followup.Recheck, error)
 	// ExpectedHead pins batch reviews to the selected commit.
 	ExpectedHead string
 	Target       *followup.Recheck
@@ -102,6 +103,7 @@ type PRRequest struct {
 
 type PRResult struct {
 	RecheckInput []followup.Recheck
+	Language     string
 	Draft        store.Draft
 	Review       review.Result
 	Model        string
@@ -324,6 +326,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if err != nil {
 		return out, fmt.Errorf("%w: %v", ErrUsage, err)
 	}
+	out.Language = settings.Language
 	out.Model = settings.Model
 	out.Effort = settings.Effort
 	out.ModelSource = settings.ModelSource
@@ -827,6 +830,9 @@ func previewDraftInputs(ledger Ledger, d store.Draft, drop map[string]bool) (sto
 }
 
 func PreviewDraftReview(ledger Ledger, d store.Draft, drop map[string]bool) (gh.ReviewRequest, error) {
+	if d.Reply != nil {
+		return gh.ReviewRequest{CommitID: d.HeadSHA, Body: d.Reply.Body}, nil
+	}
 	publication, drop, commentIDs, err := previewDraftInputs(ledger, d, drop)
 	if err != nil {
 		return gh.ReviewRequest{}, err
@@ -836,6 +842,9 @@ func PreviewDraftReview(ledger Ledger, d store.Draft, drop map[string]bool) (gh.
 }
 
 func PreviewDraft(ledger Ledger, d store.Draft, drop map[string]bool) (string, error) {
+	if d.Reply != nil {
+		return d.Reply.Body, nil
+	}
 	publication, drop, commentIDs, err := previewDraftInputs(ledger, d, drop)
 	if err != nil {
 		return "", err
@@ -987,6 +996,35 @@ func reconcileReview(ctx context.Context, ledger Ledger, client *gh.Client, draf
 	return store.PostRecord{}, ledger.CancelPublish(draft.ID, token, intent.ID)
 }
 
+func checkPublishPR(ctx context.Context, d Deps, client *gh.Client, draft store.Draft) (gh.PR, error) {
+	draftID := draft.ID
+	pr, err := client.GetPR(ctx, draft.Owner, draft.Repo, draft.Number)
+	if err != nil {
+		return gh.PR{}, fmt.Errorf("cannot verify PR %s/%s#%d: %w", draft.Owner, draft.Repo, draft.Number, err)
+	}
+	if !pr.Matches(draft.Owner, draft.Repo, draft.Number) || (pr.State != "closed" && (pr.State != "open" || pr.HeadSHA == "")) {
+		return gh.PR{}, refusedErrorf("cannot verify PR %s/%s#%d", draft.Owner, draft.Repo, draft.Number)
+	}
+	if pr.State != "open" {
+		// Automatic publication must defer closure cleanup to the versioned engine.
+		if !d.SkipDraft && pr.State == "closed" {
+			_ = d.Ledger.MarkDraftStale(draftID)
+		}
+		return gh.PR{}, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", draft.Owner, draft.Repo, draft.Number, pr.State)
+	}
+	if !strings.EqualFold(pr.HeadSHA, draft.HeadSHA) {
+		_ = d.Ledger.MarkDraftStale(draftID)
+		return gh.PR{}, refusedErrorf("draft is stale; run margo pr again")
+	}
+	if pr.Locked && d.WriteReviewAvailable != nil && !d.WriteReviewAvailable(draft.Owner, draft.Repo) {
+		return gh.PR{}, refusedErrorf("conversation locked; the review account is not a collaborator")
+	}
+	if d.SkipDraft && pr.Draft {
+		return gh.PR{}, ErrDraftPR
+	}
+	return pr, nil
+}
+
 func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool) (PostResult, error) {
 	return post(ctx, d, draftID, drops, confirm, "")
 }
@@ -1041,6 +1079,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			return PostResult{}, err
 		}
 	}
+	if draft.Reply != nil {
+		return postReply(ctx, d, client, draft, token, confirm)
+	}
 	publication, commentIDs, err := publicationDraft(d.Ledger, draft)
 	if err != nil {
 		return PostResult{}, fmt.Errorf("could not read prior findings: %w", err)
@@ -1076,29 +1117,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			return result, nil
 		}
 	} else {
-		pr, err := client.GetPR(ctx, draft.Owner, draft.Repo, draft.Number)
+		pr, err := checkPublishPR(ctx, d, client, draft)
 		if err != nil {
-			return PostResult{}, fmt.Errorf("cannot verify PR %s/%s#%d: %w", draft.Owner, draft.Repo, draft.Number, err)
-		}
-		if !pr.Matches(draft.Owner, draft.Repo, draft.Number) || (pr.State != "closed" && (pr.State != "open" || pr.HeadSHA == "")) {
-			return PostResult{}, refusedErrorf("cannot verify PR %s/%s#%d", draft.Owner, draft.Repo, draft.Number)
-		}
-		if pr.State != "open" {
-			// Automatic publication must defer closure cleanup to the versioned engine.
-			if !d.SkipDraft && pr.State == "closed" {
-				_ = d.Ledger.MarkDraftStale(draftID)
-			}
-			return PostResult{}, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", draft.Owner, draft.Repo, draft.Number, pr.State)
-		}
-		if !strings.EqualFold(pr.HeadSHA, draft.HeadSHA) {
-			_ = d.Ledger.MarkDraftStale(draftID)
-			return PostResult{}, refusedErrorf("draft is stale; run margo pr again")
-		}
-		if pr.Locked && d.WriteReviewAvailable != nil && !d.WriteReviewAvailable(draft.Owner, draft.Repo) {
-			return PostResult{}, refusedErrorf("conversation locked; the review account is not a collaborator")
-		}
-		if d.SkipDraft && pr.Draft {
-			return PostResult{}, ErrDraftPR
+			return PostResult{}, err
 		}
 		if !confirm(draft, sink.DraftPreview(publication, drop, commentIDs)) {
 			return PostResult{}, refusedErrorf("post aborted")
@@ -1110,6 +1131,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 		resolutionCommentIDs = make(map[string]int64)
 		for _, recheck := range draft.Rechecks {
+			if _, requested := draft.ReplyRequests[recheck.ID]; requested {
+				continue
+			}
 			if commentID := commentIDs[recheck.ID]; recheck.Status == finding.RecheckResolved && commentID > 0 {
 				resolutionCommentIDs[recheck.ID] = commentID
 			}
@@ -1120,7 +1144,8 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			return PostResult{}, ErrAutoPostSkipped
 		}
 		intent, err := d.Ledger.BeginPublish(draftID, token, store.PublishIntent{
-			Dropped: drops, Verdict: sink.Verdict(publication, drop), ResolutionCommentIDs: resolutionCommentIDs,
+			AutoReplies: d.SkipDraft && len(draft.ReplyDraftIDs) > 0,
+			Dropped:     drops, Verdict: sink.Verdict(publication, drop), ResolutionCommentIDs: resolutionCommentIDs,
 			Rechecks: append([]finding.Recheck{}, publication.Rechecks...), RecheckCommentIDs: recheckCommentIDs,
 			InlineMinSeverity: inlineMinSeverity,
 		})

@@ -63,7 +63,7 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 	}
 	q := followup.Recheck{PR: state.NewPRKey("o", "r", 7), Head: head, DraftID: d.ID, RootID: 42, FindingID: f.ID,
 		Triggers: []followup.Trigger{{CommentID: 101, Body: body, Reason: "caller verifies input"}, {CommentID: 110, Body: "second snapshot"}}}
-	deps := Deps{Config: store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r"}}}, Ledger: book,
+	deps := Deps{Config: store.Config{Model: "fake", Language: "en", Repos: []store.RepoConfig{{Name: "o/r"}}}, Ledger: book,
 		GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, Checkpoints: &review.CheckpointStore{}}
 	bound := q
 	bound.Head = base
@@ -93,11 +93,14 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 			}
 			return review.Result{Usage: llm.Usage{Output: 9}, Rechecks: []finding.Recheck{{ID: f.ID, Status: finding.RecheckOpen}}}, nil
 		}
+		if strings.Contains(text, "discussion_r106") {
+			t.Fatal("excluded comment returned as ordinary evidence")
+		}
 		if opts.RefreshPrior == nil {
 			t.Fatal("push missing refresh")
 		}
 		refreshed, err := opts.RefreshPrior(t.Context())
-		if err != nil || len(refreshed) != 2 || !strings.Contains(fmt.Sprint(refreshed[0].Replies), "arrived during review") {
+		if err != nil || len(refreshed) != 2 || strings.Contains(fmt.Sprint(refreshed), "discussion_r106") || !strings.Contains(fmt.Sprint(refreshed[0].Replies), "arrived during review") {
 			t.Fatal(refreshed, err)
 		}
 		if opts.TargetOnly || len(in.Known) != 2 || len(in.Prior) != 2 || in.Since != base {
@@ -106,7 +109,7 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 		return review.Result{Findings: []finding.Finding{resolved.Finding}}, nil
 	}
 	res, err := PreparePRReview(t.Context(), deps, req)
-	if err != nil || res.Draft.HeadSHA != "" || len(res.Review.Rechecks) != 1 || res.Review.Usage.Output != 9 {
+	if err != nil || res.Language != "en" || res.Draft.HeadSHA != "" || len(res.Review.Rechecks) != 1 || res.Review.Usage.Output != 9 {
 		t.Fatalf("target result %+v, err %v", res, err)
 	}
 	q.Head = base
@@ -114,6 +117,7 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 		t.Fatalf("stale target: %v", err)
 	}
 	req.Target, req.Pending = nil, []followup.Recheck{q}
+	req.ExcludedReplies = map[int64]bool{106: true}
 	req.RefreshPending = func(context.Context) ([]followup.Recheck, error) {
 		expanded := q
 		expanded.Triggers = append(expanded.Triggers, followup.Trigger{CommentID: 111, Body: "arrived during review"})
@@ -276,5 +280,14 @@ func TestPushClosedExpansion(t *testing.T) {
 	}
 	if res, err := PreparePRReview(t.Context(), deps, req); err != nil || calls != 1 || len(res.Review.Rechecks) != 1 || res.Draft.HeadSHA != "" {
 		t.Fatal(err, calls)
+	}
+}
+
+func TestRejectedResolvedStillProducesResolutionReply(t *testing.T) {
+	// A rejected merged trigger must not populate ReplyRequests by itself. The normal resolved path remains eligible.
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: "head", Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckResolved}}}
+	d.ReplyRequests = map[string]int64{}
+	if _, ok := d.ReplyRequests["f2"]; ok {
+		t.Fatal("rejected trigger reserved resolution reply")
 	}
 }

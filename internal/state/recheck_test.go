@@ -239,7 +239,9 @@ func TestBookRecheckHandoffNextPush(t *testing.T) {
 	expanded := unread[0].WithTriggers([]RecheckTrigger{{CommentID: 3, UpdatedAt: key.UpdatedAt}, {CommentID: 4, UpdatedAt: key.UpdatedAt}, {CommentID: 5, UpdatedAt: key.UpdatedAt}})
 	row, _ := b.RecheckTarget(k, expanded)
 	finish.Head = "H3"
-	if ok, err := b.ApplyRecheck(k, expanded, row, result, finish); !ok || err != nil {
+	replies := []store.Draft{{Owner: k.Owner, Repo: k.Repo, Number: k.Number, HeadSHA: finish.Head, Rechecks: []finding.Recheck{result},
+		Reply: &store.ReplyDraft{RequestID: expanded.GroupID, RootID: expanded.RootID, OriginID: expanded.DraftID, FindingID: result.ID}}}
+	if ok, err := b.ApplyRecheckWithReplies(k, expanded, row, result, finish, replies); !ok || err != nil {
 		t.Fatalf("expanded apply = %v, %v", ok, err)
 	}
 	stale, err := b.LoadDraft(h2.ID)
@@ -250,10 +252,53 @@ func TestBookRecheckHandoffNextPush(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(current.PendingRechecks, []string{"f2"}) || !reflect.DeepEqual(current.Rechecks, []finding.Recheck{result}) {
 		t.Fatalf("current draft = %+v, %v", current, err)
 	}
+	if replies[0].ID != ReplyID(expanded.RootID, expanded.GroupID) || current.ReplyRequests[result.ID] != expanded.GroupID || !reflect.DeepEqual(current.ReplyDraftIDs, []string{replies[0].ID}) {
+		t.Fatalf("missing handoff reply: %+v", current)
+	}
+}
+
+func TestBookDraftRepliesAtomic(t *testing.T) {
+	b, k, key := recheckBook(t)
+	d := bookTestDraft()
+	d.ID, d.HeadSHA = "", key.Head
+	d.Rechecks = []finding.Recheck{{ID: key.FindingID, Status: finding.RecheckResolved}}
+	r := store.Draft{Owner: k.Owner, Repo: k.Repo, Number: k.Number, HeadSHA: key.Head, Rechecks: d.Rechecks,
+		Reply: &store.ReplyDraft{RequestID: key.CommentID, RootID: key.RootID, OriginID: key.DraftID, FindingID: key.FindingID}}
+	replies := []store.Draft{r, {}}
+	save := func() error {
+		return b.SaveDraftWithReplies(&d, recheckFinish(k, key), []RecheckKey{key}, nil, replies)
+	}
+	if err := save(); err == nil || d.ID != "" || replies[0].ID != "" {
+		t.Fatalf("partial save: %q, %q, %v", d.ID, replies[0].ID, err)
+	}
+	if _, ok := b.RecheckTarget(k, key); !ok {
+		t.Fatal("failed save consumed key")
+	}
+	replies[1] = r
+	if err := save(); err != nil {
+		t.Fatal(err)
+	}
+	id := ReplyID(key.RootID, key.CommentID)
+	if replies[0].ID != id || replies[1].ID != id || !reflect.DeepEqual(d.ReplyDraftIDs, []string{id}) || d.ReplyRequests[key.FindingID] != key.CommentID {
+		t.Fatalf("reply links: %+v", d)
+	}
+	replies[0].Reply.Body = "updated evidence"
+	replies = replies[:1]
+	if err := save(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenBook(b.store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := reopened.LoadDraft(id)
+	if err != nil || got.Reply.Body != "updated evidence" {
+		t.Fatal(got, err)
+	}
 }
 
 func TestBookRecheckHandoff(t *testing.T) {
-	for _, mode := range []string{"apply", "cancel", "cancel restart", "draft decision", "other group", "open"} {
+	for _, mode := range []string{"apply", "cancel", "cancel restart", "draft decision", "other group", "open", "rejected"} {
 		t.Run(mode, func(t *testing.T) {
 			b, k, key := recheckBook(t)
 			key.GroupID = 10
@@ -288,6 +333,23 @@ func TestBookRecheckHandoff(t *testing.T) {
 			row, ok := b.RecheckTarget(k, second)
 			if !ok || row.LastCheckedHead != key.Head {
 				t.Fatalf("unread target = %+v, %v", row, ok)
+			}
+			if mode == "rejected" {
+				next := bookTestDraft()
+				next.ID = ""
+				next.HeadSHA = "H3"
+				finish.ID = "next"
+				finish.Head = next.HeadSHA
+				if err := b.SaveDraftWithReplies(&next, finish, nil, nil, nil, second); err != nil {
+					t.Fatal(err)
+				}
+				if len(next.PendingRechecks) != 0 || len(next.ReplyDraftIDs) != 0 {
+					t.Fatal("invalid trigger held the new review")
+				}
+				if _, ok := b.RecheckTarget(k, second); !ok {
+					t.Fatal("invalid trigger counted as reviewed")
+				}
+				return
 			}
 			if mode == "draft decision" || mode == "other group" || mode == "open" {
 				if row.RecheckHead(unread) != key.Head {

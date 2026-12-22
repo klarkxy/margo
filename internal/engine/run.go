@@ -89,6 +89,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		}
 		pr := e.pr(key)
 		if view.Trigger == triggerRecheck {
+			e.indexDraft(view)
 			return
 		}
 		e.indexFinishedAttempt(pr, view)
@@ -369,6 +370,7 @@ finish:
 			e.logf("reconcile publish %s: %v", draftID, lastErr)
 		} else if posted != nil {
 			e.recordReconciledPublish(draftID, *posted)
+			e.enqueueAutoReplies(draftID)
 		}
 		if e.shutdown {
 			return

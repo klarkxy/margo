@@ -24,6 +24,7 @@ type githubLabels struct {
 	minorFindings        string
 	notReviewed          string
 	incompleteDirections string
+	recheckHint          string
 	recheckBlockers      string
 	recheckOpen          string
 	recheckUnclear       string
@@ -47,6 +48,7 @@ func labelsFor(language string) githubLabels {
 			minorFindings:        "%d 条次要意见",
 			notReviewed:          "未审查的文件",
 			incompleteDirections: "未完整审查的方向",
+			recheckHint:          "在行内评论下回复，单独一行写 `/margo recheck`，可在下一行补充复查理由。",
 			recheckBlockers:      "仍未解决 / 待确认",
 			recheckOpen:          "未解决",
 			recheckUnclear:       "待确认",
@@ -67,6 +69,7 @@ func labelsFor(language string) githubLabels {
 			minorFindings:        "%d 件の軽微な指摘",
 			notReviewed:          "未レビューのファイル",
 			incompleteDirections: "未完了のレビュー方向",
+			recheckHint:          "再確認を依頼するには、インラインコメントへの返信に `/margo recheck` を単独の行で書いてください。次の行に理由を追加できます。",
 			recheckBlockers:      "未解決 / 要確認",
 			recheckOpen:          "未解決",
 			recheckUnclear:       "要確認",
@@ -87,6 +90,7 @@ func labelsFor(language string) githubLabels {
 			minorFindings:        "%d minor findings",
 			notReviewed:          "Files not reviewed",
 			incompleteDirections: "Incomplete directions",
+			recheckHint:          "Reply to an inline comment with `/margo recheck` on its own line. You can add a reason on the next line.",
 			recheckBlockers:      "Open / unclear rechecks",
 			recheckOpen:          "Open",
 			recheckUnclear:       "Unclear",
@@ -1080,6 +1084,9 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		headerParts = append(headerParts, assessmentSummary)
 	}
 	headerParts = append(headerParts, "> "+labels.disclaimer)
+	if inlineCount > 0 {
+		headerParts = append(headerParts, labels.recheckHint)
+	}
 	header := strings.Join(headerParts, "\n\n")
 	sections := []string{header}
 	if assessmentDirection != "" {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -42,6 +43,14 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 	now := h.clock.Now()
 	const cmd = "/margo recheck"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/graphql" {
+			var payload struct{ Query string }
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || !strings.HasPrefix(payload.Query, "query") {
+				t.Errorf("unexpected GraphQL operation %q", payload.Query)
+			}
+			fmt.Fprint(w, `{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"isResolved":false,"viewerCanReply":true,"comments":{"nodes":[{"databaseId":1}]}},{"isResolved":false,"viewerCanReply":true,"comments":{"nodes":[{"databaseId":2}]}}]}}}}}`)
+			return
+		}
 		if r.Method != "GET" {
 			t.Errorf("write: %s", r.Method)
 		}

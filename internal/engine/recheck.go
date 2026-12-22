@@ -51,6 +51,13 @@ func (e *Engine) recheckStatus(q followup.Recheck, viewer int64) RecheckStatus {
 			return status
 		}
 	}
+	if _, pending := e.book.RecheckTarget(q.PR, q.Key()); !pending {
+		if d, err := e.book.LoadDraft(state.ReplyID(q.RootID, q.ID)); err == nil && d.Reply != nil && d.Reply.ViewerID == viewer && len(d.Rechecks) == 1 {
+			status.Result = &d.Rechecks[0]
+			status.Reason = "completed"
+			return status
+		}
+	}
 	pr := e.prs[q.PR]
 	if e.shutdown || e.recoveryFailed || pr == nil || pr.obs == nil || pr.obs.State != "open" {
 		return status

@@ -14,11 +14,7 @@ import (
 
 const RecheckMergeWindow = 5 * time.Minute
 
-type RecheckTrigger struct {
-	CommentID, AuthorID int64
-	UpdatedAt           time.Time
-	Body, Reason        string
-}
+type RecheckTrigger = store.ReplyTrigger
 
 type RecheckKey struct {
 	PendingFrom int64     `json:"pending_from,omitempty"`
@@ -162,7 +158,7 @@ func (row FindingEntry) BoundRecheck(key RecheckKey) bool {
 	return row.HasRecheckHandoff() && row.Recheck.Handoff.matches(key)
 }
 
-func (doc *PRDoc) handoffRechecks(d *store.Draft, unread []RecheckKey) {
+func (doc *PRDoc) handoffRechecks(d *store.Draft, unread, rejected []RecheckKey) {
 	if d.Status != store.DraftOpen || d.HeadSHA == "" {
 		return
 	}
@@ -170,7 +166,10 @@ func (doc *PRDoc) handoffRechecks(d *store.Draft, unread []RecheckKey) {
 	// A later push may have started with the unread group already in flight.
 	for _, row := range doc.Findings {
 		if row.Recheck != nil && row.Recheck.Handoff.Head != "" {
-			unread = append(unread, row.Recheck.Handoff.Key)
+			// An invalid input is neither consumed nor a reason to hold this push.
+			if !slices.ContainsFunc(rejected, row.Recheck.Handoff.matches) {
+				unread = append(unread, row.Recheck.Handoff.Key)
+			}
 		}
 	}
 	for _, key := range unread {
@@ -267,6 +266,10 @@ func (b *Book) RecheckTarget(k PRKey, key RecheckKey) (FindingEntry, bool) {
 }
 
 func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result finding.Recheck, finish AttemptEvent, included ...RecheckKey) (bool, error) {
+	return b.ApplyRecheckWithReplies(k, key, before, result, finish, nil, included...)
+}
+
+func (b *Book) ApplyRecheckWithReplies(k PRKey, key RecheckKey, before FindingEntry, result finding.Recheck, finish AttemptEvent, replies []store.Draft, included ...RecheckKey) (bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	doc := b.docs[k]
@@ -300,6 +303,13 @@ func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result
 	}
 	tx := b.tx()
 	doc = tx.doc(k)
+	staged := slices.Clone(replies)
+	if err := b.stageReplies(doc, finish.Head, staged, []RecheckKey{key, also}); err != nil {
+		return false, err
+	}
+	if len(staged) > 0 {
+		finish.DraftID = staged[0].ID
+	}
 	row := &doc.Findings[i]
 	row.Status = result.Status
 	row.LastCheckedHead = finish.Head
@@ -309,7 +319,7 @@ func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result
 	if row.Recheck != nil {
 		h := row.Recheck.Handoff
 		if h.DraftID != "" && h.Head == finish.Head && (h.matches(key) || also.GroupID != 0) {
-			doc.completeDraftRecheck(h, result)
+			doc.completeDraftRecheck(h, result, staged)
 		}
 	}
 	next := &recheckState{Consumed: key, Applied: key, AlsoApplied: also, Result: result}
@@ -322,11 +332,17 @@ func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result
 	}
 	doc.stageAttemptFinish(finish)
 	tx.dirty[k] = true
-	err := tx.commit()
-	return err == nil, err
+	if err := tx.commit(); err != nil {
+		return false, err
+	}
+	for _, r := range staged {
+		b.ids[r.ID] = k
+	}
+	copy(replies, staged)
+	return true, nil
 }
 
-func (doc *PRDoc) completeDraftRecheck(h recheckHandoff, result finding.Recheck) {
+func (doc *PRDoc) completeDraftRecheck(h recheckHandoff, result finding.Recheck, replies []store.Draft) {
 	for i := range doc.Drafts {
 		d := &doc.Drafts[i]
 		if d.ID != h.DraftID || d.HeadSHA != h.Head || d.Status != store.DraftOpen || d.PublishIntent != nil || d.Posted != nil {
@@ -337,12 +353,74 @@ func (doc *PRDoc) completeDraftRecheck(h recheckHandoff, result finding.Recheck)
 			return
 		}
 		d.PendingRechecks = slices.Delete(d.PendingRechecks, pending, pending+1)
+		doc.linkReplies(d, replies)
 		if j := slices.IndexFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == result.ID }); j >= 0 {
 			d.Rechecks[j] = result
 		} else {
 			d.Rechecks = append(d.Rechecks, result)
 		}
 		return
+	}
+}
+
+// A merged request keeps its first comment ID even if later evidence arrives.
+func ReplyID(root, request int64) string { return fmt.Sprintf("reply-%d-%d", root, request) }
+
+func (b *Book) stageReplies(doc *PRDoc, head string, replies []store.Draft, keys []RecheckKey) error {
+	for i := range replies {
+		d := &replies[i]
+		r := d.Reply
+		if r == nil || r.RequestID <= 0 || r.RootID <= 0 || r.OriginID == "" || r.FindingID == "" || d.HeadSHA != head || NewPRKey(d.Owner, d.Repo, d.Number) != doc.Key ||
+			len(d.Rechecks) != 1 || d.Rechecks[0].ID != r.FindingID || len(keys) > 0 && !slices.ContainsFunc(keys, func(key RecheckKey) bool {
+			return key.RootID == r.RootID && key.DraftID == r.OriginID && key.FindingID == r.FindingID && cmp.Or(key.GroupID, key.CommentID) == r.RequestID
+		}) {
+			return fmt.Errorf("invalid recheck reply for %s", doc.Key)
+		}
+		d.ID = ReplyID(r.RootID, r.RequestID)
+		if j := slices.IndexFunc(doc.Drafts, func(old store.Draft) bool { return old.ID == d.ID }); j >= 0 {
+			old := doc.Drafts[j].Reply
+			if old == nil || old.RootID != r.RootID || old.RequestID != r.RequestID || old.FindingID != r.FindingID || old.OriginID != r.OriginID {
+				return fmt.Errorf("conflicting reply %s", d.ID)
+			}
+			existing := doc.Drafts[j]
+			if existing.Status == store.DraftOpen && existing.PublishIntent == nil && !b.claimActive(d.ID, b.now().UnixMilli()) && old.ViewerID == r.ViewerID && old.BaseURL == r.BaseURL {
+				d.CreatedAt = existing.CreatedAt
+				normalizeBookDraftStatus(d)
+				doc.Drafts[j] = cloneDraft(*d)
+			} else {
+				*d = cloneDraft(existing)
+			}
+			continue
+		}
+		if _, exists := b.ids[d.ID]; exists {
+			return fmt.Errorf("reply %s belongs to another PR", d.ID)
+		}
+		d.CreatedAt = b.now().UTC()
+		normalizeBookDraftStatus(d)
+		doc.Drafts = append(doc.Drafts, cloneDraft(*d))
+	}
+	if len(replies) > 0 {
+		sortDocDrafts(doc)
+	}
+	return nil
+}
+
+func (doc *PRDoc) linkReplies(d *store.Draft, replies []store.Draft) {
+	for _, reply := range replies {
+		for i := range doc.Drafts {
+			child := &doc.Drafts[i]
+			if child.ID == reply.ID && child.Reply != nil && child.Status == store.DraftOpen && child.PublishIntent == nil && !child.Reply.AutoPending {
+				child.Reply.ParentID = d.ID
+				reply.Reply.ParentID = d.ID
+			}
+		}
+		if d.ReplyRequests == nil {
+			d.ReplyRequests = make(map[string]int64)
+		}
+		d.ReplyRequests[reply.Reply.FindingID] = reply.Reply.RequestID
+		if !slices.Contains(d.ReplyDraftIDs, reply.ID) {
+			d.ReplyDraftIDs = append(d.ReplyDraftIDs, reply.ID)
+		}
 	}
 }
 

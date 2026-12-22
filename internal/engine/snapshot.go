@@ -114,6 +114,11 @@ func (e *Engine) indexFinishedAttempt(pr *prState, view *AttemptView) {
 	if pr.lastFinishedID == "" || position > e.attemptPositions[pr.lastFinishedID] {
 		pr.lastFinishedID = view.ID
 	}
+	e.indexDraft(view)
+}
+
+func (e *Engine) indexDraft(view *AttemptView) {
+	position := e.attemptPositions[view.ID]
 	if view.DraftID != "" {
 		if e.lastByDraft == nil {
 			e.lastByDraft = make(map[string]string)

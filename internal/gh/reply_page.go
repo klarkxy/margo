@@ -85,8 +85,7 @@ func (c *Client) ReplyPage(ctx context.Context, repo string, since time.Time, ne
 	}
 	var rows []struct {
 		pullCommentPayload
-		UpdatedAt time.Time `json:"updated_at"`
-		PullURL   string    `json:"pull_request_url"`
+		PullURL string `json:"pull_request_url"`
 	}
 	if err := json.Unmarshal(data, &rows); err != nil {
 		return ReplyPage{}, fmt.Errorf("decode GitHub reply page: %w", err)

@@ -568,6 +568,9 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	} else {
 		token = c.currentToken()
 	}
+	if bound, ok := ctx.Value(replyCredential{}).(string); ok && !read && token != bound {
+		return 0, nil, nil, errors.New("GitHub identity changed before reply")
+	}
 	var reader io.Reader
 	if payload != nil {
 		reader = bytes.NewReader(body)
@@ -1323,6 +1326,13 @@ type Identity struct {
 	Login string `json:"login"`
 }
 
+// FreshIdentity reads the authenticated user without replacing discovery's cached identity.
+func (c *Client) FreshIdentity(ctx context.Context) (Identity, error) {
+	var user Identity
+	err := c.do(ctx, http.MethodGet, "/user", nil, &user)
+	return user, err
+}
+
 func (c *Client) CurrentIdentity(ctx context.Context) (Identity, error) {
 	token := c.currentToken()
 	var user Identity
@@ -1363,16 +1373,17 @@ func (c *Client) CurrentUser(ctx context.Context) (string, error) {
 }
 
 type PullComment struct {
-	ID          int64
-	ReviewID    int64
-	AuthorID    int64
-	AuthorType  string
-	InReplyToID int64
-	Author      string
-	Body        string
-	Path        string
-	Line        int
-	CreatedAt   time.Time
+	ID            int64
+	ReviewID      int64
+	AuthorID      int64
+	AuthorType    string
+	InReplyToID   int64
+	Author        string
+	Body          string
+	Path          string
+	Line          int
+	CreatedAt     time.Time
+	LastUpdatedAt time.Time `json:"-"`
 }
 
 type pullCommentPayload struct {
@@ -1383,6 +1394,7 @@ type pullCommentPayload struct {
 	Path        string    `json:"path"`
 	Line        int       `json:"line"`
 	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 	User        struct {
 		ID    int64  `json:"id"`
 		Login string `json:"login"`
@@ -1409,7 +1421,9 @@ func (c *Client) listPullComments(ctx context.Context, path string) ([]PullComme
 			return comments, fmt.Errorf("decode GitHub response: %w", err)
 		}
 		for _, item := range payload {
-			comments = append(comments, pullCommentFromPayload(item))
+			comment := pullCommentFromPayload(item)
+			comment.LastUpdatedAt = item.UpdatedAt
+			comments = append(comments, comment)
 		}
 		path = linkNext(header)
 	}
@@ -1430,6 +1444,13 @@ func (c *Client) ListPullComments(ctx context.Context, owner, repo string, numbe
 	return comments, nil
 }
 
+type replyCredential struct{}
+
+// BindReply pins the credential used for the live checks to the final HTTP write.
+func (c *Client) BindReply(ctx context.Context) context.Context {
+	return context.WithValue(ctx, replyCredential{}, c.currentToken())
+}
+
 func (c *Client) ReplyToComment(ctx context.Context, owner, repo string, number int, commentID int64, body string) (int64, error) {
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments/%d/replies", url.PathEscape(owner), url.PathEscape(repo), number, commentID)
 	payload := struct {
@@ -1446,10 +1467,34 @@ func (c *Client) ReplyToComment(ctx context.Context, owner, repo string, number 
 
 const reviewThreadsQuery = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{isResolved comments(first:1){nodes{databaseId}}}}}}}`
 
+var ErrReplyUnavailable = errors.New("GitHub review thread unavailable")
+
 var ErrThreadResolutionForbidden = errors.New("GitHub GraphQL: cannot read thread resolution")
 
 func (c *Client) ThreadResolution(ctx context.Context, owner, repo string, number int) (map[int64]bool, error) {
+	return c.threadResolution(ctx, owner, repo, number, 0)
+}
+
+// ReplyOpen requires explicit permission and an unresolved thread for this root.
+func (c *Client) ReplyOpen(ctx context.Context, owner, repo string, number int, root int64) (bool, error) {
+	threads, err := c.threadResolution(ctx, owner, repo, number, root)
+	if err != nil {
+		return false, err
+	}
+	resolved, found := threads[root]
+	if !found {
+		return false, fmt.Errorf("%w: GitHub review thread missing", ErrReplyUnavailable)
+	}
+	return !resolved, nil
+}
+
+func (c *Client) threadResolution(ctx context.Context, owner, repo string, number int, replyRoot int64) (map[int64]bool, error) {
+	query := reviewThreadsQuery
+	if replyRoot != 0 {
+		query = strings.Replace(query, "isResolved", "isResolved viewerCanReply", 1)
+	}
 	out := map[int64]bool{}
+	seen := map[string]bool{}
 	after := ""
 	for {
 		variables := map[string]any{"owner": owner, "name": repo, "number": number, "after": nil}
@@ -1459,19 +1504,20 @@ func (c *Client) ThreadResolution(ctx context.Context, owner, repo string, numbe
 		payload := struct {
 			Query     string         `json:"query"`
 			Variables map[string]any `json:"variables"`
-		}{Query: reviewThreadsQuery, Variables: variables}
+		}{Query: query, Variables: variables}
 		var response struct {
 			Data struct {
 				Repository struct {
 					PullRequest struct {
 						ReviewThreads struct {
 							PageInfo struct {
-								HasNextPage bool   `json:"hasNextPage"`
+								HasNextPage *bool  `json:"hasNextPage"`
 								EndCursor   string `json:"endCursor"`
 							} `json:"pageInfo"`
 							Nodes []struct {
-								IsResolved bool `json:"isResolved"`
-								Comments   struct {
+								IsResolved     *bool `json:"isResolved"`
+								ViewerCanReply *bool `json:"viewerCanReply"`
+								Comments       struct {
 									Nodes []struct {
 										DatabaseID int64 `json:"databaseId"`
 									} `json:"nodes"`
@@ -1508,15 +1554,32 @@ func (c *Client) ThreadResolution(ctx context.Context, owner, repo string, numbe
 			if len(thread.Comments.Nodes) == 0 || thread.Comments.Nodes[0].DatabaseID == 0 {
 				continue
 			}
-			out[thread.Comments.Nodes[0].DatabaseID] = thread.IsResolved
+			id := thread.Comments.Nodes[0].DatabaseID
+			if id == replyRoot {
+				if _, duplicate := out[id]; duplicate || thread.IsResolved == nil || thread.ViewerCanReply == nil {
+					return nil, errors.New("GitHub review thread state ambiguous")
+				}
+				if !*thread.IsResolved && !*thread.ViewerCanReply {
+					return nil, fmt.Errorf("%w: GitHub review thread reply forbidden", ErrReplyUnavailable)
+				}
+			}
+			if thread.IsResolved != nil {
+				out[id] = *thread.IsResolved
+			} else if replyRoot == 0 {
+				out[id] = false
+			}
 		}
-		if !threads.PageInfo.HasNextPage {
+		if replyRoot != 0 && threads.PageInfo.HasNextPage == nil {
+			return nil, errors.New("GitHub review thread pagination missing")
+		}
+		if threads.PageInfo.HasNextPage == nil || !*threads.PageInfo.HasNextPage {
 			return out, nil
 		}
 		nextCursor := threads.PageInfo.EndCursor
-		if nextCursor == "" || nextCursor == after {
+		if nextCursor == "" || seen[nextCursor] {
 			return nil, fmt.Errorf("GitHub GraphQL pagination did not advance")
 		}
+		seen[nextCursor] = true
 		after = nextCursor
 	}
 }

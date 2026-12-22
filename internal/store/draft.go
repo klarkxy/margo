@@ -45,6 +45,7 @@ type PostRecord struct {
 }
 
 type PublishIntent struct {
+	AutoReplies           bool              `json:"auto_replies,omitempty"`
 	ID                    string            `json:"id"`
 	Dropped               []string          `json:"dropped,omitempty"`
 	Verdict               string            `json:"verdict,omitempty"`
@@ -58,7 +59,26 @@ type PublishIntent struct {
 	InlineMinSeverity     string            `json:"inline_min_severity,omitempty"`
 }
 
+type ReplyTrigger struct {
+	CommentID, AuthorID int64
+	UpdatedAt           time.Time
+	Body, Reason        string
+}
+
+type ReplyDraft struct {
+	ParentID                                  string    `json:"parent_id,omitempty"`
+	AutoPending                               bool      `json:"auto_pending,omitempty"`
+	RetryAt                                   time.Time `json:"retry_at,omitzero"`
+	LocalReason                               string    `json:"local_reason,omitempty"`
+	RequestID, RootID, ViewerID               int64
+	Login, BaseURL, Body, OriginID, FindingID string
+	Triggers                                  []ReplyTrigger
+}
+
 type Draft struct {
+	ReplyDraftIDs        []string            `json:"reply_draft_ids,omitempty"`
+	Reply                *ReplyDraft         `json:"reply,omitempty"`
+	ReplyRequests        map[string]int64    `json:"reply_requests,omitempty"`
 	ID                   string              `json:"id"`
 	Owner                string              `json:"owner"`
 	Repo                 string              `json:"repo"`

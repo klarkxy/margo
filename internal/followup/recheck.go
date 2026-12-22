@@ -9,11 +9,14 @@ import (
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 // The first reply ID identifies the request within a viewer's repository inbox.
 // A trigger's text is evidence only. It never supplies review parameters.
 type Recheck struct {
+	// Execution may use fewer comments than the durable inbox snapshot.
+	inboxKey                 *state.RecheckKey
 	PendingFrom              int64 `json:",omitempty"`
 	ID, RootID               int64
 	PR                       state.PRKey
@@ -24,8 +27,16 @@ type Recheck struct {
 type Trigger = state.RecheckTrigger
 
 func (q Recheck) Key() state.RecheckKey {
+	if q.inboxKey != nil {
+		return *q.inboxKey
+	}
 	key := state.RecheckKey{PendingFrom: q.PendingFrom, GroupID: q.ID, FindingID: q.FindingID, DraftID: q.DraftID, RootID: q.RootID, Head: q.Head}
 	return key.WithTriggers(q.Triggers)
+}
+
+func DraftRequest(d store.Draft) Recheck {
+	r := d.Reply
+	return Recheck{ID: r.RequestID, RootID: r.RootID, PR: state.NewPRKey(d.Owner, d.Repo, d.Number), FindingID: r.FindingID, DraftID: r.OriginID, Head: d.HeadSHA, Triggers: r.Triggers}
 }
 
 func (b Inbox) Request(commentID int64) (Recheck, bool) {

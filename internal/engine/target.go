@@ -10,6 +10,7 @@ import (
 	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -202,12 +203,36 @@ func (e *Engine) finishTarget(pr *prState, ra *runningAttempt, result ExecResult
 			return
 		}
 		ev.Outcome = state.OutcomeSucceeded
-		ok, err := e.book.ApplyRecheck(pr.key, key, job.before, result.Rechecks[0], *ev, included...)
+		requests := []followup.Recheck{q}
+		if job.bound != nil {
+			requests = append(requests, *job.bound)
+		}
+		var replies []store.Draft
+		for _, request := range requests {
+			if result.RecheckInput != nil {
+				i := slices.IndexFunc(result.RecheckInput, func(p followup.Recheck) bool { return p.Key() == request.Key() })
+				if i < 0 {
+					ev.Outcome = state.OutcomeSuperseded
+					return
+				}
+				request = result.RecheckInput[i]
+			}
+			request.Head = ev.Head
+			d := newReplyDraft(request, job.before.Finding, result.Rechecks[0], result.Language, e.me, job.viewer, c.BaseURL)
+			d.Model, d.LogDir = result.Model, result.LogDir
+			if result.closedRequests[request.ID] {
+				d.Reply.LocalReason = "thread_closed"
+			}
+			replies = append(replies, d)
+		}
+		ok, err := e.book.ApplyRecheckWithReplies(pr.key, key, job.before, result.Rechecks[0], *ev, replies, included...)
 		if err != nil {
 			ev.Outcome = state.OutcomeFailed
 			ev.ErrorClass = string(policy.ErrClassInternal)
 			ev.Error = err.Error()
-		} else if !ok {
+		} else if ok {
+			ev.DraftID = replies[0].ID
+		} else {
 			ev.Outcome = state.OutcomeSuperseded
 		}
 		return
@@ -249,10 +274,13 @@ func (e *Engine) refreshPending(ctx context.Context, pr *prState, ra *runningAtt
 
 // Evidence arriving after the model's final input belongs to the next target.
 // A draft based on an older snapshot must not close that thread.
-func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft) []state.RecheckKey {
+func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft, rejected map[state.RecheckKey]bool) []state.RecheckKey {
 	var unread []state.RecheckKey
 	// Filter exact inputs before choosing a handoff: an older group can arrive last.
 	pending := slices.DeleteFunc(e.pendingRechecks(pr.key), func(q followup.Recheck) bool {
+		if rejected[q.Key()] {
+			return true
+		}
 		if !slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == q.FindingID && !r.ExecutionFailed }) {
 			return false
 		}
@@ -295,4 +323,47 @@ func consumedRechecks(a Attempt, draft store.Draft) []state.RecheckKey {
 		}
 	}
 	return keys
+}
+
+func newReplyDraft(q followup.Recheck, f finding.Finding, r finding.Recheck, language, login string, viewer int64, base string) store.Draft {
+	return store.Draft{
+		Owner: q.PR.Owner, Repo: q.PR.Repo, Number: q.PR.Number, HeadSHA: q.Head,
+		Language: language, Title: f.Title, Rechecks: []finding.Recheck{r},
+		Reply: &store.ReplyDraft{
+			RequestID: q.ID, RootID: q.RootID, OriginID: q.DraftID, FindingID: q.FindingID,
+			Login: login, ViewerID: viewer, BaseURL: base, Triggers: q.Triggers,
+			Body: sink.RecheckReply(language, q.Head, f, r),
+		},
+	}
+}
+
+func (e *Engine) reviewReplies(a Attempt, d store.Draft, consumed []state.RecheckKey) []store.Draft {
+	var replies []store.Draft
+	c := e.readClient()
+	if c == nil || c.ViewerID(e.me) <= 0 || c.ViewerID(e.me) != a.replyViewer || e.me != a.replyLogin {
+		return nil
+	}
+	for _, q := range a.Pending {
+		if !slices.ContainsFunc(consumed, func(k state.RecheckKey) bool { return k.FindingID == q.FindingID }) {
+			continue
+		}
+		row, ok := e.book.RecheckTarget(q.PR, q.Key())
+		if !ok {
+			continue
+		}
+		for _, r := range d.Rechecks {
+			if r.ID != q.FindingID || r.ExecutionFailed {
+				continue
+			}
+			q.Head = d.HeadSHA
+			reply := newReplyDraft(q, row.Finding, r, d.Language, e.me, c.ViewerID(e.me), c.BaseURL)
+			reply.Model, reply.HTMLURL = d.Model, d.HTMLURL
+			if a.closedRequests[q.ID] {
+				reply.Reply.LocalReason = "thread_closed"
+			}
+			replies = append(replies, reply)
+			break
+		}
+	}
+	return replies
 }

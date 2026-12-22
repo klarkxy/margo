@@ -777,19 +777,32 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 			evidencePath := raw.Evidence.readPath(fileReader.reads)
 			cite := fmt.Sprintf("%s:%d", evidencePath, int(raw.Evidence.Line))
 			explanation := strings.Trim(strings.ReplaceAll(raw.Note, cite, ""), " \t\r\n`()[]:.")
-			valid := explanation != "" && evidencePath != "" && (resolved || hasRebuttalReply(item.Replies))
-			if valid && resolved {
+			var missing string
+			switch {
+			case !resolved && !hasRebuttalReply(item.Replies):
+				missing = recheckReason(opts.Language, "I need a thread reply explaining the objection.", "需要一条说明异议的讨论串回复。", "異議の内容を説明するスレッド内の返信が必要です。")
+			case evidencePath == "" && resolved:
+				missing = recheckReason(opts.Language, "I need a verified file and line for the fix at the current head.", "需要核实当前版本中修复所在的文件和行号。", "現行版で修正箇所のファイルと行番号を確認する必要があります。")
+			case evidencePath == "":
+				missing = recheckReason(opts.Language, "I need a verified file and line supporting the rebuttal at the current head.", "需要核实当前版本中支持反证的文件和行号。", "現行版で反証を裏付けるファイルと行番号を確認する必要があります。")
+			case explanation == "" && resolved:
+				missing = recheckReason(opts.Language, "I need an explanation of how the change fixes the issue.", "需要说明这处改动如何修复问题。", "この変更で問題が解決する理由の説明が必要です。")
+			case explanation == "":
+				missing = recheckReason(opts.Language, "I need an explanation of why the code contradicts the original finding.", "需要说明这段代码为何能推翻原判断。", "このコードが元の指摘を覆す理由の説明が必要です。")
+			case resolved:
 				changed, err := targetLineChanged(ctx, opts, evidencePath, int(raw.Evidence.Line))
 				if err != nil {
 					finish(fmt.Errorf("target recheck incomplete: compare original published commit: %w", err))
 					out.rechecks = nil
 					return out
 				}
-				valid = changed
+				if !changed {
+					missing = recheckReason(opts.Language, "I need a line changed since the original review or a surviving line next to a deletion.", "需要提供自原审查以来改动的代码行，或紧邻删除位置的保留行。", "元のレビュー以降に変更された行、または削除箇所の直前か直後に残った行が必要です。")
+				}
 			}
-			if !valid {
+			if missing != "" {
 				recheck.Status = finding.RecheckUnclear
-				recheck.Note = ""
+				recheck.Note = missing
 			} else {
 				recheck.Note = strings.TrimSpace(raw.Note)
 				if !containsRebuttalCitation(recheck.Note, cite) {

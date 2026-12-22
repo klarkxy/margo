@@ -20,7 +20,7 @@ import (
 func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) bool {
 	d := pr.decision
 	if target != nil {
-		d = policy.Decision{Trigger: triggerRecheck, Head: target.before.RecheckHead(target.request.Key())}
+		d = policy.Decision{Trigger: triggerRecheck, Head: target.before.RecheckHead(target.request.Key()), RequestID: fmt.Sprint(target.request.ID)}
 	} else if d.Trigger == policy.TriggerBatchRetry {
 		live := pr.preparedDetail()
 		if live == nil || live.State != "open" || !live.Matches(pr.key.Owner, pr.key.Repo, pr.key.Number) || !strings.EqualFold(live.HeadSHA, d.Head) {
@@ -52,6 +52,9 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 		}
 	} else {
 		attempt.Pending = e.pendingRechecks(pr.key)
+	}
+	if c := e.readClient(); c != nil {
+		attempt.replyLogin, attempt.replyViewer = e.me, c.ViewerID(e.me)
 	}
 	ev := state.AttemptEvent{
 		Ev: state.EvStarted, ID: attempt.ID, At: now, Login: e.me,
@@ -245,6 +248,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 		result.Draft = nil
 		e.finishTarget(pr, ra, result, &ev)
+		draftID = ev.DraftID
 		outcome, errClass, errText = ev.Outcome, policy.ErrorClass(ev.ErrorClass), ev.Error
 	}
 	if outcome == state.OutcomeSucceeded && result.Draft != nil {
@@ -254,7 +258,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			checked.Pending = result.RecheckInput
 		}
 		consumed := consumedRechecks(checked, draft)
-		unread := e.protectUnread(pr, checked, &draft)
+		unread := e.protectUnread(pr, checked, &draft, result.rejected)
+		var rejected []state.RecheckKey
+		for k := range result.rejected {
+			rejected = append(rejected, k)
+		}
 		if stale {
 			draft.Status = store.DraftStale
 			unread = nil
@@ -265,7 +273,19 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		if !suppressPost && ra.attempt.Trigger == policy.TriggerWatch && e.cfg.EffectiveAutoPost(key.FullName()) && !draft.IsIncomplete() {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
-		if err := e.book.SaveDraftWithRecheckHandoff(&draft, ev, consumed, unread); err != nil {
+		checked.closedRequests = result.closedRequests
+		replies := e.reviewReplies(checked, draft, consumed)
+		// Rejected evidence alone does not reserve a normal resolved reply slot.
+		for _, reply := range replies {
+			if reply.Reply == nil {
+				continue
+			}
+			if draft.ReplyRequests == nil {
+				draft.ReplyRequests = make(map[string]int64)
+			}
+			draft.ReplyRequests[reply.Reply.FindingID] = reply.Reply.RequestID
+		}
+		if err := e.book.SaveDraftWithReplies(&draft, ev, consumed, unread, replies, rejected...); err != nil {
 			outcome = state.OutcomeFailed
 			errClass = policy.ErrClassInternal
 			ev.Publish = nil
@@ -333,6 +353,29 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 	}
 	if ra.target != nil {
+		e.indexDraft(view)
+		if outcome == state.OutcomeSucceeded && draftID != "" && !e.recoveryFailed {
+			reply, err := e.book.LoadDraft(draftID)
+			if err != nil || reply.Status != store.DraftOpen || reply.HeadSHA != head || reply.PublishIntent != nil {
+				e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: ReasonDraftHandled})
+			} else if ra.target.before.HasRecheckHandoff() {
+				e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: "review_handoff"})
+			} else if result.closedRequests[ra.target.request.ID] {
+				e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: "thread_closed"})
+			} else {
+				ok, reason := policy.ShouldAutoPost(e.input(pr, now), policy.TriggerWatch)
+				if ok {
+					e.startAutoPost(pr, id, draftID, head, policy.TriggerWatch, e.publishingAccount(id))
+				} else if deferrableAutoPostReason(reason) {
+					e.deferAutoPost(pr, id, draftID, head, policy.TriggerWatch, string(reason))
+				} else {
+					if reason == "" {
+						reason = ReasonAutoPostDisabled
+					}
+					e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: string(reason)})
+				}
+			}
+		}
 		e.decideAndDispatch(nil)
 		return
 	}
@@ -469,11 +512,15 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 			return true
 		}
 		if allow(nil) {
-			publication = e.publisher.AutoPost(ctx, draftID, func(live gh.PR) bool { return allow(&live) })
+			gate := func(live gh.PR) bool { return allow(&live) }
+			publication = e.publisher.AutoPost(ctx, draftID, gate)
 		}
 		cancel()
 		e.send(func() {
 			e.inFlightPubs--
+			if attemptID != draftID {
+				e.enqueueAutoReplies(draftID)
+			}
 			if p, ok := e.prs[key]; ok {
 				p.publishing = false
 				p.dirty = true

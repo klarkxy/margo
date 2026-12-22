@@ -90,7 +90,7 @@ func threadPrior(req PRRequest, url string, row store.PRFinding, comments []gh.P
 	}
 	var replies []gh.PullComment
 	for _, c := range comments {
-		if c.InReplyToID == row.CommentID && !triggers[c.ID] && !sink.IsResolvedReply(c.Body) {
+		if c.InReplyToID == row.CommentID && !req.ExcludedReplies[c.ID] && !triggers[c.ID] && !sink.IsResolvedReply(c.Body) {
 			replies = append(replies, c)
 		}
 	}
