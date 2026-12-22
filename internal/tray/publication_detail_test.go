@@ -86,6 +86,7 @@ func TestDetailAttemptsLoadsPerPRHistory(t *testing.T) {
 	newest := testAttempt("page-newest", "o/r", 7, state.OutcomeSucceeded)
 	pr.Last = &newest
 	older := testAttempt("older-record", "o/r", 7, state.OutcomeFailed)
+	older.StartedAt = newest.StartedAt.Add(-time.Hour)
 	f := &detailHistoryClient{
 		fakeClient: &fakeClient{
 			status:   api.Status{Language: "zh"},
@@ -204,5 +205,47 @@ func TestDetailAttemptsRefreshAfterPublicationChange(t *testing.T) {
 	}
 	if after := f.callCount(); after != settled {
 		t.Fatalf("settled history issued %d extra requests", after-settled)
+	}
+}
+
+// A record the newest page already shows must survive the per-PR read, which
+// returns only the newest 50: an older unresolved publish failure stays.
+func TestDetailAttemptsKeepPageRecordsOutsideThePerPRRead(t *testing.T) {
+	pr := testPRView("o/r", 7)
+	newest := testAttempt("page-newest", "o/r", 7, state.OutcomeSucceeded)
+	newest.Publish = &state.Publication{Status: "posted", ReviewID: 7}
+	pr.Last = &newest
+	pr.AttemptsRevision = 3
+	// The page keeps an older failed publication the 50-record read omits.
+	older := testAttempt("older-failed", "o/r", 7, state.OutcomeSucceeded)
+	older.Publish = &state.Publication{Status: "failed", Error: "cannot verify PR: HTTP 503"}
+	older.StartedAt = newest.StartedAt.Add(-2 * time.Hour)
+	f := &detailHistoryClient{
+		fakeClient: &fakeClient{status: api.Status{Language: "zh"}, prs: []engine.PRView{pr}},
+		history:    []engine.AttemptView{newest},
+	}
+	m := NewModel(f)
+	// The page shows only the older record; the newest attempt is what the
+	// scoped read adds.
+	item := PRItem{Repo: "o/r", Number: 7, HeadSHA: pr.Head, View: pr, Attempts: []engine.AttemptView{older}}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := m.detailAttemptsFor(item)
+		if len(got) == 2 {
+			if got[0].ID != newest.ID || got[1].ID != older.ID {
+				t.Fatalf("merged history order = %+v", got)
+			}
+			// A page that repeats the scoped record must not duplicate it.
+			item.Attempts = []engine.AttemptView{newest, older}
+			if again := m.detailAttemptsFor(item); len(again) != 2 {
+				t.Fatalf("merged history with an overlapping page = %+v", again)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("merged history = %+v, want the page record kept", got)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

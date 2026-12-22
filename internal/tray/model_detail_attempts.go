@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,9 +64,41 @@ func (m *Model) detailAttemptsFor(item PRItem) []engine.AttemptView {
 		return item.Attempts
 	}
 	if attempts, err := m.cachedDetailAttempts(item); err == nil && len(attempts) > 0 {
-		return attempts
+		return mergeDetailAttempts(attempts, item.Attempts)
 	}
 	return item.Attempts
+}
+
+// mergeDetailAttempts keeps the records the newest page already shows when the
+// per-PR read does not return them — an older unresolved failure stays visible
+// — while the fresher per-PR record wins for the same attempt.
+func mergeDetailAttempts(fresh, page []engine.AttemptView) []engine.AttemptView {
+	if len(page) == 0 {
+		return fresh
+	}
+	seen := make(map[string]bool, len(fresh))
+	out := make([]engine.AttemptView, 0, len(fresh)+len(page))
+	for _, attempt := range fresh {
+		if attempt.ID != "" && seen[attempt.ID] {
+			continue
+		}
+		seen[attempt.ID] = true
+		out = append(out, attempt)
+	}
+	for _, attempt := range page {
+		if attempt.ID != "" && seen[attempt.ID] {
+			continue
+		}
+		seen[attempt.ID] = true
+		out = append(out, attempt)
+	}
+	slices.SortStableFunc(out, func(a, b engine.AttemptView) int {
+		if c := b.StartedAt.Compare(a.StartedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
+	return out
 }
 
 func (m *Model) cachedDetailAttempts(item PRItem) ([]engine.AttemptView, error) {

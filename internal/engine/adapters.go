@@ -249,7 +249,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		// A manual publish owns the draft: nothing was written yet, so wait
 		// for its receipt instead of recording a failure the user cannot act
 		// on.
-		return state.Publication{Status: PublicationDeferred, Reason: ReasonDraftBusy}
+		return state.Publication{Status: PublicationDeferred, Reason: ReasonDraftBusy, Account: publishAccountOf(cfg, ghClient)}
 	}
 	if errors.Is(err, runner.ErrRefused) {
 		text := err.Error()

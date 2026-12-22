@@ -67,14 +67,16 @@ func (e *Engine) publishAccount() string {
 	return strings.TrimSpace(e.cfg.GitHub.User)
 }
 
-// accountRefusal reports why the current identity may not publish a draft
-// produced by account. An empty expected account skips the check; an
-// unestablished identity keeps the publication waiting instead of guessing.
+// accountRefusal reports why the verified identity may not publish a draft
+// produced by account. Only the polled login decides: a configured name can
+// lag behind the token, so it must not end a draft by itself. An empty expected
+// account skips the check; an unestablished identity keeps the publication
+// waiting instead of guessing.
 func (e *Engine) accountRefusal(account string) policy.Reason {
 	if account == "" {
 		return ""
 	}
-	current := e.publishAccount()
+	current := strings.TrimSpace(e.me)
 	if current == "" {
 		return policy.ReasonIdentityUnknown
 	}
@@ -239,7 +241,9 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 			e.abandonDeferred(pr, id, d, ReasonAccountUnverified)
 			continue
 		}
-		if e.publishAccount() == "" {
+		// Only the verified login may end the draft; wait for the first poll
+		// so a configured name that lags behind the token cannot decide.
+		if strings.TrimSpace(e.me) == "" {
 			continue
 		}
 		if reason := e.accountRefusal(d.account); reason != "" {

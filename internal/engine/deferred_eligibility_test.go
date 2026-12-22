@@ -314,6 +314,9 @@ func TestRunnerPublisherDefersWhileManualPublishHoldsDraft(t *testing.T) {
 	if res.Status != PublicationDeferred || res.Reason != ReasonDraftBusy {
 		t.Fatalf("publication while a manual publish holds the draft = %+v, want deferred(draft_busy)", res)
 	}
+	if res.Account != "me" {
+		t.Fatalf("draft-busy deferral lost its account: %+v", res)
+	}
 	if got := calls.Load(); got != 0 {
 		t.Fatalf("the automatic publish called GitHub %d times while the draft was busy", got)
 	}
