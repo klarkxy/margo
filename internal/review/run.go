@@ -666,7 +666,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		out.err = err
 		for _, item := range prior {
 			f := item.Finding
-			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
+			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, ExecutionFailed: err != nil, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
 		}
 		if err != nil {
 			text := llm.SanitizeErrorText(err.Error())

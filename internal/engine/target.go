@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
@@ -217,6 +218,12 @@ func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft) []state.R
 	var unread []state.RecheckKey
 	for _, q := range latestTargets(e.pendingRechecks(pr.key)) {
 		key := q.Key()
+		// A failed rechecker supplies a display placeholder for each prior.
+		// Bind the latest authorized evidence to this draft for a real retry.
+		if slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == q.FindingID && r.ExecutionFailed }) {
+			unread = append(unread, key)
+			continue
+		}
 		if slices.ContainsFunc(a.Pending, func(p followup.Recheck) bool { return p.Key() == key }) {
 			continue
 		}
@@ -243,7 +250,7 @@ func consumedRechecks(a Attempt, draft store.Draft) []state.RecheckKey {
 	var keys []state.RecheckKey
 	for _, q := range latestTargets(a.Pending) {
 		for _, r := range draft.Rechecks {
-			if r.ID == q.FindingID {
+			if r.ID == q.FindingID && !r.ExecutionFailed {
 				keys = append(keys, targetKey(q))
 				break
 			}

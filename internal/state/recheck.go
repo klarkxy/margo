@@ -127,19 +127,28 @@ func (doc *PRDoc) handoffRechecks(d *store.Draft, unread []RecheckKey) {
 	unread = slices.Clip(unread)
 	// A later push may have started with the unread group already in flight.
 	for _, row := range doc.Findings {
-		if row.ClosedByRecheck() && row.Recheck.Handoff.Head != "" {
+		if row.Recheck != nil && row.Recheck.Handoff.Head != "" {
 			unread = append(unread, row.Recheck.Handoff.Key)
 		}
 	}
 	for _, key := range unread {
 		i := doc.recheckIndex(key)
-		if i < 0 || !doc.Findings[i].ClosedByRecheck() || d.HeadSHA == key.Head {
+		if i < 0 {
 			continue
 		}
-		if slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == key.FindingID }) {
+		row := &doc.Findings[i]
+		j := slices.IndexFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == key.FindingID })
+		if j >= 0 {
+			if !d.Rechecks[j].ExecutionFailed {
+				continue
+			}
+		} else if (row.Recheck == nil || row.Recheck.Handoff.Head == "") && (!row.ClosedByRecheck() || d.HeadSHA == key.Head) {
 			continue
 		}
-		r := doc.Findings[i].Recheck
+		if row.Recheck == nil {
+			row.Recheck = &recheckState{}
+		}
+		r := row.Recheck
 		if r.Handoff.Head != "" && !r.Handoff.matches(key) {
 			continue
 		}
@@ -219,6 +228,9 @@ func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result
 	i := doc.recheckIndex(key)
 	if i < 0 || !reflect.DeepEqual(doc.Findings[i], before) {
 		return false, nil
+	}
+	if result.ExecutionFailed {
+		return false, fmt.Errorf("cannot apply failed recheck for %q", key.FindingID)
 	}
 	if result.ID != key.FindingID {
 		return false, fmt.Errorf("recheck %q does not match finding %q", result.ID, key.FindingID)
