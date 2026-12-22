@@ -158,6 +158,13 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 	if d.Action != policy.ActionRun && !(status.Probe && d.Reason == policy.ReasonVerificationPending && !e.paused) {
 		return d
 	}
+	if d.Trigger == policy.TriggerBatchRetry {
+		// Schedule even the first recovery probe through the rate-limited queue.
+		if e.preflightClient() == nil || e.preflightClient() != e.readClient() || pr.detail != nil || e.probeActive(pr.key) {
+			d.Action, d.Reason = policy.ActionWait, policy.ReasonVerificationPending
+		}
+		return d
+	}
 	if pr.detail != nil || e.probeActive(pr.key) || status.Probe || (pr.obs == nil || pr.verificationPending) && e.readClient() != nil && e.preflightClient() == nil {
 		d.Action, d.Reason = policy.ActionWait, policy.ReasonVerificationPending
 		if pr.detail == nil && !e.probeActive(pr.key) && e.readClient() != nil {
@@ -171,6 +178,7 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 }
 
 type detailRead struct {
+	batch        bool
 	updatedTitle string
 	waiters      []context.Context
 	stops        []func() bool
@@ -216,6 +224,7 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 	class := gh.ReadInteractive
 	if prepare != nil {
 		class = gh.ReadPrepare
+		r.batch = prepare.Trigger == policy.TriggerBatchRetry
 	}
 	pr.detail = r
 	pr.dirty = true
@@ -253,6 +262,8 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 						live.Title = r.updatedTitle
 					}
 					e.observeOpenPull(key, live.Pull(), e.clock.Now())
+					pr.batchPrepared = r.batch
+					defer func() { pr.batchPrepared = false }()
 					pr.probeFact = &watch.ProbedPR{Detail: &live, Started: receivedAt}
 					defer func() { pr.probeFact = nil }()
 					r.err = nil

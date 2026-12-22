@@ -28,6 +28,10 @@ func (e *Engine) Run(ctx context.Context) error {
 	if !e.recoveryFailed {
 		e.kickPoll(ctx)
 	}
+	e.armBatchTimer()
+	if !e.lastBatchStart.IsZero() && !e.recoveryFailed {
+		e.wakeBatchSlot(e.lastBatchStart)
+	}
 	e.loop(ctx)
 	e.bgCancel()
 	e.pubCancel()
@@ -77,9 +81,11 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			ts = view.StartedAt
 		}
 		e.recordTokenSpend(ts, key.FullName(), ev.Usage, now)
-		if view.ErrorClass == readHeldClass {
+		if view.ErrorClass == readHeldClass || view.ErrorClass == stoppedHeldClass {
 			e.refundHeldStart(view)
-			return
+			if view.ErrorClass == readHeldClass {
+				return
+			}
 		}
 		pr := e.pr(key)
 		if view.Trigger == triggerRecheck {
@@ -107,7 +113,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 				return nil
 			}
 			trigger := policy.Trigger(ev.Trigger)
-			if trigger != policy.TriggerManual && trigger != triggerRecheck {
+			if trigger != policy.TriggerManual && trigger != policy.TriggerBatchRetry && trigger != triggerRecheck {
 				trigger = policy.TriggerWatch
 			}
 			var paramsCopy *state.ReviewParams
@@ -130,6 +136,9 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			requestIDs[ev.ID] = ev.RequestID
 			pr := e.pr(key)
 			pr.gen = 0
+			if trigger == policy.TriggerBatchRetry && ev.At.After(e.lastBatchStart) {
+				e.lastBatchStart = ev.At
+			}
 			if trigger != policy.TriggerManual && now.Sub(ev.At) < 24*time.Hour {
 				e.watchStarts = append(e.watchStarts, ev.At)
 			}
@@ -210,6 +219,10 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		readiness = "recovery_failed"
 	}
 
+	if err := e.restoreBatches(); err != nil {
+		e.logf("recover retry batches: %v", err)
+		readiness = "recovery_failed"
+	}
 	e.restoreDeferredPublications()
 
 	settings, err := e.store.LoadSettings()
@@ -474,6 +487,9 @@ func (e *Engine) runningAttempts() []*runningAttempt {
 func (e *Engine) beginShutdown() {
 	e.shutdown = true
 	e.stopReplies()
+	if e.batchTimer != nil {
+		e.batchTimer()
+	}
 	if e.readStop != nil {
 		e.readStop()
 	}
