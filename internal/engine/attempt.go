@@ -251,10 +251,6 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		var rejected []state.RecheckKey
 		for k := range result.rejected {
 			rejected = append(rejected, k)
-			if draft.ReplyRequests == nil {
-				draft.ReplyRequests = map[string]int64{}
-			}
-			draft.ReplyRequests[k.FindingID] = k.GroupID
 		}
 		if stale {
 			draft.Status = store.DraftStale
@@ -268,6 +264,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 		checked.closedRequests = result.closedRequests
 		replies := e.reviewReplies(checked, draft, consumed)
+		// Rejected evidence alone does not reserve a normal resolved reply slot.
+		for _, reply := range replies {
+			if reply.Reply == nil {
+				continue
+			}
+			if draft.ReplyRequests == nil {
+				draft.ReplyRequests = make(map[string]int64)
+			}
+			draft.ReplyRequests[reply.Reply.FindingID] = reply.Reply.RequestID
+		}
 		if err := e.book.SaveDraftWithReplies(&draft, ev, consumed, unread, replies, rejected...); err != nil {
 			outcome = state.OutcomeFailed
 			errClass = policy.ErrClassInternal

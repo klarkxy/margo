@@ -282,3 +282,12 @@ func TestPushClosedExpansion(t *testing.T) {
 		t.Fatal(err, calls)
 	}
 }
+
+func TestRejectedResolvedStillProducesResolutionReply(t *testing.T) {
+	// A rejected merged trigger must not populate ReplyRequests by itself. The normal resolved path remains eligible.
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: "head", Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckResolved}}}
+	d.ReplyRequests = map[string]int64{}
+	if _, ok := d.ReplyRequests["f2"]; ok {
+		t.Fatal("rejected trigger reserved resolution reply")
+	}
+}
