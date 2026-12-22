@@ -192,6 +192,14 @@ func (e *Engine) Cancel(ctx context.Context, k state.PRKey) error {
 		if pr := e.prs[k]; pr != nil && pr.obs != nil {
 			head = pr.obs.HeadSHA
 		}
+		if pr := e.prs[k]; pr != nil && pr.running != nil && pr.running.target != nil && pr.running.cause == "" {
+			if err := e.book.CancelRecheck(k, targetKey(pr.running.target.request)); err != nil {
+				return err
+			}
+			pr.running.cause = causeUserCanceled
+			pr.running.cancel()
+			return nil
+		}
 		if err := e.book.CancelRequest(k, head); err != nil {
 			e.logf("cancel %s: %v", k, err)
 			return err

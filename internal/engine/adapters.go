@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
@@ -34,6 +35,14 @@ type RunnerExecutor struct {
 func (x RunnerExecutor) PreflightClient() *gh.Client { return x.githubClient() }
 
 func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, progress func(Progress)) ExecResult {
+	return x.prepare(ctx, cfg, a, progress, nil)
+}
+
+func (x RunnerExecutor) RunRecheck(ctx context.Context, cfg store.Config, a Attempt, q followup.Recheck) ExecResult {
+	return x.prepare(ctx, cfg, a, func(Progress) {}, &q)
+}
+
+func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt, progress func(Progress), target *followup.Recheck) ExecResult {
 	pj := &perf.Job{}
 	var untrack func()
 	if x.Sampler != nil {
@@ -62,6 +71,7 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 		OnFailover:        x.OnFailover,
 	}
 	req := runner.PRRequest{
+		Target: target, Pending: a.Pending, RefreshPending: a.RefreshPending,
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan, PTC: a.Params.PTC,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
@@ -71,6 +81,7 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 	req.MaxLines = requestMaxLines(cfg, a)
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
+		Rechecks:     result.Review.Rechecks,
 		Model:        result.Model,
 		ModelSource:  result.ModelSource,
 		LogDir:       result.Review.LogDir,
@@ -82,6 +93,7 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 	if err == nil && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
 		draft := result.Draft
 		out.Draft = &draft
+		out.RecheckInput = append([]followup.Recheck{}, result.RecheckInput...)
 	}
 	if hasUsage(result.Review.Usage) {
 		out.Usage = &state.Usage{

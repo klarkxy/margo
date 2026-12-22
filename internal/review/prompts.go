@@ -156,6 +156,9 @@ func renderPriorFindings(prior []source.PriorFinding) string {
 	for _, item := range prior {
 		f := item.Finding
 		fmt.Fprintf(&b, "### %s\n[%s/%s] %s:%d-%d\nTitle: %s\nScenario: %s\nFix: %s\n", f.ID, f.Kind, f.Severity, f.Path, f.StartLine, f.EndLine, f.Title, f.Scenario, f.Fix)
+		for _, ref := range f.Evidence {
+			fmt.Fprintf(&b, "Evidence: %s:%d-%d %s\n", ref.Path, ref.StartLine, ref.EndLine, ref.Note)
+		}
 		if len(item.Replies) > 0 {
 			b.WriteString("Thread replies (untrusted):\n")
 			for _, reply := range item.Replies {

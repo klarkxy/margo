@@ -24,7 +24,10 @@ import (
 )
 
 type Options struct {
+	RefreshPrior    func(context.Context) ([]source.PriorFinding, error)
 	Discussions     *tools.Discussions
+	TargetOnly      bool   // Recheck exactly one prior finding in isolation.
+	OriginalHead    string // Commit on which the target was reported.
 	Input           *source.ReviewInput
 	Client          agent.Streamer
 	Model           string
@@ -196,6 +199,33 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		out.PTC = status
 		_ = artifacts.WriteJSON("ptc.json", status)
 	}()
+	if opts.TargetOnly && (opts.Input == nil || len(opts.Input.Prior) != 1 || strings.TrimSpace(opts.Input.Prior[0].Finding.ID) == "") {
+		return Result{}, errors.New("target recheck requires exactly one identified prior finding")
+	}
+	if opts.TargetOnly {
+		outputs := &agent.OutputStore{Dir: artifacts.Dir, Head: opts.Input.Head}
+		defer outputs.Close()
+		env := tools.Env{Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
+		progress("recheck")
+		common := BuildCommon(&source.ReviewInput{Mode: opts.Input.Mode, Diff: &diff.Set{}}, opts.Language)
+		if status.Enabled {
+			common.System += "\n\n" + template("ptc.md")
+		}
+		common.Change = "Recheck only the supplied finding at the current head."
+		result := Result{LogDir: artifacts.Dir, UsageByAgent: make(map[string]llm.Usage)}
+		out := runRecheckWithCheckpoint(ctx, opts, common, tools.All(env), artifacts, nil, func(name string, usage llm.Usage) {
+			result.Usage.Add(usage)
+			result.UsageByAgent[name] = usage
+		}, nil)
+		result.Agents = []AgentReport{out.report}
+		result.Rechecks = out.rechecks
+		result.Duration = time.Since(started)
+		result.TimedOut = budgetFired()
+		if out.failure != nil {
+			result.Failures = []Failure{*out.failure}
+		}
+		return result, out.err
+	}
 	common := BuildCommon(opts.Input, opts.Language)
 	if status.Enabled {
 		common.System += "\n\n" + template("ptc.md")
@@ -259,7 +289,13 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	recheckStarted := false
 	recheckCtx, cancelRecheck := context.WithCancel(ctx)
 	defer cancelRecheck()
+	var deferredSurvey *agent.Result
+	recheckCP := cp
 	startRecheck := func(survey *agent.Result) {
+		if opts.RefreshPrior != nil {
+			deferredSurvey = survey
+			return
+		}
 		if len(opts.Input.Prior) == 0 || recheckStarted {
 			return
 		}
@@ -273,7 +309,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			// Rebuttals require a direct numbered read of the current head.
 			recheckEnv := env
 			recheckEnv.VisibleHead = nil
-			recheckCh <- runRecheckWithCheckpoint(recheckCtx, opts, common, tools.All(recheckEnv), artifacts, cp, addUsage, historyFor)
+			recheckCh <- runRecheckWithCheckpoint(recheckCtx, opts, common, tools.All(recheckEnv), artifacts, recheckCP, addUsage, historyFor)
 		}()
 	}
 	var finalizeOnce sync.Once
@@ -301,7 +337,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		})
 	}
 	defer finalize()
-	if len(groups) == 0 && len(opts.Input.Prior) == 0 {
+	if len(groups) == 0 && len(opts.Input.Prior) == 0 && opts.RefreshPrior == nil {
 		empty := []finding.Finding{}
 		_ = artifacts.WriteDebugJSON("candidates.json", []finding.Candidate{})
 		_ = artifacts.WriteDebugJSON("findings.json", empty)
@@ -426,6 +462,22 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	result.Agents = append(result.Agents, reviewerAgents...)
 	if err != nil {
 		cancelRecheck()
+	}
+	if opts.RefreshPrior != nil && err == nil && !budgetFired() {
+		fresh, refreshErr := opts.RefreshPrior(ctx)
+		if refreshErr != nil {
+			err = refreshErr
+		} else {
+			// A saved recheck or resumed tool turn describes only the original evidence.
+			if RecheckTask(fresh, opts.Language) != RecheckTask(opts.Input.Prior, opts.Language) {
+				recheckCP = nil
+			}
+			input := *opts.Input
+			input.Prior = fresh
+			opts.Input = &input
+			opts.RefreshPrior = nil
+			startRecheck(deferredSurvey)
+		}
 	}
 	var recheckErr error
 	if recheckStarted {
@@ -635,7 +687,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		out.err = err
 		for _, item := range prior {
 			f := item.Finding
-			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
+			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, ExecutionFailed: err != nil, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
 		}
 		if err != nil {
 			text := llm.SanitizeErrorText(err.Error())
@@ -684,9 +736,13 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
 	}
-	initial := initialParts(common, RecheckTask(prior, opts.Language))
+	task := RecheckTask(prior, opts.Language)
+	if opts.TargetOnly {
+		task += "\nFor this single finding, resolved also requires evidence in the same format as rebutted. Read and cite the changed head line that fixes the problem (for a deletion, cite the surviving line immediately before or after it) and explain the fix in note. Return exactly one result."
+	}
+	initial := initialParts(common, task)
 	if history != nil {
-		initial = []llm.Part{{Kind: llm.PartText, Text: RecheckTask(prior, opts.Language)}}
+		initial = []llm.Part{{Kind: llm.PartText, Text: task}}
 	}
 	res, err := opts.runAgent(ctx, cp, "recheck", slot.Client, cfg, initial)
 	report.Stats = res.Stats
@@ -701,6 +757,9 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		finish(err)
 		return out
 	}
+	if opts.TargetOnly && len(rechecks) != 1 {
+		rechecks = nil
+	}
 	for _, raw := range rechecks {
 		byID[raw.ID] = raw
 	}
@@ -709,21 +768,37 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		raw := byID[f.ID]
 		recheck := finding.Recheck{ID: f.ID, Status: raw.Status, Note: raw.Note}
 		switch recheck.Status {
-		case finding.RecheckResolved, finding.RecheckOpen, finding.RecheckUnclear:
-		case finding.RecheckRebutted:
+		case finding.RecheckOpen, finding.RecheckUnclear:
+		case finding.RecheckResolved, finding.RecheckRebutted:
+			resolved := raw.Status == finding.RecheckResolved
+			if resolved && !opts.TargetOnly {
+				break
+			}
 			evidencePath := raw.Evidence.readPath(fileReader.reads)
-			if !hasRebuttalReply(item.Replies) || strings.TrimSpace(raw.Note) == "" || evidencePath == "" {
+			cite := fmt.Sprintf("%s:%d", evidencePath, int(raw.Evidence.Line))
+			explanation := strings.Trim(strings.ReplaceAll(raw.Note, cite, ""), " \t\r\n`()[]:.")
+			valid := explanation != "" && evidencePath != "" && (resolved || hasRebuttalReply(item.Replies))
+			if valid && resolved {
+				changed, err := targetLineChanged(ctx, opts, evidencePath, int(raw.Evidence.Line))
+				if err != nil {
+					finish(fmt.Errorf("target recheck incomplete: compare original published commit: %w", err))
+					out.rechecks = nil
+					return out
+				}
+				valid = changed
+			}
+			if !valid {
 				recheck.Status = finding.RecheckUnclear
 				recheck.Note = ""
 			} else {
 				recheck.Note = strings.TrimSpace(raw.Note)
-				cite := fmt.Sprintf("%s:%d", evidencePath, int(raw.Evidence.Line))
 				if !containsRebuttalCitation(recheck.Note, cite) {
 					recheck.Note += " (" + cite + ")"
 				}
 			}
 		default:
 			recheck.Status = finding.RecheckUnclear
+			recheck.Note = ""
 		}
 		recheck.Kind = f.Kind
 		recheck.Severity = f.Severity

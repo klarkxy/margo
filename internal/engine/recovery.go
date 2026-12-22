@@ -12,7 +12,7 @@ const readHeldClass policy.ErrorClass = "github_read_held"
 
 // A wire-time denial finishes the journal entry but leaves the previous retry sequence intact.
 func (e *Engine) refundHeldStart(v *AttemptView) {
-	if v.Trigger != policy.TriggerWatch {
+	if v.Trigger != policy.TriggerWatch && v.Trigger != triggerRecheck {
 		return
 	}
 	for i, at := range e.watchStarts {

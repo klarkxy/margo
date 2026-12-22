@@ -444,6 +444,9 @@ type Recheck struct {
 	Path      string   `json:"path"`
 	StartLine int      `json:"start_line"`
 	EndLine   int      `json:"end_line"`
+
+	// ExecutionFailed marks a synthetic unclear result after a failed agent run.
+	ExecutionFailed bool `json:"execution_failed,omitempty"`
 }
 
 func BaseID(id string) string {

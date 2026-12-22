@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/review"
@@ -37,21 +39,25 @@ type PRProber interface {
 var ErrStopped = errors.New("engine stopped")
 
 type Attempt struct {
-	Preflight    *gh.PR
-	ExpectedHead string
-	ID           string
-	PR           state.PRKey
-	Head         string
-	Trigger      policy.Trigger
-	Retry        int
-	RequestID    string
-	Params       state.ReviewParams
-	Gen          uint64
+	RefreshPending func(context.Context) ([]followup.Recheck, error)
+	Preflight      *gh.PR
+	Pending        []followup.Recheck
+	ExpectedHead   string
+	ID             string
+	PR             state.PRKey
+	Head           string
+	Trigger        policy.Trigger
+	Retry          int
+	RequestID      string
+	Params         state.ReviewParams
+	Gen            uint64
 }
 
 type Progress struct{ Stage, Head string }
 
 type ExecResult struct {
+	RecheckInput []followup.Recheck
+	Rechecks     []finding.Recheck
 	Draft        *store.Draft
 	Usage        *state.Usage
 	Perf         *state.Perf
@@ -111,18 +117,21 @@ const (
 )
 
 type runningAttempt struct {
-	version   pullVersion
-	attempt   Attempt
-	cancel    context.CancelFunc
-	startedAt time.Time
-	stage     string
-	stageAt   time.Time
-	cause     cancelCause
-	causeCtx  context.Context
+	awaitingHandoff bool
+	target          *targetJob
+	version         pullVersion
+	attempt         Attempt
+	cancel          context.CancelFunc
+	startedAt       time.Time
+	stage           string
+	stageAt         time.Time
+	cause           cancelCause
+	causeCtx        context.Context
 }
 
 type prState struct {
 	refreshChecks       bool
+	rechecks            []followup.Recheck
 	recovery            *recoveryPlan
 	observationSeq      uint64
 	explicitProbeSeq    uint64

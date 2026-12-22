@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
@@ -15,6 +16,7 @@ import (
 // RecheckStatus is a snapshot, not a reservation. The actor must check the
 // gate again when taking a worker slot. No whole-PR attempt is created here.
 type RecheckStatus struct {
+	Result  *finding.Recheck
 	Request followup.Recheck
 	Reason  policy.Reason
 	RetryAt time.Time
@@ -42,6 +44,13 @@ func (e *Engine) RecheckByComment(ctx context.Context, key state.PRKey, id int64
 
 func (e *Engine) recheckStatus(q followup.Recheck, viewer int64) RecheckStatus {
 	status := RecheckStatus{Request: q, Reason: policy.ReasonNotWatched}
+	if len(q.Triggers) > 0 {
+		if result, ok := e.book.RecheckResult(q.PR, targetKey(q)); ok {
+			status.Result = &result
+			status.Reason = "completed"
+			return status
+		}
+	}
 	pr := e.prs[q.PR]
 	if e.shutdown || e.recoveryFailed || pr == nil || pr.obs == nil || pr.obs.State != "open" {
 		return status
@@ -58,7 +67,14 @@ func (e *Engine) recheckStatus(q followup.Recheck, viewer int64) RecheckStatus {
 	if !e.monitorsReplies(q.PR.FullName()) {
 		return status
 	}
-	if !strings.EqualFold(pr.obs.HeadSHA, q.Head) {
+	head := q.Head
+	if !strings.EqualFold(pr.obs.HeadSHA, head) {
+		key := q.Key()
+		if row, ok := e.book.RecheckTarget(q.PR, key); ok {
+			head = row.RecheckHead(key)
+		}
+	}
+	if !strings.EqualFold(pr.obs.HeadSHA, head) {
 		status.Reason = policy.ReasonVerificationPending
 		return status
 	}

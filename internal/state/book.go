@@ -278,33 +278,42 @@ func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, b
 }
 
 func (b *Book) SaveDraft(d *store.Draft) error {
-	return b.saveDraftWithFinish(d, nil)
+	return b.saveDraftWithFinish(d, nil, nil, nil)
+}
+
+func (e AttemptEvent) isSuccessfulFinish() bool {
+	return e.Ev == EvFinished && e.ID != "" && !e.At.IsZero() && e.Outcome == OutcomeSucceeded
 }
 
 // SaveDraftWithAttemptFinish commits a successful draft and its journal handoff
 // in the same PR document. Recovery can replay an unacknowledged handoff.
-func (b *Book) SaveDraftWithAttemptFinish(d *store.Draft, finish AttemptEvent) error {
-	if finish.Ev != EvFinished || finish.ID == "" || finish.At.IsZero() || finish.Outcome != OutcomeSucceeded {
-		return fmt.Errorf("invalid draft completion event")
-	}
-	return b.saveDraftWithFinish(d, &finish)
+func (b *Book) SaveDraftWithAttemptFinish(d *store.Draft, finish AttemptEvent, consumed ...RecheckKey) error {
+	return b.SaveDraftWithRecheckHandoff(d, finish, consumed, nil)
 }
 
-func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent) error {
+// SaveDraftWithRecheckHandoff records unread closed-group expansions alongside the draft.
+func (b *Book) SaveDraftWithRecheckHandoff(d *store.Draft, finish AttemptEvent, consumed, unread []RecheckKey) error {
+	if !finish.isSuccessfulFinish() {
+		return fmt.Errorf("invalid draft completion event")
+	}
+	return b.saveDraftWithFinish(d, &finish, consumed, unread)
+}
+
+func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey) error {
 	if d == nil {
 		return fmt.Errorf("draft is nil")
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	saved := cloneDraft(*d)
-	if err := b.saveDraft(&saved, finish); err != nil {
+	if err := b.saveDraft(&saved, finish, consumed, unread); err != nil {
 		return err
 	}
 	*d = saved
 	return nil
 }
 
-func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent) error {
+func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey) error {
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = b.now()
 	}
@@ -366,6 +375,13 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent) error {
 			}
 		}
 	}
+	if finish != nil {
+		doc.consumeRechecks(consumed, unread...)
+		doc.handoffRechecks(d, unread)
+		if len(d.PendingRechecks) == 0 {
+			finish.Publish = nil
+		}
+	}
 	replaced := false
 	for i := range doc.Drafts {
 		if doc.Drafts[i].ID == d.ID {
@@ -379,12 +395,9 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent) error {
 	}
 	sortDocDrafts(doc)
 	if finish != nil {
-		if doc.PendingAttemptFinishes == nil {
-			doc.PendingAttemptFinishes = make(map[string]AttemptEvent)
-		}
 		finish.PR = key.String()
 		finish.DraftID = d.ID
-		doc.PendingAttemptFinishes[finish.ID] = *finish
+		doc.stageAttemptFinish(*finish)
 	}
 	tx.dirty[key] = true
 	if err := tx.commit(); err != nil {
@@ -394,8 +407,14 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent) error {
 	return nil
 }
 
-// PendingAttemptFinishes returns committed drafts whose completion journal write
-// may not have completed. The journal is reconciled before scheduling starts.
+func (doc *PRDoc) stageAttemptFinish(finish AttemptEvent) {
+	if doc.PendingAttemptFinishes == nil {
+		doc.PendingAttemptFinishes = make(map[string]AttemptEvent)
+	}
+	doc.PendingAttemptFinishes[finish.ID] = finish
+}
+
+// PendingAttemptFinishes returns draft and recheck completions awaiting journal acknowledgment.
 func (b *Book) PendingAttemptFinishes() []AttemptEvent {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -445,6 +464,10 @@ func (b *Book) ClaimDraft(id string) (store.Draft, string, error) {
 	_, doc, idx := b.findDraft(id)
 	if doc != nil {
 		draft := doc.Drafts[idx]
+		// Existing intents must remain available for receipt reconciliation.
+		if draft.Status == store.DraftOpen && draft.PublishIntent == nil && len(draft.PendingRechecks) > 0 {
+			return store.Draft{}, "", fmt.Errorf("%w: %s", store.ErrRecheckPending, id)
+		}
 		c, claimed := b.claims[id]
 		active := claimed && c.at >= reclaimBefore
 		if (draft.Status == store.DraftOpen || draft.PublishIntent != nil) && !active {
@@ -652,6 +675,9 @@ func (b *Book) BeginPublish(id, token string, intent store.PublishIntent) (store
 	}
 	if draft.Status != store.DraftOpen || draft.Posted != nil {
 		return store.PublishIntent{}, store.ErrDraftNotOpen
+	}
+	if len(draft.PendingRechecks) > 0 {
+		return store.PublishIntent{}, fmt.Errorf("%w: %s", store.ErrRecheckPending, id)
 	}
 	doc := b.docs[key]
 	pendingID := ""

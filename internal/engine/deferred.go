@@ -21,6 +21,7 @@ const PublicationDeferred = "deferred"
 // Engine-side reason codes for an automatic publication that policy does not
 // name. They travel in Publication.Reason next to the policy.Reason codes.
 const (
+	ReasonRecheckPending   = "recheck_pending"
 	ReasonShutdown         = "shutdown"
 	ReasonHeadChanged      = "head_changed"
 	ReasonDraftHandled     = "draft_handled"
@@ -126,7 +127,7 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 	for _, id := range slices.Sorted(maps.Keys(e.deferred)) {
 		d := e.deferred[id]
 		pr := e.prs[d.key]
-		if pr == nil || pr.publishing || pr.running != nil {
+		if pr == nil || pr.publishing {
 			continue
 		}
 		// Remote facts come first, so a confirmed closure is recorded as such
@@ -178,7 +179,7 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		}
 		// A cold start has no observation yet. Wait for the first poll
 		// instead of reading the missing observation as a lost scope.
-		if pr.obs == nil {
+		if pr.obs == nil || pr.running != nil {
 			continue
 		}
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), d.trigger)
@@ -187,6 +188,9 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 				continue
 			}
 			e.abandonDeferred(pr, id, d, string(reason))
+			continue
+		}
+		if len(draft.PendingRechecks) > 0 {
 			continue
 		}
 		if view := e.attempts[id]; view != nil && view.Publish != nil && view.Publish.RetryAt.After(now) {

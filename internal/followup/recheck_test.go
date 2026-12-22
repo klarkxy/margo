@@ -35,6 +35,23 @@ func TestRecheckMergeWindow(t *testing.T) {
 	}
 }
 
+func TestRecheckLateGroup(t *testing.T) {
+	var b Inbox
+	thread := Thread{PR: state.NewPRKey("o", "r", 7), RootID: 9}
+	at := time.Now().UTC()
+	for _, id := range []int64{8, 1, 4} {
+		b.enqueue(thread, "head", Trigger{CommentID: id, UpdatedAt: at.Add(time.Duration(id) * time.Minute)})
+	}
+	q, ok := b.Request(4)
+	if !ok || q.ID != 8 || q.Key().CommentID != 8 {
+		t.Fatalf("late reply picked wrong group or version: %+v", q)
+	}
+	b.enqueue(thread, "head", Trigger{CommentID: 11, UpdatedAt: at.Add(11 * time.Minute)})
+	if len(b.Rechecks) != 3 {
+		t.Fatal("late replies expanded merge window")
+	}
+}
+
 func TestRecheckPageGap(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

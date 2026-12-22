@@ -1518,3 +1518,15 @@ func TestPlannerFallbackDirectionFailureFallsBackToGroups(t *testing.T) {
 		t.Fatalf("expected reviewer-d1 failed then reviewer-g1 succeeded, agents=%+v", result.Agents)
 	}
 }
+
+func TestRecheckBudgetBeforeRefresh(t *testing.T) {
+	input := timeoutTestInput(t)
+	input.Prior = []source.PriorFinding{{Finding: finding.Finding{ID: "f2"}}}
+	res, err := Run(t.Context(), Options{Input: input, Client: &selectiveBlockStreamer{}, Model: "fake", Plan: "groups", Timeout: 500 * time.Millisecond, Artifacts: &Artifacts{Dir: t.TempDir()}, RefreshPrior: func(context.Context) ([]source.PriorFinding, error) {
+		t.Error("unexpected refresh after budget expired")
+		return input.Prior, nil
+	}})
+	if err != nil || !res.TimedOut || len(res.Findings) != 1 || len(res.Rechecks) != 0 {
+		t.Fatalf("partial result: timedOut=%v findings=%d rechecks=%v err=%v", res.TimedOut, len(res.Findings), res.Rechecks, err)
+	}
+}

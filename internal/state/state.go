@@ -133,8 +133,9 @@ type Request struct {
 
 type FindingEntry struct {
 	store.PRFinding
-	UpdatedAt    time.Time `json:"updated_at"`
-	LastReviewID int64     `json:"last_review_id,omitempty"`
+	UpdatedAt    time.Time     `json:"updated_at"`
+	LastReviewID int64         `json:"last_review_id,omitempty"`
+	Recheck      *recheckState `json:"recheck,omitempty"`
 }
 
 type PRDoc struct {

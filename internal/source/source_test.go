@@ -354,6 +354,18 @@ func TestPrepareWorktreeAllowsRawRecordsWithoutTextconvHunks(t *testing.T) {
 	}
 }
 
+func TestTargetReviewPaths(t *testing.T) {
+	raw := strings.Join([]string{":100644 100644 0000000 0000000 R100", ".env.old", "config.txt", ":100644 100644 0000000 0000000 M", "public.txt", ""}, "\x00")
+	set, err := parseReviewPaths(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := ReviewInput{Diff: set}
+	if len(set.Files) != 1 || len(set.Reviewed()) != 0 || strings.Join(input.SensitivePaths(), ",") != ".env.old,config.txt" {
+		t.Fatal(set.Files)
+	}
+}
+
 func TestParseReviewDiffDistinguishesSharedDestinationsAndDeduplicatesSensitivePaths(t *testing.T) {
 	raw := strings.Join([]string{
 		":100644 100644 0000000 0000000 T", ".env.type",

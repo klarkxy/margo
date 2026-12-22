@@ -13,16 +13,21 @@ import (
 const replyInterval = 5 * time.Minute
 
 type replySchedule struct {
-	timer   func() bool
-	cancel  context.CancelFunc
-	epoch   uint64
-	viewer  int64
-	enabled time.Time
+	writing    map[string]bool
+	afterWrite []func()
+	timer      func() bool
+	cancel     context.CancelFunc
+	epoch      uint64
+	viewer     int64
+	enabled    time.Time
 }
 
 func (e *Engine) stopReplies() {
 	r := &e.replies
 	r.epoch++
+	for _, pr := range e.prs {
+		pr.rechecks = nil
+	}
 	if r.timer != nil {
 		r.timer()
 		r.timer = nil
@@ -83,11 +88,16 @@ func (e *Engine) startReplies() {
 	}
 	ctx, cancel := context.WithCancel(gh.WithReadLimits(e.readContext(e.bgCtx), 30*time.Second, e.clock.Now))
 	r.cancel = cancel
+	// Reserve before launching the writer. It must be able to finish without
+	// waiting for an actor turn, even while background work is draining.
+	r.writing = monitored
 	e.bgWG.Add(1)
 	go func() {
 		defer e.bgWG.Done()
 		defer cancel()
 		repos := followup.Registered(e.book, viewer, func(k state.PRKey) bool { return monitored[k.FullName()] && !closed[k] })
+		queued := make(map[state.PRKey][]followup.Recheck)
+		failures := make(map[string]string)
 		for repo, idx := range repos {
 			if ctx.Err() != nil || c.ViewerID(login) != viewer {
 				break
@@ -96,15 +106,40 @@ func (e *Engine) startReplies() {
 			if err == nil {
 				err = followup.QueueRechecks(ctx, e.store, e.book, c, login, repo, idx)
 			}
+			if b, loadErr := followup.LoadInbox(e.store, c.BaseURL, viewer, repo); loadErr == nil {
+				for _, q := range b.Rechecks {
+					if !closed[q.PR] && q.PR.FullName() == repo && len(q.Triggers) > 0 {
+						queued[q.PR] = append(queued[q.PR], q)
+					}
+				}
+			}
 			if err != nil && ctx.Err() == nil {
 				code := gh.ReadErrorCode(err)
-				e.send(func() { e.logf("reply discovery %s: %s", repo, code) })
+				failures[repo] = code
 				if code == "rate_limited" || c.ReadBlockedUntil("core").After(e.clock.Now()) {
 					break
 				}
 			}
 		}
 		e.send(func() {
+			for repo, code := range failures {
+				e.logf("reply discovery %s: %s", repo, code)
+			}
+			flush := r.afterWrite
+			r.writing, r.afterWrite = nil, nil
+			if epoch == r.epoch && c.ViewerID(login) == viewer {
+				for k, requests := range queued {
+					if pr := e.prs[k]; pr != nil {
+						pr.rechecks = requests
+					}
+				}
+			}
+			for _, finish := range flush {
+				finish()
+			}
+			// Resume due full reviews first, including those whose poll produced no commands.
+			e.dispatch(e.clock.Now())
+			e.publishSnapshot("")
 			r.cancel = nil
 			if r.timer == nil && !e.discovery.awaitingCoverage {
 				e.startReplies()

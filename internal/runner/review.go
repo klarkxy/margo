@@ -17,7 +17,10 @@ import (
 )
 
 type ReviewOptions struct {
+	RefreshPrior      func(context.Context) ([]source.PriorFinding, error)
 	Discussions       *tools.Discussions
+	TargetOnly        bool
+	OriginalHead      string
 	Model             string
 	Effort            string
 	EffortSource      string
@@ -99,7 +102,9 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		return review.Result{}, err
 	}
 	cpStore := opts.Checkpoints
-	if cpStore == nil {
+	if opts.TargetOnly {
+		cpStore = nil
+	} else if cpStore == nil {
 		if defaultStore, cerr := review.NewDefaultCheckpointStore(); cerr == nil {
 			cpStore = defaultStore
 		}
@@ -208,6 +213,9 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				lang = cfg.Language
 			}
 			res, err := review.Run(ctx, review.Options{
+				TargetOnly:      opts.TargetOnly,
+				RefreshPrior:    opts.RefreshPrior,
+				OriginalHead:    opts.OriginalHead,
 				Input:           input,
 				Discussions:     opts.Discussions,
 				Client:          resolved.Client,

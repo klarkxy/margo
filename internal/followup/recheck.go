@@ -1,13 +1,11 @@
 package followup
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/state"
@@ -16,16 +14,18 @@ import (
 // The first reply ID identifies the request within a viewer's repository inbox.
 // A trigger's text is evidence only. It never supplies review parameters.
 type Recheck struct {
+	PendingFrom              int64 `json:",omitempty"`
 	ID, RootID               int64
 	PR                       state.PRKey
 	FindingID, DraftID, Head string
 	Triggers                 []Trigger
 }
 
-type Trigger struct {
-	CommentID, AuthorID int64
-	UpdatedAt           time.Time
-	Body, Reason        string
+type Trigger = state.RecheckTrigger
+
+func (q Recheck) Key() state.RecheckKey {
+	key := state.RecheckKey{PendingFrom: q.PendingFrom, GroupID: q.ID, FindingID: q.FindingID, DraftID: q.DraftID, RootID: q.RootID, Head: q.Head}
+	return key.WithTriggers(q.Triggers)
 }
 
 func (b Inbox) Request(commentID int64) (Recheck, bool) {
@@ -39,15 +39,37 @@ func (b Inbox) Request(commentID int64) (Recheck, bool) {
 	return Recheck{}, false
 }
 
-const mergeWindow = 5 * time.Minute
+func (q Recheck) withTrigger(t Trigger) Recheck {
+	q.Triggers = append(slices.Clone(q.Triggers), t)
+	return q
+}
+
+const mergeWindow = state.RecheckMergeWindow
+
+func (b *Inbox) mergeGroup(thread Thread, head string, t Trigger) *Recheck {
+	var group *Recheck
+	for i := range b.Rechecks {
+		q := &b.Rechecks[i]
+		if thread.retryOnly() && q.PendingFrom != thread.closedGroup {
+			continue
+		}
+		if len(q.Triggers) == 0 || q.RootID != thread.RootID || q.PR != thread.PR || q.Head != head || q.DraftID != thread.DraftID || q.FindingID != thread.Finding.ID {
+			continue
+		}
+		if slices.ContainsFunc(q.Triggers, func(old Trigger) bool { return t.UpdatedAt.Sub(old.UpdatedAt).Abs() >= mergeWindow }) {
+			continue
+		}
+		if group == nil || q.Key().CompareVersion(group.Key()) > 0 {
+			group = q
+		}
+	}
+	return group
+}
 
 func (b *Inbox) enqueue(thread Thread, head string, t Trigger) {
-	for i := len(b.Rechecks) - 1; i >= 0; i-- {
-		q := &b.Rechecks[i]
-		if len(q.Triggers) > 0 && q.RootID == thread.RootID && q.PR == thread.PR && q.Head == head && t.UpdatedAt.Sub(q.Triggers[0].UpdatedAt).Abs() < mergeWindow {
-			q.Triggers = append(q.Triggers, t)
-			return
-		}
+	if group := b.mergeGroup(thread, head, t); group != nil {
+		group.Triggers = append(group.Triggers, t)
+		return
 	}
 	b.Rechecks = append(b.Rechecks, Recheck{ID: t.CommentID, RootID: thread.RootID, PR: thread.PR, FindingID: thread.Finding.ID, DraftID: thread.DraftID, Head: head, Triggers: []Trigger{t}})
 }
@@ -70,7 +92,7 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 			continue
 		}
 		r := versions[len(versions)-1]
-		thread, ok := idx.Lookup(r.PullComment)
+		thread, ok := idx.lookupPending(r.PullComment)
 		if !ok || thread.PublisherID != viewer || thread.PR.FullName() != repo || thread.PR.Number != r.Number || r.ID != id {
 			continue
 		}
@@ -110,10 +132,7 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 			current[r.ID] = r
 		}
 		slices.SortFunc(rows, func(a, b gh.ReplyComment) int {
-			if n := a.UpdatedAt.Compare(b.UpdatedAt); n != 0 {
-				return n
-			}
-			return cmp.Compare(a.ID, b.ID)
+			return (state.RecheckKey{UpdatedAt: a.UpdatedAt, CommentID: a.ID}).CompareVersion(state.RecheckKey{UpdatedAt: b.UpdatedAt, CommentID: b.ID})
 		})
 		// Offset pagination can skip a live row after an earlier deletion. Share
 		// one probe per missing ID and retry from a fresh PR snapshot next poll.
@@ -142,7 +161,7 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 				continue
 			}
 			r := current[row.ID]
-			thread, ok := live.Lookup(r)
+			thread, ok := live.lookupPending(r)
 			delete(b.Pending, row.ID)
 			dirty = true
 			if !ok || r.InReplyToID != row.InReplyToID || r.Body != row.Body || r.AuthorID != row.AuthorID || row.CreatedAt.Before(b.Enabled) {
@@ -152,6 +171,37 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 			if !command {
 				continue
 			}
+			t := Trigger{CommentID: r.ID, AuthorID: r.AuthorID, UpdatedAt: row.UpdatedAt, Body: r.Body, Reason: reason}
+			var group *Recheck
+			var candidate Recheck
+			if thread.retryOnly() {
+				// The live PR determines authorization, but the pending reply belongs
+				// to the exact group that closed this thread, even after a push.
+				for i := range b.Rechecks {
+					q := &b.Rechecks[i]
+					if q.ID == thread.closedGroup && q.Head == thread.closedHead && q.PR == k && q.RootID == thread.RootID && q.DraftID == thread.DraftID && q.FindingID == thread.Finding.ID {
+						group = q
+						break
+					}
+				}
+				if group == nil {
+					continue
+				}
+				candidate = group.withTrigger(t)
+				if _, ok := book.RecheckTarget(k, candidate.Key()); !ok {
+					// Outside the closing group, batch only siblings from that same closure.
+					group = b.mergeGroup(thread, thread.closedHead, t)
+					if group != nil {
+						candidate = group.withTrigger(t)
+					} else {
+						candidate = Recheck{ID: t.CommentID, PendingFrom: thread.closedGroup, PR: k, RootID: thread.RootID,
+							DraftID: thread.DraftID, FindingID: thread.Finding.ID, Head: thread.closedHead, Triggers: []Trigger{t}}
+					}
+					if _, eligible := book.RecheckTarget(k, candidate.Key()); !eligible {
+						continue
+					}
+				}
+			}
 			allowed, err := c.CanRecheck(ctx, pr, r)
 			if err != nil {
 				b.Pending[row.ID] = []gh.ReplyComment{row}
@@ -159,7 +209,13 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 				continue
 			}
 			if allowed {
-				b.enqueue(thread, pr.HeadSHA, Trigger{CommentID: r.ID, AuthorID: r.AuthorID, UpdatedAt: row.UpdatedAt, Body: r.Body, Reason: reason})
+				if thread.retryOnly() && group == nil {
+					b.Rechecks = append(b.Rechecks, candidate)
+				} else if group != nil {
+					group.Triggers = append(group.Triggers, t)
+				} else {
+					b.enqueue(thread, pr.HeadSHA, t)
+				}
 			}
 		}
 	}
