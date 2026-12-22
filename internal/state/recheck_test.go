@@ -431,3 +431,47 @@ func TestBookRecheckClaimRace(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBookRecheckSiblingCoverage(t *testing.T) {
+	for _, mode := range []string{"newer late", "both read"} {
+		t.Run(mode, func(t *testing.T) {
+			b, k, key := recheckBook(t)
+			key.GroupID = key.CommentID
+			key = key.WithTriggers([]RecheckTrigger{{CommentID: key.GroupID, UpdatedAt: key.UpdatedAt}})
+			row, _ := b.RecheckTarget(k, key)
+			result := finding.Recheck{ID: key.FindingID, Status: finding.RecheckResolved}
+			if ok, err := b.ApplyRecheck(k, key, row, result, recheckFinish(k, key)); !ok || err != nil {
+				t.Fatal(ok, err)
+			}
+			sibling := func(id int64, delta time.Duration) RecheckKey {
+				q := key
+				q.PendingFrom, q.GroupID = key.GroupID, id
+				return q.WithTriggers([]RecheckTrigger{{CommentID: id, UpdatedAt: key.UpdatedAt.Add(delta)}})
+			}
+			a, z := sibling(28, 5*time.Minute), sibling(29, 11*time.Minute)
+			d := bookTestDraft()
+			d.HeadSHA = "H2"
+			finish := recheckFinish(k, z)
+			finish.ID, finish.Head = "push", d.HeadSHA
+			consumed, unread := []RecheckKey{a}, []RecheckKey{z}
+			if mode == "both read" {
+				consumed, unread = []RecheckKey{z}, nil
+				d.Rechecks = []finding.Recheck{result}
+			}
+			if err := b.SaveDraftWithRecheckHandoff(&d, finish, consumed, unread); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := OpenBook(b.store, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := reopened.RecheckTarget(k, a); ok {
+				t.Error("replayed 28")
+			}
+			target, ok := reopened.RecheckTarget(k, z)
+			if ok != (mode == "newer late") || ok && !target.BoundRecheck(z) {
+				t.Fatal("incorrect coverage of 29")
+			}
+		})
+	}
+}

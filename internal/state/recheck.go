@@ -121,6 +121,7 @@ func (k RecheckKey) CompareVersion(other RecheckKey) int {
 
 // A push can consume a newer trigger without producing a standalone result.
 type recheckState struct {
+	Covered     RecheckKey      `json:"covered,omitzero"`
 	AlsoApplied RecheckKey      `json:"also_applied,omitzero"`
 	Handoff     recheckHandoff  `json:"handoff,omitzero"`
 	AppliedHead string          `json:"applied_head,omitempty"`
@@ -221,6 +222,9 @@ func (doc *PRDoc) recheckIndex(key RecheckKey) int {
 				return -1
 			}
 		}
+		if row.Recheck != nil && row.Recheck.Covered == key {
+			return -1
+		}
 		// A pending reply can advance the maximum version or leave it unchanged.
 		// A pre-closure pending command outside the merge window keeps its own identity.
 		if row.ClosedByRecheck() {
@@ -308,7 +312,11 @@ func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result
 			doc.completeDraftRecheck(h, result)
 		}
 	}
-	row.Recheck = &recheckState{Consumed: key, Applied: key, AlsoApplied: also, Result: result}
+	next := &recheckState{Consumed: key, Applied: key, AlsoApplied: also, Result: result}
+	if r := row.Recheck; r != nil && r.Covered.CompareVersion(key) > 0 {
+		next.Covered = r.Covered
+	}
+	row.Recheck = next
 	if finish.Head != key.Head {
 		row.Recheck.AppliedHead = finish.Head
 	}
@@ -375,7 +383,7 @@ func (b *Book) CancelRecheck(k PRKey, key RecheckKey) error {
 	return tx.commit()
 }
 
-func (doc *PRDoc) consumeRechecks(keys []RecheckKey) {
+func (doc *PRDoc) consumeRechecks(keys []RecheckKey, unread ...RecheckKey) {
 	for _, key := range keys {
 		i := doc.recheckIndex(key)
 		if i < 0 {
@@ -384,6 +392,14 @@ func (doc *PRDoc) consumeRechecks(keys []RecheckKey) {
 		row := &doc.Findings[i]
 		if row.Recheck == nil {
 			row.Recheck = &recheckState{}
+		}
+		// Keep the closing snapshot eligible for handoff until the unread sibling runs.
+		if j := slices.IndexFunc(unread, func(q RecheckKey) bool { return q.FindingID == key.FindingID && doc.recheckIndex(q) == i }); j >= 0 {
+			pending := unread[j]
+			if key.PendingFrom != 0 && pending.PendingFrom == key.PendingFrom && pending.GroupID != key.GroupID {
+				row.Recheck.Covered = key
+			}
+			continue
 		}
 		row.Recheck.Consumed = key
 		row.Recheck.Handoff = recheckHandoff{}

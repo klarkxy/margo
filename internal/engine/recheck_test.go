@@ -55,7 +55,7 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			if n >= 27 {
 				permissionBarrier[0]()
 				probe := bobReads.Add(1)
-				if probe == 2 || (n == 29 && probe == 3) {
+				if probe == 2 || ((n == 29 || n == 30) && probe == 3) {
 					fmt.Fprint(w, `{`)
 					return
 				}
@@ -123,7 +123,7 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"third"}}`)
 				return
 			}
-			if n == 10 || (n >= 13 && n < 23 && n != 17) {
+			if (n == 30 && bobReads.Load() >= 3) || n == 10 || (n >= 13 && n < 23 && n != 17) {
 				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"next"}}`)
 				return
 			}
@@ -143,7 +143,10 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 		add(2, 0, 9, "root")
 		if n >= 23 {
 			delta := []time.Duration{299, 300, 360, 360}[min(n, 26)-23] * time.Second
-			w.Header().Set("Date", now.Add(7*time.Minute).Format(http.TimeFormat))
+			if n == 30 {
+				delta = 11 * time.Minute
+			}
+			w.Header().Set("Date", now.Add(max(7*time.Minute, delta+time.Minute)).Format(http.TimeFormat))
 			for _, r := range rows {
 				r["updated_at"] = now
 			}

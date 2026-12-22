@@ -251,15 +251,18 @@ func (e *Engine) refreshPending(ctx context.Context, pr *prState, ra *runningAtt
 // A draft based on an older snapshot must not close that thread.
 func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft) []state.RecheckKey {
 	var unread []state.RecheckKey
-	for _, q := range latestTargets(e.pendingRechecks(pr.key)) {
+	// Filter exact inputs before choosing a handoff: an older group can arrive last.
+	pending := slices.DeleteFunc(e.pendingRechecks(pr.key), func(q followup.Recheck) bool {
+		if slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == q.FindingID && r.ExecutionFailed }) {
+			return false
+		}
 		key := q.Key()
-		// A failed rechecker supplies a display placeholder for each prior.
-		// Bind the latest authorized evidence to this draft for a real retry.
+		return slices.ContainsFunc(a.Pending, func(p followup.Recheck) bool { return p.Key() == key })
+	})
+	for _, q := range latestTargets(pending) {
+		key := q.Key()
 		if slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == q.FindingID && r.ExecutionFailed }) {
 			unread = append(unread, key)
-			continue
-		}
-		if slices.ContainsFunc(a.Pending, func(p followup.Recheck) bool { return p.Key() == key }) {
 			continue
 		}
 		if !strings.EqualFold(q.Head, d.HeadSHA) {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/review"
@@ -393,4 +394,120 @@ func TestRecheckIndependentGroupH3(t *testing.T) {
 	}
 	expectNoPost(h)
 	h.expectNoStart()
+}
+
+func TestRecheckOlderAfterRefresh(t *testing.T) {
+	for _, status := range []string{finding.RecheckResolved, finding.RecheckRebutted} {
+		t.Run(status, func(t *testing.T) {
+			h, c, actor, scan := setupRecheckInbox(t, func() {})
+			e := h.engine
+			k := state.NewPRKey("o", "r", 7)
+			scan(0)
+			before := e.book.PublishedPR(k)
+			actor(func() { e.executor = targetExecutor{h.exec} })
+			scan(30)
+			first := h.awaitStarted()
+			queue := func(wantErr bool) {
+				idx := followup.Registered(e.book, 9, func(state.PRKey) bool { return true })[k.FullName()]
+				if err := followup.QueueRechecks(t.Context(), h.store, e.book, c, "me", k.FullName(), idx); (err != nil) != wantErr {
+					t.Fatalf("authorization retry: %v", err)
+				}
+			}
+			queue(true)
+			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
+			if err != nil || len(b.Pending[28]) != 1 || len(b.Pending[29]) != 1 {
+				t.Fatal("both replies must be pending", err)
+			}
+			if v := h.finishAndWait(first.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: status}}}); v.Outcome != state.OutcomeSucceeded {
+				t.Fatal(v)
+			}
+			queue(true)
+			actor(func() {
+				e.executor = h.exec
+				pr := e.prs[k]
+				pr.obs.HeadSHA = "next"
+				pr.obs.HeadSeenAt = h.clock.Now().Add(-time.Hour)
+				e.decideAndDispatch([]state.PRKey{k})
+			})
+			push := h.awaitStarted()
+			input, err := push.RefreshPending(t.Context())
+			if err != nil || len(input) != 1 || input[0].ID != 29 {
+				t.Fatal(input, err)
+			}
+			queue(false)
+			b, err = followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
+			old, ok := b.Request(28)
+			if err != nil || !ok || old.ID != 28 || old.PendingFrom != 25 {
+				t.Fatal(b.Rechecks, err)
+			}
+			actor(func() {
+				if len(e.pendingRechecks(k)) != 2 {
+					t.Error("expected both eligible before finish")
+				}
+			})
+			d := draftFor("o", "r", 7, "next")
+			d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen}}
+			v := h.finishAndWait(push.ID, ExecResult{Draft: d, RecheckInput: input})
+			h.cancel()
+			<-e.loopDone
+			e.bgWG.Wait()
+			r, book := recoverFinishForTest(t, h)
+			r.watcher = e.watcher
+			r.executor = targetExecutor{h.exec}
+			r.me = "me"
+			r.settings = e.settings
+			r.discovery.inventory = e.discovery.inventory
+			r.pr(k).obs = e.prs[k].obs
+			h.engine = r
+			ctx, cancel := context.WithCancel(t.Context())
+			go r.loop(ctx)
+			defer func() { cancel(); <-r.loopDone; r.bgWG.Wait() }()
+			row, ok := book.RecheckTarget(k, old.Key())
+			if !ok || !row.BoundRecheck(old.Key()) || row.RecheckHead(old.Key()) != "next" {
+				t.Fatal("older group lost after restart")
+			}
+			if _, ok := book.RecheckResult(k, old.Key()); ok {
+				t.Fatal("unread group credited")
+			}
+			if _, ok := book.RecheckTarget(k, input[0].Key()); ok {
+				t.Fatal("replayed checked group")
+			}
+			final := finding.Recheck{ID: "f2", Status: finding.RecheckOpen, Note: "checked 28"}
+			if err := r.call(ctx, func() error { r.startReplies(); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			retry := h.awaitStarted()
+			if retry.Head != "next" || retry.RequestID != "f2" {
+				t.Fatal(retry)
+			}
+			if err := r.call(ctx, func() error {
+				if r.pr(k).running.target.request.Key() != old.Key() {
+					t.Error("wrong retry evidence")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if done := h.finishAndWait(retry.ID, ExecResult{Rechecks: []finding.Recheck{final}}); done.Outcome != state.OutcomeSucceeded {
+				t.Fatal(done)
+			}
+			book, err = state.OpenBook(h.store, h.clock.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range b.Rechecks {
+				if _, ok := book.RecheckTarget(k, q.Key()); ok {
+					t.Fatalf("replay %d", q.ID)
+				}
+			}
+			saved, err := book.LoadDraft(v.DraftID)
+			if err != nil || len(saved.PendingRechecks) != 0 || len(saved.Rechecks) != 1 || saved.Rechecks[0] != final {
+				t.Fatal(saved, err)
+			}
+			after := book.PublishedPR(k)
+			if !reflect.DeepEqual(before.Drafts, after.Drafts) || !reflect.DeepEqual(before.Findings[0], after.Findings[0]) {
+				t.Fatal("baseline or blocker changed")
+			}
+		})
+	}
 }

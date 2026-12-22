@@ -376,7 +376,7 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 		}
 	}
 	if finish != nil {
-		doc.consumeRechecks(consumed)
+		doc.consumeRechecks(consumed, unread...)
 		doc.handoffRechecks(d, unread)
 		if len(d.PendingRechecks) == 0 {
 			finish.Publish = nil
