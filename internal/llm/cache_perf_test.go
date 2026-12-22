@@ -88,6 +88,7 @@ func TestAnthropicCacheBreakpointBudgetWithSurveyHistory(t *testing.T) {
 }
 
 func TestListMagpieModelsTTLCacheAndUnknownModelPenetration(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
 	ResetMagpieCache()
 	origTTL := magpieCacheTTL
 	magpieCacheTTL = 5 * time.Minute

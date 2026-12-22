@@ -437,23 +437,42 @@ func hasEndpoint(endpoints []string, want string) bool {
 	return false
 }
 
+func endpointForProtocol(protocol string) string {
+	switch protocol {
+	case ProtocolAnthropic:
+		return "/v1/messages"
+	case ProtocolOpenAIResponses:
+		return "/v1/responses"
+	case ProtocolOpenAIChat:
+		return "/v1/chat/completions"
+	default:
+		return ""
+	}
+}
+
+func protocolForEndpoint(endpoint string) string {
+	switch endpoint {
+	case "/v1/messages":
+		return ProtocolAnthropic
+	case "/v1/responses":
+		return ProtocolOpenAIResponses
+	case "/v1/chat/completions":
+		return ProtocolOpenAIChat
+	default:
+		return ""
+	}
+}
+
 func nativeProtocol(model string, endpoints []string) string {
 	if len(endpoints) == 0 {
 		return ""
 	}
-	if GuessProtocol(model) == ProtocolAnthropic && hasEndpoint(endpoints, "/v1/messages") {
-		return ProtocolAnthropic
+	if guessed := GuessProtocol(model); hasEndpoint(endpoints, endpointForProtocol(guessed)) {
+		return guessed
 	}
-	for _, candidate := range []struct {
-		endpoint string
-		protocol string
-	}{
-		{"/v1/responses", ProtocolOpenAIResponses},
-		{"/v1/messages", ProtocolAnthropic},
-		{"/v1/chat/completions", ProtocolOpenAIChat},
-	} {
-		if hasEndpoint(endpoints, candidate.endpoint) {
-			return candidate.protocol
+	for _, ep := range endpoints {
+		if protocol := protocolForEndpoint(ep); protocol != "" {
+			return protocol
 		}
 	}
 	return ""

@@ -276,6 +276,20 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 		if err != nil {
 			return nil, err
 		}
+	} else if provider.Protocol == "" && modelSettings.Protocol == "" && provider.Name == "magpie" {
+		if state, loadErr := store.LoadDoctorState(); loadErr == nil {
+			if cachedNative, ok := store.FindDoctorResult(state, provider.Name, modelID, protocol, doctorCacheMaxAge); ok && !DoctorResultHealthy(cachedNative) {
+				if probedProtocol, probedResults, probeErr := ProtocolForModel(ctx, provider, modelID); probeErr == nil {
+					if resolvedProtocol, failedNative, fellBack := ResolveNativeProtocol(protocol, probedProtocol, probedResults); fellBack {
+						warnings = append(warnings, fmt.Sprintf("magpie native_endpoints suggested %s, but doctor check failed (system=%v tools=%v); using %s", protocol, failedNative.SystemOK, failedNative.ToolsOK, resolvedProtocol))
+						protocol = resolvedProtocol
+						results = probedResults
+					}
+				} else {
+					warnings = append(warnings, fmt.Sprintf("magpie native_endpoints suggested %s (cached doctor check failed: system=%v tools=%v), and fallback probing failed: %v", protocol, cachedNative.SystemOK, cachedNative.ToolsOK, probeErr))
+				}
+			}
+		}
 	}
 	provider.Protocol = protocol
 	client := &Client{Provider: provider, UserAgent: "Margo/" + Version, IdleTimeout: 120 * time.Second}

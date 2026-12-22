@@ -144,3 +144,38 @@ func TestDoctorAccessErrorFailsDespiteSuccessfulModelProbe(t *testing.T) {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, &stdout, &stderr)
 	}
 }
+
+func TestDoctorFallsBackWhenNativeEndpointFailsCheck(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"klarkxy/grok-4.6","tool_call":true,"context_window":500000,"native_endpoints":["/v1/responses"]}]}`))
+	}))
+	defer server.Close()
+	cfg := store.DefaultConfig()
+	cfg.Model = "magpie/klarkxy/grok-4.6"
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie", BaseURL: server.URL}}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := store.SaveDoctorState(store.DoctorState{Results: []store.DoctorResult{
+		{Provider: "magpie", Model: "klarkxy/grok-4.6", Protocol: llm.ProtocolOpenAIResponses, SystemOK: false, ToolsOK: true, CacheOK: true, CheckedAt: now},
+		{Provider: "magpie", Model: "klarkxy/grok-4.6", Protocol: llm.ProtocolAnthropic, SystemOK: false, ToolsOK: true, CacheOK: false, CheckedAt: now},
+		{Provider: "magpie", Model: "klarkxy/grok-4.6", Protocol: llm.ProtocolOpenAIChat, SystemOK: true, ToolsOK: true, CacheOK: true, CheckedAt: now},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runDoctorIO([]string{"magpie/klarkxy/grok-4.6"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("doctor exit %d: stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "selected protocol: openai-chat (doctor fallback; magpie native_endpoints openai-responses failed check: system=false tools=true)") {
+		t.Fatalf("unexpected doctor output:\n%s", out)
+	}
+}

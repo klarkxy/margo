@@ -13,6 +13,8 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+const doctorCacheMaxAge = 7 * 24 * time.Hour
+
 var allProtocols = []string{ProtocolAnthropic, ProtocolOpenAIResponses, ProtocolOpenAIChat}
 
 type completion struct {
@@ -219,6 +221,37 @@ func chooseProtocol(model string, results []store.DoctorResult) string {
 	return best
 }
 
+func DoctorResultHealthy(r store.DoctorResult) bool {
+	return r.SystemOK && r.ToolsOK
+}
+
+func findDoctorResultByProtocol(results []store.DoctorResult, protocol string) (store.DoctorResult, bool) {
+	for i := len(results) - 1; i >= 0; i-- {
+		if results[i].Protocol == protocol {
+			return results[i], true
+		}
+	}
+	return store.DoctorResult{}, false
+}
+
+// ResolveNativeProtocol chooses between a native_endpoints protocol and doctor
+// probe results. It keeps native unless doctor explicitly recorded a failure
+// (system or tools) for native and found a strictly higher-scoring alternative.
+func ResolveNativeProtocol(native, selected string, results []store.DoctorResult) (string, store.DoctorResult, bool) {
+	if native == "" {
+		return selected, store.DoctorResult{}, false
+	}
+	nativeRes, ok := findDoctorResultByProtocol(results, native)
+	if !ok || DoctorResultHealthy(nativeRes) {
+		return native, store.DoctorResult{}, false
+	}
+	selectedRes, ok := findDoctorResultByProtocol(results, selected)
+	if !ok || selected == native || doctorScore(selectedRes) <= doctorScore(nativeRes) {
+		return native, store.DoctorResult{}, false
+	}
+	return selected, nativeRes, true
+}
+
 func Doctor(ctx context.Context, provider Provider, model string) ([]store.DoctorResult, string, error) {
 	return doctor(ctx, provider, model, true, true)
 }
@@ -247,7 +280,7 @@ func doctor(ctx context.Context, provider Provider, model string, useCache, chec
 	changed := false
 	for _, protocol := range protocols {
 		if useCache {
-			if cached, ok := store.FindDoctorResult(state, provider.Name, model, protocol, 7*24*time.Hour); ok {
+			if cached, ok := store.FindDoctorResult(state, provider.Name, model, protocol, doctorCacheMaxAge); ok {
 				results = append(results, cached)
 				continue
 			}
