@@ -153,7 +153,8 @@ func TestPushRecheckExecutionFailure(t *testing.T) {
 	}
 }
 
-func TestRecheckIndependentGroupHandoff(t *testing.T) {
+func independentGroupHandoff(t *testing.T) (*harness, func(func()), func(int32), state.PRDoc, Attempt, AttemptView) {
+	t.Helper()
 	h, _, actor, scan := setupRecheckInbox(t)
 	e := h.engine
 	k := state.NewPRKey("o", "r", 7)
@@ -183,6 +184,13 @@ func TestRecheckIndependentGroupHandoff(t *testing.T) {
 		}
 	})
 	expectNoPost(h)
+	return h, actor, scan, before, push, v
+}
+
+func TestRecheckIndependentGroupHandoff(t *testing.T) {
+	h, _, _, before, push, v := independentGroupHandoff(t)
+	e := h.engine
+	k := state.NewPRKey("o", "r", 7)
 	h.cancel()
 	<-e.loopDone
 	e.bgWG.Wait()
@@ -268,6 +276,121 @@ func TestRecheckIndependentGroupHandoff(t *testing.T) {
 	}
 	assertSingleFinishedEvent(t, h.store, push.ID)
 	assertSingleFinishedEvent(t, h.store, retry.ID)
+	expectNoPost(h)
+	h.expectNoStart()
+}
+
+func TestRecheckIndependentGroupH3(t *testing.T) {
+	h, actor, scan, before, h2, v2 := independentGroupHandoff(t)
+	e := h.engine
+	k := state.NewPRKey("o", "r", 7)
+	actor(func() {
+		e.settings.PerHour = 2
+		pr := e.prs[k]
+		pr.obs.HeadSHA = "third"
+		pr.obs.HeadSeenAt = h.clock.Now().Add(-time.Hour)
+		e.decideAndDispatch([]state.PRKey{k})
+	})
+	push := h.awaitStarted()
+	if push.Head != "third" || len(push.Pending) != 2 {
+		t.Fatal(push)
+	}
+	scan(22)
+	d := draftFor("o", "r", 7, "third")
+	d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckUnclear, ExecutionFailed: true}, {ID: "f1", Status: finding.RecheckOpen}}
+	v := h.finishAndWait(push.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 13}})
+	if v.Publish == nil || v.Publish.Status != PublicationDeferred {
+		t.Fatal(v)
+	}
+	expectNoPost(h)
+	h.cancel()
+	<-e.loopDone
+	e.bgWG.Wait()
+	r, book := recoverFinishForTest(t, h)
+	r.watcher = e.watcher
+	r.publisher = h.publisher
+	r.executor = targetExecutor{h.exec}
+	r.me = "me"
+	r.settings = e.settings
+	r.settings.PerHour = 10
+	r.discovery.inventory = e.discovery.inventory
+	r.pr(k).obs = e.prs[k].obs
+	h.engine = r
+	old, err := book.LoadDraft(v2.DraftID)
+	if err != nil || old.Status != store.DraftStale {
+		t.Fatal(old, err)
+	}
+	groups := r.pendingRechecks(k)
+	if len(groups) != 2 {
+		t.Fatal(groups)
+	}
+	for _, q := range groups {
+		row, ok := book.RecheckTarget(k, q.Key())
+		if !ok || row.RecheckHead(q.Key()) != map[int64]string{25: "third", 61: "next"}[q.ID] {
+			t.Fatal("wrong execution head", q)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	go r.loop(ctx)
+	defer func() { cancel(); <-r.loopDone; r.bgWG.Wait() }()
+	if err := r.call(ctx, func() error { r.startReplies(); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	retry := h.awaitStarted()
+	if retry.Head != "third" || retry.ExpectedHead != "third" || retry.Trigger != triggerRecheck || len(retry.Pending) != 0 {
+		t.Fatal(retry)
+	}
+	if err := r.call(ctx, func() error {
+		if r.prs[k].running.target.request.ID != 25 {
+			t.Error("expected only A")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := book.ClaimDraft(v.DraftID); !errors.Is(err, store.ErrRecheckPending) {
+		t.Fatal(err)
+	}
+	expectNoPost(h)
+	final := finding.Recheck{ID: "f2", Status: finding.RecheckOpen, Note: "A on H3"}
+	done := h.finishAndWait(retry.ID, ExecResult{Rechecks: []finding.Recheck{final}, Usage: &state.Usage{Output: 11}})
+	if done.Outcome != state.OutcomeSucceeded {
+		t.Fatal(done)
+	}
+	select {
+	case posted := <-h.publisher.posts:
+		if posted != v.DraftID {
+			t.Fatal(posted)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("H3 not posted")
+	}
+	r.pubWG.Wait()
+	h.barrier()
+	saved, err := book.LoadDraft(v.DraftID)
+	if err != nil || len(saved.PendingRechecks) != 0 || len(saved.Rechecks) != 2 || saved.Rechecks[0] != final || saved.Rechecks[1].ID != "f1" {
+		t.Fatal(saved, err)
+	}
+	if err := r.call(ctx, func() error {
+		r.decideAndDispatch(nil)
+		left := r.pendingRechecks(k)
+		if len(left) != 1 || left[0].ID != 61 {
+			t.Error("B consumed", left)
+		}
+		if g, p := r.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 41 || p != 41 {
+			t.Error(g, p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	after := book.PublishedPR(k)
+	if !reflect.DeepEqual(before.Drafts, after.Drafts) || !reflect.DeepEqual(before.Findings[0], after.Findings[0]) {
+		t.Fatal("unrelated change")
+	}
+	for _, a := range []Attempt{h2, push, retry} {
+		assertSingleFinishedEvent(t, h.store, a.ID)
+	}
 	expectNoPost(h)
 	h.expectNoStart()
 }

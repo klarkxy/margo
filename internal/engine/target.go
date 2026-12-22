@@ -74,6 +74,19 @@ func (e *Engine) pendingRechecks(k state.PRKey) []followup.Recheck {
 	return out
 }
 
+// A newer reply on another head must not mask a draft handoff on this one.
+// Filter only the scheduling snapshot. Push reviews still need the full inbox.
+func (e *Engine) targetsOnHead(pr *prState, requests []followup.Recheck) []followup.Recheck {
+	if pr.obs == nil {
+		return nil
+	}
+	return slices.DeleteFunc(requests, func(q followup.Recheck) bool {
+		key := q.Key()
+		row, ok := e.book.RecheckTarget(pr.key, key)
+		return !ok || !strings.EqualFold(row.RecheckHead(key), pr.obs.HeadSHA)
+	})
+}
+
 func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 	if _, ok := e.executor.(recheckExecutor); !ok || e.paused || e.shutdown || e.recoveryFailed {
 		return
@@ -93,7 +106,7 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 			return
 		}
 		viewer := c.ViewerID(e.me)
-		pr.rechecks = latestTargets(pr.rechecks)
+		pr.rechecks = latestTargets(e.targetsOnHead(pr, pr.rechecks))
 		for len(pr.rechecks) > 0 {
 			i := len(pr.rechecks) - 1
 			q := pr.rechecks[i]
@@ -110,7 +123,7 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 			job := &targetJob{request: q, before: before, client: c, viewer: viewer}
 			if before.HasRecheckHandoff() && !before.BoundRecheck(key) {
 				for _, p := range e.pendingRechecks(k) {
-					if before.BoundRecheck(p.Key()) && before.RecheckHead(p.Key()) == pr.obs.HeadSHA {
+					if before.BoundRecheck(p.Key()) && strings.EqualFold(before.RecheckHead(p.Key()), pr.obs.HeadSHA) {
 						job.bound = &p
 						break
 					}
@@ -172,7 +185,7 @@ func (e *Engine) finishTarget(pr *prState, ra *runningAttempt, result ExecResult
 		return
 	}
 	key := targetKey(job.request)
-	pending := e.pendingRechecks(pr.key)
+	pending := e.targetsOnHead(pr, e.pendingRechecks(pr.key))
 	var included []state.RecheckKey
 	if job.bound != nil {
 		bound := job.bound.Key()
