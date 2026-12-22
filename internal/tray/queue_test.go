@@ -39,49 +39,6 @@ func TestAttemptDurationAndStatusText(t *testing.T) {
 	}
 }
 
-func TestQueueEntriesAndFilters(t *testing.T) {
-	now := time.Now()
-	queued := testPRView("o/r", 7)
-	queued.Request = &state.Request{Via: "tray"}
-	queued.Action = policy.ActionWait
-	queued.Reason = policy.ReasonManualRequest
-	retrying := testPRView("o/r", 8)
-	retrying.Reason = policy.ReasonRetryBackoff
-	retrying.At = now.Add(time.Minute)
-	running := testRunningAttempt("run", "o/r", 9)
-	done := testAttempt("done", "o/r", 10, state.OutcomeSucceeded)
-	failed := testAttempt("failed", "o/r", 11, state.OutcomeFailed)
-	publishFailedAttempt := testAttempt("pubfail", "o/r", 12, state.OutcomeSucceeded)
-	publishFailedAttempt.DraftID = "d1"
-	publishFailedAttempt.Publish = &state.Publication{Status: "failed", Error: "post failed"}
-
-	entries := queueEntries([]engine.AttemptView{done, running, failed, publishFailedAttempt}, []engine.PRView{queued, retrying})
-	if len(entries) != 6 || entries[0].pr == nil || entries[1].pr == nil || entries[2].attempt == nil {
-		t.Fatalf("queue entries not ordered as PR rows then attempts: %#v", entries)
-	}
-	resolved := map[string]bool{}
-	for _, tc := range []struct {
-		filter int
-		want   int
-	}{
-		{0, 6}, {1, 3}, {2, 2}, {3, 2},
-	} {
-		got := 0
-		for _, entry := range entries {
-			if matchesQueueFilter(entry, tc.filter, resolved) {
-				got++
-			}
-		}
-		if got != tc.want {
-			t.Errorf("filter %d matched %d entries, want %d", tc.filter, got, tc.want)
-		}
-	}
-	resolved["d1"] = true
-	if matchesQueueFilter(queueEntry{attempt: &publishFailedAttempt}, 2, resolved) {
-		t.Error("resolved publish failure still matched the error filter")
-	}
-}
-
 func TestAttemptRowsMoveRetryFromPRDetailToQueue(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
 	m.SetWindowVisible(true)
@@ -97,13 +54,14 @@ func TestAttemptRowsMoveRetryFromPRDetailToQueue(t *testing.T) {
 
 	errPR := testPRView("o/r", 7)
 	errPR.Last = &latestErr
+	errPR.Current = &engine.RunStatus{State: "failed", Latest: &latestErr, LastFailure: &latestErr, Attempts: 2}
 	itemWithLatestErr := PRItem{Repo: "o/r", Number: 7, View: errPR, Attempts: []engine.AttemptView{latestErr, oldErr}}
 	listView := ui.NewTester(func(c *ui.Context) { m.attemptList(c, itemWithLatestErr) }, 640, 260)
 	if _, ok := listView.AccessByRole(ui.RoleButton, m.Text("retry")); ok {
 		t.Error("PR detail attempt history still shows a retry button")
 	}
-	queueView := ui.NewTester(func(c *ui.Context) { m.queueAttempt(c, latestErr, "", true, false) }, 640, 140)
-	if _, ok := queueView.AccessByRole(ui.RoleButton, m.Text("retry")); !ok {
+	queueView := ui.NewTester(func(c *ui.Context) { m.queuePRCard(c, errPR, true, false) }, 640, 140)
+	if _, ok := queueView.AccessByRole(ui.RoleButton, m.Text("jobRetryShort")); !ok {
 		t.Error("queue card lost the retry button for a retryable error attempt")
 	}
 	if canRetryAttempt(oldErr, errPR) {
@@ -130,6 +88,7 @@ func TestAttemptRowsMoveRetryFromPRDetailToQueue(t *testing.T) {
 	}
 	manualQueued := testPRView("o/r", 9)
 	manualQueued.Request = &state.Request{Via: "tray"}
+	manualQueued.Current = &engine.RunStatus{State: "candidate"}
 	qManualView := ui.NewTester(func(c *ui.Context) { m.queuePRCard(c, manualQueued, false, false) }, 640, 120)
 	if _, ok := qManualView.AccessByRole(ui.RoleButton, m.Text("cancel")); !ok {
 		t.Error("manual-requested PR should show cancel button in queue")

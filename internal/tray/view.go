@@ -409,6 +409,9 @@ func (m *Model) statusBar(c *ui.Context, status api.Status, attempts []engine.At
 		}
 	}
 
+	if status.Health != nil {
+		running = status.Running
+	}
 	statusKey, pulse := statusServiceState(status, online, offlineLabel, running > 0, m.WindowVisible())
 	dotColor := colors.Success
 	switch {
@@ -1119,57 +1122,84 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 	return filtered
 }
 
-func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, resolved map[string]bool) {
+func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, _ map[string]bool) {
+	m.runHealth(c, prs)
+	page := m.historySnapshot()
+	if len(page.rows) > 0 {
+		attempts = page.rows
+	}
+	current := make([]engine.PRView, 0, len(prs))
+	titles := make(map[string]string, len(prs))
+	for _, pr := range prs {
+		titles[prKeyForParts(pr.Key.FullName(), pr.Key.Number)] = pr.Title
+		if !prIsClosed(pr) {
+			current = append(current, pr)
+		}
+	}
+	section := 0
+	if m.queueFilter == queueFilterHistory || len(current) == 0 && len(attempts) > 0 && m.queueFilter == queueFilterAll {
+		section = 1
+	}
+	uiSegmentedCompact(c, &section, []string{
+		m.runText("queueCurrent", len(current)),
+		m.runText("queueHistory", len(attempts)),
+	}, "runs-section")
+	if section == 1 {
+		m.queueFilter = queueFilterHistory
+	} else {
+		if m.queueFilter == queueFilterHistory {
+			m.queueFilter = queueFilterAll
+		}
+		uiSegmentedCompact(c, &m.queueFilter, []string{
+			m.Text("qAllJobs"), m.Text("filterActive"), m.Text("filterError"), m.Text("qDone"),
+		}, "wb-queue-filter")
+	}
+
 	reviewable := map[string]bool{}
 	for _, g := range allGroups {
 		for _, it := range g.Items {
 			reviewable[prKeyForParts(it.Repo, it.Number)] = true
 		}
 	}
+	target := m.notificationView()
 	selectedKey := ""
-	if target := m.notificationView(); target != nil {
+	if target != nil {
 		selectedKey = prKeyForParts(target.repo, target.number)
 	} else if item, _ := selectedItem(m, allGroups); item.Repo != "" {
 		selectedKey = prKeyForParts(item.Repo, item.Number)
 	}
-	prByKey := make(map[string]engine.PRView, len(prs))
-	for _, view := range prs {
-		prByKey[prKeyForParts(view.Key.FullName(), view.Key.Number)] = view
+	if section == 1 {
+		m.historyNavigation(c, page, attempts)
 	}
-
-	uiSegmented(c, &m.queueFilter, []string{
-		m.Text("qAllJobs"),
-		m.Text("filterActive"),
-		m.Text("filterError"),
-		m.Text("qDone"),
-	}, "wb-queue-filter")
-
-	ui.Scroll(c).Key(fmt.Sprintf("runs:%d", m.queueFilter)).Grow(1).Children(func() {
+	ui.Scroll(c).Key(fmt.Sprintf("runs:%d:%s", m.queueFilter, page.cursor)).Grow(1).Children(func() {
 		ui.Column(c).Gap(8).Padding(0, 4, 8, 0).Children(func() {
 			shown := 0
-			for _, entry := range queueEntries(attempts, prs) {
-				if !matchesQueueFilter(entry, m.queueFilter, resolved) {
-					continue
+			if section == 1 {
+				for _, attempt := range attempts {
+					repo, number := attemptPRParts(attempt)
+					selected := target == nil && attempt.ID == m.selectedAttempt.ID
+					m.queueAttempt(c, attempt, titles[prKeyForParts(repo, number)], selected)
+					shown++
 				}
-				shown++
-				if entry.pr != nil {
-					view := *entry.pr
-					prKey := prKeyForParts(view.Key.FullName(), view.Key.Number)
-					canInspect := reviewable[prKey]
-					m.queuePRCard(c, view, canInspect, prKey == selectedKey && m.selectedAttempt.ID == "")
-					continue
+			} else {
+				for _, pr := range current {
+					if !matchesQueueFilter(pr, m.queueFilter) {
+						continue
+					}
+					key := prKeyForParts(pr.Key.FullName(), pr.Key.Number)
+					selected := key == selectedKey
+					if target == nil && m.selectedAttempt.ID != "" {
+						latest := queueLatest(pr)
+						selected = latest != nil && latest.ID == m.selectedAttempt.ID
+					}
+					m.queuePRCard(c, pr, reviewable[key], selected)
+					shown++
 				}
-				attempt := *entry.attempt
-				repo, number := attemptPRParts(attempt)
-				prKey := prKeyForParts(repo, number)
-				canRetry := canRetryAttempt(attempt, prByKey[prKey])
-				selected := m.notificationView() == nil && attempt.ID == m.selectedAttempt.ID
-				m.queueAttempt(c, attempt, prByKey[prKey].Title, canRetry, selected)
 			}
 			if shown == 0 {
 				m.sidebarEmpty(c, m.Text("qNoJobs"))
-				if m.queueFilter != 0 && uiButtonSmall(c, m.Text("clearFilters"), btnSecondary).Clicked() {
-					m.queueFilter = 0
+				if m.queueFilter != queueFilterAll && uiButtonSmall(c, m.Text("clearFilters"), btnSecondary).Clicked() {
+					m.queueFilter = queueFilterAll
 				}
 			}
 		})

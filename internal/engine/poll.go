@@ -331,6 +331,8 @@ func (e *Engine) openRepos(now time.Time) map[string]bool {
 // through handlePollResult. Neither checks nor invitations may follow it.
 func (e *Engine) clearReviewerFacts() {
 	for _, pr := range e.prs {
+		pr.runs = runIndex{first: len(e.order), indexed: len(pr.summaries)}
+		pr.dirty = true
 		pr.invalidateChecks()
 		pr.cancelDetail()
 		if pr.obs != nil {

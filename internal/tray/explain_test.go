@@ -360,12 +360,12 @@ func TestAttemptRowsExplainErrorsAndMoveIDsToTooltips(t *testing.T) {
 		t.Fatalf("attempt ID tooltip did not appear: %q", row.Texts())
 	}
 
-	queue := ui.NewTester(func(c *ui.Context) { m.queueAttempt(c, failed, "", false, false) }, 640, 170)
+	queue := ui.NewTester(func(c *ui.Context) { m.queueAttempt(c, failed, "", false) }, 640, 170)
 	if queue.HasText(failed.ID) {
 		t.Fatal("attempt ID is still visible in the queue card")
 	}
-	if !queue.HasText(m.Text("errClass_github_transient")) || !queue.HasText("raw github failure") {
-		t.Fatalf("queue card does not explain the error with diagnostics: %q", queue.Texts())
+	if queue.HasText(m.Text("errClass_github_transient")) || !queue.HasText("raw github failure") || queue.HasText("second diagnostic line") {
+		t.Fatalf("history must show only the raw first line: %q", queue.Texts())
 	}
 }
 

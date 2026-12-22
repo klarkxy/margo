@@ -65,6 +65,7 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 
 				if target == nil && m.ActivePage() == PageRuns && item.Repo != "" {
 					ui.Text(c, m.Text("jobPROverview")).FontSize(layoutMetaSize).Bold().TextColor(pal.TextMuted)
+					m.runDecision(c, item.View, engine.AttemptView{})
 				}
 				if target == nil && m.WBMode() == wbModeInbox {
 					m.previousReceipt(c, item)

@@ -147,6 +147,7 @@ func TestUIRunsAndManualIsolation(t *testing.T) {
 		failed.LogDir = ""
 		view := testPRView("o/r", 7)
 		view.Title = "failed ordering job"
+		view.Current = &engine.RunStatus{State: "failed", Latest: &failed, LastFailure: &failed, Attempts: 1}
 		view.Last = &failed
 		other := testPRView("o/r", 99)
 		other.Title = "other selected PR"
@@ -231,6 +232,7 @@ func TestUIRunsAndManualIsolation(t *testing.T) {
 		running.Stage = "review"
 		pr := testPRView("o/r", 7)
 		pr.Title = "narrow run title"
+		pr.Current = &engine.RunStatus{State: "running", Latest: &running, Attempts: 1}
 		pr.Running = &running
 		f := &fakeClient{status: status, prs: []engine.PRView{pr}, attempts: []engine.AttemptView{running}}
 		m := NewModel(f)

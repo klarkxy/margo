@@ -61,63 +61,20 @@ func shortModelName(model string) string {
 	return m
 }
 
-type queueEntry struct {
-	pr      *engine.PRView
-	attempt *engine.AttemptView
-}
-
-func queueEntries(attempts []engine.AttemptView, prs []engine.PRView) []queueEntry {
-	out := make([]queueEntry, 0, len(attempts)+len(prs))
-	for i := range prs {
-		if prQueuedOrRetrying(prs[i]) {
-			out = append(out, queueEntry{pr: &prs[i]})
-		}
-	}
-	for i := range attempts {
-		out = append(out, queueEntry{attempt: &attempts[i]})
-	}
-	return out
-}
-
-const (
-	queueFilterAll = iota
-	queueFilterActive
-	queueFilterFailed
-	queueFilterDone
-)
-
-func matchesQueueFilter(entry queueEntry, filter int, resolved map[string]bool) bool {
-	if entry.pr != nil {
-		return filter == queueFilterAll || filter == queueFilterActive
-	}
-	if entry.attempt == nil {
-		return false
-	}
-	attempt := *entry.attempt
-	switch filter {
-	case queueFilterActive:
-		return attemptRunning(attempt)
-	case queueFilterFailed:
-		return attemptError(attempt) || (publishFailed(attempt) && !resolved[attempt.DraftID])
-	case queueFilterDone:
-		return attemptDone(attempt)
-	default:
-		return true
-	}
-}
-
 func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect, selected bool) {
 	pal := pal(c)
 	key := view.Key.String()
-	meta := ""
-	if prRetrying(view) && !view.At.IsZero() {
-		meta = fmt.Sprintf(m.Text("qNotBefore"), view.At.Local().Format(time.DateTime))
+	state := queueState(view)
+	meta := m.runNext(view)
+	if view.Current != nil && (state == "verify" || state == "filtered" || state == "candidate") {
+		if why := m.runReason(view.Current.Reason); why != "" {
+			meta = why + " · " + meta
+		}
 	}
-
-	// Every slot is nil when it has nothing to show or nothing to do, so
-	// the row mounts no empty focus target and no empty action row.
 	var open func()
-	if canInspect {
+	if latest := queueLatest(view); latest != nil {
+		open = func() { m.openJob(*latest) }
+	} else if canInspect {
 		open = func() { m.openReview(view.Key.FullName(), view.Key.Number) }
 	}
 	var rest func()
@@ -127,24 +84,39 @@ func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect, selec
 				ui.Text(c, view.Title).FontSize(layoutBodySize).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
 			}
 			if meta != "" {
-				ui.Text(c, meta).FontSize(layoutMetaSize).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
+				ui.Text(c, meta).FontSize(layoutMetaSize).TextColor(pal.TextDim).MaxLines(2).Ellipsis("...").Tooltip(meta)
 			}
 		}
 	}
 	var actions func()
-	if prCanCancel(view) {
+	if state != "unknown" && prCanCancel(view) {
 		actions = func() {
 			if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
 				m.Run(func(ctx context.Context) error { return m.Cancel(ctx, view.Key.FullName(), view.Key.Number) })
 			}
 		}
+	} else if latest := queueLatest(view); state == "failed" && latest != nil && canRetryAttempt(*latest, view) {
+		actions = func() { m.queueRetryButtons(c, view.Key.FullName(), view.Key.Number, latest.ID) }
 	}
-	uiListRow(c, "qpr:"+key, rowState{Selected: selected}, open, func() {
+	uiListRow(c, "qpr:"+key+":"+view.Head, rowState{
+		Selected: selected,
+		Busy:     state == "running",
+		Failed:   state == "failed" || state == "publish",
+	}, open, func() {
 		ui.Row(c).FillWidth().Gap(layoutRowGap).AlignItems(ui.Center).Children(func() {
-			uiBadge(c, m.Text("queued"), toneNeutral)
+			uiBadge(c, m.runStateLabel(state), queueTone(state))
 			ui.Text(c, key).FontSize(layoutMetaSize).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 		})
 	}, rest, actions)
+}
+
+func (m *Model) queueRetryButtons(c *ui.Context, repo string, number int, id string) {
+	if uiButtonSmall(c, m.Text("jobRetryShort"), btnQuiet).Tooltip(m.Text("jobRetryOriginal")).Shrink(0).Clicked() {
+		m.runRetry(repo, number, id)
+	}
+	if uiButtonSmall(c, m.Text("jobRerunShort"), btnQuiet).Tooltip(m.Text("jobRerunCurrent")).Shrink(0).Clicked() {
+		m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
+	}
 }
 
 func attemptDurationText(attempt engine.AttemptView, now time.Time) string {
@@ -160,7 +132,7 @@ func attemptDurationText(attempt engine.AttemptView, now time.Time) string {
 	return ""
 }
 
-func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title string, canRetry, selected bool) {
+func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title string, selected bool) {
 	pal := pal(c)
 	now := time.Now()
 	repo, number := attemptPRParts(attempt)
@@ -182,10 +154,9 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 	// the timing meta or a one-line failure summary.
 	failure := ""
 	if attemptError(attempt) {
-		ex := explainAttemptError(attempt)
-		failure = m.Text(ex.key)
-		if attempt.Error != "" {
-			failure += " · " + firstLine(m.attemptErrorText(attempt))
+		failure = firstLine(attempt.Error)
+		if failure == "" {
+			failure = m.runFailureLabel(attempt)
 		}
 	} else if publishFailed(attempt) {
 		failure = m.Text("autoPostFailed")
@@ -211,24 +182,6 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 			}
 		}
 	}
-	var actions func()
-	if repo != "" && (attemptRunning(attempt) || canRetry) {
-		actions = func() {
-			switch {
-			case attemptRunning(attempt):
-				if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
-					m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
-				}
-			case canRetry:
-				if uiButtonSmall(c, m.Text("jobRetryShort"), btnQuiet).Tooltip(m.Text("jobRetryOriginal")).Shrink(0).Clicked() {
-					m.runRetry(repo, number, attempt.ID)
-				}
-				if uiButtonSmall(c, m.Text("jobRerunShort"), btnQuiet).Tooltip(m.Text("jobRerunCurrent")).Shrink(0).Clicked() {
-					m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
-				}
-			}
-		}
-	}
 	uiListRow(c, "qattempt:"+attempt.ID, rowState{
 		Selected: selected,
 		Busy:     attemptRunning(attempt),
@@ -240,7 +193,7 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 				ui.Text(c, ref).FontSize(layoutMetaSize).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 			}
 		})
-	}, rest, actions)
+	}, rest, nil)
 }
 
 func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeholder string, commit func()) ui.Element {

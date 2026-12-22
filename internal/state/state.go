@@ -213,6 +213,7 @@ const (
 )
 
 type AttemptEvent struct {
+	Login        string           `json:"login,omitempty"`
 	Ev           string           `json:"ev"`
 	ID           string           `json:"id"`
 	At           time.Time        `json:"at"`

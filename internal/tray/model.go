@@ -310,6 +310,7 @@ type Model struct {
 	filterTab             int
 	wbMode                int
 	queueFilter           int
+	runPage               runHistoryPage
 	compactDetail         bool
 	dismissedReceipt      string
 	enqueueSuccess        string
@@ -814,7 +815,16 @@ func (m *Model) refreshSnapshot() (api.Status, []engine.AttemptView, []engine.PR
 	refresh.metrics = refresh.metrics.withConnectionError(m.lastErr)
 	refresh.perf = refresh.perf.withConnectionError(m.lastErr)
 	refresh.config.err = m.configLoadErrorLocked()
-	return m.status, append([]engine.AttemptView(nil), m.attempts...), append([]engine.PRView(nil), m.prs...), append([]store.DraftSummary(nil), m.drafts...), m.lastErr, m.online, refresh
+	prs := append([]engine.PRView(nil), m.prs...)
+	// Retain the last observation for navigation, never a stale decision for actions or counts.
+	if refresh.prs.err != nil || m.pullsVersion != "" && m.status.InventoryVersion != "" && m.pullsVersion != m.status.InventoryVersion {
+		for i := range prs {
+			if prs[i].Current != nil {
+				prs[i].Current = &engine.RunStatus{State: "unknown"}
+			}
+		}
+	}
+	return m.status, append([]engine.AttemptView(nil), m.attempts...), prs, append([]store.DraftSummary(nil), m.drafts...), m.lastErr, m.online, refresh
 }
 
 func prKeyForParts(repo string, number int) string {

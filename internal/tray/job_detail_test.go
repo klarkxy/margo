@@ -41,6 +41,9 @@ func jobsModel(t *testing.T, f *fakeClient) *Model {
 		m.fullDraftKeys[d.ID] = fullDraftVersion(store.SummarizeDraft(d, false))
 	}
 	m.SetActivePage(PageRuns)
+	if len(f.attempts) > 0 {
+		m.queueFilter = queueFilterHistory
+	}
 	return m
 }
 

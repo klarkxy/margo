@@ -1,0 +1,205 @@
+package engine
+
+import (
+	"strings"
+	"time"
+
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+// RunStatus describes the current decision independently of paged history.
+// Attempts includes durable preflight failures and a matching live execution.
+type RunStatus struct {
+	State       string       `json:"state"`
+	Attempts    int          `json:"attempts"`
+	LastFailure *AttemptView `json:"last_failure,omitempty"`
+	Latest      *AttemptView `json:"latest,omitempty"`
+	NextAt      time.Time    `json:"next_at,omitempty,omitzero"`
+	Reason      string       `json:"reason,omitempty"`
+}
+
+type runKey struct {
+	head, request string
+	trigger       policy.Trigger
+}
+
+type runHistory struct {
+	count           int
+	latest, failure string
+}
+
+// Each PR owns an index over its append-only policy summaries. The identity
+// boundary is a start position, so late completions cannot cross it.
+type runIndex struct {
+	login          string
+	first, indexed int
+	byRun          map[runKey]runHistory
+	byHead         map[string]runKey
+}
+
+// An untagged event can only be attributed within the current process.
+// Keep all events in policy summaries and history, including legacy records.
+func (e *Engine) currentOwner(pr *prState, a *AttemptView) bool {
+	if a == nil {
+		return false
+	}
+	pos := e.attemptPositions[a.ID]
+	if pos < pr.runs.first || !strings.EqualFold(a.login, e.me) {
+		return false
+	}
+	return a.login != "" || pos >= e.replayedAttempts
+}
+
+func (e *Engine) runHistory(pr *prState, v *PRView) runHistory {
+	idx := &pr.runs
+	if !strings.EqualFold(idx.login, e.me) {
+		*idx = runIndex{first: idx.first, login: e.me}
+	}
+	for _, a := range pr.summaries[idx.indexed:] {
+		if !e.currentOwner(pr, e.attempts[a.ID]) {
+			continue
+		}
+		if idx.byRun == nil {
+			idx.byRun = make(map[runKey]runHistory)
+			idx.byHead = make(map[string]runKey)
+		}
+		k := runKey{strings.ToLower(a.Head), a.RequestID, a.Trigger}
+		// Legacy manual requests have no ID. Only replay can introduce one,
+		// and policy uses its creation time as the sequence boundary.
+		if req := v.Request; req != nil && req.ID == "" && a.Trigger == policy.TriggerManual && a.StartedAt.Before(req.RequestedAt) {
+			continue
+		}
+		h := idx.byRun[k]
+		h.count++
+		if h.latest == "" || e.attemptPositions[a.ID] > e.attemptPositions[h.latest] {
+			h.latest = a.ID
+		}
+		if a.Outcome == state.OutcomeFailed || a.Outcome == state.OutcomeTimedOut {
+			if h.failure == "" || e.attemptPositions[a.ID] > e.attemptPositions[h.failure] {
+				h.failure = a.ID
+			}
+		}
+		prior := idx.byRun[idx.byHead[k.head]].latest
+		if prior == "" || e.attemptPositions[a.ID] > e.attemptPositions[prior] {
+			idx.byHead[k.head] = k
+		}
+		idx.byRun[k] = h
+	}
+	idx.indexed = len(pr.summaries)
+	head := strings.ToLower(v.Head)
+	if req := v.Request; req != nil {
+		if head == "" {
+			head = strings.ToLower(req.Head)
+		}
+		k := runKey{head, req.ID, policy.TriggerManual}
+		return idx.byRun[k]
+	}
+	if head == "" {
+		return runHistory{}
+	}
+	if pr.decision.Trigger == policy.TriggerWatch || v.Running != nil && v.Running.Trigger == policy.TriggerWatch && strings.EqualFold(v.Running.Head, head) {
+		return idx.byRun[runKey{head: head, trigger: policy.TriggerWatch}]
+	}
+	return idx.byRun[idx.byHead[head]]
+}
+
+func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
+	h := e.runHistory(pr, v)
+	s := &RunStatus{State: "unknown", Reason: string(v.Reason), Attempts: h.count}
+	if a, ok := e.attemptByID(h.latest); ok {
+		s.Latest = &a
+	}
+	if a, ok := e.attemptByID(h.failure); ok {
+		s.LastFailure = &a
+	}
+	if a := v.Running; e.currentOwner(pr, a) &&
+		(v.Head == "" || strings.EqualFold(a.Head, v.Head)) &&
+		(v.Request == nil || a.Trigger == policy.TriggerManual && pr.running.attempt.RequestID == v.Request.ID && (v.Request.ID != "" || !a.StartedAt.Before(v.Request.RequestedAt))) {
+		s.State, s.Reason, s.Latest = "running", "", a
+		s.Attempts++
+		return s
+	}
+	if v.Action == policy.ActionWait && v.At.After(e.clock.Now()) {
+		s.NextAt = v.At
+	}
+	switch {
+	case v.Request == nil && e.publishFailed(s.Latest):
+		s.State, s.Reason, s.NextAt = "publish", "publish_failed", time.Time{}
+	case isReadWait(v.Reason):
+		s.State = "github"
+	case v.Reason == policy.ReasonChecksUnknown, v.Reason == policy.ReasonChecksFailed, v.Reason == policy.ReasonChecksPending:
+		s.State = "ci"
+	case v.Reason == policy.ReasonVerificationPending, v.Reason == policy.ReasonIdentityUnknown,
+		v.Reason == policy.ReasonReviewersUnknown, v.Reason == policy.ReasonScanUnverified,
+		v.Reason == policy.ReasonPartialDiscovery, v.Reason == policy.ReasonPersistenceFailed,
+		v.Reason == policy.ReasonAccessBlocked, v.VerificationPending && v.Request == nil:
+		s.State = "verify"
+	case v.Reason == policy.ReasonFailed:
+		if s.LastFailure != nil && s.LastFailure.ID == pr.decision.FailedAttemptID && pr.decision.FailedAttemptID != "" {
+			s.State = "failed"
+		} else {
+			s.Reason = ""
+		}
+	case v.Reason == policy.ReasonAlreadyReviewed:
+		if v.Last == nil || s.Latest != nil && s.Latest.Outcome == state.OutcomeSucceeded {
+			s.State = "done"
+		}
+	case v.Action == policy.ActionIdle:
+		// Clearing a finished manual request restores the watch policy, not the run result.
+		if a := s.Latest; v.Reason == policy.ReasonNotWatched && v.Request == nil &&
+			a != nil && a.Trigger == policy.TriggerManual && v.Last != nil && v.Last.ID == a.ID {
+			switch a.Outcome {
+			case state.OutcomeSucceeded:
+				s.State, s.Reason = "done", ""
+				return s
+			case state.OutcomeFailed, state.OutcomeTimedOut:
+				s.State, s.Reason = "failed", string(policy.ReasonFailed)
+				return s
+			}
+		}
+		if v.Head != "" || v.Reason == policy.ReasonClosed {
+			s.State = "filtered"
+		}
+	case v.Action == policy.ActionRun && pr.detail != nil && !pr.detail.canceled:
+		s.State, s.Reason = "verify", string(policy.ReasonVerificationPending)
+	case v.Reason == policy.ReasonRetryBackoff || pr.decision.Retry > 0:
+		// Policy retains attempts across identity changes. Only expose a retry
+		// when the failure that drove that sequence belongs to this run.
+		if s.LastFailure == nil || !retryFromFailure(pr.summaries, v, s.LastFailure.ID) {
+			s.Reason, s.NextAt = "", time.Time{}
+			break
+		}
+		s.State = "retry"
+	case v.Action == policy.ActionRun || v.Action == policy.ActionWait:
+		s.State = "candidate"
+	}
+	return s
+}
+
+func retryFromFailure(history []policy.AttemptSummary, v *PRView, id string) bool {
+	for i := len(history) - 1; i >= 0; i-- {
+		a := history[i]
+		if req := v.Request; req != nil {
+			if a.Trigger != policy.TriggerManual || (req.ID != "" && a.RequestID != req.ID) || (req.ID == "" && a.StartedAt.Before(req.RequestedAt)) {
+				continue
+			}
+		} else if a.Trigger != policy.TriggerWatch || !strings.EqualFold(a.Head, v.Head) {
+			continue
+		}
+		return a.ID == id
+	}
+	return false
+}
+
+func (e *Engine) publishFailed(a *AttemptView) bool {
+	if a == nil || a.Publish == nil || a.Publish.Status != "failed" {
+		return false
+	}
+	if a.DraftID == "" {
+		return true
+	}
+	d, err := e.book.LoadDraft(a.DraftID)
+	return err != nil || d.Status != store.DraftDiscarded && (d.Status != store.DraftPosted || d.PublishIntent != nil)
+}
