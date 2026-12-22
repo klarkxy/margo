@@ -196,7 +196,7 @@ margo config explain --repo my-org/service
 
 每个脚本使用独立的临时 Worker，内存上限为 256 MiB。Windows 需要允许创建和分配单进程 Job Object。Linux 需要在审查进程环境中将 `MARGO_PTC_CGROUP` 指向已委派的 cgroup v2 目录，为子组启用 memory 控制器，允许写入 `memory.max` 和 `memory.swap.max`，并支持直接在目标 cgroup 中创建进程。其他平台使用原生工具。
 
-在运行目录的 `ptc.json` 查看 `requested`、`enabled` 和 `reason`。隔离探测失败时自动使用原生工具，可检查 Job 限制或 cgroup 委派。立即关闭可运行 `margo review --ptc=false --fresh`，后续将 `ptc` 设为 `false` 并重启仍在使用旧配置的服务。退回旧版前移除配置键和命令行开关。详见[对照数据与离线复现](../eval/ptc/README.md)。
+在运行目录的 `ptc.json` 查看 `requested`、`enabled` 和 `reason`。隔离探测失败时自动使用原生工具，可检查 Job 限制或 cgroup 委派。立即关闭可运行 `margo review --ptc=false --fresh`，后续将 `ptc` 设为 `false` 并重启仍在使用旧配置的服务。退回旧版前移除配置键和命令行开关。详见[历史样本复算、复跑失败处理与离线验收](../eval/ptc/README.md)。
 
 ## 使用
 

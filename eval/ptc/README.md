@@ -1,6 +1,6 @@
 # P09 paired investigation results
 
-**Keep PTC opt-in.** The 56 model samples in this report and in `samples.jsonl` are historical measurements from pre-merge P08 `047faa53`. The release checks and worker probes below were rerun on merged master `c433b920e7bdd18a507cf7c3ecd37455576ddc40` plus the P09 tests. Current model quality, provider tokens and model latency remain unmeasured.
+**Keep PTC opt-in.** The 56 model samples in this report and in `samples.jsonl` are historical measurements from pre-merge P08 `047faa53`. This local historical baseline is unavailable from the public remote. The committed samples support independent recomputation of the tables. Public commits alone cannot reconstruct the original model run. The release checks and worker probes below were rerun on merged master `c433b920e7bdd18a507cf7c3ecd37455576ddc40` plus the P09 tests. Current model quality, provider tokens and model latency remain unmeasured.
 
 In this small controlled workload it preserved the expected evidence but required more turns, input, output and wall time. Keep native reads for small tasks. Next, try narrower calls that emit exact paths and line ranges and measure how often the model verifies them again. Expand the trial only after independently repeated, unguided reviews show lower cost without worse tail latency, recall or withdrawals. Default enablement needs a separate decision.
 
@@ -41,22 +41,28 @@ From the repository root with Git and Go, run offline replay and aggregate the [
 go test ./cmd/margo-eval -run TestCommittedCases -count=1
 go test ./internal/review -run '^(TestDebitInvestigation|TestPTC)' -count=1 -v
 python eval/ptc/summarize.py
+python -B -m unittest discover -s eval/ptc
 ```
 
-To run the same live Windows protocol on the checked-out revision with a configured tool-capable provider, run in a fresh PowerShell session. Only this block uses model quota. The helper resolves normal Margo provider settings outside the test process. No API key goes into logs or fixtures.
+To run the same live Windows protocol on the checked-out revision with a configured tool-capable provider, run in a fresh PowerShell 7 session. Both runs finish before aggregation. Each log must contain a complete matrix. Empty, diagnostic-only, incomplete or duplicate inputs fail validation. Complete runs with invalid samples print counts and CHECK rows before returning failure. Any failed native command also fails the recipe, even with valid logs. Only this block uses model quota. The helper resolves normal Margo provider settings outside the test process. No API key goes into logs or fixtures.
 
 ```powershell
 $ErrorActionPreference='Stop'
-$PSNativeCommandUseErrorActionPreference=$true
+$PSNativeCommandUseErrorActionPreference=$false
 go build -o .p09/client.exe ./eval/ptc
+if ($LASTEXITCODE) { throw "client build failed ($LASTEXITCODE)" }
 $env:MARGO_DEBIT_CLIENT=(Resolve-Path .p09/client.exe).Path
 $env:MARGO_DEBIT_APPDATA=$env:APPDATA
 $env:MARGO_DEBIT_MODEL='magpie/remote-magpie/group/deepseek-v4.1-flash'
+$runStatus = @()
 foreach ($n in 1,2) {
   go test ./internal/review -run '^TestDebitInvestigation$' -v -count=1 -timeout 50m > ".p09/run$n.txt"
-  if ($LASTEXITCODE) { throw "inspect run $n" }
+  $runStatus += $LASTEXITCODE
 }
 python eval/ptc/summarize.py .p09/run1.txt .p09/run2.txt
+$summaryStatus = $LASTEXITCODE
+Write-Output "run1=$($runStatus[0]) run2=$($runStatus[1]) summary=$summaryStatus"
+if ($summaryStatus -or ($runStatus -ne 0)) { throw "inspect .p09/run*.txt" }
 ```
 
 ## Current offline replay (c433b920)

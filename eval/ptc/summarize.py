@@ -11,6 +11,7 @@ expected = Counter((c['id'], arm, warm) for c in cases for arm in (False, True) 
 rows = []
 runs = {}
 for path in sys.argv[1:] or [Path(__file__).with_name('samples.jsonl')]:
+    before = len(rows)
     for line in Path(path).read_text(encoding='utf-8').splitlines():
         pos = line.find('{"Case":')
         if pos >= 0:
@@ -19,8 +20,12 @@ for path in sys.argv[1:] or [Path(__file__).with_name('samples.jsonl')]:
             run = (path, row.get('Run', 1))
             runs.setdefault(run, Counter())[(row['Case'], row['PTC'], row['Warm'])] += 1
 
-if not rows or any(counts != expected for counts in runs.values()):
-    sys.exit('Incomplete run, duplicate cell or unknown case')
+    if len(rows) == before:
+        sys.exit(f'{path}: no samples found')
+
+for (path, run), counts in runs.items():
+    if counts != expected:
+        sys.exit(f'{path}: run {run}: incomplete run, duplicate cell or unknown case')
 if any(r['Valid'] and r['Usage'] is None for r in rows):
     sys.exit('Offline replay has no model verdicts')
 
@@ -49,3 +54,6 @@ for arm in (False, True):
 for r in rows:
     if not r['Valid'] or r['FalsePositive'] or (r['Case'] != 'recheck' and not r['Found']):
         print('CHECK', r)
+
+if any(not r['Valid'] for r in rows):
+    sys.exit(1)
