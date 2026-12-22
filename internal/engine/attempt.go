@@ -464,30 +464,14 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 		}
 		if allow(nil) {
 			gate := func(live gh.PR) bool { return allow(&live) }
-			draft, _ := e.book.LoadDraft(draftID)
 			publication = e.publisher.AutoPost(ctx, draftID, gate)
-			if publication.Status == "posted" && len(draft.ReplyDraftIDs) > 0 {
-				// A push may have consumed explicit requests. Each reply owns its own intent.
-				posted, err := e.book.LoadDraft(draftID)
-				if err == nil && posted.Posted != nil {
-					for _, id := range draft.ReplyDraftIDs {
-						reply, err := e.book.LoadDraft(id)
-						if err != nil || reply.Reply == nil || reply.HeadSHA != head || reply.Status != store.DraftOpen || reply.Reply.LocalReason != "" {
-							continue
-						}
-						pub := e.publisher.AutoPost(ctx, id, gate)
-						if pub.Status != "posted" {
-							publication.Warnings = append(publication.Warnings, fmt.Sprintf("reply %s: %s %s %s", id, pub.Status, pub.Reason, pub.Error))
-						}
-					}
-				}
-				// A reply gate cannot change the recorded outcome of the posted review.
-				refused = nil
-			}
 		}
 		cancel()
 		e.send(func() {
 			e.inFlightPubs--
+			if attemptID != draftID {
+				e.enqueueAutoReplies(draftID)
+			}
 			if p, ok := e.prs[key]; ok {
 				p.publishing = false
 				p.dirty = true

@@ -357,6 +357,7 @@ finish:
 			e.logf("reconcile publish %s: %v", draftID, lastErr)
 		} else if posted != nil {
 			e.recordReconciledPublish(draftID, *posted)
+			e.enqueueAutoReplies(draftID)
 		}
 		if e.shutdown {
 			return

@@ -70,6 +70,14 @@ func (e *Engine) deferredDrafts() map[string]deferredPublication {
 // recordPublication journals a publication outcome and keeps the in-memory
 // attempt view in step with the event stream.
 func (e *Engine) recordPublication(pr *prState, attemptID, draftID string, publication state.Publication) {
+	// Linked replies have no independent review attempt. Keep their outcome on the child.
+	if attemptID == draftID {
+		if err := e.book.RecordAutoReply(draftID, publication); err != nil {
+			e.logf("save reply outcome %s: %v", draftID, err)
+			e.recoveryFailed = true
+		}
+		return
+	}
 	pev := state.AttemptEvent{
 		Ev: state.EvPublished, ID: attemptID, At: e.clock.Now(),
 		DraftID: draftID, Publish: &publication,
@@ -193,6 +201,16 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		if len(draft.PendingRechecks) > 0 {
 			continue
 		}
+		if id == d.draftID && draft.Reply != nil {
+			if !draft.Reply.AutoPending {
+				delete(e.deferred, id)
+				continue
+			}
+			if draft.Reply.RetryAt.After(now) {
+				e.watchRead(policy.GitHubReadStatus{Until: draft.Reply.RetryAt})
+				continue
+			}
+		}
 		if view := e.attempts[id]; view != nil && view.Publish != nil && view.Publish.RetryAt.After(now) {
 			e.watchRead(policy.GitHubReadStatus{Until: view.Publish.RetryAt})
 			continue
@@ -228,6 +246,7 @@ func (e *Engine) abandonDeferred(pr *prState, id string, d deferredPublication, 
 // restoreDeferredPublications rebuilds the pending set from the attempt event
 // stream so a restart resumes deferred auto-posts.
 func (e *Engine) restoreDeferredPublications() {
+	e.enqueueAutoReplies("")
 	for _, id := range e.order {
 		view := e.attempts[id]
 		if view == nil || view.Publish == nil || view.Publish.Status != PublicationDeferred ||
@@ -241,6 +260,13 @@ func (e *Engine) restoreDeferredPublications() {
 		e.deferredDrafts()[id] = deferredPublication{
 			key: key, draftID: view.DraftID, head: view.Head, trigger: policy.TriggerWatch,
 		}
+	}
+}
+
+func (e *Engine) enqueueAutoReplies(parent string) {
+	for _, d := range e.book.PendingAutoReplies(parent) {
+		k := state.NewPRKey(d.Owner, d.Repo, d.Number)
+		e.deferredDrafts()[d.ID] = deferredPublication{key: k, draftID: d.ID, head: d.HeadSHA, trigger: policy.TriggerWatch}
 	}
 }
 

@@ -19,6 +19,9 @@ func postReply(ctx context.Context, d Deps, client *gh.Client, draft store.Draft
 	intent := draft.PublishIntent
 	var result PostResult
 	if intent == nil {
+		if d.SkipDraft && r.ParentID != "" && !r.AutoPending {
+			return result, ErrAutoPostSkipped
+		}
 		if !confirm(draft, r.Body) {
 			return result, refusedErrorf("post aborted")
 		}

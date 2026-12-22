@@ -1072,7 +1072,7 @@ func TestRecheckPreservesValidItemsAfterRebuttalRetries(t *testing.T) {
 	if result.failure != nil || result.report.Stats.FormatRetries != 2 || len(result.rechecks) != 2 {
 		t.Fatalf("expected a successful batch after two retries: %#v", result)
 	}
-	if bad, fixed := result.rechecks[0], result.rechecks[1]; bad.Status != finding.RecheckUnclear || bad.Note != "" || fixed.Status != finding.RecheckResolved || fixed.Note != "Guard added." {
+	if bad, fixed := result.rechecks[0], result.rechecks[1]; bad.Status != finding.RecheckUnclear || !strings.Contains(bad.Note, "supporting the rebuttal") || strings.Contains(bad.Note, "Missing evidence.") || fixed.Status != finding.RecheckResolved || fixed.Note != "Guard added." {
 		t.Fatalf("expected only the malformed rebuttal to be downgraded: %#v", result.rechecks)
 	}
 }

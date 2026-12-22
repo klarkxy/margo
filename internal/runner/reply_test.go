@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -41,7 +42,7 @@ func TestPushReviewSkipsRequestedResolutionReply(t *testing.T) {
 }
 
 func TestStandaloneReply(t *testing.T) {
-	for _, mode := range []string{"success", "response lost", "restart", "policy changed", "account", "closed", "head"} {
+	for _, mode := range []string{"success", "manual first", "parent first", "response lost", "restart", "policy changed", "account", "closed", "head"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			open := func() *state.Book {
@@ -55,7 +56,8 @@ func TestStandaloneReply(t *testing.T) {
 				}
 				return b
 			}
-			var writes atomic.Int32
+			linked := mode == "manual first" || mode == "parent first"
+			var writes, reviews atomic.Int32
 			var sent atomic.Value
 			var visible atomic.Bool
 			visible.Store(mode != "restart")
@@ -88,6 +90,12 @@ func TestStandaloneReply(t *testing.T) {
 						}
 					}
 					fmt.Fprint(w, `]`)
+				case "POST /repos/o/r/pulls/7/reviews":
+					if !linked {
+						t.Error("unexpected review")
+					}
+					reviews.Add(1)
+					fmt.Fprint(w, `{"id":123,"submitted_at":"2026-01-01T00:00:01Z","html_url":"https://example.test/review/123"}`)
 				case "POST /repos/o/r/pulls/7/comments/9/replies":
 					writes.Add(1)
 					var req struct{ Body string }
@@ -95,7 +103,7 @@ func TestStandaloneReply(t *testing.T) {
 						t.Error(err)
 					}
 					sent.Store(req.Body)
-					if mode != "success" {
+					if mode != "success" && !linked {
 						panic(http.ErrAbortHandler)
 					}
 					fmt.Fprint(w, `{"id":14}`)
@@ -115,6 +123,20 @@ func TestStandaloneReply(t *testing.T) {
 				},
 			}
 			deps := Deps{Ledger: open(), GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, Config: store.Config{Labels: testLabelsConfig()}}
+			var parent store.Draft
+			if linked {
+				deps.Config.Labels = store.LabelsConfig{}
+				deps.AllowAutoPost = func(gh.PR) bool { return true }
+				d.ID = state.ReplyID(d.Reply.RootID, d.Reply.RequestID)
+				parent = store.Draft{
+					Owner: d.Owner, Repo: d.Repo, Number: d.Number, HeadSHA: d.HeadSHA, Model: d.Model,
+					Rechecks: d.Rechecks, ReplyRequests: map[string]int64{"f1": 10}, ReplyDraftIDs: []string{d.ID},
+				}
+				if err := deps.Ledger.SaveDraft(&parent); err != nil {
+					t.Fatal(err)
+				}
+				d.Reply.ParentID = parent.ID
+			}
 			if err := deps.Ledger.SaveDraft(&d); err != nil {
 				t.Fatal(err)
 			}
@@ -123,6 +145,36 @@ func TestStandaloneReply(t *testing.T) {
 			}
 			if p, err := PreviewDraft(nil, d, nil); err != nil || p != "Fixed." {
 				t.Fatalf("preview %q %v", p, err)
+			}
+			postParent := func() {
+				t.Helper()
+				auto := deps
+				auto.SkipDraft = true
+				res, err := Post(t.Context(), auto, parent.ID, nil, confirmYes)
+				if err != nil || res.ReviewID != 123 || reviews.Load() != 1 {
+					t.Fatalf("parent review %+v writes %d err %v", res, reviews.Load(), err)
+				}
+			}
+			switch mode {
+			case "manual first":
+				asked := false
+				_, err := Post(t.Context(), deps, d.ID, nil, func(store.Draft, string) bool { asked = true; return false })
+				if !asked || err == nil || writes.Load() != 0 || reviews.Load() != 0 {
+					t.Fatalf("declined reply: asked %t replies %d reviews %d err %v", asked, writes.Load(), reviews.Load(), err)
+				}
+				auto := deps
+				auto.SkipDraft = true
+				_, err = Post(t.Context(), auto, d.ID, nil, confirmYes)
+				if !errors.Is(err, ErrAutoPostSkipped) || writes.Load() != 0 || reviews.Load() != 0 {
+					t.Fatalf("unauthorized reply: replies %d reviews %d err %v", writes.Load(), reviews.Load(), err)
+				}
+			case "parent first":
+				postParent()
+				child, err := open().LoadDraft(d.ID)
+				if err != nil || !child.Reply.AutoPending || writes.Load() != 0 {
+					t.Fatalf("pending reply %+v writes %d err %v", child, writes.Load(), err)
+				}
+				deps.SkipDraft = true
 			}
 			denied := errors.New("policy changed")
 			confirmed := false
@@ -162,13 +214,20 @@ func TestStandaloneReply(t *testing.T) {
 				visible.Store(true)
 				result, err = Reconcile(t.Context(), deps, d.ID, saved.PublishIntent.ID)
 			}
-			if err != nil || result.Reconciled != (mode != "success") || !strings.HasSuffix(result.HTMLURL, "#discussion_r14") || writes.Load() != 1 {
+			if err != nil || !confirmed || result.Reconciled != (mode != "success" && !linked) || !strings.HasSuffix(result.HTMLURL, "#discussion_r14") || writes.Load() != 1 {
 				t.Fatalf("result %+v writes %d error %v", result, writes.Load(), err)
 			}
 			saved, err := open().LoadDraft(d.ID)
 			p := saved.Posted
 			if err != nil || saved.PublishIntent != nil || p == nil || p.ReviewID != 0 || p.ReplyIDs[14] != 9 || p.PublishID == "" || sent.Load() != "Fixed.\n\n<!-- margo-publish:"+p.PublishID+" -->" {
 				t.Fatalf("receipt %+v %v", p, err)
+			}
+			if mode == "manual first" {
+				postParent()
+				after, err := open().LoadDraft(d.ID)
+				if err != nil || after.Reply.AutoPending || after.PublishIntent != nil || !reflect.DeepEqual(after.Posted, p) || writes.Load() != 1 {
+					t.Fatalf("reply after parent %+v writes %d err %v", after, writes.Load(), err)
+				}
 			}
 		})
 	}

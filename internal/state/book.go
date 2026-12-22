@@ -397,7 +397,7 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 			return fmt.Errorf("reply conflicts with review %s", d.ID)
 		}
 	}
-	linkReplies(d, replies)
+	doc.linkReplies(d, replies)
 	replaced := false
 	for i := range doc.Drafts {
 		if doc.Drafts[i].ID == d.ID {
@@ -878,6 +878,20 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 		}
 		rec := record
 		work.Posted = &rec
+		if work.Reply != nil {
+			work.Reply.AutoPending = false
+			work.Reply.RetryAt = time.Time{}
+			work.Reply.LocalReason = ""
+		} else if work.PublishIntent.AutoReplies && record.ReviewID > 0 {
+			// The receipt and the authorization to resume its replies must survive together.
+			for i := range clone.Drafts {
+				child := &clone.Drafts[i]
+				r := child.Reply
+				if r != nil && r.ParentID == id && child.HeadSHA == work.HeadSHA && child.Status == store.DraftOpen && child.PublishIntent == nil && r.LocalReason == "" && slices.Contains(work.ReplyDraftIDs, child.ID) {
+					r.AutoPending = true
+				}
+			}
+		}
 	} else if work.Posted.ReviewID != record.ReviewID {
 		return fmt.Errorf("cannot repair findings for review %d", record.ReviewID)
 	} else if len(record.RootCommentIDs) > 0 {
@@ -1218,4 +1232,55 @@ func (b *Book) hasMatchingDraft(k PRKey, matches func(*store.Draft) bool) bool {
 		}
 	}
 	return false
+}
+
+// PendingAutoReplies omits uncertain writes: only intent reconciliation owns those.
+func (b *Book) PendingAutoReplies(parent string) []store.Draft {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []store.Draft
+	collect := func(doc *PRDoc) {
+		for _, d := range doc.Drafts {
+			if d.Reply != nil && d.Reply.AutoPending && (parent == "" || d.Reply.ParentID == parent) && d.Status == store.DraftOpen && d.PublishIntent == nil {
+				out = append(out, cloneDraft(d))
+			}
+		}
+	}
+	if parent != "" {
+		_, doc, i := b.findDraft(parent)
+		if doc != nil && doc.Drafts[i].Posted != nil && len(doc.Drafts[i].ReplyDraftIDs) > 0 {
+			collect(doc)
+		}
+	} else {
+		for _, doc := range b.docs {
+			collect(doc)
+		}
+	}
+	return out
+}
+
+func (b *Book) RecordAutoReply(id string, p Publication) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	k, doc, i := b.findDraft(id)
+	if doc == nil {
+		return store.ErrDraftNotFound
+	}
+	d := doc.Drafts[i]
+	if d.Reply == nil || !d.Reply.AutoPending || d.Posted != nil || d.PublishIntent != nil {
+		return nil
+	}
+	tx := b.tx()
+	r := tx.doc(k).Drafts[i].Reply
+	r.AutoPending = p.Status == "deferred"
+	r.RetryAt = p.RetryAt
+	r.LocalReason = p.Reason
+	if r.LocalReason == "" {
+		r.LocalReason = p.Error
+	}
+	if r.LocalReason == "" {
+		r.LocalReason = p.Status
+	}
+	tx.dirty[k] = true
+	return tx.commit()
 }

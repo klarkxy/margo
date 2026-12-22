@@ -350,7 +350,7 @@ func (doc *PRDoc) completeDraftRecheck(h recheckHandoff, result finding.Recheck,
 			return
 		}
 		d.PendingRechecks = slices.Delete(d.PendingRechecks, pending, pending+1)
-		linkReplies(d, replies)
+		doc.linkReplies(d, replies)
 		if j := slices.IndexFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == result.ID }); j >= 0 {
 			d.Rechecks[j] = result
 		} else {
@@ -402,8 +402,15 @@ func (b *Book) stageReplies(doc *PRDoc, head string, replies []store.Draft, keys
 	return nil
 }
 
-func linkReplies(d *store.Draft, replies []store.Draft) {
+func (doc *PRDoc) linkReplies(d *store.Draft, replies []store.Draft) {
 	for _, reply := range replies {
+		for i := range doc.Drafts {
+			child := &doc.Drafts[i]
+			if child.ID == reply.ID && child.Reply != nil && child.Status == store.DraftOpen && child.PublishIntent == nil && !child.Reply.AutoPending {
+				child.Reply.ParentID = d.ID
+				reply.Reply.ParentID = d.ID
+			}
+		}
 		if d.ReplyRequests == nil {
 			d.ReplyRequests = make(map[string]int64)
 		}

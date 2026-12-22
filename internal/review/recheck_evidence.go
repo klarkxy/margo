@@ -22,6 +22,17 @@ type rebuttalEvidence struct {
 
 const maxRebuttalEvidenceLine = 1_000_000_000
 
+func recheckReason(language, en, zh, ja string) string {
+	switch language {
+	case "zh":
+		return zh
+	case "ja":
+		return ja
+	default:
+		return en
+	}
+}
+
 func hasRebuttalReply(replies []source.ThreadReply) bool {
 	for _, reply := range replies {
 		if strings.TrimSpace(reply.Body) != "" {

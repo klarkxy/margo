@@ -1143,7 +1143,8 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			return PostResult{}, ErrAutoPostSkipped
 		}
 		intent, err := d.Ledger.BeginPublish(draftID, token, store.PublishIntent{
-			Dropped: drops, Verdict: sink.Verdict(publication, drop), ResolutionCommentIDs: resolutionCommentIDs,
+			AutoReplies: d.SkipDraft && len(draft.ReplyDraftIDs) > 0,
+			Dropped:     drops, Verdict: sink.Verdict(publication, drop), ResolutionCommentIDs: resolutionCommentIDs,
 			Rechecks: append([]finding.Recheck{}, publication.Rechecks...), RecheckCommentIDs: recheckCommentIDs,
 			InlineMinSeverity: inlineMinSeverity,
 		})
