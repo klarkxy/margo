@@ -426,6 +426,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	skippedFiles := baselineOK && !req.Full && skippedUnreviewedFiles(baseline)
 	incremental := baselineOK && !req.Full && !skippedFiles
 	opts := source.PROptions{
+		OriginalHead:    originalHead,
 		TargetOnly:      req.Target != nil,
 		SnapshotBackend: cmp.Or(req.SnapshotBackend, d.Config.SnapshotBackend, "worktree"),
 		LayerFS:         d.Config.LayerFS,

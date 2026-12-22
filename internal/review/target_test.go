@@ -39,7 +39,9 @@ func TestTargetOnly(t *testing.T) {
 	first := commit("unsafe()\npackage caller\n")
 	after := commit("package caller\n")
 	opts := Options{OriginalHead: first, Input: &source.ReviewInput{Head: after, RepoDir: dir}}
-	if targetLineChanged(t.Context(), opts, "caller.go", 0) || !targetLineChanged(t.Context(), opts, "caller.go", 1) {
+	zero, zeroErr := targetLineChanged(t.Context(), opts, "caller.go", 0)
+	one, oneErr := targetLineChanged(t.Context(), opts, "caller.go", 1)
+	if zeroErr != nil || oneErr != nil || zero || !one {
 		t.Fatal("first-line deletion must cite the surviving first line, never line zero")
 	}
 	beforeDeletion := commit("package caller\nunsafe()\nif ok { call() }\n")
@@ -58,6 +60,7 @@ func TestTargetOnly(t *testing.T) {
 	}{
 		{"deletion", beforeDeletion, "resolved", "Removed unchecked call", "resolved", 2},
 		{"fix", old, "resolved", "Added guard", "resolved", 2},
+		{"missing object", strings.Repeat("f", 40), "resolved", "Added guard", "incomplete", 2},
 		{"same head", head, "resolved", "Added guard", "unclear", 2},
 		{"unchanged line", old, "resolved", "Added guard", "unclear", 1},
 		{"claim only", old, "resolved", "Author says fixed", "unclear", 0},
@@ -79,6 +82,12 @@ func TestTargetOnly(t *testing.T) {
 			}
 			client.responses = append(client.responses, terminalEvents("submit_rechecks", fmt.Sprintf(`{"rechecks":[{"id":"target","status":%q,"note":%q%s}]}`, tc.status, tc.note, evidence)))
 			result, err := Run(t.Context(), Options{TargetOnly: true, OriginalHead: tc.original, Input: input, Client: client, Model: "fake", Artifacts: &Artifacts{}})
+			if tc.want == "incomplete" {
+				if err == nil || len(result.Rechecks) != 0 || result.Usage.Output != 2 {
+					t.Fatalf("missing evidence: err=%v decisions=%+v usage=%+v", err, result.Rechecks, result.Usage)
+				}
+				return
+			}
 			if err != nil || len(result.Rechecks) != 1 || result.Rechecks[0].Status != tc.want {
 				t.Fatalf("rechecks = %+v, err = %v", result.Rechecks, err)
 			}

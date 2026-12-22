@@ -800,7 +800,7 @@ func TestReplyClosedRetryRejectedAfterPush(t *testing.T) {
 }
 
 func TestReplyLateClosedExpansion(t *testing.T) {
-	for _, mode := range []string{"live", "restart", "restart_ready", "cancel_retry", "cancel_restart", "disabled", "unconsumed", "new_head"} {
+	for _, mode := range []string{"live", "restart", "restart_ready", "cancel_retry", "cancel_restart", "disabled", "unconsumed", "cold_evidence", "new_head"} {
 		t.Run(mode, func(t *testing.T) {
 			restart := mode == "restart"
 			h, c, actor, scan := setupRecheckInbox(t)
@@ -906,6 +906,32 @@ func TestReplyLateClosedExpansion(t *testing.T) {
 			}
 			if mode == "disabled" {
 				actor(func() { e.cfg.Watch.AutoPost = false; e.decideAndDispatch(nil); e.cfg.Watch.AutoPost = true })
+			}
+			if mode == "cold_evidence" {
+				failed := h.finishAndWait(next.ID, ExecResult{Err: errors.New("target recheck incomplete: original published commit unavailable")})
+				if failed.Outcome != state.OutcomeFailed || failed.Usage != nil {
+					t.Fatal(failed)
+				}
+				assertSingleFinishedEvent(t, h.store, next.ID)
+				recovered, book := recoverFinishForTest(t, h)
+				if _, ok := recovered.deferred[push.ID]; !ok {
+					t.Fatal("lost deferred publication")
+				}
+				if _, ok := book.RecheckTarget(k, q.Key()); !ok {
+					t.Fatal("lost retry eligibility")
+				}
+				if _, ok := book.RecheckResult(k, q.Key()); ok {
+					t.Fatal("saved decision despite missing evidence")
+				}
+				if _, _, err := book.ClaimDraft(saved.ID); !errors.Is(err, store.ErrRecheckPending) {
+					t.Fatal(err)
+				}
+				expectNoPost(h)
+				scan(19)
+				next = h.awaitStarted()
+				if next.Head != "next" || next.Trigger != triggerRecheck {
+					t.Fatal(next)
+				}
 			}
 			if mode == "unconsumed" {
 				h.finishAndWait(next.ID, ExecResult{Err: context.DeadlineExceeded})

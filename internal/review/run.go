@@ -756,8 +756,17 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 			evidencePath := raw.Evidence.readPath(fileReader.reads)
 			cite := fmt.Sprintf("%s:%d", evidencePath, int(raw.Evidence.Line))
 			explanation := strings.Trim(strings.ReplaceAll(raw.Note, cite, ""), " \t\r\n`()[]:.")
-			if explanation == "" || evidencePath == "" || (!resolved && !hasRebuttalReply(item.Replies)) ||
-				(resolved && !targetLineChanged(ctx, opts, evidencePath, int(raw.Evidence.Line))) {
+			valid := explanation != "" && evidencePath != "" && (resolved || hasRebuttalReply(item.Replies))
+			if valid && resolved {
+				changed, err := targetLineChanged(ctx, opts, evidencePath, int(raw.Evidence.Line))
+				if err != nil {
+					finish(fmt.Errorf("target recheck incomplete: compare original published commit: %w", err))
+					out.rechecks = nil
+					return out
+				}
+				valid = changed
+			}
+			if !valid {
 				recheck.Status = finding.RecheckUnclear
 				recheck.Note = ""
 			} else {

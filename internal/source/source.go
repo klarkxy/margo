@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
@@ -144,6 +145,7 @@ type Options struct {
 }
 
 type PROptions struct {
+	OriginalHead    string // Published commit required by a targeted recheck.
 	TargetOnly      bool
 	SnapshotBackend string
 	LayerFS         layerfs.Config
@@ -420,6 +422,12 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 		return nil, nil, fetchErr
 	}
 	fetchedHead, err := resolveCommit(ctx, abs, headRef)
+	if err == nil && opts.TargetOnly && strings.EqualFold(fetchedHead, opts.HeadSHA) {
+		if evidenceErr := prepareRecheckHead(ctx, abs, remote, opts.OriginalHead); evidenceErr != nil {
+			unlock()
+			return nil, nil, fmt.Errorf("target recheck incomplete: original published commit unavailable: %w", evidenceErr)
+		}
+	}
 	unlock()
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve fetched PR head: %w", err)
@@ -429,6 +437,30 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	}
 	opts.Remote = remote
 	return prepareCommittedRange(ctx, abs, opts)
+}
+
+// Caller holds the repository lock. A force push can leave the original
+// commit outside both fetched histories, even after a successful PR fetch.
+func prepareRecheckHead(ctx context.Context, dir, remote, sha string) error {
+	if len(sha) != 40 && len(sha) != 64 {
+		return fmt.Errorf("expected a full commit SHA")
+	}
+	if _, err := hex.DecodeString(sha); err != nil {
+		return fmt.Errorf("invalid commit SHA")
+	}
+	if !commitExists(ctx, dir, sha) {
+		if _, err := gitFetch(ctx, dir, "fetch", "--no-tags", "--no-write-fetch-head", remote, sha); err != nil {
+			return err
+		}
+	}
+	got, err := resolveCommit(ctx, dir, sha)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(got, sha) {
+		return fmt.Errorf("published SHA did not resolve to the original commit")
+	}
+	return nil
 }
 
 func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input *ReviewInput) error {
