@@ -211,8 +211,10 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	if !cfg.AnyAutoPostEnabled() {
 		return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 	}
+	isReply := false
 	if p.Book != nil {
 		if draft, derr := p.Book.LoadDraft(draftID); derr == nil {
+			isReply = draft.Reply != nil
 			if !cfg.EffectiveAutoPost(draft.Owner + "/" + draft.Repo) {
 				return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 			}
@@ -236,11 +238,13 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
-	// Reply verification also reads identity, permissions and the thread before writing.
-	// Only the initial GetPR can be deferred here; reconciliation and uncertain
-	// writes retain their normal failure handling.
-	if failure, ok := gh.ReadFailureOf(err); !posted.ReviewAttempted && ok && failure.Operation == "get_pr" && gh.IsTransient(err) {
+	// Reviews defer only the initial GetPR; replies also verify identity,
+	// permissions and the thread before writing.
+	if failure, ok := gh.ReadFailureOf(err); !posted.ReviewAttempted && ok && (isReply || failure.Operation == "get_pr") && gh.IsTransient(err) {
 		return state.Publication{Status: PublicationDeferred, Reason: "github_read_" + string(failure.Kind), RetryAt: failure.RetryAt, Account: publishAccountOf(cfg, ghClient)}
+	}
+	if isReply && !posted.ReviewAttempted && errors.Is(err, gh.ErrReadHeld) {
+		return state.Publication{Status: PublicationDeferred, Reason: "github_read_reply", Account: publishAccountOf(cfg, ghClient)}
 	}
 	var held *heldRead
 	var limited *gh.APIError
