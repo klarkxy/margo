@@ -118,9 +118,12 @@ func (e *Engine) executeTarget(ctx context.Context, cfg store.Config, a Attempt,
 		live, err := job.client.GetPR(ctx, a.PR.Owner, a.PR.Repo, a.PR.Number)
 		if err != nil {
 			result.Err = err
-		} else if live.State != "open" || !live.Matches(a.PR.Owner, a.PR.Repo, a.PR.Number) || !strings.EqualFold(live.HeadSHA, a.Head) {
+		} else if pull := live.Pull(); !live.Matches(a.PR.Owner, a.PR.Repo, a.PR.Number) || !pull.ValidOpen() {
 			result.Err = context.Canceled
 			result.PRUnverified = true
+		} else if !strings.EqualFold(pull.HeadSHA, a.Head) {
+			result.Pull = &pull
+			result.Err = context.Canceled
 		}
 	}
 	e.send(func() { e.finishAttempt(a.PR, a.ID, result) })
@@ -128,6 +131,15 @@ func (e *Engine) executeTarget(ctx context.Context, cfg store.Config, a Attempt,
 
 func (e *Engine) finishTarget(pr *prState, ra *runningAttempt, result ExecResult, ev *state.AttemptEvent) {
 	job := ra.target
+	if pull := result.Pull; ra.cause == "" && pull != nil && pull.Number == pr.key.Number && pull.ValidOpen() && !strings.EqualFold(pull.HeadSHA, ra.attempt.Head) {
+		ev.Outcome, ev.ErrorClass, ev.Error = state.OutcomeSuperseded, "", ""
+		if ra.version == e.pullVersion(pr.key) {
+			e.observeOpenPull(pr.key, *pull, ev.At)
+		} else if pr.obs != nil && strings.EqualFold(pr.obs.HeadSHA, ra.attempt.Head) {
+			pr.requireVerification("execution_unverified")
+		}
+		return
+	}
 	if result.PRUnverified && ra.cause == "" {
 		pr.requireVerification("execution_unverified")
 	}

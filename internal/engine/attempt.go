@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -155,6 +156,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	ra := pr.running
 	if result.Err == nil && ra.cause == "" && e.replies.writing[key.FullName()] {
+		// Whole-review execution is complete. A later cancellation can stop
+		// publication but cannot revoke the draft while the inbox drains.
+		ra.awaitingHandoff = ra.target == nil && result.Draft != nil
 		e.replies.afterWrite = append(e.replies.afterWrite, func() { e.finishAttempt(key, id, result) })
 		return
 	}
@@ -167,18 +171,15 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	var outcome, errText string
 	var errClass policy.ErrorClass
 	var draftID string
-	saveDraft := false
-
 	if result.Err == nil {
 		switch {
+		case ra.awaitingHandoff:
+			outcome = state.OutcomeSucceeded
 		case ra.cause == causeStopped || ra.cause == causeUserCanceled:
 			outcome = state.OutcomeStopped
 		case ra.cause == causeSuperseded:
 			outcome = state.OutcomeSuperseded
 		default:
-			saveDraft = true
-		}
-		if outcome == "" && saveDraft {
 			outcome = state.OutcomeSucceeded
 		}
 	} else {
@@ -212,6 +213,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		head = result.Draft.HeadSHA
 	}
 	userCanceled := ra.cause == causeUserCanceled
+	stale := ra.awaitingHandoff && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
+	suppressPost := ra.awaitingHandoff && (stale || ra.cause == causeUserCanceled || ra.cause == causeSuperseded || ra.cause == causeStopped)
 	ev := state.AttemptEvent{
 		Ev: state.EvFinished, ID: id, At: now, PR: key.String(),
 		Head: head, Outcome: outcome, UserCanceled: userCanceled,
@@ -220,6 +223,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		LogDir: result.LogDir, Usage: result.Usage, Perf: result.Perf,
 	}
 	if ra.target != nil {
+		if userCanceled {
+			// Drop copies collected while this attempt ran. A bound handoff can retry on the next poll.
+			canceled := ra.target.request.Key()
+			pr.rechecks = slices.DeleteFunc(pr.rechecks, func(q followup.Recheck) bool { return q.Key() == canceled })
+		}
 		result.Draft = nil
 		e.finishTarget(pr, ra, result, &ev)
 		outcome, errClass, errText = ev.Outcome, policy.ErrorClass(ev.ErrorClass), ev.Error
@@ -227,12 +235,19 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if outcome == state.OutcomeSucceeded && result.Draft != nil {
 		draft := *result.Draft
 		unread := e.protectUnread(pr, ra.attempt, &draft)
+		var consumed []state.RecheckKey
+		if stale {
+			draft.Status = store.DraftStale
+			unread = nil
+		} else {
+			consumed = consumedRechecks(ra.attempt, draft)
+		}
 		// Persist the hold with the draft finish so a crash before the publication
 		// journal entry cannot strand a completed watch review.
-		if ra.attempt.Trigger == policy.TriggerWatch && e.cfg.EffectiveAutoPost(key.FullName()) && !draft.IsIncomplete() {
+		if !suppressPost && ra.attempt.Trigger == policy.TriggerWatch && e.cfg.EffectiveAutoPost(key.FullName()) && !draft.IsIncomplete() {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
-		if err := e.book.SaveDraftWithRecheckHandoff(&draft, ev, consumedRechecks(ra.attempt, draft), unread); err != nil {
+		if err := e.book.SaveDraftWithRecheckHandoff(&draft, ev, consumed, unread); err != nil {
 			outcome = state.OutcomeFailed
 			errClass = policy.ErrClassInternal
 			ev.Publish = nil
@@ -333,6 +348,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		incomplete := result.Draft != nil && result.Draft.IsIncomplete()
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), ra.attempt.Trigger)
 		switch {
+		case suppressPost:
+			why := string(policy.ReasonCanceled)
+			if stale {
+				why = ReasonHeadChanged
+			}
+			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: why})
 		case ev.Publish != nil:
 			e.queueDeferred(pr, id, draftID, head, ra.attempt.Trigger, *ev.Publish)
 		case !ok:

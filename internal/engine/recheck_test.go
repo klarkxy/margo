@@ -222,8 +222,23 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 	scan := func(n int32) {
 		t.Helper()
 		stage.Store(n)
-		actor(func() { e.stopReplies(); e.startReplies(); e.startReplies() })
-		e.bgWG.Wait()
+		done := make(chan struct{})
+		actor(func() {
+			e.stopReplies()
+			e.startReplies()
+			e.startReplies()
+			if e.replies.cancel == nil {
+				close(done)
+				return
+			}
+			e.replies.afterWrite = append(e.replies.afterWrite, func() { close(done) })
+		})
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("reply writer did not drain")
+			return
+		}
 		h.barrier()
 	}
 	return h, c, actor, scan

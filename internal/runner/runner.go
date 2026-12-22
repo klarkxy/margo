@@ -384,11 +384,10 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			return out, err
 		}
 	}
-	if len(priorRows) > 0 && (newHead || len(req.Pending) > 0) {
-		metaWG.Add(1)
-		go func() {
-			defer metaWG.Done()
-			comments, cerr := client.ListPullComments(metaCtx, req.Owner, req.Repo, req.Number)
+	var discussionOnce sync.Once
+	loadDiscussion := func(ctx context.Context) {
+		discussionOnce.Do(func() {
+			comments, cerr := client.ListPullComments(ctx, req.Owner, req.Repo, req.Number)
 			if cerr != nil && req.Target != nil {
 				discussionErr = cerr
 				return
@@ -397,13 +396,20 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 				if !errors.Is(cerr, context.Canceled) && !errors.Is(cerr, context.DeadlineExceeded) {
 					warnf("warning: could not read pull comments: %v\n", cerr)
 				}
-				if metaCtx.Err() != nil {
-					return
-				}
 			}
 			discussion = comments
+		})
+	}
+	if len(priorRows) > 0 && (newHead || len(req.Pending) > 0) {
+		metaWG.Add(1)
+		go func() {
+			defer metaWG.Done()
+			loadDiscussion(metaCtx)
+			if discussionErr != nil || metaCtx.Err() != nil {
+				return
+			}
 			for _, row := range priorRows {
-				prior, requested := threadPrior(req, pr.HTMLURL, row, comments)
+				prior, requested := threadPrior(req, pr.HTMLURL, row, discussion)
 				if newHead || requested {
 					priors = append(priors, prior)
 				}
@@ -490,6 +496,9 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			candidates, accepted, err := pushRecheckRows(d.Ledger, rows, regularRows, fresh)
 			if err != nil {
 				return nil, err
+			}
+			if len(candidates) > 0 {
+				loadDiscussion(ctx)
 			}
 			fresh.Pending = accepted
 			updated := make([]source.PriorFinding, 0, len(candidates))

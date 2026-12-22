@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -799,7 +800,7 @@ func TestReplyClosedRetryRejectedAfterPush(t *testing.T) {
 }
 
 func TestReplyLateClosedExpansion(t *testing.T) {
-	for _, mode := range []string{"live", "restart", "restart_ready", "disabled", "unconsumed", "new_head"} {
+	for _, mode := range []string{"live", "restart", "restart_ready", "cancel_retry", "cancel_restart", "disabled", "unconsumed", "new_head"} {
 		t.Run(mode, func(t *testing.T) {
 			restart := mode == "restart"
 			h, c, actor, scan := setupRecheckInbox(t)
@@ -842,7 +843,28 @@ func TestReplyLateClosedExpansion(t *testing.T) {
 			if err != nil || len(saved.Rechecks) != 1 || saved.Rechecks[0].ID != "f1" {
 				t.Fatalf("stale draft %+v %v", saved.Rechecks, err)
 			}
-			if restart {
+			if mode == "cancel_retry" || mode == "cancel_restart" {
+				canceled := h.awaitStarted()
+				scan(19)
+				if err := e.Cancel(t.Context(), k); err != nil {
+					t.Fatal(err)
+				}
+				h.exec.waitCanceled(t, canceled.ID)
+				late := h.finishAndWait(canceled.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckResolved, Note: "ignored late result"}}})
+				if late.Outcome != state.OutcomeStopped {
+					t.Fatal(late)
+				}
+				if _, _, err := e.book.ClaimDraft(saved.ID); !errors.Is(err, store.ErrRecheckPending) {
+					t.Fatal("canceled evidence released draft", err)
+				}
+				expectNoPost(h)
+				assertSingleFinishedEvent(t, h.store, canceled.ID)
+				h.expectNoStart()
+				if mode == "cancel_retry" {
+					scan(19)
+				}
+			}
+			if restart || mode == "cancel_restart" {
 				h.cancel()
 				<-e.loopDone
 				e.bgWG.Wait()
@@ -1012,6 +1034,83 @@ func TestReplyLateClosedExpansion(t *testing.T) {
 				t.Fatal("wrong draft on release", updated.Rechecks, err)
 			}
 			h.expectNoStart()
+		})
+	}
+}
+
+func TestFullReviewWriterDrain(t *testing.T) {
+	for _, mode := range []string{"normal", "cancel", "push"} {
+		t.Run(mode, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			h, _, actor, scan := setupRecheckInbox(t, sync.OnceFunc(func() { close(entered); <-release }))
+			defer unblock()
+			e := h.engine
+			k := state.NewPRKey("o", "r", 7)
+			scan(0)
+			actor(func() {
+				e.cfg.Watch.AutoPost = mode != "normal"
+				pr := e.prs[k]
+				pr.decision = policy.Decision{Action: policy.ActionRun, Trigger: policy.TriggerWatch, Head: "same"}
+				e.startAttempt(pr, h.clock.Now(), nil)
+			})
+			a := h.awaitStarted()
+			done := make(chan struct{})
+			go func() { defer close(done); scan(7) }()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("writer never started")
+			}
+			d := draftFor("o", "r", 7, "same")
+			d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckResolved, Note: "before replies"}, {ID: "f1", Status: finding.RecheckOpen}}
+			h.exec.finish(a.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 19}})
+			deadline := time.Now().Add(4 * time.Second)
+			for {
+				waiting := false
+				actor(func() { waiting = e.prs[k].running != nil && e.prs[k].running.awaitingHandoff })
+				if waiting {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("completion did not wait for writer")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			switch mode {
+			case "cancel":
+				if err := e.Cancel(t.Context(), k); err != nil {
+					t.Fatal(err)
+				}
+			case "push":
+				actor(func() {
+					pr := e.prs[k]
+					pr.obs.HeadSHA = "next"
+					pr.obs.HeadSeenAt = h.clock.Now()
+					e.settings.Debounce = time.Hour
+					e.decideAndDispatch(nil)
+				})
+			}
+			unblock()
+			<-done
+			v := h.waitFinish(a.ID)
+			if v.Outcome != state.OutcomeSucceeded || v.DraftID == "" {
+				t.Fatalf("lost completed draft: outcome=%s id=%q", v.Outcome, v.DraftID)
+			}
+			saved, err := e.book.LoadDraft(v.DraftID)
+			if err != nil || saved.HeadSHA != "same" || len(saved.Rechecks) != 1 || saved.Rechecks[0].ID != "f1" || (saved.Status == store.DraftStale) != (mode == "push") {
+				t.Fatalf("draft=%+v err=%v", saved, err)
+			}
+			actor(func() {
+				if g, r := e.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 19 || r != 19 {
+					t.Error(g, r)
+				}
+				if len(e.pendingRechecks(k)) != 2 {
+					t.Error("lost late triggers")
+				}
+			})
+			assertSingleFinishedEvent(t, h.store, a.ID)
+			expectNoPost(h)
 		})
 	}
 }

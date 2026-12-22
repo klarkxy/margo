@@ -177,6 +177,24 @@ func TestBookRecheckPushWatermark(t *testing.T) {
 	}
 }
 
+func TestBookCancelRecheckConsumesOrdinaryTrigger(t *testing.T) {
+	b, k, key := recheckBook(t)
+	if err := b.CancelRecheck(k, key); err != nil {
+		t.Fatal(err)
+	}
+	b, err := OpenBook(b.store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := b.RecheckTarget(k, key); ok {
+		t.Fatal("canceled trigger still eligible")
+	}
+	key.CommentID++
+	if _, ok := b.RecheckTarget(k, key); !ok {
+		t.Fatal("new reply lost after cancellation")
+	}
+}
+
 func TestBookRecheckHandoffNextPush(t *testing.T) {
 	b, k, key := recheckBook(t)
 	var unread []RecheckKey
@@ -235,7 +253,7 @@ func TestBookRecheckHandoffNextPush(t *testing.T) {
 }
 
 func TestBookRecheckHandoff(t *testing.T) {
-	for _, mode := range []string{"apply", "cancel", "draft decision", "other group", "open"} {
+	for _, mode := range []string{"apply", "cancel", "cancel restart", "draft decision", "other group", "open"} {
 		t.Run(mode, func(t *testing.T) {
 			b, k, key := recheckBook(t)
 			key.GroupID = 10
@@ -280,18 +298,32 @@ func TestBookRecheckHandoff(t *testing.T) {
 			if row.RecheckHead(second) != "H2" || row.RecheckHead(third) != "H2" || row.RecheckHead(first) != key.Head {
 				t.Fatal("wrong execution head after restart")
 			}
-			if mode == "cancel" {
+			if mode == "cancel" || mode == "cancel restart" {
 				if err := b.CancelRecheck(k, second); err != nil {
 					t.Fatal(err)
+				}
+				finish.ID = "canceled"
+				if applied, err := b.ApplyRecheck(k, second, row, result, finish); applied || err != nil {
+					t.Fatalf("late completion = %v, %v", applied, err)
+				}
+				if mode == "cancel restart" {
+					b, err = OpenBook(b.store, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
 				}
 				saved, err := b.LoadDraft(d.ID)
 				if err != nil || !reflect.DeepEqual(saved.PendingRechecks, []string{key.FindingID}) || len(saved.Rechecks) != 0 {
 					t.Fatalf("canceled draft = %+v, %v", saved, err)
 				}
-				if _, ok := b.RecheckTarget(k, third); ok {
-					t.Fatal("canceled group still eligible")
+				if _, _, err := b.ClaimDraft(d.ID); !errors.Is(err, store.ErrRecheckPending) {
+					t.Fatalf("claim after cancellation = %v", err)
 				}
-				return
+				row, ok = b.RecheckTarget(k, second)
+				if !ok || row.RecheckHead(second) != d.HeadSHA || row.RecheckHead(third) != d.HeadSHA {
+					t.Fatal("lost handoff after cancellation")
+				}
+				result.Note = "latest evidence"
 			}
 			finish = recheckFinish(k, second)
 			finish.ID = "second"
@@ -310,6 +342,11 @@ func TestBookRecheckHandoff(t *testing.T) {
 			if err != nil || len(saved.PendingRechecks) != 0 || !reflect.DeepEqual(saved.Rechecks, []finding.Recheck{result}) {
 				t.Fatalf("completed draft = %+v, %v", saved, err)
 			}
+			got, token, err := b.ClaimDraft(d.ID)
+			if err != nil || !reflect.DeepEqual(got.Rechecks, []finding.Recheck{result}) {
+				t.Fatalf("claim after retry = %+v, %v", got, err)
+			}
+			defer b.ReleaseDraft(d.ID, token)
 			if got, ok := b.RecheckResult(k, second); !ok || got != result {
 				t.Fatalf("original key lookup = %+v, %v", got, ok)
 			}

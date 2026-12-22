@@ -97,9 +97,10 @@ type recheckState struct {
 }
 
 type recheckHandoff struct {
-	Key     RecheckKey `json:"key"`
-	Head    string     `json:"head"`
-	DraftID string     `json:"draft_id,omitempty"`
+	Key        RecheckKey `json:"key"`
+	Head       string     `json:"head"`
+	DraftID    string     `json:"draft_id,omitempty"`
+	Generation uint64     `json:"generation,omitempty"`
 }
 
 func (h recheckHandoff) matches(key RecheckKey) bool {
@@ -295,11 +296,18 @@ func (b *Book) RecheckResult(k PRKey, key RecheckKey) (finding.Recheck, bool) {
 func (b *Book) CancelRecheck(k PRKey, key RecheckKey) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.docs[k].recheckIndex(key) < 0 {
+	i := b.docs[k].recheckIndex(key)
+	if i < 0 {
 		return nil
 	}
 	tx := b.tx()
-	tx.doc(k).consumeRechecks([]RecheckKey{key})
+	doc := tx.doc(k)
+	if r := doc.Findings[i].Recheck; r != nil && r.Handoff.DraftID != "" && r.Handoff.matches(key) {
+		// Invalidate the canceled attempt's snapshot while the draft waits for a retry.
+		r.Handoff.Generation++
+	} else {
+		doc.consumeRechecks([]RecheckKey{key})
+	}
 	tx.dirty[k] = true
 	return tx.commit()
 }

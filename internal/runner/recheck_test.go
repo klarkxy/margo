@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -116,13 +117,19 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 }
 
 func TestPushClosedExpansion(t *testing.T) {
+	var commentCalls atomic.Int32
 	_, base, head := setupReviewPRRepo(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/o/r/pulls/7":
 			fmt.Fprintf(w, `{"number":7,"state":"open","head":{"sha":%q},"base":{"repo":{"full_name":"o/r"},"sha":%q,"ref":"main"}}`, head, base)
 		case "/repos/o/r/pulls/7/comments":
-			fmt.Fprint(w, `[]`)
+			commentCalls.Add(1)
+			fmt.Fprint(w, `[
+				{"id":24,"in_reply_to_id":42,"body":"historical discussion"},
+				{"id":25,"in_reply_to_id":42,"body":"duplicate trigger"},
+				{"id":26,"in_reply_to_id":43,"body":"other thread"}
+			]`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -162,6 +169,7 @@ func TestPushClosedExpansion(t *testing.T) {
 	old := executeReview
 	defer func() { executeReview = old }()
 	for _, initial := range []bool{true, false} {
+		commentCalls.Store(0)
 		req := PRRequest{Owner: "o", Repo: "r", Number: 7, RefreshPending: func(context.Context) ([]followup.Recheck, error) { return []followup.Recheck{invalid, q, q}, nil }}
 		if initial {
 			req.Pending = []followup.Recheck{q, invalid}
@@ -170,13 +178,21 @@ func TestPushClosedExpansion(t *testing.T) {
 			if opts.RefreshPrior == nil || (initial && len(in.Prior) != 1) || (!initial && len(in.Prior) != 0) {
 				t.Fatalf("initial=%v priors=%d refresh=%v", initial, len(in.Prior), opts.RefreshPrior != nil)
 			}
-			refreshed, err := opts.RefreshPrior(ctx)
-			if err != nil || len(refreshed) != 1 || refreshed[0].Finding.Title != f.Title {
-				t.Fatal(refreshed, err)
+			if !initial && commentCalls.Load() != 0 {
+				t.Fatal("loaded discussion before a candidate arrived")
 			}
-			text := fmt.Sprint(refreshed[0].Replies)
-			if !strings.Contains(text, "late A") || !strings.Contains(text, "first B") || strings.Contains(text, "unrelated") {
-				t.Fatal(text)
+			for range 2 {
+				refreshed, err := opts.RefreshPrior(ctx)
+				if err != nil || len(refreshed) != 1 || refreshed[0].Finding.Title != f.Title {
+					t.Fatal(refreshed, err)
+				}
+				replies := refreshed[0].Replies
+				if len(replies) != 3 || !strings.Contains(replies[0].Body, "first B") || !strings.Contains(replies[1].Body, "late A") || replies[2].Body != "historical discussion" {
+					t.Fatalf("initial=%v replies=%v", initial, replies)
+				}
+			}
+			if calls := commentCalls.Load(); calls != 1 {
+				t.Fatalf("initial=%v comment requests=%d, want 1", initial, calls)
 			}
 			return review.Result{Rechecks: []finding.Recheck{{ID: f.ID, Status: finding.RecheckOpen}}}, nil
 		}
