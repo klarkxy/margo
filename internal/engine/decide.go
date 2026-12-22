@@ -251,7 +251,7 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 			pr.running.cause = causeStopped
 			pr.running.cancel()
 		case policy.StopWatch:
-			if pr.running.attempt.Trigger == policy.TriggerWatch {
+			if pr.running.attempt.Trigger == policy.TriggerWatch || pr.running.target != nil {
 				pr.running.cause = causeStopped
 				pr.running.cancel()
 			}
@@ -319,6 +319,7 @@ func (e *Engine) dispatch(now time.Time) {
 	for e.planChecks(keys, now) {
 		e.dispatchReady(keys, now)
 	}
+	e.dispatchRechecks(keys, now)
 }
 
 func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
@@ -327,7 +328,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		var pick *prState
 		for _, k := range keys {
 			pr := e.prs[k]
-			if !pr.ready || pr.running != nil || pr.publishing {
+			if !pr.ready || pr.running != nil || pr.publishing || e.replies.writing[k.FullName()] {
 				continue
 			}
 			if pr.decision.Trigger == policy.TriggerBatchRetry && (!e.batchSlotAvailable() || !pr.batchPrepared && now.Before(e.lastBatchStart.Add(batchStartInterval))) {
@@ -376,7 +377,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 				continue
 			}
 		}
-		if !e.startAttempt(pick, now) {
+		if !e.startAttempt(pick, now, nil) {
 			pick.ready = false
 			continue
 		}

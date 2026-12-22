@@ -20,7 +20,7 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func TestRecheckInbox(t *testing.T) {
+func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh.Client, func(func()), func(int32)) {
 	h := newHarness(t)
 	e := h.engine
 	k := state.NewPRKey("o", "r", 7)
@@ -37,6 +37,8 @@ func TestRecheckInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stage atomic.Int32
+	var retry atomic.Bool
+	var aliceReads, bobReads atomic.Int32
 	now := h.clock.Now()
 	const cmd = "/margo recheck"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,11 +51,82 @@ func TestRecheckInbox(t *testing.T) {
 		case "/user":
 			fmt.Fprint(w, `{"id":9,"login":"me"}`)
 			return
+		case "/repos/o/r/collaborators/bob/permission":
+			if n >= 27 {
+				permissionBarrier[0]()
+				probe := bobReads.Add(1)
+				if probe == 2 || ((n == 29 || n == 30) && probe == 3) {
+					fmt.Fprint(w, `{`)
+					return
+				}
+				if probe == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprint(w, `{}`)
+					return
+				}
+			}
+			if n < 19 {
+				fmt.Fprint(w, `{`)
+			} else {
+				fmt.Fprint(w, `{"role_name":"maintain","user":{"id":44,"login":"bob"}}`)
+			}
+			return
 		case "/repos/o/r/collaborators/alice/permission":
+			if n >= 23 {
+				permissionBarrier[0]()
+				first := !retry.Swap(true)
+				if n >= 27 {
+					probe := aliceReads.Add(1)
+					if n == 28 && probe == 2 {
+						fmt.Fprint(w, `{`)
+						return
+					}
+					first = probe == 1
+				}
+				if first {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprint(w, `{}`)
+					return
+				}
+			}
+			if n == 5 || n == 8 || (n >= 11 && !retry.Swap(true)) {
+				fmt.Fprint(w, `{`)
+				return
+			}
+			if n == 14 || n == 26 {
+				fmt.Fprint(w, `{"role_name":"read","user":{"id":43,"login":"alice"}}`)
+				return
+			}
+			if n == 16 {
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			if n == 6 || n == 7 || n == 9 || n == 10 || n >= 11 {
+				if n == 7 {
+					permissionBarrier[0]()
+				}
+				fmt.Fprint(w, `{"role_name":"maintain","user":{"id":43,"login":"alice"}}`)
+				return
+			}
+			if len(permissionBarrier) > 0 {
+				permissionBarrier[0]()
+			}
 			w.WriteHeader(http.StatusServiceUnavailable)
 			fmt.Fprint(w, `{}`)
 			return
+		case "/repos/o/r/pulls/comments/29":
+			http.NotFound(w, r)
+			return
 		case "/repos/o/r/pulls/7":
+			if n == 20 || n == 22 {
+				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"third"}}`)
+				return
+			}
+			if (n == 30 && bobReads.Load() >= 3) || n == 10 || (n >= 13 && n < 23 && n != 17) {
+				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"next"}}`)
+				return
+			}
 			fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"same"}}`)
 			return
 		case "/repos/o/r/pulls/comments", "/repos/o/r/pulls/7/comments":
@@ -68,6 +141,96 @@ func TestRecheckInbox(t *testing.T) {
 		}
 		add(1, 0, 9, "root")
 		add(2, 0, 9, "root")
+		if n >= 23 {
+			delta := []time.Duration{299, 300, 360, 360}[min(n, 26)-23] * time.Second
+			if n == 30 {
+				delta = 11 * time.Minute
+			}
+			w.Header().Set("Date", now.Add(max(7*time.Minute, delta+time.Minute)).Format(http.TimeFormat))
+			for _, r := range rows {
+				r["updated_at"] = now
+			}
+			add(25, 2, 42, cmd+"\nB")
+			rows[len(rows)-1]["updated_at"] = now
+			if n >= 27 {
+				add(28, 2, 44, cmd+"\nC")
+				rows[len(rows)-1]["user"].(map[string]any)["login"] = "bob"
+				rows[len(rows)-1]["updated_at"] = now.Add(5 * time.Minute)
+			}
+			add(29, 2, 43, cmd+"\nA")
+			rows[len(rows)-1]["updated_at"] = now.Add(delta)
+			if retry.Load() {
+				add(50, 2, 42, cmd+"\nafter closure")
+				rows[len(rows)-1]["updated_at"] = now.Add(7 * time.Minute)
+			}
+			if err := json.NewEncoder(w).Encode(rows); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		if n == 21 || n == 22 {
+			for _, r := range rows {
+				r["updated_at"] = now
+			}
+			add(61, 2, 42, cmd+"\nindependent B")
+			rows[len(rows)-1]["updated_at"] = now.Add(18 * time.Minute)
+			if err := json.NewEncoder(w).Encode(rows); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		if (n == 6 || n == 9) && r.URL.Path == "/repos/o/r/pulls/comments" {
+			w.Header().Set("Date", now.Add(11*time.Minute).Format(http.TimeFormat))
+			fmt.Fprint(w, `[]`)
+			return
+		}
+		if n >= 11 {
+			w.Header().Set("Date", now.Add(3*time.Minute).Format(http.TimeFormat))
+			for _, r := range rows {
+				r["updated_at"] = now
+			}
+			add(25, 2, 42, cmd+"\nB")
+			rows[len(rows)-1]["updated_at"] = now.Add(time.Minute)
+			add(29, 2, 43, cmd+"\nA")
+			rows[len(rows)-1]["updated_at"] = now.Add(time.Minute)
+			if n == 11 || n >= 13 {
+				rows[len(rows)-1]["updated_at"] = now.Add(2 * time.Minute)
+			}
+			if n >= 17 {
+				add(31, 2, 44, cmd+"\nA2")
+				last := rows[len(rows)-1]
+				last["updated_at"] = now.Add(3 * time.Minute)
+				last["user"] = map[string]any{"id": 44, "login": "bob", "type": "User"}
+			}
+			if n == 15 {
+				rows = rows[:len(rows)-1]
+			}
+			if retry.Load() {
+				add(50, 2, 42, cmd+"\nafter closure")
+				rows[len(rows)-1]["updated_at"] = now.Add(3 * time.Minute)
+			}
+			if err := json.NewEncoder(w).Encode(rows); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		if n >= 5 {
+			for _, r := range rows {
+				r["updated_at"] = now
+			}
+			add(29, 2, 43, cmd+"\nolder")
+			rows[len(rows)-1]["updated_at"] = now.Add(time.Minute)
+			if n >= 8 {
+				rows[len(rows)-1]["updated_at"] = now.Add(6 * time.Minute)
+			}
+			add(25, 2, 42, cmd+"\nnewer")
+			rows[len(rows)-1]["updated_at"] = now.Add(8 * time.Minute)
+			w.Header().Set("Date", now.Add(10*time.Minute).Format(http.TimeFormat))
+			if err := json.NewEncoder(w).Encode(rows); err != nil {
+				t.Error(err)
+			}
+			return
+		}
 		add(11, 1, 42, []string{"ordinary", cmd + "\ncheck lock", cmd + "\nchanged", cmd, cmd}[n])
 		add(12, 1, 42, "@margo")
 		add(13, 1, 42, "/margo review")
@@ -99,7 +262,7 @@ func TestRecheckInbox(t *testing.T) {
 			t.Error(err)
 		}
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
 	c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
 	if _, err := c.CurrentUser(t.Context()); err != nil {
 		t.Fatal(err)
@@ -118,7 +281,7 @@ func TestRecheckInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	go e.loop(h.ctx)
-	defer func() { h.cancel(); <-e.loopDone; e.bgWG.Wait(); e.pubCancel() }()
+	t.Cleanup(func() { h.cancel(); <-e.loopDone; e.bgWG.Wait(); e.pubCancel() })
 	actor := func(fn func()) {
 		t.Helper()
 		if err := e.call(t.Context(), func() error { fn(); return nil }); err != nil {
@@ -128,10 +291,34 @@ func TestRecheckInbox(t *testing.T) {
 	scan := func(n int32) {
 		t.Helper()
 		stage.Store(n)
-		actor(func() { e.stopReplies(); e.startReplies(); e.startReplies() })
-		e.bgWG.Wait()
+		done := make(chan struct{})
+		actor(func() {
+			e.stopReplies()
+			e.startReplies()
+			e.startReplies()
+			if e.replies.cancel == nil {
+				close(done)
+				return
+			}
+			e.replies.afterWrite = append(e.replies.afterWrite, func() { close(done) })
+		})
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("reply writer did not drain")
+			return
+		}
 		h.barrier()
 	}
+	return h, c, actor, scan
+}
+
+func TestRecheckInbox(t *testing.T) {
+	h, c, actor, scan := setupRecheckInbox(t)
+	e := h.engine
+	k := state.NewPRKey("o", "r", 7)
+	pr := e.prs[k]
+	now := h.clock.Now()
 	scan(0)
 	if _, err := e.RecheckByComment(t.Context(), k, 11); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)

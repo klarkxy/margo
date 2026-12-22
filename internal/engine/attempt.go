@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
@@ -15,9 +17,11 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
+func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) bool {
 	d := pr.decision
-	if d.Trigger == policy.TriggerBatchRetry {
+	if target != nil {
+		d = policy.Decision{Trigger: triggerRecheck, Head: target.before.RecheckHead(target.request.Key())}
+	} else if d.Trigger == policy.TriggerBatchRetry {
 		live := pr.preparedDetail()
 		if live == nil || live.State != "open" || !live.Matches(pr.key.Owner, pr.key.Repo, pr.key.Number) || !strings.EqualFold(live.HeadSHA, d.Head) {
 			return false
@@ -41,6 +45,14 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
 	}
+	if target != nil {
+		attempt.ExpectedHead = head
+		if target.bound != nil {
+			attempt.Pending = []followup.Recheck{*target.bound, target.request}
+		}
+	} else {
+		attempt.Pending = e.pendingRechecks(pr.key)
+	}
 	ev := state.AttemptEvent{
 		Ev: state.EvStarted, ID: attempt.ID, At: now, Login: e.me,
 		PR: pr.key.String(), Head: head, Gen: pr.gen,
@@ -58,7 +70,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		e.logf("start attempt %s: %v", attempt.ID, err)
 		return false
 	}
-	if pr.recovery != nil {
+	if target == nil && pr.recovery != nil {
 		if pr.isRecoveredAttempt(d) {
 			*pr.recovery.next = now.Add(time.Second)
 		}
@@ -67,7 +79,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	if attempt.Trigger == policy.TriggerBatchRetry {
 		e.markBatchStart(now)
 	}
-	if attempt.Trigger == policy.TriggerWatch || attempt.Trigger == policy.TriggerBatchRetry {
+	if attempt.Trigger == policy.TriggerWatch || target != nil || attempt.Trigger == policy.TriggerBatchRetry {
 		e.pruneWatchStarts(now)
 		e.watchStarts = append(e.watchStarts, now)
 	}
@@ -80,6 +92,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		attemptCtx, cancel = context.WithCancel(context.Background())
 	}
 	ra := &runningAttempt{
+		target:    target,
 		version:   e.pullVersion(pr.key),
 		attempt:   attempt,
 		cancel:    cancel,
@@ -97,6 +110,13 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	e.indexStartedAttempt(view)
 	cfg := e.cfg
 	execCtx := e.readContext(attemptCtx)
+	if target != nil {
+		go e.executeTarget(execCtx, cfg, attempt, target)
+		return true
+	}
+	if e.monitorsReplies(pr.key.FullName()) {
+		attempt.RefreshPending = func(ctx context.Context) ([]followup.Recheck, error) { return e.refreshPending(ctx, pr, ra) }
+	}
 	if fact := pr.probeFact; fact != nil && fact.Detail != nil && strings.EqualFold(head, fact.Detail.HeadSHA) {
 		execCtx = runner.WithPreparePR(execCtx, ra.version.host, ra.version.identity, *fact.Detail, fact.Started)
 	}
@@ -147,6 +167,13 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		return
 	}
 	ra := pr.running
+	if result.Err == nil && ra.cause == "" && e.replies.writing[key.FullName()] {
+		// Whole-review execution is complete. A later cancellation can stop
+		// publication but cannot revoke the draft while the inbox drains.
+		ra.awaitingHandoff = ra.target == nil && result.Draft != nil
+		e.replies.afterWrite = append(e.replies.afterWrite, func() { e.finishAttempt(key, id, result) })
+		return
+	}
 	pr.running = nil
 	defer ra.cancel()
 	pr.dirty = true
@@ -156,18 +183,15 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	var outcome, errText string
 	var errClass policy.ErrorClass
 	var draftID string
-	saveDraft := false
-
 	if result.Err == nil {
 		switch {
+		case ra.awaitingHandoff:
+			outcome = state.OutcomeSucceeded
 		case ra.cause == causeStopped || ra.cause == causeUserCanceled:
 			outcome = state.OutcomeStopped
 		case ra.cause == causeSuperseded:
 			outcome = state.OutcomeSuperseded
 		default:
-			saveDraft = true
-		}
-		if outcome == "" && saveDraft {
 			outcome = state.OutcomeSucceeded
 		}
 	} else {
@@ -204,6 +228,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		head = result.Draft.HeadSHA
 	}
 	userCanceled := ra.cause == causeUserCanceled
+	stale := ra.awaitingHandoff && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
+	suppressPost := ra.awaitingHandoff && (stale || ra.cause == causeUserCanceled || ra.cause == causeSuperseded || ra.cause == causeStopped)
 	ev := state.AttemptEvent{
 		Ev: state.EvFinished, ID: id, At: now, PR: key.String(),
 		Head: head, Outcome: outcome, UserCanceled: userCanceled,
@@ -211,16 +237,48 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		Stage: ra.stage, Model: result.Model, ModelSource: result.ModelSource,
 		LogDir: result.LogDir, Usage: result.Usage, Perf: result.Perf,
 	}
+	if ra.target != nil {
+		if userCanceled {
+			// Drop copies collected while this attempt ran. A bound handoff can retry on the next poll.
+			canceled := ra.target.request.Key()
+			pr.rechecks = slices.DeleteFunc(pr.rechecks, func(q followup.Recheck) bool { return q.Key() == canceled })
+		}
+		result.Draft = nil
+		e.finishTarget(pr, ra, result, &ev)
+		outcome, errClass, errText = ev.Outcome, policy.ErrorClass(ev.ErrorClass), ev.Error
+	}
 	if outcome == state.OutcomeSucceeded && result.Draft != nil {
 		draft := *result.Draft
-		if err := e.book.SaveDraftWithAttemptFinish(&draft, ev); err != nil {
+		checked := ra.attempt
+		if result.RecheckInput != nil {
+			checked.Pending = result.RecheckInput
+		}
+		consumed := consumedRechecks(checked, draft)
+		unread := e.protectUnread(pr, checked, &draft)
+		if stale {
+			draft.Status = store.DraftStale
+			unread = nil
+			consumed = nil
+		}
+		// Persist the hold with the draft finish so a crash before the publication
+		// journal entry cannot strand a completed watch review.
+		if !suppressPost && ra.attempt.Trigger == policy.TriggerWatch && e.cfg.EffectiveAutoPost(key.FullName()) && !draft.IsIncomplete() {
+			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
+		}
+		if err := e.book.SaveDraftWithRecheckHandoff(&draft, ev, consumed, unread); err != nil {
 			outcome = state.OutcomeFailed
 			errClass = policy.ErrClassInternal
+			ev.Publish = nil
 			errText = fmt.Sprintf("save draft: %v", err)
 			ev.Outcome, ev.ErrorClass, ev.Error = outcome, string(errClass), errText
 		} else {
 			draftID = draft.ID
 			ev.DraftID = draftID
+			if len(draft.PendingRechecks) == 0 {
+				ev.Publish = nil
+			} else {
+				pr.rechecks = e.pendingRechecks(key)
+			}
 		}
 	}
 	if err := e.store.AppendAttempt(ev); err != nil {
@@ -229,7 +287,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		errClass = policy.ErrClassInternal
 		errText = "could not save attempt completion; restart the service to recover"
 		e.recoveryFailed = true
-	} else if draftID != "" {
+	} else if draftID != "" || (ra.target != nil && outcome == state.OutcomeSucceeded) {
 		if err := e.book.AcknowledgeAttemptFinish(key, id); err != nil {
 			e.logf("acknowledge finish %s: %v", id, err)
 		}
@@ -263,13 +321,20 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	view.Usage = result.Usage
 	view.Perf = result.Perf
 	e.recordTokenSpend(now, key.FullName(), ev.Usage, now)
+	if e.recoveryFailed && (ra.target != nil || errClass == readHeldClass) {
+		e.publishSnapshot("recovery_failed")
+		return
+	}
 	if errClass == readHeldClass || errClass == stoppedHeldClass {
 		e.refundHeldStart(view)
 		if errClass == readHeldClass {
 			e.decideAndDispatch(nil)
 			return
 		}
-
+	}
+	if ra.target != nil {
+		e.decideAndDispatch(nil)
+		return
 	}
 	e.indexFinishedAttempt(pr, view)
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
@@ -312,6 +377,14 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		incomplete := result.Draft != nil && result.Draft.IsIncomplete()
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), ra.attempt.Trigger)
 		switch {
+		case suppressPost:
+			why := string(policy.ReasonCanceled)
+			if stale {
+				why = ReasonHeadChanged
+			}
+			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: why})
+		case ev.Publish != nil:
+			e.queueDeferred(pr, id, draftID, head, ra.attempt.Trigger, *ev.Publish)
 		case !ok:
 			// A hold that can clear later keeps the draft queued for a retry.
 			if deferrableAutoPostReason(reason) && !incomplete {

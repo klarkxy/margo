@@ -40,6 +40,7 @@ func TestFairDiscoveryAndSlowPullPages(t *testing.T) {
 		cfg := scanConfig(20)
 		var calls int
 		var order []string
+		var slowPages []int
 		slow := 21800 * time.Millisecond
 		client := &gh.Client{BaseURL: "https://fixture.invalid", HTTP: &http.Client{Transport: accessTransport(func(r *http.Request) (*http.Response, error) {
 			h := http.Header{}
@@ -55,6 +56,7 @@ func TestFairDiscoveryAndSlowPullPages(t *testing.T) {
 				if r.URL.Path == "/repos/o/r00/pulls" {
 					page := 1
 					fmt.Sscan(r.URL.Query().Get("page"), &page)
+					slowPages = append(slowPages, page)
 					if page == 1 || slow > 22*time.Second {
 						select {
 						case <-time.After(slow):
@@ -87,9 +89,15 @@ func TestFairDiscoveryAndSlowPullPages(t *testing.T) {
 			t.Fatalf("calls=%d scan=%+v coverage=%v", calls, s, first.LastFullCoverageAt)
 		}
 		t.Logf("20 repos: %d requests, slow repo %+v", calls, s.Metrics)
+		slowPages = nil
 		slow = 26 * time.Second
 		order = nil
 		second := poll()
+		for i, page := range slowPages {
+			if page != i+1 {
+				t.Fatalf("repeated or skipped slow page: %v", slowPages)
+			}
+		}
 		s = second.Scans["o/r00"]
 		if len(order) == 0 || len(order) >= 4 || s.ErrorCode != "partial_timeout" || !second.LastFullCoverageAt.Equal(first.LastFullCoverageAt) || s.LastOpenCount != 4 || second.AutoHolds["o/r00"] == "" || second.Scans["o/r19"].State != "not_attempted" {
 			t.Fatalf("order=%v scan=%+v tail=%+v", order, s, second.Scans["o/r19"])
@@ -227,5 +235,48 @@ func TestSecondPage503DefersOnlyOneRepo(t *testing.T) {
 	recovered := poll()
 	if calls.Load() != 4 || recovered.Scans["o/r00"].LastOpenCount != 1 || !recovered.LastFullCoverageAt.Equal(now) || len(recovered.AutoHolds) != 0 {
 		t.Fatalf("recovery %+v", recovered)
+	}
+}
+
+func TestPullPageAdmissionDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		expire bool
+		after  int
+		want   string
+	}{
+		{"expired after first page", true, 1, "partial_timeout"},
+		{"busy after first page", false, 1, "partial_permit"},
+		{"expired before dispatch", true, 0, "permit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				c := &gh.Client{BaseURL: "https://fixture.invalid", HTTP: &http.Client{Transport: accessTransport(func(r *http.Request) (*http.Response, error) {
+					calls++
+					return &http.Response{StatusCode: 200, Header: http.Header{"Link": {`</repos/o/r00/pulls?page=2>; rel="next"`}}, Body: io.NopCloser(strings.NewReader("[]"))}, nil
+				})}}
+				w := New(Options{GitHub: c})
+				cfg := scanConfig(1)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				ctx = gh.WithReadAdmission(ctx, func(ctx context.Context, _, _, _, _ string) (func(error), error) {
+					if calls < tc.after {
+						return nil, nil
+					}
+					if tc.expire {
+						<-ctx.Done()
+					}
+					return nil, gh.ErrReadHeld
+				})
+				out := &PollOutcome{}
+				results, valid := w.FetchAllPulls(ctx, cfg.Repos, out)
+				w.recordScans(ctx, cfg, cfg.Repos, results, valid, out)
+				s := w.DiscoverySnapshot().Scans["o/r00"]
+				if calls != tc.after || s.Metrics.Requests != tc.after || s.Metrics.Pages != tc.after || s.ErrorCode != tc.want || s.LastAttemptAt.IsZero() != (tc.after == 0) || !s.LastSuccessAt.IsZero() {
+					t.Fatalf("calls=%d scan=%+v want=%s", calls, s, tc.want)
+				}
+			})
+		})
 	}
 }

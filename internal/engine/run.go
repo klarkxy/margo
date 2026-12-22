@@ -65,6 +65,9 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		view.Model = ev.Model
 		view.ModelSource = ev.ModelSource
 		view.DraftID = ev.DraftID
+		if view.Publish == nil && ev.Publish != nil && ev.Publish.Status == PublicationDeferred {
+			view.Publish = ev.Publish
+		}
 		view.LogDir = ev.LogDir
 		view.Usage = ev.Usage
 		view.Perf = ev.Perf
@@ -85,6 +88,9 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			}
 		}
 		pr := e.pr(key)
+		if view.Trigger == triggerRecheck {
+			return
+		}
 		e.indexFinishedAttempt(pr, view)
 		pr.summaries = append(pr.summaries, policy.AttemptSummary{
 			ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
@@ -106,7 +112,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 				return nil
 			}
 			trigger := policy.Trigger(ev.Trigger)
-			if trigger != policy.TriggerManual && trigger != policy.TriggerBatchRetry {
+			if trigger != policy.TriggerManual && trigger != policy.TriggerBatchRetry && trigger != triggerRecheck {
 				trigger = policy.TriggerWatch
 			}
 			var paramsCopy *state.ReviewParams

@@ -282,7 +282,13 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 		if res.Err != nil || res.Skipped {
 			st := status(res.Repo)
 			res.RetryAt = st.Until
-			if errors.Is(res.Err, gh.ErrReadHeld) || res.Metrics.Requests == 0 && errors.Is(res.Err, context.DeadlineExceeded) {
+			// Admission can observe the deadline and return both errors. Once
+			// dispatched, the listing timed out regardless of which check won.
+			held := errors.Is(res.Err, gh.ErrReadHeld)
+			if errors.Is(res.Err, context.DeadlineExceeded) {
+				held = res.Metrics.Requests == 0
+			}
+			if held {
 				res.Skipped, res.WaitReason = true, st.Reason
 				if res.WaitReason == "" {
 					res.WaitReason = "permit"

@@ -9,13 +9,13 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
@@ -31,6 +31,7 @@ type Tracker interface {
 }
 
 type Ledger interface {
+	LoadDraft(id string) (store.Draft, error)
 	PRFindings(repo string, number int) ([]store.PRFinding, error)
 	LatestPostedDraft(owner, repo string, number int) (store.Draft, bool, error)
 	SaveDraft(d *store.Draft) error
@@ -76,8 +77,11 @@ type Deps struct {
 }
 
 type PRRequest struct {
+	RefreshPending func(context.Context) ([]followup.Recheck, error)
 	// ExpectedHead pins batch reviews to the selected commit.
 	ExpectedHead string
+	Target       *followup.Recheck
+	Pending      []followup.Recheck
 
 	Owner   string
 	Repo    string
@@ -97,6 +101,7 @@ type PRRequest struct {
 }
 
 type PRResult struct {
+	RecheckInput []followup.Recheck
 	Draft        store.Draft
 	Review       review.Result
 	Model        string
@@ -248,6 +253,19 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			return out, err
 		}
 	}
+	if q := req.Target; q != nil {
+		head := q.Head
+		if book, ok := d.Ledger.(targetLedger); ok {
+			key := q.Key()
+			if row, eligible := book.RecheckTarget(q.PR, key); eligible {
+				head = row.RecheckHead(key)
+			}
+		}
+		if head == "" || (req.ExpectedHead != "" && !strings.EqualFold(req.ExpectedHead, head)) {
+			return out, refusedErrorf("invalid recheck head")
+		}
+		req.ExpectedHead = head
+	}
 	pr, err := preparePR(ctx, client, req, time.Now())
 	if err != nil {
 		// Access failures can conceal a PR. Transport errors and throttling
@@ -319,20 +337,32 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	var known []finding.Finding
 	var priorRows []store.PRFinding
-	for _, row := range rows {
-		switch row.Status {
-		case store.PRFindingOpen, store.PRFindingUnclear, store.PRFindingDismissed, store.PRFindingRebutted:
-			known = append(known, row.Finding)
-		}
-		if row.Status == store.PRFindingOpen || row.Status == store.PRFindingUnclear {
-			priorRows = append(priorRows, row)
-		}
-	}
 	var baseline store.Draft
-	baselineOK := false
-	baseline, baselineOK, err = d.Ledger.LatestPostedDraft(req.Owner, req.Repo, req.Number)
-	if err != nil {
-		return out, err
+	var baselineOK bool
+	var originalHead string
+	if q := req.Target; q != nil {
+		row, head, err := recheckTarget(d.Ledger, rows, req)
+		if err != nil {
+			return out, err
+		}
+		originalHead = head
+		priorRows = []store.PRFinding{row}
+		req.Pending = append(slices.Clone(req.Pending), *q)
+		d.Checkpoints = nil
+	} else {
+		for _, row := range rows {
+			switch row.Status {
+			case store.PRFindingOpen, store.PRFindingUnclear, store.PRFindingDismissed, store.PRFindingRebutted:
+				known = append(known, row.Finding)
+			}
+			if row.Status == store.PRFindingOpen || row.Status == store.PRFindingUnclear {
+				priorRows = append(priorRows, row)
+			}
+		}
+		baseline, baselineOK, err = d.Ledger.LatestPostedDraft(req.Owner, req.Repo, req.Number)
+		if err != nil {
+			return out, err
+		}
 	}
 	plan := settings.Plan
 	prRef := &source.PRRef{Owner: req.Owner, Repo: req.Repo, Number: req.Number, Title: pr.Title, Body: pr.Body, Author: pr.Author}
@@ -346,62 +376,60 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	var metaWG sync.WaitGroup
 	var priors []source.PriorFinding
-	if len(priorRows) > 0 && baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA) {
-		metaWG.Add(1)
-		go func() {
-			defer metaWG.Done()
-			comments, cerr := client.ListPullComments(metaCtx, req.Owner, req.Repo, req.Number)
+	var discussionErr error
+	var discussion []gh.PullComment
+	newHead := baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA)
+	regularRows := priorRows
+	if req.Target == nil {
+		priorRows, req.Pending, err = pushRecheckRows(d.Ledger, rows, regularRows, req)
+		if err != nil {
+			return out, err
+		}
+	}
+	var discussionOnce sync.Once
+	loadDiscussion := func(ctx context.Context) {
+		discussionOnce.Do(func() {
+			comments, cerr := client.ListPullComments(ctx, req.Owner, req.Repo, req.Number)
+			if cerr != nil && req.Target != nil {
+				discussionErr = cerr
+				return
+			}
 			if cerr != nil {
 				if !errors.Is(cerr, context.Canceled) && !errors.Is(cerr, context.DeadlineExceeded) {
 					warnf("warning: could not read pull comments: %v\n", cerr)
 				}
-				if metaCtx.Err() != nil {
-					return
-				}
 			}
-			built := make([]source.PriorFinding, 0, len(priorRows))
+			discussion = comments
+		})
+	}
+	if len(priorRows) > 0 && (newHead || len(req.Pending) > 0) {
+		metaWG.Add(1)
+		go func() {
+			defer metaWG.Done()
+			loadDiscussion(metaCtx)
+			if discussionErr != nil || metaCtx.Err() != nil {
+				return
+			}
 			for _, row := range priorRows {
-				prior := source.PriorFinding{Finding: row.Finding}
-				if row.CommentID != 0 {
-					type timedReply struct {
-						reply source.ThreadReply
-						at    time.Time
-					}
-					var timed []timedReply
-					for _, comment := range comments {
-						if comment.InReplyToID != row.CommentID || sink.IsResolvedReply(comment.Body) {
-							continue
-						}
-						timed = append(timed, timedReply{reply: source.ThreadReply{Author: comment.Author, Body: comment.Body}, at: comment.CreatedAt})
-					}
-					sort.SliceStable(timed, func(i, j int) bool { return timed[i].at.Before(timed[j].at) })
-					if len(timed) > 5 {
-						timed = timed[len(timed)-5:]
-					}
-					replies := make([]source.ThreadReply, 0, len(timed))
-					for _, item := range timed {
-						replies = append(replies, item.reply)
-					}
-					for i := range replies {
-						if runes := []rune(replies[i].Body); len(runes) > 2000 {
-							replies[i].Body = string(runes[:2000]) + "\n\n[reply truncated]"
-						}
-					}
-					prior.Replies = replies
+				prior, requested := threadPrior(req, pr.HTMLURL, row, discussion)
+				if newHead || requested {
+					priors = append(priors, prior)
 				}
-				built = append(built, prior)
 			}
-			priors = built
 		}()
 	}
 	var fetchedIssues []source.LinkedIssue
 	var discoveryNote string
-	metaWG.Go(func() {
-		fetchedIssues, discoveryNote = linkedIssues(metaCtx, client, *prRef)
-	})
+	if req.Target == nil {
+		metaWG.Go(func() {
+			fetchedIssues, discoveryNote = linkedIssues(metaCtx, client, *prRef)
+		})
+	}
 	skippedFiles := baselineOK && !req.Full && skippedUnreviewedFiles(baseline)
 	incremental := baselineOK && !req.Full && !skippedFiles
 	opts := source.PROptions{
+		OriginalHead:    originalHead,
+		TargetOnly:      req.Target != nil,
 		SnapshotBackend: cmp.Or(req.SnapshotBackend, d.Config.SnapshotBackend, "worktree"),
 		LayerFS:         d.Config.LayerFS,
 		RepoDir:         repoDir,
@@ -421,7 +449,10 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	defer cleanup()
 	metaWG.Wait()
-	if req.MaxLines > 0 {
+	if discussionErr != nil {
+		return out, discussionErr
+	}
+	if req.Target == nil && req.MaxLines > 0 {
 		if lines := reviewedLines(input.Diff); lines > req.MaxLines {
 			// Skip before any model call: an oversized PR would only burn the
 			// job timeout and the token budget.
@@ -445,9 +476,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		input.PR.DiscoveryNote = discoveryNote
 	}
 	input.Known = known
-	if baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA) {
-		input.Prior = priors
-	}
+	input.Prior = priors
 	if baselineOK && input.FullReason != "" {
 		fmt.Fprintf(stderr, "full review: %s\n", input.FullReason)
 	}
@@ -458,8 +487,38 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if d.Tracker != nil {
 		progress = d.Tracker.Stage
 	}
+	recheckInput := req.Pending
+	var refresh func(context.Context) ([]source.PriorFinding, error)
+	if req.Target == nil && req.RefreshPending != nil && len(rows) > 0 && newHead {
+		refresh = func(ctx context.Context) ([]source.PriorFinding, error) {
+			pending, err := req.RefreshPending(ctx)
+			if err != nil {
+				return nil, err
+			}
+			fresh := req
+			fresh.Pending = pending
+			candidates, accepted, err := pushRecheckRows(d.Ledger, rows, regularRows, fresh)
+			if err != nil {
+				return nil, err
+			}
+			if len(candidates) > 0 {
+				loadDiscussion(ctx)
+			}
+			fresh.Pending = accepted
+			updated := make([]source.PriorFinding, 0, len(candidates))
+			for _, row := range candidates {
+				prior, _ := threadPrior(fresh, pr.HTMLURL, row, discussion)
+				updated = append(updated, prior)
+			}
+			recheckInput = accepted
+			return updated, nil
+		}
+	}
 	result, err := executeReview(ctx, d.Config, ReviewOptions{
+		RefreshPrior:      refresh,
 		Discussions:       reviewDiscussions(client, input.PR),
+		TargetOnly:        req.Target != nil,
+		OriginalHead:      originalHead,
 		Model:             settings.Model,
 		Effort:            settings.Effort,
 		EffortSource:      settings.EffortSource,
@@ -480,6 +539,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		IsEndpointHealthy: d.IsEndpointHealthy,
 		OnFailover:        d.OnFailover,
 	}, input)
+	out.RecheckInput = recheckInput
 	out.Review = result
 	if result.Model != "" {
 		out.Model = result.Model
@@ -488,9 +548,10 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if result.ModelSource != "" {
 		out.ModelSource = result.ModelSource
 	}
-	if err != nil {
+	if err != nil || req.Target != nil {
 		return out, err
 	}
+	linkResolvedHistory(result.Findings, rows, req, pr.HTMLURL)
 	excluded := make([]store.DraftExcluded, 0, len(result.Excluded))
 	for _, item := range result.Excluded {
 		excluded = append(excluded, store.DraftExcluded{Path: item.Path, Reason: item.Reason})
@@ -569,9 +630,7 @@ func claimPostError(id string, err error) error {
 	switch {
 	case errors.Is(err, store.ErrDraftPosted):
 		return fmt.Errorf("%w: draft %q has already been posted", ErrRefused, id)
-	case errors.Is(err, store.ErrDraftNotOpen):
-		return fmt.Errorf("%w: %w", ErrRefused, err)
-	case errors.Is(err, store.ErrDraftBusy):
+	case errors.Is(err, store.ErrDraftNotOpen), errors.Is(err, store.ErrDraftBusy), errors.Is(err, store.ErrRecheckPending):
 		return fmt.Errorf("%w: %w", ErrRefused, err)
 	default:
 		return err
