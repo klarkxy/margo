@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/proc"
+	"github.com/klarkxy/margo/internal/ptc"
 )
 
 const Entry = "__ptc-worker"
@@ -42,7 +43,7 @@ func (r *Review) run(parent context.Context, command []string, input json.RawMes
 		return nil, parent.Err()
 	}
 	if host.Validate == nil || host.Call == nil {
-		return nil, errors.New("PTC requires validated host")
+		return nil, hostError{errors.New("PTC requires validated host")}
 	}
 	select {
 	case workers <- struct{}{}:
@@ -276,7 +277,13 @@ func exchange(parent context.Context, w io.WriteCloser, r io.Reader, request fra
 				return nil, err
 			}
 			if reply.err != nil {
-				return nil, reply.err
+				return nil, hostError{reply.err}
+			}
+			if len(reply.f.Data) > maxFrame-header {
+				return nil, ErrBudget
+			}
+			if !reply.f.valid() {
+				return nil, hostError{errProtocol}
 			}
 			if err := m.frame(reply.f); err != nil {
 				return nil, err
@@ -319,6 +326,19 @@ func exchange(parent context.Context, w io.WriteCloser, r io.Reader, request fra
 			case "budget":
 				return nil, ErrBudget
 			case "script_error":
+				var failure struct {
+					Missing bool
+					Kind    string
+				}
+				if json.Unmarshal(f.Data, &failure) != nil {
+					return nil, errProtocol
+				}
+				if failure.Kind == "no_output" {
+					return nil, ErrNoEmit
+				}
+				if failure.Missing {
+					return nil, errors.Join(ErrScript, &ptc.Error{Kind: "runtime", Missing: true})
+				}
 				return nil, ErrScript
 			case "call":
 				if err := clock.switchTo(ctx, true); err != nil {

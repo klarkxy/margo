@@ -92,16 +92,17 @@ func Run(req Request, host Host) (Result, *Error) {
 // RunWithBatch sends validated arrays to batch as a single call named "batch".
 // A nil batch uses host sequentially. Results must follow request order.
 func RunWithBatch(req Request, host Host, batch Host) (Result, *Error) {
-	return run(req, host, batch, nil)
+	return RunBatchState(req, host, batch, nil)
 }
 
 // RunWithState reads a host snapshot after checking this run's writes.
 // The caller keeps state immutable during execution. Only writes are returned in Stores.
 func RunWithState(req Request, host Host, state map[string]json.RawMessage) (Result, *Error) {
-	return run(req, host, nil, state)
+	return RunBatchState(req, host, nil, state)
 }
 
-func run(req Request, host, batch Host, state map[string]json.RawMessage) (result Result, runErr *Error) {
+// RunBatchState gives one isolated script a batch host and an immutable state snapshot.
+func RunBatchState(req Request, host, batch Host, state map[string]json.RawMessage) (result Result, runErr *Error) {
 	if len(req.Code) > maxCode || len(req.Inputs) > maxBytes {
 		return Result{}, failure("limit", nil)
 	}

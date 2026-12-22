@@ -26,12 +26,9 @@ func serve(in io.Reader, out io.Writer) error {
 	if request.Kind != "run" {
 		return errProtocol
 	}
-	var script struct {
-		Code   *string         `json:"code"`
-		Inputs json.RawMessage `json:"inputs"`
-	}
+	var script scriptRequest
 	if json.Unmarshal(request.Data, &script) == nil && script.Code != nil {
-		return serveScript(in, out, request.Request, ptc.Request{Code: *script.Code, Inputs: script.Inputs})
+		return serveScript(in, out, request.Request, script)
 	}
 	call := frame{Version: version, Request: request.Request, Kind: "call", Call: 1, Tool: "probe", Data: request.Data}
 	if err := writeFrame(out, call); err != nil {
@@ -59,12 +56,15 @@ func serve(in io.Reader, out io.Writer) error {
 	return nil
 }
 
-func serveScript(in io.Reader, out io.Writer, id uint64, req ptc.Request) error {
+func serveScript(in io.Reader, out io.Writer, id uint64, req scriptRequest) error {
 	var seq uint64
 	var transport error
 	call := func(name string, args json.RawMessage) (json.RawMessage, error) {
 		if transport != nil {
 			return nil, transport
+		}
+		if len(args)+len(name)+header > maxFrame {
+			return nil, ptc.ErrBudget
 		}
 		seq++
 		transport = writeFrame(out, frame{Version: version, Request: id, Kind: "call", Call: seq, Tool: name, Data: args})
@@ -85,7 +85,7 @@ func serveScript(in io.Reader, out io.Writer, id uint64, req ptc.Request) error 
 		}
 		return reply.Data, nil
 	}
-	result, failure := ptc.RunWithBatch(req, call, call)
+	result, failure := ptc.RunBatchState(ptc.Request{Code: *req.Code, Inputs: req.Inputs}, call, call, req.State)
 	if transport != nil {
 		return transport
 	}

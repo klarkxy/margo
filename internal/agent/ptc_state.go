@@ -82,13 +82,43 @@ func BeginPTCTurn(input, branch, endpoint, permissions string, turn int, resume 
 	}
 	id, _ := json.Marshal([4]string{input, branch, endpoint, permissions})
 	t := &PTCTurn{next: 1, state: PTCSnapshot{Version: 1, Turn: turn, Scope: sha256.Sum256(id), Values: make(map[string]json.RawMessage)}}
-	if resume != nil && resume.Model == endpoint && resume.CompletedTurns == turn-1 {
+	if resume != nil && resume.Model == endpoint && resume.CompletedTurns > 0 && resume.CompletedTurns < turn {
 		s := resume.PTC
 		if s != nil && s.Version == 1 && s.Turn == resume.CompletedTurns && s.Scope == t.state.Scope && s.valid() {
 			t.state.Values = cloneValues(s.Values)
 		}
 	}
 	return t, nil
+}
+
+// StageCall consumes a call number even on failure. The candidate shares the
+// immutable input snapshot and replaces it only after successful delivery.
+func (t *PTCTurn) StageCall(ctx context.Context, call int, reserve func(int, int) (func(bool), error), run func(context.Context, map[string]json.RawMessage) (ptc.Result, error)) (func(bool), string, error) {
+	t.mu.Lock()
+	if t.next == 0 || t.next != call {
+		t.mu.Unlock()
+		return nil, "", ErrPTCTurn
+	}
+	candidate := PTCTurn{next: call, state: t.state}
+	t.next++
+	t.mu.Unlock()
+	_, hint, err := candidate.Invoke(ctx, call, run)
+	if err != nil {
+		return nil, hint, err
+	}
+	finish, err := reserve(candidate.state.Size())
+	if err != nil {
+		return nil, hint, err
+	}
+	return func(accepted bool) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		accepted = accepted && t.next == call+1 && ctx.Err() == nil
+		finish(accepted)
+		if accepted {
+			t.state = candidate.state
+		}
+	}, hint, nil
 }
 
 // Invoke passes a detached snapshot to the worker adapter. Only emitted data

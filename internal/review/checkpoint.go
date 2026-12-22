@@ -202,7 +202,8 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 		_, _ = h.Write([]byte{'\n'})
 	}
 	// Version the identity separately from the persisted checkpoint layout.
-	writePart("v3")
+	writePart("v4")
+	writeToolContract(writePart, opts.executor != nil)
 	if in := opts.Input; in != nil {
 		writePart("input")
 		if s := in.Snapshot; s != nil && s.GitDir == "" {
@@ -311,6 +312,7 @@ func writeCheckpointDiff(writePart func(string), set *diff.Set) {
 }
 
 type checkpointCoordinator struct {
+	ptcGrowth            map[string]ptcSize
 	outputs              *agent.OutputStore
 	retained             map[string]agent.ResultSource
 	discussionIncomplete func() bool

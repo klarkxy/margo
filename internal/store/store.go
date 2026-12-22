@@ -342,6 +342,7 @@ func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID
 }
 
 type Config struct {
+	PTC               bool                     `json:"ptc,omitempty"`
 	SnapshotBackend   string                   `json:"snapshot_backend,omitempty"`
 	LayerFS           layerfs.Config           `json:"layerfs,omitzero"`
 	Model             string                   `json:"model"`

@@ -514,6 +514,30 @@ func TestShutdownInterruptsAndSaves(t *testing.T) {
 	}
 }
 
+func TestPTCRequestDeduplication(t *testing.T) {
+	h := newHarness(t)
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "aaa111"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	key := state.NewPRKey("o", "r", 1)
+	request := func() string {
+		id, err := h.engine.Request(h.ctx, key, state.ReviewParams{PTC: new(false)}, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	id := request()
+	a := h.awaitStarted()
+	if got := request(); got != id || a.ID != id || a.Params.PTC == nil || *a.Params.PTC {
+		t.Fatalf("same explicit override produced %q, expected %q, attempt %+v", got, id, a.Params)
+	}
+	h.exec.finish(id, ExecResult{Draft: draftFor("o", "r", 1, "aaa111")})
+	h.barrier()
+}
+
 func TestRequestReturnsAttemptID(t *testing.T) {
 	h := newHarness(t)
 	h.watcher.results = []watch.Result{

@@ -22,7 +22,7 @@ func ptcCP(turn int) agent.TurnCheckpoint {
 
 func startPTC(t *testing.T, c *checkpointCoordinator, name string) (*agent.PTCTurn, func(context.Context, agent.TurnCheckpoint) error) {
 	t.Helper()
-	tx, accept, err := c.beginPTC(name, 0, "a", "read")
+	tx, accept, err := c.beginPTC(name, 0, "a", "read", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestPTCScope(t *testing.T) {
 	}
 	missing := func(c *checkpointCoordinator, name, endpoint, scope string) {
 		t.Helper()
-		tx, _, err := c.beginPTC(name, 0, endpoint, scope)
+		tx, _, err := c.beginPTC(name, 0, endpoint, scope, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -303,5 +303,62 @@ func TestPTCConcurrentRetry(t *testing.T) {
 	}
 	if err := accept(t.Context(), ptcCP(2)); err == nil {
 		t.Fatal("out of order call committed")
+	}
+}
+
+func TestPTCConcurrentQuotaReservation(t *testing.T) {
+	for _, byBytes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bytes=%t", byBytes), func(t *testing.T) {
+			c := openCheckpoint(nil, "input", "a", false)
+			keys, size := 1, 2
+			for i := range 4 {
+				tx, accept := startPTC(t, c, fmt.Sprint(i))
+				n := 64
+				if i == 3 {
+					n--
+				}
+				code := fmt.Sprintf(`for(let i=0;i<%d;i++)store(String(i),0);emit(0)`, n)
+				if byBytes {
+					n = 4
+					if i == 3 {
+						n--
+					}
+					size = 65536
+					code = fmt.Sprintf(`for(let i=0;i<%d;i++)store(String(i),'x'.repeat(65533));emit(0)`, n)
+				}
+				runPTC(t, tx, 1, code, "0")
+				if err := accept(t.Context(), ptcCP(1)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			type reservation struct {
+				finish func(bool)
+				err    error
+			}
+			results := make(chan reservation, 2)
+			for _, name := range []string{"left", "right"} {
+				go func() { finish, err := c.reservePTC(name, keys, size); results <- reservation{finish, err} }()
+			}
+			a, b := <-results, <-results
+			if a.err != nil {
+				a, b = b, a
+			}
+			if a.err != nil || !errors.Is(b.err, agent.ErrPTCQuota) {
+				t.Fatalf("competing reservations: %v %v", a.err, b.err)
+			}
+			a.finish(false)
+			finish, err := c.reservePTC("retry", keys, size)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finish(true)
+			if _, err := c.reservePTC("other", 1, 2); !errors.Is(err, agent.ErrPTCQuota) {
+				t.Fatalf("lost pending reservation: %v", err)
+			}
+			c.releasePTC("retry")
+			if _, err := c.reservePTC("other", 1, 2); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

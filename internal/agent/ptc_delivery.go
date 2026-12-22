@@ -64,6 +64,10 @@ func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index in
 	d := cfg.NewPTCDelivery()
 	d.budget = budget
 	d.index = index
+	// Only a delivered result may publish this call's writes to later calls.
+	if tx, ok := executor.(interface{ FinishPTCCall(bool) }); ok {
+		defer func() { tx.FinishPTCCall(part.ToolResult != nil && !part.ToolResult.IsError) }()
+	}
 	result, err := executor.ExecutePTC(ctx, call.Args, d.Host())
 	return d.Finish(ctx, call.ID, result, err)
 }
@@ -234,13 +238,33 @@ func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, 
 	}
 	d.finished = true
 	if runErr != nil || ctx.Err() != nil {
-		return fail("PTC execution failed; retry with a smaller read")
+		if errors.Is(runErr, ErrPTCQuota) {
+			return fail("PTC storage quota exceeded. No writes from this call were accepted. Continue with native tools or emit without storing.")
+		}
+		if errors.Is(runErr, ptcworker.ErrNoEmit) {
+			return fail("PTC requires an explicit emit(value). Retry with emit or use native tools.")
+		}
+		if errors.Is(runErr, ptcworker.ErrBusy) || errors.Is(runErr, ptcworker.ErrBudget) {
+			return fail("run_code capacity or budget exhausted. Continue with native tools.")
+		}
+		if runErr != nil {
+			if worker, ok := findTool(d.cfg.Tools, "run_code").(interface{ Reason() string }); ok && worker.Reason() != "" {
+				return fail("run_code unavailable: " + worker.Reason() + ". Continue with native tools.")
+			}
+			if result.Missing {
+				return fail(PTCRequery)
+			}
+		}
+		return fail("PTC execution failed. Continue with native tools or narrow the query.")
 	}
 	if len(result.Emits) == 0 {
 		return fail("PTC requires an explicit emit")
 	}
 	var out strings.Builder
 	out.WriteString(coverage + " Use native read_file for unverified evidence.\n")
+	if result.Missing {
+		out.WriteString(PTCRequery + "\n")
+	}
 	var windows []ReadWindow
 	limit := min(ptcEmitLimit, d.budget.remaining)
 	for _, raw := range result.Emits {

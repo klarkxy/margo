@@ -540,6 +540,7 @@ func NewServer(b Backend) *Handler {
 			Model           string `json:"model"`
 			Effort          string `json:"effort"`
 			Plan            string `json:"plan"`
+			PTC             *bool  `json:"ptc"`
 			Timeout         string `json:"timeout"`
 			Full            bool   `json:"full"`
 			Fresh           bool   `json:"fresh"`
@@ -564,7 +565,7 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
-		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend}
+		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, PTC: body.PTC, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend}
 		if err := runner.ValidatePRRequest(config, req); err != nil {
 			writeError(w, err)
 			return
@@ -592,7 +593,7 @@ func NewServer(b Backend) *Handler {
 				}
 			}
 		}
-		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend}
+		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, PTC: body.PTC, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend}
 		id, err := eng.Request(r.Context(), key, params, via)
 		if err != nil {
 			writeError(w, err)
