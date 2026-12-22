@@ -1,0 +1,222 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/watch"
+)
+
+func seedBatch(t *testing.T, h *harness, count int) BatchCommit {
+	t.Helper()
+	e := h.engine
+	if err := e.call(h.ctx, func() error {
+		for n := 2; n < count+2; n++ {
+			k := state.NewPRKey("o", "bad", n)
+			ev := state.AttemptEvent{Ev: state.EvPreflightFailed, PR: k.String(), Head: "abc", ID: fmt.Sprintf("%016x", n), At: h.clock.Now(), Trigger: "manual", Stage: "prepare", Outcome: state.OutcomeFailed, ErrorClass: "github_transient", Params: &state.ReviewParams{Model: "model", Fresh: true}}
+			e.indexPreflightFailure(e.pr(k), ev)
+			if count < 10 {
+				if err := h.store.AppendAttempt(ev); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.PreviewBatchRetry(h.ctx, BatchFilter{Repo: "o/bad", Stage: "prepare", ErrorType: "github_transient", From: h.clock.Now()})
+	if err != nil || p.Verify != count {
+		t.Fatalf("preview verify=%d hit=%d skipped=%v err=%v", p.Verify, p.Hits, p.Skipped, err)
+	}
+	return BatchCommit{PreviewID: p.ID, Account: p.Account, BatchID: "batch-1", All: true}
+}
+
+func TestBatchRetryCooldown248(t *testing.T) {
+	q := newPrepareQueue(t, map[string]int{"bad": 1}, false)
+	q.waitCooldown("o/bad", "repo", time.Minute)
+	initial := q.failed.Load()
+	q.advance(time.Millisecond)
+	c := seedBatch(t, q.harness, 248)
+	p, err := q.engine.CommitBatchRetry(q.ctx, c)
+	if err != nil || len(p.Items) != 248 {
+		t.Fatalf("items=%d err=%v", len(p.Items), err)
+	}
+	for _, i := range p.Items {
+		if i.Status != "deferred" || i.Reason == "" || q.book.Request(i.Key) != nil {
+			t.Fatalf("cooldown: %+v", i)
+		}
+	}
+	q.advance(59 * time.Second)
+	if n := q.failed.Load() - initial; n != 0 {
+		t.Fatalf("extra GETs=%d", n)
+	}
+	t.Logf("248 deferred, additional GETs=%d, reason=%s", q.failed.Load()-initial, p.Items[0].Reason)
+	q.online.Store(true)
+	q.advance(time.Second)
+	t.Logf("first recovered PR %v, reads %d", q.finishDraft(), q.recovered.Load())
+	beforeBatch := q.recovered.Load()
+	q.advance(5 * time.Second)
+	a := q.awaitStarted()
+	if a.Trigger != policy.TriggerBatchRetry || a.Params.Fresh || a.Params.Model != "model" {
+		t.Fatal(a)
+	}
+	t.Logf("batch %v reads %d", a.PR, q.recovered.Load())
+	q.advance(4 * time.Second)
+	if q.recovered.Load()-beforeBatch != 1 {
+		t.Fatalf("recovery GETs=%d", q.recovered.Load())
+	}
+	if _, err = q.engine.StopBatchRetry(q.ctx, c.BatchID); err != nil {
+		t.Fatal(err)
+	}
+	q.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "bad", a.PR.Number, "abc")})
+	p, err = q.engine.BatchRetryProgress(q.ctx, c.BatchID)
+	if err != nil || !p.Done || p.Items[0].Status != "finished" || p.Items[1].Status != "stopped" {
+		t.Fatalf("after stop: %v %+v", err, p.Items[:2])
+	}
+}
+
+func TestBatchRetryRestartAndPartialFailure(t *testing.T) {
+	h := newHarness(t)
+	h.watcher.results = []watch.Result{pullResult("o/bad", "o", "bad")}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	c := seedBatch(t, h, 2)
+	if err := os.MkdirAll(filepath.Join(h.dir, "prs", "o~bad~3.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	p, err := h.engine.CommitBatchRetry(h.ctx, c)
+	if err != nil || p.Items[0].Status != "error" {
+		t.Fatalf("partial: %+v %v", p, err)
+	}
+	h.advance(5 * time.Second)
+	i := p.Items[1]
+	if r := h.book.Request(i.Key); r == nil || r.ID != i.RequestID {
+		t.Fatalf("missing request %+v", r)
+	}
+	h.stop()
+	h2 := newHarness(t)
+	h2.engine.store = h.store
+	book, err := state.OpenBook(h.store, h2.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2.engine.book = book
+	h2.watcher.results = []watch.Result{pullResult("o/bad", "o", "bad")}
+	h2.start()
+	defer h2.stop()
+	h2.releasePoll()
+	replay, err := h2.engine.CommitBatchRetry(h2.ctx, c)
+	if err != nil || replay.Items[0].Status != "error" || replay.Items[1].RequestID != i.RequestID {
+		t.Fatalf("restart: %+v %v", replay, err)
+	}
+	if r := book.Request(i.Key); r == nil || r.ID != i.RequestID {
+		t.Fatalf("replaced: %+v", r)
+	}
+	if _, err = h2.engine.Request(h2.ctx, i.Key, state.ReviewParams{}, "tray"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h2.engine.StopBatchRetry(h2.ctx, c.BatchID); err != nil {
+		t.Fatal(err)
+	}
+	if r := book.Request(i.Key); r == nil || r.Via != "tray" {
+		t.Fatalf("stop touched replacement: %+v", r)
+	}
+}
+
+func TestBatchRetryRevalidate(t *testing.T) {
+	q := newPrepareQueue(t, nil, false)
+	e := q.engine
+	c := seedBatch(t, q.harness, 1)
+	if err := e.call(q.ctx, func() error { e.me = "other"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.CommitBatchRetry(q.ctx, c); !errors.Is(err, ErrBatchConflict) {
+		t.Fatal(err)
+	}
+	if err := e.call(q.ctx, func() error { e.me = "me"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	q.online.Store(true)
+	k := state.NewPRKey("o", "bad", 2)
+	if _, err := e.Request(q.ctx, k, state.ReviewParams{}, "tray"); err != nil {
+		t.Fatal(err)
+	}
+	a := q.awaitStarted()
+	p, err := e.CommitBatchRetry(q.ctx, c)
+	if err != nil || p.Items[0].Reason != "running" {
+		t.Fatalf("recheck: %+v %v", p, err)
+	}
+	if v := q.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "bad", 2, "abc")}); v.Outcome != state.OutcomeSucceeded {
+		t.Fatalf("replacement canceled: %+v", v)
+	}
+}
+
+func TestBatchRetryInterruptedDoesNotReplay(t *testing.T) {
+	h := newHarness(t)
+	now := h.clock.Now()
+	k := state.NewPRKey("o", "bad", 2)
+	req := state.Request{ID: "claimed", Head: "abc", BatchAccount: "me", BatchAttemptID: "failure", Via: "batch_retry", RequestedAt: now}
+	if err := h.book.SetRequest(k, req); err != nil {
+		t.Fatal(err)
+	}
+	c := BatchCommit{Account: "me", All: true, PreviewID: "saved", BatchID: "once"}
+	if err := h.engine.saveBatch(&retryBatch{Commit: c, Items: []BatchItem{{Key: k, Head: req.Head, Status: "queued", RequestID: req.ID, AttemptID: req.BatchAttemptID}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range []state.AttemptEvent{
+		{Ev: state.EvPreflightFailed, ID: req.BatchAttemptID, At: now.Add(-time.Hour), PR: k.String(), Head: req.Head, Outcome: state.OutcomeFailed},
+		{Ev: state.EvStarted, ID: "started", At: now, PR: k.String(), Head: req.Head, RequestID: req.ID, Trigger: req.Via},
+	} {
+		if err := h.store.AppendAttempt(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.cfg.Watch.AutoPost = true
+	h.watcher.results = []watch.Result{pullResult("o/bad", "o", "bad", openPull(2, "me", "abc"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(10 * time.Second)
+	p, err := h.engine.CommitBatchRetry(h.ctx, c)
+	if err != nil || !p.Done || p.Items[0].Reason != state.OutcomeInterrupted || h.book.Request(k) != nil {
+		t.Fatalf("recovered: %+v %v", p, err)
+	}
+	v, ok := h.engine.Attempt("started")
+	if !ok || v.Trigger != policy.TriggerBatchRetry {
+		t.Fatalf("trigger changed: %+v", v)
+	}
+	h.expectNoStart()
+}
+
+func TestBatchRetryExpiryAndReservation(t *testing.T) {
+	q := newPrepareQueue(t, nil, false)
+	e := q.engine
+	c := seedBatch(t, q.harness, 1)
+	q.advance(10 * time.Minute)
+	if _, err := e.CommitBatchRetry(q.ctx, c); !errors.Is(err, ErrBatchConflict) {
+		t.Fatalf("expired: %v", err)
+	}
+	if err := e.SetPaused(q.ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.PreviewBatchRetry(q.ctx, BatchFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.PreviewID = p.ID
+	if _, err = e.CommitBatchRetry(q.ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	again, err := e.PreviewBatchRetry(q.ctx, BatchFilter{})
+	if err != nil || again.Skipped["queued"] != 1 {
+		t.Fatalf("reserved: %+v %v", again, err)
+	}
+}

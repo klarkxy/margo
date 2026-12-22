@@ -1,0 +1,149 @@
+package engine
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/klarkxy/margo/internal/state"
+)
+
+// The filename uses only the server-issued preview ID. One preview can be
+// consumed once, including when the caller loses the response.
+func (e *Engine) saveBatch(b *retryBatch) error {
+	data, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	return e.store.WriteFileAtomic("retry-"+b.Commit.PreviewID+".json", data)
+}
+
+func (e *Engine) restoreBatches() error {
+	entries, err := os.ReadDir(e.store.Dir())
+	if err != nil {
+		return err
+	}
+	e.batches = make(map[string]*retryBatch)
+	for _, f := range entries {
+		if !strings.HasPrefix(f.Name(), "retry-") || !strings.HasSuffix(f.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(e.store.Dir(), f.Name()))
+		if err != nil {
+			return err
+		}
+		var b retryBatch
+		if err = json.Unmarshal(data, &b); err != nil {
+			return err
+		}
+		if b.Commit.BatchID == "" || b.Commit.Account == "" || f.Name() != "retry-"+b.Commit.PreviewID+".json" || e.batches[b.Commit.BatchID] != nil {
+			return errors.New("invalid retry batch record")
+		}
+		if b.Stopped {
+			if err = e.clearStopped(&b); err != nil {
+				return err
+			}
+		}
+		e.batches[b.Commit.BatchID] = &b
+	}
+	return nil
+}
+
+func (e *Engine) deferredAttempts() map[string]bool {
+	ids := map[string]bool{}
+	for _, b := range e.batches {
+		if !b.Stopped {
+			for _, i := range b.Items {
+				if i.Status == "deferred" {
+					ids[i.AttemptID] = true
+				}
+			}
+		}
+	}
+	return ids
+}
+
+func (e *Engine) armBatchTimer() {
+	if e.shutdown || e.recoveryFailed || e.batchTimer != nil {
+		return
+	}
+	for _, b := range e.batches {
+		if b.Stopped {
+			continue
+		}
+		for _, i := range b.Items {
+			if i.Status == "deferred" {
+				e.batchTimer = e.clock.AfterFunc(batchStartInterval, func() { e.send(func() { e.batchTimer = nil; e.pumpBatches() }) })
+				return
+			}
+		}
+	}
+}
+
+func (e *Engine) pumpBatches() {
+	if e.shutdown || e.recoveryFailed {
+		return
+	}
+	defer e.armBatchTimer()
+	now := e.clock.Now()
+	if e.me == "" || now.Before(e.nextBatch) {
+		return
+	}
+	for _, b := range e.batches {
+		if b.Stopped {
+			continue
+		}
+		dirty := false
+		for n := range b.Items {
+			i := &b.Items[n]
+			if i.Status != "deferred" {
+				continue
+			}
+			reason := e.batchReason(*i)
+			if b.Commit.Account != e.me {
+				reason = "account_changed"
+			}
+			if reason != "" && reason != "verify" {
+				i.Status, i.Reason = "skipped", reason
+				dirty = true
+				continue
+			}
+			if e.paused {
+				i.Reason = "paused"
+				continue
+			}
+			if s := e.readStatus(i.Key.FullName(), "get_pr"); !s.Allowed {
+				i.Reason = s.Reason
+				continue
+			}
+			// Persist ownership before touching the PR document. A crash between
+			// files must never recreate a request that was cleared or replaced.
+			i.Status, i.Reason = "queued", ""
+			if err := e.saveBatch(b); err != nil {
+				i.Status, i.Reason = "deferred", "storage"
+				e.logf("save retry batch: %v", err)
+				return
+			}
+			e.nextBatch = now.Add(batchStartInterval)
+			req := state.Request{ID: i.RequestID, Head: i.Head, Params: i.Params, RequestedAt: now, Via: "batch_retry", BatchAccount: b.Commit.Account, BatchAttemptID: i.AttemptID}
+			if err := e.book.SetRequest(i.Key, req); err != nil {
+				i.Status, i.Reason = "error", err.Error()
+				if saveErr := e.saveBatch(b); saveErr != nil {
+					e.logf("save retry failure: %v", saveErr)
+				}
+				return
+			}
+			pr := e.pr(i.Key)
+			pr.dirty = true
+			e.decideAndDispatch([]state.PRKey{i.Key})
+			return
+		}
+		if dirty {
+			if err := e.saveBatch(b); err != nil {
+				e.logf("save retry skips: %v", err)
+			}
+		}
+	}
+}

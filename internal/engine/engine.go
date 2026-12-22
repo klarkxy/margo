@@ -130,6 +130,7 @@ type prState struct {
 	verificationReason  string
 	lastProbe           time.Time
 	probeRetry          probeRetry
+	batchPrepared       bool
 	probeFact           *watch.ProbedPR
 	cleanup             *closeCleanup
 	key                 state.PRKey
@@ -221,23 +222,28 @@ type tokenSpend struct {
 }
 
 type Engine struct {
-	preparing     map[string]*detailRead
-	lastRepo      string
-	preferFresh   bool
-	scopeRevision uint64
-	discovery     discoveryCoordinator
-	loadActive    func() (store.Config, string, error)
-	store         *state.Store
-	book          *state.Book
-	watcher       Watcher
-	executor      Executor
-	publisher     Publisher
-	loadConfig    func() (store.Config, error)
-	pool          *review.WorkerPool
-	clock         Clock
-	logf          func(format string, args ...any)
-	onPriority    func(cfg store.Config)
-	shutdownGrace time.Duration
+	batches        map[string]*retryBatch
+	previews       map[string]BatchPreview
+	batchTimer     func() bool
+	lastBatchStart time.Time
+	nextBatch      time.Time
+	preparing      map[string]*detailRead
+	lastRepo       string
+	preferFresh    bool
+	scopeRevision  uint64
+	discovery      discoveryCoordinator
+	loadActive     func() (store.Config, string, error)
+	store          *state.Store
+	book           *state.Book
+	watcher        Watcher
+	executor       Executor
+	publisher      Publisher
+	loadConfig     func() (store.Config, error)
+	pool           *review.WorkerPool
+	clock          Clock
+	logf           func(format string, args ...any)
+	onPriority     func(cfg store.Config)
+	shutdownGrace  time.Duration
 
 	events   chan func()
 	snapshot atomic.Pointer[Snapshot]

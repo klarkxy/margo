@@ -17,6 +17,12 @@ import (
 
 func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	d := pr.decision
+	if d.Trigger == policy.TriggerBatchRetry {
+		live := pr.preparedDetail()
+		if live == nil || live.State != "open" || !live.Matches(pr.key.Owner, pr.key.Repo, pr.key.Number) || !strings.EqualFold(live.HeadSHA, d.Head) {
+			return false
+		}
+	}
 	head := d.Head
 	if head == "" && pr.obs != nil {
 		head = pr.obs.HeadSHA
@@ -58,7 +64,10 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		}
 		pr.recovery = nil
 	}
-	if attempt.Trigger == policy.TriggerWatch {
+	if attempt.Trigger == policy.TriggerBatchRetry {
+		e.markBatchStart(now)
+	}
+	if attempt.Trigger == policy.TriggerWatch || attempt.Trigger == policy.TriggerBatchRetry {
 		e.pruneWatchStarts(now)
 		e.watchStarts = append(e.watchStarts, now)
 	}

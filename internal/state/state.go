@@ -124,11 +124,13 @@ type ReviewParams struct {
 }
 
 type Request struct {
-	Head        string       `json:"head,omitempty"`
-	ID          string       `json:"id,omitempty"`
-	Params      ReviewParams `json:"params"`
-	RequestedAt time.Time    `json:"requested_at"`
-	Via         string       `json:"via"`
+	BatchAccount   string       `json:"batch_account,omitempty"`
+	BatchAttemptID string       `json:"batch_attempt_id,omitempty"`
+	Head           string       `json:"head,omitempty"`
+	ID             string       `json:"id,omitempty"`
+	Params         ReviewParams `json:"params"`
+	RequestedAt    time.Time    `json:"requested_at"`
+	Via            string       `json:"via"`
 }
 
 type FindingEntry struct {

@@ -158,11 +158,11 @@ func (d draftResponse) toDraft() store.Draft {
 func errorStatus(err error) int {
 	var pendingPublish *store.PublishPendingError
 	switch {
-	case errors.Is(err, runner.ErrUsage), errors.Is(err, store.ErrInvalidDraftID), errors.Is(err, store.ErrInvalidConfig), errors.Is(err, llm.ErrMissingAPIKey):
+	case errors.Is(err, engine.ErrBatchInvalid), errors.Is(err, runner.ErrUsage), errors.Is(err, store.ErrInvalidDraftID), errors.Is(err, store.ErrInvalidConfig), errors.Is(err, llm.ErrMissingAPIKey):
 		return 400
-	case errors.Is(err, store.ErrDraftNotFound), errors.Is(err, errNotFound):
+	case errors.Is(err, engine.ErrBatchNotFound), errors.Is(err, store.ErrDraftNotFound), errors.Is(err, errNotFound):
 		return 404
-	case errors.Is(err, runner.ErrRefused),
+	case errors.Is(err, engine.ErrBatchConflict), errors.Is(err, runner.ErrRefused),
 		errors.Is(err, store.ErrDraftBusy),
 		errors.Is(err, store.ErrDraftNotOpen),
 		errors.Is(err, store.ErrDraftPosted),
@@ -369,6 +369,7 @@ func NewServer(b Backend) *Handler {
 	}
 
 	h.registerWatch()
+	h.registerBatchRetry()
 	h.registerGitHubAuth(configFile)
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		snap := eng.Snapshot()
