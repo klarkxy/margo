@@ -140,7 +140,7 @@ func TestGitToolsUseRelativePaths(t *testing.T) {
 
 func TestToolOrderAndSchemas(t *testing.T) {
 	tools := All(Env{})
-	want := []string{"read_file", "read_base_file", "grep", "find_files", "git_log", "blame", "file_stats", "read_files", "read_discussion"}
+	want := []string{"read_file", "read_base_file", "grep", "find_files", "git_log", "blame", "file_stats", "read_files", "read_diff", "read_discussion"}
 	if len(tools) != len(want) {
 		t.Fatalf("got %d tools", len(tools))
 	}
@@ -525,6 +525,16 @@ func TestToolsDenyReviewSensitivePaths(t *testing.T) {
 				out, err := tool.Call(t.Context(), json.RawMessage(batchArgs))
 				if err == nil || !strings.Contains(err.Error(), "denied") || out != "" {
 					t.Errorf("read_files admitted a sensitive review path (%s): %q, %v", batchArgs, out, err)
+				}
+			}
+		case "read_diff":
+			for _, diffArgs := range []string{
+				`{"paths":["settings.txt"]}`,
+				`{"paths":["normal.txt","settings.txt"]}`,
+			} {
+				out, err := tool.Call(t.Context(), json.RawMessage(diffArgs))
+				if err == nil || !strings.Contains(err.Error(), "denied") || out != "" {
+					t.Errorf("read_diff admitted a sensitive review path (%s): %q, %v", diffArgs, out, err)
 				}
 			}
 		}
@@ -950,7 +960,7 @@ func TestGrepKeepsAMatchThatDoesNotFit(t *testing.T) {
 	writeFile(t, dir, "f.txt", "needle "+strings.Repeat("x", 30000)+"\nordinary needle\n")
 	gitRun(t, dir, "add", "-A")
 	gitRun(t, dir, "commit", "-m", "initial")
-	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true, OutputCap: 300}
 	out, err := env.grep(context.Background(), json.RawMessage(`{"pattern":"needle"}`))
 	if err != nil {
 		t.Fatal(err)

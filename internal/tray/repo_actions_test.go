@@ -144,7 +144,7 @@ func TestRepoResetExclusionAndRemoval(t *testing.T) {
 	})
 	t.Run("removing only the publish opt-out requires confirmation", func(t *testing.T) {
 		base := cfg
-		base.Repos = []store.RepoConfig{{Name: other, WatchMode: store.RepoWatchInherit, AutoPost: boolPtr(false)}}
+		base.Repos = []store.RepoConfig{{Name: other, WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(false)}}
 		m, f := discoveryT10Fixture(t, base, discoveryF58(false))
 		m.openRepoAction(repoRemove, m.cfgForm.Repos[0])
 		v := ui.NewTester(m.configConfirmDialog, 480, 750)

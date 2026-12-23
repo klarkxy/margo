@@ -39,7 +39,7 @@ func TestZZShotsRepoImpact(t *testing.T) {
 			if _, err := m.Refresh(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			m.repoTab = reposScope
+			m.repoTab = reposRoutes
 			next := cfg
 			next.Watch.Owners = []string{"acme", "new-team"}
 			next.Watch.Authors = knownRoles

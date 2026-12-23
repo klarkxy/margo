@@ -11,40 +11,53 @@ import (
 	"testing"
 )
 
-func TestPTCConfigUpgradeAndRollback(t *testing.T) {
+func TestLoadConfigIgnoresLegacyPTCField(t *testing.T) {
 	t.Cleanup(SetConfigDirForTest(t.TempDir()))
 	path, err := ConfigPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(`{"model":"model"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	load := func(want bool) Config {
-		t.Helper()
-		cfg, err := LoadConfig()
-		if err != nil || cfg.PTC != want {
-			t.Fatalf("load PTC = %v, want %v, err %v", cfg.PTC, want, err)
+	for _, raw := range []string{
+		`{"model":"model","ptc":true}` + "\n",
+		`{"model":"model","ptc":false}` + "\n",
+	} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		return cfg
+		unknown, err := UnknownConfigKeys([]byte(raw))
+		if err != nil {
+			t.Fatalf("UnknownConfigKeys(%s): %v", strings.TrimSpace(raw), err)
+		}
+		if len(unknown) != 0 {
+			t.Fatalf("UnknownConfigKeys(%s): unexpected unknown keys %+v", strings.TrimSpace(raw), unknown)
+		}
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig(%s): %v", strings.TrimSpace(raw), err)
+		}
+		if cfg.Model != "model" {
+			t.Fatalf("LoadConfig(%s): got model=%q, want model", strings.TrimSpace(raw), cfg.Model)
+		}
+		if issues := ValidateConfigDraft(cfg); len(issues) != 0 {
+			t.Fatalf("ValidateConfigDraft(%s): unexpected issues %+v", strings.TrimSpace(raw), issues)
+		}
+		if _, err := ResolveRun(cfg, nil, nil, RunFlags{}); err != nil {
+			t.Fatalf("ResolveRun(%s): %v", strings.TrimSpace(raw), err)
+		}
+		if err := SaveConfig(cfg); err != nil {
+			t.Fatalf("SaveConfig(%s): %v", strings.TrimSpace(raw), err)
+		}
+		saved, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(saved), `"ptc"`) {
+			t.Fatalf("SaveConfig(%s) kept legacy ptc key: %s", strings.TrimSpace(raw), saved)
+		}
 	}
-	cfg := load(false)
-	cfg.PTC = true
-	if err := SaveConfig(cfg); err != nil {
-		t.Fatal(err)
-	}
-	cfg = load(true)
-	active, err := ResolveRun(cfg, nil, nil, RunFlags{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.PTC = false
-	if err := SaveConfig(cfg); err != nil {
-		t.Fatal(err)
-	}
-	next, err := ResolveRun(load(false), nil, nil, RunFlags{})
-	if err != nil || !active.PTC || next.PTC {
-		t.Fatalf("active PTC = %v, next = %v, err %v", active.PTC, next.PTC, err)
+	// Non-legacy nested or similarly named keys must still be flagged.
+	if unknown, err := UnknownConfigKeys([]byte(`{"watch":{"ptc":true}}`)); err != nil || len(unknown) != 1 || unknown[0].Path != "watch.ptc" {
+		t.Fatalf("expected nested watch.ptc to remain unknown, got unknown=%+v err=%v", unknown, err)
 	}
 }
 
@@ -586,19 +599,8 @@ func TestRepoWatchModeCompatibilityAndValidation(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"name":"acme/app","model":"m"}`), &omitted); err != nil {
 		t.Fatal(err)
 	}
-	if omitted.EffectiveWatchMode() != RepoWatchInherit || !omitted.EffectivelyWatched(watch) {
-		t.Fatalf("omitted=%+v want inherit+watched", omitted)
-	}
-	if omitted.EffectivelyWatched(WatchConfig{}) {
-		t.Fatalf("omitted without matching owner should not be watched")
-	}
-
-	var legacyFalse RepoConfig
-	if err := json.Unmarshal([]byte(`{"name":"acme/app","watch":false,"model":"m"}`), &legacyFalse); err != nil {
-		t.Fatal(err)
-	}
-	if legacyFalse.EffectiveWatchMode() != RepoWatchInherit || !legacyFalse.EffectivelyWatched(watch) {
-		t.Fatalf("legacyFalse=%+v want inherit+watched", legacyFalse)
+	if omitted.EffectiveWatchMode() != "" || !omitted.EffectivelyWatched(watch) || omitted.EffectivelyWatched(WatchConfig{}) {
+		t.Fatalf("omitted=%+v want follow-discovery (watched via owner only)", omitted)
 	}
 
 	var legacyTrue RepoConfig
@@ -625,7 +627,7 @@ func TestRepoWatchModeCompatibilityAndValidation(t *testing.T) {
 
 	for _, bad := range []RepoConfig{
 		{Name: "acme/app", Watch: true, WatchMode: RepoWatchExclude},
-		{Name: "acme/app", Watch: true, WatchMode: RepoWatchInherit},
+		{Name: "acme/app", WatchMode: "inherit"},
 		{Name: "acme/app", WatchMode: "bogus"},
 		{Name: "not-a-repo", WatchMode: RepoWatchExclude},
 	} {
@@ -643,7 +645,7 @@ func TestTypedSaveDoesNotDiscardUnknownConfigFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := []byte(`{"model_selections_migrated":true,"future_field":true,"providers":[{"name":"p","base_url":"https://example.com/v1","future_option":"keep"}]}`)
+	raw := []byte(`{"model_selections_migrated":true,"rules_migrated":true,"future_field":true,"providers":[{"name":"p","base_url":"https://example.com/v1","future_option":"keep"}]}`)
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -662,7 +664,7 @@ func TestTypedSaveDoesNotDiscardUnknownConfigFields(t *testing.T) {
 	}
 }
 
-func TestRevisionSavePreservesUnchangedRoleLiterals(t *testing.T) {
+func TestRevisionSaveMigratesLegacyRolesAndPreservesOwners(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))
 	path := filepath.Join(dir, "config.json")
@@ -674,29 +676,20 @@ func TestRevisionSavePreservesUnchangedRoleLiterals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(cfg.Routes) != 1 || cfg.Routes[0].Action != RouteActionReview || !slices.Equal(cfg.Routes[0].Authors, []string{"OWNER", "MEMBER"}) || !slices.Equal(cfg.Routes[0].Who, []string{RouteWhoMe}) {
+		t.Fatalf("migrated routes = %+v", cfg.Routes)
+	}
 	cfg.Logs.KeepDays = 30
 	saved, err := SaveConfigAtRevision(cfg, rev)
 	if err != nil {
 		t.Fatal(err)
 	}
 	current, gotRev, err := LoadConfigRevision()
-	if err != nil || gotRev != saved || current.Logs.KeepDays != 30 || !slices.Equal(current.Watch.Authors, []string{"owner", "Member"}) || !slices.Equal(current.Watch.Owners, []string{" AcMe ", "acme"}) {
+	if err != nil || gotRev != saved || current.Logs.KeepDays != 30 || current.Watch.Authors != nil || !slices.Equal(current.Watch.Owners, []string{" AcMe ", "acme"}) {
 		t.Fatalf("unrelated change rewrote scope: %+v, %v", current.Watch, err)
 	}
-	resolved, err := ResolveWatch(current)
-	if err != nil || !slices.Equal(resolved.Authors, []string{"OWNER", "MEMBER"}) || !current.Watch.HasOwner("acme") {
-		t.Fatalf("runtime scope=%+v, %v", resolved, err)
-	}
-	cfg.Watch.Authors = []string{"contributor"}
 	if _, err := SaveConfigAtRevision(cfg, rev); !errors.Is(err, ErrConfigConflict) {
 		t.Fatalf("stale edit: %v", err)
-	}
-	if _, err := SaveConfigAtRevision(cfg, saved); err != nil {
-		t.Fatal(err)
-	}
-	got, err := LoadConfig()
-	if err != nil || !slices.Equal(got.Watch.Authors, []string{"CONTRIBUTOR"}) {
-		t.Fatalf("new role not canonical: %#v, %v", got.Watch.Authors, err)
 	}
 }
 
@@ -723,7 +716,7 @@ func TestRevisionSaveRequiresLegacyRoleRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := LoadConfig()
-	if err != nil || !slices.Equal(got.Watch.Authors, []string{"MEMBER"}) || !slices.Equal(got.Watch.Owners, []string{" AcMe "}) || got.Logs.KeepDays != 30 {
-		t.Fatalf("unexpected repair: %+v %d %v", got.Watch, got.Logs.KeepDays, err)
+	if err != nil || len(got.Routes) != 1 || !slices.Equal(got.Routes[0].Authors, []string{"MEMBER"}) || !slices.Equal(got.Watch.Owners, []string{" AcMe "}) || got.Logs.KeepDays != 30 {
+		t.Fatalf("unexpected repair migration: routes=%+v watch=%+v keep=%d err=%v", got.Routes, got.Watch, got.Logs.KeepDays, err)
 	}
 }

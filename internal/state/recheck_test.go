@@ -61,7 +61,7 @@ func TestBookRecheckPersistsOnlyTarget(t *testing.T) {
 		t.Fatalf("pending finishes = %+v", got)
 	}
 	rows, err := b.PRFindings("o/r", 7)
-	if err != nil || len(rows) != 2 || rows[0].Status != store.PRFindingResolved || rows[0].LastCheckedHead != key.Head || !reflect.DeepEqual(rows[0].Finding, before.Finding) || rows[1].Status != store.PRFindingOpen || rows[1].Finding.Severity != finding.SeverityHigh || rows[1].LastCheckedHead != draft.HeadSHA {
+	if err != nil || len(rows) != 2 || rows[0].Status != store.PRFindingResolved || rows[0].LastCheckedHead != key.Head || !reflect.DeepEqual(rows[0].Finding, before.Finding) || rows[1].Status != store.PRFindingOpen || rows[1].Finding.Severity != finding.SeverityError || rows[1].LastCheckedHead != draft.HeadSHA {
 		t.Fatalf("findings = %+v, %v", rows, err)
 	}
 	if got, ok, err := b.LatestPostedDraft("o", "r", 7); err != nil || !ok || !reflect.DeepEqual(got, draft) {

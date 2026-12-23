@@ -67,12 +67,6 @@ func summarizeToolArgs(name string, raw json.RawMessage) string {
 		return ""
 	}
 	switch name {
-	case "run_code":
-		if code, ok := m["code"].(string); ok {
-			lines := strings.Count(code, "\n") + 1
-			return fmt.Sprintf("%d lines", lines)
-		}
-		return ""
 	case "read_files":
 		if items, ok := m["files"].([]any); ok && len(items) > 0 {
 			var paths []string

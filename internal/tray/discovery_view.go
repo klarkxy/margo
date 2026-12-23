@@ -191,8 +191,17 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 	showStats := d.err == nil && inv.State != "" && inv.State != "loading" && (len(inv.Repos) > 0 || inv.State == "complete")
 
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		var shownAccess map[string]bool
 		if !split {
 			m.repoAccessPanel(c, access)
+			for _, st := range access {
+				if repoAccessActionable(st) {
+					if shownAccess == nil {
+						shownAccess = map[string]bool{}
+					}
+					shownAccess[store.RepoKey(st.Repo)] = true
+				}
+			}
 		}
 
 		search := func() {
@@ -229,7 +238,7 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 				})
 			})
 		}
-		m.addRepository(c, pal)
+		m.addRepositoryWith(c, pal, d, shownAccess)
 
 		if d.err != nil || inv.State != "complete" || len(inv.Repos) == 0 || inv.Paused || inv.Summary.Blocked > 0 && inv.Summary.InScope == inv.Summary.Blocked {
 			color := pal.TextMuted
@@ -349,8 +358,8 @@ func (m *Model) modeLabel(mode string) string {
 		return m.Text("repoWatchInclude")
 	case store.RepoWatchExclude:
 		return m.Text("repoWatchExclude")
-	case store.RepoWatchInherit:
-		return m.Text("repoWatchInherit")
+	case "":
+		return m.Text("repoOwnerDiscoveredMode")
 	default:
 		return m.Text("discovery_config_conflict")
 	}
@@ -402,11 +411,17 @@ func (m *Model) repoOverrideSummary(repo store.RepoConfig) string {
 }
 
 func (m *Model) undoMode(row repoRow, mode string) {
+	if mode == "" {
+		if len(store.RepoIndices(m.cfgBase, row.Name)) == 0 && row.Index >= 0 && row.Index < len(m.cfgForm.Repos) && !m.cfgForm.Repos[row.Index].HasReviewOverrides() {
+			m.deleteRepoRule(row.Index)
+		} else if row.Index >= 0 && row.Index < len(m.cfgForm.Repos) {
+			m.cfgForm.Repos[row.Index].SetWatchMode("")
+		}
+		m.stageConfigEdit()
+		return
+	}
 	repo := m.ensureRepoConfig(row)
 	repo.SetWatchMode(mode)
-	if mode == store.RepoWatchInherit && store.FindRepo(m.cfgBase, row.Name) == nil && !repo.HasReviewOverrides() && row.Index >= 0 {
-		m.deleteRepoRule(row.Index)
-	}
 	m.stageConfigEdit()
 }
 
@@ -434,8 +449,8 @@ func (m *Model) inventoryDetails(c *ui.Context, pal palette, r api.WatchRepo) {
 	}
 	line(fmt.Sprintf(m.Text("repoAccessOperations"), m.Text("repoAccess_"+orDefault(r.ReadPulls, "undetermined")), m.Text("repoAccess_"+orDefault(r.WriteReview, "undetermined"))))
 	line(m.scanProgress(r, m.discoverySnapshot()))
-	if r.InScope && !scanDenied(r) && uiButtonSmall(c, m.Text("repoScopeTab"), btnQuiet).AlignSelf(ui.Start).Clicked() {
-		m.openRepoSettings(r.Name, reposScope)
+	if r.InScope && !scanDenied(r) && uiButtonSmall(c, m.Text("pickerEditScope"), btnQuiet).AlignSelf(ui.Start).Clicked() {
+		m.openRepoSettings(r.Name, reposRoutes)
 	}
 	if r.ErrorCode != nil {
 		ui.Text(c, m.discoveryReadError(*r.ErrorCode)).FontSize(12).TextColor(pal.Danger)
@@ -560,7 +575,7 @@ func (m *Model) repoActionDialog(c *ui.Context) {
 			} else {
 				ui.Text(c, m.Text("discoveryLose")).TextColor(pal.Danger)
 				reason := m.inheritedRepoReason(strings.TrimSpace(repo.Name))
-				impact := m.repoWatchImpact(repo.Name, store.RepoWatchInherit, reason)
+				impact := m.repoWatchImpact(repo.Name, "", reason)
 				if reason == "pending_discovery" {
 					impact = m.Text("repoRemovalInherit")
 				}

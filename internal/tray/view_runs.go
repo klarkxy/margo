@@ -12,6 +12,10 @@ import (
 // runsPage is the first-level Runs destination: the global queue on the left,
 // and either one run detail or the temporary manual review editor on the right.
 func (m *Model) runsPage(c *ui.Context, status api.Status, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary) {
+	if b := m.batchSnapshot(); b.Open {
+		m.batchView(c, b)
+		return
+	}
 	if m.runsTab == runsLive && !m.enqueueAdvOpen && m.notificationView() == nil {
 		m.liveRunsPage(c, status, prs, attempts)
 		return
@@ -73,7 +77,17 @@ func (m *Model) runsSidebar(c *ui.Context, attempts []engine.AttemptView, prs []
 				c.Invalidate()
 			}
 		})
-		m.jobsQueue(c, attempts, prs, groups, resolvedDrafts(drafts))
+		m.jobsQueue(c, attempts, prs, groups, drafts)
+		if m.queueFilter == queueFilterFailed {
+			if uiButtonSmall(c, m.Text("batchRetry"), btnSecondary).AlignSelf(ui.Start).Clicked() {
+				m.openBatch(false)
+			}
+		} else if b := m.batchSnapshot(); b.reopenable() {
+			if uiButtonSmall(c, m.Text(b.reopenLabelKey()), btnSecondary).AlignSelf(ui.Start).Clicked() {
+				m.showBatch(true)
+				c.Invalidate()
+			}
+		}
 	})
 }
 

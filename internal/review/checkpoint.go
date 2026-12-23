@@ -23,6 +23,7 @@ import (
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 const checkpointFormatVersion = 1
@@ -60,6 +61,7 @@ type Checkpoint struct {
 
 	SurveyDone     bool          `json:"survey_done,omitempty"`
 	SurveyEndpoint string        `json:"survey_endpoint,omitempty"`
+	SurveyTask     string        `json:"survey_task,omitempty"`
 	SurveyText     string        `json:"survey_text,omitempty"`
 	SurveyMessages []llm.Message `json:"survey_messages,omitempty"`
 	SurveyCache    [][2]int      `json:"survey_cache,omitempty"`
@@ -195,6 +197,14 @@ func (s *CheckpointStore) Delete(key string) error {
 }
 
 func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.Group, fastPath bool) string {
+	snap := opts.checklists
+	if snap == nil {
+		snap = newChecklistSnapshot(context.Background(), opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap)
+	}
+	return computeInputFingerprintWithSnapshot(common, opts, groups, fastPath, snap)
+}
+
+func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, groups []plan.Group, fastPath bool, snap *checklistSnapshot) string {
 	h := sha256.New()
 	writePart := func(val string) {
 		_, _ = fmt.Fprintf(h, "%d:", len(val))
@@ -202,8 +212,8 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 		_, _ = h.Write([]byte{'\n'})
 	}
 	// Version the identity separately from the persisted checkpoint layout.
-	writePart("v4")
-	writeToolContract(writePart, opts.executor != nil)
+	writePart("v5")
+	writeToolContract(writePart)
 	if in := opts.Input; in != nil {
 		writePart("input")
 		if s := in.Snapshot; s != nil && s.GitDir == "" {
@@ -241,8 +251,14 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 	writePart(common.System)
 	writePart(common.Repository)
 	writePart(common.Change)
-	writePart(SurveyTask(opts.Language))
-	writePart(PlanTask(opts.Input, opts.Language))
+	hints := common.changeHintsFor(opts.Input)
+	writePart(surveyTaskForOpts(common, opts, snap))
+	writePart(planTaskWithHints(opts.Input, hints, opts.Language))
+	if snap != nil {
+		writePart(snap.canonicalHash)
+	} else {
+		writePart("")
+	}
 	writePart(opts.Language)
 	writePart(opts.Plan)
 	writePart(strconv.Itoa(opts.MaxGroups))
@@ -252,6 +268,11 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 	} else {
 		writePart("")
 	}
+	writePart(template("task-review.md"))
+	writePart(template("format-findings.md"))
+	writePart(template("format-findings-assessed.md"))
+	writePart(assessmentInstructions(opts.Language))
+	writePart(strconv.FormatBool(common.FullDiff))
 	writePart(strconv.Itoa(len(groups)))
 	for _, g := range groups {
 		writePart(strconv.Itoa(g.Index))
@@ -260,8 +281,64 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 		for _, p := range paths {
 			writePart(p)
 		}
+		writeCheckpointGroupItems(writePart, g.Items)
+		checklistsSection := ""
+		if snap != nil {
+			checklistsSection = snap.RenderReviewSection(paths)
+		}
+		writePart(reviewTask(g, len(groups), common.FullDiff, false, opts.Language, checklistsSection))
+		if len(groups) == 1 && common.FullDiff {
+			writePart(reviewTask(g, len(groups), common.FullDiff, true, opts.Language, checklistsSection))
+		}
+	}
+	if opts.Experiments.Any() {
+		writePart("experiments")
+		writePart(strconv.FormatBool(opts.Experiments.ConservativeFilter))
+		writePart(strconv.FormatBool(opts.Experiments.ReasoningFirst))
+		writePart(strconv.Itoa(opts.Experiments.SearchCheckpointRounds))
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func writeCheckpointGroupItems(writePart func(string), items []plan.Item) {
+	type normalizedItem struct {
+		path  string
+		hunks []int
+	}
+	norm := make([]normalizedItem, 0, len(items))
+	for _, item := range items {
+		p := ""
+		if item.File != nil {
+			p = item.File.Path
+		}
+		var hunks []int
+		if len(item.Hunks) > 0 {
+			hunks = slices.Clone(item.Hunks)
+			slices.Sort(hunks)
+			hunks = slices.Compact(hunks)
+		}
+		norm = append(norm, normalizedItem{path: p, hunks: hunks})
+	}
+	slices.SortFunc(norm, func(a, b normalizedItem) int {
+		if a.path != b.path {
+			return strings.Compare(a.path, b.path)
+		}
+		return slices.Compare(a.hunks, b.hunks)
+	})
+	writePart("group-items")
+	writePart(strconv.Itoa(len(norm)))
+	for _, item := range norm {
+		writePart(item.path)
+		if len(item.hunks) == 0 {
+			writePart("all-hunks")
+			continue
+		}
+		writePart("hunks")
+		writePart(strconv.Itoa(len(item.hunks)))
+		for _, idx := range item.hunks {
+			writePart(strconv.Itoa(idx))
+		}
+	}
 }
 
 // Hash the structured input before prompt truncation. Length framing preserves
@@ -312,7 +389,6 @@ func writeCheckpointDiff(writePart func(string), set *diff.Set) {
 }
 
 type checkpointCoordinator struct {
-	ptcGrowth            map[string]ptcSize
 	outputs              *agent.OutputStore
 	retained             map[string]agent.ResultSource
 	discussionIncomplete func() bool
@@ -323,15 +399,20 @@ type checkpointCoordinator struct {
 	closed               bool
 }
 
+func writeToolContract(write func(string)) {
+	catalog := tools.All(tools.Env{Outputs: &agent.OutputStore{}})
+	write("native")
+	for _, t := range catalog {
+		write(t.Name())
+		write(t.Description())
+		write(string(t.Schema()))
+	}
+}
+
 func newCheckpointCoordinator(store *CheckpointStore, key, endpoint string, fresh bool) *checkpointCoordinator {
 	if store == nil {
 		return nil
 	}
-	return openCheckpoint(store, key, endpoint, fresh)
-}
-
-// openCheckpoint also supports a memory-only PTC review with a nil store.
-func openCheckpoint(store *CheckpointStore, key, endpoint string, fresh bool) *checkpointCoordinator {
 	if fresh {
 		_ = store.Delete(key)
 	}
@@ -403,7 +484,6 @@ func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int,
 	var resume *agent.TurnCheckpoint
 	if existing, ok := c.cp.InProgressAgents[agentName]; ok && existing.ValidFor(strings.TrimSpace(endpoint), baseHistoryLen) {
 		copyCP := existing
-		copyCP.PTC = nil // Private values are restored only through beginPTC.
 		copyCP.Messages = agent.CloneMessagesWithCacheMarks(existing.Messages, existing.CacheMarks)
 		resume = &copyCP
 	}
@@ -415,14 +495,13 @@ func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int,
 		if c.closed {
 			return
 		}
-		next.PTC = nil
 		c.cp.InProgressAgents[agentName] = next
 		c.persistLocked()
 	}
 	return resume, onCheckpoint
 }
 
-func (c *checkpointCoordinator) surveyState(common CommonPrompts, language string) (agent.Result, AgentReport, bool) {
+func (c *checkpointCoordinator) surveyState(common CommonPrompts, surveyTaskText string) (agent.Result, AgentReport, bool) {
 	if c == nil {
 		return agent.Result{}, AgentReport{}, false
 	}
@@ -439,7 +518,11 @@ func (c *checkpointCoordinator) surveyState(common CommonPrompts, language strin
 		if summaryText == "" {
 			return agent.Result{}, AgentReport{}, false
 		}
-		msgs = syntheticSurveyHistory(common, language, summaryText)
+		taskText := c.cp.SurveyTask
+		if taskText == "" {
+			taskText = surveyTaskText
+		}
+		msgs = syntheticSurveyHistory(common, taskText, summaryText)
 	}
 	var report AgentReport
 	if c.cp.SurveyReport != nil {
@@ -451,7 +534,7 @@ func (c *checkpointCoordinator) surveyState(common CommonPrompts, language strin
 	return agent.Result{Text: c.cp.SurveyText, Messages: msgs}, report, true
 }
 
-func (c *checkpointCoordinator) recordSurveyDone(res agent.Result, report AgentReport) {
+func (c *checkpointCoordinator) recordSurveyDone(res agent.Result, report AgentReport, surveyTaskText string) {
 	if c == nil {
 		return
 	}
@@ -462,6 +545,7 @@ func (c *checkpointCoordinator) recordSurveyDone(res agent.Result, report AgentR
 	repCopy.Files = slices.Clone(report.Files)
 	c.cp.SurveyDone = true
 	c.cp.SurveyEndpoint = c.endpoint
+	c.cp.SurveyTask = surveyTaskText
 	c.cp.SurveyText = res.Text
 	c.cp.SurveyMessages = agent.CloneMessagesWithCacheMarks(res.Messages, marks)
 	c.cp.SurveyCache = marks
@@ -482,6 +566,7 @@ func (c *checkpointCoordinator) directionsState() ([]Direction, *finding.Assessm
 	dirs := make([]Direction, len(c.cp.Directions))
 	for i, d := range c.cp.Directions {
 		d.Questions = slices.Clone(d.Questions)
+		d.Files = slices.Clone(d.Files)
 		dirs[i] = d
 	}
 	var report AgentReport
@@ -503,6 +588,7 @@ func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, ass
 	dirs := make([]Direction, len(directions))
 	for i, d := range directions {
 		d.Questions = slices.Clone(d.Questions)
+		d.Files = slices.Clone(d.Files)
 		dirs[i] = d
 	}
 	repCopy := report

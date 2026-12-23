@@ -71,7 +71,7 @@ margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
 margo doctor --quick @daily
 ```
 
-`concurrency` 限制同时进行的审查数量。审查内的 Agent 按模型共享并发槽：每个具体模型在所有进行中的审查里最多同时运行 `max_concurrency` 个 Agent（默认 8），模型繁忙时 survey 与 planner 阶段优先于 reviewer 扇出。为模型池开启 `overflow`（`margo pools add --overflow`）后，当本轮审查的模型没有空闲槽，reviewer 与 recheck Agent 可以改在池里靠后的成员上启动；该 Agent 全程留在这个成员上，并从 survey 摘要开始，survey 与 planner 始终留在本轮审查的模型上：
+`concurrency` 限制同时进行的审查数量。审查内的 Agent 按模型共享并发槽：每个具体模型在所有进行中的审查里最多同时运行 `max_concurrency` 个 Agent（默认 8），模型繁忙时 survey 与 planner 阶段优先于 reviewer 扇出。可在 `margo-tray`（模型池 / 默认模型 / 供应商详情）中直接调整每个模型的 Agent 并发上限，或通过 `margo models --model <provider/model> --max-concurrency <N>` 修改而不覆盖默认 `@pool`。为模型池开启 `overflow`（`margo pools add --overflow`）后，当本轮审查的模型没有空闲槽，reviewer 与 recheck Agent 可以改在池里靠后的成员上启动；该 Agent 全程留在这个成员上，并从 survey 摘要开始，survey 与 planner 始终留在本轮审查的模型上：
 
 ```json
 {
@@ -175,11 +175,11 @@ margo config explain --repo my-org/service
 
 `--max-lines unlimited`、`--max-lines default` 与 `--max-lines 0` 都是清除单仓覆盖、让该仓库跟随全局 `max_lines`，都不是让该仓库豁免全局上限。全局为 100、单仓覆盖为 5000 时，清除覆盖后该仓库回到 100，`margo config explain --repo` 显示 `source=config`。
 
-`inline_min_severity` 设置仍会发行内评论的最低严重程度，取值为 `critical`、`high`、`medium`、`low` 或 `info`，默认 `low`：低于门槛的 `info` 意见不再产生行内评论和通知，而是统一放进评审总结里的 `<details>` 折叠区块；设为 `info` 可恢复所有意见都发行内评论的行为。可在 `config.json` 中全局设置，也可在 `repos[]` 为单个仓库覆盖，仓库级覆盖全局，`margo config explain --repo` 会显示生效值及其来源。评审结论仍会计入全部意见；本地草稿、托盘详情和 `margo drafts preview` 会标明哪些意见将放入折叠区块。已发布的审查会保留发布当时生效的门槛，之后修改配置不会改变历史记录的展示与对账预览。托盘的 **设置 -> 发布** 提供全局选择框，单仓编辑器提供按仓库覆盖的选择框。从已有仓库复制审查设置时，`inline_min_severity` 会与其他审查覆盖项一并复制，`auto_post` 则恢复为跟随全局；裁决重复的 `repos[]` 条目时，待应用结果摘要会列出该门槛及其来源；暂存的全局门槛变更在待应用更改中归入 **发布**。
+`inline_min_severity` 设置仍会发行内评论的最低严重程度，取值为 `critical`、`error`、`warning` 或 `info`，默认 `warning`：低于门槛的 `info` 意见不再产生行内评论和通知，而是统一放进评审总结里的 `<details>` 折叠区块；设为 `info` 可恢复所有意见都发行内评论的行为。可在 `config.json` 中全局设置，也可在 `repos[]` 为单个仓库覆盖，仓库级覆盖全局，`margo config explain --repo` 会显示生效值及其来源。评审结论仍会计入全部意见；本地草稿、托盘详情和 `margo drafts preview` 会标明哪些意见将放入折叠区块。已发布的审查会保留发布当时生效的门槛，之后修改配置不会改变历史记录的展示与对账预览。托盘的 **设置 -> 发布** 提供全局选择框，单仓编辑器提供按仓库覆盖的选择框。从已有仓库复制审查设置时，`inline_min_severity` 会与其他审查覆盖项一并复制，`auto_post` 则恢复为跟随全局；裁决重复的 `repos[]` 条目时，待应用结果摘要会列出该门槛及其来源；暂存的全局门槛变更在待应用更改中归入 **发布**。
 
 ```sh
-# 对噪音较多的仓库，把 low 与 info 意见都收入折叠区块
-margo repos set my-org/service --inline-min-severity medium
+# 对噪音较多的仓库，把 warning 与 info 意见都收入折叠区块
+margo repos set my-org/service --inline-min-severity error
 
 # 清除单仓覆盖，重新跟随全局值
 margo repos set my-org/service --inline-min-severity default
@@ -190,13 +190,20 @@ margo config explain --repo my-org/service
 
 自动初筛中，省略 `watch.authors` 或设为 `null` 时，默认允许 `OWNER`、`MEMBER` 和 `COLLABORATOR`。`CONTRIBUTOR` 是合法角色，但并非默认值。显式空列表不匹配任何人。角色未知或首尾带空白时，自动初筛暂停，直至修正并确认；托盘不会静默丢弃角色。
 
-### 实验性只读 JavaScript（PTC）
+### 行内复核命令与需求讨论上下文
 
-默认关闭。单次试用可运行 `margo review --ptc=true`，也可在 `margo config path` 指向的配置文件顶层合并 `{"ptc":true}`。支持工具调用的模型可以用 `run_code` 合并只读查询。简单读取、补读和原文行号核对仍可使用原生工具。
+当 `margo serve` 在受监控的开放 PR 上发布了行内审查意见后，有权限的协作者可以在原行内线程中要求 Margo 在当前提交上单独复核这一条意见，无需推送空提交。在原行内评论下回复，单独一行写 `/margo recheck`，可在下一行附上反证说明或代码位置：
 
-每个脚本使用独立的临时 Worker，内存上限为 256 MiB。Windows 需要允许创建和分配单进程 Job Object。Linux 需要在审查进程环境中将 `MARGO_PTC_CGROUP` 指向已委派的 cgroup v2 目录，为子组启用 memory 控制器，允许写入 `memory.max` 和 `memory.swap.max`，并支持直接在目标 cgroup 中创建进程。其他平台使用原生工具。
+```text
+/margo recheck
+上游调用方在调用 writeLocked 前已经持有 s.mu.Lock()。
+```
 
-在运行目录的 `ptc.json` 查看 `requested`、`enabled` 和 `reason`。隔离探测失败时自动使用原生工具，可检查 Job 限制或 cgroup 委派。立即关闭可运行 `margo review --ptc=false --fresh`，后续将 `ptc` 设为 `false` 并重启仍在使用旧配置的服务。退回旧版前移除配置键和命令行开关。详见[历史样本复算、复跑失败处理与离线验收](../eval/ptc/README.md)。
+- **命令与归属范围**：仅追踪本机 Margo 在当前 GitHub 账号下、针对受监控开放 PR 发布的行内根评论。普通讨论回复、单纯 `@` 提及、Markdown 引用、代码块或行内代码、其他机器人或实例的评论，以及 PR 总评论区留言均不会触发复核。
+- **授权范围**：仅允许人工 GitHub 账号（`type == "User"`）中的当前 PR 作者，或经核实拥有仓库 `maintain` / `admin` 权限的协作者触发 `/margo recheck`。机器人账号、Margo 自身回执、未授权用户及权限无法核实的请求都会被忽略。回复正文仅作为不可信调查线索，不会改变权限或发布设置。
+- **轮询、预算与关闭开关**：回复发现仅针对存在活跃本地行内线程的受监控仓库，每 5 分钟通过仓库级增量接口（`GET /repos/{owner}/{repo}/pulls/comments`，空窗口复用条件请求 `ETag`）在低优先级读取队列中轮询，不挤占正常审查读取并在暂停时停止。普通回复不触发任何模型调用。明确的 `/margo recheck` 请求仅运行目标单条 `Recheck` 阶段（不重跑 Survey、Planner 或全量 Reviewer），会合并短时间内的同线程请求并忽略已处理命令的编辑，且与自动审查共享并发、每小时/每日次数上限（`watch.limits.per_hour`、`watch.limits.per_day`）及每日 token 预算（`watch.limits.tokens_per_day`、`repos[].tokens_per_day`）。在 `config.json` 中设置 `{"watch":{"followup":false}}`（可通过 `margo config explain` 查看）即可关闭跟进轮询与命令触发，同时完整保留原有新提交审查与本地历史。
+- **发布行为**：单条复核只更新目标意见（带核验提交短 SHA 与代码/测试证据的 `rebutted`、`resolved`、`open` 或 `unclear`），保留其他阻塞项与整单审查基线不变。回复沿用当前生效的自动发布策略（`watch.auto_post` / `repos[].auto_post`）、发布身份和审查语言，并在执行前与发布前复核 PR 状态、`HEAD`、身份、权限和线程是否关闭。关闭自动发布或原线程已被人工关闭时，结果保留为本地待确认回复草稿（支持 `margo drafts preview`、`margo post`、`margo discard`），Margo 不会自动关闭或重开 GitHub 线程。复用发布意图与标记在超时或重启后先对账再决定，确保每次请求至多发出一条回复。
+- **需求讨论上下文**：PR 审查会合并 GitHub 正式关联的关闭 Issue 与 PR 描述中的同仓库引用，生成有界需求目录，并通过只读工具 `read_discussion` 按需分页检索授权范围内的关联 Issue 与当前 PR 讨论。
 
 ## 使用
 
@@ -254,7 +261,7 @@ Git 仍是唯一必需的外部运行时。默认 `worktree` 跳过 LayerFS 探�
 
 ## 开发与测试
 
-参见[仓库配置任务索引与测试命令](repo-settings-acceptance.md)。
+参见[仓库配置任务索引与测试命令](repo-settings-acceptance.md)和[GitHub 故障恢复与 PR 调度验收文档](github-recovery-acceptance.md)。
 
 ```sh
 gofmt -l cmd internal prompts

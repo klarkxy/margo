@@ -74,6 +74,7 @@ func (m *Model) selectedRepoRow(d discoveryRead, legacy []repoRow) (repoRow, *ap
 			for _, row := range rows {
 				if store.RepoKey(row.Name) == key {
 					row.Inventory = true
+					row.Watched = r.InScope
 					return row, r
 				}
 			}
@@ -159,12 +160,18 @@ func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []
 					}
 					if i >= 0 && repoAccessActionable(access[i]) {
 						m.repoAccessPanel(c, access[i:i+1])
+					} else if live != nil && d.inventory.Login != "" && repoHasAccessIssue(*live) {
+						kind := inviteHelperNoAccess
+						if repoHasPendingInvite(*live) {
+							kind = inviteHelperPending
+						}
+						m.repoInviteHelper(c, pal, live.Name, d.inventory.Login, kind)
 					}
 					if live != nil && len(row.ConfigIndices) < 2 {
-						if !live.InScope && row.Mode == store.RepoWatchInherit && uiButtonSmall(c, m.Text("discoverySetAlways"), btnSecondary).Clicked() {
-							m.applyRepoWatchMode(m.ensureRepoConfig(row), 1)
+						if !live.InScope && row.Mode == "" && uiButtonSmall(c, m.Text("discoverySetAlways"), btnSecondary).Clicked() {
+							m.applyRepoWatchMode(m.ensureRepoConfig(row), 0)
 						}
-						if m.cfgDirty && d.inventory.ConfigRevision == m.cfgRevision && row.Mode != live.WatchMode && live.WatchMode != "" && uiButtonSmall(c, m.Text("discoveryUndo"), btnSecondary).Clicked() {
+						if m.cfgDirty && d.inventory.ConfigRevision == m.cfgRevision && row.Mode != live.WatchMode && uiButtonSmall(c, m.Text("discoveryUndo"), btnSecondary).Clicked() {
 							m.undoMode(row, live.WatchMode)
 						}
 					}

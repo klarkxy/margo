@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,15 +12,19 @@ import (
 )
 
 type ExplainScope struct {
-	Repo              *RepoConfig
-	RepoIndex         int
-	Person            *PersonConfig
-	PersonIndex       int
-	RepoName          string
-	RepoPath          string
-	Author            string
-	AuthorAssociation string
-	Flags             RunFlags
+	Repo               *RepoConfig
+	RepoIndex          int
+	Person             *PersonConfig
+	PersonIndex        int
+	RepoName           string
+	RepoPath           string
+	Author             string
+	AuthorAssociation  string
+	Me                 string
+	ReviewersKnown     bool
+	RequestedReviewers []string
+	HasPostedDraft     bool
+	Flags              RunFlags
 }
 
 type EffectiveSetting struct {
@@ -28,6 +33,116 @@ type EffectiveSetting struct {
 	Source   string `json:"source"`
 	Explicit string `json:"explicit,omitempty"`
 	Note     string `json:"note,omitempty"`
+}
+
+func explainMissingRuleInput(routes []RouteConfig, ctx RouteContext) (string, string) {
+	authorEmpty := strings.TrimSpace(ctx.Author) == ""
+	roleEmpty := strings.TrimSpace(ctx.AuthorAssociation) == ""
+	for _, r := range routes {
+		if r.Action == "" {
+			continue
+		}
+		if !matchRouteRepos(r.Repos, ctx.RepoName, ctx.RepoPath) {
+			continue
+		}
+		if len(r.Authors) > 0 {
+			hasPos, posMatched := false, false
+			posMissingCode, posMissingNote := "", ""
+			negMissingCode, negMissingNote := "", ""
+			negMatched := false
+			for _, raw := range r.Authors {
+				pat, neg := strings.CutPrefix(strings.TrimSpace(raw), "!")
+				isRole := IsGitHubAuthorRole(pat)
+				matched := MatchAuthorPattern(pat, ctx.Author, ctx.AuthorAssociation)
+				missingCode, missingNote := "", ""
+				if !matched {
+					if isRole && roleEmpty {
+						missingCode, missingNote = "role_unknown", "pass --role to evaluate author role conditions"
+					} else if !isRole && authorEmpty {
+						missingCode, missingNote = "author_unknown", "pass --author to evaluate author conditions"
+					}
+				}
+				if neg {
+					if matched {
+						negMatched = true
+						break
+					}
+					if missingCode != "" && negMissingCode == "" {
+						negMissingCode, negMissingNote = missingCode, missingNote
+					}
+					continue
+				}
+				hasPos = true
+				if matched {
+					posMatched = true
+				} else if missingCode != "" && posMissingCode == "" {
+					posMissingCode, posMissingNote = missingCode, missingNote
+				}
+			}
+			if negMatched {
+				continue
+			}
+			if hasPos && !posMatched {
+				if posMissingCode != "" {
+					return posMissingCode, posMissingNote
+				}
+				continue
+			}
+			if negMissingCode != "" {
+				return negMissingCode, negMissingNote
+			}
+		}
+		if len(r.Who) > 0 {
+			hasPos, posMatched := false, false
+			posMissingAuthor := false
+			negMissingAuthor := false
+			negMatched := false
+			for _, raw := range r.Who {
+				core, neg := strings.CutPrefix(strings.TrimSpace(raw), "!")
+				st := evalWhoToken(core, ctx)
+				if core == RouteWhoMe && authorEmpty && strings.TrimSpace(ctx.Me) != "" {
+					if neg {
+						negMissingAuthor = true
+					} else {
+						hasPos = true
+						posMissingAuthor = true
+					}
+					continue
+				}
+				if neg {
+					if st == whoMatched {
+						negMatched = true
+						break
+					}
+					continue
+				}
+				hasPos = true
+				if st == whoMatched {
+					posMatched = true
+				}
+			}
+			if negMatched {
+				continue
+			}
+			if hasPos && !posMatched {
+				if posMissingAuthor {
+					return "author_unknown", "pass --author to evaluate who: me conditions"
+				}
+				if matchRouteWhoState(r.Who, ctx) == whoNotMatched {
+					continue
+				}
+				return "", ""
+			}
+			if negMissingAuthor {
+				return "author_unknown", "pass --author to evaluate who: !me conditions"
+			}
+		}
+		if matchRouteWhoState(r.Who, ctx) == whoMatched {
+			return "", ""
+		}
+		return "", ""
+	}
+	return "", ""
 }
 
 func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
@@ -43,16 +158,32 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		return d.String()
 	}
 
+	me := strings.TrimSpace(scope.Me)
+	if me == "" {
+		me = strings.TrimSpace(cfg.GitHub.User)
+	}
+	repoName := scope.RepoName
+	if repoName == "" && scope.Repo != nil {
+		repoName = scope.Repo.Name
+	}
+	author := scope.Author
+	if author == "" && scope.Person != nil {
+		author = scope.Person.Login
+	}
 	runScope := RunScope{
-		Repo:              scope.Repo,
-		RepoIndex:         scope.RepoIndex,
-		Person:            scope.Person,
-		PersonIndex:       scope.PersonIndex,
-		RepoName:          scope.RepoName,
-		RepoPath:          scope.RepoPath,
-		Author:            scope.Author,
-		AuthorAssociation: scope.AuthorAssociation,
-		Flags:             scope.Flags,
+		Repo:               scope.Repo,
+		RepoIndex:          scope.RepoIndex,
+		Person:             scope.Person,
+		PersonIndex:        scope.PersonIndex,
+		RepoName:           repoName,
+		RepoPath:           scope.RepoPath,
+		Author:             author,
+		AuthorAssociation:  scope.AuthorAssociation,
+		Me:                 me,
+		ReviewersKnown:     scope.ReviewersKnown,
+		RequestedReviewers: scope.RequestedReviewers,
+		HasPostedDraft:     scope.HasPostedDraft,
+		Flags:              scope.Flags,
 	}
 	run, runErr := ResolveRunFor(cfg, runScope)
 
@@ -83,15 +214,6 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 
 	add("effort", run.Effort, run.EffortSource, run.EffortExplicit)
 	add("plan", run.Plan, run.PlanSource, run.PlanExplicit)
-	switch {
-	case scope.Flags.PTC != nil:
-		value := strconv.FormatBool(run.PTC)
-		add("ptc", value, "flag", value)
-	case cfg.PTC:
-		add("ptc", "true", "config", "true")
-	default:
-		add("ptc", "false", "default", "")
-	}
 	add("intensity", run.Intensity, run.IntensitySource, run.IntensityExplicit)
 
 	concurrency, concSource, concExplicit := 2, "default", ""
@@ -146,26 +268,113 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	wadd("watch.interval", watch.Interval.String(), cfg.Watch.Interval != "", cfg.Watch.Interval)
 	wadd("watch.owners", strings.Join(cfg.Watch.Owners, ","), cfg.Watch.Owners != nil, strings.Join(cfg.Watch.Owners, ","))
-	if scope.RepoName != "" {
-		ids := RepoIndices(cfg, scope.RepoName)
+	if repoName != "" || scope.RepoPath != "" || author != "" || scope.AuthorAssociation != "" || scope.ReviewersKnown || scope.HasPostedDraft || me != "" {
+		routeCtx := RouteContext{
+			RepoName:           repoName,
+			RepoPath:           scope.RepoPath,
+			Author:             author,
+			AuthorAssociation:  scope.AuthorAssociation,
+			Me:                 me,
+			ReviewersKnown:     scope.ReviewersKnown,
+			RequestedReviewers: scope.RequestedReviewers,
+			HasPostedDraft:     scope.HasPostedDraft,
+		}
+		routes := EffectiveRoutes(cfg)
+		hasRuleAutoPost := slices.ContainsFunc(routes, func(r RouteConfig) bool { return r.AutoPost != nil })
+		unknownCode, unknownNote := explainMissingRuleInput(routes, routeCtx)
+		if unknownCode != "" {
+			out = append(out,
+				EffectiveSetting{Key: "review.decision", Value: "unknown", Source: unknownCode, Note: unknownNote},
+				EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: unknownCode},
+			)
+			if hasRuleAutoPost {
+				add("review.auto_post", "unknown", unknownCode, "")
+			} else {
+				autoPostVal, autoPostSrc := cfg.EffectiveAutoPostFor(routeCtx)
+				add("review.auto_post", strconv.FormatBool(autoPostVal), autoPostSrc, "")
+			}
+		} else {
+			decision := EvaluateReviewRules(routes, routeCtx)
+			undecidedSource := ""
+			switch decision.State {
+			case RuleEvalMatched:
+				reason := "rule_review"
+				if decision.Action == RouteActionSkip {
+					reason = "rule_skip"
+				}
+				ruleLabel := fmt.Sprintf("#%d", decision.Index+1)
+				if name := strings.TrimSpace(decision.Route.Name); name != "" {
+					ruleLabel += " " + name
+				}
+				out = append(out,
+					EffectiveSetting{Key: "review.decision", Value: decision.Action, Source: RouteExplainLabel(decision.Index, decision.Route), Note: reason},
+					EffectiveSetting{Key: "review.rule", Value: ruleLabel, Source: RouteExplainLabel(decision.Index, decision.Route), Note: reason},
+				)
+			case RuleEvalIdentityUnknown:
+				undecidedSource = "identity_unknown"
+				out = append(out,
+					EffectiveSetting{Key: "review.decision", Value: "unknown", Source: undecidedSource, Note: "pass --me or configure github.user to evaluate who conditions"},
+					EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: undecidedSource},
+				)
+			case RuleEvalReviewersUnknown:
+				undecidedSource = "reviewers_unknown"
+				out = append(out,
+					EffectiveSetting{Key: "review.decision", Value: "unknown", Source: undecidedSource, Note: "pass --requested to evaluate who: requested conditions"},
+					EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: undecidedSource},
+				)
+			default:
+				out = append(out,
+					EffectiveSetting{Key: "review.decision", Value: RouteActionSkip, Source: "no_rule_matched", Note: "no_rule_matched"},
+					EffectiveSetting{Key: "review.rule", Value: "(none)", Source: "no_rule_matched", Note: "no_rule_matched"},
+				)
+			}
+			if undecidedSource != "" && hasRuleAutoPost {
+				add("review.auto_post", "unknown", undecidedSource, "")
+			} else {
+				autoPostVal, autoPostSrc := cfg.EffectiveAutoPostFor(routeCtx)
+				add("review.auto_post", strconv.FormatBool(autoPostVal), autoPostSrc, "")
+			}
+		}
+	}
+	if repoName != "" {
+		ids := RepoIndices(cfg, repoName)
 		add("repo.indices", fmt.Sprint(ids), "repos", "")
-		mode, source := RepoWatchInherit, "default"
+		mode, source := "owner", "default"
 		switch len(ids) {
 		case 0:
+			owner, _, _ := strings.Cut(repoName, "/")
+			if cfg.Watch.HasOwner(owner) {
+				mode = "owner"
+				source = "watch.owners"
+			} else {
+				mode = "unconfigured"
+				source = "default"
+			}
 		case 1:
 			repo := cfg.Repos[ids[0]]
 			mode = repo.EffectiveWatchMode()
-			field := "watch_mode"
-			if strings.TrimSpace(repo.WatchMode) == "" {
-				field = "watch (legacy)"
+			if mode == "" {
+				owner, _, _ := strings.Cut(repoName, "/")
+				if cfg.Watch.HasOwner(owner) {
+					mode = "owner"
+					source = "watch.owners"
+				} else {
+					mode = "unconfigured"
+					source = "default"
+				}
+			} else {
+				field := "watch_mode"
+				if strings.TrimSpace(repo.WatchMode) == "" {
+					field = "watch"
+				}
+				source = fmt.Sprintf("repos[%d].%s", ids[0], field)
 			}
-			source = fmt.Sprintf("repos[%d].%s", ids[0], field)
 		default:
 			mode = "config_conflict"
 			source = "repos"
 		}
 		add("repo.watch_mode", mode, source, "")
-		if mode == RepoWatchInherit {
+		if mode == "owner" {
 			add("repo.discovery", "须由服务确认发现结果", "offline", "")
 		}
 		if len(ids) == 1 && cfg.Repos[ids[0]].TokensPerDay > 0 {
@@ -185,8 +394,12 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 			add("repo.auto_post", strconv.FormatBool(cfg.Watch.AutoPost), src, "")
 		}
 	}
-	wadd("watch.who", watch.Who, cfg.Watch.Who != "", cfg.Watch.Who)
-	wadd("watch.authors", strings.Join(watch.Authors, ","), cfg.Watch.Authors != nil, strings.Join(cfg.Watch.Authors, ","))
+	if cfg.Watch.Who != "" {
+		wadd("watch.who", watch.Who, true, cfg.Watch.Who)
+	}
+	if cfg.Watch.Authors != nil {
+		wadd("watch.authors", strings.Join(watch.Authors, ","), true, strings.Join(cfg.Watch.Authors, ","))
+	}
 	wadd("watch.debounce", watch.Debounce.String(), cfg.Watch.Debounce != "", cfg.Watch.Debounce)
 	maxJobsExplicit := ""
 	if cfg.Watch.MaxJobs != 0 {
@@ -203,6 +416,11 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		waitExplicit = fmt.Sprintf("%t", *cfg.Watch.WaitForChecks)
 	}
 	wadd("watch.wait_for_checks", fmt.Sprintf("%t", watch.WaitForChecks), cfg.Watch.WaitForChecks != nil, waitExplicit)
+	followupExplicit := ""
+	if cfg.Watch.FollowUp != nil {
+		followupExplicit = fmt.Sprintf("%t", *cfg.Watch.FollowUp)
+	}
+	wadd("watch.followup", fmt.Sprintf("%t", watch.FollowUp), cfg.Watch.FollowUp != nil, followupExplicit)
 	wadd("watch.auto_post", fmt.Sprintf("%t", cfg.Watch.AutoPost), cfg.Watch.AutoPost, fmt.Sprintf("%t", cfg.Watch.AutoPost))
 	wadd("watch.limits.per_hour", fmt.Sprintf("%d", watch.PerHour), cfg.Watch.Limits.PerHour != 0, fmt.Sprintf("%d", cfg.Watch.Limits.PerHour))
 	wadd("watch.limits.per_day", fmt.Sprintf("%d", watch.PerDay), cfg.Watch.Limits.PerDay != 0, fmt.Sprintf("%d", cfg.Watch.Limits.PerDay))
@@ -224,9 +442,10 @@ type ConfigNotice struct {
 }
 
 const (
-	NoticeLegacyPathOnlyRepo = "legacy_path_only_repo"
-	NoticeRoutePathPattern   = "route_path_pattern"
-	NoticeInvalidRepoPattern = "invalid_repo_pattern"
+	NoticeLegacyPathOnlyRepo    = "legacy_path_only_repo"
+	NoticeRoutePathPattern      = "route_path_pattern"
+	NoticeInvalidRepoPattern    = "invalid_repo_pattern"
+	NoticeLegacyInheritExcluded = "legacy_inherit_excluded"
 )
 
 func LegacyConfigNotices(data []byte) ([]ConfigNotice, error) {
@@ -268,6 +487,11 @@ func LegacyConfigNotices(data []byte) ([]ConfigNotice, error) {
 			out = append(out, ConfigNotice{Field: fmt.Sprintf("routes[%d].repos[%d]", i, j), Code: code, Value: pattern})
 		}
 	}
+	for _, item := range configRawArray(raw["rules_migration_excluded_repos"]) {
+		if repo, ok := item.(string); ok && strings.TrimSpace(repo) != "" {
+			out = append(out, ConfigNotice{Field: "repos", Code: NoticeLegacyInheritExcluded, Value: strings.TrimSpace(repo)})
+		}
+	}
 	return out, nil
 }
 
@@ -306,6 +530,9 @@ func UnknownConfigKeys(data []byte) ([]UnknownKey, error) {
 }
 
 func legacyIgnoredConfigKey(path string) bool {
+	if path == "ptc" {
+		return true
+	}
 	if !strings.HasPrefix(path, "repos[") || !strings.HasSuffix(path, "].path") {
 		return false
 	}

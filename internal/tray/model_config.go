@@ -24,63 +24,68 @@ type configForm struct {
 	// Deleting text is an unfinished edit, not a request to restore defaults.
 	emptyLimits map[string]bool
 
-	Model                string
-	EffortIdx            int
-	LangIdx              int
-	PlanIdx              int
-	IntensityIdx         int
-	InlineMinSeverityIdx int
-	Concurrency          string
-	IdleTimeout          string
-	Timeout              string
-	MaxLines             string
-	WatchInterval        string
-	WatchWhoIdx          int
-	WatchAuthors         string
-	UseDefaultAuthors    bool // explicit mode choice, independent of reversible chip edits
-	ConfirmRoleRepair    bool
-	ConfirmOwnerRepair   bool
-	WatchOwners          string
-	WatchDebounce        string
-	WatchTimeout         string
-	WatchAutoPost        bool
-	WatchWaitForChecks   bool
-	LimitPerHour         string
-	LimitPerDay          string
-	LimitTokensPerDay    string
-	LogsKeepDays         string
-	LabelApproved        string
-	LabelChanges         string
-	LabelDecision        string
-	LabelReReview        string
-	LabelReviewer        string
-	Repos                []store.RepoConfig
-	RepoTokenInputs      map[string]string
-	RepoMaxLinesInputs   map[string]string
-	Providers            []store.ProviderConfig
-	People               []store.PersonConfig
-	Models               map[string]store.ModelSettings
-	Pools                map[string]store.PoolConfig
-	Routes               []store.RouteConfig
-	routeOriginalNames   []string // follows each row through moves and deletions
-	NewRepoName          string
-	NewRepoMode          int
-	NewProvName          string
-	NewProvProto         string
-	NewProvURL           string
-	NewProvKeyEnv        string
-	NewPersonLogin       string
-	NewPersonModel       string
-	NewPoolName          string
-	NewPoolStrategy      string
-	NewPoolMember        string
-	NewPoolMembers       []string
-	NewRouteName         string
-	NewRouteRepos        string
-	NewRouteAuthors      string
-	NewRouteModel        string
-	NewRouteIntensity    string
-	NewRouteEffort       string
+	Model                  string
+	EffortIdx              int
+	LangIdx                int
+	PlanIdx                int
+	IntensityIdx           int
+	InlineMinSeverityIdx   int
+	Concurrency            string
+	IdleTimeout            string
+	Timeout                string
+	MaxLines               string
+	WatchInterval          string
+	WatchWhoIdx            int
+	WatchAuthors           string
+	UseDefaultAuthors      bool // explicit mode choice, independent of reversible chip edits
+	ConfirmRoleRepair      bool
+	ConfirmOwnerRepair     bool
+	WatchOwners            string
+	WatchDebounce          string
+	WatchTimeout           string
+	WatchAutoPost          bool
+	WatchWaitForChecks     bool
+	LimitPerHour           string
+	LimitPerDay            string
+	LimitTokensPerDay      string
+	LogsKeepDays           string
+	LabelApproved          string
+	LabelChanges           string
+	LabelDecision          string
+	LabelReReview          string
+	LabelReviewer          string
+	Repos                  []store.RepoConfig
+	RepoTokenInputs        map[string]string
+	RepoMaxLinesInputs     map[string]string
+	Providers              []store.ProviderConfig
+	People                 []store.PersonConfig
+	Models                 map[string]store.ModelSettings
+	ModelConcurrencyInputs map[string]string
+	Pools                  map[string]store.PoolConfig
+	Routes                 []store.RouteConfig
+	routeOriginalNames     []string // follows each row through moves and deletions
+	NewRepoName            string
+	NewRepoMode            int
+	NewProvName            string
+	NewProvProto           string
+	NewProvURL             string
+	NewProvKeyEnv          string
+	NewPersonLogin         string
+	NewPersonModel         string
+	NewPoolName            string
+	NewPoolStrategy        string
+	NewPoolOverflow        bool
+	NewPoolMember          string
+	NewPoolMembers         []string
+	NewRouteName           string
+	NewRouteRepos          string
+	NewRouteAuthors        string
+	NewRouteWho            []string
+	NewRouteAction         string
+	NewRouteAutoPost       *bool
+	NewRouteModel          string
+	NewRouteIntensity      string
+	NewRouteEffort         string
 }
 
 var (
@@ -89,7 +94,7 @@ var (
 	planValues           = []string{"survey", "groups"}
 	intensityValues      = []string{store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
 	intensityChoices     = []string{"", store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
-	inlineSeverityValues = []string{"", store.InlineMinSeverityCritical, store.InlineMinSeverityHigh, store.InlineMinSeverityMedium, store.InlineMinSeverityLow, store.InlineMinSeverityInfo}
+	inlineSeverityValues = []string{"", store.InlineMinSeverityCritical, store.InlineMinSeverityError, store.InlineMinSeverityWarning, store.InlineMinSeverityInfo}
 	whoValues            = []string{"mine", "requested", "all"}
 	knownRoles           = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"}
 )
@@ -103,7 +108,7 @@ func (m *Model) intensityChoiceLabels() []string {
 }
 
 func (m *Model) inlineMinSeverityChoiceLabels() []string {
-	return []string{m.Text("inlineMinSeverityDefault"), m.Text("severityCritical"), m.Text("severityHigh"), m.Text("severityMedium"), m.Text("severityLow"), m.Text("severityInfo")}
+	return []string{m.Text("inlineMinSeverityDefault"), m.Text("severityCritical"), m.Text("severityError"), m.Text("severityWarning"), m.Text("severityInfo")}
 }
 
 func (m *Model) inlineMinSeverityLabel(value string) string {
@@ -172,11 +177,15 @@ func (f *configForm) keepPendingAdditions(prev configForm) {
 	f.NewPersonModel = prev.NewPersonModel
 	f.NewPoolName = prev.NewPoolName
 	f.NewPoolStrategy = prev.NewPoolStrategy
+	f.NewPoolOverflow = prev.NewPoolOverflow
 	f.NewPoolMember = prev.NewPoolMember
 	f.NewPoolMembers = append([]string(nil), prev.NewPoolMembers...)
 	f.NewRouteName = prev.NewRouteName
 	f.NewRouteRepos = prev.NewRouteRepos
 	f.NewRouteAuthors = prev.NewRouteAuthors
+	f.NewRouteWho = slices.Clone(prev.NewRouteWho)
+	f.NewRouteAction = prev.NewRouteAction
+	f.NewRouteAutoPost = cloneBoolPtr(prev.NewRouteAutoPost)
 	f.NewRouteModel = prev.NewRouteModel
 	f.NewRouteIntensity = prev.NewRouteIntensity
 	f.NewRouteEffort = prev.NewRouteEffort
@@ -225,6 +234,7 @@ func newConfigForm(cfg store.Config) configForm {
 
 		NewProvProto:    "openai-responses",
 		NewPoolStrategy: store.PoolStrategyFailover,
+		NewRouteAction:  store.RouteActionReview,
 	}
 	for _, route := range cfg.Routes {
 		f.routeOriginalNames = append(f.routeOriginalNames, route.Name)
@@ -353,6 +363,27 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg := f.reviewDraft(base)
 	cfg.Concurrency = concurrency
 	cfg.MaxLines = maxLines
+	if len(f.ModelConcurrencyInputs) > 0 {
+		for _, key := range slices.Sorted(maps.Keys(f.ModelConcurrencyInputs)) {
+			n, err := parseOptInt(f.ModelConcurrencyInputs[key], "models."+key+".max_concurrency")
+			if err != nil {
+				return store.Config{}, err
+			}
+			if cfg.Models == nil && n > 0 {
+				cfg.Models = map[string]store.ModelSettings{}
+			}
+			ms := cfg.Models[key]
+			ms.MaxConcurrency = n
+			if ms == (store.ModelSettings{}) {
+				delete(cfg.Models, key)
+			} else {
+				cfg.Models[key] = ms
+			}
+		}
+		if len(cfg.Models) == 0 {
+			cfg.Models = nil
+		}
+	}
 	if len(f.RepoTokenInputs) > 0 {
 		for _, key := range slices.Sorted(maps.Keys(f.RepoTokenInputs)) {
 			ids := store.RepoIndices(store.Config{Repos: cfg.Repos}, key)
@@ -394,6 +425,7 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 		wait := f.WatchWaitForChecks
 		cfg.Watch.WaitForChecks = &wait
 	}
+	cfg.Watch.FollowUp = cloneBoolPtr(base.Watch.FollowUp)
 	cfg.Watch.Limits.PerHour = perHour
 	cfg.Watch.Limits.PerDay = perDay
 	cfg.Watch.Limits.TokensPerDay = tokensPerDay
@@ -599,6 +631,46 @@ func (m *Model) JumpToModelSettings() {
 	}
 }
 
+func (m *Model) JumpToModelConcurrency() {
+	sel := strings.TrimSpace(m.cfgForm.Model)
+	targetTab := modelsDefault
+	expandPool := ""
+	focusKey := ""
+	if store.IsPoolSyntax(sel) {
+		targetTab = modelsPools
+		if name, ok := store.ParsePoolRef(sel); ok {
+			if pool, exact, found := store.LookupPool(m.cfgForm.Pools, name); found {
+				expandPool = "pool:" + exact
+				if len(pool.Models) > 0 {
+					if key, _ := m.getModelConcurrencyInput(pool.Models[0], ""); key != "" {
+						focusKey = poolMemberConcurrencyFocusKey(exact, key)
+					}
+				}
+			}
+		}
+	} else if sel != "" {
+		if key, _ := m.getModelConcurrencyInput(sel, ""); key != "" {
+			focusKey = "models." + key + ".max_concurrency"
+		}
+	}
+	m.mu.Lock()
+	m.activePage = PageConfig
+	if m.cfgSubPage != ConfigSubModel {
+		m.lastSettingsSub = m.clampSettingsSubLocked(m.cfgSubPage)
+	}
+	m.cfgSubPage = ConfigSubModel
+	m.modelTab = targetTab
+	m.modelEditorGen++
+	m.mu.Unlock()
+	if expandPool != "" {
+		m.SetExpanded(expandPool, true)
+	}
+	m.focusConfigKey = focusKey
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
 func (m *Model) JumpToReviewSettings() {
 	m.mu.Lock()
 	m.activePage = PageConfig
@@ -655,6 +727,11 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		for i := range m.cfgForm.Repos {
 			if m.cfgForm.Repos[i].AutoPost != nil && *m.cfgForm.Repos[i].AutoPost {
 				m.cfgForm.Repos[i].AutoPost = nil
+			}
+		}
+		for i := range m.cfgForm.Routes {
+			if m.cfgForm.Routes[i].AutoPost != nil && *m.cfgForm.Routes[i].AutoPost {
+				m.cfgForm.Routes[i].AutoPost = nil
 			}
 		}
 		m.cfgEditRev++
@@ -1089,6 +1166,29 @@ func (m *Model) stageConfigEdit() {
 	m.reconcileConfigDirty()
 }
 
+func normalizedFormForDirtyCheck(f configForm, base store.Config) configForm {
+	if len(f.Models) == 0 {
+		f.Models = nil
+	}
+	if len(f.ModelConcurrencyInputs) > 0 {
+		kept := make(map[string]string, len(f.ModelConcurrencyInputs))
+		for k, raw := range f.ModelConcurrencyInputs {
+			n, err := parseOptInt(raw, "models."+k+".max_concurrency")
+			if err != nil || n != base.Models[k].MaxConcurrency {
+				kept[k] = raw
+			}
+		}
+		if len(kept) == 0 {
+			f.ModelConcurrencyInputs = nil
+		} else {
+			f.ModelConcurrencyInputs = kept
+		}
+	} else {
+		f.ModelConcurrencyInputs = nil
+	}
+	return f
+}
+
 func (m *Model) reconcileConfigDirty() {
 	if m.cfgFormInit && !m.cfgRecovery && !m.configSaveInFlight() {
 		fields, err := m.cfgForm.changedFields(m.cfgBase)
@@ -1097,7 +1197,10 @@ func (m *Model) reconcileConfigDirty() {
 			// A literal undo is clean but never bypasses the Apply gate.
 			original := newConfigForm(m.cfgBase)
 			original.keepPendingAdditions(m.cfgForm)
-			m.cfgDirty = !reflect.DeepEqual(m.cfgForm, original)
+			m.cfgDirty = !reflect.DeepEqual(
+				normalizedFormForDirtyCheck(m.cfgForm, m.cfgBase),
+				normalizedFormForDirtyCheck(original, m.cfgBase),
+			)
 			return
 		}
 		m.cfgDirty = len(fields) != 0

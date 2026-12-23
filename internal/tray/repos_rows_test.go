@@ -121,24 +121,16 @@ func TestReposPageShowsEffectiveDiscoveredStateAndMaterializesExclude(t *testing
 	if !tester.HasText(fmt.Sprintf(m.Text("repoListCount"), 1, 1)) || tester.HasText(m.Text("cfgOwnersHint")) {
 		t.Fatalf("repository list should show count and keep owner fields in scope: %q", tester.Texts())
 	}
-	if err := tester.Click(m.Text("repoDiscoveryTab")); err != nil {
+	if err := tester.Click(m.Text("ruleAutoDiscoveryTitle")); err != nil {
 		t.Fatal(err)
 	}
 	tester.Frame()
 	if !tester.HasText(m.Text("cfgOwners")) || !tester.HasText(m.Text("cfgOwnersHint")) {
 		t.Fatalf("owner field missing: %q", tester.Texts())
 	}
-	var listTab *ui.AccessInfo
-	for _, a := range tester.AccessAll() {
-		if a.Role == ui.RoleTab && a.Name == m.Text("repoListTab") && (listTab == nil || a.Bounds.Y > listTab.Bounds.Y) {
-			copy := a
-			listTab = &copy
-		}
+	if err := tester.Click(m.Text("ruleAutoDiscoveryTitle")); err != nil {
+		t.Fatal(err)
 	}
-	if listTab == nil {
-		t.Fatalf("repository list tab missing: %q", tester.Texts())
-	}
-	tester.ClickAt(listTab.Bounds.X+listTab.Bounds.W/2, listTab.Bounds.Y+listTab.Bounds.H/2)
 	tester.Frame()
 	if testerHasPlaceholder(tester, "owner/repo") {
 		t.Fatalf("manual repository form should start collapsed: %q", tester.Texts())

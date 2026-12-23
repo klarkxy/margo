@@ -33,6 +33,7 @@ func (m *Model) discoverySnapshot() discoveryRead {
 func (m *Model) clearDiscoveryLocked() {
 	m.discovery = discoveryRead{updating: true, inventory: api.WatchInventory{State: "loading"}}
 	m.rediscovery = api.WatchRefresh{}
+	m.inviteState = repoInviteUIState{}
 	m.status.RepoAccess = nil
 	m.status.WatchedRepos = nil
 }
@@ -60,6 +61,9 @@ func (m *Model) updateRefreshProgress(inv api.WatchInventory) {
 	}
 	if progress := inv.Refresh; progress != nil && progress.RefreshID == current.RefreshID {
 		m.rediscovery = *progress
+		if progress.State != "queued" && progress.State != "running" && m.inviteState.lastOK {
+			m.inviteState.lastMessage = ""
+		}
 	} else {
 		m.rediscovery = api.WatchRefresh{}
 	}
@@ -237,11 +241,22 @@ func (m *Model) openPRCountLabel(r api.WatchRepo) string {
 	return "—"
 }
 
+func (m *Model) authorAssociationLabel(assoc string) string {
+	role := strings.ToUpper(strings.TrimSpace(assoc))
+	if role == "" {
+		return ""
+	}
+	if role == "NONE" {
+		return m.Text("prRoleNone")
+	}
+	return m.roleLabel(role)
+}
+
 func (m *Model) decisionLabel(view engine.PRView) string {
 	var parts []string
 
-	if view.AuthorAssociation != "" {
-		parts = append(parts, view.AuthorAssociation)
+	if role := m.authorAssociationLabel(view.AuthorAssociation); role != "" {
+		parts = append(parts, role)
 	}
 	if view.Action != "" {
 		parts = append(parts, m.discoveryLabel(string(view.Action)))

@@ -11,7 +11,7 @@ import (
 const marker = `<!-- margo {"id":"f1","kind":"bug"} -->`
 
 func fixture() (state.PRDoc, Snapshot) {
-	f := finding.Finding{ID: "f1", Title: "original", Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityHigh, Kind: finding.KindBug}
+	f := finding.Finding{ID: "f1", Title: "original", Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityError, Kind: finding.KindBug}
 	d := store.Draft{ID: "local", Owner: "o", Repo: "r", Number: 7, Status: store.DraftPosted, Findings: []finding.Finding{f}, Posted: &store.PostRecord{ReviewID: 22, PublisherID: 9, RootCommentIDs: map[string]int64{"f1": 11}, ReplyIDs: map[int64]int64{12: 11}}}
 	row := store.PRFinding{Repo: "o/r", Number: 7, PostedDraftID: d.ID, Finding: f, CommentID: 11, Status: store.PRFindingUnclear}
 	doc := state.PRDoc{Key: state.NewPRKey("o", "r", 7), Repo: "o/r", Number: 7, Tracked: true, Drafts: []store.Draft{d}, Findings: []state.FindingEntry{{PRFinding: row}}}

@@ -206,6 +206,9 @@ func (m *Model) addRepoDraft() error {
 		r := store.RepoConfig{Name: name}
 		f.Repos = append(f.Repos, r)
 		m.applyRepoWatchMode(&f.Repos[len(f.Repos)-1], f.NewRepoMode)
+		if f.Repos[len(f.Repos)-1].EffectiveWatchMode() == store.RepoWatchInclude {
+			m.justAddedRepo = name
+		}
 	}
 	f.NewRepoName, f.NewRepoMode = "", 0
 	m.manualRepoOpen = false
@@ -483,6 +486,9 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 // would remount the field, hide the row, or transiently merge two identities.
 func (m *Model) repoNameRepair(c *ui.Context, pal palette, idx int) func() {
 	f := &m.cfgForm
+	if idx < 0 || idx >= len(f.Repos) {
+		return nil
+	}
 	key := store.RepoKey(f.Repos[idx].Name)
 	choice := m.repositoryChoices(key)
 	var stage func()

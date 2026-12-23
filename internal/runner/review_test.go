@@ -223,7 +223,7 @@ func testReviewPRUsesPostedBaselineAndThreadRepliesBody(t *testing.T, lf ledgerF
 			return runnerTerminalEvents(`{"rechecks":[{"id":"f1","status":"open","note":"still present"}]}`)
 		}
 		if extraReplies {
-			return runnerTerminalEvents(`{"findings":[{"kind":"bug","severity":"high","path":"x.go","start_line":3,"end_line":3,"title":"Rebutted finding","scenario":"scenario","evidence":[{"path":"x.go","start_line":3,"end_line":3,"note":"note"}]}]}`)
+			return runnerTerminalEvents(`{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":3,"end_line":3,"title":"Rebutted finding","scenario":"scenario","evidence":[{"path":"x.go","start_line":3,"end_line":3,"note":"note"}]}]}`)
 		}
 		return runnerTerminalEvents(`{"findings":[]}`)
 	}}
@@ -243,10 +243,10 @@ func testReviewPRUsesPostedBaselineAndThreadRepliesBody(t *testing.T, lf ledgerF
 	if len(gotInput.Known) != 1 || len(gotInput.Prior) != 1 {
 		t.Fatalf("known/prior %#v %#v", gotInput.Known, gotInput.Prior)
 	}
-	if gotInput.Prior[0].Finding.Severity != finding.SeverityHigh {
+	if gotInput.Prior[0].Finding.Severity != finding.SeverityError {
 		t.Fatalf("prior severity %q", gotInput.Prior[0].Finding.Severity)
 	}
-	if len(prResult.Draft.Rechecks) != 1 || prResult.Draft.Rechecks[0].Status != finding.RecheckOpen || prResult.Draft.Rechecks[0].Severity != finding.SeverityHigh {
+	if len(prResult.Draft.Rechecks) != 1 || prResult.Draft.Rechecks[0].Status != finding.RecheckOpen || prResult.Draft.Rechecks[0].Severity != finding.SeverityError {
 		t.Fatalf("rechecks %#v", prResult.Draft.Rechecks)
 	}
 	if verdict := sink.Verdict(prResult.Draft, nil); verdict != sink.VerdictChangesRequested {
@@ -260,7 +260,7 @@ func testReviewPRUsesPostedBaselineAndThreadRepliesBody(t *testing.T, lf ledgerF
 	rebutted := prior
 	rebutted.Finding = finding.Finding{
 		ID: finding.Fingerprint(finding.KindBug, "x.go", "Rebutted finding"), Kind: finding.KindBug,
-		Severity: finding.SeverityHigh, Path: "x.go", StartLine: 3, EndLine: 3, Title: "Rebutted finding",
+		Severity: finding.SeverityError, Path: "x.go", StartLine: 3, EndLine: 3, Title: "Rebutted finding",
 	}
 	rebutted.Status = store.PRFindingRebutted
 	rebutted.CommentID = 43

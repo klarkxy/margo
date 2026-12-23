@@ -277,3 +277,71 @@ func TestCurrentRunUnwatchedManual(t *testing.T) {
 		})
 	}
 }
+
+func TestCurrentRunLegacyUntaggedReplay(t *testing.T) {
+	t.Run("already reviewed", func(t *testing.T) {
+		h := newHarness(t)
+		key := state.NewPRKey("o", "r", 1)
+		now := h.clock.Now()
+		for _, ev := range []state.AttemptEvent{
+			{Ev: state.EvStarted, ID: "legacy-done", PR: key.String(), Head: "abc", Trigger: string(policy.TriggerWatch), At: now},
+			{Ev: state.EvFinished, ID: "legacy-done", PR: key.String(), Head: "abc", Trigger: string(policy.TriggerWatch), At: now, Outcome: state.OutcomeSucceeded},
+		} {
+			if err := h.store.AppendAttempt(ev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e, _ := recoverFinishForTest(t, h)
+		e.watcher = h.watcher
+		e.observeOpenPull(key, openPull(1, "author", "abc"), now)
+		pr := e.prs[key]
+		pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonAlreadyReviewed}
+		e.me = ""
+		if got := e.buildPRView(pr).Current; got.State != "unknown" {
+			t.Fatalf("unverified login: %+v", got)
+		}
+		e.me = "me"
+		if got := e.buildPRView(pr).Current; got.State != "done" || got.Attempts != 0 || got.Latest != nil {
+			t.Fatalf("legacy already reviewed: %+v", got)
+		}
+		e.observeOpenPull(key, openPull(1, "author", "def"), now)
+		if got := e.buildPRView(pr).Current; got.State != "done" {
+			t.Fatalf("reviewed new head with older legacy attempt: %+v", got)
+		}
+		// Another named account's attempt on a different head must remain isolated.
+		e.indexPreflightFailure(pr, state.AttemptEvent{
+			ID: "other-head", Login: "other", PR: key.String(), Head: "otherhead",
+			Trigger: string(policy.TriggerWatch), At: now, Outcome: state.OutcomeFailed,
+		})
+		if got := e.buildPRView(pr).Current; got.State != "unknown" {
+			t.Fatalf("other account attempt on different head must stay unknown: %+v", got)
+		}
+	})
+
+	t.Run("terminal failure", func(t *testing.T) {
+		h := newHarness(t)
+		key := state.NewPRKey("o", "r", 2)
+		now := h.clock.Now()
+		ev := state.AttemptEvent{
+			Ev: state.EvPreflightFailed, ID: "legacy-fail", PR: key.String(), Head: "abc",
+			Trigger: string(policy.TriggerWatch), At: now,
+			Outcome: state.OutcomeFailed, ErrorClass: string(policy.ErrClassProviderRejected),
+		}
+		if err := h.store.AppendAttempt(ev); err != nil {
+			t.Fatal(err)
+		}
+		e, _ := recoverFinishForTest(t, h)
+		e.watcher = h.watcher
+		e.observeOpenPull(key, openPull(2, "author", "abc"), now)
+		pr := e.prs[key]
+		pr.decision = policy.Decide(e.input(pr, now))
+		e.me = ""
+		if got := e.buildPRView(pr).Current; got.State != "unknown" {
+			t.Fatalf("unverified login: %+v", got)
+		}
+		e.me = "me"
+		if got := e.buildPRView(pr).Current; got.State != "failed" || got.Attempts != 0 || got.LastFailure == nil || got.LastFailure.ID != "legacy-fail" || got.Latest == nil || got.Latest.ID != "legacy-fail" {
+			t.Fatalf("legacy terminal failure: %+v", got)
+		}
+	})
+}

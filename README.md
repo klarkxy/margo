@@ -71,7 +71,7 @@ margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
 margo doctor --quick @daily
 ```
 
-`concurrency` caps how many reviews run at once. Agents inside reviews share per-model slots: each concrete model runs at most `max_concurrency` agents at a time (default 8) across every running review, and survey and planner stages go ahead of reviewer fan-out when a model is busy. A pool with `overflow` (`margo pools add --overflow`) lets a reviewer or recheck agent start on a later pool member when the attempt's model has no free slot; the agent stays on that member for its whole run and starts from the survey summary, while survey and planner always stay on the attempt's model:
+`concurrency` caps how many reviews run at once. Agents inside reviews share per-model slots: each concrete model runs at most `max_concurrency` agents at a time (default 8) across every running review, and survey and planner stages go ahead of reviewer fan-out when a model is busy. Configure per-model concurrency in `margo-tray` (Model Pools / Default Model / Providers) or via `margo models --model <provider/model> --max-concurrency <N>` without changing your default `@pool`. A pool with `overflow` (`margo pools add --overflow`) lets a reviewer or recheck agent start on a later pool member when the attempt's model has no free slot; the agent stays on that member for its whole run and starts from the survey summary, while survey and planner always stay on the attempt's model:
 
 ```json
 {
@@ -175,11 +175,11 @@ margo config explain --repo my-org/service
 
 `--max-lines unlimited`, `--max-lines default` and `--max-lines 0` all clear the repository override so the repository follows the global `max_lines`; none of them exempts the repository from a global limit. With a global limit of 100 and a repository override of 5000, clearing the override brings that repository back to 100, and `margo config explain --repo` reports `source=config`.
 
-`inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `high`, `medium`, `low` or `info`. The default is `low`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one, and `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged. The tray exposes the global value under **Settings -> Publishing** and the per-repository value in the repository editor. Copying review settings to a new repository carries `inline_min_severity` with the other review overrides while `auto_post` returns to the global default, resolving duplicate `repos[]` entries shows the threshold in the pending-result summary, and a staged global threshold change is listed under **Publishing**:
+`inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `error`, `warning` or `info`. The default is `warning`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one, and `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged. The tray exposes the global value under **Settings -> Publishing** and the per-repository value in the repository editor. Copying review settings to a new repository carries `inline_min_severity` with the other review overrides while `auto_post` returns to the global default, resolving duplicate `repos[]` entries shows the threshold in the pending-result summary, and a staged global threshold change is listed under **Publishing**:
 
 ```sh
-# Fold low and info findings for one noisy repository
-margo repos set my-org/service --inline-min-severity medium
+# Fold warning and info findings for one noisy repository
+margo repos set my-org/service --inline-min-severity error
 
 # Clear the repository override so it follows the global value again
 margo repos set my-org/service --inline-min-severity default
@@ -190,13 +190,20 @@ GitHub credentials are required for `margo pr` and `margo post`; `margo serve` a
 
 For automatic screening, omitted or null `watch.authors` uses `OWNER`, `MEMBER` and `COLLABORATOR`. `CONTRIBUTOR` is valid but not a default. An explicit empty list matches nobody. An unknown role or surrounding whitespace pauses automatic screening until the list is corrected and confirmed; the tray never silently drops a role.
 
-### Experimental read-only JavaScript (PTC)
+### Inline Recheck Commands and Requirement Discussions
 
-PTC defaults to off. Try `margo review --ptc=true` for one review, or merge `{"ptc":true}` into the top level of the file shown by `margo config path`. A tool-capable model can combine read-only queries in `run_code`. Native tools remain available for simple reads, incomplete results and exact line checks.
+When `margo serve` publishes inline findings on a monitored open PR, authorized participants can ask Margo to verify a single finding on the current commit without pushing an empty commit. Reply in Margo's original inline thread with `/margo recheck` on its own line, optionally followed by counter-evidence or a code pointer on the next line:
 
-Each script runs in a disposable worker with a 256 MiB limit. Windows needs permission to create and assign a single-process Job Object. Linux needs a delegated cgroup v2 directory in `MARGO_PTC_CGROUP` in the review process environment, the memory controller enabled for children, writable `memory.max` and `memory.swap.max`, and support for starting a process directly in a cgroup. Other platforms use native tools.
+```text
+/margo recheck
+Callers already acquire s.mu.Lock() before calling writeLocked.
+```
 
-Check the run's `ptc.json` for `requested`, `enabled` and `reason`. A failed isolation probe selects native tools. Check job restrictions or cgroup delegation before retrying. For immediate rollback use `margo review --ptc=false --fresh`, set `ptc` to `false` for subsequent runs and restart any service using the old configuration. Remove the key and omit the flag before reverting to a pre-PTC binary. See [historical sample recomputation, rerun failure handling and offline checks](eval/ptc/README.md).
+- **Command and ownership scope**: Only inline review threads published by this local Margo instance under the current GitHub account on monitored open PRs are tracked. Ordinary discussion replies, `@`-mentions, Markdown quotes, fenced or inline code, other bots' or instances' threads, and general PR comments do not trigger a recheck.
+- **Authorization**: Only human GitHub accounts (`type == "User"`) who are the current PR author or verified repository `maintain` or `admin` collaborators can trigger `/margo recheck`. Bot accounts, Margo's own replies and receipts, unauthorized users, and unverified permissions are ignored. Reply text is treated as untrusted investigation evidence only and never alters permissions or publishing settings.
+- **Polling, budgets, and disabling**: Reply discovery polls only monitored repositories with active local Margo threads every 5 minutes via repository-level incremental listing (`GET /repos/{owner}/{repo}/pulls/comments` with conditional `ETag` reuse on empty windows) on a low-priority read queue that yields to normal review reads and stops when paused. Ordinary replies incur zero model calls. Explicit `/margo recheck` requests run only the targeted `Recheck` stage (not Survey, Planner, or full Reviewers), merge short-window triggers in the same thread, ignore edits to already-handled commands, and share automatic watch concurrency, hourly/daily review limits (`watch.limits.per_hour`, `watch.limits.per_day`), and daily token budgets (`watch.limits.tokens_per_day`, `repos[].tokens_per_day`). Set `{"watch":{"followup":false}}` in `config.json` (inspect with `margo config explain`) to disable follow-up polling and command execution while keeping normal push reviews and local history intact.
+- **Publishing behavior**: Targeted rechecks update only the requested finding (`rebutted`, `resolved`, `open`, or `unclear` with current code/test evidence), leaving other open blockers and the whole-PR review baseline intact. Replies follow the effective auto-post policy (`watch.auto_post` / `repos[].auto_post`), current publishing identity, and review language, and re-verify PR state, `HEAD`, identity, authorization, and thread status before running and before posting. When auto-post is disabled or the thread is already resolved, Margo keeps the pending reply draft locally (`margo drafts preview`, `margo post`, `margo discard`) and never closes or reopens GitHub threads automatically. Publish intents and markers reconcile after timeouts or restarts so each request produces at most one reply.
+- **Requirement context**: PR reviews merge formal GitHub closing-issue links with same-repository description references into a bounded requirement catalog and expose a read-only `read_discussion` tool for paging through authorized linked issues and current PR comments on demand.
 
 ## Usage
 
@@ -254,7 +261,7 @@ For an external store, run `margo review --layerfs-root /home/me/layers --layerf
 
 ## Development
 
-See the [repository settings task index and test commands](docs/repo-settings-acceptance.md).
+See the [repository settings task index and test commands](docs/repo-settings-acceptance.md) and the [GitHub recovery and PR scheduling acceptance guide](docs/github-recovery-acceptance.md).
 
 ```sh
 gofmt -l cmd internal prompts

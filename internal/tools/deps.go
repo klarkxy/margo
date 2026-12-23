@@ -303,37 +303,27 @@ func (env Env) renderDependencyFiles(res depWalkResult) string {
 }
 
 func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []string) (string, error) {
-	result, err := env.queryDependencyGrep(ctx, o, notes, true)
+	result, err := env.queryDependencyGrep(ctx, o, notes)
 	if err != nil {
 		return "", err
 	}
 	return result.render(o, env.cap()), nil
 }
 
-func (res depWalkResult) version(file dependencyFile) string {
-	if res.base {
-		return "base"
-	}
-	if file.oid == "" {
-		return "local"
-	}
-	return "head"
-}
-
-func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []string, native bool) (grepResult, error) {
+func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []string) (grepResult, error) {
 	pattern := o.pattern
 	if o.ignoreCase {
 		pattern = "(?i)" + pattern
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
-		return grepResult{}, fmt.Errorf("invalid regular expression: %v", err)
+		return grepResult{}, newInvalidRegexError(o.pattern, err)
 	}
 	res, err := env.dependencyFiles(ctx, o.glob)
 	if err != nil {
 		return grepResult{}, err
 	}
-	result := grepResult{hit: res.hit, versions: make(map[string]string)}
+	result := grepResult{hit: res.hit}
 	var entries []grepEntry
 	var counts []pathCount
 	for _, file := range res.files {
@@ -341,9 +331,8 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 			return grepResult{}, err
 		}
 		rel := file.path
-		result.versions[rel] = res.version(file)
 		label := rel
-		if native && env.Snapshot != nil && file.oid == "" {
+		if env.Snapshot != nil && file.oid == "" {
 			label = localDependencyNote + " " + rel
 		}
 		var f io.ReadCloser
@@ -387,10 +376,10 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 			if err := ctx.Err(); err != nil {
 				return grepResult{}, err
 			}
-			if re.MatchString(text) {
+			if loc := re.FindStringIndex(text); loc != nil {
 				matched[i] = true
 				count++
-				entries = append(entries, grepEntry{path: label, line: i + 1, text: text, match: true})
+				entries = append(entries, grepEntry{path: label, line: i + 1, column: loc[0] + 1, matchLen: loc[1] - loc[0], text: text, match: true})
 			}
 		}
 		if count == 0 {

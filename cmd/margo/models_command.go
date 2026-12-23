@@ -139,7 +139,11 @@ func resolveModelTarget(ctx context.Context, cfg *store.Config, repoValue, autho
 			i := matches[0]
 			return modelTarget{kind: targetRepo, index: i, label: "repo " + cfg.Repos[i].Name}, nil
 		}
-		cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: repoValue})
+		newEntry := store.RepoConfig{Name: repoValue}
+		if owner, _, ok := strings.Cut(strings.TrimSpace(repoValue), "/"); ok && !cfg.Watch.HasOwner(owner) {
+			newEntry.SetWatchMode(store.RepoWatchInclude)
+		}
+		cfg.Repos = append(cfg.Repos, newEntry)
 		return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + repoValue}, nil
 	}
 	if !isPath {
@@ -158,8 +162,145 @@ func resolveModelTarget(ctx context.Context, cfg *store.Config, repoValue, autho
 		i := matches[0]
 		return modelTarget{kind: targetRepo, index: i, label: "repo " + cfg.Repos[i].Name}, nil
 	}
-	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: repoName})
+	newEntry := store.RepoConfig{Name: repoName}
+	if owner, _, ok := strings.Cut(strings.TrimSpace(repoName), "/"); ok && !cfg.Watch.HasOwner(owner) {
+		newEntry.SetWatchMode(store.RepoWatchInclude)
+	}
+	cfg.Repos = append(cfg.Repos, newEntry)
 	return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + repoName}, nil
+}
+
+func concreteModelBareKey(cfg store.Config, model, canon string) string {
+	if trimmed, ok := strings.CutPrefix(model, "//"); ok {
+		return trimmed
+	}
+	if canon != "" {
+		if prefix, rest, ok := strings.Cut(canon, "/"); ok && prefix != "" && rest != "" {
+			if prefix == store.LocalMagpieProviderName && len(cfg.Providers) == 0 {
+				return rest
+			}
+			for _, p := range cfg.Providers {
+				if p.Name == prefix {
+					return rest
+				}
+			}
+		}
+	}
+	return model
+}
+
+func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effort *string, maxConcurrency *int) string {
+	if cfg.Models == nil {
+		cfg.Models = map[string]store.ModelSettings{}
+	}
+	canon := store.CanonicalModelEndpoint(*cfg, model)
+	bare := concreteModelBareKey(*cfg, model, canon)
+	isDoubleSlash := strings.HasPrefix(model, "//")
+
+	// Pick a storage key visible to both LookupModelSettings (selection, bare)
+	// and ModelConcurrency (selection, canon, bare). Avoid moving an existing
+	// bare key to canon (which breaks bare LookupModelSettings) or creating a
+	// canon key that shadows an existing bare key's protocol/effort. For //
+	// selections, store under bare so both LookupModelSettings and runtime
+	// WorkerPool bucket lookups (which receive canon) hit the same entry.
+	var settingsKey string
+	switch {
+	case isDoubleSlash:
+		if bare != "" {
+			settingsKey = bare
+		} else {
+			settingsKey = canon
+		}
+	case func() bool { _, ok := cfg.Models[model]; return ok }():
+		settingsKey = model
+	case bare != "" && func() bool { _, ok := cfg.Models[bare]; return ok }():
+		settingsKey = bare
+	case canon != "" && func() bool { _, ok := cfg.Models[canon]; return ok }():
+		// Only reuse canon when the caller already passed canon or a qualified
+		// form; bare callers would miss canon in LookupModelSettings.
+		if model == canon {
+			settingsKey = canon
+		} else {
+			settingsKey = model
+		}
+	default:
+		settingsKey = model
+		if settingsKey == "" {
+			settingsKey = canon
+		}
+	}
+
+	ms := cfg.Models[settingsKey]
+	if isDoubleSlash && settingsKey != model {
+		if legacy, ok := cfg.Models[model]; ok {
+			if ms.Protocol == "" {
+				ms.Protocol = legacy.Protocol
+			}
+			if ms.Effort == "" {
+				ms.Effort = legacy.Effort
+			}
+			if ms.IdleTimeout == "" {
+				ms.IdleTimeout = legacy.IdleTimeout
+			}
+			if ms.MaxConcurrency == 0 {
+				ms.MaxConcurrency = legacy.MaxConcurrency
+			}
+			delete(cfg.Models, model)
+		}
+	}
+	if strings.EqualFold(protocol, "auto") {
+		ms.Protocol = ""
+	} else if protocol != "" {
+		ms.Protocol = protocol
+	}
+	if effort != nil {
+		e := strings.TrimSpace(*effort)
+		if strings.EqualFold(e, "default") || strings.EqualFold(e, "auto") {
+			ms.Effort = ""
+		} else {
+			ms.Effort = e
+		}
+	}
+	if maxConcurrency != nil {
+		ms.MaxConcurrency = *maxConcurrency
+		if *maxConcurrency == 0 {
+			for _, sibling := range []string{model, canon, bare} {
+				if sibling == "" || sibling == settingsKey {
+					continue
+				}
+				if sib, ok := cfg.Models[sibling]; ok && sib.MaxConcurrency > 0 {
+					sib.MaxConcurrency = 0
+					if sib == (store.ModelSettings{}) {
+						delete(cfg.Models, sibling)
+					} else {
+						cfg.Models[sibling] = sib
+					}
+				}
+			}
+		}
+	}
+	if ms == (store.ModelSettings{}) {
+		delete(cfg.Models, settingsKey)
+		if len(cfg.Models) == 0 {
+			cfg.Models = nil
+		}
+	} else {
+		cfg.Models[settingsKey] = ms
+	}
+	return settingsKey
+}
+
+func saveConcreteModelSettings(cfg store.Config, revision, model, protocol string, effort *string, maxConcurrency *int) error {
+	settingsKey := applyConcreteModelSettings(&cfg, model, protocol, effort, maxConcurrency)
+	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
+		return err
+	}
+	configPath, err := store.ConfigPath()
+	if err != nil {
+		configPath = "config.json"
+	}
+	fmt.Printf("model settings saved: %s (in %s)\n", settingsKey, configPath)
+	return nil
 }
 
 func saveModelSelection(cfg store.Config, revision string, target modelTarget, model, protocol, effort string, maxConcurrency *int) error {
@@ -181,44 +322,7 @@ func saveModelSelection(cfg store.Config, revision string, target modelTarget, m
 		}
 	}
 	if protocol != "" || maxConcurrency != nil {
-		if cfg.Models == nil {
-			cfg.Models = map[string]store.ModelSettings{}
-		}
-		settingsKey := store.CanonicalModelEndpoint(cfg, model)
-		if settingsKey == "" {
-			settingsKey = model
-		}
-		ms := cfg.Models[settingsKey]
-		if settingsKey != model {
-			if legacy, ok := cfg.Models[model]; ok {
-				if ms.Protocol == "" {
-					ms.Protocol = legacy.Protocol
-				}
-				if ms.Effort == "" {
-					ms.Effort = legacy.Effort
-				}
-				if ms.IdleTimeout == "" {
-					ms.IdleTimeout = legacy.IdleTimeout
-				}
-				if ms.MaxConcurrency == 0 {
-					ms.MaxConcurrency = legacy.MaxConcurrency
-				}
-				delete(cfg.Models, model)
-			}
-		}
-		if strings.EqualFold(protocol, "auto") {
-			ms.Protocol = ""
-		} else if protocol != "" {
-			ms.Protocol = protocol
-		}
-		if maxConcurrency != nil {
-			ms.MaxConcurrency = *maxConcurrency
-		}
-		if ms == (store.ModelSettings{}) {
-			delete(cfg.Models, settingsKey)
-		} else {
-			cfg.Models[settingsKey] = ms
-		}
+		applyConcreteModelSettings(&cfg, model, protocol, nil, maxConcurrency)
 	}
 	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
 		return err
@@ -239,6 +343,7 @@ func runModels(args []string) int {
 	fs := flag.NewFlagSet("models", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	setFlag := fs.String("set", "", "model ID or provider/model ID to save without listing models")
+	modelFlag := fs.String("model", "", "concrete model ID or provider/model ID to configure per-model settings without changing default/repo/author selection")
 	repoFlag := fs.String("repo", "", "owner/repo or repository path to configure")
 	authorFlag := fs.String("author", "", "GitHub author login to configure")
 	filterFlag := fs.String("filter", "", "case-insensitive substring to filter listed models")
@@ -247,7 +352,7 @@ func runModels(args []string) int {
 	effortFlag := fs.String("effort", "", "optional effort override (low, medium, high)")
 	concurrencyFlag := fs.Int("max-concurrency", 0, "optional cap on concurrent agents for this model (0 restores the default of 8)")
 	jsonOut := fs.Bool("json", false, "write JSON model list")
-	valueFlags := map[string]bool{"set": true, "repo": true, "author": true, "filter": true, "provider": true, "protocol": true, "effort": true, "max-concurrency": true}
+	valueFlags := map[string]bool{"set": true, "model": true, "repo": true, "author": true, "filter": true, "provider": true, "protocol": true, "effort": true, "max-concurrency": true}
 	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {
 		return flagExitCode(err)
 	}
@@ -256,17 +361,35 @@ func runModels(args []string) int {
 		return 2
 	}
 	query := strings.TrimSpace(*filterFlag)
-	var setRequested bool
+	var setRequested, modelRequested, protocolRequested, effortRequested bool
 	var maxConcurrency *int
 	fs.Visit(func(f *flag.Flag) {
-		setRequested = setRequested || f.Name == "set"
-		if f.Name == "max-concurrency" {
+		switch f.Name {
+		case "set":
+			setRequested = true
+		case "model":
+			modelRequested = true
+		case "protocol":
+			protocolRequested = true
+		case "effort":
+			effortRequested = true
+		case "max-concurrency":
 			maxConcurrency = concurrencyFlag
 		}
 	})
 	if maxConcurrency != nil && *maxConcurrency < 0 {
 		fmt.Fprintln(os.Stderr, "--max-concurrency must not be negative")
 		return 2
+	}
+	if modelRequested {
+		if setRequested || *repoFlag != "" || *authorFlag != "" || query != "" || *jsonOut {
+			fmt.Fprintln(os.Stderr, "--model cannot be combined with --set, --repo, --author, --filter, or --json")
+			return 2
+		}
+		if !protocolRequested && !effortRequested && maxConcurrency == nil {
+			fmt.Fprintln(os.Stderr, "--model requires at least one of --max-concurrency, --protocol, or --effort")
+			return 2
+		}
 	}
 	cfg, revision, err := store.LoadConfigRevision()
 	if err != nil {
@@ -275,6 +398,51 @@ func runModels(args []string) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if modelRequested {
+		modelSel := strings.TrimSpace(*modelFlag)
+		if modelSel == "" {
+			fmt.Fprintln(os.Stderr, "--model must not be empty")
+			return 2
+		}
+		if store.IsPoolSyntax(modelSel) {
+			fmt.Fprintln(os.Stderr, "--model applies to concrete models, not @pool references")
+			return 2
+		}
+		providers, err := llm.ProvidersForConfig(ctx, cfg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if _, _, err := llm.ResolveModel(modelSel, providers); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		proto := strings.ToLower(strings.TrimSpace(*protocolFlag))
+		if protocolRequested {
+			switch proto {
+			case "", "auto", store.ProtocolOpenAIChat, store.ProtocolOpenAIResponses, store.ProtocolAnthropic:
+			default:
+				fmt.Fprintf(os.Stderr, "unsupported --protocol %q (use auto, %s, %s, or %s)\n", *protocolFlag, store.ProtocolOpenAIChat, store.ProtocolOpenAIResponses, store.ProtocolAnthropic)
+				return 2
+			}
+		}
+		var effortPtr *string
+		if effortRequested {
+			e := strings.ToLower(strings.TrimSpace(*effortFlag))
+			switch e {
+			case "", "default", "auto", "low", "medium", "high":
+				effortPtr = &e
+			default:
+				fmt.Fprintf(os.Stderr, "invalid --effort %q (use default, low, medium, or high)\n", *effortFlag)
+				return 2
+			}
+		}
+		if err := saveConcreteModelSettings(cfg, revision, modelSel, proto, effortPtr, maxConcurrency); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
 	target, err := resolveModelTarget(ctx, &cfg, *repoFlag, *authorFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

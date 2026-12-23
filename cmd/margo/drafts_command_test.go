@@ -29,7 +29,7 @@ func TestDraftPreviewMatchesPostAndRejectsUnknownDropIDs(t *testing.T) {
 	if postCode != 0 || ghStub.posts.Load() != 1 || !strings.Contains(postOut, `"review_id":42`) {
 		t.Fatalf("post exit=%d posts=%d out=%q err=%q", postCode, ghStub.posts.Load(), postOut, postErr)
 	}
-	if !strings.Contains(ghStub.review.Body, "Margo review of head") || len(ghStub.review.Comments) != 2 {
+	if !strings.Contains(ghStub.review.Body, "**2 findings**") || len(ghStub.review.Comments) != 2 {
 		t.Fatalf("posted review does not match preview payload: %+v", ghStub.review)
 	}
 

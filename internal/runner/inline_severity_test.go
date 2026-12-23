@@ -38,7 +38,7 @@ func TestPostSnapshotsInlineMinSeverity(t *testing.T) {
 			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 			d := savePostTestDraft(t, db, inlineSeverityFindings())
 			deps := postDeps(db, ts)
-			deps.Config.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityLow}}
+			deps.Config.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityWarning}}
 			if _, err := Post(ctx, deps, d.ID, nil, confirmYes); err != nil {
 				t.Fatal(err)
 			}
@@ -50,11 +50,11 @@ func TestPostSnapshotsInlineMinSeverity(t *testing.T) {
 			if err != nil || loaded.Posted == nil {
 				t.Fatalf("loaded %#v, %v", loaded, err)
 			}
-			if loaded.Posted.InlineMinSeverity != store.InlineMinSeverityLow {
-				t.Fatalf("posted snapshot = %q, want low", loaded.Posted.InlineMinSeverity)
+			if loaded.Posted.InlineMinSeverity != store.InlineMinSeverityWarning {
+				t.Fatalf("posted snapshot = %q, want warning", loaded.Posted.InlineMinSeverity)
 			}
 			deps.Config.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityInfo}}
-			if got := store.DraftInlineMinSeverity(loaded, deps.Config); got != store.InlineMinSeverityLow {
+			if got := store.DraftInlineMinSeverity(loaded, deps.Config); got != store.InlineMinSeverityWarning {
 				t.Fatalf("published draft followed live config: %q", got)
 			}
 			preview, err := PreviewDraft(db, loaded, nil)
@@ -73,11 +73,11 @@ func TestPendingIntentKeepsInlineMinSeveritySnapshotAcrossReconcile(t *testing.T
 			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 			ts.loseReviewResponse = true
 			findings := inlineSeverityFindings()
-			low := finding.Finding{ID: "flow", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "y.go", StartLine: 15, EndLine: 15, Title: "low nit", Scenario: "low scenario", Inline: true}
+			low := finding.Finding{ID: "flow", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "y.go", StartLine: 15, EndLine: 15, Title: "low nit", Scenario: "low scenario", Inline: true}
 			findings = append(findings, low)
 			d := savePostTestDraft(t, db, findings)
 			deps := postDeps(db, ts)
-			deps.Config.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityMedium}}
+			deps.Config.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityError}}
 			if _, err := Post(ctx, deps, d.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
 				t.Fatalf("lost response: %v", err)
 			}
@@ -85,8 +85,8 @@ func TestPendingIntentKeepsInlineMinSeveritySnapshotAcrossReconcile(t *testing.T
 			if err != nil || pending.PublishIntent == nil {
 				t.Fatalf("pending draft: %#v, %v", pending, err)
 			}
-			if pending.PublishIntent.InlineMinSeverity != store.InlineMinSeverityMedium {
-				t.Fatalf("intent snapshot = %q, want medium", pending.PublishIntent.InlineMinSeverity)
+			if pending.PublishIntent.InlineMinSeverity != store.InlineMinSeverityError {
+				t.Fatalf("intent snapshot = %q, want error", pending.PublishIntent.InlineMinSeverity)
 			}
 			deps.Config.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityInfo}}
 			preview, err := PreviewDraft(db, pending, nil)
@@ -101,8 +101,8 @@ func TestPendingIntentKeepsInlineMinSeveritySnapshotAcrossReconcile(t *testing.T
 			if err != nil || loaded.Posted == nil {
 				t.Fatalf("reconciled draft: %#v, %v", loaded, err)
 			}
-			if loaded.Posted.InlineMinSeverity != store.InlineMinSeverityMedium {
-				t.Fatalf("reconciled snapshot = %q, want medium", loaded.Posted.InlineMinSeverity)
+			if loaded.Posted.InlineMinSeverity != store.InlineMinSeverityError {
+				t.Fatalf("reconciled snapshot = %q, want error", loaded.Posted.InlineMinSeverity)
 			}
 			review, err := PreviewDraftReview(db, loaded, nil)
 			if err != nil || !strings.Contains(review.Body, "2 minor findings") || len(review.Comments) != 1 {
@@ -110,6 +110,50 @@ func TestPendingIntentKeepsInlineMinSeveritySnapshotAcrossReconcile(t *testing.T
 			}
 			if _, posts := ts.counts(); posts != 1 {
 				t.Fatalf("review POSTs: %d", posts)
+			}
+		})
+	}
+}
+
+func TestLegacyMediumPublishIntentReconcilesLegacyLowFindingWithoutInlineComment(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			ctx := context.Background()
+			db := lf.open(t)
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			ts.loseReviewResponse = true
+			med := finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.Severity("medium"), Path: "x.go", StartLine: 10, EndLine: 10, Title: "legacy med", Scenario: "med scenario", Inline: true}
+			low := finding.Finding{ID: "flow", Kind: finding.KindBug, Severity: finding.Severity("low"), Path: "y.go", StartLine: 15, EndLine: 15, Title: "legacy low", Scenario: "low scenario", Inline: true}
+			d := savePostTestDraft(t, db, []finding.Finding{med, low})
+			d.PublishIntent = &store.PublishIntent{ID: "legacy-intent", InlineMinSeverity: "medium"}
+			if err := db.SaveDraft(&d); err != nil {
+				t.Fatal(err)
+			}
+			// Simulate the review already submitted on GitHub under the old
+			// five-level threshold where "low" was folded and only "medium"
+			// received an inline comment.
+			deps := postDeps(db, ts)
+			review, err := PreviewDraftReview(db, d, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(review.Comments) != 1 || !strings.Contains(review.Comments[0].Body, "legacy med") {
+				t.Fatalf("legacy medium intent preview comments = %#v", review.Comments)
+			}
+			review.Body = strings.TrimSpace(review.Body) + "\n\n" + publishMarker(d.PublishIntent.ID)
+			if _, err := deps.GitHub.CreateReview(ctx, "o", "r", 7, review); err != nil && !errors.Is(err, store.ErrPublishPending) {
+				// loseReviewResponse causes CreateReview to return EOF after recording the review on ts.
+			}
+			result, err := Reconcile(ctx, deps, d.ID, d.PublishIntent.ID)
+			if err != nil || !result.Reconciled {
+				t.Fatalf("reconcile legacy medium intent: %#v, %v", result, err)
+			}
+			loaded, err := db.LoadDraft(d.ID)
+			if err != nil || loaded.Posted == nil || loaded.PublishIntent != nil {
+				t.Fatalf("reconciled draft still pending or unposted: %#v, %v", loaded, err)
+			}
+			if loaded.Posted.InlineMinSeverity != "medium" {
+				t.Fatalf("reconciled snapshot = %q, want medium", loaded.Posted.InlineMinSeverity)
 			}
 		})
 	}
@@ -155,7 +199,7 @@ func TestFoldedFindingsRecheckAndResolution(t *testing.T) {
 			}
 			third := second
 			third.ID = ""
-			third.Rechecks = []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityHigh, Title: "bug title", Path: "x.go", StartLine: 10, EndLine: 12, Note: "fixed"}}
+			third.Rechecks = []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityError, Title: "bug title", Path: "x.go", StartLine: 10, EndLine: 12, Note: "fixed"}}
 			if err := db.SaveDraft(&third); err != nil {
 				t.Fatal(err)
 			}

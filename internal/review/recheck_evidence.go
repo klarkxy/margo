@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
-	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -93,13 +91,24 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, c
 	if r == nil || cp == nil || cp.BaseHistoryLen < 0 || cp.BaseHistoryLen >= len(cp.Messages) {
 		return
 	}
-	cp.ReplayInlineReads(r.head, r.recordPage)
+	for _, page := range cp.CompactedPages {
+		r.recordPage(page)
+	}
+	if len(cp.CompactedReads) > 0 {
+		r.mu.Lock()
+		for _, cr := range cp.CompactedReads {
+			if cr.Path != "" && cr.First >= 1 && cr.Last >= cr.First {
+				r.reads = append(r.reads, recheckRead{path: cr.Path, first: cr.First, last: cr.Last, paged: true})
+			}
+		}
+		r.mu.Unlock()
+	}
 	callsByID := map[string]*llm.ToolUse{}
 	for _, msg := range cp.Messages[cp.BaseHistoryLen:] {
 		for _, part := range msg.Parts {
 			switch part.Kind {
 			case llm.PartToolUse:
-				if part.ToolUse != nil && (part.ToolUse.Name == "read_file" || part.ToolUse.Name == "read_files" || part.ToolUse.Name == "read_result" || part.ToolUse.Name == "run_code") {
+				if part.ToolUse != nil && (part.ToolUse.Name == "read_file" || part.ToolUse.Name == "read_files" || part.ToolUse.Name == "read_result") {
 					callsByID[part.ToolUse.ID] = part.ToolUse
 				}
 			case llm.PartToolResult:
@@ -150,14 +159,6 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, c
 	}
 }
 
-func (r *recheckFileReader) ReadJSON(ctx context.Context, raw json.RawMessage, cap int) (json.RawMessage, error) {
-	return agent.StructuredRead(ctx, r.Tool, raw, cap)
-}
-
-func (r *recheckBatchFileReader) ReadJSON(ctx context.Context, raw json.RawMessage, cap int) (json.RawMessage, error) {
-	return agent.StructuredRead(ctx, r.Tool, raw, cap)
-}
-
 func (r *recheckFileReader) ReadOnly() bool {
 	t, ok := r.Tool.(interface{ ReadOnly() bool })
 	return ok && t.ReadOnly()
@@ -192,19 +193,11 @@ func (r *recheckBatchFileReader) Call(ctx context.Context, raw json.RawMessage) 
 }
 
 func (e rebuttalEvidence) normalizedPath() string {
-	if strings.TrimSpace(e.Path) == "" || strings.ContainsAny(e.Path, "\r\n\x00") {
-		return ""
-	}
-	normalized := path.Clean(strings.ReplaceAll(e.Path, "\\", "/"))
-	if normalized == "." || normalized == ".." || strings.HasPrefix(normalized, "../") ||
-		path.IsAbs(normalized) || (len(normalized) > 1 && normalized[1] == ':') {
-		return ""
-	}
-	return normalized
+	return normalizeEvidencePath(e.Path)
 }
 
 func (e rebuttalEvidence) validLine() bool {
-	return e.Line >= 1 && e.Line <= maxRebuttalEvidenceLine && math.Trunc(e.Line) == e.Line
+	return validEvidenceLineFloat(e.Line)
 }
 
 func (e rebuttalEvidence) readPath(reads []recheckRead) string {

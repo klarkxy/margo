@@ -1,61 +1,40 @@
 package agent
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"maps"
 
 	"github.com/klarkxy/margo/internal/llm"
 )
 
-// InlineRead binds host provenance to a specific completed tool exchange.
-// The checkpoint already holds the text, so only its digest is needed here.
-type InlineRead struct {
-	Message, Part int
-	CallID        string
-	Digest        [sha256.Size]byte
-	Page          ReadPage
-}
-
-func (cp *TurnCheckpoint) ReplayInlineReads(head string, record func(ReadPage)) {
-	if head == "" || cp.CompletedTurns <= 0 || cp.BaseHistoryLen < 0 {
-		return
-	}
-	for _, read := range cp.InlineReads {
-		if read.Page.Head != head || read.CallID == "" || read.Message <= cp.BaseHistoryLen || read.Message >= len(cp.Messages) {
-			continue
-		}
-		request, response := cp.Messages[read.Message-1], cp.Messages[read.Message]
-		if request.Role != "assistant" || response.Role != "user" || read.Part < 0 || read.Part >= len(response.Parts) {
-			continue
-		}
-		calls := toolUses(request)
-		if read.Part >= len(calls) || calls[read.Part].Name != "run_code" || calls[read.Part].ID != read.CallID {
-			continue
-		}
-		p := response.Parts[read.Part]
-		result := p.ToolResult
-		if p.Kind != llm.PartToolResult || result == nil || result.IsError || result.ToolUseID != read.CallID || read.Page.Start != 0 || read.Page.End != len(result.Content) || sha256.Sum256([]byte(result.Content)) != read.Digest {
-			continue
-		}
-		record(read.Page)
-	}
+// CompactedRead preserves verified head-file read provenance from conversation
+// rounds removed by context compaction so checkpointed recheck sessions retain
+// evidence across resume.
+type CompactedRead struct {
+	Path  string `json:"path"`
+	First int    `json:"first"`
+	Last  int    `json:"last"`
 }
 
 type TurnCheckpoint struct {
-	InlineReads         []InlineRead   `json:"inline_reads,omitempty"`
-	PTC                 *PTCSnapshot   `json:"ptc,omitempty"`
-	Model               string         `json:"model,omitempty"`
-	CompletedTurns      int            `json:"completed_turns"`
-	BaseHistoryLen      int            `json:"base_history_len"`
-	Messages            []llm.Message  `json:"messages"`
-	CacheMarks          [][2]int       `json:"cache_marks,omitempty"`
-	PriorUsage          llm.Usage      `json:"prior_usage"`
-	ToolCalls           map[string]int `json:"tool_calls,omitempty"`
-	LimitReminderUsed   bool           `json:"limit_reminder_used,omitempty"`
-	LimitReminderActive bool           `json:"limit_reminder_active,omitempty"`
-	LimitReminderFired  bool           `json:"limit_reminder_fired,omitempty"`
-	FormatRetries       int            `json:"format_retries,omitempty"`
+	CompactedReads         []CompactedRead `json:"compacted_reads,omitempty"`
+	CompactedPages         []ReadPage      `json:"compacted_pages,omitempty"`
+	Model                  string          `json:"model,omitempty"`
+	CompletedTurns         int             `json:"completed_turns"`
+	BaseHistoryLen         int             `json:"base_history_len"`
+	Messages               []llm.Message   `json:"messages"`
+	CacheMarks             [][2]int        `json:"cache_marks,omitempty"`
+	PriorUsage             llm.Usage       `json:"prior_usage"`
+	ToolCalls              map[string]int  `json:"tool_calls,omitempty"`
+	LimitReminderUsed      bool            `json:"limit_reminder_used,omitempty"`
+	LimitReminderActive    bool            `json:"limit_reminder_active,omitempty"`
+	LimitReminderFired     bool            `json:"limit_reminder_fired,omitempty"`
+	StopReason             StopReason      `json:"stop_reason,omitempty"`
+	ToolFailureStreaks     map[string]int  `json:"tool_failure_streaks,omitempty"`
+	FormatRetries          int             `json:"format_retries,omitempty"`
+	Compactions            int             `json:"compactions,omitempty"`
+	SearchCheckpointRounds int             `json:"search_checkpoint_rounds,omitempty"`
+	SearchCheckpointFired  bool            `json:"search_checkpoint_fired,omitempty"`
 }
 
 func (cp *TurnCheckpoint) ValidFor(model string, baseHistoryLen int) bool {
@@ -129,6 +108,7 @@ func buildTurnCheckpoint(
 	messages []llm.Message,
 	cumulativeUsage llm.Usage,
 	stats Stats,
+	toolFailureStreaks map[string]int,
 	limitReminderUsed bool,
 	limitReminderActive bool,
 ) TurnCheckpoint {
@@ -144,6 +124,9 @@ func buildTurnCheckpoint(
 		LimitReminderUsed:   limitReminderUsed,
 		LimitReminderActive: limitReminderActive,
 		LimitReminderFired:  stats.LimitReminderFired,
+		StopReason:          stats.StopReason,
+		ToolFailureStreaks:  maps.Clone(toolFailureStreaks),
 		FormatRetries:       stats.FormatRetries,
+		Compactions:         stats.Compactions,
 	}
 }

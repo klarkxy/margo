@@ -24,16 +24,6 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func ptcOverride(fs *flag.FlagSet, value *bool) *bool {
-	var override *bool
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "ptc" {
-			override = value
-		}
-	})
-	return override
-}
-
 func printExcluded(excluded []sink.ExcludedFile) {
 	if len(excluded) == 0 {
 		return
@@ -48,6 +38,52 @@ func printExcluded(excluded []sink.ExcludedFile) {
 	}
 }
 
+func excludedOutsideCoverage(excluded []sink.ExcludedFile, cov *store.CoverageSummary) []sink.ExcludedFile {
+	if cov == nil || len(excluded) == 0 {
+		return excluded
+	}
+	covered := make(map[string]bool, len(cov.Failures)+len(cov.SkipReasons))
+	for p, r := range cov.SkipReasons {
+		if p != "" && r != "" {
+			covered[p] = true
+		}
+	}
+	for _, f := range cov.Failures {
+		if f.Path != "" && f.Classification != "" {
+			covered[f.Path] = true
+		}
+	}
+	if len(covered) == 0 {
+		return excluded
+	}
+	out := make([]sink.ExcludedFile, 0, len(excluded))
+	for _, item := range excluded {
+		if covered[item.Path] {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func directionsOutsideCoverage(directions []string, cov *store.CoverageSummary) []string {
+	if cov == nil || len(cov.IncompleteDirections) == 0 || len(directions) == 0 {
+		return directions
+	}
+	covered := make(map[string]bool, len(cov.IncompleteDirections))
+	for _, d := range cov.IncompleteDirections {
+		covered[strings.TrimSpace(d)] = true
+	}
+	var out []string
+	for _, d := range directions {
+		if covered[strings.TrimSpace(d)] {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
 func printIncompleteDirections(directions []string) {
 	if len(directions) == 0 {
 		return
@@ -55,6 +91,16 @@ func printIncompleteDirections(directions []string) {
 	fmt.Println("Incomplete directions:")
 	for _, d := range directions {
 		fmt.Printf("- %s\n", d)
+	}
+}
+
+func printWarnings(warnings []string) {
+	if len(warnings) == 0 {
+		return
+	}
+	fmt.Println("Warnings:")
+	for _, w := range warnings {
+		fmt.Printf("- %s\n", w)
 	}
 }
 
@@ -107,7 +153,6 @@ func runReview(args []string) int {
 	verbose := fs.Bool("v", false, "verbose output")
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
-	ptc := fs.Bool("ptc", false, "enable programmatic tool calling")
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
 	timeoutFlag := fs.String("timeout", "", "active review time limit (time waiting for a worker slot does not count)")
 	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, or heavy")
@@ -154,7 +199,7 @@ func runReview(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	scope := store.RunScope{Flags: store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag, Plan: *planFlag, PTC: ptcOverride(fs, ptc), Intensity: *intensityFlag}}
+	scope := store.RunScope{Flags: store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag, Plan: *planFlag, Intensity: *intensityFlag}}
 	if opts.LayerFSProject == "" {
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -182,7 +227,6 @@ func runReview(args []string) int {
 		EffortSource: settings.EffortSource,
 		Language:     settings.Language,
 		Plan:         settings.Plan,
-		PTC:          settings.PTC,
 		Intensity:    settings.Intensity,
 		ModelSource:  settings.ModelSource,
 		IdleTimeout:  settings.IdleTimeout,
@@ -218,7 +262,7 @@ func printLocalResult(result review.Result, actualModel string, liveInput, asJSO
 	if result.Model != "" {
 		actualModel = result.Model
 	}
-	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Assessment: finding.CloneAssessment(result.Assessment), Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir, LiveInput: liveInput}
+	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Assessment: finding.CloneAssessment(result.Assessment), Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, Coverage: store.CloneCoverageSummary(result.Coverage), Warnings: result.Warnings, LogDir: result.LogDir, LiveInput: liveInput}
 	return printLocalReview(result, meta, asJSON, asMarkdown, verbose)
 }
 
@@ -244,8 +288,12 @@ func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdo
 		if assessed := sink.AssessmentTerminal(result.Assessment); assessed != "" {
 			fmt.Print(assessed)
 		}
-		fmt.Print(sink.Terminal(result.Findings, verbose, result.IncompleteDirections...))
-		printExcluded(result.Excluded)
+		fmt.Print(sink.Terminal(result.Findings, verbose, directionsOutsideCoverage(result.IncompleteDirections, meta.Coverage)...))
+		if cov := sink.CoverageTerminal(meta.Coverage); cov != "" {
+			fmt.Print(cov)
+		}
+		printWarnings(result.Warnings)
+		printExcluded(excludedOutsideCoverage(result.Excluded, meta.Coverage))
 	}
 	printFailures(result)
 	if !asJSON && !asMarkdown {

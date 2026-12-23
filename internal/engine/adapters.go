@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -75,9 +76,9 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	}
 	checks := replyChecks{client: deps.GitHub, attempt: a, closed: map[int64]bool{}, rejected: map[state.RecheckKey]bool{}, excluded: map[int64]bool{}}
 	req := runner.PRRequest{
-
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
-		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan, PTC: a.Params.PTC,
+		Me: a.Me, ReviewersKnown: a.ReviewersKnown, RequestedReviewers: a.RequestedReviewers, HasPostedDraft: a.HasPostedDraft, HasPostedDraftKnown: true,
+		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
 		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
 	}
@@ -92,6 +93,7 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		rejected:       checks.rejected,
 		Language:       result.Language,
 		Rechecks:       result.Review.Rechecks,
+		Warnings:       slices.Clone(result.Review.Warnings),
 		Model:          result.Model,
 		ModelSource:    result.ModelSource,
 		LogDir:         result.Review.LogDir,
@@ -218,7 +220,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	if p.Book != nil {
 		if draft, derr := p.Book.LoadDraft(draftID); derr == nil {
 			isReply = draft.Reply != nil
-			if !cfg.EffectiveAutoPost(draft.Owner + "/" + draft.Repo) {
+			if !cfg.EffectiveAutoPost(draft.Owner+"/"+draft.Repo) && !cfg.HasAnyRouteAutoPostEnabled() {
 				return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 			}
 			if draft.IsIncomplete() {
@@ -272,6 +274,14 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		// on.
 		return state.Publication{Status: PublicationDeferred, Reason: ReasonDraftBusy, Account: publishAccountOf(cfg, ghClient)}
 	}
+	if errors.Is(err, runner.ErrPartialAbandon) {
+		out.Status = "failed"
+		out.Error = llm.SanitizeErrorText(err.Error())
+		if p.Logf != nil {
+			p.Logf("auto-post draft %s: %s", draftID, out.Error)
+		}
+		return out
+	}
 	if errors.Is(err, runner.ErrRefused) {
 		text := err.Error()
 		switch {
@@ -311,8 +321,23 @@ func (p RunnerPublisher) Reconcile(ctx context.Context, draftID, intentID string
 	if err != nil {
 		return err
 	}
+	ghClient := p.githubClient()
+	// Startup reconciliation recovers an already-started publish intent (which
+	// may have been initiated manually or under earlier watch rules). Do not
+	// block recovery of already-landed part reviews using new-publish auto-post
+	// rules; only verify PR openness/non-draft status and publishing account.
+	allow := func(pr gh.PR) bool {
+		if pr.Draft || pr.State != "open" {
+			return false
+		}
+		if ghClient != nil && !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), strings.TrimSpace(ghClient.User)) {
+			return false
+		}
+		return true
+	}
 	_, err = runner.Reconcile(ctx, runner.Deps{
-		Config: cfg, Ledger: p.Book, GitHub: p.githubClient(), NewGitHub: p.NewGitHub,
+		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub,
+		SkipDraft: true, AllowAutoPost: allow,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, intentID)
 	return err

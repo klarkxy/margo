@@ -167,12 +167,16 @@ func surveyHistoryFor(opts Options, common CommonPrompts, survey agent.Result, e
 	if ep.Name == opts.checkpointEndpoint() || strings.TrimSpace(survey.Text) == "" {
 		return survey.Messages
 	}
-	return syntheticSurveyHistory(common, opts.Language, survey.Text)
+	taskText := opts.surveyTaskText
+	if taskText == "" {
+		taskText = surveyTaskForOpts(common, opts, opts.checklists)
+	}
+	return syntheticSurveyHistory(common, taskText, survey.Text)
 }
 
-func syntheticSurveyHistory(common CommonPrompts, language, text string) []llm.Message {
+func syntheticSurveyHistory(common CommonPrompts, surveyTaskText, text string) []llm.Message {
 	return markLastPartCache([]llm.Message{
-		{Role: "user", Parts: surveyInitialParts(common, SurveyTask(language))},
+		{Role: "user", Parts: surveyInitialParts(common, surveyTaskText)},
 		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartText, Text: strings.TrimSpace(text)}}},
 	})
 }

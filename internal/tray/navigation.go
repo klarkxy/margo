@@ -21,8 +21,6 @@ const (
 
 const (
 	reposList = iota
-	reposDiscovery
-	reposScope
 	reposRoutes
 )
 const (
@@ -177,6 +175,8 @@ func (m *Model) openRepoList(query string) {
 type routePreviewState struct {
 	runPreviewRepo, runPreviewAuthor string
 	runPreviewRoleIdx                int
+	runPreviewReqIdx                 int
+	runPreviewPosted                 bool
 	previewOpen, previewDetails      bool
 }
 
@@ -201,6 +201,65 @@ func (m *Model) openRepoSettings(name string, tab int) {
 	}
 	m.repoTab = tab
 	m.repoResume, m.repoMissing = nil, ""
+}
+
+func (m *Model) createRuleFromPR(repo, author, association string) {
+	m.syncConfigFormUI()
+	m.mu.Lock()
+	m.activePage = PageRepos
+	m.repoTab = reposRoutes
+	m.mu.Unlock()
+	m.routeAddOpen = true
+	m.cfgForm.NewRouteRepos = strings.TrimSpace(repo)
+	if assoc := strings.ToUpper(strings.TrimSpace(association)); assoc != "" && store.IsGitHubAuthorRole(assoc) {
+		m.cfgForm.NewRouteAuthors = assoc
+	} else if a := strings.TrimPrefix(strings.TrimSpace(author), "@"); a != "" {
+		m.cfgForm.NewRouteAuthors = "@" + a
+	} else {
+		m.cfgForm.NewRouteAuthors = ""
+	}
+	m.cfgForm.NewRouteWho = nil
+	m.cfgForm.NewRouteAction = store.RouteActionReview
+	m.cfgForm.NewRouteAutoPost = nil
+	m.cfgForm.NewRouteModel = ""
+	m.cfgForm.NewRouteIntensity = ""
+	m.cfgForm.NewRouteEffort = ""
+	nameParts := []string{}
+	if m.cfgForm.NewRouteRepos != "" {
+		nameParts = append(nameParts, m.cfgForm.NewRouteRepos)
+	}
+	if m.cfgForm.NewRouteAuthors != "" {
+		nameParts = append(nameParts, m.cfgForm.NewRouteAuthors)
+	}
+	m.cfgForm.NewRouteName = strings.Join(nameParts, " · ")
+	m.cfgEditRev++
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
+func (m *Model) createReviewAllRuleForRepo(repo string) {
+	m.syncConfigFormUI()
+	repo = strings.TrimSpace(repo)
+	m.justAddedRepo = ""
+	m.mu.Lock()
+	m.activePage = PageRepos
+	m.repoTab = reposRoutes
+	m.mu.Unlock()
+	m.routeAddOpen = true
+	m.cfgForm.NewRouteName = repo
+	m.cfgForm.NewRouteRepos = repo
+	m.cfgForm.NewRouteAuthors = ""
+	m.cfgForm.NewRouteWho = nil
+	m.cfgForm.NewRouteAction = store.RouteActionReview
+	m.cfgForm.NewRouteAutoPost = nil
+	m.cfgForm.NewRouteModel = ""
+	m.cfgForm.NewRouteIntensity = ""
+	m.cfgForm.NewRouteEffort = ""
+	m.cfgEditRev++
+	if m.Redraw != nil {
+		m.Redraw()
+	}
 }
 
 func (m *Model) clearRepoQuery() {
@@ -277,7 +336,7 @@ func (m *Model) sectionTabs(c *ui.Context) {
 			}
 		}
 	case navRepositories:
-		m.secondaryTabs(c, "repo-sections", &m.repoTab, []string{m.Text("repoListTab"), m.Text("repoDiscoveryTab"), m.Text("repoScopeTab"), m.Text("routesTab")})
+		m.secondaryTabs(c, "repo-sections", &m.repoTab, []string{m.Text("repoListTab"), m.Text("routesTab")})
 	case navTelemetry:
 		m.secondaryTabs(c, "metrics-sections", &m.telemetryTab, []string{m.Text("usageTab"), m.Text("uLocalResources")})
 	}

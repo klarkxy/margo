@@ -2,5 +2,5 @@ package prompts
 
 import "embed"
 
-//go:embed *.md
+//go:embed *.md checklists/*.md
 var FS embed.FS

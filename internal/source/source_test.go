@@ -1166,3 +1166,114 @@ func TestPrepareBaseWithoutCommitsFails(t *testing.T) {
 		t.Fatalf("expected an explicit --base error in a repository without commits, got %v", err)
 	}
 }
+
+func TestParseReviewDiffHandlesCopyTypeChangeAndExpandedSecrets(t *testing.T) {
+	raw := strings.Join([]string{
+		":100644 100644 0000000 0000000 C100", ".ssh/id_ed25519", "docs/key_copy.txt",
+		":100644 100644 0000000 0000000 C095", "templates/plain.ini", "home/.pypirc",
+		":100644 100644 0000000 0000000 R100", "keys/id_dsa", "public/moved.txt",
+		":100644 100644 0000000 0000000 M", "ci/_netrc",
+		":100644 100644 0000000 0000000 A", "docker/.dockercfg",
+		":100644 100644 0000000 0000000 C100", "src/a.go", "src/b.go",
+		":100644 120000 0000000 0000000 T", "link.txt",
+	}, "\x00")
+	patch := strings.Join([]string{
+		"diff --git a/.ssh/id_ed25519 b/docs/key_copy.txt",
+		"similarity index 100%",
+		"copy from .ssh/id_ed25519",
+		"copy to docs/key_copy.txt",
+		"diff --git a/templates/plain.ini b/home/.pypirc",
+		"similarity index 95%",
+		"copy from templates/plain.ini",
+		"copy to home/.pypirc",
+		"--- a/templates/plain.ini",
+		"+++ b/home/.pypirc",
+		"@@ -1 +1 @@",
+		"-a",
+		"+secret",
+		"diff --git a/keys/id_dsa b/public/moved.txt",
+		"similarity index 100%",
+		"rename from keys/id_dsa",
+		"rename to public/moved.txt",
+		"diff --git a/ci/_netrc b/ci/_netrc",
+		"--- a/ci/_netrc",
+		"+++ b/ci/_netrc",
+		"@@ -1 +1 @@",
+		"-old",
+		"+new",
+		"diff --git a/docker/.dockercfg b/docker/.dockercfg",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/docker/.dockercfg",
+		"@@ -0,0 +1 @@",
+		"+auth",
+		"diff --git a/src/a.go b/src/b.go",
+		"similarity index 100%",
+		"copy from src/a.go",
+		"copy to src/b.go",
+		"diff --git a/link.txt b/link.txt",
+		"deleted file mode 100644",
+		"--- a/link.txt",
+		"+++ /dev/null",
+		"@@ -1 +0,0 @@",
+		"-old content",
+		"diff --git a/link.txt b/link.txt",
+		"new file mode 120000",
+		"--- /dev/null",
+		"+++ b/link.txt",
+		"@@ -0,0 +1 @@",
+		"+target.txt",
+	}, "\n")
+	set, err := parseReviewDiff(raw + "\x00\x00" + patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantExcluded := map[string]string{
+		"docs/key_copy.txt": ".ssh/id_ed25519",
+		"home/.pypirc":      "templates/plain.ini",
+		"public/moved.txt":  "keys/id_dsa",
+		"ci/_netrc":         "",
+		"docker/.dockercfg": "",
+	}
+	for _, f := range set.Excluded() {
+		wantOld, ok := wantExcluded[f.Path]
+		if !ok || f.ExcludedReason != sensitivePathReason || f.OldPath != wantOld || len(f.Hunks) != 0 {
+			t.Fatalf("unexpected exclusion: %#v", f)
+		}
+		delete(wantExcluded, f.Path)
+	}
+	if len(wantExcluded) != 0 {
+		t.Fatalf("missing sensitive exclusions: %v", wantExcluded)
+	}
+	reviewed := set.Reviewed()
+	if len(reviewed) != 2 {
+		t.Fatalf("got %d reviewed files, want 2: %#v", len(reviewed), reviewed)
+	}
+	if reviewed[0].Path != "link.txt" || reviewed[0].Status != diff.StatusModified || reviewed[0].Added != 1 || reviewed[0].Deleted != 1 || len(reviewed[0].Hunks) != 2 {
+		t.Fatalf("typechange not merged cleanly: %#v", reviewed[0])
+	}
+	if reviewed[1].Path != "src/b.go" || reviewed[1].Status != diff.StatusCopied || reviewed[1].OldPath != "src/a.go" {
+		t.Fatalf("ordinary copy not preserved: %#v", reviewed[1])
+	}
+}
+
+func TestExcludeFilesChecksBothOldAndNewPaths(t *testing.T) {
+	set := &diff.Set{
+		Files: []*diff.File{
+			{Path: "public.txt", OldPath: "keys/id_ecdsa", Status: diff.StatusRenamed, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1}}},
+			{Path: "copied.txt", OldPath: ".ssh/config", Status: diff.StatusCopied, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1}}},
+			{Path: "ok.go", Status: diff.StatusModified, Added: 1},
+		},
+	}
+	if err := excludeFiles(set, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(set.Excluded()) != 2 || len(set.Reviewed()) != 1 || set.Reviewed()[0].Path != "ok.go" {
+		t.Fatalf("excludeFiles missed sensitive old paths: excluded=%#v reviewed=%#v", set.Excluded(), set.Reviewed())
+	}
+	for _, f := range set.Excluded() {
+		if f.ExcludedReason != sensitivePathReason || len(f.Hunks) != 0 || f.ChangedLines() != 0 {
+			t.Fatalf("sensitive file kept hunks/counts: %#v", f)
+		}
+	}
+}

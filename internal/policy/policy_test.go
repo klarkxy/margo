@@ -210,7 +210,7 @@ func TestDecideIdentityUnknown(t *testing.T) {
 
 func TestDecideWhoRules(t *testing.T) {
 	d := decideCase(t, func(in *Input) { in.Settings.Who = "mine" })
-	if d.Reason != ReasonWhoMismatch || d.Stop != StopWatch {
+	if d.Reason != ReasonNoRuleMatched || d.Stop != StopWatch {
 		t.Fatalf("mine mismatch %#v", d)
 	}
 	d = decideCase(t, func(in *Input) {
@@ -232,7 +232,7 @@ func TestDecideWhoRules(t *testing.T) {
 		in.Settings.Who = "requested"
 		in.Pull.ReviewersKnown = true
 	})
-	if d.Reason != ReasonWhoMismatch {
+	if d.Reason != ReasonNoRuleMatched {
 		t.Fatalf("requested mismatch %#v", d)
 	}
 	d = decideCase(t, func(in *Input) {
@@ -249,7 +249,7 @@ func TestDecideWhoRules(t *testing.T) {
 		in.Pull.ReviewersKnown = true
 		in.Doc.Tracked = true
 	})
-	if d.Reason != ReasonWhoMismatch {
+	if d.Reason != ReasonNoRuleMatched {
 		t.Fatalf("exception without posted draft %#v", d)
 	}
 }
@@ -271,16 +271,22 @@ func TestDecideTrackedField(t *testing.T) {
 func TestDecideEligibilityOrder(t *testing.T) {
 	d := decideCase(t, func(in *Input) {
 		in.Pull.Draft = true
-		in.Pull.AuthorAssociation = "NONE"
 	})
 	if d.Reason != ReasonDraftPR {
 		t.Fatalf("order draft %#v", d)
 	}
 	d = decideCase(t, func(in *Input) {
+		in.Pull.Draft = true
+		in.Pull.AuthorAssociation = "NONE"
+	})
+	if d.Reason != ReasonNoRuleMatched {
+		t.Fatalf("unmatched rule beats draft %#v", d)
+	}
+	d = decideCase(t, func(in *Input) {
 		in.Pull.AuthorAssociation = "NONE"
 		in.Pull.Locked = true
 	})
-	if d.Reason != ReasonAuthorNotAllowed {
+	if d.Reason != ReasonNoRuleMatched {
 		t.Fatalf("order author %#v", d)
 	}
 	d = decideCase(t, func(in *Input) {
@@ -1007,8 +1013,8 @@ func TestDiscoveryHoldPreservesEligibilityAndCompletedDecisions(t *testing.T) {
 		setup  func(*Input)
 	}{
 		{ReasonDraftPR, func(in *Input) { in.Pull.Draft = true }},
-		{ReasonAuthorNotAllowed, func(in *Input) { in.Pull.AuthorAssociation = "CONTRIBUTOR" }},
-		{ReasonWhoMismatch, func(in *Input) { in.Settings.Who = "mine" }},
+		{ReasonNoRuleMatched, func(in *Input) { in.Pull.AuthorAssociation = "CONTRIBUTOR" }},
+		{ReasonNoRuleMatched, func(in *Input) { in.Settings.Who = "mine" }},
 		{ReasonAlreadyReviewed, func(in *Input) { in.Doc.ReviewedHeads = map[string]bool{in.Pull.HeadSHA: true} }},
 	} {
 		in := baseInput()

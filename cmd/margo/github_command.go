@@ -44,8 +44,10 @@ func runGitHubIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runGitHubUse(args[1:], stdout, stderr)
 	case "logout", "remove", "rm":
 		return runGitHubLogout(args[1:], stdout, stderr)
+	case "accept":
+		return runGitHubAccept(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "unknown github subcommand %q\nusage: margo github [status|login|import|use|logout]\n", args[0])
+		fmt.Fprintf(stderr, "unknown github subcommand %q\nusage: margo github [status|login|import|use|logout|accept]\n", args[0])
 		return 2
 	}
 }
@@ -530,4 +532,85 @@ func runGitHubLogout(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return writeGitHubStatusOutput(st, *jsonOut, stdout)
+}
+
+func runGitHubAccept(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("github accept", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonOut := fs.Bool("json", false, "write JSON")
+	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+		return flagExitCode(err)
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "usage: margo github accept <owner/repo> [--json]")
+		return 2
+	}
+	repo := strings.TrimSpace(fs.Arg(0))
+	if !store.ValidRepoName(repo) {
+		fmt.Fprintf(stderr, "invalid repository %q: expected owner/repo\n", repo)
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if client := discoverRunningService(ctx); client != nil {
+		res, err := client.AcceptRepoInvitation(ctx, repo)
+		if err != nil {
+			var apiErr *api.Error
+			if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound && apiErr.Code == "" {
+				fmt.Fprintln(stderr, "running margo serve does not support `github accept`; restart the service with an updated build")
+				return 1
+			}
+			fmt.Fprintln(stderr, llm.SanitizeErrorText(err.Error()))
+			return exitCode(err)
+		}
+		if *jsonOut {
+			data, err := json.MarshalIndent(res, "", "  ")
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			fmt.Fprintln(stdout, string(data))
+			return 0
+		}
+		if res.Refresh != nil {
+			fmt.Fprintf(stdout, "Accepted repository invitation for %s (watch refresh queued).\n", res.Repo)
+		} else {
+			fmt.Fprintf(stdout, "Accepted repository invitation for %s.\n", res.Repo)
+		}
+		return 0
+	}
+
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	ghClient, err := gh.NewClientFor(ctx, strings.TrimSpace(cfg.GitHub.User))
+	if err != nil {
+		fmt.Fprintln(stderr, llm.SanitizeErrorText(err.Error()))
+		return 1
+	}
+	if githubVerifyBaseURL != "" {
+		ghClient.BaseURL = githubVerifyBaseURL
+	}
+	if githubVerifyHTTPClient != nil {
+		ghClient.HTTP = githubVerifyHTTPClient
+	}
+	accepted, err := ghClient.AcceptRepositoryInvitation(ctx, repo)
+	if err != nil {
+		fmt.Fprintln(stderr, llm.SanitizeErrorText(err.Error()))
+		return 1
+	}
+	res := api.AcceptInvitationResult{Repo: accepted}
+	if *jsonOut {
+		data, err := json.MarshalIndent(res, "", "  ")
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintln(stdout, string(data))
+		return 0
+	}
+	fmt.Fprintf(stdout, "Accepted repository invitation for %s.\n", accepted)
+	return 0
 }

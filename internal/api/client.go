@@ -28,9 +28,11 @@ import (
 )
 
 type Error struct {
-	Issues  []store.ConfigIssue
-	Status  int
-	Message string
+	Issues     []store.ConfigIssue
+	Status     int
+	Code       string
+	RetryAfter int
+	Message    string
 
 	configPath string
 }
@@ -41,6 +43,7 @@ func (e *Error) ConfigPath() string { return e.configPath }
 
 type Status struct {
 	InventoryVersion string        `json:"inventory_version,omitempty"`
+	SnapshotVersion  uint64        `json:"snapshot_version,omitempty"`
 	Version          string        `json:"version"`
 	APIVersion       int           `json:"api_version,omitempty"`
 	FormatVersion    int           `json:"format_version,omitempty"`
@@ -185,15 +188,17 @@ func (c *Client) doRawWithReadTimeout(ctx context.Context, method, path string, 
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var failure struct {
-			Issues []store.ConfigIssue `json:"issues"`
-			Error  string              `json:"error"`
-			Path   string              `json:"path"`
+			Issues     []store.ConfigIssue `json:"issues"`
+			Code       string              `json:"code"`
+			RetryAfter int                 `json:"retry_after"`
+			Error      string              `json:"error"`
+			Path       string              `json:"path"`
 		}
 		_ = json.Unmarshal(data, &failure)
 		if failure.Error == "" {
 			failure.Error = http.StatusText(resp.StatusCode)
 		}
-		return data, "", false, &Error{Status: resp.StatusCode, Message: failure.Error, configPath: failure.Path, Issues: failure.Issues}
+		return data, "", false, &Error{Status: resp.StatusCode, Code: failure.Code, RetryAfter: failure.RetryAfter, Message: failure.Error, configPath: failure.Path, Issues: failure.Issues}
 	}
 	return data, resp.Header.Get("ETag"), false, nil
 }
@@ -288,9 +293,6 @@ func (c *Client) RequestReview(ctx context.Context, pr string, params state.Revi
 	body := map[string]any{
 		"pr": pr, "model": params.Model, "effort": params.Effort, "plan": params.Plan,
 		"timeout": params.Timeout, "full": params.Full, "fresh": params.Fresh, "intensity": params.Intensity, "snapshot_backend": params.SnapshotBackend, "via": via,
-	}
-	if params.PTC != nil {
-		body["ptc"] = *params.PTC
 	}
 	if err := c.do(ctx, "POST", "/api/reviews", body, &out); err != nil {
 		return state.PRKey{}, "", err

@@ -101,6 +101,8 @@ type ReviewInput struct {
 	Diff              *diff.Set
 	PR                *PRRef
 	Rules             []RuleFile
+	Checklists        *ChecklistConfig
+	ChecklistWarnings []string
 	MergeBase         string
 	Prior             []PriorFinding
 	Known             []finding.Finding
@@ -317,7 +319,11 @@ func prepareWorktree(ctx context.Context, dir, baseRev string) (*ReviewInput, fu
 	if err != nil {
 		return nil, nil, err
 	}
-	return &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules}, func() {}, nil
+	checklists, checklistWarnings, err := loadChecklistConfig(ctx, dir, base)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules, Checklists: checklists, ChecklistWarnings: checklistWarnings}, func() {}, nil
 }
 
 var (
@@ -534,15 +540,20 @@ func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input
 
 func propagateSensitiveExclusions(dst, src *diff.Set, includeMissing bool) {
 	excluded := make(map[string]*diff.File)
+	sensitiveNames := make(map[string]bool)
 	for _, f := range src.Files {
 		if f.ExcludedReason == sensitivePathReason {
 			excluded[f.Path] = f
+			sensitiveNames[f.Path] = true
+			if f.OldPath != "" {
+				sensitiveNames[f.OldPath] = true
+			}
 		}
 	}
 	seen := make(map[string]bool)
 	for _, f := range dst.Files {
 		seen[f.Path] = true
-		if _, inherited := excluded[f.Path]; inherited || f.ExcludedReason == sensitivePathReason {
+		if sensitiveNames[f.Path] || (f.OldPath != "" && sensitiveNames[f.OldPath]) || f.ExcludedReason == sensitivePathReason || repopath.DeniedAny(f.Path, f.OldPath) {
 			*f = sensitiveDiffFile(f)
 		}
 	}
@@ -756,6 +767,10 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 	if err != nil {
 		return nil, err
 	}
+	input.Checklists, input.ChecklistWarnings, err = loadChecklistConfig(ctx, dir, mergeBase)
+	if err != nil {
+		return nil, err
+	}
 	if opts.PR != nil {
 		prCopy := *opts.PR
 		input.PR = &prCopy
@@ -895,7 +910,7 @@ func rawReviewPaths(raw string) (map[rawKey]string, map[string]bool, error) {
 			move = status[0]
 		}
 		oldPaths[rawKey{path, move}] = oldPath
-		if repopath.Denied(path) || repopath.Denied(oldPath) {
+		if repopath.DeniedAny(path, oldPath) {
 			sensitivePaths[path] = true
 		}
 	}
@@ -910,21 +925,24 @@ func applyReviewPaths(set *diff.Set, oldPaths map[rawKey]string, sensitivePaths 
 	kept := set.Files[:0]
 	for _, f := range set.Files {
 		key := rawKey{path: f.Path}
-		if f.Status == diff.StatusRenamed {
+		switch f.Status {
+		case diff.StatusRenamed:
 			key.move = 'R'
+		case diff.StatusCopied:
+			key.move = 'C'
 		}
 		oldPath, ok := oldPaths[key]
 		if !ok && key.move == 0 {
 			key.move = 'C'
 			oldPath, ok = oldPaths[key]
 		}
-		if !ok || key.move == 'R' && f.OldPath != oldPath {
+		if !ok || (key.move == 'R' && f.OldPath != oldPath) || (key.move == 'C' && f.OldPath != "" && f.OldPath != oldPath) {
 			return nil, fmt.Errorf("raw path records do not match Git diff")
 		}
 		if key.move != 0 {
 			f.OldPath = oldPath
 		}
-		if sensitivePaths[f.Path] {
+		if sensitivePaths[f.Path] || repopath.DeniedAny(f.Path, f.OldPath) {
 			*f = sensitiveDiffFile(f)
 			if prev := seenSensitive[f.Path]; prev != nil {
 				if f.OldPath != "" {
@@ -1053,12 +1071,23 @@ func applyExclusionsAt(ctx context.Context, dir, sourceRev string, set *diff.Set
 	return excludeFiles(set, generated)
 }
 
+// ExcludeDiffSet applies source-consistent sensitive-path stripping and
+// binary/generated/lockfile/size exclusions to an offline diff.Set.
+func ExcludeDiffSet(set *diff.Set) {
+	if set == nil {
+		return
+	}
+	_ = excludeFiles(set, nil)
+}
+
 func excludeFiles(set *diff.Set, generated map[string]bool) error {
 	total := 0
 	for _, f := range set.Files {
 		switch {
 		case f.ExcludedReason != "":
 			continue
+		case repopath.DeniedAny(f.Path, f.OldPath):
+			*f = sensitiveDiffFile(f)
 		case f.Binary:
 			f.ExcludedReason = "binary"
 		case generated[f.Path] || f.Generated:
@@ -1212,7 +1241,7 @@ func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
 			return nil, ctx.Err()
 		}
 		body, showErr := gitRun(ctx, dir, "show", base+":"+p)
-		if showErr != nil {
+		if showErr != nil || len(body) > MaxRuleFileBytes {
 			continue
 		}
 		rules = append(rules, RuleFile{Path: p, Content: body})
@@ -1262,6 +1291,15 @@ func parseBatchBlobs(rd io.Reader, paths []string) ([]RuleFile, int, error) {
 		size, err := strconv.Atoi(fields[2])
 		if err != nil || size < 0 {
 			return rules, i, fmt.Errorf("invalid cat-file size %q for %s", fields[2], p)
+		}
+		if size > MaxRuleFileBytes {
+			if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
+				return rules, i, fmt.Errorf("short cat-file payload for %s: %w", p, err)
+			}
+			if b, err := r.ReadByte(); err != nil || b != '\n' {
+				return rules, i, fmt.Errorf("missing cat-file trailing newline for %s", p)
+			}
+			continue
 		}
 		buf := make([]byte, size)
 		if _, err := io.ReadFull(r, buf); err != nil {

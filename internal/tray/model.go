@@ -40,8 +40,13 @@ const (
 )
 
 type Client interface {
+	PreviewBatchRetry(context.Context, engine.BatchFilter) (engine.BatchPreview, error)
+	CommitBatchRetry(context.Context, engine.BatchCommit) (engine.BatchProgress, error)
+	BatchRetryProgress(context.Context, string) (engine.BatchProgress, error)
+	StopBatchRetry(context.Context, string) (engine.BatchProgress, error)
 	WatchRepos(context.Context) (api.WatchInventory, error)
 	RefreshWatch(context.Context) (api.WatchRefresh, error)
+	AcceptRepoInvitation(context.Context, string) (api.AcceptInvitationResult, error)
 	PreviewWatch(context.Context, store.Config, string) (api.WatchPreview, error)
 	Status(ctx context.Context) (api.Status, error)
 	PRs(ctx context.Context) ([]engine.PRView, error)
@@ -222,6 +227,8 @@ type WindowControls struct {
 }
 
 type Model struct {
+	batch            batchRetryState
+	batchForm        batchFilterForm
 	mu               sync.Mutex
 	refreshMu        sync.Mutex
 	cfgOpMu          sync.Mutex
@@ -259,6 +266,7 @@ type Model struct {
 	cfgSaveSeq               uint64
 	cfgSaveInFlight          int
 	cfgReloads               int
+	reconcilingAll           bool
 	stopAutoPostBusy         bool
 	stopAutoPostErr          error
 	cfgFormGen               uint64
@@ -289,8 +297,9 @@ type Model struct {
 	attemptNotificationsReady bool
 	draftNotificationAttempts map[string]engine.AttemptView
 
-	setup  firstRunState
-	ghAuth gitHubAuthUIState
+	setup       firstRunState
+	ghAuth      gitHubAuthUIState
+	inviteState repoInviteUIState
 
 	SelectedRepo   string
 	SelectedNumber int
@@ -300,6 +309,14 @@ type Model struct {
 
 	customAuthorSelection bool
 	repoTab               int
+	autoDiscoveryOpen     bool
+	justAddedRepo         string
+	rulePreviewKey        string
+	rulePreviewAttemptKey string
+	rulePreviewBusy       bool
+	rulePreviewValid      bool
+	rulePreviewErr        error
+	rulePreview           api.WatchPreview
 	repoScroll            ui.ScrollState
 	repoDetailScroll      ui.ScrollState
 	repoSelection         string
@@ -326,6 +343,7 @@ type Model struct {
 	repoShortcutQuery     bool
 	filterTab             int
 	wbMode                int
+	inboxKindFilter       AttentionKind
 	queueFilter           int
 	runPage               runHistoryPage
 	compactDetail         bool
@@ -1279,14 +1297,14 @@ func (m *Model) RetryAll(ctx context.Context) error {
 	if err != nil {
 		return m.record(err)
 	}
-	var errs []error
+	var ids []string
 	for _, view := range prs {
-		if !canRetryPR(view) {
-			continue
-		}
-		if _, _, err := m.client.RequestReview(ctx, view.Key.String(), retryReviewParams(*view.Last), "tray"); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", view.Key.String(), err))
+		if id := batchRetryAttemptID(view); id != "" {
+			ids = append(ids, id)
 		}
 	}
-	return m.record(errors.Join(errs...))
+	if len(ids) == 0 {
+		return nil
+	}
+	return m.previewBatch(ctx, engine.BatchFilter{AttemptIDs: ids})
 }

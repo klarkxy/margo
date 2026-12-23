@@ -81,7 +81,15 @@ func runReposList(args []string, stdout, stderr io.Writer) int {
 		if label == "" {
 			label = "(unnamed)"
 		}
-		parts := []string{"watch=" + r.EffectiveWatchMode()}
+		watchMode := r.EffectiveWatchMode()
+		if watchMode == "" {
+			if owner, _, ok := strings.Cut(strings.TrimSpace(r.Name), "/"); ok && cfg.Watch.HasOwner(owner) {
+				watchMode = "owner"
+			} else {
+				watchMode = "unconfigured"
+			}
+		}
+		parts := []string{"watch=" + watchMode}
 		if r.Model != "" {
 			parts = append(parts, "model="+r.Model)
 		}
@@ -123,7 +131,7 @@ func runReposList(args []string, stdout, stderr io.Writer) int {
 func runReposSet(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("repos set", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	watchFlag := fs.String("watch", "", "watch mode: inherit, include, or exclude")
+	watchFlag := fs.String("watch", "", "watch mode: include or exclude")
 	modelFlag := fs.String("model", "", "model ID, @pool, or default to clear")
 	effortFlag := fs.String("effort", "", "reasoning effort: low, medium, high, or default to clear")
 	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, heavy, or default to clear")
@@ -134,7 +142,7 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	tokensPerDayFlag := fs.String("tokens-per-day", "", "daily token budget (e.g. 500k, 2M, 0, unlimited, default)")
 	autoPostFlag := fs.String("auto-post", "", "auto-post policy: true/on, false/off, or default/inherit")
 	maxLinesFlag := fs.String("max-lines", "", "review-scope line limit for automatic reviews (N), or unlimited/default to clear the override and follow the global limit")
-	inlineMinSeverityFlag := fs.String("inline-min-severity", "", "lowest severity that still gets an inline review comment: critical, high, medium, low, info, or default to clear the override")
+	inlineMinSeverityFlag := fs.String("inline-min-severity", "", "lowest severity that still gets an inline review comment: critical, error, warning, info, or default to clear the override")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: margo repos set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--max-lines N|unlimited] [--inline-min-severity LEVEL|default] [--auto-post true|false|default]")
 		fs.PrintDefaults()
@@ -185,10 +193,10 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	if visited["watch"] {
 		mode := strings.ToLower(strings.TrimSpace(*watchFlag))
 		switch mode {
-		case store.RepoWatchInherit, store.RepoWatchInclude, store.RepoWatchExclude:
+		case store.RepoWatchInclude, store.RepoWatchExclude:
 			entry.SetWatchMode(mode)
 		default:
-			fmt.Fprintf(stderr, "invalid --watch %q (must be inherit, include, or exclude)\n", *watchFlag)
+			fmt.Fprintf(stderr, "invalid --watch %q (must be include or exclude)\n", *watchFlag)
 			return 2
 		}
 	}
@@ -294,7 +302,7 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 		if v == "" || v == "default" {
 			entry.InlineMinSeverity = ""
 		} else if !store.ValidInlineMinSeverity(v) {
-			fmt.Fprintf(stderr, "invalid --inline-min-severity %q (must be critical, high, medium, low, info, or default)\n", *inlineMinSeverityFlag)
+			fmt.Fprintf(stderr, "invalid --inline-min-severity %q (must be critical, error, warning, info, or default)\n", *inlineMinSeverityFlag)
 			return 2
 		} else {
 			entry.InlineMinSeverity = v
@@ -442,7 +450,11 @@ func resolveReposSetPath(ctx context.Context, cfg *store.Config, repoValue strin
 	if name == "" {
 		return modelTarget{}, fmt.Errorf("repository %q has no GitHub owner/repo remote", repoValue)
 	}
-	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: name})
+	newEntry := store.RepoConfig{Name: name}
+	if owner, _, ok := strings.Cut(strings.TrimSpace(name), "/"); ok && !cfg.Watch.HasOwner(owner) {
+		newEntry.SetWatchMode(store.RepoWatchInclude)
+	}
+	cfg.Repos = append(cfg.Repos, newEntry)
 	return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + name}, nil
 }
 

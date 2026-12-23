@@ -108,7 +108,7 @@ func TestRepoSettingsEditorControlsValidationAndUsage(t *testing.T) {
 	m.syncConfigFormUI()
 
 	// Discovered repo not yet in cfg.Repos (row.Index == -1).
-	row := repoRow{Name: "org/app", Owner: "org", Index: -1, Mode: store.RepoWatchInherit, Watched: true, Status: repoRowWatchedByOwner}
+	row := repoRow{Name: "org/app", Owner: "org", Index: -1, Mode: "", Watched: true, Status: repoRowWatchedByOwner}
 	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 1500)
 	if v.HasText(m.Text("planGroups")) || v.HasText(m.Text("quotaTokensDay")) {
 		t.Fatal("model and resource settings should start collapsed")
@@ -127,8 +127,8 @@ func TestRepoSettingsEditorControlsValidationAndUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].EffectiveWatchMode() != store.RepoWatchInherit || m.cfgForm.Repos[0].Effort != "high" {
-		t.Fatalf("discovered repo edit did not initialize inherit config: %+v", m.cfgForm.Repos)
+	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].EffectiveWatchMode() != "" || m.cfgForm.Repos[0].Effort != "high" {
+		t.Fatalf("discovered repo edit did not keep follow-discovery mode: %+v", m.cfgForm.Repos)
 	}
 
 	// Clicking Intensity 12 groups and Token Budget 2M updates the same repo entry.
@@ -198,12 +198,12 @@ func TestUndoInvalidTokenOnDiscoveredRepoDropsEmptyShell(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Watch.Owners = []string{"org"}
 	m, _ := phaseBFixture(t, cfg)
-	row := repoRow{Name: "org/app", Owner: "org", Index: -1, Mode: store.RepoWatchInherit, Watched: true, Status: repoRowWatchedByOwner}
+	row := repoRow{Name: "org/app", Owner: "org", Index: -1, Mode: "", Watched: true, Status: repoRowWatchedByOwner}
 	m.SetExpanded("repo-advanced:org/app:resources", true)
 	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 900)
 	editLimit(t, v, "org/app · "+m.Text("quotaTokensDay"), "bad-tok")
-	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].EffectiveWatchMode() != store.RepoWatchInherit {
-		t.Fatalf("expected inherit shell, got %#v", m.cfgForm.Repos)
+	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].EffectiveWatchMode() != "" {
+		t.Fatalf("expected follow-discovery shell, got %#v", m.cfgForm.Repos)
 	}
 	if !m.cfgDirty {
 		t.Fatal("invalid token input should mark the draft dirty")
@@ -286,7 +286,7 @@ func TestRepoCollapsedSummaryAndUndoMode(t *testing.T) {
 			Repos: []api.WatchRepo{{
 				Name:        "org/app",
 				InScope:     true,
-				WatchMode:   store.RepoWatchInherit,
+				WatchMode:   "",
 				ScopeReason: "owner",
 				Scan:        "success",
 			}},
@@ -298,7 +298,7 @@ func TestRepoCollapsedSummaryAndUndoMode(t *testing.T) {
 		t.Fatalf("collapsed inventory row missing summary %q: %v", summary, v.Texts())
 	}
 
-	row := repoRow{Name: "org/app", Owner: "org", Index: 0, Mode: store.RepoWatchInherit, Watched: true}
+	row := repoRow{Name: "org/app", Owner: "org", Index: 0, Mode: store.RepoWatchInclude, Watched: true}
 	ed := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 900)
 	if ed.HasText(m.Text("planGroups")) {
 		t.Fatal("a plan override should leave model settings collapsed")
@@ -312,14 +312,14 @@ func TestRepoCollapsedSummaryAndUndoMode(t *testing.T) {
 	// undoMode keeps an unsaved repo entry if it still has review overrides (e.g. TokensPerDay).
 	m2, _ := phaseBFixture(t, store.DefaultConfig())
 	m2.cfgForm.Repos = []store.RepoConfig{{Name: "org/new", WatchMode: store.RepoWatchInclude, Watch: true, TokensPerDay: 500_000}}
-	m2.undoMode(repoRow{Name: "org/new", Index: 0}, store.RepoWatchInherit)
+	m2.undoMode(repoRow{Name: "org/new", Index: 0}, "")
 	if len(m2.cfgForm.Repos) != 1 || m2.cfgForm.Repos[0].TokensPerDay != 500_000 {
 		t.Fatalf("undoMode dropped repo with review overrides: %+v", m2.cfgForm.Repos)
 	}
 	m2.cfgForm.Repos[0].TokensPerDay = 0
-	m2.undoMode(repoRow{Name: "org/new", Index: 0}, store.RepoWatchInherit)
+	m2.undoMode(repoRow{Name: "org/new", Index: 0}, "")
 	if len(m2.cfgForm.Repos) != 0 {
-		t.Fatalf("undoMode did not delete empty inherit repo: %+v", m2.cfgForm.Repos)
+		t.Fatalf("undoMode did not delete empty unsaved repo: %+v", m2.cfgForm.Repos)
 	}
 }
 
@@ -426,7 +426,7 @@ func TestRepoAutoPostDraftCloneUndoAndSummary(t *testing.T) {
 	checkDraftFields(t, m)
 
 	// Tri-state editor clicks cycle inherit -> on -> off -> inherit on a discovered repo.
-	row := repoRow{Name: "org/new", Owner: "org", Index: -1, Mode: store.RepoWatchInherit, Watched: true, Status: repoRowWatchedByOwner}
+	row := repoRow{Name: "org/new", Owner: "org", Index: -1, Mode: "", Watched: true, Status: repoRowWatchedByOwner}
 	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 900)
 	if err := v.Click(m.Text("repoPostGitHub")); err != nil {
 		t.Fatal(err)

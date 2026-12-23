@@ -12,6 +12,8 @@ type WatchSummary = engine.WatchSummary
 type WatchOwner = engine.WatchOwner
 type WatchRepo = engine.WatchRepo
 type WatchPreview = engine.WatchPreview
+type WatchRuleHit = engine.WatchRuleHit
+type WatchRepoPreview = engine.WatchRepoPreview
 type WatchRefresh = engine.WatchRefresh
 
 func (c *Client) WatchRepos(ctx context.Context) (WatchInventory, error) {
@@ -27,4 +29,9 @@ func (c *Client) PreviewWatch(ctx context.Context, cfg store.Config, revision st
 func (c *Client) RefreshWatch(ctx context.Context) (WatchRefresh, error) {
 	var out WatchRefresh
 	return out, c.do(ctx, "POST", "/api/watch/refresh", struct{}{}, &out)
+}
+
+func (c *Client) AcceptRepoInvitation(ctx context.Context, repo string) (AcceptInvitationResult, error) {
+	var out AcceptInvitationResult
+	return out, c.do(ctx, "POST", "/api/watch/invitations/accept", map[string]string{"repo": repo}, &out)
 }

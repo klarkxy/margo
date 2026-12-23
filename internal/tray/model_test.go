@@ -38,63 +38,69 @@ type reviewRequest struct {
 }
 
 type fakeClient struct {
-	inventory         *api.WatchInventory
-	preview           api.WatchPreview
-	watchErr          error
-	mu                sync.Mutex
-	status            api.Status
-	prs               []engine.PRView
-	attempts          []engine.AttemptView
-	drafts            []store.Draft
-	metrics           api.Metrics
-	cfg               store.Config
-	hasCfg            bool
-	cfgErr            error
-	effective         api.EffectiveConfig
-	effectiveErr      error
-	saveErr           error
-	saveCalls         int
-	statusErr         error
-	prsErr            error
-	attemptsErr       error
-	draftsErr         error
-	metricsErr        error
-	perfSnap          perf.Snapshot
-	perfErr           error
-	perfCalls         int
-	liveSnap          api.LiveSnapshot
-	liveErr           error
-	liveCalls         int
-	liveStreamPackets map[string][]review.LiveStreamPacket
-	liveStreamErr     error
-	liveStreamBlock   bool
-	liveStreamCalls   int
-	previewDrops      []string
-	previewIDs        []string
-	postDrops         []string
-	postCalls         int
-	reconciled        []string
-	reviewRequests    []reviewRequest
-	reviewErrs        map[string]error
-	reviewErr         error
-	cancelRequests    []string
-	cancelErr         error
-	lastAttemptLimit  int
-	lastAttemptBefore string
-	postErr           error
-	postResult        *runner.PostResult
-	githubLogin       string
-	identityErr       error
-	providerStatuses  []api.ProviderStatus
-	providerModels    map[string][]llm.ProviderModel
-	providerModelsErr map[string]error
-	providerKeys      map[string]string
-	setKeyOrder       []string
-	probeCalls        []string
-	probeResults      []store.DoctorResult
-	probeSelected     string
-	probeErr          error
-	actionOrder       []string
+	inventory           *api.WatchInventory
+	preview             api.WatchPreview
+	previewErr          error
+	previewCalls        int
+	watchErr            error
+	mu                  sync.Mutex
+	status              api.Status
+	prs                 []engine.PRView
+	attempts            []engine.AttemptView
+	drafts              []store.Draft
+	metrics             api.Metrics
+	cfg                 store.Config
+	hasCfg              bool
+	cfgErr              error
+	effective           api.EffectiveConfig
+	effectiveErr        error
+	saveErr             error
+	saveCalls           int
+	statusErr           error
+	prsErr              error
+	attemptsErr         error
+	draftsErr           error
+	metricsErr          error
+	perfSnap            perf.Snapshot
+	perfErr             error
+	perfCalls           int
+	liveSnap            api.LiveSnapshot
+	liveErr             error
+	liveCalls           int
+	liveStreamPackets   map[string][]review.LiveStreamPacket
+	liveStreamErr       error
+	liveStreamBlock     bool
+	liveStreamCalls     int
+	previewDrops        []string
+	previewIDs          []string
+	postDrops           []string
+	postCalls           int
+	reconciled          []string
+	reviewRequests      []reviewRequest
+	batchCommits        []engine.BatchCommit
+	batchCommitErr      error
+	reviewErr           error
+	cancelRequests      []string
+	cancelErr           error
+	lastAttemptLimit    int
+	lastAttemptBefore   string
+	postErr             error
+	postResult          *runner.PostResult
+	githubLogin         string
+	identityErr         error
+	providerStatuses    []api.ProviderStatus
+	providerModels      map[string][]llm.ProviderModel
+	providerModelsErr   map[string]error
+	providerKeys        map[string]string
+	setKeyOrder         []string
+	acceptInviteCalls   []string
+	acceptInviteErr     error
+	acceptInviteRefresh *api.WatchRefresh
+	probeCalls          []string
+	probeResults        []store.DoctorResult
+	probeSelected       string
+	probeErr            error
+	actionOrder         []string
 }
 
 func TestRepoAccessPanelFromDaemonStatus(t *testing.T) {
@@ -183,11 +189,6 @@ func (f *fakeClient) RequestReview(_ context.Context, pr string, params state.Re
 	if f.reviewErr != nil {
 		return key, "", f.reviewErr
 	}
-	if f.reviewErrs != nil {
-		if err := f.reviewErrs[key.String()]; err != nil {
-			return key, "", err
-		}
-	}
 	return key, "requested-" + key.String(), nil
 }
 func (f *fakeClient) CancelReview(_ context.Context, pr string) error {
@@ -232,6 +233,7 @@ func errorPRView(repo string, number int, attemptID string) engine.PRView {
 	view := testPRView(repo, number)
 	attempt := testAttempt(attemptID, repo, number, state.OutcomeFailed)
 	attempt.Error = "failure"
+	view.Action, view.Reason = policy.ActionIdle, policy.ReasonFailed
 	view.Last = &attempt
 	return view
 }
@@ -626,7 +628,8 @@ func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
 	m.syncConfigFormUI()
 	m.cfgForm.Model = "unsaved-model"
 	m.cfgForm.WatchOwners = "unsaved-owner"
-	m.repoTab = reposDiscovery
+	m.repoTab = reposList
+	m.autoDiscoveryOpen = true
 	m.cfgForm.Repos[0].Watch = true
 	m.cfgForm.Repos[0].Model = "unsaved-repo-model"
 	m.cfgDirty = true
@@ -1204,9 +1207,10 @@ func TestRetryAllReadsCurrentPRsAfterPartialRefresh(t *testing.T) {
 	}
 
 	f.prsErr = nil
-	if err := m.RetryAll(ctx); err != nil || len(f.reviewRequests) != 2 || f.reviewRequests[0].pr != "o/r#7" || f.reviewRequests[1].pr != "o/r#8" {
-		t.Fatalf("Retry All did not use the recovered PR list: error=%v requests=%v", err, f.reviewRequests)
+	if err := m.RetryAll(ctx); err != nil {
+		t.Fatal(err)
 	}
+	assertRetryAllPreview(t, m, f, "a2", "a3")
 }
 
 func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
@@ -1219,10 +1223,9 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 	manual.Title = "manual"
 	manual.Eligible = false
 	f := &fakeClient{
-		status:     api.Status{Language: "zh"},
-		prs:        []engine.PRView{running, seven, eight, manual},
-		drafts:     []store.Draft{draft("d1")},
-		reviewErrs: map[string]error{"o/r#8": errors.New("no")},
+		status: api.Status{Language: "zh"},
+		prs:    []engine.PRView{running, seven, eight, manual},
+		drafts: []store.Draft{draft("d1")},
 	}
 	m := NewModel(f)
 	if _, err := m.Refresh(context.Background()); err != nil {
@@ -1258,10 +1261,10 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 	if sevenItem.Badge != BadgeError || !sevenItem.HasDraft {
 		t.Fatalf("seven %#v", sevenItem)
 	}
-	err := m.RetryAll(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "o/r#8") || len(f.reviewRequests) != 2 {
-		t.Fatalf("retry all %v %#v", err, f.reviewRequests)
+	if err := m.RetryAll(context.Background()); err != nil {
+		t.Fatal(err)
 	}
+	assertRetryAllPreview(t, m, f, "a2", "a3")
 
 	f = &fakeClient{prs: []engine.PRView{running}, drafts: []store.Draft{draft("d1")}}
 	m = NewModel(f)
@@ -2259,8 +2262,8 @@ func TestServiceBuildLabelAndUpgradeWarning(t *testing.T) {
 		t.Fatalf("legacy service warning = %q", got)
 	}
 	v2 := api.Status{Version: "v2.0.0", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}
-	if got := m.serviceBuildLabel(v2); got != "v2.0.0 · API v2" {
-		t.Fatalf("v2 service build label = %q", got)
+	if want := fmt.Sprintf("v2.0.0 · API v%d", api.APIVersion); m.serviceBuildLabel(v2) != want {
+		t.Fatalf("v2 service build label = %q, want %q", m.serviceBuildLabel(v2), want)
 	}
 	if got := m.serviceVersionWarning(v2); got != "" {
 		t.Fatalf("v2 service warning = %q, want empty", got)
@@ -2303,7 +2306,7 @@ func TestDaemonHealthStatusState(t *testing.T) {
 	reset := now.Add(time.Hour)
 	status.Health.LastSuccessfulPollAt = &now
 	status.Health.PollSummary = &api.PollSummary{FailedOwners: 1, FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
-	want := []string{"Discovery paused", "GitHub limit reset " + statusLocalTime(reset), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last poll " + statusLocalTime(now)}
+	want := []string{"Discovery paused", "GitHub limit reset " + statusLocalTime(reset), "1 failed owner, 2 failed repos, 3 skipped repos", "Last poll " + statusLocalTime(now)}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("degraded health labels = %v, want %v", got, want)
 	}
@@ -2339,7 +2342,7 @@ func TestClosedTrayDaemonHealth(t *testing.T) {
 		{"ready with poll issues", &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &now, PollSummary: issue}, StateBusy, []string{
 			counts,
 			"GitHub limit reset " + statusLocalTime(reset),
-			"Failed owners: 0, failed repos: 2, skipped repos: 3",
+			"2 failed repos, 3 skipped repos",
 			"Last poll " + statusLocalTime(now),
 		}},
 	} {
@@ -2416,7 +2419,7 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	d.Findings[0].Path = "internal/tray/view.go"
 	d.Findings[0].StartLine = 10
 	d.Findings[0].EndLine = 25
-	d.Findings[0].Severity = finding.SeverityHigh
+	d.Findings[0].Severity = finding.SeverityError
 	d.Findings[0].Scenario = "When user clicks publish twice"
 	d.Findings[0].Evidence = []finding.Ref{{Path: "internal/tray/view.go", StartLine: 12, EndLine: 18, Note: "missing guard"}}
 	d.Findings[0].Example = "if busy { return }"
@@ -2523,7 +2526,7 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 
 	m.SetActivePage(PageRuns)
 	m.enqueueAdvOpen = true
-	for qf := 0; qf < 5; qf++ {
+	for qf := 0; qf <= queueFilterHistory; qf++ {
 		m.queueFilter = qf
 		_ = ui.Render(m.View, 1180, 760, 1)
 	}
@@ -2911,7 +2914,7 @@ func TestAutoPostConfirmation(t *testing.T) {
 	}
 	click("cfgAutoPost")
 	wait()
-	for _, label := range []string{"@service-bot", "team/watched", "discover-org", m.Text("whoReq"), m.Text("cfgAutoPostWarning"), m.Text("cfgAutoPostDiscovered"), m.Text("cfgAutoPostExisting")} {
+	for _, label := range []string{"@service-bot", "team/watched", "discover-org", m.Text("ruleActiveSummary"), m.Text("cfgAutoPostWarning"), m.Text("cfgAutoPostDiscovered"), m.Text("cfgAutoPostExisting")} {
 		if !tester.HasText(label) {
 			t.Errorf("missing confirmation detail %q", label)
 		}
@@ -3611,7 +3614,8 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 	}
 	m.SetConfigSubPage(ConfigSubUI)
 	onlineView.Frame()
-	if !onlineView.HasText("0.2.0 · API v2") {
+	wantVer := fmt.Sprintf("0.2.0 · API v%d", api.APIVersion)
+	if !onlineView.HasText(wantVer) {
 		t.Fatalf("online ConfigSubUI missing service version: %v", onlineView.Texts())
 	}
 
@@ -3621,7 +3625,7 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 	if !offlineView.HasText(m.Text("serviceOffline")) {
 		t.Fatalf("offline ConfigSubUI missing offline label %q: %v", m.Text("serviceOffline"), offlineView.Texts())
 	}
-	if offlineView.HasText("0.2.0 · API v2") {
+	if offlineView.HasText(wantVer) {
 		t.Fatalf("offline ConfigSubUI should not show version label: %v", offlineView.Texts())
 	}
 }

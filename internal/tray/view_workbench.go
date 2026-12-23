@@ -62,7 +62,7 @@ func (m *Model) returnToList() {
 func activeRunCount(_ []engine.AttemptView, prs []engine.PRView) int {
 	count := 0
 	for _, view := range prs {
-		if matchesQueueFilter(view, queueFilterActive) {
+		if matchesQueueFilter(view, queueFilterRunning) || matchesQueueFilter(view, queueFilterWaiting) {
 			count++
 		}
 	}
@@ -106,6 +106,10 @@ func (m *Model) detailGroupsForMode(mode int, groups, filtered []RepoGroup, atte
 }
 
 func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary, access []gh.RepoAccess) {
+	if b := m.batchSnapshot(); b.Open {
+		m.batchView(c, b)
+		return
+	}
 	width, _ := c.Size()
 	if m.notificationView() != nil {
 		m.setManualReviewOpen(false)
@@ -126,6 +130,12 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 						m.workbenchTabs(c, len(attention))
 						if m.WBMode() != mode {
 							return
+						}
+						if b := m.batchSnapshot(); b.reopenable() {
+							if uiButtonSmall(c, m.Text(b.reopenLabelKey()), btnSecondary).AlignSelf(ui.Start).Clicked() {
+								m.showBatch(true)
+								c.Invalidate()
+							}
 						}
 						ui.Scroll(c).Grow(1).MinHeight(0).Key("empty-review").Children(func() {
 							ui.Column(c).FillWidth().Children(func() {
@@ -394,7 +404,7 @@ func (m *Model) manualReview(c *ui.Context) {
 									armedNow = true
 								}
 								if uiButtonSmall(c, m.Text("navRuns"), btnSecondary).Clicked() {
-									m.queueFilter = 0
+									m.queueFilter = queueFilterAll
 									m.setManualReviewOpen(false)
 									m.navigate(navRuns)
 									c.Invalidate()
