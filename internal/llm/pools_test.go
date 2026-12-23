@@ -124,6 +124,8 @@ func TestParseRetryAfterAndHTTPPost(t *testing.T) {
 		{name: "invalid header", header: http.Header{"Retry-After": {"not-a-date"}}, want: 0},
 		{name: "retry-after-ms", header: http.Header{"Retry-After-Ms": {"2500"}}, want: 2500 * time.Millisecond},
 		{name: "retry-after takes precedence over ms", header: http.Header{"Retry-After": {"7"}, "Retry-After-Ms": {"2500"}}, want: 7 * time.Second},
+		{name: "zero retry-after falls back to ms", header: http.Header{"Retry-After": {"0"}, "Retry-After-Ms": {"300"}}, want: 300 * time.Millisecond},
+		{name: "invalid retry-after falls back to ms", header: http.Header{"Retry-After": {"soon"}, "Retry-After-Ms": {"300"}}, want: 300 * time.Millisecond},
 	}
 	for _, tc := range cases {
 		if got := parseRetryAfter(tc.header, now); got != tc.want {

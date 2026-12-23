@@ -214,15 +214,12 @@ func parseRetryAfter(header http.Header, now time.Time) time.Duration {
 			if seconds > 0 && seconds <= math.MaxInt64/uint64(time.Second) {
 				return time.Duration(seconds) * time.Second
 			}
-			return 0
-		}
-		if date, err := http.ParseTime(text); err == nil && date.After(now) {
+		} else if date, err := http.ParseTime(text); err == nil && date.After(now) {
 			d := date.Sub(now)
 			if date.Equal(now.Add(d)) {
 				return d
 			}
 		}
-		return 0
 	}
 	if msText := strings.TrimSpace(header.Get("Retry-After-Ms")); msText != "" {
 		if ms, err := strconv.ParseUint(msText, 10, 64); err == nil && ms > 0 && ms <= math.MaxInt64/uint64(time.Millisecond) {

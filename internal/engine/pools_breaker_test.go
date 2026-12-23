@@ -233,3 +233,59 @@ func TestSingleModelTransientFailureCountsOnceTowardBreaker(t *testing.T) {
 		t.Fatal("breaker should open after 3rd transient failure")
 	}
 }
+
+func TestIncompleteDraftDoesNotResetEndpointBreaker(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Watch.Limits.PerHour = 20
+	h.cfg.Watch.Limits.PerDay = 100
+	h.cfg.Model = "p1/flaky"
+	h.watcher.results = []watch.Result{
+		{
+			Me:      "me",
+			Outcome: &watch.PollOutcome{},
+			Repos: []watch.RepoPulls{
+				{Repo: "o/r1", Owner: "o", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+				{Repo: "o/r2", Owner: "o", RepoName: "r2", Pulls: []gh.Pull{openPull(2, "me", "h2")}},
+				{Repo: "o/r3", Owner: "o", RepoName: "r3", Pulls: []gh.Pull{openPull(3, "me", "h3")}},
+				{Repo: "o/r4", Owner: "o", RepoName: "r4", Pulls: []gh.Pull{openPull(4, "me", "h4")}},
+			},
+		},
+	}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+
+	// 2 transient failures leave breaker closed (threshold=3).
+	for range 2 {
+		att := h.awaitStarted()
+		h.finishAndWait(att.ID, ExecResult{
+			Model: "p1/flaky",
+			Err:   &llm.HTTPError{StatusCode: 429, Body: "rate limited"},
+		})
+	}
+	if !h.engine.IsEndpointHealthy("p1/flaky") {
+		t.Fatal("p1/flaky should remain healthy after 2 failures")
+	}
+
+	// An incomplete draft must NOT clear the 2 accumulated transient failures.
+	att3 := h.awaitStarted()
+	partial := draftFor(att3.PR.Owner, att3.PR.Repo, att3.PR.Number, att3.Head)
+	partial.IncompleteDirections = []string{"2. edge"}
+	h.finishAndWait(att3.ID, ExecResult{Model: "p1/flaky", Draft: partial})
+	if !h.engine.IsEndpointHealthy("p1/flaky") {
+		t.Fatal("p1/flaky should still be healthy after partial draft")
+	}
+
+	// A 3rd transient failure must now open the breaker.
+	att4 := h.awaitStarted()
+	h.finishAndWait(att4.ID, ExecResult{
+		Model: "p1/flaky",
+		Err:   &llm.HTTPError{StatusCode: 503, Body: "overloaded"},
+	})
+	if h.engine.IsEndpointHealthy("p1/flaky") {
+		t.Fatal("p1/flaky breaker should open on 3rd transient failure after incomplete draft")
+	}
+}
