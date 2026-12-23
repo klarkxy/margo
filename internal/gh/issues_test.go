@@ -120,3 +120,45 @@ func TestGetIssueRecentDiscussion(t *testing.T) {
 		}
 	}
 }
+
+func TestBodyIssueRefsChineseAndEnglishKeywords(t *testing.T) {
+	body := strings.Join([]string{
+		"关联 #101",
+		"关联#102",
+		"需求：#103",
+		"相关 #104、#105",
+		"修复 #106",
+		"**关联**: #107",
+		"Ref #201",
+		"See #202",
+		"Related to #203, #204",
+		"Part of #205",
+		"Fixes #206 and #207",
+		"plain #301",
+		"关联 https://github.com/o/r/pull/401",
+		"关联 other/r#501",
+		"关联 #99",
+	}, "\n")
+	got := bodyIssueRefs(body, "o", "r", 99)
+	want := []IssueRef{
+		{101, "requirement", "body"},
+		{102, "requirement", "body"},
+		{103, "requirement", "body"},
+		{104, "requirement", "body"},
+		{105, "requirement", "body"},
+		{106, "requirement", "body"},
+		{107, "requirement", "body"},
+		{201, "requirement", "body"},
+		{202, "requirement", "body"},
+		{203, "requirement", "body"},
+		{204, "requirement", "body"},
+		{205, "requirement", "body"},
+		{206, "requirement", "body"},
+		{207, "requirement", "body"},
+		{301, "mention", "body"},
+		{401, "related PR", "body"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got=%+v\nwant=%+v", got, want)
+	}
+}

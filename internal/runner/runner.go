@@ -1469,13 +1469,24 @@ func reviewDiscussions(client *gh.Client, pr *source.PRRef) *tools.Discussions {
 	if client == nil || pr == nil || pr.Number <= 0 {
 		return nil
 	}
-	bodies := make(map[int]gh.DiscussionComment)
+	bodies := make(map[int]gh.DiscussionComment, len(pr.Issues)+1)
+	bodies[pr.Number] = gh.DiscussionComment{Author: pr.Author, Body: pr.Body}
+	var relatedPRs []int
 	for _, issue := range pr.Issues {
-		if issue.ReadError == "" && (issue.Relation == "closing" || issue.Relation == "requirement") {
+		if issue.ReadError != "" || issue.Number == pr.Number {
+			continue
+		}
+		switch issue.Relation {
+		case "", "closing", "requirement", "mention", "related PR":
 			bodies[issue.Number] = gh.DiscussionComment{Author: issue.Author, Body: issue.Body, CreatedAt: issue.CreatedAt, UpdatedAt: issue.UpdatedAt}
+			if issue.Relation == "related PR" {
+				relatedPRs = append(relatedPRs, issue.Number)
+			}
 		}
 	}
-	return tools.NewDiscussions(client, pr.Owner, pr.Repo, pr.Number, bodies)
+	d := tools.NewDiscussions(client, pr.Owner, pr.Repo, pr.Number, bodies)
+	d.MarkPRs(relatedPRs...)
+	return d
 }
 
 func linkedIssues(ctx context.Context, client *gh.Client, pr source.PRRef) ([]source.LinkedIssue, string) {
@@ -1496,12 +1507,10 @@ func linkedIssues(ctx context.Context, client *gh.Client, pr source.PRRef) ([]so
 			item.Title, item.State, item.Author = issue.Title, issue.State, issue.Author
 			item.CreatedAt, item.UpdatedAt = issue.CreatedAt, issue.UpdatedAt
 			item.CommentCount, item.DiscussionError = issue.CommentCount, issue.DiscussionError
+			item.Body = issue.Body
 			if issue.IsPR {
 				item.Relation = "related PR"
 				return
-			}
-			if item.IsRequirement() {
-				item.Body = issue.Body
 			}
 			for _, comment := range issue.Comments {
 				item.Comments = append(item.Comments, source.IssueComment{Author: comment.Author, Body: comment.Body})

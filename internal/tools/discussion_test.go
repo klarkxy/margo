@@ -189,3 +189,178 @@ func TestDiscussionPageContinuity(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscussionPRReviewsAndInlineComments(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/7/reviews":
+			json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 10, "state": "CHANGES_REQUESTED", "body": "Two P1 bugs found", "commit_id": "69f5263", "submitted_at": "2026-12-23T04:00:00Z", "user": map[string]string{"login": "Fei2411"}},
+				{"id": 11, "state": "COMMENTED", "body": "   ", "commit_id": "69f5263", "submitted_at": "2026-12-23T04:01:00Z", "user": map[string]string{"login": "Fei2411"}},
+				{"id": 12, "state": "PENDING", "body": "draft", "commit_id": "69f5263", "user": map[string]string{"login": "me"}},
+			})
+		case "/repos/o/r/pulls/7/comments":
+			json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 20, "pull_request_review_id": 11, "body": "[P1] pauseDepth leaked", "path": "src/core.js", "line": 42, "original_line": 42, "side": "RIGHT", "commit_id": "69f5263", "created_at": "2026-12-23T04:01:00Z", "updated_at": "2026-12-23T04:01:00Z", "user": map[string]string{"login": "Fei2411"}},
+				{"id": 21, "pull_request_review_id": 11, "in_reply_to_id": 20, "body": "Fixed in next commit", "path": "src/core.js", "line": nil, "original_line": 42, "side": "RIGHT", "commit_id": "", "original_commit_id": "69f5263", "created_at": "2026-12-23T04:10:00Z", "updated_at": "2026-12-23T04:10:00Z", "user": map[string]string{"login": "dev"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer s.Close()
+	d := NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, map[int]gh.DiscussionComment{
+		7:  {Author: "dev", Body: "PR description text"},
+		42: {Author: "alice", Body: "Issue body"},
+	})
+	env := Env{Discussions: d}
+
+	got, err := env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res discussionResult
+	if err := json.Unmarshal([]byte(got), &res); err != nil {
+		t.Fatalf("invalid json: %s (%v)", got, err)
+	}
+	if d.Incomplete() || res.Scanned != 3 || res.Matches != 3 || len(res.Entries) != 3 {
+		t.Fatalf("unexpected result: incomplete=%v %+v", d.Incomplete(), res)
+	}
+	if !strings.Contains(res.Coverage, "2 empty review shell(s) skipped") {
+		t.Fatalf("coverage missing skipped shell note: %q", res.Coverage)
+	}
+	if res.Entries[0].URL != "https://github.com/o/r/pull/7#pullrequestreview-10" || res.Entries[0].Kind != "review" || res.Entries[0].State != "CHANGES_REQUESTED" || res.Entries[0].CommitID != "69f5263" {
+		t.Fatalf("bad review entry: %+v", res.Entries[0])
+	}
+	if res.Entries[1].URL != "https://github.com/o/r/pull/7#discussion_r20" || res.Entries[1].Kind != "review_comment" || res.Entries[1].Path != "src/core.js" || res.Entries[1].Line != 42 || res.Entries[1].Outdated {
+		t.Fatalf("bad inline entry: %+v", res.Entries[1])
+	}
+	if res.Entries[2].InReplyTo != 20 || res.Entries[2].Line != 42 || !res.Entries[2].Outdated || res.Entries[2].CommitID != "69f5263" {
+		t.Fatalf("bad outdated reply entry: %+v", res.Entries[2])
+	}
+
+	// Keyword filters match path and state too.
+	byPath, err := env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews","keyword":"src/core.js"}`))
+	if err != nil || !strings.Contains(byPath, `"matches":2`) {
+		t.Fatalf("path keyword filter failed: %s %v", byPath, err)
+	}
+	byState, err := env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews","keyword":"changes_requested"}`))
+	if err != nil || !strings.Contains(byState, `"matches":1`) {
+		t.Fatalf("state keyword filter failed: %s %v", byState, err)
+	}
+
+	// Reviews refused on non-PR issue.
+	refused, err := env.readDiscussion(context.Background(), json.RawMessage(`{"number":42,"kind":"reviews"}`))
+	if err != nil || json.Valid([]byte(refused)) || !strings.Contains(refused, "Only pull requests have reviews") {
+		t.Fatalf("expected non-PR reviews refusal, got %q (%v)", refused, err)
+	}
+
+	// PR body works when populated, and gives non-opaque guidance when bodies is nil.
+	prBody, err := env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"body"}`))
+	if err != nil || !strings.Contains(prBody, "PR description text") || !strings.Contains(prBody, "Pull request description only") {
+		t.Fatalf("unexpected PR body result: %q (%v)", prBody, err)
+	}
+	noBody := Env{Discussions: NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, nil)}
+	guidance, err := noBody.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"body"}`))
+	if err != nil || !strings.Contains(guidance, "kind=comments or kind=reviews") {
+		t.Fatalf("unexpected PR body fallback guidance: %q (%v)", guidance, err)
+	}
+}
+
+func TestDiscussionPRReviewsPartialFailureAndPagination(t *testing.T) {
+	t.Run("partial failure keeps available side", func(t *testing.T) {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/repos/o/r/pulls/7/reviews" {
+				http.Error(w, "denied", http.StatusForbidden)
+				return
+			}
+			json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 99, "body": "inline finding", "path": "a.go", "line": 10, "user": map[string]string{"login": "bob"}},
+			})
+		}))
+		defer s.Close()
+		d := NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, nil)
+		got, err := (Env{Discussions: d}).readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var res discussionResult
+		if err := json.Unmarshal([]byte(got), &res); err != nil {
+			t.Fatalf("expected JSON on partial success: %s", got)
+		}
+		if !d.Incomplete() || len(res.Entries) != 1 || !strings.Contains(res.Coverage, "Review summaries unavailable (permission denied)") {
+			t.Fatalf("incomplete=%v res=%+v", d.Incomplete(), res)
+		}
+	})
+
+	t.Run("both fail marks incomplete", func(t *testing.T) {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer s.Close()
+		d := NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, nil)
+		got, err := (Env{Discussions: d}).readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews"}`))
+		if err != nil || !d.Incomplete() || !strings.Contains(got, "reviews page 1 unavailable (unavailable)") {
+			t.Fatalf("incomplete=%v got=%q err=%v", d.Incomplete(), got, err)
+		}
+	})
+
+	t.Run("skips exhausted reviews stream on page 2 and advances when all shells", func(t *testing.T) {
+		var reviewCalls, commentCalls atomic.Int32
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			page := r.URL.Query().Get("page")
+			switch r.URL.Path {
+			case "/repos/o/r/pulls/7/reviews":
+				reviewCalls.Add(1)
+				if page == "1" {
+					// 20 empty COMMENTED shells -> raw length 20 still triggers next_page=2.
+					rows := make([]map[string]any, 20)
+					for i := range rows {
+						rows[i] = map[string]any{"id": i + 1, "state": "COMMENTED", "body": ""}
+					}
+					json.NewEncoder(w).Encode(rows)
+					return
+				}
+				json.NewEncoder(w).Encode([]map[string]any{
+					{"id": 21, "state": "CHANGES_REQUESTED", "body": "real review on page 2", "user": map[string]string{"login": "alice"}},
+				})
+			case "/repos/o/r/pulls/7/comments":
+				commentCalls.Add(1)
+				if page == "1" {
+					json.NewEncoder(w).Encode([]map[string]any{
+						{"id": 101, "body": "only comment", "path": "x.go", "line": 1, "user": map[string]string{"login": "bob"}},
+					})
+					return
+				}
+				t.Errorf("should not fetch comments page 2 when page 1 had < 20 comments")
+				json.NewEncoder(w).Encode([]map[string]any{})
+			}
+		}))
+		defer s.Close()
+		d := NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, nil)
+		env := Env{Discussions: d}
+		p1Raw, err := env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews","page":1}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p1 discussionResult
+		if err := json.Unmarshal([]byte(p1Raw), &p1); err != nil || p1.NextPage != 2 || len(p1.Entries) != 1 {
+			t.Fatalf("p1=%+v raw=%s", p1, p1Raw)
+		}
+		p2Raw, err := env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews","page":2}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p2 discussionResult
+		if err := json.Unmarshal([]byte(p2Raw), &p2); err != nil || p2.NextPage != 0 || len(p2.Entries) != 1 || p2.Entries[0].Text != "real review on page 2" {
+			t.Fatalf("p2=%+v raw=%s", p2, p2Raw)
+		}
+		if d.Incomplete() {
+			t.Fatal("stable review pagination unexpectedly marked incomplete")
+		}
+		// Page 1 fetched reviews(1) + comments(1); page 2 fetched reviews(2) + rechecked reviews(1), skipped comments(2).
+		if reviewCalls.Load() != 3 || commentCalls.Load() != 1 {
+			t.Fatalf("reviewCalls=%d commentCalls=%d", reviewCalls.Load(), commentCalls.Load())
+		}
+	})
+}

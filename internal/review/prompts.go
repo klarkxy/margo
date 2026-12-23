@@ -202,8 +202,19 @@ func renderPullRequest(pr *source.PRRef) string {
 	} else if runes := []rune(body); len(runes) > prDescriptionRunes {
 		body = string(runes[:prDescriptionRunes]) + "\n\n[description truncated]"
 	}
-	out := fmt.Sprintf("## Pull request\n\nTitle: %s\nAuthor: %s\n\nDescription:\n\n%s", pr.Title, pr.Author, body)
-	return out + issueCatalog(pr)
+	var out strings.Builder
+	out.WriteString("## Pull request\n\n")
+	if pr.Number > 0 {
+		if pr.Owner != "" && pr.Repo != "" {
+			fmt.Fprintf(&out, "PR #%d (%s/%s)\n", pr.Number, pr.Owner, pr.Repo)
+		} else {
+			fmt.Fprintf(&out, "PR #%d\n", pr.Number)
+		}
+	} else if pr.Owner != "" && pr.Repo != "" {
+		fmt.Fprintf(&out, "Repository: %s/%s\n", pr.Owner, pr.Repo)
+	}
+	fmt.Fprintf(&out, "Title: %s\nAuthor: %s\n\nDescription:\n\n%s", pr.Title, pr.Author, body)
+	return out.String() + issueCatalog(pr)
 }
 
 const catalogRunes = 18000

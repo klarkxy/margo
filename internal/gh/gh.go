@@ -963,13 +963,16 @@ var inlineCodePattern = regexp.MustCompile("`+[^`]*`+")
 
 var githubRefLink = regexp.MustCompile(`(?i)\[[^\]\n]*\]\((https://github\.com/[^/\s]+/[^/\s]+/(?:issues|pull)/[0-9]+)[^\s)]*\)`)
 
-var closingKeyword = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b:?[ \t]+$`)
+var requirementKeyword = regexp.MustCompile(`(?i)(?:\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?|ref(?:s|erence[sd]?)?|see(?:\s+also)?|related(?:\s+to)?|relates\s+to|part\s+of|tracks?|implements?|addresses?)\b(?:[ \t]+issue)?[ \t]*[*_]*(?:[:：][ \t]*|[ \t]+)|(?:关联|需求|相关(?:需求|问题)?|修复|解决|关闭|对应|跟踪)(?:[ \t]*issue)?[ \t]*[*_]*[:：]?[ \t]*)$`)
+
+var requirementListSeparator = regexp.MustCompile(`(?i)^[ \t]*(?:[,，、&]|and|和)[ \t]*$`)
 
 func bodyIssueRefs(body, owner, repo string, self int) []IssueRef {
 	body = githubRefLink.ReplaceAllString(stripCodeSpans(body), "$1")
 	matches := issueRefPattern.FindAllStringSubmatchIndex(body, -1)
 	var out []IssueRef
 	previous := 0
+	lastWasReq := false
 	for _, m := range matches {
 		prefix := body[previous:m[0]]
 		previous = m[1]
@@ -986,28 +989,33 @@ func bodyIssueRefs(body, owner, repo string, self int) []IssueRef {
 			if m[0] > 0 {
 				prev := body[m[0]-1]
 				if prev >= 'a' && prev <= 'z' || prev >= 'A' && prev <= 'Z' || prev >= '0' && prev <= '9' || prev == '&' || prev == '/' {
+					lastWasReq = false
 					continue
 				}
 			}
 			sameRepo = true
 			numberText = body[m[14]:m[15]]
 			if len(numberText) > 1 && numberText[0] == '0' {
+				lastWasReq = false
 				continue
 			}
 		}
 		if !sameRepo {
+			lastWasReq = false
 			continue
 		}
 		n, err := parsePositiveInt(numberText)
 		if err != nil || n == self {
+			lastWasReq = false
 			continue
 		}
 		relation := "mention"
 		if m[2] >= 0 && strings.EqualFold(body[m[5]+1:m[6]-1], "pull") {
 			relation = "related PR"
-		} else if closingKeyword.MatchString(prefix) {
+		} else if requirementKeyword.MatchString(prefix) || (lastWasReq && requirementListSeparator.MatchString(prefix)) {
 			relation = "requirement"
 		}
+		lastWasReq = relation == "requirement"
 		out = append(out, IssueRef{Number: n, Relation: relation, Source: "body"})
 	}
 	return out
