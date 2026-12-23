@@ -350,3 +350,59 @@ func TestAssessmentSanitizerFixedPointURLAndProsePreservation(t *testing.T) {
 		t.Fatalf("code span lost surrounding identifier: %q", codeMD)
 	}
 }
+
+func TestAssessmentSanitizerStripsPipelineHandoffProseWithoutOverstripping(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "zh trailing handoff clause",
+			in:   "该改动边界清晰，但仍需由后续审查用具体输入核对。",
+			want: "该改动边界清晰。",
+		},
+		{
+			name: "zh standalone handoff sentence dropped",
+			in:   "需要由后续审查用具体输入核对。",
+			want: "",
+		},
+		{
+			name: "zh middle handoff sentence no double period",
+			in:   "该改动边界清晰。具体边界条件需要由后续审查用具体输入核对。对外接口保持兼容。",
+			want: "该改动边界清晰。对外接口保持兼容。",
+		},
+		{
+			name: "en trailing handoff clause",
+			in:   "The layer boundary is clean; edge cases should be verified by downstream reviewers.",
+			want: "The layer boundary is clean.",
+		},
+		{
+			name: "en middle handoff sentence no double period",
+			in:   "The layer boundary is clean. Left for subsequent reviewers to confirm. Public API is unchanged.",
+			want: "The layer boundary is clean. Public API is unchanged.",
+		},
+		{
+			name: "en standalone handoff dropped",
+			in:   "This needs to be checked by downstream reviewers with concrete inputs.",
+			want: "",
+		},
+		{
+			name: "preserves legitimate zh reviewer domain prose",
+			in:   "该改动将 `direction reviewer` 的并发限制移至 `WorkerPool` 层，避免后续审查阶段竞争锁。",
+			want: "该改动将 `direction reviewer` 的并发限制移至 `WorkerPool` 层，避免后续审查阶段竞争锁。",
+		},
+		{
+			name: "preserves legitimate en reviewer domain prose",
+			in:   "Moves downstream reviewer scheduling into `WorkerPool` and keeps `后续审查` prompt rules intact.",
+			want: "Moves downstream reviewer scheduling into `WorkerPool` and keeps `后续审查` prompt rules intact.",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SanitizeAssessmentDirection(tc.in); got != tc.want {
+				t.Fatalf("SanitizeAssessmentDirection(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
