@@ -36,7 +36,9 @@ type SnapshotBackend interface {
 	ReadBase(context.Context, string) (FileBlob, error)
 	PreloadBase(context.Context, []string) map[string]error
 	FindFiles(context.Context, string) ([]string, error)
+	FindBaseFiles(context.Context, string) ([]string, error)
 	Grep(context.Context, GrepRequest) ([]GrepMatch, error)
+	GrepBase(context.Context, GrepRequest) ([]GrepMatch, error)
 	GitLog(context.Context, string, int) (string, error)
 	Blame(context.Context, string, int, int) (string, error)
 }

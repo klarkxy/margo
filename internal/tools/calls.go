@@ -409,7 +409,11 @@ func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, erro
 }
 
 func (env Env) findFiles(ctx context.Context, raw json.RawMessage) (string, error) {
-	lines, deps, err := env.queryFiles(ctx, raw)
+	q, err := parseFindArgs(raw)
+	if err != nil {
+		return "", err
+	}
+	lines, deps, err := env.queryFilesParsed(ctx, q)
 	if err != nil {
 		return "", err
 	}
@@ -424,6 +428,9 @@ func (env Env) findFiles(ctx context.Context, raw json.RawMessage) (string, erro
 	result := strings.Join(lines, "\n")
 	if result != "" {
 		result += "\n"
+	}
+	if q.Base {
+		result = baseFindPrefix(env.baseRevision()) + result
 	}
 	return capOutput(result, env.cap()), nil
 }
@@ -452,6 +459,7 @@ type grepOptions struct {
 	ignoreCase bool
 	mode       string
 	offset     int
+	base       bool
 }
 
 type grepArgs struct {
@@ -462,6 +470,7 @@ type grepArgs struct {
 	IgnoreCase *bool  `json:"ignore_case"`
 	Mode       string `json:"mode"`
 	Offset     *int   `json:"offset"`
+	Base       *bool  `json:"base"`
 }
 
 func parseGrepArgs(raw json.RawMessage) (grepOptions, []string, error) {
@@ -524,6 +533,9 @@ func parseGrepArgs(raw json.RawMessage) (grepOptions, []string, error) {
 			v = 0
 		}
 		o.offset = v
+	}
+	if a.Base != nil {
+		o.base = *a.Base
 	}
 	return o, notes, nil
 }
