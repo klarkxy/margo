@@ -1,6 +1,6 @@
 # P09 paired investigation results
 
-**Keep PTC opt-in (default off).** All 120 committed live model samples ([seeded `samples.jsonl`](samples.jsonl), 56 samples; [autonomous `samples_autonomous.jsonl`](samples_autonomous.jsonl), 64 samples), the offline evidence matrix, and the Windows and WSL Linux worker probes below were run on public `origin/master` commit `d458402b1948e88d0a2ce6685959a5d04de5e6e8` plus these evaluation updates.
+**Keep PTC opt-in (default off).** All 128 committed live model samples ([seeded `samples.jsonl`](samples.jsonl), 56 samples; [autonomous `samples_autonomous.jsonl`](samples_autonomous.jsonl), 64 samples; [autonomous `grok-4.7` spot-check `samples_autonomous_grok_spotcheck.jsonl`](samples_autonomous_grok_spotcheck.jsonl), 8 samples), the offline evidence matrix, and the Windows and WSL Linux worker probes below were run on public `origin/master` commit `d458402b1948e88d0a2ce6685959a5d04de5e6e8` plus these evaluation updates.
 
 In controlled seeded investigations where `run_code` executes multi-step scripts, PTC preserved defect recall and evidence reproducibility (`24/24` found and reproduced, `4/4` false claims withdrawn, `0` false positives) and filtered `50,684` internal host bytes inside the worker, yet used slightly more model turns (`57` vs `56`), uncached input tokens (`46,963` vs `40,835`, `+15.0%`), output tokens (`6,745` vs `6,183`, `+9.1%`), model-visible bytes (`33,609` vs `31,991`, `+5.1%`), total time (`169.4 s` vs `165.8 s`), and p95 latency (`13,568 ms` vs `12,939 ms`). Post-script native verification reads occurred in `16/20` script samples (`42` native read-back calls), offsetting worker filtering. In autonomous unseeded runs on the same repository under the production `prompts/ptc.md` instructions, `magpie/remote-magpie/group/deepseek-v4.1-flash` invoked `run_code` `0/32` times (and a 2-case `magpie/auto/grok-4.7` spot-check on `callers` and `middle` invoked `run_code` `0/4` times), preserving quality (`28/28` recall, `0` false positives, `0/4` false withdrawals on `recheck_valid`) while paying isolation probe overhead (`69-698 ms` in-test) without autonomous script execution. Keep native tools as the default path, retain `--ptc=false --fresh` for immediate rollback, and revisit default enablement only after larger unguided multi-file PR reviews show genuine autonomous `run_code` adoption, net token and tail-latency savings, and zero recall or withdrawal regressions.
 
@@ -50,7 +50,7 @@ Model: `magpie/remote-magpie/group/deepseek-v4.1-flash`. All `64/64` samples val
 | Script fault | 15/15 | 11450/7905 | 26240/24832 | 3063/2020 | 51066/93778 | 17403/58190 | 39(38)/18(18) | 0 | 8339/4185 |
 | All | 104/94 | 61695/47061 | 175360/180864 | 15778/12580 | 335470/330120 | 19282/19131 | 179(177)/123(123) | 0 | 57481/44892 |
 
-- **Zero autonomous `run_code` adoption**: Under the production `prompts/ptc.md` guidance, `deepseek-v4.1-flash` chose native tools in `32/32` `P` samples (`0` scripts, `0` host calls, `0` internal bytes, `0` script errors, `0` fallbacks). A supplementary autonomous spot-check with `magpie/auto/grok-4.7` on the two largest filtering cases (`callers` and `middle`, 8 samples total: 4 `N`, 4 `P`, all `8/8` valid and `8/8` reproduced) likewise recorded `0/4` `run_code` calls. Because `scripts=0`, the lower turn/token totals on `P` in the autonomous table reflect stochastic model sampling variance and prompt wording rather than JavaScript worker execution and must not be attributed to PTC execution savings.
+- **Zero autonomous `run_code` adoption**: Under the production `prompts/ptc.md` guidance, `deepseek-v4.1-flash` chose native tools in `32/32` `P` samples (`0` scripts, `0` host calls, `0` internal bytes, `0` script errors, `0` fallbacks). A supplementary 2-case autonomous spot-check with `magpie/auto/grok-4.7` on the two largest filtering cases (`callers` and `middle`; 8 committed samples in [`samples_autonomous_grok_spotcheck.jsonl`](samples_autonomous_grok_spotcheck.jsonl): 4 `N`, 4 `P`, all `8/8` valid and `8/8` reproduced) likewise recorded `0/4` `run_code` calls. Because `scripts=0`, the lower turn/token totals on `P` in the autonomous table reflect stochastic model sampling variance and prompt wording rather than JavaScript worker execution and must not be attributed to PTC execution savings.
 - **Cold vs warm split (16 samples per cell)**: `N cold` used 47 turns, 26,674 uncached, 72,192 cache-read, 6,220 output, 149,104 ms; `N warm` used 57 turns, 35,021 uncached, 103,168 cache-read, 9,558 output, 186,366 ms. `P cold` used 47 turns, 21,650 uncached, 89,088 cache-read, 6,176 output, 141,344 ms; `P warm` used 47 turns, 25,411 uncached, 91,776 cache-read, 6,404 output, 188,776 ms.
 - **Quality and false-withdrawal risk**: Both arms found and reproduced `4/4` on all seven positive cases (`28/28` overall), withdrew the false claim `4/4` on `recheck`, retained the valid claim `4/4` on `recheck_valid` (`0/4` false withdrawals per arm), and produced `0` false positives. Exact repeated native calls or `read_result` occurred in `0/32` `N` samples and `1/32` `P` samples (`fallback` cold run 2). Later-turn native follow-up reads occurred in `24/32` `N` samples (`80` calls) and `18/32` `P` samples (`41` calls). Isolation probe overhead across the 32 `P` samples was `69,340` to `697,775` us (median `175,693` us).
 
@@ -60,7 +60,7 @@ Model: `magpie/remote-magpie/group/deepseek-v4.1-flash`. All `64/64` samples val
 - **Why**:
   1. When scripts actually run (seeded protocol), worker filtering does not yet translate into net turn, token, visible-byte, or latency savings because post-script native read-back (`16/20` script samples, `42` calls) and prompt/probe overhead exceed the bytes filtered on small-to-medium files.
   2. When left unguided (autonomous protocol), both tested models (`deepseek-v4.1-flash` and `grok-4.7` spot-check) relied exclusively on #310's native parallel reads and pagination (`0` `run_code` calls), so enabling PTC by default would add isolation-probe overhead and tool-catalog bytes without delivering autonomous script savings.
-  3. Quality stayed clean across all 120 samples (`0` missed targets, `0` false positives, `0` false withdrawals), and offline isolation, cancellation, budget, and rollback checks pass on both Windows and Linux. Treat any future recall drop or false withdrawal as an independent blocker even if average cost decreases; keep `--ptc=false --fresh` for immediate rollback.
+  3. Quality stayed clean across all 128 samples (`0` missed targets, `0` false positives, `0` false withdrawals), and offline isolation, cancellation, budget, and rollback checks pass on both Windows and Linux. Treat any future recall drop or false withdrawal as an independent blocker even if average cost decreases; keep `--ptc=false --fresh` for immediate rollback.
 - **Explicitly unmeasured gaps (no estimates reported)**:
   - **Spontaneous script-generation cost, spontaneous JS error rate, and spontaneous error-recovery rate**: Unmeasured because autonomous models issued `0` `run_code` calls on this synthetic repository; measuring these requires a larger multi-file PR corpus where native reads hit pagination/context pressure enough to motivate autonomous scripting.
   - **Full multi-agent live PR review quality**: End-to-end multi-finding recall, precision, and false-withdrawal rates on real multi-file PRs remain unmeasured.
@@ -99,7 +99,7 @@ Write-Output "run1=$($runStatus[0]) run2=$($runStatus[1]) summary=$summaryStatus
 if ($summaryStatus -or ($runStatus -ne 0)) { throw "inspect .p09/run*.txt" }
 ```
 
-To rerun the live autonomous unseeded protocol (8 cases including `recheck_valid`) with the built client:
+To rerun the live autonomous unseeded protocol (8 cases including `recheck_valid`) with the built client, and optionally the 2-case `grok-4.7` spot-check (`samples_autonomous_grok_spotcheck.jsonl`):
 
 ```powershell
 $ErrorActionPreference='Stop'
@@ -113,6 +113,9 @@ python eval/ptc/summarize.py --cases eval/cases/ptc/debits_autonomous.jsonl .p09
 $summaryStatus = $LASTEXITCODE
 Write-Output "auto1=$($runStatus[0]) auto2=$($runStatus[1]) summary=$summaryStatus"
 if ($summaryStatus -or ($runStatus -ne 0)) { throw "inspect .p09/auto*.txt" }
+# Optional 2-case grok-4.7 spot-check (8 samples across callers and middle):
+$env:MARGO_DEBIT_MODEL='magpie/auto/grok-4.7'
+go test ./internal/review -run '^TestDebitAutonomous/(callers|middle)$' -v -count=1 -timeout 10m > ".p09/auto-grok-spotcheck.txt"
 ```
 
 ## Current offline replay (`d458402b`)
@@ -165,9 +168,13 @@ $wslRepo = (wsl wslpath -a ((Get-Location).Path -replace '\\','/')).Trim()
 wsl -e systemd-run --user --wait --pipe --collect --working-directory="$wslRepo" -p Delegate=memory -p DelegateSubgroup=host sh -ec '
   d=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/..
   echo +memory > "$d/cgroup.subtree_control"
-  export MARGO_PTC_CGROUP=$d MARGO_PTC_BINARY=$PWD/.p09/margo MARGO_PTC_OLD=$PWD/.p09/old-linux
-  .p09/worker.test -test.run "^(TestP09|TestReleaseWorker)$" -test.v
+  tmp=$(mktemp -d /tmp/margo-p09-XXXXXX)
+  trap "rm -rf \"$tmp\"" EXIT
+  cp .p09/margo .p09/worker.test "$tmp/"
+  chmod +x "$tmp/margo" "$tmp/worker.test"
+  export MARGO_PTC_CGROUP=$d MARGO_PTC_BINARY="$tmp/margo" MARGO_PTC_OLD=$PWD/.p09/old-linux
+  "$tmp/worker.test" -test.run "^(TestP09|TestReleaseWorker)$" -test.v
   (cd internal/review && ../../.p09/review.test -test.run "^(TestDebitInvestigation|TestDebitAutonomousHarness|TestDeltaEvidence|TestPTC)" -test.v)
   unset MARGO_PTC_CGROUP
-  .p09/worker.test -test.run "^TestP09$/fallback" -test.v'
+  "$tmp/worker.test" -test.run "^TestP09$/fallback" -test.v'
 ```

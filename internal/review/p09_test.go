@@ -579,7 +579,8 @@ func TestDebitAutonomousHarness(t *testing.T) {
 		}
 	}
 	var turn int
-	resumeMock := &routeStreamer{handler: func(llm.Request) []llm.Event {
+	var restoredFromStore bool
+	resumeMock := &routeStreamer{handler: func(req llm.Request) []llm.Event {
 		turn++
 		switch turn {
 		case 1:
@@ -587,7 +588,18 @@ func TestDebitAutonomousHarness(t *testing.T) {
 			done := ev[len(ev)-1]
 			return append(ev[:len(ev)-1], llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 100, Output: 20}}, done)
 		case 2:
-			ev := append([]llm.Event(nil), ptcCall("a2", "read_file", `{"path":"resume.js"}`)...)
+			ev := append([]llm.Event(nil), ptcCall("a2", "run_code", `{"code":"emit(load('r'))"}`)...)
+			done := ev[len(ev)-1]
+			return append(ev[:len(ev)-1], llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 40, CacheRead: 80, Output: 12}}, done)
+		case 3:
+			for _, msg := range req.Messages {
+				for _, p := range msg.Parts {
+					if p.ToolResult != nil && p.ToolResult.ToolUseID == "a2" && !p.ToolResult.IsError && strings.Contains(p.ToolResult.Content, "charge(-7);") {
+						restoredFromStore = true
+					}
+				}
+			}
+			ev := append([]llm.Event(nil), ptcCall("a3", "read_file", `{"path":"resume.js"}`)...)
 			done := ev[len(ev)-1]
 			return append(ev[:len(ev)-1], llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, CacheRead: 100, Output: 15}}, done)
 		default:
@@ -602,8 +614,8 @@ func TestDebitAutonomousHarness(t *testing.T) {
 	if !row.Valid && row.Failure == ptcworker.ErrIsolation.Error() && runtime.GOOS != "windows" && os.Getenv("MARGO_PTC_CGROUP") == "" {
 		t.Skip(row.Failure)
 	}
-	if !row.Valid || !row.Found || !row.Reproduced || row.Turns != 3 || row.Scripts != 1 || row.Native != 1 || row.FollowupReads != 1 || row.PostScriptReads != 1 || row.Usage == nil || row.Usage.UncachedInput != 180 || row.Usage.CacheRead != 250 || row.Usage.Output != 45 {
-		t.Fatalf("unexpected autonomous resume row: %+v usage=%+v", row, row.Usage)
+	if !restoredFromStore || !row.Valid || !row.Found || !row.Reproduced || row.Turns != 4 || row.Scripts != 2 || row.Native != 1 || row.FollowupReads != 1 || row.PostScriptReads != 1 || row.Usage == nil || row.Usage.UncachedInput != 220 || row.Usage.CacheRead != 330 || row.Usage.Output != 57 {
+		t.Fatalf("unexpected autonomous resume row: restored=%v row=%+v usage=%+v", restoredFromStore, row, row.Usage)
 	}
 
 	// Verify false-withdrawal detection on a still-valid prior finding.
