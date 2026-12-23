@@ -63,7 +63,7 @@ func repoRows(saved configForm, watched []string) []repoRow {
 	rows := make([]repoRow, 0, len(names))
 	for key, name := range names {
 		owner, _, _ := strings.Cut(name, "/")
-		row := repoRow{Name: name, Owner: owner, Index: -1, ConfigIndices: index[key], Mode: store.RepoWatchInherit, Status: repoRowNotMatched, Watched: active[key]}
+		row := repoRow{Name: name, Owner: owner, Index: -1, ConfigIndices: index[key], Mode: "", Status: repoRowNotMatched, Watched: active[key]}
 		if len(index[key]) == 1 {
 			row.Index = index[key][0]
 			row.Mode = saved.Repos[row.Index].EffectiveWatchMode()
@@ -113,11 +113,11 @@ func (m *Model) ensureRepoConfig(row repoRow) *store.RepoConfig {
 	return &m.cfgForm.Repos[len(m.cfgForm.Repos)-1]
 }
 
-var repoWatchModes = []string{store.RepoWatchInherit, store.RepoWatchInclude, store.RepoWatchExclude}
+var repoWatchModes = []string{store.RepoWatchInclude, store.RepoWatchExclude}
 
 func repoWatchModeAt(index int) string {
 	if index < 0 || index >= len(repoWatchModes) {
-		return store.RepoWatchInherit
+		return store.RepoWatchInclude
 	}
 	return repoWatchModes[index]
 }

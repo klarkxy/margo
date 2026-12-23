@@ -139,7 +139,11 @@ func resolveModelTarget(ctx context.Context, cfg *store.Config, repoValue, autho
 			i := matches[0]
 			return modelTarget{kind: targetRepo, index: i, label: "repo " + cfg.Repos[i].Name}, nil
 		}
-		cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: repoValue})
+		newEntry := store.RepoConfig{Name: repoValue}
+		if owner, _, ok := strings.Cut(strings.TrimSpace(repoValue), "/"); ok && !cfg.Watch.HasOwner(owner) {
+			newEntry.SetWatchMode(store.RepoWatchInclude)
+		}
+		cfg.Repos = append(cfg.Repos, newEntry)
 		return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + repoValue}, nil
 	}
 	if !isPath {
@@ -158,7 +162,11 @@ func resolveModelTarget(ctx context.Context, cfg *store.Config, repoValue, autho
 		i := matches[0]
 		return modelTarget{kind: targetRepo, index: i, label: "repo " + cfg.Repos[i].Name}, nil
 	}
-	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: repoName})
+	newEntry := store.RepoConfig{Name: repoName}
+	if owner, _, ok := strings.Cut(strings.TrimSpace(repoName), "/"); ok && !cfg.Watch.HasOwner(owner) {
+		newEntry.SetWatchMode(store.RepoWatchInclude)
+	}
+	cfg.Repos = append(cfg.Repos, newEntry)
 	return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + repoName}, nil
 }
 

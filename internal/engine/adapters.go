@@ -73,8 +73,8 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	}
 	checks := replyChecks{client: deps.GitHub, attempt: a, closed: map[int64]bool{}, rejected: map[state.RecheckKey]bool{}, excluded: map[int64]bool{}}
 	req := runner.PRRequest{
-
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
+		Me: a.Me, ReviewersKnown: a.ReviewersKnown, RequestedReviewers: a.RequestedReviewers, HasPostedDraft: a.HasPostedDraft, HasPostedDraftKnown: true,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
 		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
@@ -217,7 +217,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	if p.Book != nil {
 		if draft, derr := p.Book.LoadDraft(draftID); derr == nil {
 			isReply = draft.Reply != nil
-			if !cfg.EffectiveAutoPost(draft.Owner + "/" + draft.Repo) {
+			if !cfg.EffectiveAutoPost(draft.Owner+"/"+draft.Repo) && !cfg.HasAnyRouteAutoPostEnabled() {
 				return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 			}
 			if draft.IsIncomplete() {

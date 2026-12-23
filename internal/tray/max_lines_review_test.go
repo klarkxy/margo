@@ -59,7 +59,7 @@ func TestTooLargeSkipIsNotAnErrorOrRetry(t *testing.T) {
 }
 
 func discoveredRepoRow() repoRow {
-	return repoRow{Name: "org/app", Owner: "org", Index: -1, Mode: store.RepoWatchInherit, Watched: true, Status: repoRowWatchedByOwner}
+	return repoRow{Name: "org/app", Owner: "org", Index: -1, Mode: "", Watched: true, Status: repoRowWatchedByOwner}
 }
 
 func TestRepoEditorMaxLinesUsesCurrentFrameText(t *testing.T) {

@@ -560,7 +560,7 @@ func (e *Engine) closePull(key state.PRKey) error {
 	pr.verificationReason = ""
 	pr.probeRetry = probeRetry{}
 	pr.obs = &policy.Observation{State: "closed"}
-	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed}
+	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed, MatchedRuleIndex: -1}
 	pr.invalidateChecks()
 	pr.cancelDetail()
 	pr.dirty = true

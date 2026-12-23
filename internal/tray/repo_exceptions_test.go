@@ -27,7 +27,7 @@ func TestRepoExceptionsContextAndPreview(t *testing.T) {
 			v := ui.NewTester(func(c *ui.Context) {
 				ui.Column(c).FillWidth().Children(func() { m.configRepoExceptions(c, lightPalette) })
 			}, 480, 1200)
-			if !v.HasText(m.Text("routesEmpty")) || !v.HasText(m.Text("cfgPeopleSec")) || v.HasText(m.Text("runPreviewRole")) || !v.HasText("+ "+m.Text("routeAddToggle")) {
+			if !v.HasText(m.Text("rulesEmptyNew")) || !v.HasText(m.Text("cfgPeopleSec")) || v.HasText(m.Text("runPreviewRole")) || !v.HasText("+ "+m.Text("ruleAddToggleNew")) {
 				t.Fatal(v.Texts())
 			}
 			click(t, v, m.Text("routeTry"))

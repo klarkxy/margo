@@ -39,7 +39,7 @@ func TestDiscovery_T06ConflictIsNotAWinnerOrRemoval(t *testing.T) {
 func TestDiscovery_T08ScopeAndRoundTrip(t *testing.T) {
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
 	for _, owner := range []bool{true, false} {
-		for _, r := range []store.RepoConfig{{WatchMode: "include"}, {WatchMode: "exclude"}, {WatchMode: "inherit"}, {Watch: true}, {Watch: false}} {
+		for _, r := range []store.RepoConfig{{WatchMode: "include"}, {WatchMode: "exclude"}, {Watch: true}, {Watch: false}} {
 			r.Name = " Acme/R "
 			r.Effort = "high"
 			cfg := store.Config{Repos: []store.RepoConfig{r}}
@@ -54,11 +54,12 @@ func TestDiscovery_T08ScopeAndRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			w := New(Options{})
-			if w.Scope(cfg, "acme/r").Watched != (r.Watch || r.WatchMode == "include") {
+			explicitInclude := r.WatchMode == "include" || r.Watch
+			if w.Scope(cfg, "acme/r").Watched != explicitInclude {
 				t.Fatalf("pending: %+v", r)
 			}
 			w.discovered["acme"] = []gh.Repo{{Name: "r"}}
-			want := r.Watch || r.WatchMode == "include" || owner && r.WatchMode != "exclude"
+			want := explicitInclude || (r.WatchMode != "exclude" && owner)
 			targets := w.EffectiveWatchRepos(cfg)
 			if w.Scope(cfg, "ACME/R").Watched != want || (len(targets) == 1) != want || len(targets) > 1 {
 				t.Fatalf("owner=%v %+v: %+v", owner, r, targets)

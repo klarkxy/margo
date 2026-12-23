@@ -34,6 +34,10 @@ func (f *fakeClient) WatchRepos(context.Context) (api.WatchInventory, error) {
 func (f *fakeClient) PreviewWatch(_ context.Context, _ store.Config, revision string) (api.WatchPreview, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.previewCalls++
+	if f.previewErr != nil {
+		return api.WatchPreview{}, f.previewErr
+	}
 	if f.inventory == nil {
 		return api.WatchPreview{}, &api.Error{Status: 404}
 	}
@@ -384,14 +388,14 @@ func TestDiscovery_T21ModePreview(t *testing.T) {
 	if m.cfgForm.NewRepoMode != 0 || m.inheritedRepoReason(m.cfgForm.NewRepoName) != "fork" {
 		t.Fatal("inherit preview must respect fork filtering")
 	}
-	m.cfgForm.NewRepoMode = 2
+	m.cfgForm.NewRepoMode = 1
 	if err := m.addRepoDraft(); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.cfgForm.Repos[0].EffectiveWatchMode(); got != store.RepoWatchExclude {
 		t.Fatalf("watch mode %q", got)
 	}
-	m.undoMode(repoRows(m.cfgForm, nil)[0], store.RepoWatchInherit)
+	m.undoMode(repoRows(m.cfgForm, nil)[0], "")
 	if len(m.cfgForm.Repos) != 0 || f.saveCalls != 0 {
 		t.Fatal("staged undo left a rule or saved")
 	}
@@ -402,7 +406,7 @@ func TestWatchMayExpandRepoAutoPost(t *testing.T) {
 	baseGlobalOff.Watch.AutoPost = false
 	baseGlobalOff.Watch.Owners = []string{"org"}
 	baseGlobalOff.Repos = []store.RepoConfig{
-		{Name: "org/a", WatchMode: store.RepoWatchInherit},
+		{Name: "org/a", WatchMode: store.RepoWatchInclude},
 		{Name: "org/b", WatchMode: store.RepoWatchExclude, AutoPost: boolPtr(true)},
 	}
 
@@ -425,14 +429,14 @@ func TestWatchMayExpandRepoAutoPost(t *testing.T) {
 	// Expanding watch mode on an opt-in repo while global is off requires confirmation.
 	next = baseGlobalOff
 	next.Repos = store.CloneRepos(baseGlobalOff.Repos)
-	next.Repos[1].SetWatchMode(store.RepoWatchInherit)
+	next.Repos[1].SetWatchMode(store.RepoWatchInclude)
 	if !watchMayExpand(baseGlobalOff, next) {
 		t.Fatal("un-excluding an auto_post=true repo must require confirmation")
 	}
 
 	// Adding an owner that owns an auto_post=true repo requires confirmation, unrelated owner does not.
 	baseOwner := store.DefaultConfig()
-	baseOwner.Repos = []store.RepoConfig{{Name: "new-org/app", WatchMode: store.RepoWatchInherit, AutoPost: boolPtr(true)}}
+	baseOwner.Repos = []store.RepoConfig{{Name: "new-org/app", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(true)}}
 	nextMatch := baseOwner
 	nextMatch.Watch.Owners = []string{"new-org"}
 	if !watchMayExpand(baseOwner, nextMatch) {
@@ -484,8 +488,8 @@ func TestRepoAutoPostConfirmationDialogAndScopeDetails(t *testing.T) {
 	}
 	m.syncConfigFormUI()
 	m.cfgForm.Repos = []store.RepoConfig{
-		{Name: "klarkxy/margo", WatchMode: store.RepoWatchInherit, AutoPost: boolPtr(true)},
-		{Name: "klarkxy/ds-dot", WatchMode: store.RepoWatchInherit, AutoPost: boolPtr(false)},
+		{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(true)},
+		{Name: "klarkxy/ds-dot", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(false)},
 	}
 	m.stageConfigEdit()
 

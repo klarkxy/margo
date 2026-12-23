@@ -183,8 +183,8 @@ func TestDiscoveryErrorsAndRefreshLifecycle(t *testing.T) {
 	for _, lang := range []string{"zh", "ja", "en"} {
 		m := NewModel(&fakeClient{})
 		m.status.Language = lang
-		if m.modeLabel("") != m.Text("discovery_config_conflict") {
-			t.Fatal("empty rule incorrectly inherited")
+		if m.modeLabel("") != m.Text("repoOwnerDiscoveredMode") || m.modeLabel("invalid") != m.Text("discovery_config_conflict") {
+			t.Fatal("unexpected mode label for empty or invalid mode")
 		}
 		for _, code := range []string{"primary:timeout", "affiliated:http_403", "primary:rate_limited", "cancelled", "read_failed", "metadata_conflict", "open_pulls", "future_code"} {
 			label := m.discoveryReadError(code)
