@@ -163,6 +163,7 @@ func runCase(ctx context.Context, evalCase Case, repoDir, model, outDir string, 
 	if evalCase.PR != nil {
 		input.PR = &source.PRRef{Title: evalCase.PR.Title, Body: evalCase.PR.Body, Author: evalCase.PR.Author, Issues: evalCase.PR.Issues}
 	}
+	evalCase = normalizeCasePathsAgainstDiff(evalCase, input.Diff)
 	opts.Input = input
 	opts.DebugLogs = logSettings.Debug
 	started := time.Now()

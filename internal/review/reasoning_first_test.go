@@ -33,10 +33,10 @@ func TestReasoningFirstDefaultOffIsByteIdentical(t *testing.T) {
 	if string(rechecksSchemaFor(false)) != string(rechecksSchema()) {
 		t.Fatal("rechecksSchemaFor(false) diverged from default")
 	}
-	if reviewTaskWithOptions(groups[0], 1, true, true, "en", false) != reviewTask(groups[0], 1, true, true, "en") {
+	if reviewTaskWithOptions(groups[0], 1, true, true, "en", "", false) != reviewTask(groups[0], 1, true, true, "en", "") {
 		t.Fatal("reviewTaskWithOptions(false) diverged from default")
 	}
-	if directionTaskWithOptions(dirs, 1, "en", false) != DirectionTask(dirs, 1, "en") {
+	if directionTaskWithOptions(dirs, 1, "en", "", false) != DirectionTask(dirs, 1, "en") {
 		t.Fatal("directionTaskWithOptions(false) diverged from default")
 	}
 	if planTaskWithOptions(input, "", "en", false) != PlanTask(input, "en") {
@@ -81,14 +81,14 @@ func TestReasoningFirstOrderingAndL0L2CachePreservation(t *testing.T) {
 	}
 
 	// Check task prompt JSON examples.
-	rTask := reviewTaskWithOptions(groups[0], 1, true, true, "en", true)
+	rTask := reviewTaskWithOptions(groups[0], 1, true, true, "en", "", true)
 	rJSON := rTask[strings.Index(rTask, "```json"):]
 	if strings.Index(rJSON, `"scenario"`) >= strings.Index(rJSON, `"kind"`) ||
 		strings.Index(rJSON, `"summary"`) >= strings.Index(rJSON, `"verdict"`) {
 		t.Fatalf("reasoning-first review task example wrong order:\n%s", rJSON)
 	}
 
-	dTask := directionTaskWithOptions(dirs, 1, "en", true)
+	dTask := directionTaskWithOptions(dirs, 1, "en", "", true)
 	dJSON := dTask[strings.Index(dTask, "```json"):]
 	if strings.Index(dJSON, `"scenario"`) >= strings.Index(dJSON, `"kind"`) {
 		t.Fatalf("reasoning-first direction task example wrong order:\n%s", dJSON)
@@ -115,7 +115,7 @@ func TestReasoningFirstOrderingAndL0L2CachePreservation(t *testing.T) {
 	}
 
 	// L0-L2 prefix stays 100% byte-identical between baseline and reasoning-first!
-	baseParts := initialParts(common, reviewTaskWithOptions(groups[0], 1, true, true, "en", false))
+	baseParts := initialParts(common, reviewTaskWithOptions(groups[0], 1, true, true, "en", "", false))
 	rfParts := initialParts(common, rTask)
 	if baseParts[0].Text != rfParts[0].Text || baseParts[1].Text != rfParts[1].Text {
 		t.Fatal("L1 or L2 changed when ReasoningFirst toggled")

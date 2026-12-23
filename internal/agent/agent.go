@@ -334,12 +334,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		results := executeCallsWithStreaks(ctx, cfg, messages, calls, streaks)
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
-		compOutcome := compactor.onTurnEnd(ctx, turn, &messages, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens, limitReminderUsed)
-		deltaUsage.Add(compactor.TakeUsage())
 		turnsLeft := cfg.MaxTurns - turn
 		cumAfter := cumulativeUsage()
 		tokenNear := cfg.MaxTokens > 0 && float64(cumAfter.Total()) >= 0.9*float64(cfg.MaxTokens)
-		contextNear := cfg.ContextWindow > 0 && float64(compOutcome.effectivePromptTokens) >= 0.9*float64(cfg.ContextWindow)
 		timeNear := false
 		if cfg.RemainingTime != nil {
 			if rem, total, ok := cfg.RemainingTime(); ok {
@@ -348,6 +345,18 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		} else if hasDeadline {
 			timeNear = time.Until(deadline) <= max(totalTime/5, 2*slowest)
 		}
+		prelimContextNear := cfg.ContextWindow > 0 && float64(lastPromptTokens) >= 0.9*float64(cfg.ContextWindow)
+		searchCheckpoint.recordRound(cfg.Tools, calls)
+		// Apply the search-checkpoint nudge BEFORE compactor.onTurnEnd takes an
+		// async snapshot so background compaction never overwrites the nudge.
+		if searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || timeNear || tokenNear || turnsLeft <= 2 || prelimContextNear) {
+			if searchCheckpoint.apply(&messages, frozenEnd) {
+				stats.SearchCheckpointFired = true
+			}
+		}
+		compOutcome := compactor.onTurnEnd(ctx, turn, &messages, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens, limitReminderUsed)
+		deltaUsage.Add(compactor.TakeUsage())
+		contextNear := cfg.ContextWindow > 0 && float64(compOutcome.effectivePromptTokens) >= 0.9*float64(cfg.ContextWindow)
 		var limitReason StopReason
 		switch {
 		case timeNear:
@@ -359,17 +368,12 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		case turnsLeft <= 2:
 			limitReason = StopReasonTurns
 		}
-		searchCheckpoint.recordRound(cfg.Tools, calls)
 		if !limitReminderUsed && limitReason != StopReasonNone {
 			limitReminderUsed = true
 			stats.LimitReminderFired = true
 			stats.StopReason = limitReason
 			limitReminderActive = true
 			messages = append(messages, llm.TextMessage("user", "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for."))
-		} else if searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive) {
-			if searchCheckpoint.apply(&messages, frozenEnd) {
-				stats.SearchCheckpointFired = true
-			}
 		}
 		emitCheckpoint(turn)
 	}

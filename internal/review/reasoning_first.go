@@ -183,7 +183,8 @@ func directionsSchemaFor(reasoningFirst bool) json.RawMessage {
         "properties": {
           "name": { "type": "string" },
           "focus": { "type": "string" },
-          "questions": { "type": "array", "items": { "type": "string" } }
+          "questions": { "type": "array", "items": { "type": "string" } },
+          "files": { "type": "array", "items": { "type": "string" } }
         }
       }
     },
@@ -224,9 +225,9 @@ func rechecksSchemaFor(reasoningFirst bool) json.RawMessage {
 }`)
 }
 
-func reviewTaskWithOptions(group plan.Group, count int, fullInL2, includeAssessment bool, language string, reasoningFirst bool) string {
+func reviewTaskWithOptions(group plan.Group, count int, fullInL2, includeAssessment bool, language, checklistsSection string, reasoningFirst bool) string {
 	if !reasoningFirst {
-		return reviewTask(group, count, fullInL2, includeAssessment, language)
+		return reviewTask(group, count, fullInL2, includeAssessment, language, checklistsSection)
 	}
 	var fileLines []string
 	for _, p := range group.Paths() {
@@ -250,14 +251,15 @@ func reviewTaskWithOptions(group plan.Group, count int, fullInL2, includeAssessm
 		"GROUP_FILES":         strings.Join(fileLines, "\n"),
 		"GROUP_DIFF":          groupDiff,
 		"ASSESSMENT_SECTION":  assessmentSection,
+		"CHECKLISTS_SECTION":  checklistsSection,
 		"FINDINGS_FORMAT":     findingsFormat,
 		"EMPTY_FINDINGS_NOTE": emptyNote,
 	}))
 }
 
-func directionTaskWithOptions(directions []Direction, index int, language string, reasoningFirst bool) string {
+func directionTaskWithOptions(directions []Direction, index int, language, checklistsSection string, reasoningFirst bool) string {
 	if !reasoningFirst {
-		return DirectionTask(directions, index, language)
+		return directionTask(directions, index, language, checklistsSection)
 	}
 	d := directions[index-1]
 	task := render(template("task-direction.md"), map[string]string{
@@ -267,6 +269,7 @@ func directionTaskWithOptions(directions []Direction, index int, language string
 		"DIRECTION_FOCUS":     d.Focus,
 		"DIRECTION_QUESTIONS": directionQuestions(d),
 		"OTHER_DIRECTIONS":    otherDirections(directions, index),
+		"CHECKLISTS_SECTION":  checklistsSection,
 		"FINDINGS_FORMAT":     reasoningFirstFindingsFormat,
 		"LANGUAGE":            languageName(language),
 	})

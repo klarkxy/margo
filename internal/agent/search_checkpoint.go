@@ -55,17 +55,17 @@ func isReadOnlySearchRound(tools []Tool, calls []*llm.ToolUse) bool {
 		if call == nil {
 			continue
 		}
+		if isKnownReadOnlyToolName(call.Name) {
+			continue
+		}
 		if tool := findTool(tools, call.Name); tool != nil {
 			if ro, ok := tool.(interface{ ReadOnly() bool }); ok {
-				if !ro.ReadOnly() {
-					return false
+				if ro.ReadOnly() {
+					continue
 				}
-				continue
 			}
 		}
-		if !isKnownReadOnlyToolName(call.Name) {
-			return false
-		}
+		return false
 	}
 	return true
 }

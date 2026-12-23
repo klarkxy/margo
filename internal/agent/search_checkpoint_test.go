@@ -365,3 +365,111 @@ func TestSearchCheckpointAnthropicWirePrefixAndRoleAlternation(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchCheckpointCountsReadFilesBatchTool(t *testing.T) {
+	// read_files intentionally does not return ReadOnly()=true for scheduler
+	// concurrency, yet it is a read-only search tool and must count toward the threshold.
+	streamer := &searchCheckpointStreamer{
+		turns: func(turn int, req llm.Request) ([]llm.Event, error) {
+			if turn <= 2 {
+				return toolCallEvents(fmt.Sprintf("rf%d", turn), "read_files", `{}`), nil
+			}
+			return finalTextEvents(`{"findings":[]}`), nil
+		},
+	}
+	res, err := Run(context.Background(), streamer, RunConfig{
+		Model:                 "fake",
+		Tools:                 []Tool{stubSearchTool{name: "read_files", readOnly: false}},
+		MaxTurns:              8,
+		SearchCheckpointAfter: 2,
+	}, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !res.Stats.SearchCheckpointFired {
+		t.Fatal("expected read_files rounds to trigger search checkpoint")
+	}
+	if n := countTextOccurrences(res.Messages, DefaultSearchCheckpointPrompt); n != 1 {
+		t.Fatalf("expected 1 checkpoint prompt, got %d", n)
+	}
+}
+
+type largeSearchTool struct{ out string }
+
+func (l largeSearchTool) Name() string        { return "read_file" }
+func (l largeSearchTool) Description() string { return "read file" }
+func (l largeSearchTool) Schema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)
+}
+func (l largeSearchTool) ReadOnly() bool { return true }
+func (l largeSearchTool) Call(ctx context.Context, args json.RawMessage) (string, error) {
+	return l.out, nil
+}
+
+func TestSearchCheckpointSurvivesSameTurnAsyncCompaction(t *testing.T) {
+	var mu sync.Mutex
+	mainTurn := 0
+	var mainReqs []llm.Request
+
+	streamer := &searchCheckpointStreamer{
+		turns: func(turn int, req llm.Request) ([]llm.Event, error) {
+			if strings.Contains(req.System, "compaction assistant") {
+				return []llm.Event{
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+					{Kind: llm.EventTextDelta, Text: "### Completed\n- Inspected early files"},
+					{Kind: llm.EventDone, StopReason: "end_turn"},
+				}, nil
+			}
+			mu.Lock()
+			mainTurn++
+			cur := mainTurn
+			mainReqs = append(mainReqs, req)
+			mu.Unlock()
+
+			switch cur {
+			case 1, 2:
+				return append([]llm.Event{
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 300, Output: 10}},
+				}, toolCallEvents(fmt.Sprintf("c%d", cur), "read_file", fmt.Sprintf(`{"path":"f%d.go"}`, cur))...), nil
+			case 3:
+				// Hit 65% (>= 60% soft threshold) on the exact turn SearchCheckpointAfter=3 fires!
+				return append([]llm.Event{
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 650, Output: 10}},
+				}, toolCallEvents("c3", "read_file", `{"path":"f3.go"}`)...), nil
+			case 4:
+				// Give background async compaction a moment to finish before turn 5 applies it.
+				time.Sleep(50 * time.Millisecond)
+				return append([]llm.Event{
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 500, Output: 10}},
+				}, toolCallEvents("c4", "read_file", `{"path":"f4.go"}`)...), nil
+			default:
+				return finalTextEvents(`{"findings":[]}`), nil
+			}
+		},
+	}
+
+	res, err := Run(context.Background(), streamer, RunConfig{
+		Model:                 "fake",
+		System:                "L0 system",
+		Tools:                 []Tool{largeSearchTool{out: strings.Repeat("source line for async compaction\n", 40)}},
+		MaxTurns:              10,
+		ContextWindow:         1000,
+		SearchCheckpointAfter: 3,
+	}, []llm.Part{
+		{Kind: llm.PartText, Text: "L1 repo", Cache: true},
+		{Kind: llm.PartText, Text: "L2 diff", Cache: true},
+		{Kind: llm.PartText, Text: "L3 task"},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !res.Stats.SearchCheckpointFired {
+		t.Fatal("expected SearchCheckpointFired=true")
+	}
+	if res.Stats.Compactions < 1 {
+		t.Fatalf("expected async compaction to apply, got Compactions=%d", res.Stats.Compactions)
+	}
+	if n := countTextOccurrences(res.Messages, DefaultSearchCheckpointPrompt); n != 1 {
+		t.Fatalf("search checkpoint nudge was dropped by async compaction merge (count=%d)", n)
+	}
+}

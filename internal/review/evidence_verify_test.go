@@ -2,11 +2,14 @@ package review
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
@@ -202,5 +205,100 @@ func TestRunPopulatesEvidenceCheckNonDestructively(t *testing.T) {
 	}
 	if res.EvidenceCheck.Findings[0].Refs[0].Reason != EvidenceLineOutOfRange {
 		t.Fatalf("expected EvidenceLineOutOfRange, got %+v", res.EvidenceCheck.Findings[0].Refs[0])
+	}
+}
+
+type stubFileStatsTool struct {
+	fn func(ctx context.Context, path string) (string, error)
+}
+
+func (s stubFileStatsTool) Name() string        { return "file_stats" }
+func (s stubFileStatsTool) Description() string { return "stub file_stats" }
+func (s stubFileStatsTool) Schema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}`)
+}
+func (s stubFileStatsTool) Call(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		Path string `json:"path"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	return s.fn(ctx, a.Path)
+}
+
+func TestVerifyFindingsEvidenceEdgeCases(t *testing.T) {
+	input := &source.ReviewInput{
+		Mode:    source.ModeRange,
+		RepoDir: t.TempDir(),
+		Diff: &diff.Set{Files: []*diff.File{
+			{Path: "[id]/page.tsx", Status: diff.StatusModified, Added: 1},
+			{Path: "dir: v2/file.go", Status: diff.StatusModified, Added: 1},
+			{Path: "vendor/dep.go", Status: diff.StatusModified, Added: 1},
+			{Path: "transient.go", Status: diff.StatusModified, Added: 1},
+		}},
+	}
+	transientCalls := 0
+	tool := stubFileStatsTool{fn: func(ctx context.Context, path string) (string, error) {
+		switch path {
+		case "[id]/page.tsx":
+			return "[id]/page.tsx: 15 lines, 200 characters, 200 bytes, longest line 30 chars\n", nil
+		case "dir: v2/file.go":
+			return "dir: v2/file.go: 25 lines, 400 characters, 400 bytes, longest line 40 chars\n", nil
+		case "vendor/dep.go":
+			return "vendor/dep.go: 50 lines, 500 characters, 500 bytes, longest line 40 chars\n[dependency fallback: read from base]\n", nil
+		case "transient.go":
+			transientCalls++
+			return "", errors.New("io timeout while reading snapshot")
+		default:
+			return "", os.ErrNotExist
+		}
+	}}
+
+	findings := []finding.Finding{
+		{
+			ID: "f-special", Kind: finding.KindBug, Severity: finding.SeverityMedium,
+			Path: "[id]/page.tsx", StartLine: 5, EndLine: 5, Title: "special paths",
+			Evidence: []finding.Ref{
+				{Path: "[id]/page.tsx", StartLine: 1, EndLine: 15, Note: "bracket path"},
+				{Path: "dir: v2/file.go", StartLine: 1, EndLine: 25, Note: "colon space path"},
+				{Path: "vendor/dep.go", StartLine: 1, EndLine: 10, Note: "dependency fallback is not head"},
+				{Path: "transient.go", StartLine: 1, EndLine: 5, Note: "transient error 1"},
+				{Path: "transient.go", StartLine: 1, EndLine: 5, Note: "transient error 2"},
+			},
+		},
+	}
+
+	report := VerifyFindingsEvidence(context.Background(), findings, input, agent.Tool(tool))
+	refs := report.Findings[0].Refs
+	if !refs[0].Verified || refs[0].MaxLine != 15 {
+		t.Fatalf("bracket path should verify: %+v", refs[0])
+	}
+	if !refs[1].Verified || refs[1].MaxLine != 25 {
+		t.Fatalf("colon-space path should verify: %+v", refs[1])
+	}
+	if refs[2].Verified || refs[2].Reason != EvidenceFileMissing {
+		t.Fatalf("dependency fallback must not count as head existence: %+v", refs[2])
+	}
+	if refs[3].Verified || refs[3].Reason != EvidenceCheckError {
+		t.Fatalf("transient tool error must report EvidenceCheckError, got %+v", refs[3])
+	}
+	if transientCalls != 2 {
+		t.Fatalf("transient tool errors must not be cached as file_missing, got %d calls", transientCalls)
+	}
+
+	// Verify diff-only fallback wording distinguishes visible diff bound from full file lines.
+	diffOnlyReport := VerifyFindingsEvidence(context.Background(), []finding.Finding{{
+		ID: "f-diff", Kind: finding.KindBug, Severity: finding.SeverityLow,
+		Path: "a.go", StartLine: 1, EndLine: 1, Title: "diff bound",
+		Evidence: []finding.Ref{{Path: "a.go", StartLine: 1, EndLine: 99, Note: "high"}},
+	}}, &source.ReviewInput{
+		Mode: source.ModeRange,
+		Diff: &diff.Set{Files: []*diff.File{{
+			Path: "a.go", Status: diff.StatusModified, Added: 1,
+			Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 5, Lines: []diff.Line{{Kind: diff.LineAdded, HeadLine: 5, Text: "x"}}}},
+		}}},
+	})
+	summary := FormatUnverifiedEvidenceSummary(&diffOnlyReport)
+	if !strings.Contains(summary, "(max visible diff line is 5)") || strings.Contains(summary, "(file has 5 lines)") {
+		t.Fatalf("diff-only summary misreported hunk bound as file line count:\n%s", summary)
 	}
 }

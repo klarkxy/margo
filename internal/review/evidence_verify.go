@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	pathpkg "path"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -31,6 +33,7 @@ const (
 	EvidenceFileMissing    EvidenceIssueReason = "file_missing"
 	EvidenceBinaryFile     EvidenceIssueReason = "binary_file"
 	EvidenceLineOutOfRange EvidenceIssueReason = "line_out_of_range"
+	EvidenceCheckError     EvidenceIssueReason = "check_error"
 )
 
 // EvidenceRefCheck captures the deterministic verification outcome for a single
@@ -41,6 +44,7 @@ type EvidenceRefCheck struct {
 	Verified       bool                `json:"verified"`
 	Reason         EvidenceIssueReason `json:"reason,omitempty"`
 	MaxLine        int                 `json:"max_line,omitempty"`
+	DiffOnlyBound  bool                `json:"diff_only_bound,omitempty"`
 	InDiff         bool                `json:"in_diff,omitempty"`
 	InDiffHunk     bool                `json:"in_diff_hunk,omitempty"`
 }
@@ -91,9 +95,10 @@ func validEvidenceLine(line int) bool {
 }
 
 type snapshotFileMeta struct {
-	exists bool
-	binary bool
-	lines  int
+	exists   bool
+	binary   bool
+	lines    int
+	checkErr bool
 }
 
 type diffEvidenceIndex struct {
@@ -199,27 +204,54 @@ func findFileStatsTool(input *source.ReviewInput, existing []agent.Tool) agent.T
 	return nil
 }
 
+var (
+	fileStatsLinesSuffixRe  = regexp.MustCompile(`:\s+(\d+)\s+lines?,\s+\d+\s+characters?,\s+\d+\s+bytes\b`)
+	fileStatsBinarySuffixRe = regexp.MustCompile(`:\s+binary file,\s+\d+\s+bytes\b`)
+)
+
+func isToolNoteLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "[dependency fallback:") ||
+		strings.HasPrefix(trimmed, "[adjusted:") ||
+		strings.HasPrefix(trimmed, "[note:") ||
+		strings.HasPrefix(trimmed, "[path ") ||
+		trimmed == "[output truncated]"
+}
+
 func parseFileStatsOutput(output string) (snapshotFileMeta, bool) {
+	if strings.Contains(output, "[dependency fallback:") {
+		return snapshotFileMeta{exists: false}, true
+	}
 	for line := range strings.Lines(output) {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "[") {
+		if trimmed == "" || isToolNoteLine(trimmed) {
 			continue
 		}
-		_, rest, ok := strings.Cut(trimmed, ": ")
-		if !ok {
-			continue
-		}
-		if strings.HasPrefix(rest, "binary file") {
+		if fileStatsBinarySuffixRe.MatchString(trimmed) {
 			return snapshotFileMeta{exists: true, binary: true}, true
 		}
-		fields := strings.Fields(rest)
-		if len(fields) >= 2 && (fields[1] == "lines," || fields[1] == "line,") {
-			if n, err := strconv.Atoi(fields[0]); err == nil && n >= 0 {
+		if m := fileStatsLinesSuffixRe.FindStringSubmatch(trimmed); len(m) == 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 {
 				return snapshotFileMeta{exists: true, lines: n}, true
 			}
 		}
 	}
 	return snapshotFileMeta{}, false
+}
+
+func isFileNotFoundToolError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such file") ||
+		strings.Contains(msg, "cannot find the file") ||
+		strings.Contains(msg, "cannot find the path") ||
+		strings.Contains(msg, "does not exist") ||
+		strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "notfound")
 }
 
 // VerifyFindingsEvidence performs deterministic zero-LLM existence and line-bound
@@ -255,12 +287,16 @@ func VerifyFindingsEvidence(ctx context.Context, findings []finding.Finding, inp
 		}
 		out, err := statsTool.Call(ctx, rawArgs)
 		if err != nil {
-			cache[norm] = snapshotFileMeta{}
-			return snapshotFileMeta{}
+			if isFileNotFoundToolError(err) {
+				cache[norm] = snapshotFileMeta{exists: false}
+				return snapshotFileMeta{exists: false}
+			}
+			// Do not cache transient/context/tool errors as file_missing.
+			return snapshotFileMeta{checkErr: true}
 		}
 		meta, ok := parseFileStatsOutput(out)
 		if !ok {
-			meta = snapshotFileMeta{}
+			return snapshotFileMeta{checkErr: true}
 		}
 		if meta.exists && !meta.binary && (diffIdx.binary[norm] || (input != nil && input.Snapshot == nil && isBinaryInRoot(input.RepoDir, norm))) {
 			meta.binary = true
@@ -296,6 +332,8 @@ func VerifyFindingsEvidence(ctx context.Context, findings []finding.Finding, inp
 				if statsTool != nil {
 					meta := inspectHead(norm)
 					switch {
+					case meta.checkErr:
+						rc.Reason = EvidenceCheckError
 					case !meta.exists && diffIdx.deleted[norm]:
 						rc.Reason = EvidenceFileDeleted
 					case !meta.exists:
@@ -311,6 +349,7 @@ func VerifyFindingsEvidence(ctx context.Context, findings []finding.Finding, inp
 					}
 				} else {
 					// Diff-only fallback when no snapshot or repository checkout is attached.
+					rc.DiffOnlyBound = true
 					switch {
 					case diffIdx.deleted[norm]:
 						rc.Reason = EvidenceFileDeleted
@@ -366,7 +405,11 @@ func FormatUnverifiedEvidenceSummary(report *EvidenceVerificationReport) string 
 			}
 			fmt.Fprintf(&b, "- finding %s: ref %s:%d-%d -> %s", fc.FindingID, rc.Ref.Path, rc.Ref.StartLine, rc.Ref.EndLine, rc.Reason)
 			if rc.MaxLine > 0 {
-				fmt.Fprintf(&b, " (file has %d lines)", rc.MaxLine)
+				if rc.DiffOnlyBound {
+					fmt.Fprintf(&b, " (max visible diff line is %d)", rc.MaxLine)
+				} else {
+					fmt.Fprintf(&b, " (file has %d lines)", rc.MaxLine)
+				}
 			}
 			b.WriteByte('\n')
 		}

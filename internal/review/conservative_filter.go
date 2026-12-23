@@ -3,12 +3,15 @@ package review
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
 )
 
 // ProtectedCategory identifies one of the five subject categories that receive
@@ -151,46 +154,77 @@ var protectedCategoryMatchers = []struct {
 	{
 		category: ProtectedMemorySafety,
 		phrases: []string{
+			// English
 			"use-after-free", "use after free",
 			"double-free", "double free",
 			"buffer overflow", "heap overflow", "stack overflow",
 			"out-of-bounds", "out of bounds",
-			"dangling pointer", "memory leak", "memory corruption",
-			"nil pointer dereference", "null pointer dereference", "null dereference",
+			"dangling pointer", "memory leak", "resource leak", "fd leak", "file descriptor leak",
+			"memory corruption", "nil pointer dereference", "null pointer dereference", "null dereference",
 			"uninitialized memory", "memory safety",
+			// Chinese
+			"释放后使用", "重复释放", "双重释放", "越界", "缓冲区溢出", "栈溢出", "堆溢出",
+			"悬空指针", "空指针", "内存泄漏", "资源泄漏", "句柄泄漏", "未初始化内存", "内存安全",
+			// Japanese
+			"解放後使用", "二重解放", "範囲外アクセス", "バッファオーバーフロー",
+			"ヌルポインタ", "メモリリーク", "リソースリーク", "ダングリングポインタ",
 		},
 	},
 	{
 		category: ProtectedConcurrency,
 		phrases: []string{
+			// English
 			"data race", "race condition", "deadlock", "livelock",
 			"lock order", "lock ordering", "goroutine leak",
 			"concurrent map", "thread safety", "thread-safe",
-			"atomic race", "non-atomic", "mutex deadlock",
+			"atomicity", "atomic race", "non-atomic", "mutex deadlock",
+			// Chinese
+			"数据竞争", "竞态条件", "竞态", "死锁", "活锁", "锁顺序",
+			"并发读写", "并发安全", "线程安全", "原子性", "非原子", "协程泄漏", "goroutine泄漏", "goroutine 泄漏",
+			// Japanese
+			"データ競合", "競合状態", "デッドロック", "ロック順序", "スレッドセーフ", "アトミック性", "ゴルーチンリーク",
 		},
 	},
 	{
 		category: ProtectedDeclarationsLinkage,
 		phrases: []string{
+			// English
 			"undefined symbol", "duplicate symbol", "linkage error", "linkage mismatch",
 			"abi break", "abi mismatch", "declaration mismatch", "signature mismatch",
-			"interface mismatch", "missing declaration", "symbol visibility",
+			"interface mismatch", "header mismatch", "missing declaration", "symbol visibility", "visibility break",
+			// Chinese
+			"未定义符号", "重复符号", "链接错误", "符号冲突", "签名不匹配",
+			"声明不匹配", "接口不匹配", "头文件不匹配", "可见性破坏", "导出符号",
+			// Japanese
+			"未定義シンボル", "リンクエラー", "シグネチャ不一致", "宣言不一致", "インタフェース不一致",
 		},
 	},
 	{
 		category: ProtectedBehavioralCompat,
 		phrases: []string{
-			"backward compat", "backwards compat", "compatibility break",
-			"breaking change", "breaking api", "wire format",
-			"protocol compat", "schema compat", "serialization compat",
+			// English
+			"backward compat", "backwards compat", "backward-compat", "backwards-compat",
+			"compatibility break", "breaking change", "breaking api", "api compat",
+			"wire format", "protocol compat", "schema compat", "serialization compat",
 			"behavioral change", "behavior change", "behavioural change",
+			// Chinese
+			"向后兼容", "后向兼容", "兼容性破坏", "破坏性变更", "不兼容变更",
+			"协议兼容", "行为变更", "语义变更", "序列化兼容",
+			// Japanese
+			"後方互換", "互換性破壊", "破壊的変更", "挙動変更", "プロトコル互換",
 		},
 	},
 	{
 		category: ProtectedUnusedParams,
 		phrases: []string{
+			// English
 			"unused parameter", "unused param", "ignored parameter", "ignored param",
 			"unused argument", "ignored argument", "shadowed parameter",
+			"dropped parameter", "discarded parameter",
+			// Chinese
+			"未使用参数", "未使用的参数", "忽略参数", "被忽略的参数", "未使用入参", "参数被遮蔽", "参数未使用",
+			// Japanese
+			"未使用パラメータ", "未使用引数", "無視されたパラメータ", "シャドーイングされたパラメータ",
 		},
 	},
 }
@@ -284,6 +318,13 @@ func ApplyConservativeFilterDecision(findings []finding.Finding, decision Conser
 // BuildConservativeFilterTask renders the task-level prompt for the opt-in
 // conservative secondary filter without touching L0-L2.
 func BuildConservativeFilterTask(findings []finding.Finding, evidence *EvidenceVerificationReport, language string) string {
+	return BuildConservativeFilterTaskWithDiff(findings, evidence, nil, true, language)
+}
+
+// BuildConservativeFilterTaskWithDiff renders the filter task prompt and, when
+// L2 omitted the full diff (!fullInL2), embeds numbered diffs for the files
+// referenced by candidate findings so Ground A/B checks have the subject diff.
+func BuildConservativeFilterTaskWithDiff(findings []finding.Finding, evidence *EvidenceVerificationReport, input *source.ReviewInput, fullInL2 bool, language string) string {
 	var b strings.Builder
 	b.WriteString("# Next task: conservative secondary verification filter\n\n")
 	b.WriteString("You are reviewing deduplicated bug/security findings before publication.\n\n")
@@ -301,6 +342,13 @@ func BuildConservativeFilterTask(findings []finding.Finding, evidence *EvidenceV
 	b.WriteString("- `ground_a_absent_from_diff`: the cited code, symbol, or line does not exist in the subject diff at all.\n")
 	b.WriteString("- `ground_b_literal_contradiction`: a literal line visible in the subject diff directly contradicts the finding's factual claim in a single step with zero speculation.\n")
 	b.WriteString("Do NOT remove a finding for low impact, style, speculation, or assumed intent.\n\n")
+	if !fullInL2 {
+		if excerpt := renderCandidateSubjectDiff(findings, input); excerpt != "" {
+			b.WriteString("## Subject diff for candidate findings\n\n")
+			b.WriteString(excerpt)
+			b.WriteString("\n\n")
+		}
+	}
 	if summary := FormatUnverifiedEvidenceSummary(evidence); summary != "" {
 		b.WriteString("## Deterministic citation check signals\n\n")
 		b.WriteString(summary)
@@ -334,12 +382,64 @@ func BuildConservativeFilterTask(findings []finding.Finding, evidence *EvidenceV
 	return b.String()
 }
 
+func renderCandidateSubjectDiff(findings []finding.Finding, input *source.ReviewInput) string {
+	if input == nil || input.Diff == nil {
+		return ""
+	}
+	wanted := map[string]bool{}
+	for _, f := range findings {
+		if f.Kind == finding.KindInvestigate {
+			continue
+		}
+		if norm := normalizeEvidencePath(f.Path); norm != "" {
+			wanted[norm] = true
+		}
+		for _, ref := range f.Evidence {
+			if norm := normalizeEvidencePath(ref.Path); norm != "" {
+				wanted[norm] = true
+			}
+		}
+	}
+	if len(wanted) == 0 {
+		return ""
+	}
+	var selected []*diff.File
+	for _, f := range input.Diff.Reviewed() {
+		if f != nil && wanted[normalizeEvidencePath(f.Path)] {
+			selected = append(selected, f)
+		}
+	}
+	if len(selected) == 0 {
+		return ""
+	}
+	var out strings.Builder
+	for _, f := range selected {
+		chunk := diff.Numbered([]*diff.File{f})
+		if out.Len() > 0 && out.Len()+len(chunk)+1 > fullDiffCap {
+			out.WriteString("\n[remaining candidate diffs truncated due to size limit]")
+			break
+		}
+		if out.Len() > 0 {
+			out.WriteByte('\n')
+		}
+		out.WriteString(chunk)
+	}
+	return strings.TrimSpace(out.String())
+}
+
 func decodeConservativeFilterDecision(raw json.RawMessage) (ConservativeFilterDecision, error) {
 	var d ConservativeFilterDecision
 	if err := json.Unmarshal(raw, &d); err != nil {
 		return ConservativeFilterDecision{}, err
 	}
 	return d, nil
+}
+
+func isCancelOrTimeoutError(ctx context.Context, err error) bool {
+	if err == nil {
+		return ctx.Err() != nil
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReviewTimeout) || ctx.Err() != nil
 }
 
 func runConservativeFilter(
@@ -351,9 +451,9 @@ func runConservativeFilter(
 	evidence *EvidenceVerificationReport,
 	artifacts *Artifacts,
 	addUsage func(string, llm.Usage),
-) ([]finding.Finding, ConservativeFilterReport, *AgentReport) {
+) ([]finding.Finding, ConservativeFilterReport, *AgentReport, error) {
 	if !opts.Experiments.ConservativeFilter {
-		return findings, ConservativeFilterReport{Enabled: false, KeptCount: len(findings)}, nil
+		return findings, ConservativeFilterReport{Enabled: false, KeptCount: len(findings)}, nil, nil
 	}
 	eligibleCount := 0
 	var skipped []string
@@ -370,23 +470,27 @@ func runConservativeFilter(
 			EvaluatedCount:     0,
 			KeptCount:          len(findings),
 			SkippedInvestigate: skipped,
-		}, nil
+		}, nil, nil
 	}
 
 	report := AgentReport{Name: "conservative-filter", Kind: "filter"}
-	failOpen := func(err error) ([]finding.Finding, ConservativeFilterReport, *AgentReport) {
+	failOpen := func(err error) ([]finding.Finding, ConservativeFilterReport, *AgentReport, error) {
 		msg := llm.SanitizeErrorText(err.Error())
 		report.Failed = true
 		report.Stats.Failed = true
 		markTimeoutStop(&report, err)
 		report.Error = msg
+		var retErr error
+		if isCancelOrTimeoutError(ctx, err) {
+			retErr = err
+		}
 		return findings, ConservativeFilterReport{
 			Enabled:            true,
 			EvaluatedCount:     eligibleCount,
 			KeptCount:          len(findings),
 			SkippedInvestigate: skipped,
 			Error:              msg,
-		}, &report
+		}, &report, retErr
 	}
 
 	logger, err := artifacts.Logger("conservative-filter")
@@ -414,7 +518,7 @@ func runConservativeFilter(
 		IdleTimeout:     slot.IdleTimeout,
 		Logger:          logger,
 	}
-	task := BuildConservativeFilterTask(findings, evidence, opts.Language)
+	task := BuildConservativeFilterTaskWithDiff(findings, evidence, opts.Input, common.FullDiff, opts.Language)
 	res, err := runAgent(ctx, slot.Client, cfg, initialParts(common, task))
 	report.Stats = res.Stats
 	addUsage("conservative-filter", res.Usage)
@@ -427,5 +531,5 @@ func runConservativeFilter(
 	}
 	filtered, filterReport := ApplyConservativeFilterDecision(findings, decision)
 	report.Findings = len(filtered)
-	return filtered, filterReport, &report
+	return filtered, filterReport, &report, nil
 }

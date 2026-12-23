@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"go/parser"
 	"go/token"
+	"iter"
 	"math"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/store"
@@ -222,7 +225,7 @@ func TestMargoEvalHasNoGitHubWriteImports(t *testing.T) {
 		t.Fatal(err)
 	}
 	forbidden := []string{
-		"github.com/klarkxy/margo/internal/github",
+		"github.com/klarkxy/margo/internal/gh",
 		"github.com/klarkxy/margo/internal/sink",
 	}
 	for _, entry := range entries {
@@ -241,5 +244,201 @@ func TestMargoEvalHasNoGitHubWriteImports(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestAACRUnmarshalPriorityAndSanitizeDeduplication(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "dup.jsonl")
+	// Record 1 has BOTH ground_truth and review_comments: must pick ground_truth ONLY (not concatenate).
+	// Record 2 and 3 have colliding sanitized IDs ("org/repo#1" vs "org-repo-1"): must deduplicate!
+	lines := []string{
+		`{"id":"org/repo#1","repo":"org/repo","base":"a","head":"b","ground_truth":[{"path":"x.go","line":1,"summary":"real defect"}],"review_comments":[{"path":"x.go","line":2,"summary":"nit chat"}]}`,
+		`{"id":"org-repo-1","repo":"org/repo","base":"a","head":"b","comments":[{"path":"y.go","line":3,"summary":"second"}]}`,
+	}
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	samples, err := LoadAACRSamples(p)
+	if err != nil {
+		t.Fatalf("LoadAACRSamples failed: %v", err)
+	}
+	if len(samples[0].Comments) != 1 || samples[0].Comments[0].Summary != "real defect" {
+		t.Fatalf("expected only highest-priority ground_truth list, got %+v", samples[0].Comments)
+	}
+	if sanitize(samples[0].ID) == sanitize(samples[1].ID) {
+		t.Fatalf("colliding sanitized IDs were not deduplicated: %q vs %q", samples[0].ID, samples[1].ID)
+	}
+}
+
+type toolCallingModel struct {
+	calls int
+}
+
+func (m *toolCallingModel) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	m.calls++
+	cur := m.calls
+	return func(yield func(llm.Event, error) bool) {
+		if cur == 1 {
+			// Ask find_files + read_file in the offline patch review.
+			for _, ev := range []llm.Event{
+				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "t1", Name: "find_files"}},
+				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"glob":"**/*"}`}},
+				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 1, ID: "t2", Name: "read_file"}},
+				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 1, Args: `{"path":"handler.go"}`}},
+				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 1}},
+				{Kind: llm.EventDone, StopReason: "tool_use"},
+			} {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+			return
+		}
+		// Inspect tool results returned to model: must NOT leak CWD repo files like aacr_bench.go!
+		last := req.Messages[len(req.Messages)-1]
+		for _, p := range last.Parts {
+			if p.ToolResult != nil && strings.Contains(p.ToolResult.Content, "aacr_bench.go") {
+				yield(llm.Event{}, os.ErrPermission)
+				return
+			}
+		}
+		yield(llm.Event{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"findings":[]}`}, nil)
+		yield(llm.Event{Kind: llm.EventDone, StopReason: "end_turn"}, nil)
+	}
+}
+
+func TestAACROfflinePatchIsolatesRepoFromCWD(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "no-git-config"))
+	sample := AACRSample{
+		ID:   "isolated-patch",
+		Repo: "example/isolated",
+		Patch: strings.Join([]string{
+			"diff --git a/handler.go b/handler.go",
+			"--- a/handler.go",
+			"+++ b/handler.go",
+			"@@ -1,1 +1,3 @@",
+			" package app",
+			"+func Handle() {}",
+			"+// ok",
+		}, "\n") + "\n",
+		Comments: []AACRComment{{ID: "A1", Path: "handler.go", StartLine: 2, EndLine: 2, Summary: "check"}},
+	}
+	model := &toolCallingModel{}
+	rep, err := runAACRSample(t.Context(), sample, "", "fake", t.TempDir(), review.Options{
+		Client: model, Model: "fake", Plan: "groups",
+	}, store.LogSettings{})
+	if err != nil {
+		t.Fatalf("offline patch run failed (possible CWD repo leak): %v", err)
+	}
+	if model.calls != 2 || rep.Error != "" {
+		t.Fatalf("expected 2 turns with clean isolated tools, calls=%d err=%q", model.calls, rep.Error)
+	}
+}
+
+func TestAACRLocalRepoMissingCommitsFallsBackToPatchAndPureGitNormalizesBPrefix(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "no-git-config"))
+
+	// Create a real local git repo with one commit.
+	repo := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd, err := gitx.Command(t.Context(), repo, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "--quiet", "--template=")
+	if err := os.WriteFile(filepath.Join(repo, "hit.go"), []byte("package p\nconst V = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("-c", "user.name=T", "-c", "user.email=t@e.test", "commit", "--quiet", "-m", "base")
+	base := runGit("rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(repo, "hit.go"), []byte("package p\nconst V = 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("-c", "user.name=T", "-c", "user.email=t@e.test", "commit", "--quiet", "-m", "head")
+	head := runGit("rev-parse", "HEAD")
+
+	// 1. Pure-git sample (no inline patch) with "b/hit.go" expected path must normalize against real diff!
+	pureGitSample := AACRSample{
+		ID:        "pure-git-b-prefix",
+		LocalRepo: repo,
+		Base:      base,
+		Head:      head,
+		Comments:  []AACRComment{{ID: "G1", Path: "b/hit.go", StartLine: 2, EndLine: 2, Summary: "bug"}},
+	}
+	rep, err := runAACRSample(t.Context(), pureGitSample, "", "fake", t.TempDir(), review.Options{
+		Client: fixtureModel{text: `{"assessment":{"verdict":"changes-requested","summary":"bug","direction":""},"findings":[{"kind":"bug","severity":"high","path":"hit.go","start_line":2,"end_line":2,"title":"Bug","scenario":"s","evidence":[{"path":"hit.go","start_line":2,"end_line":2,"note":"n"}]}]}`},
+		Model:  "fake", Plan: "groups",
+	}, store.LogSettings{})
+	if err != nil {
+		t.Fatalf("pure-git AACR run failed: %v", err)
+	}
+	if rep.MatchedExpected != 1 || rep.Precision != 1.0 || rep.Recall != 1.0 {
+		t.Fatalf("b/ prefix was not normalized against git diff: %+v", rep)
+	}
+
+	// 2. Local repo missing Base/Head commits with inline Patch must fall back to Patch instead of failing!
+	fallbackSample := AACRSample{
+		ID:        "missing-sha-fallback",
+		LocalRepo: repo,
+		Base:      "0000000000000000000000000000000000000001",
+		Head:      "0000000000000000000000000000000000000002",
+		Patch:     "diff --git a/patch.go b/patch.go\n--- a/patch.go\n+++ b/patch.go\n@@ -1,1 +1,2 @@\n package p\n+const X = 1\n",
+		Comments:  []AACRComment{{ID: "P1", Path: "patch.go", StartLine: 2, EndLine: 2, Summary: "bug"}},
+	}
+	rep2, err := runAACRSample(t.Context(), fallbackSample, "", "fake", t.TempDir(), review.Options{
+		Client: fixtureModel{text: `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"findings":[]}`},
+		Model:  "fake", Plan: "groups",
+	}, store.LogSettings{})
+	if err != nil {
+		t.Fatalf("missing-SHA inline-patch fallback failed: %v", err)
+	}
+	if rep2.TotalExpected != 1 {
+		t.Fatalf("expected TotalExpected=1, got %+v", rep2)
+	}
+
+	// 3. Pre-runCase failure preserves TotalExpected and writes report.json, and CompareSuites tracks duplicates.
+	failOut := filepath.Join(t.TempDir(), "fail-out")
+	failSample := AACRSample{
+		ID:       "bad-repo",
+		Repo:     filepath.Join(t.TempDir(), "does-not-exist"),
+		Base:     "aaa",
+		Head:     "bbb",
+		Comments: []AACRComment{{ID: "E1", Path: "a.go", StartLine: 1, EndLine: 1, Summary: "x"}},
+	}
+	failRep, failErr := runAACRSample(t.Context(), failSample, "", "fake", failOut, review.Options{
+		Client: fixtureModel{text: `{}`}, Model: "fake", Plan: "groups",
+	}, store.LogSettings{})
+	if failErr == nil {
+		t.Fatal("expected error for missing repo without patch")
+	}
+	if failRep.TotalExpected != 1 || failRep.Error == "" {
+		t.Fatalf("failure report lost TotalExpected denominator: %+v", failRep)
+	}
+	if _, err := os.Stat(filepath.Join(failOut, "report.json")); err != nil {
+		t.Fatalf("failure report did not write report.json: %v", err)
+	}
+
+	dupSuite := AggregateSuite("test", "", "m", "", "groups", review.Experiments{}, []Report{
+		{Case: "dup-case", TotalExpected: 1, MatchedExpected: 1, TotalActual: 1},
+		{Case: "dup-case", TotalExpected: 1, MatchedExpected: 0, TotalActual: 1},
+	})
+	cmp := CompareSuites("a", "b", dupSuite, dupSuite)
+	if len(cmp.DuplicateInA) != 1 || cmp.PairedCases != 1 || cmp.Baseline.MatchedExpected != 1 {
+		t.Fatalf("CompareSuites should keep first occurrence and record duplicate: %+v", cmp)
 	}
 }

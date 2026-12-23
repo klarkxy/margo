@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/source"
@@ -217,14 +218,16 @@ func (s *AACRSample) UnmarshalJSON(data []byte) error {
 	s.Base = firstNonEmpty(raw.Base, raw.BaseCommit, raw.BaseSHA)
 	s.Head = firstNonEmpty(raw.Head, raw.HeadCommit, raw.HeadSHA)
 	s.Patch = firstNonEmpty(raw.Patch, raw.Diff, raw.UnifiedDiff)
-	for _, list := range [][]AACRComment{raw.Comments, raw.GroundTruth, raw.Expected, raw.Defects, raw.Issues, raw.ReviewComments} {
+	for _, list := range [][]AACRComment{raw.GroundTruth, raw.Expected, raw.Defects, raw.Issues, raw.Comments, raw.ReviewComments} {
 		if len(list) > 0 {
-			s.Comments = append(s.Comments, list...)
+			s.Comments = append([]AACRComment(nil), list...)
+			break
 		}
 	}
 	for _, list := range [][]AACRComment{raw.KnownFalse, raw.FalsePositives} {
 		if len(list) > 0 {
-			s.KnownFalse = append(s.KnownFalse, list...)
+			s.KnownFalse = append([]AACRComment(nil), list...)
+			break
 		}
 	}
 	return nil
@@ -300,9 +303,30 @@ func finalizeAACRSamples(datasetPath string, samples []AACRSample) ([]AACRSample
 	if len(samples) == 0 {
 		return nil, fmt.Errorf("%s: no AACR-Bench samples found", datasetPath)
 	}
+	usedSanitized := map[string]int{}
 	for i := range samples {
 		if strings.TrimSpace(samples[i].ID) == "" {
 			samples[i].ID = fmt.Sprintf("aacr-%d", i+1)
+		}
+		key := sanitize(samples[i].ID)
+		if key == "" {
+			key = fmt.Sprintf("aacr-%d", i+1)
+			samples[i].ID = key
+		}
+		if usedSanitized[key] > 0 {
+			n := usedSanitized[key] + 1
+			for {
+				candidate := fmt.Sprintf("%s-%d", key, n)
+				if usedSanitized[candidate] == 0 {
+					samples[i].ID = candidate
+					usedSanitized[key] = n
+					usedSanitized[candidate] = 1
+					break
+				}
+				n++
+			}
+		} else {
+			usedSanitized[key] = 1
 		}
 	}
 	return samples, nil
@@ -430,21 +454,199 @@ func resolveAACRRepoPath(s AACRSample, repoRoot string) string {
 	return repo
 }
 
+func diffPathSet(set *diff.Set) map[string]bool {
+	paths := map[string]bool{}
+	if set == nil {
+		return paths
+	}
+	for _, f := range set.Files {
+		if f != nil && f.Path != "" {
+			paths[f.Path] = true
+		}
+	}
+	return paths
+}
+
+func normalizeCasePathsAgainstDiff(evalCase Case, set *diff.Set) Case {
+	paths := diffPathSet(set)
+	if len(paths) == 0 {
+		return evalCase
+	}
+	if len(evalCase.Expected) > 0 {
+		out := make([]Expected, len(evalCase.Expected))
+		for i, e := range evalCase.Expected {
+			e.Path = normalizeAACRCommentPath(e.Path, paths)
+			out[i] = e
+		}
+		evalCase.Expected = out
+	}
+	if len(evalCase.KnownFalse) > 0 {
+		out := make([]Expected, len(evalCase.KnownFalse))
+		for i, k := range evalCase.KnownFalse {
+			k.Path = normalizeAACRCommentPath(k.Path, paths)
+			out[i] = k
+		}
+		evalCase.KnownFalse = out
+	}
+	return evalCase
+}
+
+func synthesizePatchFile(f *diff.File, headSide bool) (string, bool) {
+	if f == nil || f.Binary {
+		return "", false
+	}
+	if headSide && f.Status == diff.StatusDeleted {
+		return "", false
+	}
+	if !headSide && f.Status == diff.StatusAdded {
+		return "", false
+	}
+	maxLine := 0
+	linesByNum := map[int]string{}
+	for _, h := range f.Hunks {
+		if h == nil {
+			continue
+		}
+		for _, l := range h.Lines {
+			if headSide {
+				if l.Kind != diff.LineContext && l.Kind != diff.LineAdded {
+					continue
+				}
+				if l.HeadLine >= 1 {
+					linesByNum[l.HeadLine] = l.Text
+					if l.HeadLine > maxLine {
+						maxLine = l.HeadLine
+					}
+				}
+			} else {
+				if l.Kind != diff.LineContext && l.Kind != diff.LineRemoved {
+					continue
+				}
+				if l.BaseLine >= 1 {
+					linesByNum[l.BaseLine] = l.Text
+					if l.BaseLine > maxLine {
+						maxLine = l.BaseLine
+					}
+				}
+			}
+		}
+	}
+	if maxLine == 0 {
+		return "", true
+	}
+	var b strings.Builder
+	for i := 1; i <= maxLine; i++ {
+		b.WriteString(linesByNum[i])
+		b.WriteByte('\n')
+	}
+	return b.String(), true
+}
+
+func safeRelativePatchPath(p string) (string, bool) {
+	clean := cleanSlashPath(p)
+	if clean == "" || clean == ".." || strings.HasPrefix(clean, "../") ||
+		path.IsAbs(clean) || (len(clean) > 1 && clean[1] == ':') ||
+		clean == ".git" || strings.HasPrefix(clean, ".git/") {
+		return "", false
+	}
+	return clean, true
+}
+
+func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd, err := gitx.Command(ctx, dir, args...)
+	if err != nil {
+		return "", err
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 // BuildOfflineInputFromAACR builds a pure-offline ReviewInput from an AACRSample
-// carrying an inline unified diff/patch, with zero network or GitHub access.
-func BuildOfflineInputFromAACR(sample AACRSample) (*source.ReviewInput, error) {
+// carrying an inline unified diff/patch. It materializes an isolated temporary
+// Git repository with base and head commits so read_file/grep/find_files never
+// touch the caller's working directory or GitHub.
+func BuildOfflineInputFromAACR(ctx context.Context, sample AACRSample) (*source.ReviewInput, func(), error) {
 	if strings.TrimSpace(sample.Patch) == "" {
-		return nil, fmt.Errorf("AACR sample %q has no inline patch for offline mode", sample.ID)
+		return nil, nil, fmt.Errorf("AACR sample %q has no inline patch for offline mode", sample.ID)
 	}
 	set, err := diff.Parse([]byte(sample.Patch))
 	if err != nil {
-		return nil, fmt.Errorf("AACR sample %q parse patch: %w", sample.ID, err)
+		return nil, nil, fmt.Errorf("AACR sample %q parse patch: %w", sample.ID, err)
 	}
+	tmpDir, err := os.MkdirTemp("", "margo-aacr-patch-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+	fail := func(err error) (*source.ReviewInput, func(), error) {
+		cleanup()
+		return nil, nil, err
+	}
+	if err := git(ctx, tmpDir, "init", "--quiet", "--template="); err != nil {
+		return fail(err)
+	}
+	writeFiles := func(headSide bool) error {
+		for _, f := range set.Files {
+			relPath := f.Path
+			if !headSide && f.OldPath != "" {
+				relPath = f.OldPath
+			}
+			safeRel, ok := safeRelativePatchPath(relPath)
+			if !ok {
+				continue
+			}
+			full := filepath.Join(tmpDir, filepath.FromSlash(safeRel))
+			content, keep := synthesizePatchFile(f, headSide)
+			if !keep {
+				_ = os.Remove(full)
+				continue
+			}
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := writeFiles(false); err != nil {
+		return fail(err)
+	}
+	if err := git(ctx, tmpDir, "add", "-A"); err != nil {
+		return fail(err)
+	}
+	if err := git(ctx, tmpDir, "-c", "user.name=AACR Offline", "-c", "user.email=aacr@offline.invalid", "commit", "--quiet", "--allow-empty", "-m", "aacr base"); err != nil {
+		return fail(err)
+	}
+	baseSHA, err := gitOutput(ctx, tmpDir, "rev-parse", "HEAD")
+	if err != nil {
+		return fail(err)
+	}
+	if err := writeFiles(true); err != nil {
+		return fail(err)
+	}
+	if err := git(ctx, tmpDir, "add", "-A"); err != nil {
+		return fail(err)
+	}
+	if err := git(ctx, tmpDir, "-c", "user.name=AACR Offline", "-c", "user.email=aacr@offline.invalid", "commit", "--quiet", "--allow-empty", "-m", "aacr head"); err != nil {
+		return fail(err)
+	}
+	headSHA, err := gitOutput(ctx, tmpDir, "rev-parse", "HEAD")
+	if err != nil {
+		return fail(err)
+	}
+
 	input := &source.ReviewInput{
-		Mode: source.ModeRange,
-		Base: firstNonEmpty(sample.Base, "aacr-base"),
-		Head: firstNonEmpty(sample.Head, "aacr-head"),
-		Diff: set,
+		Mode:    source.ModeRange,
+		RepoDir: tmpDir,
+		MainDir: tmpDir,
+		Base:    baseSHA,
+		Head:    headSHA,
+		Diff:    set,
 	}
 	if sample.PRTitle != "" || sample.PRBody != "" || sample.PRAuthor != "" {
 		input.PR = &source.PRRef{
@@ -454,30 +656,79 @@ func BuildOfflineInputFromAACR(sample AACRSample) (*source.ReviewInput, error) {
 			Author: sample.PRAuthor,
 		}
 	}
-	return input, nil
+	return input, cleanup, nil
 }
 
-// runAACRSampleOffline executes one AACR sample using an inline diff/patch
-// (or a local repo when Patch is empty) without touching GitHub.
+func hasGitCommits(ctx context.Context, dir string, shas ...string) bool {
+	if dir == "" {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		return false
+	}
+	for _, sha := range shas {
+		if strings.TrimSpace(sha) == "" {
+			return false
+		}
+		cmd, err := gitx.Command(ctx, dir, "cat-file", "-e", sha+"^{commit}")
+		if err != nil || cmd.Run() != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func buildFailureReport(evalCase Case, model, effort, plan string, exp review.Experiments, duration time.Duration, err error) Report {
+	rep := buildReport(evalCase, model, effort, plan, duration, review.Result{})
+	rep.Experiments = exp
+	if err != nil {
+		rep.Error = err.Error()
+	}
+	return rep
+}
+
+func writeFailureReportIfDir(outDir string, rep Report) {
+	if outDir == "" {
+		return
+	}
+	if err := os.MkdirAll(outDir, 0o755); err == nil {
+		_ = writeReports(outDir, rep)
+	}
+}
+
+// runAACRSample executes one AACR sample using a local repo when both Base and
+// Head commits exist locally, falling back cleanly to an isolated temp Git repo
+// built from inline sample.Patch (or prepareRepo when Patch is absent).
 func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outDir string, opts review.Options, logSettings store.LogSettings) (Report, error) {
+	started := time.Now()
 	evalCase, err := sample.ToCase(repoRoot)
 	if err != nil {
-		return Report{}, err
-	}
-	hasLocalGit := evalCase.Repo != ""
-	if hasLocalGit {
-		if _, statErr := os.Stat(filepath.Join(evalCase.Repo, ".git")); statErr != nil {
-			hasLocalGit = false
+		rep := Report{
+			Case:        sanitize(sample.ID),
+			Model:       model,
+			Effort:      opts.Effort,
+			Plan:        opts.Plan,
+			Experiments: opts.Experiments,
+			Duration:    time.Since(started).String(),
+			DurationMs:  time.Since(started).Milliseconds(),
+			Error:       err.Error(),
 		}
+		writeFailureReportIfDir(outDir, rep)
+		return rep, err
 	}
-	if strings.TrimSpace(sample.Patch) != "" && !hasLocalGit {
-		input, err := BuildOfflineInputFromAACR(sample)
+
+	hasLocalCommits := hasGitCommits(ctx, evalCase.Repo, evalCase.Base, evalCase.Head)
+	if strings.TrimSpace(sample.Patch) != "" && !hasLocalCommits {
+		input, cleanup, err := BuildOfflineInputFromAACR(ctx, sample)
 		if err != nil {
-			return Report{}, err
+			rep := buildFailureReport(evalCase, model, opts.Effort, opts.Plan, opts.Experiments, time.Since(started), err)
+			writeFailureReportIfDir(outDir, rep)
+			return rep, err
 		}
+		defer cleanup()
+		evalCase = normalizeCasePathsAgainstDiff(evalCase, input.Diff)
 		opts.Input = input
 		opts.DebugLogs = logSettings.Debug
-		started := time.Now()
 		result, reviewErr := review.Run(ctx, opts)
 		duration := time.Since(started)
 		report := buildReport(evalCase, model, opts.Effort, opts.Plan, duration, result)
@@ -497,19 +748,24 @@ func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outD
 	}
 
 	repoDir := evalCase.Repo
-	if _, statErr := os.Stat(filepath.Join(repoDir, ".git")); statErr != nil {
+	if !hasLocalCommits {
 		repoDir, err = prepareRepo(ctx, evalCase)
 		if err != nil {
-			return Report{}, err
+			rep := buildFailureReport(evalCase, model, opts.Effort, opts.Plan, opts.Experiments, time.Since(started), err)
+			writeFailureReportIfDir(outDir, rep)
+			return rep, err
 		}
 	}
 	writtenDir, _, reviewErr := runCase(ctx, evalCase, repoDir, model, outDir, opts, logSettings)
 	if writtenDir == "" {
-		return Report{Case: evalCase.Name, Model: model, Effort: opts.Effort, Plan: opts.Plan, Experiments: opts.Experiments, Error: fmt.Sprint(reviewErr)}, reviewErr
+		rep := buildFailureReport(evalCase, model, opts.Effort, opts.Plan, opts.Experiments, time.Since(started), reviewErr)
+		writeFailureReportIfDir(outDir, rep)
+		return rep, reviewErr
 	}
 	data, readErr := os.ReadFile(filepath.Join(writtenDir, "report.json"))
 	if readErr != nil {
-		return Report{}, readErr
+		rep := buildFailureReport(evalCase, model, opts.Effort, opts.Plan, opts.Experiments, time.Since(started), readErr)
+		return rep, readErr
 	}
 	var report Report
 	if err := json.Unmarshal(data, &report); err != nil {
@@ -526,17 +782,21 @@ type SuiteReport struct {
 	Effort      string             `json:"effort"`
 	Plan        string             `json:"plan"`
 	Experiments review.Experiments `json:"experiments"`
+	ErrorCases  int                `json:"error_cases,omitempty"`
 	Metrics     EvalMetrics        `json:"metrics"`
 	Cases       []Report           `json:"cases"`
 }
 
 func AggregateSuite(dataset, src, model, effort, plan string, exp review.Experiments, reports []Report) SuiteReport {
 	var (
-		matched, totalExp, totalAct, knownHits, knownTot int
-		durationMs                                       int64
-		usage                                            llmUsage
+		matched, totalExp, totalAct, knownHits, knownTot, errorCases int
+		durationMs                                                   int64
+		usage                                                        llmUsage
 	)
 	for _, r := range reports {
+		if r.Error != "" {
+			errorCases++
+		}
 		matched += r.MatchedExpected
 		totalExp += r.TotalExpected
 		totalAct += r.TotalActual
@@ -556,6 +816,7 @@ func AggregateSuite(dataset, src, model, effort, plan string, exp review.Experim
 		Effort:      effort,
 		Plan:        plan,
 		Experiments: exp,
+		ErrorCases:  errorCases,
 		Metrics:     computeEvalMetrics(matched, totalExp, totalAct, knownHits, knownTot, durationMs, usage),
 		Cases:       reports,
 	}
@@ -621,12 +882,16 @@ type ComparisonReport struct {
 	ExperimentsA     review.Experiments `json:"experiments_a"`
 	ExperimentsB     review.Experiments `json:"experiments_b"`
 	PairedCases      int                `json:"paired_cases"`
+	ErrorCasesA      int                `json:"error_cases_a,omitempty"`
+	ErrorCasesB      int                `json:"error_cases_b,omitempty"`
 	Baseline         EvalMetrics        `json:"baseline"`
 	Treatment        EvalMetrics        `json:"treatment"`
 	Delta            MetricsDelta       `json:"delta"`
 	Cases            []CaseComparison   `json:"cases"`
 	UnmatchedInAOnly []string           `json:"unmatched_in_a_only,omitempty"`
 	UnmatchedInBOnly []string           `json:"unmatched_in_b_only,omitempty"`
+	DuplicateInA     []string           `json:"duplicate_in_a,omitempty"`
+	DuplicateInB     []string           `json:"duplicate_in_b,omitempty"`
 }
 
 func metricsFromReport(r Report) EvalMetrics {
@@ -669,13 +934,25 @@ func CompareSuites(labelA, labelB string, a, b SuiteReport) ComparisonReport {
 		labelB = "treatment"
 	}
 	byA := make(map[string]Report, len(a.Cases))
+	var dupA []string
 	for _, r := range a.Cases {
+		if _, exists := byA[r.Case]; exists {
+			dupA = append(dupA, r.Case)
+			continue
+		}
 		byA[r.Case] = r
 	}
 	byB := make(map[string]Report, len(b.Cases))
+	var dupB []string
 	for _, r := range b.Cases {
+		if _, exists := byB[r.Case]; exists {
+			dupB = append(dupB, r.Case)
+			continue
+		}
 		byB[r.Case] = r
 	}
+	sort.Strings(dupA)
+	sort.Strings(dupB)
 	var pairedNames []string
 	var onlyA, onlyB []string
 	for name := range byA {
@@ -696,8 +973,15 @@ func CompareSuites(labelA, labelB string, a, b SuiteReport) ComparisonReport {
 
 	var pairedA, pairedB []Report
 	cases := make([]CaseComparison, 0, len(pairedNames))
+	errA, errB := 0, 0
 	for _, name := range pairedNames {
 		ra, rb := byA[name], byB[name]
+		if ra.Error != "" {
+			errA++
+		}
+		if rb.Error != "" {
+			errB++
+		}
 		pairedA = append(pairedA, ra)
 		pairedB = append(pairedB, rb)
 		ma, mb := metricsFromReport(ra), metricsFromReport(rb)
@@ -716,12 +1000,16 @@ func CompareSuites(labelA, labelB string, a, b SuiteReport) ComparisonReport {
 		ExperimentsA:     a.Experiments,
 		ExperimentsB:     b.Experiments,
 		PairedCases:      len(pairedNames),
+		ErrorCasesA:      errA,
+		ErrorCasesB:      errB,
 		Baseline:         aggA,
 		Treatment:        aggB,
 		Delta:            diffMetrics(aggA, aggB),
 		Cases:            cases,
 		UnmatchedInAOnly: onlyA,
 		UnmatchedInBOnly: onlyB,
+		DuplicateInA:     dupA,
+		DuplicateInB:     dupB,
 	}
 }
 
@@ -729,6 +1017,12 @@ func RenderComparisonMarkdown(c ComparisonReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Paired A/B Eval Comparison: %s vs %s\n\n", c.LabelA, c.LabelB)
 	fmt.Fprintf(&b, "- paired cases: %d\n", c.PairedCases)
+	if c.ErrorCasesA > 0 || c.ErrorCasesB > 0 {
+		fmt.Fprintf(&b, "- error cases: %s=%d, %s=%d\n", c.LabelA, c.ErrorCasesA, c.LabelB, c.ErrorCasesB)
+	}
+	if len(c.DuplicateInA) > 0 || len(c.DuplicateInB) > 0 {
+		fmt.Fprintf(&b, "- duplicate case names ignored: %s=%d, %s=%d\n", c.LabelA, len(c.DuplicateInA), c.LabelB, len(c.DuplicateInB))
+	}
 	fmt.Fprintf(&b, "- %s experiments: conservative_filter=%v, reasoning_first=%v, search_checkpoint=%d\n",
 		c.LabelA, c.ExperimentsA.ConservativeFilter, c.ExperimentsA.ReasoningFirst, c.ExperimentsA.SearchCheckpointRounds)
 	fmt.Fprintf(&b, "- %s experiments: conservative_filter=%v, reasoning_first=%v, search_checkpoint=%d\n\n",

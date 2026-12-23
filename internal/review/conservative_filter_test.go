@@ -11,8 +11,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/structured"
 )
 
@@ -286,5 +288,120 @@ func (s *errorOnSecondCallStreamer) Stream(ctx context.Context, req llm.Request)
 			return
 		}
 		yield(llm.Event{}, s.err)
+	}
+}
+
+func TestDetectProtectedCategoryMultilingual(t *testing.T) {
+	cases := []struct {
+		name string
+		f    finding.Finding
+		want ProtectedCategory
+	}{
+		{name: "en resource leak", f: finding.Finding{Title: "File descriptor resource leak on error path"}, want: ProtectedMemorySafety},
+		{name: "en atomicity", f: finding.Finding{Title: "Counter update breaks atomicity across workers"}, want: ProtectedConcurrency},
+		{name: "zh memory", f: finding.Finding{Title: "释放后使用导致崩溃", Scenario: "空指针访问"}, want: ProtectedMemorySafety},
+		{name: "zh concurrency", f: finding.Finding{Title: "共享 map 存在数据竞争", Scenario: "并发读写未加锁"}, want: ProtectedConcurrency},
+		{name: "zh linkage", f: finding.Finding{Title: "导出函数签名不匹配", Scenario: "接口不匹配"}, want: ProtectedDeclarationsLinkage},
+		{name: "zh compat", f: finding.Finding{Title: "破坏向后兼容性", Scenario: "协议兼容问题"}, want: ProtectedBehavioralCompat},
+		{name: "zh unused param", f: finding.Finding{Title: "函数存在未使用参数 timeout"}, want: ProtectedUnusedParams},
+		{name: "ja concurrency", f: finding.Finding{Title: "データ競合の可能性", Scenario: "デッドロックの危険"}, want: ProtectedConcurrency},
+		{name: "ja compat", f: finding.Finding{Title: "後方互換性を壊す変更"}, want: ProtectedBehavioralCompat},
+		{name: "ja unused param", f: finding.Finding{Title: "未使用パラメータが残っている"}, want: ProtectedUnusedParams},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DetectProtectedCategory(tc.f); got != tc.want {
+				t.Fatalf("DetectProtectedCategory(%q) = %q, want %q", tc.f.Title, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConservativeFilterEmbedsSubjectDiffWhenNotFullInL2(t *testing.T) {
+	input := &source.ReviewInput{
+		Mode: source.ModeRange,
+		Diff: &diff.Set{Files: []*diff.File{
+			{
+				Path: "pkg/a.go", Status: diff.StatusModified, Added: 1,
+				Hunks: []*diff.Hunk{{HeadStart: 10, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, HeadLine: 10, Text: "if x == nil { return }"}}}},
+			},
+			{
+				Path: "pkg/unrelated.go", Status: diff.StatusModified, Added: 1,
+				Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, HeadLine: 1, Text: "unrelatedLine()"}}}},
+			},
+		}},
+	}
+	candidates := []finding.Finding{{
+		ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityMedium,
+		Path: "pkg/a.go", StartLine: 10, EndLine: 10, Title: "Missing nil check",
+	}}
+
+	withExcerpt := BuildConservativeFilterTaskWithDiff(candidates, nil, input, false, "en")
+	if !strings.Contains(withExcerpt, "## Subject diff for candidate findings") || !strings.Contains(withExcerpt, "if x == nil { return }") {
+		t.Fatalf("expected candidate diff hunks when fullInL2=false:\n%s", withExcerpt)
+	}
+	if strings.Contains(withExcerpt, "unrelatedLine()") {
+		t.Fatalf("unrelated file diff should not bloat filter prompt:\n%s", withExcerpt)
+	}
+
+	withoutExcerpt := BuildConservativeFilterTaskWithDiff(candidates, nil, input, true, "en")
+	if strings.Contains(withoutExcerpt, "## Subject diff for candidate findings") {
+		t.Fatalf("fullInL2=true should not duplicate diff in filter task:\n%s", withoutExcerpt)
+	}
+}
+
+func TestConservativeFilterPropagatesCancellation(t *testing.T) {
+	input := testInput()
+	input.RepoDir = t.TempDir()
+	input.MainDir = input.RepoDir
+	if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	reviewerJSON := `{
+		"assessment": {"verdict": "changes-requested", "summary": "issues", "direction": ""},
+		"findings": [{"kind": "bug", "severity": "medium", "path": "x.go", "start_line": 1, "end_line": 1, "title": "Bug", "scenario": "s", "evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "n"}]}]
+	}`
+	stream := &cancelOnSecondCallStreamer{
+		first:  terminalEvents("", reviewerJSON),
+		cancel: cancel,
+	}
+	_, err := Run(ctx, Options{
+		Input:       input,
+		Plan:        "groups",
+		Client:      stream,
+		Model:       "fake",
+		Experiments: Experiments{ConservativeFilter: true},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected parent context.Canceled to propagate instead of fail-open success, got %v", err)
+	}
+}
+
+type cancelOnSecondCallStreamer struct {
+	mu     sync.Mutex
+	calls  int
+	first  []llm.Event
+	cancel context.CancelFunc
+}
+
+func (s *cancelOnSecondCallStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	s.mu.Lock()
+	s.calls++
+	call := s.calls
+	s.mu.Unlock()
+	return func(yield func(llm.Event, error) bool) {
+		if call == 1 {
+			for _, ev := range s.first {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+			return
+		}
+		s.cancel()
+		yield(llm.Event{}, context.Canceled)
 	}
 }

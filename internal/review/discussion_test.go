@@ -75,3 +75,25 @@ func TestDiscussionFailureSurvivesResume(t *testing.T) {
 		t.Fatalf("resume assessment=%+v survey calls=%d err=%v", result.Assessment, backup.surveyCalls, err)
 	}
 }
+
+func TestAppendSummaryNote(t *testing.T) {
+	note := "Some requirement discussions could not be read. Acceptance criteria may be incomplete."
+	tests := []struct {
+		name    string
+		summary string
+		want    string
+	}{
+		{name: "empty", summary: "", want: note},
+		{name: "single line prose", summary: "Checked x.go.", want: "Checked x.go. " + note},
+		{name: "single bullet", summary: "- Scope: touches x.go.", want: "- Scope: touches x.go.\n- " + note},
+		{name: "multi bullet", summary: "- Scope: touches x.go.\n- Gap: no E2E test.", want: "- Scope: touches x.go.\n- Gap: no E2E test.\n- " + note},
+		{name: "dedup exact note", summary: "- Scope: touches x.go.\n- " + note, want: "- Scope: touches x.go.\n- " + note},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := appendSummaryNote(tc.summary, note); got != tc.want {
+				t.Fatalf("appendSummaryNote(%q) = %q, want %q", tc.summary, got, tc.want)
+			}
+		})
+	}
+}
