@@ -266,7 +266,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			outputs.Close()
 		}
 	}()
-	env := tools.Env{Discussions: opts.Discussions, Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
+	env := tools.Env{Discussions: opts.Discussions, Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths(), Diff: opts.Input.Diff}.WithReadCache()
 	if common.FullDiff {
 		env.VisibleHead = visibleDiffLines(opts.Input.Diff.Reviewed(), nil)
 	}
