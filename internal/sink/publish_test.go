@@ -124,7 +124,9 @@ func TestPublishGitHubReviewBatchesBy50Comments(t *testing.T) {
 	if (*recorded)[0].Body != PublishPartMarker("intent-1") || (*recorded)[1].Body != PublishPartMarker("intent-1") {
 		t.Fatalf("intermediate batches missing part marker: %q and %q", (*recorded)[0].Body, (*recorded)[1].Body)
 	}
-	if !strings.Contains((*recorded)[2].Body, PublishMarker("intent-1")) || !strings.Contains((*recorded)[2].Body, "125 findings, 125 inline comments") {
+	if !strings.Contains((*recorded)[2].Body, PublishMarker("intent-1")) ||
+		!strings.Contains((*recorded)[2].Body, "**125 findings**") ||
+		!strings.Contains((*recorded)[2].Body, "125 inline)") {
 		t.Fatalf("final primary batch missing summary/marker:\n%s", (*recorded)[2].Body)
 	}
 	if res.Primary.ID != 102 || len(res.Reviews) != 3 || len(res.PostedComments) != 125 || len(res.Quarantined) != 0 {
@@ -164,7 +166,7 @@ func TestPublishGitHubReviewQuarantinesSingle422AndKeepsExactPrimarySummary(t *t
 		if !strings.Contains(lastReq.Body, "## Findings not attachable to changed lines") || !strings.Contains(lastReq.Body, "Finding 001") {
 			t.Fatalf("primary body missing degraded finding:\n%s", lastReq.Body)
 		}
-		if !strings.Contains(lastReq.Body, "8 findings, 7 inline comments") {
+		if !strings.Contains(lastReq.Body, "**8 findings**") || !strings.Contains(lastReq.Body, "7 inline)") {
 			t.Fatalf("primary body summary count not updated:\n%s", lastReq.Body)
 		}
 	})
@@ -198,7 +200,7 @@ func TestPublishGitHubReviewQuarantinesSingle422AndKeepsExactPrimarySummary(t *t
 			t.Fatalf("unexpected quarantined findings: %#v", res.Quarantined)
 		}
 		lastReq := (*recorded)[len(*recorded)-1]
-		if !strings.Contains(lastReq.Body, "60 findings, 59 inline comments") {
+		if !strings.Contains(lastReq.Body, "**60 findings**") || !strings.Contains(lastReq.Body, "59 inline)") {
 			t.Fatalf("primary summary count inaccurate after late quarantine:\n%s", lastReq.Body)
 		}
 		if !strings.Contains(lastReq.Body, "Finding 037") {
@@ -420,7 +422,7 @@ func TestPublishGitHubReviewQuarantinesSingle422AndKeepsExactPrimarySummary(t *t
 				len(res.Reviews), len(res.PostedComments), len(res.Quarantined))
 		}
 		lastReq := (*recorded)[len(*recorded)-1]
-		if !strings.Contains(lastReq.Body, "3 findings, 0 inline comments") || strings.Contains(lastReq.Body, "/margo recheck") {
+		if !strings.Contains(lastReq.Body, "**3 findings**") || !strings.Contains(lastReq.Body, "0 inline)") || strings.Contains(lastReq.Body, "/margo recheck") {
 			t.Fatalf("body-only fallback has inconsistent summary/recheck hint:\n%s", lastReq.Body)
 		}
 		for _, title := range []string{"Finding 001", "Finding 002", "Finding 003"} {
@@ -504,7 +506,7 @@ func TestPostedQuarantinedExcludedFromPreviewAndInlineChecks(t *testing.T) {
 	if InlineFinding(d, d.Findings[0]) {
 		t.Fatal("InlineFinding should return false for persisted quarantined finding")
 	}
-	if !strings.Contains(body, "3 findings, 1 inline comments") || !strings.Contains(body, "## Findings not attachable to changed lines") {
+	if !strings.Contains(body, "**3 findings**") || !strings.Contains(body, "1 inline)") || !strings.Contains(body, "## Findings not attachable to changed lines") {
 		t.Fatalf("body did not reflect persisted quarantine:\n%s", body)
 	}
 	preview := DraftPreview(d, map[string]bool{"fdropped": true}, nil)
