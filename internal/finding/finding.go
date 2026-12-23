@@ -75,13 +75,18 @@ func (s Severity) Valid() bool {
 // Below reports a known severity ranked lower than threshold. An unknown
 // severity or threshold never counts as below, so a missing classification
 // keeps its inline comment and a missing threshold falls back to the default.
+// Legacy "low" findings remain below a legacy "medium" threshold so historical
+// snapshots and in-flight publish reconciliations keep their original folding.
 func (s Severity) Below(threshold Severity) bool {
-	s = s.Canonical()
-	threshold = threshold.Canonical()
-	if !s.Valid() || !threshold.Valid() {
+	if threshold == "medium" && s == "low" {
+		return true
+	}
+	cs := s.Canonical()
+	ct := threshold.Canonical()
+	if !cs.Valid() || !ct.Valid() {
 		return false
 	}
-	return s.Rank() < threshold.Rank()
+	return cs.Rank() < ct.Rank()
 }
 
 const (

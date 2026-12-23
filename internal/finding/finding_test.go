@@ -52,6 +52,15 @@ func TestSeverityRank(t *testing.T) {
 			t.Errorf("Severity(%q).Canonical()=%q want %q", tc.severity, got, tc.canon)
 		}
 	}
+	if !Severity("low").Below(Severity("medium")) {
+		t.Errorf(`Severity("low").Below(Severity("medium")) = false, want true`)
+	}
+	if Severity("medium").Below(Severity("medium")) {
+		t.Errorf(`Severity("medium").Below(Severity("medium")) = true, want false`)
+	}
+	if Severity("low").Below(SeverityWarning) {
+		t.Errorf(`Severity("low").Below(SeverityWarning) = true, want false`)
+	}
 }
 
 func TestAnchorInsidePartialAndOutside(t *testing.T) {

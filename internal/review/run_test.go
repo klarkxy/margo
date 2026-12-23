@@ -192,7 +192,7 @@ func TestRunKeepsUnverifiedFindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(result.Findings) != 1 || result.Findings[0].Kind != finding.KindInvestigate || result.Findings[0].Severity != finding.SeverityError {
-		t.Fatalf("expected a high-severity investigate finding, got %#v", result.Findings)
+		t.Fatalf("expected an error-severity investigate finding, got %#v", result.Findings)
 	}
 }
 

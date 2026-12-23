@@ -104,14 +104,24 @@ func (d Draft) RenderedInlineMinSeverity() string {
 
 func snapshotInlineMinSeverity(d Draft) string {
 	if d.Posted != nil {
-		if value := normalizeLegacyInlineMinSeverity(d.Posted.InlineMinSeverity); ValidInlineMinSeverity(value) {
+		if value := snapshotSeverityValue(d.Posted.InlineMinSeverity); value != "" {
 			return value
 		}
 	}
 	if d.PublishIntent != nil {
-		if value := normalizeLegacyInlineMinSeverity(d.PublishIntent.InlineMinSeverity); ValidInlineMinSeverity(value) {
+		if value := snapshotSeverityValue(d.PublishIntent.InlineMinSeverity); value != "" {
 			return value
 		}
+	}
+	return ""
+}
+
+func snapshotSeverityValue(value string) string {
+	if value == "medium" {
+		return value
+	}
+	if normalized := normalizeLegacyInlineMinSeverity(value); ValidInlineMinSeverity(normalized) {
+		return normalized
 	}
 	return ""
 }

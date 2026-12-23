@@ -921,8 +921,8 @@ func postableInline(f finding.Finding) bool {
 // inlineThreshold is the lowest severity that still earns an inline review
 // comment for this draft. Findings below it are folded into the review summary.
 func inlineThreshold(d store.Draft) finding.Severity {
-	threshold := finding.Severity(d.RenderedInlineMinSeverity()).Canonical()
-	if !threshold.Valid() {
+	threshold := finding.Severity(d.RenderedInlineMinSeverity())
+	if !threshold.Canonical().Valid() {
 		return finding.SeverityWarning
 	}
 	return threshold
@@ -1274,7 +1274,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	if len(folded) > 0 {
 		b.WriteString("\nFolded into the review summary:\n")
 		for _, f := range folded {
-			fmt.Fprintf(&b, "- %s [%s] %s %s\n", f.ID, f.Severity, githubLocation(f.Path, f.StartLine, f.EndLine), f.Title)
+			fmt.Fprintf(&b, "- %s [%s] %s %s\n", f.ID, f.Severity.Canonical(), githubLocation(f.Path, f.StartLine, f.EndLine), f.Title)
 		}
 	}
 	if len(d.Rechecks) > 0 {
@@ -1297,7 +1297,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		for _, f := range skipped {
 			fmt.Fprintf(&b, "- %s: %s", f.ID, skipReason(f, drop, commentIDs, threshold))
 			if f.Kind == finding.KindInvestigate {
-				fmt.Fprintf(&b, " [%s] %s:%d %s", f.Severity, f.Path, f.StartLine, f.Title)
+				fmt.Fprintf(&b, " [%s] %s:%d %s", f.Severity.Canonical(), f.Path, f.StartLine, f.Title)
 			}
 			b.WriteByte('\n')
 		}

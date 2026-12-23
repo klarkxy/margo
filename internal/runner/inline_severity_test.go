@@ -115,6 +115,50 @@ func TestPendingIntentKeepsInlineMinSeveritySnapshotAcrossReconcile(t *testing.T
 	}
 }
 
+func TestLegacyMediumPublishIntentReconcilesLegacyLowFindingWithoutInlineComment(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			ctx := context.Background()
+			db := lf.open(t)
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			ts.loseReviewResponse = true
+			med := finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.Severity("medium"), Path: "x.go", StartLine: 10, EndLine: 10, Title: "legacy med", Scenario: "med scenario", Inline: true}
+			low := finding.Finding{ID: "flow", Kind: finding.KindBug, Severity: finding.Severity("low"), Path: "y.go", StartLine: 15, EndLine: 15, Title: "legacy low", Scenario: "low scenario", Inline: true}
+			d := savePostTestDraft(t, db, []finding.Finding{med, low})
+			d.PublishIntent = &store.PublishIntent{ID: "legacy-intent", InlineMinSeverity: "medium"}
+			if err := db.SaveDraft(&d); err != nil {
+				t.Fatal(err)
+			}
+			// Simulate the review already submitted on GitHub under the old
+			// five-level threshold where "low" was folded and only "medium"
+			// received an inline comment.
+			deps := postDeps(db, ts)
+			review, err := PreviewDraftReview(db, d, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(review.Comments) != 1 || !strings.Contains(review.Comments[0].Body, "legacy med") {
+				t.Fatalf("legacy medium intent preview comments = %#v", review.Comments)
+			}
+			review.Body = strings.TrimSpace(review.Body) + "\n\n" + publishMarker(d.PublishIntent.ID)
+			if _, err := deps.GitHub.CreateReview(ctx, "o", "r", 7, review); err != nil && !errors.Is(err, store.ErrPublishPending) {
+				// loseReviewResponse causes CreateReview to return EOF after recording the review on ts.
+			}
+			result, err := Reconcile(ctx, deps, d.ID, d.PublishIntent.ID)
+			if err != nil || !result.Reconciled {
+				t.Fatalf("reconcile legacy medium intent: %#v, %v", result, err)
+			}
+			loaded, err := db.LoadDraft(d.ID)
+			if err != nil || loaded.Posted == nil || loaded.PublishIntent != nil {
+				t.Fatalf("reconciled draft still pending or unposted: %#v, %v", loaded, err)
+			}
+			if loaded.Posted.InlineMinSeverity != "medium" {
+				t.Fatalf("reconciled snapshot = %q, want medium", loaded.Posted.InlineMinSeverity)
+			}
+		})
+	}
+}
+
 func TestFoldedFindingsRecheckAndResolution(t *testing.T) {
 	for _, lf := range ledgerFactories {
 		t.Run(lf.name, func(t *testing.T) {

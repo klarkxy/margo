@@ -93,6 +93,13 @@ func TestDraftInlineMinSeveritySnapshots(t *testing.T) {
 	if got := DraftInlineMinSeverity(legacyValuePosted, cfg); got != InlineMinSeverityError {
 		t.Fatalf("legacy posted value snapshot = %q, want error", got)
 	}
+	legacyMediumPosted := Draft{Owner: "o", Repo: "r", Posted: &PostRecord{InlineMinSeverity: "medium"}}
+	if got := DraftInlineMinSeverity(legacyMediumPosted, cfg); got != "medium" {
+		t.Fatalf("legacy posted medium snapshot = %q, want medium", got)
+	}
+	if got := legacyMediumPosted.RenderedInlineMinSeverity(); got != "medium" {
+		t.Fatalf("legacy rendered medium snapshot = %q, want medium", got)
+	}
 	legacyPosted := Draft{Owner: "o", Repo: "r", Posted: &PostRecord{}}
 	if got := DraftInlineMinSeverity(legacyPosted, cfg); got != InlineMinSeverityInfo {
 		t.Fatalf("legacy posted record = %q, want info", got)
@@ -115,15 +122,9 @@ func TestDraftInlineMinSeveritySnapshots(t *testing.T) {
 
 func TestLoadConfigNormalizesLegacyInlineMinSeverity(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("APPDATA", dir)
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	t.Setenv("HOME", dir)
-	configDir := filepath.Join(dir, "margo")
-	if err := os.MkdirAll(configDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(SetConfigDirForTest(dir))
 	data := []byte(`{"model":"model","inline_min_severity":"high","repos":[{"name":"o/r","inline_min_severity":"medium"},{"name":"o/s","inline_min_severity":"low"}]}` + "\n")
-	if err := os.WriteFile(filepath.Join(configDir, "config.json"), data, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadConfig()

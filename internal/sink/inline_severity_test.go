@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -116,5 +117,37 @@ func TestGitHubReviewPostedSnapshotOverridesDraftThreshold(t *testing.T) {
 	_, comments, _, _ = GitHubReview(d, nil, nil)
 	if len(comments) != 1 {
 		t.Fatalf("posted snapshot should win over live threshold, got %d comments", len(comments))
+	}
+}
+
+func TestGitHubReviewLegacyMediumSnapshotKeepsLegacyLowFoldedAndCanonicalPreview(t *testing.T) {
+	d := store.Draft{
+		ID:       "repo-7-abcdef1-legacy",
+		Owner:    "owner",
+		Repo:     "repo",
+		Number:   7,
+		HTMLURL:  "https://github.com/owner/repo/pull/7",
+		HeadSHA:  "abcdef1234567890",
+		Language: "en",
+		Posted:   &store.PostRecord{InlineMinSeverity: "medium"},
+		Findings: []finding.Finding{
+			{ID: "fmed", Kind: finding.KindBug, Severity: finding.Severity("medium"), Path: "x.go", StartLine: 10, EndLine: 10, Title: "legacy medium", Scenario: "med scenario", Inline: true},
+			{ID: "flow", Kind: finding.KindBug, Severity: finding.Severity("low"), Path: "y.go", StartLine: 20, EndLine: 20, Title: "legacy low", Scenario: "low scenario", Inline: true},
+			{ID: "finv", Kind: finding.KindInvestigate, Severity: finding.Severity("high"), Path: "z.go", StartLine: 30, EndLine: 30, Title: "legacy investigate", Scenario: "inv scenario", Inline: true},
+		},
+	}
+	body, comments, posted, skipped := GitHubReview(d, nil, nil)
+	if len(comments) != 1 || len(posted) != 2 || len(skipped) != 1 {
+		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
+	}
+	if !strings.Contains(comments[0].Body, "legacy medium") || !strings.Contains(body, "legacy low") {
+		t.Fatalf("legacy medium snapshot did not keep legacy low folded:\ncomments=%#v\nbody=%s", comments, body)
+	}
+	preview := DraftPreview(d, nil, nil)
+	if !strings.Contains(preview, "- flow [warning] y.go:20 legacy low") {
+		t.Fatalf("preview folded list did not canonicalize legacy severity:\n%s", preview)
+	}
+	if !strings.Contains(preview, "- finv: investigate [error] z.go:30 legacy investigate") {
+		t.Fatalf("preview not-posted investigate did not canonicalize legacy severity:\n%s", preview)
 	}
 }
