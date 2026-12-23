@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -67,10 +68,13 @@ func TestReviewReadDiffAcrossGroupsAndL0Prefix(t *testing.T) {
 		t.Fatalf("expected at least 2 groups, got %d", len(groups))
 	}
 
+	var mu sync.Mutex
 	var firstReq llm.Request
 	var sawCrossGroupDiff, sawDeniedSecret, sawPagedRead bool
 	var betaSavedID string
 	client := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		mu.Lock()
+		defer mu.Unlock()
 		if firstReq.System == "" {
 			firstReq = req
 		} else {
@@ -204,9 +208,12 @@ func TestReviewReadDiffL0CatalogIdenticalAcrossStages(t *testing.T) {
 	in.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
 	for _, ptcOn := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ptc=%t", ptcOn), func(t *testing.T) {
+			var mu sync.Mutex
 			var reqs []llm.Request
 			client := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+				mu.Lock()
 				reqs = append(reqs, req)
+				mu.Unlock()
 				lastParts := req.Messages[len(req.Messages)-1].Parts
 				lastText := lastParts[len(lastParts)-1].Text
 				switch {
