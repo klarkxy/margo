@@ -23,6 +23,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/state"
@@ -68,6 +69,8 @@ type Backend struct {
 	Config          func() (store.Config, error)
 	ConfigFile      *ConfigFile
 	Sampler         *perf.Sampler
+	Pool            *review.WorkerPool
+	Live            *review.LiveTracker
 }
 
 type Handler struct {
@@ -88,6 +91,8 @@ type Handler struct {
 	cfg             func() (store.Config, error)
 	metricsCache    metricsCacheState
 	sampler         *perf.Sampler
+	pool            *review.WorkerPool
+	live            *review.LiveTracker
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -366,11 +371,14 @@ func NewServer(b Backend) *Handler {
 		webLogin:        b.WebLogin,
 		cfg:             cfg,
 		sampler:         b.Sampler,
+		pool:            b.Pool,
+		live:            b.Live,
 	}
 
 	h.registerWatch()
 	h.registerBatchRetry()
 	h.registerGitHubAuth(configFile)
+	h.registerLive()
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		snap := eng.Snapshot()
 		language, settings, access := snap.WatchStatus()
@@ -404,6 +412,10 @@ func NewServer(b Backend) *Handler {
 			WatchedRepos:     watchedRepos,
 			Concurrency:      snap.Concurrency,
 			Running:          snap.Running,
+		}
+		if h.pool != nil {
+			ps := h.pool.Snapshot()
+			status.Workers = &ps
 		}
 		if !snap.BreakerOpenUntil.IsZero() && snap.BreakerOpenUntil.After(now) {
 			until := snap.BreakerOpenUntil

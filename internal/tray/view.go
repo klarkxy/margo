@@ -146,10 +146,11 @@ func (m *Model) View(c *ui.Context) {
 			page := m.ActivePage()
 			if page != PageRuns {
 				m.setManualReviewOpen(false)
+				m.closeWorkerStream()
 			}
 			switch page {
 			case PageRuns:
-				m.runsPage(c, attempts, prs, allGroups, drafts)
+				m.runsPage(c, status, attempts, prs, allGroups, drafts)
 			case PageRepos:
 				m.reposPage(c)
 			case PageTelemetry:
@@ -431,6 +432,28 @@ func (m *Model) statusBar(c *ui.Context, status api.Status, attempts []engine.At
 		healthLabels = m.discoveryHealthLabels(status.Health)
 	}
 	actions := func() {
+		if online {
+			prLimit := effectivePRConcurrency(status)
+			prLabel := fmt.Sprintf("%s %d/%d", m.Text("statusPRSlots"), running, prLimit)
+			prTip := fmt.Sprintf(m.Text("statusPRSlotsTip"), running, prLimit, status.Ready)
+			if statusTextButton(c, prLabel).Tooltip(prTip).Clicked() {
+				m.JumpToLiveRuns()
+			}
+			if status.Workers != nil {
+				w := status.Workers
+				workerLabel := fmt.Sprintf("%s %d/%d", m.Text("statusWorkerSlots"), w.Active, w.Limit)
+				if w.Waiting > 0 {
+					workerLabel += fmt.Sprintf(" (+%d)", w.Waiting)
+				}
+				workerTip := fmt.Sprintf(m.Text("statusWorkerSlotsTip"), w.Active, w.Limit, w.Waiting)
+				if btip := poolBucketsTooltip(w.Buckets); btip != "" {
+					workerTip += "\n" + btip
+				}
+				if statusTextButton(c, workerLabel).Tooltip(workerTip).Clicked() {
+					m.JumpToLiveRuns()
+				}
+			}
+		}
 		if statusTextButton(c, fmt.Sprintf("%s %d/%d", m.Text("statusQuotaHour"), status.Watch.Hour, status.Watch.HourLimit)).Clicked() {
 			m.JumpToLimits()
 		}

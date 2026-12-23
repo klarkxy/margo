@@ -233,3 +233,80 @@ func (p *WorkerPool) Limit() int {
 	}
 	return total
 }
+
+type PoolBucketSnapshot struct {
+	Model   string `json:"model"`
+	Active  int    `json:"active"`
+	Waiting int    `json:"waiting"`
+	Limit   int    `json:"limit"`
+}
+
+type PoolSnapshot struct {
+	Active  int                  `json:"active"`
+	Waiting int                  `json:"waiting"`
+	Limit   int                  `json:"limit"`
+	Buckets []PoolBucketSnapshot `json:"buckets,omitempty"`
+}
+
+func (p *WorkerPool) Snapshot() PoolSnapshot {
+	if p == nil {
+		return PoolSnapshot{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	byBucket := map[string]*PoolBucketSnapshot{}
+	ensure := func(bucket string) *PoolBucketSnapshot {
+		if b, ok := byBucket[bucket]; ok {
+			return b
+		}
+		b := &PoolBucketSnapshot{
+			Model: bucket,
+			Limit: p.limitLocked(bucket),
+		}
+		byBucket[bucket] = b
+		return b
+	}
+	for bucket, active := range p.inUse {
+		if active <= 0 {
+			continue
+		}
+		b := ensure(bucket)
+		b.Active = active
+	}
+	for _, w := range p.waiters {
+		bucket := p.bucketLocked(w.req.home)
+		b := ensure(bucket)
+		b.Waiting++
+	}
+	buckets := make([]PoolBucketSnapshot, 0, len(byBucket))
+	totalLimit := 0
+	for _, b := range byBucket {
+		buckets = append(buckets, *b)
+		totalLimit += b.Limit
+	}
+	slices.SortFunc(buckets, func(a, b PoolBucketSnapshot) int {
+		if a.Model < b.Model {
+			return -1
+		}
+		if a.Model > b.Model {
+			return 1
+		}
+		return 0
+	})
+	if totalLimit == 0 {
+		if p.idleLimit > 0 {
+			totalLimit = p.idleLimit
+		} else {
+			totalLimit = p.limit
+		}
+	}
+	if totalLimit < p.total {
+		totalLimit = p.total
+	}
+	return PoolSnapshot{
+		Active:  p.total,
+		Waiting: len(p.waiters),
+		Limit:   totalLimit,
+		Buckets: buckets,
+	}
+}

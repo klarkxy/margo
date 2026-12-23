@@ -4,13 +4,18 @@ import (
 	"fmt"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 // runsPage is the first-level Runs destination: the global queue on the left,
 // and either one run detail or the temporary manual review editor on the right.
-func (m *Model) runsPage(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary) {
+func (m *Model) runsPage(c *ui.Context, status api.Status, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary) {
+	if m.runsTab == runsLive && !m.enqueueAdvOpen && m.notificationView() == nil {
+		m.liveRunsPage(c, status, prs, attempts)
+		return
+	}
 	width, _ := c.Size()
 	active := activeRunCount(attempts, prs)
 	if m.notificationView() != nil {

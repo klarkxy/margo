@@ -268,6 +268,11 @@ type Model struct {
 	pendingCfg               *pendingConfig
 	metrics                  api.Metrics
 	perf                     perf.Snapshot
+	live                     api.LiveSnapshot
+	liveFresh                panelFreshness
+	liveUnsupported          bool
+	liveFilterPR             string
+	stream                   workerStreamState
 	lastErr                  error
 	actionErr                error
 	online                   bool
@@ -302,6 +307,7 @@ type Model struct {
 	repoResume            *repoReturnState
 	repoMissing           string
 	modelTab              int
+	runsTab               int
 	telemetryTab          int
 	lastSettingsSub       int
 	historyDraft          string
@@ -526,6 +532,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	refreshID := m.rediscovery.RefreshID
 	fetchConfig := fetchDetails || m.configConnectionErr != nil
 	fetchPerf := m.windowVisible && m.activePage == PageTelemetry
+	fetchLive := m.windowVisible && (m.activePage == PageRuns || m.activePage == PageTelemetry) && !m.liveUnsupported
 	m.mu.Unlock()
 	var attempts []engine.AttemptView
 	var prs []engine.PRView
@@ -534,8 +541,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	var cfgSnap api.ConfigSnapshot
 	var metrics api.Metrics
 	var perfSnap perf.Snapshot
+	var liveSnap api.LiveSnapshot
 	var effSnap api.EffectiveConfig
-	var attemptsErr, prsErr, draftsErr, cfgErr, metricsErr, perfErr, effErr error
+	var attemptsErr, prsErr, draftsErr, cfgErr, metricsErr, perfErr, liveErr, effErr error
 	var discovery discoveryRead
 	var reads sync.WaitGroup
 	reads.Go(func() {
@@ -577,6 +585,15 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		reads.Go(func() {
 			perfSnap, perfErr = refreshRead(ctx, m.client.Perf)
 		})
+	}
+	if fetchLive {
+		if reader, ok := m.client.(liveReader); ok {
+			reads.Go(func() {
+				liveSnap, liveErr = refreshRead(ctx, reader.Live)
+			})
+		} else {
+			fetchLive = false
+		}
 	}
 	reads.Wait()
 
@@ -746,6 +763,18 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.refresh.perf.record(perfErr)
 		if perfErr == nil {
 			m.perf = perfSnap
+		}
+	}
+	if fetchLive {
+		if isNotFoundAPIError(liveErr) {
+			m.liveUnsupported = true
+			m.liveFresh.err = nil
+		} else {
+			m.liveFresh.record(liveErr)
+			if liveErr == nil {
+				m.liveUnsupported = false
+				m.live = liveSnap
+			}
 		}
 	}
 	wasOnline := m.online

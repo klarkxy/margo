@@ -52,6 +52,11 @@ func modelSectionTab(index int) int {
 }
 
 const (
+	runsQueue = iota
+	runsLive
+)
+
+const (
 	telemetryUsage = iota
 	telemetryResources
 )
@@ -262,6 +267,15 @@ func (m *Model) modelSettingsSectionNav() (sectionNav, bool) {
 // switch between a left directory and wrapping tabs.
 func (m *Model) sectionTabs(c *ui.Context) {
 	switch m.destination() {
+	case navRuns:
+		prev := m.runsTab
+		m.secondaryTabs(c, "runs-sections", &m.runsTab, []string{m.Text("runsTabQueue"), m.Text("runsTabLive")})
+		if m.runsTab != prev {
+			if m.runsTab == runsLive {
+				m.setManualReviewOpen(false)
+				m.refreshLiveAsync()
+			}
+		}
 	case navRepositories:
 		m.secondaryTabs(c, "repo-sections", &m.repoTab, []string{m.Text("repoListTab"), m.Text("repoDiscoveryTab"), m.Text("repoScopeTab"), m.Text("routesTab")})
 	case navTelemetry:
