@@ -463,6 +463,9 @@ func (b *layerfsBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, 
 	if err != nil || b.snap == nil || b.snap.Client == nil {
 		return "", false
 	}
+	if base && b.snap.BaseSHA == "" {
+		return "", false
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

@@ -207,10 +207,18 @@ func TestLayerBinaryGrepAndDependencyFallback(t *testing.T) {
 }
 
 func TestLayerExternalInitialCommitHasNoBase(t *testing.T) {
-	s := &layerfs.Snapshot{Head: "main", Base: "main", HeadSHA: "head1234", Client: layerStub(func([]string) (string, error) { return `{"text":"head","size":4}`, nil })}
-	got, err := All(Env{FS: NewLayerFSBackend(s, nil, "", nil)})[1].Call(t.Context(), json.RawMessage(`{"path":"a"}`))
+	calls := 0
+	s := &layerfs.Snapshot{Head: "main", Base: "main", HeadSHA: "head1234", Client: layerStub(func([]string) (string, error) { calls++; return `{"text":"head","size":4}`, nil })}
+	lb := NewLayerFSBackend(s, nil, "", nil)
+	got, err := All(Env{FS: lb})[1].Call(t.Context(), json.RawMessage(`{"path":"a"}`))
 	if err == nil || got != "" {
 		t.Fatalf("initial commit base returned %q, %v", got, err)
+	}
+	if line, ok := lb.(codefs.QuickPeeker).PeekFirstNonBlankLine(t.Context(), "a", true); ok || line != "" {
+		t.Fatalf("initial commit base peek returned %q, %v", line, ok)
+	}
+	if calls != 0 {
+		t.Fatalf("initial commit base should not invoke LayerFS client, got %d calls", calls)
 	}
 }
 
