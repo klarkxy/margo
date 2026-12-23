@@ -128,6 +128,12 @@ func TestLayerFSDoctorMode(t *testing.T) {
 	}{
 		{layerfs.Config{Command: "docker", Args: []string{"exec", "-i", "lfs", "layerfs"}}, "windows", "docker"},
 		{layerfs.Config{Command: `C:\Program Files\Docker\docker.exe`, Args: []string{"exec", "-i", "lfs", "layerfs"}}, "windows", "docker"},
+		{layerfs.Config{Command: `C:\Program Files\Docker\docker.exe`, Args: []string{"exec", "-i", "lfs", "layerfs"}}, "linux", "docker"},
+		{layerfs.Config{Command: `C:\Program Files\Docker\DOCKER.EXE`, Args: []string{"exec", "-i", "lfs", "layerfs"}}, "darwin", "docker"},
+		{layerfs.Config{Command: "/usr/local/bin/docker", Args: []string{"exec", "-i", "lfs", "layerfs"}}, "linux", "docker"},
+		{layerfs.Config{Command: "/usr/local/bin/docker", Args: []string{"exec", "-i", "lfs", "layerfs"}}, "darwin", "docker"},
+		{layerfs.Config{Command: `C:\Windows\System32\OpenSSH\ssh.exe`, Args: []string{"buildbox", "layerfs"}}, "windows", "exec"},
+		{layerfs.Config{Command: "/usr/bin/podman", Args: []string{"exec", "-i", "lfs", "layerfs"}}, "linux", "exec"},
 		{layerfs.Config{Command: "ssh", Args: []string{"buildbox", "layerfs"}}, "linux", "exec"},
 		{layerfs.Config{}, "windows", "wsl2"},
 		{layerfs.Config{}, "linux", "native"},

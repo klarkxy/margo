@@ -248,7 +248,7 @@ Git 仍是唯一必需的外部运行时。可在 `config.json` 顶层的 `fs` �
 
 - `local`（默认值与最终兜底后端）：跳过 LayerFS 探测。本地工作区审查直接读取磁盘，提交区间、PR 和服务审查使用分离式 Git Worktree。
 - `git-tree`：零落盘的 Git 对象库后端，直接从 Git 对象读取已提交文件树，不在磁盘创建分离式 Worktree（适用于提交区间、PR 和服务审查）。
-- `layerfs`：使用 LayerFS v2 快照进行提交区间、PR 和服务审查，并支持将本地工作区改动投影到冻结的 LayerFS 快照中，避免审查中途磁盘修改造成漂移。探测、同步或读取失败时输出警告并安全回退，最终以 `local` 兜底。
+- `layerfs`：使用 LayerFS v2 快照进行提交区间、PR 和服务审查，并支持将本地工作区改动投影到冻结的 LayerFS 快照中，避免审查中途磁盘修改造成漂移。探测或同步失败时，Margo 会输出警告并回退到 `local`（提交审查使用分离式 Git Worktree，工作区审查使用当前工作目录）；快照就绪后的运行时读取失败，已提交 LayerFS 审查会回退到同一固定提交上的 `git-tree`，工作区 LayerFS 审查会回退到 `local` 本地磁盘。
 
 ```json
 {
@@ -267,7 +267,7 @@ Git 仍是唯一必需的外部运行时。可在 `config.json` 顶层的 `fs` �
 
 在 `margo review` 和 `margo pr` 中可用 `--fs` 覆盖配置（支持 `local`、`git-tree`、`layerfs` 及仅命令行支持的 `layerfs-strict`）。`layerfs-strict` 在后端出错时直接失败而不回退；严格模式的 PR 审查在前台运行并直接输出结果，不写入服务历史或持久草稿，服务 API 和 `--queue` 均拒绝严格模式。依赖检索优先使用固定提交，来自本地安装目录的补充文件会标明来源。长行截断后，只有 LayerFS 返回连续字节偏移及对应证明时才能安全续读。启用后可用 `margo doctor` 检查安装与配置状态。
 
-从源码构建 [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c24de70d217fa95e510c85beb2575ecfc6)。Margo 直连 2.x JSON CLI，无需 MCP 或 FUSE。`fs.layerfs.command` 可指定可执行文件路径（或搭配 `fs.layerfs.args` 使用如 `docker` 等桥接命令；设置 `args` 时必须同时配置 `command`），留空时 Linux/macOS 从 `PATH` 查找，Windows 通过 WSL2 运行，可用 `fs.layerfs.wsl_distro` 指定发行版。`fs.layerfs.root` 用于指定 LayerFS 存储根目录；WSL 的存储应放在 Linux 原生目录（如 `$HOME/.cache/margo/layerfs`），避开 `/mnt`。使用 `docker exec` 或 `podman exec`（`args[0] == "exec"`）时，Margo 会自动在 `exec` 后注入 `-e LAYERFS_CALLER=margo` 与 `-e LAYERFS_ROOT=<root>`（若参数中已通过 `-e`/`--env` 显式传入 `LAYERFS_ROOT` 则不重复注入），并在容器内通过 `/bin/sh` + `mktemp -d` 初始化新项目。使用 `ssh` 或自定义远程包装命令时，如需指定 `LAYERFS_ROOT`，请在远程命令或远程环境中显式设置（远程项目自动初始化支持 WSL2、`docker`/`podman exec` 和 `ssh`）。托管缓存 `margo/layerfs` 含受跟踪文件内容，应限制访问权限。SQLite WAL 的 NORMAL 模式无法保证断电持久性，缓存可从 Git 重建。
+从源码构建 [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c24de70d217fa95e510c85beb2575ecfc6)。Margo 直连 2.x JSON CLI，无需 MCP 或 FUSE。`fs.layerfs.command` 可指定可执行文件路径（或搭配 `fs.layerfs.args` 使用如 `docker` 等桥接命令；设置 `args` 时必须同时配置 `command`），留空时 Linux/macOS 从 `PATH` 查找，Windows 通过 WSL2 运行，可用 `fs.layerfs.wsl_distro` 指定发行版。`fs.layerfs.root` 用于指定 LayerFS 存储根目录；WSL 的存储应放在 Linux 原生目录（如 `$HOME/.cache/margo/layerfs`），避开 `/mnt`。使用 `docker exec` 或 `podman exec`（`args[0] == "exec"`）时，Margo 会自动在 `exec` 后注入 `-e LAYERFS_CALLER=margo` 与 `-e LAYERFS_ROOT=<root>`（若参数中已通过 `-e`/`--env` 显式传入 `LAYERFS_ROOT` 则不重复注入），并在容器内通过 `/bin/sh` + `mktemp -d` 初始化新项目。使用 `ssh` 时，Margo 会自动以 POSIX 单引号安全转义参数并转发 `LAYERFS_CALLER=margo` 与 `LAYERFS_ROOT=<root>`（若远程命令前缀已显式设置则不重复注入）；使用其他自定义远程包装命令时，如需指定 `LAYERFS_ROOT`，请在远程命令或远程环境中显式设置（远程项目自动初始化支持 WSL2、`docker`/`podman exec` 和 `ssh`）。托管缓存 `margo/layerfs` 含受跟踪文件内容，应限制访问权限。SQLite WAL 的 NORMAL 模式无法保证断电持久性，缓存可从 Git 重建。
 
 外部项目示例为 `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature`。默认从分叉点比较，可用 `--base` 指定基线。也可将分支选项换成 `--base A --head B` 比较两个明确的引用。只审查已提交内容，外部项目没有 Git 兜底。外部检索会跳过二进制文件，上游省略的大补丁会标记为超出大小限制。托管快照跳过大于 8 MiB 的文件，检索可能遗漏这些文件。需要完整 Git 检索范围时使用 `--fs local` 或 `--fs git-tree`。
 

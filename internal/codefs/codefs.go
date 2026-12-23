@@ -6,6 +6,8 @@ package codefs
 import "context"
 
 // FileBlob holds the result of reading a single file from a backend.
+// Backends may leave Content empty when Binary is true to avoid buffering raw
+// binary payloads; see FallbackGrep for binary search semantics.
 type FileBlob struct {
 	Content                 string
 	Size                    int64

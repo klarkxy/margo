@@ -509,6 +509,25 @@ func TestClientContainerExecCallEnvForwarding(t *testing.T) {
 				"-i", "--env", "LAYERFS_ROOT", "margo-layerfs", "layerfs", "--version", "--json",
 			},
 		},
+		{
+			name: "podman exec value-taking flags do not mask subsequent -e",
+			cfg: Config{
+				Command: "podman",
+				Args: []string{
+					"exec", "--cap-add", "SYS_PTRACE", "--cap-drop", "NET_RAW",
+					"--cidfile", "/run/ctr.cid", "--preserve-fd", "3", "--preserve-fds", "2",
+					"-i", "-e", "LAYERFS_ROOT=/custom", "ctr", "layerfs",
+				},
+				Root: "/data/layerfs",
+			},
+			callArgs: []string{"--version"},
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo",
+				"--cap-add", "SYS_PTRACE", "--cap-drop", "NET_RAW",
+				"--cidfile", "/run/ctr.cid", "--preserve-fd", "3", "--preserve-fds", "2",
+				"-i", "-e", "LAYERFS_ROOT=/custom", "ctr", "layerfs", "--version", "--json",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -596,6 +615,44 @@ func TestClientContainerExecInitProject(t *testing.T) {
 				"--detach-keys", "ctrl-p,ctrl-q", "--", "margo-layerfs",
 				"/bin/sh", "-c", remoteInitScript, "margo",
 				"env", "EXTRA=1", "layerfs", "project", "init", "margo/repo_3",
+			},
+		},
+		{
+			name: "podman exec --cap-add and value-taking flags locate container cleanly",
+			cfg: Config{
+				Command: "podman",
+				Args: []string{
+					"exec", "--cap-add", "SYS_PTRACE", "-i", "ctr", "layerfs",
+				},
+				Root: "/data/layerfs",
+			},
+			project: "margo/repo_4",
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo", "-e", "LAYERFS_ROOT=/data/layerfs",
+				"--cap-add", "SYS_PTRACE", "-i", "ctr",
+				"/bin/sh", "-c", remoteInitScript, "margo",
+				"layerfs", "project", "init", "margo/repo_4",
+			},
+		},
+		{
+			name: "podman exec with cap-drop cidfile preserve-fd and preserve-fds",
+			cfg: Config{
+				Command: "podman",
+				Args: []string{
+					"exec", "--cap-add", "SYS_PTRACE", "--cap-drop", "NET_RAW",
+					"--cidfile", "/run/ctr.cid", "--preserve-fd", "3", "--preserve-fds", "2",
+					"-i", "ctr", "layerfs",
+				},
+				Root: "/data/layerfs",
+			},
+			project: "margo/repo_5",
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo", "-e", "LAYERFS_ROOT=/data/layerfs",
+				"--cap-add", "SYS_PTRACE", "--cap-drop", "NET_RAW",
+				"--cidfile", "/run/ctr.cid", "--preserve-fd", "3", "--preserve-fds", "2",
+				"-i", "ctr",
+				"/bin/sh", "-c", remoteInitScript, "margo",
+				"layerfs", "project", "init", "margo/repo_5",
 			},
 		},
 	}
@@ -736,4 +793,134 @@ func TestClientSSHAndCustomRemoteInitProject(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClientSSHCallSafeQuotingAndEnvForwarding(t *testing.T) {
+	t.Run("adversarial arguments are POSIX single-quoted and env vars are forwarded", func(t *testing.T) {
+		rec := interceptExec(t, `{"ok":true}`)
+		c, err := New(Config{
+			Command: "ssh",
+			Args:    []string{"-i", "/home/dev/.ssh/id_ed25519", "-p", "2222", "-o", "BatchMode=yes", "dev@host", "/usr/local/bin/layerfs"},
+			Root:    "/data/layerfs",
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		adversarial := []string{
+			"search",
+			"margo/repo",
+			"main",
+			"; id",
+			"$(whoami)",
+			"`touch /tmp/pwn`",
+			"a'b",
+			"'a'b'",
+			"$HOME",
+			"| cat /etc/passwd",
+		}
+		if err := c.Call(t.Context(), nil, nil, adversarial...); err != nil {
+			t.Fatalf("Call failed: %v", err)
+		}
+		if rec.calls != 1 {
+			t.Fatalf("expected 1 exec call, got %d", rec.calls)
+		}
+		wantPrefix := []string{"-i", "/home/dev/.ssh/id_ed25519", "-p", "2222", "-o", "BatchMode=yes", "dev@host"}
+		if len(rec.args) != len(wantPrefix)+1 || !slices.Equal(rec.args[:len(wantPrefix)], wantPrefix) {
+			t.Fatalf("ssh argv must pass prefix plus one single-quoted remote string, got %q", rec.args)
+		}
+		wantRemote := strings.Join([]string{
+			`'env'`,
+			`'LAYERFS_CALLER=margo'`,
+			`'LAYERFS_ROOT=/data/layerfs'`,
+			`'/usr/local/bin/layerfs'`,
+			`'search'`,
+			`'margo/repo'`,
+			`'main'`,
+			`'; id'`,
+			`'$(whoami)'`,
+			"'`touch /tmp/pwn`'",
+			`'a'\''b'`,
+			`''\''a'\''b'\'''`,
+			`'$HOME'`,
+			`'| cat /etc/passwd'`,
+			`'--json'`,
+		}, " ")
+		if got := rec.args[len(wantPrefix)]; got != wantRemote {
+			t.Fatalf("remote command =\n  %s\nwant:\n  %s", got, wantRemote)
+		}
+	})
+
+	t.Run("ssh.exe respects explicit LAYERFS_ROOT without duplicating", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			args       []string
+			root       string
+			wantRemote string
+		}{
+			{
+				name: "leading assignment",
+				args: []string{"-qT", "dev@host", "LAYERFS_ROOT=/custom", "layerfs"},
+				root: "/data/layerfs",
+				wantRemote: strings.Join([]string{
+					`'env'`, `'LAYERFS_CALLER=margo'`, `'LAYERFS_ROOT=/custom'`, `'layerfs'`, `'--version'`, `'--json'`,
+				}, " "),
+			},
+			{
+				name: "leading env assignment",
+				args: []string{"dev@host", "env", "LAYERFS_ROOT=/custom", "LAYERFS_CALLER=custom", "layerfs"},
+				root: "/data/layerfs",
+				wantRemote: strings.Join([]string{
+					`'env'`, `'env'`, `'LAYERFS_ROOT=/custom'`, `'LAYERFS_CALLER=custom'`, `'layerfs'`, `'--version'`, `'--json'`,
+				}, " "),
+			},
+			{
+				name: "empty root omits LAYERFS_ROOT",
+				args: []string{"dev@host", "layerfs"},
+				root: "",
+				wantRemote: strings.Join([]string{
+					`'env'`, `'LAYERFS_CALLER=margo'`, `'layerfs'`, `'--version'`, `'--json'`,
+				}, " "),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := interceptExec(t, `{"version":"2.0.0"}`)
+				c, err := New(Config{
+					Command: `C:\Windows\System32\OpenSSH\ssh.exe`,
+					Args:    tc.args,
+					Root:    tc.root,
+				}, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Call(t.Context(), nil, nil, "--version"); err != nil {
+					t.Fatalf("Call failed: %v", err)
+				}
+				if rec.calls != 1 {
+					t.Fatalf("expected 1 exec call, got %d", rec.calls)
+				}
+				if got := rec.args[len(rec.args)-1]; got != tc.wantRemote {
+					t.Fatalf("remote command =\n  %s\nwant:\n  %s", got, tc.wantRemote)
+				}
+			})
+		}
+	})
+
+	t.Run("ssh missing remote command fails closed without invoking exec", func(t *testing.T) {
+		rec := interceptExec(t, "{}")
+		c, err := New(Config{
+			Command: "ssh",
+			Args:    []string{"-i", "/home/dev/.ssh/id_ed25519", "dev@host"},
+			Root:    "/data/layerfs",
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Call(t.Context(), nil, nil, "--version"); !IsCode(err, "Failed") {
+			t.Fatalf("expected Failed error, got %v", err)
+		}
+		if rec.calls != 0 {
+			t.Fatalf("expected 0 exec calls, got %d", rec.calls)
+		}
+	})
 }

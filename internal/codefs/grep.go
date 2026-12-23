@@ -13,6 +13,14 @@ import (
 // FallbackGrep implements grep over any Backend using FindFiles/FindBaseFiles
 // and ReadHead/ReadBase, allowing backends that do not implement Searcher to
 // support full grep semantics automatically.
+//
+// Binary files (FileBlob.Binary == true or content containing a NUL byte) are
+// matched against FileBlob.Content when the backend supplies raw bytes and
+// reported with Binary: true. Backends that omit Content for binary blobs
+// (FileBlob.Binary == true with empty Content) cannot be inspected by
+// FallbackGrep and are skipped rather than producing false matches; backends
+// requiring binary search without returning raw bytes from ReadHead/ReadBase
+// should implement Searcher.
 func FallbackGrep(ctx context.Context, b Backend, base bool, req GrepRequest) ([]GrepMatch, error) {
 	if b == nil {
 		return nil, errors.New("codefs: nil backend")
@@ -30,7 +38,7 @@ func FallbackGrep(ctx context.Context, b Backend, base bool, req GrepRequest) ([
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
-		return nil, fmt.Errorf("invalid regular expression %q: %w", req.Pattern, err)
+		return nil, fmt.Errorf(`invalid regular expression %q: %w (grep uses extended regex; escape literal metacharacters such as \(, \[, \{, \., or \+)`, req.Pattern, err)
 	}
 	re.Longest()
 
@@ -82,6 +90,9 @@ func FallbackGrep(ctx context.Context, b Backend, base bool, req GrepRequest) ([
 
 		isBinary := blob.Binary || strings.IndexByte(blob.Content, 0) >= 0
 		if isBinary {
+			// When a backend omits raw bytes for binary files (Binary: true,
+			// Content: ""), FallbackGrep cannot inspect the payload and skips
+			// it to avoid false-positive matches on arbitrary patterns.
 			if blob.Content != "" && re.MatchString(blob.Content) {
 				switch req.Mode {
 				case "files":

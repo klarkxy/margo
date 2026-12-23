@@ -235,6 +235,10 @@ func TestFallbackGrepModesAndContext(t *testing.T) {
 				Size:    12,
 				Binary:  true,
 			},
+			"bin_implicit.dat": {
+				Content: "raw\x00foo\x00end",
+				Size:    11,
+			},
 		},
 		baseFiles: map[string]codefs.FileBlob{
 			"old.go": {
@@ -254,6 +258,7 @@ func TestFallbackGrepModesAndContext(t *testing.T) {
 	want := []codefs.GrepMatch{
 		{Path: "a/sub.go", Line: 2, Column: 6, Text: "beta foo", IsHit: true},
 		{Path: "b.go", Line: 2, Column: 1, Text: "foo bar foo", IsHit: true},
+		{Path: "bin_implicit.dat", Line: 1, Text: "[binary file matches]", IsHit: true, Binary: true},
 		{Path: "bin_match.dat", Line: 1, Text: "[binary file matches]", IsHit: true, Binary: true},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -290,6 +295,7 @@ func TestFallbackGrepModesAndContext(t *testing.T) {
 	wantFiles := []codefs.GrepMatch{
 		{Path: "a/sub.go", IsHit: true},
 		{Path: "b.go", IsHit: true},
+		{Path: "bin_implicit.dat", IsHit: true, Binary: true},
 		{Path: "bin_match.dat", IsHit: true, Binary: true},
 	}
 	if !reflect.DeepEqual(gotFiles, wantFiles) {
@@ -304,10 +310,29 @@ func TestFallbackGrepModesAndContext(t *testing.T) {
 	wantCount := []codefs.GrepMatch{
 		{Path: "a/sub.go", IsHit: true, Count: 1},
 		{Path: "b.go", IsHit: true, Count: 2},
+		{Path: "bin_implicit.dat", IsHit: true, Binary: true, Count: 1},
 		{Path: "bin_match.dat", IsHit: true, Binary: true, Count: 1},
 	}
 	if !reflect.DeepEqual(gotCount, wantCount) {
 		t.Fatalf("count mode:\ngot  %#v\nwant %#v", gotCount, wantCount)
+	}
+
+	// Binary blobs with omitted Content must not false-positive even on match-all patterns.
+	gotBinEmpty, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: ".*", Glob: "bin_empty.dat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotBinEmpty) != 0 {
+		t.Fatalf("expected omitted-content binary blob to be skipped, got %#v", gotBinEmpty)
+	}
+
+	// Binary blobs with supplied Content must not match unrelated patterns.
+	gotBinMiss, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: "nonexistent", Glob: "bin_match.dat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotBinMiss) != 0 {
+		t.Fatalf("expected no match for unrelated pattern on binary blob, got %#v", gotBinMiss)
 	}
 
 	// Base side search.
@@ -338,8 +363,18 @@ func TestFallbackGrepErrorsAndEdgeCases(t *testing.T) {
 		headList: []string{"", "keep.go", "keep.go", "vanished.go", "other.txt"},
 	}
 
-	if _, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: "[unclosed"}); err == nil {
+	_, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: "[unclosed"})
+	if err == nil {
 		t.Fatal("expected error for invalid regex")
+	}
+	for _, wantSub := range []string{
+		`invalid regular expression "[unclosed"`,
+		"grep uses extended regex",
+		`escape literal metacharacters such as \(, \[, \{, \., or \+`,
+	} {
+		if !strings.Contains(err.Error(), wantSub) {
+			t.Fatalf("invalid regex error %q missing %q", err.Error(), wantSub)
+		}
 	}
 
 	// Vanished file (os.ErrNotExist) is skipped; glob filters out other.txt; duplicates collapsed.

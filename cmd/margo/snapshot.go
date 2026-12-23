@@ -5,7 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"path/filepath"
+	"path"
 	"runtime"
 	"strings"
 	"time"
@@ -26,10 +26,15 @@ func fsFlag(fs *flag.FlagSet) *string {
 	return &backend
 }
 
+func commandBaseName(command string) string {
+	normalized := strings.ReplaceAll(strings.TrimSpace(command), `\`, "/")
+	base := path.Base(normalized)
+	return strings.TrimSuffix(strings.ToLower(base), ".exe")
+}
+
 func layerFSDoctorMode(cfg layerfs.Config, goos string) string {
 	if len(cfg.Args) > 0 {
-		cmd := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(cfg.Command))), ".exe")
-		if cmd == "docker" {
+		if commandBaseName(cfg.Command) == "docker" {
 			return "docker"
 		}
 		return "exec"

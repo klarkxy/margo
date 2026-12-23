@@ -359,7 +359,7 @@ func parseContainerExec(args []string) (containerIdx int, envVars map[string]boo
 				}
 				recordEnvName(envVars, args[i+1])
 				i += 2
-			case "--env-file", "--user", "--workdir", "--detach-keys", "--preserve-fds", "--cidfile":
+			case "--cap-add", "--cap-drop", "--cidfile", "--detach-keys", "--env-file", "--preserve-fd", "--preserve-fds", "--user", "--workdir":
 				if i+1 >= len(args) {
 					return -1, envVars, false
 				}
@@ -493,6 +493,20 @@ func shQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func buildSSHRemoteTokens(remoteCmd []string, root string, extraArgs ...string) []string {
+	tokens := make([]string, 0, 3+len(remoteCmd)+len(extraArgs))
+	tokens = append(tokens, "env")
+	if !hasLeadingEnv(remoteCmd, "LAYERFS_CALLER") {
+		tokens = append(tokens, "LAYERFS_CALLER=margo")
+	}
+	if root != "" && !hasLeadingEnv(remoteCmd, "LAYERFS_ROOT") {
+		tokens = append(tokens, "LAYERFS_ROOT="+root)
+	}
+	tokens = append(tokens, remoteCmd...)
+	tokens = append(tokens, extraArgs...)
+	return tokens
+}
+
 // InitProject never passes the review checkout to LayerFS's recursive importer.
 func (c *Client) InitProject(ctx context.Context, project string) error {
 	if c.wsl {
@@ -519,15 +533,7 @@ func (c *Client) InitProject(ctx context.Context, project string) error {
 		}
 		sshPrefix := c.args[:destIdx+1]
 		remoteCmd := c.args[destIdx+1:]
-		posArgs := []string{"env"}
-		if !hasLeadingEnv(remoteCmd, "LAYERFS_CALLER") {
-			posArgs = append(posArgs, "LAYERFS_CALLER=margo")
-		}
-		if c.root != "" && !hasLeadingEnv(remoteCmd, "LAYERFS_ROOT") {
-			posArgs = append(posArgs, "LAYERFS_ROOT="+c.root)
-		}
-		posArgs = append(posArgs, remoteCmd...)
-		posArgs = append(posArgs, "project", "init", project)
+		posArgs := buildSSHRemoteTokens(remoteCmd, c.root, "project", "init", project)
 		parts := make([]string, 0, 4+len(posArgs))
 		parts = append(parts, "/bin/sh", "-c", shQuote(remoteInitScript), "margo")
 		for _, a := range posArgs {
@@ -564,6 +570,26 @@ func (b *limitedOutput) Write(p []byte) (int, error) {
 }
 
 func (c *Client) Call(ctx context.Context, stdin []byte, out any, args ...string) error {
+	if isSSH(c.command, c.args) {
+		destIdx, ok := parseSSHExec(c.args)
+		if !ok {
+			return &Error{Code: "Failed", Message: "cannot locate destination and command in ssh args"}
+		}
+		sshPrefix := c.args[:destIdx+1]
+		remoteCmd := c.args[destIdx+1:]
+		extra := make([]string, 0, len(args)+1)
+		extra = append(extra, args...)
+		extra = append(extra, "--json")
+		tokens := buildSSHRemoteTokens(remoteCmd, c.root, extra...)
+		quoted := make([]string, len(tokens))
+		for i, tok := range tokens {
+			quoted[i] = shQuote(tok)
+		}
+		cmdArgs := make([]string, 0, len(sshPrefix)+1)
+		cmdArgs = append(cmdArgs, sshPrefix...)
+		cmdArgs = append(cmdArgs, strings.Join(quoted, " "))
+		return c.run(ctx, stdin, out, cmdArgs)
+	}
 	var cmdArgs []string
 	if c.wsl {
 		if c.distro != "" {
