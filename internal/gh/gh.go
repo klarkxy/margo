@@ -58,11 +58,21 @@ type Client struct {
 	affiliatedTk         string
 }
 
+type APIErrorDetail struct {
+	Resource string `json:"resource,omitempty"`
+	Field    string `json:"field,omitempty"`
+	Code     string `json:"code,omitempty"`
+	Message  string `json:"message,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+}
+
 type APIError struct {
 	Method       string
 	Path         string
 	Status       int
 	Message      string
+	Errors       []APIErrorDetail
+	RawErrors    []string
 	RetryAfter   time.Duration
 	retryAt      time.Time
 	RateLimited  bool
@@ -465,7 +475,40 @@ func parseAPIErrorAt(method, path string, status int, header http.Header, data [
 		path = strings.ReplaceAll(path, token, "[redacted]")
 		message = strings.ReplaceAll(message, token, "[redacted]")
 	}
-	apiErr := &APIError{Method: method, Path: path, Status: status, Message: message}
+	redactDetail := func(s string) string {
+		if strings.Contains(strings.ToLower(s), "authorization") {
+			return http.StatusText(status)
+		}
+		if token != "" {
+			s = strings.ReplaceAll(s, token, "[redacted]")
+		}
+		return s
+	}
+	var parsedErrors []APIErrorDetail
+	var rawErrors []string
+	if len(payload.Errors) > 0 && string(payload.Errors) != "null" {
+		var items []json.RawMessage
+		if err := json.Unmarshal(payload.Errors, &items); err == nil {
+			for _, rawItem := range items {
+				var text string
+				if err := json.Unmarshal(rawItem, &text); err == nil {
+					rawErrors = append(rawErrors, redactDetail(text))
+					continue
+				}
+				var detail APIErrorDetail
+				if err := json.Unmarshal(rawItem, &detail); err == nil &&
+					(detail.Resource != "" || detail.Field != "" || detail.Code != "" || detail.Message != "" || detail.Detail != "") {
+					detail.Resource = redactDetail(detail.Resource)
+					detail.Field = redactDetail(detail.Field)
+					detail.Code = redactDetail(detail.Code)
+					detail.Message = redactDetail(detail.Message)
+					detail.Detail = redactDetail(detail.Detail)
+					parsedErrors = append(parsedErrors, detail)
+				}
+			}
+		}
+	}
+	apiErr := &APIError{Method: method, Path: path, Status: status, Message: message, Errors: parsedErrors, RawErrors: rawErrors}
 	apiErr.RetryAfter = retryDelay(header.Get("Retry-After"), now)
 	if apiErr.RetryAfter > 0 {
 		apiErr.retryAt = now.Add(apiErr.RetryAfter)

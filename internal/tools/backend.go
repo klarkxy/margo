@@ -72,6 +72,13 @@ func (env worktreeBackend) ReadBase(ctx context.Context, rel string) (FileBlob, 
 	return FileBlob{Content: out, Size: int64(len(out))}, err
 }
 
+type headNotFoundError struct {
+	msg string
+}
+
+func (e headNotFoundError) Error() string        { return e.msg }
+func (e headNotFoundError) Is(target error) bool { return target == os.ErrNotExist }
+
 func (env worktreeBackend) ReadHead(ctx context.Context, rel string) (FileBlob, error) {
 	root, err := fileRoot(env.RepoDir)
 	if err != nil {
@@ -96,7 +103,11 @@ func (env worktreeBackend) ReadHead(ctx context.Context, rel string) (FileBlob, 
 		}
 	}
 	if err != nil {
-		return FileBlob{}, fmt.Errorf("read %s: %s", rel, env.sanitize(err.Error()))
+		msg := fmt.Sprintf("read %s: %s", rel, env.sanitize(err.Error()))
+		if os.IsNotExist(err) {
+			return FileBlob{}, headNotFoundError{msg: msg}
+		}
+		return FileBlob{}, errors.New(msg)
 	}
 	return FileBlob{Content: string(data), Size: int64(len(data))}, nil
 }

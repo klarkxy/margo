@@ -878,18 +878,20 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 		for _, entry := range entries {
 			upsertFindingEntry(clone, entry, publishedAt, record.ReviewID)
 		}
-		if work.Reply == nil {
+		if work.Reply == nil && !record.Partial {
 			for _, recheck := range work.Rechecks {
 				setFindingStatus(clone, recheck.ID, recheck.Status, work.HeadSHA, publishedAt, record.ReviewID)
 			}
 		}
 		rec := record
+		rec.ReviewIDs = slices.Clone(record.ReviewIDs)
+		rec.Quarantined = slices.Clone(record.Quarantined)
 		work.Posted = &rec
 		if work.Reply != nil {
 			work.Reply.AutoPending = false
 			work.Reply.RetryAt = time.Time{}
 			work.Reply.LocalReason = ""
-		} else if work.PublishIntent.AutoReplies && record.ReviewID > 0 {
+		} else if !record.Partial && work.PublishIntent.AutoReplies && record.ReviewID > 0 {
 			// The receipt and the authorization to resume its replies must survive together.
 			for i := range clone.Drafts {
 				child := &clone.Drafts[i]
@@ -901,9 +903,17 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 		}
 	} else if work.Posted.ReviewID != record.ReviewID {
 		return fmt.Errorf("cannot repair findings for review %d", record.ReviewID)
-	} else if len(record.RootCommentIDs) > 0 {
-		work.Posted.PublisherID = record.PublisherID
-		work.Posted.RootCommentIDs = maps.Clone(record.RootCommentIDs)
+	} else {
+		if len(record.RootCommentIDs) > 0 {
+			work.Posted.PublisherID = record.PublisherID
+			work.Posted.RootCommentIDs = maps.Clone(record.RootCommentIDs)
+		}
+		if len(record.ReviewIDs) > 0 {
+			work.Posted.ReviewIDs = slices.Clone(record.ReviewIDs)
+		}
+		if len(record.Quarantined) > 0 {
+			work.Posted.Quarantined = slices.Clone(record.Quarantined)
+		}
 	}
 	for _, entry := range entries {
 		if entry.CommentID == 0 {

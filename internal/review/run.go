@@ -765,13 +765,26 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 	}
 	_ = artifacts.WriteDebugJSON("candidates.json", candidates)
+	readCtx, cancelRead := context.WithTimeout(parent, 10*time.Second)
+	defer cancelRead()
+	var readHead finding.HeadFileReader
+	if env.RepoDir != "" || env.Snapshot != nil {
+		readHead = func(path string) (string, error) {
+			return env.ReadHeadContent(readCtx, path)
+		}
+	}
 	var anchored []finding.Finding
 	for _, c := range candidates {
 		f := finding.CandidateToFinding(c)
+		finding.ResolveLocation(&f, anchorSet, readHead)
 		finding.Anchor(&f, anchorSet)
 		anchored = append(anchored, f)
 	}
-	result.Findings = finding.FilterKnown(finding.Dedupe(anchored), opts.Input.Known)
+	// Filter known findings BEFORE Dedupe so an overlapping known finding's
+	// ExistingCode cannot pollute a merged new finding, and surviving merged
+	// findings are never dropped by widened line ranges after Dedupe.
+	filtered := finding.FilterKnownWithDiff(anchored, opts.Input.Known, opts.Input.Anchor, opts.Input.Diff)
+	result.Findings = finding.Dedupe(filtered)
 	uniquifyFindingIDs(result.Findings)
 	for i := range result.Findings {
 		finding.Anchor(&result.Findings[i], anchorSet)

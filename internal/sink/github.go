@@ -1,12 +1,16 @@
 package sink
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -878,10 +882,22 @@ func stripURLSchemes(s string) string {
 	return s
 }
 
-func sortedDraftFindings(in []finding.Finding) []finding.Finding {
-	out := append([]finding.Finding(nil), in...)
-	SortFindings(out)
-	return out
+func sortedDraftFindingIndices(in []finding.Finding) []int {
+	order := make([]int, len(in))
+	for i := range in {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		a, b := in[order[i]], in[order[j]]
+		if a.Severity.Rank() != b.Severity.Rank() {
+			return a.Severity.Rank() > b.Severity.Rank()
+		}
+		if a.Path != b.Path {
+			return a.Path < b.Path
+		}
+		return a.StartLine < b.StartLine
+	})
+	return order
 }
 
 func findingMetadata(f finding.Finding) string {
@@ -1061,6 +1077,9 @@ func inlineComment(f finding.Finding, threshold finding.Severity) bool {
 
 // InlineFinding reports whether the published threshold and location allow an inline root.
 func InlineFinding(d store.Draft, f finding.Finding) bool {
+	if reviewQuarantined(d)[f.ID] {
+		return false
+	}
 	return inlineComment(f, inlineThreshold(d))
 }
 
@@ -1080,6 +1099,19 @@ func reviewDrops(d store.Draft, drop map[string]bool) map[string]bool {
 		drop[id] = true
 	}
 	return drop
+}
+
+func reviewQuarantined(d store.Draft) map[string]bool {
+	if d.Posted == nil || len(d.Posted.Quarantined) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(d.Posted.Quarantined))
+	for _, id := range d.Posted.Quarantined {
+		if id != "" {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 func codeSpan(text string) string {
@@ -1212,22 +1244,44 @@ func reviewSummaryLine(d store.Draft, posted []finding.Finding, inlineCount, res
 	return headline + labels.detailOpen + strings.Join(details, labels.detailSep) + labels.detailClose
 }
 
+type inlineCommentItem struct {
+	finding    finding.Finding
+	draftIndex int
+	comment    gh.ReviewComment
+}
+
 func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, comments []gh.ReviewComment, posted, skipped []finding.Finding) {
+	body, items, posted, skipped := buildGitHubReview(d, drop, commentIDs)
+	comments = make([]gh.ReviewComment, len(items))
+	for i, item := range items {
+		comments[i] = item.comment
+	}
+	return body, comments, posted, skipped
+}
+
+func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, items []inlineCommentItem, posted, skipped []finding.Finding) {
 	drop = reviewDrops(d, drop)
+	quarantined := reviewQuarantined(d)
 	labels := labelsFor(d.Language)
 	blobBase := githubBlobBase(d)
 	threshold := inlineThreshold(d)
-	ordered := sortedDraftFindings(d.Findings)
-	for _, f := range ordered {
+	order := sortedDraftFindingIndices(d.Findings)
+	postedIndices := make([]int, 0, len(order))
+	for _, idx := range order {
+		f := d.Findings[idx]
+		if quarantined[f.ID] {
+			f.Inline = false
+		}
 		if skippedByDropOrKind(f, drop) || foldedBefore(f, commentIDs, threshold) {
 			skipped = append(skipped, f)
 			continue
 		}
 		posted = append(posted, f)
+		postedIndices = append(postedIndices, idx)
 	}
 	var nonInline, folded []finding.Finding
 	inlineCount := 0
-	for _, f := range posted {
+	for i, f := range posted {
 		if belowInlineThreshold(f, threshold) {
 			folded = append(folded, f)
 			continue
@@ -1247,10 +1301,11 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 			comment.StartLine = f.StartLine
 			comment.StartSide = "RIGHT"
 		}
-		comments = append(comments, comment)
-	}
-	if comments == nil {
-		comments = []gh.ReviewComment{}
+		items = append(items, inlineCommentItem{
+			finding:    f,
+			draftIndex: postedIndices[i],
+			comment:    comment,
+		})
 	}
 	resolvedCount := 0
 	for _, recheck := range d.Rechecks {
@@ -1393,7 +1448,591 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		sections = append(sections, files.String())
 	}
 	body = strings.Join(sections, "\n\n") + "\n"
-	return body, comments, posted, skipped
+	return body, items, posted, skipped
+}
+
+// MaxGitHubReviewComments caps the number of inline review comments sent in a
+// single GitHub Pull Request Review API request.
+const MaxGitHubReviewComments = 50
+
+// GitHubReviewCreator is the minimal GitHub client surface needed to submit PR reviews.
+type GitHubReviewCreator interface {
+	CreateReview(ctx context.Context, owner, repo string, number int, review gh.ReviewRequest) (gh.ReviewResult, error)
+}
+
+// PublishOptions configures batched GitHub review submission with 422 quarantine.
+type PublishOptions struct {
+	Owner              string
+	Repo               string
+	Number             int
+	Draft              store.Draft
+	Drop               map[string]bool
+	CommentIDs         map[string]int64
+	BodySuffix         string
+	PartBodySuffix     string
+	SkipInlineIDs      map[string]bool
+	AlreadyQuarantined map[string]bool
+	BatchSize          int
+	// CleanupPending, if set, removes any unsubmitted PENDING review belonging
+	// to this publish intent after a 422 before retrying a subset or probe.
+	CleanupPending func(ctx context.Context) error
+}
+
+// PublishResult reports the reviews and comments submitted by PublishGitHubReview.
+type PublishResult struct {
+	Primary        gh.ReviewResult
+	Reviews        []gh.ReviewResult
+	Posted         []finding.Finding
+	Skipped        []finding.Finding
+	PostedComments []gh.ReviewComment
+	Quarantined    []finding.Finding
+}
+
+var commentAnchorField422Re = regexp.MustCompile(`(?i)^comments\[([0-9]+)\]\.(line|start_line|side|start_side|path|position|subject_type|body)$`)
+var commentAnchorInline422Re = regexp.MustCompile(`(?i)\bcomments\[([0-9]+)\]\.(line|start_line|side|start_side|path|position|subject_type|body)\b`)
+
+func parseComment422Index(err error) (int, bool) {
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity {
+		return 0, false
+	}
+	extractStrict := func(text string) (int, bool) {
+		m := commentAnchorField422Re.FindStringSubmatch(strings.TrimSpace(text))
+		if len(m) < 2 {
+			return 0, false
+		}
+		idx, convErr := strconv.Atoi(m[1])
+		if convErr != nil || idx < 0 {
+			return 0, false
+		}
+		return idx, true
+	}
+	extractInline := func(text string) (int, bool) {
+		m := commentAnchorInline422Re.FindStringSubmatch(text)
+		if len(m) < 2 {
+			return 0, false
+		}
+		idx, convErr := strconv.Atoi(m[1])
+		if convErr != nil || idx < 0 {
+			return 0, false
+		}
+		return idx, true
+	}
+	for _, detail := range apiErr.Errors {
+		if idx, ok := extractStrict(detail.Field); ok {
+			return idx, true
+		}
+		if idx, ok := extractInline(detail.Detail); ok {
+			return idx, true
+		}
+		if idx, ok := extractInline(detail.Message); ok {
+			return idx, true
+		}
+	}
+	for _, raw := range apiErr.RawErrors {
+		if idx, ok := extractInline(raw); ok {
+			return idx, true
+		}
+	}
+	if len(apiErr.Errors) == 0 && len(apiErr.RawErrors) == 0 {
+		return extractInline(apiErr.Message)
+	}
+	return 0, false
+}
+
+func isBodyTooLong422(err error) bool {
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity {
+		return false
+	}
+	for _, d := range apiErr.Errors {
+		if strings.Contains(strings.ToLower(d.Message), "body is too long") ||
+			strings.Contains(strings.ToLower(d.Detail), "body is too long") {
+			return true
+		}
+	}
+	for _, raw := range apiErr.RawErrors {
+		if strings.Contains(strings.ToLower(raw), "body is too long") {
+			return true
+		}
+	}
+	return strings.Contains(strings.ToLower(apiErr.Message), "body is too long")
+}
+
+func isCommentAnchor422(err error) bool {
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity {
+		return false
+	}
+	if len(apiErr.Errors) > 0 || len(apiErr.RawErrors) > 0 {
+		hasAnchor := false
+		for _, detail := range apiErr.Errors {
+			anchor, fatal := classifyAPIErrorDetail(detail)
+			if fatal {
+				return false
+			}
+			if anchor {
+				hasAnchor = true
+			}
+		}
+		for _, raw := range apiErr.RawErrors {
+			anchor, fatal := classifyRaw422Error(raw)
+			if fatal {
+				return false
+			}
+			if anchor {
+				hasAnchor = true
+			}
+		}
+		return hasAnchor
+	}
+	anchor, fatal := classifyRaw422Error(apiErr.Message)
+	return anchor && !fatal
+}
+
+func classifyAPIErrorDetail(detail gh.APIErrorDetail) (anchor, fatal bool) {
+	resource := strings.ToLower(strings.TrimSpace(detail.Resource))
+	field := strings.ToLower(strings.TrimSpace(detail.Field))
+	msg := strings.ToLower(strings.TrimSpace(detail.Message))
+	det := strings.ToLower(strings.TrimSpace(detail.Detail))
+	combinedText := strings.TrimSpace(msg + " " + det)
+
+	isCommentResource := resource == "pullrequestreviewcomment" ||
+		resource == "pull_request_review_comment" ||
+		resource == "pullrequestreviewthread" ||
+		resource == "pull_request_review_thread"
+	isCommentField := commentAnchorField422Re.MatchString(field) ||
+		strings.HasPrefix(field, "pull_request_review_comment.") ||
+		strings.HasPrefix(field, "pull_request_review_thread.")
+
+	if field == "commit_id" || field == "commit_sha" || field == "event" || field == "pull_request" {
+		return false, true
+	}
+	if field == "body" && !isCommentResource && !isCommentField {
+		return false, true
+	}
+	for _, marker := range []string{
+		"commit_id",
+		"commit sha",
+		"commit could not be resolved",
+		"pull request is closed",
+		"pull request is locked",
+		"only have one pending review",
+		"review body is too long",
+	} {
+		if strings.Contains(combinedText, marker) {
+			return false, true
+		}
+	}
+	if isCommentField {
+		return true, false
+	}
+	switch field {
+	case "line", "start_line", "side", "start_side", "position", "subject_type":
+		return true, false
+	case "path", "body":
+		if isCommentResource {
+			return true, false
+		}
+	}
+	if isCommentResource {
+		if field == "" && combinedText == "" && detail.Code != "" {
+			return true, false
+		}
+		if a, f := classifyRaw422Error(combinedText); a && !f {
+			return true, false
+		}
+	}
+	if a, f := classifyRaw422Error(combinedText); f {
+		return false, true
+	} else if a {
+		return true, false
+	}
+	return false, false
+}
+
+func classifyRaw422Error(raw string) (anchor, fatal bool) {
+	msg := strings.ToLower(strings.TrimSpace(raw))
+	if msg == "" {
+		return false, false
+	}
+	for _, f := range []string{
+		"commit_id",
+		"commit sha",
+		"commit could not be resolved",
+		"pull request is closed",
+		"pull request is locked",
+		"only have one pending review",
+		"review body is too long",
+	} {
+		if strings.Contains(msg, f) {
+			return false, true
+		}
+	}
+	// Unscoped "Body is too long" without a review-level field scope is allowed
+	// to probe/quarantine so an oversized single comment can be isolated.
+	if strings.Contains(msg, "body is too long") {
+		return true, false
+	}
+	for _, indicator := range []string{
+		"pull_request_review_comment",
+		"pull_request_review_thread",
+		"pullrequestreviewcomment",
+		"pullrequestreviewthread",
+		"line could not be resolved",
+		"path could not be resolved",
+		"start_line could not be resolved",
+		"position could not be resolved",
+		"part of the diff",
+		"part of the same hunk",
+		"part of the pull request diff",
+		"same hunk",
+		"diff hunk",
+		"hunk header",
+		"within the hunk",
+		"part of the hunk",
+		"start_line",
+		"start_side",
+		"invalid line",
+		"line must be",
+	} {
+		if strings.Contains(msg, indicator) {
+			return true, false
+		}
+	}
+	if commentAnchorInline422Re.MatchString(msg) {
+		return true, false
+	}
+	return false, false
+}
+
+const (
+	maxGitHubReviewBodyRunes = 65535
+	maxQuarantinedFieldRunes = 4000
+	maxQuarantinedTitleRunes = 500
+)
+
+func truncateRunesWithNotice(s string, maxRunes int, notice string) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	noticeRunes := utf8.RuneCountInString(notice)
+	keep := maxRunes - noticeRunes
+	if keep <= 0 {
+		return string([]rune(notice)[:maxRunes])
+	}
+	runes := []rune(s)
+	head := string(runes[:keep])
+	if idx := strings.LastIndexByte(head, '\n'); idx > len(head)/2 {
+		head = head[:idx]
+	}
+	return strings.TrimRight(head, " \t\r\n") + notice
+}
+
+func appendBodySuffix(body, suffix string) string {
+	body = strings.TrimSpace(body)
+	suffix = strings.TrimSpace(suffix)
+	if suffix == "" {
+		return truncateRunesWithNotice(body, maxGitHubReviewBodyRunes, "\n\n... (truncated to fit GitHub review body limit)")
+	}
+	const sep = "\n\n"
+	suffixRunes := utf8.RuneCountInString(sep) + utf8.RuneCountInString(suffix)
+	if suffixRunes < maxGitHubReviewBodyRunes {
+		body = truncateRunesWithNotice(body, maxGitHubReviewBodyRunes-suffixRunes, "\n\n... (truncated to fit GitHub review body limit)")
+	}
+	if body == "" {
+		return suffix
+	}
+	return body + sep + suffix
+}
+
+func truncateQuarantinedFinding(f finding.Finding) finding.Finding {
+	const notice = " ... (truncated)"
+	f.Title = truncateRunesWithNotice(f.Title, maxQuarantinedTitleRunes, notice)
+	f.Scenario = truncateRunesWithNotice(f.Scenario, maxQuarantinedFieldRunes, notice)
+	f.Example = truncateRunesWithNotice(f.Example, maxQuarantinedFieldRunes, notice)
+	f.Fix = truncateRunesWithNotice(f.Fix, maxQuarantinedFieldRunes, notice)
+	return f
+}
+
+func maxCommentBodyRunes(comments []gh.ReviewComment) int {
+	maxRunes := 0
+	for _, c := range comments {
+		if n := utf8.RuneCountInString(c.Body); n > maxRunes {
+			maxRunes = n
+		}
+	}
+	return maxRunes
+}
+
+// PublishGitHubReview publishes a review draft in batches of at most BatchSize
+// inline comments (default 50). Intermediate batches are posted first and the
+// primary summary review is submitted last so its inline count, recheck hint,
+// and non-inline degraded findings section reflect all quarantined comments
+// accurately. When a batch fails with a GitHub 422 comment-anchor validation
+// error, only invalid comments are isolated and degraded into the primary body
+// while preserving split chunk boundaries for remaining batches.
+func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts PublishOptions) (PublishResult, error) {
+	if client == nil {
+		return PublishResult{}, errors.New("GitHub client is nil")
+	}
+	owner := opts.Owner
+	if owner == "" {
+		owner = opts.Draft.Owner
+	}
+	repo := opts.Repo
+	if repo == "" {
+		repo = opts.Draft.Repo
+	}
+	number := opts.Number
+	if number <= 0 {
+		number = opts.Draft.Number
+	}
+	batchSize := opts.BatchSize
+	if batchSize <= 0 {
+		batchSize = MaxGitHubReviewComments
+	}
+
+	initialBody, items, posted, skipped := buildGitHubReview(opts.Draft, opts.Drop, opts.CommentIDs)
+	result := PublishResult{
+		Skipped: skipped,
+	}
+
+	quarantinedIdx := map[int]bool{}
+	var pendingQuarantined []finding.Finding
+
+	postedOrder := sortedDraftFindingIndices(opts.Draft.Findings)
+	postedDraftIndices := make([]int, 0, len(posted))
+	dropSet := reviewDrops(opts.Draft, opts.Drop)
+	threshold := inlineThreshold(opts.Draft)
+	for _, idx := range postedOrder {
+		f := opts.Draft.Findings[idx]
+		if skippedByDropOrKind(f, dropSet) || foldedBefore(f, opts.CommentIDs, threshold) {
+			continue
+		}
+		postedDraftIndices = append(postedDraftIndices, idx)
+	}
+
+	markPostedDegraded := func(draftIndex int) {
+		for i, idx := range postedDraftIndices {
+			if idx == draftIndex {
+				posted[i].Inline = false
+				break
+			}
+		}
+	}
+
+	pending := make([]inlineCommentItem, 0, len(items))
+	for _, item := range items {
+		if opts.AlreadyQuarantined[item.finding.ID] {
+			f := item.finding
+			f.Inline = false
+			quarantinedIdx[item.draftIndex] = true
+			pendingQuarantined = append(pendingQuarantined, f)
+			markPostedDegraded(item.draftIndex)
+			continue
+		}
+		if opts.SkipInlineIDs[item.finding.ID] {
+			continue
+		}
+		pending = append(pending, item)
+	}
+
+	primaryBody := func() string {
+		if len(quarantinedIdx) == 0 {
+			return appendBodySuffix(initialBody, opts.BodySuffix)
+		}
+		degraded := opts.Draft
+		degraded.Findings = append([]finding.Finding(nil), opts.Draft.Findings...)
+		for idx := range quarantinedIdx {
+			if idx >= 0 && idx < len(degraded.Findings) {
+				degraded.Findings[idx] = truncateQuarantinedFinding(degraded.Findings[idx])
+				degraded.Findings[idx].Inline = false
+			}
+		}
+		rebuilt, _, _, _ := buildGitHubReview(degraded, opts.Drop, opts.CommentIDs)
+		return appendBodySuffix(rebuilt, opts.BodySuffix)
+	}
+
+	partBody := strings.TrimSpace(opts.PartBodySuffix)
+	var splitStack [][]inlineCommentItem
+	primaryPosted := false
+
+	quarantine := func(item inlineCommentItem) {
+		f := item.finding
+		f.Inline = false
+		quarantinedIdx[item.draftIndex] = true
+		pendingQuarantined = append(pendingQuarantined, f)
+		markPostedDegraded(item.draftIndex)
+		if primaryPosted {
+			result.Posted = posted
+			result.Quarantined = pendingQuarantined
+		}
+	}
+
+	commitPrimary := func(res gh.ReviewResult) {
+		result.Primary = res
+		result.Posted = posted
+		result.Quarantined = pendingQuarantined
+		primaryPosted = true
+	}
+
+	cleanupPending := func(cause error) error {
+		if opts.CleanupPending == nil {
+			return nil
+		}
+		if err := opts.CleanupPending(ctx); err != nil {
+			// Format cause with %v and wrap only the cleanup error with %w so a
+			// transient cleanup failure is not misclassified as a deterministic
+			// 422 rejection from cause.
+			return fmt.Errorf("%v; cleanup pending review before retry: %w", cause, err)
+		}
+		return nil
+	}
+
+	for len(splitStack) > 0 || len(pending) > 0 || !primaryPosted {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		if len(splitStack) == 0 && len(pending) == 0 {
+			res, err := client.CreateReview(ctx, owner, repo, number, gh.ReviewRequest{
+				CommitID: opts.Draft.HeadSHA,
+				Body:     primaryBody(),
+				Comments: []gh.ReviewComment{},
+			})
+			if err != nil {
+				if isBodyTooLong422(err) {
+					if cleanErr := cleanupPending(err); cleanErr != nil {
+						return result, cleanErr
+					}
+				}
+				return result, err
+			}
+			result.Reviews = append(result.Reviews, res)
+			commitPrimary(res)
+			break
+		}
+
+		var batch []inlineCommentItem
+		if len(splitStack) > 0 {
+			top := len(splitStack) - 1
+			batch = splitStack[top]
+			splitStack = splitStack[:top]
+		} else {
+			n := min(batchSize, len(pending))
+			batch = pending[:n]
+			pending = pending[n:]
+		}
+
+		isFinal := !primaryPosted && len(splitStack) == 0 && len(pending) == 0
+		body := partBody
+		if isFinal {
+			body = primaryBody()
+		}
+		reqComments := make([]gh.ReviewComment, len(batch))
+		for i, item := range batch {
+			reqComments[i] = item.comment
+		}
+
+		res, err := client.CreateReview(ctx, owner, repo, number, gh.ReviewRequest{
+			CommitID: opts.Draft.HeadSHA,
+			Body:     body,
+			Comments: reqComments,
+		})
+		if err == nil {
+			result.Reviews = append(result.Reviews, res)
+			result.PostedComments = append(result.PostedComments, reqComments...)
+			if isFinal {
+				commitPrimary(res)
+			}
+			continue
+		}
+		if !isCommentAnchor422(err) {
+			return result, err
+		}
+		if cleanErr := cleanupPending(err); cleanErr != nil {
+			return result, cleanErr
+		}
+		if idx, ok := parseComment422Index(err); ok && idx < len(batch) && len(batch) > 1 {
+			// Probe the reported comment alone before quarantining so a shifted
+			// or misattributed index never downgrades a valid comment.
+			probeComment := batch[idx].comment
+			probeRes, probeErr := client.CreateReview(ctx, owner, repo, number, gh.ReviewRequest{
+				CommitID: opts.Draft.HeadSHA,
+				Body:     partBody,
+				Comments: []gh.ReviewComment{probeComment},
+			})
+			if probeErr == nil {
+				result.Reviews = append(result.Reviews, probeRes)
+				result.PostedComments = append(result.PostedComments, probeComment)
+			} else if isCommentAnchor422(probeErr) {
+				if cleanErr := cleanupPending(probeErr); cleanErr != nil {
+					return result, cleanErr
+				}
+				quarantine(batch[idx])
+			} else {
+				return result, probeErr
+			}
+			remaining := make([]inlineCommentItem, 0, len(batch)-1)
+			remaining = append(remaining, batch[:idx]...)
+			remaining = append(remaining, batch[idx+1:]...)
+			splitStack = append(splitStack, remaining)
+			continue
+		}
+		// When a final multi-comment batch fails with an unscoped "Body is too
+		// long" and primaryBody is at least as long as every inline comment in
+		// the batch, probe primaryBody alone before splitting so an oversized
+		// primary review body fails immediately without creating orphan part
+		// reviews.
+		if isFinal && body != partBody && len(batch) > 1 && isBodyTooLong422(err) &&
+			utf8.RuneCountInString(body) >= maxCommentBodyRunes(reqComments) {
+			probeRes, probeErr := client.CreateReview(ctx, owner, repo, number, gh.ReviewRequest{
+				CommitID: opts.Draft.HeadSHA,
+				Body:     body,
+				Comments: []gh.ReviewComment{},
+			})
+			if probeErr != nil {
+				if isBodyTooLong422(probeErr) {
+					if cleanErr := cleanupPending(probeErr); cleanErr != nil {
+						return result, cleanErr
+					}
+				}
+				return result, probeErr
+			}
+			result.Reviews = append(result.Reviews, probeRes)
+			commitPrimary(probeRes)
+		}
+		if len(batch) == 1 {
+			// When a final 1-comment review fails with an unscoped "Body is too
+			// long", probe the comment with partBody to distinguish an
+			// oversized comment from an oversized primary review body.
+			if isFinal && body != partBody && isBodyTooLong422(err) {
+				probeComment := batch[0].comment
+				probeRes, probeErr := client.CreateReview(ctx, owner, repo, number, gh.ReviewRequest{
+					CommitID: opts.Draft.HeadSHA,
+					Body:     partBody,
+					Comments: []gh.ReviewComment{probeComment},
+				})
+				if probeErr == nil {
+					result.Reviews = append(result.Reviews, probeRes)
+					result.PostedComments = append(result.PostedComments, probeComment)
+					continue
+				}
+				if !isCommentAnchor422(probeErr) {
+					return result, probeErr
+				}
+				if cleanErr := cleanupPending(probeErr); cleanErr != nil {
+					return result, cleanErr
+				}
+			}
+			quarantine(batch[0])
+			continue
+		}
+		mid := len(batch) / 2
+		splitStack = append(splitStack, batch[mid:], batch[:mid])
+	}
+
+	return result, nil
 }
 
 func skipReason(f finding.Finding, drop map[string]bool, commentIDs map[string]int64, threshold finding.Severity) string {
@@ -1490,6 +2129,21 @@ func ParseFindingMetadata(body string) (string, bool) {
 		return "", false
 	}
 	return meta.ID, true
+}
+
+// ParseBodyFindingIDs extracts all unique finding IDs embedded as Margo
+// metadata comments inside a review body (for example non-inline or
+// quarantined findings).
+func ParseBodyFindingIDs(body string) []string {
+	var ids []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(body, "\n") {
+		if id, ok := ParseFindingMetadata(line); ok && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func IsResolvedReply(body string) bool {
