@@ -176,7 +176,7 @@ func TestPickerCloneLocatesExistingAndResetsMode(t *testing.T) {
 	if err := m.addRepoDraft(); err != nil {
 		t.Fatal(err)
 	}
-	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0] != r || m.cfgForm.NewRepoMode != 0 || m.repoQuery != "Klarkxy/Margo" || f.saveCalls != 0 {
+	if len(m.cfgForm.Repos) != 1 || !store.EqualRepoConfig(m.cfgForm.Repos[0], r) || m.cfgForm.NewRepoMode != 0 || m.repoQuery != "Klarkxy/Margo" || f.saveCalls != 0 {
 		t.Fatal("clone reference did not locate and preserve the existing rule")
 	}
 }

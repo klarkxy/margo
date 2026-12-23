@@ -204,6 +204,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 			Tracked:        tracked,
 			HasPostedDraft: hasPosted,
 			ReviewedHeads:  reviewedHeads,
+			CoveredHeads:   e.book.CoveredHeads(pr.key),
 		},
 		LastFinishedID:   e.batchBasis(pr),
 		Attempts:         pr.summaries,

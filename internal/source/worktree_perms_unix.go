@@ -3,6 +3,7 @@
 package source
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"syscall"
@@ -41,4 +42,21 @@ func ensurePrivateDir(dir string) error {
 		return fmt.Errorf("worktree directory %s permissions %#o allow non-owner access", dir, info.Mode().Perm())
 	}
 	return nil
+}
+
+func processAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if pid == os.Getpid() {
+		return true
+	}
+	err := syscall.Kill(pid, 0)
+	if err == nil || errors.Is(err, syscall.EPERM) {
+		return true
+	}
+	if errors.Is(err, syscall.ESRCH) {
+		return false
+	}
+	return true
 }

@@ -407,6 +407,9 @@ func (m *Model) repoOverrideSummary(repo store.RepoConfig) string {
 			parts = append(parts, m.Text("repoAutoPostSummaryOff"))
 		}
 	}
+	if len(repo.GeneratedGlobs) > 0 {
+		parts = append(parts, fmt.Sprintf("%s (%d)", m.Text("repoGeneratedGlobsLabel"), len(repo.GeneratedGlobs)))
+	}
 	return strings.Join(parts, " · ")
 }
 
@@ -612,6 +615,9 @@ func (m *Model) repoActionDialog(c *ui.Context) {
 			}
 			if repo.InlineMinSeverity != "" {
 				items = append(items, [2]string{"inlineMinSeverityLabel", m.inlineMinSeverityLabel(repo.InlineMinSeverity)})
+			}
+			if len(repo.GeneratedGlobs) > 0 {
+				items = append(items, [2]string{"repoGeneratedGlobsLabel", strings.Join(repo.GeneratedGlobs, ", ")})
 			}
 			if a.kind == repoRemove && repo.AutoPost != nil {
 				val := m.Text("cfgOff")

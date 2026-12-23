@@ -186,6 +186,9 @@ func (e *everyReviewerFailedError) Is(target error) bool {
 
 func Run(ctx context.Context, opts Options) (Result, error) {
 	result, err := runReview(ctx, opts)
+	if err == nil && !opts.TargetOnly {
+		applyMergeConflictOutcome(&result, opts.Input, opts.Language)
+	}
 	if err == nil && opts.Discussions.Incomplete() {
 		note := "Some requirement discussions could not be read. Acceptance criteria may be incomplete."
 		switch opts.Language {
@@ -420,7 +423,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		_ = manifestBuilder.SetRunFailure(store.FailureInternal, seedErr.Error())
 	}
 	var initialExcluded []sink.ExcludedFile
-	for _, item := range sink.ExcludedFiles(excludedSet) {
+	for _, item := range initialExcludedFiles(opts.Input) {
 		if manifestBuilder.HasSelected(item.Path) {
 			continue
 		}

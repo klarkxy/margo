@@ -78,6 +78,7 @@ type ExecResult struct {
 	ClosedPR       *gh.PR
 	PRUnverified   bool
 	Pull           *gh.Pull
+	SkippedNoOp    bool
 	Err            error
 }
 

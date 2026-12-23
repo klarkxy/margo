@@ -84,6 +84,7 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	}
 	req.ExpectedHead = a.ExpectedHead
 	req.MaxLines = requestMaxLines(cfg, a)
+	req.SkipNoOp = a.Trigger == policy.TriggerWatch
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
 		closedRequests: checks.closed,
@@ -97,12 +98,13 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		ClosedPR:       result.ClosedPR,
 		PRUnverified:   result.PRUnverified,
 		Pull:           result.Pull,
+		SkippedNoOp:    result.SkippedNoOp,
 		Err:            err,
 	}
 	if target != nil {
 		out.RecheckInput = req.Pending
 	}
-	if err == nil && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
+	if err == nil && !result.SkippedNoOp && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
 		draft := result.Draft
 		out.Draft = &draft
 		out.RecheckInput = append([]followup.Recheck{}, result.RecheckInput...)
