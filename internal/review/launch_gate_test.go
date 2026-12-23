@@ -1,0 +1,242 @@
+package review
+
+import (
+	"context"
+	"iter"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
+)
+
+func TestLaunchGateSerializesUntilReleaseAndIsIdempotent(t *testing.T) {
+	gate := newLaunchGate()
+	rel1, err := gate.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("first Acquire failed: %v", err)
+	}
+
+	acquired2 := make(chan func(), 1)
+	go func() {
+		rel, err := gate.Acquire(context.Background())
+		if err == nil {
+			acquired2 <- rel
+		}
+	}()
+
+	select {
+	case <-acquired2:
+		t.Fatal("second worker acquired launchGate before first released")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Double release must be safe (sync.Once) and wake the second waiter once.
+	rel1()
+	rel1()
+
+	select {
+	case rel2 := <-acquired2:
+		rel2()
+		rel2()
+	case <-time.After(time.Second):
+		t.Fatal("second worker did not wake after first released")
+	}
+}
+
+func TestLaunchGateRespectsContextCancellation(t *testing.T) {
+	gate := newLaunchGate()
+	rel, err := gate.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := gate.Acquire(ctx); err == nil {
+		t.Fatal("expected canceled Acquire to fail")
+	}
+}
+
+func TestLaunchGateReleasesOnPanicViaDefer(t *testing.T) {
+	gate := newLaunchGate()
+	func() {
+		defer func() { _ = recover() }()
+		rel, err := gate.Acquire(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rel()
+		panic("simulated worker panic")
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	rel, err := gate.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("gate stayed stuck after panic: %v", err)
+	}
+	rel()
+}
+
+func TestLaunchGateAcquiredBeforePoolSlotDoesNotHogPool(t *testing.T) {
+	gate := newLaunchGate()
+	pool := NewWorkerPool(1)
+
+	// Worker 1 holds the gate (e.g. warming home endpoint) and a pool slot.
+	relGate1, err := gate.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, relPool1, err := acquireWorkerSlot(context.Background(), pool, slotRequest{home: "home"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Worker 2 waits on gate BEFORE acquiring a pool slot.
+	worker2Done := make(chan struct{})
+	go func() {
+		defer close(worker2Done)
+		relGate2, err := gate.Acquire(context.Background())
+		if err != nil {
+			return
+		}
+		defer relGate2()
+		_, relPool2, err := acquireWorkerSlot(context.Background(), pool, slotRequest{home: "home"})
+		if err != nil {
+			return
+		}
+		defer relPool2()
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	// Worker 1 releases pool slot while still holding gate: pool must be free (0 in use).
+	relPool1()
+	if got := pool.InUse(); got != 0 {
+		t.Fatalf("pool.InUse() = %d while worker 2 waits on launchGate, want 0", got)
+	}
+
+	// Independent non-gated caller can acquire the free pool slot immediately.
+	_, relIndependent, err := acquireWorkerSlot(context.Background(), pool, slotRequest{home: "other"})
+	if err != nil {
+		t.Fatalf("independent worker blocked by gated waiter: %v", err)
+	}
+	relIndependent()
+
+	// Release gate so worker 2 completes cleanly.
+	relGate1()
+	select {
+	case <-worker2Done:
+	case <-time.After(time.Second):
+		t.Fatal("worker 2 did not finish")
+	}
+}
+
+func TestLaunchGateConcurrentContention(t *testing.T) {
+	gate := newLaunchGate()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	inGate := 0
+	maxInGate := 0
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rel, err := gate.Acquire(context.Background())
+			if err != nil {
+				t.Errorf("Acquire: %v", err)
+				return
+			}
+			defer rel()
+			mu.Lock()
+			inGate++
+			if inGate > maxInGate {
+				maxInGate = inGate
+			}
+			mu.Unlock()
+			time.Sleep(time.Millisecond)
+			mu.Lock()
+			inGate--
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if maxInGate != 1 {
+		t.Fatalf("max concurrent holders inside launchGate = %d, want 1", maxInGate)
+	}
+}
+
+type plannerNoEarlyRecheckStreamer struct {
+	plannerDone  atomic.Bool
+	recheckEarly atomic.Bool
+	recheckRan   atomic.Bool
+}
+
+func (s *plannerNoEarlyRecheckStreamer) Stream(_ context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	last := req.Messages[len(req.Messages)-1]
+	text := ""
+	for _, p := range last.Parts {
+		text += p.Text
+	}
+	return func(yield func(llm.Event, error) bool) {
+		switch {
+		case strings.Contains(text, "plan the review"):
+			// Emit first event, then sleep briefly before finishing planner.
+			// Recheck must NOT start while planner is still streaming.
+			if !yield(llm.Event{Kind: llm.EventTextDelta, Text: `{"directions":[`}, nil) {
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
+			s.plannerDone.Store(true)
+			if !yield(llm.Event{Kind: llm.EventTextDelta, Text: `{"name":"d1","focus":"f","questions":["q"]}]}`}, nil) {
+				return
+			}
+			yield(llm.Event{Kind: llm.EventDone, StopReason: "stop"}, nil)
+		case strings.Contains(text, "rechecker"):
+			s.recheckRan.Store(true)
+			if !s.plannerDone.Load() {
+				s.recheckEarly.Store(true)
+			}
+			for _, ev := range terminalEvents("", `{"rechecks":[{"id":"f1","status":"resolved","note":"fixed"}]}`) {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		case strings.Contains(text, "review direction"):
+			for _, ev := range terminalEvents("", `{"findings":[]}`) {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		default:
+			for _, ev := range terminalEvents("", "survey summary") {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func TestRecheckDoesNotStartDuringPlannerFirstResponse(t *testing.T) {
+	input := surveyTestInput(t)
+	input.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
+	st := &plannerNoEarlyRecheckStreamer{}
+	res, err := Run(context.Background(), Options{Input: input, Client: st, Model: "fake", Plan: "survey", Concurrency: 4})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !st.recheckRan.Load() {
+		t.Fatal("expected recheck to run")
+	}
+	if st.recheckEarly.Load() {
+		t.Fatal("recheck started before planner completed")
+	}
+	if len(res.Rechecks) != 1 || res.Rechecks[0].Status != "resolved" {
+		t.Fatalf("unexpected rechecks: %+v", res.Rechecks)
+	}
+}

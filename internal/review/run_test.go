@@ -93,7 +93,7 @@ func TestRunPipelineWithFakeModel(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(result.LogDir, "usage.json")); err != nil {
 		t.Fatalf("artifact usage.json missing: %v", err)
 	}
-	for _, name := range []string{"candidates.json", "findings.json", "reviewer-g1.jsonl", "verdicts.json"} {
+	for _, name := range []string{"candidates.json", "findings.json", "reviewer-fast.jsonl", "verdicts.json"} {
 		if _, err := os.Stat(filepath.Join(result.LogDir, name)); !os.IsNotExist(err) {
 			t.Fatalf("artifact %s unexpectedly exists in default minimal mode: %v", name, err)
 		}
@@ -119,7 +119,7 @@ func TestRunPipelineWithDebugArtifactsAndBoundedJSONL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"candidates.json", "findings.json", "usage.json", "reviewer-g1.jsonl"} {
+	for _, name := range []string{"candidates.json", "findings.json", "usage.json", "reviewer-fast.jsonl"} {
 		if _, err := os.Stat(filepath.Join(result.LogDir, name)); err != nil {
 			t.Fatalf("debug artifact %s missing: %v", name, err)
 		}
@@ -138,7 +138,7 @@ func TestRunPipelineWithDebugArtifactsAndBoundedJSONL(t *testing.T) {
 	if len(decoded) != 1 || decoded[0].Example != "example" || decoded[0].Fix != "fix" {
 		t.Fatalf("candidate JSON does not include example/fix: %s", data)
 	}
-	jsonlData, err := os.ReadFile(filepath.Join(result.LogDir, "reviewer-g1.jsonl"))
+	jsonlData, err := os.ReadFile(filepath.Join(result.LogDir, "reviewer-fast.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestRunKeepsUnverifiedFindings(t *testing.T) {
 	streamer := &sequenceStreamer{responses: [][]llm.Event{
 		terminalEvents("", `{"findings":[{"kind":"investigate","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"Binary matches may be undercounted","scenario":"The Git output format for binary matches was not verified.","evidence":[]}]}`),
 	}}
-	result, err := Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Plan: "groups"})
+	result, err := Run(context.Background(), Options{Input: testInput(), Client: streamer, Model: "fake", Plan: "survey"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,65 +196,52 @@ func TestRunKeepsUnverifiedFindings(t *testing.T) {
 	}
 }
 
-type selectiveFailStreamer struct{}
+type selectiveFailDirectionStreamer struct{}
 
-func (s *selectiveFailStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
-	group2 := false
-	if len(req.Messages) > 0 && len(req.Messages[0].Parts) > 0 {
-		group2 = strings.Contains(req.Messages[0].Parts[len(req.Messages[0].Parts)-1].Text, "review group 2 of ")
+func (s *selectiveFailDirectionStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	last := req.Messages[len(req.Messages)-1]
+	text := ""
+	for _, p := range last.Parts {
+		text += p.Text
 	}
 	return func(yield func(llm.Event, error) bool) {
-		if group2 {
+		switch {
+		case strings.Contains(text, "plan the review"):
+			out := `{"directions":[{"name":"first","focus":"check a","questions":["ok?"]},{"name":"second","focus":"check b","questions":["ok?"]}]}`
+			for _, ev := range terminalEvents("", out) {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		case strings.Contains(text, "review direction 2"):
 			yield(llm.Event{}, errors.New("api down"))
-			return
-		}
-		for _, ev := range terminalEvents("submit_findings", `{"findings":[]}`) {
-			if !yield(ev, nil) {
-				return
+		case strings.Contains(text, "review direction"):
+			for _, ev := range terminalEvents("", `{"findings":[]}`) {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		default:
+			for _, ev := range terminalEvents("", "survey summary") {
+				if !yield(ev, nil) {
+					return
+				}
 			}
 		}
 	}
 }
 
-func TestReviewerFailureIsIsolated(t *testing.T) {
-	dir := t.TempDir()
-	cmd := exec.Command("git", "init")
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init: %s", out)
-	}
-	makeFile := func(path string) *diff.File {
-		f := &diff.File{Path: path, Status: diff.StatusModified, Added: 1100}
-		h := &diff.Hunk{HeadStart: 1, HeadCount: 1100}
-		for i := 1; i <= 1100; i++ {
-			h.Lines = append(h.Lines, diff.Line{Kind: diff.LineAdded, Text: "line of test content", HeadLine: i})
-		}
-		f.Hunks = []*diff.Hunk{h}
-		return f
-	}
-	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{makeFile("a/a.go"), makeFile("z/z.go")}}}
+func TestDirectionFailureIsIsolated(t *testing.T) {
 	artifacts, err := NewArtifacts()
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := Run(context.Background(), Options{Input: input, Client: &selectiveFailStreamer{}, Model: "fake", Plan: "groups", Artifacts: artifacts})
+	result, err := Run(context.Background(), Options{Input: surveyTestInput(t), Client: &selectiveFailDirectionStreamer{}, Model: "fake", Plan: "survey", Artifacts: artifacts})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Failures) != 1 || result.Failures[0].Group != 2 {
-		t.Fatalf("failures: %#v", result.Failures)
-	}
-	var excluded bool
-	for _, x := range result.Excluded {
-		if x.Path == "z/z.go" && x.Reason == "agent failed" {
-			excluded = true
-		}
-	}
-	if !excluded {
-		t.Fatalf("failed group not excluded: %#v", result.Excluded)
-	}
-	if len(result.Agents) != 2 || !result.Agents[1].Failed {
-		t.Fatalf("agents: %#v", result.Agents)
+	if len(result.Failures) != 1 || result.Failures[0].Group != 2 || len(result.IncompleteDirections) != 1 {
+		t.Fatalf("failures=%#v incomplete=%#v", result.Failures, result.IncompleteDirections)
 	}
 }
 
@@ -426,7 +413,7 @@ func TestDirectionReviewersRespectWorkerPool(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, failures, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, directions, agent.Result{}, nil, artifacts, nil, false, func(string, llm.Usage) {}, func(string) {})
+		_, failures, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, directions, agent.Result{}, nil, artifacts, nil, false, nil, len(directions), true, func(string, llm.Usage) {}, func(string) {}, nil)
 		if err != nil {
 			done <- err
 			return
@@ -486,11 +473,11 @@ func TestSharedWorkerPoolMultiJobDirectionsA2B3Cap5(t *testing.T) {
 	defer cancel()
 	errCh := make(chan error, 2)
 	go func() {
-		_, _, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsA, agent.Result{}, nil, artA, nil, false, func(string, llm.Usage) {}, func(string) {})
+		_, _, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsA, agent.Result{}, nil, artA, nil, false, nil, len(dirsA), true, func(string, llm.Usage) {}, func(string) {}, nil)
 		errCh <- err
 	}()
 	go func() {
-		_, _, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsB, agent.Result{}, nil, artB, nil, false, func(string, llm.Usage) {}, func(string) {})
+		_, _, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsB, agent.Result{}, nil, artB, nil, false, nil, len(dirsB), true, func(string, llm.Usage) {}, func(string) {}, nil)
 		errCh <- err
 	}()
 	select {
@@ -577,29 +564,24 @@ func (s *surveyFailStreamer) Stream(ctx context.Context, req llm.Request) iter.S
 	}
 }
 
-func TestSurveyFailureFallsBackToGroups(t *testing.T) {
+func TestSurveyFailureReturnsErrorWithoutSilentGroupsFallback(t *testing.T) {
 	streamer := &surveyFailStreamer{}
 	artifacts, err := NewArtifacts()
 	if err != nil {
 		t.Fatal(err)
 	}
 	result, err := Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Artifacts: artifacts})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("expected survey failure to surface instead of silently downgrading to groups")
 	}
-	var surveyFailure, groupReviewer bool
+	var surveyFailure bool
 	for _, failure := range result.Failures {
 		if failure.Agent == "survey" {
 			surveyFailure = true
 		}
 	}
-	for _, agentReport := range result.Agents {
-		if agentReport.Name == "reviewer-g1" {
-			groupReviewer = true
-		}
-	}
-	if !surveyFailure || !groupReviewer {
-		t.Fatalf("surveyFailure=%v groupReviewer=%v failures=%v agents=%v", surveyFailure, groupReviewer, result.Failures, result.Agents)
+	if !surveyFailure {
+		t.Fatalf("expected survey failure recorded, got %+v", result.Failures)
 	}
 }
 
@@ -633,8 +615,8 @@ func hasSurveyRequest(streamer *sequenceStreamer) bool {
 	return false
 }
 
-func TestOversizedDiffUsesGroupsWithoutSurvey(t *testing.T) {
-	streamer := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
+func TestOversizedDiffFoldsInL2AndRunsSurvey(t *testing.T) {
+	streamer := &surveyRoleStreamer{}
 	artifacts, err := NewArtifacts()
 	if err != nil {
 		t.Fatal(err)
@@ -643,20 +625,17 @@ func TestOversizedDiffUsesGroupsWithoutSurvey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hasSurveyRequest(streamer) {
-		t.Fatal("oversized diff requested a survey agent")
-	}
-	var groupReviewer bool
+	var sawSurvey bool
 	for _, agentReport := range result.Agents {
-		if agentReport.Name == "reviewer-g1" {
-			groupReviewer = true
-		}
 		if agentReport.Kind == "survey" {
-			t.Fatalf("survey agent ran for oversized diff: %#v", agentReport)
+			sawSurvey = true
 		}
 	}
-	if !groupReviewer {
-		t.Fatalf("groups pipeline did not run: %#v", result.Agents)
+	if !sawSurvey {
+		t.Fatalf("oversized diff should run survey with folded L2 diff: %#v", result.Agents)
+	}
+	if len(streamer.requests) == 0 || !strings.Contains(streamer.requests[0].Messages[0].Parts[1].Text, "[large diff omitted") {
+		t.Fatalf("expected folded placeholder in L2")
 	}
 }
 
@@ -666,7 +645,7 @@ func TestIdleTimeoutPassedToReviewers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Plan: "groups", IdleTimeout: 333 * time.Millisecond, Artifacts: artifacts})
+	_, err = Run(context.Background(), Options{Input: testInput(), Client: streamer, Model: "fake", Plan: "survey", IdleTimeout: 333 * time.Millisecond, Artifacts: artifacts})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -681,7 +660,7 @@ func TestDefaultIdleTimeoutPassedToReviewers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Plan: "groups", Artifacts: artifacts})
+	_, err = Run(context.Background(), Options{Input: testInput(), Client: streamer, Model: "fake", Plan: "survey", Artifacts: artifacts})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -696,7 +675,7 @@ func TestReviewTimeoutFinishesWithinActiveBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Plan: "groups", Timeout: time.Minute, Artifacts: artifacts})
+	_, err = Run(context.Background(), Options{Input: testInput(), Client: streamer, Model: "fake", Plan: "survey", Timeout: time.Minute, Artifacts: artifacts})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -725,27 +704,6 @@ func timeoutTestInput(t *testing.T) *source.ReviewInput {
 	return &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{makeFile("a/a.go"), makeFile("z/z.go")}}}
 }
 
-type selectiveBlockStreamer struct{}
-
-func (s *selectiveBlockStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
-	group2 := false
-	if len(req.Messages) > 0 && len(req.Messages[0].Parts) > 0 {
-		group2 = strings.Contains(req.Messages[0].Parts[len(req.Messages[0].Parts)-1].Text, "review group 2 of ")
-	}
-	return func(yield func(llm.Event, error) bool) {
-		if group2 {
-			<-ctx.Done()
-			yield(llm.Event{}, ctx.Err())
-			return
-		}
-		for _, ev := range terminalEvents("submit_findings", `{"findings":[{"kind":"bug","severity":"warning","path":"a/a.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[]}]}`) {
-			if !yield(ev, nil) {
-				return
-			}
-		}
-	}
-}
-
 type blockAllStreamer struct{}
 
 func (s *blockAllStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
@@ -771,7 +729,7 @@ func TestReviewTimeoutWaitingForSlotDoesNotCount(t *testing.T) {
 	}
 	defer artifacts.Close()
 	streamer := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
-	result, err := Run(context.Background(), Options{Input: timeoutTestInput(t), Client: streamer, Model: "fake", Plan: "groups", Timeout: 150 * time.Millisecond, Pool: pool, Artifacts: artifacts})
+	result, err := Run(context.Background(), Options{Input: testInput(), Client: streamer, Model: "fake", Plan: "survey", Timeout: 150 * time.Millisecond, Pool: pool, Artifacts: artifacts})
 	if err != nil {
 		t.Fatalf("queueing time counted toward timeout: %v", err)
 	}
@@ -780,38 +738,29 @@ func TestReviewTimeoutWaitingForSlotDoesNotCount(t *testing.T) {
 	}
 }
 
-func TestReviewTimeoutKeepsPartialResults(t *testing.T) {
+func TestReviewTimeoutKeepsPartialDirectionResults(t *testing.T) {
 	artifacts, err := NewArtifacts()
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := Run(context.Background(), Options{Input: timeoutTestInput(t), Client: &selectiveBlockStreamer{}, Model: "fake", Plan: "groups", Timeout: 300 * time.Millisecond, Artifacts: artifacts})
+	result, err := Run(context.Background(), Options{Input: surveyTestInput(t), Client: &blockDirectionStreamer{}, Model: "fake", Plan: "survey", Timeout: 300 * time.Millisecond, Artifacts: artifacts})
 	if err != nil {
 		t.Fatalf("partial timeout review returned error: %v", err)
 	}
 	if !result.TimedOut {
 		t.Fatal("result not marked TimedOut")
 	}
-	if len(result.Findings) != 1 || result.Findings[0].Path != "a/a.go" {
-		t.Fatalf("findings from finished group missing: %#v", result.Findings)
-	}
-	var excluded bool
-	for _, x := range result.Excluded {
-		if x.Path == "z/z.go" && x.Reason == diff.ExclusionTimedOut {
-			excluded = true
-		}
-	}
-	if !excluded {
-		t.Fatalf("unfinished group files not excluded as timed out: %#v", result.Excluded)
+	if len(result.IncompleteDirections) != 1 {
+		t.Fatalf("unfinished direction not recorded: %#v", result.IncompleteDirections)
 	}
 }
 
-func TestReviewTimeoutAllGroupsBlocked(t *testing.T) {
+func TestReviewTimeoutAllReviewersBlocked(t *testing.T) {
 	artifacts, err := NewArtifacts()
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = Run(context.Background(), Options{Input: timeoutTestInput(t), Client: &blockAllStreamer{}, Model: "fake", Plan: "groups", Timeout: 200 * time.Millisecond, Artifacts: artifacts})
+	_, err = Run(context.Background(), Options{Input: testInput(), Client: &blockAllStreamer{}, Model: "fake", Plan: "survey", Timeout: 200 * time.Millisecond, Artifacts: artifacts})
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
@@ -820,8 +769,8 @@ func TestReviewTimeoutAllGroupsBlocked(t *testing.T) {
 	}
 }
 
-func TestExplicitGroupsPlanSkipsSurvey(t *testing.T) {
-	streamer := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
+func TestLegacyGroupsPlanAliasesSurvey(t *testing.T) {
+	streamer := &surveyRoleStreamer{}
 	artifacts, err := NewArtifacts()
 	if err != nil {
 		t.Fatal(err)
@@ -830,16 +779,17 @@ func TestExplicitGroupsPlanSkipsSurvey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hasSurveyRequest(streamer) {
-		t.Fatal("groups plan requested a survey agent")
-	}
+	var sawSurvey, sawPlanner bool
 	for _, agentReport := range result.Agents {
-		if agentReport.Kind == "survey" || agentReport.Kind == "planner" {
-			t.Fatalf("survey pipeline agent ran with groups plan: %#v", agentReport)
+		if agentReport.Kind == "survey" {
+			sawSurvey = true
+		}
+		if agentReport.Kind == "planner" {
+			sawPlanner = true
 		}
 	}
-	if len(result.Agents) == 0 || result.Agents[0].Name != "reviewer-g1" {
-		t.Fatalf("groups agents missing: %#v", result.Agents)
+	if !sawSurvey || !sawPlanner {
+		t.Fatalf("legacy groups alias should route through survey pipeline: %#v", result.Agents)
 	}
 }
 
@@ -1068,7 +1018,7 @@ func TestRecheckPreservesValidItemsAfterRebuttalRetries(t *testing.T) {
 		{Finding: findingForTest("fixed")},
 	}}
 	client := &sequenceStreamer{responses: [][]llm.Event{final, final, final}}
-	result := runRecheckWithCheckpoint(context.Background(), Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, nil, &Artifacts{}, nil, func(string, llm.Usage) {}, nil)
+	result := runRecheckWithCheckpoint(context.Background(), Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, nil, &Artifacts{}, nil, nil, func(string, llm.Usage) {}, nil)
 	if result.failure != nil || result.report.Stats.FormatRetries != 2 || len(result.rechecks) != 2 {
 		t.Fatalf("expected a successful batch after two retries: %#v", result)
 	}
@@ -1145,7 +1095,7 @@ func TestRecheckAcceptsReadDeduplicatedAgainstSurvey(t *testing.T) {
 	input := &source.ReviewInput{Prior: []source.PriorFinding{{
 		Finding: findingForTest("f1"), Replies: []source.ThreadReply{{Body: "The caller already checks ok."}},
 	}}}
-	result := runRecheckWithCheckpoint(ctx, Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, toolset, &Artifacts{}, nil, func(string, llm.Usage) {}, func(Endpoint) []llm.Message { return history })
+	result := runRecheckWithCheckpoint(ctx, Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, toolset, &Artifacts{}, nil, nil, func(string, llm.Usage) {}, func(Endpoint) []llm.Message { return history })
 	if len(result.rechecks) != 1 || result.rechecks[0].Status != finding.RecheckRebutted {
 		t.Fatalf("deduplicated read rejected: %#v; failure: %#v", result.rechecks, result.failure)
 	}
@@ -1453,132 +1403,8 @@ func TestSmallChangeHitsFastPath(t *testing.T) {
 	if len(streamer.requests) != 1 {
 		t.Fatalf("expected 1 LLM request on fast-path, got %d", len(streamer.requests))
 	}
-	if len(result.Agents) != 1 || result.Agents[0].Name != "reviewer-g1" {
-		t.Fatalf("expected single reviewer-g1 on fast-path, got %+v", result.Agents)
-	}
-}
-
-func TestShouldUseFastPathTightening(t *testing.T) {
-	makeFile := func(path string, added, deleted int) *diff.File {
-		return &diff.File{Path: path, Status: diff.StatusModified, Added: added, Deleted: deleted}
-	}
-	tests := []struct {
-		name      string
-		opts      Options
-		diffBytes int
-		want      bool
-	}{
-		{
-			name:      "tiny benign code diff",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("pkg/format/text.go", 10, 5)}}}},
-			diffBytes: 800,
-			want:      true,
-		},
-		{
-			name:      "code diff over 30 lines bypasses fast path",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("pkg/format/text.go", 20, 11)}}}},
-			diffBytes: 1200,
-			want:      false,
-		},
-		{
-			name: "code diff over 2 files bypasses fast path",
-			opts: Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{
-				makeFile("a.go", 1, 0), makeFile("b.go", 1, 0), makeFile("c.go", 1, 0),
-			}}}},
-			diffBytes: 300,
-			want:      false,
-		},
-		{
-			name:      "diff bytes over 4000 bypasses fast path",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("a.go", 10, 0)}}}},
-			diffBytes: 4001,
-			want:      false,
-		},
-		{
-			name:      "incremental since push bypasses fast path",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Since: "abc1234", Diff: &diff.Set{Files: []*diff.File{makeFile("x.go", 2, 1)}}}},
-			diffBytes: 100,
-			want:      false,
-		},
-		{
-			name: "prior open findings bypass fast path",
-			opts: Options{Plan: "survey", Input: &source.ReviewInput{
-				Diff:  &diff.Set{Files: []*diff.File{makeFile("x.go", 2, 1)}},
-				Prior: []source.PriorFinding{{Finding: finding.Finding{ID: "p1"}}},
-			}},
-			diffBytes: 100,
-			want:      false,
-		},
-		{
-			name:      "approvals path bypasses fast path",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("app/approvals.js", 5, 2)}}}},
-			diffBytes: 200,
-			want:      false,
-		},
-		{
-			name:      "privacy path bypasses fast path",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("src/privacy.js", 3, 1)}}}},
-			diffBytes: 200,
-			want:      false,
-		},
-		{
-			name:      "camelCase auth path bypasses fast path",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("web/authMiddleware.ts", 4, 2)}}}},
-			diffBytes: 200,
-			want:      false,
-		},
-		{
-			name:      "policy state machine path bypasses fast path",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("internal/policy/decide.go", 1, 1)}}}},
-			diffBytes: 100,
-			want:      false,
-		},
-		{
-			name:      "engine path bypasses fast path",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("internal/engine/attempt.go", 2, 1)}}}},
-			diffBytes: 100,
-			want:      false,
-		},
-		{
-			name:      "github workflow path bypasses fast path",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile(".github/workflows/ci.yml", 3, 1)}}}},
-			diffBytes: 150,
-			want:      false,
-		},
-		{
-			name:      "non-risk words author and statement still allow fast path",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("pkg/author.go", 4, 1), makeFile("pkg/statement.go", 3, 1)}}}},
-			diffBytes: 300,
-			want:      true,
-		},
-		{
-			name: "pure docs up to 3 files and 80 lines allow fast path",
-			opts: Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{
-				makeFile("README.md", 25, 5), makeFile("docs/guide.md", 20, 5), makeFile("config.json", 10, 5),
-			}}}},
-			diffBytes: 2500,
-			want:      true,
-		},
-		{
-			name:      "pure docs over 80 lines bypass fast path",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("README.md", 60, 21)}}}},
-			diffBytes: 2500,
-			want:      false,
-		},
-		{
-			name:      "high-risk yaml bypasses fast path",
-			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("deploy/security_policy.yaml", 5, 2)}}}},
-			diffBytes: 200,
-			want:      false,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			common := CommonPrompts{FullDiff: true, DiffBytes: tc.diffBytes}
-			if got := shouldUseFastPath(tc.opts, common); got != tc.want {
-				t.Fatalf("shouldUseFastPath() = %v, want %v", got, tc.want)
-			}
-		})
+	if len(result.Agents) != 1 || result.Agents[0].Name != fastPathAgentName {
+		t.Fatalf("expected single %s on fast-path, got %+v", fastPathAgentName, result.Agents)
 	}
 }
 
@@ -1650,7 +1476,7 @@ func TestPlannerRetriesFormatBeforeFallback(t *testing.T) {
 	}
 }
 
-func TestPlannerFallbackDirectionFailureFallsBackToGroups(t *testing.T) {
+func TestPlannerFallbackDirectionFailureReturnsErrorWithoutGroupsFallback(t *testing.T) {
 	responses := [][]llm.Event{
 		terminalEvents("", "survey facts"),
 		terminalEvents("", "bad"),
@@ -1659,7 +1485,6 @@ func TestPlannerFallbackDirectionFailureFallsBackToGroups(t *testing.T) {
 		terminalEvents("", "bad findings"),
 		terminalEvents("", "bad findings"),
 		terminalEvents("", "bad findings"),
-		terminalEvents("", `{"findings":[]}`),
 	}
 	streamer := &sequenceStreamer{responses: responses}
 	artifacts, err := NewArtifacts()
@@ -1667,31 +1492,28 @@ func TestPlannerFallbackDirectionFailureFallsBackToGroups(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Artifacts: artifacts})
-	if err != nil {
-		t.Fatalf("expected group fallback to succeed, got %v", err)
+	if err == nil {
+		t.Fatal("expected fallback direction failure to return an error without silent groups downgrade")
 	}
-	var sawD1Failed, sawG1 bool
+	var sawD1Failed bool
 	for _, a := range result.Agents {
 		if a.Name == "reviewer-d1" && a.Failed {
 			sawD1Failed = true
 		}
-		if a.Name == "reviewer-g1" && !a.Failed {
-			sawG1 = true
-		}
 	}
-	if !sawD1Failed || !sawG1 {
-		t.Fatalf("expected reviewer-d1 failed then reviewer-g1 succeeded, agents=%+v", result.Agents)
+	if !sawD1Failed {
+		t.Fatalf("expected reviewer-d1 failed, agents=%+v", result.Agents)
 	}
 }
 
 func TestRecheckBudgetBeforeRefresh(t *testing.T) {
-	input := timeoutTestInput(t)
+	input := surveyTestInput(t)
 	input.Prior = []source.PriorFinding{{Finding: finding.Finding{ID: "f2"}}}
-	res, err := Run(t.Context(), Options{Input: input, Client: &selectiveBlockStreamer{}, Model: "fake", Plan: "groups", Timeout: 500 * time.Millisecond, Artifacts: &Artifacts{Dir: t.TempDir()}, RefreshPrior: func(context.Context) ([]source.PriorFinding, error) {
+	res, err := Run(t.Context(), Options{Input: input, Client: &blockDirectionStreamer{}, Model: "fake", Plan: "survey", Timeout: 500 * time.Millisecond, Artifacts: &Artifacts{Dir: t.TempDir()}, RefreshPrior: func(context.Context) ([]source.PriorFinding, error) {
 		t.Error("unexpected refresh after budget expired")
 		return input.Prior, nil
 	}})
-	if err != nil || !res.TimedOut || len(res.Findings) != 1 || len(res.Rechecks) != 0 {
-		t.Fatalf("partial result: timedOut=%v findings=%d rechecks=%v err=%v", res.TimedOut, len(res.Findings), res.Rechecks, err)
+	if err != nil || !res.TimedOut || len(res.Rechecks) != 0 {
+		t.Fatalf("partial result: timedOut=%v rechecks=%v err=%v", res.TimedOut, res.Rechecks, err)
 	}
 }

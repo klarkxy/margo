@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 )
 
@@ -223,38 +222,6 @@ func rechecksSchemaFor(reasoningFirst bool) json.RawMessage {
     }
   }
 }`)
-}
-
-func reviewTaskWithOptions(group plan.Group, count int, fullInL2, includeAssessment bool, language, checklistsSection string, reasoningFirst bool) string {
-	if !reasoningFirst {
-		return reviewTask(group, count, fullInL2, includeAssessment, language, checklistsSection)
-	}
-	var fileLines []string
-	for _, p := range group.Paths() {
-		fileLines = append(fileLines, "- "+p)
-	}
-	groupDiff := ""
-	if !fullInL2 {
-		groupDiff = "\nDiff for your group:\n\n" + group.Diff() + "\n"
-	}
-	assessmentSection := ""
-	findingsFormat := reasoningFirstFindingsFormat
-	emptyNote := "If you found no problem, reply with `{\"findings\": []}`. This is a normal result."
-	if includeAssessment {
-		assessmentSection = "\n" + assessmentInstructions(language) + "\n"
-		findingsFormat = reasoningFirstAssessedFindingsFormat
-		emptyNote = "If you found no line-level problem, set `\"findings\"` to `[]` and still include `\"assessment\"`. This is a normal result."
-	}
-	return collapseBlankLines(render(template("task-review.md"), map[string]string{
-		"GROUP_INDEX":         fmt.Sprint(group.Index),
-		"GROUP_COUNT":         fmt.Sprint(count),
-		"GROUP_FILES":         strings.Join(fileLines, "\n"),
-		"GROUP_DIFF":          groupDiff,
-		"ASSESSMENT_SECTION":  assessmentSection,
-		"CHECKLISTS_SECTION":  checklistsSection,
-		"FINDINGS_FORMAT":     findingsFormat,
-		"EMPTY_FINDINGS_NOTE": emptyNote,
-	}))
 }
 
 func directionTaskWithOptions(directions []Direction, index int, language, checklistsSection string, reasoningFirst bool) string {

@@ -8,13 +8,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
-	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
-	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 )
 
@@ -66,28 +62,14 @@ func (s *missingEndpointStreamer) Stream(ctx context.Context, req llm.Request) i
 }
 
 func TestMissingModelStopsBeforeFanout(t *testing.T) {
-	for _, stage := range []string{"survey", "planner", "groups", "resume"} {
+	for _, stage := range []string{"survey", "planner", "fastpath"} {
 		t.Run(stage, func(t *testing.T) {
 			client := &missingEndpointStreamer{allowSurvey: stage == "planner"}
 			opts := Options{Input: surveyTestInput(t), Client: client, Model: "fake", Plan: "survey", Language: "zh"}
-			if stage == "groups" || stage == "resume" {
-				opts.Input = timeoutTestInput(t)
-				opts.Plan = "groups"
+			if stage == "fastpath" {
+				opts.Input = testInput()
 			}
-			if stage == "resume" {
-				opts.Input.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
-				third := *opts.Input.Diff.Files[1]
-				third.Path = "zz/third.go"
-				opts.Input.Diff.Files = append(opts.Input.Diff.Files, &third)
-				opts.Checkpoints = NewCheckpointStore(t.TempDir())
-				groups := plan.Groups(opts.Input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-				key := ComputeInputFingerprint(BuildCommon(opts.Input, opts.Language), opts, groups, false)
-				cp := newCheckpointCoordinator(opts.Checkpoints, key, opts.Model, false)
-				cp.recordReviewerDone("g:1", "reviewer-g1", nil, nil, AgentReport{Name: "reviewer-g1"})
-				_, save := cp.agentHooks("reviewer-g2", 0, opts.Model)
-				save(agent.TurnCheckpoint{Model: opts.Model, CompletedTurns: 1, Messages: []llm.Message{llm.TextMessage("user", "resume")}})
-			}
-			res, err := Run(t.Context(), opts)
+			_, err := Run(t.Context(), opts)
 			var e *llm.HTTPError
 			if !errors.As(err, &e) || e.StatusCode != 404 {
 				t.Fatalf("model error lost: %v", err)
@@ -99,111 +81,7 @@ func TestMissingModelStopsBeforeFanout(t *testing.T) {
 			if client.calls.Load() != want {
 				t.Fatalf("got %d requests, want %d", client.calls.Load(), want)
 			}
-			if stage == "resume" && (len(res.Agents) != 2 || res.Agents[1].Name != "reviewer-g2" || res.Agents[1].Stats.Turns != 2) {
-				t.Fatalf("resume reports: %+v", res.Agents)
-			}
 		})
-	}
-}
-
-func TestWarm404AtBudgetExpiryKeepsGroupCoverage(t *testing.T) {
-	client := &missingEndpointStreamer{expireBudget: true}
-	opts := Options{Input: timeoutTestInput(t), Client: client, Model: "fake", Plan: "groups", Language: "zh", Timeout: time.Minute, Checkpoints: NewCheckpointStore(t.TempDir())}
-	prior := findingForTest("f1")
-	opts.Input.Prior = []source.PriorFinding{{Finding: prior}}
-	for _, path := range []string{"zz/third.go", "zzz/fourth.go"} {
-		f := *opts.Input.Diff.Files[1]
-		f.Path = path
-		opts.Input.Diff.Files = append(opts.Input.Diff.Files, &f)
-	}
-	groups := plan.Groups(opts.Input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	if len(groups) != 4 || groups[2].Paths()[0] != "zz/third.go" {
-		t.Fatalf("unexpected grouping: %d groups", len(groups))
-	}
-	key := ComputeInputFingerprint(BuildCommon(opts.Input, opts.Language), opts, groups, false)
-	cp := newCheckpointCoordinator(opts.Checkpoints, key, opts.Model, false)
-	cp.recordReviewerDone("g:1", "reviewer-g1", nil, nil, AgentReport{Name: "reviewer-g1"})
-	cp.recordReviewerDone("g:4", "reviewer-g4", nil, nil, AgentReport{Name: "reviewer-g4"})
-	resolved := finding.Recheck{ID: prior.ID, Title: prior.Title, Status: finding.RecheckResolved, Note: "fixed"}
-	cp.recordRecheckDone([]finding.Recheck{resolved}, AgentReport{Name: "recheck", Kind: "recheck"})
-	res, err := Run(t.Context(), opts)
-	if err != nil || !res.TimedOut || client.calls.Load() != 1 {
-		t.Fatalf("timedOut=%v calls=%d err=%v", res.TimedOut, client.calls.Load(), err)
-	}
-	if len(res.Excluded) != 2 ||
-		res.Excluded[0].Path != "z/z.go" || res.Excluded[0].Reason != diff.ExclusionAgentFailed ||
-		res.Excluded[1].Path != "zz/third.go" || res.Excluded[1].Reason != diff.ExclusionTimedOut {
-		t.Fatalf("unreviewed files: %+v", res.Excluded)
-	}
-	if len(res.Rechecks) != 1 || res.Rechecks[0] != resolved {
-		t.Fatalf("restored rechecks: %+v", res.Rechecks)
-	}
-	if len(res.Agents) != 4 || res.Agents[3].Name != "recheck" ||
-		res.Agents[0].Name != "reviewer-g1" || res.Agents[1].Name != "reviewer-g2" || res.Agents[2].Name != "reviewer-g4" {
-		t.Fatalf("reports: %+v", res.Agents)
-	}
-}
-
-func TestRunPreservesByteIdenticalL0ToL2AcrossMultiLanguageGroups(t *testing.T) {
-	goFile := &diff.File{
-		Path: "a/handler.go", Status: diff.StatusModified, Added: 2,
-		Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 2, Lines: []diff.Line{
-			{Kind: diff.LineAdded, HeadLine: 1, Text: "package a"},
-			{Kind: diff.LineAdded, HeadLine: 2, Text: strings.Repeat("// pad ", 4000)},
-		}}},
-	}
-	pyFile := &diff.File{
-		Path: "z/worker.py", Status: diff.StatusModified, Added: 2,
-		Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 2, Lines: []diff.Line{
-			{Kind: diff.LineAdded, HeadLine: 1, Text: "def run():"},
-			{Kind: diff.LineAdded, HeadLine: 2, Text: "# " + strings.Repeat("pad ", 7000)},
-		}}},
-	}
-	input := &source.ReviewInput{
-		Mode:  source.ModeWorktree,
-		Base:  "base",
-		Rules: []source.RuleFile{{Path: "AGENTS.md", Content: "Repo rule wins."}},
-		Diff:  &diff.Set{Files: []*diff.File{goFile, pyFile}},
-	}
-	var mu sync.Mutex
-	var reqs []llm.Request
-	stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
-		mu.Lock()
-		reqs = append(reqs, req)
-		mu.Unlock()
-		return terminalEvents("", `{"findings":[]}`)
-	}}
-	res, err := Run(t.Context(), Options{Input: input, Plan: "groups", Client: stream, Model: "fake", Language: "en"})
-	if err != nil || len(res.Failures) != 0 {
-		t.Fatalf("Run failed: err=%v failures=%+v", err, res.Failures)
-	}
-	if len(reqs) != 2 {
-		t.Fatalf("expected 2 group requests, got %d", len(reqs))
-	}
-	if reqs[0].System != reqs[1].System {
-		t.Fatal("L0 system prompt differed between Go and Python groups")
-	}
-	if reqs[0].Messages[0].Parts[0].Text != reqs[1].Messages[0].Parts[0].Text {
-		t.Fatal("L1 repo prompt differed between Go and Python groups")
-	}
-	if reqs[0].Messages[0].Parts[1].Text != reqs[1].Messages[0].Parts[1].Text {
-		t.Fatal("L2 change prompt differed between Go and Python groups")
-	}
-	if reqs[0].Messages[0].Parts[2].Text == reqs[1].Messages[0].Parts[2].Text {
-		t.Fatal("L3 task prompt should differ between Go and Python groups")
-	}
-	sawGo, sawPy := false, false
-	for _, r := range reqs {
-		task := r.Messages[0].Parts[2].Text
-		if strings.Contains(task, "# Go review checklist") && !strings.Contains(task, "# Python review checklist") {
-			sawGo = true
-		}
-		if strings.Contains(task, "# Python review checklist") && !strings.Contains(task, "# Go review checklist") {
-			sawPy = true
-		}
-	}
-	if !sawGo || !sawPy {
-		t.Fatalf("expected distinct Go and Python checklists in L3 tasks: sawGo=%v sawPy=%v", sawGo, sawPy)
 	}
 }
 

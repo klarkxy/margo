@@ -3,15 +3,12 @@ package review
 import (
 	"strings"
 	"testing"
-
-	"github.com/klarkxy/margo/internal/plan"
 )
 
 func TestDiscussionPromptCoverage(t *testing.T) {
 	input := testInput()
 	common := BuildCommon(input, "en")
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	fast := ReviewTask(groups[0], len(groups), common.FullDiff, "en")
+	fast := fastPathTask(reviewedPaths(input), "en", "", false)
 	direction := DirectionTask([]Direction{{Name: "compatibility"}}, 1, "en")
 	for _, tc := range []struct {
 		role string

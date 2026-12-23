@@ -1,0 +1,91 @@
+package review
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPeerWrapUpNotifiesStragglerOnceAfterMajorityFinish(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	coord := newPeerWrapUpCoordinator(ctx, peerWrapUpConfig{
+		Total:        3,
+		Ratio:        2.0,
+		MinElapsed:   30 * time.Millisecond,
+		PollInterval: 10 * time.Millisecond,
+	})
+	defer coord.Close()
+
+	coord.MarkStarted(0)
+	coord.MarkStarted(1)
+	coord.MarkStarted(2)
+
+	time.Sleep(15 * time.Millisecond)
+	coord.MarkFinished(0)
+
+	// Only 1 of 3 finished (< majority of 2): straggler 2 must NOT be nudged yet.
+	select {
+	case msg := <-coord.Signal(2):
+		t.Fatalf("unexpected early nudge before majority finished: %q", msg)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Second sibling finishes (2 of 3 >= majority) and straggler 2 is past threshold.
+	coord.MarkFinished(1)
+
+	select {
+	case msg := <-coord.Signal(2):
+		if !strings.Contains(msg, "Sibling reviewers") {
+			t.Fatalf("unexpected wrap-up message: %q", msg)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("straggler did not receive wrap-up signal")
+	}
+
+	// Must fire at most once.
+	select {
+	case msg := <-coord.Signal(2):
+		t.Fatalf("straggler nudged twice: %q", msg)
+	case <-time.After(40 * time.Millisecond):
+	}
+}
+
+func TestPeerWrapUpNilForSingleWorker(t *testing.T) {
+	coord := newPeerWrapUpCoordinator(context.Background(), peerWrapUpConfig{Total: 1})
+	if coord != nil {
+		coord.Close()
+		t.Fatal("expected nil coordinator for single worker")
+	}
+}
+
+func TestPeerWrapUpRespectsMinElapsedFloor(t *testing.T) {
+	coord := newPeerWrapUpCoordinator(context.Background(), peerWrapUpConfig{
+		Total:        2,
+		Ratio:        2.0,
+		MinElapsed:   120 * time.Millisecond,
+		PollInterval: 10 * time.Millisecond,
+	})
+	defer coord.Close()
+
+	coord.MarkStarted(0)
+	coord.MarkStarted(1)
+	time.Sleep(5 * time.Millisecond)
+	coord.MarkFinished(0)
+
+	// Immediately after fast sibling finishes, worker 1 is below MinElapsed floor.
+	select {
+	case msg := <-coord.Signal(1):
+		t.Fatalf("nudged before MinElapsed floor: %q", msg)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Once worker 1 crosses MinElapsed, it gets nudged.
+	select {
+	case <-coord.Signal(1):
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected nudge after crossing MinElapsed floor")
+	}
+}

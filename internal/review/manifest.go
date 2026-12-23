@@ -15,7 +15,6 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
@@ -1119,15 +1118,6 @@ func seedManifest(mode string, input *source.ReviewInput, excludedSet *diff.Set)
 	return mb, nil
 }
 
-type fileGroupAggregate struct {
-	hasCompleted bool
-	hasReused    bool
-	hasDropped   bool
-	hasFailed    bool
-	failClass    store.FailureClass
-	failReason   string
-}
-
 func isTruncatedStop(stats agent.Stats) bool {
 	return stats.LimitReminderFired || stats.StopReason != agent.StopReasonNone
 }
@@ -1152,91 +1142,37 @@ func truncationFailureReason(stats agent.Stats) string {
 	return "reviewer reached budget limit and wrapped up early"
 }
 
-// applyGroupOutcomes aggregates all kept group outcomes and dropped groups per
-// file before recording each file's single terminal state.
-// CRITICAL:
-//   - A file split across multiple groups is marked completed/reused ONLY if
-//     every group covering it succeeded without early limit truncation and none
-//     was dropped.
-//   - A file in a failed, unfinished, or limit-truncated group is NEVER marked
-//     completed even if that group produced partial findings or another group
-//     for the same file succeeded.
-func applyGroupOutcomes(mb *ManifestBuilder, droppedGroups []plan.Group, outcomes []reviewerOutcome, budgetFired bool, timeout time.Duration) {
+// applyFastPathOutcome records the single-agent FastPath reviewer outcome
+// against all selected files in the coverage manifest.
+func applyFastPathOutcome(mb *ManifestBuilder, outcome reviewerOutcome, budgetFired bool, timeout time.Duration) {
 	if mb == nil {
 		return
 	}
-	aggByPath := map[string]*fileGroupAggregate{}
-	entry := func(p string) *fileGroupAggregate {
-		a, ok := aggByPath[p]
-		if !ok {
-			a = &fileGroupAggregate{}
-			aggByPath[p] = a
-		}
-		return a
-	}
-	for _, g := range droppedGroups {
-		for _, p := range g.Paths() {
-			entry(p).hasDropped = true
-		}
-	}
-	for _, outcome := range outcomes {
-		if outcome.err != nil {
-			class := classifyFailure(outcome.err)
-			reason := outcome.err.Error()
-			if budgetFired && (errors.Is(outcome.err, context.Canceled) || errors.Is(outcome.err, ErrReviewTimeout)) {
-				class = store.FailureTimeout
-				reason = (&reviewTimeoutError{timeout: timeout}).Error()
-			}
-			for _, p := range outcome.files {
-				a := entry(p)
-				if !a.hasFailed {
-					a.failClass = class
-					a.failReason = reason
-				}
-				a.hasFailed = true
-			}
-			continue
-		}
-		if isTruncatedStop(outcome.stats) {
-			class := classifyStopReason(outcome.stats)
-			reason := truncationFailureReason(outcome.stats)
-			for _, p := range outcome.files {
-				a := entry(p)
-				if !a.hasFailed {
-					a.failClass = class
-					a.failReason = reason
-				}
-				a.hasFailed = true
-			}
-			continue
+	if outcome.err != nil {
+		class := classifyFailure(outcome.err)
+		reason := outcome.err.Error()
+		if budgetFired && (errors.Is(outcome.err, context.Canceled) || errors.Is(outcome.err, ErrReviewTimeout)) {
+			class = store.FailureTimeout
+			reason = (&reviewTimeoutError{timeout: timeout}).Error()
 		}
 		for _, p := range outcome.files {
-			a := entry(p)
-			if outcome.reused {
-				a.hasReused = true
-			} else {
-				a.hasCompleted = true
-			}
+			_ = mb.MarkFailed(p, class, reason)
 		}
+		return
 	}
-	paths := make([]string, 0, len(aggByPath))
-	for p := range aggByPath {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
-	for _, p := range paths {
-		a := aggByPath[p]
-		switch {
-		case a.hasFailed:
-			_ = mb.MarkFailed(p, a.failClass, a.failReason)
-		case a.hasDropped:
-			_ = mb.MarkSkipped(p, string(diff.ExclusionGroupLimit))
-		case a.hasCompleted:
-			_ = mb.MarkCompleted(p)
-		case a.hasReused:
-			_ = mb.MarkReused(p)
+	if isTruncatedStop(outcome.stats) {
+		class := classifyStopReason(outcome.stats)
+		reason := truncationFailureReason(outcome.stats)
+		for _, p := range outcome.files {
+			_ = mb.MarkFailed(p, class, reason)
 		}
+		return
 	}
+	if outcome.reused {
+		_ = mb.MarkAllPendingFilesReused()
+		return
+	}
+	_ = mb.MarkAllPendingFilesCompleted()
 }
 
 // applyDirectionOutcomes records terminal direction outcomes for survey mode

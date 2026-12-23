@@ -1,0 +1,143 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/llm"
+)
+
+func TestEstimatePromptTokensASCIIAndCJK(t *testing.T) {
+	if got := EstimateTextTokens(""); got != 0 {
+		t.Fatalf("empty tokens = %d, want 0", got)
+	}
+	ascii := EstimateTextTokens("12345678") // 8 bytes -> 2 tokens
+	if ascii != 2 {
+		t.Fatalf("ascii tokens = %d, want 2", ascii)
+	}
+	cjk := EstimateTextTokens("中文测试") // 4 CJK runes -> 4 tokens
+	if cjk != 4 {
+		t.Fatalf("cjk tokens = %d, want 4", cjk)
+	}
+	prompt := EstimatePromptTokens("system prompt", []llm.ToolDef{{Name: "read_file", Description: "read", Schema: json.RawMessage(`{"type":"object"}`)}}, []llm.Message{
+		llm.TextMessage("user", "hello world"),
+	})
+	if prompt <= 20 {
+		t.Fatalf("expected positive prompt token estimate > 20, got %d", prompt)
+	}
+}
+
+func TestWindowSafetyFuseFallbackWhenUsageOmitted(t *testing.T) {
+	largeOut := strings.Repeat("func exampleLine() { return 42 }\n", 80) // ~2640 bytes -> ~660 tokens
+	tool := testTool{name: "read_file", schema: `{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}`, out: largeOut}
+
+	// Upstream omits EventUsage completely (lastPromptTokens == 0).
+	noUsageToolTurn := []llm.Event{
+		{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "call-1", Name: "read_file"}},
+		{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go"}`}},
+		{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+		{Kind: llm.EventDone, StopReason: "tool_use"},
+	}
+	noUsageFinal := []llm.Event{
+		{Kind: llm.EventTextDelta, Text: `{"findings":[]}`},
+		{Kind: llm.EventDone, StopReason: "end_turn"},
+	}
+
+	streamer := &fakeStreamer{responses: [][]llm.Event{noUsageToolTurn, noUsageFinal}}
+	cfg := RunConfig{
+		Model:         "fake",
+		System:        strings.Repeat("system ", 40),
+		Tools:         []Tool{tool},
+		MaxTurns:      10,
+		ContextWindow: 600,
+	}
+	res, err := Run(context.Background(), streamer, cfg, []llm.Part{
+		{Kind: llm.PartText, Text: "L1 repo", Cache: true},
+		{Kind: llm.PartText, Text: "L2 diff", Cache: true},
+		{Kind: llm.PartText, Text: "task"},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !res.Stats.LimitReminderFired || res.Stats.StopReason != StopReasonContextWindow {
+		t.Fatalf("expected safety fuse to fire with StopReasonContextWindow, got %+v", res.Stats)
+	}
+	if len(streamer.requests) != 2 {
+		t.Fatalf("expected 2 turns, got %d", len(streamer.requests))
+	}
+	// Turn 2 must set ToolChoiceNone and attach reminder inline on the tool_result RoleUser message
+	// (no consecutive RoleUser messages, preserving KV cache and Anthropic role alternation).
+	req2 := streamer.requests[1]
+	if req2.ToolChoice != llm.ToolChoiceNone {
+		t.Fatalf("turn 2 ToolChoice = %q, want %q", req2.ToolChoice, llm.ToolChoiceNone)
+	}
+	for i := 1; i < len(req2.Messages); i++ {
+		if req2.Messages[i-1].Role == req2.Messages[i].Role {
+			t.Fatalf("duplicate consecutive role %q at message index %d", req2.Messages[i].Role, i)
+		}
+	}
+	lastMsg := req2.Messages[len(req2.Messages)-1]
+	if lastMsg.Role != "user" || len(lastMsg.Parts) != 2 {
+		t.Fatalf("expected inline tool_result + text reminder on last user message, got role=%q parts=%d", lastMsg.Role, len(lastMsg.Parts))
+	}
+	if lastMsg.Parts[0].Kind != llm.PartToolResult || lastMsg.Parts[1].Kind != llm.PartText || !strings.Contains(lastMsg.Parts[1].Text, "close to the limit") {
+		t.Fatalf("unexpected parts on last user message: %+v", lastMsg.Parts)
+	}
+}
+
+func TestPeerWrapUpSignalInlinesSoftReminderOnce(t *testing.T) {
+	sig := make(chan string, 1)
+	sig <- "Peer reviewers finished. Please wrap up soon."
+
+	streamer := &fakeStreamer{responses: [][]llm.Event{
+		toolEvents("read_file", `{"path":"a.go"}`),
+		toolEvents("read_file", `{"path":"b.go"}`),
+		textEvents("done", "stop"),
+	}}
+	cfg := runCfg()
+	cfg.MaxTurns = 10
+	cfg.WrapUpSignal = sig
+
+	res, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	// Soft peer wrap-up must NOT mark the agent as limit-truncated.
+	if res.Stats.LimitReminderFired || res.Stats.StopReason != StopReasonNone {
+		t.Fatalf("soft wrap-up must not set LimitReminderFired/StopReason, got %+v", res.Stats)
+	}
+	if len(streamer.requests) != 3 {
+		t.Fatalf("expected 3 turns, got %d", len(streamer.requests))
+	}
+	// Turn 2 request must have the wrap-up attached inline to the tool_result user message,
+	// without forcing ToolChoiceNone.
+	req2 := streamer.requests[1]
+	if req2.ToolChoice != "" {
+		t.Fatalf("soft wrap-up should not force ToolChoiceNone, got %q", req2.ToolChoice)
+	}
+	lastMsg := req2.Messages[len(req2.Messages)-1]
+	if lastMsg.Role != "user" || len(lastMsg.Parts) != 2 || lastMsg.Parts[0].Kind != llm.PartToolResult || lastMsg.Parts[1].Kind != llm.PartText {
+		t.Fatalf("expected inline tool_result + soft wrap-up text, got %+v", lastMsg)
+	}
+	if !strings.Contains(lastMsg.Parts[1].Text, "Peer reviewers finished") {
+		t.Fatalf("unexpected wrap-up text: %q", lastMsg.Parts[1].Text)
+	}
+}
+
+func TestAppendInlineReminderPreservesFrozenPrefix(t *testing.T) {
+	msgs := []llm.Message{
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartText, Text: "L1+L2", Cache: true}}},
+	}
+	frozenEnd := frozenPrefixLen(0, 1, msgs)
+	if !appendInlineReminder(&msgs, frozenEnd, "nudge") {
+		t.Fatal("expected reminder applied")
+	}
+	if len(msgs[0].Parts) != 1 || msgs[0].Parts[0].Text != "L1+L2" {
+		t.Fatalf("frozen prefix mutated: %+v", msgs[0])
+	}
+	if len(msgs) != 3 || msgs[1].Role != "assistant" || msgs[2].Role != "user" {
+		t.Fatalf("expected assistant bridge + user reminder, got %+v", msgs)
+	}
+}
