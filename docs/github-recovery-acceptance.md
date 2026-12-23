@@ -24,7 +24,7 @@
   - `read_failure.go`：将读取错误归类为 `server`、`rate_limit`、`timeout`、`transport`、`permission`、`canceled`、`other`，提取最早可重试时间 `RetryAt`（尊重响应时间戳锚定的 `Retry-After` 与 `X-RateLimit-Reset`）。
   - `scheduler.go`（`ReadScheduler`）：按 `(host, identity)` 维护后台只读队列，默认串行（在途上限 1、相邻启动间隔 1s），按 `ReadPoll`、`ReadInteractive`、`ReadPrepare`、`ReadCI` 轮转调度，`ReadFollowup` 仅在常规队列为空时运行。保留 `X-RateLimit-Remaining <= 10` 的主限流缓冲，并将二级限流冷却跨资源生效。
 - **冷却与恢复探测（`internal/policy`）**
-  - `github_read.go`（`GitHubReadGate`）：按 `(host, identity, repo, operation)` 维护仓库级冷却与跨仓共享冷却。1 分钟内连续 3 次跨至少 2 个仓库的 5xx 自动升级为共享冷却；到期后仅发放单一排他探测租约（`Probe`），需连续两次成功确认才解除冷却。`WithDiscoveryReads` 允许发现轮次借用同一排他槽位寻找新候选，但不授予错误确认权限。
+  - `github_read.go`（`GitHubReadGate`）：按 `(host, identity, repo, operation)` 维护仓库级冷却与跨仓共享冷却。1 分钟内连续 3 次跨至少 2 个仓库的 5xx 自动升级为共享冷却；到期后仅发放单一排他探测租约（`Probe`），需连续两次成功确认才解除冷却。`WithDiscoveryReads` 允许发现轮次借用同一排他槽位寻找新候选；只有与原故障相同操作的成功探测（`canConfirm`，或限流类冷却）才能确认恢复，身份验证或仓库枚举等其他读取不能替 `list_pulls` 解除共享冷却。
 - **发现、扫描与单条核验（`internal/watch`）**
   - `discovery.go` / `discovery_state.go` / `pulls.go`：拆分 owner 仓库发现与开放 PR 列表扫描；`FetchAllPulls` 按 `(lastRound, LastAttemptAt, repo)` 公平轮转，并在挂载 `GitHubReadGate` 时串行派发；页不完整时保留先前可信 ETag 缓存，标记 `partial_*` 错误码与 `AutoHoldReason`（`scan_unverified`），禁止推断关闭；`ProbePRs` 单批上限 16，仅对缺失或存疑 PR 发起直读核验。
 - **调度核心与持久化状态（`internal/engine` / `internal/state`）**
@@ -46,7 +46,7 @@
 
 | 触发来源 | `policy.ShouldAutoPost` | 默认产物 | 远端写入行为 | 异常与中断处理 |
 | --- | --- | --- | --- | --- |
-| 自动巡检（`watch`） | 仓库有效 `AutoPost` 开启、草稿完整、非未核验/暂停/受阻/取消且无挂起复查时为 `true` | 草稿 + 自动发布 | 派发前与发布前通过实时 `GetPR` 双重校验权限、状态与 head，确认一致后发布 | GitHub 读冷却/限流/关停时转入 `PublicationDeferred`，同账号恢复后重试；无权限或 head 变更记录 `skipped`；回执未知走 `reconcilePending` |
+| 自动巡检（`watch`） | 仓库有效 `AutoPost` 开启、草稿完整、非未核验/暂停/受阻/取消且无挂起复查时为 `true` | 草稿 + 自动发布 | 派发前通过本地状态与读门控校验资格（`allow(nil)`），实际发布前再通过实时 `GetPR` 复核权限、状态与 head，确认一致后创建远端发布意图 | GitHub 读冷却/限流/关停时转入 `PublicationDeferred`，同账号恢复后重试；无权限或 head 变更记录 `skipped`；回执未知走 `reconcilePending` |
 | 手动触发（`manual`） | 恒为 `false`（`ReasonManualRequest`） | 仅本地草稿 | 不自动写入远端，需用户在托盘或 CLI 显式发布 | 取消/新 head 中止当前尝试；重启后由 `Book.Request` 恢复并受启动节流 |
 | 批量重试（`batch_retry`） | 恒为 `false`（`ReasonManualRequest`） | 仅本地草稿 | **零远端写入**（即便全局或仓库启用 `AutoPost` 也不自动发布） | 强制关闭 `Params.Fresh`；受 watch 配额、读冷却与 5s 节流约束；若目标 head 变更、已关闭、已成功、已取消或切账号则跳过并清理请求 |
 | 显式复查（`recheck`） | 复用 `ShouldAutoPost(..., TriggerWatch)` | 单条回复草稿 | 仅满足自动发布条件且原线程未关闭、未被整篇审查接管时在原线程回复一次 | 线程关闭或被接管时标记 `skipped` |
@@ -104,7 +104,7 @@ go test ./internal/engine -run '^TestPRDiscoveryProbeAndRetryLifecycle$' -count=
 go test -race ./internal/engine ./internal/watch ./internal/gh ./internal/policy ./internal/api ./internal/tray -count=1
 go test ./...
 shots=$(mktemp -d)
-MARGO_WORKBENCH_SHOTS="$shots" MARGO_SHOTS="$shots" go test ./internal/tray -run 'TestWorkbenchShots|TestZZShots' -count=1
+MARGO_WORKBENCH_SHOTS="$shots" MARGO_SHOTS="$shots" go test ./internal/tray -run 'TestWorkbenchShots|TestZZShots|TestBatchRetryShots' -count=1
 ```
 
 ## 平台覆盖与未覆盖项说明

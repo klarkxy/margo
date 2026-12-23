@@ -1412,11 +1412,18 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 				case strings.HasPrefix(r.URL.Path, "/repos/o/r00/pulls/"):
 					parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 					num, _ := strconv.Atoi(parts[4])
+					if num == 13 && r.Header.Get("Authorization") != "Bearer tok-alice" {
+						return jsonResponse(r, http.StatusNotFound, hdr, `{"message":"Not Found"}`), nil
+					}
 					sha := "sha-restart"
+					title := "pull"
 					if num == 10 {
 						sha = "sha-cancel"
 					} else if num == 11 {
 						sha = h11
+					} else if num == 13 {
+						sha = "sha-alice-detail"
+						title = "stale-from-alice"
 					}
 					if num == target && gate != nil {
 						if entered != nil {
@@ -1431,7 +1438,9 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 							return nil, r.Context().Err()
 						}
 					}
-					return jsonResponse(r, http.StatusOK, hdr, marshalPRDetail(openPull(num, "dev", sha), "o", "r00")), nil
+					p := openPull(num, "dev", sha)
+					p.Title = title
+					return jsonResponse(r, http.StatusOK, hdr, marshalPRDetail(p, "o", "r00")), nil
 				default:
 					return jsonResponse(r, http.StatusNotFound, hdr, `{"message":"not found"}`), nil
 				}
@@ -1475,21 +1484,36 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 				t.Fatalf("expected interrupted attempts recorded on restart recovery")
 			}
 
-			// Gate PR #11's detail read so we can inject a newer head mid-flight (stale-head safety).
+			// Gate PR #11's detail read so we can inject a newer head while sha-old's detail read is in flight.
+			key11 := state.NewPRKey("o", "r00", 11)
 			mu.Lock()
 			detailGate = make(chan struct{})
 			detailEntered = make(chan struct{}, 1)
 			gatedPR = 11
+			entered11 := detailEntered
 			mu.Unlock()
 
+			// Wait until PR #11's preflight detail read for sha-old is actively in flight inside the transport.
 			env2.advance(30 * time.Second)
-			// While PR #11 detail read for sha-old may be in flight or after poll, update remote head to sha-new.
+			select {
+			case <-entered11:
+			default:
+				t.Fatalf("expected PR #11 detail read for sha-old to be in flight before head update")
+			}
+
+			// Update remote head to sha-new and observe it on the actor before releasing sha-old's in-flight detail read.
 			mu.Lock()
 			head11 = "sha-new"
 			gate1 := detailGate
 			detailGate = nil
 			gatedPR = 0
 			mu.Unlock()
+			if err := env2.engine.call(env2.ctx, func() error {
+				env2.engine.observeOpenPull(key11, openPull(11, "dev", "sha-new"), time.Now())
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			close(gate1)
 
 			env2.advance(12 * time.Minute)
@@ -1502,18 +1526,37 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 				if a.PR == key10 {
 					t.Fatalf("canceled PR #10 started after restart: %+v", a)
 				}
+				if a.PR == key11 && a.Head == "sha-old" {
+					t.Fatalf("stale head sha-old started on PR #11 after head changed to sha-new: %+v", a)
+				}
 			}
-			// Verify PR #11 reviewed sha-new (not stale sha-old after head update) and PR #12 completed after restart.
+			// Verify PR #11 completed and saved an open draft specifically for sha-new (never sha-old),
+			// and PR #12 recovered and completed after restart.
 			if !env2.book.HasOpenDraft(state.NewPRKey("o", "r00", 12)) {
 				t.Fatalf("PR #12 did not recover and finish after restart")
 			}
-			if !env2.book.HasOpenDraft(state.NewPRKey("o", "r00", 11)) {
-				t.Fatalf("PR #11 did not review new head sha-new")
+			pr11Attempts := env2.engine.PRAttempts(key11, "", 20)
+			var pr11NewDraftID string
+			for _, a := range pr11Attempts {
+				if a.Head == "sha-old" && a.Outcome == state.OutcomeSucceeded {
+					t.Fatalf("PR #11 completed an attempt for stale head sha-old: %+v", a)
+				}
+				if a.Head == "sha-new" && a.Outcome == state.OutcomeSucceeded {
+					pr11NewDraftID = a.DraftID
+				}
+			}
+			if pr11NewDraftID == "" {
+				t.Fatalf("PR #11 did not complete a succeeded attempt for sha-new: %+v", pr11Attempts)
+			}
+			pr11Draft, err := env2.book.LoadDraft(pr11NewDraftID)
+			if err != nil || pr11Draft.Status != store.DraftOpen || pr11Draft.HeadSHA != "sha-new" {
+				t.Fatalf("PR #11 open draft = %+v (err=%v), want open draft for sha-new", pr11Draft, err)
 			}
 
-			// Part 3: Account switch safety. Gate a detail read on a newly observed PR #13 under alice,
-			// switch watcher/client to bob while alice's detail read is in flight, release read ->
-			// alice's in-flight response must be discarded and never start a review.
+			// Part 3: Account switch safety. Keep Watch.Who="all" so eligibility alone cannot hide a bug.
+			// Gate a detail read on a newly observed PR #13 under alice, retire alice's client and switch
+			// watcher/client to bob while alice's detail read is in flight, then release alice's response ->
+			// alice's stale response must not update observations, must not start a review, and must not create a draft.
 			key13 := state.NewPRKey("o", "r00", 13)
 			mu.Lock()
 			detailGate = make(chan struct{})
@@ -1536,7 +1579,7 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 				t.Fatalf("expected alice's get_pr for PR #13 to be in flight before account switch")
 			}
 
-			// Switch active account to bob and refresh watch while alice's detail read is in flight.
+			// Switch active account to bob while keeping Who="all", retiring alice's queued/future reads.
 			mu.Lock()
 			activeUser = "bob"
 			gate2 := detailGate
@@ -1545,8 +1588,8 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 			mu.Unlock()
 			env2.cfgMu.Lock()
 			env2.cfg.GitHub.User = "bob"
-			env2.cfg.Watch.Who = "mine" // bob only watches own PRs, so PR #13 (author dev) must not start under bob either.
 			env2.cfgMu.Unlock()
+			env2.client.RetireReads()
 			bobClient := &gh.Client{
 				BaseURL:   "https://fixture.invalid",
 				User:      "bob",
@@ -1562,10 +1605,16 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 			close(gate2)
 			env2.advance(10 * time.Second)
 
+			if v13, ok := findPRView(env2.engine.Snapshot(), key13); ok && (v13.Head == "sha-alice-detail" || v13.Title == "stale-from-alice") {
+				t.Fatalf("stale in-flight detail read from alice updated observations after switch to bob: %+v", v13)
+			}
 			for _, a := range env2.reviewer.startedAttempts() {
 				if a.PR == key13 {
 					t.Fatalf("in-flight detail read from previous account alice started review after switch to bob: %+v", a)
 				}
+			}
+			if env2.book.HasOpenDraft(key13) {
+				t.Fatalf("in-flight detail read from previous account alice created a draft after switch to bob")
 			}
 			t.Logf("RestartCancelStaleHeadAndAccountSwitch: interrupted=%d %s", interrupted, env2.metrics.snapshotSummary())
 		})
@@ -1681,12 +1730,13 @@ func testLifecycleBatchRecovery(t *testing.T) {
 		cfg.Watch.Limits.PerHour = 100
 		cfg.Watch.Limits.PerDay = 300
 
+		olderTime := time.Now().Add(-8 * 24 * time.Hour)
 		baseTime := time.Now().Add(-26 * time.Hour)
 		seq := 0
-		appendFailed := func(st *state.Store, prNum int, head string, retry int, stage string, errClass policy.ErrorClass) string {
+		appendFailedAt := func(st *state.Store, origin time.Time, prNum int, head string, retry int, stage string, errClass policy.ErrorClass) string {
 			seq++
 			id := fmt.Sprintf("hist-%04d", seq)
-			at := baseTime.Add(time.Duration(seq) * time.Second)
+			at := origin.Add(time.Duration(seq) * time.Second)
 			for _, ev := range []state.AttemptEvent{
 				{Ev: state.EvStarted, ID: id, At: at, Login: "me", PR: fmt.Sprintf("o/r00#%d", prNum), Head: head, Trigger: "watch", Retry: retry},
 				{Ev: state.EvFinished, ID: id, At: at.Add(500 * time.Millisecond), Login: "me", PR: fmt.Sprintf("o/r00#%d", prNum), Head: head, Outcome: state.OutcomeFailed, Stage: stage, ErrorClass: string(errClass), Error: "503"},
@@ -1697,6 +1747,9 @@ func testLifecycleBatchRecovery(t *testing.T) {
 			}
 			return id
 		}
+		appendFailed := func(st *state.Store, prNum int, head string, retry int, stage string, errClass policy.ErrorClass) string {
+			return appendFailedAt(st, baseTime, prNum, head, retry, stage, errClass)
+		}
 
 		env := newLifecycleEnv(t, dir, cfg, handler, func(st *state.Store, book *state.Book) {
 			// #1..#12: 120 failures (retry=3 so automatic watch retry is exhausted and eligible for batch retry).
@@ -1705,10 +1758,11 @@ func testLifecycleBatchRecovery(t *testing.T) {
 					appendFailed(st, n, fmt.Sprintf("h-%02d", n), min(k, policy.MaxRetries), "prepare", policy.ErrClassGitHubTransient)
 				}
 			}
-			// #13..#15: 30 failures (unknown live PRs -> verify).
+			// #13..#15: 30 older failures (>7d probe window) not present in the open PR list,
+			// so real polling naturally leaves them unconfirmed (obs==nil -> "verify" in preview).
 			for n := 13; n <= 15; n++ {
 				for k := range 10 {
-					appendFailed(st, n, fmt.Sprintf("h-%02d", n), min(k, policy.MaxRetries), "prepare", policy.ErrClassGitHubTransient)
+					appendFailedAt(st, olderTime, n, fmt.Sprintf("h-%02d", n), min(k, policy.MaxRetries), "prepare", policy.ErrClassGitHubTransient)
 				}
 			}
 			// #16..#20: 50 records (9 failures + 1 succeeded on same head).
@@ -1792,22 +1846,9 @@ func testLifecycleBatchRecovery(t *testing.T) {
 		env.start()
 		defer env.stop()
 
-		// Wait for initial poll & probe of #26/#27 (closed) while #13/#14/#15 remain unknown (not listed & no open work -> verify).
+		// Wait for real initial poll & automatic probe of #26/#27 (closed, within 7d failure window)
+		// while #13..#15 (>7d failure window, absent from list) naturally stay unconfirmed ("verify") with zero manual state mutation.
 		env.advance(30 * time.Second)
-		// Mark #26/#27 closed and ensure #13..#15 have nil obs so preview classifies them as "verify".
-		if err := env.engine.call(env.ctx, func() error {
-			for _, n := range []int{26, 27} {
-				_ = env.engine.closePull(state.NewPRKey("o", "r00", n))
-			}
-			for _, n := range []int{13, 14, 15} {
-				pr := env.engine.pr(state.NewPRKey("o", "r00", n))
-				pr.obs = nil
-				pr.verificationPending = false
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
 
 		// Start an active review on PR #32 before batch preview/commit.
 		if _, err := env.engine.Request(env.ctx, key32, state.ReviewParams{}, "manual"); err != nil {
