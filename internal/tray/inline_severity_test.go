@@ -16,19 +16,19 @@ func TestInlineMinSeverityDraftFieldsAndUndo(t *testing.T) {
 	cfg.Model = "m"
 	cfg.Repos = []store.RepoConfig{{Name: "org/app", Watch: true, WatchMode: store.RepoWatchInclude}}
 	m, _ := phaseBFixture(t, cfg)
-	m.cfgForm.InlineMinSeverityIdx = indexOfStr(inlineSeverityValues, store.InlineMinSeverityHigh)
-	m.cfgForm.Repos[0].InlineMinSeverity = store.InlineMinSeverityLow
+	m.cfgForm.InlineMinSeverityIdx = indexOfStr(inlineSeverityValues, store.InlineMinSeverityError)
+	m.cfgForm.Repos[0].InlineMinSeverity = store.InlineMinSeverityWarning
 	m.stageConfigEdit()
 	next, err := m.cfgForm.toConfig(m.cfgBase)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if next.InlineMinSeverity != store.InlineMinSeverityHigh || next.Repos[0].InlineMinSeverity != store.InlineMinSeverityLow {
+	if next.InlineMinSeverity != store.InlineMinSeverityError || next.Repos[0].InlineMinSeverity != store.InlineMinSeverityWarning {
 		t.Fatalf("projected config = %#v", next)
 	}
 	checkDraftFields(t, m, "inline_min_severity", "repos.org/app.inline_min_severity")
 	summary := m.configGroupSummary(next.Repos)
-	if !strings.Contains(summary, m.Text("inlineMinSeverityLabel")) || !strings.Contains(summary, m.severityText(finding.SeverityLow)) {
+	if !strings.Contains(summary, m.Text("inlineMinSeverityLabel")) || !strings.Contains(summary, m.severityText(finding.SeverityWarning)) {
 		t.Fatalf("configGroupSummary missing inline severity: %q", summary)
 	}
 
@@ -69,11 +69,11 @@ func TestInlineMinSeverityPublishSelectorAndRepoEditor(t *testing.T) {
 	if !v.HasText(m.Text("inlineMinSeverityLabel")) || !v.HasText(m.Text("inlineMinSeverityDefault")) {
 		t.Fatalf("publish settings missing inline severity selector: %v", v.Texts())
 	}
-	if err := v.Click(m.Text("severityHigh")); err != nil {
+	if err := v.Click(m.Text("severityError")); err != nil {
 		t.Fatal(err)
 	}
-	if m.cfgForm.InlineMinSeverityIdx != indexOfStr(inlineSeverityValues, store.InlineMinSeverityHigh) {
-		t.Fatalf("publish selector did not stage high: %d", m.cfgForm.InlineMinSeverityIdx)
+	if m.cfgForm.InlineMinSeverityIdx != indexOfStr(inlineSeverityValues, store.InlineMinSeverityError) {
+		t.Fatalf("publish selector did not stage error: %d", m.cfgForm.InlineMinSeverityIdx)
 	}
 	checkDraftFields(t, m, "inline_min_severity")
 
@@ -95,13 +95,13 @@ func TestInlineMinSeverityPublishSelectorAndRepoEditor(t *testing.T) {
 func TestFindingCardMarksFoldedFindings(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Model = "m"
-	cfg.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityMedium}}
+	cfg.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityError}}
 	m, _ := phaseBFixture(t, cfg)
 	findingAt := func(id string, sev finding.Severity, line int) finding.Finding {
 		return finding.Finding{ID: id, Kind: finding.KindBug, Severity: sev, Path: "x.go", StartLine: line, EndLine: line, Title: id + " title", Scenario: "scenario", Inline: true}
 	}
-	high := findingAt("fhigh", finding.SeverityHigh, 1)
-	low := findingAt("flow", finding.SeverityLow, 2)
+	high := findingAt("fhigh", finding.SeverityError, 1)
+	low := findingAt("flow", finding.SeverityWarning, 2)
 	info := findingAt("finfo", finding.SeverityInfo, 3)
 	draft := store.Draft{ID: "d1", Owner: "o", Repo: "r", Number: 1, Findings: []finding.Finding{high, low, info}}
 	render := func(d store.Draft, dropped bool) []string {
@@ -131,7 +131,7 @@ func TestInlineMinSeverityRepositoryCopyAndPendingObject(t *testing.T) {
 	cfg.Model = "m"
 	cfg.Repos = []store.RepoConfig{{
 		Name: "org/source", Watch: true, WatchMode: store.RepoWatchInclude,
-		InlineMinSeverity: store.InlineMinSeverityHigh, AutoPost: boolPtr(true),
+		InlineMinSeverity: store.InlineMinSeverityError, AutoPost: boolPtr(true),
 	}}
 	m, _ := phaseBFixture(t, cfg)
 
@@ -139,7 +139,7 @@ func TestInlineMinSeverityRepositoryCopyAndPendingObject(t *testing.T) {
 		t.Fatal("repository with only inline_min_severity is not copyable")
 	}
 	sources := m.copyableRepoSources("org/new")
-	if len(sources) != 1 || sources[0].Name != "org/source" || sources[0].InlineMinSeverity != store.InlineMinSeverityHigh {
+	if len(sources) != 1 || sources[0].Name != "org/source" || sources[0].InlineMinSeverity != store.InlineMinSeverityError {
 		t.Fatalf("copyable sources = %+v", sources)
 	}
 	m.cfgForm.NewRepoName = "org/new"
@@ -148,7 +148,7 @@ func TestInlineMinSeverityRepositoryCopyAndPendingObject(t *testing.T) {
 		t.Fatal(err)
 	}
 	copied := findRepoConfig(m.cfgForm.Repos, "org/new")
-	if copied == nil || copied.InlineMinSeverity != store.InlineMinSeverityHigh {
+	if copied == nil || copied.InlineMinSeverity != store.InlineMinSeverityError {
 		t.Fatalf("copied repository dropped inline_min_severity: %+v", copied)
 	}
 	if copied.AutoPost != nil {
@@ -164,8 +164,8 @@ func TestInlineMinSeverityRepositoryCopyAndPendingObject(t *testing.T) {
 func TestInlineMinSeverityConflictResolutionSummary(t *testing.T) {
 	t.Run("selected threshold keeps source and diff", func(t *testing.T) {
 		cfg := store.Config{Repos: []store.RepoConfig{
-			{Name: "Org/App", Model: "model-a", Effort: "high", InlineMinSeverity: store.InlineMinSeverityHigh, WatchMode: store.RepoWatchInclude},
-			{Name: "org/app", Model: "model-b", Effort: "low", InlineMinSeverity: store.InlineMinSeverityMedium, WatchMode: store.RepoWatchExclude},
+			{Name: "Org/App", Model: "model-a", Effort: "high", InlineMinSeverity: store.InlineMinSeverityError, WatchMode: store.RepoWatchInclude},
+			{Name: "org/app", Model: "model-b", Effort: "low", InlineMinSeverity: store.InlineMinSeverityWarning, WatchMode: store.RepoWatchExclude},
 		}}
 		m := NewModel(&fakeClient{status: api.Status{Language: "en"}})
 		m.cfgForm = newConfigForm(cfg)
@@ -176,10 +176,10 @@ func TestInlineMinSeverityConflictResolutionSummary(t *testing.T) {
 			}
 		}, 980, 800)
 		texts := strings.Join(v.Texts(), " | ")
-		if !strings.Contains(texts, "inline_min_severity") || !strings.Contains(texts, `[0] "high"`) || !strings.Contains(texts, `[1] "medium"`) {
+		if !strings.Contains(texts, "inline_min_severity") || !strings.Contains(texts, `[0] "error"`) || !strings.Contains(texts, `[1] "warning"`) {
 			t.Fatalf("conflict editor missing inline_min_severity candidates: %q", texts)
 		}
-		for _, label := range []string{`[1] "org/app"`, `[1] "exclude"`, `[1] "model-b"`, `[1] "low"`, `[1] "medium"`} {
+		for _, label := range []string{`[1] "org/app"`, `[1] "exclude"`, `[1] "model-b"`, `[1] "low"`, `[1] "warning"`} {
 			if err := v.Click(label); err != nil {
 				t.Fatalf("select %q: %v", label, err)
 			}
@@ -196,7 +196,7 @@ func TestInlineMinSeverityConflictResolutionSummary(t *testing.T) {
 			t.Fatal("resolve action missing")
 		}
 		action()
-		if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].InlineMinSeverity != store.InlineMinSeverityMedium {
+		if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].InlineMinSeverity != store.InlineMinSeverityWarning {
 			t.Fatalf("resolved threshold = %+v", m.cfgForm.Repos)
 		}
 		res, ok := m.repoResolutions["org/app"]
@@ -204,14 +204,14 @@ func TestInlineMinSeverityConflictResolutionSummary(t *testing.T) {
 			t.Fatalf("resolution sources=%v diffs=%v, want source [1] and diff", res.Sources, res.Diffs)
 		}
 		summary := m.repoResolutionSummary(res)
-		if !strings.Contains(summary, m.Text("inlineMinSeverityLabel")) || !strings.Contains(summary, m.severityText(finding.SeverityMedium)) ||
+		if !strings.Contains(summary, m.Text("inlineMinSeverityLabel")) || !strings.Contains(summary, m.severityText(finding.SeverityWarning)) ||
 			!strings.Contains(summary, fmt.Sprintf(m.Text("repoSourceLabel"), 1)) {
 			t.Fatalf("pending summary missing inline_min_severity: %q", summary)
 		}
 	})
 	t.Run("selected inherit still listed in pending summary", func(t *testing.T) {
 		cfg := store.Config{Repos: []store.RepoConfig{
-			{Name: "org/app", InlineMinSeverity: store.InlineMinSeverityHigh},
+			{Name: "org/app", InlineMinSeverity: store.InlineMinSeverityError},
 			{Name: "org/app"},
 		}}
 		m := NewModel(&fakeClient{status: api.Status{Language: "en"}})

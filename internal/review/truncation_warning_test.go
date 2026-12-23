@@ -204,7 +204,7 @@ func TestTargetOnlyContextLimitWritesAgentsAndWarnings(t *testing.T) {
 	input := truncationTestInput(t)
 	input.Head = "headsha"
 	input.Prior = []source.PriorFinding{{
-		Finding: finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "a.go", StartLine: 1, EndLine: 1, Title: "bug"},
+		Finding: finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "a.go", StartLine: 1, EndLine: 1, Title: "bug"},
 	}}
 	var turn int
 	client := &scriptedStreamer{
@@ -261,7 +261,7 @@ func TestRecheckResumePreservesEvidenceFromNormalizedToolArgs(t *testing.T) {
 	input := truncationTestInput(t)
 	input.Head = "headsha"
 	input.Prior = []source.PriorFinding{{
-		Finding: finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "a.go", StartLine: 1, EndLine: 1, Title: "bug"},
+		Finding: finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "a.go", StartLine: 1, EndLine: 1, Title: "bug"},
 		Replies: []source.ThreadReply{{Author: "dev", Body: "Line 1 is just the package declaration"}},
 	}}
 	cpDir := t.TempDir()

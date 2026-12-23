@@ -454,7 +454,7 @@ func (ts *postTestServer) requestPayload() []byte {
 }
 
 func postTestFinding() finding.Finding {
-	return finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 10, EndLine: 12, Title: "bug title", Scenario: "bug scenario", Evidence: []finding.Ref{{Path: "x.go", StartLine: 10, EndLine: 12, Note: "note"}}, Inline: true}
+	return finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "x.go", StartLine: 10, EndLine: 12, Title: "bug title", Scenario: "bug scenario", Evidence: []finding.Ref{{Path: "x.go", StartLine: 10, EndLine: 12, Note: "note"}}, Inline: true}
 }
 
 func openPostTestDB(t *testing.T) testLedger {
@@ -1306,7 +1306,7 @@ func testPostSameHeadReviewUsesUnresolvedFindingsForVerdictBody(t *testing.T, lf
 		{name: "dismissed", priorStatus: store.PRFindingDismissed, verdict: "approved"},
 		{
 			name: "explicitly resolved", priorStatus: store.PRFindingOpen, verdict: "approved",
-			rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityHigh}},
+			rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityError}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1412,7 +1412,7 @@ func testPostedReviewKeepsVerdictAfterPriorFindingIsResolvedBody(t *testing.T, l
 	}
 	resolution := store.Draft{
 		Owner: first.Owner, Repo: first.Repo, Number: first.Number, HeadSHA: first.HeadSHA,
-		Rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityHigh}},
+		Rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityError}},
 	}
 	if err := db.SaveDraft(&resolution); err != nil {
 		t.Fatal(err)

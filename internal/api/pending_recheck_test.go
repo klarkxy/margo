@@ -27,7 +27,7 @@ func TestManualPostWaitsForPendingRecheck(t *testing.T) {
 	book := f.harness.Book
 	pr := state.NewPRKey("o", "r", 7)
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	bug := finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Title: "lost update", Path: "x.go", StartLine: 1, EndLine: 1}
+	bug := finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError, Title: "lost update", Path: "x.go", StartLine: 1, EndLine: 1}
 	original := store.Draft{
 		Owner: "o", Repo: "r", Number: 7, HeadSHA: "H1", CreatedAt: at, Findings: []finding.Finding{bug},
 		Status: store.DraftPosted, Posted: &store.PostRecord{ReviewID: 11, PostedAt: at},

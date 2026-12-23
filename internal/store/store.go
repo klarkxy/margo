@@ -693,9 +693,11 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 		}
 	}
 	cfg.Providers = normalizeLegacyDeepSeekProviders(cfg.Providers)
+	cfg.InlineMinSeverity = normalizeLegacyInlineMinSeverity(cfg.InlineMinSeverity)
 	repos := cfg.Repos[:0]
 	for _, repo := range cfg.Repos {
 		if strings.TrimSpace(repo.Name) != "" {
+			repo.InlineMinSeverity = normalizeLegacyInlineMinSeverity(repo.InlineMinSeverity)
 			repos = append(repos, repo)
 		}
 	}

@@ -184,7 +184,7 @@ func testDraft(id string, createdAt time.Time) store.Draft {
 		Title:      "title",
 		Status:     store.DraftPosted,
 		CreatedAt:  createdAt,
-		Findings:   []finding.Finding{{ID: "f-1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", Title: "t", Scenario: "s", Status: "open"}},
+		Findings:   []finding.Finding{{ID: "f-1", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "x.go", Title: "t", Scenario: "s", Status: "open"}},
 		RetryDrops: []string{},
 		Posted: &store.PostRecord{
 			ReviewID: 42,
@@ -212,7 +212,7 @@ func testDoc() PRDoc {
 			PRFinding: store.PRFinding{
 				Repo:            "klarkxy/klarkxy.github.io",
 				Number:          3,
-				Finding:         finding.Finding{ID: "f-1", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "x.go", Title: "t", Scenario: "s", Status: "open"},
+				Finding:         finding.Finding{ID: "f-1", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "x.go", Title: "t", Scenario: "s", Status: "open"},
 				Status:          store.PRFindingOpen,
 				CommentID:       100,
 				PostedDraftID:   "klarkxy.github.io-3-aaaaaaa-1",

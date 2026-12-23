@@ -184,7 +184,7 @@ func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 		if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
 			sum.PostableCount++
 		}
-		sev := string(f.Severity)
+		sev := string(f.Severity.Canonical())
 		if sev == "" {
 			sev = "unknown"
 		}

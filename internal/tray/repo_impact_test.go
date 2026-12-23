@@ -147,13 +147,13 @@ func TestRepoChangeImpactAndPublishGuard(t *testing.T) {
 	}
 	t.Run("undo entire repository rule", func(t *testing.T) {
 		cfg := store.DefaultConfig()
-		cfg.Repos = []store.RepoConfig{{Name: "acme/app.v2", WatchMode: store.RepoWatchExclude, AutoPost: boolPtr(true), InlineMinSeverity: store.InlineMinSeverityHigh}}
+		cfg.Repos = []store.RepoConfig{{Name: "acme/app.v2", WatchMode: store.RepoWatchExclude, AutoPost: boolPtr(true), InlineMinSeverity: store.InlineMinSeverityError}}
 		m, f := discoveryT10Fixture(t, cfg, discoveryF58(false))
 		m.cfgForm.Repos = nil
 		m.stageConfigEdit()
 		m.changesOpen = true
 		v := ui.NewTester(m.View, 1164, 1200)
-		check(t, v, m.Text("repoWatchMode"), m.Text("repoAutoPostLabel"), m.Text("inlineMinSeverityLabel"), m.inlineMinSeverityLabel(store.InlineMinSeverityHigh))
+		check(t, v, m.Text("repoWatchMode"), m.Text("repoAutoPostLabel"), m.Text("inlineMinSeverityLabel"), m.inlineMinSeverityLabel(store.InlineMinSeverityError))
 		v.Scroll(500, 1090, 0, 450)
 		v.Frame()
 		if err := v.Click(m.Text("impactUndoRule")); err != nil {

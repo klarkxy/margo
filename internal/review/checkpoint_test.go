@@ -51,7 +51,7 @@ func (s *checkpointTestStreamer) Stream(ctx context.Context, req llm.Request) it
 		events = terminalEvents("", out)
 	case strings.Contains(text, "review direction 1"):
 		s.d1Calls++
-		out := `{"findings":[{"kind":"bug","severity":"high","path":"x.go","start_line":1,"end_line":1,"title":"d1 bug","scenario":"broken x","evidence":[]}]}`
+		out := `{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"d1 bug","scenario":"broken x","evidence":[]}]}`
 		events = terminalEvents("", out)
 	case strings.Contains(text, "review direction 2") || (hasToolResult && s.d2Turns > 0):
 		s.d2Turns++
@@ -67,7 +67,7 @@ func (s *checkpointTestStreamer) Stream(ctx context.Context, req llm.Request) it
 		} else if s.failD2Turn2 {
 			streamErr = &llm.HTTPError{StatusCode: 503, Body: "upstream overloaded"}
 		} else {
-			out := `{"findings":[{"kind":"security","severity":"medium","path":"y.go","start_line":1,"end_line":1,"title":"d2 sec","scenario":"broken y","evidence":[]}]}`
+			out := `{"findings":[{"kind":"security","severity":"warning","path":"y.go","start_line":1,"end_line":1,"title":"d2 sec","scenario":"broken y","evidence":[]}]}`
 			events = terminalEvents("", out)
 		}
 	default:
@@ -270,7 +270,7 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 		Base:    "base",
 		Diff:    &diff.Set{Files: []*diff.File{file}},
 		Prior: []source.PriorFinding{{
-			Finding: finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "caller.go", StartLine: 1, EndLine: 1, Title: "t", Scenario: "s"},
+			Finding: finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "caller.go", StartLine: 1, EndLine: 1, Title: "t", Scenario: "s"},
 			Replies: []source.ThreadReply{{Author: "dev", Body: "caller already checks ok"}},
 		}},
 	}

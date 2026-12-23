@@ -180,10 +180,10 @@ func recheckBlocksApproval(r finding.Recheck) bool {
 	if r.Status != finding.RecheckOpen && r.Status != finding.RecheckUnclear {
 		return false
 	}
-	if r.Severity.Rank() >= finding.SeverityHigh.Rank() {
+	if r.Severity.Rank() >= finding.SeverityError.Rank() {
 		return true
 	}
-	return r.Severity.Rank() >= finding.SeverityMedium.Rank() && r.Kind != finding.KindInvestigate
+	return r.Severity.Rank() >= finding.SeverityWarning.Rank() && r.Kind != finding.KindInvestigate
 }
 
 func Verdict(d store.Draft, drop map[string]bool) string {
@@ -197,15 +197,15 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 			continue
 		}
 		if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
-			if f.Severity.Rank() >= finding.SeverityHigh.Rank() {
+			if f.Severity.Rank() >= finding.SeverityError.Rank() {
 				return VerdictChangesRequested
 			}
-			if f.Severity.Rank() >= finding.SeverityMedium.Rank() {
+			if f.Severity.Rank() >= finding.SeverityWarning.Rank() {
 				needsDecision = true
 			}
 			continue
 		}
-		if f.Severity.Rank() >= finding.SeverityHigh.Rank() {
+		if f.Severity.Rank() >= finding.SeverityError.Rank() {
 			needsDecision = true
 		}
 	}
@@ -214,7 +214,7 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 			continue
 		}
 		if recheck.Status == finding.RecheckOpen &&
-			recheck.Severity.Rank() >= finding.SeverityHigh.Rank() &&
+			recheck.Severity.Rank() >= finding.SeverityError.Rank() &&
 			recheck.Kind != finding.KindInvestigate {
 			return VerdictChangesRequested
 		}
@@ -878,15 +878,13 @@ func headMetadata(sha string) string {
 }
 
 func severityLight(severity finding.Severity) string {
-	switch severity {
+	switch severity.Canonical() {
 	case finding.SeverityCritical:
 		return "🔴"
-	case finding.SeverityHigh:
+	case finding.SeverityError:
 		return "🟠"
-	case finding.SeverityMedium:
+	case finding.SeverityWarning:
 		return "🟡"
-	case finding.SeverityLow:
-		return "🟢"
 	case finding.SeverityInfo:
 		return "🔵"
 	default:
@@ -967,7 +965,7 @@ func renderFinding(f finding.Finding, labels githubLabels, blobBase string, with
 	var b strings.Builder
 	fmt.Fprintf(&b, "<!-- margo %s -->\n", findingMetadata(f))
 	if light := severityLight(f.Severity); light != "" {
-		fmt.Fprintf(&b, "%s [%s] **%s**", light, f.Severity, f.Title)
+		fmt.Fprintf(&b, "%s [%s] **%s**", light, f.Severity.Canonical(), f.Title)
 	} else {
 		fmt.Fprintf(&b, "**%s**", f.Title)
 	}
@@ -1015,8 +1013,8 @@ func postableInline(f finding.Finding) bool {
 // comment for this draft. Findings below it are folded into the review summary.
 func inlineThreshold(d store.Draft) finding.Severity {
 	threshold := finding.Severity(d.RenderedInlineMinSeverity())
-	if !threshold.Valid() {
-		return finding.SeverityLow
+	if !threshold.Canonical().Valid() {
+		return finding.SeverityWarning
 	}
 	return threshold
 }
@@ -1130,14 +1128,13 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels gi
 func severityBreakdown(findings []finding.Finding) string {
 	order := []finding.Severity{
 		finding.SeverityCritical,
-		finding.SeverityHigh,
-		finding.SeverityMedium,
-		finding.SeverityLow,
+		finding.SeverityError,
+		finding.SeverityWarning,
 		finding.SeverityInfo,
 	}
 	counts := make(map[finding.Severity]int, len(order))
 	for _, f := range findings {
-		counts[f.Severity]++
+		counts[f.Severity.Canonical()]++
 	}
 	parts := make([]string, 0, len(order))
 	for _, sev := range order {
@@ -1371,7 +1368,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	if len(folded) > 0 {
 		b.WriteString("\nFolded into the review summary:\n")
 		for _, f := range folded {
-			fmt.Fprintf(&b, "- %s [%s] %s %s\n", f.ID, f.Severity, githubLocation(f.Path, f.StartLine, f.EndLine), f.Title)
+			fmt.Fprintf(&b, "- %s [%s] %s %s\n", f.ID, f.Severity.Canonical(), githubLocation(f.Path, f.StartLine, f.EndLine), f.Title)
 		}
 	}
 	if len(d.Rechecks) > 0 {
@@ -1394,7 +1391,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		for _, f := range skipped {
 			fmt.Fprintf(&b, "- %s: %s", f.ID, skipReason(f, drop, commentIDs, threshold))
 			if f.Kind == finding.KindInvestigate {
-				fmt.Fprintf(&b, " [%s] %s:%d %s", f.Severity, f.Path, f.StartLine, f.Title)
+				fmt.Fprintf(&b, " [%s] %s:%d %s", f.Severity.Canonical(), f.Path, f.StartLine, f.Title)
 			}
 			b.WriteByte('\n')
 		}

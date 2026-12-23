@@ -26,9 +26,9 @@ func TestZZShotsInlineSeverity(t *testing.T) {
 	}
 	cfg := store.DefaultConfig()
 	cfg.Model = "magpie/klarkxy/deepseek-v4.1-flash"
-	cfg.InlineMinSeverity = store.InlineMinSeverityLow
+	cfg.InlineMinSeverity = store.InlineMinSeverityWarning
 	cfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1"}}
-	cfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude, InlineMinSeverity: store.InlineMinSeverityMedium}}
+	cfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude, InlineMinSeverity: store.InlineMinSeverityError}}
 	client := &fakeClient{
 		status: api.Status{Language: "zh", Version: "shot", APIVersion: api.APIVersion},
 		cfg:    cfg, hasCfg: true,
@@ -72,8 +72,8 @@ func TestZZShotsInlineSeverity(t *testing.T) {
 	d := draft("inline-demo")
 	d.Owner, d.Repo, d.Number, d.HeadSHA = "klarkxy", "margo", 154, "32cca84"
 	d.Findings = []finding.Finding{
-		{ID: "high", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: "高严重度意见照常发行内评论", Inline: true},
-		{ID: "low", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: "低严重度意见在当前单仓门槛下折叠", Inline: true},
+		{ID: "error", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: "错误级意见照常发行内评论", Inline: true},
+		{ID: "warning", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: "警告级意见在当前单仓门槛下折叠", Inline: true},
 		{ID: "info", Kind: finding.KindBug, Severity: finding.SeverityInfo, Path: "internal/tray/theme.go", StartLine: 40, EndLine: 44, Title: "info 意见默认收入折叠区块", Inline: true},
 	}
 	client.prs = []engine.PRView{testPRView("klarkxy/margo", 154)}

@@ -30,7 +30,7 @@ func bookTestDraft() store.Draft {
 		Owner: "o", Repo: "r", Number: 7, Title: "t",
 		HeadSHA:   strings.Repeat("a", 40),
 		CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
-		Findings:  []finding.Finding{{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh}},
+		Findings:  []finding.Finding{{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError}},
 	}
 }
 
