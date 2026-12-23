@@ -63,7 +63,18 @@ func AssessmentTerminal(a *finding.Assessment) string {
 		fmt.Fprintf(&b, "Direction verdict: %s\n", verdict)
 	}
 	if summary != "" {
-		fmt.Fprintf(&b, "Summary: %s\n", summary)
+		if strings.Contains(summary, "\n") {
+			b.WriteString("Summary:\n")
+			for _, line := range strings.Split(summary, "\n") {
+				if line == "" {
+					b.WriteByte('\n')
+					continue
+				}
+				fmt.Fprintf(&b, "  %s\n", line)
+			}
+		} else {
+			fmt.Fprintf(&b, "Summary: %s\n", summary)
+		}
 	}
 	if direction != "" {
 		b.WriteString("Direction assessment:\n")
