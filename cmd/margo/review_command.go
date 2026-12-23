@@ -39,12 +39,22 @@ func printExcluded(excluded []sink.ExcludedFile) {
 }
 
 func excludedOutsideCoverage(excluded []sink.ExcludedFile, cov *store.CoverageSummary) []sink.ExcludedFile {
-	if cov == nil || len(cov.UnreviewedFiles) == 0 || len(excluded) == 0 {
+	if cov == nil || len(excluded) == 0 {
 		return excluded
 	}
-	covered := make(map[string]bool, len(cov.UnreviewedFiles))
-	for _, p := range cov.UnreviewedFiles {
-		covered[p] = true
+	covered := make(map[string]bool, len(cov.Failures)+len(cov.SkipReasons))
+	for p, r := range cov.SkipReasons {
+		if p != "" && r != "" {
+			covered[p] = true
+		}
+	}
+	for _, f := range cov.Failures {
+		if f.Path != "" && f.Classification != "" {
+			covered[f.Path] = true
+		}
+	}
+	if len(covered) == 0 {
+		return excluded
 	}
 	out := make([]sink.ExcludedFile, 0, len(excluded))
 	for _, item := range excluded {

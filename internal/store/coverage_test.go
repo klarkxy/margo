@@ -132,3 +132,30 @@ func TestDraftFailedPathsIncludesSurveyUnreviewedFiles(t *testing.T) {
 		t.Fatalf("survey Draft.FailedPaths() = %v, want [a.go b.go]", got)
 	}
 }
+
+func TestDraftGroupLimitOnlySkipIsNotIncompleteOrFailedPath(t *testing.T) {
+	// Finding #2: scope-only group-limit skip produces CoveragePartial for visibility
+	// without setting Draft.IsIncomplete() or Draft.FailedPaths() (preserving auto-post).
+	d := Draft{
+		ID: "d-group-limit",
+		Coverage: &CoverageSummary{
+			Status:          CoveragePartial,
+			Mode:            "groups",
+			SelectedFiles:   2,
+			CompletedFiles:  1,
+			SkippedFiles:    1,
+			UnreviewedFiles: []string{"extra.go"},
+			SkipReasons:     map[string]string{"extra.go": "group limit"},
+		},
+	}
+	if d.IsIncomplete() {
+		t.Fatal("scope-only group limit skip must not set Draft.IsIncomplete()")
+	}
+	if failed := d.FailedPaths(); len(failed) != 0 {
+		t.Fatalf("scope-only group limit skip must not appear in FailedPaths(), got %v", failed)
+	}
+	sum := SummarizeDraft(d, false)
+	if sum.Incomplete || sum.CoverageStatus != CoveragePartial {
+		t.Fatalf("unexpected DraftSummary: %+v", sum)
+	}
+}

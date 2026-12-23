@@ -274,8 +274,10 @@ func printPRResult(ctx context.Context, client interface {
 	fmt.Printf("\nPost with: margo post %s\n", draft.ID)
 	printExcluded(excludedOutsideCoverage(sinkExcluded(draft.Excluded), meta.Coverage))
 	printIncompleteDirections(directionsOutsideCoverage(draft.IncompleteDirections, meta.Coverage))
-	if cov := sink.CoverageTerminal(meta.Coverage); cov != "" {
-		fmt.Print(cov)
+	if preview == "" {
+		if cov := sink.CoverageTerminal(meta.Coverage); cov != "" {
+			fmt.Print(cov)
+		}
 	}
 	printWarnings(draft.Warnings)
 	if verbose {

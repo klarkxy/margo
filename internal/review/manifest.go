@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
@@ -176,7 +177,7 @@ func (b *ManifestBuilder) SetSensitivePaths(paths []string) error {
 		return errManifestSealed
 	}
 	for _, p := range paths {
-		if key := manifestPathKey(p); key != "" {
+		if key := manifestSensitiveKey(p); key != "" {
 			b.sensitive[key] = true
 		}
 	}
@@ -193,11 +194,18 @@ func (b *ManifestBuilder) SetSensitivePaths(paths []string) error {
 	return nil
 }
 
+func manifestSensitiveKey(p string) string {
+	if p == "" {
+		return ""
+	}
+	return strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+}
+
 func (b *ManifestBuilder) isSensitiveLocked(p string) bool {
 	if p == "" {
 		return false
 	}
-	return repopath.Denied(p) || b.sensitive[p]
+	return repopath.Denied(p) || b.sensitive[manifestSensitiveKey(p)]
 }
 
 // HasSelected reports whether filePath is in the selected denominator.
@@ -423,6 +431,28 @@ func (b *ManifestBuilder) SetPendingFailureCause(class store.FailureClass, reaso
 			return nil
 		}
 		return fmt.Errorf("manifest: pending failure cause already set to %q, cannot change to %q", b.pendingFailure.Classification, class)
+	}
+	b.pendingFailure = &pendingFailureCause{
+		Classification: class,
+		Reason:         sanitizeManifestReason(reason),
+	}
+	return nil
+}
+
+// OverridePendingFailureCause replaces any previously recorded non-runFailure
+// pending failure cause (used when an active time budget expires after a
+// non-timeout direction failure was already recorded).
+func (b *ManifestBuilder) OverridePendingFailureCause(class store.FailureClass, reason string) error {
+	if b == nil {
+		return errNilManifest
+	}
+	if !class.Valid() {
+		return fmt.Errorf("manifest: invalid pending failure class %q", class)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.frozen {
+		return errManifestFrozen
 	}
 	b.pendingFailure = &pendingFailureCause{
 		Classification: class,
@@ -875,6 +905,12 @@ func (m CoverageManifest) Summary() store.CoverageSummary {
 			continue
 		}
 		sum.UnreviewedFiles = append(sum.UnreviewedFiles, item.Path)
+		if item.Reason != "" {
+			if sum.SkipReasons == nil {
+				sum.SkipReasons = make(map[string]string)
+			}
+			sum.SkipReasons[item.Path] = item.Reason
+		}
 	}
 	for _, dir := range m.Coverage.FailedDirections {
 		sum.IncompleteDirections = append(sum.IncompleteDirections, dir.Label)
@@ -1092,15 +1128,40 @@ type fileGroupAggregate struct {
 	failReason   string
 }
 
+func isTruncatedStop(stats agent.Stats) bool {
+	return stats.LimitReminderFired || stats.StopReason != agent.StopReasonNone
+}
+
+func classifyStopReason(stats agent.Stats) store.FailureClass {
+	switch stats.StopReason {
+	case agent.StopReasonTurns:
+		return store.FailureTurnLimit
+	case agent.StopReasonDeadline:
+		return store.FailureTimeout
+	case agent.StopReasonTokens, agent.StopReasonContextWindow:
+		return store.FailureBudget
+	default:
+		return store.FailureBudget
+	}
+}
+
+func truncationFailureReason(stats agent.Stats) string {
+	if desc := stats.StopReason.Description(); desc != "" {
+		return fmt.Sprintf("reviewer reached %s and wrapped up early", desc)
+	}
+	return "reviewer reached budget limit and wrapped up early"
+}
+
 // applyGroupOutcomes aggregates all kept group outcomes and dropped groups per
 // file before recording each file's single terminal state.
 // CRITICAL:
 //   - A file split across multiple groups is marked completed/reused ONLY if
-//     every group covering it succeeded and none was dropped.
-//   - A file in a failed/unfinished group is NEVER marked completed even if
-//     that group produced partial findings or another group for the same file
-//     succeeded.
-func applyGroupOutcomes(mb *ManifestBuilder, droppedGroups []plan.Group, outcomes []reviewerOutcome) {
+//     every group covering it succeeded without early limit truncation and none
+//     was dropped.
+//   - A file in a failed, unfinished, or limit-truncated group is NEVER marked
+//     completed even if that group produced partial findings or another group
+//     for the same file succeeded.
+func applyGroupOutcomes(mb *ManifestBuilder, droppedGroups []plan.Group, outcomes []reviewerOutcome, budgetFired bool, timeout time.Duration) {
 	if mb == nil {
 		return
 	}
@@ -1122,6 +1183,23 @@ func applyGroupOutcomes(mb *ManifestBuilder, droppedGroups []plan.Group, outcome
 		if outcome.err != nil {
 			class := classifyFailure(outcome.err)
 			reason := outcome.err.Error()
+			if budgetFired && (errors.Is(outcome.err, context.Canceled) || errors.Is(outcome.err, ErrReviewTimeout)) {
+				class = store.FailureTimeout
+				reason = (&reviewTimeoutError{timeout: timeout}).Error()
+			}
+			for _, p := range outcome.files {
+				a := entry(p)
+				if !a.hasFailed {
+					a.failClass = class
+					a.failReason = reason
+				}
+				a.hasFailed = true
+			}
+			continue
+		}
+		if isTruncatedStop(outcome.stats) {
+			class := classifyStopReason(outcome.stats)
+			reason := truncationFailureReason(outcome.stats)
 			for _, p := range outcome.files {
 				a := entry(p)
 				if !a.hasFailed {
@@ -1164,10 +1242,11 @@ func applyGroupOutcomes(mb *ManifestBuilder, droppedGroups []plan.Group, outcome
 // applyDirectionOutcomes records terminal direction outcomes for survey mode
 // and reconciles the sealed file denominator against direction completeness.
 // CRITICAL: files are marked completed/reused ONLY when every planned direction
-// finished cleanly; an incomplete direction leaves files uncompleted so partial
-// survey runs never masquerade as complete file coverage. When budgetFired is
-// true, FailureTimeout takes precedence for sweeping undecided files rather than
-// letting an earlier non-timeout direction failure hijack the sweep cause.
+// finished cleanly without early limit truncation; an incomplete or truncated
+// direction leaves files uncompleted so partial survey runs never masquerade as
+// complete file coverage. When budgetFired is true, FailureTimeout takes
+// precedence for sweeping undecided files rather than letting an earlier
+// non-timeout direction failure hijack the sweep cause.
 func applyDirectionOutcomes(mb *ManifestBuilder, outcomes []reviewerOutcome, budgetFired bool, timeout time.Duration) {
 	if mb == nil {
 		return
@@ -1179,22 +1258,33 @@ func applyDirectionOutcomes(mb *ManifestBuilder, outcomes []reviewerOutcome, bud
 	mixedClasses := false
 	var sharedReason string
 	var failedDirs []string
+	recordFail := func(dirID, label string, class store.FailureClass, reason string) {
+		failedCount++
+		if sharedClass == "" {
+			sharedClass = class
+			sharedReason = reason
+		} else if sharedClass != class {
+			mixedClasses = true
+		}
+		if label != "" {
+			failedDirs = append(failedDirs, label)
+		}
+		_ = mb.MarkDirectionFailed(dirID, class, reason)
+	}
 	for _, outcome := range outcomes {
 		dirID := fmt.Sprintf("d:%d", outcome.group)
 		if outcome.err != nil {
-			failedCount++
 			class := classifyFailure(outcome.err)
 			reason := outcome.err.Error()
-			if sharedClass == "" {
-				sharedClass = class
-				sharedReason = reason
-			} else if sharedClass != class {
-				mixedClasses = true
+			if budgetFired && (errors.Is(outcome.err, context.Canceled) || errors.Is(outcome.err, ErrReviewTimeout)) {
+				class = store.FailureTimeout
+				reason = (&reviewTimeoutError{timeout: timeout}).Error()
 			}
-			if outcome.direction != "" {
-				failedDirs = append(failedDirs, outcome.direction)
-			}
-			_ = mb.MarkDirectionFailed(dirID, class, reason)
+			recordFail(dirID, outcome.direction, class, reason)
+			continue
+		}
+		if isTruncatedStop(outcome.stats) {
+			recordFail(dirID, outcome.direction, classifyStopReason(outcome.stats), truncationFailureReason(outcome.stats))
 			continue
 		}
 		if outcome.reused {
@@ -1216,7 +1306,7 @@ func applyDirectionOutcomes(mb *ManifestBuilder, outcomes []reviewerOutcome, bud
 		return
 	}
 	if budgetFired {
-		_ = mb.SetPendingFailureCause(store.FailureTimeout, (&reviewTimeoutError{timeout: timeout}).Error())
+		_ = mb.OverridePendingFailureCause(store.FailureTimeout, (&reviewTimeoutError{timeout: timeout}).Error())
 		return
 	}
 	if !mixedClasses && sharedClass != "" {

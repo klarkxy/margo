@@ -29,29 +29,22 @@ func TestRecheckReply(t *testing.T) {
 	}
 }
 
-func TestGitHubReviewRecheckHint(t *testing.T) {
+func TestGitHubReviewOmitsRecheckHint(t *testing.T) {
 	const cmd = "/margo recheck"
-	for lang, phrase := range map[string]string{"en": "on its own line", "zh": "单独一行", "ja": "単独の行"} {
+	for _, lang := range []string{"en", "zh", "ja"} {
 		d := foldedDraft(lang)
 		d.InlineMinSeverity = "info"
 		body, comments, _, _ := GitHubReview(d, nil, nil)
-		if len(comments) < 2 || strings.Count(body, cmd) != 1 || !strings.Contains(body, phrase) {
-			t.Fatalf("%s summary with %d inline comments: %s", lang, len(comments), body)
+		if len(comments) < 2 {
+			t.Fatalf("%s expected inline comments, got %d", lang, len(comments))
+		}
+		if strings.Contains(body, cmd) {
+			t.Errorf("%s review body unexpectedly included recheck hint:\n%s", lang, body)
 		}
 		for _, c := range comments {
 			if strings.Contains(c.Body, cmd) {
-				t.Errorf("hint repeated inline: %s", c.Body)
+				t.Errorf("%s inline comment unexpectedly included recheck hint:\n%s", lang, c.Body)
 			}
-		}
-		drop := map[string]bool{}
-		for _, f := range d.Findings {
-			if f.Inline {
-				drop[f.ID] = true
-			}
-		}
-		body, comments, _, _ = GitHubReview(d, drop, nil)
-		if len(comments) != 0 || strings.Contains(body, cmd) {
-			t.Errorf("unexpected hint or comments after dropping inline findings: %s", body)
 		}
 	}
 }

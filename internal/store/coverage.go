@@ -85,6 +85,7 @@ type CoverageSummary struct {
 	ReusedDirections     int               `json:"reused_directions,omitempty"`
 	FailedDirections     int               `json:"failed_directions,omitempty"`
 	UnreviewedFiles      []string          `json:"unreviewed_files,omitempty"`
+	SkipReasons          map[string]string `json:"skip_reasons,omitempty"`
 	IncompleteDirections []string          `json:"incomplete_directions,omitempty"`
 	Failures             []CoverageFailure `json:"failures,omitempty"`
 	RunFailure           *RunFailure       `json:"run_failure,omitempty"`
@@ -116,6 +117,20 @@ func (c *CoverageSummary) IsIncomplete() bool {
 	return c.Status == CoveragePartial || c.Status == CoverageFailed
 }
 
+// HasFailures reports whether the run had failed files, failed directions, or
+// a run-level failure (as distinct from scope-only skipped files such as group limit).
+func (c *CoverageSummary) HasFailures() bool {
+	if c == nil {
+		return false
+	}
+	return c.RunFailure != nil ||
+		c.FailedFiles > 0 ||
+		c.FailedDirections > 0 ||
+		len(c.IncompleteDirections) > 0 ||
+		len(c.Failures) > 0 ||
+		c.Status == CoverageFailed
+}
+
 // CloneCoverageSummary returns a deep copy of src with sensitive paths filtered out.
 func CloneCoverageSummary(src *CoverageSummary) *CoverageSummary {
 	if src == nil {
@@ -142,6 +157,19 @@ func (c *CoverageSummary) Sanitized() *CoverageSummary {
 			out.UnreviewedFiles = append(out.UnreviewedFiles, p)
 		}
 		sort.Strings(out.UnreviewedFiles)
+	}
+	out.SkipReasons = nil
+	if len(c.SkipReasons) > 0 {
+		reasons := make(map[string]string, len(c.SkipReasons))
+		for p, r := range c.SkipReasons {
+			if p == "" || r == "" || repopath.Denied(p) {
+				continue
+			}
+			reasons[p] = r
+		}
+		if len(reasons) > 0 {
+			out.SkipReasons = reasons
+		}
 	}
 	out.IncompleteDirections = slices.Clone(c.IncompleteDirections)
 	out.Failures = nil

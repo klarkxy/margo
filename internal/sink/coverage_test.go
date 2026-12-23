@@ -221,4 +221,44 @@ func TestSinkDeduplicatesExcludedAndUnifiesCoverageDirections(t *testing.T) {
 	if !strings.Contains(mdDedup, "## Not reviewed") || !strings.Contains(mdDedup, "`go.sum`: lockfile") {
 		t.Fatalf("expected go.sum in Markdown Not reviewed:\n%s", mdDedup)
 	}
+
+	// Finding #3: group-limit skip reason is preserved in Unreviewed files and not duplicated in Excluded.
+	skipCov := &store.CoverageSummary{
+		Status:          store.CoveragePartial,
+		Mode:            "groups",
+		SelectedFiles:   2,
+		CompletedFiles:  1,
+		SkippedFiles:    1,
+		UnreviewedFiles: []string{"extra.go"},
+		SkipReasons:     map[string]string{"extra.go": "group limit"},
+	}
+	skipDraft := store.Draft{
+		Owner:    "o",
+		Repo:     "r",
+		Number:   9,
+		HeadSHA:  "abcdef1234567",
+		Model:    "gpt-5",
+		Language: "en",
+		Excluded: []store.DraftExcluded{
+			{Path: "extra.go", Reason: diff.ExclusionGroupLimit},
+			{Path: "go.sum", Reason: "lockfile"},
+		},
+		Coverage: skipCov,
+	}
+	skipGH, _, _, _ := GitHubReview(skipDraft, nil, nil)
+	if !strings.Contains(skipGH, "`extra.go` (`group limit`)") || strings.Count(skipGH, "`extra.go`") != 1 {
+		t.Fatalf("expected extra.go once with group limit reason in GitHubReview:\n%s", skipGH)
+	}
+	skipMD := Markdown(nil, Metadata{
+		Model:    "gpt-5",
+		Excluded: []ExcludedFile{{Path: "extra.go", Reason: diff.ExclusionGroupLimit}, {Path: "go.sum", Reason: "lockfile"}},
+		Coverage: skipCov,
+	})
+	if !strings.Contains(skipMD, "`extra.go` (`group limit`)") || strings.Count(skipMD, "`extra.go`") != 1 {
+		t.Fatalf("expected extra.go once with group limit reason in Markdown:\n%s", skipMD)
+	}
+	skipTerm := CoverageTerminal(skipCov)
+	if !strings.Contains(skipTerm, "- extra.go (group limit)") {
+		t.Fatalf("expected group limit reason in CoverageTerminal:\n%s", skipTerm)
+	}
 }

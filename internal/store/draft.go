@@ -117,30 +117,39 @@ type Draft struct {
 }
 
 func (d Draft) IsIncomplete() bool {
-	return d.Coverage.IsIncomplete() || len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0
+	return d.Coverage.HasFailures() || len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0
 }
 
-// FailedPaths lists files left unreviewed because their review agent failed
-// or timed out. Size and group limits are scope choices, not failures.
+// FailedPaths lists files left unreviewed because their review agent failed,
+// timed out, or stopped early due to a limit. Size and group limits are scope
+// choices, not failures.
 func (d Draft) FailedPaths() []string {
 	var paths []string
 	seen := map[string]bool{}
+	add := func(p string) {
+		if p == "" || seen[p] || repopath.Denied(p) {
+			return
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
 	for _, item := range d.Excluded {
 		if item.Reason == diff.ExclusionAgentFailed || item.Reason == diff.ExclusionTimedOut {
-			if item.Path == "" || seen[item.Path] || repopath.Denied(item.Path) {
-				continue
-			}
-			seen[item.Path] = true
-			paths = append(paths, item.Path)
+			add(item.Path)
 		}
 	}
 	if d.Coverage != nil {
-		for _, p := range d.Coverage.UnreviewedFiles {
-			if p == "" || seen[p] || repopath.Denied(p) {
-				continue
+		addedFromFailures := false
+		for _, f := range d.Coverage.Failures {
+			if f.Path != "" {
+				add(f.Path)
+				addedFromFailures = true
 			}
-			seen[p] = true
-			paths = append(paths, p)
+		}
+		if !addedFromFailures && d.Coverage.FailedFiles > 0 && d.Coverage.SkippedFiles == 0 {
+			for _, p := range d.Coverage.UnreviewedFiles {
+				add(p)
+			}
 		}
 	}
 	return paths

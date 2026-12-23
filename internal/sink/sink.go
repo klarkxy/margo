@@ -54,7 +54,7 @@ func AssessmentTerminal(a *finding.Assessment) string {
 	if a == nil {
 		return ""
 	}
-	summary := SanitizeAssessmentSummaryText(a.Summary)
+	summary := sanitizeAssessmentText(a.Summary, true, false)
 	direction := SanitizeAssessmentDirectionText(a.Direction)
 	verdict := strings.ToLower(strings.TrimSpace(a.Verdict))
 	if verdict == "" && summary == "" && direction == "" {
@@ -65,7 +65,18 @@ func AssessmentTerminal(a *finding.Assessment) string {
 		fmt.Fprintf(&b, "Direction verdict: %s\n", verdict)
 	}
 	if summary != "" {
-		fmt.Fprintf(&b, "Summary: %s\n", summary)
+		if strings.Contains(summary, "\n") {
+			b.WriteString("Summary:\n")
+			for _, line := range strings.Split(summary, "\n") {
+				if line == "" {
+					b.WriteByte('\n')
+					continue
+				}
+				fmt.Fprintf(&b, "  %s\n", line)
+			}
+		} else {
+			fmt.Fprintf(&b, "Summary: %s\n", summary)
+		}
 	}
 	if direction != "" {
 		b.WriteString("Direction assessment:\n")
@@ -134,14 +145,19 @@ func coverageCountsText(cov *store.CoverageSummary) string {
 	return strings.Join(parts, ", ")
 }
 
-func failureClassByPath(cov *store.CoverageSummary) map[string]store.FailureClass {
-	if cov == nil || len(cov.Failures) == 0 {
+func unreviewedReasonByPath(cov *store.CoverageSummary) map[string]string {
+	if cov == nil {
 		return nil
 	}
-	byPath := make(map[string]store.FailureClass, len(cov.Failures))
+	byPath := make(map[string]string, len(cov.Failures)+len(cov.SkipReasons))
+	for p, reason := range cov.SkipReasons {
+		if p != "" && reason != "" {
+			byPath[p] = reason
+		}
+	}
 	for _, f := range cov.Failures {
 		if f.Path != "" && f.Classification != "" {
-			byPath[f.Path] = f.Classification
+			byPath[f.Path] = string(f.Classification)
 		}
 	}
 	return byPath
@@ -168,16 +184,16 @@ func mergedIncompleteDirections(legacy []string, cov *store.CoverageSummary) []s
 }
 
 func filterExcludedAgainstCoverage(excluded []ExcludedFile, cov *store.CoverageSummary) []ExcludedFile {
-	if cov == nil || len(cov.UnreviewedFiles) == 0 || len(excluded) == 0 {
+	if cov == nil || len(excluded) == 0 {
 		return excluded
 	}
-	covered := make(map[string]bool, len(cov.UnreviewedFiles))
-	for _, p := range cov.UnreviewedFiles {
-		covered[p] = true
+	coveredReasons := unreviewedReasonByPath(cov)
+	if len(coveredReasons) == 0 {
+		return excluded
 	}
 	out := make([]ExcludedFile, 0, len(excluded))
 	for _, item := range excluded {
-		if covered[item.Path] {
+		if coveredReasons[item.Path] != "" {
 			continue
 		}
 		out = append(out, item)
@@ -200,11 +216,11 @@ func CoverageTerminal(cov *store.CoverageSummary) string {
 		}
 	}
 	if len(cov.UnreviewedFiles) > 0 {
-		classes := failureClassByPath(cov)
+		reasons := unreviewedReasonByPath(cov)
 		b.WriteString("Unreviewed files:\n")
 		for _, p := range cov.UnreviewedFiles {
-			if class := classes[p]; class != "" {
-				fmt.Fprintf(&b, "- %s (%s)\n", p, class)
+			if reason := reasons[p]; reason != "" {
+				fmt.Fprintf(&b, "- %s (%s)\n", p, reason)
 			} else {
 				fmt.Fprintf(&b, "- %s\n", p)
 			}
@@ -279,11 +295,11 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 			}
 		}
 		if len(cov.UnreviewedFiles) > 0 {
-			classes := failureClassByPath(cov)
+			reasons := unreviewedReasonByPath(cov)
 			b.WriteString("\nUnreviewed files:\n\n")
 			for _, p := range cov.UnreviewedFiles {
-				if class := classes[p]; class != "" {
-					fmt.Fprintf(&b, "- `%s` (`%s`)\n", p, class)
+				if reason := reasons[p]; reason != "" {
+					fmt.Fprintf(&b, "- `%s` (`%s`)\n", p, reason)
 				} else {
 					fmt.Fprintf(&b, "- `%s`\n", p)
 				}

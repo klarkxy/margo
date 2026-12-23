@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"os/exec"
+	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -62,5 +65,44 @@ func TestPRQueueWithoutService(t *testing.T) {
 	defer restoreConfig()
 	if code := run([]string{"pr", "owner/repo#1", "--queue", "--model", "m"}); code != 1 {
 		t.Fatalf("exit = %d", code)
+	}
+}
+
+type fakePRDraftClient struct {
+	draft   store.Draft
+	preview string
+}
+
+func (f fakePRDraftClient) Draft(context.Context, string) (store.Draft, string, error) {
+	return f.draft, f.preview, nil
+}
+
+func TestPrintPRResultDoesNotRepeatUnreviewedFilesFromPreview(t *testing.T) {
+	d := store.Draft{
+		ID:       "d1",
+		Owner:    "o",
+		Repo:     "r",
+		Number:   7,
+		HeadSHA:  "abcdef1234567",
+		Model:    "gpt-5",
+		Language: "en",
+		Coverage: &store.CoverageSummary{
+			Status:          store.CoveragePartial,
+			Mode:            "groups",
+			SelectedFiles:   2,
+			CompletedFiles:  1,
+			FailedFiles:     1,
+			UnreviewedFiles: []string{"slow.go"},
+			Failures:        []store.CoverageFailure{{Path: "slow.go", Classification: store.FailureTimeout}},
+		},
+	}
+	preview := sink.DraftPreview(d, nil, nil)
+	out := captureStdout(t, func() {
+		if code := printPRResult(context.Background(), fakePRDraftClient{draft: d, preview: preview}, engine.AttemptView{ID: "a1", DraftID: "d1", Model: "gpt-5"}, false, false); code != 0 {
+			t.Fatalf("exit = %d", code)
+		}
+	})
+	if strings.Count(out, "slow.go") != 1 {
+		t.Fatalf("expected slow.go once in margo pr output (not duplicated by CoverageTerminal):\n%s", out)
 	}
 }
