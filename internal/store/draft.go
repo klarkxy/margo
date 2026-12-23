@@ -167,6 +167,7 @@ type DraftSummary struct {
 	Warnings         []string         `json:"warnings,omitempty"`
 	PostedReviewID   int64            `json:"posted_review_id,omitempty"`
 	PostedHTMLURL    string           `json:"posted_html_url,omitempty"`
+	PostedAt         time.Time        `json:"posted_at,omitempty,omitzero"`
 	PublishIntentID  string           `json:"publish_intent_id,omitempty"`
 	HasPublishIntent bool             `json:"has_publish_intent,omitempty"`
 	RetryDrops       []string         `json:"retry_drops,omitempty"`
@@ -218,6 +219,7 @@ func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 	if draft.Posted != nil {
 		sum.PostedReviewID = draft.Posted.ReviewID
 		sum.PostedHTMLURL = draft.Posted.HTMLURL
+		sum.PostedAt = draft.Posted.PostedAt
 	}
 	if draft.PublishIntent != nil {
 		sum.HasPublishIntent = true

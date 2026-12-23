@@ -237,11 +237,22 @@ func (m *Model) openPRCountLabel(r api.WatchRepo) string {
 	return "—"
 }
 
+func (m *Model) authorAssociationLabel(assoc string) string {
+	role := strings.ToUpper(strings.TrimSpace(assoc))
+	if role == "" {
+		return ""
+	}
+	if role == "NONE" {
+		return m.Text("prRoleNone")
+	}
+	return m.roleLabel(role)
+}
+
 func (m *Model) decisionLabel(view engine.PRView) string {
 	var parts []string
 
-	if view.AuthorAssociation != "" {
-		parts = append(parts, view.AuthorAssociation)
+	if role := m.authorAssociationLabel(view.AuthorAssociation); role != "" {
+		parts = append(parts, role)
 	}
 	if view.Action != "" {
 		parts = append(parts, m.discoveryLabel(string(view.Action)))
