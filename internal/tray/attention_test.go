@@ -310,7 +310,7 @@ func TestWorkbenchAggregatesAttentionKindsWithoutInlineActions(t *testing.T) {
 	}
 }
 
-func TestWorkbenchRetryAllOnlyRerunsRetryableReviewFailures(t *testing.T) {
+func TestWorkbenchRetryAllOnlyPreviewsRetryableReviewFailures(t *testing.T) {
 	for _, retryable := range []bool{false, true} {
 		t.Run(fmt.Sprintf("retryable=%t", retryable), func(t *testing.T) {
 			ctx := context.Background()
@@ -387,20 +387,8 @@ func TestWorkbenchRetryAllOnlyRerunsRetryableReviewFailures(t *testing.T) {
 				t.Fatalf("expected Retry All before Repository access issues: %q", texts)
 			}
 			tt.ClickAt(retry.X+retry.W/2, retry.Y+retry.H/2)
-			waitPhaseB(t, func() bool {
-				f.mu.Lock()
-				defer f.mu.Unlock()
-				return len(f.reviewRequests) != 0
-			})
-			f.mu.Lock()
-			requests := slices.Clone(f.reviewRequests)
-			f.mu.Unlock()
-			wantParams := params
-			wantParams.Fresh = false
-			want := reviewRequest{pr: "o/r#10", params: wantParams, via: "tray"}
-			if len(requests) != 1 || requests[0] != want {
-				t.Fatalf("Retry All did not queue only the retryable PR with its saved parameters: got %+v, want %+v", requests, want)
-			}
+			waitPhaseB(t, func() bool { return m.batchSnapshot().Preview.ID != "" })
+			assertRetryAllPreview(t, m, f, "transient")
 			if !params.Fresh {
 				t.Fatal("Retry All mutated the prior attempt")
 			}

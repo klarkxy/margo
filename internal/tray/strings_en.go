@@ -168,7 +168,7 @@ var stringsEN = map[string]string{
 	"startService":            "Start service",
 	"pause":                   "Pause watching",
 	"resume":                  "Resume watching",
-	"retryAll":                "Retry all",
+	"retryAll":                "Batch retry",
 	"openMargo":               "Open Margo",
 	"quitTray":                "Quit tray",
 	"minimizeWindow":          "Minimize",

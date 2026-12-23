@@ -168,7 +168,7 @@ var stringsJA = map[string]string{
 	"startService":            "サービス起動",
 	"pause":                   "監視を一時停止",
 	"resume":                  "監視を再開",
-	"retryAll":                "すべて再試行",
+	"retryAll":                "一括再試行",
 	"openMargo":               "Margo を開く",
 	"quitTray":                "トレイを終了",
 	"minimizeWindow":          "最小化",
