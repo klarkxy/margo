@@ -34,6 +34,10 @@ type ReviewOptions struct {
 	Stderr            io.Writer
 	Progress          func(stage string)
 	Pool              *review.WorkerPool
+	Priority          bool
+	Live              *review.LiveTracker
+	AttemptID         string
+	PR                string
 	Checkpoints       *review.CheckpointStore
 	Fresh             bool
 	RetriesRemaining  int
@@ -111,12 +115,30 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 	canonical := func(endpoint string) string { return store.CanonicalModelEndpoint(cfg, endpoint) }
 	pool := opts.Pool
 	if pool == nil {
-		pool = review.NewWorkerPool(store.DefaultModelConcurrency)
-		pool.SetModelPolicy(
+		workerLimit := store.EffectiveWorkerConcurrency(cfg)
+		pool = review.NewWorkerPool(workerLimit)
+		pool.SetPolicy(
+			workerLimit,
 			canonical,
 			func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },
-			store.DefaultWorkerLimit(cfg),
 		)
+	}
+	if poolCfg != nil && poolCfg.EffectiveStrategy() == store.PoolStrategyRoundRobin && len(candidates) > 1 {
+		// Prefer round-robin members that currently have free per-model capacity
+		// so a freshly admitted PR does not stall on a saturated member while
+		// another healthy pool member is idle.
+		withCap := make([]string, 0, len(candidates))
+		saturated := make([]string, 0, len(candidates))
+		for _, c := range candidates {
+			if (opts.IsEndpointHealthy == nil || opts.IsEndpointHealthy(c)) && pool.HasModelCapacity(c) {
+				withCap = append(withCap, c)
+			} else {
+				saturated = append(saturated, c)
+			}
+		}
+		if len(withCap) > 0 {
+			candidates = append(withCap, saturated...)
+		}
 	}
 	overflowEnabled := poolCfg != nil && poolCfg.Overflow
 	resolvedClients := map[string]*llm.ResolvedModel{}
@@ -224,6 +246,10 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				Plan:               opts.Plan,
 				MaxGroups:          store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
 				Pool:               pool,
+				Priority:           opts.Priority,
+				Live:               opts.Live,
+				AttemptID:          opts.AttemptID,
+				PR:                 opts.PR,
 				Overflow:           overflow,
 				ContextWindow:      resolved.ContextWindow,
 				IdleTimeout:        idleTimeout,

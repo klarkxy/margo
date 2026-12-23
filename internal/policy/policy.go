@@ -128,6 +128,7 @@ type DocFacts struct {
 	Tracked        bool
 	HasPostedDraft bool
 	ReviewedHeads  map[string]bool
+	CoveredHeads   map[string]bool
 }
 
 type AttemptSummary struct {
@@ -556,6 +557,7 @@ func Decide(in Input) Decision {
 		}
 	}
 	if in.Doc.ReviewedHeads[lowerHead] ||
+		in.Doc.CoveredHeads[lowerHead] ||
 		(headSeq.terminal && headSeq.outcome == state.OutcomeSucceeded) ||
 		(headSeq.neutral && watchSeq.terminal && watchSeq.outcome == state.OutcomeSucceeded) {
 		d.Action, d.Reason = ActionIdle, ReasonAlreadyReviewed
@@ -832,6 +834,13 @@ func ClassifyError(err error) ErrorClass {
 	var idle *llm.StreamIdleError
 	if errors.As(err, &idle) {
 		return ErrClassProviderTransient
+	}
+	var streamErr *llm.StreamError
+	if errors.As(err, &streamErr) {
+		if streamErr.Retryable() {
+			return ErrClassProviderTransient
+		}
+		return ErrClassProviderRejected
 	}
 	var transport *llm.TransportError
 	if errors.As(err, &transport) {

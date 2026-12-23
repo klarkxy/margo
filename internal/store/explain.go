@@ -222,6 +222,12 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("concurrency", fmt.Sprintf("%d", concurrency), concSource, concExplicit)
 
+	workerConc, workerSource, workerExplicit := DefaultWorkerConcurrency, "default", ""
+	if cfg.WorkerConcurrency > 0 {
+		workerConc, workerSource, workerExplicit = cfg.WorkerConcurrency, "config", fmt.Sprintf("%d", cfg.WorkerConcurrency)
+	}
+	add("worker_concurrency", fmt.Sprintf("%d", workerConc), workerSource, workerExplicit)
+
 	priority, prioSource, prioExplicit := "low", "default", ""
 	if cfg.ProcessPriority != "" {
 		priority, prioSource, prioExplicit = cfg.ProcessPriority, "config", cfg.ProcessPriority
@@ -250,6 +256,26 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("max_lines", maxLines, run.MaxLinesSource, run.MaxLinesExplicit)
 	add("inline_min_severity", run.InlineMinSeverity, run.InlineMinSeveritySource, run.InlineMinSeverityExplicit)
+
+	globs := GeneratedGlobsFor(cfg, scope.Repo)
+	globsVal := "(none)"
+	globsSrc := "default"
+	globsExplicit := ""
+	if len(globs) > 0 {
+		globsVal = strings.Join(globs, ", ")
+		globsExplicit = globsVal
+		hasGlobal := len(GeneratedGlobsFor(cfg, nil)) > 0
+		hasRepo := scope.Repo != nil && len(GeneratedGlobsFor(Config{}, scope.Repo)) > 0
+		switch {
+		case hasGlobal && hasRepo:
+			globsSrc = "config+repo"
+		case hasRepo:
+			globsSrc = "repo"
+		default:
+			globsSrc = "config"
+		}
+	}
+	add("generated_globs", globsVal, globsSrc, globsExplicit)
 
 	add("language", run.Language, run.LanguageSource, run.LanguageExplicit)
 

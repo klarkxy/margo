@@ -59,6 +59,7 @@ type RunConfig struct {
 	Logger                        Logger
 	OnFirstResponse               func()
 	OnReadPage                    func(ReadPage)
+	OnLiveEvent                   func(LiveEvent)
 }
 
 const maxFormatRetries = 2
@@ -253,6 +254,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			IdleTimeout: cfg.IdleTimeout,
 		}
 		log(cfg.Logger, "request", map[string]any{"turn": turn, "new_messages": messages[logged:], "usage": cum})
+		emitLive(cfg.OnLiveEvent, LiveEvent{Kind: LiveEventTurnStart, Turn: turn})
 		logged = len(messages)
 		stats.Turns = turn
 		reqStart := time.Now()
@@ -265,7 +267,40 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				})
 			}
 		}
-		events, retryUsage, err := callWithRetries(ctx, client, req, fireFirstResp)
+		var onStreamEvent func(llm.Event)
+		var onStreamRetry func(error)
+		if cfg.OnLiveEvent != nil {
+			currentTurn := turn
+			onStreamEvent = func(ev llm.Event) {
+				switch ev.Kind {
+				case llm.EventReasoningDelta:
+					delta := ev.Text
+					if ev.Reasoning != nil {
+						if ev.Reasoning.Complete {
+							break
+						}
+						if ev.Reasoning.TextDelta != "" {
+							delta = ev.Reasoning.TextDelta
+						}
+					}
+					if delta != "" {
+						cfg.OnLiveEvent(LiveEvent{Kind: LiveEventReasoningDelta, Turn: currentTurn, Text: delta})
+					}
+				case llm.EventTextDelta:
+					if ev.Text != "" {
+						cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTextDelta, Turn: currentTurn, Text: ev.Text})
+					}
+				}
+			}
+			onStreamRetry = func(retryErr error) {
+				errText := ""
+				if retryErr != nil {
+					errText = truncateRunes(llm.SanitizeErrorText(retryErr.Error()), 160)
+				}
+				cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTurnRetry, Turn: currentTurn, Error: errText})
+			}
+		}
+		events, retryUsage, err := callWithRetries(ctx, client, req, fireFirstResp, onStreamEvent, onStreamRetry)
 		deltaUsage.Add(retryUsage)
 		if elapsed := time.Since(reqStart); elapsed > slowest {
 			slowest = elapsed
@@ -288,6 +323,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 		calls := toolUses(assistant)
 		log(cfg.Logger, "stream_result", map[string]any{"turn": turn, "assistant": assistant, "usage": usage})
+		if cfg.OnLiveEvent != nil {
+			u := usage
+			cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTurnDone, Turn: turn, StopReason: stopReason, Usage: &u})
+		}
 		messages = append(messages, assistant)
 		if limitReminderActive {
 			limitReminderActive = false
@@ -334,7 +373,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		for _, call := range calls {
 			stats.ToolCalls[call.Name]++
 		}
-		results := executeCallsWithStreaks(ctx, cfg, messages, calls, streaks)
+		results := executeCallsForTurn(ctx, cfg, turn, messages, calls, streaks)
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
 		turnsLeft := cfg.MaxTurns - turn
 		checkTimeNear := func() bool {
@@ -429,16 +468,56 @@ func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, ca
 }
 
 func executeCallsWithStreaks(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak) []llm.Part {
+	return executeCallsForTurn(ctx, cfg, 0, messages, calls, streaks)
+}
+
+func executeCallsForTurn(ctx context.Context, cfg RunConfig, turn int, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak) []llm.Part {
 	priorReads := collectContextReads(messages)
 	execs := make([]callExecution, len(calls))
 	results := make([]llm.Part, len(calls))
 	ctx = readlimit.WithLimit(ctx, maxParallelToolCalls)
 	scheduleCalls(cfg.Tools, calls, func(i int) {
+		call := calls[i]
 		if err := ctx.Err(); err != nil {
-			execs[i] = callExecution{part: toolResultPart(*calls[i], err.Error(), true), exemptFromStreak: true}
+			execs[i] = callExecution{part: toolResultPart(*call, err.Error(), true), exemptFromStreak: true}
 			return
 		}
-		execs[i] = executeOneResult(ctx, cfg, calls[i])
+		var started time.Time
+		var summary string
+		toolID := call.ID
+		if toolID == "" {
+			toolID = fmt.Sprintf("t%d#%d:%s", turn, i, call.Name)
+		}
+		if cfg.OnLiveEvent != nil {
+			started = time.Now()
+			summary = summarizeToolArgs(call.Name, call.Args)
+			cfg.OnLiveEvent(LiveEvent{
+				Kind:        LiveEventToolStart,
+				Turn:        turn,
+				ToolID:      toolID,
+				Tool:        call.Name,
+				ArgsSummary: summary,
+			})
+		}
+		execs[i] = executeOneResult(ctx, cfg, call)
+		if cfg.OnLiveEvent != nil {
+			part := execs[i].part
+			isErr := part.ToolResult != nil && part.ToolResult.IsError
+			errText := ""
+			if isErr {
+				errText = truncateRunes(llm.SanitizeErrorText(part.ToolResult.Content), 160)
+			}
+			cfg.OnLiveEvent(LiveEvent{
+				Kind:        LiveEventToolDone,
+				Turn:        turn,
+				ToolID:      toolID,
+				Tool:        call.Name,
+				ArgsSummary: summary,
+				DurationMs:  time.Since(started).Milliseconds(),
+				IsError:     isErr,
+				Error:       errText,
+			})
+		}
 	})
 	toolSucceeded := map[string]bool{}
 	toolFailed := map[string]bool{}
@@ -580,11 +659,11 @@ func retryDelayFor(err error, retryNum int) (time.Duration, bool) {
 	return min(delay+retryJitter(delay/4), retryMaxDelay), true
 }
 
-func callWithRetries(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func()) ([]llm.Event, llm.Usage, error) {
+func callWithRetries(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func(), onStreamEvent func(llm.Event), onRetry func(error)) ([]llm.Event, llm.Usage, error) {
 	var last error
 	var failedUsage llm.Usage
 	for attempt := 0; attempt < 4; attempt++ {
-		events, attemptUsage, err := consumeStream(ctx, client, req, onFirstEvent)
+		events, attemptUsage, err := consumeStream(ctx, client, req, onFirstEvent, onStreamEvent)
 		if err == nil {
 			return events, failedUsage, nil
 		}
@@ -597,6 +676,9 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, onFi
 		if !ok {
 			return nil, failedUsage, err
 		}
+		if onRetry != nil {
+			onRetry(last)
+		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -608,7 +690,7 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, onFi
 	return nil, failedUsage, last
 }
 
-func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func()) ([]llm.Event, llm.Usage, error) {
+func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func(), onStreamEvent func(llm.Event)) ([]llm.Event, llm.Usage, error) {
 	var events []llm.Event
 	var usage llm.Usage
 	var streamErr error
@@ -620,6 +702,9 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 		if onFirstEvent != nil {
 			onFirstEvent()
 			onFirstEvent = nil
+		}
+		if onStreamEvent != nil {
+			onStreamEvent(ev)
 		}
 		if ev.Kind == llm.EventUsage && ev.Usage != nil {
 			usage.Add(*ev.Usage)

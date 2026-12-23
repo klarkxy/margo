@@ -146,7 +146,7 @@ func TestCallWithRetriesShortCircuitsLongRetryAfterAndHonorsShortRetryAfter(t *t
 				},
 			},
 		}
-		_, _, err := callWithRetries(context.Background(), streamer, llm.Request{Model: "m1"}, nil)
+		_, _, err := callWithRetries(context.Background(), streamer, llm.Request{Model: "m1"}, nil, nil, nil)
 		var httpErr *llm.HTTPError
 		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusTooManyRequests {
 			t.Fatalf("err = %v, want 429 HTTPError", err)
@@ -171,7 +171,7 @@ func TestCallWithRetriesShortCircuitsLongRetryAfterAndHonorsShortRetryAfter(t *t
 			},
 		}
 		start := time.Now()
-		events, _, err := callWithRetries(context.Background(), streamer, llm.Request{Model: "m1"}, nil)
+		events, _, err := callWithRetries(context.Background(), streamer, llm.Request{Model: "m1"}, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("callWithRetries failed: %v", err)
 		}

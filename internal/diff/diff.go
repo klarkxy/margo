@@ -51,6 +51,7 @@ const (
 	ExclusionAgentFailed ExclusionReason = "agent failed"
 	ExclusionGroupLimit  ExclusionReason = "group limit"
 	ExclusionTimedOut    ExclusionReason = "timed out"
+	ExclusionGenerated   ExclusionReason = "generated"
 )
 
 func (r ExclusionReason) BlocksApproval() bool {

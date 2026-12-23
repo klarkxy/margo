@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -60,46 +61,66 @@ func waitQueued(t *testing.T, p *WorkerPool, n int) {
 	t.Fatalf("waiters never reached %d", n)
 }
 
-func TestWorkerPoolLimitsEachModelSeparately(t *testing.T) {
-	p := NewWorkerPool(1)
-	p.SetModelPolicy(nil, func(endpoint string) int {
+func TestWorkerPoolGlobalLimitAndOptionalModelCaps(t *testing.T) {
+	p := NewWorkerPool(3)
+	p.SetPolicy(3, nil, func(endpoint string) int {
 		if endpoint == "a" {
 			return 2
 		}
-		return 0
-	}, 0)
+		return 0 // unlimited by default
+	})
 	ctx := context.Background()
-	lane := &poolLane{}
+	lane := &PoolLane{}
 	for i := 0; i < 2; i++ {
 		if ep := mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: lane, home: "a"})); ep != "a" {
 			t.Fatalf("endpoint = %q", ep)
 		}
 	}
+	// Model "a" hit its per-model cap of 2 even though global limit (3) still has 1 free slot.
+	blockedA := acquireAsync(p, ctx, slotRequest{lane: lane, home: "a"})
+	mustWait(t, blockedA)
+
+	// Model "b" is unlimited per model, so it can use the remaining global slot.
 	if ep := mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: lane, home: "b"})); ep != "b" {
 		t.Fatalf("endpoint = %q", ep)
 	}
-	blockedA := acquireAsync(p, ctx, slotRequest{lane: lane, home: "a"})
+	// Global limit (3) is now saturated, so even unlimited model "b" must wait.
 	blockedB := acquireAsync(p, ctx, slotRequest{lane: lane, home: "b"})
-	mustWait(t, blockedA)
 	mustWait(t, blockedB)
 	if p.InUse() != 3 || p.InUseFor("a") != 2 || p.Limit() != 3 {
 		t.Fatalf("InUse=%d a=%d Limit=%d", p.InUse(), p.InUseFor("a"), p.Limit())
 	}
+	// Releasing "b" frees a global slot: "a" is still at 2/2, so "b" gets the slot.
 	p.release(lane, "b")
 	mustGrant(t, blockedB)
 	mustWait(t, blockedA)
+	// Releasing "a" frees both a global slot and a model "a" slot.
 	p.release(lane, "a")
 	mustGrant(t, blockedA)
+}
+
+func TestWorkerPoolDefaultUnlimitedModelUsesFullGlobalCap(t *testing.T) {
+	p := NewWorkerPool(4)
+	p.SetPolicy(4, nil, func(string) int { return 0 })
+	ctx := context.Background()
+	lane := &PoolLane{}
+	for i := 0; i < 4; i++ {
+		mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: lane, home: "only-model"}))
+	}
+	blocked := acquireAsync(p, ctx, slotRequest{lane: lane, home: "only-model"})
+	mustWait(t, blocked)
+	p.release(lane, "only-model")
+	mustGrant(t, blocked)
 }
 
 func TestWorkerPoolCriticalStagesJumpTheQueue(t *testing.T) {
 	p := NewWorkerPool(1)
 	ctx := context.Background()
-	holder := &poolLane{}
+	holder := &PoolLane{}
 	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: holder, home: "m"}))
-	fanout := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, priority: priorityFanout, home: "m"})
+	fanout := acquireAsync(p, ctx, slotRequest{lane: &PoolLane{}, priority: priorityFanout, home: "m"})
 	waitQueued(t, p, 1)
-	critical := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, priority: priorityCritical, home: "m"})
+	critical := acquireAsync(p, ctx, slotRequest{lane: &PoolLane{}, priority: priorityCritical, home: "m"})
 	waitQueued(t, p, 2)
 	p.release(holder, "m")
 	mustGrant(t, critical)
@@ -109,7 +130,7 @@ func TestWorkerPoolCriticalStagesJumpTheQueue(t *testing.T) {
 func TestWorkerPoolPrefersLeastBusyReview(t *testing.T) {
 	p := NewWorkerPool(2)
 	ctx := context.Background()
-	busy, idle := &poolLane{}, &poolLane{}
+	busy, idle := &PoolLane{}, &PoolLane{}
 	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: busy, home: "m"}))
 	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: busy, home: "m"}))
 	busyNext := acquireAsync(p, ctx, slotRequest{lane: busy, priority: priorityFanout, home: "m"})
@@ -122,9 +143,10 @@ func TestWorkerPoolPrefersLeastBusyReview(t *testing.T) {
 }
 
 func TestWorkerPoolOverflowTakesOnlyIdleCapacity(t *testing.T) {
-	p := NewWorkerPool(1)
+	p := NewWorkerPool(2)
+	p.SetPolicy(2, nil, func(endpoint string) int { return 1 })
 	ctx := context.Background()
-	lane := &poolLane{}
+	lane := &PoolLane{}
 	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: lane, home: "a"}))
 	if ep := mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: lane, priority: priorityFanout, home: "a", overflow: []string{"b"}})); ep != "b" {
 		t.Fatalf("spilled endpoint = %q, want b", ep)
@@ -132,9 +154,9 @@ func TestWorkerPoolOverflowTakesOnlyIdleCapacity(t *testing.T) {
 	noSpill := acquireAsync(p, ctx, slotRequest{lane: lane, priority: priorityFanout, home: "a"})
 	mustWait(t, noSpill)
 
-	pinned := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, priority: priorityFanout, home: "b"})
+	pinned := acquireAsync(p, ctx, slotRequest{lane: &PoolLane{}, priority: priorityFanout, home: "b"})
 	waitQueued(t, p, 2)
-	spill := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, priority: priorityCritical, home: "a", overflow: []string{"b"}})
+	spill := acquireAsync(p, ctx, slotRequest{lane: &PoolLane{}, priority: priorityCritical, home: "a", overflow: []string{"b"}})
 	waitQueued(t, p, 3)
 	p.release(lane, "b")
 	if ep := mustGrant(t, pinned); ep != "b" {
@@ -147,21 +169,21 @@ func TestWorkerPoolOverflowTakesOnlyIdleCapacity(t *testing.T) {
 func TestWorkerPoolRaisingLimitWakesWaiters(t *testing.T) {
 	p := NewWorkerPool(1)
 	ctx := context.Background()
-	lane := &poolLane{}
+	lane := &PoolLane{}
 	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: lane, home: "m"}))
 	waiting := acquireAsync(p, ctx, slotRequest{lane: lane, home: "m"})
 	mustWait(t, waiting)
-	p.SetModelPolicy(nil, func(string) int { return 2 }, 0)
+	p.SetPolicy(2, nil, nil)
 	mustGrant(t, waiting)
 }
 
 func TestWorkerPoolCancelRemovesWaiter(t *testing.T) {
 	p := NewWorkerPool(1)
-	lane := &poolLane{}
+	lane := &PoolLane{}
 	mustGrant(t, acquireAsync(p, context.Background(), slotRequest{lane: lane, home: "m"}))
 	ctx, cancel := context.WithCancel(context.Background())
-	canceled := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, home: "m"})
-	next := acquireAsync(p, context.Background(), slotRequest{lane: &poolLane{}, home: "m"})
+	canceled := acquireAsync(p, ctx, slotRequest{lane: &PoolLane{}, home: "m"})
+	next := acquireAsync(p, context.Background(), slotRequest{lane: &PoolLane{}, home: "m"})
 	waitQueued(t, p, 2)
 	cancel()
 	select {
@@ -177,13 +199,13 @@ func TestWorkerPoolCancelRemovesWaiter(t *testing.T) {
 }
 
 func TestWorkerPoolNoSlotLeakUnderCancel(t *testing.T) {
-	p := NewWorkerPool(2)
-	p.SetModelPolicy(nil, func(endpoint string) int {
+	p := NewWorkerPool(3)
+	p.SetPolicy(3, nil, func(endpoint string) int {
 		if endpoint == "b" {
 			return 1
 		}
 		return 0
-	}, 0)
+	})
 	var wg sync.WaitGroup
 	for i := 0; i < 200; i++ {
 		wg.Add(1)
@@ -191,7 +213,7 @@ func TestWorkerPoolNoSlotLeakUnderCancel(t *testing.T) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%5)*time.Millisecond)
 			defer cancel()
-			lane := &poolLane{}
+			lane := &PoolLane{}
 			req := slotRequest{lane: lane, priority: slotPriority(i % 2), home: fmt.Sprintf("%c", 'a'+i%2), overflow: []string{"b"}}
 			ep, err := p.acquire(ctx, req)
 			if err != nil {
@@ -212,9 +234,10 @@ func TestWorkerPoolNoSlotLeakUnderCancel(t *testing.T) {
 	}
 }
 
-func TestWorkerPoolCanonicalBucketsAndIdleLimit(t *testing.T) {
+func TestWorkerPoolCanonicalBucketsAndGlobalLimit(t *testing.T) {
 	p := NewWorkerPool(8)
-	p.SetModelPolicy(
+	p.SetPolicy(
+		8,
 		func(ep string) string {
 			if ep == "m1" {
 				return "p1/m1"
@@ -225,14 +248,13 @@ func TestWorkerPoolCanonicalBucketsAndIdleLimit(t *testing.T) {
 			if ep == "p1/m1" {
 				return 1
 			}
-			return 4
+			return 0
 		},
-		1,
 	)
-	if got := p.Limit(); got != 1 {
-		t.Fatalf("idle Limit() = %d, want 1", got)
+	if got := p.Limit(); got != 8 {
+		t.Fatalf("Limit() = %d, want 8", got)
 	}
-	lane := &poolLane{}
+	lane := &PoolLane{}
 	if ep := mustGrant(t, acquireAsync(p, context.Background(), slotRequest{lane: lane, home: "p1/m1"})); ep != "p1/m1" {
 		t.Fatalf("granted %q, want p1/m1", ep)
 	}
@@ -253,4 +275,178 @@ func TestWorkerPoolCanonicalBucketsAndIdleLimit(t *testing.T) {
 	p.release(lane, "m1")
 	_ = mustGrant(t, aliasSpill)
 	p.release(lane, "p1/m1")
+}
+
+func TestWorkerPoolLaneAdmissionAndNotification(t *testing.T) {
+	p := NewWorkerPool(2)
+	var notified atomic.Int32
+	p.SetOnAvailable(func() { notified.Add(1) })
+
+	// Two PRs can reserve lanes against 2 global workers even before acquiring any worker.
+	lane1 := p.TryReserveLane("m1")
+	lane2 := p.TryReserveLane("m1")
+	if lane1 == nil || lane2 == nil {
+		t.Fatalf("expected 2 lanes admitted, got lane1=%v lane2=%v", lane1, lane2)
+	}
+	if p.AvailableSlots() != 0 {
+		t.Fatalf("AvailableSlots = %d, want 0", p.AvailableSlots())
+	}
+	if lane3 := p.TryReserveLane("m1"); lane3 != nil {
+		t.Fatalf("3rd PR admitted when global worker pool (2) is fully spoken for")
+	}
+
+	// Acquiring 1 worker on lane1 keeps demand at 2 (1 active + 1 idle lane).
+	mustGrant(t, acquireAsync(p, context.Background(), slotRequest{lane: lane1, priority: priorityCritical, home: "m1"}))
+	if p.AvailableSlots() != 0 || p.TryReserveLane("m1") != nil {
+		t.Fatal("expected pool still full with 1 active + 1 idle lane")
+	}
+
+	// Releasing lane1's worker during a survey->planner gap does NOT let a 3rd PR sneak in.
+	p.release(lane1, "m1")
+	if p.AvailableSlots() != 0 || p.TryReserveLane("m1") != nil {
+		t.Fatal("3rd PR snuck in during active PR stage gap")
+	}
+
+	// Finishing lane2 frees 1 slot and notifies engine.
+	before := notified.Load()
+	p.ReleaseLane(lane2)
+	if p.AvailableSlots() != 1 || notified.Load() <= before {
+		t.Fatalf("after ReleaseLane: available=%d notified=%d (before=%d)", p.AvailableSlots(), notified.Load(), before)
+	}
+
+	// Now lane1 takes both workers (2/2 fanout) -> no new PR can start.
+	mustGrant(t, acquireAsync(p, context.Background(), slotRequest{lane: lane1, priority: priorityFanout, home: "m1"}))
+	mustGrant(t, acquireAsync(p, context.Background(), slotRequest{lane: lane1, priority: priorityFanout, home: "m1"}))
+	if p.AvailableSlots() != 0 || p.TryReserveLane("m1") != nil {
+		t.Fatal("PR admitted while lane1 holds all 2 workers")
+	}
+
+	// One of lane1's fanout workers finishes -> 1 free worker while lane1 still runs -> notifies and admits lane3!
+	before = notified.Load()
+	p.release(lane1, "m1")
+	if p.AvailableSlots() != 1 || notified.Load() <= before {
+		t.Fatalf("releasing 1 of 2 fanout workers did not notify: available=%d notified=%d (before=%d)", p.AvailableSlots(), notified.Load(), before)
+	}
+	lane3 := p.TryReserveLane("m1")
+	if lane3 == nil {
+		t.Fatal("expected lane3 admitted once 1 worker freed")
+	}
+	p.release(lane1, "m1")
+	p.ReleaseLane(lane1)
+	p.ReleaseLane(lane3)
+	if p.AvailableSlots() != 2 {
+		t.Fatalf("final AvailableSlots = %d, want 2", p.AvailableSlots())
+	}
+}
+
+func TestWorkerPoolLaneAdmissionRespectsPerModelCaps(t *testing.T) {
+	p := NewWorkerPool(4)
+	p.SetPolicy(4, nil, func(endpoint string) int {
+		if endpoint == "limited" {
+			return 1
+		}
+		return 0
+	})
+
+	laneA := p.TryReserveLane("limited")
+	if laneA == nil {
+		t.Fatal("expected first PR on limited model to be admitted")
+	}
+	// Second PR on the same limited model must wait, even though 3 global workers are free.
+	if p.CanReserveLane("limited") || p.TryReserveLane("limited") != nil {
+		t.Fatal("admitted second PR on model capped at 1")
+	}
+	// PR on an unlimited model can still start immediately using remaining global capacity.
+	laneB := p.TryReserveLane("unlimited")
+	if laneB == nil {
+		t.Fatal("expected PR on unlimited model to start while limited model is full")
+	}
+	p.ReleaseLane(laneA)
+	p.ReleaseLane(laneB)
+}
+
+func TestWorkerPoolMixedCandidateLaneMatching(t *testing.T) {
+	// Case 1: no over-admission when a multi-endpoint idle lane shares finite buckets
+	// with single-endpoint lanes.
+	p := NewWorkerPool(4)
+	p.SetPolicy(4, nil, func(endpoint string) int {
+		if endpoint == "a" || endpoint == "b" {
+			return 1
+		}
+		return 0
+	})
+	lMix := p.TryReserveLane("a", "b")
+	lA := p.TryReserveLane("a")
+	if lMix == nil || lA == nil {
+		t.Fatalf("expected {a,b} and {a} admitted, got lMix=%v lA=%v", lMix, lA)
+	}
+	// Both finite slots (a=1, b=1) are now spoken for; {b} must not be over-admitted.
+	if p.CanReserveLane("b") || p.TryReserveLane("b") != nil {
+		t.Fatal("over-admitted {b} when {a,b} and {a} already claim both slots")
+	}
+	p.ReleaseLane(lMix)
+	p.ReleaseLane(lA)
+
+	// Case 2: no false blocking when an idle lane pinned to an already-full bucket "a"
+	// coexists with a new {a,b} candidate while bucket "b" is free.
+	holder := p.TryReserveLane("a")
+	if holder == nil {
+		t.Fatal("expected holder lane on a")
+	}
+	mustGrant(t, acquireAsync(p, context.Background(), slotRequest{lane: holder, home: "a"}))
+	// Suppose another idle lane only wants "a" (already full); it must not steal "b" from {a,b}.
+	staleA := &PoolLane{owner: p, endpoints: []string{"a"}}
+	p.mu.Lock()
+	p.lanes[staleA] = struct{}{}
+	p.mu.Unlock()
+	if !p.CanReserveLane("a", "b") {
+		t.Fatal("falsely blocked {a,b} while bucket b is free and stale lane only targets full bucket a")
+	}
+	p.ReleaseLane(staleA)
+	p.release(holder, "a")
+	p.ReleaseLane(holder)
+
+	// Case 3: lane ownership guard prevents cross-pool lane reuse.
+	other := NewWorkerPool(2)
+	l := p.TryReserveLane("a")
+	if !l.BelongsTo(p) || l.BelongsTo(other) {
+		t.Fatalf("BelongsTo(p)=%v BelongsTo(other)=%v, want true/false", l.BelongsTo(p), l.BelongsTo(other))
+	}
+	p.ReleaseLane(l)
+}
+
+func TestWorkerPoolUrgentLaneJumpsBackgroundWaiters(t *testing.T) {
+	p := NewWorkerPool(1)
+	ctx := context.Background()
+	holder := &poolLane{}
+	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: holder, home: "m"}))
+
+	bgCritical := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, priority: priorityCritical, home: "m"})
+	waitQueued(t, p, 1)
+	bgFanout := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, priority: priorityFanout, home: "m"})
+	waitQueued(t, p, 2)
+
+	urgentLane := &poolLane{urgent: true}
+	urgentFanout := acquireAsync(p, ctx, slotRequest{lane: urgentLane, priority: priorityFanout, home: "m"})
+	waitQueued(t, p, 3)
+	urgentCritical := acquireAsync(p, ctx, slotRequest{lane: &poolLane{urgent: true}, priority: priorityCritical, home: "m"})
+	waitQueued(t, p, 4)
+
+	// Urgent critical goes first, then urgent fanout, before any background stage.
+	p.release(holder, "m")
+	mustGrant(t, urgentCritical)
+	mustWait(t, urgentFanout)
+	mustWait(t, bgCritical)
+
+	p.release(&poolLane{urgent: true}, "m")
+	mustGrant(t, urgentFanout)
+	mustWait(t, bgCritical)
+
+	p.release(urgentLane, "m")
+	mustGrant(t, bgCritical)
+	mustWait(t, bgFanout)
+
+	p.release(&poolLane{}, "m")
+	mustGrant(t, bgFanout)
+	p.release(&poolLane{}, "m")
 }

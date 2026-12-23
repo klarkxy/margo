@@ -567,6 +567,7 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 	draft := item.Draft
 	droppedSet := dropSet(m.draftDropList(draft))
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
+		m.draftAutoPostNotice(c, item)
 		m.findingsComposition(c, item)
 		m.assessmentCard(c, draft)
 		for _, f := range draft.Findings {
@@ -577,6 +578,70 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 
 		m.rechecksAndButtons(c, item)
 	})
+}
+
+func (m *Model) draftAutoPostNotice(c *ui.Context, item PRItem) {
+	if !item.HasDraft || item.Summary.HasPublishIntent {
+		return
+	}
+	status, reason, errText := item.Summary.PublishStatus, item.Summary.PublishReason, item.Summary.PublishError
+	warnings := item.Summary.PublishWarnings
+	for _, attempt := range m.detailAttemptsFor(item) {
+		if attempt.DraftID != item.Summary.ID || attempt.Publish == nil {
+			continue
+		}
+		status = attempt.Publish.Status
+		reason = attempt.Publish.Reason
+		errText = attempt.Publish.Error
+		warnings = attempt.Publish.Warnings
+		break
+	}
+	origin := item.DraftOrigin
+	if origin == draftOriginUnknown || origin == draftOriginManual {
+		return
+	}
+	if status == "posted" {
+		return
+	}
+	reasonText := m.publicationReasonText(reason)
+	errLine := ""
+	if status == "failed" && strings.TrimSpace(errText) != "" {
+		errLine = firstLine(errText)
+	}
+	if reasonText == "" && errLine == "" && len(warnings) == 0 && origin != draftOriginIncomplete {
+		return
+	}
+	pal := pal(c)
+	headingColor := pal.TextMuted
+	if origin == draftOriginAutoFailed {
+		headingColor = pal.Danger
+	} else if origin == draftOriginIncomplete || origin == draftOriginDeferred {
+		headingColor = pal.Warning
+	}
+	ui.Column(c).
+		Key("autopost-notice:"+item.Summary.ID).
+		FillWidth().
+		Padding(10, 14, 10, 14).
+		Gap(4).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawPanel(p, r, pal.Surface, pal.Border)
+		}).
+		Children(func() {
+			if label := m.draftOriginLabel(origin); label != "" {
+				ui.Text(c, label).FontSize(12).Bold().TextColor(headingColor)
+			}
+			if reasonText != "" {
+				ui.Text(c, reasonText).FontSize(12).TextColor(pal.Text)
+			}
+			if errLine != "" {
+				ui.Text(c, errLine).FontSize(12).TextColor(pal.Danger)
+			}
+			for _, w := range warnings {
+				if strings.TrimSpace(w) != "" {
+					ui.Text(c, w).FontSize(12).TextColor(pal.TextMuted)
+				}
+			}
+		})
 }
 
 func (m *Model) findingsComposition(c *ui.Context, item PRItem) {

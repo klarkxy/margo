@@ -12,12 +12,17 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) bool {
+	return e.startAttemptWithLane(pr, now, target, nil)
+}
+
+func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *targetJob, lane *review.PoolLane) bool {
 	d := pr.decision
 	if target != nil {
 		d = policy.Decision{Trigger: triggerRecheck, Head: target.before.RecheckHead(target.request.Key()), RequestID: fmt.Sprint(target.request.ID)}
@@ -38,6 +43,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 		PR:                 pr.key,
 		Head:               head,
 		Trigger:            d.Trigger,
+		Priority:           target == nil && e.isPriorityDecision(pr, d),
 		Retry:              d.Retry,
 		RequestID:          d.RequestID,
 		Params:             d.Params,
@@ -101,6 +107,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 	}
 	ra := &runningAttempt{
 		target:    target,
+		lane:      lane,
 		version:   e.pullVersion(pr.key),
 		attempt:   attempt,
 		cancel:    cancel,
@@ -117,7 +124,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 	}
 	e.indexStartedAttempt(view)
 	cfg := e.cfg
-	execCtx := e.readContext(attemptCtx)
+	execCtx := review.WithPoolLane(e.readContext(attemptCtx), lane)
 	if target != nil {
 		go e.executeTarget(execCtx, cfg, attempt, target)
 		return true
@@ -183,6 +190,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		return
 	}
 	pr.running = nil
+	e.pool.ReleaseLane(ra.lane)
 	defer ra.cancel()
 	pr.dirty = true
 	now := e.clock.Now()
@@ -234,6 +242,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	head := ra.attempt.Head
 	if head == "" && result.Draft != nil {
 		head = result.Draft.HeadSHA
+	}
+	if head == "" && result.Pull != nil {
+		head = result.Pull.HeadSHA
 	}
 	userCanceled := ra.cause == causeUserCanceled
 	stale := ra.awaitingHandoff && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
@@ -423,7 +434,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}()
 	}
 
-	if outcome == state.OutcomeSucceeded && draftID != "" {
+	if outcome == state.OutcomeSucceeded && result.SkippedNoOp && draftID == "" {
+		if err := e.book.RecordCoveredHead(key, head); err != nil {
+			e.logf("record covered head %s: %v", key, err)
+		}
+		e.recordPublication(pr, id, "", state.Publication{
+			Status:   "skipped",
+			Reason:   string(policy.ReasonAlreadyReviewed),
+			Warnings: []string{"Skipped no-op incremental review: 0 PR files changed since the last published review."},
+		})
+	} else if outcome == state.OutcomeSucceeded && draftID != "" {
 		incomplete := result.Draft != nil && result.Draft.IsIncomplete()
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), ra.attempt.Trigger)
 		switch {
@@ -546,6 +566,9 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 				e.settleAutoPost(pr, attemptID, draftID, head, trigger, *refused, publication)
 			default:
 				e.recordPublication(pr, attemptID, draftID, publication)
+				if publication.Status == "skipped" {
+					e.markObsoleteDraftStale(draftID, publication.Reason)
+				}
 				if publication.Status == "failed" && version == e.pullVersion(key) && needsVerification(publication.Error) {
 					pr.requireVerification("publication_unverified")
 				}

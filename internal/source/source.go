@@ -104,6 +104,12 @@ type ReviewInput struct {
 	Checklists        *ChecklistConfig
 	ChecklistWarnings []string
 	MergeBase         string
+	BaseTip           string
+	BaseRef           string
+	BehindBase        int
+	BehindBaseKnown   bool
+	MergeStatus       MergeStatus
+	ConflictFiles     []string
 	Prior             []PriorFinding
 	Known             []finding.Finding
 	Since             string
@@ -144,6 +150,7 @@ type Options struct {
 	RepoDir         string
 	Base            string
 	Head            string
+	GeneratedGlobs  []string
 }
 
 type PROptions struct {
@@ -158,6 +165,8 @@ type PROptions struct {
 	SinceMergeBase  string
 	HeadSHA         string
 	BaseSHA         string
+	BaseRef         string
+	GeneratedGlobs  []string
 }
 
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -276,10 +285,10 @@ func Prepare(ctx context.Context, opts Options) (*ReviewInput, func(), error) {
 	if opts.Head != "" {
 		return prepareRange(ctx, abs, opts)
 	}
-	return prepareWorktree(ctx, abs, opts.Base)
+	return prepareWorktree(ctx, abs, opts.Base, opts.GeneratedGlobs)
 }
 
-func prepareWorktree(ctx context.Context, dir, baseRev string) (*ReviewInput, func(), error) {
+func prepareWorktree(ctx context.Context, dir, baseRev string, generatedGlobs []string) (*ReviewInput, func(), error) {
 	head, hasHead := headCommit(ctx, dir)
 	base := emptyTree
 	if hasHead {
@@ -312,7 +321,7 @@ func prepareWorktree(ctx context.Context, dir, baseRev string) (*ReviewInput, fu
 		return nil, nil, err
 	}
 	set.Sort()
-	if err := applyExclusions(ctx, dir, set); err != nil {
+	if err := applyExclusions(ctx, dir, set, generatedGlobs); err != nil {
 		return nil, nil, err
 	}
 	rules, err := loadRules(ctx, dir, base)
@@ -526,7 +535,7 @@ func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input
 		return err
 	}
 	set.Sort()
-	if err := committedExclusions(ctx, input, set); err != nil {
+	if err := committedExclusions(ctx, input, set, opts.GeneratedGlobs); err != nil {
 		return err
 	}
 	propagateSensitiveExclusions(set, input.Diff, false)
@@ -592,7 +601,7 @@ func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROption
 	}
 	oldSet.Sort()
 	// Evaluate linguist-generated against the last reviewed commit, not HeadSHA.
-	if err := applyExclusionsAt(ctx, dir, opts.Since, oldSet); err != nil {
+	if err := applyExclusionsAt(ctx, dir, opts.Since, oldSet, opts.GeneratedGlobs); err != nil {
 		return nil, err
 	}
 	oldByPath := make(map[string]*diff.File, len(oldSet.Files))
@@ -648,7 +657,7 @@ func prepareRange(ctx context.Context, dir string, opts Options) (*ReviewInput, 
 	if err != nil {
 		return nil, nil, err
 	}
-	return prepareCommittedRange(ctx, dir, PROptions{BaseSHA: baseSHA, HeadSHA: headSHA, SnapshotBackend: opts.SnapshotBackend, LayerFS: opts.LayerFS})
+	return prepareCommittedRange(ctx, dir, PROptions{BaseSHA: baseSHA, BaseRef: opts.Base, HeadSHA: headSHA, SnapshotBackend: opts.SnapshotBackend, LayerFS: opts.LayerFS, GeneratedGlobs: opts.GeneratedGlobs})
 }
 
 func PruneWorktrees(ctx context.Context, repoDir string) {
@@ -752,15 +761,30 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 		if err != nil {
 			return nil, err
 		}
-		return &ReviewInput{Mode: ModePR, RepoDir: path, MainDir: dir, Base: mergeBase, MergeBase: mergeBase, Head: opts.HeadSHA, Diff: set}, nil
+		return &ReviewInput{Mode: ModePR, RepoDir: path, MainDir: dir, Base: mergeBase, MergeBase: mergeBase, BaseTip: opts.BaseSHA, BaseRef: opts.BaseRef, Head: opts.HeadSHA, Diff: set}, nil
 	}
 	set, err := readDiff(ctx, dir, mergeBase, opts.HeadSHA)
 	if err != nil {
 		return nil, err
 	}
 	set.Sort()
-	input := &ReviewInput{Mode: ModeRange, RepoDir: path, MainDir: dir, Base: mergeBase, MergeBase: mergeBase, Head: opts.HeadSHA, Diff: set}
-	if err := committedExclusions(ctx, input, set); err != nil {
+	freshness := inspectBaseFreshness(ctx, dir, opts.BaseSHA, mergeBase, opts.HeadSHA)
+	input := &ReviewInput{
+		Mode:            ModeRange,
+		RepoDir:         path,
+		MainDir:         dir,
+		Base:            mergeBase,
+		MergeBase:       mergeBase,
+		BaseTip:         opts.BaseSHA,
+		BaseRef:         opts.BaseRef,
+		BehindBase:      freshness.BehindBase,
+		BehindBaseKnown: freshness.BehindBaseKnown,
+		MergeStatus:     freshness.MergeStatus,
+		ConflictFiles:   freshness.ConflictFiles,
+		Head:            opts.HeadSHA,
+		Diff:            set,
+	}
+	if err := committedExclusions(ctx, input, set, opts.GeneratedGlobs); err != nil {
 		return nil, err
 	}
 	input.Rules, err = loadRules(ctx, dir, mergeBase)
@@ -784,14 +808,15 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 	return input, nil
 }
 
-func committedExclusions(ctx context.Context, input *ReviewInput, set *diff.Set) error {
+func committedExclusions(ctx context.Context, input *ReviewInput, set *diff.Set, globs []string) error {
 	if input.RepoDir != input.MainDir {
-		return applyExclusions(ctx, input.RepoDir, set)
+		return applyExclusions(ctx, input.RepoDir, set, globs)
 	}
-	generated, err := checkGeneratedAttrs(ctx, input.MainDir, input.Head, set.Files)
+	generated, explicitFalse, err := checkGeneratedAttrs(ctx, input.MainDir, input.Head, set.Files)
 	if err != nil {
 		return err
 	}
+	detectGeneratedFiles(ctx, input.MainDir, input.Head, set.Files, globs, generated, explicitFalse)
 	return excludeFiles(set, generated)
 }
 
@@ -820,15 +845,48 @@ func removeWorktree(dir, path string) {
 	}
 }
 
+const deadWorktreeMinAge = 5 * time.Minute
+
+func parseWorktreePID(name string) (int, bool) {
+	parts := strings.Split(name, "-")
+	if len(parts) < 4 {
+		return 0, false
+	}
+	ns, err1 := strconv.ParseInt(parts[len(parts)-3], 10, 64)
+	pid, err2 := strconv.Atoi(parts[len(parts)-2])
+	seq, err3 := strconv.ParseUint(parts[len(parts)-1], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || ns <= 0 || pid <= 0 || seq == 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
 func cleanStaleWorktrees(dir string, age time.Duration) {
+	cleanStaleWorktreesAt(dir, time.Now(), age, deadWorktreeMinAge, processAlive)
+}
+
+func cleanStaleWorktreesAt(dir string, now time.Time, maxAge, deadAge time.Duration, alive func(int) bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	cutoff := time.Now().Add(-age)
+	maxCutoff := now.Add(-maxAge)
+	deadCutoff := now.Add(-deadAge)
 	for _, entry := range entries {
 		info, err := entry.Info()
-		if err == nil && info.ModTime().Before(cutoff) {
+		if err != nil {
+			continue
+		}
+		if pid, ok := parseWorktreePID(entry.Name()); ok && alive != nil {
+			if alive(pid) {
+				continue
+			}
+			if info.ModTime().Before(deadCutoff) {
+				_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
+			}
+			continue
+		}
+		if info.ModTime().Before(maxCutoff) {
 			_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
 		}
 	}
@@ -1059,15 +1117,16 @@ var lockfiles = map[string]bool{
 	"Gemfile.lock":      true,
 }
 
-func applyExclusions(ctx context.Context, dir string, set *diff.Set) error {
-	return applyExclusionsAt(ctx, dir, "", set)
+func applyExclusions(ctx context.Context, dir string, set *diff.Set, globs []string) error {
+	return applyExclusionsAt(ctx, dir, "", set, globs)
 }
 
-func applyExclusionsAt(ctx context.Context, dir, sourceRev string, set *diff.Set) error {
-	generated, err := generatedAttrs(ctx, dir, sourceRev, set.Files)
+func applyExclusionsAt(ctx context.Context, dir, sourceRev string, set *diff.Set, globs []string) error {
+	generated, explicitFalse, err := generatedAttrs(ctx, dir, sourceRev, set.Files)
 	if err != nil {
 		return err
 	}
+	detectGeneratedFiles(ctx, dir, sourceRev, set.Files, globs, generated, explicitFalse)
 	return excludeFiles(set, generated)
 }
 
@@ -1090,10 +1149,11 @@ func excludeFiles(set *diff.Set, generated map[string]bool) error {
 			*f = sensitiveDiffFile(f)
 		case f.Binary:
 			f.ExcludedReason = "binary"
-		case generated[f.Path] || f.Generated:
-			f.ExcludedReason = "generated"
 		case lockfiles[filepath.Base(filepath.FromSlash(f.Path))]:
 			f.ExcludedReason = "lockfile"
+		case generated[f.Path] || f.Generated:
+			f.Generated = true
+			f.ExcludedReason = diff.ExclusionGenerated
 		case f.Added > 3000:
 			f.ExcludedReason = diff.ExclusionSizeLimit
 		case total+f.ChangedLines() > 20000:
@@ -1106,55 +1166,56 @@ func excludeFiles(set *diff.Set, generated map[string]bool) error {
 	return nil
 }
 
-func generatedAttrs(ctx context.Context, dir, sourceRev string, files []*diff.File) (map[string]bool, error) {
+func generatedAttrs(ctx context.Context, dir, sourceRev string, files []*diff.File) (map[string]bool, map[string]bool, error) {
 	if sourceRev == "" {
 		return checkGeneratedAttrs(ctx, dir, "", files)
 	}
-	got, err := checkGeneratedAttrs(ctx, dir, sourceRev, files)
+	got, explicitFalse, err := checkGeneratedAttrs(ctx, dir, sourceRev, files)
 	if err == nil {
-		return got, nil
+		return got, explicitFalse, nil
 	}
 	if !unsupportedCheckAttrSource(err) {
-		return nil, err
+		return nil, nil, err
 	}
 	return generatedAttrsViaWorktree(ctx, dir, sourceRev, files)
 }
 
-func checkGeneratedAttrs(ctx context.Context, dir, sourceRev string, files []*diff.File) (map[string]bool, error) {
+func checkGeneratedAttrs(ctx context.Context, dir, sourceRev string, files []*diff.File) (map[string]bool, map[string]bool, error) {
 	out := map[string]bool{}
+	explicitFalse := map[string]bool{}
 	for start := 0; start < len(files); start += 50 {
 		end := start + 50
 		if end > len(files) {
 			end = len(files)
 		}
-		args := []string{"check-attr"}
+		args := []string{"check-attr", "-z"}
 		if sourceRev != "" {
 			args = append(args, "--source", sourceRev)
 		}
-		args = append(args, "linguist-generated", "--")
+		args = append(args, "linguist-generated", "linguist-vendored", "--")
 		for _, f := range files[start:end] {
 			args = append(args, f.Path)
 		}
 		text, err := gitRun(ctx, dir, args...)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
-			if line == "" {
+		fields := strings.Split(text, "\x00")
+		for i := 0; i+2 < len(fields); i += 3 {
+			path := fields[i]
+			attr := fields[i+1]
+			value := fields[i+2]
+			if path == "" {
 				continue
 			}
-			parts := strings.Split(line, ": ")
-			if len(parts) < 3 {
-				continue
-			}
-			path := parts[0]
-			value := parts[len(parts)-1]
 			if value != "unspecified" && value != "unset" && value != "false" {
 				out[path] = true
+			} else if attr == "linguist-generated" && (value == "false" || value == "unset") {
+				explicitFalse[path] = true
 			}
 		}
 	}
-	return out, nil
+	return out, explicitFalse, nil
 }
 
 func unsupportedCheckAttrSource(err error) bool {
@@ -1167,14 +1228,14 @@ func unsupportedCheckAttrSource(err error) bool {
 		strings.Contains(msg, "unknown argument")
 }
 
-func generatedAttrsViaWorktree(ctx context.Context, dir, sourceRev string, files []*diff.File) (map[string]bool, error) {
+func generatedAttrsViaWorktree(ctx context.Context, dir, sourceRev string, files []*diff.File) (map[string]bool, map[string]bool, error) {
 	cache, err := store.CacheDir()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	worktrees := filepath.Join(cache, "worktrees")
 	if err := ensurePrivateDir(worktrees); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	label := sourceRev
 	if len(label) > 12 {
@@ -1183,7 +1244,7 @@ func generatedAttrsViaWorktree(ctx context.Context, dir, sourceRev string, files
 	path := filepath.Join(worktrees, fmt.Sprintf("%s-%d-%d-%d", label, time.Now().UnixNano(), os.Getpid(), worktreeSeq.Add(1)))
 	unlock, err := lockRepo(ctx, dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	_, _ = gitRun(ctx, dir, "worktree", "prune")
 	_, wtErr := gitRun(ctx, dir, "worktree", "add", "--detach", path, sourceRev)
@@ -1195,7 +1256,7 @@ func generatedAttrsViaWorktree(ctx context.Context, dir, sourceRev string, files
 	}
 	unlock()
 	if wtErr != nil {
-		return nil, wtErr
+		return nil, nil, wtErr
 	}
 	_ = os.Chmod(path, 0o700)
 	defer removeWorktree(dir, path)

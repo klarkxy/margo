@@ -350,7 +350,7 @@ func runModels(args []string) int {
 	providerFlag := fs.String("provider", "", "filter listed models to a specific provider")
 	protocolFlag := fs.String("protocol", "", "optional protocol override for this model (auto, openai-chat, openai-responses, anthropic)")
 	effortFlag := fs.String("effort", "", "optional effort override (low, medium, high)")
-	concurrencyFlag := fs.Int("max-concurrency", 0, "optional cap on concurrent agents for this model (0 restores the default of 8)")
+	concurrencyFlag := fs.Int("max-concurrency", 0, "optional cap on concurrent workers for this model (0 restores unlimited)")
 	jsonOut := fs.Bool("json", false, "write JSON model list")
 	valueFlags := map[string]bool{"set": true, "model": true, "repo": true, "author": true, "filter": true, "provider": true, "protocol": true, "effort": true, "max-concurrency": true}
 	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {

@@ -115,6 +115,8 @@ type PR struct {
 	HeadSHA            string
 	BaseSHA            string
 	BaseRef            string
+	Mergeable          *bool
+	MergeableState     string
 }
 
 // Matches requires the target repository, never the fork that supplied the head.
@@ -846,6 +848,8 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		State              string            `json:"state"`
 		Draft              bool              `json:"draft"`
 		Locked             bool              `json:"locked"`
+		Mergeable          *bool             `json:"mergeable"`
+		MergeableState     string            `json:"mergeable_state"`
 		HTMLURL            string            `json:"html_url"`
 		AuthorAssociation  string            `json:"author_association"`
 		User               struct {
@@ -882,6 +886,8 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		HeadSHA:           payload.Head.SHA,
 		BaseSHA:           payload.Base.SHA,
 		BaseRef:           payload.Base.Ref,
+		Mergeable:         payload.Mergeable,
+		MergeableState:    payload.MergeableState,
 	}, nil
 }
 

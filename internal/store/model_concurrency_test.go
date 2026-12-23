@@ -16,11 +16,29 @@ func TestModelConcurrency(t *testing.T) {
 	for selection, want := range map[string]int{
 		"up/fast":      3,
 		"up/bare-one":  5,
-		"up/unlimited": DefaultModelConcurrency,
+		"up/unlimited": 0,
 	} {
 		if got := ModelConcurrency(cfg, selection); got != want {
 			t.Errorf("ModelConcurrency(%q) = %d, want %d", selection, got, want)
 		}
+	}
+}
+
+func TestWorkerConcurrencyDefaultAndValidation(t *testing.T) {
+	cfg := DefaultConfig()
+	if got := EffectiveWorkerConcurrency(cfg); got != DefaultWorkerConcurrency {
+		t.Fatalf("EffectiveWorkerConcurrency(default) = %d, want %d", got, DefaultWorkerConcurrency)
+	}
+	cfg.WorkerConcurrency = 12
+	if got := EffectiveWorkerConcurrency(cfg); got != 12 {
+		t.Fatalf("EffectiveWorkerConcurrency(12) = %d, want 12", got)
+	}
+	if unknown, err := UnknownConfigKeys([]byte(`{"concurrency":4,"worker_concurrency":12}`)); err != nil || len(unknown) != 0 {
+		t.Fatalf("UnknownConfigKeys(worker_concurrency) = %+v, err=%v", unknown, err)
+	}
+	cfg.WorkerConcurrency = -1
+	if err := validateConfig(cfg); err == nil || !strings.Contains(err.Error(), "worker_concurrency") {
+		t.Fatalf("expected worker_concurrency validation error, got %v", err)
 	}
 }
 
@@ -47,8 +65,8 @@ func TestModelConcurrencyMergesBareAndCanonicalEntries(t *testing.T) {
 	if got := ModelConcurrency(cfg, "m1"); got != 2 {
 		t.Fatalf("ModelConcurrency(m1) = %d, want 2", got)
 	}
-	if got := DefaultWorkerLimit(cfg); got != 2 {
-		t.Fatalf("DefaultWorkerLimit = %d, want 2", got)
+	if got := EffectiveWorkerConcurrency(cfg); got != DefaultWorkerConcurrency {
+		t.Fatalf("EffectiveWorkerConcurrency = %d, want %d", got, DefaultWorkerConcurrency)
 	}
 }
 

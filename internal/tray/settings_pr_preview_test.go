@@ -416,7 +416,7 @@ func TestUIDefaultsPreviewOptIn(t *testing.T) {
 		v := ui.NewTester(m.View, 1164, 2200)
 		v.Frame()
 		texts := v.Texts()
-		order := []string{"cfgConcurrency", "cfgWaitForChecks", "qInterval", "qDebounce", "qJobTimeout", "quotaHour", "quotaDay", "quotaTokensDay"}
+		order := []string{"cfgConcurrency", "cfgWorkerConcurrency", "cfgWaitForChecks", "qInterval", "qDebounce", "qJobTimeout", "quotaHour", "quotaDay", "quotaTokensDay"}
 		prev := -1
 		for _, key := range order {
 			idx := exactTextIndex(texts, m.Text(key))

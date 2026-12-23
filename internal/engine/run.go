@@ -223,7 +223,6 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		e.logf("recover retry batches: %v", err)
 		readiness = "recovery_failed"
 	}
-	e.restoreDeferredPublications()
 
 	settings, err := e.store.LoadSettings()
 	if err != nil {
@@ -254,6 +253,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	}
 
 	e.reloadConfig()
+	e.restoreDeferredPublications()
 
 	if readiness != "recovery_failed" && e.publisher != nil {
 		for _, draftID := range e.book.PendingIntents() {
@@ -465,6 +465,8 @@ func (e *Engine) loop(ctx context.Context) {
 		select {
 		case <-e.readChanged:
 			e.wakeReads()
+		case <-e.poolReady:
+			e.wakePool()
 		case fn := <-e.events:
 			fn()
 		case <-done:
@@ -472,6 +474,14 @@ func (e *Engine) loop(ctx context.Context) {
 			done = nil
 		}
 	}
+}
+
+func (e *Engine) wakePool() {
+	if e.shutdown || e.paused || e.recoveryFailed {
+		return
+	}
+	e.dispatch(e.clock.Now())
+	e.publishSnapshot("")
 }
 
 func (e *Engine) runningAttempts() []*runningAttempt {

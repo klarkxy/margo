@@ -79,6 +79,10 @@ func IsTransientError(err error) bool {
 	if errors.As(err, &idleErr) {
 		return true
 	}
+	var streamErr *StreamError
+	if errors.As(err, &streamErr) {
+		return streamErr.Retryable()
+	}
 	return false
 }
 
@@ -104,6 +108,10 @@ func IsFailoverEligibleError(err error) bool {
 	var idleErr *StreamIdleError
 	if errors.As(err, &idleErr) {
 		return true
+	}
+	var streamErr *StreamError
+	if errors.As(err, &streamErr) {
+		return streamErr.Retryable()
 	}
 	return false
 }

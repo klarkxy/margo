@@ -121,11 +121,19 @@ func TestDeferredAutoPostAbandonedAfterHeadChange(t *testing.T) {
 	h := deferredAttempt(t)
 	key := state.NewPRKey("o", "r", 1)
 	id := lastAttemptID(h)
+	draftID := h.engine.Snapshot().PRs[0].Last.DraftID
 	setAutoHold(h, "")
 	if err := h.injectOpenPull(key, openPull(1, "me", "bbb222")); err != nil {
 		t.Fatal(err)
 	}
 	assertAbandoned(t, h, id, ReasonHeadChanged)
+	saved, err := h.book.LoadDraft(draftID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Status != store.DraftStale {
+		t.Fatalf("head-changed abandoned draft status = %q, want %q", saved.Status, store.DraftStale)
+	}
 }
 
 func TestDeferredAutoPostAbandonedAfterManualDiscard(t *testing.T) {

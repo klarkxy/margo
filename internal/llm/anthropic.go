@@ -181,6 +181,7 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 			} `json:"message"`
 			Usage anthropicUsage `json:"usage"`
 			Error *struct {
+				Type    string `json:"type"`
 				Message string `json:"message"`
 			} `json:"error"`
 		}
@@ -188,7 +189,11 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 			return yield(Event{}, fmt.Errorf("decode anthropic stream event: %w", err))
 		}
 		if ev.Error != nil {
-			yield(Event{}, fmt.Errorf("anthropic stream error: %s", SanitizeErrorTextWithSecrets(ev.Error.Message, apiKey(c.Provider))))
+			yield(Event{}, &StreamError{
+				Prefix:  "anthropic stream error",
+				Type:    ev.Error.Type,
+				Summary: SanitizeErrorTextWithSecrets(ev.Error.Message, apiKey(c.Provider)),
+			})
 			return false
 		}
 		switch ev.Type {

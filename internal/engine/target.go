@@ -98,6 +98,9 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 	if _, ok := e.executor.(recheckExecutor); !ok || e.paused || e.shutdown || e.recoveryFailed {
 		return
 	}
+	if e.recheckCapacityBusy() {
+		return
+	}
 	for _, k := range keys {
 		pr := e.prs[k]
 		if pr == nil || e.replies.writing[k.FullName()] || pr.ready || pr.running != nil || pr.publishing || len(pr.rechecks) == 0 {
@@ -105,7 +108,7 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 		}
 		// Preflight clears ready while the due review still owns the evidence.
 		if pr.decision.Action == policy.ActionWait || pr.decision.Action == policy.ActionRun ||
-			(pr.detail != nil && e.preparing[k.FullName()] == pr.detail) {
+			(pr.detail != nil && (e.preparing[k.FullName()] == pr.detail || e.preparingPriority[k] == pr.detail)) {
 			continue
 		}
 		c := e.readClient()
@@ -126,7 +129,6 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 			if e.recheckStatus(q, viewer).Reason != policy.ReasonReady {
 				break
 			}
-			pr.rechecks = pr.rechecks[:i]
 			job := &targetJob{request: q, before: before, client: c, viewer: viewer}
 			if before.HasRecheckHandoff() && !before.BoundRecheck(key) {
 				for _, p := range e.pendingRechecks(k) {
@@ -136,10 +138,18 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 					}
 				}
 				if job.bound == nil {
+					pr.rechecks = pr.rechecks[:i]
 					continue
 				}
 			}
-			e.startAttempt(pr, now, job)
+			lane := e.pool.TryReserveLane(e.admissionEndpointsForPR(pr)...)
+			if lane == nil {
+				break
+			}
+			pr.rechecks = pr.rechecks[:i]
+			if !e.startAttemptWithLane(pr, now, job, lane) {
+				e.pool.ReleaseLane(lane)
+			}
 			break
 		}
 	}

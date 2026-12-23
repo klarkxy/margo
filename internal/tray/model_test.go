@@ -25,6 +25,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -63,6 +64,13 @@ type fakeClient struct {
 	perfSnap            perf.Snapshot
 	perfErr             error
 	perfCalls           int
+	liveSnap            api.LiveSnapshot
+	liveErr             error
+	liveCalls           int
+	liveStreamPackets   map[string][]review.LiveStreamPacket
+	liveStreamErr       error
+	liveStreamBlock     bool
+	liveStreamCalls     int
 	previewDrops        []string
 	previewIDs          []string
 	postDrops           []string
@@ -327,6 +335,39 @@ func (f *fakeClient) Perf(context.Context) (perf.Snapshot, error) {
 	defer f.mu.Unlock()
 	f.perfCalls++
 	return f.perfSnap, f.perfErr
+}
+func (f *fakeClient) Live(context.Context) (api.LiveSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.liveCalls++
+	return f.liveSnap, f.liveErr
+}
+func (f *fakeClient) StreamWorker(ctx context.Context, workerID string, onPacket func(review.LiveStreamPacket)) error {
+	f.mu.Lock()
+	f.liveStreamCalls++
+	err := f.liveStreamErr
+	block := f.liveStreamBlock
+	pkts := append([]review.LiveStreamPacket(nil), f.liveStreamPackets[workerID]...)
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, pkt := range pkts {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if onPacket != nil {
+			onPacket(pkt)
+		}
+		if pkt.Op == "eof" {
+			return nil
+		}
+	}
+	if block {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
 }
 func (f *fakeClient) Providers(context.Context) ([]api.ProviderStatus, error) {
 	f.mu.Lock()
@@ -3225,6 +3266,56 @@ func TestGroupsDraftOriginUsesAttemptsBeforeHistoryTruncation(t *testing.T) {
 	}
 	if item.DraftOrigin != draftOriginUnknown {
 		t.Fatalf("DraftOrigin without matching attempt = %v, want %v", item.DraftOrigin, draftOriginUnknown)
+	}
+
+	// When the producing attempt falls out of the global 200-attempt window,
+	// DraftSummary publication metadata still preserves origin and reason.
+	summaryWithPub := store.SummarizeDraft(d, false)
+	summaryWithPub.Trigger = string(policy.TriggerWatch)
+	summaryWithPub.PublishStatus = "skipped"
+	summaryWithPub.PublishReason = engine.ReasonAccountUnverified
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryWithPub})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginNotPosted {
+		t.Fatalf("DraftOrigin from summary = %v, want %v", item.DraftOrigin, draftOriginNotPosted)
+	}
+
+	summaryFailed := store.SummarizeDraft(d, false)
+	summaryFailed.Trigger = string(policy.TriggerWatch)
+	summaryFailed.PublishStatus = "failed"
+	summaryFailed.PublishError = "HTTP 301: Moved Permanently"
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryFailed})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginAutoFailed {
+		t.Fatalf("DraftOrigin from failed summary = %v, want %v", item.DraftOrigin, draftOriginAutoFailed)
+	}
+
+	summaryIncomplete := store.SummarizeDraft(d, false)
+	summaryIncomplete.Trigger = string(policy.TriggerWatch)
+	summaryIncomplete.Incomplete = true
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryIncomplete})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginIncomplete {
+		t.Fatalf("DraftOrigin from incomplete watch summary = %v, want %v", item.DraftOrigin, draftOriginIncomplete)
+	}
+
+	summaryRecheck := store.SummarizeDraft(d, false)
+	summaryRecheck.Trigger = "recheck"
+	summaryRecheck.PublishStatus = "skipped"
+	summaryRecheck.PublishReason = engine.ReasonRepoMoved
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryRecheck})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginNotPosted {
+		t.Fatalf("DraftOrigin from recheck summary = %v, want %v", item.DraftOrigin, draftOriginNotPosted)
+	}
+
+	// Missing Trigger must stay unknown even if Incomplete, avoiding mislabeling legacy/manual drafts.
+	summaryUntagged := store.SummarizeDraft(d, false)
+	summaryUntagged.Incomplete = true
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryUntagged})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginUnknown {
+		t.Fatalf("DraftOrigin from untagged incomplete summary = %v, want %v", item.DraftOrigin, draftOriginUnknown)
 	}
 }
 
