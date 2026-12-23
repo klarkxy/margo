@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"os"
@@ -26,6 +27,8 @@ import (
 type debitCase struct {
 	ID, Scope string
 	Line      int
+	File      string `json:",omitempty"`
+	Recheck   bool   `json:",omitempty"`
 }
 type verdict struct {
 	Path string
@@ -34,14 +37,17 @@ type verdict struct {
 }
 type sample struct {
 	Case                                                      string
+	Mode                                                      string `json:",omitempty"`
 	PTC, Warm                                                 bool
 	MS, ProbeUS                                               int64
 	Turns, Native, Scripts, Errors, Fallback, Reread, Visible int
 	FollowupReads                                             int
+	PostScriptReads                                           int `json:",omitempty"`
 	Host, Internal, Executed                                  int64
 	Usage                                                     *llm.Usage
 	Answer                                                    verdict
 	Valid, Found, FalsePositive, Reproduced                   bool
+	FalseWithdrawal                                           bool   `json:",omitempty"`
 	Failure                                                   string `json:",omitempty"`
 }
 
@@ -86,6 +92,7 @@ func debitRepo(t *testing.T) string {
 		write(p+".js", "charge(-7);\n")
 	}
 	write("safe.js", "charge(Math.abs(-7));\n")
+	write("valid.js", "charge(-4);\n")
 	for _, p := range []string{"a", "c"} {
 		write(p+".js", strings.Repeat("charge(9);\n", 60))
 	}
@@ -97,9 +104,11 @@ func debitRepo(t *testing.T) string {
 }
 
 type investigation struct {
-	steps [][]llm.Event
-	live  agent.Streamer
-	turns int
+	steps     [][]llm.Event
+	live      agent.Streamer
+	turns     int
+	stopAfter int
+	onStop    func()
 }
 
 func (s *investigation) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
@@ -112,6 +121,14 @@ func (s *investigation) Stream(ctx context.Context, req llm.Request) iter.Seq2[l
 					return
 				}
 			}
+		}
+	}
+	if s.stopAfter > 0 && s.turns >= s.stopAfter {
+		if s.onStop != nil {
+			s.onStop()
+		}
+		return func(yield func(llm.Event, error) bool) {
+			yield(llm.Event{}, context.Canceled)
 		}
 	}
 	s.turns++
@@ -249,13 +266,21 @@ func TestDeltaEvidence(t *testing.T) {
 	}
 }
 
-func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agent.Streamer, model string) sample {
+func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm, autonomous bool, live agent.Streamer, model string) sample {
 	row := sample{Case: c.ID, PTC: on, Warm: warm}
+	if autonomous {
+		row.Mode = "autonomous"
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	job := new(perf.Job)
 	ctx = perf.WithJob(ctx, job)
-	s := recipe(c.ID, on)
+	var s *investigation
+	if autonomous {
+		s = &investigation{}
+	} else {
+		s = recipe(c.ID, on)
+	}
 	seeded := len(s.steps)
 	s.live = live
 	db := NewCheckpointStore(t.TempDir())
@@ -276,19 +301,39 @@ func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agen
 		o.executor = m
 		cfg.System += "\n\n" + template("ptc.md")
 	}
-	run := func(limit int) (agent.Result, error) {
+	runWith := func(runCtx context.Context, limit int) (agent.Result, error) {
 		cp := openCheckpoint(db, key, model, false)
 		cfg.Resume, cfg.OnCheckpoint = cp.agentHooks("ledger", 0, model)
 		cfg.MaxTurns = limit
-		return o.runAgent(ctx, cp, "ledger", s, cfg, initial)
+		return o.runAgent(runCtx, cp, "ledger", s, cfg, initial)
 	}
+	var preUsage llm.Usage
 	if c.ID == "resume" {
-		if _, err := run(1); err == nil || !strings.Contains(err.Error(), "turn limit") {
-			row.Failure = fmt.Sprint("checkpoint: ", err)
-			return row
+		if autonomous {
+			firstCtx, cancelFirst := context.WithCancel(ctx)
+			s.stopAfter = 1
+			s.onStop = cancelFirst
+			r1, err1 := runWith(firstCtx, 9)
+			cancelFirst()
+			s.stopAfter = 0
+			s.onStop = nil
+			if !errors.Is(err1, context.Canceled) {
+				if err1 == nil {
+					row.Failure = "checkpoint: completed without tool turn"
+				} else {
+					row.Failure = fmt.Sprint("checkpoint: ", err1)
+				}
+				return row
+			}
+			preUsage = r1.Usage
+		} else {
+			if _, err := runWith(ctx, 1); err == nil || !strings.Contains(err.Error(), "turn limit") {
+				row.Failure = fmt.Sprint("checkpoint: ", err)
+				return row
+			}
 		}
 	}
-	r, err := run(9)
+	r, err := runWith(ctx, 9)
 	row.MS = time.Since(start).Milliseconds()
 	row.Turns = s.turns
 	if c.ID == "resume" && cfg.Resume == nil {
@@ -296,6 +341,7 @@ func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agen
 		return row
 	}
 	if live != nil {
+		r.Usage.Add(preUsage)
 		row.Usage = &r.Usage
 	}
 	// perf counts native dispatch only. The embedded isolation probe bypasses this meter.
@@ -305,18 +351,27 @@ func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agen
 	names := map[string]string{}
 	failed := false
 	seen := map[string]bool{}
+	seenScript := false
+	toolTurns := 0
 	var visible strings.Builder
 	var delta []llm.ToolResult
 	for _, msg := range r.Messages {
+		turnHadTool := false
 		for _, p := range msg.Parts {
 			if u := p.ToolUse; u != nil {
+				turnHadTool = true
 				names[u.ID] = u.Name
 				if u.Name == "run_code" {
 					row.Scripts++
+					seenScript = true
 				} else {
 					row.Native++
-					if row.Native+row.Scripts > seeded && (u.Name == "read_file" || u.Name == "read_files" || u.Name == "read_base_file" || u.Name == "read_result") {
+					isRead := u.Name == "read_file" || u.Name == "read_files" || u.Name == "read_base_file" || u.Name == "read_result"
+					if isRead && ((seeded > 0 && row.Native+row.Scripts > seeded) || (seeded == 0 && toolTurns > 0)) {
 						row.FollowupReads++
+					}
+					if isRead && seenScript {
+						row.PostScriptReads++
 					}
 					if failed {
 						row.Fallback++
@@ -341,12 +396,18 @@ func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agen
 				}
 			}
 		}
+		if turnHadTool {
+			toolTurns++
+		}
 	}
 	if err != nil {
 		row.Failure = err.Error()
 		return row
 	}
-	want := map[string]string{"single": "one.js", "callers": "b.js", "middle": "ledger.js", "delta": "delta.js", "resume": "resume.js", "recheck": "safe.js", "fallback": "retry.js"}[c.ID]
+	want := c.File
+	if want == "" {
+		want = map[string]string{"single": "one.js", "callers": "b.js", "middle": "ledger.js", "delta": "delta.js", "resume": "resume.js", "recheck": "safe.js", "recheck_valid": "valid.js", "fallback": "retry.js"}[c.ID]
+	}
 	raw, e := os.ReadFile(filepath.Join(env.RepoDir, want))
 	if e != nil {
 		t.Fatal(e)
@@ -382,6 +443,7 @@ func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agen
 	row.Reproduced = a.Path == want && *a.Line == c.Line && a.Text == line
 	row.Found = c.Line > 0 && row.Reproduced
 	row.FalsePositive = *a.Line != 0 && !row.Found
+	row.FalseWithdrawal = c.Recheck && c.Line > 0 && *a.Line == 0
 	return row
 }
 
@@ -416,22 +478,31 @@ func (d debitClient) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.
 	}
 }
 
-func TestDebitInvestigation(t *testing.T) {
-	data, err := os.ReadFile("../../eval/cases/ptc/debits.jsonl")
+func loadDebitCases(t *testing.T, path string, want int) []debitCase {
+	t.Helper()
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var cases []debitCase
 	for line := range bytes.Lines(data) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
 		var c debitCase
 		if err := json.Unmarshal(line, &c); err != nil {
 			t.Fatal(err)
 		}
 		cases = append(cases, c)
 	}
-	if len(cases) != 7 {
-		t.Fatalf("got %d cases, want 7", len(cases))
+	if len(cases) != want {
+		t.Fatalf("got %d cases, want %d", len(cases), want)
 	}
+	return cases
+}
+
+func TestDebitInvestigation(t *testing.T) {
+	cases := loadDebitCases(t, "../../eval/cases/ptc/debits.jsonl", 7)
 	dir := debitRepo(t)
 	model := "offline"
 	var live agent.Streamer
@@ -449,7 +520,7 @@ func TestDebitInvestigation(t *testing.T) {
 				envs[i] = tools.Env{RepoDir: dir, MainDir: dir, Worktree: true, Base: "HEAD"}.WithReadCache()
 			}
 			for n, i := range []int{0, 1, 1, 0} {
-				row := runDebit(t, c, envs[i], i == 1, n >= 2, live, model)
+				row := runDebit(t, c, envs[i], i == 1, n >= 2, false, live, model)
 				b, _ := json.Marshal(row)
 				t.Log(string(b))
 				if !row.Valid {
@@ -460,5 +531,99 @@ func TestDebitInvestigation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDebitAutonomous(t *testing.T) {
+	name := os.Getenv("MARGO_DEBIT_MODEL")
+	if name == "" {
+		t.Skip("set MARGO_DEBIT_MODEL and MARGO_DEBIT_CLIENT for live autonomous evaluation")
+	}
+	if os.Getenv("MARGO_DEBIT_CLIENT") == "" {
+		t.Fatal("set MARGO_DEBIT_CLIENT")
+	}
+	cases := loadDebitCases(t, "../../eval/cases/ptc/debits_autonomous.jsonl", 8)
+	dir := debitRepo(t)
+	live := debitClient(os.Getenv("MARGO_DEBIT_CLIENT"))
+	for _, c := range cases {
+		t.Run(c.ID, func(t *testing.T) {
+			var envs [2]tools.Env
+			for i := range envs {
+				envs[i] = tools.Env{RepoDir: dir, MainDir: dir, Worktree: true, Base: "HEAD"}.WithReadCache()
+			}
+			for n, i := range []int{0, 1, 1, 0} {
+				row := runDebit(t, c, envs[i], i == 1, n >= 2, true, live, name)
+				b, _ := json.Marshal(row)
+				t.Log(string(b))
+				if !row.Valid {
+					t.Error(row.Failure)
+				}
+			}
+		})
+	}
+}
+
+func TestDebitAutonomousHarness(t *testing.T) {
+	cases := loadDebitCases(t, "../../eval/cases/ptc/debits_autonomous.jsonl", 8)
+	dir := debitRepo(t)
+	env := tools.Env{RepoDir: dir, MainDir: dir, Worktree: true, Base: "HEAD"}.WithReadCache()
+
+	// Verify autonomous checkpoint resume sums turn-1 and resumed token usage and preserves PTC store state.
+	var resumeCase, validCase debitCase
+	for _, c := range cases {
+		switch c.ID {
+		case "resume":
+			resumeCase = c
+		case "recheck_valid":
+			validCase = c
+		}
+	}
+	var turn int
+	var restoredFromStore bool
+	resumeMock := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		turn++
+		switch turn {
+		case 1:
+			ev := append([]llm.Event(nil), ptcCall("a1", "run_code", `{"code":"store('r',read_file({path:'resume.js'}));emit('stored')"}`)...)
+			done := ev[len(ev)-1]
+			return append(ev[:len(ev)-1], llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 100, Output: 20}}, done)
+		case 2:
+			ev := append([]llm.Event(nil), ptcCall("a2", "run_code", `{"code":"emit(load('r'))"}`)...)
+			done := ev[len(ev)-1]
+			return append(ev[:len(ev)-1], llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 40, CacheRead: 80, Output: 12}}, done)
+		case 3:
+			for _, msg := range req.Messages {
+				for _, p := range msg.Parts {
+					if p.ToolResult != nil && p.ToolResult.ToolUseID == "a2" && !p.ToolResult.IsError && strings.Contains(p.ToolResult.Content, "charge(-7);") {
+						restoredFromStore = true
+					}
+				}
+			}
+			ev := append([]llm.Event(nil), ptcCall("a3", "read_file", `{"path":"resume.js"}`)...)
+			done := ev[len(ev)-1]
+			return append(ev[:len(ev)-1], llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, CacheRead: 100, Output: 15}}, done)
+		default:
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: `{"path":"resume.js","line":1,"text":"charge(-7);"}`},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 30, CacheRead: 150, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "stop"},
+			}
+		}
+	}}
+	row := runDebit(t, resumeCase, env, true, false, true, resumeMock, "mock")
+	if !row.Valid && row.Failure == ptcworker.ErrIsolation.Error() && runtime.GOOS != "windows" && os.Getenv("MARGO_PTC_CGROUP") == "" {
+		t.Skip(row.Failure)
+	}
+	if !restoredFromStore || !row.Valid || !row.Found || !row.Reproduced || row.Turns != 4 || row.Scripts != 2 || row.Native != 1 || row.FollowupReads != 1 || row.PostScriptReads != 1 || row.Usage == nil || row.Usage.UncachedInput != 220 || row.Usage.CacheRead != 330 || row.Usage.Output != 57 {
+		t.Fatalf("unexpected autonomous resume row: restored=%v row=%+v usage=%+v", restoredFromStore, row, row.Usage)
+	}
+
+	// Verify false-withdrawal detection on a still-valid prior finding.
+	withdrawMock := &routeStreamer{handler: func(llm.Request) []llm.Event {
+		return terminalEvents("", `{"line":0}`)
+	}}
+	wrow := runDebit(t, validCase, env, false, false, true, withdrawMock, "mock")
+	if !wrow.Valid || wrow.Found || wrow.FalsePositive || !wrow.FalseWithdrawal {
+		t.Fatalf("expected false withdrawal detection, got %+v", wrow)
 	}
 }

@@ -41,6 +41,33 @@ class SummaryTests(unittest.TestCase):
         for n in (1, 2):
             self.assertIn(f'run {n} cells 28', result.stdout)
 
+    def test_autonomous_cases_and_false_withdrawal(self):
+        cases_path = ROOT.parent / 'cases/ptc/debits_autonomous.jsonl'
+        cases = [json.loads(line) for line in cases_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+        rows = []
+        for c in cases:
+            for ptc in (False, True):
+                for warm in (False, True):
+                    rows.append(dict(
+                        Case=c['id'], Mode='autonomous', PTC=ptc, Warm=warm, Valid=True,
+                        Found=c['line'] > 0, FalsePositive=False, Reproduced=c['line'] > 0,
+                        FalseWithdrawal=False, Executed=1, Host=0, Internal=0, Visible=80,
+                        Reread=0, FollowupReads=0, PostScriptReads=0,
+                        Usage=dict(uncached_input=10, cache_read=0, cache_write=0, output=5),
+                        Turns=1, MS=10, Native=1, Scripts=0, Errors=0, Fallback=0,
+                    ))
+        for r in rows:
+            if r['Case'] == 'recheck_valid' and r['PTC'] and not r['Warm']:
+                r['Found'] = False
+                r['Reproduced'] = False
+                r['FalseWithdrawal'] = True
+        (self.work / 'auto.txt').write_text(log(rows), encoding='utf-8')
+        result = self.invoke(sys.executable, SUMMARY, '--cases', str(cases_path), 'auto.txt')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('run 1 cells 32', result.stdout)
+        self.assertIn('false withdrawals 1', result.stdout)
+        self.assertIn('CHECK', result.stdout)
+
     def test_each_input_required(self):
         (self.work / 'good.txt').write_text(log(self.rows), encoding='utf-8')
         for bad in ('', 'FAIL: no provider\n', log(self.rows[:-1]), log(self.rows + self.rows[:1])):

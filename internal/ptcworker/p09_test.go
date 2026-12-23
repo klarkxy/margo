@@ -255,32 +255,57 @@ func p09Review(t *testing.T, binary string, requested, enabled bool, number int)
 
 // Measure isolated process creation separately from the full script round trip.
 func p09Probe(t *testing.T, binary string) {
-	for range 3 {
-		var in, out bytes.Buffer
-		if err := writeFrame(&in, frame{Version: version, Kind: "run", Request: 1, Data: json.RawMessage(`{"code":"emit(true)"}`)}); err != nil {
-			t.Fatal(err)
+	items := make([]map[string]any, 121)
+	for i := range items {
+		text := "charge(4);"
+		if i == 60 {
+			text = "charge(-6);"
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, binary, Entry)
-		cmd.Dir = t.TempDir()
-		cmd.Env = []string{}
-		cmd.Stdin = &in
-		cmd.Stdout = &out
-		start := time.Now()
-		box, err := startLimited(cmd)
-		started := time.Since(start)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = cmd.Wait()
-		elapsed := time.Since(start)
-		peak, peakErr := p09Peak(box)
-		closeErr := box.Close()
-		reply, frameErr := readFrame(&out)
-		if err != nil || peakErr != nil || closeErr != nil || frameErr != nil || reply.Kind != "done" || peak == 0 {
-			t.Fatalf("probe %v peak %d %v close %v frame %s %v", err, peak, peakErr, closeErr, reply.Kind, frameErr)
-		}
-		t.Logf("start_us=%d roundtrip_us=%d peak_bytes=%d", started.Microseconds(), elapsed.Microseconds(), peak)
+		items[i] = map[string]any{"path": "ledger.js", "line": i + 1, "text": text}
+	}
+	filterReq, err := json.Marshal(map[string]any{
+		"code":   "emit(inputs.items.filter(i => i.text.includes('charge(-')))",
+		"inputs": map[string]any{"items": items},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, probe := range []struct {
+		name string
+		data json.RawMessage
+	}{
+		{"minimal", json.RawMessage(`{"code":"emit(true)"}`)},
+		{"filter121", filterReq},
+	} {
+		t.Run(probe.name, func(t *testing.T) {
+			for range 3 {
+				var in, out bytes.Buffer
+				if err := writeFrame(&in, frame{Version: version, Kind: "run", Request: 1, Data: probe.data}); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, binary, Entry)
+				cmd.Dir = t.TempDir()
+				cmd.Env = []string{}
+				cmd.Stdin = &in
+				cmd.Stdout = &out
+				start := time.Now()
+				box, err := startLimited(cmd)
+				started := time.Since(start)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = cmd.Wait()
+				elapsed := time.Since(start)
+				peak, peakErr := p09Peak(box)
+				closeErr := box.Close()
+				reply, frameErr := readFrame(&out)
+				if err != nil || peakErr != nil || closeErr != nil || frameErr != nil || reply.Kind != "done" || peak == 0 {
+					t.Fatalf("probe %v peak %d %v close %v frame %s %v", err, peak, peakErr, closeErr, reply.Kind, frameErr)
+				}
+				t.Logf("probe=%s start_us=%d roundtrip_us=%d peak_bytes=%d", probe.name, started.Microseconds(), elapsed.Microseconds(), peak)
+			}
+		})
 	}
 }
