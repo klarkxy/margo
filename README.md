@@ -205,14 +205,6 @@ Callers already acquire s.mu.Lock() before calling writeLocked.
 - **Publishing behavior**: Targeted rechecks update only the requested finding (`rebutted`, `resolved`, `open`, or `unclear` with current code/test evidence), leaving other open blockers and the whole-PR review baseline intact. Replies follow the effective auto-post policy (`watch.auto_post` / `repos[].auto_post`), current publishing identity, and review language, and re-verify PR state, `HEAD`, identity, authorization, and thread status before running and before posting. When auto-post is disabled or the thread is already resolved, Margo keeps the pending reply draft locally (`margo drafts preview`, `margo post`, `margo discard`) and never closes or reopens GitHub threads automatically. Publish intents and markers reconcile after timeouts or restarts so each request produces at most one reply.
 - **Requirement context**: PR reviews merge formal GitHub closing-issue links with same-repository description references into a bounded requirement catalog and expose a read-only `read_discussion` tool for paging through authorized linked issues and current PR comments on demand.
 
-### Experimental read-only JavaScript (PTC)
-
-PTC defaults to off. Try `margo review --ptc=true` for one review, or merge `{"ptc":true}` into the top level of the file shown by `margo config path`. A tool-capable model can combine read-only queries in `run_code`. Native tools remain available for simple reads, incomplete results and exact line checks.
-
-Each script runs in a disposable worker with a 256 MiB limit. Windows needs permission to create and assign a single-process Job Object. Linux needs a delegated cgroup v2 directory in `MARGO_PTC_CGROUP` in the review process environment, the memory controller enabled for children, writable `memory.max` and `memory.swap.max`, and support for starting a process directly in a cgroup. Other platforms use native tools.
-
-Check the run's `ptc.json` for `requested`, `enabled` and `reason`. A failed isolation probe selects native tools. Check job restrictions or cgroup delegation before retrying. For immediate rollback use `margo review --ptc=false --fresh`, set `ptc` to `false` for subsequent runs and restart any service using the old configuration. Remove the key and omit the flag before reverting to a pre-PTC binary. See [paired evaluation results, reproducibility commands, and offline release checks](eval/ptc/README.md).
-
 ## Usage
 
 ```sh

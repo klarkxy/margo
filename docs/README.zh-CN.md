@@ -205,14 +205,6 @@ margo config explain --repo my-org/service
 - **发布行为**：单条复核只更新目标意见（带核验提交短 SHA 与代码/测试证据的 `rebutted`、`resolved`、`open` 或 `unclear`），保留其他阻塞项与整单审查基线不变。回复沿用当前生效的自动发布策略（`watch.auto_post` / `repos[].auto_post`）、发布身份和审查语言，并在执行前与发布前复核 PR 状态、`HEAD`、身份、权限和线程是否关闭。关闭自动发布或原线程已被人工关闭时，结果保留为本地待确认回复草稿（支持 `margo drafts preview`、`margo post`、`margo discard`），Margo 不会自动关闭或重开 GitHub 线程。复用发布意图与标记在超时或重启后先对账再决定，确保每次请求至多发出一条回复。
 - **需求讨论上下文**：PR 审查会合并 GitHub 正式关联的关闭 Issue 与 PR 描述中的同仓库引用，生成有界需求目录，并通过只读工具 `read_discussion` 按需分页检索授权范围内的关联 Issue 与当前 PR 讨论。
 
-### 实验性只读 JavaScript（PTC）
-
-默认关闭。单次试用可运行 `margo review --ptc=true`，也可在 `margo config path` 指向的配置文件顶层合并 `{"ptc":true}`。支持工具调用的模型可以用 `run_code` 合并只读查询。简单读取、补读和原文行号核对仍可使用原生工具。
-
-每个脚本使用独立的临时 Worker，内存上限为 256 MiB。Windows 需要允许创建和分配单进程 Job Object。Linux 需要在审查进程环境中将 `MARGO_PTC_CGROUP` 指向已委派的 cgroup v2 目录，为子组启用 memory 控制器，允许写入 `memory.max` 和 `memory.swap.max`，并支持直接在目标 cgroup 中创建进程。其他平台使用原生工具。
-
-在运行目录的 `ptc.json` 查看 `requested`、`enabled` 和 `reason`。隔离探测失败时自动使用原生工具，可检查 Job 限制或 cgroup 委派。立即关闭可运行 `margo review --ptc=false --fresh`，后续将 `ptc` 设为 `false` 并重启仍在使用旧配置的服务。退回旧版前移除配置键和命令行开关。详见[对照评测结果、复现命令与离线发布验收](../eval/ptc/README.md)。
-
 ## 使用
 
 ```sh

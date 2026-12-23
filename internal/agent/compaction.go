@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -732,10 +731,10 @@ func appendUniqueCompactedPage(dst []ReadPage, p ReadPage) []ReadPage {
 	return append(dst, p)
 }
 
-// extractZone2Provenance captures verified head-file reads, read_result pages,
-// and verified inline run_code read pages from Zone 2 before those messages
-// are compacted away so checkpointed recheck sessions never lose read evidence.
-func extractZone2Provenance(messages []llm.Message, frozenEnd, compressEnd int, inlineReads []InlineRead, tools []Tool, existingReads []CompactedRead, existingPages []ReadPage) ([]CompactedRead, []ReadPage) {
+// extractZone2Provenance captures verified head-file reads and read_result pages
+// from Zone 2 before those messages are compacted away so checkpointed recheck
+// sessions never lose read evidence.
+func extractZone2Provenance(messages []llm.Message, frozenEnd, compressEnd int, tools []Tool, existingReads []CompactedRead, existingPages []ReadPage) ([]CompactedRead, []ReadPage) {
 	reads := existingReads
 	pages := existingPages
 	if frozenEnd < 0 || compressEnd > len(messages) || frozenEnd >= compressEnd {
@@ -783,28 +782,6 @@ func extractZone2Provenance(messages []llm.Message, frozenEnd, compressEnd int, 
 					}
 				}
 			}
-		}
-	}
-
-	for _, r := range inlineReads {
-		if r.Message < frozenEnd || r.Message >= compressEnd || r.Message <= 0 || r.Message >= len(messages) || r.CallID == "" {
-			continue
-		}
-		request, response := messages[r.Message-1], messages[r.Message]
-		if request.Role != "assistant" || response.Role != "user" || r.Part < 0 || r.Part >= len(response.Parts) {
-			continue
-		}
-		calls := toolUses(request)
-		if r.Part >= len(calls) || calls[r.Part].Name != "run_code" || calls[r.Part].ID != r.CallID {
-			continue
-		}
-		p := response.Parts[r.Part]
-		res := p.ToolResult
-		if p.Kind != llm.PartToolResult || res == nil || res.IsError || res.ToolUseID != r.CallID || r.Page.Start != 0 || r.Page.End != len(res.Content) || sha256.Sum256([]byte(res.Content)) != r.Digest {
-			continue
-		}
-		if len(r.Page.Windows) > 0 {
-			pages = appendUniqueCompactedPage(pages, r.Page)
 		}
 	}
 
@@ -916,24 +893,6 @@ func runCompactionCall(ctx context.Context, client Streamer, cfg RunConfig, snap
 		insertedCount: len(inserted),
 		usage:         totalUsage,
 	}, nil
-}
-
-func remapInlineReads(reads []InlineRead, frozenEnd, compressEnd, insertedCount int) []InlineRead {
-	if len(reads) == 0 {
-		return reads
-	}
-	delta := (frozenEnd + insertedCount) - compressEnd
-	out := make([]InlineRead, 0, len(reads))
-	for _, r := range reads {
-		switch {
-		case r.Message < frozenEnd:
-			out = append(out, r)
-		case r.Message >= compressEnd:
-			r.Message += delta
-			out = append(out, r)
-		}
-	}
-	return out
 }
 
 func scalePromptTokens(lastPromptTokens, systemTokens, beforeEst, afterEst int) int {
@@ -1132,7 +1091,7 @@ func (c *compactionController) triggerAsync(ctx context.Context, messages []llm.
 // tryApplyPending checks non-blockingly whether an in-flight background
 // compaction has finished and, if still compatible with messages, atomically
 // swaps the compacted conversation into place.
-func (c *compactionController) tryApplyPending(messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) compactionApplyResult {
+func (c *compactionController) tryApplyPending(messages *[]llm.Message, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) compactionApplyResult {
 	if c == nil {
 		return compactionApplyResult{}
 	}
@@ -1147,10 +1106,10 @@ func (c *compactionController) tryApplyPending(messages *[]llm.Message, inlineRe
 	default:
 		return compactionApplyResult{}
 	}
-	return c.consumeFinishedJob(job, messages, inlineReads, compactedReads, compactedPages, logged, stats)
+	return c.consumeFinishedJob(job, messages, compactedReads, compactedPages, logged, stats)
 }
 
-func (c *compactionController) waitAndApplyPending(ctx context.Context, messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) compactionApplyResult {
+func (c *compactionController) waitAndApplyPending(ctx context.Context, messages *[]llm.Message, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) compactionApplyResult {
 	c.mu.Lock()
 	job := c.pending
 	c.mu.Unlock()
@@ -1159,14 +1118,14 @@ func (c *compactionController) waitAndApplyPending(ctx context.Context, messages
 	}
 	select {
 	case <-job.done:
-		return c.consumeFinishedJob(job, messages, inlineReads, compactedReads, compactedPages, logged, stats)
+		return c.consumeFinishedJob(job, messages, compactedReads, compactedPages, logged, stats)
 	case <-ctx.Done():
 		job.cancel()
 		return compactionApplyResult{}
 	}
 }
 
-func (c *compactionController) consumeFinishedJob(job *asyncCompactionJob, messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) compactionApplyResult {
+func (c *compactionController) consumeFinishedJob(job *asyncCompactionJob, messages *[]llm.Message, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) compactionApplyResult {
 	c.mu.Lock()
 	if c.pending == job {
 		c.pending = nil
@@ -1198,7 +1157,7 @@ func (c *compactionController) consumeFinishedJob(job *asyncCompactionJob, messa
 		return compactionApplyResult{}
 	}
 
-	c.applyCompacted(merged, res.frozenEnd, res.compressEnd, res.insertedCount, res.beforeEst+suffixEst, res.afterEst+suffixEst, "async", messages, inlineReads, compactedReads, compactedPages, logged, stats)
+	c.applyCompacted(merged, res.frozenEnd, res.compressEnd, res.beforeEst+suffixEst, res.afterEst+suffixEst, "async", messages, compactedReads, compactedPages, logged, stats)
 	return compactionApplyResult{
 		applied:   true,
 		beforeEst: res.beforeEst + suffixEst,
@@ -1206,7 +1165,7 @@ func (c *compactionController) consumeFinishedJob(job *asyncCompactionJob, messa
 	}
 }
 
-func (c *compactionController) runSync(ctx context.Context, messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) compactionApplyResult {
+func (c *compactionController) runSync(ctx context.Context, messages *[]llm.Message, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) compactionApplyResult {
 	if !c.enabled() || c.inCooldown() {
 		return compactionApplyResult{}
 	}
@@ -1221,7 +1180,7 @@ func (c *compactionController) runSync(ctx context.Context, messages *[]llm.Mess
 		log(c.cfg.Logger, "compaction_failed", map[string]any{"mode": "sync", "error": err.Error()})
 		return compactionApplyResult{failed: true}
 	}
-	c.applyCompacted(res.rebuilt, res.frozenEnd, res.compressEnd, res.insertedCount, res.beforeEst, res.afterEst, "sync", messages, inlineReads, compactedReads, compactedPages, logged, stats)
+	c.applyCompacted(res.rebuilt, res.frozenEnd, res.compressEnd, res.beforeEst, res.afterEst, "sync", messages, compactedReads, compactedPages, logged, stats)
 	return compactionApplyResult{
 		applied:   true,
 		beforeEst: res.beforeEst,
@@ -1229,11 +1188,10 @@ func (c *compactionController) runSync(ctx context.Context, messages *[]llm.Mess
 	}
 }
 
-func (c *compactionController) applyCompacted(rebuilt []llm.Message, frozenEnd, compressEnd, insertedCount, beforeEst, afterEst int, mode string, messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) {
+func (c *compactionController) applyCompacted(rebuilt []llm.Message, frozenEnd, compressEnd, beforeEst, afterEst int, mode string, messages *[]llm.Message, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) {
 	beforeLen := len(*messages)
-	*compactedReads, *compactedPages = extractZone2Provenance(*messages, frozenEnd, compressEnd, *inlineReads, c.cfg.Tools, *compactedReads, *compactedPages)
+	*compactedReads, *compactedPages = extractZone2Provenance(*messages, frozenEnd, compressEnd, c.cfg.Tools, *compactedReads, *compactedPages)
 	*messages = rebuilt
-	*inlineReads = remapInlineReads(*inlineReads, frozenEnd, compressEnd, insertedCount)
 	if *logged > frozenEnd {
 		*logged = frozenEnd
 	}
@@ -1254,14 +1212,14 @@ func (c *compactionController) applyCompacted(rebuilt []llm.Message, frozenEnd, 
 	})
 }
 
-func (c *compactionController) onTurnEnd(ctx context.Context, turn int, messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats, lastPromptTokens int, limitReminderUsed bool) compactionTurnOutcome {
+func (c *compactionController) onTurnEnd(ctx context.Context, turn int, messages *[]llm.Message, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats, lastPromptTokens int, limitReminderUsed bool) compactionTurnOutcome {
 	effective := lastPromptTokens
 	if !c.enabled() || limitReminderUsed {
 		return compactionTurnOutcome{effectivePromptTokens: effective}
 	}
 
 	// First apply any already-finished background compaction non-blockingly.
-	if applied := c.tryApplyPending(messages, inlineReads, compactedReads, compactedPages, logged, stats); applied.applied {
+	if applied := c.tryApplyPending(messages, compactedReads, compactedPages, logged, stats); applied.applied {
 		effective = scalePromptTokens(effective, c.systemTokens, applied.beforeEst, applied.afterEst)
 		return compactionTurnOutcome{applied: true, effectivePromptTokens: effective}
 	} else if applied.failed {
@@ -1279,7 +1237,7 @@ func (c *compactionController) onTurnEnd(ctx context.Context, turn int, messages
 
 	if effective >= hardLimit {
 		if c.hasPending() {
-			applied := c.waitAndApplyPending(ctx, messages, inlineReads, compactedReads, compactedPages, logged, stats)
+			applied := c.waitAndApplyPending(ctx, messages, compactedReads, compactedPages, logged, stats)
 			if applied.applied {
 				effective = scalePromptTokens(effective, c.systemTokens, applied.beforeEst, applied.afterEst)
 				return compactionTurnOutcome{applied: true, effectivePromptTokens: effective}
@@ -1288,7 +1246,7 @@ func (c *compactionController) onTurnEnd(ctx context.Context, turn int, messages
 				return compactionTurnOutcome{effectivePromptTokens: effective}
 			}
 		}
-		if applied := c.runSync(ctx, messages, inlineReads, compactedReads, compactedPages, logged, stats); applied.applied {
+		if applied := c.runSync(ctx, messages, compactedReads, compactedPages, logged, stats); applied.applied {
 			effective = scalePromptTokens(effective, c.systemTokens, applied.beforeEst, applied.afterEst)
 			return compactionTurnOutcome{applied: true, effectivePromptTokens: effective}
 		}
@@ -1306,11 +1264,11 @@ func (c *compactionController) onTurnEnd(ctx context.Context, turn int, messages
 
 // onFormatRetry ensures the final-reply format-retry path still honors the 80%
 // hard compaction threshold so retries do not overflow the context window.
-func (c *compactionController) onFormatRetry(ctx context.Context, messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats, lastPromptTokens int) {
+func (c *compactionController) onFormatRetry(ctx context.Context, messages *[]llm.Message, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats, lastPromptTokens int) {
 	if !c.enabled() {
 		return
 	}
-	if applied := c.tryApplyPending(messages, inlineReads, compactedReads, compactedPages, logged, stats); applied.applied || applied.failed {
+	if applied := c.tryApplyPending(messages, compactedReads, compactedPages, logged, stats); applied.applied || applied.failed {
 		return
 	}
 	if c.inCooldown() {
@@ -1322,10 +1280,10 @@ func (c *compactionController) onFormatRetry(ctx context.Context, messages *[]ll
 		return
 	}
 	if c.hasPending() {
-		applied := c.waitAndApplyPending(ctx, messages, inlineReads, compactedReads, compactedPages, logged, stats)
+		applied := c.waitAndApplyPending(ctx, messages, compactedReads, compactedPages, logged, stats)
 		if applied.applied || applied.failed || ctx.Err() != nil || c.inCooldown() {
 			return
 		}
 	}
-	c.runSync(ctx, messages, inlineReads, compactedReads, compactedPages, logged, stats)
+	c.runSync(ctx, messages, compactedReads, compactedPages, logged, stats)
 }
