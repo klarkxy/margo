@@ -3,6 +3,8 @@ package gh
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+var ErrInvitationNotFound = errors.New("no pending repository invitation found")
 
 type AccessState string
 
@@ -284,8 +288,72 @@ type accessRepo struct {
 }
 
 type accessInvite struct {
+	ID         int64      `json:"id"`
 	Repository accessRepo `json:"repository"`
 	HTMLURL    string     `json:"html_url"`
+}
+
+// AcceptRepositoryInvitation looks up a pending GitHub repository invitation
+// for fullName ("owner/repo") using this client's authenticated account and
+// accepts it via PATCH /user/repository_invitations/{id}.
+func (c *Client) AcceptRepositoryInvitation(ctx context.Context, fullName string) (string, error) {
+	fullName = strings.TrimSpace(fullName)
+	owner, repo, ok := strings.Cut(fullName, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") || strings.ContainsAny(fullName, " \t\r\n") {
+		return "", fmt.Errorf("invalid repository %q: expected owner/repo", fullName)
+	}
+	target := strings.ToLower(fullName)
+	path := "/user/repository_invitations?per_page=100"
+	seen := map[string]bool{}
+	var found *accessInvite
+	for path != "" {
+		if seen[path] {
+			return "", fmt.Errorf("invitation listing looped at %s", path)
+		}
+		seen[path] = true
+		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
+		if err != nil {
+			return "", err
+		}
+		if status != http.StatusOK {
+			return "", parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
+		}
+		var payload []accessInvite
+		if err := json.Unmarshal(data, &payload); err != nil {
+			return "", fmt.Errorf("decode repository invitations: %w", err)
+		}
+		for i := range payload {
+			if strings.EqualFold(strings.TrimSpace(payload[i].Repository.FullName), target) {
+				invite := payload[i]
+				found = &invite
+				break
+			}
+		}
+		if found != nil {
+			break
+		}
+		path = linkNext(header)
+	}
+	if found == nil {
+		return "", fmt.Errorf("%w for %s", ErrInvitationNotFound, fullName)
+	}
+	if found.ID <= 0 {
+		return "", fmt.Errorf("repository invitation for %s has invalid id %d", fullName, found.ID)
+	}
+	acceptPath := fmt.Sprintf("/user/repository_invitations/%d", found.ID)
+	status, header, data, err := c.doRaw(ctx, http.MethodPatch, acceptPath, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusNoContent && status != http.StatusOK {
+		return "", parseAPIError(http.MethodPatch, acceptPath, status, header, data, c.currentToken())
+	}
+	c.InvalidateAffiliatedRepos()
+	accepted := strings.TrimSpace(found.Repository.FullName)
+	if accepted == "" {
+		accepted = fullName
+	}
+	return accepted, nil
 }
 
 func githubInviteURL(raw string) string {

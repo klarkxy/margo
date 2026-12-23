@@ -245,7 +245,8 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 		if uiField(c, m.Text("pickerInput"), &f.NewRepoName, "owner/repo").Changed() {
 			m.cfgEditRev++
 		}
-		m.repositoryCandidates(c, pal, m.discoverySnapshot())
+		d := m.discoverySnapshot()
+		m.repositoryCandidates(c, pal, d)
 		name := pickerRepoName(f.NewRepoName)
 		ids := store.RepoIndices(store.Config{Repos: f.Repos}, name)
 		existing := name != "" && len(ids) > 0
@@ -257,6 +258,20 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 				label += " · " + m.Text("discoveryExisting")
 			}
 			ui.Text(c, label).FontSize(12).Bold().TextColor(pal.Accent)
+			if d.err == nil && d.inventory.Login != "" {
+				var selected *api.WatchRepo
+				for i := range d.inventory.Repos {
+					if strings.EqualFold(d.inventory.Repos[i].Name, name) {
+						selected = &d.inventory.Repos[i]
+						break
+					}
+				}
+				if selected != nil && repoHasAccessIssue(*selected) {
+					m.repoInviteHelper(c, pal, name, d.inventory.Login, repoHasPendingInvite(*selected))
+				} else if selected == nil && d.inventory.State == "complete" {
+					m.repoInviteHelper(c, pal, name, d.inventory.Login, false)
+				}
+			}
 		} else if strings.TrimSpace(f.NewRepoName) != "" {
 			ui.Text(c, m.Text("pickerInvalid")).FontSize(12).TextColor(pal.Danger)
 		}

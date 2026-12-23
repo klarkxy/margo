@@ -28,3 +28,8 @@ func (c *Client) RefreshWatch(ctx context.Context) (WatchRefresh, error) {
 	var out WatchRefresh
 	return out, c.do(ctx, "POST", "/api/watch/refresh", struct{}{}, &out)
 }
+
+func (c *Client) AcceptRepoInvitation(ctx context.Context, repo string) (AcceptInvitationResult, error) {
+	var out AcceptInvitationResult
+	return out, c.do(ctx, "POST", "/api/watch/invitations/accept", map[string]string{"repo": repo}, &out)
+}

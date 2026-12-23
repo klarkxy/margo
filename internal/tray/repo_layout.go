@@ -159,6 +159,8 @@ func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []
 					}
 					if i >= 0 && repoAccessActionable(access[i]) {
 						m.repoAccessPanel(c, access[i:i+1])
+					} else if live != nil && d.inventory.Login != "" && repoHasAccessIssue(*live) {
+						m.repoInviteHelper(c, pal, live.Name, d.inventory.Login, repoHasPendingInvite(*live))
 					}
 					if live != nil && len(row.ConfigIndices) < 2 {
 						if !live.InScope && row.Mode == store.RepoWatchInherit && uiButtonSmall(c, m.Text("discoverySetAlways"), btnSecondary).Clicked() {

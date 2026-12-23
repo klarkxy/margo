@@ -3,14 +3,21 @@ package api
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+type AcceptInvitationResult struct {
+	Repo    string        `json:"repo"`
+	Refresh *WatchRefresh `json:"refresh,omitempty"`
+}
 
 func writeConfigIssues(w http.ResponseWriter, issues []store.ConfigIssue) {
 	for i := range issues {
@@ -98,5 +105,39 @@ func (h *Handler) registerWatch() {
 			return
 		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"refresh_id": refresh.RefreshID, "coalesced": refresh.Coalesced, "mode": refresh.Mode, "state": refresh.State})
+	})
+	h.mux.HandleFunc("POST /api/watch/invitations/accept", func(w http.ResponseWriter, r *http.Request) {
+		body := decodeWatch[struct {
+			Repo string `json:"repo"`
+		}](w, r)
+		if body == nil {
+			return
+		}
+		repo := strings.TrimSpace(body.Repo)
+		if !store.ValidRepoName(repo) {
+			invalidWatchInput(w, "repo", "invalid_repo", "expected owner/repo")
+			return
+		}
+		ghClient := h.currentGitHub()
+		if ghClient == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "GitHub credentials are not configured"})
+			return
+		}
+		accepted, err := ghClient.AcceptRepositoryInvitation(r.Context(), repo)
+		if err != nil {
+			if errors.Is(err, gh.ErrInvitationNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": llm.SanitizeErrorText(err.Error())})
+				return
+			}
+			writeError(w, err)
+			return
+		}
+		out := AcceptInvitationResult{Repo: accepted}
+		if h.engine != nil {
+			if refresh, err := h.engine.ForceRefreshWatch(r.Context()); err == nil {
+				out.Refresh = &refresh
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
 	})
 }
