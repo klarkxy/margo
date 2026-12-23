@@ -78,7 +78,7 @@ func TestRunExistingCodeResolutionRelocationFallbackAndKnownFilter(t *testing.T)
 		"findings": [
 			{
 				"kind": "bug",
-				"severity": "high",
+				"severity": "error",
 				"path": "a.go",
 				"start_line": 99,
 				"end_line": 99,
@@ -89,7 +89,7 @@ func TestRunExistingCodeResolutionRelocationFallbackAndKnownFilter(t *testing.T)
 			},
 			{
 				"kind": "bug",
-				"severity": "high",
+				"severity": "error",
 				"path": "a.go",
 				"start_line": 4,
 				"end_line": 4,
@@ -100,7 +100,7 @@ func TestRunExistingCodeResolutionRelocationFallbackAndKnownFilter(t *testing.T)
 			},
 			{
 				"kind": "security",
-				"severity": "medium",
+				"severity": "warning",
 				"path": "a.go",
 				"start_line": 4,
 				"end_line": 4,
@@ -172,7 +172,7 @@ func TestRunFiltersKnownBeforeDedupeSoOverlappingNewFindingSurvives(t *testing.T
 		"findings": [
 			{
 				"kind": "bug",
-				"severity": "medium",
+				"severity": "warning",
 				"path": "a.go",
 				"start_line": 3,
 				"end_line": 4,
@@ -183,7 +183,7 @@ func TestRunFiltersKnownBeforeDedupeSoOverlappingNewFindingSurvives(t *testing.T
 			},
 			{
 				"kind": "bug",
-				"severity": "high",
+				"severity": "error",
 				"path": "a.go",
 				"start_line": 4,
 				"end_line": 4,
