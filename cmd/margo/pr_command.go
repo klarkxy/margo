@@ -245,7 +245,7 @@ func printPRResult(ctx context.Context, client interface {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}
-	meta := sink.Metadata{Model: attempt.Model, Usage: llmUsage(attempt.Usage), Assessment: finding.CloneAssessment(draft.Assessment), Excluded: sinkExcluded(draft.Excluded), IncompleteDirections: draft.IncompleteDirections, LogDir: attempt.LogDir}
+	meta := sink.Metadata{Model: attempt.Model, Usage: llmUsage(attempt.Usage), Assessment: finding.CloneAssessment(draft.Assessment), Excluded: sinkExcluded(draft.Excluded), IncompleteDirections: draft.IncompleteDirections, Warnings: draft.Warnings, LogDir: attempt.LogDir}
 	if asJSON {
 		payload := struct {
 			DraftID    string            `json:"draft_id"`
@@ -275,6 +275,7 @@ func printPRResult(ctx context.Context, client interface {
 	fmt.Printf("\nPost with: margo post %s\n", draft.ID)
 	printExcluded(sinkExcluded(draft.Excluded))
 	printIncompleteDirections(draft.IncompleteDirections)
+	printWarnings(draft.Warnings)
 	if verbose {
 		usage := llmUsage(attempt.Usage)
 		fmt.Printf("model=%s duration=%s usage: total=%d tokens (uncached_input=%d cache_read=%d cache_write=%d output=%d reasoning=%d)\n",

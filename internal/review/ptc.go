@@ -124,6 +124,9 @@ func (t *scriptTool) ExecutePTC(ctx context.Context, args json.RawMessage, h ptc
 }
 
 func (o Options) runAgent(ctx context.Context, cp *checkpointCoordinator, name string, client agent.Streamer, cfg agent.RunConfig, initial []llm.Part) (agent.Result, error) {
+	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil && cfg.RemainingTime == nil {
+		cfg.RemainingTime = budget.remaining
+	}
 	if o.executor == nil {
 		return agent.Run(ctx, client, cfg, initial)
 	}

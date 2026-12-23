@@ -42,22 +42,23 @@ func (cfg RunConfig) PTCHost() ptcworker.Host {
 
 func (cfg RunConfig) ptcHost(readLimit func() int) ptcworker.Host {
 	tools := slices.Clone(cfg.Tools)
-	resolve := func(name string, args json.RawMessage) (structuredReadTool, error) {
+	resolve := func(name string, args json.RawMessage) (structuredReadTool, json.RawMessage, error) {
 		t, ok := findTool(tools, name).(structuredReadTool)
 		if !ok || !ptc.IsReadTool(name) {
-			return nil, errors.New("read tool unavailable")
+			return nil, nil, errors.New("read tool unavailable")
 		}
-		if err := structured.Validate(args, t.Schema()); err != nil {
-			return nil, errors.New("invalid read arguments")
+		normalized, err := structured.NormalizeToolArgs(args, t.Schema())
+		if err != nil {
+			return nil, nil, errors.New("invalid read arguments")
 		}
-		return t, nil
+		return t, normalized, nil
 	}
 	return ptcworker.Host{
 		Validate: func(ctx context.Context, name string, args json.RawMessage) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			_, err := resolve(name, args)
+			_, _, err := resolve(name, args)
 			return err
 		},
 		Call: func(ctx context.Context, name string, args json.RawMessage) (data json.RawMessage, err error) {
@@ -69,12 +70,12 @@ func (cfg RunConfig) ptcHost(readLimit func() int) ptcworker.Host {
 					data, err = nil, errors.New("read failed")
 				}
 			}()
-			t, err := resolve(name, args)
+			t, normalized, err := resolve(name, args)
 			if err != nil {
 				return nil, err
 			}
 			limit := readLimit()
-			data, err = t.ReadJSON(ctx, args, limit)
+			data, err = t.ReadJSON(ctx, normalized, limit)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
