@@ -217,8 +217,9 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 		return nil, nil, err
 	}
 	if err := c.Call(ctx, nil, nil, "branch", "fork", c.project, wtBranch, fromBranch); err != nil {
-		delete(c.ephemeral, wtBranch)
-		_ = c.save()
+		// Keep c.ephemeral[wtBranch] on failure: a timeout, cancellation, or
+		// transport error can occur after the remote store created wtBranch,
+		// and collect treats NotFound on branch remove as success.
 		return nil, nil, err
 	}
 	committed := false

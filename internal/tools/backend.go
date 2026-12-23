@@ -143,20 +143,47 @@ func (b *localBackend) preloadBaseInto(ctx context.Context, cache *fileReadCache
 	if b.env.Base == "" || b.env.RepoDir == "" {
 		return nil
 	}
-	return preloadGitBase(ctx, b.env.RepoDir, b.env.Base, rels, false, cache, b.putPreloadedBase)
+	var allowed []string
+	var errs map[string]error
+	for _, rel := range rels {
+		clean, err := b.env.cleanRel(rel)
+		if err != nil {
+			if errs == nil {
+				errs = map[string]error{}
+			}
+			errs[rel] = err
+			continue
+		}
+		allowed = append(allowed, clean)
+	}
+	if len(allowed) == 0 {
+		return errs
+	}
+	preErrs := preloadGitBase(ctx, b.env.RepoDir, b.env.Base, allowed, false, cache, b.putPreloadedBase)
+	if len(errs) == 0 {
+		return preErrs
+	}
+	for k, v := range preErrs {
+		errs[k] = v
+	}
+	return errs
 }
 
 func (b *localBackend) ReadBase(ctx context.Context, rel string) (FileBlob, error) {
 	if b.env.Base == "" {
 		return FileBlob{}, fmt.Errorf("no base version is available")
 	}
-	if blob, ok := b.getPreloadedBase(rel); ok {
+	clean, err := b.env.cleanRel(rel)
+	if err != nil {
+		return FileBlob{}, err
+	}
+	if blob, ok := b.getPreloadedBase(clean); ok {
 		return blob, nil
 	}
-	out, err := b.env.git(ctx, b.env.RepoDir, "show", b.env.Base+":"+rel)
+	out, err := b.env.git(ctx, b.env.RepoDir, "show", b.env.Base+":"+clean)
 	var ge *gitError
 	if errors.As(err, &ge) {
-		return FileBlob{}, fmt.Errorf("read base %s: %s", rel, ge.Output)
+		return FileBlob{}, fmt.Errorf("read base %s: %s", clean, ge.Output)
 	}
 	return FileBlob{Content: out, Size: int64(len(out))}, err
 }

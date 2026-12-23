@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -25,6 +26,7 @@ type fakeSnapshotStore struct {
 	timeout                          bool
 	writes, failAt, compacts, probes int
 	projects                         []string
+	onFork                           func(branch, from string) error
 }
 
 func fakeSnapshots(t *testing.T) *fakeSnapshotStore {
@@ -70,6 +72,11 @@ func (f *fakeSnapshotStore) Call(ctx context.Context, data []byte, out any, args
 			return &layerfs.Error{Code: "NotFound"}
 		}
 	case "branch fork":
+		if f.onFork != nil {
+			if err := f.onFork(branch, args[4]); err != nil {
+				return err
+			}
+		}
 		if tree != nil {
 			return &layerfs.Error{Code: "Exists"}
 		}
@@ -78,6 +85,9 @@ func (f *fakeSnapshotStore) Call(ctx context.Context, data []byte, out any, args
 		}
 		f.trees[branch] = maps.Clone(f.trees[args[4]])
 	case "branch remove":
+		if tree == nil {
+			return &layerfs.Error{Code: "NotFound"}
+		}
 		delete(f.trees, branch)
 	case "file write":
 		tree[args[4]] = string(data)
@@ -664,4 +674,223 @@ func TestSnapshotGCOrphanWorktreeAndPeriodicCompact(t *testing.T) {
 	if len(legacy.entries) != 1 || legacy.entries[sha].Branch != commitBranch || len(legacy.ephemeral) != 0 {
 		t.Fatalf("unexpected legacy index load: entries=%v ephemeral=%v", legacy.entries, legacy.ephemeral)
 	}
+}
+
+func TestWorktreeForkFailurePreservesEphemeralForGC(t *testing.T) {
+	t.Run("timeout after server-side fork is reaped by collect", func(t *testing.T) {
+		f := fakeSnapshots(t)
+		dir := initRepo(t)
+		writeFile(t, dir, "a.go", "package p\n")
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-m", "init")
+		baseSHA := gitOutput(t, dir, "rev-parse", "HEAD")
+		writeFile(t, dir, "a.go", "package p\n// dirty\n")
+
+		var leakedBranch string
+		f.onFork = func(branch, from string) error {
+			if strings.HasPrefix(branch, "wt_") {
+				// Simulate remote server creating wtBranch right before CLI times out.
+				f.trees[branch] = maps.Clone(f.trees[from])
+				leakedBranch = branch
+				return context.DeadlineExceeded
+			}
+			return nil
+		}
+
+		_, _, err := Prepare(t.Context(), Options{RepoDir: dir, Base: baseSHA, FSBackend: "layerfs-strict"})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+		if leakedBranch == "" || f.trees[leakedBranch] == nil {
+			t.Fatalf("expected simulated leaked wt branch in store, got %q", leakedBranch)
+		}
+
+		cacheDir, err := store.CacheDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		matches, err := filepath.Glob(filepath.Join(cacheDir, "layerfs-index", "repo_*.json"))
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("expected 1 snapshot index file, got %v (err=%v)", matches, err)
+		}
+		c := snapshotCache{snapshotClient: f, project: f.projects[0], indexPath: matches[0]}
+		if err := c.load(); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := c.ephemeral[leakedBranch]; !ok {
+			t.Fatalf("expected %s to remain recorded in ephemeral index after ambiguous fork error: %v", leakedBranch, c.ephemeral)
+		}
+
+		c.collect(time.Second)
+		if f.trees[leakedBranch] != nil {
+			t.Fatalf("collect did not remove leaked branch %s", leakedBranch)
+		}
+		if err := c.load(); err != nil {
+			t.Fatal(err)
+		}
+		if len(c.ephemeral) != 0 {
+			t.Fatalf("expected ephemeral index cleared after collect, got %v", c.ephemeral)
+		}
+	})
+
+	t.Run("failed fork without branch creation is cleared via NotFound in collect", func(t *testing.T) {
+		f := fakeSnapshots(t)
+		dir := initRepo(t)
+		writeFile(t, dir, "a.go", "package p\n")
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-m", "init")
+		baseSHA := gitOutput(t, dir, "rev-parse", "HEAD")
+		writeFile(t, dir, "a.go", "package p\n// dirty\n")
+
+		var failedBranch string
+		f.onFork = func(branch, _ string) error {
+			if strings.HasPrefix(branch, "wt_") {
+				failedBranch = branch
+				return &layerfs.Error{Code: "Failed", Message: "transport error"}
+			}
+			return nil
+		}
+
+		_, _, err := Prepare(t.Context(), Options{RepoDir: dir, Base: baseSHA, FSBackend: "layerfs-strict"})
+		if !layerfs.IsCode(err, "Failed") {
+			t.Fatalf("expected Failed error, got %v", err)
+		}
+		if failedBranch == "" || f.trees[failedBranch] != nil {
+			t.Fatalf("expected no remote branch created for %q", failedBranch)
+		}
+
+		cacheDir, err := store.CacheDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		matches, err := filepath.Glob(filepath.Join(cacheDir, "layerfs-index", "repo_*.json"))
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("expected 1 snapshot index file, got %v (err=%v)", matches, err)
+		}
+		c := snapshotCache{snapshotClient: f, project: f.projects[0], indexPath: matches[0]}
+		if err := c.load(); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := c.ephemeral[failedBranch]; !ok {
+			t.Fatalf("expected %s to remain recorded in ephemeral index after CLI failure: %v", failedBranch, c.ephemeral)
+		}
+
+		// collect calls branch remove, receives NotFound, and still clears the index entry.
+		c.collect(time.Second)
+		if err := c.load(); err != nil {
+			t.Fatal(err)
+		}
+		if len(c.ephemeral) != 0 {
+			t.Fatalf("expected ephemeral index cleared after NotFound collect, got %v", c.ephemeral)
+		}
+	})
+}
+
+func TestWorktreeHeadSyncedPathsChunksLongArgumentsByByteBudget(t *testing.T) {
+	t.Run("chunkPathArgs enforces both byte budget and count cap", func(t *testing.T) {
+		longPaths := make([]string, 200)
+		segment := strings.Repeat("a", 50)
+		for i := range longPaths {
+			longPaths[i] = fmt.Sprintf("%s/%s/%s/%s/file_%03d.go", segment, segment, segment, segment, i)
+		}
+		chunks := chunkPathArgs(longPaths, headSyncedMaxPaths, headSyncedMaxArgBytes)
+		if len(chunks) <= 1 {
+			t.Fatalf("expected 200 long paths (~44KB) to split across multiple chunks, got %d", len(chunks))
+		}
+		seen := 0
+		for i, ch := range chunks {
+			if len(ch) == 0 || len(ch) > headSyncedMaxPaths {
+				t.Fatalf("chunk %d invalid length %d", i, len(ch))
+			}
+			bytes := 0
+			for _, p := range ch {
+				bytes += len(p) + 1
+			}
+			if len(ch) > 1 && bytes > headSyncedMaxArgBytes {
+				t.Fatalf("chunk %d exceeded byte budget: %d > %d", i, bytes, headSyncedMaxArgBytes)
+			}
+			seen += len(ch)
+		}
+		if seen != len(longPaths) {
+			t.Fatalf("chunks covered %d paths, want %d", seen, len(longPaths))
+		}
+
+		shortPaths := make([]string, 250)
+		for i := range shortPaths {
+			shortPaths[i] = fmt.Sprintf("f%03d.go", i)
+		}
+		shortChunks := chunkPathArgs(shortPaths, headSyncedMaxPaths, headSyncedMaxArgBytes)
+		if len(shortChunks) != 2 || len(shortChunks[0]) != 200 || len(shortChunks[1]) != 50 {
+			t.Fatalf("expected count cap split [200, 50], got len=%d", len(shortChunks))
+		}
+
+		huge := []string{strings.Repeat("x", headSyncedMaxArgBytes+128), "small.go"}
+		hugeChunks := chunkPathArgs(huge, headSyncedMaxPaths, headSyncedMaxArgBytes)
+		if len(hugeChunks) != 2 || len(hugeChunks[0]) != 1 || len(hugeChunks[1]) != 1 {
+			t.Fatalf("expected oversized single path to progress in its own chunk, got %d chunks", len(hugeChunks))
+		}
+	})
+
+	t.Run("headSyncedPaths handles >32KB of long path arguments in git ls-tree", func(t *testing.T) {
+		dir := initRepo(t)
+		ctx := t.Context()
+
+		hashCmd, err := gitx.Command(ctx, dir, "hash-object", "-w", "--stdin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashCmd.Stdin = strings.NewReader("package p\n")
+		oidBytes, err := hashCmd.Output()
+		if err != nil {
+			t.Fatalf("hash-object failed: %v", err)
+		}
+		oid := strings.TrimSpace(string(oidBytes))
+
+		const total = 180
+		segment := strings.Repeat("d", 50)
+		candidates := make([]string, 0, total+1)
+		var indexInfo strings.Builder
+		for i := 0; i < total; i++ {
+			rel := fmt.Sprintf("%s/%s/%s/%s/file_%03d.go", segment, segment, segment, segment, i)
+			candidates = append(candidates, rel)
+			fmt.Fprintf(&indexInfo, "100644 %s\t%s\n", oid, rel)
+		}
+		candidates = append(candidates, fmt.Sprintf("%s/%s/%s/%s/missing.go", segment, segment, segment, segment))
+
+		idxCmd, err := gitx.Command(ctx, dir, "update-index", "--index-info")
+		if err != nil {
+			t.Fatal(err)
+		}
+		idxCmd.Stdin = strings.NewReader(indexInfo.String())
+		if out, err := idxCmd.CombinedOutput(); err != nil {
+			t.Fatalf("update-index failed: %v (%s)", err, string(out))
+		}
+		treeSHA := gitOutput(t, dir, "write-tree")
+		commitCmd, err := gitx.Command(ctx, dir, "commit-tree", treeSHA, "-m", "long paths")
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitBytes, err := commitCmd.Output()
+		if err != nil {
+			t.Fatalf("commit-tree failed: %v", err)
+		}
+		headSHA := strings.TrimSpace(string(commitBytes))
+
+		c := snapshotCache{dir: dir}
+		present, err := c.headSyncedPaths(ctx, headSHA, candidates)
+		if err != nil {
+			t.Fatalf("headSyncedPaths failed with >32KB path args: %v", err)
+		}
+		if len(present) != total {
+			t.Fatalf("headSyncedPaths found %d paths, want %d", len(present), total)
+		}
+		for i := 0; i < total; i++ {
+			if !present[candidates[i]] {
+				t.Fatalf("missing expected path %s", candidates[i])
+			}
+		}
+		if present[candidates[total]] {
+			t.Fatalf("unexpectedly reported missing path as present")
+		}
+	})
 }

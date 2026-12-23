@@ -343,7 +343,7 @@ func (env Env) readBaseContent(ctx context.Context, rel string) (string, error) 
 
 func (env Env) headBlob(ctx context.Context, rel string) (FileBlob, error) {
 	// A cached workspace name may now resolve through a different link.
-	if _, cached := env.cache.getHead(rel); cached && (env.FS == nil || !env.FS.IsFrozen()) {
+	if _, cached := env.cache.getHead(rel); cached && env.RepoDir != "" && (env.FS == nil || (env.FS.Name() == "local" && !env.FS.IsFrozen())) {
 		root, err := fileRoot(env.RepoDir)
 		if err != nil {
 			return FileBlob{}, err

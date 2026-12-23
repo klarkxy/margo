@@ -528,6 +528,22 @@ func TestClientContainerExecCallEnvForwarding(t *testing.T) {
 				"-i", "-e", "LAYERFS_ROOT=/custom", "ctr", "layerfs", "--version", "--json",
 			},
 		},
+		{
+			name: "podman exec respects --env-merge space and equals forms",
+			cfg: Config{
+				Command: "podman",
+				Args: []string{
+					"exec", "-i", "--env-merge", "LAYERFS_ROOT=/merged", "--env-merge=LAYERFS_CALLER=custom",
+					"ctr", "layerfs",
+				},
+				Root: "/data/layerfs",
+			},
+			callArgs: []string{"--version"},
+			wantArgs: []string{
+				"exec", "-i", "--env-merge", "LAYERFS_ROOT=/merged", "--env-merge=LAYERFS_CALLER=custom",
+				"ctr", "layerfs", "--version", "--json",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -542,6 +558,202 @@ func TestClientContainerExecCallEnvForwarding(t *testing.T) {
 			}
 			if rec.calls != 1 || rec.name != tc.cfg.Command {
 				t.Fatalf("exec called %d times with %q, want 1 time with %q", rec.calls, rec.name, tc.cfg.Command)
+			}
+			if !slices.Equal(rec.args, tc.wantArgs) {
+				t.Fatalf("argv =\n  %q\nwant:\n  %q", rec.args, tc.wantArgs)
+			}
+		})
+	}
+}
+
+func TestParseContainerExecEnvMergeAndInteractive(t *testing.T) {
+	t.Run("env-merge space and equals forms locate container and record env vars", func(t *testing.T) {
+		idx, envVars, interactive, ok := parseContainerExec([]string{
+			"exec", "--env-merge", "LAYERFS_ROOT=/pod/root", "--env-merge=FOO=bar", "ctr", "layerfs",
+		})
+		if !ok || idx != 4 || interactive {
+			t.Fatalf("parseContainerExec = (idx=%d, interactive=%v, ok=%v), want (4, false, true)", idx, interactive, ok)
+		}
+		if !envVars["LAYERFS_ROOT"] || !envVars["FOO"] || envVars["LAYERFS_CALLER"] {
+			t.Fatalf("unexpected envVars: %v", envVars)
+		}
+	})
+
+	t.Run("env-merge missing value fails closed", func(t *testing.T) {
+		if _, _, _, ok := parseContainerExec([]string{"exec", "--env-merge"}); ok {
+			t.Fatal("expected parse failure for trailing --env-merge without value")
+		}
+	})
+
+	t.Run("podman InitProject with --env-merge locates container cleanly", func(t *testing.T) {
+		rec := interceptExec(t, "{}")
+		c, err := New(Config{
+			Command: "podman",
+			Args:    []string{"exec", "-i", "--env-merge", "LAYERFS_ROOT=/pod/root", "--env-merge=OTHER=1", "ctr", "layerfs"},
+			Root:    "/data/layerfs",
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.InitProject(t.Context(), "margo/repo_merge"); err != nil {
+			t.Fatalf("InitProject failed: %v", err)
+		}
+		wantArgs := []string{
+			"exec", "-e", "LAYERFS_CALLER=margo",
+			"-i", "--env-merge", "LAYERFS_ROOT=/pod/root", "--env-merge=OTHER=1", "ctr",
+			"/bin/sh", "-c", remoteInitScript, "margo",
+			"layerfs", "project", "init", "margo/repo_merge",
+		}
+		if !slices.Equal(rec.args, wantArgs) {
+			t.Fatalf("argv =\n  %q\nwant:\n  %q", rec.args, wantArgs)
+		}
+	})
+}
+
+func TestClientContainerExecCallAutoInjectInteractive(t *testing.T) {
+	payload := []byte(`[{"op":"write","path":"/a.go","content":"package p\n"}]`)
+	cases := []struct {
+		name     string
+		cfg      Config
+		stdin    []byte
+		wantArgs []string
+	}{
+		{
+			name: "docker exec without -i injects -i when stdin is non-empty",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "margo-layerfs", "layerfs"},
+				Root:    "/data/layerfs",
+			},
+			stdin: payload,
+			wantArgs: []string{
+				"exec", "-i", "-e", "LAYERFS_CALLER=margo", "-e", "LAYERFS_ROOT=/data/layerfs",
+				"margo-layerfs", "layerfs", "file", "apply", "--json",
+			},
+		},
+		{
+			name: "podman exec without -i injects -i when stdin is non-empty",
+			cfg: Config{
+				Command: "podman",
+				Args:    []string{"exec", "-u", "1000", "ctr", "layerfs"},
+			},
+			stdin: payload,
+			wantArgs: []string{
+				"exec", "-i", "-e", "LAYERFS_CALLER=margo",
+				"-u", "1000", "ctr", "layerfs", "file", "apply", "--json",
+			},
+		},
+		{
+			name: "docker exec without -i does not inject -i when stdin is empty",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "margo-layerfs", "layerfs"},
+			},
+			stdin: nil,
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo",
+				"margo-layerfs", "layerfs", "file", "apply", "--json",
+			},
+		},
+		{
+			name: "docker exec with -i does not duplicate -i",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "-i", "margo-layerfs", "layerfs"},
+			},
+			stdin: payload,
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo",
+				"-i", "margo-layerfs", "layerfs", "file", "apply", "--json",
+			},
+		},
+		{
+			name: "docker exec with clustered -ti does not duplicate -i",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "-ti", "margo-layerfs", "layerfs"},
+			},
+			stdin: payload,
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo",
+				"-ti", "margo-layerfs", "layerfs", "file", "apply", "--json",
+			},
+		},
+		{
+			name: "docker exec with clustered -ie does not duplicate -i",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "-ie", "LAYERFS_ROOT=/custom", "margo-layerfs", "layerfs"},
+				Root:    "/data/layerfs",
+			},
+			stdin: payload,
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo",
+				"-ie", "LAYERFS_ROOT=/custom", "margo-layerfs", "layerfs", "file", "apply", "--json",
+			},
+		},
+		{
+			name: "podman exec with --interactive does not duplicate -i",
+			cfg: Config{
+				Command: "podman",
+				Args:    []string{"exec", "--interactive", "ctr", "layerfs"},
+			},
+			stdin: payload,
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo",
+				"--interactive", "ctr", "layerfs", "file", "apply", "--json",
+			},
+		},
+		{
+			name: "docker exec with --interactive=true does not duplicate -i",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "--interactive=true", "ctr", "layerfs"},
+			},
+			stdin: payload,
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo",
+				"--interactive=true", "ctr", "layerfs", "file", "apply", "--json",
+			},
+		},
+		{
+			name: "docker exec with -ei treats i as env var name and still injects -i",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "-ei", "ctr", "layerfs"},
+			},
+			stdin: payload,
+			wantArgs: []string{
+				"exec", "-i", "-e", "LAYERFS_CALLER=margo",
+				"-ei", "ctr", "layerfs", "file", "apply", "--json",
+			},
+		},
+		{
+			name: "docker exec ignores -i appearing after container name and still injects -i",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "ctr", "layerfs", "-i"},
+			},
+			stdin: payload,
+			wantArgs: []string{
+				"exec", "-i", "-e", "LAYERFS_CALLER=margo",
+				"ctr", "layerfs", "-i", "file", "apply", "--json",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := interceptExec(t, `{}`)
+			c, err := New(tc.cfg, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Call(t.Context(), tc.stdin, nil, "file", "apply"); err != nil {
+				t.Fatalf("Call failed: %v", err)
+			}
+			if rec.calls != 1 {
+				t.Fatalf("expected 1 exec call, got %d", rec.calls)
 			}
 			if !slices.Equal(rec.args, tc.wantArgs) {
 				t.Fatalf("argv =\n  %q\nwant:\n  %q", rec.args, tc.wantArgs)

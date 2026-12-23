@@ -326,12 +326,14 @@ func recordEnvName(envVars map[string]bool, spec string) {
 }
 
 // parseContainerExec splits "exec [OPTIONS] CONTAINER COMMAND [ARG...]" into
-// the index of CONTAINER, any env variable names explicitly passed via -e/--env
-// before CONTAINER, and whether both CONTAINER and COMMAND were located.
-func parseContainerExec(args []string) (containerIdx int, envVars map[string]bool, ok bool) {
+// the index of CONTAINER, any env variable names explicitly passed via
+// -e/--env/--env-merge before CONTAINER, whether interactive stdin (-i /
+// --interactive) was requested, and whether both CONTAINER and COMMAND were
+// located.
+func parseContainerExec(args []string) (containerIdx int, envVars map[string]bool, interactive bool, ok bool) {
 	envVars = make(map[string]bool)
 	if len(args) == 0 || args[0] != "exec" {
-		return -1, envVars, false
+		return -1, envVars, false, false
 	}
 	i := 1
 	for i < len(args) {
@@ -346,22 +348,30 @@ func parseContainerExec(args []string) (containerIdx int, envVars map[string]boo
 		if strings.HasPrefix(a, "--") {
 			name, val, hasEq := strings.Cut(a, "=")
 			if hasEq {
-				if name == "--env" {
+				switch name {
+				case "--env", "--env-merge":
 					recordEnvName(envVars, val)
+				case "--interactive":
+					if !strings.EqualFold(val, "false") && val != "0" {
+						interactive = true
+					}
 				}
 				i++
 				continue
 			}
 			switch name {
-			case "--env":
+			case "--env", "--env-merge":
 				if i+1 >= len(args) {
-					return -1, envVars, false
+					return -1, envVars, interactive, false
 				}
 				recordEnvName(envVars, args[i+1])
 				i += 2
+			case "--interactive":
+				interactive = true
+				i++
 			case "--cap-add", "--cap-drop", "--cidfile", "--detach-keys", "--env-file", "--preserve-fd", "--preserve-fds", "--user", "--workdir":
 				if i+1 >= len(args) {
-					return -1, envVars, false
+					return -1, envVars, interactive, false
 				}
 				i += 2
 			default:
@@ -381,7 +391,7 @@ func parseContainerExec(args []string) (containerIdx int, envVars map[string]boo
 					val = strings.TrimPrefix(rest, "=")
 				} else {
 					if i+1 >= len(args) {
-						return -1, envVars, false
+						return -1, envVars, interactive, false
 					}
 					val = args[i+1]
 					consumedNext = true
@@ -390,6 +400,8 @@ func parseContainerExec(args []string) (containerIdx int, envVars map[string]boo
 					recordEnvName(envVars, val)
 				}
 				j = len(shorts)
+			case 'i':
+				interactive = true
 			default:
 			}
 		}
@@ -400,14 +412,17 @@ func parseContainerExec(args []string) (containerIdx int, envVars map[string]boo
 		}
 	}
 	if i >= len(args) || i+1 >= len(args) {
-		return -1, envVars, false
+		return -1, envVars, interactive, false
 	}
-	return i, envVars, true
+	return i, envVars, interactive, true
 }
 
-func injectContainerEnv(args []string, envVars map[string]bool, root string) []string {
-	out := make([]string, 0, len(args)+4)
+func injectContainerEnv(args []string, envVars map[string]bool, root string, injectInteractive bool) []string {
+	out := make([]string, 0, len(args)+5)
 	out = append(out, args[0])
+	if injectInteractive {
+		out = append(out, "-i")
+	}
 	if !envVars["LAYERFS_CALLER"] {
 		out = append(out, "-e", "LAYERFS_CALLER=margo")
 	}
@@ -513,11 +528,11 @@ func (c *Client) InitProject(ctx context.Context, project string) error {
 		return c.Call(ctx, nil, nil, "project", "init", project)
 	}
 	if isContainerExec(c.command, c.args) {
-		containerIdx, envVars, ok := parseContainerExec(c.args)
+		containerIdx, envVars, _, ok := parseContainerExec(c.args)
 		if !ok {
 			return &Error{Code: "Failed", Message: "cannot locate container and command in container exec args"}
 		}
-		execPrefix := injectContainerEnv(c.args[:containerIdx+1], envVars, c.root)
+		execPrefix := injectContainerEnv(c.args[:containerIdx+1], envVars, c.root, false)
 		innerCmd := c.args[containerIdx+1:]
 		cmdArgs := make([]string, 0, len(execPrefix)+4+len(innerCmd)+3)
 		cmdArgs = append(cmdArgs, execPrefix...)
@@ -597,8 +612,8 @@ func (c *Client) Call(ctx context.Context, stdin []byte, out any, args ...string
 		}
 		cmdArgs = append(cmdArgs, "--exec", "/bin/sh", "-c", wslScript, "margo", c.root)
 	} else if isContainerExec(c.command, c.args) {
-		_, envVars, _ := parseContainerExec(c.args)
-		cmdArgs = append(cmdArgs, injectContainerEnv(c.args, envVars, c.root)...)
+		_, envVars, interactive, _ := parseContainerExec(c.args)
+		cmdArgs = append(cmdArgs, injectContainerEnv(c.args, envVars, c.root, len(stdin) > 0 && !interactive)...)
 	} else if len(c.args) > 0 {
 		cmdArgs = append(cmdArgs, c.args...)
 	}

@@ -342,15 +342,36 @@ func readSafeWorktreeFile(root *os.Root, rel string) ([]byte, bool) {
 	return data, true
 }
 
+const (
+	headSyncedMaxPaths    = 200
+	headSyncedMaxArgBytes = 16 * 1024
+)
+
+func chunkPathArgs(paths []string, maxCount, maxBytes int) [][]string {
+	if len(paths) == 0 {
+		return nil
+	}
+	var chunks [][]string
+	for start := 0; start < len(paths); {
+		end := start
+		argBytes := 0
+		for end < len(paths) && end-start < maxCount && (end == start || argBytes+len(paths[end])+1 <= maxBytes) {
+			argBytes += len(paths[end]) + 1
+			end++
+		}
+		chunks = append(chunks, paths[start:end])
+		start = end
+	}
+	return chunks
+}
+
 func (c *snapshotCache) headSyncedPaths(ctx context.Context, head string, candidates []string) (map[string]bool, error) {
 	if head == "" || len(candidates) == 0 {
 		return nil, nil
 	}
 	present := make(map[string]bool, len(candidates))
-	const chunkSize = 200
-	for start := 0; start < len(candidates); start += chunkSize {
-		end := min(len(candidates), start+chunkSize)
-		args := append([]string{"--literal-pathspecs", "ls-tree", "-l", "-z", "--full-tree", head, "--"}, candidates[start:end]...)
+	for _, chunk := range chunkPathArgs(candidates, headSyncedMaxPaths, headSyncedMaxArgBytes) {
+		args := append([]string{"--literal-pathspecs", "ls-tree", "-l", "-z", "--full-tree", head, "--"}, chunk...)
 		out, err := gitRun(ctx, c.dir, args...)
 		if err != nil {
 			return nil, err
