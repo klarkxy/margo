@@ -89,6 +89,7 @@ type WatchRepoPreview struct {
 	SkipPRs      int    `json:"skip_prs"`
 	UnmatchedPRs int    `json:"unmatched_prs"`
 	UnknownPRs   int    `json:"unknown_prs"`
+	Complete     bool   `json:"complete,omitempty"`
 }
 
 type WatchPreview struct {

@@ -555,14 +555,41 @@ func LegacyWatchRule(who string, authors []string) (RouteConfig, bool) {
 	return rule, true
 }
 
-// EffectiveRoutes returns cfg.Routes, appending the synthesized legacy fallback
-// rule when unmigrated watch.who or watch.authors fields are still present.
+// IsMigratedLegacyFallbackRule reports whether r matches the shape of the
+// trailing fallback rule synthesized by migrating legacy watch.who/watch.authors.
+func IsMigratedLegacyFallbackRule(r RouteConfig) bool {
+	if strings.TrimSpace(r.Name) != "default" ||
+		r.Action != RouteActionReview ||
+		len(r.Repos) != 0 ||
+		len(r.Authors) == 0 ||
+		r.Model != "" ||
+		r.Effort != "" ||
+		r.Intensity != "" ||
+		r.Plan != "" ||
+		r.Timeout != "" ||
+		r.AutoPost != nil {
+		return false
+	}
+	for _, a := range r.Authors {
+		if !IsGitHubAuthorRole(a) {
+			return false
+		}
+	}
+	return true
+}
+
+// EffectiveRoutes returns cfg.Routes, replacing any trailing migrated legacy
+// fallback rule with the synthesized legacy rule when legacy watch.who or
+// watch.authors fields are present.
 func EffectiveRoutes(cfg Config) []RouteConfig {
 	out := CloneRoutes(cfg.Routes)
 	if out == nil {
 		out = []RouteConfig{}
 	}
 	if cfg.Watch.Who != "" || cfg.Watch.Authors != nil {
+		if len(out) > 0 && IsMigratedLegacyFallbackRule(out[len(out)-1]) {
+			out = out[:len(out)-1]
+		}
 		if rule, ok := LegacyWatchRule(cfg.Watch.Who, cfg.Watch.Authors); ok {
 			out = append(out, rule)
 		}

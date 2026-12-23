@@ -121,6 +121,17 @@ func (m *Model) prepareWatchConfirmation(cfg store.Config, apply bool) func(cont
 	}
 }
 
+func sameWatchConfirmationScope(a, b api.WatchPreview) bool {
+	return a.Revision == b.Revision &&
+		a.InventoryVersion == b.InventoryVersion &&
+		strings.EqualFold(a.Login, b.Login) &&
+		slices.Equal(a.Added, b.Added) &&
+		slices.Equal(a.Removed, b.Removed) &&
+		slices.Equal(a.UnknownOwners, b.UnknownOwners) &&
+		slices.Equal(a.PolicyChanges, b.PolicyChanges) &&
+		a.RequiresConfirmation == b.RequiresConfirmation
+}
+
 func (m *Model) enableAutoPost() {
 	state := m.autoPostState()
 	if !state.done || state.enabling || state.enableDone {
@@ -160,7 +171,7 @@ func (m *Model) enableAutoPost() {
 		if err != nil {
 			return err
 		}
-		if expected != scope.revision || !reflect.DeepEqual(next.preview, scope.preview) || !reflect.DeepEqual(next.current, scope.current) || !reflect.DeepEqual(next.after, scope.after) {
+		if expected != scope.revision || !sameWatchConfirmationScope(next.preview, scope.preview) || !reflect.DeepEqual(next.current, scope.current) || !reflect.DeepEqual(next.after, scope.after) {
 			return errors.New(m.Text("discoveryChanged"))
 		}
 		return nil

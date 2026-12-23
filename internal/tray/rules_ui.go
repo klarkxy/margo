@@ -154,13 +154,19 @@ func (m *Model) repoPostAddStats(repo string, d discoveryRead) (openCount, revie
 	previewValid := m.rulePreviewValid && m.rulePreviewKey == previewKey
 	preview := m.rulePreview
 	m.mu.Unlock()
-	if !previewValid || !preview.UnknownCountsKnown {
+	if !previewValid {
 		return 0, 0, 0, false
 	}
 	for _, rh := range preview.RepoHits {
 		if store.RepoKey(rh.Name) == key {
-			return rh.OpenPRs, rh.ReviewPRs, rh.UnknownPRs, true
+			if rh.Complete || preview.UnknownCountsKnown {
+				return rh.OpenPRs, rh.ReviewPRs, rh.UnknownPRs, true
+			}
+			return 0, 0, 0, false
 		}
+	}
+	if !preview.UnknownCountsKnown {
+		return 0, 0, 0, false
 	}
 	// If the server preview succeeded and inventory confirmed this repo was
 	// scanned cleanly with 0 open PRs, report 0/0; otherwise stay pending.
@@ -177,13 +183,19 @@ func (m *Model) renderPostAddRepoPrompt(c *ui.Context, pal palette, d discoveryR
 	if repo == "" {
 		return
 	}
-	if len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, repo)) == 0 {
+	ids := store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, repo)
+	if len(ids) == 0 || m.cfgForm.Repos[ids[0]].EffectiveWatchMode() == store.RepoWatchExclude {
 		m.justAddedRepo = ""
 		return
 	}
+	baseIds := store.RepoIndices(m.cfgBase, repo)
+	savedPolled := len(baseIds) == 1 && m.cfgBase.Repos[baseIds[0]].EffectiveWatchMode() == store.RepoWatchInclude
 	m.ensureRulePreview(false)
 	openCount, reviewCount, unknownCount, known := m.repoPostAddStats(repo, d)
-	msg := fmt.Sprintf(m.Text("repoPostAddPromptPending"), repo)
+	msg := fmt.Sprintf(m.Text("repoPostAddPromptStaged"), repo)
+	if savedPolled {
+		msg = fmt.Sprintf(m.Text("repoPostAddPromptPending"), repo)
+	}
 	if known {
 		if unknownCount > 0 {
 			msg = fmt.Sprintf(m.Text("repoPostAddPromptUnknown"), repo, openCount, reviewCount, unknownCount)
@@ -229,6 +241,7 @@ func (m *Model) ensureRulePreview(includeDraft bool) {
 	}
 	m.rulePreviewBusy = true
 	m.rulePreviewAttemptKey = key
+	m.rulePreviewErr = nil
 	rev := m.cfgRevision
 	wantInv := m.status.InventoryVersion
 	if wantInv == "" {
@@ -275,7 +288,7 @@ func (m *Model) ruleLiveHitCounts() (hits, ruleUnknown []int, unmatched, unknown
 	m.mu.Lock()
 	valid := m.rulePreviewValid && m.rulePreviewKey == key
 	preview := m.rulePreview
-	if m.rulePreviewAttemptKey == key {
+	if !m.rulePreviewBusy && m.rulePreviewAttemptKey == key {
 		previewErr = m.rulePreviewErr
 	}
 	m.mu.Unlock()
@@ -431,6 +444,14 @@ func (m *Model) ruleWhoEditor(c *ui.Context, pal palette, who *[]string, stagesC
 }
 
 func (m *Model) ruleRoleChipsEditor(c *ui.Context, pal palette, authors *[]string, creating bool) {
+	syncAuthors := func() {
+		if creating {
+			m.cfgForm.NewRouteAuthors = strings.Join(*authors, ", ")
+			m.cfgEditRev++
+		} else {
+			m.stageConfigEdit()
+		}
+	}
 	ui.Column(c).FillWidth().Gap(5).Children(func() {
 		ui.Text(c, m.Text("ruleAuthorsChipsHint")).FontSize(12).Bold().TextColor(pal.TextMuted)
 		ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
@@ -444,14 +465,26 @@ func (m *Model) ruleRoleChipsEditor(c *ui.Context, pal palette, authors *[]strin
 							*authors = nil
 						}
 					} else {
-						*authors = append(slices.Clone(*authors), role)
+						neg := "!" + role
+						next := slices.DeleteFunc(slices.Clone(*authors), func(a string) bool { return strings.EqualFold(a, neg) })
+						*authors = append(next, role)
 					}
-					if creating {
-						m.cfgForm.NewRouteAuthors = strings.Join(*authors, ", ")
-						m.cfgEditRev++
-					} else {
-						m.stageConfigEdit()
+					syncAuthors()
+				}
+			}
+			// Show existing negated role tokens so users can inspect and remove them.
+			for _, token := range slices.Clone(*authors) {
+				if !strings.HasPrefix(token, "!") || !store.IsGitHubAuthorRole(strings.TrimPrefix(token, "!")) {
+					continue
+				}
+				negToken := token
+				if uiButtonChoice(c, "!"+m.roleLabel(strings.ToUpper(strings.TrimPrefix(negToken, "!"))), true).Clicked() {
+					next := slices.DeleteFunc(slices.Clone(*authors), func(a string) bool { return strings.EqualFold(a, negToken) })
+					if len(next) == 0 {
+						next = nil
 					}
+					*authors = next
+					syncAuthors()
 				}
 			}
 		})

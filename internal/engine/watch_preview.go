@@ -102,16 +102,15 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 		ruleHits[i] = WatchRuleHit{Index: i, Name: r.Name, Action: r.Action}
 	}
 	p := WatchPreview{
-		Revision:           revision,
-		InventoryVersion:   inv.InventoryVersion,
-		SnapshotVersion:    s.Version,
-		Login:              inv.Login,
-		Added:              []string{},
-		Removed:            []string{},
-		UnknownOwners:      []string{},
-		PolicyChanges:      []string{},
-		RuleHits:           ruleHits,
-		UnknownCountsKnown: true,
+		Revision:         revision,
+		InventoryVersion: inv.InventoryVersion,
+		SnapshotVersion:  s.Version,
+		Login:            inv.Login,
+		Added:            []string{},
+		Removed:          []string{},
+		UnknownOwners:    []string{},
+		PolicyChanges:    []string{},
+		RuleHits:         ruleHits,
 	}
 	old := s.config
 	known := map[string]bool{}
@@ -155,12 +154,14 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 	}
 	resolver := watch.NewScopeResolver(next)
 	factsByRepo := map[string]watch.RepoFacts{}
+	invRepoByKey := map[string]WatchRepo{}
 	inScopeNext := map[string]bool{}
 	seen := map[string]bool{}
 	for _, row := range inv.Repos {
 		key := store.RepoKey(row.Name)
 		seen[key] = true
 		factsByRepo[key] = row.facts
+		invRepoByKey[key] = row
 		scope := resolver.Resolve(row.Name, row.facts)
 		inScopeNext[key] = scope.InScope
 		if row.InScope && !scope.InScope {
@@ -271,6 +272,35 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 			}
 		}
 	}
+	// Verify scan completeness per in-scope repo and across the whole candidate scope.
+	// Only set UnknownCountsKnown=true when every in-scope repo has a fresh successful
+	// scan with known OpenCount matching the open PRs present in s.openPRs, and no
+	// watch.owners remain undiscovered.
+	allComplete := len(p.UnknownOwners) == 0
+	for repoKey, inScope := range inScopeNext {
+		if !inScope {
+			continue
+		}
+		row, hasInv := invRepoByKey[repoKey]
+		freshScanned := hasInv && row.Scan == "success" && !row.Stale && row.OpenCount != nil
+		rp := repoHitsByKey[repoKey]
+		if !freshScanned {
+			allComplete = false
+			continue
+		}
+		if *row.OpenCount == 0 && rp == nil {
+			rp = &WatchRepoPreview{Name: row.Name, Complete: true}
+			repoHitsByKey[repoKey] = rp
+			continue
+		}
+		if rp != nil && rp.OpenPRs == *row.OpenCount {
+			rp.Complete = true
+		} else {
+			allComplete = false
+		}
+	}
+	p.UnknownCountsKnown = allComplete
+
 	if len(repoHitsByKey) > 0 {
 		p.RepoHits = make([]WatchRepoPreview, 0, len(repoHitsByKey))
 		for _, k := range slices.Sorted(maps.Keys(repoHitsByKey)) {

@@ -456,6 +456,15 @@ func (m *Model) renderConfigNotices(c *ui.Context, pal palette, notices []store.
 			legacy = append(legacy, notice)
 		case store.NoticeInvalidRepoPattern:
 			ui.Text(c, fmt.Sprintf(m.Text("noticeInvalidRepoPattern"), notice.Field, notice.Value)).TextColor(pal.TextMuted).FontSize(12)
+		case store.NoticeLegacyInheritExcluded:
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
+				ui.Text(c, fmt.Sprintf(m.Text("noticeLegacyInheritExcluded"), notice.Value)).FontSize(12).TextColor(pal.Warning)
+				ui.Row(c).Children(func() {
+					if uiButtonSmall(c, m.Text("pickerLocate"), btnSecondary).Clicked() {
+						m.openRepoList(notice.Value)
+					}
+				})
+			})
 		}
 	}
 	if len(legacy) == 0 {
@@ -488,13 +497,6 @@ func (m *Model) renderConfigNotices(c *ui.Context, pal palette, notices []store.
 					ui.Row(c).Children(func() {
 						if uiButtonSmall(c, m.Text("noticeRepairRoutes"), btnSecondary).Clicked() {
 							m.repoTab = reposRoutes
-						}
-					})
-				case store.NoticeLegacyInheritExcluded:
-					ui.Text(c, fmt.Sprintf(m.Text("noticeLegacyInheritExcluded"), notice.Value)).FontSize(12).TextColor(pal.Warning)
-					ui.Row(c).Children(func() {
-						if uiButtonSmall(c, m.Text("pickerLocate"), btnSecondary).Clicked() {
-							m.openRepoList(notice.Value)
 						}
 					})
 				}

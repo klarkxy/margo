@@ -5,6 +5,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -596,4 +597,108 @@ func TestInvalidRepoNameFollowDiscoveryDoesNotPanicOrDeleteBaseline(t *testing.T
 	}
 	// Rendering next frame must not panic even with out-of-bounds guard in repoNameRepair.
 	v.Frame()
+}
+
+func TestCaseCRound4TrayFixes(t *testing.T) {
+	// 1. sameWatchConfirmationScope ignores volatile SnapshotVersion and RuleHits.
+	a := api.WatchPreview{
+		Revision: "r1", InventoryVersion: "inv.1", SnapshotVersion: 1, Login: "bot",
+		Added: []string{"o/a"}, RequiresConfirmation: true,
+		RuleHits: []api.WatchRuleHit{{Index: 0, OpenPRs: 1}},
+	}
+	b := a
+	b.SnapshotVersion = 99
+	b.RuleHits = []api.WatchRuleHit{{Index: 0, OpenPRs: 5}}
+	if !sameWatchConfirmationScope(a, b) {
+		t.Fatal("sameWatchConfirmationScope should ignore volatile SnapshotVersion/RuleHits")
+	}
+	b.Added = []string{"o/a", "o/b"}
+	if sameWatchConfirmationScope(a, b) {
+		t.Fatal("sameWatchConfirmationScope should detect Added repo change")
+	}
+
+	// 2. sampleScope wires ActiveGitHubUser fallback, runPreviewReqIdx, and runPreviewPosted.
+	cfg := store.DefaultConfig()
+	cfg.Routes = []store.RouteConfig{
+		{Name: "req", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview, Model: "p/req"},
+	}
+	m, _ := discoveryT10Fixture(t, cfg, nil)
+	m.mu.Lock()
+	m.configSnap.ActiveGitHubUser = "active-bot"
+	m.mu.Unlock()
+	m.runPreviewRepo = "o/r"
+	m.runPreviewAuthor = "alice"
+	m.runPreviewReqIdx = 1 // requested
+	sc := m.sampleScope()
+	if sc.Me != "active-bot" || !sc.ReviewersKnown || !slices.Equal(sc.RequestedReviewers, []string{"active-bot"}) {
+		t.Fatalf("sampleScope requested = %+v", sc)
+	}
+	m.runPreviewReqIdx = 2 // explicitly not requested
+	m.runPreviewPosted = true
+	sc = m.sampleScope()
+	if !sc.ReviewersKnown || len(sc.RequestedReviewers) != 0 || !sc.HasPostedDraft {
+		t.Fatalf("sampleScope not-requested+posted = %+v", sc)
+	}
+
+	// 3. NoticeLegacyInheritExcluded renders even when legacy path notices are empty.
+	m.configNotices = []store.ConfigNotice{{Field: "repos", Code: store.NoticeLegacyInheritExcluded, Value: "ext/old"}}
+	m.SetActivePage(PageRepos)
+	m.repoTab = reposList
+	v := ui.NewTester(m.View, 1164, 900)
+	v.Frame()
+	wantNotice := fmt.Sprintf(m.Text("noticeLegacyInheritExcluded"), "ext/old")
+	if !v.HasText(wantNotice) {
+		t.Fatalf("expected NoticeLegacyInheritExcluded %q to render without legacy path notices: %q", wantNotice, v.Texts())
+	}
+
+	// 4. Staged vs excluded post-add prompt + modeLabel("") wording.
+	if got := m.modeLabel(""); got != m.Text("repoOwnerDiscoveredMode") || got == "自动发现轮询" {
+		t.Fatalf("modeLabel(\"\") = %q", got)
+	}
+	m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{Name: "new/staged", Watch: true, WatchMode: store.RepoWatchInclude})
+	m.justAddedRepo = "new/staged"
+	v.Frame()
+	wantStaged := fmt.Sprintf(m.Text("repoPostAddPromptStaged"), "new/staged")
+	if !v.HasText(wantStaged) {
+		t.Fatalf("expected staged post-add copy %q, got %q", wantStaged, v.Texts())
+	}
+	m.cfgForm.Repos[len(m.cfgForm.Repos)-1].SetWatchMode(store.RepoWatchExclude)
+	v.Frame()
+	if m.justAddedRepo != "" {
+		t.Fatalf("expected justAddedRepo cleared after switching to exclude, got %q", m.justAddedRepo)
+	}
+
+	// 5. Collapsing and re-expanding "+ New rule" preserves chosen Model-only ("") action.
+	m.repoTab = reposRoutes
+	m.routeAddOpen = true
+	m.cfgForm.NewRouteAction = ""
+	v.Frame()
+	if err := v.Click("+ " + m.Text("ruleAddToggleNew")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if err := v.Click("+ " + m.Text("ruleAddToggleNew")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if m.cfgForm.NewRouteAction != "" {
+		t.Fatalf("collapsing/re-expanding new rule reset model-only action to %q", m.cfgForm.NewRouteAction)
+	}
+
+	// 6. ruleRoleChipsEditor strips negated !CONTRIBUTOR when clicking CONTRIBUTOR.
+	authors := []string{"!CONTRIBUTOR"}
+	vRole := ui.NewTester(func(c *ui.Context) {
+		m.ruleRoleChipsEditor(c, pal(c), &authors, false)
+	}, 900, 300)
+	vRole.Frame()
+	if !vRole.HasText("!" + m.roleLabel("CONTRIBUTOR")) {
+		t.Fatalf("expected negated role chip visible: %q", vRole.Texts())
+	}
+	if err := vRole.Click(m.roleLabel("CONTRIBUTOR")); err != nil {
+		t.Fatal(err)
+	}
+	vRole.Frame()
+	if !slices.Equal(authors, []string{"CONTRIBUTOR"}) {
+		t.Fatalf("clicking positive role did not strip negated token: %v", authors)
+	}
 }

@@ -297,8 +297,10 @@ func ReadPRFacts(dir string, key PRKey) (tracked, hasPostedDraft bool, err error
 	if err != nil {
 		return false, false, err
 	}
-	for _, d := range doc.Drafts {
-		if d.Reply == nil && d.Status == store.DraftPosted {
+	for i := range doc.Drafts {
+		normalizeBookDraftStatus(&doc.Drafts[i])
+		d := doc.Drafts[i]
+		if d.Reply == nil && (d.Status == store.DraftPosted || d.Posted != nil) {
 			hasPostedDraft = true
 			break
 		}

@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -136,5 +138,14 @@ func TestPRStrictReadsTrackedPostedFactsWithoutMutatingState(t *testing.T) {
 	}
 	if captured[1].HasPostedDraft || !captured[1].HasPostedDraftKnown {
 		t.Fatalf("untracked posted PR #2 req = %+v, want HasPostedDraft=false Known=true", captured[1])
+	}
+
+	// PR #3: Legacy PRDoc where Posted!=nil but Status was empty must still be recognized.
+	legacyJSON := `{"repo":"o/r","number":3,"tracked":true,"drafts":[{"id":"legacy-3","owner":"o","repo":"r","number":3,"head_sha":"h3","posted":{"review_id":99}}]}`
+	if err := os.WriteFile(filepath.Join(stateDir, "prs", "o~r~3.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if tracked, posted, err := state.ReadPRFacts(stateDir, state.NewPRKey("o", "r", 3)); err != nil || !tracked || !posted {
+		t.Fatalf("legacy posted draft ReadPRFacts = (%v,%v,%v), want (true,true,nil)", tracked, posted, err)
 	}
 }

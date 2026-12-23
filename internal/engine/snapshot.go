@@ -3,6 +3,7 @@ package engine
 import (
 	"slices"
 
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 )
 
@@ -88,7 +89,7 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 	view.Action = pr.decision.Action
 	view.Reason = pr.decision.Reason
 	view.RuleReason = pr.decision.RuleReason
-	if pr.decision.MatchedRuleIndex >= 0 {
+	if pr.decision.MatchedRuleIndex >= 0 && (pr.decision.RuleReason == policy.ReasonRuleReview || pr.decision.RuleReason == policy.ReasonRuleSkip) {
 		idx := pr.decision.MatchedRuleIndex
 		view.MatchedRuleIndex = &idx
 		view.MatchedRuleName = pr.decision.MatchedRuleName

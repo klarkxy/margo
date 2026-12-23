@@ -170,6 +170,8 @@ func (m *Model) openRepoList(query string) {
 type routePreviewState struct {
 	runPreviewRepo, runPreviewAuthor string
 	runPreviewRoleIdx                int
+	runPreviewReqIdx                 int
+	runPreviewPosted                 bool
 	previewOpen, previewDetails      bool
 }
 

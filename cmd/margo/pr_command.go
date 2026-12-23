@@ -97,9 +97,11 @@ func runPRContext(parent context.Context, args []string) int {
 	defer stop()
 	if req.SnapshotBackend == "layerfs-strict" {
 		gitx.SetGitHubUser(cfg.GitHub.User)
-		// Populate HasPostedDraft and Me from the running service (per-PR view)
-		// or read-only local PR state so who: requested rules stay accurate
-		// beyond the newest 200 drafts and without matching untracked drafts.
+		// Populate HasPostedDraft from the running service (per-PR view) or
+		// read-only local PR state so who: requested rules stay accurate beyond
+		// the newest 200 drafts and without matching untracked drafts. Keep Me
+		// scoped to local config / local GitHub client VerifyIdentity instead of
+		// borrowing the daemon's active identity.
 		prKey := state.NewPRKey(owner, repo, number)
 		hasPostedResolved := false
 		if client, derr := api.DiscoverContext(ctx); derr == nil {
@@ -107,14 +109,6 @@ func runPRContext(parent context.Context, args []string) int {
 				req.HasPostedDraft = pv.Tracked && *pv.HasPostedDraft
 				req.HasPostedDraftKnown = true
 				hasPostedResolved = true
-			}
-			if cfgSnap, cerr := client.Config(ctx); cerr == nil && strings.TrimSpace(cfgSnap.ActiveGitHubUser) != "" {
-				req.Me = strings.TrimSpace(cfgSnap.ActiveGitHubUser)
-			}
-			if req.Me == "" {
-				if login, ierr := client.GitHubIdentity(ctx); ierr == nil && strings.TrimSpace(login) != "" {
-					req.Me = strings.TrimSpace(login)
-				}
 			}
 		}
 		if !hasPostedResolved {

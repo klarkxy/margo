@@ -162,14 +162,22 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	if me == "" {
 		me = strings.TrimSpace(cfg.GitHub.User)
 	}
+	repoName := scope.RepoName
+	if repoName == "" && scope.Repo != nil {
+		repoName = scope.Repo.Name
+	}
+	author := scope.Author
+	if author == "" && scope.Person != nil {
+		author = scope.Person.Login
+	}
 	runScope := RunScope{
 		Repo:               scope.Repo,
 		RepoIndex:          scope.RepoIndex,
 		Person:             scope.Person,
 		PersonIndex:        scope.PersonIndex,
-		RepoName:           scope.RepoName,
+		RepoName:           repoName,
 		RepoPath:           scope.RepoPath,
-		Author:             scope.Author,
+		Author:             author,
 		AuthorAssociation:  scope.AuthorAssociation,
 		Me:                 me,
 		ReviewersKnown:     scope.ReviewersKnown,
@@ -260,11 +268,11 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	wadd("watch.interval", watch.Interval.String(), cfg.Watch.Interval != "", cfg.Watch.Interval)
 	wadd("watch.owners", strings.Join(cfg.Watch.Owners, ","), cfg.Watch.Owners != nil, strings.Join(cfg.Watch.Owners, ","))
-	if scope.RepoName != "" || scope.RepoPath != "" || scope.Author != "" || scope.AuthorAssociation != "" || scope.ReviewersKnown || scope.HasPostedDraft || me != "" {
+	if repoName != "" || scope.RepoPath != "" || author != "" || scope.AuthorAssociation != "" || scope.ReviewersKnown || scope.HasPostedDraft || me != "" {
 		routeCtx := RouteContext{
-			RepoName:           scope.RepoName,
+			RepoName:           repoName,
 			RepoPath:           scope.RepoPath,
-			Author:             scope.Author,
+			Author:             author,
 			AuthorAssociation:  scope.AuthorAssociation,
 			Me:                 me,
 			ReviewersKnown:     scope.ReviewersKnown,
@@ -272,13 +280,13 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 			HasPostedDraft:     scope.HasPostedDraft,
 		}
 		routes := EffectiveRoutes(cfg)
+		hasRuleAutoPost := slices.ContainsFunc(routes, func(r RouteConfig) bool { return r.AutoPost != nil })
 		unknownCode, unknownNote := explainMissingRuleInput(routes, routeCtx)
 		if unknownCode != "" {
 			out = append(out,
 				EffectiveSetting{Key: "review.decision", Value: "unknown", Source: unknownCode, Note: unknownNote},
 				EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: unknownCode},
 			)
-			hasRuleAutoPost := slices.ContainsFunc(routes, func(r RouteConfig) bool { return r.AutoPost != nil })
 			if hasRuleAutoPost {
 				add("review.auto_post", "unknown", unknownCode, "")
 			} else {
@@ -287,6 +295,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 			}
 		} else {
 			decision := EvaluateReviewRules(routes, routeCtx)
+			undecidedSource := ""
 			switch decision.State {
 			case RuleEvalMatched:
 				reason := "rule_review"
@@ -302,14 +311,16 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 					EffectiveSetting{Key: "review.rule", Value: ruleLabel, Source: RouteExplainLabel(decision.Index, decision.Route), Note: reason},
 				)
 			case RuleEvalIdentityUnknown:
+				undecidedSource = "identity_unknown"
 				out = append(out,
-					EffectiveSetting{Key: "review.decision", Value: "unknown", Source: "identity_unknown", Note: "pass --me or configure github.user to evaluate who conditions"},
-					EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: "identity_unknown"},
+					EffectiveSetting{Key: "review.decision", Value: "unknown", Source: undecidedSource, Note: "pass --me or configure github.user to evaluate who conditions"},
+					EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: undecidedSource},
 				)
 			case RuleEvalReviewersUnknown:
+				undecidedSource = "reviewers_unknown"
 				out = append(out,
-					EffectiveSetting{Key: "review.decision", Value: "unknown", Source: "reviewers_unknown", Note: "pass --requested to evaluate who: requested conditions"},
-					EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: "reviewers_unknown"},
+					EffectiveSetting{Key: "review.decision", Value: "unknown", Source: undecidedSource, Note: "pass --requested to evaluate who: requested conditions"},
+					EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: undecidedSource},
 				)
 			default:
 				out = append(out,
@@ -317,17 +328,21 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 					EffectiveSetting{Key: "review.rule", Value: "(none)", Source: "no_rule_matched", Note: "no_rule_matched"},
 				)
 			}
-			autoPostVal, autoPostSrc := cfg.EffectiveAutoPostFor(routeCtx)
-			add("review.auto_post", strconv.FormatBool(autoPostVal), autoPostSrc, "")
+			if undecidedSource != "" && hasRuleAutoPost {
+				add("review.auto_post", "unknown", undecidedSource, "")
+			} else {
+				autoPostVal, autoPostSrc := cfg.EffectiveAutoPostFor(routeCtx)
+				add("review.auto_post", strconv.FormatBool(autoPostVal), autoPostSrc, "")
+			}
 		}
 	}
-	if scope.RepoName != "" {
-		ids := RepoIndices(cfg, scope.RepoName)
+	if repoName != "" {
+		ids := RepoIndices(cfg, repoName)
 		add("repo.indices", fmt.Sprint(ids), "repos", "")
 		mode, source := "owner", "default"
 		switch len(ids) {
 		case 0:
-			owner, _, _ := strings.Cut(scope.RepoName, "/")
+			owner, _, _ := strings.Cut(repoName, "/")
 			if cfg.Watch.HasOwner(owner) {
 				mode = "owner"
 				source = "watch.owners"
@@ -339,7 +354,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 			repo := cfg.Repos[ids[0]]
 			mode = repo.EffectiveWatchMode()
 			if mode == "" {
-				owner, _, _ := strings.Cut(scope.RepoName, "/")
+				owner, _, _ := strings.Cut(repoName, "/")
 				if cfg.Watch.HasOwner(owner) {
 					mode = "owner"
 					source = "watch.owners"

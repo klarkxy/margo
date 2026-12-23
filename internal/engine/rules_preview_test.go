@@ -7,6 +7,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -105,6 +106,7 @@ func TestPreviewWatchCountsUnknownReviewersSeparately(t *testing.T) {
 	cfg.Routes = []store.RouteConfig{
 		{Name: "requested", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview},
 	}
+	open2 := 2
 	snap := Snapshot{
 		Me:     "klarkxy",
 		config: cfg,
@@ -113,7 +115,7 @@ func TestPreviewWatchCountsUnknownReviewersSeparately(t *testing.T) {
 			ConfigRevision:   "rev.1",
 			Login:            "klarkxy",
 			State:            "complete",
-			Repos:            []WatchRepo{{Name: "o/r", InScope: true, WatchMode: store.RepoWatchInclude, Scan: "success"}},
+			Repos:            []WatchRepo{{Name: "o/r", InScope: true, WatchMode: store.RepoWatchInclude, Scan: "success", OpenCount: &open2}},
 		},
 		openPRs: []previewPR{
 			{Repo: "o/r", Author: "alice", AuthorAssociation: "CONTRIBUTOR", ReviewersKnown: false},
@@ -146,11 +148,20 @@ func TestPreviewWatchPerRuleUnknownIsolationAndModelOnlyUnknown(t *testing.T) {
 		{Name: "req-a", Repos: []string{"orgA/*"}, Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview},
 		{Name: "skip-bots-b", Repos: []string{"orgB/*"}, Authors: []string{"@*bot*"}, Action: store.RouteActionSkip},
 	}
+	open1, open3 := 1, 3
 	snap := Snapshot{
 		Version: 42,
 		Me:      "klarkxy",
 		config:  cfg,
-		Watch:   WatchInventory{ConfigRevision: "rev.1", InventoryVersion: "inv.1", Login: "klarkxy"},
+		Watch: WatchInventory{
+			ConfigRevision:   "rev.1",
+			InventoryVersion: "inv.1",
+			Login:            "klarkxy",
+			Repos: []WatchRepo{
+				{Name: "orgA/a", InScope: true, WatchMode: store.RepoWatchInclude, Scan: "success", OpenCount: &open1},
+				{Name: "orgB/b", InScope: true, WatchMode: store.RepoWatchInclude, Scan: "success", OpenCount: &open3},
+			},
+		},
 		openPRs: []previewPR{
 			{Repo: "orgA/a", Author: "alice", AuthorAssociation: "CONTRIBUTOR", ReviewersKnown: false},
 			{Repo: "orgB/b", Author: "ci-bot", AuthorAssociation: "NONE", ReviewersKnown: false},
@@ -184,5 +195,51 @@ func TestPreviewWatchPerRuleUnknownIsolationAndModelOnlyUnknown(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"unknown_counts_known":true`) || !strings.Contains(string(data), `"unknown_prs":0`) {
 		t.Fatalf("expected explicit unknown fields in JSON: %s", data)
+	}
+}
+
+func TestPreviewWatchUnknownCountsFalseWhenUnscannedAndZeroValueDecisionHidesRuleIndex(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{
+		{Name: "orgA/scanned-empty", WatchMode: store.RepoWatchInclude},
+		{Name: "orgA/pending", WatchMode: store.RepoWatchInclude},
+	}
+	cfg.Routes = []store.RouteConfig{{Name: "all", Action: store.RouteActionReview}}
+	zero := 0
+	snap := Snapshot{
+		Me:     "klarkxy",
+		config: cfg,
+		Watch: WatchInventory{
+			ConfigRevision:   "rev.1",
+			InventoryVersion: "inv.1",
+			Login:            "klarkxy",
+			Repos: []WatchRepo{
+				{Name: "orgA/scanned-empty", InScope: true, WatchMode: store.RepoWatchInclude, Scan: "success", OpenCount: &zero},
+				{Name: "orgA/pending", InScope: true, WatchMode: store.RepoWatchInclude, Scan: "pending"},
+			},
+		},
+	}
+	p, err := snap.PreviewWatch(cfg, "rev.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.UnknownCountsKnown {
+		t.Fatalf("expected UnknownCountsKnown=false while orgA/pending is unscanned, got %+v", p)
+	}
+	if len(p.RepoHits) != 1 || p.RepoHits[0].Name != "orgA/scanned-empty" || !p.RepoHits[0].Complete || p.RepoHits[0].OpenPRs != 0 {
+		t.Fatalf("expected scanned-empty RepoHit with Complete=true, got %+v", p.RepoHits)
+	}
+
+	// Zero-value policy.Decision must NOT expose MatchedRuleIndex=0 as rule #1.
+	h := newHarness(t)
+	h.start()
+	defer h.stop()
+	pr := &prState{
+		key:      state.NewPRKey("o", "r", 9),
+		decision: policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed},
+	}
+	view := h.engine.buildPRView(pr)
+	if view.MatchedRuleIndex != nil || view.MatchedRuleName != "" {
+		t.Fatalf("zero-value decision leaked MatchedRuleIndex: %+v", view)
 	}
 }

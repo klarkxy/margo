@@ -754,15 +754,30 @@ func (m *Model) resolveRoutePreview(cfg store.Config) (runPreview, error) {
 func (m *Model) sampleScope() store.RunScope {
 	me := strings.TrimSpace(m.discoverySnapshot().inventory.Login)
 	if me == "" {
+		m.mu.Lock()
+		me = strings.TrimSpace(m.configSnap.ActiveGitHubUser)
+		m.mu.Unlock()
+	}
+	if me == "" {
 		me = strings.TrimSpace(m.cfgBase.GitHub.User)
 	}
 	scope := store.RunScope{
-		RepoName: m.runPreviewRepo,
-		Author:   m.runPreviewAuthor,
-		Me:       me,
+		RepoName:       m.runPreviewRepo,
+		Author:         m.runPreviewAuthor,
+		Me:             me,
+		HasPostedDraft: m.runPreviewPosted,
 	}
 	if i := m.runPreviewRoleIdx - 1; i >= 0 && i < len(knownRoles) {
 		scope.AuthorAssociation = knownRoles[i]
+	}
+	switch m.runPreviewReqIdx {
+	case 1:
+		scope.ReviewersKnown = true
+		if me != "" {
+			scope.RequestedReviewers = []string{me}
+		}
+	case 2:
+		scope.ReviewersKnown = true
 	}
 	return scope
 }
@@ -806,6 +821,20 @@ func (m *Model) runPreviewRows(p runPreview) []previewRow {
 	}
 }
 
+func (m *Model) previewUsesRequested() bool {
+	if m.runPreviewReqIdx != 0 || m.runPreviewPosted {
+		return true
+	}
+	for _, r := range m.previewRoutes(m.cfgForm.Routes) {
+		for _, w := range r.Who {
+			if strings.TrimPrefix(strings.TrimSpace(w), "!") == store.RouteWhoRequested {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (m *Model) runPreviewInputs(c *ui.Context, pal palette, roleKey string) {
 	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
 		uiField(c, m.Text("runPreviewRepo"), &m.runPreviewRepo, "owner/repo")
@@ -829,6 +858,24 @@ func (m *Model) runPreviewInputs(c *ui.Context, pal palette, roleKey string) {
 		ui.Text(c, m.Text("runPreviewRole")).FontSize(12).Bold().TextColor(pal.TextMuted)
 		uiSegmented(c, &m.runPreviewRoleIdx, roleLabels, roleKey)
 	})
+	if m.previewUsesRequested() {
+		if m.runPreviewReqIdx < 0 || m.runPreviewReqIdx > 2 {
+			m.runPreviewReqIdx = 0
+		}
+		ui.Column(c).FillWidth().Gap(5).Children(func() {
+			ui.Text(c, m.Text("runPreviewRequested")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+				uiSegmented(c, &m.runPreviewReqIdx, []string{
+					m.Text("runPreviewUnspecified"),
+					m.Text("runPreviewRequestedYes"),
+					m.Text("runPreviewRequestedNo"),
+				}, roleKey+":req")
+				if uiButtonChoice(c, m.Text("runPreviewPostedDraft"), m.runPreviewPosted).Clicked() {
+					m.runPreviewPosted = !m.runPreviewPosted
+				}
+			})
+		})
+	}
 
 }
 
@@ -1077,6 +1124,24 @@ func (m *Model) routeInspectSamples(c *ui.Context, pal palette, choices routeCho
 			}
 		}
 	})
+	if m.previewUsesRequested() {
+		if m.runPreviewReqIdx < 0 || m.runPreviewReqIdx > 2 {
+			m.runPreviewReqIdx = 0
+		}
+		ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Wrap().Children(func() {
+			ui.Text(c, m.Text("runPreviewRequested")).FontSize(12).TextColor(pal.TextMuted)
+			reqLabels := []string{m.Text("runPreviewUnspecified"), m.Text("runPreviewRequestedYes"), m.Text("runPreviewRequestedNo")}
+			for idx, label := range reqLabels {
+				idx := idx
+				if uiButtonChoice(c, label, m.runPreviewReqIdx == idx).Clicked() {
+					m.runPreviewReqIdx = idx
+				}
+			}
+			if uiButtonChoice(c, m.Text("runPreviewPostedDraft"), m.runPreviewPosted).Clicked() {
+				m.runPreviewPosted = !m.runPreviewPosted
+			}
+		})
+	}
 }
 
 // routeInspectPanel shows the shared sample and the resolver's per-field
@@ -1128,9 +1193,6 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 				}
 				if uiButtonSmall(c, "+ "+m.Text("ruleAddToggleNew"), btnPrimary).Clicked() {
 					m.routeAddOpen = !m.routeAddOpen
-					if m.routeAddOpen && m.cfgForm.NewRouteAction == "" && !routeHasOverrides(m.cfgForm.newRouteDraft()) {
-						m.cfgForm.NewRouteAction = store.RouteActionReview
-					}
 					if !m.routeAddOpen {
 						delete(m.routeEditing, "route-new:advanced")
 						delete(m.routeEditing, "route-new:inspect")

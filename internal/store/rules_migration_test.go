@@ -723,3 +723,59 @@ func TestExplainConfigOutputsReviewDecisionWhenOnlyMeSet(t *testing.T) {
 		t.Fatalf("expected author_unknown for --me only, got %+v", byKey["review.decision"])
 	}
 }
+
+func TestEffectiveRoutesReplacesMigratedFallbackWhenLegacyWatchSet(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Routes = []RouteConfig{
+		{Name: "model-only", Repos: []string{"acme/*"}, Model: "fast"},
+		{Name: "default", Who: []string{RouteWhoMe}, Authors: []string{"OWNER", "MEMBER", "COLLABORATOR"}, Action: RouteActionReview},
+	}
+	// Editing legacy watch.who to "requested" must replace the old migrated default
+	// fallback rule instead of being shadowed by it.
+	cfg.Watch.Who = "requested"
+	eff := EffectiveRoutes(cfg)
+	if len(eff) != 2 || len(eff[1].Who) != 1 || eff[1].Who[0] != RouteWhoRequested {
+		t.Fatalf("EffectiveRoutes shadowed legacy edit: %+v", eff)
+	}
+	// Legacy deny-all watch.authors=[] must remove the old migrated default rule too.
+	cfg.Watch.Who = ""
+	cfg.Watch.Authors = []string{}
+	eff = EffectiveRoutes(cfg)
+	if len(eff) != 1 || eff[0].Name != "model-only" {
+		t.Fatalf("EffectiveRoutes kept old default under legacy deny-all: %+v", eff)
+	}
+}
+
+func TestExplainConfigRepoPersonFallbackAndUnknownAutoPost(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Repos = []RepoConfig{{Name: "acme/app", WatchMode: RepoWatchInclude}}
+	cfg.People = []PersonConfig{{Login: "alice"}}
+	cfg.Routes = []RouteConfig{
+		{Name: "req-ap", Repos: []string{"acme/app"}, Who: []string{RouteWhoRequested}, Action: RouteActionReview, AutoPost: boolPtr(true)},
+		{Name: "alice-rule", Repos: []string{"acme/app"}, Authors: []string{"@alice"}, Action: RouteActionReview, AutoPost: boolPtr(false)},
+	}
+
+	// Passing only Scope.Repo and Scope.Person (empty RepoName/Author) must still
+	// evaluate routes using Repo.Name and Person.Login, and report auto_post=unknown
+	// under reviewers_unknown when a rule sets AutoPost!=nil.
+	rows, err := ExplainConfig(cfg, ExplainScope{
+		Repo:        &cfg.Repos[0],
+		RepoIndex:   0,
+		Person:      &cfg.People[0],
+		PersonIndex: 0,
+		Me:          "bot",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]EffectiveSetting{}
+	for _, r := range rows {
+		byKey[r.Key] = r
+	}
+	if byKey["review.decision"].Value != "unknown" || byKey["review.decision"].Source != "reviewers_unknown" {
+		t.Fatalf("expected reviewers_unknown via Repo/Person fallback, got %+v", byKey["review.decision"])
+	}
+	if byKey["review.auto_post"].Value != "unknown" || byKey["review.auto_post"].Source != "reviewers_unknown" {
+		t.Fatalf("expected review.auto_post=unknown under reviewers_unknown, got %+v", byKey["review.auto_post"])
+	}
+}
