@@ -23,6 +23,7 @@ import (
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 const checkpointFormatVersion = 1
@@ -212,7 +213,7 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, gro
 	}
 	// Version the identity separately from the persisted checkpoint layout.
 	writePart("v4")
-	writeToolContract(writePart, opts.executor != nil)
+	writeToolContract(writePart)
 	if in := opts.Input; in != nil {
 		writePart("input")
 		if s := in.Snapshot; s != nil && s.GitDir == "" {
@@ -327,7 +328,6 @@ func writeCheckpointDiff(writePart func(string), set *diff.Set) {
 }
 
 type checkpointCoordinator struct {
-	ptcGrowth            map[string]ptcSize
 	outputs              *agent.OutputStore
 	retained             map[string]agent.ResultSource
 	discussionIncomplete func() bool
@@ -338,15 +338,20 @@ type checkpointCoordinator struct {
 	closed               bool
 }
 
+func writeToolContract(write func(string)) {
+	catalog := tools.All(tools.Env{Outputs: &agent.OutputStore{}})
+	write("native")
+	for _, t := range catalog {
+		write(t.Name())
+		write(t.Description())
+		write(string(t.Schema()))
+	}
+}
+
 func newCheckpointCoordinator(store *CheckpointStore, key, endpoint string, fresh bool) *checkpointCoordinator {
 	if store == nil {
 		return nil
 	}
-	return openCheckpoint(store, key, endpoint, fresh)
-}
-
-// openCheckpoint also supports a memory-only PTC review with a nil store.
-func openCheckpoint(store *CheckpointStore, key, endpoint string, fresh bool) *checkpointCoordinator {
 	if fresh {
 		_ = store.Delete(key)
 	}
@@ -418,7 +423,6 @@ func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int,
 	var resume *agent.TurnCheckpoint
 	if existing, ok := c.cp.InProgressAgents[agentName]; ok && existing.ValidFor(strings.TrimSpace(endpoint), baseHistoryLen) {
 		copyCP := existing
-		copyCP.PTC = nil // Private values are restored only through beginPTC.
 		copyCP.Messages = agent.CloneMessagesWithCacheMarks(existing.Messages, existing.CacheMarks)
 		resume = &copyCP
 	}
@@ -430,7 +434,6 @@ func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int,
 		if c.closed {
 			return
 		}
-		next.PTC = nil
 		c.cp.InProgressAgents[agentName] = next
 		c.persistLocked()
 	}

@@ -278,7 +278,7 @@ func TestWatchServiceReadPreviewAndRefresh(t *testing.T) {
 
 func TestWatchTransportGuards(t *testing.T) {
 	f := newAPIFixture(t)
-	for _, path := range []string{"/api/watch/preview", "/api/watch/refresh"} {
+	for _, path := range []string{"/api/watch/preview", "/api/watch/refresh", "/api/watch/invitations/accept"} {
 		if f.request(t, "POST", path, "", f.addr, "{}").Code != 401 {
 			t.Fatal("missing auth")
 		}
@@ -300,5 +300,52 @@ func TestWatchTransportGuards(t *testing.T) {
 		if !errors.As(err, &failure) || failure.Status != status {
 			t.Fatalf("status %d became %v", status, err)
 		}
+	}
+}
+
+func TestAcceptRepoInvitationEndpoint(t *testing.T) {
+	var patched atomic.Int32
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user/repository_invitations":
+			fmt.Fprint(w, `[{"id":99,"repository":{"full_name":"klarkxy/novel-net","private":true},"html_url":"https://github.com/klarkxy/novel-net/invitations"}]`)
+		case r.Method == http.MethodPatch && r.URL.Path == "/user/repository_invitations/99":
+			patched.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghServer.Close()
+
+	f := newAPIFixture(t)
+	f.backend.GitHub = &gh.Client{BaseURL: ghServer.URL, HTTP: ghServer.Client()}
+
+	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"bad"}`); r.Code != 400 {
+		t.Fatalf("bad repo: %d %s", r.Code, r.Body)
+	}
+	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"klarkxy/missing"}`); r.Code != 404 || !strings.Contains(r.Body.String(), `"code":"invitation_not_found"`) {
+		t.Fatalf("missing invite: %d %s", r.Code, r.Body)
+	}
+	r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"klarkxy/novel-net"}`)
+	var out AcceptInvitationResult
+	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &out) != nil || out.Repo != "klarkxy/novel-net" || patched.Load() != 1 {
+		t.Fatalf("accept: %d %s (patched=%d)", r.Code, r.Body, patched.Load())
+	}
+
+	rateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "45")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"message":"secondary rate limit"}`)
+	}))
+	defer rateSrv.Close()
+	f.backend.GitHub = &gh.Client{BaseURL: rateSrv.URL, HTTP: rateSrv.Client()}
+	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"klarkxy/novel-net"}`); r.Code != 429 || !strings.Contains(r.Body.String(), `"retry_after":45`) {
+		t.Fatalf("rate limit: %d %s", r.Code, r.Body)
+	}
+
+	f.backend.GitHub = nil
+	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"klarkxy/novel-net"}`); r.Code != 503 {
+		t.Fatalf("no github client: %d %s", r.Code, r.Body)
 	}
 }

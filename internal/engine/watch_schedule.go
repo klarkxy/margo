@@ -103,6 +103,34 @@ func (e *Engine) refreshMode() string {
 	return "full"
 }
 
+// ForceRefreshWatch always guarantees a fresh discovery and access check runs
+// after the call, even when a poll is already in flight.
+func (e *Engine) ForceRefreshWatch(ctx context.Context) (WatchRefresh, error) {
+	if e.Snapshot().Readiness != "ready" {
+		return WatchRefresh{}, ErrStopped
+	}
+	return callActor(e, ctx, func() (WatchRefresh, error) {
+		if e.recoveryFailed {
+			return WatchRefresh{}, ErrStopped
+		}
+		d := &e.discovery
+		if d.refresh.State == "queued" && d.refresh.RefreshID != "" {
+			d.force = true
+			d.refresh.Mode = e.refreshMode()
+			out := d.refresh
+			out.Coalesced = true
+			if !e.polling {
+				e.kickPoll(e.bgCtx)
+			}
+			return out, nil
+		}
+		d.refresh = WatchRefresh{RefreshID: newRequestID(e.clock.Now()), Mode: e.refreshMode(), State: "queued"}
+		e.queueDiscovery()
+		e.publishSnapshot("")
+		return d.refresh, nil
+	})
+}
+
 func (e *Engine) RefreshWatch(ctx context.Context) (WatchRefresh, error) {
 	if e.Snapshot().Readiness != "ready" {
 		return WatchRefresh{}, ErrStopped

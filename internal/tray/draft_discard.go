@@ -108,7 +108,7 @@ func (m *Model) discardDialog(c *ui.Context) {
 			if working {
 				ui.Text(c, m.Text("discardDraftWorking")).TextColor(pal.Text)
 			} else if err := m.ActionError(); err != nil {
-				ui.Text(c, firstLine(err.Error())).TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
+				ui.Text(c, m.formatActionError(err)).TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
 			}
 			ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
 				ui.Spacer(c)

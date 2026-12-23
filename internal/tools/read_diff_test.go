@@ -3,20 +3,15 @@ package tools
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"iter"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/ptc"
-	"github.com/klarkxy/margo/internal/ptcworker"
-	"github.com/klarkxy/margo/internal/readlimit"
 )
 
 func sampleDiffFile(path string, oldText, newText string) *diff.File {
@@ -386,148 +381,6 @@ func TestReadDiffOutputStorePagination(t *testing.T) {
 	}
 }
 
-func TestReadDiffPTCAndWorker(t *testing.T) {
-	files := []*diff.File{
-		sampleDiffFile("a.go", "oldA", "newA"),
-		{
-			Path:    "new_name.go",
-			OldPath: "old_name.go",
-			Status:  diff.StatusRenamed,
-			Added:   1,
-			Deleted: 1,
-			Hunks: []*diff.Hunk{{
-				BaseStart: 1, BaseCount: 1, HeadStart: 1, HeadCount: 1,
-				Lines: []diff.Line{
-					{Kind: diff.LineRemoved, Text: "oldName", BaseLine: 1},
-					{Kind: diff.LineAdded, Text: "newName", HeadLine: 1},
-				},
-			}},
-		},
-		{Path: "pkg.lock", Status: diff.StatusModified, Lockfile: true},
-		{
-			Path:    "renamed_secret.txt",
-			OldPath: ".env",
-			Status:  diff.StatusRenamed,
-			Added:   1,
-			Hunks:   []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "TOPSECRET", HeadLine: 1}}}},
-		},
-	}
-	for i := 1; i <= 10; i++ {
-		files = append(files, sampleDiffFile(fmt.Sprintf("z%02d.go", i), "x", "y"))
-	}
-	// Diff-only Env (no RepoDir/Snapshot) must still work for read_diff.
-	env := Env{Diff: &diff.Set{Files: files}}
-	host := agent.RunConfig{Tools: All(env)}.PTCHost()
-
-	// Normal + rename-by-old-path + excluded + missing with bounded available_paths hint.
-	data, err := host.Call(t.Context(), "read_diff", []byte(`{"paths":["a.go","old_name.go","pkg.lock","missing.go"]}`))
-	if err != nil {
-		t.Fatalf("host.Call failed: %v", err)
-	}
-	var page readDiffPage
-	if err := json.Unmarshal(data, &page); err != nil {
-		t.Fatalf("unmarshal %s: %v", data, err)
-	}
-	if len(page.Items) != 4 || page.Truncated {
-		t.Fatalf("unexpected page: %+v", page)
-	}
-	if !page.Items[0].OK || page.Items[0].Path != "a.go" || !strings.Contains(*page.Items[0].Text, "+ newA") {
-		t.Fatalf("item 0: %+v", page.Items[0])
-	}
-	if !page.Items[1].OK || page.Items[1].Path != "new_name.go" || page.Items[1].OldPath != "old_name.go" || page.Items[1].Status != "renamed" {
-		t.Fatalf("item 1: %+v", page.Items[1])
-	}
-	if page.Items[2].OK || page.Items[2].Error != "excluded" || page.Items[2].Reason != "lockfile" {
-		t.Fatalf("item 2: %+v", page.Items[2])
-	}
-	if page.Items[3].OK || page.Items[3].Error != "not_found" {
-		t.Fatalf("item 3: %+v", page.Items[3])
-	}
-	if len(page.AvailablePaths) != readDiffHintMaxListed || page.AvailableMore != 2 || !strings.Contains(page.Hint, "read_file") {
-		t.Fatalf("unexpected available hint: %+v", page)
-	}
-	if strings.Contains(string(data), "renamed_secret.txt") || strings.Contains(string(data), ".env") || strings.Contains(string(data), "TOPSECRET") {
-		t.Fatalf("leaked denied path in PTC response: %s", data)
-	}
-	for _, p := range page.AvailablePaths {
-		if p == "pkg.lock" || p == "renamed_secret.txt" || p == ".env" {
-			t.Fatalf("leaked excluded/denied path %q in available_paths: %v", p, page.AvailablePaths)
-		}
-	}
-
-	// Sensitive rename rejected by PTC host with zero data.
-	for _, denied := range []string{`{"paths":["renamed_secret.txt"]}`, `{"paths":["a.go","renamed_secret.txt"]}`, `{"paths":[".env"]}`} {
-		if d, err := host.Call(t.Context(), "read_diff", []byte(denied)); err == nil || d != nil {
-			t.Fatalf("PTC host allowed %s: %s", denied, d)
-		}
-	}
-
-	// Tight budget clips cleanly at UTF-8 boundary and never exceeds ToolOutputCap.
-	wide := &diff.File{
-		Path:   "wide.go",
-		Status: diff.StatusAdded,
-		Added:  2,
-		Hunks: []*diff.Hunk{{
-			HeadStart: 1, HeadCount: 2,
-			Lines: []diff.Line{
-				{Kind: diff.LineAdded, HeadLine: 1, Text: strings.Repeat("界<&", 200)},
-				{Kind: diff.LineAdded, HeadLine: 2, Text: "tail"},
-			},
-		}},
-	}
-	tightHost := agent.RunConfig{Tools: All(Env{Diff: &diff.Set{Files: []*diff.File{wide}}}), ToolOutputCap: 260}.PTCHost()
-	clipped, err := tightHost.Call(t.Context(), "read_diff", []byte(`{"paths":["wide.go"]}`))
-	var clippedPage readDiffPage
-	if err != nil || len(clipped) > 260 || json.Unmarshal(clipped, &clippedPage) != nil || !clippedPage.Truncated || len(clippedPage.Items) != 1 || !clippedPage.Items[0].Truncated || strings.Contains(*clippedPage.Items[0].Text, "\ufffd") {
-		t.Fatalf("bad tight budget result (len=%d): %s err=%v", len(clipped), clipped, err)
-	}
-
-	// Impossibly small budget returns ErrReadBudget.
-	tinyHost := agent.RunConfig{Tools: All(Env{Diff: &diff.Set{Files: []*diff.File{wide}}}), ToolOutputCap: 20}.PTCHost()
-	if d, err := tinyHost.Call(t.Context(), "read_diff", []byte(`{"paths":["wide.go"]}`)); !errors.Is(err, agent.ErrReadBudget) || d != nil {
-		t.Fatalf("expected ErrReadBudget, got data=%s err=%v", d, err)
-	}
-
-	// End-to-end ptcworker.Review running both direct read_diff and batch([{tool:'read_diff'}]).
-	var review ptcworker.Review
-	ctx, cancel := context.WithTimeout(readlimit.WithLimit(t.Context(), 2), 10*time.Second)
-	defer cancel()
-	req, _ := json.Marshal(ptc.Request{Code: `
-		const d = read_diff({paths: ['a.go', 'missing.go']});
-		const b = batch([{tool: 'read_diff', args: {paths: ['old_name.go']}}, {tool: 'read_diff', args: {paths: ['renamed_secret.txt']}}]);
-		emit({
-			a_ok: d.items[0].ok,
-			a_has_new: d.items[0].text.indexOf('+ newA') >= 0,
-			miss_err: d.items[1].error,
-			hint_count: d.available_paths.length,
-			renamed_path: b[0].items[0].path,
-			denied_ok: b[1].ok
-		});
-	`})
-	rawOut, err := review.Run(ctx, req, host)
-	if errors.Is(err, ptcworker.ErrIsolation) {
-		t.Skip(err)
-	}
-	var got ptc.Result
-	if err != nil || json.Unmarshal(rawOut, &got) != nil || !got.Partial || len(got.Failed) != 1 || got.Failed[0] != "read_diff" || len(got.Emits) != 1 {
-		t.Fatalf("worker run: data=%s err=%v", rawOut, err)
-	}
-	var emitted struct {
-		AOK         bool   `json:"a_ok"`
-		AHasNew     bool   `json:"a_has_new"`
-		MissErr     string `json:"miss_err"`
-		HintCount   int    `json:"hint_count"`
-		RenamedPath string `json:"renamed_path"`
-		DeniedOK    bool   `json:"denied_ok"`
-	}
-	if err := json.Unmarshal(got.Emits[0], &emitted); err != nil {
-		t.Fatalf("unmarshal emit %s: %v", got.Emits[0], err)
-	}
-	if !emitted.AOK || !emitted.AHasNew || emitted.MissErr != "not_found" || emitted.HintCount != readDiffHintMaxListed || emitted.RenamedPath != "new_name.go" || emitted.DeniedOK {
-		t.Fatalf("unexpected emit: %+v", emitted)
-	}
-}
-
 func findNamedTool(t *testing.T, set []agent.Tool, name string) agent.Tool {
 	t.Helper()
 	for _, tool := range set {
@@ -571,45 +424,6 @@ func TestReadDiffBudgetPreservesTrailingFilesAndHints(t *testing.T) {
 	}
 }
 
-func TestReadDiffPTCZeroCountsNoNaN(t *testing.T) {
-	addedOnly := &diff.File{
-		Path:   "added.go",
-		Status: diff.StatusAdded,
-		Added:  2,
-		Hunks: []*diff.Hunk{{
-			HeadStart: 1, HeadCount: 2,
-			Lines: []diff.Line{
-				{Kind: diff.LineAdded, HeadLine: 1, Text: "package a"},
-				{Kind: diff.LineAdded, HeadLine: 2, Text: "var X = 1"},
-			},
-		}},
-	}
-	deletedOnly := &diff.File{
-		Path:    "deleted.go",
-		Status:  diff.StatusDeleted,
-		Deleted: 3,
-	}
-	env := Env{Diff: &diff.Set{Files: []*diff.File{addedOnly, deletedOnly}}}
-	host := agent.RunConfig{Tools: All(env)}.PTCHost()
-
-	data, err := host.Call(t.Context(), "read_diff", []byte(`{"paths":["added.go","deleted.go"]}`))
-	if err != nil {
-		t.Fatalf("host.Call failed: %v", err)
-	}
-	if !strings.Contains(string(data), `"added":2,"deleted":0`) || !strings.Contains(string(data), `"added":0,"deleted":3`) {
-		t.Fatalf("zero counts omitted from PTC JSON: %s", data)
-	}
-
-	res, failure := ptc.Run(ptc.Request{
-		Code: `const r = read_diff({paths:['added.go','deleted.go']}); emit(r.items.reduce((s, x) => s + x.added + x.deleted, 0));`,
-	}, func(name string, args json.RawMessage) (json.RawMessage, error) {
-		return host.Call(t.Context(), name, args)
-	})
-	if failure != nil || len(res.Emits) != 1 || string(res.Emits[0]) != "5" {
-		t.Fatalf("PTC numeric sum failed: emits=%v failure=%v", res.Emits, failure)
-	}
-}
-
 func TestReadDiffSanitizesNULInReviewedFile(t *testing.T) {
 	f := &diff.File{
 		Path:   "nul.txt",
@@ -629,12 +443,6 @@ func TestReadDiffSanitizesNULInReviewedFile(t *testing.T) {
 	missHint := callTool(t, env, "read_diff", `{"paths":["other.txt"]}`)
 	if !strings.Contains(missHint, "nul.txt") {
 		t.Fatalf("reviewed file with NUL should still be in available hint:\n%s", missHint)
-	}
-
-	host := agent.RunConfig{Tools: All(env)}.PTCHost()
-	data, err := host.Call(t.Context(), "read_diff", []byte(`{"paths":["nul.txt"]}`))
-	if err != nil || strings.Contains(string(data), `\u0000`) || !strings.Contains(string(data), `a\\x00b`) {
-		t.Fatalf("unexpected PTC NUL handling: data=%s err=%v", data, err)
 	}
 }
 
@@ -704,62 +512,6 @@ func TestReadDiffIndexCacheAndLazyAvailable(t *testing.T) {
 	}
 }
 
-func TestReadDiffPTCDeduplicatesAndTinyBudgetNoEmptyClipped(t *testing.T) {
-	renamed := &diff.File{
-		Path:    "new.go",
-		OldPath: "old.go",
-		Status:  diff.StatusRenamed,
-		Added:   1,
-		Deleted: 1,
-		Hunks: []*diff.Hunk{{
-			BaseStart: 1, BaseCount: 1, HeadStart: 1, HeadCount: 1,
-			Lines: []diff.Line{
-				{Kind: diff.LineRemoved, Text: strings.Repeat("r", 40), BaseLine: 1},
-				{Kind: diff.LineAdded, Text: strings.Repeat("a", 40), HeadLine: 1},
-			},
-		}},
-	}
-	env := Env{Diff: &diff.Set{Files: []*diff.File{renamed}}}
-
-	// Requesting duplicate / rename alias paths deduplicates to 1 block with full budget.
-	host := agent.RunConfig{Tools: All(env), ToolOutputCap: 320}.PTCHost()
-	data, err := host.Call(t.Context(), "read_diff", []byte(`{"paths":["new.go","old.go","new.go"]}`))
-	if err != nil {
-		t.Fatalf("dedup call failed: %v", err)
-	}
-	var page readDiffPage
-	if err := json.Unmarshal(data, &page); err != nil {
-		t.Fatalf("unmarshal %s: %v", data, err)
-	}
-	if len(page.Items) != 1 || page.Truncated || page.Items[0].Truncated {
-		t.Fatalf("expected single untruncated deduplicated item, got %+v", page)
-	}
-
-	// Tiny budget where envelope fits (only ~8 bytes left for text, < 20 for text_clipped):
-	// must NOT set text_clipped on empty text and must NOT exceed ToolOutputCap or return ErrReadBudget.
-	empty := ""
-	zero := 0
-	probeEnv, _ := json.Marshal(readDiffPage{
-		Items: []readDiffBlock{{OK: true, Path: "new.go", OldPath: "old.go", Status: "renamed", Added: &zero, Deleted: &zero, Text: &empty}},
-	})
-	tinyCap := len(probeEnv) + 8
-	tinyHost := agent.RunConfig{Tools: All(env), ToolOutputCap: tinyCap}.PTCHost()
-	tinyData, err := tinyHost.Call(t.Context(), "read_diff", []byte(`{"paths":["new.go"]}`))
-	if err != nil {
-		t.Fatalf("tiny budget failed (cap=%d): %v", tinyCap, err)
-	}
-	if len(tinyData) > tinyCap {
-		t.Fatalf("tinyData len=%d exceeded cap=%d: %s", len(tinyData), tinyCap, tinyData)
-	}
-	var tinyPage readDiffPage
-	if err := json.Unmarshal(tinyData, &tinyPage); err != nil {
-		t.Fatalf("unmarshal %s: %v", tinyData, err)
-	}
-	if !tinyPage.Truncated || len(tinyPage.Items) != 1 || !tinyPage.Items[0].Truncated || tinyPage.Items[0].Clipped || *tinyPage.Items[0].Text != "" {
-		t.Fatalf("unexpected tiny budget page (should not set text_clipped on empty text): %+v", tinyPage)
-	}
-}
-
 func TestReadDiffHugeLineBounded(t *testing.T) {
 	huge := &diff.File{
 		Path:   "minified.js",
@@ -774,38 +526,5 @@ func TestReadDiffHugeLineBounded(t *testing.T) {
 	out := callTool(t, env, "read_diff", `{"paths":["minified.js"]}`)
 	if len(out) > 400 || strings.Contains(out, "\ufffd") {
 		t.Fatalf("native huge line exceeded cap or corrupted UTF-8: len=%d", len(out))
-	}
-	host := agent.RunConfig{Tools: All(env), ToolOutputCap: 400}.PTCHost()
-	data, err := host.Call(t.Context(), "read_diff", []byte(`{"paths":["minified.js"]}`))
-	if err != nil || len(data) > 400 {
-		t.Fatalf("PTC huge line failed: len=%d err=%v", len(data), err)
-	}
-}
-
-func TestJSONEncodedPrefixMatchesMarshal(t *testing.T) {
-	samples := []string{
-		"plain ascii 123",
-		`"quotes"\back\n\r\t\b\f` + "\x01\x1f<>&",
-		"unicode 界 \u2028 \u2029 \ufffd",
-		string([]byte{'a', 0xff, 0xfe, 'b', 0xe4, 0xb8, 0x96}),
-	}
-	for _, s := range samples {
-		marshaled, _ := json.Marshal(s)
-		wantLen := len(marshaled) - 2
-		prefix, gotLen, complete := jsonEncodedPrefix(s, wantLen)
-		if !complete || prefix != s || gotLen != wantLen {
-			t.Fatalf("full %q: got (%q, %d, %v), want (%q, %d, true)", s, prefix, gotLen, complete, s, wantLen)
-		}
-		for limit := 0; limit <= wantLen+2; limit++ {
-			p, n, comp := jsonEncodedPrefix(s, limit)
-			enc, _ := json.Marshal(p)
-			actual := len(enc) - 2
-			if actual != n || n > limit {
-				t.Fatalf("s=%q limit=%d: got len=%d actual=%d prefix=%q", s, limit, n, actual, p)
-			}
-			if comp != (p == s) {
-				t.Fatalf("s=%q limit=%d: complete=%v but p==s is %v", s, limit, comp, p == s)
-			}
-		}
 	}
 }

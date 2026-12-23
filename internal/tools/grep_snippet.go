@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -12,11 +11,10 @@ import (
 )
 
 const (
-	maxGrepSnippetBytes    = 512
-	grepEllipsis           = "..."
-	grepSnippetNote        = "[note: long matching lines show a centered snippet around the match]\n"
-	grepUnlocatedNote      = "[note: match column could not be determined for one or more long lines; read the file or narrow the pattern]\n"
-	safeInvalidRegexAdvice = `invalid regular expression: grep uses extended regex; escape literal metacharacters such as \(, \[, \{, \., or \+`
+	maxGrepSnippetBytes = 512
+	grepEllipsis        = "..."
+	grepSnippetNote     = "[note: long matching lines show a centered snippet around the match]\n"
+	grepUnlocatedNote   = "[note: match column could not be determined for one or more long lines; read the file or narrow the pattern]\n"
 )
 
 type invalidRegexError struct {
@@ -24,9 +22,8 @@ type invalidRegexError struct {
 	cause error
 }
 
-func (e *invalidRegexError) Error() string           { return e.msg }
-func (e *invalidRegexError) Unwrap() error           { return e.cause }
-func (e *invalidRegexError) SafeReadMessage() string { return safeInvalidRegexAdvice }
+func (e *invalidRegexError) Error() string { return e.msg }
+func (e *invalidRegexError) Unwrap() error { return e.cause }
 
 func newInvalidRegexError(pattern string, cause error) error {
 	return &invalidRegexError{
@@ -304,56 +301,4 @@ func boundGrepOutput(s string, limit int) string {
 		return s
 	}
 	return cutText(s, limit)
-}
-
-func centeredJSONSlice(text string, matchOffset, matchLen, width int) string {
-	if width <= 0 {
-		return ""
-	}
-	if width >= len(text) {
-		return text
-	}
-	first := min(max(0, matchOffset), len(text))
-	for first > 0 && first < len(text) && !utf8.RuneStart(text[first]) {
-		first--
-	}
-	span := min(max(0, matchLen), width)
-	start := first - (width-span)/2
-	end := start + width
-	if start < 0 {
-		start = 0
-		end = min(len(text), width)
-	} else if end > len(text) {
-		end = len(text)
-		start = max(0, end-width)
-	}
-	for start < first && start < len(text) && !utf8.RuneStart(text[start]) {
-		start++
-	}
-	if end < len(text) {
-		end = trimIncompleteUTF8(text, end)
-	}
-	if end < start {
-		end = start
-	}
-	return text[start:end]
-}
-
-func clipCenteredJSONText(item searchItem, text string, budget int) (string, []byte) {
-	lo, hi := 0, min(len(text), max(0, budget))
-	for lo < hi {
-		mid := (lo + hi + 1) / 2
-		candidate := centeredJSONSlice(text, item.matchOffset, item.matchLen, mid)
-		*item.Text = candidate
-		trial, _ := json.Marshal(item)
-		if len(trial) <= budget {
-			lo = mid
-		} else {
-			hi = mid - 1
-		}
-	}
-	final := centeredJSONSlice(text, item.matchOffset, item.matchLen, lo)
-	*item.Text = final
-	data, _ := json.Marshal(item)
-	return final, data
 }

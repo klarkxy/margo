@@ -37,57 +37,60 @@ type reviewRequest struct {
 }
 
 type fakeClient struct {
-	inventory         *api.WatchInventory
-	preview           api.WatchPreview
-	watchErr          error
-	mu                sync.Mutex
-	status            api.Status
-	prs               []engine.PRView
-	attempts          []engine.AttemptView
-	drafts            []store.Draft
-	metrics           api.Metrics
-	cfg               store.Config
-	hasCfg            bool
-	cfgErr            error
-	effective         api.EffectiveConfig
-	effectiveErr      error
-	saveErr           error
-	saveCalls         int
-	statusErr         error
-	prsErr            error
-	attemptsErr       error
-	draftsErr         error
-	metricsErr        error
-	perfSnap          perf.Snapshot
-	perfErr           error
-	perfCalls         int
-	previewDrops      []string
-	previewIDs        []string
-	postDrops         []string
-	postCalls         int
-	reconciled        []string
-	reviewRequests    []reviewRequest
-	batchCommits      []engine.BatchCommit
-	batchCommitErr    error
-	reviewErr         error
-	cancelRequests    []string
-	cancelErr         error
-	lastAttemptLimit  int
-	lastAttemptBefore string
-	postErr           error
-	postResult        *runner.PostResult
-	githubLogin       string
-	identityErr       error
-	providerStatuses  []api.ProviderStatus
-	providerModels    map[string][]llm.ProviderModel
-	providerModelsErr map[string]error
-	providerKeys      map[string]string
-	setKeyOrder       []string
-	probeCalls        []string
-	probeResults      []store.DoctorResult
-	probeSelected     string
-	probeErr          error
-	actionOrder       []string
+	inventory           *api.WatchInventory
+	preview             api.WatchPreview
+	watchErr            error
+	mu                  sync.Mutex
+	status              api.Status
+	prs                 []engine.PRView
+	attempts            []engine.AttemptView
+	drafts              []store.Draft
+	metrics             api.Metrics
+	cfg                 store.Config
+	hasCfg              bool
+	cfgErr              error
+	effective           api.EffectiveConfig
+	effectiveErr        error
+	saveErr             error
+	saveCalls           int
+	statusErr           error
+	prsErr              error
+	attemptsErr         error
+	draftsErr           error
+	metricsErr          error
+	perfSnap            perf.Snapshot
+	perfErr             error
+	perfCalls           int
+	previewDrops        []string
+	previewIDs          []string
+	postDrops           []string
+	postCalls           int
+	reconciled          []string
+	reviewRequests      []reviewRequest
+	batchCommits        []engine.BatchCommit
+	batchCommitErr      error
+	reviewErr           error
+	cancelRequests      []string
+	cancelErr           error
+	lastAttemptLimit    int
+	lastAttemptBefore   string
+	postErr             error
+	postResult          *runner.PostResult
+	githubLogin         string
+	identityErr         error
+	providerStatuses    []api.ProviderStatus
+	providerModels      map[string][]llm.ProviderModel
+	providerModelsErr   map[string]error
+	providerKeys        map[string]string
+	setKeyOrder         []string
+	acceptInviteCalls   []string
+	acceptInviteErr     error
+	acceptInviteRefresh *api.WatchRefresh
+	probeCalls          []string
+	probeResults        []store.DoctorResult
+	probeSelected       string
+	probeErr            error
+	actionOrder         []string
 }
 
 func TestRepoAccessPanelFromDaemonStatus(t *testing.T) {
@@ -2259,7 +2262,7 @@ func TestDaemonHealthStatusState(t *testing.T) {
 	reset := now.Add(time.Hour)
 	status.Health.LastSuccessfulPollAt = &now
 	status.Health.PollSummary = &api.PollSummary{FailedOwners: 1, FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
-	want := []string{"Discovery paused", "GitHub limit reset " + statusLocalTime(reset), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last poll " + statusLocalTime(now)}
+	want := []string{"Discovery paused", "GitHub limit reset " + statusLocalTime(reset), "1 failed owner, 2 failed repos, 3 skipped repos", "Last poll " + statusLocalTime(now)}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("degraded health labels = %v, want %v", got, want)
 	}
@@ -2295,7 +2298,7 @@ func TestClosedTrayDaemonHealth(t *testing.T) {
 		{"ready with poll issues", &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &now, PollSummary: issue}, StateBusy, []string{
 			counts,
 			"GitHub limit reset " + statusLocalTime(reset),
-			"Failed owners: 0, failed repos: 2, skipped repos: 3",
+			"2 failed repos, 3 skipped repos",
 			"Last poll " + statusLocalTime(now),
 		}},
 	} {

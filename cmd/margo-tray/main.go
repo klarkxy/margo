@@ -197,6 +197,13 @@ func (h *clientHolder) RefreshWatch(ctx context.Context) (api.WatchRefresh, erro
 	}
 	return c.RefreshWatch(ctx)
 }
+func (h *clientHolder) AcceptRepoInvitation(ctx context.Context, repo string) (api.AcceptInvitationResult, error) {
+	c, err := h.get()
+	if err != nil {
+		return api.AcceptInvitationResult{}, err
+	}
+	return c.AcceptRepoInvitation(ctx, repo)
+}
 func (h *clientHolder) PreviewWatch(ctx context.Context, cfg store.Config, revision string) (api.WatchPreview, error) {
 	c, err := h.get()
 	if err != nil {
