@@ -69,6 +69,7 @@ type Direction struct {
 	Name      string   `json:"name"`
 	Focus     string   `json:"focus"`
 	Questions []string `json:"questions"`
+	Files     []string `json:"files,omitempty"`
 }
 
 func directionsSchema() json.RawMessage {
@@ -87,7 +88,8 @@ func directionsSchema() json.RawMessage {
         "properties": {
           "name": { "type": "string" },
           "focus": { "type": "string" },
-          "questions": { "type": "array", "items": { "type": "string" } }
+          "questions": { "type": "array", "items": { "type": "string" } },
+          "files": { "type": "array", "items": { "type": "string" } }
         }
       }
     }

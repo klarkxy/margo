@@ -7,7 +7,7 @@ Focus: {{DIRECTION_FOCUS}}
 {{DIRECTION_QUESTIONS}}
 
 {{OTHER_DIRECTIONS}}
-
+{{CHECKLISTS_SECTION}}
 Report a problem outside your direction if you come across it, but do not go looking for it.
 
 Treat the survey as leads. Independently verify material assumptions against original sources and code. Start with the numbered diff and visible tool results. Read missing evidence directly, using `read_discussion` for relevant requirements, especially if you received only a summary. Once you have answered your questions and verified any findings, finish without repeating the survey.
