@@ -246,10 +246,46 @@ func uncertainRoute(r store.RouteConfig, s store.RunScope) string {
 	if !possible {
 		return ""
 	}
+	possible, who := previewPatterns(r.Who, func(pat string) (bool, string) {
+		switch pat {
+		case store.RouteWhoMe:
+			if strings.TrimSpace(s.Me) == "" {
+				return false, "previewIdentity"
+			}
+			if strings.TrimSpace(s.Author) == "" {
+				return false, "previewAuthor"
+			}
+			return strings.EqualFold(strings.TrimSpace(s.Author), strings.TrimSpace(s.Me)), ""
+		case store.RouteWhoRequested:
+			if strings.TrimSpace(s.Me) == "" {
+				return false, "previewIdentity"
+			}
+			if s.HasPostedDraft {
+				return true, ""
+			}
+			if !s.ReviewersKnown {
+				return false, "previewRequested"
+			}
+			for _, reviewer := range s.RequestedReviewers {
+				if strings.EqualFold(strings.TrimSpace(reviewer), strings.TrimSpace(s.Me)) {
+					return true, ""
+				}
+			}
+			return false, ""
+		default:
+			return false, ""
+		}
+	})
+	if !possible {
+		return ""
+	}
 	if repo != "" {
 		return repo
 	}
-	return author
+	if author != "" {
+		return author
+	}
+	return who
 }
 
 // A known positive makes other positives irrelevant. A known exclusion

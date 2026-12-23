@@ -28,7 +28,7 @@ func testInput() *source.ReviewInput {
 
 func TestReviewerAndSurveyPrefixesAreByteIdentical(t *testing.T) {
 	input := testInput()
-	known := finding.Finding{ID: "known", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 1, EndLine: 1, Title: "known"}
+	known := finding.Finding{ID: "known", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "x.go", StartLine: 1, EndLine: 1, Title: "known"}
 	input.Known = []finding.Finding{known}
 	input.Prior = []source.PriorFinding{{Finding: known, Replies: []source.ThreadReply{{Author: "alice", Body: "maybe fixed"}}}}
 	common := BuildCommon(input, "zh")
@@ -236,7 +236,7 @@ func TestPullRequestAppearsInL2AndPrefixesRemainIdentical(t *testing.T) {
 	input.Mode = source.ModePR
 	input.PR = &source.PRRef{Owner: "o", Repo: "r", Number: 7, Title: "Improve things", Body: "PR body", Author: "alice"}
 	common := BuildCommon(input, "zh")
-	for _, part := range []string{"## Pull request\n\nTitle: Improve things\nAuthor: alice\n\nDescription:\n\nPR body", "## Files changed", "## Diff"} {
+	for _, part := range []string{"## Pull request\n\nPR #7 (o/r)\nTitle: Improve things\nAuthor: alice\n\nDescription:\n\nPR body", "## Files changed", "## Diff"} {
 		if !strings.Contains(common.Change, part) {
 			t.Fatalf("L2 missing %q:\n%s", part, common.Change)
 		}
@@ -253,6 +253,21 @@ func TestPullRequestAppearsInL2AndPrefixesRemainIdentical(t *testing.T) {
 		if reviewer[i].Text != survey[i].Text {
 			t.Fatalf("L%d differs between reviewer and survey", i+1)
 		}
+	}
+}
+
+func TestPullRequestIdentityVariants(t *testing.T) {
+	full := renderPullRequest(&source.PRRef{Owner: "klarkxy", Repo: "margo", Number: 42, Title: "t", Author: "a"})
+	if !strings.Contains(full, "PR #42 (klarkxy/margo)\nTitle: t") {
+		t.Fatalf("missing full PR identity: %q", full)
+	}
+	numOnly := renderPullRequest(&source.PRRef{Number: 42, Title: "t", Author: "a"})
+	if !strings.Contains(numOnly, "PR #42\nTitle: t") {
+		t.Fatalf("missing number-only PR identity: %q", numOnly)
+	}
+	repoOnly := renderPullRequest(&source.PRRef{Owner: "klarkxy", Repo: "margo", Title: "t", Author: "a"})
+	if !strings.Contains(repoOnly, "Repository: klarkxy/margo\nTitle: t") {
+		t.Fatalf("missing repo-only identity: %q", repoOnly)
 	}
 }
 
@@ -366,7 +381,7 @@ func TestChangeHintsInjectedAtTaskLevelOnlyAndPreserveL0L2CachePrefix(t *testing
 		}
 	}
 
-	surveyTask := surveyTaskWithHints(common.changeHintsFor(input), "en")
+	surveyTask := surveyTaskForOpts(common, Options{Input: input, Language: "en"}, nil)
 	planTask := planTaskWithHints(input, common.changeHintsFor(input), "en")
 	if surveyTask != SurveyTask(input, "en") || planTask != PlanTask(input, "en") {
 		t.Fatal("cached CommonPrompts.ChangeHints diverged from SurveyTask/PlanTask")

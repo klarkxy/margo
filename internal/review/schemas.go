@@ -19,10 +19,11 @@ const findingsItemsJSON = `{
         "required": ["kind", "severity", "path", "start_line", "end_line", "title", "scenario", "evidence"],
         "properties": {
           "kind": { "enum": ["bug", "security", "investigate"] },
-          "severity": { "enum": ["critical", "high", "medium", "low", "info"] },
+          "severity": { "enum": ["critical", "error", "warning", "info"] },
           "path": { "type": "string" },
           "start_line": { "type": "integer", "minimum": 1 },
           "end_line": { "type": "integer", "minimum": 1 },
+          "existing_code": { "type": "string" },
           "title": { "type": "string" },
           "scenario": { "type": "string" },
           "evidence": {
@@ -69,6 +70,7 @@ type Direction struct {
 	Name      string   `json:"name"`
 	Focus     string   `json:"focus"`
 	Questions []string `json:"questions"`
+	Files     []string `json:"files,omitempty"`
 }
 
 func directionsSchema() json.RawMessage {
@@ -87,7 +89,8 @@ func directionsSchema() json.RawMessage {
         "properties": {
           "name": { "type": "string" },
           "focus": { "type": "string" },
-          "questions": { "type": "array", "items": { "type": "string" } }
+          "questions": { "type": "array", "items": { "type": "string" } },
+          "files": { "type": "array", "items": { "type": "string" } }
         }
       }
     }

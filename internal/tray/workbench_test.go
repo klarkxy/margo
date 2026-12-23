@@ -45,11 +45,11 @@ func TestQueuedRunRecordOpensPRDetail(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.navigate(navRuns)
-	m.queueFilter = 1
+	m.queueFilter = queueFilterWaiting
 	m.Select("o/r", 7)
 	v := ui.NewTester(m.View, 1180, 760)
 	if !v.HasText(pr.Title) {
-		t.Fatalf("active runs missing queued PR: %q", v.Texts())
+		t.Fatalf("waiting runs missing queued PR: %q", v.Texts())
 	}
 	if err := v.Click(pr.Title); err != nil {
 		t.Fatal(err)

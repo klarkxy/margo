@@ -39,7 +39,7 @@ func init() {
 		"pickerRepair":        {"请确认角色修复。修复生效前，所有仓库都将跳过自动初筛。", "Confirm the role correction. All repositories skip screening until the fix takes effect.", "役割の修正を確認してください。修正の適用まで全リポジトリで自動選別をスキップします。"},
 		"pickerRuntime":       {"草稿 PR 会跳过，检查状态和额度仍会影响实际运行。", "Draft PRs are skipped. Checks and quotas can still delay or prevent a run.", "下書き PR は対象外です。チェック状況と利用枠も実行に影響します。"},
 		"roleMannequin":       {"迁移占位账号", "Migrated placeholder account", "移行時の仮アカウント"},
-		"pickerEditScope":     {"查看筛选条件", "View filters", "条件を確認"},
+		"pickerEditScope":     {"查看规则", "View rules", "ルールを確認"},
 		"watchPoll":           {"纳入轮询，实际审查仍受访问权限和 PR 筛选条件限制。", "Included in polling. Reviews still depend on permissions and PR filters.", "ポーリング対象です。レビューにはアクセス権限と PR の条件が適用されます。"},
 		"watchKeep":           {"不监控，保留审查参数。", "Monitoring off. Review settings are kept.", "監視を停止し、レビュー設定は保持します。"},
 		"watchVia":            {"通过 %s 自动发现并监控。", "Watched through automatic discovery for %s.", "%s の自動検出で監視します。"},

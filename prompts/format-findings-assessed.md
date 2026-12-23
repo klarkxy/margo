@@ -7,10 +7,11 @@
   "findings": [
     {
       "kind": "bug | security | investigate",
-      "severity": "critical | high | medium | low | info",
+      "severity": "critical | error | warning | info",
       "path": "path/to/file",
       "start_line": 1,
       "end_line": 1,
+      "existing_code": "optional verbatim head-side code line(s) at start_line..end_line",
       "title": "...",
       "scenario": "...",
       "evidence": [

@@ -83,6 +83,9 @@ func (f configForm) newRouteDraft() store.RouteConfig {
 		Name:      strings.TrimSpace(f.NewRouteName),
 		Repos:     splitCSV(f.NewRouteRepos),
 		Authors:   splitCSV(f.NewRouteAuthors),
+		Who:       slices.Clone(f.NewRouteWho),
+		Action:    strings.TrimSpace(f.NewRouteAction),
+		AutoPost:  cloneBoolPtr(f.NewRouteAutoPost),
 		Model:     strings.TrimSpace(f.NewRouteModel),
 		Intensity: strings.TrimSpace(f.NewRouteIntensity),
 		Effort:    strings.TrimSpace(f.NewRouteEffort),
@@ -95,6 +98,9 @@ func (f configForm) newRouteDraft() store.RouteConfig {
 		if len(r.Authors) == 1 && (store.IsGitHubAuthorRole(r.Authors[0]) || strings.HasPrefix(r.Authors[0], "@")) {
 			parts = append(parts, r.Authors[0])
 		}
+		if len(r.Who) > 0 && len(parts) == 0 {
+			parts = append(parts, strings.Join(r.Who, ", "))
+		}
 		r.Name = strings.Join(parts, " · ")
 		if r.Name == "" {
 			r.Name = fmt.Sprintf("rule-%d", len(f.Routes)+1)
@@ -104,17 +110,17 @@ func (f configForm) newRouteDraft() store.RouteConfig {
 }
 
 func routeHasOverrides(r store.RouteConfig) bool {
-	return r.Model != "" || r.Effort != "" || r.Intensity != "" || r.Plan != "" || r.Timeout != ""
+	return r.Action != "" || r.AutoPost != nil || r.Model != "" || r.Effort != "" || r.Intensity != "" || r.Plan != "" || r.Timeout != ""
 }
 
 func (m *Model) routeWarning(c *ui.Context, colors palette, r store.RouteConfig) {
 	allRepos := len(r.Repos) == 0 || slices.Contains(r.Repos, "*")
 	allAuthors := len(r.Authors) == 0 || slices.Contains(r.Authors, "*") || slices.Contains(r.Authors, "@*")
-	if allRepos && allAuthors && !hasRouteExclusion(r.Repos) && !hasRouteExclusion(r.Authors) {
+	if allRepos && allAuthors && len(r.Who) == 0 && !hasRouteExclusion(r.Repos) && !hasRouteExclusion(r.Authors) {
 		ui.Text(c, m.Text("routeMatchAll")).FontSize(12).Bold().TextColor(colors.Warning)
 	}
 	if !routeHasOverrides(r) {
-		ui.Text(c, m.Text("routeNoOutput")).FontSize(12).TextColor(colors.TextMuted)
+		ui.Text(c, m.Text("ruleNoActionOrOverride")).FontSize(12).TextColor(colors.TextMuted)
 	}
 }
 

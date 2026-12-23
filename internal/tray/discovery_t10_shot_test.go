@@ -52,18 +52,17 @@ func TestDiscoveryT10Shots(t *testing.T) {
 
 	scopeCfg := store.DefaultConfig()
 	scopeCfg.Watch.Owners = []string{"klarkxy", "acme"}
-	scopeCfg.Watch.Who = "requested"
 	scopeCfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude, Model: "magpie/klarkxy/deepseek-v4.1-flash", Effort: "high"}}
 	scope, _ := newModel(scopeCfg, discoveryF58(false))
-	scope.repoTab = reposScope
+	scope.repoTab = reposRoutes
 	render(scope, "t10-scope-1180x760", 1180, 760)
 	render(scope, "t10-scope-480x750", 480, 750)
 	render(scope, "t10-scope-360x550", 360, 550)
 
 	emptyCfg := scopeCfg
-	emptyCfg.Watch.Authors = []string{}
+	emptyCfg.Routes = nil
 	empty, _ := newModel(emptyCfg, discoveryF58(false))
-	empty.repoTab = reposScope
+	empty.repoTab = reposRoutes
 	render(empty, "t10-scope-roles-empty-480x750", 480, 750)
 
 	pickerCfg := store.DefaultConfig()

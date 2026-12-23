@@ -101,6 +101,8 @@ type ReviewInput struct {
 	Diff              *diff.Set
 	PR                *PRRef
 	Rules             []RuleFile
+	Checklists        *ChecklistConfig
+	ChecklistWarnings []string
 	MergeBase         string
 	BaseTip           string
 	BaseRef           string
@@ -325,7 +327,11 @@ func prepareWorktree(ctx context.Context, dir, baseRev string, generatedGlobs []
 	if err != nil {
 		return nil, nil, err
 	}
-	return &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules}, func() {}, nil
+	checklists, checklistWarnings, err := loadChecklistConfig(ctx, dir, base)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules, Checklists: checklists, ChecklistWarnings: checklistWarnings}, func() {}, nil
 }
 
 var (
@@ -783,6 +789,10 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 	if err != nil {
 		return nil, err
 	}
+	input.Checklists, input.ChecklistWarnings, err = loadChecklistConfig(ctx, dir, mergeBase)
+	if err != nil {
+		return nil, err
+	}
 	if opts.PR != nil {
 		prCopy := *opts.PR
 		input.PR = &prCopy
@@ -1116,6 +1126,15 @@ func applyExclusionsAt(ctx context.Context, dir, sourceRev string, set *diff.Set
 	return excludeFiles(set, generated)
 }
 
+// ExcludeDiffSet applies source-consistent sensitive-path stripping and
+// binary/generated/lockfile/size exclusions to an offline diff.Set.
+func ExcludeDiffSet(set *diff.Set) {
+	if set == nil {
+		return
+	}
+	_ = excludeFiles(set, nil)
+}
+
 func excludeFiles(set *diff.Set, generated map[string]bool) error {
 	total := 0
 	for _, f := range set.Files {
@@ -1279,7 +1298,7 @@ func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
 			return nil, ctx.Err()
 		}
 		body, showErr := gitRun(ctx, dir, "show", base+":"+p)
-		if showErr != nil {
+		if showErr != nil || len(body) > MaxRuleFileBytes {
 			continue
 		}
 		rules = append(rules, RuleFile{Path: p, Content: body})
@@ -1329,6 +1348,15 @@ func parseBatchBlobs(rd io.Reader, paths []string) ([]RuleFile, int, error) {
 		size, err := strconv.Atoi(fields[2])
 		if err != nil || size < 0 {
 			return rules, i, fmt.Errorf("invalid cat-file size %q for %s", fields[2], p)
+		}
+		if size > MaxRuleFileBytes {
+			if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
+				return rules, i, fmt.Errorf("short cat-file payload for %s: %w", p, err)
+			}
+			if b, err := r.ReadByte(); err != nil || b != '\n' {
+				return rules, i, fmt.Errorf("missing cat-file trailing newline for %s", p)
+			}
+			continue
 		}
 		buf := make([]byte, size)
 		if _, err := io.ReadFull(r, buf); err != nil {

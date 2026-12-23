@@ -80,6 +80,9 @@ type configForm struct {
 	NewRouteName           string
 	NewRouteRepos          string
 	NewRouteAuthors        string
+	NewRouteWho            []string
+	NewRouteAction         string
+	NewRouteAutoPost       *bool
 	NewRouteModel          string
 	NewRouteIntensity      string
 	NewRouteEffort         string
@@ -91,7 +94,7 @@ var (
 	planValues           = []string{"survey", "groups"}
 	intensityValues      = []string{store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
 	intensityChoices     = []string{"", store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
-	inlineSeverityValues = []string{"", store.InlineMinSeverityCritical, store.InlineMinSeverityHigh, store.InlineMinSeverityMedium, store.InlineMinSeverityLow, store.InlineMinSeverityInfo}
+	inlineSeverityValues = []string{"", store.InlineMinSeverityCritical, store.InlineMinSeverityError, store.InlineMinSeverityWarning, store.InlineMinSeverityInfo}
 	whoValues            = []string{"mine", "requested", "all"}
 	knownRoles           = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"}
 )
@@ -105,7 +108,7 @@ func (m *Model) intensityChoiceLabels() []string {
 }
 
 func (m *Model) inlineMinSeverityChoiceLabels() []string {
-	return []string{m.Text("inlineMinSeverityDefault"), m.Text("severityCritical"), m.Text("severityHigh"), m.Text("severityMedium"), m.Text("severityLow"), m.Text("severityInfo")}
+	return []string{m.Text("inlineMinSeverityDefault"), m.Text("severityCritical"), m.Text("severityError"), m.Text("severityWarning"), m.Text("severityInfo")}
 }
 
 func (m *Model) inlineMinSeverityLabel(value string) string {
@@ -180,6 +183,9 @@ func (f *configForm) keepPendingAdditions(prev configForm) {
 	f.NewRouteName = prev.NewRouteName
 	f.NewRouteRepos = prev.NewRouteRepos
 	f.NewRouteAuthors = prev.NewRouteAuthors
+	f.NewRouteWho = slices.Clone(prev.NewRouteWho)
+	f.NewRouteAction = prev.NewRouteAction
+	f.NewRouteAutoPost = cloneBoolPtr(prev.NewRouteAutoPost)
 	f.NewRouteModel = prev.NewRouteModel
 	f.NewRouteIntensity = prev.NewRouteIntensity
 	f.NewRouteEffort = prev.NewRouteEffort
@@ -228,6 +234,7 @@ func newConfigForm(cfg store.Config) configForm {
 
 		NewProvProto:    "openai-responses",
 		NewPoolStrategy: store.PoolStrategyFailover,
+		NewRouteAction:  store.RouteActionReview,
 	}
 	for _, route := range cfg.Routes {
 		f.routeOriginalNames = append(f.routeOriginalNames, route.Name)
@@ -707,6 +714,11 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		for i := range m.cfgForm.Repos {
 			if m.cfgForm.Repos[i].AutoPost != nil && *m.cfgForm.Repos[i].AutoPost {
 				m.cfgForm.Repos[i].AutoPost = nil
+			}
+		}
+		for i := range m.cfgForm.Routes {
+			if m.cfgForm.Routes[i].AutoPost != nil && *m.cfgForm.Routes[i].AutoPost {
+				m.cfgForm.Routes[i].AutoPost = nil
 			}
 		}
 		m.cfgEditRev++

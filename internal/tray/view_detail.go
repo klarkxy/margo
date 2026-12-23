@@ -192,7 +192,8 @@ func (m *Model) explanationBlock(c *ui.Context, ex explanation, view engine.PRVi
 		textColor = pal.Danger
 	}
 	ui.Column(c).FillWidth().Gap(7).Children(func() {
-		sentence := ui.Text(c, m.Text(ex.key)).
+		explanationText := m.Text(ex.key)
+		sentence := ui.Text(c, explanationText).
 			FontSize(13).
 			TextColor(textColor).
 			MaxLines(2).
@@ -282,6 +283,22 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 
 			if decision := m.decisionLabel(item.View); decision != "" {
 				ui.Text(c, decision).FontSize(12).TextColor(colors.TextMuted)
+			}
+			if matched := m.matchedRuleText(item.View); matched != "" {
+				ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+					ruleTone := toneInfo
+					if item.View.RuleReason == policy.ReasonRuleSkip || item.View.Reason == policy.ReasonRuleSkip {
+						ruleTone = toneNeutral
+					} else if item.View.RuleReason == policy.ReasonNoRuleMatched || item.View.Reason == policy.ReasonNoRuleMatched {
+						ruleTone = toneWarning
+					}
+					uiBadge(c, matched, ruleTone)
+					if item.View.Reason != policy.ReasonRuleSkip && item.View.Reason != policy.ReasonNoRuleMatched {
+						if uiButtonSmall(c, m.Text("prCreateRuleFrom"), btnQuiet).Clicked() {
+							m.createRuleFromPR(item.Repo, item.Author, item.View.AuthorAssociation)
+						}
+					}
+				})
 			}
 			closed := prIsClosed(item.View)
 			showRerunRow := !closed && !verifyingPR(item.View) && !item.hasCurrentHeadDraftWork() && item.View.Running == nil && !prQueuedOrRetrying(item.View)
@@ -729,15 +746,13 @@ func (m *Model) assessmentCard(c *ui.Context, draft store.Draft) {
 }
 
 func (m *Model) severityText(severity finding.Severity) string {
-	switch severity {
+	switch severity.Canonical() {
 	case finding.SeverityCritical:
 		return m.Text("severityCritical")
-	case finding.SeverityHigh:
-		return m.Text("severityHigh")
-	case finding.SeverityMedium:
-		return m.Text("severityMedium")
-	case finding.SeverityLow:
-		return m.Text("severityLow")
+	case finding.SeverityError:
+		return m.Text("severityError")
+	case finding.SeverityWarning:
+		return m.Text("severityWarning")
 	case finding.SeverityInfo:
 		return m.Text("severityInfo")
 	default:

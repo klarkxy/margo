@@ -87,7 +87,7 @@ func TestPickerManualFallback(t *testing.T) {
 			}
 			m, f := repoPickerFixture(t, inv)
 			m.cfgForm.NewRepoName = "outside/app"
-			m.cfgForm.NewRepoMode = 1
+			m.cfgForm.NewRepoMode = 0
 			v := ui.NewTester(m.View, 1164, 1150)
 			if !strings.Contains(strings.Join(v.Texts(), " "), m.Text("pickerManual")) {
 				t.Fatal("manual fallback unavailable")
@@ -104,19 +104,18 @@ func TestPickerManualFallback(t *testing.T) {
 func TestPickerRoleSummary(t *testing.T) {
 	m, _ := repoPickerFixture(t, discoveryF58(true))
 	cfg := store.DefaultConfig()
-	cfg.Watch.Who = "all"
 	for _, tc := range []struct {
-		authors []string
-		want    string
+		routes []store.RouteConfig
+		want   string
 	}{
-		{nil, m.Text("pickerDefaultFilter")},
-		{[]string{}, m.Text("repoRolesEmpty")},
-		{[]string{"FUTURE_ROLE"}, fmt.Sprintf(m.Text("pickerRoleUnknown"), "FUTURE_ROLE")},
+		{nil, m.Text("rulesEmptyNew")},
+		{[]store.RouteConfig{{Name: "r1", Action: store.RouteActionReview}}, fmt.Sprintf(m.Text("repoRuleCoverage"), 1)},
+		{[]store.RouteConfig{{Name: "r1", Action: store.RouteActionSkip}, {Name: "r2", Action: store.RouteActionReview}}, fmt.Sprintf(m.Text("repoRuleCoverage"), 2)},
 	} {
-		cfg.Watch.Authors = tc.authors
+		cfg.Routes = tc.routes
 		m.cfgForm = newConfigForm(cfg)
-		if got := m.repoScopeSummary(); !strings.Contains(got, tc.want) || tc.authors != nil && strings.Contains(got, m.Text("pickerDefaultFilter")) {
-			t.Fatalf("roles %v: %s", tc.authors, got)
+		if got := m.repoScopeSummary(); !strings.Contains(got, tc.want) {
+			t.Fatalf("routes %v: %s", tc.routes, got)
 		}
 	}
 }
@@ -210,15 +209,13 @@ func TestPickerRoleChipProjection(t *testing.T) {
 	for _, wantDefault := range []bool{false, true} {
 		f.WatchAuthors = toggleCSVRole(f.WatchAuthors, "CONTRIBUTOR")
 		authors, _, err := f.watchInputs(m.cfgBase)
-		label := m.repoScopeSummary()
-		if err != nil || (authors == nil) != wantDefault || strings.Contains(label, m.Text("pickerDefaultFilter")) != wantDefault {
-			t.Fatalf("role summary diverged from staged policy: authors=%v, label=%q, error=%v", authors, label, err)
+		if err != nil || (authors == nil) != wantDefault {
+			t.Fatalf("watchInputs diverged: authors=%v, error=%v", authors, err)
 		}
 	}
-	f.UseDefaultAuthors = false
-	f.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
-	if strings.Contains(m.repoScopeSummary(), m.Text("pickerDefaultFilter")) {
-		t.Fatal("explicit roles shown as inherited")
+	f.Routes = nil
+	if !strings.Contains(m.repoScopeSummary(), m.Text("rulesEmptyNew")) {
+		t.Fatalf("empty rules summary: %q", m.repoScopeSummary())
 	}
 }
 
@@ -243,14 +240,11 @@ func TestRepoWatchModeImpact(t *testing.T) {
 			m.cfgForm.NewRepoName = tc.name
 			add := ui.NewTester(func(c *ui.Context) { m.addRepository(c, pal(c)) }, 1100, 900)
 			edit := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), repoRow{Name: tc.name, Inventory: true}) }, 1100, 900)
-			var impact string
-			for _, line := range add.Texts() {
-				if strings.Contains(line, tc.want) {
-					impact = line
-				}
+			if !strings.Contains(strings.Join(add.Texts(), " "), "Included in polling") {
+				t.Fatalf("add missing polling default: %q", add.Texts())
 			}
-			if impact == "" || !edit.HasText(impact) || len(m.cfgForm.Repos) != 0 || f.saveCalls != 0 {
-				t.Fatalf("add %q, edit %q", add.Texts(), edit.Texts())
+			if !strings.Contains(strings.Join(edit.Texts(), " "), tc.want) || len(m.cfgForm.Repos) != 0 || f.saveCalls != 0 {
+				t.Fatalf("edit missing %q: %q", tc.want, edit.Texts())
 			}
 		})
 	}
@@ -271,24 +265,19 @@ func TestRepoWatchModeImpact(t *testing.T) {
 	}
 	check("permissions and PR filters")
 	check("Following discovery will stop monitoring")
-	m.applyRepoWatchMode(&m.cfgForm.Repos[0], 0)
-	check("This repository will not be watched")
+	m.applyRepoWatchMode(&m.cfgForm.Repos[0], 1)
+	check("Review settings are kept")
 	m.undoMode(row, store.RepoWatchInclude)
 	check("Following discovery will stop monitoring")
-	m.applyRepoWatchMode(&m.cfgForm.Repos[0], 2)
-	check("Review settings are kept")
-	m.applyRepoWatchMode(&m.cfgForm.Repos[0], 1)
+	m.applyRepoWatchMode(&m.cfgForm.Repos[0], 0)
 	want := cfg.Repos[0]
 	want.SetWatchMode(store.RepoWatchInclude)
 	if !store.EqualRepoConfig(m.cfgForm.Repos[0], want) || f.saveCalls != 0 {
 		t.Fatalf("mode change lost overrides or saved: %+v", m.cfgForm.Repos)
 	}
-	m.cfgForm.WatchOwners = "team, outside"
-	m.applyRepoWatchMode(&m.cfgForm.Repos[0], 0)
-	check("Pending rediscovery")
 	m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{Name: "OUTSIDE/project", Watch: true})
 	v.Frame()
-	if !v.HasText(m.Text("repoConflictSources")) || v.HasText(m.Text("repoWatchInherit")) {
+	if !v.HasText(m.Text("repoConflictSources")) || v.HasText(m.Text("repoWatchInclude")) {
 		t.Fatal("conflicting entries offered a normal watch selector")
 	}
 }
@@ -317,7 +306,6 @@ func TestRepoWatchModeReopen(t *testing.T) {
 	const name = "outside/project"
 	cfg.Repos = []store.RepoConfig{{Name: name, Watch: true, TokensPerDay: 500000, AutoPost: boolPtr(false)}}
 	for _, tc := range []struct{ key, mode string }{
-		{"repoWatchInherit", store.RepoWatchInherit},
 		{"repoWatchExclude", store.RepoWatchExclude},
 		{"repoWatchInclude", store.RepoWatchInclude},
 	} {

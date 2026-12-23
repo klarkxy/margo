@@ -129,9 +129,9 @@ func (m *Model) runDecision(c *ui.Context, pr engine.PRView, selected engine.Att
 			}
 		}
 		ui.Text(c, m.Text("runNextStep")+" · "+m.runNext(pr)).FontSize(12.5).TextColor(p.Text)
-		if state == "filtered" && uiButtonSmall(c, m.Text("repoScopeTab"), btnQuiet).AlignSelf(ui.Start).Clicked() {
+		if state == "filtered" && uiButtonSmall(c, m.Text("routesTab"), btnQuiet).AlignSelf(ui.Start).Clicked() {
 			m.openRepoList(pr.Key.FullName())
-			m.openRepoSettings(pr.Key.FullName(), reposScope)
+			m.openRepoSettings(pr.Key.FullName(), reposRoutes)
 		}
 		if s != nil && (s.Reason == string(policy.ReasonAccessBlocked) || s.Reason == "github_read_permission") && uiButtonSmall(c, m.Text("navRepos"), btnSecondary).AlignSelf(ui.Start).Clicked() {
 			m.openRepoList(pr.Key.FullName())

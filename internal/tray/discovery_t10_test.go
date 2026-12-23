@@ -43,140 +43,31 @@ func findRepoConfig(repos []store.RepoConfig, name string) *store.RepoConfig {
 }
 
 func TestUIDiscoveryScopeAndRepair(t *testing.T) {
-	t.Run("scope order who hints and role tri-state", func(t *testing.T) {
+	t.Run("ordered rules tab and repair entries", func(t *testing.T) {
 		cfg := store.DefaultConfig()
 		cfg.Watch.Owners = []string{"klarkxy"}
-		cfg.Watch.Who = "requested"
 		m, _ := discoveryT10Fixture(t, cfg, discoveryF58(false))
-		m.repoTab = reposScope
+		m.repoTab = reposRoutes
 		v := ui.NewTester(m.View, 1180, 1400)
 		v.Frame()
 
-		_, okOwner := v.Find(m.Text("cfgOwners"))
-		who, okWho := v.Find(m.Text("cfgWho"))
-		authors, okAuthors := v.Find(m.Text("cfgAuthors"))
-		summary, okSummary := v.Find(m.Text("repoScopeSummaryLabel"))
-		if okOwner || !okWho || !okAuthors || !okSummary {
-			t.Fatalf("missing scope sections: %q", v.Texts())
-		}
-		if !(who.Y < authors.Y && authors.Y < summary.Y) {
-			t.Fatalf("scope sections out of order: who=%v authors=%v summary=%v", who.Y, authors.Y, summary.Y)
-		}
-
-		for _, tc := range []struct{ button, hint string }{
-			{"whoMine", "whoMineHint"},
-			{"whoReq", "whoReqHint"},
-			{"discoveryAllAuthors", "whoAllHint"},
-		} {
-			if err := v.Click(m.Text(tc.button)); err != nil {
-				t.Fatal(err)
-			}
-			v.Frame()
-			if !v.HasText(m.Text(tc.hint)) {
-				t.Fatalf("who %s missing role-restriction hint: %q", tc.button, v.Texts())
-			}
-		}
-
-		base := m.cfgBase
-		formBase := newConfigForm(base)
-		if !m.cfgForm.usesDefaultAuthors() {
-			t.Fatal("default roles should start inherited")
-		}
-		if next, err := m.cfgForm.toConfig(base); err != nil || next.Watch.Authors != nil {
-			t.Fatalf("default roles should serialize as nil: %#v, %v", next.Watch.Authors, err)
-		}
-
-		if err := v.Click(m.Text("repoRolesCustom")); err != nil {
-			t.Fatal(err)
-		}
-		v.Frame()
-		if m.cfgForm.usesDefaultAuthors() {
-			t.Fatal("custom roles still reported as default")
-		}
-		next, err := m.cfgForm.toConfig(base)
-		if err != nil || next.Watch.Authors == nil || !slices.Equal(next.Watch.Authors, store.DefaultWatchAuthors()) {
-			t.Fatalf("custom roles did not serialize explicitly: %#v, %v", next.Watch.Authors, err)
-		}
-		change := m.configChange("watch.authors", &formBase)
-		change.undo()
-		m.stageConfigEdit()
-		v.Frame()
-		if !m.cfgForm.usesDefaultAuthors() {
-			t.Fatal("undo did not restore default role mode")
-		}
-
-		if err := v.Click(m.Text("repoRolesNone")); err != nil {
-			t.Fatal(err)
-		}
-		v.Frame()
-		if !v.HasText(m.Text("repoRolesEmpty")) || m.cfgForm.usesDefaultAuthors() {
-			t.Fatalf("explicit empty roles not shown separately: %q", v.Texts())
-		}
-		next, err = m.cfgForm.toConfig(base)
-		if err != nil || next.Watch.Authors == nil || len(next.Watch.Authors) != 0 {
-			t.Fatalf("explicit empty roles not serialized as []: %#v, %v", next.Watch.Authors, err)
-		}
-		change = m.configChange("watch.authors", &formBase)
-		change.undo()
-		m.stageConfigEdit()
-		v.Frame()
-		if !m.cfgForm.usesDefaultAuthors() {
-			t.Fatal("undo did not restore default role mode after empty")
-		}
-
-		if err := v.Click(m.Text("repoRolesCustom")); err != nil {
-			t.Fatal(err)
-		}
-		v.Frame()
-		for _, role := range store.DefaultWatchAuthors() {
-			labelKey := map[string]string{"OWNER": "roleOwner", "MEMBER": "roleMember", "COLLABORATOR": "roleCollab"}[role]
-			if err := v.Click(m.Text(labelKey)); err != nil {
-				t.Fatal(err)
-			}
-			v.Frame()
-			next, err = m.cfgForm.toConfig(base)
-			if err != nil || slices.Contains(next.Watch.Authors, role) {
-				t.Fatalf("removing %s left it in the draft: %#v, %v", role, next.Watch.Authors, err)
-			}
-			if err := v.Click(m.Text(labelKey)); err != nil {
-				t.Fatal(err)
-			}
-			v.Frame()
-			next, err = m.cfgForm.toConfig(base)
-			if err != nil || !slices.Contains(next.Watch.Authors, role) {
-				t.Fatalf("restoring %s failed: %#v, %v", role, next.Watch.Authors, err)
-			}
-		}
-		if err := v.Click(m.Text("repoRolesDefault")); err != nil {
-			t.Fatal(err)
-		}
-		v.Frame()
-		if !m.cfgForm.usesDefaultAuthors() {
-			t.Fatal("switching back to default roles failed")
-		}
-		if next, err := m.cfgForm.toConfig(base); err != nil || next.Watch.Authors != nil {
-			t.Fatalf("default role mode did not return to nil: %#v, %v", next.Watch.Authors, err)
+		if !v.HasText(m.Text("rulesSectionTitleNew")) || !v.HasText("+ "+m.Text("ruleAddToggleNew")) {
+			t.Fatalf("missing rules sections: %q", v.Texts())
 		}
 
 		// Special configurations expand automatically and keep repair entries.
 		special := store.DefaultConfig()
-		special.Watch.Authors = []string{}
 		special.Watch.Owners = []string{"a,b"}
 		sm, _ := discoveryT10Fixture(t, special, discoveryF58(false))
-		sm.repoTab = reposScope
+		sm.repoTab = reposList
 		sv := ui.NewTester(sm.View, 1180, 1300)
-		if !sv.HasText(sm.Text("cfgAuthors")) || !sv.HasText(sm.Text("repoRolesNone")) || !sv.HasText(sm.Text("repoRolesEmpty")) {
-			t.Fatalf("special scope config not expanded or repair entry missing: %q", sv.Texts())
-		}
-		sm.repoTab = reposDiscovery
-		sv.Frame()
 		if !sv.HasText(sm.Text("repoConfirmOwners")) || !sv.HasText(sm.Text("cfgOwners")) {
-			t.Fatalf("owner repair missing from discovery: %q", sv.Texts())
+			t.Fatalf("owner repair missing from Repositories tab: %q", sv.Texts())
 		}
 		legacy := store.DefaultConfig()
 		legacy.Watch.Authors = []string{"FUTURE_ROLE", "CONTRIBUTOR"}
 		lm, _ := discoveryT10Fixture(t, legacy, discoveryF58(false))
-		lm.repoTab = reposScope
+		lm.repoTab = reposRoutes
 		lv := ui.NewTester(lm.View, 1180, 1300)
 		if !lv.HasText(lm.Text("cfgAuthors")) || !lv.HasText("FUTURE_ROLE") {
 			t.Fatalf("legacy role repair entry not visible: %q", lv.Texts())
@@ -190,7 +81,7 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 		cfg.Repos = []store.RepoConfig{{
 			Name: "klarkxy/source", WatchMode: store.RepoWatchExclude, Model: "source-model", Effort: "high",
 			Intensity: store.IntensityHeavy, Plan: "groups", Language: "ja", Timeout: "20m", IdleTimeout: "2m",
-			TokensPerDay: 500_000, MaxLines: 12, InlineMinSeverity: store.InlineMinSeverityMedium, AutoPost: boolPtr(true),
+			TokensPerDay: 500_000, MaxLines: 12, InlineMinSeverity: store.InlineMinSeverityWarning, AutoPost: boolPtr(true),
 		}}
 		m, f := discoveryT10Fixture(t, cfg, discoveryF58(false))
 		m.openRepositoryPicker()
@@ -215,7 +106,7 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 			t.Fatal("unsupported address lacked inline error")
 		}
 		m.cfgForm.NewRepoName = "https://github.com/Klarkxy/New-App/pull/5"
-		m.cfgForm.NewRepoMode = 2
+		m.cfgForm.NewRepoMode = 1
 		m.cfgEditRev++
 		v.Frame()
 		if v.HasText(m.Text("pickerInvalid")) || !v.HasText("Klarkxy/New-App") || !v.HasText(m.Text("pickerRepoOnly")) {
@@ -239,7 +130,7 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 		if copied == nil || copied.Name != "Klarkxy/New-App" || copied.Model != "source-model" || copied.Effort != "high" ||
 			copied.Intensity != store.IntensityHeavy || copied.Plan != "groups" || copied.Language != "ja" ||
 			copied.Timeout != "20m" || copied.IdleTimeout != "2m" || copied.TokensPerDay != 500_000 || copied.MaxLines != 12 ||
-			copied.InlineMinSeverity != store.InlineMinSeverityMedium ||
+			copied.InlineMinSeverity != store.InlineMinSeverityWarning ||
 			copied.AutoPost != nil || copied.EffectiveWatchMode() != store.RepoWatchExclude {
 			t.Fatalf("copied repository settings mismatch: %+v", copied)
 		}
@@ -276,18 +167,18 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 			t.Fatalf("duplicate locate rewrote existing settings: %+v", got)
 		}
 
-		// Scope edit and cancel keep the rest of the draft untouched.
+		// Rules tab switch and cancel keep the rest of the draft untouched.
 		m.openRepositoryPicker()
 		m.cfgForm.NewRepoName = "outside/new"
-		m.cfgForm.NewRepoMode = 1
+		m.cfgForm.NewRepoMode = 0
 		m.cfgEditRev++
 		v.Frame()
-		if err := v.Click(m.Text("pickerEditScope")); err != nil {
+		if err := v.Click(m.Text("routesTab")); err != nil {
 			t.Fatal(err)
 		}
 		v.Frame()
-		if m.repoTab != reposScope || m.cfgForm.NewRepoName != "outside/new" {
-			t.Fatal("edit scope lost the pending repository input")
+		if m.repoTab != reposRoutes || m.cfgForm.NewRepoName != "outside/new" {
+			t.Fatal("edit rules lost the pending repository input")
 		}
 		m.repoTab = reposList
 		v.Frame()

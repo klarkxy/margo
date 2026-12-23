@@ -235,7 +235,7 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	view.Frame()
-	if err := view.Click("+ " + m.Text("routeAddToggle")); err != nil {
+	if err := view.Click("+ " + m.Text("ruleAddToggleNew")); err != nil {
 		t.Fatalf("open route creator: %v", err)
 	}
 	m.cfgForm.NewRouteName = "acme-ext"
@@ -245,14 +245,14 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 	m.cfgForm.NewRouteIntensity = store.IntensityHeavy
 	m.cfgForm.NewRouteEffort = "high"
 	view.Frame()
-	if err := view.Click("+ " + m.Text("routeCreateBtn")); err != nil {
+	if err := view.Click("+ " + m.Text("ruleCreateBtnNew")); err != nil {
 		t.Fatalf("create route: %v", err)
 	}
 	clickConfigApply(t, m, view)
 	waitPhaseB(t, func() bool {
-		return len(f.cfgSnapshot().Routes) == 1
+		return len(f.cfgSnapshot().Routes) == 2
 	})
-	savedRoute := f.cfgSnapshot().Routes[0]
+	savedRoute := f.cfgSnapshot().Routes[1]
 	if savedRoute.Name != "acme-ext" || savedRoute.Model != "@heavy" || savedRoute.Intensity != "heavy" || savedRoute.Effort != "high" {
 		t.Fatalf("saved route = %+v", savedRoute)
 	}
@@ -262,7 +262,7 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 
 	view.Frame()
 	joined := strings.Join(view.Texts(), " | ")
-	if !strings.Contains(joined, "#1 acme-ext") || !strings.Contains(joined, m.Text("runPreviewModel")+" @heavy") {
+	if !strings.Contains(joined, "#2 acme-ext") || !strings.Contains(joined, m.Text("runPreviewModel")+": @heavy") {
 		t.Fatalf("route card summary missing in %q", joined)
 	}
 }

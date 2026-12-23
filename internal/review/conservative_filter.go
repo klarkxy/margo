@@ -1,0 +1,666 @@
+package review
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
+)
+
+// ProtectedCategory identifies one of the five subject categories that receive
+// an unconditional retention veto BEFORE correctness evaluation in the
+// conservative secondary filter.
+type ProtectedCategory string
+
+const (
+	ProtectedNone                ProtectedCategory = "none"
+	ProtectedMemorySafety        ProtectedCategory = "memory_safety"
+	ProtectedConcurrency         ProtectedCategory = "concurrency"
+	ProtectedDeclarationsLinkage ProtectedCategory = "declarations_linkage"
+	ProtectedBehavioralCompat    ProtectedCategory = "behavioral_compat"
+	ProtectedUnusedParams        ProtectedCategory = "unused_params"
+)
+
+// RemovalGround identifies the exhaustive grounds under which the opt-in
+// conservative secondary filter may remove a finding.
+type RemovalGround string
+
+const (
+	GroundKeep                 RemovalGround = "keep"
+	GroundAbsentFromDiff       RemovalGround = "ground_a_absent_from_diff"
+	GroundLiteralContradiction RemovalGround = "ground_b_literal_contradiction"
+)
+
+// FilterAnalysisEntry records the filter's per-finding reasoning BEFORE
+// committing final removal IDs.
+type FilterAnalysisEntry struct {
+	ID                string            `json:"id"`
+	ProtectedCategory ProtectedCategory `json:"protected_category"`
+	Ground            RemovalGround     `json:"ground"`
+	Reasoning         string            `json:"reasoning"`
+}
+
+// ConservativeFilterDecision is the structured JSON reply returned by the
+// conservative secondary filter. Note that analysis is ordered strictly before
+// comment_ids so the model evaluates protected subjects and grounds before
+// committing removal IDs.
+type ConservativeFilterDecision struct {
+	Analysis   []FilterAnalysisEntry `json:"analysis"`
+	CommentIDs []string              `json:"comment_ids"`
+}
+
+// FilteredFindingRecord records a single removed or vetoed finding decision.
+type FilteredFindingRecord struct {
+	ID                string            `json:"id"`
+	Ground            RemovalGround     `json:"ground,omitempty"`
+	ProtectedCategory ProtectedCategory `json:"protected_category,omitempty"`
+	Reasoning         string            `json:"reasoning,omitempty"`
+}
+
+// ConservativeFilterReport summarizes the outcome of the opt-in conservative filter.
+type ConservativeFilterReport struct {
+	Enabled            bool                    `json:"enabled"`
+	EvaluatedCount     int                     `json:"evaluated_count"`
+	KeptCount          int                     `json:"kept_count"`
+	Removed            []FilteredFindingRecord `json:"removed,omitempty"`
+	Vetoed             []FilteredFindingRecord `json:"vetoed,omitempty"`
+	SkippedInvestigate []string                `json:"skipped_investigate,omitempty"`
+	Error              string                  `json:"error,omitempty"`
+}
+
+// conservativeFilterSchema defines the JSON schema for the opt-in secondary
+// filter. Load-bearing ordering: "analysis" strictly precedes "comment_ids" in
+// both "required" and "properties".
+func conservativeFilterSchema() json.RawMessage {
+	return json.RawMessage(`{
+  "type": "object",
+  "required": ["analysis", "comment_ids"],
+  "properties": {
+    "analysis": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "protected_category", "ground", "reasoning"],
+        "properties": {
+          "id": { "type": "string" },
+          "protected_category": {
+            "enum": [
+              "none",
+              "memory_safety",
+              "concurrency",
+              "declarations_linkage",
+              "behavioral_compat",
+              "unused_params"
+            ]
+          },
+          "ground": {
+            "enum": [
+              "keep",
+              "ground_a_absent_from_diff",
+              "ground_b_literal_contradiction"
+            ]
+          },
+          "reasoning": { "type": "string" }
+        }
+      }
+    },
+    "comment_ids": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}`)
+}
+
+func normalizeProtectedCategory(cat ProtectedCategory) ProtectedCategory {
+	switch ProtectedCategory(strings.ToLower(strings.TrimSpace(string(cat)))) {
+	case ProtectedMemorySafety:
+		return ProtectedMemorySafety
+	case ProtectedConcurrency:
+		return ProtectedConcurrency
+	case ProtectedDeclarationsLinkage:
+		return ProtectedDeclarationsLinkage
+	case ProtectedBehavioralCompat:
+		return ProtectedBehavioralCompat
+	case ProtectedUnusedParams:
+		return ProtectedUnusedParams
+	default:
+		return ProtectedNone
+	}
+}
+
+func normalizeRemovalGround(g RemovalGround) RemovalGround {
+	switch RemovalGround(strings.ToLower(strings.TrimSpace(string(g)))) {
+	case GroundAbsentFromDiff:
+		return GroundAbsentFromDiff
+	case GroundLiteralContradiction:
+		return GroundLiteralContradiction
+	default:
+		return GroundKeep
+	}
+}
+
+var protectedCategoryMatchers = []struct {
+	category ProtectedCategory
+	phrases  []string
+}{
+	{
+		category: ProtectedMemorySafety,
+		phrases: []string{
+			// English
+			"use-after-free", "use after free",
+			"double-free", "double free",
+			"buffer overflow", "heap overflow", "stack overflow",
+			"out-of-bounds", "out of bounds",
+			"dangling pointer", "memory leak", "resource leak", "fd leak", "file descriptor leak",
+			"memory corruption", "nil pointer dereference", "null pointer dereference", "null dereference",
+			"uninitialized memory", "memory safety",
+			// Chinese
+			"释放后使用", "重复释放", "双重释放", "越界", "缓冲区溢出", "栈溢出", "堆溢出",
+			"悬空指针", "空指针", "内存泄漏", "资源泄漏", "句柄泄漏", "未初始化内存", "内存安全",
+			// Japanese
+			"解放後使用", "二重解放", "範囲外アクセス", "バッファオーバーフロー",
+			"ヌルポインタ", "メモリリーク", "リソースリーク", "ダングリングポインタ",
+		},
+	},
+	{
+		category: ProtectedConcurrency,
+		phrases: []string{
+			// English
+			"data race", "race condition", "deadlock", "livelock",
+			"lock order", "lock ordering", "goroutine leak",
+			"concurrent map", "thread safety", "thread-safe",
+			"atomicity", "atomic race", "non-atomic", "mutex deadlock",
+			// Chinese
+			"数据竞争", "竞态条件", "竞态", "死锁", "活锁", "锁顺序",
+			"并发读写", "并发安全", "线程安全", "原子性", "非原子", "协程泄漏", "goroutine泄漏", "goroutine 泄漏",
+			// Japanese
+			"データ競合", "競合状態", "デッドロック", "ロック順序", "スレッドセーフ", "アトミック性", "ゴルーチンリーク",
+		},
+	},
+	{
+		category: ProtectedDeclarationsLinkage,
+		phrases: []string{
+			// English
+			"undefined symbol", "duplicate symbol", "linkage error", "linkage mismatch",
+			"abi break", "abi mismatch", "declaration mismatch", "signature mismatch",
+			"interface mismatch", "header mismatch", "missing declaration", "symbol visibility", "visibility break",
+			// Chinese
+			"未定义符号", "重复符号", "链接错误", "符号冲突", "签名不匹配",
+			"声明不匹配", "接口不匹配", "头文件不匹配", "可见性破坏", "导出符号",
+			// Japanese
+			"未定義シンボル", "リンクエラー", "シグネチャ不一致", "宣言不一致", "インタフェース不一致",
+		},
+	},
+	{
+		category: ProtectedBehavioralCompat,
+		phrases: []string{
+			// English
+			"backward compat", "backwards compat", "backward-compat", "backwards-compat",
+			"compatibility break", "breaking change", "breaking api", "api compat",
+			"wire format", "protocol compat", "schema compat", "serialization compat",
+			"behavioral change", "behavior change", "behavioural change",
+			// Chinese
+			"向后兼容", "后向兼容", "兼容性破坏", "破坏性变更", "不兼容变更",
+			"协议兼容", "行为变更", "语义变更", "序列化兼容",
+			// Japanese
+			"後方互換", "互換性破壊", "破壊的変更", "挙動変更", "プロトコル互換",
+		},
+	},
+	{
+		category: ProtectedUnusedParams,
+		phrases: []string{
+			// English
+			"unused parameter", "unused param", "ignored parameter", "ignored param",
+			"unused argument", "ignored argument", "shadowed parameter",
+			"dropped parameter", "discarded parameter",
+			// Chinese
+			"未使用参数", "未使用的参数", "忽略参数", "被忽略的参数", "未使用入参", "参数被遮蔽", "参数未使用",
+			// Japanese
+			"未使用パラメータ", "未使用引数", "無視されたパラメータ", "シャドーイングされたパラメータ",
+		},
+	},
+}
+
+// DetectProtectedCategory deterministically identifies whether a finding falls
+// into one of the five protected subject categories that cannot be removed by
+// the conservative filter.
+func DetectProtectedCategory(f finding.Finding) ProtectedCategory {
+	haystack := strings.ToLower(f.Title + "\n" + f.Scenario)
+	for _, m := range protectedCategoryMatchers {
+		for _, phrase := range m.phrases {
+			if strings.Contains(haystack, phrase) {
+				return m.category
+			}
+		}
+	}
+	return ProtectedNone
+}
+
+// ApplyConservativeFilterDecision applies a parsed filter decision with hard
+// code-level enforcement of:
+//  1. investigate findings are always untouched,
+//  2. protected-subject veto runs BEFORE any correctness/removal check,
+//  3. removal requires an explicit Ground A or Ground B entry with reasoning.
+func ApplyConservativeFilterDecision(findings []finding.Finding, decision ConservativeFilterDecision) ([]finding.Finding, ConservativeFilterReport) {
+	return applyConservativeFilterDecisionWithContext(findings, decision, nil, true, nil)
+}
+
+type filterDiffCoverage struct {
+	fullCovered map[string]bool
+	truncated   map[string]bool
+}
+
+func (c *filterDiffCoverage) hasFullDiffFor(f finding.Finding) bool {
+	if c == nil {
+		return true
+	}
+	norm := normalizeEvidencePath(f.Path)
+	if norm == "" {
+		return false
+	}
+	return c.fullCovered[norm] && !c.truncated[norm]
+}
+
+func applyConservativeFilterDecisionWithContext(
+	findings []finding.Finding,
+	decision ConservativeFilterDecision,
+	input *source.ReviewInput,
+	fullInL2 bool,
+	coverage *filterDiffCoverage,
+) ([]finding.Finding, ConservativeFilterReport) {
+	report := ConservativeFilterReport{
+		Enabled: true,
+	}
+	diffIdx := buildDiffEvidenceIndex(input)
+	requestedRemove := make(map[string]bool, len(decision.CommentIDs))
+	for _, id := range decision.CommentIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			requestedRemove[trimmed] = true
+		}
+	}
+	analysisByID := make(map[string]FilterAnalysisEntry, len(decision.Analysis))
+	for _, entry := range decision.Analysis {
+		id := strings.TrimSpace(entry.ID)
+		if id != "" {
+			analysisByID[id] = entry
+		}
+	}
+
+	kept := make([]finding.Finding, 0, len(findings))
+	for _, f := range findings {
+		if f.Kind == finding.KindInvestigate {
+			report.SkippedInvestigate = append(report.SkippedInvestigate, f.ID)
+			kept = append(kept, f)
+			continue
+		}
+		report.EvaluatedCount++
+		entry, hasEntry := analysisByID[f.ID]
+
+		// Step 1: Protected-subject veto applied BEFORE correctness check.
+		protected := DetectProtectedCategory(f)
+		if protected == ProtectedNone && hasEntry {
+			protected = normalizeProtectedCategory(entry.ProtectedCategory)
+		}
+		if protected != ProtectedNone {
+			if requestedRemove[f.ID] {
+				report.Vetoed = append(report.Vetoed, FilteredFindingRecord{
+					ID:                f.ID,
+					ProtectedCategory: protected,
+					Reasoning:         strings.TrimSpace(entry.Reasoning),
+				})
+			}
+			kept = append(kept, f)
+			continue
+		}
+
+		// Step 2: 2-ground removal bar (Ground A or Ground B only).
+		if !requestedRemove[f.ID] || !hasEntry {
+			kept = append(kept, f)
+			continue
+		}
+		ground := normalizeRemovalGround(entry.Ground)
+		reasoning := strings.TrimSpace(entry.Reasoning)
+		if (ground != GroundAbsentFromDiff && ground != GroundLiteralContradiction) || reasoning == "" {
+			kept = append(kept, f)
+			continue
+		}
+		// Deterministic Ground-A guard when L2 omitted the full diff: refuse
+		// Ground A removal if the filter did not receive the complete diff for
+		// this finding's file, or if the file/hunk is actually present in input.Diff
+		// without complete excerpt coverage.
+		if ground == GroundAbsentFromDiff && !fullInL2 {
+			norm := normalizeEvidencePath(f.Path)
+			if !coverage.hasFullDiffFor(f) || (input != nil && input.Diff != nil && diffIdx.inDiff[norm] && diffIdx.overlapsHunk(norm, f.StartLine, f.EndLine) && !coverage.hasFullDiffFor(f)) {
+				kept = append(kept, f)
+				continue
+			}
+		}
+		report.Removed = append(report.Removed, FilteredFindingRecord{
+			ID:        f.ID,
+			Ground:    ground,
+			Reasoning: reasoning,
+		})
+	}
+	report.KeptCount = len(kept)
+	return kept, report
+}
+
+// BuildConservativeFilterTask renders the task-level prompt for the opt-in
+// conservative secondary filter without touching L0-L2.
+func BuildConservativeFilterTask(findings []finding.Finding, evidence *EvidenceVerificationReport, language string) string {
+	return BuildConservativeFilterTaskWithDiff(findings, evidence, nil, true, language)
+}
+
+// BuildConservativeFilterTaskWithDiff renders the filter task prompt and, when
+// L2 omitted the full diff (!fullInL2), embeds numbered diffs for the files
+// referenced by candidate findings so Ground A/B checks have the subject diff.
+func BuildConservativeFilterTaskWithDiff(findings []finding.Finding, evidence *EvidenceVerificationReport, input *source.ReviewInput, fullInL2 bool, language string) string {
+	task, _ := buildConservativeFilterTaskWithCoverage(findings, evidence, input, fullInL2, language)
+	return task
+}
+
+func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidence *EvidenceVerificationReport, input *source.ReviewInput, fullInL2 bool, language string) (string, *filterDiffCoverage) {
+	var b strings.Builder
+	b.WriteString("# Next task: conservative secondary verification filter\n\n")
+	b.WriteString("You are reviewing deduplicated bug/security findings before publication.\n\n")
+	b.WriteString("## Asymmetric loss rule\n\n")
+	b.WriteString("Dropping a real bug is far worse than keeping a borderline finding. Your default decision for every finding is KEEP. Remove a finding ONLY when you can prove beyond reasonable doubt that it meets one of the two exhaustive removal grounds below.\n\n")
+	b.WriteString("## Step 1: Protected-subject veto (apply BEFORE checking correctness)\n\n")
+	b.WriteString("Before evaluating whether a finding is right or wrong, classify `protected_category`. If a finding concerns any of the following five protected subjects, set `protected_category` accordingly, set `ground` to `keep`, and NEVER place its ID in `comment_ids`:\n")
+	b.WriteString("1. `memory_safety` (use-after-free, double-free, out-of-bounds, nil/null dereference, memory/resource leak, uninitialized memory)\n")
+	b.WriteString("2. `concurrency` (data race, race condition, deadlock, lock ordering, atomicity, concurrent map access, goroutine leak)\n")
+	b.WriteString("3. `declarations_linkage` (declarations, linkage, symbol/ABI/signature/interface/header/visibility breaks)\n")
+	b.WriteString("4. `behavioral_compat` (behavioral or backward-compatibility breaks, API/wire/protocol/schema/serialization compatibility)\n")
+	b.WriteString("5. `unused_params` (unused, ignored, or shadowed parameters/arguments)\n\n")
+	b.WriteString("## Step 2: Exhaustive two-ground removal bar\n\n")
+	b.WriteString("Only when `protected_category` is `none` may you consider removal, and ONLY on one of two grounds:\n")
+	b.WriteString("- `ground_a_absent_from_diff`: the cited code, symbol, or line does not exist in the subject diff at all.\n")
+	b.WriteString("- `ground_b_literal_contradiction`: a literal line visible in the subject diff directly contradicts the finding's factual claim in a single step with zero speculation.\n")
+	b.WriteString("Do NOT remove a finding for low impact, style, speculation, or assumed intent.\n\n")
+	var cov *filterDiffCoverage
+	if !fullInL2 {
+		var excerpt string
+		excerpt, cov = renderCandidateSubjectDiff(findings, input, fullDiffCap)
+		if excerpt != "" {
+			b.WriteString("## Subject diff for candidate findings (partial excerpt)\n\n")
+			b.WriteString("Note: Because the full PR diff was omitted from L2, only the candidate-file excerpts shown below are included. Do NOT use `ground_a_absent_from_diff` for any file whose diff is omitted or truncated below.\n\n")
+			b.WriteString(excerpt)
+			b.WriteString("\n\n")
+		} else {
+			b.WriteString("Note: The full PR diff is not shown here. Do NOT use `ground_a_absent_from_diff` when a file's subject diff is unavailable.\n\n")
+		}
+	}
+	if summary := FormatUnverifiedEvidenceSummary(evidence); summary != "" {
+		b.WriteString("## Deterministic citation check signals\n\n")
+		b.WriteString(summary)
+		b.WriteString("\n\n")
+	}
+	b.WriteString("## Candidate findings to evaluate\n\n")
+	for _, f := range findings {
+		if f.Kind == finding.KindInvestigate {
+			continue
+		}
+		fmt.Fprintf(&b, "### %s\n[%s/%s] %s:%d-%d\nTitle: %s\nScenario: %s\n", f.ID, f.Kind, f.Severity, f.Path, f.StartLine, f.EndLine, f.Title, f.Scenario)
+		for _, ref := range f.Evidence {
+			fmt.Fprintf(&b, "Evidence: %s:%d-%d %s\n", ref.Path, ref.StartLine, ref.EndLine, ref.Note)
+		}
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "## Output format\n\nWrite `reasoning` in %s. Always emit `analysis` BEFORE `comment_ids` so you evaluate protected subjects and removal grounds before selecting IDs to remove. Reply without calling any tool, with JSON in this exact format and nothing else:\n\n", languageName(language))
+	b.WriteString("```json\n")
+	b.WriteString(`{
+  "analysis": [
+    {
+      "id": "finding-id",
+      "protected_category": "none | memory_safety | concurrency | declarations_linkage | behavioral_compat | unused_params",
+      "ground": "keep | ground_a_absent_from_diff | ground_b_literal_contradiction",
+      "reasoning": "one concise sentence"
+    }
+  ],
+  "comment_ids": ["id-to-remove-only-when-ground-a-or-b-and-not-protected"]
+}`)
+	b.WriteString("\n```\n")
+	return b.String(), cov
+}
+
+func trimDiffFileToBudget(f *diff.File, targetLines map[int]bool, budget int) (string, bool) {
+	if f == nil || budget <= 0 {
+		return "", false
+	}
+	full := diff.Numbered([]*diff.File{f})
+	if len(full) <= budget {
+		return full, false
+	}
+	// Prioritize hunks overlapping candidate findings' lines, then fit remaining hunks.
+	var primary, secondary []*diff.Hunk
+	for _, h := range f.Hunks {
+		if h == nil {
+			continue
+		}
+		overlaps := false
+		for _, l := range h.Lines {
+			if (l.Kind == diff.LineContext || l.Kind == diff.LineAdded) && targetLines[l.HeadLine] {
+				overlaps = true
+				break
+			}
+		}
+		if overlaps {
+			primary = append(primary, h)
+		} else {
+			secondary = append(secondary, h)
+		}
+	}
+	ordered := append(primary, secondary...)
+	var kept []*diff.Hunk
+	for _, h := range ordered {
+		trial := *f
+		trial.Hunks = append(append([]*diff.Hunk(nil), kept...), h)
+		rendered := diff.Numbered([]*diff.File{&trial})
+		if len(rendered) <= budget {
+			kept = append(kept, h)
+		}
+	}
+	if len(kept) == 0 {
+		return "", true
+	}
+	trial := *f
+	trial.Hunks = kept
+	return diff.Numbered([]*diff.File{&trial}) + "\n[file diff truncated to fit filter budget]", true
+}
+
+func renderCandidateSubjectDiff(findings []finding.Finding, input *source.ReviewInput, budget int) (string, *filterDiffCoverage) {
+	cov := &filterDiffCoverage{
+		fullCovered: map[string]bool{},
+		truncated:   map[string]bool{},
+	}
+	if input == nil || input.Diff == nil || budget <= 0 {
+		return "", cov
+	}
+	wanted := map[string]bool{}
+	targetLines := map[string]map[int]bool{}
+	addLines := func(path string, start, end int) {
+		norm := normalizeEvidencePath(path)
+		if norm == "" {
+			return
+		}
+		wanted[norm] = true
+		if targetLines[norm] == nil {
+			targetLines[norm] = map[int]bool{}
+		}
+		if start > 0 && end >= start && end-start <= 200 {
+			for ln := start; ln <= end; ln++ {
+				targetLines[norm][ln] = true
+			}
+		}
+	}
+	for _, f := range findings {
+		if f.Kind == finding.KindInvestigate {
+			continue
+		}
+		addLines(f.Path, f.StartLine, f.EndLine)
+		for _, ref := range f.Evidence {
+			addLines(ref.Path, ref.StartLine, ref.EndLine)
+		}
+	}
+	if len(wanted) == 0 {
+		return "", cov
+	}
+	var selected []*diff.File
+	for _, f := range input.Diff.Reviewed() {
+		if f != nil && wanted[normalizeEvidencePath(f.Path)] {
+			selected = append(selected, f)
+		}
+	}
+	if len(selected) == 0 {
+		return "", cov
+	}
+	var out strings.Builder
+	omittedAny := false
+	for _, f := range selected {
+		norm := normalizeEvidencePath(f.Path)
+		remaining := budget - out.Len()
+		if out.Len() > 0 {
+			remaining-- // newline separator
+		}
+		if remaining <= 0 {
+			cov.truncated[norm] = true
+			omittedAny = true
+			continue
+		}
+		chunk, truncated := trimDiffFileToBudget(f, targetLines[norm], remaining)
+		if chunk == "" {
+			cov.truncated[norm] = true
+			omittedAny = true
+			continue
+		}
+		if out.Len() > 0 {
+			out.WriteByte('\n')
+		}
+		out.WriteString(chunk)
+		if truncated {
+			cov.truncated[norm] = true
+			omittedAny = true
+		} else {
+			cov.fullCovered[norm] = true
+		}
+	}
+	if omittedAny && out.Len() > 0 {
+		out.WriteString("\n[some candidate diffs were truncated or omitted due to size limit]")
+	}
+	return strings.TrimSpace(out.String()), cov
+}
+
+func decodeConservativeFilterDecision(raw json.RawMessage) (ConservativeFilterDecision, error) {
+	var d ConservativeFilterDecision
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return ConservativeFilterDecision{}, err
+	}
+	return d, nil
+}
+
+func isCancelOrTimeoutError(ctx context.Context, err error) bool {
+	if err == nil {
+		return ctx.Err() != nil
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReviewTimeout) || ctx.Err() != nil
+}
+
+func runConservativeFilter(
+	ctx context.Context,
+	opts Options,
+	common CommonPrompts,
+	toolset []agent.Tool,
+	findings []finding.Finding,
+	evidence *EvidenceVerificationReport,
+	artifacts *Artifacts,
+	addUsage func(string, llm.Usage),
+) ([]finding.Finding, ConservativeFilterReport, *AgentReport, error) {
+	if !opts.Experiments.ConservativeFilter {
+		return findings, ConservativeFilterReport{Enabled: false, KeptCount: len(findings)}, nil, nil
+	}
+	eligibleCount := 0
+	var skipped []string
+	for _, f := range findings {
+		if f.Kind == finding.KindInvestigate {
+			skipped = append(skipped, f.ID)
+		} else {
+			eligibleCount++
+		}
+	}
+	if eligibleCount == 0 {
+		return findings, ConservativeFilterReport{
+			Enabled:            true,
+			EvaluatedCount:     0,
+			KeptCount:          len(findings),
+			SkippedInvestigate: skipped,
+		}, nil, nil
+	}
+
+	report := AgentReport{Name: "conservative-filter", Kind: "filter"}
+	failOpen := func(err error) ([]finding.Finding, ConservativeFilterReport, *AgentReport, error) {
+		msg := llm.SanitizeErrorText(err.Error())
+		report.Failed = true
+		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
+		report.Error = msg
+		var retErr error
+		if isCancelOrTimeoutError(ctx, err) {
+			retErr = err
+		}
+		return findings, ConservativeFilterReport{
+			Enabled:            true,
+			EvaluatedCount:     eligibleCount,
+			KeptCount:          len(findings),
+			SkippedInvestigate: skipped,
+			Error:              msg,
+		}, &report, retErr
+	}
+
+	logger, err := artifacts.Logger("conservative-filter")
+	if err != nil {
+		return failOpen(err)
+	}
+	slot, err := acquireAgentSlot(ctx, opts, nil, "conservative-filter", priorityFanout, true)
+	if err != nil {
+		return failOpen(timeoutError(ctx, err, opts.Timeout))
+	}
+	defer slot.release()
+	slot.report(&report)
+
+	cfg := agent.RunConfig{
+		Model:           slot.Model,
+		CheckpointModel: slot.Name,
+		Effort:          slot.Effort,
+		SessionID:       opts.sessionID,
+		System:          common.System,
+		Tools:           toolset,
+		ToolChoice:      llm.ToolChoiceNone,
+		Finish:          jsonFinish(conservativeFilterSchema(), logger),
+		MaxTurns:        3,
+		ContextWindow:   slot.ContextWindow,
+		IdleTimeout:     slot.IdleTimeout,
+		Logger:          logger,
+	}
+	task, cov := buildConservativeFilterTaskWithCoverage(findings, evidence, opts.Input, common.FullDiff, opts.Language)
+	res, err := runAgent(ctx, slot.Client, cfg, initialParts(common, task))
+	report.Stats = res.Stats
+	addUsage("conservative-filter", res.Usage)
+	if err != nil {
+		return failOpen(timeoutError(ctx, slot.wrap(err), opts.Timeout))
+	}
+	decision, err := decodeConservativeFilterDecision(res.Raw)
+	if err != nil {
+		return failOpen(fmt.Errorf("conservative filter returned invalid JSON: %w", err))
+	}
+	filtered, filterReport := applyConservativeFilterDecisionWithContext(findings, decision, opts.Input, common.FullDiff, cov)
+	report.Findings = len(filtered)
+	return filtered, filterReport, &report, nil
+}

@@ -9,7 +9,7 @@ import (
 
 const (
 	unknownBuild = "unknown"
-	APIVersion   = 2
+	APIVersion   = 3
 )
 
 var buildVersion = func() string {

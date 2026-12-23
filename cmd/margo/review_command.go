@@ -38,6 +38,52 @@ func printExcluded(excluded []sink.ExcludedFile) {
 	}
 }
 
+func excludedOutsideCoverage(excluded []sink.ExcludedFile, cov *store.CoverageSummary) []sink.ExcludedFile {
+	if cov == nil || len(excluded) == 0 {
+		return excluded
+	}
+	covered := make(map[string]bool, len(cov.Failures)+len(cov.SkipReasons))
+	for p, r := range cov.SkipReasons {
+		if p != "" && r != "" {
+			covered[p] = true
+		}
+	}
+	for _, f := range cov.Failures {
+		if f.Path != "" && f.Classification != "" {
+			covered[f.Path] = true
+		}
+	}
+	if len(covered) == 0 {
+		return excluded
+	}
+	out := make([]sink.ExcludedFile, 0, len(excluded))
+	for _, item := range excluded {
+		if covered[item.Path] {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func directionsOutsideCoverage(directions []string, cov *store.CoverageSummary) []string {
+	if cov == nil || len(cov.IncompleteDirections) == 0 || len(directions) == 0 {
+		return directions
+	}
+	covered := make(map[string]bool, len(cov.IncompleteDirections))
+	for _, d := range cov.IncompleteDirections {
+		covered[strings.TrimSpace(d)] = true
+	}
+	var out []string
+	for _, d := range directions {
+		if covered[strings.TrimSpace(d)] {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
 func printIncompleteDirections(directions []string) {
 	if len(directions) == 0 {
 		return
@@ -217,7 +263,7 @@ func printLocalResult(result review.Result, actualModel string, liveInput, asJSO
 	if result.Model != "" {
 		actualModel = result.Model
 	}
-	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Assessment: finding.CloneAssessment(result.Assessment), Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, Warnings: result.Warnings, LogDir: result.LogDir, LiveInput: liveInput}
+	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Assessment: finding.CloneAssessment(result.Assessment), Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, Coverage: store.CloneCoverageSummary(result.Coverage), Warnings: result.Warnings, LogDir: result.LogDir, LiveInput: liveInput}
 	return printLocalReview(result, meta, asJSON, asMarkdown, verbose)
 }
 
@@ -243,9 +289,12 @@ func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdo
 		if assessed := sink.AssessmentTerminal(result.Assessment); assessed != "" {
 			fmt.Print(assessed)
 		}
-		fmt.Print(sink.Terminal(result.Findings, verbose, result.IncompleteDirections...))
+		fmt.Print(sink.Terminal(result.Findings, verbose, directionsOutsideCoverage(result.IncompleteDirections, meta.Coverage)...))
+		if cov := sink.CoverageTerminal(meta.Coverage); cov != "" {
+			fmt.Print(cov)
+		}
 		printWarnings(result.Warnings)
-		printExcluded(result.Excluded)
+		printExcluded(excludedOutsideCoverage(result.Excluded, meta.Coverage))
 	}
 	printFailures(result)
 	if !asJSON && !asMarkdown {

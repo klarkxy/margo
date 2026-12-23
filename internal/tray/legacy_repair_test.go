@@ -88,7 +88,7 @@ func TestLegacyRoleRepairGate(t *testing.T) {
 	cfg.Watch.Authors = []string{"FUTURE_ROLE", "CONTRIBUTOR"}
 	m, f := phaseBFixture(t, cfg)
 	m.SetActivePage(PageRepos)
-	m.repoTab = reposScope
+	m.repoTab = reposRoutes
 	v := ui.NewTester(m.View, 1164, 1100)
 	click := func(label string) {
 		t.Helper()

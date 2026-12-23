@@ -14,6 +14,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -1451,7 +1452,7 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 			m.queueFilter = queueFilterAll
 		}
 		uiSegmentedCompact(c, &m.queueFilter, []string{
-			m.Text("qAllJobs"), m.Text("filterActive"), m.Text("filterError"), m.Text("qDone"),
+			m.Text("qAllJobs"), m.Text("qRunning"), m.Text("qWaiting"), m.Text("filterError"), m.Text("qDone"),
 		}, "wb-queue-filter")
 		sortQueuePRs(current, m.queueFilter, draftByID, draftByPR)
 	}
@@ -1577,8 +1578,19 @@ func (m *Model) sidebarItemReason(item PRItem) string {
 		}
 		return m.Text("attnDraft")
 	}
+	if item.View.Reason == policy.ReasonRuleSkip || item.View.Reason == policy.ReasonNoRuleMatched {
+		if matched := m.matchedRuleText(item.View); matched != "" {
+			return matched
+		}
+	}
 	if ex, ok := explainPR(item.View); ok {
+		if matched := m.matchedRuleText(item.View); matched != "" {
+			return matched + " · " + m.Text(ex.key)
+		}
 		return m.Text(ex.key)
+	}
+	if matched := m.matchedRuleText(item.View); matched != "" && item.Badge == BadgeNone {
+		return matched
 	}
 	switch item.Badge {
 	case BadgeRunning:

@@ -252,7 +252,7 @@ func seedTwoBlockerPR(t *testing.T, st *state.Store, base, head string, postedAt
 		Path:      "lock.go",
 		StartLine: 16,
 		EndLine:   18,
-		Severity:  finding.SeverityHigh,
+		Severity:  finding.SeverityError,
 		Kind:      finding.KindBug,
 		Title:     "Unsynchronized write in writeLocked",
 		Scenario:  "writeLocked mutates s.data without acquiring s.mu.",
@@ -264,7 +264,7 @@ func seedTwoBlockerPR(t *testing.T, st *state.Store, base, head string, postedAt
 		Path:      "lock.go",
 		StartLine: 20,
 		EndLine:   22,
-		Severity:  finding.SeverityHigh,
+		Severity:  finding.SeverityError,
 		Kind:      finding.KindBug,
 		Title:     "Flush returns nil without syncing buffer",
 		Scenario:  "Flush ignores pending writes.",
@@ -1137,6 +1137,9 @@ func TestFollowupAcceptanceFourScenariosMetrics(t *testing.T) {
 		defer llmServer.Close()
 
 		cfg := acceptanceLLMConfig(llmServer.URL, false, nil)
+		// lock.go is a concurrency-sensitive file that bypasses survey's fast path;
+		// exercise single-group mode directly here to measure the 2-turn read_discussion flow.
+		cfg.Plan = "groups"
 		ghClient := &gh.Client{BaseURL: ghServer.URL, HTTP: ghServer.Client(), User: "me"}
 		execStart := time.Now()
 		res, err := runner.PreparePRReview(t.Context(), runner.Deps{

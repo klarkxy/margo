@@ -90,11 +90,7 @@ func draftRepos(base, edited []store.RepoConfig) []store.RepoConfig {
 // Omitted and empty matchers both mean "all". Compare copies so a draft
 // can return to its saved state without normalizing the original config.
 func equalDraftRoute(a, b store.RouteConfig) bool {
-	if !slices.Equal(a.Repos, b.Repos) || !slices.Equal(a.Authors, b.Authors) {
-		return false
-	}
-	a.Repos, a.Authors = b.Repos, b.Authors
-	return reflect.DeepEqual(a, b)
+	return store.EqualRouteConfig(a, b)
 }
 
 // Compute the change set from the same candidate that Apply will send. Do not

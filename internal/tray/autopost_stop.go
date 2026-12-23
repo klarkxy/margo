@@ -80,6 +80,7 @@ func (m *Model) prepareStopAutoPost() func(context.Context) error {
 	m.mu.Unlock()
 	next := m.cfgBase
 	next.Repos = store.CloneRepos(m.cfgBase.Repos)
+	next.Routes = store.CloneRoutes(m.cfgBase.Routes)
 	next.DisableAllAutoPost()
 	save := m.prepareConfigWrite(next, m.cfgRevision, configWrite{stopAutoPost: true})
 	return func(ctx context.Context) error {
@@ -160,6 +161,11 @@ func (m *Model) autoPostControls(c *ui.Context, globalOn, anyOn bool) {
 						m.cfgForm.Repos[i].AutoPost = nil
 					}
 				}
+				for i := range m.cfgForm.Routes {
+					if m.cfgForm.Routes[i].AutoPost != nil && *m.cfgForm.Routes[i].AutoPost {
+						m.cfgForm.Routes[i].AutoPost = nil
+					}
+				}
 			} else {
 				m.cfgForm.WatchAutoPost = value
 			}
@@ -177,6 +183,11 @@ func (f configForm) anyAutoPostEnabled() bool {
 	}
 	for _, r := range f.Repos {
 		if r.AutoPost != nil && *r.AutoPost && store.ValidRepoName(r.Name) {
+			return true
+		}
+	}
+	for _, r := range f.Routes {
+		if r.AutoPost != nil && *r.AutoPost {
 			return true
 		}
 	}

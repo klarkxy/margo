@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/layerfs"
 )
 
 const (
@@ -361,6 +363,40 @@ func (env Env) readHeadFile(ctx context.Context, rel string) (string, string, er
 		return "", "", fmt.Errorf("read %s: binary file (%d bytes)", rel, blob.Size)
 	}
 	return blob.Content, env.dependencyOrigin(blob), err
+}
+
+// ReadHeadContent returns the head-side text content of path when available.
+// It returns os.ErrNotExist when the file does not exist on the head side (or
+// is binary / base-only), and returns another non-nil error on read or policy
+// failure so callers can distinguish absent files from unreadable ones.
+func (env Env) ReadHeadContent(ctx context.Context, path string) (string, error) {
+	if env.RepoDir == "" && env.Snapshot == nil {
+		return "", os.ErrNotExist
+	}
+	env = env.withSensitivePaths()
+	rel, _, err := env.cleanPath(path)
+	if err != nil {
+		return "", err
+	}
+	// Check already-completed head cache before applying any caller IO deadline
+	// so cached files remain readable even after a shared timeout expires.
+	if blob, ok := env.cache.getHead(rel); ok {
+		if blob.Binary || blob.FromBase || strings.ContainsRune(blob.Content, 0) {
+			return "", os.ErrNotExist
+		}
+		return blob.Content, nil
+	}
+	blob, err := env.headBlob(ctx, rel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || layerfs.IsCode(err, "NotFound") {
+			return "", os.ErrNotExist
+		}
+		return "", err
+	}
+	if blob.Binary || blob.FromBase || strings.ContainsRune(blob.Content, 0) {
+		return "", os.ErrNotExist
+	}
+	return blob.Content, nil
 }
 
 func (env Env) dependencyOrigin(blob FileBlob) string {

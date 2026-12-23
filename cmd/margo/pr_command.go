@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -80,7 +81,12 @@ func runPRContext(parent context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, SnapshotBackend: *backend}
+	req := runner.PRRequest{
+		Owner: owner, Repo: repo, Number: number,
+		Me:    strings.TrimSpace(cfg.GitHub.User),
+		Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag,
+		Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, SnapshotBackend: *backend,
+	}
 	if err := runner.ValidatePRRequest(cfg, req); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
@@ -91,6 +97,28 @@ func runPRContext(parent context.Context, args []string) int {
 	defer stop()
 	if req.SnapshotBackend == "layerfs-strict" {
 		gitx.SetGitHubUser(cfg.GitHub.User)
+		// Populate HasPostedDraft from the running service (per-PR view) or
+		// read-only local PR state so who: requested rules stay accurate beyond
+		// the newest 200 drafts and without matching untracked drafts. Keep Me
+		// scoped to local config / local GitHub client VerifyIdentity instead of
+		// borrowing the daemon's active identity.
+		prKey := state.NewPRKey(owner, repo, number)
+		hasPostedResolved := false
+		if client, derr := api.DiscoverContext(ctx); derr == nil {
+			if pv, perr := client.PR(ctx, prKey); perr == nil && pv.HasPostedDraft != nil {
+				req.HasPostedDraft = pv.Tracked && *pv.HasPostedDraft
+				req.HasPostedDraftKnown = true
+				hasPostedResolved = true
+			}
+		}
+		if !hasPostedResolved {
+			if stateDir, serr := store.StateDir(); serr == nil {
+				if tracked, posted, ferr := state.ReadPRFacts(stateDir, prKey); ferr == nil {
+					req.HasPostedDraft = tracked && posted
+					req.HasPostedDraftKnown = true
+				}
+			}
+		}
 		// Local reviews have no service attempt or persisted draft.
 		deps := runner.Deps{Config: cfg, Ledger: &state.Book{}, Stderr: os.Stderr}
 		pr, err := prepareLocalPR(ctx, deps, req)
@@ -244,7 +272,7 @@ func printPRResult(ctx context.Context, client interface {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}
-	meta := sink.Metadata{Model: attempt.Model, Usage: llmUsage(attempt.Usage), Assessment: finding.CloneAssessment(draft.Assessment), Excluded: sinkExcluded(draft.Excluded), IncompleteDirections: draft.IncompleteDirections, Warnings: draft.Warnings, LogDir: attempt.LogDir}
+	meta := sink.Metadata{Model: attempt.Model, Usage: llmUsage(attempt.Usage), Assessment: finding.CloneAssessment(draft.Assessment), Excluded: sinkExcluded(draft.Excluded), IncompleteDirections: draft.IncompleteDirections, Coverage: store.CloneCoverageSummary(draft.Coverage), Warnings: draft.Warnings, LogDir: attempt.LogDir}
 	if asJSON {
 		payload := struct {
 			DraftID    string            `json:"draft_id"`
@@ -272,8 +300,13 @@ func printPRResult(ctx context.Context, client interface {
 		}
 	}
 	fmt.Printf("\nPost with: margo post %s\n", draft.ID)
-	printExcluded(sinkExcluded(draft.Excluded))
-	printIncompleteDirections(draft.IncompleteDirections)
+	printExcluded(excludedOutsideCoverage(sinkExcluded(draft.Excluded), meta.Coverage))
+	printIncompleteDirections(directionsOutsideCoverage(draft.IncompleteDirections, meta.Coverage))
+	if preview == "" {
+		if cov := sink.CoverageTerminal(meta.Coverage); cov != "" {
+			fmt.Print(cov)
+		}
+	}
 	printWarnings(draft.Warnings)
 	if verbose {
 		usage := llmUsage(attempt.Usage)

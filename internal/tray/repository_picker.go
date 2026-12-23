@@ -121,6 +121,9 @@ func (m *Model) addRepoFromSource(src store.RepoConfig) error {
 		copyRepoReviewSettings(&r, src)
 		f.Repos = append(f.Repos, r)
 		m.applyRepoWatchMode(&f.Repos[len(f.Repos)-1], f.NewRepoMode)
+		if f.Repos[len(f.Repos)-1].EffectiveWatchMode() == store.RepoWatchInclude {
+			m.justAddedRepo = name
+		}
 	}
 	f.NewRepoName, f.NewRepoMode = "", 0
 	m.manualRepoOpen = false
@@ -130,45 +133,23 @@ func (m *Model) addRepoFromSource(src store.RepoConfig) error {
 }
 
 func (m *Model) repoScopeSummary() string {
-	f := &m.cfgForm
-	who := m.Text([]string{"pickerMine", "pickerRequested", "pickerAll"}[f.WatchWhoIdx])
-	roles, invalid := parseAuthorRoles(f.WatchAuthors)
-	if invalid != "" {
-		return fmt.Sprintf(m.Text("pickerRoleUnknown"), invalid) + " " + m.Text("repoRolesEmpty")
-	}
-	if m.roleRepairPending() {
-		return m.Text("pickerRepair")
-	}
-	if len(roles) == 0 {
-		return m.Text("repoRolesEmpty")
-	}
-	if whoValues[f.WatchWhoIdx] == "requested" {
-		who += " " + m.Text("pickerTracked")
-	}
-	authors := m.Text("pickerAllRoles")
-	if !f.allAuthorsSelected() {
-		for i, role := range roles {
-			roles[i] = m.roleLabel(role)
-		}
-		list := roles[0]
-		if last := len(roles) - 1; last > 0 {
-			list = strings.Join(roles[:last], m.Text("pickerRoleSep")) + m.Text("pickerRoleOr") + roles[last]
-		}
-		authors = fmt.Sprintf(m.Text("pickerIntersection"), list)
-		if f.usesDefaultAuthors() {
-			authors += " " + m.Text("pickerDefaultFilter")
+	routes := store.EffectiveRoutes(store.Config{Routes: m.cfgForm.Routes})
+	actionRules := 0
+	for _, r := range routes {
+		if r.Action != "" {
+			actionRules++
 		}
 	}
-	return who + " " + authors + "\n" + m.Text("pickerRuntime")
+	if actionRules == 0 {
+		return m.Text("rulesEmptyNew") + "\n" + m.Text("pickerRuntime")
+	}
+	return fmt.Sprintf(m.Text("repoRuleCoverage"), actionRules) + "\n" + m.Text("pickerRuntime")
 }
 
 func (m *Model) pickerScope(c *ui.Context, pal palette, name string) {
 	ui.Text(c, m.repoScopeSummary()).FillWidth().FontSize(12).TextColor(pal.TextMuted)
 	ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 		if uiButtonSmall(c, m.Text("pickerEditScope"), btnSecondary).Clicked() {
-			m.openRepoSettings(name, reposScope)
-		}
-		if name != "" && uiButtonSmall(c, m.Text("pickerEditRoutes"), btnSecondary).Clicked() {
 			m.openRepoSettings(name, reposRoutes)
 		}
 	})
@@ -292,9 +273,6 @@ func (m *Model) addRepositoryWith(c *ui.Context, pal palette, d discoveryRead, s
 			})
 			if name != "" {
 				reason := m.inheritedRepoReason(name)
-				if reason == "owner_unconfigured" && f.NewRepoMode != 1 && uiButtonSmall(c, m.Text("discoverySetAlways"), btnSecondary).Clicked() {
-					f.NewRepoMode = 1
-				}
 				mode := repoWatchModeAt(f.NewRepoMode)
 				m.showRepoWatchImpact(c, pal, name, mode, reason)
 				ui.Text(c, m.Text("pickerRepoOnly")).FontSize(12).TextColor(pal.TextMuted)

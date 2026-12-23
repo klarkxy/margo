@@ -2,10 +2,17 @@ package main
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/sink"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -62,5 +69,125 @@ func TestPRQueueWithoutService(t *testing.T) {
 	defer restoreConfig()
 	if code := run([]string{"pr", "owner/repo#1", "--queue", "--model", "m"}); code != 1 {
 		t.Fatalf("exit = %d", code)
+	}
+}
+
+type fakePRDraftClient struct {
+	draft   store.Draft
+	preview string
+}
+
+func (f fakePRDraftClient) Draft(context.Context, string) (store.Draft, string, error) {
+	return f.draft, f.preview, nil
+}
+
+func TestPrintPRResultDoesNotRepeatUnreviewedFilesFromPreview(t *testing.T) {
+	d := store.Draft{
+		ID:       "d1",
+		Owner:    "o",
+		Repo:     "r",
+		Number:   7,
+		HeadSHA:  "abcdef1234567",
+		Model:    "gpt-5",
+		Language: "en",
+		Coverage: &store.CoverageSummary{
+			Status:          store.CoveragePartial,
+			Mode:            "groups",
+			SelectedFiles:   2,
+			CompletedFiles:  1,
+			FailedFiles:     1,
+			UnreviewedFiles: []string{"slow.go"},
+			Failures:        []store.CoverageFailure{{Path: "slow.go", Classification: store.FailureTimeout}},
+		},
+	}
+	preview := sink.DraftPreview(d, nil, nil)
+	out := captureStdout(t, func() {
+		if code := printPRResult(context.Background(), fakePRDraftClient{draft: d, preview: preview}, engine.AttemptView{ID: "a1", DraftID: "d1", Model: "gpt-5"}, false, false); code != 0 {
+			t.Fatalf("exit = %d", code)
+		}
+	})
+	if strings.Count(out, "slow.go") != 1 {
+		t.Fatalf("expected slow.go once in margo pr output (not duplicated by CoverageTerminal):\n%s", out)
+	}
+}
+
+func TestPRStrictReadsTrackedPostedFactsWithoutMutatingState(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetStateDirForTest(t.TempDir()))
+
+	cfg := store.DefaultConfig()
+	cfg.Model = "m"
+	cfg.Routes = []store.RouteConfig{
+		{Name: "req", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview, Model: "m-req"},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir, err := store.StateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, err := state.OpenBook(st, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// PR #1: Tracked + posted top-level draft -> HasPostedDraft must be true.
+	k1 := state.NewPRKey("o", "r", 1)
+	d1 := &store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "h1"}
+	if err := book.SaveDraft(d1); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.SetTracked(k1); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.MarkDraftPosted(d1.ID, store.PostRecord{ReviewID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// PR #2: Untracked manual posted draft -> HasPostedDraft must be false.
+	d2 := &store.Draft{Owner: "o", Repo: "r", Number: 2, HeadSHA: "h2"}
+	if err := book.SaveDraft(d2); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.MarkDraftPosted(d2.ID, store.PostRecord{ReviewID: 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	var captured []runner.PRRequest
+	origPrepare := prepareLocalPR
+	prepareLocalPR = func(_ context.Context, _ runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		captured = append(captured, req)
+		return runner.PRResult{Model: "m"}, nil
+	}
+	t.Cleanup(func() { prepareLocalPR = origPrepare })
+
+	if code := runPRContext(t.Context(), []string{"o/r#1", "--snapshot-backend", "layerfs-strict"}); code != 0 {
+		t.Fatalf("strict PR #1 exit = %d", code)
+	}
+	if code := runPRContext(t.Context(), []string{"o/r#2", "--snapshot-backend", "layerfs-strict"}); code != 0 {
+		t.Fatalf("strict PR #2 exit = %d", code)
+	}
+	if len(captured) != 2 {
+		t.Fatalf("captured = %d, want 2", len(captured))
+	}
+	if !captured[0].HasPostedDraft || !captured[0].HasPostedDraftKnown {
+		t.Fatalf("tracked posted PR #1 req = %+v, want HasPostedDraft=true Known=true", captured[0])
+	}
+	if captured[1].HasPostedDraft || !captured[1].HasPostedDraftKnown {
+		t.Fatalf("untracked posted PR #2 req = %+v, want HasPostedDraft=false Known=true", captured[1])
+	}
+
+	// PR #3: Legacy PRDoc where Posted!=nil but Status was empty must still be recognized.
+	legacyJSON := `{"repo":"o/r","number":3,"tracked":true,"drafts":[{"id":"legacy-3","owner":"o","repo":"r","number":3,"head_sha":"h3","posted":{"review_id":99}}]}`
+	if err := os.WriteFile(filepath.Join(stateDir, "prs", "o~r~3.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if tracked, posted, err := state.ReadPRFacts(stateDir, state.NewPRKey("o", "r", 3)); err != nil || !tracked || !posted {
+		t.Fatalf("legacy posted draft ReadPRFacts = (%v,%v,%v), want (true,true,nil)", tracked, posted, err)
 	}
 }

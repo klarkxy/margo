@@ -17,22 +17,24 @@ type CompactedRead struct {
 }
 
 type TurnCheckpoint struct {
-	CompactedReads      []CompactedRead `json:"compacted_reads,omitempty"`
-	CompactedPages      []ReadPage      `json:"compacted_pages,omitempty"`
-	Model               string          `json:"model,omitempty"`
-	CompletedTurns      int             `json:"completed_turns"`
-	BaseHistoryLen      int             `json:"base_history_len"`
-	Messages            []llm.Message   `json:"messages"`
-	CacheMarks          [][2]int        `json:"cache_marks,omitempty"`
-	PriorUsage          llm.Usage       `json:"prior_usage"`
-	ToolCalls           map[string]int  `json:"tool_calls,omitempty"`
-	LimitReminderUsed   bool            `json:"limit_reminder_used,omitempty"`
-	LimitReminderActive bool            `json:"limit_reminder_active,omitempty"`
-	LimitReminderFired  bool            `json:"limit_reminder_fired,omitempty"`
-	StopReason          StopReason      `json:"stop_reason,omitempty"`
-	ToolFailureStreaks  map[string]int  `json:"tool_failure_streaks,omitempty"`
-	FormatRetries       int             `json:"format_retries,omitempty"`
-	Compactions         int             `json:"compactions,omitempty"`
+	CompactedReads         []CompactedRead `json:"compacted_reads,omitempty"`
+	CompactedPages         []ReadPage      `json:"compacted_pages,omitempty"`
+	Model                  string          `json:"model,omitempty"`
+	CompletedTurns         int             `json:"completed_turns"`
+	BaseHistoryLen         int             `json:"base_history_len"`
+	Messages               []llm.Message   `json:"messages"`
+	CacheMarks             [][2]int        `json:"cache_marks,omitempty"`
+	PriorUsage             llm.Usage       `json:"prior_usage"`
+	ToolCalls              map[string]int  `json:"tool_calls,omitempty"`
+	LimitReminderUsed      bool            `json:"limit_reminder_used,omitempty"`
+	LimitReminderActive    bool            `json:"limit_reminder_active,omitempty"`
+	LimitReminderFired     bool            `json:"limit_reminder_fired,omitempty"`
+	StopReason             StopReason      `json:"stop_reason,omitempty"`
+	ToolFailureStreaks     map[string]int  `json:"tool_failure_streaks,omitempty"`
+	FormatRetries          int             `json:"format_retries,omitempty"`
+	Compactions            int             `json:"compactions,omitempty"`
+	SearchCheckpointRounds int             `json:"search_checkpoint_rounds,omitempty"`
+	SearchCheckpointFired  bool            `json:"search_checkpoint_fired,omitempty"`
 }
 
 func (cp *TurnCheckpoint) ValidFor(model string, baseHistoryLen int) bool {

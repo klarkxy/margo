@@ -86,20 +86,37 @@ func TestQueuePRSortingPriorityAndNewestFirst(t *testing.T) {
 		}
 	}
 
-	var active []engine.PRView
+	var running []engine.PRView
 	for _, pr := range prs {
-		if matchesQueueFilter(pr, queueFilterActive) {
-			active = append(active, pr)
+		if matchesQueueFilter(pr, queueFilterRunning) {
+			running = append(running, pr)
 		}
 	}
-	sortQueuePRs(active, queueFilterActive, nil, nil)
-	wantActive := []int{401, 400, 121, 120, 150, 201, 200}
-	if len(active) != len(wantActive) {
-		t.Fatalf("active len = %d, want %d", len(active), len(wantActive))
+	sortQueuePRs(running, queueFilterRunning, nil, nil)
+	wantRunning := []int{401, 400}
+	if len(running) != len(wantRunning) {
+		t.Fatalf("running len = %d, want %d", len(running), len(wantRunning))
 	}
-	for i, num := range wantActive {
-		if active[i].Key.Number != num {
-			t.Fatalf("queueFilterActive[%d] = #%d, want #%d", i, active[i].Key.Number, num)
+	for i, num := range wantRunning {
+		if running[i].Key.Number != num {
+			t.Fatalf("queueFilterRunning[%d] = #%d, want #%d", i, running[i].Key.Number, num)
+		}
+	}
+
+	var waiting []engine.PRView
+	for _, pr := range prs {
+		if matchesQueueFilter(pr, queueFilterWaiting) {
+			waiting = append(waiting, pr)
+		}
+	}
+	sortQueuePRs(waiting, queueFilterWaiting, nil, nil)
+	wantWaiting := []int{121, 120, 150, 201, 200}
+	if len(waiting) != len(wantWaiting) {
+		t.Fatalf("waiting len = %d, want %d", len(waiting), len(wantWaiting))
+	}
+	for i, num := range wantWaiting {
+		if waiting[i].Key.Number != num {
+			t.Fatalf("queueFilterWaiting[%d] = #%d, want #%d", i, waiting[i].Key.Number, num)
 		}
 	}
 
@@ -655,8 +672,8 @@ func TestWorkbenchShotsRunsHumanUX(t *testing.T) {
 	dVerify.Title = prVerify.Title
 	dVerify.HeadSHA = prVerify.Head
 	dVerify.Findings = []finding.Finding{
-		{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "plugin.go", StartLine: 10, EndLine: 14, Title: "Handle empty payload without panicking"},
-		{ID: "f2", Kind: finding.KindInvestigate, Severity: finding.SeverityLow, Path: "plugin.go", StartLine: 40, EndLine: 45, Title: "Confirm timeout fallback"},
+		{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "plugin.go", StartLine: 10, EndLine: 14, Title: "Handle empty payload without panicking"},
+		{ID: "f2", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning, Path: "plugin.go", StartLine: 40, EndLine: 45, Title: "Confirm timeout fallback"},
 	}
 	dOld := draft("margo-888-1111111-1")
 	dOld.Owner, dOld.Repo, dOld.Number = "klarkxy", "margo", 888
@@ -664,8 +681,8 @@ func TestWorkbenchShotsRunsHumanUX(t *testing.T) {
 	dOld.Status = store.DraftOpen
 	dOld.CreatedAt = aOldDone.FinishedAt
 	dOld.Findings = []finding.Finding{
-		{ID: "o1", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "a.go", StartLine: 1, EndLine: 2, Title: "Old finding 1"},
-		{ID: "o2", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "b.go", StartLine: 3, EndLine: 4, Title: "Old finding 2"},
+		{ID: "o1", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "a.go", StartLine: 1, EndLine: 2, Title: "Old finding 1"},
+		{ID: "o2", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "b.go", StartLine: 3, EndLine: 4, Title: "Old finding 2"},
 	}
 
 	hist1 := testAttempt("hist-101-1", "klarkxy/dsh-plugins", 101, state.OutcomeSucceeded)
@@ -725,6 +742,11 @@ func TestWorkbenchShotsRunsHumanUX(t *testing.T) {
 	m.Select("klarkxy/dsh-plugins", 101)
 	m.selectedAttempt = engine.AttemptView{}
 	render("ux-runs-zh-1164x751", 1164, 751)
+	m.queueFilter = queueFilterRunning
+	render("ux-runs-running-zh-1164x751", 1164, 751)
+	m.queueFilter = queueFilterWaiting
+	render("ux-runs-waiting-zh-1164x751", 1164, 751)
+	m.queueFilter = queueFilterAll
 	m.compactDetail = false
 	render("ux-runs-zh-480x750", 480, 750)
 	m.compactDetail = true

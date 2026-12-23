@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	pathpkg "path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -19,38 +22,44 @@ import (
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/structured"
 	"github.com/klarkxy/margo/internal/tools"
 )
 
 type Options struct {
-	RefreshPrior    func(context.Context) ([]source.PriorFinding, error)
-	Discussions     *tools.Discussions
-	TargetOnly      bool   // Recheck exactly one prior finding in isolation.
-	OriginalHead    string // Commit on which the target was reported.
-	Input           *source.ReviewInput
-	Client          agent.Streamer
-	Model           string
-	EndpointModel   string
-	Effort          string
-	Language        string
-	Plan            string
-	Concurrency     int
-	MaxGroups       int
-	Pool            *WorkerPool
-	Overflow        []Endpoint
-	ContextWindow   int
-	IdleTimeout     time.Duration
-	Timeout         time.Duration
-	Progress        func(stage string)
-	Artifacts       *Artifacts
-	Checkpoints     *CheckpointStore
-	Fresh           bool
-	RetryIncomplete bool
-	DebugLogs       bool
+	RefreshPrior             func(context.Context) ([]source.PriorFinding, error)
+	Discussions              *tools.Discussions
+	TargetOnly               bool   // Recheck exactly one prior finding in isolation.
+	OriginalHead             string // Commit on which the target was reported.
+	Input                    *source.ReviewInput
+	Client                   agent.Streamer
+	Model                    string
+	EndpointModel            string
+	Effort                   string
+	Language                 string
+	Plan                     string
+	Concurrency              int
+	MaxGroups                int
+	Pool                     *WorkerPool
+	Overflow                 []Endpoint
+	ContextWindow            int
+	IdleTimeout              time.Duration
+	Timeout                  time.Duration
+	Progress                 func(stage string)
+	Artifacts                *Artifacts
+	Checkpoints              *CheckpointStore
+	Fresh                    bool
+	RetryIncomplete          bool
+	DebugLogs                bool
+	DisableBuiltInChecklists bool
+	ChecklistByteCap         int
+	Experiments              Experiments
 
-	lane      *poolLane
-	sessionID string
+	lane           *poolLane
+	sessionID      string
+	checklists     *checklistSnapshot
+	surveyTaskText string
 }
 
 type Failure struct {
@@ -92,6 +101,10 @@ type Result struct {
 	Warnings             []string
 	Rechecks             []finding.Recheck
 	TimedOut             bool
+	EvidenceCheck        *EvidenceVerificationReport
+	FilterReport         *ConservativeFilterReport
+	Manifest             *CoverageManifest
+	Coverage             *store.CoverageSummary
 }
 
 func markTimeoutStop(report *AgentReport, err error) {
@@ -134,7 +147,9 @@ type reviewerOutcome struct {
 	candidates []finding.Candidate
 	assessment *finding.Assessment
 	usage      llm.Usage
+	stats      agent.Stats
 	err        error
+	reused     bool
 }
 
 func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, initial []llm.Part) (agent.Result, error) {
@@ -149,6 +164,24 @@ func (opts Options) checkpointEndpoint() string {
 		return strings.TrimSpace(opts.EndpointModel)
 	}
 	return strings.TrimSpace(opts.Model)
+}
+
+var errEveryReviewerFailed = errors.New("every reviewer failed")
+
+type everyReviewerFailedError struct {
+	cause error
+}
+
+func (e *everyReviewerFailedError) Error() string {
+	return fmt.Sprintf("%s: %v", errEveryReviewerFailed.Error(), e.cause)
+}
+
+func (e *everyReviewerFailedError) Unwrap() error {
+	return e.cause
+}
+
+func (e *everyReviewerFailedError) Is(target error) bool {
+	return target == errEveryReviewerFailed
 }
 
 func Run(ctx context.Context, opts Options) (Result, error) {
@@ -168,14 +201,35 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		if result.Assessment == nil {
 			result.Assessment = &finding.Assessment{}
 		}
-		result.Assessment.Summary = strings.TrimSpace(result.Assessment.Summary + " " + note)
+		if result.Assessment.Verdict == "" || result.Assessment.Verdict == finding.AssessmentApproved {
+			result.Assessment.Verdict = finding.AssessmentNeedsDecision
+		}
+		result.Assessment.Summary = appendSummaryNote(result.Assessment.Summary, note)
 	}
-	if opts.Input != nil {
+	if err == nil && opts.Input != nil && opts.Input.Snapshot != nil {
 		if failure := opts.Input.Snapshot.Err(); failure != nil {
-			return Result{}, failure
+			return result, failure
 		}
 	}
 	return result, err
+}
+
+func appendSummaryNote(summary, note string) string {
+	summary = strings.TrimSpace(summary)
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return summary
+	}
+	if summary == "" {
+		return note
+	}
+	if strings.Contains(summary, note) {
+		return summary
+	}
+	if strings.Contains(summary, "\n") || strings.HasPrefix(summary, "- ") || strings.HasPrefix(summary, "* ") {
+		return summary + "\n- " + note
+	}
+	return summary + " " + note
 }
 
 func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
@@ -201,8 +255,36 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if opts.Plan == "" {
 		opts.Plan = "survey"
 	}
+	if opts.Artifacts != nil && opts.Artifacts.Dir != "" {
+		_ = os.Remove(filepath.Join(opts.Artifacts.Dir, "manifest.json"))
+	}
+	snapshotErr := func() error {
+		if opts.Input != nil && opts.Input.Snapshot != nil {
+			return opts.Input.Snapshot.Err()
+		}
+		return nil
+	}
+	earlyFailResult := func(art *Artifacts, mode string, class store.FailureClass, cause error) Result {
+		res := Result{Duration: time.Since(started)}
+		if art != nil {
+			res.LogDir = art.Dir
+		}
+		mb := NewManifestBuilder(mode)
+		_ = mb.SealSelected()
+		_ = mb.SetRunFailure(class, cause.Error())
+		if manifest, merr := mb.Finalize(res.Duration); merr == nil {
+			summary := manifest.Summary()
+			res.Manifest = &manifest
+			res.Coverage = &summary
+			if art != nil {
+				_ = art.WriteJSON("manifest.json", res.Manifest)
+			}
+		}
+		return res
+	}
 	if opts.Plan != "survey" && opts.Plan != "groups" {
-		return Result{}, fmt.Errorf("unknown plan %q", opts.Plan)
+		err := fmt.Errorf("unknown plan %q", opts.Plan)
+		return earlyFailResult(opts.Artifacts, opts.Plan, store.FailureConfiguration, err), err
 	}
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 2
@@ -231,7 +313,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 	defer artifacts.Close()
 	if opts.TargetOnly && (opts.Input == nil || len(opts.Input.Prior) != 1 || strings.TrimSpace(opts.Input.Prior[0].Finding.ID) == "") {
-		return Result{}, errors.New("target recheck requires exactly one identified prior finding")
+		err := errors.New("target recheck requires exactly one identified prior finding")
+		return earlyFailResult(artifacts, "recheck", store.FailureInput, err), err
 	}
 	if opts.TargetOnly {
 		outputs := &agent.OutputStore{Dir: artifacts.Dir, Head: opts.Input.Head}
@@ -246,21 +329,37 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.UsageByAgent[name] = usage
 		}, nil)
 		result.Agents = []AgentReport{out.report}
-		result.Warnings = truncationWarnings(result.Agents)
+		result.Warnings = append(append([]string(nil), opts.Input.ChecklistWarnings...), truncationWarnings(result.Agents)...)
 		result.Rechecks = out.rechecks
 		result.Duration = time.Since(started)
 		result.TimedOut = budgetFired()
 		if out.failure != nil {
 			result.Failures = []Failure{*out.failure}
 		}
+		retErr := out.err
+		if snapErr := snapshotErr(); snapErr != nil {
+			retErr = snapErr
+		}
+		mb := NewManifestBuilder("recheck")
+		_ = mb.SealSelected()
+		if retErr != nil {
+			_ = mb.SetRunFailure(classifyFailure(retErr), retErr.Error())
+		}
+		if manifest, merr := mb.Finalize(result.Duration); merr == nil {
+			summary := manifest.Summary()
+			result.Manifest = &manifest
+			result.Coverage = &summary
+			_ = artifacts.WriteJSON("manifest.json", result.Manifest)
+		}
 		if len(result.Failures) > 0 || artifacts.Debug {
 			_ = artifacts.WriteJSON("failures.json", result.Failures)
 		}
 		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
-		return result, out.err
+		return result, retErr
 	}
 	common := BuildCommon(opts.Input, opts.Language)
-	groups, droppedGroups := reviewGroups(opts.Input.Diff.Reviewed(), common, opts.MaxGroups)
+	opts.checklists = newChecklistSnapshot(ctx, opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap)
+	groups, droppedGroups := reviewGroupsWithSnapshot(opts.Input.Diff.Reviewed(), common, opts.MaxGroups, opts.Language, opts.checklists)
 	fastPath := shouldUseFastPath(opts, common)
 	if fastPath && len(groups) > 1 {
 		var items []plan.Item
@@ -269,7 +368,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 		groups = []plan.Group{{Index: 1, Items: items}}
 	}
-	fingerprint := ComputeInputFingerprint(common, opts, groups, fastPath)
+	if opts.Plan == "survey" && common.FullDiff && !fastPath {
+		opts.surveyTaskText = surveyTaskForOpts(common, opts, opts.checklists)
+	}
+	fingerprint := computeInputFingerprintWithSnapshot(common, opts, groups, fastPath, opts.checklists)
 	// Parallel changes often have identical repository rules. Route the
 	// whole review (including resumed turns) by its stable input identity.
 	opts.sessionID = fingerprint[:32]
@@ -307,7 +409,27 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		usageByAgent[name] = u
 		usageMu.Unlock()
 	}
-	result := Result{LogDir: artifacts.Dir, Excluded: initialExcludedFiles(opts.Input)}
+	excludedSet := opts.Input.Diff
+	if opts.Input.Anchor != nil {
+		excludedSet = opts.Input.Anchor
+	}
+	fallbackToGroups := opts.Plan != "survey" || !common.FullDiff || fastPath
+	initialMode := "survey"
+	if fallbackToGroups {
+		initialMode = "groups"
+	}
+	manifestBuilder, seedErr := seedManifest(initialMode, opts.Input, excludedSet)
+	if seedErr != nil {
+		_ = manifestBuilder.SetRunFailure(store.FailureInternal, seedErr.Error())
+	}
+	var initialExcluded []sink.ExcludedFile
+	for _, item := range initialExcludedFiles(opts.Input) {
+		if manifestBuilder.HasSelected(item.Path) {
+			continue
+		}
+		initialExcluded = append(initialExcluded, item)
+	}
+	result := Result{LogDir: artifacts.Dir, Excluded: initialExcluded}
 	recheckCh := make(chan recheckOutcome, 1)
 	recheckStarted := false
 	recheckCtx, cancelRecheck := context.WithCancel(ctx)
@@ -357,14 +479,35 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.Usage = report.Total
 			result.UsageByAgent = usageByAgent
 			result.Duration = time.Since(started)
+			if manifest, merr := manifestBuilder.Finalize(result.Duration); merr == nil {
+				summary := manifest.Summary()
+				result.Manifest = &manifest
+				result.Coverage = &summary
+				_ = artifacts.WriteJSON("manifest.json", result.Manifest)
+			}
 		})
 	}
 	defer finalize()
+	if seedErr != nil {
+		finalize()
+		return result, seedErr
+	}
+	if snapErr := snapshotErr(); snapErr != nil {
+		_ = manifestBuilder.SetRunFailure(classifyFailure(snapErr), snapErr.Error())
+		finalize()
+		return result, snapErr
+	}
 	if len(groups) == 0 && len(opts.Input.Prior) == 0 && opts.RefreshPrior == nil {
 		empty := []finding.Finding{}
 		_ = artifacts.WriteDebugJSON("candidates.json", []finding.Candidate{})
 		_ = artifacts.WriteDebugJSON("findings.json", empty)
 		result.Findings = empty
+		if sensitiveOnlyDiff(opts.Input.Diff) {
+			result.Assessment = &finding.Assessment{
+				Verdict: finding.AssessmentNeedsDecision,
+				Summary: sensitiveOnlySummary(opts.Language),
+			}
+		}
 		cp.clear()
 		finalize()
 		return result, nil
@@ -372,7 +515,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	var reviewers []reviewerOutcome
 	var reviewerFailures []Failure
 	var reviewerAgents []AgentReport
-	fallbackToGroups := opts.Plan != "survey" || !common.FullDiff || fastPath
 	if len(groups) == 0 {
 		progress("recheck")
 		startRecheck(nil)
@@ -380,7 +522,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var surveyRes agent.Result
 		var surveyReport AgentReport
 		var surveyRestored bool
-		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.Input, opts.Language); surveyRestored {
+		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.surveyTaskText); surveyRestored {
 			result.Agents = append(result.Agents, surveyReport)
 		} else {
 			progress("survey")
@@ -388,7 +530,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.Agents = append(result.Agents, surveyReport)
 			if err == nil {
 				surveyRes.Messages = markLastPartCache(surveyRes.Messages)
-				cp.recordSurveyDone(surveyRes, surveyReport)
+				cp.recordSurveyDone(surveyRes, surveyReport, opts.surveyTaskText)
 			}
 		}
 		if err != nil {
@@ -435,6 +577,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			if err == nil {
 				result.Assessment = plannerAssessment
 				startRecheck(&surveyRes)
+				for i, direction := range directions {
+					k := i + 1
+					_ = manifestBuilder.RegisterDirection(fmt.Sprintf("d:%d", k), fmt.Sprintf("%d. %s", k, direction.Name))
+				}
+				_ = manifestBuilder.SealDirections()
 				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewersWithCheckpoint(ctx, opts, common, directions, surveyRes, toolset, artifacts, cp, !plannerFallback, addUsage, progress)
 				if err != nil && plannerFallback && !missingModelEndpoint(err) && !budgetFired() && !(opts.RetryIncomplete && llm.IsFailoverEligibleError(err)) {
 					result.Failures = append(result.Failures, reviewerFailures...)
@@ -442,13 +589,19 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					reviewers, reviewerFailures, reviewerAgents = nil, nil, nil
 					err = nil
 					fallbackToGroups = true
+					_ = manifestBuilder.ClearDirections()
+					manifestBuilder.SetMode("groups")
+				} else {
+					applyDirectionOutcomes(manifestBuilder, reviewers, budgetFired() && parent.Err() == nil, opts.Timeout)
 				}
 			}
 		}
 	}
 	if fallbackToGroups && len(groups) > 0 && !budgetFired() {
+		manifestBuilder.SetMode("groups")
 		includeAssessment := len(groups) == 1 && common.FullDiff && len(droppedGroups) == 0
 		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, includeAssessment, env, artifacts, cp, addUsage, progress, func() { startRecheck(nil) })
+		applyGroupOutcomes(manifestBuilder, droppedGroups, reviewers, budgetFired() && parent.Err() == nil, opts.Timeout)
 		if includeAssessment && len(reviewers) == 1 && reviewers[0].err == nil {
 			result.Assessment = reviewers[0].assessment
 		}
@@ -492,7 +645,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			err = refreshErr
 		} else {
 			// A saved recheck or resumed tool turn describes only the original evidence.
-			if RecheckTask(fresh, opts.Language) != RecheckTask(opts.Input.Prior, opts.Language) {
+			if recheckTaskWithOptions(fresh, opts.Language, opts.Experiments.ReasoningFirst) != recheckTaskWithOptions(opts.Input.Prior, opts.Language, opts.Experiments.ReasoningFirst) {
 				recheckCP = nil
 			}
 			input := *opts.Input
@@ -526,7 +679,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.Agents = append(result.Agents, report)
 		}
 	}
-	result.Warnings = truncationWarnings(result.Agents)
+	result.Warnings = append(append([]string(nil), opts.Input.ChecklistWarnings...), truncationWarnings(result.Agents)...)
 	writeFailures := func() {
 		if len(result.Failures) > 0 || artifacts.Debug {
 			_ = artifacts.WriteJSON("failures.json", result.Failures)
@@ -534,7 +687,13 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
 		finalize()
 	}
+	if snapErr := snapshotErr(); snapErr != nil {
+		_ = manifestBuilder.SetRunFailure(classifyFailure(snapErr), snapErr.Error())
+		writeFailures()
+		return result, snapErr
+	}
 	if budgetFired() && parent.Err() == nil {
+		timeoutReason := (&reviewTimeoutError{timeout: opts.Timeout}).Error()
 		succeeded := 0
 		for _, outcome := range reviewers {
 			if outcome.err == nil {
@@ -542,14 +701,32 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			}
 		}
 		if succeeded == 0 {
+			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
 			writeFailures()
 			return result, fmt.Errorf("%w: no reviewer finished within %s of active review time (timeout)", ErrReviewTimeout, opts.Timeout)
 		}
+		_ = manifestBuilder.OverridePendingFailureCause(store.FailureTimeout, timeoutReason)
 		result.TimedOut = true
 	} else if err != nil {
+		if parent.Err() != nil {
+			_ = manifestBuilder.SetRunFailure(classifyFailure(parent.Err()), parent.Err().Error())
+		} else if !errors.Is(err, errEveryReviewerFailed) {
+			cause := err
+			if errors.Is(err, context.Canceled) {
+				if c := context.Cause(ctx); c != nil && !errors.Is(c, context.Canceled) {
+					cause = c
+				}
+			}
+			_ = manifestBuilder.SetRunFailure(classifyFailure(cause), cause.Error())
+		}
 		writeFailures()
 		return result, err
 	} else if ctx.Err() != nil {
+		cause := context.Cause(ctx)
+		if cause == nil {
+			cause = ctx.Err()
+		}
+		_ = manifestBuilder.SetRunFailure(classifyFailure(cause), cause.Error())
 		writeFailures()
 		return result, ctx.Err()
 	}
@@ -591,18 +768,72 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 	}
 	_ = artifacts.WriteDebugJSON("candidates.json", candidates)
+	readCtx, cancelRead := context.WithTimeout(parent, 10*time.Second)
+	defer cancelRead()
+	var readHead finding.HeadFileReader
+	if env.RepoDir != "" || env.Snapshot != nil {
+		readHead = func(path string) (string, error) {
+			return env.ReadHeadContent(readCtx, path)
+		}
+	}
 	var anchored []finding.Finding
 	for _, c := range candidates {
 		f := finding.CandidateToFinding(c)
+		finding.ResolveLocation(&f, anchorSet, readHead)
 		finding.Anchor(&f, anchorSet)
 		anchored = append(anchored, f)
 	}
-	result.Findings = finding.FilterKnown(finding.Dedupe(anchored), opts.Input.Known)
+	// Filter known findings BEFORE Dedupe so an overlapping known finding's
+	// ExistingCode cannot pollute a merged new finding, and surviving merged
+	// findings are never dropped by widened line ranges after Dedupe.
+	filtered := finding.FilterKnownWithDiff(anchored, opts.Input.Known, opts.Input.Anchor, opts.Input.Diff)
+	result.Findings = finding.Dedupe(filtered)
 	uniquifyFindingIDs(result.Findings)
 	for i := range result.Findings {
 		finding.Anchor(&result.Findings[i], anchorSet)
 	}
+	evCtx, cancelEv := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	evReport := VerifyFindingsEvidence(evCtx, result.Findings, opts.Input, toolset...)
+	cancelEv()
+	result.EvidenceCheck = &evReport
+	_ = artifacts.WriteDebugJSON("evidence_check.json", evReport)
+	if opts.Experiments.ConservativeFilter {
+		if result.TimedOut || budgetFired() || ctx.Err() != nil {
+			filterRep := ConservativeFilterReport{
+				Enabled:   true,
+				KeptCount: len(result.Findings),
+				Error:     "skipped: review timed out or canceled",
+			}
+			result.FilterReport = &filterRep
+			_ = artifacts.WriteDebugJSON("conservative_filter.json", filterRep)
+		} else {
+			filtered, filterRep, filterAgent, filterErr := runConservativeFilter(ctx, opts, common, toolset, result.Findings, result.EvidenceCheck, artifacts, addUsage)
+			result.Findings = filtered
+			result.FilterReport = &filterRep
+			if filterAgent != nil {
+				result.Agents = append(result.Agents, *filterAgent)
+			}
+			_ = artifacts.WriteDebugJSON("conservative_filter.json", filterRep)
+			if filterErr != nil {
+				if budgetFired() && parent.Err() == nil {
+					result.TimedOut = true
+				} else if parent.Err() != nil {
+					writeFailures()
+					return result, parent.Err()
+				} else {
+					writeFailures()
+					return result, filterErr
+				}
+			}
+		}
+	}
 	result.Candidates = candidates
+	if result.Assessment == nil && len(groups) == 0 && sensitiveOnlyDiff(opts.Input.Diff) {
+		result.Assessment = &finding.Assessment{
+			Verdict: finding.AssessmentNeedsDecision,
+			Summary: sensitiveOnlySummary(opts.Language),
+		}
+	}
 	if result.Assessment != nil {
 		_ = artifacts.WriteDebugJSON("assessment.json", result.Assessment)
 	}
@@ -750,7 +981,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		SessionID:                     opts.sessionID,
 		System:                        common.System,
 		Tools:                         toolset,
-		Finish:                        jsonFinish(rechecksSchema(), logger),
+		Finish:                        jsonFinish(rechecksSchemaFor(opts.Experiments.ReasoningFirst), logger),
 		RetryFinish:                   validateRebuttals,
 		OnReadPage:                    fileReader.recordPage,
 		MaxTurns:                      60,
@@ -762,7 +993,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		Resume:                        resume,
 		OnCheckpoint:                  onCheckpoint,
 	}
-	task := RecheckTask(prior, opts.Language)
+	task := recheckTaskWithOptions(prior, opts.Language, opts.Experiments.ReasoningFirst)
 	if opts.TargetOnly {
 		task += "\nFor this single finding, resolved also requires evidence in the same format as rebutted. Read and cite the changed head line that fixes the problem (for a deletion, cite the surviving line immediately before or after it) and explain the fix in note. Return exactly one result."
 	}
@@ -953,10 +1184,114 @@ func validateRebuttals(raw json.RawMessage) error {
 const (
 	minDirections        = 1
 	maxDirections        = 12
-	fastPathMaxFiles     = 3
-	fastPathMaxLines     = 120
-	fastPathMaxDiffBytes = 12000
+	fastPathMaxFiles     = 2
+	fastPathMaxLines     = 30
+	fastPathDocsMaxFiles = 3
+	fastPathDocsMaxLines = 80
+	fastPathMaxDiffBytes = 4000
+	sensitivePathReason  = diff.ExclusionReason("sensitive path")
 )
+
+func sensitiveOnlyDiff(set *diff.Set) bool {
+	if set == nil || len(set.Reviewed()) > 0 {
+		return false
+	}
+	for _, f := range set.Excluded() {
+		if f.ExcludedReason == sensitivePathReason {
+			return true
+		}
+	}
+	return false
+}
+
+func sensitiveOnlySummary(language string) string {
+	switch language {
+	case "zh":
+		return "本次变更仅包含敏感路径文件，已跳过自动代码审查，需由维护者人工确认。"
+	case "ja":
+		return "この変更は機密パスのみを対象としているため自動レビューをスキップしました。メンテナーによる手動確認が必要です。"
+	default:
+		return "All changed files are sensitive paths and were skipped by automated review; manual maintainer confirmation is required."
+	}
+}
+
+var fastPathHighRiskTokens = map[string]bool{
+	"acl": true, "approval": true, "approvals": true, "auth": true, "authn": true, "authz": true,
+	"cert": true, "certs": true, "checkpoint": true, "cipher": true, "consensus": true, "cookie": true,
+	"cors": true, "cred": true, "credential": true, "credentials": true, "creds": true, "crypto": true,
+	"csrf": true, "daemon": true, "engine": true, "escape": true, "firewall": true, "fsm": true,
+	"guard": true, "isolate": true, "isolation": true, "jwt": true, "keychain": true, "keystore": true,
+	"lease": true, "lifecycle": true, "lock": true, "machine": true, "migrate": true, "migration": true,
+	"mutex": true, "oauth": true, "passwd": true, "password": true, "perm": true, "permission": true,
+	"permissions": true, "perms": true, "policy": true, "pool": true, "privacy": true, "queue": true,
+	"raft": true, "rbac": true, "recheck": true, "reconcile": true, "recovery": true, "redact": true,
+	"repopath": true, "retry": true, "rollback": true, "sandbox": true, "sanitize": true, "scheduler": true,
+	"secret": true, "secrets": true, "security": true, "session": true, "sign": true, "ssl": true,
+	"state": true, "tls": true, "token": true, "tokens": true, "transaction": true, "trust": true,
+	"tx": true, "verify": true, "worker": true, "workflow": true, "workflows": true,
+}
+
+var fastPathDocsConfigExts = map[string]bool{
+	".adoc": true, ".cfg": true, ".conf": true, ".ini": true, ".json": true,
+	".md": true, ".rst": true, ".toml": true, ".txt": true, ".yaml": true, ".yml": true,
+}
+
+var fastPathDocsConfigNames = map[string]bool{
+	"changelog": true, "codeowners": true, ".editorconfig": true,
+	".gitattributes": true, ".gitignore": true, "license": true, "readme": true,
+}
+
+func pathRiskTokens(p string) []string {
+	normalized := strings.ReplaceAll(p, "\\", "/")
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for _, r := range normalized {
+		if r == '/' || r == '_' || r == '-' || r == '.' || r == ' ' {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && unicode.IsUpper(r) && unicode.IsLower(cur[len(cur)-1]) {
+			flush()
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return tokens
+}
+
+func isHighRiskFastPathFile(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	lower := strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+	if strings.HasPrefix(lower, ".github/") || strings.Contains(lower, "/.github/") {
+		return true
+	}
+	for _, tok := range pathRiskTokens(p) {
+		if fastPathHighRiskTokens[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+func isDocsOrConfigFastPathFile(p string) bool {
+	if isHighRiskFastPathFile(p) {
+		return false
+	}
+	lower := strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+	base := pathpkg.Base(lower)
+	if fastPathDocsConfigNames[base] {
+		return true
+	}
+	return fastPathDocsConfigExts[pathpkg.Ext(base)]
+}
 
 func shouldUseFastPath(opts Options, common CommonPrompts) bool {
 	if opts.Plan != "survey" || !common.FullDiff || common.DiffBytes > fastPathMaxDiffBytes {
@@ -965,22 +1300,36 @@ func shouldUseFastPath(opts Options, common CommonPrompts) bool {
 	if opts.Input == nil || opts.Input.Diff == nil {
 		return false
 	}
+	if strings.TrimSpace(opts.Input.Since) != "" || len(opts.Input.Prior) > 0 || opts.RefreshPrior != nil {
+		return false
+	}
 	reviewed := opts.Input.Diff.Reviewed()
-	if len(reviewed) == 0 || len(reviewed) > fastPathMaxFiles {
+	if len(reviewed) == 0 {
 		return false
 	}
 	totalLines := 0
+	allDocsOrConfig := true
 	for _, file := range reviewed {
-		totalLines += file.Added + file.Deleted
-		if totalLines > fastPathMaxLines {
+		if isHighRiskFastPathFile(file.Path) || isHighRiskFastPathFile(file.OldPath) {
 			return false
 		}
+		if !isDocsOrConfigFastPathFile(file.Path) {
+			allDocsOrConfig = false
+		}
+		totalLines += file.Added + file.Deleted
 	}
-	return true
+	if allDocsOrConfig {
+		return len(reviewed) <= fastPathDocsMaxFiles && totalLines <= fastPathDocsMaxLines
+	}
+	return len(reviewed) <= fastPathMaxFiles && totalLines <= fastPathMaxLines
 }
 
 func directionsFinish(logger agent.Logger) func(string) (json.RawMessage, error) {
-	base := jsonFinish(directionsSchema(), logger)
+	return directionsFinishFor(false, logger)
+}
+
+func directionsFinishFor(reasoningFirst bool, logger agent.Logger) func(string) (json.RawMessage, error) {
+	base := jsonFinish(directionsSchemaFor(reasoningFirst), logger)
 	return func(text string) (json.RawMessage, error) {
 		raw, err := base(text)
 		if err != nil {
@@ -1060,7 +1409,11 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		Resume:                        resume,
 		OnCheckpoint:                  onCheckpoint,
 	}
-	res, err := runAgent(ctx, opts.Client, cfg, surveyInitialParts(common, surveyTaskWithHints(common.changeHintsFor(opts.Input), opts.Language)))
+	taskText := opts.surveyTaskText
+	if taskText == "" {
+		taskText = surveyTaskForOpts(common, opts, opts.checklists)
+	}
+	res, err := runAgent(ctx, opts.Client, cfg, surveyInitialParts(common, taskText))
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
@@ -1109,9 +1462,9 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		Resume:                        resume,
 		OnCheckpoint:                  onCheckpoint,
 		OnFirstResponse:               onFirstResponse,
-		Finish:                        directionsFinish(logger),
+		Finish:                        directionsFinishFor(opts.Experiments.ReasoningFirst, logger),
 	}
-	res, err := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithHints(opts.Input, common.changeHintsFor(opts.Input), opts.Language)}})
+	res, err := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithOptions(opts.Input, common.changeHintsFor(opts.Input), opts.Language, opts.Experiments.ReasoningFirst)}})
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
 	if err != nil {
@@ -1147,6 +1500,14 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 		done++
 		progress(fmt.Sprintf("directions %d/%d", done, len(directions)))
 	}
+	snap := opts.checklists
+	if snap == nil {
+		snap = newChecklistSnapshot(ctx, opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap)
+	}
+	var reviewed []*diff.File
+	if opts.Input != nil && opts.Input.Diff != nil {
+		reviewed = opts.Input.Diff.Reviewed()
+	}
 	progress(fmt.Sprintf("directions %d/%d", 0, len(directions)))
 	for i, direction := range directions {
 		i, direction := i, direction
@@ -1164,6 +1525,8 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 			if persistCheckpoints {
 				if saved, ok := cp.reviewerState(cpKey); ok {
 					outcomes[i].candidates = saved.Candidates
+					outcomes[i].stats = saved.Report.Stats
+					outcomes[i].reused = true
 					reports[i] = saved.Report
 					return
 				}
@@ -1198,6 +1561,10 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 			if persistCheckpoints {
 				resume, onCheckpoint = cp.agentHooks(name, len(history), slot.Name)
 			}
+			searchCheckpointAfter := 0
+			if opts.Experiments.SearchCheckpointRounds > 0 && opts.Input != nil && opts.Input.Diff != nil && len(opts.Input.Diff.Reviewed()) > 1 {
+				searchCheckpointAfter = opts.Experiments.SearchCheckpointRounds
+			}
 			cfg := agent.RunConfig{
 				Model:                         slot.Model,
 				CheckpointModel:               slot.Name,
@@ -1205,19 +1572,22 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				SessionID:                     opts.sessionID,
 				System:                        common.System,
 				Tools:                         toolset,
-				Finish:                        jsonFinish(findingsSchema(), logger),
+				Finish:                        jsonFinish(findingsSchemaFor(opts.Experiments.ReasoningFirst), logger),
 				MaxTurns:                      60,
 				ContextWindow:                 slot.ContextWindow,
 				TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
+				SearchCheckpointAfter:         searchCheckpointAfter,
 				IdleTimeout:                   slot.IdleTimeout,
 				Logger:                        logger,
 				History:                       history,
 				Resume:                        resume,
 				OnCheckpoint:                  onCheckpoint,
 			}
-			initial := []llm.Part{{Kind: llm.PartText, Text: DirectionTask(directions, k, opts.Language)}}
+			checklistsSection := snap.RenderDirectionSection(directions[k-1], reviewed)
+			initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithOptions(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst)}}
 			res, err := runAgent(ctx, slot.Client, cfg, initial)
 			reports[i].Stats = res.Stats
+			outcomes[i].stats = res.Stats
 			outcomes[i].usage = res.Usage
 			addUsage(name, res.Usage)
 			if err != nil {
@@ -1251,7 +1621,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 		compactReports = append(compactReports, reports[i])
 	}
 	if failed == len(directions) {
-		return outcomes, compactFailures, compactReports, fmt.Errorf("every reviewer failed: %w", errors.Join(errs...))
+		return outcomes, compactFailures, compactReports, &everyReviewerFailedError{cause: errors.Join(errs...)}
 	}
 	return outcomes, compactFailures, compactReports, nil
 }
@@ -1271,6 +1641,10 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		done++
 		progress(fmt.Sprintf("groups %d/%d", done, len(groups)))
 	}
+	snap := opts.checklists
+	if snap == nil {
+		snap = newChecklistSnapshot(ctx, opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap)
+	}
 	progress(fmt.Sprintf("groups %d/%d", 0, len(groups)))
 	restore := func(i int) bool {
 		group := groups[i]
@@ -1281,6 +1655,8 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		if ok {
 			outcomes[i].candidates = saved.Candidates
 			outcomes[i].assessment = saved.Assessment
+			outcomes[i].stats = saved.Report.Stats
+			outcomes[i].reused = true
 			reports[i] = saved.Report
 		}
 		return ok
@@ -1328,10 +1704,15 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			groupEnv.VisibleHead = visibleDiffLines(nil, group.Items)
 		}
 		toolset := tools.All(groupEnv)
-		task := reviewTask(group, len(groups), common.FullDiff, includeAssessment, opts.Language)
-		schema := findingsSchema()
+		checklistsSection := snap.RenderReviewSection(group.Paths())
+		task := reviewTaskWithOptions(group, len(groups), common.FullDiff, includeAssessment, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst)
+		schema := findingsSchemaFor(opts.Experiments.ReasoningFirst)
 		if includeAssessment {
-			schema = assessedFindingsSchema()
+			schema = assessedFindingsSchemaFor(opts.Experiments.ReasoningFirst)
+		}
+		searchCheckpointAfter := 0
+		if opts.Experiments.SearchCheckpointRounds > 0 && len(files) > 1 {
+			searchCheckpointAfter = opts.Experiments.SearchCheckpointRounds
 		}
 		resume, onCheckpoint := cp.agentHooks(name, 0, slot.Name)
 		cfg := agent.RunConfig{
@@ -1345,6 +1726,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			MaxTurns:                      60,
 			ContextWindow:                 slot.ContextWindow,
 			TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
+			SearchCheckpointAfter:         searchCheckpointAfter,
 			IdleTimeout:                   slot.IdleTimeout,
 			Logger:                        logger,
 			Resume:                        resume,
@@ -1353,6 +1735,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		}
 		res, err := runAgent(ctx, slot.Client, cfg, initialParts(common, task))
 		reports[i].Stats = res.Stats
+		outcomes[i].stats = res.Stats
 		outcomes[i].usage = res.Usage
 		addUsage(name, res.Usage)
 		if err != nil {
@@ -1403,7 +1786,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 					completed = append(completed, reports[i])
 					continue
 				}
-				outcomes[i].err = context.Canceled
+				outcomes[i].err = timeoutError(ctx, context.Canceled, opts.Timeout)
 			}
 			return outcomes, failures[first : first+1], completed, fmt.Errorf("review endpoint unavailable: %w", err)
 		}
@@ -1427,7 +1810,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		compactReports = append(compactReports, reports[i])
 	}
 	if failed == len(groups) {
-		return outcomes, compactFailures, compactReports, fmt.Errorf("every reviewer failed: %w", errors.Join(errs...))
+		return outcomes, compactFailures, compactReports, &everyReviewerFailedError{cause: errors.Join(errs...)}
 	}
 	return outcomes, compactFailures, compactReports, nil
 }

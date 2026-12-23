@@ -39,7 +39,7 @@ func TestRepoTaskShots(t *testing.T) {
 	}
 	for _, lang := range []string{"zh", "ja", "en"} {
 		for _, size := range [][2]int{{1164, 751}, {480, 750}, {360, 550}} {
-			for name, tab := range map[string]int{"filtered": reposList, "list": reposList, "discovery": reposDiscovery, "scope": reposScope, "routes": reposRoutes} {
+			for name, tab := range map[string]int{"filtered": reposList, "list": reposList, "routes": reposRoutes} {
 				m, _ := repoTaskFixture(t, lang)
 				m.repoTab = tab
 				if name == "filtered" {
@@ -67,7 +67,7 @@ func TestRepoTaskShots(t *testing.T) {
 func TestRepoSettingsTaskNavigation(t *testing.T) {
 	t.Run("default model shortcut", func(t *testing.T) {
 		m, _ := repoTaskFixture(t, "en")
-		m.openRepoSettings("klarkxy/margo", reposScope)
+		m.openRepoSettings("klarkxy/margo", reposRoutes)
 		m.navigate(navModels)
 		v := ui.NewTester(m.View, 1164, 751)
 		v.Frame()
@@ -75,8 +75,8 @@ func TestRepoSettingsTaskNavigation(t *testing.T) {
 			t.Fatal(err)
 		}
 		v.Frame()
-		if m.ActivePage() != PageRepos || m.repoTab != reposRoutes || v.HasText(m.Text("repoBackToList")) || !v.HasText(m.Text("routesSectionTitle")) {
-			t.Fatal("model shortcut missed repository exceptions")
+		if m.ActivePage() != PageRepos || m.repoTab != reposRoutes || v.HasText(m.Text("repoBackToList")) || !v.HasText(m.Text("rulesSectionTitleNew")) {
+			t.Fatal("model shortcut missed repository rules")
 		}
 	})
 	t.Run("exception return", testRepoTaskReturn)
@@ -89,7 +89,7 @@ func TestRepoSettingsTaskNavigation(t *testing.T) {
 			for _, dest := range []struct {
 				key string
 				tab int
-			}{{"repoDiscoveryTab", reposDiscovery}, {"repoScopeTab", reposScope}, {"routesTab", reposRoutes}, {"repoListTab", reposList}} {
+			}{{"routesTab", reposRoutes}, {"repoListTab", reposList}} {
 				label := m.Text(dest.key)
 				visibleLabel(t, v, label, 360, 550)
 				if err := v.Click(label); err != nil {
@@ -115,14 +115,14 @@ func TestRepoSettingsTaskNavigation(t *testing.T) {
 		for _, tc := range []struct {
 			field string
 			tab   int
-		}{{"watch.owners", reposDiscovery}, {"watch.who", reposScope}, {"watch.authors", reposScope}, {"routes[0].repos[0]", reposRoutes}} {
+		}{{"watch.owners", reposList}, {"routes[0].repos[0]", reposRoutes}} {
 			m.navigate(navModels)
 			m.jumpToConfigField(tc.field)
 			v.Frame()
 			if m.ActivePage() != PageRepos || m.repoTab != tc.tab {
 				t.Fatalf("%s opened page %v tab %d", tc.field, m.ActivePage(), m.repoTab)
 			}
-			for key, owner := range map[string]int{"cfgOwners": reposDiscovery, "cfgWho": reposScope, "cfgAuthors": reposScope, "routesSectionTitle": reposRoutes, "cfgPeopleSec": reposRoutes} {
+			for key, owner := range map[string]int{"cfgOwners": reposList, "rulesSectionTitleNew": reposRoutes, "cfgPeopleSec": reposRoutes} {
 				n := 0
 				for _, txt := range v.Texts() {
 					if txt == m.Text(key) {
@@ -165,22 +165,25 @@ func testRepoTaskDraft(t *testing.T) {
 		v.Frame()
 	}
 	click("pickerEditScope")
-	click("discoveryAllAuthors")
+	m.cfgForm.Routes = append(m.cfgForm.Routes, store.RouteConfig{Name: "all-prs", Action: store.RouteActionReview})
+	m.stageConfigEdit()
+	v.Frame()
 	click("repoBackToList")
 	if m.repoTab != reposList || m.repoQuery != "margo" || m.inventoryFilter != inventoryAll || !m.IsExpanded("inventory:"+repo) {
 		t.Fatal("return lost the filtered repository editor")
 	}
-	assertDraft := func(tokens int64, who string) {
+	origRoutes := len(m.cfgBase.Routes)
+	assertDraft := func(tokens int64, routeCount int) {
 		t.Helper()
 		cfg, err := m.cfgForm.toConfig(m.cfgBase)
 		row := findRepoConfig(cfg.Repos, repo)
-		if err != nil || row == nil || row.TokensPerDay != tokens || cfg.Watch.Who != who {
-			t.Fatalf("draft repo=%+v who=%s err=%v", row, cfg.Watch.Who, err)
+		if err != nil || row == nil || row.TokensPerDay != tokens || len(cfg.Routes) != routeCount {
+			t.Fatalf("draft repo=%+v routes=%d err=%v", row, len(cfg.Routes), err)
 		}
 	}
-	assertDraft(731000, "all")
+	assertDraft(731000, origRoutes+1)
 	base := newConfigForm(m.cfgBase)
-	for _, key := range []string{"watch.who", budget} {
+	for _, key := range []string{"routes", budget} {
 		change := m.configChange(key, &base)
 		if change.undo == nil {
 			t.Fatalf("cannot undo %s", key)
@@ -188,12 +191,12 @@ func testRepoTaskDraft(t *testing.T) {
 		change.undo()
 		m.stageConfigEdit()
 		v.Frame()
-		if key == "watch.who" {
-			assertDraft(731000, "requested")
+		if key == "routes" {
+			assertDraft(731000, origRoutes)
 			checkDraftFields(t, m, budget)
 		}
 	}
-	assertDraft(500000, "requested")
+	assertDraft(500000, origRoutes)
 	checkDraftFields(t, m)
 	f.mu.Lock()
 	defer f.mu.Unlock()
