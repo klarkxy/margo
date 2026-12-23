@@ -50,6 +50,20 @@ func (f *fakeClient) PreviewWatch(_ context.Context, _ store.Config, revision st
 func (f *fakeClient) RefreshWatch(context.Context) (api.WatchRefresh, error) {
 	return api.WatchRefresh{RefreshID: "local", State: "queued"}, nil
 }
+func (f *fakeClient) AcceptRepoInvitation(_ context.Context, repo string) (api.AcceptInvitationResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.acceptInviteCalls = append(f.acceptInviteCalls, repo)
+	if f.acceptInviteErr != nil {
+		return api.AcceptInvitationResult{}, f.acceptInviteErr
+	}
+	res := api.AcceptInvitationResult{Repo: repo}
+	if f.acceptInviteRefresh != nil {
+		cp := *f.acceptInviteRefresh
+		res.Refresh = &cp
+	}
+	return res, nil
+}
 
 func discoveryF58(zero bool) *api.WatchInventory {
 	at := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)

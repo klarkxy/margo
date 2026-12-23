@@ -48,6 +48,14 @@ func (e *Engine) reloadConfig() {
 		delete(e.loggedOnce, "settings")
 		e.settings = settings
 	}
+	if !e.followupEnabled() {
+		for _, pr := range e.prs {
+			if pr.running != nil && pr.running.target != nil && (pr.running.cause == "" || pr.running.cause == causeSuperseded) {
+				pr.running.cause = causeStopped
+				pr.running.cancel()
+			}
+		}
+	}
 	e.pool.SetModelPolicy(
 		func(endpoint string) string { return store.CanonicalModelEndpoint(cfg, endpoint) },
 		func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },

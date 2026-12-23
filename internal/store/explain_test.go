@@ -82,6 +82,7 @@ func TestExplainConfigDefaults(t *testing.T) {
 		"watch.limits.per_hour": {"3", "default"},
 		"watch.limits.per_day":  {"20", "default"},
 		"watch.wait_for_checks": {"true", "default"},
+		"watch.followup":        {"true", "default"},
 		"watch.auto_post":       {"false", "default"},
 		"plan":                  {"survey", "default"},
 		"intensity":             {"light", "default"},

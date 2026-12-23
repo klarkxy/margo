@@ -68,6 +68,7 @@ type ExecResult struct {
 	RecheckInput   []followup.Recheck
 	Language       string
 	Rechecks       []finding.Recheck
+	Warnings       []string
 	Draft          *store.Draft
 	Usage          *state.Usage
 	Perf           *state.Perf

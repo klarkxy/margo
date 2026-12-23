@@ -6,6 +6,8 @@ A direction is a falsifiable risk hypothesis: what could break here, under what 
 
 Change scale: {{CHANGE_SCALE}}.
 
+{{CHANGE_HINTS}}
+
 Size the plan against that scale. Combine questions that test the same failure along the same call path. Keep independent risks separate. Leave line-level judgments to the reviewers. Use a tool only for a missing fact necessary to divide the work or confirm an architectural boundary. Reviewers cannot see your tool results. You have up to 3 model turns for this task.
 
 {{ASSESSMENT_INSTRUCTIONS}}

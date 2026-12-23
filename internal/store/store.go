@@ -213,6 +213,7 @@ type WatchConfig struct {
 	JobTimeout    string            `json:"job_timeout"`
 	AutoPost      bool              `json:"auto_post"`
 	WaitForChecks *bool             `json:"wait_for_checks,omitempty"`
+	FollowUp      *bool             `json:"followup,omitempty"`
 	Owners        []string          `json:"owners,omitempty"`
 	Limits        WatchLimitsConfig `json:"limits"`
 }
@@ -399,6 +400,10 @@ type Config struct {
 	Logs              LogsConfig               `json:"logs,omitempty"`
 	Labels            LabelsConfig             `json:"labels,omitempty"`
 	GitHub            GitHubConfig             `json:"github,omitempty"`
+}
+
+func (c Config) FollowUpEnabled() bool {
+	return c.Watch.FollowUp == nil || *c.Watch.FollowUp
 }
 
 func (c Config) EffectiveAutoPost(repoName string) bool {

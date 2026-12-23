@@ -161,6 +161,63 @@ func (m *Model) jumpToConfigField(key string) {
 		m.focusConfigKey = ""
 		m.openRepoList("")
 		return
+	case strings.HasPrefix(key, "models.") && strings.HasSuffix(key, ".max_concurrency"):
+		modelKey := strings.TrimSuffix(strings.TrimPrefix(key, "models."), ".max_concurrency")
+		sub = ConfigSubModel
+		sel := strings.TrimSpace(m.cfgForm.Model)
+		if sel != "" && !store.IsPoolSyntax(sel) {
+			if defKey, _ := m.getModelConcurrencyInput(sel, ""); defKey == modelKey {
+				m.setModelSection(modelsDefault)
+				m.focusConfigKey = key
+				break
+			}
+		}
+		findPool := func(poolName string) bool {
+			pool, ok := m.cfgForm.Pools[poolName]
+			if !ok {
+				return false
+			}
+			for _, member := range pool.Models {
+				if mk, _ := m.getModelConcurrencyInput(member, ""); mk == modelKey {
+					m.SetExpanded("pool:"+poolName, true)
+					m.setModelSection(modelsPools)
+					m.focusConfigKey = poolMemberConcurrencyFocusKey(poolName, modelKey)
+					return true
+				}
+			}
+			return false
+		}
+		matchedPool := false
+		if store.IsPoolSyntax(sel) {
+			if name, ok := store.ParsePoolRef(sel); ok {
+				if _, exact, found := store.LookupPool(m.cfgForm.Pools, name); found {
+					matchedPool = findPool(exact)
+				}
+			}
+		}
+		if !matchedPool {
+			for _, poolName := range sortedPoolNames(m.cfgForm.Pools) {
+				if findPool(poolName) {
+					matchedPool = true
+					break
+				}
+			}
+		}
+		if matchedPool {
+			break
+		}
+		if prov, modelID, ok := strings.Cut(modelKey, "/"); ok && prov != "" && modelID != "" && containsString(m.orderedProviderNames(), prov) {
+			m.selectedProvider = prov
+			m.setModelSection(modelsProviders)
+			m.providerPaneExpanded = false
+			st := m.modelEditor("provider-detail:" + prov)
+			st.source = prov
+			st.text = modelID
+			m.focusConfigKey = key
+			break
+		}
+		m.setModelSection(modelsDefault)
+		m.focusConfigKey = key
 	case strings.HasPrefix(key, "provider.url."):
 		name := strings.TrimPrefix(key, "provider.url.")
 		provCfg, hasProv := m.providerConfigFor(name)

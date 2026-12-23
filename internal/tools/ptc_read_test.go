@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/ptc"
 )
 
@@ -24,12 +25,39 @@ func TestPTCReadParity(t *testing.T) {
 	writeFile(t, dir, "hidden.txt", "needle forbidden\n")
 	gitRun(t, dir, "add", ".")
 	gitRun(t, dir, "commit", "-m", "rename")
-	cfg := agent.RunConfig{Tools: All(Env{RepoDir: dir, Base: base, Worktree: true, SensitivePaths: []string{"hidden.txt"}})}
+	diffSet := &diff.Set{Files: []*diff.File{
+		{
+			Path:    "new.txt",
+			OldPath: "old.txt",
+			Status:  diff.StatusRenamed,
+			Added:   1,
+			Deleted: 1,
+			Hunks: []*diff.Hunk{{
+				BaseStart: 1, BaseCount: 2, HeadStart: 1, HeadCount: 2,
+				Lines: []diff.Line{
+					{Kind: diff.LineContext, Text: "base", BaseLine: 1, HeadLine: 1},
+					{Kind: diff.LineRemoved, Text: "旧行", BaseLine: 2},
+					{Kind: diff.LineAdded, Text: "新行:2:needle", HeadLine: 2},
+				},
+			}},
+		},
+		{
+			Path:   "hidden.txt",
+			Status: diff.StatusAdded,
+			Added:  1,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 1, HeadCount: 1,
+				Lines: []diff.Line{{Kind: diff.LineAdded, Text: "needle forbidden", HeadLine: 1}},
+			}},
+		},
+	}}
+	cfg := agent.RunConfig{Tools: All(Env{RepoDir: dir, Base: base, Worktree: true, SensitivePaths: []string{"hidden.txt"}, Diff: diffSet})}
 	host := cfg.PTCHost()
 	cases := map[string][3]string{
 		"read_file":      {`{"path":"new.txt","start_line":2}`, "    2  新行", `"start_line":2`},
 		"read_base_file": {`{"path":"old.txt"}`, "    2  旧行", `"version":"base"`},
 		"read_files":     {`{"files":[{"path":"new.txt"},{"path":"old.txt","base":true},{"path":"missing"}]}`, "旧行", `"error":"read_failed"`},
+		"read_diff":      {`{"paths":["new.txt","missing.txt"]}`, "=== new.txt (renamed from old.txt, +1 -1) ===", `"status":"renamed"`},
 		"file_stats":     {`{"path":"new.txt","start_line":2}`, "2:11", `"line":2`},
 		"find_files":     {`{"glob":"*.txt"}`, "new.txt", `"path":"new.txt"`},
 		"grep":           {`{"pattern":"needle"}`, "新行:2:needle", `"line":2`},

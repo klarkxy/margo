@@ -37,11 +37,15 @@ func (e *Engine) stopReplies() {
 	}
 }
 
+func (e *Engine) followupEnabled() bool {
+	return e.cfg.FollowUpEnabled()
+}
+
 // Only the actor snapshots monitoring state. One background writer owns all
 // inboxes, even across pause/resume and configuration changes.
 func (e *Engine) startReplies() {
 	r := &e.replies
-	if e.shutdown || e.paused || e.recoveryFailed || r.timer != nil || r.cancel != nil {
+	if !e.followupEnabled() || e.shutdown || e.paused || e.recoveryFailed || r.timer != nil || r.cancel != nil {
 		return
 	}
 	c, login := e.readClient(), e.me

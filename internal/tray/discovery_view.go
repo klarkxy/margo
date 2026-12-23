@@ -191,8 +191,17 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 	showStats := d.err == nil && inv.State != "" && inv.State != "loading" && (len(inv.Repos) > 0 || inv.State == "complete")
 
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		var shownAccess map[string]bool
 		if !split {
 			m.repoAccessPanel(c, access)
+			for _, st := range access {
+				if repoAccessActionable(st) {
+					if shownAccess == nil {
+						shownAccess = map[string]bool{}
+					}
+					shownAccess[store.RepoKey(st.Repo)] = true
+				}
+			}
 		}
 
 		search := func() {
@@ -229,7 +238,7 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 				})
 			})
 		}
-		m.addRepository(c, pal)
+		m.addRepositoryWith(c, pal, d, shownAccess)
 
 		if d.err != nil || inv.State != "complete" || len(inv.Repos) == 0 || inv.Paused || inv.Summary.Blocked > 0 && inv.Summary.InScope == inv.Summary.Blocked {
 			color := pal.TextMuted
