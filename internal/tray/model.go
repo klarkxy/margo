@@ -265,6 +265,7 @@ type Model struct {
 	cfgSaveSeq               uint64
 	cfgSaveInFlight          int
 	cfgReloads               int
+	reconcilingAll           bool
 	stopAutoPostBusy         bool
 	stopAutoPostErr          error
 	cfgFormGen               uint64
@@ -326,6 +327,7 @@ type Model struct {
 	repoShortcutQuery     bool
 	filterTab             int
 	wbMode                int
+	inboxKindFilter       AttentionKind
 	queueFilter           int
 	runPage               runHistoryPage
 	compactDetail         bool

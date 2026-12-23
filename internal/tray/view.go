@@ -1171,6 +1171,12 @@ func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind, canRetry
 				FontSize(12).
 				Bold().
 				TextColor(pal.TextMuted)
+			if kind == AttentionPublish && count > 0 {
+				ui.Spacer(c)
+				if uiButtonSmall(c, m.Text("reconcileAll"), btnSecondary).Disabled(m.isReconcilingAll()).Clicked() {
+					m.Run(m.ReconcileAll)
+				}
+			}
 			if kind == AttentionFailed && canRetryAll {
 				ui.Spacer(c)
 				if uiButtonSmall(c, m.Text("batchRetry"), btnSecondary).Clicked() {
@@ -1301,9 +1307,21 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 		})
 }
 
+func inboxFilterLabelKey(kind AttentionKind) string {
+	switch kind {
+	case AttentionPublish:
+		return "inboxFilterPublish"
+	case AttentionDraft:
+		return "inboxFilterDraft"
+	case AttentionFailed:
+		return "inboxFilterFailed"
+	case AttentionAccess:
+		return "inboxFilterAccess"
+	}
+	return ""
+}
+
 func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.PRView, guide *firstRunGuide) []RepoGroup {
-	filtered := inboxGroups(attention)
-	selRepo, selNum := m.listSelection(filtered)
 	canRetryAll := slices.ContainsFunc(prs, batchRetryCandidate)
 	retryableCount := 0
 	for _, view := range prs {
@@ -1312,12 +1330,49 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 		}
 	}
 	batch := m.batchSnapshot()
-	willRenderFailedRetry := canRetryAll && len(attention) > 0
 	kindCounts := map[AttentionKind]int{}
 	for _, item := range attention {
 		kindCounts[item.Kind]++
 	}
-	ui.Scroll(c).Grow(1).Children(func() {
+	if m.inboxKindFilter != "" && kindCounts[m.inboxKindFilter] == 0 && !(m.inboxKindFilter == AttentionFailed && canRetryAll) {
+		m.inboxKindFilter = ""
+	}
+	willRenderFailedRetry := canRetryAll && len(attention) > 0 && (m.inboxKindFilter == "" || m.inboxKindFilter == AttentionFailed)
+	var presentKinds []AttentionKind
+	for _, kind := range attentionOrder {
+		if kindCounts[kind] > 0 || (kind == AttentionFailed && canRetryAll) {
+			presentKinds = append(presentKinds, kind)
+		}
+	}
+	if len(presentKinds) > 1 {
+		ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+			if uiButtonChoice(c, m.Text("inboxFilterAll"), m.inboxKindFilter == "").Clicked() {
+				m.inboxKindFilter = ""
+			}
+			for _, kind := range presentKinds {
+				count := kindCounts[kind]
+				if kind == AttentionFailed && retryableCount > count {
+					count = retryableCount
+				}
+				label := fmt.Sprintf(m.Text(inboxFilterLabelKey(kind)), count)
+				if uiButtonChoice(c, label, m.inboxKindFilter == kind).Clicked() {
+					m.inboxKindFilter = kind
+				}
+			}
+		})
+	}
+	visible := attention
+	if m.inboxKindFilter != "" {
+		visible = make([]Attention, 0, len(attention))
+		for _, item := range attention {
+			if item.Kind == m.inboxKindFilter {
+				visible = append(visible, item)
+			}
+		}
+	}
+	filtered := inboxGroups(visible)
+	selRepo, selNum := m.listSelection(filtered)
+	ui.Scroll(c).Key("inbox:" + string(m.inboxKindFilter)).Grow(1).Children(func() {
 		ui.Column(c).Gap(10).Padding(0, 4, 8, 0).Children(func() {
 			if guide != nil {
 				m.setupGuidePrompt(c, guide)
@@ -1339,15 +1394,16 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 			}
 			lastKind := AttentionKind("")
 			failedGroup := false
+			showRetryHeader := m.inboxKindFilter == "" || m.inboxKindFilter == AttentionFailed
 			retryHeader := func() {
 				// If every retryable error is on a card in an earlier group,
 				// offer the action under a failure header, not under repo access.
-				if !failedGroup && canRetryAll {
+				if showRetryHeader && !failedGroup && canRetryAll {
 					m.attentionGroupHeader(c, AttentionFailed, true, retryableCount)
 					failedGroup = true
 				}
 			}
-			for _, attention := range attention {
+			for _, attention := range visible {
 				if attention.Kind != lastKind {
 					if attention.Kind == AttentionAccess {
 						retryHeader()
