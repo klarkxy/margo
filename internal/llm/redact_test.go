@@ -201,3 +201,113 @@ func TestStripControlCharsPreservesNormalWhitespaceAndUTF8(t *testing.T) {
 		t.Fatalf("lost readable UTF-8 text after newline: %q", sanitized)
 	}
 }
+
+func TestSanitizeErrorTextHardenedCSISplitsWordBoundariesAndRawJSONC1(t *testing.T) {
+	// Finding #2: CSI with raw 0x9b, extended params (: < = > ?), and intervening controls.
+	csiCases := []struct {
+		name   string
+		input  string
+		leaked []string
+	}{
+		{
+			name:   "csi truecolor colon params",
+			input:  "auth: Bearer AAA\x1b[38:2:255:0:0mBBB",
+			leaked: []string{"AAA", "BBB", "38:2", "255"},
+		},
+		{
+			name:   "raw 0x9b csi with question param",
+			input:  "auth: Bearer AAA\x9b?2004hBBB",
+			leaked: []string{"AAA", "BBB", "2004h"},
+		},
+		{
+			name:   "esc nul bracket csi",
+			input:  "auth: Bearer AAA\x1b\x00[<=31mBBB",
+			leaked: []string{"AAA", "BBB", "<=31m"},
+		},
+		// Finding #3: tab/CR/LF split credential values.
+		{
+			name:   "tab split bearer token",
+			input:  "auth: Bearer AAA\tBBB",
+			leaked: []string{"AAA", "BBB"},
+		},
+		{
+			name:   "bare CR split bearer token",
+			input:  "auth: Bearer AAAAAA\rBBBBBB",
+			leaked: []string{"AAAAAA", "BBBBBB"},
+		},
+		{
+			name:   "folded newline header continuation",
+			input:  "auth: Bearer AAAAAA\r\n\tBBBBBB",
+			leaked: []string{"AAAAAA", "BBBBBB"},
+		},
+		{
+			name:   "short prefix newline split bearer token",
+			input:  "auth: Bearer AAA\nBBB",
+			leaked: []string{"AAA", "BBB"},
+		},
+		{
+			name:   "tab split header secret",
+			input:  "x-api-key: sec\tret123\nreadable tail",
+			leaked: []string{"sec", "ret123"},
+		},
+		{
+			name:   "newline split sk prefix token",
+			input:  "bad key sk-123456\n7890abcdef",
+			leaked: []string{"sk-123456", "7890abcdef"},
+		},
+		// Finding #4: leading word char + control byte before Bearer / sk- must not break \b.
+		{
+			name:   "word char plus nul before Bearer",
+			input:  "err\x00Bearer secretToken123456",
+			leaked: []string{"secretToken123456"},
+		},
+		{
+			name:   "word char plus nul before api_key",
+			input:  "foo\x00api_key=mySuperSecretValue",
+			leaked: []string{"mySuperSecretValue"},
+		},
+		{
+			name:   "word char plus nul before sk token",
+			input:  "bad\x00sk-1234567890abcdef",
+			leaked: []string{"sk-1234567890abcdef"},
+		},
+	}
+	for _, tc := range csiCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeErrorText(tc.input)
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Fatalf("expected [REDACTED] in %q", got)
+			}
+			for _, bad := range tc.leaked {
+				if strings.Contains(got, bad) {
+					t.Fatalf("leaked %q in %q", bad, got)
+				}
+			}
+			// Idempotency check (no doubled brackets on second pass).
+			if again := SanitizeErrorText(got); again != got {
+				t.Fatalf("not idempotent: first=%q second=%q", got, again)
+			}
+		})
+	}
+
+	// Finding #5: raw single-byte C1 (0x80 / 0x9b CSI) inside JSON body before JSON decoding.
+	rawJSON := "{\"error\":{\"type\":\"auth\",\"message\":\"Bearer AAA\x80BBB and Bearer CCC\x9b?2004hDDD\"}}"
+	gotJSON := SanitizeErrorBodyWithSecrets(rawJSON)
+	for _, bad := range []string{"AAA", "BBB", "CCC", "DDD", "2004h", "\uFFFD"} {
+		if strings.Contains(gotJSON, bad) {
+			t.Fatalf("JSON body leaked %q in %q", bad, gotJSON)
+		}
+	}
+	if !strings.Contains(gotJSON, "auth:") || !strings.Contains(gotJSON, "[REDACTED]") {
+		t.Fatalf("unexpected JSON sanitized output: %q", gotJSON)
+	}
+
+	// Finding #11: explicit secret containing control bytes or split by whitespace.
+	gotExplicit := SanitizeErrorTextWithSecrets("failed: tok\x00en123 and tok\ten123", "tok\x00en123")
+	if strings.Contains(gotExplicit, "en123") {
+		t.Fatalf("explicit secret with control char leaked: %q", gotExplicit)
+	}
+	if !strings.Contains(gotExplicit, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in %q", gotExplicit)
+	}
+}

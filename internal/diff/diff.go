@@ -114,6 +114,8 @@ func Parse(data []byte) (*Set, error) {
 func canMergeTypeChange(prev, curr *File) bool {
 	return prev.Status == StatusDeleted &&
 		curr.Status == StatusAdded &&
+		!prev.Binary &&
+		!curr.Binary &&
 		prev.Path != "" &&
 		prev.Path == curr.Path &&
 		prev.OldPath == "" &&
@@ -124,7 +126,6 @@ func mergeTypeChange(dst, added *File) {
 	dst.Status = StatusModified
 	dst.Added += added.Added
 	dst.Deleted += added.Deleted
-	dst.Binary = dst.Binary || added.Binary
 	dst.Hunks = append(dst.Hunks, added.Hunks...)
 }
 
@@ -273,7 +274,7 @@ func parseFile(lines []string) (*File, error) {
 func parseDiffGitPaths(line string) (string, string) {
 	rest := strings.TrimPrefix(line, "diff --git ")
 	var oldPath, newPath string
-	if quoted, err := strconv.QuotedPrefix(rest); err == nil && strings.HasPrefix(rest, `"`) {
+	if quoted, ok := gitQuotedPrefix(rest); ok {
 		oldPath, newPath = quoted, strings.TrimPrefix(rest[len(quoted):], " ")
 	} else if old, new, ok := strings.Cut(rest, ` "b/`); ok {
 		oldPath, newPath = old, `"b/`+new
@@ -287,22 +288,73 @@ func parseDiffGitPaths(line string) (string, string) {
 }
 
 func parseFileHeaderPath(path string) string {
-	if strings.HasPrefix(path, `"`) {
-		if quoted, err := strconv.QuotedPrefix(path); err == nil {
-			return decodeGitPath(quoted)
-		}
+	if quoted, ok := gitQuotedPrefix(path); ok {
+		return decodeGitPath(quoted)
 	}
 	path, _, _ = strings.Cut(path, "\t")
 	return path
 }
 
-func decodeGitPath(p string) string {
-	if strings.HasPrefix(p, `"`) {
-		if decoded, err := strconv.Unquote(p); err == nil {
-			return decoded
+func gitQuotedPrefix(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '"' {
+		return "", false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == '"' {
+			return s[:i+1], true
 		}
 	}
-	return p
+	return "", false
+}
+
+// decodeGitPath decodes Git's C-style quoted pathnames at the byte level so
+// octal-escaped or raw non-UTF-8 filename bytes are preserved intact.
+func decodeGitPath(p string) string {
+	if len(p) < 2 || p[0] != '"' || p[len(p)-1] != '"' {
+		return p
+	}
+	raw := p[1 : len(p)-1]
+	buf := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' || i+1 >= len(raw) {
+			buf = append(buf, raw[i])
+			continue
+		}
+		i++
+		switch raw[i] {
+		case 'a':
+			buf = append(buf, '\a')
+		case 'b':
+			buf = append(buf, '\b')
+		case 'f':
+			buf = append(buf, '\f')
+		case 'n':
+			buf = append(buf, '\n')
+		case 'r':
+			buf = append(buf, '\r')
+		case 't':
+			buf = append(buf, '\t')
+		case 'v':
+			buf = append(buf, '\v')
+		case '\\', '"':
+			buf = append(buf, raw[i])
+		default:
+			if raw[i] >= '0' && raw[i] <= '3' && i+2 < len(raw) &&
+				raw[i+1] >= '0' && raw[i+1] <= '7' &&
+				raw[i+2] >= '0' && raw[i+2] <= '7' {
+				val := (raw[i]-'0')<<6 | (raw[i+1]-'0')<<3 | (raw[i+2] - '0')
+				buf = append(buf, val)
+				i += 2
+				continue
+			}
+			buf = append(buf, '\\', raw[i])
+		}
+	}
+	return string(buf)
 }
 
 func atoiDefault(s string, def int) int {

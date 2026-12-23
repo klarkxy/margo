@@ -847,13 +847,13 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 		if len(head)+len(header)+1+len(hint) <= limit {
 			return head + header + "\n" + hint
 		}
-		return head + header + "\n"
+		return boundGrepOutput(head+header+"\n", limit)
 	}
 	page := units[offset:]
 	if len(page) > o.maxResults {
 		page = page[:o.maxResults]
 	}
-	page, excerpted := windowGrepPage(page)
+	page, excerpted, unlocated := windowGrepPage(page)
 	sizes := make([]int, len(page))
 	for i := range page {
 		for _, e := range page[i].entries {
@@ -862,11 +862,20 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 	}
 	hintFor := func(n int) string {
 		var suffix string
+		hasExcerpt, hasUnlocated := false, false
 		for i := 0; i < n; i++ {
 			if excerpted[i] {
-				suffix = grepSnippetNote
-				break
+				hasExcerpt = true
 			}
+			if unlocated[i] {
+				hasUnlocated = true
+			}
+		}
+		if hasExcerpt {
+			suffix += grepSnippetNote
+		}
+		if hasUnlocated {
+			suffix += grepUnlocatedNote
 		}
 		return suffix + grepContentHint(offset, offset+n, total)
 	}
@@ -879,11 +888,11 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 		header := grepContentHeader(total, len(files), 1, offset)
 		hint := grepContentHint(offset, offset+1, total)
 		budget := limit - len(head) - len(header) - 1 - len(hint)
-		return head + header + "\n" + renderOversizeGrepUnit(u, offset, total, budget) + hint
+		return boundGrepOutput(head+header+"\n"+renderOversizeGrepUnit(u, offset, total, budget)+hint, limit)
 	}
 	header := grepContentHeader(total, len(files), shown, offset)
 	hint := hintFor(shown)
-	return head + header + "\n" + compactGrepPage(page[:shown]) + hint
+	return boundGrepOutput(head+header+"\n"+compactGrepPage(page[:shown])+hint, limit)
 }
 
 func renderOversizeGrepUnit(u grepUnit, offset, total, budget int) string {
@@ -1002,7 +1011,7 @@ func renderGrepFiles(o grepOptions, files []string, notes []string, limit int) s
 		if len(head)+len(header)+1+len(hint) <= limit {
 			return head + header + "\n" + hint
 		}
-		return head + header + "\n"
+		return boundGrepOutput(head+header+"\n", limit)
 	}
 	page := files[offset:]
 	if len(page) > o.maxResults {
@@ -1023,7 +1032,7 @@ func renderGrepFiles(o grepOptions, files []string, notes []string, limit int) s
 		if room < 0 {
 			room = 0
 		}
-		return head + header + "\n" + cutText(page[0], room) + "\n" + hint
+		return boundGrepOutput(head+header+"\n"+cutText(page[0], room)+"\n"+hint, limit)
 	}
 	header := grepFilesHeader(total, shown, offset)
 	hint := grepFilesHint(offset, offset+shown, total)
@@ -1031,7 +1040,7 @@ func renderGrepFiles(o grepOptions, files []string, notes []string, limit int) s
 	for _, p := range page[:shown] {
 		b.WriteString(p + "\n")
 	}
-	return head + header + "\n" + b.String() + hint
+	return boundGrepOutput(head+header+"\n"+b.String()+hint, limit)
 }
 
 func grepCountHeader(total, files, shown, offset int) string {
@@ -1061,7 +1070,7 @@ func renderGrepCount(o grepOptions, counts []pathCount, notes []string, limit in
 		if len(head)+len(header)+1+len(hint) <= limit {
 			return head + header + "\n" + hint
 		}
-		return head + header + "\n"
+		return boundGrepOutput(head+header+"\n", limit)
 	}
 	page := counts[offset:]
 	if len(page) > o.maxResults {
@@ -1086,10 +1095,10 @@ func renderGrepCount(o grepOptions, counts []pathCount, notes []string, limit in
 				lineRoom = 0
 			}
 			full := fmt.Sprintf("%s:%d", page[0].path, page[0].count)
-			return head + header + "\n" + cutText(full, lineRoom) + "\n" + hint
+			return boundGrepOutput(head+header+"\n"+cutText(full, lineRoom)+"\n"+hint, limit)
 		}
 		room := avail - len(suffix)
-		return head + header + "\n" + cutText(page[0].path, room) + suffix + hint
+		return boundGrepOutput(head+header+"\n"+cutText(page[0].path, room)+suffix+hint, limit)
 	}
 	header := grepCountHeader(total, len(counts), shown, offset)
 	hint := grepCountHint(offset, offset+shown, len(counts))
@@ -1097,5 +1106,5 @@ func renderGrepCount(o grepOptions, counts []pathCount, notes []string, limit in
 	for _, c := range page[:shown] {
 		fmt.Fprintf(&b, "%s:%d\n", c.path, c.count)
 	}
-	return head + header + "\n" + b.String() + hint
+	return boundGrepOutput(head+header+"\n"+b.String()+hint, limit)
 }

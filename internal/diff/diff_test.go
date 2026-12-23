@@ -336,3 +336,51 @@ func TestParseMergesTypeChangeDeleteAddPairs(t *testing.T) {
 		t.Fatalf("unrelated add altered: %#v", set.Files[3])
 	}
 }
+
+func TestParseDoesNotMergeBinaryWithTextTypeChange(t *testing.T) {
+	patch := "diff --git a/asset b/asset\n" +
+		"deleted file mode 100644\n" +
+		"index 1111111..0000000\n" +
+		"Binary files a/asset and /dev/null differ\n" +
+		"diff --git a/asset b/asset\n" +
+		"new file mode 120000\n" +
+		"index 0000000..2222222\n" +
+		"--- /dev/null\n" +
+		"+++ b/asset\n" +
+		"@@ -0,0 +1 @@\n" +
+		"+../outside/secret\n"
+	set, err := Parse([]byte(patch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(set.Files) != 2 {
+		t.Fatalf("binary+text typechange should remain separate so symlink stays reviewable: %#v", set.Files)
+	}
+	if !set.Files[0].Binary || set.Files[0].Status != StatusDeleted {
+		t.Fatalf("first entry should stay deleted binary: %#v", set.Files[0])
+	}
+	if set.Files[1].Binary || set.Files[1].Status != StatusAdded || len(set.Files[1].Hunks) != 1 {
+		t.Fatalf("second entry should stay reviewable non-binary symlink: %#v", set.Files[1])
+	}
+}
+
+func TestParseCQuotedNonUTF8CopyAndRenamePaths(t *testing.T) {
+	// Raw non-UTF-8 byte 0xff alongside octal-escaped 0xfe inside Git C-quoted headers.
+	rawOld := "dir/bad\xff\xfesrc.txt"
+	rawNew := "dir/bad\xff\xfedst.txt"
+	patch := "diff --git \"a/dir/bad\xff\\376src.txt\" \"b/dir/bad\xff\\376dst.txt\"\n" +
+		"similarity index 100%\n" +
+		"copy from \"dir/bad\xff\\376src.txt\"\n" +
+		"copy to \"dir/bad\xff\\376dst.txt\"\n"
+	set, err := Parse([]byte(patch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(set.Files) != 1 {
+		t.Fatalf("got %d files, want 1", len(set.Files))
+	}
+	f := set.Files[0]
+	if f.Status != StatusCopied || f.OldPath != rawOld || f.Path != rawNew {
+		t.Fatalf("non-UTF-8 C-quoted copy corrupted: got old=%x new=%x want old=%x new=%x", f.OldPath, f.Path, rawOld, rawNew)
+	}
+}

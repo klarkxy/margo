@@ -327,7 +327,7 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
-		return grepResult{}, fmt.Errorf(`invalid regular expression %q: %v (grep uses extended regex; escape literal metacharacters such as \(, \[, \{, \., or \+)`, o.pattern, err)
+		return grepResult{}, newInvalidRegexError(o.pattern, err)
 	}
 	res, err := env.dependencyFiles(ctx, o.glob)
 	if err != nil {
