@@ -198,11 +198,12 @@ func TestDiscussionPRReviewsAndInlineComments(t *testing.T) {
 				{"id": 10, "state": "CHANGES_REQUESTED", "body": "Two P1 bugs found", "commit_id": "69f5263", "submitted_at": "2026-12-23T04:00:00Z", "user": map[string]string{"login": "Fei2411"}},
 				{"id": 11, "state": "COMMENTED", "body": "   ", "commit_id": "69f5263", "submitted_at": "2026-12-23T04:01:00Z", "user": map[string]string{"login": "Fei2411"}},
 				{"id": 12, "state": "PENDING", "body": "draft", "commit_id": "69f5263", "user": map[string]string{"login": "me"}},
+				{"id": 13, "state": "COMMENTED", "body": "Second review", "commit_id": "69f5263", "submitted_at": "2026-12-23T04:05:00Z", "user": map[string]string{"login": "bot"}},
 			})
 		case "/repos/o/r/pulls/7/comments":
 			json.NewEncoder(w).Encode([]map[string]any{
-				{"id": 20, "pull_request_review_id": 11, "body": "[P1] pauseDepth leaked", "path": "src/core.js", "line": 42, "original_line": 42, "side": "RIGHT", "commit_id": "69f5263", "created_at": "2026-12-23T04:01:00Z", "updated_at": "2026-12-23T04:01:00Z", "user": map[string]string{"login": "Fei2411"}},
-				{"id": 21, "pull_request_review_id": 11, "in_reply_to_id": 20, "body": "Fixed in next commit", "path": "src/core.js", "line": nil, "original_line": 42, "side": "RIGHT", "commit_id": "", "original_commit_id": "69f5263", "created_at": "2026-12-23T04:10:00Z", "updated_at": "2026-12-23T04:10:00Z", "user": map[string]string{"login": "dev"}},
+				{"id": 20, "pull_request_review_id": 10, "body": "[P1] pauseDepth leaked", "path": "src/core.js", "start_line": 40, "line": 42, "original_start_line": 40, "original_line": 42, "side": "RIGHT", "commit_id": "69f5263", "created_at": "2026-12-23T04:01:00Z", "updated_at": "2026-12-23T04:01:00Z", "user": map[string]string{"login": "Fei2411"}},
+				{"id": 21, "pull_request_review_id": 11, "in_reply_to_id": 20, "body": "Fixed in next commit", "path": "src/core.js", "line": nil, "original_start_line": 39, "original_line": 42, "side": "RIGHT", "commit_id": "newhead", "original_commit_id": "69f5263", "created_at": "2026-12-23T04:10:00Z", "updated_at": "2026-12-23T04:10:00Z", "user": map[string]string{"login": "dev"}},
 			})
 		default:
 			http.NotFound(w, r)
@@ -223,20 +224,24 @@ func TestDiscussionPRReviewsAndInlineComments(t *testing.T) {
 	if err := json.Unmarshal([]byte(got), &res); err != nil {
 		t.Fatalf("invalid json: %s (%v)", got, err)
 	}
-	if d.Incomplete() || res.Scanned != 3 || res.Matches != 3 || len(res.Entries) != 3 {
+	if d.Incomplete() || res.Scanned != 4 || res.Matches != 4 || len(res.Entries) != 4 {
 		t.Fatalf("unexpected result: incomplete=%v %+v", d.Incomplete(), res)
 	}
-	if !strings.Contains(res.Coverage, "2 empty review shell(s) skipped") {
-		t.Fatalf("coverage missing skipped shell note: %q", res.Coverage)
+	if !strings.Contains(res.Coverage, "1 empty review shell(s) skipped") || !strings.Contains(res.Coverage, "1 pending draft review(s) skipped") {
+		t.Fatalf("coverage missing separate skipped counts: %q", res.Coverage)
 	}
-	if res.Entries[0].URL != "https://github.com/o/r/pull/7#pullrequestreview-10" || res.Entries[0].Kind != "review" || res.Entries[0].State != "CHANGES_REQUESTED" || res.Entries[0].CommitID != "69f5263" {
+	// Review #10 is immediately followed by its child comment #20, then review #13, then orphan comment #21 (from skipped shell #11).
+	if res.Entries[0].ID != 10 || res.Entries[0].URL != "https://github.com/o/r/pull/7#pullrequestreview-10" || res.Entries[0].Kind != "review" || res.Entries[0].State != "CHANGES_REQUESTED" || res.Entries[0].CommitID != "69f5263" {
 		t.Fatalf("bad review entry: %+v", res.Entries[0])
 	}
-	if res.Entries[1].URL != "https://github.com/o/r/pull/7#discussion_r20" || res.Entries[1].Kind != "review_comment" || res.Entries[1].Path != "src/core.js" || res.Entries[1].Line != 42 || res.Entries[1].Outdated {
+	if res.Entries[1].ID != 20 || res.Entries[1].ReviewID != 10 || res.Entries[1].URL != "https://github.com/o/r/pull/7#discussion_r20" || res.Entries[1].Kind != "review_comment" || res.Entries[1].Path != "src/core.js" || res.Entries[1].StartLine != 40 || res.Entries[1].Line != 42 || res.Entries[1].Outdated {
 		t.Fatalf("bad inline entry: %+v", res.Entries[1])
 	}
-	if res.Entries[2].InReplyTo != 20 || res.Entries[2].Line != 42 || !res.Entries[2].Outdated || res.Entries[2].CommitID != "69f5263" {
-		t.Fatalf("bad outdated reply entry: %+v", res.Entries[2])
+	if res.Entries[2].ID != 13 || res.Entries[2].Kind != "review" {
+		t.Fatalf("bad second review entry: %+v", res.Entries[2])
+	}
+	if res.Entries[3].ID != 21 || res.Entries[3].ReviewID != 11 || res.Entries[3].InReplyTo != 20 || res.Entries[3].StartLine != 39 || res.Entries[3].Line != 42 || !res.Entries[3].Outdated || res.Entries[3].CommitID != "69f5263" {
+		t.Fatalf("bad outdated reply entry: %+v", res.Entries[3])
 	}
 
 	// Keyword filters match path and state too.
@@ -268,19 +273,28 @@ func TestDiscussionPRReviewsAndInlineComments(t *testing.T) {
 }
 
 func TestDiscussionPRReviewsPartialFailureAndPagination(t *testing.T) {
-	t.Run("partial failure keeps available side", func(t *testing.T) {
+	t.Run("partial failure is retryable while caching succeeding side", func(t *testing.T) {
+		var reviewCalls, commentCalls atomic.Int32
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/repos/o/r/pulls/7/reviews" {
-				http.Error(w, "denied", http.StatusForbidden)
+				if reviewCalls.Add(1) == 1 {
+					http.Error(w, "denied", http.StatusForbidden)
+					return
+				}
+				json.NewEncoder(w).Encode([]map[string]any{
+					{"id": 50, "state": "CHANGES_REQUESTED", "body": "recovered review", "user": map[string]string{"login": "alice"}},
+				})
 				return
 			}
+			commentCalls.Add(1)
 			json.NewEncoder(w).Encode([]map[string]any{
-				{"id": 99, "body": "inline finding", "path": "a.go", "line": 10, "user": map[string]string{"login": "bob"}},
+				{"id": 99, "pull_request_review_id": 50, "body": "inline finding", "path": "a.go", "line": 10, "user": map[string]string{"login": "bob"}},
 			})
 		}))
 		defer s.Close()
 		d := NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, nil)
-		got, err := (Env{Discussions: d}).readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews"}`))
+		env := Env{Discussions: d}
+		got, err := env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews"}`))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -290,6 +304,82 @@ func TestDiscussionPRReviewsPartialFailureAndPagination(t *testing.T) {
 		}
 		if !d.Incomplete() || len(res.Entries) != 1 || !strings.Contains(res.Coverage, "Review summaries unavailable (permission denied)") {
 			t.Fatalf("incomplete=%v res=%+v", d.Incomplete(), res)
+		}
+		// Second call retries only the failed reviews endpoint and reuses cached comments.
+		got2, err := env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var res2 discussionResult
+		if err := json.Unmarshal([]byte(got2), &res2); err != nil {
+			t.Fatalf("expected JSON on retry: %s", got2)
+		}
+		if len(res2.Entries) != 2 || res2.Entries[0].Text != "recovered review" || strings.Contains(res2.Coverage, "unavailable") {
+			t.Fatalf("retry did not recover: %+v", res2)
+		}
+		if reviewCalls.Load() != 2 || commentCalls.Load() != 1 {
+			t.Fatalf("reviewCalls=%d commentCalls=%d, want 2/1", reviewCalls.Load(), commentCalls.Load())
+		}
+	})
+
+	t.Run("out of order page read does not permanently poison continuity", func(t *testing.T) {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			page := r.URL.Query().Get("page")
+			switch r.URL.Path {
+			case "/repos/o/r/pulls/7/reviews":
+				if page == "1" {
+					rows := make([]map[string]any, 20)
+					for i := range rows {
+						rows[i] = map[string]any{"id": i + 1, "state": "COMMENTED", "body": fmt.Sprintf("r%d", i+1)}
+					}
+					json.NewEncoder(w).Encode(rows)
+					return
+				}
+				json.NewEncoder(w).Encode([]map[string]any{{"id": 21, "state": "COMMENTED", "body": "r21"}})
+			case "/repos/o/r/pulls/7/comments":
+				json.NewEncoder(w).Encode([]map[string]any{})
+			}
+		}))
+		defer s.Close()
+		d := NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, nil)
+		env := Env{Discussions: d}
+		// Reading page 2 first warns previous page not read yet (not shifted).
+		p2First, _ := env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews","page":2}`))
+		if !strings.Contains(p2First, "previous page has not been read yet") || strings.Contains(p2First, "may have shifted") {
+			t.Fatalf("unexpected out-of-order coverage: %s", p2First)
+		}
+		// After reading page 1, rereading page 2 verifies continuity cleanly.
+		_, _ = env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews","page":1}`))
+		p2After, _ := env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews","page":2}`))
+		if strings.Contains(p2After, "unverified") || strings.Contains(p2After, "shifted") {
+			t.Fatalf("page 2 remained poisoned after page 1 loaded: %s", p2After)
+		}
+	})
+
+	t.Run("budget exhaustion during continuity recheck is not misreported as drift", func(t *testing.T) {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			page := r.URL.Query().Get("page")
+			switch r.URL.Path {
+			case "/repos/o/r/pulls/7/reviews":
+				rows := make([]map[string]any, 20)
+				for i := range rows {
+					rows[i] = map[string]any{"id": i + 1, "state": "COMMENTED", "body": fmt.Sprintf("r-%s-%d", page, i+1)}
+				}
+				json.NewEncoder(w).Encode(rows)
+			case "/repos/o/r/pulls/7/comments":
+				json.NewEncoder(w).Encode([]map[string]any{})
+			}
+		}))
+		defer s.Close()
+		d := NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, nil)
+		env := Env{Discussions: d}
+		// Page 1 uses 2 requests (reviews p1 + comments p1).
+		_, _ = env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews","page":1}`))
+		// Exhaust remaining budget so page 2 main fetch uses request #20, leaving 0 for page 1 recheck.
+		d.requests.Store(19)
+		p2, _ := env.readDiscussion(context.Background(), json.RawMessage(`{"number":7,"kind":"reviews","page":2}`))
+		if !strings.Contains(p2, "discussion request limit reached") || strings.Contains(p2, "may have shifted") {
+			t.Fatalf("expected budget message without drift claim: %s", p2)
 		}
 	})
 

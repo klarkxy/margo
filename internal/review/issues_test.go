@@ -24,7 +24,7 @@ func TestIssueCatalogBudget(t *testing.T) {
 	if !utf8.ValidString(got) || utf8.RuneCountInString(got) > catalogRunes || strings.Contains(got, "hidden") {
 		t.Fatalf("invalid catalog (%d bytes)", len(got))
 	}
-	for _, s := range []string{"formal links unavailable", "#1 [mention]", "#2 [related PR]", "body not loaded", "permission denied", "#12 [closing]", "### #12\n\n文", "80 comments", "[issue truncated]", "[comment truncated]", "discussion truncated"} {
+	for _, s := range []string{"formal links unavailable", "#1 [mention]", "#2 [related PR]", "body omitted from catalog (use read_discussion kind=body)", "permission denied", "#12 [closing]", "### #12\n\n文", "80 comments", "[issue truncated]", "[comment truncated]", "discussion truncated"} {
 		if !strings.Contains(got, s) {
 			t.Errorf("missing %q", s)
 		}

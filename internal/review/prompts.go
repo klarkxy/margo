@@ -269,7 +269,11 @@ func issueCatalog(pr *source.PRRef) string {
 		} else if item.DiscussionError != "" {
 			fmt.Fprintf(&row, " · discussion not loaded (%s)", item.DiscussionError)
 		} else if len(item.Comments) == 0 && item.CommentCount != 0 {
-			row.WriteString(" · discussion not loaded")
+			if item.Relation == "related PR" {
+				row.WriteString(" · discussion omitted from catalog (use read_discussion)")
+			} else {
+				row.WriteString(" · discussion not loaded")
+			}
 		}
 		if item.IsRequirement() {
 			body := item.Body
@@ -278,7 +282,7 @@ func issueCatalog(pr *source.PRRef) string {
 			}
 			fmt.Fprintf(&bodies, "\n\n### #%d\n\n%s", item.Number, excerpt(body, bodyLimit, "\n[issue truncated]"))
 		} else {
-			row.WriteString(" · body not loaded")
+			row.WriteString(" · body omitted from catalog (use read_discussion kind=body)")
 		}
 		rows[i] = row.String()
 		if len(item.Comments) > 0 {

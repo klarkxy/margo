@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -19,20 +20,26 @@ import (
 
 const discussionSchema = `{"type":"object","additionalProperties":false,"required":["number","kind"],"properties":{"number":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["body","comments","reviews"]},"page":{"type":"integer","minimum":1,"maximum":20},"keyword":{"type":"string","maxLength":128},"offset":{"type":"integer","minimum":0},"cursor":{"type":"string"}}}`
 
+var errDiscussionBudget = errors.New("discussion request limit reached")
+
 // Discussions belongs to one review, including its endpoint retries.
 type Discussions struct {
-	client        *gh.Client
-	owner, repo   string
-	pr            int
-	prs           map[int]bool
-	bodies        map[int]gh.DiscussionComment
-	mu            sync.RWMutex
-	pages         map[string]discussionPage
-	pending       map[string]*cacheFlight[discussionPage]
-	reviewPages   map[string]reviewPage
-	reviewPending map[string]*cacheFlight[reviewPage]
-	requests      atomic.Int32
-	failed        atomic.Bool
+	client                  *gh.Client
+	owner, repo             string
+	pr                      int
+	prs                     map[int]bool
+	bodies                  map[int]gh.DiscussionComment
+	mu                      sync.RWMutex
+	pages                   map[string]discussionPage
+	pending                 map[string]*cacheFlight[discussionPage]
+	rawReviewPages          map[string][]gh.DiscussionReview
+	rawReviewPending        map[string]*cacheFlight[[]gh.DiscussionReview]
+	rawReviewCommentPages   map[string][]gh.DiscussionReviewComment
+	rawReviewCommentPending map[string]*cacheFlight[[]gh.DiscussionReviewComment]
+	reviewContinuityOK      map[string]bool
+	commentContinuityOK     map[string]bool
+	requests                atomic.Int32
+	failed                  atomic.Bool
 }
 
 func NewDiscussions(client *gh.Client, owner, repo string, pr int, bodies map[int]gh.DiscussionComment) *Discussions {
@@ -41,16 +48,20 @@ func NewDiscussions(client *gh.Client, owner, repo string, pr int, bodies map[in
 		prs[pr] = true
 	}
 	return &Discussions{
-		client:        client,
-		owner:         owner,
-		repo:          repo,
-		pr:            pr,
-		prs:           prs,
-		bodies:        bodies,
-		pages:         make(map[string]discussionPage),
-		pending:       make(map[string]*cacheFlight[discussionPage]),
-		reviewPages:   make(map[string]reviewPage),
-		reviewPending: make(map[string]*cacheFlight[reviewPage]),
+		client:                  client,
+		owner:                   owner,
+		repo:                    repo,
+		pr:                      pr,
+		prs:                     prs,
+		bodies:                  bodies,
+		pages:                   make(map[string]discussionPage),
+		pending:                 make(map[string]*cacheFlight[discussionPage]),
+		rawReviewPages:          make(map[string][]gh.DiscussionReview),
+		rawReviewPending:        make(map[string]*cacheFlight[[]gh.DiscussionReview]),
+		rawReviewCommentPages:   make(map[string][]gh.DiscussionReviewComment),
+		rawReviewCommentPending: make(map[string]*cacheFlight[[]gh.DiscussionReviewComment]),
+		reviewContinuityOK:      make(map[string]bool),
+		commentContinuityOK:     make(map[string]bool),
 	}
 }
 
@@ -96,11 +107,13 @@ type discussionPage struct {
 
 type discussionRow struct {
 	ID        int64
+	ReviewID  int64
 	EntryKind string
 	State     string
 	CommitID  string
 	Path      string
 	Line      int
+	StartLine int
 	Outdated  bool
 	Side      string
 	InReplyTo int64
@@ -114,31 +127,30 @@ type reviewPage struct {
 	rawReviews      []gh.DiscussionReview
 	rawComments     []gh.DiscussionReviewComment
 	rows            []discussionRow
-	reviewsChecked  bool
-	commentsChecked bool
 	reviewsErr      string
 	commentsErr     string
-	contiguous      bool
 	skippedEmpty    int
+	skippedPending  int
+	continuityIssue string // "", "shifted", "budget", "missing_prev"
 }
 
 func (d *Discussions) fetchPage(ctx context.Context, number, page int) ([]gh.DiscussionComment, error) {
 	if d.requests.Add(1) > 20 {
-		return nil, fmt.Errorf("discussion request limit reached")
+		return nil, errDiscussionBudget
 	}
 	return d.client.DiscussionPage(ctx, d.owner, d.repo, number, page)
 }
 
 func (d *Discussions) fetchReviewsPage(ctx context.Context, number, page int) ([]gh.DiscussionReview, error) {
 	if d.requests.Add(1) > 20 {
-		return nil, fmt.Errorf("discussion request limit reached")
+		return nil, errDiscussionBudget
 	}
 	return d.client.PullReviewsPage(ctx, d.owner, d.repo, number, page)
 }
 
 func (d *Discussions) fetchReviewCommentsPage(ctx context.Context, number, page int) ([]gh.DiscussionReviewComment, error) {
 	if d.requests.Add(1) > 20 {
-		return nil, fmt.Errorf("discussion request limit reached")
+		return nil, errDiscussionBudget
 	}
 	return d.client.PullReviewCommentsPage(ctx, d.owner, d.repo, number, page)
 }
@@ -168,127 +180,211 @@ func (d *Discussions) comments(ctx context.Context, number, page int) (discussio
 	})
 }
 
-func (d *Discussions) reviews(ctx context.Context, number, page int) (reviewPage, error) {
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
+func (d *Discussions) loadRawReviews(ctx context.Context, number, page int) ([]gh.DiscussionReview, error) {
 	key := fmt.Sprintf("%d/%d", number, page)
-	return loadFlight(ctx, &d.mu, d.reviewPages, d.reviewPending, nil, key, func(ctx context.Context) (reviewPage, error) {
+	return loadFlight(ctx, &d.mu, d.rawReviewPages, d.rawReviewPending, nil, key, func(ctx context.Context) ([]gh.DiscussionReview, error) {
 		ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
-		d.mu.RLock()
-		prev, hasPrev := d.reviewPages[fmt.Sprintf("%d/%d", number, page-1)]
-		d.mu.RUnlock()
-
-		wantReviews := page == 1 || !hasPrev || prev.reviewsErr != "" || len(prev.rawReviews) == 20
-		wantComments := page == 1 || !hasPrev || prev.commentsErr != "" || len(prev.rawComments) == 20
-
-		var rawReviews []gh.DiscussionReview
-		var reviewsErr error
-		var rawComments []gh.DiscussionReviewComment
-		var commentsErr error
-
-		var wg sync.WaitGroup
-		if wantReviews {
-			wg.Go(func() {
-				rawReviews, reviewsErr = d.fetchReviewsPage(ctx, number, page)
-			})
-		}
-		if wantComments {
-			wg.Go(func() {
-				rawComments, commentsErr = d.fetchReviewCommentsPage(ctx, number, page)
-			})
-		}
-		wg.Wait()
-
-		if (wantReviews && reviewsErr != nil) && (!wantComments || commentsErr != nil) {
-			return reviewPage{}, reviewsErr
-		}
-		if (wantComments && commentsErr != nil) && (!wantReviews || reviewsErr != nil) {
-			return reviewPage{}, commentsErr
-		}
-
-		res := reviewPage{
-			rawReviews:      rawReviews,
-			rawComments:     rawComments,
-			reviewsChecked:  wantReviews && reviewsErr == nil,
-			commentsChecked: wantComments && commentsErr == nil,
-			contiguous:      page == 1,
-		}
-		if wantReviews && reviewsErr != nil {
-			res.reviewsErr = gh.IssueReadError(reviewsErr)
-		}
-		if wantComments && commentsErr != nil {
-			res.commentsErr = gh.IssueReadError(commentsErr)
-		}
-
-		if page > 1 && hasPrev && prev.contiguous && prev.reviewsErr == "" && prev.commentsErr == "" {
-			ok := true
-			if len(prev.rawReviews) == 20 && res.reviewsChecked {
-				current, err := d.fetchReviewsPage(ctx, number, page-1)
-				if err != nil || !slices.Equal(prev.rawReviews, current) {
-					ok = false
-				}
-			}
-			if ok && len(prev.rawComments) == 20 && res.commentsChecked {
-				current, err := d.fetchReviewCommentsPage(ctx, number, page-1)
-				if err != nil || !slices.Equal(prev.rawComments, current) {
-					ok = false
-				}
-			}
-			res.contiguous = ok
-		}
-
-		filtered, skipped := gh.FilterDiscussionReviews(rawReviews)
-		res.skippedEmpty = skipped
-		res.rows = make([]discussionRow, 0, len(filtered)+len(rawComments))
-		for _, r := range filtered {
-			res.rows = append(res.rows, discussionRow{
-				ID:        r.ID,
-				EntryKind: "review",
-				State:     r.State,
-				CommitID:  r.CommitID,
-				Author:    r.Author,
-				Body:      r.Body,
-				CreatedAt: r.SubmittedAt,
-				UpdatedAt: r.SubmittedAt,
-			})
-		}
-		for _, c := range rawComments {
-			line := c.Line
-			outdated := false
-			if line <= 0 && c.OriginalLine > 0 {
-				line = c.OriginalLine
-				outdated = true
-			}
-			commitID := c.CommitID
-			if commitID == "" {
-				commitID = c.OriginalCommitID
-			}
-			res.rows = append(res.rows, discussionRow{
-				ID:        c.ID,
-				EntryKind: "review_comment",
-				CommitID:  commitID,
-				Path:      c.Path,
-				Line:      line,
-				Outdated:  outdated,
-				Side:      c.Side,
-				InReplyTo: c.InReplyToID,
-				Author:    c.Author,
-				Body:      c.Body,
-				CreatedAt: c.CreatedAt,
-				UpdatedAt: c.UpdatedAt,
-			})
-		}
-		return res, nil
+		return d.fetchReviewsPage(ctx, number, page)
 	})
 }
 
+func (d *Discussions) loadRawReviewComments(ctx context.Context, number, page int) ([]gh.DiscussionReviewComment, error) {
+	key := fmt.Sprintf("%d/%d", number, page)
+	return loadFlight(ctx, &d.mu, d.rawReviewCommentPages, d.rawReviewCommentPending, nil, key, func(ctx context.Context) ([]gh.DiscussionReviewComment, error) {
+		ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		return d.fetchReviewCommentsPage(ctx, number, page)
+	})
+}
+
+func mergeContinuityIssue(cur, next string) string {
+	rank := map[string]int{"": 0, "missing_prev": 1, "budget": 2, "shifted": 3}
+	if rank[next] > rank[cur] {
+		return next
+	}
+	return cur
+}
+
+func (d *Discussions) reviews(ctx context.Context, number, page int) (reviewPage, error) {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	key := fmt.Sprintf("%d/%d", number, page)
+	prevKey := fmt.Sprintf("%d/%d", number, page-1)
+
+	d.mu.RLock()
+	prevReviews, hasPrevReviews := d.rawReviewPages[prevKey]
+	prevComments, hasPrevComments := d.rawReviewCommentPages[prevKey]
+	d.mu.RUnlock()
+
+	wantReviews := page == 1 || !hasPrevReviews || len(prevReviews) == 20
+	wantComments := page == 1 || !hasPrevComments || len(prevComments) == 20
+
+	var rawReviews []gh.DiscussionReview
+	var reviewsErr error
+	var rawComments []gh.DiscussionReviewComment
+	var commentsErr error
+
+	var wg sync.WaitGroup
+	if wantReviews {
+		wg.Go(func() {
+			rawReviews, reviewsErr = d.loadRawReviews(ctx, number, page)
+		})
+	}
+	if wantComments {
+		wg.Go(func() {
+			rawComments, commentsErr = d.loadRawReviewComments(ctx, number, page)
+		})
+	}
+	wg.Wait()
+
+	if (wantReviews && reviewsErr != nil) && (!wantComments || commentsErr != nil) {
+		return reviewPage{}, reviewsErr
+	}
+	if (wantComments && commentsErr != nil) && (!wantReviews || reviewsErr != nil) {
+		return reviewPage{}, commentsErr
+	}
+
+	res := reviewPage{
+		rawReviews:  rawReviews,
+		rawComments: rawComments,
+	}
+	if wantReviews && reviewsErr != nil {
+		res.reviewsErr = gh.IssueReadError(reviewsErr)
+	}
+	if wantComments && commentsErr != nil {
+		res.commentsErr = gh.IssueReadError(commentsErr)
+	}
+
+	// Verify cross-page continuity against cached page-1 snapshots without
+	// caching transient failures, out-of-order reads, or budget exhaustion.
+	if page > 1 {
+		d.mu.RLock()
+		prevReviews, hasPrevReviews = d.rawReviewPages[prevKey]
+		prevComments, hasPrevComments = d.rawReviewCommentPages[prevKey]
+		revOK := d.reviewContinuityOK[key]
+		cmtOK := d.commentContinuityOK[key]
+		d.mu.RUnlock()
+
+		if wantReviews && reviewsErr == nil {
+			if !hasPrevReviews {
+				res.continuityIssue = mergeContinuityIssue(res.continuityIssue, "missing_prev")
+			} else if len(prevReviews) == 20 && !revOK {
+				current, err := d.fetchReviewsPage(ctx, number, page-1)
+				switch {
+				case errors.Is(err, errDiscussionBudget):
+					res.continuityIssue = mergeContinuityIssue(res.continuityIssue, "budget")
+				case err != nil || !slices.Equal(prevReviews, current):
+					res.continuityIssue = mergeContinuityIssue(res.continuityIssue, "shifted")
+				default:
+					d.mu.Lock()
+					d.reviewContinuityOK[key] = true
+					d.mu.Unlock()
+				}
+			}
+		}
+		if wantComments && commentsErr == nil {
+			if !hasPrevComments {
+				res.continuityIssue = mergeContinuityIssue(res.continuityIssue, "missing_prev")
+			} else if len(prevComments) == 20 && !cmtOK {
+				current, err := d.fetchReviewCommentsPage(ctx, number, page-1)
+				switch {
+				case errors.Is(err, errDiscussionBudget):
+					res.continuityIssue = mergeContinuityIssue(res.continuityIssue, "budget")
+				case err != nil || !slices.Equal(prevComments, current):
+					res.continuityIssue = mergeContinuityIssue(res.continuityIssue, "shifted")
+				default:
+					d.mu.Lock()
+					d.commentContinuityOK[key] = true
+					d.mu.Unlock()
+				}
+			}
+		}
+	}
+
+	filtered := gh.FilterDiscussionReviews(rawReviews)
+	res.skippedEmpty = filtered.SkippedEmpty
+	res.skippedPending = filtered.SkippedPending
+
+	reviewIDs := make(map[int64]bool, len(filtered.Reviews))
+	for _, r := range filtered.Reviews {
+		if r.ID != 0 {
+			reviewIDs[r.ID] = true
+		}
+	}
+	commentsByReview := make(map[int64][]discussionRow)
+	var orphanComments []discussionRow
+	for _, c := range rawComments {
+		line := c.Line
+		startLine := c.StartLine
+		outdated := false
+		commitID := c.CommitID
+		if line <= 0 && c.OriginalLine > 0 {
+			line = c.OriginalLine
+			startLine = c.OriginalStartLine
+			outdated = true
+			if c.OriginalCommitID != "" {
+				commitID = c.OriginalCommitID
+			}
+		} else if commitID == "" {
+			commitID = c.OriginalCommitID
+		}
+		if startLine == line {
+			startLine = 0
+		}
+		row := discussionRow{
+			ID:        c.ID,
+			ReviewID:  c.ReviewID,
+			EntryKind: "review_comment",
+			CommitID:  commitID,
+			Path:      c.Path,
+			Line:      line,
+			StartLine: startLine,
+			Outdated:  outdated,
+			Side:      c.Side,
+			InReplyTo: c.InReplyToID,
+			Author:    c.Author,
+			Body:      c.Body,
+			CreatedAt: c.CreatedAt,
+			UpdatedAt: c.UpdatedAt,
+		}
+		if c.ReviewID != 0 && reviewIDs[c.ReviewID] {
+			commentsByReview[c.ReviewID] = append(commentsByReview[c.ReviewID], row)
+		} else {
+			orphanComments = append(orphanComments, row)
+		}
+	}
+
+	res.rows = make([]discussionRow, 0, len(filtered.Reviews)+len(rawComments))
+	for _, r := range filtered.Reviews {
+		res.rows = append(res.rows, discussionRow{
+			ID:        r.ID,
+			EntryKind: "review",
+			State:     r.State,
+			CommitID:  r.CommitID,
+			Author:    r.Author,
+			Body:      r.Body,
+			CreatedAt: r.SubmittedAt,
+			UpdatedAt: r.SubmittedAt,
+		})
+		if r.ID != 0 {
+			res.rows = append(res.rows, commentsByReview[r.ID]...)
+		}
+	}
+	res.rows = append(res.rows, orphanComments...)
+	return res, nil
+}
+
 type discussionEntry struct {
+	ID        int64  `json:"id,omitempty"`
+	ReviewID  int64  `json:"review_id,omitempty"`
 	URL       string `json:"url"`
 	Kind      string `json:"kind,omitempty"`
 	State     string `json:"state,omitempty"`
 	CommitID  string `json:"commit_id,omitempty"`
 	Path      string `json:"path,omitempty"`
+	StartLine int    `json:"start_line,omitempty"`
 	Line      int    `json:"line,omitempty"`
 	Outdated  bool   `json:"outdated,omitempty"`
 	Side      string `json:"side,omitempty"`
@@ -399,6 +495,9 @@ func (env Env) readDiscussion(ctx context.Context, raw json.RawMessage) (string,
 		if page.skippedEmpty > 0 {
 			out.Coverage += fmt.Sprintf("; %d empty review shell(s) skipped", page.skippedEmpty)
 		}
+		if page.skippedPending > 0 {
+			out.Coverage += fmt.Sprintf("; %d pending draft review(s) skipped", page.skippedPending)
+		}
 		if page.reviewsErr != "" {
 			d.MarkIncomplete()
 			out.Coverage += fmt.Sprintf(". Review summaries unavailable (%s)", page.reviewsErr)
@@ -407,9 +506,16 @@ func (env Env) readDiscussion(ctx context.Context, raw json.RawMessage) (string,
 			d.MarkIncomplete()
 			out.Coverage += fmt.Sprintf(". Inline review comments unavailable (%s)", page.commentsErr)
 		}
-		if !page.contiguous {
+		switch page.continuityIssue {
+		case "shifted":
 			d.MarkIncomplete()
 			out.Coverage += ". Cross-page coverage incomplete: reviews may have shifted. Start a fresh review and reread from page 1."
+		case "budget":
+			d.MarkIncomplete()
+			out.Coverage += ". Cross-page continuity check skipped: discussion request limit reached."
+		case "missing_prev":
+			d.MarkIncomplete()
+			out.Coverage += ". Cross-page coverage unverified: previous page has not been read yet; read page 1 first to verify continuity."
 		}
 		rows = page.rows
 		if len(page.rawReviews) == 20 || len(page.rawComments) == 20 {
@@ -496,12 +602,19 @@ func (out discussionResult) render(rows []discussionRow, kind, keyword string, o
 				link += fmt.Sprintf("#issuecomment-%d", row.ID)
 			}
 		}
+		var entryID int64
+		if row.EntryKind != "" {
+			entryID = row.ID
+		}
 		entry := discussionEntry{
+			ID:        entryID,
+			ReviewID:  row.ReviewID,
 			URL:       link,
 			Kind:      row.EntryKind,
 			State:     row.State,
 			CommitID:  row.CommitID,
 			Path:      row.Path,
+			StartLine: row.StartLine,
 			Line:      row.Line,
 			Outdated:  row.Outdated,
 			Side:      row.Side,

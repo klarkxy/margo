@@ -963,9 +963,16 @@ var inlineCodePattern = regexp.MustCompile("`+[^`]*`+")
 
 var githubRefLink = regexp.MustCompile(`(?i)\[[^\]\n]*\]\((https://github\.com/[^/\s]+/[^/\s]+/(?:issues|pull)/[0-9]+)[^\s)]*\)`)
 
-var requirementKeyword = regexp.MustCompile(`(?i)(?:\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?|ref(?:s|erence[sd]?)?|see(?:\s+also)?|related(?:\s+to)?|relates\s+to|part\s+of|tracks?|implements?|addresses?)\b(?:[ \t]+issue)?[ \t]*[*_]*(?:[:：][ \t]*|[ \t]+)|(?:关联|需求|相关(?:需求|问题)?|修复|解决|关闭|对应|跟踪)(?:[ \t]*issue)?[ \t]*[*_]*[:：]?[ \t]*)$`)
+// Match explicit requirement/closing intent keywords only, keeping weaker
+// background references ("See", "Ref", "Related", "相关", "关联") as "mention"
+// so they remain readable via read_discussion without crowding out explicit
+// closing references in the 12-item discovery cap or diluting L2 body budgets.
+// Chinese keywords require a left boundary (start of prefix, whitespace, or
+// punctuation/Markdown delimiter) so negated compounds like "不相关", "未解决",
+// "非需求", or "已关闭" are never promoted to "requirement".
+var requirementKeyword = regexp.MustCompile(`(?i)(?:\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?|part\s+of|tracks?|implements?|addresses?)\b(?:[ \t]+issue)?[ \t]*[*_]*(?:[:：][ \t]*|[ \t]+)|(?:^|[\s,，。；;、：:(\[（【/*_\-|>])(?:(?:关联|相关)?需求|修复|解决|关闭|对应|跟踪)(?:[ \t]*issue)?[ \t]*[*_]*[:：]?[ \t]*)$`)
 
-var requirementListSeparator = regexp.MustCompile(`(?i)^[ \t]*(?:[,，、&]|and|和)[ \t]*$`)
+var requirementListSeparator = regexp.MustCompile(`(?i)^[ \t]*[*_]*(?:[,，、][ \t]*(?:(?:and|和|&)[ \t]*)?|(?:and|和|&)[ \t]*)[*_]*[ \t]*$`)
 
 func bodyIssueRefs(body, owner, repo string, self int) []IssueRef {
 	body = githubRefLink.ReplaceAllString(stripCodeSpans(body), "$1")
