@@ -1139,4 +1139,26 @@ func TestBreakerImmediateRateLimitCooldown(t *testing.T) {
 	if got := set.OpenUntil("p1/joined", at); !got.Equal(at.Add(3 * time.Minute)) {
 		t.Fatalf("joined 503+429 OpenUntil = %v, want %v", got, at.Add(3*time.Minute))
 	}
+
+	// RetryAfterAt anchors cooldown to HTTP response time rather than recording time.
+	respAt := at
+	recordAt := at.Add(2 * time.Minute)
+	set.RecordError("p1/anchored", &llm.HTTPError{
+		StatusCode:   429,
+		RetryAfter:   3 * time.Minute,
+		RetryAfterAt: respAt.Add(3 * time.Minute),
+	}, ErrClassProviderTransient, recordAt)
+	if got := set.OpenUntil("p1/anchored", recordAt); !got.Equal(respAt.Add(3 * time.Minute)) {
+		t.Fatalf("anchored RetryAfterAt OpenUntil = %v, want %v (only 1m remaining)", got, respAt.Add(3*time.Minute))
+	}
+	// Already-expired RetryAfterAt does not re-cool the endpoint.
+	lateAt := at.Add(5 * time.Minute)
+	set.RecordError("p1/expired", &llm.HTTPError{
+		StatusCode:   429,
+		RetryAfter:   2 * time.Minute,
+		RetryAfterAt: respAt.Add(2 * time.Minute),
+	}, ErrClassProviderTransient, lateAt)
+	if !set.IsHealthy("p1/expired", lateAt) {
+		t.Fatalf("expired RetryAfterAt should not cool endpoint, OpenUntil=%v", set.OpenUntil("p1/expired", lateAt))
+	}
 }

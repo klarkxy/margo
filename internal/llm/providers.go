@@ -178,10 +178,12 @@ func listRemoteProviderModels(ctx context.Context, provider Provider) ([]Provide
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		retryAfter, retryAfterAt := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		return nil, fmt.Errorf("list models: %w", &HTTPError{
-			StatusCode: resp.StatusCode,
-			Body:       SanitizeErrorBodyWithSecrets(string(body), apiKey(provider)),
-			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			StatusCode:   resp.StatusCode,
+			Body:         SanitizeErrorBodyWithSecrets(string(body), apiKey(provider)),
+			RetryAfter:   retryAfter,
+			RetryAfterAt: retryAfterAt,
 		})
 	}
 	var payload struct {

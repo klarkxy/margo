@@ -850,6 +850,10 @@ func TestPartialDiscoveryGraceWindow(t *testing.T) {
 	if got := w.AutoHoldReason("o/r"); got != "" {
 		t.Fatalf("within grace window after failed hourly refresh hold = %q, want empty", got)
 	}
+	// Unconfirmed repos must still hold even within the stale grace window.
+	if got := w.AutoHoldReason("o/unconfirmed"); got != string(policy.ReasonPartialDiscovery) {
+		t.Fatalf("unconfirmed repo within stale grace hold = %q, want %q", got, policy.ReasonPartialDiscovery)
+	}
 	// At/past 1h + 15m grace window: must trigger partial_discovery.
 	now = now.Add(10 * time.Minute)
 	if got := w.AutoHoldReason("o/r"); got != string(policy.ReasonPartialDiscovery) {

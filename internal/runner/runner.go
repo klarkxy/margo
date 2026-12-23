@@ -991,7 +991,7 @@ func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft
 	seenParts := map[int64]bool{}
 	for _, review := range reviews {
 		submitted := review.State != "PENDING" && !review.SubmittedAt.IsZero()
-		pendingWithoutCommit := intent.Rejected422 && review.State == "PENDING" && review.SubmittedAt.IsZero() && review.CommitID == ""
+		pendingWithoutCommit := review.State == "PENDING" && review.SubmittedAt.IsZero() && review.CommitID == ""
 		matchesCommit := strings.EqualFold(review.CommitID, draft.HeadSHA)
 		body := strings.TrimSpace(review.Body)
 		lastLine := body[strings.LastIndexByte(body, '\n')+1:]
@@ -1000,7 +1000,8 @@ func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft
 		if !isPrimary && !isPart {
 			continue
 		}
-		eligible := intent.Rejected422 || intent.RateLimited || (review.ID > 0 && submitted && matchesCommit)
+		pending := review.ID > 0 && review.State == "PENDING" && review.SubmittedAt.IsZero() && (matchesCommit || pendingWithoutCommit)
+		eligible := intent.Rejected422 || intent.RateLimited || (review.ID > 0 && submitted && matchesCommit) || (pending && (!checkViewer || review.NodeID != ""))
 		authored := strings.EqualFold(review.User.Login, login)
 		if checkViewer {
 			if !eligible && review.NodeID == "" {
@@ -1413,7 +1414,10 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 		if startedAt.IsZero() {
 			startedAt = draft.CreatedAt
 		}
-		if review.ID == 0 && !startedAt.IsZero() && !d.now().Before(startedAt.Add(AmbiguousPublishGrace)) {
+		if !startedAt.IsZero() && !d.now().Before(startedAt.Add(AmbiguousPublishGrace)) {
+			if err := deletePendingReviews(ctx, client, draft, found.unsubmitted); err != nil {
+				return store.PostRecord{}, err
+			}
 			if err := d.Ledger.MarkPublishRejectedWithoutReview(draft.ID, token, intent.ID); err != nil {
 				return store.PostRecord{}, err
 			}

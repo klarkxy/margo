@@ -133,7 +133,7 @@ func (w *Watcher) autoHoldLocked(key string) string {
 		row := d.owners[owner]
 		withinGrace := !w.discoveryAt[owner].IsZero() && !row.LastCompleteAt.IsZero() && w.now().Sub(row.LastCompleteAt) < ownerRefreshTTL+ownerRefreshGrace
 		expired := row.State == "complete" && !row.LastCompleteAt.IsZero() && w.now().Sub(row.LastCompleteAt) >= ownerRefreshTTL+ownerRefreshGrace
-		if expired || row.State == "failed" || (row.State == "stale" && !withinGrace) || (row.State == "partial" && !d.confirmed[key]) {
+		if expired || row.State == "failed" || (row.State == "stale" && (!withinGrace || !d.confirmed[key])) || (row.State == "partial" && !d.confirmed[key]) {
 			return string(policy.ReasonPartialDiscovery)
 		}
 		if row.Persistence == "failed" && !d.confirmed[key] {

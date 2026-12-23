@@ -1205,6 +1205,66 @@ func TestReconcileCancelsWedgedAmbiguousIntentAfterGraceWindow(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("deletes_leftover_pending_review_on_ambiguous_expiry", func(t *testing.T) {
+		head := strings.Repeat("a", 40)
+		now := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+		var pendingBody string
+		var deleted []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/user":
+				_ = json.NewEncoder(w).Encode(map[string]string{"login": "Margo"})
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"number": 7, "title": "t", "state": "open", "html_url": "https://example.test/o/r/pull/7",
+					"user": map[string]any{"login": "alice"},
+					"head": map[string]any{"sha": head},
+					"base": map[string]any{"repo": map[string]any{"full_name": "o/r"}, "sha": strings.Repeat("c", 40), "ref": "main"},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+				var req gh.ReviewRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				pendingBody = req.Body
+				http.Error(w, "bad gateway", http.StatusBadGateway)
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+				if pendingBody != "" {
+					_ = json.NewEncoder(w).Encode([]map[string]any{{
+						"id": 909, "state": "PENDING", "body": pendingBody, "commit_id": head,
+						"user": map[string]any{"login": "Margo"},
+					}})
+					return
+				}
+				_, _ = w.Write([]byte("[]"))
+			case r.Method == http.MethodDelete && r.URL.Path == "/repos/o/r/pulls/7/reviews/909":
+				deleted = append(deleted, r.URL.Path)
+				pendingBody = ""
+				w.WriteHeader(http.StatusOK)
+			default:
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		db := ledgerFactories[0].open(t)
+		draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+		deps := Deps{Ledger: db, GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, Now: func() time.Time { return now }}
+		if _, err := Post(context.Background(), deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+			t.Fatalf("expected ErrPublishPending, got %v", err)
+		}
+		pending, err := db.LoadDraft(draft.ID)
+		if err != nil || pending.PublishIntent == nil {
+			t.Fatalf("expected pending intent: %#v, %v", pending, err)
+		}
+		now = now.Add(AmbiguousPublishGrace)
+		if _, err := Reconcile(context.Background(), deps, draft.ID, pending.PublishIntent.ID); err != nil {
+			t.Fatalf("Reconcile past grace failed: %v", err)
+		}
+		if len(deleted) != 1 || deleted[0] != "/repos/o/r/pulls/7/reviews/909" {
+			t.Fatalf("expected leftover PENDING review deleted before cancel, got %v", deleted)
+		}
+	})
 }
 
 func TestPost422InlineFallbackToReviewBody(t *testing.T) {

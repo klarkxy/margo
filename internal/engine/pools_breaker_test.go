@@ -178,4 +178,18 @@ func TestFinishAttemptDoesNotMisattributeOverflow429ToPrimary(t *testing.T) {
 	if !h.engine.IsEndpointHealthy("p1/primary") {
 		t.Fatal("p1/primary should remain healthy after single 503 when 429 came from overflow endpoint")
 	}
+
+	// Same-endpoint [503, 429] across directions must preserve the 429 and trigger immediate cooldown.
+	h.advance(time.Minute + 2*time.Millisecond)
+	att2 := h.awaitStarted()
+	h.finishAndWait(att2.ID, ExecResult{
+		Model: "p1/primary",
+		Err: errors.Join(
+			&review.EndpointError{Endpoint: "p1/primary", Err: &llm.HTTPError{StatusCode: 503, Body: "overloaded"}},
+			&review.EndpointError{Endpoint: "p1/primary", Err: &llm.HTTPError{StatusCode: 429, Body: "rate limit"}},
+		),
+	})
+	if h.engine.IsEndpointHealthy("p1/primary") {
+		t.Fatal("p1/primary should enter immediate 429 cooldown when one direction returned 503 and another returned 429")
+	}
 }

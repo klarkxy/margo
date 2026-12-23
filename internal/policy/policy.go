@@ -989,11 +989,8 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	b.open = b.Threshold > 0 && len(b.failures) >= b.Threshold
 }
 
-// RecordRateLimit puts the endpoint into an immediate short cooldown on HTTP 429
-// rather than waiting for 3 consecutive failures, and still counts toward the
-// longer breaker threshold if rate limits persist.
-func (b *Breaker) RecordRateLimit(at time.Time, retryAfter time.Duration) {
-	cooldown := b.RateLimitCooldown
+func clampRateLimitCooldown(retryAfter, fallback time.Duration) time.Duration {
+	cooldown := fallback
 	if cooldown <= 0 {
 		cooldown = DefaultRateLimitCooldown
 	}
@@ -1006,7 +1003,58 @@ func (b *Breaker) RecordRateLimit(at time.Time, retryAfter time.Duration) {
 			cooldown = MaxRateLimitCooldown
 		}
 	}
-	if until := at.Add(cooldown); until.After(b.cooldownUntil) {
+	return cooldown
+}
+
+// rateLimitCooldownUntil walks err (including wrapped/joined error trees) and
+// computes the latest effective cooldown deadline anchored at each 429's
+// response time (falling back to at when RetryAfterAt is unset).
+func rateLimitCooldownUntil(err error, at time.Time, defaultCooldown time.Duration) (time.Time, bool) {
+	var (
+		found  bool
+		latest time.Time
+		walk   func(error)
+	)
+	walk = func(e error) {
+		if e == nil {
+			return
+		}
+		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests {
+			found = true
+			cooldown := clampRateLimitCooldown(httpErr.RetryAfter, defaultCooldown)
+			origin := at
+			if !httpErr.RetryAfterAt.IsZero() && httpErr.RetryAfter > 0 {
+				origin = httpErr.RetryAfterAt.Add(-httpErr.RetryAfter)
+			}
+			if until := origin.Add(cooldown); until.After(latest) {
+				latest = until
+			}
+			return
+		}
+		if multi, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, child := range multi.Unwrap() {
+				walk(child)
+			}
+			return
+		}
+		if single, ok := e.(interface{ Unwrap() error }); ok {
+			walk(single.Unwrap())
+		}
+	}
+	walk(err)
+	return latest, found
+}
+
+// RecordRateLimit puts the endpoint into an immediate short cooldown on HTTP 429
+// rather than waiting for 3 consecutive failures, and still counts toward the
+// longer breaker threshold if rate limits persist.
+func (b *Breaker) RecordRateLimit(at time.Time, retryAfter time.Duration) {
+	cooldown := clampRateLimitCooldown(retryAfter, b.RateLimitCooldown)
+	b.recordRateLimitUntil(at, at.Add(cooldown))
+}
+
+func (b *Breaker) recordRateLimitUntil(at, until time.Time) {
+	if until.After(at) && until.After(b.cooldownUntil) {
 		b.cooldownUntil = until
 	}
 	b.Record(ErrClassProviderTransient, at)
@@ -1076,16 +1124,25 @@ func (s *BreakerSet) RecordRateLimit(endpoint string, at time.Time, retryAfter t
 }
 
 // RecordError updates the endpoint breaker, applying an immediate short cooldown
-// for HTTP 429 rate-limit responses and standard threshold counting otherwise.
+// for HTTP 429 rate-limit responses (anchored at response time when available)
+// and standard threshold counting otherwise.
 func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, at time.Time) {
 	if s == nil {
 		return
 	}
-	if retryAfter, ok := RateLimitRetryAfter(err); ok {
-		s.RecordRateLimit(endpoint, at, retryAfter)
+	key := normalizeEndpointKey(endpoint)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.breakers[key]
+	if !ok {
+		b = NewBreaker()
+		s.breakers[key] = b
+	}
+	if until, is429 := rateLimitCooldownUntil(err, at, b.RateLimitCooldown); is429 {
+		b.recordRateLimitUntil(at, until)
 		return
 	}
-	s.Record(endpoint, class, at)
+	b.Record(class, at)
 }
 
 func (s *BreakerSet) OpenUntil(endpoint string, now time.Time) time.Time {

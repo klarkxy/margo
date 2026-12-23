@@ -55,14 +55,22 @@ func hasNestedEndpointOrJoin(e error) bool {
 
 func EndpointFailures(err error, home string) map[string]error {
 	out := map[string]error{}
+	add := func(ep string, cause error) {
+		if cause == nil {
+			return
+		}
+		if prev, ok := out[ep]; !ok {
+			out[ep] = cause
+		} else {
+			out[ep] = errors.Join(prev, cause)
+		}
+	}
 	var walk func(error)
 	walk = func(e error) {
 		switch x := e.(type) {
 		case nil:
 		case *EndpointError:
-			if _, ok := out[x.Endpoint]; !ok {
-				out[x.Endpoint] = x.Err
-			}
+			add(x.Endpoint, x.Err)
 		case interface{ Unwrap() []error }:
 			for _, inner := range x.Unwrap() {
 				walk(inner)
@@ -70,13 +78,11 @@ func EndpointFailures(err error, home string) map[string]error {
 		case interface{ Unwrap() error }:
 			if inner := x.Unwrap(); inner != nil && hasNestedEndpointOrJoin(inner) {
 				walk(inner)
-			} else if _, ok := out[home]; !ok {
-				out[home] = e
+			} else {
+				add(home, e)
 			}
 		default:
-			if _, ok := out[home]; !ok {
-				out[home] = e
-			}
+			add(home, e)
 		}
 	}
 	walk(err)

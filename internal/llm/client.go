@@ -192,10 +192,12 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		retryAfter, retryAfterAt := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		e := &HTTPError{
-			StatusCode: resp.StatusCode,
-			Body:       SanitizeErrorBodyWithSecrets(string(b), apiKey(c.Provider)),
-			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			StatusCode:   resp.StatusCode,
+			Body:         SanitizeErrorBodyWithSecrets(string(b), apiKey(c.Provider)),
+			RetryAfter:   retryAfter,
+			RetryAfterAt: retryAfterAt,
 		}
 		if protocol == ProtocolOpenAIChat && (resp.StatusCode == 400 || resp.StatusCode == 422) {
 			e.chatCacheKeyRejected = strings.Contains(strings.ToLower(e.Body), "prompt_cache_key") || chatCacheKeyFieldError(b)
@@ -206,6 +208,14 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 }
 
 const maxRetryAfterSeconds = int64(24 * time.Hour / time.Second)
+
+func parseRetryAfter(raw string, now time.Time) (time.Duration, time.Time) {
+	d := parseRetryAfterHeader(raw, now)
+	if d <= 0 {
+		return 0, time.Time{}
+	}
+	return d, now.Add(d)
+}
 
 func parseRetryAfterHeader(raw string, now time.Time) time.Duration {
 	raw = strings.TrimSpace(raw)
