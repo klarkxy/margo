@@ -52,6 +52,7 @@ type PostRecord struct {
 type PublishIntent struct {
 	AutoReplies           bool              `json:"auto_replies,omitempty"`
 	ID                    string            `json:"id"`
+	StartedAt             time.Time         `json:"started_at,omitzero"`
 	Dropped               []string          `json:"dropped,omitempty"`
 	Verdict               string            `json:"verdict,omitempty"`
 	Rechecks              []finding.Recheck `json:"rechecks"`

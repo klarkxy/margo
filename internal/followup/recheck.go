@@ -1,16 +1,47 @@
 package followup
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+const prQuarantineThreshold = 5
+
+var followupNow = time.Now
+
+func prFailureBackoff(count int) time.Duration {
+	switch {
+	case count <= 1:
+		return 10 * time.Minute
+	case count == 2:
+		return 30 * time.Minute
+	case count == 3:
+		return 2 * time.Hour
+	case count == 4:
+		return 6 * time.Hour
+	default:
+		return 24 * time.Hour
+	}
+}
+
+func isPRLocalFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, gh.ErrReadHeld) {
+		return false
+	}
+	return gh.ReadErrorCode(err) != "rate_limited"
+}
 
 // The first reply ID identifies the request within a viewer's repository inbox.
 // A trigger's text is evidence only. It never supplies review parameters.
@@ -85,9 +116,19 @@ func (b *Inbox) enqueue(thread Thread, head string, t Trigger) {
 	b.Rechecks = append(b.Rechecks, Recheck{ID: t.CommentID, RootID: thread.RootID, PR: thread.PR, FindingID: thread.Finding.ID, DraftID: thread.DraftID, Head: head, Triggers: []Trigger{t}})
 }
 
+// Quarantined reports whether this PR has reached the quarantine threshold.
+func (f PRFailure) Quarantined() bool {
+	return f.Count >= prQuarantineThreshold
+}
+
 // QueueRechecks runs on Poll's single writer, including after 304 responses.
 // A crash before the atomic checkpoint leaves the candidates available for retry.
 func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh.Client, login, repo string, idx Index) error {
+	return QueueRechecksAt(ctx, st, book, c, login, repo, idx, followupNow())
+}
+
+// QueueRechecksAt runs QueueRechecks with an explicit clock timestamp.
+func QueueRechecksAt(ctx context.Context, st *state.Store, book *state.Book, c *gh.Client, login, repo string, idx Index, now time.Time) error {
 	viewer := c.ViewerID(login)
 	if viewer <= 0 {
 		return context.Canceled
@@ -120,9 +161,27 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 	}
 	var readErr error
 	ctx = gh.WithReadClass(ctx, gh.ReadFollowup)
-	for k, rows := range pending {
+	now = now.UTC()
+	prKeys := make([]state.PRKey, 0, len(pending))
+	activePRs := make(map[int]bool, len(pending))
+	for k := range pending {
+		prKeys = append(prKeys, k)
+		activePRs[k.Number] = true
+	}
+	slices.SortFunc(prKeys, func(a, b state.PRKey) int { return cmp.Compare(a.Number, b.Number) })
+	for prNum := range b.PRFailures {
+		if !activePRs[prNum] {
+			delete(b.PRFailures, prNum)
+			dirty = true
+		}
+	}
+	for _, k := range prKeys {
+		rows := pending[k]
 		if ctx.Err() != nil || c.ViewerID(login) != viewer {
 			return context.Canceled
+		}
+		if fail, ok := b.PRFailures[k.Number]; ok && now.Before(fail.NextTryAt) {
+			continue
 		}
 		pr, err := c.GetPR(ctx, k.Owner, k.Repo, k.Number)
 		if err != nil {
@@ -130,12 +189,36 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 			continue
 		}
 		if pr.State != "open" || !pr.Matches(k.Owner, k.Repo, k.Number) || pr.HeadSHA == "" {
+			if _, ok := b.PRFailures[k.Number]; ok {
+				delete(b.PRFailures, k.Number)
+				dirty = true
+			}
 			continue
 		}
 		comments, err := c.ListPullComments(ctx, k.Owner, k.Repo, k.Number)
 		if err != nil {
-			readErr = errors.Join(readErr, err)
+			if isPRLocalFailure(err) {
+				if b.PRFailures == nil {
+					b.PRFailures = make(map[int]PRFailure)
+				}
+				fail := b.PRFailures[k.Number]
+				fail.Count++
+				fail.Code = gh.ReadErrorCode(err)
+				fail.LastAt = now
+				fail.NextTryAt = now.Add(prFailureBackoff(fail.Count))
+				b.PRFailures[k.Number] = fail
+				dirty = true
+				if fail.Count < prQuarantineThreshold {
+					readErr = errors.Join(readErr, err)
+				}
+			} else {
+				readErr = errors.Join(readErr, err)
+			}
 			continue
+		}
+		if _, ok := b.PRFailures[k.Number]; ok {
+			delete(b.PRFailures, k.Number)
+			dirty = true
 		}
 		live := Build(book.PublishedPR(k), Snapshot{PR: pr, Monitored: true, ViewerID: viewer, Comments: comments})
 		current := make(map[int64]gh.PullComment, len(comments))

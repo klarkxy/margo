@@ -194,15 +194,23 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		e := &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBodyWithSecrets(string(b), apiKey(c.Provider))}
-		if e.Retryable() {
-			e.RetryAfter = parseRetryAfter(resp.Header, time.Now())
-		}
+		setRetryAfter(e, resp.Header, time.Now())
 		if protocol == ProtocolOpenAIChat && (resp.StatusCode == 400 || resp.StatusCode == 422) {
 			e.chatCacheKeyRejected = strings.Contains(strings.ToLower(e.Body), "prompt_cache_key") || chatCacheKeyFieldError(b)
 		}
 		return nil, e
 	}
 	return resp, nil
+}
+
+func setRetryAfter(e *HTTPError, header http.Header, now time.Time) {
+	if e == nil || !e.Retryable() {
+		return
+	}
+	if d := parseRetryAfter(header, now); d > 0 {
+		e.RetryAfter = d
+		e.RetryAfterAt = now.Add(d)
+	}
 }
 
 func parseRetryAfter(header http.Header, now time.Time) time.Duration {

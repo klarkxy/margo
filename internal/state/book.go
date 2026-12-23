@@ -690,6 +690,9 @@ func (b *Book) BeginPublish(id, token string, intent store.PublishIntent) (store
 		return store.PublishIntent{}, err
 	}
 	intent.ID = intentID
+	if intent.StartedAt.IsZero() {
+		intent.StartedAt = b.now().UTC()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	key, draft, err := b.claimedBookDraft(id, token)

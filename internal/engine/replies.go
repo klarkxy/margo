@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -102,18 +103,29 @@ func (e *Engine) startReplies() {
 		repos := followup.Registered(e.book, viewer, func(k state.PRKey) bool { return monitored[k.FullName()] && !closed[k] })
 		queued := make(map[state.PRKey][]followup.Recheck)
 		failures := make(map[string]string)
+		type quarantinedLog struct {
+			repo    string
+			prNum   int
+			failure followup.PRFailure
+		}
+		var quarantined []quarantinedLog
 		for repo, idx := range repos {
 			if ctx.Err() != nil || c.ViewerID(login) != viewer {
 				break
 			}
 			err := followup.Poll(ctx, e.store, c, login, repo, idx, enabled)
 			if err == nil {
-				err = followup.QueueRechecks(ctx, e.store, e.book, c, login, repo, idx)
+				err = followup.QueueRechecksAt(ctx, e.store, e.book, c, login, repo, idx, e.clock.Now())
 			}
 			if b, loadErr := followup.LoadInbox(e.store, c.BaseURL, viewer, repo); loadErr == nil {
 				for _, q := range b.Rechecks {
 					if !closed[q.PR] && q.PR.FullName() == repo && len(q.Triggers) > 0 {
 						queued[q.PR] = append(queued[q.PR], q)
+					}
+				}
+				for prNum, fail := range b.PRFailures {
+					if fail.Quarantined() {
+						quarantined = append(quarantined, quarantinedLog{repo: repo, prNum: prNum, failure: fail})
 					}
 				}
 			}
@@ -128,6 +140,10 @@ func (e *Engine) startReplies() {
 		e.send(func() {
 			for repo, code := range failures {
 				e.logf("reply discovery %s: %s", repo, code)
+			}
+			for _, q := range quarantined {
+				key := fmt.Sprintf("reply-quarantine:%s#%d", q.repo, q.prNum)
+				e.logOnce(key, "reply discovery %s#%d quarantined (%s, failures=%d, next_try=%s)", q.repo, q.prNum, q.failure.Code, q.failure.Count, q.failure.NextTryAt.Format(time.RFC3339))
 			}
 			flush := r.afterWrite
 			r.writing, r.afterWrite = nil, nil

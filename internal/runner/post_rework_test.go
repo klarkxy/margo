@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1145,4 +1146,332 @@ func TestPostReconcilesAfterLedgerFailureAndLeaseExpiry(t *testing.T) {
 	if _, posts := ts.counts(); posts != 1 {
 		t.Fatalf("posts %d", posts)
 	}
+}
+
+func TestReconcileCancelsWedgedAmbiguousIntentAfterGraceWindow(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			now := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			ts.rejectReviewStatus = http.StatusBadGateway
+			db := lf.open(t)
+			draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+			deps := postDeps(db, ts)
+			deps.Now = func() time.Time { return now }
+
+			// Initial 502 with dropped finding leaves an ambiguous PublishIntent with StartedAt set.
+			f1 := postTestFinding()
+			f2 := postTestFinding()
+			f2.ID = "f2"
+			f2.StartLine = 2
+			f2.EndLine = 2
+			draft = savePostTestDraft(t, db, []finding.Finding{f1, f2})
+			if _, err := Post(context.Background(), deps, draft.ID, []string{f2.ID}, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+				t.Fatalf("502 should leave publish pending: %v", err)
+			}
+			pending, err := db.LoadDraft(draft.ID)
+			if err != nil || pending.PublishIntent == nil || pending.PublishIntent.StartedAt.IsZero() {
+				t.Fatalf("expected pending intent with StartedAt: %#v, %v", pending, err)
+			}
+
+			// Within the 2-minute grace window, Reconcile keeps the intent pending.
+			now = now.Add(time.Minute)
+			if _, err := Reconcile(context.Background(), deps, draft.ID, pending.PublishIntent.ID); !errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "no matching submitted review") {
+				t.Fatalf("within grace window expected ErrPublishPending, got %v", err)
+			}
+
+			// Past the 2-minute grace window with confirmed absence on GitHub,
+			// Reconcile cancels the wedged intent cleanly and preserves dropped findings in RetryDrops.
+			now = now.Add(time.Minute)
+			res, err := Reconcile(context.Background(), deps, draft.ID, pending.PublishIntent.ID)
+			if err != nil || res.ReviewID != 0 || len(res.Warnings) == 0 {
+				t.Fatalf("past grace window expected clean cancel, got %#v err=%v", res, err)
+			}
+			cleared, err := db.LoadDraft(draft.ID)
+			if err != nil || cleared.PublishIntent != nil || cleared.Posted != nil || cleared.Status != store.DraftOpen {
+				t.Fatalf("draft should be unwedged: %#v, %v", cleared, err)
+			}
+			if !slices.Equal(cleared.RetryDrops, []string{f2.ID}) {
+				t.Fatalf("expected RetryDrops=%v preserved after unwedge, got %v", []string{f2.ID}, cleared.RetryDrops)
+			}
+
+			// Fresh Post now succeeds cleanly.
+			ts.mu.Lock()
+			ts.rejectReviewStatus = 0
+			ts.mu.Unlock()
+			posted, err := Post(context.Background(), deps, draft.ID, nil, confirmYes)
+			if err != nil || posted.ReviewID != 123 {
+				t.Fatalf("fresh post after unwedge: %#v, %v", posted, err)
+			}
+		})
+	}
+
+	t.Run("deletes_leftover_pending_review_on_ambiguous_expiry", func(t *testing.T) {
+		head := strings.Repeat("a", 40)
+		now := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+		var pendingBody string
+		var deleted []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/user":
+				_ = json.NewEncoder(w).Encode(map[string]string{"login": "Margo"})
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"number": 7, "title": "t", "state": "open", "html_url": "https://example.test/o/r/pull/7",
+					"user": map[string]any{"login": "alice"},
+					"head": map[string]any{"sha": head},
+					"base": map[string]any{"repo": map[string]any{"full_name": "o/r"}, "sha": strings.Repeat("c", 40), "ref": "main"},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+				var req gh.ReviewRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				pendingBody = req.Body
+				http.Error(w, "bad gateway", http.StatusBadGateway)
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+				if pendingBody != "" {
+					_ = json.NewEncoder(w).Encode([]map[string]any{{
+						"id": 909, "state": "PENDING", "body": pendingBody, "commit_id": head,
+						"user": map[string]any{"login": "Margo"},
+					}})
+					return
+				}
+				_, _ = w.Write([]byte("[]"))
+			case r.Method == http.MethodDelete && r.URL.Path == "/repos/o/r/pulls/7/reviews/909":
+				deleted = append(deleted, r.URL.Path)
+				pendingBody = ""
+				w.WriteHeader(http.StatusOK)
+			default:
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		db := ledgerFactories[0].open(t)
+		draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+		deps := Deps{Ledger: db, GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, Now: func() time.Time { return now }}
+		if _, err := Post(context.Background(), deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+			t.Fatalf("expected ErrPublishPending, got %v", err)
+		}
+		pending, err := db.LoadDraft(draft.ID)
+		if err != nil || pending.PublishIntent == nil {
+			t.Fatalf("expected pending intent: %#v, %v", pending, err)
+		}
+		now = now.Add(AmbiguousPublishGrace)
+		if _, err := Reconcile(context.Background(), deps, draft.ID, pending.PublishIntent.ID); err != nil {
+			t.Fatalf("Reconcile past grace failed: %v", err)
+		}
+		if len(deleted) != 1 || deleted[0] != "/repos/o/r/pulls/7/reviews/909" {
+			t.Fatalf("expected leftover PENDING review deleted before cancel, got %v", deleted)
+		}
+	})
+}
+
+func TestPost422InlineFallbackToReviewBody(t *testing.T) {
+	head := strings.Repeat("a", 40)
+
+	t.Run("retries_once_without_inline_comments_and_succeeds", func(t *testing.T) {
+		var postPayloads []gh.ReviewRequest
+		var deletedPending []string
+		var pendingBody string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/user":
+				_ = json.NewEncoder(w).Encode(map[string]string{"login": "Margo"})
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"number": 7, "title": "t", "state": "open", "html_url": "https://example.test/o/r/pull/7",
+					"user": map[string]any{"login": "alice"},
+					"head": map[string]any{"sha": head},
+					"base": map[string]any{"repo": map[string]any{"full_name": "o/r"}, "sha": strings.Repeat("c", 40), "ref": "main"},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+				var req gh.ReviewRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("decode review request: %v", err)
+				}
+				postPayloads = append(postPayloads, req)
+				if len(req.Comments) > 0 {
+					// Reject inline comments with HTTP 422 and leave a leftover pending review.
+					pendingBody = req.Body
+					http.Error(w, `{"message":"Validation Failed","errors":["pull_request_review_thread.line must be part of the diff"]}`, http.StatusUnprocessableEntity)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": 777, "html_url": "https://example.test/review/777", "submitted_at": time.Now().UTC(),
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+				if pendingBody != "" {
+					_ = json.NewEncoder(w).Encode([]map[string]any{{
+						"id": 666, "state": "PENDING", "body": pendingBody, "commit_id": head,
+						"user": map[string]any{"login": "Margo"},
+					}})
+					return
+				}
+				_, _ = w.Write([]byte("[]"))
+			case r.Method == http.MethodDelete && r.URL.Path == "/repos/o/r/pulls/7/reviews/666":
+				deletedPending = append(deletedPending, r.URL.Path)
+				pendingBody = ""
+				w.WriteHeader(http.StatusOK)
+			default:
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		db := ledgerFactories[0].open(t)
+		draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+		deps := Deps{Ledger: db, GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}}
+		res, err := Post(context.Background(), deps, draft.ID, nil, confirmYes)
+		if err != nil {
+			t.Fatalf("Post with 422 inline fallback failed: %v", err)
+		}
+		if res.ReviewID != 777 {
+			t.Fatalf("ReviewID = %d, want 777", res.ReviewID)
+		}
+		if len(postPayloads) != 2 {
+			t.Fatalf("expected 2 POST attempts (inline + body-only), got %d", len(postPayloads))
+		}
+		if len(postPayloads[0].Comments) != 1 || len(postPayloads[1].Comments) != 0 {
+			t.Fatalf("expected 1 inline comment then 0, got %d then %d", len(postPayloads[0].Comments), len(postPayloads[1].Comments))
+		}
+		if !strings.Contains(postPayloads[1].Body, "Findings not attachable to changed lines") || !strings.Contains(postPayloads[1].Body, draft.Findings[0].Title) {
+			t.Fatalf("fallback body missing folded finding: %s", postPayloads[1].Body)
+		}
+		if len(deletedPending) != 1 {
+			t.Fatalf("expected leftover pending review to be deleted before retry, got %v", deletedPending)
+		}
+		if !slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "422") }) {
+			t.Fatalf("expected 422 fallback warning, got %v", res.Warnings)
+		}
+		loaded, err := db.LoadDraft(draft.ID)
+		if err != nil || loaded.Status != store.DraftPosted || loaded.PublishIntent != nil || loaded.Posted == nil || loaded.Posted.ReviewID != 777 {
+			t.Fatalf("unexpected draft state after fallback: %#v, %v", loaded, err)
+		}
+	})
+
+	t.Run("does_not_retry_when_no_inline_comments", func(t *testing.T) {
+		ts := newPostTestServer(t, head, "open")
+		ts.rejectReviewStatus = http.StatusUnprocessableEntity
+		db := ledgerFactories[0].open(t)
+		nonInline := postTestFinding()
+		nonInline.Inline = false
+		draft := savePostTestDraft(t, db, []finding.Finding{nonInline})
+		_, err := Post(context.Background(), postDeps(db, ts), draft.ID, nil, confirmYes)
+		if !errors.Is(err, ErrRefused) {
+			t.Fatalf("expected ErrRefused, got %v", err)
+		}
+		if _, posts := ts.counts(); posts != 1 {
+			t.Fatalf("posts = %d, want 1 (must not retry when there were no inline comments)", posts)
+		}
+	})
+
+	t.Run("reconciles_cleanly_after_fallback_label_failure_and_lost_response", func(t *testing.T) {
+		for _, mode := range []string{"label_failure", "lost_response"} {
+			t.Run(mode, func(t *testing.T) {
+				var submittedBody string
+				var labelFails = mode == "label_failure"
+				var lostResp = mode == "lost_response"
+				var reviewCommentsLookups int
+				submittedAt := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/user":
+						_ = json.NewEncoder(w).Encode(map[string]string{"login": "Margo"})
+					case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"number": 7, "title": "t", "state": "open", "html_url": "https://example.test/o/r/pull/7",
+							"user": map[string]any{"login": "alice"},
+							"head": map[string]any{"sha": head},
+							"base": map[string]any{"repo": map[string]any{"full_name": "o/r"}, "sha": strings.Repeat("c", 40), "ref": "main"},
+						})
+					case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+						var req gh.ReviewRequest
+						if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+							t.Errorf("decode review request: %v", err)
+						}
+						if len(req.Comments) > 0 {
+							http.Error(w, `{"message":"Validation Failed","errors":["pull_request_review_thread.line must be part of the diff"]}`, http.StatusUnprocessableEntity)
+							return
+						}
+						submittedBody = req.Body
+						if lostResp {
+							lostResp = false
+							http.Error(w, "bad gateway", http.StatusBadGateway)
+							return
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"id": 888, "html_url": "https://example.test/review/888", "submitted_at": submittedAt,
+						})
+					case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+						if submittedBody != "" {
+							_ = json.NewEncoder(w).Encode([]map[string]any{{
+								"id": 888, "state": "COMMENTED", "body": submittedBody, "commit_id": head,
+								"html_url": "https://example.test/review/888", "submitted_at": submittedAt,
+								"user": map[string]any{"login": "Margo"},
+							}})
+							return
+						}
+						_, _ = w.Write([]byte("[]"))
+					case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/888/comments":
+						reviewCommentsLookups++
+						_, _ = w.Write([]byte("[]"))
+					case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/labels":
+						if labelFails {
+							http.Error(w, "temporary error", http.StatusBadGateway)
+							return
+						}
+						_ = json.NewEncoder(w).Encode([]map[string]string{{"name": "review/changes-requested"}, {"name": "reviewed-by/other"}})
+					case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/issues/7/labels":
+						if labelFails {
+							http.Error(w, "temporary error", http.StatusBadGateway)
+							return
+						}
+						_, _ = w.Write([]byte("[]"))
+					case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/issues/7/labels":
+						if labelFails {
+							http.Error(w, "temporary error", http.StatusBadGateway)
+							return
+						}
+						_, _ = w.Write([]byte("[]"))
+					default:
+						t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+						http.NotFound(w, r)
+					}
+				}))
+				defer server.Close()
+
+				db := ledgerFactories[0].open(t)
+				draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+				deps := Deps{
+					Ledger: db,
+					GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()},
+				}
+				if mode == "label_failure" {
+					deps.Config.Labels = testLabelsConfig()
+				}
+				if _, err := Post(context.Background(), deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+					t.Fatalf("expected ErrPublishPending after %s, got %v", mode, err)
+				}
+				pending, err := db.LoadDraft(draft.ID)
+				if err != nil || pending.PublishIntent == nil {
+					t.Fatalf("expected PublishIntent pending: %#v, %v", pending, err)
+				}
+
+				labelFails = false
+				res, err := Reconcile(context.Background(), deps, draft.ID, pending.PublishIntent.ID)
+				if err != nil || res.ReviewID != 888 {
+					t.Fatalf("Reconcile after %s failed: res=%#v err=%v", mode, res, err)
+				}
+				if reviewCommentsLookups != 0 {
+					t.Fatalf("Reconcile should not demand inline comments for InlineFolded review, got %d lookups", reviewCommentsLookups)
+				}
+				loaded, err := db.LoadDraft(draft.ID)
+				if err != nil || loaded.Status != store.DraftPosted || loaded.PublishIntent != nil || loaded.Posted == nil || loaded.Posted.ReviewID != 888 {
+					t.Fatalf("unexpected draft state after reconcile: %#v, %v", loaded, err)
+				}
+			})
+		}
+	})
 }

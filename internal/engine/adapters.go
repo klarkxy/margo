@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
@@ -204,6 +205,7 @@ type RunnerPublisher struct {
 	CanWriteReview       func(owner, repo string) error
 	WriteReviewAvailable func(owner, repo string) bool
 	Logf                 func(format string, args ...any)
+	Now                  func() time.Time
 }
 
 func incompleteAutoPostWarning(draftID string) string {
@@ -242,7 +244,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	}
 	posted, err := runner.Post(ctx, runner.Deps{
 		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub, SkipDraft: true, AllowAutoPost: allow,
-		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
+		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable, Now: p.Now,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
 	// Reviews defer only the initial GetPR; replies also verify identity,
@@ -342,7 +344,7 @@ func (p RunnerPublisher) Reconcile(ctx context.Context, draftID, intentID string
 	_, err = runner.Reconcile(ctx, runner.Deps{
 		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub,
 		SkipDraft: true, AllowAutoPost: allow,
-		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
+		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable, Now: p.Now,
 	}, draftID, intentID)
 	return err
 }

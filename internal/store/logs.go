@@ -121,29 +121,55 @@ func CheckpointsDir() (string, error) {
 	return filepath.Join(cache, "checkpoints"), nil
 }
 
-func cleanupCheckpoints(cache string, cutoff time.Time) {
-	if cutoff.IsZero() {
-		return
-	}
+const (
+	orphanCheckpointTmpAge = time.Hour
+	orphanOutputTmpAge     = 4 * time.Hour
+)
+
+func cleanupCheckpoints(cache string, now, cutoff time.Time) {
 	cpRoot := filepath.Join(cache, "checkpoints")
 	entries, err := os.ReadDir(cpRoot)
 	if err != nil {
 		return
 	}
+	dotTmpCutoff := now.Add(-orphanCheckpointTmpAge)
+	outputTmpCutoff := now.Add(-orphanOutputTmpAge)
 	live := make(map[string]map[string]struct{})
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		if !strings.HasSuffix(name, ".json") && !strings.HasSuffix(name, ".tmp") {
+		isJSON := strings.HasSuffix(name, ".json")
+		isTmp := strings.HasSuffix(name, ".tmp")
+		if !isJSON && !isTmp {
 			continue
 		}
 		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
-		if !info.ModTime().Before(cutoff) {
+		if isJSON {
+			if cutoff.IsZero() || !info.ModTime().Before(cutoff) {
+				continue
+			}
+			_ = os.Remove(filepath.Join(cpRoot, name))
+			continue
+		}
+		// Dot-prefixed files are short-lived atomic checkpoint write temps and
+		// are safe to remove once older than orphanCheckpointTmpAge (1h).
+		if strings.HasPrefix(name, ".") {
+			if !info.ModTime().Before(dotTmpCutoff) {
+				continue
+			}
+			_ = os.Remove(filepath.Join(cpRoot, name))
+			continue
+		}
+		// Non-dot <64-char-key>.<id>.tmp files are read_result output payloads
+		// that may be held in memory by an active review before its next
+		// checkpoint save. Only prune unreferenced payloads once older than
+		// orphanOutputTmpAge (4h, well past the review timeout).
+		if !info.ModTime().Before(outputTmpCutoff) {
 			continue
 		}
 		key, rest, ok := strings.Cut(name, ".")
@@ -173,7 +199,7 @@ func checkpointOutputs(path string, cutoff time.Time) (map[string]struct{}, erro
 	if err != nil {
 		return nil, err
 	}
-	if !stamp.Mode().IsRegular() || stamp.ModTime().Before(cutoff) {
+	if !stamp.Mode().IsRegular() || (!cutoff.IsZero() && stamp.ModTime().Before(cutoff)) {
 		return nil, nil
 	}
 	var cp struct {
@@ -201,7 +227,7 @@ func CleanupLogs(now time.Time, settings LogSettings) {
 	if settings.KeepDays > 0 {
 		cutoff = now.Add(-time.Duration(settings.KeepDays) * 24 * time.Hour)
 	}
-	cleanupCheckpoints(cache, cutoff)
+	cleanupCheckpoints(cache, now, cutoff)
 
 	logsRoot := filepath.Join(cache, "logs")
 	entries, err := os.ReadDir(logsRoot)

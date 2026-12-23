@@ -147,9 +147,10 @@ type Event struct {
 }
 
 type HTTPError struct {
-	StatusCode int
-	Body       string
-	RetryAfter time.Duration
+	StatusCode   int
+	Body         string
+	RetryAfter   time.Duration
+	RetryAfterAt time.Time
 
 	chatCacheKeyRejected bool
 }

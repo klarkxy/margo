@@ -96,11 +96,11 @@ func runOverflowReview(t *testing.T, spare *overflowSpareStreamer, retryIncomple
 	pool := NewWorkerPool(2)
 	pool.SetPolicy(2, nil, func(endpoint string) int { return 1 })
 	return Run(context.Background(), Options{
-		Input:           surveyTestInput(t),
-		Client:          &overflowHomeStreamer{release: release},
-		Model:           "home-model",
-		EndpointModel:   "home",
-		Plan:            "survey",
+		Input:              surveyTestInput(t),
+		Client:             &overflowHomeStreamer{release: release},
+		Model:              "home-model",
+		EndpointModel:      "home",
+		Plan:               "survey",
 		Pool:               pool,
 		Overflow:           []Endpoint{{Name: "spare", Client: spare, Model: "spare-model", Effort: "low"}, {Name: "home", Client: spare}},
 		FailoverIncomplete: retryIncomplete,
