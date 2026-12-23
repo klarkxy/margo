@@ -211,7 +211,7 @@ PTC defaults to off. Try `margo review --ptc=true` for one review, or merge `{"p
 
 Each script runs in a disposable worker with a 256 MiB limit. Windows needs permission to create and assign a single-process Job Object. Linux needs a delegated cgroup v2 directory in `MARGO_PTC_CGROUP` in the review process environment, the memory controller enabled for children, writable `memory.max` and `memory.swap.max`, and support for starting a process directly in a cgroup. Other platforms use native tools.
 
-Check the run's `ptc.json` for `requested`, `enabled` and `reason`. A failed isolation probe selects native tools. Check job restrictions or cgroup delegation before retrying. For immediate rollback use `margo review --ptc=false --fresh`, set `ptc` to `false` for subsequent runs and restart any service using the old configuration. Remove the key and omit the flag before reverting to a pre-PTC binary. See [historical sample recomputation, rerun failure handling and offline checks](eval/ptc/README.md).
+Check the run's `ptc.json` for `requested`, `enabled` and `reason`. A failed isolation probe selects native tools. Check job restrictions or cgroup delegation before retrying. For immediate rollback use `margo review --ptc=false --fresh`, set `ptc` to `false` for subsequent runs and restart any service using the old configuration. Remove the key and omit the flag before reverting to a pre-PTC binary. See [paired evaluation results, reproducibility commands, and offline release checks](eval/ptc/README.md).
 
 ## Usage
 
