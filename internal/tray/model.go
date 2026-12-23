@@ -265,6 +265,7 @@ type Model struct {
 	cfgSaveSeq               uint64
 	cfgSaveInFlight          int
 	cfgReloads               int
+	reconcilingAll           bool
 	stopAutoPostBusy         bool
 	stopAutoPostErr          error
 	cfgFormGen               uint64

@@ -306,7 +306,15 @@ func TestCurrentRunLegacyUntaggedReplay(t *testing.T) {
 		}
 		e.observeOpenPull(key, openPull(1, "author", "def"), now)
 		if got := e.buildPRView(pr).Current; got.State != "done" {
-			t.Fatalf("reviewed new head with older last attempt: %+v", got)
+			t.Fatalf("reviewed new head with older legacy attempt: %+v", got)
+		}
+		// Another named account's attempt on a different head must remain isolated.
+		e.indexPreflightFailure(pr, state.AttemptEvent{
+			ID: "other-head", Login: "other", PR: key.String(), Head: "otherhead",
+			Trigger: string(policy.TriggerWatch), At: now, Outcome: state.OutcomeFailed,
+		})
+		if got := e.buildPRView(pr).Current; got.State != "unknown" {
+			t.Fatalf("other account attempt on different head must stay unknown: %+v", got)
 		}
 	})
 
@@ -332,7 +340,7 @@ func TestCurrentRunLegacyUntaggedReplay(t *testing.T) {
 			t.Fatalf("unverified login: %+v", got)
 		}
 		e.me = "me"
-		if got := e.buildPRView(pr).Current; got.State != "failed" || got.Attempts != 0 || got.LastFailure != nil {
+		if got := e.buildPRView(pr).Current; got.State != "failed" || got.Attempts != 0 || got.LastFailure == nil || got.LastFailure.ID != "legacy-fail" || got.Latest == nil || got.Latest.ID != "legacy-fail" {
 			t.Fatalf("legacy terminal failure: %+v", got)
 		}
 	})

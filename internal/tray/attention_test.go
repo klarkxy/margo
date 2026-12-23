@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -416,19 +418,25 @@ func TestInboxFilterAndReconcileAll(t *testing.T) {
 	draftPR := testPRView("o/r", 9)
 	failedPR := errorPRView("o/r", 10, "legacy-fail")
 	failedPR.Last.ErrorClass = policy.ErrClassProviderRejected
-	failedPR.Current = &engine.RunStatus{State: "failed"}
+	failedPR.Current = &engine.RunStatus{State: "failed", Latest: failedPR.Last, LastFailure: failedPR.Last}
 
 	f := &fakeClient{
 		status: api.Status{Language: "en"},
 		prs:    []engine.PRView{openPR, closedPR, draftPR, failedPR},
 		drafts: []store.Draft{pending, closedPending, openDraft},
+		postResult: &runner.PostResult{
+			ReviewID: 909,
+			HTMLURL:  "https://github.com/o/r/pull/7#pullrequestreview-909",
+			Warnings: []string{"reconciled warning"},
+		},
+		postErr: errors.New("publish conflict"),
 	}
 	m := NewModel(f)
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !canRetryPR(failedPR) {
-		t.Fatal("legacy failed PR with Current.State=failed should be retryable")
+	if !canRetryPR(failedPR) || queueLatest(failedPR) == nil {
+		t.Fatal("legacy failed PR with Current.State=failed should be retryable in inbox and run queue")
 	}
 
 	tt := ui.NewTester(m.View, 1180, 900)
@@ -465,5 +473,17 @@ func TestInboxFilterAndReconcileAll(t *testing.T) {
 	f.mu.Unlock()
 	if posts != 0 || !slices.Equal(reconciled, []string{"pending-open", "intent-open"}) {
 		t.Fatalf("ReconcileAll reconciled=%v posts=%d, want [pending-open intent-open] and 0 posts", reconciled, posts)
+	}
+	if warnings := m.WarningsForPR("o/r", 7); !slices.Equal(warnings, []string{"reconciled warning"}) {
+		t.Fatalf("ReconcileAll lost warnings: %v", warnings)
+	}
+	if id, fb := m.recentPublishFeedback("o/r", 7); id != "pending-open" || fb.ReviewID != 909 {
+		t.Fatalf("ReconcileAll lost receipt: draft=%q fb=%+v", id, fb)
+	}
+	m.mu.Lock()
+	actionErr := m.actionErr
+	m.mu.Unlock()
+	if actionErr != nil {
+		t.Fatalf("ReconcileAll with receipt reported error: %v", actionErr)
 	}
 }

@@ -944,7 +944,7 @@ func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind, canRetry
 				TextColor(pal.TextMuted)
 			if kind == AttentionPublish && count > 0 {
 				ui.Spacer(c)
-				if uiButtonSmall(c, m.Text("reconcileAll"), btnSecondary).Clicked() {
+				if uiButtonSmall(c, m.Text("reconcileAll"), btnSecondary).Disabled(m.isReconcilingAll()).Clicked() {
 					m.Run(m.ReconcileAll)
 				}
 			}
@@ -1142,9 +1142,6 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 		}
 	}
 	filtered := inboxGroups(visible)
-	if m.inboxKindFilter == AttentionAccess {
-		filtered = inboxGroups(attention)
-	}
 	selRepo, selNum := m.listSelection(filtered)
 	ui.Scroll(c).Key("inbox:" + string(m.inboxKindFilter)).Grow(1).Children(func() {
 		ui.Column(c).Gap(10).Padding(0, 4, 8, 0).Children(func() {
