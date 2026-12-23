@@ -528,49 +528,6 @@ func TestModelOutputCancellationExemptFromFailureStreak(t *testing.T) {
 	}
 }
 
-type stubStructuredReadTool struct {
-	seen json.RawMessage
-}
-
-func (s *stubStructuredReadTool) Name() string        { return "read_file" }
-func (s *stubStructuredReadTool) Description() string { return "read_file" }
-func (s *stubStructuredReadTool) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1}}}`)
-}
-func (s *stubStructuredReadTool) Call(context.Context, json.RawMessage) (string, error) {
-	return "ok", nil
-}
-func (s *stubStructuredReadTool) ReadJSON(_ context.Context, raw json.RawMessage, _ int) (json.RawMessage, error) {
-	s.seen = append(json.RawMessage(nil), raw...)
-	return json.RawMessage(`{"ok":true}`), nil
-}
-
-func TestPTCHostNormalizesInnerReadArgs(t *testing.T) {
-	stub := &stubStructuredReadTool{}
-	host := (RunConfig{Tools: []Tool{stub}, ToolOutputCap: 4096}).PTCHost()
-	raw := json.RawMessage(`{"path":"a.go","start_line":"12"}<|end|>`)
-	if err := host.Validate(context.Background(), "read_file", raw); err != nil {
-		t.Fatalf("PTCHost.Validate failed on recoverable args: %v", err)
-	}
-	out, err := host.Call(context.Background(), "read_file", raw)
-	if err != nil {
-		t.Fatalf("PTCHost.Call failed on recoverable args: %v", err)
-	}
-	if string(out) != `{"ok":true}` {
-		t.Fatalf("out = %s", out)
-	}
-	var decoded struct {
-		Path      string `json:"path"`
-		StartLine int    `json:"start_line"`
-	}
-	if err := json.Unmarshal(stub.seen, &decoded); err != nil {
-		t.Fatalf("ReadJSON received invalid json %s: %v", stub.seen, err)
-	}
-	if decoded.Path != "a.go" || decoded.StartLine != 12 {
-		t.Fatalf("ReadJSON decoded = %+v", decoded)
-	}
-}
-
 func TestRemainingTimeCallbackSetsDeadlineStopReason(t *testing.T) {
 	streamer := &fakeStreamer{responses: [][]llm.Event{
 		toolEvents("read_file", `{"path":"a.go"}`),

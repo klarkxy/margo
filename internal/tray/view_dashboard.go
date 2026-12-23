@@ -426,12 +426,21 @@ func (m *Model) repoAccessPanel(c *ui.Context, statuses []gh.RepoAccess) {
 			ui.Column(c).Key("repo-access:"+status.Repo).FillWidth().Padding(10, 12, 10, 12).Gap(4).Background(pal.Surface).Border(1, pal.Border).Radius(8).Children(func() {
 				ui.Text(c, repoAccessHeading(status)).Bold().TextColor(pal.Text).Tooltip(status.CheckedAt.Local().Format(time.DateTime))
 				ui.Text(c, m.repoAccessText(status)).TextColor(pal.Text)
-				ui.Row(c).Gap(12).Wrap().Children(func() {
+				pending := status.WriteReview == gh.AccessPending || status.ReadPulls == gh.AccessPending || status.InviteURL != ""
+				noAccess := status.WriteReview == gh.AccessNoAccess || status.ReadPulls == gh.AccessNoAccess
+				ui.Row(c).Gap(10).Wrap().AlignItems(ui.Center).Children(func() {
+					if status.Reviewer != "" && noAccess && !pending {
+						m.copyReviewerButton(c, status.Reviewer)
+					}
 					ui.Link(c, m.Text("repoAccessSettings"), status.SettingsURL)
 					if status.InviteURL != "" {
 						ui.Link(c, m.Text("repoAccessInvite"), status.InviteURL)
 					}
+					if pending || noAccess {
+						m.acceptInviteButton(c, status.Repo, status.Reviewer, pending)
+					}
 				})
+				m.repoInviteFeedback(c, pal, status.Repo)
 			})
 		}
 	})

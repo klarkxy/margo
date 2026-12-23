@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,7 +55,6 @@ type RunConfig struct {
 	Logger                        Logger
 	OnFirstResponse               func()
 	OnReadPage                    func(ReadPage)
-	onInlineRead                  func(int, string, string, ReadPage)
 }
 
 const maxFormatRetries = 2
@@ -134,7 +132,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	cpModel := cfg.checkpointIdentity()
 
 	var messages []llm.Message
-	var inlineReads []InlineRead
 	var compactedReads []CompactedRead
 	var compactedPages []ReadPage
 	var deltaUsage llm.Usage
@@ -147,7 +144,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 
 	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
-		inlineReads = slices.Clone(cfg.Resume.InlineReads)
 		compactedReads = slices.Clone(cfg.Resume.CompactedReads)
 		compactedPages = slices.Clone(cfg.Resume.CompactedPages)
 		priorUsage = cfg.Resume.PriorUsage
@@ -170,11 +166,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 	}
 
-	if cfg.OnCheckpoint != nil {
-		cfg.onInlineRead = func(index int, id, text string, page ReadPage) {
-			inlineReads = append(inlineReads, InlineRead{Message: len(messages), Part: index, CallID: id, Digest: sha256.Sum256([]byte(text)), Page: page})
-		}
-	}
 	logged := len(messages)
 	compactor := newCompactionController(client, cfg, frozenPrefixLen(baseHistoryLen, len(initial), messages), stats.Compactions)
 	defer func() {
@@ -212,7 +203,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			limitReminderUsed,
 			limitReminderActive,
 		)
-		cp.InlineReads = slices.Clone(inlineReads)
 		cp.CompactedReads = slices.Clone(compactedReads)
 		cp.CompactedPages = slices.Clone(compactedPages)
 		cfg.OnCheckpoint(cp)
@@ -226,7 +216,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without a final reply")
 		}
-		compactor.tryApplyPending(&messages, &inlineReads, &compactedReads, &compactedPages, &logged, &stats)
+		compactor.tryApplyPending(&messages, &compactedReads, &compactedPages, &logged, &stats)
 		deltaUsage.Add(compactor.TakeUsage())
 		cum := cumulativeUsage()
 		if cfg.MaxTokens > 0 && cum.Total() >= cfg.MaxTokens && !limitReminderActive {
@@ -284,13 +274,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		deltaUsage.Add(usage)
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 		calls := toolUses(assistant)
-		for i, call := range calls {
-			if call.Name == "run_code" {
-				original := *call
-				calls[i] = &original
-				call.Args = json.RawMessage(`{}`)
-			}
-		}
 		log(cfg.Logger, "stream_result", map[string]any{"turn": turn, "assistant": assistant, "usage": usage})
 		messages = append(messages, assistant)
 		if limitReminderActive {
@@ -330,7 +313,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			stats.FormatRetries++
 			messages = append(messages, llm.TextMessage("user", feedback))
-			compactor.onFormatRetry(ctx, &messages, &inlineReads, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens)
+			compactor.onFormatRetry(ctx, &messages, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens)
 			deltaUsage.Add(compactor.TakeUsage())
 			emitCheckpoint(turn)
 			continue
@@ -340,7 +323,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		results := executeCallsWithStreaks(ctx, cfg, messages, calls, streaks)
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
-		compOutcome := compactor.onTurnEnd(ctx, turn, &messages, &inlineReads, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens, limitReminderUsed)
+		compOutcome := compactor.onTurnEnd(ctx, turn, &messages, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens, limitReminderUsed)
 		deltaUsage.Add(compactor.TakeUsage())
 		turnsLeft := cfg.MaxTurns - turn
 		cumAfter := cumulativeUsage()
@@ -416,7 +399,6 @@ func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, ca
 }
 
 func executeCallsWithStreaks(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak) []llm.Part {
-	budget := ptcBudget{remaining: ptcRoundLimit}
 	priorReads := collectContextReads(messages)
 	execs := make([]callExecution, len(calls))
 	results := make([]llm.Part, len(calls))
@@ -426,17 +408,12 @@ func executeCallsWithStreaks(ctx context.Context, cfg RunConfig, messages []llm.
 			execs[i] = callExecution{part: toolResultPart(*calls[i], err.Error(), true), exemptFromStreak: true}
 			return
 		}
-		if calls[i].Name == "run_code" {
-			part := cfg.executePTC(ctx, calls[i], i, &budget)
-			execs[i] = callExecution{part: part, exemptFromStreak: ctx.Err() != nil}
-			return
-		}
 		execs[i] = executeOneResult(ctx, cfg, calls[i])
 	})
 	toolSucceeded := map[string]bool{}
 	toolFailed := map[string]bool{}
 	for i, call := range calls {
-		if len(execs[i].normalizedArgs) > 0 && call.Name != "run_code" {
+		if len(execs[i].normalizedArgs) > 0 {
 			call.Args = execs[i].normalizedArgs
 		}
 		part := execs[i].part
@@ -492,7 +469,7 @@ func executeOneResult(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (re
 	if err != nil {
 		return callExecution{part: toolResultPart(*call, fmt.Sprintf("invalid arguments: %v", err), true)}
 	}
-	if call.Name != "read_files" && call.Name != "run_code" {
+	if call.Name != "read_files" {
 		release, err := readlimit.Acquire(ctx)
 		if err != nil {
 			return callExecution{part: toolResultPart(*call, err.Error(), true), exemptFromStreak: ctx.Err() != nil}

@@ -48,9 +48,6 @@ type Options struct {
 	Fresh           bool
 	RetryIncomplete bool
 	DebugLogs       bool
-	PTC             bool
-	PTCSession      *PTCSession
-	executor        ptcExecutor
 
 	lane      *poolLane
 	sessionID string
@@ -78,7 +75,6 @@ type AgentReport struct {
 }
 
 type Result struct {
-	PTC                  PTCStatus
 	Model                string
 	Effort               string // Requested effort of the selected home model, not overflow workers.
 	ModelSource          string
@@ -139,6 +135,13 @@ type reviewerOutcome struct {
 	assessment *finding.Assessment
 	usage      llm.Usage
 	err        error
+}
+
+func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, initial []llm.Part) (agent.Result, error) {
+	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil && cfg.RemainingTime == nil {
+		cfg.RemainingTime = budget.remaining
+	}
+	return agent.Run(ctx, client, cfg, initial)
 }
 
 func (opts Options) checkpointEndpoint() string {
@@ -224,14 +227,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 	}
 	defer artifacts.Close()
-	status := opts.preparePTC(ctx)
-	defer func() {
-		if opts.executor != nil {
-			status.Reason = opts.executor.Reason()
-		}
-		out.PTC = status
-		_ = artifacts.WriteJSON("ptc.json", status)
-	}()
 	if opts.TargetOnly && (opts.Input == nil || len(opts.Input.Prior) != 1 || strings.TrimSpace(opts.Input.Prior[0].Finding.ID) == "") {
 		return Result{}, errors.New("target recheck requires exactly one identified prior finding")
 	}
@@ -241,9 +236,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		env := tools.Env{Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
 		progress("recheck")
 		common := BuildCommon(&source.ReviewInput{Mode: opts.Input.Mode, Diff: &diff.Set{}}, opts.Language)
-		if status.Enabled {
-			common.System += "\n\n" + template("ptc.md")
-		}
 		common.Change = "Recheck only the supplied finding at the current head."
 		result := Result{LogDir: artifacts.Dir, UsageByAgent: make(map[string]llm.Usage)}
 		out := runRecheckWithCheckpoint(ctx, opts, common, tools.All(env), artifacts, nil, func(name string, usage llm.Usage) {
@@ -265,9 +257,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		return result, out.err
 	}
 	common := BuildCommon(opts.Input, opts.Language)
-	if status.Enabled {
-		common.System += "\n\n" + template("ptc.md")
-	}
 	groups, droppedGroups := reviewGroups(opts.Input.Diff.Reviewed(), common, opts.MaxGroups)
 	fastPath := shouldUseFastPath(opts, common)
 	if fastPath && len(groups) > 1 {
@@ -289,9 +278,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 	}
 
-	if cp == nil && status.Enabled {
-		cp = openCheckpoint(nil, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
-	}
 	outputs := &agent.OutputStore{Dir: artifacts.Dir, Head: opts.Input.Head}
 	if cp != nil && cp.store != nil {
 		outputs = agent.ResumeOutputs(cp.store.dir, fingerprint, opts.Input.Head, cp.cp.Outputs)
@@ -794,7 +780,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 	if history != nil {
 		initial = []llm.Part{{Kind: llm.PartText, Text: task}}
 	}
-	res, err := opts.runAgent(ctx, cp, "recheck", slot.Client, cfg, initial)
+	res, err := runAgent(ctx, slot.Client, cfg, initial)
 	report.Stats = res.Stats
 	addUsage("recheck", res.Usage)
 	if err != nil {
@@ -1084,7 +1070,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		Resume:                        resume,
 		OnCheckpoint:                  onCheckpoint,
 	}
-	res, err := opts.runAgent(ctx, cp, "survey", opts.Client, cfg, surveyInitialParts(common, surveyTaskWithHints(common.changeHintsFor(opts.Input), opts.Language)))
+	res, err := runAgent(ctx, opts.Client, cfg, surveyInitialParts(common, surveyTaskWithHints(common.changeHintsFor(opts.Input), opts.Language)))
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
@@ -1135,7 +1121,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		OnFirstResponse:               onFirstResponse,
 		Finish:                        directionsFinish(logger),
 	}
-	res, err := opts.runAgent(ctx, cp, "planner", opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithHints(opts.Input, common.changeHintsFor(opts.Input), opts.Language)}})
+	res, err := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithHints(opts.Input, common.changeHintsFor(opts.Input), opts.Language)}})
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
 	if err != nil {
@@ -1240,7 +1226,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				OnCheckpoint:                  onCheckpoint,
 			}
 			initial := []llm.Part{{Kind: llm.PartText, Text: DirectionTask(directions, k, opts.Language)}}
-			res, err := opts.runAgent(ctx, cp, name, slot.Client, cfg, initial)
+			res, err := runAgent(ctx, slot.Client, cfg, initial)
 			reports[i].Stats = res.Stats
 			outcomes[i].usage = res.Usage
 			addUsage(name, res.Usage)
@@ -1375,7 +1361,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			OnCheckpoint:                  onCheckpoint,
 			OnFirstResponse:               firstResponse,
 		}
-		res, err := opts.runAgent(ctx, cp, name, slot.Client, cfg, initialParts(common, task))
+		res, err := runAgent(ctx, slot.Client, cfg, initialParts(common, task))
 		reports[i].Stats = res.Stats
 		outcomes[i].usage = res.Usage
 		addUsage(name, res.Usage)

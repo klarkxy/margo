@@ -703,13 +703,12 @@ func TestCompactionAsyncStaleSnapshotDiscarded(t *testing.T) {
 		llm.TextMessage("assistant", "a1"),
 		llm.TextMessage("user", "u1"),
 	}
-	var reads []InlineRead
 	var compactedReads []CompactedRead
 	var compactedPages []ReadPage
 	logged := len(msgs)
 	stats := Stats{}
 
-	applied := c.tryApplyPending(&msgs, &reads, &compactedReads, &compactedPages, &logged, &stats)
+	applied := c.tryApplyPending(&msgs, &compactedReads, &compactedPages, &logged, &stats)
 	if applied.applied {
 		t.Fatalf("expected stale async compaction to be discarded")
 	}
@@ -1009,7 +1008,7 @@ func TestCompactionRunsOnFormatRetryAtHardThresholdAndDrainsCheckpointUsage(t *t
 	}
 }
 
-func TestCompactionCheckpointRoundTripAndInlineReadRemap(t *testing.T) {
+func TestCompactionCheckpointRoundTrip(t *testing.T) {
 	prev := retryBaseDelay
 	retryBaseDelay = time.Millisecond
 	t.Cleanup(func() { retryBaseDelay = prev })
@@ -1145,20 +1144,6 @@ func TestCompactionCheckpointRoundTripAndInlineReadRemap(t *testing.T) {
 	assertStrictRoleAlternation(t, run2.mainReqs[2].Messages)
 	if got := prefixFingerprint(t, run2.mainReqs[2].Messages[:1]); got != wantPrefix {
 		t.Fatalf("Zone 1 prefix mutated across checkpoint resume + 2nd compaction")
-	}
-
-	// Verify remapInlineReads shifts Zone 3 indices by insertedCount=2 and drops Zone 2 indices.
-	remapped := remapInlineReads([]InlineRead{
-		{Message: 0, CallID: "frozen"},
-		{Message: 2, CallID: "compacted"},
-		{Message: 4, CallID: "kept-1"},
-		{Message: 6, CallID: "kept-2"},
-	}, 1, 3, 2)
-	if len(remapped) != 3 {
-		t.Fatalf("expected 3 remapped reads, got %+v", remapped)
-	}
-	if remapped[0].Message != 0 || remapped[1].Message != 4 || remapped[2].Message != 6 {
-		t.Fatalf("unexpected remapped message indices: %+v", remapped)
 	}
 }
 

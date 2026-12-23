@@ -7,7 +7,6 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/layerfs"
 )
 
@@ -160,33 +159,6 @@ func TestGrepCenteredWindowOnDependencyAndLayerFSBackends(t *testing.T) {
 	}
 }
 
-func TestSearchJSONCentersOversizeMatchPastColumn2000(t *testing.T) {
-	root := t.TempDir()
-	env := Env{RepoDir: root, MainDir: root, Worktree: true, OutputCap: 240}
-	longLine := strings.Repeat("x", 2500) + "DEEP_PTC_MATCH" + strings.Repeat("y", 2500)
-	writeFile(t, root, "vendor/min.js", longLine+"\n")
-
-	data, err := env.searchJSON(context.Background(), "grep", json.RawMessage(`{"glob":"vendor/*.js","pattern":"DEEP_PTC_MATCH"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(data) > env.cap() {
-		t.Fatalf("searchJSON exceeded cap %d: %d", env.cap(), len(data))
-	}
-	var page struct {
-		Items []searchItem `json:"items"`
-	}
-	if err := json.Unmarshal(data, &page); err != nil {
-		t.Fatal(err)
-	}
-	if len(page.Items) != 1 || page.Items[0].Text == nil || !page.Items[0].TextClipped {
-		t.Fatalf("unexpected clipped item: %+v", page.Items)
-	}
-	if !strings.Contains(*page.Items[0].Text, "DEEP_PTC_MATCH") {
-		t.Fatalf("PTC clipped JSON text lost deep match: %q", *page.Items[0].Text)
-	}
-}
-
 func TestGrepNoMatchAndInvalidRegexGuidance(t *testing.T) {
 	dir := grepRepo(t)
 	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
@@ -238,10 +210,6 @@ func TestGrepEndOfLineZeroWidthMatchAndValidUFFFDBoundary(t *testing.T) {
 			t.Fatalf("centerGrepSnippet($, limit=%d) bad: len=%d valid=%v %q", limit, len(snippet), utf8.ValidString(snippet), snippet)
 		}
 	}
-	jsonSlice := centeredJSONSlice(longLine, len(longLine), 0, 80)
-	if len(jsonSlice) > 80 || !utf8.ValidString(jsonSlice) || !strings.HasSuffix(jsonSlice, "TAIL_END") {
-		t.Fatalf("centeredJSONSlice($) bad: %q", jsonSlice)
-	}
 
 	dir := initRepo(t)
 	writeFile(t, dir, "long.txt", longLine+"\n")
@@ -256,12 +224,6 @@ func TestGrepEndOfLineZeroWidthMatchAndValidUFFFDBoundary(t *testing.T) {
 	}
 	if !strings.Contains(out, "TAIL_END") {
 		t.Fatalf("native grep '$' lost line tail: %q", out)
-	}
-
-	tight := Env{RepoDir: dir, MainDir: dir, Worktree: true, OutputCap: 200}
-	data, err := tight.searchJSON(context.Background(), "grep", json.RawMessage(`{"pattern":"$","glob":"vendor/long.txt"}`))
-	if err != nil || len(data) > tight.cap() {
-		t.Fatalf("PTC searchJSON '$' failed: len=%d err=%v", len(data), err)
 	}
 
 	// Finding #7: legitimate 3-byte U+FFFD (\xef\xbf\xbd) at snippet boundary must not split into invalid UTF-8.
@@ -344,30 +306,6 @@ func TestGrepLayerFSUnlocatedFallbackAndRegexInvalidInput(t *testing.T) {
 	_, err = globEnv.grep(context.Background(), json.RawMessage(`{"pattern":"foo","glob":"["}`))
 	if err == nil || strings.Contains(err.Error(), "invalid regular expression") {
 		t.Fatalf("glob InvalidInput should not be mislabeled as regex error: %v", err)
-	}
-}
-
-func TestPTCHostDeliversSafeInvalidRegexGuidance(t *testing.T) {
-	// Finding #9: PTC host converts typed invalid regex error into structured JSON guidance
-	// without leaking raw git stderr.
-	dir := grepRepo(t)
-	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
-	host := agent.RunConfig{Tools: All(env), ToolOutputCap: 4096}.PTCHost()
-
-	data, err := host.Call(context.Background(), "grep", json.RawMessage(`{"pattern":"foo("}`))
-	if err != nil {
-		t.Fatalf("PTCHost should return structured JSON guidance for invalid regex, got err=%v", err)
-	}
-	var res struct {
-		OK    bool   `json:"ok"`
-		Items []any  `json:"items"`
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(data, &res); err != nil {
-		t.Fatalf("unmarshal %s: %v", data, err)
-	}
-	if res.OK || len(res.Items) != 0 || !strings.Contains(res.Error, "escape literal metacharacters") || strings.Contains(res.Error, "fatal:") {
-		t.Fatalf("unexpected PTC invalid regex payload: %s", data)
 	}
 }
 

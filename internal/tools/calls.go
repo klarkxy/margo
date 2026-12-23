@@ -464,7 +464,7 @@ func (env Env) findFiles(ctx context.Context, raw json.RawMessage) (string, erro
 }
 
 func (env Env) gitLog(ctx context.Context, raw json.RawMessage) (string, error) {
-	d, err := env.gitLogData(ctx, raw, false)
+	d, err := env.gitLogData(ctx, raw)
 	if err != nil {
 		return "", err
 	}
@@ -594,7 +594,7 @@ func (env Env) grep(ctx context.Context, raw json.RawMessage) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	result, err := env.queryGrep(ctx, o, notes, true)
+	result, err := env.queryGrep(ctx, o, notes)
 	if err != nil {
 		return "", err
 	}
