@@ -496,13 +496,13 @@ func TestLimitReminderUsesPostCompactionTokens(t *testing.T) {
 			switch cur {
 			case 1, 2:
 				return append([]llm.Event{
-					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 100, Output: 25}},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 80, Output: 20}},
 				}, toolCallEvents(fmt.Sprintf("c%d", cur), "read_file", fmt.Sprintf(`{"path":"f%d.go"}`, cur))...), nil
 			case 3:
-				// Cumulative before compaction = 125+125+600 = 850 (< 900).
-				// Context prompt = 850 >= 80% of 1000 triggers sync compaction (+200 tokens -> 1050 >= 900).
+				// Cumulative before compaction = 100+100+850 = 1050 (< 0.9*1200 = 1080).
+				// Prompt tokens = 820 >= 80% of ContextWindow=1000 triggers sync compaction (+200 tokens -> 1250 >= 1080).
 				return append([]llm.Event{
-					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 550, Output: 50}},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 820, Output: 30}},
 				}, toolCallEvents("c3", "read_file", `{"path":"f3.go"}`)...), nil
 			default:
 				return finalTextEvents(`{"findings":[]}`), nil
@@ -514,7 +514,7 @@ func TestLimitReminderUsesPostCompactionTokens(t *testing.T) {
 		System:        "L0 system",
 		Tools:         []Tool{largeSearchTool{out: strings.Repeat("source line for token budget test\n", 40)}},
 		MaxTurns:      10,
-		MaxTokens:     1000,
+		MaxTokens:     1200,
 		ContextWindow: 1000,
 	}, []llm.Part{{Kind: llm.PartText, Text: "task"}})
 	if err != nil {

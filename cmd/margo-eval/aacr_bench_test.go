@@ -444,6 +444,7 @@ func TestAACRLocalRepoMissingCommitsFallsBackToPatchAndPureGitNormalizesBPrefix(
 }
 
 func TestAACRR2Hardening(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "no-git-config"))
 
