@@ -1458,6 +1458,171 @@ func TestSmallChangeHitsFastPath(t *testing.T) {
 	}
 }
 
+func TestShouldUseFastPathTightening(t *testing.T) {
+	makeFile := func(path string, added, deleted int) *diff.File {
+		return &diff.File{Path: path, Status: diff.StatusModified, Added: added, Deleted: deleted}
+	}
+	tests := []struct {
+		name      string
+		opts      Options
+		diffBytes int
+		want      bool
+	}{
+		{
+			name:      "tiny benign code diff",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("pkg/format/text.go", 10, 5)}}}},
+			diffBytes: 800,
+			want:      true,
+		},
+		{
+			name:      "code diff over 30 lines bypasses fast path",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("pkg/format/text.go", 20, 11)}}}},
+			diffBytes: 1200,
+			want:      false,
+		},
+		{
+			name: "code diff over 2 files bypasses fast path",
+			opts: Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{
+				makeFile("a.go", 1, 0), makeFile("b.go", 1, 0), makeFile("c.go", 1, 0),
+			}}}},
+			diffBytes: 300,
+			want:      false,
+		},
+		{
+			name:      "diff bytes over 4000 bypasses fast path",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("a.go", 10, 0)}}}},
+			diffBytes: 4001,
+			want:      false,
+		},
+		{
+			name:      "incremental since push bypasses fast path",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Since: "abc1234", Diff: &diff.Set{Files: []*diff.File{makeFile("x.go", 2, 1)}}}},
+			diffBytes: 100,
+			want:      false,
+		},
+		{
+			name: "prior open findings bypass fast path",
+			opts: Options{Plan: "survey", Input: &source.ReviewInput{
+				Diff:  &diff.Set{Files: []*diff.File{makeFile("x.go", 2, 1)}},
+				Prior: []source.PriorFinding{{Finding: finding.Finding{ID: "p1"}}},
+			}},
+			diffBytes: 100,
+			want:      false,
+		},
+		{
+			name:      "approvals path bypasses fast path",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("app/approvals.js", 5, 2)}}}},
+			diffBytes: 200,
+			want:      false,
+		},
+		{
+			name:      "privacy path bypasses fast path",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("src/privacy.js", 3, 1)}}}},
+			diffBytes: 200,
+			want:      false,
+		},
+		{
+			name:      "camelCase auth path bypasses fast path",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("web/authMiddleware.ts", 4, 2)}}}},
+			diffBytes: 200,
+			want:      false,
+		},
+		{
+			name:      "policy state machine path bypasses fast path",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("internal/policy/decide.go", 1, 1)}}}},
+			diffBytes: 100,
+			want:      false,
+		},
+		{
+			name:      "engine path bypasses fast path",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("internal/engine/attempt.go", 2, 1)}}}},
+			diffBytes: 100,
+			want:      false,
+		},
+		{
+			name:      "github workflow path bypasses fast path",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile(".github/workflows/ci.yml", 3, 1)}}}},
+			diffBytes: 150,
+			want:      false,
+		},
+		{
+			name:      "non-risk words author and statement still allow fast path",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("pkg/author.go", 4, 1), makeFile("pkg/statement.go", 3, 1)}}}},
+			diffBytes: 300,
+			want:      true,
+		},
+		{
+			name: "pure docs up to 3 files and 80 lines allow fast path",
+			opts: Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{
+				makeFile("README.md", 25, 5), makeFile("docs/guide.md", 20, 5), makeFile("config.json", 10, 5),
+			}}}},
+			diffBytes: 2500,
+			want:      true,
+		},
+		{
+			name:      "pure docs over 80 lines bypass fast path",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("README.md", 60, 21)}}}},
+			diffBytes: 2500,
+			want:      false,
+		},
+		{
+			name:      "high-risk yaml bypasses fast path",
+			opts:      Options{Plan: "survey", Input: &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{makeFile("deploy/security_policy.yaml", 5, 2)}}}},
+			diffBytes: 200,
+			want:      false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			common := CommonPrompts{FullDiff: true, DiffBytes: tc.diffBytes}
+			if got := shouldUseFastPath(tc.opts, common); got != tc.want {
+				t.Fatalf("shouldUseFastPath() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSensitiveOnlyDiffProducesNeedsDecisionAssessment(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name     string
+		language string
+		reason   diff.ExclusionReason
+		wantNil  bool
+	}{
+		{name: "sensitive zh", language: "zh", reason: "sensitive path"},
+		{name: "sensitive en", language: "en", reason: "sensitive path"},
+		{name: "sensitive ja", language: "ja", reason: "sensitive path"},
+		{name: "lockfile only stays nil", language: "en", reason: "lockfile", wantNil: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := &source.ReviewInput{
+				Mode:    source.ModePR,
+				RepoDir: dir,
+				MainDir: dir,
+				Base:    "base",
+				Head:    "head",
+				Diff: &diff.Set{Files: []*diff.File{
+					{Path: ".env", Status: diff.StatusModified, ExcludedReason: tc.reason},
+				}},
+			}
+			res, err := Run(context.Background(), Options{Input: input, Language: tc.language})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			if tc.wantNil {
+				if res.Assessment != nil {
+					t.Fatalf("expected nil Assessment, got %+v", res.Assessment)
+				}
+				return
+			}
+			if res.Assessment == nil || res.Assessment.Verdict != finding.AssessmentNeedsDecision || res.Assessment.Summary == "" {
+				t.Fatalf("expected needs-decision Assessment with summary, got %+v", res.Assessment)
+			}
+		})
+	}
+}
+
 func TestPlannerRetriesFormatBeforeFallback(t *testing.T) {
 	responses := [][]llm.Event{
 		terminalEvents("", "survey facts"),
