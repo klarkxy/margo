@@ -28,10 +28,18 @@ func (f *batchUIClient) PreviewBatchRetry(_ context.Context, filter engine.Batch
 	defer f.mu.Unlock()
 	p := engine.BatchPreview{ID: "preview-" + fmt.Sprint(filter.AttemptIDs), Account: "alex", ExpiresAt: time.Now().Add(10 * time.Minute), Skipped: map[string]int{}}
 	for _, pr := range f.prs {
-		if len(filter.AttemptIDs) > 0 && !slices.Contains(filter.AttemptIDs, pr.Last.ID) {
+		last := pr.Last
+		if id := batchRetryAttemptID(pr); id != "" && (last == nil || last.ID != id) && pr.Current != nil && pr.Current.LastFailure != nil {
+			last = pr.Current.LastFailure
+		}
+		if last == nil || (len(filter.AttemptIDs) > 0 && !slices.Contains(filter.AttemptIDs, last.ID)) {
 			continue
 		}
-		item := engine.BatchItem{Key: pr.Key, Head: pr.Head, AttemptID: pr.Last.ID, Hits: 1, Params: *pr.Last.Params}
+		var params state.ReviewParams
+		if last.Params != nil {
+			params = *last.Params
+		}
+		item := engine.BatchItem{Key: pr.Key, Head: pr.Head, AttemptID: last.ID, Hits: 1, Params: params}
 		switch pr.Key.Number {
 		case 43:
 			item.Status, item.Reason = "verify", "verify"
@@ -383,5 +391,80 @@ func TestBatchRetryReenterAfterPRsLeaveFailedState(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestBatchRetryReenterEmptyInboxWithStoppedHeldCandidate(t *testing.T) {
+	for _, confirmed := range []bool{false, true} {
+		for _, size := range batchRetrySizes {
+			t.Run(fmt.Sprintf("confirmed=%t/%s", confirmed, size.name), func(t *testing.T) {
+				m, f := batchUIFixture(t, "en")
+				m.setup.escaped = true
+				stopped := errorPRView("studio/editor", 41, "run-41")
+				stopped.Last.ErrorClass = policy.ErrClassGitHubTransient
+				stopped.Last.Params = &state.ReviewParams{Model: "local/reviewer"}
+				prior := *stopped.Last
+				held := testAttempt("held-41", "studio/editor", 41, state.OutcomeInterrupted)
+				held.ErrorClass = "batch_stopped_read_held"
+				stopped.Last = &held
+				stopped.Current = &engine.RunStatus{State: "failed", Reason: string(policy.ReasonFailed), LastFailure: &prior}
+				f.prs = []engine.PRView{stopped}
+				f.attempts = []engine.AttemptView{held}
+				if _, err := m.Refresh(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if !batchRetryCandidate(stopped) {
+					t.Fatal("expected stopped-held PR to be a batchRetryCandidate")
+				}
+				if err := m.previewBatch(t.Context(), engine.BatchFilter{AttemptIDs: []string{"run-41"}}); err != nil {
+					t.Fatal(err)
+				}
+				if confirmed {
+					if err := m.confirmBatch(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				m.showBatch(false)
+				wantKey := "batchRetry"
+				if confirmed {
+					wantKey = "batchProgress"
+				}
+				v := ui.NewTester(m.View, size.w, size.h)
+				v.Frame()
+				v.Frame()
+				if err := v.Click(m.Text(wantKey)); err != nil {
+					t.Fatalf("missing reopen button %q: %v (texts=%q)", m.Text(wantKey), err, v.Texts())
+				}
+				v.Frame()
+				if got := m.batchSnapshot(); !got.Open {
+					t.Fatalf("reopen failed: %+v", got)
+				}
+			})
+		}
+	}
+}
+
+func TestBatchRetryReenterClosedPreviewOutsideFailedFilter(t *testing.T) {
+	for _, size := range batchRetrySizes {
+		t.Run(size.name, func(t *testing.T) {
+			m, _ := batchUIFixture(t, "en")
+			m.navigate(navRuns)
+			if err := m.previewBatch(t.Context(), engine.BatchFilter{Repo: "studio/editor"}); err != nil {
+				t.Fatal(err)
+			}
+			previewID := m.batchSnapshot().Preview.ID
+			m.showBatch(false)
+			m.queueFilter = queueFilterAll
+			v := ui.NewTester(m.View, size.w, size.h)
+			v.Frame()
+			v.Frame()
+			if err := v.Click(m.Text("batchRetry")); err != nil {
+				t.Fatalf("missing reopen button outside Failed filter: %v (texts=%q)", err, v.Texts())
+			}
+			v.Frame()
+			if got := m.batchSnapshot(); !got.Open || got.Preview.ID != previewID {
+				t.Fatalf("reopen failed: open=%v id=%q want=%q", got.Open, got.Preview.ID, previewID)
+			}
+		})
 	}
 }

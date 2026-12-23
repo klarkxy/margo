@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
@@ -267,4 +268,104 @@ func TestBatchRetryUnwatchedManualAndStoppedHeldCandidates(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertRetryAllPreview(t, m, f, "manual-fail", "prior-fail")
+}
+
+func TestBatchRetryIncludesFailuresOlderThanSevenDays(t *testing.T) {
+	oldPR := errorPRView("o/r", 15, "old-fail")
+	oldPR.Last.FinishedAt = time.Now().Add(-14 * 24 * time.Hour)
+	oldPR.Current = &engine.RunStatus{State: "failed", Reason: string(policy.ReasonFailed), LastFailure: oldPR.Last}
+	f := &fakeClient{prs: []engine.PRView{oldPR}}
+	m := NewModel(f)
+	if canRetryPR(oldPR) {
+		t.Fatal("expected inbox canRetryPR to exclude >7d error")
+	}
+	if err := m.previewBatch(t.Context(), engine.BatchFilter{AttemptIDs: []string{"old-fail"}}); err != nil {
+		t.Fatal(err)
+	}
+	assertRetryAllPreview(t, m, f, "old-fail")
+	m.cancelBatch()
+	if err := m.RetryAll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertRetryAllPreview(t, m, f, "old-fail")
+}
+
+type failingProgressClient struct {
+	*fakeClient
+	progressErr error
+	stopErr     error
+}
+
+func (f *failingProgressClient) BatchRetryProgress(context.Context, string) (engine.BatchProgress, error) {
+	return engine.BatchProgress{}, f.progressErr
+}
+
+func (f *failingProgressClient) StopBatchRetry(context.Context, string) (engine.BatchProgress, error) {
+	return engine.BatchProgress{}, f.stopErr
+}
+
+func TestBatchRetryNotFoundAndErrorAbandon(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		stop bool
+	}{
+		{"refresh-404", &api.Error{Status: http.StatusNotFound}, false},
+		{"stop-not-found", engine.ErrBatchNotFound, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &failingProgressClient{fakeClient: &fakeClient{prs: batchTestPRs()}, progressErr: tc.err, stopErr: tc.err}
+			m := NewModel(f)
+			ctx := t.Context()
+			if err := m.previewBatch(ctx, engine.BatchFilter{AttemptIDs: []string{"a"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.confirmBatch(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if tc.stop {
+				err = m.stopBatch(ctx)
+			} else {
+				err = m.refreshBatch(ctx)
+			}
+			if err == nil {
+				t.Fatal("expected error from dead batch")
+			}
+			b := m.batchSnapshot()
+			if b.ErrorKey != "batchNotFound" || b.Progress.BatchID != "" || !b.Open {
+				t.Fatalf("not-found state = %+v", b)
+			}
+			if err := m.previewBatch(ctx, engine.BatchFilter{AttemptIDs: []string{"b"}}); err != nil {
+				t.Fatal(err)
+			}
+			if got := m.batchSnapshot(); !got.Open || got.Preview.ID == "" || !slices.Equal(got.Filter.AttemptIDs, []string{"b"}) || got.ErrorKey != "" {
+				t.Fatalf("new preview after not-found = %+v", got)
+			}
+		})
+	}
+	t.Run("generic-error-abandon", func(t *testing.T) {
+		f := &failingProgressClient{fakeClient: &fakeClient{prs: batchTestPRs()}, progressErr: errors.New("backend down")}
+		m := NewModel(f)
+		ctx := t.Context()
+		if err := m.previewBatch(ctx, engine.BatchFilter{AttemptIDs: []string{"a"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.confirmBatch(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.refreshBatch(ctx); err == nil {
+			t.Fatal("expected error")
+		}
+		if b := m.batchSnapshot(); b.ErrorKey != "batchError" || b.Progress.BatchID == "" {
+			t.Fatalf("generic error state = %+v", b)
+		}
+		m.abandonBatch()
+		if err := m.previewBatch(ctx, engine.BatchFilter{AttemptIDs: []string{"b"}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := m.batchSnapshot(); !got.Open || got.Preview.ID == "" || !slices.Equal(got.Filter.AttemptIDs, []string{"b"}) || got.ErrorKey != "" {
+			t.Fatalf("new preview after abandon = %+v", got)
+		}
+	})
 }

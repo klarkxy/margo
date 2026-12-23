@@ -15,29 +15,45 @@ import (
 )
 
 func batchRetryAttemptID(v engine.PRView) string {
-	if v.Action != policy.ActionIdle || v.State != "open" || v.Head == "" || prQueuedOrRetrying(v) {
+	if v.Action != policy.ActionIdle || v.State != "open" || v.Head == "" ||
+		prIsClosed(v) || verifyingPR(v) || v.Running != nil || prQueuedOrRetrying(v) ||
+		v.Reason == policy.ReasonRetryBackoff {
+		return ""
+	}
+	if v.Current != nil && v.Current.State != "failed" {
 		return ""
 	}
 	if v.Reason != policy.ReasonFailed && !(v.Current != nil && v.Current.State == "failed") {
 		return ""
 	}
-	if v.Last != nil && v.Last.ErrorClass == "batch_stopped_read_held" && v.Current != nil && v.Current.State == "failed" && v.Current.LastFailure != nil {
-		last := v.Current.LastFailure
-		if last.ID != "" && strings.EqualFold(last.PR, v.Key.String()) && strings.EqualFold(last.Head, v.Head) &&
-			attemptError(*last) && !publishFailed(*last) &&
-			last.ErrorClass != policy.ErrClassRefused && last.ErrorClass != policy.ErrClassTooLarge {
-			return last.ID
-		}
+	last := v.Last
+	if last != nil && last.ErrorClass == "batch_stopped_read_held" &&
+		v.Current != nil && v.Current.State == "failed" && v.Current.LastFailure != nil {
+		last = v.Current.LastFailure
+	}
+	if last == nil || last.ID == "" || last.FinishedAt.IsZero() ||
+		!strings.EqualFold(last.PR, v.Key.String()) || !strings.EqualFold(last.Head, v.Head) ||
+		!attemptError(*last) || publishFailed(*last) ||
+		last.ErrorClass == policy.ErrClassRefused || last.ErrorClass == policy.ErrClassTooLarge ||
+		last.ErrorClass == policy.ErrClassUnverified || last.ErrorClass == policy.ErrClassCanceled {
 		return ""
 	}
-	if !canRetryPR(v) || v.Last.ID == "" || !strings.EqualFold(v.Last.PR, v.Key.String()) {
-		return ""
-	}
-	return v.Last.ID
+	return last.ID
 }
 
 func batchRetryCandidate(v engine.PRView) bool {
 	return batchRetryAttemptID(v) != ""
+}
+
+func (b batchRetryState) reopenable() bool {
+	return !b.Open && (b.Busy || b.Preview.ID != "" || b.Pending.BatchID != "" || b.Progress.BatchID != "")
+}
+
+func (b batchRetryState) reopenLabelKey() string {
+	if b.Pending.BatchID != "" || b.Progress.BatchID != "" {
+		return "batchProgress"
+	}
+	return "batchRetry"
 }
 
 type batchRetryState struct {
@@ -84,6 +100,15 @@ func (m *Model) cancelBatch() {
 	if b.Pending.BatchID == "" && b.Progress.BatchID == "" {
 		*b = batchRetryState{Busy: b.Busy}
 	}
+}
+
+func (m *Model) abandonBatch() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.batch.Busy {
+		return
+	}
+	m.batch = batchRetryState{Open: m.batch.Open}
 }
 
 func (m *Model) toggleBatch(ids []string, selected bool) {
@@ -283,6 +308,14 @@ func (m *Model) confirmBatch(ctx context.Context) error {
 func (m *Model) refreshBatch(ctx context.Context) error { return m.updateBatchProgress(ctx, false) }
 func (m *Model) stopBatch(ctx context.Context) error    { return m.updateBatchProgress(ctx, true) }
 
+func isBatchNotFound(err error) bool {
+	if errors.Is(err, engine.ErrBatchNotFound) {
+		return true
+	}
+	var e *api.Error
+	return errors.As(err, &e) && e.Status == http.StatusNotFound
+}
+
 func (m *Model) updateBatchProgress(ctx context.Context, stop bool) error {
 	m.mu.Lock()
 	b := &m.batch
@@ -305,6 +338,10 @@ func (m *Model) updateBatchProgress(ctx context.Context, stop bool) error {
 	defer m.mu.Unlock()
 	b.Busy = false
 	if err != nil {
+		if isBatchNotFound(err) {
+			*b = batchRetryState{Open: b.Open, ErrorKey: "batchNotFound"}
+			return err
+		}
 		b.ErrorKey = "batchError"
 		return err
 	}

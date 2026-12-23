@@ -279,6 +279,13 @@ func (m *Model) batchReceipt(c *ui.Context, b batchRetryState) {
 		if uiButtonSmall(c, m.Text("batchStop"), btnDanger).Disabled(b.Busy || p.Stopped).Clicked() {
 			m.Run(m.stopBatch)
 		}
+		if b.ErrorKey != "" {
+			if uiButtonSmall(c, m.Text("batchNew"), btnQuiet).Disabled(b.Busy).Clicked() {
+				m.abandonBatch()
+				m.batchForm = batchFilterForm{}
+				m.runBatchPreview(engine.BatchFilter{})
+			}
+		}
 	})
 }
 

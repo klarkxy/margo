@@ -131,8 +131,8 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 						if m.WBMode() != mode {
 							return
 						}
-						if b := m.batchSnapshot(); !b.Open && (b.Pending.BatchID != "" || b.Progress.BatchID != "") {
-							if uiButtonSmall(c, m.Text("batchProgress"), btnSecondary).AlignSelf(ui.Start).Clicked() {
+						if b := m.batchSnapshot(); b.reopenable() {
+							if uiButtonSmall(c, m.Text(b.reopenLabelKey()), btnSecondary).AlignSelf(ui.Start).Clicked() {
 								m.showBatch(true)
 								c.Invalidate()
 							}

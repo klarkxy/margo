@@ -77,8 +77,8 @@ func (m *Model) runsSidebar(c *ui.Context, attempts []engine.AttemptView, prs []
 			if uiButtonSmall(c, m.Text("batchRetry"), btnSecondary).AlignSelf(ui.Start).Clicked() {
 				m.openBatch(false)
 			}
-		} else if b := m.batchSnapshot(); !b.Open && (b.Pending.BatchID != "" || b.Progress.BatchID != "") {
-			if uiButtonSmall(c, m.Text("batchProgress"), btnSecondary).AlignSelf(ui.Start).Clicked() {
+		} else if b := m.batchSnapshot(); b.reopenable() {
+			if uiButtonSmall(c, m.Text(b.reopenLabelKey()), btnSecondary).AlignSelf(ui.Start).Clicked() {
 				m.showBatch(true)
 				c.Invalidate()
 			}

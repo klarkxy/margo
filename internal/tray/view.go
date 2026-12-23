@@ -838,6 +838,12 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 				filtered = m.sidebarInbox(c, attention, prs, guide)
 				return
 			}
+			if b := m.batchSnapshot(); b.reopenable() {
+				if uiButtonSmall(c, m.Text(b.reopenLabelKey()), btnSecondary).AlignSelf(ui.Start).Clicked() {
+					m.showBatch(true)
+					c.Invalidate()
+				}
+			}
 			query, filter := m.searchQuery, m.filterTab
 			m.searchBox(c, &m.searchQuery, "searchPR", "clearSearch")
 			m.filterTabs(c)
@@ -1077,7 +1083,7 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 		}
 	}
 	batch := m.batchSnapshot()
-	hasActiveBatch := !batch.Open && (batch.Pending.BatchID != "" || batch.Progress.BatchID != "")
+	willRenderFailedRetry := canRetryAll && len(attention) > 0
 	kindCounts := map[AttentionKind]int{}
 	for _, item := range attention {
 		kindCounts[item.Kind]++
@@ -1087,8 +1093,8 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 			if guide != nil {
 				m.setupGuidePrompt(c, guide)
 			}
-			if hasActiveBatch && !canRetryAll {
-				if uiButtonSmall(c, m.Text("batchProgress"), btnSecondary).AlignSelf(ui.Start).Clicked() {
+			if batch.reopenable() && !willRenderFailedRetry {
+				if uiButtonSmall(c, m.Text(batch.reopenLabelKey()), btnSecondary).AlignSelf(ui.Start).Clicked() {
 					m.showBatch(true)
 					c.Invalidate()
 				}
