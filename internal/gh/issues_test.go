@@ -120,3 +120,68 @@ func TestGetIssueRecentDiscussion(t *testing.T) {
 		}
 	}
 }
+
+func TestBodyIssueRefsChineseAndEnglishKeywords(t *testing.T) {
+	body := strings.Join([]string{
+		"关联需求 #101",
+		"相关需求#102",
+		"需求：#103",
+		"修复 #104、#105",
+		"解决 #106",
+		"**需求**: #107",
+		"Part of #205",
+		"Fixes #206, #207, and #208",
+		"Implements #209 and #210",
+		"关联 #301",
+		"相关 #302",
+		"Ref #303",
+		"See #304",
+		"Related to #305",
+		"plain #306",
+		"本 PR 不相关 #307，遗留问题未解决 #308，非需求 #309，已关闭 #310",
+		"修复 https://github.com/o/r/pull/401",
+		"修复 other/r#501",
+		"修复 #99",
+	}, "\n")
+	got := bodyIssueRefs(body, "o", "r", 99)
+	want := []IssueRef{
+		{101, "requirement", "body"},
+		{102, "requirement", "body"},
+		{103, "requirement", "body"},
+		{104, "requirement", "body"},
+		{105, "requirement", "body"},
+		{106, "requirement", "body"},
+		{107, "requirement", "body"},
+		{205, "requirement", "body"},
+		{206, "requirement", "body"},
+		{207, "requirement", "body"},
+		{208, "requirement", "body"},
+		{209, "requirement", "body"},
+		{210, "requirement", "body"},
+		{301, "mention", "body"},
+		{302, "mention", "body"},
+		{303, "mention", "body"},
+		{304, "mention", "body"},
+		{305, "mention", "body"},
+		{306, "mention", "body"},
+		{307, "mention", "body"},
+		{308, "mention", "body"},
+		{309, "mention", "body"},
+		{310, "mention", "body"},
+		{401, "related PR", "body"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got=%+v\nwant=%+v", got, want)
+	}
+}
+
+func TestDiscoverIssuesWeakMentionsDoNotCrowdOutFixes(t *testing.T) {
+	client := issueTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}`)
+	})
+	body := "See #1 Ref #2 Related #3 关联 #4 相关 #5 See #6 Ref #7 Related #8 关联 #9 相关 #10 See #11 Ref #12\nFixes #50"
+	refs, warn := client.DiscoverIssues(context.Background(), "o", "r", 99, body)
+	if len(refs) != 12 || refs[0].Number != 50 || refs[0].Relation != "requirement" || !strings.Contains(warn, "12") {
+		t.Fatalf("refs=%+v warn=%q", refs, warn)
+	}
+}

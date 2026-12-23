@@ -1137,6 +1137,9 @@ func TestFollowupAcceptanceFourScenariosMetrics(t *testing.T) {
 		defer llmServer.Close()
 
 		cfg := acceptanceLLMConfig(llmServer.URL, false, nil)
+		// lock.go is a concurrency-sensitive file that bypasses survey's fast path;
+		// exercise single-group mode directly here to measure the 2-turn read_discussion flow.
+		cfg.Plan = "groups"
 		ghClient := &gh.Client{BaseURL: ghServer.URL, HTTP: ghServer.Client(), User: "me"}
 		execStart := time.Now()
 		res, err := runner.PreparePRReview(t.Context(), runner.Deps{

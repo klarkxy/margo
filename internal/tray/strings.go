@@ -516,6 +516,8 @@ var stringTable = map[string]map[string]string{
 		"qInterval":               "轮询间隔",
 		"qKeepDays":               "日志保留天数",
 		"qAllJobs":                "全部",
+		"qRunning":                "执行中",
+		"qWaiting":                "等待中",
 		"qDone":                   "已完成",
 		"outcomeTimedOut":         "超时",
 		"outcomeSuperseded":       "已被替代",

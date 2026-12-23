@@ -175,30 +175,35 @@ func TestFastPathSingleGroupPropagatesAndCheckpointsAssessment(t *testing.T) {
 		Base:    "base",
 		Head:    "head",
 		Diff:    &diff.Set{Files: []*diff.File{file}},
-		Prior:   []source.PriorFinding{{Finding: finding.Finding{ID: "p1", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "x.go", StartLine: 1, EndLine: 1, Title: "old"}}},
 	}
 	cpStore := NewCheckpointStore(t.TempDir())
-	failRecheck := true
+	failTurn2 := true
 	var mu sync.Mutex
 	reviewerCalls := 0
 	missingAssessmentPrompt := false
 
 	streamer := &routedTestStreamer{
-		handler: func(_ int, req llm.Request) ([]llm.Event, error) {
-			last := req.Messages[len(req.Messages)-1].Parts
-			prompt := last[len(last)-1].Text
-			if strings.Contains(prompt, "recheck previously reported findings") {
-				if failRecheck {
-					return nil, &llm.HTTPError{StatusCode: 401, Body: "unauthorized"}
-				}
-				return terminalEvents("", `{"rechecks":[{"id":"p1","status":"resolved","note":"fixed"}]}`), nil
-			}
+		handler: func(call int, req llm.Request) ([]llm.Event, error) {
+			first := req.Messages[0].Parts
+			prompt := first[len(first)-1].Text
 			mu.Lock()
 			if !strings.Contains(prompt, `"assessment"`) {
 				missingAssessmentPrompt = true
 			}
 			reviewerCalls++
+			shouldFail := failTurn2
 			mu.Unlock()
+			if call == 1 {
+				return []llm.Event{
+					{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "r1", Name: "read_file"}},
+					{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: `{"path":"x.go"}`}},
+					{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
+					{Kind: llm.EventDone, StopReason: "tool_use"},
+				}, nil
+			}
+			if shouldFail {
+				return nil, &llm.HTTPError{StatusCode: 401, Body: "unauthorized"}
+			}
 			return terminalEvents("", `{
 				"assessment": {
 					"verdict": "approved",
@@ -220,10 +225,10 @@ func TestFastPathSingleGroupPropagatesAndCheckpointsAssessment(t *testing.T) {
 		RetryIncomplete: true,
 	})
 	if err == nil {
-		t.Fatal("expected retryable recheck failure")
+		t.Fatal("expected retryable failure on turn 2")
 	}
 
-	failRecheck = false
+	failTurn2 = false
 	res, err := Run(context.Background(), Options{
 		Input:       input,
 		Client:      streamer,
@@ -238,11 +243,70 @@ func TestFastPathSingleGroupPropagatesAndCheckpointsAssessment(t *testing.T) {
 	if missingAssessmentPrompt {
 		t.Fatal("fastPath single-group prompt missed assessment instructions")
 	}
-	if reviewerCalls != 1 {
-		t.Fatalf("expected reviewer-g1 to restore from checkpoint, got %d calls", reviewerCalls)
+	if reviewerCalls != 3 {
+		t.Fatalf("expected 3 total calls (turn1 + failed turn2 + resumed turn2), got %d", reviewerCalls)
 	}
 	if res.Assessment == nil || res.Assessment.Verdict != finding.AssessmentApproved || res.Assessment.Direction != "" {
 		t.Fatalf("unexpected fastPath Assessment: %+v", res.Assessment)
+	}
+}
+
+func TestIncrementalPriorFindingsBypassFastPath(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x.go"), []byte("package x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file := &diff.File{
+		Path:   "x.go",
+		Status: diff.StatusModified,
+		Added:  3,
+		Hunks: []*diff.Hunk{{
+			HeadStart: 1,
+			HeadCount: 1,
+			Lines:     []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}},
+		}},
+	}
+	input := &source.ReviewInput{
+		Mode:    source.ModePR,
+		RepoDir: dir,
+		MainDir: dir,
+		Base:    "base",
+		Head:    "head",
+		Diff:    &diff.Set{Files: []*diff.File{file}},
+		Prior:   []source.PriorFinding{{Finding: finding.Finding{ID: "p1", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "x.go", StartLine: 1, EndLine: 1, Title: "old"}}},
+	}
+	var mu sync.Mutex
+	var sawSurvey, sawPlanner bool
+	streamer := &routedTestStreamer{
+		handler: func(_ int, req llm.Request) ([]llm.Event, error) {
+			last := req.Messages[len(req.Messages)-1].Parts
+			prompt := last[len(last)-1].Text
+			switch {
+			case strings.Contains(prompt, "recheck previously reported findings"):
+				return terminalEvents("", `{"rechecks":[{"id":"p1","status":"resolved","note":"fixed"}]}`), nil
+			case strings.Contains(prompt, "survey the change"):
+				mu.Lock()
+				sawSurvey = true
+				mu.Unlock()
+				return terminalEvents("", "1. Purpose\nFix prior bug."), nil
+			case strings.Contains(prompt, "plan the review"):
+				mu.Lock()
+				sawPlanner = true
+				mu.Unlock()
+				return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"Checked x.go.","direction":""},"directions":[{"name":"fix","focus":"check fix","questions":["fixed?"]}]}`), nil
+			case strings.Contains(prompt, "review direction 1"):
+				return terminalEvents("", `{"findings":[]}`), nil
+			default:
+				return nil, errors.New("unexpected prompt: " + prompt)
+			}
+		},
+	}
+	res, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "m1", Plan: "survey", Language: "en"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !sawSurvey || !sawPlanner {
+		t.Fatalf("expected prior open findings to bypass fast path into survey+planner, sawSurvey=%v sawPlanner=%v agents=%+v", sawSurvey, sawPlanner, res.Agents)
 	}
 }
 
@@ -333,6 +397,12 @@ func TestPlanAndSingleGroupReviewTasksRenderCleanly(t *testing.T) {
 	}
 	if !strings.Contains(planPrompt, "Simplified Chinese") || !strings.Contains(singleGroupPrompt, "Simplified Chinese") {
 		t.Fatal("expected Simplified Chinese language instruction in assessment tasks")
+	}
+	if !strings.Contains(planPrompt, "never refer to downstream reviewers") {
+		t.Fatal("PlanTask missing user-facing assessment guard against pipeline handoff prose")
+	}
+	if !strings.Contains(singleGroupPrompt, "BEFORE deciding any overall verdict or assessment") {
+		t.Fatal("single-group ReviewTask missing adversarial-first instruction")
 	}
 	if strings.Contains(multiGroupPrompt, `"assessment"`) {
 		t.Fatal("multi-group ReviewTask must not request assessment")

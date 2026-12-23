@@ -121,3 +121,92 @@ func TestQueueCurrentCountsIgnoreHistory(t *testing.T) {
 		t.Fatal("legacy service inferred a decision from history")
 	}
 }
+
+func TestQueueRunningAndWaitingFilterSeparation(t *testing.T) {
+	runningAttempt := testRunningAttempt("run-1", "o/r", 1)
+	runningPR := testPRView("o/r", 1)
+	runningPR.Title = "Running review PR"
+	runningPR.Running = &runningAttempt
+	runningPR.Current = &engine.RunStatus{State: "running", Latest: &runningAttempt, Attempts: 1}
+
+	waitingStates := []struct {
+		num   int
+		state string
+		title string
+	}{
+		{2, "candidate", "Candidate queued PR"},
+		{3, "ci", "Waiting CI PR"},
+		{4, "verify", "Waiting verify PR"},
+		{5, "github", "Waiting GitHub PR"},
+		{6, "retry", "Waiting retry PR"},
+	}
+	prs := []engine.PRView{runningPR}
+	for _, w := range waitingStates {
+		pr := testPRView("o/r", w.num)
+		pr.Title = w.title
+		pr.Current = &engine.RunStatus{State: w.state}
+		prs = append(prs, pr)
+	}
+	failedPR := errorPRView("o/r", 7, "fail-7")
+	failedPR.Title = "Failed PR"
+	failedPR.Current = &engine.RunStatus{State: "failed", Latest: failedPR.Last, LastFailure: failedPR.Last}
+	donePR := testPRView("o/r", 8)
+	donePR.Title = "Done PR"
+	donePR.Current = &engine.RunStatus{State: "done"}
+	prs = append(prs, failedPR, donePR)
+
+	if got := activeRunCount(nil, prs); got != 1+len(waitingStates) {
+		t.Fatalf("activeRunCount = %d, want %d", got, 1+len(waitingStates))
+	}
+
+	for _, lang := range []string{"zh", "en", "ja"} {
+		t.Run(lang, func(t *testing.T) {
+			m := &Model{online: true, status: api.Status{Language: lang}}
+			list := func(c *ui.Context) {
+				ui.Column(c).Fill().Children(func() { m.jobsQueue(c, nil, prs, nil, nil) })
+			}
+			v := ui.NewTester(list, 360, 750)
+			for _, key := range []string{"qAllJobs", "qRunning", "qWaiting", "filterError", "qDone"} {
+				visibleLabel(t, v, m.Text(key), 360, 750)
+			}
+
+			if err := v.Click(m.Text("qRunning")); err != nil {
+				t.Fatalf("click running filter: %v; texts=%q", err, v.Texts())
+			}
+			v.Frame()
+			if m.queueFilter != queueFilterRunning {
+				t.Fatalf("queueFilter = %d, want %d", m.queueFilter, queueFilterRunning)
+			}
+			if !v.HasText(runningPR.Title) {
+				t.Fatalf("running filter missing running PR: %q", v.Texts())
+			}
+			for _, w := range waitingStates {
+				if v.HasText(w.title) {
+					t.Fatalf("running filter leaked waiting state %q: %q", w.state, v.Texts())
+				}
+			}
+			if v.HasText(failedPR.Title) || v.HasText(donePR.Title) {
+				t.Fatalf("running filter leaked terminal PR: %q", v.Texts())
+			}
+
+			if err := v.Click(m.Text("qWaiting")); err != nil {
+				t.Fatalf("click waiting filter: %v; texts=%q", err, v.Texts())
+			}
+			v.Frame()
+			if m.queueFilter != queueFilterWaiting {
+				t.Fatalf("queueFilter = %d, want %d", m.queueFilter, queueFilterWaiting)
+			}
+			if v.HasText(runningPR.Title) {
+				t.Fatalf("waiting filter leaked running PR: %q", v.Texts())
+			}
+			for _, w := range waitingStates {
+				if !v.HasText(w.title) {
+					t.Fatalf("waiting filter missing %q PR: %q", w.state, v.Texts())
+				}
+			}
+			if v.HasText(failedPR.Title) || v.HasText(donePR.Title) {
+				t.Fatalf("waiting filter leaked terminal PR: %q", v.Texts())
+			}
+		})
+	}
+}

@@ -90,7 +90,7 @@ func TestLinkedIssuesSnapshot(t *testing.T) {
 	}
 	input := &source.ReviewInput{Mode: source.ModePR, PR: pr, Diff: &diff.Set{}}
 	got := review.BuildCommon(input, "en").Change
-	for _, want := range []string{"#42 [closing]", "keep this requirement", "80 comments", "discussion not loaded (permission denied)", "#1 [related PR]", "#2 [mention]", "metadata, body and discussion not loaded (permission denied)", "#3 [mention]"} {
+	for _, want := range []string{"#42 [closing]", "keep this requirement", "80 comments", "discussion not loaded (permission denied)", "#1 [related PR]", "body omitted from catalog (use read_discussion kind=body)", "#2 [mention]", "metadata, body and discussion not loaded (permission denied)", "#3 [mention]"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in %s", want, got)
 		}
