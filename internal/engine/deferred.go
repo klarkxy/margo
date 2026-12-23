@@ -168,7 +168,7 @@ func (e *Engine) deferAutoPost(pr *prState, attemptID, draftID, head string, tri
 
 func (e *Engine) queueDeferred(pr *prState, attemptID, draftID, head string, trigger policy.Trigger, pub state.Publication) {
 	reason := pub.Reason
-	if trigger != policy.TriggerWatch || !e.cfg.EffectiveAutoPost(pr.key.FullName()) {
+	if trigger != policy.TriggerWatch || !e.effectiveAutoPostForPR(pr) {
 		if trigger != policy.TriggerWatch {
 			reason = string(policy.ReasonManualRequest)
 		} else {
@@ -258,7 +258,7 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		}
 		// An emergency stop or an account switch disables auto-post for
 		// good. Queued drafts must not come back when it is re-enabled.
-		if !e.cfg.EffectiveAutoPost(d.key.FullName()) {
+		if !e.cfg.AnyAutoPostEnabled() || (!e.cfg.EffectiveAutoPost(d.key.FullName()) && !e.cfg.HasAnyRouteAutoPostEnabled()) {
 			e.abandonDeferred(pr, id, d, ReasonAutoPostDisabled)
 			continue
 		}

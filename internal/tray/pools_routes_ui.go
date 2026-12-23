@@ -77,16 +77,7 @@ func clonePoolsMap(src map[string]store.PoolConfig) map[string]store.PoolConfig 
 }
 
 func cloneRoutesSlice(src []store.RouteConfig) []store.RouteConfig {
-	if src == nil {
-		return nil
-	}
-	out := make([]store.RouteConfig, len(src))
-	for i, r := range src {
-		r.Repos = slices.Clone(r.Repos)
-		r.Authors = slices.Clone(r.Authors)
-		out[i] = r
-	}
-	return out
+	return store.CloneRoutes(src)
 }
 
 func (m *Model) getModelProtocolOverride(fullSelection, bareModelID string) string {
@@ -520,12 +511,16 @@ func (m *Model) saveNewRouteDraft() bool {
 	m.cfgForm.NewRouteName = ""
 	m.cfgForm.NewRouteRepos = ""
 	m.cfgForm.NewRouteAuthors = ""
+	m.cfgForm.NewRouteWho = nil
+	m.cfgForm.NewRouteAction = store.RouteActionReview
+	m.cfgForm.NewRouteAutoPost = nil
 	m.cfgForm.NewRouteModel = ""
 	m.cfgForm.NewRouteIntensity = ""
 	m.cfgForm.NewRouteEffort = ""
 	m.routeAddOpen = false
 	delete(m.routeEditing, "route-new:advanced")
 	delete(m.routeEditing, "route-new:inspect")
+	delete(m.routeEditing, "route-new:model-opts")
 	m.stageConfigEdit()
 	return true
 }
@@ -589,6 +584,17 @@ func (m *Model) localizedAuthorToken(token string) string {
 }
 
 func (m *Model) routeSummary(route store.RouteConfig) string {
+	var parts []string
+	if route.Action != "" {
+		parts = append(parts, m.ruleActionLabel(route.Action))
+	}
+	if len(route.Who) > 0 {
+		whoLabels := make([]string, 0, len(route.Who))
+		for _, w := range route.Who {
+			whoLabels = append(whoLabels, m.ruleWhoTokenLabel(w))
+		}
+		parts = append(parts, m.Text("ruleWhoLabel")+"："+strings.Join(whoLabels, ", "))
+	}
 	reposSummary := strings.Join(route.Repos, ", ")
 	if reposSummary == "" {
 		reposSummary = m.Text("routeAllRepos")
@@ -602,7 +608,17 @@ func (m *Model) routeSummary(route store.RouteConfig) string {
 		authorsSummary = m.Text("routeAllAuthors")
 	}
 	summaryLine := fmt.Sprintf(m.Text("routeSummaryFormat"), m.Text("routeSummaryRepos"), reposSummary, m.Text("routeSummaryAuthors"), authorsSummary)
+	if len(parts) > 0 {
+		summaryLine = strings.Join(parts, " · ") + " · " + summaryLine
+	}
 	var overrides []string
+	if route.AutoPost != nil {
+		if *route.AutoPost {
+			overrides = append(overrides, m.Text("ruleAutoPostOn"))
+		} else {
+			overrides = append(overrides, m.Text("ruleAutoPostOff"))
+		}
+	}
 	if route.Model != "" {
 		overrides = append(overrides, m.Text("runPreviewModel")+" "+route.Model)
 	}
@@ -838,6 +854,44 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 			return
 		}
 		ui.Text(c, m.routeMatches()).FontSize(12.5).Bold().TextColor(pal.Accent)
+		if cfg, cerr := m.cfgForm.toConfig(m.cfgBase); cerr == nil {
+			cfg.Routes = m.previewRoutes(cfg.Routes)
+			s := previewScope(cfg, m.sampleScope())
+			me := strings.TrimSpace(m.discoverySnapshot().inventory.Login)
+			if me == "" {
+				me = strings.TrimSpace(cfg.GitHub.User)
+			}
+			ctx := store.RouteContext{
+				RepoName:          s.RepoName,
+				Author:            s.Author,
+				AuthorAssociation: s.AuthorAssociation,
+				Me:                me,
+				ReviewersKnown:    me != "",
+			}
+			eval := store.EvaluateReviewRules(store.EffectiveRoutes(cfg), ctx)
+			decisionText := m.Text("prNoRuleMatched")
+			if eval.State == store.RuleEvalMatched {
+				name := strings.TrimSpace(eval.Route.Name)
+				if name == "" {
+					name = fmt.Sprintf("routes[%d]", eval.Index)
+				}
+				decisionText = fmt.Sprintf("#%d %s · %s", eval.Index+1, name, m.ruleActionLabel(eval.Action))
+			}
+			apOn, apSrc := cfg.EffectiveAutoPostFor(ctx)
+			apVal := m.Text("ruleAutoPostOff")
+			if apOn {
+				apVal = m.Text("ruleAutoPostOn")
+			}
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, m.Text("ruleDecisionCol")).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106)
+				ui.Text(c, decisionText).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0)
+			})
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, m.Text("ruleAutoPostCol")).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106)
+				ui.Text(c, apVal).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0)
+				ui.Text(c, m.localizedResolutionSource(strings.TrimSuffix(apSrc, ".auto_post"))).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(38)
+			})
+		}
 		m.routeMoveControls(c, pal)
 		m.routeComparison(c, pal, resolved)
 		for _, row := range m.runPreviewRows(resolved) {
@@ -985,6 +1039,9 @@ func (m *Model) routeInspectPanel(c *ui.Context, pal palette, choices routeChoic
 }
 
 func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
+	m.ensureRulePreview()
+	ruleHits, unmatchedOpen, hasHits := m.ruleLiveHitCounts()
+
 	ui.Column(c).
 		FillWidth().
 		Padding(14, 16, 14, 16).
@@ -994,26 +1051,28 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 		}).
 		Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				ui.Text(c, m.Text("routesSectionTitle")).FontSize(13.5).Bold().TextColor(pal.Text)
+				ui.Text(c, m.Text("rulesSectionTitleNew")).FontSize(13.5).Bold().TextColor(pal.Text)
 				ui.Spacer(c)
 				if !m.previewOpen && uiButtonSmall(c, m.Text("routeTry"), btnSecondary).Clicked() {
 					m.previewOpen = true
 					m.previewDetails = false
 				}
-				if uiButtonSmall(c, "+ "+m.Text("routeAddToggle"), btnSecondary).Clicked() {
+				if uiButtonSmall(c, "+ "+m.Text("ruleAddToggleNew"), btnPrimary).Clicked() {
 					m.routeAddOpen = !m.routeAddOpen
+					if m.routeAddOpen && m.cfgForm.NewRouteAction == "" && !routeHasOverrides(m.cfgForm.newRouteDraft()) {
+						m.cfgForm.NewRouteAction = store.RouteActionReview
+					}
 					if !m.routeAddOpen {
 						delete(m.routeEditing, "route-new:advanced")
 						delete(m.routeEditing, "route-new:inspect")
+						delete(m.routeEditing, "route-new:model-opts")
 					}
 				}
 			})
-			if len(m.cfgForm.Routes) > 0 || m.routeAddOpen {
-				ui.Text(c, m.Text("routesSectionHint")).FontSize(12).TextColor(pal.TextMuted)
-			}
+			ui.Text(c, m.Text("rulesSectionHintNew")).FontSize(12).TextColor(pal.TextMuted)
 
 			if len(m.cfgForm.Routes) == 0 && !m.routeAddOpen {
-				ui.Text(c, m.Text("routesEmpty")).FontSize(12).TextColor(pal.TextMuted)
+				ui.Text(c, m.Text("rulesEmptyNew")).FontSize(12).TextColor(pal.Warning)
 			}
 
 			var choices routeChoices
@@ -1027,14 +1086,32 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 				route := &m.cfgForm.Routes[idx]
 				editKey := fmt.Sprintf("route-edit:%d", idx)
 				editing := m.routeEditing[editKey]
+				modelOptsKey := editKey + ":model-opts"
+				hasModelOpts := route.Model != "" || route.Effort != "" || route.Intensity != "" || route.Plan != "" || route.Timeout != ""
+				modelOptsOpen := m.routeEditing[modelOptsKey] || hasModelOpts
 
-				ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(7).Background(pal.SurfaceMuted).Radius(6).Children(func() {
+				ui.Column(c).Key(fmt.Sprintf("rule-card:%d", idx)).FillWidth().Padding(10, 12, 10, 12).Gap(7).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 					title := strings.TrimSpace(route.Name)
 					if title == "" {
 						title = fmt.Sprintf("routes[%d]", idx)
 					}
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-						ui.Text(c, fmt.Sprintf("#%d %s", idx+1, title)).FontSize(12).Bold().TextColor(pal.Text).MaxWidthPercent(100).MaxLines(2).Ellipsis("...")
+						ui.Text(c, fmt.Sprintf("#%d %s", idx+1, title)).FontSize(13).Bold().TextColor(pal.Text).MaxWidthPercent(100).MaxLines(2).Ellipsis("...")
+						uiBadge(c, m.ruleActionLabel(route.Action), m.ruleActionTone(route.Action))
+						if route.AutoPost != nil {
+							if *route.AutoPost {
+								uiBadge(c, m.Text("ruleAutoPostOn"), toneWarning)
+							} else {
+								uiBadge(c, m.Text("ruleAutoPostOff"), toneNeutral)
+							}
+						}
+						if hasHits && idx < len(ruleHits) {
+							hitTone := toneNeutral
+							if ruleHits[idx] > 0 {
+								hitTone = toneInfo
+							}
+							uiBadge(c, fmt.Sprintf(m.Text("ruleHitsOpenPRs"), ruleHits[idx]), hitTone)
+						}
 						ui.Spacer(c)
 						if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s #%d", m.Text("poolMoveUp"), idx+1)).Clicked() {
 							moveFrom, moveTo = idx, idx-1
@@ -1055,6 +1132,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 								delete(m.routeEditing, editKey)
 								delete(m.routeEditing, editKey+":advanced")
 								delete(m.routeEditing, editKey+":inspect")
+								delete(m.routeEditing, modelOptsKey)
 							} else {
 								m.routeEditing[editKey] = true
 							}
@@ -1064,18 +1142,29 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 						}
 					})
 
-					ui.Text(c, m.routeSummary(*route)).FontSize(12).TextColor(pal.Text)
-
+					if !editing {
+						m.renderRuleConditionChips(c, pal, *route)
+					}
 					m.routeWarning(c, pal, *route)
 					m.routeNotices(c, pal, idx, *route)
 					if editing {
 						if uiField(c, m.Text("routeNameLabel"), &route.Name, "external-contributors").Changed() {
 							m.stageConfigEdit()
 						}
+						m.ruleActionAndAutoPostEditor(c, pal, fmt.Sprintf("route:%d", idx), &route.Action, &route.AutoPost, true)
 						ui.Text(c, m.Text("routeEditMatchSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
+						m.ruleWhoEditor(c, pal, &route.Who, true)
 						m.routeConditions(c, editKey, route, false, choices)
-						ui.Text(c, m.Text("routeEditOverrideSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
-						m.routeOverridesEditor(c, pal, fmt.Sprintf("route:%d", idx), &route.Model, &route.Intensity, &route.Effort, true)
+						m.ruleRoleChipsEditor(c, pal, &route.Authors, false)
+						if uiDisclosure(c, m.Text("ruleModelOptions"), modelOptsOpen).Clicked() {
+							if m.routeEditing == nil {
+								m.routeEditing = map[string]bool{}
+							}
+							m.routeEditing[modelOptsKey] = !modelOptsOpen
+						}
+						if modelOptsOpen {
+							m.routeOverridesEditor(c, pal, fmt.Sprintf("route:%d", idx), &route.Model, &route.Intensity, &route.Effort, true)
+						}
 						ui.Text(c, m.Text("routeEditImpactSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
 						if m.routeInspectOpen(c, editKey, fmt.Sprintf("%s #%d", m.Text("routeInspectToggle"), idx+1)) {
 							m.routeInspectPanel(c, pal, choices)
@@ -1094,16 +1183,31 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 			}
 
 			if m.routeAddOpen {
-				ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
+				ui.Column(c).Key("rule-card:new").FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 					r := m.cfgForm.newRouteDraft()
 					if uiField(c, m.Text("routeNameLabel"), &m.cfgForm.NewRouteName, r.Name).Changed() {
 						m.cfgEditRev++
 					}
+					m.ruleActionAndAutoPostEditor(c, pal, "route-new", &m.cfgForm.NewRouteAction, &m.cfgForm.NewRouteAutoPost, false)
 					ui.Text(c, m.Text("routeEditMatchSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
+					m.ruleWhoEditor(c, pal, &m.cfgForm.NewRouteWho, false)
 					m.routeConditions(c, "route-new", &r, true, choices)
+					m.ruleRoleChipsEditor(c, pal, &r.Authors, true)
+					r = m.cfgForm.newRouteDraft()
 					m.routeWarning(c, pal, r)
-					ui.Text(c, m.Text("routeEditOverrideSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
-					m.routeOverridesEditor(c, pal, "route-new", &m.cfgForm.NewRouteModel, &m.cfgForm.NewRouteIntensity, &m.cfgForm.NewRouteEffort, false)
+					newModelOptsOpen := m.routeEditing["route-new:model-opts"] || m.cfgForm.NewRouteModel != "" || m.cfgForm.NewRouteIntensity != "" || m.cfgForm.NewRouteEffort != ""
+					if uiDisclosure(c, m.Text("ruleModelOptions"), newModelOptsOpen).Clicked() {
+						if m.routeEditing == nil {
+							m.routeEditing = map[string]bool{}
+						}
+						m.routeEditing["route-new:model-opts"] = !newModelOptsOpen
+					}
+					if newModelOptsOpen {
+						m.routeOverridesEditor(c, pal, "route-new", &m.cfgForm.NewRouteModel, &m.cfgForm.NewRouteIntensity, &m.cfgForm.NewRouteEffort, false)
+					}
+					if hasHits && len(ruleHits) > len(m.cfgForm.Routes) {
+						uiBadge(c, fmt.Sprintf(m.Text("ruleHitsOpenPRs"), ruleHits[len(m.cfgForm.Routes)]), toneInfo)
+					}
 					ui.Text(c, m.Text("routeEditImpactSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
 					if m.routeInspectOpen(c, "route-new", m.Text("routeInspectToggle")) {
 						m.routeInspectPanel(c, pal, choices)
@@ -1114,18 +1218,26 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 							m.routeAddOpen = false
 							delete(m.routeEditing, "route-new:advanced")
 							delete(m.routeEditing, "route-new:inspect")
+							delete(m.routeEditing, "route-new:model-opts")
 							m.cfgForm.NewRouteName = ""
 							m.cfgForm.NewRouteRepos = ""
 							m.cfgForm.NewRouteAuthors = ""
+							m.cfgForm.NewRouteWho = nil
+							m.cfgForm.NewRouteAction = store.RouteActionReview
+							m.cfgForm.NewRouteAutoPost = nil
 							m.cfgForm.NewRouteModel = ""
 							m.cfgForm.NewRouteIntensity = ""
 							m.cfgForm.NewRouteEffort = ""
 						}
-						if uiButtonSmall(c, "+ "+m.Text("routeCreateBtn"), btnPrimary).Disabled(!routeHasOverrides(r)).Clicked() {
+						if uiButtonSmall(c, "+ "+m.Text("ruleCreateBtnNew"), btnPrimary).Disabled(!routeHasOverrides(r)).Clicked() {
 							m.saveNewRouteDraft()
 						}
 					})
 				})
+			}
+
+			if hasHits && unmatchedOpen > 0 {
+				ui.Text(c, fmt.Sprintf(m.Text("ruleUnmatchedOpenPRs"), unmatchedOpen)).FontSize(12).TextColor(pal.TextMuted)
 			}
 		})
 }

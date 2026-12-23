@@ -349,8 +349,8 @@ func (m *Model) modeLabel(mode string) string {
 		return m.Text("repoWatchInclude")
 	case store.RepoWatchExclude:
 		return m.Text("repoWatchExclude")
-	case store.RepoWatchInherit:
-		return m.Text("repoWatchInherit")
+	case "":
+		return m.Text("repoOwnerDiscoveredMode")
 	default:
 		return m.Text("discovery_config_conflict")
 	}
@@ -402,11 +402,17 @@ func (m *Model) repoOverrideSummary(repo store.RepoConfig) string {
 }
 
 func (m *Model) undoMode(row repoRow, mode string) {
+	if mode == "" {
+		if store.FindRepo(m.cfgBase, row.Name) == nil && row.Index >= 0 && !m.cfgForm.Repos[row.Index].HasReviewOverrides() {
+			m.deleteRepoRule(row.Index)
+		} else if row.Index >= 0 {
+			m.cfgForm.Repos[row.Index].SetWatchMode(store.RepoWatchInclude)
+		}
+		m.stageConfigEdit()
+		return
+	}
 	repo := m.ensureRepoConfig(row)
 	repo.SetWatchMode(mode)
-	if mode == store.RepoWatchInherit && store.FindRepo(m.cfgBase, row.Name) == nil && !repo.HasReviewOverrides() && row.Index >= 0 {
-		m.deleteRepoRule(row.Index)
-	}
 	m.stageConfigEdit()
 }
 
@@ -434,8 +440,8 @@ func (m *Model) inventoryDetails(c *ui.Context, pal palette, r api.WatchRepo) {
 	}
 	line(fmt.Sprintf(m.Text("repoAccessOperations"), m.Text("repoAccess_"+orDefault(r.ReadPulls, "undetermined")), m.Text("repoAccess_"+orDefault(r.WriteReview, "undetermined"))))
 	line(m.scanProgress(r, m.discoverySnapshot()))
-	if r.InScope && !scanDenied(r) && uiButtonSmall(c, m.Text("repoScopeTab"), btnQuiet).AlignSelf(ui.Start).Clicked() {
-		m.openRepoSettings(r.Name, reposScope)
+	if r.InScope && !scanDenied(r) && uiButtonSmall(c, m.Text("pickerEditScope"), btnQuiet).AlignSelf(ui.Start).Clicked() {
+		m.openRepoSettings(r.Name, reposRoutes)
 	}
 	if r.ErrorCode != nil {
 		ui.Text(c, m.discoveryReadError(*r.ErrorCode)).FontSize(12).TextColor(pal.Danger)
@@ -560,7 +566,7 @@ func (m *Model) repoActionDialog(c *ui.Context) {
 			} else {
 				ui.Text(c, m.Text("discoveryLose")).TextColor(pal.Danger)
 				reason := m.inheritedRepoReason(strings.TrimSpace(repo.Name))
-				impact := m.repoWatchImpact(repo.Name, store.RepoWatchInherit, reason)
+				impact := m.repoWatchImpact(repo.Name, "", reason)
 				if reason == "pending_discovery" {
 					impact = m.Text("repoRemovalInherit")
 				}

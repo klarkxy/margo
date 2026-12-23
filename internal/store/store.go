@@ -69,7 +69,6 @@ func ValidateProviders(providers []ProviderConfig) error {
 }
 
 const (
-	RepoWatchInherit = "inherit"
 	RepoWatchInclude = "include"
 	RepoWatchExclude = "exclude"
 )
@@ -142,44 +141,26 @@ func EqualRepoConfig(a, b RepoConfig) bool {
 
 func (r RepoConfig) EffectiveWatchMode() string {
 	switch strings.ToLower(strings.TrimSpace(r.WatchMode)) {
-	case RepoWatchInclude:
-		return RepoWatchInclude
 	case RepoWatchExclude:
 		return RepoWatchExclude
-	case RepoWatchInherit:
-		return RepoWatchInherit
 	default:
-		if r.Watch {
-			return RepoWatchInclude
-		}
-		return RepoWatchInherit
+		return RepoWatchInclude
 	}
 }
 
 func (r *RepoConfig) SetWatchMode(mode string) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case RepoWatchInclude:
-		r.Watch = true
-		r.WatchMode = RepoWatchInclude
 	case RepoWatchExclude:
 		r.Watch = false
 		r.WatchMode = RepoWatchExclude
 	default:
-		r.Watch = false
-		r.WatchMode = ""
+		r.Watch = true
+		r.WatchMode = RepoWatchInclude
 	}
 }
 
-func (r RepoConfig) EffectivelyWatched(watch WatchConfig) bool {
-	switch r.EffectiveWatchMode() {
-	case RepoWatchInclude:
-		return true
-	case RepoWatchExclude:
-		return false
-	default:
-		owner, repoName, ok := strings.Cut(strings.TrimSpace(r.Name), "/")
-		return ok && owner != "" && repoName != "" && !strings.Contains(repoName, "/") && watch.HasOwner(owner)
-	}
+func (r RepoConfig) EffectivelyWatched(_ WatchConfig) bool {
+	return r.EffectiveWatchMode() == RepoWatchInclude
 }
 
 type PersonConfig struct {
@@ -205,8 +186,8 @@ type WatchLimitsConfig struct {
 
 type WatchConfig struct {
 	Interval      string            `json:"interval"`
-	Who           string            `json:"who"`
-	Authors       []string          `json:"authors"`
+	Who           string            `json:"who,omitempty"`
+	Authors       []string          `json:"authors,omitempty"`
 	Debounce      string            `json:"debounce"`
 	MaxJobs       int               `json:"max_jobs"`
 	JobTimeout    string            `json:"job_timeout"`
@@ -376,6 +357,50 @@ func (c Config) EffectiveAutoPost(repoName string) bool {
 	return c.Watch.AutoPost
 }
 
+// EffectiveAutoPostFor resolves auto-post with precedence:
+// rule auto_post > repo auto_post > global watch.auto_post.
+// Only rules up to and including the deciding action rule apply so a lower-priority
+// fallback rule never leaks auto_post into PRs matched by an earlier rule.
+func (c Config) EffectiveAutoPostFor(ctx RouteContext) (bool, string) {
+	routes := EffectiveRoutes(c)
+	decision := EvaluateReviewRules(routes, ctx)
+	limit := len(routes)
+	if decision.State == RuleEvalMatched && decision.Index >= 0 {
+		limit = decision.Index + 1
+	}
+	for i := 0; i < limit; i++ {
+		r := routes[i]
+		if r.AutoPost == nil {
+			continue
+		}
+		if matchRouteRepos(r.Repos, ctx.RepoName, ctx.RepoPath) &&
+			matchRouteAuthors(r.Authors, ctx.Author, ctx.AuthorAssociation) &&
+			matchRouteWhoState(r.Who, ctx) == whoMatched {
+			return *r.AutoPost, RouteExplainLabel(i, r) + ".auto_post"
+		}
+	}
+	if r := FindRepo(c, ctx.RepoName); r != nil && r.AutoPost != nil {
+		src := "repo " + r.Name + ".auto_post"
+		if ids := RepoIndices(c, ctx.RepoName); len(ids) == 1 {
+			src = fmt.Sprintf("repos[%d].auto_post", ids[0])
+		}
+		return *r.AutoPost, src
+	}
+	if c.Watch.AutoPost {
+		return true, "watch.auto_post"
+	}
+	return false, "default"
+}
+
+func (c Config) HasAnyRouteAutoPostEnabled() bool {
+	for _, r := range c.Routes {
+		if r.AutoPost != nil && *r.AutoPost {
+			return true
+		}
+	}
+	return false
+}
+
 func (c Config) AnyAutoPostEnabled() bool {
 	if c.Watch.AutoPost {
 		return true
@@ -384,6 +409,9 @@ func (c Config) AnyAutoPostEnabled() bool {
 		if r.AutoPost != nil && *r.AutoPost && ValidRepoName(r.Name) {
 			return true
 		}
+	}
+	if c.HasAnyRouteAutoPostEnabled() {
+		return true
 	}
 	return false
 }
@@ -394,14 +422,25 @@ func (c *Config) DisableAllAutoPost() bool {
 		c.Watch.AutoPost = false
 		changed = true
 	}
-	cloned := false
+	clonedRepos := false
 	for i := range c.Repos {
 		if c.Repos[i].AutoPost != nil && *c.Repos[i].AutoPost {
-			if !cloned {
+			if !clonedRepos {
 				c.Repos = CloneRepos(c.Repos)
-				cloned = true
+				clonedRepos = true
 			}
 			c.Repos[i].AutoPost = nil
+			changed = true
+		}
+	}
+	clonedRoutes := false
+	for i := range c.Routes {
+		if c.Routes[i].AutoPost != nil && *c.Routes[i].AutoPost {
+			if !clonedRoutes {
+				c.Routes = CloneRoutes(c.Routes)
+				clonedRoutes = true
+			}
+			c.Routes[i].AutoPost = nil
 			changed = true
 		}
 	}
@@ -502,7 +541,7 @@ func ConfigPath() (string, error) {
 }
 
 func DefaultConfig() Config {
-	return Config{Effort: "", Language: "zh", Concurrency: 2, Plan: "survey"}
+	return Config{Effort: "", Language: "zh", Concurrency: 2, Plan: "survey", Routes: DefaultRoutes()}
 }
 
 func LoadConfig() (Config, error) {
@@ -530,7 +569,9 @@ func loadConfigRevision(lastGood *Config) (Config, string, error) {
 
 type configOnDisk struct {
 	*Config
-	ModelSelectionsMigrated bool `json:"model_selections_migrated"`
+	ModelSelectionsMigrated     bool     `json:"model_selections_migrated"`
+	RulesMigrated               bool     `json:"rules_migrated"`
+	RulesMigrationExcludedRepos []string `json:"rules_migration_excluded_repos,omitempty"`
 }
 
 func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string, error) {
@@ -552,6 +593,8 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 		}
 		return Config{}, "", err
 	}
+	// Disk config is authoritative for routes (even when empty after migration).
+	cfg.Routes = nil
 	parsed := &configOnDisk{Config: &cfg}
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return invalid(fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err))
@@ -559,15 +602,39 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 	if parsed == nil {
 		return invalid(fmt.Errorf("%w: parse %s: config must be a JSON object", ErrInvalidConfig, path))
 	}
+	currentData := data
 	var migrated []byte
 	if !parsed.ModelSelectionsMigrated {
-		migrated, err = migrateLegacyModelSelections(data, cfg.Providers)
-		if err == nil && migrated != nil {
+		var m []byte
+		m, err = migrateLegacyModelSelections(currentData, cfg.Providers)
+		if err == nil && m != nil {
+			migrated = m
+			currentData = m
 			cfg = DefaultConfig()
-			err = json.Unmarshal(migrated, parsed)
+			cfg.Routes = nil
+			parsed = &configOnDisk{Config: &cfg}
+			err = json.Unmarshal(currentData, parsed)
 		}
 		if err != nil {
 			return invalid(fmt.Errorf("%w: migrate %s: %w", ErrInvalidConfig, path, err))
+		}
+	}
+	if !parsed.RulesMigrated {
+		var m []byte
+		var shouldPersist bool
+		m, shouldPersist, err = migrateLegacyRules(currentData)
+		if err == nil && m != nil {
+			if shouldPersist {
+				migrated = m
+			}
+			currentData = m
+			cfg = DefaultConfig()
+			cfg.Routes = nil
+			parsed = &configOnDisk{Config: &cfg}
+			err = json.Unmarshal(currentData, parsed)
+		}
+		if err != nil {
+			return invalid(fmt.Errorf("%w: migrate rules %s: %w", ErrInvalidConfig, path, err))
 		}
 	}
 	cfg.Providers = normalizeLegacyDeepSeekProviders(cfg.Providers)
@@ -797,7 +864,8 @@ func saveConfig(cfg Config, revision string, previousAuthors []string) (string, 
 	if err != nil {
 		return "", err
 	}
-	data, err := encodeConfigData(configOnDisk{Config: &cfg, ModelSelectionsMigrated: true})
+	rulesMigrated := cfg.Watch.Who == "" && cfg.Watch.Authors == nil
+	data, err := encodeConfigData(configOnDisk{Config: &cfg, ModelSelectionsMigrated: true, RulesMigrated: rulesMigrated})
 	if err != nil {
 		return "", err
 	}
@@ -959,14 +1027,13 @@ func validateConfig(cfg Config) error {
 	for i, repo := range cfg.Repos {
 		name := strings.TrimSpace(repo.Name)
 		rawMode := strings.ToLower(strings.TrimSpace(repo.WatchMode))
-		if rawMode != "" && rawMode != RepoWatchInherit && rawMode != RepoWatchInclude && rawMode != RepoWatchExclude {
-			return fmt.Errorf("repo %q has invalid watch_mode %q (must be inherit, include, or exclude)", repo.Name, repo.WatchMode)
+		if rawMode != "" && rawMode != RepoWatchInclude && rawMode != RepoWatchExclude {
+			return fmt.Errorf("repo %q has invalid watch_mode %q (must be include or exclude)", repo.Name, repo.WatchMode)
 		}
-		if repo.Watch && (rawMode == RepoWatchInherit || rawMode == RepoWatchExclude) {
+		if repo.Watch && rawMode == RepoWatchExclude {
 			return fmt.Errorf("repo %q cannot set watch=true with watch_mode=%q", repo.Name, rawMode)
 		}
-		mode := repo.EffectiveWatchMode()
-		if mode == RepoWatchInclude || mode == RepoWatchExclude {
+		if rawMode == RepoWatchInclude || rawMode == RepoWatchExclude || repo.Watch {
 			owner, rname, ok := strings.Cut(name, "/")
 			if !ok || owner == "" || rname == "" || strings.Contains(rname, "/") {
 				return fmt.Errorf("watched repo %q must use owner/repo format", repo.Name)

@@ -12,6 +12,8 @@ type WatchSummary = engine.WatchSummary
 type WatchOwner = engine.WatchOwner
 type WatchRepo = engine.WatchRepo
 type WatchPreview = engine.WatchPreview
+type WatchRuleHit = engine.WatchRuleHit
+type WatchRepoPreview = engine.WatchRepoPreview
 type WatchRefresh = engine.WatchRefresh
 
 func (c *Client) WatchRepos(ctx context.Context) (WatchInventory, error) {

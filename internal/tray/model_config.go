@@ -78,6 +78,9 @@ type configForm struct {
 	NewRouteName         string
 	NewRouteRepos        string
 	NewRouteAuthors      string
+	NewRouteWho          []string
+	NewRouteAction       string
+	NewRouteAutoPost     *bool
 	NewRouteModel        string
 	NewRouteIntensity    string
 	NewRouteEffort       string
@@ -177,6 +180,9 @@ func (f *configForm) keepPendingAdditions(prev configForm) {
 	f.NewRouteName = prev.NewRouteName
 	f.NewRouteRepos = prev.NewRouteRepos
 	f.NewRouteAuthors = prev.NewRouteAuthors
+	f.NewRouteWho = slices.Clone(prev.NewRouteWho)
+	f.NewRouteAction = prev.NewRouteAction
+	f.NewRouteAutoPost = cloneBoolPtr(prev.NewRouteAutoPost)
 	f.NewRouteModel = prev.NewRouteModel
 	f.NewRouteIntensity = prev.NewRouteIntensity
 	f.NewRouteEffort = prev.NewRouteEffort
@@ -225,6 +231,7 @@ func newConfigForm(cfg store.Config) configForm {
 
 		NewProvProto:    "openai-responses",
 		NewPoolStrategy: store.PoolStrategyFailover,
+		NewRouteAction:  store.RouteActionReview,
 	}
 	for _, route := range cfg.Routes {
 		f.routeOriginalNames = append(f.routeOriginalNames, route.Name)
@@ -642,6 +649,11 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		for i := range m.cfgForm.Repos {
 			if m.cfgForm.Repos[i].AutoPost != nil && *m.cfgForm.Repos[i].AutoPost {
 				m.cfgForm.Repos[i].AutoPost = nil
+			}
+		}
+		for i := range m.cfgForm.Routes {
+			if m.cfgForm.Routes[i].AutoPost != nil && *m.cfgForm.Routes[i].AutoPost {
+				m.cfgForm.Routes[i].AutoPost = nil
 			}
 		}
 		m.cfgEditRev++

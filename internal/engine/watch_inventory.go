@@ -72,13 +72,33 @@ type WatchRepo struct {
 	AutoHoldReason string     `json:"auto_hold_reason,omitempty"`
 }
 
+type WatchRuleHit struct {
+	Index   int    `json:"index"`
+	Name    string `json:"name,omitempty"`
+	Action  string `json:"action,omitempty"`
+	OpenPRs int    `json:"open_prs"`
+	Review  int    `json:"review"`
+	Skip    int    `json:"skip"`
+}
+
+type WatchRepoPreview struct {
+	Name         string `json:"name"`
+	OpenPRs      int    `json:"open_prs"`
+	ReviewPRs    int    `json:"review_prs"`
+	SkipPRs      int    `json:"skip_prs"`
+	UnmatchedPRs int    `json:"unmatched_prs"`
+}
+
 type WatchPreview struct {
-	Revision             string   `json:"revision"`
-	InventoryVersion     string   `json:"inventory_version"`
-	Login                string   `json:"login,omitempty"`
-	Added                []string `json:"added"`
-	Removed              []string `json:"removed"`
-	UnknownOwners        []string `json:"unknown_owners"`
-	PolicyChanges        []string `json:"policy_changes"`
-	RequiresConfirmation bool     `json:"requires_confirmation"`
+	Revision             string             `json:"revision"`
+	InventoryVersion     string             `json:"inventory_version"`
+	Login                string             `json:"login,omitempty"`
+	Added                []string           `json:"added"`
+	Removed              []string           `json:"removed"`
+	UnknownOwners        []string           `json:"unknown_owners"`
+	PolicyChanges        []string           `json:"policy_changes"`
+	RequiresConfirmation bool               `json:"requires_confirmation"`
+	RuleHits             []WatchRuleHit     `json:"rule_hits"`
+	UnmatchedOpenPRs     int                `json:"unmatched_open_prs"`
+	RepoHits             []WatchRepoPreview `json:"repo_hits,omitempty"`
 }

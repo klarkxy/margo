@@ -585,7 +585,8 @@ func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
 	m.syncConfigFormUI()
 	m.cfgForm.Model = "unsaved-model"
 	m.cfgForm.WatchOwners = "unsaved-owner"
-	m.repoTab = reposDiscovery
+	m.repoTab = reposList
+	m.autoDiscoveryOpen = true
 	m.cfgForm.Repos[0].Watch = true
 	m.cfgForm.Repos[0].Model = "unsaved-repo-model"
 	m.cfgDirty = true
@@ -2218,8 +2219,8 @@ func TestServiceBuildLabelAndUpgradeWarning(t *testing.T) {
 		t.Fatalf("legacy service warning = %q", got)
 	}
 	v2 := api.Status{Version: "v2.0.0", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}
-	if got := m.serviceBuildLabel(v2); got != "v2.0.0 · API v2" {
-		t.Fatalf("v2 service build label = %q", got)
+	if want := fmt.Sprintf("v2.0.0 · API v%d", api.APIVersion); m.serviceBuildLabel(v2) != want {
+		t.Fatalf("v2 service build label = %q, want %q", m.serviceBuildLabel(v2), want)
 	}
 	if got := m.serviceVersionWarning(v2); got != "" {
 		t.Fatalf("v2 service warning = %q, want empty", got)
@@ -2870,7 +2871,7 @@ func TestAutoPostConfirmation(t *testing.T) {
 	}
 	click("cfgAutoPost")
 	wait()
-	for _, label := range []string{"@service-bot", "team/watched", "discover-org", m.Text("whoReq"), m.Text("cfgAutoPostWarning"), m.Text("cfgAutoPostDiscovered"), m.Text("cfgAutoPostExisting")} {
+	for _, label := range []string{"@service-bot", "team/watched", "discover-org", m.Text("ruleActiveSummary"), m.Text("cfgAutoPostWarning"), m.Text("cfgAutoPostDiscovered"), m.Text("cfgAutoPostExisting")} {
 		if !tester.HasText(label) {
 			t.Errorf("missing confirmation detail %q", label)
 		}
@@ -3272,8 +3273,8 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 		}
 	}
 	tester := ui.NewTester(m.View, 1180, 760)
-	if !tester.HasText(fmt.Sprintf(m.Text("repoStatusOwner"), "acme")) {
-		t.Fatalf("expected owner-discovery status on repos page")
+	if !tester.HasText(m.Text("repoStatusAlways")) {
+		t.Fatalf("expected watched-always status for configured repo on repos page")
 	}
 	if err := tester.Click("acme/inherited"); err != nil {
 		t.Fatal(err)
@@ -3570,7 +3571,8 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 	}
 	m.SetConfigSubPage(ConfigSubUI)
 	onlineView.Frame()
-	if !onlineView.HasText("0.2.0 · API v2") {
+	wantVer := fmt.Sprintf("0.2.0 · API v%d", api.APIVersion)
+	if !onlineView.HasText(wantVer) {
 		t.Fatalf("online ConfigSubUI missing service version: %v", onlineView.Texts())
 	}
 
@@ -3580,7 +3582,7 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 	if !offlineView.HasText(m.Text("serviceOffline")) {
 		t.Fatalf("offline ConfigSubUI missing offline label %q: %v", m.Text("serviceOffline"), offlineView.Texts())
 	}
-	if offlineView.HasText("0.2.0 · API v2") {
+	if offlineView.HasText(wantVer) {
 		t.Fatalf("offline ConfigSubUI should not show version label: %v", offlineView.Texts())
 	}
 }

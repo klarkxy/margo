@@ -303,18 +303,14 @@ func TestUIRulesFieldOrigins(t *testing.T) {
 		if !v.HasText(m.Text("previewRole")) || !v.HasText(m.Text("effortLow")) {
 			t.Fatalf("missing role preview: %q", v.Texts())
 		}
-		if err := v.Click(m.roleLabel("OWNER")); err != nil {
-			t.Fatalf("pick OWNER role: %v", err)
-		}
+		clickLowestButton(t, v, m.roleLabel("OWNER"))
 		v.Frame()
 		p, err = m.resolveRunPreview()
 		wantRoleSource := fmt.Sprintf(m.Text("sourceRoute"), "owners")
 		if err != nil || p.Model.Value != "p/owner" || m.localizedResolutionSource(p.Model.Source) != wantRoleSource {
 			t.Fatalf("owner role: %+v err=%v", p, err)
 		}
-		if err := v.Click(m.roleLabel("NONE")); err != nil {
-			t.Fatalf("pick NONE role: %v", err)
-		}
+		clickLowestButton(t, v, m.roleLabel("NONE"))
 		v.Frame()
 		p, err = m.resolveRunPreview()
 		if err != nil || p.Model.Value != "p/global" || m.localizedResolutionSource(p.Model.Source) != m.Text("sourceGlobalDefault") {
@@ -389,9 +385,7 @@ func TestUIRulesInspectSamplesAndInvalidDraft(t *testing.T) {
 	if err != nil || p.Model.Value != "p/team" || m.runPreviewRepo != "org/app" || m.runPreviewAuthor != "alex" {
 		t.Fatalf("sample state: %+v repo=%q author=%q err=%v", p, m.runPreviewRepo, m.runPreviewAuthor, err)
 	}
-	if err := v.Click(m.roleLabel("MEMBER")); err != nil {
-		t.Fatalf("pick role sample: %v", err)
-	}
+	clickLowestButton(t, v, m.roleLabel("MEMBER"))
 	v.Frame()
 	p, err = m.resolveRunPreview()
 	wantSource := fmt.Sprintf(m.Text("sourceRoute"), "team")

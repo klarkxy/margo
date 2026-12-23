@@ -120,6 +120,8 @@ func runConfigValidate(args []string) int {
 				fmt.Printf("note: %s: %q is a local path; it matches only local margo review, not PR reviews\n", notice.Field, notice.Value)
 			case store.NoticeInvalidRepoPattern:
 				fmt.Printf("note: %s: %q is not a valid repository pattern; use owner/repo or owner/*\n", notice.Field, notice.Value)
+			case store.NoticeLegacyInheritExcluded:
+				fmt.Printf("note: %s: %q was migrated from legacy inherit mode to exclude because its owner is not in watch.owners\n", notice.Field, notice.Value)
 			}
 		}
 		if len(problems) == 0 {
@@ -138,6 +140,8 @@ func runConfigExplain(args []string) int {
 	pathDir := fs.String("path", "", "local repository directory")
 	author := fs.String("author", "", "PR author login")
 	role := fs.String("role", "", "GitHub author association (e.g. OWNER, MEMBER, CONTRIBUTOR)")
+	meFlag := fs.String("me", "", "GitHub reviewer login for evaluating who conditions (defaults to github.user)")
+	requested := fs.Bool("requested", false, "assume review was requested from --me / github.user")
 	model := fs.String("model", "", "model override")
 	effort := fs.String("effort", "", "effort override")
 	timeout := fs.String("timeout", "", "timeout override")
@@ -204,6 +208,19 @@ func runConfigExplain(args []string) int {
 	}
 	if *role != "" {
 		scope.AuthorAssociation = strings.ToUpper(strings.TrimSpace(*role))
+	}
+	me := strings.TrimPrefix(strings.TrimSpace(*meFlag), "@")
+	if me == "" {
+		me = strings.TrimSpace(cfg.GitHub.User)
+	}
+	scope.Me = me
+	if *requested {
+		scope.ReviewersKnown = true
+		if me != "" {
+			scope.RequestedReviewers = []string{me}
+		}
+	} else if me != "" {
+		scope.ReviewersKnown = true
 	}
 	settings, err := store.ExplainConfig(cfg, scope)
 	if err != nil {

@@ -215,7 +215,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	if p.Book != nil {
 		if draft, derr := p.Book.LoadDraft(draftID); derr == nil {
 			isReply = draft.Reply != nil
-			if !cfg.EffectiveAutoPost(draft.Owner + "/" + draft.Repo) {
+			if !cfg.EffectiveAutoPost(draft.Owner+"/"+draft.Repo) && !cfg.HasAnyRouteAutoPostEnabled() {
 				return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 			}
 			if draft.IsIncomplete() {

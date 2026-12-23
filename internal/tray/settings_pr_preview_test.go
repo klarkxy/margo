@@ -155,8 +155,10 @@ func TestPRPreviewScopeAndVersions(t *testing.T) {
 	s := m.prPreviewSnapshot()
 	a := f.prs[0]
 	base := m.comparePR(s, a, false)
-	m.cfgForm.UseDefaultAuthors = false
-	m.cfgForm.WatchAuthors = "OWNER"
+	m.cfgForm.Routes = []store.RouteConfig{
+		{Name: "skip-non-owner", Authors: []string{"!OWNER"}, Action: store.RouteActionSkip},
+		{Name: "owner", Authors: []string{"OWNER"}, Effort: "medium"},
+	}
 	m.stageConfigEdit()
 	s = m.prPreviewSnapshot()
 	r := m.comparePR(s, a, false)

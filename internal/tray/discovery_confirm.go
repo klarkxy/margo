@@ -27,93 +27,13 @@ type watchConfirmation struct {
 // Keep the local gate conservative even if the server has no inventory
 // for a new owner yet. Turning auto-post off never needs a working preview.
 func watchMayExpand(base, next store.Config) bool {
-	if !next.AnyAutoPostEnabled() {
-		return false
-	}
-	a, ae := store.ResolveWatch(base)
-	b, be := store.ResolveWatch(next)
-	// Narrowing from all to mine/requested is not an expansion; the server
-	// PreviewWatch uses the same monotonic rule.
-	if ae != nil || be != nil || a.Who != b.Who && a.Who != "all" || !strings.EqualFold(base.GitHub.User, next.GitHub.User) {
-		return true
-	}
-	for _, role := range b.Authors {
-		if !slices.Contains(a.Authors, role) {
-			return true
-		}
-	}
-	for _, r := range next.Repos {
-		if r.AutoPost != nil && *r.AutoPost && !base.EffectiveAutoPost(r.Name) {
-			return true
-		}
-	}
-	modes := func(repos []store.RepoConfig) map[string]string {
-		result := map[string]string{}
-		for _, r := range repos {
-			key := store.RepoKey(r.Name)
-			if key == "" {
-				continue
-			}
-			if _, duplicate := result[key]; duplicate {
-				return nil
-			}
-			result[key] = r.EffectiveWatchMode()
-		}
-		return result
-	}
-	was, now := modes(base.Repos), modes(next.Repos)
-	if was == nil || now == nil {
-		return true
-	}
-	if next.Watch.AutoPost {
-		if !base.Watch.AutoPost {
-			return true
-		}
-		for _, owner := range next.Watch.Owners {
-			if !base.Watch.HasOwner(owner) {
-				return true
-			}
-		}
-		for _, r := range base.Repos {
-			if r.AutoPost != nil && !*r.AutoPost && next.EffectiveAutoPost(r.Name) {
-				return true
-			}
-		}
-		for key, mode := range was {
-			if mode == store.RepoWatchExclude && now[key] != mode {
-				return true
-			}
-		}
-		for key, mode := range now {
-			if mode == store.RepoWatchInclude && was[key] != mode {
-				return true
-			}
-		}
-		return false
-	}
-	for _, r := range next.Repos {
-		if r.AutoPost == nil || !*r.AutoPost {
-			continue
-		}
-		key := store.RepoKey(r.Name)
-		if key == "" {
-			continue
-		}
-		if (was[key] == store.RepoWatchExclude && now[key] != store.RepoWatchExclude) ||
-			(now[key] == store.RepoWatchInclude && was[key] != store.RepoWatchInclude) {
-			return true
-		}
-		if owner, _, ok := strings.Cut(strings.TrimSpace(r.Name), "/"); ok &&
-			next.Watch.HasOwner(owner) && !base.Watch.HasOwner(owner) {
-			return true
-		}
-	}
-	return false
+	return store.AutoPostMayExpand(base, next)
 }
 
 func (m *Model) prepareAutoPostConfirmation() func(context.Context) error {
 	cfg := m.cfgBase
 	cfg.Repos = store.CloneRepos(m.cfgBase.Repos)
+	cfg.Routes = store.CloneRoutes(m.cfgBase.Routes)
 	cfg.Watch.AutoPost = true
 	return m.prepareWatchConfirmation(cfg, false)
 }
@@ -262,8 +182,7 @@ func (m *Model) enableAutoPost() {
 func (m *Model) scopeDetails(c *ui.Context, scope watchConfirmation) {
 	colors := pal(c)
 	cfg := scope.cfg
-	settings, _ := store.ResolveWatch(cfg)
-	who := map[string]string{"mine": "whoMine", "requested": "whoReq", "all": "discoveryAllAuthors"}
+	routes := store.EffectiveRoutes(cfg)
 	count := func(names []string) string {
 		if names == nil {
 			return m.Text("impactUnknown")
@@ -271,14 +190,14 @@ func (m *Model) scopeDetails(c *ui.Context, scope watchConfirmation) {
 		return fmt.Sprint(len(names))
 	}
 	list := func(key string, names []string) {
-		if names == nil && key != "cfgOwners" && key != "cfgAuthors" {
+		if names == nil && key != "cfgOwners" {
 			ui.Text(c, m.Text(key)+" · "+m.Text("impactUnknown")).FillWidth().FontSize(13).TextColor(colors.Warning)
 			return
 		}
 		ui.Text(c, fmt.Sprintf("%s (%d): %s", m.Text(key), len(names), orDefault(strings.Join(names, ", "), m.Text("cfgScopeNone")))).FillWidth().FontSize(13).TextColor(colors.Text)
 	}
 
-	var autoPostOn, autoPostOff []string
+	var autoPostOn, autoPostOff, ruleAutoPostOn, ruleAutoPostOff, ruleSummaries []string
 	for _, r := range cfg.Repos {
 		if r.AutoPost == nil {
 			continue
@@ -291,6 +210,22 @@ func (m *Model) scopeDetails(c *ui.Context, scope watchConfirmation) {
 			autoPostOn = append(autoPostOn, name)
 		} else {
 			autoPostOff = append(autoPostOff, name)
+		}
+	}
+	for i, r := range routes {
+		label := strings.TrimSpace(r.Name)
+		if label == "" {
+			label = fmt.Sprintf("#%d", i+1)
+		}
+		if r.Action != "" {
+			ruleSummaries = append(ruleSummaries, fmt.Sprintf("#%d %s (%s)", i+1, label, m.ruleActionLabel(r.Action)))
+		}
+		if r.AutoPost != nil {
+			if *r.AutoPost {
+				ruleAutoPostOn = append(ruleAutoPostOn, fmt.Sprintf("#%d %s", i+1, label))
+			} else {
+				ruleAutoPostOff = append(ruleAutoPostOff, fmt.Sprintf("#%d %s", i+1, label))
+			}
 		}
 	}
 	sortNames := func(names []string) {
@@ -312,8 +247,13 @@ func (m *Model) scopeDetails(c *ui.Context, scope watchConfirmation) {
 		m.renderImpact(c, scope.impact, false)
 		ui.Text(c, m.Text("discoveryScopeImpact")).FillWidth().FontSize(12).TextColor(colors.TextMuted)
 		ui.Text(c, m.Text("cfgAutoPostWarning")).FillWidth().TextColor(colors.Text)
-		ui.Text(c, m.Text("cfgWho")+": "+m.Text(who[settings.Who])).TextColor(colors.Text)
-		list("cfgAuthors", settings.Authors)
+		list("ruleActiveSummary", ruleSummaries)
+		if len(ruleAutoPostOn) > 0 {
+			list("ruleAutoPostOnList", ruleAutoPostOn)
+		}
+		if len(ruleAutoPostOff) > 0 {
+			list("ruleAutoPostOffList", ruleAutoPostOff)
+		}
 		list("cfgOwners", cfg.Watch.Owners)
 		if len(cfg.Watch.Owners) > 0 {
 			ui.Text(c, m.Text("cfgAutoPostDiscovered")).TextColor(colors.Text)

@@ -206,6 +206,9 @@ func (m *Model) addRepoDraft() error {
 		r := store.RepoConfig{Name: name}
 		f.Repos = append(f.Repos, r)
 		m.applyRepoWatchMode(&f.Repos[len(f.Repos)-1], f.NewRepoMode)
+		if f.Repos[len(f.Repos)-1].EffectiveWatchMode() == store.RepoWatchInclude {
+			m.justAddedRepo = name
+		}
 	}
 	f.NewRepoName, f.NewRepoMode = "", 0
 	m.manualRepoOpen = false

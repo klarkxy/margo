@@ -166,12 +166,8 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 		if m.cfgForm.NewRepoName != outsideProject {
 			t.Fatal("typing missed the repository field")
 		}
-		if repoWatchModeAt(m.cfgForm.NewRepoMode) != store.RepoWatchInherit {
-			t.Fatal("expected Follow discovery before choosing Always watch")
-		}
-		journeyClick(t, v, m.Text("repoWatchInclude"))
 		if repoWatchModeAt(m.cfgForm.NewRepoMode) != store.RepoWatchInclude {
-			t.Fatal("Always watch did not select explicit inclusion")
+			t.Fatal("expected Poll (include) by default for manually added repository")
 		}
 		clickLowestButton(t, v, m.Text("cfgAddRepo"))
 		v.Frame()
@@ -195,7 +191,7 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 		f.cfg.Repos = store.CloneRepos(saved.Repos)
 		findRepoConfig(f.cfg.Repos, outsideProject).TokensPerDay = 731000
 		f.mu.Unlock()
-		journeyClick(t, v, m.Text("repoWatchInherit"))
+		journeyClick(t, v, m.Text("repoWatchExclude"))
 		journeyClick(t, v, m.Text("cfgDiscardReload"))
 		if !m.confirmReload || !m.cfgDirty || findRepoConfig(m.cfgForm.Repos, outsideProject).TokensPerDay != 0 {
 			t.Fatal("discard skipped the reload confirmation")
@@ -209,8 +205,7 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 		if f.saveCalls != 1 || !slices.Equal(got.Watch.Owners, []string{"team"}) || len(got.Repos) != 4 {
 			t.Fatal("expected one save for a single repository, with team as the only owner")
 		}
-		if !reflect.DeepEqual(got.People, before.People) || !reflect.DeepEqual(got.Routes, before.Routes) ||
-			!slices.Equal(got.Watch.Authors, before.Watch.Authors) || got.Watch.Who != "all" {
+		if !reflect.DeepEqual(got.People, before.People) || !reflect.DeepEqual(got.Routes, before.Routes) {
 			t.Fatal("adding one repository changed unrelated settings")
 		}
 		for _, old := range before.Repos {
@@ -223,12 +218,9 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 		if r == nil || r.WatchMode != "include" {
 			t.Fatal("missing explicit inclusion")
 		}
-		journeyClick(t, v, m.Text("repoWatchInherit"))
-		if !m.cfgDirty || findRepoConfig(m.cfgForm.Repos, outsideProject).EffectiveWatchMode() != store.RepoWatchInherit {
-			t.Fatal("follow did not change the draft")
-		}
-		if !strings.Contains(strings.Join(v.Texts(), " "), "Automatic discovery excludes outside") {
-			t.Fatal("missing exit explanation")
+		journeyClick(t, v, m.Text("repoWatchExclude"))
+		if !m.cfgDirty || findRepoConfig(m.cfgForm.Repos, outsideProject).EffectiveWatchMode() != store.RepoWatchExclude {
+			t.Fatal("exclude did not change the draft")
 		}
 		journeyClick(t, v, fmt.Sprintf(m.Text("cfgChangeCount"), 1))
 		journeyClick(t, v, m.Text("cfgRevertOne"))
@@ -313,7 +305,7 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 			now := time.Now()
 			return policy.Decide(policy.Input{Now: now, Me: "reviewer", Settings: w, Repo: policy.RepoScope{Watched: true}, Pull: &policy.Observation{State: "open", HeadSHA: "abc", HeadSeenAt: now.Add(-time.Hour), Author: "guest", AuthorAssociation: "CONTRIBUTOR", ReviewersKnown: true}})
 		}
-		if d := decide(); d.Reason != policy.ReasonAuthorNotAllowed {
+		if d := decide(); d.Reason != policy.ReasonNoRuleMatched {
 			t.Fatal(d)
 		}
 		click("pickerEditRoutes")
@@ -332,7 +324,7 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 		}
 		checkRow("runPreviewModel", "p/review", fmt.Sprintf(m.Text("sourceRoute"), "external"))
 		checkRow("runPreviewEffort", m.Text("effortHigh"), fmt.Sprintf(m.Text("sourceRoute"), "depth"))
-		if d := decide(); d.Reason != policy.ReasonAuthorNotAllowed || m.cfgDirty || f.saveCalls != 0 {
+		if d := decide(); d.Reason != policy.ReasonNoRuleMatched || m.cfgDirty || f.saveCalls != 0 {
 			t.Fatalf("preview changed screening or configuration: %v", d)
 		}
 		click("repoBackToList")
@@ -340,33 +332,25 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 			t.Fatal("lost repository")
 		}
 		click("pickerEditScope")
-		roles := m.Text("roleOwner") + m.Text("pickerRoleSep") + m.Text("roleMember") + m.Text("pickerRoleOr") + m.Text("roleCollab")
-		explanation := m.Text("pickerAll") + " " + fmt.Sprintf(m.Text("pickerIntersection"), roles) + " " + m.Text("pickerDefaultFilter") + "\n" + m.Text("pickerRuntime")
-		visibleLabel(t, v, explanation, 1164, 1300)
-		click("repoRolesAll")
-		if v.HasText(explanation) || !strings.Contains(strings.Join(v.Texts(), " "), m.Text("pickerAllRoles")) {
-			t.Fatal("scope summary did not change after expanding roles")
-		}
-		if !v.HasText(m.Text("repoScopeGlobal")) || decide().Action != policy.ActionRun {
-			t.Fatal("role expansion missing")
+		m.cfgForm.Routes = append(m.cfgForm.Routes, store.RouteConfig{
+			Name:    "review-contributors",
+			Authors: []string{"CONTRIBUTOR"},
+			Action:  store.RouteActionReview,
+		})
+		m.stageConfigEdit()
+		v.Frame()
+		if decide().Action != policy.ActionRun {
+			t.Fatal("adding review rule did not allow contributor PR")
 		}
 		journeyPreview(t, m, v, f)
-		// The scope page stays mounted behind the dialog. Check the complete impact row inside its content area.
 		title := visibleLabel(t, v, m.Text("discoveryConfirm"), 1164, 1300)
 		cancel := visibleLabel(t, v, m.Text("cancel"), 1164, 1300)
-		added := []string{m.Text("roleContrib"), m.Text("roleFirstContrib"), m.Text("roleFirstTimer"), m.Text("roleNone")}
-		top := title.Y + title.H
-		for _, text := range []string{
-			m.Text("impactPR"),
-			m.Text("repoScopeGlobal") + " · " + m.Text("cfgAuthors"),
-			fmt.Sprintf(m.Text("impactMoreAuthors"), strings.Join(added, m.Text("pickerRoleSep"))),
-			m.Text("cfgEffortAuto") + " · OWNER, MEMBER, COLLABORATOR → " + m.Text("pickerAllRoles"),
-		} {
-			r := visibleLabel(t, v, text, 1164, 1300)
-			if r.X < title.X || r.X+r.W > title.X+title.W || r.Y < top || r.Y+r.H > cancel.Y {
-				t.Fatalf("%q outside the ordered confirmation content: %+v", text, r)
-			}
-			top = r.Y + r.H
+		r := visibleLabel(t, v, m.Text("impactPR"), 1164, 1300)
+		if r.X < title.X || r.X+r.W > title.X+title.W || r.Y < title.Y+title.H || r.Y+r.H > cancel.Y {
+			t.Fatalf("%q outside the ordered confirmation content: %+v", m.Text("impactPR"), r)
+		}
+		if !strings.Contains(strings.Join(v.Texts(), "\n"), "review-contributors") {
+			t.Fatalf("confirmation dialog missing added rule summary: %q", v.Texts())
 		}
 		click("cancel")
 		if m.confirmAutoPost != nil || !m.cfgDirty || f.saveCalls != 0 || decide().Action != policy.ActionRun {
@@ -387,11 +371,13 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 			}
 			v := ui.NewTester(m.View, 1164, 1100)
 			v.Frame()
-			journeyClick(t, v, m.Text("repoScopeTab"))
-			journeyClick(t, v, m.Text("repoRolesAll"))
+			journeyClick(t, v, m.Text("routesTab"))
+			m.cfgForm.Routes = append(m.cfgForm.Routes, store.RouteConfig{Name: "expand-all", Action: store.RouteActionReview})
+			m.stageConfigEdit()
+			v.Frame()
 			journeyPreview(t, m, v, f)
-			draftRoles := m.cfgForm.WatchAuthors
-			if m.autoPostState().scope.preview.Revision != token || len(splitCSV(draftRoles)) != len(knownRoles) {
+			draftRouteCount := len(m.cfgForm.Routes)
+			if m.autoPostState().scope.preview.Revision != token || draftRouteCount == 0 {
 				t.Fatal("wrong preview revision")
 			}
 			original, _ := service.Config(t.Context())
@@ -421,7 +407,7 @@ func TestRepoSettingsEndToEnd(t *testing.T) {
 			err := m.autoPostState().enableErr
 			v.Frame()
 			got, _ := service.Config(t.Context())
-			if err == nil || !reflect.DeepEqual(got, want) || !m.cfgDirty || m.cfgForm.UseDefaultAuthors || m.cfgForm.WatchAuthors != draftRoles {
+			if err == nil || !reflect.DeepEqual(got, want) || !m.cfgDirty || len(m.cfgForm.Routes) != draftRouteCount {
 				t.Fatalf("lost draft or overwrote configuration: %v", err)
 			}
 			if change == "revision" {
@@ -543,12 +529,8 @@ func checkRepoWindow(t *testing.T, dir, name, lang string, mode, w, h int) {
 		v.Frame()
 	}
 	show("list")
-	click("repoDiscoveryTab")
-	show("sources", m.Text("cfgOwners"))
-	click("repoScopeTab")
-	show("scope", m.Text("repoScopeGlobal"))
 	click("routesTab")
-	show("exceptions", m.Text("routesSectionTitle"))
+	show("exceptions", m.Text("rulesSectionTitleNew"))
 	click("repoListTab")
 	for _, a := range v.AccessAll() {
 		if a.Role == ui.RoleTextField {
@@ -595,7 +577,9 @@ func checkRepoWindow(t *testing.T, dir, name, lang string, mode, w, h int) {
 	}
 	m.openRepoList("team/blocked")
 	show("blocked", m.Text("overviewReadDenied"))
-	click("repoDiscoveryTab")
+	m.openRepoList("")
+	m.autoDiscoveryOpen = true
+	v.Frame()
 	for _, a := range v.AccessAll() {
 		if a.Role == ui.RoleTextField && a.Placeholder == "org-or-user" && !a.Disabled && !a.Offscreen && a.Value == "team" {
 			b := a.Bounds

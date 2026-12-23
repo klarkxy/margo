@@ -63,6 +63,28 @@ func watchScopeChanged(a, b store.Config) bool {
 	return !maps.EqualFunc(ownerKeys(a), ownerKeys(b), strings.EqualFold) || !maps.Equal(scopeRules(a), scopeRules(b)) || !strings.EqualFold(a.GitHub.User, b.GitHub.User)
 }
 
+func routeAutoPostChanged(a, b []store.RouteConfig) bool {
+	extract := func(routes []store.RouteConfig) []*bool {
+		var out []*bool
+		for _, r := range routes {
+			if r.AutoPost != nil {
+				out = append(out, r.AutoPost)
+			}
+		}
+		return out
+	}
+	pa, pb := extract(a), extract(b)
+	if len(pa) != len(pb) {
+		return true
+	}
+	for i := range pa {
+		if *pa[i] != *pb[i] {
+			return true
+		}
+	}
+	return false
+}
+
 // PreviewWatch deliberately uses only one immutable snapshot. Loading the
 // config file here could trigger a migration or mix two discovery generations.
 func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPreview, error) {
@@ -73,7 +95,22 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 	if err := store.ValidateModelTransition(s.config, next); err != nil {
 		return WatchPreview{}, err
 	}
-	p := WatchPreview{Revision: revision, InventoryVersion: inv.InventoryVersion, Login: inv.Login, Added: []string{}, Removed: []string{}, UnknownOwners: []string{}, PolicyChanges: []string{}}
+	nextRoutes := store.EffectiveRoutes(next)
+	oldRoutes := store.EffectiveRoutes(s.config)
+	ruleHits := make([]WatchRuleHit, len(nextRoutes))
+	for i, r := range nextRoutes {
+		ruleHits[i] = WatchRuleHit{Index: i, Name: r.Name, Action: r.Action}
+	}
+	p := WatchPreview{
+		Revision:         revision,
+		InventoryVersion: inv.InventoryVersion,
+		Login:            inv.Login,
+		Added:            []string{},
+		Removed:          []string{},
+		UnknownOwners:    []string{},
+		PolicyChanges:    []string{},
+		RuleHits:         ruleHits,
+	}
 	old := s.config
 	known := map[string]bool{}
 	for _, owner := range inv.Owners {
@@ -81,13 +118,9 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 	}
 	oldOwners, newOwners := ownerKeys(old), ownerKeys(next)
 	userChanged := !strings.EqualFold(old.GitHub.User, next.GitHub.User)
-	expand := !old.Watch.AutoPost || userChanged
 	for key, name := range newOwners {
 		if !known[key] {
 			p.UnknownOwners = append(p.UnknownOwners, name)
-		}
-		if _, ok := oldOwners[key]; !ok {
-			expand = true
 		}
 	}
 	if !maps.EqualFunc(oldOwners, newOwners, strings.EqualFold) {
@@ -97,58 +130,37 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 	if !maps.Equal(a, b) {
 		p.PolicyChanges = append(p.PolicyChanges, "repos")
 	}
-	for key, mode := range a {
-		if mode == store.RepoWatchExclude && b[key] != mode {
-			expand = true
-		}
-	}
-	for key, mode := range b {
-		if mode == store.RepoWatchInclude && a[key] != mode {
-			expand = true
-		}
-	}
 	if old.Watch.AutoPost != next.Watch.AutoPost {
 		p.PolicyChanges = append(p.PolicyChanges, "watch.auto_post")
 	}
 	if !maps.Equal(repoAutoPostMap(old), repoAutoPostMap(next)) {
 		p.PolicyChanges = append(p.PolicyChanges, "repos.auto_post")
 	}
-	before, err := store.ResolveWatch(old)
-	if err != nil {
+	if !slices.EqualFunc(oldRoutes, nextRoutes, store.EqualRouteConfig) {
+		p.PolicyChanges = append(p.PolicyChanges, "routes")
+	}
+	if routeAutoPostChanged(oldRoutes, nextRoutes) {
+		p.PolicyChanges = append(p.PolicyChanges, "routes.auto_post")
+	}
+	if _, err := store.ResolveWatch(old); err != nil {
 		return WatchPreview{}, err
 	}
-	after, err := store.ResolveWatch(next)
-	if err != nil {
+	if _, err := store.ResolveWatch(next); err != nil {
 		return WatchPreview{}, err
-	}
-	whoExpanded := before.Who != after.Who && before.Who != "all"
-	if before.Who != after.Who {
-		p.PolicyChanges = append(p.PolicyChanges, "watch.who")
-		// mine and requested are not subsets of one another.
-		expand = expand || whoExpanded
-	}
-	addsRole := func(from, to []string) bool {
-		for _, role := range to {
-			if !slices.Contains(from, role) {
-				return true
-			}
-		}
-		return false
-	}
-	addedRole := addsRole(before.Authors, after.Authors)
-	if addedRole || addsRole(after.Authors, before.Authors) {
-		p.PolicyChanges = append(p.PolicyChanges, "watch.authors")
-		expand = expand || addedRole
 	}
 	if userChanged {
 		p.PolicyChanges = append(p.PolicyChanges, "github.user")
 	}
 	resolver := watch.NewScopeResolver(next)
+	factsByRepo := map[string]watch.RepoFacts{}
+	inScopeNext := map[string]bool{}
 	seen := map[string]bool{}
 	for _, row := range inv.Repos {
 		key := store.RepoKey(row.Name)
 		seen[key] = true
+		factsByRepo[key] = row.facts
 		scope := resolver.Resolve(row.Name, row.facts)
+		inScopeNext[key] = scope.InScope
 		if row.InScope && !scope.InScope {
 			p.Removed = append(p.Removed, row.Name)
 		}
@@ -157,53 +169,88 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 		}
 	}
 	for _, r := range next.Repos {
-		if !seen[store.RepoKey(r.Name)] && resolver.Resolve(r.Name, watch.RepoFacts{}).InScope {
-			p.Added = append(p.Added, r.Name)
+		key := store.RepoKey(r.Name)
+		if !seen[key] {
+			scope := resolver.Resolve(r.Name, watch.RepoFacts{})
+			inScopeNext[key] = scope.InScope
+			if scope.InScope {
+				p.Added = append(p.Added, r.Name)
+			}
 		}
 	}
 	for _, list := range [][]string{p.Added, p.Removed, p.UnknownOwners} {
 		slices.SortFunc(list, func(a, b string) int { return strings.Compare(strings.ToLower(a), strings.ToLower(b)) })
 	}
-	repoAutoPostExpanded := false
-	for _, r := range next.Repos {
-		if r.AutoPost != nil && *r.AutoPost && !old.EffectiveAutoPost(r.Name) {
-			repoAutoPostExpanded = true
-			break
+
+	// Compute per-rule and per-repo open PR hit counts against the candidate config.
+	me := strings.TrimSpace(s.Me)
+	if me == "" {
+		me = strings.TrimSpace(inv.Login)
+	}
+	repoHitsByKey := map[string]*WatchRepoPreview{}
+	for _, pr := range s.openPRs {
+		repoKey := store.RepoKey(pr.Repo)
+		inScope, knownScope := inScopeNext[repoKey]
+		if !knownScope {
+			inScope = resolver.Resolve(pr.Repo, factsByRepo[repoKey]).InScope
+			inScopeNext[repoKey] = inScope
+		}
+		if !inScope {
+			continue
+		}
+		ctx := store.RouteContext{
+			RepoName:           pr.Repo,
+			Author:             pr.Author,
+			AuthorAssociation:  pr.AuthorAssociation,
+			Me:                 me,
+			ReviewersKnown:     pr.ReviewersKnown,
+			RequestedReviewers: pr.RequestedReviewers,
+			HasPostedDraft:     pr.HasPostedDraft,
+		}
+		rp := repoHitsByKey[repoKey]
+		if rp == nil {
+			rp = &WatchRepoPreview{Name: pr.Repo}
+			repoHitsByKey[repoKey] = rp
+		}
+		rp.OpenPRs++
+		// Model-only rules count every matching open PR without deciding action.
+		for i, r := range nextRoutes {
+			if r.Action == "" && store.MatchRouteConditions(r, ctx) {
+				p.RuleHits[i].OpenPRs++
+			}
+		}
+		decision := store.EvaluateReviewRules(nextRoutes, ctx)
+		switch decision.State {
+		case store.RuleEvalMatched:
+			p.RuleHits[decision.Index].OpenPRs++
+			if decision.Action == store.RouteActionReview {
+				p.RuleHits[decision.Index].Review++
+				rp.ReviewPRs++
+			} else if decision.Action == store.RouteActionSkip {
+				p.RuleHits[decision.Index].Skip++
+				rp.SkipPRs++
+			}
+		case store.RuleEvalNoMatch:
+			p.UnmatchedOpenPRs++
+			rp.UnmatchedPRs++
 		}
 	}
-	if !repoAutoPostExpanded && next.Watch.AutoPost {
-		for _, r := range old.Repos {
-			if r.AutoPost != nil && !*r.AutoPost && next.EffectiveAutoPost(r.Name) {
-				repoAutoPostExpanded = true
+	if len(repoHitsByKey) > 0 {
+		p.RepoHits = make([]WatchRepoPreview, 0, len(repoHitsByKey))
+		for _, k := range slices.Sorted(maps.Keys(repoHitsByKey)) {
+			p.RepoHits = append(p.RepoHits, *repoHitsByKey[k])
+		}
+	}
+
+	addedAutoPost := false
+	if next.AnyAutoPostEnabled() && len(p.Added) > 0 {
+		for _, name := range p.Added {
+			if next.EffectiveAutoPost(name) || next.HasAnyRouteAutoPostEnabled() {
+				addedAutoPost = true
 				break
 			}
 		}
 	}
-	if !repoAutoPostExpanded && !next.Watch.AutoPost && next.AnyAutoPostEnabled() {
-		if whoExpanded || addedRole || userChanged {
-			repoAutoPostExpanded = true
-		} else {
-			for _, r := range next.Repos {
-				if r.AutoPost == nil || !*r.AutoPost {
-					continue
-				}
-				key := store.RepoKey(r.Name)
-				if key == "" {
-					continue
-				}
-				// A new owner can bring an inherit auto_post repo into scope before
-				// discovery lists it, so the repo never appears in p.Added.
-				owner, _, ownerOK := strings.Cut(strings.TrimSpace(r.Name), "/")
-				if slices.ContainsFunc(p.Added, func(name string) bool { return store.RepoKey(name) == key }) ||
-					(b[key] == store.RepoWatchInclude && a[key] != store.RepoWatchInclude) ||
-					(a[key] == store.RepoWatchExclude && b[key] != store.RepoWatchExclude) ||
-					(ownerOK && next.Watch.HasOwner(owner) && !old.Watch.HasOwner(owner)) {
-					repoAutoPostExpanded = true
-					break
-				}
-			}
-		}
-	}
-	p.RequiresConfirmation = next.AnyAutoPostEnabled() && (repoAutoPostExpanded || (next.Watch.AutoPost && (expand || len(p.Added) > 0)))
+	p.RequiresConfirmation = next.AnyAutoPostEnabled() && (store.AutoPostMayExpand(old, next) || addedAutoPost)
 	return p, nil
 }

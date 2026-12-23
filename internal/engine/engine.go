@@ -175,9 +175,20 @@ type prState struct {
 	dirty          bool
 }
 
+type previewPR struct {
+	Repo               string
+	Author             string
+	AuthorAssociation  string
+	Draft              bool
+	ReviewersKnown     bool
+	RequestedReviewers []string
+	HasPostedDraft     bool
+}
+
 type Snapshot struct {
-	Watch  WatchInventory
-	config store.Config
+	Watch   WatchInventory
+	config  store.Config
+	openPRs []previewPR
 
 	Version          uint64
 	Readiness        string
@@ -203,6 +214,9 @@ type PRView struct {
 	Eligible            bool           `json:"eligible"`
 	Action              policy.Action  `json:"action,omitempty"`
 	Reason              policy.Reason  `json:"reason,omitempty"`
+	RuleReason          policy.Reason  `json:"rule_reason,omitempty"`
+	MatchedRuleIndex    *int           `json:"matched_rule_index,omitempty"`
+	MatchedRuleName     string         `json:"matched_rule_name,omitempty"`
 	At                  time.Time      `json:"at,omitempty,omitzero"`
 	Request             *state.Request `json:"request,omitempty"`
 	Running             *AttemptView   `json:"running,omitempty"`

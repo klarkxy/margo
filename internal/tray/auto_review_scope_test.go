@@ -5,274 +5,291 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func TestAutoReviewScopeShots(t *testing.T) {
-	dir := os.Getenv("MARGO_SCOPE_SHOTS")
+func TestOrderedRulesUIAndStopAutoPost(t *testing.T) {
+	on := true
+	off := false
+	cfg := store.DefaultConfig()
+	cfg.Model = "p1/gpt-5"
+	cfg.Providers = []store.ProviderConfig{{Name: "p1", BaseURL: "https://example.com/v1"}}
+	cfg.Watch.Owners = []string{"klarkxy"}
+	cfg.Watch.AutoPost = false
+	cfg.Repos = []store.RepoConfig{
+		{Name: "Fei-Craft/DS-Bot", WatchMode: store.RepoWatchInclude},
+		{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude},
+	}
+	cfg.Routes = []store.RouteConfig{
+		{Name: "skip-bots", Authors: []string{"@*bot*"}, Action: store.RouteActionSkip},
+		{Name: "requested", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview, AutoPost: &on},
+		{Name: "ds-bot-ext", Repos: []string{"Fei-Craft/DS-Bot"}, Authors: []string{"CONTRIBUTOR", "NONE"}, Action: store.RouteActionReview, AutoPost: &off, Model: "p1/gpt-5"},
+	}
+
+	m, f := discoveryT10Fixture(t, cfg, discoveryF58(false))
+	f.preview = api.WatchPreview{
+		Revision:         m.cfgRevision,
+		InventoryVersion: "inv.1",
+		Login:            "reviewer[bot]",
+		RuleHits: []api.WatchRuleHit{
+			{Index: 0, Name: "skip-bots", Action: store.RouteActionSkip, OpenPRs: 2, Skip: 2},
+			{Index: 1, Name: "requested", Action: store.RouteActionReview, OpenPRs: 1, Review: 1},
+			{Index: 2, Name: "ds-bot-ext", Action: store.RouteActionReview, OpenPRs: 4, Review: 4},
+		},
+		UnmatchedOpenPRs: 3,
+		RepoHits: []api.WatchRepoPreview{
+			{Name: "Fei-Craft/DS-Bot", OpenPRs: 9, ReviewPRs: 5, SkipPRs: 2, UnmatchedPRs: 2},
+		},
+	}
+
+	// 1. Rules tab renders rule cards, badges, live hit counts, and unmatched summary.
+	m.repoTab = reposRoutes
+	v := ui.NewTester(m.View, 1164, 900)
+	v.Frame()
+	waitPhaseB(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.rulePreviewValid
+	})
+	v.Frame()
+	texts := strings.Join(v.Texts(), " | ")
+	for _, want := range []string{
+		"#1 skip-bots",
+		"#2 requested",
+		"#3 ds-bot-ext",
+		m.Text("ruleActionSkip"),
+		m.Text("ruleActionReview"),
+		fmt.Sprintf(m.Text("ruleHitsOpenPRs"), 2),
+		fmt.Sprintf(m.Text("ruleHitsOpenPRs"), 4),
+		fmt.Sprintf(m.Text("ruleUnmatchedOpenPRs"), 3),
+	} {
+		if !strings.Contains(texts, want) {
+			t.Fatalf("rules tab missing %q in %s", want, texts)
+		}
+	}
+
+	// 2. Emergency stop auto-post clears route-level auto_post too.
+	if !m.cfgForm.anyAutoPostEnabled() || !m.cfgBase.AnyAutoPostEnabled() {
+		t.Fatal("route auto_post=true must be detected by anyAutoPostEnabled")
+	}
+	stop := m.prepareStopAutoPost()
+	if stop == nil {
+		t.Fatal("prepareStopAutoPost returned nil for route-level auto_post")
+	}
+	if err := stop(t.Context()); err != nil {
+		t.Fatalf("stop auto-post: %v", err)
+	}
+	m.syncConfigFormUI()
+	saved := f.cfgSnapshot()
+	if saved.AnyAutoPostEnabled() || saved.Routes[1].AutoPost != nil {
+		t.Fatalf("route auto_post survived emergency stop: %+v", saved.Routes)
+	}
+	if m.cfgForm.anyAutoPostEnabled() || m.cfgForm.Routes[1].AutoPost != nil {
+		t.Fatalf("form route auto_post survived emergency stop: %+v", m.cfgForm.Routes)
+	}
+
+	// 3. Post-add repo prompt shows open PR hit counts & quick-add rule button.
+	m.repoTab = reposList
+	m.justAddedRepo = "Fei-Craft/DS-Bot"
+	v.Frame()
+	waitPhaseB(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.rulePreviewValid && m.rulePreviewRev == m.cfgRevision
+	})
+	v.Frame()
+	wantPrompt := fmt.Sprintf(m.Text("repoPostAddPrompt"), "Fei-Craft/DS-Bot", 9, 5)
+	if !v.HasText(wantPrompt) || !v.HasText(m.Text("repoPostAddQuickRule")) {
+		t.Fatalf("post-add prompt missing %q: %q", wantPrompt, v.Texts())
+	}
+	if err := v.Click(m.Text("repoPostAddQuickRule")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if m.repoTab != reposRoutes || !m.routeAddOpen || m.cfgForm.NewRouteRepos != "Fei-Craft/DS-Bot" || m.cfgForm.NewRouteAction != store.RouteActionReview {
+		t.Fatalf("quick-add rule failed: tab=%d open=%v repos=%q action=%q", m.repoTab, m.routeAddOpen, m.cfgForm.NewRouteRepos, m.cfgForm.NewRouteAction)
+	}
+}
+
+func TestPRListMatchedRuleAndCreateRuleFromPR(t *testing.T) {
+	idx0 := 0
+	cfg := store.DefaultConfig()
+	cfg.Routes = []store.RouteConfig{{Name: "skip-bots", Authors: []string{"@*bot*"}, Action: store.RouteActionSkip}}
+	prs := []engine.PRView{
+		{
+			Key:               state.NewPRKey("Fei-Craft", "DS-Bot", 42),
+			Title:             "Bump deps",
+			Author:            "dependabot[bot]",
+			AuthorAssociation: "NONE",
+			State:             "open",
+			Action:            policy.ActionIdle,
+			Reason:            policy.ReasonRuleSkip,
+			RuleReason:        policy.ReasonRuleSkip,
+			MatchedRuleIndex:  &idx0,
+			MatchedRuleName:   "skip-bots",
+		},
+		{
+			Key:               state.NewPRKey("Fei-Craft", "DS-Bot", 99),
+			Title:             "Fix parser",
+			Author:            "alice",
+			AuthorAssociation: "CONTRIBUTOR",
+			State:             "open",
+			Action:            policy.ActionIdle,
+			Reason:            policy.ReasonNoRuleMatched,
+			RuleReason:        policy.ReasonNoRuleMatched,
+		},
+	}
+	f := &fakeClient{
+		status: api.Status{Language: "zh", Version: "dev", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion},
+		cfg:    cfg,
+		hasCfg: true,
+		prs:    prs,
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.SetActivePage(PageWorkbench)
+	m.SetWBMode(wbModePRs)
+	m.Select("Fei-Craft/DS-Bot", 99)
+	v := ui.NewTester(m.View, 1164, 751)
+	v.Frame()
+	texts := strings.Join(v.Texts(), " | ")
+	if !strings.Contains(texts, fmt.Sprintf(m.Text("prMatchedRuleSkip"), 1, "skip-bots")) {
+		t.Fatalf("PR list missing matched skip rule text: %s", texts)
+	}
+	if !strings.Contains(texts, m.Text("prNoRuleMatched")) {
+		t.Fatalf("PR list missing no_rule_matched text: %s", texts)
+	}
+	if err := v.Click(m.Text("prCreateRuleFrom")); err != nil {
+		t.Fatalf("click create rule from PR: %v", err)
+	}
+	v.Frame()
+	if m.ActivePage() != PageRepos || m.repoTab != reposRoutes || !m.routeAddOpen {
+		t.Fatalf("create rule from PR did not open rules editor: page=%d tab=%d open=%v", m.ActivePage(), m.repoTab, m.routeAddOpen)
+	}
+	if !strings.EqualFold(m.cfgForm.NewRouteRepos, "Fei-Craft/DS-Bot") || m.cfgForm.NewRouteAuthors != "CONTRIBUTOR" || m.cfgForm.NewRouteAction != store.RouteActionReview {
+		t.Fatalf("create rule prefill mismatch: repos=%q authors=%q action=%q", m.cfgForm.NewRouteRepos, m.cfgForm.NewRouteAuthors, m.cfgForm.NewRouteAction)
+	}
+}
+
+func TestZZShotsOrderedRules(t *testing.T) {
+	dir := os.Getenv("MARGO_SHOTS")
 	if dir == "" {
 		t.Skip()
 	}
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, lang := range []string{"zh", "en", "ja"} {
-		for _, state := range []struct {
-			name, who string
-			roles     []string
-		}{
-			{"default", "all", nil},
-			{"requested", "requested", nil},
-			{"all", "all", knownRoles},
-			{"empty", "mine", []string{}},
-			{"repair", "requested", []string{" OWNER ", "UNKNOWN"}},
-		} {
-			cfg := store.DefaultConfig()
-			cfg.Watch.Who, cfg.Watch.Authors = state.who, state.roles
-			m, f := discoveryT10Fixture(t, cfg, discoveryF58(false))
-			f.status.Language = lang
-			if _, err := m.Refresh(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			m.repoTab = reposScope
-			for _, size := range []struct {
-				name string
-				w, h int
-			}{{"wide", 1164, 751}, {"narrow", 480, 750}} {
-				ui.Render(m.View, size.w, size.h, 1)
-				img := ui.Render(m.View, size.w, size.h, 1)
-				file, err := os.Create(filepath.Join(dir, lang+"-"+state.name+"-"+size.name+".png"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				err = png.Encode(file, img)
-				file.Close()
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
-	}
-}
-
-func TestAutoReviewScopeExplanation(t *testing.T) {
-	for _, login := range []string{"", "octocat"} {
-		inv := discoveryF58(false)
-		inv.Login = login
-		m, client := discoveryT10Fixture(t, store.DefaultConfig(), inv)
-		m.repoTab = reposScope
-		v := ui.NewTester(m.View, 480, 750)
-		v.Frame()
-		account := "@" + login
-		if login == "" {
-			account = m.Text("repoScopePending")
-		}
-		if !v.HasText(fmt.Sprintf(m.Text("cfgGitHubActive"), account)) || !v.HasText(m.Text("repoScopeGlobal")) || client.saveCalls != 0 {
-			t.Fatalf("account %q or global scope missing: %q", login, v.Texts())
-		}
-	}
-	for _, who := range []string{"all", "requested"} {
-		t.Run(who, func(t *testing.T) {
-			cfg := store.DefaultConfig()
-			cfg.Watch.Who = who
-			m, _ := discoveryT10Fixture(t, cfg, discoveryF58(false))
-			m.repoTab = reposScope
-			v := ui.NewTester(m.View, 1164, 1100)
-			v.Frame()
-			before := m.repoScopeSummary()
-			if strings.Contains(before, "OWNER") || strings.Contains(before, "∩") || !strings.Contains(before, m.Text("roleOwner")) {
-				t.Fatalf("expected localized roles in %q", before)
-			}
-			decide := func(me string, invited, posted, draft bool) policy.Decision {
-				t.Helper()
-				next, err := m.cfgForm.toConfig(cfg)
-				if err != nil {
-					t.Fatal(err)
-				}
-				w, err := store.ResolveWatch(next)
-				if err != nil {
-					t.Fatal(err)
-				}
-				now := time.Now()
-				obs := &policy.Observation{State: "open", HeadSHA: "abc", HeadSeenAt: now.Add(-time.Hour), Author: "alice", AuthorAssociation: "FIRST_TIME_CONTRIBUTOR", ReviewersKnown: true, Draft: draft}
-				if invited {
-					obs.RequestedReviewers = []string{"bot"}
-				}
-				w.WaitForChecks = false
-				in := policy.Input{Now: now, Me: me, Pull: obs, Settings: w, Repo: policy.RepoScope{Watched: true}}
-				in.Doc.Tracked, in.Doc.HasPostedDraft = posted, posted
-				return policy.Decide(in)
-			}
-			if d := decide("bot", true, false, false); d.Reason != policy.ReasonAuthorNotAllowed {
-				t.Fatal(d)
-			}
-			if err := v.Click(m.Text("repoRolesAll")); err != nil {
-				t.Fatal(err)
-			}
-			v.Frame()
-			if m.repoScopeSummary() == before || !v.HasText(m.repoScopeSummary()) {
-				t.Fatalf("summary did not update: %q", v.Texts())
-			}
-			if d := decide("bot", true, false, false); d.Action != policy.ActionRun {
-				t.Fatal(d)
-			}
-			if d := decide("bot", true, false, true); d.Reason != policy.ReasonDraftPR {
-				t.Fatal(d)
-			}
-			if who == "requested" {
-				if d := decide("", true, false, false); d.Reason != policy.ReasonIdentityUnknown {
-					t.Fatal(d)
-				}
-				// Team requests do not populate the list of individual reviewers.
-				if d := decide("bot", false, false, false); d.Reason != policy.ReasonWhoMismatch {
-					t.Fatal(d)
-				}
-				if d := decide("bot", false, true, false); d.Action != policy.ActionRun {
-					t.Fatal(d)
-				}
-			}
-		})
-	}
-	for _, tc := range []struct {
-		name    string
-		roles   []string
-		invalid bool
-	}{
-		{"inherit", nil, false},
-		{"empty", []string{}, false},
-		{"explicit", store.DefaultWatchAuthors(), false},
-		{"seven", knownRoles, false},
-		{"unknown", []string{"OWNER", "UNKNOWN"}, true},
-		{"spaces", []string{" OWNER "}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := store.DefaultConfig()
-			cfg.Watch.Authors = tc.roles
-			m, client := discoveryT10Fixture(t, cfg, discoveryF58(false))
-			base := newConfigForm(cfg)
-			v := ui.NewTester(m.View, 1164, 1200)
-			for _, tab := range []int{reposScope, reposDiscovery, reposScope} {
-				m.repoTab = tab
-				v.Frame()
-			}
-			if client.saveCalls != 0 || !reflect.DeepEqual(client.cfg.Watch.Authors, tc.roles) {
-				t.Fatal("navigation rewrote authors")
-			}
-			click := func(key string) {
-				t.Helper()
-				if err := v.Click(m.Text(key)); err != nil {
-					t.Fatal(err)
-				}
-				v.Frame()
-			}
-			edit := "repoRolesAll"
-			if tc.name == "seven" {
-				edit = "repoRolesNone"
-			}
-			click(edit)
-			m.configChange("watch.authors", &base).undo()
-			m.stageConfigEdit()
-			v.Frame()
-			if m.cfgForm.WatchAuthors != base.WatchAuthors || m.cfgForm.UseDefaultAuthors != base.UseDefaultAuthors || m.cfgForm.ConfirmRoleRepair {
-				t.Fatal("undo changed original authors")
-			}
-			want := tc.roles
-			if tc.invalid {
-				if _, err := m.cfgForm.toConfig(cfg); err == nil {
-					t.Fatal("invalid role accepted")
-				}
-				click(edit)
-				if _, err := m.cfgForm.toConfig(cfg); err == nil {
-					t.Fatal("repair accepted before confirmation")
-				}
-				click("repoConfirmRoles")
-				want = knownRoles
-			} else {
-				click("whoReq")
-			}
-			done := make(chan struct{}, 1)
-			m.Redraw = func() { done <- struct{}{} }
-			clickConfigApply(t, m, v)
-			select {
-			case <-done:
-			case <-time.After(3 * time.Second):
-				t.Fatal("save timeout")
-			}
-			v.Frame()
-			if client.saveCalls != 1 || !reflect.DeepEqual(client.cfg.Watch.Authors, want) {
-				t.Fatalf("save calls=%d roles=%#v want %#v", client.saveCalls, client.cfg.Watch.Authors, want)
-			}
-			reopened, _ := discoveryT10Fixture(t, client.cfg, discoveryF58(false))
-			next, err := reopened.cfgForm.toConfig(client.cfg)
-			if err != nil || !reflect.DeepEqual(next.Watch.Authors, want) {
-				t.Fatalf("reopened roles=%#v err=%v", next.Watch.Authors, err)
-			}
-		})
-	}
-}
-
-func TestScopeCustomSelectionAndOfflineAccount(t *testing.T) {
-	for _, extra := range []bool{false, true} {
-		cfg := store.DefaultConfig()
-		if extra {
-			cfg.Watch.Authors = []string{"MANNEQUIN"}
-		}
-		m, _ := discoveryT10Fixture(t, cfg, discoveryF58(false))
-		m.repoTab = reposScope
-		m.mu.Lock()
-		m.discovery.err = api.ErrNotRunning
-		m.mu.Unlock()
-		v := ui.NewTester(m.View, 1164, 1000)
-		v.Frame()
-		if !v.HasText(fmt.Sprintf(m.Text("cfgGitHubActive"), m.Text("serviceUnknownVersion")+" · "+m.Text("serviceOffline"))) {
-			t.Fatal(v.Texts())
-		}
-		for _, key := range []string{"repoRolesAll", "repoRolesCustom"} {
-			if err := v.Click(m.Text(key)); err != nil {
-				t.Fatal(err)
-			}
-			v.Frame()
-			next, err := m.cfgForm.toConfig(cfg)
-			want := append([]string{}, knownRoles...)
-			if extra {
-				want = append(want, "MANNEQUIN")
-			}
-			if err != nil || !reflect.DeepEqual(next.Watch.Authors, want) {
-				t.Fatalf("%s: got %v want %v, err=%v", key, next.Watch.Authors, want, err)
-			}
-		}
-	}
-}
-
-func TestScopeReloadRestoresAllRolesPreset(t *testing.T) {
-	cfg := store.DefaultConfig()
-	cfg.Watch.Authors = knownRoles
-	m, client := discoveryT10Fixture(t, cfg, discoveryF58(false))
-	m.repoTab = reposScope
-	v := ui.NewTester(m.View, 1164, 1000)
-	v.Frame()
-	for _, key := range []string{"repoRolesCustom", "whoReq"} {
-		if err := v.Click(m.Text(key)); err != nil {
+	save := func(name string, m *Model, w, h int) {
+		t.Helper()
+		_ = ui.Render(m.View, w, h, 1)
+		img := ui.Render(m.View, w, h, 1)
+		file, err := os.Create(filepath.Join(dir, name+".png"))
+		if err != nil {
 			t.Fatal(err)
 		}
-		v.Frame()
+		defer file.Close()
+		if err := png.Encode(file, img); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if !m.customAuthorSelection || !m.cfgDirty {
-		t.Fatal("expected a custom selection and a pending relationship change")
+
+	on, off := true, false
+	cfg := store.DefaultConfig()
+	cfg.Model = "magpie/deepseek-v4.1-flash"
+	cfg.Watch.Owners = []string{"klarkxy"}
+	cfg.Repos = []store.RepoConfig{
+		{Name: "Fei-Craft/DS-Bot", WatchMode: store.RepoWatchInclude},
+		{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude},
 	}
-	if err := m.prepareConfigReload()(t.Context()); err != nil {
-		t.Fatal(err)
+	cfg.Routes = []store.RouteConfig{
+		{Name: "机器人跳过", Authors: []string{"@*bot*"}, Action: store.RouteActionSkip},
+		{Name: "有人请我审", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview, AutoPost: &on},
+		{Name: "DS-Bot 外部贡献", Repos: []string{"Fei-Craft/DS-Bot"}, Authors: []string{"CONTRIBUTOR", "NONE"}, Action: store.RouteActionReview, AutoPost: &off, Model: "@cheap"},
+		{Name: "我的仓库", Repos: []string{"klarkxy/*"}, Authors: []string{"OWNER", "MEMBER", "COLLABORATOR"}, Action: store.RouteActionReview},
 	}
-	v.Frame()
-	if m.customAuthorSelection || m.cfgDirty || !m.cfgForm.allAuthorsSelected() || client.saveCalls != 0 {
-		t.Fatal("discard should restore the saved seven-role preset without saving")
+	idx0, idx2 := 0, 2
+	prs := []engine.PRView{
+		{Key: state.NewPRKey("Fei-Craft", "DS-Bot", 42), Title: "chore(deps): bump vitest", Author: "dependabot[bot]", AuthorAssociation: "NONE", State: "open", Action: policy.ActionIdle, Reason: policy.ReasonRuleSkip, RuleReason: policy.ReasonRuleSkip, MatchedRuleIndex: &idx0, MatchedRuleName: "机器人跳过"},
+		{Key: state.NewPRKey("Fei-Craft", "DS-Bot", 99), Title: "feat: support ordered rules", Author: "alice", AuthorAssociation: "CONTRIBUTOR", State: "open", Action: policy.ActionWait, Reason: policy.ReasonDebounce, RuleReason: policy.ReasonRuleReview, MatchedRuleIndex: &idx2, MatchedRuleName: "DS-Bot 外部贡献"},
+		{Key: state.NewPRKey("klarkxy", "margo", 226), Title: "feat(watch): ordered review rules", Author: "stranger", AuthorAssociation: "NONE", State: "open", Action: policy.ActionIdle, Reason: policy.ReasonNoRuleMatched, RuleReason: policy.ReasonNoRuleMatched},
 	}
+	preview := api.WatchPreview{
+		Revision:         "current",
+		InventoryVersion: "inv.1",
+		Login:            "klarkxy",
+		RuleHits: []api.WatchRuleHit{
+			{Index: 0, Name: "机器人跳过", Action: store.RouteActionSkip, OpenPRs: 12, Skip: 12},
+			{Index: 1, Name: "有人请我审", Action: store.RouteActionReview, OpenPRs: 3, Review: 3},
+			{Index: 2, Name: "DS-Bot 外部贡献", Action: store.RouteActionReview, OpenPRs: 18, Review: 18},
+			{Index: 3, Name: "我的仓库", Action: store.RouteActionReview, OpenPRs: 5, Review: 5},
+		},
+		UnmatchedOpenPRs: 4,
+		RepoHits: []api.WatchRepoPreview{
+			{Name: "Fei-Craft/DS-Bot", OpenPRs: 34, ReviewPRs: 21, SkipPRs: 12, UnmatchedPRs: 1},
+		},
+	}
+
+	makeModel := func() *Model {
+		f := &fakeClient{
+			status:    api.Status{Language: "zh", Version: "dev", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion},
+			cfg:       cfg,
+			hasCfg:    true,
+			inventory: discoveryF58(false),
+			prs:       prs,
+			preview:   preview,
+		}
+		m := NewModel(f)
+		m.SetWindowVisible(true)
+		_, _ = m.Refresh(t.Context())
+		m.syncConfigFormUI()
+		m.mu.Lock()
+		m.rulePreview = preview
+		m.rulePreviewRev = m.cfgRevision
+		m.rulePreviewEdit = m.cfgEditRev
+		m.rulePreviewValid = true
+		m.mu.Unlock()
+		return m
+	}
+
+	// 1. Rules list (wide & narrow)
+	m := makeModel()
+	m.SetActivePage(PageRepos)
+	m.repoTab = reposRoutes
+	save("rules-list-1164x751", m, 1164, 751)
+	save("rules-list-480x750", m, 480, 750)
+
+	// 2. Rule edit (expanded editor)
+	m = makeModel()
+	m.SetActivePage(PageRepos)
+	m.repoTab = reposRoutes
+	m.routeEditing["route-edit:2"] = true
+	save("rules-edit-1164x751", m, 1164, 751)
+	save("rules-edit-480x750", m, 480, 750)
+
+	// 3. Post-add repo prompt on Repositories tab (wide & narrow)
+	m = makeModel()
+	m.SetActivePage(PageRepos)
+	m.repoTab = reposList
+	m.justAddedRepo = "Fei-Craft/DS-Bot"
+	save("repos-post-add-1164x751", m, 1164, 751)
+	save("repos-post-add-480x750", m, 480, 750)
+
+	// 4. PR list showing matched rule & "Create rule from this PR"
+	m = makeModel()
+	m.SetActivePage(PageWorkbench)
+	m.SetWBMode(wbModePRs)
+	m.Select("klarkxy/margo", 226)
+	save("pr-matched-rule-1164x751", m, 1164, 751)
+	save("pr-matched-rule-480x750", m, 480, 750)
 }

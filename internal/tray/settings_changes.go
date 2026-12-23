@@ -460,7 +460,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 				r := &f.Repos[z]
 				r.TokensPerDay = 0
 				delete(f.RepoTokenInputs, name)
-				if r.EffectiveWatchMode() == store.RepoWatchInherit && !r.HasReviewOverrides() {
+				if r.WatchMode == "" && !r.Watch && !r.HasReviewOverrides() && store.FindRepo(m.cfgBase, r.Name) == nil {
 					m.deleteRepoRule(z)
 				}
 			}),
@@ -483,7 +483,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 				r := &f.Repos[z]
 				r.MaxLines = 0
 				delete(f.RepoMaxLinesInputs, name)
-				if r.EffectiveWatchMode() == store.RepoWatchInherit && !r.HasReviewOverrides() {
+				if r.WatchMode == "" && !r.Watch && !r.HasReviewOverrides() && store.FindRepo(m.cfgBase, r.Name) == nil {
 					m.deleteRepoRule(z)
 				}
 			}),

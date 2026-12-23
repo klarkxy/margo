@@ -224,27 +224,26 @@ func TestReadRecoveryDoesNotDiscardEdits(t *testing.T) {
 }
 
 func TestAuthorChipRoundTripRestoresOriginal(t *testing.T) {
-	for _, authors := range [][]string{nil, {}, {"owner", "Member", "MEMBER", "collaborator"}} {
-		cfg := store.DefaultConfig()
-		cfg.Watch.Authors = authors
-		m, client := phaseBFixture(t, cfg)
-		m.SetActivePage(PageRepos)
-		m.repoTab = reposScope
-		view := ui.NewTester(m.View, 1180, 1300)
-		for i := 0; i < 2; i++ {
-			if err := view.Click(m.Text("roleMember")); err != nil {
-				t.Fatal(err)
-			}
-			view.Frame()
-			if i == 0 {
-				checkDraftFields(t, m, "watch.authors")
-			}
+	cfg := store.DefaultConfig()
+	cfg.Routes = []store.RouteConfig{{Name: "team", Authors: []string{"OWNER", "MEMBER"}, Action: store.RouteActionReview}}
+	m, client := phaseBFixture(t, cfg)
+	m.SetActivePage(PageRepos)
+	m.repoTab = reposRoutes
+	m.routeEditing["route-edit:0"] = true
+	view := ui.NewTester(m.View, 1180, 1300)
+	for i := 0; i < 2; i++ {
+		if err := view.Click(m.Text("roleContrib")); err != nil {
+			t.Fatal(err)
 		}
-		checkDraftFields(t, m)
-		got, err := m.cfgForm.toConfig(m.cfgBase)
-		if err != nil || !reflect.DeepEqual(got.Watch.Authors, authors) || client.saveCalls != 0 {
-			t.Fatalf("authors=%#v want %#v err=%v saves=%d", got.Watch.Authors, authors, err, client.saveCalls)
+		view.Frame()
+		if i == 0 {
+			checkDraftFields(t, m, "routes")
 		}
+	}
+	checkDraftFields(t, m)
+	got, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil || !slices.Equal(got.Routes[0].Authors, []string{"OWNER", "MEMBER"}) || client.saveCalls != 0 {
+		t.Fatalf("authors=%#v err=%v saves=%d", got.Routes[0].Authors, err, client.saveCalls)
 	}
 }
 
@@ -321,39 +320,14 @@ func TestProviderSaveDuringNewDraftDoesNotUndoOnApply(t *testing.T) {
 }
 
 func TestRoleModeSelectionAndChipUndo(t *testing.T) {
-	m, client := phaseBFixture(t, store.DefaultConfig())
+	cfg := store.DefaultConfig()
+	cfg.Watch.Authors = []string{"INVALID_ROLE"}
+	m, client := phaseBFixture(t, cfg)
 	m.SetActivePage(PageRepos)
-	m.repoTab = reposScope
+	m.repoTab = reposRoutes
 	v := ui.NewTester(m.View, 1180, 1300)
-	click := func(key string) {
-		t.Helper()
-		if err := v.Click(m.Text(key)); err != nil {
-			t.Fatal(err)
-		}
-		v.Frame()
-	}
-	click("roleMember")
-	if m.cfgForm.usesDefaultAuthors() {
-		t.Fatal("modified defaults still shown as inherited")
-	}
-	click("roleMember")
-	checkDraftFields(t, m)
-	if !m.cfgForm.usesDefaultAuthors() {
-		t.Fatal("chip undo did not restore inherited mode")
-	}
-	click("repoRolesCustom")
-	checkDraftFields(t, m, "watch.authors")
-	click("roleMember")
-	click("roleMember")
-	checkDraftFields(t, m, "watch.authors")
-	next, err := m.cfgForm.toConfig(m.cfgBase)
-	if err != nil || m.cfgForm.usesDefaultAuthors() || next.Watch.Authors == nil || watchAuthorsCustomized(m.cfgForm.WatchAuthors) {
-		t.Fatalf("explicit custom mode lost after undo: %#v, %v", next.Watch.Authors, err)
-	}
-	click("repoRolesDefault")
-	checkDraftFields(t, m)
-	if client.saveCalls != 0 {
-		t.Fatal("mode change saved the draft")
+	if !v.HasText(m.Text("cfgAuthors")) || client.saveCalls != 0 {
+		t.Fatal("legacy invalid role repair not visible on Rules tab")
 	}
 }
 
@@ -368,7 +342,7 @@ func TestRepoRepairPreservesSelectedLiterals(t *testing.T) {
 	m.cfgForm.Repos[0].Name = "org/app"
 	m.stageConfigEdit()
 	got, err := m.cfgForm.toConfig(cfg)
-	want := []store.RepoConfig{{Name: "org/app", Model: " custom ", Effort: "high"}}
+	want := []store.RepoConfig{{Name: "org/app", Watch: true, WatchMode: store.RepoWatchInclude, Model: " custom ", Effort: "high"}}
 	if err != nil || !slices.Equal(got.Repos, want) || client.saveCalls != 0 {
 		t.Fatalf("rename rewrote selected fields: %#v, %v", got.Repos, err)
 	}

@@ -356,7 +356,7 @@ func TestStopAutoPostHTTPNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Watch.AutoPost || got.Watch.Authors == nil || got.Watch.Limits.PerHour != cfg.Watch.Limits.PerHour ||
+	if got.Watch.AutoPost || got.AnyAutoPostEnabled() || got.Watch.Limits.PerHour != cfg.Watch.Limits.PerHour ||
 		len(got.Repos) != 1 || got.Repos[0].Name != "Acme/R" {
 		t.Fatal("expected only the stop and v2 repository normalization on disk")
 	}
@@ -385,9 +385,9 @@ func TestStopAutoPostRejectsChangedPolicyAndStaleActiveRevision(t *testing.T) {
 		t.Fatal("accepted inactive revision")
 	}
 	reply.ActiveRevision = reply.Revision
-	reply.Config.Watch.Authors = nil
+	reply.Config.Routes = []store.RouteConfig{{Name: "changed", Action: store.RouteActionSkip}}
 	if confirmsAutoPostStop(reply, want) {
-		t.Fatal("accepted default authors instead of explicit empty list")
+		t.Fatal("accepted changed routes policy")
 	}
 }
 

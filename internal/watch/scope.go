@@ -43,7 +43,7 @@ func ResolveRepoScope(cfg store.Config, name string, facts RepoFacts) ScopeDecis
 func (r ScopeResolver) Resolve(name string, f RepoFacts) ScopeDecision {
 	key := store.RepoKey(name)
 	ids := r.index[key]
-	d := ScopeDecision{ConfigIndices: ids, Mode: store.RepoWatchInherit}
+	d := ScopeDecision{ConfigIndices: ids}
 	if len(ids) > 1 || !store.ValidRepoName(name) {
 		d.Mode = ""
 		d.ScopeReason = "config_conflict"

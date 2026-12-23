@@ -200,8 +200,8 @@ func TestDiscovery_T27MissingIsNotWithdrawalOrInvitation(t *testing.T) {
 	h.releasePoll()
 	check(unknown, policy.ReasonReviewersUnknown)
 	check(p, policy.ReasonDebounce)
-	check(requestedPull(1), policy.ReasonWhoMismatch)
-	check(unknown, policy.ReasonWhoMismatch)
+	check(requestedPull(1), policy.ReasonNoRuleMatched)
+	check(unknown, policy.ReasonNoRuleMatched)
 	check(p, policy.ReasonDebounce)
 	unknown.HeadSHA = "other"
 	check(unknown, policy.ReasonReviewersUnknown)
@@ -224,7 +224,7 @@ func TestDiscovery_T27ExecutorWithdrawalPreventsAutoPost(t *testing.T) {
 		t.Fatalf("draft lost: %+v", finished)
 	}
 	view := h.engine.Snapshot().PRs[0]
-	if view.Publishing || view.Reason != policy.ReasonWhoMismatch || len(h.publisher.posts) > 0 {
+	if view.Publishing || view.Reason != policy.ReasonNoRuleMatched || len(h.publisher.posts) > 0 {
 		t.Fatalf("withdrawn before auto-post: %+v", view)
 	}
 }

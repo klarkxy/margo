@@ -270,7 +270,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 		// Persist the hold with the draft finish so a crash before the publication
 		// journal entry cannot strand a completed watch review.
-		if !suppressPost && ra.attempt.Trigger == policy.TriggerWatch && e.cfg.EffectiveAutoPost(key.FullName()) && !draft.IsIncomplete() {
+		if !suppressPost && ra.attempt.Trigger == policy.TriggerWatch && e.effectiveAutoPostForPR(pr) && !draft.IsIncomplete() {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
 		checked.closedRequests = result.closedRequests

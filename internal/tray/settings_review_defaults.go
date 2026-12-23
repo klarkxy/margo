@@ -121,15 +121,13 @@ func (m *Model) jumpToConfigField(key string) {
 	switch {
 	case key == "watch.owners" || strings.HasPrefix(key, "watch.owners["):
 		m.focusConfigKey = "watch.owners"
-		m.locateRepoTab(reposDiscovery)
+		m.autoDiscoveryOpen = true
+		m.locateRepoTab(reposList)
 		return
-	case key == "routes" || strings.HasPrefix(key, "routes[") || strings.HasPrefix(key, "routes.") || key == "people" || strings.HasPrefix(key, "people["):
+	case key == "routes" || strings.HasPrefix(key, "routes[") || strings.HasPrefix(key, "routes.") || key == "people" || strings.HasPrefix(key, "people[") ||
+		key == "watch.who" || key == "watch.authors" || strings.HasPrefix(key, "watch.authors["):
 		m.focusConfigKey = ""
 		m.locateRepoTab(reposRoutes)
-		return
-	case key == "watch.who" || key == "watch.authors" || strings.HasPrefix(key, "watch.authors["):
-		m.locateRepoTab(reposScope)
-		m.focusConfigKey = ""
 		return
 	case strings.HasPrefix(key, "repos."):
 		rest := strings.TrimPrefix(key, "repos.")

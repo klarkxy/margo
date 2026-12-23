@@ -295,6 +295,13 @@ type Model struct {
 
 	customAuthorSelection bool
 	repoTab               int
+	autoDiscoveryOpen     bool
+	justAddedRepo         string
+	rulePreviewRev        string
+	rulePreviewEdit       uint64
+	rulePreviewBusy       bool
+	rulePreviewValid      bool
+	rulePreview           api.WatchPreview
 	repoScroll            ui.ScrollState
 	repoDetailScroll      ui.ScrollState
 	repoSelection         string

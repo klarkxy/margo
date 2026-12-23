@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"slices"
+
 	"github.com/klarkxy/margo/internal/state"
 )
 
@@ -26,8 +28,21 @@ func (e *Engine) publishSnapshot(readiness string) {
 	}
 	prKeyOrder(keys)
 	views := make([]*PRView, 0, len(keys))
+	openPRs := make([]previewPR, 0, len(keys))
 	for _, key := range keys {
 		pr := e.prs[key]
+		if pr.obs != nil && pr.obs.State == "open" {
+			tracked, hasPosted, _ := e.book.Facts(pr.key)
+			openPRs = append(openPRs, previewPR{
+				Repo:               pr.key.FullName(),
+				Author:             pr.obs.Author,
+				AuthorAssociation:  pr.obs.AuthorAssociation,
+				Draft:              pr.obs.Draft,
+				ReviewersKnown:     pr.obs.ReviewersKnown,
+				RequestedReviewers: slices.Clone(pr.obs.RequestedReviewers),
+				HasPostedDraft:     tracked && hasPosted,
+			})
+		}
 		if prev, ok := prevByKey[key]; ok && pr.view == prev && !pr.dirty && previous.Me == e.me {
 			views = append(views, prev)
 			continue
@@ -39,7 +54,7 @@ func (e *Engine) publishSnapshot(readiness string) {
 	}
 	concurrency := e.concurrency()
 	snap := &Snapshot{
-		Watch: e.inventorySnapshot(views), config: e.cfg,
+		Watch: e.inventorySnapshot(views), config: e.cfg, openPRs: openPRs,
 		Version:          prevVersion + 1,
 		Readiness:        readiness,
 		Paused:           e.paused,
@@ -71,6 +86,12 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 	view.Eligible = pr.decision.Eligible
 	view.Action = pr.decision.Action
 	view.Reason = pr.decision.Reason
+	view.RuleReason = pr.decision.RuleReason
+	if pr.decision.MatchedRuleIndex >= 0 {
+		idx := pr.decision.MatchedRuleIndex
+		view.MatchedRuleIndex = &idx
+		view.MatchedRuleName = pr.decision.MatchedRuleName
+	}
 	view.At = pr.decision.At
 	view.Request = e.book.Request(pr.key)
 	if pr.running != nil {

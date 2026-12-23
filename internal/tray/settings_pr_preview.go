@@ -167,25 +167,63 @@ func (s prPreviewSnapshot) scopeLabel(cfg store.Config, pr engine.PRView) string
 	if !decision.InScope {
 		return "prRepoExcluded"
 	}
-	settings, err := store.ResolveWatch(cfg)
-	if err != nil || scope.AuthorAssociation == "" {
-		return "prUncertain"
+	routes := store.EffectiveRoutes(cfg)
+	if scope.AuthorAssociation == "" {
+		for _, r := range routes {
+			if r.Action == "" {
+				continue
+			}
+			for _, a := range r.Authors {
+				if store.IsGitHubAuthorRole(strings.TrimPrefix(strings.TrimSpace(a), "!")) {
+					return "prUncertain"
+				}
+			}
+		}
 	}
-	if !slices.ContainsFunc(settings.Authors, func(a string) bool { return strings.EqualFold(a, scope.AuthorAssociation) }) {
+	if pr.Author == "" {
+		for _, r := range routes {
+			if r.Action == "" {
+				continue
+			}
+			if len(r.Who) > 0 {
+				return "prUncertain"
+			}
+			for _, a := range r.Authors {
+				if strings.HasPrefix(strings.TrimPrefix(strings.TrimSpace(a), "!"), "@") {
+					return "prUncertain"
+				}
+			}
+		}
+	}
+	eval := store.EvaluateReviewRules(routes, store.RouteContext{
+		RepoName:          scope.RepoName,
+		Author:            pr.Author,
+		AuthorAssociation: scope.AuthorAssociation,
+		Me:                inv.Login,
+		ReviewersKnown:    false,
+	})
+	switch eval.State {
+	case store.RuleEvalIdentityUnknown, store.RuleEvalReviewersUnknown:
+		return "prUncertain"
+	case store.RuleEvalMatched:
+		if eval.Action == store.RouteActionReview {
+			return "prScopeMatch"
+		}
+		return "prRoleExcluded"
+	default:
+		if pr.Author != "" && !strings.EqualFold(pr.Author, inv.Login) {
+			if meEval := store.EvaluateReviewRules(routes, store.RouteContext{
+				RepoName:          scope.RepoName,
+				Author:            inv.Login,
+				AuthorAssociation: scope.AuthorAssociation,
+				Me:                inv.Login,
+				ReviewersKnown:    false,
+			}); meEval.State == store.RuleEvalMatched && meEval.Action == store.RouteActionReview {
+				return "prAuthorExcluded"
+			}
+		}
 		return "prRoleExcluded"
 	}
-	switch settings.Who {
-	case "mine":
-		if pr.Author == "" {
-			return "prUncertain"
-		}
-		if !strings.EqualFold(pr.Author, inv.Login) {
-			return "prAuthorExcluded"
-		}
-	case "requested":
-		return "prUncertain"
-	}
-	return "prScopeMatch"
 }
 
 // No deferred result, network request or cache. Each frame projects both

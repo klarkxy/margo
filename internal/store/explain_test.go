@@ -79,7 +79,6 @@ func TestExplainConfigDefaults(t *testing.T) {
 		"process_priority":      {"low", "default"},
 		"watch.job_timeout":     {"45m0s", "default"},
 		"watch.interval":        {"2m0s", "default"},
-		"watch.who":             {"mine", "default"},
 		"watch.limits.per_hour": {"3", "default"},
 		"watch.limits.per_day":  {"20", "default"},
 		"watch.wait_for_checks": {"true", "default"},

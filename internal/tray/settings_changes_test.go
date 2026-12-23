@@ -279,7 +279,7 @@ func TestChangeBarLegacyLimitUndoAndLocateRole(t *testing.T) {
 		t.Fatal("legacy role must block Apply")
 	}
 	click(m.Text("cfgLocate"))
-	if m.ActivePage() != PageRepos || m.repoTab != reposScope || !v.HasText(m.Text("repoConfirmRoles")) || m.cfgForm.ConfirmRoleRepair || m.cfgForm.Concurrency != "9" {
+	if m.ActivePage() != PageRepos || m.repoTab != reposRoutes || !v.HasText(m.Text("repoConfirmRoles")) || m.cfgForm.ConfirmRoleRepair || m.cfgForm.Concurrency != "9" {
 		t.Fatal("role repair must open without losing the draft or granting consent")
 	}
 }

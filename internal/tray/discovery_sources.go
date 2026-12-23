@@ -30,12 +30,10 @@ func (m *Model) discoverySources(owners []string, d discoveryRead) []discoverySo
 	if known {
 		explicit := make(map[string]bool)
 		for _, repo := range m.cfgBase.Repos {
-			if repo.EffectiveWatchMode() != store.RepoWatchInherit {
-				explicit[store.RepoKey(repo.Name)] = true
-			}
+			explicit[store.RepoKey(repo.Name)] = true
 		}
 		for _, r := range inv.Repos {
-			if r.InScope && r.WatchMode == store.RepoWatchInherit && !explicit[store.RepoKey(r.Name)] {
+			if r.InScope && r.WatchMode == "" && !explicit[store.RepoKey(r.Name)] {
 				owner, _, _ := strings.Cut(store.RepoKey(r.Name), "/")
 				counts[owner]++
 			}

@@ -123,7 +123,7 @@ func runReposList(args []string, stdout, stderr io.Writer) int {
 func runReposSet(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("repos set", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	watchFlag := fs.String("watch", "", "watch mode: inherit, include, or exclude")
+	watchFlag := fs.String("watch", "", "watch mode: include or exclude")
 	modelFlag := fs.String("model", "", "model ID, @pool, or default to clear")
 	effortFlag := fs.String("effort", "", "reasoning effort: low, medium, high, or default to clear")
 	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, heavy, or default to clear")
@@ -185,10 +185,10 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	if visited["watch"] {
 		mode := strings.ToLower(strings.TrimSpace(*watchFlag))
 		switch mode {
-		case store.RepoWatchInherit, store.RepoWatchInclude, store.RepoWatchExclude:
+		case store.RepoWatchInclude, store.RepoWatchExclude:
 			entry.SetWatchMode(mode)
 		default:
-			fmt.Fprintf(stderr, "invalid --watch %q (must be inherit, include, or exclude)\n", *watchFlag)
+			fmt.Fprintf(stderr, "invalid --watch %q (must be include or exclude)\n", *watchFlag)
 			return 2
 		}
 	}

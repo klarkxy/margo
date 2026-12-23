@@ -41,6 +41,9 @@ func (m *Model) changeImpact(fields []string) repoImpact {
 			if err == nil && slices.ContainsFunc(owners, func(owner string) bool { return !m.cfgBase.Watch.HasOwner(owner) }) {
 				note = m.Text("impactDiscover")
 			}
+		case "routes":
+			domain = impactPR
+			change.object = m.Text("routesTab")
 		case "watch.who", "watch.authors", "watch.wait_for_checks":
 			domain = impactPR
 			change.object = m.Text("repoScopeGlobal")
