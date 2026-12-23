@@ -61,6 +61,7 @@ func (e *Engine) reloadConfig() {
 		func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },
 		store.DefaultWorkerLimit(cfg),
 	)
+	e.pool.SetDefaultBuckets(store.DefaultWorkerBuckets(cfg))
 	if e.onPriority != nil {
 		e.onPriority(cfg)
 	}

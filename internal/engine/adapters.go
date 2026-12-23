@@ -25,6 +25,7 @@ type RunnerExecutor struct {
 	NewGitHub         func(context.Context, string) (*gh.Client, error)
 	Book              *state.Book
 	Pool              *review.WorkerPool
+	Live              *review.LiveTracker
 	Checkpoints       *review.CheckpointStore
 	Sampler           *perf.Sampler
 	Logf              func(format string, args ...any)
@@ -63,6 +64,8 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		GitHub:            x.githubClient(),
 		NewGitHub:         x.NewGitHub,
 		Pool:              x.Pool,
+		Live:              x.Live,
+		AttemptID:         a.ID,
 		Checkpoints:       x.Checkpoints,
 		RetriesRemaining:  retriesRemaining,
 		Tracker:           progressTracker{progress: progress},

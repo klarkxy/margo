@@ -117,6 +117,22 @@ func (m *Model) runHealthLabels(prs []engine.PRView, d discoveryRead, status api
 	if !unknown || running+pending > 0 {
 		lines = append(lines, m.runText("counts", running, pending))
 	}
+	if status.Concurrency > 0 || status.Workers != nil {
+		parts := make([]string, 0, 2)
+		if status.Concurrency > 0 {
+			parts = append(parts, fmt.Sprintf("%s %d/%d", m.Text("statusPRSlots"), running, status.Concurrency))
+		}
+		if w := status.Workers; w != nil {
+			ws := fmt.Sprintf("%s %d/%d", m.Text("statusWorkerSlots"), w.Active, w.Limit)
+			if w.Waiting > 0 {
+				ws += fmt.Sprintf(" (+%d)", w.Waiting)
+			}
+			parts = append(parts, ws)
+		}
+		if len(parts) > 0 {
+			lines = append(lines, strings.Join(parts, " · "))
+		}
+	}
 	if unknown {
 		lines = append(lines, m.runText("unknown"))
 	}
@@ -139,9 +155,13 @@ func (m *Model) runHealth(c *ui.Context, prs []engine.PRView) {
 	m.mu.Unlock()
 	p := pal(c)
 	ui.Column(c).FillWidth().Gap(2).Children(func() {
+		normalLimit := 1
+		if status.Concurrency > 0 || status.Workers != nil {
+			normalLimit = 2
+		}
 		for i, s := range m.runHealthLabels(prs, d, status, fresh) {
 			color := p.TextMuted
-			if i > 1 {
+			if i > normalLimit {
 				color = p.Warning
 			}
 			ui.Text(c, s).FontSize(12).TextColor(color).FillWidth().Tooltip(s)

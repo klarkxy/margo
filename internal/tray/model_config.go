@@ -603,6 +603,21 @@ func (m *Model) JumpToLimits() {
 	}
 }
 
+func (m *Model) JumpToLiveRuns() {
+	m.mu.Lock()
+	m.activePage = PageRuns
+	m.runsTab = runsLive
+	m.enqueueAdvOpen = false
+	m.compactDetail = false
+	m.notification = nil
+	m.batch.Open = false
+	m.mu.Unlock()
+	m.refreshLiveAsync()
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
 func (m *Model) JumpToModelSettings() {
 	m.mu.Lock()
 	m.activePage = PageConfig
@@ -1358,6 +1373,16 @@ func postableCounts(findings []finding.Finding, dropped map[string]bool) (kept, 
 func (m *Model) SetWindowVisible(visible bool) {
 	m.mu.Lock()
 	m.windowVisible = visible
+	if !visible {
+		m.stopWorkerStreamLocked()
+		m.stream.workerID = ""
+		m.stream.worker = nil
+		m.stream.entries = nil
+		m.stream.loading = false
+		m.stream.connected = false
+		m.stream.eof = false
+		m.stream.err = nil
+	}
 	m.mu.Unlock()
 }
 

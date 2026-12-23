@@ -62,6 +62,8 @@ type Deps struct {
 	Ledger           Ledger
 	GitHub           *gh.Client
 	Pool             *review.WorkerPool
+	Live             *review.LiveTracker
+	AttemptID        string
 	Checkpoints      *review.CheckpointStore
 	RetriesRemaining int
 	Tracker          Tracker
@@ -630,6 +632,9 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		Stderr:            stderr,
 		Progress:          progress,
 		Pool:              d.Pool,
+		Live:              d.Live,
+		AttemptID:         d.AttemptID,
+		PR:                fmt.Sprintf("%s/%s#%d", req.Owner, req.Repo, req.Number),
 		Checkpoints:       d.Checkpoints,
 		Fresh:             req.Fresh,
 		RetriesRemaining:  d.RetriesRemaining,

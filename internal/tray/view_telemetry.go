@@ -435,9 +435,17 @@ func (m *Model) telemetryLocalResources(c *ui.Context, pal palette) {
 		memVal, memSub = perfMBText(snap.Live.MemoryMB), ""
 	}
 	workersVal, workersSub := "--", placeholderSub
+	prVal, prSub := "--", placeholderSub
+	statusSnap, _, _, _, _, _ := m.Snapshot()
 	if hasLive {
 		workersVal = fmt.Sprintf("%d/%d", snap.Live.Workers, snap.Live.WorkerLimit)
 		workersSub = m.Text("uWorkerSlotsSub")
+		if statusSnap.Workers != nil && statusSnap.Workers.Waiting > 0 {
+			workersSub = fmt.Sprintf(m.Text("liveWorkerLimitSub"), statusSnap.Workers.Waiting)
+		}
+		prLimit := effectivePRConcurrency(statusSnap)
+		prVal = fmt.Sprintf("%d/%d", snap.Live.RunningJobs, prLimit)
+		prSub = m.Text("uPRConcurrencySub")
 	}
 	subVal, subSub := "--", placeholderSub
 	if hasLive {
@@ -467,7 +475,13 @@ func (m *Model) telemetryLocalResources(c *ui.Context, pal palette) {
 				uiKPICard(c, m.Text("uMargoCPU"), margoVal, margoSub, nil)
 				uiKPICard(c, m.Text("uMemory"), memVal, memSub, nil)
 				uiKPICard(c, m.Text("uSubprocs"), subVal, subSub, nil)
-				uiKPICard(c, m.Text("uWorkerSlots"), workersVal, workersSub, nil)
+				uiKPICard(c, m.Text("uPRConcurrency"), prVal, prSub, func() { m.JumpToLiveRuns() })
+				workerCard := uiKPICard(c, m.Text("uWorkerSlots"), workersVal, workersSub, func() { m.JumpToLiveRuns() })
+				if statusSnap.Workers != nil {
+					if tip := poolBucketsTooltip(statusSnap.Workers.Buckets); tip != "" {
+						workerCard.Tooltip(tip)
+					}
+				}
 				uiKPICard(c, m.Text("uPriority"), priority, prioritySub, nil)
 			})
 

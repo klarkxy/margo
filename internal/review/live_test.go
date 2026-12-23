@@ -1,0 +1,216 @@
+package review
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/llm"
+)
+
+func TestWorkerPoolSnapshotReportsBucketsAndWaiters(t *testing.T) {
+	pool := NewWorkerPool(2)
+	pool.SetModelPolicy(
+		func(ep string) string { return ep },
+		func(ep string) int {
+			if ep == "p/fast" {
+				return 1
+			}
+			return 2
+		},
+		3,
+	)
+
+	idle := pool.Snapshot()
+	if idle.Active != 0 || idle.Waiting != 0 || idle.Limit != 3 || len(idle.Buckets) != 0 {
+		t.Fatalf("idle snapshot = %+v", idle)
+	}
+
+	lane := &poolLane{}
+	ep1, err := pool.acquire(context.Background(), slotRequest{lane: lane, home: "p/fast"})
+	if err != nil || ep1 != "p/fast" {
+		t.Fatalf("acquire 1 = %q, %v", ep1, err)
+	}
+	defer pool.release(lane, ep1)
+
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	defer cancelWait()
+	waitErr := make(chan error, 1)
+	go func() {
+		_, err := pool.acquire(waitCtx, slotRequest{lane: &poolLane{}, home: "p/fast"})
+		waitErr <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := pool.Snapshot()
+		if snap.Waiting == 1 {
+			if snap.Active != 1 || snap.Limit != 1 || len(snap.Buckets) != 1 {
+				t.Fatalf("active snapshot = %+v", snap)
+			}
+			b := snap.Buckets[0]
+			if b.Model != "p/fast" || b.Active != 1 || b.Waiting != 1 || b.Limit != 1 {
+				t.Fatalf("bucket = %+v", b)
+			}
+			cancelWait()
+			<-waitErr
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("waiter never registered in snapshot: %+v", pool.Snapshot())
+}
+
+func TestLiveTrackerLifecycleCoalescingAndReplay(t *testing.T) {
+	now := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	tracker := NewLiveTracker()
+	tracker.now = func() time.Time { return now }
+
+	w := tracker.StartWorker("att-1", "o/r#42", "reviewer-d1", "reviewer", "1. Concurrency", "p/home")
+	snap := tracker.Snapshot()
+	if len(snap) != 1 || snap[0].State != WorkerQueued || snap[0].Model != "p/home" {
+		t.Fatalf("queued snap = %+v", snap)
+	}
+
+	w.SlotAcquired("p/overflow", true)
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTurnStart, Turn: 1})
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventReasoningDelta, Turn: 1, Text: "checking "})
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventReasoningDelta, Turn: 1, Text: "locks"})
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventToolStart, Turn: 1, ToolID: "tc1", Tool: "read_files", ArgsSummary: "internal/review/pool.go"})
+
+	worker, replay, ch, unsub, ok := tracker.Subscribe(snap[0].ID)
+	if !ok {
+		t.Fatal("expected subscribe to find active worker")
+	}
+	defer unsub()
+	if worker.State != WorkerTool || !worker.Spilled || worker.Model != "p/overflow" || worker.Turn != 1 {
+		t.Fatalf("worker meta = %+v", worker)
+	}
+	if len(worker.ActiveTools) != 1 || worker.ActiveTools[0] != "read_files" {
+		t.Fatalf("active tools = %+v", worker.ActiveTools)
+	}
+	// Expect coalesced reasoning entry in replay.
+	foundReasoning := false
+	for _, entry := range replay {
+		if entry.Kind == "reasoning" && entry.Text == "checking locks" {
+			foundReasoning = true
+		}
+	}
+	if !foundReasoning {
+		t.Fatalf("coalesced reasoning missing from replay: %+v", replay)
+	}
+
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventToolDone, Turn: 1, ToolID: "tc1", Tool: "read_files", DurationMs: 45})
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: "hello "})
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: "world"})
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTurnDone, Turn: 1, StopReason: "end_turn", Usage: &llm.Usage{UncachedInput: 100, Output: 25}})
+	w.Finish(nil)
+
+	var ops []string
+	var sawAppend bool
+	for pkt := range ch {
+		ops = append(ops, pkt.Op)
+		if pkt.Op == "append" && pkt.Entry != nil && pkt.Entry.Text == "world" {
+			sawAppend = true
+		}
+	}
+	if !sawAppend {
+		t.Fatalf("expected live append packet for coalesced delta, got ops=%v", ops)
+	}
+
+	doneSnap := tracker.Snapshot()
+	if len(doneSnap) != 1 || doneSnap[0].State != WorkerDone || doneSnap[0].Usage == nil || doneSnap[0].Usage.Output != 25 {
+		t.Fatalf("done snap = %+v", doneSnap)
+	}
+
+	// Retention pruning holds while a subscriber is still attached and prunes once unsubscribed.
+	now = now.Add(liveFinishedRetention + time.Second)
+	if kept := tracker.Snapshot(); len(kept) != 1 {
+		t.Fatalf("expected active subscriber to protect finished worker from pruning, got %+v", kept)
+	}
+	unsub()
+	if pruned := tracker.Snapshot(); len(pruned) != 0 {
+		t.Fatalf("expected finished worker to prune after unsubscribe, got %+v", pruned)
+	}
+
+	// Failure state preserves sanitized error.
+	w2 := tracker.StartWorker("att-2", "o/r#43", "survey", "survey", "", "p/home")
+	w2.Finish(errors.New("upstream 502"))
+	s2 := tracker.Snapshot()
+	if len(s2) != 1 || s2[0].State != WorkerFailed || s2[0].Error != "upstream 502" {
+		t.Fatalf("failed snap = %+v", s2)
+	}
+}
+
+func TestWorkerPoolSnapshotIncludesIdleOverflowPoolMembers(t *testing.T) {
+	pool := NewWorkerPool(8)
+	pool.SetModelPolicy(
+		func(ep string) string { return ep },
+		func(string) int { return 8 },
+		16,
+	)
+	pool.SetDefaultBuckets([]string{"p1/m1", "p2/m2"})
+
+	lane := &poolLane{}
+	ep, err := pool.acquire(context.Background(), slotRequest{lane: lane, home: "p1/m1"})
+	if err != nil || ep != "p1/m1" {
+		t.Fatalf("acquire = %q, %v", ep, err)
+	}
+	defer pool.release(lane, ep)
+
+	snap := pool.Snapshot()
+	if snap.Active != 1 || snap.Limit != 16 || len(snap.Buckets) != 2 {
+		t.Fatalf("overflow pool snapshot = %+v, want active=1 limit=16 buckets=2", snap)
+	}
+	if snap.Buckets[0].Model != "p1/m1" || snap.Buckets[0].Active != 1 || snap.Buckets[1].Model != "p2/m2" || snap.Buckets[1].Active != 0 {
+		t.Fatalf("unexpected buckets = %+v", snap.Buckets)
+	}
+	if pool.Limit() != 16 {
+		t.Fatalf("pool.Limit() = %d, want 16", pool.Limit())
+	}
+}
+
+func TestLiveTrackerChunksLargeDeltasAndClearsRetryTail(t *testing.T) {
+	tracker := NewLiveTracker()
+	w := tracker.StartWorker("att-1", "o/r#1", "survey", "survey", "", "p/m1")
+	w.SlotAcquired("p/m1", false)
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTurnStart, Turn: 1})
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: "partial failed output"})
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTurnRetry, Turn: 1, Error: "stream closed"})
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: "clean retry output"})
+
+	_, replay, _, unsub, ok := tracker.Subscribe("att-1:survey")
+	if !ok {
+		t.Fatal("expected subscribe to succeed")
+	}
+	unsub()
+	for _, entry := range replay {
+		if entry.Kind == "text" && entry.Text == "partial failed output" {
+			t.Fatalf("retry should have discarded failed attempt tail: %+v", replay)
+		}
+	}
+
+	// Huge single delta (>64KB) must be split into bounded UTF-8 chunks and trimmed to <=64KB.
+	huge := ""
+	for i := 0; i < 40000; i++ {
+		huge += "中" // 3 bytes each => 120,000 bytes
+	}
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: huge})
+	_, replay2, _, unsub2, ok := tracker.Subscribe("att-1:survey")
+	if !ok {
+		t.Fatal("expected subscribe to succeed")
+	}
+	unsub2()
+	totalBytes := 0
+	for _, entry := range replay2 {
+		if len(entry.Text) > liveSingleEntryMaxBytes {
+			t.Fatalf("entry len %d exceeds single entry cap %d", len(entry.Text), liveSingleEntryMaxBytes)
+		}
+		totalBytes += len(entry.Text)
+	}
+	if totalBytes > liveWorkerMaxBytes {
+		t.Fatalf("total buffered bytes %d exceeds cap %d", totalBytes, liveWorkerMaxBytes)
+	}
+	w.Finish(nil)
+}
