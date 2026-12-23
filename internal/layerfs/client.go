@@ -279,10 +279,267 @@ else
   exec layerfs "$@"
 fi`
 
+// remoteInitScript creates a temporary empty directory on the remote host/container
+// so LayerFS never imports the live review checkout, and removes it on exit.
+// All caller data crosses sh as positional arguments with zero shell interpolation.
+const remoteInitScript = `set -eu
+empty=$(mktemp -d /tmp/margo-layerfs.XXXXXXXX)
+trap 'rmdir -- "$empty"' EXIT
+"$@" "$empty" --json`
+
+// execCommandContext is overridden in unit tests to inspect exact argv/env.
+var execCommandContext = exec.CommandContext
+
+func commandBaseName(command string) string {
+	return strings.ToLower(path.Base(strings.ReplaceAll(command, `\`, "/")))
+}
+
+func isContainerExec(command string, args []string) bool {
+	if len(args) == 0 || args[0] != "exec" {
+		return false
+	}
+	switch commandBaseName(command) {
+	case "docker", "docker.exe", "podman", "podman.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSSH(command string, args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch commandBaseName(command) {
+	case "ssh", "ssh.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+func recordEnvName(envVars map[string]bool, spec string) {
+	name, _, _ := strings.Cut(spec, "=")
+	if name != "" {
+		envVars[name] = true
+	}
+}
+
+// parseContainerExec splits "exec [OPTIONS] CONTAINER COMMAND [ARG...]" into
+// the index of CONTAINER, any env variable names explicitly passed via -e/--env
+// before CONTAINER, and whether both CONTAINER and COMMAND were located.
+func parseContainerExec(args []string) (containerIdx int, envVars map[string]bool, ok bool) {
+	envVars = make(map[string]bool)
+	if len(args) == 0 || args[0] != "exec" {
+		return -1, envVars, false
+	}
+	i := 1
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			break
+		}
+		if strings.HasPrefix(a, "--") {
+			name, val, hasEq := strings.Cut(a, "=")
+			if hasEq {
+				if name == "--env" {
+					recordEnvName(envVars, val)
+				}
+				i++
+				continue
+			}
+			switch name {
+			case "--env":
+				if i+1 >= len(args) {
+					return -1, envVars, false
+				}
+				recordEnvName(envVars, args[i+1])
+				i += 2
+			case "--env-file", "--user", "--workdir", "--detach-keys", "--preserve-fds", "--cidfile":
+				if i+1 >= len(args) {
+					return -1, envVars, false
+				}
+				i += 2
+			default:
+				i++
+			}
+			continue
+		}
+		shorts := a[1:]
+		consumedNext := false
+		for j := 0; j < len(shorts); j++ {
+			ch := shorts[j]
+			switch ch {
+			case 'e', 'u', 'w':
+				rest := shorts[j+1:]
+				var val string
+				if len(rest) > 0 {
+					val = strings.TrimPrefix(rest, "=")
+				} else {
+					if i+1 >= len(args) {
+						return -1, envVars, false
+					}
+					val = args[i+1]
+					consumedNext = true
+				}
+				if ch == 'e' {
+					recordEnvName(envVars, val)
+				}
+				j = len(shorts)
+			default:
+			}
+		}
+		if consumedNext {
+			i += 2
+		} else {
+			i++
+		}
+	}
+	if i >= len(args) || i+1 >= len(args) {
+		return -1, envVars, false
+	}
+	return i, envVars, true
+}
+
+func injectContainerEnv(args []string, envVars map[string]bool, root string) []string {
+	out := make([]string, 0, len(args)+4)
+	out = append(out, args[0])
+	if !envVars["LAYERFS_CALLER"] {
+		out = append(out, "-e", "LAYERFS_CALLER=margo")
+	}
+	if root != "" && !envVars["LAYERFS_ROOT"] {
+		out = append(out, "-e", "LAYERFS_ROOT="+root)
+	}
+	out = append(out, args[1:]...)
+	return out
+}
+
+// parseSSHExec splits "ssh [OPTIONS] destination command [args...]" into the
+// index of destination and whether a remote command follows destination.
+func parseSSHExec(args []string) (destIdx int, ok bool) {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			break
+		}
+		shorts := a[1:]
+		consumedNext := false
+		for j := 0; j < len(shorts); j++ {
+			switch shorts[j] {
+			case 'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'P', 'p', 'Q', 'R', 'S', 'W', 'w':
+				if j+1 == len(shorts) {
+					if i+1 >= len(args) {
+						return -1, false
+					}
+					consumedNext = true
+				}
+				j = len(shorts)
+			default:
+			}
+		}
+		if consumedNext {
+			i += 2
+		} else {
+			i++
+		}
+	}
+	if i >= len(args) || i+1 >= len(args) {
+		return -1, false
+	}
+	return i, true
+}
+
+func isEnvAssignment(s string) (string, bool) {
+	name, _, ok := strings.Cut(s, "=")
+	if !ok || name == "" {
+		return "", false
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		if !(ch == '_' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (i > 0 && ch >= '0' && ch <= '9')) {
+			return "", false
+		}
+	}
+	return name, true
+}
+
+func hasLeadingEnv(cmd []string, key string) bool {
+	i := 0
+	if len(cmd) > 0 && (cmd[0] == "env" || cmd[0] == "/usr/bin/env") {
+		i = 1
+	}
+	for ; i < len(cmd); i++ {
+		name, ok := isEnvAssignment(cmd[i])
+		if !ok {
+			break
+		}
+		if name == key {
+			return true
+		}
+	}
+	return false
+}
+
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // InitProject never passes the review checkout to LayerFS's recursive importer.
 func (c *Client) InitProject(ctx context.Context, project string) error {
 	if c.wsl {
 		return c.Call(ctx, nil, nil, "project", "init", project)
+	}
+	if isContainerExec(c.command, c.args) {
+		containerIdx, envVars, ok := parseContainerExec(c.args)
+		if !ok {
+			return &Error{Code: "Failed", Message: "cannot locate container and command in container exec args"}
+		}
+		execPrefix := injectContainerEnv(c.args[:containerIdx+1], envVars, c.root)
+		innerCmd := c.args[containerIdx+1:]
+		cmdArgs := make([]string, 0, len(execPrefix)+4+len(innerCmd)+3)
+		cmdArgs = append(cmdArgs, execPrefix...)
+		cmdArgs = append(cmdArgs, "/bin/sh", "-c", remoteInitScript, "margo")
+		cmdArgs = append(cmdArgs, innerCmd...)
+		cmdArgs = append(cmdArgs, "project", "init", project)
+		return c.run(ctx, nil, nil, cmdArgs)
+	}
+	if isSSH(c.command, c.args) {
+		destIdx, ok := parseSSHExec(c.args)
+		if !ok {
+			return &Error{Code: "Failed", Message: "cannot locate destination and command in ssh args"}
+		}
+		sshPrefix := c.args[:destIdx+1]
+		remoteCmd := c.args[destIdx+1:]
+		posArgs := []string{"env"}
+		if !hasLeadingEnv(remoteCmd, "LAYERFS_CALLER") {
+			posArgs = append(posArgs, "LAYERFS_CALLER=margo")
+		}
+		if c.root != "" && !hasLeadingEnv(remoteCmd, "LAYERFS_ROOT") {
+			posArgs = append(posArgs, "LAYERFS_ROOT="+c.root)
+		}
+		posArgs = append(posArgs, remoteCmd...)
+		posArgs = append(posArgs, "project", "init", project)
+		parts := make([]string, 0, 4+len(posArgs))
+		parts = append(parts, "/bin/sh", "-c", shQuote(remoteInitScript), "margo")
+		for _, a := range posArgs {
+			parts = append(parts, shQuote(a))
+		}
+		cmdArgs := make([]string, 0, len(sshPrefix)+1)
+		cmdArgs = append(cmdArgs, sshPrefix...)
+		cmdArgs = append(cmdArgs, strings.Join(parts, " "))
+		return c.run(ctx, nil, nil, cmdArgs)
+	}
+	if c.IsRemote() {
+		return &Error{Code: "Unsupported", Message: "remote LayerFS project init requires WSL2, docker/podman exec, or ssh"}
 	}
 	empty, err := os.MkdirTemp("", "margo-layerfs-*")
 	if err != nil {
@@ -307,20 +564,27 @@ func (b *limitedOutput) Write(p []byte) (int, error) {
 }
 
 func (c *Client) Call(ctx context.Context, stdin []byte, out any, args ...string) error {
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
 	var cmdArgs []string
 	if c.wsl {
 		if c.distro != "" {
 			cmdArgs = append(cmdArgs, "-d", c.distro)
 		}
 		cmdArgs = append(cmdArgs, "--exec", "/bin/sh", "-c", wslScript, "margo", c.root)
+	} else if isContainerExec(c.command, c.args) {
+		_, envVars, _ := parseContainerExec(c.args)
+		cmdArgs = append(cmdArgs, injectContainerEnv(c.args, envVars, c.root)...)
 	} else if len(c.args) > 0 {
 		cmdArgs = append(cmdArgs, c.args...)
 	}
 	cmdArgs = append(cmdArgs, args...)
 	cmdArgs = append(cmdArgs, "--json")
-	cmd := exec.CommandContext(ctx, c.command, cmdArgs...)
+	return c.run(ctx, stdin, out, cmdArgs)
+}
+
+func (c *Client) run(ctx context.Context, stdin []byte, out any, cmdArgs []string) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	cmd := execCommandContext(ctx, c.command, cmdArgs...)
 	proc.HideWindow(cmd)
 	cmd.WaitDelay = time.Second
 	if !c.wsl {

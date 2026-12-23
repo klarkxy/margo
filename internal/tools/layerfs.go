@@ -131,12 +131,31 @@ func (b *layerfsBackend) args(op, arg string, base bool) []string {
 	return args
 }
 
+func (b *layerfsBackend) isStrict() bool {
+	return b.snap != nil && b.snap.Backend == "layerfs-strict"
+}
+
+func (b *layerfsBackend) canBinaryGrepFallback(base bool) bool {
+	if b.snap == nil || b.snap.GitDir == "" {
+		return false
+	}
+	if base {
+		return b.snap.BaseSHA != ""
+	}
+	if b.snap.HeadSHA != "" {
+		return true
+	}
+	// Worktree projection (HeadSHA == "") has no pinned Git commit for head:
+	// strict mode must never fall back to live disk.
+	return !b.isStrict() && b.fallback != nil
+}
+
 // A missing path or invalid model query is not a backend outage.
 func (b *layerfsBackend) shouldFallback(ctx context.Context, err error, base bool) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	if b.snap.Backend == "layerfs-strict" {
+	if b.isStrict() {
 		if !layerfs.IsCode(err, "NotFound") && !layerfs.IsCode(err, "InvalidInput") {
 			b.snap.Fail(err)
 		}
@@ -234,7 +253,7 @@ func (b *layerfsBackend) ReadHead(ctx context.Context, rel string) (FileBlob, er
 	if (errors.Is(err, os.ErrNotExist) || layerfs.IsCode(err, "NotFound")) && dependencyPath(rel) {
 		// Strict mode may inspect Git metadata, but must not substitute disk
 		// contents for a tracked file missing from the LayerFS projection.
-		if b.snap.Backend == "layerfs-strict" && b.snap.GitDir != "" && b.snap.HeadSHA != "" {
+		if b.isStrict() && b.snap.GitDir != "" && b.snap.HeadSHA != "" {
 			files, e := b.env.treeBlobs(ctx, b.snap.HeadSHA, false, rel)
 			if e != nil {
 				return FileBlob{}, e
@@ -245,7 +264,9 @@ func (b *layerfsBackend) ReadHead(ctx context.Context, rel string) (FileBlob, er
 				return FileBlob{}, failure
 			}
 		}
-		if b.mainDir != "" {
+		// In strict worktree projection mode (HeadSHA == ""), never fall back
+		// to live disk mainDir.
+		if b.mainDir != "" && !(b.isStrict() && b.snap.HeadSHA == "") {
 			root, e := fileRoot(b.mainDir)
 			if e != nil {
 				return FileBlob{}, e
@@ -283,7 +304,7 @@ func (b *layerfsBackend) PreloadBase(ctx context.Context, rels []string) map[str
 
 func (b *layerfsBackend) preloadBaseInto(ctx context.Context, cache *fileReadCache, rels []string) map[string]error {
 	// The batch workers load misses concurrently, including external snapshots.
-	if b.snap.Backend == "layerfs-strict" || b.fallback == nil || b.snap.GitDir == "" || b.snap.BaseSHA == "" {
+	if b.isStrict() || b.fallback == nil || b.snap.GitDir == "" || b.snap.BaseSHA == "" {
 		return nil
 	}
 	blobs, err := b.env.treeBlobs(ctx, b.snap.BaseSHA, false, rels...)
@@ -307,6 +328,10 @@ type layerRow struct {
 }
 
 func (b *layerfsBackend) pages(ctx context.Context, args []string, visit func(layerRow) bool) error {
+	return b.pagesWithBinaryFallback(ctx, args, false, visit)
+}
+
+func (b *layerfsBackend) pagesWithBinaryFallback(ctx context.Context, args []string, allowBinaryFallback bool, visit func(layerRow) bool) error {
 	seen := map[string]bool{}
 	for cursor := ""; ; {
 		var page struct {
@@ -324,7 +349,7 @@ func (b *layerfsBackend) pages(ctx context.Context, args []string, visit func(la
 		if page.Items == nil || seen[page.Next] {
 			return errors.New("invalid layerfs result page")
 		}
-		if page.Skipped > 0 && b.snap.GitDir != "" {
+		if page.Skipped > 0 && allowBinaryFallback {
 			return errSkippedBinary
 		}
 		for _, row := range page.Items {
@@ -366,7 +391,7 @@ func (b *layerfsBackend) FindFiles(ctx context.Context, glob string) ([]string, 
 }
 
 func (b *layerfsBackend) grepFallback(ctx context.Context, base bool, o GrepRequest) ([]GrepMatch, error) {
-	if b.fallback != nil {
+	if b.fallback != nil && !b.isStrict() {
 		if s, ok := b.fallback.(codefs.Searcher); ok {
 			if base {
 				return s.GrepBase(ctx, o)
@@ -379,10 +404,16 @@ func (b *layerfsBackend) grepFallback(ctx context.Context, base bool, o GrepRequ
 		return nil, errSkippedBinary
 	}
 	if base {
+		if b.snap.BaseSHA == "" {
+			return nil, errSkippedBinary
+		}
 		return grepGitTree(ctx, b.env, b.snap.BaseSHA, o)
 	}
 	if b.snap.HeadSHA != "" {
 		return grepGitTree(ctx, b.env, b.snap.HeadSHA, o)
+	}
+	if b.isStrict() {
+		return nil, errSkippedBinary
 	}
 	return (&localBackend{env: Env{
 		RepoDir:        b.snap.GitDir,
@@ -416,7 +447,7 @@ func (b *layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, 
 		line int
 	}
 	seen := map[key]int{}
-	err := b.pages(ctx, args, func(row layerRow) bool {
+	err := b.pagesWithBinaryFallback(ctx, args, b.canBinaryGrepFallback(false), func(row layerRow) bool {
 		if row.Path == "" || o.Glob != "" && !matchGlobSegments(o.Glob, row.Path) {
 			return true
 		}
@@ -435,13 +466,13 @@ func (b *layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, 
 		matches = append(matches, m)
 		return true
 	})
-	if err != nil && (err == errSkippedBinary || b.shouldFallback(ctx, err, false)) {
+	if err != nil && ((err == errSkippedBinary && b.canBinaryGrepFallback(false)) || b.shouldFallback(ctx, err, false)) {
 		return b.grepFallback(ctx, false, o)
 	}
 	if err != nil {
 		return nil, formatGrepError(err, o.Pattern)
 	}
-	if (o.Mode == "" || o.Mode == "content") && b.fallback != nil && b.snap.Backend != "layerfs-strict" {
+	if (o.Mode == "" || o.Mode == "content") && b.fallback != nil && !b.isStrict() {
 		matchRe := compileGrepRegex(o.Pattern, o.IgnoreCase)
 		for _, m := range matches {
 			if !m.IsHit || m.Binary || m.Column > 0 || len(m.Text) <= maxGrepSnippetBytes {
@@ -488,7 +519,7 @@ func (b *layerfsBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, 
 			return firstNonBlankLine(*page.Text), true
 		}
 	}
-	if b.snap.Backend != "layerfs-strict" && b.fallback != nil {
+	if !b.isStrict() && b.fallback != nil {
 		if qp, ok := b.fallback.(codefs.QuickPeeker); ok {
 			return qp.PeekFirstNonBlankLine(ctx, clean, base)
 		}
@@ -539,7 +570,7 @@ func (b *layerfsBackend) GrepBase(ctx context.Context, o GrepRequest) ([]GrepMat
 		line int
 	}
 	seen := map[key]int{}
-	err := b.pages(ctx, args, func(row layerRow) bool {
+	err := b.pagesWithBinaryFallback(ctx, args, b.canBinaryGrepFallback(true), func(row layerRow) bool {
 		if row.Path == "" || (row.Type != "" && row.Type != "file") || o.Glob != "" && !matchGlobSegments(o.Glob, row.Path) {
 			return true
 		}
@@ -558,7 +589,7 @@ func (b *layerfsBackend) GrepBase(ctx context.Context, o GrepRequest) ([]GrepMat
 		matches = append(matches, m)
 		return true
 	})
-	if err != nil && (err == errSkippedBinary || b.shouldFallback(ctx, err, true)) {
+	if err != nil && ((err == errSkippedBinary && b.canBinaryGrepFallback(true)) || b.shouldFallback(ctx, err, true)) {
 		return b.grepFallback(ctx, true, o)
 	}
 	if err != nil {

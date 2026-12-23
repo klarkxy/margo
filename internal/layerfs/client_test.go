@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +18,10 @@ import (
 
 // Re-exec the test binary as a standalone CLI, including on Windows.
 func init() {
+	if reply := os.Getenv("MARGO_LAYERFS_STUB_REPLY"); reply != "" {
+		fmt.Print(reply)
+		os.Exit(0)
+	}
 	if os.Getenv("MARGO_LAYERFS_CLIENT_STUB") != "1" {
 		return
 	}
@@ -389,5 +395,345 @@ func TestSnapshotCloneIsolated(t *testing.T) {
 	}
 	if other.Err() != nil {
 		t.Fatalf("sibling clone Err mutated: %v", other.Err())
+	}
+}
+
+func interceptExec(t *testing.T, reply string) *struct {
+	calls int
+	name  string
+	args  []string
+} {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MARGO_LAYERFS_STUB_REPLY", reply)
+	rec := &struct {
+		calls int
+		name  string
+		args  []string
+	}{}
+	orig := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		rec.calls++
+		rec.name = name
+		rec.args = slices.Clone(arg)
+		return orig(ctx, exe)
+	}
+	t.Cleanup(func() { execCommandContext = orig })
+	return rec
+}
+
+func TestClientContainerExecCallEnvForwarding(t *testing.T) {
+	cases := []struct {
+		name     string
+		cfg      Config
+		callArgs []string
+		wantArgs []string
+	}{
+		{
+			name: "docker exec injects caller and root after exec",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "-i", "margo-layerfs", "layerfs"},
+				Root:    "/data/layerfs",
+			},
+			callArgs: []string{"--version"},
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo", "-e", "LAYERFS_ROOT=/data/layerfs",
+				"-i", "margo-layerfs", "layerfs", "--version", "--json",
+			},
+		},
+		{
+			name: "docker.exe with empty root omits LAYERFS_ROOT",
+			cfg: Config{
+				Command: `C:\Program Files\Docker\docker.exe`,
+				Args:    []string{"exec", "-i", "margo-layerfs", "layerfs"},
+			},
+			callArgs: []string{"home", "get"},
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo",
+				"-i", "margo-layerfs", "layerfs", "home", "get", "--json",
+			},
+		},
+		{
+			name: "podman exec respects explicit -e LAYERFS_ROOT",
+			cfg: Config{
+				Command: "/usr/bin/podman",
+				Args:    []string{"exec", "-i", "-e", "LAYERFS_ROOT=/custom", "margo-layerfs", "layerfs"},
+				Root:    "/data/layerfs",
+			},
+			callArgs: []string{"--version"},
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo",
+				"-i", "-e", "LAYERFS_ROOT=/custom", "margo-layerfs", "layerfs", "--version", "--json",
+			},
+		},
+		{
+			name: "docker exec respects --env=LAYERFS_ROOT and clustered -e",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "-i", "--env=LAYERFS_ROOT=/custom", "-eLAYERFS_CALLER=custom", "margo-layerfs", "layerfs"},
+				Root:    "/data/layerfs",
+			},
+			callArgs: []string{"--version"},
+			wantArgs: []string{
+				"exec", "-i", "--env=LAYERFS_ROOT=/custom", "-eLAYERFS_CALLER=custom",
+				"margo-layerfs", "layerfs", "--version", "--json",
+			},
+		},
+		{
+			name: "docker exec respects clustered -ie LAYERFS_ROOT",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "-ie", "LAYERFS_ROOT=/custom", "margo-layerfs", "layerfs"},
+				Root:    "/data/layerfs",
+			},
+			callArgs: []string{"--version"},
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo",
+				"-ie", "LAYERFS_ROOT=/custom", "margo-layerfs", "layerfs", "--version", "--json",
+			},
+		},
+		{
+			name: "docker exec respects --env LAYERFS_ROOT without duplicating",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "-i", "--env", "LAYERFS_ROOT", "margo-layerfs", "layerfs"},
+				Root:    "/data/layerfs",
+			},
+			callArgs: []string{"--version"},
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo",
+				"-i", "--env", "LAYERFS_ROOT", "margo-layerfs", "layerfs", "--version", "--json",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := interceptExec(t, `{"version":"2.0.0"}`)
+			c, err := New(tc.cfg, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Call(t.Context(), nil, nil, tc.callArgs...); err != nil {
+				t.Fatalf("Call failed: %v", err)
+			}
+			if rec.calls != 1 || rec.name != tc.cfg.Command {
+				t.Fatalf("exec called %d times with %q, want 1 time with %q", rec.calls, rec.name, tc.cfg.Command)
+			}
+			if !slices.Equal(rec.args, tc.wantArgs) {
+				t.Fatalf("argv =\n  %q\nwant:\n  %q", rec.args, tc.wantArgs)
+			}
+		})
+	}
+}
+
+func TestClientContainerExecInitProject(t *testing.T) {
+	if strings.Contains(remoteInitScript, "exec ") {
+		t.Fatalf("remoteInitScript must not use exec before command or EXIT trap will not run: %q", remoteInitScript)
+	}
+	if !strings.Contains(remoteInitScript, "mktemp -d /tmp/margo-layerfs.XXXXXXXX") ||
+		!strings.Contains(remoteInitScript, `trap 'rmdir -- "$empty"' EXIT`) ||
+		!strings.Contains(remoteInitScript, `"$@" "$empty" --json`) {
+		t.Fatalf("unexpected remoteInitScript: %q", remoteInitScript)
+	}
+
+	cases := []struct {
+		name     string
+		cfg      Config
+		project  string
+		wantArgs []string
+	}{
+		{
+			name: "basic docker exec",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "-i", "margo-layerfs", "layerfs"},
+				Root:    "/data/layerfs",
+			},
+			project: "margo/repo_1",
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo", "-e", "LAYERFS_ROOT=/data/layerfs",
+				"-i", "margo-layerfs",
+				"/bin/sh", "-c", remoteInitScript, "margo",
+				"layerfs", "project", "init", "margo/repo_1",
+			},
+		},
+		{
+			name: "docker exec with user and workdir flags and absolute binary",
+			cfg: Config{
+				Command: "docker",
+				Args:    []string{"exec", "-i", "-u", "1000", "-w", "/work", "margo-layerfs", "/usr/local/bin/layerfs"},
+				Root:    "/data/layerfs",
+			},
+			project: "margo/repo_2",
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo", "-e", "LAYERFS_ROOT=/data/layerfs",
+				"-i", "-u", "1000", "-w", "/work", "margo-layerfs",
+				"/bin/sh", "-c", remoteInitScript, "margo",
+				"/usr/local/bin/layerfs", "project", "init", "margo/repo_2",
+			},
+		},
+		{
+			name: "podman.exe with combined flags long flags env override and double dash",
+			cfg: Config{
+				Command: "podman.exe",
+				Args: []string{
+					"exec", "-it", "--user=1000:1000", "--workdir", "/work",
+					"--privileged", "--env=LAYERFS_ROOT=/pod/root", "--env-file", "/tmp/env",
+					"--detach-keys", "ctrl-p,ctrl-q", "--", "margo-layerfs", "env", "EXTRA=1", "layerfs",
+				},
+				Root: "/data/layerfs",
+			},
+			project: "margo/repo_3",
+			wantArgs: []string{
+				"exec", "-e", "LAYERFS_CALLER=margo",
+				"-it", "--user=1000:1000", "--workdir", "/work",
+				"--privileged", "--env=LAYERFS_ROOT=/pod/root", "--env-file", "/tmp/env",
+				"--detach-keys", "ctrl-p,ctrl-q", "--", "margo-layerfs",
+				"/bin/sh", "-c", remoteInitScript, "margo",
+				"env", "EXTRA=1", "layerfs", "project", "init", "margo/repo_3",
+			},
+		},
+	}
+
+	hostTemp := os.TempDir()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := interceptExec(t, "{}")
+			c, err := New(tc.cfg, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.InitProject(t.Context(), tc.project); err != nil {
+				t.Fatalf("InitProject failed: %v", err)
+			}
+			if rec.calls != 1 {
+				t.Fatalf("expected 1 exec call, got %d", rec.calls)
+			}
+			if !slices.Equal(rec.args, tc.wantArgs) {
+				t.Fatalf("argv =\n  %q\nwant:\n  %q", rec.args, tc.wantArgs)
+			}
+			for _, a := range rec.args {
+				if hostTemp != "" && hostTemp != "/tmp" && strings.Contains(a, hostTemp) {
+					t.Fatalf("host temp dir %q leaked into remote arg %q", hostTemp, a)
+				}
+			}
+		})
+	}
+
+	t.Run("missing inner command returns error without invoking host temp dir", func(t *testing.T) {
+		rec := interceptExec(t, "{}")
+		c, err := New(Config{
+			Command: "docker",
+			Args:    []string{"exec", "-i", "margo-layerfs"},
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.InitProject(t.Context(), "margo/repo_1"); !IsCode(err, "Failed") {
+			t.Fatalf("expected Failed error, got %v", err)
+		}
+		if rec.calls != 0 {
+			t.Fatalf("expected 0 exec calls, got %d", rec.calls)
+		}
+	})
+}
+
+func TestClientSSHAndCustomRemoteInitProject(t *testing.T) {
+	t.Run("ssh uses safe POSIX single-quoted remote sh with mktemp", func(t *testing.T) {
+		rec := interceptExec(t, "{}")
+		c, err := New(Config{
+			Command: "ssh",
+			Args:    []string{"-i", "/home/dev/.ssh/id_ed25519", "-p", "2222", "-o", "BatchMode=yes", "dev@host", "/usr/local/bin/layerfs"},
+			Root:    "/srv/layerfs",
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		project := "margo/a'b$(id)"
+		if err := c.InitProject(t.Context(), project); err != nil {
+			t.Fatalf("InitProject failed: %v", err)
+		}
+		if rec.calls != 1 {
+			t.Fatalf("expected 1 call, got %d", rec.calls)
+		}
+		wantPrefix := []string{"-i", "/home/dev/.ssh/id_ed25519", "-p", "2222", "-o", "BatchMode=yes", "dev@host"}
+		if len(rec.args) != len(wantPrefix)+1 || !slices.Equal(rec.args[:len(wantPrefix)], wantPrefix) {
+			t.Fatalf("unexpected ssh prefix: %q", rec.args)
+		}
+		remote := rec.args[len(wantPrefix)]
+		if !strings.HasPrefix(remote, "/bin/sh -c "+shQuote(remoteInitScript)+" margo ") {
+			t.Fatalf("unexpected remote command: %q", remote)
+		}
+		for _, wantPart := range []string{
+			"'env'",
+			"'LAYERFS_CALLER=margo'",
+			"'LAYERFS_ROOT=/srv/layerfs'",
+			"'/usr/local/bin/layerfs'",
+			"'project'",
+			"'init'",
+			`'margo/a'\''b$(id)'`,
+		} {
+			if !strings.Contains(remote, wantPart) {
+				t.Fatalf("remote command missing %s: %q", wantPart, remote)
+			}
+		}
+	})
+
+	t.Run("ssh respects explicit leading LAYERFS_ROOT", func(t *testing.T) {
+		rec := interceptExec(t, "{}")
+		c, err := New(Config{
+			Command: "ssh.exe",
+			Args:    []string{"-qT", "dev@host", "LAYERFS_ROOT=/custom", "layerfs"},
+			Root:    "/srv/layerfs",
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.InitProject(t.Context(), "margo/repo_1"); err != nil {
+			t.Fatalf("InitProject failed: %v", err)
+		}
+		remote := rec.args[len(rec.args)-1]
+		if strings.Contains(remote, "LAYERFS_ROOT=/srv/layerfs") || !strings.Contains(remote, "'LAYERFS_ROOT=/custom'") {
+			t.Fatalf("unexpected LAYERFS_ROOT handling in ssh remote command: %q", remote)
+		}
+	})
+
+	t.Run("unrecognized remote wrapper refuses host temp dir", func(t *testing.T) {
+		rec := interceptExec(t, "{}")
+		c, err := New(Config{
+			Command: "kubectl",
+			Args:    []string{"exec", "-i", "layerfs-pod", "--", "layerfs"},
+			Root:    "/data/layerfs",
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.InitProject(t.Context(), "margo/repo_1"); !IsCode(err, "Unsupported") {
+			t.Fatalf("expected Unsupported error, got %v", err)
+		}
+		if rec.calls != 0 {
+			t.Fatalf("expected 0 exec calls, got %d", rec.calls)
+		}
+	})
+
+	if runtime.GOOS == "windows" {
+		t.Run("windows POSIX root wrapper refuses host temp dir", func(t *testing.T) {
+			rec := interceptExec(t, "{}")
+			c, err := New(Config{Command: "layerfs-wrapper.cmd", Root: "/var/layerfs"}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.InitProject(t.Context(), "margo/repo_1"); !IsCode(err, "Unsupported") {
+				t.Fatalf("expected Unsupported error, got %v", err)
+			}
+			if rec.calls != 0 {
+				t.Fatalf("expected 0 exec calls, got %d", rec.calls)
+			}
+		})
 	}
 }

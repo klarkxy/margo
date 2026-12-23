@@ -414,3 +414,207 @@ func TestQuickPeekerAndStrictCloneIsolation(t *testing.T) {
 		t.Fatalf("WithReadCache mutated FS/Base unexpectedly: FS=%v Base=%q", wtEnv.FS, wtEnv.Base)
 	}
 }
+
+func TestLayerWorktreeStrictNoLiveDiskFallbackOnSkippedBinaryGrep(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "a.go", "package p\n// base needle\n")
+	writeFile(t, dir, "asset.bin", "\x00needle\n")
+	gitRun(t, dir, "add", "-f", ".")
+	gitRun(t, dir, "commit", "-m", "base")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+
+	// Mutate live disk working tree after snapshot creation.
+	writeFile(t, dir, "a.go", "package p\n// live disk needle\n")
+	writeFile(t, dir, "live_only.go", "package p\n// live disk needle\n")
+
+	t.Run("skipped_binary on head returns frozen LayerFS matches without touching live disk", func(t *testing.T) {
+		snap := &layerfs.Snapshot{
+			Backend: "layerfs-strict",
+			Project: "margo/repo_1",
+			Base:    "base",
+			Head:    "wt_1",
+			GitDir:  dir,
+			BaseSHA: base,
+			HeadSHA: "", // ModeWorktree projection
+			Client: layerStub(func(a []string) (string, error) {
+				if a[1] == "grep" && a[3] == "wt_1" {
+					return `{"items":[{"path":"/a.go","line":2,"text":"// frozen snapshot needle"}],"skipped_binary":1}`, nil
+				}
+				if a[1] == "grep" && a[3] == "base" {
+					return `{"items":[],"skipped_binary":1}`, nil
+				}
+				return "", fmt.Errorf("unexpected call %q", a)
+			}),
+		}
+		env := Env{RepoDir: dir, MainDir: dir, Base: base, Worktree: true, FS: NewLayerFSBackend(snap, nil, dir, nil)}
+		out := callTool(t, env, "grep", `{"pattern":"needle"}`)
+		if !strings.Contains(out, "frozen snapshot needle") {
+			t.Fatalf("expected frozen LayerFS match, got %q", out)
+		}
+		if strings.Contains(out, "live disk needle") || strings.Contains(out, "live_only.go") {
+			t.Fatalf("strict worktree grep leaked live disk content: %q", out)
+		}
+		if snap.Err() != nil {
+			t.Fatalf("unexpected strict snapshot error: %v", snap.Err())
+		}
+
+		// Base grep with skipped_binary still reads pinned base commit (never live disk).
+		baseOut := callTool(t, env, "grep", `{"pattern":"needle","base":true}`)
+		if !strings.Contains(baseOut, "base needle") || !strings.Contains(baseOut, "asset.bin") {
+			t.Fatalf("expected pinned base grep matches, got %q", baseOut)
+		}
+		if strings.Contains(baseOut, "live disk needle") || strings.Contains(baseOut, "live_only.go") {
+			t.Fatalf("base grep leaked live disk content: %q", baseOut)
+		}
+	})
+
+	t.Run("skipped_binary with zero text items must not fall back to live disk", func(t *testing.T) {
+		snap := &layerfs.Snapshot{
+			Backend: "layerfs-strict",
+			Project: "margo/repo_1",
+			Base:    "base",
+			Head:    "wt_1",
+			GitDir:  dir,
+			BaseSHA: base,
+			HeadSHA: "",
+			Client: layerStub(func(a []string) (string, error) {
+				if a[1] == "grep" {
+					return `{"items":[],"skipped_binary":1}`, nil
+				}
+				return "", fmt.Errorf("unexpected call %q", a)
+			}),
+		}
+		env := Env{RepoDir: dir, MainDir: dir, Base: base, Worktree: true, FS: NewLayerFSBackend(snap, nil, dir, nil)}
+		out := callTool(t, env, "grep", `{"pattern":"needle"}`)
+		if strings.Contains(out, "live disk needle") || strings.Contains(out, "live_only.go") {
+			t.Fatalf("strict worktree grep leaked live disk content: %q", out)
+		}
+		if snap.Err() != nil {
+			t.Fatalf("unexpected strict snapshot error: %v", snap.Err())
+		}
+	})
+
+	t.Run("strict worktree grep backend error fails closed without touching live disk", func(t *testing.T) {
+		busy := &layerfs.Error{Code: "Busy"}
+		snap := &layerfs.Snapshot{
+			Backend: "layerfs-strict",
+			Project: "margo/repo_1",
+			Base:    "base",
+			Head:    "wt_1",
+			GitDir:  dir,
+			BaseSHA: base,
+			HeadSHA: "",
+			Client:  layerStub(func([]string) (string, error) { return "", busy }),
+		}
+		env := Env{RepoDir: dir, MainDir: dir, Base: base, Worktree: true, FS: NewLayerFSBackend(snap, nil, dir, nil)}
+		called := false
+		for _, tool := range All(env) {
+			if tool.Name() != "grep" {
+				continue
+			}
+			called = true
+			out, err := tool.Call(t.Context(), json.RawMessage(`{"pattern":"needle"}`))
+			if !errors.Is(err, busy) || !errors.Is(snap.Err(), busy) || out != "" {
+				t.Fatalf("expected strict Busy failure, got out=%q err=%v snapErr=%v", out, err, snap.Err())
+			}
+		}
+		if !called {
+			t.Fatal("grep tool not found")
+		}
+	})
+}
+
+func TestLayerWorktreeStrictReadHeadDependencyNoLiveDisk(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "a.go", "package p\n")
+	gitRun(t, dir, "add", "-f", ".")
+	gitRun(t, dir, "commit", "-m", "base")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+
+	// Write dependency files on live disk that are absent from the frozen worktree snapshot.
+	writeFile(t, dir, "vendor/pkg/lib.js", "live disk vendor\n")
+	writeFile(t, dir, "node_modules/pkg/index.js", "live disk node_modules\n")
+
+	t.Run("strict worktree refuses live mainDir fallback when missing from LayerFS", func(t *testing.T) {
+		snap := &layerfs.Snapshot{
+			Backend: "layerfs-strict",
+			Project: "margo/repo_1",
+			Base:    "base",
+			Head:    "wt_1",
+			GitDir:  dir,
+			BaseSHA: base,
+			HeadSHA: "", // ModeWorktree projection
+			Client:  layerStub(func([]string) (string, error) { return "", &layerfs.Error{Code: "NotFound"} }),
+		}
+		lb := NewLayerFSBackend(snap, nil, dir, nil)
+		for _, rel := range []string{"vendor/pkg/lib.js", "node_modules/pkg/index.js"} {
+			blob, err := lb.ReadHead(t.Context(), rel)
+			if err == nil || blob.Content != "" || blob.Local {
+				t.Fatalf("%s: strict worktree leaked live disk: blob=%+v err=%v", rel, blob, err)
+			}
+			if !layerfs.IsCode(err, "NotFound") {
+				t.Fatalf("%s: expected NotFound, got %v", rel, err)
+			}
+		}
+		if snap.Err() != nil {
+			t.Fatalf("missing dependency should not latch outage error, got %v", snap.Err())
+		}
+	})
+
+	t.Run("strict worktree falls back to frozen LayerFS base instead of live mainDir", func(t *testing.T) {
+		snap := &layerfs.Snapshot{
+			Backend: "layerfs-strict",
+			Project: "margo/repo_1",
+			Base:    "base",
+			Head:    "wt_1",
+			GitDir:  dir,
+			BaseSHA: base,
+			HeadSHA: "",
+			Client: layerStub(func(a []string) (string, error) {
+				if a[1] == "read" && a[3] == "base" && a[4] == "/vendor/pkg/lib.js" {
+					return `{"text":"frozen base vendor\n","size":19}`, nil
+				}
+				return "", &layerfs.Error{Code: "NotFound"}
+			}),
+		}
+		lb := NewLayerFSBackend(snap, nil, dir, nil)
+		blob, err := lb.ReadHead(t.Context(), "vendor/pkg/lib.js")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if blob.Local || !blob.FromBase || blob.Content != "frozen base vendor\n" {
+			t.Fatalf("expected frozen base dependency, got %+v", blob)
+		}
+	})
+
+	t.Run("non-strict worktree still allows local dependency fallback", func(t *testing.T) {
+		snap := &layerfs.Snapshot{
+			Backend: "layerfs",
+			Project: "margo/repo_1",
+			Base:    "base",
+			Head:    "wt_1",
+			GitDir:  dir,
+			BaseSHA: base,
+			HeadSHA: "",
+			Client:  layerStub(func([]string) (string, error) { return "", &layerfs.Error{Code: "NotFound"} }),
+		}
+		// With localBackend fallback, ReadHead falls back to local worktree disk.
+		lb := NewLayerFSBackend(snap, NewLocalBackend(dir, dir, base, true, nil), dir, nil)
+		blob, err := lb.ReadHead(t.Context(), "vendor/pkg/lib.js")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if blob.Content != "live disk vendor\n" {
+			t.Fatalf("expected local worktree fallback content, got %+v", blob)
+		}
+		// With nil fallback in non-strict mode, ReadHead falls back to mainDir with Local=true.
+		lbMain := NewLayerFSBackend(snap, nil, dir, nil)
+		blobMain, err := lbMain.ReadHead(t.Context(), "vendor/pkg/lib.js")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !blobMain.Local || blobMain.Content != "live disk vendor\n" {
+			t.Fatalf("expected mainDir Local=true dependency fallback in non-strict worktree, got %+v", blobMain)
+		}
+	})
+}
