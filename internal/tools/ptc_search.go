@@ -54,7 +54,7 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string, nat
 		if baseRev == "" {
 			return grepResult{}, fmt.Errorf("no base version is available")
 		}
-		cleanGlob, gerr := env.normalizeBaseGlob(o.glob)
+		cleanGlob, gerr := env.normalizeBaseGlob(o.glob, true)
 		if gerr != nil {
 			return grepResult{}, gerr
 		}

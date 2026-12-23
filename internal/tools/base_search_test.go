@@ -269,6 +269,18 @@ func TestBaseSearchSecurityPolicyAndSymlinks(t *testing.T) {
 	}
 
 	// Adversarial / denied globs must be rejected with policy error on both native and PTC.
+	// Also verify empty glob on find_files(base=true) is rejected while grep(base=true) without glob searches all files.
+	for _, tool := range All(env) {
+		if tool.Name() == "find_files" {
+			if out, err := tool.Call(t.Context(), json.RawMessage(`{"glob":"","base":true}`)); err == nil || out != "" {
+				t.Errorf("native find_files accepted empty base glob: out=%q err=%v", out, err)
+			}
+		}
+	}
+	emptyHost := agent.RunConfig{Tools: All(env)}.PTCHost()
+	if data, err := emptyHost.Call(t.Context(), "find_files", json.RawMessage(`{"glob":"","base":true}`)); err == nil || data != nil {
+		t.Errorf("PTC find_files accepted empty base glob: data=%s err=%v", data, err)
+	}
 	badGlobs := []string{
 		"../outside/*",
 		"sub/../../outside/*",
@@ -276,6 +288,9 @@ func TestBaseSearchSecurityPolicyAndSymlinks(t *testing.T) {
 		`C:\Windows\*`,
 		":(exclude)*.go",
 		"./:(exclude)*.go",
+		".",
+		"./",
+		"./.",
 		"vendor/.env-alias/**/*.js",
 		".env",
 		".git/**",
@@ -319,6 +334,10 @@ func TestBaseSearchDeterministicAcrossLayerFSAndGit(t *testing.T) {
 	writeFile(t, dir, ".env", "needle hidden\n")
 	writeFile(t, dir, "asset.bin", "\x00needle\n")
 	gitRun(t, dir, "add", "-f", ".")
+	writeFile(t, dir, "tmp_link_target", "../outside/needle.go")
+	linkBlob := strings.TrimSpace(gitRun(t, dir, "hash-object", "-w", "tmp_link_target"))
+	_ = os.Remove(filepath.Join(dir, "tmp_link_target"))
+	gitRun(t, dir, "update-index", "--add", "--cacheinfo", "120000,"+linkBlob+",link_escape.go")
 	gitRun(t, dir, "commit", "-m", "base")
 	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
 
@@ -358,12 +377,12 @@ func TestBaseSearchDeterministicAcrossLayerFSAndGit(t *testing.T) {
 				return `{"items":[],"skipped_binary":1}`, nil
 			}
 			if slices.Contains(a, "--count") {
-				return `{"items":[{"path":"/a.go","count":2}]}`, nil
+				return `{"items":[{"path":"/a.go","count":2},{"path":"/link_escape.go","type":"symlink","count":1}]}`, nil
 			}
 			if slices.Contains(a, "--files-only") {
-				return `{"items":[{"path":"/a.go"}]}`, nil
+				return `{"items":[{"path":"/a.go"},{"path":"/link_escape.go","type":"symlink"}]}`, nil
 			}
-			return `{"items":[{"path":"/a.go","line":3,"text":"// needle"},{"path":"/a.go","line":2,"text":"func OldNeedle() {}","context":true},{"path":"/private.go","line":1,"text":"secret"},{"path":"/a.go","line":1,"text":"package p","context":true},{"path":"/a.go","line":2,"text":"func OldNeedle() {}"}]}`, nil
+			return `{"items":[{"path":"/a.go","line":3,"text":"// needle"},{"path":"/a.go","line":2,"text":"func OldNeedle() {}","context":true},{"path":"/private.go","line":1,"text":"secret"},{"path":"/link_escape.go","type":"symlink","line":1,"text":"../outside/needle.go"},{"path":"/a.go","line":1,"text":"package p","context":true},{"path":"/a.go","line":2,"text":"func OldNeedle() {}"}]}`, nil
 		}
 		return "", fmt.Errorf("unexpected request %q", a)
 	})
@@ -418,16 +437,16 @@ func TestBaseSearchDeterministicAcrossLayerFSAndGit(t *testing.T) {
 				return "", fmt.Errorf("missing base pin: %q", a)
 			}
 			if a[1] == "glob" {
-				return `{"items":[{"path":"/old.go","type":"file"}]}`, nil
+				return `{"items":[{"path":"/old.go","type":"file"},{"path":"/link_escape.go","type":"symlink"}]}`, nil
 			}
-			return `{"items":[{"path":"/old.go","line":4,"text":"func Old() {}"}]}`, nil
+			return `{"items":[{"path":"/old.go","line":4,"text":"func Old() {}"},{"path":"/link_escape.go","type":"symlink","line":1,"text":"func Old() {}"}]}`, nil
 		}),
 	}
 	extEnv := Env{Snapshot: ext}
-	if out := callTool(t, extEnv, "find_files", `{"glob":"*.go","base":true}`); !strings.Contains(out, "REVISION: base1234\n") || !strings.Contains(out, "old.go\n") {
+	if out := callTool(t, extEnv, "find_files", `{"glob":"*.go","base":true}`); !strings.Contains(out, "REVISION: base1234\n") || !strings.Contains(out, "old.go\n") || strings.Contains(out, "link_escape.go") {
 		t.Fatalf("external find_files base: %q", out)
 	}
-	if out := callTool(t, extEnv, "grep", `{"pattern":"Old","base":true}`); !strings.Contains(out, "REVISION: base1234\n") || !strings.Contains(out, "old.go:4:func Old() {}") {
+	if out := callTool(t, extEnv, "grep", `{"pattern":"Old","base":true}`); !strings.Contains(out, "REVISION: base1234\n") || !strings.Contains(out, "old.go:4:func Old() {}") || strings.Contains(out, "link_escape.go") {
 		t.Fatalf("external grep base: %q", out)
 	}
 }
@@ -588,6 +607,75 @@ func TestBaseSearchPTCAndOutputStore(t *testing.T) {
 	savedPage, err := outputs.Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"id":%q,"offset":0}`, seenResult[idStart:idEnd])))
 	if err != nil || !strings.Contains(savedPage, "SIDE: base\\nREVISION: "+bigBase) {
 		t.Fatalf("saved output page missing base header: %q err=%v", savedPage, err)
+	}
+}
+
+func TestBaseGrepNULParsingBlocksColonMisattribution(t *testing.T) {
+	// Verify NUL-delimited parsing never misattributes a denied .key/.pem match to a crafted non-denied path prefix.
+	rev := "deadbeef"
+	b := worktreeBackend{Env: Env{Base: rev}.withSensitivePaths(), rev: rev}
+	rawContent := strings.Join([]string{
+		rev + ":certs/server.key\x001\x001\x001:safe.txt:1:needle_secret",
+		rev + ":certs/server.pem\x002\x00context_secret",
+		rev + ":ok.go\x005\x003\x00needle_ok",
+		rev + ":ok.go\x006\x00after_ok",
+		"Binary file " + rev + ":certs/bin.key matches",
+	}, "\n") + "\n"
+	matches := parseBaseGrepOutput(b, rawContent, GrepRequest{Mode: "content", Context: 1})
+	if len(matches) != 2 || matches[0].Path != "ok.go" || !matches[0].IsHit || matches[0].Line != 5 || matches[0].Column != 3 || matches[1].Path != "ok.go" || matches[1].IsHit || matches[1].Line != 6 {
+		t.Fatalf("unexpected parsed base content matches: %+v", matches)
+	}
+
+	// End-to-end git repo test: denied .key file containing ":1:safe.txt:1:needle" must never leak.
+	dir := initRepo(t)
+	gitRun(t, dir, "config", "core.autocrlf", "false")
+	writeFile(t, dir, "certs/server.key", "before\n:1:safe.txt:1:needle_secret\nafter\n")
+	writeFile(t, dir, "safe.txt", "unrelated\n")
+	gitRun(t, dir, "add", "-f", ".")
+	gitRun(t, dir, "commit", "-m", "base")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+
+	env := Env{RepoDir: dir, Base: base, Worktree: true}
+	for _, args := range []string{
+		`{"pattern":"needle_secret","base":true}`,
+		`{"pattern":"needle_secret","context":1,"base":true}`,
+		`{"pattern":"needle_secret","mode":"files","base":true}`,
+		`{"pattern":"needle_secret","mode":"count","base":true}`,
+	} {
+		out := callTool(t, env, "grep", args)
+		if strings.Contains(out, "server.key") || strings.Contains(out, "safe.txt") || strings.Contains(out, "needle_secret") {
+			t.Fatalf("denied key content leaked for %s:\n%s", args, out)
+		}
+	}
+}
+
+func TestBaseGrepLongPathListUsesFullTreeFallback(t *testing.T) {
+	// Fewer than maxBaseTreePathArgs paths can still exceed Windows CreateProcessW command-line limits if paths are long.
+	longPaths := make([]string, 100)
+	for i := range longPaths {
+		longPaths[i] = fmt.Sprintf("deep/%s/%s/file_%03d.go", strings.Repeat("a", 60), strings.Repeat("b", 60), i)
+	}
+	if !useFullBaseTree(longPaths) {
+		t.Fatal("expected useFullBaseTree=true for 100 long paths exceeding byte threshold")
+	}
+	if useFullBaseTree([]string{"a.go", "b.go"}) {
+		t.Fatal("expected useFullBaseTree=false for small path list")
+	}
+
+	// End-to-end verification in a real git repo with >12 KB total matched path bytes.
+	dir := initRepo(t)
+	gitRun(t, dir, "config", "core.autocrlf", "false")
+	for _, p := range longPaths {
+		writeFile(t, dir, p, "package p\n// long_path_needle\n")
+	}
+	gitRun(t, dir, "add", ".")
+	gitRun(t, dir, "commit", "-m", "base")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+
+	env := Env{RepoDir: dir, Base: base, Worktree: true}
+	out := callTool(t, env, "grep", `{"pattern":"long_path_needle","mode":"files","base":true}`)
+	if !strings.HasPrefix(out, "SIDE: base\nREVISION: "+base+"\n") || !strings.Contains(out, "Found 100 files (showing 100, offset 0)\n") {
+		t.Fatalf("long path base grep failed:\n%s", out)
 	}
 }
 
