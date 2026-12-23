@@ -181,6 +181,9 @@ func (b *localBackend) ReadHead(ctx context.Context, rel string) (FileBlob, erro
 			if err != nil {
 				return FileBlob{}, err
 			}
+			if strings.IndexByte(content, 0) >= 0 {
+				return FileBlob{Size: int64(len(content)), Binary: true, FromBase: true}, nil
+			}
 			return FileBlob{Content: content, Size: int64(len(content)), FromBase: true}, nil
 		}
 	}
@@ -190,6 +193,9 @@ func (b *localBackend) ReadHead(ctx context.Context, rel string) (FileBlob, erro
 			return FileBlob{}, headNotFoundError{msg: msg}
 		}
 		return FileBlob{}, errors.New(msg)
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return FileBlob{Size: int64(len(data)), Binary: true}, nil
 	}
 	return FileBlob{Content: string(data), Size: int64(len(data))}, nil
 }

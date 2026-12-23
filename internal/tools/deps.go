@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/pathx"
 )
 
@@ -79,8 +80,9 @@ type depWalkResult struct {
 }
 
 type dependencyFile struct {
-	path string
-	oid  string
+	path         string
+	oid          string
+	fromSnapshot bool
 }
 
 func (env Env) canFallbackDependency(path string) bool {
@@ -130,6 +132,17 @@ func (env Env) usesSnapshotFS() bool {
 	return env.FS != nil && env.FS.Name() != "local"
 }
 
+func (env Env) isStrictWorktreeFS() bool {
+	if env.FS == nil || env.FS.Identity().Head != "" {
+		return false
+	}
+	if lb, ok := env.FS.(*layerfsBackend); ok {
+		return lb.isStrict()
+	}
+	_, strict := env.FS.(codefs.StrictController)
+	return strict
+}
+
 func (env Env) localDependencyGlob(glob string) bool {
 	if !dependencyGlob(glob) {
 		return false
@@ -137,10 +150,26 @@ func (env Env) localDependencyGlob(glob string) bool {
 	if env.FS == nil {
 		return true
 	}
+	if env.isStrictWorktreeFS() {
+		return false
+	}
 	return !env.FS.Identity().External || env.MainDir != ""
 }
 
 func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult, error) {
+	if env.isStrictWorktreeFS() {
+		files, err := env.backend().FindFiles(ctx, glob)
+		if err != nil {
+			return depWalkResult{}, err
+		}
+		files = env.filterAllowedPaths(files)
+		sort.Strings(files)
+		out := depWalkResult{files: make([]dependencyFile, len(files))}
+		for i, p := range files {
+			out.files[i] = dependencyFile{path: p, fromSnapshot: true}
+		}
+		return out, nil
+	}
 	snapshotFS := env.usesSnapshotFS()
 	gitDir, headSHA, baseSHA := env.pinnedGitRepo()
 	if snapshotFS {
@@ -311,7 +340,7 @@ func (env Env) renderDependencyFiles(res depWalkResult) string {
 	snapshotFS := env.usesSnapshotFS()
 	for _, file := range res.files {
 		b.WriteString(file.path)
-		if snapshotFS && file.oid == "" {
+		if snapshotFS && file.oid == "" && !file.fromSnapshot {
 			b.WriteString(" " + localDependencyNote)
 		}
 		b.WriteByte('\n')
@@ -331,6 +360,10 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 }
 
 func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []string) (grepResult, error) {
+	if env.isStrictWorktreeFS() {
+		o.base = false
+		return env.queryGrep(ctx, o, notes)
+	}
 	pattern := o.pattern
 	if o.ignoreCase {
 		pattern = "(?i)" + pattern

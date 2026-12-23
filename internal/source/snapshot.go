@@ -35,11 +35,19 @@ type snapshotEntry struct {
 	Used   time.Time `json:"last_used"`
 }
 
+type snapshotIndex struct {
+	Entries        map[string]snapshotEntry `json:"entries"`
+	Ephemeral      map[string]time.Time     `json:"ephemeral,omitempty"`
+	PendingCompact int                      `json:"pending_compact,omitempty"`
+}
+
 type snapshotCache struct {
 	snapshotClient
 	dir, project, indexPath string
 	sensitive               []string
 	entries                 map[string]snapshotEntry
+	ephemeral               map[string]time.Time
+	pendingCompact          int
 }
 
 // Resolve the nearest existing parent before the probe can create cache files.
@@ -118,6 +126,8 @@ func openSnapshotCache(ctx context.Context, input *ReviewInput, cfg layerfs.Conf
 	}
 	if !initialized {
 		clear(c.entries)
+		clear(c.ephemeral)
+		c.pendingCompact = 0
 		if err := client.InitProject(ctx, c.project); err != nil && !layerfs.IsCode(err, "Exists") {
 			unlock()
 			return snapshotCache{}, nil, err
@@ -152,9 +162,10 @@ func syncSnapshot(parent context.Context, input *ReviewInput, opts PROptions) (*
 	} else if !ok {
 		return nil, nil, errors.New("snapshot reader lease busy")
 	}
+	shouldCollect := c.needsCollect()
 	release := func() {
 		_ = readers.Unlock()
-		if len(c.entries) > snapshotLimit {
+		if shouldCollect {
 			go c.collect(opts.LayerFS.SyncDuration())
 		}
 	}
@@ -198,15 +209,29 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 	}
 
 	wtBranch := "wt_" + rand.Text()
+	// Record the ephemeral branch before forking so a crash or kill -9 after
+	// fork is always visible to collect once no live readers remain.
+	c.ephemeral[wtBranch] = time.Now().UTC()
+	if err := c.save(); err != nil {
+		delete(c.ephemeral, wtBranch)
+		return nil, nil, err
+	}
 	if err := c.Call(ctx, nil, nil, "branch", "fork", c.project, wtBranch, fromBranch); err != nil {
+		delete(c.ephemeral, wtBranch)
+		_ = c.save()
 		return nil, nil, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
 			rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
-			_ = c.Call(rmCtx, nil, nil, "branch", "remove", c.project, wtBranch)
+			rmErr := c.Call(rmCtx, nil, nil, "branch", "remove", c.project, wtBranch)
 			rmCancel()
+			if rmErr == nil || layerfs.IsCode(rmErr, "NotFound") {
+				delete(c.ephemeral, wtBranch)
+				c.pendingCompact++
+				_ = c.save()
+			}
 		}
 	}()
 
@@ -226,10 +251,11 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 	release := func() {
 		once.Do(func() {
 			rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
-			_ = c.Call(rmCtx, nil, nil, "branch", "remove", c.project, wtBranch)
+			rmErr := c.Call(rmCtx, nil, nil, "branch", "remove", c.project, wtBranch)
 			rmCancel()
+			removed := rmErr == nil || layerfs.IsCode(rmErr, "NotFound")
 			_ = readers.Unlock()
-			if len(c.entries) > snapshotLimit {
+			if c.recordEphemeralRelease(wtBranch, removed) {
 				go c.collect(opts.LayerFS.SyncDuration())
 			}
 		})
@@ -250,28 +276,70 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 func (c *snapshotCache) load() error {
 	data, err := os.ReadFile(c.indexPath)
 	c.entries = make(map[string]snapshotEntry)
+	c.ephemeral = make(map[string]time.Time)
+	c.pendingCompact = 0
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(data, &c.entries); err != nil {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	if c.entries == nil {
+	if raw == nil {
 		return errors.New("invalid snapshot index")
+	}
+	_, hasEntries := raw["entries"]
+	_, hasEphemeral := raw["ephemeral"]
+	_, hasPending := raw["pending_compact"]
+	if hasEntries || hasEphemeral || hasPending {
+		var idx snapshotIndex
+		if err := json.Unmarshal(data, &idx); err != nil {
+			return err
+		}
+		if hasEntries && idx.Entries == nil {
+			return errors.New("invalid snapshot index")
+		}
+		if idx.Entries != nil {
+			c.entries = idx.Entries
+		}
+		if idx.Ephemeral != nil {
+			c.ephemeral = idx.Ephemeral
+		}
+		c.pendingCompact = max(0, idx.PendingCompact)
+	} else {
+		if err := json.Unmarshal(data, &c.entries); err != nil {
+			return err
+		}
+		if c.entries == nil {
+			return errors.New("invalid snapshot index")
+		}
 	}
 	for sha, e := range c.entries {
 		if len(sha) < 16 || e.Branch != "c_"+sha[:16] {
 			return errors.New("invalid snapshot branch")
 		}
 	}
+	for branch := range c.ephemeral {
+		if !strings.HasPrefix(branch, "wt_") {
+			return errors.New("invalid ephemeral snapshot branch")
+		}
+	}
 	return nil
 }
 
 func (c *snapshotCache) save() error {
-	data, err := json.Marshal(c.entries)
+	entries := c.entries
+	if entries == nil {
+		entries = map[string]snapshotEntry{}
+	}
+	data, err := json.Marshal(snapshotIndex{
+		Entries:        entries,
+		Ephemeral:      c.ephemeral,
+		PendingCompact: c.pendingCompact,
+	})
 	if err != nil {
 		return err
 	}
@@ -377,7 +445,36 @@ func (c *snapshotCache) publish(ctx context.Context, ancestor, sha, name string)
 	return err
 }
 
-const snapshotLimit = 64
+const (
+	snapshotLimit             = 64
+	ephemeralCompactThreshold = 8
+)
+
+func (c *snapshotCache) needsCollect() bool {
+	return len(c.entries) > snapshotLimit || len(c.ephemeral) > 0 || c.pendingCompact >= ephemeralCompactThreshold
+}
+
+func (c snapshotCache) recordEphemeralRelease(branch string, removed bool) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	writer := flock.New(c.indexPath + ".lock")
+	ok, err := writer.TryLockContext(ctx, 25*time.Millisecond)
+	if err != nil || !ok {
+		return len(c.entries) > snapshotLimit || !removed
+	}
+	defer writer.Unlock()
+	if c.load() != nil {
+		return len(c.entries) > snapshotLimit || !removed
+	}
+	if removed {
+		if _, exists := c.ephemeral[branch]; exists {
+			delete(c.ephemeral, branch)
+			c.pendingCompact++
+			_ = c.save()
+		}
+	}
+	return c.needsCollect()
+}
 
 func (c snapshotCache) collect(timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -392,23 +489,54 @@ func (c snapshotCache) collect(timeout time.Duration) {
 		return
 	}
 	defer readers.Unlock()
-	if c.load() != nil || len(c.entries) <= snapshotLimit {
+	if c.load() != nil {
 		return
 	}
-	var keys []string
-	for sha := range c.entries {
-		keys = append(keys, sha)
-	}
-	sort.Slice(keys, func(i, j int) bool { return c.entries[keys[i]].Used.Before(c.entries[keys[j]].Used) })
-	for _, sha := range keys[:len(keys)-snapshotLimit] {
-		err := c.Call(ctx, nil, nil, "branch", "remove", c.project, c.entries[sha].Branch)
-		if err != nil && !layerfs.IsCode(err, "NotFound") {
-			break
+	removedEntries := 0
+	if len(c.entries) > snapshotLimit {
+		var keys []string
+		for sha := range c.entries {
+			keys = append(keys, sha)
 		}
-		delete(c.entries, sha)
+		sort.Slice(keys, func(i, j int) bool { return c.entries[keys[i]].Used.Before(c.entries[keys[j]].Used) })
+		for _, sha := range keys[:len(keys)-snapshotLimit] {
+			err := c.Call(ctx, nil, nil, "branch", "remove", c.project, c.entries[sha].Branch)
+			if err != nil && !layerfs.IsCode(err, "NotFound") {
+				break
+			}
+			delete(c.entries, sha)
+			removedEntries++
+		}
 	}
-	if len(c.entries) < len(keys) {
+	// Holding both exclusive .lock and exclusive .readers guarantees zero live
+	// reviews are reading any wt_* branch, so every recorded ephemeral branch
+	// is an orphan from a crashed process or failed release cleanup.
+	removedEphemeral := 0
+	if len(c.ephemeral) > 0 {
+		var branches []string
+		for branch := range c.ephemeral {
+			branches = append(branches, branch)
+		}
+		sort.Strings(branches)
+		for _, branch := range branches {
+			err := c.Call(ctx, nil, nil, "branch", "remove", c.project, branch)
+			if err != nil && !layerfs.IsCode(err, "NotFound") {
+				break
+			}
+			delete(c.ephemeral, branch)
+			removedEphemeral++
+		}
+	}
+	c.pendingCompact += removedEntries + removedEphemeral
+	needCompact := removedEntries > 0 || removedEphemeral > 0 || c.pendingCompact >= ephemeralCompactThreshold
+	compacted := false
+	if needCompact {
+		if err := c.Call(ctx, nil, nil, "store", "compact", "margo"); err == nil {
+			c.pendingCompact = 0
+			compacted = true
+		}
+	}
+	if removedEntries > 0 || removedEphemeral > 0 || compacted {
 		_ = c.save()
-		_ = c.Call(ctx, nil, nil, "store", "compact", "margo")
 	}
 }

@@ -504,3 +504,161 @@ func TestSnapshotGCRespectsReaders(t *testing.T) {
 		t.Fatal("expected least recently used branch removed and compacted")
 	}
 }
+
+func TestWorktreeLayerFSCaseOnlyRenameAndStatusParsing(t *testing.T) {
+	t.Run("parseStatusPorcelainZ separates rename sources and deletions from writes", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"R  foo.go", "Foo.go",
+			"RM bar.go", "Bar.go",
+			"RD gone.go", "Gone.go",
+			"R  moved.go", "reused.go",
+			"?? reused.go",
+			"C  copied.go", "orig.go",
+			"D  Old.go",
+			"?? old.go",
+			" M edited.go",
+		}, "\x00") + "\x00"
+		got := parseStatusPorcelainZ(raw)
+		wantWrites := []string{"bar.go", "copied.go", "edited.go", "foo.go", "moved.go", "old.go", "reused.go"}
+		wantRemoves := []string{"Bar.go", "Foo.go", "Gone.go", "Old.go", "gone.go"}
+		if strings.Join(got.writes, ",") != strings.Join(wantWrites, ",") {
+			t.Fatalf("writes = %v, want %v", got.writes, wantWrites)
+		}
+		if strings.Join(got.removes, ",") != strings.Join(wantRemoves, ",") {
+			t.Fatalf("removes = %v, want %v", got.removes, wantRemoves)
+		}
+	})
+
+	t.Run("case-only rename removes old path and writes only new path", func(t *testing.T) {
+		f := fakeSnapshots(t)
+		dir := initRepo(t)
+		writeFile(t, dir, "Foo.go", "package p\nfunc Foo() {}\n")
+		writeFile(t, dir, "keep.go", "package p\n")
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-m", "base")
+		baseSHA := gitOutput(t, dir, "rev-parse", "HEAD")
+
+		runGit(t, dir, "mv", "Foo.go", "foo.go")
+
+		input, cleanup, err := Prepare(t.Context(), Options{RepoDir: dir, Base: baseSHA, FSBackend: "layerfs-strict"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		var wtBranch string
+		for name := range f.trees {
+			if strings.HasPrefix(name, "wt_") {
+				wtBranch = name
+			}
+		}
+		if wtBranch == "" || input.FS == nil {
+			t.Fatalf("missing wt branch or FS: trees=%v fs=%v", f.trees, input.FS)
+		}
+		want := map[string]string{
+			"/foo.go":  "package p\nfunc Foo() {}\n",
+			"/keep.go": "package p\n",
+		}
+		if !maps.Equal(f.trees[wtBranch], want) {
+			t.Fatalf("case-only rename projection mismatch:\ngot:  %v\nwant: %v", f.trees[wtBranch], want)
+		}
+		if _, leaked := f.trees[wtBranch]["/Foo.go"]; leaked {
+			t.Fatalf("old case path /Foo.go leaked into worktree snapshot: %v", f.trees[wtBranch])
+		}
+	})
+}
+
+func TestSnapshotGCOrphanWorktreeAndPeriodicCompact(t *testing.T) {
+	f := fakeSnapshots(t)
+	indexPath := filepath.Join(t.TempDir(), "cache.json")
+	sha := fmt.Sprintf("%016x%024x", 1, 1)
+	commitBranch := "c_" + sha[:16]
+	f.trees[commitBranch] = map[string]string{"/a.go": "package a\n"}
+	f.trees["wt_orphan1"] = map[string]string{"/a.go": "dirty 1\n"}
+	f.trees["wt_orphan2"] = map[string]string{"/a.go": "dirty 2\n"}
+
+	c := snapshotCache{
+		snapshotClient: f,
+		project:        "margo/test",
+		indexPath:      indexPath,
+		entries: map[string]snapshotEntry{
+			sha: {Branch: commitBranch, Used: time.Now()},
+		},
+		ephemeral: map[string]time.Time{
+			"wt_orphan1": time.Now().Add(-time.Hour),
+			"wt_orphan2": time.Now().Add(-time.Minute),
+		},
+	}
+	if err := c.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	// While a live reader holds .readers RLock, collect must not remove wt_* branches.
+	lease := flock.New(c.indexPath + ".readers")
+	if err := lease.RLock(); err != nil {
+		t.Fatal(err)
+	}
+	c.collect(time.Second)
+	_ = lease.Unlock()
+	if f.trees["wt_orphan1"] == nil || f.trees["wt_orphan2"] == nil || f.compacts != 0 {
+		t.Fatalf("collect removed ephemeral branches during active reader lease: trees=%v compacts=%d", f.trees, f.compacts)
+	}
+
+	// Once zero readers remain, collect removes all orphan wt_* entries and compacts.
+	c.collect(time.Second)
+	if f.trees["wt_orphan1"] != nil || f.trees["wt_orphan2"] != nil {
+		t.Fatalf("orphan wt_* branches not removed: %v", f.trees)
+	}
+	if f.trees[commitBranch] == nil {
+		t.Fatal("collect unexpectedly removed active committed branch")
+	}
+	if f.compacts != 1 {
+		t.Fatalf("expected 1 compact after orphan cleanup, got %d", f.compacts)
+	}
+	reloaded := snapshotCache{indexPath: indexPath}
+	if err := reloaded.load(); err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.ephemeral) != 0 || reloaded.pendingCompact != 0 || len(reloaded.entries) != 1 {
+		t.Fatalf("unexpected reloaded index after GC: entries=%v ephemeral=%v pending=%d", reloaded.entries, reloaded.ephemeral, reloaded.pendingCompact)
+	}
+
+	// Periodic compact triggers after ephemeralCompactThreshold normal releases.
+	for i := 0; i < ephemeralCompactThreshold; i++ {
+		branch := fmt.Sprintf("wt_normal_%d", i)
+		c.ephemeral[branch] = time.Now()
+		if err := c.save(); err != nil {
+			t.Fatal(err)
+		}
+		need := c.recordEphemeralRelease(branch, true)
+		if i < ephemeralCompactThreshold-1 && need {
+			t.Fatalf("unexpected early collect trigger at release %d", i)
+		}
+		if i == ephemeralCompactThreshold-1 && !need {
+			t.Fatal("expected periodic collect trigger at threshold")
+		}
+	}
+	c.collect(time.Second)
+	if f.compacts != 2 {
+		t.Fatalf("expected periodic compact to run store compact, got %d compacts", f.compacts)
+	}
+
+	// Legacy flat map index format remains readable on upgrade.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.json")
+	legacyData, err := json.Marshal(map[string]snapshotEntry{
+		sha: {Branch: commitBranch, Used: time.Now()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, legacyData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacy := snapshotCache{indexPath: legacyPath}
+	if err := legacy.load(); err != nil {
+		t.Fatalf("failed to load legacy index: %v", err)
+	}
+	if len(legacy.entries) != 1 || legacy.entries[sha].Branch != commitBranch || len(legacy.ephemeral) != 0 {
+		t.Fatalf("unexpected legacy index load: entries=%v ephemeral=%v", legacy.entries, legacy.ephemeral)
+	}
+}

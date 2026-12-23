@@ -618,3 +618,230 @@ func TestLayerWorktreeStrictReadHeadDependencyNoLiveDisk(t *testing.T) {
 		}
 	})
 }
+
+func TestLayerWorktreeStrictDependencyGlobsNoLiveDisk(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "a.go", "package p\n")
+	gitRun(t, dir, "add", "-f", ".")
+	gitRun(t, dir, "commit", "-m", "base")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+
+	// Write live disk dependency files that do NOT exist in the frozen LayerFS snapshot.
+	writeFile(t, dir, "node_modules/live-pkg/index.js", "const x = 'live disk node_modules needle';\n")
+	writeFile(t, dir, "vendor/live-pkg/lib.js", "const y = 'live disk vendor needle';\n")
+
+	t.Run("find_files and grep on node_modules route through LayerFS without touching live MainDir", func(t *testing.T) {
+		var ops []string
+		snap := &layerfs.Snapshot{
+			Backend: "layerfs-strict",
+			Project: "margo/repo_1",
+			Base:    "base",
+			Head:    "wt_1",
+			GitDir:  dir,
+			BaseSHA: base,
+			HeadSHA: "", // ModeWorktree projection
+			Client: layerStub(func(a []string) (string, error) {
+				ops = append(ops, a[1])
+				switch a[1] {
+				case "glob":
+					return `{"items":[{"path":"/node_modules/frozen-pkg/index.js","type":"file"}]}`, nil
+				case "grep":
+					return `{"items":[{"path":"/node_modules/frozen-pkg/index.js","line":1,"text":"const z = 'frozen snapshot needle';"}]}`, nil
+				default:
+					return "", fmt.Errorf("unexpected call %q", a)
+				}
+			}),
+		}
+		env := Env{RepoDir: dir, MainDir: dir, Base: base, Worktree: true, FS: NewLayerFSBackend(snap, nil, dir, nil)}
+
+		found := callTool(t, env, "find_files", `{"glob":"node_modules/**"}`)
+		if !strings.Contains(found, "node_modules/frozen-pkg/index.js") {
+			t.Fatalf("expected frozen LayerFS node_modules file, got %q", found)
+		}
+		if strings.Contains(found, "live-pkg") || strings.Contains(found, localDependencyNote) {
+			t.Fatalf("strict worktree find_files leaked live MainDir disk: %q", found)
+		}
+
+		grepped := callTool(t, env, "grep", `{"pattern":"needle","glob":"node_modules/**"}`)
+		if !strings.Contains(grepped, "frozen snapshot needle") {
+			t.Fatalf("expected frozen LayerFS grep match, got %q", grepped)
+		}
+		if strings.Contains(grepped, "live-pkg") || strings.Contains(grepped, "live disk") || strings.Contains(grepped, localDependencyNote) {
+			t.Fatalf("strict worktree grep leaked live MainDir disk: %q", grepped)
+		}
+
+		// Direct helper calls must also stay on env.FS and never walk MainDir.
+		directFound, err := env.findDependencyFiles(t.Context(), "node_modules/**")
+		if err != nil || !strings.Contains(directFound, "node_modules/frozen-pkg/index.js") || strings.Contains(directFound, "live-pkg") || strings.Contains(directFound, localDependencyNote) {
+			t.Fatalf("direct findDependencyFiles leaked live disk: out=%q err=%v", directFound, err)
+		}
+		directGrep, err := env.grepDependencyFiles(t.Context(), grepOptions{pattern: "needle", glob: "node_modules/**", maxResults: 10, mode: "content"}, nil)
+		if err != nil || !strings.Contains(directGrep, "frozen snapshot needle") || strings.Contains(directGrep, "live-pkg") {
+			t.Fatalf("direct grepDependencyFiles leaked live disk: out=%q err=%v", directGrep, err)
+		}
+
+		if !slices.Contains(ops, "glob") || !slices.Contains(ops, "grep") {
+			t.Fatalf("expected LayerFS glob and grep calls, got %v", ops)
+		}
+		if snap.Err() != nil {
+			t.Fatalf("unexpected snapshot error: %v", snap.Err())
+		}
+	})
+
+	t.Run("strict worktree dependency glob outage fails closed without falling back to MainDir", func(t *testing.T) {
+		busy := &layerfs.Error{Code: "Busy"}
+		snap := &layerfs.Snapshot{
+			Backend: "layerfs-strict",
+			Project: "margo/repo_1",
+			Base:    "base",
+			Head:    "wt_1",
+			GitDir:  dir,
+			BaseSHA: base,
+			HeadSHA: "",
+			Client:  layerStub(func([]string) (string, error) { return "", busy }),
+		}
+		env := Env{RepoDir: dir, MainDir: dir, Base: base, Worktree: true, FS: NewLayerFSBackend(snap, nil, dir, nil)}
+		for _, tc := range []struct {
+			name string
+			args string
+		}{
+			{"find_files", `{"glob":"node_modules/**"}`},
+			{"grep", `{"pattern":"needle","glob":"node_modules/**"}`},
+		} {
+			for _, tool := range All(env) {
+				if tool.Name() != tc.name {
+					continue
+				}
+				out, err := tool.Call(t.Context(), json.RawMessage(tc.args))
+				if !errors.Is(err, busy) || !errors.Is(snap.Err(), busy) || out != "" {
+					t.Fatalf("%s: expected strict Busy failure, got out=%q err=%v snapErr=%v", tc.name, out, err, snap.Err())
+				}
+			}
+		}
+	})
+}
+
+func TestLayerStrictQuickPeekerPropagatesBackendError(t *testing.T) {
+	t.Run("backend outage latches strict snapshot failure", func(t *testing.T) {
+		busy := &layerfs.Error{Code: "Busy", Message: "daemon busy"}
+		snap := &layerfs.Snapshot{
+			Backend: "layerfs-strict",
+			Project: "margo/repo_1",
+			Head:    "wt_1",
+			Client:  layerStub(func([]string) (string, error) { return "", busy }),
+		}
+		qp := NewLayerFSBackend(snap, nil, "", nil).(codefs.QuickPeeker)
+		if line, ok := qp.PeekFirstNonBlankLine(t.Context(), "foo.m", false); ok || line != "" {
+			t.Fatalf("expected empty peek on outage, got %q, %v", line, ok)
+		}
+		if !errors.Is(snap.Err(), busy) {
+			t.Fatalf("expected strict QuickPeeker to fail snapshot with %v, got %v", busy, snap.Err())
+		}
+	})
+
+	t.Run("NotFound, InvalidInput, and canceled context do not fail strict snapshot", func(t *testing.T) {
+		for _, code := range []string{"NotFound", "InvalidInput"} {
+			snap := &layerfs.Snapshot{
+				Backend: "layerfs-strict",
+				Project: "margo/repo_1",
+				Head:    "wt_1",
+				Client:  layerStub(func([]string) (string, error) { return "", &layerfs.Error{Code: code} }),
+			}
+			qp := NewLayerFSBackend(snap, nil, "", nil).(codefs.QuickPeeker)
+			if line, ok := qp.PeekFirstNonBlankLine(t.Context(), "foo.m", false); ok || line != "" {
+				t.Fatalf("%s: expected empty peek, got %q, %v", code, line, ok)
+			}
+			if snap.Err() != nil {
+				t.Fatalf("%s: unexpected strict snapshot failure: %v", code, snap.Err())
+			}
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		snap := &layerfs.Snapshot{
+			Backend: "layerfs-strict",
+			Project: "margo/repo_1",
+			Head:    "wt_1",
+			Client:  layerStub(func([]string) (string, error) { return "", context.Canceled }),
+		}
+		qp := NewLayerFSBackend(snap, nil, "", nil).(codefs.QuickPeeker)
+		if line, ok := qp.PeekFirstNonBlankLine(ctx, "foo.m", false); ok || line != "" {
+			t.Fatalf("canceled ctx: expected empty peek, got %q, %v", line, ok)
+		}
+		if snap.Err() != nil {
+			t.Fatalf("canceled ctx: unexpected strict snapshot failure: %v", snap.Err())
+		}
+	})
+}
+
+func TestLayerWorktreeBlameAndGitLogUseLayerFS(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "a.go", "package p\nfunc Base() {}\n")
+	gitRun(t, dir, "add", "-f", ".")
+	gitRun(t, dir, "commit", "-m", "base commit")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+
+	// Mutate live disk working tree after snapshot creation so any live git blame would see it.
+	writeFile(t, dir, "a.go", "package p\nfunc LiveDiskMutation() {}\n")
+
+	const frozenContent = "package p\nfunc FrozenSnapshot() {}\n"
+	for _, mode := range []string{"layerfs-strict", "layerfs"} {
+		t.Run(mode, func(t *testing.T) {
+			var blameArgs, historyArgs []string
+			snap := &layerfs.Snapshot{
+				Backend: mode,
+				Project: "margo/repo_1",
+				Base:    "c_base",
+				Head:    "wt_1",
+				GitDir:  dir,
+				BaseSHA: base,
+				HeadSHA: "", // ModeWorktree projection
+				Client: layerStub(func(a []string) (string, error) {
+					switch a[1] {
+					case "read":
+						return fmt.Sprintf(`{"text":%q,"size":%d}`, frozenContent, len(frozenContent)), nil
+					case "blame":
+						blameArgs = slices.Clone(a)
+						return `{"ranges":[{"start":1,"end":2,"commit":"abcdef1234567890"}]}`, nil
+					case "history":
+						historyArgs = slices.Clone(a)
+						return `{"items":[{"commit":"abcdef1234567890","message":"sync worktree"}]}`, nil
+					default:
+						return "", fmt.Errorf("unexpected LayerFS call %q", a)
+					}
+				}),
+			}
+			var fallback codefs.Backend
+			if mode != "layerfs-strict" {
+				fallback = NewLocalBackend(dir, dir, base, true, nil)
+			}
+			env := Env{RepoDir: dir, MainDir: dir, Base: base, Worktree: true, FS: NewLayerFSBackend(snap, fallback, dir, nil)}
+
+			blameOut := callTool(t, env, "blame", `{"path":"a.go","start_line":1,"end_line":2}`)
+			if len(blameArgs) == 0 || blameArgs[1] != "blame" || blameArgs[3] != "wt_1" {
+				t.Fatalf("expected worktree blame to call LayerFS blame on wt_1, got %v", blameArgs)
+			}
+			if !strings.Contains(blameOut, "abcdef123456 (LayerFS 2) func FrozenSnapshot() {}") {
+				t.Fatalf("unexpected blame output: %q", blameOut)
+			}
+			if strings.Contains(blameOut, "LiveDiskMutation") {
+				t.Fatalf("worktree blame leaked live disk content: %q", blameOut)
+			}
+
+			logOut := callTool(t, env, "git_log", `{"path":"a.go","max":5}`)
+			if mode == "layerfs-strict" {
+				if len(historyArgs) == 0 || historyArgs[1] != "history" || historyArgs[3] != "wt_1" {
+					t.Fatalf("expected strict worktree git_log to call LayerFS history on wt_1, got %v", historyArgs)
+				}
+				if !strings.Contains(logOut, "abcdef123456 sync worktree") {
+					t.Fatalf("unexpected strict worktree git_log output: %q", logOut)
+				}
+			} else if !strings.Contains(logOut, "base commit") {
+				t.Fatalf("expected non-strict worktree git_log to read commit history, got %q", logOut)
+			}
+			if snap.Err() != nil {
+				t.Fatalf("unexpected snapshot error: %v", snap.Err())
+			}
+		})
+	}
+}

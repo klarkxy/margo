@@ -225,16 +225,14 @@ type worktreeOp struct {
 	data   []byte
 }
 
-func parseStatusPorcelainZ(out string) []string {
-	seen := map[string]bool{}
-	var paths []string
-	add := func(p string) {
-		if p == "" || seen[p] {
-			return
-		}
-		seen[p] = true
-		paths = append(paths, p)
-	}
+type statusDelta struct {
+	writes  []string
+	removes []string
+}
+
+func parseStatusPorcelainZ(out string) statusDelta {
+	writeSet := map[string]bool{}
+	removeSet := map[string]bool{}
 	for out != "" {
 		rec, rest, ok := strings.Cut(out, "\x00")
 		if !ok {
@@ -247,16 +245,44 @@ func parseStatusPorcelainZ(out string) []string {
 			continue
 		}
 		x, y := rec[0], rec[1]
-		add(rec[3:])
+		to := rec[3:]
+		var from string
 		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
 			if orig, next, hasOrig := strings.Cut(out, "\x00"); hasOrig {
-				add(orig)
+				from = orig
 				out = next
 			}
 		}
+		// Rename sources are removed explicitly rather than stat'd on disk, so
+		// case-only renames on case-insensitive filesystems cannot write both
+		// old and new paths. Copy sources stay untouched unless listed again.
+		if (x == 'R' || y == 'R') && from != "" {
+			removeSet[from] = true
+		}
+		if to != "" {
+			if (y == 'D' && x != 'U') || (x == 'D' && y == ' ') {
+				removeSet[to] = true
+			} else {
+				writeSet[to] = true
+			}
+		}
 	}
-	sort.Strings(paths)
-	return paths
+	for p := range writeSet {
+		delete(removeSet, p)
+	}
+	delta := statusDelta{
+		writes:  make([]string, 0, len(writeSet)),
+		removes: make([]string, 0, len(removeSet)),
+	}
+	for p := range writeSet {
+		delta.writes = append(delta.writes, p)
+	}
+	for p := range removeSet {
+		delta.removes = append(delta.removes, p)
+	}
+	sort.Strings(delta.writes)
+	sort.Strings(delta.removes)
+	return delta
 }
 
 func readSafeWorktreeFile(root *os.Root, rel string) ([]byte, bool) {
@@ -356,8 +382,8 @@ func (c *snapshotCache) applyWorktreeDelta(ctx context.Context, branch, head str
 	if err != nil {
 		return err
 	}
-	affected := parseStatusPorcelainZ(statusOut)
-	if len(affected) == 0 {
+	delta := parseStatusPorcelainZ(statusOut)
+	if len(delta.writes) == 0 && len(delta.removes) == 0 {
 		return nil
 	}
 	root, err := os.OpenRoot(c.dir)
@@ -368,7 +394,18 @@ func (c *snapshotCache) applyWorktreeDelta(ctx context.Context, branch, head str
 
 	var textWrites, binWrites []worktreeOp
 	var maybeRemove []string
-	for _, rel := range affected {
+	if hasHead {
+		for _, rel := range delta.removes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !utf8.ValidString(rel) || !tools.AllowedSnapshotPath(rel, c.sensitive) {
+				continue
+			}
+			maybeRemove = append(maybeRemove, rel)
+		}
+	}
+	for _, rel := range delta.writes {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -392,6 +429,7 @@ func (c *snapshotCache) applyWorktreeDelta(ctx context.Context, branch, head str
 
 	var removes []worktreeOp
 	if hasHead && len(maybeRemove) > 0 {
+		sort.Strings(maybeRemove)
 		inHead, err := c.headSyncedPaths(ctx, head, maybeRemove)
 		if err != nil {
 			return err

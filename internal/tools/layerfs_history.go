@@ -8,34 +8,41 @@ import (
 	"strings"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/codefs"
 )
 
 func (b *layerfsBackend) GitLog(ctx context.Context, rel string, n int) (string, error) {
-	if b.snap.GitDir != "" {
+	if b.snap.GitDir != "" && (b.snap.HeadSHA != "" || !b.isStrict()) {
 		return gitHistory(ctx, b.env, b.snap.HeadSHA, rel, "log", "--oneline", "--no-color", "-n", strconv.Itoa(n))
 	}
 	var out strings.Builder
-	args := append(b.args("history", "/"+rel, false), "--limit", strconv.Itoa(min(1000, n)))
+	limit := n
+	args := append(b.args("history", "/"+rel, false), "--limit", strconv.Itoa(min(1000, limit)))
 	err := b.pages(ctx, args, func(row layerRow) bool {
 		subject, _, _ := strings.Cut(row.Message, "\n")
 		if subject == "" {
 			subject = row.Change
 		}
 		fmt.Fprintf(&out, "%.12s %s\n", row.Commit, strings.TrimSuffix(subject, "\r"))
-		n--
-		return n > 0 && out.Len() < agent.ProgramOutputCap
+		limit--
+		return limit > 0 && out.Len() < agent.ProgramOutputCap
 	})
 	if err != nil {
-		b.shouldFallback(ctx, err, false)
+		if b.shouldFallback(ctx, err, false) {
+			if hp, ok := b.fallback.(codefs.HistoryProvider); ok {
+				return hp.GitLog(ctx, rel, n)
+			}
+		}
 		return "", err
 	}
 	return out.String(), nil
 }
 
 func (b *layerfsBackend) Blame(ctx context.Context, rel string, start, end int) (string, error) {
-	if b.snap.GitDir != "" {
+	if b.snap.GitDir != "" && b.snap.HeadSHA != "" {
 		return gitHistory(ctx, b.env, b.snap.HeadSHA, rel, "blame", "-L", fmt.Sprintf("%d,%d", start, end))
 	}
+	origStart := start
 	blob, err := b.ReadHead(ctx, rel)
 	if err != nil {
 		return "", err
@@ -56,7 +63,11 @@ func (b *layerfsBackend) Blame(ctx context.Context, rel string, start, end int) 
 		}
 		args := append(b.args("blame", "/"+rel, false), "--line", strconv.Itoa(start), "--limit", strconv.Itoa(min(2000, end-start+1)))
 		if err := b.snap.Client.Call(ctx, nil, &page, args...); err != nil {
-			b.shouldFallback(ctx, err, false)
+			if b.shouldFallback(ctx, err, false) {
+				if hp, ok := b.fallback.(codefs.HistoryProvider); ok {
+					return hp.Blame(ctx, rel, origStart, end)
+				}
+			}
 			return "", err
 		}
 		next := start
@@ -74,7 +85,11 @@ func (b *layerfsBackend) Blame(ctx context.Context, rel string, start, end int) 
 		}
 		if next <= start || (page.Next != 0 && page.Next != next) {
 			err := errors.New("invalid layerfs blame ranges")
-			b.shouldFallback(ctx, err, false)
+			if b.shouldFallback(ctx, err, false) {
+				if hp, ok := b.fallback.(codefs.HistoryProvider); ok {
+					return hp.Blame(ctx, rel, origStart, end)
+				}
+			}
 			return "", err
 		}
 		start = next

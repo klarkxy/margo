@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -276,6 +277,9 @@ func (b *layerfsBackend) ReadHead(ctx context.Context, rel string) (FileBlob, er
 				return FileBlob{}, e
 			}
 			if data, e := os.ReadFile(path); e == nil {
+				if bytes.IndexByte(data, 0) >= 0 {
+					return FileBlob{Size: int64(len(data)), Binary: true, Local: true}, nil
+				}
 				return FileBlob{Content: string(data), Size: int64(len(data)), Local: true}, nil
 			}
 		}
@@ -517,6 +521,8 @@ func (b *layerfsBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, 
 				return "", false
 			}
 			return firstNonBlankLine(*page.Text), true
+		} else if b.isStrict() && ctx.Err() == nil && !layerfs.IsCode(err, "NotFound") && !layerfs.IsCode(err, "InvalidInput") {
+			b.snap.Fail(err)
 		}
 	}
 	if !b.isStrict() && b.fallback != nil {

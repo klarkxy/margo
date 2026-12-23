@@ -525,3 +525,80 @@ func TestVerifyFindingsEvidenceGitTreeAndFrozenWorktreeDoNotProbeLiveDiskBinary(
 		}
 	})
 }
+
+func TestVerifyFindingsEvidenceWorktreeLayerFSFallbackDetectsBinary(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "assets", "logo.bin"), []byte("PNG\x00\x01\x02binary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "app.go"), []byte("package pkg\nfunc Run() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("non-strict worktree layerfs fallback to local disk detects binary files", func(t *testing.T) {
+		snap := &layerfs.Snapshot{
+			Client:  failingLayerFSCaller{},
+			Project: "margo/repo_1",
+			Head:    "wt_1",
+			GitDir:  dir,
+			Backend: "layerfs",
+		}
+		fallback := tools.NewLocalBackend(dir, dir, "", true, nil)
+		input := &source.ReviewInput{
+			Mode:    source.ModeWorktree,
+			RepoDir: dir,
+			MainDir: dir,
+			FS:      tools.NewLayerFSBackend(snap, fallback, dir, nil),
+			Diff: &diff.Set{Files: []*diff.File{
+				{Path: "pkg/app.go", Status: diff.StatusModified, Added: 2},
+			}},
+		}
+		rep := VerifyFindingsEvidence(context.Background(), []finding.Finding{{
+			ID: "f-fb", Path: "pkg/app.go", StartLine: 1, EndLine: 2,
+			Evidence: []finding.Ref{
+				{Path: "assets/logo.bin", StartLine: 1, EndLine: 1, Note: "binary on fallback disk"},
+				{Path: "pkg/app.go", StartLine: 1, EndLine: 2, Note: "text on fallback disk"},
+			},
+		}}, input)
+		refs := rep.Findings[0].Refs
+		if refs[0].Verified || refs[0].Reason != EvidenceBinaryFile {
+			t.Fatalf("expected fallback binary file to fail with EvidenceBinaryFile, got %+v", refs[0])
+		}
+		if !refs[1].Verified || refs[1].MaxLine != 2 {
+			t.Fatalf("expected fallback text file to verify with MaxLine=2, got %+v", refs[1])
+		}
+	})
+
+	t.Run("non-strict worktree layerfs serving frozen text still ignores binary live disk", func(t *testing.T) {
+		snap := &layerfs.Snapshot{
+			Client:  staticTextLayerFSCaller{content: "line1\nline2\n"},
+			Project: "margo/repo_1",
+			Head:    "wt_1",
+			GitDir:  dir,
+			Backend: "layerfs",
+		}
+		fallback := tools.NewLocalBackend(dir, dir, "", true, nil)
+		input := &source.ReviewInput{
+			Mode:    source.ModeWorktree,
+			RepoDir: dir,
+			MainDir: dir,
+			FS:      tools.NewLayerFSBackend(snap, fallback, dir, nil),
+			Diff:    &diff.Set{},
+		}
+		rep := VerifyFindingsEvidence(context.Background(), []finding.Finding{{
+			ID: "f-frozen", Path: "assets/logo.bin", StartLine: 1, EndLine: 2,
+			Evidence: []finding.Ref{
+				{Path: "assets/logo.bin", StartLine: 1, EndLine: 2, Note: "frozen text in layerfs"},
+			},
+		}}, input)
+		if !rep.Findings[0].Refs[0].Verified || rep.Findings[0].Refs[0].MaxLine != 2 {
+			t.Fatalf("expected frozen layerfs text to verify without probing live disk binary, got %+v", rep.Findings[0].Refs[0])
+		}
+	})
+}
