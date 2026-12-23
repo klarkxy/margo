@@ -17,11 +17,11 @@ func TestRepoChangeImpactAndPublishGuard(t *testing.T) {
 		cfg := store.DefaultConfig()
 		cfg.Watch.AutoPost = true
 		cfg.Watch.Owners = []string{"klarkxy"}
-		cfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", WatchMode: store.RepoWatchInherit, AutoPost: boolPtr(false)}}
+		cfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(false)}}
 		m, f := discoveryT10Fixture(t, cfg, discoveryF58(false))
 		f.preview = api.WatchPreview{Added: []string{}, Removed: []string{}, UnknownOwners: []string{}, RequiresConfirmation: true}
-		m.cfgForm.WatchAuthors = strings.Join(knownRoles, ", ")
-		m.cfgForm.UseDefaultAuthors = false
+		m.cfgForm.Routes = append(m.cfgForm.Routes, store.RouteConfig{Name: "req", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview})
+		m.cfgForm.routeOriginalNames = append(m.cfgForm.routeOriginalNames, "req")
 		m.stageConfigEdit()
 		return m, f
 	}
@@ -39,21 +39,20 @@ func TestRepoChangeImpactAndPublishGuard(t *testing.T) {
 			}
 		}
 	}
-	t.Run("more authors with no repository change", func(t *testing.T) {
+	t.Run("new review rule with no repository change", func(t *testing.T) {
 		m, f := fixture(t)
-		added := fmt.Sprintf(m.Text("impactMoreAuthors"), strings.Join([]string{m.Text("roleContrib"), m.Text("roleFirstContrib"), m.Text("roleFirstTimer"), m.Text("roleNone")}, m.Text("pickerRoleSep")))
 		m.changesOpen = true
 		v := ui.NewTester(m.View, 480, 660)
-		check(t, v, m.Text("impactPR"), m.Text("repoScopeGlobal"), added)
+		check(t, v, m.Text("impactPR"), m.Text("routesTab"))
 		m.changesOpen = false
 		preview(t, m)
 		v.Frame()
-		check(t, v, fmt.Sprintf(m.Text("impactCounts"), "0", "0"), added, "@reviewer[bot]")
+		check(t, v, fmt.Sprintf(m.Text("impactCounts"), "0", "0"), "@reviewer[bot]")
 		m.enableAutoPost()
 		m.enableAutoPost()
 		waitPhaseB(t, func() bool { return m.autoPostState().enableDone })
 		m.enableAutoPost()
-		if state := m.autoPostState(); state.enableErr != nil || f.saveCalls != 1 || len(f.cfgSnapshot().Watch.Authors) != 7 {
+		if state := m.autoPostState(); state.enableErr != nil || f.saveCalls != 1 || len(f.cfgSnapshot().Routes) != 2 {
 			t.Fatalf("confirmation error %v, saves %d", state.enableErr, f.saveCalls)
 		}
 	})
@@ -97,7 +96,7 @@ func TestRepoChangeImpactAndPublishGuard(t *testing.T) {
 			m.enableAutoPost()
 			waitPhaseB(t, func() bool { return m.autoPostState().enableDone })
 			m.enableAutoPost()
-			if m.autoPostState().enableErr == nil || f.saveCalls != 0 || !m.cfgDirty || m.cfgForm.WatchAuthors != strings.Join(knownRoles, ", ") || reason == "edit" && m.cfgForm.WatchOwners != "new-org" {
+			if m.autoPostState().enableErr == nil || f.saveCalls != 0 || !m.cfgDirty || len(m.cfgForm.Routes) != 2 || reason == "edit" && m.cfgForm.WatchOwners != "new-org" {
 				t.Fatal("stale confirmation saved or replaced draft")
 			}
 		})
@@ -125,18 +124,22 @@ func TestRepoChangeImpactAndPublishGuard(t *testing.T) {
 				cfg.Repos = []store.RepoConfig{repo}
 			}
 			m, f := discoveryT10Fixture(t, cfg, discoveryF58(false))
-			from, to := store.RepoWatchExclude, store.RepoWatchInherit
+			from, to := store.RepoWatchExclude, ""
 			if remove {
 				m.cfgForm.Repos = nil
 			} else {
-				from, to = store.RepoWatchInherit, store.RepoWatchInclude
-				repo.WatchMode = to
+				to = store.RepoWatchInclude
+				repo.WatchMode = store.RepoWatchInclude
 				m.cfgForm.Repos = []store.RepoConfig{repo}
 			}
 			m.stageConfigEdit()
 			f.preview = api.WatchPreview{Added: []string{repo.Name}, Removed: []string{}, UnknownOwners: []string{}}
 			preview(t, m)
-			check(t, ui.NewTester(m.View, 480, 660), m.Text("impactRepos"), repo.Name, m.modeLabel(from)+" → "+m.modeLabel(to), fmt.Sprintf(m.Text("impactCounts"), "1", "0"))
+			if remove {
+				check(t, ui.NewTester(m.View, 480, 660), m.Text("impactRepos"), repo.Name, m.modeLabel(from)+" → "+m.modeLabel(to), fmt.Sprintf(m.Text("impactCounts"), "1", "0"))
+			} else {
+				check(t, ui.NewTester(m.View, 480, 660), repo.Name, fmt.Sprintf(m.Text("impactCounts"), "1", "0"))
+			}
 			if f.saveCalls != 0 {
 				t.Fatal("saved before confirmation")
 			}
@@ -164,10 +167,10 @@ func TestRepoChangeImpactAndPublishGuard(t *testing.T) {
 	t.Run("offline draft and emergency stop", func(t *testing.T) {
 		m, f := fixture(t)
 		f.watchErr = context.DeadlineExceeded
-		m.cfgForm.WatchAuthors = ""
+		m.cfgForm.Routes = nil
 		m.stageConfigEdit()
 		m.changesOpen = true
-		check(t, ui.NewTester(m.View, 480, 660), m.Text("impactNoAuthors"))
+		check(t, ui.NewTester(m.View, 480, 660), m.Text("impactPR"), m.Text("routesTab"))
 		if f.saveCalls != 0 || m.confirmAutoPost != nil {
 			t.Fatal("draft opened confirmation or saved")
 		}
@@ -179,7 +182,7 @@ func TestRepoChangeImpactAndPublishGuard(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.syncConfigFormUI()
-		if f.cfgSnapshot().AnyAutoPostEnabled() || m.cfgForm.WatchAuthors != "" || !m.cfgDirty {
+		if f.cfgSnapshot().AnyAutoPostEnabled() || len(m.cfgForm.Routes) != 0 || !m.cfgDirty {
 			t.Fatal("stop failed or replaced draft")
 		}
 	})

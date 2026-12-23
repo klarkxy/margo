@@ -208,15 +208,20 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := runReposIO([]string{"set", "owner/repo", "--watch", "inherit"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("repos set inherit exit %d: %s", code, stderr.String())
+	if code := runReposIO([]string{"set", "owner/repo", "--watch", "exclude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repos set exclude exit %d: %s", code, stderr.String())
 	}
 	cfg, err = store.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Repos[0].EffectiveWatchMode() != store.RepoWatchInherit {
-		t.Fatalf("expected inherit watch, got %#v", cfg.Repos[0])
+	if cfg.Repos[0].EffectiveWatchMode() != store.RepoWatchExclude {
+		t.Fatalf("expected exclude watch, got %#v", cfg.Repos[0])
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runReposIO([]string{"set", "owner/repo", "--watch", "inherit"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("repos set inherit should be rejected with exit 2, got %d", code)
 	}
 }
 

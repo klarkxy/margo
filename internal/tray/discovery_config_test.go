@@ -32,9 +32,9 @@ func TestDiscovery_T07EditExistingRepo(t *testing.T) {
 		t.Fatal(m.cfgForm, err)
 	}
 	r := &m.cfgForm.Repos[0]
-	for _, mode := range []int{1, 2, 0, 1} {
+	for _, mode := range []int{0, 1, 0, 1} {
 		m.applyRepoWatchMode(r, mode)
-		if r.Model != "mod" || r.Effort != "high" || r.Watch != (mode == 1) {
+		if r.Model != "mod" || r.Effort != "high" || r.Watch != (mode == 0) {
 			t.Fatal(*r)
 		}
 	}

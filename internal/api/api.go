@@ -395,6 +395,7 @@ func NewServer(b Backend) *Handler {
 		now := time.Now()
 		status := Status{
 			InventoryVersion: snap.Watch.InventoryVersion,
+			SnapshotVersion:  snap.Version,
 			Version:          buildVersion,
 			APIVersion:       APIVersion,
 			FormatVersion:    state.FormatVersion,
@@ -528,7 +529,13 @@ func NewServer(b Backend) *Handler {
 		key := state.NewPRKey(r.PathValue("owner"), r.PathValue("repo"), number)
 		for _, pv := range eng.Snapshot().PRs {
 			if pv.Key == key {
-				writeJSON(w, 200, map[string]any{"pull": *pv})
+				view := *pv
+				if book := eng.Book(); book != nil {
+					tracked, hasPosted, _ := book.Facts(key)
+					view.Tracked = tracked
+					view.HasPostedDraft = &hasPosted
+				}
+				writeJSON(w, 200, map[string]any{"pull": view})
 				return
 			}
 		}
@@ -594,7 +601,24 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
-		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend}
+		key := state.NewPRKey(owner, repo, number)
+		snap := eng.Snapshot()
+		me := strings.TrimSpace(snap.Me)
+		if me == "" {
+			me = strings.TrimSpace(config.GitHub.User)
+		}
+		hasPostedDraft := false
+		if book := eng.Book(); book != nil {
+			tracked, posted, _ := book.Facts(key)
+			hasPostedDraft = tracked && posted
+		}
+		req := runner.PRRequest{
+			Owner: owner, Repo: repo, Number: number,
+			Me: me, HasPostedDraft: hasPostedDraft, HasPostedDraftKnown: true,
+			Model: body.Model, Effort: body.Effort, Plan: body.Plan,
+			Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh,
+			Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend,
+		}
 		if err := runner.ValidatePRRequest(config, req); err != nil {
 			writeError(w, err)
 			return
@@ -603,9 +627,8 @@ func NewServer(b Backend) *Handler {
 		if via == "" {
 			via = "api"
 		}
-		key := state.NewPRKey(owner, repo, number)
 		knownClosed := false
-		for _, pv := range eng.Snapshot().PRs {
+		for _, pv := range snap.PRs {
 			if pv.Key == key {
 				knownClosed = pv.State == "closed"
 				break

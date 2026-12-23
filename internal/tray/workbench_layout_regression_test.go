@@ -149,28 +149,34 @@ func TestAttentionAccessActionOpensFilteredRepositories(t *testing.T) {
 
 func TestRepoScopeEditsStayDraftAcrossTabsUntilApply(t *testing.T) {
 	cfg := store.DefaultConfig()
-	cfg.Watch.Who = "requested"
 	m, f := phaseBFixture(t, cfg)
 	m.navigate(navRepositories)
-	m.repoTab = reposScope
+	m.repoTab = reposRoutes
 	v := ui.NewTester(m.View, 1180, 760)
-	if err := v.Click(m.Text("discoveryAllAuthors")); err != nil {
+	if err := v.Click("+ " + m.Text("ruleAddToggleNew")); err != nil {
 		t.Fatal(err)
 	}
-	if err := v.Click(m.Text("routesTab")); err != nil {
+	m.cfgForm.NewRouteName = "requested-rule"
+	m.cfgForm.NewRouteWho = []string{store.RouteWhoRequested}
+	m.cfgForm.NewRouteAction = store.RouteActionReview
+	if !m.saveNewRouteDraft() {
+		t.Fatal("saveNewRouteDraft returned false")
+	}
+	v.Frame()
+	if err := v.Click(m.Text("repoListTab")); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
-	calls, persistedWho := f.saveCalls, f.cfg.Watch.Who
+	calls, persistedRoutes := f.saveCalls, len(f.cfg.Routes)
 	f.mu.Unlock()
-	if m.repoTab != reposRoutes || !m.cfgDirty || calls != 0 || persistedWho != "requested" {
-		t.Fatalf("moving to Routes must keep the Scope edit staged: dirty=%t calls=%d who=%q", m.cfgDirty, calls, persistedWho)
+	if m.repoTab != reposList || !m.cfgDirty || calls != 0 || persistedRoutes != 1 {
+		t.Fatalf("moving to Repositories must keep the rule edit staged: dirty=%t calls=%d routes=%d", m.cfgDirty, calls, persistedRoutes)
 	}
 	clickConfigApply(t, m, v)
 	waitPhaseB(t, func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return f.saveCalls == 1 && f.cfg.Watch.Who == "all"
+		return f.saveCalls == 1 && len(f.cfg.Routes) == 2
 	})
 }
 

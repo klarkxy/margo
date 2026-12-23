@@ -101,10 +101,10 @@ func TestDiscovery_T28RequestedHistoryOnlyBypassesReviewerMatch(t *testing.T) {
 	if d := Decide(in); d.Action != ActionRun || !d.Eligible {
 		t.Fatalf("history ignored: %+v", d)
 	}
-	for _, reason := range []Reason{ReasonDraftPR, ReasonAuthorNotAllowed, ReasonLockedNoAccess} {
+	for _, reason := range []Reason{ReasonDraftPR, ReasonNoRuleMatched, ReasonLockedNoAccess} {
 		in.Pull.Draft = reason == ReasonDraftPR
 		in.Pull.AuthorAssociation = "OWNER"
-		if reason == ReasonAuthorNotAllowed {
+		if reason == ReasonNoRuleMatched {
 			in.Pull.AuthorAssociation = "NONE"
 		}
 		in.Pull.Locked = reason == ReasonLockedNoAccess

@@ -253,6 +253,13 @@ func (b *Book) PRFindings(repo string, number int) ([]store.PRFinding, error) {
 	return out, nil
 }
 
+// HasTrackedPostedDraft reports whether the PR is tracked and has at least one
+// posted top-level review draft (excluding reply drafts).
+func (b *Book) HasTrackedPostedDraft(owner, repo string, number int) bool {
+	tracked, posted, _ := b.Facts(NewPRKey(owner, repo, number))
+	return tracked && posted
+}
+
 func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

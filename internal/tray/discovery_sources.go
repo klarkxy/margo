@@ -30,12 +30,10 @@ func (m *Model) discoverySources(owners []string, d discoveryRead) []discoverySo
 	if known {
 		explicit := make(map[string]bool)
 		for _, repo := range m.cfgBase.Repos {
-			if repo.EffectiveWatchMode() != store.RepoWatchInherit {
-				explicit[store.RepoKey(repo.Name)] = true
-			}
+			explicit[store.RepoKey(repo.Name)] = true
 		}
 		for _, r := range inv.Repos {
-			if r.InScope && r.WatchMode == store.RepoWatchInherit && !explicit[store.RepoKey(r.Name)] {
+			if r.InScope && r.WatchMode == "" && !explicit[store.RepoKey(r.Name)] {
 				owner, _, _ := strings.Cut(store.RepoKey(r.Name), "/")
 				counts[owner]++
 			}
@@ -59,13 +57,45 @@ func (m *Model) discoverySources(owners []string, d discoveryRead) []discoverySo
 	return rows
 }
 
+func (m *Model) rulesOnlyMatchSelf() bool {
+	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		cfg = m.cfgBase
+	}
+	routes := store.EffectiveRoutes(cfg)
+	hasReview := false
+	for _, r := range routes {
+		if r.Action != store.RouteActionReview {
+			continue
+		}
+		hasReview = true
+		if len(r.Who) == 0 {
+			return false
+		}
+		hasMe := false
+		for _, raw := range r.Who {
+			if strings.HasPrefix(raw, "!") {
+				continue
+			}
+			if raw != store.RouteWhoMe {
+				return false
+			}
+			hasMe = true
+		}
+		if !hasMe {
+			return false
+		}
+	}
+	return hasReview
+}
+
 func (m *Model) ownerPanel(c *ui.Context, pal palette, d discoveryRead) {
 	inv := d.inventory
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		if d.err == nil && inv.Login != "" {
 			ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), "@"+inv.Login)).FontSize(14).Bold().TextColor(pal.Text)
 			ui.Text(c, m.Text("sourceIdentity")).FontSize(12).TextColor(pal.TextMuted)
-			if m.cfgForm.WatchWhoIdx == 0 && strings.HasSuffix(strings.ToLower(inv.Login), "[bot]") {
+			if m.rulesOnlyMatchSelf() && strings.HasSuffix(strings.ToLower(inv.Login), "[bot]") {
 				ui.Text(c, m.Text("discoveryBot")).TextColor(pal.Danger)
 			}
 		} else if d.err == nil && inv.State != "" && inv.State != "loading" {

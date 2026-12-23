@@ -16,38 +16,70 @@ type repoOverviewPolicy struct {
 }
 
 func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy {
-	mode := store.RepoWatchInherit
+	mode := ""
 	repo := store.FindRepo(cfg, name)
 	if repo != nil {
 		mode = repo.EffectiveWatchMode()
 	}
+	fallbackAutoPost := cfg.EffectiveAutoPost(name)
+	for _, role := range cfg.Watch.Authors {
+		if role != strings.TrimSpace(role) || !store.IsGitHubAuthorRole(role) {
+			dest := m.Text("overviewLocal")
+			if fallbackAutoPost {
+				dest = m.Text("overviewGitHub")
+			}
+			return repoOverviewPolicy{inherited: repo == nil || repo.AutoPost == nil, mode: mode, scope: m.Text("overviewInvalidRole") + " · " + m.Text("repoRolesEmpty"), destination: dest, autoPost: fallbackAutoPost, empty: true}
+		}
+	}
+	routes := store.EffectiveRoutes(cfg)
+	matchedRules := 0
+	canPost, canLocal := false, false
+	for _, r := range routes {
+		if r.Action == "" {
+			continue
+		}
+		if len(r.Repos) > 0 && !store.MatchRouteConditions(store.RouteConfig{Repos: r.Repos}, store.RouteContext{RepoName: name}) {
+			continue
+		}
+		matchedRules++
+		if r.Action == store.RouteActionReview {
+			if r.AutoPost != nil {
+				if *r.AutoPost {
+					canPost = true
+				} else {
+					canLocal = true
+				}
+			} else if fallbackAutoPost {
+				canPost = true
+			} else {
+				canLocal = true
+			}
+		}
+		if len(r.Authors) == 0 && len(r.Who) == 0 {
+			break
+		}
+	}
+	autoPost := fallbackAutoPost
 	destination := m.Text("overviewLocal")
-	autoPost := cfg.EffectiveAutoPost(name)
-	if autoPost {
+	switch {
+	case canPost && canLocal:
+		autoPost = true
+		destination = m.Text("overviewDependsOnRules")
+	case canPost:
+		autoPost = true
+		destination = m.Text("overviewGitHub")
+	case canLocal:
+		autoPost = false
+		destination = m.Text("overviewLocal")
+	case fallbackAutoPost:
+		autoPost = true
 		destination = m.Text("overviewGitHub")
 	}
-	roles := cfg.Watch.Authors
-	if roles == nil {
-		roles = store.DefaultWatchAuthors()
+	scope := m.Text("repoRuleCoverageNone")
+	if matchedRules > 0 {
+		scope = fmt.Sprintf(m.Text("repoRuleCoverage"), matchedRules)
 	}
-	var labels []string
-	for _, role := range roles {
-		if role != strings.TrimSpace(role) || !store.IsGitHubAuthorRole(role) {
-			return repoOverviewPolicy{inherited: repo == nil || repo.AutoPost == nil, mode: mode, scope: m.Text("overviewInvalidRole") + " · " + m.Text("repoRolesEmpty"), destination: destination, autoPost: autoPost, empty: true}
-		}
-		labels = append(labels, m.roleLabel(strings.ToUpper(role)))
-	}
-	scope := m.Text("repoRolesEmpty")
-	if len(labels) > 0 {
-		who := []string{"whoMine", "whoReq", "whoAll"}[indexOfStr(whoValues, cfg.Watch.Who)]
-		scope = m.Text(who) + " · " + fmt.Sprintf(m.Text("overviewRoles"), len(labels))
-		if cfg.Watch.Authors == nil {
-			scope = m.Text(who) + " · " + m.Text("overviewTeam")
-		} else if len(labels) == 1 {
-			scope = m.Text(who) + " · " + labels[0]
-		}
-	}
-	return repoOverviewPolicy{inherited: repo == nil || repo.AutoPost == nil, autoPost: autoPost, empty: len(labels) == 0, mode: mode, scope: scope, destination: destination, roles: strings.Join(labels, ", ")}
+	return repoOverviewPolicy{inherited: repo == nil || repo.AutoPost == nil, autoPost: autoPost, empty: matchedRules == 0, mode: mode, scope: scope, destination: destination}
 }
 
 func fallbackOverviewRow(row repoRow, legacy bool) api.WatchRepo {
@@ -71,25 +103,15 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 	afterInScope := r.InScope
 	if m.cfgDirty {
 		f := m.cfgForm
-		draft := store.Config{Repos: f.Repos, Watch: f.repoWatchConfig()}
-		if f.WatchWhoIdx >= 0 && f.WatchWhoIdx < len(whoValues) {
-			draft.Watch.Who = whoValues[f.WatchWhoIdx]
-		}
-		if !f.usesDefaultAuthors() {
-			draft.Watch.Authors = append([]string{}, splitCSV(f.WatchAuthors)...)
-		}
+		draft := store.Config{Repos: f.Repos, Routes: f.Routes, Watch: f.repoWatchConfig()}
 		draft.Watch.AutoPost = f.WatchAutoPost
 		after = m.overviewPolicy(r.Name, draft)
-		if current.scope == after.scope && current.roles != after.roles {
-			current.scope += " · " + current.roles
-			after.scope += " · " + after.roles
-		}
 		owner, _, _ := strings.Cut(r.Name, "/")
 		if len(row.ConfigIndices) > 1 || !store.ValidRepoName(r.Name) {
 			after.mode = ""
 		}
-		if after.mode != current.mode || (after.mode == store.RepoWatchInherit && draft.Watch.HasOwner(owner) != m.cfgBase.Watch.HasOwner(owner)) {
-			afterInScope = after.mode == store.RepoWatchInclude || (after.mode == store.RepoWatchInherit && m.inheritedRepoReason(r.Name) == "owner")
+		if after.mode != current.mode || (after.mode == "" && draft.Watch.HasOwner(owner) != m.cfgBase.Watch.HasOwner(owner)) {
+			afterInScope = after.mode == store.RepoWatchInclude || (after.mode == "" && m.inheritedRepoReason(r.Name) == "owner")
 		}
 	}
 	writeLimited := r.WriteReview == "no_access" || r.WriteReview == "pending_invitation"
@@ -143,7 +165,7 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() { fact("overviewScope", current.scope, after.scope) })
 		if uiButtonSmall(c, m.Text("pickerEditScope"), btnSecondary).Clicked() {
-			m.openRepoSettings(r.Name, reposScope)
+			m.openRepoSettings(r.Name, reposRoutes)
 		}
 	})
 	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
