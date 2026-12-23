@@ -3226,6 +3226,36 @@ func TestGroupsDraftOriginUsesAttemptsBeforeHistoryTruncation(t *testing.T) {
 	if item.DraftOrigin != draftOriginUnknown {
 		t.Fatalf("DraftOrigin without matching attempt = %v, want %v", item.DraftOrigin, draftOriginUnknown)
 	}
+
+	// When the producing attempt falls out of the global 200-attempt window,
+	// DraftSummary publication metadata still preserves origin and reason.
+	summaryWithPub := store.SummarizeDraft(d, false)
+	summaryWithPub.Trigger = string(policy.TriggerWatch)
+	summaryWithPub.PublishStatus = "skipped"
+	summaryWithPub.PublishReason = engine.ReasonAccountUnverified
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryWithPub})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginNotPosted {
+		t.Fatalf("DraftOrigin from summary = %v, want %v", item.DraftOrigin, draftOriginNotPosted)
+	}
+
+	summaryFailed := store.SummarizeDraft(d, false)
+	summaryFailed.Trigger = string(policy.TriggerWatch)
+	summaryFailed.PublishStatus = "failed"
+	summaryFailed.PublishError = "HTTP 301: Moved Permanently"
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryFailed})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginAutoFailed {
+		t.Fatalf("DraftOrigin from failed summary = %v, want %v", item.DraftOrigin, draftOriginAutoFailed)
+	}
+
+	summaryIncomplete := store.SummarizeDraft(d, false)
+	summaryIncomplete.Incomplete = true
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryIncomplete})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginIncomplete {
+		t.Fatalf("DraftOrigin from incomplete summary = %v, want %v", item.DraftOrigin, draftOriginIncomplete)
+	}
 }
 
 func TestGroupsMarksReviewedCurrentHead(t *testing.T) {

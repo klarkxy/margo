@@ -349,3 +349,45 @@ func (e *Engine) Attempt(id string) (AttemptView, bool) {
 		}
 	}
 }
+
+func (e *Engine) attemptsByDraftIDsLocked(ids []string) map[string]AttemptView {
+	out := make(map[string]AttemptView, len(ids))
+	for _, draftID := range ids {
+		if draftID == "" {
+			continue
+		}
+		attemptID := e.lastByDraft[draftID]
+		if attemptID == "" {
+			continue
+		}
+		if view := e.attempts[attemptID]; view != nil {
+			out[draftID] = *view
+		}
+	}
+	return out
+}
+
+func (e *Engine) AttemptsByDraftIDs(ids []string) map[string]AttemptView {
+	if len(ids) == 0 {
+		return nil
+	}
+	reply := make(chan map[string]AttemptView, 1)
+	select {
+	case e.events <- func() {
+		reply <- e.attemptsByDraftIDsLocked(ids)
+	}:
+	case <-e.loopDone:
+		return e.attemptsByDraftIDsLocked(ids)
+	}
+	select {
+	case res := <-reply:
+		return res
+	case <-e.loopDone:
+		select {
+		case res := <-reply:
+			return res
+		default:
+			return e.attemptsByDraftIDsLocked(ids)
+		}
+	}
+}
