@@ -222,13 +222,15 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 	active := e.readClient()
 	ctx, cancel := context.WithTimeout(gh.WithReadLimits(e.readContext(e.bgCtx), time.Minute, e.clock.Now), time.Minute)
 	r := &detailRead{cancel: cancel, done: make(chan struct{})}
-	class := gh.ReadInteractive
+	class := gh.ReadPrepare
 	if prepare != nil {
 		r.batch = prepare.Trigger == policy.TriggerBatchRetry
 		r.priority = e.isPriorityDecision(pr, *prepare)
-		if !r.priority {
-			class = gh.ReadPrepare
+		if r.priority {
+			class = gh.ReadInteractive
 		}
+	} else if reopen || e.isPriorityPR(pr) {
+		class = gh.ReadInteractive
 	}
 	pr.detail = r
 	pr.dirty = true

@@ -98,7 +98,7 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 	if _, ok := e.executor.(recheckExecutor); !ok || e.paused || e.shutdown || e.recoveryFailed {
 		return
 	}
-	if e.runningCount()+len(e.preparingPriority) >= e.concurrency() {
+	if e.recheckCapacityBusy() {
 		return
 	}
 	for _, k := range keys {

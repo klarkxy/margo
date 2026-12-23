@@ -25,9 +25,10 @@ func (pr *prState) preparedDetail() *gh.PR {
 	return pr.probeFact.Detail
 }
 
-// Consume completed reads before allocating their vacancies to new preflights.
-// Within each group keep the usual priority, FIFO order for direct local
-// manual requests, and repository rotation for background work.
+// Consume completed reads before allocating their vacancies to new preflights
+// so a transitioning preflight slot cannot be double-allocated beyond
+// concurrency + expressConcurrency. Within each group keep direct local manual
+// requests first in FIFO order, and rotate background work across repositories.
 func (e *Engine) beforeCandidate(a, b *prState) bool {
 	if (a.preparedDetail() != nil) != (b.preparedDetail() != nil) {
 		return a.preparedDetail() != nil

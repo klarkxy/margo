@@ -13,9 +13,10 @@ import (
 )
 
 // ReadClass selects a FIFO queue in the shared read schedule.
-// ReadInteractive runs strictly ahead of regular round-robin queues
-// (ReadPoll, ReadPrepare, ReadCI); ReadFollowup runs only when all higher
-// queues are empty.
+// ReadInteractive runs ahead of regular round-robin queues (ReadPoll,
+// ReadPrepare, ReadCI), yielding once to a regular queue after a burst of
+// consecutive interactive grants to prevent starvation; ReadFollowup runs
+// only when all higher queues are empty.
 type ReadClass uint8
 
 const (
@@ -26,6 +27,8 @@ const (
 	ReadFollowup // Runs only when all higher queues are empty.
 	readClassCount
 )
+
+const maxInteractiveBurst = 4
 
 var regularReadClasses = [...]ReadClass{ReadPoll, ReadPrepare, ReadCI}
 
@@ -71,13 +74,14 @@ type ReadScheduler struct {
 }
 
 type readGroup struct {
-	identity string
-	queues   [readClassCount]list.List
-	next     int
-	busy     bool
-	startAt  time.Time
-	tick     <-chan time.Time
-	changed  chan struct{}
+	identity         string
+	queues           [readClassCount]list.List
+	next             int
+	interactiveBurst int
+	busy             bool
+	startAt          time.Time
+	tick             <-chan time.Time
+	changed          chan struct{}
 
 	reserve   map[string]time.Time
 	secondary time.Time
@@ -111,15 +115,28 @@ func (g *readGroup) notify() {
 	g.changed = make(chan struct{})
 }
 
-func (g *readGroup) first() *list.Element {
-	if e := g.queues[ReadInteractive].Front(); e != nil {
-		return e
-	}
+func (g *readGroup) firstRegular() *list.Element {
 	for i := range len(regularReadClasses) {
 		class := regularReadClasses[(g.next+i)%len(regularReadClasses)]
 		if e := g.queues[class].Front(); e != nil {
 			return e
 		}
+	}
+	return nil
+}
+
+func (g *readGroup) first() *list.Element {
+	if e := g.queues[ReadInteractive].Front(); e != nil {
+		if g.interactiveBurst < maxInteractiveBurst {
+			return e
+		}
+		if reg := g.firstRegular(); reg != nil {
+			return reg
+		}
+		return e
+	}
+	if reg := g.firstRegular(); reg != nil {
+		return reg
 	}
 	return g.queues[ReadFollowup].Front()
 }
@@ -185,8 +202,13 @@ func (s *ReadScheduler) acquire(ctx, life context.Context, host, identity, resou
 		if !g.busy && g.first() == entry {
 			if !now.Before(g.startAt) {
 				g.busy = true
-				if idx := regularReadIndex(class); idx >= 0 {
-					g.next = (idx + 1) % len(regularReadClasses)
+				if class == ReadInteractive {
+					g.interactiveBurst++
+				} else {
+					g.interactiveBurst = 0
+					if idx := regularReadIndex(class); idx >= 0 {
+						g.next = (idx + 1) % len(regularReadClasses)
+					}
 				}
 				g.startAt = now.Add(time.Second)
 				g.tick = nil

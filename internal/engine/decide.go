@@ -358,14 +358,27 @@ func (e *Engine) dispatch(now time.Time) {
 
 const expressConcurrency = 1
 
+func isDirectLocalVia(via string) bool {
+	switch strings.ToLower(strings.TrimSpace(via)) {
+	case "cli", "tray", "api", "legacy":
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *Engine) isPriorityDecision(pr *prState, d policy.Decision) bool {
 	if pr == nil || d.Trigger != policy.TriggerManual {
 		return false
 	}
-	if req := e.book.Request(pr.key); req != nil && (d.RequestID == "" || req.ID == d.RequestID) {
-		return req.Via != string(policy.TriggerBatchRetry) && req.Via != "batch"
+	req := e.book.Request(pr.key)
+	if req == nil {
+		return false
 	}
-	return true
+	if d.RequestID != "" && req.ID != d.RequestID {
+		return false
+	}
+	return isDirectLocalVia(req.Via)
 }
 
 func (e *Engine) isPriorityPR(pr *prState) bool {

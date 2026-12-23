@@ -244,8 +244,57 @@ func TestDirectLocalManualSameRepoPreflightNotBlockedByWatchPreflight(t *testing
 		t.Fatalf("watch = %+v", watchAttempt)
 	}
 	h.finishAndWait(watchAttempt.ID, successResult("abc"))
-	if watchCalls.Load() != 2 {
-		// 1st preflight happened before manual took the slot, 2nd runs when slot reopens.
-		t.Logf("watchCalls=%d", watchCalls.Load())
+	if got := watchCalls.Load(); got != 2 {
+		t.Fatalf("watchCalls = %d, want 2 (1 initial preflight before manual claimed slot + 1 after slot reopened)", got)
+	}
+}
+
+func TestDirectLocalManualExplicitViaAllowlist(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.watcher.results = []watch.Result{
+		pullResult("o/bg", "o", "bg", openPull(1, "me", "h1")),
+	}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+
+	bg := h.awaitStarted()
+	// Unknown custom via must not borrow the direct-local express slot.
+	customKey := state.NewPRKey("o", "custom", 9)
+	if _, err := h.engine.Request(h.ctx, customKey, state.ReviewParams{}, "script"); err != nil {
+		t.Fatal(err)
+	}
+	h.expectNoStart()
+	h.finishAndWait(bg.ID, successResult("h1"))
+	customAttempt := h.awaitStarted()
+	if customAttempt.PR != customKey || customAttempt.Priority {
+		t.Fatalf("custom via attempt = %+v, want Priority=false", customAttempt)
+	}
+	h.finishAndWait(customAttempt.ID, successResult("c1"))
+}
+
+func TestRecheckCapacityBusyMatchesPreparingPriority(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+
+	if err := h.engine.call(h.ctx, func() error {
+		if h.engine.recheckCapacityBusy() {
+			return fmt.Errorf("expected idle capacity before preparingPriority")
+		}
+		k := state.NewPRKey("o", "manual", 1)
+		h.engine.preparingPriority = map[state.PRKey]*detailRead{k: {priority: true}}
+		if !h.engine.recheckCapacityBusy() {
+			return fmt.Errorf("expected busy capacity while preparingPriority fills concurrency")
+		}
+		delete(h.engine.preparingPriority, k)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
