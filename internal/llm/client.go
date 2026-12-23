@@ -10,6 +10,7 @@ import (
 	"iter"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -191,13 +192,36 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		e := &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBodyWithSecrets(string(b), apiKey(c.Provider))}
+		e := &HTTPError{
+			StatusCode: resp.StatusCode,
+			Body:       SanitizeErrorBodyWithSecrets(string(b), apiKey(c.Provider)),
+			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+		}
 		if protocol == ProtocolOpenAIChat && (resp.StatusCode == 400 || resp.StatusCode == 422) {
 			e.chatCacheKeyRejected = strings.Contains(strings.ToLower(e.Body), "prompt_cache_key") || chatCacheKeyFieldError(b)
 		}
 		return nil, e
 	}
 	return resp, nil
+}
+
+func parseRetryAfterHeader(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+		return 0
+	}
+	if at, err := http.ParseTime(raw); err == nil {
+		if d := at.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 func (c *Client) Stream(ctx context.Context, req Request) iter.Seq2[Event, error] {

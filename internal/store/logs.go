@@ -121,43 +121,58 @@ func CheckpointsDir() (string, error) {
 	return filepath.Join(cache, "checkpoints"), nil
 }
 
-func cleanupCheckpoints(cache string, cutoff time.Time) {
-	if cutoff.IsZero() {
-		return
-	}
+const orphanCheckpointTmpAge = time.Hour
+
+func cleanupCheckpoints(cache string, now, cutoff time.Time) {
 	cpRoot := filepath.Join(cache, "checkpoints")
 	entries, err := os.ReadDir(cpRoot)
 	if err != nil {
 		return
 	}
+	tmpCutoff := now.Add(-orphanCheckpointTmpAge)
 	live := make(map[string]map[string]struct{})
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		if !strings.HasSuffix(name, ".json") && !strings.HasSuffix(name, ".tmp") {
+		isJSON := strings.HasSuffix(name, ".json")
+		isTmp := strings.HasSuffix(name, ".tmp")
+		if !isJSON && !isTmp {
 			continue
 		}
 		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
-		if !info.ModTime().Before(cutoff) {
+		if isJSON {
+			if cutoff.IsZero() || !info.ModTime().Before(cutoff) {
+				continue
+			}
+			_ = os.Remove(filepath.Join(cpRoot, name))
 			continue
 		}
-		key, rest, ok := strings.Cut(name, ".")
-		if ok && len(key) == 64 && strings.HasSuffix(rest, ".tmp") {
-			ids, seen := live[key]
-			if !seen {
-				ids, err = checkpointOutputs(filepath.Join(cpRoot, key+".json"), cutoff)
-				if err != nil {
+		// Clean up orphaned .tmp files (both dot-prefixed atomic write temps
+		// and unreferenced <64-char-key>.<id>.tmp outputs) once past the safe
+		// orphan age, while preserving live outputs referenced by an active
+		// checkpoint JSON.
+		if !info.ModTime().Before(tmpCutoff) {
+			continue
+		}
+		if !strings.HasPrefix(name, ".") {
+			key, rest, ok := strings.Cut(name, ".")
+			if ok && len(key) == 64 && strings.HasSuffix(rest, ".tmp") {
+				ids, seen := live[key]
+				if !seen {
+					ids, err = checkpointOutputs(filepath.Join(cpRoot, key+".json"), cutoff)
+					if err != nil {
+						continue
+					}
+					live[key] = ids
+				}
+				if _, ok := ids[strings.TrimSuffix(rest, ".tmp")]; ok {
 					continue
 				}
-				live[key] = ids
-			}
-			if _, ok := ids[strings.TrimSuffix(rest, ".tmp")]; ok {
-				continue
 			}
 		}
 		_ = os.Remove(filepath.Join(cpRoot, name))
@@ -173,7 +188,7 @@ func checkpointOutputs(path string, cutoff time.Time) (map[string]struct{}, erro
 	if err != nil {
 		return nil, err
 	}
-	if !stamp.Mode().IsRegular() || stamp.ModTime().Before(cutoff) {
+	if !stamp.Mode().IsRegular() || (!cutoff.IsZero() && stamp.ModTime().Before(cutoff)) {
 		return nil, nil
 	}
 	var cp struct {
@@ -201,7 +216,7 @@ func CleanupLogs(now time.Time, settings LogSettings) {
 	if settings.KeepDays > 0 {
 		cutoff = now.Add(-time.Duration(settings.KeepDays) * 24 * time.Hour)
 	}
-	cleanupCheckpoints(cache, cutoff)
+	cleanupCheckpoints(cache, now, cutoff)
 
 	logsRoot := filepath.Join(cache, "logs")
 	entries, err := os.ReadDir(logsRoot)

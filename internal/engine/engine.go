@@ -447,7 +447,7 @@ func (e *Engine) RecordEndpointFailure(endpoint string, err error) {
 	e.send(func() {
 		now := e.clock.Now()
 		prev := e.breakers.OpenUntil(endpoint, now)
-		e.breakers.Record(endpoint, class, now)
+		e.breakers.RecordError(endpoint, err, class, now)
 		if !e.breakers.OpenUntil(endpoint, now).Equal(prev) {
 			e.decideAndDispatch(nil)
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -904,24 +905,48 @@ func Backoff(retry int) time.Duration {
 	}
 }
 
-type Breaker struct {
-	Threshold int
-	Window    time.Duration
-	Cooldown  time.Duration
+const (
+	DefaultRateLimitCooldown = 2 * time.Minute
+	MinRateLimitCooldown     = 30 * time.Second
+	MaxRateLimitCooldown     = 10 * time.Minute
+)
 
-	failures    []time.Time
-	lastFailure time.Time
-	open        bool
+// RateLimitRetryAfter reports whether err (or a wrapped error) is an LLM HTTP 429
+// rate-limit response and returns any parsed Retry-After duration.
+func RateLimitRetryAfter(err error) (time.Duration, bool) {
+	var httpErr *llm.HTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusTooManyRequests {
+		return httpErr.RetryAfter, true
+	}
+	return 0, false
+}
+
+type Breaker struct {
+	Threshold         int
+	Window            time.Duration
+	Cooldown          time.Duration
+	RateLimitCooldown time.Duration
+
+	failures      []time.Time
+	lastFailure   time.Time
+	open          bool
+	cooldownUntil time.Time
 }
 
 func NewBreaker() *Breaker {
-	return &Breaker{Threshold: 3, Window: 10 * time.Minute, Cooldown: 5 * time.Minute}
+	return &Breaker{
+		Threshold:         3,
+		Window:            10 * time.Minute,
+		Cooldown:          5 * time.Minute,
+		RateLimitCooldown: DefaultRateLimitCooldown,
+	}
 }
 
 func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	if class == "" {
 		b.failures = nil
 		b.open = false
+		b.cooldownUntil = time.Time{}
 		return
 	}
 	if class != ErrClassProviderTransient {
@@ -940,15 +965,40 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	b.open = b.Threshold > 0 && len(b.failures) >= b.Threshold
 }
 
+// RecordRateLimit puts the endpoint into an immediate short cooldown on HTTP 429
+// rather than waiting for 3 consecutive failures, and still counts toward the
+// longer breaker threshold if rate limits persist.
+func (b *Breaker) RecordRateLimit(at time.Time, retryAfter time.Duration) {
+	cooldown := b.RateLimitCooldown
+	if cooldown <= 0 {
+		cooldown = DefaultRateLimitCooldown
+	}
+	if retryAfter > 0 {
+		cooldown = retryAfter
+		if cooldown < MinRateLimitCooldown {
+			cooldown = MinRateLimitCooldown
+		}
+		if cooldown > MaxRateLimitCooldown {
+			cooldown = MaxRateLimitCooldown
+		}
+	}
+	if until := at.Add(cooldown); until.After(b.cooldownUntil) {
+		b.cooldownUntil = until
+	}
+	b.Record(ErrClassProviderTransient, at)
+}
+
 func (b *Breaker) OpenUntil(now time.Time) time.Time {
-	if !b.open {
-		return time.Time{}
+	var until time.Time
+	if b.open {
+		if u := b.lastFailure.Add(b.Cooldown); now.Before(u) {
+			until = u
+		}
 	}
-	until := b.lastFailure.Add(b.Cooldown)
-	if now.Before(until) {
-		return until
+	if !b.cooldownUntil.IsZero() && now.Before(b.cooldownUntil) && b.cooldownUntil.After(until) {
+		until = b.cooldownUntil
 	}
-	return time.Time{}
+	return until
 }
 
 type BreakerSet struct {
@@ -984,6 +1034,34 @@ func (s *BreakerSet) Record(endpoint string, class ErrorClass, at time.Time) {
 		s.breakers[key] = b
 	}
 	b.Record(class, at)
+}
+
+func (s *BreakerSet) RecordRateLimit(endpoint string, at time.Time, retryAfter time.Duration) {
+	if s == nil {
+		return
+	}
+	key := normalizeEndpointKey(endpoint)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.breakers[key]
+	if !ok {
+		b = NewBreaker()
+		s.breakers[key] = b
+	}
+	b.RecordRateLimit(at, retryAfter)
+}
+
+// RecordError updates the endpoint breaker, applying an immediate short cooldown
+// for HTTP 429 rate-limit responses and standard threshold counting otherwise.
+func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, at time.Time) {
+	if s == nil {
+		return
+	}
+	if retryAfter, ok := RateLimitRetryAfter(err); ok {
+		s.RecordRateLimit(endpoint, at, retryAfter)
+		return
+	}
+	s.Record(endpoint, class, at)
 }
 
 func (s *BreakerSet) OpenUntil(endpoint string, now time.Time) time.Time {

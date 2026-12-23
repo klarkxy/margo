@@ -74,6 +74,14 @@ type Deps struct {
 	WriteReviewAvailable        func(owner, repo string) bool
 	IsEndpointHealthy           func(model string) bool
 	OnFailover                  func(failedModel string, err error)
+	Now                         func() time.Time
+}
+
+func (d Deps) now() time.Time {
+	if d.Now != nil {
+		return d.Now()
+	}
+	return time.Now()
 }
 
 type trackedDraftFacts interface {
@@ -1047,6 +1055,8 @@ func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft
 	return out, nil
 }
 
+const ambiguousPublishGrace = 2 * time.Minute
+
 func deletePendingReviews(ctx context.Context, client *gh.Client, draft store.Draft, pending []gh.PullReview) error {
 	for _, review := range pending {
 		if review.ID <= 0 {
@@ -1399,6 +1409,13 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 		return store.PostRecord{}, d.Ledger.CancelPublish(draft.ID, token, intent.ID)
 	}
 	if !intent.Rejected422 && !intent.RejectedWithoutReview {
+		startedAt := intent.StartedAt
+		if startedAt.IsZero() {
+			startedAt = draft.CreatedAt
+		}
+		if review.ID == 0 && !startedAt.IsZero() && !d.now().Before(startedAt.Add(ambiguousPublishGrace)) {
+			return store.PostRecord{}, d.Ledger.CancelPublish(draft.ID, token, intent.ID)
+		}
 		return store.PostRecord{}, errors.New("no matching submitted review found on GitHub; no new review was sent")
 	}
 	if err := deletePendingReviews(ctx, client, draft, found.unsubmitted); err != nil {
@@ -1532,10 +1549,13 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			return result, reconciliationError(draftID, err)
 		}
 		if record.ReviewID == 0 {
-			if draft.PublishIntent.RateLimited {
+			switch {
+			case draft.PublishIntent.RateLimited:
 				result.Warnings = append(result.Warnings, "no matching review found after rate limiting; no review was sent by reconciliation; run margo post "+draftID+" to preview and confirm a fresh publish with the saved exclusions")
-			} else {
+			case draft.PublishIntent.Rejected422 || draft.PublishIntent.RejectedWithoutReview:
 				result.Warnings = append(result.Warnings, rejectedPublishCleared(draftID))
+			default:
+				result.Warnings = append(result.Warnings, "no matching submitted review found on GitHub after grace window; stale publish intent cleared; run margo post "+draftID+" to preview and confirm a fresh publish")
 			}
 			return result, nil
 		}
@@ -1569,6 +1589,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 		intent, err := d.Ledger.BeginPublish(draftID, token, store.PublishIntent{
 			AutoReplies: d.SkipDraft && len(draft.ReplyDraftIDs) > 0,
+			StartedAt:   d.now().UTC(),
 			Dropped:     drops, Verdict: sink.Verdict(publication, drop), ResolutionCommentIDs: resolutionCommentIDs,
 			Rechecks: append([]finding.Recheck{}, publication.Rechecks...), RecheckCommentIDs: recheckCommentIDs,
 			InlineMinSeverity: inlineMinSeverity,

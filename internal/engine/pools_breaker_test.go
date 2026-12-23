@@ -88,3 +88,56 @@ func TestPerEndpointBreakerIsolatesHealthyProvidersAndPools(t *testing.T) {
 		t.Fatalf("flaky/r4#4 view = %+v, want breaker_open", got)
 	}
 }
+
+func TestPoolImmediate429CooldownMarksEndpointUnhealthy(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Watch.Limits.PerHour = 20
+	h.cfg.Watch.Limits.PerDay = 100
+	h.cfg.Pools = map[string]store.PoolConfig{
+		"daily": {
+			Strategy: store.PoolStrategyFailover,
+			Models:   []string{"p1/kimi", "p2/deepseek"},
+		},
+	}
+	h.cfg.Model = "@daily"
+	h.watcher.results = []watch.Result{
+		{
+			Me:      "me",
+			Outcome: &watch.PollOutcome{},
+			Repos: []watch.RepoPulls{
+				{Repo: "o/r1", Owner: "o", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+			},
+		},
+	}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+
+	att := h.awaitStarted()
+	// Simulate pool failover reporting a single HTTP 429 on primary member p1/kimi.
+	h.engine.RecordEndpointFailure("p1/kimi", &llm.HTTPError{StatusCode: 429, Body: "usage limit"})
+	h.barrier()
+
+	if h.engine.IsEndpointHealthy("p1/kimi") {
+		t.Fatal("p1/kimi should be immediately unhealthy after single HTTP 429 failover")
+	}
+	if !h.engine.IsEndpointHealthy("p2/deepseek") {
+		t.Fatal("p2/deepseek must remain healthy")
+	}
+	// Finish the attempt on the backup model.
+	h.finishAndWait(att.ID, ExecResult{
+		Model: "p2/deepseek",
+		Draft: draftFor("o", "r1", 1, "h1"),
+	})
+	// Primary stays in cooldown until DefaultRateLimitCooldown elapses, then recovers.
+	if h.engine.IsEndpointHealthy("p1/kimi") {
+		t.Fatal("p1/kimi should remain in cooldown before expiry")
+	}
+	h.advance(policy.DefaultRateLimitCooldown)
+	if !h.engine.IsEndpointHealthy("p1/kimi") {
+		t.Fatal("p1/kimi should recover after 429 cooldown")
+	}
+}

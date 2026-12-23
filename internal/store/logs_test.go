@@ -181,3 +181,59 @@ func TestCleanupLogsExpiresOldCheckpoints(t *testing.T) {
 		t.Fatalf("expected fresh checkpoint retained: %v", err)
 	}
 }
+
+func TestCleanupLogsRemovesOrphanCheckpointTmpFiles(t *testing.T) {
+	cache := t.TempDir()
+	restore := SetCacheDirForTest(cache)
+	defer restore()
+
+	cpDir, err := CheckpointsDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	key := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	liveCP := filepath.Join(cpDir, key+".json")
+	if err := os.WriteFile(liveCP, []byte(`{"outputs":{"liveout":{}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	referencedTmp := filepath.Join(cpDir, key+".liveout.tmp")
+	orphanOutputTmp := filepath.Join(cpDir, key+".deadout.tmp")
+	orphanNoCPTmp := filepath.Join(cpDir, "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210.stale.tmp")
+	dotAtomicTmp := filepath.Join(cpDir, "."+key+".abcdef123456.tmp")
+	freshDotTmp := filepath.Join(cpDir, "."+key+".999999999999.tmp")
+
+	for _, f := range []string{referencedTmp, orphanOutputTmp, orphanNoCPTmp, dotAtomicTmp, freshDotTmp} {
+		if err := os.WriteFile(f, []byte("tmp"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 2 hours old: well under 14-day KeepDays, but older than the 1-hour orphan tmp cutoff.
+	twoHoursAgo := now.Add(-2 * time.Hour)
+	for _, f := range []string{referencedTmp, orphanOutputTmp, orphanNoCPTmp, dotAtomicTmp} {
+		if err := os.Chtimes(f, twoHoursAgo, twoHoursAgo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	thirtyMinsAgo := now.Add(-30 * time.Minute)
+	if err := os.Chtimes(freshDotTmp, thirtyMinsAgo, thirtyMinsAgo); err != nil {
+		t.Fatal(err)
+	}
+
+	// Test even with KeepDays=0 to verify orphan .tmp cleanup runs independently.
+	CleanupLogs(now, LogSettings{KeepDays: 0, MaxDebugRuns: 5})
+
+	for _, removed := range []string{orphanOutputTmp, orphanNoCPTmp, dotAtomicTmp} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected orphan temp %s removed, stat err = %v", filepath.Base(removed), err)
+		}
+	}
+	for _, kept := range []string{liveCP, referencedTmp, freshDotTmp} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s retained, err = %v", filepath.Base(kept), err)
+		}
+	}
+}

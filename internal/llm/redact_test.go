@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSanitizeErrorBodyJSONDropsEchoedPromptAndRedactsSecrets(t *testing.T) {
@@ -309,5 +310,32 @@ func TestSanitizeErrorTextHardenedCSISplitsWordBoundariesAndRawJSONC1(t *testing
 	}
 	if !strings.Contains(gotExplicit, "[REDACTED]") {
 		t.Fatalf("expected [REDACTED] in %q", gotExplicit)
+	}
+}
+
+func TestHTTPErrorParsesRetryAfterHeader(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "180")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limit"}}`))
+	}))
+	defer server.Close()
+	c := &Client{
+		Provider: Provider{Name: "test", Protocol: ProtocolOpenAIChat, BaseURL: server.URL},
+	}
+	_, err := c.post(context.Background(), ProtocolOpenAIChat, map[string]any{}, "")
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("expected *HTTPError, got %T: %v", err, err)
+	}
+	if httpErr.StatusCode != 429 || httpErr.RetryAfter != 180*time.Second {
+		t.Fatalf("got StatusCode=%d RetryAfter=%v, want 429 and 180s", httpErr.StatusCode, httpErr.RetryAfter)
+	}
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	if got := parseRetryAfterHeader(now.Add(90*time.Second).Format(http.TimeFormat), now); got != 90*time.Second {
+		t.Fatalf("HTTP-date Retry-After = %v, want 90s", got)
+	}
+	if got := parseRetryAfterHeader("invalid", now); got != 0 {
+		t.Fatalf("invalid Retry-After = %v, want 0", got)
 	}
 }

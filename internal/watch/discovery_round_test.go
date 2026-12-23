@@ -809,3 +809,34 @@ func TestInvalidPullRowPreservesCoverageAndCache(t *testing.T) {
 		t.Fatal("valid round did not restore coverage")
 	}
 }
+
+func TestPartialDiscoveryGraceWindow(t *testing.T) {
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	w := roundWatcher(t, Options{Now: func() time.Time { return now }}, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"o"}`)
+		case "/user/repos":
+			fmt.Fprint(w, `[{"full_name":"o/r"}]`)
+		case "/graphql":
+			w.WriteHeader(503)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	})
+	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}
+	roundPoll(t, w, cfg)
+	if got := w.AutoHoldReason("o/r"); got != "" {
+		t.Fatalf("initial hold = %q, want empty", got)
+	}
+	// Past 1h refresh TTL but within the 15-minute grace window: must NOT trigger partial_discovery.
+	now = now.Add(ownerRefreshTTL + 5*time.Minute)
+	if got := w.AutoHoldReason("o/r"); got != "" {
+		t.Fatalf("within grace window hold = %q, want empty", got)
+	}
+	// At/past 1h + 15m grace window: must trigger partial_discovery.
+	now = now.Add(10 * time.Minute)
+	if got := w.AutoHoldReason("o/r"); got != string(policy.ReasonPartialDiscovery) {
+		t.Fatalf("past grace window hold = %q, want %q", got, policy.ReasonPartialDiscovery)
+	}
+}

@@ -1076,3 +1076,56 @@ func TestChecksUnavailableIsNotAPass(t *testing.T) {
 		}
 	}
 }
+
+func TestBreakerImmediateRateLimitCooldown(t *testing.T) {
+	set := NewBreakerSet()
+	at := testNow
+
+	// A single HTTP 429 immediately puts the endpoint into short cooldown (no 3-failure wait).
+	err429 := &llm.HTTPError{StatusCode: 429, Body: "rate limit"}
+	set.RecordError("p1/kimi", err429, ErrClassProviderTransient, at)
+	if set.IsHealthy("p1/kimi", at) {
+		t.Fatal("p1/kimi should be immediately unhealthy after a single HTTP 429")
+	}
+	wantUntil := at.Add(DefaultRateLimitCooldown)
+	if got := set.OpenUntil("p1/kimi", at); !got.Equal(wantUntil) {
+		t.Fatalf("OpenUntil = %v, want %v", got, wantUntil)
+	}
+	// Recovers once the short cooldown expires.
+	if !set.IsHealthy("p1/kimi", wantUntil) {
+		t.Fatal("p1/kimi should recover after short 429 cooldown")
+	}
+
+	// Retry-After header is honored and clamped to [MinRateLimitCooldown, MaxRateLimitCooldown].
+	set.RecordError("p1/retry-short", &llm.HTTPError{StatusCode: 429, RetryAfter: 5 * time.Second}, ErrClassProviderTransient, at)
+	if got := set.OpenUntil("p1/retry-short", at); !got.Equal(at.Add(MinRateLimitCooldown)) {
+		t.Fatalf("short Retry-After OpenUntil = %v, want %v", got, at.Add(MinRateLimitCooldown))
+	}
+	set.RecordError("p1/retry-mid", &llm.HTTPError{StatusCode: 429, RetryAfter: 4 * time.Minute}, ErrClassProviderTransient, at)
+	if got := set.OpenUntil("p1/retry-mid", at); !got.Equal(at.Add(4 * time.Minute)) {
+		t.Fatalf("mid Retry-After OpenUntil = %v, want %v", got, at.Add(4*time.Minute))
+	}
+	set.RecordError("p1/retry-huge", &llm.HTTPError{StatusCode: 429, RetryAfter: 24 * time.Hour}, ErrClassProviderTransient, at)
+	if got := set.OpenUntil("p1/retry-huge", at); !got.Equal(at.Add(MaxRateLimitCooldown)) {
+		t.Fatalf("huge Retry-After OpenUntil = %v, want %v", got, at.Add(MaxRateLimitCooldown))
+	}
+
+	// Wrapped 429 inside IncompleteRetryableError also triggers immediate cooldown.
+	wrapped := &review.IncompleteRetryableError{FailedAgents: []string{"reviewer-d1"}, Cause: err429}
+	set.RecordError("p1/wrapped", wrapped, ErrClassProviderTransient, at)
+	if set.IsHealthy("p1/wrapped", at) {
+		t.Fatal("wrapped 429 should trigger immediate cooldown")
+	}
+
+	// Success clears 429 cooldown immediately.
+	set.Record("p1/wrapped", "", at.Add(10*time.Second))
+	if !set.IsHealthy("p1/wrapped", at.Add(10*time.Second)) {
+		t.Fatal("success should clear 429 cooldown")
+	}
+
+	// Non-429 HTTP 503 still requires 3 consecutive failures.
+	set.RecordError("p1/503", &llm.HTTPError{StatusCode: 503}, ErrClassProviderTransient, at)
+	if !set.IsHealthy("p1/503", at) {
+		t.Fatal("single 503 should not open breaker immediately")
+	}
+}

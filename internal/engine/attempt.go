@@ -326,7 +326,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if outcome == state.OutcomeSucceeded {
 		e.breakers.Record(endpoint, "", now)
 	} else if outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut {
-		e.breakers.Record(endpoint, errClass, now)
+		e.breakers.RecordError(endpoint, result.Err, errClass, now)
 	}
 	breakerChanged := !e.breakers.OpenUntil(endpoint, now).Equal(prevBreaker)
 

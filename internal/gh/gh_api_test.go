@@ -1,6 +1,7 @@
 package gh
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -923,5 +924,151 @@ func TestAffiliatedCacheDiesWithTokenSwap(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("token swap must invalidate the affiliated cache, calls=%d", calls)
+	}
+}
+
+func TestErrResponseTooLargeAndReadErrorCode(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bytes.Repeat([]byte("a"), (4<<20)+1))
+	}))
+	defer server.Close()
+	err := testClient(server).do(context.Background(), http.MethodGet, "/huge", nil, nil)
+	if !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("expected ErrResponseTooLarge, got %v", err)
+	}
+	if code := ReadErrorCode(err); code != "response_too_large" {
+		t.Fatalf("ReadErrorCode = %q, want response_too_large", code)
+	}
+}
+
+func TestListPullCommentsAdaptivePerPageFallback(t *testing.T) {
+	t.Run("fallback_100_to_25_to_10_and_restart_cleanly", func(t *testing.T) {
+		const total = 15
+		var seenPerPages []int
+		var server *httptest.Server
+		server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			size, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			if page == 0 {
+				page = 1
+			}
+			if page == 1 {
+				seenPerPages = append(seenPerPages, size)
+			}
+			// Simulate page 1 at 100 and 25 exceeding 4 MiB, succeeding at 10.
+			if size > 10 {
+				_, _ = w.Write(bytes.Repeat([]byte("x"), (4<<20)+1))
+				return
+			}
+			start := (page - 1) * size
+			end := min(start+size, total)
+			if end < total {
+				w.Header().Set("Link", fmt.Sprintf("<%s%s?per_page=%d&page=%d>; rel=\"next\"", server.URL, r.URL.Path, size, page+1))
+			}
+			var items []map[string]any
+			for i := start; i < end; i++ {
+				items = append(items, map[string]any{
+					"id":         i + 1,
+					"body":       fmt.Sprintf("comment-%d", i+1),
+					"path":       "a.go",
+					"line":       i + 1,
+					"created_at": "2026-01-01T00:00:00Z",
+					"updated_at": "2026-01-01T00:00:00Z",
+					"user":       map[string]any{"id": 1, "login": "alice"},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(items)
+		}))
+		defer server.Close()
+		comments, err := testClient(server).ListPullComments(context.Background(), "o", "r", 7)
+		if err != nil {
+			t.Fatalf("ListPullComments failed: %v", err)
+		}
+		if len(comments) != total || comments[0].ID != 1 || comments[total-1].ID != total {
+			t.Fatalf("got %d comments (first=%d last=%d), want %d", len(comments), comments[0].ID, comments[len(comments)-1].ID, total)
+		}
+		if len(seenPerPages) != 3 || seenPerPages[0] != 100 || seenPerPages[1] != 25 || seenPerPages[2] != 10 {
+			t.Fatalf("seenPerPages = %v, want [100 25 10]", seenPerPages)
+		}
+	})
+
+	t.Run("page2_overflow_restarts_at_page1_without_duplicates", func(t *testing.T) {
+		const total = 110
+		var server *httptest.Server
+		server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			size, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			if page == 0 {
+				page = 1
+			}
+			if size == 100 && page == 2 {
+				_, _ = w.Write(bytes.Repeat([]byte("x"), (4<<20)+1))
+				return
+			}
+			start := (page - 1) * size
+			end := min(start+size, total)
+			if end < total {
+				w.Header().Set("Link", fmt.Sprintf("<%s%s?per_page=%d&page=%d>; rel=\"next\"", server.URL, r.URL.Path, size, page+1))
+			}
+			var items []map[string]any
+			for i := start; i < end; i++ {
+				items = append(items, map[string]any{
+					"id":         i + 1,
+					"body":       "ok",
+					"path":       "a.go",
+					"line":       1,
+					"created_at": "2026-01-01T00:00:00Z",
+					"updated_at": "2026-01-01T00:00:00Z",
+					"user":       map[string]any{"id": 1, "login": "alice"},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(items)
+		}))
+		defer server.Close()
+		comments, err := testClient(server).ListPullComments(context.Background(), "o", "r", 7)
+		if err != nil {
+			t.Fatalf("ListPullComments failed: %v", err)
+		}
+		if len(comments) != total {
+			t.Fatalf("got %d comments, want %d", len(comments), total)
+		}
+		for i, c := range comments {
+			if c.ID != int64(i+1) {
+				t.Fatalf("comment[%d].ID = %d, want %d", i, c.ID, i+1)
+			}
+		}
+	})
+
+	t.Run("exhausts_all_sizes_returns_ErrResponseTooLarge", func(t *testing.T) {
+		var seenPerPages []int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			size, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
+			seenPerPages = append(seenPerPages, size)
+			_, _ = w.Write(bytes.Repeat([]byte("x"), (4<<20)+1))
+		}))
+		defer server.Close()
+		_, err := testClient(server).ListPullComments(context.Background(), "o", "r", 7)
+		if !errors.Is(err, ErrResponseTooLarge) {
+			t.Fatalf("expected ErrResponseTooLarge, got %v", err)
+		}
+		if len(seenPerPages) != 4 || seenPerPages[0] != 100 || seenPerPages[1] != 25 || seenPerPages[2] != 10 || seenPerPages[3] != 5 {
+			t.Fatalf("seenPerPages = %v, want [100 25 10 5]", seenPerPages)
+		}
+	})
+}
+
+func TestListReviewsStartsAtPerPage100(t *testing.T) {
+	var gotPerPage string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPerPage = r.URL.Query().Get("per_page")
+		fmt.Fprint(w, `[{"id":1,"state":"COMMENTED","body":"ok"}]`)
+	}))
+	defer server.Close()
+	reviews, err := testClient(server).ListReviews(context.Background(), "o", "r", 7)
+	if err != nil || len(reviews) != 1 {
+		t.Fatalf("reviews=%+v err=%v", reviews, err)
+	}
+	if gotPerPage != "100" {
+		t.Fatalf("ListReviews per_page = %q, want 100", gotPerPage)
 	}
 }
