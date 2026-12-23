@@ -184,6 +184,7 @@ func TestExploratoryNotFoundErrorsExemptFromFailureStreak(t *testing.T) {
 		errors.New("read b.go: open /repo/b.go: no such file or directory"),
 		errors.New("read c.go: open repo\\c.go: The system cannot find the file specified."),
 		errors.New("read base d.go: fatal: path 'd.go' does not exist in 'abc1234'"),
+		errors.New("blame packages/app/node_modules/pkg/index.js: file is missing from the reviewed head"),
 		errors.New("no matches found for pattern"),
 	}
 	callIdx := 0
@@ -403,5 +404,188 @@ func TestCheckpointPreservesStopReasonAndFailureStreaks(t *testing.T) {
 	last := results[len(results)-1]
 	if !strings.Contains(last.Content, "3 consecutive times") || !strings.Contains(last.Content, "Stop retrying") {
 		t.Fatalf("resumed 3rd failure did not escalate from checkpointed streak: %q", last.Content)
+	}
+}
+
+func TestNormalizedArgsWrittenBackForDedupAndCheckpoint(t *testing.T) {
+	body := "a.go (lines 1-20 of 20)\n" + strings.Repeat("    1  line of code here for dedup threshold\n", 15) + "(End of file - total 20 lines)\n"
+	read := callbackTool{
+		name:   "read_file",
+		schema: `{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"outline":{"type":"boolean"}}}`,
+		fn: func(_ context.Context, _ json.RawMessage) (string, error) {
+			return body, nil
+		},
+	}
+	var saved TurnCheckpoint
+	streamer := &fakeStreamer{responses: [][]llm.Event{
+		toolEvents("read_file", `{"path":"a.go","start_line":"1","outline":"false"}<|start|><|channel|>`),
+		toolEvents("read_file", `{"path":"a.go","start_line":1,"outline":false}`),
+		textEvents("done", "stop"),
+	}}
+	cfg := RunConfig{
+		Model:    "fake",
+		System:   "sys",
+		Tools:    []Tool{read},
+		MaxTurns: 5,
+		OnCheckpoint: func(cp TurnCheckpoint) {
+			saved = cp
+		},
+	}
+	res, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	// Turn 1 assistant ToolUse.Args in history and checkpoint must be normalized valid JSON.
+	tu := toolUses(res.Messages[1])[0]
+	if !json.Valid(tu.Args) || strings.Contains(string(tu.Args), "<|start|>") {
+		t.Fatalf("assistant ToolUse.Args not normalized in messages: %s", tu.Args)
+	}
+	cpTU := toolUses(saved.Messages[1])[0]
+	if !json.Valid(cpTU.Args) {
+		t.Fatalf("checkpoint ToolUse.Args not normalized: %s", cpTU.Args)
+	}
+	// Turn 2 identical read must be deduplicated against Turn 1.
+	results := toolResultsFromReq(streamer.requests[2])
+	if len(results) != 2 || !strings.HasPrefix(results[1].Content, "[Unchanged in context:") {
+		t.Fatalf("expected turn 2 read dedup against normalized turn 1, got %+v", results)
+	}
+}
+
+func TestParallelSameToolStreakIsOrderIndependent(t *testing.T) {
+	tool := callbackTool{
+		name:   "grep",
+		schema: `{"type":"object","required":["pattern"],"properties":{"pattern":{"type":"string"}}}`,
+		fn: func(_ context.Context, args json.RawMessage) (string, error) {
+			var a struct {
+				Pattern string `json:"pattern"`
+			}
+			_ = json.Unmarshal(args, &a)
+			if a.Pattern == "ok" {
+				return "hit", nil
+			}
+			return "", errors.New("invalid regex")
+		},
+	}
+	twoCalls := func(p1, p2 string) []llm.Event {
+		return []llm.Event{
+			{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "c1", Name: "grep"}},
+			{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: fmt.Sprintf(`{"pattern":%q}`, p1)}},
+			{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+			{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 1, ID: "c2", Name: "grep"}},
+			{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 1, Args: fmt.Sprintf(`{"pattern":%q}`, p2)}},
+			{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 1}},
+			{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 10, Output: 2}},
+			{Kind: llm.EventDone, StopReason: "tool_use"},
+		}
+	}
+
+	// Turn 1: both fail -> streak 1 (plain error on both, not 1 then 2).
+	// Turn 2: fail + ok -> ok resets streak, failing sibling does NOT escalate.
+	// Turn 3: ok + fail -> ok resets streak, failing sibling does NOT escalate.
+	streamer := &fakeStreamer{responses: [][]llm.Event{
+		twoCalls("bad1", "bad2"),
+		twoCalls("bad3", "ok"),
+		twoCalls("ok", "bad4"),
+		textEvents("done", "stop"),
+	}}
+	cfg := RunConfig{Model: "fake", System: "sys", Tools: []Tool{tool}, MaxTurns: 6}
+	if _, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}}); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	results := toolResultsFromReq(streamer.requests[3])
+	if len(results) != 6 {
+		t.Fatalf("got %d results, want 6", len(results))
+	}
+	for _, idx := range []int{0, 1, 2, 5} {
+		if !results[idx].IsError || results[idx].Content != "invalid regex" {
+			t.Fatalf("result[%d] = %+v, want plain error without escalation", idx, results[idx])
+		}
+	}
+}
+
+func TestModelOutputCancellationExemptFromFailureStreak(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	// Tool cancels context right before returning large output so modelOutput sees ctx.Err() != nil.
+	canceling := callbackTool{
+		name:   "read_file",
+		schema: `{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}`,
+		fn: func(_ context.Context, _ json.RawMessage) (string, error) {
+			cancel()
+			return strings.Repeat("x", 1024), nil
+		},
+	}
+	store := &OutputStore{Dir: t.TempDir()}
+	defer store.Close()
+
+	streaks := newToolFailureStreak(nil)
+	cfg := RunConfig{Tools: []Tool{canceling, store}, ToolOutputCap: 256}
+	res := executeCallsWithStreaks(ctx, cfg, nil, []*llm.ToolUse{{ID: "c1", Name: "read_file", Args: json.RawMessage(`{"path":"a.go"}`)}}, streaks)
+	if len(res) != 1 || !res[0].ToolResult.IsError {
+		t.Fatalf("expected error result on canceled ctx, got %+v", res)
+	}
+	if got := streaks.clone(); len(got) != 0 {
+		t.Fatalf("expected canceled modelOutput to be exempt from streak, got %+v", got)
+	}
+}
+
+type stubStructuredReadTool struct {
+	seen json.RawMessage
+}
+
+func (s *stubStructuredReadTool) Name() string        { return "read_file" }
+func (s *stubStructuredReadTool) Description() string { return "read_file" }
+func (s *stubStructuredReadTool) Schema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1}}}`)
+}
+func (s *stubStructuredReadTool) Call(context.Context, json.RawMessage) (string, error) {
+	return "ok", nil
+}
+func (s *stubStructuredReadTool) ReadJSON(_ context.Context, raw json.RawMessage, _ int) (json.RawMessage, error) {
+	s.seen = append(json.RawMessage(nil), raw...)
+	return json.RawMessage(`{"ok":true}`), nil
+}
+
+func TestPTCHostNormalizesInnerReadArgs(t *testing.T) {
+	stub := &stubStructuredReadTool{}
+	host := (RunConfig{Tools: []Tool{stub}, ToolOutputCap: 4096}).PTCHost()
+	raw := json.RawMessage(`{"path":"a.go","start_line":"12"}<|end|>`)
+	if err := host.Validate(context.Background(), "read_file", raw); err != nil {
+		t.Fatalf("PTCHost.Validate failed on recoverable args: %v", err)
+	}
+	out, err := host.Call(context.Background(), "read_file", raw)
+	if err != nil {
+		t.Fatalf("PTCHost.Call failed on recoverable args: %v", err)
+	}
+	if string(out) != `{"ok":true}` {
+		t.Fatalf("out = %s", out)
+	}
+	var decoded struct {
+		Path      string `json:"path"`
+		StartLine int    `json:"start_line"`
+	}
+	if err := json.Unmarshal(stub.seen, &decoded); err != nil {
+		t.Fatalf("ReadJSON received invalid json %s: %v", stub.seen, err)
+	}
+	if decoded.Path != "a.go" || decoded.StartLine != 12 {
+		t.Fatalf("ReadJSON decoded = %+v", decoded)
+	}
+}
+
+func TestRemainingTimeCallbackSetsDeadlineStopReason(t *testing.T) {
+	streamer := &fakeStreamer{responses: [][]llm.Event{
+		toolEvents("read_file", `{"path":"a.go"}`),
+		textEvents("done", "stop"),
+	}}
+	cfg := runCfg()
+	cfg.MaxTurns = 10
+	cfg.RemainingTime = func() (time.Duration, time.Duration, bool) {
+		return 100 * time.Millisecond, 10 * time.Second, true
+	}
+	res, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !res.Stats.LimitReminderFired || res.Stats.StopReason != StopReasonDeadline {
+		t.Fatalf("stats = %+v, want LimitReminderFired=true StopReason=deadline", res.Stats)
 	}
 }

@@ -50,6 +50,24 @@ func TestExtractTopLevelJSON(t *testing.T) {
 			wantOK: true,
 		},
 		{
+			name:   "leading non-json braces skipped",
+			input:  `{note} {"path":"a.go"}<|end|>`,
+			want:   `{"path":"a.go"}`,
+			wantOK: true,
+		},
+		{
+			name:   "leading mismatched brackets skipped",
+			input:  `[} {"path":"a.go"} tail`,
+			want:   `{"path":"a.go"}`,
+			wantOK: true,
+		},
+		{
+			name:   "mismatched inner brackets rejected",
+			input:  `{"path":["a.go"}]`,
+			want:   "",
+			wantOK: false,
+		},
+		{
 			name:   "unclosed object",
 			input:  `{"path":"a.go"`,
 			wantOK: false,
@@ -185,6 +203,35 @@ func TestNormalizeToolArgsRecoveryAndCoercion(t *testing.T) {
 		}
 		if _, err := NormalizeToolArgs(json.RawMessage(`{"paths":"[\"a.go\",\"b.go\",\"c.go\"]"}`), pathsSchema); err == nil {
 			t.Fatal("over-maxItems array unexpectedly passed")
+		}
+		for _, badArrayStr := range []string{
+			`{"paths":"[null]"}`,
+			`{"paths":"[1,2]"}`,
+			`{"paths":"[\"a.go\",null]"}`,
+			`{"paths":"[[1]]"}`,
+		} {
+			if _, err := NormalizeToolArgs(json.RawMessage(badArrayStr), pathsSchema); err == nil {
+				t.Fatalf("non-string json array %s unexpectedly passed", badArrayStr)
+			}
+		}
+	})
+
+	t.Run("coercion preserves untouched integers above 2^53 losslessly", func(t *testing.T) {
+		schema := json.RawMessage(`{
+			"type":"object",
+			"required":["id","start_line"],
+			"properties":{
+				"id":{"type":"integer"},
+				"start_line":{"type":"integer","minimum":1}
+			}
+		}`)
+		raw := json.RawMessage(`{"id":9007199254740993,"start_line":"42"}`)
+		got, err := NormalizeToolArgs(raw, schema)
+		if err != nil {
+			t.Fatalf("NormalizeToolArgs failed: %v", err)
+		}
+		if !strings.Contains(string(got), "9007199254740993") {
+			t.Fatalf("large integer lost precision after coercion: %s", got)
 		}
 	})
 

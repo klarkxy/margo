@@ -2,15 +2,18 @@ package review
 
 import (
 	"context"
+	"encoding/json"
 	"iter"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
 )
@@ -115,5 +118,252 @@ func TestCleanReviewEmitsNoTruncationWarnings(t *testing.T) {
 	}
 	if len(res.Warnings) != 0 {
 		t.Fatalf("expected no warnings on clean review, got %#v", res.Warnings)
+	}
+}
+
+func TestPlannerToolCallDoesNotEmitCoverageIncompleteWarning(t *testing.T) {
+	// Survey finishes cleanly; planner makes 1 tool call (triggers turnsLeft<=2 on MaxTurns:3)
+	// then outputs a valid direction; direction reviewer completes cleanly.
+	streamer := &sequenceStreamer{responses: [][]llm.Event{
+		// Survey
+		{
+			{Kind: llm.EventTextDelta, Text: "Survey summary."},
+			{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+			{Kind: llm.EventDone, StopReason: "end_turn"},
+		},
+		// Planner turn 1: tool call (MaxTurns=3 -> turnsLeft=2 -> LimitReminderFired=true)
+		{
+			{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "p1", Name: "read_file"}},
+			{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go"}`}},
+			{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+			{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+			{Kind: llm.EventDone, StopReason: "tool_use"},
+		},
+		// Planner turn 2: valid directions plan
+		{
+			{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":"ok"},"directions":[{"name":"core","description":"check a.go","files":["a.go"]}]}`},
+			{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+			{Kind: llm.EventDone, StopReason: "end_turn"},
+		},
+		// Direction 1 reviewer: clean
+		{
+			{Kind: llm.EventTextDelta, Text: `{"findings":[]}`},
+			{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+			{Kind: llm.EventDone, StopReason: "end_turn"},
+		},
+	}}
+	input := truncationTestInput(t)
+	input.Diff.Files[0].Added = 200
+	res, err := Run(context.Background(), Options{
+		Input:    input,
+		Client:   streamer,
+		Model:    "fake",
+		Plan:     "survey",
+		Language: "en",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	planner := agentReportByName(t, res, "planner")
+	if !planner.Stats.LimitReminderFired || planner.Stats.StopReason != agent.StopReasonTurns {
+		t.Fatalf("expected planner to record turns stop reason, got %+v", planner.Stats)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("planner limit reminder must not emit coverage-incomplete warning when reviewers completed cleanly: %#v", res.Warnings)
+	}
+}
+
+func TestBudgetTimeoutSetsDeadlineStopReason(t *testing.T) {
+	const timeout = 250 * time.Millisecond
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer artifacts.Close()
+	res, err := Run(context.Background(), Options{
+		Input:     timeoutTestInput(t),
+		Client:    &selectiveBlockStreamer{},
+		Model:     "fake",
+		Plan:      "groups",
+		Timeout:   timeout,
+		Artifacts: artifacts,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	g2 := agentReportByName(t, res, "reviewer-g2")
+	if g2.Stats.StopReason != agent.StopReasonDeadline {
+		t.Fatalf("reviewer-g2 StopReason = %q, want %q", g2.Stats.StopReason, agent.StopReasonDeadline)
+	}
+	if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "time deadline") {
+		t.Fatalf("expected time deadline warning for timed-out reviewer, got %#v", res.Warnings)
+	}
+}
+
+func TestTargetOnlyContextLimitWritesAgentsAndWarnings(t *testing.T) {
+	input := truncationTestInput(t)
+	input.Head = "headsha"
+	input.Prior = []source.PriorFinding{{
+		Finding: finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "a.go", StartLine: 1, EndLine: 1, Title: "bug"},
+	}}
+	var turn int
+	client := &scriptedStreamer{
+		fn: func(_ context.Context, _ llm.Request) ([]llm.Event, error) {
+			turn++
+			if turn == 1 {
+				return []llm.Event{
+					{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "c1", Name: "read_file"}},
+					{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go"}`}},
+					{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950, Output: 20}},
+					{Kind: llm.EventDone, StopReason: "tool_use"},
+				}, nil
+			}
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: `{"rechecks":[{"id":"f1","status":"open","note":"still fails"}]}`},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 100, Output: 20}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		},
+	}
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifacts.Debug = true
+	defer artifacts.Close()
+	res, err := Run(context.Background(), Options{
+		Input:         input,
+		Client:        client,
+		Model:         "fake",
+		Language:      "en",
+		TargetOnly:    true,
+		ContextWindow: 1000,
+		Artifacts:     artifacts,
+	})
+	if err != nil {
+		t.Fatalf("TargetOnly Run failed: %v", err)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "context window limit") {
+		t.Fatalf("TargetOnly warnings = %#v, want context window limit warning", res.Warnings)
+	}
+	data, err := os.ReadFile(filepath.Join(artifacts.Dir, "agents.json"))
+	if err != nil {
+		t.Fatalf("expected agents.json in debug TargetOnly artifacts: %v", err)
+	}
+	var reports []AgentReport
+	if err := json.Unmarshal(data, &reports); err != nil || len(reports) != 1 || reports[0].Stats.StopReason != agent.StopReasonContextWindow {
+		t.Fatalf("agents.json = %s (err=%v)", data, err)
+	}
+}
+
+func TestRecheckResumePreservesEvidenceFromNormalizedToolArgs(t *testing.T) {
+	input := truncationTestInput(t)
+	input.Head = "headsha"
+	input.Prior = []source.PriorFinding{{
+		Finding: finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "a.go", StartLine: 1, EndLine: 1, Title: "bug"},
+		Replies: []source.ThreadReply{{Author: "dev", Body: "Line 1 is just the package declaration"}},
+	}}
+	cpDir := t.TempDir()
+
+	// Run 1: reviewer-g1 succeeds; recheck calls read_file with trailing control tokens and stringified start_line, then fails with 503 on turn 2.
+	recheckTurn := 0
+	run1Client := &scriptedStreamer{
+		fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			isRecheck := false
+			for _, m := range req.Messages {
+				for _, p := range m.Parts {
+					if strings.Contains(p.Text, "f1") {
+						isRecheck = true
+					}
+				}
+			}
+			if !isRecheck {
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":"ok"},"findings":[]}`},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "end_turn"},
+				}, nil
+			}
+			recheckTurn++
+			if recheckTurn == 1 {
+				return []llm.Event{
+					{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "r1", Name: "read_file"}},
+					{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go","start_line":"1","outline":"false"}<|start|><|channel|>final`}},
+					{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "tool_use"},
+				}, nil
+			}
+			return nil, &llm.HTTPError{StatusCode: 503, Body: "overloaded"}
+		},
+	}
+	_, err := Run(context.Background(), Options{
+		Input:           input,
+		Client:          run1Client,
+		Model:           "fake",
+		Plan:            "groups",
+		Language:        "en",
+		Checkpoints:     NewCheckpointStore(cpDir),
+		RetryIncomplete: true,
+	})
+	if err == nil {
+		t.Fatal("expected run 1 to fail with retryable error on recheck turn 2")
+	}
+
+	// Run 2: resumes recheck from checkpoint and submits rebutted verdict citing a.go:1 without re-reading.
+	run2Client := &scriptedStreamer{
+		fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			// Reviewer-g1 already done or runs cleanly; detect recheck prompt by looking for f1.
+			for _, m := range req.Messages {
+				for _, p := range m.Parts {
+					if strings.Contains(p.Text, "f1") {
+						return []llm.Event{
+							{Kind: llm.EventTextDelta, Text: `{"rechecks":[{"id":"f1","status":"rebutted","note":"a.go:1 is only a package statement","evidence":{"path":"a.go","line":1}}]}`},
+							{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+							{Kind: llm.EventDone, StopReason: "end_turn"},
+						}, nil
+					}
+				}
+			}
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":"ok"},"findings":[]}`},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		},
+	}
+	res2, err := Run(context.Background(), Options{
+		Input:       input,
+		Client:      run2Client,
+		Model:       "fake",
+		Plan:        "groups",
+		Language:    "en",
+		Checkpoints: NewCheckpointStore(cpDir),
+	})
+	if err != nil {
+		t.Fatalf("run 2 failed: %v", err)
+	}
+	if len(res2.Rechecks) != 1 || res2.Rechecks[0].Status != finding.RecheckRebutted {
+		t.Fatalf("resumed recheck lost evidence from normalized read_file args: %+v", res2.Rechecks)
+	}
+}
+
+type scriptedStreamer struct {
+	fn func(context.Context, llm.Request) ([]llm.Event, error)
+}
+
+func (s *scriptedStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	events, err := s.fn(ctx, req)
+	return func(yield func(llm.Event, error) bool) {
+		if err != nil {
+			yield(llm.Event{}, err)
+			return
+		}
+		for _, ev := range events {
+			if !yield(ev, nil) {
+				return
+			}
+		}
 	}
 }

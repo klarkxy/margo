@@ -45,6 +45,7 @@ type RunConfig struct {
 	ContextWindow   int
 	ToolOutputCap   int
 	IdleTimeout     time.Duration
+	RemainingTime   func() (remaining time.Duration, total time.Duration, ok bool)
 	History         []llm.Message
 	Resume          *TurnCheckpoint
 	OnCheckpoint    func(TurnCheckpoint)
@@ -246,8 +247,14 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			slowest = elapsed
 		}
 		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) && stats.StopReason == StopReasonNone {
-				stats.StopReason = StopReasonDeadline
+			if stats.StopReason == StopReasonNone {
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					stats.StopReason = StopReasonDeadline
+				} else if cfg.RemainingTime != nil {
+					if rem, _, ok := cfg.RemainingTime(); ok && rem <= 0 {
+						stats.StopReason = StopReasonDeadline
+					}
+				}
 			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
 		}
@@ -315,7 +322,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		tokenNear := cfg.MaxTokens > 0 && float64(cumAfter.Total()) >= 0.9*float64(cfg.MaxTokens)
 		contextNear := cfg.ContextWindow > 0 && float64(lastPromptTokens) >= 0.9*float64(cfg.ContextWindow)
 		timeNear := false
-		if hasDeadline {
+		if cfg.RemainingTime != nil {
+			if rem, total, ok := cfg.RemainingTime(); ok {
+				timeNear = rem <= max(total/5, 2*slowest)
+			}
+		} else if hasDeadline {
 			timeNear = time.Until(deadline) <= max(totalTime/5, 2*slowest)
 		}
 		var limitReason StopReason
@@ -397,20 +408,40 @@ func executeCallsWithStreaks(ctx context.Context, cfg RunConfig, messages []llm.
 		}
 		execs[i] = executeOneResult(ctx, cfg, calls[i])
 	})
+	toolSucceeded := map[string]bool{}
+	toolFailed := map[string]bool{}
+	for i, call := range calls {
+		if len(execs[i].normalizedArgs) > 0 && call.Name != "run_code" {
+			call.Args = execs[i].normalizedArgs
+		}
+		part := execs[i].part
+		if part.ToolResult == nil {
+			continue
+		}
+		if !part.ToolResult.IsError {
+			toolSucceeded[call.Name] = true
+		} else if !execs[i].exemptFromStreak {
+			toolFailed[call.Name] = true
+		}
+	}
+	roundCounts := map[string]int{}
+	if streaks != nil {
+		for name := range toolSucceeded {
+			streaks.reset(name)
+		}
+		for name := range toolFailed {
+			if !toolSucceeded[name] {
+				roundCounts[name] = streaks.record(name)
+			}
+		}
+	}
 	for i, call := range calls {
 		part := execs[i].part
 		if part.ToolResult != nil {
 			if !part.ToolResult.IsError {
-				streaks.reset(call.Name)
-				effective := call
-				if len(execs[i].normalizedArgs) > 0 {
-					cloned := *call
-					cloned.Args = execs[i].normalizedArgs
-					effective = &cloned
-				}
-				part.ToolResult.Content, priorReads = dedupAndRecordCallResult(effective, part.ToolResult.Content, priorReads)
-			} else if streaks != nil && !execs[i].exemptFromStreak {
-				part.ToolResult.Content = streaks.escalate(call.Name, part.ToolResult.Content)
+				part.ToolResult.Content, priorReads = dedupAndRecordCallResult(call, part.ToolResult.Content, priorReads)
+			} else if count, ok := roundCounts[call.Name]; ok && !execs[i].exemptFromStreak {
+				part.ToolResult.Content = formatFailureEscalation(call.Name, count, part.ToolResult.Content)
 			}
 		}
 		results[i] = part
@@ -456,20 +487,23 @@ func executeOneResult(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (re
 	if err != nil {
 		return callExecution{
 			part:             toolResultPart(*call, err.Error(), true),
+			normalizedArgs:   args,
 			exemptFromStreak: ctx.Err() != nil || isExploratoryNotFoundError(err),
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return callExecution{part: toolResultPart(*call, err.Error(), true), exemptFromStreak: true}
+		return callExecution{part: toolResultPart(*call, err.Error(), true), normalizedArgs: args, exemptFromStreak: true}
 	}
 	if cfg.OnReadPage != nil && len(page.Windows) > 0 {
 		cfg.OnReadPage(page)
 	}
 	normalizedCall := *call
 	normalizedCall.Args = args
+	part := modelOutput(ctx, cfg, &normalizedCall, out)
 	return callExecution{
-		part:           modelOutput(ctx, cfg, &normalizedCall, out),
-		normalizedArgs: args,
+		part:             part,
+		normalizedArgs:   args,
+		exemptFromStreak: ctx.Err() != nil,
 	}
 }
 

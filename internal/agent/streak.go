@@ -10,9 +10,9 @@ import (
 	"github.com/klarkxy/margo/internal/layerfs"
 )
 
-// toolFailureStreak tracks consecutive non-exploratory failures per tool name
-// within a single agent run and escalates guidance so the model stops looping
-// on broken tool calls.
+// toolFailureStreak tracks consecutive non-exploratory failure rounds per tool
+// name within a single agent run and escalates guidance so the model stops
+// looping on broken tool calls.
 type toolFailureStreak struct {
 	counts map[string]int
 }
@@ -49,11 +49,11 @@ func (s *toolFailureStreak) clone() map[string]int {
 	return maps.Clone(s.counts)
 }
 
-func (s *toolFailureStreak) escalate(toolName, errMsg string) string {
-	switch count := s.record(toolName); count {
-	case 1:
+func formatFailureEscalation(toolName string, count int, errMsg string) string {
+	switch {
+	case count <= 1:
 		return errMsg
-	case 2:
+	case count == 2:
 		return fmt.Sprintf(
 			"%s\nWarning: this is the 2nd consecutive failure calling %s. Fix your arguments or approach before retrying, or move on if this call is unnecessary.",
 			errMsg, toolName,
@@ -86,6 +86,7 @@ func isExploratoryNotFoundError(err error) bool {
 		"no such path ",
 		"cannot stat path ",
 		"exists on disk, but not in ",
+		"missing from the reviewed head",
 		"file not found",
 		"path not found",
 		"not found in diff",

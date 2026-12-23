@@ -98,9 +98,18 @@ type Result struct {
 	TimedOut             bool
 }
 
+func markTimeoutStop(report *AgentReport, err error) {
+	if errors.Is(err, ErrReviewTimeout) && report.Stats.StopReason == agent.StopReasonNone {
+		report.Stats.StopReason = agent.StopReasonDeadline
+	}
+}
+
 func truncationWarnings(agents []AgentReport) []string {
 	var warnings []string
 	for _, a := range agents {
+		if a.Kind != "reviewer" && a.Kind != "recheck" {
+			continue
+		}
 		if !a.Stats.LimitReminderFired && a.Stats.StopReason == agent.StopReasonNone {
 			continue
 		}
@@ -249,6 +258,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		if out.failure != nil {
 			result.Failures = []Failure{*out.failure}
 		}
+		if len(result.Failures) > 0 || artifacts.Debug {
+			_ = artifacts.WriteJSON("failures.json", result.Failures)
+		}
+		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
 		return result, out.err
 	}
 	common := BuildCommon(opts.Input, opts.Language)
@@ -720,6 +733,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 			out.failure = &Failure{Agent: "recheck", Error: text}
 			report.Failed = true
 			report.Stats.Failed = true
+			markTimeoutStop(&report, err)
 			report.Error = text
 		}
 		out.report = report
@@ -1025,6 +1039,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return agent.Result{}, report, err
 	}
@@ -1055,6 +1070,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 	}
 	return res, report, err
@@ -1073,6 +1089,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, nil, report, err
 	}
@@ -1102,6 +1119,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, nil, report, err
 	}
@@ -1157,6 +1175,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				text := llm.SanitizeErrorText(err.Error())
 				reports[i].Failed = true
 				reports[i].Stats.Failed = true
+				markTimeoutStop(&reports[i], err)
 				reports[i].Error = text
 				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: text}
 				errs[i] = err
@@ -1282,6 +1301,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			text := llm.SanitizeErrorText(err.Error())
 			reports[i].Failed = true
 			reports[i].Stats.Failed = true
+			markTimeoutStop(&reports[i], err)
 			reports[i].Error = text
 			failures[i] = Failure{Agent: name, Group: group.Index, Files: files, Error: text}
 			errs[i] = err

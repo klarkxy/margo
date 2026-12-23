@@ -1,35 +1,57 @@
 package structured
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 )
 
-// ExtractTopLevelJSON scans s for the first balanced top-level JSON object or
-// array and returns the span it occupies. It ignores braces and brackets inside
-// JSON string literals so trailing model control tokens (such as
-// "<|start|><|channel|>...") or trailing prose do not break an otherwise valid
-// tool-call payload. ok is false when s never opens a JSON object/array or
-// never balances.
+// ExtractTopLevelJSON scans s for the first balanced, valid top-level JSON
+// object or array and returns the span it occupies. It tracks nested braces
+// and brackets with a stack, ignores delimiters inside JSON string literals,
+// and validates each balanced candidate with json.Valid so leading non-JSON
+// tokens (like "{note}" or "[}") and trailing model control tokens (like
+// "<|start|><|channel|>...") do not break an otherwise valid tool-call payload.
 func ExtractTopLevelJSON(s string) (span string, ok bool) {
-	start := -1
-	depth := 0
+	const maxStarts = 64
+	attempts := 0
+
+	for start := 0; start < len(s); start++ {
+		var closeByte byte
+		switch s[start] {
+		case '{':
+			closeByte = '}'
+		case '[':
+			closeByte = ']'
+		default:
+			continue
+		}
+		attempts++
+		if attempts > maxStarts {
+			return "", false
+		}
+		if end, matched := scanBalancedJSON(s, start, closeByte); matched {
+			cand := s[start : end+1]
+			if json.Valid([]byte(cand)) {
+				return cand, true
+			}
+		}
+	}
+	return "", false
+}
+
+func scanBalancedJSON(s string, start int, firstClose byte) (int, bool) {
+	stack := make([]byte, 1, 16)
+	stack[0] = firstClose
 	inString := false
 	escaped := false
 
-	for i := 0; i < len(s); i++ {
+	for i := start + 1; i < len(s); i++ {
 		c := s[i]
-
-		if start == -1 {
-			if c == '{' || c == '[' {
-				start = i
-				depth = 1
-			}
-			continue
-		}
-
 		if inString {
 			switch {
 			case escaped:
@@ -41,39 +63,61 @@ func ExtractTopLevelJSON(s string) (span string, ok bool) {
 			}
 			continue
 		}
-
 		switch c {
 		case '"':
 			inString = true
-		case '{', '[':
-			depth++
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
 		case '}', ']':
-			depth--
-			if depth == 0 {
-				return s[start : i+1], true
+			if stack[len(stack)-1] != c {
+				return 0, false
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return i, true
 			}
 		}
 	}
-	return "", false
+	return 0, false
+}
+
+func decodeJSON(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON value")
+		}
+		return err
+	}
+	return nil
 }
 
 // NormalizeToolArgs recovers a top-level JSON value when trailing control
 // tokens or prose are present, applies lightweight schema-guided coercion
-// (stringified integers, stringified booleans, and single string or JSON array
-// string to string arrays), and validates the result against schema.
+// (stringified integers, stringified booleans, and single string or JSON string
+// array to string arrays), and validates the result against schema.
 //
-// Genuinely malformed JSON or non-coercible values still fail validation.
+// Numbers are decoded with UseNumber so untouched >2^53 integers round-trip
+// losslessly when another field triggers coercion. Genuinely malformed JSON or
+// non-coercible values still fail validation.
 func NormalizeToolArgs(data json.RawMessage, schema json.RawMessage) (json.RawMessage, error) {
 	var value any
 	recovered := false
 	var recoveredRaw json.RawMessage
 
-	if err := json.Unmarshal(data, &value); err != nil {
+	if err := decodeJSON(data, &value); err != nil {
 		span, ok := ExtractTopLevelJSON(string(data))
 		if !ok {
 			return nil, fmt.Errorf("arguments are not valid JSON: %v", err)
 		}
-		if spanErr := json.Unmarshal([]byte(span), &value); spanErr != nil {
+		if spanErr := decodeJSON([]byte(span), &value); spanErr != nil {
 			return nil, fmt.Errorf("arguments are not valid JSON: %v", err)
 		}
 		recovered = true
@@ -141,13 +185,14 @@ func coerceValue(value any, schema any) (any, bool) {
 				return value, false
 			}
 			if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-				var parsed []string
-				if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
-					out := make([]any, len(parsed))
-					for i, item := range parsed {
-						out[i] = item
+				var rawElems []any
+				if err := decodeJSON([]byte(trimmed), &rawElems); err == nil {
+					for _, elem := range rawElems {
+						if _, ok := elem.(string); !ok {
+							return value, false
+						}
 					}
-					return out, true
+					return rawElems, true
 				}
 			}
 			return []any{str}, true
