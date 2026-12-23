@@ -79,7 +79,7 @@
 | G07 | [#280](https://github.com/klarkxy/margo/issues/280) | 按空闲审查槽和少量候选预取 CI，避免集中请求 | [#307](https://github.com/klarkxy/margo/pull/307) | 已合入，离线单测通过 |
 | G08 | [#281](https://github.com/klarkxy/margo/issues/281) | 审查启动前拦住 GitHub 故障，原任务顺延并自动恢复 | [#306](https://github.com/klarkxy/margo/pull/306), [#349](https://github.com/klarkxy/margo/pull/349) | 已合入，含切账号恢复保护 |
 | G09 | [#282](https://github.com/klarkxy/margo/issues/282) | 批量重试服务端筛选、预览、幂等提交与限速执行 | [#346](https://github.com/klarkxy/margo/pull/346) | 已合入，API/引擎离线单测通过 |
-| G10 | [#283](https://github.com/klarkxy/margo/issues/283) | 运行页多选与按条件批量重试，统一全部重试入口 | 待 #283 合入后回填 | 待同步合入后复验 |
+| G10 | [#283](https://github.com/klarkxy/margo/issues/283) | 运行页多选与按条件批量重试，统一全部重试入口 | [#353](https://github.com/klarkxy/margo/pull/353) | 已合入，含三语、选择/回执单测与截图回归 |
 | G11 | [#284](https://github.com/klarkxy/margo/issues/284) | 运行页区分发现、待核验、等待重试与最终失败，展示下一步与时间 | [#347](https://github.com/klarkxy/margo/pull/347) | 已合入，含三语与截图回归 |
 | G12 | [#285](https://github.com/klarkxy/margo/issues/285) | PR 发现、再探测与重试全流程离线验收及开发文档 | 本 PR | `TestPRDiscoveryProbeAndRetryLifecycle` 全量通过 |
 
@@ -107,4 +107,8 @@ shots=$(mktemp -d)
 MARGO_WORKBENCH_SHOTS="$shots" MARGO_SHOTS="$shots" go test ./internal/tray -run 'TestWorkbenchShots|TestZZShots' -count=1
 ```
 
-注：Windows 开发机在未安装 CGO/GCC 工具链时无法在本地运行 `-race`，由仓库 GitHub Actions Linux CI（`Go checks` 任务中的 `go test -race -count=1 ./...`）执行完整竞态检测；桌面端 1164 x 751 与 480 x 750 原生截图在 Windows 环境实测核对。
+## 平台覆盖与未覆盖项说明
+
+- 本机 Windows 环境无 CGO/GCC 工具链，无法本地执行 `go test -race`，由仓库 GitHub Actions Linux CI（`Go checks` 任务：`go test -race -count=1 ./...`）覆盖全部竞态检测。
+- 本机 Windows 非提权会话无符号链接创建权限，全量 `go test ./...` 中无关用例 `internal/tools.TestSecureJoinBlocksSymlinkUnderUnicodeLowByteDir` 因 `A required privilege is not held by the client` 失败，其余所有包（含 `internal/engine`、`internal/watch`、`internal/gh`、`internal/policy`、`internal/api`、`internal/tray`、`cmd/...`）全部通过；该用例在 GitHub Actions `Go checks`（Linux）与 `Go tests (Windows)` CI 中验证。
+- 桌面端 1164 x 751 与 480 x 750 原生截图（`TestWorkbenchShots`、`TestZZShots`、`TestBatchRetryShots`）已在 Windows 环境实测渲染并核对，运行页状态区分（等待 GitHub 恢复 / 等待 CI / 待核验 / 等待任务重试 / 候选 / 已完成）与批量重试预览/回执页排版无截断或遮挡；macOS / Linux 桌面 GUI 渲染未在本机实测。
