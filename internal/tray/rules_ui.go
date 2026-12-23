@@ -72,8 +72,8 @@ func (m *Model) autoDiscoveryCard(c *ui.Context, pal palette, d discoveryRead) {
 			ui.Text(c, summary).FontSize(12).TextColor(pal.TextMuted).Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 		})
 		if expanded {
-			m.ownerPanel(c, pal, d)
 			m.ownerField(c, pal)
+			m.ownerPanel(c, pal, d)
 			m.sourceList(c, pal, d)
 		}
 	})

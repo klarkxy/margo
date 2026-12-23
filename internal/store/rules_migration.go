@@ -28,6 +28,11 @@ func migrateLegacyRules(data []byte) ([]byte, bool, error) {
 		return nil, false, nil
 	}
 
+	_, hasWatch := file["watch"]
+	_, hasRepos := file["repos"]
+	_, hasRoutes := file["routes"]
+	hasLegacyScope := hasWatch || hasRepos || hasRoutes
+
 	watchObj, _ := file["watch"].(map[string]any)
 	owners := map[string]bool{}
 	if watchObj != nil {
@@ -172,7 +177,7 @@ func migrateLegacyRules(data []byte) ([]byte, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	return out, !authorsInvalid, nil
+	return out, !authorsInvalid && hasLegacyScope, nil
 }
 
 // AutoPostMayExpand conservatively reports whether transitioning from base to
