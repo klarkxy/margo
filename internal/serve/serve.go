@@ -128,7 +128,17 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		}
 		return grouped, nil
 	}
-	w := watch.New(watch.Options{GitHub: github, Owners: st, Pulls: watch.NewMemoryPullsCache(), Logf: logf, OpenRepos: openReposByOwner})
+	// Give the production watcher enough round budget for serialized multi-repo
+	// discovery and PR listing while concurrent reviews share the GitHub read queue.
+	w := watch.New(watch.Options{
+		GitHub:       github,
+		Owners:       st,
+		Pulls:        watch.NewMemoryPullsCache(),
+		RoundBudget:  3 * time.Minute,
+		ProbeReserve: 20 * time.Second,
+		Logf:         logf,
+		OpenRepos:    openReposByOwner,
+	})
 	pool := review.NewWorkerPool(store.DefaultModelConcurrency)
 	live := review.NewLiveTracker()
 	var eng *engine.Engine

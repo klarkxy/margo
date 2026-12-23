@@ -9,9 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 // Every temporary read hold and every new eligibility reason renders a real
@@ -27,6 +30,7 @@ func TestPublicationHoldReasonsAreLocalized(t *testing.T) {
 		engine.ReasonAccountChanged:    "pubReason_account_changed",
 		engine.ReasonAccountUnverified: "pubReason_account_unverified",
 		engine.ReasonDraftBusy:         "pubReason_draft_busy",
+		engine.ReasonRepoMoved:         "pubReason_repo_moved",
 	}
 	for _, lang := range []string{"zh", "en", "ja"} {
 		m := &Model{status: api.Status{Language: lang}}
@@ -77,6 +81,31 @@ func TestDeferredPublicationRendersRetryPlan(t *testing.T) {
 		if !strings.Contains(line, retry) || strings.Contains(line, "%!") {
 			t.Fatalf("%s retry line = %q, want the formatted time", lang, line)
 		}
+	}
+}
+
+func TestDraftViewShowsAutoPostSkipReasonFromSummary(t *testing.T) {
+	d := draft("old-skipped-draft")
+	sum := store.SummarizeDraft(d, false)
+	sum.Trigger = string(policy.TriggerWatch)
+	sum.PublishStatus = "skipped"
+	sum.PublishReason = engine.ReasonAccountUnverified
+	m := &Model{status: api.Status{Language: "zh"}}
+	item := PRItem{
+		Repo:        "o/r",
+		Number:      d.Number,
+		HasDraft:    true,
+		Summary:     sum,
+		Draft:       d,
+		DraftOrigin: draftOriginForSummary(sum),
+	}
+	v := ui.NewTester(func(c *ui.Context) { m.draftView(c, item) }, 640, 480)
+	if !v.HasText(m.Text("draftOriginNotPosted")) {
+		t.Fatalf("draftView missing origin label %q; texts=%q", m.Text("draftOriginNotPosted"), v.Texts())
+	}
+	wantReason := m.publicationReasonText(engine.ReasonAccountUnverified)
+	if !v.HasText(wantReason) {
+		t.Fatalf("draftView missing skip reason %q; texts=%q", wantReason, v.Texts())
 	}
 }
 

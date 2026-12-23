@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -758,18 +759,48 @@ func NewServer(b Backend) *Handler {
 			beforeCreated = parsed
 			beforeID = cursorParts[1]
 		}
+		draftMetaVer := uint64(0)
+		readyForEnrich := false
+		if eng != nil {
+			draftMetaVer = eng.DraftMetaVersion()
+			readyForEnrich = eng.Snapshot().Readiness != "starting"
+		}
+		enrichDraftSummaries := func(summaries []store.DraftSummary) {
+			if !readyForEnrich || len(summaries) == 0 {
+				return
+			}
+			ids := make([]string, len(summaries))
+			for i, s := range summaries {
+				ids[i] = s.ID
+			}
+			byDraft := eng.AttemptsByDraftIDs(r.Context(), ids)
+			for i := range summaries {
+				a, ok := byDraft[summaries[i].ID]
+				if !ok {
+					continue
+				}
+				summaries[i].Trigger = string(a.Trigger)
+				if a.Publish != nil {
+					summaries[i].PublishStatus = a.Publish.Status
+					summaries[i].PublishReason = a.Publish.Reason
+					summaries[i].PublishError = a.Publish.Error
+					summaries[i].PublishWarnings = slices.Clone(a.Publish.Warnings)
+				}
+			}
+		}
 		if pendingOnly {
-			if checkETagMatch(w, r, fmt.Sprintf(`"pending-drafts-%s-%d-%d-%s"`, book.DraftsVersion(), limit, beforeCreated, beforeID)) {
+			if checkETagMatch(w, r, fmt.Sprintf(`"pending-drafts-%s-%t-%d-%d-%d-%s"`, book.DraftsVersion(), readyForEnrich, draftMetaVer, limit, beforeCreated, beforeID)) {
 				return
 			}
 			summaries, total, next := book.ListPendingDraftSummaries(limit, beforeCreated, beforeID)
 			if summaries == nil {
 				summaries = []store.DraftSummary{}
 			}
+			enrichDraftSummaries(summaries)
 			writeJSON(w, 200, PendingDraftPage{Drafts: summaries, Total: total, NextBefore: next})
 			return
 		}
-		if checkETagMatch(w, r, fmt.Sprintf(`"d-%s-%d-%d-%s"`, book.DraftsVersion(), limit, beforeCreated, beforeID)) {
+		if checkETagMatch(w, r, fmt.Sprintf(`"d-%s-%t-%d-%d-%d-%s"`, book.DraftsVersion(), readyForEnrich, draftMetaVer, limit, beforeCreated, beforeID)) {
 			return
 		}
 		summaries, err := book.ListDraftSummaries(limit, beforeCreated, beforeID)
@@ -780,6 +811,7 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
+		enrichDraftSummaries(summaries)
 		writeJSON(w, 200, map[string]any{"drafts": summaries})
 	}
 	h.mux.HandleFunc("GET /api/drafts", draftSummaries)

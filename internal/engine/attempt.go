@@ -556,6 +556,9 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 				e.settleAutoPost(pr, attemptID, draftID, head, trigger, *refused, publication)
 			default:
 				e.recordPublication(pr, attemptID, draftID, publication)
+				if publication.Status == "skipped" {
+					e.markObsoleteDraftStale(draftID, publication.Reason)
+				}
 				if publication.Status == "failed" && version == e.pullVersion(key) && needsVerification(publication.Error) {
 					pr.requireVerification("publication_unverified")
 				}
