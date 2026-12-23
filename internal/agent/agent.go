@@ -31,28 +31,32 @@ type Streamer interface {
 }
 
 type RunConfig struct {
-	Model           string
-	CheckpointModel string
-	Effort          string
-	SessionID       string
-	System          string
-	Tools           []Tool
-	ToolChoice      string
-	Finish          func(text string) (json.RawMessage, error)
-	RetryFinish     func(json.RawMessage) error
-	MaxTurns        int
-	MaxTokens       int
-	ContextWindow   int
-	ToolOutputCap   int
-	IdleTimeout     time.Duration
-	RemainingTime   func() (remaining time.Duration, total time.Duration, ok bool)
-	History         []llm.Message
-	Resume          *TurnCheckpoint
-	OnCheckpoint    func(TurnCheckpoint)
-	Logger          Logger
-	OnFirstResponse func()
-	OnReadPage      func(ReadPage)
-	onInlineRead    func(int, string, string, ReadPage)
+	Model                         string
+	CheckpointModel               string
+	Effort                        string
+	SessionID                     string
+	System                        string
+	Tools                         []Tool
+	ToolChoice                    string
+	Finish                        func(text string) (json.RawMessage, error)
+	RetryFinish                   func(json.RawMessage) error
+	MaxTurns                      int
+	MaxTokens                     int
+	ContextWindow                 int
+	CompactionModelWindow         int
+	CompactionSoftRatio           float64
+	CompactionHardRatio           float64
+	TryAcquireAsyncCompactionSlot func() func()
+	ToolOutputCap                 int
+	IdleTimeout                   time.Duration
+	RemainingTime                 func() (remaining time.Duration, total time.Duration, ok bool)
+	History                       []llm.Message
+	Resume                        *TurnCheckpoint
+	OnCheckpoint                  func(TurnCheckpoint)
+	Logger                        Logger
+	OnFirstResponse               func()
+	OnReadPage                    func(ReadPage)
+	onInlineRead                  func(int, string, string, ReadPage)
 }
 
 const maxFormatRetries = 2
@@ -131,6 +135,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 
 	var messages []llm.Message
 	var inlineReads []InlineRead
+	var compactedReads []CompactedRead
+	var compactedPages []ReadPage
 	var deltaUsage llm.Usage
 	var priorUsage llm.Usage
 	stats := Stats{ToolCalls: map[string]int{}}
@@ -142,6 +148,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
 		inlineReads = slices.Clone(cfg.Resume.InlineReads)
+		compactedReads = slices.Clone(cfg.Resume.CompactedReads)
+		compactedPages = slices.Clone(cfg.Resume.CompactedPages)
 		priorUsage = cfg.Resume.PriorUsage
 		stats.Turns = cfg.Resume.CompletedTurns
 		for k, v := range cfg.Resume.ToolCalls {
@@ -192,6 +200,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if cfg.OnCheckpoint == nil {
 			return
 		}
+		deltaUsage.Add(compactor.TakeUsage())
 		cp := buildTurnCheckpoint(
 			cpModel,
 			completedTurn,
@@ -204,6 +213,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			limitReminderActive,
 		)
 		cp.InlineReads = slices.Clone(inlineReads)
+		cp.CompactedReads = slices.Clone(compactedReads)
+		cp.CompactedPages = slices.Clone(compactedPages)
 		cfg.OnCheckpoint(cp)
 	}
 
@@ -215,7 +226,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without a final reply")
 		}
-		compactor.tryApplyPending(&messages, &inlineReads, &logged, &stats)
+		compactor.tryApplyPending(&messages, &inlineReads, &compactedReads, &compactedPages, &logged, &stats)
 		deltaUsage.Add(compactor.TakeUsage())
 		cum := cumulativeUsage()
 		if cfg.MaxTokens > 0 && cum.Total() >= cfg.MaxTokens && !limitReminderActive {
@@ -319,6 +330,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			stats.FormatRetries++
 			messages = append(messages, llm.TextMessage("user", feedback))
+			compactor.onFormatRetry(ctx, &messages, &inlineReads, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens)
+			deltaUsage.Add(compactor.TakeUsage())
 			emitCheckpoint(turn)
 			continue
 		}
@@ -327,7 +340,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		results := executeCallsWithStreaks(ctx, cfg, messages, calls, streaks)
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
-		compOutcome := compactor.onTurnEnd(ctx, turn, &messages, &inlineReads, &logged, &stats, lastPromptTokens, limitReminderUsed)
+		compOutcome := compactor.onTurnEnd(ctx, turn, &messages, &inlineReads, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens, limitReminderUsed)
 		deltaUsage.Add(compactor.TakeUsage())
 		turnsLeft := cfg.MaxTurns - turn
 		cumAfter := cumulativeUsage()

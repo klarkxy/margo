@@ -36,6 +36,15 @@ func prefixFingerprint(t *testing.T, msgs []llm.Message) [sha256.Size]byte {
 	return sha256.Sum256(raw)
 }
 
+func assertStrictRoleAlternation(t *testing.T, msgs []llm.Message) {
+	t.Helper()
+	for i := 1; i < len(msgs); i++ {
+		if msgs[i].Role == msgs[i-1].Role {
+			t.Fatalf("adjacent identical roles %q at indices %d and %d", msgs[i].Role, i-1, i)
+		}
+	}
+}
+
 func toolRoundEvents(callID, name, args string, promptTokens int) []llm.Event {
 	return []llm.Event{
 		{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: callID, Name: name}},
@@ -160,7 +169,7 @@ func TestCompactionPreservesFrozenPrefixByteIdentical(t *testing.T) {
 			Model:         "test-model",
 			System:        "L0 system",
 			SessionID:     "sess-1",
-			Tools:         []Tool{verboseReadTool(400)},
+			Tools:         []Tool{verboseReadTool(450)},
 			MaxTurns:      10,
 			ContextWindow: 1000,
 		}
@@ -182,25 +191,31 @@ func TestCompactionPreservesFrozenPrefixByteIdentical(t *testing.T) {
 		}
 
 		postCompact := rs.mainReqs[3].Messages
+		assertStrictRoleAlternation(t, postCompact)
 		gotPrefix := prefixFingerprint(t, postCompact[:1])
 		if gotPrefix != wantPrefix {
 			t.Fatalf("Zone 1 frozen prefix was mutated! hash mismatch")
 		}
-		if postCompact[1].Role != "user" {
-			t.Fatalf("expected summary message at index 1 to have role=user, got %q", postCompact[1].Role)
+		// Because Zone 1 ends with user, a non-cached synthetic assistant ack sits at index 1
+		// and the new summary user message sits at index 2.
+		if !isCompactionAckMsg(postCompact[1]) || postCompact[1].Parts[0].Cache {
+			t.Fatalf("expected non-cached synthetic assistant ack at index 1, got %+v", postCompact[1])
 		}
-		if len(postCompact[1].Parts) != 1 || postCompact[1].Parts[0].Cache {
-			t.Fatalf("summary message must have 1 non-cached part, got %+v", postCompact[1].Parts)
+		if postCompact[2].Role != "user" {
+			t.Fatalf("expected summary message at index 2 to have role=user, got %q", postCompact[2].Role)
 		}
-		if !strings.Contains(postCompact[1].Parts[0].Text, compactionSummaryOpenTag) || !strings.Contains(postCompact[1].Parts[0].Text, "### Tool Conclusions") {
-			t.Fatalf("unexpected summary text: %q", postCompact[1].Parts[0].Text)
+		if len(postCompact[2].Parts) != 1 || postCompact[2].Parts[0].Cache {
+			t.Fatalf("summary message must have 1 non-cached part, got %+v", postCompact[2].Parts)
+		}
+		if !strings.Contains(postCompact[2].Parts[0].Text, compactionSummaryOpenTag) || !strings.Contains(postCompact[2].Parts[0].Text, "### Tool Conclusions") {
+			t.Fatalf("unexpected summary text: %q", postCompact[2].Parts[0].Text)
 		}
 		if !hasValidToolPairs(postCompact[1:]) {
 			t.Fatalf("invalid tool pairs after compaction")
 		}
-		// 3 rounds -> keep K=2 (c2, c3) in Zone 3 -> 1 (frozen) + 1 (summary) + 4 (2 rounds * 2 msgs) = 6
-		if len(postCompact) != 6 {
-			t.Fatalf("expected 6 messages after compaction, got %d", len(postCompact))
+		// 3 rounds -> keep K=2 (c2, c3) in Zone 3 -> 1 (frozen) + 2 (ack + summary) + 4 (2 rounds * 2 msgs) = 7
+		if len(postCompact) != 7 {
+			t.Fatalf("expected 7 messages after compaction, got %d", len(postCompact))
 		}
 	})
 
@@ -258,19 +273,34 @@ func TestCompactionPreservesFrozenPrefixByteIdentical(t *testing.T) {
 			t.Fatalf("expected 1 compaction, got %d", res.Stats.Compactions)
 		}
 		postCompact := rs.mainReqs[3].Messages
+		assertStrictRoleAlternation(t, postCompact)
 		frozenEnd := len(history) + 1
-		if len(postCompact) <= frozenEnd {
+		if len(postCompact) <= frozenEnd+1 {
 			t.Fatalf("expected messages beyond frozenEnd=%d, got %d", frozenEnd, len(postCompact))
 		}
 		gotPrefix := prefixFingerprint(t, postCompact[:frozenEnd])
 		if gotPrefix != wantPrefix {
 			t.Fatalf("Survey + DirectionTask Zone 1 prefix mutated! hash mismatch")
 		}
-		if postCompact[frozenEnd].Role != "user" || !strings.Contains(postCompact[frozenEnd].Parts[0].Text, compactionSummaryOpenTag) {
-			t.Fatalf("expected summary user message right after frozenEnd=%d, got %+v", frozenEnd, postCompact[frozenEnd])
+		if !isCompactionAckMsg(postCompact[frozenEnd]) {
+			t.Fatalf("expected synthetic assistant ack at frozenEnd=%d, got %+v", frozenEnd, postCompact[frozenEnd])
 		}
-		if postCompact[frozenEnd+1].Role != "assistant" {
-			t.Fatalf("expected Zone 3 to start with assistant message, got %q", postCompact[frozenEnd+1].Role)
+		if postCompact[frozenEnd+1].Role != "user" || !strings.Contains(postCompact[frozenEnd+1].Parts[0].Text, compactionSummaryOpenTag) {
+			t.Fatalf("expected summary user message at frozenEnd+1=%d, got %+v", frozenEnd+1, postCompact[frozenEnd+1])
+		}
+		if postCompact[frozenEnd+2].Role != "assistant" {
+			t.Fatalf("expected Zone 3 to start with assistant message, got %q", postCompact[frozenEnd+2].Role)
+		}
+	})
+
+	t.Run("history_ending_with_assistant_inserts_bare_user_summary", func(t *testing.T) {
+		zone1 := []llm.Message{
+			llm.TextMessage("user", "L1/L2"),
+			llm.TextMessage("assistant", "survey"),
+		}
+		inserted := buildZone2Insertion(zone1, "### Completed\n- a.go")
+		if len(inserted) != 1 || inserted[0].Role != "user" {
+			t.Fatalf("expected single user summary when Zone 1 ends with assistant, got %+v", inserted)
 		}
 	})
 }
@@ -316,12 +346,12 @@ func TestCompactionPreservesToolCallResultBoundaryInZone3(t *testing.T) {
 	}
 
 	postCompact := rs.mainReqs[4].Messages
+	assertStrictRoleAlternation(t, postCompact)
 	if !hasValidToolPairs(postCompact[1:]) {
 		t.Fatalf("post-compaction messages have mismatched tool_use/tool_result pairs")
 	}
-	// Verify every tool_use in Zone 3 has its matching tool_result in the immediately following user message,
-	// and that rounds 3 & 4 (or at least round 4 if tail budget trimmed K=2->1) are intact.
-	zone3 := postCompact[2:]
+	// Index 0 = frozen user, index 1 = synth assistant ack, index 2 = summary user, index 3+ = Zone 3
+	zone3 := postCompact[3:]
 	if len(zone3) < 2 || len(zone3)%2 != 0 {
 		t.Fatalf("expected complete assistant+user round pairs in Zone 3, got %d messages", len(zone3))
 	}
@@ -343,7 +373,6 @@ func TestCompactionPreservesToolCallResultBoundaryInZone3(t *testing.T) {
 			}
 		}
 	}
-	// Ensure most recent round (r4-a, r4-b) is always preserved at the tail.
 	lastAsst := zone3[len(zone3)-2]
 	uses := toolUses(lastAsst)
 	if uses[0].ID != "r4-a" || uses[1].ID != "r4-b" {
@@ -364,15 +393,12 @@ func TestCompactionSoftThresholdAsyncAndApply(t *testing.T) {
 				// 65% >= 60% soft threshold, < 80% hard threshold -> triggers async compaction
 				return toolRoundEvents("t2", "read_file", `{"path":"b.go"}`, 650), nil
 			case 3:
-				// Verify async compaction started in background AND did NOT block Turn 3!
 				select {
 				case <-asyncStarted:
 				case <-time.After(2 * time.Second):
 					return nil, errors.New("async compaction did not start after 60% turn")
 				}
-				// Release async compaction so it finishes during Turn 3 and gets applied cleanly before Turn 4.
 				close(releaseAsync)
-				// Give the goroutine a brief moment to complete before Turn 3 returns.
 				time.Sleep(25 * time.Millisecond)
 				return toolRoundEvents("t3", "read_file", `{"path":"c.go"}`, 700), nil
 			default:
@@ -418,15 +444,14 @@ func TestCompactionSoftThresholdAsyncAndApply(t *testing.T) {
 	if rs.compactCalls != 1 {
 		t.Fatalf("expected 1 compaction call, got %d", rs.compactCalls)
 	}
-	// Turn 3 sent uncompacted messages (non-blocking), Turn 4 received compacted messages + Turn 3 suffix!
 	turn4Msgs := rs.mainReqs[3].Messages
+	assertStrictRoleAlternation(t, turn4Msgs)
 	if got := prefixFingerprint(t, turn4Msgs[:1]); got != wantPrefix {
 		t.Fatalf("Zone 1 prefix mutated during async compaction")
 	}
-	if turn4Msgs[1].Role != "user" || !strings.Contains(turn4Msgs[1].Parts[0].Text, compactionSummaryOpenTag) {
-		t.Fatalf("expected summary message at index 1 in Turn 4, got %+v", turn4Msgs[1])
+	if !isCompactionAckMsg(turn4Msgs[1]) || !isCompactionSummaryMsg(turn4Msgs[2]) {
+		t.Fatalf("expected bridge+summary at indices 1..2 in Turn 4, got %+v", turn4Msgs[1:3])
 	}
-	// Verify Turn 3's tool call ("t3") appended after snapshot was preserved intact at the tail!
 	lastAsst := turn4Msgs[len(turn4Msgs)-2]
 	if uses := toolUses(lastAsst); len(uses) != 1 || uses[0].ID != "t3" {
 		t.Fatalf("expected Turn 3 suffix (t3) preserved after async apply, got %+v", uses)
@@ -437,8 +462,6 @@ func TestCompactionSoftThresholdAsyncAndApply(t *testing.T) {
 }
 
 func TestCompactionHardThresholdSyncBeforeLimitReminder(t *testing.T) {
-	// Even when prompt tokens jump straight to 92% (>= 90%), sync compaction runs FIRST,
-	// shrinks context below 90%, and prevents premature LimitReminderFired!
 	rs := &routerStreamer{
 		onMain: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
 			switch call {
@@ -449,7 +472,6 @@ func TestCompactionHardThresholdSyncBeforeLimitReminder(t *testing.T) {
 			case 3:
 				return toolRoundEvents("c3", "read_file", `{"path":"c.go"}`, 920), nil
 			case 4:
-				// Verify ToolChoice was NOT forced to none because compaction rescued us!
 				if req.ToolChoice == llm.ToolChoiceNone {
 					return nil, errors.New("limit reminder should not have forced ToolChoiceNone after successful compaction")
 				}
@@ -481,17 +503,183 @@ func TestCompactionHardThresholdSyncBeforeLimitReminder(t *testing.T) {
 	if res.Stats.Compactions != 1 {
 		t.Fatalf("expected 1 compaction, got %d", res.Stats.Compactions)
 	}
-	if res.Stats.LimitReminderFired {
-		t.Fatalf("LimitReminderFired should be false when sync compaction rescues context below 90%%")
+	if res.Stats.LimitReminderFired || res.Stats.StopReason != StopReasonNone {
+		t.Fatalf("LimitReminderFired=%v StopReason=%q should remain unset after compaction rescue", res.Stats.LimitReminderFired, res.Stats.StopReason)
 	}
 	if res.Text != "completed investigation" {
 		t.Fatalf("unexpected final text %q", res.Text)
 	}
 }
 
+func TestCompactionExceedsSixInLongLoop(t *testing.T) {
+	// Verify long agent loops can compact more than 6 times without hitting an arbitrary cap.
+	rs := &routerStreamer{
+		onMain: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+			if call <= 16 {
+				promptTok := 300
+				if call%2 == 0 {
+					promptTok = 850 // trigger sync compaction on turns 2, 4, 6, 8, 10, 12, 14, 16
+				}
+				return toolRoundEvents(fmt.Sprintf("c%d", call), "read_file", fmt.Sprintf(`{"path":"f%d.go"}`, call), promptTok), nil
+			}
+			return textEvents("finished long loop", "stop"), nil
+		},
+		onCompact: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: fmt.Sprintf("### Completed\n- Pass %d", call)},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 30, Output: 8}},
+				{Kind: llm.EventDone, StopReason: "stop"},
+			}, nil
+		},
+	}
+
+	cfg := RunConfig{
+		Model:         "test-model",
+		System:        "system",
+		Tools:         []Tool{verboseReadTool(2000)},
+		MaxTurns:      25,
+		ContextWindow: 1000,
+	}
+	res, err := Run(context.Background(), rs, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res.Stats.Compactions < 7 {
+		t.Fatalf("expected at least 7 compactions in long loop, got %d", res.Stats.Compactions)
+	}
+}
+
+func TestCompactionRetriesTransientErrorAndRecoversAfterCooldown(t *testing.T) {
+	prev := retryBaseDelay
+	retryBaseDelay = time.Millisecond
+	t.Cleanup(func() { retryBaseDelay = prev })
+
+	t.Run("transient_503_retried_and_succeeds", func(t *testing.T) {
+		var attempts int
+		rs := &routerStreamer{
+			onMain: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+				switch call {
+				case 1:
+					return toolRoundEvents("c1", "read_file", `{"path":"a.go"}`, 300), nil
+				case 2:
+					return toolRoundEvents("c2", "read_file", `{"path":"b.go"}`, 850), nil
+				default:
+					return textEvents("done", "stop"), nil
+				}
+			},
+			onCompact: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+				attempts++
+				if attempts < 3 {
+					return []llm.Event{{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 10}}}, &llm.HTTPError{StatusCode: 503, Body: "overloaded"}
+				}
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: "### Completed\n- Checked a.go"},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 40, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "stop"},
+				}, nil
+			},
+		}
+
+		cfg := RunConfig{
+			Model:         "test-model",
+			System:        "system",
+			Tools:         []Tool{verboseReadTool(2000)},
+			MaxTurns:      10,
+			ContextWindow: 1000,
+		}
+		res, err := Run(context.Background(), rs, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if res.Stats.Compactions != 1 || attempts != 3 {
+			t.Fatalf("expected compaction to succeed on 3rd retry attempt, compactions=%d attempts=%d", res.Stats.Compactions, attempts)
+		}
+		// Failed attempts' partial usage (10+10) + successful compaction (40+10) must all be accounted.
+		wantTotal := (300 + 20) + (850 + 20) + (10 + 10 + 40 + 10) + (10 + 2)
+		if res.Usage.Total() != wantTotal {
+			t.Fatalf("res.Usage.Total() = %d, want %d", res.Usage.Total(), wantTotal)
+		}
+	})
+
+	t.Run("cooldown_recovers_after_transient_outage", func(t *testing.T) {
+		rs := &routerStreamer{
+			onMain: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+				switch call {
+				case 1:
+					return toolRoundEvents("c1", "read_file", `{"path":"a.go"}`, 300), nil
+				case 2, 3, 4, 5, 6, 7:
+					// Turns 2 & 3 fail (entering 3-turn cooldown on turns 4, 5, 6), Turn 7 recovers!
+					return toolRoundEvents(fmt.Sprintf("c%d", call), "read_file", fmt.Sprintf(`{"path":"f%d.go"}`, call), 820), nil
+				default:
+					return textEvents("recovered", "stop"), nil
+				}
+			},
+			onCompact: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+				if call <= 2 {
+					return nil, errors.New("non-retryable compaction error")
+				}
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: "### Completed\n- Recovered compaction"},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 40, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "stop"},
+				}, nil
+			},
+		}
+
+		cfg := RunConfig{
+			Model:         "test-model",
+			System:        "system",
+			Tools:         []Tool{verboseReadTool(2000)},
+			MaxTurns:      15,
+			ContextWindow: 1000,
+		}
+		res, err := Run(context.Background(), rs, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if res.Stats.Compactions != 1 || rs.compactCalls != 3 {
+			t.Fatalf("expected cooldown recovery after 2 failures + 3 cooldown turns, got compactions=%d calls=%d", res.Stats.Compactions, rs.compactCalls)
+		}
+	})
+}
+
+func TestCompactionSkipsSmallZone2WithoutCountingFailure(t *testing.T) {
+	rs := &routerStreamer{
+		onMain: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+			switch call {
+			case 1:
+				return toolRoundEvents("c1", "read_file", `{"path":"tiny.go"}`, 300), nil
+			case 2:
+				// Zone 2 (c1) is tiny (~20 tokens < compactionMinZone2Tokens) -> skip without failure!
+				return toolRoundEvents("c2", "read_file", `{"path":"tiny2.go"}`, 820), nil
+			default:
+				return textEvents("done", "stop"), nil
+			}
+		},
+		onCompact: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+			return nil, errors.New("should not call compaction LLM when Zone 2 is below minimum token floor")
+		},
+	}
+
+	cfg := RunConfig{
+		Model:         "test-model",
+		System:        "system",
+		Tools:         []Tool{testTool{name: "read_file", schema: `{"type":"object","properties":{"path":{"type":"string"}}}`, out: "tiny"}},
+		MaxTurns:      10,
+		ContextWindow: 1000,
+	}
+	res, err := Run(context.Background(), rs, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if rs.compactCalls != 0 || res.Stats.Compactions != 0 {
+		t.Fatalf("expected 0 compaction calls for tiny Zone 2, got calls=%d compactions=%d", rs.compactCalls, res.Stats.Compactions)
+	}
+}
+
 func TestCompactionAsyncStaleSnapshotDiscarded(t *testing.T) {
 	c := newCompactionController(nil, RunConfig{ContextWindow: 1000}, 1, 0)
-	c.generation = 2 // already moved past generation 1
+	c.generation = 2
 
 	done := make(chan struct{})
 	close(done)
@@ -499,13 +687,14 @@ func TestCompactionAsyncStaleSnapshotDiscarded(t *testing.T) {
 		done:        done,
 		cancel:      func() {},
 		snapshotLen: 5,
-		generation:  1, // stale!
+		generation:  1,
 		res: compactionCallResult{
-			rebuilt:     []llm.Message{llm.TextMessage("user", "frozen"), buildCompactionSummaryMessage("stale")},
-			frozenEnd:   1,
-			compressEnd: 3,
-			beforeEst:   500,
-			afterEst:    100,
+			rebuilt:       []llm.Message{llm.TextMessage("user", "frozen"), llm.TextMessage("assistant", compactionAckText), buildCompactionSummaryMessage("stale")},
+			frozenEnd:     1,
+			compressEnd:   3,
+			insertedCount: 2,
+			beforeEst:     500,
+			afterEst:      100,
 		},
 	}
 
@@ -515,10 +704,12 @@ func TestCompactionAsyncStaleSnapshotDiscarded(t *testing.T) {
 		llm.TextMessage("user", "u1"),
 	}
 	var reads []InlineRead
+	var compactedReads []CompactedRead
+	var compactedPages []ReadPage
 	logged := len(msgs)
 	stats := Stats{}
 
-	applied := c.tryApplyPending(&msgs, &reads, &logged, &stats)
+	applied := c.tryApplyPending(&msgs, &reads, &compactedReads, &compactedPages, &logged, &stats)
 	if applied.applied {
 		t.Fatalf("expected stale async compaction to be discarded")
 	}
@@ -540,10 +731,8 @@ func TestCompactionCancellationSafetyNoGoroutineLeak(t *testing.T) {
 			case 1:
 				return toolRoundEvents("c1", "read_file", `{"path":"a.go"}`, 300), nil
 			case 2:
-				// Triggers async compaction at 65%
 				return toolRoundEvents("c2", "read_file", `{"path":"b.go"}`, 650), nil
 			default:
-				// Wait for async compaction to be active, then cancel parent ctx
 				<-compactEntered
 				cancel()
 				return nil, ctx.Err()
@@ -553,7 +742,6 @@ func TestCompactionCancellationSafetyNoGoroutineLeak(t *testing.T) {
 			defer compactExited.Store(true)
 			close(compactEntered)
 			<-ctx.Done()
-			// Emit partial usage before returning ctx.Err() to verify usage accounting on cancel.
 			return []llm.Event{
 				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 77, Output: 5}},
 			}, ctx.Err()
@@ -574,7 +762,6 @@ func TestCompactionCancellationSafetyNoGoroutineLeak(t *testing.T) {
 	if !compactExited.Load() {
 		t.Fatalf("async compaction goroutine was still running after Run returned (goroutine leak!)")
 	}
-	// Main turn 1 (300+20) + turn 2 (650+20) + partial compaction usage (77+5) = 1072
 	wantTotal := 320 + 670 + 82
 	if res.Usage.Total() != wantTotal {
 		t.Fatalf("res.Usage.Total() = %d, want %d (partial canceled compaction usage must be accounted)", res.Usage.Total(), wantTotal)
@@ -582,6 +769,10 @@ func TestCompactionCancellationSafetyNoGoroutineLeak(t *testing.T) {
 }
 
 func TestCompactionFailureAndNonShrinkingFallbackToLimitReminder(t *testing.T) {
+	prev := retryBaseDelay
+	retryBaseDelay = time.Millisecond
+	t.Cleanup(func() { retryBaseDelay = prev })
+
 	t.Run("compaction_error_falls_back_to_limit_reminder", func(t *testing.T) {
 		rs := &routerStreamer{
 			onMain: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
@@ -616,8 +807,8 @@ func TestCompactionFailureAndNonShrinkingFallbackToLimitReminder(t *testing.T) {
 		if res.Stats.Compactions != 0 {
 			t.Fatalf("expected 0 compactions on error, got %d", res.Stats.Compactions)
 		}
-		if !res.Stats.LimitReminderFired {
-			t.Fatalf("expected LimitReminderFired=true fallback when compaction fails at 92%%")
+		if !res.Stats.LimitReminderFired || res.Stats.StopReason != StopReasonContextWindow {
+			t.Fatalf("expected LimitReminderFired=true StopReason=context_window fallback, got fired=%v reason=%q", res.Stats.LimitReminderFired, res.Stats.StopReason)
 		}
 	})
 
@@ -629,13 +820,10 @@ func TestCompactionFailureAndNonShrinkingFallbackToLimitReminder(t *testing.T) {
 				case 1:
 					return toolRoundEvents("c1", "read_file", `{"path":"a.go"}`, 300), nil
 				case 2:
-					// 82%: attempt 1 fails shrinkage check
 					return toolRoundEvents("c2", "read_file", `{"path":"b.go"}`, 820), nil
 				case 3:
-					// 85%: attempt 2 fails shrinkage check -> circuit breaker trips!
 					return toolRoundEvents("c3", "read_file", `{"path":"c.go"}`, 850), nil
 				case 4:
-					// 92%: circuit breaker is open -> must NOT call compaction again; fires limit reminder!
 					return toolRoundEvents("c4", "read_file", `{"path":"d.go"}`, 920), nil
 				default:
 					return textEvents("done after breaker", "stop"), nil
@@ -667,8 +855,8 @@ func TestCompactionFailureAndNonShrinkingFallbackToLimitReminder(t *testing.T) {
 		if rs.compactCalls != compactionMaxConsecutiveFailures {
 			t.Fatalf("expected circuit breaker to stop after %d failed calls, got %d", compactionMaxConsecutiveFailures, rs.compactCalls)
 		}
-		if !res.Stats.LimitReminderFired {
-			t.Fatalf("expected fallback to LimitReminderFired=true")
+		if !res.Stats.LimitReminderFired || res.Stats.StopReason != StopReasonContextWindow {
+			t.Fatalf("expected fallback to LimitReminderFired=true StopReason=context_window, got %+v", res.Stats)
 		}
 	})
 
@@ -677,7 +865,6 @@ func TestCompactionFailureAndNonShrinkingFallbackToLimitReminder(t *testing.T) {
 			onMain: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
 				switch call {
 				case 1:
-					// Only 1 round total -> cannot partition into Zone 2 + Zone 3
 					return toolRoundEvents("c1", "read_file", `{"path":"a.go"}`, 920), nil
 				default:
 					return textEvents("done", "stop"), nil
@@ -702,8 +889,8 @@ func TestCompactionFailureAndNonShrinkingFallbackToLimitReminder(t *testing.T) {
 		if rs.compactCalls != 0 {
 			t.Fatalf("expected 0 compaction calls with only 1 round, got %d", rs.compactCalls)
 		}
-		if !res.Stats.LimitReminderFired {
-			t.Fatalf("expected LimitReminderFired=true fallback with 1 round at 92%%")
+		if !res.Stats.LimitReminderFired || res.Stats.StopReason != StopReasonContextWindow {
+			t.Fatalf("expected LimitReminderFired=true StopReason=context_window fallback with 1 round at 92%%")
 		}
 	})
 }
@@ -744,10 +931,6 @@ func TestCompactionUsageAccounting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
-	// Turn 1: in=300, out=20
-	// Turn 2: in=850, out=20
-	// Compact: in=120, cw=30, out=40
-	// Turn 3: in=100, cr=200, out=25
 	want := llm.Usage{
 		UncachedInput: 300 + 850 + 120 + 100,
 		CacheRead:     200,
@@ -759,10 +942,89 @@ func TestCompactionUsageAccounting(t *testing.T) {
 	}
 }
 
+func TestCompactionRunsOnFormatRetryAtHardThresholdAndDrainsCheckpointUsage(t *testing.T) {
+	var checkpoints []TurnCheckpoint
+	rs := &routerStreamer{
+		onMain: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+			switch call {
+			case 1:
+				return toolRoundEvents("c1", "read_file", `{"path":"a.go"}`, 300), nil
+			case 2:
+				return toolRoundEvents("c2", "read_file", `{"path":"b.go"}`, 500), nil
+			case 3:
+				// Final reply attempt fails schema at 85% -> format retry must trigger compaction
+				// AND checkpoint PriorUsage must include the compaction tokens!
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: "not-json"},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 850, Output: 15}},
+					{Kind: llm.EventDone, StopReason: "stop"},
+				}, nil
+			default:
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: `{"ok":true}`},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 200, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "stop"},
+				}, nil
+			}
+		},
+		onCompact: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: "### Completed\n- Checked a.go and b.go"},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 90, Output: 15}},
+				{Kind: llm.EventDone, StopReason: "stop"},
+			}, nil
+		},
+	}
+
+	cfg := RunConfig{
+		Model:         "test-model",
+		System:        "system",
+		Tools:         []Tool{verboseReadTool(2000)},
+		MaxTurns:      10,
+		ContextWindow: 1000,
+		Finish: func(text string) (json.RawMessage, error) {
+			if text == "not-json" {
+				return nil, errors.New("bad json")
+			}
+			return json.RawMessage(text), nil
+		},
+		OnCheckpoint: func(cp TurnCheckpoint) {
+			checkpoints = append(checkpoints, cp)
+		},
+	}
+	res, err := Run(context.Background(), rs, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res.Stats.Compactions != 1 || res.Stats.FormatRetries != 1 {
+		t.Fatalf("expected 1 compaction and 1 format retry, got %+v", res.Stats)
+	}
+	if len(checkpoints) < 3 {
+		t.Fatalf("expected at least 3 checkpoints, got %d", len(checkpoints))
+	}
+	// Checkpoint from turn 3 (format retry) must include compaction usage (90+15=105):
+	// turn1(320) + turn2(520) + turn3(865) + compact(105) = 1810
+	if got := checkpoints[2].PriorUsage.Total(); got != 1810 {
+		t.Fatalf("format-retry checkpoint PriorUsage.Total() = %d, want 1810", got)
+	}
+}
+
 func TestCompactionCheckpointRoundTripAndInlineReadRemap(t *testing.T) {
 	prev := retryBaseDelay
 	retryBaseDelay = time.Millisecond
 	t.Cleanup(func() { retryBaseDelay = prev })
+
+	numberedFileTool := testTool{
+		name:   "read_file",
+		schema: `{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}`,
+		out: "a.go (lines 1-20 of 20)\n" + func() string {
+			var sb strings.Builder
+			for i := 1; i <= 20; i++ {
+				fmt.Fprintf(&sb, "%5d  func line%d() { /* verbose code line for compaction test */ }\n", i, i)
+			}
+			return sb.String()
+		}(),
+	}
 
 	initial := []llm.Part{
 		{Kind: llm.PartText, Text: "L1 repo rules", Cache: true},
@@ -780,7 +1042,6 @@ func TestCompactionCheckpointRoundTripAndInlineReadRemap(t *testing.T) {
 			case 2:
 				return toolRoundEvents("c2", "read_file", `{"path":"b.go"}`, 400), nil
 			case 3:
-				// Triggers sync compaction (3 rounds -> compacts c1, keeps c2 & c3)
 				return toolRoundEvents("c3", "read_file", `{"path":"c.go"}`, 850), nil
 			default:
 				return nil, &llm.HTTPError{StatusCode: 503, Body: "temporary"}
@@ -799,7 +1060,7 @@ func TestCompactionCheckpointRoundTripAndInlineReadRemap(t *testing.T) {
 		Model:           "claude-sonnet-4-5",
 		CheckpointModel: "anthropic/claude-sonnet-4-5",
 		System:          "system",
-		Tools:           []Tool{verboseReadTool(2000)},
+		Tools:           []Tool{numberedFileTool},
 		MaxTurns:        10,
 		ContextWindow:   1000,
 		OnCheckpoint: func(cp TurnCheckpoint) {
@@ -822,18 +1083,22 @@ func TestCompactionCheckpointRoundTripAndInlineReadRemap(t *testing.T) {
 	if saved == nil || saved.CompletedTurns != 3 || saved.Compactions != 1 {
 		t.Fatalf("unexpected checkpoint: %+v", saved)
 	}
-	// Run 1 usage includes turns 1-3 + compaction call: (300+20)+(400+20)+(850+20)+(80+15) = 1705
+	if len(saved.CompactedReads) != 1 || saved.CompactedReads[0] != (CompactedRead{Path: "a.go", First: 1, Last: 20}) {
+		t.Fatalf("expected Zone 2 read provenance for a.go:1-20 in checkpoint, got %+v", saved.CompactedReads)
+	}
 	if res1.Usage.Total() != 1705 || saved.PriorUsage.Total() != 1705 {
 		t.Fatalf("run1 usage=%d checkpoint prior=%d, want 1705", res1.Usage.Total(), saved.PriorUsage.Total())
 	}
 
-	// Run 2: Resume from checkpoint, run one more round at 85% to trigger a SECOND compaction
-	// that folds the previous summary + c2, keeping Zone 1 byte-identical!
+	// Run 2: Resume from checkpoint, execute 2 more rounds so a second compaction folds
+	// the previous summary + earlier rounds while keeping Zone 1 byte-identical!
 	run2 := &routerStreamer{
 		onMain: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
 			switch call {
 			case 1:
-				return toolRoundEvents("c4", "read_file", `{"path":"d.go"}`, 850), nil
+				return toolRoundEvents("c4", "read_file", `{"path":"d.go"}`, 500), nil
+			case 2:
+				return toolRoundEvents("c5", "read_file", `{"path":"e.go"}`, 850), nil
 			default:
 				return []llm.Event{
 					{Kind: llm.EventTextDelta, Text: "resumed done"},
@@ -843,12 +1108,14 @@ func TestCompactionCheckpointRoundTripAndInlineReadRemap(t *testing.T) {
 			}
 		},
 		onCompact: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
-			// Verify the previous summary was included in the compaction input XML!
 			if !strings.Contains(req.Messages[0].Parts[0].Text, compactionSummaryOpenTag) {
 				return nil, errors.New("expected prior summary in second compaction input")
 			}
+			if strings.Contains(req.Messages[0].Parts[0].Text, compactionAckText) {
+				return nil, errors.New("synthetic assistant ack should be omitted from compaction input XML")
+			}
 			return []llm.Event{
-				{Kind: llm.EventTextDelta, Text: "### Completed\n- Checked a.go and b.go"},
+				{Kind: llm.EventTextDelta, Text: "### Completed\n- Checked a.go through d.go"},
 				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 60, Output: 14}},
 				{Kind: llm.EventDone, StopReason: "stop"},
 			}, nil
@@ -859,7 +1126,7 @@ func TestCompactionCheckpointRoundTripAndInlineReadRemap(t *testing.T) {
 		Model:           "claude-sonnet-4-5",
 		CheckpointModel: "anthropic/claude-sonnet-4-5",
 		System:          "system",
-		Tools:           []Tool{verboseReadTool(2000)},
+		Tools:           []Tool{numberedFileTool},
 		MaxTurns:        10,
 		ContextWindow:   1000,
 		Resume:          saved,
@@ -871,26 +1138,202 @@ func TestCompactionCheckpointRoundTripAndInlineReadRemap(t *testing.T) {
 	if res2.Stats.Compactions != 2 {
 		t.Fatalf("expected cumulative Compactions=2 across resume, got %d", res2.Stats.Compactions)
 	}
-	// Run 2 delta usage: turn 4 (850+20) + compact 2 (60+14) + turn 5 (100+20) = 1064
-	if res2.Usage.Total() != 1064 {
-		t.Fatalf("run2 delta usage = %d, want 1064", res2.Usage.Total())
+	// Run 2 delta usage: turn 4 (500+20) + turn 5 (850+20) + compact 2 (60+14) + turn 6 (100+20) = 1584
+	if res2.Usage.Total() != 1584 {
+		t.Fatalf("run2 delta usage = %d, want 1584", res2.Usage.Total())
 	}
-	if got := prefixFingerprint(t, run2.mainReqs[1].Messages[:1]); got != wantPrefix {
+	assertStrictRoleAlternation(t, run2.mainReqs[2].Messages)
+	if got := prefixFingerprint(t, run2.mainReqs[2].Messages[:1]); got != wantPrefix {
 		t.Fatalf("Zone 1 prefix mutated across checkpoint resume + 2nd compaction")
 	}
 
-	// Also verify remapInlineReads shifts Zone 3 indices and drops Zone 2 indices cleanly.
+	// Verify remapInlineReads shifts Zone 3 indices by insertedCount=2 and drops Zone 2 indices.
 	remapped := remapInlineReads([]InlineRead{
 		{Message: 0, CallID: "frozen"},
 		{Message: 2, CallID: "compacted"},
 		{Message: 4, CallID: "kept-1"},
 		{Message: 6, CallID: "kept-2"},
-	}, 1, 3)
+	}, 1, 3, 2)
 	if len(remapped) != 3 {
 		t.Fatalf("expected 3 remapped reads, got %+v", remapped)
 	}
-	if remapped[0].Message != 0 || remapped[1].Message != 3 || remapped[2].Message != 5 {
+	if remapped[0].Message != 0 || remapped[1].Message != 4 || remapped[2].Message != 6 {
 		t.Fatalf("unexpected remapped message indices: %+v", remapped)
+	}
+}
+
+func TestBuildCompactionContextXMLWellFormedAndWithinBudget(t *testing.T) {
+	// Mix 2-byte (Latin/Cyrillic) and 3-byte (CJK) UTF-8 across many messages.
+	msgs := []llm.Message{
+		buildCompactionSummaryMessage("prior summary kept"),
+	}
+	for i := 0; i < 12; i++ {
+		msgs = append(msgs,
+			llm.Message{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: fmt.Sprintf("id-%d", i), Name: "read_file", Args: json.RawMessage(`{"path":"pkg/file.go"}`)}}}},
+			llm.Message{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: fmt.Sprintf("id-%d", i), Content: strings.Repeat("Привет мир 你好世界 code line ", 40)}}}},
+		)
+	}
+
+	budget := 350
+	xml := buildCompactionContextXML(msgs, budget)
+	if !strings.HasPrefix(xml, "Compress the following") || !strings.Contains(xml, "<conversation_history>\n") || !strings.HasSuffix(xml, "</conversation_history>") {
+		t.Fatalf("XML outer framing broken: %q", xml)
+	}
+	if strings.Count(xml, "<message ") != strings.Count(xml, "</message>") {
+		t.Fatalf("unbalanced <message> tags: open=%d close=%d", strings.Count(xml, "<message "), strings.Count(xml, "</message>"))
+	}
+	if !strings.Contains(xml, "<omitted count=") {
+		t.Fatalf("expected <omitted> marker when dropping oldest messages for tight budget")
+	}
+	if !strings.Contains(xml, "prior summary kept") {
+		t.Fatalf("expected leading prior summary to be preserved when dropping middle messages")
+	}
+	if got := estimateTextTokens(xml); got > budget {
+		t.Fatalf("estimated XML tokens %d exceeded budget %d", got, budget)
+	}
+}
+
+func TestCompactionSanitizesDanglingDedupReceiptsInZone3(t *testing.T) {
+	fullRead := "a.go (lines 1-20 of 20)\n" + strings.Repeat("    1  some long source line content for dedup threshold\n", 12)
+	receiptA := "[Unchanged in context: a.go lines 1-20 (of 20 lines) are identical to the earlier read of lines 1-20 above.]\n"
+	receiptB := "[Unchanged in context: b.go lines 1-20 (of 20 lines) are identical to the earlier read of lines 1-20 above.]\n"
+
+	// Zone 1 holds an intact read of b.go; a.go was only in compacted Zone 2!
+	zone1 := []llm.Message{
+		llm.TextMessage("user", "task"),
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "z1", Name: "read_file", Args: json.RawMessage(`{"path":"b.go"}`)}}}},
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "z1", Content: strings.Replace(fullRead, "a.go", "b.go", 1)}}}},
+	}
+	zone3 := []llm.Message{
+		{Role: "assistant", Parts: []llm.Part{
+			{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "z3a", Name: "read_file", Args: json.RawMessage(`{"path":"a.go"}`)}},
+			{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "z3b", Name: "read_file", Args: json.RawMessage(`{"path":"b.go"}`)}},
+		}},
+		{Role: "user", Parts: []llm.Part{
+			{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "z3a", Content: receiptA}},
+			{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "z3b", Content: receiptB}},
+		}},
+	}
+
+	sanitized := sanitizeDanglingDedupReceipts(zone1, zone3)
+	gotA := sanitized[1].Parts[0].ToolResult.Content
+	gotB := sanitized[1].Parts[1].ToolResult.Content
+	if strings.Contains(gotA, "[Unchanged in context:") || !strings.Contains(gotA, "compacted into the summary above") {
+		t.Fatalf("expected dangling receipt for compacted a.go to be rewritten, got %q", gotA)
+	}
+	if gotB != receiptB {
+		t.Fatalf("expected surviving Zone 1 receipt for b.go to stay intact, got %q", gotB)
+	}
+	// Caller slice must not be mutated.
+	if zone3[1].Parts[0].ToolResult.Content != receiptA {
+		t.Fatalf("sanitizeDanglingDedupReceipts mutated input slice")
+	}
+}
+
+func TestCompactionRespectsAsyncSlotAdmission(t *testing.T) {
+	// When TryAcquireAsyncCompactionSlot returns nil (worker pool at max_concurrency),
+	// 60% soft threshold must NOT launch background compaction, while 80% hard threshold
+	// still runs synchronous compaction sequentially on the agent's own slot.
+	var tryCalls int
+	rs := &routerStreamer{
+		onMain: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+			switch call {
+			case 1:
+				return toolRoundEvents("c1", "read_file", `{"path":"a.go"}`, 300), nil
+			case 2:
+				// 65%: soft threshold denied by slot admission -> no async compaction!
+				return toolRoundEvents("c2", "read_file", `{"path":"b.go"}`, 650), nil
+			case 3:
+				// Verify no compaction has run yet before hard threshold.
+				if rsCompact := call; rsCompact == 3 {
+					// 85%: hard threshold -> runs synchronous compaction!
+					return toolRoundEvents("c3", "read_file", `{"path":"c.go"}`, 850), nil
+				}
+				return textEvents("done", "stop"), nil
+			default:
+				return textEvents("done", "stop"), nil
+			}
+		},
+		onCompact: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: "### Completed\n- Sync compaction only"},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 40, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "stop"},
+			}, nil
+		},
+	}
+
+	cfg := RunConfig{
+		Model:         "test-model",
+		System:        "system",
+		Tools:         []Tool{verboseReadTool(2000)},
+		MaxTurns:      10,
+		ContextWindow: 1000,
+		TryAcquireAsyncCompactionSlot: func() func() {
+			tryCalls++
+			return nil // pool full (e.g. max_concurrency == 1)
+		},
+	}
+	res, err := Run(context.Background(), rs, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if tryCalls != 1 {
+		t.Fatalf("expected TryAcquireAsyncCompactionSlot called once at 65%%, got %d", tryCalls)
+	}
+	if res.Stats.Compactions != 1 || rs.compactCalls != 1 {
+		t.Fatalf("expected 1 sync compaction at 85%% fallback, got compactions=%d calls=%d", res.Stats.Compactions, rs.compactCalls)
+	}
+}
+
+func TestCompactionCustomRatiosAndModelWindow(t *testing.T) {
+	// Verify Survey-style calibration (Soft=0.75, Hard=0.85, CompactionModelWindow=2000)
+	// does NOT trigger at 65% of ContextWindow, triggers sync at 86%, and passes
+	// CompactionModelWindow-scaled MaxTokens to the summarizer.
+	rs := &routerStreamer{
+		onMain: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+			switch call {
+			case 1:
+				return toolRoundEvents("c1", "read_file", `{"path":"a.go"}`, 300), nil
+			case 2:
+				// 65% < custom 75% soft ratio -> must NOT trigger compaction!
+				return toolRoundEvents("c2", "read_file", `{"path":"b.go"}`, 650), nil
+			case 3:
+				// 86% >= custom 85% hard ratio -> triggers sync compaction!
+				return toolRoundEvents("c3", "read_file", `{"path":"c.go"}`, 860), nil
+			default:
+				return textEvents("done", "stop"), nil
+			}
+		},
+		onCompact: func(ctx context.Context, call int, req llm.Request) ([]llm.Event, error) {
+			// CompactionModelWindow=4000 -> quarter=1000 (vs ContextWindow=1000 -> quarter=250)
+			if req.MaxTokens != 1000 {
+				return nil, fmt.Errorf("expected MaxTokens=1000 from CompactionModelWindow=4000, got %d", req.MaxTokens)
+			}
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: "### Completed\n- Checked a.go"},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 40, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "stop"},
+			}, nil
+		},
+	}
+
+	cfg := RunConfig{
+		Model:                 "test-model",
+		System:                "system",
+		Tools:                 []Tool{verboseReadTool(2000)},
+		MaxTurns:              10,
+		ContextWindow:         1000,
+		CompactionModelWindow: 4000,
+		CompactionSoftRatio:   0.75,
+		CompactionHardRatio:   0.85,
+	}
+	res, err := Run(context.Background(), rs, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res.Stats.Compactions != 1 || rs.compactCalls != 1 {
+		t.Fatalf("expected exactly 1 compaction at 86%%, got compactions=%d calls=%d", res.Stats.Compactions, rs.compactCalls)
 	}
 }
 
@@ -929,6 +1372,11 @@ func TestCleanCompactionSummary(t *testing.T) {
 			name: "literal_think_tag_in_inline_code_preserved",
 			in:   "### Tool Conclusions\n- Checked `stripThinkTags` handling of `<think>` and `</think>`",
 			want: "### Tool Conclusions\n- Checked `stripThinkTags` handling of `<think>` and `</think>`",
+		},
+		{
+			name: "literal_inline_think_tag_in_prose_preserved",
+			in:   "### Tool Conclusions\n- Parser handles <think> and </think> markers in prose without dropping text",
+			want: "### Tool Conclusions\n- Parser handles <think> and </think> markers in prose without dropping text",
 		},
 	}
 	for _, tc := range cases {

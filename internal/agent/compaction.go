@@ -2,8 +2,11 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -13,16 +16,20 @@ import (
 )
 
 const (
-	compactionSoftRatio              = 0.60
-	compactionHardRatio              = 0.80
+	compactionDefaultSoftRatio       = 0.60
+	compactionDefaultHardRatio       = 0.80
 	compactionKeepRecent             = 2
-	compactionMaxSuccessful          = 6
 	compactionMaxConsecutiveFailures = 2
+	compactionFailureCooldownTurns   = 3
+	compactionMinZone2Tokens         = 100
+	compactionLargeZone2Tokens       = 500
 	compactionMinSummaryPercent      = 85
 	compactionDefaultSummaryTokens   = 2048
 	compactionPerPartInputCap        = 12000
+	compactionMinPartInputCap        = 256
 	compactionSummaryOpenTag         = "<previous_review_summary>"
 	compactionSummaryCloseTag        = "</previous_review_summary>"
+	compactionAckText                = "Understood. Continuing the review from the compacted working memory."
 )
 
 var (
@@ -93,6 +100,18 @@ func estimateMessagesTokens(msgs []llm.Message) int {
 	return total
 }
 
+func isCompactionAckMsg(m llm.Message) bool {
+	return m.Role == "assistant" && len(m.Parts) == 1 && m.Parts[0].Kind == llm.PartText && m.Parts[0].Text == compactionAckText
+}
+
+func isCompactionSummaryMsg(m llm.Message) bool {
+	return m.Role == "user" && len(m.Parts) == 1 && m.Parts[0].Kind == llm.PartText && strings.HasPrefix(m.Parts[0].Text, compactionSummaryOpenTag)
+}
+
+func isCompactionBridge(messages []llm.Message, idx int) bool {
+	return idx+1 < len(messages) && isCompactionAckMsg(messages[idx]) && isCompactionSummaryMsg(messages[idx+1])
+}
+
 // frozenPrefixLen returns the exclusive end index of Zone 1 (the immutable
 // frozen prefix). Zone 1 always covers the entire pre-seeded history (such as
 // Survey + Survey tail cache breakpoint), the initial user task message (which
@@ -126,13 +145,22 @@ type compactionPartition struct {
 }
 
 type messageRound struct {
-	start int // inclusive index (always an assistant message)
+	start int // inclusive index (always a real assistant turn)
 	end   int // exclusive index (includes all following non-assistant messages)
 }
 
 func collectRounds(messages []llm.Message, start int) []messageRound {
 	var rounds []messageRound
-	for i := start; i < len(messages); {
+	i := start
+	// Skip any prior compaction bridge (synthetic assistant ack + summary user)
+	// or bare summary user message at the start of Zone 2 so they are folded
+	// into the next compaction rather than counted as an independent round.
+	if i < len(messages) && isCompactionBridge(messages, i) {
+		i += 2
+	} else if i < len(messages) && isCompactionSummaryMsg(messages[i]) {
+		i++
+	}
+	for i < len(messages) {
 		if messages[i].Role != "assistant" {
 			i++
 			continue
@@ -152,8 +180,8 @@ func collectRounds(messages []llm.Message, start int) []messageRound {
 //   - Zone 2: messages[frozenEnd:compressEnd] (intermediate rounds to summarize)
 //   - Zone 3: messages[compressEnd:] (K most recent complete rounds)
 //
-// It requires at least two complete rounds after frozenEnd so at least one
-// round is compacted and at least one recent complete round is preserved.
+// It requires at least two complete real rounds after frozenEnd and enough
+// tokens in Zone 2 so compaction can meaningfully reduce context size.
 func partitionForCompaction(messages []llm.Message, frozenEnd, keepRecent, contextWindow int) (compactionPartition, bool) {
 	if frozenEnd < 0 || frozenEnd >= len(messages) {
 		return compactionPartition{}, false
@@ -180,6 +208,9 @@ func partitionForCompaction(messages []llm.Message, frozenEnd, keepRecent, conte
 
 	compressEnd := rounds[len(rounds)-keep].start
 	if compressEnd <= frozenEnd || compressEnd >= len(messages) {
+		return compactionPartition{}, false
+	}
+	if estimateMessagesTokens(messages[frozenEnd:compressEnd]) < compactionMinZone2Tokens {
 		return compactionPartition{}, false
 	}
 	if !hasValidToolPairs(messages[compressEnd:]) {
@@ -226,53 +257,147 @@ func buildCompactionSummaryMessage(summary string) llm.Message {
 	return llm.TextMessage("user", body)
 }
 
-func buildCompactionContextXML(msgs []llm.Message, maxInputTokens int) string {
+func buildZone2Insertion(zone1 []llm.Message, summary string) []llm.Message {
+	summaryMsg := buildCompactionSummaryMessage(summary)
+	// Preserve strict role alternation (important for Anthropic Messages API)
+	// without mutating any message inside Zone 1: when Zone 1 ends with a user
+	// message, insert a minimal non-cached assistant bridge before the new
+	// summary user message.
+	if len(zone1) > 0 && zone1[len(zone1)-1].Role == "user" {
+		return []llm.Message{
+			llm.TextMessage("assistant", compactionAckText),
+			summaryMsg,
+		}
+	}
+	return []llm.Message{summaryMsg}
+}
+
+func renderSingleCompactionMessageXML(id int, m llm.Message, perPartCap int) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "<message id=\"%d\" role=\"%s\">\n", id, m.Role)
+	for _, p := range m.Parts {
+		switch p.Kind {
+		case llm.PartText:
+			if strings.TrimSpace(p.Text) == "" {
+				continue
+			}
+			sb.WriteString("  <text>\n")
+			sb.WriteString(compactText(p.Text, perPartCap))
+			sb.WriteString("\n  </text>\n")
+		case llm.PartToolUse:
+			if p.ToolUse == nil {
+				continue
+			}
+			args := compactText(string(p.ToolUse.Args), perPartCap)
+			fmt.Fprintf(&sb, "  <tool_use id=%q name=%q>%s</tool_use>\n", p.ToolUse.ID, p.ToolUse.Name, args)
+		case llm.PartToolResult:
+			if p.ToolResult == nil {
+				continue
+			}
+			content := compactText(p.ToolResult.Content, perPartCap)
+			fmt.Fprintf(&sb, "  <tool_result tool_use_id=%q is_error=\"%t\">\n%s\n  </tool_result>\n", p.ToolResult.ToolUseID, p.ToolResult.IsError, content)
+		}
+	}
+	sb.WriteString("</message>\n")
+	return sb.String()
+}
+
+func joinCompactionXMLBlocks(blocks []string, omitted int) string {
 	var sb strings.Builder
 	sb.WriteString("Compress the following earlier code review conversation history into the structured 5-dimension working-memory summary:\n\n")
 	sb.WriteString("<conversation_history>\n")
-
-	perPartCap := compactionPerPartInputCap
-	if maxInputTokens > 0 {
-		// Rough upper byte budget (~3 bytes/token to stay safe for mixed CJK/ASCII).
-		if budgetPerMsg := (maxInputTokens * 3) / max(1, len(msgs)); budgetPerMsg > 512 && budgetPerMsg < perPartCap {
-			perPartCap = budgetPerMsg
-		}
+	if omitted > 0 {
+		fmt.Fprintf(&sb, "<omitted count=\"%d\">earlier messages omitted to fit compaction input budget</omitted>\n", omitted)
 	}
-
-	for i, m := range msgs {
-		fmt.Fprintf(&sb, "<message id=\"%d\" role=\"%s\">\n", i, m.Role)
-		for _, p := range m.Parts {
-			switch p.Kind {
-			case llm.PartText:
-				if strings.TrimSpace(p.Text) == "" {
-					continue
-				}
-				sb.WriteString("  <text>\n")
-				sb.WriteString(compactText(p.Text, perPartCap))
-				sb.WriteString("\n  </text>\n")
-			case llm.PartToolUse:
-				if p.ToolUse == nil {
-					continue
-				}
-				args := compactText(string(p.ToolUse.Args), perPartCap)
-				fmt.Fprintf(&sb, "  <tool_use id=%q name=%q>%s</tool_use>\n", p.ToolUse.ID, p.ToolUse.Name, args)
-			case llm.PartToolResult:
-				if p.ToolResult == nil {
-					continue
-				}
-				content := compactText(p.ToolResult.Content, perPartCap)
-				fmt.Fprintf(&sb, "  <tool_result tool_use_id=%q is_error=\"%t\">\n%s\n  </tool_result>\n", p.ToolResult.ToolUseID, p.ToolResult.IsError, content)
-			}
-		}
-		sb.WriteString("</message>\n")
+	for _, b := range blocks {
+		sb.WriteString(b)
 	}
 	sb.WriteString("</conversation_history>")
+	return sb.String()
+}
 
-	out := sb.String()
-	if maxInputTokens > 0 && estimateTextTokens(out) > maxInputTokens {
-		// Trim safely to fit within the summarizer's context budget.
-		maxBytes := max(512, maxInputTokens*3)
-		out = compactText(out, maxBytes)
+// buildCompactionContextXML renders msgs into well-formed <message> XML blocks
+// bounded to maxInputTokens without ever slicing mid-tag or splitting UTF-8.
+func buildCompactionContextXML(msgs []llm.Message, maxInputTokens int) string {
+	// Filter out synthetic assistant bridge ack messages.
+	filtered := make([]llm.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if isCompactionAckMsg(m) {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+
+	perPartCap := compactionPerPartInputCap
+	if maxInputTokens > 0 && len(filtered) > 0 {
+		if est := (maxInputTokens * 3) / len(filtered); est < perPartCap {
+			perPartCap = max(compactionMinPartInputCap, est)
+		}
+	}
+
+	renderAll := func(capBytes int) []string {
+		blocks := make([]string, len(filtered))
+		for i, m := range filtered {
+			blocks[i] = renderSingleCompactionMessageXML(i, m, capBytes)
+		}
+		return blocks
+	}
+
+	blocks := renderAll(perPartCap)
+	out := joinCompactionXMLBlocks(blocks, 0)
+	if maxInputTokens <= 0 || estimateTextTokens(out) <= maxInputTokens {
+		return out
+	}
+
+	// Iteratively tighten per-part caps while preserving all messages and valid XML.
+	for perPartCap > compactionMinPartInputCap {
+		perPartCap = max(compactionMinPartInputCap, perPartCap/2)
+		blocks = renderAll(perPartCap)
+		out = joinCompactionXMLBlocks(blocks, 0)
+		if estimateTextTokens(out) <= maxInputTokens {
+			return out
+		}
+	}
+
+	// Still over budget: preserve any leading prior summary and the newest messages,
+	// dropping oldest middle messages whole with an explicit <omitted> marker.
+	var head []string
+	body := blocks
+	if len(filtered) > 0 && isCompactionSummaryMsg(filtered[0]) {
+		head = blocks[:1]
+		body = blocks[1:]
+	}
+	omitted := 0
+	for len(body) > 1 {
+		body = body[1:]
+		omitted++
+		kept := make([]string, 0, len(head)+len(body))
+		kept = append(kept, head...)
+		kept = append(kept, body...)
+		out = joinCompactionXMLBlocks(kept, omitted)
+		if estimateTextTokens(out) <= maxInputTokens {
+			return out
+		}
+	}
+
+	// Final fallback for extreme tiny budgets: tighten cap further on the remaining
+	// message(s) while keeping tags intact.
+	keptMsgs := make([]llm.Message, 0, 2)
+	if len(head) > 0 {
+		keptMsgs = append(keptMsgs, filtered[0])
+	}
+	if len(filtered) > 0 && (len(head) == 0 || len(filtered) > 1) {
+		keptMsgs = append(keptMsgs, filtered[len(filtered)-1])
+	}
+	for capBytes := compactionMinPartInputCap / 2; capBytes >= 32; capBytes /= 2 {
+		tiny := make([]string, len(keptMsgs))
+		for i, m := range keptMsgs {
+			tiny[i] = renderSingleCompactionMessageXML(i, m, capBytes)
+		}
+		out = joinCompactionXMLBlocks(tiny, omitted)
+		if estimateTextTokens(out) <= maxInputTokens {
+			return out
+		}
 	}
 	return out
 }
@@ -302,13 +427,34 @@ func unwrapOuterMarkdownFence(text string) string {
 		return trimmed
 	}
 	body := strings.TrimSuffix(rest, fence)
-	// Ensure no intermediate closing fence splits this into multiple blocks.
 	if strings.Contains(body, "\n"+fence) {
 		return trimmed
 	}
 	return strings.TrimSpace(body)
 }
 
+func isAtLineStart(text string, pos int) bool {
+	if pos == 0 {
+		return true
+	}
+	i := pos - 1
+	for i >= 0 && (text[i] == ' ' || text[i] == '\t') {
+		i--
+	}
+	return i < 0 || text[i] == '\n'
+}
+
+func isLineEndAfter(text string, end int) bool {
+	i := end
+	for i < len(text) && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r') {
+		i++
+	}
+	return i >= len(text) || text[i] == '\n'
+}
+
+// stripThinkTags removes reasoning <think>...</think> blocks emitted by
+// OpenAI-compatible gateways while preserving literal inline <think> / </think>
+// mentions inside prose, inline code spans, and fenced code blocks.
 func stripThinkTags(text string) (string, bool) {
 	if !strings.Contains(text, "<think>") && !strings.Contains(text, "</think>") {
 		return text, true
@@ -320,7 +466,6 @@ func stripThinkTags(text string) (string, bool) {
 	fenceChar := byte(0)
 	inCodeSpan := false
 	for pos < len(text) {
-		// Track fenced code blocks at line starts when outside <think>.
 		if depth == 0 && !inCodeSpan && (pos == 0 || text[pos-1] == '\n') {
 			if !inFence && (strings.HasPrefix(text[pos:], "```") || strings.HasPrefix(text[pos:], "~~~")) {
 				inFence = true
@@ -367,25 +512,26 @@ func stripThinkTags(text string) (string, bool) {
 			pos++
 			continue
 		}
-		if strings.HasPrefix(text[pos:], "<think>") {
+		if strings.HasPrefix(text[pos:], "<think>") && (depth > 0 || isAtLineStart(text, pos)) {
 			depth++
 			pos += len("<think>")
 			continue
 		}
 		if strings.HasPrefix(text[pos:], "</think>") {
-			if depth == 0 {
-				// Only treat a leading unmatched </think> (before any markdown heading)
-				// as gateway-stripped opening reasoning; otherwise keep literal text.
-				if !strings.Contains(out.String(), "### ") {
-					out.Reset()
-				} else {
-					out.WriteString("</think>")
-				}
-			} else {
+			after := pos + len("</think>")
+			if depth > 0 {
 				depth--
+				pos = after
+				continue
 			}
-			pos += len("</think>")
-			continue
+			// Only treat an unmatched </think> as a gateway-stripped opening tag
+			// when it closes a leading reasoning block before any markdown heading
+			// and terminates its line.
+			if isLineEndAfter(text, after) && !strings.Contains(out.String(), "### ") {
+				out.Reset()
+				pos = after
+				continue
+			}
 		}
 		if depth == 0 {
 			out.WriteByte(text[pos])
@@ -407,27 +553,294 @@ func cleanCompactionSummary(raw string) string {
 	return unwrapOuterMarkdownFence(s)
 }
 
+const unchangedReceiptPrefix = "[Unchanged in context: "
+
+func parseDedupReceiptLine(line string) (toolName, prefix string, first, last, total int, ok bool) {
+	if !strings.HasPrefix(line, unchangedReceiptPrefix) {
+		return "", "", 0, 0, 0, false
+	}
+	rest := strings.TrimPrefix(line, unchangedReceiptPrefix)
+	idx := strings.Index(rest, " lines ")
+	if idx <= 0 {
+		return "", "", 0, 0, 0, false
+	}
+	prefix = rest[:idx]
+	toolName = "read_file"
+	if strings.HasPrefix(prefix, baseVersionPrefix) {
+		toolName = "read_base_file"
+	}
+	afterLines := rest[idx+len(" lines "):]
+	rangeStr, afterOf, hasOf := strings.Cut(afterLines, " (of ")
+	if !hasOf {
+		return "", "", 0, 0, 0, false
+	}
+	firstStr, lastStr, hasDash := strings.Cut(rangeStr, "-")
+	if !hasDash {
+		return "", "", 0, 0, 0, false
+	}
+	totalStr, _, hasLinesEnd := strings.Cut(afterOf, " lines) are identical to the earlier read of lines ")
+	if !hasLinesEnd {
+		return "", "", 0, 0, 0, false
+	}
+	f, err1 := strconv.Atoi(firstStr)
+	l, err2 := strconv.Atoi(lastStr)
+	tot, err3 := strconv.Atoi(totalStr)
+	if err1 != nil || err2 != nil || err3 != nil || f < 1 || l < f || tot < l {
+		return "", "", 0, 0, 0, false
+	}
+	return toolName, prefix, f, l, tot, true
+}
+
+func rewriteDanglingReceiptSection(section string, surviving []contextReadWindow) (string, bool) {
+	trimmed := strings.TrimSpace(section)
+	toolName, prefix, first, last, total, ok := parseDedupReceiptLine(trimmed)
+	if !ok {
+		return section, false
+	}
+	for _, prev := range surviving {
+		if prev.tool == toolName && prev.prefix == prefix && prev.total == total && prev.first <= first && last <= prev.last {
+			return section, false
+		}
+	}
+	return fmt.Sprintf("[Earlier read of %s lines %d-%d (of %d lines) was compacted into the summary above; call %s again if you need the exact lines.]\n", prefix, first, last, total, toolName), true
+}
+
+// sanitizeDanglingDedupReceipts rewrites any "[Unchanged in context: ...]"
+// dedup receipt in zone3 whose referenced earlier read was removed with Zone 2
+// (and does not survive in zone1 or an earlier message in zone3).
+func sanitizeDanglingDedupReceipts(zone1, zone3 []llm.Message) []llm.Message {
+	surviving := collectContextReads(zone1)
+	type callMeta struct {
+		name    string
+		path    string
+		outline bool
+		batch   []batchReadItemArgs
+		valid   bool
+	}
+	callsByID := map[string]callMeta{}
+	out := make([]llm.Message, len(zone3))
+	copy(out, zone3)
+
+	for mi, msg := range out {
+		var clonedParts []llm.Part
+		for pi, p := range msg.Parts {
+			switch p.Kind {
+			case llm.PartToolUse:
+				if p.ToolUse == nil {
+					continue
+				}
+				switch {
+				case isSingleDedupReadTool(p.ToolUse.Name):
+					args, ok := parseReadCallArgs(p.ToolUse.Args)
+					callsByID[p.ToolUse.ID] = callMeta{name: p.ToolUse.Name, path: args.Path, outline: args.Outline, valid: ok}
+				case p.ToolUse.Name == "read_files":
+					args, ok := parseBatchReadCallArgs(p.ToolUse.Args)
+					callsByID[p.ToolUse.ID] = callMeta{name: "read_files", batch: args.Files, valid: ok}
+				}
+			case llm.PartToolResult:
+				if p.ToolResult == nil || p.ToolResult.IsError {
+					continue
+				}
+				c, ok := callsByID[p.ToolResult.ToolUseID]
+				if !ok || !c.valid {
+					continue
+				}
+				content := p.ToolResult.Content
+				if c.name == "read_files" {
+					sections, ok := splitBatchReadSections(content, len(c.batch))
+					if !ok {
+						continue
+					}
+					changed := false
+					var sb strings.Builder
+					for si, sec := range sections {
+						item := c.batch[si]
+						nextSec, replaced := rewriteDanglingReceiptSection(sec, surviving)
+						if replaced {
+							changed = true
+						} else if w, ok := extractReadWindow(effectiveReadToolName(item.Base), item.Path, item.Outline, sec); ok {
+							surviving = append(surviving, w)
+						}
+						fmt.Fprintf(&sb, "=== [%d/%d] ===\n%s", si+1, len(sections), nextSec)
+					}
+					if changed {
+						if clonedParts == nil {
+							clonedParts = slices.Clone(msg.Parts)
+						}
+						tr := *p.ToolResult
+						tr.Content = sb.String()
+						clonedParts[pi].ToolResult = &tr
+					}
+					continue
+				}
+				if nextContent, replaced := rewriteDanglingReceiptSection(content, surviving); replaced {
+					if clonedParts == nil {
+						clonedParts = slices.Clone(msg.Parts)
+					}
+					tr := *p.ToolResult
+					tr.Content = nextContent
+					clonedParts[pi].ToolResult = &tr
+				} else if w, ok := extractReadWindow(c.name, c.path, c.outline, content); ok {
+					surviving = append(surviving, w)
+				}
+			}
+		}
+		if clonedParts != nil {
+			out[mi].Parts = clonedParts
+		}
+	}
+	return out
+}
+
+func verifiedNumberedSpan(output string, first, last int) bool {
+	if first < 1 || last < first || strings.Contains(output, "[dependency fallback:") {
+		return false
+	}
+	// Verify both boundary lines are actually present in the numbered output.
+	firstPrefix := fmt.Sprintf("%5d  ", first)
+	lastPrefix := fmt.Sprintf("%5d  ", last)
+	hasFirst, hasLast := false, false
+	for line := range strings.Lines(output) {
+		if strings.HasPrefix(line, firstPrefix) {
+			hasFirst = true
+		}
+		if strings.HasPrefix(line, lastPrefix) {
+			hasLast = true
+		}
+		if hasFirst && hasLast {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUniqueCompactedRead(dst []CompactedRead, r CompactedRead) []CompactedRead {
+	for _, existing := range dst {
+		if existing.Path == r.Path && existing.First <= r.First && r.Last <= existing.Last {
+			return dst
+		}
+	}
+	return append(dst, r)
+}
+
+func appendUniqueCompactedPage(dst []ReadPage, p ReadPage) []ReadPage {
+	for _, existing := range dst {
+		if existing.Head == p.Head && existing.ID == p.ID && existing.Start <= p.Start && p.End <= existing.End {
+			return dst
+		}
+	}
+	return append(dst, p)
+}
+
+// extractZone2Provenance captures verified head-file reads, read_result pages,
+// and verified inline run_code read pages from Zone 2 before those messages
+// are compacted away so checkpointed recheck sessions never lose read evidence.
+func extractZone2Provenance(messages []llm.Message, frozenEnd, compressEnd int, inlineReads []InlineRead, tools []Tool, existingReads []CompactedRead, existingPages []ReadPage) ([]CompactedRead, []ReadPage) {
+	reads := existingReads
+	pages := existingPages
+	if frozenEnd < 0 || compressEnd > len(messages) || frozenEnd >= compressEnd {
+		return reads, pages
+	}
+
+	var outputs *OutputStore
+	if t := findTool(tools, "read_result"); t != nil {
+		outputs, _ = t.(*OutputStore)
+	}
+
+	callsByID := map[string]*llm.ToolUse{}
+	for _, msg := range messages[frozenEnd:compressEnd] {
+		for _, p := range msg.Parts {
+			switch p.Kind {
+			case llm.PartToolUse:
+				if p.ToolUse != nil && (p.ToolUse.Name == "read_file" || p.ToolUse.Name == "read_files" || p.ToolUse.Name == "read_result") {
+					callsByID[p.ToolUse.ID] = p.ToolUse
+				}
+			case llm.PartToolResult:
+				if p.ToolResult == nil || p.ToolResult.IsError {
+					continue
+				}
+				tu, ok := callsByID[p.ToolResult.ToolUseID]
+				if !ok {
+					continue
+				}
+				content := p.ToolResult.Content
+				switch tu.Name {
+				case "read_file":
+					if path, first, last, ok := HeadReadWindow(tu.Args, content); ok && verifiedNumberedSpan(content, first, last) {
+						reads = appendUniqueCompactedRead(reads, CompactedRead{Path: path, First: first, Last: last})
+					}
+				case "read_files":
+					for _, w := range BatchHeadReadWindows(tu.Args, content) {
+						if verifiedNumberedSpan(w.Output, w.First, w.Last) {
+							reads = appendUniqueCompactedRead(reads, CompactedRead{Path: w.Path, First: w.First, Last: w.Last})
+						}
+					}
+				case "read_result":
+					if outputs != nil {
+						if page, ok := outputs.DeliveredPage(tu.Args, content); ok && len(page.Windows) > 0 {
+							pages = appendUniqueCompactedPage(pages, page)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for _, r := range inlineReads {
+		if r.Message < frozenEnd || r.Message >= compressEnd || r.Message <= 0 || r.Message >= len(messages) || r.CallID == "" {
+			continue
+		}
+		request, response := messages[r.Message-1], messages[r.Message]
+		if request.Role != "assistant" || response.Role != "user" || r.Part < 0 || r.Part >= len(response.Parts) {
+			continue
+		}
+		calls := toolUses(request)
+		if r.Part >= len(calls) || calls[r.Part].Name != "run_code" || calls[r.Part].ID != r.CallID {
+			continue
+		}
+		p := response.Parts[r.Part]
+		res := p.ToolResult
+		if p.Kind != llm.PartToolResult || res == nil || res.IsError || res.ToolUseID != r.CallID || r.Page.Start != 0 || r.Page.End != len(res.Content) || sha256.Sum256([]byte(res.Content)) != r.Digest {
+			continue
+		}
+		if len(r.Page.Windows) > 0 {
+			pages = appendUniqueCompactedPage(pages, r.Page)
+		}
+	}
+
+	return reads, pages
+}
+
 type compactionCallResult struct {
-	rebuilt     []llm.Message
-	summary     string
-	beforeEst   int
-	afterEst    int
-	frozenEnd   int
-	compressEnd int
-	usage       llm.Usage
+	rebuilt       []llm.Message
+	summary       string
+	beforeEst     int
+	afterEst      int
+	frozenEnd     int
+	compressEnd   int
+	insertedCount int
+	usage         llm.Usage
+}
+
+func effectiveCompactionModelWindow(cfg RunConfig) int {
+	if cfg.CompactionModelWindow > 0 {
+		return cfg.CompactionModelWindow
+	}
+	return cfg.ContextWindow
 }
 
 func runCompactionCall(ctx context.Context, client Streamer, cfg RunConfig, snapshot []llm.Message, part compactionPartition) (compactionCallResult, error) {
 	sysPrompt := compactionSystemPrompt()
+	modelWindow := effectiveCompactionModelWindow(cfg)
 	summaryMaxTokens := compactionDefaultSummaryTokens
-	if cfg.ContextWindow > 0 {
-		if quarter := cfg.ContextWindow / 4; quarter < summaryMaxTokens {
+	if modelWindow > 0 {
+		if quarter := modelWindow / 4; quarter < summaryMaxTokens {
 			summaryMaxTokens = max(64, quarter)
 		}
 	}
 	inputTokenBudget := 0
-	if cfg.ContextWindow > 0 {
-		inputTokenBudget = int(float64(cfg.ContextWindow)*0.75) - estimateTextTokens(sysPrompt) - summaryMaxTokens
+	if modelWindow > 0 {
+		inputTokenBudget = int(float64(modelWindow)*0.75) - estimateTextTokens(sysPrompt) - summaryMaxTokens
 		if inputTokenBudget < 256 {
 			inputTokenBudget = 256
 		}
@@ -447,61 +860,69 @@ func runCompactionCall(ctx context.Context, client Streamer, cfg RunConfig, snap
 		IdleTimeout: cfg.IdleTimeout,
 	}
 
-	events, usage, err := consumeStream(ctx, client, req, nil)
+	events, retryUsage, err := callWithRetries(ctx, client, req, nil)
+	totalUsage := retryUsage
 	if err != nil {
-		return compactionCallResult{usage: usage}, fmt.Errorf("context compaction: %w", err)
+		return compactionCallResult{usage: totalUsage}, fmt.Errorf("context compaction: %w", err)
 	}
-	assistant, _, stopReason := assembleAssistant(events)
+	assistant, usage, stopReason := assembleAssistant(events)
+	totalUsage.Add(usage)
 	if truncatedStop(stopReason) {
-		return compactionCallResult{usage: usage}, fmt.Errorf("context compaction: summary truncated (%s)", stopReason)
+		return compactionCallResult{usage: totalUsage}, fmt.Errorf("context compaction: summary truncated (%s)", stopReason)
 	}
 	summary := cleanCompactionSummary(assistantText(assistant))
 	if summary == "" {
-		return compactionCallResult{usage: usage}, errors.New("context compaction: empty summary")
+		return compactionCallResult{usage: totalUsage}, errors.New("context compaction: empty summary")
 	}
 
-	summaryMsg := buildCompactionSummaryMessage(summary)
+	inserted := buildZone2Insertion(snapshot[:part.frozenEnd], summary)
 	zone2Tokens := estimateMessagesTokens(snapshot[part.frozenEnd:part.compressEnd])
-	summaryTokens := estimateMessageTokens(summaryMsg)
-	if zone2Tokens <= 0 || summaryTokens >= zone2Tokens || summaryTokens*100 > zone2Tokens*compactionMinSummaryPercent {
-		return compactionCallResult{usage: usage}, fmt.Errorf("context compaction: summary did not reduce middle zone (%d -> %d est tokens)", zone2Tokens, summaryTokens)
+	insertedTokens := estimateMessagesTokens(inserted)
+	if zone2Tokens <= 0 || insertedTokens >= zone2Tokens {
+		return compactionCallResult{usage: totalUsage}, fmt.Errorf("context compaction: summary did not reduce middle zone (%d -> %d est tokens)", zone2Tokens, insertedTokens)
 	}
+	if zone2Tokens >= compactionLargeZone2Tokens && insertedTokens*100 > zone2Tokens*compactionMinSummaryPercent {
+		return compactionCallResult{usage: totalUsage}, fmt.Errorf("context compaction: summary reduced large middle zone too little (%d -> %d est tokens)", zone2Tokens, insertedTokens)
+	}
+
+	zone3 := sanitizeDanglingDedupReceipts(snapshot[:part.frozenEnd], snapshot[part.compressEnd:])
 
 	// Build three-zone layout:
 	//   Zone 1: snapshot[:part.frozenEnd] copied untouched (byte-identical)
-	//   Zone 2: NEW user message containing the 5-dimension summary
-	//   Zone 3: snapshot[part.compressEnd:] (K recent complete rounds)
-	rebuilt := make([]llm.Message, 0, part.frozenEnd+1+(len(snapshot)-part.compressEnd))
+	//   Zone 2: synthetic bridge (if Zone 1 ended with user) + NEW user summary message
+	//   Zone 3: sanitized K recent complete rounds
+	rebuilt := make([]llm.Message, 0, part.frozenEnd+len(inserted)+len(zone3))
 	rebuilt = append(rebuilt, snapshot[:part.frozenEnd]...)
-	rebuilt = append(rebuilt, summaryMsg)
-	rebuilt = append(rebuilt, snapshot[part.compressEnd:]...)
+	rebuilt = append(rebuilt, inserted...)
+	rebuilt = append(rebuilt, zone3...)
 
 	if !hasValidToolPairs(rebuilt[part.frozenEnd:]) {
-		return compactionCallResult{usage: usage}, errors.New("context compaction: invalid tool call pairing after rebuild")
+		return compactionCallResult{usage: totalUsage}, errors.New("context compaction: invalid tool call pairing after rebuild")
 	}
 
 	beforeEst := estimateMessagesTokens(snapshot)
 	afterEst := estimateMessagesTokens(rebuilt)
 	if afterEst >= beforeEst {
-		return compactionCallResult{usage: usage}, fmt.Errorf("context compaction: rebuilt context did not shrink (%d -> %d est tokens)", beforeEst, afterEst)
+		return compactionCallResult{usage: totalUsage}, fmt.Errorf("context compaction: rebuilt context did not shrink (%d -> %d est tokens)", beforeEst, afterEst)
 	}
 
 	return compactionCallResult{
-		rebuilt:     rebuilt,
-		summary:     summary,
-		beforeEst:   beforeEst,
-		afterEst:    afterEst,
-		frozenEnd:   part.frozenEnd,
-		compressEnd: part.compressEnd,
-		usage:       usage,
+		rebuilt:       rebuilt,
+		summary:       summary,
+		beforeEst:     beforeEst,
+		afterEst:      afterEst,
+		frozenEnd:     part.frozenEnd,
+		compressEnd:   part.compressEnd,
+		insertedCount: len(inserted),
+		usage:         totalUsage,
 	}, nil
 }
 
-func remapInlineReads(reads []InlineRead, frozenEnd, compressEnd int) []InlineRead {
+func remapInlineReads(reads []InlineRead, frozenEnd, compressEnd, insertedCount int) []InlineRead {
 	if len(reads) == 0 {
 		return reads
 	}
-	delta := (frozenEnd + 1) - compressEnd
+	delta := (frozenEnd + insertedCount) - compressEnd
 	out := make([]InlineRead, 0, len(reads))
 	for _, r := range reads {
 		switch {
@@ -538,6 +959,7 @@ type asyncCompactionJob struct {
 
 type compactionApplyResult struct {
 	applied   bool
+	failed    bool
 	beforeEst int
 	afterEst  int
 }
@@ -552,9 +974,12 @@ type compactionController struct {
 	cfg          RunConfig
 	frozenEnd    int
 	systemTokens int
+	softRatio    float64
+	hardRatio    float64
 
 	compactions         int
 	consecutiveFailures int
+	cooldownRemaining   int
 	generation          int
 
 	mu             sync.Mutex
@@ -564,11 +989,24 @@ type compactionController struct {
 }
 
 func newCompactionController(client Streamer, cfg RunConfig, frozenEnd, initialCompactions int) *compactionController {
+	soft := cfg.CompactionSoftRatio
+	if soft <= 0 || soft >= 1 {
+		soft = compactionDefaultSoftRatio
+	}
+	hard := cfg.CompactionHardRatio
+	if hard <= 0 || hard >= 1 {
+		hard = compactionDefaultHardRatio
+	}
+	if hard < soft {
+		hard = soft
+	}
 	return &compactionController{
 		client:       client,
 		cfg:          cfg,
 		frozenEnd:    frozenEnd,
 		systemTokens: estimateTextTokens(cfg.System),
+		softRatio:    soft,
+		hardRatio:    hard,
 		compactions:  initialCompactions,
 	}
 }
@@ -577,8 +1015,24 @@ func (c *compactionController) enabled() bool {
 	return c != nil && c.cfg.ContextWindow > 0 && c.client != nil
 }
 
-func (c *compactionController) exhausted() bool {
-	return c.compactions >= compactionMaxSuccessful || c.consecutiveFailures >= compactionMaxConsecutiveFailures
+func (c *compactionController) recordFailure() {
+	c.consecutiveFailures++
+	if c.consecutiveFailures >= compactionMaxConsecutiveFailures {
+		c.cooldownRemaining = compactionFailureCooldownTurns
+	}
+}
+
+func (c *compactionController) advanceCooldown() {
+	if c.cooldownRemaining > 0 {
+		c.cooldownRemaining--
+		if c.cooldownRemaining == 0 {
+			c.consecutiveFailures = 0
+		}
+	}
+}
+
+func (c *compactionController) inCooldown() bool {
+	return c.cooldownRemaining > 0
 }
 
 func (c *compactionController) addUsage(u llm.Usage) {
@@ -623,7 +1077,7 @@ func (c *compactionController) hasPending() bool {
 }
 
 func (c *compactionController) triggerAsync(ctx context.Context, messages []llm.Message) bool {
-	if !c.enabled() || c.exhausted() {
+	if !c.enabled() || c.inCooldown() {
 		return false
 	}
 	part, ok := partitionForCompaction(messages, c.frozenEnd, compactionKeepRecent, c.cfg.ContextWindow)
@@ -636,6 +1090,16 @@ func (c *compactionController) triggerAsync(ctx context.Context, messages []llm.
 		c.mu.Unlock()
 		return false
 	}
+
+	var releaseSlot func()
+	if c.cfg.TryAcquireAsyncCompactionSlot != nil {
+		releaseSlot = c.cfg.TryAcquireAsyncCompactionSlot()
+		if releaseSlot == nil {
+			c.mu.Unlock()
+			return false
+		}
+	}
+
 	snapshot := CloneMessagesWithCacheMarks(messages, ExtractCacheMarks(messages))
 	jobCtx, cancel := context.WithCancel(ctx)
 	job := &asyncCompactionJob{
@@ -651,6 +1115,9 @@ func (c *compactionController) triggerAsync(ctx context.Context, messages []llm.
 	go func() {
 		defer c.wg.Done()
 		defer cancel()
+		if releaseSlot != nil {
+			defer releaseSlot()
+		}
 		res, err := runCompactionCall(jobCtx, c.client, c.cfg, snapshot, part)
 		c.mu.Lock()
 		c.unclaimedUsage.Add(res.usage)
@@ -665,7 +1132,7 @@ func (c *compactionController) triggerAsync(ctx context.Context, messages []llm.
 // tryApplyPending checks non-blockingly whether an in-flight background
 // compaction has finished and, if still compatible with messages, atomically
 // swaps the compacted conversation into place.
-func (c *compactionController) tryApplyPending(messages *[]llm.Message, inlineReads *[]InlineRead, logged *int, stats *Stats) compactionApplyResult {
+func (c *compactionController) tryApplyPending(messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) compactionApplyResult {
 	if c == nil {
 		return compactionApplyResult{}
 	}
@@ -680,10 +1147,10 @@ func (c *compactionController) tryApplyPending(messages *[]llm.Message, inlineRe
 	default:
 		return compactionApplyResult{}
 	}
-	return c.consumeFinishedJob(job, messages, inlineReads, logged, stats)
+	return c.consumeFinishedJob(job, messages, inlineReads, compactedReads, compactedPages, logged, stats)
 }
 
-func (c *compactionController) waitAndApplyPending(ctx context.Context, messages *[]llm.Message, inlineReads *[]InlineRead, logged *int, stats *Stats) compactionApplyResult {
+func (c *compactionController) waitAndApplyPending(ctx context.Context, messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) compactionApplyResult {
 	c.mu.Lock()
 	job := c.pending
 	c.mu.Unlock()
@@ -692,14 +1159,14 @@ func (c *compactionController) waitAndApplyPending(ctx context.Context, messages
 	}
 	select {
 	case <-job.done:
-		return c.consumeFinishedJob(job, messages, inlineReads, logged, stats)
+		return c.consumeFinishedJob(job, messages, inlineReads, compactedReads, compactedPages, logged, stats)
 	case <-ctx.Done():
 		job.cancel()
 		return compactionApplyResult{}
 	}
 }
 
-func (c *compactionController) consumeFinishedJob(job *asyncCompactionJob, messages *[]llm.Message, inlineReads *[]InlineRead, logged *int, stats *Stats) compactionApplyResult {
+func (c *compactionController) consumeFinishedJob(job *asyncCompactionJob, messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) compactionApplyResult {
 	c.mu.Lock()
 	if c.pending == job {
 		c.pending = nil
@@ -709,9 +1176,9 @@ func (c *compactionController) consumeFinishedJob(job *asyncCompactionJob, messa
 	c.mu.Unlock()
 
 	if err != nil {
-		c.consecutiveFailures++
+		c.recordFailure()
 		log(c.cfg.Logger, "compaction_failed", map[string]any{"mode": "async", "error": err.Error()})
-		return compactionApplyResult{}
+		return compactionApplyResult{failed: true}
 	}
 	if job.generation != c.generation || len(*messages) < job.snapshotLen || res.frozenEnd != c.frozenEnd || res.compressEnd > job.snapshotLen {
 		log(c.cfg.Logger, "compaction_discarded", map[string]any{"reason": "stale_snapshot"})
@@ -722,7 +1189,7 @@ func (c *compactionController) consumeFinishedJob(job *asyncCompactionJob, messa
 	merged = append(merged, res.rebuilt...)
 	suffixEst := 0
 	if job.snapshotLen < len(*messages) {
-		suffix := (*messages)[job.snapshotLen:]
+		suffix := sanitizeDanglingDedupReceipts(res.rebuilt, (*messages)[job.snapshotLen:])
 		suffixEst = estimateMessagesTokens(suffix)
 		merged = append(merged, suffix...)
 	}
@@ -731,7 +1198,7 @@ func (c *compactionController) consumeFinishedJob(job *asyncCompactionJob, messa
 		return compactionApplyResult{}
 	}
 
-	c.applyCompacted(merged, res.frozenEnd, res.compressEnd, res.beforeEst+suffixEst, res.afterEst+suffixEst, "async", messages, inlineReads, logged, stats)
+	c.applyCompacted(merged, res.frozenEnd, res.compressEnd, res.insertedCount, res.beforeEst+suffixEst, res.afterEst+suffixEst, "async", messages, inlineReads, compactedReads, compactedPages, logged, stats)
 	return compactionApplyResult{
 		applied:   true,
 		beforeEst: res.beforeEst + suffixEst,
@@ -739,8 +1206,8 @@ func (c *compactionController) consumeFinishedJob(job *asyncCompactionJob, messa
 	}
 }
 
-func (c *compactionController) runSync(ctx context.Context, messages *[]llm.Message, inlineReads *[]InlineRead, logged *int, stats *Stats) compactionApplyResult {
-	if !c.enabled() || c.exhausted() {
+func (c *compactionController) runSync(ctx context.Context, messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) compactionApplyResult {
+	if !c.enabled() || c.inCooldown() {
 		return compactionApplyResult{}
 	}
 	part, ok := partitionForCompaction(*messages, c.frozenEnd, compactionKeepRecent, c.cfg.ContextWindow)
@@ -750,11 +1217,11 @@ func (c *compactionController) runSync(ctx context.Context, messages *[]llm.Mess
 	res, err := runCompactionCall(ctx, c.client, c.cfg, *messages, part)
 	c.addUsage(res.usage)
 	if err != nil {
-		c.consecutiveFailures++
+		c.recordFailure()
 		log(c.cfg.Logger, "compaction_failed", map[string]any{"mode": "sync", "error": err.Error()})
-		return compactionApplyResult{}
+		return compactionApplyResult{failed: true}
 	}
-	c.applyCompacted(res.rebuilt, res.frozenEnd, res.compressEnd, res.beforeEst, res.afterEst, "sync", messages, inlineReads, logged, stats)
+	c.applyCompacted(res.rebuilt, res.frozenEnd, res.compressEnd, res.insertedCount, res.beforeEst, res.afterEst, "sync", messages, inlineReads, compactedReads, compactedPages, logged, stats)
 	return compactionApplyResult{
 		applied:   true,
 		beforeEst: res.beforeEst,
@@ -762,16 +1229,18 @@ func (c *compactionController) runSync(ctx context.Context, messages *[]llm.Mess
 	}
 }
 
-func (c *compactionController) applyCompacted(rebuilt []llm.Message, frozenEnd, compressEnd, beforeEst, afterEst int, mode string, messages *[]llm.Message, inlineReads *[]InlineRead, logged *int, stats *Stats) {
+func (c *compactionController) applyCompacted(rebuilt []llm.Message, frozenEnd, compressEnd, insertedCount, beforeEst, afterEst int, mode string, messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats) {
 	beforeLen := len(*messages)
+	*compactedReads, *compactedPages = extractZone2Provenance(*messages, frozenEnd, compressEnd, *inlineReads, c.cfg.Tools, *compactedReads, *compactedPages)
 	*messages = rebuilt
-	*inlineReads = remapInlineReads(*inlineReads, frozenEnd, compressEnd)
+	*inlineReads = remapInlineReads(*inlineReads, frozenEnd, compressEnd, insertedCount)
 	if *logged > frozenEnd {
 		*logged = frozenEnd
 	}
 	c.generation++
 	c.compactions++
 	c.consecutiveFailures = 0
+	c.cooldownRemaining = 0
 	stats.Compactions = c.compactions
 	log(c.cfg.Logger, "compaction", map[string]any{
 		"mode":            mode,
@@ -785,35 +1254,41 @@ func (c *compactionController) applyCompacted(rebuilt []llm.Message, frozenEnd, 
 	})
 }
 
-func (c *compactionController) onTurnEnd(ctx context.Context, turn int, messages *[]llm.Message, inlineReads *[]InlineRead, logged *int, stats *Stats, lastPromptTokens int, limitReminderUsed bool) compactionTurnOutcome {
+func (c *compactionController) onTurnEnd(ctx context.Context, turn int, messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats, lastPromptTokens int, limitReminderUsed bool) compactionTurnOutcome {
 	effective := lastPromptTokens
 	if !c.enabled() || limitReminderUsed {
 		return compactionTurnOutcome{effectivePromptTokens: effective}
 	}
 
 	// First apply any already-finished background compaction non-blockingly.
-	if applied := c.tryApplyPending(messages, inlineReads, logged, stats); applied.applied {
+	if applied := c.tryApplyPending(messages, inlineReads, compactedReads, compactedPages, logged, stats); applied.applied {
 		effective = scalePromptTokens(effective, c.systemTokens, applied.beforeEst, applied.afterEst)
 		return compactionTurnOutcome{applied: true, effectivePromptTokens: effective}
-	}
-	if c.exhausted() {
+	} else if applied.failed {
+		// Do not immediately stack a second compaction failure in the same turn.
 		return compactionTurnOutcome{effectivePromptTokens: effective}
 	}
 
-	hardLimit := int(float64(c.cfg.ContextWindow) * compactionHardRatio)
-	softLimit := int(float64(c.cfg.ContextWindow) * compactionSoftRatio)
+	if c.inCooldown() {
+		c.advanceCooldown()
+		return compactionTurnOutcome{effectivePromptTokens: effective}
+	}
+
+	hardLimit := int(float64(c.cfg.ContextWindow) * c.hardRatio)
+	softLimit := int(float64(c.cfg.ContextWindow) * c.softRatio)
 
 	if effective >= hardLimit {
 		if c.hasPending() {
-			if applied := c.waitAndApplyPending(ctx, messages, inlineReads, logged, stats); applied.applied {
+			applied := c.waitAndApplyPending(ctx, messages, inlineReads, compactedReads, compactedPages, logged, stats)
+			if applied.applied {
 				effective = scalePromptTokens(effective, c.systemTokens, applied.beforeEst, applied.afterEst)
 				return compactionTurnOutcome{applied: true, effectivePromptTokens: effective}
 			}
-			if ctx.Err() != nil || c.exhausted() {
+			if applied.failed || ctx.Err() != nil || c.inCooldown() {
 				return compactionTurnOutcome{effectivePromptTokens: effective}
 			}
 		}
-		if applied := c.runSync(ctx, messages, inlineReads, logged, stats); applied.applied {
+		if applied := c.runSync(ctx, messages, inlineReads, compactedReads, compactedPages, logged, stats); applied.applied {
 			effective = scalePromptTokens(effective, c.systemTokens, applied.beforeEst, applied.afterEst)
 			return compactionTurnOutcome{applied: true, effectivePromptTokens: effective}
 		}
@@ -827,4 +1302,30 @@ func (c *compactionController) onTurnEnd(ctx context.Context, turn int, messages
 		c.triggerAsync(ctx, *messages)
 	}
 	return compactionTurnOutcome{effectivePromptTokens: effective}
+}
+
+// onFormatRetry ensures the final-reply format-retry path still honors the 80%
+// hard compaction threshold so retries do not overflow the context window.
+func (c *compactionController) onFormatRetry(ctx context.Context, messages *[]llm.Message, inlineReads *[]InlineRead, compactedReads *[]CompactedRead, compactedPages *[]ReadPage, logged *int, stats *Stats, lastPromptTokens int) {
+	if !c.enabled() {
+		return
+	}
+	if applied := c.tryApplyPending(messages, inlineReads, compactedReads, compactedPages, logged, stats); applied.applied || applied.failed {
+		return
+	}
+	if c.inCooldown() {
+		c.advanceCooldown()
+		return
+	}
+	hardLimit := int(float64(c.cfg.ContextWindow) * c.hardRatio)
+	if lastPromptTokens < hardLimit {
+		return
+	}
+	if c.hasPending() {
+		applied := c.waitAndApplyPending(ctx, messages, inlineReads, compactedReads, compactedPages, logged, stats)
+		if applied.applied || applied.failed || ctx.Err() != nil || c.inCooldown() {
+			return
+		}
+	}
+	c.runSync(ctx, messages, inlineReads, compactedReads, compactedPages, logged, stats)
 }

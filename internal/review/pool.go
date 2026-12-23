@@ -121,6 +121,30 @@ func (p *WorkerPool) release(lane *poolLane, endpoint string) {
 	p.mu.Unlock()
 }
 
+// TryAcquire attempts to acquire an extra non-blocking concurrency slot for
+// endpoint without queuing. It returns a release func if a slot was acquired,
+// or nil if the endpoint bucket is already at its concurrency limit.
+func (p *WorkerPool) TryAcquire(endpoint string) func() {
+	if p == nil {
+		return func() {}
+	}
+	p.mu.Lock()
+	if !p.freeLocked(endpoint) {
+		p.mu.Unlock()
+		return nil
+	}
+	bucket := p.bucketLocked(endpoint)
+	p.inUse[bucket]++
+	p.total++
+	p.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.release(nil, endpoint)
+		})
+	}
+}
+
 func (p *WorkerPool) releaseLocked(lane *poolLane, endpoint string) {
 	bucket := p.bucketLocked(endpoint)
 	if p.inUse[bucket] <= 0 {

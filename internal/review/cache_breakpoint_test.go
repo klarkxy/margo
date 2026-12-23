@@ -225,12 +225,90 @@ func TestCompactionPreservesAnthropicCachePrefixBytes(t *testing.T) {
 		t.Fatalf("post-compaction Anthropic request exceeded 4 cache breakpoints: got %d", got)
 	}
 	postMsgs := mainPayloads[3]["messages"].([]any)
-	summaryMsg := postMsgs[frozenCount].(map[string]any)
+	// Assert strict Anthropic role alternation across all wire messages after compaction.
+	for i := 1; i < len(postMsgs); i++ {
+		prevRole := postMsgs[i-1].(map[string]any)["role"]
+		currRole := postMsgs[i].(map[string]any)["role"]
+		if prevRole == currRole {
+			t.Fatalf("post-compaction Anthropic request has adjacent %v roles at indices %d and %d", currRole, i-1, i)
+		}
+	}
+	ackMsg := postMsgs[frozenCount].(map[string]any)
+	if ackMsg["role"] != "assistant" {
+		t.Fatalf("expected synthetic assistant ack at index %d, got role=%v", frozenCount, ackMsg["role"])
+	}
+	ackBlocks := ackMsg["content"].([]any)
+	if _, hasCache := ackBlocks[0].(map[string]any)["cache_control"]; hasCache {
+		t.Fatalf("synthetic ack must not consume an Anthropic cache_control breakpoint")
+	}
+	summaryMsg := postMsgs[frozenCount+1].(map[string]any)
 	if summaryMsg["role"] != "user" {
-		t.Fatalf("expected new user summary message at index %d, got role=%v", frozenCount, summaryMsg["role"])
+		t.Fatalf("expected new user summary message at index %d, got role=%v", frozenCount+1, summaryMsg["role"])
 	}
 	summaryBlocks := summaryMsg["content"].([]any)
 	if _, hasCache := summaryBlocks[0].(map[string]any)["cache_control"]; hasCache {
 		t.Fatalf("summary message must not consume an Anthropic cache_control breakpoint")
+	}
+}
+
+func TestRecheckRetainsCompactedReadProvenanceAcrossCheckpoint(t *testing.T) {
+	reader := &recheckFileReader{head: "deadbeef"}
+	cp := &agent.TurnCheckpoint{
+		CompletedTurns: 4,
+		BaseHistoryLen: 0,
+		Messages: []llm.Message{
+			llm.TextMessage("user", "recheck task"),
+		},
+		CompactedReads: []agent.CompactedRead{
+			{Path: "internal/auth/token.go", First: 10, Last: 45},
+		},
+		CompactedPages: []agent.ReadPage{
+			{
+				ID:    "p1",
+				Head:  "deadbeef",
+				Start: 0,
+				End:   20,
+				Windows: []agent.ReadWindow{
+					{Path: "internal/auth/session.go", First: 5, Bounds: []int{0, 10, 20}},
+				},
+			},
+		},
+	}
+
+	reader.seedFromResumedTurnCheckpoint(context.Background(), cp)
+
+	ev1 := rebuttalEvidence{Path: "internal/auth/token.go", Line: 25}
+	if got := ev1.readPath(reader.reads); got != "internal/auth/token.go" {
+		t.Fatalf("expected compacted read_file provenance to validate line 25, got %q", got)
+	}
+	ev2 := rebuttalEvidence{Path: "internal/auth/session.go", Line: 6}
+	if got := ev2.readPath(reader.reads); got != "internal/auth/session.go" {
+		t.Fatalf("expected compacted ReadPage provenance to validate line 6, got %q", got)
+	}
+}
+
+func TestWorkerPoolTryAcquireEnforcesLimit(t *testing.T) {
+	pool := NewWorkerPool(1)
+	_, releaseMain, err := acquireWorkerSlot(context.Background(), pool, slotRequest{home: "m1"})
+	if err != nil {
+		t.Fatalf("acquireWorkerSlot failed: %v", err)
+	}
+	if extra := pool.TryAcquire("m1"); extra != nil {
+		extra()
+		t.Fatal("TryAcquire must return nil when max_concurrency=1 slot is occupied")
+	}
+	releaseMain()
+
+	extra := pool.TryAcquire("m1")
+	if extra == nil {
+		t.Fatal("TryAcquire should succeed when a slot is free")
+	}
+	if second := pool.TryAcquire("m1"); second != nil {
+		second()
+		t.Fatal("TryAcquire must not exceed limit=1")
+	}
+	extra()
+	if pool.InUse() != 0 {
+		t.Fatalf("expected InUse=0 after release, got %d", pool.InUse())
 	}
 }
