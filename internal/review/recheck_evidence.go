@@ -345,6 +345,14 @@ func runTargetOnlyRecheck(
 		SensitivePaths: opts.Input.SensitivePaths(),
 	}.WithReadCache()
 	progress("recheck")
+	metrics := NewMetricsCollector(RunMetricsInit{
+		Mode:          "recheck",
+		ContextWindow: opts.ContextWindow,
+	})
+	if opts.FailoverWait > 0 {
+		metrics.RecordFailoverWait(opts.FailoverWait)
+	}
+	opts.metrics = metrics
 	common := BuildCommon(&source.ReviewInput{Mode: opts.Input.Mode, Diff: &diff.Set{}}, opts.Language)
 	common.Change = "Recheck only the supplied finding at the current head."
 	result := Result{LogDir: artifacts.Dir, UsageByAgent: make(map[string]llm.Usage)}
@@ -379,6 +387,8 @@ func runTargetOnlyRecheck(
 		_ = artifacts.WriteJSON("failures.json", result.Failures)
 	}
 	_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
+	metrics.Finalize(result.Duration)
+	_ = metrics.WriteTo(artifacts)
 	return result, retErr
 }
 
@@ -397,6 +407,10 @@ func runRecheckWithCheckpoint(
 		return recheckOutcome{rechecks: savedRechecks, report: savedReport}
 	}
 	report := AgentReport{Name: "recheck", Kind: "recheck"}
+	obs := opts.metrics.AgentObserver(AgentMeta{
+		Name: "recheck",
+		Kind: "recheck",
+	})
 	out := recheckOutcome{report: report}
 	prior := opts.Input.Prior
 	finish := func(err error) {
@@ -422,14 +436,18 @@ func runRecheckWithCheckpoint(
 		return out
 	}
 	// Acquire launchGate BEFORE WorkerPool slot so waiting workers never hog pool slots.
+	gateStart := time.Now()
 	gateRelease, err := gate.Acquire(ctx)
+	obs.RecordQueueWait(time.Since(gateStart))
 	if err != nil {
 		finish(err)
 		return out
 	}
 	defer gateRelease()
 
+	slotStart := time.Now()
 	slot, err := acquireAgentSlot(ctx, opts, cp, "recheck", priorityFanout, true)
+	obs.RecordQueueWait(time.Since(slotStart))
 	if err != nil {
 		finish(err)
 		return out
@@ -439,6 +457,7 @@ func runRecheckWithCheckpoint(
 		gateRelease()
 	}
 	slot.report(&report)
+	obs.SetModel(slotMetricsModel(slot), slot.Effort, slot.spilled)
 	var history []llm.Message
 	if historyFor != nil {
 		history = historyFor(slot.Endpoint)
@@ -461,6 +480,7 @@ func runRecheckWithCheckpoint(
 		ContextWindow:   slot.ContextWindow,
 		IdleTimeout:     slot.IdleTimeout,
 		Logger:          logger,
+		Observer:        agentObserverInterface(obs),
 		History:         history,
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
@@ -474,7 +494,9 @@ func runRecheckWithCheckpoint(
 	if history != nil {
 		initial = []llm.Part{{Kind: llm.PartText, Text: task}}
 	}
+	activeStart := time.Now()
 	res, err := runAgent(ctx, slot.Client, cfg, initial)
+	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("recheck", res.Usage)
 	if err != nil {

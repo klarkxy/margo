@@ -5,6 +5,7 @@ import (
 	"fmt"
 	pathpkg "path"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/klarkxy/margo/internal/agent"
@@ -196,6 +197,10 @@ func runFastPathReviewer(
 	defer progress("review 1/1")
 
 	report := AgentReport{Name: fastPathAgentName, Kind: "reviewer", Group: 1, Files: paths}
+	obs := opts.metrics.AgentObserver(AgentMeta{
+		Name: fastPathAgentName,
+		Kind: "fast_path",
+	})
 	fail := func(err error) (reviewerOutcome, *Failure, AgentReport, error) {
 		err = timeoutError(ctx, err, opts.Timeout)
 		text := llm.SanitizeErrorText(err.Error())
@@ -214,13 +219,17 @@ func runFastPathReviewer(
 	}
 
 	// Acquire launchGate BEFORE WorkerPool slot so waiting workers never hog pool slots.
+	gateStart := time.Now()
 	gateRelease, err := gate.Acquire(ctx)
+	obs.RecordQueueWait(time.Since(gateStart))
 	if err != nil {
 		return fail(err)
 	}
 	defer gateRelease()
 
+	slotStart := time.Now()
 	slot, err := acquireAgentSlot(ctx, opts, cp, fastPathAgentName, priorityCritical, false)
+	obs.RecordQueueWait(time.Since(slotStart))
 	if err != nil {
 		return fail(err)
 	}
@@ -229,6 +238,7 @@ func runFastPathReviewer(
 		gateRelease()
 	}
 	slot.report(&report)
+	obs.SetModel(slotMetricsModel(slot), slot.Effort, slot.spilled)
 
 	snap := opts.checklists
 	if snap == nil {
@@ -253,11 +263,16 @@ func runFastPathReviewer(
 		SearchCheckpointAfter: searchCheckpointAfter,
 		IdleTimeout:           slot.IdleTimeout,
 		Logger:                logger,
+		Observer:              agentObserverInterface(obs),
 		Resume:                resume,
 		OnCheckpoint:          onCheckpoint,
 		OnFirstResponse:       gateRelease,
 	}
+	activeStart := time.Now()
 	res, err := runAgent(ctx, slot.Client, cfg, initialParts(common, task))
+	activeEnd := time.Now()
+	obs.RecordTiming(activeStart, activeEnd)
+	outcome.duration = activeEnd.Sub(activeStart)
 	report.Stats = res.Stats
 	outcome.stats = res.Stats
 	outcome.usage = res.Usage

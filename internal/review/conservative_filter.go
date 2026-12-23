@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
@@ -605,6 +606,10 @@ func runConservativeFilter(
 	}
 
 	report := AgentReport{Name: "conservative-filter", Kind: "filter"}
+	obs := opts.metrics.AgentObserver(AgentMeta{
+		Name: "conservative-filter",
+		Kind: "filter",
+	})
 	failOpen := func(err error) ([]finding.Finding, ConservativeFilterReport, *AgentReport, error) {
 		msg := llm.SanitizeErrorText(err.Error())
 		report.Failed = true
@@ -628,12 +633,15 @@ func runConservativeFilter(
 	if err != nil {
 		return failOpen(err)
 	}
+	slotStart := time.Now()
 	slot, err := acquireAgentSlot(ctx, opts, nil, "conservative-filter", priorityFanout, true)
+	obs.RecordQueueWait(time.Since(slotStart))
 	if err != nil {
 		return failOpen(timeoutError(ctx, err, opts.Timeout))
 	}
 	defer slot.release()
 	slot.report(&report)
+	obs.SetModel(slotMetricsModel(slot), slot.Effort, slot.spilled)
 
 	cfg := agent.RunConfig{
 		Model:           slot.Model,
@@ -648,9 +656,12 @@ func runConservativeFilter(
 		ContextWindow:   slot.ContextWindow,
 		IdleTimeout:     slot.IdleTimeout,
 		Logger:          logger,
+		Observer:        agentObserverInterface(obs),
 	}
 	task, cov := buildConservativeFilterTaskWithCoverage(findings, evidence, opts.Input, common.FullDiff, opts.Language)
+	activeStart := time.Now()
 	res, err := runAgent(ctx, slot.Client, cfg, initialParts(common, task))
+	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("conservative-filter", res.Usage)
 	if err != nil {

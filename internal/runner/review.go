@@ -155,12 +155,14 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 
 	var cumulativeUsage llm.Usage
 	freshPending := opts.Fresh
+	var failoverWait time.Duration
 
 	for i := 0; i < len(candidates); i++ {
 		candidate := candidates[i]
 		if isFailed(candidate) {
 			continue
 		}
+		phaseStart := time.Now()
 		activeSource := formatCandidateSource(opts.ModelSource, poolKey, candidate)
 		fmt.Fprintf(stderr, "model: %s (%s)\n", candidate, activeSource)
 
@@ -168,6 +170,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		if err != nil {
 			markFailed(candidate)
 			if nextIdx := nextHealthyCandidate(i); nextIdx >= 0 && ctx.Err() == nil {
+				failoverWait += time.Since(phaseStart)
 				if opts.OnFailover != nil {
 					opts.OnFailover(candidate, err)
 				}
@@ -231,6 +234,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				ContextWindow:   resolved.ContextWindow,
 				IdleTimeout:     idleTimeout,
 				Timeout:         opts.Timeout,
+				FailoverWait:    failoverWait,
 				Progress:        opts.Progress,
 				Checkpoints:     cpStore,
 				Fresh:           runFresh,
@@ -268,11 +272,14 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 					}
 				}
 				if !homeFailed && len(overflowFailed) > 0 {
+					failoverWait += time.Since(phaseStart)
+					phaseStart = time.Now()
 					fmt.Fprintf(stderr, "warning: pool @%s overflow member %s failed (%s); continuing on %s\n",
 						poolKey, strings.Join(overflowFailed, ", "), llm.SanitizeErrorText(err.Error()), candidate)
 					continue
 				}
 				if nextIdx := nextHealthyCandidate(i); nextIdx >= 0 {
+					failoverWait += time.Since(phaseStart)
 					fmt.Fprintf(stderr, "warning: pool @%s member %s failed (%s); failing over to %s\n",
 						poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[nextIdx])
 					i = nextIdx - 1
