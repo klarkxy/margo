@@ -1111,6 +1111,7 @@ func TestFollowupAcceptanceFourScenariosMetrics(t *testing.T) {
 			var resp sseScriptedResponse
 			switch turn {
 			case 1:
+				// Survey turn 1: request discussion page 2 with keyword "accepted".
 				resp = sseScriptedResponse{
 					toolCallID:   "call-disc-p2",
 					toolName:     "read_discussion",
@@ -1119,12 +1120,29 @@ func TestFollowupAcceptanceFourScenariosMetrics(t *testing.T) {
 					cachedTokens: 0,
 					outputTokens: 40,
 				}
-			default:
+			case 2:
+				// Survey turn 2: summarize verified discussion requirement.
 				resp = sseScriptedResponse{
-					content:      `{"assessment":{"verdict":"approved","summary":"Verified lock.go against issue #12 comment #37.","direction":""},"findings":[]}`,
+					content:      "1. Purpose\nVerify lock.go against issue #12 comment #37 (accepted).\n2. Facts\nSet holds s.mu.Lock() before writeLocked.",
 					promptTokens: 2150,
 					cachedTokens: 1650,
 					outputTokens: 55,
+				}
+			case 3:
+				// Planner: produce 1 direction + assessment.
+				resp = sseScriptedResponse{
+					content:      `{"assessment":{"verdict":"approved","summary":"Verified lock.go against issue #12 comment #37.","direction":""},"directions":[{"name":"locking","focus":"check lock.go","questions":["does Set hold s.mu.Lock()?"]}]}`,
+					promptTokens: 2250,
+					cachedTokens: 2100,
+					outputTokens: 60,
+				}
+			default:
+				// Direction 1 reviewer.
+				resp = sseScriptedResponse{
+					content:      `{"findings":[]}`,
+					promptTokens: 2250,
+					cachedTokens: 2100,
+					outputTokens: 20,
 				}
 			}
 			llmMu.Lock()
@@ -1137,9 +1155,7 @@ func TestFollowupAcceptanceFourScenariosMetrics(t *testing.T) {
 		defer llmServer.Close()
 
 		cfg := acceptanceLLMConfig(llmServer.URL, false, nil)
-		// lock.go is a concurrency-sensitive file that bypasses survey's fast path;
-		// exercise single-group mode directly here to measure the 2-turn read_discussion flow.
-		cfg.Plan = "groups"
+		cfg.Plan = "survey"
 		ghClient := &gh.Client{BaseURL: ghServer.URL, HTTP: ghServer.Client(), User: "me"}
 		execStart := time.Now()
 		res, err := runner.PreparePRReview(t.Context(), runner.Deps{
@@ -1158,7 +1174,7 @@ func TestFollowupAcceptanceFourScenariosMetrics(t *testing.T) {
 		if !sawComment37.Load() {
 			t.Fatal("model never received comment #37 from read_discussion page 2")
 		}
-		if res.Review.Usage.CacheRead != 1650 || res.Review.Usage.UncachedInput != 2300 || res.Review.Usage.Output != 95 {
+		if res.Review.Usage.CacheRead != 5850 || res.Review.Usage.UncachedInput != 2600 || res.Review.Usage.Output != 175 {
 			t.Fatalf("unexpected aggregated review usage: %+v", res.Review.Usage)
 		}
 		return m

@@ -23,7 +23,7 @@ func TestLayerFSCheckpointIdentity(t *testing.T) {
 	seen := map[string]bool{}
 	for _, v := range [][4]string{{"root", "s/p", "a", "b"}, {"other", "s/p", "a", "b"}, {"root", "s/q", "a", "b"}, {"root", "s/p", "x", "b"}, {"root", "s/p", "a", "x"}} {
 		input.Snapshot.Root, input.Snapshot.Project, input.Base, input.Head = v[0], v[1], v[2], v[3]
-		key := ComputeInputFingerprint(CommonPrompts{}, Options{Input: input}, nil, false)
+		key := ComputeInputFingerprint(CommonPrompts{}, Options{Input: input}, false)
 		if seen[key] {
 			t.Fatal(v)
 		}

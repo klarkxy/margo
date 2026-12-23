@@ -3,15 +3,78 @@ package review
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/tools"
 )
+
+type recheckOutcome struct {
+	rechecks []finding.Recheck
+	failure  *Failure
+	report   AgentReport
+	err      error
+}
+
+type recheckResponse struct {
+	ID       string           `json:"id"`
+	Status   string           `json:"status"`
+	Note     string           `json:"note"`
+	Evidence rebuttalEvidence `json:"evidence"`
+}
+
+func decodeRechecks(raw json.RawMessage) ([]recheckResponse, error) {
+	var payload struct {
+		Rechecks []recheckResponse `json:"rechecks"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, err
+	}
+	return payload.Rechecks, nil
+}
+
+func validateRebuttals(raw json.RawMessage) error {
+	rechecks, err := decodeRechecks(raw)
+	if err != nil {
+		return err
+	}
+	for _, item := range rechecks {
+		if item.Status != finding.RecheckRebutted {
+			continue
+		}
+		if strings.TrimSpace(item.Note) == "" || item.Evidence.normalizedPath() == "" || !item.Evidence.validLine() {
+			return fmt.Errorf("rebutted recheck %q requires a non-empty note and evidence with a repository-relative path and a valid line number", item.ID)
+		}
+	}
+	return nil
+}
+
+func containsRebuttalCitation(note, cite string) bool {
+	for {
+		before, after, ok := strings.Cut(note, cite)
+		if !ok {
+			return false
+		}
+		prev, _ := utf8.DecodeLastRuneInString(before)
+		pathPrefix := unicode.IsLetter(prev) || unicode.IsNumber(prev) || unicode.IsMark(prev) || strings.ContainsRune("./\\_-", prev)
+		if !pathPrefix && (len(after) == 0 || after[0] < '0' || after[0] > '9') {
+			return true
+		}
+		note = after
+	}
+}
 
 type rebuttalEvidence struct {
 	Path string  `json:"path"`
@@ -253,4 +316,242 @@ func (r *recheckFileReader) recordPage(page agent.ReadPage) {
 			r.reads = append(r.reads, recheckRead{path: w.Path, first: w.First + lo, last: w.First + hi - 1, paged: true})
 		}
 	}
+}
+
+func runTargetOnlyRecheck(
+	ctx context.Context,
+	opts Options,
+	artifacts *Artifacts,
+	started time.Time,
+	budgetFired func() bool,
+	snapshotErr func() error,
+	earlyFailResult func(*Artifacts, string, store.FailureClass, error) Result,
+	progress func(string),
+) (Result, error) {
+	if opts.Input == nil || len(opts.Input.Prior) != 1 || strings.TrimSpace(opts.Input.Prior[0].Finding.ID) == "" {
+		err := errors.New("target recheck requires exactly one identified prior finding")
+		return earlyFailResult(artifacts, "recheck", store.FailureInput, err), err
+	}
+	outputs := &agent.OutputStore{Dir: artifacts.Dir, Head: opts.Input.Head}
+	defer outputs.Close()
+	env := tools.Env{
+		Outputs:        outputs,
+		OutputCap:      agent.ProgramOutputCap,
+		Snapshot:       opts.Input.Snapshot,
+		RepoDir:        opts.Input.RepoDir,
+		MainDir:        opts.Input.MainDir,
+		Base:           opts.Input.Base,
+		Worktree:       opts.Input.Mode == source.ModeWorktree,
+		SensitivePaths: opts.Input.SensitivePaths(),
+	}.WithReadCache()
+	progress("recheck")
+	common := BuildCommon(&source.ReviewInput{Mode: opts.Input.Mode, Diff: &diff.Set{}}, opts.Language)
+	common.Change = "Recheck only the supplied finding at the current head."
+	result := Result{LogDir: artifacts.Dir, UsageByAgent: make(map[string]llm.Usage)}
+	out := runRecheckWithCheckpoint(ctx, opts, common, tools.All(env), artifacts, nil, nil, func(name string, usage llm.Usage) {
+		result.Usage.Add(usage)
+		result.UsageByAgent[name] = usage
+	}, nil)
+	result.Agents = []AgentReport{out.report}
+	result.Warnings = append(append([]string(nil), opts.Input.ChecklistWarnings...), truncationWarnings(result.Agents)...)
+	result.Rechecks = out.rechecks
+	result.Duration = time.Since(started)
+	result.TimedOut = budgetFired()
+	if out.failure != nil {
+		result.Failures = []Failure{*out.failure}
+	}
+	retErr := out.err
+	if snapErr := snapshotErr(); snapErr != nil {
+		retErr = snapErr
+	}
+	mb := NewManifestBuilder("recheck")
+	_ = mb.SealSelected()
+	if retErr != nil {
+		_ = mb.SetRunFailure(classifyFailure(retErr), retErr.Error())
+	}
+	if manifest, merr := mb.Finalize(result.Duration); merr == nil {
+		summary := manifest.Summary()
+		result.Manifest = &manifest
+		result.Coverage = &summary
+		_ = artifacts.WriteJSON("manifest.json", result.Manifest)
+	}
+	if len(result.Failures) > 0 || artifacts.Debug {
+		_ = artifacts.WriteJSON("failures.json", result.Failures)
+	}
+	_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
+	return result, retErr
+}
+
+func runRecheckWithCheckpoint(
+	ctx context.Context,
+	opts Options,
+	common CommonPrompts,
+	toolset []agent.Tool,
+	artifacts *Artifacts,
+	cp *checkpointCoordinator,
+	gate *launchGate,
+	addUsage func(string, llm.Usage),
+	historyFor func(Endpoint) []llm.Message,
+) recheckOutcome {
+	if savedRechecks, savedReport, ok := cp.recheckState(); ok {
+		return recheckOutcome{rechecks: savedRechecks, report: savedReport}
+	}
+	report := AgentReport{Name: "recheck", Kind: "recheck"}
+	out := recheckOutcome{report: report}
+	prior := opts.Input.Prior
+	finish := func(err error) {
+		err = timeoutError(ctx, err, opts.Timeout)
+		out.err = err
+		for _, item := range prior {
+			f := item.Finding
+			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, ExecutionFailed: err != nil, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
+		}
+		if err != nil {
+			text := llm.SanitizeErrorText(err.Error())
+			out.failure = &Failure{Agent: "recheck", Error: text}
+			report.Failed = true
+			report.Stats.Failed = true
+			markTimeoutStop(&report, err)
+			report.Error = text
+		}
+		out.report = report
+	}
+	logger, err := artifacts.Logger("recheck")
+	if err != nil {
+		finish(err)
+		return out
+	}
+	// Acquire launchGate BEFORE WorkerPool slot so waiting workers never hog pool slots.
+	gateRelease, err := gate.Acquire(ctx)
+	if err != nil {
+		finish(err)
+		return out
+	}
+	defer gateRelease()
+
+	slot, err := acquireAgentSlot(ctx, opts, cp, "recheck", priorityFanout, true)
+	if err != nil {
+		finish(err)
+		return out
+	}
+	defer slot.release()
+	if slot.spilled {
+		gateRelease()
+	}
+	slot.report(&report)
+	var history []llm.Message
+	if historyFor != nil {
+		history = historyFor(slot.Endpoint)
+	}
+	toolset, fileReader := trackRecheckReads(toolset)
+	resume, onCheckpoint := cp.agentHooks("recheck", len(history), slot.Name)
+	fileReader.head = opts.Input.Head
+	fileReader.seedFromResumedTurnCheckpoint(ctx, resume)
+	cfg := agent.RunConfig{
+		Model:           slot.Model,
+		CheckpointModel: slot.Name,
+		Effort:          slot.Effort,
+		SessionID:       opts.sessionID,
+		System:          common.System,
+		Tools:           toolset,
+		Finish:          jsonFinish(rechecksSchemaFor(opts.Experiments.ReasoningFirst), logger),
+		RetryFinish:     validateRebuttals,
+		OnReadPage:      fileReader.recordPage,
+		MaxTurns:        60,
+		ContextWindow:   slot.ContextWindow,
+		IdleTimeout:     slot.IdleTimeout,
+		Logger:          logger,
+		History:         history,
+		Resume:          resume,
+		OnCheckpoint:    onCheckpoint,
+		OnFirstResponse: gateRelease,
+	}
+	task := recheckTaskWithOptions(prior, opts.Language, opts.Experiments.ReasoningFirst)
+	if opts.TargetOnly {
+		task += "\nFor this single finding, resolved also requires evidence in the same format as rebutted. Read and cite the changed head line that fixes the problem (for a deletion, cite the surviving line immediately before or after it) and explain the fix in note. Return exactly one result."
+	}
+	initial := initialParts(common, task)
+	if history != nil {
+		initial = []llm.Part{{Kind: llm.PartText, Text: task}}
+	}
+	res, err := runAgent(ctx, slot.Client, cfg, initial)
+	report.Stats = res.Stats
+	addUsage("recheck", res.Usage)
+	if err != nil {
+		finish(slot.wrap(err))
+		return out
+	}
+	byID := map[string]recheckResponse{}
+	rechecks, err := decodeRechecks(res.Raw)
+	if err != nil {
+		finish(err)
+		return out
+	}
+	if opts.TargetOnly && len(rechecks) != 1 {
+		rechecks = nil
+	}
+	for _, raw := range rechecks {
+		byID[raw.ID] = raw
+	}
+	for _, item := range prior {
+		f := item.Finding
+		raw := byID[f.ID]
+		recheck := finding.Recheck{ID: f.ID, Status: raw.Status, Note: raw.Note}
+		switch recheck.Status {
+		case finding.RecheckOpen, finding.RecheckUnclear:
+		case finding.RecheckResolved, finding.RecheckRebutted:
+			resolved := raw.Status == finding.RecheckResolved
+			if resolved && !opts.TargetOnly {
+				break
+			}
+			evidencePath := raw.Evidence.readPath(fileReader.reads)
+			cite := fmt.Sprintf("%s:%d", evidencePath, int(raw.Evidence.Line))
+			explanation := strings.Trim(strings.ReplaceAll(raw.Note, cite, ""), " \t\r\n`()[]:.")
+			var missing string
+			switch {
+			case !resolved && !hasRebuttalReply(item.Replies):
+				missing = recheckReason(opts.Language, "I need a thread reply explaining the objection.", "需要一条说明异议的讨论串回复。", "異議の内容を説明するスレッド内の返信が必要です。")
+			case evidencePath == "" && resolved:
+				missing = recheckReason(opts.Language, "I need a verified file and line for the fix at the current head.", "需要核实当前版本中修复所在的文件和行号。", "現行版で修正箇所のファイルと行番号を確認する必要があります。")
+			case evidencePath == "":
+				missing = recheckReason(opts.Language, "I need a verified file and line supporting the rebuttal at the current head.", "需要核实当前版本中支持反证的文件和行号。", "現行版で反証を裏付けるファイルと行番号を確認する必要があります。")
+			case explanation == "" && resolved:
+				missing = recheckReason(opts.Language, "I need an explanation of how the change fixes the issue.", "需要说明这处改动如何修复问题。", "この変更で問題が解決する理由の説明が必要です。")
+			case explanation == "":
+				missing = recheckReason(opts.Language, "I need an explanation of why the code contradicts the original finding.", "需要说明这段代码为何能推翻原判断。", "このコードが元の指摘を覆す理由の説明が必要です。")
+			case resolved:
+				changed, err := targetLineChanged(ctx, opts, evidencePath, int(raw.Evidence.Line))
+				if err != nil {
+					finish(fmt.Errorf("target recheck incomplete: compare original published commit: %w", err))
+					out.rechecks = nil
+					return out
+				}
+				if !changed {
+					missing = recheckReason(opts.Language, "I need a line changed since the original review or a surviving line next to a deletion.", "需要提供自原审查以来改动的代码行，或紧邻删除位置的保留行。", "元のレビュー以降に変更された行、または削除箇所の直前か直後に残った行が必要です。")
+				}
+			}
+			if missing != "" {
+				recheck.Status = finding.RecheckUnclear
+				recheck.Note = missing
+			} else {
+				recheck.Note = strings.TrimSpace(raw.Note)
+				if !containsRebuttalCitation(recheck.Note, cite) {
+					recheck.Note += " (" + cite + ")"
+				}
+			}
+		default:
+			recheck.Status = finding.RecheckUnclear
+			recheck.Note = ""
+		}
+		recheck.Kind = f.Kind
+		recheck.Severity = f.Severity
+		recheck.Title = f.Title
+		recheck.Path = f.Path
+		recheck.StartLine = f.StartLine
+		recheck.EndLine = f.EndLine
+		out.rechecks = append(out.rechecks, recheck)
+	}
+	out.report = report
+	cp.recordRecheckDone(out.rechecks, report)
+	return out
 }

@@ -29,15 +29,15 @@ type Streamer interface {
 }
 
 type RunConfig struct {
-	Model                         string
-	CheckpointModel               string
-	Effort                        string
-	SessionID                     string
-	System                        string
-	Tools                         []Tool
-	ToolChoice                    string
-	Finish                        func(text string) (json.RawMessage, error)
-	RetryFinish                   func(json.RawMessage) error
+	Model                 string
+	CheckpointModel       string
+	Effort                string
+	SessionID             string
+	System                string
+	Tools                 []Tool
+	ToolChoice            string
+	Finish                func(text string) (json.RawMessage, error)
+	RetryFinish           func(json.RawMessage) error
 	MaxTurns              int
 	MaxTokens             int
 	ContextWindow         int

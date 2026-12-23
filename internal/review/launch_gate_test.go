@@ -2,9 +2,15 @@ package review
 
 import (
 	"context"
+	"iter"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
 )
 
 func TestLaunchGateSerializesUntilReleaseAndIsIdempotent(t *testing.T) {
@@ -161,5 +167,76 @@ func TestLaunchGateConcurrentContention(t *testing.T) {
 	wg.Wait()
 	if maxInGate != 1 {
 		t.Fatalf("max concurrent holders inside launchGate = %d, want 1", maxInGate)
+	}
+}
+
+type plannerNoEarlyRecheckStreamer struct {
+	plannerDone  atomic.Bool
+	recheckEarly atomic.Bool
+	recheckRan   atomic.Bool
+}
+
+func (s *plannerNoEarlyRecheckStreamer) Stream(_ context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	last := req.Messages[len(req.Messages)-1]
+	text := ""
+	for _, p := range last.Parts {
+		text += p.Text
+	}
+	return func(yield func(llm.Event, error) bool) {
+		switch {
+		case strings.Contains(text, "plan the review"):
+			// Emit first event, then sleep briefly before finishing planner.
+			// Recheck must NOT start while planner is still streaming.
+			if !yield(llm.Event{Kind: llm.EventTextDelta, Text: `{"directions":[`}, nil) {
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
+			s.plannerDone.Store(true)
+			if !yield(llm.Event{Kind: llm.EventTextDelta, Text: `{"name":"d1","focus":"f","questions":["q"]}]}`}, nil) {
+				return
+			}
+			yield(llm.Event{Kind: llm.EventDone, StopReason: "stop"}, nil)
+		case strings.Contains(text, "rechecker"):
+			s.recheckRan.Store(true)
+			if !s.plannerDone.Load() {
+				s.recheckEarly.Store(true)
+			}
+			for _, ev := range terminalEvents("", `{"rechecks":[{"id":"f1","status":"resolved","note":"fixed"}]}`) {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		case strings.Contains(text, "review direction"):
+			for _, ev := range terminalEvents("", `{"findings":[]}`) {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		default:
+			for _, ev := range terminalEvents("", "survey summary") {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func TestRecheckDoesNotStartDuringPlannerFirstResponse(t *testing.T) {
+	input := surveyTestInput(t)
+	input.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
+	st := &plannerNoEarlyRecheckStreamer{}
+	res, err := Run(context.Background(), Options{Input: input, Client: st, Model: "fake", Plan: "survey", Concurrency: 4})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !st.recheckRan.Load() {
+		t.Fatal("expected recheck to run")
+	}
+	if st.recheckEarly.Load() {
+		t.Fatal("recheck started before planner completed")
+	}
+	if len(res.Rechecks) != 1 || res.Rechecks[0].Status != "resolved" {
+		t.Fatalf("unexpected rechecks: %+v", res.Rechecks)
 	}
 }

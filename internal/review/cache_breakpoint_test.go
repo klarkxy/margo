@@ -15,7 +15,6 @@ import (
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 )
 
@@ -82,11 +81,9 @@ func TestDifferentLanguageGroupsShareByteIdenticalL0ToL2Prefixes(t *testing.T) {
 		}
 	}
 
-	groupGo := plan.Group{Index: 1, Items: []plan.Item{{File: goFile}}}
-	groupSQL := plan.Group{Index: 2, Items: []plan.Item{{File: sqlFile}}}
-
-	goParts := initialParts(common, ReviewTask(groupGo, 2, common.FullDiff, "en"))
-	sqlParts := initialParts(common, ReviewTask(groupSQL, 2, common.FullDiff, "en"))
+	snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
+	goParts := initialParts(common, fastPathTask([]string{goFile.Path}, "en", snap.RenderReviewSection([]string{goFile.Path}), false))
+	sqlParts := initialParts(common, fastPathTask([]string{sqlFile.Path}, "en", snap.RenderReviewSection([]string{sqlFile.Path}), false))
 	surveyParts := surveyInitialParts(common, SurveyTask(input, "en"))
 
 	if goParts[0].Text != sqlParts[0].Text || goParts[0].Text != surveyParts[0].Text {

@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 )
 
@@ -24,10 +23,9 @@ func checkpointInputDiff(content string) *diff.Set {
 }
 
 func checkpointInputKey(in *source.ReviewInput) string {
-	opts := Options{Input: in, Language: "en", Plan: "groups", MaxGroups: 4}
+	opts := Options{Input: in, Language: "en", Plan: "survey"}
 	common := BuildCommon(in, opts.Language)
-	groups, _ := plan.Capped(in.Diff.Reviewed(), plan.DefaultGroupDiffBudget, fullDiffCap, opts.MaxGroups)
-	return ComputeInputFingerprint(common, opts, groups, false)
+	return ComputeInputFingerprint(common, opts, false)
 }
 
 func TestCheckpointIdentityUsesUntruncatedDiff(t *testing.T) {

@@ -11,7 +11,6 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/tools"
 )
@@ -32,8 +31,7 @@ func TestReviewerAndSurveyPrefixesAreByteIdentical(t *testing.T) {
 	input.Known = []finding.Finding{known}
 	input.Prior = []source.PriorFinding{{Finding: known, Replies: []source.ThreadReply{{Author: "alice", Body: "maybe fixed"}}}}
 	common := BuildCommon(input, "zh")
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, "zh")
+	reviewTask := fastPathTask(reviewedPaths(input), "zh", "", false)
 	surveyTask := SurveyTask(input, "zh")
 	reviewer := initialParts(common, reviewTask)
 	survey := initialParts(common, surveyTask)
@@ -59,7 +57,7 @@ func TestReviewerAndSurveyPrefixesAreByteIdentical(t *testing.T) {
 		t.Fatal("task placeholder was not rendered")
 	}
 }
-func TestVisibleDiffLinesRespectGroupBoundaries(t *testing.T) {
+func TestVisibleDiffLinesExcludesDeletedAndSensitive(t *testing.T) {
 	input := testInput()
 	f := input.Diff.Files[0]
 	f.Hunks = append(f.Hunks, &diff.Hunk{Lines: []diff.Line{
@@ -69,12 +67,8 @@ func TestVisibleDiffLinesRespectGroupBoundaries(t *testing.T) {
 	}})
 	other := &diff.File{Path: "private", ExcludedReason: "sensitive path", Hunks: f.Hunks}
 	deleted := &diff.File{Path: "gone", Status: diff.StatusDeleted, Hunks: f.Hunks}
-	partial := visibleDiffLines(nil, []plan.Item{{File: f, Hunks: []int{1}}, {File: other}, {File: deleted}})
-	if len(partial) != 1 || len(partial[f.Path]) != 2 || partial[f.Path][10] != "context" || partial[f.Path][11] != "added" {
-		t.Fatalf("visible lines: %v", partial)
-	}
-	full := visibleDiffLines(input.Diff.Reviewed(), nil)
-	if len(full[f.Path]) != 3 || full[f.Path][1] != "fmt.Println(1)" {
+	full := visibleDiffLines([]*diff.File{f, other, deleted})
+	if len(full) != 1 || len(full[f.Path]) != 3 || full[f.Path][1] != "fmt.Println(1)" || full[f.Path][10] != "context" || full[f.Path][11] != "added" {
 		t.Fatalf("full diff: %v", full)
 	}
 }
@@ -207,18 +201,20 @@ func TestPreparedSensitiveFilesDoNotReachReviewPrompts(t *testing.T) {
 	}
 	defer cleanup()
 	common := BuildCommon(input, "en")
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	if len(groups) != 1 || !common.FullDiff {
-		t.Fatalf("expected one group and an inline diff, got %d groups, inline=%t", len(groups), common.FullDiff)
+	if !common.FullDiff {
+		t.Fatalf("expected inline diff, got FullDiff=%t", common.FullDiff)
 	}
-	grouped := ReviewTask(groups[0], len(groups), false, "en")
-	for _, prompt := range []string{common.Change, grouped} {
-		if strings.Contains(prompt, "SYNTHETIC_") || !strings.Contains(prompt, "package normal") {
-			t.Fatalf("unexpected prompt content:\n%s", prompt)
+	fast := fastPathTask(reviewedPaths(input), "en", "", false)
+	for _, prompt := range []string{common.Change, fast} {
+		if strings.Contains(prompt, "SYNTHETIC_") {
+			t.Fatalf("unexpected sensitive content in prompt:\n%s", prompt)
 		}
 	}
+	if !strings.Contains(common.Change, "package normal") {
+		t.Fatalf("missing normal diff in L2:\n%s", common.Change)
+	}
 	for _, path := range []string{".env.tracked", "private.key"} {
-		if !strings.Contains(common.Change, "- "+path+": sensitive path") || strings.Contains(grouped, path) {
+		if !strings.Contains(common.Change, "- "+path+": sensitive path") || strings.Contains(fast, path) {
 			t.Fatalf("%s should appear only as an exclusion in the change manifest", path)
 		}
 	}
@@ -244,8 +240,7 @@ func TestPullRequestAppearsInL2AndPrefixesRemainIdentical(t *testing.T) {
 	if strings.Contains(common.Change, "{{PULL_REQUEST}}") {
 		t.Fatal("pull request placeholder was not rendered")
 	}
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, "zh")
+	reviewTask := fastPathTask(reviewedPaths(input), "zh", "", false)
 	surveyTask := SurveyTask(input, "zh")
 	reviewer := initialParts(common, reviewTask)
 	survey := initialParts(common, surveyTask)
@@ -402,8 +397,7 @@ func TestChangeHintsInjectedAtTaskLevelOnlyAndPreserveL0L2CachePrefix(t *testing
 		}
 	}
 
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	reviewer := initialParts(common, ReviewTask(groups[0], len(groups), common.FullDiff, "en"))
+	reviewer := initialParts(common, fastPathTask(reviewedPaths(input), "en", "", false))
 	survey := surveyInitialParts(common, surveyTask)
 	for i := 0; i < 2; i++ {
 		if reviewer[i].Text != survey[i].Text {
@@ -416,35 +410,6 @@ func TestChangeHintsInjectedAtTaskLevelOnlyAndPreserveL0L2CachePrefix(t *testing
 	for name, task := range map[string]string{"survey": SurveyTask(simple, "en"), "plan": PlanTask(simple, "en")} {
 		if strings.Contains(task, "Automated change hints") || strings.Contains(task, "{{") || strings.Contains(task, "\n\n\n") {
 			t.Fatalf("%s task unexpectedly rendered hints or blank lines:\n%s", name, task)
-		}
-	}
-}
-
-func TestReviewGroupsEnforceRenderedTaskBudget(t *testing.T) {
-	// Two files whose combined raw diff fits in DefaultGroupDiffBudget (40000),
-	// but whose rendered ReviewTask (diff + template + file list) exceeds 40000.
-	payload := strings.Repeat("a", 19600)
-	f1 := &diff.File{
-		Path: "a/one.go", Status: diff.StatusModified, Added: 1,
-		Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: payload, HeadLine: 1}}}},
-	}
-	f2 := &diff.File{
-		Path: "a/two.go", Status: diff.StatusModified, Added: 1,
-		Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: payload, HeadLine: 1}}}},
-	}
-	combinedRaw := len(diff.Numbered([]*diff.File{f1, f2}))
-	if combinedRaw > plan.DefaultGroupDiffBudget {
-		t.Fatalf("fixture raw diff %d exceeds %d", combinedRaw, plan.DefaultGroupDiffBudget)
-	}
-	common := CommonPrompts{FullDiff: false}
-	groups, dropped := reviewGroups([]*diff.File{f1, f2}, common, 0)
-	if len(dropped) != 0 || len(groups) != 2 {
-		t.Fatalf("got %d groups (%d dropped), want 2 groups when rendered task exceeds budget", len(groups), len(dropped))
-	}
-	for _, g := range groups {
-		rendered := ReviewTask(g, len(groups), false, "en")
-		if len(rendered) > plan.DefaultGroupDiffBudget {
-			t.Fatalf("group %d rendered ReviewTask length %d exceeds budget %d", g.Index, len(rendered), plan.DefaultGroupDiffBudget)
 		}
 	}
 }

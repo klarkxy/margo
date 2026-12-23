@@ -181,19 +181,19 @@ func TestBudgetTimeoutSetsDeadlineStopReason(t *testing.T) {
 	}
 	defer artifacts.Close()
 	res, err := Run(context.Background(), Options{
-		Input:     timeoutTestInput(t),
-		Client:    &selectiveBlockStreamer{},
+		Input:     surveyTestInput(t),
+		Client:    &blockDirectionStreamer{},
 		Model:     "fake",
-		Plan:      "groups",
+		Plan:      "survey",
 		Timeout:   timeout,
 		Artifacts: artifacts,
 	})
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
-	g2 := agentReportByName(t, res, "reviewer-g2")
-	if g2.Stats.StopReason != agent.StopReasonDeadline {
-		t.Fatalf("reviewer-g2 StopReason = %q, want %q", g2.Stats.StopReason, agent.StopReasonDeadline)
+	d2 := agentReportByName(t, res, "reviewer-d2")
+	if d2.Stats.StopReason != agent.StopReasonDeadline {
+		t.Fatalf("reviewer-d2 StopReason = %q, want %q", d2.Stats.StopReason, agent.StopReasonDeadline)
 	}
 	if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "time deadline") {
 		t.Fatalf("expected time deadline warning for timed-out reviewer, got %#v", res.Warnings)

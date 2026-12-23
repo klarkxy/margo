@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -565,5 +566,49 @@ func TestReviewPRRepoSettingsFlowToReviewAndDraft(t *testing.T) {
 	}
 	if !strings.Contains(llmBody, "Japanese") && !strings.Contains(llmBody, "日本語") {
 		t.Fatalf("expected Japanese language instruction in LLM request, got: %s", llmBody)
+	}
+}
+
+func TestExecuteReviewWarnsDeprecatedGroupsPlan(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"findings\\\":[]}\"}}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer llmSrv.Close()
+
+	t.Setenv("TEST_DEPRECATED_GROUPS_KEY", "sk-test")
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{
+		Name:      "stub",
+		Protocol:  store.ProtocolOpenAIChat,
+		BaseURL:   llmSrv.URL + "/v1",
+		APIKeyEnv: "TEST_DEPRECATED_GROUPS_KEY",
+	}}
+	cfg.Model = "stub/m1"
+
+	var stderr bytes.Buffer
+	input := &source.ReviewInput{
+		Mode:    source.ModeWorktree,
+		RepoDir: t.TempDir(),
+		MainDir: t.TempDir(),
+		Base:    "base",
+		Diff: &diff.Set{Files: []*diff.File{{
+			Path: "a.go", Status: diff.StatusModified, Added: 1,
+			Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package a", HeadLine: 1}}}},
+		}}},
+	}
+	res, err := ExecuteReview(context.Background(), cfg, ReviewOptions{
+		Model:  cfg.Model,
+		Plan:   "groups",
+		Stderr: &stderr,
+	}, input)
+	if err != nil {
+		t.Fatalf("ExecuteReview failed: %v", err)
+	}
+	if !strings.Contains(stderr.String(), `plan "groups" is deprecated and now aliases "survey"`) {
+		t.Fatalf("expected deprecation warning on stderr, got: %q", stderr.String())
+	}
+	if res.Manifest == nil || res.Manifest.Mode != "fast_path" {
+		t.Fatalf("expected small legacy groups review to route via fast_path, got %+v", res.Manifest)
 	}
 }

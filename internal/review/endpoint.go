@@ -163,17 +163,6 @@ func acquireAgentSlot(ctx context.Context, opts Options, cp *checkpointCoordinat
 	return agentSlot{Endpoint: ep, spilled: ep.Name != home.Name, release: release}, nil
 }
 
-func surveyHistoryFor(opts Options, common CommonPrompts, survey agent.Result, ep Endpoint) []llm.Message {
-	if ep.Name == opts.checkpointEndpoint() || strings.TrimSpace(survey.Text) == "" {
-		return survey.Messages
-	}
-	taskText := opts.surveyTaskText
-	if taskText == "" {
-		taskText = surveyTaskForOpts(common, opts, opts.checklists)
-	}
-	return syntheticSurveyHistory(common, taskText, survey.Text)
-}
-
 func syntheticSurveyHistory(common CommonPrompts, surveyTaskText, text string) []llm.Message {
 	return markLastPartCache([]llm.Message{
 		{Role: "user", Parts: surveyInitialParts(common, surveyTaskText)},

@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -17,7 +16,6 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -276,59 +274,51 @@ func TestManifestReasonSanitizesControlCharsBeforeRedaction(t *testing.T) {
 	}
 }
 
-func TestUnfinishedGroupWithFindingIsNeverMarkedCompleted(t *testing.T) {
-	mb := NewManifestBuilder("groups")
+func TestUnfinishedFastPathWithFindingIsNeverMarkedCompleted(t *testing.T) {
+	mb := NewManifestBuilder("fast_path")
 	_ = mb.RegisterSelected("a.go", "")
 	_ = mb.RegisterSelected("b.go", "")
 	_ = mb.SealSelected()
 
-	// CRITICAL regression test for OCR's agent.go:815-828 bug:
-	// Group 2 emitted >=1 candidate finding before failing/timing out.
+	// Fast-path reviewer emitted a candidate finding before timing out.
 	// Its files MUST stay failed and NEVER be marked completed.
-	outcomes := []reviewerOutcome{
-		{
-			agentName: "reviewer-g1",
-			group:     1,
-			files:     []string{"a.go"},
-		},
-		{
-			agentName: "reviewer-g2",
-			group:     2,
-			files:     []string{"b.go"},
-			candidates: []finding.Candidate{{
-				Kind:      finding.KindBug,
-				Severity:  finding.SeverityError,
-				Path:      "b.go",
-				StartLine: 1,
-				EndLine:   1,
-				Title:     "partial finding before timeout",
-				Scenario:  "group timed out before finishing rest of b.go",
-			}},
-			err: &reviewTimeoutError{timeout: 30 * time.Second},
-		},
+	outcome := reviewerOutcome{
+		agentName: fastPathAgentName,
+		group:     1,
+		files:     []string{"a.go", "b.go"},
+		candidates: []finding.Candidate{{
+			Kind:      finding.KindBug,
+			Severity:  finding.SeverityError,
+			Path:      "b.go",
+			StartLine: 1,
+			EndLine:   1,
+			Title:     "partial finding before timeout",
+			Scenario:  "reviewer timed out before finishing rest of b.go",
+		}},
+		err: &reviewTimeoutError{timeout: 30 * time.Second},
 	}
 
-	applyGroupOutcomes(mb, nil, outcomes, false, 0)
+	applyFastPathOutcome(mb, outcome, false, 0)
 	m, err := mb.Finalize(time.Second)
 	if err != nil {
 		t.Fatalf("Finalize: %v", err)
 	}
-	if m.Status != store.CoveragePartial {
-		t.Fatalf("status = %q, want %q", m.Status, store.CoveragePartial)
+	if m.Status != store.CoverageFailed {
+		t.Fatalf("status = %q, want %q", m.Status, store.CoverageFailed)
 	}
-	if len(m.Coverage.Completed) != 1 || m.Coverage.Completed[0].Path != "a.go" {
-		t.Fatalf("completed = %+v, want only a.go", m.Coverage.Completed)
+	if len(m.Coverage.Completed) != 0 {
+		t.Fatalf("completed = %+v, want empty", m.Coverage.Completed)
 	}
-	if len(m.Coverage.Failed) != 1 || m.Coverage.Failed[0].Path != "b.go" || m.Coverage.Failed[0].Classification != store.FailureTimeout {
-		t.Fatalf("failed = %+v, want b.go with timeout classification", m.Coverage.Failed)
+	if len(m.Coverage.Failed) != 2 || m.Coverage.Failed[0].Classification != store.FailureTimeout {
+		t.Fatalf("failed = %+v, want 2 failed files with timeout classification", m.Coverage.Failed)
 	}
 	sum := m.Summary()
-	if !slices.Equal(sum.UnreviewedFiles, []string{"b.go"}) {
-		t.Fatalf("unreviewed_files = %v, want [b.go]", sum.UnreviewedFiles)
+	if !slices.Equal(sum.UnreviewedFiles, []string{"a.go", "b.go"}) {
+		t.Fatalf("unreviewed_files = %v, want [a.go b.go]", sum.UnreviewedFiles)
 	}
 }
 
-func TestRunGroupsCoverageCompletePartialSkippedAndCancelled(t *testing.T) {
+func TestRunFastPathCoverageCompleteCancelledAndSkipped(t *testing.T) {
 	t.Run("all complete writes manifest.json", func(t *testing.T) {
 		artifacts, err := NewArtifacts()
 		if err != nil {
@@ -339,10 +329,10 @@ func TestRunGroupsCoverageCompletePartialSkippedAndCancelled(t *testing.T) {
 			return terminalEvents("submit_findings", `{"findings":[]}`), nil
 		}}
 		result, err := Run(context.Background(), Options{
-			Input:     timeoutTestInput(t),
+			Input:     testInput(),
 			Client:    streamer,
 			Model:     "fake",
-			Plan:      "groups",
+			Plan:      "survey",
 			Artifacts: artifacts,
 		})
 		if err != nil {
@@ -354,7 +344,7 @@ func TestRunGroupsCoverageCompletePartialSkippedAndCancelled(t *testing.T) {
 		if result.Coverage.Status != store.CoverageComplete {
 			t.Fatalf("status = %q, want complete", result.Coverage.Status)
 		}
-		if result.Coverage.SelectedFiles != 2 || result.Coverage.CompletedFiles != 2 || result.Coverage.FailedFiles != 0 {
+		if result.Coverage.SelectedFiles != 1 || result.Coverage.CompletedFiles != 1 || result.Coverage.FailedFiles != 0 {
 			t.Fatalf("unexpected counts: %+v", result.Coverage)
 		}
 		if len(result.Coverage.UnreviewedFiles) != 0 {
@@ -373,88 +363,6 @@ func TestRunGroupsCoverageCompletePartialSkippedAndCancelled(t *testing.T) {
 		}
 	})
 
-	t.Run("single group timeout yields partial with unreviewed files", func(t *testing.T) {
-		artifacts, err := NewArtifacts()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer artifacts.Close()
-		result, err := Run(context.Background(), Options{
-			Input:     timeoutTestInput(t),
-			Client:    &selectiveBlockStreamer{},
-			Model:     "fake",
-			Plan:      "groups",
-			Timeout:   300 * time.Millisecond,
-			Artifacts: artifacts,
-		})
-		if err != nil {
-			t.Fatalf("Run: %v", err)
-		}
-		if result.Coverage == nil {
-			t.Fatal("expected non-nil Coverage")
-		}
-		if result.Coverage.Status != store.CoveragePartial {
-			t.Fatalf("status = %q, want partial", result.Coverage.Status)
-		}
-		if result.Coverage.SelectedFiles != 2 || result.Coverage.CompletedFiles != 1 || result.Coverage.FailedFiles != 1 {
-			t.Fatalf("unexpected counts: %+v", result.Coverage)
-		}
-		if !slices.Equal(result.Coverage.UnreviewedFiles, []string{"z/z.go"}) {
-			t.Fatalf("unreviewed_files = %v, want [z/z.go]", result.Coverage.UnreviewedFiles)
-		}
-		if len(result.Coverage.Failures) != 1 || result.Coverage.Failures[0].Classification != store.FailureTimeout {
-			t.Fatalf("failures = %+v, want timeout", result.Coverage.Failures)
-		}
-		if result.Coverage.RunFailure != nil {
-			t.Fatalf("controlled timeout truncation must not set run_failure: %+v", result.Coverage.RunFailure)
-		}
-	})
-
-	t.Run("max groups marks dropped group files as skipped and partial", func(t *testing.T) {
-		dir := t.TempDir()
-		makeLarge := func(p string) *diff.File {
-			f := &diff.File{Path: p, Status: diff.StatusModified, Added: 2500}
-			h := &diff.Hunk{HeadStart: 1, HeadCount: 2500}
-			for i := 1; i <= 2500; i++ {
-				h.Lines = append(h.Lines, diff.Line{Kind: diff.LineAdded, Text: "line of large test content for group cap", HeadLine: i})
-			}
-			f.Hunks = []*diff.Hunk{h}
-			return f
-		}
-		largeInput := &source.ReviewInput{
-			Mode:    source.ModeWorktree,
-			RepoDir: dir,
-			MainDir: dir,
-			Base:    "base",
-			Diff:    &diff.Set{Files: []*diff.File{makeLarge("a/a.go"), makeLarge("z/z.go")}},
-		}
-		streamer := &routeErrStreamer{handler: func(llm.Request) ([]llm.Event, error) {
-			return terminalEvents("submit_findings", `{"findings":[]}`), nil
-		}}
-		result, err := Run(context.Background(), Options{
-			Input:     largeInput,
-			Client:    streamer,
-			Model:     "fake",
-			Plan:      "groups",
-			MaxGroups: 1,
-		})
-		if err != nil {
-			t.Fatalf("Run: %v", err)
-		}
-		if result.Coverage == nil {
-			t.Fatal("expected non-nil Coverage")
-		}
-		if result.Coverage.Status != store.CoveragePartial {
-			t.Fatalf("status = %q, want partial", result.Coverage.Status)
-		}
-		if result.Coverage.SelectedFiles != 2 || result.Coverage.CompletedFiles != 1 || result.Coverage.SkippedFiles != 1 || result.Coverage.FailedFiles != 0 {
-			t.Fatalf("unexpected counts: %+v", result.Coverage)
-		}
-		if len(result.Coverage.UnreviewedFiles) != 1 {
-			t.Fatalf("expected 1 unreviewed skipped file, got %v", result.Coverage.UnreviewedFiles)
-		}
-	})
-
 	t.Run("parent cancel records RunFailure cancelled and status failed", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() {
@@ -462,10 +370,10 @@ func TestRunGroupsCoverageCompletePartialSkippedAndCancelled(t *testing.T) {
 			cancel()
 		}()
 		result, err := Run(ctx, Options{
-			Input:   timeoutTestInput(t),
+			Input:   testInput(),
 			Client:  &blockAllStreamer{},
 			Model:   "fake",
-			Plan:    "groups",
+			Plan:    "survey",
 			Timeout: time.Minute,
 		})
 		if err == nil {
@@ -498,7 +406,7 @@ func TestRunGroupsCoverageCompletePartialSkippedAndCancelled(t *testing.T) {
 			Input:  input,
 			Client: &blockAllStreamer{},
 			Model:  "fake",
-			Plan:   "groups",
+			Plan:   "survey",
 		})
 		if err != nil {
 			t.Fatalf("Run: %v", err)
@@ -581,72 +489,6 @@ func TestRunSurveyCoverageCompleteAndPartialDirections(t *testing.T) {
 }
 
 func TestRunCheckpointResumeMarksReusedFilesAndDirections(t *testing.T) {
-	t.Run("groups mode resume marks reused group files", func(t *testing.T) {
-		cpStore := NewCheckpointStore(t.TempDir())
-		input := timeoutTestInput(t)
-
-		var mu sync.Mutex
-		failGroup2 := true
-		streamer := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
-			taskText := ""
-			if len(req.Messages) > 0 && len(req.Messages[0].Parts) > 0 {
-				taskText = req.Messages[0].Parts[len(req.Messages[0].Parts)-1].Text
-			}
-			mu.Lock()
-			shouldFail := failGroup2 && strings.Contains(taskText, "review group 2 of ")
-			mu.Unlock()
-			if shouldFail {
-				return nil, &llm.HTTPError{StatusCode: 503, Body: "overloaded"}
-			}
-			return terminalEvents("submit_findings", `{"findings":[]}`), nil
-		}}
-
-		res1, err := Run(context.Background(), Options{
-			Input:           input,
-			Client:          streamer,
-			Model:           "m1",
-			EndpointModel:   "p1/m1",
-			Plan:            "groups",
-			Checkpoints:     cpStore,
-			RetryIncomplete: true,
-		})
-		if err == nil {
-			t.Fatal("expected run 1 to return retryable incomplete error")
-		}
-		if res1.Coverage == nil || res1.Coverage.Status != store.CoveragePartial {
-			t.Fatalf("run 1 coverage = %+v, want partial", res1.Coverage)
-		}
-		if res1.Coverage.CompletedFiles != 1 || res1.Coverage.FailedFiles != 1 || !slices.Equal(res1.Coverage.UnreviewedFiles, []string{"z/z.go"}) {
-			t.Fatalf("run 1 counts = %+v", res1.Coverage)
-		}
-
-		mu.Lock()
-		failGroup2 = false
-		mu.Unlock()
-
-		res2, err := Run(context.Background(), Options{
-			Input:           input,
-			Client:          streamer,
-			Model:           "m1",
-			EndpointModel:   "p1/m1",
-			Plan:            "groups",
-			Checkpoints:     cpStore,
-			RetryIncomplete: true,
-		})
-		if err != nil {
-			t.Fatalf("run 2 failed: %v", err)
-		}
-		if res2.Coverage == nil || res2.Coverage.Status != store.CoverageComplete {
-			t.Fatalf("run 2 coverage = %+v, want complete", res2.Coverage)
-		}
-		if res2.Coverage.SelectedFiles != 2 || res2.Coverage.ReusedFiles != 1 || res2.Coverage.CompletedFiles != 1 || res2.Coverage.FailedFiles != 0 {
-			t.Fatalf("run 2 counts = %+v, want selected=2 reused=1 completed=1 failed=0", res2.Coverage)
-		}
-		if len(res2.Manifest.Coverage.Reused) != 1 || res2.Manifest.Coverage.Reused[0].Path != "a/a.go" {
-			t.Fatalf("run 2 reused files = %+v, want [a/a.go]", res2.Manifest.Coverage.Reused)
-		}
-	})
-
 	t.Run("survey mode resume marks reused directions", func(t *testing.T) {
 		cpStore := NewCheckpointStore(t.TempDir())
 		input := surveyTestInput(t)
@@ -722,97 +564,18 @@ func TestClassifyFailureTypedClasses(t *testing.T) {
 	}
 }
 
-func TestApplyGroupOutcomesWithDroppedGroups(t *testing.T) {
-	mb := NewManifestBuilder("groups")
+func TestAllSelectedFilesSkippedYieldsFailed(t *testing.T) {
+	mb := NewManifestBuilder("survey")
 	_ = mb.RegisterSelected("a.go", "")
-	_ = mb.RegisterSelected("b.go", "")
 	_ = mb.SealSelected()
-
-	dropped := []plan.Group{{
-		Index: 2,
-		Items: []plan.Item{{File: &diff.File{Path: "b.go"}}},
-	}}
-	applyGroupOutcomes(mb, dropped, []reviewerOutcome{{group: 1, files: []string{"a.go"}}}, false, 0)
+	_ = mb.MarkSkipped("a.go", "group limit")
 	m, err := mb.Finalize(time.Millisecond)
 	if err != nil {
 		t.Fatalf("Finalize: %v", err)
 	}
-	if m.Status != store.CoveragePartial || len(m.Coverage.Skipped) != 1 || m.Coverage.Skipped[0].Path != "b.go" {
-		t.Fatalf("manifest = %+v", m)
+	if m.Status != store.CoverageFailed {
+		t.Fatalf("status = %q, want failed when all selected files were skipped", m.Status)
 	}
-	sum := m.Summary()
-	if !slices.Equal(sum.UnreviewedFiles, []string{"b.go"}) || sum.SkipReasons["b.go"] != string(diff.ExclusionGroupLimit) {
-		t.Fatalf("summary = %+v, want unreviewed_files=[b.go] with skip_reasons[b.go]=group limit", sum)
-	}
-}
-
-func TestSplitMultiHunkFileAggregatesAcrossGroupsAndDrops(t *testing.T) {
-	t.Run("earlier succeeded group and later failed group marks file failed", func(t *testing.T) {
-		mb := NewManifestBuilder("groups")
-		_ = mb.RegisterSelected("big.go", "")
-		_ = mb.RegisterSelected("ok.go", "")
-		_ = mb.SealSelected()
-
-		outcomes := []reviewerOutcome{
-			{group: 1, files: []string{"big.go", "ok.go"}, reused: true},
-			{group: 2, files: []string{"big.go"}, err: &reviewTimeoutError{timeout: 10 * time.Second}},
-		}
-		applyGroupOutcomes(mb, nil, outcomes, false, 0)
-		m, err := mb.Finalize(time.Second)
-		if err != nil {
-			t.Fatalf("Finalize: %v", err)
-		}
-		if m.Status != store.CoveragePartial {
-			t.Fatalf("status = %q, want partial", m.Status)
-		}
-		if len(m.Coverage.Reused) != 1 || m.Coverage.Reused[0].Path != "ok.go" {
-			t.Fatalf("reused = %+v, want only ok.go", m.Coverage.Reused)
-		}
-		if len(m.Coverage.Failed) != 1 || m.Coverage.Failed[0].Path != "big.go" || m.Coverage.Failed[0].Classification != store.FailureTimeout {
-			t.Fatalf("failed = %+v, want big.go(timeout)", m.Coverage.Failed)
-		}
-	})
-
-	t.Run("earlier succeeded group and dropped group marks file skipped not completed", func(t *testing.T) {
-		mb := NewManifestBuilder("groups")
-		_ = mb.RegisterSelected("big.go", "")
-		_ = mb.RegisterSelected("ok.go", "")
-		_ = mb.SealSelected()
-
-		dropped := []plan.Group{{Index: 2, Items: []plan.Item{{File: &diff.File{Path: "big.go"}}}}}
-		outcomes := []reviewerOutcome{{group: 1, files: []string{"big.go", "ok.go"}}}
-		applyGroupOutcomes(mb, dropped, outcomes, false, 0)
-		m, err := mb.Finalize(time.Second)
-		if err != nil {
-			t.Fatalf("Finalize: %v", err)
-		}
-		if m.Status != store.CoveragePartial {
-			t.Fatalf("status = %q, want partial", m.Status)
-		}
-		if len(m.Coverage.Completed) != 1 || m.Coverage.Completed[0].Path != "ok.go" {
-			t.Fatalf("completed = %+v, want only ok.go", m.Coverage.Completed)
-		}
-		if len(m.Coverage.Skipped) != 1 || m.Coverage.Skipped[0].Path != "big.go" {
-			t.Fatalf("skipped = %+v, want big.go", m.Coverage.Skipped)
-		}
-		if sum := m.Summary(); !slices.Equal(sum.UnreviewedFiles, []string{"big.go"}) {
-			t.Fatalf("unreviewed_files = %v, want [big.go]", sum.UnreviewedFiles)
-		}
-	})
-
-	t.Run("all selected files skipped yields failed not skipped", func(t *testing.T) {
-		mb := NewManifestBuilder("groups")
-		_ = mb.RegisterSelected("a.go", "")
-		_ = mb.SealSelected()
-		_ = mb.MarkSkipped("a.go", "group limit")
-		m, err := mb.Finalize(time.Millisecond)
-		if err != nil {
-			t.Fatalf("Finalize: %v", err)
-		}
-		if m.Status != store.CoverageFailed {
-			t.Fatalf("status = %q, want failed when all selected files were skipped", m.Status)
-		}
-	})
 }
 
 func TestSurveyBudgetTimeoutTakesPrecedenceOverEarlierDirectionFailure(t *testing.T) {
@@ -901,20 +664,24 @@ func TestRecheckOnlyBudgetTimeoutMarksCoverageFailedNotSkipped(t *testing.T) {
 
 func TestAllReviewersFailPreservesPerOutcomeFailureClassesWithoutRunFailure(t *testing.T) {
 	streamer := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
-		taskText := ""
-		if len(req.Messages) > 0 && len(req.Messages[0].Parts) > 0 {
-			taskText = req.Messages[0].Parts[len(req.Messages[0].Parts)-1].Text
+		last := req.Messages[len(req.Messages)-1].Parts
+		text := last[len(last)-1].Text
+		switch {
+		case strings.Contains(text, "plan the review"):
+			return terminalEvents("", `{"directions":[{"name":"flow","focus":"f","questions":["q"]},{"name":"errors","focus":"f","questions":["q"]}]}`), nil
+		case strings.Contains(text, "review direction 1"):
+			return nil, &llm.HTTPError{StatusCode: 503, Body: "overloaded"}
+		case strings.Contains(text, "review direction 2"):
+			return terminalEvents("", "not valid json"), nil
+		default:
+			return terminalEvents("", "survey summary"), nil
 		}
-		if strings.Contains(taskText, "review group 2 of ") {
-			return terminalEvents("submit_findings", "not valid json"), nil
-		}
-		return nil, &llm.HTTPError{StatusCode: 503, Body: "overloaded"}
 	}}
 	res, err := Run(context.Background(), Options{
-		Input:  timeoutTestInput(t),
+		Input:  surveyTestInput(t),
 		Client: streamer,
 		Model:  "fake",
-		Plan:   "groups",
+		Plan:   "survey",
 	})
 	if err == nil || !errors.Is(err, errEveryReviewerFailed) {
 		t.Fatalf("expected errEveryReviewerFailed, got %v", err)
@@ -923,40 +690,16 @@ func TestAllReviewersFailPreservesPerOutcomeFailureClassesWithoutRunFailure(t *t
 		t.Fatalf("coverage = %+v, want failed", res.Coverage)
 	}
 	if res.Coverage.RunFailure != nil {
-		t.Fatalf("expected nil RunFailure so per-group typed failures are not clobbered, got %+v", res.Coverage.RunFailure)
+		t.Fatalf("expected nil RunFailure so per-direction typed failures are not clobbered, got %+v", res.Coverage.RunFailure)
 	}
 	classes := map[string]store.FailureClass{}
 	for _, f := range res.Coverage.Failures {
-		classes[f.Path] = f.Classification
+		if f.Direction != "" {
+			classes[f.Direction] = f.Classification
+		}
 	}
-	if classes["a/a.go"] != store.FailureProvider || classes["z/z.go"] != store.FailureFormat {
-		t.Fatalf("per-file failure classes = %+v, want a/a.go=provider, z/z.go=format", classes)
-	}
-}
-
-func TestCheckpointFingerprintDistinguishesSplitGroupHunks(t *testing.T) {
-	file := &diff.File{
-		Path: "big.go",
-		Hunks: []*diff.Hunk{
-			{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "a", HeadLine: 1}}},
-			{HeadStart: 10, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "b", HeadLine: 10}}},
-			{HeadStart: 20, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "c", HeadLine: 20}}},
-		},
-	}
-	in := &source.ReviewInput{Mode: source.ModeWorktree, MainDir: t.TempDir(), Diff: &diff.Set{Files: []*diff.File{file}}}
-	opts := Options{Input: in, Language: "en", Plan: "groups"}
-	common := BuildCommon(in, "en")
-
-	g1 := []plan.Group{
-		{Index: 1, Items: []plan.Item{{File: file, Hunks: []int{0}}}},
-		{Index: 2, Items: []plan.Item{{File: file, Hunks: []int{1, 2}}}},
-	}
-	g2 := []plan.Group{
-		{Index: 1, Items: []plan.Item{{File: file, Hunks: []int{0, 1}}}},
-		{Index: 2, Items: []plan.Item{{File: file, Hunks: []int{2}}}},
-	}
-	if ComputeInputFingerprint(common, opts, g1, false) == ComputeInputFingerprint(common, opts, g2, false) {
-		t.Fatal("different split group hunk subsets produced identical checkpoint fingerprint")
+	if classes["1. flow"] != store.FailureProvider || classes["2. errors"] != store.FailureFormat {
+		t.Fatalf("per-direction failure classes = %+v, want 1. flow=provider, 2. errors=format", classes)
 	}
 }
 
@@ -1025,26 +768,21 @@ func TestSnapshotFailureRecordedConsistentlyInResultAndManifest(t *testing.T) {
 }
 
 func TestWarmCanceledUnderBudgetMapsToTimeoutAndOverridePendingCause(t *testing.T) {
-	// P1 open recheck (a): synthetic context.Canceled under concurrent budgetFired maps to FailureTimeout.
-	mb := NewManifestBuilder("groups")
+	// Synthetic context.Canceled under concurrent budgetFired maps to FailureTimeout.
+	mb := NewManifestBuilder("fast_path")
 	_ = mb.RegisterSelected("a.go", "")
-	_ = mb.RegisterSelected("b.go", "")
 	_ = mb.SealSelected()
 
-	outcomes := []reviewerOutcome{
-		{group: 1, files: []string{"a.go"}, reused: true},
-		{group: 2, files: []string{"b.go"}, err: context.Canceled},
-	}
-	applyGroupOutcomes(mb, nil, outcomes, true, 15*time.Second)
+	applyFastPathOutcome(mb, reviewerOutcome{group: 1, files: []string{"a.go"}, err: context.Canceled}, true, 15*time.Second)
 	m, err := mb.Finalize(15 * time.Second)
 	if err != nil {
 		t.Fatalf("Finalize: %v", err)
 	}
-	if m.Status != store.CoveragePartial {
-		t.Fatalf("status = %q, want partial", m.Status)
+	if m.Status != store.CoverageFailed {
+		t.Fatalf("status = %q, want failed", m.Status)
 	}
 	if len(m.Coverage.Failed) != 1 || m.Coverage.Failed[0].Classification != store.FailureTimeout {
-		t.Fatalf("failed = %+v, want b.go(timeout)", m.Coverage.Failed)
+		t.Fatalf("failed = %+v, want a.go(timeout)", m.Coverage.Failed)
 	}
 
 	// Open recheck bc5448b0c6d1: later active budget expiry overrides earlier non-timeout pendingFailure.
@@ -1101,14 +839,17 @@ func TestTruncatedGraceRoundReviewerIsNotMarkedComplete(t *testing.T) {
 		t.Fatalf("failures = %+v, want budget classification", res.Coverage.Failures)
 	}
 
-	// Partial case: 1 clean group + 1 turn-limited grace-round group -> partial.
-	mb := NewManifestBuilder("groups")
+	// Partial case: 1 clean direction + 1 turn-limited grace-round direction -> partial.
+	mb := NewManifestBuilder("survey")
 	_ = mb.RegisterSelected("a.go", "")
 	_ = mb.RegisterSelected("b.go", "")
 	_ = mb.SealSelected()
-	applyGroupOutcomes(mb, nil, []reviewerOutcome{
-		{group: 1, files: []string{"a.go"}},
-		{group: 2, files: []string{"b.go"}, stats: agent.Stats{LimitReminderFired: true, StopReason: agent.StopReasonTurns}},
+	_ = mb.RegisterDirection("d:1", "1. flow")
+	_ = mb.RegisterDirection("d:2", "2. errors")
+	_ = mb.SealDirections()
+	applyDirectionOutcomes(mb, []reviewerOutcome{
+		{group: 1, direction: "1. flow"},
+		{group: 2, direction: "2. errors", stats: agent.Stats{LimitReminderFired: true, StopReason: agent.StopReasonTurns}},
 	}, false, 0)
 	m, err := mb.Finalize(time.Second)
 	if err != nil {
@@ -1117,8 +858,8 @@ func TestTruncatedGraceRoundReviewerIsNotMarkedComplete(t *testing.T) {
 	if m.Status != store.CoveragePartial {
 		t.Fatalf("status = %q, want partial", m.Status)
 	}
-	if len(m.Coverage.Failed) != 1 || m.Coverage.Failed[0].Path != "b.go" || m.Coverage.Failed[0].Classification != store.FailureTurnLimit {
-		t.Fatalf("failed = %+v, want b.go(turn_limit)", m.Coverage.Failed)
+	if len(m.Coverage.FailedDirections) != 1 || m.Coverage.FailedDirections[0].Classification != store.FailureTurnLimit {
+		t.Fatalf("failed directions = %+v, want d:2(turn_limit)", m.Coverage.FailedDirections)
 	}
 }
 

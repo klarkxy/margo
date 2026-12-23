@@ -92,6 +92,9 @@ func formatCandidateSource(baseSource, poolKey, candidate string) string {
 
 func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
 	stderr := writerOrDiscard(opts.Stderr)
+	if opts.Plan == "groups" {
+		fmt.Fprintf(stderr, "warning: plan \"groups\" is deprecated and now aliases \"survey\"\n")
+	}
 	candidates, poolCfg, poolKey, err := llm.NextPoolCandidates(cfg, opts.Model, opts.IsEndpointHealthy)
 	if err != nil {
 		return review.Result{}, err
@@ -223,7 +226,6 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				Effort:          effort,
 				Language:        lang,
 				Plan:            opts.Plan,
-				MaxGroups:       store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
 				Pool:            pool,
 				Overflow:        overflow,
 				ContextWindow:   resolved.ContextWindow,

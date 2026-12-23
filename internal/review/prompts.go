@@ -11,6 +11,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/prompts"
@@ -252,7 +253,7 @@ func BuildCommonWithBudget(input *source.ReviewInput, language string, contextWi
 
 func visibleDiffLinesForCommon(files []*diff.File, common CommonPrompts) map[string]map[int]string {
 	if len(common.FoldedFiles) == 0 {
-		return visibleDiffLines(files, nil)
+		return visibleDiffLines(files)
 	}
 	kept := make([]*diff.File, 0, len(files))
 	for _, f := range files {
@@ -261,39 +262,27 @@ func visibleDiffLinesForCommon(files []*diff.File, common CommonPrompts) map[str
 		}
 		kept = append(kept, f)
 	}
-	return visibleDiffLines(kept, nil)
+	return visibleDiffLines(kept)
 }
 
 // Use structured hunks only. A PR description or source line can imitate
-// a numbered diff header, and a split file can span multiple agents.
-func visibleDiffLines(files []*diff.File, items []plan.Item) map[string]map[int]string {
+// a numbered diff header.
+func visibleDiffLines(files []*diff.File) map[string]map[int]string {
 	visible := make(map[string]map[int]string)
-	add := func(f *diff.File, h *diff.Hunk) {
-		if f.Status == diff.StatusDeleted || f.ExcludedReason != "" {
-			return
-		}
-		for _, line := range h.Lines {
-			if line.Kind != diff.LineContext && line.Kind != diff.LineAdded {
-				continue
-			}
-			if visible[f.Path] == nil {
-				visible[f.Path] = make(map[int]string)
-			}
-			visible[f.Path][line.HeadLine] = line.Text
-		}
-	}
-	for _, item := range items {
-		if item.Hunks == nil {
-			files = append(files, item.File)
+	for _, f := range files {
+		if f == nil || f.Status == diff.StatusDeleted || f.ExcludedReason != "" {
 			continue
 		}
-		for _, i := range item.Hunks {
-			add(item.File, item.File.Hunks[i])
-		}
-	}
-	for _, f := range files {
 		for _, h := range f.Hunks {
-			add(f, h)
+			for _, line := range h.Lines {
+				if line.Kind != diff.LineContext && line.Kind != diff.LineAdded {
+					continue
+				}
+				if visible[f.Path] == nil {
+					visible[f.Path] = make(map[int]string)
+				}
+				visible[f.Path][line.HeadLine] = line.Text
+			}
 		}
 	}
 	return visible
@@ -692,57 +681,6 @@ func renderChangeHints(input *source.ReviewInput) string {
 	return plan.ChangeHints(input.Diff.Reviewed(), plan.DefaultHintMaxBytes)
 }
 
-func reviewGroups(files []*diff.File, common CommonPrompts, maxGroups int) (kept, dropped []plan.Group) {
-	return reviewGroupsWithSnapshot(files, common, maxGroups, "en", newChecklistSnapshot(context.Background(), nil, false, DefaultChecklistByteCap))
-}
-
-func reviewGroupsWithSnapshot(files []*diff.File, common CommonPrompts, maxGroups int, language string, snap *checklistSnapshot) (kept, dropped []plan.Group) {
-	return plan.CappedWithOptions(files, plan.Options{
-		Budget:    plan.DefaultGroupDiffBudget,
-		MaxBudget: fullDiffCap,
-		MaxGroups: maxGroups,
-		Fits:      reviewGroupFits(common.FullDiff, language, snap),
-	})
-}
-
-func reviewGroupFits(fullInL2 bool, language string, snap *checklistSnapshot) func(plan.Group, int) bool {
-	taskTpl := template("task-review.md")
-	findingsFmt := strings.TrimSpace(template("format-findings.md"))
-	assessmentSection := ""
-	emptyNote := "If you found no problem, reply with `{\"findings\": []}`. This is a normal result."
-	if fullInL2 {
-		// Single-group full-diff reviews include assessment instructions and the
-		// assessed findings schema; size conservatively against that worst case.
-		assessmentSection = "\n" + assessmentInstructions(language) + "\n"
-		findingsFmt = strings.TrimSpace(template("format-findings-assessed.md"))
-		emptyNote = "If you found no line-level problem, set `\"findings\"` to `[]` and still include `\"assessment\"`. This is a normal result."
-	}
-	if snap == nil {
-		snap = newChecklistSnapshot(context.Background(), nil, false, DefaultChecklistByteCap)
-	}
-	return func(group plan.Group, budget int) bool {
-		var fileLines []string
-		for _, p := range group.Paths() {
-			fileLines = append(fileLines, "- "+p)
-		}
-		groupDiff := ""
-		if !fullInL2 {
-			groupDiff = "\nDiff for your group:\n\n" + group.Diff() + "\n"
-		}
-		rendered := collapseBlankLines(render(taskTpl, map[string]string{
-			"GROUP_INDEX":         "9999",
-			"GROUP_COUNT":         "9999",
-			"GROUP_FILES":         strings.Join(fileLines, "\n"),
-			"GROUP_DIFF":          groupDiff,
-			"ASSESSMENT_SECTION":  assessmentSection,
-			"CHECKLISTS_SECTION":  snap.RenderReviewSection(group.Paths()),
-			"FINDINGS_FORMAT":     findingsFmt,
-			"EMPTY_FINDINGS_NOTE": emptyNote,
-		}))
-		return len(rendered) <= budget
-	}
-}
-
 func changeScale(input *source.ReviewInput) string {
 	files, added, deleted := 0, 0, 0
 	if input != nil && input.Diff != nil {
@@ -850,36 +788,56 @@ func manifest(set *diff.Set) string {
 	return strings.Join(lines, "\n")
 }
 
-func ReviewTask(group plan.Group, count int, fullInL2 bool, language string) string {
-	checklistsSection := defaultChecklistResolver().RenderReviewSection(group.Paths(), DefaultChecklistByteCap)
-	return reviewTask(group, count, fullInL2, count == 1 && fullInL2, language, checklistsSection)
+func initialParts(common CommonPrompts, task string) []llm.Part {
+	return []llm.Part{
+		{Kind: llm.PartText, Text: common.Repository, Cache: true},
+		{Kind: llm.PartText, Text: common.Change, Cache: true},
+		{Kind: llm.PartText, Text: task},
+	}
 }
 
-func reviewTask(group plan.Group, count int, fullInL2, includeAssessment bool, language, checklistsSection string) string {
-	var fileLines []string
-	for _, p := range group.Paths() {
-		fileLines = append(fileLines, "- "+p)
+// surveyInitialParts omits the L1 breakpoint so Survey and its forked child
+// sessions stay within Anthropic's 4-breakpoint ceiling (L0 + L2 + Survey tail
+// + rolling turn).
+func surveyInitialParts(common CommonPrompts, task string) []llm.Part {
+	return []llm.Part{
+		{Kind: llm.PartText, Text: common.Repository},
+		{Kind: llm.PartText, Text: common.Change, Cache: true},
+		{Kind: llm.PartText, Text: task},
 	}
-	groupDiff := ""
-	if !fullInL2 {
-		groupDiff = "\nDiff for your group:\n\n" + group.Diff() + "\n"
+}
+
+func markLastPartCache(messages []llm.Message) []llm.Message {
+	if len(messages) == 0 {
+		return messages
 	}
-	assessmentSection := ""
-	findingsFormat := strings.TrimSpace(template("format-findings.md"))
-	emptyNote := "If you found no problem, reply with `{\"findings\": []}`. This is a normal result."
-	if includeAssessment {
-		assessmentSection = "\n" + assessmentInstructions(language) + "\n"
-		findingsFormat = strings.TrimSpace(template("format-findings-assessed.md"))
-		emptyNote = "If you found no line-level problem, set `\"findings\"` to `[]` and still include `\"assessment\"`. This is a normal result."
+	out := make([]llm.Message, len(messages))
+	copy(out, messages)
+	for i := len(out) - 1; i >= 0; i-- {
+		parts := out[i].Parts
+		for j := len(parts) - 1; j >= 0; j-- {
+			switch parts[j].Kind {
+			case llm.PartText:
+				if parts[j].Text == "" {
+					continue
+				}
+			case llm.PartToolUse:
+				if parts[j].ToolUse == nil {
+					continue
+				}
+			case llm.PartToolResult:
+				if parts[j].ToolResult == nil {
+					continue
+				}
+			default:
+				continue
+			}
+			cloned := make([]llm.Part, len(parts))
+			copy(cloned, parts)
+			cloned[j].Cache = true
+			out[i].Parts = cloned
+			return out
+		}
 	}
-	return collapseBlankLines(render(template("task-review.md"), map[string]string{
-		"GROUP_INDEX":         fmt.Sprint(group.Index),
-		"GROUP_COUNT":         fmt.Sprint(count),
-		"GROUP_FILES":         strings.Join(fileLines, "\n"),
-		"GROUP_DIFF":          groupDiff,
-		"ASSESSMENT_SECTION":  assessmentSection,
-		"CHECKLISTS_SECTION":  checklistsSection,
-		"FINDINGS_FORMAT":     findingsFormat,
-		"EMPTY_FINDINGS_NOTE": emptyNote,
-	}))
+	return out
 }

@@ -16,7 +16,6 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/prompts"
 )
@@ -469,9 +468,9 @@ func TestTaskTemplatesRenderChecklistsWithoutUnrenderedPlaceholders(t *testing.T
 			{Path: "db/001.sql", Status: diff.StatusAdded, Added: 3},
 		}},
 	}
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-
-	revTask := ReviewTask(groups[0], len(groups), true, "en")
+	snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
+	paths := reviewedPaths(input)
+	revTask := fastPathTask(paths, "en", snap.RenderReviewSection(paths), false)
 	survTask := SurveyTask(input, "en")
 	dirTask := DirectionTaskForInput(input, []Direction{{
 		Name:      "SQL locks",
@@ -502,8 +501,7 @@ func TestCheckpointIdentityReflectsChecklistOverrides(t *testing.T) {
 	optsB := Options{Input: baseInput, Language: "en", Plan: "survey", DisableBuiltInChecklists: true}
 
 	common := BuildCommon(baseInput, "en")
-	groups := plan.Groups(baseInput.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	if ComputeInputFingerprint(common, optsA, groups, false) == ComputeInputFingerprint(common, optsB, groups, false) {
+	if ComputeInputFingerprint(common, optsA, false) == ComputeInputFingerprint(common, optsB, false) {
 		t.Fatal("toggling DisableBuiltInChecklists must change checkpoint fingerprint")
 	}
 }

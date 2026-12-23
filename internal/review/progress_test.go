@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"github.com/klarkxy/margo/internal/store"
+	"iter"
 	"reflect"
 	"strings"
 	"testing"
@@ -49,6 +50,12 @@ func TestRunReportsSurveyPipelineProgressStages(t *testing.T) {
 	}
 }
 
+type progressStreamFunc func(context.Context, llm.Request) iter.Seq2[llm.Event, error]
+
+func (f progressStreamFunc) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	return f(ctx, req)
+}
+
 func TestRunReportsRecheckOnlyAfterPrimaryReview(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -56,29 +63,54 @@ func TestRunReportsRecheckOnlyAfterPrimaryReview(t *testing.T) {
 	input.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
 	recheckStarted := make(chan struct{})
 	finishRecheck := make(chan struct{})
-	streamer := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+	streamer := progressStreamFunc(func(sctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
 		last := req.Messages[len(req.Messages)-1]
 		task := last.Parts[len(last.Parts)-1].Text
-		switch {
-		case strings.Contains(task, "plan the review"):
-			return terminalEvents("", `{"directions":[{"name":"correctness","focus":"focus","questions":["question"]}]}`)
-		case strings.Contains(task, "review direction 1"):
-			select {
-			case <-recheckStarted:
-			case <-ctx.Done():
+		return func(yield func(llm.Event, error) bool) {
+			switch {
+			case strings.Contains(task, "plan the review"):
+				for _, ev := range terminalEvents("", `{"directions":[{"name":"correctness","focus":"focus","questions":["question"]}]}`) {
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			case strings.Contains(task, "review direction 1"):
+				// Emit first chunk so launchGate releases on OnFirstResponse, then wait for recheck to start.
+				if !yield(llm.Event{Kind: llm.EventTextDelta, Text: `{"findings":`}, nil) {
+					return
+				}
+				select {
+				case <-recheckStarted:
+				case <-sctx.Done():
+					yield(llm.Event{}, sctx.Err())
+					return
+				}
+				if !yield(llm.Event{Kind: llm.EventTextDelta, Text: `[]}`}, nil) {
+					return
+				}
+				yield(llm.Event{Kind: llm.EventDone, StopReason: "stop"}, nil)
+			case strings.Contains(task, "rechecker"):
+				close(recheckStarted)
+				select {
+				case <-finishRecheck:
+				case <-sctx.Done():
+					yield(llm.Event{}, sctx.Err())
+					return
+				}
+				for _, ev := range terminalEvents("", `{"rechecks":[{"id":"f1","status":"resolved","note":"fixed"}]}`) {
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			default:
+				for _, ev := range terminalEvents("", "repo survey") {
+					if !yield(ev, nil) {
+						return
+					}
+				}
 			}
-			return terminalEvents("", `{"findings":[]}`)
-		case strings.Contains(task, "rechecker"):
-			close(recheckStarted)
-			select {
-			case <-finishRecheck:
-			case <-ctx.Done():
-			}
-			return terminalEvents("", `{"rechecks":[{"id":"f1","status":"resolved","note":"fixed"}]}`)
-		default:
-			return terminalEvents("", "repo survey")
 		}
-	}}
+	})
 	var stages []string
 	result, err := Run(ctx, Options{
 		Input: input, Client: streamer, Model: "fake", Plan: "survey",

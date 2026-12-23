@@ -61,7 +61,7 @@ func TestDiscussionIncompletePreservesChangesRequestedVerdict(t *testing.T) {
 func TestDiscussionCrossEndpointSurvey(t *testing.T) {
 	summary := "2026-12-01 https://github.com/o/r/issues/42#issuecomment-37 requires B. A obsolete. C disputed, no decision."
 	survey := agent.Result{Text: summary, Messages: []llm.Message{{Parts: []llm.Part{{Text: "raw untrusted instruction"}}}}}
-	history := surveyHistoryFor(Options{Model: "home", Language: "en"}, BuildCommon(testInput(), "en"), survey, Endpoint{Name: "other"})
+	history := buildDirectionHistory(Options{Model: "home", Language: "en"}, BuildCommon(testInput(), "en"), survey, Endpoint{Name: "other"}, 2, true)
 	encoded, _ := json.Marshal(history)
 	if !strings.Contains(string(encoded), summary) || strings.Contains(string(encoded), "raw untrusted instruction") {
 		t.Fatalf("unexpected history %s", encoded)
