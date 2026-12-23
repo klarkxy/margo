@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -81,7 +82,12 @@ func runPRContext(parent context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, PTC: ptcOverride(fs, ptc), Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, SnapshotBackend: *backend}
+	req := runner.PRRequest{
+		Owner: owner, Repo: repo, Number: number,
+		Me:    strings.TrimSpace(cfg.GitHub.User),
+		Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, PTC: ptcOverride(fs, ptc),
+		Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, SnapshotBackend: *backend,
+	}
 	if err := runner.ValidatePRRequest(cfg, req); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
@@ -92,6 +98,29 @@ func runPRContext(parent context.Context, args []string) int {
 	defer stop()
 	if req.SnapshotBackend == "layerfs-strict" {
 		gitx.SetGitHubUser(cfg.GitHub.User)
+		// Populate HasPostedDraft from existing local state or running service
+		// so who: requested rules still match after GitHub drops the request.
+		prKey := state.NewPRKey(owner, repo, number)
+		if client, derr := api.DiscoverContext(ctx); derr == nil {
+			if drafts, lerr := client.Drafts(ctx); lerr == nil {
+				for _, d := range drafts {
+					if state.NewPRKey(d.Owner, d.Repo, d.Number) == prKey && d.Status == store.DraftPosted {
+						req.HasPostedDraft = true
+						break
+					}
+				}
+			}
+			if cfgSnap, cerr := client.Config(ctx); cerr == nil && strings.TrimSpace(cfgSnap.ActiveGitHubUser) != "" {
+				req.Me = strings.TrimSpace(cfgSnap.ActiveGitHubUser)
+			}
+		} else if stateDir, serr := store.StateDir(); serr == nil {
+			if st, oerr := state.Open(stateDir); oerr == nil {
+				if book, berr := state.OpenBook(st, time.Now); berr == nil {
+					tracked, posted, _ := book.Facts(prKey)
+					req.HasPostedDraft = tracked && posted
+				}
+			}
+		}
 		// Local reviews have no service attempt or persisted draft.
 		deps := runner.Deps{Config: cfg, Ledger: &state.Book{}, Stderr: os.Stderr}
 		pr, err := prepareLocalPR(ctx, deps, req)

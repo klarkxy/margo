@@ -384,14 +384,26 @@ func canFallthroughSafely(oldAP *bool, nextRules []ruleDecisionSig, fallthroughS
 	if oldAP != nil && *oldAP {
 		return true
 	}
-	// If the shadowed rule explicitly disabled auto_post, falling through can expand
-	// whenever any repo, global, or later rule can enable auto_post.
-	if oldAP != nil && !*oldAP {
-		return !nextCfg.AnyAutoPostEnabled()
+	// If any later rule in nextRules[fallthroughStart:] can review and auto-post
+	// (either explicitly via auto_post: true, or by inheriting an enabled repo/global
+	// auto_post), releasing shadowed PRs can expand auto-posting.
+	repoOrGlobalOn := anyRepoOrGlobalAutoPostTrue(nextCfg)
+	for k := fallthroughStart; k < len(nextRules); k++ {
+		r := nextRules[k]
+		if r.Action != RouteActionReview {
+			continue
+		}
+		if r.AutoPost != nil {
+			if *r.AutoPost {
+				return false
+			}
+			continue
+		}
+		if repoOrGlobalOn {
+			return false
+		}
 	}
-	// If the shadowed rule inherited repo/global auto_post (nil), PRs previously got
-	// repo/global auto_post; falling through can still expand if any later rule sets auto_post: true.
-	return !hasRuleAutoPostTrueFrom(nextRules, fallthroughStart)
+	return true
 }
 
 func autoPostNarrowedOrSame(oldAP, newAP *bool, nextCfg Config) bool {

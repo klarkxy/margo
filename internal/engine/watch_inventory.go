@@ -87,6 +87,7 @@ type WatchRepoPreview struct {
 	ReviewPRs    int    `json:"review_prs"`
 	SkipPRs      int    `json:"skip_prs"`
 	UnmatchedPRs int    `json:"unmatched_prs"`
+	UnknownPRs   int    `json:"unknown_prs,omitempty"`
 }
 
 type WatchPreview struct {
@@ -100,5 +101,6 @@ type WatchPreview struct {
 	RequiresConfirmation bool               `json:"requires_confirmation"`
 	RuleHits             []WatchRuleHit     `json:"rule_hits"`
 	UnmatchedOpenPRs     int                `json:"unmatched_open_prs"`
+	UnknownOpenPRs       int                `json:"unknown_open_prs,omitempty"`
 	RepoHits             []WatchRepoPreview `json:"repo_hits,omitempty"`
 }

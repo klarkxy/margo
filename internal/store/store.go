@@ -139,6 +139,11 @@ func EqualRepoConfig(a, b RepoConfig) bool {
 	return a == b
 }
 
+// EffectiveWatchMode returns RepoWatchInclude for explicitly polled repos
+// (watch_mode="include" or watch=true), RepoWatchExclude for explicitly
+// excluded repos, or "" for override-only entries that follow watch.owners
+// auto-discovery (matching legacy implicit inherit semantics without pinning
+// forks or surviving removal from watch.owners).
 func (r RepoConfig) EffectiveWatchMode() string {
 	switch strings.ToLower(strings.TrimSpace(r.WatchMode)) {
 	case RepoWatchInclude:

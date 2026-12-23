@@ -83,7 +83,11 @@ func runReposList(args []string, stdout, stderr io.Writer) int {
 		}
 		watchMode := r.EffectiveWatchMode()
 		if watchMode == "" {
-			watchMode = "auto"
+			if owner, _, ok := strings.Cut(strings.TrimSpace(r.Name), "/"); ok && cfg.Watch.HasOwner(owner) {
+				watchMode = "owner"
+			} else {
+				watchMode = "unconfigured"
+			}
 		}
 		parts := []string{"watch=" + watchMode}
 		if r.Model != "" {
@@ -446,7 +450,11 @@ func resolveReposSetPath(ctx context.Context, cfg *store.Config, repoValue strin
 	if name == "" {
 		return modelTarget{}, fmt.Errorf("repository %q has no GitHub owner/repo remote", repoValue)
 	}
-	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: name})
+	newEntry := store.RepoConfig{Name: name}
+	if owner, _, ok := strings.Cut(strings.TrimSpace(name), "/"); ok && !cfg.Watch.HasOwner(owner) {
+		newEntry.SetWatchMode(store.RepoWatchInclude)
+	}
+	cfg.Repos = append(cfg.Repos, newEntry)
 	return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + name}, nil
 }
 

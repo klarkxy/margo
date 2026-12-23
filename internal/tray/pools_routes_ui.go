@@ -1084,7 +1084,7 @@ func (m *Model) routeInspectPanel(c *ui.Context, pal palette, choices routeChoic
 
 func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 	m.ensureRulePreview()
-	ruleHits, unmatchedOpen, hasHits := m.ruleLiveHitCounts()
+	ruleHits, unmatchedOpen, unknownOpen, hasHits := m.ruleLiveHitCounts()
 
 	ui.Column(c).
 		FillWidth().
@@ -1152,7 +1152,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 								uiBadge(c, m.Text("ruleAutoPostOff"), toneNeutral)
 							}
 						}
-						if hasHits && idx < len(ruleHits) {
+						if hasHits && unknownOpen == 0 && idx < len(ruleHits) {
 							hitTone := toneNeutral
 							if ruleHits[idx] > 0 {
 								hitTone = toneInfo
@@ -1266,7 +1266,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 					if newModelOptsOpen {
 						m.routeOverridesEditor(c, pal, "route-new", &m.cfgForm.NewRouteModel, &m.cfgForm.NewRouteIntensity, &m.cfgForm.NewRouteEffort, false)
 					}
-					if hasHits && len(ruleHits) > len(m.cfgForm.Routes) {
+					if hasHits && unknownOpen == 0 && len(ruleHits) > len(m.cfgForm.Routes) {
 						uiBadge(c, fmt.Sprintf(m.Text("ruleHitsOpenPRs"), ruleHits[len(m.cfgForm.Routes)]), toneInfo)
 					}
 					ui.Text(c, m.Text("routeEditImpactSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
@@ -1299,6 +1299,9 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 
 			if hasHits && unmatchedOpen > 0 {
 				ui.Text(c, fmt.Sprintf(m.Text("ruleUnmatchedOpenPRs"), unmatchedOpen)).FontSize(12).TextColor(pal.TextMuted)
+			}
+			if hasHits && unknownOpen > 0 {
+				ui.Text(c, fmt.Sprintf(m.Text("ruleUnknownOpenPRs"), unknownOpen)).FontSize(12).TextColor(pal.Warning)
 			}
 		})
 }

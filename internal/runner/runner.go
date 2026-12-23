@@ -329,6 +329,12 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		reviewersKnown = true
 		requestedReviewers = pull.RequestedReviewers
 	}
+	hasPostedDraft := req.HasPostedDraft
+	if !hasPostedDraft && d.Ledger != nil {
+		if _, ok, err := d.Ledger.LatestPostedDraft(req.Owner, req.Repo, req.Number); err == nil && ok {
+			hasPostedDraft = true
+		}
+	}
 	settings, err := store.ResolveRunFor(d.Config, store.RunScope{
 		Repo:               repoEntry,
 		Person:             person,
@@ -338,7 +344,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		Me:                 me,
 		ReviewersKnown:     reviewersKnown,
 		RequestedReviewers: requestedReviewers,
-		HasPostedDraft:     req.HasPostedDraft,
+		HasPostedDraft:     hasPostedDraft,
 		Flags:              store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout, Plan: req.Plan, PTC: req.PTC, Intensity: req.Intensity},
 	})
 	if err != nil {

@@ -96,3 +96,36 @@ func TestPRViewExposesMatchedRuleMetadata(t *testing.T) {
 		t.Fatalf("PR #2 view = %+v", pr2)
 	}
 }
+
+func TestPreviewWatchCountsUnknownReviewersSeparately(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "o/r", WatchMode: store.RepoWatchInclude}}
+	cfg.Routes = []store.RouteConfig{
+		{Name: "requested", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview},
+	}
+	snap := Snapshot{
+		Me:     "klarkxy",
+		config: cfg,
+		Watch: WatchInventory{
+			InventoryVersion: "inv.1",
+			ConfigRevision:   "rev.1",
+			Login:            "klarkxy",
+			State:            "complete",
+			Repos:            []WatchRepo{{Name: "o/r", InScope: true, WatchMode: store.RepoWatchInclude, Scan: "success"}},
+		},
+		openPRs: []previewPR{
+			{Repo: "o/r", Author: "alice", AuthorAssociation: "CONTRIBUTOR", ReviewersKnown: false},
+			{Repo: "o/r", Author: "bob", AuthorAssociation: "CONTRIBUTOR", ReviewersKnown: true, RequestedReviewers: []string{"klarkxy"}},
+		},
+	}
+	p, err := snap.PreviewWatch(cfg, "rev.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.UnknownOpenPRs != 1 || p.UnmatchedOpenPRs != 0 || p.RuleHits[0].Review != 1 {
+		t.Fatalf("unexpected unknown counts: %+v", p)
+	}
+	if len(p.RepoHits) != 1 || p.RepoHits[0].OpenPRs != 2 || p.RepoHits[0].ReviewPRs != 1 || p.RepoHits[0].UnknownPRs != 1 {
+		t.Fatalf("unexpected repo hits: %+v", p.RepoHits)
+	}
+}

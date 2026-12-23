@@ -425,6 +425,27 @@ func TestAutoPostMayExpandByRules(t *testing.T) {
 	if !AutoPostMayExpand(shadowBase, shadowModelOnly) {
 		t.Fatal("demoting earlier review rule to model-only above auto_post=true rule must require confirmation")
 	}
+
+	// Narrowing or deleting an earlier review rule with auto_post=nil above
+	// another review rule with auto_post=nil while global watch.auto_post=true
+	// must also require confirmation.
+	globalBase := DefaultConfig()
+	globalBase.Watch.AutoPost = true
+	globalBase.Routes = []RouteConfig{
+		{Name: "team", Authors: []string{"OWNER", "MEMBER"}, Action: RouteActionReview},
+		{Name: "fallback", Action: RouteActionReview},
+	}
+	globalNarrow := globalBase
+	globalNarrow.Routes = CloneRoutes(globalBase.Routes)
+	globalNarrow.Routes[0].Authors = []string{"OWNER"}
+	if !AutoPostMayExpand(globalBase, globalNarrow) {
+		t.Fatal("narrowing earlier nil auto_post rule above fallback nil rule with global auto_post=true must require confirmation")
+	}
+	globalDrop := globalBase
+	globalDrop.Routes = CloneRoutes(globalBase.Routes[1:])
+	if !AutoPostMayExpand(globalBase, globalDrop) {
+		t.Fatal("deleting earlier nil auto_post rule above fallback nil rule with global auto_post=true must require confirmation")
+	}
 }
 
 func TestSaveAndLoadPreservesEmptyWatchAuthorsDenyAll(t *testing.T) {

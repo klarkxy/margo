@@ -233,6 +233,9 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 		case store.RuleEvalNoMatch:
 			p.UnmatchedOpenPRs++
 			rp.UnmatchedPRs++
+		case store.RuleEvalIdentityUnknown, store.RuleEvalReviewersUnknown:
+			p.UnknownOpenPRs++
+			rp.UnknownPRs++
 		}
 	}
 	if len(repoHitsByKey) > 0 {

@@ -154,9 +154,28 @@ func TestConfigExplainOrderedRules(t *testing.T) {
 		t.Fatalf("bot rule = %+v", byKey["review.rule"])
 	}
 
-	// Contributor on Fei-Craft/DS-Bot matches #3 ds-bot-ext with model=cheap and auto_post=false.
+	// Omitting --requested with an earlier who:requested rule reports unknown (reviewers_unknown).
 	out = captureStdout(t, func() {
 		code = runConfig([]string{"explain", "--repo", "Fei-Craft/DS-Bot", "--author", "alice", "--role", "CONTRIBUTOR", "--json"})
+	})
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	got.Settings = nil
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	byKey = map[string]store.EffectiveSetting{}
+	for _, s := range got.Settings {
+		byKey[s.Key] = s
+	}
+	if byKey["review.decision"].Value != "unknown" || byKey["review.decision"].Source != "reviewers_unknown" {
+		t.Fatalf("omitted --requested = decision=%+v, want unknown/reviewers_unknown", byKey["review.decision"])
+	}
+
+	// Passing --requested=false lets contributor on Fei-Craft/DS-Bot match #3 ds-bot-ext with model=cheap and auto_post=false.
+	out = captureStdout(t, func() {
+		code = runConfig([]string{"explain", "--repo", "Fei-Craft/DS-Bot", "--author", "alice", "--role", "CONTRIBUTOR", "--requested=false", "--json"})
 	})
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)

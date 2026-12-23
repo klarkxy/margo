@@ -595,7 +595,24 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
-		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, PTC: body.PTC, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend}
+		key := state.NewPRKey(owner, repo, number)
+		snap := eng.Snapshot()
+		me := strings.TrimSpace(snap.Me)
+		if me == "" {
+			me = strings.TrimSpace(config.GitHub.User)
+		}
+		hasPostedDraft := false
+		if book := eng.Book(); book != nil {
+			tracked, posted, _ := book.Facts(key)
+			hasPostedDraft = tracked && posted
+		}
+		req := runner.PRRequest{
+			Owner: owner, Repo: repo, Number: number,
+			Me: me, HasPostedDraft: hasPostedDraft,
+			Model: body.Model, Effort: body.Effort, Plan: body.Plan, PTC: body.PTC,
+			Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh,
+			Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend,
+		}
 		if err := runner.ValidatePRRequest(config, req); err != nil {
 			writeError(w, err)
 			return
@@ -604,9 +621,8 @@ func NewServer(b Backend) *Handler {
 		if via == "" {
 			via = "api"
 		}
-		key := state.NewPRKey(owner, repo, number)
 		knownClosed := false
-		for _, pv := range eng.Snapshot().PRs {
+		for _, pv := range snap.PRs {
 			if pv.Key == key {
 				knownClosed = pv.State == "closed"
 				break

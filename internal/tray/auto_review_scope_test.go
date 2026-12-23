@@ -204,11 +204,28 @@ func TestOrderedRulesReviewReworkRegressions(t *testing.T) {
 
 	// 2. Hit counts & post-add stats stay pending/unknown until server PreviewWatch responds.
 	m.prs = []engine.PRView{{Key: state.NewPRKey("o", "mixed", 1), State: "open", Author: "a"}}
-	if _, _, hasData := m.ruleLiveHitCounts(); hasData {
+	if _, _, _, hasData := m.ruleLiveHitCounts(); hasData {
 		t.Fatal("ruleLiveHitCounts fabricated counts without valid server preview")
 	}
-	if _, _, known := m.repoPostAddStats("o/mixed", discoveryRead{}); known {
+	if _, _, _, known := m.repoPostAddStats("o/mixed", discoveryRead{}); known {
 		t.Fatal("repoPostAddStats fabricated counts without valid server preview")
+	}
+
+	// 2b. Unknown PR counts surface explicitly instead of showing definitive 0 hits.
+	m.cfgRevision = "rev1"
+	m.rulePreview = api.WatchPreview{
+		RuleHits:       make([]api.WatchRuleHit, len(m.cfgForm.Routes)),
+		UnknownOpenPRs: 2,
+		RepoHits:       []api.WatchRepoPreview{{Name: "o/mixed", OpenPRs: 3, ReviewPRs: 1, UnknownPRs: 2}},
+	}
+	m.rulePreviewRev = m.cfgRevision
+	m.rulePreviewEdit = m.cfgEditRev
+	m.rulePreviewValid = true
+	if _, _, unk, hasData := m.ruleLiveHitCounts(); !hasData || unk != 2 {
+		t.Fatalf("ruleLiveHitCounts unknown = %d hasData=%v, want 2/true", unk, hasData)
+	}
+	if openC, revC, unkC, known := m.repoPostAddStats("o/mixed", discoveryRead{}); !known || openC != 3 || revC != 1 || unkC != 2 {
+		t.Fatalf("repoPostAddStats = (%d,%d,%d,%v), want (3,1,2,true)", openC, revC, unkC, known)
 	}
 
 	// 3. Bot self-only warning derives from active rules, not deprecated WatchWhoIdx.
@@ -297,6 +314,42 @@ func TestOrderedRulesReviewReworkRegressions(t *testing.T) {
 	noneCfg.Routes = nil
 	if got := s.scopeLabel(noneCfg, pr); got != "prNoRuleMatch" {
 		t.Fatalf("no rules scopeLabel = %q, want prNoRuleMatch", got)
+	}
+
+	// 10. Settings PR comparison preview populates Me in exampleScope so who:me model rules resolve.
+	meCfg := store.DefaultConfig()
+	meCfg.Model = "p/global"
+	meCfg.Providers = []store.ProviderConfig{{Name: "p", BaseURL: "https://example.com/v1"}}
+	meCfg.Routes = []store.RouteConfig{{Name: "my-fast", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview, Model: "p/fast"}}
+	meModel := NewModel(&fakeClient{status: api.Status{Language: "en"}, cfg: meCfg, hasCfg: true})
+	meModel.cfgBase, meModel.cfgForm, meModel.cfgFormInit, meModel.cfgRevision = meCfg, newConfigForm(meCfg), true, "r1"
+	sMe := s
+	sMe.config = api.ConfigSnapshot{Revision: "r1", Config: meCfg}
+	prMe := engine.PRView{Key: state.NewPRKey("o", "r", 2), Head: "abc", Author: "me-user", AuthorAssociation: "OWNER"}
+	cmp := meModel.comparePR(sMe, prMe, false)
+	if cmp.appliedErr != nil || cmp.applied.Model.Value != "p/fast" {
+		t.Fatalf("comparePR did not resolve who:me model: %+v", cmp)
+	}
+
+	// 11. Owner-discovered repo switched to exclude/include can return to follow-discovery ("").
+	cfgDisc := store.DefaultConfig()
+	cfgDisc.Watch.Owners = []string{"klarkxy"}
+	mDisc, _ := discoveryT10Fixture(t, cfgDisc, discoveryF58(false))
+	row := repoRow{Name: "klarkxy/margo", Owner: "klarkxy", Inventory: true, Watched: true}
+	vDisc := ui.NewTester(func(c *ui.Context) { mDisc.repoEditor(c, lightPalette, row) }, 960, 600)
+	if err := vDisc.Click(mDisc.Text("repoWatchExclude")); err != nil {
+		t.Fatal(err)
+	}
+	vDisc.Frame()
+	if len(mDisc.cfgForm.Repos) != 1 || mDisc.cfgForm.Repos[0].EffectiveWatchMode() != store.RepoWatchExclude {
+		t.Fatalf("expected exclude after clicking Do not poll: %+v", mDisc.cfgForm.Repos)
+	}
+	if err := vDisc.Click(mDisc.Text("repoFollowDiscovery")); err != nil {
+		t.Fatal(err)
+	}
+	vDisc.Frame()
+	if len(mDisc.cfgForm.Repos) != 0 {
+		t.Fatalf("Follow auto-discovery did not restore unconfigured discovery state: %+v", mDisc.cfgForm.Repos)
 	}
 }
 

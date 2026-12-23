@@ -219,13 +219,17 @@ func runConfigExplain(args []string) int {
 		me = strings.TrimSpace(cfg.GitHub.User)
 	}
 	scope.Me = me
-	if *requested {
+	requestedPassed := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "requested" {
+			requestedPassed = true
+		}
+	})
+	if requestedPassed {
 		scope.ReviewersKnown = true
-		if me != "" {
+		if *requested && me != "" {
 			scope.RequestedReviewers = []string{me}
 		}
-	} else if me != "" {
-		scope.ReviewersKnown = true
 	}
 	settings, err := store.ExplainConfig(cfg, scope)
 	if err != nil {

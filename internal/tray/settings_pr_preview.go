@@ -135,6 +135,19 @@ func exampleScope(pr engine.PRView) store.RunScope {
 	return scope
 }
 
+func (s prPreviewSnapshot) exampleScope(pr engine.PRView) store.RunScope {
+	scope := exampleScope(pr)
+	me := strings.TrimSpace(s.discovery.inventory.Login)
+	if me == "" {
+		me = strings.TrimSpace(s.config.ActiveGitHubUser)
+	}
+	if me == "" {
+		me = strings.TrimSpace(s.config.Config.GitHub.User)
+	}
+	scope.Me = me
+	return scope
+}
+
 // Only predict repository, role and author filters, never eligibility. PRView
 // does not contain the requested reviewer list or all live scheduling inputs.
 func (s prPreviewSnapshot) scopeLabel(cfg store.Config, pr engine.PRView) string {
@@ -145,7 +158,7 @@ func (s prPreviewSnapshot) scopeLabel(cfg store.Config, pr engine.PRView) string
 		s.config.RestartRequired || (s.config.ActiveGitHubUser != "" && !strings.EqualFold(s.config.ActiveGitHubUser, inv.Login)) {
 		return "prUncertain"
 	}
-	scope := exampleScope(pr)
+	scope := s.exampleScope(pr)
 	i := slices.IndexFunc(inv.Repos, func(row api.WatchRepo) bool { return strings.EqualFold(row.Name, scope.RepoName) })
 	if i < 0 {
 		return "prUncertain"
@@ -268,7 +281,7 @@ func splitPRRows(applied, draft []previewRow) (changed, uncertain, unchanged []i
 }
 
 func (m *Model) comparePR(s prPreviewSnapshot, pr engine.PRView, sample bool) prCompareResult {
-	scope := exampleScope(pr)
+	scope := s.exampleScope(pr)
 	if sample {
 		scope = m.sampleScope()
 	}

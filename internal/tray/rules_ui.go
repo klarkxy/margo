@@ -87,7 +87,7 @@ func (m *Model) autoPostSourceLabel(src string) string {
 	return m.localizedResolutionSource(strings.TrimSuffix(trimmed, ".auto_post"))
 }
 
-func (m *Model) repoPostAddStats(repo string, d discoveryRead) (openCount, reviewCount int, known bool) {
+func (m *Model) repoPostAddStats(repo string, d discoveryRead) (openCount, reviewCount, unknownCount int, known bool) {
 	key := store.RepoKey(repo)
 	// Require live server PreviewWatch so open PR / rule evaluation counts are
 	// never fabricated from incomplete local PRView fields.
@@ -96,21 +96,21 @@ func (m *Model) repoPostAddStats(repo string, d discoveryRead) (openCount, revie
 	preview := m.rulePreview
 	m.mu.Unlock()
 	if !previewValid {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	for _, rh := range preview.RepoHits {
 		if store.RepoKey(rh.Name) == key {
-			return rh.OpenPRs, rh.ReviewPRs, true
+			return rh.OpenPRs, rh.ReviewPRs, rh.UnknownPRs, true
 		}
 	}
 	// If the server preview succeeded and inventory confirmed this repo was
 	// scanned cleanly with 0 open PRs, report 0/0; otherwise stay pending.
 	for _, r := range d.inventory.Repos {
 		if store.RepoKey(r.Name) == key && r.Scan == "success" && !r.Stale && r.OpenCount != nil && *r.OpenCount == 0 {
-			return 0, 0, true
+			return 0, 0, 0, true
 		}
 	}
-	return 0, 0, false
+	return 0, 0, 0, false
 }
 
 func (m *Model) renderPostAddRepoPrompt(c *ui.Context, pal palette, d discoveryRead) {
@@ -123,10 +123,14 @@ func (m *Model) renderPostAddRepoPrompt(c *ui.Context, pal palette, d discoveryR
 		return
 	}
 	m.ensureRulePreview()
-	openCount, reviewCount, known := m.repoPostAddStats(repo, d)
+	openCount, reviewCount, unknownCount, known := m.repoPostAddStats(repo, d)
 	msg := fmt.Sprintf(m.Text("repoPostAddPromptPending"), repo)
 	if known {
-		msg = fmt.Sprintf(m.Text("repoPostAddPrompt"), repo, openCount, reviewCount)
+		if unknownCount > 0 {
+			msg = fmt.Sprintf(m.Text("repoPostAddPromptUnknown"), repo, openCount, reviewCount, unknownCount)
+		} else {
+			msg = fmt.Sprintf(m.Text("repoPostAddPrompt"), repo, openCount, reviewCount)
+		}
 	}
 	ui.Column(c).Key("repos:post-add-prompt").FillWidth().Padding(12, 14, 12, 14).Gap(8).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawPanel(p, r, pal.AccentSoft, pal.Accent)
@@ -182,10 +186,9 @@ func (m *Model) ensureRulePreview() {
 	})
 }
 
-// ruleLiveHitCounts returns per-rule open PR hit counts and unmatched count
-// from the server's POST /api/watch/preview when current. Never fabricates
-// local counts from incomplete PRView records lacking reviewer metadata.
-func (m *Model) ruleLiveHitCounts() (hits []int, unmatched int, hasData bool) {
+// ruleLiveHitCounts returns per-rule open PR hit counts, unmatched count, and
+// unknown/indeterminate count from POST /api/watch/preview when current.
+func (m *Model) ruleLiveHitCounts() (hits []int, unmatched, unknown int, hasData bool) {
 	routes := m.previewRoutes(m.cfgForm.Routes)
 	m.mu.Lock()
 	valid := m.rulePreviewValid && m.rulePreviewRev == m.cfgRevision && m.rulePreviewEdit == m.cfgEditRev
@@ -197,9 +200,9 @@ func (m *Model) ruleLiveHitCounts() (hits []int, unmatched int, hasData bool) {
 		for i, rh := range preview.RuleHits {
 			hits[i] = rh.OpenPRs
 		}
-		return hits, preview.UnmatchedOpenPRs, true
+		return hits, preview.UnmatchedOpenPRs, preview.UnknownOpenPRs, true
 	}
-	return nil, 0, false
+	return nil, 0, 0, false
 }
 
 func (m *Model) renderRuleConditionChips(c *ui.Context, pal palette, route store.RouteConfig) {
