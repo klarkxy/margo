@@ -41,7 +41,10 @@ func (env Env) fileStatsData(ctx context.Context, raw json.RawMessage) (metadata
 	if pathNote != "" {
 		notes = append(notes, pathNote)
 	}
-	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
+	start, end, rangeNotes, err := repairRange(a.StartLine, a.EndLine)
+	if err != nil {
+		return metadataData{}, err
+	}
 	notes = append(notes, rangeNotes...)
 	blob, err := env.headBlob(ctx, rel)
 	if err != nil {
@@ -117,7 +120,10 @@ func (env Env) blameData(ctx context.Context, raw json.RawMessage) (metadataData
 	if pathNote != "" {
 		notes = append(notes, pathNote)
 	}
-	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
+	start, end, rangeNotes, err := repairRange(a.StartLine, a.EndLine)
+	if err != nil {
+		return metadataData{}, err
+	}
 	notes = append(notes, rangeNotes...)
 	// The range of a blame must name lines that exist. An end_line of 0
 	// means "to the end of the file", which git does not accept as a line
@@ -179,6 +185,11 @@ type grepResult struct {
 
 func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (grepResult, error) {
 	env = env.withSensitivePaths()
+	adaptive := o.mode == "content" && !o.contextExplicit
+	reqContext := o.context
+	if adaptive {
+		reqContext = adaptiveGrepContext
+	}
 	var matches []GrepMatch
 	var err error
 	if o.base {
@@ -190,7 +201,7 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 		if gerr != nil {
 			return grepResult{}, gerr
 		}
-		matches, err = env.backend().GrepBase(ctx, GrepRequest{Pattern: o.pattern, Glob: cleanGlob, IgnoreCase: o.ignoreCase, Context: o.context, Mode: o.mode})
+		matches, err = env.backend().GrepBase(ctx, GrepRequest{Pattern: o.pattern, Glob: cleanGlob, IgnoreCase: o.ignoreCase, Context: reqContext, Mode: o.mode})
 		if err != nil {
 			return grepResult{}, err
 		}
@@ -199,7 +210,7 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 		if env.localDependencyGlob(o.glob) {
 			return env.queryDependencyGrep(ctx, o, notes)
 		}
-		matches, err = env.backend().Grep(ctx, GrepRequest{Pattern: o.pattern, Glob: o.glob, IgnoreCase: o.ignoreCase, Context: o.context, Mode: o.mode})
+		matches, err = env.backend().Grep(ctx, GrepRequest{Pattern: o.pattern, Glob: o.glob, IgnoreCase: o.ignoreCase, Context: reqContext, Mode: o.mode})
 		if err != nil {
 			return grepResult{}, err
 		}
@@ -229,7 +240,11 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 	}
 	r := grepResult{notes: notes}
 	if o.mode == "content" {
-		r.units = buildGrepUnits(entries, o.context)
+		ctxLines := reqContext
+		if adaptive {
+			entries, ctxLines = applyAdaptiveGrepContext(entries, ctxLines)
+		}
+		r.units = buildGrepUnits(entries, ctxLines)
 	} else {
 		for path, count := range counts {
 			r.counts = append(r.counts, pathCount{path, count})
@@ -237,6 +252,25 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 		sort.Slice(r.counts, func(i, j int) bool { return r.counts[i].path < r.counts[j].path })
 	}
 	return r, ctx.Err()
+}
+
+func applyAdaptiveGrepContext(entries []grepEntry, ctxLines int) ([]grepEntry, int) {
+	matchCount := 0
+	for _, e := range entries {
+		if e.match {
+			matchCount++
+		}
+	}
+	if matchCount > 0 && matchCount <= adaptiveGrepMaxMatches {
+		return entries, ctxLines
+	}
+	kept := entries[:0]
+	for _, e := range entries {
+		if e.match {
+			kept = append(kept, e)
+		}
+	}
+	return kept, 0
 }
 
 func (r grepResult) render(o grepOptions, limit int) string {

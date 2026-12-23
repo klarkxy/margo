@@ -85,6 +85,7 @@ type ErrorClass string
 
 const (
 	ErrClassProviderTransient ErrorClass = "provider_transient"
+	ErrClassProviderQuota     ErrorClass = "provider_quota"
 	ErrClassGitHubTransient   ErrorClass = "github_transient"
 	ErrClassProviderRejected  ErrorClass = "provider_rejected"
 	ErrClassTimeout           ErrorClass = "timeout"
@@ -820,6 +821,9 @@ func ClassifyError(err error) ErrorClass {
 	}
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) {
+		if httpErr.IsQuotaExhausted() {
+			return ErrClassProviderQuota
+		}
 		if httpErr.Retryable() {
 			return ErrClassProviderTransient
 		}
@@ -893,6 +897,10 @@ func Transient(c ErrorClass) bool {
 	return c == ErrClassProviderTransient || c == ErrClassGitHubTransient
 }
 
+func TripsBreaker(c ErrorClass) bool {
+	return c == ErrClassProviderTransient || c == ErrClassProviderQuota
+}
+
 func Backoff(retry int) time.Duration {
 	switch retry {
 	case 1:
@@ -904,24 +912,47 @@ func Backoff(retry int) time.Duration {
 	}
 }
 
+const DefaultQuotaCooldown = 20 * time.Minute
+
 type Breaker struct {
-	Threshold int
-	Window    time.Duration
-	Cooldown  time.Duration
+	Threshold     int
+	Window        time.Duration
+	Cooldown      time.Duration
+	QuotaCooldown time.Duration
 
 	failures    []time.Time
 	lastFailure time.Time
 	open        bool
+	openUntil   time.Time
 }
 
 func NewBreaker() *Breaker {
-	return &Breaker{Threshold: 3, Window: 10 * time.Minute, Cooldown: 5 * time.Minute}
+	return &Breaker{
+		Threshold:     3,
+		Window:        10 * time.Minute,
+		Cooldown:      5 * time.Minute,
+		QuotaCooldown: DefaultQuotaCooldown,
+	}
 }
 
 func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	if class == "" {
 		b.failures = nil
+		b.lastFailure = time.Time{}
 		b.open = false
+		b.openUntil = time.Time{}
+		return
+	}
+	if class == ErrClassProviderQuota {
+		cd := b.QuotaCooldown
+		if cd <= 0 {
+			cd = DefaultQuotaCooldown
+		}
+		b.lastFailure = at
+		b.open = true
+		if until := at.Add(cd); until.After(b.openUntil) {
+			b.openUntil = until
+		}
 		return
 	}
 	if class != ErrClassProviderTransient {
@@ -937,14 +968,22 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 		}
 	}
 	b.failures = kept
-	b.open = b.Threshold > 0 && len(b.failures) >= b.Threshold
+	if b.Threshold > 0 && len(b.failures) >= b.Threshold {
+		b.open = true
+		if until := at.Add(b.Cooldown); until.After(b.openUntil) {
+			b.openUntil = until
+		}
+	}
 }
 
 func (b *Breaker) OpenUntil(now time.Time) time.Time {
 	if !b.open {
 		return time.Time{}
 	}
-	until := b.lastFailure.Add(b.Cooldown)
+	until := b.openUntil
+	if until.IsZero() && !b.lastFailure.IsZero() {
+		until = b.lastFailure.Add(b.Cooldown)
+	}
 	if now.Before(until) {
 		return until
 	}
@@ -977,7 +1016,7 @@ func (s *BreakerSet) Record(endpoint string, class ErrorClass, at time.Time) {
 	defer s.mu.Unlock()
 	b, ok := s.breakers[key]
 	if !ok {
-		if class == "" || class != ErrClassProviderTransient {
+		if class == "" || !TripsBreaker(class) {
 			return
 		}
 		b = NewBreaker()

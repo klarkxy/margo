@@ -67,6 +67,9 @@ func TestPoolValidateAndCandidateOrdering(t *testing.T) {
 	if !IsFailoverEligibleError(&HTTPError{StatusCode: 429, Body: "rate limit"}) {
 		t.Fatal("429 should be failover-eligible")
 	}
+	if !IsFailoverEligibleError(&HTTPError{StatusCode: 429, Body: `{"error":{"code":"insufficient_quota"}}`}) {
+		t.Fatal("429 insufficient_quota should be failover-eligible")
+	}
 	if !IsFailoverEligibleError(&TransportError{Err: errors.New("connection refused")}) {
 		t.Fatal("transport error should be failover-eligible")
 	}

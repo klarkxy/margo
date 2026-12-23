@@ -918,6 +918,66 @@ func TestBreakerSetPerEndpointIsolationAndPoolAvailability(t *testing.T) {
 	}
 }
 
+func TestQuotaErrorClassificationAndLongBreakerCooldown(t *testing.T) {
+	quotaErr := &llm.HTTPError{
+		StatusCode: 429,
+		Body:       `{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}`,
+	}
+	rateErr := &llm.HTTPError{
+		StatusCode: 429,
+		Body:       `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Too many requests"}}`,
+	}
+	if got := ClassifyError(quotaErr); got != ErrClassProviderQuota {
+		t.Fatalf("ClassifyError(quota) = %q, want %q", got, ErrClassProviderQuota)
+	}
+	if got := ClassifyError(rateErr); got != ErrClassProviderTransient {
+		t.Fatalf("ClassifyError(rate limit) = %q, want %q", got, ErrClassProviderTransient)
+	}
+	if Transient(ErrClassProviderQuota) {
+		t.Fatal("provider_quota should not be classified as transient auto-retry")
+	}
+	if !TripsBreaker(ErrClassProviderQuota) || !TripsBreaker(ErrClassProviderTransient) {
+		t.Fatal("both provider_quota and provider_transient must trip breaker")
+	}
+	if TripsBreaker(ErrClassProviderRejected) || TripsBreaker(ErrClassGitHubTransient) {
+		t.Fatal("non-provider-outage classes must not trip breaker")
+	}
+
+	at := testNow
+	set := NewBreakerSet()
+	// Single quota exhaustion opens breaker immediately for DefaultQuotaCooldown (20m).
+	set.Record("p1/quota", ErrClassProviderQuota, at)
+	wantUntil := at.Add(DefaultQuotaCooldown)
+	if got := set.OpenUntil("p1/quota", at); !got.Equal(wantUntil) {
+		t.Fatalf("quota OpenUntil = %v, want %v", got, wantUntil)
+	}
+	if set.IsHealthy("p1/quota", at.Add(19*time.Minute)) {
+		t.Fatal("p1/quota should still be open after 19m")
+	}
+	// A subsequent transient error must not clear or shorten the 20m quota cooldown.
+	set.Record("p1/quota", ErrClassProviderTransient, at.Add(time.Minute))
+	if got := set.OpenUntil("p1/quota", at.Add(2*time.Minute)); !got.Equal(wantUntil) {
+		t.Fatalf("transient error altered quota cooldown: got %v, want %v", got, wantUntil)
+	}
+	// Pool with healthy backup remains immediately dispatchable.
+	if until := set.OpenUntilForCandidates([]string{"p1/quota", "p2/backup"}, at.Add(2*time.Minute)); !until.IsZero() {
+		t.Fatalf("pool with healthy backup blocked until %v", until)
+	}
+	// Recovers after full 20m cooldown.
+	if !set.IsHealthy("p1/quota", wantUntil) {
+		t.Fatal("p1/quota should recover at cooldown expiry")
+	}
+	// Success resets active quota cooldown immediately.
+	set.Record("p1/quota", ErrClassProviderQuota, at.Add(30*time.Minute))
+	if set.IsHealthy("p1/quota", at.Add(31*time.Minute)) {
+		t.Fatal("p1/quota should be open after second quota error")
+	}
+	set.Record("p1/quota", "", at.Add(32*time.Minute))
+	if !set.IsHealthy("p1/quota", at.Add(32*time.Minute)) {
+		t.Fatal("success did not reset quota breaker")
+	}
+}
+
 func TestDecideClearsFreshAfterFirstAttemptAndClassifiesIncompleteError(t *testing.T) {
 	incErr := &review.IncompleteRetryableError{
 		FailedAgents: []string{"reviewer-d2"},

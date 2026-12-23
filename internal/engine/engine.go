@@ -450,7 +450,7 @@ func (e *Engine) RecordEndpointFailure(endpoint string, err error) {
 		return
 	}
 	class := policy.ClassifyError(err)
-	if class != policy.ErrClassProviderTransient {
+	if !policy.TripsBreaker(class) {
 		return
 	}
 	e.send(func() {
