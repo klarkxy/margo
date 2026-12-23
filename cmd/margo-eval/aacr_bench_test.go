@@ -442,3 +442,102 @@ func TestAACRLocalRepoMissingCommitsFallsBackToPatchAndPureGitNormalizesBPrefix(
 		t.Fatalf("CompareSuites should keep first occurrence and record duplicate: %+v", cmp)
 	}
 }
+
+func TestAACRR2Hardening(t *testing.T) {
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "no-git-config"))
+
+	// 1. Empty wrapper JSON array must error instead of falling back to single-sample parse.
+	emptyWrapper := filepath.Join(t.TempDir(), "empty.json")
+	if err := os.WriteFile(emptyWrapper, []byte(`{"samples":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadAACRSamples(emptyWrapper); err == nil {
+		t.Fatal("expected error for empty wrapped samples array")
+	}
+
+	// 2. Patch lacking diff --git headers (0 parsed files) must return an error.
+	badPatchSample := AACRSample{
+		ID:    "no-diff-header",
+		Patch: "--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-old\n+new\n",
+	}
+	if _, err := badPatchSample.ToCase(""); err == nil {
+		t.Fatal("ToCase should error when inline patch parses 0 files")
+	}
+	if _, _, err := BuildOfflineInputFromAACR(t.Context(), badPatchSample); err == nil {
+		t.Fatal("BuildOfflineInputFromAACR should error when inline patch parses 0 files")
+	}
+
+	// 3. Unbounded hunk line numbers must error instead of OOMing during synthesis.
+	hugeLineSample := AACRSample{
+		ID: "huge-line",
+		Patch: strings.Join([]string{
+			"diff --git a/big.go b/big.go",
+			"--- a/big.go",
+			"+++ b/big.go",
+			"@@ -1,1 +9999999,1 @@",
+			"-old",
+			"+new",
+		}, "\n") + "\n",
+	}
+	if _, _, err := BuildOfflineInputFromAACR(t.Context(), hugeLineSample); err == nil {
+		t.Fatal("expected error when hunk line exceeds synthesis bound")
+	}
+
+	// 4. Renamed file removes OldPath from temp head worktree, and sensitive/lockfile paths are excluded.
+	renameAndSecret := AACRSample{
+		ID: "rename-and-secret",
+		Patch: strings.Join([]string{
+			"diff --git a/old.go b/new.go",
+			"similarity index 80%",
+			"rename from old.go",
+			"rename to new.go",
+			"--- a/old.go",
+			"+++ b/new.go",
+			"@@ -1,1 +1,2 @@",
+			" package p",
+			"+var renamed = true",
+			"diff --git a/.env b/.env",
+			"new file mode 100644",
+			"--- /dev/null",
+			"+++ b/.env",
+			"@@ -0,0 +1,1 @@",
+			"+API_SECRET=topsecret",
+			"diff --git a/package-lock.json b/package-lock.json",
+			"new file mode 100644",
+			"--- /dev/null",
+			"+++ b/package-lock.json",
+			"@@ -0,0 +1,1 @@",
+			"+{}",
+		}, "\n") + "\n",
+	}
+	input, cleanup, err := BuildOfflineInputFromAACR(t.Context(), renameAndSecret)
+	if err != nil {
+		t.Fatalf("BuildOfflineInputFromAACR failed: %v", err)
+	}
+	defer cleanup()
+	if _, err := os.Stat(filepath.Join(input.RepoDir, "old.go")); !os.IsNotExist(err) {
+		t.Fatalf("renamed OldPath old.go still present in head worktree: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(input.RepoDir, "new.go")); err != nil {
+		t.Fatalf("renamed new.go missing in head worktree: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(input.RepoDir, ".env")); !os.IsNotExist(err) {
+		t.Fatalf("sensitive .env must never be written to offline temp worktree: %v", err)
+	}
+	if len(input.Diff.Reviewed()) != 1 || input.Diff.Reviewed()[0].Path != "new.go" {
+		t.Fatalf("expected only new.go reviewed after sensitive/lockfile exclusions, got %+v", input.Diff.Reviewed())
+	}
+	if len(input.SensitivePaths()) != 1 || input.SensitivePaths()[0] != ".env" {
+		t.Fatalf("expected .env in SensitivePaths, got %+v", input.SensitivePaths())
+	}
+
+	// 5. AggregateSuite sums legacy string Duration when DurationMs is 0.
+	legacySuite := AggregateSuite("legacy", "", "m", "", "groups", review.Experiments{}, []Report{
+		{Case: "c1", Duration: "1.5s"},
+		{Case: "c2", Duration: "500ms"},
+	})
+	if legacySuite.Metrics.DurationMs != 2000 {
+		t.Fatalf("AggregateSuite expected 2000ms from legacy Duration strings, got %d", legacySuite.Metrics.DurationMs)
+	}
+}

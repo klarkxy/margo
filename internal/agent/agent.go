@@ -335,27 +335,35 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		results := executeCallsWithStreaks(ctx, cfg, messages, calls, streaks)
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
 		turnsLeft := cfg.MaxTurns - turn
-		cumAfter := cumulativeUsage()
-		tokenNear := cfg.MaxTokens > 0 && float64(cumAfter.Total()) >= 0.9*float64(cfg.MaxTokens)
-		timeNear := false
-		if cfg.RemainingTime != nil {
-			if rem, total, ok := cfg.RemainingTime(); ok {
-				timeNear = rem <= max(total/5, 2*slowest)
+		checkTimeNear := func() bool {
+			if cfg.RemainingTime != nil {
+				if rem, total, ok := cfg.RemainingTime(); ok {
+					return rem <= max(total/5, 2*slowest)
+				}
+				return false
 			}
-		} else if hasDeadline {
-			timeNear = time.Until(deadline) <= max(totalTime/5, 2*slowest)
+			if hasDeadline {
+				return time.Until(deadline) <= max(totalTime/5, 2*slowest)
+			}
+			return false
 		}
+		prelimCum := cumulativeUsage()
+		prelimTokenNear := cfg.MaxTokens > 0 && float64(prelimCum.Total()) >= 0.9*float64(cfg.MaxTokens)
+		prelimTimeNear := checkTimeNear()
 		prelimContextNear := cfg.ContextWindow > 0 && float64(lastPromptTokens) >= 0.9*float64(cfg.ContextWindow)
 		searchCheckpoint.recordRound(cfg.Tools, calls)
 		// Apply the search-checkpoint nudge BEFORE compactor.onTurnEnd takes an
 		// async snapshot so background compaction never overwrites the nudge.
-		if searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || timeNear || tokenNear || turnsLeft <= 2 || prelimContextNear) {
+		if searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || prelimTimeNear || prelimTokenNear || turnsLeft <= 2 || prelimContextNear) {
 			if searchCheckpoint.apply(&messages, frozenEnd) {
 				stats.SearchCheckpointFired = true
 			}
 		}
 		compOutcome := compactor.onTurnEnd(ctx, turn, &messages, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens, limitReminderUsed)
 		deltaUsage.Add(compactor.TakeUsage())
+		cumAfter := cumulativeUsage()
+		tokenNear := cfg.MaxTokens > 0 && float64(cumAfter.Total()) >= 0.9*float64(cfg.MaxTokens)
+		timeNear := checkTimeNear()
 		contextNear := cfg.ContextWindow > 0 && float64(compOutcome.effectivePromptTokens) >= 0.9*float64(cfg.ContextWindow)
 		var limitReason StopReason
 		switch {

@@ -154,6 +154,10 @@ func run(args []string) int {
 }
 
 func runCase(ctx context.Context, evalCase Case, repoDir, model, outDir string, opts review.Options, logSettings store.LogSettings) (string, string, error) {
+	return runCaseWithNormalization(ctx, evalCase, repoDir, model, outDir, opts, logSettings, false)
+}
+
+func runCaseWithNormalization(ctx context.Context, evalCase Case, repoDir, model, outDir string, opts review.Options, logSettings store.LogSettings, normalizeAACRPrefixes bool) (string, string, error) {
 	input, cleanup, err := source.Prepare(ctx, source.Options{RepoDir: repoDir, Base: evalCase.Base, Head: evalCase.Head})
 	if err != nil {
 		return "", "", err
@@ -163,7 +167,9 @@ func runCase(ctx context.Context, evalCase Case, repoDir, model, outDir string, 
 	if evalCase.PR != nil {
 		input.PR = &source.PRRef{Title: evalCase.PR.Title, Body: evalCase.PR.Body, Author: evalCase.PR.Author, Issues: evalCase.PR.Issues}
 	}
-	evalCase = normalizeCasePathsAgainstDiff(evalCase, input.Diff)
+	if normalizeAACRPrefixes {
+		evalCase = normalizeCasePathsAgainstDiff(evalCase, input.Diff)
+	}
 	opts.Input = input
 	opts.DebugLogs = logSettings.Debug
 	started := time.Now()

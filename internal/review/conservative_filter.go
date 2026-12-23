@@ -250,9 +250,36 @@ func DetectProtectedCategory(f finding.Finding) ProtectedCategory {
 //  2. protected-subject veto runs BEFORE any correctness/removal check,
 //  3. removal requires an explicit Ground A or Ground B entry with reasoning.
 func ApplyConservativeFilterDecision(findings []finding.Finding, decision ConservativeFilterDecision) ([]finding.Finding, ConservativeFilterReport) {
+	return applyConservativeFilterDecisionWithContext(findings, decision, nil, true, nil)
+}
+
+type filterDiffCoverage struct {
+	fullCovered map[string]bool
+	truncated   map[string]bool
+}
+
+func (c *filterDiffCoverage) hasFullDiffFor(f finding.Finding) bool {
+	if c == nil {
+		return true
+	}
+	norm := normalizeEvidencePath(f.Path)
+	if norm == "" {
+		return false
+	}
+	return c.fullCovered[norm] && !c.truncated[norm]
+}
+
+func applyConservativeFilterDecisionWithContext(
+	findings []finding.Finding,
+	decision ConservativeFilterDecision,
+	input *source.ReviewInput,
+	fullInL2 bool,
+	coverage *filterDiffCoverage,
+) ([]finding.Finding, ConservativeFilterReport) {
 	report := ConservativeFilterReport{
 		Enabled: true,
 	}
+	diffIdx := buildDiffEvidenceIndex(input)
 	requestedRemove := make(map[string]bool, len(decision.CommentIDs))
 	for _, id := range decision.CommentIDs {
 		if trimmed := strings.TrimSpace(id); trimmed != "" {
@@ -305,6 +332,17 @@ func ApplyConservativeFilterDecision(findings []finding.Finding, decision Conser
 			kept = append(kept, f)
 			continue
 		}
+		// Deterministic Ground-A guard when L2 omitted the full diff: refuse
+		// Ground A removal if the filter did not receive the complete diff for
+		// this finding's file, or if the file/hunk is actually present in input.Diff
+		// without complete excerpt coverage.
+		if ground == GroundAbsentFromDiff && !fullInL2 {
+			norm := normalizeEvidencePath(f.Path)
+			if !coverage.hasFullDiffFor(f) || (input != nil && input.Diff != nil && diffIdx.inDiff[norm] && diffIdx.overlapsHunk(norm, f.StartLine, f.EndLine) && !coverage.hasFullDiffFor(f)) {
+				kept = append(kept, f)
+				continue
+			}
+		}
 		report.Removed = append(report.Removed, FilteredFindingRecord{
 			ID:        f.ID,
 			Ground:    ground,
@@ -325,6 +363,11 @@ func BuildConservativeFilterTask(findings []finding.Finding, evidence *EvidenceV
 // L2 omitted the full diff (!fullInL2), embeds numbered diffs for the files
 // referenced by candidate findings so Ground A/B checks have the subject diff.
 func BuildConservativeFilterTaskWithDiff(findings []finding.Finding, evidence *EvidenceVerificationReport, input *source.ReviewInput, fullInL2 bool, language string) string {
+	task, _ := buildConservativeFilterTaskWithCoverage(findings, evidence, input, fullInL2, language)
+	return task
+}
+
+func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidence *EvidenceVerificationReport, input *source.ReviewInput, fullInL2 bool, language string) (string, *filterDiffCoverage) {
 	var b strings.Builder
 	b.WriteString("# Next task: conservative secondary verification filter\n\n")
 	b.WriteString("You are reviewing deduplicated bug/security findings before publication.\n\n")
@@ -342,11 +385,17 @@ func BuildConservativeFilterTaskWithDiff(findings []finding.Finding, evidence *E
 	b.WriteString("- `ground_a_absent_from_diff`: the cited code, symbol, or line does not exist in the subject diff at all.\n")
 	b.WriteString("- `ground_b_literal_contradiction`: a literal line visible in the subject diff directly contradicts the finding's factual claim in a single step with zero speculation.\n")
 	b.WriteString("Do NOT remove a finding for low impact, style, speculation, or assumed intent.\n\n")
+	var cov *filterDiffCoverage
 	if !fullInL2 {
-		if excerpt := renderCandidateSubjectDiff(findings, input); excerpt != "" {
-			b.WriteString("## Subject diff for candidate findings\n\n")
+		var excerpt string
+		excerpt, cov = renderCandidateSubjectDiff(findings, input, fullDiffCap)
+		if excerpt != "" {
+			b.WriteString("## Subject diff for candidate findings (partial excerpt)\n\n")
+			b.WriteString("Note: Because the full PR diff was omitted from L2, only the candidate-file excerpts shown below are included. Do NOT use `ground_a_absent_from_diff` for any file whose diff is omitted or truncated below.\n\n")
 			b.WriteString(excerpt)
 			b.WriteString("\n\n")
+		} else {
+			b.WriteString("Note: The full PR diff is not shown here. Do NOT use `ground_a_absent_from_diff` when a file's subject diff is unavailable.\n\n")
 		}
 	}
 	if summary := FormatUnverifiedEvidenceSummary(evidence); summary != "" {
@@ -379,29 +428,90 @@ func BuildConservativeFilterTaskWithDiff(findings []finding.Finding, evidence *E
   "comment_ids": ["id-to-remove-only-when-ground-a-or-b-and-not-protected"]
 }`)
 	b.WriteString("\n```\n")
-	return b.String()
+	return b.String(), cov
 }
 
-func renderCandidateSubjectDiff(findings []finding.Finding, input *source.ReviewInput) string {
-	if input == nil || input.Diff == nil {
-		return ""
+func trimDiffFileToBudget(f *diff.File, targetLines map[int]bool, budget int) (string, bool) {
+	if f == nil || budget <= 0 {
+		return "", false
+	}
+	full := diff.Numbered([]*diff.File{f})
+	if len(full) <= budget {
+		return full, false
+	}
+	// Prioritize hunks overlapping candidate findings' lines, then fit remaining hunks.
+	var primary, secondary []*diff.Hunk
+	for _, h := range f.Hunks {
+		if h == nil {
+			continue
+		}
+		overlaps := false
+		for _, l := range h.Lines {
+			if (l.Kind == diff.LineContext || l.Kind == diff.LineAdded) && targetLines[l.HeadLine] {
+				overlaps = true
+				break
+			}
+		}
+		if overlaps {
+			primary = append(primary, h)
+		} else {
+			secondary = append(secondary, h)
+		}
+	}
+	ordered := append(primary, secondary...)
+	var kept []*diff.Hunk
+	for _, h := range ordered {
+		trial := *f
+		trial.Hunks = append(append([]*diff.Hunk(nil), kept...), h)
+		rendered := diff.Numbered([]*diff.File{&trial})
+		if len(rendered) <= budget {
+			kept = append(kept, h)
+		}
+	}
+	if len(kept) == 0 {
+		return "", true
+	}
+	trial := *f
+	trial.Hunks = kept
+	return diff.Numbered([]*diff.File{&trial}) + "\n[file diff truncated to fit filter budget]", true
+}
+
+func renderCandidateSubjectDiff(findings []finding.Finding, input *source.ReviewInput, budget int) (string, *filterDiffCoverage) {
+	cov := &filterDiffCoverage{
+		fullCovered: map[string]bool{},
+		truncated:   map[string]bool{},
+	}
+	if input == nil || input.Diff == nil || budget <= 0 {
+		return "", cov
 	}
 	wanted := map[string]bool{}
+	targetLines := map[string]map[int]bool{}
+	addLines := func(path string, start, end int) {
+		norm := normalizeEvidencePath(path)
+		if norm == "" {
+			return
+		}
+		wanted[norm] = true
+		if targetLines[norm] == nil {
+			targetLines[norm] = map[int]bool{}
+		}
+		if start > 0 && end >= start && end-start <= 200 {
+			for ln := start; ln <= end; ln++ {
+				targetLines[norm][ln] = true
+			}
+		}
+	}
 	for _, f := range findings {
 		if f.Kind == finding.KindInvestigate {
 			continue
 		}
-		if norm := normalizeEvidencePath(f.Path); norm != "" {
-			wanted[norm] = true
-		}
+		addLines(f.Path, f.StartLine, f.EndLine)
 		for _, ref := range f.Evidence {
-			if norm := normalizeEvidencePath(ref.Path); norm != "" {
-				wanted[norm] = true
-			}
+			addLines(ref.Path, ref.StartLine, ref.EndLine)
 		}
 	}
 	if len(wanted) == 0 {
-		return ""
+		return "", cov
 	}
 	var selected []*diff.File
 	for _, f := range input.Diff.Reviewed() {
@@ -410,21 +520,42 @@ func renderCandidateSubjectDiff(findings []finding.Finding, input *source.Review
 		}
 	}
 	if len(selected) == 0 {
-		return ""
+		return "", cov
 	}
 	var out strings.Builder
+	omittedAny := false
 	for _, f := range selected {
-		chunk := diff.Numbered([]*diff.File{f})
-		if out.Len() > 0 && out.Len()+len(chunk)+1 > fullDiffCap {
-			out.WriteString("\n[remaining candidate diffs truncated due to size limit]")
-			break
+		norm := normalizeEvidencePath(f.Path)
+		remaining := budget - out.Len()
+		if out.Len() > 0 {
+			remaining-- // newline separator
+		}
+		if remaining <= 0 {
+			cov.truncated[norm] = true
+			omittedAny = true
+			continue
+		}
+		chunk, truncated := trimDiffFileToBudget(f, targetLines[norm], remaining)
+		if chunk == "" {
+			cov.truncated[norm] = true
+			omittedAny = true
+			continue
 		}
 		if out.Len() > 0 {
 			out.WriteByte('\n')
 		}
 		out.WriteString(chunk)
+		if truncated {
+			cov.truncated[norm] = true
+			omittedAny = true
+		} else {
+			cov.fullCovered[norm] = true
+		}
 	}
-	return strings.TrimSpace(out.String())
+	if omittedAny && out.Len() > 0 {
+		out.WriteString("\n[some candidate diffs were truncated or omitted due to size limit]")
+	}
+	return strings.TrimSpace(out.String()), cov
 }
 
 func decodeConservativeFilterDecision(raw json.RawMessage) (ConservativeFilterDecision, error) {
@@ -518,7 +649,7 @@ func runConservativeFilter(
 		IdleTimeout:     slot.IdleTimeout,
 		Logger:          logger,
 	}
-	task := BuildConservativeFilterTaskWithDiff(findings, evidence, opts.Input, common.FullDiff, opts.Language)
+	task, cov := buildConservativeFilterTaskWithCoverage(findings, evidence, opts.Input, common.FullDiff, opts.Language)
 	res, err := runAgent(ctx, slot.Client, cfg, initialParts(common, task))
 	report.Stats = res.Stats
 	addUsage("conservative-filter", res.Usage)
@@ -529,7 +660,7 @@ func runConservativeFilter(
 	if err != nil {
 		return failOpen(fmt.Errorf("conservative filter returned invalid JSON: %w", err))
 	}
-	filtered, filterReport := ApplyConservativeFilterDecision(findings, decision)
+	filtered, filterReport := applyConservativeFilterDecisionWithContext(findings, decision, opts.Input, common.FullDiff, cov)
 	report.Findings = len(filtered)
 	return filtered, filterReport, &report, nil
 }

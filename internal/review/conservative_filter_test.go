@@ -348,6 +348,42 @@ func TestConservativeFilterEmbedsSubjectDiffWhenNotFullInL2(t *testing.T) {
 	if strings.Contains(withoutExcerpt, "## Subject diff for candidate findings") {
 		t.Fatalf("fullInL2=true should not duplicate diff in filter task:\n%s", withoutExcerpt)
 	}
+
+	// Verify budget enforcement trims oversized first file and still fits smaller subsequent files,
+	// and deterministically blocks Ground A removal on truncated/omitted files!
+	huge := &diff.File{
+		Path: "pkg/huge.go", Status: diff.StatusModified, Added: 2,
+		Hunks: []*diff.Hunk{
+			{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, HeadLine: 1, Text: strings.Repeat("A", 800)}}},
+			{HeadStart: 50, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, HeadLine: 50, Text: "targetLine()"}}},
+		},
+	}
+	small := &diff.File{
+		Path: "pkg/small.go", Status: diff.StatusModified, Added: 1,
+		Hunks: []*diff.Hunk{{HeadStart: 2, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, HeadLine: 2, Text: "smallLine()"}}}},
+	}
+	budgetInput := &source.ReviewInput{Mode: source.ModeRange, Diff: &diff.Set{Files: []*diff.File{huge, small}}}
+	budgetFindings := []finding.Finding{
+		{ID: "f-huge", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "pkg/huge.go", StartLine: 50, EndLine: 50, Title: "Bug in huge"},
+		{ID: "f-small", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "pkg/small.go", StartLine: 2, EndLine: 2, Title: "Bug in small"},
+	}
+	excerpt, cov := renderCandidateSubjectDiff(budgetFindings, budgetInput, 450)
+	if !strings.Contains(excerpt, "targetLine()") || !strings.Contains(excerpt, "smallLine()") {
+		t.Fatalf("expected trimmed huge hunk AND subsequent small file to both fit budget:\n%s", excerpt)
+	}
+	if !cov.truncated["pkg/huge.go"] || !cov.fullCovered["pkg/small.go"] {
+		t.Fatalf("unexpected coverage tracking: %+v", cov)
+	}
+	kept, rep := applyConservativeFilterDecisionWithContext(budgetFindings, ConservativeFilterDecision{
+		Analysis: []FilterAnalysisEntry{
+			{ID: "f-huge", ProtectedCategory: ProtectedNone, Ground: GroundAbsentFromDiff, Reasoning: "claimed absent on truncated file"},
+			{ID: "f-small", ProtectedCategory: ProtectedNone, Ground: GroundAbsentFromDiff, Reasoning: "absent from complete small diff"},
+		},
+		CommentIDs: []string{"f-huge", "f-small"},
+	}, budgetInput, false, cov)
+	if len(kept) != 1 || kept[0].ID != "f-huge" || len(rep.Removed) != 1 || rep.Removed[0].ID != "f-small" {
+		t.Fatalf("expected truncated file Ground A drop blocked while full-covered file allowed: kept=%+v removed=%+v", kept, rep.Removed)
+	}
 }
 
 func TestConservativeFilterPropagatesCancellation(t *testing.T) {

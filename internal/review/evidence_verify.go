@@ -7,16 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	pathpkg "path"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/tools"
@@ -86,6 +90,43 @@ func normalizeEvidencePath(raw string) string {
 	return normalized
 }
 
+func normalizeEvidencePathForInput(raw string, input *source.ReviewInput) string {
+	if norm := normalizeEvidencePath(raw); norm != "" {
+		return norm
+	}
+	if input == nil || strings.TrimSpace(input.RepoDir) == "" || strings.TrimSpace(raw) == "" || strings.ContainsAny(raw, "\r\n\x00") {
+		return ""
+	}
+	slashed := strings.ReplaceAll(raw, "\\", "/")
+	isAbs := filepath.IsAbs(raw) || pathpkg.IsAbs(slashed) || (len(slashed) > 1 && slashed[1] == ':')
+	if !isAbs {
+		return ""
+	}
+	rootAbs, err := filepath.Abs(input.RepoDir)
+	if err != nil {
+		return ""
+	}
+	targetAbs, err := filepath.Abs(filepath.FromSlash(slashed))
+	if err != nil {
+		return ""
+	}
+	if resolvedRoot, err := filepath.EvalSymlinks(rootAbs); err == nil {
+		rootAbs = resolvedRoot
+	}
+	if resolvedTarget, err := filepath.EvalSymlinks(targetAbs); err == nil {
+		targetAbs = resolvedTarget
+	}
+	rel, err := filepath.Rel(rootAbs, targetAbs)
+	if err != nil {
+		return ""
+	}
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == "." || relSlash == ".." || strings.HasPrefix(relSlash, "../") || filepath.IsAbs(rel) {
+		return ""
+	}
+	return normalizeEvidencePath(relSlash)
+}
+
 func validEvidenceLineFloat(line float64) bool {
 	return line >= 1 && line <= maxRebuttalEvidenceLine && math.Trunc(line) == line
 }
@@ -101,21 +142,47 @@ type snapshotFileMeta struct {
 	checkErr bool
 }
 
+type headInterval struct {
+	start int
+	end   int
+}
+
 type diffEvidenceIndex struct {
-	deleted  map[string]bool
-	binary   map[string]bool
-	inDiff   map[string]bool
-	hunkLine map[string]map[int]bool
-	maxHead  map[string]int
+	deleted       map[string]bool
+	binary        map[string]bool
+	inDiff        map[string]bool
+	headIntervals map[string][]headInterval
+	maxHead       map[string]int
+}
+
+func mergeHeadIntervals(intervals []headInterval) []headInterval {
+	if len(intervals) <= 1 {
+		return intervals
+	}
+	sort.Slice(intervals, func(i, j int) bool {
+		if intervals[i].start != intervals[j].start {
+			return intervals[i].start < intervals[j].start
+		}
+		return intervals[i].end < intervals[j].end
+	})
+	merged := intervals[:0]
+	for _, iv := range intervals {
+		if len(merged) == 0 || iv.start > merged[len(merged)-1].end+1 {
+			merged = append(merged, iv)
+		} else if iv.end > merged[len(merged)-1].end {
+			merged[len(merged)-1].end = iv.end
+		}
+	}
+	return merged
 }
 
 func buildDiffEvidenceIndex(input *source.ReviewInput) diffEvidenceIndex {
 	idx := diffEvidenceIndex{
-		deleted:  map[string]bool{},
-		binary:   map[string]bool{},
-		inDiff:   map[string]bool{},
-		hunkLine: map[string]map[int]bool{},
-		maxHead:  map[string]int{},
+		deleted:       map[string]bool{},
+		binary:        map[string]bool{},
+		inDiff:        map[string]bool{},
+		headIntervals: map[string][]headInterval{},
+		maxHead:       map[string]int{},
 	}
 	if input == nil {
 		return idx
@@ -140,55 +207,97 @@ func buildDiffEvidenceIndex(input *source.ReviewInput) diffEvidenceIndex {
 				idx.deleted[norm] = true
 				continue
 			}
-			if idx.hunkLine[norm] == nil {
-				idx.hunkLine[norm] = map[int]bool{}
-			}
 			for _, h := range f.Hunks {
-				if h == nil {
+				if h == nil || h.HeadCount <= 0 {
 					continue
 				}
-				if end := h.HeadStart + max(0, h.HeadCount-1); end > idx.maxHead[norm] {
-					idx.maxHead[norm] = end
-				}
+				minLine, maxLine := 0, 0
 				for _, line := range h.Lines {
 					if line.Kind != diff.LineContext && line.Kind != diff.LineAdded {
 						continue
 					}
-					idx.hunkLine[norm][line.HeadLine] = true
-					if line.HeadLine > idx.maxHead[norm] {
-						idx.maxHead[norm] = line.HeadLine
+					if line.HeadLine < 1 {
+						continue
+					}
+					if minLine == 0 || line.HeadLine < minLine {
+						minLine = line.HeadLine
+					}
+					if line.HeadLine > maxLine {
+						maxLine = line.HeadLine
+					}
+				}
+				if minLine == 0 && h.HeadStart >= 1 {
+					minLine = h.HeadStart
+					maxLine = h.HeadStart + h.HeadCount - 1
+				}
+				if minLine >= 1 && maxLine >= minLine {
+					idx.headIntervals[norm] = append(idx.headIntervals[norm], headInterval{start: minLine, end: maxLine})
+					if maxLine > idx.maxHead[norm] {
+						idx.maxHead[norm] = maxLine
 					}
 				}
 			}
 		}
 	}
+	for p, ivs := range idx.headIntervals {
+		idx.headIntervals[p] = mergeHeadIntervals(ivs)
+	}
 	return idx
 }
 
 func (idx diffEvidenceIndex) overlapsHunk(path string, start, end int) bool {
-	lines := idx.hunkLine[path]
-	if len(lines) == 0 {
-		return false
-	}
-	for ln := range lines {
-		if ln >= start && ln <= end {
+	for _, iv := range idx.headIntervals[path] {
+		if start <= iv.end && iv.start <= end {
 			return true
 		}
 	}
 	return false
 }
 
+func (idx diffEvidenceIndex) coversRange(path string, start, end int) bool {
+	for _, iv := range idx.headIntervals[path] {
+		if iv.start <= start && end <= iv.end {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneIsolatedSnapshot(s *layerfs.Snapshot) *layerfs.Snapshot {
+	if s == nil {
+		return nil
+	}
+	// Copy only exported config fields (fresh mutex, nil failure, nil cancel) so
+	// strict backend errors during post-review evidence checks never poison the
+	// review's shared Snapshot.Err().
+	return &layerfs.Snapshot{
+		Client:  s.Client,
+		Project: s.Project,
+		Base:    s.Base,
+		Head:    s.Head,
+		GitDir:  s.GitDir,
+		BaseSHA: s.BaseSHA,
+		HeadSHA: s.HeadSHA,
+		Root:    s.Root,
+		Backend: s.Backend,
+	}
+}
+
 func findFileStatsTool(input *source.ReviewInput, existing []agent.Tool) agent.Tool {
 	if input == nil || (input.Snapshot == nil && input.RepoDir == "") {
 		return nil
 	}
-	for _, t := range existing {
-		if t.Name() == "file_stats" {
-			return t
+	// Never reuse a shared tool backed by input.Snapshot when Snapshot != nil;
+	// use an isolated Snapshot copy so strict backend errors stay local.
+	if input.Snapshot == nil {
+		for _, t := range existing {
+			if t.Name() == "file_stats" {
+				return t
+			}
 		}
 	}
 	env := tools.Env{
-		Snapshot:       input.Snapshot,
+		Snapshot:       cloneIsolatedSnapshot(input.Snapshot),
 		RepoDir:        input.RepoDir,
 		MainDir:        input.MainDir,
 		Base:           input.Base,
@@ -205,8 +314,8 @@ func findFileStatsTool(input *source.ReviewInput, existing []agent.Tool) agent.T
 }
 
 var (
-	fileStatsLinesSuffixRe  = regexp.MustCompile(`:\s+(\d+)\s+lines?,\s+\d+\s+characters?,\s+\d+\s+bytes\b`)
-	fileStatsBinarySuffixRe = regexp.MustCompile(`:\s+binary file,\s+\d+\s+bytes\b`)
+	fileStatsLinesSuffixRe  = regexp.MustCompile(`:\s+(\d+)\s+lines?,\s+\d+\s+characters?,\s+\d+\s+bytes,\s+longest line\s+\d+\s+chars$`)
+	fileStatsBinarySuffixRe = regexp.MustCompile(`:\s+binary file,\s+\d+\s+bytes$`)
 )
 
 func isToolNoteLine(trimmed string) bool {
@@ -217,14 +326,21 @@ func isToolNoteLine(trimmed string) bool {
 		trimmed == "[output truncated]"
 }
 
-func parseFileStatsOutput(output string) (snapshotFileMeta, bool) {
+func parseFileStatsOutputForPath(output, expectedRel string) (snapshotFileMeta, bool) {
 	if strings.Contains(output, "[dependency fallback:") {
 		return snapshotFileMeta{exists: false}, true
 	}
-	for line := range strings.Lines(output) {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || isToolNoteLine(trimmed) {
-			continue
+	matchLine := func(trimmed string) (snapshotFileMeta, bool) {
+		if expectedRel != "" && strings.HasPrefix(trimmed, expectedRel+": ") {
+			rest := trimmed[len(expectedRel):]
+			if fileStatsBinarySuffixRe.MatchString(rest) {
+				return snapshotFileMeta{exists: true, binary: true}, true
+			}
+			if m := fileStatsLinesSuffixRe.FindStringSubmatch(rest); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 {
+					return snapshotFileMeta{exists: true, lines: n}, true
+				}
+			}
 		}
 		if fileStatsBinarySuffixRe.MatchString(trimmed) {
 			return snapshotFileMeta{exists: true, binary: true}, true
@@ -234,24 +350,32 @@ func parseFileStatsOutput(output string) (snapshotFileMeta, bool) {
 				return snapshotFileMeta{exists: true, lines: n}, true
 			}
 		}
+		return snapshotFileMeta{}, false
+	}
+	for line := range strings.Lines(output) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || isToolNoteLine(trimmed) {
+			continue
+		}
+		if meta, ok := matchLine(trimmed); ok {
+			return meta, true
+		}
 	}
 	return snapshotFileMeta{}, false
 }
 
 func isFileNotFoundToolError(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) || layerfs.IsCode(err, "NotFound") {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "no such file") ||
-		strings.Contains(msg, "cannot find the file") ||
-		strings.Contains(msg, "cannot find the path") ||
-		strings.Contains(msg, "does not exist") ||
-		strings.Contains(msg, "not found") ||
-		strings.Contains(msg, "notfound")
+	return strings.Contains(msg, "no such file or directory") ||
+		strings.Contains(msg, "the system cannot find the file specified") ||
+		strings.Contains(msg, "the system cannot find the path specified") ||
+		strings.Contains(msg, "file does not exist")
 }
 
 // VerifyFindingsEvidence performs deterministic zero-LLM existence and line-bound
@@ -294,7 +418,7 @@ func VerifyFindingsEvidence(ctx context.Context, findings []finding.Finding, inp
 			// Do not cache transient/context/tool errors as file_missing.
 			return snapshotFileMeta{checkErr: true}
 		}
-		meta, ok := parseFileStatsOutput(out)
+		meta, ok := parseFileStatsOutputForPath(out, norm)
 		if !ok {
 			return snapshotFileMeta{checkErr: true}
 		}
@@ -317,7 +441,7 @@ func VerifyFindingsEvidence(ctx context.Context, findings []finding.Finding, inp
 		}
 		for _, ref := range f.Evidence {
 			rc := EvidenceRefCheck{Ref: ref}
-			norm := normalizeEvidencePath(ref.Path)
+			norm := normalizeEvidencePathForInput(ref.Path, input)
 			rc.NormalizedPath = norm
 			switch {
 			case norm == "":
@@ -357,9 +481,9 @@ func VerifyFindingsEvidence(ctx context.Context, findings []finding.Finding, inp
 						rc.Reason = EvidenceBinaryFile
 					case !diffIdx.inDiff[norm]:
 						rc.Reason = EvidenceFileMissing
-					case diffIdx.maxHead[norm] == 0:
+					case len(diffIdx.headIntervals[norm]) == 0:
 						rc.Reason = EvidenceFileMissing
-					case ref.EndLine > diffIdx.maxHead[norm]:
+					case !diffIdx.coversRange(norm, ref.StartLine, ref.EndLine):
 						rc.Reason = EvidenceLineOutOfRange
 						rc.MaxLine = diffIdx.maxHead[norm]
 					default:

@@ -20,6 +20,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
@@ -254,19 +255,16 @@ func LoadAACRSamples(datasetPath string) ([]AACRSample, error) {
 	}
 	// Try wrapped or single JSON object before falling back to JSONL.
 	if json.Valid(trimmed) {
-		var wrapper struct {
-			Samples []AACRSample `json:"samples"`
-			Data    []AACRSample `json:"data"`
-			Records []AACRSample `json:"records"`
-		}
-		if err := json.Unmarshal(trimmed, &wrapper); err == nil {
-			switch {
-			case len(wrapper.Samples) > 0:
-				return finalizeAACRSamples(datasetPath, wrapper.Samples)
-			case len(wrapper.Data) > 0:
-				return finalizeAACRSamples(datasetPath, wrapper.Data)
-			case len(wrapper.Records) > 0:
-				return finalizeAACRSamples(datasetPath, wrapper.Records)
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &obj); err == nil {
+			for _, key := range []string{"samples", "data", "records"} {
+				if rawArr, ok := obj[key]; ok {
+					var wrapped []AACRSample
+					if err := json.Unmarshal(rawArr, &wrapped); err != nil {
+						return nil, fmt.Errorf("%s: parse %q array: %w", datasetPath, key, err)
+					}
+					return finalizeAACRSamples(datasetPath, wrapped)
+				}
 			}
 		}
 		var single AACRSample
@@ -359,11 +357,16 @@ func (s AACRSample) ToCase(repoRoot string) (Case, error) {
 
 	patchPaths := map[string]bool{}
 	if strings.TrimSpace(s.Patch) != "" {
-		if parsed, err := diff.Parse([]byte(s.Patch)); err == nil {
-			for _, f := range parsed.Files {
-				if f != nil && f.Path != "" {
-					patchPaths[f.Path] = true
-				}
+		parsed, err := diff.Parse([]byte(s.Patch))
+		if err != nil {
+			return Case{}, fmt.Errorf("AACR sample %q parse patch: %w", name, err)
+		}
+		if len(parsed.Files) == 0 {
+			return Case{}, fmt.Errorf("AACR sample %q inline patch parsed 0 files (missing diff --git headers)", name)
+		}
+		for _, f := range parsed.Files {
+			if f != nil && f.Path != "" {
+				patchPaths[f.Path] = true
 			}
 		}
 	}
@@ -491,15 +494,17 @@ func normalizeCasePathsAgainstDiff(evalCase Case, set *diff.Set) Case {
 	return evalCase
 }
 
-func synthesizePatchFile(f *diff.File, headSide bool) (string, bool) {
+const maxSynthesizedPatchLines = 200000
+
+func synthesizePatchFile(f *diff.File, headSide bool) (string, bool, error) {
 	if f == nil || f.Binary {
-		return "", false
+		return "", false, nil
 	}
 	if headSide && f.Status == diff.StatusDeleted {
-		return "", false
+		return "", false, nil
 	}
 	if !headSide && f.Status == diff.StatusAdded {
-		return "", false
+		return "", false, nil
 	}
 	maxLine := 0
 	linesByNum := map[int]string{}
@@ -512,6 +517,9 @@ func synthesizePatchFile(f *diff.File, headSide bool) (string, bool) {
 				if l.Kind != diff.LineContext && l.Kind != diff.LineAdded {
 					continue
 				}
+				if l.HeadLine > maxSynthesizedPatchLines {
+					return "", false, fmt.Errorf("patch file %q head line %d exceeds synthesis limit (%d)", f.Path, l.HeadLine, maxSynthesizedPatchLines)
+				}
 				if l.HeadLine >= 1 {
 					linesByNum[l.HeadLine] = l.Text
 					if l.HeadLine > maxLine {
@@ -521,6 +529,9 @@ func synthesizePatchFile(f *diff.File, headSide bool) (string, bool) {
 			} else {
 				if l.Kind != diff.LineContext && l.Kind != diff.LineRemoved {
 					continue
+				}
+				if l.BaseLine > maxSynthesizedPatchLines {
+					return "", false, fmt.Errorf("patch file %q base line %d exceeds synthesis limit (%d)", f.Path, l.BaseLine, maxSynthesizedPatchLines)
 				}
 				if l.BaseLine >= 1 {
 					linesByNum[l.BaseLine] = l.Text
@@ -532,14 +543,14 @@ func synthesizePatchFile(f *diff.File, headSide bool) (string, bool) {
 		}
 	}
 	if maxLine == 0 {
-		return "", true
+		return "", true, nil
 	}
 	var b strings.Builder
 	for i := 1; i <= maxLine; i++ {
 		b.WriteString(linesByNum[i])
 		b.WriteByte('\n')
 	}
-	return b.String(), true
+	return b.String(), true, nil
 }
 
 func safeRelativePatchPath(p string) (string, bool) {
@@ -576,6 +587,11 @@ func BuildOfflineInputFromAACR(ctx context.Context, sample AACRSample) (*source.
 	if err != nil {
 		return nil, nil, fmt.Errorf("AACR sample %q parse patch: %w", sample.ID, err)
 	}
+	if len(set.Files) == 0 {
+		return nil, nil, fmt.Errorf("AACR sample %q inline patch parsed 0 files (missing diff --git headers)", sample.ID)
+	}
+	// Apply source-consistent sensitive-path stripping and binary/generated/lockfile/size exclusions.
+	source.ExcludeDiffSet(set)
 	tmpDir, err := os.MkdirTemp("", "margo-aacr-patch-*")
 	if err != nil {
 		return nil, nil, err
@@ -590,6 +606,14 @@ func BuildOfflineInputFromAACR(ctx context.Context, sample AACRSample) (*source.
 	}
 	writeFiles := func(headSide bool) error {
 		for _, f := range set.Files {
+			if f == nil || f.ExcludedReason == "sensitive path" || repopath.DeniedAny(f.Path, f.OldPath) {
+				continue
+			}
+			if headSide && f.Status == diff.StatusRenamed && f.OldPath != "" && f.OldPath != f.Path {
+				if oldSafe, ok := safeRelativePatchPath(f.OldPath); ok {
+					_ = os.Remove(filepath.Join(tmpDir, filepath.FromSlash(oldSafe)))
+				}
+			}
 			relPath := f.Path
 			if !headSide && f.OldPath != "" {
 				relPath = f.OldPath
@@ -599,7 +623,10 @@ func BuildOfflineInputFromAACR(ctx context.Context, sample AACRSample) (*source.
 				continue
 			}
 			full := filepath.Join(tmpDir, filepath.FromSlash(safeRel))
-			content, keep := synthesizePatchFile(f, headSide)
+			content, keep, err := synthesizePatchFile(f, headSide)
+			if err != nil {
+				return err
+			}
 			if !keep {
 				_ = os.Remove(full)
 				continue
@@ -619,7 +646,7 @@ func BuildOfflineInputFromAACR(ctx context.Context, sample AACRSample) (*source.
 	if err := git(ctx, tmpDir, "add", "-A"); err != nil {
 		return fail(err)
 	}
-	if err := git(ctx, tmpDir, "-c", "user.name=AACR Offline", "-c", "user.email=aacr@offline.invalid", "commit", "--quiet", "--allow-empty", "-m", "aacr base"); err != nil {
+	if err := git(ctx, tmpDir, "-c", "commit.gpgsign=false", "-c", "user.name=AACR Offline", "-c", "user.email=aacr@offline.invalid", "commit", "--quiet", "--allow-empty", "-m", "aacr base"); err != nil {
 		return fail(err)
 	}
 	baseSHA, err := gitOutput(ctx, tmpDir, "rev-parse", "HEAD")
@@ -632,7 +659,7 @@ func BuildOfflineInputFromAACR(ctx context.Context, sample AACRSample) (*source.
 	if err := git(ctx, tmpDir, "add", "-A"); err != nil {
 		return fail(err)
 	}
-	if err := git(ctx, tmpDir, "-c", "user.name=AACR Offline", "-c", "user.email=aacr@offline.invalid", "commit", "--quiet", "--allow-empty", "-m", "aacr head"); err != nil {
+	if err := git(ctx, tmpDir, "-c", "commit.gpgsign=false", "-c", "user.name=AACR Offline", "-c", "user.email=aacr@offline.invalid", "commit", "--quiet", "--allow-empty", "-m", "aacr head"); err != nil {
 		return fail(err)
 	}
 	headSHA, err := gitOutput(ctx, tmpDir, "rev-parse", "HEAD")
@@ -756,7 +783,7 @@ func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outD
 			return rep, err
 		}
 	}
-	writtenDir, _, reviewErr := runCase(ctx, evalCase, repoDir, model, outDir, opts, logSettings)
+	writtenDir, _, reviewErr := runCaseWithNormalization(ctx, evalCase, repoDir, model, outDir, opts, logSettings, true)
 	if writtenDir == "" {
 		rep := buildFailureReport(evalCase, model, opts.Effort, opts.Plan, opts.Experiments, time.Since(started), reviewErr)
 		writeFailureReportIfDir(outDir, rep)
@@ -802,7 +829,7 @@ func AggregateSuite(dataset, src, model, effort, plan string, exp review.Experim
 		totalAct += r.TotalActual
 		knownHits += distinctKnownFalseHits(r.KnownFalseHits)
 		knownTot += r.KnownFalseTotal
-		durationMs += r.DurationMs
+		durationMs += metricsFromReport(r).DurationMs
 		usage.UncachedInput += r.Usage.UncachedInput
 		usage.CacheRead += r.Usage.CacheRead
 		usage.CacheWrite += r.Usage.CacheWrite

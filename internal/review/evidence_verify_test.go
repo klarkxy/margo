@@ -12,6 +12,7 @@ import (
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
 )
@@ -300,5 +301,104 @@ func TestVerifyFindingsEvidenceEdgeCases(t *testing.T) {
 	summary := FormatUnverifiedEvidenceSummary(&diffOnlyReport)
 	if !strings.Contains(summary, "(max visible diff line is 5)") || strings.Contains(summary, "(file has 5 lines)") {
 		t.Fatalf("diff-only summary misreported hunk bound as file line count:\n%s", summary)
+	}
+}
+
+type failingLayerFSCaller struct{}
+
+func (failingLayerFSCaller) Call(context.Context, []byte, any, ...string) error {
+	return errors.New("layerfs backend outage")
+}
+
+func TestVerifyFindingsEvidenceR2Hardening(t *testing.T) {
+	// 1. Strict LayerFS error during evidence check must NOT fail shared input.Snapshot!
+	sharedSnap := &layerfs.Snapshot{
+		Client:  failingLayerFSCaller{},
+		Project: "margo/test",
+		Base:    "c_base",
+		Head:    "c_head",
+		Backend: "layerfs-strict",
+	}
+	snapInput := &source.ReviewInput{
+		Mode:     source.ModePR,
+		Snapshot: sharedSnap,
+		Diff:     &diff.Set{Files: []*diff.File{{Path: "a.go", Status: diff.StatusModified, Added: 1}}},
+	}
+	rep := VerifyFindingsEvidence(context.Background(), []finding.Finding{{
+		ID: "f1", Path: "a.go", StartLine: 1, EndLine: 1,
+		Evidence: []finding.Ref{{Path: "a.go", StartLine: 1, EndLine: 1, Note: "n"}},
+	}}, snapInput)
+	if sharedSnap.Err() != nil {
+		t.Fatalf("evidence verification poisoned shared input.Snapshot.Err(): %v", sharedSnap.Err())
+	}
+	if rep.Findings[0].Refs[0].Reason != EvidenceCheckError {
+		t.Fatalf("expected EvidenceCheckError on strict backend failure, got %+v", rep.Findings[0].Refs[0])
+	}
+
+	// 2. Anchored file_stats regex does not match filename substring; broad "not found" error is CheckError, not missing.
+	if meta, ok := parseFileStatsOutputForPath("a: 99 lines, 1 characters, 1 bytes/real.go: 3 lines, 10 characters, 10 bytes, longest line 5 chars\n", "a: 99 lines, 1 characters, 1 bytes/real.go"); !ok || meta.lines != 3 {
+		t.Fatalf("anchored parser matched filename substring instead of real line count: ok=%v meta=%+v", ok, meta)
+	}
+	if isFileNotFoundToolError(errors.New("endpoint not found in cache")) || isFileNotFoundToolError(context.Canceled) {
+		t.Fatal("broad 'not found' or context.Canceled must not be classified as file_missing")
+	}
+	if !isFileNotFoundToolError(os.ErrNotExist) {
+		t.Fatal("os.ErrNotExist must be classified as file_missing")
+	}
+
+	// 3. Repo-internal absolute paths normalize cleanly while outside-repo absolute paths remain invalid.
+	repo := t.TempDir()
+	absInside := filepath.Join(repo, "pkg", "ok.go")
+	if err := os.MkdirAll(filepath.Dir(absInside), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(absInside, []byte("package pkg\nvar x = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	absOutside := filepath.Join(t.TempDir(), "escape.go")
+	absRep := VerifyFindingsEvidence(context.Background(), []finding.Finding{{
+		ID: "f-abs", Path: "pkg/ok.go", StartLine: 1, EndLine: 2,
+		Evidence: []finding.Ref{
+			{Path: absInside, StartLine: 1, EndLine: 2, Note: "inside"},
+			{Path: absOutside, StartLine: 1, EndLine: 1, Note: "outside"},
+		},
+	}}, &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: repo, MainDir: repo, Diff: &diff.Set{}})
+	if !absRep.Findings[0].Refs[0].Verified || absRep.Findings[0].Refs[0].NormalizedPath != "pkg/ok.go" {
+		t.Fatalf("repo-internal absolute path should verify: %+v", absRep.Findings[0].Refs[0])
+	}
+	if absRep.Findings[0].Refs[1].Verified || absRep.Findings[0].Refs[1].Reason != EvidenceInvalidPath {
+		t.Fatalf("outside-repo absolute path must remain invalid_path: %+v", absRep.Findings[0].Refs[1])
+	}
+
+	// 4. Diff-only fallback verifies only intervals covered by HeadCount>0 hunks (not gaps or HeadCount==0 deletions).
+	diffOnly := &source.ReviewInput{
+		Mode: source.ModeRange,
+		Diff: &diff.Set{Files: []*diff.File{
+			{
+				Path: "gapped.go", Status: diff.StatusModified, Added: 2,
+				Hunks: []*diff.Hunk{
+					{HeadStart: 10, HeadCount: 0, BaseStart: 10, BaseCount: 3}, // deletion-only hunk must not extend maxHead
+					{HeadStart: 20, HeadCount: 3, Lines: []diff.Line{
+						{Kind: diff.LineContext, HeadLine: 20, Text: "a"},
+						{Kind: diff.LineAdded, HeadLine: 21, Text: "b"},
+						{Kind: diff.LineContext, HeadLine: 22, Text: "c"},
+					}},
+				},
+			},
+		}},
+	}
+	gapRep := VerifyFindingsEvidence(context.Background(), []finding.Finding{{
+		ID: "f-gap", Path: "gapped.go", StartLine: 20, EndLine: 22,
+		Evidence: []finding.Ref{
+			{Path: "gapped.go", StartLine: 20, EndLine: 22, Note: "covered"},
+			{Path: "gapped.go", StartLine: 5, EndLine: 6, Note: "outside hunk gap"},
+			{Path: "gapped.go", StartLine: 10, EndLine: 10, Note: "headcount 0 deletion"},
+		},
+	}}, diffOnly)
+	if !gapRep.Findings[0].Refs[0].Verified {
+		t.Fatalf("covered hunk interval should verify: %+v", gapRep.Findings[0].Refs[0])
+	}
+	if gapRep.Findings[0].Refs[1].Verified || gapRep.Findings[0].Refs[2].Verified {
+		t.Fatalf("lines outside HeadCount>0 hunks must not verify in diff-only mode: %+v", gapRep.Findings[0].Refs)
 	}
 }
