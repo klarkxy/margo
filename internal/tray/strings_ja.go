@@ -511,6 +511,8 @@ var stringsJA = map[string]string{
 	"qInterval":               "ポーリング間隔",
 	"qKeepDays":               "ログ保持日数",
 	"qAllJobs":                "すべて",
+	"qRunning":                "実行中",
+	"qWaiting":                "待機中",
 	"qDone":                   "完了",
 	"outcomeTimedOut":         "タイムアウト",
 	"outcomeSuperseded":       "置換済み",

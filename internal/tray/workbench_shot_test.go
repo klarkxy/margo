@@ -170,11 +170,19 @@ func TestWorkbenchShots(t *testing.T) {
 	shot("jobsDetailNarrow", 360, 550)
 	m.compactDetail = false
 	m.selectedAttempt = engine.AttemptView{}
-	for i, name := range []string{"jobsActive", "jobsFailed", "jobsDone"} {
-		m.queueFilter = i + 1
-		shot(name, 1180, 760)
+	for _, f := range []struct {
+		filter int
+		name   string
+	}{
+		{queueFilterRunning, "jobsRunning"},
+		{queueFilterWaiting, "jobsWaiting"},
+		{queueFilterFailed, "jobsFailed"},
+		{queueFilterDone, "jobsDone"},
+	} {
+		m.queueFilter = f.filter
+		shot(f.name, 1180, 760)
 	}
-	m.queueFilter = 0
+	m.queueFilter = queueFilterAll
 	shot("jobsCompact", 480, 750)
 	shot("jobsNarrow", 360, 550)
 	m.navigate(navRuns)

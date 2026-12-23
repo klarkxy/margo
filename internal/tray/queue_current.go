@@ -12,7 +12,8 @@ import (
 
 const (
 	queueFilterAll = iota
-	queueFilterActive
+	queueFilterRunning
+	queueFilterWaiting
 	queueFilterFailed
 	queueFilterDone
 	queueFilterHistory
@@ -42,9 +43,11 @@ func matchesQueueFilter(pr engine.PRView, filter int) bool {
 	}
 	state := queueState(pr)
 	switch filter {
-	case queueFilterActive:
+	case queueFilterRunning:
+		return state == "running"
+	case queueFilterWaiting:
 		switch state {
-		case "candidate", "ci", "verify", "github", "retry", "running":
+		case "candidate", "ci", "verify", "github", "retry":
 			return true
 		}
 	case queueFilterFailed:
@@ -75,16 +78,16 @@ func queueTone(state string) tone {
 func queuePriorityBucket(pr engine.PRView, filter int) int {
 	state := queueState(pr)
 	switch filter {
-	case queueFilterActive:
+	case queueFilterRunning:
+		return 0
+	case queueFilterWaiting:
 		switch state {
-		case "running":
-			return 0
 		case "retry", "github":
-			return 1
+			return 0
 		case "ci", "verify", "candidate":
-			return 2
+			return 1
 		default:
-			return 3
+			return 2
 		}
 	case queueFilterFailed, queueFilterDone:
 		return 0
