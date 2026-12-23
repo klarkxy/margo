@@ -112,15 +112,41 @@ func openAIChatMessages(req Request) []any {
 			out = append(out, map[string]any{"role": "user", "content": textPartsContent(m.Parts)})
 			continue
 		}
+		var toolMsgs []map[string]any
+		var texts []string
 		for _, p := range m.Parts {
 			switch p.Kind {
-			case PartText:
-				out = append(out, map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": p.Text}}})
 			case PartToolResult:
 				if p.ToolResult != nil {
-					out = append(out, map[string]any{"role": "tool", "tool_call_id": p.ToolResult.ToolUseID, "content": p.ToolResult.Content})
+					toolMsgs = append(toolMsgs, map[string]any{
+						"role":         "tool",
+						"tool_call_id": p.ToolResult.ToolUseID,
+						"content":      p.ToolResult.Content,
+					})
+				}
+			case PartText:
+				if p.Text != "" {
+					texts = append(texts, p.Text)
 				}
 			}
+		}
+		if len(toolMsgs) > 0 {
+			if len(texts) > 0 {
+				joined := strings.Join(texts, "\n\n")
+				last := toolMsgs[len(toolMsgs)-1]
+				if existing, _ := last["content"].(string); existing != "" {
+					last["content"] = existing + "\n\n" + joined
+				} else {
+					last["content"] = joined
+				}
+			}
+			for _, tm := range toolMsgs {
+				out = append(out, tm)
+			}
+			continue
+		}
+		if len(texts) > 0 {
+			out = append(out, map[string]any{"role": "user", "content": textPartsContent(m.Parts)})
 		}
 	}
 	return out
