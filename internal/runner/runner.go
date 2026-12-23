@@ -433,6 +433,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		}
 	}
 	var discussionOnce sync.Once
+	var discussionReadFailed bool
 	loadDiscussion := func(ctx context.Context) {
 		discussionOnce.Do(func() {
 			comments, cerr := client.ListPullComments(ctx, req.Owner, req.Repo, req.Number)
@@ -441,6 +442,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 				return
 			}
 			if cerr != nil {
+				discussionReadFailed = true
 				if !errors.Is(cerr, context.Canceled) && !errors.Is(cerr, context.DeadlineExceeded) {
 					warnf("warning: could not read pull comments: %v\n", cerr)
 				}
@@ -500,9 +502,27 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if discussionErr != nil {
 		return out, discussionErr
 	}
-	if input.MergeStatus == source.MergeStatusUnknown &&
+	if input.MergeStatus != source.MergeStatusZeroDiff &&
 		((pr.Mergeable != nil && !*pr.Mergeable) || strings.EqualFold(pr.MergeableState, "dirty")) {
 		input.MergeStatus = source.MergeStatusConflict
+	}
+	if skippedFiles {
+		reasons := skippedUnreviewedReasons(baseline)
+		if len(reasons) == 1 && reasons[0] == diff.ExclusionGroupLimit {
+			input.FullReason = "last published review skipped files over the group limit"
+		} else if len(reasons) > 0 {
+			names := make([]string, 0, len(reasons))
+			for _, reason := range reasons {
+				names = append(names, string(reason))
+			}
+			input.FullReason = "last published review skipped files (" + strings.Join(names, ", ") + ")"
+		} else if baseline.Coverage != nil && baseline.Coverage.IsIncomplete() {
+			input.FullReason = "last published review had incomplete coverage (" + string(baseline.Coverage.Status) + ")"
+		} else if len(baseline.IncompleteDirections) > 0 {
+			input.FullReason = "last published review had incomplete directions"
+		} else {
+			input.FullReason = "last published review was incomplete"
+		}
 	}
 	if req.Target == nil && input.MergeStatus == source.MergeStatusZeroDiff {
 		fmt.Fprintf(stderr, "%s\n", zeroNetDiffWarning(input))
@@ -544,24 +564,6 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			return out, tooLargeErrorf("%d lines, over the %d line limit", lines, req.MaxLines)
 		}
 	}
-	if skippedFiles {
-		reasons := skippedUnreviewedReasons(baseline)
-		if len(reasons) == 1 && reasons[0] == diff.ExclusionGroupLimit {
-			input.FullReason = "last published review skipped files over the group limit"
-		} else if len(reasons) > 0 {
-			names := make([]string, 0, len(reasons))
-			for _, reason := range reasons {
-				names = append(names, string(reason))
-			}
-			input.FullReason = "last published review skipped files (" + strings.Join(names, ", ") + ")"
-		} else if baseline.Coverage != nil && baseline.Coverage.IsIncomplete() {
-			input.FullReason = "last published review had incomplete coverage (" + string(baseline.Coverage.Status) + ")"
-		} else if len(baseline.IncompleteDirections) > 0 {
-			input.FullReason = "last published review had incomplete directions"
-		} else {
-			input.FullReason = "last published review was incomplete"
-		}
-	}
 	if input.PR != nil {
 		input.PR.Issues = fetchedIssues
 		input.PR.DiscoveryNote = discoveryNote
@@ -574,7 +576,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if baselineOK && input.IncrementalReason != "" && input.Anchor != nil {
 		fmt.Fprintf(stderr, "incremental review (%s): %d of %d files changed since the last published review\n", input.IncrementalReason, len(input.Diff.Reviewed()), len(input.Anchor.Reviewed()))
 	}
-	if isNoOpIncremental(ctx, req, input, priors) {
+	if isNoOpIncremental(ctx, req, input, priors, discussionReadFailed) {
 		fmt.Fprintf(stderr, "incremental review: 0 changed PR files and no recheck work; skipping no-op review\n")
 		out.SkippedNoOp = true
 		return out, nil

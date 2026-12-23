@@ -23,9 +23,10 @@ const (
 )
 
 type baseFreshness struct {
-	BehindBase    int
-	MergeStatus   MergeStatus
-	ConflictFiles []string
+	BehindBase      int
+	BehindBaseKnown bool
+	MergeStatus     MergeStatus
+	ConflictFiles   []string
 }
 
 func resolveTree(ctx context.Context, dir, rev string) (string, error) {
@@ -130,6 +131,7 @@ func inspectBaseFreshness(ctx context.Context, dir, baseSHA, mergeBase, headSHA 
 	}
 	baseTree, baseTreeErr := resolveTree(ctx, dir, baseSHA)
 	if strings.EqualFold(baseSHA, mergeBase) {
+		res.BehindBaseKnown = true
 		if baseTreeErr == nil && baseTree != "" {
 			if headTree, err := resolveTree(ctx, dir, headSHA); err == nil && headTree != "" {
 				if strings.EqualFold(baseTree, headTree) {
@@ -144,6 +146,7 @@ func inspectBaseFreshness(ctx context.Context, dir, baseSHA, mergeBase, headSHA 
 	if countOut, err := gitRun(ctx, dir, "rev-list", "--count", headSHA+".."+baseSHA); err == nil {
 		if n, convErr := strconv.Atoi(strings.TrimSpace(countOut)); convErr == nil && n >= 0 {
 			res.BehindBase = n
+			res.BehindBaseKnown = true
 		}
 	}
 	stdout, _, exitCode, _ := gitRunStatus(ctx, dir, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", baseSHA, headSHA)

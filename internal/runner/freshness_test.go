@@ -221,8 +221,17 @@ func TestPreparePRReviewSkipsNoOpIncrementalWatchRun(t *testing.T) {
 		Diff:        &diff.Set{},
 		MergeStatus: source.MergeStatusConflict,
 	}
-	if isNoOpIncremental(context.Background(), PRRequest{SkipNoOp: true}, conflictInput, nil) {
+	if isNoOpIncremental(context.Background(), PRRequest{SkipNoOp: true}, conflictInput, nil, false) {
 		t.Fatal("conflicting PR must not be skipped as no-op incremental")
+	}
+	// 7. Failed pull-comment read with open prior findings MUST NOT skip as no-op.
+	cleanIncremental := &source.ReviewInput{
+		Since:  h1,
+		Anchor: &diff.Set{},
+		Diff:   &diff.Set{},
+	}
+	if isNoOpIncremental(context.Background(), PRRequest{SkipNoOp: true}, cleanIncremental, []source.PriorFinding{{Finding: f}}, true) {
+		t.Fatal("failed discussion read with open prior findings must not skip as no-op")
 	}
 }
 

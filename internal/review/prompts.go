@@ -158,28 +158,30 @@ func renderRevisionContext(input *source.ReviewInput) string {
 		return ""
 	}
 	var lines []string
+	baseRef := sanitizeInlineLabel(input.BaseRef)
+	baseTip := shortRev(sanitizeInlineLabel(input.BaseTip))
 	switch {
-	case input.BaseRef != "" && input.BaseTip != "":
-		lines = append(lines, fmt.Sprintf("- Target base: `%s` (`%s`)", input.BaseRef, shortRev(input.BaseTip)))
-	case input.BaseRef != "":
-		lines = append(lines, fmt.Sprintf("- Target base: `%s`", input.BaseRef))
-	case input.BaseTip != "":
-		lines = append(lines, fmt.Sprintf("- Target base: `%s`", shortRev(input.BaseTip)))
+	case baseRef != "" && baseTip != "":
+		lines = append(lines, fmt.Sprintf("- Target base: `%s` (`%s`)", baseRef, baseTip))
+	case baseRef != "":
+		lines = append(lines, fmt.Sprintf("- Target base: `%s`", baseRef))
+	case baseTip != "":
+		lines = append(lines, fmt.Sprintf("- Target base: `%s`", baseTip))
 	}
-	if input.MergeBase != "" {
-		lines = append(lines, fmt.Sprintf("- Merge base: `%s`", shortRev(input.MergeBase)))
+	if mb := shortRev(sanitizeInlineLabel(input.MergeBase)); mb != "" {
+		lines = append(lines, fmt.Sprintf("- Merge base: `%s`", mb))
 	}
-	if input.Head != "" {
-		lines = append(lines, fmt.Sprintf("- Head: `%s`", shortRev(input.Head)))
+	if head := shortRev(sanitizeInlineLabel(input.Head)); head != "" {
+		lines = append(lines, fmt.Sprintf("- Head: `%s`", head))
 	}
-	if input.BaseTip != "" {
+	if baseTip != "" {
 		if input.BehindBase > 0 {
 			noun := "commits"
 			if input.BehindBase == 1 {
 				noun = "commit"
 			}
 			lines = append(lines, fmt.Sprintf("- Base freshness: %d %s behind current target base", input.BehindBase, noun))
-		} else {
+		} else if input.BehindBaseKnown || strings.EqualFold(input.BaseTip, input.MergeBase) {
 			lines = append(lines, "- Base freshness: up to date with current target base")
 		}
 	}
@@ -189,9 +191,15 @@ func renderRevisionContext(input *source.ReviewInput) string {
 	case source.MergeStatusZeroDiff:
 		lines = append(lines, "- Merge check against current base: zero net diff (changes appear already applied on target base)")
 	case source.MergeStatusConflict:
-		if len(input.ConflictFiles) > 0 {
+		sanitized := make([]string, 0, len(input.ConflictFiles))
+		for _, f := range input.ConflictFiles {
+			if clean := sanitizeInlineLabel(f); clean != "" {
+				sanitized = append(sanitized, clean)
+			}
+		}
+		if len(sanitized) > 0 {
 			const maxShow = 10
-			shown := input.ConflictFiles
+			shown := sanitized
 			suffix := ""
 			if len(shown) > maxShow {
 				suffix = fmt.Sprintf(" (+%d more)", len(shown)-maxShow)

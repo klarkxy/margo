@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -67,11 +68,31 @@ func zeroNetDiffSummary(language string, input *source.ReviewInput) string {
 	}
 }
 
-func zeroNetDiffReviewResult(input *source.ReviewInput, language, model, effort, modelSource string) review.Result {
-	var excluded []sink.ExcludedFile
-	if input != nil && input.Diff != nil {
-		excluded = sink.ExcludedFiles(input.Diff)
+func zeroNetDiffExcluded(input *source.ReviewInput) []sink.ExcludedFile {
+	if input == nil || input.Diff == nil {
+		return nil
 	}
+	if input.Anchor == nil {
+		return sink.ExcludedFiles(input.Diff)
+	}
+	byPath := make(map[string]diff.ExclusionReason)
+	for _, f := range input.Diff.Excluded() {
+		byPath[f.Path] = f.ExcludedReason
+	}
+	for _, f := range input.Anchor.Excluded() {
+		if _, exists := byPath[f.Path]; !exists {
+			byPath[f.Path] = f.ExcludedReason
+		}
+	}
+	out := make([]sink.ExcludedFile, 0, len(byPath))
+	for path, reason := range byPath {
+		out = append(out, sink.ExcludedFile{Path: path, Reason: reason})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
+func zeroNetDiffReviewResult(input *source.ReviewInput, language, model, effort, modelSource string) review.Result {
 	return review.Result{
 		Model:       model,
 		Effort:      effort,
@@ -81,7 +102,7 @@ func zeroNetDiffReviewResult(input *source.ReviewInput, language, model, effort,
 			Summary: zeroNetDiffSummary(language, input),
 		},
 		Findings: []finding.Finding{},
-		Excluded: excluded,
+		Excluded: zeroNetDiffExcluded(input),
 		Warnings: []string{zeroNetDiffWarning(input)},
 	}
 }
@@ -98,7 +119,7 @@ func hasBlockingExclusion(set *diff.Set) bool {
 	return false
 }
 
-func isNoOpIncremental(ctx context.Context, req PRRequest, input *source.ReviewInput, priors []source.PriorFinding) bool {
+func isNoOpIncremental(ctx context.Context, req PRRequest, input *source.ReviewInput, priors []source.PriorFinding, discussionReadFailed bool) bool {
 	if req.Target != nil || !req.SkipNoOp || input == nil {
 		return false
 	}
@@ -113,6 +134,9 @@ func isNoOpIncremental(ctx context.Context, req PRRequest, input *source.ReviewI
 	}
 	if len(priors) == 0 {
 		return true
+	}
+	if discussionReadFailed {
+		return false
 	}
 	return !priorsNeedRecheck(ctx, input, priors)
 }

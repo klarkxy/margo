@@ -123,6 +123,9 @@ func runReposList(args []string, stdout, stderr io.Writer) int {
 		if r.AutoPost != nil {
 			parts = append(parts, fmt.Sprintf("auto_post=%t", *r.AutoPost))
 		}
+		if len(r.GeneratedGlobs) > 0 {
+			parts = append(parts, "generated_globs="+strings.Join(r.GeneratedGlobs, ","))
+		}
 		fmt.Fprintf(stdout, "%-24s  %s\n", label, strings.Join(parts, "  "))
 	}
 	return 0
@@ -379,6 +382,7 @@ func runReposClear(args []string, stdout, stderr io.Writer) int {
 	entry.MaxLines = 0
 	entry.InlineMinSeverity = ""
 	entry.AutoPost = nil
+	entry.GeneratedGlobs = nil
 
 	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
 		fmt.Fprintln(stderr, err)

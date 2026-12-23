@@ -691,7 +691,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	case "generated_globs":
 		return draftChange{
 			object: old.Name,
-			title:  "generated_globs",
+			title:  m.Text("repoGeneratedGlobsLabel"),
 			from:   show(strings.Join(old.GeneratedGlobs, ", ")),
 			to:     show(strings.Join(r.GeneratedGlobs, ", ")),
 			undo: undoField(func(r *store.RepoConfig) {

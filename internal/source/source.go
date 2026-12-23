@@ -107,6 +107,7 @@ type ReviewInput struct {
 	BaseTip           string
 	BaseRef           string
 	BehindBase        int
+	BehindBaseKnown   bool
 	MergeStatus       MergeStatus
 	ConflictFiles     []string
 	Prior             []PriorFinding
@@ -769,18 +770,19 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 	set.Sort()
 	freshness := inspectBaseFreshness(ctx, dir, opts.BaseSHA, mergeBase, opts.HeadSHA)
 	input := &ReviewInput{
-		Mode:          ModeRange,
-		RepoDir:       path,
-		MainDir:       dir,
-		Base:          mergeBase,
-		MergeBase:     mergeBase,
-		BaseTip:       opts.BaseSHA,
-		BaseRef:       opts.BaseRef,
-		BehindBase:    freshness.BehindBase,
-		MergeStatus:   freshness.MergeStatus,
-		ConflictFiles: freshness.ConflictFiles,
-		Head:          opts.HeadSHA,
-		Diff:          set,
+		Mode:            ModeRange,
+		RepoDir:         path,
+		MainDir:         dir,
+		Base:            mergeBase,
+		MergeBase:       mergeBase,
+		BaseTip:         opts.BaseSHA,
+		BaseRef:         opts.BaseRef,
+		BehindBase:      freshness.BehindBase,
+		BehindBaseKnown: freshness.BehindBaseKnown,
+		MergeStatus:     freshness.MergeStatus,
+		ConflictFiles:   freshness.ConflictFiles,
+		Head:            opts.HeadSHA,
+		Diff:            set,
 	}
 	if err := committedExclusions(ctx, input, set, opts.GeneratedGlobs); err != nil {
 		return nil, err
@@ -875,14 +877,16 @@ func cleanStaleWorktreesAt(dir string, now time.Time, maxAge, deadAge time.Durat
 		if err != nil {
 			continue
 		}
+		if pid, ok := parseWorktreePID(entry.Name()); ok && alive != nil {
+			if alive(pid) {
+				continue
+			}
+			if info.ModTime().Before(deadCutoff) {
+				_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
+			}
+			continue
+		}
 		if info.ModTime().Before(maxCutoff) {
-			_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
-			continue
-		}
-		if alive == nil {
-			continue
-		}
-		if pid, ok := parseWorktreePID(entry.Name()); ok && info.ModTime().Before(deadCutoff) && !alive(pid) {
 			_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
 		}
 	}

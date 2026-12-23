@@ -14,16 +14,17 @@ import (
 
 func TestBuildCommonIncludesRevisionMetadataDeterministically(t *testing.T) {
 	input := &source.ReviewInput{
-		Mode:          source.ModePR,
-		Base:          "1111111111111111",
-		MergeBase:     "1111111111111111",
-		BaseTip:       "2222222222222222",
-		BaseRef:       "main",
-		Head:          "3333333333333333",
-		BehindBase:    5,
-		MergeStatus:   source.MergeStatusConflict,
-		ConflictFiles: []string{"a.go", "b.go"},
-		Diff:          &diff.Set{},
+		Mode:            source.ModePR,
+		Base:            "1111111111111111",
+		MergeBase:       "1111111111111111",
+		BaseTip:         "2222222222222222",
+		BaseRef:         "main`bad\nline",
+		Head:            "3333333333333333",
+		BehindBase:      5,
+		BehindBaseKnown: true,
+		MergeStatus:     source.MergeStatusConflict,
+		ConflictFiles:   []string{"a.go\ninject", "b`c.go"},
+		Diff:            &diff.Set{},
 	}
 	c1 := BuildCommon(input, "en")
 	c2 := BuildCommon(input, "en")
@@ -31,11 +32,11 @@ func TestBuildCommonIncludesRevisionMetadataDeterministically(t *testing.T) {
 		t.Fatal("L0/L1/L2 prefixes must remain byte-identical across calls")
 	}
 	for _, want := range []string{
-		"Target base: `main` (`222222222222`)",
+		"Target base: `main'bad line` (`222222222222`)",
 		"Merge base: `111111111111`",
 		"Head: `333333333333`",
 		"5 commits behind current target base",
-		"CONFLICT (a.go, b.go)",
+		"CONFLICT (a.go inject, b'c.go)",
 	} {
 		if !strings.Contains(c1.Change, want) {
 			t.Fatalf("missing %q in context-change:\n%s", want, c1.Change)

@@ -257,8 +257,10 @@ func TestGeneratedAndMinifiedBundleDetection(t *testing.T) {
 	writeFile(t, dir, "vendor/lib.js", "export const vendored = true;\n")
 	// 11. Normal handwritten JS with one long string literal MUST remain reviewed.
 	writeFile(t, dir, "src/app.js", strings.Repeat("const x = 1;\n", 40)+"const long = \""+strings.Repeat("a", 600)+"\";\n")
-	// 12. Comments with negated @generated MUST remain reviewed.
-	writeFile(t, dir, "src/handwritten.go", "// Note: this is not a @generated file (non-@generated)\npackage src\nfunc OK() {}\n")
+	// 12. Comments with negated @generated or explanatory prose mentioning "automatically generated" MUST remain reviewed.
+	writeFile(t, dir, "src/handwritten.go", "// Note: this is not a @generated file (non-@generated)\n// NOTE: see the automatically generated schema for field names.\npackage src\nfunc OK() {}\n")
+	// 12b. Single mention of parcelRequire in normal JS MUST remain reviewed.
+	writeFile(t, dir, "src/parcel-note.js", "export function hasParcel() { return Boolean(globalThis.parcelRequire); }\n")
 	// 13. Sensitive file matching a glob MUST stay sensitive path, never generated.
 	writeFile(t, dir, ".env", "SECRET=1\n")
 
@@ -300,7 +302,7 @@ func TestGeneratedAndMinifiedBundleDetection(t *testing.T) {
 			t.Fatalf("%s: ExclusionGenerated must not block approval", p)
 		}
 	}
-	wantReviewed := []string{"override.min.js", "src/app.js", "src/normal-edited.js", "src/handwritten.go"}
+	wantReviewed := []string{"override.min.js", "src/app.js", "src/normal-edited.js", "src/handwritten.go", "src/parcel-note.js"}
 	for _, p := range wantReviewed {
 		f := byPath[p]
 		if f == nil {
@@ -376,8 +378,8 @@ func TestParseWorktreePIDAndCleanStaleWorktrees(t *testing.T) {
 	if !exists(aliveMedium) {
 		t.Fatal("alive PID worktree under 24h should be preserved")
 	}
-	if exists(aliveTooOld) {
-		t.Fatal("worktree older than 24h should be pruned")
+	if !exists(aliveTooOld) {
+		t.Fatal("alive PID worktree should be preserved even when older than 24h")
 	}
 	if !exists(unknownFresh) {
 		t.Fatal("unrecognized dir under 24h should be preserved")
