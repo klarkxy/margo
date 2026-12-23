@@ -17,6 +17,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -75,6 +76,8 @@ type Client interface {
 	SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error)
 	Metrics(ctx context.Context) (api.Metrics, error)
 	Perf(ctx context.Context) (perf.Snapshot, error)
+	Live(ctx context.Context) (api.LiveSnapshot, error)
+	StreamWorker(ctx context.Context, workerID string, onPacket func(review.LiveStreamPacket)) error
 	Providers(ctx context.Context) ([]api.ProviderStatus, error)
 	SetProviderKey(ctx context.Context, name, key string) (api.ProviderStatus, error)
 	DeleteProviderKey(ctx context.Context, name string) (api.ProviderStatus, error)
@@ -276,6 +279,11 @@ type Model struct {
 	pendingCfg               *pendingConfig
 	metrics                  api.Metrics
 	perf                     perf.Snapshot
+	live                     api.LiveSnapshot
+	liveFresh                panelFreshness
+	liveUnsupported          bool
+	liveFilterPR             string
+	stream                   workerStreamState
 	lastErr                  error
 	actionErr                error
 	online                   bool
@@ -319,6 +327,7 @@ type Model struct {
 	repoResume            *repoReturnState
 	repoMissing           string
 	modelTab              int
+	runsTab               int
 	telemetryTab          int
 	lastSettingsSub       int
 	historyDraft          string
@@ -544,6 +553,11 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	refreshID := m.rediscovery.RefreshID
 	fetchConfig := fetchDetails || m.configConnectionErr != nil
 	fetchPerf := m.windowVisible && m.activePage == PageTelemetry
+	serviceChanged := !m.online || status.Version != m.status.Version || status.APIVersion != m.status.APIVersion
+	if serviceChanged && m.liveUnsupported {
+		m.liveUnsupported = false
+	}
+	fetchLive := m.windowVisible && (m.activePage == PageRuns || m.activePage == PageTelemetry) && !m.liveUnsupported
 	m.mu.Unlock()
 	var attempts []engine.AttemptView
 	var prs []engine.PRView
@@ -552,8 +566,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	var cfgSnap api.ConfigSnapshot
 	var metrics api.Metrics
 	var perfSnap perf.Snapshot
+	var liveSnap api.LiveSnapshot
 	var effSnap api.EffectiveConfig
-	var attemptsErr, prsErr, draftsErr, cfgErr, metricsErr, perfErr, effErr error
+	var attemptsErr, prsErr, draftsErr, cfgErr, metricsErr, perfErr, liveErr, effErr error
 	var discovery discoveryRead
 	var reads sync.WaitGroup
 	reads.Go(func() {
@@ -594,6 +609,11 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	if fetchPerf {
 		reads.Go(func() {
 			perfSnap, perfErr = refreshRead(ctx, m.client.Perf)
+		})
+	}
+	if fetchLive {
+		reads.Go(func() {
+			liveSnap, liveErr = refreshRead(ctx, m.client.Live)
 		})
 	}
 	reads.Wait()
@@ -766,6 +786,19 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			m.perf = perfSnap
 		}
 	}
+	if fetchLive {
+		if isNotFoundAPIError(liveErr) {
+			m.liveUnsupported = true
+			m.live = api.LiveSnapshot{}
+			m.liveFresh.err = nil
+		} else {
+			m.liveFresh.record(liveErr)
+			if liveErr == nil {
+				m.liveUnsupported = false
+				m.live = liveSnap
+			}
+		}
+	}
 	wasOnline := m.online
 	m.lastErr = nil
 	m.online = true
@@ -831,6 +864,7 @@ func (m *Model) setOffline(err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.online = false
+	m.liveUnsupported = false
 	m.discovery = discoveryRead{err: err}
 	m.rediscovery = api.WatchRefresh{}
 	if !errors.Is(err, api.ErrNotRunning) || m.lastErr == nil {

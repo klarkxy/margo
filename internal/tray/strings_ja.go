@@ -266,6 +266,7 @@ var stringsJA = map[string]string{
 	"repoTokenUsage":          "本日の使用量 %s",
 	"repoTokenUsageWithLimit": "本日の使用量 %s / %s",
 	"repoAutoPostLabel":       "レビュー完了後の処理",
+	"repoGeneratedGlobsLabel": "生成ファイルパターン",
 	"repoAutoPostOnList":      "個別に自動投稿をオン",
 	"repoAutoPostOffList":     "個別に自動投稿をオフ",
 	"repoAutoPostSummaryOn":   "自動投稿: オン",

@@ -141,7 +141,7 @@ margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 
 ### 仓库级审查配置与每日 Token 预算
 
-可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`max_lines`、`inline_min_severity`、`auto_post`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
+可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`max_lines`、`inline_min_severity`、`auto_post`、`generated_globs`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
 
 ```sh
 # 为单个仓库配置模型、审查参数、每日 token 预算与自动发布策略

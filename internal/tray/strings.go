@@ -272,6 +272,7 @@ var stringTable = map[string]map[string]string{
 		"repoTokenUsage":          "今日已用 %s",
 		"repoTokenUsageWithLimit": "今日已用 %s / %s",
 		"repoAutoPostLabel":       "审查完成后怎么办？",
+		"repoGeneratedGlobsLabel": "生成文件匹配",
 		"repoAutoPostOnList":      "单独开启自动发布",
 		"repoAutoPostOffList":     "单独关闭自动发布",
 		"repoAutoPostSummaryOn":   "自动发布：开",

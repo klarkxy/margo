@@ -130,6 +130,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	}
 	w := watch.New(watch.Options{GitHub: github, Owners: st, Pulls: watch.NewMemoryPullsCache(), Logf: logf, OpenRepos: openReposByOwner})
 	pool := review.NewWorkerPool(store.DefaultModelConcurrency)
+	live := review.NewLiveTracker()
 	var eng *engine.Engine
 	sampler := perf.NewSampler(5*time.Second, 720, func() (workers, limit, running int) {
 		if eng == nil {
@@ -138,7 +139,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		return pool.InUse(), pool.Limit(), eng.Snapshot().Running
 	})
 	if executor == nil {
-		executor = &engine.RunnerExecutor{GitHub: github, GitHubFunc: getGitHub, NewGitHub: newGitHub, Book: book, Pool: pool, Sampler: sampler, Logf: logf, CanWriteReview: w.CanWriteReview}
+		executor = &engine.RunnerExecutor{GitHub: github, GitHubFunc: getGitHub, NewGitHub: newGitHub, Book: book, Pool: pool, Live: live, Sampler: sampler, Logf: logf, CanWriteReview: w.CanWriteReview}
 	}
 	lastPriority := ""
 	eng, err = engine.New(engine.Options{
@@ -185,7 +186,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 			gitx.SetGitHubUser(ghCfg.User)
 			w.SetGitHub(client)
 		},
-		Config: loadRuntimeConfig, ConfigFile: configFile, Sampler: sampler,
+		Config: loadRuntimeConfig, ConfigFile: configFile, Sampler: sampler, Pool: pool, Live: live,
 	})
 	addr, stopServer, err := api.Listen(ctx, handler, "")
 	if err != nil {

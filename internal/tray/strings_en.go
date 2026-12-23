@@ -266,6 +266,7 @@ var stringsEN = map[string]string{
 	"repoTokenUsage":          "Used today: %s",
 	"repoTokenUsageWithLimit": "Used today: %s / %s",
 	"repoAutoPostLabel":       "What happens after review?",
+	"repoGeneratedGlobsLabel": "Generated file globs",
 	"repoAutoPostOnList":      "Repo auto-post enabled",
 	"repoAutoPostOffList":     "Repo auto-post disabled",
 	"repoAutoPostSummaryOn":   "Auto-post: On",
