@@ -789,6 +789,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	if fetchLive {
 		if isNotFoundAPIError(liveErr) {
 			m.liveUnsupported = true
+			m.live = api.LiveSnapshot{}
 			m.liveFresh.err = nil
 		} else {
 			m.liveFresh.record(liveErr)

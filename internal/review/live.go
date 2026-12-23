@@ -44,7 +44,7 @@ type LiveStreamEntry struct {
 }
 
 type LiveStreamPacket struct {
-	Op     string           `json:"op"` // "worker", "add", "append", "eof"
+	Op     string           `json:"op"` // "worker", "add", "append", "truncate_turn", "eof"
 	Worker *LiveWorker      `json:"worker,omitempty"`
 	Entry  *LiveStreamEntry `json:"entry,omitempty"`
 }
@@ -89,6 +89,7 @@ type liveWorkerRecord struct {
 	totalBytes  int
 	nextSeq     uint64
 	subs        map[uint64]chan LiveStreamPacket
+	activeSubs  int
 	nextSubID   uint64
 }
 
@@ -350,6 +351,10 @@ func (h *LiveWorkerHandle) OnAgentEvent(ev agent.LiveEvent) {
 		})
 	case agent.LiveEventTurnRetry:
 		rec.discardTurnStreamTailLocked(ev.Turn)
+		rec.broadcastLocked(LiveStreamPacket{
+			Op:    "truncate_turn",
+			Entry: &LiveStreamEntry{Turn: ev.Turn},
+		})
 		rec.meta.State = WorkerThinking
 		msg := fmt.Sprintf("retrying turn %d", ev.Turn)
 		if ev.Error != "" {
@@ -499,7 +504,7 @@ func (t *LiveTracker) pruneLocked(now time.Time) {
 		if !rec.meta.State.Terminal() {
 			continue
 		}
-		if len(rec.subs) == 0 && !rec.meta.FinishedAt.IsZero() && now.Sub(rec.meta.FinishedAt) > liveFinishedRetention {
+		if rec.activeSubs == 0 && !rec.meta.FinishedAt.IsZero() && now.Sub(rec.meta.FinishedAt) > liveFinishedRetention {
 			delete(t.workers, id)
 			continue
 		}
@@ -519,7 +524,7 @@ func (t *LiveTracker) pruneLocked(now time.Time) {
 	})
 	excess := len(finished) - liveMaxFinishedRetained
 	for i := 0; i < excess; i++ {
-		if len(finished[i].subs) == 0 {
+		if finished[i].activeSubs == 0 {
 			delete(t.workers, finished[i].meta.ID)
 		}
 	}
@@ -591,6 +596,7 @@ func (t *LiveTracker) Subscribe(workerID string) (LiveWorker, []LiveStreamEntry,
 	subID := rec.nextSubID
 	ch := make(chan LiveStreamPacket, liveSubscriberBuffer)
 	rec.subs[subID] = ch
+	rec.activeSubs++
 	var once sync.Once
 	unsub := func() {
 		once.Do(func() {
@@ -600,6 +606,10 @@ func (t *LiveTracker) Subscribe(workerID string) (LiveWorker, []LiveStreamEntry,
 					delete(cur.subs, subID)
 					close(sub)
 				}
+				if cur.activeSubs > 0 {
+					cur.activeSubs--
+				}
+				t.pruneLocked(t.clock())
 			}
 			t.mu.Unlock()
 		})

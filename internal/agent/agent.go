@@ -272,8 +272,17 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			onStreamEvent = func(ev llm.Event) {
 				switch ev.Kind {
 				case llm.EventReasoningDelta:
-					if ev.Reasoning != nil && ev.Reasoning.Text != "" {
-						cfg.OnLiveEvent(LiveEvent{Kind: LiveEventReasoningDelta, Turn: currentTurn, Text: ev.Reasoning.Text})
+					delta := ev.Text
+					if ev.Reasoning != nil {
+						if ev.Reasoning.Complete {
+							break
+						}
+						if ev.Reasoning.TextDelta != "" {
+							delta = ev.Reasoning.TextDelta
+						}
+					}
+					if delta != "" {
+						cfg.OnLiveEvent(LiveEvent{Kind: LiveEventReasoningDelta, Turn: currentTurn, Text: delta})
 					}
 				case llm.EventTextDelta:
 					if ev.Text != "" {

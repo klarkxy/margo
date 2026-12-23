@@ -124,10 +124,14 @@ func TestLiveTrackerLifecycleCoalescingAndReplay(t *testing.T) {
 		t.Fatalf("done snap = %+v", doneSnap)
 	}
 
-	// Retention pruning after grace period.
+	// Retention pruning holds while a subscriber is still attached and prunes once unsubscribed.
 	now = now.Add(liveFinishedRetention + time.Second)
+	if kept := tracker.Snapshot(); len(kept) != 1 {
+		t.Fatalf("expected active subscriber to protect finished worker from pruning, got %+v", kept)
+	}
+	unsub()
 	if pruned := tracker.Snapshot(); len(pruned) != 0 {
-		t.Fatalf("expected finished worker to prune, got %+v", pruned)
+		t.Fatalf("expected finished worker to prune after unsubscribe, got %+v", pruned)
 	}
 
 	// Failure state preserves sanitized error.

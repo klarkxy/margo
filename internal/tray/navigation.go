@@ -333,6 +333,10 @@ func (m *Model) sectionTabs(c *ui.Context) {
 			m.closeWorkerStream()
 			if m.runsTab == runsLive {
 				m.setManualReviewOpen(false)
+				m.mu.Lock()
+				m.notification = nil
+				m.batch.Open = false
+				m.mu.Unlock()
 				m.refreshLiveAsync()
 			}
 		}

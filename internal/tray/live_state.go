@@ -63,6 +63,9 @@ func (m *Model) liveWorkersForAttempt(attemptID string) []review.LiveWorker {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.liveUnsupported {
+		return nil
+	}
 	var out []review.LiveWorker
 	for _, w := range m.live.Workers {
 		if w.AttemptID == attemptID {
@@ -80,6 +83,7 @@ func (m *Model) refreshLiveAsync() {
 		m.mu.Lock()
 		if isNotFoundAPIError(err) {
 			m.liveUnsupported = true
+			m.live = api.LiveSnapshot{}
 			m.liveFresh.err = nil
 		} else {
 			if err == nil {
@@ -158,6 +162,7 @@ func (m *Model) openWorkerStream(worker review.LiveWorker) {
 		}
 		m.stream.loading = false
 		if err != nil && !errors.Is(err, context.Canceled) {
+			m.stream.connected = false
 			m.stream.err = err
 		} else if err == nil {
 			m.stream.eof = true
@@ -213,6 +218,18 @@ func (m *Model) applyWorkerStreamPacket(gen uint64, pkt review.LiveStreamPacket)
 					m.stream.entries = m.stream.entries[len(m.stream.entries)-trayMaxStreamEntries:]
 				}
 			}
+		}
+	case "truncate_turn":
+		if pkt.Entry != nil {
+			turn := pkt.Entry.Turn
+			for len(m.stream.entries) > 0 {
+				last := m.stream.entries[len(m.stream.entries)-1]
+				if last.Turn != turn || (last.Kind != "reasoning" && last.Kind != "text") {
+					break
+				}
+				m.stream.entries = m.stream.entries[:len(m.stream.entries)-1]
+			}
+			immediate = true
 		}
 	case "eof":
 		if pkt.Worker != nil {

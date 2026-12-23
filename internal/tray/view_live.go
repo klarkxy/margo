@@ -514,7 +514,7 @@ func (m *Model) workerStreamPanel(c *ui.Context, stream workerStreamView, fullPa
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 				if stream.loading && m.WindowVisible() {
 					ui.Spinner(c).Size(12, 12).TextColor(pal.Info)
-				} else if stream.connected && !stream.eof {
+				} else if stream.connected && !stream.eof && stream.err == nil {
 					uiStatusDot(c, pal.Info, m.WindowVisible())
 				}
 				if w != nil {
@@ -542,7 +542,7 @@ func (m *Model) workerStreamPanel(c *ui.Context, stream workerStreamView, fullPa
 				switch {
 				case stream.eof:
 					uiBadge(c, m.Text("liveStreamEnded"), toneNeutral)
-				case stream.connected:
+				case stream.connected && stream.err == nil:
 					uiBadge(c, m.Text("liveStreamLive"), toneInfo)
 				}
 				ui.Spacer(c)
