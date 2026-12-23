@@ -241,8 +241,9 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 	writePart(common.System)
 	writePart(common.Repository)
 	writePart(common.Change)
-	writePart(SurveyTask(opts.Language))
+	writePart(surveyTaskForOpts(opts))
 	writePart(PlanTask(opts.Input, opts.Language))
+	writePart(checklistConfigFingerprint(opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap))
 	writePart(opts.Language)
 	writePart(opts.Plan)
 	writePart(strconv.Itoa(opts.MaxGroups))
@@ -422,7 +423,7 @@ func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int,
 	return resume, onCheckpoint
 }
 
-func (c *checkpointCoordinator) surveyState(common CommonPrompts, language string) (agent.Result, AgentReport, bool) {
+func (c *checkpointCoordinator) surveyState(common CommonPrompts, surveyTaskText string) (agent.Result, AgentReport, bool) {
 	if c == nil {
 		return agent.Result{}, AgentReport{}, false
 	}
@@ -439,7 +440,7 @@ func (c *checkpointCoordinator) surveyState(common CommonPrompts, language strin
 		if summaryText == "" {
 			return agent.Result{}, AgentReport{}, false
 		}
-		msgs = syntheticSurveyHistory(common, language, summaryText)
+		msgs = syntheticSurveyHistory(common, surveyTaskText, summaryText)
 	}
 	var report AgentReport
 	if c.cp.SurveyReport != nil {

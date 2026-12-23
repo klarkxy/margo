@@ -437,7 +437,27 @@ func splitPath(p string) []string {
 }
 
 func SurveyTask(language string) string {
-	return render(template("task-survey.md"), map[string]string{"LANGUAGE": languageName(language)})
+	return surveyTask(language, "")
+}
+
+func SurveyTaskForInput(input *source.ReviewInput, language string) string {
+	resolver := NewChecklistResolver(input, false)
+	return surveyTask(language, resolver.RenderSurveySection(reviewedPaths(input), DefaultChecklistByteCap))
+}
+
+func surveyTaskForOpts(opts Options) string {
+	if opts.Input == nil {
+		return SurveyTask(opts.Language)
+	}
+	resolver := NewChecklistResolver(opts.Input, opts.DisableBuiltInChecklists)
+	return surveyTask(opts.Language, resolver.RenderSurveySection(reviewedPaths(opts.Input), effectiveChecklistByteCap(opts.ChecklistByteCap)))
+}
+
+func surveyTask(language, checklistsSection string) string {
+	return collapseBlankLines(render(template("task-survey.md"), map[string]string{
+		"LANGUAGE":           languageName(language),
+		"CHECKLISTS_SECTION": checklistsSection,
+	}))
 }
 
 func PlanTask(input *source.ReviewInput, language string) string {
@@ -468,6 +488,20 @@ func plural(n int, word string) string {
 }
 
 func DirectionTask(directions []Direction, index int, language string) string {
+	return directionTask(directions, index, language, "")
+}
+
+func DirectionTaskForInput(input *source.ReviewInput, directions []Direction, index int, language string) string {
+	var reviewed []*diff.File
+	if input != nil && input.Diff != nil {
+		reviewed = input.Diff.Reviewed()
+	}
+	resolver := NewChecklistResolver(input, false)
+	paths := directionChecklistPaths(directions[index-1], reviewed)
+	return directionTask(directions, index, language, resolver.RenderReviewSection(paths, DefaultChecklistByteCap))
+}
+
+func directionTask(directions []Direction, index int, language, checklistsSection string) string {
 	d := directions[index-1]
 	task := render(template("task-direction.md"), map[string]string{
 		"DIRECTION_INDEX":     fmt.Sprint(index),
@@ -476,6 +510,7 @@ func DirectionTask(directions []Direction, index int, language string) string {
 		"DIRECTION_FOCUS":     d.Focus,
 		"DIRECTION_QUESTIONS": directionQuestions(d),
 		"OTHER_DIRECTIONS":    otherDirections(directions, index),
+		"CHECKLISTS_SECTION":  checklistsSection,
 		"FINDINGS_FORMAT":     strings.TrimSpace(template("format-findings.md")),
 		"LANGUAGE":            languageName(language),
 	})
@@ -540,10 +575,11 @@ func manifest(set *diff.Set) string {
 }
 
 func ReviewTask(group plan.Group, count int, fullInL2 bool, language string) string {
-	return reviewTask(group, count, fullInL2, count == 1 && fullInL2, language)
+	checklistsSection := defaultChecklistResolver().RenderReviewSection(group.Paths(), DefaultChecklistByteCap)
+	return reviewTask(group, count, fullInL2, count == 1 && fullInL2, language, checklistsSection)
 }
 
-func reviewTask(group plan.Group, count int, fullInL2, includeAssessment bool, language string) string {
+func reviewTask(group plan.Group, count int, fullInL2, includeAssessment bool, language, checklistsSection string) string {
 	var fileLines []string
 	for _, p := range group.Paths() {
 		fileLines = append(fileLines, "- "+p)
@@ -566,6 +602,7 @@ func reviewTask(group plan.Group, count int, fullInL2, includeAssessment bool, l
 		"GROUP_FILES":         strings.Join(fileLines, "\n"),
 		"GROUP_DIFF":          groupDiff,
 		"ASSESSMENT_SECTION":  assessmentSection,
+		"CHECKLISTS_SECTION":  checklistsSection,
 		"FINDINGS_FORMAT":     findingsFormat,
 		"EMPTY_FINDINGS_NOTE": emptyNote,
 	}))

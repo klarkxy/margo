@@ -24,33 +24,35 @@ import (
 )
 
 type Options struct {
-	RefreshPrior    func(context.Context) ([]source.PriorFinding, error)
-	Discussions     *tools.Discussions
-	TargetOnly      bool   // Recheck exactly one prior finding in isolation.
-	OriginalHead    string // Commit on which the target was reported.
-	Input           *source.ReviewInput
-	Client          agent.Streamer
-	Model           string
-	EndpointModel   string
-	Effort          string
-	Language        string
-	Plan            string
-	Concurrency     int
-	MaxGroups       int
-	Pool            *WorkerPool
-	Overflow        []Endpoint
-	ContextWindow   int
-	IdleTimeout     time.Duration
-	Timeout         time.Duration
-	Progress        func(stage string)
-	Artifacts       *Artifacts
-	Checkpoints     *CheckpointStore
-	Fresh           bool
-	RetryIncomplete bool
-	DebugLogs       bool
-	PTC             bool
-	PTCSession      *PTCSession
-	executor        ptcExecutor
+	RefreshPrior             func(context.Context) ([]source.PriorFinding, error)
+	Discussions              *tools.Discussions
+	TargetOnly               bool   // Recheck exactly one prior finding in isolation.
+	OriginalHead             string // Commit on which the target was reported.
+	Input                    *source.ReviewInput
+	Client                   agent.Streamer
+	Model                    string
+	EndpointModel            string
+	Effort                   string
+	Language                 string
+	Plan                     string
+	Concurrency              int
+	MaxGroups                int
+	Pool                     *WorkerPool
+	Overflow                 []Endpoint
+	ContextWindow            int
+	IdleTimeout              time.Duration
+	Timeout                  time.Duration
+	Progress                 func(stage string)
+	Artifacts                *Artifacts
+	Checkpoints              *CheckpointStore
+	Fresh                    bool
+	RetryIncomplete          bool
+	DebugLogs                bool
+	DisableBuiltInChecklists bool
+	ChecklistByteCap         int
+	PTC                      bool
+	PTCSession               *PTCSession
+	executor                 ptcExecutor
 
 	lane      *poolLane
 	sessionID string
@@ -357,7 +359,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var surveyRes agent.Result
 		var surveyReport AgentReport
 		var surveyRestored bool
-		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.Language); surveyRestored {
+		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, surveyTaskForOpts(opts)); surveyRestored {
 			result.Agents = append(result.Agents, surveyReport)
 		} else {
 			progress("survey")
@@ -1022,7 +1024,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
 	}
-	res, err := opts.runAgent(ctx, cp, "survey", opts.Client, cfg, surveyInitialParts(common, SurveyTask(opts.Language)))
+	res, err := opts.runAgent(ctx, cp, "survey", opts.Client, cfg, surveyInitialParts(common, surveyTaskForOpts(opts)))
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
@@ -1104,6 +1106,12 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 		done++
 		progress(fmt.Sprintf("directions %d/%d", done, len(directions)))
 	}
+	resolver := NewChecklistResolver(opts.Input, opts.DisableBuiltInChecklists)
+	byteCap := effectiveChecklistByteCap(opts.ChecklistByteCap)
+	var reviewed []*diff.File
+	if opts.Input != nil && opts.Input.Diff != nil {
+		reviewed = opts.Input.Diff.Reviewed()
+	}
 	progress(fmt.Sprintf("directions %d/%d", 0, len(directions)))
 	for i, direction := range directions {
 		i, direction := i, direction
@@ -1170,7 +1178,8 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				Resume:          resume,
 				OnCheckpoint:    onCheckpoint,
 			}
-			initial := []llm.Part{{Kind: llm.PartText, Text: DirectionTask(directions, k, opts.Language)}}
+			checklistsSection := resolver.RenderReviewSection(directionChecklistPaths(directions[k-1], reviewed), byteCap)
+			initial := []llm.Part{{Kind: llm.PartText, Text: directionTask(directions, k, opts.Language, checklistsSection)}}
 			res, err := opts.runAgent(ctx, cp, name, slot.Client, cfg, initial)
 			reports[i].Stats = res.Stats
 			outcomes[i].usage = res.Usage
@@ -1226,6 +1235,8 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		done++
 		progress(fmt.Sprintf("groups %d/%d", done, len(groups)))
 	}
+	resolver := NewChecklistResolver(opts.Input, opts.DisableBuiltInChecklists)
+	byteCap := effectiveChecklistByteCap(opts.ChecklistByteCap)
 	progress(fmt.Sprintf("groups %d/%d", 0, len(groups)))
 	restore := func(i int) bool {
 		group := groups[i]
@@ -1282,7 +1293,8 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			groupEnv.VisibleHead = visibleDiffLines(nil, group.Items)
 		}
 		toolset := tools.All(groupEnv)
-		task := reviewTask(group, len(groups), common.FullDiff, includeAssessment, opts.Language)
+		checklistsSection := resolver.RenderReviewSection(group.Paths(), byteCap)
+		task := reviewTask(group, len(groups), common.FullDiff, includeAssessment, opts.Language, checklistsSection)
 		schema := findingsSchema()
 		if includeAssessment {
 			schema = assessedFindingsSchema()
