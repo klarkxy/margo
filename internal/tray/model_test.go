@@ -2485,7 +2485,7 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 
 	m.SetActivePage(PageRuns)
 	m.enqueueAdvOpen = true
-	for qf := 0; qf < 5; qf++ {
+	for qf := 0; qf <= queueFilterHistory; qf++ {
 		m.queueFilter = qf
 		_ = ui.Render(m.View, 1180, 760, 1)
 	}

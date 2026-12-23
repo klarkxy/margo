@@ -244,7 +244,7 @@ func TestUIRunsAndManualIsolation(t *testing.T) {
 		if !v.HasText(fmt.Sprintf(m.Text("runsActiveCount"), 1)) {
 			t.Fatalf("runs header count is not the active run count: %q", v.Texts())
 		}
-		for _, key := range []string{"qAllJobs", "filterActive", "filterError", "qDone"} {
+		for _, key := range []string{"qAllJobs", "qRunning", "qWaiting", "filterError", "qDone"} {
 			visibleLabel(t, v, m.Text(key), 480, 750)
 		}
 		visibleLabel(t, v, m.Text("navRuns"), 480, 750)
@@ -407,7 +407,7 @@ func TestUIRunsAndManualIsolation(t *testing.T) {
 		if m.compactDetail || m.notificationView() != nil || v.HasText(m.Text("backToList")) {
 			t.Fatalf("narrow runs navigation kept notification detail: compactDetail=%v target=%+v texts=%q", m.compactDetail, m.notificationView(), v.Texts())
 		}
-		for _, key := range []string{"qAllJobs", "filterActive", "filterError", "qDone"} {
+		for _, key := range []string{"qAllJobs", "qRunning", "qWaiting", "filterError", "qDone"} {
 			if !v.HasText(m.Text(key)) {
 				t.Fatalf("narrow runs navigation skipped the queue: missing %q in %q", key, v.Texts())
 			}

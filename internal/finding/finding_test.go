@@ -151,19 +151,18 @@ func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 				got.Path != modelReport.Path || got.StartLine != modelReport.StartLine || got.EndLine != modelReport.EndLine || !got.Inline {
 				t.Fatalf("higher severity finding changed: %#v", got)
 			}
-			for _, report := range []Finding{modelReport, dashboardReport} {
-				for _, ref := range report.Evidence {
-					if !slices.Contains(got.Evidence, ref) {
-						t.Errorf("missing evidence %#v", ref)
-					}
-				}
+			wantEvidence := []Ref{
+				{model, 771, 771, "knownRoles 只有 OWNER、MEMBER、COLLABORATOR、CONTRIBUTOR"},
+				{model, 794, 809, "toggleCSVRole 保留其它角色"},
+				{model, 830, 845, "newConfigForm 把全部 authors 拼进 WatchAuthors"},
+				{model, 914, 942, "splitCSV 整串写回 cfg.Watch.Authors"},
+				{dashboard, 384, 392, "观察列表只为 knownRoles 画芯片"},
+				{service, 225, 274, "authorAllowed 按完整 authors 列表判断"},
+				{dashboard, 384, 394, "只遍历 knownRoles 画可切换芯片"},
+				{service, 225, 230, "authorAllowed 对每一项做大小写不敏感匹配"},
 			}
-			ref := Ref{
-				Path: dashboard, StartLine: 384, EndLine: 394,
-				Note: dashboardReport.Title + " — 保存时会保留隐藏角色， 轮询仍按它们放行。 — 允许删除已有的隐藏角色。",
-			}
-			if !slices.Contains(got.Evidence, ref) {
-				t.Errorf("missing the absorbed finding's context: %#v", got.Evidence)
+			if !slices.Equal(got.Evidence, wantEvidence) {
+				t.Errorf("deduplicated evidence mismatch:\ngot:  %#v\nwant: %#v", got.Evidence, wantEvidence)
 			}
 		})
 	}
@@ -308,9 +307,16 @@ func TestDedupeFoldsGroupsMatchedByALaterBridge(t *testing.T) {
 	if got.ID != c.ID || got.Severity != c.Severity || got.Path != c.Path {
 		t.Errorf("higher-severity group was lost: %#v", got)
 	}
-	for _, ref := range []Ref{aRef, bRef, cRef} {
-		if !slices.Contains(got.Evidence, ref) {
-			t.Errorf("missing evidence %#v", ref)
+	if len(got.Evidence) != 3 {
+		t.Fatalf("expected 3 deduplicated evidence entries, got %#v", got.Evidence)
+	}
+	for _, want := range []Ref{
+		{Path: "a.go", StartLine: 10, EndLine: 12, Note: "A"},
+		{Path: "b.go", StartLine: 50, EndLine: 52, Note: "B"},
+		cRef,
+	} {
+		if !slices.Contains(got.Evidence, want) {
+			t.Errorf("missing evidence %#v in %#v", want, got.Evidence)
 		}
 	}
 
@@ -494,6 +500,65 @@ func TestBaseID(t *testing.T) {
 	} {
 		if got := BaseID(tc.in); got != tc.want {
 			t.Errorf("BaseID(%q)=%q want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestCandidateToFindingDeduplicatesEvidence(t *testing.T) {
+	f := CandidateToFinding(Candidate{
+		Kind:      KindBug,
+		Severity:  SeverityWarning,
+		Path:      "a.go",
+		StartLine: 10,
+		EndLine:   12,
+		Title:     "dup evidence",
+		Evidence: []Ref{
+			{Path: "a.go", StartLine: 10, EndLine: 12, Note: ""},
+			{Path: "a.go", StartLine: 10, EndLine: 12, Note: "first non-empty note"},
+			{Path: "a.go", StartLine: 10, EndLine: 12, Note: "duplicate phrasing"},
+			{Path: "b.go", StartLine: 20, EndLine: 0, Note: "single line"},
+			{Path: "b.go", StartLine: 20, EndLine: 20, Note: "same single line"},
+			{Path: "", StartLine: 0, EndLine: 0, Note: "general note 1"},
+			{Path: "", StartLine: 0, EndLine: 0, Note: "general note 2"},
+			{Path: "", StartLine: 0, EndLine: 0, Note: "general note 1"},
+		},
+	})
+	want := []Ref{
+		{Path: "a.go", StartLine: 10, EndLine: 12, Note: "first non-empty note"},
+		{Path: "b.go", StartLine: 20, EndLine: 0, Note: "single line"},
+		{Path: "", StartLine: 0, EndLine: 0, Note: "general note 1"},
+		{Path: "", StartLine: 0, EndLine: 0, Note: "general note 2"},
+	}
+	if !slices.Equal(f.Evidence, want) {
+		t.Fatalf("Evidence = %#v, want %#v", f.Evidence, want)
+	}
+}
+
+func TestDedupeOverlappingFindingsDeduplicatesSharedEvidence(t *testing.T) {
+	low := Finding{
+		Kind: KindBug, Severity: SeverityWarning, Path: "x.go", StartLine: 10, EndLine: 12, Title: "low",
+		Evidence: []Ref{
+			{Path: "x.go", StartLine: 10, EndLine: 12, Note: "low note"},
+			{Path: "y.go", StartLine: 5, EndLine: 5, Note: "only in low"},
+		},
+	}
+	high := Finding{
+		Kind: KindBug, Severity: SeverityError, Path: "x.go", StartLine: 11, EndLine: 14, Title: "high",
+		Evidence: []Ref{
+			{Path: "x.go", StartLine: 10, EndLine: 12, Note: "high note"},
+		},
+	}
+	for _, in := range [][]Finding{{low, high}, {high, low}} {
+		out := Dedupe(in)
+		if len(out) != 1 {
+			t.Fatalf("got %d findings, want 1", len(out))
+		}
+		want := []Ref{
+			{Path: "x.go", StartLine: 10, EndLine: 12, Note: "high note"},
+			{Path: "y.go", StartLine: 5, EndLine: 5, Note: "only in low"},
+		}
+		if !slices.Equal(out[0].Evidence, want) {
+			t.Fatalf("Evidence = %#v, want %#v", out[0].Evidence, want)
 		}
 	}
 }

@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
@@ -163,9 +165,25 @@ func stricterVerdict(a, b string) string {
 	return a
 }
 
+const sensitivePathExclusion diff.ExclusionReason = "sensitive path"
+
+func hasSensitiveExclusion(excluded []store.DraftExcluded) bool {
+	for _, item := range excluded {
+		if item.Reason == sensitivePathExclusion {
+			return true
+		}
+	}
+	return false
+}
+
 func recheckBlocksApproval(r finding.Recheck) bool {
-	return r.Severity.Rank() >= finding.SeverityError.Rank() &&
-		(r.Status == finding.RecheckOpen || r.Status == finding.RecheckUnclear)
+	if r.Status != finding.RecheckOpen && r.Status != finding.RecheckUnclear {
+		return false
+	}
+	if r.Severity.Rank() >= finding.SeverityError.Rank() {
+		return true
+	}
+	return r.Severity.Rank() >= finding.SeverityWarning.Rank() && r.Kind != finding.KindInvestigate
 }
 
 func Verdict(d store.Draft, drop map[string]bool) string {
@@ -173,33 +191,52 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 		return d.Posted.Verdict
 	}
 	verdict := VerdictApproved
+	needsDecision := false
 	for _, f := range d.Findings {
-		if skippedByDropOrKind(f, drop) {
+		if drop[f.ID] {
+			continue
+		}
+		if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
+			if f.Severity.Rank() >= finding.SeverityError.Rank() {
+				return VerdictChangesRequested
+			}
+			if f.Severity.Rank() >= finding.SeverityWarning.Rank() {
+				needsDecision = true
+			}
 			continue
 		}
 		if f.Severity.Rank() >= finding.SeverityError.Rank() {
-			return VerdictChangesRequested
+			needsDecision = true
 		}
 	}
-	unclearRecheck := false
 	for _, recheck := range d.Rechecks {
 		if !recheckBlocksApproval(recheck) {
 			continue
 		}
-		if recheck.Status == finding.RecheckOpen {
+		if recheck.Status == finding.RecheckOpen &&
+			recheck.Severity.Rank() >= finding.SeverityError.Rank() &&
+			recheck.Kind != finding.KindInvestigate {
 			return VerdictChangesRequested
 		}
-		unclearRecheck = true
+		needsDecision = true
 	}
-	if unclearRecheck || len(d.IncompleteDirections) > 0 {
-		verdict = VerdictNeedsDecision
-	} else {
-		for _, item := range d.Excluded {
-			if item.Reason.BlocksApproval() {
-				verdict = VerdictNeedsDecision
-				break
+	if !needsDecision {
+		if len(d.IncompleteDirections) > 0 {
+			needsDecision = true
+		} else {
+			for _, item := range d.Excluded {
+				if item.Reason.BlocksApproval() {
+					needsDecision = true
+					break
+				}
 			}
 		}
+	}
+	if !needsDecision && d.Assessment == nil && len(d.Findings) == 0 && len(d.Rechecks) == 0 && hasSensitiveExclusion(d.Excluded) {
+		needsDecision = true
+	}
+	if needsDecision {
+		verdict = VerdictNeedsDecision
 	}
 	if d.Assessment != nil {
 		verdict = stricterVerdict(verdict, d.Assessment.Verdict)
@@ -487,10 +524,64 @@ func stripHTMLComments(s string) string {
 	}
 }
 
+var (
+	zhHandoffClauseRE = regexp.MustCompile(`[，,;；]?\s*(?:但|不过|另外|具体[^，,;；。！？\n]{0,16})?(?:仍?需(?:要)?(?:由)?|留待|交由|待)(?:后续|下游)(?:审查(?:员|阶段)?|方向审查|复核|检查)[^。！？\n]*`)
+	enHandoffClauseRE = regexp.MustCompile(`(?i)(?:[,;]\s*|\s+)?(?:(?:this|these|it|edge cases|details|behavior|behaviour)\s+)?(?:(?:still\s+)?(?:needs?\s+to\s+be|should\s+be|must\s+be|will\s+be|remains?\s+to\s+be)\s+(?:verified|checked|confirmed|audited|reviewed)\s+by\s+(?:downstream|subsequent|later|follow-up)\s+(?:reviewers?|review\s+stages?)|(?:leave|left|deferred|handed\s+off)\s+(?:to|for)\s+(?:downstream|subsequent|later|follow-up)\s+(?:reviewers?|review\s+stages?))[^.!?\n]*`)
+)
+
+func endsWithSentencePunct(s string) bool {
+	if s == "" {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(s)
+	return strings.ContainsRune("。！？.!?", r)
+}
+
+func stripPipelineHandoffProse(s string) string {
+	strip := func(in string, re *regexp.Regexp) string {
+		for {
+			loc := re.FindStringIndex(in)
+			if loc == nil {
+				return in
+			}
+			left := strings.TrimRight(in[:loc[0]], " \t")
+			right := strings.TrimLeft(in[loc[1]:], " \t")
+			if left == "" {
+				in = strings.TrimLeft(right, "。！？.!?，,;； \t")
+				continue
+			}
+			if endsWithSentencePunct(left) {
+				right = strings.TrimLeft(right, "。！？.!?，,;； \t")
+				if right == "" {
+					in = left
+					continue
+				}
+				lastLeft, _ := utf8.DecodeLastRuneInString(left)
+				firstRight, _ := utf8.DecodeRuneInString(right)
+				if strings.ContainsRune("。！？", lastLeft) && isCJKRune(firstRight) {
+					in = left + right
+				} else {
+					in = left + " " + right
+				}
+				continue
+			}
+			if right == "" {
+				in = strings.TrimRight(left, "，,;； \t")
+				continue
+			}
+			in = joinStrippedURLParts(left, right)
+		}
+	}
+	s = strip(s, zhHandoffClauseRE)
+	s = strip(s, enHandoffClauseRE)
+	return s
+}
+
 func sanitizePlainAssessmentProse(s string, escapeHTML bool) string {
 	s = stripHTMLComments(s)
 	s = stripMarkdownLinksAndImages(s)
 	s = stripBareURLs(s)
+	s = stripPipelineHandoffProse(s)
 	if escapeHTML {
 		s = strings.ReplaceAll(s, "<", "&lt;")
 		s = strings.ReplaceAll(s, ">", "&gt;")
@@ -894,7 +985,7 @@ func renderFinding(f finding.Finding, labels githubLabels, blobBase string, with
 		fmt.Fprintf(&b, "\n**%s**: %s\n", labels.fix, f.Fix)
 	}
 	fmt.Fprintf(&b, "\n<details><summary>%s</summary>\n\n", labels.evidence)
-	for _, ev := range f.Evidence {
+	for _, ev := range finding.DedupeEvidence(f.Evidence) {
 		b.WriteString("- ")
 		if location := githubLocationLink(blobBase, ev.Path, ev.StartLine, ev.EndLine); location != "" {
 			b.WriteString(location)
@@ -1012,6 +1103,9 @@ func writeRecheckDetails(b *strings.Builder, recheck finding.Recheck, commentID 
 }
 
 func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels githubLabels) string {
+	if d.Posted != nil && strings.EqualFold(strings.TrimSpace(d.Posted.Verdict), VerdictApproved) {
+		return ""
+	}
 	prURL := recheckPRURL(d)
 	var b strings.Builder
 	for _, recheck := range d.Rechecks {

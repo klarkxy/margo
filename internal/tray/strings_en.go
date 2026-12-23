@@ -509,6 +509,8 @@ var stringsEN = map[string]string{
 	"qInterval":               "Poll interval",
 	"qKeepDays":               "Log Retention",
 	"qAllJobs":                "All",
+	"qRunning":                "Running",
+	"qWaiting":                "Waiting",
 	"qDone":                   "Done",
 	"outcomeTimedOut":         "Timed out",
 	"outcomeSuperseded":       "Superseded",

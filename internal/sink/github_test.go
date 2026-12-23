@@ -408,7 +408,11 @@ func TestGitHubReviewExplainsBlockingRechecks(t *testing.T) {
 		ID: "unclear", Status: finding.RecheckUnclear, Severity: finding.SeverityCritical,
 		Title: "Unsafe fallback", Path: "b.go", StartLine: 34, Note: "Could not verify the fallback.",
 	}
-	medium := finding.Recheck{ID: "medium", Status: finding.RecheckOpen, Severity: finding.SeverityWarning, Title: "Nonblocking finding"}
+	openMedium := finding.Recheck{
+		ID: "medium", Status: finding.RecheckOpen, Severity: finding.SeverityWarning, Kind: finding.KindBug,
+		Title: "Medium open finding", Path: "c.go", StartLine: 5, Note: "Still reproduces.",
+	}
+	low := finding.Recheck{ID: "low", Status: finding.RecheckOpen, Severity: finding.SeverityInfo, Title: "Nonblocking finding"}
 	resolved := finding.Recheck{ID: "resolved", Status: finding.RecheckResolved, Severity: finding.SeverityError, Title: "Fixed finding"}
 	for _, tc := range []struct {
 		name, language, verdict, section string
@@ -423,6 +427,10 @@ func TestGitHubReviewExplainsBlockingRechecks(t *testing.T) {
 			section: "## Open / unclear rechecks\n\n- 🔴 **Unclear:** Unsafe fallback (`b.go:34`) — Could not verify the fallback.\n",
 		},
 		{
+			name: "open medium blocks approval", language: "en", verdict: VerdictNeedsDecision, rechecks: []finding.Recheck{openMedium},
+			section: "## Open / unclear rechecks\n\n- 🟡 **Open:** Medium open finding (`c.go:5`) — Still reproduces.\n",
+		},
+		{
 			name: "both statuses", language: "zh", verdict: VerdictChangesRequested, rechecks: []finding.Recheck{unclear, open},
 			section: "## 仍未解决 / 待确认\n\n- 🔴 **待确认:** Unsafe fallback (`b.go:34`) — Could not verify the fallback.\n" +
 				"- 🟠 **未解决:** Missing guard (`a.go:12`) · [原评论](https://github.com/owner/repo/pull/7#discussion_r42) — The guard is still missing. The fallback still panics.\n",
@@ -432,7 +440,7 @@ func TestGitHubReviewExplainsBlockingRechecks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := store.Draft{
 				Language: tc.language, HTMLURL: "https://github.com/owner/repo/pull/7",
-				Rechecks: append([]finding.Recheck{medium, resolved}, tc.rechecks...),
+				Rechecks: append([]finding.Recheck{low, resolved}, tc.rechecks...),
 			}
 			body, comments, _, _ := GitHubReview(d, nil, map[string]int64{open.ID: 42, resolved.ID: 43})
 			if !strings.Contains(body, "\nReview: "+tc.verdict+"\n") || len(comments) != 0 {
@@ -446,6 +454,31 @@ func TestGitHubReviewExplainsBlockingRechecks(t *testing.T) {
 				t.Errorf("section = %q, want %q", section, tc.section)
 			}
 		})
+	}
+}
+
+func TestGitHubReviewFrozenApprovedOmitsRecheckBlockers(t *testing.T) {
+	d := store.Draft{
+		Language: "en",
+		HTMLURL:  "https://github.com/owner/repo/pull/7",
+		Posted:   &store.PostRecord{Verdict: VerdictApproved},
+		Rechecks: []finding.Recheck{{
+			ID:        "medium",
+			Status:    finding.RecheckOpen,
+			Severity:  finding.SeverityWarning,
+			Kind:      finding.KindBug,
+			Title:     "Pre-upgrade medium recheck",
+			Path:      "c.go",
+			StartLine: 5,
+			Note:      "Still reproduces.",
+		}},
+	}
+	body, _, _, _ := GitHubReview(d, nil, nil)
+	if !strings.Contains(body, "\nReview: approved\n") {
+		t.Fatalf("expected frozen approved verdict in body:\n%s", body)
+	}
+	if strings.Contains(body, "## Open / unclear rechecks") {
+		t.Fatalf("frozen approved draft unexpectedly rendered blocking rechecks:\n%s", body)
 	}
 }
 
@@ -537,10 +570,19 @@ func verdictTestFinding(id string, kind finding.Kind, severity finding.Severity)
 
 func TestVerdictRules(t *testing.T) {
 	high := verdictTestFinding("high", finding.KindBug, finding.SeverityError)
-	low := verdictTestFinding("low", finding.KindBug, finding.SeverityWarning)
+	highSec := verdictTestFinding("high-sec", finding.KindSecurity, finding.SeverityError)
+	mediumBug := verdictTestFinding("medium", finding.KindBug, finding.SeverityWarning)
+	mediumSec := verdictTestFinding("medium-sec", finding.KindSecurity, finding.SeverityWarning)
+	infoBug := verdictTestFinding("info", finding.KindBug, finding.SeverityInfo)
+	infoSec := verdictTestFinding("info-sec", finding.KindSecurity, finding.SeverityInfo)
 	investigateHigh := verdictTestFinding("investigate", finding.KindInvestigate, finding.SeverityError)
+	investigateCrit := verdictTestFinding("investigate-crit", finding.KindInvestigate, finding.SeverityCritical)
+	investigateMed := verdictTestFinding("investigate-med", finding.KindInvestigate, finding.SeverityWarning)
 	recheck := func(status string, severity finding.Severity) finding.Recheck {
 		return finding.Recheck{ID: "old", Status: status, Severity: severity, Kind: finding.KindBug, Title: "old"}
+	}
+	secRecheck := func(status string, severity finding.Severity) finding.Recheck {
+		return finding.Recheck{ID: "old-sec", Status: status, Severity: severity, Kind: finding.KindSecurity, Title: "old sec"}
 	}
 	tests := []struct {
 		name   string
@@ -549,28 +591,43 @@ func TestVerdictRules(t *testing.T) {
 		expect string
 	}{
 		{name: "high", draft: store.Draft{Findings: []finding.Finding{high}}, expect: VerdictChangesRequested},
+		{name: "high security", draft: store.Draft{Findings: []finding.Finding{highSec}}, expect: VerdictChangesRequested},
 		{name: "posted critical", draft: store.Draft{Findings: []finding.Finding{verdictTestFinding("critical", finding.KindBug, finding.SeverityCritical)}}, expect: VerdictChangesRequested},
-		{name: "posted medium", draft: store.Draft{Findings: []finding.Finding{verdictTestFinding("medium", finding.KindBug, finding.SeverityWarning)}}, expect: VerdictApproved},
-		{name: "low only", draft: store.Draft{Findings: []finding.Finding{low}}, expect: VerdictApproved},
+		{name: "posted warning bug", draft: store.Draft{Findings: []finding.Finding{mediumBug}}, expect: VerdictNeedsDecision},
+		{name: "posted warning security", draft: store.Draft{Findings: []finding.Finding{mediumSec}}, expect: VerdictNeedsDecision},
+		{name: "dropped warning bug", draft: store.Draft{Findings: []finding.Finding{mediumBug}}, drop: map[string]bool{"medium": true}, expect: VerdictApproved},
+		{name: "info only", draft: store.Draft{Findings: []finding.Finding{infoBug}}, expect: VerdictApproved},
+		{name: "info security only", draft: store.Draft{Findings: []finding.Finding{infoSec}}, expect: VerdictApproved},
 		{name: "zero findings", draft: store.Draft{}, expect: VerdictApproved},
 		{name: "incomplete directions", draft: store.Draft{IncompleteDirections: []string{"1. data flow"}}, expect: VerdictNeedsDecision},
 		{name: "size limit exclusion", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "big.go", Reason: "size limit"}}}, expect: VerdictNeedsDecision},
 		{name: "agent failed exclusion", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "x.go", Reason: "agent failed"}}}, expect: VerdictNeedsDecision},
+		{name: "sensitive path only exclusion", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: ".env", Reason: "sensitive path"}}}, expect: VerdictNeedsDecision},
+		{name: "sensitive path alongside approved assessment", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: ".env.example", Reason: "sensitive path"}}, Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved}}, expect: VerdictApproved},
 		{name: "lockfile exclusion only", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "go.sum", Reason: "lockfile"}}}, expect: VerdictApproved},
 		{name: "binary and generated exclusions only", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "a.bin", Reason: "binary"}, {Path: "gen.go", Reason: "generated"}}}, expect: VerdictApproved},
 		{name: "high beats incomplete", draft: store.Draft{Findings: []finding.Finding{high}, IncompleteDirections: []string{"1. data flow"}}, expect: VerdictChangesRequested},
-		{name: "dropped high", draft: store.Draft{Findings: []finding.Finding{high, low}}, drop: map[string]bool{"high": true}, expect: VerdictApproved},
-		{name: "investigate high not posted", draft: store.Draft{Findings: []finding.Finding{investigateHigh}}, expect: VerdictApproved},
-		{name: "open high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityError)}}, expect: VerdictChangesRequested},
+		{name: "dropped high", draft: store.Draft{Findings: []finding.Finding{high, infoBug}}, drop: map[string]bool{"high": true}, expect: VerdictApproved},
+		{name: "dropped high keeps warning needs-decision", draft: store.Draft{Findings: []finding.Finding{high, mediumBug}}, drop: map[string]bool{"high": true}, expect: VerdictNeedsDecision},
+		{name: "investigate error forces needs-decision", draft: store.Draft{Findings: []finding.Finding{investigateHigh}}, expect: VerdictNeedsDecision},
+		{name: "investigate critical forces needs-decision", draft: store.Draft{Findings: []finding.Finding{investigateCrit}}, expect: VerdictNeedsDecision},
+		{name: "dropped investigate error", draft: store.Draft{Findings: []finding.Finding{investigateHigh}}, drop: map[string]bool{"investigate": true}, expect: VerdictApproved},
+		{name: "investigate warning allows approved", draft: store.Draft{Findings: []finding.Finding{investigateMed}}, expect: VerdictApproved},
+		{name: "open error recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityError)}}, expect: VerdictChangesRequested},
 		{name: "open critical recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityCritical)}}, expect: VerdictChangesRequested},
-		{name: "unclear high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityError)}}, expect: VerdictNeedsDecision},
+		{name: "unclear error recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityError)}}, expect: VerdictNeedsDecision},
 		{name: "unclear critical recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityCritical)}}, expect: VerdictNeedsDecision},
-		{name: "open low recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityWarning)}}, expect: VerdictApproved},
-		{name: "open medium recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityWarning)}}, expect: VerdictApproved},
-		{name: "unclear low recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityWarning)}}, expect: VerdictApproved},
-		{name: "resolved high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckResolved, finding.SeverityError)}}, expect: VerdictApproved},
+		{name: "open info recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityInfo)}}, expect: VerdictApproved},
+		{name: "open warning bug recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityWarning)}}, expect: VerdictNeedsDecision},
+		{name: "open warning security recheck", draft: store.Draft{Rechecks: []finding.Recheck{secRecheck(finding.RecheckOpen, finding.SeverityWarning)}}, expect: VerdictNeedsDecision},
+		{name: "unclear warning recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityWarning)}}, expect: VerdictNeedsDecision},
+		{name: "unclear info recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityInfo)}}, expect: VerdictApproved},
+		{name: "resolved error recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckResolved, finding.SeverityError)}}, expect: VerdictApproved},
+		{name: "resolved warning recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckResolved, finding.SeverityWarning)}}, expect: VerdictApproved},
 		{name: "open empty severity recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, "")}}, expect: VerdictApproved},
-		{name: "open high recheck beats incomplete", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityError)}, IncompleteDirections: []string{"1. data flow"}}, expect: VerdictChangesRequested},
+		{name: "open error recheck beats incomplete", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityError)}, IncompleteDirections: []string{"1. data flow"}}, expect: VerdictChangesRequested},
+		{name: "warning bug overrides approved assessment", draft: store.Draft{Findings: []finding.Finding{mediumBug}, Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved}}, expect: VerdictNeedsDecision},
+		{name: "changes-requested assessment overrides warning bug", draft: store.Draft{Findings: []finding.Finding{mediumBug}, Assessment: &finding.Assessment{Verdict: finding.AssessmentChangesRequested}}, expect: VerdictChangesRequested},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -578,6 +635,33 @@ func TestVerdictRules(t *testing.T) {
 				t.Fatalf("Verdict=%q want %q", got, tc.expect)
 			}
 		})
+	}
+}
+
+func TestRenderFindingDeduplicatesEvidence(t *testing.T) {
+	rendered := renderFinding(finding.Finding{
+		ID:       "fdup",
+		Kind:     finding.KindBug,
+		Severity: finding.SeverityWarning,
+		Path:     "a.go",
+		Title:    "dup",
+		Scenario: "scenario",
+		Evidence: []finding.Ref{
+			{Path: "a.go", StartLine: 10, EndLine: 12, Note: ""},
+			{Path: "a.go", StartLine: 10, EndLine: 12, Note: "primary explanation"},
+			{Path: "a.go", StartLine: 10, EndLine: 12, Note: "repeated phrasing"},
+			{Path: "b.go", StartLine: 20, EndLine: 20, Note: "second location"},
+			{Path: "b.go", StartLine: 20, EndLine: 0, Note: "same second location"},
+		},
+	}, labelsFor("zh"), "https://github.com/owner/repo/blob/abcdef1234567890/", false)
+	if got := strings.Count(rendered, "a.go:10-12"); got != 1 {
+		t.Fatalf("expected a.go:10-12 once, got %d:\n%s", got, rendered)
+	}
+	if got := strings.Count(rendered, "b.go:20"); got != 1 {
+		t.Fatalf("expected b.go:20 once, got %d:\n%s", got, rendered)
+	}
+	if !strings.Contains(rendered, "primary explanation") || strings.Contains(rendered, "repeated phrasing") {
+		t.Fatalf("unexpected evidence notes:\n%s", rendered)
 	}
 }
 
@@ -628,7 +712,7 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	d.Excluded = nil
 	body, comments, _, _ := GitHubReview(d, nil, nil)
 	lines = strings.Split(body, "\n")
-	if lines[1] != "Review: approved" || lines[2] != "Reviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`" {
+	if lines[1] != "Review: needs-decision" || lines[2] != "Reviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`" {
 		t.Fatalf("header lines:\n%s", strings.Join(lines[:5], "\n"))
 	}
 	if len(comments) != 1 {
