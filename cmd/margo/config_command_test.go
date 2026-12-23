@@ -125,6 +125,103 @@ func TestConfigValidateUnknownKeys(t *testing.T) {
 	}
 }
 
+func TestConfigExplainOrderedRules(t *testing.T) {
+	isolateConfigTest(t)
+	writeTestConfig(t, `{
+  "rules_migrated": true,
+  "model": "gpt-5",
+  "github": { "user": "klarkxy" },
+  "routes": [
+    { "name": "skip-bots", "authors": ["@*bot*"], "action": "skip" },
+    { "name": "requested", "who": ["requested"], "action": "review" },
+    { "name": "ds-bot-ext", "repos": ["Fei-Craft/DS-Bot"], "authors": ["CONTRIBUTOR", "NONE"], "action": "review", "auto_post": false, "model": "cheap" }
+  ]
+}`)
+
+	// Bot matches #1 skip-bots.
+	var code int
+	out := captureStdout(t, func() {
+		code = runConfig([]string{"explain", "--repo", "Fei-Craft/DS-Bot", "--author", "dependabot[bot]", "--role", "NONE", "--json"})
+	})
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	var got struct{ Settings []store.EffectiveSetting }
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]store.EffectiveSetting{}
+	for _, s := range got.Settings {
+		byKey[s.Key] = s
+	}
+	if byKey["review.decision"].Value != "skip" || byKey["review.decision"].Note != "rule_skip" {
+		t.Fatalf("bot decision = %+v", byKey["review.decision"])
+	}
+	if byKey["review.rule"].Value != "#1 skip-bots" {
+		t.Fatalf("bot rule = %+v", byKey["review.rule"])
+	}
+
+	// Omitting --requested with an earlier who:requested rule reports unknown (reviewers_unknown).
+	out = captureStdout(t, func() {
+		code = runConfig([]string{"explain", "--repo", "Fei-Craft/DS-Bot", "--author", "alice", "--role", "CONTRIBUTOR", "--json"})
+	})
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	got.Settings = nil
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	byKey = map[string]store.EffectiveSetting{}
+	for _, s := range got.Settings {
+		byKey[s.Key] = s
+	}
+	if byKey["review.decision"].Value != "unknown" || byKey["review.decision"].Source != "reviewers_unknown" {
+		t.Fatalf("omitted --requested = decision=%+v, want unknown/reviewers_unknown", byKey["review.decision"])
+	}
+
+	// Passing --requested=false lets contributor on Fei-Craft/DS-Bot match #3 ds-bot-ext with model=cheap and auto_post=false.
+	out = captureStdout(t, func() {
+		code = runConfig([]string{"explain", "--repo", "Fei-Craft/DS-Bot", "--author", "alice", "--role", "CONTRIBUTOR", "--requested=false", "--json"})
+	})
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	got.Settings = nil
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	byKey = map[string]store.EffectiveSetting{}
+	for _, s := range got.Settings {
+		byKey[s.Key] = s
+	}
+	if byKey["review.decision"].Value != "review" || byKey["review.decision"].Note != "rule_review" || byKey["review.rule"].Value != "#3 ds-bot-ext" {
+		t.Fatalf("ds-bot contributor = decision=%+v rule=%+v", byKey["review.decision"], byKey["review.rule"])
+	}
+	if byKey["model"].Value != "cheap" || byKey["review.auto_post"].Value != "false" {
+		t.Fatalf("model=%+v auto_post=%+v", byKey["model"], byKey["review.auto_post"])
+	}
+
+	// Requested review matches #2 requested.
+	out = captureStdout(t, func() {
+		code = runConfig([]string{"explain", "--repo", "other/repo", "--author", "alice", "--role", "CONTRIBUTOR", "--requested", "--json"})
+	})
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	got.Settings = nil
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	byKey = map[string]store.EffectiveSetting{}
+	for _, s := range got.Settings {
+		byKey[s.Key] = s
+	}
+	if byKey["review.decision"].Value != "review" || byKey["review.rule"].Value != "#2 requested" {
+		t.Fatalf("requested = decision=%+v rule=%+v", byKey["review.decision"], byKey["review.rule"])
+	}
+}
+
 func TestConfigValidateInvalidConfig(t *testing.T) {
 	isolateConfigTest(t)
 	writeTestConfig(t, `{"model":"m","watch":{"who":"bogus"}}`)
@@ -208,9 +305,15 @@ func TestDiscovery_T06ValidateAndExplain(t *testing.T) {
 	}
 	writeTestConfig(t, `{"watch":{"owners":["acme"]},"repos":[{"name":" Acme/R ","watch":false,"effort":"high"}]}`)
 	out = captureStdout(t, func() { code = runConfig([]string{"explain", "--repo", "acme/R"}) })
-	for _, want := range []string{"watch.owners", "repo.indices", "[0]", "inherit", "repos[0].watch", "watch.who", "watch.authors", "须由服务确认发现结果", "high"} {
+	for _, want := range []string{"watch.owners", "repo.indices", "[0]", "owner", "review.decision", "review.rule", "high"} {
 		if code != 0 || !strings.Contains(out, want) {
 			t.Fatalf("missing %s: %s", want, out)
+		}
+	}
+	out = captureStdout(t, func() { code = runConfig([]string{"explain", "--repo", "acme/discovered"}) })
+	for _, want := range []string{"repo.watch_mode", "owner", "须由服务确认发现结果"} {
+		if code != 0 || !strings.Contains(out, want) {
+			t.Fatalf("owner repo missing %s: %s", want, out)
 		}
 	}
 }
@@ -377,5 +480,25 @@ func TestConfigExplainShowsRepoSettingsAndTokenBudgets(t *testing.T) {
 		if gotSetting.Value != want.value || gotSetting.Source != want.source {
 			t.Errorf("%s = {value:%q source:%q}, want {value:%q source:%q}", key, gotSetting.Value, gotSetting.Source, want.value, want.source)
 		}
+	}
+}
+
+func TestConfigValidateReportsInheritMigrationNoticeOnFirstRun(t *testing.T) {
+	isolateConfigTest(t)
+	writeTestConfig(t, `{"watch":{"owners":["acme"]},"repos":[{"name":"other/legacy","watch_mode":"inherit"}]}`)
+	var code int
+	out := captureStdout(t, func() { code = runConfig([]string{"validate", "--json"}) })
+	if code != 0 {
+		t.Fatalf("validate exit %d: %s", code, out)
+	}
+	var got struct {
+		Valid   bool                 `json:"valid"`
+		Notices []store.ConfigNotice `json:"notices"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("json %q: %v", out, err)
+	}
+	if !got.Valid || len(got.Notices) != 1 || got.Notices[0].Code != store.NoticeLegacyInheritExcluded || got.Notices[0].Value != "other/legacy" {
+		t.Fatalf("first config validate missed migration notice: %+v", got)
 	}
 }

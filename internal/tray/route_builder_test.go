@@ -51,6 +51,10 @@ func TestRouteBuilderSelectionDoesNotWatch(t *testing.T) {
 	if m.cfgForm.NewRouteAuthors != "OWNER" {
 		t.Fatalf("role became login: %q", m.cfgForm.NewRouteAuthors)
 	}
+	if err := v.Click(m.Text("ruleModelOptions")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
 	if err := v.Click(m.Text("modelChange")); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +68,7 @@ func TestRouteBuilderSelectionDoesNotWatch(t *testing.T) {
 	if err != nil || p.Model.Value != "@fast" || m.cfgDirty || len(m.cfgForm.Routes) != 0 {
 		t.Fatalf("unexpected preview or early staging: %+v, %v", p, err)
 	}
-	if err := v.Click("+ " + m.Text("routeCreateBtn")); err != nil {
+	if err := v.Click("+ " + m.Text("ruleCreateBtnNew")); err != nil {
 		t.Fatal(err)
 	}
 	next, err := m.cfgForm.toConfig(cfg)
@@ -110,6 +114,18 @@ func TestRouteBuilderAdvancedRoundTrip(t *testing.T) {
 		}
 	}
 	check("previous")
+	// Model options start expanded when overrides already exist; verify collapse/re-expand works.
+	if err := v.Click(m.Text("ruleModelOptions")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if v.HasText(m.Text("modelChange")) {
+		t.Fatal("model options did not collapse when clicked")
+	}
+	if err := v.Click(m.Text("ruleModelOptions")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
 	if err := v.Click(m.Text("modelChange")); err != nil {
 		t.Fatal(err)
 	}

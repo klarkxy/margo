@@ -52,6 +52,9 @@ const (
 	ReasonWhoMismatch         Reason = "who_mismatch"
 	ReasonDraftPR             Reason = "draft_pr"
 	ReasonAuthorNotAllowed    Reason = "author_not_allowed"
+	ReasonRuleReview          Reason = "rule_review"
+	ReasonRuleSkip            Reason = "rule_skip"
+	ReasonNoRuleMatched       Reason = "no_rule_matched"
 	ReasonLockedNoAccess      Reason = "locked_no_access"
 	ReasonAlreadyReviewed     Reason = "already_reviewed"
 	ReasonFailed              Reason = "failed"
@@ -151,6 +154,8 @@ type Input struct {
 	VerificationPending bool
 	Now                 time.Time
 	Settings            store.WatchSettings
+	Routes              []store.RouteConfig
+	RepoName            string
 	AutoPost            bool
 	Me                  string
 	Paused              bool
@@ -170,14 +175,17 @@ type Input struct {
 type Decision struct {
 	FailedAttemptID string // Evidence for ReasonFailed in the current PR snapshot.
 
-	Action    Action
-	Reason    Reason
-	Trigger   Trigger
-	Head      string
-	RequestID string
-	Params    state.ReviewParams
-	Retry     int
-	At        time.Time
+	Action           Action
+	Reason           Reason
+	RuleReason       Reason
+	MatchedRuleIndex int // -1 when no review rule matched
+	MatchedRuleName  string
+	Trigger          Trigger
+	Head             string
+	RequestID        string
+	Params           state.ReviewParams
+	Retry            int
+	At               time.Time
 
 	NeedChecks   bool
 	Tracked      bool
@@ -238,56 +246,72 @@ func (c *Checks) retryChecks(d Decision, now time.Time, interval time.Duration) 
 	return d
 }
 
-func matchesWho(in Input) bool {
+func effectivePolicyRules(in Input) []store.RouteConfig {
+	if in.Routes != nil {
+		return in.Routes
+	}
+	if in.Settings.Routes != nil {
+		return in.Settings.Routes
+	}
+	if in.Settings.Who != "" || in.Settings.Authors != nil {
+		if rule, ok := store.LegacyWatchRule(in.Settings.Who, in.Settings.Authors); ok {
+			return []store.RouteConfig{rule}
+		}
+		return []store.RouteConfig{}
+	}
+	return nil
+}
+
+func routeContextFor(in Input) store.RouteContext {
+	ctx := store.RouteContext{
+		RepoName:       in.RepoName,
+		Me:             in.Me,
+		HasPostedDraft: in.Doc.Tracked && in.Doc.HasPostedDraft,
+	}
+	if in.Pull != nil {
+		ctx.Author = in.Pull.Author
+		ctx.AuthorAssociation = in.Pull.AuthorAssociation
+		ctx.ReviewersKnown = in.Pull.ReviewersKnown
+		ctx.RequestedReviewers = in.Pull.RequestedReviewers
+	}
+	return ctx
+}
+
+func evaluateRules(in Input) (store.RuleDecision, []store.RouteConfig) {
+	rules := effectivePolicyRules(in)
+	if in.Pull == nil {
+		return store.RuleDecision{State: store.RuleEvalNoMatch, Index: -1}, rules
+	}
+	return store.EvaluateReviewRules(rules, routeContextFor(in)), rules
+}
+
+func ruleAllowsReview(eval store.RuleDecision) bool {
+	return eval.State == store.RuleEvalMatched && eval.Action == store.RouteActionReview
+}
+
+func applyRuleMeta(d *Decision, eval store.RuleDecision) {
+	d.MatchedRuleIndex = -1
+	d.MatchedRuleName = ""
+	d.RuleReason = ""
+	switch eval.State {
+	case store.RuleEvalMatched:
+		d.MatchedRuleIndex = eval.Index
+		d.MatchedRuleName = eval.Route.Name
+		if eval.Action == store.RouteActionReview {
+			d.RuleReason = ReasonRuleReview
+		} else {
+			d.RuleReason = ReasonRuleSkip
+		}
+	case store.RuleEvalNoMatch:
+		d.RuleReason = ReasonNoRuleMatched
+	}
+}
+
+func computeEligible(in Input, eval store.RuleDecision) bool {
 	if in.Pull == nil {
 		return false
 	}
-	who := in.Settings.Who
-	match := false
-	switch who {
-	case "mine":
-		match = in.Me != "" && strings.EqualFold(in.Pull.Author, in.Me)
-	case "requested":
-		if in.Me != "" && in.Pull.ReviewersKnown {
-			for _, reviewer := range in.Pull.RequestedReviewers {
-				if strings.EqualFold(reviewer, in.Me) {
-					match = true
-					break
-				}
-			}
-		}
-	case "all":
-		match = true
-	}
-	if !match && who == "requested" && in.Doc.Tracked && in.Doc.HasPostedDraft {
-		// GitHub drops the review request once our review is submitted.
-		match = true
-	}
-	return match
-}
-
-func reviewersUnknown(in Input) bool {
-	return in.Settings.Who == "requested" && !in.Pull.ReviewersKnown && !(in.Doc.Tracked && in.Doc.HasPostedDraft)
-}
-
-func whoNeedsIdentity(who string) bool {
-	return who != "all"
-}
-
-func authorAllowed(authors []string, association string) bool {
-	for _, author := range authors {
-		if strings.EqualFold(author, association) {
-			return true
-		}
-	}
-	return false
-}
-
-func computeEligible(in Input) bool {
-	if in.Pull == nil {
-		return false
-	}
-	eligible := matchesWho(in) && !in.Pull.Draft && authorAllowed(in.Settings.Authors, in.Pull.AuthorAssociation)
+	eligible := ruleAllowsReview(eval) && !in.Pull.Draft
 	if eligible && in.Pull.Locked && !in.Repo.WriteReview {
 		eligible = false
 	}
@@ -382,15 +406,19 @@ func awaitingAccess(attempts []AttemptSummary, req *state.Request) bool {
 }
 
 func Decide(in Input) Decision {
-	var d Decision
+	d := Decision{MatchedRuleIndex: -1}
 	head := ""
+	eval, rules := evaluateRules(in)
 	if in.Pull != nil {
 		head = in.Pull.HeadSHA
-		d.Tracked = matchesWho(in) || in.Doc.Tracked
-		d.Eligible = computeEligible(in)
+		applyRuleMeta(&d, eval)
+		allows := ruleAllowsReview(eval)
+		d.Tracked = allows || in.Doc.Tracked
+		d.Eligible = computeEligible(in, eval)
 		// A new manual request or a repository hold must not keep an
 		// existing automatic attempt alive after an explicit revocation.
-		if in.Settings.Who == "requested" && in.Me != "" && in.Pull.ReviewersKnown && !matchesWho(in) {
+		if store.RoutesUseRequested(rules) && in.Me != "" && in.Pull.ReviewersKnown && !allows &&
+			(eval.State == store.RuleEvalMatched || eval.State == store.RuleEvalNoMatch) {
 			d.Stop = StopWatch
 		}
 	}
@@ -476,11 +504,11 @@ func Decide(in Input) Decision {
 		d.Stop = StopWatch
 		return d
 	}
-	if in.Me == "" && whoNeedsIdentity(in.Settings.Who) {
+	if eval.State == store.RuleEvalIdentityUnknown {
 		d.Action, d.Reason = ActionWait, ReasonIdentityUnknown
 		return d
 	}
-	if reviewersUnknown(in) {
+	if eval.State == store.RuleEvalReviewersUnknown {
 		d.Action, d.Reason, d.Stop = ActionWait, ReasonReviewersUnknown, StopWatch
 		return d
 	}
@@ -488,12 +516,12 @@ func Decide(in Input) Decision {
 		d.Action = ActionIdle
 		d.Stop = StopWatch
 		switch {
-		case !matchesWho(in):
-			d.Reason = ReasonWhoMismatch
+		case eval.State == store.RuleEvalMatched && eval.Action == store.RouteActionSkip:
+			d.Reason = ReasonRuleSkip
+		case eval.State == store.RuleEvalNoMatch:
+			d.Reason = ReasonNoRuleMatched
 		case in.Pull.Draft:
 			d.Reason = ReasonDraftPR
-		case !authorAllowed(in.Settings.Authors, in.Pull.AuthorAssociation):
-			d.Reason = ReasonAuthorNotAllowed
 		default:
 			d.Reason = ReasonLockedNoAccess
 		}
@@ -752,20 +780,21 @@ func watchAccess(in Input) (bool, Reason) {
 	if in.Repo.AutoHoldReason != "" {
 		return false, Reason(in.Repo.AutoHoldReason)
 	}
-	if in.Me == "" && whoNeedsIdentity(in.Settings.Who) {
+	eval, _ := evaluateRules(in)
+	if eval.State == store.RuleEvalIdentityUnknown {
 		return false, ReasonIdentityUnknown
 	}
-	if reviewersUnknown(in) {
+	if eval.State == store.RuleEvalReviewersUnknown {
 		return false, ReasonReviewersUnknown
 	}
-	if !computeEligible(in) {
+	if !computeEligible(in, eval) {
 		switch {
-		case !matchesWho(in):
-			return false, ReasonWhoMismatch
+		case eval.State == store.RuleEvalMatched && eval.Action == store.RouteActionSkip:
+			return false, ReasonRuleSkip
+		case eval.State == store.RuleEvalNoMatch:
+			return false, ReasonNoRuleMatched
 		case in.Pull.Draft:
 			return false, ReasonDraftPR
-		case !authorAllowed(in.Settings.Authors, in.Pull.AuthorAssociation):
-			return false, ReasonAuthorNotAllowed
 		default:
 			return false, ReasonLockedNoAccess
 		}

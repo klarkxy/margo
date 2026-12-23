@@ -141,6 +141,30 @@ func (e *Engine) hasAnyTokenBudget() bool {
 	return false
 }
 
+func (e *Engine) routeContextForPR(pr *prState) store.RouteContext {
+	tracked, hasPosted, _ := e.book.Facts(pr.key)
+	ctx := store.RouteContext{
+		RepoName:       pr.key.FullName(),
+		Me:             e.me,
+		HasPostedDraft: tracked && hasPosted,
+	}
+	if pr.obs != nil {
+		ctx.Author = pr.obs.Author
+		ctx.AuthorAssociation = pr.obs.AuthorAssociation
+		ctx.ReviewersKnown = pr.obs.ReviewersKnown
+		ctx.RequestedReviewers = pr.obs.RequestedReviewers
+	}
+	return ctx
+}
+
+func (e *Engine) effectiveAutoPostForPR(pr *prState) bool {
+	if pr == nil {
+		return false
+	}
+	enabled, _ := e.cfg.EffectiveAutoPostFor(e.routeContextForPR(pr))
+	return enabled
+}
+
 func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	tracked, hasPosted, reviewedHeads := e.book.Facts(pr.key)
 	var watchStarts []time.Time
@@ -168,7 +192,9 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 		VerificationPending: pr.verificationPending,
 		Now:                 now,
 		Settings:            e.settings,
-		AutoPost:            e.cfg.EffectiveAutoPost(pr.key.FullName()),
+		Routes:              store.EffectiveRoutes(e.cfg),
+		RepoName:            pr.key.FullName(),
+		AutoPost:            e.effectiveAutoPostForPR(pr),
 		Me:                  e.me,
 		Paused:              e.paused,
 		Repo:                scope,
@@ -223,7 +249,7 @@ func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 
 func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 	if d.Trigger == policy.TriggerBatchRetry && d.RequestID != "" && e.batchCleanup[pr.key] == d.RequestID {
-		d = policy.Decision{Action: policy.ActionWait, Reason: policy.ReasonPersistenceFailed}
+		d = policy.Decision{Action: policy.ActionWait, Reason: policy.ReasonPersistenceFailed, MatchedRuleIndex: -1}
 	}
 	if !d.NeedChecks && pr.checksCancel != nil {
 		pr.cancelChecks()
@@ -447,18 +473,18 @@ func (e *Engine) targetSelectionForPR(pr *prState) string {
 	}
 	repoFullName := pr.key.FullName()
 	repoEntry := store.FindRepo(e.cfg, repoFullName)
-	author, assoc := "", ""
-	if pr.obs != nil {
-		author = pr.obs.Author
-		assoc = pr.obs.AuthorAssociation
-	}
-	person := store.FindPerson(e.cfg, author)
+	routeCtx := e.routeContextForPR(pr)
+	person := store.FindPerson(e.cfg, routeCtx.Author)
 	resolved, err := store.ResolveRunFor(e.cfg, store.RunScope{
-		Repo:              repoEntry,
-		Person:            person,
-		RepoName:          repoFullName,
-		Author:            author,
-		AuthorAssociation: assoc,
+		Repo:               repoEntry,
+		Person:             person,
+		RepoName:           repoFullName,
+		Author:             routeCtx.Author,
+		AuthorAssociation:  routeCtx.AuthorAssociation,
+		Me:                 routeCtx.Me,
+		ReviewersKnown:     routeCtx.ReviewersKnown,
+		RequestedReviewers: routeCtx.RequestedReviewers,
+		HasPostedDraft:     routeCtx.HasPostedDraft,
 	})
 	if err == nil && resolved.Model != "" {
 		return resolved.Model

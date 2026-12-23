@@ -39,21 +39,25 @@ type PRProber interface {
 var ErrStopped = errors.New("engine stopped")
 
 type Attempt struct {
-	replyLogin     string
-	replyViewer    int64
-	RefreshPending func(context.Context) ([]followup.Recheck, error)
-	Preflight      *gh.PR
-	closedRequests map[int64]bool
-	Pending        []followup.Recheck
-	ExpectedHead   string
-	ID             string
-	PR             state.PRKey
-	Head           string
-	Trigger        policy.Trigger
-	Retry          int
-	RequestID      string
-	Params         state.ReviewParams
-	Gen            uint64
+	replyLogin         string
+	replyViewer        int64
+	RefreshPending     func(context.Context) ([]followup.Recheck, error)
+	Preflight          *gh.PR
+	closedRequests     map[int64]bool
+	Pending            []followup.Recheck
+	ExpectedHead       string
+	ID                 string
+	PR                 state.PRKey
+	Head               string
+	Trigger            policy.Trigger
+	Retry              int
+	RequestID          string
+	Params             state.ReviewParams
+	Gen                uint64
+	Me                 string
+	ReviewersKnown     bool
+	RequestedReviewers []string
+	HasPostedDraft     bool
 }
 
 type Progress struct{ Stage, Head string }
@@ -176,9 +180,20 @@ type prState struct {
 	dirty          bool
 }
 
+type previewPR struct {
+	Repo               string
+	Author             string
+	AuthorAssociation  string
+	Draft              bool
+	ReviewersKnown     bool
+	RequestedReviewers []string
+	HasPostedDraft     bool
+}
+
 type Snapshot struct {
-	Watch  WatchInventory
-	config store.Config
+	Watch   WatchInventory
+	config  store.Config
+	openPRs []previewPR
 
 	Version          uint64
 	Readiness        string
@@ -201,9 +216,13 @@ type PRView struct {
 	Head                string         `json:"head,omitempty"`
 	State               string         `json:"state,omitempty"`
 	Tracked             bool           `json:"tracked"`
+	HasPostedDraft      *bool          `json:"has_posted_draft,omitempty"`
 	Eligible            bool           `json:"eligible"`
 	Action              policy.Action  `json:"action,omitempty"`
 	Reason              policy.Reason  `json:"reason,omitempty"`
+	RuleReason          policy.Reason  `json:"rule_reason,omitempty"`
+	MatchedRuleIndex    *int           `json:"matched_rule_index,omitempty"`
+	MatchedRuleName     string         `json:"matched_rule_name,omitempty"`
 	At                  time.Time      `json:"at,omitempty,omitzero"`
 	Request             *state.Request `json:"request,omitempty"`
 	Running             *AttemptView   `json:"running,omitempty"`

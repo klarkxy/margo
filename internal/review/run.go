@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	pathpkg "path"
 	"sort"
 	"strings"
 	"sync"
@@ -168,6 +169,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		result.Assessment = finding.CloneAssessment(result.Assessment)
 		if result.Assessment == nil {
 			result.Assessment = &finding.Assessment{}
+		}
+		if result.Assessment.Verdict == "" || result.Assessment.Verdict == finding.AssessmentApproved {
+			result.Assessment.Verdict = finding.AssessmentNeedsDecision
 		}
 		result.Assessment.Summary = appendSummaryNote(result.Assessment.Summary, note)
 	}
@@ -392,6 +396,12 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		_ = artifacts.WriteDebugJSON("candidates.json", []finding.Candidate{})
 		_ = artifacts.WriteDebugJSON("findings.json", empty)
 		result.Findings = empty
+		if sensitiveOnlyDiff(opts.Input.Diff) {
+			result.Assessment = &finding.Assessment{
+				Verdict: finding.AssessmentNeedsDecision,
+				Summary: sensitiveOnlySummary(opts.Language),
+			}
+		}
 		cp.clear()
 		finalize()
 		return result, nil
@@ -643,6 +653,12 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		finding.Anchor(&result.Findings[i], anchorSet)
 	}
 	result.Candidates = candidates
+	if result.Assessment == nil && len(groups) == 0 && sensitiveOnlyDiff(opts.Input.Diff) {
+		result.Assessment = &finding.Assessment{
+			Verdict: finding.AssessmentNeedsDecision,
+			Summary: sensitiveOnlySummary(opts.Language),
+		}
+	}
 	if result.Assessment != nil {
 		_ = artifacts.WriteDebugJSON("assessment.json", result.Assessment)
 	}
@@ -993,10 +1009,114 @@ func validateRebuttals(raw json.RawMessage) error {
 const (
 	minDirections        = 1
 	maxDirections        = 12
-	fastPathMaxFiles     = 3
-	fastPathMaxLines     = 120
-	fastPathMaxDiffBytes = 12000
+	fastPathMaxFiles     = 2
+	fastPathMaxLines     = 30
+	fastPathDocsMaxFiles = 3
+	fastPathDocsMaxLines = 80
+	fastPathMaxDiffBytes = 4000
+	sensitivePathReason  = diff.ExclusionReason("sensitive path")
 )
+
+func sensitiveOnlyDiff(set *diff.Set) bool {
+	if set == nil || len(set.Reviewed()) > 0 {
+		return false
+	}
+	for _, f := range set.Excluded() {
+		if f.ExcludedReason == sensitivePathReason {
+			return true
+		}
+	}
+	return false
+}
+
+func sensitiveOnlySummary(language string) string {
+	switch language {
+	case "zh":
+		return "本次变更仅包含敏感路径文件，已跳过自动代码审查，需由维护者人工确认。"
+	case "ja":
+		return "この変更は機密パスのみを対象としているため自動レビューをスキップしました。メンテナーによる手動確認が必要です。"
+	default:
+		return "All changed files are sensitive paths and were skipped by automated review; manual maintainer confirmation is required."
+	}
+}
+
+var fastPathHighRiskTokens = map[string]bool{
+	"acl": true, "approval": true, "approvals": true, "auth": true, "authn": true, "authz": true,
+	"cert": true, "certs": true, "checkpoint": true, "cipher": true, "consensus": true, "cookie": true,
+	"cors": true, "cred": true, "credential": true, "credentials": true, "creds": true, "crypto": true,
+	"csrf": true, "daemon": true, "engine": true, "escape": true, "firewall": true, "fsm": true,
+	"guard": true, "isolate": true, "isolation": true, "jwt": true, "keychain": true, "keystore": true,
+	"lease": true, "lifecycle": true, "lock": true, "machine": true, "migrate": true, "migration": true,
+	"mutex": true, "oauth": true, "passwd": true, "password": true, "perm": true, "permission": true,
+	"permissions": true, "perms": true, "policy": true, "pool": true, "privacy": true, "queue": true,
+	"raft": true, "rbac": true, "recheck": true, "reconcile": true, "recovery": true, "redact": true,
+	"repopath": true, "retry": true, "rollback": true, "sandbox": true, "sanitize": true, "scheduler": true,
+	"secret": true, "secrets": true, "security": true, "session": true, "sign": true, "ssl": true,
+	"state": true, "tls": true, "token": true, "tokens": true, "transaction": true, "trust": true,
+	"tx": true, "verify": true, "worker": true, "workflow": true, "workflows": true,
+}
+
+var fastPathDocsConfigExts = map[string]bool{
+	".adoc": true, ".cfg": true, ".conf": true, ".ini": true, ".json": true,
+	".md": true, ".rst": true, ".toml": true, ".txt": true, ".yaml": true, ".yml": true,
+}
+
+var fastPathDocsConfigNames = map[string]bool{
+	"changelog": true, "codeowners": true, ".editorconfig": true,
+	".gitattributes": true, ".gitignore": true, "license": true, "readme": true,
+}
+
+func pathRiskTokens(p string) []string {
+	normalized := strings.ReplaceAll(p, "\\", "/")
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for _, r := range normalized {
+		if r == '/' || r == '_' || r == '-' || r == '.' || r == ' ' {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && unicode.IsUpper(r) && unicode.IsLower(cur[len(cur)-1]) {
+			flush()
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return tokens
+}
+
+func isHighRiskFastPathFile(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	lower := strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+	if strings.HasPrefix(lower, ".github/") || strings.Contains(lower, "/.github/") {
+		return true
+	}
+	for _, tok := range pathRiskTokens(p) {
+		if fastPathHighRiskTokens[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+func isDocsOrConfigFastPathFile(p string) bool {
+	if isHighRiskFastPathFile(p) {
+		return false
+	}
+	lower := strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+	base := pathpkg.Base(lower)
+	if fastPathDocsConfigNames[base] {
+		return true
+	}
+	return fastPathDocsConfigExts[pathpkg.Ext(base)]
+}
 
 func shouldUseFastPath(opts Options, common CommonPrompts) bool {
 	if opts.Plan != "survey" || !common.FullDiff || common.DiffBytes > fastPathMaxDiffBytes {
@@ -1005,18 +1125,28 @@ func shouldUseFastPath(opts Options, common CommonPrompts) bool {
 	if opts.Input == nil || opts.Input.Diff == nil {
 		return false
 	}
+	if strings.TrimSpace(opts.Input.Since) != "" || len(opts.Input.Prior) > 0 || opts.RefreshPrior != nil {
+		return false
+	}
 	reviewed := opts.Input.Diff.Reviewed()
-	if len(reviewed) == 0 || len(reviewed) > fastPathMaxFiles {
+	if len(reviewed) == 0 {
 		return false
 	}
 	totalLines := 0
+	allDocsOrConfig := true
 	for _, file := range reviewed {
-		totalLines += file.Added + file.Deleted
-		if totalLines > fastPathMaxLines {
+		if isHighRiskFastPathFile(file.Path) || isHighRiskFastPathFile(file.OldPath) {
 			return false
 		}
+		if !isDocsOrConfigFastPathFile(file.Path) {
+			allDocsOrConfig = false
+		}
+		totalLines += file.Added + file.Deleted
 	}
-	return true
+	if allDocsOrConfig {
+		return len(reviewed) <= fastPathDocsMaxFiles && totalLines <= fastPathDocsMaxLines
+	}
+	return len(reviewed) <= fastPathMaxFiles && totalLines <= fastPathMaxLines
 }
 
 func directionsFinish(logger agent.Logger) func(string) (json.RawMessage, error) {

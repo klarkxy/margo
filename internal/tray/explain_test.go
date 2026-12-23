@@ -54,6 +54,9 @@ func TestExplanationTablesCoverPolicyStatesInAllLanguages(t *testing.T) {
 		{policy.ReasonQuotaDay, "近 24 小时的自动启动次数已达上限，等待额度释放。"},
 		{policy.ReasonTokenBudgetGlobal, "今日全局 Token 预算已用完，等待次日重置。"},
 		{policy.ReasonTokenBudgetRepo, "今日该仓库的 Token 预算已用完，等待次日重置。"},
+		{policy.ReasonRuleReview, "已命中审查规则。"},
+		{policy.ReasonRuleSkip, "命中跳过规则，不会自动审查。"},
+		{policy.ReasonNoRuleMatched, "没有规则命中，不会自动审查。"},
 	}
 	if len(reasonExplanations) != len(reasons) {
 		t.Fatalf("reason explanation count = %d, want %d", len(reasonExplanations), len(reasons))
@@ -264,14 +267,14 @@ func TestHeroExplanationsUseValidActions(t *testing.T) {
 func TestHeroSuggestionButtonsRunTheirNavigationActions(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
 	view := testPRView("o/r", 7)
-	view.Reason = policy.ReasonWhoMismatch
+	view.Reason = policy.ReasonNoRuleMatched
 	item := PRItem{Repo: "o/r", Number: 7, Title: "PR", View: view}
 	tt := ui.NewTester(func(c *ui.Context) { m.heroPRCard(c, item) }, 900, 360)
-	if err := tt.Click(m.Text("suggestRepos")); err != nil {
+	if err := tt.Click(m.Text("prCreateRuleFrom")); err != nil {
 		t.Fatal(err)
 	}
-	if got := m.ActivePage(); got != PageRepos {
-		t.Fatalf("watch-settings suggestion opened page %d, want %d", got, PageRepos)
+	if got := m.ActivePage(); got != PageRepos || m.repoTab != reposRoutes {
+		t.Fatalf("create-rule suggestion opened page %d tab %d, want PageRepos/reposRoutes", got, m.repoTab)
 	}
 
 	m.runSuggestion(suggestLimits, "o/r", 7)

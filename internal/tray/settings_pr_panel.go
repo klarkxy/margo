@@ -26,6 +26,8 @@ func init() {
 		"prRepoExcluded":   {"仓库不在范围内", "Repo out of scope", "リポジトリが対象外"},
 		"prRoleExcluded":   {"作者角色不符", "Author role excluded", "作成者の役割が対象外"},
 		"prAuthorExcluded": {"作者账号不符", "Author account excluded", "作成者が対象外"},
+		"prRuleSkipped":    {"命中跳过规则", "Matched skip rule", "スキップルールに一致"},
+		"prNoRuleMatch":    {"无规则命中", "No rule matched", "一致するルールなし"},
 		"prScopeMatch":     {"仓库和作者条件匹配", "Repo and author match", "リポジトリと作成者が一致"},
 		"prFilters":        {"自动初筛", "Auto filters", "自動選別"},
 		"prApplied":        {"已应用", "Applied", "適用中"},

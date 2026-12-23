@@ -200,7 +200,7 @@ func CandidateToFinding(c Candidate) Finding {
 		ExistingCode: c.ExistingCode,
 		Title:        c.Title,
 		Scenario:     c.Scenario,
-		Evidence:     append([]Ref(nil), c.Evidence...),
+		Evidence:     DedupeEvidence(c.Evidence),
 		Example:      c.Example,
 		Fix:          c.Fix,
 		Status:       "open",
@@ -312,8 +312,8 @@ func mergeSeparateAnchors(a, b Finding) Finding {
 		a.rawStartLine = b.rawStartLine
 	}
 	for _, ref := range related {
-		if !slices.Contains(a.Evidence, ref) {
-			a.Evidence = append(a.Evidence, ref)
+		if !hasNonEmptyEvidenceAt(a.Evidence, ref.Path, ref.StartLine) {
+			a.Evidence = unionEvidence(a.Evidence, []Ref{ref})
 		}
 	}
 	return a
@@ -343,7 +343,8 @@ func mergeFindings(a, b Finding) Finding {
 		return mergeSeparateAnchors(a, b)
 	}
 	prevCode := a.ExistingCode
-	if b.Severity.Rank() > a.Severity.Rank() {
+	bHigher := b.Severity.Rank() > a.Severity.Rank()
+	if bHigher {
 		a.ID = b.ID
 		a.Severity = b.Severity
 		a.Title = b.Title
@@ -358,7 +359,11 @@ func mergeFindings(a, b Finding) Finding {
 	}
 	a.mergedCodes = unionMergedCodes(a.mergedCodes, b.mergedCodes, prevCode, b.ExistingCode, a.ExistingCode)
 	extendAnchor(&a, b)
-	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
+	if bHigher {
+		a.Evidence = unionEvidence(b.Evidence, a.Evidence)
+	} else {
+		a.Evidence = unionEvidence(a.Evidence, b.Evidence)
+	}
 	return a
 }
 
@@ -463,17 +468,72 @@ func Dedupe(in []Finding) []Finding {
 	return out
 }
 
-func unionEvidence(a, b []Ref) []Ref {
-	seen := map[string]bool{}
-	var out []Ref
-	for _, r := range append(append([]Ref(nil), a...), b...) {
-		key := fmt.Sprintf("%s:%d:%d:%s", r.Path, r.StartLine, r.EndLine, r.Note)
-		if !seen[key] {
-			seen[key] = true
-			out = append(out, r)
+func normalizedRefRange(r Ref) (path string, start, end int) {
+	path = strings.TrimSpace(r.Path)
+	start, end = r.StartLine, r.EndLine
+	if end < start {
+		if end <= 0 {
+			end = start
+		} else {
+			start, end = end, start
 		}
 	}
+	if start <= 0 && end > 0 {
+		start = end
+	}
+	return path, start, end
+}
+
+func hasNonEmptyEvidenceAt(refs []Ref, path string, startLine int) bool {
+	targetPath := strings.TrimSpace(path)
+	if targetPath == "" || startLine <= 0 {
+		return false
+	}
+	for _, r := range refs {
+		rp, rs, _ := normalizedRefRange(r)
+		if rp == targetPath && rs == startLine && strings.TrimSpace(r.Note) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// DedupeEvidence deduplicates evidence references by normalized (Path, StartLine, EndLine),
+// keeping the first non-empty Note when duplicates refer to the same location.
+func DedupeEvidence(refs []Ref) []Ref {
+	if len(refs) == 0 {
+		return nil
+	}
+	index := make(map[string]int, len(refs))
+	out := make([]Ref, 0, len(refs))
+	for _, r := range refs {
+		path, start, end := normalizedRefRange(r)
+		var key string
+		if path == "" && start <= 0 && end <= 0 {
+			key = "note:" + strings.TrimSpace(r.Note)
+		} else {
+			key = fmt.Sprintf("%s:%d:%d", path, start, end)
+		}
+		if idx, exists := index[key]; exists {
+			if strings.TrimSpace(out[idx].Note) == "" && strings.TrimSpace(r.Note) != "" {
+				out[idx].Note = r.Note
+				if out[idx].EndLine < out[idx].StartLine && end >= start {
+					out[idx].StartLine, out[idx].EndLine = start, end
+				}
+			}
+			continue
+		}
+		index[key] = len(out)
+		out = append(out, r)
+	}
 	return out
+}
+
+func unionEvidence(a, b []Ref) []Ref {
+	combined := make([]Ref, 0, len(a)+len(b))
+	combined = append(combined, a...)
+	combined = append(combined, b...)
+	return DedupeEvidence(combined)
 }
 
 func DecodeFindingsReport(raw json.RawMessage) ([]Candidate, *Assessment, error) {
