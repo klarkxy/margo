@@ -558,6 +558,86 @@ func TestFilterKnownDriftResilientFingerprintAndRenames(t *testing.T) {
 		if CodeFingerprint(KindBug, "x.go", "1 + x") == CodeFingerprint(KindBug, "x.go", "x") {
 			t.Fatal("1 + x collided with x in CodeFingerprint")
 		}
+		if CodeFingerprint(KindBug, "x.go", "1 + x\n2 + y") == CodeFingerprint(KindBug, "x.go", "x\ny") {
+			t.Fatal("multi-line 1 + x / 2 + y collided with x / y in CodeFingerprint")
+		}
+		if CodeFingerprint(KindBug, "x.go", "1  a\n2  b") == CodeFingerprint(KindBug, "x.go", "a\nb") {
+			t.Fatal("multi-line 1  a / 2  b collided with a / b in CodeFingerprint")
+		}
+	})
+
+	t.Run("single diff snapshot does not multi-hop unrelated renames a->b and b->c", func(t *testing.T) {
+		oneDiff := &diff.Set{Files: []*diff.File{
+			{Status: diff.StatusRenamed, OldPath: "a.go", Path: "b.go"},
+			{Status: diff.StatusRenamed, OldPath: "b.go", Path: "c.go"},
+		}}
+		knownA := []Finding{{
+			ID:           Fingerprint(KindBug, "a.go", "Bug in a"),
+			Kind:         KindBug,
+			Path:         "a.go",
+			StartLine:    10,
+			EndLine:      10,
+			ExistingCode: "doSomethingUnique()",
+			Title:        "Bug in a",
+		}}
+		foundInC := []Finding{{
+			ID:           Fingerprint(KindBug, "c.go", "Reworded in c"),
+			Kind:         KindBug,
+			Path:         "c.go",
+			StartLine:    10,
+			EndLine:      10,
+			ExistingCode: "doSomethingUnique()",
+			Title:        "Reworded in c",
+		}}
+		if got := FilterKnownWithDiff(foundInC, knownA, oneDiff); len(got) != 1 {
+			t.Fatalf("single-diff renames a->b and b->c wrongly chained a->c: %#v", got)
+		}
+	})
+
+	t.Run("sub-snippet containment requires whole normalized lines not identifier or negation substring", func(t *testing.T) {
+		knownNeg := []Finding{{
+			ID:           Fingerprint(KindBug, "x.go", "Missing check"),
+			Kind:         KindBug,
+			Path:         "x.go",
+			StartLine:    10,
+			EndLine:      10,
+			ExistingCode: "!valid(user.ID)",
+			Title:        "Missing check",
+		}}
+		foundPos := []Finding{{
+			ID:           Fingerprint(KindBug, "x.go", "Inverted check"),
+			Kind:         KindBug,
+			Path:         "x.go",
+			StartLine:    10,
+			EndLine:      10,
+			ExistingCode: "valid(user.ID)",
+			Title:        "Inverted check",
+		}}
+		if got := FilterKnown(foundPos, knownNeg); len(got) != 1 {
+			t.Fatalf("negated snippet !valid(user.ID) wrongly matched valid(user.ID): %#v", got)
+		}
+
+		knownPre := []Finding{{
+			ID:           Fingerprint(KindBug, "x.go", "Precheck bug"),
+			Kind:         KindBug,
+			Path:         "x.go",
+			StartLine:    20,
+			EndLine:      20,
+			ExistingCode: "precheckAuth(ctx)",
+			Title:        "Precheck bug",
+		}}
+		foundSub := []Finding{{
+			ID:           Fingerprint(KindBug, "x.go", "Auth bug"),
+			Kind:         KindBug,
+			Path:         "x.go",
+			StartLine:    20,
+			EndLine:      20,
+			ExistingCode: "checkAuth(ctx)",
+			Title:        "Auth bug",
+		}}
+		if got := FilterKnown(foundSub, knownPre); len(got) != 1 {
+			t.Fatalf("identifier substring checkAuth(ctx) wrongly matched precheckAuth(ctx): %#v", got)
+		}
 	})
 
 	t.Run("reused path across Anchor and Diff preserves both rename edges", func(t *testing.T) {
@@ -949,5 +1029,120 @@ func TestResolveLocationRawNumericExpressionNotOverriddenByDiffPrefixStrip(t *te
 	}
 	if f.StartLine != 3 || f.EndLine != 3 {
 		t.Fatalf("1 + 2 was hijacked by diff line 10 ('2'): got %d-%d", f.StartLine, f.EndLine)
+	}
+}
+
+func TestResolveLocationUneditedAmbiguousFullHeadDoesNotRelocate(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{{
+		Path:   "edited.go",
+		Status: diff.StatusModified,
+		Hunks: []*diff.Hunk{{
+			HeadStart: 10,
+			HeadCount: 1,
+			Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 10, Text: "return nil"}},
+		}},
+	}}}
+	readHead := func(path string) (string, error) {
+		if path == "unedited.go" {
+			// Two equidistant occurrences at lines 2 and 6 around start_line=4.
+			return "package p\nreturn nil\n\n\n\nreturn nil\n", nil
+		}
+		return "", os.ErrNotExist
+	}
+	f := Finding{Path: "unedited.go", StartLine: 4, EndLine: 4, ExistingCode: "return nil"}
+	if ResolveLocation(&f, set, readHead) {
+		t.Fatalf("ambiguous full-head match in unedited.go should not relocate: %#v", f)
+	}
+	if f.Path != "unedited.go" {
+		t.Fatalf("ambiguous unedited.go finding relocated to %q", f.Path)
+	}
+}
+
+func TestResolveLocationCloserFullHeadBeatsDistantRemovedLine(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{{
+		Path:   "svc.go",
+		Status: diff.StatusModified,
+		Hunks: []*diff.Hunk{{
+			HeadStart: 80,
+			HeadCount: 2,
+			Lines: []diff.Line{
+				{Kind: diff.LineContext, BaseLine: 80, HeadLine: 80, Text: "func late() {"},
+				{Kind: diff.LineRemoved, BaseLine: 81, Text: "\tcleanup()"},
+				{Kind: diff.LineContext, BaseLine: 82, HeadLine: 81, Text: "}"},
+			},
+		}},
+	}}}
+	readHead := func(path string) (string, error) {
+		if path == "svc.go" {
+			return "package p\nfunc early() {\n\tcleanup()\n}\n", nil
+		}
+		return "", os.ErrNotExist
+	}
+	f := Finding{Path: "svc.go", StartLine: 3, EndLine: 3, ExistingCode: "cleanup()"}
+	if !ResolveLocation(&f, set, readHead) {
+		t.Fatal("expected exact closer full-head match at line 3")
+	}
+	if f.StartLine != 3 || f.EndLine != 3 {
+		t.Fatalf("distant removed hunk at 81 overrode closer full-head line 3: got %d-%d", f.StartLine, f.EndLine)
+	}
+}
+
+func TestRelocateAcrossFilesMergesFullHeadAndDiffForProximity(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{{
+		Path:   "target.go",
+		Status: diff.StatusModified,
+		Hunks: []*diff.Hunk{{
+			HeadStart: 100,
+			HeadCount: 1,
+			Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 100, Text: "uniqueCall()"}},
+		}},
+	}}}
+	readHead := func(path string) (string, error) {
+		if path == "target.go" {
+			return "package p\nfunc top() {\n\tuniqueCall()\n}\n", nil
+		}
+		return "", os.ErrNotExist
+	}
+	f := Finding{Path: "wrong.go", StartLine: 3, EndLine: 3, ExistingCode: "uniqueCall()"}
+	if !RelocateAcrossFiles(&f, set, readHead) {
+		t.Fatal("expected relocation to target.go")
+	}
+	if f.Path != "target.go" || f.StartLine != 3 || f.EndLine != 3 {
+		t.Fatalf("expected closer full-head line 3 over distant diff line 100, got %#v", f)
+	}
+}
+
+func TestResolveLocationCloserPureDeletionBeatsDistantMixedHunk(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{{
+		Path:   "del.go",
+		Status: diff.StatusModified,
+		Hunks: []*diff.Hunk{
+			{
+				BaseStart: 10,
+				BaseCount: 1,
+				HeadStart: 10,
+				HeadCount: 0,
+				Lines:     []diff.Line{{Kind: diff.LineRemoved, BaseLine: 10, Text: "oldGuard()"}},
+			},
+			{
+				BaseStart: 80,
+				BaseCount: 3,
+				HeadStart: 80,
+				HeadCount: 2,
+				Lines: []diff.Line{
+					{Kind: diff.LineContext, BaseLine: 80, HeadLine: 80, Text: "func late() {"},
+					{Kind: diff.LineRemoved, BaseLine: 81, Text: "oldGuard()"},
+					{Kind: diff.LineContext, BaseLine: 82, HeadLine: 81, Text: "}"},
+				},
+			},
+		},
+	}}}
+	f := Finding{Path: "del.go", StartLine: 10, EndLine: 10, ExistingCode: "oldGuard()"}
+	if ResolveLocation(&f, set, nil) {
+		t.Fatalf("closer pure-deletion hunk at 10 should prevent snapping to distant mixed hunk at 81: %#v", f)
+	}
+	Anchor(&f, set)
+	if f.Inline || f.StartLine != 10 {
+		t.Fatalf("expected Inline=false at 10, got %#v", f)
 	}
 }

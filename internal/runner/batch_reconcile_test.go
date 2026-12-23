@@ -395,8 +395,11 @@ func TestPartialBatchRecoveryRevalidatesPRAndAbandonsOnStaleOrClosedPR(t *testin
 			ts.mu.Unlock()
 
 			res, err := Post(ctx, deps, draft.ID, nil, nil)
-			if !errors.Is(err, ErrRefused) {
-				t.Fatalf("expected ErrRefused abandoning stale/closed partial recovery, got %v", err)
+			if !errors.Is(err, ErrPartialAbandon) {
+				t.Fatalf("expected ErrPartialAbandon abandoning stale/closed partial recovery, got %v", err)
+			}
+			if errors.Is(err, ErrRefused) {
+				t.Fatalf("partial abandon should not reuse pre-publish ErrRefused: %v", err)
 			}
 			if res.ReviewID != 100 {
 				t.Fatalf("expected partial receipt ReviewID=100, got %#v", res)
@@ -464,9 +467,20 @@ func TestPostPartsNonComment422CleansPendingReviewAndFinalizesPartialReceipt(t *
 		GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
 	}
 
+	// Also verify Partial receipt does NOT advance Rechecks status locally when
+	// GitHub resolution replies were never sent.
+	priorFinding := finding.Finding{ID: "prior-1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "old.go", StartLine: 1, EndLine: 1, Title: "prior"}
+	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: priorFinding, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	draft.Rechecks = []finding.Recheck{{ID: "prior-1", Status: finding.RecheckResolved, Title: "prior"}}
+	if err := db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+
 	res, err := Post(ctx, deps, draft.ID, nil, confirmYes)
-	if !errors.Is(err, ErrRefused) {
-		t.Fatalf("expected ErrRefused after post-parts non-comment 422, got %v", err)
+	if !errors.Is(err, ErrPartialAbandon) {
+		t.Fatalf("expected ErrPartialAbandon after post-parts non-comment 422, got %v", err)
 	}
 	if res.ReviewID != 100 {
 		t.Fatalf("expected landed part review ID 100, got %#v", res)
@@ -482,7 +496,41 @@ func TestPostPartsNonComment422CleansPendingReviewAndFinalizesPartialReceipt(t *
 		t.Fatalf("draft should have partial receipt and cleared intent (not wedged): %#v, %v", loaded, err)
 	}
 	rows, err := db.PRFindings("o/r", 7)
-	if err != nil || len(rows) != 50 {
-		t.Fatalf("expected 50 landed PRFindings recorded, got %d err=%v", len(rows), err)
+	if err != nil || len(rows) != 51 {
+		t.Fatalf("expected 50 landed PRFindings + 1 prior finding, got %d err=%v", len(rows), err)
+	}
+	for _, row := range rows {
+		if row.Finding.ID == "prior-1" && row.Status != store.PRFindingOpen {
+			t.Fatalf("partial receipt must not advance unsent recheck status: %#v", row)
+		}
+	}
+}
+
+func TestPartialReceiptPersistFailureReturnsPublishPendingError(t *testing.T) {
+	ctx := context.Background()
+	head := strings.Repeat("a", 40)
+	ts := newBatchReviewServer(t, head)
+	ts.failReviewAttempt = 2 // Batch 1 lands; Batch 2 fails with 500.
+
+	db := openBookLedger(t)
+	draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+	deps := Deps{
+		Ledger: db,
+		GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
+	}
+	if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("expected pending intent, got %v", err)
+	}
+
+	// Now PR closes, AND ListReviewComments fails when trying to persist the partial receipt.
+	ts.mu.Lock()
+	ts.failReviewAttempt = 0
+	ts.prState = "closed"
+	ts.failListComments = true
+	ts.mu.Unlock()
+
+	_, err := Post(ctx, deps, draft.ID, nil, nil)
+	if !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("failed partial receipt persistence while intent remains attached must return ErrPublishPending, got %v", err)
 	}
 }

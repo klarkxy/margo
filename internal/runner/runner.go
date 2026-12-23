@@ -122,6 +122,11 @@ type PostResult struct {
 }
 
 var ErrRefused = errors.New("refused")
+
+// ErrPartialAbandon reports that earlier batch review(s) already landed on
+// GitHub and were recorded as a partial receipt because the remaining batches
+// could not safely be published (e.g., PR closed, HEAD moved, or rejected).
+var ErrPartialAbandon = errors.New("partial review abandoned")
 var ErrTooLarge = errors.New("too_large")
 var ErrUsage = errors.New("usage")
 var ErrAutoPostSkipped = errors.New("automatic review no longer eligible")
@@ -1163,7 +1168,7 @@ func finalizePartialReceipt(ctx context.Context, d Deps, client *gh.Client, draf
 		HTMLURL:         record.HTMLURL,
 		Warnings:        []string{msg},
 	}
-	return res, fmt.Errorf("%w: %w; %s", ErrRefused, cause, msg)
+	return res, fmt.Errorf("%w: %w; %s", ErrPartialAbandon, cause, msg)
 }
 
 func validateRecoveryPR(ctx context.Context, d Deps, client *gh.Client, draft store.Draft) (abandonReason string, err error) {
@@ -1180,7 +1185,7 @@ func validateRecoveryPR(ctx context.Context, d Deps, client *gh.Client, draft st
 		return fmt.Sprintf("cannot verify PR %s/%s#%d", draft.Owner, draft.Repo, draft.Number), nil
 	}
 	if pr.State != "open" {
-		return fmt.Sprintf("PR %s/%s#%d is %s; only open PRs can be reviewed", draft.Owner, draft.Repo, draft.Number, pr.State), nil
+		return fmt.Sprintf("PR %s/%s#%d is %s", draft.Owner, draft.Repo, draft.Number, pr.State), nil
 	}
 	if !strings.EqualFold(pr.HeadSHA, draft.HeadSHA) {
 		return fmt.Sprintf("PR %s/%s#%d head moved from %s to %s", draft.Owner, draft.Repo, draft.Number, draft.HeadSHA, pr.HeadSHA), nil
@@ -1452,7 +1457,10 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		if err != nil {
 			var abandoned *partialAbandonError
 			if errors.As(err, &abandoned) {
-				return abandoned.result, abandoned.cause
+				if errors.Is(abandoned.cause, ErrPartialAbandon) {
+					return abandoned.result, abandoned.cause
+				}
+				return abandoned.result, reconciliationError(draftID, abandoned.cause)
 			}
 			if errors.Is(err, ErrDraftPR) || errors.Is(err, ErrAutoPostSkipped) {
 				return result, err
@@ -1559,7 +1567,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 					}
 				}
 				partialRes, partialErr := finalizePartialReceipt(ctx, d, client, draft, publication, drop, commentIDs, intent, landedParts, token, err)
-				if errors.Is(partialErr, ErrRefused) {
+				if errors.Is(partialErr, ErrPartialAbandon) {
 					return partialRes, partialErr
 				}
 				return result, reconciliationError(draftID, partialErr)
@@ -1578,7 +1586,10 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			if recoveryErr != nil {
 				var abandoned *partialAbandonError
 				if errors.As(recoveryErr, &abandoned) {
-					return abandoned.result, abandoned.cause
+					if errors.Is(abandoned.cause, ErrPartialAbandon) {
+						return abandoned.result, abandoned.cause
+					}
+					return abandoned.result, reconciliationError(draftID, abandoned.cause)
 				}
 				return result, reconciliationError(draftID, fmt.Errorf("%w; rejected review cleanup is pending: %w", err, recoveryErr))
 			}

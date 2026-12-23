@@ -271,6 +271,14 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		// on.
 		return state.Publication{Status: PublicationDeferred, Reason: ReasonDraftBusy, Account: publishAccountOf(cfg, ghClient)}
 	}
+	if errors.Is(err, runner.ErrPartialAbandon) {
+		out.Status = "failed"
+		out.Error = llm.SanitizeErrorText(err.Error())
+		if p.Logf != nil {
+			p.Logf("auto-post draft %s: %s", draftID, out.Error)
+		}
+		return out
+	}
 	if errors.Is(err, runner.ErrRefused) {
 		text := err.Error()
 		switch {
@@ -310,8 +318,28 @@ func (p RunnerPublisher) Reconcile(ctx context.Context, draftID, intentID string
 	if err != nil {
 		return err
 	}
+	ghClient := p.githubClient()
+	allow := func(pr gh.PR) bool {
+		if !cfg.AnyAutoPostEnabled() || pr.Draft || pr.State != "open" {
+			return false
+		}
+		if p.Book != nil {
+			if draft, derr := p.Book.LoadDraft(draftID); derr == nil {
+				if !cfg.EffectiveAutoPost(draft.Owner+"/"+draft.Repo) || draft.IsIncomplete() {
+					return false
+				}
+			}
+		} else if !cfg.Watch.AutoPost {
+			return false
+		}
+		if ghClient != nil && !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), strings.TrimSpace(ghClient.User)) {
+			return false
+		}
+		return true
+	}
 	_, err = runner.Reconcile(ctx, runner.Deps{
-		Config: cfg, Ledger: p.Book, GitHub: p.githubClient(), NewGitHub: p.NewGitHub,
+		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub,
+		SkipDraft: true, AllowAutoPost: allow,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, intentID)
 	return err

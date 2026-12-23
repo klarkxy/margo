@@ -157,16 +157,16 @@ func NormalizeCode(s string) string {
 }
 
 // NormalizeCodeForFingerprint normalizes existing_code for drift-resilient
-// matching. Numbered-diff prefixes are stripped ONLY when there is clear
-// multi-line sequential diff-number evidence (>=2 non-blank lines with strictly
-// increasing line numbers), so raw numeric expressions such as "1 + x" or
-// "1 + 2" are never misclassified or corrupted.
+// matching. Numbered-diff prefixes are stripped ONLY when every non-blank line
+// matches Margo's aligned numbered-diff format ("%5d + " or "%5d   ") with >=2
+// strictly increasing line numbers, so raw numeric expressions such as
+// "1 + x\n2 + y" or "1  a\n2  b" are never misclassified or corrupted.
 func NormalizeCodeForFingerprint(s string) string {
 	lines := parseExistingCode(s)
 	if len(lines) == 0 {
 		return ""
 	}
-	if stripped, ok := stripSequentialNumberedDiffLines(lines); ok {
+	if stripped, ok := stripAlignedNumberedDiffLines(lines); ok {
 		lines = stripped
 	}
 	return NormalizeCode(strings.Join(lines, "\n"))
@@ -565,23 +565,17 @@ func renameMapsPerSet(sets ...*diff.Set) []map[string]string {
 	return maps
 }
 
-// resolveRenamePath maps a prior finding's path forward through renames toward
-// HEAD, stopping cleanly before any cycle (for example a <-> b file swaps).
-func resolveRenamePath(path string, renames map[string]string) string {
+// resolveSingleHopRename looks up at most one rename hop within a single diff
+// snapshot so unrelated renames (a->b and b->c in one snapshot) are never
+// chained together.
+func resolveSingleHopRename(path string, renames map[string]string) string {
 	if path == "" || len(renames) == 0 {
 		return path
 	}
-	cur := path
-	visited := map[string]bool{cur: true}
-	for {
-		next, ok := renames[cur]
-		if !ok || next == "" || visited[next] {
-			break
-		}
-		visited[next] = true
-		cur = next
+	if next, ok := renames[path]; ok && next != "" {
+		return next
 	}
-	return cur
+	return path
 }
 
 func resolveRenamePaths(path string, renameSets []map[string]string) []string {
@@ -599,15 +593,16 @@ func resolveRenamePaths(path string, renameSets []map[string]string) []string {
 			out = append(out, p)
 		}
 	}
-	// Apply each snapshot's rename map independently, plus ordered multi-hop
-	// composition, without letting one snapshot overwrite another's edge.
+	// Apply at most one rename hop per snapshot independently, plus ordered
+	// single-hop composition across chronologically ordered snapshots without
+	// multi-hop chaining inside any single snapshot.
 	for _, m := range renameSets {
-		add(resolveRenamePath(path, m))
+		add(resolveSingleHopRename(path, m))
 	}
 	cur := path
 	visited := map[string]bool{cur: true}
 	for _, m := range renameSets {
-		next := resolveRenamePath(cur, m)
+		next := resolveSingleHopRename(cur, m)
 		if next != "" && !visited[next] {
 			visited[next] = true
 			cur = next
@@ -634,16 +629,44 @@ func FilterKnownWithRenames(found, known []Finding, renames map[string]string) [
 
 const knownCodeLineDriftLimit = 5
 
-func findingNormalizedCodes(f Finding) []string {
-	var out []string
+type normalizedSnippet struct {
+	full  string
+	lines []string
+}
+
+func normalizeSnippet(raw string) (normalizedSnippet, bool) {
+	lines := parseExistingCode(raw)
+	if len(lines) == 0 {
+		return normalizedSnippet{}, false
+	}
+	if stripped, ok := stripAlignedNumberedDiffLines(lines); ok {
+		lines = stripped
+	}
+	normLines := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if n := NormalizeCode(line); n != "" {
+			normLines = append(normLines, n)
+		}
+	}
+	if len(normLines) == 0 {
+		return normalizedSnippet{}, false
+	}
+	return normalizedSnippet{
+		full:  strings.Join(normLines, " "),
+		lines: normLines,
+	}, true
+}
+
+func findingSnippets(f Finding) []normalizedSnippet {
+	var out []normalizedSnippet
 	seen := map[string]bool{}
 	add := func(raw string) {
-		norm := NormalizeCodeForFingerprint(raw)
-		if norm == "" || seen[norm] {
+		snip, ok := normalizeSnippet(raw)
+		if !ok || seen[snip.full] {
 			return
 		}
-		seen[norm] = true
-		out = append(out, norm)
+		seen[snip.full] = true
+		out = append(out, snip)
 	}
 	add(f.ExistingCode)
 	for _, extra := range f.mergedCodes {
@@ -671,7 +694,7 @@ func filterKnownWithRenameSets(found, known []Finding, renameSets []map[string]s
 			knownBaseIDs[id] = true
 		}
 		for _, mapped := range resolveRenamePaths(b.Path, renameSets) {
-			if len(findingNormalizedCodes(b)) > 0 {
+			if len(findingSnippets(b)) > 0 {
 				kp := kindPath{kind: b.Kind, path: mapped}
 				knownByKindPath[kp] = append(knownByKindPath[kp], b)
 			}
@@ -689,9 +712,9 @@ func filterKnownWithRenameSets(found, known []Finding, renameSets []map[string]s
 		// forward-mapped known paths and always require line or title
 		// disambiguation (even for 1:1 snippet matches) so two distinct issues
 		// sharing a common line like "return nil" are never conflated.
-		if aCodes := findingNormalizedCodes(a); len(aCodes) > 0 {
+		if aSnips := findingSnippets(a); len(aSnips) > 0 {
 			if candidates := knownByKindPath[kindPath{kind: a.Kind, path: a.Path}]; len(candidates) > 0 {
-				if matchesKnownCode(a, aCodes, candidates) {
+				if matchesKnownCode(a, aSnips, candidates) {
 					continue
 				}
 			}
@@ -705,12 +728,12 @@ func filterKnownWithRenameSets(found, known []Finding, renameSets []map[string]s
 	return out
 }
 
-func matchesKnownCode(a Finding, aCodes []string, candidates []Finding) bool {
+func matchesKnownCode(a Finding, aSnips []normalizedSnippet, candidates []Finding) bool {
 	normTitle := NormalizeTitle(a.Title)
 	aEnd := max(a.StartLine, a.EndLine)
 	for _, b := range candidates {
-		bCodes := findingNormalizedCodes(b)
-		if !snippetsMatch(aCodes, bCodes) {
+		bSnips := findingSnippets(b)
+		if !snippetsMatch(aSnips, bSnips) {
 			continue
 		}
 		if normTitle != "" && normTitle == NormalizeTitle(b.Title) {
@@ -724,21 +747,30 @@ func matchesKnownCode(a Finding, aCodes []string, candidates []Finding) bool {
 	return false
 }
 
-func snippetsMatch(aCodes, bCodes []string) bool {
-	for _, ac := range aCodes {
-		for _, bc := range bCodes {
-			if ac == bc {
+func snippetsMatch(aSnips, bSnips []normalizedSnippet) bool {
+	for _, ac := range aSnips {
+		for _, bc := range bSnips {
+			if ac.full == bc.full {
 				return true
 			}
-			// Allow sub-snippet containment for merged/widened spans when the
-			// shorter snippet is substantive enough to avoid trivial matches.
-			shorter, longer := ac, bc
-			if len(bc) < len(ac) {
-				shorter, longer = bc, ac
-			}
-			if len(shorter) >= 12 && strings.Contains(longer, shorter) {
+			// Allow whole-line contiguous containment for merged/widened spans
+			// without matching inside identifiers or after unary negation.
+			if containsNormalizedLines(ac, bc) || containsNormalizedLines(bc, ac) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func containsNormalizedLines(longer, shorter normalizedSnippet) bool {
+	if len(shorter.lines) == 0 || len(shorter.lines) > len(longer.lines) || len(shorter.full) < 12 {
+		return false
+	}
+	limit := len(longer.lines) - len(shorter.lines)
+	for i := 0; i <= limit; i++ {
+		if slices.Equal(longer.lines[i:i+len(shorter.lines)], shorter.lines) {
+			return true
 		}
 	}
 	return false

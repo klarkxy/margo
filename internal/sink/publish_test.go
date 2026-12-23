@@ -393,11 +393,15 @@ func TestPublishGitHubReviewQuarantinesSingle422AndKeepsExactPrimarySummary(t *t
 		_, err = PublishGitHubReview(context.Background(), client, PublishOptions{
 			Draft: draft,
 			CleanupPending: func(context.Context) error {
-				return errors.New("delete pending failed")
+				return &gh.APIError{Method: "DELETE", Path: "/reviews/1", Status: http.StatusInternalServerError, Message: "delete pending failed"}
 			},
 		})
 		if err == nil || !strings.Contains(err.Error(), "delete pending failed") {
 			t.Fatalf("expected cleanup error to abort retry cleanly, got %v", err)
+		}
+		var apiErr *gh.APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError {
+			t.Fatalf("cleanup failure must unwrap to transient 500, not original 422: %#v", apiErr)
 		}
 	})
 

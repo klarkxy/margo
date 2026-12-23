@@ -137,6 +137,80 @@ func TestRunExistingCodeResolutionRelocationFallbackAndKnownFilter(t *testing.T)
 	}
 }
 
+func TestRunFiltersKnownBeforeDedupeSoOverlappingNewFindingSurvives(t *testing.T) {
+	dir := t.TempDir()
+	content := "package p\nfunc f() {\n\tknownCall()\n\tnewBug()\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	set := &diff.Set{Files: []*diff.File{{
+		Path:   "a.go",
+		Status: diff.StatusModified,
+		Added:  2,
+		Hunks: []*diff.Hunk{{
+			HeadStart: 2,
+			HeadCount: 4,
+			Lines: []diff.Line{
+				{Kind: diff.LineContext, HeadLine: 2, Text: "func f() {"},
+				{Kind: diff.LineAdded, HeadLine: 3, Text: "\tknownCall()"},
+				{Kind: diff.LineAdded, HeadLine: 4, Text: "\tnewBug()"},
+				{Kind: diff.LineContext, HeadLine: 5, Text: "}"},
+			},
+		}},
+	}}}
+	known := []finding.Finding{{
+		ID:           finding.Fingerprint(finding.KindBug, "a.go", "Known issue"),
+		Kind:         finding.KindBug,
+		Path:         "a.go",
+		StartLine:    3,
+		EndLine:      3,
+		ExistingCode: "knownCall()",
+		Title:        "Known issue",
+	}}
+	reply := `{
+		"assessment": {"verdict": "changes-requested", "summary": "issues", "direction": ""},
+		"findings": [
+			{
+				"kind": "bug",
+				"severity": "medium",
+				"path": "a.go",
+				"start_line": 3,
+				"end_line": 4,
+				"existing_code": "knownCall()",
+				"title": "Known issue reworded",
+				"scenario": "already known",
+				"evidence": [{"path": "a.go", "start_line": 3, "end_line": 3, "note": "known"}]
+			},
+			{
+				"kind": "bug",
+				"severity": "high",
+				"path": "a.go",
+				"start_line": 4,
+				"end_line": 4,
+				"existing_code": "newBug()",
+				"title": "Brand new overlapping issue",
+				"scenario": "distinct new bug",
+				"evidence": [{"path": "a.go", "start_line": 4, "end_line": 4, "note": "new"}]
+			}
+		]
+	}`
+	stream := &routeStreamer{handler: func(llm.Request) []llm.Event {
+		return terminalEvents("", reply)
+	}}
+	res, err := Run(t.Context(), Options{
+		Input:  &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Diff: set, Known: known},
+		Plan:   "groups",
+		Client: stream,
+		Model:  "fake",
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if len(res.Findings) != 1 || res.Findings[0].Title != "Brand new overlapping issue" {
+		t.Fatalf("expected overlapping brand-new finding to survive pre-dedupe known filter, got %#v", res.Findings)
+	}
+}
+
 func TestExistingCodeFormatDoesNotAffectL0ToL2CachePrefixes(t *testing.T) {
 	input := testInput()
 	common := BuildCommon(input, "en")

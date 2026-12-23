@@ -871,7 +871,7 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 		for _, entry := range entries {
 			upsertFindingEntry(clone, entry, publishedAt, record.ReviewID)
 		}
-		if work.Reply == nil {
+		if work.Reply == nil && !record.Partial {
 			for _, recheck := range work.Rechecks {
 				setFindingStatus(clone, recheck.ID, recheck.Status, work.HeadSHA, publishedAt, record.ReviewID)
 			}
@@ -884,7 +884,7 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 			work.Reply.AutoPending = false
 			work.Reply.RetryAt = time.Time{}
 			work.Reply.LocalReason = ""
-		} else if work.PublishIntent.AutoReplies && record.ReviewID > 0 {
+		} else if !record.Partial && work.PublishIntent.AutoReplies && record.ReviewID > 0 {
 			// The receipt and the authorization to resume its replies must survive together.
 			for i := range clone.Drafts {
 				child := &clone.Drafts[i]

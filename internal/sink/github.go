@@ -1658,7 +1658,10 @@ func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts P
 			return nil
 		}
 		if err := opts.CleanupPending(ctx); err != nil {
-			return fmt.Errorf("%w; cleanup pending review before retry: %w", cause, err)
+			// Format cause with %v and wrap only the cleanup error with %w so a
+			// transient cleanup failure is not misclassified as a deterministic
+			// 422 rejection from cause.
+			return fmt.Errorf("%v; cleanup pending review before retry: %w", cause, err)
 		}
 		return nil
 	}
