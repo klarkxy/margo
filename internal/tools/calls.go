@@ -363,6 +363,24 @@ func (env Env) readHeadFile(ctx context.Context, rel string) (string, string, er
 	return blob.Content, env.dependencyOrigin(blob), err
 }
 
+// ReadHeadContent returns the head-side text content of path when available,
+// skipping sensitive, binary, deleted, or base-fallback files.
+func (env Env) ReadHeadContent(ctx context.Context, path string) (string, bool) {
+	if env.RepoDir == "" && env.Snapshot == nil {
+		return "", false
+	}
+	env = env.withSensitivePaths()
+	rel, _, err := env.cleanPath(path)
+	if err != nil {
+		return "", false
+	}
+	blob, err := env.headBlob(ctx, rel)
+	if err != nil || blob.Binary || blob.FromBase || strings.ContainsRune(blob.Content, 0) {
+		return "", false
+	}
+	return blob.Content, true
+}
+
 func (env Env) dependencyOrigin(blob FileBlob) string {
 	if blob.Local {
 		return localDependencyNote

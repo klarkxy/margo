@@ -1,11 +1,16 @@
 package sink
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -735,10 +740,22 @@ func stripURLSchemes(s string) string {
 	return s
 }
 
-func sortedDraftFindings(in []finding.Finding) []finding.Finding {
-	out := append([]finding.Finding(nil), in...)
-	SortFindings(out)
-	return out
+func sortedDraftFindingIndices(in []finding.Finding) []int {
+	order := make([]int, len(in))
+	for i := range in {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		a, b := in[order[i]], in[order[j]]
+		if a.Severity.Rank() != b.Severity.Rank() {
+			return a.Severity.Rank() > b.Severity.Rank()
+		}
+		if a.Path != b.Path {
+			return a.Path < b.Path
+		}
+		return a.StartLine < b.StartLine
+	})
+	return order
 }
 
 func findingMetadata(f finding.Finding) string {
@@ -1009,22 +1026,40 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels gi
 	return b.String()
 }
 
+type inlineCommentItem struct {
+	finding    finding.Finding
+	draftIndex int
+	comment    gh.ReviewComment
+}
+
 func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, comments []gh.ReviewComment, posted, skipped []finding.Finding) {
+	body, items, posted, skipped := buildGitHubReview(d, drop, commentIDs)
+	comments = make([]gh.ReviewComment, len(items))
+	for i, item := range items {
+		comments[i] = item.comment
+	}
+	return body, comments, posted, skipped
+}
+
+func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, items []inlineCommentItem, posted, skipped []finding.Finding) {
 	drop = reviewDrops(d, drop)
 	labels := labelsFor(d.Language)
 	blobBase := githubBlobBase(d)
 	threshold := inlineThreshold(d)
-	ordered := sortedDraftFindings(d.Findings)
-	for _, f := range ordered {
+	order := sortedDraftFindingIndices(d.Findings)
+	postedIndices := make([]int, 0, len(order))
+	for _, idx := range order {
+		f := d.Findings[idx]
 		if skippedByDropOrKind(f, drop) || foldedBefore(f, commentIDs, threshold) {
 			skipped = append(skipped, f)
 			continue
 		}
 		posted = append(posted, f)
+		postedIndices = append(postedIndices, idx)
 	}
 	var nonInline, folded []finding.Finding
 	inlineCount := 0
-	for _, f := range posted {
+	for i, f := range posted {
 		if belowInlineThreshold(f, threshold) {
 			folded = append(folded, f)
 			continue
@@ -1044,10 +1079,11 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 			comment.StartLine = f.StartLine
 			comment.StartSide = "RIGHT"
 		}
-		comments = append(comments, comment)
-	}
-	if comments == nil {
-		comments = []gh.ReviewComment{}
+		items = append(items, inlineCommentItem{
+			finding:    f,
+			draftIndex: postedIndices[i],
+			comment:    comment,
+		})
 	}
 	resolvedCount := 0
 	for _, recheck := range d.Rechecks {
@@ -1158,7 +1194,346 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		sections = append(sections, files.String())
 	}
 	body = strings.Join(sections, "\n\n") + "\n"
-	return body, comments, posted, skipped
+	return body, items, posted, skipped
+}
+
+// MaxGitHubReviewComments caps the number of inline review comments sent in a
+// single GitHub Pull Request Review API request.
+const MaxGitHubReviewComments = 50
+
+// GitHubReviewCreator is the minimal GitHub client surface needed to submit PR reviews.
+type GitHubReviewCreator interface {
+	CreateReview(ctx context.Context, owner, repo string, number int, review gh.ReviewRequest) (gh.ReviewResult, error)
+}
+
+// PublishOptions configures batched GitHub review submission with 422 quarantine.
+type PublishOptions struct {
+	Owner      string
+	Repo       string
+	Number     int
+	Draft      store.Draft
+	Drop       map[string]bool
+	CommentIDs map[string]int64
+	BodySuffix string
+	BatchSize  int
+}
+
+// PublishResult reports the reviews and comments submitted by PublishGitHubReview.
+type PublishResult struct {
+	Primary        gh.ReviewResult
+	Reviews        []gh.ReviewResult
+	Posted         []finding.Finding
+	Skipped        []finding.Finding
+	PostedComments []gh.ReviewComment
+	Quarantined    []finding.Finding
+}
+
+var commentIndex422Re = regexp.MustCompile(`(?i)comments\[([0-9]+)\]`)
+
+func parseComment422Index(err error) (int, bool) {
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity {
+		return 0, false
+	}
+	m := commentIndex422Re.FindStringSubmatch(apiErr.Message)
+	if len(m) != 2 {
+		return 0, false
+	}
+	idx, convErr := strconv.Atoi(m[1])
+	if convErr != nil || idx < 0 {
+		return 0, false
+	}
+	return idx, true
+}
+
+func isCommentAnchor422(err error) bool {
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity {
+		return false
+	}
+	msg := strings.ToLower(apiErr.Message)
+	for _, fatal := range []string{
+		"commit_id",
+		"commit sha",
+		"pull request is closed",
+		"pull request is locked",
+		"only have one pending review",
+		"body is too long",
+	} {
+		if strings.Contains(msg, fatal) {
+			return false
+		}
+	}
+	for _, indicator := range []string{
+		"pull_request_review_comment",
+		"pull_request_review_thread",
+		"pullrequestreviewcomment",
+		"pullrequestreviewthread",
+		"could not be resolved",
+		"part of the diff",
+		"part of the same hunk",
+		"part of the pull request diff",
+		"hunk",
+		"start_line",
+		"start_side",
+		"comments[",
+		"invalid line",
+		"line must be",
+	} {
+		if strings.Contains(msg, indicator) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendBodySuffix(body, suffix string) string {
+	if strings.TrimSpace(suffix) == "" {
+		return body
+	}
+	return strings.TrimSpace(body) + "\n\n" + strings.TrimSpace(suffix)
+}
+
+func degradedFindingsBody(findings []finding.Finding, labels githubLabels, blobBase string) string {
+	parts := make([]string, 0, len(findings))
+	for _, f := range findings {
+		f.Inline = false
+		parts = append(parts, renderFinding(f, labels, blobBase, true))
+	}
+	return "## " + labels.nonInline + "\n\n" + strings.Join(parts, "\n\n") + "\n"
+}
+
+// PublishGitHubReview publishes a review draft in batches of at most BatchSize
+// inline comments (default 50). When a batch fails with a GitHub 422 comment
+// anchor validation error, it isolates only the invalid comment(s), degrades
+// them to non-inline entries in the review body, and re-batches the remaining
+// valid comments so the rest of the review still publishes cleanly.
+func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts PublishOptions) (PublishResult, error) {
+	if client == nil {
+		return PublishResult{}, errors.New("GitHub client is nil")
+	}
+	owner := opts.Owner
+	if owner == "" {
+		owner = opts.Draft.Owner
+	}
+	repo := opts.Repo
+	if repo == "" {
+		repo = opts.Draft.Repo
+	}
+	number := opts.Number
+	if number <= 0 {
+		number = opts.Draft.Number
+	}
+	batchSize := opts.BatchSize
+	if batchSize <= 0 {
+		batchSize = MaxGitHubReviewComments
+	}
+
+	initialBody, items, posted, skipped := buildGitHubReview(opts.Draft, opts.Drop, opts.CommentIDs)
+	labels := labelsFor(opts.Draft.Language)
+	blobBase := githubBlobBase(opts.Draft)
+
+	result := PublishResult{
+		Posted:  posted,
+		Skipped: skipped,
+	}
+
+	quarantinedIdx := map[int]bool{}
+	var quarantinedPending []inlineCommentItem
+	primaryPosted := false
+
+	primaryBody := func() string {
+		if len(quarantinedIdx) == 0 {
+			return appendBodySuffix(initialBody, opts.BodySuffix)
+		}
+		degraded := opts.Draft
+		degraded.Findings = append([]finding.Finding(nil), opts.Draft.Findings...)
+		for idx := range quarantinedIdx {
+			if idx >= 0 && idx < len(degraded.Findings) {
+				degraded.Findings[idx].Inline = false
+			}
+		}
+		rebuilt, _, _, _ := buildGitHubReview(degraded, opts.Drop, opts.CommentIDs)
+		return appendBodySuffix(rebuilt, opts.BodySuffix)
+	}
+
+	pending := items
+	var splitStack [][]inlineCommentItem
+
+	postedOrder := sortedDraftFindingIndices(opts.Draft.Findings)
+	postedDraftIndices := make([]int, 0, len(posted))
+	dropSet := reviewDrops(opts.Draft, opts.Drop)
+	threshold := inlineThreshold(opts.Draft)
+	for _, idx := range postedOrder {
+		f := opts.Draft.Findings[idx]
+		if skippedByDropOrKind(f, dropSet) || foldedBefore(f, opts.CommentIDs, threshold) {
+			continue
+		}
+		postedDraftIndices = append(postedDraftIndices, idx)
+	}
+
+	quarantine := func(item inlineCommentItem) {
+		f := item.finding
+		f.Inline = false
+		quarantinedIdx[item.draftIndex] = true
+		quarantinedPending = append(quarantinedPending, inlineCommentItem{
+			finding:    f,
+			draftIndex: item.draftIndex,
+			comment:    item.comment,
+		})
+		result.Quarantined = append(result.Quarantined, f)
+		for i, draftIdx := range postedDraftIndices {
+			if draftIdx == item.draftIndex {
+				result.Posted[i].Inline = false
+				break
+			}
+		}
+	}
+
+	trimUnsent := func(currentBatch []inlineCommentItem) {
+		if !primaryPosted {
+			result.Posted = nil
+			return
+		}
+		unsent := make(map[int]bool)
+		for _, item := range currentBatch {
+			unsent[item.draftIndex] = true
+		}
+		for _, chunk := range splitStack {
+			for _, item := range chunk {
+				unsent[item.draftIndex] = true
+			}
+		}
+		for _, item := range pending {
+			unsent[item.draftIndex] = true
+		}
+		for _, item := range quarantinedPending {
+			unsent[item.draftIndex] = true
+		}
+		if len(unsent) == 0 {
+			return
+		}
+		kept := make([]finding.Finding, 0, len(result.Posted))
+		for i, f := range result.Posted {
+			if !unsent[postedDraftIndices[i]] {
+				kept = append(kept, f)
+			}
+		}
+		result.Posted = kept
+	}
+
+	coalesceRemaining := func(extra []inlineCommentItem) {
+		total := len(extra) + len(pending)
+		for _, chunk := range splitStack {
+			total += len(chunk)
+		}
+		merged := make([]inlineCommentItem, 0, total)
+		merged = append(merged, extra...)
+		for i := len(splitStack) - 1; i >= 0; i-- {
+			merged = append(merged, splitStack[i]...)
+		}
+		merged = append(merged, pending...)
+		splitStack = nil
+		pending = merged
+	}
+
+	quarantinedPendingFindings := func() []finding.Finding {
+		out := make([]finding.Finding, len(quarantinedPending))
+		for i, item := range quarantinedPending {
+			out[i] = item.finding
+		}
+		return out
+	}
+
+	for len(splitStack) > 0 || len(pending) > 0 || !primaryPosted || len(quarantinedPending) > 0 {
+		if err := ctx.Err(); err != nil {
+			trimUnsent(nil)
+			return result, err
+		}
+		if len(splitStack) == 0 && len(pending) == 0 {
+			body := ""
+			if !primaryPosted {
+				body = primaryBody()
+			} else {
+				body = degradedFindingsBody(quarantinedPendingFindings(), labels, blobBase)
+			}
+			res, err := client.CreateReview(ctx, owner, repo, number, gh.ReviewRequest{
+				CommitID: opts.Draft.HeadSHA,
+				Body:     body,
+				Comments: []gh.ReviewComment{},
+			})
+			if err != nil {
+				trimUnsent(nil)
+				return result, err
+			}
+			if !primaryPosted {
+				result.Primary = res
+				primaryPosted = true
+			}
+			result.Reviews = append(result.Reviews, res)
+			quarantinedPending = nil
+			break
+		}
+
+		var batch []inlineCommentItem
+		if len(splitStack) > 0 {
+			top := len(splitStack) - 1
+			batch = splitStack[top]
+			splitStack = splitStack[:top]
+		} else {
+			n := min(batchSize, len(pending))
+			batch = pending[:n]
+			pending = pending[n:]
+		}
+
+		body := ""
+		if !primaryPosted {
+			body = primaryBody()
+		} else if len(quarantinedPending) > 0 {
+			body = degradedFindingsBody(quarantinedPendingFindings(), labels, blobBase)
+		}
+		reqComments := make([]gh.ReviewComment, len(batch))
+		for i, item := range batch {
+			reqComments[i] = item.comment
+		}
+
+		res, err := client.CreateReview(ctx, owner, repo, number, gh.ReviewRequest{
+			CommitID: opts.Draft.HeadSHA,
+			Body:     body,
+			Comments: reqComments,
+		})
+		if err == nil {
+			if !primaryPosted {
+				result.Primary = res
+				primaryPosted = true
+			}
+			result.Reviews = append(result.Reviews, res)
+			result.PostedComments = append(result.PostedComments, reqComments...)
+			quarantinedPending = nil
+			continue
+		}
+		if !isCommentAnchor422(err) {
+			trimUnsent(batch)
+			return result, err
+		}
+		if idx, ok := parseComment422Index(err); ok && idx < len(batch) {
+			quarantine(batch[idx])
+			remaining := make([]inlineCommentItem, 0, len(batch)-1)
+			remaining = append(remaining, batch[:idx]...)
+			remaining = append(remaining, batch[idx+1:]...)
+			coalesceRemaining(remaining)
+			continue
+		}
+		if len(batch) == 1 {
+			quarantine(batch[0])
+			coalesceRemaining(nil)
+			continue
+		}
+		mid := len(batch) / 2
+		splitStack = append(splitStack, batch[mid:], batch[:mid])
+	}
+
+	return result, nil
 }
 
 func skipReason(f finding.Finding, drop map[string]bool, commentIDs map[string]int64, threshold finding.Severity) string {

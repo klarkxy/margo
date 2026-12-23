@@ -1088,7 +1088,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	}
 	inlineMinSeverity := store.DraftInlineMinSeverity(draft, d.Config)
 	publication.InlineMinSeverity = inlineMinSeverity
-	body, comments, postedFindings, skippedFindings := sink.GitHubReview(publication, drop, commentIDs)
+	_, comments, postedFindings, skippedFindings := sink.GitHubReview(publication, drop, commentIDs)
 	recheckCommentIDs := make(map[string]int64)
 	for _, recheck := range publication.Rechecks {
 		if id := commentIDs[recheck.ID]; id != 0 {
@@ -1098,6 +1098,8 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	var result PostResult
 	var record store.PostRecord
 	var resolutionCommentIDs map[string]int64
+	var postedReviewIDs []int64
+	expectedComments := comments
 	if draft.PublishIntent != nil {
 		result.ReviewAttempted = true
 		resolutionCommentIDs = draft.PublishIntent.ResolutionCommentIDs
@@ -1152,9 +1154,33 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		if err != nil {
 			return PostResult{}, claimPostError(draftID, err)
 		}
-		posted, err := client.CreateReview(ctx, draft.Owner, draft.Repo, draft.Number, gh.ReviewRequest{
-			CommitID: draft.HeadSHA, Body: strings.TrimSpace(body) + "\n\n" + publishMarker(intent.ID), Comments: comments,
+		pub, err := sink.PublishGitHubReview(ctx, client, sink.PublishOptions{
+			Owner:      draft.Owner,
+			Repo:       draft.Repo,
+			Number:     draft.Number,
+			Draft:      publication,
+			Drop:       drop,
+			CommentIDs: commentIDs,
+			BodySuffix: publishMarker(intent.ID),
 		})
+		if len(pub.Quarantined) > 0 {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("degraded %d inline comment(s) to the review body after GitHub 422 validation failure", len(pub.Quarantined)))
+		}
+		if pub.Primary.ID > 0 && err != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("could not post all inline comment batches: %v", err))
+			err = nil
+		}
+		posted := pub.Primary
+		if err == nil {
+			postedFindings = pub.Posted
+			skippedFindings = pub.Skipped
+			expectedComments = pub.PostedComments
+			for _, r := range pub.Reviews {
+				if r.ID > 0 {
+					postedReviewIDs = append(postedReviewIDs, r.ID)
+				}
+			}
+		}
 		var notSent *gh.ReviewNotSentError
 		result.ReviewAttempted = !errors.As(err, &notSent)
 		var apiErr *gh.APIError
@@ -1221,18 +1247,30 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	}
 	postedCommentIDs := map[string]int64{}
 	var commentsErr error
-	if len(comments) != 0 {
+	if len(expectedComments) != 0 {
+		if len(postedReviewIDs) == 0 && record.ReviewID > 0 {
+			postedReviewIDs = []int64{record.ReviewID}
+		}
+		allowedReviews := make(map[int64]bool, len(postedReviewIDs))
 		var reviewComments []gh.PullComment
-		reviewComments, commentsErr = client.ListReviewComments(ctx, draft.Owner, draft.Repo, draft.Number, record.ReviewID)
-		expectedIDs := make(map[string]bool, len(comments))
-		for _, expected := range comments {
+		for _, reviewID := range postedReviewIDs {
+			allowedReviews[reviewID] = true
+			batchComments, listErr := client.ListReviewComments(ctx, draft.Owner, draft.Repo, draft.Number, reviewID)
+			reviewComments = append(reviewComments, batchComments...)
+			if listErr != nil {
+				commentsErr = listErr
+				break
+			}
+		}
+		expectedIDs := make(map[string]bool, len(expectedComments))
+		for _, expected := range expectedComments {
 			if id, ok := sink.ParseFindingMetadata(expected.Body); ok {
 				expectedIDs[id] = true
 			}
 		}
 		publisherID := record.PublisherID
 		for _, comment := range reviewComments {
-			if comment.ID <= 0 || comment.InReplyToID != 0 || (comment.ReviewID != 0 && comment.ReviewID != record.ReviewID) {
+			if comment.ID <= 0 || comment.InReplyToID != 0 || (comment.ReviewID != 0 && !allowedReviews[comment.ReviewID]) {
 				continue
 			}
 			id, ok := sink.ParseFindingMetadata(comment.Body)
@@ -1253,7 +1291,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			postedCommentIDs[id] = comment.ID
 		}
 		if commentsErr == nil {
-			for _, expected := range comments {
+			for _, expected := range expectedComments {
 				id, ok := sink.ParseFindingMetadata(expected.Body)
 				if !ok || postedCommentIDs[id] == 0 {
 					commentsErr = errors.New("not all posted inline comments are available")

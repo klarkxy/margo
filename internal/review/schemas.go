@@ -23,6 +23,7 @@ const findingsItemsJSON = `{
           "path": { "type": "string" },
           "start_line": { "type": "integer", "minimum": 1 },
           "end_line": { "type": "integer", "minimum": 1 },
+          "existing_code": { "type": "string" },
           "title": { "type": "string" },
           "scenario": { "type": "string" },
           "evidence": {

@@ -567,13 +567,19 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 	}
 	_ = artifacts.WriteDebugJSON("candidates.json", candidates)
+	readCtx, cancelRead := context.WithTimeout(parent, 10*time.Second)
+	defer cancelRead()
+	readHead := func(path string) (string, bool) {
+		return env.ReadHeadContent(readCtx, path)
+	}
 	var anchored []finding.Finding
 	for _, c := range candidates {
 		f := finding.CandidateToFinding(c)
+		finding.ResolveLocation(&f, anchorSet, readHead)
 		finding.Anchor(&f, anchorSet)
 		anchored = append(anchored, f)
 	}
-	result.Findings = finding.FilterKnown(finding.Dedupe(anchored), opts.Input.Known)
+	result.Findings = finding.FilterKnownWithDiff(finding.Dedupe(anchored), opts.Input.Known, opts.Input.Diff, opts.Input.Anchor)
 	uniquifyFindingIDs(result.Findings)
 	for i := range result.Findings {
 		finding.Anchor(&result.Findings[i], anchorSet)

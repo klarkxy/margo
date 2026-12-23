@@ -113,40 +113,46 @@ type Ref struct {
 }
 
 type Finding struct {
-	ID        string   `json:"id"`
-	Kind      Kind     `json:"kind"`
-	Severity  Severity `json:"severity"`
-	Path      string   `json:"path"`
-	StartLine int      `json:"start_line"`
-	EndLine   int      `json:"end_line"`
-	Title     string   `json:"title"`
-	Scenario  string   `json:"scenario"`
-	Evidence  []Ref    `json:"evidence"`
-	Example   string   `json:"example,omitempty"`
-	Fix       string   `json:"fix,omitempty"`
-	Status    string   `json:"status"`
-	Inline    bool     `json:"inline"`
+	ID           string   `json:"id"`
+	Kind         Kind     `json:"kind"`
+	Severity     Severity `json:"severity"`
+	Path         string   `json:"path"`
+	StartLine    int      `json:"start_line"`
+	EndLine      int      `json:"end_line"`
+	ExistingCode string   `json:"existing_code,omitempty"`
+	Title        string   `json:"title"`
+	Scenario     string   `json:"scenario"`
+	Evidence     []Ref    `json:"evidence"`
+	Example      string   `json:"example,omitempty"`
+	Fix          string   `json:"fix,omitempty"`
+	Status       string   `json:"status"`
+	Inline       bool     `json:"inline"`
 
 	rawStartLine int
 }
 
 type Candidate struct {
-	ID        string   `json:"id"`
-	Kind      Kind     `json:"kind"`
-	Severity  Severity `json:"severity"`
-	Path      string   `json:"path"`
-	StartLine int      `json:"start_line"`
-	EndLine   int      `json:"end_line"`
-	Title     string   `json:"title"`
-	Scenario  string   `json:"scenario"`
-	Evidence  []Ref    `json:"evidence"`
-	Example   string   `json:"example"`
-	Fix       string   `json:"fix"`
-	Group     int      `json:"-"`
+	ID           string   `json:"id"`
+	Kind         Kind     `json:"kind"`
+	Severity     Severity `json:"severity"`
+	Path         string   `json:"path"`
+	StartLine    int      `json:"start_line"`
+	EndLine      int      `json:"end_line"`
+	ExistingCode string   `json:"existing_code,omitempty"`
+	Title        string   `json:"title"`
+	Scenario     string   `json:"scenario"`
+	Evidence     []Ref    `json:"evidence"`
+	Example      string   `json:"example"`
+	Fix          string   `json:"fix"`
+	Group        int      `json:"-"`
 }
 
 func NormalizeTitle(s string) string {
 	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+}
+
+func NormalizeCode(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func Fingerprint(kind Kind, path, title string) string {
@@ -154,20 +160,33 @@ func Fingerprint(kind Kind, path, title string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
+// CodeFingerprint returns a drift-resilient secondary fingerprint derived from
+// kind, path, and whitespace-normalized existing_code. Returns "" when
+// existingCode contains no non-whitespace characters.
+func CodeFingerprint(kind Kind, path, existingCode string) string {
+	norm := NormalizeCode(existingCode)
+	if norm == "" {
+		return ""
+	}
+	sum := sha1.Sum([]byte(string(kind) + "\x00" + path + "\x00" + norm))
+	return hex.EncodeToString(sum[:])[:12]
+}
+
 func CandidateToFinding(c Candidate) Finding {
 	return Finding{
-		ID:        Fingerprint(c.Kind, c.Path, c.Title),
-		Kind:      c.Kind,
-		Severity:  c.Severity,
-		Path:      c.Path,
-		StartLine: c.StartLine,
-		EndLine:   c.EndLine,
-		Title:     c.Title,
-		Scenario:  c.Scenario,
-		Evidence:  append([]Ref(nil), c.Evidence...),
-		Example:   c.Example,
-		Fix:       c.Fix,
-		Status:    "open",
+		ID:           Fingerprint(c.Kind, c.Path, c.Title),
+		Kind:         c.Kind,
+		Severity:     c.Severity,
+		Path:         c.Path,
+		StartLine:    c.StartLine,
+		EndLine:      c.EndLine,
+		ExistingCode: c.ExistingCode,
+		Title:        c.Title,
+		Scenario:     c.Scenario,
+		Evidence:     append([]Ref(nil), c.Evidence...),
+		Example:      c.Example,
+		Fix:          c.Fix,
+		Status:       "open",
 	}
 }
 
@@ -272,6 +291,7 @@ func mergeSeparateAnchors(a, b Finding) Finding {
 	if b.Inline && !a.Inline {
 		related = append(related, relatedAnchor(a))
 		a.Path, a.StartLine, a.EndLine, a.Inline = b.Path, b.StartLine, b.EndLine, b.Inline
+		a.ExistingCode = b.ExistingCode
 		a.rawStartLine = b.rawStartLine
 	}
 	for _, ref := range related {
@@ -312,6 +332,11 @@ func mergeFindings(a, b Finding) Finding {
 		a.Scenario = b.Scenario
 		a.Example = b.Example
 		a.Fix = b.Fix
+		if b.ExistingCode != "" {
+			a.ExistingCode = b.ExistingCode
+		}
+	} else if a.ExistingCode == "" && b.ExistingCode != "" {
+		a.ExistingCode = b.ExistingCode
 	}
 	extendAnchor(&a, b)
 	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
@@ -462,22 +487,90 @@ func BaseID(id string) string {
 	return id[:i]
 }
 
+// RenameMap builds an old-path -> new-path mapping from one or more diff sets.
+func RenameMap(sets ...*diff.Set) map[string]string {
+	var renames map[string]string
+	for _, set := range sets {
+		if set == nil {
+			continue
+		}
+		for _, f := range set.Files {
+			if f == nil || f.Status != diff.StatusRenamed || f.OldPath == "" || f.Path == "" || f.OldPath == f.Path {
+				continue
+			}
+			if renames == nil {
+				renames = make(map[string]string)
+			}
+			renames[f.OldPath] = f.Path
+		}
+	}
+	return renames
+}
+
+// resolveRenamePath maps a prior finding's path forward through renames toward
+// HEAD, stopping cleanly before any cycle (for example a <-> b file swaps).
+func resolveRenamePath(path string, renames map[string]string) string {
+	if path == "" || len(renames) == 0 {
+		return path
+	}
+	cur := path
+	visited := map[string]bool{cur: true}
+	for {
+		next, ok := renames[cur]
+		if !ok || next == "" || visited[next] {
+			break
+		}
+		visited[next] = true
+		cur = next
+	}
+	return cur
+}
+
 func FilterKnown(found, known []Finding) []Finding {
+	return FilterKnownWithRenames(found, known, nil)
+}
+
+func FilterKnownWithDiff(found, known []Finding, sets ...*diff.Set) []Finding {
+	return FilterKnownWithRenames(found, known, RenameMap(sets...))
+}
+
+func FilterKnownWithRenames(found, known []Finding, renames map[string]string) []Finding {
 	if len(known) == 0 {
 		return found
 	}
+	knownBaseIDs := make(map[string]bool, len(known))
+	knownCodeKeys := make(map[string]bool, len(known))
+	var knownRenamedTitleKeys map[string]bool
+	if len(renames) > 0 {
+		knownRenamedTitleKeys = make(map[string]bool, len(known))
+	}
+	for _, b := range known {
+		if id := BaseID(b.ID); id != "" {
+			knownBaseIDs[id] = true
+		}
+		mapped := resolveRenamePath(b.Path, renames)
+		if key := CodeFingerprint(b.Kind, mapped, b.ExistingCode); key != "" {
+			knownCodeKeys[key] = true
+		}
+		if knownRenamedTitleKeys != nil && b.Kind != "" && mapped != "" && b.Title != "" {
+			knownRenamedTitleKeys[Fingerprint(b.Kind, mapped, b.Title)] = true
+		}
+	}
 	out := found[:0]
 	for _, a := range found {
-		duplicate := false
-		for _, b := range known {
-			if BaseID(a.ID) == BaseID(b.ID) {
-				duplicate = true
-				break
-			}
+		if id := BaseID(a.ID); id != "" && knownBaseIDs[id] {
+			continue
 		}
-		if !duplicate {
-			out = append(out, a)
+		// Found findings are already at HEAD paths; compare directly against
+		// forward-mapped known paths.
+		if key := CodeFingerprint(a.Kind, a.Path, a.ExistingCode); key != "" && knownCodeKeys[key] {
+			continue
 		}
+		if knownRenamedTitleKeys != nil && a.Kind != "" && a.Path != "" && a.Title != "" &&
+			knownRenamedTitleKeys[Fingerprint(a.Kind, a.Path, a.Title)] {
+			continue
+		}
+		out = append(out, a)
 	}
 	return out
 }
