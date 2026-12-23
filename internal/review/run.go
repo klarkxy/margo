@@ -93,8 +93,41 @@ type Result struct {
 	LogDir               string
 	Duration             time.Duration
 	IncompleteDirections []string
+	Warnings             []string
 	Rechecks             []finding.Recheck
 	TimedOut             bool
+}
+
+func markTimeoutStop(report *AgentReport, err error) {
+	if errors.Is(err, ErrReviewTimeout) && report.Stats.StopReason == agent.StopReasonNone {
+		report.Stats.StopReason = agent.StopReasonDeadline
+	}
+}
+
+func truncationWarnings(agents []AgentReport) []string {
+	var warnings []string
+	for _, a := range agents {
+		if a.Kind != "reviewer" && a.Kind != "recheck" {
+			continue
+		}
+		if !a.Stats.LimitReminderFired && a.Stats.StopReason == agent.StopReasonNone {
+			continue
+		}
+		reason := a.Stats.StopReason.Description()
+		if reason == "" {
+			reason = "budget limit"
+		}
+		label := a.Name
+		if a.Direction != "" {
+			label = fmt.Sprintf("%s (%s)", a.Name, a.Direction)
+		}
+		if a.Failed {
+			warnings = append(warnings, fmt.Sprintf("%s stopped at %s before completing; review coverage may be incomplete.", label, reason))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("%s reached %s and wrapped up early; review coverage may be incomplete.", label, reason))
+		}
+	}
+	return warnings
 }
 
 type reviewerOutcome struct {
@@ -218,19 +251,24 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.UsageByAgent[name] = usage
 		}, nil)
 		result.Agents = []AgentReport{out.report}
+		result.Warnings = truncationWarnings(result.Agents)
 		result.Rechecks = out.rechecks
 		result.Duration = time.Since(started)
 		result.TimedOut = budgetFired()
 		if out.failure != nil {
 			result.Failures = []Failure{*out.failure}
 		}
+		if len(result.Failures) > 0 || artifacts.Debug {
+			_ = artifacts.WriteJSON("failures.json", result.Failures)
+		}
+		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
 		return result, out.err
 	}
 	common := BuildCommon(opts.Input, opts.Language)
 	if status.Enabled {
 		common.System += "\n\n" + template("ptc.md")
 	}
-	groups, droppedGroups := plan.Capped(opts.Input.Diff.Reviewed(), plan.DefaultGroupDiffBudget, fullDiffCap, opts.MaxGroups)
+	groups, droppedGroups := reviewGroups(opts.Input.Diff.Reviewed(), common, opts.MaxGroups)
 	fastPath := shouldUseFastPath(opts, common)
 	if fastPath && len(groups) > 1 {
 		var items []plan.Item
@@ -266,7 +304,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			outputs.Close()
 		}
 	}()
-	env := tools.Env{Discussions: opts.Discussions, Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
+	env := tools.Env{Discussions: opts.Discussions, Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths(), Diff: opts.Input.Diff}.WithReadCache()
 	if common.FullDiff {
 		env.VisibleHead = visibleDiffLines(opts.Input.Diff.Reviewed(), nil)
 	}
@@ -357,7 +395,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var surveyRes agent.Result
 		var surveyReport AgentReport
 		var surveyRestored bool
-		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.Language); surveyRestored {
+		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.Input, opts.Language); surveyRestored {
 			result.Agents = append(result.Agents, surveyReport)
 		} else {
 			progress("survey")
@@ -503,6 +541,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.Agents = append(result.Agents, report)
 		}
 	}
+	result.Warnings = truncationWarnings(result.Agents)
 	writeFailures := func() {
 		if len(result.Failures) > 0 || artifacts.Debug {
 			_ = artifacts.WriteJSON("failures.json", result.Failures)
@@ -703,6 +742,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 			out.failure = &Failure{Agent: "recheck", Error: text}
 			report.Failed = true
 			report.Stats.Failed = true
+			markTimeoutStop(&report, err)
 			report.Error = text
 		}
 		out.report = report
@@ -728,22 +768,23 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 	fileReader.head = opts.Input.Head
 	fileReader.seedFromResumedTurnCheckpoint(ctx, resume)
 	cfg := agent.RunConfig{
-		Model:           slot.Model,
-		CheckpointModel: slot.Name,
-		Effort:          slot.Effort,
-		SessionID:       opts.sessionID,
-		System:          common.System,
-		Tools:           toolset,
-		Finish:          jsonFinish(rechecksSchema(), logger),
-		RetryFinish:     validateRebuttals,
-		OnReadPage:      fileReader.recordPage,
-		MaxTurns:        60,
-		ContextWindow:   slot.ContextWindow,
-		IdleTimeout:     slot.IdleTimeout,
-		Logger:          logger,
-		History:         history,
-		Resume:          resume,
-		OnCheckpoint:    onCheckpoint,
+		Model:                         slot.Model,
+		CheckpointModel:               slot.Name,
+		Effort:                        slot.Effort,
+		SessionID:                     opts.sessionID,
+		System:                        common.System,
+		Tools:                         toolset,
+		Finish:                        jsonFinish(rechecksSchema(), logger),
+		RetryFinish:                   validateRebuttals,
+		OnReadPage:                    fileReader.recordPage,
+		MaxTurns:                      60,
+		ContextWindow:                 slot.ContextWindow,
+		TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
+		IdleTimeout:                   slot.IdleTimeout,
+		Logger:                        logger,
+		History:                       history,
+		Resume:                        resume,
+		OnCheckpoint:                  onCheckpoint,
 	}
 	task := RecheckTask(prior, opts.Language)
 	if opts.TargetOnly {
@@ -1008,36 +1049,49 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return agent.Result{}, report, err
 	}
 	defer release()
+	// Survey caps its own ContextWindow at half the real window so forked
+	// planner and direction reviewers inherit a compact prefix (<=45% of real
+	// window). Pass the unhalved model window to the summarizer and calibrate
+	// compaction to 75%/85% of the survey budget (37.5%/42.5% of real window)
+	// so Survey avoids premature 30% triggers while still compacting before
+	// the 90% (45% real) limit reminder.
 	contextWindow := opts.ContextWindow
 	if contextWindow > 0 {
 		contextWindow /= 2
 	}
-	resume, onCheckpoint := cp.agentHooks("survey", 0, opts.checkpointEndpoint())
+	surveyEndpoint := opts.checkpointEndpoint()
+	resume, onCheckpoint := cp.agentHooks("survey", 0, surveyEndpoint)
 	cfg := agent.RunConfig{
-		Model:           opts.Model,
-		CheckpointModel: opts.checkpointEndpoint(),
-		Effort:          opts.Effort,
-		SessionID:       opts.sessionID,
-		System:          common.System,
-		Tools:           toolset,
-		MaxTurns:        60,
-		ContextWindow:   contextWindow,
-		IdleTimeout:     opts.IdleTimeout,
-		Logger:          logger,
-		Resume:          resume,
-		OnCheckpoint:    onCheckpoint,
+		Model:                         opts.Model,
+		CheckpointModel:               surveyEndpoint,
+		Effort:                        opts.Effort,
+		SessionID:                     opts.sessionID,
+		System:                        common.System,
+		Tools:                         toolset,
+		MaxTurns:                      60,
+		ContextWindow:                 contextWindow,
+		CompactionModelWindow:         opts.ContextWindow,
+		CompactionSoftRatio:           0.75,
+		CompactionHardRatio:           0.85,
+		TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(surveyEndpoint) },
+		IdleTimeout:                   opts.IdleTimeout,
+		Logger:                        logger,
+		Resume:                        resume,
+		OnCheckpoint:                  onCheckpoint,
 	}
-	res, err := opts.runAgent(ctx, cp, "survey", opts.Client, cfg, surveyInitialParts(common, SurveyTask(opts.Language)))
+	res, err := opts.runAgent(ctx, cp, "survey", opts.Client, cfg, surveyInitialParts(common, surveyTaskWithHints(common.changeHintsFor(opts.Input), opts.Language)))
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 	}
 	return res, report, err
@@ -1056,35 +1110,39 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, nil, report, err
 	}
 	defer release()
-	resume, onCheckpoint := cp.agentHooks("planner", len(survey.Messages), opts.checkpointEndpoint())
+	plannerEndpoint := opts.checkpointEndpoint()
+	resume, onCheckpoint := cp.agentHooks("planner", len(survey.Messages), plannerEndpoint)
 	cfg := agent.RunConfig{
-		Model:           opts.Model,
-		CheckpointModel: opts.checkpointEndpoint(),
-		Effort:          opts.Effort,
-		SessionID:       opts.sessionID,
-		System:          common.System,
-		Tools:           toolset,
-		MaxTurns:        3,
-		ContextWindow:   opts.ContextWindow,
-		IdleTimeout:     opts.IdleTimeout,
-		Logger:          logger,
-		History:         survey.Messages,
-		Resume:          resume,
-		OnCheckpoint:    onCheckpoint,
-		OnFirstResponse: onFirstResponse,
-		Finish:          directionsFinish(logger),
+		Model:                         opts.Model,
+		CheckpointModel:               plannerEndpoint,
+		Effort:                        opts.Effort,
+		SessionID:                     opts.sessionID,
+		System:                        common.System,
+		Tools:                         toolset,
+		MaxTurns:                      3,
+		ContextWindow:                 opts.ContextWindow,
+		TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(plannerEndpoint) },
+		IdleTimeout:                   opts.IdleTimeout,
+		Logger:                        logger,
+		History:                       survey.Messages,
+		Resume:                        resume,
+		OnCheckpoint:                  onCheckpoint,
+		OnFirstResponse:               onFirstResponse,
+		Finish:                        directionsFinish(logger),
 	}
-	res, err := opts.runAgent(ctx, cp, "planner", opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: PlanTask(opts.Input, opts.Language)}})
+	res, err := opts.runAgent(ctx, cp, "planner", opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithHints(opts.Input, common.changeHintsFor(opts.Input), opts.Language)}})
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
 	if err != nil {
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, nil, report, err
 	}
@@ -1140,6 +1198,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				text := llm.SanitizeErrorText(err.Error())
 				reports[i].Failed = true
 				reports[i].Stats.Failed = true
+				markTimeoutStop(&reports[i], err)
 				reports[i].Error = text
 				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: text}
 				errs[i] = err
@@ -1164,20 +1223,21 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				resume, onCheckpoint = cp.agentHooks(name, len(history), slot.Name)
 			}
 			cfg := agent.RunConfig{
-				Model:           slot.Model,
-				CheckpointModel: slot.Name,
-				Effort:          slot.Effort,
-				SessionID:       opts.sessionID,
-				System:          common.System,
-				Tools:           toolset,
-				Finish:          jsonFinish(findingsSchema(), logger),
-				MaxTurns:        60,
-				ContextWindow:   slot.ContextWindow,
-				IdleTimeout:     slot.IdleTimeout,
-				Logger:          logger,
-				History:         history,
-				Resume:          resume,
-				OnCheckpoint:    onCheckpoint,
+				Model:                         slot.Model,
+				CheckpointModel:               slot.Name,
+				Effort:                        slot.Effort,
+				SessionID:                     opts.sessionID,
+				System:                        common.System,
+				Tools:                         toolset,
+				Finish:                        jsonFinish(findingsSchema(), logger),
+				MaxTurns:                      60,
+				ContextWindow:                 slot.ContextWindow,
+				TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
+				IdleTimeout:                   slot.IdleTimeout,
+				Logger:                        logger,
+				History:                       history,
+				Resume:                        resume,
+				OnCheckpoint:                  onCheckpoint,
 			}
 			initial := []llm.Part{{Kind: llm.PartText, Text: DirectionTask(directions, k, opts.Language)}}
 			res, err := opts.runAgent(ctx, cp, name, slot.Client, cfg, initial)
@@ -1265,6 +1325,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			text := llm.SanitizeErrorText(err.Error())
 			reports[i].Failed = true
 			reports[i].Stats.Failed = true
+			markTimeoutStop(&reports[i], err)
 			reports[i].Error = text
 			failures[i] = Failure{Agent: name, Group: group.Index, Files: files, Error: text}
 			errs[i] = err
@@ -1298,20 +1359,21 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		}
 		resume, onCheckpoint := cp.agentHooks(name, 0, slot.Name)
 		cfg := agent.RunConfig{
-			Model:           slot.Model,
-			CheckpointModel: slot.Name,
-			Effort:          slot.Effort,
-			SessionID:       opts.sessionID,
-			System:          common.System,
-			Tools:           toolset,
-			Finish:          jsonFinish(schema, logger),
-			MaxTurns:        60,
-			ContextWindow:   slot.ContextWindow,
-			IdleTimeout:     slot.IdleTimeout,
-			Logger:          logger,
-			Resume:          resume,
-			OnCheckpoint:    onCheckpoint,
-			OnFirstResponse: firstResponse,
+			Model:                         slot.Model,
+			CheckpointModel:               slot.Name,
+			Effort:                        slot.Effort,
+			SessionID:                     opts.sessionID,
+			System:                        common.System,
+			Tools:                         toolset,
+			Finish:                        jsonFinish(schema, logger),
+			MaxTurns:                      60,
+			ContextWindow:                 slot.ContextWindow,
+			TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
+			IdleTimeout:                   slot.IdleTimeout,
+			Logger:                        logger,
+			Resume:                        resume,
+			OnCheckpoint:                  onCheckpoint,
+			OnFirstResponse:               firstResponse,
 		}
 		res, err := opts.runAgent(ctx, cp, name, slot.Client, cfg, initialParts(common, task))
 		reports[i].Stats = res.Stats

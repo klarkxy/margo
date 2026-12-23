@@ -1120,7 +1120,7 @@ func (m *Model) publishDialog(c *ui.Context) {
 					})
 
 				if err := m.ActionError(); err != nil {
-					ui.Text(c, firstLine(err.Error())).FontSize(13).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
+					ui.Text(c, m.formatActionError(err)).FontSize(13).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
 				}
 				id, url, warnings := m.publishDialogFeedback(confirm)
 				m.reviewReceiptLink(c, id, url)

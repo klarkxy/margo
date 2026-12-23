@@ -577,6 +577,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		Excluded:             excluded,
 		LogDir:               result.LogDir,
 		IncompleteDirections: result.IncompleteDirections,
+		Warnings:             result.Warnings,
 		Since:                input.Since,
 		FullReason:           input.FullReason,
 		Rechecks:             result.Rechecks,

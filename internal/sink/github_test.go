@@ -353,6 +353,31 @@ func TestGitHubReviewIncompleteDirectionsLabels(t *testing.T) {
 	}
 }
 
+func TestGitHubReviewWarningsLabels(t *testing.T) {
+	warn := "reviewer-d1 (1. auth) reached turn limit and wrapped up early; review coverage may be incomplete."
+	for _, tc := range []struct {
+		language string
+		heading  string
+	}{
+		{language: "zh", heading: "## 警告"},
+		{language: "ja", heading: "## 警告"},
+		{language: "en", heading: "## Warnings"},
+	} {
+		d := githubDraft(tc.language)
+		d.Warnings = []string{warn}
+		body, _, _, _ := GitHubReview(d, nil, nil)
+		for _, part := range []string{tc.heading, "- " + warn} {
+			if !strings.Contains(body, part) {
+				t.Errorf("%s body missing %q:\n%s", tc.language, part, body)
+			}
+		}
+	}
+	cleanBody, _, _, _ := GitHubReview(githubDraft("en"), nil, nil)
+	if strings.Contains(cleanBody, "## Warnings") {
+		t.Fatalf("clean body unexpectedly included warnings section:\n%s", cleanBody)
+	}
+}
+
 func TestResolvedSinkHelpers(t *testing.T) {
 	draft := store.Draft{Language: "en", HeadSHA: "1234567890", Rechecks: []finding.Recheck{{ID: "r1", Status: finding.RecheckResolved, Title: "Fixed bug", Path: "a.go", Note: "now guarded"}}}
 	body, comments, _, _ := GitHubReview(draft, nil, nil)

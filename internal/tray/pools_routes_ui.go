@@ -1131,7 +1131,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 }
 
 func (m *Model) roleLabel(role string) string {
-	switch role {
+	switch strings.ToUpper(strings.TrimSpace(role)) {
 	case "MANNEQUIN":
 		return m.Text("roleMannequin")
 	case "OWNER":

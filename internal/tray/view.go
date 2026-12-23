@@ -2,8 +2,10 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -608,8 +610,8 @@ func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
 		case "open_pulls":
 			labels = append(labels, m.Text("pollOpenPullsFailed"))
 		}
-		if summary.FailedOwners != 0 || summary.FailedRepos != 0 || summary.SkippedRepos != 0 {
-			labels = append(labels, fmt.Sprintf(m.Text("pollAffected"), summary.FailedOwners, summary.FailedRepos, summary.SkippedRepos))
+		if affected := m.pollAffectedLabel(summary); affected != "" {
+			labels = append(labels, affected)
 		}
 	}
 	lastSuccess := m.Text("pollNoSuccess")
@@ -617,6 +619,27 @@ func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
 		lastSuccess = fmt.Sprintf(m.Text("pollLastSuccess"), statusLocalTime(*at))
 	}
 	return append(labels, lastSuccess)
+}
+
+func (m *Model) pollAffectedLabel(summary *api.PollSummary) string {
+	if summary == nil {
+		return ""
+	}
+	var parts []string
+	add := func(n int, oneKey, manyKey string) {
+		if n <= 0 {
+			return
+		}
+		if n == 1 {
+			parts = append(parts, fmt.Sprintf(m.Text(oneKey), n))
+			return
+		}
+		parts = append(parts, fmt.Sprintf(m.Text(manyKey), n))
+	}
+	add(summary.FailedOwners, "pollFailedOwnerOne", "pollFailedOwners")
+	add(summary.FailedRepos, "pollFailedRepoOne", "pollFailedRepos")
+	add(summary.SkippedRepos, "pollSkippedRepoOne", "pollSkippedRepos")
+	return strings.Join(parts, m.Text("pollAffectedSep"))
 }
 
 func hideStartupProbeErrors(offlineLabel string) bool {
@@ -642,6 +665,212 @@ func (m *Model) invalidModelSelectionNotice() string {
 	return fmt.Sprintf(m.Text("invalidModelSelection"), selection, provider)
 }
 
+func isHexToken(s string) bool {
+	if len(s) < 7 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseDraftIDRef(draftID string) (string, int, bool) {
+	id := strings.TrimSpace(draftID)
+	if id == "" || isReplyDraftID(id) {
+		return "", 0, false
+	}
+	parts := strings.Split(id, "-")
+	if len(parts) >= 4 && isPositiveDigits(parts[len(parts)-1]) && isHexToken(parts[len(parts)-2]) && isPositiveDigits(parts[len(parts)-3]) {
+		repo := strings.Join(parts[:len(parts)-3], "-")
+		num, err := strconv.Atoi(parts[len(parts)-3])
+		if err == nil && repo != "" && num > 0 {
+			return repo, num, true
+		}
+	}
+	if len(parts) >= 3 && isHexToken(parts[len(parts)-1]) && isPositiveDigits(parts[len(parts)-2]) {
+		repo := strings.Join(parts[:len(parts)-2], "-")
+		num, err := strconv.Atoi(parts[len(parts)-2])
+		if err == nil && repo != "" && num > 0 {
+			return repo, num, true
+		}
+	}
+	return "", 0, false
+}
+
+func trimDraftIDToken(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "draft ")
+	s = strings.TrimSpace(s)
+	s = strings.Trim(s, `"'`)
+	if end := strings.IndexAny(s, `;:, "'`+"\t\r\n()[]"); end >= 0 {
+		s = s[:end]
+	}
+	return strings.TrimSpace(s)
+}
+
+func extractQuotedDraftID(msg string) string {
+	lower := strings.ToLower(msg)
+	const prefix = `draft "`
+	idx := strings.Index(lower, prefix)
+	if idx < 0 {
+		return ""
+	}
+	rest := msg[idx+len(prefix):]
+	end := strings.IndexByte(rest, '"')
+	if end <= 0 {
+		return ""
+	}
+	return strings.TrimSpace(rest[:end])
+}
+
+func extractTrailingDraftID(msg, marker string) string {
+	lower := strings.ToLower(msg)
+	idx := strings.Index(lower, marker)
+	if idx < 0 {
+		return ""
+	}
+	after := strings.TrimSpace(msg[idx+len(marker):])
+	if !strings.HasPrefix(after, ":") {
+		return ""
+	}
+	return trimDraftIDToken(strings.TrimPrefix(after, ":"))
+}
+
+func extractReconcileDraftID(msg string) string {
+	lower := strings.ToLower(msg)
+	const marker = "draft publication needs reconciliation"
+	idx := strings.Index(lower, marker)
+	if idx < 0 {
+		idx = strings.Index(lower, "needs reconciliation")
+		if idx < 0 {
+			return ""
+		}
+	}
+	if id := extractTrailingDraftID(msg, marker); id != "" {
+		return id
+	}
+	if idx > 0 {
+		prefix := strings.TrimSpace(msg[:idx])
+		if strings.HasSuffix(prefix, ":") {
+			prefix = strings.TrimSpace(strings.TrimSuffix(prefix, ":"))
+			if lastColon := strings.LastIndex(prefix, ":"); lastColon >= 0 {
+				prefix = strings.TrimSpace(prefix[lastColon+1:])
+			}
+			if id := trimDraftIDToken(prefix); id != "" && !strings.ContainsAny(id, " \t") {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func (m *Model) resolveDraftPRRef(draftID string) string {
+	draftID = strings.TrimSpace(draftID)
+	if draftID == "" {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, d := range m.drafts {
+		if strings.EqualFold(d.ID, draftID) && d.Owner != "" && d.Repo != "" && d.Number > 0 {
+			return prRef(d.Owner+"/"+d.Repo, d.Number)
+		}
+	}
+	if d, ok := m.fullDrafts[draftID]; ok && d.Owner != "" && d.Repo != "" && d.Number > 0 {
+		return prRef(d.Owner+"/"+d.Repo, d.Number)
+	}
+	for _, a := range m.attempts {
+		if strings.EqualFold(a.DraftID, draftID) {
+			if repo, num := attemptPRParts(a); repo != "" && num > 0 {
+				return prRef(repo, num)
+			}
+		}
+	}
+	for _, c := range []*publishConfirmation{m.confirmation, m.posting} {
+		if c != nil && strings.EqualFold(c.draftID, draftID) && c.repo != "" && c.number > 0 {
+			return prRef(c.repo, c.number)
+		}
+	}
+	if m.discardPrompt != nil && strings.EqualFold(m.discardPrompt.draftID, draftID) && m.discardPrompt.target != "" {
+		return m.discardPrompt.target
+	}
+	if repoPart, num, ok := parseDraftIDRef(draftID); ok {
+		var matched string
+		for _, pr := range m.prs {
+			if strings.EqualFold(pr.Key.Repo, repoPart) && pr.Key.Number == num {
+				if matched != "" && !strings.EqualFold(matched, pr.Key.String()) {
+					matched = ""
+					break
+				}
+				matched = pr.Key.String()
+			}
+		}
+		if matched != "" {
+			return matched
+		}
+		return prRef(repoPart, num)
+	}
+	return ""
+}
+
+func (m *Model) formatActionError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := firstLine(err.Error())
+	lower := strings.ToLower(msg)
+	var pending *store.PublishPendingError
+	if errors.As(err, &pending) || errors.Is(err, store.ErrPublishPending) ||
+		strings.Contains(lower, "draft publication needs reconciliation") ||
+		strings.Contains(lower, "needs reconciliation") {
+		draftID := ""
+		if pending != nil {
+			draftID = pending.DraftID
+		}
+		if draftID == "" {
+			draftID = extractReconcileDraftID(msg)
+		}
+		if ref := m.resolveDraftPRRef(draftID); ref != "" {
+			return fmt.Sprintf(m.Text("errReconcileTarget"), ref)
+		}
+		return m.Text("errReconcileGeneric")
+	}
+	if errors.Is(err, store.ErrRecheckPending) || strings.Contains(lower, "draft is waiting for rechecks") {
+		draftID := extractTrailingDraftID(msg, "draft is waiting for rechecks")
+		if ref := m.resolveDraftPRRef(draftID); ref != "" {
+			return fmt.Sprintf(m.Text("errRecheckPendingTarget"), ref)
+		}
+		return m.Text("errRecheckPending")
+	}
+	if errors.Is(err, store.ErrDraftBusy) || strings.Contains(lower, "draft is being posted") {
+		return m.Text("errDraftBusy")
+	}
+	if errors.Is(err, store.ErrDraftPosted) || strings.Contains(lower, "draft already posted") || strings.Contains(lower, "has already been posted") {
+		draftID := extractQuotedDraftID(msg)
+		if ref := m.resolveDraftPRRef(draftID); ref != "" {
+			return fmt.Sprintf(m.Text("errDraftAlreadyPostedTarget"), ref)
+		}
+		return m.Text("errDraftAlreadyPosted")
+	}
+	if errors.Is(err, store.ErrDraftNotOpen) || strings.Contains(lower, "draft is not open") {
+		return m.Text("publishClosed")
+	}
+	if strings.Contains(lower, "draft is stale") {
+		return m.Text("errDraftStale")
+	}
+	if errors.Is(err, store.ErrDraftNotFound) || strings.Contains(lower, "draft not found") {
+		return m.Text("errDraftNotFound")
+	}
+	if strings.Contains(lower, "publish intent changed") {
+		return m.Text("errPublishIntentStale")
+	}
+	return msg
+}
+
 func (m *Model) statusBarError(offlineLabel string, lastErr error) string {
 	if !(m.ActivePage() == PageConfig && m.ConfigSubPage() == ConfigSubModel) {
 		if notice := m.invalidModelSelectionNotice(); notice != "" {
@@ -652,10 +881,10 @@ func (m *Model) statusBarError(offlineLabel string, lastErr error) string {
 		return m.Text("serviceStartHelp")
 	}
 	if err := m.ActionError(); err != nil {
-		return firstLine(err.Error())
+		return m.formatActionError(err)
 	}
 	if lastErr != nil && !hideStartupProbeErrors(offlineLabel) {
-		return firstLine(lastErr.Error())
+		return m.formatActionError(lastErr)
 	}
 	return ""
 }
@@ -1136,12 +1365,13 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 	return filtered
 }
 
-func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, _ map[string]bool) {
+func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, drafts []store.DraftSummary) {
 	m.runHealth(c, prs)
 	page := m.historySnapshot()
 	if len(page.rows) > 0 {
 		attempts = page.rows
 	}
+	draftByID, draftByPR := indexDraftSummaries(drafts)
 	current := make([]engine.PRView, 0, len(prs))
 	titles := make(map[string]string, len(prs))
 	for _, pr := range prs {
@@ -1167,6 +1397,7 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 		uiSegmentedCompact(c, &m.queueFilter, []string{
 			m.Text("qAllJobs"), m.Text("filterActive"), m.Text("filterError"), m.Text("qDone"),
 		}, "wb-queue-filter")
+		sortQueuePRs(current, m.queueFilter, draftByID, draftByPR)
 	}
 
 	reviewable := map[string]bool{}
@@ -1206,7 +1437,7 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 						latest := queueLatest(pr)
 						selected = latest != nil && latest.ID == m.selectedAttempt.ID
 					}
-					m.queuePRCard(c, pr, reviewable[key], selected)
+					m.queuePRCardWithDrafts(c, pr, reviewable[key], selected, draftByID, draftByPR)
 					shown++
 				}
 			}

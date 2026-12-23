@@ -534,15 +534,20 @@ func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input
 
 func propagateSensitiveExclusions(dst, src *diff.Set, includeMissing bool) {
 	excluded := make(map[string]*diff.File)
+	sensitiveNames := make(map[string]bool)
 	for _, f := range src.Files {
 		if f.ExcludedReason == sensitivePathReason {
 			excluded[f.Path] = f
+			sensitiveNames[f.Path] = true
+			if f.OldPath != "" {
+				sensitiveNames[f.OldPath] = true
+			}
 		}
 	}
 	seen := make(map[string]bool)
 	for _, f := range dst.Files {
 		seen[f.Path] = true
-		if _, inherited := excluded[f.Path]; inherited || f.ExcludedReason == sensitivePathReason {
+		if sensitiveNames[f.Path] || (f.OldPath != "" && sensitiveNames[f.OldPath]) || f.ExcludedReason == sensitivePathReason || repopath.DeniedAny(f.Path, f.OldPath) {
 			*f = sensitiveDiffFile(f)
 		}
 	}
@@ -895,7 +900,7 @@ func rawReviewPaths(raw string) (map[rawKey]string, map[string]bool, error) {
 			move = status[0]
 		}
 		oldPaths[rawKey{path, move}] = oldPath
-		if repopath.Denied(path) || repopath.Denied(oldPath) {
+		if repopath.DeniedAny(path, oldPath) {
 			sensitivePaths[path] = true
 		}
 	}
@@ -910,21 +915,24 @@ func applyReviewPaths(set *diff.Set, oldPaths map[rawKey]string, sensitivePaths 
 	kept := set.Files[:0]
 	for _, f := range set.Files {
 		key := rawKey{path: f.Path}
-		if f.Status == diff.StatusRenamed {
+		switch f.Status {
+		case diff.StatusRenamed:
 			key.move = 'R'
+		case diff.StatusCopied:
+			key.move = 'C'
 		}
 		oldPath, ok := oldPaths[key]
 		if !ok && key.move == 0 {
 			key.move = 'C'
 			oldPath, ok = oldPaths[key]
 		}
-		if !ok || key.move == 'R' && f.OldPath != oldPath {
+		if !ok || (key.move == 'R' && f.OldPath != oldPath) || (key.move == 'C' && f.OldPath != "" && f.OldPath != oldPath) {
 			return nil, fmt.Errorf("raw path records do not match Git diff")
 		}
 		if key.move != 0 {
 			f.OldPath = oldPath
 		}
-		if sensitivePaths[f.Path] {
+		if sensitivePaths[f.Path] || repopath.DeniedAny(f.Path, f.OldPath) {
 			*f = sensitiveDiffFile(f)
 			if prev := seenSensitive[f.Path]; prev != nil {
 				if f.OldPath != "" {
@@ -1059,6 +1067,8 @@ func excludeFiles(set *diff.Set, generated map[string]bool) error {
 		switch {
 		case f.ExcludedReason != "":
 			continue
+		case repopath.DeniedAny(f.Path, f.OldPath):
+			*f = sensitiveDiffFile(f)
 		case f.Binary:
 			f.ExcludedReason = "binary"
 		case generated[f.Path] || f.Generated:

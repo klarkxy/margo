@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -102,6 +103,7 @@ type Draft struct {
 	Excluded             []DraftExcluded     `json:"excluded,omitempty"`
 	LogDir               string              `json:"log_dir,omitempty"`
 	IncompleteDirections []string            `json:"incomplete_directions,omitempty"`
+	Warnings             []string            `json:"warnings,omitempty"`
 	Posted               *PostRecord         `json:"posted,omitempty"`
 	PublishIntent        *PublishIntent      `json:"publish_intent,omitempty"`
 	RetryDrops           []string            `json:"retry_drops"`
@@ -146,8 +148,10 @@ type DraftSummary struct {
 	FindingCounts    map[string]int `json:"finding_counts,omitempty"`
 	ExcludedCount    int            `json:"excluded_count,omitempty"`
 	Incomplete       bool           `json:"incomplete,omitempty"`
+	Warnings         []string       `json:"warnings,omitempty"`
 	PostedReviewID   int64          `json:"posted_review_id,omitempty"`
 	PostedHTMLURL    string         `json:"posted_html_url,omitempty"`
+	PostedAt         time.Time      `json:"posted_at,omitempty,omitzero"`
 	PublishIntentID  string         `json:"publish_intent_id,omitempty"`
 	HasPublishIntent bool           `json:"has_publish_intent,omitempty"`
 	RetryDrops       []string       `json:"retry_drops,omitempty"`
@@ -174,6 +178,7 @@ func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 		CreatedAt:     draft.CreatedAt,
 		ExcludedCount: len(draft.Excluded),
 		Incomplete:    draft.IsIncomplete(),
+		Warnings:      slices.Clone(draft.Warnings),
 		RetryDrops:    draft.RetryDrops,
 		FullReason:    draft.FullReason,
 	}
@@ -193,6 +198,7 @@ func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 	if draft.Posted != nil {
 		sum.PostedReviewID = draft.Posted.ReviewID
 		sum.PostedHTMLURL = draft.Posted.HTMLURL
+		sum.PostedAt = draft.Posted.PostedAt
 	}
 	if draft.PublishIntent != nil {
 		sum.HasPublishIntent = true
