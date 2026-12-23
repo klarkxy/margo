@@ -22,11 +22,20 @@ const (
 )
 
 type CommonPrompts struct {
-	System     string
-	Repository string
-	Change     string
-	FullDiff   bool
-	DiffBytes  int
+	System        string
+	Repository    string
+	Change        string
+	FullDiff      bool
+	DiffBytes     int
+	ChangeHints   string
+	hintsComputed bool
+}
+
+func (c CommonPrompts) changeHintsFor(input *source.ReviewInput) string {
+	if c.hintsComputed {
+		return c.ChangeHints
+	}
+	return renderChangeHints(input)
 }
 
 func template(name string) string {
@@ -91,7 +100,15 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 		"DIFF":               diffText,
 		"KNOWN_FINDINGS":     renderKnownFindings(input.Known),
 	})
-	return CommonPrompts{System: system, Repository: repo, Change: change, FullDiff: fullInL2, DiffBytes: len(full)}
+	return CommonPrompts{
+		System:        system,
+		Repository:    repo,
+		Change:        change,
+		FullDiff:      fullInL2,
+		DiffBytes:     len(full),
+		ChangeHints:   renderChangeHints(input),
+		hintsComputed: true,
+	}
 }
 
 // Use structured hunks only. A PR description or source line can imitate
@@ -436,16 +453,70 @@ func splitPath(p string) []string {
 	return strings.Split(strings.Trim(p, "/"), "/")
 }
 
-func SurveyTask(language string) string {
-	return render(template("task-survey.md"), map[string]string{"LANGUAGE": languageName(language)})
+func SurveyTask(input *source.ReviewInput, language string) string {
+	return surveyTaskWithHints(renderChangeHints(input), language)
+}
+
+func surveyTaskWithHints(hints, language string) string {
+	return collapseBlankLines(render(template("task-survey.md"), map[string]string{
+		"LANGUAGE":     languageName(language),
+		"CHANGE_HINTS": hints,
+	}))
 }
 
 func PlanTask(input *source.ReviewInput, language string) string {
-	return render(template("task-plan.md"), map[string]string{
+	return planTaskWithHints(input, renderChangeHints(input), language)
+}
+
+func planTaskWithHints(input *source.ReviewInput, hints, language string) string {
+	return collapseBlankLines(render(template("task-plan.md"), map[string]string{
 		"LANGUAGE":                languageName(language),
 		"CHANGE_SCALE":            changeScale(input),
+		"CHANGE_HINTS":            hints,
 		"ASSESSMENT_INSTRUCTIONS": assessmentInstructions(language),
+	}))
+}
+
+func renderChangeHints(input *source.ReviewInput) string {
+	if input == nil || input.Diff == nil {
+		return ""
+	}
+	return plan.ChangeHints(input.Diff.Reviewed(), plan.DefaultHintMaxBytes)
+}
+
+func reviewGroups(files []*diff.File, common CommonPrompts, maxGroups int) (kept, dropped []plan.Group) {
+	return plan.CappedWithOptions(files, plan.Options{
+		Budget:    plan.DefaultGroupDiffBudget,
+		MaxBudget: fullDiffCap,
+		MaxGroups: maxGroups,
+		Fits:      reviewGroupFits(common.FullDiff),
 	})
+}
+
+func reviewGroupFits(fullInL2 bool) func(plan.Group, int) bool {
+	taskTpl := template("task-review.md")
+	findingsFmt := strings.TrimSpace(template("format-findings.md"))
+	const emptyNote = "If you found no problem, reply with `{\"findings\": []}`. This is a normal result."
+	return func(group plan.Group, budget int) bool {
+		var fileLines []string
+		for _, p := range group.Paths() {
+			fileLines = append(fileLines, "- "+p)
+		}
+		groupDiff := ""
+		if !fullInL2 {
+			groupDiff = "\nDiff for your group:\n\n" + group.Diff() + "\n"
+		}
+		rendered := collapseBlankLines(render(taskTpl, map[string]string{
+			"GROUP_INDEX":         "99",
+			"GROUP_COUNT":         "99",
+			"GROUP_FILES":         strings.Join(fileLines, "\n"),
+			"GROUP_DIFF":          groupDiff,
+			"ASSESSMENT_SECTION":  "",
+			"FINDINGS_FORMAT":     findingsFmt,
+			"EMPTY_FINDINGS_NOTE": emptyNote,
+		}))
+		return len(rendered) <= budget
+	}
 }
 
 func changeScale(input *source.ReviewInput) string {

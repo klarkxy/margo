@@ -34,7 +34,7 @@ func TestReviewerAndSurveyPrefixesAreByteIdentical(t *testing.T) {
 	common := BuildCommon(input, "zh")
 	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
 	reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, "zh")
-	surveyTask := SurveyTask("zh")
+	surveyTask := SurveyTask(input, "zh")
 	reviewer := initialParts(common, reviewTask)
 	survey := initialParts(common, surveyTask)
 	recheck := initialParts(common, RecheckTask(input.Prior, "zh"))
@@ -246,7 +246,7 @@ func TestPullRequestAppearsInL2AndPrefixesRemainIdentical(t *testing.T) {
 	}
 	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
 	reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, "zh")
-	surveyTask := SurveyTask("zh")
+	surveyTask := SurveyTask(input, "zh")
 	reviewer := initialParts(common, reviewTask)
 	survey := initialParts(common, surveyTask)
 	for i := 0; i < 2; i++ {
@@ -326,5 +326,110 @@ func TestPlanTaskCarriesChangeScaleAndFreeCount(t *testing.T) {
 	}
 	if !strings.Contains(task, "The count is your call") {
 		t.Fatalf("plan task does not leave the count to the planner:\n%s", task)
+	}
+}
+
+func TestChangeHintsInjectedAtTaskLevelOnlyAndPreserveL0L2CachePrefix(t *testing.T) {
+	input := &source.ReviewInput{
+		Mode: source.ModeWorktree,
+		Base: "base",
+		Diff: &diff.Set{Files: []*diff.File{
+			{
+				Path: "pkg/old_auth.go", Status: diff.StatusModified, Deleted: 1,
+				Hunks: []*diff.Hunk{{BaseStart: 1, BaseCount: 1, Lines: []diff.Line{{Kind: diff.LineRemoved, Text: "func VerifySessionToken() {}", BaseLine: 1}}}},
+			},
+			{
+				Path: "pkg/new_auth.go", Status: diff.StatusModified, Added: 1,
+				Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "func VerifySessionToken() {}", HeadLine: 1}}}},
+			},
+			{
+				Path: "config/auth.yaml", Status: diff.StatusModified, Added: 1,
+				Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "session_ttl: 3600", HeadLine: 1}}}},
+			},
+			{
+				Path: "pkg/notes.go", Status: diff.StatusModified, Added: 1,
+				Hunks: []*diff.Hunk{{BaseStart: 1, BaseCount: 0, HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "// clarify token lifetime", HeadLine: 1}}}},
+			},
+		}},
+		Rules: []source.RuleFile{{Path: "AGENTS.md", Content: "Keep prompts deterministic."}},
+	}
+
+	common := BuildCommon(input, "en")
+	if common.ChangeHints == "" || !common.hintsComputed {
+		t.Fatalf("BuildCommon should precompute task-level ChangeHints once")
+	}
+	for name, text := range map[string]string{"L0": common.System, "L1": common.Repository, "L2": common.Change} {
+		for _, forbidden := range []string{"Automated change hints", "Possible migration:", "Changed config keys:", "Comment-only change"} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("%s must not contain task-level hint %q", name, forbidden)
+			}
+		}
+	}
+
+	surveyTask := surveyTaskWithHints(common.changeHintsFor(input), "en")
+	planTask := planTaskWithHints(input, common.changeHintsFor(input), "en")
+	if surveyTask != SurveyTask(input, "en") || planTask != PlanTask(input, "en") {
+		t.Fatal("cached CommonPrompts.ChangeHints diverged from SurveyTask/PlanTask")
+	}
+	for name, task := range map[string]string{"survey": surveyTask, "plan": planTask} {
+		if strings.Contains(task, "{{CHANGE_HINTS}}") {
+			t.Fatalf("%s task left placeholder unrendered", name)
+		}
+		for _, want := range []string{
+			"Automated change hints (verify in code):",
+			"- [pkg/old_auth.go -> pkg/new_auth.go] Possible migration: VerifySessionToken",
+			"- [config/auth.yaml] Changed config keys: session_ttl",
+			"- [pkg/notes.go] Comment-only change",
+		} {
+			if !strings.Contains(task, want) {
+				t.Fatalf("%s task missing %q:\n%s", name, want, task)
+			}
+		}
+	}
+
+	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
+	reviewer := initialParts(common, ReviewTask(groups[0], len(groups), common.FullDiff, "en"))
+	survey := surveyInitialParts(common, surveyTask)
+	for i := 0; i < 2; i++ {
+		if reviewer[i].Text != survey[i].Text {
+			t.Fatalf("L%d cache prefix differs between reviewer and survey", i+1)
+		}
+	}
+
+	// Input without hints omits the hints section cleanly.
+	simple := testInput()
+	for name, task := range map[string]string{"survey": SurveyTask(simple, "en"), "plan": PlanTask(simple, "en")} {
+		if strings.Contains(task, "Automated change hints") || strings.Contains(task, "{{") || strings.Contains(task, "\n\n\n") {
+			t.Fatalf("%s task unexpectedly rendered hints or blank lines:\n%s", name, task)
+		}
+	}
+}
+
+func TestReviewGroupsEnforceRenderedTaskBudget(t *testing.T) {
+	// Two files whose combined raw diff fits in DefaultGroupDiffBudget (40000),
+	// but whose rendered ReviewTask (diff + template + file list) exceeds 40000.
+	payload := strings.Repeat("a", 19600)
+	f1 := &diff.File{
+		Path: "a/one.go", Status: diff.StatusModified, Added: 1,
+		Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: payload, HeadLine: 1}}}},
+	}
+	f2 := &diff.File{
+		Path: "a/two.go", Status: diff.StatusModified, Added: 1,
+		Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: payload, HeadLine: 1}}}},
+	}
+	combinedRaw := len(diff.Numbered([]*diff.File{f1, f2}))
+	if combinedRaw > plan.DefaultGroupDiffBudget {
+		t.Fatalf("fixture raw diff %d exceeds %d", combinedRaw, plan.DefaultGroupDiffBudget)
+	}
+	common := CommonPrompts{FullDiff: false}
+	groups, dropped := reviewGroups([]*diff.File{f1, f2}, common, 0)
+	if len(dropped) != 0 || len(groups) != 2 {
+		t.Fatalf("got %d groups (%d dropped), want 2 groups when rendered task exceeds budget", len(groups), len(dropped))
+	}
+	for _, g := range groups {
+		rendered := ReviewTask(g, len(groups), false, "en")
+		if len(rendered) > plan.DefaultGroupDiffBudget {
+			t.Fatalf("group %d rendered ReviewTask length %d exceeds budget %d", g.Index, len(rendered), plan.DefaultGroupDiffBudget)
+		}
 	}
 }
