@@ -8,10 +8,12 @@ import (
 )
 
 type Config struct {
-	Command     string `json:"command,omitempty"`
-	WSLDistro   string `json:"wsl_distro,omitempty"`
-	SyncTimeout string `json:"sync_timeout,omitempty"`
-	CallTimeout string `json:"call_timeout,omitempty"`
+	Command     string   `json:"command,omitempty"`
+	Args        []string `json:"args,omitempty"`
+	Root        string   `json:"root,omitempty"`
+	WSLDistro   string   `json:"wsl_distro,omitempty"`
+	SyncTimeout string   `json:"sync_timeout,omitempty"`
+	CallTimeout string   `json:"call_timeout,omitempty"`
 }
 
 func (c Config) SyncDuration() time.Duration {
@@ -38,6 +40,9 @@ type Snapshot struct {
 
 // Bind limits cancellation to the current review, including parallel tool calls.
 func (s *Snapshot) Bind(cancel context.CancelCauseFunc) func() {
+	if s == nil {
+		return func() {}
+	}
 	s.mu.Lock()
 	s.cancel = cancel
 	s.mu.Unlock()
@@ -46,6 +51,9 @@ func (s *Snapshot) Bind(cancel context.CancelCauseFunc) func() {
 
 // Fail preserves the first strict backend failure even if the model retries.
 func (s *Snapshot) Fail(err error) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failure == nil {
@@ -55,6 +63,7 @@ func (s *Snapshot) Fail(err error) {
 		}
 	}
 }
+
 func (s *Snapshot) Err() error {
 	if s == nil {
 		return nil
@@ -62,4 +71,23 @@ func (s *Snapshot) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.failure
+}
+
+// CloneIsolated returns a copy of the snapshot metadata with fresh
+// synchronization state and no failure or cancellation binding.
+func (s *Snapshot) CloneIsolated() *Snapshot {
+	if s == nil {
+		return nil
+	}
+	return &Snapshot{
+		Client:  s.Client,
+		Project: s.Project,
+		Base:    s.Base,
+		Head:    s.Head,
+		GitDir:  s.GitDir,
+		BaseSHA: s.BaseSHA,
+		HeadSHA: s.HeadSHA,
+		Root:    s.Root,
+		Backend: s.Backend,
+	}
 }

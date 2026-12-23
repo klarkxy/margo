@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,12 +35,23 @@ func IsCode(err error, code string) bool {
 }
 
 type Client struct {
-	command, distro, root string
-	wsl, managed          bool
-	timeout               time.Duration
+	command string
+	args    []string
+	distro  string
+	root    string
+	wsl     bool
+	managed bool
+	timeout time.Duration
+}
+
+func isPOSIXPath(p string) bool {
+	return strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//")
 }
 
 func New(cfg Config, root string) (*Client, error) {
+	if cfg.Command == "" && len(cfg.Args) > 0 {
+		return nil, errors.New("layerfs args require command")
+	}
 	c := &Client{command: cfg.Command, managed: root == "", timeout: 15 * time.Second}
 	if cfg.CallTimeout != "" {
 		d, err := time.ParseDuration(cfg.CallTimeout)
@@ -48,30 +60,50 @@ func New(cfg Config, root string) (*Client, error) {
 		}
 		c.timeout = d
 	}
+	if root == "" {
+		root = cfg.Root
+	}
 	if c.command == "" && runtime.GOOS == "windows" {
 		c.command, c.distro, c.wsl = "wsl.exe", cfg.WSLDistro, true
-		if !c.managed {
+		if root != "" {
 			root = path.Clean(root)
 			if !path.IsAbs(root) || root == "/mnt" || strings.HasPrefix(root, "/mnt/") {
 				return nil, errors.New("layerfs requires a native absolute WSL2 root outside /mnt")
+			}
+		}
+	} else if len(cfg.Args) > 0 {
+		c.args = slices.Clone(cfg.Args)
+		if root != "" {
+			if runtime.GOOS == "windows" && (filepath.VolumeName(root) != "" || strings.Contains(root, "\\")) {
+				abs, err := filepath.Abs(root)
+				if err != nil {
+					return nil, err
+				}
+				root = abs
+			} else {
+				root = path.Clean(root)
 			}
 		}
 	} else {
 		if c.command == "" {
 			c.command = "layerfs"
 		}
-		if c.managed {
+		if root == "" {
 			cache, err := os.UserCacheDir()
 			if err != nil {
 				return nil, err
 			}
 			root = filepath.Join(cache, "margo", "layerfs")
 		}
-		abs, err := filepath.Abs(root)
-		if err != nil {
-			return nil, err
+		if runtime.GOOS == "windows" && isPOSIXPath(root) {
+			root = path.Clean(root)
+		} else {
+			abs, err := filepath.Abs(root)
+			if err != nil {
+				return nil, err
+			}
+			root = abs
 		}
-		root = abs
 	}
 	c.root = root
 	return c, nil
@@ -87,7 +119,21 @@ func OpenExisting(cfg Config, root string) (*Client, error) {
 	return c, nil
 }
 
-// Root identifies the cache across clients. WSL resolves HOME inside the distro.
+// IsRemote reports whether the LayerFS command operates outside the local host
+// filesystem (WSL2, a command+args bridge such as Docker/SSH, or a POSIX root
+// path on Windows).
+func (c *Client) IsRemote() bool {
+	if c == nil {
+		return false
+	}
+	if c.wsl || len(c.args) > 0 {
+		return true
+	}
+	return runtime.GOOS == "windows" && isPOSIXPath(c.root)
+}
+
+// Root identifies the cache across clients. WSL resolves HOME inside the
+// distro, and command+args clients return a stable non-abs exec identifier.
 func (c *Client) Root() string {
 	if c.wsl {
 		root := c.root
@@ -96,7 +142,40 @@ func (c *Client) Root() string {
 		}
 		return "wsl:" + c.distro + ":" + root
 	}
+	if len(c.args) > 0 {
+		id := "exec:" + c.command + ":" + strings.Join(c.args, " ")
+		if c.root != "" {
+			return id + ":" + c.root
+		}
+		return id
+	}
 	return c.root
+}
+
+type probeKey struct {
+	command string
+	args    string
+	distro  string
+	root    string
+	wsl     bool
+	managed bool
+	timeout time.Duration
+}
+
+func (c *Client) probeKey() probeKey {
+	var b strings.Builder
+	for _, a := range c.args {
+		fmt.Fprintf(&b, "%d:%s;", len(a), a)
+	}
+	return probeKey{
+		command: c.command,
+		args:    b.String(),
+		distro:  c.distro,
+		root:    c.root,
+		wsl:     c.wsl,
+		managed: c.managed,
+		timeout: c.timeout,
+	}
 }
 
 type probeResult struct {
@@ -107,24 +186,25 @@ type probeResult struct {
 
 var probes = struct {
 	sync.Mutex
-	entries map[Client]*probeResult
-}{entries: make(map[Client]*probeResult)}
+	entries map[probeKey]*probeResult
+}{entries: make(map[probeKey]*probeResult)}
 
 // Probe coalesces concurrent checks across reviews. A canceled leader must
 // not poison a later review's cache.
 func (c *Client) Probe(ctx context.Context) error {
+	key := c.probeKey()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		probes.Lock()
 		now := time.Now()
-		for key, p := range probes.entries {
+		for k, p := range probes.entries {
 			if !p.expires.IsZero() && !now.Before(p.expires) {
-				delete(probes.entries, key)
+				delete(probes.entries, k)
 			}
 		}
-		if p := probes.entries[*c]; p != nil {
+		if p := probes.entries[key]; p != nil {
 			probes.Unlock()
 			select {
 			case <-ctx.Done():
@@ -137,13 +217,13 @@ func (c *Client) Probe(ctx context.Context) error {
 			}
 		}
 		p := &probeResult{done: make(chan struct{})}
-		probes.entries[*c] = p
+		probes.entries[key] = p
 		probes.Unlock()
 		p.err = c.check(ctx)
 		probes.Lock()
 		p.expires = time.Now().Add(time.Minute)
 		if errors.Is(p.err, context.Canceled) || errors.Is(p.err, context.DeadlineExceeded) {
-			delete(probes.entries, *c)
+			delete(probes.entries, key)
 		}
 		close(p.done)
 		probes.Unlock()
@@ -229,19 +309,26 @@ func (b *limitedOutput) Write(p []byte) (int, error) {
 func (c *Client) Call(ctx context.Context, stdin []byte, out any, args ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
+	var cmdArgs []string
 	if c.wsl {
-		var prefix []string
 		if c.distro != "" {
-			prefix = []string{"-d", c.distro}
+			cmdArgs = append(cmdArgs, "-d", c.distro)
 		}
-		prefix = append(prefix, "--exec", "/bin/sh", "-c", wslScript, "margo", c.root)
-		args = append(prefix, args...)
+		cmdArgs = append(cmdArgs, "--exec", "/bin/sh", "-c", wslScript, "margo", c.root)
+	} else if len(c.args) > 0 {
+		cmdArgs = append(cmdArgs, c.args...)
 	}
-	cmd := exec.CommandContext(ctx, c.command, append(args, "--json")...)
+	cmdArgs = append(cmdArgs, args...)
+	cmdArgs = append(cmdArgs, "--json")
+	cmd := exec.CommandContext(ctx, c.command, cmdArgs...)
 	proc.HideWindow(cmd)
 	cmd.WaitDelay = time.Second
 	if !c.wsl {
-		cmd.Env = append(os.Environ(), "LAYERFS_ROOT="+c.root, "LAYERFS_CALLER=margo")
+		env := append(os.Environ(), "LAYERFS_CALLER=margo")
+		if c.root != "" {
+			env = append(env, "LAYERFS_ROOT="+c.root)
+		}
+		cmd.Env = env
 	}
 	stdout, stderr := limitedOutput{limit: 32 << 20}, limitedOutput{limit: 64 << 10}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -259,7 +346,7 @@ func (c *Client) Call(ctx context.Context, stdin []byte, out any, args ...string
 			return &refusal
 		}
 		code := "Failed"
-		if cmd.ProcessState == nil || (c.wsl && cmd.ProcessState.ExitCode() == 127) {
+		if cmd.ProcessState == nil || ((c.wsl || len(c.args) > 0) && cmd.ProcessState.ExitCode() == 127) {
 			code = "Unavailable"
 		}
 		return &Error{Code: code, Message: err.Error()}
