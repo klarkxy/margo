@@ -165,7 +165,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		if result.Assessment == nil {
 			result.Assessment = &finding.Assessment{}
 		}
-		result.Assessment.Summary = strings.TrimSpace(result.Assessment.Summary + " " + note)
+		result.Assessment.Summary = appendSummaryNote(result.Assessment.Summary, note)
 	}
 	if opts.Input != nil {
 		if failure := opts.Input.Snapshot.Err(); failure != nil {
@@ -173,6 +173,24 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 	return result, err
+}
+
+func appendSummaryNote(summary, note string) string {
+	summary = strings.TrimSpace(summary)
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return summary
+	}
+	if summary == "" {
+		return note
+	}
+	if strings.Contains(summary, note) {
+		return summary
+	}
+	if strings.Contains(summary, "\n") || strings.HasPrefix(summary, "- ") || strings.HasPrefix(summary, "* ") {
+		return summary + "\n- " + note
+	}
+	return summary + " " + note
 }
 
 func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
