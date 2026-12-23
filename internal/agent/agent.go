@@ -2,12 +2,10 @@ package agent
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -51,7 +49,6 @@ type RunConfig struct {
 	Logger          Logger
 	OnFirstResponse func()
 	OnReadPage      func(ReadPage)
-	onInlineRead    func(int, string, string, ReadPage)
 }
 
 const maxFormatRetries = 2
@@ -100,7 +97,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	cpModel := cfg.checkpointIdentity()
 
 	var messages []llm.Message
-	var inlineReads []InlineRead
 	var deltaUsage llm.Usage
 	var priorUsage llm.Usage
 	stats := Stats{ToolCalls: map[string]int{}}
@@ -110,7 +106,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 
 	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
-		inlineReads = slices.Clone(cfg.Resume.InlineReads)
 		priorUsage = cfg.Resume.PriorUsage
 		stats.Turns = cfg.Resume.CompletedTurns
 		for k, v := range cfg.Resume.ToolCalls {
@@ -128,11 +123,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 	}
 
-	if cfg.OnCheckpoint != nil {
-		cfg.onInlineRead = func(index int, id, text string, page ReadPage) {
-			inlineReads = append(inlineReads, InlineRead{Message: len(messages), Part: index, CallID: id, Digest: sha256.Sum256([]byte(text)), Page: page})
-		}
-	}
 	logged := len(messages)
 	cumulativeUsage := func() llm.Usage {
 		u := priorUsage
@@ -162,7 +152,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			limitReminderUsed,
 			limitReminderActive,
 		)
-		cp.InlineReads = slices.Clone(inlineReads)
 		cfg.OnCheckpoint(cp)
 	}
 
@@ -215,13 +204,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		deltaUsage.Add(usage)
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 		calls := toolUses(assistant)
-		for i, call := range calls {
-			if call.Name == "run_code" {
-				original := *call
-				calls[i] = &original
-				call.Args = json.RawMessage(`{}`)
-			}
-		}
 		log(cfg.Logger, "stream_result", map[string]any{"turn": turn, "assistant": assistant, "usage": usage})
 		messages = append(messages, assistant)
 		if limitReminderActive {
@@ -317,17 +299,12 @@ func toolUses(m llm.Message) []*llm.ToolUse {
 const maxParallelToolCalls = readlimit.RoundLimit
 
 func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse) []llm.Part {
-	budget := ptcBudget{remaining: ptcRoundLimit}
 	priorReads := collectContextReads(messages)
 	results := make([]llm.Part, len(calls))
 	ctx = readlimit.WithLimit(ctx, maxParallelToolCalls)
 	scheduleCalls(cfg.Tools, calls, func(i int) {
 		if err := ctx.Err(); err != nil {
 			results[i] = toolResultPart(*calls[i], err.Error(), true)
-			return
-		}
-		if calls[i].Name == "run_code" {
-			results[i] = cfg.executePTC(ctx, calls[i], i, &budget)
 			return
 		}
 		results[i] = executeOne(ctx, cfg, calls[i])
@@ -353,7 +330,7 @@ func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm
 	if err := structured.Validate(call.Args, tool.Schema()); err != nil {
 		return toolResultPart(*call, fmt.Sprintf("invalid arguments: %v", err), true)
 	}
-	if call.Name != "read_files" && call.Name != "run_code" {
+	if call.Name != "read_files" {
 		release, err := readlimit.Acquire(ctx)
 		if err != nil {
 			return toolResultPart(*call, err.Error(), true)

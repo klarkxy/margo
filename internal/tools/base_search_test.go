@@ -15,7 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/ptc"
+	"github.com/klarkxy/margo/internal/structured"
 )
 
 func TestBaseGrepAndFindDeletedAndRenamedFiles(t *testing.T) {
@@ -147,7 +147,6 @@ func TestBaseSearchNoBaseAvailable(t *testing.T) {
 
 	env := Env{RepoDir: dir, Worktree: true}
 	set := All(env)
-	host := agent.RunConfig{Tools: set}.PTCHost()
 
 	for _, tc := range []struct{ name, args string }{
 		{"grep", `{"pattern":"package","base":true}`},
@@ -161,9 +160,6 @@ func TestBaseSearchNoBaseAvailable(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "no base version is available") || out != "" {
 				t.Errorf("native %s without base: out=%q err=%v", tc.name, out, err)
 			}
-		}
-		if data, err := host.Call(t.Context(), tc.name, json.RawMessage(tc.args)); err == nil || data != nil {
-			t.Errorf("PTC %s without base: data=%s err=%v", tc.name, data, err)
 		}
 	}
 
@@ -268,7 +264,7 @@ func TestBaseSearchSecurityPolicyAndSymlinks(t *testing.T) {
 		t.Fatalf("dep base find unexpected:\n%s", depFind)
 	}
 
-	// Adversarial / denied globs must be rejected with policy error on both native and PTC.
+	// Adversarial / denied globs must be rejected with policy error.
 	// Also verify empty glob on find_files(base=true) is rejected while grep(base=true) without glob searches all files.
 	for _, tool := range All(env) {
 		if tool.Name() == "find_files" {
@@ -276,10 +272,6 @@ func TestBaseSearchSecurityPolicyAndSymlinks(t *testing.T) {
 				t.Errorf("native find_files accepted empty base glob: out=%q err=%v", out, err)
 			}
 		}
-	}
-	emptyHost := agent.RunConfig{Tools: All(env)}.PTCHost()
-	if data, err := emptyHost.Call(t.Context(), "find_files", json.RawMessage(`{"glob":"","base":true}`)); err == nil || data != nil {
-		t.Errorf("PTC find_files accepted empty base glob: data=%s err=%v", data, err)
 	}
 	badGlobs := []string{
 		"../outside/*",
@@ -299,7 +291,6 @@ func TestBaseSearchSecurityPolicyAndSymlinks(t *testing.T) {
 		"a\nb",
 	}
 	set := All(env)
-	host := agent.RunConfig{Tools: set}.PTCHost()
 	for _, glob := range badGlobs {
 		for _, tc := range []struct {
 			name string
@@ -316,9 +307,6 @@ func TestBaseSearchSecurityPolicyAndSymlinks(t *testing.T) {
 				if out, err := tool.Call(t.Context(), raw); err == nil || out != "" {
 					t.Errorf("native %s accepted bad glob %q: out=%q err=%v", tc.name, glob, out, err)
 				}
-			}
-			if data, err := host.Call(t.Context(), tc.name, raw); err == nil || data != nil {
-				t.Errorf("PTC %s accepted bad glob %q: data=%s err=%v", tc.name, glob, data, err)
 			}
 		}
 	}
@@ -451,12 +439,10 @@ func TestBaseSearchDeterministicAcrossLayerFSAndGit(t *testing.T) {
 	}
 }
 
-func TestBaseSearchPTCAndOutputStore(t *testing.T) {
+func TestBaseSearchSchemaAndOutputStore(t *testing.T) {
 	dir := initRepo(t)
 	gitRun(t, dir, "config", "core.autocrlf", "false")
 	writeFile(t, dir, "old.go", "package p\nfunc Deleted() {}\nfunc call() { Deleted() }\n")
-	writeFile(t, dir, "hidden.go", "package p\nfunc Deleted() {}\n")
-	writeFile(t, dir, ".env", "Deleted=1\n")
 	gitRun(t, dir, "add", "-f", ".")
 	gitRun(t, dir, "commit", "-m", "base")
 	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
@@ -466,89 +452,18 @@ func TestBaseSearchPTCAndOutputStore(t *testing.T) {
 	gitRun(t, dir, "add", "-A")
 	gitRun(t, dir, "commit", "-m", "head")
 
-	env := Env{RepoDir: dir, Base: base, Worktree: true, SensitivePaths: []string{"hidden.go"}}
+	env := Env{RepoDir: dir, Base: base, Worktree: true}
 	set := All(env)
-	host := agent.RunConfig{Tools: set}.PTCHost()
-
-	runPTC := func(code string) ptc.Result {
-		t.Helper()
-		res, failure := ptc.Run(ptc.Request{Code: code}, func(n string, a json.RawMessage) (json.RawMessage, error) {
-			return host.Call(t.Context(), n, a)
-		})
-		if failure != nil {
-			t.Fatalf("ptc failure: %v", failure)
-		}
-		return res
-	}
-
-	// PTC find_files with base:true returns side, revision, version="base", and excludes denied/sensitive paths.
-	res := runPTC(`emit(find_files({glob:"**/*.go",base:true}))`)
-	if res.Partial || len(res.Emits) != 1 {
-		t.Fatalf("ptc find_files: %+v", res)
-	}
-	var findPage struct {
-		Side      string       `json:"side"`
-		Revision  string       `json:"revision"`
-		Items     []searchItem `json:"items"`
-		Truncated bool         `json:"truncated"`
-	}
-	if err := json.Unmarshal(res.Emits[0], &findPage); err != nil {
-		t.Fatal(err)
-	}
-	if findPage.Side != "base" || findPage.Revision != base || findPage.Truncated || len(findPage.Items) != 1 || findPage.Items[0].Path != "old.go" || findPage.Items[0].Version != "base" || findPage.Items[0].Kind != "file" {
-		t.Fatalf("unexpected ptc find_files base page: %+v", findPage)
-	}
-
-	// PTC grep with base:true supports content pagination, files, count, and empty results.
-	res = runPTC(`emit(grep({pattern:"Deleted",base:true,max_results:1,context:1}))`)
-	if res.Partial || len(res.Emits) != 1 {
-		t.Fatalf("ptc grep: %+v", res)
-	}
-	var grepPage struct {
-		Side       string       `json:"side"`
-		Revision   string       `json:"revision"`
-		Items      []searchItem `json:"items"`
-		Truncated  bool         `json:"truncated"`
-		NextOffset int          `json:"next_offset"`
-	}
-	if err := json.Unmarshal(res.Emits[0], &grepPage); err != nil {
-		t.Fatal(err)
-	}
-	if grepPage.Side != "base" || grepPage.Revision != base || !grepPage.Truncated || grepPage.NextOffset != 1 || len(grepPage.Items) != 1 {
-		t.Fatalf("unexpected ptc grep page1: %+v", grepPage)
-	}
-	item := grepPage.Items[0]
-	if item.Path != "old.go" || item.Version != "base" || item.Kind != "match" || item.Line != 2 || item.Text == nil || *item.Text != "func Deleted() {}" {
-		t.Fatalf("unexpected ptc grep item: %+v", item)
-	}
-
-	res = runPTC(`emit([grep({pattern:"Deleted",base:true,mode:"files"}), grep({pattern:"Deleted",base:true,mode:"count"}), grep({pattern:"Absent",base:true})])`)
-	if res.Partial || len(res.Emits) != 1 {
-		t.Fatalf("ptc grep modes: %+v", res)
-	}
-	raw := string(res.Emits[0])
-	if !strings.Contains(raw, `"side":"base"`) || !strings.Contains(raw, `"revision":"`+base+`"`) || !strings.Contains(raw, `"count":2`) || strings.Contains(raw, "hidden.go") || strings.Contains(raw, ".env") {
-		t.Fatalf("ptc grep modes output: %s", raw)
-	}
-
-	// PTC head grep omits side/revision for backward compatibility.
-	headRes := runPTC(`emit(grep({pattern:"Added"}))`)
-	if headRes.Partial || strings.Contains(string(headRes.Emits[0]), `"side"`) || strings.Contains(string(headRes.Emits[0]), `"revision"`) {
-		t.Fatalf("head ptc grep should omit side/revision: %s", headRes.Emits[0])
-	}
 
 	// Schema rejects non-boolean base parameter.
-	if err := host.Validate(t.Context(), "grep", json.RawMessage(`{"pattern":"Deleted","base":"yes"}`)); err == nil {
-		t.Fatal("expected schema rejection for string base on grep")
-	}
-	if err := host.Validate(t.Context(), "find_files", json.RawMessage(`{"glob":"*.go","base":1}`)); err == nil {
-		t.Fatal("expected schema rejection for integer base on find_files")
-	}
-
-	// Budget accounting includes side/revision envelope bytes in PTC searchPageJSON.
-	tightHost := agent.RunConfig{Tools: set, ToolOutputCap: 40}.PTCHost()
-	if data, err := tightHost.Call(t.Context(), "find_files", json.RawMessage(`{"glob":"**/*.go","base":true}`)); !errors.Is(err, agent.ErrReadBudget) || data != nil {
-		t.Fatalf("expected ErrReadBudget for tiny cap, got data=%s err=%v", data, err)
+	for _, tc := range []struct{ name, args string }{
+		{"grep", `{"pattern":"Deleted","base":"yes"}`},
+		{"find_files", `{"glob":"*.go","base":1}`},
+	} {
+		tool := findNamedTool(t, set, tc.name)
+		if err := structured.Validate(json.RawMessage(tc.args), tool.Schema()); err == nil {
+			t.Fatalf("expected schema rejection for non-boolean base on %s", tc.name)
+		}
 	}
 
 	// OutputStore integration: oversized base grep saves full result with SIDE/REVISION prefix and returns read_result handle.

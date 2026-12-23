@@ -11,40 +11,32 @@ import (
 	"testing"
 )
 
-func TestPTCConfigUpgradeAndRollback(t *testing.T) {
+func TestLoadConfigIgnoresLegacyPTCField(t *testing.T) {
 	t.Cleanup(SetConfigDirForTest(t.TempDir()))
 	path, err := ConfigPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(`{"model":"model"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	load := func(want bool) Config {
-		t.Helper()
-		cfg, err := LoadConfig()
-		if err != nil || cfg.PTC != want {
-			t.Fatalf("load PTC = %v, want %v, err %v", cfg.PTC, want, err)
+	for _, raw := range []string{
+		`{"model":"model","ptc":true}` + "\n",
+		`{"model":"model","ptc":false}` + "\n",
+	} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		return cfg
-	}
-	cfg := load(false)
-	cfg.PTC = true
-	if err := SaveConfig(cfg); err != nil {
-		t.Fatal(err)
-	}
-	cfg = load(true)
-	active, err := ResolveRun(cfg, nil, nil, RunFlags{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.PTC = false
-	if err := SaveConfig(cfg); err != nil {
-		t.Fatal(err)
-	}
-	next, err := ResolveRun(load(false), nil, nil, RunFlags{})
-	if err != nil || !active.PTC || next.PTC {
-		t.Fatalf("active PTC = %v, next = %v, err %v", active.PTC, next.PTC, err)
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig(%s): %v", strings.TrimSpace(raw), err)
+		}
+		if cfg.Model != "model" {
+			t.Fatalf("LoadConfig(%s): got model=%q, want model", strings.TrimSpace(raw), cfg.Model)
+		}
+		if issues := ValidateConfigDraft(cfg); len(issues) != 0 {
+			t.Fatalf("ValidateConfigDraft(%s): unexpected issues %+v", strings.TrimSpace(raw), issues)
+		}
+		if _, err := ResolveRun(cfg, nil, nil, RunFlags{}); err != nil {
+			t.Fatalf("ResolveRun(%s): %v", strings.TrimSpace(raw), err)
+		}
 	}
 }
 

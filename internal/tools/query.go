@@ -1,0 +1,255 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"unicode/utf8"
+)
+
+type fileMetrics struct {
+	Lines      int
+	Characters int
+	Bytes      int64
+	Longest    int
+	Binary     bool
+}
+
+type metadataData struct {
+	metrics                fileMetrics
+	path, summary, history string
+	notes, lines           []string
+	blob                   FileBlob
+	start, end             int
+}
+
+func (env Env) fileStatsData(ctx context.Context, raw json.RawMessage) (metadataData, error) {
+	var a struct {
+		Path      string `json:"path"`
+		StartLine *int   `json:"start_line"`
+		EndLine   *int   `json:"end_line"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return metadataData{}, fmt.Errorf("arguments are not valid JSON: %v", err)
+	}
+	rel, pathNote, err := env.cleanPath(a.Path)
+	if err != nil {
+		return metadataData{}, err
+	}
+	var notes []string
+	if pathNote != "" {
+		notes = append(notes, pathNote)
+	}
+	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
+	notes = append(notes, rangeNotes...)
+	blob, err := env.headBlob(ctx, rel)
+	if err != nil {
+		return metadataData{}, err
+	}
+	d := metadataData{path: rel, notes: notes, blob: blob}
+	if blob.Binary {
+		d.metrics = fileMetrics{Binary: true, Bytes: blob.Size}
+		d.summary = fmt.Sprintf("%s: binary file, %d bytes", rel, blob.Size)
+		return d, nil
+	}
+	d.lines = splitLines(blob.Content)
+	longest := 0
+	for _, line := range d.lines {
+		longest = max(longest, utf8.RuneCountInString(line))
+	}
+	d.metrics = fileMetrics{Lines: len(d.lines), Characters: utf8.RuneCountInString(blob.Content), Bytes: int64(len(blob.Content)), Longest: longest}
+	d.summary = fmt.Sprintf("%s: %d lines, %d characters, %d bytes, longest line %d chars",
+		rel, d.metrics.Lines, d.metrics.Characters, d.metrics.Bytes, d.metrics.Longest)
+	if a.StartLine != nil || a.EndLine != nil {
+		if start > max(1, len(d.lines)) {
+			return metadataData{}, fmt.Errorf("start_line %d is beyond the end of the file (%d lines)", start, len(d.lines))
+		}
+		if end <= 0 || end > len(d.lines) {
+			end = len(d.lines)
+		}
+		d.start, d.end = start, end
+	}
+	return d, nil
+}
+
+func (env Env) gitLogData(ctx context.Context, raw json.RawMessage) (metadataData, error) {
+	var a struct {
+		Path string `json:"path"`
+		Max  *int   `json:"max"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return metadataData{}, fmt.Errorf("arguments are not valid JSON: %v", err)
+	}
+	rel, pathNote, err := env.cleanPath(a.Path)
+	if err != nil {
+		return metadataData{}, err
+	}
+	var notes []string
+	if pathNote != "" {
+		notes = append(notes, pathNote)
+	}
+	max := 20
+	if a.Max != nil {
+		if *a.Max < 1 {
+			notes = append(notes, adjust("max", *a.Max, max))
+		} else {
+			max = *a.Max
+		}
+	}
+	out, err := env.backend().GitLog(ctx, rel, max)
+	if err != nil {
+		return metadataData{}, err
+	}
+	return metadataData{path: rel, notes: notes, history: out, end: max}, nil
+}
+
+func (env Env) blameData(ctx context.Context, raw json.RawMessage) (metadataData, error) {
+	var a rangeArgs
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return metadataData{}, fmt.Errorf("arguments are not valid JSON: %v", err)
+	}
+	rel, pathNote, err := env.cleanPath(a.Path)
+	if err != nil {
+		return metadataData{}, err
+	}
+	var notes []string
+	if pathNote != "" {
+		notes = append(notes, pathNote)
+	}
+	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
+	notes = append(notes, rangeNotes...)
+	// The range of a blame must name lines that exist. An end_line of 0
+	// means "to the end of the file", which git does not accept as a line
+	// number, so the range is clamped to the lines of the file.
+	content, origin, readErr := env.readHeadFile(ctx, rel)
+	if readErr != nil {
+		return metadataData{}, fmt.Errorf("blame %s: %s", rel, env.sanitize(readErr.Error()))
+	}
+	if origin != "" {
+		return metadataData{}, fmt.Errorf("blame %s: file is missing from the reviewed head", rel)
+	}
+	lines := splitLines(content)
+	total := len(lines)
+	if total == 0 {
+		return metadataData{}, fmt.Errorf("blame %s: the file has no lines", rel)
+	}
+	if start > total {
+		notes = append(notes, adjust("start_line", start, total))
+		start = total
+	}
+	if end <= 0 {
+		end = total
+	} else if end > total {
+		notes = append(notes, adjust("end_line", end, total))
+		end = total
+	}
+	out, err := env.backend().Blame(ctx, rel, start, end)
+	if err != nil {
+		return metadataData{}, err
+	}
+	return metadataData{path: rel, notes: notes, history: out, lines: lines, start: start, end: end}, nil
+}
+
+func (env Env) queryFilesParsed(ctx context.Context, a findArgs) ([]string, *depWalkResult, error) {
+	if a.Base {
+		lines, err := env.queryBaseFiles(ctx, a.Glob)
+		return lines, nil, err
+	}
+	env = env.withSensitivePaths()
+	if env.localDependencyGlob(a.Glob) {
+		res, err := env.dependencyFiles(ctx, a.Glob)
+		return nil, &res, err
+	}
+	lines, err := env.backend().FindFiles(ctx, a.Glob)
+	if err != nil {
+		return nil, nil, err
+	}
+	lines = env.filterAllowedPaths(lines)
+	sort.Strings(lines)
+	return lines, nil, ctx.Err()
+}
+
+type grepResult struct {
+	units  []grepUnit
+	counts []pathCount
+	notes  []string
+	hit    bool
+}
+
+func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (grepResult, error) {
+	env = env.withSensitivePaths()
+	var matches []GrepMatch
+	var err error
+	if o.base {
+		baseRev := env.baseRevision()
+		if baseRev == "" {
+			return grepResult{}, fmt.Errorf("no base version is available")
+		}
+		cleanGlob, gerr := env.normalizeBaseGlob(o.glob, true)
+		if gerr != nil {
+			return grepResult{}, gerr
+		}
+		matches, err = env.backend().GrepBase(ctx, GrepRequest{Pattern: o.pattern, Glob: cleanGlob, IgnoreCase: o.ignoreCase, Context: o.context, Mode: o.mode})
+		if err != nil {
+			return grepResult{}, err
+		}
+		notes = prependBaseGrepNotes(baseRev, notes)
+	} else {
+		if env.localDependencyGlob(o.glob) {
+			return env.queryDependencyGrep(ctx, o, notes)
+		}
+		matches, err = env.backend().Grep(ctx, GrepRequest{Pattern: o.pattern, Glob: o.glob, IgnoreCase: o.ignoreCase, Context: o.context, Mode: o.mode})
+		if err != nil {
+			return grepResult{}, err
+		}
+	}
+	var entries []grepEntry
+	counts := map[string]int{}
+	matchRe := compileGrepRegex(o.pattern, o.ignoreCase)
+	for _, m := range matches {
+		if err := ctx.Err(); err != nil {
+			return grepResult{}, err
+		}
+		if env.deniedPath(m.Path) {
+			continue
+		}
+		if o.mode == "content" {
+			if m.Binary {
+				m.Text = "[binary file matches]"
+			}
+			col, matchLen := m.Column, 0
+			if m.IsHit && !m.Binary {
+				col, matchLen = locateGrepMatch(matchRe, m.Text, col)
+			}
+			entries = append(entries, grepEntry{path: m.Path, line: m.Line, column: col, matchLen: matchLen, text: m.Text, binary: m.Binary, match: m.IsHit})
+		} else if m.IsHit {
+			counts[m.Path] += max(1, m.Count)
+		}
+	}
+	r := grepResult{notes: notes}
+	if o.mode == "content" {
+		r.units = buildGrepUnits(entries, o.context)
+	} else {
+		for path, count := range counts {
+			r.counts = append(r.counts, pathCount{path, count})
+		}
+		sort.Slice(r.counts, func(i, j int) bool { return r.counts[i].path < r.counts[j].path })
+	}
+	return r, ctx.Err()
+}
+
+func (r grepResult) render(o grepOptions, limit int) string {
+	switch o.mode {
+	case "files":
+		files := make([]string, len(r.counts))
+		for i, c := range r.counts {
+			files[i] = c.path
+		}
+		return renderGrepFiles(o, files, r.notes, limit)
+	case "count":
+		return renderGrepCount(o, r.counts, r.notes, limit)
+	default:
+		return renderGrepContent(o, r.units, r.notes, limit)
+	}
+}

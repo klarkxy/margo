@@ -112,7 +112,6 @@ func (k PRKey) fileName() string {
 }
 
 type ReviewParams struct {
-	PTC             *bool  `json:"ptc,omitempty"`
 	Model           string `json:"model,omitempty"`
 	Effort          string `json:"effort,omitempty"`
 	Plan            string `json:"plan,omitempty"`

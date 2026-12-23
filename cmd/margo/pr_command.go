@@ -52,7 +52,6 @@ func runPRContext(parent context.Context, args []string) int {
 	asJSON := fs.Bool("json", false, "write JSON")
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
-	ptc := fs.Bool("ptc", false, "enable programmatic tool calling")
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
 	timeoutFlag := fs.String("timeout", "", "active review time limit")
 	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, or heavy")
@@ -63,7 +62,7 @@ func runPRContext(parent context.Context, args []string) int {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--snapshot-backend BACKEND] [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--ptc=true|false] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh] [--queue] [-v]")
+		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--snapshot-backend BACKEND] [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh] [--queue] [-v]")
 		return 2
 	}
 	ref := fs.Arg(0)
@@ -81,12 +80,12 @@ func runPRContext(parent context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, PTC: ptcOverride(fs, ptc), Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, SnapshotBackend: *backend}
+	req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, SnapshotBackend: *backend}
 	if err := runner.ValidatePRRequest(cfg, req); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}
-	params := state.ReviewParams{Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, PTC: req.PTC, Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, SnapshotBackend: *backend}
+	params := state.ReviewParams{Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, SnapshotBackend: *backend}
 
 	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
