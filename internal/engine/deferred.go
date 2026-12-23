@@ -148,6 +148,7 @@ func (e *Engine) recordPublication(pr *prState, attemptID, draftID string, publi
 	if view, ok := e.attempts[attemptID]; ok {
 		pub := publication
 		view.Publish = &pub
+		e.draftMetaRev.Add(1)
 	}
 	if pr != nil {
 		pr.dirty = true
@@ -348,7 +349,7 @@ func (e *Engine) markObsoleteDraftStale(draftID, reason string) {
 	if draftID == "" || e.book == nil {
 		return
 	}
-	if reason != ReasonHeadChanged && reason != string(policy.ReasonClosed) {
+	if reason != ReasonHeadChanged && reason != string(policy.ReasonClosed) && reason != ReasonRepoMoved {
 		return
 	}
 	if err := e.book.MarkDraftStale(draftID); err != nil {
@@ -387,7 +388,11 @@ func (e *Engine) restoreDeferredPublications() {
 func (e *Engine) enqueueAutoReplies(parent string) {
 	for _, d := range e.book.PendingAutoReplies(parent) {
 		k := state.NewPRKey(d.Owner, d.Repo, d.Number)
-		e.deferredDrafts()[d.ID] = deferredPublication{key: k, draftID: d.ID, head: d.HeadSHA, trigger: policy.TriggerWatch, account: e.publishAccount()}
+		account := strings.TrimSpace(e.me)
+		if d.Reply != nil && strings.TrimSpace(d.Reply.Login) != "" {
+			account = strings.TrimSpace(d.Reply.Login)
+		}
+		e.deferredDrafts()[d.ID] = deferredPublication{key: k, draftID: d.ID, head: d.HeadSHA, trigger: policy.TriggerWatch, account: account}
 	}
 }
 

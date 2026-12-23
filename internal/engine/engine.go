@@ -276,6 +276,7 @@ type Engine struct {
 	lastRepo       string
 	preferFresh    bool
 	scopeRevision  uint64
+	draftMetaRev   atomic.Uint64
 	discovery      discoveryCoordinator
 	loadActive     func() (store.Config, string, error)
 	store          *state.Store

@@ -3250,11 +3250,31 @@ func TestGroupsDraftOriginUsesAttemptsBeforeHistoryTruncation(t *testing.T) {
 	}
 
 	summaryIncomplete := store.SummarizeDraft(d, false)
+	summaryIncomplete.Trigger = string(policy.TriggerWatch)
 	summaryIncomplete.Incomplete = true
 	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryIncomplete})
 	item, ok = findPRItem(groups, "o/r", d.Number)
 	if !ok || item.DraftOrigin != draftOriginIncomplete {
-		t.Fatalf("DraftOrigin from incomplete summary = %v, want %v", item.DraftOrigin, draftOriginIncomplete)
+		t.Fatalf("DraftOrigin from incomplete watch summary = %v, want %v", item.DraftOrigin, draftOriginIncomplete)
+	}
+
+	summaryRecheck := store.SummarizeDraft(d, false)
+	summaryRecheck.Trigger = "recheck"
+	summaryRecheck.PublishStatus = "skipped"
+	summaryRecheck.PublishReason = engine.ReasonRepoMoved
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryRecheck})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginNotPosted {
+		t.Fatalf("DraftOrigin from recheck summary = %v, want %v", item.DraftOrigin, draftOriginNotPosted)
+	}
+
+	// Missing Trigger must stay unknown even if Incomplete, avoiding mislabeling legacy/manual drafts.
+	summaryUntagged := store.SummarizeDraft(d, false)
+	summaryUntagged.Incomplete = true
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryUntagged})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginUnknown {
+		t.Fatalf("DraftOrigin from untagged incomplete summary = %v, want %v", item.DraftOrigin, draftOriginUnknown)
 	}
 }
 

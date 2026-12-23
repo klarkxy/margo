@@ -81,7 +81,7 @@ func IsFailoverEligibleError(err error) bool {
 	}
 	var streamErr *StreamError
 	if errors.As(err, &streamErr) {
-		return true
+		return streamErr.Retryable()
 	}
 	return false
 }

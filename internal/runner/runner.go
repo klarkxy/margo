@@ -1407,14 +1407,28 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 	return store.PostRecord{}, d.Ledger.CancelPublish(draft.ID, token, intent.ID)
 }
 
+func markMovedRepoDraftStale(d Deps, draft store.Draft, err error) error {
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) || (apiErr.Status != http.StatusMovedPermanently && apiErr.Status != http.StatusPermanentRedirect) {
+		return nil
+	}
+	if d.Ledger != nil {
+		if staleErr := d.Ledger.MarkDraftStale(draft.ID); staleErr != nil {
+			if d.Stderr != nil {
+				fmt.Fprintf(d.Stderr, "warning: could not mark moved-repo draft %s stale: %v\n", draft.ID, staleErr)
+			}
+			return refusedErrorf("repository %s/%s moved or renamed (HTTP %d); could not mark draft stale: %v", draft.Owner, draft.Repo, apiErr.Status, staleErr)
+		}
+	}
+	return refusedErrorf("repository %s/%s moved or renamed (HTTP %d); draft marked stale", draft.Owner, draft.Repo, apiErr.Status)
+}
+
 func checkPublishPR(ctx context.Context, d Deps, client *gh.Client, draft store.Draft) (gh.PR, error) {
 	draftID := draft.ID
 	pr, err := client.GetPR(ctx, draft.Owner, draft.Repo, draft.Number)
 	if err != nil {
-		var apiErr *gh.APIError
-		if errors.As(err, &apiErr) && (apiErr.Status == http.StatusMovedPermanently || apiErr.Status == http.StatusPermanentRedirect) {
-			_ = d.Ledger.MarkDraftStale(draftID)
-			return gh.PR{}, refusedErrorf("repository %s/%s moved or renamed (HTTP %d); draft marked stale", draft.Owner, draft.Repo, apiErr.Status)
+		if movedErr := markMovedRepoDraftStale(d, draft, err); movedErr != nil {
+			return gh.PR{}, movedErr
 		}
 		return gh.PR{}, fmt.Errorf("cannot verify PR %s/%s#%d: %w", draft.Owner, draft.Repo, draft.Number, err)
 	}

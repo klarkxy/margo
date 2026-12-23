@@ -159,8 +159,8 @@ func TestOpenAIResponsesStreamErrorTypedRetryability(t *testing.T) {
 			if streamErr.Retryable() != tc.retryable {
 				t.Fatalf("Retryable() = %v, want %v (err=%q)", streamErr.Retryable(), tc.retryable, streamErr.Error())
 			}
-			if !IsFailoverEligibleError(gotErr) {
-				t.Fatalf("expected StreamError to be failover-eligible")
+			if IsFailoverEligibleError(gotErr) != tc.retryable {
+				t.Fatalf("IsFailoverEligibleError = %v, want %v", IsFailoverEligibleError(gotErr), tc.retryable)
 			}
 			if !strings.HasPrefix(streamErr.Error(), "openai responses stream error: ") {
 				t.Fatalf("unexpected error text: %q", streamErr.Error())

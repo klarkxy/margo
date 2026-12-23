@@ -197,11 +197,18 @@ func TestPendingDraftsEnrichPublicationFromEngineAttempts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	f.harness.Start()
 	client, err := DiscoverIn(f.state)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Before the engine starts its event loop, /api/pending-drafts must return
+	// immediately without blocking on the actor.
+	beforeStart, err := client.PendingDraftsPaged(context.Background(), 10, "")
+	if err != nil || len(beforeStart.Drafts) != 1 || beforeStart.Drafts[0].Trigger != "" {
+		t.Fatalf("pending drafts before start = %+v, err = %v", beforeStart, err)
+	}
+	f.harness.Start()
+	f.harness.Barrier()
 	page, err := client.PendingDraftsPaged(context.Background(), 10, "")
 	if err != nil || len(page.Drafts) != 1 {
 		t.Fatalf("pending drafts = %+v, err = %v", page, err)

@@ -222,7 +222,7 @@ func (e *StreamError) Retryable() bool {
 			"bad_request", "content_policy_violation":
 			return false
 		case "server_error", "api_error", "overloaded_error", "internal_error",
-			"service_unavailable", "rate_limit_exceeded", "rate_limit",
+			"service_unavailable", "rate_limit_exceeded", "rate_limit_error", "rate_limit",
 			"timeout", "bad_gateway", "gateway_timeout", "stream_error",
 			"500", "502", "503", "504", "429":
 			return true

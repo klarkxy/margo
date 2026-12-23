@@ -57,7 +57,7 @@ func draftOriginFor(attempt engine.AttemptView, summary store.DraftSummary) draf
 	if publishPosted(attempt) {
 		return draftOriginUnknown
 	}
-	if attempt.Trigger != policy.TriggerWatch {
+	if attempt.Trigger != policy.TriggerWatch && attempt.Trigger != "recheck" {
 		return draftOriginManual
 	}
 	if publishFailed(attempt) {
@@ -74,9 +74,6 @@ func draftOriginFor(attempt engine.AttemptView, summary store.DraftSummary) draf
 
 func draftOriginForSummary(summary store.DraftSummary) draftOrigin {
 	if summary.Trigger == "" {
-		if summary.Incomplete {
-			return draftOriginIncomplete
-		}
 		return draftOriginUnknown
 	}
 	attempt := engine.AttemptView{Trigger: policy.Trigger(summary.Trigger)}

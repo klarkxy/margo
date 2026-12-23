@@ -367,8 +367,15 @@ func (e *Engine) attemptsByDraftIDsLocked(ids []string) map[string]AttemptView {
 	return out
 }
 
-func (e *Engine) AttemptsByDraftIDs(ids []string) map[string]AttemptView {
+func (e *Engine) DraftMetaVersion() uint64 {
+	return e.draftMetaRev.Load()
+}
+
+func (e *Engine) AttemptsByDraftIDs(ctx context.Context, ids []string) map[string]AttemptView {
 	if len(ids) == 0 {
+		return nil
+	}
+	if snap := e.Snapshot(); snap != nil && snap.Readiness == "starting" {
 		return nil
 	}
 	reply := make(chan map[string]AttemptView, 1)
@@ -376,12 +383,16 @@ func (e *Engine) AttemptsByDraftIDs(ids []string) map[string]AttemptView {
 	case e.events <- func() {
 		reply <- e.attemptsByDraftIDsLocked(ids)
 	}:
+	case <-ctx.Done():
+		return nil
 	case <-e.loopDone:
 		return e.attemptsByDraftIDsLocked(ids)
 	}
 	select {
 	case res := <-reply:
 		return res
+	case <-ctx.Done():
+		return nil
 	case <-e.loopDone:
 		select {
 		case res := <-reply:
