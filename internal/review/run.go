@@ -763,22 +763,23 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 	fileReader.head = opts.Input.Head
 	fileReader.seedFromResumedTurnCheckpoint(ctx, resume)
 	cfg := agent.RunConfig{
-		Model:           slot.Model,
-		CheckpointModel: slot.Name,
-		Effort:          slot.Effort,
-		SessionID:       opts.sessionID,
-		System:          common.System,
-		Tools:           toolset,
-		Finish:          jsonFinish(rechecksSchema(), logger),
-		RetryFinish:     validateRebuttals,
-		OnReadPage:      fileReader.recordPage,
-		MaxTurns:        60,
-		ContextWindow:   slot.ContextWindow,
-		IdleTimeout:     slot.IdleTimeout,
-		Logger:          logger,
-		History:         history,
-		Resume:          resume,
-		OnCheckpoint:    onCheckpoint,
+		Model:                         slot.Model,
+		CheckpointModel:               slot.Name,
+		Effort:                        slot.Effort,
+		SessionID:                     opts.sessionID,
+		System:                        common.System,
+		Tools:                         toolset,
+		Finish:                        jsonFinish(rechecksSchema(), logger),
+		RetryFinish:                   validateRebuttals,
+		OnReadPage:                    fileReader.recordPage,
+		MaxTurns:                      60,
+		ContextWindow:                 slot.ContextWindow,
+		TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
+		IdleTimeout:                   slot.IdleTimeout,
+		Logger:                        logger,
+		History:                       history,
+		Resume:                        resume,
+		OnCheckpoint:                  onCheckpoint,
 	}
 	task := RecheckTask(prior, opts.Language)
 	if opts.TargetOnly {
@@ -1048,24 +1049,35 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		return agent.Result{}, report, err
 	}
 	defer release()
+	// Survey caps its own ContextWindow at half the real window so forked
+	// planner and direction reviewers inherit a compact prefix (<=45% of real
+	// window). Pass the unhalved model window to the summarizer and calibrate
+	// compaction to 75%/85% of the survey budget (37.5%/42.5% of real window)
+	// so Survey avoids premature 30% triggers while still compacting before
+	// the 90% (45% real) limit reminder.
 	contextWindow := opts.ContextWindow
 	if contextWindow > 0 {
 		contextWindow /= 2
 	}
-	resume, onCheckpoint := cp.agentHooks("survey", 0, opts.checkpointEndpoint())
+	surveyEndpoint := opts.checkpointEndpoint()
+	resume, onCheckpoint := cp.agentHooks("survey", 0, surveyEndpoint)
 	cfg := agent.RunConfig{
-		Model:           opts.Model,
-		CheckpointModel: opts.checkpointEndpoint(),
-		Effort:          opts.Effort,
-		SessionID:       opts.sessionID,
-		System:          common.System,
-		Tools:           toolset,
-		MaxTurns:        60,
-		ContextWindow:   contextWindow,
-		IdleTimeout:     opts.IdleTimeout,
-		Logger:          logger,
-		Resume:          resume,
-		OnCheckpoint:    onCheckpoint,
+		Model:                         opts.Model,
+		CheckpointModel:               surveyEndpoint,
+		Effort:                        opts.Effort,
+		SessionID:                     opts.sessionID,
+		System:                        common.System,
+		Tools:                         toolset,
+		MaxTurns:                      60,
+		ContextWindow:                 contextWindow,
+		CompactionModelWindow:         opts.ContextWindow,
+		CompactionSoftRatio:           0.75,
+		CompactionHardRatio:           0.85,
+		TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(surveyEndpoint) },
+		IdleTimeout:                   opts.IdleTimeout,
+		Logger:                        logger,
+		Resume:                        resume,
+		OnCheckpoint:                  onCheckpoint,
 	}
 	res, err := opts.runAgent(ctx, cp, "survey", opts.Client, cfg, surveyInitialParts(common, surveyTaskForOpts(common, opts)))
 	report.Stats = res.Stats
@@ -1098,23 +1110,25 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		return nil, nil, report, err
 	}
 	defer release()
-	resume, onCheckpoint := cp.agentHooks("planner", len(survey.Messages), opts.checkpointEndpoint())
+	plannerEndpoint := opts.checkpointEndpoint()
+	resume, onCheckpoint := cp.agentHooks("planner", len(survey.Messages), plannerEndpoint)
 	cfg := agent.RunConfig{
-		Model:           opts.Model,
-		CheckpointModel: opts.checkpointEndpoint(),
-		Effort:          opts.Effort,
-		SessionID:       opts.sessionID,
-		System:          common.System,
-		Tools:           toolset,
-		MaxTurns:        3,
-		ContextWindow:   opts.ContextWindow,
-		IdleTimeout:     opts.IdleTimeout,
-		Logger:          logger,
-		History:         survey.Messages,
-		Resume:          resume,
-		OnCheckpoint:    onCheckpoint,
-		OnFirstResponse: onFirstResponse,
-		Finish:          directionsFinish(logger),
+		Model:                         opts.Model,
+		CheckpointModel:               plannerEndpoint,
+		Effort:                        opts.Effort,
+		SessionID:                     opts.sessionID,
+		System:                        common.System,
+		Tools:                         toolset,
+		MaxTurns:                      3,
+		ContextWindow:                 opts.ContextWindow,
+		TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(plannerEndpoint) },
+		IdleTimeout:                   opts.IdleTimeout,
+		Logger:                        logger,
+		History:                       survey.Messages,
+		Resume:                        resume,
+		OnCheckpoint:                  onCheckpoint,
+		OnFirstResponse:               onFirstResponse,
+		Finish:                        directionsFinish(logger),
 	}
 	res, err := opts.runAgent(ctx, cp, "planner", opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithHints(opts.Input, common.changeHintsFor(opts.Input), opts.Language)}})
 	report.Stats = res.Stats
@@ -1210,20 +1224,21 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				resume, onCheckpoint = cp.agentHooks(name, len(history), slot.Name)
 			}
 			cfg := agent.RunConfig{
-				Model:           slot.Model,
-				CheckpointModel: slot.Name,
-				Effort:          slot.Effort,
-				SessionID:       opts.sessionID,
-				System:          common.System,
-				Tools:           toolset,
-				Finish:          jsonFinish(findingsSchema(), logger),
-				MaxTurns:        60,
-				ContextWindow:   slot.ContextWindow,
-				IdleTimeout:     slot.IdleTimeout,
-				Logger:          logger,
-				History:         history,
-				Resume:          resume,
-				OnCheckpoint:    onCheckpoint,
+				Model:                         slot.Model,
+				CheckpointModel:               slot.Name,
+				Effort:                        slot.Effort,
+				SessionID:                     opts.sessionID,
+				System:                        common.System,
+				Tools:                         toolset,
+				Finish:                        jsonFinish(findingsSchema(), logger),
+				MaxTurns:                      60,
+				ContextWindow:                 slot.ContextWindow,
+				TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
+				IdleTimeout:                   slot.IdleTimeout,
+				Logger:                        logger,
+				History:                       history,
+				Resume:                        resume,
+				OnCheckpoint:                  onCheckpoint,
 			}
 			checklistsSection := resolver.RenderReviewSection(directionChecklistPaths(directions[k-1], reviewed), byteCap)
 			initial := []llm.Part{{Kind: llm.PartText, Text: directionTask(directions, k, opts.Language, checklistsSection)}}
@@ -1349,20 +1364,21 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		}
 		resume, onCheckpoint := cp.agentHooks(name, 0, slot.Name)
 		cfg := agent.RunConfig{
-			Model:           slot.Model,
-			CheckpointModel: slot.Name,
-			Effort:          slot.Effort,
-			SessionID:       opts.sessionID,
-			System:          common.System,
-			Tools:           toolset,
-			Finish:          jsonFinish(schema, logger),
-			MaxTurns:        60,
-			ContextWindow:   slot.ContextWindow,
-			IdleTimeout:     slot.IdleTimeout,
-			Logger:          logger,
-			Resume:          resume,
-			OnCheckpoint:    onCheckpoint,
-			OnFirstResponse: firstResponse,
+			Model:                         slot.Model,
+			CheckpointModel:               slot.Name,
+			Effort:                        slot.Effort,
+			SessionID:                     opts.sessionID,
+			System:                        common.System,
+			Tools:                         toolset,
+			Finish:                        jsonFinish(schema, logger),
+			MaxTurns:                      60,
+			ContextWindow:                 slot.ContextWindow,
+			TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
+			IdleTimeout:                   slot.IdleTimeout,
+			Logger:                        logger,
+			Resume:                        resume,
+			OnCheckpoint:                  onCheckpoint,
+			OnFirstResponse:               firstResponse,
 		}
 		res, err := opts.runAgent(ctx, cp, name, slot.Client, cfg, initialParts(common, task))
 		reports[i].Stats = res.Stats
