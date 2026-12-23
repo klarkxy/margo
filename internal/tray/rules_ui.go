@@ -79,64 +79,36 @@ func (m *Model) autoDiscoveryCard(c *ui.Context, pal palette, d discoveryRead) {
 	})
 }
 
+func (m *Model) autoPostSourceLabel(src string) string {
+	trimmed := strings.TrimSpace(src)
+	if trimmed == "" || trimmed == "watch.auto_post" || trimmed == "watch" {
+		return m.Text("sourceGlobalDefault")
+	}
+	return m.localizedResolutionSource(strings.TrimSuffix(trimmed, ".auto_post"))
+}
+
 func (m *Model) repoPostAddStats(repo string, d discoveryRead) (openCount, reviewCount int, known bool) {
 	key := store.RepoKey(repo)
-	// Prefer live server PreviewWatch RepoHits when current.
+	// Require live server PreviewWatch so open PR / rule evaluation counts are
+	// never fabricated from incomplete local PRView fields.
 	m.mu.Lock()
 	previewValid := m.rulePreviewValid && m.rulePreviewRev == m.cfgRevision && m.rulePreviewEdit == m.cfgEditRev
 	preview := m.rulePreview
-	prs := m.prs
 	m.mu.Unlock()
-	if previewValid {
-		for _, rh := range preview.RepoHits {
-			if store.RepoKey(rh.Name) == key {
-				return rh.OpenPRs, rh.ReviewPRs, true
-			}
+	if !previewValid {
+		return 0, 0, false
+	}
+	for _, rh := range preview.RepoHits {
+		if store.RepoKey(rh.Name) == key {
+			return rh.OpenPRs, rh.ReviewPRs, true
 		}
 	}
-	// Fallback: check inventory open count + locally observed PRs for this repo.
-	var invOpen *int
+	// If the server preview succeeded and inventory confirmed this repo was
+	// scanned cleanly with 0 open PRs, report 0/0; otherwise stay pending.
 	for _, r := range d.inventory.Repos {
-		if store.RepoKey(r.Name) == key && r.Scan == "success" && !r.Stale && r.OpenCount != nil {
-			v := *r.OpenCount
-			invOpen = &v
-			break
+		if store.RepoKey(r.Name) == key && r.Scan == "success" && !r.Stale && r.OpenCount != nil && *r.OpenCount == 0 {
+			return 0, 0, true
 		}
-	}
-	cfg, err := m.cfgForm.toConfig(m.cfgBase)
-	if err != nil {
-		cfg = m.cfgBase
-	}
-	routes := store.EffectiveRoutes(cfg)
-	me := strings.TrimSpace(d.inventory.Login)
-	if me == "" {
-		me = strings.TrimSpace(cfg.GitHub.User)
-	}
-	obsOpen, obsReview := 0, 0
-	for _, pr := range prs {
-		if pr.State != "open" || store.RepoKey(pr.Key.FullName()) != key {
-			continue
-		}
-		obsOpen++
-		eval := store.EvaluateReviewRules(routes, store.RouteContext{
-			RepoName:          pr.Key.FullName(),
-			Author:            pr.Author,
-			AuthorAssociation: pr.AuthorAssociation,
-			Me:                me,
-		})
-		if eval.State == store.RuleEvalMatched && eval.Action == store.RouteActionReview {
-			obsReview++
-		}
-	}
-	if obsOpen > 0 {
-		total := obsOpen
-		if invOpen != nil && *invOpen > total {
-			total = *invOpen
-		}
-		return total, obsReview, true
-	}
-	if invOpen != nil {
-		return *invOpen, 0, true
 	}
 	return 0, 0, false
 }
@@ -210,16 +182,14 @@ func (m *Model) ensureRulePreview() {
 	})
 }
 
-// ruleLiveHitCounts returns per-rule open PR hit counts and unmatched count.
-// Uses the server's POST /api/watch/preview when current, and falls back to
-// evaluating currently observed open PRs locally so editing stays responsive.
+// ruleLiveHitCounts returns per-rule open PR hit counts and unmatched count
+// from the server's POST /api/watch/preview when current. Never fabricates
+// local counts from incomplete PRView records lacking reviewer metadata.
 func (m *Model) ruleLiveHitCounts() (hits []int, unmatched int, hasData bool) {
 	routes := m.previewRoutes(m.cfgForm.Routes)
 	m.mu.Lock()
 	valid := m.rulePreviewValid && m.rulePreviewRev == m.cfgRevision && m.rulePreviewEdit == m.cfgEditRev
 	preview := m.rulePreview
-	prs := m.prs
-	login := m.discovery.inventory.Login
 	m.mu.Unlock()
 
 	if valid && len(preview.RuleHits) == len(routes) {
@@ -229,45 +199,7 @@ func (m *Model) ruleLiveHitCounts() (hits []int, unmatched int, hasData bool) {
 		}
 		return hits, preview.UnmatchedOpenPRs, true
 	}
-
-	openCount := 0
-	for _, pr := range prs {
-		if pr.State == "open" {
-			openCount++
-		}
-	}
-	if openCount == 0 {
-		return nil, 0, false
-	}
-	hits = make([]int, len(routes))
-	me := strings.TrimSpace(login)
-	if me == "" {
-		me = strings.TrimSpace(m.cfgBase.GitHub.User)
-	}
-	for _, pr := range prs {
-		if pr.State != "open" {
-			continue
-		}
-		ctx := store.RouteContext{
-			RepoName:          pr.Key.FullName(),
-			Author:            pr.Author,
-			AuthorAssociation: pr.AuthorAssociation,
-			Me:                me,
-		}
-		for i, r := range routes {
-			if r.Action == "" && store.MatchRouteConditions(r, ctx) {
-				hits[i]++
-			}
-		}
-		d := store.EvaluateReviewRules(routes, ctx)
-		switch d.State {
-		case store.RuleEvalMatched:
-			hits[d.Index]++
-		case store.RuleEvalNoMatch:
-			unmatched++
-		}
-	}
-	return hits, unmatched, true
+	return nil, 0, false
 }
 
 func (m *Model) renderRuleConditionChips(c *ui.Context, pal palette, route store.RouteConfig) {
@@ -293,6 +225,12 @@ func (m *Model) renderRuleConditionChips(c *ui.Context, pal palette, route store
 		}
 		if route.Effort != "" {
 			uiBadge(c, m.Text("runPreviewEffort")+": "+m.effortValueLabel(route.Effort), toneNeutral)
+		}
+		if route.Plan != "" {
+			uiBadge(c, m.Text("runPreviewPlan")+": "+m.planValueLabel(route.Plan), toneNeutral)
+		}
+		if route.Timeout != "" {
+			uiBadge(c, m.Text("cfgTimeout")+": "+route.Timeout, toneNeutral)
 		}
 	})
 }
@@ -367,14 +305,34 @@ func (m *Model) ruleWhoEditor(c *ui.Context, pal palette, who *[]string, stagesC
 			for _, token := range []string{store.RouteWhoMe, store.RouteWhoRequested} {
 				active := slices.Contains(*who, token)
 				if uiButtonChoice(c, m.ruleWhoTokenLabel(token), active).Clicked() {
+					next := slices.Clone(*who)
 					if active {
-						*who = slices.DeleteFunc(slices.Clone(*who), func(s string) bool { return s == token })
-						if len(*who) == 0 {
-							*who = nil
-						}
+						next = slices.DeleteFunc(next, func(s string) bool { return s == token })
 					} else {
-						*who = append(slices.Clone(*who), token)
+						// Strip any contradictory negation (!token) before adding positive token.
+						neg := "!" + token
+						next = slices.DeleteFunc(next, func(s string) bool { return s == neg })
+						next = append(next, token)
 					}
+					if len(next) == 0 {
+						next = nil
+					}
+					*who = next
+					changed()
+				}
+			}
+			// Show existing negated who tokens so the user can see and remove them.
+			for _, token := range slices.Clone(*who) {
+				if !strings.HasPrefix(token, "!") {
+					continue
+				}
+				negToken := token
+				if uiButtonChoice(c, m.ruleWhoTokenLabel(negToken), true).Clicked() {
+					next := slices.DeleteFunc(slices.Clone(*who), func(s string) bool { return s == negToken })
+					if len(next) == 0 {
+						next = nil
+					}
+					*who = next
 					changed()
 				}
 			}

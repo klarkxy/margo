@@ -21,25 +21,59 @@ func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy
 	if repo != nil {
 		mode = repo.EffectiveWatchMode()
 	}
-	destination := m.Text("overviewLocal")
-	autoPost := cfg.EffectiveAutoPost(name)
-	if autoPost {
-		destination = m.Text("overviewGitHub")
-	}
+	fallbackAutoPost := cfg.EffectiveAutoPost(name)
 	for _, role := range cfg.Watch.Authors {
 		if role != strings.TrimSpace(role) || !store.IsGitHubAuthorRole(role) {
-			return repoOverviewPolicy{inherited: repo == nil || repo.AutoPost == nil, mode: mode, scope: m.Text("overviewInvalidRole") + " · " + m.Text("repoRolesEmpty"), destination: destination, autoPost: autoPost, empty: true}
+			dest := m.Text("overviewLocal")
+			if fallbackAutoPost {
+				dest = m.Text("overviewGitHub")
+			}
+			return repoOverviewPolicy{inherited: repo == nil || repo.AutoPost == nil, mode: mode, scope: m.Text("overviewInvalidRole") + " · " + m.Text("repoRolesEmpty"), destination: dest, autoPost: fallbackAutoPost, empty: true}
 		}
 	}
 	routes := store.EffectiveRoutes(cfg)
 	matchedRules := 0
+	canPost, canLocal := false, false
 	for _, r := range routes {
 		if r.Action == "" {
 			continue
 		}
-		if len(r.Repos) == 0 || store.MatchRouteConditions(store.RouteConfig{Repos: r.Repos}, store.RouteContext{RepoName: name}) {
-			matchedRules++
+		if len(r.Repos) > 0 && !store.MatchRouteConditions(store.RouteConfig{Repos: r.Repos}, store.RouteContext{RepoName: name}) {
+			continue
 		}
+		matchedRules++
+		if r.Action == store.RouteActionReview {
+			if r.AutoPost != nil {
+				if *r.AutoPost {
+					canPost = true
+				} else {
+					canLocal = true
+				}
+			} else if fallbackAutoPost {
+				canPost = true
+			} else {
+				canLocal = true
+			}
+		}
+		if len(r.Authors) == 0 && len(r.Who) == 0 {
+			break
+		}
+	}
+	autoPost := fallbackAutoPost
+	destination := m.Text("overviewLocal")
+	switch {
+	case canPost && canLocal:
+		autoPost = true
+		destination = m.Text("overviewDependsOnRules")
+	case canPost:
+		autoPost = true
+		destination = m.Text("overviewGitHub")
+	case canLocal:
+		autoPost = false
+		destination = m.Text("overviewLocal")
+	case fallbackAutoPost:
+		autoPost = true
+		destination = m.Text("overviewGitHub")
 	}
 	scope := m.Text("repoRuleCoverageNone")
 	if matchedRules > 0 {

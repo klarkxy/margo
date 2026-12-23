@@ -182,6 +182,124 @@ func TestPRListMatchedRuleAndCreateRuleFromPR(t *testing.T) {
 	}
 }
 
+func TestOrderedRulesReviewReworkRegressions(t *testing.T) {
+	on, off := true, false
+
+	// 1. Repo overview reflects rule-level auto_post (mixed -> depends on rules, single on -> GitHub).
+	cfg := store.DefaultConfig()
+	cfg.Watch.AutoPost = false
+	cfg.Routes = []store.RouteConfig{
+		{Name: "r-on", Repos: []string{"o/mixed"}, Authors: []string{"OWNER"}, Action: store.RouteActionReview, AutoPost: &on},
+		{Name: "r-off", Repos: []string{"o/mixed"}, Authors: []string{"CONTRIBUTOR"}, Action: store.RouteActionReview, AutoPost: &off},
+		{Name: "r-only-on", Repos: []string{"o/post"}, Action: store.RouteActionReview, AutoPost: &on},
+	}
+	m := NewModel(&fakeClient{status: api.Status{Language: "en"}, cfg: cfg, hasCfg: true})
+	m.cfgBase, m.cfgForm, m.cfgFormInit = cfg, newConfigForm(cfg), true
+	if p := m.overviewPolicy("o/mixed", cfg); p.destination != m.Text("overviewDependsOnRules") || !p.autoPost {
+		t.Fatalf("mixed rule auto_post overview = %+v", p)
+	}
+	if p := m.overviewPolicy("o/post", cfg); p.destination != m.Text("overviewGitHub") || !p.autoPost {
+		t.Fatalf("rule auto_post=true overview = %+v", p)
+	}
+
+	// 2. Hit counts & post-add stats stay pending/unknown until server PreviewWatch responds.
+	m.prs = []engine.PRView{{Key: state.NewPRKey("o", "mixed", 1), State: "open", Author: "a"}}
+	if _, _, hasData := m.ruleLiveHitCounts(); hasData {
+		t.Fatal("ruleLiveHitCounts fabricated counts without valid server preview")
+	}
+	if _, _, known := m.repoPostAddStats("o/mixed", discoveryRead{}); known {
+		t.Fatal("repoPostAddStats fabricated counts without valid server preview")
+	}
+
+	// 3. Bot self-only warning derives from active rules, not deprecated WatchWhoIdx.
+	cfgBot := store.DefaultConfig()
+	cfgBot.Routes = []store.RouteConfig{{Name: "req", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview}}
+	m.cfgBase, m.cfgForm = cfgBot, newConfigForm(cfgBot)
+	if m.rulesOnlyMatchSelf() {
+		t.Fatal("who:requested rule must not trigger self-only bot warning")
+	}
+	cfgBot.Routes = store.DefaultRoutes()
+	m.cfgBase, m.cfgForm = cfgBot, newConfigForm(cfgBot)
+	if !m.rulesOnlyMatchSelf() {
+		t.Fatal("default who:me rule should trigger self-only bot warning")
+	}
+
+	// 4. autoPostSourceLabel localizes watch.auto_post instead of raw "watch".
+	if got := m.autoPostSourceLabel("watch.auto_post"); got != m.Text("sourceGlobalDefault") {
+		t.Fatalf("autoPostSourceLabel(watch.auto_post) = %q, want %q", got, m.Text("sourceGlobalDefault"))
+	}
+
+	// 5. ruleWhoEditor strips contradictory !me when clicking Created by me.
+	who := []string{"!" + store.RouteWhoMe}
+	vWho := ui.NewTester(func(c *ui.Context) { m.ruleWhoEditor(c, lightPalette, &who, false) }, 600, 200)
+	if err := vWho.Click(m.Text("ruleWhoMe")); err != nil {
+		t.Fatal(err)
+	}
+	if len(who) != 1 || who[0] != store.RouteWhoMe {
+		t.Fatalf("toggling me on !me left contradictory who=%v", who)
+	}
+
+	// 6. Empty review rules render None (not Unknown) in confirmation dialog.
+	cfgNoRules := store.DefaultConfig()
+	cfgNoRules.Routes = nil
+	vConfirm := ui.NewTester(func(c *ui.Context) {
+		m.scopeDetails(c, watchConfirmation{cfg: cfgNoRules, preview: api.WatchPreview{Added: []string{}, Removed: []string{}, UnknownOwners: []string{}}})
+	}, 600, 600)
+	joinedConfirm := strings.Join(vConfirm.Texts(), " | ")
+	if strings.Contains(joinedConfirm, m.Text("ruleActiveSummary")+" · "+m.Text("impactUnknown")) {
+		t.Fatalf("empty rules rendered as unknown in confirmation: %s", joinedConfirm)
+	}
+
+	// 7. undoMode restores follow-discovery ("") on override-only repo instead of explicit include.
+	m.cfgBase = store.DefaultConfig()
+	m.cfgForm = newConfigForm(m.cfgBase)
+	m.cfgForm.Repos = []store.RepoConfig{{Name: "acme/app", WatchMode: store.RepoWatchExclude, Model: "p/m"}}
+	m.undoMode(repoRow{Name: "acme/app", Index: 0}, "")
+	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].EffectiveWatchMode() != "" || m.cfgForm.Repos[0].Model != "p/m" {
+		t.Fatalf("undoMode did not restore follow-discovery: %+v", m.cfgForm.Repos)
+	}
+
+	// 8. Rule card renders plan and timeout overrides.
+	cfgPT := store.DefaultConfig()
+	cfgPT.Routes = []store.RouteConfig{{Name: "deep", Action: store.RouteActionReview, Plan: "groups", Timeout: "20m"}}
+	m.cfgBase, m.cfgForm = cfgPT, newConfigForm(cfgPT)
+	vCard := ui.NewTester(func(c *ui.Context) { m.renderRuleConditionChips(c, lightPalette, cfgPT.Routes[0]) }, 800, 200)
+	cardText := strings.Join(vCard.Texts(), " | ")
+	if !strings.Contains(cardText, m.Text("runPreviewPlan")+": "+m.planValueLabel("groups")) || !strings.Contains(cardText, m.Text("cfgTimeout")+": 20m") {
+		t.Fatalf("rule card missing plan/timeout badges: %s", cardText)
+	}
+
+	// 9. Settings PR preview distinguishes prRuleSkipped, prRoleExcluded, prAuthorExcluded, prNoRuleMatch.
+	s := prPreviewSnapshot{
+		version: "v1",
+		config:  api.ConfigSnapshot{Revision: "r1"},
+		discovery: discoveryRead{inventory: api.WatchInventory{
+			State: "complete", InventoryVersion: "v1", ConfigRevision: "r1", Login: "me-user",
+			Repos: []api.WatchRepo{{Name: "o/r", InScope: true, Sources: []string{"owner"}, ScopeReason: "owner", Scan: "success"}},
+		}},
+	}
+	baseScopeCfg := store.DefaultConfig()
+	baseScopeCfg.Watch.Owners = []string{"o"}
+	s.config.Config = baseScopeCfg
+	pr := engine.PRView{Key: state.NewPRKey("o", "r", 1), Author: "bob", AuthorAssociation: "CONTRIBUTOR"}
+
+	skipCfg := baseScopeCfg
+	skipCfg.Routes = []store.RouteConfig{{Name: "skip-all", Action: store.RouteActionSkip}}
+	if got := s.scopeLabel(skipCfg, pr); got != "prRuleSkipped" {
+		t.Fatalf("skip rule scopeLabel = %q, want prRuleSkipped", got)
+	}
+	roleCfg := baseScopeCfg
+	roleCfg.Routes = []store.RouteConfig{{Name: "owners-only", Authors: []string{"OWNER"}, Action: store.RouteActionReview}}
+	if got := s.scopeLabel(roleCfg, pr); got != "prRoleExcluded" {
+		t.Fatalf("role filter scopeLabel = %q, want prRoleExcluded", got)
+	}
+	noneCfg := baseScopeCfg
+	noneCfg.Routes = nil
+	if got := s.scopeLabel(noneCfg, pr); got != "prNoRuleMatch" {
+		t.Fatalf("no rules scopeLabel = %q, want prNoRuleMatch", got)
+	}
+}
+
 func TestZZShotsOrderedRules(t *testing.T) {
 	dir := os.Getenv("MARGO_SHOTS")
 	if dir == "" {

@@ -727,7 +727,15 @@ func (m *Model) resolveRoutePreview(cfg store.Config) (runPreview, error) {
 }
 
 func (m *Model) sampleScope() store.RunScope {
-	scope := store.RunScope{RepoName: m.runPreviewRepo, Author: m.runPreviewAuthor}
+	me := strings.TrimSpace(m.discoverySnapshot().inventory.Login)
+	if me == "" {
+		me = strings.TrimSpace(m.cfgBase.GitHub.User)
+	}
+	scope := store.RunScope{
+		RepoName: m.runPreviewRepo,
+		Author:   m.runPreviewAuthor,
+		Me:       me,
+	}
 	if i := m.runPreviewRoleIdx - 1; i >= 0 && i < len(knownRoles) {
 		scope.AuthorAssociation = knownRoles[i]
 	}
@@ -802,7 +810,15 @@ func (m *Model) runPreviewInputs(c *ui.Context, pal palette, roleKey string) {
 func (m *Model) routeMatches() string {
 	cfg := store.Config{Routes: m.previewRoutes(m.cfgForm.Routes)}
 	s := previewScope(cfg, m.sampleScope())
-	matches := store.MatchRoutes(cfg, store.RouteContext{RepoName: s.RepoName, Author: s.Author, AuthorAssociation: s.AuthorAssociation})
+	matches := store.MatchRoutes(cfg, store.RouteContext{
+		RepoName:           s.RepoName,
+		Author:             s.Author,
+		AuthorAssociation:  s.AuthorAssociation,
+		Me:                 s.Me,
+		ReviewersKnown:     s.ReviewersKnown,
+		RequestedReviewers: s.RequestedReviewers,
+		HasPostedDraft:     s.HasPostedDraft,
+	})
 	var confirmed, pending []string
 	matched := make([]bool, len(cfg.Routes))
 	for _, match := range matches {
@@ -857,20 +873,39 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 		if cfg, cerr := m.cfgForm.toConfig(m.cfgBase); cerr == nil {
 			cfg.Routes = m.previewRoutes(cfg.Routes)
 			s := previewScope(cfg, m.sampleScope())
-			me := strings.TrimSpace(m.discoverySnapshot().inventory.Login)
-			if me == "" {
-				me = strings.TrimSpace(cfg.GitHub.User)
-			}
 			ctx := store.RouteContext{
-				RepoName:          s.RepoName,
-				Author:            s.Author,
-				AuthorAssociation: s.AuthorAssociation,
-				Me:                me,
-				ReviewersKnown:    me != "",
+				RepoName:           s.RepoName,
+				Author:             s.Author,
+				AuthorAssociation:  s.AuthorAssociation,
+				Me:                 s.Me,
+				ReviewersKnown:     s.ReviewersKnown,
+				RequestedReviewers: s.RequestedReviewers,
+				HasPostedDraft:     s.HasPostedDraft,
 			}
-			eval := store.EvaluateReviewRules(store.EffectiveRoutes(cfg), ctx)
+			routes := store.EffectiveRoutes(cfg)
+			decisionUnknown := ""
+			for _, r := range routes {
+				if r.Action == "" {
+					continue
+				}
+				if reason := uncertainRoute(r, s); reason != "" {
+					decisionUnknown = reason
+					break
+				}
+				if store.MatchRouteConditions(r, ctx) {
+					break
+				}
+			}
+			eval := store.EvaluateReviewRules(routes, ctx)
 			decisionText := m.Text("prNoRuleMatched")
-			if eval.State == store.RuleEvalMatched {
+			switch {
+			case decisionUnknown != "":
+				decisionText = m.Text(decisionUnknown)
+			case eval.State == store.RuleEvalIdentityUnknown:
+				decisionText = m.Text("previewIdentity")
+			case eval.State == store.RuleEvalReviewersUnknown:
+				decisionText = m.Text("previewRequested")
+			case eval.State == store.RuleEvalMatched:
 				name := strings.TrimSpace(eval.Route.Name)
 				if name == "" {
 					name = fmt.Sprintf("routes[%d]", eval.Index)
@@ -882,6 +917,13 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 			if apOn {
 				apVal = m.Text("ruleAutoPostOn")
 			}
+			apSourceLabel := m.autoPostSourceLabel(apSrc)
+			if decisionUnknown != "" || eval.State == store.RuleEvalIdentityUnknown || eval.State == store.RuleEvalReviewersUnknown {
+				if slices.ContainsFunc(routes, func(r store.RouteConfig) bool { return r.AutoPost != nil }) {
+					apVal = m.Text("prUncertain")
+					apSourceLabel = ""
+				}
+			}
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, m.Text("ruleDecisionCol")).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106)
 				ui.Text(c, decisionText).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0)
@@ -889,7 +931,9 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, m.Text("ruleAutoPostCol")).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106)
 				ui.Text(c, apVal).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0)
-				ui.Text(c, m.localizedResolutionSource(strings.TrimSuffix(apSrc, ".auto_post"))).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(38)
+				if apSourceLabel != "" {
+					ui.Text(c, apSourceLabel).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(38)
+				}
 			})
 		}
 		m.routeMoveControls(c, pal)
@@ -1088,7 +1132,10 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 				editing := m.routeEditing[editKey]
 				modelOptsKey := editKey + ":model-opts"
 				hasModelOpts := route.Model != "" || route.Effort != "" || route.Intensity != "" || route.Plan != "" || route.Timeout != ""
-				modelOptsOpen := m.routeEditing[modelOptsKey] || hasModelOpts
+				modelOptsOpen, modelOptsSet := m.routeEditing[modelOptsKey]
+				if !modelOptsSet {
+					modelOptsOpen = hasModelOpts
+				}
 
 				ui.Column(c).Key(fmt.Sprintf("rule-card:%d", idx)).FillWidth().Padding(10, 12, 10, 12).Gap(7).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 					title := strings.TrimSpace(route.Name)
@@ -1164,6 +1211,16 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 						}
 						if modelOptsOpen {
 							m.routeOverridesEditor(c, pal, fmt.Sprintf("route:%d", idx), &route.Model, &route.Intensity, &route.Effort, true)
+							if route.Plan != "" || route.Timeout != "" {
+								ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+									if route.Plan != "" {
+										uiBadge(c, m.Text("runPreviewPlan")+": "+m.planValueLabel(route.Plan), toneNeutral)
+									}
+									if route.Timeout != "" {
+										uiBadge(c, m.Text("cfgTimeout")+": "+route.Timeout, toneNeutral)
+									}
+								})
+							}
 						}
 						ui.Text(c, m.Text("routeEditImpactSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
 						if m.routeInspectOpen(c, editKey, fmt.Sprintf("%s #%d", m.Text("routeInspectToggle"), idx+1)) {
@@ -1195,7 +1252,11 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 					m.ruleRoleChipsEditor(c, pal, &r.Authors, true)
 					r = m.cfgForm.newRouteDraft()
 					m.routeWarning(c, pal, r)
-					newModelOptsOpen := m.routeEditing["route-new:model-opts"] || m.cfgForm.NewRouteModel != "" || m.cfgForm.NewRouteIntensity != "" || m.cfgForm.NewRouteEffort != ""
+					newHasModelOpts := m.cfgForm.NewRouteModel != "" || m.cfgForm.NewRouteIntensity != "" || m.cfgForm.NewRouteEffort != ""
+					newModelOptsOpen, newModelOptsSet := m.routeEditing["route-new:model-opts"]
+					if !newModelOptsSet {
+						newModelOptsOpen = newHasModelOpts
+					}
 					if uiDisclosure(c, m.Text("ruleModelOptions"), newModelOptsOpen).Clicked() {
 						if m.routeEditing == nil {
 							m.routeEditing = map[string]bool{}

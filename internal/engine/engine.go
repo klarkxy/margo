@@ -39,21 +39,25 @@ type PRProber interface {
 var ErrStopped = errors.New("engine stopped")
 
 type Attempt struct {
-	replyLogin     string
-	replyViewer    int64
-	RefreshPending func(context.Context) ([]followup.Recheck, error)
-	Preflight      *gh.PR
-	closedRequests map[int64]bool
-	Pending        []followup.Recheck
-	ExpectedHead   string
-	ID             string
-	PR             state.PRKey
-	Head           string
-	Trigger        policy.Trigger
-	Retry          int
-	RequestID      string
-	Params         state.ReviewParams
-	Gen            uint64
+	replyLogin         string
+	replyViewer        int64
+	RefreshPending     func(context.Context) ([]followup.Recheck, error)
+	Preflight          *gh.PR
+	closedRequests     map[int64]bool
+	Pending            []followup.Recheck
+	ExpectedHead       string
+	ID                 string
+	PR                 state.PRKey
+	Head               string
+	Trigger            policy.Trigger
+	Retry              int
+	RequestID          string
+	Params             state.ReviewParams
+	Gen                uint64
+	Me                 string
+	ReviewersKnown     bool
+	RequestedReviewers []string
+	HasPostedDraft     bool
 }
 
 type Progress struct{ Stage, Head string }

@@ -162,8 +162,8 @@ func TestPRPreviewScopeAndVersions(t *testing.T) {
 	m.stageConfigEdit()
 	s = m.prPreviewSnapshot()
 	r := m.comparePR(s, a, false)
-	if r.appliedScope != "prScopeMatch" || r.draftScope != "prRoleExcluded" {
-		t.Fatalf("author filters: %+v", r)
+	if r.appliedScope != "prScopeMatch" || r.draftScope != "prRuleSkipped" {
+		t.Fatalf("skip rule filter: %+v", r)
 	}
 	for name, edit := range map[string]func(*prPreviewSnapshot){
 		"inventory changed":   func(x *prPreviewSnapshot) { x.discovery.inventory.InventoryVersion = "other" },

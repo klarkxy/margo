@@ -51,6 +51,9 @@ func init() {
 		"repoRuleCoverage":            {"命中 %d 条审查规则", "Matches %d review rules", "%d 件のレビュールールに一致"},
 		"repoRuleCoverageNone":        {"尚无审查规则命中此仓库", "No review rule matches this repo yet", "このリポジトリに一致するレビュールールはまだありません"},
 		"repoOwnerDiscoveredMode":     {"自动发现轮询", "Auto-discovered", "自動検出でポーリング"},
+		"overviewDependsOnRules":      {"按规则决定（自动发布 / 仅草稿）", "Depends on rules (auto-post / draft)", "ルールによる（自動投稿 / 下書き）"},
+		"previewIdentity":             {"取决于当前 GitHub 账号", "Depends on active GitHub account", "使用する GitHub アカウントによる"},
+		"previewRequested":            {"取决于 PR 是否请求了你审查", "Depends on review request status", "レビュー依頼の有無による"},
 		"noticeLegacyInheritExcluded": {"仓库 %s 原为继承模式且账号不在自动发现名单中，已迁移为“不轮询”。", "Repository %s used legacy inherit mode outside watch.owners and was migrated to Do not poll.", "リポジトリ %s は自動検出対象外の継承モードだったため、ポーリングしない設定に移行しました。"},
 	} {
 		for i, lang := range []string{"zh", "en", "ja"} {

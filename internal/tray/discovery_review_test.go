@@ -170,7 +170,7 @@ func TestDiscoveryStagedFilterAndKnownTotal(t *testing.T) {
 	inv := api.WatchInventory{State: "complete", Summary: api.WatchSummary{InScope: 1, Success: 1}, Repos: []api.WatchRepo{{Name: "o/live", InScope: true, ScopeReason: "explicit_include", WatchMode: "include", Scan: "success"}}}
 	m.cfgForm.Repos = []store.RepoConfig{{Name: "o/new", WatchMode: "include"}, {Name: "o/excluded", WatchMode: "exclude"}, {Name: "o/inherit"}}
 	m.repoQuery = "new"
-	for _, tc := range []struct{ filter, n, total int }{{inventoryWatched, 1, 3}, {inventoryAll, 1, 4}, {inventoryExcluded, 0, 1}, {inventoryIssues, 0, 0}} {
+	for _, tc := range []struct{ filter, n, total int }{{inventoryWatched, 1, 2}, {inventoryAll, 1, 4}, {inventoryExcluded, 0, 1}, {inventoryIssues, 0, 0}} {
 		m.inventoryFilter = tc.filter
 		v := ui.NewTester(func(c *ui.Context) { m.inventoryList(c, pal(c), discoveryRead{inventory: inv}, nil, false) }, 920, 740)
 		if !v.HasText(m.Text("discoveryKnown")+" 1") || !v.HasText(fmt.Sprintf(m.Text("discoveryMatches"), tc.n, tc.total)) || v.HasText(m.Text("noMatches")) != (tc.n == 0) || v.HasText("o/new") != (tc.n == 1) {

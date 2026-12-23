@@ -342,7 +342,7 @@ func TestRepoRepairPreservesSelectedLiterals(t *testing.T) {
 	m.cfgForm.Repos[0].Name = "org/app"
 	m.stageConfigEdit()
 	got, err := m.cfgForm.toConfig(cfg)
-	want := []store.RepoConfig{{Name: "org/app", Watch: true, WatchMode: store.RepoWatchInclude, Model: " custom ", Effort: "high"}}
+	want := []store.RepoConfig{{Name: "org/app", Model: " custom ", Effort: "high"}}
 	if err != nil || !slices.Equal(got.Repos, want) || client.saveCalls != 0 {
 		t.Fatalf("rename rewrote selected fields: %#v, %v", got.Repos, err)
 	}

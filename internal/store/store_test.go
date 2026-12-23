@@ -586,8 +586,8 @@ func TestRepoWatchModeCompatibilityAndValidation(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"name":"acme/app","model":"m"}`), &omitted); err != nil {
 		t.Fatal(err)
 	}
-	if omitted.EffectiveWatchMode() != RepoWatchInclude || !omitted.EffectivelyWatched(watch) || !omitted.EffectivelyWatched(WatchConfig{}) {
-		t.Fatalf("omitted=%+v want include+watched by default", omitted)
+	if omitted.EffectiveWatchMode() != "" || !omitted.EffectivelyWatched(watch) || omitted.EffectivelyWatched(WatchConfig{}) {
+		t.Fatalf("omitted=%+v want follow-discovery (watched via owner only)", omitted)
 	}
 
 	var legacyTrue RepoConfig

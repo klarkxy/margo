@@ -114,6 +114,14 @@ func TestRouteBuilderAdvancedRoundTrip(t *testing.T) {
 		}
 	}
 	check("previous")
+	// Model options start expanded when overrides already exist; verify collapse/re-expand works.
+	if err := v.Click(m.Text("ruleModelOptions")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if v.HasText(m.Text("modelChange")) {
+		t.Fatal("model options did not collapse when clicked")
+	}
 	if err := v.Click(m.Text("ruleModelOptions")); err != nil {
 		t.Fatal(err)
 	}

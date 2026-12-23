@@ -54,11 +54,12 @@ func TestDiscovery_T08ScopeAndRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			w := New(Options{})
-			want := r.WatchMode != "exclude"
-			if w.Scope(cfg, "acme/r").Watched != want {
+			explicitInclude := r.WatchMode == "include" || r.Watch
+			if w.Scope(cfg, "acme/r").Watched != explicitInclude {
 				t.Fatalf("pending: %+v", r)
 			}
 			w.discovered["acme"] = []gh.Repo{{Name: "r"}}
+			want := explicitInclude || (r.WatchMode != "exclude" && owner)
 			targets := w.EffectiveWatchRepos(cfg)
 			if w.Scope(cfg, "ACME/R").Watched != want || (len(targets) == 1) != want || len(targets) > 1 {
 				t.Fatalf("owner=%v %+v: %+v", owner, r, targets)

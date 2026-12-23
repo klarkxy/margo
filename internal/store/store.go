@@ -141,26 +141,41 @@ func EqualRepoConfig(a, b RepoConfig) bool {
 
 func (r RepoConfig) EffectiveWatchMode() string {
 	switch strings.ToLower(strings.TrimSpace(r.WatchMode)) {
+	case RepoWatchInclude:
+		return RepoWatchInclude
 	case RepoWatchExclude:
 		return RepoWatchExclude
-	default:
+	}
+	if r.Watch {
 		return RepoWatchInclude
 	}
+	return ""
 }
 
 func (r *RepoConfig) SetWatchMode(mode string) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case RepoWatchInclude:
+		r.Watch = true
+		r.WatchMode = RepoWatchInclude
 	case RepoWatchExclude:
 		r.Watch = false
 		r.WatchMode = RepoWatchExclude
 	default:
-		r.Watch = true
-		r.WatchMode = RepoWatchInclude
+		r.Watch = false
+		r.WatchMode = ""
 	}
 }
 
-func (r RepoConfig) EffectivelyWatched(_ WatchConfig) bool {
-	return r.EffectiveWatchMode() == RepoWatchInclude
+func (r RepoConfig) EffectivelyWatched(watch WatchConfig) bool {
+	switch r.EffectiveWatchMode() {
+	case RepoWatchInclude:
+		return true
+	case RepoWatchExclude:
+		return false
+	default:
+		owner, _, ok := strings.Cut(strings.TrimSpace(r.Name), "/")
+		return ok && watch.HasOwner(owner)
+	}
 }
 
 type PersonConfig struct {
@@ -195,6 +210,37 @@ type WatchConfig struct {
 	WaitForChecks *bool             `json:"wait_for_checks,omitempty"`
 	Owners        []string          `json:"owners,omitempty"`
 	Limits        WatchLimitsConfig `json:"limits"`
+}
+
+func (w WatchConfig) MarshalJSON() ([]byte, error) {
+	type watchConfigAlias struct {
+		Interval      string            `json:"interval"`
+		Who           string            `json:"who,omitempty"`
+		Authors       *[]string         `json:"authors,omitempty"`
+		Debounce      string            `json:"debounce"`
+		MaxJobs       int               `json:"max_jobs"`
+		JobTimeout    string            `json:"job_timeout"`
+		AutoPost      bool              `json:"auto_post"`
+		WaitForChecks *bool             `json:"wait_for_checks,omitempty"`
+		Owners        []string          `json:"owners,omitempty"`
+		Limits        WatchLimitsConfig `json:"limits"`
+	}
+	out := watchConfigAlias{
+		Interval:      w.Interval,
+		Who:           w.Who,
+		Debounce:      w.Debounce,
+		MaxJobs:       w.MaxJobs,
+		JobTimeout:    w.JobTimeout,
+		AutoPost:      w.AutoPost,
+		WaitForChecks: w.WaitForChecks,
+		Owners:        w.Owners,
+		Limits:        w.Limits,
+	}
+	if w.Authors != nil {
+		authors := w.Authors
+		out.Authors = &authors
+	}
+	return json.Marshal(out)
 }
 
 type LogsConfig struct {

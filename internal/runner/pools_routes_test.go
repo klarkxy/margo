@@ -203,3 +203,48 @@ func TestPreparePRReviewRecordsSelectedMemberEffort(t *testing.T) {
 		t.Fatalf("actual backup requested medium, got draft %s %s and result effort %q", draft.Model, draft.Effort, result.Effort)
 	}
 }
+
+func TestPreparePRReviewAppliesWhoRouteModelAndEffort(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	secret.UseMemoryForTest(t)
+	_, base, head := setupReviewPRRepo(t)
+	var seenModel, seenEffort string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/7":
+			fmt.Fprintf(w, `{"number":7,"state":"open","user":{"login":"alice"},"author_association":"CONTRIBUTOR","requested_reviewers":[{"login":"bot-me"}],"head":{"sha":%q},"base":{"repo":{"full_name":"o/r"},"sha":%q,"ref":"main"}}`, head, base)
+		case "/v1/chat/completions":
+			var payload struct {
+				Model  string `json:"model"`
+				Effort string `json:"reasoning_effort"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Error(err)
+			}
+			seenModel, seenEffort = payload.Model, payload.Effort
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"{\"findings\":[]}"}}]}`)
+			fmt.Fprint(w, "\ndata: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "test", Protocol: store.ProtocolOpenAIChat, BaseURL: server.URL + "/v1"}}
+	cfg.Model, cfg.Effort = "test/fallback", "low"
+	cfg.Routes = []store.RouteConfig{
+		{Name: "requested-high", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview, Model: "test/req-model", Effort: "high"},
+	}
+	db := openBookLedger(t)
+	result, err := reviewPRForTest(t.Context(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}}, PRRequest{
+		Owner: "o", Repo: "r", Number: 7, Me: "bot-me",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seenModel != "req-model" || seenEffort != "high" || result.Model != "test/req-model" || result.Effort != "high" {
+		t.Fatalf("who:requested route model/effort ignored: seen=(%q,%q) result=(%q,%q)", seenModel, seenEffort, result.Model, result.Effort)
+	}
+}

@@ -84,14 +84,18 @@ type PRRequest struct {
 	Target       *followup.Recheck
 	Pending      []followup.Recheck
 
-	Owner   string
-	Repo    string
-	Number  int
-	Model   string
-	Effort  string
-	Plan    string
-	PTC     *bool
-	Timeout string
+	Owner              string
+	Repo               string
+	Number             int
+	Me                 string
+	ReviewersKnown     bool
+	RequestedReviewers []string
+	HasPostedDraft     bool
+	Model              string
+	Effort             string
+	Plan               string
+	PTC                *bool
+	Timeout            string
 	// MaxLines caps the review scope by changed lines. The caller decides
 	// whether a limit applies; zero means no limit.
 	MaxLines        int
@@ -190,7 +194,7 @@ func ValidatePRRequest(cfg store.Config, req PRRequest) error {
 		return validatePRModel(cfg, req.Model)
 	}
 	for _, r := range cfg.Routes {
-		if r.Model != "" && len(r.Authors) > 0 {
+		if r.Model != "" && (len(r.Authors) > 0 || len(r.Who) > 0) {
 			return nil
 		}
 	}
@@ -315,13 +319,27 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
 	person := store.FindPerson(d.Config, pr.Author)
+	me := strings.TrimSpace(req.Me)
+	if me == "" {
+		me = strings.TrimSpace(d.Config.GitHub.User)
+	}
+	reviewersKnown := req.ReviewersKnown
+	requestedReviewers := req.RequestedReviewers
+	if pull.ReviewersKnown {
+		reviewersKnown = true
+		requestedReviewers = pull.RequestedReviewers
+	}
 	settings, err := store.ResolveRunFor(d.Config, store.RunScope{
-		Repo:              repoEntry,
-		Person:            person,
-		RepoName:          req.Owner + "/" + req.Repo,
-		Author:            pr.Author,
-		AuthorAssociation: pr.AuthorAssociation,
-		Flags:             store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout, Plan: req.Plan, PTC: req.PTC, Intensity: req.Intensity},
+		Repo:               repoEntry,
+		Person:             person,
+		RepoName:           req.Owner + "/" + req.Repo,
+		Author:             pr.Author,
+		AuthorAssociation:  pr.AuthorAssociation,
+		Me:                 me,
+		ReviewersKnown:     reviewersKnown,
+		RequestedReviewers: requestedReviewers,
+		HasPostedDraft:     req.HasPostedDraft,
+		Flags:              store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout, Plan: req.Plan, PTC: req.PTC, Intensity: req.Intensity},
 	})
 	if err != nil {
 		return out, fmt.Errorf("%w: %v", ErrUsage, err)

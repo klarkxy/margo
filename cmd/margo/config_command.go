@@ -81,15 +81,20 @@ func runConfigValidate(args []string) int {
 	if unknownErr != nil {
 		problems = append(problems, problem{Path: "", Message: fmt.Sprintf("invalid JSON: %v", unknownErr)})
 	}
-	notices, noticeErr := store.LegacyConfigNotices(data)
-	if noticeErr != nil {
-		notices = []store.ConfigNotice{}
-	}
 	cfg, err := store.LoadConfig()
 	if err != nil {
 		problems = append(problems, problem{Path: "", Message: err.Error()})
 	} else if err := store.ValidateModelTransition(store.Config{}, cfg); err != nil {
 		problems = append(problems, problem{Path: "", Message: err.Error()})
+	}
+	// Re-read raw config after LoadConfig so notices produced during first-time
+	// migration (e.g. rules_migration_excluded_repos) are reported immediately.
+	if fresh, readErr := readRawConfig(); readErr == nil {
+		data = fresh
+	}
+	notices, noticeErr := store.LegacyConfigNotices(data)
+	if noticeErr != nil {
+		notices = []store.ConfigNotice{}
 	}
 	for _, issue := range store.ConfigIssues(cfg) {
 		problems = append(problems, problem{Path: issue.Field, Message: issue.Message})

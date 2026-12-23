@@ -399,4 +399,125 @@ func TestAutoPostMayExpandByRules(t *testing.T) {
 	if !AutoPostMayExpand(baseOff, ruleOn) {
 		t.Fatal("enabling route.auto_post must require confirmation")
 	}
+
+	// Narrowing or removing an earlier review rule with auto_post=nil when a
+	// later rule has auto_post=true allows fallthrough to auto-post -> expands!
+	shadowBase := DefaultConfig()
+	shadowBase.Watch.AutoPost = false
+	shadowBase.Routes = []RouteConfig{
+		{Name: "team-draft", Authors: []string{"OWNER", "MEMBER"}, Action: RouteActionReview},
+		{Name: "fallback-post", Action: RouteActionReview, AutoPost: boolPtr(true)},
+	}
+	shadowNarrow := shadowBase
+	shadowNarrow.Routes = CloneRoutes(shadowBase.Routes)
+	shadowNarrow.Routes[0].Authors = []string{"OWNER"}
+	if !AutoPostMayExpand(shadowBase, shadowNarrow) {
+		t.Fatal("narrowing earlier review rule above auto_post=true rule must require confirmation")
+	}
+	shadowDrop := shadowBase
+	shadowDrop.Routes = CloneRoutes(shadowBase.Routes[1:])
+	if !AutoPostMayExpand(shadowBase, shadowDrop) {
+		t.Fatal("deleting earlier review rule above auto_post=true rule must require confirmation")
+	}
+	shadowModelOnly := shadowBase
+	shadowModelOnly.Routes = CloneRoutes(shadowBase.Routes)
+	shadowModelOnly.Routes[0].Action = ""
+	if !AutoPostMayExpand(shadowBase, shadowModelOnly) {
+		t.Fatal("demoting earlier review rule to model-only above auto_post=true rule must require confirmation")
+	}
+}
+
+func TestSaveAndLoadPreservesEmptyWatchAuthorsDenyAll(t *testing.T) {
+	t.Cleanup(SetConfigDirForTest(t.TempDir()))
+	cfg := DefaultConfig()
+	cfg.Routes = nil
+	cfg.Watch.Authors = []string{}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	loaded, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	d := EvaluateReviewRules(EffectiveRoutes(loaded), RouteContext{
+		RepoName: "o/r", Author: "alice", AuthorAssociation: "OWNER", Me: "alice", ReviewersKnown: true,
+	})
+	if d.State != RuleEvalNoMatch {
+		t.Fatalf("empty watch.authors deny-all reopened on reload: %+v (routes=%+v)", d, loaded.Routes)
+	}
+}
+
+func TestMatchRouteWhoPositivesFailedDoesNotStallOnUnknownNegation(t *testing.T) {
+	routes := []RouteConfig{
+		{Name: "mine-not-req", Who: []string{RouteWhoMe, "!" + RouteWhoRequested}, Action: RouteActionSkip},
+		{Name: "fallback", Action: RouteActionReview},
+	}
+	// Author != Me so positive "me" definitively fails; unknown "!requested" must NOT stall fallthrough.
+	d := EvaluateReviewRules(routes, RouteContext{
+		RepoName: "o/r", Author: "other", AuthorAssociation: "OWNER", Me: "me-user", ReviewersKnown: false,
+	})
+	if d.State != RuleEvalMatched || d.Index != 1 || d.Action != RouteActionReview {
+		t.Fatalf("expected fallthrough to fallback rule, got %+v", d)
+	}
+}
+
+func TestLegacyInheritMigrationOnInvalidRepoNameRemainsLoadable(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	raw := []byte(`{"watch":{"owners":["acme"]},"repos":[{"name":"bad-repo","watch_mode":"inherit","model":"m"}]}`)
+	path, err := ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("invalid repo name with legacy inherit failed LoadConfig: %v", err)
+	}
+	if len(cfg.Repos) != 1 || cfg.Repos[0].Name != "bad-repo" || cfg.Repos[0].WatchMode != "" {
+		t.Fatalf("migrated invalid repo = %+v", cfg.Repos)
+	}
+	if issues := ConfigIssues(cfg); len(issues) == 0 {
+		t.Fatalf("expected repairable ConfigIssues for invalid repo name")
+	}
+}
+
+func TestExplainConfigUnknownWhenAuthorOrRoleOmitted(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.GitHub.User = "klarkxy"
+	cfg.Routes = []RouteConfig{
+		{Name: "mine", Who: []string{RouteWhoMe}, Action: RouteActionReview, AutoPost: boolPtr(true)},
+	}
+	rows, err := ExplainConfig(cfg, ExplainScope{RepoName: "klarkxy/margo", Me: "klarkxy", ReviewersKnown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]EffectiveSetting{}
+	for _, r := range rows {
+		byKey[r.Key] = r
+	}
+	if byKey["review.decision"].Value != "unknown" || byKey["review.decision"].Source != "author_unknown" {
+		t.Fatalf("missing author should report unknown, got %+v", byKey["review.decision"])
+	}
+	if byKey["review.auto_post"].Value != "unknown" {
+		t.Fatalf("missing author with rule auto_post should report unknown, got %+v", byKey["review.auto_post"])
+	}
+
+	cfgRole := DefaultConfig()
+	cfgRole.Routes = []RouteConfig{
+		{Name: "contrib", Authors: []string{"CONTRIBUTOR"}, Action: RouteActionReview},
+	}
+	rows, err = ExplainConfig(cfgRole, ExplainScope{RepoName: "klarkxy/margo", Author: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey = map[string]EffectiveSetting{}
+	for _, r := range rows {
+		byKey[r.Key] = r
+	}
+	if byKey["review.decision"].Value != "unknown" || byKey["review.decision"].Source != "role_unknown" {
+		t.Fatalf("missing role should report unknown, got %+v", byKey["review.decision"])
+	}
 }

@@ -279,7 +279,7 @@ func TestDiscovery_T06ValidateAndExplain(t *testing.T) {
 	}
 	writeTestConfig(t, `{"watch":{"owners":["acme"]},"repos":[{"name":" Acme/R ","watch":false,"effort":"high"}]}`)
 	out = captureStdout(t, func() { code = runConfig([]string{"explain", "--repo", "acme/R"}) })
-	for _, want := range []string{"watch.owners", "repo.indices", "[0]", "include", "repos[0].watch_mode", "review.decision", "review.rule", "high"} {
+	for _, want := range []string{"watch.owners", "repo.indices", "[0]", "owner", "review.decision", "review.rule", "high"} {
 		if code != 0 || !strings.Contains(out, want) {
 			t.Fatalf("missing %s: %s", want, out)
 		}
@@ -454,5 +454,25 @@ func TestConfigExplainShowsRepoSettingsAndTokenBudgets(t *testing.T) {
 		if gotSetting.Value != want.value || gotSetting.Source != want.source {
 			t.Errorf("%s = {value:%q source:%q}, want {value:%q source:%q}", key, gotSetting.Value, gotSetting.Source, want.value, want.source)
 		}
+	}
+}
+
+func TestConfigValidateReportsInheritMigrationNoticeOnFirstRun(t *testing.T) {
+	isolateConfigTest(t)
+	writeTestConfig(t, `{"watch":{"owners":["acme"]},"repos":[{"name":"other/legacy","watch_mode":"inherit"}]}`)
+	var code int
+	out := captureStdout(t, func() { code = runConfig([]string{"validate", "--json"}) })
+	if code != 0 {
+		t.Fatalf("validate exit %d: %s", code, out)
+	}
+	var got struct {
+		Valid   bool                 `json:"valid"`
+		Notices []store.ConfigNotice `json:"notices"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("json %q: %v", out, err)
+	}
+	if !got.Valid || len(got.Notices) != 1 || got.Notices[0].Code != store.NoticeLegacyInheritExcluded || got.Notices[0].Value != "other/legacy" {
+		t.Fatalf("first config validate missed migration notice: %+v", got)
 	}
 }

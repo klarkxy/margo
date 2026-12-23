@@ -209,7 +209,7 @@ func (s prPreviewSnapshot) scopeLabel(cfg store.Config, pr engine.PRView) string
 		if eval.Action == store.RouteActionReview {
 			return "prScopeMatch"
 		}
-		return "prRoleExcluded"
+		return "prRuleSkipped"
 	default:
 		if pr.Author != "" && !strings.EqualFold(pr.Author, inv.Login) {
 			if meEval := store.EvaluateReviewRules(routes, store.RouteContext{
@@ -222,7 +222,21 @@ func (s prPreviewSnapshot) scopeLabel(cfg store.Config, pr engine.PRView) string
 				return "prAuthorExcluded"
 			}
 		}
-		return "prRoleExcluded"
+		for _, candidateRole := range knownRoles {
+			if strings.EqualFold(candidateRole, scope.AuthorAssociation) {
+				continue
+			}
+			if roleEval := store.EvaluateReviewRules(routes, store.RouteContext{
+				RepoName:          scope.RepoName,
+				Author:            pr.Author,
+				AuthorAssociation: candidateRole,
+				Me:                inv.Login,
+				ReviewersKnown:    false,
+			}); roleEval.State == store.RuleEvalMatched && roleEval.Action == store.RouteActionReview {
+				return "prRoleExcluded"
+			}
+		}
+		return "prNoRuleMatch"
 	}
 }
 

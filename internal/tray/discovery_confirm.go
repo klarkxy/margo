@@ -197,7 +197,8 @@ func (m *Model) scopeDetails(c *ui.Context, scope watchConfirmation) {
 		ui.Text(c, fmt.Sprintf("%s (%d): %s", m.Text(key), len(names), orDefault(strings.Join(names, ", "), m.Text("cfgScopeNone")))).FillWidth().FontSize(13).TextColor(colors.Text)
 	}
 
-	var autoPostOn, autoPostOff, ruleAutoPostOn, ruleAutoPostOff, ruleSummaries []string
+	var autoPostOn, autoPostOff, ruleAutoPostOn, ruleAutoPostOff []string
+	ruleSummaries := []string{}
 	for _, r := range cfg.Repos {
 		if r.AutoPost == nil {
 			continue

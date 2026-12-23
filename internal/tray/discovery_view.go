@@ -406,7 +406,7 @@ func (m *Model) undoMode(row repoRow, mode string) {
 		if store.FindRepo(m.cfgBase, row.Name) == nil && row.Index >= 0 && !m.cfgForm.Repos[row.Index].HasReviewOverrides() {
 			m.deleteRepoRule(row.Index)
 		} else if row.Index >= 0 {
-			m.cfgForm.Repos[row.Index].SetWatchMode(store.RepoWatchInclude)
+			m.cfgForm.Repos[row.Index].SetWatchMode("")
 		}
 		m.stageConfigEdit()
 		return

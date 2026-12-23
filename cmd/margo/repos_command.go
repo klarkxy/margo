@@ -81,7 +81,11 @@ func runReposList(args []string, stdout, stderr io.Writer) int {
 		if label == "" {
 			label = "(unnamed)"
 		}
-		parts := []string{"watch=" + r.EffectiveWatchMode()}
+		watchMode := r.EffectiveWatchMode()
+		if watchMode == "" {
+			watchMode = "auto"
+		}
+		parts := []string{"watch=" + watchMode}
 		if r.Model != "" {
 			parts = append(parts, "model="+r.Model)
 		}

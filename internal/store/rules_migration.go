@@ -116,20 +116,21 @@ func migrateLegacyRules(data []byte) ([]byte, bool, error) {
 				continue
 			}
 
-			isLegacyInherit := mode == legacyRepoWatchInherit || (mode == "" && !watchBool)
+			isLegacyInherit := mode == legacyRepoWatchInherit
 			if isLegacyInherit {
 				owner, _, hasSlash := strings.Cut(trimmedName, "/")
 				if hasSlash && ValidRepoName(trimmedName) {
 					if owners[strings.ToLower(owner)] {
-						entry["watch_mode"] = RepoWatchInclude
-						entry["watch"] = true
+						delete(entry, "watch_mode")
+						entry["watch"] = false
 					} else {
 						entry["watch_mode"] = RepoWatchExclude
 						entry["watch"] = false
 						excludedRepos = append(excludedRepos, trimmedName)
 					}
-				} else if mode == legacyRepoWatchInherit {
-					entry["watch_mode"] = RepoWatchExclude
+				} else {
+					// Preserve invalid repo names as loadable repairable issues instead of failing validateConfig.
+					delete(entry, "watch_mode")
 					entry["watch"] = false
 				}
 			} else if mode == RepoWatchInclude || watchBool {
@@ -357,7 +358,43 @@ func reviewRuleConditionsNarrowedOrEqual(old, next ruleDecisionSig) bool {
 	return authorsOK
 }
 
-func autoPostNarrowedOrSame(oldAP, newAP *bool, next Config) bool {
+func hasRuleAutoPostTrueFrom(rules []ruleDecisionSig, start int) bool {
+	for k := start; k < len(rules); k++ {
+		if rules[k].AutoPost != nil && *rules[k].AutoPost {
+			return true
+		}
+	}
+	return false
+}
+
+func anyRepoOrGlobalAutoPostTrue(cfg Config) bool {
+	if cfg.Watch.AutoPost {
+		return true
+	}
+	for _, r := range cfg.Repos {
+		if r.AutoPost != nil && *r.AutoPost {
+			return true
+		}
+	}
+	return false
+}
+
+func canFallthroughSafely(oldAP *bool, nextRules []ruleDecisionSig, fallthroughStart int, nextCfg Config) bool {
+	// If the shadowed rule explicitly enabled auto_post, falling through can never exceed true.
+	if oldAP != nil && *oldAP {
+		return true
+	}
+	// If the shadowed rule explicitly disabled auto_post, falling through can expand
+	// whenever any repo, global, or later rule can enable auto_post.
+	if oldAP != nil && !*oldAP {
+		return !nextCfg.AnyAutoPostEnabled()
+	}
+	// If the shadowed rule inherited repo/global auto_post (nil), PRs previously got
+	// repo/global auto_post; falling through can still expand if any later rule sets auto_post: true.
+	return !hasRuleAutoPostTrueFrom(nextRules, fallthroughStart)
+}
+
+func autoPostNarrowedOrSame(oldAP, newAP *bool, nextCfg Config) bool {
 	if equalBoolPtr(oldAP, newAP) {
 		return true
 	}
@@ -369,27 +406,18 @@ func autoPostNarrowedOrSame(oldAP, newAP *bool, next Config) bool {
 	if newAP != nil && *newAP {
 		return false
 	}
-	// newAP == nil (inherit repo/global):
-	// From true -> nil is safe only when global and all repos have auto_post off,
-	// or at minimum from true -> nil never exceeds true!
+	// From true -> nil can never exceed true.
 	if oldAP != nil && *oldAP {
 		return true
 	}
 	// From false -> nil can expand if global or any repo has auto_post on.
-	if next.Watch.AutoPost {
-		return false
-	}
-	for _, r := range next.Repos {
-		if r.AutoPost != nil && *r.AutoPost {
-			return false
-		}
-	}
-	return true
+	return !anyRepoOrGlobalAutoPostTrue(nextCfg)
 }
 
 // rulesAutoPostMayExpand returns false only when the change from base to next
 // is provably unchanged or strictly narrowing (deleting review rules, changing
-// review -> skip, inserting skip rules, or narrowing rule auto_post).
+// review -> skip, inserting skip rules, or narrowing rule auto_post) without
+// letting previously shadowed PRs fall through to a later auto_post: true rule.
 func rulesAutoPostMayExpand(base, next []RouteConfig, nextCfg Config) bool {
 	a := extractRuleDecisionSigs(base)
 	b := extractRuleDecisionSigs(next)
@@ -397,20 +425,13 @@ func rulesAutoPostMayExpand(base, next []RouteConfig, nextCfg Config) bool {
 		return false
 	}
 
-	// Walk both lists greedily to verify b is a monotonic narrowing of a:
-	// - Every item in b must either be a newly inserted skip rule (with no auto_post:true),
-	//   or correspond in order to an item in a with identical conditions where
-	//   action did not widen (skip -> review is forbidden; "" -> review is forbidden)
-	//   and auto_post did not widen.
-	// - Any skipped item from a must NOT be a skip rule (removing a skip rule can
-	//   expose PRs to later review rules) and must NOT be an auto_post:false override
-	//   when auto_post can be true globally/per-repo.
 	i, j := 0, 0
 	for i < len(a) && j < len(b) {
 		if equalRuleConditions(a[i], b[j]) {
 			actionOK := a[i].Action == b[j].Action ||
-				(a[i].Action == RouteActionReview && (b[j].Action == RouteActionSkip || b[j].Action == "")) ||
-				(a[i].Action == "" && b[j].Action == RouteActionSkip)
+				(a[i].Action == RouteActionReview && b[j].Action == RouteActionSkip) ||
+				(a[i].Action == "" && b[j].Action == RouteActionSkip) ||
+				(a[i].Action == RouteActionReview && b[j].Action == "" && canFallthroughSafely(a[i].AutoPost, b, j+1, nextCfg))
 			apOK := autoPostNarrowedOrSame(a[i].AutoPost, b[j].AutoPost, nextCfg)
 			if actionOK && apOK {
 				i++
@@ -419,6 +440,7 @@ func rulesAutoPostMayExpand(base, next []RouteConfig, nextCfg Config) bool {
 			}
 		} else if a[i].Action == RouteActionReview && b[j].Action == RouteActionReview &&
 			reviewRuleConditionsNarrowedOrEqual(a[i], b[j]) &&
+			canFallthroughSafely(a[i].AutoPost, b, j+1, nextCfg) &&
 			autoPostNarrowedOrSame(a[i].AutoPost, b[j].AutoPost, nextCfg) {
 			i++
 			j++
@@ -429,8 +451,8 @@ func rulesAutoPostMayExpand(base, next []RouteConfig, nextCfg Config) bool {
 			j++
 			continue
 		}
-		// Can we treat a[i] as a deleted review-only rule?
-		if a[i].Action == RouteActionReview && (a[i].AutoPost == nil || *a[i].AutoPost) {
+		// Can we treat a[i] as a deleted review-only rule whose fallthrough cannot widen auto_post?
+		if a[i].Action == RouteActionReview && canFallthroughSafely(a[i].AutoPost, b, j, nextCfg) {
 			i++
 			continue
 		}
@@ -444,7 +466,7 @@ func rulesAutoPostMayExpand(base, next []RouteConfig, nextCfg Config) bool {
 	}
 	for ; i < len(a); i++ {
 		// Remaining deleted rules in a: deleting a skip rule or an auto_post=false rule can expand.
-		if a[i].Action == RouteActionSkip || (a[i].AutoPost != nil && !*a[i].AutoPost) {
+		if a[i].Action == RouteActionSkip || !canFallthroughSafely(a[i].AutoPost, b, j, nextCfg) {
 			return true
 		}
 	}

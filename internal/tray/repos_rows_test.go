@@ -50,10 +50,10 @@ func TestRepoRowsEffectiveStateDedupeAndSort(t *testing.T) {
 		index   int
 	}{
 		"other/explicit":     {repoRowWatchedAlways, true, 0},
-		"acme/inherited":     {repoRowWatchedAlways, true, 1},
+		"acme/inherited":     {repoRowWatchedByOwner, true, 1},
 		"other/not-matched":  {repoRowNotMatched, false, 2},
 		"acme/excluded":      {repoRowExcluded, false, 3},
-		"Klarkxy/Configured": {repoRowWatchedAlways, true, 4},
+		"Klarkxy/Configured": {repoRowWatchedByOwner, true, 4},
 		"klarkxy/discovered": {repoRowWatchedByOwner, true, -1},
 		"other/unconfigured": {repoRowWatchedByOwner, true, -1},
 	} {

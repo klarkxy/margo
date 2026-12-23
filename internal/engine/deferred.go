@@ -290,7 +290,11 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 			if deferrableAutoPostReason(reason) {
 				continue
 			}
-			e.abandonDeferred(pr, id, d, string(reason))
+			abandonReason := string(reason)
+			if abandonReason == "" {
+				abandonReason = ReasonAutoPostDisabled
+			}
+			e.abandonDeferred(pr, id, d, abandonReason)
 			continue
 		}
 		if len(draft.PendingRechecks) > 0 {

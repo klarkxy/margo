@@ -424,8 +424,8 @@ func matchRouteWhoState(patterns []string, ctx RouteContext) whoMatchState {
 		}
 		return whoMatched
 	}
-	if ind := combineIndeterminate(negIndeterminate, posIndeterminate); ind != whoNotMatched {
-		return ind
+	if posIndeterminate != whoNotMatched {
+		return posIndeterminate
 	}
 	return whoNotMatched
 }

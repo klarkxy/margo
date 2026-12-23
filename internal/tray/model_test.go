@@ -3270,8 +3270,8 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 		}
 	}
 	tester := ui.NewTester(m.View, 1180, 760)
-	if !tester.HasText(m.Text("repoStatusAlways")) {
-		t.Fatalf("expected watched-always status for configured repo on repos page")
+	if !tester.HasText(fmt.Sprintf(m.Text("repoStatusOwner"), "acme")) {
+		t.Fatalf("expected owner-discovery status on repos page")
 	}
 	if err := tester.Click("acme/inherited"); err != nil {
 		t.Fatal(err)

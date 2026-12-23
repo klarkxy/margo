@@ -124,10 +124,11 @@ func TestRepoChangeImpactAndPublishGuard(t *testing.T) {
 				cfg.Repos = []store.RepoConfig{repo}
 			}
 			m, f := discoveryT10Fixture(t, cfg, discoveryF58(false))
-			from, to := store.RepoWatchExclude, store.RepoWatchInclude
+			from, to := store.RepoWatchExclude, ""
 			if remove {
 				m.cfgForm.Repos = nil
 			} else {
+				to = store.RepoWatchInclude
 				repo.WatchMode = store.RepoWatchInclude
 				m.cfgForm.Repos = []store.RepoConfig{repo}
 			}

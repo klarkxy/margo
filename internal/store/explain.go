@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +33,116 @@ type EffectiveSetting struct {
 	Source   string `json:"source"`
 	Explicit string `json:"explicit,omitempty"`
 	Note     string `json:"note,omitempty"`
+}
+
+func explainMissingRuleInput(routes []RouteConfig, ctx RouteContext) (string, string) {
+	authorEmpty := strings.TrimSpace(ctx.Author) == ""
+	roleEmpty := strings.TrimSpace(ctx.AuthorAssociation) == ""
+	for _, r := range routes {
+		if r.Action == "" {
+			continue
+		}
+		if !matchRouteRepos(r.Repos, ctx.RepoName, ctx.RepoPath) {
+			continue
+		}
+		if len(r.Authors) > 0 {
+			hasPos, posMatched := false, false
+			posMissingCode, posMissingNote := "", ""
+			negMissingCode, negMissingNote := "", ""
+			negMatched := false
+			for _, raw := range r.Authors {
+				pat, neg := strings.CutPrefix(strings.TrimSpace(raw), "!")
+				isRole := IsGitHubAuthorRole(pat)
+				matched := MatchAuthorPattern(pat, ctx.Author, ctx.AuthorAssociation)
+				missingCode, missingNote := "", ""
+				if !matched {
+					if isRole && roleEmpty {
+						missingCode, missingNote = "role_unknown", "pass --role to evaluate author role conditions"
+					} else if !isRole && authorEmpty {
+						missingCode, missingNote = "author_unknown", "pass --author to evaluate author conditions"
+					}
+				}
+				if neg {
+					if matched {
+						negMatched = true
+						break
+					}
+					if missingCode != "" && negMissingCode == "" {
+						negMissingCode, negMissingNote = missingCode, missingNote
+					}
+					continue
+				}
+				hasPos = true
+				if matched {
+					posMatched = true
+				} else if missingCode != "" && posMissingCode == "" {
+					posMissingCode, posMissingNote = missingCode, missingNote
+				}
+			}
+			if negMatched {
+				continue
+			}
+			if hasPos && !posMatched {
+				if posMissingCode != "" {
+					return posMissingCode, posMissingNote
+				}
+				continue
+			}
+			if negMissingCode != "" {
+				return negMissingCode, negMissingNote
+			}
+		}
+		if len(r.Who) > 0 {
+			hasPos, posMatched := false, false
+			posMissingAuthor := false
+			negMissingAuthor := false
+			negMatched := false
+			for _, raw := range r.Who {
+				core, neg := strings.CutPrefix(strings.TrimSpace(raw), "!")
+				st := evalWhoToken(core, ctx)
+				if core == RouteWhoMe && authorEmpty && strings.TrimSpace(ctx.Me) != "" {
+					if neg {
+						negMissingAuthor = true
+					} else {
+						hasPos = true
+						posMissingAuthor = true
+					}
+					continue
+				}
+				if neg {
+					if st == whoMatched {
+						negMatched = true
+						break
+					}
+					continue
+				}
+				hasPos = true
+				if st == whoMatched {
+					posMatched = true
+				}
+			}
+			if negMatched {
+				continue
+			}
+			if hasPos && !posMatched {
+				if posMissingAuthor {
+					return "author_unknown", "pass --author to evaluate who: me conditions"
+				}
+				if matchRouteWhoState(r.Who, ctx) == whoNotMatched {
+					continue
+				}
+				return "", ""
+			}
+			if negMissingAuthor {
+				return "author_unknown", "pass --author to evaluate who: !me conditions"
+			}
+		}
+		if matchRouteWhoState(r.Who, ctx) == whoMatched {
+			return "", ""
+		}
+		return "", ""
+	}
+	return "", ""
 }
 
 func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
@@ -169,39 +280,55 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 			RequestedReviewers: scope.RequestedReviewers,
 			HasPostedDraft:     scope.HasPostedDraft,
 		}
-		decision := EvaluateReviewRules(EffectiveRoutes(cfg), routeCtx)
-		switch decision.State {
-		case RuleEvalMatched:
-			reason := "rule_review"
-			if decision.Action == RouteActionSkip {
-				reason = "rule_skip"
+		routes := EffectiveRoutes(cfg)
+		unknownCode, unknownNote := explainMissingRuleInput(routes, routeCtx)
+		if unknownCode != "" {
+			out = append(out,
+				EffectiveSetting{Key: "review.decision", Value: "unknown", Source: unknownCode, Note: unknownNote},
+				EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: unknownCode},
+			)
+			hasRuleAutoPost := slices.ContainsFunc(routes, func(r RouteConfig) bool { return r.AutoPost != nil })
+			if hasRuleAutoPost {
+				add("review.auto_post", "unknown", unknownCode, "")
+			} else {
+				autoPostVal, autoPostSrc := cfg.EffectiveAutoPostFor(routeCtx)
+				add("review.auto_post", strconv.FormatBool(autoPostVal), autoPostSrc, "")
 			}
-			ruleLabel := fmt.Sprintf("#%d", decision.Index+1)
-			if name := strings.TrimSpace(decision.Route.Name); name != "" {
-				ruleLabel += " " + name
+		} else {
+			decision := EvaluateReviewRules(routes, routeCtx)
+			switch decision.State {
+			case RuleEvalMatched:
+				reason := "rule_review"
+				if decision.Action == RouteActionSkip {
+					reason = "rule_skip"
+				}
+				ruleLabel := fmt.Sprintf("#%d", decision.Index+1)
+				if name := strings.TrimSpace(decision.Route.Name); name != "" {
+					ruleLabel += " " + name
+				}
+				out = append(out,
+					EffectiveSetting{Key: "review.decision", Value: decision.Action, Source: RouteExplainLabel(decision.Index, decision.Route), Note: reason},
+					EffectiveSetting{Key: "review.rule", Value: ruleLabel, Source: RouteExplainLabel(decision.Index, decision.Route), Note: reason},
+				)
+			case RuleEvalIdentityUnknown:
+				out = append(out,
+					EffectiveSetting{Key: "review.decision", Value: "unknown", Source: "identity_unknown", Note: "pass --me or configure github.user to evaluate who conditions"},
+					EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: "identity_unknown"},
+				)
+			case RuleEvalReviewersUnknown:
+				out = append(out,
+					EffectiveSetting{Key: "review.decision", Value: "unknown", Source: "reviewers_unknown", Note: "pass --requested to evaluate who: requested conditions"},
+					EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: "reviewers_unknown"},
+				)
+			default:
+				out = append(out,
+					EffectiveSetting{Key: "review.decision", Value: RouteActionSkip, Source: "no_rule_matched", Note: "no_rule_matched"},
+					EffectiveSetting{Key: "review.rule", Value: "(none)", Source: "no_rule_matched", Note: "no_rule_matched"},
+				)
 			}
-			out = append(out,
-				EffectiveSetting{Key: "review.decision", Value: decision.Action, Source: RouteExplainLabel(decision.Index, decision.Route), Note: reason},
-				EffectiveSetting{Key: "review.rule", Value: ruleLabel, Source: RouteExplainLabel(decision.Index, decision.Route), Note: reason},
-			)
-		case RuleEvalIdentityUnknown:
-			out = append(out,
-				EffectiveSetting{Key: "review.decision", Value: "unknown", Source: "identity_unknown", Note: "pass --me or configure github.user to evaluate who conditions"},
-				EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: "identity_unknown"},
-			)
-		case RuleEvalReviewersUnknown:
-			out = append(out,
-				EffectiveSetting{Key: "review.decision", Value: "unknown", Source: "reviewers_unknown", Note: "pass --requested to evaluate who: requested conditions"},
-				EffectiveSetting{Key: "review.rule", Value: "(unknown)", Source: "reviewers_unknown"},
-			)
-		default:
-			out = append(out,
-				EffectiveSetting{Key: "review.decision", Value: RouteActionSkip, Source: "no_rule_matched", Note: "no_rule_matched"},
-				EffectiveSetting{Key: "review.rule", Value: "(none)", Source: "no_rule_matched", Note: "no_rule_matched"},
-			)
+			autoPostVal, autoPostSrc := cfg.EffectiveAutoPostFor(routeCtx)
+			add("review.auto_post", strconv.FormatBool(autoPostVal), autoPostSrc, "")
 		}
-		autoPostVal, autoPostSrc := cfg.EffectiveAutoPostFor(routeCtx)
-		add("review.auto_post", strconv.FormatBool(autoPostVal), autoPostSrc, "")
 	}
 	if scope.RepoName != "" {
 		ids := RepoIndices(cfg, scope.RepoName)
@@ -220,17 +347,28 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		case 1:
 			repo := cfg.Repos[ids[0]]
 			mode = repo.EffectiveWatchMode()
-			field := "watch_mode"
-			if strings.TrimSpace(repo.WatchMode) == "" {
-				field = "watch"
+			if mode == "" {
+				owner, _, _ := strings.Cut(scope.RepoName, "/")
+				if cfg.Watch.HasOwner(owner) {
+					mode = "owner"
+					source = "watch.owners"
+				} else {
+					mode = "unconfigured"
+					source = "default"
+				}
+			} else {
+				field := "watch_mode"
+				if strings.TrimSpace(repo.WatchMode) == "" {
+					field = "watch"
+				}
+				source = fmt.Sprintf("repos[%d].%s", ids[0], field)
 			}
-			source = fmt.Sprintf("repos[%d].%s", ids[0], field)
 		default:
 			mode = "config_conflict"
 			source = "repos"
 		}
 		add("repo.watch_mode", mode, source, "")
-		if len(ids) == 0 && mode == "owner" {
+		if mode == "owner" {
 			add("repo.discovery", "须由服务确认发现结果", "offline", "")
 		}
 		if len(ids) == 1 && cfg.Repos[ids[0]].TokensPerDay > 0 {

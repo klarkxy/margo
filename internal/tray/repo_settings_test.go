@@ -127,8 +127,8 @@ func TestRepoSettingsEditorControlsValidationAndUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].EffectiveWatchMode() != store.RepoWatchInclude || m.cfgForm.Repos[0].Effort != "high" {
-		t.Fatalf("discovered repo edit did not initialize inherit config: %+v", m.cfgForm.Repos)
+	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].EffectiveWatchMode() != "" || m.cfgForm.Repos[0].Effort != "high" {
+		t.Fatalf("discovered repo edit did not keep follow-discovery mode: %+v", m.cfgForm.Repos)
 	}
 
 	// Clicking Intensity 12 groups and Token Budget 2M updates the same repo entry.
@@ -202,8 +202,8 @@ func TestUndoInvalidTokenOnDiscoveredRepoDropsEmptyShell(t *testing.T) {
 	m.SetExpanded("repo-advanced:org/app:resources", true)
 	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 900)
 	editLimit(t, v, "org/app · "+m.Text("quotaTokensDay"), "bad-tok")
-	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].EffectiveWatchMode() != store.RepoWatchInclude {
-		t.Fatalf("expected inherit shell, got %#v", m.cfgForm.Repos)
+	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].EffectiveWatchMode() != "" {
+		t.Fatalf("expected follow-discovery shell, got %#v", m.cfgForm.Repos)
 	}
 	if !m.cfgDirty {
 		t.Fatal("invalid token input should mark the draft dirty")
