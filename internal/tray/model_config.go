@@ -57,24 +57,26 @@ type configForm struct {
 	Repos                []store.RepoConfig
 	RepoTokenInputs      map[string]string
 	RepoMaxLinesInputs   map[string]string
-	Providers            []store.ProviderConfig
-	People               []store.PersonConfig
-	Models               map[string]store.ModelSettings
-	Pools                map[string]store.PoolConfig
-	Routes               []store.RouteConfig
-	routeOriginalNames   []string // follows each row through moves and deletions
-	NewRepoName          string
-	NewRepoMode          int
-	NewProvName          string
-	NewProvProto         string
-	NewProvURL           string
-	NewProvKeyEnv        string
-	NewPersonLogin       string
-	NewPersonModel       string
-	NewPoolName          string
-	NewPoolStrategy      string
-	NewPoolMember        string
-	NewPoolMembers       []string
+	Providers              []store.ProviderConfig
+	People                 []store.PersonConfig
+	Models                 map[string]store.ModelSettings
+	ModelConcurrencyInputs map[string]string
+	Pools                  map[string]store.PoolConfig
+	Routes                 []store.RouteConfig
+	routeOriginalNames     []string // follows each row through moves and deletions
+	NewRepoName            string
+	NewRepoMode            int
+	NewProvName            string
+	NewProvProto           string
+	NewProvURL             string
+	NewProvKeyEnv          string
+	NewPersonLogin         string
+	NewPersonModel         string
+	NewPoolName            string
+	NewPoolStrategy        string
+	NewPoolOverflow        bool
+	NewPoolMember          string
+	NewPoolMembers         []string
 	NewRouteName         string
 	NewRouteRepos        string
 	NewRouteAuthors      string
@@ -353,6 +355,27 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg := f.reviewDraft(base)
 	cfg.Concurrency = concurrency
 	cfg.MaxLines = maxLines
+	if len(f.ModelConcurrencyInputs) > 0 {
+		for _, key := range slices.Sorted(maps.Keys(f.ModelConcurrencyInputs)) {
+			n, err := parseOptInt(f.ModelConcurrencyInputs[key], "models."+key+".max_concurrency")
+			if err != nil {
+				return store.Config{}, err
+			}
+			if cfg.Models == nil && n > 0 {
+				cfg.Models = map[string]store.ModelSettings{}
+			}
+			ms := cfg.Models[key]
+			ms.MaxConcurrency = n
+			if ms == (store.ModelSettings{}) {
+				delete(cfg.Models, key)
+			} else {
+				cfg.Models[key] = ms
+			}
+		}
+		if len(cfg.Models) == 0 {
+			cfg.Models = nil
+		}
+	}
 	if len(f.RepoTokenInputs) > 0 {
 		for _, key := range slices.Sorted(maps.Keys(f.RepoTokenInputs)) {
 			ids := store.RepoIndices(store.Config{Repos: cfg.Repos}, key)
@@ -582,6 +605,35 @@ func (m *Model) JumpToModelSettings() {
 	m.modelTab = modelsProviders
 	m.modelEditorGen++
 	m.mu.Unlock()
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
+func (m *Model) JumpToModelConcurrency() {
+	sel := strings.TrimSpace(m.cfgForm.Model)
+	targetTab := modelsDefault
+	expandPool := ""
+	if store.IsPoolSyntax(sel) {
+		targetTab = modelsPools
+		if name, ok := store.ParsePoolRef(sel); ok {
+			if _, exact, found := store.LookupPool(m.cfgForm.Pools, name); found {
+				expandPool = "pool:" + exact
+			}
+		}
+	}
+	m.mu.Lock()
+	m.activePage = PageConfig
+	if m.cfgSubPage != ConfigSubModel {
+		m.lastSettingsSub = m.clampSettingsSubLocked(m.cfgSubPage)
+	}
+	m.cfgSubPage = ConfigSubModel
+	m.modelTab = targetTab
+	m.modelEditorGen++
+	m.mu.Unlock()
+	if expandPool != "" {
+		m.SetExpanded(expandPool, true)
+	}
 	if m.Redraw != nil {
 		m.Redraw()
 	}

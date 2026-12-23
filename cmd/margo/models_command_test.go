@@ -210,6 +210,69 @@ func TestModelsSetRepoByPathCreatesEntryFromRemote(t *testing.T) {
 	}
 }
 
+func TestModelsModelFlagUpdatesConcreteSettingsWithoutChangingDefault(t *testing.T) {
+	isolateModelsTest(t)
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Model = "@daily"
+	cfg.Pools = map[string]store.PoolConfig{
+		"daily": {Strategy: store.PoolStrategyFailover, Models: []string{"second/vendor/model-b"}},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	var code int
+	out := captureStdout(t, func() {
+		code = runModels([]string{"--model", "second/vendor/model-b", "--max-concurrency", "20", "--effort", "high", "--protocol", "anthropic"})
+	})
+	if code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if !strings.Contains(out, "model settings saved: second/vendor/model-b") {
+		t.Fatalf("unexpected output: %q", out)
+	}
+	loaded, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Model != "@daily" {
+		t.Fatalf("global default model was overwritten: %q", loaded.Model)
+	}
+	ms := loaded.Models["second/vendor/model-b"]
+	if ms.MaxConcurrency != 20 || ms.Effort != "high" || ms.Protocol != store.ProtocolAnthropic {
+		t.Fatalf("saved model settings = %+v", ms)
+	}
+
+	// Clearing all per-model fields deletes the empty map cleanly without touching @daily.
+	if code := runModels([]string{"--model", "second/vendor/model-b", "--max-concurrency", "0", "--effort", "default", "--protocol", "auto"}); code != 0 {
+		t.Fatalf("clear exit %d", code)
+	}
+	loaded, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Model != "@daily" || len(loaded.Models) != 0 {
+		t.Fatalf("after clear: model=%q models=%+v", loaded.Model, loaded.Models)
+	}
+
+	// Validation errors return exit code 2 without modifying config.
+	for _, args := range [][]string{
+		{"--model", "@daily", "--max-concurrency", "20"},
+		{"--model", "second/vendor/model-b"},
+		{"--model", "second/vendor/model-b", "--set", "second/vendor/model-b", "--max-concurrency", "20"},
+		{"--model", "second/vendor/model-b", "--repo", "owner/repo", "--max-concurrency", "20"},
+		{"--model", "second/vendor/model-b", "--effort", "bogus"},
+		{"--model", "second/vendor/model-b", "--protocol", "bogus"},
+	} {
+		if code := runModels(args); code != 2 {
+			t.Fatalf("args %v exit %d, want 2", args, code)
+		}
+	}
+}
+
 func initRepoWithRemote(t *testing.T, remote string) string {
 	t.Helper()
 	dir := t.TempDir()

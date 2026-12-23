@@ -34,8 +34,11 @@ func TestZZShotsPoolsRoutes(t *testing.T) {
 	poolCfg := store.Config{
 		Model:     "@daily",
 		Providers: []store.ProviderConfig{{Name: "p1", BaseURL: "https://p1.example/v1"}, {Name: "p2", BaseURL: "https://p2.example/v1"}},
+		Models: map[string]store.ModelSettings{
+			"p1/m1": {MaxConcurrency: 20},
+		},
 		Pools: map[string]store.PoolConfig{
-			"daily": {Strategy: store.PoolStrategyFailover, Models: []string{"p1/m1", "p2/m2"}},
+			"daily": {Strategy: store.PoolStrategyFailover, Overflow: true, Models: []string{"p1/m1", "p2/m2"}},
 			"spare": {Strategy: store.PoolStrategyRoundRobin, Models: []string{"p2/other"}},
 		},
 		Repos:  []store.RepoConfig{{Name: "org/app", Model: "@daily"}},

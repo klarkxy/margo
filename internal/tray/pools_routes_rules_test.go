@@ -607,3 +607,131 @@ func TestUIRulesInlineNoticesAndPeopleDraftPreservation(t *testing.T) {
 		t.Fatalf("people projection: %+v err=%v", next.People, err)
 	}
 }
+
+func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
+	t.Run("pool overflow toggle and per-member max_concurrency edit validate and undo", func(t *testing.T) {
+		cfg := store.Config{
+			Model: "@daily",
+			Providers: []store.ProviderConfig{
+				{Name: "p1", BaseURL: "https://p1.example/v1"},
+				{Name: "p2", BaseURL: "https://p2.example/v1"},
+			},
+			Pools: map[string]store.PoolConfig{
+				"daily": {Strategy: store.PoolStrategyFailover, Models: []string{"p1/m1", "p2/m2"}},
+			},
+		}
+		m := NewModel(&fakeClient{})
+		m.cfgBase, m.cfgForm, m.cfgFormInit = cfg, newConfigForm(cfg), true
+		m.status.Language = "en"
+		m.SetExpanded("pool:daily", true)
+
+		v := ui.NewTester(func(c *ui.Context) { m.configModelPoolsSection(c, lightPalette) }, 900, 1200)
+		if !v.HasText(m.Text("poolOverflowLabel")) {
+			t.Fatalf("missing overflow switch: %q", v.Texts())
+		}
+		clickAccessByName(t, v, m.Text("poolOverflowLabel"))
+		if !m.cfgForm.Pools["daily"].Overflow || !m.cfgDirty {
+			t.Fatalf("overflow toggle did not stage: %+v dirty=%v", m.cfgForm.Pools["daily"], m.cfgDirty)
+		}
+		if !v.HasText(m.Text("poolOverflowTag")) {
+			t.Fatalf("overflow badge missing after enable: %q", v.Texts())
+		}
+		summary := m.configGroupSummary(m.cfgForm.Pools)
+		if !strings.Contains(summary, m.Text("poolOverflowTag")) {
+			t.Fatalf("pool summary missing overflow tag: %q", summary)
+		}
+
+		// Edit member concurrency inline.
+		fieldLabel := fmt.Sprintf(m.Text("modelConcurrencyFor"), "p1/m1")
+		clickAccessByName(t, v, fieldLabel)
+		v.Type("20")
+		v.Frame()
+		next, err := m.cfgForm.toConfig(cfg)
+		if err != nil || next.Models["p1/m1"].MaxConcurrency != 20 {
+			t.Fatalf("member max_concurrency projection: %+v err=%v", next.Models, err)
+		}
+		modelSummary := m.configGroupSummary(next.Models)
+		if !strings.Contains(modelSummary, "20") {
+			t.Fatalf("model summary missing concurrency: %q", modelSummary)
+		}
+
+		// Invalid input surfaces inline error and can be undone from pending changes.
+		m.setModelConcurrencyInput("p1/m1", "", "abc")
+		v.Frame()
+		if _, err := m.cfgForm.toConfig(cfg); err == nil {
+			t.Fatal("expected invalid max_concurrency error")
+		}
+		fields := m.pendingConfigFields()
+		if !slices.Contains(fields, "models.p1/m1.max_concurrency") {
+			t.Fatalf("pending fields missing invalid concurrency: %v", fields)
+		}
+		b := newConfigForm(m.cfgBase)
+		ch := m.configChange("models.p1/m1.max_concurrency", &b)
+		ch.undo()
+		m.stageConfigEdit()
+		next, err = m.cfgForm.toConfig(cfg)
+		if err != nil || len(next.Models) != 0 {
+			t.Fatalf("undo did not clear invalid concurrency: %+v err=%v", next.Models, err)
+		}
+
+		// Creating a new pool with overflow enabled saves Overflow=true and resets form state.
+		m.cfgForm.NewPoolName = "burst"
+		m.cfgForm.NewPoolMembers = []string{"p1/m1", "p2/m2"}
+		m.cfgForm.NewPoolOverflow = true
+		if !m.saveNewPoolDraft() {
+			t.Fatalf("saveNewPoolDraft failed: %v", m.ActionError())
+		}
+		if !m.cfgForm.Pools["burst"].Overflow || m.cfgForm.NewPoolOverflow {
+			t.Fatalf("new pool overflow = %v, form reset = %v", m.cfgForm.Pools["burst"].Overflow, m.cfgForm.NewPoolOverflow)
+		}
+	})
+
+	t.Run("polling shortcut and concrete model concurrency presets work", func(t *testing.T) {
+		cfg := store.DefaultConfig()
+		cfg.Language = "en"
+		cfg.Model = "@daily"
+		cfg.Providers = []store.ProviderConfig{{Name: "magpie", BaseURL: "http://127.0.0.1:3425/v1"}}
+		cfg.Pools = map[string]store.PoolConfig{
+			"daily": {Strategy: store.PoolStrategyFailover, Models: []string{"magpie/deepseek-v4.1-flash"}},
+		}
+		m, _ := phaseBFixture(t, cfg)
+		m.SetActivePage(PageConfig)
+		m.SetConfigSubPage(ConfigSubPolling)
+		v := ui.NewTester(m.View, 1180, 900)
+		if !v.HasText(fmt.Sprintf(m.Text("cfgWorkerLimitSummary"), store.DefaultModelConcurrency)) {
+			t.Fatalf("missing worker limit summary on polling page: %q", v.Texts())
+		}
+		if err := v.Click(m.Text("cfgEditModelConcurrency")); err != nil {
+			t.Fatalf("click edit model concurrency: %v", err)
+		}
+		v.Frame()
+		if m.ConfigSubPage() != ConfigSubModel || m.modelTab != modelsPools || !m.IsExpanded("pool:daily") {
+			t.Fatalf("polling shortcut landed on sub=%d tab=%d expanded=%v", m.ConfigSubPage(), m.modelTab, m.IsExpanded("pool:daily"))
+		}
+
+		// Concrete default model shows presets and saves max_concurrency cleanly.
+		m.cfgForm.Model = "magpie/deepseek-v4.1-flash"
+		m.cfgBase.Model = "magpie/deepseek-v4.1-flash"
+		m.JumpToModelConcurrency()
+		if m.modelTab != modelsDefault {
+			t.Fatalf("concrete default model landed on tab %d, want modelsDefault", m.modelTab)
+		}
+		dv := ui.NewTester(func(c *ui.Context) { m.configModelDefaultSection(c, lightPalette) }, 900, 900)
+		if err := dv.Click("24"); err != nil {
+			t.Fatalf("click preset 24: %v", err)
+		}
+		dv.Frame()
+		next, err := m.cfgForm.toConfig(m.cfgBase)
+		if err != nil || next.Models["magpie/deepseek-v4.1-flash"].MaxConcurrency != 24 {
+			t.Fatalf("preset 24 projection: %+v err=%v", next.Models, err)
+		}
+		if err := dv.Click(fmt.Sprintf(m.Text("modelConcurrencyDefaultPreset"), store.DefaultModelConcurrency)); err != nil {
+			t.Fatalf("click default preset: %v", err)
+		}
+		dv.Frame()
+		next, err = m.cfgForm.toConfig(m.cfgBase)
+		if err != nil || len(next.Models) != 0 || m.cfgDirty {
+			t.Fatalf("default preset did not restore clean state: %+v err=%v dirty=%v", next.Models, err, m.cfgDirty)
+		}
+	})
+}

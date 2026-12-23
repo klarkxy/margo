@@ -244,10 +244,12 @@ func (m *Model) saveNewPoolDraft() bool {
 		next = existing
 	}
 	next.Strategy = strategy
+	next.Overflow = m.cfgForm.NewPoolOverflow
 	next.Models = members
 	m.cfgForm.Pools[name] = next
 	m.cfgForm.NewPoolName = ""
 	m.cfgForm.NewPoolStrategy = store.PoolStrategyFailover
+	m.cfgForm.NewPoolOverflow = false
 	m.cfgForm.NewPoolMember = ""
 	m.cfgForm.NewPoolMembers = nil
 	m.poolAddOpen = false
@@ -309,6 +311,9 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 						uiBadge(c, m.Text("providerDefaultTag"), toneSuccess)
 					}
 					uiBadge(c, m.poolStrategyLabel(pool), toneNeutral)
+					if pool.Overflow {
+						uiBadge(c, m.Text("poolOverflowTag"), toneInfo)
+					}
 					if len(refs) > 0 {
 						uiBadge(c, fmt.Sprintf(m.Text("poolRefCount"), len(refs)), toneInfo)
 					} else {
@@ -347,22 +352,34 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 					m.stageConfigEdit()
 				}
 
+				overflow := pool.Overflow
+				if uiSwitch(c, &overflow, m.Text("poolOverflowLabel")).Changed() {
+					pool.Overflow = overflow
+					m.cfgForm.Pools[name] = pool
+					m.stageConfigEdit()
+				}
+				ui.Text(c, m.Text("poolOverflowHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+
 				moveFrom, moveTo := -1, -1
 				removeMember := -1
 				for idx, member := range pool.Models {
 					idx, member := idx, member
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, fmt.Sprintf("%d.", idx+1)).FontSize(12).TextColor(pal.TextMuted)
-						ui.Text(c, member).FontSize(12).TextColor(pal.Text).Grow(1).MaxLines(1).Ellipsis("...")
-						if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("poolMoveUp"), member)).Clicked() {
-							moveFrom, moveTo = idx, idx-1
-						}
-						if idx+1 < len(pool.Models) && uiButtonStyled(c, m.Text("poolMoveDown"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("poolMoveDown"), member)).Clicked() {
-							moveFrom, moveTo = idx, idx+1
-						}
-						if len(pool.Models) > 1 && uiButtonStyled(c, m.Text("cfgDelete"), btnDanger, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("cfgDelete"), member)).Clicked() {
-							removeMember = idx
-						}
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+							ui.Text(c, fmt.Sprintf("%d.", idx+1)).FontSize(12).TextColor(pal.TextMuted)
+							ui.Text(c, member).FontSize(12).TextColor(pal.Text).Grow(1).MinWidth(120).MaxLines(1).Ellipsis("...")
+							m.configInlineModelConcurrency(c, pal, member, "")
+							if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("poolMoveUp"), member)).Clicked() {
+								moveFrom, moveTo = idx, idx-1
+							}
+							if idx+1 < len(pool.Models) && uiButtonStyled(c, m.Text("poolMoveDown"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("poolMoveDown"), member)).Clicked() {
+								moveFrom, moveTo = idx, idx+1
+							}
+							if len(pool.Models) > 1 && uiButtonStyled(c, m.Text("cfgDelete"), btnDanger, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("cfgDelete"), member)).Clicked() {
+								removeMember = idx
+							}
+						})
+						m.configModelConcurrencyError(c, pal, member, "")
 					})
 				}
 				if moveFrom >= 0 && moveTo >= 0 {
@@ -434,6 +451,13 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 					}
 				})
 
+				newOverflow := m.cfgForm.NewPoolOverflow
+				if uiSwitch(c, &newOverflow, m.Text("poolOverflowLabel")).Changed() {
+					m.cfgForm.NewPoolOverflow = newOverflow
+					m.cfgEditRev++
+				}
+				ui.Text(c, m.Text("poolOverflowHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+
 				ui.Text(c, m.Text("poolMembersLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				rmDraft := -1
 				for idx, member := range m.cfgForm.NewPoolMembers {
@@ -462,6 +486,7 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 					if uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
 						m.poolAddOpen = false
 						m.cfgForm.NewPoolName = ""
+						m.cfgForm.NewPoolOverflow = false
 						m.cfgForm.NewPoolMember = ""
 						m.cfgForm.NewPoolMembers = nil
 					}
@@ -1227,4 +1252,189 @@ func (m *Model) configPerModelProtocolSection(c *ui.Context, pal palette, provid
 	if protoIdx != prevProto {
 		m.setModelProtocolOverride(fullSelection, modelID, modelProtocolChoices[protoIdx])
 	}
+}
+
+func (m *Model) modelSettingsKey(fullSelection, bareModelID string) string {
+	fullSelection = strings.TrimSpace(fullSelection)
+	bareModelID = strings.TrimSpace(bareModelID)
+	if fullSelection == "" {
+		return ""
+	}
+	canonCfg := store.Config{Providers: m.cfgForm.Providers, AllowLocalMagpie: m.cfgBase.AllowLocalMagpie}
+	canon := store.CanonicalModelEndpoint(canonCfg, fullSelection)
+	if bareModelID == "" && canon != "" {
+		if _, id, err := llm.ParseModelSelection(canon); err == nil && id != "" {
+			bareModelID = id
+		}
+	}
+	for _, candidate := range []string{fullSelection, canon, bareModelID} {
+		if candidate == "" {
+			continue
+		}
+		if _, ok := m.cfgForm.Models[candidate]; ok {
+			return candidate
+		}
+		if _, ok := m.cfgForm.ModelConcurrencyInputs[candidate]; ok {
+			return candidate
+		}
+	}
+	if canon != "" {
+		return canon
+	}
+	return fullSelection
+}
+
+func (m *Model) getModelConcurrencyInput(fullSelection, bareModelID string) (key, raw string) {
+	key = m.modelSettingsKey(fullSelection, bareModelID)
+	if key == "" {
+		return "", ""
+	}
+	if v, ok := m.cfgForm.ModelConcurrencyInputs[key]; ok {
+		return key, v
+	}
+	if ms, ok := m.cfgForm.Models[key]; ok && ms.MaxConcurrency > 0 {
+		return key, strconv.Itoa(ms.MaxConcurrency)
+	}
+	return key, ""
+}
+
+func (m *Model) setModelConcurrencyInput(fullSelection, bareModelID, raw string) {
+	key := m.modelSettingsKey(fullSelection, bareModelID)
+	if key == "" {
+		return
+	}
+	if m.cfgForm.ModelConcurrencyInputs == nil {
+		m.cfgForm.ModelConcurrencyInputs = map[string]string{}
+	}
+	m.cfgForm.ModelConcurrencyInputs[key] = raw
+	fieldKey := "models." + key + ".max_concurrency"
+	if n, err := parseOptInt(raw, fieldKey); err == nil {
+		if m.cfgForm.Models == nil && n > 0 {
+			m.cfgForm.Models = map[string]store.ModelSettings{}
+		}
+		ms := m.cfgForm.Models[key]
+		ms.MaxConcurrency = n
+		if ms == (store.ModelSettings{}) {
+			delete(m.cfgForm.Models, key)
+			if len(m.cfgForm.Models) == 0 {
+				m.cfgForm.Models = nil
+			}
+		} else {
+			m.cfgForm.Models[key] = ms
+		}
+	}
+	m.stageConfigEdit()
+}
+
+func uiCompactInput(c *ui.Context, value *string, placeholder string, width float32) ui.Element {
+	colors := pal(c)
+	var input ui.Element
+	ui.Row(c).
+		Width(width).
+		PaddingX(8).
+		PaddingY(4).
+		AlignItems(ui.Center).
+		Background(colors.Surface).
+		Border(1, colors.BorderStrong).
+		Radius(6).
+		Children(func() {
+			input = ui.TextInputBase(c, value).
+				Grow(1).
+				Placeholder(placeholder).
+				FontSize(12).
+				TextColor(colors.Text)
+		})
+	return input
+}
+
+func (m *Model) configInlineModelConcurrency(c *ui.Context, pal palette, fullSelection, bareModelID string) {
+	key, raw := m.getModelConcurrencyInput(fullSelection, bareModelID)
+	if key == "" {
+		return
+	}
+	fieldKey := "models." + key + ".max_concurrency"
+	edit := raw
+	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, m.Text("modelConcurrencyShort")).FontSize(12).TextColor(pal.TextMuted)
+		input := uiCompactInput(c, &edit, strconv.Itoa(store.DefaultModelConcurrency), 56).
+			Label(fmt.Sprintf(m.Text("modelConcurrencyFor"), fullSelection))
+		m.focusConfigEditor(fieldKey, input)
+		if input.Changed() {
+			m.setModelConcurrencyInput(fullSelection, bareModelID, edit)
+		}
+	})
+}
+
+func (m *Model) configModelConcurrencyError(c *ui.Context, pal palette, fullSelection, bareModelID string) {
+	key, raw := m.getModelConcurrencyInput(fullSelection, bareModelID)
+	if key == "" {
+		return
+	}
+	fieldKey := "models." + key + ".max_concurrency"
+	if _, err := parseOptInt(raw, fieldKey); err != nil {
+		ui.Text(c, err.Error()).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+		return
+	}
+	m.configFieldError(c, fieldKey)
+}
+
+func (m *Model) configPerModelConcurrencySection(c *ui.Context, pal palette, fullSelection, bareModelID string) {
+	fullSelection = strings.TrimSpace(fullSelection)
+	if fullSelection == "" || store.IsPoolSyntax(fullSelection) {
+		return
+	}
+	key, raw := m.getModelConcurrencyInput(fullSelection, bareModelID)
+	if key == "" {
+		return
+	}
+	fieldKey := "models." + key + ".max_concurrency"
+	displayModel := strings.TrimSpace(bareModelID)
+	if displayModel == "" {
+		displayModel = fullSelection
+	}
+	parsed, parseErr := parseOptInt(raw, fieldKey)
+	presets := [][2]string{
+		{"", fmt.Sprintf(m.Text("modelConcurrencyDefaultPreset"), store.DefaultModelConcurrency)},
+		{"4", "4"},
+		{"12", "12"},
+		{"16", "16"},
+		{"24", "24"},
+	}
+	ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(6).Background(pal.SurfaceMuted).Radius(6).Children(func() {
+		ui.Text(c, fmt.Sprintf(m.Text("modelConcurrencyTitle"), displayModel)).FontSize(12).Bold().TextColor(pal.TextMuted).MaxLines(2)
+		ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
+			for _, opt := range presets {
+				opt := opt
+				selected := false
+				if parseErr == nil {
+					if opt[0] == "" {
+						selected = parsed == 0
+					} else {
+						want, _ := strconv.Atoi(opt[0])
+						selected = parsed == want
+					}
+				}
+				if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
+					m.setModelConcurrencyInput(fullSelection, bareModelID, opt[0])
+				}
+			}
+		})
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+			edit := raw
+			placeholder := fmt.Sprintf(m.Text("limitDefault"), strconv.Itoa(store.DefaultModelConcurrency))
+			input := uiCompactInput(c, &edit, placeholder, 110).
+				Label(fmt.Sprintf(m.Text("modelConcurrencyFor"), fullSelection))
+			m.focusConfigEditor(fieldKey, input)
+			if input.Changed() {
+				m.setModelConcurrencyInput(fullSelection, bareModelID, edit)
+			}
+			ui.Text(c, m.Text("modelConcurrencyUnit")).FontSize(12).TextColor(pal.TextMuted)
+		})
+		ui.Text(c, fmt.Sprintf(m.Text("modelConcurrencyDesc"), store.DefaultModelConcurrency)).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+		if parseErr != nil {
+			ui.Text(c, parseErr.Error()).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+		} else {
+			m.configFieldError(c, fieldKey)
+		}
+	})
 }
