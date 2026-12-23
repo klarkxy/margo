@@ -22,6 +22,7 @@ func init() {
 		"inventoryIssues":  {"仓库扫描 %d/%d（%d 个异常或跳过）", "Repo scan %d/%d (%d issues or skipped)", "リポジトリスキャン %d/%d（%d 件異常・スキップ）"},
 		"inventoryIssue1":  {"仓库扫描 %d/%d（%d 个异常或跳过）", "Repo scan %d/%d (%d issue or skipped)", "リポジトリスキャン %d/%d（%d 件異常・スキップ）"},
 		"inventoryPartial": {"仓库扫描 %d/%d（部分来源异常）", "Repo scan %d/%d (partial discovery)", "リポジトリスキャン %d/%d（一部取得失敗）"},
+		"inventoryStale":   {"仓库扫描 %d/%d（等待更新）", "Repo scan %d/%d (updating)", "リポジトリスキャン %d/%d（更新待ち）"},
 		"inventoryFailed":  {"仓库扫描失败 · %d/%d", "Repo scan failed · %d/%d", "リポジトリスキャン失敗 · %d/%d"},
 		"inventoryPaused":  {"仓库扫描已暂停 · %d/%d", "Repo scan paused · %d/%d", "リポジトリスキャン一時停止 · %d/%d"},
 		"stale":            {"仓库扫描待更新", "Repo scan awaiting refresh", "リポジトリスキャン更新待ち"},
@@ -58,6 +59,11 @@ func (m *Model) runInventoryLabel(inv api.WatchInventory) string {
 		return m.runText("inventoryPaused", success, inScope)
 	case inv.State == "failed":
 		return m.runText("inventoryFailed", success, inScope)
+	case inv.State == "stale":
+		if inScope > 0 {
+			return m.runText("inventoryStale", success, inScope)
+		}
+		return m.runText("stale")
 	case inScope > success:
 		issues := inScope - success
 		if issues == 1 {

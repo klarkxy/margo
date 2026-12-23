@@ -65,7 +65,7 @@ func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect, selec
 	m.queuePRCardWithDrafts(c, view, canInspect, selected, nil, nil)
 }
 
-func (m *Model) queuePRCardWithDrafts(c *ui.Context, view engine.PRView, canInspect, selected bool, draftByID, draftByPR map[string]store.DraftSummary) {
+func (m *Model) queuePRCardWithDrafts(c *ui.Context, view engine.PRView, canInspect, selected bool, draftByID map[string]store.DraftSummary, draftByPR map[string][]store.DraftSummary) {
 	pal := pal(c)
 	key := view.Key.String()
 	state := queueState(view)

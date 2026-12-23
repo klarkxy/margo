@@ -239,11 +239,12 @@ func TestAuthorAssociationNeverRendersRawEnums(t *testing.T) {
 		lang     string
 		wantNone string
 	}{
-		{"zh", "外部贡献者"},
+		{"zh", "外部用户"},
 		{"en", "External"},
-		{"ja", "外部"},
+		{"ja", "外部ユーザー"},
 	} {
 		m := &Model{online: true, status: api.Status{Language: tc.lang}}
+		seen := make(map[string]string, len(rawEnums))
 		for _, raw := range rawEnums {
 			pr := testPRView("klarkxy/margo", 7)
 			pr.AuthorAssociation = raw
@@ -255,7 +256,15 @@ func TestAuthorAssociationNeverRendersRawEnums(t *testing.T) {
 			if raw == "NONE" && !strings.Contains(got, tc.wantNone) {
 				t.Errorf("%s: decisionLabel(NONE) = %q, want %q", tc.lang, got, tc.wantNone)
 			}
+			if prev, dup := seen[got]; dup {
+				t.Errorf("%s: role %q collides with %q -> %q", tc.lang, raw, prev, got)
+			}
+			seen[got] = raw
 		}
+	}
+	// Global roleNone remains consistent for settings/routing pickers across locales.
+	if got := (&Model{status: api.Status{Language: "en"}}).roleLabel("NONE"); got != "None" {
+		t.Fatalf("en roleLabel(NONE) = %q, want None", got)
 	}
 }
 
@@ -364,6 +373,222 @@ func TestRunsDashboardCopyRemovesBackendJargon(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestRunsUXReviewFindingsRegressions(t *testing.T) {
+	t.Run("reply, discarded, stale, and old-head drafts never distort queue sorting", func(t *testing.T) {
+		base := time.Date(2026, 12, 23, 12, 0, 0, 0, time.Local)
+		oldPR := testPRView("klarkxy/margo", 10)
+		oldPR.Head = "head-old"
+		aOld := testAttempt("a-old", "klarkxy/margo", 10, state.OutcomeSucceeded)
+		aOld.Head = oldPR.Head
+		aOld.StartedAt = base.Add(-5*time.Hour - time.Minute)
+		aOld.FinishedAt = base.Add(-5 * time.Hour)
+		oldPR.Last = &aOld
+		oldPR.Current = &engine.RunStatus{State: "done", Latest: &aOld, Attempts: 1}
+
+		newPR := testPRView("klarkxy/margo", 20)
+		newPR.Head = "head-new"
+		aNew := testAttempt("a-new", "klarkxy/margo", 20, state.OutcomeSucceeded)
+		aNew.Head = newPR.Head
+		aNew.StartedAt = base.Add(-1*time.Hour - time.Minute)
+		aNew.FinishedAt = base.Add(-1 * time.Hour)
+		newPR.Last = &aNew
+		newPR.Current = &engine.RunStatus{State: "done", Latest: &aNew, Attempts: 1}
+
+		// Newer reply draft, discarded draft, stale draft, and different-head draft on oldPR must be ignored.
+		drafts := []store.DraftSummary{
+			{ID: "reply-123456-7890123", Owner: "klarkxy", Repo: "margo", Number: 10, HeadSHA: "head-old", Status: store.DraftOpen, CreatedAt: base.Add(-1 * time.Minute)},
+			{ID: "margo-10-1111111-2", Owner: "klarkxy", Repo: "margo", Number: 10, HeadSHA: "head-old", Status: store.DraftDiscarded, CreatedAt: base.Add(-2 * time.Minute)},
+			{ID: "margo-10-1111111-3", Owner: "klarkxy", Repo: "margo", Number: 10, HeadSHA: "head-old", Status: store.DraftStale, CreatedAt: base.Add(-3 * time.Minute)},
+			{ID: "margo-10-2222222-1", Owner: "klarkxy", Repo: "margo", Number: 10, HeadSHA: "different-head", Status: store.DraftOpen, CreatedAt: base.Add(-4 * time.Minute)},
+		}
+		byID, byPR := indexDraftSummaries(drafts)
+		list := []engine.PRView{oldPR, newPR}
+		sortQueuePRs(list, queueFilterDone, byID, byPR)
+		if list[0].Key.Number != 20 {
+			t.Fatalf("sorted order put #%d first; reply/discarded/stale/old-head draft distorted sorting", list[0].Key.Number)
+		}
+		// Order remains identical after eviction from /api/drafts window.
+		evicted := []engine.PRView{oldPR, newPR}
+		sortQueuePRs(evicted, queueFilterDone, nil, nil)
+		if evicted[0].Key.Number != list[0].Key.Number {
+			t.Fatalf("draft eviction changed order from #%d to #%d", list[0].Key.Number, evicted[0].Key.Number)
+		}
+	})
+
+	t.Run("incomplete done draft never claims passed and published card uses PostedAt", func(t *testing.T) {
+		now := time.Date(2026, 12, 23, 15, 30, 0, 0, time.Local)
+		incPR := testPRView("klarkxy/margo", 30)
+		aInc := testAttempt("a-inc", "klarkxy/margo", 30, state.OutcomeSucceeded)
+		aInc.DraftID = "margo-30-abc1234-1"
+		aInc.StartedAt = now.Add(-11 * time.Minute)
+		aInc.FinishedAt = now.Add(-10 * time.Minute)
+		incPR.Last = &aInc
+		incPR.Current = &engine.RunStatus{State: "done", Latest: &aInc, Attempts: 1}
+
+		postPR := testPRView("klarkxy/margo", 31)
+		aPost := testAttempt("a-post-at", "klarkxy/margo", 31, state.OutcomeSucceeded)
+		aPost.DraftID = "margo-31-def5678-1"
+		aPost.StartedAt = now.Add(-4*time.Hour - time.Minute)
+		aPost.FinishedAt = now.Add(-4 * time.Hour)
+		aPost.Publish = &state.Publication{Status: "posted"}
+		postPR.Last = &aPost
+		postPR.Current = &engine.RunStatus{State: "done", Latest: &aPost, Attempts: 1}
+
+		rawPosted := draft(aPost.DraftID)
+		rawPosted.Owner, rawPosted.Repo, rawPosted.Number = "klarkxy", "margo", 31
+		rawPosted.HeadSHA = postPR.Head
+		rawPosted.Status = store.DraftPosted
+		rawPosted.CreatedAt = aPost.FinishedAt
+		rawPosted.Posted = &store.PostRecord{ReviewID: 55, PostedAt: now.Add(-15 * time.Minute)}
+		sumPosted := store.SummarizeDraft(rawPosted, false)
+		if !sumPosted.PostedAt.Equal(now.Add(-15 * time.Minute)) {
+			t.Fatalf("SummarizeDraft did not preserve PostedAt: %v", sumPosted.PostedAt)
+		}
+
+		drafts := []store.DraftSummary{
+			{ID: aInc.DraftID, Owner: "klarkxy", Repo: "margo", Number: 30, HeadSHA: incPR.Head, Status: store.DraftOpen, Incomplete: true, CreatedAt: aInc.FinishedAt},
+			sumPosted,
+		}
+		byID, byPR := indexDraftSummaries(drafts)
+
+		for _, tc := range []struct {
+			lang       string
+			wantInc    string
+			forbidPass string
+			wantPost   string
+		}{
+			{"zh", "审查未完成 · 10 分钟前", "通过", "已发布 · 3 条意见 · 15 分钟前"},
+			{"en", "Incomplete review · 10m ago", "Passed", "Posted · 3 findings · 15m ago"},
+			{"ja", "レビュー未完了 · 10 分前", "問題なし", "投稿済み · 3 件の指摘 · 15 分前"},
+		} {
+			m := &Model{online: true, status: api.Status{Language: tc.lang}}
+			gotInc := m.queuePRDoneMeta(incPR, byID, byPR, now)
+			if gotInc != tc.wantInc || strings.Contains(gotInc, tc.forbidPass) {
+				t.Errorf("%s incomplete meta = %q, want %q", tc.lang, gotInc, tc.wantInc)
+			}
+			gotPost := m.queuePRDoneMeta(postPR, byID, byPR, now)
+			if gotPost != tc.wantPost {
+				t.Errorf("%s posted meta = %q, want %q (must use PostedAt)", tc.lang, gotPost, tc.wantPost)
+			}
+		}
+	})
+
+	t.Run("inventory stale and 0/0 labels", func(t *testing.T) {
+		for _, tc := range []struct {
+			lang      string
+			wantStale string
+			wantZero  string
+			wantOK0   string
+		}{
+			{"zh", "仓库扫描 0/20（等待更新）", "仓库扫描待更新", "仓库扫描 0/0"},
+			{"en", "Repo scan 0/20 (updating)", "Repo scan awaiting refresh", "Repo scan 0/0"},
+			{"ja", "リポジトリスキャン 0/20（更新待ち）", "リポジトリスキャン更新待ち", "リポジトリスキャン 0/0"},
+		} {
+			m := &Model{online: true, status: api.Status{Language: tc.lang}}
+			if got := m.runInventoryLabel(api.WatchInventory{State: "stale", Summary: api.WatchSummary{InScope: 20, Success: 0}}); got != tc.wantStale {
+				t.Errorf("%s stale 0/20 = %q, want %q", tc.lang, got, tc.wantStale)
+			}
+			if got := m.runInventoryLabel(api.WatchInventory{State: "stale", Summary: api.WatchSummary{InScope: 0, Success: 0}}); got != tc.wantZero {
+				t.Errorf("%s stale 0/0 = %q, want %q", tc.lang, got, tc.wantZero)
+			}
+			if got := m.runInventoryLabel(api.WatchInventory{State: "complete", Summary: api.WatchSummary{InScope: 0, Success: 0}}); got != tc.wantOK0 {
+				t.Errorf("%s complete 0/0 = %q, want %q", tc.lang, got, tc.wantOK0)
+			}
+		}
+	})
+
+	t.Run("calendar day difference is exact across 23h spring DST transition", func(t *testing.T) {
+		// Simulate a 23-hour day (e.g. EST -05:00 on Mar 7 -> EDT -04:00 on Mar 8).
+		est := time.FixedZone("EST", -5*3600)
+		edt := time.FixedZone("EDT", -4*3600)
+		ts := time.Date(2026, 3, 7, 22, 0, 0, 0, est)
+		now := time.Date(2026, 3, 8, 9, 0, 0, 0, edt)
+		if got := calendarDayDiff(ts, now); got != 1 {
+			t.Fatalf("calendarDayDiff across spring DST = %d, want 1", got)
+		}
+		// Fall-back 25-hour day (EDT -04:00 on Oct 31 -> EST -05:00 on Nov 1).
+		tsFall := time.Date(2026, 10, 31, 22, 0, 0, 0, edt)
+		nowFall := time.Date(2026, 11, 1, 9, 0, 0, 0, est)
+		if got := calendarDayDiff(tsFall, nowFall); got != 1 {
+			t.Fatalf("calendarDayDiff across fall DST = %d, want 1", got)
+		}
+	})
+
+	t.Run("reply and short draft IDs do not misparse and wrapped HTTP post-refusal errors localize", func(t *testing.T) {
+		if repo, num, ok := parseDraftIDRef("reply-123456-7890123"); ok {
+			t.Fatalf("reply draft ID misparsed as %s#%d", repo, num)
+		}
+		if repo, num, ok := parseDraftIDRef("margo-10-123456"); ok {
+			t.Fatalf("short 6-char hex ID misparsed as %s#%d", repo, num)
+		}
+
+		replyReconcileErr := &api.Error{Status: 409, Message: "draft publication needs reconciliation: reply-123456-7890123"}
+		postedWrappedErr := &api.Error{Status: 409, Message: `refused: draft "dsh-plugins-101-d2780d3-1" has already been posted`}
+		recheckWrappedErr := &api.Error{Status: 409, Message: "refused: draft is waiting for rechecks: dsh-plugins-101-d2780d3-1"}
+		staleWrappedErr := &api.Error{Status: 409, Message: "refused: draft is stale; run margo pr again"}
+		notFoundErr := &api.Error{Status: 404, Message: "draft not found"}
+
+		for _, tc := range []struct {
+			lang         string
+			wantReply    string
+			wantPosted   string
+			wantRecheck  string
+			wantStale    string
+			wantNotFound string
+		}{
+			{
+				lang:         "zh",
+				wantReply:    "草稿发布结果待核对",
+				wantPosted:   "klarkxy/dsh-plugins#101 的草稿已发布",
+				wantRecheck:  "klarkxy/dsh-plugins#101 正在等待复查结果",
+				wantStale:    "草稿已过期，请重新审查",
+				wantNotFound: "草稿不存在或已被清理",
+			},
+			{
+				lang:         "en",
+				wantReply:    "Draft publication needs reconciliation",
+				wantPosted:   "Draft for klarkxy/dsh-plugins#101 has already been posted",
+				wantRecheck:  "klarkxy/dsh-plugins#101 is waiting for rechecks",
+				wantStale:    "Draft is stale; run a new review",
+				wantNotFound: "Draft was not found",
+			},
+			{
+				lang:         "ja",
+				wantReply:    "下書きの投稿結果の確認が必要です",
+				wantPosted:   "klarkxy/dsh-plugins#101 の下書きはすでに投稿済みです",
+				wantRecheck:  "klarkxy/dsh-plugins#101 は再チェックの結果待ちです",
+				wantStale:    "下書きが古くなっています。再レビューを実行してください",
+				wantNotFound: "下書きが見つかりません",
+			},
+		} {
+			m := NewModel(&fakeClient{})
+			m.mu.Lock()
+			m.status.Language = tc.lang
+			m.drafts = []store.DraftSummary{{ID: "dsh-plugins-101-d2780d3-1", Owner: "klarkxy", Repo: "dsh-plugins", Number: 101}}
+			m.mu.Unlock()
+
+			check := func(name string, err error, want string) {
+				t.Helper()
+				m.mu.Lock()
+				m.actionErr = err
+				m.mu.Unlock()
+				got := m.statusBarError("", nil)
+				if got != want {
+					t.Errorf("%s %s = %q, want %q", tc.lang, name, got, want)
+				}
+				if strings.Contains(got, "d2780d3") || strings.Contains(got, "reply#") || strings.Contains(got, "margo pr") {
+					t.Errorf("%s %s leaked raw internal ID or CLI hint: %q", tc.lang, name, got)
+				}
+			}
+			check("replyReconcile", replyReconcileErr, tc.wantReply)
+			check("postedWrapped", postedWrappedErr, tc.wantPosted)
+			check("recheckWrapped", recheckWrappedErr, tc.wantRecheck)
+			check("staleWrapped", staleWrappedErr, tc.wantStale)
+			check("notFound", notFoundErr, tc.wantNotFound)
+		}
+	})
 }
 
 func TestWorkbenchShotsRunsHumanUX(t *testing.T) {

@@ -106,24 +106,74 @@ func queuePriorityBucket(pr engine.PRView, filter int) int {
 	}
 }
 
-func indexDraftSummaries(drafts []store.DraftSummary) (byID, byPR map[string]store.DraftSummary) {
+func isReplyDraftID(id string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(id)), "reply-")
+}
+
+func isActiveReviewDraft(d store.DraftSummary) bool {
+	return !isReplyDraftID(d.ID) && d.Status != store.DraftDiscarded && d.Status != store.DraftStale
+}
+
+func indexDraftSummaries(drafts []store.DraftSummary) (byID map[string]store.DraftSummary, byPR map[string][]store.DraftSummary) {
 	if len(drafts) == 0 {
 		return nil, nil
 	}
 	byID = make(map[string]store.DraftSummary, len(drafts))
-	byPR = make(map[string]store.DraftSummary, len(drafts))
+	byPR = make(map[string][]store.DraftSummary)
 	for _, d := range drafts {
 		if d.ID != "" {
 			byID[d.ID] = d
 		}
-		if d.Owner != "" && d.Repo != "" && d.Number > 0 {
+		if d.Owner != "" && d.Repo != "" && d.Number > 0 && isActiveReviewDraft(d) {
 			key := prKeyForParts(d.Owner+"/"+d.Repo, d.Number)
-			if prev, ok := byPR[key]; !ok || d.CreatedAt.After(prev.CreatedAt) {
-				byPR[key] = d
-			}
+			byPR[key] = append(byPR[key], d)
 		}
 	}
 	return byID, byPR
+}
+
+func matchingCurrentDraft(pr engine.PRView, draftByID map[string]store.DraftSummary, draftByPR map[string][]store.DraftSummary, allowDiscardedByID bool) (store.DraftSummary, bool) {
+	headMatches := func(d store.DraftSummary) bool {
+		return pr.Head == "" || d.HeadSHA == "" || strings.EqualFold(d.HeadSHA, pr.Head)
+	}
+	tryID := func(id string) (store.DraftSummary, bool) {
+		if id == "" || isReplyDraftID(id) || len(draftByID) == 0 {
+			return store.DraftSummary{}, false
+		}
+		d, ok := draftByID[id]
+		if !ok || !headMatches(d) {
+			return store.DraftSummary{}, false
+		}
+		if !allowDiscardedByID && !isActiveReviewDraft(d) {
+			return store.DraftSummary{}, false
+		}
+		return d, true
+	}
+	if latest := queueLatest(pr); latest != nil {
+		if d, ok := tryID(latest.DraftID); ok {
+			return d, true
+		}
+	}
+	if pr.Last != nil && (pr.Head == "" || strings.EqualFold(pr.Last.Head, pr.Head)) {
+		if d, ok := tryID(pr.Last.DraftID); ok {
+			return d, true
+		}
+	}
+	if len(draftByPR) == 0 {
+		return store.DraftSummary{}, false
+	}
+	var best store.DraftSummary
+	found := false
+	for _, candidate := range draftByPR[prKeyForParts(pr.Key.FullName(), pr.Key.Number)] {
+		if !isActiveReviewDraft(candidate) || !headMatches(candidate) {
+			continue
+		}
+		if !found || candidate.CreatedAt.After(best.CreatedAt) {
+			best = candidate
+			found = true
+		}
+	}
+	return best, found
 }
 
 func latestAttemptTime(a *engine.AttemptView) time.Time {
@@ -139,7 +189,7 @@ func latestAttemptTime(a *engine.AttemptView) time.Time {
 	return a.StartedAt
 }
 
-func queueActivityTime(pr engine.PRView, draftByID, draftByPR map[string]store.DraftSummary) time.Time {
+func queueActivityTime(pr engine.PRView, draftByID map[string]store.DraftSummary, draftByPR map[string][]store.DraftSummary) time.Time {
 	var best time.Time
 	consider := func(t time.Time) {
 		if t.After(best) {
@@ -155,29 +205,18 @@ func queueActivityTime(pr engine.PRView, draftByID, draftByPR map[string]store.D
 	if pr.Request != nil {
 		consider(pr.Request.RequestedAt)
 	}
-	considerDraft := func(id string) {
-		if id == "" || len(draftByID) == 0 {
-			return
+	if d, ok := matchingCurrentDraft(pr, draftByID, draftByPR, false); ok {
+		if !d.PostedAt.IsZero() {
+			consider(d.PostedAt)
 		}
-		if d, ok := draftByID[id]; ok {
-			consider(d.CreatedAt)
-		}
-	}
-	if pr.Current != nil && pr.Current.Latest != nil {
-		considerDraft(pr.Current.Latest.DraftID)
-	}
-	if pr.Last != nil {
-		considerDraft(pr.Last.DraftID)
-	}
-	if len(draftByPR) > 0 {
-		if d, ok := draftByPR[prKeyForParts(pr.Key.FullName(), pr.Key.Number)]; ok {
+		if best.IsZero() {
 			consider(d.CreatedAt)
 		}
 	}
 	return best
 }
 
-func sortQueuePRs(prs []engine.PRView, filter int, draftByID, draftByPR map[string]store.DraftSummary) {
+func sortQueuePRs(prs []engine.PRView, filter int, draftByID map[string]store.DraftSummary, draftByPR map[string][]store.DraftSummary) {
 	if len(prs) < 2 {
 		return
 	}
@@ -240,9 +279,12 @@ func (m *Model) findingsCountText(n int) string {
 	return fmt.Sprintf(m.Text("runDoneFindings"), n)
 }
 
-func localDayStart(t time.Time) time.Time {
-	l := t.Local()
-	return time.Date(l.Year(), l.Month(), l.Day(), 0, 0, 0, 0, l.Location())
+func calendarDayDiff(ts, now time.Time) int {
+	ly, lm, ld := ts.Date()
+	ny, nm, nd := now.Date()
+	tsUTC := time.Date(ly, lm, ld, 0, 0, 0, 0, time.UTC)
+	nowUTC := time.Date(ny, nm, nd, 0, 0, 0, 0, time.UTC)
+	return int(nowUTC.Sub(tsUTC) / (24 * time.Hour))
 }
 
 func (m *Model) relativeTimeText(ts, now time.Time) string {
@@ -259,7 +301,7 @@ func (m *Model) relativeTimeText(ts, now time.Time) string {
 	if d < time.Hour {
 		return fmt.Sprintf(m.Text("relMinutesAgo"), int(d/time.Minute))
 	}
-	dayDiff := int(localDayStart(now).Sub(localDayStart(ts)) / (24 * time.Hour))
+	dayDiff := calendarDayDiff(ts.Local(), now.Local())
 	if dayDiff <= 0 {
 		hours := int(d / time.Hour)
 		if hours < 1 {
@@ -280,19 +322,9 @@ func (m *Model) relativeTimeText(ts, now time.Time) string {
 	return l.Format("2006-01-02")
 }
 
-func (m *Model) queuePRDoneMeta(pr engine.PRView, draftByID, draftByPR map[string]store.DraftSummary, now time.Time) string {
+func (m *Model) queuePRDoneMeta(pr engine.PRView, draftByID map[string]store.DraftSummary, draftByPR map[string][]store.DraftSummary, now time.Time) string {
 	latest := queueDoneAttempt(pr)
-	var draft store.DraftSummary
-	hasDraft := false
-	if latest != nil && latest.DraftID != "" && len(draftByID) > 0 {
-		draft, hasDraft = draftByID[latest.DraftID]
-	}
-	if !hasDraft && len(draftByPR) > 0 {
-		if candidate, ok := draftByPR[prKeyForParts(pr.Key.FullName(), pr.Key.Number)]; ok &&
-			(pr.Head == "" || candidate.HeadSHA == "" || strings.EqualFold(candidate.HeadSHA, pr.Head)) {
-			draft, hasDraft = candidate, true
-		}
-	}
+	draft, hasDraft := matchingCurrentDraft(pr, draftByID, draftByPR, true)
 
 	var parts []string
 	posted := (latest != nil && publishPosted(*latest)) || (hasDraft && draft.Status == store.DraftPosted)
@@ -306,6 +338,11 @@ func (m *Model) queuePRDoneMeta(pr engine.PRView, draftByID, draftByPR map[strin
 		}
 	case hasDraft && draft.Status == store.DraftDiscarded:
 		parts = append(parts, m.Text("runDoneDiscarded"))
+	case hasDraft && draft.Incomplete:
+		parts = append(parts, m.Text("runDoneIncomplete"))
+		if n := draftTotalFindings(draft); n > 0 {
+			parts = append(parts, m.findingsCountText(n))
+		}
 	case hasDraft:
 		if n := draftTotalFindings(draft); n > 0 {
 			parts = append(parts, m.findingsCountText(n))
@@ -319,7 +356,10 @@ func (m *Model) queuePRDoneMeta(pr engine.PRView, draftByID, draftByPR map[strin
 	}
 
 	var ts time.Time
-	if latest != nil {
+	if posted && hasDraft && !draft.PostedAt.IsZero() {
+		ts = draft.PostedAt
+	}
+	if ts.IsZero() && latest != nil {
 		switch {
 		case !latest.FinishedAt.IsZero():
 			ts = latest.FinishedAt

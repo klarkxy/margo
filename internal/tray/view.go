@@ -666,7 +666,7 @@ func (m *Model) invalidModelSelectionNotice() string {
 }
 
 func isHexToken(s string) bool {
-	if len(s) < 6 {
+	if len(s) < 7 {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -679,7 +679,11 @@ func isHexToken(s string) bool {
 }
 
 func parseDraftIDRef(draftID string) (string, int, bool) {
-	parts := strings.Split(strings.TrimSpace(draftID), "-")
+	id := strings.TrimSpace(draftID)
+	if id == "" || isReplyDraftID(id) {
+		return "", 0, false
+	}
+	parts := strings.Split(id, "-")
 	if len(parts) >= 4 && isPositiveDigits(parts[len(parts)-1]) && isHexToken(parts[len(parts)-2]) && isPositiveDigits(parts[len(parts)-3]) {
 		repo := strings.Join(parts[:len(parts)-3], "-")
 		num, err := strconv.Atoi(parts[len(parts)-3])
@@ -697,6 +701,45 @@ func parseDraftIDRef(draftID string) (string, int, bool) {
 	return "", 0, false
 }
 
+func trimDraftIDToken(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "draft ")
+	s = strings.TrimSpace(s)
+	s = strings.Trim(s, `"'`)
+	if end := strings.IndexAny(s, `;:, "'`+"\t\r\n()[]"); end >= 0 {
+		s = s[:end]
+	}
+	return strings.TrimSpace(s)
+}
+
+func extractQuotedDraftID(msg string) string {
+	lower := strings.ToLower(msg)
+	const prefix = `draft "`
+	idx := strings.Index(lower, prefix)
+	if idx < 0 {
+		return ""
+	}
+	rest := msg[idx+len(prefix):]
+	end := strings.IndexByte(rest, '"')
+	if end <= 0 {
+		return ""
+	}
+	return strings.TrimSpace(rest[:end])
+}
+
+func extractTrailingDraftID(msg, marker string) string {
+	lower := strings.ToLower(msg)
+	idx := strings.Index(lower, marker)
+	if idx < 0 {
+		return ""
+	}
+	after := strings.TrimSpace(msg[idx+len(marker):])
+	if !strings.HasPrefix(after, ":") {
+		return ""
+	}
+	return trimDraftIDToken(strings.TrimPrefix(after, ":"))
+}
+
 func extractReconcileDraftID(msg string) string {
 	lower := strings.ToLower(msg)
 	const marker = "draft publication needs reconciliation"
@@ -707,19 +750,8 @@ func extractReconcileDraftID(msg string) string {
 			return ""
 		}
 	}
-	trimToken := func(s string) string {
-		s = strings.TrimSpace(s)
-		s = strings.TrimPrefix(s, "draft ")
-		s = strings.TrimSpace(s)
-		if end := strings.IndexAny(s, ";:, \t\r\n()[]"); end >= 0 {
-			s = s[:end]
-		}
-		return strings.TrimSpace(s)
-	}
-	if after := strings.TrimSpace(msg[idx+len(marker):]); idx+len(marker) <= len(msg) && strings.HasPrefix(lower[idx:], marker) && strings.HasPrefix(after, ":") {
-		if id := trimToken(strings.TrimPrefix(after, ":")); id != "" {
-			return id
-		}
+	if id := extractTrailingDraftID(msg, marker); id != "" {
+		return id
 	}
 	if idx > 0 {
 		prefix := strings.TrimSpace(msg[:idx])
@@ -728,7 +760,7 @@ func extractReconcileDraftID(msg string) string {
 			if lastColon := strings.LastIndex(prefix, ":"); lastColon >= 0 {
 				prefix = strings.TrimSpace(prefix[lastColon+1:])
 			}
-			if id := trimToken(prefix); id != "" && !strings.ContainsAny(id, " \t") {
+			if id := trimDraftIDToken(prefix); id != "" && !strings.ContainsAny(id, " \t") {
 				return id
 			}
 		}
@@ -807,14 +839,31 @@ func (m *Model) formatActionError(err error) string {
 		}
 		return m.Text("errReconcileGeneric")
 	}
+	if errors.Is(err, store.ErrRecheckPending) || strings.Contains(lower, "draft is waiting for rechecks") {
+		draftID := extractTrailingDraftID(msg, "draft is waiting for rechecks")
+		if ref := m.resolveDraftPRRef(draftID); ref != "" {
+			return fmt.Sprintf(m.Text("errRecheckPendingTarget"), ref)
+		}
+		return m.Text("errRecheckPending")
+	}
 	if errors.Is(err, store.ErrDraftBusy) || strings.Contains(lower, "draft is being posted") {
 		return m.Text("errDraftBusy")
 	}
-	if errors.Is(err, store.ErrDraftPosted) || strings.Contains(lower, "draft already posted") {
+	if errors.Is(err, store.ErrDraftPosted) || strings.Contains(lower, "draft already posted") || strings.Contains(lower, "has already been posted") {
+		draftID := extractQuotedDraftID(msg)
+		if ref := m.resolveDraftPRRef(draftID); ref != "" {
+			return fmt.Sprintf(m.Text("errDraftAlreadyPostedTarget"), ref)
+		}
 		return m.Text("errDraftAlreadyPosted")
 	}
 	if errors.Is(err, store.ErrDraftNotOpen) || strings.Contains(lower, "draft is not open") {
 		return m.Text("publishClosed")
+	}
+	if strings.Contains(lower, "draft is stale") {
+		return m.Text("errDraftStale")
+	}
+	if errors.Is(err, store.ErrDraftNotFound) || strings.Contains(lower, "draft not found") {
+		return m.Text("errDraftNotFound")
 	}
 	if strings.Contains(lower, "publish intent changed") {
 		return m.Text("errPublishIntentStale")
