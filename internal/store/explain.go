@@ -233,19 +233,25 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		priority, prioSource, prioExplicit = cfg.ProcessPriority, "config", cfg.ProcessPriority
 	}
 	add("process_priority", priority, prioSource, prioExplicit)
-	for _, setting := range []struct{ key, value, fallback string }{
-		{"snapshot_backend", cfg.SnapshotBackend, "worktree"},
-		{"layerfs.command", cfg.LayerFS.Command, "layerfs"},
-		{"layerfs.wsl_distro", cfg.LayerFS.WSLDistro, "(default)"},
-		{"layerfs.sync_timeout", cfg.LayerFS.SyncTimeout, "60s"},
-		{"layerfs.call_timeout", cfg.LayerFS.CallTimeout, "15s"},
-	} {
-		if setting.value == "" {
-			add(setting.key, setting.fallback, "default", "")
+	addFS := func(key, value, fallback string) {
+		if value == "" {
+			add(key, fallback, "default", "")
 		} else {
-			add(setting.key, setting.value, "config", setting.value)
+			add(key, value, "config", value)
 		}
 	}
+	addFS("fs.backend", cfg.FS.Backend, "local")
+	addFS("fs.layerfs.command", cfg.FS.LayerFS.Command, "layerfs")
+	if len(cfg.FS.LayerFS.Args) == 0 {
+		add("fs.layerfs.args", "(none)", "default", "")
+	} else {
+		formatted := formatExplainArgs(cfg.FS.LayerFS.Args)
+		add("fs.layerfs.args", formatted, "config", formatted)
+	}
+	addFS("fs.layerfs.root", cfg.FS.LayerFS.Root, "(default)")
+	addFS("fs.layerfs.wsl_distro", cfg.FS.LayerFS.WSLDistro, "(default)")
+	addFS("fs.layerfs.sync_timeout", cfg.FS.LayerFS.SyncTimeout, "60s")
+	addFS("fs.layerfs.call_timeout", cfg.FS.LayerFS.CallTimeout, "15s")
 
 	add("timeout", duration(run.Timeout, "no limit"), run.TimeoutSource, run.TimeoutExplicit)
 	add("idle_timeout", duration(run.IdleTimeout, "no limit"), run.IdleSource, run.IdleExplicit)
@@ -699,6 +705,18 @@ func editDistance(a, b string) int {
 		prev = cur
 	}
 	return prev[lb]
+}
+
+func formatExplainArgs(args []string) string {
+	parts := make([]string, len(args))
+	for i, arg := range args {
+		if arg == "" || strings.ContainsAny(arg, " \t\"'\\") {
+			parts[i] = strconv.Quote(arg)
+		} else {
+			parts[i] = arg
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 func min3(a, b, c int) int {
