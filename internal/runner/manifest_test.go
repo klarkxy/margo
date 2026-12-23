@@ -1,0 +1,187 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/secret"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestExecuteReviewFailoverConvergesReusedAndCompletedCoverage(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	secret.UseMemoryForTest(t)
+	llm.ResetPoolCursorsForTest()
+
+	cpStore := review.NewCheckpointStore(t.TempDir())
+	var mu sync.Mutex
+	d2FailedOnce := false
+
+	classify := func(body string) string {
+		switch {
+		case strings.Contains(body, "plan the review"):
+			return "planner"
+		case strings.Contains(body, "review direction 1"):
+			return "d1"
+		case strings.Contains(body, "review direction 2"):
+			return "d2"
+		default:
+			return "survey"
+		}
+	}
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		switch classify(string(raw)) {
+		case "survey":
+			writeAnthropicTextSSE(w, "", "", "survey summary", 50, 10)
+		case "planner":
+			writeAnthropicTextSSE(w, "", "", `{"directions":[{"name":"data flow","focus":"check flow","questions":["q1?"]},{"name":"bounds","focus":"check bounds","questions":["q2?"]}]}`, 40, 15)
+		case "d1":
+			writeAnthropicTextSSE(w, "", "", `{"findings":[]}`, 40, 10)
+		case "d2":
+			mu.Lock()
+			d2FailedOnce = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"type":"overloaded_error","message":"overloaded"}}`)
+		}
+	}))
+	defer primary.Close()
+
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeOpenAIChatTextSSE(w, `{"findings":[]}`, 40, 10)
+	}))
+	defer backup.Close()
+
+	if err := secret.Set("p1", "sk-p1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secret.Set("p2", "sk-p2"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.DefaultConfig()
+	cfg.Concurrency = 1
+	cfg.Providers = []store.ProviderConfig{
+		{Name: "p1", Protocol: store.ProtocolAnthropic, BaseURL: primary.URL + "/v1"},
+		{Name: "p2", Protocol: store.ProtocolOpenAIChat, BaseURL: backup.URL + "/v1"},
+	}
+	cfg.Pools = map[string]store.PoolConfig{
+		"main": {
+			Strategy: store.PoolStrategyFailover,
+			Models:   []string{"p1/m1", "p2/m2"},
+		},
+	}
+
+	var stderr bytes.Buffer
+	res, err := ExecuteReview(context.Background(), cfg, ReviewOptions{
+		Model:       "@main",
+		Plan:        "survey",
+		Language:    "en",
+		Checkpoints: cpStore,
+		Stderr:      &stderr,
+	}, multiFileSurveyInput(t))
+	if err != nil {
+		t.Fatalf("ExecuteReview: %v", err)
+	}
+	mu.Lock()
+	failedOnce := d2FailedOnce
+	mu.Unlock()
+	if !failedOnce {
+		t.Fatal("expected primary d2 to fail and trigger failover")
+	}
+	if res.Coverage == nil {
+		t.Fatal("expected non-nil Coverage on failover result")
+	}
+	if res.Coverage.Status != store.CoverageComplete {
+		t.Fatalf("status = %q, want complete", res.Coverage.Status)
+	}
+	if res.Coverage.SelectedDirections != 2 || res.Coverage.ReusedDirections != 1 || res.Coverage.CompletedDirections != 1 || res.Coverage.FailedDirections != 0 {
+		t.Fatalf("direction coverage = %+v, want selected=2 reused=1 completed=1 failed=0", res.Coverage)
+	}
+	if res.Coverage.SelectedFiles != 5 || res.Coverage.CompletedFiles != 5 || res.Coverage.FailedFiles != 0 {
+		t.Fatalf("file coverage = %+v, want 5/5 completed", res.Coverage)
+	}
+}
+
+func TestPreparePRReviewPersistsDraftCoverageWithoutSensitivePaths(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			_, baseSHA, headSHA := setupReviewPRRepo(t)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+					fmt.Fprintf(w, `{"number":7,"title":"title","body":"body","state":"open","draft":false,"html_url":"https://example.test/o/r/pull/7","user":{"login":"alice"},"head":{"sha":%q},"base":{"repo":{"full_name":"o/r"},"sha":%q,"ref":"main"}}`, headSHA, baseSHA)
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/comments":
+					_, _ = w.Write([]byte(`[]`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+
+			db := lf.open(t)
+			oldExecuteReview := executeReview
+			executeReview = func(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
+				return review.Result{
+					Model: "fake",
+					Coverage: &store.CoverageSummary{
+						Status:          store.CoveragePartial,
+						Mode:            "groups",
+						SelectedFiles:   2,
+						CompletedFiles:  1,
+						FailedFiles:     1,
+						UnreviewedFiles: []string{"a.go", ".env"},
+						Failures: []store.CoverageFailure{
+							{Path: "a.go", Classification: store.FailureTimeout, Reason: "timed out"},
+							{Path: ".env", Classification: store.FailureTimeout, Reason: "secret"},
+						},
+					},
+				}, nil
+			}
+			defer func() { executeReview = oldExecuteReview }()
+
+			cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r"}}}
+			prRes, err := reviewPRForTest(context.Background(), Deps{
+				Config: cfg,
+				Ledger: db,
+				GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()},
+			}, PRRequest{Owner: "o", Repo: "r", Number: 7})
+			if err != nil {
+				t.Fatalf("PreparePRReview: %v", err)
+			}
+			if prRes.Draft.Coverage == nil || prRes.Draft.Coverage.Status != store.CoveragePartial {
+				t.Fatalf("draft coverage = %+v, want partial", prRes.Draft.Coverage)
+			}
+			if !prRes.Draft.IsIncomplete() {
+				t.Fatal("expected partial draft to be marked incomplete")
+			}
+			if err := db.SaveDraft(&prRes.Draft); err != nil {
+				t.Fatalf("SaveDraft: %v", err)
+			}
+			loaded, err := db.LoadDraft(prRes.Draft.ID)
+			if err != nil {
+				t.Fatalf("LoadDraft: %v", err)
+			}
+			if loaded.Coverage == nil || loaded.Coverage.Status != store.CoveragePartial || len(loaded.Coverage.UnreviewedFiles) != 1 || loaded.Coverage.UnreviewedFiles[0] != "a.go" {
+				t.Fatalf("loaded draft coverage = %+v", loaded.Coverage)
+			}
+			_ = diff.ExclusionTimedOut
+		})
+	}
+}

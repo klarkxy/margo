@@ -218,7 +218,7 @@ func printLocalResult(result review.Result, actualModel string, liveInput, asJSO
 	if result.Model != "" {
 		actualModel = result.Model
 	}
-	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Assessment: finding.CloneAssessment(result.Assessment), Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir, LiveInput: liveInput}
+	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Assessment: finding.CloneAssessment(result.Assessment), Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, Coverage: store.CloneCoverageSummary(result.Coverage), LogDir: result.LogDir, LiveInput: liveInput}
 	return printLocalReview(result, meta, asJSON, asMarkdown, verbose)
 }
 
@@ -245,6 +245,9 @@ func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdo
 			fmt.Print(assessed)
 		}
 		fmt.Print(sink.Terminal(result.Findings, verbose, result.IncompleteDirections...))
+		if cov := sink.CoverageTerminal(meta.Coverage); cov != "" {
+			fmt.Print(cov)
+		}
 		printExcluded(result.Excluded)
 	}
 	printFailures(result)

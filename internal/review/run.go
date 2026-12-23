@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/structured"
 	"github.com/klarkxy/margo/internal/tools"
 )
@@ -95,6 +96,8 @@ type Result struct {
 	IncompleteDirections []string
 	Rechecks             []finding.Recheck
 	TimedOut             bool
+	Manifest             *CoverageManifest
+	Coverage             *store.CoverageSummary
 }
 
 type reviewerOutcome struct {
@@ -106,6 +109,7 @@ type reviewerOutcome struct {
 	assessment *finding.Assessment
 	usage      llm.Usage
 	err        error
+	reused     bool
 }
 
 func (opts Options) checkpointEndpoint() string {
@@ -224,6 +228,17 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		if out.failure != nil {
 			result.Failures = []Failure{*out.failure}
 		}
+		mb := NewManifestBuilder("recheck")
+		_ = mb.SealSelected()
+		if out.err != nil {
+			_ = mb.SetRunFailure(classifyFailure(out.err), out.err.Error())
+		}
+		if manifest, merr := mb.Finalize(result.Duration); merr == nil {
+			summary := manifest.Summary()
+			result.Manifest = &manifest
+			result.Coverage = &summary
+			_ = artifacts.WriteJSON("manifest.json", result.Manifest)
+		}
 		return result, out.err
 	}
 	common := BuildCommon(opts.Input, opts.Language)
@@ -284,6 +299,12 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if opts.Input.Anchor != nil {
 		excludedSet = opts.Input.Anchor
 	}
+	fallbackToGroups := opts.Plan != "survey" || !common.FullDiff || fastPath
+	initialMode := "survey"
+	if fallbackToGroups {
+		initialMode = "groups"
+	}
+	manifestBuilder := seedManifest(initialMode, opts.Input)
 	result := Result{LogDir: artifacts.Dir, Excluded: sink.ExcludedFiles(excludedSet)}
 	recheckCh := make(chan recheckOutcome, 1)
 	recheckStarted := false
@@ -334,6 +355,12 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.Usage = report.Total
 			result.UsageByAgent = usageByAgent
 			result.Duration = time.Since(started)
+			if manifest, merr := manifestBuilder.Finalize(result.Duration); merr == nil {
+				summary := manifest.Summary()
+				result.Manifest = &manifest
+				result.Coverage = &summary
+				_ = artifacts.WriteJSON("manifest.json", result.Manifest)
+			}
 		})
 	}
 	defer finalize()
@@ -349,7 +376,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	var reviewers []reviewerOutcome
 	var reviewerFailures []Failure
 	var reviewerAgents []AgentReport
-	fallbackToGroups := opts.Plan != "survey" || !common.FullDiff || fastPath
 	if len(groups) == 0 {
 		progress("recheck")
 		startRecheck(nil)
@@ -412,6 +438,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			if err == nil {
 				result.Assessment = plannerAssessment
 				startRecheck(&surveyRes)
+				for i, direction := range directions {
+					k := i + 1
+					_ = manifestBuilder.RegisterDirection(fmt.Sprintf("d:%d", k), fmt.Sprintf("%d. %s", k, direction.Name))
+				}
+				_ = manifestBuilder.SealDirections()
 				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewersWithCheckpoint(ctx, opts, common, directions, surveyRes, toolset, artifacts, cp, !plannerFallback, addUsage, progress)
 				if err != nil && plannerFallback && !missingModelEndpoint(err) && !budgetFired() && !(opts.RetryIncomplete && llm.IsFailoverEligibleError(err)) {
 					result.Failures = append(result.Failures, reviewerFailures...)
@@ -419,13 +450,19 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					reviewers, reviewerFailures, reviewerAgents = nil, nil, nil
 					err = nil
 					fallbackToGroups = true
+					_ = manifestBuilder.ClearDirections()
+					manifestBuilder.SetMode("groups")
+				} else {
+					applyDirectionOutcomes(manifestBuilder, reviewers)
 				}
 			}
 		}
 	}
 	if fallbackToGroups && len(groups) > 0 && !budgetFired() {
+		manifestBuilder.SetMode("groups")
 		includeAssessment := len(groups) == 1 && common.FullDiff && len(droppedGroups) == 0
 		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, includeAssessment, env, artifacts, cp, addUsage, progress, func() { startRecheck(nil) })
+		applyGroupOutcomes(manifestBuilder, droppedGroups, reviewers)
 		if includeAssessment && len(reviewers) == 1 && reviewers[0].err == nil {
 			result.Assessment = reviewers[0].assessment
 		}
@@ -511,6 +548,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		finalize()
 	}
 	if budgetFired() && parent.Err() == nil {
+		_ = manifestBuilder.SetPendingFailureCause(store.FailureTimeout, (&reviewTimeoutError{timeout: opts.Timeout}).Error())
 		succeeded := 0
 		for _, outcome := range reviewers {
 			if outcome.err == nil {
@@ -523,9 +561,15 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 		result.TimedOut = true
 	} else if err != nil {
+		if parent.Err() != nil {
+			_ = manifestBuilder.SetRunFailure(classifyFailure(parent.Err()), parent.Err().Error())
+		} else {
+			_ = manifestBuilder.SetRunFailure(classifyFailure(err), err.Error())
+		}
 		writeFailures()
 		return result, err
 	} else if ctx.Err() != nil {
+		_ = manifestBuilder.SetRunFailure(classifyFailure(ctx.Err()), ctx.Err().Error())
 		writeFailures()
 		return result, ctx.Err()
 	}
@@ -1121,6 +1165,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 			if persistCheckpoints {
 				if saved, ok := cp.reviewerState(cpKey); ok {
 					outcomes[i].candidates = saved.Candidates
+					outcomes[i].reused = true
 					reports[i] = saved.Report
 					return
 				}
@@ -1236,6 +1281,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		if ok {
 			outcomes[i].candidates = saved.Candidates
 			outcomes[i].assessment = saved.Assessment
+			outcomes[i].reused = true
 			reports[i] = saved.Report
 		}
 		return ok

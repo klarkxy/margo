@@ -16,90 +16,118 @@ import (
 )
 
 type githubLabels struct {
-	example              string
-	fix                  string
-	evidence             string
-	directionAssessment  string
-	nonInline            string
-	minorFindings        string
-	notReviewed          string
-	incompleteDirections string
-	recheckHint          string
-	recheckBlockers      string
-	recheckOpen          string
-	recheckUnclear       string
-	originalComment      string
-	resolved             string
-	rebutted             string
-	summaryFormat        string
-	summarySinceFormat   string
-	disclaimer           string
+	example               string
+	fix                   string
+	evidence              string
+	directionAssessment   string
+	nonInline             string
+	minorFindings         string
+	notReviewed           string
+	incompleteDirections  string
+	coverage              string
+	unreviewedFiles       string
+	runFailure            string
+	coverageFilesFormat   string
+	coverageReusedFormat  string
+	coverageSkippedFormat string
+	coverageDirsFormat    string
+	recheckHint           string
+	recheckBlockers       string
+	recheckOpen           string
+	recheckUnclear        string
+	originalComment       string
+	resolved              string
+	rebutted              string
+	summaryFormat         string
+	summarySinceFormat    string
+	disclaimer            string
 }
 
 func labelsFor(language string) githubLabels {
 	switch language {
 	case "zh":
 		return githubLabels{
-			example:              "示例",
-			fix:                  "修复方向",
-			evidence:             "证据",
-			directionAssessment:  "方向评估",
-			nonInline:            "未能挂到改动行上的意见",
-			minorFindings:        "%d 条次要意见",
-			notReviewed:          "未审查的文件",
-			incompleteDirections: "未完整审查的方向",
-			recheckHint:          "在行内评论下回复，单独一行写 `/margo recheck`，可在下一行补充复查理由。",
-			recheckBlockers:      "仍未解决 / 待确认",
-			recheckOpen:          "未解决",
-			recheckUnclear:       "待确认",
-			originalComment:      "原评论",
-			resolved:             "已解决",
-			rebutted:             "已核实的反驳",
-			summaryFormat:        "Margo 审查 %s：%d 条意见，其中 %d 条为行内评论；%d 条已解决。",
-			summarySinceFormat:   "Margo 审查 %s（增量复核自 `%s`）：%d 条意见，其中 %d 条为行内评论；%d 条已解决。",
-			disclaimer:           "这是 AI 生成的审查，可能存在错误，仅供参考。",
+			example:               "示例",
+			fix:                   "修复方向",
+			evidence:              "证据",
+			directionAssessment:   "方向评估",
+			nonInline:             "未能挂到改动行上的意见",
+			minorFindings:         "%d 条次要意见",
+			notReviewed:           "未审查的文件",
+			incompleteDirections:  "未完整审查的方向",
+			coverage:              "审查覆盖率",
+			unreviewedFiles:       "未完整审查的文件",
+			runFailure:            "运行失败原因",
+			coverageFilesFormat:   "%d/%d 个文件",
+			coverageReusedFormat:  "%d 个复用",
+			coverageSkippedFormat: "%d 个跳过",
+			coverageDirsFormat:    "%d/%d 个方向",
+			recheckHint:           "在行内评论下回复，单独一行写 `/margo recheck`，可在下一行补充复查理由。",
+			recheckBlockers:       "仍未解决 / 待确认",
+			recheckOpen:           "未解决",
+			recheckUnclear:        "待确认",
+			originalComment:       "原评论",
+			resolved:              "已解决",
+			rebutted:              "已核实的反驳",
+			summaryFormat:         "Margo 审查 %s：%d 条意见，其中 %d 条为行内评论；%d 条已解决。",
+			summarySinceFormat:    "Margo 审查 %s（增量复核自 `%s`）：%d 条意见，其中 %d 条为行内评论；%d 条已解决。",
+			disclaimer:            "这是 AI 生成的审查，可能存在错误，仅供参考。",
 		}
 	case "ja":
 		return githubLabels{
-			example:              "例",
-			fix:                  "修正方針",
-			evidence:             "根拠",
-			directionAssessment:  "方向評価",
-			nonInline:            "変更行に紐づけできなかった指摘",
-			minorFindings:        "%d 件の軽微な指摘",
-			notReviewed:          "未レビューのファイル",
-			incompleteDirections: "未完了のレビュー方向",
-			recheckHint:          "再確認を依頼するには、インラインコメントへの返信に `/margo recheck` を単独の行で書いてください。次の行に理由を追加できます。",
-			recheckBlockers:      "未解決 / 要確認",
-			recheckOpen:          "未解決",
-			recheckUnclear:       "要確認",
-			originalComment:      "元のコメント",
-			resolved:             "解決済み",
-			rebutted:             "検証済みの反論",
-			summaryFormat:        "Margo による %s のレビュー：%d 件の指摘（うちインライン %d 件）、%d 件解決済み。",
-			summarySinceFormat:   "Margo による %s のレビュー（`%s` からの差分）：%d 件の指摘（うちインライン %d 件）、%d 件解決済み。",
-			disclaimer:           "これは AI によるレビューです。誤りを含む可能性があるため、参考としてご利用ください。",
+			example:               "例",
+			fix:                   "修正方針",
+			evidence:              "根拠",
+			directionAssessment:   "方向評価",
+			nonInline:             "変更行に紐づけできなかった指摘",
+			minorFindings:         "%d 件の軽微な指摘",
+			notReviewed:           "未レビューのファイル",
+			incompleteDirections:  "未完了のレビュー方向",
+			coverage:              "レビューカバレッジ",
+			unreviewedFiles:       "未完了のファイル",
+			runFailure:            "実行失敗の原因",
+			coverageFilesFormat:   "%d/%d ファイル",
+			coverageReusedFormat:  "%d 件再利用",
+			coverageSkippedFormat: "%d 件スキップ",
+			coverageDirsFormat:    "%d/%d 方向",
+			recheckHint:           "再確認を依頼するには、インラインコメントへの返信に `/margo recheck` を単独の行で書いてください。次の行に理由を追加できます。",
+			recheckBlockers:       "未解決 / 要確認",
+			recheckOpen:           "未解決",
+			recheckUnclear:        "要確認",
+			originalComment:       "元のコメント",
+			resolved:              "解決済み",
+			rebutted:              "検証済みの反論",
+			summaryFormat:         "Margo による %s のレビュー：%d 件の指摘（うちインライン %d 件）、%d 件解決済み。",
+			summarySinceFormat:    "Margo による %s のレビュー（`%s` からの差分）：%d 件の指摘（うちインライン %d 件）、%d 件解決済み。",
+			disclaimer:            "これは AI によるレビューです。誤りを含む可能性があるため、参考としてご利用ください。",
 		}
 	default:
 		return githubLabels{
-			example:              "Example",
-			fix:                  "Fix",
-			evidence:             "Evidence",
-			directionAssessment:  "Direction assessment",
-			nonInline:            "Findings not attachable to changed lines",
-			minorFindings:        "%d minor findings",
-			notReviewed:          "Files not reviewed",
-			incompleteDirections: "Incomplete directions",
-			recheckHint:          "Reply to an inline comment with `/margo recheck` on its own line. You can add a reason on the next line.",
-			recheckBlockers:      "Open / unclear rechecks",
-			recheckOpen:          "Open",
-			recheckUnclear:       "Unclear",
-			originalComment:      "Original comment",
-			resolved:             "Resolved",
-			rebutted:             "Verified rebuttals",
-			summaryFormat:        "Margo review of %s: %d findings, %d inline comments; %d resolved.",
-			summarySinceFormat:   "Margo review of %s (incremental since `%s`): %d findings, %d inline comments; %d resolved.",
-			disclaimer:           "This review was generated by AI and may contain mistakes. Use it for reference only.",
+			example:               "Example",
+			fix:                   "Fix",
+			evidence:              "Evidence",
+			directionAssessment:   "Direction assessment",
+			nonInline:             "Findings not attachable to changed lines",
+			minorFindings:         "%d minor findings",
+			notReviewed:           "Files not reviewed",
+			incompleteDirections:  "Incomplete directions",
+			coverage:              "Coverage",
+			unreviewedFiles:       "Unreviewed files",
+			runFailure:            "Run failure",
+			coverageFilesFormat:   "%d/%d files",
+			coverageReusedFormat:  "%d reused",
+			coverageSkippedFormat: "%d skipped",
+			coverageDirsFormat:    "%d/%d directions",
+			recheckHint:           "Reply to an inline comment with `/margo recheck` on its own line. You can add a reason on the next line.",
+			recheckBlockers:       "Open / unclear rechecks",
+			recheckOpen:           "Open",
+			recheckUnclear:        "Unclear",
+			originalComment:       "Original comment",
+			resolved:              "Resolved",
+			rebutted:              "Verified rebuttals",
+			summaryFormat:         "Margo review of %s: %d findings, %d inline comments; %d resolved.",
+			summarySinceFormat:    "Margo review of %s (incremental since `%s`): %d findings, %d inline comments; %d resolved.",
+			disclaimer:            "This review was generated by AI and may contain mistakes. Use it for reference only.",
 		}
 	}
 }
@@ -167,7 +195,7 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 		}
 		unclearRecheck = true
 	}
-	if unclearRecheck || len(d.IncompleteDirections) > 0 {
+	if unclearRecheck || len(d.IncompleteDirections) > 0 || d.Coverage.IsIncomplete() {
 		verdict = VerdictNeedsDecision
 	} else {
 		for _, item := range d.Excluded {
@@ -1009,6 +1037,20 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels gi
 	return b.String()
 }
 
+func formatGitHubCoverageLine(cov *store.CoverageSummary, labels githubLabels) string {
+	parts := []string{fmt.Sprintf(labels.coverageFilesFormat, cov.ReviewedFiles(), cov.SelectedFiles)}
+	if cov.ReusedFiles > 0 {
+		parts = append(parts, fmt.Sprintf(labels.coverageReusedFormat, cov.ReusedFiles))
+	}
+	if cov.SkippedFiles > 0 {
+		parts = append(parts, fmt.Sprintf(labels.coverageSkippedFormat, cov.SkippedFiles))
+	}
+	if cov.SelectedDirections > 0 {
+		parts = append(parts, fmt.Sprintf(labels.coverageDirsFormat, cov.ReviewedDirections(), cov.SelectedDirections))
+	}
+	return fmt.Sprintf("%s: `%s` (%s)", labels.coverage, cov.Status, strings.Join(parts, ", "))
+}
+
 func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, comments []gh.ReviewComment, posted, skipped []finding.Finding) {
 	drop = reviewDrops(d, drop)
 	labels := labelsFor(d.Language)
@@ -1080,6 +1122,11 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s", headMetadata(d.HeadSHA), Verdict(d, drop), reviewer),
 		summary,
 	}
+	var cov *store.CoverageSummary
+	if d.Coverage != nil {
+		cov = d.Coverage.Sanitized()
+		headerParts = append(headerParts, formatGitHubCoverageLine(cov, labels))
+	}
 	if assessmentSummary != "" {
 		headerParts = append(headerParts, assessmentSummary)
 	}
@@ -1133,6 +1180,28 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	}
 	if rebuttedBody.Len() > 0 {
 		sections = append(sections, rebuttedBody.String())
+	}
+	if cov != nil && (cov.IsIncomplete() || len(cov.UnreviewedFiles) > 0 || cov.RunFailure != nil) {
+		var covSection strings.Builder
+		fmt.Fprintf(&covSection, "## %s\n", labels.unreviewedFiles)
+		if cov.RunFailure != nil {
+			if cov.RunFailure.Reason != "" {
+				fmt.Fprintf(&covSection, "\n%s (`%s`): %s\n", labels.runFailure, cov.RunFailure.Classification, escapeRecheckText(cov.RunFailure.Reason))
+			} else {
+				fmt.Fprintf(&covSection, "\n%s: `%s`\n", labels.runFailure, cov.RunFailure.Classification)
+			}
+		}
+		if len(cov.UnreviewedFiles) > 0 {
+			classes := failureClassByPath(cov)
+			for _, p := range cov.UnreviewedFiles {
+				if class := classes[p]; class != "" {
+					fmt.Fprintf(&covSection, "\n- %s (`%s`)", codeSpan(p), class)
+				} else {
+					fmt.Fprintf(&covSection, "\n- %s", codeSpan(p))
+				}
+			}
+		}
+		sections = append(sections, covSection.String())
 	}
 	if len(d.IncompleteDirections) > 0 {
 		var incomplete strings.Builder

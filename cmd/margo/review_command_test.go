@@ -10,6 +10,7 @@ import (
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/sink"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestVerboseReviewPreservesJSON(t *testing.T) {
@@ -75,5 +76,48 @@ func TestResolvePlan(t *testing.T) {
 				t.Fatalf("runner.ResolvePlan(%q, %q) = %q, want %q", tc.configPlan, tc.flagPlan, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestLocalReviewOutputsCoverageSummary(t *testing.T) {
+	cov := &store.CoverageSummary{
+		Status:          store.CoveragePartial,
+		Mode:            "groups",
+		SelectedFiles:   2,
+		CompletedFiles:  1,
+		FailedFiles:     1,
+		UnreviewedFiles: []string{"z.go", ".env"},
+		Failures: []store.CoverageFailure{
+			{Path: "z.go", Classification: store.FailureTimeout, Reason: "timed out"},
+			{Path: ".env", Classification: store.FailureTimeout, Reason: "secret"},
+		},
+	}
+	res := review.Result{LogDir: "test-logs", Coverage: cov}
+	jsonOut := captureStdout(t, func() {
+		if code := printLocalResult(res, "fake", false, true, false, false); code != 0 {
+			t.Fatalf("json exit = %d", code)
+		}
+	})
+	if !json.Valid([]byte(jsonOut)) || !strings.Contains(jsonOut, `"status": "partial"`) || !strings.Contains(jsonOut, `"z.go"`) {
+		t.Fatalf("unexpected json output:\n%s", jsonOut)
+	}
+	if strings.Contains(jsonOut, ".env") {
+		t.Fatalf("sensitive path leaked in json output:\n%s", jsonOut)
+	}
+	mdOut := captureStdout(t, func() {
+		if code := printLocalResult(res, "fake", false, false, true, false); code != 0 {
+			t.Fatalf("md exit = %d", code)
+		}
+	})
+	if !strings.Contains(mdOut, "Coverage: `partial` (1/2 files)") || !strings.Contains(mdOut, "`z.go` (`timeout`)") || strings.Contains(mdOut, ".env") {
+		t.Fatalf("unexpected md output:\n%s", mdOut)
+	}
+	termOut := captureStdout(t, func() {
+		if code := printLocalResult(res, "fake", false, false, false, false); code != 0 {
+			t.Fatalf("term exit = %d", code)
+		}
+	})
+	if !strings.Contains(termOut, "Coverage: partial (1/2 files)") || !strings.Contains(termOut, "- z.go (timeout)") || strings.Contains(termOut, ".env") {
+		t.Fatalf("unexpected terminal output:\n%s", termOut)
 	}
 }

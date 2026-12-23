@@ -9,17 +9,19 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 type Metadata struct {
-	Model                string              `json:"model"`
-	Effort               string              `json:"effort,omitempty"`
-	Usage                llm.Usage           `json:"usage"`
-	Assessment           *finding.Assessment `json:"assessment,omitempty"`
-	Excluded             []ExcludedFile      `json:"excluded,omitempty"`
-	IncompleteDirections []string            `json:"incomplete_directions,omitempty"`
-	LogDir               string              `json:"log_dir,omitempty"`
-	LiveInput            bool                `json:"live_input,omitempty"`
+	Model                string                 `json:"model"`
+	Effort               string                 `json:"effort,omitempty"`
+	Usage                llm.Usage              `json:"usage"`
+	Assessment           *finding.Assessment    `json:"assessment,omitempty"`
+	Excluded             []ExcludedFile         `json:"excluded,omitempty"`
+	IncompleteDirections []string               `json:"incomplete_directions,omitempty"`
+	Coverage             *store.CoverageSummary `json:"coverage,omitempty"`
+	LogDir               string                 `json:"log_dir,omitempty"`
+	LiveInput            bool                   `json:"live_input,omitempty"`
 }
 
 type ExcludedFile struct {
@@ -113,6 +115,65 @@ func Terminal(findings []finding.Finding, verbose bool, incompleteDirections ...
 	return b.String()
 }
 
+func coverageCountsText(cov *store.CoverageSummary) string {
+	parts := []string{fmt.Sprintf("%d/%d files", cov.ReviewedFiles(), cov.SelectedFiles)}
+	if cov.ReusedFiles > 0 {
+		parts = append(parts, fmt.Sprintf("%d reused", cov.ReusedFiles))
+	}
+	if cov.SkippedFiles > 0 {
+		parts = append(parts, fmt.Sprintf("%d skipped", cov.SkippedFiles))
+	}
+	if cov.SelectedDirections > 0 {
+		dirPart := fmt.Sprintf("%d/%d directions", cov.ReviewedDirections(), cov.SelectedDirections)
+		if cov.ReusedDirections > 0 {
+			dirPart += fmt.Sprintf(" (%d reused)", cov.ReusedDirections)
+		}
+		parts = append(parts, dirPart)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func failureClassByPath(cov *store.CoverageSummary) map[string]store.FailureClass {
+	if cov == nil || len(cov.Failures) == 0 {
+		return nil
+	}
+	byPath := make(map[string]store.FailureClass, len(cov.Failures))
+	for _, f := range cov.Failures {
+		if f.Path != "" && f.Classification != "" {
+			byPath[f.Path] = f.Classification
+		}
+	}
+	return byPath
+}
+
+func CoverageTerminal(cov *store.CoverageSummary) string {
+	if cov == nil {
+		return ""
+	}
+	cov = cov.Sanitized()
+	var b strings.Builder
+	fmt.Fprintf(&b, "Coverage: %s (%s)\n", cov.Status, coverageCountsText(cov))
+	if cov.RunFailure != nil {
+		if cov.RunFailure.Reason != "" {
+			fmt.Fprintf(&b, "Run failure (%s): %s\n", cov.RunFailure.Classification, cov.RunFailure.Reason)
+		} else {
+			fmt.Fprintf(&b, "Run failure: %s\n", cov.RunFailure.Classification)
+		}
+	}
+	if len(cov.UnreviewedFiles) > 0 {
+		classes := failureClassByPath(cov)
+		b.WriteString("Unreviewed files:\n")
+		for _, p := range cov.UnreviewedFiles {
+			if class := classes[p]; class != "" {
+				fmt.Fprintf(&b, "- %s (%s)\n", p, class)
+			} else {
+				fmt.Fprintf(&b, "- %s\n", p)
+			}
+		}
+	}
+	return b.String()
+}
+
 func Markdown(findings []finding.Finding, meta Metadata) string {
 	SortFindings(findings)
 	var b strings.Builder
@@ -120,6 +181,11 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 	fmt.Fprintf(&b, "Model: `%s`  \n", meta.Model)
 	if meta.Assessment != nil && strings.TrimSpace(meta.Assessment.Verdict) != "" {
 		fmt.Fprintf(&b, "Direction verdict: `%s`  \n", strings.ToLower(strings.TrimSpace(meta.Assessment.Verdict)))
+	}
+	var cov *store.CoverageSummary
+	if meta.Coverage != nil {
+		cov = meta.Coverage.Sanitized()
+		fmt.Fprintf(&b, "Coverage: `%s` (%s)  \n", cov.Status, coverageCountsText(cov))
 	}
 	if meta.LiveInput {
 		fmt.Fprintf(&b, "\n%s\n", source.LiveInputNotice)
@@ -154,6 +220,28 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 			}
 			if f.Fix != "" {
 				fmt.Fprintf(&b, "\nFix: %s\n", f.Fix)
+			}
+		}
+	}
+	if cov != nil && (cov.IsIncomplete() || len(cov.UnreviewedFiles) > 0 || cov.RunFailure != nil) {
+		b.WriteString("\n## Coverage\n\n")
+		fmt.Fprintf(&b, "Status: `%s` (%s)\n", cov.Status, coverageCountsText(cov))
+		if cov.RunFailure != nil {
+			if cov.RunFailure.Reason != "" {
+				fmt.Fprintf(&b, "\nRun failure (`%s`): %s\n", cov.RunFailure.Classification, cov.RunFailure.Reason)
+			} else {
+				fmt.Fprintf(&b, "\nRun failure: `%s`\n", cov.RunFailure.Classification)
+			}
+		}
+		if len(cov.UnreviewedFiles) > 0 {
+			classes := failureClassByPath(cov)
+			b.WriteString("\nUnreviewed files:\n\n")
+			for _, p := range cov.UnreviewedFiles {
+				if class := classes[p]; class != "" {
+					fmt.Fprintf(&b, "- `%s` (`%s`)\n", p, class)
+				} else {
+					fmt.Fprintf(&b, "- `%s`\n", p)
+				}
 			}
 		}
 	}

@@ -1,0 +1,114 @@
+package store
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestDraftCoverageRoundTripAndIncomplete(t *testing.T) {
+	partial := Draft{
+		ID: "d-partial",
+		Coverage: &CoverageSummary{
+			Status:          CoveragePartial,
+			Mode:            "groups",
+			SelectedFiles:   3,
+			CompletedFiles:  2,
+			FailedFiles:     1,
+			UnreviewedFiles: []string{"pkg/c.go", ".env"},
+			Failures: []CoverageFailure{
+				{Path: "pkg/c.go", Classification: FailureTimeout, Reason: "timed out"},
+				{Path: ".env", Classification: FailureTimeout, Reason: "should be stripped"},
+			},
+		},
+	}
+	if !partial.IsIncomplete() {
+		t.Fatal("partial coverage draft must report IsIncomplete() == true")
+	}
+	if failed := partial.FailedPaths(); !slices.Equal(failed, []string{"pkg/c.go"}) {
+		t.Fatalf("FailedPaths() = %v, want [pkg/c.go] without sensitive path", failed)
+	}
+
+	sum := SummarizeDraft(partial, false)
+	if !sum.Incomplete || sum.CoverageStatus != CoveragePartial || sum.Coverage == nil {
+		t.Fatalf("unexpected DraftSummary: %+v", sum)
+	}
+	if !slices.Equal(sum.Coverage.UnreviewedFiles, []string{"pkg/c.go"}) {
+		t.Fatalf("DraftSummary leaked or missed unreviewed files: %v", sum.Coverage.UnreviewedFiles)
+	}
+	raw, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatalf("marshal summary: %v", err)
+	}
+	if strings.Contains(string(raw), ".env") {
+		t.Fatalf("sensitive path leaked into DraftSummary JSON: %s", raw)
+	}
+
+	var decoded DraftSummary
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal summary: %v", err)
+	}
+	if decoded.CoverageStatus != CoveragePartial || decoded.Coverage == nil || decoded.Coverage.SelectedFiles != 3 || decoded.Coverage.CompletedFiles != 2 {
+		t.Fatalf("round-trip decoded summary = %+v", decoded)
+	}
+
+	failedDraft := Draft{
+		ID: "d-failed",
+		Coverage: &CoverageSummary{
+			Status:        CoverageFailed,
+			SelectedFiles: 2,
+			FailedFiles:   2,
+			RunFailure:    &RunFailure{Classification: FailureCancelled, Reason: "context canceled"},
+		},
+	}
+	if !failedDraft.IsIncomplete() {
+		t.Fatal("failed coverage draft must report IsIncomplete() == true")
+	}
+
+	completeDraft := Draft{
+		ID: "d-complete",
+		Coverage: &CoverageSummary{
+			Status:         CoverageComplete,
+			SelectedFiles:  2,
+			CompletedFiles: 1,
+			ReusedFiles:    1,
+		},
+	}
+	if completeDraft.IsIncomplete() {
+		t.Fatal("complete coverage draft must not report IsIncomplete()")
+	}
+
+	skippedDraft := Draft{
+		ID: "d-skipped",
+		Coverage: &CoverageSummary{
+			Status:        CoverageSkipped,
+			SelectedFiles: 0,
+		},
+	}
+	if skippedDraft.IsIncomplete() {
+		t.Fatal("skipped coverage draft must not report IsIncomplete()")
+	}
+}
+
+func TestCoverageSummarySanitizedStripsSensitivePaths(t *testing.T) {
+	in := &CoverageSummary{
+		Status:          CoveragePartial,
+		SelectedFiles:   4,
+		CompletedFiles:  1,
+		FailedFiles:     3,
+		UnreviewedFiles: []string{"z.go", ".env", "keys/id_rsa", "certs/tls.key", "a.go", "a.go"},
+		Failures: []CoverageFailure{
+			{Path: ".npmrc", Classification: FailureProvider, Reason: "bad"},
+			{Path: "a.go", Classification: FailureTimeout, Reason: "timed out"},
+			{Direction: "2. concurrency", Classification: FailureTimeout, Reason: "timed out"},
+		},
+	}
+	got := in.Sanitized()
+	if !slices.Equal(got.UnreviewedFiles, []string{"a.go", "z.go"}) {
+		t.Fatalf("UnreviewedFiles = %v, want [a.go z.go]", got.UnreviewedFiles)
+	}
+	if len(got.Failures) != 2 || got.Failures[0].Path != "a.go" || got.Failures[1].Direction != "2. concurrency" {
+		t.Fatalf("Failures = %+v, want only non-sensitive file and direction failures", got.Failures)
+	}
+}
