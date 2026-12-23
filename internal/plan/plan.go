@@ -26,8 +26,9 @@ type Options struct {
 	MaxBudget int
 	MaxGroups int
 	// Fits optionally validates a candidate group against the full rendered
-	// prompt budget (for example, diff plus task boilerplate and rules).
-	Fits func(Group) bool
+	// prompt budget for the active group budget (for example, diff plus task
+	// boilerplate and rules).
+	Fits func(g Group, budget int) bool
 }
 
 func (g Group) Paths() []string {
@@ -121,7 +122,7 @@ func GroupsWithOptions(files []*diff.File, opts Options) []Group {
 		for _, u := range byDir[dir] {
 			if len(current) > 0 {
 				nextSize := size + 1 + u.size
-				if nextSize > budget || (opts.Fits != nil && !opts.Fits(groupFromUnits(append(append([]unit(nil), current...), u)))) {
+				if nextSize > budget || (opts.Fits != nil && !opts.Fits(groupFromUnits(append(append([]unit(nil), current...), u)), budget)) {
 					flush()
 				}
 			}
@@ -158,7 +159,7 @@ func groupFits(g Group, renderedSize int, opts Options) bool {
 	if renderedSize > opts.Budget {
 		return false
 	}
-	if opts.Fits != nil && !opts.Fits(g) {
+	if opts.Fits != nil && !opts.Fits(g, opts.Budget) {
 		return false
 	}
 	return true
@@ -198,7 +199,7 @@ func makeUnits(files []*diff.File, opts Options) []unit {
 		}
 		ids := slices.Concat(x.ids, y.ids)
 		slices.Sort(ids)
-		if opts.Fits != nil && !opts.Fits(buildGroup(ids)) {
+		if opts.Fits != nil && !opts.Fits(buildGroup(ids), opts.Budget) {
 			continue
 		}
 		x.ids = ids
@@ -259,7 +260,7 @@ func splitFile(f *diff.File, opts Options) []Group {
 		hunkBytes := len(diff.NumberedFile(f, []int{i})) - headerSize
 		if len(hunks) > 0 {
 			nextHunks := append(append([]int(nil), hunks...), i)
-			if size+hunkBytes > opts.Budget || (opts.Fits != nil && !opts.Fits(Group{Items: []Item{{File: f, Hunks: nextHunks}}})) {
+			if size+hunkBytes > opts.Budget || (opts.Fits != nil && !opts.Fits(Group{Items: []Item{{File: f, Hunks: nextHunks}}}, opts.Budget)) {
 				flush()
 			}
 		}
@@ -391,13 +392,13 @@ func pack(groups []Group, budget int) []Group {
 	return packWithFits(groups, budget, nil)
 }
 
-func packWithFits(groups []Group, budget int, fits func(Group) bool) []Group {
+func packWithFits(groups []Group, budget int, fits func(Group, int) bool) []Group {
 	var out []Group
 	for _, g := range groups {
 		if len(out) > 0 {
 			prev := &out[len(out)-1]
 			candidate := Group{Items: mergeItems(prev.Items, g.Items)}
-			if candidate.Size() <= budget && (fits == nil || fits(candidate)) {
+			if candidate.Size() <= budget && (fits == nil || fits(candidate, budget)) {
 				prev.Items = candidate.Items
 				continue
 			}

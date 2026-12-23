@@ -62,6 +62,7 @@ type fileProfile struct {
 	allowNames  bool
 	configHint  string
 	size        int
+	rawBytes    int
 }
 
 var (
@@ -76,7 +77,21 @@ var (
 	defLinePattern  = regexp.MustCompile(`^(?:export\s+(?:default\s+)?)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:func(?:\s*\([^)]*\))?|type|interface|struct|class|def|message|enum|trait|service|schema|record|protocol)\s+([A-Za-z_][A-Za-z0-9_]{3,63})\b`)
 )
 
-func profileFile(f *diff.File) fileProfile {
+func rawDiffBytes(f *diff.File) int {
+	if f == nil {
+		return 0
+	}
+	total := len(f.Path) + len(f.OldPath) + 32
+	for _, h := range f.Hunks {
+		total += 24
+		for _, l := range h.Lines {
+			total += len(l.Text) + 8
+		}
+	}
+	return total
+}
+
+func profileFile(f *diff.File, computeRenderedSize bool) fileProfile {
 	clean := path.Clean(strings.ReplaceAll(f.Path, "\\", "/"))
 	base := path.Base(clean)
 	ext := strings.ToLower(path.Ext(base))
@@ -104,7 +119,10 @@ func profileFile(f *diff.File) fileProfile {
 		pairStem:    trimmed,
 		test:        trimmed != stem && trimmed != "",
 		declaration: decl,
-		size:        len(diff.NumberedFile(f, nil)),
+		rawBytes:    rawDiffBytes(f),
+	}
+	if computeRenderedSize {
+		info.size = len(diff.NumberedFile(f, nil))
 	}
 	switch ext {
 	case ".h", ".hpp", ".hh", ".hxx":
@@ -172,27 +190,180 @@ func usefulSymbol(name string) bool {
 	return true
 }
 
-func changedNames(f *diff.File) (map[string]changeSide, map[string]bool) {
+type lexState struct {
+	inBlock    bool
+	tripleChar byte
+	inBacktick bool
+}
+
+func supportsBacktickString(ext string) bool {
+	return ext == ".go" || isJSTSExt(ext)
+}
+
+func supportsTripleQuote(ext string) bool {
+	switch ext {
+	case ".py", ".pyi", ".java", ".kt", ".kts", ".scala", ".swift", ".cs":
+		return true
+	}
+	return false
+}
+
+func supportsSlashComments(ext string) bool {
+	return commentPrefix(ext) == "//" || ext == ".proto" || ext == ".thrift" || ext == ".fbs"
+}
+
+func supportsHashComments(ext string) bool {
+	return commentPrefix(ext) == "#" || ext == ".graphql" || ext == ".gql"
+}
+
+func stripCommentsAndStrings(line, ext string, st *lexState) string {
+	slashComments := supportsSlashComments(ext)
+	hashComments := supportsHashComments(ext)
+	sqlComments := ext == ".sql"
+	backtickStrings := supportsBacktickString(ext)
+	tripleQuotes := supportsTripleQuote(ext)
+
+	var b strings.Builder
+	b.Grow(len(line))
+	for i := 0; i < len(line); {
+		if st.inBlock {
+			end := strings.Index(line[i:], "*/")
+			if end < 0 {
+				break
+			}
+			st.inBlock = false
+			i += end + 2
+			b.WriteByte(' ')
+			continue
+		}
+		if st.tripleChar != 0 {
+			delim := string([]byte{st.tripleChar, st.tripleChar, st.tripleChar})
+			end := strings.Index(line[i:], delim)
+			if end < 0 {
+				break
+			}
+			st.tripleChar = 0
+			i += end + 3
+			b.WriteByte(' ')
+			continue
+		}
+		if st.inBacktick {
+			end := strings.IndexByte(line[i:], '`')
+			if end < 0 {
+				break
+			}
+			st.inBacktick = false
+			i += end + 1
+			b.WriteByte(' ')
+			continue
+		}
+
+		ch := line[i]
+		if slashComments && ch == '/' && i+1 < len(line) {
+			if line[i+1] == '/' {
+				break
+			}
+			if line[i+1] == '*' {
+				st.inBlock = true
+				i += 2
+				b.WriteByte(' ')
+				continue
+			}
+		}
+		if sqlComments && ch == '-' && i+1 < len(line) && line[i+1] == '-' {
+			break
+		}
+		if sqlComments && ch == '/' && i+1 < len(line) && line[i+1] == '*' {
+			st.inBlock = true
+			i += 2
+			b.WriteByte(' ')
+			continue
+		}
+		if hashComments && ch == '#' {
+			break
+		}
+		if tripleQuotes && (ch == '"' || ch == '\'') && i+2 < len(line) && line[i+1] == ch && line[i+2] == ch {
+			st.tripleChar = ch
+			i += 3
+			b.WriteByte(' ')
+			continue
+		}
+		if backtickStrings && ch == '`' {
+			st.inBacktick = true
+			i++
+			b.WriteByte(' ')
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			if ch == '\'' && ext == ".rs" {
+				// Avoid consuming Rust lifetime annotations like 'a as char literals.
+				closeIdx := -1
+				for j := i + 1; j < len(line) && j <= i+4; j++ {
+					if line[j] == '\\' {
+						j++
+						continue
+					}
+					if line[j] == '\'' {
+						closeIdx = j
+						break
+					}
+				}
+				if closeIdx < 0 {
+					b.WriteByte(' ')
+					i++
+					continue
+				}
+				b.WriteByte(' ')
+				i = closeIdx + 1
+				continue
+			}
+			quote := ch
+			i++
+			for i < len(line) {
+				if line[i] == '\\' && i+1 < len(line) {
+					i += 2
+					continue
+				}
+				if line[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
+}
+
+func changedNames(f *diff.File, ext string) (map[string]changeSide, map[string]bool) {
 	names := make(map[string]changeSide)
 	defs := make(map[string]bool)
 	for _, h := range f.Hunks {
+		var baseState, headState lexState
 		for _, line := range h.Lines {
-			if line.Kind == diff.LineContext || len(line.Text) > 4096 {
+			if len(line.Text) > 4096 {
+				continue
+			}
+			if line.Kind == diff.LineContext {
+				_ = stripCommentsAndStrings(line.Text, ext, &baseState)
+				_ = stripCommentsAndStrings(line.Text, ext, &headState)
 				continue
 			}
 			side := addedSide
+			st := &headState
 			if line.Kind == diff.LineRemoved {
 				side = removedSide
+				st = &baseState
 			}
-			code := strings.TrimSpace(line.Text)
-			if code == "" || strings.HasPrefix(code, "*") || strings.HasPrefix(code, "--") {
+			code := strings.TrimSpace(stripCommentsAndStrings(line.Text, ext, st))
+			if code == "" {
 				continue
 			}
-			if end := strings.IndexAny(code, "\"'`#/"); end >= 0 {
-				code = code[:end]
-			}
-			trimmed := strings.TrimSpace(code)
-			if m := defLinePattern.FindStringSubmatch(trimmed); m != nil && usefulSymbol(m[1]) {
+			if m := defLinePattern.FindStringSubmatch(code); m != nil && usefulSymbol(m[1]) {
 				defs[m[1]] = true
 			}
 			for _, span := range changedName.FindAllStringIndex(code, -1) {
@@ -227,11 +398,11 @@ func analyzeFiles(files []*diff.File) *evidenceAnalysis {
 		profiles: make([]fileProfile, len(files)),
 	}
 	for i, f := range files {
-		a.profiles[i] = profileFile(f)
+		a.profiles[i] = profileFile(f, true)
 	}
-	if len(files) > maxEvidenceFiles {
-		return a
-	}
+	// Shared-symbol postings are strictly bounded by maxEvidenceFiles, while
+	// path-level affinity (test/source, header/source, .d.ts, relative imports)
+	// always runs regardless of file count.
 	a.postings, a.defs = buildPostings(files, a.profiles)
 	a.edges = buildAffinityEdges(files, a.profiles, a.postings, a.defs)
 	return a
@@ -248,14 +419,14 @@ func buildPostings(files []*diff.File, profiles []fileProfile) (map[string][]nam
 		if f.Binary || f.Status == diff.StatusDeleted || !profiles[idx].allowNames {
 			continue
 		}
-		if profiles[idx].size > maxEvidenceFileBytes {
+		if profiles[idx].rawBytes > maxEvidenceFileBytes {
 			continue
 		}
-		remaining -= profiles[idx].size
+		remaining -= profiles[idx].rawBytes
 		if remaining < 0 {
 			return nil, nil
 		}
-		names, fileDefs := changedNames(f)
+		names, fileDefs := changedNames(f, profiles[idx].ext)
 		defs[idx] = fileDefs
 		for name, side := range names {
 			if len(postings[name]) <= maxEvidenceFanout {
@@ -318,16 +489,23 @@ func mirroredDirs(dirA, dirB string) bool {
 }
 
 func buildAffinityEdges(files []*diff.File, profiles []fileProfile, postings map[string][]nameOccurrence, defs []map[string]bool) []affinityEdge {
-	if len(files) > maxEvidenceFiles {
-		return nil
-	}
-
 	type stemExtKey struct {
 		stem string
 		ext  string
 	}
+	type dirStemExtKey struct {
+		dir  string
+		stem string
+		ext  string
+	}
+	type dirStemKey struct {
+		dir  string
+		stem string
+	}
 	byStemExt := make(map[stemExtKey][]int)
 	byStem := make(map[string][]int)
+	byDirStemExt := make(map[dirStemExtKey][]int)
+	byDirStem := make(map[dirStemKey][]int)
 	paths := make(map[string]int)
 	basenames := make(map[string]int)
 	indexUnique := func(index map[string]int, key string, id int) {
@@ -342,6 +520,10 @@ func buildAffinityEdges(files []*diff.File, profiles []fileProfile, postings map
 		if info.pairStem != "" {
 			byStem[info.pairStem] = append(byStem[info.pairStem], id)
 			byStemExt[stemExtKey{stem: info.pairStem, ext: info.ext}] = append(byStemExt[stemExtKey{stem: info.pairStem, ext: info.ext}], id)
+			byDirStemExt[dirStemExtKey{dir: info.dir, stem: info.pairStem, ext: info.ext}] = append(byDirStemExt[dirStemExtKey{dir: info.dir, stem: info.pairStem, ext: info.ext}], id)
+		}
+		if info.stem != "" {
+			byDirStem[dirStemKey{dir: info.dir, stem: info.stem}] = append(byDirStem[dirStemKey{dir: info.dir, stem: info.stem}], id)
 		}
 		clean := path.Clean(strings.ReplaceAll(f.Path, "\\", "/"))
 		indexUnique(paths, clean, id)
@@ -511,21 +693,63 @@ func buildAffinityEdges(files []*diff.File, profiles []fileProfile, postings map
 	for id, f := range files {
 		info := profiles[id]
 
-		// Test/source pairs across same or different directories.
+		// Always pair same-directory test/source and header/source/.d.ts pairs
+		// regardless of global stem fanout.
 		if info.pairStem != "" {
-			if matches := byStemExt[stemExtKey{stem: info.pairStem, ext: info.ext}]; len(matches) <= maxEvidenceFanout {
+			for _, other := range byDirStemExt[dirStemExtKey{dir: info.dir, stem: info.pairStem, ext: info.ext}] {
+				if other <= id {
+					continue
+				}
+				if info.test != profiles[other].test {
+					record(id, other, 95, "forms a test/source pair with")
+				}
+			}
+		}
+		if info.stem != "" {
+			for _, other := range byDirStem[dirStemKey{dir: info.dir, stem: info.stem}] {
+				if other <= id {
+					continue
+				}
+				peer := profiles[other]
+				if (info.header && peer.cSource) || (info.cSource && peer.header) {
+					record(id, other, 95, "forms a header/source pair with")
+				} else if info.declaration != peer.declaration && isJSTSExt(info.ext) && isJSTSExt(peer.ext) {
+					record(id, other, 85, "forms a declaration/source pair with")
+				}
+			}
+		}
+
+		// Cross-directory test/source pairs: always check mirrored-directory
+		// counterparts, and apply maxEvidenceFanout only to general fallbacks.
+		if info.pairStem != "" {
+			matches := byStemExt[stemExtKey{stem: info.pairStem, ext: info.ext}]
+			var mirroredCounterparts []int
+			for _, other := range matches {
+				if other == id {
+					continue
+				}
+				peer := profiles[other]
+				if info.dir != peer.dir && info.test != peer.test && mirroredDirs(info.dir, peer.dir) {
+					mirroredCounterparts = append(mirroredCounterparts, other)
+				}
+			}
+			if len(mirroredCounterparts) == 1 {
+				other := mirroredCounterparts[0]
+				if other > id {
+					record(id, other, 85, "forms a test/source pair with")
+				}
+			}
+			if len(matches) <= maxEvidenceFanout {
 				for _, other := range matches {
 					if other <= id {
 						continue
 					}
 					peer := profiles[other]
-					if info.test == peer.test {
+					if info.dir == peer.dir || info.test == peer.test {
 						continue
 					}
 					key := makePair(id, other)
 					switch {
-					case info.dir == peer.dir:
-						record(id, other, 95, "forms a test/source pair with")
 					case mirroredDirs(info.dir, peer.dir) || shared[key] > 0:
 						record(id, other, 85, "forms a test/source pair with")
 					case len(matches) == 2:
@@ -536,42 +760,59 @@ func buildAffinityEdges(files []*diff.File, profiles []fileProfile, postings map
 				}
 			}
 
-			// C/C++ header/source pairs and .d.ts declaration pairs.
-			if matches := byStem[info.pairStem]; len(matches) <= maxEvidenceFanout {
+			// Cross-directory C/C++ header/source pairs and .d.ts declaration pairs.
+			stemMatches := byStem[info.pairStem]
+			if info.header || info.cSource {
+				var mirroredHS []int
+				for _, other := range stemMatches {
+					if other == id {
+						continue
+					}
+					peer := profiles[other]
+					if info.dir != peer.dir && info.stem == peer.stem && ((info.header && peer.cSource) || (info.cSource && peer.header)) && mirroredDirs(info.dir, peer.dir) {
+						mirroredHS = append(mirroredHS, other)
+					}
+				}
+				if len(mirroredHS) == 1 && mirroredHS[0] > id {
+					record(id, mirroredHS[0], 85, "forms a header/source pair with")
+				}
+			}
+			if len(stemMatches) <= maxEvidenceFanout {
 				headerSourceCount := 0
-				for _, m := range matches {
+				for _, m := range stemMatches {
 					if profiles[m].stem == info.stem && (profiles[m].header || profiles[m].cSource) {
 						headerSourceCount++
 					}
 				}
-				for _, other := range matches {
+				for _, other := range stemMatches {
 					if other <= id {
 						continue
 					}
 					peer := profiles[other]
+					if info.dir == peer.dir {
+						continue
+					}
 					key := makePair(id, other)
 					headerSource := info.stem == peer.stem && ((info.header && peer.cSource) || (info.cSource && peer.header))
 					declPair := info.stem == peer.stem && info.declaration != peer.declaration && (isJSTSExt(info.ext) && isJSTSExt(peer.ext))
 					if headerSource {
 						switch {
-						case info.dir == peer.dir:
-							record(id, other, 95, "forms a header/source pair with")
 						case mirroredDirs(info.dir, peer.dir) || shared[key] > 0 || headerSourceCount == 2:
 							record(id, other, 85, "forms a header/source pair with")
 						default:
 							record(id, other, weakAffinity, "may form a header/source pair with")
 						}
-					} else if declPair && (info.dir == peer.dir || len(matches) == 2) {
+					} else if declPair && len(stemMatches) == 2 {
 						record(id, other, 85, "forms a declaration/source pair with")
 					}
 				}
 			}
 		}
 
-		if f.Binary || f.Status == diff.StatusDeleted || info.size > maxEvidenceFileBytes || info.size > remaining {
+		if f.Binary || f.Status == diff.StatusDeleted || info.rawBytes > maxEvidenceFileBytes || info.rawBytes > remaining {
 			continue
 		}
-		remaining -= info.size
+		remaining -= info.rawBytes
 		cpp := info.header || info.cSource
 		jsts := isJSTSExt(info.ext)
 		py := info.ext == ".py" || info.ext == ".pyi"

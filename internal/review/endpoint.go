@@ -173,7 +173,7 @@ func surveyHistoryFor(opts Options, common CommonPrompts, survey agent.Result, e
 
 func syntheticSurveyHistory(common CommonPrompts, input *source.ReviewInput, language, text string) []llm.Message {
 	return markLastPartCache([]llm.Message{
-		{Role: "user", Parts: surveyInitialParts(common, SurveyTask(input, language))},
+		{Role: "user", Parts: surveyInitialParts(common, surveyTaskWithHints(common.changeHintsFor(input), language))},
 		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartText, Text: strings.TrimSpace(text)}}},
 	})
 }

@@ -231,14 +231,71 @@ func TestGroupsSharedChangedSymbolsAndInterfaceCaller(t *testing.T) {
 	})
 
 	t.Run("max_evidence_files_bound", func(t *testing.T) {
-		files := make([]*diff.File, maxEvidenceFiles+1)
-		for i := range files {
+		files := make([]*diff.File, maxEvidenceFiles+3)
+		for i := range maxEvidenceFiles + 1 {
 			files[i] = addedFile(fmt.Sprintf("d%03d/f.go", i), fmt.Sprintf("UniquePair%d(ArgPair%d)", i/2, i/2))
 		}
-		budget := len(diff.NumberedFile(files[0], nil)) + 5
+		// Even above maxEvidenceFiles, path-level test/source pairing must still work.
+		src := addedFile("zsrc/widget.go", padLines("w", 10)...)
+		tst := addedFile("ztests/widget_test.go", padLines("t", 10)...)
+		files[maxEvidenceFiles+1] = src
+		files[maxEvidenceFiles+2] = tst
+
+		budget := len(diff.Numbered([]*diff.File{src, tst})) + 10
+		// Make singletons larger than budget/4 so small-group merge doesn't mask pairing.
+		for i := range maxEvidenceFiles + 1 {
+			files[i] = addedFile(fmt.Sprintf("d%03d/f.go", i), append([]string{fmt.Sprintf("UniquePair%d(ArgPair%d)", i/2, i/2)}, padLines("p", 12)...)...)
+		}
 		groups := Groups(files, budget)
-		if len(groups) != maxEvidenceFiles+1 {
-			t.Fatalf("exceeding maxEvidenceFiles should skip O(N^2) evidence: got %d groups", len(groups))
+		if sameGroup(groups, "d000/f.go", "d001/f.go") {
+			t.Fatalf("exceeding maxEvidenceFiles should skip shared-symbol postings")
+		}
+		if !sameGroup(groups, src.Path, tst.Path) {
+			t.Fatalf("path-level test/source pair broke when len(files) > maxEvidenceFiles")
+		}
+	})
+
+	t.Run("high_stem_fanout_keeps_same_dir_and_mirrored_pairs", func(t *testing.T) {
+		var files []*diff.File
+		for i := range maxEvidenceFanout + 2 {
+			files = append(files,
+				addedFile(fmt.Sprintf("pkg%02d/index.go", i), padLines(fmt.Sprintf("a%d", i), 20)...),
+				addedFile(fmt.Sprintf("pkg%02d/index_test.go", i), padLines(fmt.Sprintf("b%d", i), 20)...),
+			)
+		}
+		budget := len(diff.Numbered(files[:2])) + 20
+		groups := Groups(files, budget)
+		if len(groups) != maxEvidenceFanout+2 {
+			t.Fatalf("got %d groups, want %d (one per dir pair)", len(groups), maxEvidenceFanout+2)
+		}
+		for i := range maxEvidenceFanout + 2 {
+			src := fmt.Sprintf("pkg%02d/index.go", i)
+			tst := fmt.Sprintf("pkg%02d/index_test.go", i)
+			if !sameGroup(groups, src, tst) {
+				t.Fatalf("high-fanout stem broke same-dir pair %s / %s", src, tst)
+			}
+		}
+	})
+
+	t.Run("block_comment_and_docstring_files_keep_symbol_affinity", func(t *testing.T) {
+		a := diffFile("alpha/service.go",
+			diff.Line{Kind: diff.LineContext, Text: "/* package doc comment */"},
+			diff.Line{Kind: diff.LineAdded, Text: "func SyncInvoice(LedgerEntry) {}"},
+		)
+		b := diffFile("zeta/caller.go",
+			diff.Line{Kind: diff.LineContext, Text: "/*"},
+			diff.Line{Kind: diff.LineContext, Text: " * caller notes"},
+			diff.Line{Kind: diff.LineContext, Text: " */"},
+			diff.Line{Kind: diff.LineAdded, Text: "SyncInvoice(LedgerEntry)"},
+		)
+		// Pad both so small-group merge won't combine with unrelated file.
+		a.Hunks[0].Lines = append(a.Hunks[0].Lines, addedFile("a", padLines("p", 25)...).Hunks[0].Lines...)
+		b.Hunks[0].Lines = append(b.Hunks[0].Lines, addedFile("b", padLines("q", 25)...).Hunks[0].Lines...)
+		other := addedFile("mid/other.go", padLines("r", 25)...)
+		budget := len(diff.Numbered([]*diff.File{a, b})) + 20
+		groups := Groups([]*diff.File{a, b, other}, budget)
+		if len(groups) != 2 || !sameGroup(groups, a.Path, b.Path) {
+			t.Fatalf("block comments broke shared-symbol pairing: %#v", groups)
 		}
 	})
 }
@@ -264,15 +321,15 @@ func TestGroupsRespectBudgetAndRenderedFits(t *testing.T) {
 	const promptLimit = 400
 	smallA := addedFile("a/one.go", "func SharedAlpha(SharedBeta int) {}")
 	smallB := addedFile("b/two.go", "func Call() { SharedAlpha(SharedBeta) }")
-	fits := func(g Group) bool {
+	fits := func(g Group, _ int) bool {
 		return overhead+len(strings.Join(g.Paths(), "\n"))+g.Size() <= promptLimit
 	}
-	if !fits(Group{Items: []Item{{File: smallA}}}) || !fits(Group{Items: []Item{{File: smallB}}}) {
+	if !fits(Group{Items: []Item{{File: smallA}}}, promptLimit) || !fits(Group{Items: []Item{{File: smallB}}}, promptLimit) {
 		t.Fatal("singletons should fit custom prompt budget")
 	}
 	// Shrink limit so pair does not fit even though diff size is well below DefaultGroupDiffBudget.
 	tightLimit := overhead + len(smallA.Path) + len(smallB.Path) + 1 + len(diff.Numbered([]*diff.File{smallA, smallB})) - 1
-	tightFits := func(g Group) bool {
+	tightFits := func(g Group, _ int) bool {
 		return overhead+len(strings.Join(g.Paths(), "\n"))+g.Size() <= tightLimit
 	}
 	optsGroups := GroupsWithOptions([]*diff.File{smallA, smallB}, Options{Budget: DefaultGroupDiffBudget, Fits: tightFits})
@@ -280,7 +337,7 @@ func TestGroupsRespectBudgetAndRenderedFits(t *testing.T) {
 		t.Fatalf("custom Fits did not block oversized merge: got %d groups", len(optsGroups))
 	}
 	for _, g := range optsGroups {
-		if !tightFits(g) {
+		if !tightFits(g, tightLimit) {
 			t.Fatalf("group %d violated Fits predicate", g.Index)
 		}
 	}

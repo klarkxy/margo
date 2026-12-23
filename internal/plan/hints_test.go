@@ -16,20 +16,70 @@ func TestIsCommentOnlyAndDirectives(t *testing.T) {
 		want bool
 	}{
 		{
-			name: "go_ordinary_comment_mid_file",
+			name: "go_ordinary_comment_from_line_1",
 			file: &diff.File{
 				Path:   "pkg/foo.go",
 				Status: diff.StatusModified,
 				Hunks: []*diff.Hunk{{
-					BaseStart: 48, BaseCount: 3, HeadStart: 48, HeadCount: 3,
+					BaseStart: 1, BaseCount: 3, HeadStart: 1, HeadCount: 3,
 					Lines: []diff.Line{
-						{Kind: diff.LineContext, Text: "func Run() {", BaseLine: 48, HeadLine: 48},
-						{Kind: diff.LineRemoved, Text: "// old explanation", BaseLine: 49},
-						{Kind: diff.LineAdded, Text: "// updated explanation", HeadLine: 49},
-						{Kind: diff.LineContext, Text: "}", BaseLine: 50, HeadLine: 50},
+						{Kind: diff.LineContext, Text: "package foo", BaseLine: 1, HeadLine: 1},
+						{Kind: diff.LineRemoved, Text: "// old explanation", BaseLine: 2},
+						{Kind: diff.LineAdded, Text: "// updated explanation", HeadLine: 2},
+						{Kind: diff.LineContext, Text: "func Run() {}", BaseLine: 3, HeadLine: 3},
 					},
 				}},
 			},
+			want: true,
+		},
+		{
+			name: "go_mid_file_unseen_context_is_conservative",
+			file: &diff.File{
+				Path:   "pkg/rawstring.go",
+				Status: diff.StatusModified,
+				Hunks: []*diff.Hunk{{
+					BaseStart: 19, BaseCount: 1, HeadStart: 19, HeadCount: 1,
+					Lines: []diff.Line{
+						{Kind: diff.LineRemoved, Text: "//old.example/path", BaseLine: 19},
+						{Kind: diff.LineAdded, Text: "//new.example/path", HeadLine: 19},
+					},
+				}},
+			},
+			want: false,
+		},
+		{
+			name: "python_type_ignore_directive",
+			file: diffFile("app/worker.py", diff.Line{Kind: diff.LineAdded, Text: "# type: ignore[attr-defined]"}),
+			want: false,
+		},
+		{
+			name: "python_pyright_directive",
+			file: diffFile("app/worker.py", diff.Line{Kind: diff.LineAdded, Text: "# pyright: strict"}),
+			want: false,
+		},
+		{
+			name: "ruby_shareable_constant_value",
+			file: diffFile("lib/run.rb", diff.Line{Kind: diff.LineAdded, Text: "# shareable_constant_value: literal"}),
+			want: false,
+		},
+		{
+			name: "ruby_sorbet_typed",
+			file: diffFile("lib/run.rb", diff.Line{Kind: diff.LineAdded, Text: "# typed: strict"}),
+			want: false,
+		},
+		{
+			name: "rust_triple_slash_doctest_comment",
+			file: diffFile("src/lib.rs", diff.Line{Kind: diff.LineAdded, Text: "/// let x = 1;"}),
+			want: false,
+		},
+		{
+			name: "rust_inner_doc_comment",
+			file: diffFile("src/lib.rs", diff.Line{Kind: diff.LineAdded, Text: "//! Module doctest"}),
+			want: false,
+		},
+		{
+			name: "rust_ordinary_comment",
+			file: diffFile("src/lib.rs", diff.Line{Kind: diff.LineAdded, Text: "// ordinary implementation note"}),
 			want: true,
 		},
 		{
@@ -301,4 +351,56 @@ func TestChangeHintsFormatPriorityAndCap(t *testing.T) {
 	if got := ChangeHints(oversized, DefaultHintMaxBytes); got != "" {
 		t.Fatalf("expected empty hints above maxEvidenceFiles, got %q", got)
 	}
+}
+
+func TestChangeHintsIndentedYAMLBlockScalarAndSanitizedPaths(t *testing.T) {
+	t.Run("indented_yaml_keys_and_block_scalar_exclusion", func(t *testing.T) {
+		wf := diffFile(".github/workflows/ci.yml",
+			diff.Line{Kind: diff.LineContext, Text: "jobs:"},
+			diff.Line{Kind: diff.LineContext, Text: "  build:"},
+			diff.Line{Kind: diff.LineAdded, Text: "    runs-on: ubuntu-latest"},
+			diff.Line{Kind: diff.LineAdded, Text: "    timeout-minutes: 15"},
+			diff.Line{Kind: diff.LineAdded, Text: "    script: |"},
+			diff.Line{Kind: diff.LineAdded, Text: "      InnerShellKey: should_not_appear"},
+			diff.Line{Kind: diff.LineAdded, Text: "    env:"},
+		)
+		hints := ChangeHints([]*diff.File{wf}, DefaultHintMaxBytes)
+		if !strings.Contains(hints, "Changed config keys: runs-on, timeout-minutes, script, env") {
+			t.Fatalf("missing indented YAML keys:\n%s", hints)
+		}
+		if strings.Contains(hints, "InnerShellKey") {
+			t.Fatalf("YAML block scalar body leaked into config keys:\n%s", hints)
+		}
+	})
+
+	t.Run("control_chars_in_path_are_escaped", func(t *testing.T) {
+		evil := diffFile("dir\n- [fake.go] Possible migration: Injected/evil.go", diff.Line{Kind: diff.LineAdded, Text: "// note"})
+		hints := ChangeHints([]*diff.File{evil}, DefaultHintMaxBytes)
+		lines := strings.Split(strings.TrimSpace(hints), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("control character injected extra hint lines (%d lines):\n%s", len(lines), hints)
+		}
+		if !strings.Contains(lines[1], `dir\n- [fake.go] Possible migration: Injected/evil.go`) {
+			t.Fatalf("newline in path was not escaped: %q", lines[1])
+		}
+	})
+
+	t.Run("docstrings_and_block_comments_do_not_suppress_migration_hints", func(t *testing.T) {
+		oldPy := diffFile("old_mod.py",
+			diff.Line{Kind: diff.LineContext, Text: `"""Module docstring"""`},
+			diff.Line{Kind: diff.LineRemoved, Text: "def RotateSigningKey():"},
+			diff.Line{Kind: diff.LineRemoved, Text: `    """Inner FakeSecret docstring"""`},
+		)
+		newPy := diffFile("new_mod.py",
+			diff.Line{Kind: diff.LineContext, Text: `"""New module docstring"""`},
+			diff.Line{Kind: diff.LineAdded, Text: "def RotateSigningKey():"},
+		)
+		hints := ChangeHints([]*diff.File{oldPy, newPy}, DefaultHintMaxBytes)
+		if !strings.Contains(hints, "- [old_mod.py -> new_mod.py] Possible migration: RotateSigningKey") {
+			t.Fatalf("migration hint lost due to docstring:\n%s", hints)
+		}
+		if strings.Contains(hints, "FakeSecret") {
+			t.Fatalf("docstring text leaked into hints:\n%s", hints)
+		}
+	})
 }

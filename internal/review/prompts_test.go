@@ -348,13 +348,16 @@ func TestChangeHintsInjectedAtTaskLevelOnlyAndPreserveL0L2CachePrefix(t *testing
 			},
 			{
 				Path: "pkg/notes.go", Status: diff.StatusModified, Added: 1,
-				Hunks: []*diff.Hunk{{HeadStart: 10, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "// clarify token lifetime", HeadLine: 10}}}},
+				Hunks: []*diff.Hunk{{BaseStart: 1, BaseCount: 0, HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "// clarify token lifetime", HeadLine: 1}}}},
 			},
 		}},
 		Rules: []source.RuleFile{{Path: "AGENTS.md", Content: "Keep prompts deterministic."}},
 	}
 
 	common := BuildCommon(input, "en")
+	if common.ChangeHints == "" || !common.hintsComputed {
+		t.Fatalf("BuildCommon should precompute task-level ChangeHints once")
+	}
 	for name, text := range map[string]string{"L0": common.System, "L1": common.Repository, "L2": common.Change} {
 		for _, forbidden := range []string{"Automated change hints", "Possible migration:", "Changed config keys:", "Comment-only change"} {
 			if strings.Contains(text, forbidden) {
@@ -363,8 +366,11 @@ func TestChangeHintsInjectedAtTaskLevelOnlyAndPreserveL0L2CachePrefix(t *testing
 		}
 	}
 
-	surveyTask := SurveyTask(input, "en")
-	planTask := PlanTask(input, "en")
+	surveyTask := surveyTaskWithHints(common.changeHintsFor(input), "en")
+	planTask := planTaskWithHints(input, common.changeHintsFor(input), "en")
+	if surveyTask != SurveyTask(input, "en") || planTask != PlanTask(input, "en") {
+		t.Fatal("cached CommonPrompts.ChangeHints diverged from SurveyTask/PlanTask")
+	}
 	for name, task := range map[string]string{"survey": surveyTask, "plan": planTask} {
 		if strings.Contains(task, "{{CHANGE_HINTS}}") {
 			t.Fatalf("%s task left placeholder unrendered", name)
@@ -395,6 +401,35 @@ func TestChangeHintsInjectedAtTaskLevelOnlyAndPreserveL0L2CachePrefix(t *testing
 	for name, task := range map[string]string{"survey": SurveyTask(simple, "en"), "plan": PlanTask(simple, "en")} {
 		if strings.Contains(task, "Automated change hints") || strings.Contains(task, "{{") || strings.Contains(task, "\n\n\n") {
 			t.Fatalf("%s task unexpectedly rendered hints or blank lines:\n%s", name, task)
+		}
+	}
+}
+
+func TestReviewGroupsEnforceRenderedTaskBudget(t *testing.T) {
+	// Two files whose combined raw diff fits in DefaultGroupDiffBudget (40000),
+	// but whose rendered ReviewTask (diff + template + file list) exceeds 40000.
+	payload := strings.Repeat("a", 19600)
+	f1 := &diff.File{
+		Path: "a/one.go", Status: diff.StatusModified, Added: 1,
+		Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: payload, HeadLine: 1}}}},
+	}
+	f2 := &diff.File{
+		Path: "a/two.go", Status: diff.StatusModified, Added: 1,
+		Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: payload, HeadLine: 1}}}},
+	}
+	combinedRaw := len(diff.Numbered([]*diff.File{f1, f2}))
+	if combinedRaw > plan.DefaultGroupDiffBudget {
+		t.Fatalf("fixture raw diff %d exceeds %d", combinedRaw, plan.DefaultGroupDiffBudget)
+	}
+	common := CommonPrompts{FullDiff: false}
+	groups, dropped := reviewGroups([]*diff.File{f1, f2}, common, 0)
+	if len(dropped) != 0 || len(groups) != 2 {
+		t.Fatalf("got %d groups (%d dropped), want 2 groups when rendered task exceeds budget", len(groups), len(dropped))
+	}
+	for _, g := range groups {
+		rendered := ReviewTask(g, len(groups), false, "en")
+		if len(rendered) > plan.DefaultGroupDiffBudget {
+			t.Fatalf("group %d rendered ReviewTask length %d exceeds budget %d", g.Index, len(rendered), plan.DefaultGroupDiffBudget)
 		}
 	}
 }

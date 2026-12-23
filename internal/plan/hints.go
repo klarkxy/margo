@@ -23,10 +23,12 @@ const (
 )
 
 var (
-	multilineDelimiter = regexp.MustCompile(`/\*|\*/|"""|\x27{3}`)
-	jsonKey            = regexp.MustCompile(`^\s*\{?\s*"([a-zA-Z_][a-zA-Z0-9_]{0,63})"\s*:`)
-	encodingDirective  = regexp.MustCompile(`(?i)\b(?:coding|encoding)\s*[:=]|\bfrozen_string_literal\s*:`)
-	yamlKey            = regexp.MustCompile(`^([a-zA-Z_][a-zA-Z0-9_]{0,63})\s*:`)
+	multilineDelimiter = regexp.MustCompile(`/\*|\*/|"""|\x27{3}|R"\(|r#"|<<[-~]?[A-Za-z_'"\x60]`)
+	jsonKey            = regexp.MustCompile(`^\s*\{?\s*"([a-zA-Z_][a-zA-Z0-9_.-]{0,63})"\s*:`)
+	yamlKey            = regexp.MustCompile(`^(\s*)(?:"([a-zA-Z_][a-zA-Z0-9_.-]{0,63})"|'([a-zA-Z_][a-zA-Z0-9_.-]{0,63})'|([a-zA-Z_][a-zA-Z0-9_.-]{0,63}))\s*:(.*)$`)
+	yamlBlockScalar    = regexp.MustCompile(`^\s*[|>][+-]?[0-9]*(?:\s+#.*)?$`)
+	pyMagicDirective   = regexp.MustCompile(`(?i)\b(?:coding|encoding)\s*[:=]|\btype\s*:|\b(?:pyright|mypy)\s*:|\bpyre-`)
+	rbMagicDirective   = regexp.MustCompile(`(?i)\b(?:coding|encoding)\s*[:=]|\b(?:frozen_string_literal|shareable_constant_value|warn_indent|typed)\s*:`)
 )
 
 func commentPrefix(ext string) string {
@@ -46,8 +48,10 @@ func commentDirective(text, ext string) bool {
 		return true
 	}
 	switch ext {
-	case ".py", ".pyi", ".rb":
-		return encodingDirective.MatchString(text)
+	case ".py", ".pyi":
+		return pyMagicDirective.MatchString(text)
+	case ".rb":
+		return rbMagicDirective.MatchString(text)
 	case ".go":
 		body := strings.TrimSpace(strings.TrimPrefix(text, "//"))
 		return strings.HasPrefix(text, "//go:") ||
@@ -59,12 +63,17 @@ func commentDirective(text, ext string) bool {
 		body := strings.TrimSpace(strings.TrimLeft(text, "/"))
 		return strings.HasPrefix(body, "@ts-") ||
 			(strings.HasPrefix(text, "///") && strings.HasPrefix(body, "<"))
+	case ".rs":
+		// Rust doc comments can carry executable doctests.
+		return strings.HasPrefix(text, "///") || strings.HasPrefix(text, "//!")
 	}
 	return false
 }
 
-// IsCommentOnly reports whether a file's diff consists solely of ordinary
-// single-line comments (excluding compiler, runtime, and type-checker directives).
+// IsCommentOnly reports whether a file's diff provably consists solely of
+// ordinary single-line comments (excluding compiler, runtime, type-checker,
+// and doctest directives, and requiring continuous context from line 1 so
+// lines inside unseen multiline strings or block comments are never misclassified).
 func IsCommentOnly(f *diff.File) bool {
 	if f == nil {
 		return false
@@ -91,39 +100,132 @@ func isItemCommentOnly(item Item) bool {
 	return IsCommentOnly(&sub)
 }
 
+func leadingIndent(s string) int {
+	n := 0
+	for n < len(s) && (s[n] == ' ' || s[n] == '\t') {
+		n++
+	}
+	return n
+}
+
+func matchYAMLKey(line string) (key string, indent int, isBlock bool, ok bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "-") {
+		return "", 0, false, false
+	}
+	m := yamlKey.FindStringSubmatch(line)
+	if m == nil {
+		return "", 0, false, false
+	}
+	indent = len(m[1])
+	for _, cand := range m[2:5] {
+		if cand != "" {
+			key = cand
+			break
+		}
+	}
+	if key == "" {
+		return "", 0, false, false
+	}
+	return key, indent, yamlBlockScalar.MatchString(m[5]), true
+}
+
 func changeSummary(f *diff.File) (summary string, allowNames bool) {
 	if f == nil || f.Binary || f.Status == diff.StatusDeleted || len(f.Hunks) == 0 {
 		return "", false
 	}
 	ext := strings.ToLower(path.Ext(path.Base(strings.ReplaceAll(f.Path, "\\", "/"))))
-	var key *regexp.Regexp
-	switch ext {
-	case ".json":
-		key = jsonKey
-	case ".yaml", ".yml":
-		key = yamlKey
-	}
+	isJSON := ext == ".json"
+	isYAML := ext == ".yaml" || ext == ".yml"
 	prefix := commentPrefix(ext)
 	schema := isSchemaExt(ext)
-	if key == nil && prefix == "" && !schema {
+	if !isJSON && !isYAML && prefix == "" && !schema {
 		return "", false
 	}
 	allowNames = prefix != "" || schema
+	commentSafe := prefix != ""
 	var keys []string
 	comments, other := false, false
+
+	// Continuity from line 1 guarantees no unseen multiline string or block
+	// comment opened before a hunk.
+	oldNext, newNext := 1, 1
+	continuous := true
 	for _, h := range f.Hunks {
+		if max(1, h.BaseStart) != oldNext || max(1, h.HeadStart) != newNext {
+			continuous = false
+		}
+		oldNext = max(1, h.BaseStart) + h.BaseCount
+		newNext = max(1, h.HeadStart) + h.HeadCount
+
+		baseBlockIndent, headBlockIndent := -1, -1
 		for _, line := range h.Lines {
 			if len(line.Text) > 4096 {
 				return "", false
 			}
-			if allowNames && (multilineDelimiter.MatchString(line.Text) || strings.Count(line.Text, "`")%2 != 0) {
-				allowNames = false
+			if commentSafe && (multilineDelimiter.MatchString(line.Text) || strings.Count(line.Text, "`")%2 != 0) {
+				commentSafe = false
+			}
+			if isYAML {
+				trimmed := strings.TrimSpace(line.Text)
+				ind := leadingIndent(line.Text)
+				updateBlock := func(blockIndent *int) bool {
+					if *blockIndent >= 0 {
+						if trimmed == "" || ind > *blockIndent {
+							return true
+						}
+						*blockIndent = -1
+					}
+					return false
+				}
+				switch line.Kind {
+				case diff.LineContext:
+					inBase := updateBlock(&baseBlockIndent)
+					inHead := updateBlock(&headBlockIndent)
+					if !inBase || !inHead {
+						if _, kInd, isBlk, ok := matchYAMLKey(line.Text); ok && isBlk {
+							if !inBase {
+								baseBlockIndent = kInd
+							}
+							if !inHead {
+								headBlockIndent = kInd
+							}
+						}
+					}
+					continue
+				case diff.LineRemoved:
+					if updateBlock(&baseBlockIndent) {
+						continue
+					}
+					if k, kInd, isBlk, ok := matchYAMLKey(line.Text); ok {
+						if isBlk {
+							baseBlockIndent = kInd
+						}
+						if len(keys) < maxConfigKeys && !slices.Contains(keys, k) {
+							keys = append(keys, k)
+						}
+					}
+					continue
+				case diff.LineAdded:
+					if updateBlock(&headBlockIndent) {
+						continue
+					}
+					if k, kInd, isBlk, ok := matchYAMLKey(line.Text); ok {
+						if isBlk {
+							headBlockIndent = kInd
+						}
+						if len(keys) < maxConfigKeys && !slices.Contains(keys, k) {
+							keys = append(keys, k)
+						}
+					}
+					continue
+				}
 			}
 			if line.Kind == diff.LineContext {
 				continue
 			}
-			if key != nil {
-				if m := key.FindStringSubmatch(line.Text); m != nil && len(keys) < maxConfigKeys && !slices.Contains(keys, m[1]) {
+			if isJSON {
+				if m := jsonKey.FindStringSubmatch(line.Text); m != nil && len(keys) < maxConfigKeys && !slices.Contains(keys, m[1]) {
 					keys = append(keys, m[1])
 				}
 				continue
@@ -142,13 +244,33 @@ func changeSummary(f *diff.File) (summary string, allowNames bool) {
 			}
 		}
 	}
-	if f.Status != diff.StatusRenamed && comments && !other && allowNames {
+	if f.Status != diff.StatusRenamed && continuous && commentSafe && comments && !other {
 		return commentOnlySummary, false
 	}
 	if len(keys) > 0 {
 		return "Changed config keys: " + strings.Join(keys, ", "), false
 	}
 	return "", allowNames
+}
+
+func sanitizeHintPath(p string) string {
+	var b strings.Builder
+	b.Grow(len(p))
+	for _, r := range p {
+		switch {
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			fmt.Fprintf(&b, `\x%02x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 type sharedChange struct {
@@ -209,7 +331,7 @@ const (
 func formatSharedRow(files []*diff.File, row sharedChange) (string, hintCategory) {
 	var paths, added, removed []string
 	for _, occ := range row.files {
-		p := files[occ.index].Path
+		p := sanitizeHintPath(files[occ.index].Path)
 		paths = append(paths, p)
 		switch occ.side {
 		case addedSide:
@@ -245,19 +367,23 @@ func ChangeHints(files []*diff.File, maxBytes int) string {
 	sorted := append([]*diff.File(nil), files...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
 
-	analysis := analyzeFiles(sorted)
+	// Compute lightweight profiles without building full numbered diff strings
+	// or affinity edges.
+	profiles := make([]fileProfile, len(sorted))
 	var migrations, configKeys, commentOnly, coordinated, shared []string
-
 	for i, f := range sorted {
-		info := analysis.profiles[i]
+		info := profileFile(f, false)
+		profiles[i] = info
+		safePath := sanitizeHintPath(f.Path)
 		if info.commentOnly {
-			commentOnly = append(commentOnly, fmt.Sprintf("- [%s] %s", f.Path, commentOnlySummary))
+			commentOnly = append(commentOnly, fmt.Sprintf("- [%s] %s", safePath, commentOnlySummary))
 		} else if info.configHint != "" {
-			configKeys = append(configKeys, fmt.Sprintf("- [%s] %s", f.Path, info.configHint))
+			configKeys = append(configKeys, fmt.Sprintf("- [%s] %s", safePath, info.configHint))
 		}
 	}
 
-	for _, row := range sharedChanges(analysis.postings) {
+	postings, _ := buildPostings(sorted, profiles)
+	for _, row := range sharedChanges(postings) {
 		line, cat := formatSharedRow(sorted, row)
 		switch cat {
 		case hintMigration:
