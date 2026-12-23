@@ -144,7 +144,7 @@ func TestExistingCodeFormatDoesNotAffectL0ToL2CachePrefixes(t *testing.T) {
 
 	reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, "en")
 	directionTask := DirectionTask([]Direction{{Name: "d1", Focus: "f1", Questions: []string{"q1"}}}, 1, "en")
-	surveyTask := SurveyTask("en")
+	surveyTask := SurveyTask(input, "en")
 
 	if !strings.Contains(reviewTask, `"existing_code"`) {
 		t.Fatalf("ReviewTask missing optional existing_code field:\n%s", reviewTask)
