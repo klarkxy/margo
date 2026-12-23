@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
@@ -332,6 +333,72 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 	}
 	if len(res2.Rechecks) != 1 || res2.Rechecks[0].Status != finding.RecheckRebutted {
 		t.Fatalf("expected rebutted status preserved across turn checkpoint resume, got %+v", res2.Rechecks)
+	}
+}
+
+func TestLoadLegacyPTCCheckpointJSON(t *testing.T) {
+	dir := t.TempDir()
+	cpStore := NewCheckpointStore(dir)
+	key := strings.Repeat("a", 64)
+	base := Checkpoint{
+		Version: checkpointFormatVersion,
+		Key:     key,
+		InProgressAgents: map[string]agent.TurnCheckpoint{
+			"group-1": {
+				Model:          "p1/m1",
+				CompletedTurns: 1,
+				BaseHistoryLen: 1,
+				Messages: []llm.Message{
+					llm.TextMessage("user", "initial"),
+					llm.TextMessage("assistant", "checking"),
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	agents := doc["in_progress_agents"].(map[string]any)
+	g1 := agents["group-1"].(map[string]any)
+	g1["ptc"] = map[string]any{
+		"version":     1,
+		"permissions": "ptc-v1",
+		"values":      map[string]any{"saved": map[string]any{"line": 42}},
+	}
+	g1["inline_reads"] = []map[string]any{
+		{
+			"Message": 1,
+			"Part":    0,
+			"CallID":  "c1",
+			"Digest":  make([]int, 32),
+			"Page":    map[string]any{"ID": "inline", "Head": "head1", "Start": 0, "End": 10},
+		},
+	}
+	legacy, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, key+".json"), legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := cpStore.Load(key)
+	if err != nil {
+		t.Fatalf("Load legacy PTC checkpoint: %v", err)
+	}
+	if loaded == nil || loaded.Key != key {
+		t.Fatalf("unexpected loaded checkpoint: %+v", loaded)
+	}
+	turnCP, ok := loaded.InProgressAgents["group-1"]
+	if !ok {
+		t.Fatalf("missing group-1 turn checkpoint: %+v", loaded.InProgressAgents)
+	}
+	if !turnCP.ValidFor("p1/m1", 1) || turnCP.CompletedTurns != 1 || len(turnCP.Messages) != 2 {
+		t.Fatalf("unexpected turn checkpoint after legacy PTC load: %+v", turnCP)
 	}
 }
 

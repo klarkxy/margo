@@ -206,15 +206,6 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 
 	add("effort", run.Effort, run.EffortSource, run.EffortExplicit)
 	add("plan", run.Plan, run.PlanSource, run.PlanExplicit)
-	switch {
-	case scope.Flags.PTC != nil:
-		value := strconv.FormatBool(run.PTC)
-		add("ptc", value, "flag", value)
-	case cfg.PTC:
-		add("ptc", "true", "config", "true")
-	default:
-		add("ptc", "false", "default", "")
-	}
 	add("intensity", run.Intensity, run.IntensitySource, run.IntensityExplicit)
 
 	concurrency, concSource, concExplicit := 2, "default", ""
@@ -524,6 +515,9 @@ func UnknownConfigKeys(data []byte) ([]UnknownKey, error) {
 }
 
 func legacyIgnoredConfigKey(path string) bool {
+	if path == "ptc" {
+		return true
+	}
 	if !strings.HasPrefix(path, "repos[") || !strings.HasSuffix(path, "].path") {
 		return false
 	}

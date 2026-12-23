@@ -14,7 +14,6 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/ptcworker"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
@@ -29,11 +28,6 @@ func run(args []string) int {
 		return runReview(args)
 	}
 	switch args[0] {
-	case ptcworker.Entry:
-		if len(args) != 1 || ptcworker.Main() != nil {
-			return 1
-		}
-		return 0
 	case "review":
 		return runReview(args[1:])
 	case "pr":
@@ -83,8 +77,8 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprint(os.Stderr, `Usage:
-  margo review [--snapshot-backend BACKEND] [--layerfs-project STORE/PROJECT [--layerfs-branch BRANCH] [--layerfs-root DIR]] [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--ptc=true|false] [--intensity light|medium|heavy] [--timeout DURATION] [--fresh]
-  margo pr <owner/repo#N | PR URL> [--snapshot-backend BACKEND] [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--ptc=true|false] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh]
+  margo review [--snapshot-backend BACKEND] [--layerfs-project STORE/PROJECT [--layerfs-branch BRANCH] [--layerfs-root DIR]] [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--fresh]
+  margo pr <owner/repo#N | PR URL> [--snapshot-backend BACKEND] [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh]
   margo drafts [--all] [draft ID] [--json]
   margo drafts preview <draft ID> [--drop finding-id[,finding-id...]] [--json]
   margo post <draft ID> [--reconcile | [--drop finding-id[,finding-id...]] [--yes]] [--json]

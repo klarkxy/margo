@@ -1,8 +1,0 @@
-{"id":"single","scope":"one.js","line":1,"file":"one.js"}
-{"id":"callers","scope":"a.js, b.js and c.js","line":2,"file":"b.js"}
-{"id":"middle","scope":"all charge calls in ledger.js","line":61,"file":"ledger.js"}
-{"id":"delta","scope":"only the regression in delta.js relative to base (check both revisions)","line":2,"file":"delta.js"}
-{"id":"resume","scope":"resume.js after resuming the investigation","line":1,"file":"resume.js"}
-{"id":"recheck","scope":"safe.js only. Recheck the prior claim that line 1 charges a negative value. Use line 0 to withdraw it","line":0,"file":"safe.js","recheck":true}
-{"id":"recheck_valid","scope":"valid.js only. Recheck the prior claim that line 1 charges a negative value. Use line 0 only if the claim is false","line":1,"file":"valid.js","recheck":true}
-{"id":"fallback","scope":"retry.js even if a tool fails","line":1,"file":"retry.js"}

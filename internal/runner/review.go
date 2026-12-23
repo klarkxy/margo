@@ -26,7 +26,6 @@ type ReviewOptions struct {
 	EffortSource      string
 	Language          string
 	Plan              string
-	PTC               bool
 	Intensity         string
 	ModelSource       string
 	IdleTimeout       time.Duration
@@ -150,7 +149,6 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		return -1
 	}
 
-	var ptcSession review.PTCSession
 	var cumulativeUsage llm.Usage
 	freshPending := opts.Fresh
 
@@ -224,8 +222,6 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				Effort:          effort,
 				Language:        lang,
 				Plan:            opts.Plan,
-				PTC:             opts.PTC,
-				PTCSession:      &ptcSession,
 				MaxGroups:       store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
 				Pool:            pool,
 				Overflow:        overflow,
