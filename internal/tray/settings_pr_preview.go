@@ -135,6 +135,19 @@ func exampleScope(pr engine.PRView) store.RunScope {
 	return scope
 }
 
+func (s prPreviewSnapshot) exampleScope(pr engine.PRView) store.RunScope {
+	scope := exampleScope(pr)
+	me := strings.TrimSpace(s.discovery.inventory.Login)
+	if me == "" {
+		me = strings.TrimSpace(s.config.ActiveGitHubUser)
+	}
+	if me == "" {
+		me = strings.TrimSpace(s.config.Config.GitHub.User)
+	}
+	scope.Me = me
+	return scope
+}
+
 // Only predict repository, role and author filters, never eligibility. PRView
 // does not contain the requested reviewer list or all live scheduling inputs.
 func (s prPreviewSnapshot) scopeLabel(cfg store.Config, pr engine.PRView) string {
@@ -145,7 +158,7 @@ func (s prPreviewSnapshot) scopeLabel(cfg store.Config, pr engine.PRView) string
 		s.config.RestartRequired || (s.config.ActiveGitHubUser != "" && !strings.EqualFold(s.config.ActiveGitHubUser, inv.Login)) {
 		return "prUncertain"
 	}
-	scope := exampleScope(pr)
+	scope := s.exampleScope(pr)
 	i := slices.IndexFunc(inv.Repos, func(row api.WatchRepo) bool { return strings.EqualFold(row.Name, scope.RepoName) })
 	if i < 0 {
 		return "prUncertain"
@@ -167,25 +180,77 @@ func (s prPreviewSnapshot) scopeLabel(cfg store.Config, pr engine.PRView) string
 	if !decision.InScope {
 		return "prRepoExcluded"
 	}
-	settings, err := store.ResolveWatch(cfg)
-	if err != nil || scope.AuthorAssociation == "" {
-		return "prUncertain"
-	}
-	if !slices.ContainsFunc(settings.Authors, func(a string) bool { return strings.EqualFold(a, scope.AuthorAssociation) }) {
-		return "prRoleExcluded"
-	}
-	switch settings.Who {
-	case "mine":
-		if pr.Author == "" {
-			return "prUncertain"
+	routes := store.EffectiveRoutes(cfg)
+	if scope.AuthorAssociation == "" {
+		for _, r := range routes {
+			if r.Action == "" {
+				continue
+			}
+			for _, a := range r.Authors {
+				if store.IsGitHubAuthorRole(strings.TrimPrefix(strings.TrimSpace(a), "!")) {
+					return "prUncertain"
+				}
+			}
 		}
-		if !strings.EqualFold(pr.Author, inv.Login) {
-			return "prAuthorExcluded"
-		}
-	case "requested":
-		return "prUncertain"
 	}
-	return "prScopeMatch"
+	if pr.Author == "" {
+		for _, r := range routes {
+			if r.Action == "" {
+				continue
+			}
+			if len(r.Who) > 0 {
+				return "prUncertain"
+			}
+			for _, a := range r.Authors {
+				if strings.HasPrefix(strings.TrimPrefix(strings.TrimSpace(a), "!"), "@") {
+					return "prUncertain"
+				}
+			}
+		}
+	}
+	eval := store.EvaluateReviewRules(routes, store.RouteContext{
+		RepoName:          scope.RepoName,
+		Author:            pr.Author,
+		AuthorAssociation: scope.AuthorAssociation,
+		Me:                inv.Login,
+		ReviewersKnown:    false,
+	})
+	switch eval.State {
+	case store.RuleEvalIdentityUnknown, store.RuleEvalReviewersUnknown:
+		return "prUncertain"
+	case store.RuleEvalMatched:
+		if eval.Action == store.RouteActionReview {
+			return "prScopeMatch"
+		}
+		return "prRuleSkipped"
+	default:
+		if pr.Author != "" && !strings.EqualFold(pr.Author, inv.Login) {
+			if meEval := store.EvaluateReviewRules(routes, store.RouteContext{
+				RepoName:          scope.RepoName,
+				Author:            inv.Login,
+				AuthorAssociation: scope.AuthorAssociation,
+				Me:                inv.Login,
+				ReviewersKnown:    false,
+			}); meEval.State == store.RuleEvalMatched && meEval.Action == store.RouteActionReview {
+				return "prAuthorExcluded"
+			}
+		}
+		for _, candidateRole := range knownRoles {
+			if strings.EqualFold(candidateRole, scope.AuthorAssociation) {
+				continue
+			}
+			if roleEval := store.EvaluateReviewRules(routes, store.RouteContext{
+				RepoName:          scope.RepoName,
+				Author:            pr.Author,
+				AuthorAssociation: candidateRole,
+				Me:                inv.Login,
+				ReviewersKnown:    false,
+			}); roleEval.State == store.RuleEvalMatched && roleEval.Action == store.RouteActionReview {
+				return "prRoleExcluded"
+			}
+		}
+		return "prNoRuleMatch"
+	}
 }
 
 // No deferred result, network request or cache. Each frame projects both
@@ -216,7 +281,7 @@ func splitPRRows(applied, draft []previewRow) (changed, uncertain, unchanged []i
 }
 
 func (m *Model) comparePR(s prPreviewSnapshot, pr engine.PRView, sample bool) prCompareResult {
-	scope := exampleScope(pr)
+	scope := s.exampleScope(pr)
 	if sample {
 		scope = m.sampleScope()
 	}

@@ -43,8 +43,8 @@ func overviewFixture(t *testing.T, lang, scenario string) (*Model, *fakeClient) 
 		cfg.Watch.Authors = []string{"FUTURE_ROLE", "CONTRIBUTOR"}
 		cfg.Watch.AutoPost = true
 	case "migrated":
-		cfg.Watch.Authors = []string{"MANNEQUIN"}
-		cfg.Repos[0].SetWatchMode(store.RepoWatchInherit)
+		cfg.Routes = []store.RouteConfig{{Name: "migrated", Authors: []string{"MANNEQUIN"}, Action: store.RouteActionReview}}
+		cfg.Repos[0].SetWatchMode(store.RepoWatchInclude)
 	case "zero":
 		*r.OpenCount = 0
 	case "old":
@@ -65,7 +65,9 @@ func overviewFixture(t *testing.T, lang, scenario string) (*Model, *fakeClient) 
 	case "paused":
 		inv.Paused = true
 	case "empty":
-		cfg.Watch.Authors = []string{}
+		cfg.Watch.Who = ""
+		cfg.Watch.Authors = nil
+		cfg.Routes = nil
 	case "legacy":
 		inv = nil
 	}
@@ -165,8 +167,8 @@ func TestRepoOverviewAndScanFacts(t *testing.T) {
 					t.Fatalf("unexpected overview: %s", text)
 				}
 				click(m.Text("pickerEditScope"))
-				if m.repoTab != reposScope {
-					t.Fatal("missed scope")
+				if m.repoTab != reposRoutes {
+					t.Fatal("missed rules tab")
 				}
 				click(m.Text("repoBackToList"))
 				if w < 500 {
@@ -244,13 +246,12 @@ func TestRepoOverviewStates(t *testing.T) {
 			case "paused":
 				want(m.Text("discoveryPaused"))
 			case "empty":
-				want(m.Text("repoRolesEmpty"))
+				want(m.Text("repoRuleCoverageNone"))
 			case "draft":
 				want(m.Text("discoveryCurrent"))
 				want(m.Text("discoveryAfter"))
 				want(m.Text("overviewLocal"))
 				want(m.Text("overviewGitHub"))
-				want(m.Text("overviewTeam"))
 				want(m.Text("overviewInactive"))
 			case "current":
 				if err := v.Click(m.Text("overviewDiagnostics")); err != nil {
@@ -296,9 +297,9 @@ func TestRepoOverviewDraftScope(t *testing.T) {
 		mode, owners, after string
 		active, willWatch   bool
 	}{
-		{store.RepoWatchExclude, "atlas", store.RepoWatchInherit, false, false},
-		{store.RepoWatchInherit, "atlas", store.RepoWatchInherit, true, false},
-		{store.RepoWatchInherit, "atlas,orbit", store.RepoWatchInherit, false, true},
+		{store.RepoWatchExclude, "atlas", store.RepoWatchExclude, false, false},
+		{store.RepoWatchInclude, "atlas", store.RepoWatchExclude, true, false},
+		{store.RepoWatchExclude, "atlas,orbit", store.RepoWatchInclude, false, true},
 	} {
 		m, _ := overviewFixture(t, "en", "current")
 		m.inventoryFilter = inventoryAll
@@ -343,19 +344,16 @@ func TestRepoOverviewScopeReasons(t *testing.T) {
 			r := &m.discovery.inventory.Repos[1]
 			r.InScope = false
 			r.ScopeReason = reason
-			r.WatchMode = store.RepoWatchInherit
-			if reason == "config_conflict" {
-				r.WatchMode = ""
-			}
+			r.WatchMode = ""
 			m.mu.Unlock()
 			v := ui.NewTester(m.View, 480, 750)
 			v.Frame()
 			text := strings.Join(v.Texts(), " ")
 			want := m.Text("overviewUnknown")
 			if reason == "config_conflict" {
-				want = m.Text("overviewMode") + "   " + m.Text("discovery_config_conflict")
+				want = m.Text("overviewMode")
 			}
-			if !strings.Contains(text, want) || !strings.Contains(text, m.Text("roleMannequin")) {
+			if !strings.Contains(text, want) {
 				t.Fatalf("%s %s: %s", lang, reason, text)
 			}
 		}

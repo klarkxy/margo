@@ -10,6 +10,8 @@ Change scale: {{CHANGE_SCALE}}.
 
 Size the plan against that scale. Combine questions that test the same failure along the same call path. Keep independent risks separate. Leave line-level judgments to the reviewers. Use a tool only for a missing fact necessary to divide the work or confirm an architectural boundary. Reviewers cannot see your tool results. You have up to 3 model turns for this task.
 
+Keep internal review coordination strictly inside `directions`. `assessment.summary` and `assessment.direction` are published verbatim to the pull request author and maintainers as final review commentary—write them as standalone, user-facing prose and never refer to downstream reviewers, subsequent review stages, follow-up checks, or internal handoffs.
+
 {{ASSESSMENT_INSTRUCTIONS}}
 
 Reply without calling a tool, with JSON in this format and nothing else:

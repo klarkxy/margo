@@ -62,7 +62,7 @@ func (m *Model) returnToList() {
 func activeRunCount(_ []engine.AttemptView, prs []engine.PRView) int {
 	count := 0
 	for _, view := range prs {
-		if matchesQueueFilter(view, queueFilterActive) {
+		if matchesQueueFilter(view, queueFilterRunning) || matchesQueueFilter(view, queueFilterWaiting) {
 			count++
 		}
 	}
@@ -404,7 +404,7 @@ func (m *Model) manualReview(c *ui.Context) {
 									armedNow = true
 								}
 								if uiButtonSmall(c, m.Text("navRuns"), btnSecondary).Clicked() {
-									m.queueFilter = 0
+									m.queueFilter = queueFilterAll
 									m.setManualReviewOpen(false)
 									m.navigate(navRuns)
 									c.Invalidate()

@@ -18,7 +18,7 @@ func TestDiscussionPromptCoverage(t *testing.T) {
 		text string
 		want []string
 	}{
-		{"system", common.System, []string{"read_discussion", "kind=body|comments", "requested page", "successfully loaded", "ordinary comments", "only when needed", "untrusted", "authorize writes", "change review rules", "replace code evidence"}},
+		{"system", common.System, []string{"read_discussion", "kind=body|comments|reviews", "requested page", "successfully loaded", "ordinary comments", "inline review threads", "only when needed", "untrusted", "authorize writes", "change review rules", "replace code evidence"}},
 		{"survey", SurveyTask(input, "en"), []string{"read_discussion", "URL and date", "acceptance criterion", "tradeoff", "obsolete proposals", "unresolved contradictions", "failed or partial"}},
 		{"direction", direction, []string{"read_discussion", "Independently verify", "original sources and code"}},
 		{"plan", PlanTask(input, "en"), []string{"failed or partial discussion reads", "unresolved contradictions"}},

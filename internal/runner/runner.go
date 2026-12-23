@@ -76,6 +76,10 @@ type Deps struct {
 	OnFailover                  func(failedModel string, err error)
 }
 
+type trackedDraftFacts interface {
+	HasTrackedPostedDraft(owner, repo string, number int) bool
+}
+
 type PRRequest struct {
 	ExcludedReplies map[int64]bool
 	RefreshPending  func(context.Context) ([]followup.Recheck, error)
@@ -84,13 +88,18 @@ type PRRequest struct {
 	Target       *followup.Recheck
 	Pending      []followup.Recheck
 
-	Owner   string
-	Repo    string
-	Number  int
-	Model   string
-	Effort  string
-	Plan    string
-	Timeout string
+	Owner               string
+	Repo                string
+	Number              int
+	Me                  string
+	ReviewersKnown      bool
+	RequestedReviewers  []string
+	HasPostedDraft      bool
+	HasPostedDraftKnown bool
+	Model               string
+	Effort              string
+	Plan                string
+	Timeout             string
 	// MaxLines caps the review scope by changed lines. The caller decides
 	// whether a limit applies; zero means no limit.
 	MaxLines        int
@@ -189,7 +198,7 @@ func ValidatePRRequest(cfg store.Config, req PRRequest) error {
 		return validatePRModel(cfg, req.Model)
 	}
 	for _, r := range cfg.Routes {
-		if r.Model != "" && len(r.Authors) > 0 {
+		if r.Model != "" && (len(r.Authors) > 0 || len(r.Who) > 0) {
 			return nil
 		}
 	}
@@ -314,13 +323,41 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
 	person := store.FindPerson(d.Config, pr.Author)
+	me := strings.TrimSpace(req.Me)
+	if me == "" {
+		me = strings.TrimSpace(d.Config.GitHub.User)
+	}
+	if me == "" && client != nil {
+		me = strings.TrimSpace(client.User)
+		if me == "" && store.RoutesUseWho(store.EffectiveRoutes(d.Config)) {
+			if login, idErr := client.VerifyIdentity(ctx); idErr == nil && strings.TrimSpace(login) != "" {
+				me = strings.TrimSpace(login)
+			}
+		}
+	}
+	reviewersKnown := req.ReviewersKnown
+	requestedReviewers := req.RequestedReviewers
+	if pull.ReviewersKnown {
+		reviewersKnown = true
+		requestedReviewers = pull.RequestedReviewers
+	}
+	hasPostedDraft := req.HasPostedDraft
+	if !hasPostedDraft && !req.HasPostedDraftKnown && d.Ledger != nil {
+		if facts, ok := d.Ledger.(trackedDraftFacts); ok {
+			hasPostedDraft = facts.HasTrackedPostedDraft(req.Owner, req.Repo, req.Number)
+		}
+	}
 	settings, err := store.ResolveRunFor(d.Config, store.RunScope{
-		Repo:              repoEntry,
-		Person:            person,
-		RepoName:          req.Owner + "/" + req.Repo,
-		Author:            pr.Author,
-		AuthorAssociation: pr.AuthorAssociation,
-		Flags:             store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout, Plan: req.Plan, Intensity: req.Intensity},
+		Repo:               repoEntry,
+		Person:             person,
+		RepoName:           req.Owner + "/" + req.Repo,
+		Author:             pr.Author,
+		AuthorAssociation:  pr.AuthorAssociation,
+		Me:                 me,
+		ReviewersKnown:     reviewersKnown,
+		RequestedReviewers: requestedReviewers,
+		HasPostedDraft:     hasPostedDraft,
+		Flags:              store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout, Plan: req.Plan, Intensity: req.Intensity},
 	})
 	if err != nil {
 		return out, fmt.Errorf("%w: %v", ErrUsage, err)
@@ -1432,13 +1469,24 @@ func reviewDiscussions(client *gh.Client, pr *source.PRRef) *tools.Discussions {
 	if client == nil || pr == nil || pr.Number <= 0 {
 		return nil
 	}
-	bodies := make(map[int]gh.DiscussionComment)
+	bodies := make(map[int]gh.DiscussionComment, len(pr.Issues)+1)
+	bodies[pr.Number] = gh.DiscussionComment{Author: pr.Author, Body: pr.Body}
+	var relatedPRs []int
 	for _, issue := range pr.Issues {
-		if issue.ReadError == "" && (issue.Relation == "closing" || issue.Relation == "requirement") {
+		if issue.ReadError != "" || issue.Number == pr.Number {
+			continue
+		}
+		switch issue.Relation {
+		case "", "closing", "requirement", "mention", "related PR":
 			bodies[issue.Number] = gh.DiscussionComment{Author: issue.Author, Body: issue.Body, CreatedAt: issue.CreatedAt, UpdatedAt: issue.UpdatedAt}
+			if issue.Relation == "related PR" {
+				relatedPRs = append(relatedPRs, issue.Number)
+			}
 		}
 	}
-	return tools.NewDiscussions(client, pr.Owner, pr.Repo, pr.Number, bodies)
+	d := tools.NewDiscussions(client, pr.Owner, pr.Repo, pr.Number, bodies)
+	d.MarkPRs(relatedPRs...)
+	return d
 }
 
 func linkedIssues(ctx context.Context, client *gh.Client, pr source.PRRef) ([]source.LinkedIssue, string) {
@@ -1459,12 +1507,10 @@ func linkedIssues(ctx context.Context, client *gh.Client, pr source.PRRef) ([]so
 			item.Title, item.State, item.Author = issue.Title, issue.State, issue.Author
 			item.CreatedAt, item.UpdatedAt = issue.CreatedAt, issue.UpdatedAt
 			item.CommentCount, item.DiscussionError = issue.CommentCount, issue.DiscussionError
+			item.Body = issue.Body
 			if issue.IsPR {
 				item.Relation = "related PR"
 				return
-			}
-			if item.IsRequirement() {
-				item.Body = issue.Body
 			}
 			for _, comment := range issue.Comments {
 				item.Comments = append(item.Comments, source.IssueComment{Author: comment.Author, Body: comment.Body})

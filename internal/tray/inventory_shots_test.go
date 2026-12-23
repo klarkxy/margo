@@ -66,7 +66,7 @@ func TestUIInventoryShots(t *testing.T) {
 
 	denied := discoveryF58(false)
 	denied.Repos = []api.WatchRepo{{
-		Name: "klarkxy/margo", InScope: true, WatchMode: store.RepoWatchInherit,
+		Name: "klarkxy/margo", InScope: true, WatchMode: "",
 		Sources: []string{"owner"}, ScopeReason: "owner",
 		Scan: "blocked", ReadPulls: "no_access", WriteReview: "no_access",
 	}}

@@ -31,16 +31,21 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 	if head == "" && pr.obs != nil {
 		head = pr.obs.HeadSHA
 	}
+	routeCtx := e.routeContextForPR(pr)
 	attempt := Attempt{
-		Preflight: pr.preparedDetail(),
-		ID:        newAttemptID(now),
-		PR:        pr.key,
-		Head:      head,
-		Trigger:   d.Trigger,
-		Retry:     d.Retry,
-		RequestID: d.RequestID,
-		Params:    d.Params,
-		Gen:       pr.gen,
+		Preflight:          pr.preparedDetail(),
+		ID:                 newAttemptID(now),
+		PR:                 pr.key,
+		Head:               head,
+		Trigger:            d.Trigger,
+		Retry:              d.Retry,
+		RequestID:          d.RequestID,
+		Params:             d.Params,
+		Gen:                pr.gen,
+		Me:                 routeCtx.Me,
+		ReviewersKnown:     routeCtx.ReviewersKnown,
+		RequestedReviewers: slices.Clone(routeCtx.RequestedReviewers),
+		HasPostedDraft:     routeCtx.HasPostedDraft,
 	}
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
@@ -270,7 +275,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 		// Persist the hold with the draft finish so a crash before the publication
 		// journal entry cannot strand a completed watch review.
-		if !suppressPost && ra.attempt.Trigger == policy.TriggerWatch && e.cfg.EffectiveAutoPost(key.FullName()) && !draft.IsIncomplete() {
+		if !suppressPost && ra.attempt.Trigger == policy.TriggerWatch && e.effectiveAutoPostForPR(pr) && !draft.IsIncomplete() {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
 		checked.closedRequests = result.closedRequests

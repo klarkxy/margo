@@ -456,6 +456,15 @@ func (m *Model) renderConfigNotices(c *ui.Context, pal palette, notices []store.
 			legacy = append(legacy, notice)
 		case store.NoticeInvalidRepoPattern:
 			ui.Text(c, fmt.Sprintf(m.Text("noticeInvalidRepoPattern"), notice.Field, notice.Value)).TextColor(pal.TextMuted).FontSize(12)
+		case store.NoticeLegacyInheritExcluded:
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
+				ui.Text(c, fmt.Sprintf(m.Text("noticeLegacyInheritExcluded"), notice.Value)).FontSize(12).TextColor(pal.Warning)
+				ui.Row(c).Children(func() {
+					if uiButtonSmall(c, m.Text("pickerLocate"), btnSecondary).Clicked() {
+						m.openRepoList(notice.Value)
+					}
+				})
+			})
 		}
 	}
 	if len(legacy) == 0 {
@@ -648,19 +657,11 @@ func (m *Model) reposPage(c *ui.Context) {
 			}
 			ui.Column(c).Key("repos:body").FillWidth().Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
 				switch m.repoTab {
-				case reposDiscovery:
-					m.ownerPanel(c, pal, discovery)
-					ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(5).Draw(func(p *ui.Painter, r ui.Rect) {
-						drawPanel(p, r, pal.Surface, pal.Border)
-					}).Children(func() {
-						m.ownerField(c, pal)
-						m.sourceList(c, pal, discovery)
-					})
-				case reposScope:
-					m.repoWatchScope(c, pal, discovery)
 				case reposRoutes:
 					m.configRepoExceptions(c, pal)
 				default:
+					m.renderPostAddRepoPrompt(c, pal, discovery)
+					m.autoDiscoveryCard(c, pal, discovery)
 					if missingWatchRoute(discovery.err) {
 						m.repositoryList(c, pal, legacy)
 					} else {
@@ -774,6 +775,16 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, discovery discoveryRe
 }
 
 func (m *Model) configRepoExceptions(c *ui.Context, pal palette) {
+	hasInvalidRole := false
+	for _, issue := range store.ConfigIssues(m.cfgBase) {
+		if issue.Code == "invalid_role" {
+			hasInvalidRole = true
+			break
+		}
+	}
+	if hasInvalidRole {
+		m.repoWatchScope(c, pal, m.discoverySnapshot())
+	}
 	if m.previewOpen {
 		m.runPreviewPanel(c, pal)
 	}
@@ -871,7 +882,7 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 	}
 	var rename func()
 	row.Index = -1
-	row.Mode = store.RepoWatchInherit
+	row.Mode = ""
 	if len(ids) == 1 {
 		row.Index = ids[0]
 		row.Mode = m.cfgForm.Repos[row.Index].EffectiveWatchMode()
@@ -917,12 +928,31 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 					})
 				}
 				modeIdx := slices.Index(repoWatchModes, row.Mode)
+				if modeIdx < 0 {
+					if row.Watched || m.inheritedRepoReason(row.Name) == "owner" {
+						modeIdx = 0
+					} else {
+						modeIdx = 1
+					}
+				}
 				prevModeIdx := modeIdx
 				m.repoWatchSelector(c, pal, &modeIdx, "repo-watch-mode:"+row.Name)
 				if modeIdx != prevModeIdx {
 					repo = m.ensureRepoConfig(row)
 					m.applyRepoWatchMode(repo, modeIdx)
 					row.Mode = repo.EffectiveWatchMode()
+				}
+				if !invalidName && repo != nil && repo.EffectiveWatchMode() != "" && m.cfgForm.repoWatchConfig().HasOwner(row.Owner) &&
+					uiButtonSmall(c, m.Text("repoFollowDiscovery"), btnSecondary).Clicked() {
+					m.undoMode(row, "")
+					row.Mode = ""
+					if ids := store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, row.Name); len(ids) == 1 {
+						row.Index = ids[0]
+						repo = &m.cfgForm.Repos[ids[0]]
+					} else {
+						row.Index = -1
+						repo = nil
+					}
 				}
 				if row.Inventory {
 					ui.Spacer(c)
@@ -958,12 +988,7 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				ui.Text(c, m.Text(key)).FontSize(12).TextColor(pal.TextMuted)
 			}
 			ensure := func() *store.RepoConfig {
-				existed := len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, row.Name)) == 1
-				target := m.ensureRepoConfig(row)
-				if !existed {
-					target.SetWatchMode(store.RepoWatchInherit)
-				}
-				return target
+				return m.ensureRepoConfig(row)
 			}
 
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {

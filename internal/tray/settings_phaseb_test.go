@@ -290,10 +290,10 @@ func TestReposPageAuthorRolesVisibleByDefault(t *testing.T) {
 	cfg := store.DefaultConfig()
 	m, _ := phaseBFixture(t, cfg)
 	m.SetActivePage(PageRepos)
-	m.repoTab = reposScope
+	m.repoTab = reposRoutes
 	view := ui.NewTester(m.View, 1180, 900)
-	if !view.HasText(m.Text("cfgAuthors")) || !view.HasText(m.Text("repoRolesDefault")) {
-		t.Fatalf("author choices missing from scope page: %q", view.Texts())
+	if !view.HasText(m.Text("rulesSectionTitleNew")) || !view.HasText("+ "+m.Text("ruleAddToggleNew")) {
+		t.Fatalf("rules UI missing from Rules tab: %q", view.Texts())
 	}
 }
 
@@ -453,13 +453,13 @@ func TestFriendlyModelsErrorDistinguishesDaemon404FromUpstream404(t *testing.T) 
 
 func TestReposPageAuthorRolesAutoExpandedWhenCustomized(t *testing.T) {
 	cfg := store.DefaultConfig()
-	cfg.Watch.Authors = []string{"OWNER"}
+	cfg.Routes = []store.RouteConfig{{Name: "owners", Authors: []string{"OWNER"}, Action: store.RouteActionReview}}
 	m, _ := phaseBFixture(t, cfg)
 	m.SetActivePage(PageRepos)
-	m.repoTab = reposScope
+	m.repoTab = reposRoutes
 	view := ui.NewTester(m.View, 1180, 900)
-	if !view.HasText(m.Text("cfgAuthors")) {
-		t.Fatalf("customized author roles should auto-expand under More Rules: %q", view.Texts())
+	if !view.HasText("#1 owners") {
+		t.Fatalf("rule card missing on Rules tab: %q", view.Texts())
 	}
 }
 

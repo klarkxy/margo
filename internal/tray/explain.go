@@ -13,15 +13,16 @@ import (
 type suggestion string
 
 const (
-	suggestNone      suggestion = ""
-	suggestRetry     suggestion = "retry"
-	suggestReviewNow suggestion = "reviewNow"
-	suggestRepos     suggestion = "repos"
-	suggestLimits    suggestion = "limits"
-	suggestResume    suggestion = "resume"
-	suggestModel     suggestion = "model"
-	suggestReview    suggestion = "review"
-	suggestPublish   suggestion = "publish"
+	suggestNone       suggestion = ""
+	suggestRetry      suggestion = "retry"
+	suggestReviewNow  suggestion = "reviewNow"
+	suggestRepos      suggestion = "repos"
+	suggestLimits     suggestion = "limits"
+	suggestResume     suggestion = "resume"
+	suggestModel      suggestion = "model"
+	suggestReview     suggestion = "review"
+	suggestPublish    suggestion = "publish"
+	suggestCreateRule suggestion = "createRule"
 )
 
 type explanation struct {
@@ -43,9 +44,12 @@ var reasonExplanations = map[policy.Reason]explanation{
 	policy.ReasonNotWatched:        {key: "reason_not_watched", primary: suggestRepos},
 	policy.ReasonIdentityUnknown:   {key: "reason_identity_unknown", primary: suggestNone},
 	policy.ReasonReviewersUnknown:  {key: "reason_reviewers_unknown"},
-	policy.ReasonWhoMismatch:       {key: "reason_who_mismatch", primary: suggestReviewNow, secondary: suggestRepos},
+	policy.ReasonWhoMismatch:       {key: "reason_who_mismatch", primary: suggestReviewNow, secondary: suggestCreateRule},
 	policy.ReasonDraftPR:           {key: "reason_draft_pr", primary: suggestReviewNow},
-	policy.ReasonAuthorNotAllowed:  {key: "reason_author_not_allowed", primary: suggestReviewNow, secondary: suggestRepos},
+	policy.ReasonAuthorNotAllowed:  {key: "reason_author_not_allowed", primary: suggestReviewNow, secondary: suggestCreateRule},
+	policy.ReasonRuleReview:        {key: "reason_rule_review", primary: suggestNone},
+	policy.ReasonRuleSkip:          {key: "reason_rule_skip", primary: suggestReviewNow, secondary: suggestCreateRule},
+	policy.ReasonNoRuleMatched:     {key: "reason_no_rule_matched", primary: suggestReviewNow, secondary: suggestCreateRule},
 	policy.ReasonLockedNoAccess:    {key: "reason_locked_no_access", primary: suggestNone},
 	policy.ReasonAlreadyReviewed:   {key: "reason_already_reviewed", primary: suggestNone},
 	policy.ReasonFailed:            {key: "reason_failed", primary: suggestRetry},
@@ -187,6 +191,30 @@ func (m *Model) suggestionLabel(s suggestion) string {
 		return m.Text("suggestModel")
 	case suggestPublish:
 		return m.Text("suggestPublish")
+	case suggestCreateRule:
+		return m.Text("prCreateRuleFrom")
+	}
+	return ""
+}
+
+func (m *Model) matchedRuleText(view engine.PRView) string {
+	if view.MatchedRuleIndex != nil {
+		num := *view.MatchedRuleIndex + 1
+		name := strings.TrimSpace(view.MatchedRuleName)
+		isSkip := view.RuleReason == policy.ReasonRuleSkip || view.Reason == policy.ReasonRuleSkip
+		if isSkip {
+			if name != "" {
+				return fmt.Sprintf(m.Text("prMatchedRuleSkip"), num, name)
+			}
+			return fmt.Sprintf(m.Text("prMatchedRuleSkipUnnamed"), num)
+		}
+		if name != "" {
+			return fmt.Sprintf(m.Text("prMatchedRule"), num, name)
+		}
+		return fmt.Sprintf(m.Text("prMatchedRuleUnnamed"), num)
+	}
+	if view.RuleReason == policy.ReasonNoRuleMatched || view.Reason == policy.ReasonNoRuleMatched {
+		return m.Text("prNoRuleMatched")
 	}
 	return ""
 }
@@ -251,6 +279,17 @@ func (m *Model) runSuggestion(s suggestion, repo string, number int) {
 		m.JumpToReviewSettings()
 	case suggestPublish:
 		m.JumpToPublishSettings()
+	case suggestCreateRule:
+		author, assoc := "", ""
+		m.mu.Lock()
+		for _, pv := range m.prs {
+			if strings.EqualFold(pv.Key.FullName(), repo) && pv.Key.Number == number {
+				author, assoc = pv.Author, pv.AuthorAssociation
+				break
+			}
+		}
+		m.mu.Unlock()
+		m.createRuleFromPR(repo, author, assoc)
 	}
 }
 

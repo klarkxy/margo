@@ -279,6 +279,35 @@ type Store struct {
 	mu  sync.Mutex
 }
 
+// ReadPRFacts reads tracked and posted top-level draft facts for one PR directly
+// from disk without creating directories, mutating state, or deleting temp files.
+func ReadPRFacts(dir string, key PRKey) (tracked, hasPostedDraft bool, err error) {
+	if err := ValidatePRKey(key); err != nil {
+		return false, false, err
+	}
+	name := key.fileName()
+	data, err := os.ReadFile(filepath.Join(dir, "prs", name))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	doc, err := decodePRDoc(data, name)
+	if err != nil {
+		return false, false, err
+	}
+	for i := range doc.Drafts {
+		normalizeBookDraftStatus(&doc.Drafts[i])
+		d := doc.Drafts[i]
+		if d.Reply == nil && (d.Status == store.DraftPosted || d.Posted != nil) {
+			hasPostedDraft = true
+			break
+		}
+	}
+	return doc.Tracked, hasPostedDraft, nil
+}
+
 func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err

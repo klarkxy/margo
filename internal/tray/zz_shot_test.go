@@ -94,13 +94,13 @@ func TestZZShots(t *testing.T) {
 		m.cfgForm.NewRepoName = "acme/new-repo"
 		m.cfgForm.NewRepoMode = 1
 	})
-	shot("discovery-empty-roles", func() {
-		client.cfg.Watch.Authors = []string{}
+	shot("discovery-empty-rules", func() {
+		client.cfg.Routes = nil
 		client.cfg.Watch.Owners = []string{"klarkxy", "acme"}
 		m = NewModel(client)
 		m.SetWindowVisible(true)
 		m.SetActivePage(PageRepos)
-		m.repoTab = reposScope
+		m.repoTab = reposRoutes
 	})
 	for _, lang := range []string{"zh", "en", "ja"} {
 		shot("discovery-"+lang, func() {
