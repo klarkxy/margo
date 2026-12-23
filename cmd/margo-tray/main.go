@@ -406,12 +406,14 @@ func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "serve" {
 		os.Exit(runTrayServe(os.Args[2:]))
 	}
-	log.SetFlags(0)
+	log.SetFlags(log.LstdFlags)
 	app := mygo.App
 	app.SetName("Margo")
 	if !app.RequestSingleInstanceLock() {
 		return
 	}
+	closeTrayLog := initTrayLog()
+	defer closeTrayLog()
 	holder := &clientHolder{}
 	model := trayapp.NewModel(holder)
 	if prefsPath := trayapp.DefaultPrefsPath(); prefsPath != "" {

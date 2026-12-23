@@ -49,14 +49,12 @@ func startServiceProcess(exe string) (*exec.Cmd, error) {
 		return nil, err
 	}
 	defer logFile.Close()
-	cmd := exec.Command(exe, "serve")
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	configureServiceProcess(cmd)
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	return cmd, nil
+	return startDetachedService(func() *exec.Cmd {
+		cmd := exec.Command(exe, "serve")
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		return cmd
+	})
 }
 
 // isTestBinary reports whether exe is a `go test` binary: it ignores the
