@@ -14,6 +14,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
@@ -22,14 +23,23 @@ import (
 
 func TestManifestBuilderSealAndTransitionInvariants(t *testing.T) {
 	mb := NewManifestBuilder("groups")
-	mb.SetSensitivePaths([]string{"secrets/custom.txt"})
+	if err := mb.SetSensitivePaths([]string{"secrets/custom.txt"}); err != nil {
+		t.Fatalf("SetSensitivePaths: %v", err)
+	}
 
 	if err := mb.RegisterSelected("a/b.go", ""); err != nil {
 		t.Fatalf("RegisterSelected a/b.go: %v", err)
 	}
-	// Duplicate normalized path is idempotent.
-	if err := mb.RegisterSelected("./a\\b.go", ""); err != nil {
+	// Duplicate exact path is idempotent.
+	if err := mb.RegisterSelected("a/b.go", ""); err != nil {
 		t.Fatalf("duplicate RegisterSelected: %v", err)
+	}
+	// Distinct git paths must not collide under lossless keys (Finding #3).
+	if err := mb.RegisterSelected("a\\b.go", ""); err != nil {
+		t.Fatalf("RegisterSelected a\\b.go: %v", err)
+	}
+	if err := mb.RegisterSelected("tool.go ", ""); err != nil {
+		t.Fatalf("RegisterSelected trailing-space path: %v", err)
 	}
 	if err := mb.RegisterSelected("c.go", ""); err != nil {
 		t.Fatalf("RegisterSelected c.go: %v", err)
@@ -40,6 +50,19 @@ func TestManifestBuilderSealAndTransitionInvariants(t *testing.T) {
 	}
 	if err := mb.RegisterSelected("secrets/custom.txt", ""); !errors.Is(err, errManifestSensitivePath) {
 		t.Fatalf("expected sensitive path error for custom secret, got %v", err)
+	}
+	// SetSensitivePaths purges already-registered matching paths (Finding #11).
+	if err := mb.RegisterSelected("late-secret.txt", ""); err != nil {
+		t.Fatalf("RegisterSelected late-secret.txt: %v", err)
+	}
+	if err := mb.RegisterExcluded("late-secret-ex.txt", "size limit"); err != nil {
+		t.Fatalf("RegisterExcluded late-secret-ex.txt: %v", err)
+	}
+	if err := mb.SetSensitivePaths([]string{"late-secret.txt", "late-secret-ex.txt"}); err != nil {
+		t.Fatalf("SetSensitivePaths purge: %v", err)
+	}
+	if mb.HasSelected("late-secret.txt") {
+		t.Fatal("SetSensitivePaths did not purge already-registered selected file")
 	}
 	// Sensitive exclusions are silently omitted.
 	if err := mb.RegisterExcluded(".env.local", "sensitive path"); err != nil {
@@ -55,7 +78,10 @@ func TestManifestBuilderSealAndTransitionInvariants(t *testing.T) {
 	if !mb.Sealed() {
 		t.Fatal("expected Sealed() == true")
 	}
-	// Denominator cannot widen after seal.
+	// Denominator and sensitive paths cannot mutate after seal (Finding #11).
+	if err := mb.SetSensitivePaths([]string{"c.go"}); !errors.Is(err, errManifestSealed) {
+		t.Fatalf("expected errManifestSealed for SetSensitivePaths after seal, got %v", err)
+	}
 	if err := mb.RegisterSelected("late.go", ""); !errors.Is(err, errManifestSealed) {
 		t.Fatalf("expected errManifestSealed after SealSelected, got %v", err)
 	}
@@ -65,6 +91,12 @@ func TestManifestBuilderSealAndTransitionInvariants(t *testing.T) {
 
 	if err := mb.MarkCompleted("a/b.go"); err != nil {
 		t.Fatalf("MarkCompleted: %v", err)
+	}
+	if err := mb.MarkCompleted("a\\b.go"); err != nil {
+		t.Fatalf("MarkCompleted backslash path: %v", err)
+	}
+	if err := mb.MarkCompleted("tool.go "); err != nil {
+		t.Fatalf("MarkCompleted trailing-space path: %v", err)
 	}
 	// Idempotent repeat.
 	if err := mb.MarkCompleted("a/b.go"); err != nil {
@@ -93,11 +125,15 @@ func TestManifestBuilderSealAndTransitionInvariants(t *testing.T) {
 	if !mb.Frozen() {
 		t.Fatal("expected Frozen() == true")
 	}
-	if m.Status != store.CoverageComplete {
-		t.Fatalf("status = %q, want %q", m.Status, store.CoverageComplete)
+	// Finding #2: skipped file in Selected yields partial and appears in UnreviewedFiles.
+	if m.Status != store.CoveragePartial {
+		t.Fatalf("status = %q, want %q", m.Status, store.CoveragePartial)
 	}
-	if len(m.Coverage.Selected) != 2 || len(m.Coverage.Completed) != 1 || len(m.Coverage.Skipped) != 1 || len(m.Coverage.Failed) != 0 {
+	if len(m.Coverage.Selected) != 4 || len(m.Coverage.Completed) != 3 || len(m.Coverage.Skipped) != 1 || len(m.Coverage.Failed) != 0 {
 		t.Fatalf("unexpected coverage counts: %+v", m.Coverage)
+	}
+	if sum := m.Summary(); !slices.Equal(sum.UnreviewedFiles, []string{"c.go"}) {
+		t.Fatalf("Summary.UnreviewedFiles = %v, want [c.go]", sum.UnreviewedFiles)
 	}
 	if len(m.Coverage.Excluded) != 1 || m.Coverage.Excluded[0].Path != "go.sum" {
 		t.Fatalf("expected only non-sensitive lockfile in excluded, got %+v", m.Coverage.Excluded)
@@ -369,7 +405,7 @@ func TestRunGroupsCoverageCompletePartialSkippedAndCancelled(t *testing.T) {
 		}
 	})
 
-	t.Run("max groups marks dropped group files as skipped", func(t *testing.T) {
+	t.Run("max groups marks dropped group files as skipped and partial", func(t *testing.T) {
 		dir := t.TempDir()
 		makeLarge := func(p string) *diff.File {
 			f := &diff.File{Path: p, Status: diff.StatusModified, Added: 2500}
@@ -403,11 +439,14 @@ func TestRunGroupsCoverageCompletePartialSkippedAndCancelled(t *testing.T) {
 		if result.Coverage == nil {
 			t.Fatal("expected non-nil Coverage")
 		}
-		if result.Coverage.Status != store.CoverageComplete {
-			t.Fatalf("status = %q, want complete", result.Coverage.Status)
+		if result.Coverage.Status != store.CoveragePartial {
+			t.Fatalf("status = %q, want partial", result.Coverage.Status)
 		}
 		if result.Coverage.SelectedFiles != 2 || result.Coverage.CompletedFiles != 1 || result.Coverage.SkippedFiles != 1 || result.Coverage.FailedFiles != 0 {
 			t.Fatalf("unexpected counts: %+v", result.Coverage)
+		}
+		if len(result.Coverage.UnreviewedFiles) != 1 {
+			t.Fatalf("expected 1 unreviewed skipped file, got %v", result.Coverage.UnreviewedFiles)
 		}
 	})
 
@@ -693,7 +732,288 @@ func TestApplyGroupOutcomesWithDroppedGroups(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Finalize: %v", err)
 	}
-	if m.Status != store.CoverageComplete || len(m.Coverage.Skipped) != 1 || m.Coverage.Skipped[0].Path != "b.go" {
+	if m.Status != store.CoveragePartial || len(m.Coverage.Skipped) != 1 || m.Coverage.Skipped[0].Path != "b.go" {
 		t.Fatalf("manifest = %+v", m)
+	}
+	if sum := m.Summary(); !slices.Equal(sum.UnreviewedFiles, []string{"b.go"}) {
+		t.Fatalf("summary unreviewed_files = %v, want [b.go]", sum.UnreviewedFiles)
+	}
+}
+
+func TestSplitMultiHunkFileAggregatesAcrossGroupsAndDrops(t *testing.T) {
+	t.Run("earlier succeeded group and later failed group marks file failed", func(t *testing.T) {
+		mb := NewManifestBuilder("groups")
+		_ = mb.RegisterSelected("big.go", "")
+		_ = mb.RegisterSelected("ok.go", "")
+		_ = mb.SealSelected()
+
+		outcomes := []reviewerOutcome{
+			{group: 1, files: []string{"big.go", "ok.go"}, reused: true},
+			{group: 2, files: []string{"big.go"}, err: &reviewTimeoutError{timeout: 10 * time.Second}},
+		}
+		applyGroupOutcomes(mb, nil, outcomes)
+		m, err := mb.Finalize(time.Second)
+		if err != nil {
+			t.Fatalf("Finalize: %v", err)
+		}
+		if m.Status != store.CoveragePartial {
+			t.Fatalf("status = %q, want partial", m.Status)
+		}
+		if len(m.Coverage.Reused) != 1 || m.Coverage.Reused[0].Path != "ok.go" {
+			t.Fatalf("reused = %+v, want only ok.go", m.Coverage.Reused)
+		}
+		if len(m.Coverage.Failed) != 1 || m.Coverage.Failed[0].Path != "big.go" || m.Coverage.Failed[0].Classification != store.FailureTimeout {
+			t.Fatalf("failed = %+v, want big.go(timeout)", m.Coverage.Failed)
+		}
+	})
+
+	t.Run("earlier succeeded group and dropped group marks file skipped not completed", func(t *testing.T) {
+		mb := NewManifestBuilder("groups")
+		_ = mb.RegisterSelected("big.go", "")
+		_ = mb.RegisterSelected("ok.go", "")
+		_ = mb.SealSelected()
+
+		dropped := []plan.Group{{Index: 2, Items: []plan.Item{{File: &diff.File{Path: "big.go"}}}}}
+		outcomes := []reviewerOutcome{{group: 1, files: []string{"big.go", "ok.go"}}}
+		applyGroupOutcomes(mb, dropped, outcomes)
+		m, err := mb.Finalize(time.Second)
+		if err != nil {
+			t.Fatalf("Finalize: %v", err)
+		}
+		if m.Status != store.CoveragePartial {
+			t.Fatalf("status = %q, want partial", m.Status)
+		}
+		if len(m.Coverage.Completed) != 1 || m.Coverage.Completed[0].Path != "ok.go" {
+			t.Fatalf("completed = %+v, want only ok.go", m.Coverage.Completed)
+		}
+		if len(m.Coverage.Skipped) != 1 || m.Coverage.Skipped[0].Path != "big.go" {
+			t.Fatalf("skipped = %+v, want big.go", m.Coverage.Skipped)
+		}
+		if sum := m.Summary(); !slices.Equal(sum.UnreviewedFiles, []string{"big.go"}) {
+			t.Fatalf("unreviewed_files = %v, want [big.go]", sum.UnreviewedFiles)
+		}
+	})
+
+	t.Run("all selected files skipped yields failed not skipped", func(t *testing.T) {
+		mb := NewManifestBuilder("groups")
+		_ = mb.RegisterSelected("a.go", "")
+		_ = mb.SealSelected()
+		_ = mb.MarkSkipped("a.go", "group limit")
+		m, err := mb.Finalize(time.Millisecond)
+		if err != nil {
+			t.Fatalf("Finalize: %v", err)
+		}
+		if m.Status != store.CoverageFailed {
+			t.Fatalf("status = %q, want failed when all selected files were skipped", m.Status)
+		}
+	})
+}
+
+func TestSurveyBudgetTimeoutTakesPrecedenceOverEarlierDirectionFailure(t *testing.T) {
+	mb := NewManifestBuilder("survey")
+	_ = mb.RegisterSelected("a.go", "")
+	_ = mb.RegisterSelected("b.go", "")
+	_ = mb.SealSelected()
+	_ = mb.RegisterDirection("d:1", "1. flow")
+	_ = mb.RegisterDirection("d:2", "2. errors")
+	_ = mb.RegisterDirection("d:3", "3. concurrency")
+	_ = mb.SealDirections()
+
+	outcomes := []reviewerOutcome{
+		{group: 1, direction: "1. flow", err: &llm.HTTPError{StatusCode: 503, Body: "overloaded"}},
+		{group: 2, direction: "2. errors"},
+		{group: 3, direction: "3. concurrency", err: &reviewTimeoutError{timeout: 5 * time.Second}},
+	}
+	applyDirectionOutcomes(mb, outcomes, true, 5*time.Second)
+	m, err := mb.Finalize(5 * time.Second)
+	if err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	if m.Status != store.CoveragePartial {
+		t.Fatalf("status = %q, want partial", m.Status)
+	}
+	for _, f := range m.Coverage.Failed {
+		if f.Classification != store.FailureTimeout {
+			t.Fatalf("budget-swept file %s got %q, want timeout", f.Path, f.Classification)
+		}
+	}
+	if len(m.Coverage.FailedDirections) != 2 || m.Coverage.FailedDirections[0].Classification != store.FailureProvider || m.Coverage.FailedDirections[1].Classification != store.FailureTimeout {
+		t.Fatalf("failed directions = %+v, want [provider, timeout]", m.Coverage.FailedDirections)
+	}
+}
+
+func TestIncrementalAnchorExclusionDoesNotOverlapCompletedFile(t *testing.T) {
+	dir := t.TempDir()
+	reviewed := &diff.File{Path: "a.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "x", HeadLine: 1}}}}}
+	input := &source.ReviewInput{
+		Mode:    source.ModeWorktree,
+		RepoDir: dir,
+		MainDir: dir,
+		Base:    "base",
+		Diff:    &diff.Set{Files: []*diff.File{reviewed}},
+		Anchor: &diff.Set{Files: []*diff.File{
+			{Path: "a.go", ExcludedReason: diff.ExclusionSizeLimit},
+			{Path: "go.sum", Lockfile: true, ExcludedReason: "lockfile"},
+		}},
+	}
+	streamer := &routeErrStreamer{handler: func(llm.Request) ([]llm.Event, error) {
+		return terminalEvents("submit_findings", `{"findings":[]}`), nil
+	}}
+	res, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Coverage == nil || res.Coverage.Status != store.CoverageComplete || res.Coverage.CompletedFiles != 1 {
+		t.Fatalf("coverage = %+v", res.Coverage)
+	}
+	if len(res.Excluded) != 1 || res.Excluded[0].Path != "go.sum" {
+		t.Fatalf("result.Excluded = %+v, want only [go.sum] (no overlap with completed a.go)", res.Excluded)
+	}
+	if len(res.Manifest.Coverage.Excluded) != 1 || res.Manifest.Coverage.Excluded[0].Path != "go.sum" {
+		t.Fatalf("manifest excluded = %+v, want only [go.sum]", res.Manifest.Coverage.Excluded)
+	}
+}
+
+func TestRecheckOnlyBudgetTimeoutMarksCoverageFailedNotSkipped(t *testing.T) {
+	result, err := Run(context.Background(), Options{
+		Input:   recheckOnlyInput(t),
+		Client:  &blockRecheckStreamer{},
+		Model:   "fake",
+		Plan:    "groups",
+		Timeout: 200 * time.Millisecond,
+	})
+	if err == nil || !errors.Is(err, ErrReviewTimeout) {
+		t.Fatalf("expected ErrReviewTimeout, got %v", err)
+	}
+	if result.Coverage == nil || result.Coverage.Status != store.CoverageFailed {
+		t.Fatalf("coverage = %+v, want failed", result.Coverage)
+	}
+	if result.Coverage.RunFailure == nil || result.Coverage.RunFailure.Classification != store.FailureTimeout {
+		t.Fatalf("run_failure = %+v, want timeout", result.Coverage.RunFailure)
+	}
+}
+
+func TestAllReviewersFailPreservesPerOutcomeFailureClassesWithoutRunFailure(t *testing.T) {
+	streamer := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
+		taskText := ""
+		if len(req.Messages) > 0 && len(req.Messages[0].Parts) > 0 {
+			taskText = req.Messages[0].Parts[len(req.Messages[0].Parts)-1].Text
+		}
+		if strings.Contains(taskText, "review group 2 of ") {
+			return terminalEvents("submit_findings", "not valid json"), nil
+		}
+		return nil, &llm.HTTPError{StatusCode: 503, Body: "overloaded"}
+	}}
+	res, err := Run(context.Background(), Options{
+		Input:  timeoutTestInput(t),
+		Client: streamer,
+		Model:  "fake",
+		Plan:   "groups",
+	})
+	if err == nil || !errors.Is(err, errEveryReviewerFailed) {
+		t.Fatalf("expected errEveryReviewerFailed, got %v", err)
+	}
+	if res.Coverage == nil || res.Coverage.Status != store.CoverageFailed {
+		t.Fatalf("coverage = %+v, want failed", res.Coverage)
+	}
+	if res.Coverage.RunFailure != nil {
+		t.Fatalf("expected nil RunFailure so per-group typed failures are not clobbered, got %+v", res.Coverage.RunFailure)
+	}
+	classes := map[string]store.FailureClass{}
+	for _, f := range res.Coverage.Failures {
+		classes[f.Path] = f.Classification
+	}
+	if classes["a/a.go"] != store.FailureProvider || classes["z/z.go"] != store.FailureFormat {
+		t.Fatalf("per-file failure classes = %+v, want a/a.go=provider, z/z.go=format", classes)
+	}
+}
+
+func TestCheckpointFingerprintDistinguishesSplitGroupHunks(t *testing.T) {
+	file := &diff.File{
+		Path: "big.go",
+		Hunks: []*diff.Hunk{
+			{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "a", HeadLine: 1}}},
+			{HeadStart: 10, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "b", HeadLine: 10}}},
+			{HeadStart: 20, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "c", HeadLine: 20}}},
+		},
+	}
+	in := &source.ReviewInput{Mode: source.ModeWorktree, MainDir: t.TempDir(), Diff: &diff.Set{Files: []*diff.File{file}}}
+	opts := Options{Input: in, Language: "en", Plan: "groups"}
+	common := BuildCommon(in, "en")
+
+	g1 := []plan.Group{
+		{Index: 1, Items: []plan.Item{{File: file, Hunks: []int{0}}}},
+		{Index: 2, Items: []plan.Item{{File: file, Hunks: []int{1, 2}}}},
+	}
+	g2 := []plan.Group{
+		{Index: 1, Items: []plan.Item{{File: file, Hunks: []int{0, 1}}}},
+		{Index: 2, Items: []plan.Item{{File: file, Hunks: []int{2}}}},
+	}
+	if ComputeInputFingerprint(common, opts, g1, false) == ComputeInputFingerprint(common, opts, g2, false) {
+		t.Fatal("different split group hunk subsets produced identical checkpoint fingerprint")
+	}
+}
+
+func TestEarlyValidationClearsStaleManifestAndKeepsLogDir(t *testing.T) {
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer artifacts.Close()
+	stalePath := filepath.Join(artifacts.Dir, "manifest.json")
+	if err := os.WriteFile(stalePath, []byte(`{"status":"complete"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), Options{Plan: "bogus", Artifacts: artifacts})
+	if err == nil {
+		t.Fatal("expected unknown plan error")
+	}
+	if res.LogDir != artifacts.Dir || res.Coverage == nil || res.Coverage.Status != store.CoverageFailed {
+		t.Fatalf("unexpected early fail result: %+v", res)
+	}
+	raw, err := os.ReadFile(stalePath)
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	if strings.Contains(string(raw), `"complete"`) || !strings.Contains(string(raw), `"failed"`) {
+		t.Fatalf("stale manifest.json was not overwritten: %s", raw)
+	}
+}
+
+func TestSnapshotFailureRecordedConsistentlyInResultAndManifest(t *testing.T) {
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer artifacts.Close()
+	snap := &layerfs.Snapshot{Client: unavailableLayer{}, Backend: "layerfs-strict"}
+	snap.Fail(&layerfs.Error{Code: "Unavailable"})
+	input := &source.ReviewInput{
+		Mode:     source.ModeLayerFS,
+		Diff:     &diff.Set{Files: []*diff.File{{Path: "a.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "x", HeadLine: 1}}}}}}},
+		Snapshot: snap,
+	}
+	res, err := Run(context.Background(), Options{
+		Input:     input,
+		Client:    &blockAllStreamer{},
+		Model:     "fake",
+		Plan:      "groups",
+		Artifacts: artifacts,
+	})
+	if !layerfs.IsCode(err, "Unavailable") {
+		t.Fatalf("expected Unavailable snapshot error, got %v", err)
+	}
+	if res.LogDir != artifacts.Dir || res.Coverage == nil || res.Coverage.Status != store.CoverageFailed {
+		t.Fatalf("expected failed coverage and preserved LogDir, got %+v", res)
+	}
+	if res.Coverage.RunFailure == nil || res.Coverage.RunFailure.Classification != store.FailureInternal {
+		t.Fatalf("run_failure = %+v, want internal", res.Coverage.RunFailure)
+	}
+	raw, rerr := os.ReadFile(filepath.Join(artifacts.Dir, "manifest.json"))
+	if rerr != nil {
+		t.Fatalf("read manifest.json: %v", rerr)
+	}
+	if !strings.Contains(string(raw), `"status": "failed"`) || !strings.Contains(string(raw), `"classification": "internal"`) {
+		t.Fatalf("manifest.json inconsistent with snapshot failure: %s", raw)
 	}
 }

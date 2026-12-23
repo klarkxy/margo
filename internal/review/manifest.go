@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/repopath"
@@ -161,45 +161,12 @@ func (b *ManifestBuilder) SetMode(mode string) {
 
 // SetSensitivePaths registers additional repository paths known to be sensitive
 // so they are never admitted into the selected set, excluded set, or summaries.
-func (b *ManifestBuilder) SetSensitivePaths(paths []string) {
-	if b == nil {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.frozen {
-		return
-	}
-	for _, p := range paths {
-		if norm := normalizeManifestPath(p); norm != "" {
-			b.sensitive[norm] = true
-		}
-	}
-}
-
-func (b *ManifestBuilder) isSensitiveLocked(p string) bool {
-	if p == "" {
-		return false
-	}
-	norm := normalizeManifestPath(p)
-	if norm == "" {
-		return false
-	}
-	return repopath.Denied(norm) || b.sensitive[norm]
-}
-
-// RegisterSelected registers a reviewable file in the pre-dispatch denominator.
-// Calls after SealSelected or Finalize return an error. Re-registering the same
-// normalized path is idempotent. Sensitive paths are rejected.
-func (b *ManifestBuilder) RegisterSelected(filePath, oldPath string) error {
+// Any already-registered matching file or exclusion is purged immediately.
+// Calls after SealSelected or Finalize return an error.
+func (b *ManifestBuilder) SetSensitivePaths(paths []string) error {
 	if b == nil {
 		return errNilManifest
 	}
-	norm := normalizeManifestPath(filePath)
-	if norm == "" {
-		return errManifestEmptyPath
-	}
-	normOld := normalizeManifestPath(oldPath)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.frozen {
@@ -208,17 +175,77 @@ func (b *ManifestBuilder) RegisterSelected(filePath, oldPath string) error {
 	if b.sealed {
 		return errManifestSealed
 	}
-	if b.isSensitiveLocked(norm) || b.isSensitiveLocked(normOld) {
+	for _, p := range paths {
+		if key := manifestPathKey(p); key != "" {
+			b.sensitive[key] = true
+		}
+	}
+	for key, bf := range b.files {
+		if b.isSensitiveLocked(key) || b.isSensitiveLocked(bf.item.OldPath) {
+			delete(b.files, key)
+		}
+	}
+	for key := range b.excluded {
+		if b.isSensitiveLocked(key) {
+			delete(b.excluded, key)
+		}
+	}
+	return nil
+}
+
+func (b *ManifestBuilder) isSensitiveLocked(p string) bool {
+	if p == "" {
+		return false
+	}
+	return repopath.Denied(p) || b.sensitive[p]
+}
+
+// HasSelected reports whether filePath is in the selected denominator.
+func (b *ManifestBuilder) HasSelected(filePath string) bool {
+	if b == nil {
+		return false
+	}
+	key := manifestPathKey(filePath)
+	if key == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.files[key]
+	return ok
+}
+
+// RegisterSelected registers a reviewable file in the pre-dispatch denominator.
+// Calls after SealSelected or Finalize return an error. Re-registering the same
+// path is idempotent. Sensitive paths are rejected.
+func (b *ManifestBuilder) RegisterSelected(filePath, oldPath string) error {
+	if b == nil {
+		return errNilManifest
+	}
+	key := manifestPathKey(filePath)
+	if key == "" {
+		return errManifestEmptyPath
+	}
+	oldKey := manifestPathKey(oldPath)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.frozen {
+		return errManifestFrozen
+	}
+	if b.sealed {
+		return errManifestSealed
+	}
+	if b.isSensitiveLocked(key) || b.isSensitiveLocked(oldKey) {
 		return errManifestSensitivePath
 	}
-	delete(b.excluded, norm)
-	if _, exists := b.files[norm]; exists {
+	delete(b.excluded, key)
+	if _, exists := b.files[key]; exists {
 		return nil
 	}
-	b.files[norm] = &builderFile{
+	b.files[key] = &builderFile{
 		item: FileItem{
-			Path:    norm,
-			OldPath: normOld,
+			Path:    key,
+			OldPath: oldKey,
 		},
 		state: itemPending,
 	}
@@ -231,12 +258,12 @@ func (b *ManifestBuilder) RegisterExcluded(filePath string, reason diff.Exclusio
 	if b == nil {
 		return errNilManifest
 	}
-	norm := normalizeManifestPath(filePath)
-	if norm == "" {
+	key := manifestPathKey(filePath)
+	if key == "" {
 		return errManifestEmptyPath
 	}
 	if reason == "" {
-		return fmt.Errorf("manifest: empty exclude reason for %s", norm)
+		return fmt.Errorf("manifest: empty exclude reason for %s", key)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -246,16 +273,16 @@ func (b *ManifestBuilder) RegisterExcluded(filePath string, reason diff.Exclusio
 	if b.sealed {
 		return errManifestSealed
 	}
-	if reason == sensitivePathExclusionReason || b.isSensitiveLocked(norm) {
+	if reason == sensitivePathExclusionReason || b.isSensitiveLocked(key) {
 		return nil
 	}
-	if _, selected := b.files[norm]; selected {
-		return fmt.Errorf("manifest: file %s is already selected, cannot exclude it", norm)
+	if _, selected := b.files[key]; selected {
+		return fmt.Errorf("manifest: file %s is already selected, cannot exclude it", key)
 	}
-	if _, exists := b.excluded[norm]; exists {
+	if _, exists := b.excluded[key]; exists {
 		return nil
 	}
-	b.excluded[norm] = ExcludedItem{Path: norm, Reason: reason}
+	b.excluded[key] = ExcludedItem{Path: key, Reason: reason}
 	return nil
 }
 
@@ -408,18 +435,18 @@ func (b *ManifestBuilder) transitionFile(filePath string, to itemState, class st
 	if b == nil {
 		return errNilManifest
 	}
-	norm := normalizeManifestPath(filePath)
-	if norm == "" {
+	key := manifestPathKey(filePath)
+	if key == "" {
 		return errManifestEmptyPath
 	}
 	if to == itemFailed && !class.Valid() {
-		return fmt.Errorf("manifest: invalid failure class %q for file %s", class, norm)
+		return fmt.Errorf("manifest: invalid failure class %q for file %s", class, key)
 	}
 	sanitized := ""
 	if to == itemFailed || to == itemSkipped {
 		sanitized = sanitizeManifestReason(reason)
 		if to == itemSkipped && strings.TrimSpace(sanitized) == "" {
-			return fmt.Errorf("manifest: skipped file %s requires a non-empty reason", norm)
+			return fmt.Errorf("manifest: skipped file %s requires a non-empty reason", key)
 		}
 	}
 	b.mu.Lock()
@@ -427,18 +454,18 @@ func (b *ManifestBuilder) transitionFile(filePath string, to itemState, class st
 	if b.frozen {
 		return errManifestFrozen
 	}
-	bf, ok := b.files[norm]
+	bf, ok := b.files[key]
 	if !ok {
-		return fmt.Errorf("manifest: transition on unknown file %s", norm)
+		return fmt.Errorf("manifest: transition on unknown file %s", key)
 	}
 	if bf.state != itemPending {
 		if bf.state == to {
 			if to == itemFailed && bf.item.Classification != class {
-				return fmt.Errorf("manifest: file %s already failed as %s, cannot re-mark as %s", norm, bf.item.Classification, class)
+				return fmt.Errorf("manifest: file %s already failed as %s, cannot re-mark as %s", key, bf.item.Classification, class)
 			}
 			return nil
 		}
-		return fmt.Errorf("manifest: file %s already %s, cannot transition to %s", norm, bf.state, to)
+		return fmt.Errorf("manifest: file %s already %s, cannot transition to %s", key, bf.state, to)
 	}
 	bf.state = to
 	if to == itemFailed {
@@ -639,7 +666,7 @@ func (b *ManifestBuilder) Finalize(elapsed time.Duration) (CoverageManifest, err
 	m := CoverageManifest{
 		SchemaVersion: ManifestSchemaVersion,
 		Mode:          b.mode,
-		Status:        computeCoverageStatus(cov, b.runFailure),
+		Status:        computeCoverageStatus(cov, b.runFailure, b.pendingFailure),
 		Coverage:      cov,
 		RunFailure:    b.runFailure,
 		ElapsedMS:     elapsed.Milliseconds(),
@@ -706,12 +733,18 @@ func (b *ManifestBuilder) buildCoverageLocked() ManifestCoverage {
 		Excluded:  make([]ExcludedItem, 0, len(b.excluded)),
 	}
 	for _, ex := range b.excluded {
+		if b.isSensitiveLocked(ex.Path) {
+			continue
+		}
 		cov.Excluded = append(cov.Excluded, ex)
 	}
 	sort.SliceStable(cov.Excluded, func(i, j int) bool {
 		return cov.Excluded[i].Path < cov.Excluded[j].Path
 	})
 	for _, bf := range b.files {
+		if b.isSensitiveLocked(bf.item.Path) || b.isSensitiveLocked(bf.item.OldPath) {
+			continue
+		}
 		sel := FileItem{Path: bf.item.Path, OldPath: bf.item.OldPath}
 		cov.Selected = append(cov.Selected, sel)
 		switch bf.state {
@@ -756,11 +789,14 @@ func (b *ManifestBuilder) buildCoverageLocked() ManifestCoverage {
 	return cov
 }
 
-func computeCoverageStatus(cov ManifestCoverage, rf *store.RunFailure) store.CoverageStatus {
+func computeCoverageStatus(cov ManifestCoverage, rf *store.RunFailure, pf *pendingFailureCause) store.CoverageStatus {
 	if rf != nil {
 		return store.CoverageFailed
 	}
 	if len(cov.Selected) == 0 {
+		if pf != nil {
+			return store.CoverageFailed
+		}
 		return store.CoverageSkipped
 	}
 	if len(cov.Directions) > 0 {
@@ -769,18 +805,16 @@ func computeCoverageStatus(cov ManifestCoverage, rf *store.RunFailure) store.Cov
 		switch {
 		case dirDone == 0:
 			return store.CoverageFailed
-		case dirFailed > 0 || len(cov.Failed) > 0:
+		case dirFailed > 0 || len(cov.Failed) > 0 || len(cov.Skipped) > 0:
 			return store.CoveragePartial
 		default:
 			return store.CoverageComplete
 		}
 	}
 	reviewed := len(cov.Completed) + len(cov.Reused)
-	failed := len(cov.Failed)
+	unreviewed := len(cov.Failed) + len(cov.Skipped)
 	switch {
-	case failed == 0 && reviewed == 0:
-		return store.CoverageSkipped
-	case failed == 0:
+	case unreviewed == 0 && reviewed == len(cov.Selected):
 		return store.CoverageComplete
 	case reviewed == 0:
 		return store.CoverageFailed
@@ -835,6 +869,12 @@ func (m CoverageManifest) Summary() store.CoverageSummary {
 			Classification: item.Classification,
 			Reason:         item.Reason,
 		})
+	}
+	for _, item := range m.Coverage.Skipped {
+		if item.Path == "" || repopath.Denied(item.Path) {
+			continue
+		}
+		sum.UnreviewedFiles = append(sum.UnreviewedFiles, item.Path)
 	}
 	for _, dir := range m.Coverage.FailedDirections {
 		sum.IncompleteDirections = append(sum.IncompleteDirections, dir.Label)
@@ -895,16 +935,9 @@ func parseDirectionOrder(id string) (int, bool) {
 	return n, true
 }
 
-func normalizeManifestPath(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return ""
-	}
-	p = strings.ReplaceAll(p, "\\", "/")
-	p = path.Clean(p)
-	if p == "." {
-		return ""
-	}
+// manifestPathKey preserves exact repo-relative git path bytes without lossy
+// trimming or slash/clean rewriting so distinct git paths never collide.
+func manifestPathKey(p string) string {
 	return p
 }
 
@@ -957,6 +990,10 @@ func classifyFailure(err error) store.FailureClass {
 	if err == nil {
 		return store.FailureUnknown
 	}
+	var lfsErr *layerfs.Error
+	if errors.As(err, &lfsErr) {
+		return store.FailureInternal
+	}
 	var idleErr *llm.StreamIdleError
 	if errors.Is(err, ErrReviewTimeout) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &idleErr) {
 		return store.FailureTimeout
@@ -992,38 +1029,93 @@ func classifyFailure(err error) store.FailureClass {
 }
 
 // seedManifest seals the pre-dispatch file denominator and non-sensitive exclusions.
-func seedManifest(mode string, input *source.ReviewInput) *ManifestBuilder {
+// Exclusions are reconciled against excludedSet (anchor or diff) so no path can
+// appear in both the selected set and pre-dispatch exclusions.
+func seedManifest(mode string, input *source.ReviewInput, excludedSet *diff.Set) (*ManifestBuilder, error) {
 	mb := NewManifestBuilder(mode)
 	if input == nil {
-		_ = mb.SealSelected()
-		return mb
-	}
-	mb.SetSensitivePaths(input.SensitivePaths())
-	if input.Diff != nil {
-		for _, f := range input.Diff.Excluded() {
-			_ = mb.RegisterExcluded(f.Path, f.ExcludedReason)
+		if err := mb.SealSelected(); err != nil {
+			return mb, err
 		}
+		return mb, nil
+	}
+	if err := mb.SetSensitivePaths(input.SensitivePaths()); err != nil {
+		return mb, err
+	}
+	if input.Diff != nil {
 		for _, f := range input.Diff.Reviewed() {
 			if f == nil {
 				continue
 			}
-			_ = mb.RegisterSelected(f.Path, f.OldPath)
+			if err := mb.RegisterSelected(f.Path, f.OldPath); err != nil {
+				if errors.Is(err, errManifestSensitivePath) {
+					continue
+				}
+				return mb, err
+			}
 		}
 	}
-	_ = mb.SealSelected()
-	return mb
+	registerExclusions := func(set *diff.Set) error {
+		if set == nil {
+			return nil
+		}
+		for _, f := range set.Excluded() {
+			if f == nil || mb.HasSelected(f.Path) {
+				continue
+			}
+			if err := mb.RegisterExcluded(f.Path, f.ExcludedReason); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := registerExclusions(excludedSet); err != nil {
+		return mb, err
+	}
+	if excludedSet != input.Diff {
+		if err := registerExclusions(input.Diff); err != nil {
+			return mb, err
+		}
+	}
+	if err := mb.SealSelected(); err != nil {
+		return mb, err
+	}
+	return mb, nil
 }
 
-// applyGroupOutcomes records terminal file outcomes for groups mode.
-// CRITICAL: a file in a failed/unfinished group is NEVER marked completed even
-// if that group produced partial findings before failing or timing out.
+type fileGroupAggregate struct {
+	hasCompleted bool
+	hasReused    bool
+	hasDropped   bool
+	hasFailed    bool
+	failClass    store.FailureClass
+	failReason   string
+}
+
+// applyGroupOutcomes aggregates all kept group outcomes and dropped groups per
+// file before recording each file's single terminal state.
+// CRITICAL:
+//   - A file split across multiple groups is marked completed/reused ONLY if
+//     every group covering it succeeded and none was dropped.
+//   - A file in a failed/unfinished group is NEVER marked completed even if
+//     that group produced partial findings or another group for the same file
+//     succeeded.
 func applyGroupOutcomes(mb *ManifestBuilder, droppedGroups []plan.Group, outcomes []reviewerOutcome) {
 	if mb == nil {
 		return
 	}
+	aggByPath := map[string]*fileGroupAggregate{}
+	entry := func(p string) *fileGroupAggregate {
+		a, ok := aggByPath[p]
+		if !ok {
+			a = &fileGroupAggregate{}
+			aggByPath[p] = a
+		}
+		return a
+	}
 	for _, g := range droppedGroups {
 		for _, p := range g.Paths() {
-			_ = mb.MarkSkipped(p, string(diff.ExclusionGroupLimit))
+			entry(p).hasDropped = true
 		}
 	}
 	for _, outcome := range outcomes {
@@ -1031,16 +1123,40 @@ func applyGroupOutcomes(mb *ManifestBuilder, droppedGroups []plan.Group, outcome
 			class := classifyFailure(outcome.err)
 			reason := outcome.err.Error()
 			for _, p := range outcome.files {
-				_ = mb.MarkFailed(p, class, reason)
+				a := entry(p)
+				if !a.hasFailed {
+					a.failClass = class
+					a.failReason = reason
+				}
+				a.hasFailed = true
 			}
 			continue
 		}
 		for _, p := range outcome.files {
+			a := entry(p)
 			if outcome.reused {
-				_ = mb.MarkReused(p)
+				a.hasReused = true
 			} else {
-				_ = mb.MarkCompleted(p)
+				a.hasCompleted = true
 			}
+		}
+	}
+	paths := make([]string, 0, len(aggByPath))
+	for p := range aggByPath {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		a := aggByPath[p]
+		switch {
+		case a.hasFailed:
+			_ = mb.MarkFailed(p, a.failClass, a.failReason)
+		case a.hasDropped:
+			_ = mb.MarkSkipped(p, string(diff.ExclusionGroupLimit))
+		case a.hasCompleted:
+			_ = mb.MarkCompleted(p)
+		case a.hasReused:
+			_ = mb.MarkReused(p)
 		}
 	}
 }
@@ -1049,25 +1165,34 @@ func applyGroupOutcomes(mb *ManifestBuilder, droppedGroups []plan.Group, outcome
 // and reconciles the sealed file denominator against direction completeness.
 // CRITICAL: files are marked completed/reused ONLY when every planned direction
 // finished cleanly; an incomplete direction leaves files uncompleted so partial
-// survey runs never masquerade as complete file coverage.
-func applyDirectionOutcomes(mb *ManifestBuilder, outcomes []reviewerOutcome) {
+// survey runs never masquerade as complete file coverage. When budgetFired is
+// true, FailureTimeout takes precedence for sweeping undecided files rather than
+// letting an earlier non-timeout direction failure hijack the sweep cause.
+func applyDirectionOutcomes(mb *ManifestBuilder, outcomes []reviewerOutcome, budgetFired bool, timeout time.Duration) {
 	if mb == nil {
 		return
 	}
 	total := len(outcomes)
 	reusedCount := 0
 	failedCount := 0
-	var firstFailClass store.FailureClass
-	var firstFailReason string
+	var sharedClass store.FailureClass
+	mixedClasses := false
+	var sharedReason string
+	var failedDirs []string
 	for _, outcome := range outcomes {
 		dirID := fmt.Sprintf("d:%d", outcome.group)
 		if outcome.err != nil {
 			failedCount++
 			class := classifyFailure(outcome.err)
 			reason := outcome.err.Error()
-			if firstFailClass == "" {
-				firstFailClass = class
-				firstFailReason = reason
+			if sharedClass == "" {
+				sharedClass = class
+				sharedReason = reason
+			} else if sharedClass != class {
+				mixedClasses = true
+			}
+			if outcome.direction != "" {
+				failedDirs = append(failedDirs, outcome.direction)
 			}
 			_ = mb.MarkDirectionFailed(dirID, class, reason)
 			continue
@@ -1090,7 +1215,17 @@ func applyDirectionOutcomes(mb *ManifestBuilder, outcomes []reviewerOutcome) {
 		}
 		return
 	}
-	if firstFailClass != "" {
-		_ = mb.SetPendingFailureCause(firstFailClass, firstFailReason)
+	if budgetFired {
+		_ = mb.SetPendingFailureCause(store.FailureTimeout, (&reviewTimeoutError{timeout: timeout}).Error())
+		return
 	}
+	if !mixedClasses && sharedClass != "" {
+		_ = mb.SetPendingFailureCause(sharedClass, sharedReason)
+		return
+	}
+	reason := "incomplete review directions"
+	if len(failedDirs) > 0 {
+		reason = "incomplete review directions: " + strings.Join(failedDirs, ", ")
+	}
+	_ = mb.SetPendingFailureCause(store.FailureUnknown, reason)
 }

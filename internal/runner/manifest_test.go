@@ -10,8 +10,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
@@ -182,6 +184,71 @@ func TestPreparePRReviewPersistsDraftCoverageWithoutSensitivePaths(t *testing.T)
 				t.Fatalf("loaded draft coverage = %+v", loaded.Coverage)
 			}
 			_ = diff.ExclusionTimedOut
+		})
+	}
+}
+
+func TestLegacyIncompleteDirectionsBaselineForcesFullReview(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			_, baseSHA, headSHA := setupReviewPRRepo(t)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+					fmt.Fprintf(w, `{"number":7,"title":"title","body":"body","state":"open","draft":false,"html_url":"https://example.test/o/r/pull/7","user":{"login":"alice"},"head":{"sha":%q},"base":{"repo":{"full_name":"o/r"},"sha":%q,"ref":"main"}}`, headSHA, baseSHA)
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/comments":
+					_, _ = w.Write([]byte(`[]`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+
+			db := lf.open(t)
+			legacyBaseline := store.Draft{
+				Owner:                "o",
+				Repo:                 "r",
+				Number:               7,
+				HeadSHA:              baseSHA,
+				BaseSHA:              baseSHA,
+				Model:                "fake",
+				Language:             "en",
+				Findings:             []finding.Finding{},
+				IncompleteDirections: []string{"2. concurrency"},
+				// Legacy draft: Coverage == nil, Excluded empty.
+			}
+			if err := db.SaveDraft(&legacyBaseline); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.MarkDraftPosted(legacyBaseline.ID, store.PostRecord{ReviewID: 1, PostedAt: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+
+			oldExecuteReview := executeReview
+			var gotInput source.ReviewInput
+			streamer := &runnerRouteStreamer{handler: func(llm.Request) []llm.Event { return runnerTerminalEvents(`{"findings":[]}`) }}
+			executeReview = func(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
+				gotInput = *input
+				return review.Run(ctx, review.Options{Input: input, Client: streamer, Model: "fake", Plan: "groups", Language: cfg.Language})
+			}
+			defer func() { executeReview = oldExecuteReview }()
+
+			cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r"}}}
+			prRes, err := reviewPRForTest(context.Background(), Deps{
+				Config: cfg,
+				Ledger: db,
+				GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()},
+			}, PRRequest{Owner: "o", Repo: "r", Number: 7})
+			if err != nil {
+				t.Fatalf("PreparePRReview: %v", err)
+			}
+			if gotInput.Since != "" || !strings.Contains(gotInput.FullReason, "incomplete directions") {
+				t.Fatalf("expected full review for legacy incomplete directions baseline: since=%q fullReason=%q", gotInput.Since, gotInput.FullReason)
+			}
+			if prRes.Draft.FullReason != gotInput.FullReason {
+				t.Fatalf("draft FullReason = %q, want %q", prRes.Draft.FullReason, gotInput.FullReason)
+			}
 		})
 	}
 }

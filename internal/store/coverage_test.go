@@ -112,3 +112,23 @@ func TestCoverageSummarySanitizedStripsSensitivePaths(t *testing.T) {
 		t.Fatalf("Failures = %+v, want only non-sensitive file and direction failures", got.Failures)
 	}
 }
+
+func TestDraftFailedPathsIncludesSurveyUnreviewedFiles(t *testing.T) {
+	d := Draft{
+		ID: "d-survey-partial",
+		Coverage: &CoverageSummary{
+			Status:               CoveragePartial,
+			Mode:                 "survey",
+			SelectedFiles:        2,
+			FailedFiles:          2,
+			SelectedDirections:   2,
+			CompletedDirections:  1,
+			FailedDirections:     1,
+			IncompleteDirections: []string{"2. errors"},
+			UnreviewedFiles:      []string{"a.go", "b.go", ".env"},
+		},
+	}
+	if got := d.FailedPaths(); !slices.Equal(got, []string{"a.go", "b.go"}) {
+		t.Fatalf("survey Draft.FailedPaths() = %v, want [a.go b.go]", got)
+	}
+}

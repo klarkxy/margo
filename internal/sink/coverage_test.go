@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -130,5 +131,94 @@ func TestGitHubReviewAndVerdictReflectCoverageSummary(t *testing.T) {
 	}
 	if strings.Contains(completeBody, "## Unreviewed files") {
 		t.Fatalf("complete GitHubReview should not include Unreviewed files section:\n%s", completeBody)
+	}
+}
+
+func TestSinkDeduplicatesExcludedAndUnifiesCoverageDirections(t *testing.T) {
+	// Finding #14: Coverage.IncompleteDirections populated while legacy IncompleteDirections is empty,
+	// with no UnreviewedFiles and no RunFailure -> must NOT render empty "## Unreviewed files" heading,
+	// and MUST render "## Incomplete directions" and VerdictNeedsDecision.
+	surveyOnlyCov := &store.CoverageSummary{
+		Status:               store.CoveragePartial,
+		Mode:                 "survey",
+		SelectedFiles:        2,
+		CompletedFiles:       0,
+		SelectedDirections:   2,
+		CompletedDirections:  1,
+		FailedDirections:     1,
+		IncompleteDirections: []string{"2. concurrency"},
+	}
+	d := store.Draft{
+		Owner:    "o",
+		Repo:     "r",
+		Number:   7,
+		HeadSHA:  "abcdef1234567",
+		Model:    "gpt-5",
+		Language: "en",
+		Coverage: surveyOnlyCov,
+	}
+	if got := Verdict(d, nil); got != VerdictNeedsDecision {
+		t.Fatalf("Verdict = %q, want needs-decision", got)
+	}
+	body, _, _, _ := GitHubReview(d, nil, nil)
+	if strings.Contains(body, "## Unreviewed files") {
+		t.Fatalf("must not render empty Unreviewed files heading:\n%s", body)
+	}
+	if !strings.Contains(body, "## Incomplete directions") || !strings.Contains(body, "- 2. concurrency") {
+		t.Fatalf("missing unified Incomplete directions in GitHubReview:\n%s", body)
+	}
+	md := Markdown(nil, Metadata{Model: "gpt-5", Coverage: surveyOnlyCov})
+	if !strings.Contains(md, "## Incomplete directions") || !strings.Contains(md, "- 2. concurrency") {
+		t.Fatalf("missing unified Incomplete directions in Markdown:\n%s", md)
+	}
+	term := CoverageTerminal(surveyOnlyCov)
+	if !strings.Contains(term, "Incomplete directions:") || !strings.Contains(term, "- 2. concurrency") {
+		t.Fatalf("missing Incomplete directions in CoverageTerminal:\n%s", term)
+	}
+
+	// Finding #15: Failed file present in both Coverage.UnreviewedFiles and Excluded must not appear twice;
+	// non-selected pre-dispatch exclusions (e.g. lockfile) remain in Not reviewed.
+	dedupDraft := store.Draft{
+		Owner:    "o",
+		Repo:     "r",
+		Number:   8,
+		HeadSHA:  "abcdef1234567",
+		Model:    "gpt-5",
+		Language: "en",
+		Excluded: []store.DraftExcluded{
+			{Path: "z.go", Reason: diff.ExclusionTimedOut},
+			{Path: "go.sum", Reason: "lockfile"},
+		},
+		Coverage: &store.CoverageSummary{
+			Status:          store.CoveragePartial,
+			Mode:            "groups",
+			SelectedFiles:   2,
+			CompletedFiles:  1,
+			FailedFiles:     1,
+			UnreviewedFiles: []string{"z.go"},
+			Failures:        []store.CoverageFailure{{Path: "z.go", Classification: store.FailureTimeout}},
+		},
+	}
+	ghBody, _, _, _ := GitHubReview(dedupDraft, nil, nil)
+	if strings.Count(ghBody, "`z.go`") != 1 {
+		t.Fatalf("expected z.go once in GitHubReview, got:\n%s", ghBody)
+	}
+	if !strings.Contains(ghBody, "## Files not reviewed") || !strings.Contains(ghBody, "`go.sum`: lockfile") {
+		t.Fatalf("expected go.sum in Files not reviewed:\n%s", ghBody)
+	}
+
+	mdDedup := Markdown(nil, Metadata{
+		Model: "gpt-5",
+		Excluded: []ExcludedFile{
+			{Path: "z.go", Reason: diff.ExclusionTimedOut},
+			{Path: "go.sum", Reason: "lockfile"},
+		},
+		Coverage: dedupDraft.Coverage,
+	})
+	if strings.Count(mdDedup, "`z.go`") != 1 {
+		t.Fatalf("expected z.go once in Markdown, got:\n%s", mdDedup)
+	}
+	if !strings.Contains(mdDedup, "## Not reviewed") || !strings.Contains(mdDedup, "`go.sum`: lockfile") {
+		t.Fatalf("expected go.sum in Markdown Not reviewed:\n%s", mdDedup)
 	}
 }

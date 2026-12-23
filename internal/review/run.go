@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -152,6 +154,8 @@ func (opts Options) checkpointEndpoint() string {
 	return strings.TrimSpace(opts.Model)
 }
 
+var errEveryReviewerFailed = errors.New("every reviewer failed")
+
 func Run(ctx context.Context, opts Options) (Result, error) {
 	result, err := runReview(ctx, opts)
 	if err == nil && opts.Discussions.Incomplete() {
@@ -168,9 +172,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 		result.Assessment.Summary = strings.TrimSpace(result.Assessment.Summary + " " + note)
 	}
-	if opts.Input != nil {
+	if err == nil && opts.Input != nil && opts.Input.Snapshot != nil {
 		if failure := opts.Input.Snapshot.Err(); failure != nil {
-			return Result{}, failure
+			return result, failure
 		}
 	}
 	return result, err
@@ -199,8 +203,36 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if opts.Plan == "" {
 		opts.Plan = "survey"
 	}
+	if opts.Artifacts != nil && opts.Artifacts.Dir != "" {
+		_ = os.Remove(filepath.Join(opts.Artifacts.Dir, "manifest.json"))
+	}
+	snapshotErr := func() error {
+		if opts.Input != nil && opts.Input.Snapshot != nil {
+			return opts.Input.Snapshot.Err()
+		}
+		return nil
+	}
+	earlyFailResult := func(art *Artifacts, mode string, class store.FailureClass, cause error) Result {
+		res := Result{Duration: time.Since(started)}
+		if art != nil {
+			res.LogDir = art.Dir
+		}
+		mb := NewManifestBuilder(mode)
+		_ = mb.SealSelected()
+		_ = mb.SetRunFailure(class, cause.Error())
+		if manifest, merr := mb.Finalize(res.Duration); merr == nil {
+			summary := manifest.Summary()
+			res.Manifest = &manifest
+			res.Coverage = &summary
+			if art != nil {
+				_ = art.WriteJSON("manifest.json", res.Manifest)
+			}
+		}
+		return res
+	}
 	if opts.Plan != "survey" && opts.Plan != "groups" {
-		return Result{}, fmt.Errorf("unknown plan %q", opts.Plan)
+		err := fmt.Errorf("unknown plan %q", opts.Plan)
+		return earlyFailResult(opts.Artifacts, opts.Plan, store.FailureConfiguration, err), err
 	}
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 2
@@ -237,7 +269,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		_ = artifacts.WriteJSON("ptc.json", status)
 	}()
 	if opts.TargetOnly && (opts.Input == nil || len(opts.Input.Prior) != 1 || strings.TrimSpace(opts.Input.Prior[0].Finding.ID) == "") {
-		return Result{}, errors.New("target recheck requires exactly one identified prior finding")
+		err := errors.New("target recheck requires exactly one identified prior finding")
+		return earlyFailResult(artifacts, "recheck", store.FailureInput, err), err
 	}
 	if opts.TargetOnly {
 		outputs := &agent.OutputStore{Dir: artifacts.Dir, Head: opts.Input.Head}
@@ -262,10 +295,14 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		if out.failure != nil {
 			result.Failures = []Failure{*out.failure}
 		}
+		retErr := out.err
+		if snapErr := snapshotErr(); snapErr != nil {
+			retErr = snapErr
+		}
 		mb := NewManifestBuilder("recheck")
 		_ = mb.SealSelected()
-		if out.err != nil {
-			_ = mb.SetRunFailure(classifyFailure(out.err), out.err.Error())
+		if retErr != nil {
+			_ = mb.SetRunFailure(classifyFailure(retErr), retErr.Error())
 		}
 		if manifest, merr := mb.Finalize(result.Duration); merr == nil {
 			summary := manifest.Summary()
@@ -277,7 +314,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			_ = artifacts.WriteJSON("failures.json", result.Failures)
 		}
 		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
-		return result, out.err
+		return result, retErr
 	}
 	common := BuildCommon(opts.Input, opts.Language)
 	if status.Enabled {
@@ -342,8 +379,18 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if fallbackToGroups {
 		initialMode = "groups"
 	}
-	manifestBuilder := seedManifest(initialMode, opts.Input)
-	result := Result{LogDir: artifacts.Dir, Excluded: sink.ExcludedFiles(excludedSet)}
+	manifestBuilder, seedErr := seedManifest(initialMode, opts.Input, excludedSet)
+	if seedErr != nil {
+		_ = manifestBuilder.SetRunFailure(store.FailureInternal, seedErr.Error())
+	}
+	var initialExcluded []sink.ExcludedFile
+	for _, item := range sink.ExcludedFiles(excludedSet) {
+		if manifestBuilder.HasSelected(item.Path) {
+			continue
+		}
+		initialExcluded = append(initialExcluded, item)
+	}
+	result := Result{LogDir: artifacts.Dir, Excluded: initialExcluded}
 	recheckCh := make(chan recheckOutcome, 1)
 	recheckStarted := false
 	recheckCtx, cancelRecheck := context.WithCancel(ctx)
@@ -402,6 +449,15 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		})
 	}
 	defer finalize()
+	if seedErr != nil {
+		finalize()
+		return result, seedErr
+	}
+	if snapErr := snapshotErr(); snapErr != nil {
+		_ = manifestBuilder.SetRunFailure(classifyFailure(snapErr), snapErr.Error())
+		finalize()
+		return result, snapErr
+	}
 	if len(groups) == 0 && len(opts.Input.Prior) == 0 && opts.RefreshPrior == nil {
 		empty := []finding.Finding{}
 		_ = artifacts.WriteDebugJSON("candidates.json", []finding.Candidate{})
@@ -491,7 +547,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					_ = manifestBuilder.ClearDirections()
 					manifestBuilder.SetMode("groups")
 				} else {
-					applyDirectionOutcomes(manifestBuilder, reviewers)
+					applyDirectionOutcomes(manifestBuilder, reviewers, budgetFired() && parent.Err() == nil, opts.Timeout)
 				}
 			}
 		}
@@ -586,8 +642,13 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
 		finalize()
 	}
+	if snapErr := snapshotErr(); snapErr != nil {
+		_ = manifestBuilder.SetRunFailure(classifyFailure(snapErr), snapErr.Error())
+		writeFailures()
+		return result, snapErr
+	}
 	if budgetFired() && parent.Err() == nil {
-		_ = manifestBuilder.SetPendingFailureCause(store.FailureTimeout, (&reviewTimeoutError{timeout: opts.Timeout}).Error())
+		timeoutReason := (&reviewTimeoutError{timeout: opts.Timeout}).Error()
 		succeeded := 0
 		for _, outcome := range reviewers {
 			if outcome.err == nil {
@@ -595,20 +656,32 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			}
 		}
 		if succeeded == 0 {
+			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
 			writeFailures()
 			return result, fmt.Errorf("%w: no reviewer finished within %s of active review time (timeout)", ErrReviewTimeout, opts.Timeout)
 		}
+		_ = manifestBuilder.SetPendingFailureCause(store.FailureTimeout, timeoutReason)
 		result.TimedOut = true
 	} else if err != nil {
 		if parent.Err() != nil {
 			_ = manifestBuilder.SetRunFailure(classifyFailure(parent.Err()), parent.Err().Error())
-		} else {
-			_ = manifestBuilder.SetRunFailure(classifyFailure(err), err.Error())
+		} else if !errors.Is(err, errEveryReviewerFailed) {
+			cause := err
+			if errors.Is(err, context.Canceled) {
+				if c := context.Cause(ctx); c != nil && !errors.Is(c, context.Canceled) {
+					cause = c
+				}
+			}
+			_ = manifestBuilder.SetRunFailure(classifyFailure(cause), cause.Error())
 		}
 		writeFailures()
 		return result, err
 	} else if ctx.Err() != nil {
-		_ = manifestBuilder.SetRunFailure(classifyFailure(ctx.Err()), ctx.Err().Error())
+		cause := context.Cause(ctx)
+		if cause == nil {
+			cause = ctx.Err()
+		}
+		_ = manifestBuilder.SetRunFailure(classifyFailure(cause), cause.Error())
 		writeFailures()
 		return result, ctx.Err()
 	}
@@ -1311,7 +1384,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 		compactReports = append(compactReports, reports[i])
 	}
 	if failed == len(directions) {
-		return outcomes, compactFailures, compactReports, fmt.Errorf("every reviewer failed: %w", errors.Join(errs...))
+		return outcomes, compactFailures, compactReports, fmt.Errorf("%w: %w", errEveryReviewerFailed, errors.Join(errs...))
 	}
 	return outcomes, compactFailures, compactReports, nil
 }
@@ -1488,7 +1561,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		compactReports = append(compactReports, reports[i])
 	}
 	if failed == len(groups) {
-		return outcomes, compactFailures, compactReports, fmt.Errorf("every reviewer failed: %w", errors.Join(errs...))
+		return outcomes, compactFailures, compactReports, fmt.Errorf("%w: %w", errEveryReviewerFailed, errors.Join(errs...))
 	}
 	return outcomes, compactFailures, compactReports, nil
 }

@@ -134,7 +134,7 @@ func (d Draft) FailedPaths() []string {
 			paths = append(paths, item.Path)
 		}
 	}
-	if d.Coverage != nil && d.Coverage.SelectedDirections == 0 {
+	if d.Coverage != nil {
 		for _, p := range d.Coverage.UnreviewedFiles {
 			if p == "" || seen[p] || repopath.Denied(p) {
 				continue

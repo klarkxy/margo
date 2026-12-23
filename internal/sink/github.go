@@ -199,7 +199,7 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 		}
 		unclearRecheck = true
 	}
-	if unclearRecheck || len(d.IncompleteDirections) > 0 || d.Coverage.IsIncomplete() {
+	if unclearRecheck || len(mergedIncompleteDirections(d.IncompleteDirections, d.Coverage)) > 0 || d.Coverage.IsIncomplete() {
 		verdict = VerdictNeedsDecision
 	} else {
 		for _, item := range d.Excluded {
@@ -1185,7 +1185,7 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	if rebuttedBody.Len() > 0 {
 		sections = append(sections, rebuttedBody.String())
 	}
-	if cov != nil && (cov.IsIncomplete() || len(cov.UnreviewedFiles) > 0 || cov.RunFailure != nil) {
+	if cov != nil && (len(cov.UnreviewedFiles) > 0 || cov.RunFailure != nil) {
 		var covSection strings.Builder
 		fmt.Fprintf(&covSection, "## %s\n", labels.unreviewedFiles)
 		if cov.RunFailure != nil {
@@ -1207,10 +1207,11 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		}
 		sections = append(sections, covSection.String())
 	}
-	if len(d.IncompleteDirections) > 0 {
+	incompleteDirs := mergedIncompleteDirections(d.IncompleteDirections, cov)
+	if len(incompleteDirs) > 0 {
 		var incomplete strings.Builder
 		fmt.Fprintf(&incomplete, "## %s\n", labels.incompleteDirections)
-		for _, item := range d.IncompleteDirections {
+		for _, item := range incompleteDirs {
 			fmt.Fprintf(&incomplete, "\n- %s", item)
 		}
 		sections = append(sections, incomplete.String())
@@ -1223,8 +1224,20 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		}
 		sections = append(sections, warnings.String())
 	}
-	if len(d.Excluded) > 0 {
-		excluded := append([]store.DraftExcluded(nil), d.Excluded...)
+	unreviewedSet := map[string]bool{}
+	if cov != nil {
+		for _, p := range cov.UnreviewedFiles {
+			unreviewedSet[p] = true
+		}
+	}
+	var excluded []store.DraftExcluded
+	for _, item := range d.Excluded {
+		if unreviewedSet[item.Path] {
+			continue
+		}
+		excluded = append(excluded, item)
+	}
+	if len(excluded) > 0 {
 		sort.SliceStable(excluded, func(i, j int) bool {
 			if excluded[i].Path != excluded[j].Path {
 				return excluded[i].Path < excluded[j].Path

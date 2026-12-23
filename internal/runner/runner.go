@@ -474,6 +474,10 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			input.FullReason = "last published review skipped files (" + strings.Join(names, ", ") + ")"
 		} else if baseline.Coverage != nil && baseline.Coverage.IsIncomplete() {
 			input.FullReason = "last published review had incomplete coverage (" + string(baseline.Coverage.Status) + ")"
+		} else if len(baseline.IncompleteDirections) > 0 {
+			input.FullReason = "last published review had incomplete directions"
+		} else {
+			input.FullReason = "last published review was incomplete"
 		}
 	}
 	if input.PR != nil {
@@ -1409,7 +1413,7 @@ func retryPublishWrite(write func() error) error {
 }
 
 func skippedUnreviewedFiles(d store.Draft) bool {
-	if d.Coverage != nil && d.Coverage.IsIncomplete() {
+	if d.IsIncomplete() {
 		return true
 	}
 	for _, item := range d.Excluded {

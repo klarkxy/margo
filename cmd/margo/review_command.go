@@ -48,6 +48,42 @@ func printExcluded(excluded []sink.ExcludedFile) {
 	}
 }
 
+func excludedOutsideCoverage(excluded []sink.ExcludedFile, cov *store.CoverageSummary) []sink.ExcludedFile {
+	if cov == nil || len(cov.UnreviewedFiles) == 0 || len(excluded) == 0 {
+		return excluded
+	}
+	covered := make(map[string]bool, len(cov.UnreviewedFiles))
+	for _, p := range cov.UnreviewedFiles {
+		covered[p] = true
+	}
+	out := make([]sink.ExcludedFile, 0, len(excluded))
+	for _, item := range excluded {
+		if covered[item.Path] {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func directionsOutsideCoverage(directions []string, cov *store.CoverageSummary) []string {
+	if cov == nil || len(cov.IncompleteDirections) == 0 || len(directions) == 0 {
+		return directions
+	}
+	covered := make(map[string]bool, len(cov.IncompleteDirections))
+	for _, d := range cov.IncompleteDirections {
+		covered[strings.TrimSpace(d)] = true
+	}
+	var out []string
+	for _, d := range directions {
+		if covered[strings.TrimSpace(d)] {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
 func printIncompleteDirections(directions []string) {
 	if len(directions) == 0 {
 		return
@@ -254,12 +290,12 @@ func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdo
 		if assessed := sink.AssessmentTerminal(result.Assessment); assessed != "" {
 			fmt.Print(assessed)
 		}
-		fmt.Print(sink.Terminal(result.Findings, verbose, result.IncompleteDirections...))
+		fmt.Print(sink.Terminal(result.Findings, verbose, directionsOutsideCoverage(result.IncompleteDirections, meta.Coverage)...))
 		if cov := sink.CoverageTerminal(meta.Coverage); cov != "" {
 			fmt.Print(cov)
 		}
 		printWarnings(result.Warnings)
-		printExcluded(result.Excluded)
+		printExcluded(excludedOutsideCoverage(result.Excluded, meta.Coverage))
 	}
 	printFailures(result)
 	if !asJSON && !asMarkdown {

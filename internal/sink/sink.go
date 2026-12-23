@@ -147,6 +147,44 @@ func failureClassByPath(cov *store.CoverageSummary) map[string]store.FailureClas
 	return byPath
 }
 
+func mergedIncompleteDirections(legacy []string, cov *store.CoverageSummary) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(items []string) {
+		for _, item := range items {
+			item = strings.TrimSpace(item)
+			if item == "" || seen[item] {
+				continue
+			}
+			seen[item] = true
+			out = append(out, item)
+		}
+	}
+	add(legacy)
+	if cov != nil {
+		add(cov.IncompleteDirections)
+	}
+	return out
+}
+
+func filterExcludedAgainstCoverage(excluded []ExcludedFile, cov *store.CoverageSummary) []ExcludedFile {
+	if cov == nil || len(cov.UnreviewedFiles) == 0 || len(excluded) == 0 {
+		return excluded
+	}
+	covered := make(map[string]bool, len(cov.UnreviewedFiles))
+	for _, p := range cov.UnreviewedFiles {
+		covered[p] = true
+	}
+	out := make([]ExcludedFile, 0, len(excluded))
+	for _, item := range excluded {
+		if covered[item.Path] {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
 func CoverageTerminal(cov *store.CoverageSummary) string {
 	if cov == nil {
 		return ""
@@ -170,6 +208,12 @@ func CoverageTerminal(cov *store.CoverageSummary) string {
 			} else {
 				fmt.Fprintf(&b, "- %s\n", p)
 			}
+		}
+	}
+	if len(cov.IncompleteDirections) > 0 {
+		b.WriteString("Incomplete directions:\n")
+		for _, d := range cov.IncompleteDirections {
+			fmt.Fprintf(&b, "- %s\n", d)
 		}
 	}
 	return b.String()
@@ -246,9 +290,10 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 			}
 		}
 	}
-	if len(meta.IncompleteDirections) > 0 {
+	incompleteDirs := mergedIncompleteDirections(meta.IncompleteDirections, cov)
+	if len(incompleteDirs) > 0 {
 		b.WriteString("\n## Incomplete directions\n\n")
-		for _, d := range meta.IncompleteDirections {
+		for _, d := range incompleteDirs {
 			fmt.Fprintf(&b, "- %s\n", d)
 		}
 	}
@@ -258,9 +303,10 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 			fmt.Fprintf(&b, "- %s\n", w)
 		}
 	}
-	if len(meta.Excluded) > 0 {
+	excluded := filterExcludedAgainstCoverage(meta.Excluded, cov)
+	if len(excluded) > 0 {
 		b.WriteString("\n## Not reviewed\n\n")
-		for _, f := range meta.Excluded {
+		for _, f := range excluded {
 			if f.Reason == diff.ExclusionAgentFailed {
 				fmt.Fprintf(&b, "Not reviewed (agent failed): `%s`\n", f.Path)
 			} else {
