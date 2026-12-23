@@ -182,9 +182,7 @@ func TestUIInboxMixedStates(t *testing.T) {
 	if err := m.RetryAll(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.reviewRequests) != 1 || f.reviewRequests[0].pr != "other/repo#12" {
-		t.Fatalf("Retry All queued %+v, want only other/repo#12", f.reviewRequests)
-	}
+	assertRetryAllPreview(t, m, f, "retry-fail")
 	if got := m.Tooltip(); !strings.Contains(got, "3 need attention") {
 		t.Fatalf("tray tooltip count does not match the inbox set: %q", got)
 	}

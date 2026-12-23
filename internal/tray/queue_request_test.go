@@ -44,11 +44,10 @@ func TestTrayRetryPreservesOriginalParametersExceptFresh(t *testing.T) {
 	}
 	wantFirst := original
 	wantFirst.Fresh = false
-	want := []reviewRequest{
-		{pr: "o/r#7", params: wantFirst, via: "tray"},
-		{pr: "o/r#7", params: wantFirst, via: "tray"},
-		{pr: "o/r#8", params: another, via: "tray"},
+	if got := m.batchSnapshot().Selected; len(got) != 2 || !got["first"] || !got["second"] {
+		t.Fatalf("Retry All selection = %v", got)
 	}
+	want := []reviewRequest{{pr: "o/r#7", params: wantFirst, via: "tray"}}
 	if got := client.reviewRequests; len(got) != len(want) {
 		t.Fatalf("review requests = %+v, want %+v", got, want)
 	}
