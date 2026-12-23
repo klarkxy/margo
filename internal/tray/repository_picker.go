@@ -69,7 +69,8 @@ func (m *Model) openRepositoryPicker() {
 func hasCopyableReviewSettings(r store.RepoConfig) bool {
 	return r.Model != "" || r.Effort != "" || r.Intensity != "" || r.Plan != "" ||
 		r.Language != "" || r.Timeout != "" || r.IdleTimeout != "" ||
-		r.TokensPerDay > 0 || r.MaxLines > 0 || r.InlineMinSeverity != ""
+		r.TokensPerDay > 0 || r.MaxLines > 0 || r.InlineMinSeverity != "" ||
+		len(r.GeneratedGlobs) > 0
 }
 
 // Explicit copy keeps review parameters only. Auto-post always returns to the
@@ -86,6 +87,7 @@ func copyRepoReviewSettings(dst *store.RepoConfig, src store.RepoConfig) {
 	dst.MaxLines = src.MaxLines
 	dst.InlineMinSeverity = src.InlineMinSeverity
 	dst.AutoPost = nil
+	dst.GeneratedGlobs = slices.Clone(src.GeneratedGlobs)
 }
 
 func (m *Model) copyableRepoSources(target string) []store.RepoConfig {

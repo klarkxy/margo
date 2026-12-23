@@ -59,8 +59,9 @@ func TestEngineSkipsNoOpIncrementalAndRecordsCoveredHead(t *testing.T) {
 
 	k := state.NewPRKey("o", "r", 1)
 	tracked, _, reviewedHeads := h.book.Facts(k)
-	if !tracked || !reviewedHeads["h2"] {
-		t.Fatalf("Facts = (tracked=%v reviewedHeads=%v), want h2 covered", tracked, reviewedHeads)
+	coveredHeads := h.book.CoveredHeads(k)
+	if !tracked || !coveredHeads["h2"] || reviewedHeads["h2"] {
+		t.Fatalf("Facts/CoveredHeads = (tracked=%v reviewed=%v covered=%v), want h2 in coveredHeads only", tracked, reviewedHeads, coveredHeads)
 	}
 
 	// Verify persistence across reopening Book from disk.
@@ -69,8 +70,9 @@ func TestEngineSkipsNoOpIncrementalAndRecordsCoveredHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	tracked2, _, reviewedHeads2 := reopened.Facts(k)
-	if !tracked2 || !reviewedHeads2["h2"] {
-		t.Fatalf("reopened Facts = (tracked=%v reviewedHeads=%v), want h2 persisted", tracked2, reviewedHeads2)
+	coveredHeads2 := reopened.CoveredHeads(k)
+	if !tracked2 || !coveredHeads2["h2"] || reviewedHeads2["h2"] {
+		t.Fatalf("reopened Facts/CoveredHeads = (tracked=%v reviewed=%v covered=%v), want h2 persisted in coveredHeads only", tracked2, reviewedHeads2, coveredHeads2)
 	}
 
 	// Subsequent poll on the same head must NOT start another watch review.

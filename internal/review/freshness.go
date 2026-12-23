@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
@@ -12,11 +13,12 @@ import (
 
 // initialExcludedFiles selects the excluded files to report for a review.
 // In full reviews this is input.Diff. In incremental reviews (input.Anchor != nil),
-// all exclusions from the incremental diff are reported, plus non-blocking exclusions
-// (e.g., lockfile, binary, generated, sensitive path) from the full PR anchor for
-// files not present in the incremental diff. Untouched approval-blocking exclusions
-// such as size limit on the full PR anchor are not carried over so they do not
-// repeatedly force needs-decision on unrelated follow-up pushes.
+// all exclusions from input.Diff are included together with exclusions from the
+// full PR anchor that were not already excluded in input.Diff. Keeping
+// approval-blocking exclusions (such as size limit on unreviewed handwritten
+// files) from input.Anchor prevents incremental pushes from bypassing approval
+// gates; generated/minified bundles are classified as ExclusionGenerated
+// (non-blocking) on both Diff and Anchor.
 func initialExcludedFiles(input *source.ReviewInput) []sink.ExcludedFile {
 	if input == nil || input.Diff == nil {
 		return nil
@@ -24,19 +26,26 @@ func initialExcludedFiles(input *source.ReviewInput) []sink.ExcludedFile {
 	if input.Anchor == nil {
 		return sink.ExcludedFiles(input.Diff)
 	}
-	inDiff := make(map[string]bool, len(input.Diff.Files))
-	for _, f := range input.Diff.Files {
-		inDiff[f.Path] = true
+	byPath := make(map[string]diff.ExclusionReason)
+	for _, f := range input.Diff.Excluded() {
+		byPath[f.Path] = f.ExcludedReason
 	}
-	out := sink.ExcludedFiles(input.Diff)
 	for _, f := range input.Anchor.Excluded() {
-		if inDiff[f.Path] || f.ExcludedReason.BlocksApproval() {
-			continue
+		if _, exists := byPath[f.Path]; !exists {
+			byPath[f.Path] = f.ExcludedReason
 		}
-		out = append(out, sink.ExcludedFile{Path: f.Path, Reason: f.ExcludedReason})
+	}
+	out := make([]sink.ExcludedFile, 0, len(byPath))
+	for path, reason := range byPath {
+		out = append(out, sink.ExcludedFile{Path: path, Reason: reason})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out
+}
+
+func sanitizeInlineLabel(s string) string {
+	s = strings.NewReplacer("\r", " ", "\n", " ", "`", "'").Replace(strings.TrimSpace(s))
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func applyMergeConflictOutcome(result *Result, input *source.ReviewInput, language string) {
@@ -52,9 +61,15 @@ func applyMergeConflictOutcome(result *Result, input *source.ReviewInput, langua
 		}
 		warn += fmt.Sprintf(" (%d %s behind)", input.BehindBase, noun)
 	}
-	if len(input.ConflictFiles) > 0 {
+	sanitizedFiles := make([]string, 0, len(input.ConflictFiles))
+	for _, f := range input.ConflictFiles {
+		if clean := sanitizeInlineLabel(f); clean != "" {
+			sanitizedFiles = append(sanitizedFiles, clean)
+		}
+	}
+	if len(sanitizedFiles) > 0 {
 		const maxShow = 10
-		shown := input.ConflictFiles
+		shown := sanitizedFiles
 		suffix := ""
 		if len(shown) > maxShow {
 			suffix = fmt.Sprintf(" (+%d more)", len(shown)-maxShow)
@@ -72,13 +87,13 @@ func applyMergeConflictOutcome(result *Result, input *source.ReviewInput, langua
 	if strings.ToLower(strings.TrimSpace(result.Assessment.Verdict)) != sink.VerdictChangesRequested {
 		result.Assessment.Verdict = sink.VerdictNeedsDecision
 	}
-	note := conflictSummaryNote(language, target, input.ConflictFiles)
+	note := conflictSummaryNote(language, target, sanitizedFiles)
 	result.Assessment.Summary = strings.TrimSpace(result.Assessment.Summary + " " + note)
 }
 
 func conflictBaseLabel(input *source.ReviewInput) string {
-	ref := strings.TrimSpace(input.BaseRef)
-	sha := shortRev(strings.TrimSpace(input.BaseTip))
+	ref := sanitizeInlineLabel(input.BaseRef)
+	sha := shortRev(sanitizeInlineLabel(input.BaseTip))
 	switch {
 	case ref != "" && sha != "":
 		return fmt.Sprintf("`%s` (`%s`)", ref, sha)

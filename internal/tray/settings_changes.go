@@ -688,6 +688,16 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 				r.AutoPost = cloneBoolPtr(old.AutoPost)
 			}),
 		}
+	case "generated_globs":
+		return draftChange{
+			object: old.Name,
+			title:  "generated_globs",
+			from:   show(strings.Join(old.GeneratedGlobs, ", ")),
+			to:     show(strings.Join(r.GeneratedGlobs, ", ")),
+			undo: undoField(func(r *store.RepoConfig) {
+				r.GeneratedGlobs = slices.Clone(old.GeneratedGlobs)
+			}),
+		}
 	case "watch":
 		return change("cfgWho", old.EffectiveWatchMode(), r.EffectiveWatchMode(), func(r *store.RepoConfig) {
 			r.Watch, r.WatchMode = old.Watch, old.WatchMode

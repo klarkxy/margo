@@ -43,17 +43,19 @@ func TestBuildCommonIncludesRevisionMetadataDeterministically(t *testing.T) {
 	}
 }
 
-func TestIncrementalReviewDropsUntouchedAnchorSizeLimit(t *testing.T) {
-	anchor := &diff.Set{Files: []*diff.File{
-		{Path: "ds-bot/client.js", ExcludedReason: diff.ExclusionSizeLimit},
-		{Path: "package-lock.json", ExcludedReason: "lockfile"},
-		{Path: "app.go", Status: diff.StatusModified},
-	}}
+func TestIncrementalReviewPreservesBlockingAnchorExclusionsAndAllowsGenerated(t *testing.T) {
 	incremental := &diff.Set{Files: []*diff.File{
 		{Path: "app.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{
 			BaseStart: 1, BaseCount: 1, HeadStart: 1, HeadCount: 2,
 			Lines: []diff.Line{{Kind: diff.LineContext, Text: "package p", BaseLine: 1, HeadLine: 1}, {Kind: diff.LineAdded, Text: "var X = 1", HeadLine: 2}},
 		}}},
+	}}
+
+	// 1. Built bundle classified as ExclusionGenerated + lockfile in Anchor does NOT block approval.
+	generatedAnchor := &diff.Set{Files: []*diff.File{
+		{Path: "ds-bot/client.js", Generated: true, ExcludedReason: diff.ExclusionGenerated},
+		{Path: "package-lock.json", ExcludedReason: "lockfile"},
+		{Path: "app.go", Status: diff.StatusModified},
 	}}
 	input := &source.ReviewInput{
 		Mode:    source.ModePR,
@@ -63,7 +65,7 @@ func TestIncrementalReviewDropsUntouchedAnchorSizeLimit(t *testing.T) {
 		Since:   "since",
 		Head:    "head",
 		Diff:    incremental,
-		Anchor:  anchor,
+		Anchor:  generatedAnchor,
 	}
 	result, err := Run(context.Background(), Options{
 		Input:  input,
@@ -74,28 +76,31 @@ func TestIncrementalReviewDropsUntouchedAnchorSizeLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Excluded) != 1 || result.Excluded[0].Path != "package-lock.json" || result.Excluded[0].Reason != "lockfile" {
-		t.Fatalf("result.Excluded = %+v, want only non-blocking lockfile from Anchor", result.Excluded)
+	if len(result.Excluded) != 2 || result.Excluded[0].Path != "ds-bot/client.js" || result.Excluded[0].Reason != diff.ExclusionGenerated {
+		t.Fatalf("result.Excluded = %+v, want generated bundle + lockfile", result.Excluded)
 	}
-	draft := store.Draft{HeadSHA: "head", Excluded: []store.DraftExcluded{{Path: result.Excluded[0].Path, Reason: result.Excluded[0].Reason}}}
+	draft := store.Draft{HeadSHA: "head"}
+	for _, x := range result.Excluded {
+		draft.Excluded = append(draft.Excluded, store.DraftExcluded{Path: x.Path, Reason: x.Reason})
+	}
 	if got := sink.Verdict(draft, nil); got != sink.VerdictApproved {
-		t.Fatalf("verdict = %q, want %q", got, sink.VerdictApproved)
+		t.Fatalf("verdict with generated bundle = %q, want %q", got, sink.VerdictApproved)
 	}
 
-	// If the incremental push ITSELF introduces a size-limit exclusion, it MUST still be reported.
-	input.Diff.Files = append(input.Diff.Files, &diff.File{Path: "new_huge.go", ExcludedReason: diff.ExclusionSizeLimit})
+	// 2. Unreviewed handwritten file hitting ExclusionSizeLimit in Anchor MUST stay in result.Excluded
+	// so an incremental push touching another file cannot bypass needs-decision and auto-approve.
+	blockingAnchor := &diff.Set{Files: []*diff.File{
+		{Path: "huge_handwritten.go", ExcludedReason: diff.ExclusionSizeLimit},
+		{Path: "app.go", Status: diff.StatusModified},
+	}}
+	input.Anchor = blockingAnchor
 	got := initialExcludedFiles(input)
-	foundHuge := false
-	for _, x := range got {
-		if x.Path == "new_huge.go" && x.Reason == diff.ExclusionSizeLimit {
-			foundHuge = true
-		}
-		if x.Path == "ds-bot/client.js" {
-			t.Fatalf("untouched anchor size limit leaked into excluded: %+v", got)
-		}
+	if len(got) != 1 || got[0].Path != "huge_handwritten.go" || got[0].Reason != diff.ExclusionSizeLimit {
+		t.Fatalf("initialExcludedFiles = %+v, want preserved ExclusionSizeLimit", got)
 	}
-	if !foundHuge {
-		t.Fatalf("incremental size limit missing from excluded: %+v", got)
+	blockingDraft := store.Draft{HeadSHA: "head", Excluded: []store.DraftExcluded{{Path: got[0].Path, Reason: got[0].Reason}}}
+	if verdict := sink.Verdict(blockingDraft, nil); verdict != sink.VerdictNeedsDecision {
+		t.Fatalf("verdict with unreviewed huge handwritten file = %q, want %q", verdict, sink.VerdictNeedsDecision)
 	}
 }
 
@@ -107,11 +112,11 @@ func TestMergeConflictPreventsApprovedVerdictAndAddsWarning(t *testing.T) {
 		Base:          "mb",
 		MergeBase:     "mb",
 		BaseTip:       "base12345678",
-		BaseRef:       "main",
+		BaseRef:       "main`evil\ninjected",
 		Head:          "head12345678",
 		BehindBase:    3,
 		MergeStatus:   source.MergeStatusConflict,
-		ConflictFiles: []string{"pkg/core.go"},
+		ConflictFiles: []string{"pkg/core.go\nsecond"},
 		Diff: &diff.Set{Files: []*diff.File{{
 			Path:   "pkg/core.go",
 			Status: diff.StatusModified,
@@ -134,6 +139,9 @@ func TestMergeConflictPreventsApprovedVerdictAndAddsWarning(t *testing.T) {
 	}
 	if result.Assessment == nil || result.Assessment.Verdict != sink.VerdictNeedsDecision {
 		t.Fatalf("assessment = %+v, want verdict %q", result.Assessment, sink.VerdictNeedsDecision)
+	}
+	if strings.ContainsAny(result.Warnings[0], "\r\n") {
+		t.Fatalf("warning contains unsanitized newline: %q", result.Warnings[0])
 	}
 	if !strings.Contains(result.Assessment.Summary, "pkg/core.go") {
 		t.Fatalf("assessment summary missing conflict file: %q", result.Assessment.Summary)

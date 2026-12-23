@@ -194,7 +194,7 @@ func runReview(args []string) int {
 	opts.Base, opts.Head = *base, *head
 	opts.SnapshotBackend = cmp.Or(*backend, cfg.SnapshotBackend, "worktree")
 	opts.LayerFS = cfg.LayerFS
-	opts.GeneratedGlobs = store.GeneratedGlobsFor(cfg, nil)
+	opts.GeneratedGlobs = store.GeneratedGlobsFor(cfg, scope.Repo)
 	input, cleanup, err := source.Prepare(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

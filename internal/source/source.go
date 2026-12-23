@@ -1126,11 +1126,11 @@ func excludeFiles(set *diff.Set, generated map[string]bool) error {
 			*f = sensitiveDiffFile(f)
 		case f.Binary:
 			f.ExcludedReason = "binary"
+		case lockfiles[filepath.Base(filepath.FromSlash(f.Path))]:
+			f.ExcludedReason = "lockfile"
 		case generated[f.Path] || f.Generated:
 			f.Generated = true
 			f.ExcludedReason = diff.ExclusionGenerated
-		case lockfiles[filepath.Base(filepath.FromSlash(f.Path))]:
-			f.ExcludedReason = "lockfile"
 		case f.Added > 3000:
 			f.ExcludedReason = diff.ExclusionSizeLimit
 		case total+f.ChangedLines() > 20000:
@@ -1165,7 +1165,7 @@ func checkGeneratedAttrs(ctx context.Context, dir, sourceRev string, files []*di
 		if end > len(files) {
 			end = len(files)
 		}
-		args := []string{"check-attr"}
+		args := []string{"check-attr", "-z"}
 		if sourceRev != "" {
 			args = append(args, "--source", sourceRev)
 		}
@@ -1177,18 +1177,14 @@ func checkGeneratedAttrs(ctx context.Context, dir, sourceRev string, files []*di
 		if err != nil {
 			return nil, nil, err
 		}
-		for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
-			line = strings.TrimRight(line, "\r")
-			if line == "" {
+		fields := strings.Split(text, "\x00")
+		for i := 0; i+2 < len(fields); i += 3 {
+			path := fields[i]
+			attr := fields[i+1]
+			value := fields[i+2]
+			if path == "" {
 				continue
 			}
-			parts := strings.Split(line, ": ")
-			if len(parts) < 3 {
-				continue
-			}
-			path := strings.Join(parts[:len(parts)-2], ": ")
-			attr := strings.TrimSpace(parts[len(parts)-2])
-			value := strings.TrimSpace(parts[len(parts)-1])
 			if value != "unspecified" && value != "unset" && value != "false" {
 				out[path] = true
 			} else if attr == "linguist-generated" && (value == "false" || value == "unset") {

@@ -175,7 +175,7 @@ func ChangedFilesBetween(ctx context.Context, dir, fromSHA, toSHA string) ([]str
 	if fromSHA == "" || toSHA == "" {
 		return nil, nil
 	}
-	out, err := gitRun(ctx, dir, "diff", "--name-only", "-z", "--no-relative", "--no-ext-diff", fromSHA, toSHA)
+	out, err := gitRun(ctx, dir, "diff", "--name-only", "-z", "--no-relative", "--no-ext-diff", "--no-renames", fromSHA, toSHA)
 	if err != nil {
 		return nil, err
 	}

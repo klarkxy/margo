@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
@@ -212,14 +213,38 @@ func TestPreparePRReviewSkipsNoOpIncrementalWatchRun(t *testing.T) {
 	if res.SkippedNoOp || calls != 1 {
 		t.Fatalf("touched evidence file = (skipped=%v calls=%d), want (false, 1)", res.SkippedNoOp, calls)
 	}
+
+	// 6. Conflicting branch MUST NOT be skipped as no-op even with 0 changed PR files.
+	conflictInput := &source.ReviewInput{
+		Since:       h1,
+		Anchor:      &diff.Set{},
+		Diff:        &diff.Set{},
+		MergeStatus: source.MergeStatusConflict,
+	}
+	if isNoOpIncremental(context.Background(), PRRequest{SkipNoOp: true}, conflictInput, nil) {
+		t.Fatal("conflicting PR must not be skipped as no-op incremental")
+	}
 }
 
 func TestPreparePRReviewPassesBaseRefAndGeneratedGlobsAndDetectsConflict(t *testing.T) {
 	local, base0, head := setupReviewPRRepo(t)
 	remote := repoCloneURL("o", "r")
 
-	// Edit the same file on main to produce a real merge conflict.
+	// Add a custom bundle file on the PR head so GeneratedGlobs plumbing is exercised end-to-end.
 	runRunnerGit(t, local, "fetch", remote, "refs/heads/main", "refs/pull/7/head")
+	runRunnerGit(t, local, "checkout", "-B", "pr-head", head)
+	if err := os.MkdirAll(filepath.Join(local, "ds-bot"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(local, "ds-bot", "client.js"), []byte("console.log('bundle');\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runRunnerGit(t, local, "add", "ds-bot/client.js")
+	runRunnerGit(t, local, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "add bundle")
+	head = runRunnerGit(t, local, "rev-parse", "HEAD")
+	runRunnerGit(t, local, "push", remote, head+":refs/pull/7/head")
+
+	// Edit the same file on main to produce a real merge conflict.
 	runRunnerGit(t, local, "checkout", "-B", "main", base0)
 	if err := os.WriteFile(filepath.Join(local, "x.go"), []byte("package x\n\nfunc F() int { return 999 }\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -271,6 +296,15 @@ func TestPreparePRReviewPassesBaseRefAndGeneratedGlobsAndDetectsConflict(t *test
 	}
 	if gotInput.MergeStatus != source.MergeStatusConflict {
 		t.Fatalf("MergeStatus = %q, want %q", gotInput.MergeStatus, source.MergeStatusConflict)
+	}
+	foundGenerated := false
+	for _, f := range gotInput.Diff.Excluded() {
+		if f.Path == "ds-bot/client.js" && f.ExcludedReason == diff.ExclusionGenerated {
+			foundGenerated = true
+		}
+	}
+	if !foundGenerated {
+		t.Fatalf("expected ds-bot/client.js excluded via GeneratedGlobs, got %+v", gotInput.Diff.Excluded())
 	}
 	if got := sink.Verdict(res.Draft, nil); got != sink.VerdictNeedsDecision {
 		t.Fatalf("sink.Verdict = %q, want %q", got, sink.VerdictNeedsDecision)

@@ -163,7 +163,7 @@ func repoRowChangeKey(name string) string {
 
 func isRepoField(part string) bool {
 	switch part {
-	case "name", "watch", "model", "effort", "intensity", "plan", "timeout", "idle_timeout", "max_lines", "inline_min_severity", "language", "tokens_per_day", "auto_post":
+	case "name", "watch", "model", "effort", "intensity", "plan", "timeout", "idle_timeout", "max_lines", "inline_min_severity", "language", "tokens_per_day", "auto_post", "generated_globs":
 		return true
 	}
 	return false
@@ -232,6 +232,9 @@ func changedRepoFields(before, after []store.RepoConfig) []string {
 		}
 		if !equalBoolPtr(old.AutoPost, repo.AutoPost) {
 			fields = append(fields, prefix+".auto_post")
+		}
+		if !slices.Equal(old.GeneratedGlobs, repo.GeneratedGlobs) {
+			fields = append(fields, prefix+".generated_globs")
 		}
 	}
 	for key := range index {

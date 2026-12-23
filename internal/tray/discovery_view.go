@@ -407,6 +407,9 @@ func (m *Model) repoOverrideSummary(repo store.RepoConfig) string {
 			parts = append(parts, m.Text("repoAutoPostSummaryOff"))
 		}
 	}
+	if len(repo.GeneratedGlobs) > 0 {
+		parts = append(parts, fmt.Sprintf("generated_globs(%d)", len(repo.GeneratedGlobs)))
+	}
 	return strings.Join(parts, " · ")
 }
 

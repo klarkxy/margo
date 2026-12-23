@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -1041,6 +1042,12 @@ func validateConfig(cfg Config) error {
 		if name == "" && (repo.TokensPerDay > 0 || repo.AutoPost != nil) {
 			return fmt.Errorf("repos[%d]: tokens_per_day and auto_post require a GitHub owner/repo name", i)
 		}
+		if err := validateGeneratedGlobs(repo.GeneratedGlobs, fmt.Sprintf("repos[%d].generated_globs", i)); err != nil {
+			return err
+		}
+	}
+	if err := validateGeneratedGlobs(cfg.GeneratedGlobs, "generated_globs"); err != nil {
+		return err
 	}
 	if cfg.IdleTimeout != "" {
 		if d, err := time.ParseDuration(cfg.IdleTimeout); err != nil || d < 0 {
@@ -1090,6 +1097,26 @@ func validateConfig(cfg Config) error {
 		return err
 	}
 	return ValidateProviders(cfg.Providers)
+}
+
+func validateGeneratedGlobs(globs []string, field string) error {
+	for i, raw := range globs {
+		pat := strings.TrimSpace(raw)
+		if pat == "" {
+			return fmt.Errorf("%s[%d]: glob pattern must not be empty", field, i)
+		}
+		norm := strings.TrimPrefix(pathpkg.Clean(filepath.ToSlash(pat)), "./")
+		norm = strings.TrimPrefix(norm, "/")
+		for _, seg := range strings.Split(norm, "/") {
+			if seg == "**" {
+				continue
+			}
+			if _, err := pathpkg.Match(seg, ""); err != nil {
+				return fmt.Errorf("%s[%d]: invalid glob pattern %q: %w", field, i, raw, err)
+			}
+		}
+	}
+	return nil
 }
 
 type DoctorResult struct {

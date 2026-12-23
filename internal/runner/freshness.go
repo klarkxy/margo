@@ -19,9 +19,14 @@ func shortSHA(sha string) string {
 	return sha
 }
 
+func sanitizeInlineText(s string) string {
+	s = strings.NewReplacer("\r", " ", "\n", " ", "`", "'").Replace(strings.TrimSpace(s))
+	return strings.Join(strings.Fields(s), " ")
+}
+
 func targetBaseLabel(input *source.ReviewInput) string {
-	ref := strings.TrimSpace(input.BaseRef)
-	sha := shortSHA(strings.TrimSpace(input.BaseTip))
+	ref := sanitizeInlineText(input.BaseRef)
+	sha := shortSHA(sanitizeInlineText(input.BaseTip))
 	switch {
 	case ref != "" && sha != "":
 		return fmt.Sprintf("`%s` (`%s`)", ref, sha)
@@ -95,6 +100,9 @@ func hasBlockingExclusion(set *diff.Set) bool {
 
 func isNoOpIncremental(ctx context.Context, req PRRequest, input *source.ReviewInput, priors []source.PriorFinding) bool {
 	if req.Target != nil || !req.SkipNoOp || input == nil {
+		return false
+	}
+	if input.MergeStatus == source.MergeStatusConflict {
 		return false
 	}
 	if input.Since == "" || input.Anchor == nil || len(req.Pending) > 0 {

@@ -1179,6 +1179,22 @@ func (b *Book) RecordCoveredHead(k PRKey, head string) error {
 	return t.commit()
 }
 
+func (b *Book) CoveredHeads(k PRKey) map[string]bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	covered := map[string]bool{}
+	doc, ok := b.docs[k]
+	if !ok {
+		return covered
+	}
+	for _, h := range doc.CoveredHeads {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			covered[h] = true
+		}
+	}
+	return covered
+}
+
 func (b *Book) Facts(k PRKey) (tracked, hasPostedDraft bool, reviewedHeads map[string]bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1188,11 +1204,6 @@ func (b *Book) Facts(k PRKey) (tracked, hasPostedDraft bool, reviewedHeads map[s
 		return false, false, reviewedHeads
 	}
 	tracked = doc.Tracked
-	for _, h := range doc.CoveredHeads {
-		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
-			reviewedHeads[h] = true
-		}
-	}
 	for _, d := range doc.Drafts {
 		if d.Reply != nil {
 			continue

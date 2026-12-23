@@ -395,6 +395,15 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 		}
 		return ids[sel-1]
 	}
+	generatedGlobs := slices.Clone(repos[pick(choice.Name)].GeneratedGlobs)
+	if len(generatedGlobs) == 0 {
+		for _, id := range ids {
+			if len(repos[id].GeneratedGlobs) > 0 {
+				generatedGlobs = slices.Clone(repos[id].GeneratedGlobs)
+				break
+			}
+		}
+	}
 	r := store.RepoConfig{
 		Name:              repos[pick(choice.Name)].Name,
 		Model:             repos[pick(choice.Model)].Model,
@@ -408,6 +417,7 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 		MaxLines:          repos[pick(choice.MaxLines)].MaxLines,
 		InlineMinSeverity: repos[pick(choice.InlineMinSeverity)].InlineMinSeverity,
 		AutoPost:          cloneBoolPtr(repos[pick(choice.AutoPost)].AutoPost),
+		GeneratedGlobs:    generatedGlobs,
 	}
 	r.SetWatchMode(repos[pick(choice.Mode)].EffectiveWatchMode())
 	sources := map[string]int{
