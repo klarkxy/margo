@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -74,20 +75,21 @@ const (
 )
 
 type RepoConfig struct {
-	Name              string `json:"name"`
-	Watch             bool   `json:"watch"`
-	WatchMode         string `json:"watch_mode,omitempty"`
-	Model             string `json:"model,omitempty"`
-	Effort            string `json:"effort,omitempty"`
-	Intensity         string `json:"intensity,omitempty"`
-	Plan              string `json:"plan,omitempty"`
-	Timeout           string `json:"timeout,omitempty"`
-	IdleTimeout       string `json:"idle_timeout,omitempty"`
-	MaxLines          int    `json:"max_lines,omitempty"`
-	InlineMinSeverity string `json:"inline_min_severity,omitempty"`
-	Language          string `json:"language,omitempty"`
-	TokensPerDay      int64  `json:"tokens_per_day,omitempty"`
-	AutoPost          *bool  `json:"auto_post,omitempty"`
+	Name              string   `json:"name"`
+	Watch             bool     `json:"watch"`
+	WatchMode         string   `json:"watch_mode,omitempty"`
+	Model             string   `json:"model,omitempty"`
+	Effort            string   `json:"effort,omitempty"`
+	Intensity         string   `json:"intensity,omitempty"`
+	Plan              string   `json:"plan,omitempty"`
+	Timeout           string   `json:"timeout,omitempty"`
+	IdleTimeout       string   `json:"idle_timeout,omitempty"`
+	MaxLines          int      `json:"max_lines,omitempty"`
+	InlineMinSeverity string   `json:"inline_min_severity,omitempty"`
+	Language          string   `json:"language,omitempty"`
+	TokensPerDay      int64    `json:"tokens_per_day,omitempty"`
+	AutoPost          *bool    `json:"auto_post,omitempty"`
+	GeneratedGlobs    []string `json:"generated_globs,omitempty"`
 }
 
 func (r RepoConfig) HasReviewOverrides() bool {
@@ -101,13 +103,17 @@ func (r RepoConfig) HasReviewOverrides() bool {
 		r.InlineMinSeverity != "" ||
 		r.Language != "" ||
 		r.TokensPerDay > 0 ||
-		r.AutoPost != nil
+		r.AutoPost != nil ||
+		len(r.GeneratedGlobs) > 0
 }
 
 func CloneRepoConfig(r RepoConfig) RepoConfig {
 	if r.AutoPost != nil {
 		v := *r.AutoPost
 		r.AutoPost = &v
+	}
+	if r.GeneratedGlobs != nil {
+		r.GeneratedGlobs = slices.Clone(r.GeneratedGlobs)
 	}
 	return r
 }
@@ -131,12 +137,21 @@ func equalBoolPtr(a, b *bool) bool {
 }
 
 func EqualRepoConfig(a, b RepoConfig) bool {
-	if !equalBoolPtr(a.AutoPost, b.AutoPost) {
-		return false
-	}
-	a.AutoPost = nil
-	b.AutoPost = nil
-	return a == b
+	return a.Name == b.Name &&
+		a.Watch == b.Watch &&
+		a.WatchMode == b.WatchMode &&
+		a.Model == b.Model &&
+		a.Effort == b.Effort &&
+		a.Intensity == b.Intensity &&
+		a.Plan == b.Plan &&
+		a.Timeout == b.Timeout &&
+		a.IdleTimeout == b.IdleTimeout &&
+		a.MaxLines == b.MaxLines &&
+		a.InlineMinSeverity == b.InlineMinSeverity &&
+		a.Language == b.Language &&
+		a.TokensPerDay == b.TokensPerDay &&
+		equalBoolPtr(a.AutoPost, b.AutoPost) &&
+		slices.Equal(a.GeneratedGlobs, b.GeneratedGlobs)
 }
 
 // EffectiveWatchMode returns RepoWatchInclude for explicitly polled repos
@@ -398,6 +413,7 @@ type Config struct {
 	Timeout           string                   `json:"timeout,omitempty"`
 	MaxLines          int                      `json:"max_lines,omitempty"`
 	InlineMinSeverity string                   `json:"inline_min_severity,omitempty"`
+	GeneratedGlobs    []string                 `json:"generated_globs,omitempty"`
 	Models            map[string]ModelSettings `json:"models,omitempty"`
 	Pools             map[string]PoolConfig    `json:"pools,omitempty"`
 	Providers         []ProviderConfig         `json:"providers,omitempty"`
@@ -413,6 +429,23 @@ type Config struct {
 
 func (c Config) FollowUpEnabled() bool {
 	return c.Watch.FollowUp == nil || *c.Watch.FollowUp
+}
+
+func GeneratedGlobsFor(cfg Config, repo *RepoConfig) []string {
+	var out []string
+	for _, g := range cfg.GeneratedGlobs {
+		if trimmed := strings.TrimSpace(g); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if repo != nil {
+		for _, g := range repo.GeneratedGlobs {
+			if trimmed := strings.TrimSpace(g); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
 }
 
 func (c Config) EffectiveAutoPost(repoName string) bool {
@@ -1142,6 +1175,12 @@ func validateConfig(cfg Config) error {
 		if name == "" && (repo.TokensPerDay > 0 || repo.AutoPost != nil) {
 			return fmt.Errorf("repos[%d]: tokens_per_day and auto_post require a GitHub owner/repo name", i)
 		}
+		if err := validateGeneratedGlobs(repo.GeneratedGlobs, fmt.Sprintf("repos[%d].generated_globs", i)); err != nil {
+			return err
+		}
+	}
+	if err := validateGeneratedGlobs(cfg.GeneratedGlobs, "generated_globs"); err != nil {
+		return err
 	}
 	if cfg.IdleTimeout != "" {
 		if d, err := time.ParseDuration(cfg.IdleTimeout); err != nil || d < 0 {
@@ -1191,6 +1230,26 @@ func validateConfig(cfg Config) error {
 		return err
 	}
 	return ValidateProviders(cfg.Providers)
+}
+
+func validateGeneratedGlobs(globs []string, field string) error {
+	for i, raw := range globs {
+		pat := strings.TrimSpace(raw)
+		if pat == "" {
+			return fmt.Errorf("%s[%d]: glob pattern must not be empty", field, i)
+		}
+		norm := strings.TrimPrefix(pathpkg.Clean(filepath.ToSlash(pat)), "./")
+		norm = strings.TrimPrefix(norm, "/")
+		for _, seg := range strings.Split(norm, "/") {
+			if seg == "**" {
+				continue
+			}
+			if _, err := pathpkg.Match(seg, ""); err != nil {
+				return fmt.Errorf("%s[%d]: invalid glob pattern %q: %w", field, i, raw, err)
+			}
+		}
+	}
+	return nil
 }
 
 type DoctorResult struct {

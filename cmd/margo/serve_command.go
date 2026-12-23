@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/serve"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -84,6 +86,15 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Paused: %s\n", paused)
 	fmt.Fprintf(stdout, "Running: %d/%d, ready: %d\n", status.Running, status.Concurrency, status.Ready)
+	if w := status.Workers; w != nil {
+		printWorkerSlots(stdout, *w)
+	}
+	hasLiveActivity := status.Running > 0 || (status.Workers != nil && (status.Workers.Active > 0 || status.Workers.Waiting > 0))
+	if hasLiveActivity {
+		if live, err := client.Live(ctx); err == nil {
+			printLiveRuntime(stdout, live)
+		}
+	}
 	if len(status.Attempts) > 0 {
 		fmt.Fprint(stdout, "Attempts:")
 		for _, outcome := range []string{"succeeded", "failed", "timed_out", "stopped", "superseded", "interrupted", "running"} {
@@ -194,5 +205,77 @@ func printDaemonHealth(w io.Writer, health *api.DaemonHealth) {
 			}
 		}
 		fmt.Fprintln(w)
+	}
+}
+
+func printWorkerSlots(w io.Writer, pool review.PoolSnapshot) {
+	line := fmt.Sprintf("Worker slots: %d/%d active", pool.Active, pool.Limit)
+	if pool.Waiting > 0 {
+		line += fmt.Sprintf(", %d waiting", pool.Waiting)
+	}
+	if len(pool.Buckets) > 0 {
+		parts := make([]string, 0, len(pool.Buckets))
+		for _, b := range pool.Buckets {
+			s := fmt.Sprintf("%s %d/%d", b.Model, b.Active, b.Limit)
+			if b.Waiting > 0 {
+				s += fmt.Sprintf(" (+%d waiting)", b.Waiting)
+			}
+			parts = append(parts, s)
+		}
+		line += " (" + strings.Join(parts, ", ") + ")"
+	}
+	fmt.Fprintln(w, line)
+}
+
+func printLiveRuntime(w io.Writer, live api.LiveSnapshot) {
+	now := time.Now()
+	if len(live.PRs) > 0 {
+		fmt.Fprintf(w, "Active PRs (%d/%d):\n", len(live.PRs), live.PRConcurrency)
+		for _, pr := range live.PRs {
+			stage := pr.Stage
+			if stage == "" {
+				stage = "running"
+			}
+			elapsed := ""
+			if !pr.StartedAt.IsZero() && !now.Before(pr.StartedAt) {
+				elapsed = fmt.Sprintf(" %s", now.Sub(pr.StartedAt).Truncate(time.Second))
+			}
+			workers := ""
+			if pr.TotalWorkers > 0 {
+				workers = fmt.Sprintf(" [workers: %d active", pr.ActiveWorkers)
+				if pr.WaitingWorkers > 0 {
+					workers += fmt.Sprintf(", %d waiting", pr.WaitingWorkers)
+				}
+				workers += "]"
+			}
+			fmt.Fprintf(w, "  %s [%s]%s%s\n", pr.PR, stage, elapsed, workers)
+		}
+	}
+	var activeWorkers []review.LiveWorker
+	for _, worker := range live.Workers {
+		if !worker.State.Terminal() {
+			activeWorkers = append(activeWorkers, worker)
+		}
+	}
+	if len(activeWorkers) > 0 {
+		fmt.Fprintf(w, "Active workers (%d):\n", len(activeWorkers))
+		for _, worker := range activeWorkers {
+			role := worker.Name
+			if worker.Label != "" {
+				role += " (" + worker.Label + ")"
+			}
+			model := worker.Model
+			if worker.Spilled && model != "" {
+				model += " overflow"
+			}
+			detail := string(worker.State)
+			if worker.Turn > 0 {
+				detail += fmt.Sprintf(" turn %d", worker.Turn)
+			}
+			if worker.LastActivity != "" {
+				detail += " - " + worker.LastActivity
+			}
+			fmt.Fprintf(w, "  %s %s [%s] %s\n", worker.PR, role, model, detail)
+		}
 	}
 }

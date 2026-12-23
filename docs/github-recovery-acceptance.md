@@ -22,7 +22,7 @@
 
 - **读取分类与节奏队列（`internal/gh`）**
   - `read_failure.go`：将读取错误归类为 `server`、`rate_limit`、`timeout`、`transport`、`permission`、`canceled`、`other`，提取最早可重试时间 `RetryAt`（尊重响应时间戳锚定的 `Retry-After` 与 `X-RateLimit-Reset`）。
-  - `scheduler.go`（`ReadScheduler`）：按 `(host, identity)` 维护后台只读队列，默认串行（在途上限 1、相邻启动间隔 1s），按 `ReadPoll`、`ReadInteractive`、`ReadPrepare`、`ReadCI` 轮转调度，`ReadFollowup` 仅在常规队列为空时运行。保留 `X-RateLimit-Remaining <= 10` 的主限流缓冲，并将二级限流冷却跨资源生效。
+  - `scheduler.go`（`ReadScheduler`）：按 `(host, identity)` 维护后台只读队列，默认串行（在途上限 1、相邻启动间隔 1s）。`ReadInteractive` 优先于常规轮转队列（`ReadPoll`、`ReadPrepare`、`ReadCI`），连续授予 4 次后向非空常规队列让出 1 次以防饥饿；`ReadFollowup` 仅在所有更高队列为空时运行。保留 `X-RateLimit-Remaining <= 10` 的主限流缓冲，并将二级限流冷却跨资源生效。
 - **冷却与恢复探测（`internal/policy`）**
   - `github_read.go`（`GitHubReadGate`）：按 `(host, identity, repo, operation)` 维护仓库级冷却与跨仓共享冷却。1 分钟内连续 3 次跨至少 2 个仓库的 5xx 自动升级为共享冷却；到期后仅发放单一排他探测租约（`Probe`），需连续两次成功确认才解除冷却。`WithDiscoveryReads` 允许发现轮次借用同一排他槽位寻找新候选；只有与原故障相同操作的成功探测（`canConfirm`，或限流类冷却）才能确认恢复，身份验证或仓库枚举等其他读取不能替 `list_pulls` 解除共享冷却。
 - **发现、扫描与单条核验（`internal/watch`）**

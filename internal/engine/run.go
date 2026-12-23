@@ -223,7 +223,6 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		e.logf("recover retry batches: %v", err)
 		readiness = "recovery_failed"
 	}
-	e.restoreDeferredPublications()
 
 	settings, err := e.store.LoadSettings()
 	if err != nil {
@@ -254,6 +253,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	}
 
 	e.reloadConfig()
+	e.restoreDeferredPublications()
 
 	if readiness != "recovery_failed" && e.publisher != nil {
 		for _, draftID := range e.book.PendingIntents() {

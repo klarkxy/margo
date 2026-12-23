@@ -24,16 +24,17 @@ type slotRequest struct {
 type PoolLane struct {
 	owner     *WorkerPool
 	active    int
+	urgent    bool
 	endpoints []string
 }
+
+type poolLane = PoolLane
 
 // BelongsTo reports whether lane was reserved from p so review.Run never shares
 // mutable lane counters across two distinct WorkerPool instances.
 func (l *PoolLane) BelongsTo(p *WorkerPool) bool {
 	return l != nil && p != nil && l.owner == p
 }
-
-type poolLane = PoolLane
 
 type poolLaneKey struct{}
 
@@ -63,16 +64,17 @@ type poolWaiter struct {
 }
 
 type WorkerPool struct {
-	mu          sync.Mutex
-	globalLimit int
-	keyFor      func(endpoint string) string
-	limitFor    func(endpoint string) int
-	onAvailable func()
-	inUse       map[string]int
-	total       int
-	lanes       map[*PoolLane]struct{}
-	waiters     []*poolWaiter
-	seq         uint64
+	mu             sync.Mutex
+	globalLimit    int
+	defaultBuckets []string
+	keyFor         func(endpoint string) string
+	limitFor       func(endpoint string) int
+	onAvailable    func()
+	inUse          map[string]int
+	total          int
+	lanes          map[*PoolLane]struct{}
+	waiters        []*poolWaiter
+	seq            uint64
 }
 
 func NewWorkerPool(limit int) *WorkerPool {
@@ -110,6 +112,25 @@ func (p *WorkerPool) SetPolicy(globalLimit int, keyFor func(endpoint string) str
 	if notify && cb != nil {
 		cb()
 	}
+}
+
+func (p *WorkerPool) SetDefaultBuckets(buckets []string) {
+	p.mu.Lock()
+	p.defaultBuckets = append([]string(nil), buckets...)
+	p.mu.Unlock()
+}
+
+func (p *WorkerPool) SetLaneUrgent(lane *PoolLane, urgent bool) {
+	if lane == nil || !urgent {
+		return
+	}
+	if p == nil {
+		lane.urgent = true
+		return
+	}
+	p.mu.Lock()
+	lane.urgent = true
+	p.mu.Unlock()
 }
 
 func (p *WorkerPool) bucketLocked(endpoint string) string {
@@ -190,9 +211,6 @@ func (p *WorkerPool) canReserveLaneLocked(endpoints []string) bool {
 			return true
 		}
 	}
-	// Exact bipartite matching between finite-only idle lanes and remaining
-	// per-bucket slots (rem[b] = max(0, limit(b) - inUse[b])).
-	// Incoming is admissible iff adding it increases maximum matching size by 1.
 	rem := map[string]int{}
 	addBucket := func(b string) {
 		if _, ok := rem[b]; ok {
@@ -246,9 +264,6 @@ func (p *WorkerPool) canReserveLaneLocked(endpoints []string) bool {
 			existing = append(existing, choices)
 		}
 	}
-	// Expand each bucket with rem[b] > 0 into rem[b] discrete slots and run
-	// Kuhn's augmenting-path matching. Existing lanes are matched first; if an
-	// augmenting path exists for incoming, it fits without displacing them.
 	slotOwner := make([]int, 0)
 	bucketSlots := make(map[string][]int, len(rem))
 	for b, n := range rem {
@@ -282,8 +297,7 @@ func (p *WorkerPool) canReserveLaneLocked(endpoints []string) bool {
 }
 
 // HasModelCapacity reports whether endpoint currently has free per-model
-// capacity (ignoring global worker saturation). Used by round-robin pools to
-// prefer a healthy member whose per-model cap is not full.
+// capacity (ignoring global worker saturation).
 func (p *WorkerPool) HasModelCapacity(endpoint string) bool {
 	if p == nil {
 		return true
@@ -490,6 +504,9 @@ func (p *WorkerPool) pickLocked(overflow bool) (*poolWaiter, string) {
 }
 
 func waiterBefore(a, b *poolWaiter) bool {
+	if a.req.lane.urgent != b.req.lane.urgent {
+		return a.req.lane.urgent
+	}
 	if a.req.priority != b.req.priority {
 		return a.req.priority < b.req.priority
 	}
@@ -515,4 +532,85 @@ func (p *WorkerPool) Limit() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.globalLimit
+}
+
+type PoolBucketSnapshot struct {
+	Model   string `json:"model"`
+	Active  int    `json:"active"`
+	Waiting int    `json:"waiting"`
+	Limit   int    `json:"limit"`
+}
+
+type PoolSnapshot struct {
+	Active  int                  `json:"active"`
+	Waiting int                  `json:"waiting"`
+	Limit   int                  `json:"limit"`
+	Buckets []PoolBucketSnapshot `json:"buckets,omitempty"`
+}
+
+func (p *WorkerPool) anyDefaultBucketSeenLocked(seen map[string]bool) bool {
+	for _, db := range p.defaultBuckets {
+		if seen[p.bucketLocked(db)] {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *WorkerPool) Snapshot() PoolSnapshot {
+	if p == nil {
+		return PoolSnapshot{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	byBucket := map[string]*PoolBucketSnapshot{}
+	seen := map[string]bool{}
+	ensure := func(bucket string) *PoolBucketSnapshot {
+		seen[bucket] = true
+		if b, ok := byBucket[bucket]; ok {
+			return b
+		}
+		b := &PoolBucketSnapshot{
+			Model: bucket,
+			Limit: p.modelLimitLocked(bucket),
+		}
+		byBucket[bucket] = b
+		return b
+	}
+	for bucket, active := range p.inUse {
+		if active <= 0 {
+			continue
+		}
+		b := ensure(bucket)
+		b.Active = active
+	}
+	for _, w := range p.waiters {
+		bucket := p.bucketLocked(w.req.home)
+		b := ensure(bucket)
+		b.Waiting++
+	}
+	if p.anyDefaultBucketSeenLocked(seen) {
+		for _, db := range p.defaultBuckets {
+			ensure(p.bucketLocked(db))
+		}
+	}
+	buckets := make([]PoolBucketSnapshot, 0, len(byBucket))
+	for _, b := range byBucket {
+		buckets = append(buckets, *b)
+	}
+	slices.SortFunc(buckets, func(a, b PoolBucketSnapshot) int {
+		if a.Model < b.Model {
+			return -1
+		}
+		if a.Model > b.Model {
+			return 1
+		}
+		return 0
+	})
+	return PoolSnapshot{
+		Active:  p.total,
+		Waiting: len(p.waiters),
+		Limit:   p.globalLimit,
+		Buckets: buckets,
+	}
 }

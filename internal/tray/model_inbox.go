@@ -57,7 +57,7 @@ func draftOriginFor(attempt engine.AttemptView, summary store.DraftSummary) draf
 	if publishPosted(attempt) {
 		return draftOriginUnknown
 	}
-	if attempt.Trigger != policy.TriggerWatch {
+	if attempt.Trigger != policy.TriggerWatch && attempt.Trigger != "recheck" {
 		return draftOriginManual
 	}
 	if publishFailed(attempt) {
@@ -70,6 +70,22 @@ func draftOriginFor(attempt engine.AttemptView, summary store.DraftSummary) draf
 		return draftOriginIncomplete
 	}
 	return draftOriginNotPosted
+}
+
+func draftOriginForSummary(summary store.DraftSummary) draftOrigin {
+	if summary.Trigger == "" {
+		return draftOriginUnknown
+	}
+	attempt := engine.AttemptView{Trigger: policy.Trigger(summary.Trigger)}
+	if summary.PublishStatus != "" || summary.PublishReason != "" || summary.PublishError != "" || len(summary.PublishWarnings) > 0 {
+		attempt.Publish = &state.Publication{
+			Status:   summary.PublishStatus,
+			Reason:   summary.PublishReason,
+			Error:    summary.PublishError,
+			Warnings: summary.PublishWarnings,
+		}
+	}
+	return draftOriginFor(attempt, summary)
 }
 
 func (m *Model) draftOriginLabel(origin draftOrigin) string {
@@ -356,6 +372,9 @@ func (m *Model) groupsFor(attempts []engine.AttemptView, prs []engine.PRView, dr
 					item.DraftOrigin = draftOriginFor(attempt, item.Summary)
 					break
 				}
+			}
+			if item.DraftOrigin == draftOriginUnknown {
+				item.DraftOrigin = draftOriginForSummary(item.Summary)
 			}
 		}
 		if len(item.Attempts) > maxTrackedHistoryAttempts {

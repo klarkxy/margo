@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/engine/enginetest"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -169,4 +172,49 @@ func TestPendingDraftETagTracksMembershipAndPosting(t *testing.T) {
 	}
 	etag = get(etag, http.StatusOK, 0, false)
 	get(etag, http.StatusNotModified, 0, false)
+}
+
+func TestPendingDraftsEnrichPublicationFromEngineAttempts(t *testing.T) {
+	f := newAPIFixtureOpts(t, enginetest.Options{NoAutoStart: true}, stubRepoInfo{access: []gh.RepoAccess{}})
+	book := f.harness.Book
+	d := store.Draft{
+		Owner: "o", Repo: "r", Number: 9, HeadSHA: strings.Repeat("b", 40),
+		CreatedAt: time.Date(2025, 1, 5, 12, 0, 0, 0, time.UTC), Status: store.DraftOpen,
+	}
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	id := "0000000000001e111"
+	now := f.harness.Clock.Now()
+	for _, ev := range []state.AttemptEvent{
+		{Ev: state.EvStarted, ID: id, At: now.Add(-2 * time.Minute), PR: "o/r#9", Head: d.HeadSHA, Trigger: "watch"},
+		{Ev: state.EvFinished, ID: id, At: now.Add(-time.Minute), Head: d.HeadSHA, Outcome: state.OutcomeSucceeded, DraftID: d.ID},
+		{Ev: state.EvPublished, ID: id, At: now.Add(-time.Minute), DraftID: d.ID, Publish: &state.Publication{
+			Status: "skipped", Reason: "account_unverified", Warnings: []string{"manual confirmation needed"},
+		}},
+	} {
+		if err := f.harness.Store.AppendAttempt(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Before the engine starts its event loop, /api/pending-drafts must return
+	// immediately without blocking on the actor.
+	beforeStart, err := client.PendingDraftsPaged(context.Background(), 10, "")
+	if err != nil || len(beforeStart.Drafts) != 1 || beforeStart.Drafts[0].Trigger != "" {
+		t.Fatalf("pending drafts before start = %+v, err = %v", beforeStart, err)
+	}
+	f.harness.Start()
+	f.harness.Barrier()
+	page, err := client.PendingDraftsPaged(context.Background(), 10, "")
+	if err != nil || len(page.Drafts) != 1 {
+		t.Fatalf("pending drafts = %+v, err = %v", page, err)
+	}
+	got := page.Drafts[0]
+	if got.Trigger != "watch" || got.PublishStatus != "skipped" || got.PublishReason != "account_unverified" || len(got.PublishWarnings) != 1 {
+		t.Fatalf("enriched DraftSummary = %+v, want watch/skipped/account_unverified", got)
+	}
 }

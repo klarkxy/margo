@@ -43,6 +43,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		PR:                 pr.key,
 		Head:               head,
 		Trigger:            d.Trigger,
+		Priority:           target == nil && e.isPriorityDecision(pr, d),
 		Retry:              d.Retry,
 		RequestID:          d.RequestID,
 		Params:             d.Params,
@@ -242,6 +243,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if head == "" && result.Draft != nil {
 		head = result.Draft.HeadSHA
 	}
+	if head == "" && result.Pull != nil {
+		head = result.Pull.HeadSHA
+	}
 	userCanceled := ra.cause == causeUserCanceled
 	stale := ra.awaitingHandoff && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
 	suppressPost := ra.awaitingHandoff && (stale || ra.cause == causeUserCanceled || ra.cause == causeSuperseded || ra.cause == causeStopped)
@@ -428,7 +432,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}()
 	}
 
-	if outcome == state.OutcomeSucceeded && draftID != "" {
+	if outcome == state.OutcomeSucceeded && result.SkippedNoOp && draftID == "" {
+		if err := e.book.RecordCoveredHead(key, head); err != nil {
+			e.logf("record covered head %s: %v", key, err)
+		}
+		e.recordPublication(pr, id, "", state.Publication{
+			Status:   "skipped",
+			Reason:   string(policy.ReasonAlreadyReviewed),
+			Warnings: []string{"Skipped no-op incremental review: 0 PR files changed since the last published review."},
+		})
+	} else if outcome == state.OutcomeSucceeded && draftID != "" {
 		incomplete := result.Draft != nil && result.Draft.IsIncomplete()
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), ra.attempt.Trigger)
 		switch {
@@ -551,6 +564,9 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 				e.settleAutoPost(pr, attemptID, draftID, head, trigger, *refused, publication)
 			default:
 				e.recordPublication(pr, attemptID, draftID, publication)
+				if publication.Status == "skipped" {
+					e.markObsoleteDraftStale(draftID, publication.Reason)
+				}
 				if publication.Status == "failed" && version == e.pullVersion(key) && needsVerification(publication.Error) {
 					pr.requireVerification("publication_unverified")
 				}

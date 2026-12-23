@@ -414,3 +414,39 @@ func TestWorkerPoolMixedCandidateLaneMatching(t *testing.T) {
 	}
 	p.ReleaseLane(l)
 }
+
+func TestWorkerPoolUrgentLaneJumpsBackgroundWaiters(t *testing.T) {
+	p := NewWorkerPool(1)
+	ctx := context.Background()
+	holder := &poolLane{}
+	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: holder, home: "m"}))
+
+	bgCritical := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, priority: priorityCritical, home: "m"})
+	waitQueued(t, p, 1)
+	bgFanout := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, priority: priorityFanout, home: "m"})
+	waitQueued(t, p, 2)
+
+	urgentLane := &poolLane{urgent: true}
+	urgentFanout := acquireAsync(p, ctx, slotRequest{lane: urgentLane, priority: priorityFanout, home: "m"})
+	waitQueued(t, p, 3)
+	urgentCritical := acquireAsync(p, ctx, slotRequest{lane: &poolLane{urgent: true}, priority: priorityCritical, home: "m"})
+	waitQueued(t, p, 4)
+
+	// Urgent critical goes first, then urgent fanout, before any background stage.
+	p.release(holder, "m")
+	mustGrant(t, urgentCritical)
+	mustWait(t, urgentFanout)
+	mustWait(t, bgCritical)
+
+	p.release(&poolLane{urgent: true}, "m")
+	mustGrant(t, urgentFanout)
+	mustWait(t, bgCritical)
+
+	p.release(urgentLane, "m")
+	mustGrant(t, bgCritical)
+	mustWait(t, bgFanout)
+
+	p.release(&poolLane{}, "m")
+	mustGrant(t, bgFanout)
+	p.release(&poolLane{}, "m")
+}

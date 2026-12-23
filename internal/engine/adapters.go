@@ -25,6 +25,7 @@ type RunnerExecutor struct {
 	NewGitHub         func(context.Context, string) (*gh.Client, error)
 	Book              *state.Book
 	Pool              *review.WorkerPool
+	Live              *review.LiveTracker
 	Checkpoints       *review.CheckpointStore
 	Sampler           *perf.Sampler
 	Logf              func(format string, args ...any)
@@ -63,6 +64,8 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		GitHub:            x.githubClient(),
 		NewGitHub:         x.NewGitHub,
 		Pool:              x.Pool,
+		Live:              x.Live,
+		AttemptID:         a.ID,
 		Checkpoints:       x.Checkpoints,
 		RetriesRemaining:  retriesRemaining,
 		Tracker:           progressTracker{progress: progress},
@@ -77,13 +80,14 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		Me: a.Me, ReviewersKnown: a.ReviewersKnown, RequestedReviewers: a.RequestedReviewers, HasPostedDraft: a.HasPostedDraft, HasPostedDraftKnown: true,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
-		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
+		Fresh: a.Params.Fresh && a.Retry == 0, Priority: a.Priority, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
 	}
 	if err := checks.prepare(ctx, &req, target); err != nil {
 		return ExecResult{Err: err, PRUnverified: true}
 	}
 	req.ExpectedHead = a.ExpectedHead
 	req.MaxLines = requestMaxLines(cfg, a)
+	req.SkipNoOp = a.Trigger == policy.TriggerWatch
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
 		closedRequests: checks.closed,
@@ -97,12 +101,13 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		ClosedPR:       result.ClosedPR,
 		PRUnverified:   result.PRUnverified,
 		Pull:           result.Pull,
+		SkippedNoOp:    result.SkippedNoOp,
 		Err:            err,
 	}
 	if target != nil {
 		out.RecheckInput = req.Pending
 	}
-	if err == nil && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
+	if err == nil && !result.SkippedNoOp && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
 		draft := result.Draft
 		out.Draft = &draft
 		out.RecheckInput = append([]followup.Recheck{}, result.RecheckInput...)
@@ -286,6 +291,8 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 			return state.Publication{Status: "skipped", Reason: string(policy.ReasonClosed)}
 		case strings.Contains(text, "draft is stale"):
 			return state.Publication{Status: "skipped", Reason: ReasonHeadChanged}
+		case strings.Contains(text, "moved or renamed"):
+			return state.Publication{Status: "skipped", Reason: ReasonRepoMoved}
 		}
 	}
 	if err != nil {

@@ -148,6 +148,7 @@ func (e *Engine) indexDraft(view *AttemptView) {
 		}
 		if prior := e.lastByDraft[view.DraftID]; prior == "" || position > e.attemptPositions[prior] {
 			e.lastByDraft[view.DraftID] = view.ID
+			e.draftMetaRev.Add(1)
 		}
 	}
 }

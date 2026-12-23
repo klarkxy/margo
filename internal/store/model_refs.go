@@ -197,3 +197,27 @@ func CanonicalModelEndpoint(cfg Config, selection string) string {
 	}
 	return modelID
 }
+
+// DefaultWorkerBuckets returns the canonical model buckets belonging to the
+// configured default model pool when overflow is enabled.
+func DefaultWorkerBuckets(cfg Config) []string {
+	sel := strings.TrimSpace(cfg.Model)
+	if sel == "" {
+		return nil
+	}
+	members, poolCfg, _, err := ExpandModelCandidates(cfg, sel)
+	if err != nil || len(members) <= 1 || poolCfg == nil || !poolCfg.Overflow {
+		return nil
+	}
+	seen := make(map[string]bool, len(members))
+	out := make([]string, 0, len(members))
+	for _, member := range members {
+		canon := CanonicalModelEndpoint(cfg, member)
+		if canon == "" || seen[canon] {
+			continue
+		}
+		seen[canon] = true
+		out = append(out, canon)
+	}
+	return out
+}

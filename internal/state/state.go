@@ -141,6 +141,7 @@ type FindingEntry struct {
 
 type PRDoc struct {
 	CanceledHead           string                  `json:"canceled_head,omitempty"`
+	CoveredHeads           []string                `json:"covered_heads,omitempty"`
 	Key                    PRKey                   `json:"-"`
 	Repo                   string                  `json:"repo"`
 	Number                 int                     `json:"number"`
