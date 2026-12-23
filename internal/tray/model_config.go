@@ -24,39 +24,39 @@ type configForm struct {
 	// Deleting text is an unfinished edit, not a request to restore defaults.
 	emptyLimits map[string]bool
 
-	Model                string
-	EffortIdx            int
-	LangIdx              int
-	PlanIdx              int
-	IntensityIdx         int
-	InlineMinSeverityIdx int
-	Concurrency          string
-	IdleTimeout          string
-	Timeout              string
-	MaxLines             string
-	WatchInterval        string
-	WatchWhoIdx          int
-	WatchAuthors         string
-	UseDefaultAuthors    bool // explicit mode choice, independent of reversible chip edits
-	ConfirmRoleRepair    bool
-	ConfirmOwnerRepair   bool
-	WatchOwners          string
-	WatchDebounce        string
-	WatchTimeout         string
-	WatchAutoPost        bool
-	WatchWaitForChecks   bool
-	LimitPerHour         string
-	LimitPerDay          string
-	LimitTokensPerDay    string
-	LogsKeepDays         string
-	LabelApproved        string
-	LabelChanges         string
-	LabelDecision        string
-	LabelReReview        string
-	LabelReviewer        string
-	Repos                []store.RepoConfig
-	RepoTokenInputs      map[string]string
-	RepoMaxLinesInputs   map[string]string
+	Model                  string
+	EffortIdx              int
+	LangIdx                int
+	PlanIdx                int
+	IntensityIdx           int
+	InlineMinSeverityIdx   int
+	Concurrency            string
+	IdleTimeout            string
+	Timeout                string
+	MaxLines               string
+	WatchInterval          string
+	WatchWhoIdx            int
+	WatchAuthors           string
+	UseDefaultAuthors      bool // explicit mode choice, independent of reversible chip edits
+	ConfirmRoleRepair      bool
+	ConfirmOwnerRepair     bool
+	WatchOwners            string
+	WatchDebounce          string
+	WatchTimeout           string
+	WatchAutoPost          bool
+	WatchWaitForChecks     bool
+	LimitPerHour           string
+	LimitPerDay            string
+	LimitTokensPerDay      string
+	LogsKeepDays           string
+	LabelApproved          string
+	LabelChanges           string
+	LabelDecision          string
+	LabelReReview          string
+	LabelReviewer          string
+	Repos                  []store.RepoConfig
+	RepoTokenInputs        map[string]string
+	RepoMaxLinesInputs     map[string]string
 	Providers              []store.ProviderConfig
 	People                 []store.PersonConfig
 	Models                 map[string]store.ModelSettings
@@ -77,12 +77,12 @@ type configForm struct {
 	NewPoolOverflow        bool
 	NewPoolMember          string
 	NewPoolMembers         []string
-	NewRouteName         string
-	NewRouteRepos        string
-	NewRouteAuthors      string
-	NewRouteModel        string
-	NewRouteIntensity    string
-	NewRouteEffort       string
+	NewRouteName           string
+	NewRouteRepos          string
+	NewRouteAuthors        string
+	NewRouteModel          string
+	NewRouteIntensity      string
+	NewRouteEffort         string
 }
 
 var (
