@@ -48,7 +48,7 @@ func runPR(args []string) int {
 func runPRContext(parent context.Context, args []string) int {
 	fs := flag.NewFlagSet("pr", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	backend := snapshotFlag(fs)
+	backend := fsFlag(fs)
 	verbose := fs.Bool("v", false, "verbose output")
 	asJSON := fs.Bool("json", false, "write JSON")
 	modelFlag := fs.String("model", "", "model id")
@@ -59,11 +59,11 @@ func runPRContext(parent context.Context, args []string) int {
 	queue := fs.Bool("queue", false, "queue review in margo serve and exit")
 	full := fs.Bool("full", false, "force a full review")
 	fresh := fs.Bool("fresh", false, "ignore any saved review checkpoint and start from scratch")
-	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"model": true, "effort": true, "plan": true, "timeout": true, "intensity": true, "snapshot-backend": true})); err != nil {
+	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"model": true, "effort": true, "plan": true, "timeout": true, "intensity": true, "fs": true})); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--snapshot-backend BACKEND] [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh] [--queue] [-v]")
+		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--fs BACKEND] [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh] [--queue] [-v]")
 		return 2
 	}
 	ref := fs.Arg(0)
@@ -73,7 +73,7 @@ func runPRContext(parent context.Context, args []string) int {
 		return 2
 	}
 	if *queue && *backend == "layerfs-strict" {
-		fmt.Fprintln(os.Stderr, "--snapshot-backend=layerfs-strict cannot be used with --queue")
+		fmt.Fprintln(os.Stderr, "--fs=layerfs-strict cannot be used with --queue")
 		return 2
 	}
 	cfg, err := store.LoadConfig()
@@ -85,17 +85,17 @@ func runPRContext(parent context.Context, args []string) int {
 		Owner: owner, Repo: repo, Number: number,
 		Me:    strings.TrimSpace(cfg.GitHub.User),
 		Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag,
-		Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, SnapshotBackend: *backend,
+		Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, FSBackend: *backend,
 	}
 	if err := runner.ValidatePRRequest(cfg, req); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}
-	params := state.ReviewParams{Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, SnapshotBackend: *backend}
+	params := state.ReviewParams{Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, FSBackend: *backend}
 
 	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if req.SnapshotBackend == "layerfs-strict" {
+	if req.FSBackend == "layerfs-strict" {
 		gitx.SetGitHubUser(cfg.GitHub.User)
 		// Populate HasPostedDraft from the running service (per-PR view) or
 		// read-only local PR state so who: requested rules stay accurate beyond

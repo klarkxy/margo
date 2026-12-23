@@ -404,17 +404,19 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 	if _, _, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Intensity: "bogus"}, ""); err == nil {
 		t.Fatal("bad effort accepted")
 	}
-	if _, _, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{SnapshotBackend: "bogus"}, ""); err == nil {
-		t.Fatal("invalid snapshot backend accepted")
+	for _, invalid := range []string{"bogus", "auto", "worktree"} {
+		if _, _, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{FSBackend: invalid}, ""); err == nil {
+			t.Fatalf("invalid fs backend %q accepted", invalid)
+		}
 	}
 	for _, via := range []string{"", "cli", "tray"} {
-		_, _, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{SnapshotBackend: "layerfs-strict"}, via)
+		_, _, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{FSBackend: "layerfs-strict"}, via)
 		var apiErr *Error
 		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest {
 			t.Fatalf("strict backend via %q: want HTTP 400, got %v", via, err)
 		}
 	}
-	key, id, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Fresh: true, SnapshotBackend: "layerfs"}, "")
+	key, id, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Fresh: true, FSBackend: "layerfs"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,13 +427,22 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 		t.Fatal("manual request did not start immediately")
 	}
 	attempt := f.harness.AwaitStarted()
-	if attempt.Params.SnapshotBackend != "layerfs" {
-		t.Fatal("lost snapshot override")
+	if attempt.Params.FSBackend != "layerfs" {
+		t.Fatal("lost fs backend override")
 	}
 	if attempt.ID != id || !attempt.Params.Fresh {
 		t.Fatalf("returned %q, started %q, fresh=%v", id, attempt.ID, attempt.Params.Fresh)
 	}
 	f.harness.FinishAndWait(id, engine.ExecResult{})
+	if _, gitTreeID, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{FSBackend: "git-tree"}, ""); err != nil {
+		t.Fatalf("git-tree backend rejected: %v", err)
+	} else {
+		gtAttempt := f.harness.AwaitStarted()
+		if gtAttempt.Params.FSBackend != "git-tree" {
+			t.Fatalf("got fs backend %q, want git-tree", gtAttempt.Params.FSBackend)
+		}
+		f.harness.FinishAndWait(gitTreeID, engine.ExecResult{})
+	}
 	if err := client.CancelReview(ctx, "o/r#1"); err != nil {
 		t.Fatal(err)
 	}

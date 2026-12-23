@@ -166,10 +166,10 @@ func TestPRStrictReadsTrackedPostedFactsWithoutMutatingState(t *testing.T) {
 	}
 	t.Cleanup(func() { prepareLocalPR = origPrepare })
 
-	if code := runPRContext(t.Context(), []string{"o/r#1", "--snapshot-backend", "layerfs-strict"}); code != 0 {
+	if code := runPRContext(t.Context(), []string{"o/r#1", "--fs", "layerfs-strict"}); code != 0 {
 		t.Fatalf("strict PR #1 exit = %d", code)
 	}
-	if code := runPRContext(t.Context(), []string{"o/r#2", "--snapshot-backend", "layerfs-strict"}); code != 0 {
+	if code := runPRContext(t.Context(), []string{"o/r#2", "--fs", "layerfs-strict"}); code != 0 {
 		t.Fatalf("strict PR #2 exit = %d", code)
 	}
 	if len(captured) != 2 {
