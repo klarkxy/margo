@@ -366,6 +366,7 @@ type WatchSettings struct {
 	MaxJobs       int
 	JobTimeout    time.Duration
 	WaitForChecks bool
+	FollowUp      bool
 	PerHour       int
 	PerDay        int
 	TokensPerDay  int64
@@ -388,6 +389,7 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 		MaxJobs:       defaultMaxJobs,
 		JobTimeout:    45 * time.Minute,
 		WaitForChecks: true,
+		FollowUp:      true,
 		PerHour:       3,
 		PerDay:        20,
 		KeepDays:      14,
@@ -428,6 +430,9 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 	}
 	if cfg.Watch.WaitForChecks != nil {
 		settings.WaitForChecks = *cfg.Watch.WaitForChecks
+	}
+	if cfg.Watch.FollowUp != nil {
+		settings.FollowUp = *cfg.Watch.FollowUp
 	}
 	if cfg.Watch.JobTimeout != "" {
 		if settings.JobTimeout, err = parseRunDuration(cfg.Watch.JobTimeout, "watch.job_timeout"); err != nil || settings.JobTimeout <= 0 {
