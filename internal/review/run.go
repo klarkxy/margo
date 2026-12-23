@@ -54,8 +54,10 @@ type Options struct {
 	PTCSession               *PTCSession
 	executor                 ptcExecutor
 
-	lane      *poolLane
-	sessionID string
+	lane           *poolLane
+	sessionID      string
+	checklists     *checklistSnapshot
+	surveyTaskText string
 }
 
 type Failure struct {
@@ -253,7 +255,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.UsageByAgent[name] = usage
 		}, nil)
 		result.Agents = []AgentReport{out.report}
-		result.Warnings = truncationWarnings(result.Agents)
+		result.Warnings = append(append([]string(nil), opts.Input.ChecklistWarnings...), truncationWarnings(result.Agents)...)
 		result.Rechecks = out.rechecks
 		result.Duration = time.Since(started)
 		result.TimedOut = budgetFired()
@@ -270,9 +272,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if status.Enabled {
 		common.System += "\n\n" + template("ptc.md")
 	}
-	checklistResolver := NewChecklistResolver(opts.Input, opts.DisableBuiltInChecklists)
-	checklistCap := effectiveChecklistByteCap(opts.ChecklistByteCap)
-	groups, droppedGroups := reviewGroupsWithChecklists(opts.Input.Diff.Reviewed(), common, opts.MaxGroups, checklistResolver, checklistCap)
+	opts.checklists = newChecklistSnapshot(ctx, opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap)
+	groups, droppedGroups := reviewGroupsWithSnapshot(opts.Input.Diff.Reviewed(), common, opts.MaxGroups, opts.Language, opts.checklists)
 	fastPath := shouldUseFastPath(opts, common)
 	if fastPath && len(groups) > 1 {
 		var items []plan.Item
@@ -281,7 +282,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 		groups = []plan.Group{{Index: 1, Items: items}}
 	}
-	fingerprint := ComputeInputFingerprint(common, opts, groups, fastPath)
+	if opts.Plan == "survey" && common.FullDiff && !fastPath {
+		opts.surveyTaskText = surveyTaskForOpts(common, opts, opts.checklists)
+	}
+	fingerprint := computeInputFingerprintWithSnapshot(common, opts, groups, fastPath, opts.checklists)
 	// Parallel changes often have identical repository rules. Route the
 	// whole review (including resumed turns) by its stable input identity.
 	opts.sessionID = fingerprint[:32]
@@ -399,7 +403,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var surveyRes agent.Result
 		var surveyReport AgentReport
 		var surveyRestored bool
-		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, surveyTaskForOpts(common, opts)); surveyRestored {
+		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.surveyTaskText); surveyRestored {
 			result.Agents = append(result.Agents, surveyReport)
 		} else {
 			progress("survey")
@@ -407,7 +411,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.Agents = append(result.Agents, surveyReport)
 			if err == nil {
 				surveyRes.Messages = markLastPartCache(surveyRes.Messages)
-				cp.recordSurveyDone(surveyRes, surveyReport)
+				cp.recordSurveyDone(surveyRes, surveyReport, opts.surveyTaskText)
 			}
 		}
 		if err != nil {
@@ -545,7 +549,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.Agents = append(result.Agents, report)
 		}
 	}
-	result.Warnings = truncationWarnings(result.Agents)
+	result.Warnings = append(append([]string(nil), opts.Input.ChecklistWarnings...), truncationWarnings(result.Agents)...)
 	writeFailures := func() {
 		if len(result.Failures) > 0 || artifacts.Debug {
 			_ = artifacts.WriteJSON("failures.json", result.Failures)
@@ -1079,7 +1083,11 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		Resume:                        resume,
 		OnCheckpoint:                  onCheckpoint,
 	}
-	res, err := opts.runAgent(ctx, cp, "survey", opts.Client, cfg, surveyInitialParts(common, surveyTaskForOpts(common, opts)))
+	taskText := opts.surveyTaskText
+	if taskText == "" {
+		taskText = surveyTaskForOpts(common, opts, opts.checklists)
+	}
+	res, err := opts.runAgent(ctx, cp, "survey", opts.Client, cfg, surveyInitialParts(common, taskText))
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
@@ -1166,8 +1174,10 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 		done++
 		progress(fmt.Sprintf("directions %d/%d", done, len(directions)))
 	}
-	resolver := NewChecklistResolver(opts.Input, opts.DisableBuiltInChecklists)
-	byteCap := effectiveChecklistByteCap(opts.ChecklistByteCap)
+	snap := opts.checklists
+	if snap == nil {
+		snap = newChecklistSnapshot(ctx, opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap)
+	}
 	var reviewed []*diff.File
 	if opts.Input != nil && opts.Input.Diff != nil {
 		reviewed = opts.Input.Diff.Reviewed()
@@ -1240,7 +1250,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				Resume:                        resume,
 				OnCheckpoint:                  onCheckpoint,
 			}
-			checklistsSection := resolver.RenderReviewSection(directionChecklistPaths(directions[k-1], reviewed), byteCap)
+			checklistsSection := snap.RenderDirectionSection(directions[k-1], reviewed)
 			initial := []llm.Part{{Kind: llm.PartText, Text: directionTask(directions, k, opts.Language, checklistsSection)}}
 			res, err := opts.runAgent(ctx, cp, name, slot.Client, cfg, initial)
 			reports[i].Stats = res.Stats
@@ -1297,8 +1307,10 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		done++
 		progress(fmt.Sprintf("groups %d/%d", done, len(groups)))
 	}
-	resolver := NewChecklistResolver(opts.Input, opts.DisableBuiltInChecklists)
-	byteCap := effectiveChecklistByteCap(opts.ChecklistByteCap)
+	snap := opts.checklists
+	if snap == nil {
+		snap = newChecklistSnapshot(ctx, opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap)
+	}
 	progress(fmt.Sprintf("groups %d/%d", 0, len(groups)))
 	restore := func(i int) bool {
 		group := groups[i]
@@ -1356,7 +1368,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			groupEnv.VisibleHead = visibleDiffLines(nil, group.Items)
 		}
 		toolset := tools.All(groupEnv)
-		checklistsSection := resolver.RenderReviewSection(group.Paths(), byteCap)
+		checklistsSection := snap.RenderReviewSection(group.Paths())
 		task := reviewTask(group, len(groups), common.FullDiff, includeAssessment, opts.Language, checklistsSection)
 		schema := findingsSchema()
 		if includeAssessment {

@@ -366,7 +366,7 @@ func TestChangeHintsInjectedAtTaskLevelOnlyAndPreserveL0L2CachePrefix(t *testing
 		}
 	}
 
-	surveyTask := surveyTaskForOpts(common, Options{Input: input, Language: "en"})
+	surveyTask := surveyTaskForOpts(common, Options{Input: input, Language: "en"}, nil)
 	planTask := planTaskWithHints(input, common.changeHintsFor(input), "en")
 	if surveyTask != SurveyTask(input, "en") || planTask != PlanTask(input, "en") {
 		t.Fatal("cached CommonPrompts.ChangeHints diverged from SurveyTask/PlanTask")

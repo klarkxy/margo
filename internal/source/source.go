@@ -102,6 +102,7 @@ type ReviewInput struct {
 	PR                *PRRef
 	Rules             []RuleFile
 	Checklists        *ChecklistConfig
+	ChecklistWarnings []string
 	MergeBase         string
 	Prior             []PriorFinding
 	Known             []finding.Finding
@@ -318,11 +319,11 @@ func prepareWorktree(ctx context.Context, dir, baseRev string) (*ReviewInput, fu
 	if err != nil {
 		return nil, nil, err
 	}
-	checklists, err := loadChecklistConfig(ctx, dir, base)
+	checklists, checklistWarnings, err := loadChecklistConfig(ctx, dir, base)
 	if err != nil {
 		return nil, nil, err
 	}
-	return &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules, Checklists: checklists}, func() {}, nil
+	return &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules, Checklists: checklists, ChecklistWarnings: checklistWarnings}, func() {}, nil
 }
 
 var (
@@ -766,7 +767,7 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 	if err != nil {
 		return nil, err
 	}
-	input.Checklists, err = loadChecklistConfig(ctx, dir, mergeBase)
+	input.Checklists, input.ChecklistWarnings, err = loadChecklistConfig(ctx, dir, mergeBase)
 	if err != nil {
 		return nil, err
 	}

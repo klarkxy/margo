@@ -1,15 +1,21 @@
 package review
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/layerfs"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/prompts"
@@ -72,6 +78,10 @@ func TestBuiltinChecklistPathMapping(t *testing.T) {
 		{"api/schema.graphql", "# Protobuf and GraphQL schema review checklist"},
 		{"Dockerfile", "# Container and YAML configuration review checklist"},
 		{"deploy/Dockerfile.prod", "# Container and YAML configuration review checklist"},
+		{"tools/dockerfile.py", "# Python review checklist"},
+		{"tools/dockerfile.go", "# Go review checklist"},
+		{"tools/dockerfile.rs", "# Rust review checklist"},
+		{"tools/dockerfile.proto", "# Protobuf and GraphQL schema review checklist"},
 		{"docker-compose.yml", "# Container and YAML configuration review checklist"},
 		{"config/settings.yaml", "# Container and YAML configuration review checklist"},
 		{"go.mod", "# Package and dependency manifest review checklist"},
@@ -133,6 +143,8 @@ func TestDotMSnifferDistinguishesObjCMATLABAndOctave(t *testing.T) {
 		{"octave shebang", "#!/usr/bin/env octave\n", false},
 		{"octave hash important", "#important octave note\n", false},
 		{"octave hash if_note", "#if_note octave comment\n", false},
+		{"octave hash unicode", "#if测试 octave comment\n", false},
+		{"octave hash greek", "#importα octave comment\n", false},
 		{"empty file", "   \n\t\n", false},
 	}
 
@@ -284,6 +296,15 @@ func TestResolveForPathsDedupDeterministicOrderAndXMLWrapping(t *testing.T) {
 	if !strings.Contains(escaped, `<rules for="a&amp;&quot;b&quot;.go">`) {
 		t.Fatalf("expected XML-escaped attribute, got:\n%s", escaped)
 	}
+
+	// Paths containing commas or control characters render as single-line JSON-encoded attributes.
+	tricky := resolver.ResolveForPaths([]string{"a,b.go", "c\nd.go", "e.sql"}, DefaultChecklistByteCap)
+	if strings.Contains(tricky, "c\nd.go") {
+		t.Fatalf("newline in path must not break <rules> opening tag:\n%s", tricky)
+	}
+	if !strings.Contains(tricky, `<rules for="[&quot;a,b.go&quot;,&quot;c\nd.go&quot;]">`) {
+		t.Fatalf("expected structured JSON-encoded for attribute, got:\n%s", tricky)
+	}
 }
 
 func TestResolveForPathsByteCapEnforcement(t *testing.T) {
@@ -328,6 +349,17 @@ func TestResolveForPathsByteCapEnforcement(t *testing.T) {
 	}
 	if !strings.Contains(singleTrunc, "[checklist truncated due to size limit]") {
 		t.Fatalf("expected truncation marker, got %q", singleTrunc)
+	}
+
+	// Tiny byteCap on multi-language group must NEVER emit an unclosed <rules tag.
+	for _, capBytes := range []int{20, 60, 120} {
+		tiny := resolver.ResolveForPaths([]string{"very/long/path/one.go", "very/long/path/two.go", "other.sql"}, capBytes)
+		if len(tiny) > capBytes {
+			t.Fatalf("cap=%d exceeded: len=%d (%q)", capBytes, len(tiny), tiny)
+		}
+		if strings.Contains(tiny, "<rules") && !strings.Contains(tiny, "</rules>") {
+			t.Fatalf("cap=%d emitted unclosed <rules> tag: %q", capBytes, tiny)
+		}
 	}
 }
 
@@ -474,4 +506,164 @@ func TestCheckpointIdentityReflectsChecklistOverrides(t *testing.T) {
 	if ComputeInputFingerprint(common, optsA, groups, false) == ComputeInputFingerprint(common, optsB, groups, false) {
 		t.Fatal("toggling DisableBuiltInChecklists must change checkpoint fingerprint")
 	}
+}
+
+func TestNestedBracesAndLiteralTargetPaths(t *testing.T) {
+	if !matchGlob("src/{a,{b,c}}/*.go", "src/c/main.go") {
+		t.Fatal("nested brace glob failed to match")
+	}
+	if !matchGlob("{src,}/main.go", "main.go") || !matchGlob("{src,}/main.go", "src/main.go") {
+		t.Fatal("empty brace alternative failed to match")
+	}
+	if _, err := expandBraces("{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}.go"); !errors.Is(err, source.ErrTooManyBraceExpansions) {
+		t.Fatalf("expected ErrTooManyBraceExpansions, got %v", err)
+	}
+	// Literal target path with leading space or backslash is not mutated.
+	resolver := defaultChecklistResolver()
+	if got := resolver.ResolveForPaths([]string{" leading.go", "x.sql"}, DefaultChecklistByteCap); !strings.Contains(got, `<rules for=" leading.go">`) {
+		t.Fatalf("leading space in literal git path was mutated:\n%s", got)
+	}
+}
+
+func TestBaseChecklistRulesLiveInL1AndControlL3Builtins(t *testing.T) {
+	input := &source.ReviewInput{
+		Mode: source.ModeWorktree,
+		Base: "base",
+		Checklists: &source.ChecklistConfig{
+			Rules: []source.ChecklistRule{
+				{Path: "**/*.go", Rule: "Repo Go override", MergeBuiltin: false},
+				{Path: "**/*.sql", Rule: "Repo SQL addendum", MergeBuiltin: true},
+			},
+		},
+		Diff: &diff.Set{Files: []*diff.File{
+			{Path: "api/handler.go", Status: diff.StatusModified, Added: 2},
+			{Path: "db/001.sql", Status: diff.StatusAdded, Added: 2},
+		}},
+	}
+	common := BuildCommon(input, "en")
+	if !strings.Contains(common.Repository, "Repo Go override") || !strings.Contains(common.Repository, "Repo SQL addendum") {
+		t.Fatalf("expected base .margo/checklists.json rules in L1 Repository rules:\n%s", common.Repository)
+	}
+	if strings.Contains(common.Repository, "# Go review checklist") || strings.Contains(common.Repository, "# SQL and migration review checklist") {
+		t.Fatalf("L1 Repository rules must not contain built-in checklists:\n%s", common.Repository)
+	}
+
+	snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
+	goTask := snap.RenderReviewSection([]string{"api/handler.go"})
+	if goTask != "" {
+		t.Fatalf("merge_builtin=false should suppress L3 built-in checklist since L1 carries repo rule, got:\n%s", goTask)
+	}
+	sqlTask := snap.RenderReviewSection([]string{"db/001.sql"})
+	if !strings.Contains(sqlTask, "# SQL and migration review checklist") || strings.Contains(sqlTask, "Repo SQL addendum") {
+		t.Fatalf("merge_builtin=true should keep only built-in checklist in L3 without duplicating L1 repo rule:\n%s", sqlTask)
+	}
+}
+
+func TestDirectionRenameOldPathFilesAndDomainPrioritization(t *testing.T) {
+	reviewed := []*diff.File{
+		{Path: "a/server.go", Status: diff.StatusModified},
+		{Path: "b/worker.py", Status: diff.StatusModified},
+		{Path: "c/new_auth.rs", OldPath: "legacy/old_auth.rs", Status: diff.StatusRenamed},
+		{Path: "z/001_migrate.sql", Status: diff.StatusAdded},
+	}
+
+	// Match via renamed OldPath and normalized ./ token.
+	byOld := directionChecklistPaths(Direction{
+		Name:  "Rename check",
+		Focus: "Inspect ./legacy/old_auth.rs migration",
+	}, reviewed)
+	if len(byOld) != 1 || byOld[0] != "c/new_auth.rs" {
+		t.Fatalf("expected renamed file via OldPath, got %v", byOld)
+	}
+
+	// Explicit Direction.Files takes precedence.
+	byFiles := directionChecklistPaths(Direction{
+		Name:  "Explicit",
+		Focus: "Check everything",
+		Files: []string{"z/001_migrate.sql"},
+	}, reviewed)
+	if len(byFiles) != 1 || byFiles[0] != "z/001_migrate.sql" {
+		t.Fatalf("expected Direction.Files match, got %v", byFiles)
+	}
+
+	// Cross-cutting direction mentioning SQL locks prioritizes SQL checklist under tight cap.
+	snap := newChecklistSnapshot(context.Background(), &source.ReviewInput{Diff: &diff.Set{Files: reviewed}}, false, 2000)
+	dirSection := snap.RenderDirectionSection(Direction{
+		Name:  "Database lock safety",
+		Focus: "Check SQL migration lock contention on production tables",
+	}, reviewed)
+	if !strings.Contains(dirSection, "# SQL and migration review checklist") {
+		t.Fatalf("expected SQL checklist prioritized ahead of truncated languages:\n%s", dirSection)
+	}
+}
+
+type fakeLayerFSCaller struct {
+	calls atomic.Int32
+	text  string
+}
+
+func (f *fakeLayerFSCaller) Call(_ context.Context, _ []byte, out any, _ ...string) error {
+	f.calls.Add(1)
+	raw, _ := json.Marshal(map[string]any{"text": f.text, "binary": false})
+	return json.Unmarshal(raw, out)
+}
+
+func TestDotMSnifferDeletedLayerFSAndSnapshotCaching(t *testing.T) {
+	t.Run("deleted .m file sniffs deleted diff line 1", func(t *testing.T) {
+		input := &source.ReviewInput{
+			Diff: &diff.Set{Files: []*diff.File{{
+				Path:   "old.m",
+				Status: diff.StatusDeleted,
+				Hunks: []*diff.Hunk{{
+					BaseStart: 1,
+					BaseCount: 1,
+					Lines:     []diff.Line{{Kind: diff.LineRemoved, BaseLine: 1, Text: "#import <Foundation/Foundation.h>"}},
+				}},
+			}}},
+		}
+		if got := NewChecklistResolver(input, false).Resolve("old.m"); !strings.Contains(got, "# Objective-C") {
+			t.Fatalf("expected deleted ObjC .m file to resolve as Objective-C, got %q", got)
+		}
+	})
+
+	t.Run("external LayerFS .m file reads head via Snapshot.Client and caches per snapshot", func(t *testing.T) {
+		caller := &fakeLayerFSCaller{text: "#import <UIKit/UIKit.h>\n@implementation A\n@end\n"}
+		input := &source.ReviewInput{
+			Mode: source.ModeLayerFS,
+			Snapshot: &layerfs.Snapshot{
+				Client:  caller,
+				Project: "store/proj",
+				Head:    "main",
+				HeadSHA: "abc123",
+			},
+			Diff: &diff.Set{Files: []*diff.File{{
+				Path:   "ios/view.m",
+				Status: diff.StatusModified,
+				Hunks:  []*diff.Hunk{{HeadStart: 20, HeadCount: 1}},
+			}}},
+		}
+		snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
+		if got := snap.RenderReviewSection([]string{"ios/view.m"}); !strings.Contains(got, "# Objective-C") {
+			t.Fatalf("expected LayerFS ObjC sniff, got:\n%s", got)
+		}
+		_ = snap.RenderSurveySection([]string{"ios/view.m"})
+		if caller.calls.Load() != 1 {
+			t.Fatalf("expected exactly 1 LayerFS sniff call across snapshot reuse, got %d", caller.calls.Load())
+		}
+	})
+
+	t.Run("Run surfaces ChecklistWarnings in Result.Warnings", func(t *testing.T) {
+		input := testInput()
+		input.ChecklistWarnings = []string{"ignored invalid .margo/checklists.json from base revision"}
+		stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+			return terminalEvents("", `{"findings":[],"assessment":{"verdict":"approved","summary":"ok","direction":""}}`)
+		}}
+		res, err := Run(t.Context(), Options{Input: input, Plan: "groups", Client: stream, Model: "fake", Language: "en"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "ignored invalid .margo/checklists.json") {
+			t.Fatalf("expected ChecklistWarnings in Result.Warnings, got %+v", res.Warnings)
+		}
+	})
 }

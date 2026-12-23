@@ -60,6 +60,7 @@ type Checkpoint struct {
 
 	SurveyDone     bool          `json:"survey_done,omitempty"`
 	SurveyEndpoint string        `json:"survey_endpoint,omitempty"`
+	SurveyTask     string        `json:"survey_task,omitempty"`
 	SurveyText     string        `json:"survey_text,omitempty"`
 	SurveyMessages []llm.Message `json:"survey_messages,omitempty"`
 	SurveyCache    [][2]int      `json:"survey_cache,omitempty"`
@@ -195,6 +196,14 @@ func (s *CheckpointStore) Delete(key string) error {
 }
 
 func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.Group, fastPath bool) string {
+	snap := opts.checklists
+	if snap == nil {
+		snap = newChecklistSnapshot(context.Background(), opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap)
+	}
+	return computeInputFingerprintWithSnapshot(common, opts, groups, fastPath, snap)
+}
+
+func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, groups []plan.Group, fastPath bool, snap *checklistSnapshot) string {
 	h := sha256.New()
 	writePart := func(val string) {
 		_, _ = fmt.Fprintf(h, "%d:", len(val))
@@ -242,9 +251,13 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 	writePart(common.Repository)
 	writePart(common.Change)
 	hints := common.changeHintsFor(opts.Input)
-	writePart(surveyTaskForOpts(common, opts))
+	writePart(surveyTaskForOpts(common, opts, snap))
 	writePart(planTaskWithHints(opts.Input, hints, opts.Language))
-	writePart(checklistConfigFingerprint(opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap))
+	if snap != nil {
+		writePart(snap.canonicalHash)
+	} else {
+		writePart("")
+	}
 	writePart(opts.Language)
 	writePart(opts.Plan)
 	writePart(strconv.Itoa(opts.MaxGroups))
@@ -441,7 +454,11 @@ func (c *checkpointCoordinator) surveyState(common CommonPrompts, surveyTaskText
 		if summaryText == "" {
 			return agent.Result{}, AgentReport{}, false
 		}
-		msgs = syntheticSurveyHistory(common, surveyTaskText, summaryText)
+		taskText := c.cp.SurveyTask
+		if taskText == "" {
+			taskText = surveyTaskText
+		}
+		msgs = syntheticSurveyHistory(common, taskText, summaryText)
 	}
 	var report AgentReport
 	if c.cp.SurveyReport != nil {
@@ -453,7 +470,7 @@ func (c *checkpointCoordinator) surveyState(common CommonPrompts, surveyTaskText
 	return agent.Result{Text: c.cp.SurveyText, Messages: msgs}, report, true
 }
 
-func (c *checkpointCoordinator) recordSurveyDone(res agent.Result, report AgentReport) {
+func (c *checkpointCoordinator) recordSurveyDone(res agent.Result, report AgentReport, surveyTaskText string) {
 	if c == nil {
 		return
 	}
@@ -464,6 +481,7 @@ func (c *checkpointCoordinator) recordSurveyDone(res agent.Result, report AgentR
 	repCopy.Files = slices.Clone(report.Files)
 	c.cp.SurveyDone = true
 	c.cp.SurveyEndpoint = c.endpoint
+	c.cp.SurveyTask = surveyTaskText
 	c.cp.SurveyText = res.Text
 	c.cp.SurveyMessages = agent.CloneMessagesWithCacheMarks(res.Messages, marks)
 	c.cp.SurveyCache = marks
@@ -484,6 +502,7 @@ func (c *checkpointCoordinator) directionsState() ([]Direction, *finding.Assessm
 	dirs := make([]Direction, len(c.cp.Directions))
 	for i, d := range c.cp.Directions {
 		d.Questions = slices.Clone(d.Questions)
+		d.Files = slices.Clone(d.Files)
 		dirs[i] = d
 	}
 	var report AgentReport
@@ -505,6 +524,7 @@ func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, ass
 	dirs := make([]Direction, len(directions))
 	for i, d := range directions {
 		d.Questions = slices.Clone(d.Questions)
+		d.Files = slices.Clone(d.Files)
 		dirs[i] = d
 	}
 	repCopy := report

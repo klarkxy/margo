@@ -184,3 +184,85 @@ func TestLoadChecklistConfigUsesBaseRevisionAndSkipsSymlinks(t *testing.T) {
 		t.Fatalf("unexpected rule content: %+v", input.Checklists.Rules[0])
 	}
 }
+
+func TestChecklistRuleFileWithSpacesDeduplicationAndValidation(t *testing.T) {
+	t.Run("explicit rule_file supports spaces and deduplicates", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".margo/rules/go checks.md", "Space path Go rule\n")
+		writeFile(t, root, ".margo/checklists.json", `{
+  "rules": [
+    {"path": "a/**/*.go", "rule_file": ".margo/rules/go checks.md"},
+    {"path": "b/**/*.go", "rule_file": ".margo/rules/go checks.md"}
+  ]
+}`)
+		cfg, err := LoadLocalChecklistConfig(root)
+		if err != nil {
+			t.Fatalf("LoadLocalChecklistConfig failed: %v", err)
+		}
+		if len(cfg.Rules) != 2 || cfg.Rules[0].Rule != "Space path Go rule" || cfg.Rules[1].Rule != "Space path Go rule" {
+			t.Fatalf("unexpected rules: %+v", cfg.Rules)
+		}
+	})
+
+	t.Run("rejects rule setting both inline rule and rule_file", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".margo/rules/go.md", "file rule\n")
+		writeFile(t, root, ".margo/checklists.json", `{"rules":[{"path":"**/*.go","rule":"inline","rule_file":".margo/rules/go.md"}]}`)
+		if _, err := LoadLocalChecklistConfig(root); err == nil {
+			t.Fatal("expected error when both rule and rule_file are set")
+		}
+	})
+
+	t.Run("rejects excessive brace expansions", func(t *testing.T) {
+		root := t.TempDir()
+		// 2^7 = 128 > 64 expansions.
+		pat := "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}.go"
+		writeFile(t, root, ".margo/checklists.json", fmt.Sprintf(`{"rules":[{"path":%q,"rule":"x"}]}`, pat))
+		_, err := LoadLocalChecklistConfig(root)
+		if !errors.Is(err, ErrTooManyBraceExpansions) {
+			t.Fatalf("expected ErrTooManyBraceExpansions, got %v", err)
+		}
+	})
+}
+
+func TestLoadChecklistConfigHandlesCorruptJSONAndMagicFilenames(t *testing.T) {
+	t.Run("corrupt base checklists.json surfaces warning", func(t *testing.T) {
+		dir := initRepo(t)
+		writeFile(t, dir, ".margo/checklists.json", `{not valid json`)
+		writeFile(t, dir, "main.go", "package main\n")
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-m", "base")
+		writeFile(t, dir, "main.go", "package main\nfunc x() {}\n")
+
+		input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir})
+		if err != nil {
+			t.Fatalf("Prepare should not abort on corrupt checklists.json: %v", err)
+		}
+		defer cleanup()
+		if input.Checklists != nil {
+			t.Fatalf("expected nil Checklists on corrupt JSON, got %+v", input.Checklists)
+		}
+		if len(input.ChecklistWarnings) == 0 || !strings.Contains(input.ChecklistWarnings[0], "ignored invalid .margo/checklists.json") {
+			t.Fatalf("expected explicit warning for corrupt checklists.json, got %+v", input.ChecklistWarnings)
+		}
+	})
+
+	t.Run("magic pathspec filename in base rule_file loads literally", func(t *testing.T) {
+		dir := initRepo(t)
+		writeFile(t, dir, ".margo/rules/[go].md", "Literal bracket rule\n")
+		writeFile(t, dir, ".margo/checklists.json", `{"rules":[{"path":"**/*.go","rule_file":".margo/rules/[go].md"}]}`)
+		writeFile(t, dir, "main.go", "package main\n")
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-m", "base")
+		writeFile(t, dir, "main.go", "package main\nfunc y() {}\n")
+
+		input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir})
+		if err != nil {
+			t.Fatalf("Prepare failed with literal bracket filename: %v", err)
+		}
+		defer cleanup()
+		if input.Checklists == nil || len(input.Checklists.Rules) != 1 || input.Checklists.Rules[0].Rule != "Literal bracket rule" {
+			t.Fatalf("expected literal bracket rule to load, got %+v warnings=%+v", input.Checklists, input.ChecklistWarnings)
+		}
+	})
+}
