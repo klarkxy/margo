@@ -33,6 +33,7 @@ const (
 	ReasonAccountChanged    = "account_changed"
 	ReasonAccountUnverified = "account_unverified"
 	ReasonDraftBusy         = "draft_busy"
+	ReasonRepoMoved         = "repo_moved"
 )
 
 // deferredPublication is a succeeded watch review whose auto-post was blocked
@@ -339,7 +340,20 @@ func (e *Engine) recordPostedDeferred(pr *prState, id, draftID string, rec store
 func (e *Engine) abandonDeferred(pr *prState, id string, d deferredPublication, reason string) {
 	delete(e.deferred, id)
 	e.recordPublication(pr, id, d.draftID, state.Publication{Status: "skipped", Reason: reason})
+	e.markObsoleteDraftStale(d.draftID, reason)
 	e.logf("attempt %s: deferred auto-post abandoned (%s)", id, reason)
+}
+
+func (e *Engine) markObsoleteDraftStale(draftID, reason string) {
+	if draftID == "" || e.book == nil {
+		return
+	}
+	if reason != ReasonHeadChanged && reason != string(policy.ReasonClosed) {
+		return
+	}
+	if err := e.book.MarkDraftStale(draftID); err != nil {
+		e.logf("stale obsolete draft %s (%s): %v", draftID, reason, err)
+	}
 }
 
 // restoreDeferredPublications rebuilds the pending set from the attempt event
@@ -447,6 +461,7 @@ func (e *Engine) settleAutoPost(pr *prState, attemptID, draftID, head string, tr
 	publication.Status = "skipped"
 	publication.Reason = reason
 	e.recordPublication(pr, attemptID, draftID, publication)
+	e.markObsoleteDraftStale(draftID, reason)
 	e.logf("attempt %s: auto-post skipped (%s)", attemptID, reason)
 }
 
