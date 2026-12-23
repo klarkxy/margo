@@ -235,4 +235,13 @@ func TestAcceptRepositoryInvitation(t *testing.T) {
 	if _, err := client.AcceptRepositoryInvitation(t.Context(), "not-a-repo"); err == nil {
 		t.Fatal("expected error for invalid repo name")
 	}
+
+	nullSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `null`)
+	}))
+	defer nullSrv.Close()
+	nullClient := &Client{BaseURL: nullSrv.URL, HTTP: nullSrv.Client()}
+	if _, err := nullClient.AcceptRepositoryInvitation(t.Context(), "klarkxy/novel-net"); err == nil || errors.Is(err, ErrInvitationNotFound) {
+		t.Fatalf("null payload err = %v, want decode error (not ErrInvitationNotFound)", err)
+	}
 }

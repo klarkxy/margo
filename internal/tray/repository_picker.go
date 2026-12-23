@@ -237,6 +237,10 @@ func (m *Model) repositoryCandidates(c *ui.Context, pal palette, d discoveryRead
 }
 
 func (m *Model) addRepository(c *ui.Context, pal palette) {
+	m.addRepositoryWith(c, pal, m.discoverySnapshot(), nil)
+}
+
+func (m *Model) addRepositoryWith(c *ui.Context, pal palette, d discoveryRead, shownAccess map[string]bool) {
 	if !m.manualRepoOpen {
 		return
 	}
@@ -245,7 +249,6 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 		if uiField(c, m.Text("pickerInput"), &f.NewRepoName, "owner/repo").Changed() {
 			m.cfgEditRev++
 		}
-		d := m.discoverySnapshot()
 		m.repositoryCandidates(c, pal, d)
 		name := pickerRepoName(f.NewRepoName)
 		ids := store.RepoIndices(store.Config{Repos: f.Repos}, name)
@@ -258,7 +261,8 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 				label += " · " + m.Text("discoveryExisting")
 			}
 			ui.Text(c, label).FontSize(12).Bold().TextColor(pal.Accent)
-			if d.err == nil && d.inventory.Login != "" {
+			revSynced := d.inventory.ConfigRevision == "" || d.inventory.ConfigRevision == m.cfgRevision
+			if !d.updating && d.err == nil && revSynced && d.inventory.Login != "" && !shownAccess[store.RepoKey(name)] {
 				var selected *api.WatchRepo
 				for i := range d.inventory.Repos {
 					if strings.EqualFold(d.inventory.Repos[i].Name, name) {
@@ -267,9 +271,13 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 					}
 				}
 				if selected != nil && repoHasAccessIssue(*selected) {
-					m.repoInviteHelper(c, pal, name, d.inventory.Login, repoHasPendingInvite(*selected))
+					kind := inviteHelperNoAccess
+					if repoHasPendingInvite(*selected) {
+						kind = inviteHelperPending
+					}
+					m.repoInviteHelper(c, pal, name, d.inventory.Login, kind)
 				} else if selected == nil && d.inventory.State == "complete" {
-					m.repoInviteHelper(c, pal, name, d.inventory.Login, false)
+					m.repoInviteHelper(c, pal, name, d.inventory.Login, inviteHelperUnlisted)
 				}
 			}
 		} else if strings.TrimSpace(f.NewRepoName) != "" {

@@ -303,6 +303,7 @@ func (c *Client) AcceptRepositoryInvitation(ctx context.Context, fullName string
 		return "", fmt.Errorf("invalid repository %q: expected owner/repo", fullName)
 	}
 	target := strings.ToLower(fullName)
+	token := c.currentToken()
 	path := "/user/repository_invitations?per_page=100"
 	seen := map[string]bool{}
 	var found *accessInvite
@@ -319,8 +320,11 @@ func (c *Client) AcceptRepositoryInvitation(ctx context.Context, fullName string
 			return "", parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
 		}
 		var payload []accessInvite
-		if err := json.Unmarshal(data, &payload); err != nil {
-			return "", fmt.Errorf("decode repository invitations: %w", err)
+		if err := json.Unmarshal(data, &payload); err != nil || payload == nil {
+			if err != nil {
+				return "", fmt.Errorf("decode repository invitations: %w", err)
+			}
+			return "", fmt.Errorf("decode repository invitations: unexpected null payload")
 		}
 		for i := range payload {
 			if strings.EqualFold(strings.TrimSpace(payload[i].Repository.FullName), target) {
@@ -340,10 +344,16 @@ func (c *Client) AcceptRepositoryInvitation(ctx context.Context, fullName string
 	if found.ID <= 0 {
 		return "", fmt.Errorf("repository invitation for %s has invalid id %d", fullName, found.ID)
 	}
+	if c.currentToken() != token {
+		return "", fmt.Errorf("GitHub credentials changed while resolving invitation for %s; retry the request", fullName)
+	}
 	acceptPath := fmt.Sprintf("/user/repository_invitations/%d", found.ID)
 	status, header, data, err := c.doRaw(ctx, http.MethodPatch, acceptPath, nil, nil)
 	if err != nil {
 		return "", err
+	}
+	if status == http.StatusNotFound {
+		return "", fmt.Errorf("%w for %s", ErrInvitationNotFound, fullName)
 	}
 	if status != http.StatusNoContent && status != http.StatusOK {
 		return "", parseAPIError(http.MethodPatch, acceptPath, status, header, data, c.currentToken())

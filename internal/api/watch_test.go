@@ -324,13 +324,24 @@ func TestAcceptRepoInvitationEndpoint(t *testing.T) {
 	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"bad"}`); r.Code != 400 {
 		t.Fatalf("bad repo: %d %s", r.Code, r.Body)
 	}
-	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"klarkxy/missing"}`); r.Code != 404 {
+	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"klarkxy/missing"}`); r.Code != 404 || !strings.Contains(r.Body.String(), `"code":"invitation_not_found"`) {
 		t.Fatalf("missing invite: %d %s", r.Code, r.Body)
 	}
 	r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"klarkxy/novel-net"}`)
 	var out AcceptInvitationResult
 	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &out) != nil || out.Repo != "klarkxy/novel-net" || patched.Load() != 1 {
 		t.Fatalf("accept: %d %s (patched=%d)", r.Code, r.Body, patched.Load())
+	}
+
+	rateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "45")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"message":"secondary rate limit"}`)
+	}))
+	defer rateSrv.Close()
+	f.backend.GitHub = &gh.Client{BaseURL: rateSrv.URL, HTTP: rateSrv.Client()}
+	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"klarkxy/novel-net"}`); r.Code != 429 || !strings.Contains(r.Body.String(), `"retry_after":45`) {
+		t.Fatalf("rate limit: %d %s", r.Code, r.Body)
 	}
 
 	f.backend.GitHub = nil

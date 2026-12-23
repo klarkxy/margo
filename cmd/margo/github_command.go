@@ -555,6 +555,11 @@ func runGitHubAccept(args []string, stdout, stderr io.Writer) int {
 	if client := discoverRunningService(ctx); client != nil {
 		res, err := client.AcceptRepoInvitation(ctx, repo)
 		if err != nil {
+			var apiErr *api.Error
+			if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound && apiErr.Code == "" {
+				fmt.Fprintln(stderr, "running margo serve does not support `github accept`; restart the service with an updated build")
+				return 1
+			}
 			fmt.Fprintln(stderr, llm.SanitizeErrorText(err.Error()))
 			return exitCode(err)
 		}

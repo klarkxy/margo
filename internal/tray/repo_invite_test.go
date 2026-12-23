@@ -17,9 +17,10 @@ import (
 
 func TestRepositoryPickerInviteHelperAndAccept(t *testing.T) {
 	f := &fakeClient{
+		githubLogin: "margo-bot",
 		inventory: &api.WatchInventory{
 			InventoryVersion: "v1",
-			ConfigRevision:   "r1",
+			ConfigRevision:   "current",
 			State:            "complete",
 			Login:            "margo-bot",
 			Repos: []api.WatchRepo{
@@ -97,9 +98,9 @@ func TestRepositoryPickerInviteHelperAndAccept(t *testing.T) {
 		t.Fatalf("picker missing accepted feedback %q", st.lastMessage)
 	}
 
-	// 4. 404 from API formats localized invite-first hint.
+	// 4. Business 404 from API formats localized invite-first hint, while legacy 404 shows legacy service hint.
 	f.mu.Lock()
-	f.acceptInviteErr = &api.Error{Status: 404, Message: "no pending repository invitation found"}
+	f.acceptInviteErr = &api.Error{Status: 404, Code: "invitation_not_found", Message: "no pending repository invitation found"}
 	f.mu.Unlock()
 	m.cfgForm.NewRepoName = "klarkxy/uninvited"
 	v.Frame()
@@ -119,6 +120,28 @@ func TestRepositoryPickerInviteHelperAndAccept(t *testing.T) {
 		t.Fatalf("404 invite state = %+v, want %q", st, wantErr)
 	}
 
+	if got := m.formatInviteError(&api.Error{Status: 404, Message: "Not Found"}, "klarkxy/uninvited", "margo-bot"); got != m.Text("inviteLegacyService") {
+		t.Fatalf("legacy 404 message = %q, want %q", got, m.Text("inviteLegacyService"))
+	}
+
+	// Recovered repository with historical "invitation" source is not treated as pending.
+	if repoHasPendingInvite(api.WatchRepo{Name: "klarkxy/recovered", Sources: []string{"invitation"}, ReadPulls: "available", WriteReview: "available"}) {
+		t.Fatal("recovered available repository should not be flagged as pending invitation")
+	}
+
+	// Account/discovery reset clears stale invite feedback and copied state.
+	m.mu.Lock()
+	m.clearDiscoveryLocked()
+	m.mu.Unlock()
+	if st := m.inviteSnapshot(); st.lastMessage != "" || st.copiedLogin != "" {
+		t.Fatalf("clearDiscoveryLocked did not clear inviteState: %+v", st)
+	}
+
+	// Re-refresh discovery so pending repo test has live inventory again.
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
 	// 5. Pending invitation repository in picker shows pending hint and accept button without copy-login clutter.
 	m.cfgForm.NewRepoName = "klarkxy/pending-app"
 	v.Frame()
@@ -129,9 +152,10 @@ func TestRepositoryPickerInviteHelperAndAccept(t *testing.T) {
 
 func TestRepoOverviewAndAccessPanelShowAcceptAction(t *testing.T) {
 	f := &fakeClient{
+		githubLogin: "margo-bot",
 		inventory: &api.WatchInventory{
 			InventoryVersion: "v1",
-			ConfigRevision:   "r1",
+			ConfigRevision:   "current",
 			State:            "complete",
 			Login:            "margo-bot",
 			Repos: []api.WatchRepo{

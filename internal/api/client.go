@@ -27,9 +27,11 @@ import (
 )
 
 type Error struct {
-	Issues  []store.ConfigIssue
-	Status  int
-	Message string
+	Issues     []store.ConfigIssue
+	Status     int
+	Code       string
+	RetryAfter int
+	Message    string
 
 	configPath string
 }
@@ -183,15 +185,17 @@ func (c *Client) doRawWithReadTimeout(ctx context.Context, method, path string, 
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var failure struct {
-			Issues []store.ConfigIssue `json:"issues"`
-			Error  string              `json:"error"`
-			Path   string              `json:"path"`
+			Issues     []store.ConfigIssue `json:"issues"`
+			Code       string              `json:"code"`
+			RetryAfter int                 `json:"retry_after"`
+			Error      string              `json:"error"`
+			Path       string              `json:"path"`
 		}
 		_ = json.Unmarshal(data, &failure)
 		if failure.Error == "" {
 			failure.Error = http.StatusText(resp.StatusCode)
 		}
-		return data, "", false, &Error{Status: resp.StatusCode, Message: failure.Error, configPath: failure.Path, Issues: failure.Issues}
+		return data, "", false, &Error{Status: resp.StatusCode, Code: failure.Code, RetryAfter: failure.RetryAfter, Message: failure.Error, configPath: failure.Path, Issues: failure.Issues}
 	}
 	return data, resp.Header.Get("ETag"), false, nil
 }

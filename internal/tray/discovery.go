@@ -33,6 +33,7 @@ func (m *Model) discoverySnapshot() discoveryRead {
 func (m *Model) clearDiscoveryLocked() {
 	m.discovery = discoveryRead{updating: true, inventory: api.WatchInventory{State: "loading"}}
 	m.rediscovery = api.WatchRefresh{}
+	m.inviteState = repoInviteUIState{}
 	m.status.RepoAccess = nil
 	m.status.WatchedRepos = nil
 }
@@ -60,6 +61,9 @@ func (m *Model) updateRefreshProgress(inv api.WatchInventory) {
 	}
 	if progress := inv.Refresh; progress != nil && progress.RefreshID == current.RefreshID {
 		m.rediscovery = *progress
+		if progress.State != "queued" && progress.State != "running" && m.inviteState.lastOK {
+			m.inviteState.lastMessage = ""
+		}
 	} else {
 		m.rediscovery = api.WatchRefresh{}
 	}

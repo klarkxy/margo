@@ -8,10 +8,21 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
+)
+
+const inviteAcceptTimeout = 25 * time.Second
+
+type repoInviteHelperKind uint8
+
+const (
+	inviteHelperNoAccess repoInviteHelperKind = iota
+	inviteHelperUnlisted
+	inviteHelperPending
 )
 
 type repoInviteUIState struct {
@@ -35,7 +46,10 @@ func repoSettingsAccessURL(name string) string {
 }
 
 func repoHasPendingInvite(r api.WatchRepo) bool {
-	return r.ReadPulls == "pending_invitation" || r.WriteReview == "pending_invitation" || slices.Contains(r.Sources, "invitation")
+	if r.ReadPulls == "pending_invitation" || r.WriteReview == "pending_invitation" {
+		return true
+	}
+	return slices.Contains(r.Sources, "invitation") && r.ReadPulls != "available" && r.WriteReview != "available"
 }
 
 func repoHasAccessIssue(r api.WatchRepo) bool {
@@ -49,12 +63,23 @@ func (m *Model) inviteSnapshot() repoInviteUIState {
 }
 
 func (m *Model) formatInviteError(err error, repo, login string) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return m.Text("inviteTimeout")
+	}
 	var apiErr *api.Error
-	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
-		if strings.TrimSpace(login) != "" {
-			return fmt.Sprintf(m.Text("inviteNotFound"), repo, login)
+	if errors.As(err, &apiErr) {
+		if apiErr.Code == "invitation_not_found" {
+			if strings.TrimSpace(login) != "" {
+				return fmt.Sprintf(m.Text("inviteNotFound"), repo, login)
+			}
+			return fmt.Sprintf(m.Text("inviteNotFoundAnon"), repo)
 		}
-		return fmt.Sprintf(m.Text("inviteNotFoundAnon"), repo)
+		if apiErr.Status == http.StatusNotFound && apiErr.Code == "" {
+			return m.Text("inviteLegacyService")
+		}
+		if (apiErr.Status == http.StatusTooManyRequests || apiErr.Code == "rate_limited") && apiErr.RetryAfter > 0 {
+			return fmt.Sprintf(m.Text("inviteRateLimited"), apiErr.RetryAfter)
+		}
 	}
 	return err.Error()
 }
@@ -79,7 +104,7 @@ func (m *Model) acceptRepoInvitation(repo, login string) {
 		m.Redraw()
 	}
 	m.Run(func(ctx context.Context) error {
-		callCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
+		callCtx, cancel := context.WithTimeout(ctx, inviteAcceptTimeout)
 		defer cancel()
 		res, err := m.client.AcceptRepoInvitation(callCtx, repo)
 		var ok bool
@@ -92,7 +117,11 @@ func (m *Model) acceptRepoInvitation(repo, login string) {
 				accepted = repo
 			}
 			ok = true
-			msg = fmt.Sprintf(m.Text("inviteAccepted"), accepted)
+			if res.Refresh != nil {
+				msg = fmt.Sprintf(m.Text("inviteAccepted"), accepted)
+			} else {
+				msg = fmt.Sprintf(m.Text("inviteAcceptedNoRefresh"), accepted)
+			}
 		}
 		m.mu.Lock()
 		m.inviteState.inFlightRepo = ""
@@ -103,6 +132,9 @@ func (m *Model) acceptRepoInvitation(repo, login string) {
 			m.rediscovery = *res.Refresh
 		}
 		m.mu.Unlock()
+		if m.Redraw != nil {
+			m.Redraw()
+		}
 		return nil
 	})
 }
@@ -158,18 +190,22 @@ func (m *Model) repoInviteFeedback(c *ui.Context, pal palette, repo string) {
 	ui.Text(c, st.lastMessage).FillWidth().FontSize(12).TextColor(color)
 }
 
-func (m *Model) repoInviteHelper(c *ui.Context, pal palette, repo, login string, pendingInvite bool) {
+func (m *Model) repoInviteHelper(c *ui.Context, pal palette, repo, login string, kind repoInviteHelperKind) {
 	login = strings.TrimSpace(login)
 	settingsURL := repoSettingsAccessURL(repo)
 	if login == "" || settingsURL == "" {
 		return
 	}
+	pendingInvite := kind == inviteHelperPending
 	ui.Column(c).Key("invite-helper:"+store.RepoKey(repo)).FillWidth().Padding(8, 10, 8, 10).Gap(6).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawPanel(p, r, pal.Surface, pal.Border)
 	}).Children(func() {
-		if pendingInvite {
+		switch kind {
+		case inviteHelperPending:
 			ui.Text(c, fmt.Sprintf(m.Text("inviteHintPending"), repo)).FillWidth().FontSize(12).TextColor(pal.Text)
-		} else {
+		case inviteHelperUnlisted:
+			ui.Text(c, fmt.Sprintf(m.Text("inviteHintUnlisted"), login)).FillWidth().FontSize(12).TextColor(pal.TextMuted)
+		default:
 			ui.Text(c, fmt.Sprintf(m.Text("inviteHintPrivate"), login)).FillWidth().FontSize(12).TextColor(pal.TextMuted)
 		}
 		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
