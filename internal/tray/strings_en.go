@@ -679,6 +679,7 @@ var stringsEN = map[string]string{
 	"pubReason_account_changed":    "The GitHub account changed, so the old draft is not auto-posted.",
 	"pubReason_account_unverified": "The GitHub account behind the draft cannot be confirmed, so it is not auto-posted.",
 	"pubReason_draft_busy":         "A manual publish is using the draft; the result is checked when it finishes.",
+	"pubReason_repo_moved":         "The repository moved or was renamed, so the draft for the old name was marked stale.",
 	"pubReason_read_server":        "GitHub is temporarily unavailable (server error). The draft is kept and retried later.",
 	"pubReason_read_rate_limit":    "The GitHub read quota is limited; the draft is retried after it recovers.",
 	"pubReason_read_permit":        "The local read quota is full; the draft is retried once a slot frees up.",

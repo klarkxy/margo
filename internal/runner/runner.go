@@ -1411,6 +1411,11 @@ func checkPublishPR(ctx context.Context, d Deps, client *gh.Client, draft store.
 	draftID := draft.ID
 	pr, err := client.GetPR(ctx, draft.Owner, draft.Repo, draft.Number)
 	if err != nil {
+		var apiErr *gh.APIError
+		if errors.As(err, &apiErr) && (apiErr.Status == http.StatusMovedPermanently || apiErr.Status == http.StatusPermanentRedirect) {
+			_ = d.Ledger.MarkDraftStale(draftID)
+			return gh.PR{}, refusedErrorf("repository %s/%s moved or renamed (HTTP %d); draft marked stale", draft.Owner, draft.Repo, apiErr.Status)
+		}
 		return gh.PR{}, fmt.Errorf("cannot verify PR %s/%s#%d: %w", draft.Owner, draft.Repo, draft.Number, err)
 	}
 	if !pr.Matches(draft.Owner, draft.Repo, draft.Number) || (pr.State != "closed" && (pr.State != "open" || pr.HeadSHA == "")) {

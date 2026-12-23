@@ -286,6 +286,8 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 			return state.Publication{Status: "skipped", Reason: string(policy.ReasonClosed)}
 		case strings.Contains(text, "draft is stale"):
 			return state.Publication{Status: "skipped", Reason: ReasonHeadChanged}
+		case strings.Contains(text, "moved or renamed"):
+			return state.Publication{Status: "skipped", Reason: ReasonRepoMoved}
 		}
 	}
 	if err != nil {
