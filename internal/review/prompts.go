@@ -1,6 +1,7 @@
 package review
 
 import (
+	"context"
 	"fmt"
 	pathpkg "path"
 	"slices"
@@ -341,20 +342,42 @@ func renderDiscussion(item source.LinkedIssue, budget int) (string, int) {
 }
 
 func renderRuleFiles(input *source.ReviewInput) string {
-	if len(input.Rules) == 0 {
-		return "No repository rules were found."
-	}
 	type renderedRule struct {
 		path   string
 		text   string
 		weight int
 	}
-	changed := input.Diff.Files
+	var changed []*diff.File
+	if input.Diff != nil {
+		changed = input.Diff.Files
+	}
 	rules := make([]renderedRule, 0, len(input.Rules))
 	for _, rf := range input.Rules {
 		applies := appliesTo(rf.Path)
 		text := fmt.Sprintf("<rule_file path=\"%s\" applies_to=\"%s\">\n%s\n</rule_file>", rf.Path, applies, strings.TrimSuffix(rf.Content, "\n"))
 		rules = append(rules, renderedRule{path: rf.Path, text: text, weight: ruleDistance(applies, changed)})
+	}
+	if input.Checklists != nil {
+		for idx, cr := range input.Checklists.Rules {
+			body := strings.TrimSpace(cr.Rule)
+			if body == "" {
+				continue
+			}
+			applies := escapeXMLAttr(cr.Path)
+			label := fmt.Sprintf("%s#%d", source.ChecklistConfigPath, idx+1)
+			text := fmt.Sprintf("<rule_file path=\"%s\" applies_to=\"%s\">\n%s\n</rule_file>", source.ChecklistConfigPath, applies, body)
+			weight := 1 << 20
+			for _, f := range changed {
+				if matchGlob(cr.Path, f.Path) {
+					weight = 0
+					break
+				}
+			}
+			rules = append(rules, renderedRule{path: label, text: text, weight: weight})
+		}
+	}
+	if len(rules) == 0 {
+		return "No repository rules were found."
 	}
 	total := 0
 	for _, r := range rules {
@@ -454,13 +477,31 @@ func splitPath(p string) []string {
 }
 
 func SurveyTask(input *source.ReviewInput, language string) string {
-	return surveyTaskWithHints(renderChangeHints(input), language)
+	var checklists string
+	if input != nil {
+		snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
+		checklists = snap.RenderSurveySection(reviewedPaths(input))
+	}
+	return surveyTask(renderChangeHints(input), checklists, language)
 }
 
-func surveyTaskWithHints(hints, language string) string {
+func surveyTaskForOpts(common CommonPrompts, opts Options, snap *checklistSnapshot) string {
+	hints := common.changeHintsFor(opts.Input)
+	var checklists string
+	if opts.Input != nil {
+		if snap == nil {
+			snap = newChecklistSnapshot(context.Background(), opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap)
+		}
+		checklists = snap.RenderSurveySection(reviewedPaths(opts.Input))
+	}
+	return surveyTask(hints, checklists, opts.Language)
+}
+
+func surveyTask(hints, checklistsSection, language string) string {
 	return collapseBlankLines(render(template("task-survey.md"), map[string]string{
-		"LANGUAGE":     languageName(language),
-		"CHANGE_HINTS": hints,
+		"LANGUAGE":           languageName(language),
+		"CHANGE_HINTS":       hints,
+		"CHECKLISTS_SECTION": checklistsSection,
 	}))
 }
 
@@ -485,18 +526,33 @@ func renderChangeHints(input *source.ReviewInput) string {
 }
 
 func reviewGroups(files []*diff.File, common CommonPrompts, maxGroups int) (kept, dropped []plan.Group) {
+	return reviewGroupsWithSnapshot(files, common, maxGroups, "en", newChecklistSnapshot(context.Background(), nil, false, DefaultChecklistByteCap))
+}
+
+func reviewGroupsWithSnapshot(files []*diff.File, common CommonPrompts, maxGroups int, language string, snap *checklistSnapshot) (kept, dropped []plan.Group) {
 	return plan.CappedWithOptions(files, plan.Options{
 		Budget:    plan.DefaultGroupDiffBudget,
 		MaxBudget: fullDiffCap,
 		MaxGroups: maxGroups,
-		Fits:      reviewGroupFits(common.FullDiff),
+		Fits:      reviewGroupFits(common.FullDiff, language, snap),
 	})
 }
 
-func reviewGroupFits(fullInL2 bool) func(plan.Group, int) bool {
+func reviewGroupFits(fullInL2 bool, language string, snap *checklistSnapshot) func(plan.Group, int) bool {
 	taskTpl := template("task-review.md")
 	findingsFmt := strings.TrimSpace(template("format-findings.md"))
-	const emptyNote = "If you found no problem, reply with `{\"findings\": []}`. This is a normal result."
+	assessmentSection := ""
+	emptyNote := "If you found no problem, reply with `{\"findings\": []}`. This is a normal result."
+	if fullInL2 {
+		// Single-group full-diff reviews include assessment instructions and the
+		// assessed findings schema; size conservatively against that worst case.
+		assessmentSection = "\n" + assessmentInstructions(language) + "\n"
+		findingsFmt = strings.TrimSpace(template("format-findings-assessed.md"))
+		emptyNote = "If you found no line-level problem, set `\"findings\"` to `[]` and still include `\"assessment\"`. This is a normal result."
+	}
+	if snap == nil {
+		snap = newChecklistSnapshot(context.Background(), nil, false, DefaultChecklistByteCap)
+	}
 	return func(group plan.Group, budget int) bool {
 		var fileLines []string
 		for _, p := range group.Paths() {
@@ -507,11 +563,12 @@ func reviewGroupFits(fullInL2 bool) func(plan.Group, int) bool {
 			groupDiff = "\nDiff for your group:\n\n" + group.Diff() + "\n"
 		}
 		rendered := collapseBlankLines(render(taskTpl, map[string]string{
-			"GROUP_INDEX":         "99",
-			"GROUP_COUNT":         "99",
+			"GROUP_INDEX":         "9999",
+			"GROUP_COUNT":         "9999",
 			"GROUP_FILES":         strings.Join(fileLines, "\n"),
 			"GROUP_DIFF":          groupDiff,
-			"ASSESSMENT_SECTION":  "",
+			"ASSESSMENT_SECTION":  assessmentSection,
+			"CHECKLISTS_SECTION":  snap.RenderReviewSection(group.Paths()),
 			"FINDINGS_FORMAT":     findingsFmt,
 			"EMPTY_FINDINGS_NOTE": emptyNote,
 		}))
@@ -539,6 +596,19 @@ func plural(n int, word string) string {
 }
 
 func DirectionTask(directions []Direction, index int, language string) string {
+	return directionTask(directions, index, language, "")
+}
+
+func DirectionTaskForInput(input *source.ReviewInput, directions []Direction, index int, language string) string {
+	var reviewed []*diff.File
+	if input != nil && input.Diff != nil {
+		reviewed = input.Diff.Reviewed()
+	}
+	snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
+	return directionTask(directions, index, language, snap.RenderDirectionSection(directions[index-1], reviewed))
+}
+
+func directionTask(directions []Direction, index int, language, checklistsSection string) string {
 	d := directions[index-1]
 	task := render(template("task-direction.md"), map[string]string{
 		"DIRECTION_INDEX":     fmt.Sprint(index),
@@ -547,6 +617,7 @@ func DirectionTask(directions []Direction, index int, language string) string {
 		"DIRECTION_FOCUS":     d.Focus,
 		"DIRECTION_QUESTIONS": directionQuestions(d),
 		"OTHER_DIRECTIONS":    otherDirections(directions, index),
+		"CHECKLISTS_SECTION":  checklistsSection,
 		"FINDINGS_FORMAT":     strings.TrimSpace(template("format-findings.md")),
 		"LANGUAGE":            languageName(language),
 	})
@@ -613,10 +684,11 @@ func manifest(set *diff.Set) string {
 }
 
 func ReviewTask(group plan.Group, count int, fullInL2 bool, language string) string {
-	return reviewTask(group, count, fullInL2, count == 1 && fullInL2, language)
+	checklistsSection := defaultChecklistResolver().RenderReviewSection(group.Paths(), DefaultChecklistByteCap)
+	return reviewTask(group, count, fullInL2, count == 1 && fullInL2, language, checklistsSection)
 }
 
-func reviewTask(group plan.Group, count int, fullInL2, includeAssessment bool, language string) string {
+func reviewTask(group plan.Group, count int, fullInL2, includeAssessment bool, language, checklistsSection string) string {
 	var fileLines []string
 	for _, p := range group.Paths() {
 		fileLines = append(fileLines, "- "+p)
@@ -639,6 +711,7 @@ func reviewTask(group plan.Group, count int, fullInL2, includeAssessment bool, l
 		"GROUP_FILES":         strings.Join(fileLines, "\n"),
 		"GROUP_DIFF":          groupDiff,
 		"ASSESSMENT_SECTION":  assessmentSection,
+		"CHECKLISTS_SECTION":  checklistsSection,
 		"FINDINGS_FORMAT":     findingsFormat,
 		"EMPTY_FINDINGS_NOTE": emptyNote,
 	}))
