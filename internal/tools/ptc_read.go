@@ -22,7 +22,7 @@ func (t simpleTool) ReadJSON(ctx context.Context, args json.RawMessage, limit in
 	if limit > 0 {
 		env.OutputCap = min(env.cap(), limit)
 	}
-	if env.Snapshot == nil && env.RepoDir == "" {
+	if t.name != "read_diff" && env.Snapshot == nil && env.RepoDir == "" {
 		return nil, errors.New("missing repository")
 	}
 	if err := env.Snapshot.Err(); err != nil {
@@ -37,6 +37,8 @@ func (t simpleTool) ReadJSON(ctx context.Context, args json.RawMessage, limit in
 		data, err = env.metadataJSON(ctx, t.name, args)
 	case "read_file", "read_base_file", "read_files":
 		data, err = env.filesJSON(ctx, t.name, args)
+	case "read_diff":
+		data, err = env.readDiffJSON(ctx, args)
 	default:
 		return nil, errors.New("unsupported read")
 	}
