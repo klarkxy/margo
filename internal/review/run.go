@@ -51,9 +51,11 @@ type Options struct {
 	IdleTimeout              time.Duration
 	Timeout                  time.Duration
 	Progress                 func(stage string)
+	Logf                     func(format string, args ...any)
 	Artifacts                *Artifacts
 	Checkpoints              *CheckpointStore
 	Fresh                    bool
+	FailoverIncomplete       bool
 	RetryIncomplete          bool
 	DebugLogs                bool
 	DisableBuiltInChecklists bool
@@ -168,6 +170,19 @@ func (opts Options) checkpointEndpoint() string {
 		return strings.TrimSpace(opts.EndpointModel)
 	}
 	return strings.TrimSpace(opts.Model)
+}
+
+func (opts Options) shouldRetryIncomplete(err error) bool {
+	if err == nil {
+		return false
+	}
+	if opts.FailoverIncomplete && llm.IsFailoverEligibleError(err) {
+		return true
+	}
+	if opts.RetryIncomplete && llm.IsTransientError(err) {
+		return true
+	}
+	return false
 }
 
 var errEveryReviewerFailed = errors.New("every reviewer failed")
@@ -385,10 +400,13 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	// whole review (including resumed turns) by its stable input identity.
 	opts.sessionID = fingerprint[:32]
 	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
-	if cp != nil && opts.Discussions != nil {
-		cp.discussionIncomplete = opts.Discussions.Incomplete
-		if cp.cp.DiscussionIncomplete {
-			opts.Discussions.MarkIncomplete()
+	if cp != nil {
+		cp.logf = opts.Logf
+		if opts.Discussions != nil {
+			cp.discussionIncomplete = opts.Discussions.Incomplete
+			if cp.cp.DiscussionIncomplete {
+				opts.Discussions.MarkIncomplete()
+			}
 		}
 	}
 
@@ -399,7 +417,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 	defer func() {
 		if cp != nil && cp.store != nil {
-			outputs.CloseKeeping(cp.retained)
+			outputs.CloseKeeping(cp.retainedOutputs())
 		} else {
 			outputs.Close()
 		}
@@ -544,7 +562,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 		if err != nil {
 			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: llm.SanitizeErrorText(err.Error())})
-			if missingModelEndpoint(err) || (opts.RetryIncomplete && !budgetFired() && llm.IsFailoverEligibleError(err)) {
+			if missingModelEndpoint(err) || (!budgetFired() && opts.shouldRetryIncomplete(err)) {
 				// Preserve survey turn checkpoint on disk so a backup model or backoff retry can resume cleanly.
 			} else if !budgetFired() {
 				err = nil
@@ -570,7 +588,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
-					if missingModelEndpoint(err) || (opts.RetryIncomplete && !budgetFired() && llm.IsFailoverEligibleError(err)) {
+					if missingModelEndpoint(err) || (!budgetFired() && opts.shouldRetryIncomplete(err)) {
 						// Return retryable planner error while preserving completed survey checkpoint.
 					} else if !budgetFired() {
 						err = nil
@@ -592,7 +610,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				}
 				_ = manifestBuilder.SealDirections()
 				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewersWithCheckpoint(ctx, opts, common, directions, surveyRes, toolset, artifacts, cp, !plannerFallback, addUsage, progress)
-				if err != nil && plannerFallback && !missingModelEndpoint(err) && !budgetFired() && !(opts.RetryIncomplete && llm.IsFailoverEligibleError(err)) {
+				if err != nil && plannerFallback && !missingModelEndpoint(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
 					result.Failures = append(result.Failures, reviewerFailures...)
 					result.Agents = append(result.Agents, reviewerAgents...)
 					reviewers, reviewerFailures, reviewerAgents = nil, nil, nil
@@ -740,16 +758,16 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		return result, ctx.Err()
 	}
 
-	if opts.RetryIncomplete && !result.TimedOut {
+	if (opts.RetryIncomplete || opts.FailoverIncomplete) && !result.TimedOut {
 		var failedAgents []string
 		var retryCauses []error
 		for _, outcome := range reviewers {
-			if outcome.err != nil && llm.IsFailoverEligibleError(outcome.err) {
+			if outcome.err != nil && opts.shouldRetryIncomplete(outcome.err) {
 				failedAgents = append(failedAgents, outcome.agentName)
 				retryCauses = append(retryCauses, outcome.err)
 			}
 		}
-		if recheckErr != nil && llm.IsFailoverEligibleError(recheckErr) {
+		if recheckErr != nil && opts.shouldRetryIncomplete(recheckErr) {
 			failedAgents = append(failedAgents, "recheck")
 			retryCauses = append(retryCauses, recheckErr)
 		}

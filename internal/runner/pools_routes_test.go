@@ -142,6 +142,73 @@ index 0000000..1111111
 	}
 }
 
+func TestExecuteReviewOnFailoverAvoidsDoubleCountingTerminalCandidate(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	secret.UseMemoryForTest(t)
+	llm.ResetPoolCursorsForTest()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "300")
+		http.Error(w, `{"error":{"message":"rate limited"}}`, http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	if err := secret.Set("p1", "sk-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secret.Set("p2", "sk-2"); err != nil {
+		t.Fatal(err)
+	}
+
+	parsedDiff, err := diff.Parse([]byte("diff --git a/a.go b/a.go\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/a.go\n@@ -0,0 +1,2 @@\n+package a\n+var X = 1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := t.TempDir()
+	input := &source.ReviewInput{RepoDir: repoDir, MainDir: repoDir, Diff: parsedDiff}
+
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{
+		{Name: "p1", Protocol: store.ProtocolOpenAIChat, BaseURL: srv.URL + "/v1"},
+		{Name: "p2", Protocol: store.ProtocolOpenAIChat, BaseURL: srv.URL + "/v1"},
+	}
+	cfg.Pools = map[string]store.PoolConfig{
+		"pair": {Strategy: store.PoolStrategyFailover, Models: []string{"p1/m1", "p2/m2"}},
+	}
+
+	// Single model: no failover happens, so OnFailover must not fire (caller records finishAttempt once).
+	var singleFailovers []string
+	res, err := ExecuteReview(context.Background(), cfg, ReviewOptions{
+		Model:      "p1/m1",
+		Plan:       "groups",
+		OnFailover: func(m string, err error) { singleFailovers = append(singleFailovers, m) },
+	}, input)
+	if err == nil {
+		t.Fatal("expected single model 429 error")
+	}
+	if res.Model != "p1/m1" || len(singleFailovers) != 0 {
+		t.Fatalf("single model res.Model=%q OnFailover=%v, want p1/m1 and empty OnFailover", res.Model, singleFailovers)
+	}
+
+	// Pool where both fail: p1/m1 fails over to p2/m2 (OnFailover fires once for p1/m1),
+	// while terminal p2/m2 is returned as res.Model without firing OnFailover.
+	var poolFailovers []string
+	res, err = ExecuteReview(context.Background(), cfg, ReviewOptions{
+		Model:      "@pair",
+		Plan:       "groups",
+		OnFailover: func(m string, err error) { poolFailovers = append(poolFailovers, m) },
+	}, input)
+	if err == nil {
+		t.Fatal("expected pool exhaustion 429 error")
+	}
+	if res.Model != "p2/m2" {
+		t.Fatalf("pool terminal res.Model = %q, want p2/m2", res.Model)
+	}
+	if len(poolFailovers) != 1 || poolFailovers[0] != "p1/m1" {
+		t.Fatalf("pool OnFailover = %v, want [p1/m1] only", poolFailovers)
+	}
+}
+
 func TestPreparePRReviewRecordsSelectedMemberEffort(t *testing.T) {
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))

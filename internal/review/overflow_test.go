@@ -101,10 +101,10 @@ func runOverflowReview(t *testing.T, spare *overflowSpareStreamer, retryIncomple
 		Model:           "home-model",
 		EndpointModel:   "home",
 		Plan:            "survey",
-		Pool:            pool,
-		Overflow:        []Endpoint{{Name: "spare", Client: spare, Model: "spare-model", Effort: "low"}, {Name: "home", Client: spare}},
-		RetryIncomplete: retryIncomplete,
-		Artifacts:       artifacts,
+		Pool:               pool,
+		Overflow:           []Endpoint{{Name: "spare", Client: spare, Model: "spare-model", Effort: "low"}, {Name: "home", Client: spare}},
+		FailoverIncomplete: retryIncomplete,
+		Artifacts:          artifacts,
 	})
 }
 

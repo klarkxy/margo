@@ -335,7 +335,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
 	if outcome == state.OutcomeSucceeded {
-		e.breakers.Record(endpoint, "", now)
+		if result.Draft == nil || !result.Draft.IsIncomplete() {
+			e.breakers.Record(endpoint, "", now)
+		}
 	} else if outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut {
 		e.breakers.Record(endpoint, errClass, now)
 	}
