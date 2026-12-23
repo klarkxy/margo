@@ -11,12 +11,19 @@ import (
 )
 
 func (env Env) queryFiles(ctx context.Context, raw json.RawMessage) ([]string, *depWalkResult, error) {
-	var a struct {
-		Glob string `json:"glob"`
+	a, err := parseFindArgs(raw)
+	if err != nil {
+		return nil, nil, err
 	}
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return nil, nil, fmt.Errorf("arguments are not valid JSON: %v", err)
+	return env.queryFilesParsed(ctx, a)
+}
+
+func (env Env) queryFilesParsed(ctx context.Context, a findArgs) ([]string, *depWalkResult, error) {
+	if a.Base {
+		lines, err := env.queryBaseFiles(ctx, a.Glob)
+		return lines, nil, err
 	}
+	env = env.withSensitivePaths()
 	if env.localDependencyGlob(a.Glob) {
 		res, err := env.dependencyFiles(ctx, a.Glob)
 		return nil, &res, err
@@ -39,12 +46,33 @@ type grepResult struct {
 }
 
 func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string, native bool) (grepResult, error) {
-	if env.localDependencyGlob(o.glob) {
-		return env.queryDependencyGrep(ctx, o, notes, native)
-	}
-	matches, err := env.backend().Grep(ctx, GrepRequest{Pattern: o.pattern, Glob: o.glob, IgnoreCase: o.ignoreCase, Context: o.context, Mode: o.mode})
-	if err != nil {
-		return grepResult{}, err
+	env = env.withSensitivePaths()
+	var matches []GrepMatch
+	var err error
+	if o.base {
+		baseRev := env.baseRevision()
+		if baseRev == "" {
+			return grepResult{}, fmt.Errorf("no base version is available")
+		}
+		cleanGlob, gerr := env.normalizeBaseGlob(o.glob, true)
+		if gerr != nil {
+			return grepResult{}, gerr
+		}
+		matches, err = env.backend().GrepBase(ctx, GrepRequest{Pattern: o.pattern, Glob: cleanGlob, IgnoreCase: o.ignoreCase, Context: o.context, Mode: o.mode})
+		if err != nil {
+			return grepResult{}, err
+		}
+		if native {
+			notes = prependBaseGrepNotes(baseRev, notes)
+		}
+	} else {
+		if env.localDependencyGlob(o.glob) {
+			return env.queryDependencyGrep(ctx, o, notes, native)
+		}
+		matches, err = env.backend().Grep(ctx, GrepRequest{Pattern: o.pattern, Glob: o.glob, IgnoreCase: o.ignoreCase, Context: o.context, Mode: o.mode})
+		if err != nil {
+			return grepResult{}, err
+		}
 	}
 	var entries []grepEntry
 	counts := map[string]int{}
@@ -108,7 +136,14 @@ type searchItem struct {
 	ContextClipped bool            `json:"context_clipped,omitempty"`
 }
 
+type searchMeta struct {
+	side     string
+	revision string
+}
+
 type searchPage struct {
+	Side       string            `json:"side,omitempty"`
+	Revision   string            `json:"revision,omitempty"`
 	Items      []json.RawMessage `json:"items"`
 	Truncated  bool              `json:"truncated"`
 	NextOffset int               `json:"next_offset,omitempty"`
@@ -121,7 +156,11 @@ func (env Env) searchJSON(ctx context.Context, name string, raw json.RawMessage)
 	env = env.withSensitivePaths()
 	switch name {
 	case "find_files":
-		paths, deps, err := env.queryFiles(ctx, raw)
+		q, err := parseFindArgs(raw)
+		if err != nil {
+			return nil, err
+		}
+		paths, deps, err := env.queryFilesParsed(ctx, q)
 		if err != nil {
 			return nil, err
 		}
@@ -129,12 +168,18 @@ func (env Env) searchJSON(ctx context.Context, name string, raw json.RawMessage)
 		if deps != nil {
 			total = len(deps.files)
 		}
-		return searchPageJSON(ctx, env.cap(), 0, total, total, false, deps != nil && deps.hit, func(i int) searchItem {
+		version := "head"
+		var meta searchMeta
+		if q.Base {
+			version = "base"
+			meta = searchMeta{side: "base", revision: env.baseRevision()}
+		}
+		return searchPageJSON(ctx, env.cap(), 0, total, total, false, deps != nil && deps.hit, meta, func(i int) searchItem {
 			if deps != nil {
 				f := deps.files[i]
 				return searchItem{Path: f.path, Version: deps.version(f), Kind: "file"}
 			}
-			return searchItem{Path: paths[i], Version: "head", Kind: "file"}
+			return searchItem{Path: paths[i], Version: version, Kind: "file"}
 		})
 	case "grep":
 		o, notes, err := parseGrepArgs(raw)
@@ -149,8 +194,14 @@ func (env Env) searchJSON(ctx context.Context, name string, raw json.RawMessage)
 		if o.mode != "content" {
 			total = len(r.counts)
 		}
-		return searchPageJSON(ctx, env.cap(), o.offset, o.maxResults, total, true, r.hit, func(i int) searchItem {
-			item := searchItem{Version: "head", Kind: "match"}
+		version := "head"
+		var meta searchMeta
+		if o.base {
+			version = "base"
+			meta = searchMeta{side: "base", revision: env.baseRevision()}
+		}
+		return searchPageJSON(ctx, env.cap(), o.offset, o.maxResults, total, true, r.hit, meta, func(i int) searchItem {
+			item := searchItem{Version: version, Kind: "match"}
 			if o.mode == "content" {
 				u := r.units[i]
 				item.Path, item.Line = u.path, u.line
@@ -182,14 +233,14 @@ func (env Env) searchJSON(ctx context.Context, name string, raw json.RawMessage)
 }
 
 // Count encoded bytes, including escaping, commas and the continuation field.
-func searchPageJSON(ctx context.Context, limit, offset, maxResults, total int, pageable, incomplete bool, at func(int) searchItem) (json.RawMessage, error) {
-	page := searchPage{Items: []json.RawMessage{}, Truncated: incomplete}
+func searchPageJSON(ctx context.Context, limit, offset, maxResults, total int, pageable, incomplete bool, meta searchMeta, at func(int) searchItem) (json.RawMessage, error) {
+	page := searchPage{Side: meta.side, Revision: meta.revision, Items: []json.RawMessage{}, Truncated: incomplete}
 	used := 0
 	for i := offset; i < total && i-offset < maxResults; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		header := searchPage{Items: []json.RawMessage{}, Truncated: incomplete || i+1 < total}
+		header := searchPage{Side: meta.side, Revision: meta.revision, Items: []json.RawMessage{}, Truncated: incomplete || i+1 < total}
 		if pageable && i+1 < total {
 			header.NextOffset = i + 1
 		}
