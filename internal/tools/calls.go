@@ -378,6 +378,14 @@ func (env Env) ReadHeadContent(ctx context.Context, path string) (string, error)
 	if err != nil {
 		return "", err
 	}
+	// Check already-completed head cache before applying any caller IO deadline
+	// so cached files remain readable even after a shared timeout expires.
+	if blob, ok := env.cache.getHead(rel); ok {
+		if blob.Binary || blob.FromBase || strings.ContainsRune(blob.Content, 0) {
+			return "", os.ErrNotExist
+		}
+		return blob.Content, nil
+	}
 	blob, err := env.headBlob(ctx, rel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || layerfs.IsCode(err, "NotFound") {

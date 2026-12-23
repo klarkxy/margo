@@ -22,10 +22,15 @@ type batchReviewServer struct {
 	server             *httptest.Server
 	mu                 sync.Mutex
 	headSHA            string
+	prState            string
+	prDraft            bool
 	failReviewAttempt  int
+	failReview422Msg   string
+	leavePendingOn422  bool
 	failListComments   bool
 	quarantineLine     int
 	reviewAttempts     int
+	deletedReviewIDs   []int64
 	nextReviewID       int64
 	nextCommentID      int64
 	reviews            []storedReview
@@ -36,6 +41,7 @@ type storedReview struct {
 	ID          int64
 	Body        string
 	CommitID    string
+	State       string
 	SubmittedAt time.Time
 }
 
@@ -43,6 +49,7 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 	t.Helper()
 	s := &batchReviewServer{
 		headSHA:            headSHA,
+		prState:            "open",
 		nextReviewID:       100,
 		nextCommentID:      1000,
 		commentsByReviewID: map[int64][]gh.PullComment{},
@@ -53,16 +60,21 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 		case r.Method == http.MethodGet && r.URL.Path == "/user":
 			_ = json.NewEncoder(w).Encode(map[string]string{"login": "Margo"})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+			s.mu.Lock()
+			head := s.headSHA
+			state := s.prState
+			isDraft := s.prDraft
+			s.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"number":   7,
 				"title":    "batch PR",
 				"body":     "body",
-				"state":    "open",
-				"draft":    false,
+				"state":    state,
+				"draft":    isDraft,
 				"locked":   false,
 				"html_url": "https://github.com/o/r/pull/7",
 				"user":     map[string]any{"login": "alice"},
-				"head":     map[string]any{"sha": s.headSHA},
+				"head":     map[string]any{"sha": head},
 				"base":     map[string]any{"repo": map[string]any{"full_name": "o/r"}, "sha": strings.Repeat("c", 40), "ref": "main"},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
@@ -79,10 +91,24 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 			s.reviewAttempts++
 			attempt := s.reviewAttempts
 			failAttempt := s.failReviewAttempt
+			fail422Msg := s.failReview422Msg
+			leavePending := s.leavePendingOn422
 			badLine := s.quarantineLine
 			s.mu.Unlock()
 
 			if failAttempt > 0 && attempt == failAttempt {
+				if fail422Msg != "" {
+					if leavePending {
+						s.mu.Lock()
+						pid := s.nextReviewID
+						s.nextReviewID++
+						s.reviews = append(s.reviews, storedReview{ID: pid, Body: req.Body, CommitID: req.CommitID, State: "PENDING"})
+						s.mu.Unlock()
+					}
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_ = json.NewEncoder(w).Encode(map[string]any{"message": "Validation Failed", "errors": []string{fail422Msg}})
+					return
+				}
 				w.WriteHeader(http.StatusInternalServerError)
 				_ = json.NewEncoder(w).Encode(map[string]any{"message": "transient batch failure"})
 				return
@@ -108,7 +134,7 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 			id := s.nextReviewID
 			s.nextReviewID++
 			submitted := time.Date(2026, 1, 2, 3, 4, int(id-100), 0, time.UTC)
-			s.reviews = append(s.reviews, storedReview{ID: id, Body: req.Body, CommitID: req.CommitID, SubmittedAt: submitted})
+			s.reviews = append(s.reviews, storedReview{ID: id, Body: req.Body, CommitID: req.CommitID, State: "COMMENTED", SubmittedAt: submitted})
 			for _, c := range req.Comments {
 				cid := s.nextCommentID
 				s.nextCommentID++
@@ -126,21 +152,43 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 				"html_url":     fmt.Sprintf("https://github.com/o/r/pull/7#pullrequestreview-%d", id),
 				"submitted_at": submitted,
 			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/7/reviews/"):
+			var reviewID int64
+			_, _ = fmt.Sscanf(r.URL.Path, "/repos/o/r/pulls/7/reviews/%d", &reviewID)
+			s.mu.Lock()
+			s.deletedReviewIDs = append(s.deletedReviewIDs, reviewID)
+			kept := s.reviews[:0]
+			for _, rev := range s.reviews {
+				if rev.ID != reviewID {
+					kept = append(kept, rev)
+				}
+			}
+			s.reviews = kept
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
 			s.mu.Lock()
 			reviews := append([]storedReview(nil), s.reviews...)
 			s.mu.Unlock()
 			out := make([]map[string]any, 0, len(reviews))
 			for _, rev := range reviews {
-				out = append(out, map[string]any{
-					"id":           rev.ID,
-					"html_url":     fmt.Sprintf("https://github.com/o/r/pull/7#pullrequestreview-%d", rev.ID),
-					"body":         rev.Body,
-					"commit_id":    rev.CommitID,
-					"state":        "COMMENTED",
-					"submitted_at": rev.SubmittedAt,
-					"user":         map[string]any{"login": "Margo"},
-				})
+				state := rev.State
+				if state == "" {
+					state = "COMMENTED"
+				}
+				item := map[string]any{
+					"id":        rev.ID,
+					"html_url":  fmt.Sprintf("https://github.com/o/r/pull/7#pullrequestreview-%d", rev.ID),
+					"body":      rev.Body,
+					"commit_id": rev.CommitID,
+					"state":     state,
+					"user":      map[string]any{"login": "Margo"},
+				}
+				if !rev.SubmittedAt.IsZero() {
+					item["submitted_at"] = rev.SubmittedAt
+				}
+				out = append(out, item)
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/7/reviews/") && strings.HasSuffix(r.URL.Path, "/comments"):
@@ -313,5 +361,128 @@ func TestPostMultiBatchReconcileReadsCommentsAcrossAllReviewIDsAndPersistsQuaran
 		if row.CommentID == 0 {
 			t.Fatalf("valid finding %s missing CommentID after multi-review reconcile", row.Finding.ID)
 		}
+	}
+}
+
+func TestPartialBatchRecoveryRevalidatesPRAndAbandonsOnStaleOrClosedPR(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*batchReviewServer)
+	}{
+		{"head moved", func(s *batchReviewServer) { s.headSHA = strings.Repeat("b", 40) }},
+		{"PR closed", func(s *batchReviewServer) { s.prState = "closed" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			head := strings.Repeat("a", 40)
+			ts := newBatchReviewServer(t, head)
+			ts.failReviewAttempt = 2 // Batch 1 lands; Batch 2 fails with 500.
+
+			db := openBookLedger(t)
+			draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+			deps := Deps{
+				Ledger: db,
+				GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
+			}
+			if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+				t.Fatalf("expected pending intent after mid-batch 500, got %v", err)
+			}
+
+			ts.mu.Lock()
+			ts.failReviewAttempt = 0
+			attemptsBefore := ts.reviewAttempts
+			tc.mutate(ts)
+			ts.mu.Unlock()
+
+			res, err := Post(ctx, deps, draft.ID, nil, nil)
+			if !errors.Is(err, ErrRefused) {
+				t.Fatalf("expected ErrRefused abandoning stale/closed partial recovery, got %v", err)
+			}
+			if res.ReviewID != 100 {
+				t.Fatalf("expected partial receipt ReviewID=100, got %#v", res)
+			}
+			ts.mu.Lock()
+			attemptsAfter := ts.reviewAttempts
+			ts.mu.Unlock()
+			if attemptsAfter != attemptsBefore {
+				t.Fatalf("reconcile must not POST new reviews to stale/closed PR: attempts %d -> %d", attemptsBefore, attemptsAfter)
+			}
+			loaded, err := db.LoadDraft(draft.ID)
+			if err != nil || loaded.PublishIntent != nil || loaded.Posted == nil || !loaded.Posted.Partial || len(loaded.Posted.ReviewIDs) != 1 || loaded.Posted.ReviewIDs[0] != 100 {
+				t.Fatalf("expected finalized partial receipt with cleared intent, got %#v, %v", loaded, err)
+			}
+		})
+	}
+
+	t.Run("SkipDraft refuses automatic recovery when PR became draft without sending review", func(t *testing.T) {
+		ctx := context.Background()
+		head := strings.Repeat("a", 40)
+		ts := newBatchReviewServer(t, head)
+		ts.failReviewAttempt = 2
+
+		db := openBookLedger(t)
+		draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+		deps := Deps{
+			Ledger:        db,
+			GitHub:        &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
+			SkipDraft:     true,
+			AllowAutoPost: func(gh.PR) bool { return true },
+		}
+		if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+			t.Fatalf("expected pending intent, got %v", err)
+		}
+		ts.mu.Lock()
+		ts.failReviewAttempt = 0
+		ts.prDraft = true
+		attemptsBefore := ts.reviewAttempts
+		ts.mu.Unlock()
+
+		if _, err := Post(ctx, deps, draft.ID, nil, nil); !errors.Is(err, ErrDraftPR) {
+			t.Fatalf("expected ErrDraftPR on draft PR auto-recovery, got %v", err)
+		}
+		ts.mu.Lock()
+		attemptsAfter := ts.reviewAttempts
+		ts.mu.Unlock()
+		if attemptsAfter != attemptsBefore {
+			t.Fatalf("must not POST review to draft PR: attempts %d -> %d", attemptsBefore, attemptsAfter)
+		}
+	})
+}
+
+func TestPostPartsNonComment422CleansPendingReviewAndFinalizesPartialReceipt(t *testing.T) {
+	ctx := context.Background()
+	head := strings.Repeat("a", 40)
+	ts := newBatchReviewServer(t, head)
+	ts.failReviewAttempt = 2
+	ts.failReview422Msg = "Commit sha is not part of the pull request"
+	ts.leavePendingOn422 = true
+
+	db := openBookLedger(t)
+	draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+	deps := Deps{
+		Ledger: db,
+		GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
+	}
+
+	res, err := Post(ctx, deps, draft.ID, nil, confirmYes)
+	if !errors.Is(err, ErrRefused) {
+		t.Fatalf("expected ErrRefused after post-parts non-comment 422, got %v", err)
+	}
+	if res.ReviewID != 100 {
+		t.Fatalf("expected landed part review ID 100, got %#v", res)
+	}
+	ts.mu.Lock()
+	deleted := append([]int64(nil), ts.deletedReviewIDs...)
+	ts.mu.Unlock()
+	if len(deleted) != 1 || deleted[0] != 101 {
+		t.Fatalf("expected leftover PENDING review 101 to be deleted, got deleted=%v", deleted)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.PublishIntent != nil || loaded.Posted == nil || !loaded.Posted.Partial || len(loaded.Posted.ReviewIDs) != 1 || loaded.Posted.ReviewIDs[0] != 100 {
+		t.Fatalf("draft should have partial receipt and cleared intent (not wedged): %#v, %v", loaded, err)
+	}
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 50 {
+		t.Fatalf("expected 50 landed PRFindings recorded, got %d err=%v", len(rows), err)
 	}
 }

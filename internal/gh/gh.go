@@ -63,6 +63,7 @@ type APIErrorDetail struct {
 	Field    string `json:"field,omitempty"`
 	Code     string `json:"code,omitempty"`
 	Message  string `json:"message,omitempty"`
+	Detail   string `json:"detail,omitempty"`
 }
 
 type APIError struct {
@@ -496,11 +497,12 @@ func parseAPIErrorAt(method, path string, status int, header http.Header, data [
 				}
 				var detail APIErrorDetail
 				if err := json.Unmarshal(rawItem, &detail); err == nil &&
-					(detail.Resource != "" || detail.Field != "" || detail.Code != "" || detail.Message != "") {
+					(detail.Resource != "" || detail.Field != "" || detail.Code != "" || detail.Message != "" || detail.Detail != "") {
 					detail.Resource = redactDetail(detail.Resource)
 					detail.Field = redactDetail(detail.Field)
 					detail.Code = redactDetail(detail.Code)
 					detail.Message = redactDetail(detail.Message)
+					detail.Detail = redactDetail(detail.Detail)
 					parsedErrors = append(parsedErrors, detail)
 				}
 			}

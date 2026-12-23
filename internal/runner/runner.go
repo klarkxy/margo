@@ -894,7 +894,7 @@ func definitivelyRejectedReview(err error) bool {
 type intentReviews struct {
 	primary     gh.PullReview
 	parts       []gh.PullReview
-	unsubmitted gh.PullReview
+	unsubmitted []gh.PullReview
 }
 
 func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft) (intentReviews, error) {
@@ -957,8 +957,10 @@ func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft
 			return intentReviews{}, errors.New("GitHub review matching the publish intent has no ID")
 		}
 		if !submitted {
-			unsubmittedIDs[review.ID] = true
-			out.unsubmitted = review
+			if !unsubmittedIDs[review.ID] {
+				unsubmittedIDs[review.ID] = true
+				out.unsubmitted = append(out.unsubmitted, review)
+			}
 			continue
 		}
 		if isPart {
@@ -979,10 +981,37 @@ func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft
 	if len(unsubmittedIDs) > 1 {
 		return intentReviews{}, errors.New("multiple GitHub reviews match the publish intent")
 	}
-	if out.unsubmitted.ID == 0 && foreignMarker != nil {
+	if len(out.unsubmitted) == 0 && foreignMarker != nil {
 		return intentReviews{}, fmt.Errorf("GitHub review %d has the publish marker but is not verified as yours; reconcile using the original publishing account", foreignMarker.ID)
 	}
 	return out, nil
+}
+
+func deletePendingReviews(ctx context.Context, client *gh.Client, draft store.Draft, pending []gh.PullReview) error {
+	for _, review := range pending {
+		if review.ID <= 0 {
+			continue
+		}
+		if review.State != "PENDING" || !review.SubmittedAt.IsZero() {
+			return fmt.Errorf("GitHub review %d matching the publish intent is not pending", review.ID)
+		}
+		if err := client.DeletePendingReview(ctx, draft.Owner, draft.Repo, draft.Number, review.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func cleanupPendingIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft, intent store.PublishIntent) error {
+	probe := draft
+	intentCopy := intent
+	intentCopy.Rejected422 = true
+	probe.PublishIntent = &intentCopy
+	found, err := findIntentReviews(ctx, client, probe)
+	if err != nil {
+		return err
+	}
+	return deletePendingReviews(ctx, client, draft, found.unsubmitted)
 }
 
 func uniqueReviewIDs(reviews []gh.ReviewResult) []int64 {
@@ -1031,7 +1060,144 @@ func inferredBodyQuarantined(body string, expectedInline []gh.ReviewComment) []s
 	return quarantined
 }
 
-func reconcileReview(ctx context.Context, ledger Ledger, client *gh.Client, draft, publication store.Draft, drop map[string]bool, commentIDs map[string]int64, expectedInline []gh.ReviewComment, token string) (store.PostRecord, error) {
+// partialAbandonError signals that partial batch reviews already landed on
+// GitHub and the draft was finalized with a partial receipt because recovery
+// could not safely submit more reviews to the target PR/commit.
+type partialAbandonError struct {
+	result PostResult
+	cause  error
+}
+
+func (e *partialAbandonError) Error() string { return e.cause.Error() }
+func (e *partialAbandonError) Unwrap() error { return e.cause }
+
+func finalizePartialReceipt(ctx context.Context, d Deps, client *gh.Client, draft, publication store.Draft, drop map[string]bool, commentIDs map[string]int64, intent store.PublishIntent, parts []gh.PullReview, token string, cause error) (PostResult, error) {
+	partIDs := make([]int64, 0, len(parts))
+	allowedParts := make(map[int64]bool, len(parts))
+	for _, part := range parts {
+		if part.ID > 0 && !allowedParts[part.ID] {
+			allowedParts[part.ID] = true
+			partIDs = append(partIDs, part.ID)
+		}
+	}
+	if len(partIDs) == 0 {
+		return PostResult{}, cause
+	}
+	landedCommentIDs := make(map[string]int64)
+	var publisherID int64
+	for _, partID := range partIDs {
+		partComments, err := client.ListReviewComments(ctx, draft.Owner, draft.Repo, draft.Number, partID)
+		if err != nil {
+			return PostResult{}, fmt.Errorf("%w; could not inspect landed partial review %d: %w", cause, partID, err)
+		}
+		for _, comment := range partComments {
+			if comment.ID <= 0 || comment.InReplyToID != 0 || (comment.ReviewID != 0 && !allowedParts[comment.ReviewID]) {
+				continue
+			}
+			id, ok := sink.ParseFindingMetadata(comment.Body)
+			if !ok {
+				continue
+			}
+			if comment.AuthorID > 0 && publisherID == 0 {
+				publisherID = comment.AuthorID
+			}
+			landedCommentIDs[id] = comment.ID
+		}
+	}
+	_, _, postedFindings, skippedFindings := sink.GitHubReview(publication, drop, commentIDs)
+	entries := make([]store.PRFinding, 0, len(landedCommentIDs)+len(skippedFindings))
+	for _, f := range postedFindings {
+		cid := landedCommentIDs[f.ID]
+		if cid == 0 {
+			continue
+		}
+		entries = append(entries, store.PRFinding{
+			Repo:            strings.ToLower(draft.Owner + "/" + draft.Repo),
+			Number:          draft.Number,
+			Finding:         f,
+			Status:          store.PRFindingOpen,
+			CommentID:       cid,
+			PostedDraftID:   draft.ID,
+			LastCheckedHead: draft.HeadSHA,
+		})
+	}
+	for _, f := range skippedFindings {
+		if drop[f.ID] {
+			entries = append(entries, store.PRFinding{
+				Repo:            strings.ToLower(draft.Owner + "/" + draft.Repo),
+				Number:          draft.Number,
+				Finding:         f,
+				Status:          store.PRFindingDismissed,
+				PostedDraftID:   draft.ID,
+				LastCheckedHead: draft.HeadSHA,
+			})
+		}
+	}
+	first := parts[0]
+	postedAt := first.SubmittedAt
+	if postedAt.IsZero() {
+		postedAt = time.Now().UTC()
+	}
+	record := store.PostRecord{
+		ReviewID:          first.ID,
+		ReviewIDs:         partIDs,
+		Partial:           true,
+		PublisherID:       publisherID,
+		RootCommentIDs:    landedCommentIDs,
+		HTMLURL:           first.HTMLURL,
+		PostedAt:          postedAt,
+		Dropped:           intent.Dropped,
+		PublishID:         intent.ID,
+		Verdict:           intent.Verdict,
+		InlineMinSeverity: intent.InlineMinSeverity,
+	}
+	if err := retryPublishWrite(func() error {
+		return finishPublish(d.Ledger, draft.ID, token, record, entries, false)
+	}); err != nil {
+		return PostResult{}, fmt.Errorf("%w; could not record partial receipt: %w", cause, err)
+	}
+	msg := fmt.Sprintf("recorded %d already-landed batch review(s) as a partial receipt and cleared pending intent", len(partIDs))
+	res := PostResult{
+		ReviewAttempted: true,
+		ReviewID:        record.ReviewID,
+		HTMLURL:         record.HTMLURL,
+		Warnings:        []string{msg},
+	}
+	return res, fmt.Errorf("%w: %w; %s", ErrRefused, cause, msg)
+}
+
+func validateRecoveryPR(ctx context.Context, d Deps, client *gh.Client, draft store.Draft) (abandonReason string, err error) {
+	if d.CanWriteReview != nil {
+		if err := d.CanWriteReview(draft.Owner, draft.Repo); err != nil {
+			return "", err
+		}
+	}
+	pr, err := client.GetPR(ctx, draft.Owner, draft.Repo, draft.Number)
+	if err != nil {
+		return "", fmt.Errorf("cannot verify PR %s/%s#%d: %w", draft.Owner, draft.Repo, draft.Number, err)
+	}
+	if !pr.Matches(draft.Owner, draft.Repo, draft.Number) || (pr.State != "closed" && (pr.State != "open" || pr.HeadSHA == "")) {
+		return fmt.Sprintf("cannot verify PR %s/%s#%d", draft.Owner, draft.Repo, draft.Number), nil
+	}
+	if pr.State != "open" {
+		return fmt.Sprintf("PR %s/%s#%d is %s; only open PRs can be reviewed", draft.Owner, draft.Repo, draft.Number, pr.State), nil
+	}
+	if !strings.EqualFold(pr.HeadSHA, draft.HeadSHA) {
+		return fmt.Sprintf("PR %s/%s#%d head moved from %s to %s", draft.Owner, draft.Repo, draft.Number, draft.HeadSHA, pr.HeadSHA), nil
+	}
+	if pr.Locked && d.WriteReviewAvailable != nil && !d.WriteReviewAvailable(draft.Owner, draft.Repo) {
+		return "conversation locked; the review account is not a collaborator", nil
+	}
+	if d.SkipDraft && pr.Draft {
+		return "", ErrDraftPR
+	}
+	if d.SkipDraft && (d.AllowAutoPost == nil || !d.AllowAutoPost(pr)) {
+		return "", ErrAutoPostSkipped
+	}
+	return "", nil
+}
+
+func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publication store.Draft, drop map[string]bool, commentIDs map[string]int64, expectedInline []gh.ReviewComment, token string) (store.PostRecord, error) {
 	if draft.Posted != nil {
 		return *draft.Posted, nil
 	}
@@ -1060,6 +1226,23 @@ func reconcileReview(ctx context.Context, ledger Ledger, client *gh.Client, draf
 		}, nil
 	}
 	if len(found.parts) > 0 {
+		// Always clean up any unsubmitted PENDING review belonging to this
+		// intent even when earlier part reviews have already landed.
+		if err := deletePendingReviews(ctx, client, draft, found.unsubmitted); err != nil {
+			return store.PostRecord{}, err
+		}
+		if intent.Rejected422 || intent.RejectedWithoutReview {
+			res, abandonErr := finalizePartialReceipt(ctx, d, client, draft, publication, drop, commentIDs, *intent, found.parts, token, errors.New("subsequent batch was rejected by GitHub"))
+			return store.PostRecord{}, &partialAbandonError{result: res, cause: abandonErr}
+		}
+		abandonReason, valErr := validateRecoveryPR(ctx, d, client, draft)
+		if valErr != nil {
+			return store.PostRecord{}, valErr
+		}
+		if abandonReason != "" {
+			res, abandonErr := finalizePartialReceipt(ctx, d, client, draft, publication, drop, commentIDs, *intent, found.parts, token, errors.New(abandonReason))
+			return store.PostRecord{}, &partialAbandonError{result: res, cause: abandonErr}
+		}
 		// Partial multi-batch publish landed earlier part review(s) before
 		// failing. Inspect which inline findings already landed and publish
 		// only the remaining batches plus the final primary review.
@@ -1072,7 +1255,7 @@ func reconcileReview(ctx context.Context, ledger Ledger, client *gh.Client, draf
 				return store.PostRecord{}, fmt.Errorf("could not inspect partial review %d before resuming: %w", part.ID, listErr)
 			}
 			for _, comment := range partComments {
-				if comment.ID <= 0 || comment.InReplyToID != 0 {
+				if comment.ID <= 0 || comment.InReplyToID != 0 || (comment.ReviewID != 0 && comment.ReviewID != part.ID) {
 					continue
 				}
 				if id, ok := sink.ParseFindingMetadata(comment.Body); ok {
@@ -1090,8 +1273,34 @@ func reconcileReview(ctx context.Context, ledger Ledger, client *gh.Client, draf
 			BodySuffix:     publishMarker(intent.ID),
 			PartBodySuffix: publishPartMarker(intent.ID),
 			SkipInlineIDs:  skipInline,
+			CleanupPending: func(cctx context.Context) error {
+				return cleanupPendingIntentReviews(cctx, client, draft, *intent)
+			},
 		})
 		if pubErr != nil {
+			var apiErr *gh.APIError
+			if definitivelyRejectedReview(pubErr) && !(errors.As(pubErr, &apiErr) && apiErr.RateLimited) {
+				if errors.As(pubErr, &apiErr) && apiErr.Status == http.StatusUnprocessableEntity {
+					if markErr := d.Ledger.MarkPublishRejected422(draft.ID, token, intent.ID); markErr != nil {
+						return store.PostRecord{}, fmt.Errorf("%w; could not record rejection: %w", pubErr, markErr)
+					}
+					if cleanErr := cleanupPendingIntentReviews(ctx, client, draft, *intent); cleanErr != nil {
+						return store.PostRecord{}, fmt.Errorf("%w; rejected review cleanup is pending: %w", pubErr, cleanErr)
+					}
+				} else {
+					if markErr := d.Ledger.MarkPublishRejectedWithoutReview(draft.ID, token, intent.ID); markErr != nil {
+						return store.PostRecord{}, fmt.Errorf("%w; could not record rejection: %w", pubErr, markErr)
+					}
+				}
+				allParts := append([]gh.PullReview(nil), found.parts...)
+				for _, r := range pub.Reviews {
+					if r.ID > 0 {
+						allParts = append(allParts, gh.PullReview{ID: r.ID, HTMLURL: r.HTMLURL, SubmittedAt: r.SubmittedAt})
+					}
+				}
+				res, abandonErr := finalizePartialReceipt(ctx, d, client, draft, publication, drop, commentIDs, *intent, allParts, token, pubErr)
+				return store.PostRecord{}, &partialAbandonError{result: res, cause: abandonErr}
+			}
 			return store.PostRecord{}, pubErr
 		}
 		if pub.Primary.ID <= 0 {
@@ -1113,25 +1322,23 @@ func reconcileReview(ctx context.Context, ledger Ledger, client *gh.Client, draf
 			InlineMinSeverity: intent.InlineMinSeverity,
 		}, nil
 	}
-	review := found.unsubmitted
+	var review gh.PullReview
+	if len(found.unsubmitted) > 0 {
+		review = found.unsubmitted[0]
+	}
 	if intent.RateLimited {
 		if review.ID != 0 {
 			return store.PostRecord{}, fmt.Errorf("GitHub review %d matching the rate-limited publish intent is not submitted; check the PR before retrying", review.ID)
 		}
-		return store.PostRecord{}, ledger.CancelPublish(draft.ID, token, intent.ID)
+		return store.PostRecord{}, d.Ledger.CancelPublish(draft.ID, token, intent.ID)
 	}
 	if !intent.Rejected422 && !intent.RejectedWithoutReview {
 		return store.PostRecord{}, errors.New("no matching submitted review found on GitHub; no new review was sent")
 	}
-	if review.ID > 0 {
-		if review.State != "PENDING" || !review.SubmittedAt.IsZero() {
-			return store.PostRecord{}, errors.New("GitHub review matching the rejected publish intent is not pending")
-		}
-		if err := client.DeletePendingReview(ctx, draft.Owner, draft.Repo, draft.Number, review.ID); err != nil {
-			return store.PostRecord{}, err
-		}
+	if err := deletePendingReviews(ctx, client, draft, found.unsubmitted); err != nil {
+		return store.PostRecord{}, err
 	}
-	return store.PostRecord{}, ledger.CancelPublish(draft.ID, token, intent.ID)
+	return store.PostRecord{}, d.Ledger.CancelPublish(draft.ID, token, intent.ID)
 }
 
 func checkPublishPR(ctx context.Context, d Deps, client *gh.Client, draft store.Draft) (gh.PR, error) {
@@ -1241,8 +1448,15 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	if draft.PublishIntent != nil {
 		result.ReviewAttempted = true
 		resolutionCommentIDs = draft.PublishIntent.ResolutionCommentIDs
-		record, err = reconcileReview(ctx, d.Ledger, client, draft, publication, drop, commentIDs, comments, token)
+		record, err = reconcileReview(ctx, d, client, draft, publication, drop, commentIDs, comments, token)
 		if err != nil {
+			var abandoned *partialAbandonError
+			if errors.As(err, &abandoned) {
+				return abandoned.result, abandoned.cause
+			}
+			if errors.Is(err, ErrDraftPR) || errors.Is(err, ErrAutoPostSkipped) {
+				return result, err
+			}
 			if draft.PublishIntent.Rejected422 || draft.PublishIntent.RejectedWithoutReview {
 				err = fmt.Errorf("rejected review cleanup is pending: %w", err)
 			}
@@ -1302,6 +1516,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			CommentIDs:     commentIDs,
 			BodySuffix:     publishMarker(intent.ID),
 			PartBodySuffix: publishPartMarker(intent.ID),
+			CleanupPending: func(cctx context.Context) error {
+				return cleanupPendingIntentReviews(cctx, client, draft, intent)
+			},
 		})
 		posted := pub.Primary
 		if err == nil {
@@ -1317,8 +1534,38 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		result.ReviewAttempted = !errors.As(err, &notSent) || len(pub.Reviews) > 0
 		var apiErr *gh.APIError
 		if err != nil && len(pub.Reviews) > 0 {
-			// Earlier batch review(s) already landed on GitHub; keep the
-			// publish intent pending so reconcile resumes only unsent batches.
+			// Earlier batch review(s) already landed on GitHub. For a
+			// deterministic 4xx / non-comment 422, clean up any leftover
+			// PENDING review and persist the already-landed part reviews as a
+			// partial receipt so the draft never becomes permanently wedged.
+			if definitivelyRejectedReview(err) && !(errors.As(err, &apiErr) && apiErr.RateLimited) {
+				is422 := errors.As(err, &apiErr) && apiErr.Status == http.StatusUnprocessableEntity
+				if is422 {
+					if markErr := d.Ledger.MarkPublishRejected422(draftID, token, intent.ID); markErr != nil {
+						return result, reconciliationError(draftID, fmt.Errorf("%w; could not record rejection: %w", err, markErr))
+					}
+					if cleanErr := cleanupPendingIntentReviews(ctx, client, draft, intent); cleanErr != nil {
+						return result, reconciliationError(draftID, fmt.Errorf("%w; rejected review cleanup is pending: %w", err, cleanErr))
+					}
+				} else {
+					if markErr := d.Ledger.MarkPublishRejectedWithoutReview(draftID, token, intent.ID); markErr != nil {
+						return result, reconciliationError(draftID, fmt.Errorf("%w; could not record rejection: %w", err, markErr))
+					}
+				}
+				landedParts := make([]gh.PullReview, 0, len(pub.Reviews))
+				for _, r := range pub.Reviews {
+					if r.ID > 0 {
+						landedParts = append(landedParts, gh.PullReview{ID: r.ID, HTMLURL: r.HTMLURL, SubmittedAt: r.SubmittedAt})
+					}
+				}
+				partialRes, partialErr := finalizePartialReceipt(ctx, d, client, draft, publication, drop, commentIDs, intent, landedParts, token, err)
+				if errors.Is(partialErr, ErrRefused) {
+					return partialRes, partialErr
+				}
+				return result, reconciliationError(draftID, partialErr)
+			}
+			// Transient error after earlier batch review(s) landed: keep intent
+			// pending so reconcile validates PR state and resumes unsent batches.
 			return result, reconciliationError(draftID, err)
 		} else if result.ReviewAttempted && errors.As(err, &apiErr) && apiErr.Status == http.StatusUnprocessableEntity {
 			if markErr := d.Ledger.MarkPublishRejected422(draftID, token, intent.ID); markErr != nil {
@@ -1327,8 +1574,12 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			intent.Rejected422 = true
 			draft.PublishIntent = &intent
 			var recoveryErr error
-			record, recoveryErr = reconcileReview(ctx, d.Ledger, client, draft, publication, drop, commentIDs, comments, token)
+			record, recoveryErr = reconcileReview(ctx, d, client, draft, publication, drop, commentIDs, comments, token)
 			if recoveryErr != nil {
+				var abandoned *partialAbandonError
+				if errors.As(recoveryErr, &abandoned) {
+					return abandoned.result, abandoned.cause
+				}
 				return result, reconciliationError(draftID, fmt.Errorf("%w; rejected review cleanup is pending: %w", err, recoveryErr))
 			}
 			if record.ReviewID == 0 {

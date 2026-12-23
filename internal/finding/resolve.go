@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -46,7 +47,7 @@ const (
 //   - context lines: "   10   code" (2-3 spaces, without consuming a unary '+' in code)
 //
 // It never strips bare unary +/- operators from ordinary source lines.
-var numberedDiffPrefixRe = regexp.MustCompile(`^[ \t]*[0-9]+(?:[ \t]\+[ \t]?|[ \t]{2,3})`)
+var numberedDiffPrefixRe = regexp.MustCompile(`^[ \t]*([0-9]+)(?:[ \t]\+[ \t]?|[ \t]{2,3})`)
 
 // ResolveLocation uses f.ExistingCode to refine f.StartLine and f.EndLine on
 // the head side (RIGHT) and, if needed, relocate f.Path across changed files
@@ -64,22 +65,17 @@ func ResolveLocation(f *Finding, set *diff.Set, readHead HeadFileReader) bool {
 
 	file := findDiffFile(set, f.Path)
 
-	// 1. Search head-side diff hunks (context + added lines only) in f.Path.
+	// 1. Collect head-side diff matches in f.Path (context + added lines only).
+	var diffMatches []lineSpan
 	if file != nil && file.Status != diff.StatusDeleted && !file.Binary {
-		matches := findMatchesInDiffFile(file, target)
-		if span, status := pickClosestMatch(matches, f.StartLine); status == matchResolved {
-			setResolvedSpan(f, span)
-			return true
-		} else if status == matchAmbiguous {
-			return false
-		}
+		diffMatches = findMatchesInDiffFile(file, target)
 	}
 
-	// 2. Check removed lines in f.Path BEFORE full-head search so a deleted
-	// snippet in a diff hunk snaps to an adjacent surviving head line (or
-	// degrades to Inline=false for deletion-only hunks) instead of jumping to
-	// an unrelated identical line elsewhere in the file.
-	if file != nil && !file.Binary {
+	// 2. When no head-side diff line matched, check removed lines in f.Path
+	// BEFORE full-head search so a deleted snippet snaps to an adjacent
+	// surviving head line (or degrades to Inline=false on deletion-only hunks)
+	// instead of jumping to an unrelated identical line elsewhere in the file.
+	if len(diffMatches) == 0 && file != nil && !file.Binary {
 		span, status := resolveRemovedInDiffFile(file, target, f.StartLine)
 		switch status {
 		case matchResolved:
@@ -90,37 +86,44 @@ func ResolveLocation(f *Finding, set *diff.Set, readHead HeadFileReader) bool {
 		}
 	}
 
-	// 3. Search full head file text in f.Path.
-	var nonCommentableSpan *lineSpan
+	// 3. Collect full head file matches in f.Path and merge with diffMatches so
+	// an off-hunk occurrence closer to f.StartLine is never hijacked by a
+	// distant diff match, and raw numeric expressions (e.g. "1 + x") match
+	// literally in full head without numbered-diff prefix interference.
+	var headMatches []lineSpan
 	if readHead != nil && f.Path != "" && (file == nil || (file.Status != diff.StatusDeleted && !file.Binary && file.ExcludedReason == "")) {
 		if content, err := readHead(f.Path); err == nil {
-			matches := findMatchesInHeadContent(content, target)
-			if span, status := pickClosestMatch(matches, f.StartLine); status == matchResolved {
-				if file != nil && hasCommentableOverlap(file, span) {
-					setResolvedSpan(f, span)
-					return true
-				}
-				// Non-commentable full-head hit (outside diff hunks or in an
-				// unedited file): give unique cross-file relocation a chance
-				// first before keeping this off-diff location.
-				s := span
-				nonCommentableSpan = &s
-			} else if status == matchAmbiguous && file != nil {
-				return false
-			}
+			headMatches = findMatchesInHeadContent(content, target)
 		}
 	}
 
-	// 4. Relocate across other changed files only on a unique file match.
-	if RelocateAcrossFiles(f, set, readHead) {
-		return true
+	if len(diffMatches) > 0 || len(headMatches) > 0 {
+		allMatches := dedupeSpans(append(append([]lineSpan(nil), diffMatches...), headMatches...))
+		span, status := pickClosestMatchPreferring(allMatches, diffMatches, f.StartLine)
+
+		// If f.Path IS an edited file in set, keep the match in f.Path (never
+		// steal it to another file via RelocateAcrossFiles). If f.Path is NOT
+		// in set (unedited / wrong path), allow unique cross-file relocation
+		// first before falling back to this off-diff full-head location.
+		if file != nil {
+			if status == matchResolved {
+				setResolvedSpan(f, span)
+				return true
+			}
+			return false
+		}
+		if RelocateAcrossFiles(f, set, readHead) {
+			return true
+		}
+		if status == matchResolved {
+			setResolvedSpan(f, span)
+			return true
+		}
+		return false
 	}
 
-	if nonCommentableSpan != nil {
-		setResolvedSpan(f, *nonCommentableSpan)
-		return true
-	}
-	return false
+	// 4. Relocate across other changed files only on a unique file match.
+	return RelocateAcrossFiles(f, set, readHead)
 }
 
 // RelocateAcrossFiles searches other changed files in set for f.ExistingCode
@@ -213,21 +216,6 @@ func applyRelocation(f *Finding, newPath string, span lineSpan) {
 	}
 }
 
-func hasCommentableOverlap(file *diff.File, span lineSpan) bool {
-	if file == nil {
-		return false
-	}
-	for _, h := range file.Hunks {
-		if h == nil {
-			continue
-		}
-		if _, _, count := commentableRange(h, span.start, span.end); count > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 func findDiffFile(set *diff.Set, path string) *diff.File {
 	if set == nil || path == "" {
 		return nil
@@ -260,41 +248,57 @@ func parseExistingCode(raw string) []string {
 	return lines[start:end]
 }
 
-func stripNumberedDiffLines(target []string) ([]string, bool) {
+// parseNumberedDiffLines strips Margo numbered-diff prefixes from target when
+// every non-blank line carries a prefix. It returns the stripped lines, the
+// parsed line numbers for each non-blank line, and whether the snippet has
+// multi-line strictly increasing line numbers.
+func parseNumberedDiffLines(target []string) (stripped []string, lineNums []int, sequential bool, ok bool) {
 	nonBlank := 0
-	matched := 0
-	for _, line := range target {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		nonBlank++
-		if numberedDiffPrefixRe.MatchString(line) {
-			matched++
-		}
-	}
-	if nonBlank == 0 || matched != nonBlank {
-		return nil, false
-	}
 	out := make([]string, len(target))
 	hasContent := false
 	for i, line := range target {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		loc := numberedDiffPrefixRe.FindStringIndex(line)
-		if loc != nil {
-			out[i] = line[loc[1]:]
-		} else {
-			out[i] = line
+		nonBlank++
+		loc := numberedDiffPrefixRe.FindStringSubmatchIndex(line)
+		if loc == nil {
+			return nil, nil, false, false
 		}
+		n, err := strconv.Atoi(line[loc[2]:loc[3]])
+		if err != nil || n < 1 {
+			return nil, nil, false, false
+		}
+		lineNums = append(lineNums, n)
+		out[i] = line[loc[1]:]
 		if strings.TrimSpace(out[i]) != "" {
 			hasContent = true
 		}
 	}
-	if !hasContent {
+	if nonBlank == 0 || !hasContent {
+		return nil, nil, false, false
+	}
+	if len(lineNums) >= 2 {
+		sequential = true
+		for i := 1; i < len(lineNums); i++ {
+			if lineNums[i] <= lineNums[i-1] {
+				sequential = false
+				break
+			}
+		}
+	}
+	return out, lineNums, sequential, true
+}
+
+// stripSequentialNumberedDiffLines strips numbered-diff prefixes ONLY when
+// target has >=2 non-blank lines with strictly increasing line numbers, avoiding
+// false positives on single-line numeric expressions like "1 + x" or "1 + 2".
+func stripSequentialNumberedDiffLines(target []string) ([]string, bool) {
+	stripped, _, sequential, ok := parseNumberedDiffLines(target)
+	if !ok || !sequential {
 		return nil, false
 	}
-	return out, true
+	return stripped, true
 }
 
 func findMatchesInDiffFile(file *diff.File, target []string) []lineSpan {
@@ -338,9 +342,10 @@ func findMatchesInHeadContent(content string, target []string) []lineSpan {
 
 func findMatchesAcrossSequences(seqs [][]numberedLine, target []string, allowNumberedDiff bool) []lineSpan {
 	type tier struct {
-		lines     []string
-		mode      matchMode
-		skipBlank bool
+		lines           []string
+		mode            matchMode
+		skipBlank       bool
+		requireLineNums []int
 	}
 	tiers := []tier{
 		{lines: target, mode: matchExactTrimmed, skipBlank: false},
@@ -349,19 +354,27 @@ func findMatchesAcrossSequences(seqs [][]numberedLine, target []string, allowNum
 		{lines: target, mode: matchNormSpace, skipBlank: true},
 	}
 	if allowNumberedDiff {
-		if stripped, ok := stripNumberedDiffLines(target); ok {
+		if stripped, nums, sequential, ok := parseNumberedDiffLines(target); ok {
+			// For multi-line strictly-increasing numbered diff snippets, allow
+			// matching across shifted head lines. For a single line (e.g.
+			// "11 + -1" vs raw expression "1 + 2"), require the prefix number
+			// to equal the candidate HeadLine so raw arithmetic is never stripped.
+			var reqNums []int
+			if !sequential {
+				reqNums = nums
+			}
 			tiers = append(tiers,
-				tier{lines: stripped, mode: matchExactTrimmed, skipBlank: false},
-				tier{lines: stripped, mode: matchExactTrimmed, skipBlank: true},
-				tier{lines: stripped, mode: matchNormSpace, skipBlank: false},
-				tier{lines: stripped, mode: matchNormSpace, skipBlank: true},
+				tier{lines: stripped, mode: matchExactTrimmed, skipBlank: false, requireLineNums: reqNums},
+				tier{lines: stripped, mode: matchExactTrimmed, skipBlank: true, requireLineNums: reqNums},
+				tier{lines: stripped, mode: matchNormSpace, skipBlank: false, requireLineNums: reqNums},
+				tier{lines: stripped, mode: matchNormSpace, skipBlank: true, requireLineNums: reqNums},
 			)
 		}
 	}
 	for _, t := range tiers {
 		var all []lineSpan
 		for _, seq := range seqs {
-			all = append(all, findConsecutiveMatches(seq, t.lines, t.mode, t.skipBlank)...)
+			all = append(all, findConsecutiveMatches(seq, t.lines, t.mode, t.skipBlank, t.requireLineNums)...)
 		}
 		if len(all) > 0 {
 			return dedupeSpans(all)
@@ -370,7 +383,7 @@ func findMatchesAcrossSequences(seqs [][]numberedLine, target []string, allowNum
 	return nil
 }
 
-func findConsecutiveMatches(haystack []numberedLine, target []string, mode matchMode, skipBlank bool) []lineSpan {
+func findConsecutiveMatches(haystack []numberedLine, target []string, mode matchMode, skipBlank bool, requireLineNums []int) []lineSpan {
 	want := target
 	cand := haystack
 	if skipBlank {
@@ -394,10 +407,18 @@ func findConsecutiveMatches(haystack []numberedLine, target []string, mode match
 	limit := len(cand) - len(want)
 	for i := 0; i <= limit; i++ {
 		matched := true
+		numIdx := 0
 		for j := range want {
 			if !linesEqual(cand[i+j].text, want[j], mode) {
 				matched = false
 				break
+			}
+			if len(requireLineNums) > 0 && strings.TrimSpace(want[j]) != "" {
+				if numIdx >= len(requireLineNums) || cand[i+j].num != requireLineNums[numIdx] {
+					matched = false
+					break
+				}
+				numIdx++
 			}
 		}
 		if matched {
@@ -507,6 +528,10 @@ func dedupeSpans(spans []lineSpan) []lineSpan {
 }
 
 func pickClosestMatch(matches []lineSpan, hintLine int) (lineSpan, matchStatus) {
+	return pickClosestMatchPreferring(matches, nil, hintLine)
+}
+
+func pickClosestMatchPreferring(matches, preferred []lineSpan, hintLine int) (lineSpan, matchStatus) {
 	switch len(matches) {
 	case 0:
 		return lineSpan{}, matchNotFound
@@ -516,23 +541,37 @@ func pickClosestMatch(matches []lineSpan, hintLine int) (lineSpan, matchStatus) 
 	if hintLine <= 0 {
 		return lineSpan{}, matchAmbiguous
 	}
-	best := matches[0]
-	bestDist := absInt(best.start - hintLine)
-	ties := 1
+	bestDist := absInt(matches[0].start - hintLine)
 	for _, m := range matches[1:] {
-		d := absInt(m.start - hintLine)
-		if d < bestDist {
-			best = m
+		if d := absInt(m.start - hintLine); d < bestDist {
 			bestDist = d
-			ties = 1
-		} else if d == bestDist {
-			ties++
 		}
 	}
-	if ties > 1 {
-		return lineSpan{}, matchAmbiguous
+	var closest []lineSpan
+	for _, m := range matches {
+		if absInt(m.start-hintLine) == bestDist {
+			closest = append(closest, m)
+		}
 	}
-	return best, matchResolved
+	if len(closest) == 1 {
+		return closest[0], matchResolved
+	}
+	if len(preferred) > 0 {
+		prefSet := make(map[lineSpan]bool, len(preferred))
+		for _, p := range preferred {
+			prefSet[p] = true
+		}
+		var closestPref []lineSpan
+		for _, m := range closest {
+			if prefSet[m] {
+				closestPref = append(closestPref, m)
+			}
+		}
+		if len(closestPref) == 1 {
+			return closestPref[0], matchResolved
+		}
+	}
+	return lineSpan{}, matchAmbiguous
 }
 
 func absInt(x int) int {

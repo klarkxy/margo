@@ -37,6 +37,7 @@ type PostRecord struct {
 	ReviewID          int64             `json:"review_id"`
 	ReviewIDs         []int64           `json:"review_ids,omitempty"`
 	Quarantined       []string          `json:"quarantined,omitempty"`
+	Partial           bool              `json:"partial,omitempty"`
 	HTMLURL           string            `json:"html_url"`
 	PostedAt          time.Time         `json:"posted_at"`
 	Dropped           []string          `json:"dropped,omitempty"`

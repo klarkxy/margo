@@ -125,9 +125,12 @@ func Build(doc state.PRDoc, s Snapshot) Index {
 			continue
 		}
 		drafts[d.ID] = d
+		reviewIDs := postedReviewIDs(p)
 		for _, f := range d.Findings {
 			if !slices.Contains(p.Dropped, f.ID) && sink.InlineFinding(d, f) {
-				originals[origin{p.ReviewID, f.ID}] = f
+				for _, rid := range reviewIDs {
+					originals[origin{rid, f.ID}] = f
+				}
 			}
 		}
 	}
@@ -150,15 +153,15 @@ func Build(doc state.PRDoc, s Snapshot) Index {
 			idx.Skipped[id] = "missing local publication"
 		default:
 			p := d.Posted
-			key := origin{p.ReviewID, id}
-			f, inline := originals[key]
+			reviewIDs := postedReviewIDs(p)
+			f, inline := originals[origin{p.ReviewID, id}]
 			root := row.CommentID
 			saved := p.RootCommentIDs[id]
 			if root == 0 {
 				root = saved
 			}
 			if root == 0 {
-				root = candidates[key]
+				root = uniqueCandidateRoot(candidates, reviewIDs, id)
 			}
 			c := roots[root]
 			switch {
@@ -166,12 +169,12 @@ func Build(doc state.PRDoc, s Snapshot) Index {
 				idx.Skipped[id] = "no published inline finding"
 			case root <= 0 || c.ID <= 0:
 				idx.Skipped[id] = "missing or ambiguous root"
-			case c.ReviewID != p.ReviewID || (saved != 0 && saved != root) || (saved == 0 && candidates[key] != root):
+			case !slices.Contains(reviewIDs, c.ReviewID) || (saved != 0 && saved != root) || (saved == 0 && candidates[origin{c.ReviewID, id}] != root):
 				idx.Skipped[id] = "publication mismatch"
 			case c.AuthorID != s.ViewerID || (p.PublisherID != 0 && p.PublisherID != c.AuthorID):
 				idx.Skipped[id] = "publisher mismatch"
 			default:
-				thread := Thread{PR: k, PublisherID: c.AuthorID, ReviewID: p.ReviewID, RootID: root, DraftID: d.ID, Finding: f, TechnicalStatus: row.Status, DiscussionClosed: s.ClosedThreads[root]}
+				thread := Thread{PR: k, PublisherID: c.AuthorID, ReviewID: c.ReviewID, RootID: root, DraftID: d.ID, Finding: f, TechnicalStatus: row.Status, DiscussionClosed: s.ClosedThreads[root]}
 				if row.ClosedByRecheck() {
 					thread.closedGroup = row.Recheck.Applied.GroupID
 					thread.closedHead = row.Recheck.Applied.Head
@@ -181,4 +184,35 @@ func Build(doc state.PRDoc, s Snapshot) Index {
 		}
 	}
 	return idx
+}
+
+func postedReviewIDs(p *store.PostRecord) []int64 {
+	if p == nil {
+		return nil
+	}
+	var ids []int64
+	for _, rid := range p.ReviewIDs {
+		if rid > 0 && !slices.Contains(ids, rid) {
+			ids = append(ids, rid)
+		}
+	}
+	if p.ReviewID > 0 && !slices.Contains(ids, p.ReviewID) {
+		ids = append(ids, p.ReviewID)
+	}
+	return ids
+}
+
+func uniqueCandidateRoot(candidates map[origin]int64, reviewIDs []int64, findingID string) int64 {
+	var found int64
+	for _, rid := range reviewIDs {
+		cid := candidates[origin{rid, findingID}]
+		if cid == 0 {
+			continue
+		}
+		if cid < 0 || (found != 0 && found != cid) {
+			return -1
+		}
+		found = cid
+	}
+	return found
 }

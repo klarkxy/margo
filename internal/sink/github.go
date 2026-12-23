@@ -1251,6 +1251,9 @@ type PublishOptions struct {
 	SkipInlineIDs      map[string]bool
 	AlreadyQuarantined map[string]bool
 	BatchSize          int
+	// CleanupPending, if set, removes any unsubmitted PENDING review belonging
+	// to this publish intent after a 422 before retrying a subset or probe.
+	CleanupPending func(ctx context.Context) error
 }
 
 // PublishResult reports the reviews and comments submitted by PublishGitHubReview.
@@ -1263,16 +1266,28 @@ type PublishResult struct {
 	Quarantined    []finding.Finding
 }
 
-var commentIndex422Re = regexp.MustCompile(`(?i)comments\[([0-9]+)\]`)
+var commentAnchorField422Re = regexp.MustCompile(`(?i)^comments\[([0-9]+)\]\.(line|start_line|side|start_side|path|position|subject_type|body)$`)
+var commentAnchorInline422Re = regexp.MustCompile(`(?i)\bcomments\[([0-9]+)\]\.(line|start_line|side|start_side|path|position|subject_type|body)\b`)
 
 func parseComment422Index(err error) (int, bool) {
 	var apiErr *gh.APIError
 	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity {
 		return 0, false
 	}
-	extract := func(text string) (int, bool) {
-		m := commentIndex422Re.FindStringSubmatch(text)
-		if len(m) != 2 {
+	extractStrict := func(text string) (int, bool) {
+		m := commentAnchorField422Re.FindStringSubmatch(strings.TrimSpace(text))
+		if len(m) < 2 {
+			return 0, false
+		}
+		idx, convErr := strconv.Atoi(m[1])
+		if convErr != nil || idx < 0 {
+			return 0, false
+		}
+		return idx, true
+	}
+	extractInline := func(text string) (int, bool) {
+		m := commentAnchorInline422Re.FindStringSubmatch(text)
+		if len(m) < 2 {
 			return 0, false
 		}
 		idx, convErr := strconv.Atoi(m[1])
@@ -1282,22 +1297,44 @@ func parseComment422Index(err error) (int, bool) {
 		return idx, true
 	}
 	for _, detail := range apiErr.Errors {
-		if idx, ok := extract(detail.Field); ok {
+		if idx, ok := extractStrict(detail.Field); ok {
 			return idx, true
 		}
-		if idx, ok := extract(detail.Message); ok {
+		if idx, ok := extractInline(detail.Detail); ok {
+			return idx, true
+		}
+		if idx, ok := extractInline(detail.Message); ok {
 			return idx, true
 		}
 	}
 	for _, raw := range apiErr.RawErrors {
-		if idx, ok := extract(raw); ok {
+		if idx, ok := extractInline(raw); ok {
 			return idx, true
 		}
 	}
 	if len(apiErr.Errors) == 0 && len(apiErr.RawErrors) == 0 {
-		return extract(apiErr.Message)
+		return extractInline(apiErr.Message)
 	}
 	return 0, false
+}
+
+func isBodyTooLong422(err error) bool {
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity {
+		return false
+	}
+	for _, d := range apiErr.Errors {
+		if strings.Contains(strings.ToLower(d.Message), "body is too long") ||
+			strings.Contains(strings.ToLower(d.Detail), "body is too long") {
+			return true
+		}
+	}
+	for _, raw := range apiErr.RawErrors {
+		if strings.Contains(strings.ToLower(raw), "body is too long") {
+			return true
+		}
+	}
+	return strings.Contains(strings.ToLower(apiErr.Message), "body is too long")
 }
 
 func isCommentAnchor422(err error) bool {
@@ -1335,12 +1372,14 @@ func classifyAPIErrorDetail(detail gh.APIErrorDetail) (anchor, fatal bool) {
 	resource := strings.ToLower(strings.TrimSpace(detail.Resource))
 	field := strings.ToLower(strings.TrimSpace(detail.Field))
 	msg := strings.ToLower(strings.TrimSpace(detail.Message))
+	det := strings.ToLower(strings.TrimSpace(detail.Detail))
+	combinedText := strings.TrimSpace(msg + " " + det)
 
 	isCommentResource := resource == "pullrequestreviewcomment" ||
 		resource == "pull_request_review_comment" ||
 		resource == "pullrequestreviewthread" ||
 		resource == "pull_request_review_thread"
-	isCommentField := strings.HasPrefix(field, "comments[") ||
+	isCommentField := commentAnchorField422Re.MatchString(field) ||
 		strings.HasPrefix(field, "pull_request_review_comment.") ||
 		strings.HasPrefix(field, "pull_request_review_thread.")
 
@@ -1357,8 +1396,9 @@ func classifyAPIErrorDetail(detail gh.APIErrorDetail) (anchor, fatal bool) {
 		"pull request is closed",
 		"pull request is locked",
 		"only have one pending review",
+		"review body is too long",
 	} {
-		if strings.Contains(msg, marker) {
+		if strings.Contains(combinedText, marker) {
 			return false, true
 		}
 	}
@@ -1374,14 +1414,14 @@ func classifyAPIErrorDetail(detail gh.APIErrorDetail) (anchor, fatal bool) {
 		}
 	}
 	if isCommentResource {
-		if field == "" && msg == "" && detail.Code != "" {
+		if field == "" && combinedText == "" && detail.Code != "" {
 			return true, false
 		}
-		if a, f := classifyRaw422Error(msg); a && !f {
+		if a, f := classifyRaw422Error(combinedText); a && !f {
 			return true, false
 		}
 	}
-	if a, f := classifyRaw422Error(msg); f {
+	if a, f := classifyRaw422Error(combinedText); f {
 		return false, true
 	} else if a {
 		return true, false
@@ -1407,8 +1447,10 @@ func classifyRaw422Error(raw string) (anchor, fatal bool) {
 			return false, true
 		}
 	}
-	if strings.Contains(msg, "body is too long") && !strings.Contains(msg, "comments[") && !strings.Contains(msg, "comment") {
-		return false, true
+	// Unscoped "Body is too long" without a review-level field scope is allowed
+	// to probe/quarantine so an oversized single comment can be isolated.
+	if strings.Contains(msg, "body is too long") {
+		return true, false
 	}
 	for _, indicator := range []string{
 		"pull_request_review_comment",
@@ -1422,16 +1464,22 @@ func classifyRaw422Error(raw string) (anchor, fatal bool) {
 		"part of the diff",
 		"part of the same hunk",
 		"part of the pull request diff",
-		"hunk",
+		"same hunk",
+		"diff hunk",
+		"hunk header",
+		"within the hunk",
+		"part of the hunk",
 		"start_line",
 		"start_side",
-		"comments[",
 		"invalid line",
 		"line must be",
 	} {
 		if strings.Contains(msg, indicator) {
 			return true, false
 		}
+	}
+	if commentAnchorInline422Re.MatchString(msg) {
+		return true, false
 	}
 	return false, false
 }
@@ -1550,6 +1598,16 @@ func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts P
 		primaryPosted = true
 	}
 
+	cleanupPending := func(cause error) error {
+		if opts.CleanupPending == nil {
+			return nil
+		}
+		if err := opts.CleanupPending(ctx); err != nil {
+			return fmt.Errorf("%w; cleanup pending review before retry: %w", cause, err)
+		}
+		return nil
+	}
+
 	for len(splitStack) > 0 || len(pending) > 0 || !primaryPosted {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -1605,17 +1663,58 @@ func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts P
 		if !isCommentAnchor422(err) {
 			return result, err
 		}
-		if idx, ok := parseComment422Index(err); ok && idx < len(batch) {
-			quarantine(batch[idx])
-			if len(batch) > 1 {
-				remaining := make([]inlineCommentItem, 0, len(batch)-1)
-				remaining = append(remaining, batch[:idx]...)
-				remaining = append(remaining, batch[idx+1:]...)
-				splitStack = append(splitStack, remaining)
+		if cleanErr := cleanupPending(err); cleanErr != nil {
+			return result, cleanErr
+		}
+		if idx, ok := parseComment422Index(err); ok && idx < len(batch) && len(batch) > 1 {
+			// Probe the reported comment alone before quarantining so a shifted
+			// or misattributed index never downgrades a valid comment.
+			probeComment := batch[idx].comment
+			probeRes, probeErr := client.CreateReview(ctx, owner, repo, number, gh.ReviewRequest{
+				CommitID: opts.Draft.HeadSHA,
+				Body:     partBody,
+				Comments: []gh.ReviewComment{probeComment},
+			})
+			if probeErr == nil {
+				result.Reviews = append(result.Reviews, probeRes)
+				result.PostedComments = append(result.PostedComments, probeComment)
+			} else if isCommentAnchor422(probeErr) {
+				if cleanErr := cleanupPending(probeErr); cleanErr != nil {
+					return result, cleanErr
+				}
+				quarantine(batch[idx])
+			} else {
+				return result, probeErr
 			}
+			remaining := make([]inlineCommentItem, 0, len(batch)-1)
+			remaining = append(remaining, batch[:idx]...)
+			remaining = append(remaining, batch[idx+1:]...)
+			splitStack = append(splitStack, remaining)
 			continue
 		}
 		if len(batch) == 1 {
+			// When a final 1-comment review fails with an unscoped "Body is too
+			// long", probe the comment with partBody to distinguish an
+			// oversized comment from an oversized primary review body.
+			if isFinal && body != partBody && isBodyTooLong422(err) {
+				probeComment := batch[0].comment
+				probeRes, probeErr := client.CreateReview(ctx, owner, repo, number, gh.ReviewRequest{
+					CommitID: opts.Draft.HeadSHA,
+					Body:     partBody,
+					Comments: []gh.ReviewComment{probeComment},
+				})
+				if probeErr == nil {
+					result.Reviews = append(result.Reviews, probeRes)
+					result.PostedComments = append(result.PostedComments, probeComment)
+					continue
+				}
+				if !isCommentAnchor422(probeErr) {
+					return result, probeErr
+				}
+				if cleanErr := cleanupPending(probeErr); cleanErr != nil {
+					return result, cleanErr
+				}
+			}
 			quarantine(batch[0])
 			continue
 		}

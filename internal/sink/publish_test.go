@@ -235,7 +235,7 @@ func TestPublishGitHubReviewQuarantinesSingle422AndKeepsExactPrimarySummary(t *t
 		}
 	})
 
-	t.Run("explicit comments[idx] 422 quarantines directly in 2 calls including per-comment body too long", func(t *testing.T) {
+	t.Run("explicit comments[idx] 422 probes single comment before quarantining", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			err  func(i int) map[string]any
@@ -280,13 +280,122 @@ func TestPublishGitHubReviewQuarantinesSingle422AndKeepsExactPrimarySummary(t *t
 				if err != nil {
 					t.Fatalf("PublishGitHubReview error: %v", err)
 				}
-				if len(*recorded) != 2 {
-					t.Fatalf("expected 2 HTTP calls with indexed 422 fast path, got %d", len(*recorded))
+				// 1: initial batch fails 422; 2: single-comment probe confirms 422; 3: remaining 5 succeed.
+				if len(*recorded) != 3 {
+					t.Fatalf("expected 3 HTTP calls with verified indexed probe, got %d", len(*recorded))
 				}
 				if len(res.PostedComments) != 5 || len(res.Quarantined) != 1 || res.Quarantined[0].ID != "f004" {
 					t.Fatalf("unexpected result: posted=%d quarantined=%#v", len(res.PostedComments), res.Quarantined)
 				}
 			})
+		}
+	})
+
+	t.Run("shifted comments[idx] probe prevents mis-quarantining valid comment", func(t *testing.T) {
+		draft := makeInlineDraft(4)
+		client, _ := newOfflineGitHubMock(t, func(req recordedReviewRequest, _ int) (int, any) {
+			for _, c := range req.Comments {
+				if c.Line == 4 {
+					// Deliberately report wrong index 0 when batch has >1 items.
+					idx := 0
+					return http.StatusUnprocessableEntity, map[string]any{
+						"message": "Validation Failed",
+						"errors": []map[string]any{{
+							"field":   fmt.Sprintf("comments[%d].line", idx),
+							"message": "must be part of the diff",
+						}},
+					}
+				}
+			}
+			return http.StatusOK, nil
+		})
+		res, err := PublishGitHubReview(context.Background(), client, PublishOptions{Draft: draft})
+		if err != nil {
+			t.Fatalf("PublishGitHubReview error: %v", err)
+		}
+		if len(res.PostedComments) != 3 || len(res.Quarantined) != 1 || res.Quarantined[0].ID != "f004" {
+			t.Fatalf("shifted index mis-quarantined valid comment: posted=%d quarantined=%#v", len(res.PostedComments), res.Quarantined)
+		}
+	})
+
+	t.Run("422 error detail field and unscoped Body is too long isolate offending comment", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body any
+		}{
+			{
+				name: "structured detail key",
+				body: map[string]any{
+					"message": "Validation Failed",
+					"errors": []map[string]any{{
+						"resource": "PullRequestReviewComment",
+						"detail":   "Line could not be resolved",
+					}},
+				},
+			},
+			{
+				name: "unscoped plain Body is too long",
+				body: map[string]any{
+					"message": "Validation Failed",
+					"errors":  []string{"Body is too long"},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				draft := makeInlineDraft(4)
+				client, _ := newOfflineGitHubMock(t, func(req recordedReviewRequest, _ int) (int, any) {
+					for _, c := range req.Comments {
+						if c.Line == 3 {
+							return http.StatusUnprocessableEntity, tc.body
+						}
+					}
+					return http.StatusOK, nil
+				})
+				res, err := PublishGitHubReview(context.Background(), client, PublishOptions{Draft: draft})
+				if err != nil {
+					t.Fatalf("PublishGitHubReview error: %v", err)
+				}
+				if len(res.PostedComments) != 3 || len(res.Quarantined) != 1 || res.Quarantined[0].ID != "f003" {
+					t.Fatalf("unexpected quarantine outcome: posted=%d quarantined=%#v", len(res.PostedComments), res.Quarantined)
+				}
+			})
+		}
+	})
+
+	t.Run("CleanupPending runs before 422 retry and aborts cleanly on cleanup error", func(t *testing.T) {
+		draft := makeInlineDraft(3)
+		cleanups := 0
+		client, _ := newOfflineGitHubMock(t, func(req recordedReviewRequest, _ int) (int, any) {
+			for _, c := range req.Comments {
+				if c.Line == 2 {
+					return http.StatusUnprocessableEntity, map[string]any{
+						"message": "Unprocessable Entity",
+						"errors":  []string{"Line could not be resolved"},
+					}
+				}
+			}
+			return http.StatusOK, nil
+		})
+		res, err := PublishGitHubReview(context.Background(), client, PublishOptions{
+			Draft: draft,
+			CleanupPending: func(context.Context) error {
+				cleanups++
+				return nil
+			},
+		})
+		if err != nil || cleanups == 0 || len(res.PostedComments) != 2 || len(res.Quarantined) != 1 {
+			t.Fatalf("expected CleanupPending to run before retry: cleanups=%d err=%v posted=%d quarantined=%d",
+				cleanups, err, len(res.PostedComments), len(res.Quarantined))
+		}
+
+		_, err = PublishGitHubReview(context.Background(), client, PublishOptions{
+			Draft: draft,
+			CleanupPending: func(context.Context) error {
+				return errors.New("delete pending failed")
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "delete pending failed") {
+			t.Fatalf("expected cleanup error to abort retry cleanly, got %v", err)
 		}
 	})
 
@@ -330,6 +439,7 @@ func TestPublishGitHubReviewDoesNotQuarantineNonComment422(t *testing.T) {
 		{"stale commit sha", map[string]any{"message": "Validation Failed", "errors": []string{"Commit sha is not part of the pull request"}}},
 		{"commit could not be resolved", map[string]any{"message": "Validation Failed", "errors": []string{"Commit could not be resolved"}}},
 		{"review body too long", map[string]any{"message": "Validation Failed", "errors": []map[string]any{{"resource": "PullRequestReview", "field": "body", "message": "Body is too long"}}}},
+		{"standalone hunk word unrelated to anchor", map[string]any{"message": "Validation Failed", "errors": []string{"repository hunk policy rejected review"}}},
 		{"closed PR", map[string]any{"message": "Pull request is closed"}},
 		{"generic 422 without comment detail", map[string]any{"message": "Unprocessable Entity"}},
 	} {

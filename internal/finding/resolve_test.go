@@ -436,6 +436,8 @@ func TestFilterKnownDriftResilientFingerprintAndRenames(t *testing.T) {
 			ID:           Fingerprint(KindBug, "old/auth.go", "Session dereference panics when user is nil"),
 			Kind:         KindBug,
 			Path:         "old/auth.go",
+			StartLine:    13,
+			EndLine:      14,
 			ExistingCode: "  if   session.User == nil {  return ErrAuth  } ",
 			Title:        "Session dereference panics when user is nil",
 		}}
@@ -449,6 +451,8 @@ func TestFilterKnownDriftResilientFingerprintAndRenames(t *testing.T) {
 			ID:           Fingerprint(KindBug, "new/auth.go", "Completely reworded title"),
 			Kind:         KindBug,
 			Path:         "new/auth.go",
+			StartLine:    14,
+			EndLine:      15,
 			ExistingCode: "if session.User == nil { return ErrAuth }",
 			Title:        "Completely reworded title",
 		}}
@@ -504,6 +508,8 @@ func TestFilterKnownDriftResilientFingerprintAndRenames(t *testing.T) {
 			ID:           Fingerprint(KindBug, "a.go", "Bug in original a"),
 			Kind:         KindBug,
 			Path:         "a.go",
+			StartLine:    20,
+			EndLine:      20,
 			ExistingCode: "return brokenA()",
 			Title:        "Bug in original a",
 		}}
@@ -511,11 +517,90 @@ func TestFilterKnownDriftResilientFingerprintAndRenames(t *testing.T) {
 			ID:           Fingerprint(KindBug, "b.go", "Reworded bug now in b"),
 			Kind:         KindBug,
 			Path:         "b.go",
+			StartLine:    21,
+			EndLine:      21,
 			ExistingCode: "return brokenA()",
 			Title:        "Reworded bug now in b",
 		}}
 		if got := FilterKnownWithDiff(foundAtHeadB, swapKnown, swapDiff); len(got) != 0 {
 			t.Fatalf("swapped file rename failed to filter known finding: %#v", got)
+		}
+	})
+
+	t.Run("1:1 common snippet at distant line with different title is NOT dropped", func(t *testing.T) {
+		singleKnown := []Finding{{
+			ID:           Fingerprint(KindBug, "x.go", "Swallowed open error"),
+			Kind:         KindBug,
+			Path:         "x.go",
+			StartLine:    10,
+			EndLine:      10,
+			ExistingCode: "return nil",
+			Title:        "Swallowed open error",
+		}}
+		singleFound := []Finding{{
+			ID:           Fingerprint(KindBug, "x.go", "Swallowed close error"),
+			Kind:         KindBug,
+			Path:         "x.go",
+			StartLine:    80,
+			EndLine:      80,
+			ExistingCode: "return nil",
+			Title:        "Swallowed close error",
+		}}
+		if got := FilterKnown(singleFound, singleKnown); len(got) != 1 {
+			t.Fatalf("1:1 common snippet at distant line should not be dropped: %#v", got)
+		}
+	})
+
+	t.Run("raw numeric expressions are not stripped as numbered diff lines in CodeFingerprint", func(t *testing.T) {
+		if CodeFingerprint(KindBug, "x.go", "1 + 2") == CodeFingerprint(KindBug, "x.go", "2") {
+			t.Fatal("1 + 2 collided with 2 in CodeFingerprint")
+		}
+		if CodeFingerprint(KindBug, "x.go", "1 + x") == CodeFingerprint(KindBug, "x.go", "x") {
+			t.Fatal("1 + x collided with x in CodeFingerprint")
+		}
+	})
+
+	t.Run("reused path across Anchor and Diff preserves both rename edges", func(t *testing.T) {
+		anchor := &diff.Set{Files: []*diff.File{{Status: diff.StatusRenamed, OldPath: "a.go", Path: "b.go"}}}
+		inc := &diff.Set{Files: []*diff.File{{Status: diff.StatusRenamed, OldPath: "a.go", Path: "c.go"}}}
+		knownOldA := []Finding{{
+			ID:           Fingerprint(KindBug, "a.go", "Original bug"),
+			Kind:         KindBug,
+			Path:         "a.go",
+			StartLine:    5,
+			EndLine:      5,
+			ExistingCode: "failFast()",
+			Title:        "Original bug",
+		}}
+		foundInB := []Finding{{
+			ID:           Fingerprint(KindBug, "b.go", "Reworded bug"),
+			Kind:         KindBug,
+			Path:         "b.go",
+			StartLine:    5,
+			EndLine:      5,
+			ExistingCode: "failFast()",
+			Title:        "Reworded bug",
+		}}
+		if got := FilterKnownWithDiff(foundInB, knownOldA, anchor, inc); len(got) != 0 {
+			t.Fatalf("incremental rename overwrote Anchor rename edge a.go -> b.go: %#v", got)
+		}
+	})
+
+	t.Run("merged widened finding preserves member ExistingCode for FilterKnown", func(t *testing.T) {
+		a := Finding{Kind: KindBug, Severity: SeverityHigh, Path: "x.go", StartLine: 10, EndLine: 12, ExistingCode: "x := load()", Title: "load nil"}
+		b := Finding{Kind: KindBug, Severity: SeverityLow, Path: "x.go", StartLine: 12, EndLine: 14, ExistingCode: "use(x.Field)", Title: "deref"}
+		merged := Dedupe([]Finding{a, b})
+		knownSecond := []Finding{{
+			ID:           Fingerprint(KindBug, "x.go", "old deref title"),
+			Kind:         KindBug,
+			Path:         "x.go",
+			StartLine:    13,
+			EndLine:      14,
+			ExistingCode: "use(x.Field)",
+			Title:        "old deref title",
+		}}
+		if got := FilterKnown(merged, knownSecond); len(got) != 0 {
+			t.Fatalf("merged finding lost member ExistingCode during FilterKnown: %#v", got)
 		}
 	})
 
@@ -777,4 +862,92 @@ func TestRelocateAcrossFilesChecksAllChangedFilesAndAbortsOnReadError(t *testing
 			t.Fatalf("path mutated to %q", f.Path)
 		}
 	})
+}
+
+func TestResolveLocationCloserOffHunkMatchNotHijackedByDistantDiff(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{{
+		Path:   "svc.go",
+		Status: diff.StatusModified,
+		Hunks: []*diff.Hunk{{
+			HeadStart: 100,
+			HeadCount: 1,
+			Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 100, Text: "\treturn nil"}},
+		}},
+	}}}
+	head := "package p\nfunc early() error {\n\tif bad {\n\t\treturn nil\n\t}\n\treturn errBad\n}\n"
+	readHead := func(path string) (string, error) {
+		if path == "svc.go" {
+			return head, nil
+		}
+		return "", os.ErrNotExist
+	}
+	f := Finding{Path: "svc.go", StartLine: 4, EndLine: 4, ExistingCode: "return nil"}
+	if !ResolveLocation(&f, set, readHead) {
+		t.Fatal("expected resolution to succeed")
+	}
+	if f.StartLine != 4 || f.EndLine != 4 {
+		t.Fatalf("distant diff line 100 hijacked closer off-hunk match at line 4: got %d-%d", f.StartLine, f.EndLine)
+	}
+}
+
+func TestResolveLocationEditedTargetOffHunkMatchNotStolenByOtherFile(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{
+		{
+			Path:   "a.go",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 1,
+				HeadCount: 1,
+				Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 1, Text: "package p"}},
+			}},
+		},
+		{
+			Path:   "b.go",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 20,
+				HeadCount: 1,
+				Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 20, Text: "sharedCall()"}},
+			}},
+		},
+	}}
+	readHead := func(path string) (string, error) {
+		if path == "a.go" {
+			return "package p\n\nfunc inA() {\n\tsharedCall()\n}\n", nil
+		}
+		return "", os.ErrNotExist
+	}
+	f := Finding{Path: "a.go", StartLine: 4, EndLine: 4, ExistingCode: "sharedCall()"}
+	if !ResolveLocation(&f, set, readHead) {
+		t.Fatal("expected resolution in a.go")
+	}
+	Anchor(&f, set)
+	if f.Path != "a.go" || f.StartLine != 4 || f.Inline {
+		t.Fatalf("edited target file match was stolen or mis-anchored: %#v", f)
+	}
+}
+
+func TestResolveLocationRawNumericExpressionNotOverriddenByDiffPrefixStrip(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{{
+		Path:   "calc.go",
+		Status: diff.StatusModified,
+		Hunks: []*diff.Hunk{{
+			HeadStart: 10,
+			HeadCount: 1,
+			Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 10, Text: "2"}},
+		}},
+	}}}
+	readHead := func(path string) (string, error) {
+		if path == "calc.go" {
+			return "package p\nvar a = (\n1 + 2\n)\n", nil
+		}
+		return "", os.ErrNotExist
+	}
+	f := Finding{Path: "calc.go", StartLine: 3, EndLine: 3, ExistingCode: "1 + 2"}
+	if !ResolveLocation(&f, set, readHead) {
+		t.Fatal("expected full-head match for 1 + 2")
+	}
+	if f.StartLine != 3 || f.EndLine != 3 {
+		t.Fatalf("1 + 2 was hijacked by diff line 10 ('2'): got %d-%d", f.StartLine, f.EndLine)
+	}
 }

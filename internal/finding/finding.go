@@ -129,6 +129,7 @@ type Finding struct {
 	Inline       bool     `json:"inline"`
 
 	rawStartLine int
+	mergedCodes  []string
 }
 
 type Candidate struct {
@@ -156,15 +157,16 @@ func NormalizeCode(s string) string {
 }
 
 // NormalizeCodeForFingerprint normalizes existing_code for drift-resilient
-// matching. When all non-blank lines carry Margo numbered-diff prefixes, those
-// prefixes are stripped before collapsing whitespace so shifted line numbers
-// produce the same fingerprint as raw source lines.
+// matching. Numbered-diff prefixes are stripped ONLY when there is clear
+// multi-line sequential diff-number evidence (>=2 non-blank lines with strictly
+// increasing line numbers), so raw numeric expressions such as "1 + x" or
+// "1 + 2" are never misclassified or corrupted.
 func NormalizeCodeForFingerprint(s string) string {
 	lines := parseExistingCode(s)
 	if len(lines) == 0 {
 		return ""
 	}
-	if stripped, ok := stripNumberedDiffLines(lines); ok {
+	if stripped, ok := stripSequentialNumberedDiffLines(lines); ok {
 		lines = stripped
 	}
 	return NormalizeCode(strings.Join(lines, "\n"))
@@ -340,6 +342,7 @@ func mergeFindings(a, b Finding) Finding {
 	if a.Path != b.Path || !overlaps(a.StartLine, a.EndLine, b.StartLine, b.EndLine) {
 		return mergeSeparateAnchors(a, b)
 	}
+	prevCode := a.ExistingCode
 	if b.Severity.Rank() > a.Severity.Rank() {
 		a.ID = b.ID
 		a.Severity = b.Severity
@@ -353,9 +356,36 @@ func mergeFindings(a, b Finding) Finding {
 	} else if a.ExistingCode == "" && b.ExistingCode != "" {
 		a.ExistingCode = b.ExistingCode
 	}
+	a.mergedCodes = unionMergedCodes(a.mergedCodes, b.mergedCodes, prevCode, b.ExistingCode, a.ExistingCode)
 	extendAnchor(&a, b)
 	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
 	return a
+}
+
+func unionMergedCodes(aExtra, bExtra []string, prevCode, otherCode, primary string) []string {
+	primaryNorm := NormalizeCodeForFingerprint(primary)
+	seen := map[string]bool{}
+	if primaryNorm != "" {
+		seen[primaryNorm] = true
+	}
+	var out []string
+	add := func(raw string) {
+		norm := NormalizeCodeForFingerprint(raw)
+		if norm == "" || seen[norm] {
+			return
+		}
+		seen[norm] = true
+		out = append(out, raw)
+	}
+	for _, s := range aExtra {
+		add(s)
+	}
+	for _, s := range bExtra {
+		add(s)
+	}
+	add(prevCode)
+	add(otherCode)
+	return out
 }
 
 func extendAnchor(a *Finding, b Finding) {
@@ -522,6 +552,19 @@ func RenameMap(sets ...*diff.Set) map[string]string {
 	return renames
 }
 
+// renameMapsPerSet preserves one rename map per diff set so reused paths across
+// snapshots (for example incremental Diff vs full-PR Anchor) do not overwrite
+// each other's rename edges.
+func renameMapsPerSet(sets ...*diff.Set) []map[string]string {
+	var maps []map[string]string
+	for _, set := range sets {
+		if m := RenameMap(set); len(m) > 0 {
+			maps = append(maps, m)
+		}
+	}
+	return maps
+}
+
 // resolveRenamePath maps a prior finding's path forward through renames toward
 // HEAD, stopping cleanly before any cycle (for example a <-> b file swaps).
 func resolveRenamePath(path string, renames map[string]string) string {
@@ -541,40 +584,100 @@ func resolveRenamePath(path string, renames map[string]string) string {
 	return cur
 }
 
+func resolveRenamePaths(path string, renameSets []map[string]string) []string {
+	if path == "" {
+		return nil
+	}
+	if len(renameSets) == 0 {
+		return []string{path}
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	// Apply each snapshot's rename map independently, plus ordered multi-hop
+	// composition, without letting one snapshot overwrite another's edge.
+	for _, m := range renameSets {
+		add(resolveRenamePath(path, m))
+	}
+	cur := path
+	visited := map[string]bool{cur: true}
+	for _, m := range renameSets {
+		next := resolveRenamePath(cur, m)
+		if next != "" && !visited[next] {
+			visited[next] = true
+			cur = next
+			add(cur)
+		}
+	}
+	return out
+}
+
 func FilterKnown(found, known []Finding) []Finding {
-	return FilterKnownWithRenames(found, known, nil)
+	return filterKnownWithRenameSets(found, known, nil)
 }
 
 func FilterKnownWithDiff(found, known []Finding, sets ...*diff.Set) []Finding {
-	return FilterKnownWithRenames(found, known, RenameMap(sets...))
+	return filterKnownWithRenameSets(found, known, renameMapsPerSet(sets...))
 }
 
 func FilterKnownWithRenames(found, known []Finding, renames map[string]string) []Finding {
+	if len(renames) == 0 {
+		return filterKnownWithRenameSets(found, known, nil)
+	}
+	return filterKnownWithRenameSets(found, known, []map[string]string{renames})
+}
+
+const knownCodeLineDriftLimit = 5
+
+func findingNormalizedCodes(f Finding) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(raw string) {
+		norm := NormalizeCodeForFingerprint(raw)
+		if norm == "" || seen[norm] {
+			return
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	add(f.ExistingCode)
+	for _, extra := range f.mergedCodes {
+		add(extra)
+	}
+	return out
+}
+
+func filterKnownWithRenameSets(found, known []Finding, renameSets []map[string]string) []Finding {
 	if len(known) == 0 {
 		return found
 	}
 	knownBaseIDs := make(map[string]bool, len(known))
-	knownByCode := make(map[string][]Finding, len(known))
+	type kindPath struct {
+		kind Kind
+		path string
+	}
+	knownByKindPath := make(map[kindPath][]Finding, len(known))
 	var knownRenamedTitleKeys map[string]bool
-	if len(renames) > 0 {
+	if len(renameSets) > 0 {
 		knownRenamedTitleKeys = make(map[string]bool, len(known))
 	}
 	for _, b := range known {
 		if id := BaseID(b.ID); id != "" {
 			knownBaseIDs[id] = true
 		}
-		mapped := resolveRenamePath(b.Path, renames)
-		if key := CodeFingerprint(b.Kind, mapped, b.ExistingCode); key != "" {
-			knownByCode[key] = append(knownByCode[key], b)
-		}
-		if knownRenamedTitleKeys != nil && b.Kind != "" && mapped != "" && b.Title != "" {
-			knownRenamedTitleKeys[Fingerprint(b.Kind, mapped, b.Title)] = true
-		}
-	}
-	foundCodeCounts := make(map[string]int, len(found))
-	for _, a := range found {
-		if key := CodeFingerprint(a.Kind, a.Path, a.ExistingCode); key != "" {
-			foundCodeCounts[key]++
+		for _, mapped := range resolveRenamePaths(b.Path, renameSets) {
+			if len(findingNormalizedCodes(b)) > 0 {
+				kp := kindPath{kind: b.Kind, path: mapped}
+				knownByKindPath[kp] = append(knownByKindPath[kp], b)
+			}
+			if knownRenamedTitleKeys != nil && b.Kind != "" && mapped != "" && b.Title != "" {
+				knownRenamedTitleKeys[Fingerprint(b.Kind, mapped, b.Title)] = true
+			}
 		}
 	}
 	out := found[:0]
@@ -583,13 +686,12 @@ func FilterKnownWithRenames(found, known []Finding, renames map[string]string) [
 			continue
 		}
 		// Found findings are already at HEAD paths; compare directly against
-		// forward-mapped known paths.
-		if key := CodeFingerprint(a.Kind, a.Path, a.ExistingCode); key != "" {
-			if matches := knownByCode[key]; len(matches) > 0 {
-				if len(matches) == 1 && foundCodeCounts[key] == 1 {
-					continue
-				}
-				if matchesAmbiguousKnownCode(a, matches) {
+		// forward-mapped known paths and always require line or title
+		// disambiguation (even for 1:1 snippet matches) so two distinct issues
+		// sharing a common line like "return nil" are never conflated.
+		if aCodes := findingNormalizedCodes(a); len(aCodes) > 0 {
+			if candidates := knownByKindPath[kindPath{kind: a.Kind, path: a.Path}]; len(candidates) > 0 {
+				if matchesKnownCode(a, aCodes, candidates) {
 					continue
 				}
 			}
@@ -603,16 +705,51 @@ func FilterKnownWithRenames(found, known []Finding, renames map[string]string) [
 	return out
 }
 
-func matchesAmbiguousKnownCode(a Finding, matches []Finding) bool {
+func matchesKnownCode(a Finding, aCodes []string, candidates []Finding) bool {
 	normTitle := NormalizeTitle(a.Title)
 	aEnd := max(a.StartLine, a.EndLine)
-	for _, b := range matches {
+	for _, b := range candidates {
+		bCodes := findingNormalizedCodes(b)
+		if !snippetsMatch(aCodes, bCodes) {
+			continue
+		}
 		if normTitle != "" && normTitle == NormalizeTitle(b.Title) {
 			return true
 		}
-		if a.StartLine > 0 && b.StartLine > 0 && overlaps(a.StartLine, aEnd, b.StartLine, max(b.StartLine, b.EndLine)) {
+		if a.StartLine > 0 && b.StartLine > 0 &&
+			spanDistance(a.StartLine, aEnd, b.StartLine, max(b.StartLine, b.EndLine)) <= knownCodeLineDriftLimit {
 			return true
 		}
 	}
 	return false
+}
+
+func snippetsMatch(aCodes, bCodes []string) bool {
+	for _, ac := range aCodes {
+		for _, bc := range bCodes {
+			if ac == bc {
+				return true
+			}
+			// Allow sub-snippet containment for merged/widened spans when the
+			// shorter snippet is substantive enough to avoid trivial matches.
+			shorter, longer := ac, bc
+			if len(bc) < len(ac) {
+				shorter, longer = bc, ac
+			}
+			if len(shorter) >= 12 && strings.Contains(longer, shorter) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func spanDistance(aStart, aEnd, bStart, bEnd int) int {
+	if overlaps(aStart, aEnd, bStart, bEnd) {
+		return 0
+	}
+	if aEnd < bStart {
+		return bStart - aEnd
+	}
+	return aStart - bEnd
 }
