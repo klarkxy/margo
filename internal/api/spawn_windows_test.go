@@ -34,7 +34,7 @@ func TestConfigureServiceProcessDetachesOnWindows(t *testing.T) {
 
 func TestStartDetachedServiceRetriesWithoutBreakawayOnAccessDenied(t *testing.T) {
 	var seenFlags []uint32
-	cmd, err := startDetachedServiceWith(
+	cmd, fellBack, err := startDetachedServiceWith(
 		func() *exec.Cmd { return exec.Command("margo.exe", "serve") },
 		func(cmd *exec.Cmd) error {
 			seenFlags = append(seenFlags, cmd.SysProcAttr.CreationFlags)
@@ -46,6 +46,9 @@ func TestStartDetachedServiceRetriesWithoutBreakawayOnAccessDenied(t *testing.T)
 	)
 	if err != nil {
 		t.Fatalf("startDetachedServiceWith err = %v, want nil", err)
+	}
+	if !fellBack {
+		t.Error("fellBack = false, want true")
 	}
 	if cmd == nil {
 		t.Fatal("returned cmd is nil")
@@ -67,7 +70,7 @@ func TestStartDetachedServiceRetriesWithoutBreakawayOnAccessDenied(t *testing.T)
 
 func TestStartDetachedServiceDoesNotRetryNonAccessDenied(t *testing.T) {
 	attempts := 0
-	_, err := startDetachedServiceWith(
+	_, fellBack, err := startDetachedServiceWith(
 		func() *exec.Cmd { return exec.Command("margo.exe", "serve") },
 		func(*exec.Cmd) error {
 			attempts++
@@ -77,6 +80,9 @@ func TestStartDetachedServiceDoesNotRetryNonAccessDenied(t *testing.T) {
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("err = %v, want os.ErrNotExist", err)
 	}
+	if fellBack {
+		t.Error("fellBack = true, want false")
+	}
 	if attempts != 1 {
 		t.Fatalf("attempts = %d, want 1", attempts)
 	}
@@ -85,7 +91,7 @@ func TestStartDetachedServiceDoesNotRetryNonAccessDenied(t *testing.T) {
 func TestStartDetachedServiceReturnsFallbackError(t *testing.T) {
 	attempts := 0
 	want := &os.PathError{Op: "fork/exec", Path: "margo.exe", Err: syscall.ERROR_ACCESS_DENIED}
-	_, err := startDetachedServiceWith(
+	_, fellBack, err := startDetachedServiceWith(
 		func() *exec.Cmd { return exec.Command("margo.exe", "serve") },
 		func(*exec.Cmd) error {
 			attempts++
@@ -94,6 +100,9 @@ func TestStartDetachedServiceReturnsFallbackError(t *testing.T) {
 	)
 	if !errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
 		t.Fatalf("err = %v, want ERROR_ACCESS_DENIED", err)
+	}
+	if !fellBack {
+		t.Error("fellBack = false, want true")
 	}
 	if attempts != 2 {
 		t.Fatalf("attempts = %d, want 2", attempts)
@@ -104,7 +113,7 @@ func TestStartDetachedServiceBreaksAwayHelper(t *testing.T) {
 	switch os.Getenv("MARGO_TEST_BREAKAWAY_ROLE") {
 	case "parent":
 		pidFile := os.Getenv("MARGO_TEST_BREAKAWAY_PIDFILE")
-		cmd, err := startDetachedService(func() *exec.Cmd {
+		cmd, fellBack, err := startDetachedService(func() *exec.Cmd {
 			c := exec.Command(os.Args[0], "-test.run=^TestStartDetachedServiceBreaksAwayHelper$")
 			c.Env = append(os.Environ(), "MARGO_TEST_BREAKAWAY_ROLE=grandchild")
 			return c
@@ -112,7 +121,11 @@ func TestStartDetachedServiceBreaksAwayHelper(t *testing.T) {
 		if err != nil {
 			t.Fatalf("startDetachedService: %v", err)
 		}
-		if err := os.WriteFile(pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o600); err != nil {
+		record := strconv.Itoa(cmd.Process.Pid)
+		if fellBack {
+			record = "fallback:" + record
+		}
+		if err := os.WriteFile(pidFile, []byte(record), 0o600); err != nil {
 			_ = cmd.Process.Kill()
 			t.Fatalf("write pidFile: %v", err)
 		}
@@ -186,10 +199,16 @@ func TestStartDetachedServiceBreaksAwayFromJobObject(t *testing.T) {
 	}
 
 	var grandchildPID int
+	var fellBack bool
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if data, err := os.ReadFile(pidFile); err == nil {
-			if pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data))); parseErr == nil && pid > 0 {
+			raw := strings.TrimSpace(string(data))
+			if trimmed, ok := strings.CutPrefix(raw, "fallback:"); ok {
+				fellBack = true
+				raw = trimmed
+			}
+			if pid, parseErr := strconv.Atoi(raw); parseErr == nil && pid > 0 {
 				grandchildPID = pid
 				break
 			}
@@ -208,6 +227,10 @@ func TestStartDetachedServiceBreaksAwayFromJobObject(t *testing.T) {
 		_ = windows.TerminateProcess(grandchild, 0)
 		_ = windows.CloseHandle(grandchild)
 	}()
+
+	if fellBack {
+		t.Skip("outer host job object forbade CREATE_BREAKAWAY_FROM_JOB")
+	}
 
 	inJob, err := isProcessInJob(grandchild, job)
 	if err != nil {

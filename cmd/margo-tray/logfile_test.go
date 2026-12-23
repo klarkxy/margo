@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime/debug"
 	"strings"
 	"testing"
 )
@@ -125,30 +124,33 @@ func TestTrayLogWriterClosedReturnsErrClosed(t *testing.T) {
 }
 
 func TestTrayLogCrashOutputHelper(t *testing.T) {
-	path := os.Getenv("MARGO_TEST_TRAY_CRASH_LOG")
-	if path == "" {
+	dir := os.Getenv("MARGO_TEST_TRAY_CRASH_DIR")
+	if dir == "" {
 		return
 	}
-	f, w, err := openTrayLog(path, nil, maxTrayLogBytes)
-	if err != nil {
-		t.Fatalf("openTrayLog: %v", err)
-	}
-	defer w.close()
-	if err := debug.SetCrashOutput(f, debug.CrashOptions{}); err != nil {
-		t.Fatalf("SetCrashOutput: %v", err)
-	}
+	// Mirror main()'s defer closeTrayLog() to verify that unwinding the main
+	// goroutine still writes the panic traceback to tray.log.
+	closeTrayLog := initTrayLogIn(dir, nil)
+	defer closeTrayLog()
 	panic("synthetic tray panic")
 }
 
 func TestTrayLogCrashOutputCapturesPanic(t *testing.T) {
-	path := filepath.Join(t.TempDir(), trayLogName)
+	dir := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestTrayLogCrashOutputHelper$")
-	cmd.Env = append(os.Environ(), "MARGO_TEST_TRAY_CRASH_LOG="+path)
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(strings.ToUpper(kv), "GOTRACEBACK=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env, "GOTRACEBACK=single", "MARGO_TEST_TRAY_CRASH_DIR="+dir)
 	err := cmd.Run()
 	if err == nil {
 		t.Fatal("helper unexpectedly exited 0")
 	}
-	data, readErr := os.ReadFile(path)
+	data, readErr := os.ReadFile(filepath.Join(dir, trayLogName))
 	if readErr != nil {
 		t.Fatalf("read crash log: %v", readErr)
 	}

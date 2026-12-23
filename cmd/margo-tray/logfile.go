@@ -87,8 +87,8 @@ func openTrayLogWithWarning(path string, fallback io.Writer, maxBytes int64) (*o
 	var rotateWarning string
 	if maxBytes > 0 {
 		if info, err := os.Stat(path); err == nil && info.Size() >= maxBytes {
-			// Best-effort rotation on startup; if a viewer holds tray.log open
-			// on Windows, keep appending to the existing file instead of failing.
+			// Best-effort startup rotation; if the rename fails (e.g. shared
+			// read handle on Windows), proceed to open the existing path.
 			if err := state.RenameFile(path, path+".1"); err != nil && !errors.Is(err, os.ErrNotExist) {
 				rotateWarning = "rotating " + path + " failed (" + err.Error() + "); keeping existing file"
 			}
@@ -109,8 +109,12 @@ func initTrayLog() func() {
 	if err != nil {
 		return func() {}
 	}
+	return initTrayLogIn(stateDir, os.Stderr)
+}
+
+func initTrayLogIn(stateDir string, fallback io.Writer) func() {
 	path := filepath.Join(stateDir, trayLogName)
-	f, w, rotateWarning, err := openTrayLogWithWarning(path, os.Stderr, maxTrayLogBytes)
+	f, w, rotateWarning, err := openTrayLogWithWarning(path, fallback, maxTrayLogBytes)
 	if err != nil {
 		log.Printf("tray log unavailable (%s): %v", path, err)
 		return func() {}
@@ -119,17 +123,13 @@ func initTrayLog() func() {
 	if rotateWarning != "" {
 		log.Printf("warning: %s", rotateWarning)
 	}
-	crashOutputSet := false
 	if err := debug.SetCrashOutput(f, debug.CrashOptions{}); err != nil {
 		log.Printf("tray crash output unavailable (%s): %v", path, err)
-	} else {
-		crashOutputSet = true
 	}
 	log.Printf("margo-tray started (pid %d)", os.Getpid())
-	return func() {
-		if crashOutputSet {
-			_ = debug.SetCrashOutput(nil, debug.CrashOptions{})
-		}
-		w.close()
-	}
+	// Do not call debug.SetCrashOutput(nil, ...) here: main registers this
+	// cleanup with defer, which runs during panic unwinding before the runtime
+	// writes the crash traceback. SetCrashOutput duplicates f, so closing w
+	// still preserves crash capture on main-goroutine panics.
+	return w.close
 }

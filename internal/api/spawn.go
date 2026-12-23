@@ -49,12 +49,19 @@ func startServiceProcess(exe string) (*exec.Cmd, error) {
 		return nil, err
 	}
 	defer logFile.Close()
-	return startDetachedService(func() *exec.Cmd {
+	cmd, fellBack, err := startDetachedService(func() *exec.Cmd {
 		cmd := exec.Command(exe, "serve")
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 		return cmd
 	})
+	if err != nil {
+		return nil, err
+	}
+	if fellBack {
+		_, _ = fmt.Fprintln(logFile, "warning: could not break away from Windows job object; margo serve may exit when its parent exits")
+	}
+	return cmd, nil
 }
 
 // isTestBinary reports whether exe is a `go test` binary: it ignores the

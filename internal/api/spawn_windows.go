@@ -26,19 +26,19 @@ func configureServiceProcessFlags(cmd *exec.Cmd, flags uint32) {
 	cmd.SysProcAttr.CreationFlags |= flags
 }
 
-func startDetachedService(newCmd func() *exec.Cmd) (*exec.Cmd, error) {
+func startDetachedService(newCmd func() *exec.Cmd) (*exec.Cmd, bool, error) {
 	return startDetachedServiceWith(newCmd, func(cmd *exec.Cmd) error { return cmd.Start() })
 }
 
-func startDetachedServiceWith(newCmd func() *exec.Cmd, start func(*exec.Cmd) error) (*exec.Cmd, error) {
+func startDetachedServiceWith(newCmd func() *exec.Cmd, start func(*exec.Cmd) error) (*exec.Cmd, bool, error) {
 	cmd := newCmd()
 	configureServiceProcess(cmd)
 	err := start(cmd)
 	if err == nil {
-		return cmd, nil
+		return cmd, false, nil
 	}
 	if !errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
-		return nil, err
+		return nil, false, err
 	}
 	// A caller inside a Windows job object that does not grant
 	// JOB_OBJECT_LIMIT_BREAKAWAY_OK gets ERROR_ACCESS_DENIED when requesting
@@ -46,7 +46,7 @@ func startDetachedServiceWith(newCmd func() *exec.Cmd, start func(*exec.Cmd) err
 	fallback := newCmd()
 	configureServiceProcessFlags(fallback, createNoWindow|createNewProcessGroup)
 	if fallbackErr := start(fallback); fallbackErr != nil {
-		return nil, fallbackErr
+		return nil, true, fallbackErr
 	}
-	return fallback, nil
+	return fallback, true, nil
 }
