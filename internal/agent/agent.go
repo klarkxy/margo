@@ -65,6 +65,7 @@ type Stats struct {
 	ToolCalls          map[string]int `json:"tool_calls"`
 	LimitReminderFired bool           `json:"limit_reminder_fired"`
 	FormatRetries      int            `json:"format_retries"`
+	Compactions        int            `json:"compactions,omitempty"`
 	Failed             bool           `json:"failed"`
 }
 
@@ -83,7 +84,7 @@ func (cfg RunConfig) checkpointIdentity() string {
 	return strings.TrimSpace(cfg.Model)
 }
 
-func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part) (Result, error) {
+func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part) (res Result, runErr error) {
 	if cfg.MaxTurns == 0 {
 		cfg.MaxTurns = 40
 	}
@@ -118,6 +119,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		stats.LimitReminderFired = cfg.Resume.LimitReminderFired
 		stats.FormatRetries = cfg.Resume.FormatRetries
+		stats.Compactions = cfg.Resume.Compactions
 		limitReminderUsed = cfg.Resume.LimitReminderUsed
 		limitReminderActive = cfg.Resume.LimitReminderActive
 		startTurn = cfg.Resume.CompletedTurns + 1
@@ -134,6 +136,12 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 	}
 	logged := len(messages)
+	compactor := newCompactionController(client, cfg, frozenPrefixLen(baseHistoryLen, len(initial), messages), stats.Compactions)
+	defer func() {
+		compactor.Close()
+		deltaUsage.Add(compactor.TakeUsage())
+		res.Usage = deltaUsage
+	}()
 	cumulativeUsage := func() llm.Usage {
 		u := priorUsage
 		u.Add(deltaUsage)
@@ -171,6 +179,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if turn > cfg.MaxTurns {
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without a final reply")
 		}
+		compactor.tryApplyPending(&messages, &inlineReads, &logged, &stats)
+		deltaUsage.Add(compactor.TakeUsage())
 		cum := cumulativeUsage()
 		if cfg.MaxTokens > 0 && cum.Total() >= cfg.MaxTokens && !limitReminderActive {
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached token limit without a final reply")
@@ -269,10 +279,12 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		results := executeCalls(ctx, cfg, messages, calls)
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
+		compOutcome := compactor.onTurnEnd(ctx, turn, &messages, &inlineReads, &logged, &stats, lastPromptTokens, limitReminderUsed)
+		deltaUsage.Add(compactor.TakeUsage())
 		turnsLeft := cfg.MaxTurns - turn
 		cumAfter := cumulativeUsage()
 		tokenNear := cfg.MaxTokens > 0 && float64(cumAfter.Total()) >= 0.9*float64(cfg.MaxTokens)
-		contextNear := cfg.ContextWindow > 0 && float64(lastPromptTokens) >= 0.9*float64(cfg.ContextWindow)
+		contextNear := cfg.ContextWindow > 0 && float64(compOutcome.effectivePromptTokens) >= 0.9*float64(cfg.ContextWindow)
 		timeNear := false
 		if hasDeadline {
 			timeNear = time.Until(deadline) <= max(totalTime/5, 2*slowest)

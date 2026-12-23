@@ -56,6 +56,7 @@ type TurnCheckpoint struct {
 	LimitReminderActive bool           `json:"limit_reminder_active,omitempty"`
 	LimitReminderFired  bool           `json:"limit_reminder_fired,omitempty"`
 	FormatRetries       int            `json:"format_retries,omitempty"`
+	Compactions         int            `json:"compactions,omitempty"`
 }
 
 func (cp *TurnCheckpoint) ValidFor(model string, baseHistoryLen int) bool {
@@ -145,5 +146,6 @@ func buildTurnCheckpoint(
 		LimitReminderActive: limitReminderActive,
 		LimitReminderFired:  stats.LimitReminderFired,
 		FormatRetries:       stats.FormatRetries,
+		Compactions:         stats.Compactions,
 	}
 }
