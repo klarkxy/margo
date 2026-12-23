@@ -55,6 +55,9 @@ func latestTargets(requests []followup.Recheck) []followup.Recheck {
 // Read the durable inbox again on normal dispatch and completion. Either may
 // race a poll whose actor callback has not run yet.
 func (e *Engine) pendingRechecks(k state.PRKey) []followup.Recheck {
+	if !e.followupEnabled() {
+		return nil
+	}
 	c := e.readClient()
 	if c == nil || c.ViewerID(e.me) <= 0 {
 		return nil
@@ -89,6 +92,9 @@ func (e *Engine) targetsOnHead(pr *prState, requests []followup.Recheck) []follo
 }
 
 func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
+	if !e.followupEnabled() {
+		return
+	}
 	if _, ok := e.executor.(recheckExecutor); !ok || e.paused || e.shutdown || e.recoveryFailed {
 		return
 	}

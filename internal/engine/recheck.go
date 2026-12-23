@@ -93,6 +93,9 @@ func (e *Engine) recheckStatus(q followup.Recheck, viewer int64) RecheckStatus {
 }
 
 func (e *Engine) monitorsReplies(name string) bool {
+	if !e.followupEnabled() {
+		return false
+	}
 	for _, repo := range e.discovery.inventory.Repos {
 		if strings.EqualFold(repo.Name, name) {
 			return repo.InScope && repo.Scan != "blocked" && repo.ReadPulls == string(gh.AccessAvailable)

@@ -203,6 +203,11 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		waitExplicit = fmt.Sprintf("%t", *cfg.Watch.WaitForChecks)
 	}
 	wadd("watch.wait_for_checks", fmt.Sprintf("%t", watch.WaitForChecks), cfg.Watch.WaitForChecks != nil, waitExplicit)
+	followupExplicit := ""
+	if cfg.Watch.FollowUp != nil {
+		followupExplicit = fmt.Sprintf("%t", *cfg.Watch.FollowUp)
+	}
+	wadd("watch.followup", fmt.Sprintf("%t", watch.FollowUp), cfg.Watch.FollowUp != nil, followupExplicit)
 	wadd("watch.auto_post", fmt.Sprintf("%t", cfg.Watch.AutoPost), cfg.Watch.AutoPost, fmt.Sprintf("%t", cfg.Watch.AutoPost))
 	wadd("watch.limits.per_hour", fmt.Sprintf("%d", watch.PerHour), cfg.Watch.Limits.PerHour != 0, fmt.Sprintf("%d", cfg.Watch.Limits.PerHour))
 	wadd("watch.limits.per_day", fmt.Sprintf("%d", watch.PerDay), cfg.Watch.Limits.PerDay != 0, fmt.Sprintf("%d", cfg.Watch.Limits.PerDay))

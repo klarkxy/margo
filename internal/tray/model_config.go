@@ -394,6 +394,7 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 		wait := f.WatchWaitForChecks
 		cfg.Watch.WaitForChecks = &wait
 	}
+	cfg.Watch.FollowUp = cloneBoolPtr(base.Watch.FollowUp)
 	cfg.Watch.Limits.PerHour = perHour
 	cfg.Watch.Limits.PerDay = perDay
 	cfg.Watch.Limits.TokensPerDay = tokensPerDay

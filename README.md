@@ -190,6 +190,21 @@ GitHub credentials are required for `margo pr` and `margo post`; `margo serve` a
 
 For automatic screening, omitted or null `watch.authors` uses `OWNER`, `MEMBER` and `COLLABORATOR`. `CONTRIBUTOR` is valid but not a default. An explicit empty list matches nobody. An unknown role or surrounding whitespace pauses automatic screening until the list is corrected and confirmed; the tray never silently drops a role.
 
+### Inline Recheck Commands and Requirement Discussions
+
+When `margo serve` publishes inline findings on a monitored open PR, authorized participants can ask Margo to verify a single finding on the current commit without pushing an empty commit. Reply in Margo's original inline thread with `/margo recheck` on its own line, optionally followed by counter-evidence or a code pointer on the next line:
+
+```text
+/margo recheck
+Callers already acquire s.mu.Lock() before calling writeLocked.
+```
+
+- **Command and ownership scope**: Only inline review threads published by this local Margo instance under the current GitHub account on monitored open PRs are tracked. Ordinary discussion replies, `@`-mentions, Markdown quotes, fenced or inline code, other bots' or instances' threads, and general PR comments do not trigger a recheck.
+- **Authorization**: Only human GitHub accounts (`type == "User"`) who are the current PR author or verified repository `maintain` or `admin` collaborators can trigger `/margo recheck`. Bot accounts, Margo's own replies and receipts, unauthorized users, and unverified permissions are ignored. Reply text is treated as untrusted investigation evidence only and never alters permissions or publishing settings.
+- **Polling, budgets, and disabling**: Reply discovery polls only monitored repositories with active local Margo threads every 5 minutes via repository-level incremental listing (`GET /repos/{owner}/{repo}/pulls/comments` with conditional `ETag` reuse on empty windows) on a low-priority read queue that yields to normal review reads and stops when paused. Ordinary replies incur zero model calls. Explicit `/margo recheck` requests run only the targeted `Recheck` stage (not Survey, Planner, or full Reviewers), merge short-window triggers in the same thread, ignore edits to already-handled commands, and share automatic watch concurrency, hourly/daily review limits (`watch.limits.per_hour`, `watch.limits.per_day`), and daily token budgets (`watch.limits.tokens_per_day`, `repos[].tokens_per_day`). Set `{"watch":{"followup":false}}` in `config.json` (inspect with `margo config explain`) to disable follow-up polling and command execution while keeping normal push reviews and local history intact.
+- **Publishing behavior**: Targeted rechecks update only the requested finding (`rebutted`, `resolved`, `open`, or `unclear` with current code/test evidence), leaving other open blockers and the whole-PR review baseline intact. Replies follow the effective auto-post policy (`watch.auto_post` / `repos[].auto_post`), current publishing identity, and review language, and re-verify PR state, `HEAD`, identity, authorization, and thread status before running and before posting. When auto-post is disabled or the thread is already resolved, Margo keeps the pending reply draft locally (`margo drafts preview`, `margo post`, `margo discard`) and never closes or reopens GitHub threads automatically. Publish intents and markers reconcile after timeouts or restarts so each request produces at most one reply.
+- **Requirement context**: PR reviews merge formal GitHub closing-issue links with same-repository description references into a bounded requirement catalog and expose a read-only `read_discussion` tool for paging through authorized linked issues and current PR comments on demand.
+
 ### Experimental read-only JavaScript (PTC)
 
 PTC defaults to off. Try `margo review --ptc=true` for one review, or merge `{"ptc":true}` into the top level of the file shown by `margo config path`. A tool-capable model can combine read-only queries in `run_code`. Native tools remain available for simple reads, incomplete results and exact line checks.
