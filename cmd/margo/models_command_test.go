@@ -258,6 +258,68 @@ func TestModelsModelFlagUpdatesConcreteSettingsWithoutChangingDefault(t *testing
 		t.Fatalf("after clear: model=%q models=%+v", loaded.Model, loaded.Models)
 	}
 
+	// Mixed-case protocol/effort normalize to lowercase on save.
+	if code := runModels([]string{"--model", "second/vendor/model-b", "--protocol", "Anthropic", "--effort", "High"}); code != 0 {
+		t.Fatalf("mixed-case exit %d", code)
+	}
+	loaded, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ms := loaded.Models["second/vendor/model-b"]; ms.Protocol != store.ProtocolAnthropic || ms.Effort != "high" {
+		t.Fatalf("mixed-case not normalized: %+v", ms)
+	}
+	if code := runModels([]string{"--model", "second/vendor/model-b", "--protocol", "auto", "--effort", "default"}); code != 0 {
+		t.Fatalf("reset exit %d", code)
+	}
+
+	// Updating max-concurrency preserves existing bare Protocol/Effort keys for LookupModelSettings.
+	cfg, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Model = "m1"
+	cfg.Models = map[string]store.ModelSettings{
+		"m1": {Protocol: store.ProtocolAnthropic, Effort: "medium"},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if code := runModels([]string{"--model", "first/m1", "--max-concurrency", "16"}); code != 0 {
+		t.Fatalf("bare-preservation exit %d", code)
+	}
+	loaded, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ms, key := store.LookupModelSettings(loaded.Models, "first/m1", "m1"); key == "" || ms.Protocol != store.ProtocolAnthropic || ms.Effort != "medium" || ms.MaxConcurrency != 16 {
+		t.Fatalf("LookupModelSettings after qualified update = (%+v, %q), models=%+v", ms, key, loaded.Models)
+	}
+	if got := store.ModelConcurrency(loaded, "first/m1"); got != 16 {
+		t.Fatalf("ModelConcurrency = %d, want 16", got)
+	}
+
+	// Double-slash selection migrates to bare key so both LookupModelSettings and ModelConcurrency hit it.
+	cfg.Models = map[string]store.ModelSettings{
+		"//vendor/x": {Protocol: store.ProtocolAnthropic},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if code := runModels([]string{"--model", "//vendor/x", "--max-concurrency", "12"}); code != 0 {
+		t.Fatalf("double-slash exit %d", code)
+	}
+	loaded, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ms, key := store.LookupModelSettings(loaded.Models, "//vendor/x", "vendor/x"); key != "vendor/x" || ms.Protocol != store.ProtocolAnthropic || ms.MaxConcurrency != 12 {
+		t.Fatalf("LookupModelSettings after // update = (%+v, %q), models=%+v", ms, key, loaded.Models)
+	}
+	if got := store.ModelConcurrency(loaded, store.CanonicalModelEndpoint(loaded, "//vendor/x")); got != 12 {
+		t.Fatalf("ModelConcurrency(canon) = %d, want 12", got)
+	}
+
 	// Validation errors return exit code 2 without modifying config.
 	for _, args := range [][]string{
 		{"--model", "@daily", "--max-concurrency", "20"},

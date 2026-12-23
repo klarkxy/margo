@@ -162,16 +162,68 @@ func resolveModelTarget(ctx context.Context, cfg *store.Config, repoValue, autho
 	return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + repoName}, nil
 }
 
+func concreteModelBareKey(cfg store.Config, model, canon string) string {
+	if trimmed, ok := strings.CutPrefix(model, "//"); ok {
+		return trimmed
+	}
+	if canon != "" {
+		if prefix, rest, ok := strings.Cut(canon, "/"); ok && prefix != "" && rest != "" {
+			if prefix == store.LocalMagpieProviderName && len(cfg.Providers) == 0 {
+				return rest
+			}
+			for _, p := range cfg.Providers {
+				if p.Name == prefix {
+					return rest
+				}
+			}
+		}
+	}
+	return model
+}
+
 func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effort *string, maxConcurrency *int) string {
 	if cfg.Models == nil {
 		cfg.Models = map[string]store.ModelSettings{}
 	}
-	settingsKey := store.CanonicalModelEndpoint(*cfg, model)
-	if settingsKey == "" {
+	canon := store.CanonicalModelEndpoint(*cfg, model)
+	bare := concreteModelBareKey(*cfg, model, canon)
+	isDoubleSlash := strings.HasPrefix(model, "//")
+
+	// Pick a storage key visible to both LookupModelSettings (selection, bare)
+	// and ModelConcurrency (selection, canon, bare). Avoid moving an existing
+	// bare key to canon (which breaks bare LookupModelSettings) or creating a
+	// canon key that shadows an existing bare key's protocol/effort. For //
+	// selections, store under bare so both LookupModelSettings and runtime
+	// WorkerPool bucket lookups (which receive canon) hit the same entry.
+	var settingsKey string
+	switch {
+	case isDoubleSlash:
+		if bare != "" {
+			settingsKey = bare
+		} else {
+			settingsKey = canon
+		}
+	case func() bool { _, ok := cfg.Models[model]; return ok }():
 		settingsKey = model
+	case bare != "" && func() bool { _, ok := cfg.Models[bare]; return ok }():
+		settingsKey = bare
+	case canon != "" && func() bool { _, ok := cfg.Models[canon]; return ok }():
+		// Only reuse canon when the caller already passed canon or a qualified
+		// form; bare callers would miss canon in LookupModelSettings.
+		if model == canon {
+			settingsKey = canon
+		} else {
+			settingsKey = model
+		}
+	default:
+		settingsKey = model
+		if settingsKey == "" {
+			settingsKey = canon
+		}
 	}
+
 	ms := cfg.Models[settingsKey]
-	if settingsKey != model {
+	if isDoubleSlash && settingsKey != model {
 		if legacy, ok := cfg.Models[model]; ok {
 			if ms.Protocol == "" {
 				ms.Protocol = legacy.Protocol
@@ -203,6 +255,21 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 	}
 	if maxConcurrency != nil {
 		ms.MaxConcurrency = *maxConcurrency
+		if *maxConcurrency == 0 {
+			for _, sibling := range []string{model, canon, bare} {
+				if sibling == "" || sibling == settingsKey {
+					continue
+				}
+				if sib, ok := cfg.Models[sibling]; ok && sib.MaxConcurrency > 0 {
+					sib.MaxConcurrency = 0
+					if sib == (store.ModelSettings{}) {
+						delete(cfg.Models, sibling)
+					} else {
+						cfg.Models[sibling] = sib
+					}
+				}
+			}
+		}
 	}
 	if ms == (store.ModelSettings{}) {
 		delete(cfg.Models, settingsKey)
@@ -342,23 +409,23 @@ func runModels(args []string) int {
 			fmt.Fprintln(os.Stderr, err)
 			return 2
 		}
-		proto := strings.TrimSpace(*protocolFlag)
+		proto := strings.ToLower(strings.TrimSpace(*protocolFlag))
 		if protocolRequested {
-			switch strings.ToLower(proto) {
+			switch proto {
 			case "", "auto", store.ProtocolOpenAIChat, store.ProtocolOpenAIResponses, store.ProtocolAnthropic:
 			default:
-				fmt.Fprintf(os.Stderr, "unsupported --protocol %q (use auto, %s, %s, or %s)\n", proto, store.ProtocolOpenAIChat, store.ProtocolOpenAIResponses, store.ProtocolAnthropic)
+				fmt.Fprintf(os.Stderr, "unsupported --protocol %q (use auto, %s, %s, or %s)\n", *protocolFlag, store.ProtocolOpenAIChat, store.ProtocolOpenAIResponses, store.ProtocolAnthropic)
 				return 2
 			}
 		}
 		var effortPtr *string
 		if effortRequested {
-			e := strings.TrimSpace(*effortFlag)
-			switch strings.ToLower(e) {
+			e := strings.ToLower(strings.TrimSpace(*effortFlag))
+			switch e {
 			case "", "default", "auto", "low", "medium", "high":
 				effortPtr = &e
 			default:
-				fmt.Fprintf(os.Stderr, "invalid --effort %q (use default, low, medium, or high)\n", e)
+				fmt.Fprintf(os.Stderr, "invalid --effort %q (use default, low, medium, or high)\n", *effortFlag)
 				return 2
 			}
 		}

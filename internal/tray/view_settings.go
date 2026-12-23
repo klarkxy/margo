@@ -870,6 +870,41 @@ func (m *Model) configSubReview(c *ui.Context) {
 	})
 }
 
+func (m *Model) pollingWorkerLimitSummary() string {
+	draft := m.cfgForm.reviewDraft(m.cfgBase)
+	sel := strings.TrimSpace(draft.Model)
+	if store.IsPoolSyntax(sel) {
+		members, poolCfg, poolKey, err := store.ExpandModelCandidates(draft, sel)
+		if err == nil && len(members) > 0 && poolCfg != nil {
+			seen := make(map[string]bool, len(members))
+			total, minLim, maxLim := 0, 0, 0
+			for _, member := range members {
+				canon := store.CanonicalModelEndpoint(draft, member)
+				if seen[canon] {
+					continue
+				}
+				seen[canon] = true
+				n := store.ModelConcurrency(draft, canon)
+				total += n
+				if minLim == 0 || n < minLim {
+					minLim = n
+				}
+				if n > maxLim {
+					maxLim = n
+				}
+			}
+			if poolCfg.Overflow {
+				return fmt.Sprintf(m.Text("cfgWorkerLimitPoolOverflow"), "@"+poolKey, total)
+			}
+			if minLim == maxLim {
+				return fmt.Sprintf(m.Text("cfgWorkerLimitPoolSame"), "@"+poolKey, minLim)
+			}
+			return fmt.Sprintf(m.Text("cfgWorkerLimitPoolRange"), "@"+poolKey, minLim, maxLim)
+		}
+	}
+	return fmt.Sprintf(m.Text("cfgWorkerLimitSummary"), store.ModelConcurrency(draft, sel))
+}
+
 func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay, effDayLimit int) {
 	pal := pal(c)
 	defaults, _ := store.ResolveWatch(store.Config{})
@@ -879,9 +914,8 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			m.limitTile(c, "concurrency", "cfgConcurrency", &m.cfgForm.Concurrency, intToStr(m.cfgBase.Concurrency), "2", "PR", m.Text("cfgConcurrencyDesc"),
 				m.concurrencyOptions(), nil)
 		})
-		workerLimit := store.DefaultWorkerLimit(m.cfgForm.reviewDraft(m.cfgBase))
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-			ui.Text(c, fmt.Sprintf(m.Text("cfgWorkerLimitSummary"), workerLimit)).FontSize(12).Bold().TextColor(pal.TextMuted)
+			ui.Text(c, m.pollingWorkerLimitSummary()).FontSize(12).Bold().TextColor(pal.TextMuted)
 			if uiButtonSmall(c, m.Text("cfgEditModelConcurrency"), btnSecondary).Clicked() {
 				m.JumpToModelConcurrency()
 			}

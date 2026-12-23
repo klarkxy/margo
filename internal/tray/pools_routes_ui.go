@@ -368,7 +368,7 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
 							ui.Text(c, fmt.Sprintf("%d.", idx+1)).FontSize(12).TextColor(pal.TextMuted)
 							ui.Text(c, member).FontSize(12).TextColor(pal.Text).Grow(1).MinWidth(120).MaxLines(1).Ellipsis("...")
-							m.configInlineModelConcurrency(c, pal, member, "")
+							m.configInlineModelConcurrency(c, pal, name, member, "")
 							if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("poolMoveUp"), member)).Clicked() {
 								moveFrom, moveTo = idx, idx-1
 							}
@@ -1254,61 +1254,100 @@ func (m *Model) configPerModelProtocolSection(c *ui.Context, pal palette, provid
 	}
 }
 
-func (m *Model) modelSettingsKey(fullSelection, bareModelID string) string {
+func poolMemberConcurrencyFocusKey(poolName, modelKey string) string {
+	return "pool:" + poolName + ":models." + modelKey + ".max_concurrency"
+}
+
+func (m *Model) modelConcurrencyCandidates(fullSelection, bareModelID string) []string {
 	fullSelection = strings.TrimSpace(fullSelection)
 	bareModelID = strings.TrimSpace(bareModelID)
-	if fullSelection == "" {
-		return ""
+	if fullSelection == "" || store.IsPoolSyntax(fullSelection) {
+		return nil
 	}
 	canonCfg := store.Config{Providers: m.cfgForm.Providers, AllowLocalMagpie: m.cfgBase.AllowLocalMagpie}
 	canon := store.CanonicalModelEndpoint(canonCfg, fullSelection)
-	if bareModelID == "" && canon != "" {
-		if _, id, err := llm.ParseModelSelection(canon); err == nil && id != "" {
-			bareModelID = id
+	if bareModelID == "" {
+		if trimmed, ok := strings.CutPrefix(fullSelection, "//"); ok {
+			bareModelID = trimmed
+		} else if canon != "" {
+			if prefix, rest, ok := strings.Cut(canon, "/"); ok && prefix != "" && rest != "" {
+				if prefix == store.LocalMagpieProviderName && len(m.cfgForm.Providers) == 0 {
+					bareModelID = rest
+				} else {
+					for _, p := range m.cfgForm.Providers {
+						if p.Name == prefix {
+							bareModelID = rest
+							break
+						}
+					}
+				}
+			}
 		}
 	}
-	for _, candidate := range []string{fullSelection, canon, bareModelID} {
-		if candidate == "" {
-			continue
+	var out []string
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" || strings.HasPrefix(k, "//") || slices.Contains(out, k) {
+			return
 		}
-		if _, ok := m.cfgForm.Models[candidate]; ok {
-			return candidate
-		}
-		if _, ok := m.cfgForm.ModelConcurrencyInputs[candidate]; ok {
-			return candidate
-		}
+		out = append(out, k)
 	}
-	if canon != "" {
-		return canon
+	// Match runtime WorkerPool limitFor (ModelConcurrency on canonical bucket):
+	// never write max_concurrency to a // selection key that limitFor ignores.
+	add(canon)
+	if !strings.HasPrefix(fullSelection, "//") {
+		add(fullSelection)
 	}
-	return fullSelection
+	add(bareModelID)
+	return out
 }
 
 func (m *Model) getModelConcurrencyInput(fullSelection, bareModelID string) (key, raw string) {
-	key = m.modelSettingsKey(fullSelection, bareModelID)
-	if key == "" {
+	candidates := m.modelConcurrencyCandidates(fullSelection, bareModelID)
+	if len(candidates) == 0 {
 		return "", ""
 	}
-	if v, ok := m.cfgForm.ModelConcurrencyInputs[key]; ok {
-		return key, v
+	for _, cand := range candidates {
+		if v, ok := m.cfgForm.ModelConcurrencyInputs[cand]; ok {
+			return cand, v
+		}
 	}
-	if ms, ok := m.cfgForm.Models[key]; ok && ms.MaxConcurrency > 0 {
-		return key, strconv.Itoa(ms.MaxConcurrency)
+	for _, cand := range candidates {
+		if ms, ok := m.cfgForm.Models[cand]; ok && ms.MaxConcurrency > 0 {
+			return cand, strconv.Itoa(ms.MaxConcurrency)
+		}
 	}
-	return key, ""
+	for _, cand := range candidates {
+		if _, ok := m.cfgForm.Models[cand]; ok {
+			return cand, ""
+		}
+	}
+	return candidates[0], ""
 }
 
 func (m *Model) setModelConcurrencyInput(fullSelection, bareModelID, raw string) {
-	key := m.modelSettingsKey(fullSelection, bareModelID)
-	if key == "" {
+	candidates := m.modelConcurrencyCandidates(fullSelection, bareModelID)
+	if len(candidates) == 0 {
 		return
 	}
-	if m.cfgForm.ModelConcurrencyInputs == nil {
-		m.cfgForm.ModelConcurrencyInputs = map[string]string{}
+	key, _ := m.getModelConcurrencyInput(fullSelection, bareModelID)
+	if key == "" {
+		key = candidates[0]
 	}
-	m.cfgForm.ModelConcurrencyInputs[key] = raw
 	fieldKey := "models." + key + ".max_concurrency"
-	if n, err := parseOptInt(raw, fieldKey); err == nil {
+	n, parseErr := parseOptInt(raw, fieldKey)
+	if parseErr == nil {
+		if n == 0 && strings.TrimSpace(raw) == "" && m.cfgBase.Models[key].MaxConcurrency == 0 {
+			delete(m.cfgForm.ModelConcurrencyInputs, key)
+			if len(m.cfgForm.ModelConcurrencyInputs) == 0 {
+				m.cfgForm.ModelConcurrencyInputs = nil
+			}
+		} else {
+			if m.cfgForm.ModelConcurrencyInputs == nil {
+				m.cfgForm.ModelConcurrencyInputs = map[string]string{}
+			}
+			m.cfgForm.ModelConcurrencyInputs[key] = raw
+		}
 		if m.cfgForm.Models == nil && n > 0 {
 			m.cfgForm.Models = map[string]store.ModelSettings{}
 		}
@@ -1316,12 +1355,38 @@ func (m *Model) setModelConcurrencyInput(fullSelection, bareModelID, raw string)
 		ms.MaxConcurrency = n
 		if ms == (store.ModelSettings{}) {
 			delete(m.cfgForm.Models, key)
-			if len(m.cfgForm.Models) == 0 {
-				m.cfgForm.Models = nil
-			}
 		} else {
 			m.cfgForm.Models[key] = ms
 		}
+		if n == 0 {
+			// Clear any redundant sibling key (e.g. bare alongside canon) so
+			// restoring default 8 actually removes the runtime override.
+			for _, sibling := range candidates {
+				if sibling == key {
+					continue
+				}
+				delete(m.cfgForm.ModelConcurrencyInputs, sibling)
+				if sib, ok := m.cfgForm.Models[sibling]; ok && sib.MaxConcurrency > 0 {
+					sib.MaxConcurrency = 0
+					if sib == (store.ModelSettings{}) {
+						delete(m.cfgForm.Models, sibling)
+					} else {
+						m.cfgForm.Models[sibling] = sib
+					}
+				}
+			}
+			if len(m.cfgForm.ModelConcurrencyInputs) == 0 {
+				m.cfgForm.ModelConcurrencyInputs = nil
+			}
+		}
+		if len(m.cfgForm.Models) == 0 {
+			m.cfgForm.Models = nil
+		}
+	} else {
+		if m.cfgForm.ModelConcurrencyInputs == nil {
+			m.cfgForm.ModelConcurrencyInputs = map[string]string{}
+		}
+		m.cfgForm.ModelConcurrencyInputs[key] = raw
 	}
 	m.stageConfigEdit()
 }
@@ -1347,18 +1412,18 @@ func uiCompactInput(c *ui.Context, value *string, placeholder string, width floa
 	return input
 }
 
-func (m *Model) configInlineModelConcurrency(c *ui.Context, pal palette, fullSelection, bareModelID string) {
+func (m *Model) configInlineModelConcurrency(c *ui.Context, pal palette, poolName, fullSelection, bareModelID string) {
 	key, raw := m.getModelConcurrencyInput(fullSelection, bareModelID)
 	if key == "" {
 		return
 	}
-	fieldKey := "models." + key + ".max_concurrency"
+	focusKey := poolMemberConcurrencyFocusKey(poolName, key)
 	edit := raw
 	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, m.Text("modelConcurrencyShort")).FontSize(12).TextColor(pal.TextMuted)
 		input := uiCompactInput(c, &edit, strconv.Itoa(store.DefaultModelConcurrency), 56).
 			Label(fmt.Sprintf(m.Text("modelConcurrencyFor"), fullSelection))
-		m.focusConfigEditor(fieldKey, input)
+		m.focusConfigEditor(focusKey, input)
 		if input.Changed() {
 			m.setModelConcurrencyInput(fullSelection, bareModelID, edit)
 		}

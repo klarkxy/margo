@@ -59,6 +59,22 @@ func (m *Model) pendingConfigFields() []string {
 			invalid = append(invalid, e.field)
 			draft.ModelConcurrencyInputs = maps.Clone(draft.ModelConcurrencyInputs)
 			delete(draft.ModelConcurrencyInputs, modelKey)
+			draft.Models = maps.Clone(draft.Models)
+			baseVal := base.Models[modelKey].MaxConcurrency
+			if cur, ok := draft.Models[modelKey]; ok || baseVal > 0 {
+				if draft.Models == nil {
+					draft.Models = map[string]store.ModelSettings{}
+				}
+				cur.MaxConcurrency = baseVal
+				if cur == (store.ModelSettings{}) {
+					delete(draft.Models, modelKey)
+					if len(draft.Models) == 0 {
+						draft.Models = nil
+					}
+				} else {
+					draft.Models[modelKey] = cur
+				}
+			}
 			continue
 		case strings.HasPrefix(e.field, "repos.") && strings.HasSuffix(e.field, ".tokens_per_day"):
 			repoKey := strings.TrimSuffix(strings.TrimPrefix(e.field, "repos."), ".tokens_per_day")
@@ -280,7 +296,10 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 	case "models":
 		return group("cfgModelOverrides", b.Models, f.Models, func() {
 			f.Models = maps.Clone(b.Models)
-			clear(f.ModelConcurrencyInputs)
+			if len(f.Models) == 0 {
+				f.Models = nil
+			}
+			f.ModelConcurrencyInputs = nil
 		})
 	case "routes":
 		return group("routesTab", b.Routes, f.Routes, func() {
@@ -313,18 +332,22 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 			to:     to,
 			undo: func() {
 				delete(f.ModelConcurrencyInputs, modelKey)
-				if orig, ok := b.Models[modelKey]; ok {
+				if len(f.ModelConcurrencyInputs) == 0 {
+					f.ModelConcurrencyInputs = nil
+				}
+				baseVal := b.Models[modelKey].MaxConcurrency
+				cur := f.Models[modelKey]
+				cur.MaxConcurrency = baseVal
+				if cur == (store.ModelSettings{}) {
+					delete(f.Models, modelKey)
+					if len(f.Models) == 0 {
+						f.Models = nil
+					}
+				} else {
 					if f.Models == nil {
 						f.Models = map[string]store.ModelSettings{}
 					}
-					f.Models[modelKey] = orig
-				} else if cur, ok := f.Models[modelKey]; ok {
-					cur.MaxConcurrency = 0
-					if cur == (store.ModelSettings{}) {
-						delete(f.Models, modelKey)
-					} else {
-						f.Models[modelKey] = cur
-					}
+					f.Models[modelKey] = cur
 				}
 			},
 		}
@@ -352,7 +375,17 @@ func (m *Model) configGroupSummary(group any) string {
 			if pool.Overflow {
 				line += " · " + m.Text("poolOverflowTag")
 			}
-			parts = append(parts, strings.TrimSpace(line+" "+m.effortValueLabel(pool.Effort)+" "+pool.IdleTimeout))
+			var extras []string
+			if strings.TrimSpace(pool.Effort) != "" {
+				extras = append(extras, m.effortValueLabel(pool.Effort))
+			}
+			if strings.TrimSpace(pool.IdleTimeout) != "" {
+				extras = append(extras, pool.IdleTimeout)
+			}
+			if len(extras) > 0 {
+				line += " · " + strings.Join(extras, " ")
+			}
+			parts = append(parts, strings.TrimSpace(line))
 		}
 	case map[string]store.ModelSettings:
 		for _, name := range slices.Sorted(maps.Keys(v)) {
@@ -361,8 +394,8 @@ func (m *Model) configGroupSummary(group any) string {
 			if model.Protocol != "" {
 				details = append(details, model.Protocol)
 			}
-			if effort := m.effortValueLabel(model.Effort); effort != "" {
-				details = append(details, effort)
+			if strings.TrimSpace(model.Effort) != "" {
+				details = append(details, m.effortValueLabel(model.Effort))
 			}
 			if model.IdleTimeout != "" {
 				details = append(details, model.IdleTimeout)

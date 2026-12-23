@@ -174,6 +174,7 @@ func (f *configForm) keepPendingAdditions(prev configForm) {
 	f.NewPersonModel = prev.NewPersonModel
 	f.NewPoolName = prev.NewPoolName
 	f.NewPoolStrategy = prev.NewPoolStrategy
+	f.NewPoolOverflow = prev.NewPoolOverflow
 	f.NewPoolMember = prev.NewPoolMember
 	f.NewPoolMembers = append([]string(nil), prev.NewPoolMembers...)
 	f.NewRouteName = prev.NewRouteName
@@ -614,12 +615,22 @@ func (m *Model) JumpToModelConcurrency() {
 	sel := strings.TrimSpace(m.cfgForm.Model)
 	targetTab := modelsDefault
 	expandPool := ""
+	focusKey := ""
 	if store.IsPoolSyntax(sel) {
 		targetTab = modelsPools
 		if name, ok := store.ParsePoolRef(sel); ok {
-			if _, exact, found := store.LookupPool(m.cfgForm.Pools, name); found {
+			if pool, exact, found := store.LookupPool(m.cfgForm.Pools, name); found {
 				expandPool = "pool:" + exact
+				if len(pool.Models) > 0 {
+					if key, _ := m.getModelConcurrencyInput(pool.Models[0], ""); key != "" {
+						focusKey = poolMemberConcurrencyFocusKey(exact, key)
+					}
+				}
 			}
+		}
+	} else if sel != "" {
+		if key, _ := m.getModelConcurrencyInput(sel, ""); key != "" {
+			focusKey = "models." + key + ".max_concurrency"
 		}
 	}
 	m.mu.Lock()
@@ -634,6 +645,7 @@ func (m *Model) JumpToModelConcurrency() {
 	if expandPool != "" {
 		m.SetExpanded(expandPool, true)
 	}
+	m.focusConfigKey = focusKey
 	if m.Redraw != nil {
 		m.Redraw()
 	}
@@ -1129,6 +1141,29 @@ func (m *Model) stageConfigEdit() {
 	m.reconcileConfigDirty()
 }
 
+func normalizedFormForDirtyCheck(f configForm, base store.Config) configForm {
+	if len(f.Models) == 0 {
+		f.Models = nil
+	}
+	if len(f.ModelConcurrencyInputs) > 0 {
+		kept := make(map[string]string, len(f.ModelConcurrencyInputs))
+		for k, raw := range f.ModelConcurrencyInputs {
+			n, err := parseOptInt(raw, "models."+k+".max_concurrency")
+			if err != nil || n != base.Models[k].MaxConcurrency {
+				kept[k] = raw
+			}
+		}
+		if len(kept) == 0 {
+			f.ModelConcurrencyInputs = nil
+		} else {
+			f.ModelConcurrencyInputs = kept
+		}
+	} else {
+		f.ModelConcurrencyInputs = nil
+	}
+	return f
+}
+
 func (m *Model) reconcileConfigDirty() {
 	if m.cfgFormInit && !m.cfgRecovery && !m.configSaveInFlight() {
 		fields, err := m.cfgForm.changedFields(m.cfgBase)
@@ -1137,7 +1172,10 @@ func (m *Model) reconcileConfigDirty() {
 			// A literal undo is clean but never bypasses the Apply gate.
 			original := newConfigForm(m.cfgBase)
 			original.keepPendingAdditions(m.cfgForm)
-			m.cfgDirty = !reflect.DeepEqual(m.cfgForm, original)
+			m.cfgDirty = !reflect.DeepEqual(
+				normalizedFormForDirtyCheck(m.cfgForm, m.cfgBase),
+				normalizedFormForDirtyCheck(original, m.cfgBase),
+			)
 			return
 		}
 		m.cfgDirty = len(fields) != 0

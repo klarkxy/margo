@@ -637,8 +637,8 @@ func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
 			t.Fatalf("overflow badge missing after enable: %q", v.Texts())
 		}
 		summary := m.configGroupSummary(m.cfgForm.Pools)
-		if !strings.Contains(summary, m.Text("poolOverflowTag")) {
-			t.Fatalf("pool summary missing overflow tag: %q", summary)
+		if !strings.Contains(summary, m.Text("poolOverflowTag")) || strings.Contains(summary, m.Text("effortFollowDefault")) {
+			t.Fatalf("pool summary unexpected: %q", summary)
 		}
 
 		// Edit member concurrency inline.
@@ -651,38 +651,94 @@ func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
 			t.Fatalf("member max_concurrency projection: %+v err=%v", next.Models, err)
 		}
 		modelSummary := m.configGroupSummary(next.Models)
-		if !strings.Contains(modelSummary, "20") {
-			t.Fatalf("model summary missing concurrency: %q", modelSummary)
+		if !strings.Contains(modelSummary, "20") || strings.Contains(modelSummary, m.Text("effortFollowDefault")) {
+			t.Fatalf("model summary unexpected: %q", modelSummary)
 		}
 
-		// Invalid input surfaces inline error and can be undone from pending changes.
+		// Valid-then-invalid edit produces only 1 pending concurrency entry, not a duplicate "models" group.
 		m.setModelConcurrencyInput("p1/m1", "", "abc")
 		v.Frame()
 		if _, err := m.cfgForm.toConfig(cfg); err == nil {
 			t.Fatal("expected invalid max_concurrency error")
 		}
 		fields := m.pendingConfigFields()
-		if !slices.Contains(fields, "models.p1/m1.max_concurrency") {
-			t.Fatalf("pending fields missing invalid concurrency: %v", fields)
+		if !slices.Contains(fields, "models.p1/m1.max_concurrency") || slices.Contains(fields, "models") {
+			t.Fatalf("pending fields should only contain single invalid concurrency entry: %v", fields)
 		}
+		// Single-field undo preserves staged Protocol override on the same model.
+		m.setModelProtocolOverride("p1/m1", "m1", llm.ProtocolAnthropic)
 		b := newConfigForm(m.cfgBase)
 		ch := m.configChange("models.p1/m1.max_concurrency", &b)
 		ch.undo()
 		m.stageConfigEdit()
 		next, err = m.cfgForm.toConfig(cfg)
-		if err != nil || len(next.Models) != 0 {
-			t.Fatalf("undo did not clear invalid concurrency: %+v err=%v", next.Models, err)
+		if err != nil || next.Models["p1/m1"].MaxConcurrency != 0 || next.Models["p1/m1"].Protocol != llm.ProtocolAnthropic {
+			t.Fatalf("undo did not preserve protocol while clearing invalid concurrency: %+v err=%v", next.Models, err)
 		}
+		m.setModelProtocolOverride("p1/m1", "m1", "")
 
-		// Creating a new pool with overflow enabled saves Overflow=true and resets form state.
+		// Creating a new pool preserves NewPoolOverflow across background keepPendingAdditions.
 		m.cfgForm.NewPoolName = "burst"
 		m.cfgForm.NewPoolMembers = []string{"p1/m1", "p2/m2"}
 		m.cfgForm.NewPoolOverflow = true
+		rebuilt := newConfigForm(cfg)
+		rebuilt.keepPendingAdditions(m.cfgForm)
+		if !rebuilt.NewPoolOverflow {
+			t.Fatal("keepPendingAdditions dropped NewPoolOverflow")
+		}
 		if !m.saveNewPoolDraft() {
 			t.Fatalf("saveNewPoolDraft failed: %v", m.ActionError())
 		}
 		if !m.cfgForm.Pools["burst"].Overflow || m.cfgForm.NewPoolOverflow {
 			t.Fatalf("new pool overflow = %v, form reset = %v", m.cfgForm.Pools["burst"].Overflow, m.cfgForm.NewPoolOverflow)
+		}
+	})
+
+	t.Run("coexisting bare and canonical keys, jumpToConfigField, and legacy dirty recovery", func(t *testing.T) {
+		cfg := store.Config{
+			Model: "@daily",
+			Providers: []store.ProviderConfig{
+				{Name: "p1", BaseURL: "https://p1.example/v1"},
+			},
+			Models: map[string]store.ModelSettings{
+				"p1/m1": {Protocol: llm.ProtocolAnthropic},
+				"m1":    {MaxConcurrency: 12},
+			},
+			Pools: map[string]store.PoolConfig{
+				"daily": {Strategy: store.PoolStrategyFailover, Models: []string{"p1/m1"}},
+			},
+			Watch: store.WatchConfig{Owners: []string{"bad owner"}},
+		}
+		m := NewModel(&fakeClient{})
+		m.cfgBase, m.cfgForm, m.cfgFormInit = cfg, newConfigForm(cfg), true
+		m.status.Language = "en"
+
+		// Reading finds active bare MaxConcurrency=12 even when canonical key holds Protocol.
+		if _, raw := m.getModelConcurrencyInput("p1/m1", "m1"); raw != "12" {
+			t.Fatalf("coexisting bare+canon read = %q, want 12", raw)
+		}
+		// Clearing to default clears the bare override so runtime restores default 8.
+		m.setModelConcurrencyInput("p1/m1", "m1", "")
+		if got := store.ModelConcurrency(m.cfgForm.reviewDraft(cfg), "p1/m1"); got != store.DefaultModelConcurrency {
+			t.Fatalf("after clearing default, ModelConcurrency = %d, want %d", got, store.DefaultModelConcurrency)
+		}
+
+		// Restoring original value under a legacy invalid owner config does not leave cfgDirty stuck.
+		m.setModelConcurrencyInput("p1/m1", "m1", "12")
+		if m.cfgDirty {
+			t.Fatalf("cfgDirty stuck true after restoring baseline under legacy error: inputs=%v models=%+v", m.cfgForm.ModelConcurrencyInputs, m.cfgForm.Models)
+		}
+
+		// jumpToConfigField routes models.<key>.max_concurrency to Model Pools and expands + sets pool-scoped focus key.
+		m.SetActivePage(PageConfig)
+		m.SetConfigSubPage(ConfigSubPolling)
+		m.SetExpanded("pool:daily", false)
+		m.jumpToConfigField("models.m1.max_concurrency")
+		if m.ConfigSubPage() != ConfigSubModel || m.modelTab != modelsPools || !m.IsExpanded("pool:daily") {
+			t.Fatalf("jumpToConfigField landed on sub=%d tab=%d expanded=%v", m.ConfigSubPage(), m.modelTab, m.IsExpanded("pool:daily"))
+		}
+		if m.focusConfigKey != poolMemberConcurrencyFocusKey("daily", "m1") {
+			t.Fatalf("focusConfigKey = %q", m.focusConfigKey)
 		}
 	})
 
@@ -698,8 +754,9 @@ func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
 		m.SetActivePage(PageConfig)
 		m.SetConfigSubPage(ConfigSubPolling)
 		v := ui.NewTester(m.View, 1180, 900)
-		if !v.HasText(fmt.Sprintf(m.Text("cfgWorkerLimitSummary"), store.DefaultModelConcurrency)) {
-			t.Fatalf("missing worker limit summary on polling page: %q", v.Texts())
+		wantPoolSummary := fmt.Sprintf(m.Text("cfgWorkerLimitPoolSame"), "@daily", store.DefaultModelConcurrency)
+		if !v.HasText(wantPoolSummary) {
+			t.Fatalf("missing pool worker limit summary %q on polling page: %q", wantPoolSummary, v.Texts())
 		}
 		if err := v.Click(m.Text("cfgEditModelConcurrency")); err != nil {
 			t.Fatalf("click edit model concurrency: %v", err)
@@ -708,10 +765,17 @@ func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
 		if m.ConfigSubPage() != ConfigSubModel || m.modelTab != modelsPools || !m.IsExpanded("pool:daily") {
 			t.Fatalf("polling shortcut landed on sub=%d tab=%d expanded=%v", m.ConfigSubPage(), m.modelTab, m.IsExpanded("pool:daily"))
 		}
+		// Focus key should have been consumed by the mounted inline concurrency input.
+		if m.focusConfigKey != "" {
+			t.Fatalf("focusConfigKey was not consumed: %q", m.focusConfigKey)
+		}
 
-		// Concrete default model shows presets and saves max_concurrency cleanly.
+		// Concrete default model shows single-model summary, presets, and saves max_concurrency cleanly.
 		m.cfgForm.Model = "magpie/deepseek-v4.1-flash"
 		m.cfgBase.Model = "magpie/deepseek-v4.1-flash"
+		if got := m.pollingWorkerLimitSummary(); got != fmt.Sprintf(m.Text("cfgWorkerLimitSummary"), store.DefaultModelConcurrency) {
+			t.Fatalf("concrete polling summary = %q", got)
+		}
 		m.JumpToModelConcurrency()
 		if m.modelTab != modelsDefault {
 			t.Fatalf("concrete default model landed on tab %d, want modelsDefault", m.modelTab)
