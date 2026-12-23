@@ -625,6 +625,9 @@ func TestSnapshotGCOrphanWorktreeAndPeriodicCompact(t *testing.T) {
 
 	// Periodic compact triggers after ephemeralCompactThreshold normal releases.
 	for i := 0; i < ephemeralCompactThreshold; i++ {
+		if err := c.load(); err != nil {
+			t.Fatal(err)
+		}
 		branch := fmt.Sprintf("wt_normal_%d", i)
 		c.ephemeral[branch] = time.Now()
 		if err := c.save(); err != nil {
