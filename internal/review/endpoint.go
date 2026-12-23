@@ -10,6 +10,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
 )
 
 // A missing model or endpoint cannot be repaired by changing the review
@@ -167,12 +168,12 @@ func surveyHistoryFor(opts Options, common CommonPrompts, survey agent.Result, e
 	if ep.Name == opts.checkpointEndpoint() || strings.TrimSpace(survey.Text) == "" {
 		return survey.Messages
 	}
-	return syntheticSurveyHistory(common, opts.Language, survey.Text)
+	return syntheticSurveyHistory(common, opts.Input, opts.Language, survey.Text)
 }
 
-func syntheticSurveyHistory(common CommonPrompts, language, text string) []llm.Message {
+func syntheticSurveyHistory(common CommonPrompts, input *source.ReviewInput, language, text string) []llm.Message {
 	return markLastPartCache([]llm.Message{
-		{Role: "user", Parts: surveyInitialParts(common, SurveyTask(language))},
+		{Role: "user", Parts: surveyInitialParts(common, SurveyTask(input, language))},
 		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartText, Text: strings.TrimSpace(text)}}},
 	})
 }

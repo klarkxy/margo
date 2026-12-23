@@ -436,16 +436,27 @@ func splitPath(p string) []string {
 	return strings.Split(strings.Trim(p, "/"), "/")
 }
 
-func SurveyTask(language string) string {
-	return render(template("task-survey.md"), map[string]string{"LANGUAGE": languageName(language)})
+func SurveyTask(input *source.ReviewInput, language string) string {
+	return collapseBlankLines(render(template("task-survey.md"), map[string]string{
+		"LANGUAGE":     languageName(language),
+		"CHANGE_HINTS": renderChangeHints(input),
+	}))
 }
 
 func PlanTask(input *source.ReviewInput, language string) string {
-	return render(template("task-plan.md"), map[string]string{
+	return collapseBlankLines(render(template("task-plan.md"), map[string]string{
 		"LANGUAGE":                languageName(language),
 		"CHANGE_SCALE":            changeScale(input),
+		"CHANGE_HINTS":            renderChangeHints(input),
 		"ASSESSMENT_INSTRUCTIONS": assessmentInstructions(language),
-	})
+	}))
+}
+
+func renderChangeHints(input *source.ReviewInput) string {
+	if input == nil || input.Diff == nil {
+		return ""
+	}
+	return plan.ChangeHints(input.Diff.Reviewed(), plan.DefaultHintMaxBytes)
 }
 
 func changeScale(input *source.ReviewInput) string {

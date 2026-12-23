@@ -357,7 +357,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var surveyRes agent.Result
 		var surveyReport AgentReport
 		var surveyRestored bool
-		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.Language); surveyRestored {
+		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.Input, opts.Language); surveyRestored {
 			result.Agents = append(result.Agents, surveyReport)
 		} else {
 			progress("survey")
@@ -1022,7 +1022,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
 	}
-	res, err := opts.runAgent(ctx, cp, "survey", opts.Client, cfg, surveyInitialParts(common, SurveyTask(opts.Language)))
+	res, err := opts.runAgent(ctx, cp, "survey", opts.Client, cfg, surveyInitialParts(common, SurveyTask(opts.Input, opts.Language)))
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
