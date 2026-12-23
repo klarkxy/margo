@@ -257,7 +257,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		return result, out.err
 	}
 	common := BuildCommon(opts.Input, opts.Language)
-	groups, droppedGroups := plan.Capped(opts.Input.Diff.Reviewed(), plan.DefaultGroupDiffBudget, fullDiffCap, opts.MaxGroups)
+	groups, droppedGroups := reviewGroups(opts.Input.Diff.Reviewed(), common, opts.MaxGroups)
 	fastPath := shouldUseFastPath(opts, common)
 	if fastPath && len(groups) > 1 {
 		var items []plan.Item
@@ -381,7 +381,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var surveyRes agent.Result
 		var surveyReport AgentReport
 		var surveyRestored bool
-		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.Language); surveyRestored {
+		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.Input, opts.Language); surveyRestored {
 			result.Agents = append(result.Agents, surveyReport)
 		} else {
 			progress("survey")
@@ -1049,7 +1049,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
 	}
-	res, err := runAgent(ctx, opts.Client, cfg, surveyInitialParts(common, SurveyTask(opts.Language)))
+	res, err := runAgent(ctx, opts.Client, cfg, surveyInitialParts(common, surveyTaskWithHints(common.changeHintsFor(opts.Input), opts.Language)))
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
@@ -1098,7 +1098,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		OnFirstResponse: onFirstResponse,
 		Finish:          directionsFinish(logger),
 	}
-	res, err := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: PlanTask(opts.Input, opts.Language)}})
+	res, err := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithHints(opts.Input, common.changeHintsFor(opts.Input), opts.Language)}})
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
 	if err != nil {

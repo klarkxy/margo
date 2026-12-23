@@ -21,6 +21,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
+	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/tools"
@@ -242,8 +243,9 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 	writePart(common.System)
 	writePart(common.Repository)
 	writePart(common.Change)
-	writePart(SurveyTask(opts.Language))
-	writePart(PlanTask(opts.Input, opts.Language))
+	hints := common.changeHintsFor(opts.Input)
+	writePart(surveyTaskWithHints(hints, opts.Language))
+	writePart(planTaskWithHints(opts.Input, hints, opts.Language))
 	writePart(opts.Language)
 	writePart(opts.Plan)
 	writePart(strconv.Itoa(opts.MaxGroups))
@@ -425,7 +427,7 @@ func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int,
 	return resume, onCheckpoint
 }
 
-func (c *checkpointCoordinator) surveyState(common CommonPrompts, language string) (agent.Result, AgentReport, bool) {
+func (c *checkpointCoordinator) surveyState(common CommonPrompts, input *source.ReviewInput, language string) (agent.Result, AgentReport, bool) {
 	if c == nil {
 		return agent.Result{}, AgentReport{}, false
 	}
@@ -442,7 +444,7 @@ func (c *checkpointCoordinator) surveyState(common CommonPrompts, language strin
 		if summaryText == "" {
 			return agent.Result{}, AgentReport{}, false
 		}
-		msgs = syntheticSurveyHistory(common, language, summaryText)
+		msgs = syntheticSurveyHistory(common, input, language, summaryText)
 	}
 	var report AgentReport
 	if c.cp.SurveyReport != nil {
