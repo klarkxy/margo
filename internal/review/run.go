@@ -42,6 +42,7 @@ type Options struct {
 	Concurrency              int
 	MaxGroups                int
 	Pool                     *WorkerPool
+	Priority                 bool
 	Live                     *LiveTracker
 	AttemptID                string
 	PR                       string
@@ -295,7 +296,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if opts.Pool == nil {
 		opts.Pool = NewWorkerPool(opts.Concurrency)
 	}
-	opts.lane = &poolLane{}
+	opts.lane = &poolLane{urgent: opts.Priority}
 	opts.Overflow = sanitizeOverflow(opts)
 	budgetFired := func() bool {
 		return budget != nil && budget.fired()

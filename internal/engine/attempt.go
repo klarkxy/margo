@@ -38,6 +38,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 		PR:                 pr.key,
 		Head:               head,
 		Trigger:            d.Trigger,
+		Priority:           target == nil && e.isPriorityDecision(pr, d),
 		Retry:              d.Retry,
 		RequestID:          d.RequestID,
 		Params:             d.Params,

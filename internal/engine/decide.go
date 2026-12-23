@@ -358,20 +358,106 @@ func (e *Engine) dispatch(now time.Time) {
 	e.dispatchRechecks(keys, now)
 }
 
+const expressConcurrency = 1
+
+func isDirectLocalVia(via string) bool {
+	switch strings.ToLower(strings.TrimSpace(via)) {
+	case "cli", "tray", "api", "legacy":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) isPriorityDecision(pr *prState, d policy.Decision) bool {
+	if pr == nil || d.Trigger != policy.TriggerManual {
+		return false
+	}
+	req := e.book.Request(pr.key)
+	if req == nil {
+		return false
+	}
+	if d.RequestID != "" && req.ID != d.RequestID {
+		return false
+	}
+	return isDirectLocalVia(req.Via)
+}
+
+func (e *Engine) isPriorityPR(pr *prState) bool {
+	return pr != nil && e.isPriorityDecision(pr, pr.decision)
+}
+
+func (e *Engine) runningBreakdown() (total, priority, background int) {
+	for _, pr := range e.prs {
+		if pr.running != nil {
+			total++
+			if pr.running.attempt.Priority {
+				priority++
+			} else {
+				background++
+			}
+		}
+	}
+	return total, priority, background
+}
+
 func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 	watchStarted := false
-	for slots := e.concurrency() - e.runningCount(); slots > 0; {
+	for {
+		base := e.concurrency()
+		total, priorityRunning, bgRunning := e.runningBreakdown()
+		normalCap := max(0, base-total)
+		prioRunCap := 0
+		if priorityRunning < base {
+			runLimit := base
+			if bgRunning > 0 {
+				runLimit = base + expressConcurrency
+			}
+			prioRunCap = max(0, runLimit-total)
+		}
+		if normalCap == 0 && prioRunCap == 0 {
+			break
+		}
+		preflight := e.preflightClient() != nil
+		totalInFlight := total + len(e.preparing) + len(e.preparingPriority)
+		prioActive := priorityRunning + len(e.preparingPriority)
+		bgActive := bgRunning + len(e.preparing)
+		prioPreflightLimit := base
+		if bgActive > 0 {
+			prioPreflightLimit = base + expressConcurrency
+		}
+		canPrepareNormal := totalInFlight < base
+		canPreparePriority := prioActive < base && totalInFlight < prioPreflightLimit
+
 		var pick *prState
 		for _, k := range keys {
 			pr := e.prs[k]
 			if !pr.ready || pr.running != nil || pr.publishing || e.replies.writing[k.FullName()] {
 				continue
 			}
-			if pr.decision.Trigger == policy.TriggerBatchRetry && (!e.batchSlotAvailable() || !pr.batchPrepared && now.Before(e.lastBatchStart.Add(batchStartInterval))) {
-				continue
+			prio := e.isPriorityPR(pr)
+			if prio {
+				if prioRunCap <= 0 {
+					continue
+				}
+			} else {
+				if normalCap <= 0 {
+					continue
+				}
+				if pr.decision.Trigger == policy.TriggerBatchRetry && (!e.batchSlotAvailable() || !pr.batchPrepared && now.Before(e.lastBatchStart.Add(batchStartInterval))) {
+					continue
+				}
 			}
-			if pr.preparedDetail() == nil && e.preflightClient() != nil && (len(e.preparing) >= slots || e.preparing[k.FullName()] != nil) {
-				continue
+			if pr.preparedDetail() == nil && preflight {
+				if prio {
+					if !canPreparePriority || e.preparingPriority[k] != nil {
+						continue
+					}
+				} else {
+					if !canPrepareNormal || e.preparing[k.FullName()] != nil {
+						continue
+					}
+				}
 			}
 			if pick == nil || e.beforeCandidate(pr, pick) {
 				pick = pr
@@ -383,6 +469,10 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		d := policy.Decide(e.input(pick, now))
 		e.applyDecision(pick, d, now)
 		if pick.decision.Action != policy.ActionRun {
+			continue
+		}
+		prio := e.isPriorityDecision(pick, pick.decision)
+		if prio && prioRunCap <= 0 || !prio && normalCap <= 0 {
 			continue
 		}
 		repo := pick.key.FullName()
@@ -397,6 +487,21 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 				continue
 			}
 			if pick.preparedDetail() == nil {
+				if prio {
+					if !canPreparePriority || e.preparingPriority[pick.key] != nil {
+						continue
+					}
+					if e.preparingPriority == nil {
+						e.preparingPriority = make(map[state.PRKey]*detailRead)
+					}
+					decision := pick.decision
+					e.preparingPriority[pick.key] = e.readDetail(pick, client, false, &decision)
+					pick.ready = false
+					continue
+				}
+				if !canPrepareNormal || e.preparing[repo] != nil {
+					continue
+				}
 				if e.preparing == nil {
 					e.preparing = make(map[string]*detailRead)
 				}
@@ -417,8 +522,9 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			pick.ready = false
 			continue
 		}
-		slots--
-		e.lastRepo = repo
+		if !prio {
+			e.lastRepo = repo
+		}
 		if d.Trigger == policy.TriggerBatchRetry {
 			watchStarted = true
 		}
@@ -438,22 +544,25 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 	}
 }
 
-func (e *Engine) attemptClass(d policy.Decision) int {
+func (e *Engine) attemptClass(pr *prState, d policy.Decision) int {
 	if d.Trigger == policy.TriggerManual {
-		return 0
+		if e.isPriorityDecision(pr, d) {
+			return 0
+		}
+		return 1
 	}
 	// Alternate with watch starts while keeping explicit manual work first.
 	batchTurn := len(e.watchStarts) > 0 && e.watchStarts[len(e.watchStarts)-1].After(e.lastBatchStart)
 	if d.Trigger == policy.TriggerBatchRetry {
 		if batchTurn {
-			return 1
+			return 2
 		}
-		return 4
+		return 5
 	}
 	if (d.Retry == 0) == e.preferFresh {
-		return 2
+		return 3
 	}
-	return 3
+	return 4
 }
 
 func (e *Engine) runningCount() int {

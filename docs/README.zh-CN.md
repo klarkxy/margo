@@ -71,7 +71,7 @@ margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
 margo doctor --quick @daily
 ```
 
-`concurrency` 限制同时进行的审查数量。审查内的 Agent 按模型共享并发槽：每个具体模型在所有进行中的审查里最多同时运行 `max_concurrency` 个 Agent（默认 8），模型繁忙时 survey 与 planner 阶段优先于 reviewer 扇出。可在 `margo-tray`（模型池 / 默认模型 / 供应商详情）中直接调整每个模型的 Agent 并发上限，或通过 `margo models --model <provider/model> --max-concurrency <N>` 修改而不覆盖默认 `@pool`。为模型池开启 `overflow`（`margo pools add --overflow`）后，当本轮审查的模型没有空闲槽，reviewer 与 recheck Agent 可以改在池里靠后的成员上启动；该 Agent 全程留在这个成员上，并从 survey 摘要开始，survey 与 planner 始终留在本轮审查的模型上：
+`concurrency` 限制同时进行的审查数量。本机直接手动发布的审查（`margo pr`、`margo jobs retry`、托盘手动提交/单条重试及本地 `POST /api/reviews`，不含后台 `watch`、`batch_retry` 批量重试和 `/margo recheck`）享有插队优先级：当后台任务占满 `concurrency` 槽位时，本机直接任务可立即借用 1 个快车道槽位（`+1`）启动而不中断在途后台审查，并在模型并发池与 GitHub 只读调度队列中优先于所有后台任务抢槽。审查内的 Agent 按模型共享并发槽：每个具体模型在所有进行中的审查里最多同时运行 `max_concurrency` 个 Agent（默认 8），模型繁忙时 survey 与 planner 阶段优先于 reviewer 扇出。可在 `margo-tray`（模型池 / 默认模型 / 供应商详情）中直接调整每个模型的 Agent 并发上限，或通过 `margo models --model <provider/model> --max-concurrency <N>` 修改而不覆盖默认 `@pool`。为模型池开启 `overflow`（`margo pools add --overflow`）后，当本轮审查的模型没有空闲槽，reviewer 与 recheck Agent 可以改在池里靠后的成员上启动；该 Agent 全程留在这个成员上，并从 survey 摘要开始，survey 与 planner 始终留在本轮审查的模型上：
 
 ```json
 {

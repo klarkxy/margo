@@ -22,6 +22,7 @@ type slotRequest struct {
 
 type poolLane struct {
 	active int
+	urgent bool
 }
 
 type poolWaiter struct {
@@ -215,6 +216,9 @@ func (p *WorkerPool) pickLocked(overflow bool) (*poolWaiter, string) {
 }
 
 func waiterBefore(a, b *poolWaiter) bool {
+	if a.req.lane.urgent != b.req.lane.urgent {
+		return a.req.lane.urgent
+	}
 	if a.req.priority != b.req.priority {
 		return a.req.priority < b.req.priority
 	}
