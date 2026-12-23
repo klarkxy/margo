@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/finding"
@@ -52,6 +53,28 @@ func (m *Model) pendingConfigFields() []string {
 			}
 			base.Watch.Owners = nil
 			draft.WatchOwners, draft.ConfirmOwnerRepair = "", false
+			continue
+		case strings.HasPrefix(e.field, "models.") && strings.HasSuffix(e.field, ".max_concurrency"):
+			modelKey := strings.TrimSuffix(strings.TrimPrefix(e.field, "models."), ".max_concurrency")
+			invalid = append(invalid, e.field)
+			draft.ModelConcurrencyInputs = maps.Clone(draft.ModelConcurrencyInputs)
+			delete(draft.ModelConcurrencyInputs, modelKey)
+			draft.Models = maps.Clone(draft.Models)
+			baseVal := base.Models[modelKey].MaxConcurrency
+			if cur, ok := draft.Models[modelKey]; ok || baseVal > 0 {
+				if draft.Models == nil {
+					draft.Models = map[string]store.ModelSettings{}
+				}
+				cur.MaxConcurrency = baseVal
+				if cur == (store.ModelSettings{}) {
+					delete(draft.Models, modelKey)
+					if len(draft.Models) == 0 {
+						draft.Models = nil
+					}
+				} else {
+					draft.Models[modelKey] = cur
+				}
+			}
 			continue
 		case strings.HasPrefix(e.field, "repos.") && strings.HasSuffix(e.field, ".tokens_per_day"):
 			repoKey := strings.TrimSuffix(strings.TrimPrefix(e.field, "repos."), ".tokens_per_day")
@@ -130,6 +153,9 @@ func (m *Model) configChangeObject(key string) string {
 	case "language", "logs.keep_days":
 		return m.Text("cfgObjectGeneral")
 	default:
+		if strings.HasPrefix(key, "models.") {
+			return m.Text("cfgObjectModel")
+		}
 		if strings.HasPrefix(key, "labels.") {
 			return m.Text("cfgObjectPublish")
 		}
@@ -268,7 +294,13 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 	case "pools":
 		return group("poolsSectionTitle", b.Pools, f.Pools, func() { f.Pools = b.Pools })
 	case "models":
-		return group("cfgModelOverrides", b.Models, f.Models, func() { f.Models = b.Models })
+		return group("cfgModelOverrides", b.Models, f.Models, func() {
+			f.Models = maps.Clone(b.Models)
+			if len(f.Models) == 0 {
+				f.Models = nil
+			}
+			f.ModelConcurrencyInputs = nil
+		})
 	case "routes":
 		return group("routesTab", b.Routes, f.Routes, func() {
 			if m.canUndoRouteMove() && m.routeMove.origin == m.routePreviewOrigin() {
@@ -285,6 +317,40 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 			clear(f.RepoTokenInputs)
 			clear(f.RepoMaxLinesInputs)
 		})
+	}
+	if strings.HasPrefix(key, "models.") && strings.HasSuffix(key, ".max_concurrency") {
+		modelKey := strings.TrimSuffix(strings.TrimPrefix(key, "models."), ".max_concurrency")
+		from := fmt.Sprintf(m.Text("limitDefault"), strconv.Itoa(store.DefaultModelConcurrency))
+		if ms, ok := b.Models[modelKey]; ok && ms.MaxConcurrency > 0 {
+			from = intToStr(ms.MaxConcurrency)
+		}
+		to := f.ModelConcurrencyInputs[modelKey]
+		return draftChange{
+			object: modelKey,
+			title:  m.Text("modelConcurrencyLabel"),
+			from:   from,
+			to:     to,
+			undo: func() {
+				delete(f.ModelConcurrencyInputs, modelKey)
+				if len(f.ModelConcurrencyInputs) == 0 {
+					f.ModelConcurrencyInputs = nil
+				}
+				baseVal := b.Models[modelKey].MaxConcurrency
+				cur := f.Models[modelKey]
+				cur.MaxConcurrency = baseVal
+				if cur == (store.ModelSettings{}) {
+					delete(f.Models, modelKey)
+					if len(f.Models) == 0 {
+						f.Models = nil
+					}
+				} else {
+					if f.Models == nil {
+						f.Models = map[string]store.ModelSettings{}
+					}
+					f.Models[modelKey] = cur
+				}
+			},
+		}
 	}
 	return m.repoChange(key, b.Repos)
 }
@@ -305,12 +371,39 @@ func (m *Model) configGroupSummary(group any) string {
 	case map[string]store.PoolConfig:
 		for _, name := range slices.Sorted(maps.Keys(v)) {
 			pool := v[name]
-			parts = append(parts, strings.TrimSpace("@"+name+" · "+pool.EffectiveStrategy()+" · "+strings.Join(pool.Models, ", ")+" "+m.effortValueLabel(pool.Effort)+" "+pool.IdleTimeout))
+			line := "@" + name + " · " + pool.EffectiveStrategy() + " · " + strings.Join(pool.Models, ", ")
+			if pool.Overflow {
+				line += " · " + m.Text("poolOverflowTag")
+			}
+			var extras []string
+			if strings.TrimSpace(pool.Effort) != "" {
+				extras = append(extras, m.effortValueLabel(pool.Effort))
+			}
+			if strings.TrimSpace(pool.IdleTimeout) != "" {
+				extras = append(extras, pool.IdleTimeout)
+			}
+			if len(extras) > 0 {
+				line += " · " + strings.Join(extras, " ")
+			}
+			parts = append(parts, strings.TrimSpace(line))
 		}
 	case map[string]store.ModelSettings:
 		for _, name := range slices.Sorted(maps.Keys(v)) {
 			model := v[name]
-			parts = append(parts, strings.TrimSpace(fmt.Sprintf("%s · %s %s %s %s", name, model.Protocol, m.effortValueLabel(model.Effort), model.IdleTimeout, intToStr(model.MaxConcurrency))))
+			var details []string
+			if model.Protocol != "" {
+				details = append(details, model.Protocol)
+			}
+			if strings.TrimSpace(model.Effort) != "" {
+				details = append(details, m.effortValueLabel(model.Effort))
+			}
+			if model.IdleTimeout != "" {
+				details = append(details, model.IdleTimeout)
+			}
+			if model.MaxConcurrency > 0 {
+				details = append(details, fmt.Sprintf("%s %d", m.Text("modelConcurrencyShort"), model.MaxConcurrency))
+			}
+			parts = append(parts, strings.TrimSpace(name+" · "+strings.Join(details, " ")))
 		}
 	case []store.RepoConfig:
 		for _, repo := range v {

@@ -94,10 +94,10 @@ func usage() {
   margo jobs retry <attempt ID> [--fresh] [--json]
   margo serve
   margo serve status
-  margo github [status [--json] | login [--web | --token-stdin] [--json] | import [login] [--json] | use (<login> | --default) [--json] | logout [login] [--json]]
+  margo github [status [--json] | login [--web | --token-stdin] [--json] | import [login] [--json] | use (<login> | --default) [--json] | logout [login] [--json] | accept <owner/repo> [--json]]
   margo providers [list [--json] | add [name] [--preset NAME] [--url URL] [--protocol PROTO] [--key-stdin | --key-env ENV] [--model ID] | remove <name> | set-key <name> --key-stdin | clear-key <name> | test [name] [--model ID]]
-  margo pools [list [--json] | add <name> <model>... [--strategy failover|round_robin] [--set-default] | remove <name>]
-  margo models [--filter SUBSTR] [--provider NAME] [--json] [--set ID] [--repo owner/repo|path | --author LOGIN] [--protocol PROTO] [--effort LEVEL]
+  margo pools [list [--json] | add <name> <model>... [--strategy failover|round_robin] [--overflow] [--set-default] | remove <name>]
+  margo models [--filter SUBSTR] [--provider NAME] [--json] [--set ID | --model ID] [--repo owner/repo|path | --author LOGIN] [--protocol PROTO] [--effort LEVEL] [--max-concurrency N]
   margo repos [list [--json] | set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--max-lines N|unlimited] [--inline-min-severity LEVEL|default] [--auto-post true|false|default] | clear <owner/repo|path>]
   margo config path
   margo config validate [--json]

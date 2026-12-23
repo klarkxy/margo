@@ -240,3 +240,75 @@ func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation
 	m.finishDraftLocked(confirm.draftID)
 	return nil
 }
+
+func (m *Model) isReconcilingAll() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.reconcilingAll
+}
+
+func (m *Model) ReconcileAll(ctx context.Context) error {
+	m.mu.Lock()
+	if m.reconcilingAll {
+		m.mu.Unlock()
+		return nil
+	}
+	m.reconcilingAll = true
+	m.mu.Unlock()
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+	defer func() {
+		m.mu.Lock()
+		m.reconcilingAll = false
+		m.mu.Unlock()
+		if m.Redraw != nil {
+			m.Redraw()
+		}
+	}()
+
+	m.beginAction()
+	prs, err := m.client.PRs(ctx)
+	if err != nil {
+		return m.record(err)
+	}
+	drafts, err := m.client.Drafts(ctx)
+	if err != nil {
+		return m.record(err)
+	}
+	closed := make(map[string]bool, len(prs))
+	for _, view := range prs {
+		if closedForInbox(view) {
+			closed[prKeyForParts(view.Key.FullName(), view.Key.Number)] = true
+		}
+	}
+	publishing := m.publishingDraftIDs(prs, drafts)
+	var errs []error
+	for _, draft := range drafts {
+		if !actionableDraft(draft, publishing) || !draft.HasPublishIntent || draft.PublishIntentID == "" {
+			continue
+		}
+		if closed[prKeyForParts(draft.Owner+"/"+draft.Repo, draft.Number)] {
+			continue
+		}
+		m.draftOpMu.Lock()
+		result, rerr := m.client.ReconcileDraft(ctx, draft.ID, draft.PublishIntentID)
+		m.mu.Lock()
+		if rerr == nil || result.ReviewID != 0 {
+			result.Warnings = append([]string(nil), result.Warnings...)
+			m.postFeedback = result
+			m.postFeedbackDraft = draft.ID
+			m.postFeedbackRepo = strings.ToLower(draft.Owner + "/" + draft.Repo)
+			m.postFeedbackNumber = draft.Number
+		}
+		if rerr == nil {
+			m.finishDraftLocked(draft.ID)
+		}
+		m.mu.Unlock()
+		m.draftOpMu.Unlock()
+		if rerr != nil && result.ReviewID == 0 {
+			errs = append(errs, fmt.Errorf("%s: %w", draft.ID, rerr))
+		}
+	}
+	return m.record(errors.Join(errs...))
+}
