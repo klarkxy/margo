@@ -184,6 +184,11 @@ type DraftSummary struct {
 	HasPublishIntent bool             `json:"has_publish_intent,omitempty"`
 	RetryDrops       []string         `json:"retry_drops,omitempty"`
 	FullReason       string           `json:"full_reason,omitempty"`
+	Trigger          string           `json:"trigger,omitempty"`
+	PublishStatus    string           `json:"publish_status,omitempty"`
+	PublishReason    string           `json:"publish_reason,omitempty"`
+	PublishError     string           `json:"publish_error,omitempty"`
+	PublishWarnings  []string         `json:"publish_warnings,omitempty"`
 }
 
 // NeedsDraftAttention includes unpublished drafts and any unresolved publish receipt.

@@ -119,6 +119,7 @@ var publicationReasonKeys = map[string]string{
 	engine.ReasonAccountChanged:    "pubReason_account_changed",
 	engine.ReasonAccountUnverified: "pubReason_account_unverified",
 	engine.ReasonDraftBusy:         "pubReason_draft_busy",
+	engine.ReasonRepoMoved:         "pubReason_repo_moved",
 }
 
 // publicationReadReasonKeys localizes the github_read_<kind> codes a

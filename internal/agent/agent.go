@@ -697,7 +697,14 @@ func retryable(err error) bool {
 		return true
 	}
 	var closed *llm.StreamClosedError
-	return errors.As(err, &closed)
+	if errors.As(err, &closed) {
+		return true
+	}
+	var streamErr *llm.StreamError
+	if errors.As(err, &streamErr) {
+		return streamErr.Retryable()
+	}
+	return false
 }
 
 func assembleAssistant(events []llm.Event) (llm.Message, llm.Usage, string) {

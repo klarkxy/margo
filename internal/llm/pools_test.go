@@ -70,6 +70,9 @@ func TestPoolValidateAndCandidateOrdering(t *testing.T) {
 	if !IsFailoverEligibleError(&TransportError{Err: errors.New("connection refused")}) {
 		t.Fatal("transport error should be failover-eligible")
 	}
+	if !IsFailoverEligibleError(&StreamError{Prefix: "openai responses stream error", Type: "server_error", Summary: "the reply ended before it was complete"}) {
+		t.Fatal("stream error should be failover-eligible")
+	}
 	if IsFailoverEligibleError(context.Canceled) || IsFailoverEligibleError(context.DeadlineExceeded) {
 		t.Fatal("context cancellation/deadline must not fail over")
 	}

@@ -835,6 +835,13 @@ func ClassifyError(err error) ErrorClass {
 	if errors.As(err, &idle) {
 		return ErrClassProviderTransient
 	}
+	var streamErr *llm.StreamError
+	if errors.As(err, &streamErr) {
+		if streamErr.Retryable() {
+			return ErrClassProviderTransient
+		}
+		return ErrClassProviderRejected
+	}
 	var transport *llm.TransportError
 	if errors.As(err, &transport) {
 		return ErrClassProviderTransient

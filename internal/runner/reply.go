@@ -27,6 +27,9 @@ func postReply(ctx context.Context, d Deps, client *gh.Client, draft store.Draft
 		}
 		ctx = client.BindReply(ctx)
 		if err := followup.VerifyReply(ctx, client, r.Login, r.ViewerID, followup.DraftRequest(draft)); err != nil {
+			if movedErr := markMovedRepoDraftStale(d, draft, err); movedErr != nil {
+				return result, movedErr
+			}
 			return result, err
 		}
 		pr, err := checkPublishPR(ctx, d, client, draft)

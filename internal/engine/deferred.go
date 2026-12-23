@@ -33,6 +33,7 @@ const (
 	ReasonAccountChanged    = "account_changed"
 	ReasonAccountUnverified = "account_unverified"
 	ReasonDraftBusy         = "draft_busy"
+	ReasonRepoMoved         = "repo_moved"
 )
 
 // deferredPublication is a succeeded watch review whose auto-post was blocked
@@ -147,6 +148,7 @@ func (e *Engine) recordPublication(pr *prState, attemptID, draftID string, publi
 	if view, ok := e.attempts[attemptID]; ok {
 		pub := publication
 		view.Publish = &pub
+		e.draftMetaRev.Add(1)
 	}
 	if pr != nil {
 		pr.dirty = true
@@ -339,7 +341,20 @@ func (e *Engine) recordPostedDeferred(pr *prState, id, draftID string, rec store
 func (e *Engine) abandonDeferred(pr *prState, id string, d deferredPublication, reason string) {
 	delete(e.deferred, id)
 	e.recordPublication(pr, id, d.draftID, state.Publication{Status: "skipped", Reason: reason})
+	e.markObsoleteDraftStale(d.draftID, reason)
 	e.logf("attempt %s: deferred auto-post abandoned (%s)", id, reason)
+}
+
+func (e *Engine) markObsoleteDraftStale(draftID, reason string) {
+	if draftID == "" || e.book == nil {
+		return
+	}
+	if reason != ReasonHeadChanged && reason != string(policy.ReasonClosed) && reason != ReasonRepoMoved {
+		return
+	}
+	if err := e.book.MarkDraftStale(draftID); err != nil {
+		e.logf("stale obsolete draft %s (%s): %v", draftID, reason, err)
+	}
 }
 
 // restoreDeferredPublications rebuilds the pending set from the attempt event
@@ -373,7 +388,11 @@ func (e *Engine) restoreDeferredPublications() {
 func (e *Engine) enqueueAutoReplies(parent string) {
 	for _, d := range e.book.PendingAutoReplies(parent) {
 		k := state.NewPRKey(d.Owner, d.Repo, d.Number)
-		e.deferredDrafts()[d.ID] = deferredPublication{key: k, draftID: d.ID, head: d.HeadSHA, trigger: policy.TriggerWatch, account: e.publishAccount()}
+		account := strings.TrimSpace(e.me)
+		if d.Reply != nil && strings.TrimSpace(d.Reply.Login) != "" {
+			account = strings.TrimSpace(d.Reply.Login)
+		}
+		e.deferredDrafts()[d.ID] = deferredPublication{key: k, draftID: d.ID, head: d.HeadSHA, trigger: policy.TriggerWatch, account: account}
 	}
 }
 
@@ -447,6 +466,7 @@ func (e *Engine) settleAutoPost(pr *prState, attemptID, draftID, head string, tr
 	publication.Status = "skipped"
 	publication.Reason = reason
 	e.recordPublication(pr, attemptID, draftID, publication)
+	e.markObsoleteDraftStale(draftID, reason)
 	e.logf("attempt %s: auto-post skipped (%s)", attemptID, reason)
 }
 
