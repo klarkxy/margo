@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
@@ -25,13 +26,25 @@ func (pr *prState) preparedDetail() *gh.PR {
 }
 
 // Consume completed reads before allocating their vacancies to new preflights.
-// Within each group keep the usual priority and repository rotation.
+// Within each group keep the usual priority, FIFO order for direct local
+// manual requests, and repository rotation for background work.
 func (e *Engine) beforeCandidate(a, b *prState) bool {
 	if (a.preparedDetail() != nil) != (b.preparedDetail() != nil) {
 		return a.preparedDetail() != nil
 	}
-	if x, y := e.attemptClass(a.decision), e.attemptClass(b.decision); x != y {
-		return x < y
+	xa, xb := e.attemptClass(a, a.decision), e.attemptClass(b, b.decision)
+	if xa != xb {
+		return xa < xb
+	}
+	if xa == 0 {
+		ta, tb := e.priorityOrderTime(a), e.priorityOrderTime(b)
+		if !ta.Equal(tb) {
+			return ta.Before(tb)
+		}
+		if a.key.FullName() != b.key.FullName() {
+			return a.key.FullName() < b.key.FullName()
+		}
+		return a.key.Number < b.key.Number
 	}
 	x, y := a.key.FullName(), b.key.FullName()
 	if x == y {
@@ -41,6 +54,13 @@ func (e *Engine) beforeCandidate(a, b *prState) bool {
 		return x > e.lastRepo
 	}
 	return x < y
+}
+
+func (e *Engine) priorityOrderTime(pr *prState) time.Time {
+	if req := e.book.Request(pr.key); req != nil && !req.RequestedAt.IsZero() {
+		return req.RequestedAt
+	}
+	return pr.readyAt
 }
 
 func (e *Engine) failPreflight(pr *prState, d policy.Decision, err error) {

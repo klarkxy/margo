@@ -34,6 +34,7 @@ type ReviewOptions struct {
 	Stderr            io.Writer
 	Progress          func(stage string)
 	Pool              *review.WorkerPool
+	Priority          bool
 	Checkpoints       *review.CheckpointStore
 	Fresh             bool
 	RetriesRemaining  int
@@ -224,6 +225,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				Plan:            opts.Plan,
 				MaxGroups:       store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
 				Pool:            pool,
+				Priority:        opts.Priority,
 				Overflow:        overflow,
 				ContextWindow:   resolved.ContextWindow,
 				IdleTimeout:     idleTimeout,

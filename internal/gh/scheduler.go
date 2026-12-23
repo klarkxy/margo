@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-// ReadClass selects a FIFO queue in the round-robin read schedule.
+// ReadClass selects a FIFO queue in the shared read schedule.
+// ReadInteractive runs strictly ahead of regular round-robin queues
+// (ReadPoll, ReadPrepare, ReadCI); ReadFollowup runs only when all higher
+// queues are empty.
 type ReadClass uint8
 
 const (
@@ -20,9 +23,20 @@ const (
 	ReadInteractive
 	ReadPrepare
 	ReadCI
-	ReadFollowup // Runs only when the regular queues are empty.
+	ReadFollowup // Runs only when all higher queues are empty.
 	readClassCount
 )
+
+var regularReadClasses = [...]ReadClass{ReadPoll, ReadPrepare, ReadCI}
+
+func regularReadIndex(class ReadClass) int {
+	for i, c := range regularReadClasses {
+		if c == class {
+			return i
+		}
+	}
+	return -1
+}
 
 type readClassKey struct{}
 
@@ -31,6 +45,17 @@ func WithReadClass(ctx context.Context, class ReadClass) context.Context {
 		class = ReadPoll
 	}
 	return context.WithValue(ctx, readClassKey{}, class)
+}
+
+func ReadClassOf(ctx context.Context) ReadClass {
+	if ctx == nil {
+		return ReadPoll
+	}
+	class, _ := ctx.Value(readClassKey{}).(ReadClass)
+	if class >= readClassCount {
+		return ReadPoll
+	}
+	return class
 }
 
 type readKey struct{ host, identity string }
@@ -48,7 +73,7 @@ type ReadScheduler struct {
 type readGroup struct {
 	identity string
 	queues   [readClassCount]list.List
-	next     ReadClass
+	next     int
 	busy     bool
 	startAt  time.Time
 	tick     <-chan time.Time
@@ -87,8 +112,12 @@ func (g *readGroup) notify() {
 }
 
 func (g *readGroup) first() *list.Element {
-	for i := range ReadFollowup {
-		if e := g.queues[(g.next+i)%ReadFollowup].Front(); e != nil {
+	if e := g.queues[ReadInteractive].Front(); e != nil {
+		return e
+	}
+	for i := range len(regularReadClasses) {
+		class := regularReadClasses[(g.next+i)%len(regularReadClasses)]
+		if e := g.queues[class].Front(); e != nil {
 			return e
 		}
 	}
@@ -156,8 +185,8 @@ func (s *ReadScheduler) acquire(ctx, life context.Context, host, identity, resou
 		if !g.busy && g.first() == entry {
 			if !now.Before(g.startAt) {
 				g.busy = true
-				if class != ReadFollowup {
-					g.next = (class + 1) % ReadFollowup
+				if idx := regularReadIndex(class); idx >= 0 {
+					g.next = (idx + 1) % len(regularReadClasses)
 				}
 				g.startAt = now.Add(time.Second)
 				g.tick = nil

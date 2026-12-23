@@ -50,6 +50,7 @@ type Attempt struct {
 	PR                 state.PRKey
 	Head               string
 	Trigger            policy.Trigger
+	Priority           bool
 	Retry              int
 	RequestID          string
 	Params             state.ReviewParams
@@ -266,29 +267,30 @@ type tokenSpend struct {
 }
 
 type Engine struct {
-	batchCleanup   map[state.PRKey]string
-	batches        map[string]*retryBatch
-	previews       map[string]BatchPreview
-	batchTimer     func() bool
-	lastBatchStart time.Time
-	nextBatch      time.Time
-	preparing      map[string]*detailRead
-	lastRepo       string
-	preferFresh    bool
-	scopeRevision  uint64
-	discovery      discoveryCoordinator
-	loadActive     func() (store.Config, string, error)
-	store          *state.Store
-	book           *state.Book
-	watcher        Watcher
-	executor       Executor
-	publisher      Publisher
-	loadConfig     func() (store.Config, error)
-	pool           *review.WorkerPool
-	clock          Clock
-	logf           func(format string, args ...any)
-	onPriority     func(cfg store.Config)
-	shutdownGrace  time.Duration
+	batchCleanup      map[state.PRKey]string
+	batches           map[string]*retryBatch
+	previews          map[string]BatchPreview
+	batchTimer        func() bool
+	lastBatchStart    time.Time
+	nextBatch         time.Time
+	preparing         map[string]*detailRead
+	preparingPriority map[state.PRKey]*detailRead
+	lastRepo          string
+	preferFresh       bool
+	scopeRevision     uint64
+	discovery         discoveryCoordinator
+	loadActive        func() (store.Config, string, error)
+	store             *state.Store
+	book              *state.Book
+	watcher           Watcher
+	executor          Executor
+	publisher         Publisher
+	loadConfig        func() (store.Config, error)
+	pool              *review.WorkerPool
+	clock             Clock
+	logf              func(format string, args ...any)
+	onPriority        func(cfg store.Config)
+	shutdownGrace     time.Duration
 
 	events   chan func()
 	snapshot atomic.Pointer[Snapshot]

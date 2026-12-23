@@ -105,6 +105,7 @@ type PRRequest struct {
 	MaxLines        int
 	Full            bool
 	Fresh           bool
+	Priority        bool
 	Intensity       string
 	SnapshotBackend string
 }
@@ -239,7 +240,11 @@ func validatePRModel(cfg store.Config, model string) error {
 var executeReview = ExecuteReview
 
 func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
-	ctx = gh.WithReadClass(ctx, gh.ReadPrepare)
+	readClass := gh.ReadPrepare
+	if req.Priority {
+		readClass = gh.ReadInteractive
+	}
+	ctx = gh.WithReadClass(ctx, readClass)
 	out := PRResult{}
 	if err := ValidatePRRequest(d.Config, req); err != nil {
 		return out, err
@@ -582,6 +587,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		Stderr:            stderr,
 		Progress:          progress,
 		Pool:              d.Pool,
+		Priority:          req.Priority,
 		Checkpoints:       d.Checkpoints,
 		Fresh:             req.Fresh,
 		RetriesRemaining:  d.RetriesRemaining,
