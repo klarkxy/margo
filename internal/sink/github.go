@@ -18,114 +18,142 @@ import (
 )
 
 type githubLabels struct {
-	example              string
-	fix                  string
-	evidence             string
-	directionAssessment  string
-	nonInline            string
-	minorFindings        string
-	notReviewed          string
-	incompleteDirections string
-	warnings             string
-	recheckBlockers      string
-	recheckOpen          string
-	recheckUnclear       string
-	originalComment      string
-	resolved             string
-	rebutted             string
-	findingSingular      string
-	findingPlural        string
-	inlineCount          string
-	resolvedCount        string
-	incrementalSince     string
-	detailOpen           string
-	detailClose          string
-	detailSep            string
-	disclaimer           string
+	example               string
+	fix                   string
+	evidence              string
+	directionAssessment   string
+	nonInline             string
+	minorFindings         string
+	notReviewed           string
+	incompleteDirections  string
+	coverage              string
+	unreviewedFiles       string
+	runFailure            string
+	coverageFilesFormat   string
+	coverageReusedFormat  string
+	coverageSkippedFormat string
+	coverageDirsFormat    string
+	warnings              string
+	recheckBlockers       string
+	recheckOpen           string
+	recheckUnclear        string
+	originalComment       string
+	resolved              string
+	rebutted              string
+	findingSingular       string
+	findingPlural         string
+	inlineCount           string
+	resolvedCount         string
+	incrementalSince      string
+	detailOpen            string
+	detailClose           string
+	detailSep             string
+	disclaimer            string
 }
 
 func labelsFor(language string) githubLabels {
 	switch language {
 	case "zh":
 		return githubLabels{
-			example:              "示例",
-			fix:                  "修复方向",
-			evidence:             "证据",
-			directionAssessment:  "方向评估",
-			nonInline:            "未能挂到改动行上的意见",
-			minorFindings:        "%d 条次要意见",
-			notReviewed:          "未审查的文件",
-			incompleteDirections: "未完整审查的方向",
-			warnings:             "警告",
-			recheckBlockers:      "仍未解决 / 待确认",
-			recheckOpen:          "未解决",
-			recheckUnclear:       "待确认",
-			originalComment:      "原评论",
-			resolved:             "已解决",
-			rebutted:             "已核实的反驳",
-			findingSingular:      "%d 条意见",
-			findingPlural:        "%d 条意见",
-			inlineCount:          "%d 条行内",
-			resolvedCount:        "%d 条已解决",
-			incrementalSince:     "增量复核自 `%s`",
-			detailOpen:           "（",
-			detailClose:          "）",
-			detailSep:            "；",
-			disclaimer:           "这是 AI 生成的审查，可能存在错误，仅供参考。",
+			example:               "示例",
+			fix:                   "修复方向",
+			evidence:              "证据",
+			directionAssessment:   "方向评估",
+			nonInline:             "未能挂到改动行上的意见",
+			minorFindings:         "%d 条次要意见",
+			notReviewed:           "未审查的文件",
+			incompleteDirections:  "未完整审查的方向",
+			coverage:              "审查覆盖率",
+			unreviewedFiles:       "未完整审查的文件",
+			runFailure:            "运行失败原因",
+			coverageFilesFormat:   "%d/%d 个文件",
+			coverageReusedFormat:  "%d 个复用",
+			coverageSkippedFormat: "%d 个跳过",
+			coverageDirsFormat:    "%d/%d 个方向",
+			warnings:              "警告",
+			recheckBlockers:       "仍未解决 / 待确认",
+			recheckOpen:           "未解决",
+			recheckUnclear:        "待确认",
+			originalComment:       "原评论",
+			resolved:              "已解决",
+			rebutted:              "已核实的反驳",
+			findingSingular:       "%d 条意见",
+			findingPlural:         "%d 条意见",
+			inlineCount:           "%d 条行内",
+			resolvedCount:         "%d 条已解决",
+			incrementalSince:      "增量复核自 `%s`",
+			detailOpen:            "（",
+			detailClose:           "）",
+			detailSep:             "；",
+			disclaimer:            "这是 AI 生成的审查，可能存在错误，仅供参考。",
 		}
 	case "ja":
 		return githubLabels{
-			example:              "例",
-			fix:                  "修正方針",
-			evidence:             "根拠",
-			directionAssessment:  "方向評価",
-			nonInline:            "変更行に紐づけできなかった指摘",
-			minorFindings:        "%d 件の軽微な指摘",
-			notReviewed:          "未レビューのファイル",
-			incompleteDirections: "未完了のレビュー方向",
-			warnings:             "警告",
-			recheckBlockers:      "未解決 / 要確認",
-			recheckOpen:          "未解決",
-			recheckUnclear:       "要確認",
-			originalComment:      "元のコメント",
-			resolved:             "解決済み",
-			rebutted:             "検証済みの反論",
-			findingSingular:      "%d 件の指摘",
-			findingPlural:        "%d 件の指摘",
-			inlineCount:          "インライン %d 件",
-			resolvedCount:        "%d 件解決済み",
-			incrementalSince:     "`%s` からの差分",
-			detailOpen:           "（",
-			detailClose:          "）",
-			detailSep:            "；",
-			disclaimer:           "これは AI によるレビューです。誤りを含む可能性があるため、参考としてご利用ください。",
+			example:               "例",
+			fix:                   "修正方針",
+			evidence:              "根拠",
+			directionAssessment:   "方向評価",
+			nonInline:             "変更行に紐づけできなかった指摘",
+			minorFindings:         "%d 件の軽微な指摘",
+			notReviewed:           "未レビューのファイル",
+			incompleteDirections:  "未完了のレビュー方向",
+			coverage:              "レビューカバレッジ",
+			unreviewedFiles:       "未完了のファイル",
+			runFailure:            "実行失敗の原因",
+			coverageFilesFormat:   "%d/%d ファイル",
+			coverageReusedFormat:  "%d 件再利用",
+			coverageSkippedFormat: "%d 件スキップ",
+			coverageDirsFormat:    "%d/%d 方向",
+			warnings:              "警告",
+			recheckBlockers:       "未解決 / 要確認",
+			recheckOpen:           "未解決",
+			recheckUnclear:        "要確認",
+			originalComment:       "元のコメント",
+			resolved:              "解決済み",
+			rebutted:              "検証済みの反論",
+			findingSingular:       "%d 件の指摘",
+			findingPlural:         "%d 件の指摘",
+			inlineCount:           "インライン %d 件",
+			resolvedCount:         "%d 件解決済み",
+			incrementalSince:      "`%s` からの差分",
+			detailOpen:            "（",
+			detailClose:           "）",
+			detailSep:             "；",
+			disclaimer:            "これは AI によるレビューです。誤りを含む可能性があるため、参考としてご利用ください。",
 		}
 	default:
 		return githubLabels{
-			example:              "Example",
-			fix:                  "Fix",
-			evidence:             "Evidence",
-			directionAssessment:  "Direction assessment",
-			nonInline:            "Findings not attachable to changed lines",
-			minorFindings:        "%d minor findings",
-			notReviewed:          "Files not reviewed",
-			incompleteDirections: "Incomplete directions",
-			warnings:             "Warnings",
-			recheckBlockers:      "Open / unclear rechecks",
-			recheckOpen:          "Open",
-			recheckUnclear:       "Unclear",
-			originalComment:      "Original comment",
-			resolved:             "Resolved",
-			rebutted:             "Verified rebuttals",
-			findingSingular:      "%d finding",
-			findingPlural:        "%d findings",
-			inlineCount:          "%d inline",
-			resolvedCount:        "%d resolved",
-			incrementalSince:     "incremental since `%s`",
-			detailOpen:           " (",
-			detailClose:          ")",
-			detailSep:            "; ",
-			disclaimer:           "This review was generated by AI and may contain mistakes. Use it for reference only.",
+			example:               "Example",
+			fix:                   "Fix",
+			evidence:              "Evidence",
+			directionAssessment:   "Direction assessment",
+			nonInline:             "Findings not attachable to changed lines",
+			minorFindings:         "%d minor findings",
+			notReviewed:           "Files not reviewed",
+			incompleteDirections:  "Incomplete directions",
+			coverage:              "Coverage",
+			unreviewedFiles:       "Unreviewed files",
+			runFailure:            "Run failure",
+			coverageFilesFormat:   "%d/%d files",
+			coverageReusedFormat:  "%d reused",
+			coverageSkippedFormat: "%d skipped",
+			coverageDirsFormat:    "%d/%d directions",
+			warnings:              "Warnings",
+			recheckBlockers:       "Open / unclear rechecks",
+			recheckOpen:           "Open",
+			recheckUnclear:        "Unclear",
+			originalComment:       "Original comment",
+			resolved:              "Resolved",
+			rebutted:              "Verified rebuttals",
+			findingSingular:       "%d finding",
+			findingPlural:         "%d findings",
+			inlineCount:           "%d inline",
+			resolvedCount:         "%d resolved",
+			incrementalSince:      "incremental since `%s`",
+			detailOpen:            " (",
+			detailClose:           ")",
+			detailSep:             "; ",
+			disclaimer:            "This review was generated by AI and may contain mistakes. Use it for reference only.",
 		}
 	}
 }
@@ -221,7 +249,7 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 		needsDecision = true
 	}
 	if !needsDecision {
-		if len(d.IncompleteDirections) > 0 {
+		if len(mergedIncompleteDirections(d.IncompleteDirections, d.Coverage)) > 0 || d.Coverage.IsIncomplete() {
 			needsDecision = true
 		} else {
 			for _, item := range d.Excluded {
@@ -1125,6 +1153,20 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels gi
 	return b.String()
 }
 
+func formatGitHubCoverageLine(cov *store.CoverageSummary, labels githubLabels) string {
+	parts := []string{fmt.Sprintf(labels.coverageFilesFormat, cov.ReviewedFiles(), cov.SelectedFiles)}
+	if cov.ReusedFiles > 0 {
+		parts = append(parts, fmt.Sprintf(labels.coverageReusedFormat, cov.ReusedFiles))
+	}
+	if cov.SkippedFiles > 0 {
+		parts = append(parts, fmt.Sprintf(labels.coverageSkippedFormat, cov.SkippedFiles))
+	}
+	if cov.SelectedDirections > 0 {
+		parts = append(parts, fmt.Sprintf(labels.coverageDirsFormat, cov.ReviewedDirections(), cov.SelectedDirections))
+	}
+	return fmt.Sprintf("%s: `%s` (%s)", labels.coverage, cov.Status, strings.Join(parts, ", "))
+}
+
 func severityBreakdown(findings []finding.Finding) string {
 	order := []finding.Severity{
 		finding.SeverityCritical,
@@ -1236,6 +1278,11 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	}
 	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s\n\n> %s", headMetadata(d.HeadSHA), Verdict(d, drop), reviewer, labels.disclaimer)
 	sections := []string{header, summary}
+	var cov *store.CoverageSummary
+	if d.Coverage != nil {
+		cov = d.Coverage.Sanitized()
+		sections = append(sections, formatGitHubCoverageLine(cov, labels))
+	}
 	if assessmentSummary != "" {
 		sections = append(sections, assessmentSummary)
 	}
@@ -1284,10 +1331,33 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	if rebuttedBody.Len() > 0 {
 		sections = append(sections, rebuttedBody.String())
 	}
-	if len(d.IncompleteDirections) > 0 {
+	if cov != nil && (len(cov.UnreviewedFiles) > 0 || cov.RunFailure != nil) {
+		var covSection strings.Builder
+		fmt.Fprintf(&covSection, "## %s\n", labels.unreviewedFiles)
+		if cov.RunFailure != nil {
+			if cov.RunFailure.Reason != "" {
+				fmt.Fprintf(&covSection, "\n%s (`%s`): %s\n", labels.runFailure, cov.RunFailure.Classification, escapeRecheckText(cov.RunFailure.Reason))
+			} else {
+				fmt.Fprintf(&covSection, "\n%s: `%s`\n", labels.runFailure, cov.RunFailure.Classification)
+			}
+		}
+		if len(cov.UnreviewedFiles) > 0 {
+			reasons := unreviewedReasonByPath(cov)
+			for _, p := range cov.UnreviewedFiles {
+				if reason := reasons[p]; reason != "" {
+					fmt.Fprintf(&covSection, "\n- %s (%s)", codeSpan(p), codeSpan(reason))
+				} else {
+					fmt.Fprintf(&covSection, "\n- %s", codeSpan(p))
+				}
+			}
+		}
+		sections = append(sections, covSection.String())
+	}
+	incompleteDirs := mergedIncompleteDirections(d.IncompleteDirections, cov)
+	if len(incompleteDirs) > 0 {
 		var incomplete strings.Builder
 		fmt.Fprintf(&incomplete, "## %s\n", labels.incompleteDirections)
-		for _, item := range d.IncompleteDirections {
+		for _, item := range incompleteDirs {
 			fmt.Fprintf(&incomplete, "\n- %s", item)
 		}
 		sections = append(sections, incomplete.String())
@@ -1300,8 +1370,15 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		}
 		sections = append(sections, warnings.String())
 	}
-	if len(d.Excluded) > 0 {
-		excluded := append([]store.DraftExcluded(nil), d.Excluded...)
+	coveredReasons := unreviewedReasonByPath(cov)
+	var excluded []store.DraftExcluded
+	for _, item := range d.Excluded {
+		if coveredReasons[item.Path] != "" {
+			continue
+		}
+		excluded = append(excluded, item)
+	}
+	if len(excluded) > 0 {
 		sort.SliceStable(excluded, func(i, j int) bool {
 			if excluded[i].Path != excluded[j].Path {
 				return excluded[i].Path < excluded[j].Path

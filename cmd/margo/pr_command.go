@@ -272,7 +272,7 @@ func printPRResult(ctx context.Context, client interface {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}
-	meta := sink.Metadata{Model: attempt.Model, Usage: llmUsage(attempt.Usage), Assessment: finding.CloneAssessment(draft.Assessment), Excluded: sinkExcluded(draft.Excluded), IncompleteDirections: draft.IncompleteDirections, Warnings: draft.Warnings, LogDir: attempt.LogDir}
+	meta := sink.Metadata{Model: attempt.Model, Usage: llmUsage(attempt.Usage), Assessment: finding.CloneAssessment(draft.Assessment), Excluded: sinkExcluded(draft.Excluded), IncompleteDirections: draft.IncompleteDirections, Coverage: store.CloneCoverageSummary(draft.Coverage), Warnings: draft.Warnings, LogDir: attempt.LogDir}
 	if asJSON {
 		payload := struct {
 			DraftID    string            `json:"draft_id"`
@@ -300,8 +300,13 @@ func printPRResult(ctx context.Context, client interface {
 		}
 	}
 	fmt.Printf("\nPost with: margo post %s\n", draft.ID)
-	printExcluded(sinkExcluded(draft.Excluded))
-	printIncompleteDirections(draft.IncompleteDirections)
+	printExcluded(excludedOutsideCoverage(sinkExcluded(draft.Excluded), meta.Coverage))
+	printIncompleteDirections(directionsOutsideCoverage(draft.IncompleteDirections, meta.Coverage))
+	if preview == "" {
+		if cov := sink.CoverageTerminal(meta.Coverage); cov != "" {
+			fmt.Print(cov)
+		}
+	}
 	printWarnings(draft.Warnings)
 	if verbose {
 		usage := llmUsage(attempt.Usage)

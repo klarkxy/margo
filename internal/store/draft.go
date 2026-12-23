@@ -7,6 +7,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/repopath"
 )
 
 const (
@@ -101,6 +102,7 @@ type Draft struct {
 	Excluded             []DraftExcluded     `json:"excluded,omitempty"`
 	LogDir               string              `json:"log_dir,omitempty"`
 	IncompleteDirections []string            `json:"incomplete_directions,omitempty"`
+	Coverage             *CoverageSummary    `json:"coverage,omitempty"`
 	Warnings             []string            `json:"warnings,omitempty"`
 	Posted               *PostRecord         `json:"posted,omitempty"`
 	PublishIntent        *PublishIntent      `json:"publish_intent,omitempty"`
@@ -115,45 +117,70 @@ type Draft struct {
 }
 
 func (d Draft) IsIncomplete() bool {
-	return len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0
+	return d.Coverage.HasFailures() || len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0
 }
 
-// FailedPaths lists files left unreviewed because their review agent failed
-// or timed out. Size and group limits are scope choices, not failures.
+// FailedPaths lists files left unreviewed because their review agent failed,
+// timed out, or stopped early due to a limit. Size and group limits are scope
+// choices, not failures.
 func (d Draft) FailedPaths() []string {
 	var paths []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p == "" || seen[p] || repopath.Denied(p) {
+			return
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
 	for _, item := range d.Excluded {
 		if item.Reason == diff.ExclusionAgentFailed || item.Reason == diff.ExclusionTimedOut {
-			paths = append(paths, item.Path)
+			add(item.Path)
+		}
+	}
+	if d.Coverage != nil {
+		addedFromFailures := false
+		for _, f := range d.Coverage.Failures {
+			if f.Path != "" {
+				add(f.Path)
+				addedFromFailures = true
+			}
+		}
+		if !addedFromFailures && d.Coverage.FailedFiles > 0 && d.Coverage.SkippedFiles == 0 {
+			for _, p := range d.Coverage.UnreviewedFiles {
+				add(p)
+			}
 		}
 	}
 	return paths
 }
 
 type DraftSummary struct {
-	ID               string         `json:"id"`
-	Owner            string         `json:"owner"`
-	Repo             string         `json:"repo"`
-	Number           int            `json:"number"`
-	Title            string         `json:"title"`
-	HTMLURL          string         `json:"html_url"`
-	BaseSHA          string         `json:"base_sha"`
-	HeadSHA          string         `json:"head_sha"`
-	Status           string         `json:"status"`
-	Posting          bool           `json:"posting"`
-	CreatedAt        time.Time      `json:"created_at"`
-	PostableCount    int            `json:"postable_count"`
-	FindingCounts    map[string]int `json:"finding_counts,omitempty"`
-	ExcludedCount    int            `json:"excluded_count,omitempty"`
-	Incomplete       bool           `json:"incomplete,omitempty"`
-	Warnings         []string       `json:"warnings,omitempty"`
-	PostedReviewID   int64          `json:"posted_review_id,omitempty"`
-	PostedHTMLURL    string         `json:"posted_html_url,omitempty"`
-	PostedAt         time.Time      `json:"posted_at,omitempty,omitzero"`
-	PublishIntentID  string         `json:"publish_intent_id,omitempty"`
-	HasPublishIntent bool           `json:"has_publish_intent,omitempty"`
-	RetryDrops       []string       `json:"retry_drops,omitempty"`
-	FullReason       string         `json:"full_reason,omitempty"`
+	ID               string           `json:"id"`
+	Owner            string           `json:"owner"`
+	Repo             string           `json:"repo"`
+	Number           int              `json:"number"`
+	Title            string           `json:"title"`
+	HTMLURL          string           `json:"html_url"`
+	BaseSHA          string           `json:"base_sha"`
+	HeadSHA          string           `json:"head_sha"`
+	Status           string           `json:"status"`
+	Posting          bool             `json:"posting"`
+	CreatedAt        time.Time        `json:"created_at"`
+	PostableCount    int              `json:"postable_count"`
+	FindingCounts    map[string]int   `json:"finding_counts,omitempty"`
+	ExcludedCount    int              `json:"excluded_count,omitempty"`
+	Incomplete       bool             `json:"incomplete,omitempty"`
+	CoverageStatus   CoverageStatus   `json:"coverage_status,omitempty"`
+	Coverage         *CoverageSummary `json:"coverage,omitempty"`
+	Warnings         []string         `json:"warnings,omitempty"`
+	PostedReviewID   int64            `json:"posted_review_id,omitempty"`
+	PostedHTMLURL    string           `json:"posted_html_url,omitempty"`
+	PostedAt         time.Time        `json:"posted_at,omitempty,omitzero"`
+	PublishIntentID  string           `json:"publish_intent_id,omitempty"`
+	HasPublishIntent bool             `json:"has_publish_intent,omitempty"`
+	RetryDrops       []string         `json:"retry_drops,omitempty"`
+	FullReason       string           `json:"full_reason,omitempty"`
 }
 
 // NeedsDraftAttention includes unpublished drafts and any unresolved publish receipt.
@@ -179,6 +206,11 @@ func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 		Warnings:      slices.Clone(draft.Warnings),
 		RetryDrops:    draft.RetryDrops,
 		FullReason:    draft.FullReason,
+	}
+	if draft.Coverage != nil {
+		cov := draft.Coverage.Sanitized()
+		sum.CoverageStatus = cov.Status
+		sum.Coverage = cov
 	}
 	for _, f := range draft.Findings {
 		if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
