@@ -254,7 +254,7 @@ Git 仍是唯一必需的外部运行时。默认 `worktree` 跳过 LayerFS 探�
 
 ## 开发与测试
 
-参见[仓库配置任务索引与测试命令](repo-settings-acceptance.md)。
+参见[仓库配置任务索引与测试命令](repo-settings-acceptance.md)和[GitHub 故障恢复与 PR 调度验收文档](github-recovery-acceptance.md)。
 
 ```sh
 gofmt -l cmd internal prompts
