@@ -19,6 +19,9 @@ import (
 const (
 	ruleFilesCap       = 60000
 	fullDiffCap        = 150000
+	minDiffBudgetCap   = 100000
+	midDiffBudgetCap   = 160000
+	maxDiffBudgetCap   = 400000
 	prDescriptionRunes = 8000
 )
 
@@ -28,8 +31,140 @@ type CommonPrompts struct {
 	Change        string
 	FullDiff      bool
 	DiffBytes     int
+	DiffBudget    int
+	FoldedFiles   map[string]bool
 	ChangeHints   string
 	hintsComputed bool
+}
+
+// diffBudgetBytes scales the L2 diff byte budget to the model's context window
+// (<=128k -> 100KB, <=256k -> 160KB, >=500k -> 400KB, unknown -> 150KB).
+func diffBudgetBytes(contextWindow int) int {
+	if contextWindow <= 0 {
+		return fullDiffCap
+	}
+	if contextWindow <= 128_000 {
+		return minDiffBudgetCap
+	}
+	if contextWindow <= 256_000 {
+		return midDiffBudgetCap
+	}
+	if contextWindow >= 500_000 {
+		return maxDiffBudgetCap
+	}
+	span := 500_000 - 256_000
+	extra := int(int64(contextWindow-256_000) * int64(maxDiffBudgetCap-midDiffBudgetCap) / int64(span))
+	return min(maxDiffBudgetCap, max(midDiffBudgetCap, midDiffBudgetCap+extra))
+}
+
+var foldPreferredDirs = map[string]bool{
+	"test": true, "tests": true, "testdata": true, "__tests__": true,
+	"__snapshots__": true, "fixture": true, "fixtures": true,
+	"mock": true, "mocks": true, "doc": true, "docs": true,
+	"example": true, "examples": true, "bench": true, "benchmarks": true,
+}
+
+var foldPreferredExts = map[string]bool{
+	".snap": true, ".golden": true, ".json": true, ".jsonl": true,
+	".yaml": true, ".yml": true, ".toml": true, ".xml": true,
+	".csv": true, ".tsv": true, ".svg": true, ".md": true,
+	".mdx": true, ".rst": true, ".txt": true, ".sql": true,
+	".lock": true, ".map": true,
+}
+
+func isFoldPreferredPath(p string) bool {
+	lower := strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+	for _, seg := range strings.Split(pathpkg.Dir(lower), "/") {
+		if foldPreferredDirs[seg] {
+			return true
+		}
+	}
+	base := pathpkg.Base(lower)
+	if strings.HasSuffix(base, ".pb.go") || strings.HasSuffix(base, ".min.js") || strings.HasSuffix(base, ".min.css") {
+		return true
+	}
+	if strings.HasPrefix(base, "test_") || strings.HasPrefix(base, "tests_") || strings.HasPrefix(base, "spec_") || strings.HasPrefix(base, "mock_") {
+		return true
+	}
+	if strings.Contains(base, "_test.") || strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") || strings.Contains(base, "_spec.") || strings.Contains(base, "_mock.") {
+		return true
+	}
+	return foldPreferredExts[pathpkg.Ext(base)]
+}
+
+func renderBudgetedDiff(files []*diff.File, budget int) (diffText string, totalBytes int, folded map[string]bool) {
+	if len(files) == 0 {
+		return "", 0, nil
+	}
+	if budget <= 0 {
+		budget = fullDiffCap
+	}
+	parts := make([]string, len(files))
+	for i, f := range files {
+		parts[i] = diff.NumberedFile(f, nil)
+		totalBytes += len(parts[i]) + 1
+	}
+	totalBytes-- // matches diff.Numbered trailing newline trim
+	joinParts := func() string {
+		var b strings.Builder
+		b.Grow(totalBytes + 1)
+		for _, p := range parts {
+			b.WriteString(p)
+			b.WriteByte('\n')
+		}
+		return strings.TrimSuffix(b.String(), "\n")
+	}
+	if totalBytes <= budget {
+		return joinParts(), totalBytes, nil
+	}
+
+	type foldCandidate struct {
+		idx       int
+		preferred bool
+		savings   int
+		path      string
+		stub      string
+	}
+	candidates := make([]foldCandidate, 0, len(files))
+	for i, f := range files {
+		stub := fmt.Sprintf("=== %s (%s, +%d -%d) ===\n[large diff omitted (+%d -%d lines, %d bytes); use read_diff]\n",
+			f.Path, f.DisplayStatus(), f.Added, f.Deleted, f.Added, f.Deleted, len(parts[i]))
+		savings := len(parts[i]) - len(stub)
+		if savings <= 0 {
+			continue
+		}
+		candidates = append(candidates, foldCandidate{
+			idx:       i,
+			preferred: isFoldPreferredPath(f.Path),
+			savings:   savings,
+			path:      f.Path,
+			stub:      stub,
+		})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].preferred != candidates[j].preferred {
+			return candidates[i].preferred
+		}
+		if candidates[i].savings != candidates[j].savings {
+			return candidates[i].savings > candidates[j].savings
+		}
+		return candidates[i].path < candidates[j].path
+	})
+
+	currentBytes := totalBytes
+	folded = map[string]bool{}
+	for _, c := range candidates {
+		if currentBytes <= budget {
+			break
+		}
+		parts[c.idx] = c.stub
+		currentBytes -= c.savings
+		folded[c.path] = true
+	}
+	if len(folded) == 0 {
+		folded = nil
+	}
+	return joinParts(), totalBytes, folded
 }
 
 func (c CommonPrompts) changeHintsFor(input *source.ReviewInput) string {
@@ -71,18 +206,19 @@ func assessmentInstructions(language string) string {
 }
 
 func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
+	return BuildCommonWithBudget(input, language, 0)
+}
+
+func BuildCommonWithBudget(input *source.ReviewInput, language string, contextWindow int) CommonPrompts {
 	system := render(template("system.md"), map[string]string{"LANGUAGE": languageName(language)})
 	repo := render(template("context-repo.md"), map[string]string{"RULE_FILES": renderRuleFiles(input)})
 	manifestSet := input.Diff
 	if input.Anchor != nil {
 		manifestSet = input.Anchor
 	}
-	full := diff.Numbered(input.Diff.Reviewed())
-	fullInL2 := len(full) <= fullDiffCap
-	diffText := full
-	if !fullInL2 {
-		diffText = "The full diff is too large to show here. Your task shows the diff for your group."
-	}
+	budget := diffBudgetBytes(contextWindow)
+	diffText, totalBytes, folded := renderBudgetedDiff(input.Diff.Reviewed(), budget)
+	fullInL2 := len(folded) == 0 && totalBytes <= budget
 	description := "Uncommitted changes in the working tree, compared with the last commit. " + source.LiveInputNotice
 	if input.Mode == source.ModeRange || input.Mode == source.ModePR {
 		description = "Committed changes between two revisions, compared at their merge base."
@@ -106,10 +242,26 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 		Repository:    repo,
 		Change:        change,
 		FullDiff:      fullInL2,
-		DiffBytes:     len(full),
+		DiffBytes:     totalBytes,
+		DiffBudget:    budget,
+		FoldedFiles:   folded,
 		ChangeHints:   renderChangeHints(input),
 		hintsComputed: true,
 	}
+}
+
+func visibleDiffLinesForCommon(files []*diff.File, common CommonPrompts) map[string]map[int]string {
+	if len(common.FoldedFiles) == 0 {
+		return visibleDiffLines(files, nil)
+	}
+	kept := make([]*diff.File, 0, len(files))
+	for _, f := range files {
+		if f == nil || common.FoldedFiles[f.Path] {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	return visibleDiffLines(kept, nil)
 }
 
 // Use structured hunks only. A PR description or source line can imitate

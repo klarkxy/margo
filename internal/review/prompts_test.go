@@ -448,3 +448,89 @@ func TestReviewGroupsEnforceRenderedTaskBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestDiffBudgetBytesScalesWithContextWindow(t *testing.T) {
+	if got := diffBudgetBytes(0); got != fullDiffCap {
+		t.Fatalf("unknown window budget = %d, want %d", got, fullDiffCap)
+	}
+	if got := diffBudgetBytes(128_000); got != minDiffBudgetCap {
+		t.Fatalf("128k budget = %d, want %d", got, minDiffBudgetCap)
+	}
+	if got := diffBudgetBytes(200_000); got != midDiffBudgetCap {
+		t.Fatalf("200k budget = %d, want %d", got, midDiffBudgetCap)
+	}
+	if got := diffBudgetBytes(256_000); got != midDiffBudgetCap {
+		t.Fatalf("256k budget = %d, want %d", got, midDiffBudgetCap)
+	}
+	mid := diffBudgetBytes(378_000)
+	if mid <= midDiffBudgetCap || mid >= maxDiffBudgetCap {
+		t.Fatalf("378k budget = %d, want strictly between %d and %d", mid, midDiffBudgetCap, maxDiffBudgetCap)
+	}
+	if got := diffBudgetBytes(500_000); got != maxDiffBudgetCap {
+		t.Fatalf("500k budget = %d, want %d", got, maxDiffBudgetCap)
+	}
+	if got := diffBudgetBytes(1_000_000); got != maxDiffBudgetCap {
+		t.Fatalf("1M budget = %d, want %d", got, maxDiffBudgetCap)
+	}
+}
+
+func TestBuildCommonWithBudgetFoldsTestsBeforeCoreSource(t *testing.T) {
+	makeFile := func(path, lineText string, count int) *diff.File {
+		lines := make([]diff.Line, 0, count)
+		for i := 1; i <= count; i++ {
+			lines = append(lines, diff.Line{Kind: diff.LineAdded, HeadLine: i, Text: lineText})
+		}
+		return &diff.File{
+			Path:   path,
+			Status: diff.StatusAdded,
+			Added:  count,
+			Hunks:  []*diff.Hunk{{HeadStart: 1, HeadCount: count, Lines: lines}},
+		}
+	}
+	core := makeFile("internal/service/core.go", "func CriticalLogic() error { return nil } // CORE_KEEP", 200)
+	testFixture := makeFile("internal/service/core_test.go", "var fixture = "+strings.Repeat("x", 500), 250)
+	dataFile := makeFile("testdata/golden.json", strings.Repeat("d", 500), 120)
+
+	input := &source.ReviewInput{
+		Mode: source.ModeWorktree,
+		Base: "base",
+		Diff: &diff.Set{Files: []*diff.File{core, testFixture, dataFile}},
+	}
+
+	// On a 128k model (100KB budget), testFixture (~125KB) + dataFile (~60KB) exceed budget.
+	// Folding tests/data first must keep core.go completely intact in L2.
+	smallWin := BuildCommonWithBudget(input, "en", 128_000)
+	if smallWin.FullDiff {
+		t.Fatal("expected small window to fold oversized test/data files")
+	}
+	if !smallWin.FoldedFiles["internal/service/core_test.go"] {
+		t.Fatalf("expected core_test.go folded, folded=%v", smallWin.FoldedFiles)
+	}
+	if smallWin.FoldedFiles["internal/service/core.go"] {
+		t.Fatalf("core.go should not be folded before tests/data, folded=%v", smallWin.FoldedFiles)
+	}
+	if !strings.Contains(smallWin.Change, "CORE_KEEP") {
+		t.Fatal("core.go diff body missing from L2")
+	}
+	if !strings.Contains(smallWin.Change, "[large diff omitted") || !strings.Contains(smallWin.Change, "use read_diff]") {
+		t.Fatal("folded placeholder missing from L2")
+	}
+
+	// VisibleHead must include non-folded core.go and exclude folded files.
+	visible := visibleDiffLinesForCommon(input.Diff.Reviewed(), smallWin)
+	if len(visible["internal/service/core.go"]) == 0 {
+		t.Fatal("non-folded core.go missing from VisibleHead")
+	}
+	if len(visible["internal/service/core_test.go"]) != 0 {
+		t.Fatal("folded core_test.go must be excluded from VisibleHead")
+	}
+
+	// On a 1M model (400KB budget), the same ~200KB diff fits completely without folding.
+	bigWin := BuildCommonWithBudget(input, "en", 1_000_000)
+	if !bigWin.FullDiff || len(bigWin.FoldedFiles) != 0 {
+		t.Fatalf("expected 1M window to keep full diff, FullDiff=%v folded=%v", bigWin.FullDiff, bigWin.FoldedFiles)
+	}
+	if strings.Contains(bigWin.Change, "[large diff omitted") {
+		t.Fatal("1M window unexpectedly folded diff")
+	}
+}
