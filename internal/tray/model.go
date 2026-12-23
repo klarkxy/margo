@@ -46,6 +46,7 @@ type Client interface {
 	StopBatchRetry(context.Context, string) (engine.BatchProgress, error)
 	WatchRepos(context.Context) (api.WatchInventory, error)
 	RefreshWatch(context.Context) (api.WatchRefresh, error)
+	AcceptRepoInvitation(context.Context, string) (api.AcceptInvitationResult, error)
 	PreviewWatch(context.Context, store.Config, string) (api.WatchPreview, error)
 	Status(ctx context.Context) (api.Status, error)
 	PRs(ctx context.Context) ([]engine.PRView, error)
@@ -291,8 +292,9 @@ type Model struct {
 	attemptNotificationsReady bool
 	draftNotificationAttempts map[string]engine.AttemptView
 
-	setup  firstRunState
-	ghAuth gitHubAuthUIState
+	setup       firstRunState
+	ghAuth      gitHubAuthUIState
+	inviteState repoInviteUIState
 
 	SelectedRepo   string
 	SelectedNumber int
