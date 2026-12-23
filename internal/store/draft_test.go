@@ -1,6 +1,8 @@
 package store
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -56,5 +58,31 @@ func TestDraftIsIncomplete(t *testing.T) {
 		if !tc.draft.IsIncomplete() {
 			t.Fatalf("%s: expected IsIncomplete() == true", tc.name)
 		}
+	}
+}
+
+func TestDraftWarningsPersistAndSummarize(t *testing.T) {
+	warn := "reviewer-g1 reached context window limit and wrapped up early; review coverage may be incomplete."
+	draft := Draft{
+		ID:       "d-warn",
+		Warnings: []string{warn},
+	}
+	sum := SummarizeDraft(draft, false)
+	if len(sum.Warnings) != 1 || sum.Warnings[0] != warn {
+		t.Fatalf("SummarizeDraft warnings = %#v, want [%q]", sum.Warnings, warn)
+	}
+	raw, err := json.Marshal(draft)
+	if err != nil {
+		t.Fatalf("marshal draft: %v", err)
+	}
+	if !strings.Contains(string(raw), `"warnings"`) {
+		t.Fatalf("draft json missing warnings: %s", raw)
+	}
+	emptyRaw, err := json.Marshal(Draft{ID: "d-clean"})
+	if err != nil {
+		t.Fatalf("marshal empty draft: %v", err)
+	}
+	if strings.Contains(string(emptyRaw), `"warnings"`) {
+		t.Fatalf("clean draft json should omit warnings: %s", emptyRaw)
 	}
 }

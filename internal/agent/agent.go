@@ -43,6 +43,7 @@ type RunConfig struct {
 	ContextWindow   int
 	ToolOutputCap   int
 	IdleTimeout     time.Duration
+	RemainingTime   func() (remaining time.Duration, total time.Duration, ok bool)
 	History         []llm.Message
 	Resume          *TurnCheckpoint
 	OnCheckpoint    func(TurnCheckpoint)
@@ -57,10 +58,38 @@ type Logger interface {
 	Log(kind string, value any)
 }
 
+// StopReason identifies which budget or loop limit forced the agent to wrap up.
+type StopReason string
+
+const (
+	StopReasonNone          StopReason = ""
+	StopReasonTurns         StopReason = "turns"
+	StopReasonTokens        StopReason = "tokens"
+	StopReasonContextWindow StopReason = "context_window"
+	StopReasonDeadline      StopReason = "deadline"
+)
+
+// Description returns a short human-readable label for a StopReason.
+func (r StopReason) Description() string {
+	switch r {
+	case StopReasonTurns:
+		return "turn limit"
+	case StopReasonTokens:
+		return "token budget"
+	case StopReasonContextWindow:
+		return "context window limit"
+	case StopReasonDeadline:
+		return "time deadline"
+	default:
+		return string(r)
+	}
+}
+
 type Stats struct {
 	Turns              int            `json:"turns"`
 	ToolCalls          map[string]int `json:"tool_calls"`
 	LimitReminderFired bool           `json:"limit_reminder_fired"`
+	StopReason         StopReason     `json:"stop_reason,omitempty"`
 	FormatRetries      int            `json:"format_retries"`
 	Failed             bool           `json:"failed"`
 }
@@ -100,6 +129,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	var deltaUsage llm.Usage
 	var priorUsage llm.Usage
 	stats := Stats{ToolCalls: map[string]int{}}
+	streaks := newToolFailureStreak(nil)
 	limitReminderUsed := false
 	limitReminderActive := false
 	startTurn := 1
@@ -112,7 +142,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			stats.ToolCalls[k] = v
 		}
 		stats.LimitReminderFired = cfg.Resume.LimitReminderFired
+		stats.StopReason = cfg.Resume.StopReason
 		stats.FormatRetries = cfg.Resume.FormatRetries
+		streaks = newToolFailureStreak(cfg.Resume.ToolFailureStreaks)
 		limitReminderUsed = cfg.Resume.LimitReminderUsed
 		limitReminderActive = cfg.Resume.LimitReminderActive
 		startTurn = cfg.Resume.CompletedTurns + 1
@@ -149,6 +181,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			messages,
 			cumulativeUsage(),
 			stats,
+			streaks.clone(),
 			limitReminderUsed,
 			limitReminderActive,
 		)
@@ -158,10 +191,16 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	var slowest time.Duration
 	for turn := startTurn; ; turn++ {
 		if turn > cfg.MaxTurns {
+			if stats.StopReason == StopReasonNone {
+				stats.StopReason = StopReasonTurns
+			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without a final reply")
 		}
 		cum := cumulativeUsage()
 		if cfg.MaxTokens > 0 && cum.Total() >= cfg.MaxTokens && !limitReminderActive {
+			if stats.StopReason == StopReasonNone {
+				stats.StopReason = StopReasonTokens
+			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached token limit without a final reply")
 		}
 		turnToolChoice := cfg.ToolChoice
@@ -197,6 +236,15 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			slowest = elapsed
 		}
 		if err != nil {
+			if stats.StopReason == StopReasonNone {
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					stats.StopReason = StopReasonDeadline
+				} else if cfg.RemainingTime != nil {
+					if rem, _, ok := cfg.RemainingTime(); ok && rem <= 0 {
+						stats.StopReason = StopReasonDeadline
+					}
+				}
+			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
 		}
 		fireFirstResp()
@@ -249,19 +297,35 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		for _, call := range calls {
 			stats.ToolCalls[call.Name]++
 		}
-		results := executeCalls(ctx, cfg, messages, calls)
+		results := executeCallsWithStreaks(ctx, cfg, messages, calls, streaks)
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
 		turnsLeft := cfg.MaxTurns - turn
 		cumAfter := cumulativeUsage()
 		tokenNear := cfg.MaxTokens > 0 && float64(cumAfter.Total()) >= 0.9*float64(cfg.MaxTokens)
 		contextNear := cfg.ContextWindow > 0 && float64(lastPromptTokens) >= 0.9*float64(cfg.ContextWindow)
 		timeNear := false
-		if hasDeadline {
+		if cfg.RemainingTime != nil {
+			if rem, total, ok := cfg.RemainingTime(); ok {
+				timeNear = rem <= max(total/5, 2*slowest)
+			}
+		} else if hasDeadline {
 			timeNear = time.Until(deadline) <= max(totalTime/5, 2*slowest)
 		}
-		if !limitReminderUsed && (turnsLeft <= 2 || tokenNear || contextNear || timeNear) {
+		var limitReason StopReason
+		switch {
+		case timeNear:
+			limitReason = StopReasonDeadline
+		case contextNear:
+			limitReason = StopReasonContextWindow
+		case tokenNear:
+			limitReason = StopReasonTokens
+		case turnsLeft <= 2:
+			limitReason = StopReasonTurns
+		}
+		if !limitReminderUsed && limitReason != StopReasonNone {
 			limitReminderUsed = true
 			stats.LimitReminderFired = true
+			stats.StopReason = limitReason
 			limitReminderActive = true
 			messages = append(messages, llm.TextMessage("user", "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for."))
 		}
@@ -298,42 +362,91 @@ func toolUses(m llm.Message) []*llm.ToolUse {
 
 const maxParallelToolCalls = readlimit.RoundLimit
 
+type callExecution struct {
+	part             llm.Part
+	normalizedArgs   json.RawMessage
+	exemptFromStreak bool
+}
+
 func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse) []llm.Part {
+	return executeCallsWithStreaks(ctx, cfg, messages, calls, nil)
+}
+
+func executeCallsWithStreaks(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak) []llm.Part {
 	priorReads := collectContextReads(messages)
+	execs := make([]callExecution, len(calls))
 	results := make([]llm.Part, len(calls))
 	ctx = readlimit.WithLimit(ctx, maxParallelToolCalls)
 	scheduleCalls(cfg.Tools, calls, func(i int) {
 		if err := ctx.Err(); err != nil {
-			results[i] = toolResultPart(*calls[i], err.Error(), true)
+			execs[i] = callExecution{part: toolResultPart(*calls[i], err.Error(), true), exemptFromStreak: true}
 			return
 		}
-		results[i] = executeOne(ctx, cfg, calls[i])
+		execs[i] = executeOneResult(ctx, cfg, calls[i])
 	})
+	toolSucceeded := map[string]bool{}
+	toolFailed := map[string]bool{}
 	for i, call := range calls {
-		if results[i].ToolResult != nil && !results[i].ToolResult.IsError {
-			results[i].ToolResult.Content, priorReads = dedupAndRecordCallResult(call, results[i].ToolResult.Content, priorReads)
+		if len(execs[i].normalizedArgs) > 0 {
+			call.Args = execs[i].normalizedArgs
 		}
+		part := execs[i].part
+		if part.ToolResult == nil {
+			continue
+		}
+		if !part.ToolResult.IsError {
+			toolSucceeded[call.Name] = true
+		} else if !execs[i].exemptFromStreak {
+			toolFailed[call.Name] = true
+		}
+	}
+	roundCounts := map[string]int{}
+	if streaks != nil {
+		for name := range toolSucceeded {
+			streaks.reset(name)
+		}
+		for name := range toolFailed {
+			if !toolSucceeded[name] {
+				roundCounts[name] = streaks.record(name)
+			}
+		}
+	}
+	for i, call := range calls {
+		part := execs[i].part
+		if part.ToolResult != nil {
+			if !part.ToolResult.IsError {
+				part.ToolResult.Content, priorReads = dedupAndRecordCallResult(call, part.ToolResult.Content, priorReads)
+			} else if count, ok := roundCounts[call.Name]; ok && !execs[i].exemptFromStreak {
+				part.ToolResult.Content = formatFailureEscalation(call.Name, count, part.ToolResult.Content)
+			}
+		}
+		results[i] = part
 	}
 	return results
 }
 
-func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm.Part) {
+func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) llm.Part {
+	return executeOneResult(ctx, cfg, call).part
+}
+
+func executeOneResult(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (res callExecution) {
 	tool := findTool(cfg.Tools, call.Name)
 	if tool == nil {
-		return toolResultPart(*call, "unknown tool: "+call.Name, true)
+		return callExecution{part: toolResultPart(*call, "unknown tool: "+call.Name, true)}
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			part = toolResultPart(*call, fmt.Sprintf("tool panic: %v", r), true)
+			res = callExecution{part: toolResultPart(*call, fmt.Sprintf("tool panic: %v", r), true)}
 		}
 	}()
-	if err := structured.Validate(call.Args, tool.Schema()); err != nil {
-		return toolResultPart(*call, fmt.Sprintf("invalid arguments: %v", err), true)
+	args, err := structured.NormalizeToolArgs(call.Args, tool.Schema())
+	if err != nil {
+		return callExecution{part: toolResultPart(*call, fmt.Sprintf("invalid arguments: %v", err), true)}
 	}
 	if call.Name != "read_files" {
 		release, err := readlimit.Acquire(ctx)
 		if err != nil {
-			return toolResultPart(*call, err.Error(), true)
+			return callExecution{part: toolResultPart(*call, err.Error(), true), exemptFromStreak: ctx.Err() != nil}
 		}
 		ctx, release = readlimit.Bind(ctx, release)
 		defer release()
@@ -341,23 +454,33 @@ func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm
 	started := time.Now()
 	var page ReadPage
 	var out string
-	var err error
 	if store, ok := tool.(*OutputStore); ok {
-		out, err = store.readPage(ctx, call.Args, cfg.outputLimit(), &page)
+		out, err = store.readPage(ctx, args, cfg.outputLimit(), &page)
 	} else {
-		out, err = tool.Call(ctx, call.Args)
+		out, err = tool.Call(ctx, args)
 	}
 	perf.JobFrom(ctx).AddTool(time.Since(started))
 	if err != nil {
-		return toolResultPart(*call, err.Error(), true)
+		return callExecution{
+			part:             toolResultPart(*call, err.Error(), true),
+			normalizedArgs:   args,
+			exemptFromStreak: ctx.Err() != nil || isExploratoryNotFoundError(err),
+		}
 	}
 	if err := ctx.Err(); err != nil {
-		return toolResultPart(*call, err.Error(), true)
+		return callExecution{part: toolResultPart(*call, err.Error(), true), normalizedArgs: args, exemptFromStreak: true}
 	}
 	if cfg.OnReadPage != nil && len(page.Windows) > 0 {
 		cfg.OnReadPage(page)
 	}
-	return modelOutput(ctx, cfg, call, out)
+	normalizedCall := *call
+	normalizedCall.Args = args
+	part := modelOutput(ctx, cfg, &normalizedCall, out)
+	return callExecution{
+		part:             part,
+		normalizedArgs:   args,
+		exemptFromStreak: ctx.Err() != nil,
+	}
 }
 
 func toolResultPart(call llm.ToolUse, content string, isError bool) llm.Part {

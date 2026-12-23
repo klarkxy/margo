@@ -3,6 +3,8 @@ package structured
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 )
 
@@ -79,11 +81,11 @@ func validateValue(value any, schema any, path string) error {
 				return fmt.Errorf("%s must be a string", path)
 			}
 		case "integer":
-			n, ok := value.(float64)
-			if !ok || n != float64(int64(n)) {
+			n, ok := asInt64(value)
+			if !ok {
 				return fmt.Errorf("%s must be an integer", path)
 			}
-			if min, ok := m["minimum"].(float64); ok && n < min {
+			if min, ok := m["minimum"].(float64); ok && belowMinInt64(n, min) {
 				return fmt.Errorf("%s must be at least %v", path, trimNumber(min))
 			}
 		case "boolean":
@@ -112,4 +114,41 @@ func stringSlice(v any) []string {
 func trimNumber(n float64) string {
 	s := fmt.Sprintf("%v", n)
 	return strings.TrimSuffix(s, ".0")
+}
+
+func asInt64(value any) (int64, bool) {
+	switch v := value.(type) {
+	case int64:
+		return v, true
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v != float64(int64(v)) {
+			return 0, false
+		}
+		return int64(v), true
+	case json.Number:
+		s := string(v)
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return n, true
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f != float64(int64(f)) {
+			return 0, false
+		}
+		return int64(f), true
+	default:
+		return 0, false
+	}
+}
+
+func belowMinInt64(n int64, min float64) bool {
+	if math.IsNaN(min) || math.IsInf(min, -1) {
+		return false
+	}
+	if math.IsInf(min, 1) {
+		return true
+	}
+	if min == math.Trunc(min) && min >= math.MinInt64 && min < float64(math.MaxInt64) {
+		return n < int64(min)
+	}
+	return float64(n) < min
 }

@@ -18,6 +18,8 @@ type TurnCheckpoint struct {
 	LimitReminderUsed   bool           `json:"limit_reminder_used,omitempty"`
 	LimitReminderActive bool           `json:"limit_reminder_active,omitempty"`
 	LimitReminderFired  bool           `json:"limit_reminder_fired,omitempty"`
+	StopReason          StopReason     `json:"stop_reason,omitempty"`
+	ToolFailureStreaks  map[string]int `json:"tool_failure_streaks,omitempty"`
 	FormatRetries       int            `json:"format_retries,omitempty"`
 }
 
@@ -92,6 +94,7 @@ func buildTurnCheckpoint(
 	messages []llm.Message,
 	cumulativeUsage llm.Usage,
 	stats Stats,
+	toolFailureStreaks map[string]int,
 	limitReminderUsed bool,
 	limitReminderActive bool,
 ) TurnCheckpoint {
@@ -107,6 +110,8 @@ func buildTurnCheckpoint(
 		LimitReminderUsed:   limitReminderUsed,
 		LimitReminderActive: limitReminderActive,
 		LimitReminderFired:  stats.LimitReminderFired,
+		StopReason:          stats.StopReason,
+		ToolFailureStreaks:  maps.Clone(toolFailureStreaks),
 		FormatRetries:       stats.FormatRetries,
 	}
 }
