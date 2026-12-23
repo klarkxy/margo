@@ -293,6 +293,9 @@ func findDebugArtifactFiles(dir string) []string {
 	return files
 }
 
+// isDebugArtifactFile reports whether name is a verbose debug artifact pruned
+// by MaxDebugRuns. Compact run summaries (usage.json, manifest.json,
+// metrics.json) are intentionally excluded so they are retained until KeepDays.
 func isDebugArtifactFile(name string) bool {
 	if strings.HasSuffix(name, ".jsonl") {
 		return true
