@@ -87,9 +87,9 @@ func TestUIFindingsVerdictAndScope(t *testing.T) {
 			Direction: "把发布范围与模型建议分开，并保留原有动作条件与解释。",
 		}
 		d.Findings = []finding.Finding{
-			{ID: "b", Kind: finding.KindBug, Severity: finding.SeverityHigh, Title: "切换后旧请求覆盖当前草稿", Path: "internal/tray/model.go", StartLine: 983, EndLine: 991},
+			{ID: "b", Kind: finding.KindBug, Severity: finding.SeverityError, Title: "切换后旧请求覆盖当前草稿", Path: "internal/tray/model.go", StartLine: 983, EndLine: 991},
 			{ID: "s", Kind: finding.KindSecurity, Severity: finding.SeverityCritical, Title: "未校验回执来源", Path: "internal/tray/view.go", StartLine: 218, EndLine: 223},
-			{ID: "i", Kind: finding.KindInvestigate, Severity: finding.SeverityLow, Title: "确认慢速连接下的超时策略", Path: "internal/api/client.go", StartLine: 77, EndLine: 80},
+			{ID: "i", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning, Title: "确认慢速连接下的超时策略", Path: "internal/api/client.go", StartLine: 77, EndLine: 80},
 		}
 		run := testAttempt("run-7", repo, 7, state.OutcomeSucceeded)
 		run.Trigger = policy.TriggerManual
@@ -225,7 +225,7 @@ func TestUIFindingsVerdictAndScope(t *testing.T) {
 		d.HeadSHA = "abcdef123456"
 		d.Assessment = &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "只有待核实项，没有必改问题。"}
 		d.Findings = []finding.Finding{
-			{ID: "i1", Kind: finding.KindInvestigate, Severity: finding.SeverityMedium, Title: "确认慢速连接下的超时策略", Path: "internal/api/client.go", StartLine: 77, EndLine: 80},
+			{ID: "i1", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning, Title: "确认慢速连接下的超时策略", Path: "internal/api/client.go", StartLine: 77, EndLine: 80},
 		}
 		m, _ := t04FindingsFixture(t, []store.Draft{d}, []engine.PRView{t04PRFor(d)}, nil)
 		m.Select(repo, 7)
@@ -317,13 +317,13 @@ func TestUIFindingsVerdictAndScope(t *testing.T) {
 		d1.Number, d1.Title, d1.HeadSHA = 7, "first draft", "aaa1111"
 		d1.Assessment = &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "第一份草稿。"}
 		d1.Findings = []finding.Finding{
-			{ID: "shared", Kind: finding.KindBug, Severity: finding.SeverityHigh, Title: "共享意见一", Path: "a.go", StartLine: 1, EndLine: 2, Scenario: "场景一说明"},
+			{ID: "shared", Kind: finding.KindBug, Severity: finding.SeverityError, Title: "共享意见一", Path: "a.go", StartLine: 1, EndLine: 2, Scenario: "场景一说明"},
 		}
 		d2 := draft("t04-two")
 		d2.Number, d2.Title, d2.HeadSHA = 8, "second draft", "bbb2222"
 		d2.Assessment = &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "第二份草稿。"}
 		d2.Findings = []finding.Finding{
-			{ID: "shared", Kind: finding.KindBug, Severity: finding.SeverityHigh, Title: "共享意见二", Path: "b.go", StartLine: 3, EndLine: 4, Scenario: "场景二说明"},
+			{ID: "shared", Kind: finding.KindBug, Severity: finding.SeverityError, Title: "共享意见二", Path: "b.go", StartLine: 3, EndLine: 4, Scenario: "场景二说明"},
 		}
 		m, _ := t04FindingsFixture(t, []store.Draft{d1, d2}, []engine.PRView{t04PRFor(d1), t04PRFor(d2)}, nil)
 		m.Select(repo, 7)

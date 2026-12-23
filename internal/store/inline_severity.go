@@ -8,16 +8,26 @@ import (
 
 const (
 	InlineMinSeverityCritical = string(finding.SeverityCritical)
-	InlineMinSeverityHigh     = string(finding.SeverityHigh)
-	InlineMinSeverityMedium   = string(finding.SeverityMedium)
-	InlineMinSeverityLow      = string(finding.SeverityLow)
+	InlineMinSeverityError    = string(finding.SeverityError)
+	InlineMinSeverityWarning  = string(finding.SeverityWarning)
 	InlineMinSeverityInfo     = string(finding.SeverityInfo)
-	DefaultInlineMinSeverity  = InlineMinSeverityLow
+	DefaultInlineMinSeverity  = InlineMinSeverityWarning
 )
 
-// ValidInlineMinSeverity reports whether value names a severity level.
+// ValidInlineMinSeverity reports whether value names a canonical severity level.
 func ValidInlineMinSeverity(value string) bool {
 	return finding.Severity(value).Valid()
+}
+
+func normalizeLegacyInlineMinSeverity(value string) string {
+	if value == "" {
+		return ""
+	}
+	canonical := string(finding.Severity(value).Canonical())
+	if ValidInlineMinSeverity(canonical) {
+		return canonical
+	}
+	return value
 }
 
 // inlineMinSeverityLayer is one candidate source for inline_min_severity, in
@@ -44,8 +54,8 @@ func inlineMinSeverityLayers(cfg Config, repo *RepoConfig, repoExplainLabel stri
 
 func resolveInlineMinSeverity(cfg Config, repo *RepoConfig, repoExplainLabel string) (string, string, string) {
 	for _, layer := range inlineMinSeverityLayers(cfg, repo, repoExplainLabel) {
-		if ValidInlineMinSeverity(layer.value) {
-			return layer.value, layer.source, layer.explicit
+		if value := normalizeLegacyInlineMinSeverity(layer.value); ValidInlineMinSeverity(value) {
+			return value, layer.source, value
 		}
 	}
 	return DefaultInlineMinSeverity, "default", ""
@@ -70,8 +80,8 @@ func DraftInlineMinSeverity(d Draft, cfg Config) string {
 		}
 		return InlineMinSeverityInfo
 	}
-	if ValidInlineMinSeverity(d.InlineMinSeverity) {
-		return d.InlineMinSeverity
+	if value := normalizeLegacyInlineMinSeverity(d.InlineMinSeverity); ValidInlineMinSeverity(value) {
+		return value
 	}
 	return InlineMinSeverityFor(cfg, FindRepo(cfg, d.Owner+"/"+d.Repo))
 }
@@ -86,25 +96,29 @@ func (d Draft) RenderedInlineMinSeverity() string {
 		}
 		return InlineMinSeverityInfo
 	}
-	if ValidInlineMinSeverity(d.InlineMinSeverity) {
-		return d.InlineMinSeverity
+	if value := normalizeLegacyInlineMinSeverity(d.InlineMinSeverity); ValidInlineMinSeverity(value) {
+		return value
 	}
 	return DefaultInlineMinSeverity
 }
 
 func snapshotInlineMinSeverity(d Draft) string {
-	if d.Posted != nil && ValidInlineMinSeverity(d.Posted.InlineMinSeverity) {
-		return d.Posted.InlineMinSeverity
+	if d.Posted != nil {
+		if value := normalizeLegacyInlineMinSeverity(d.Posted.InlineMinSeverity); ValidInlineMinSeverity(value) {
+			return value
+		}
 	}
-	if d.PublishIntent != nil && ValidInlineMinSeverity(d.PublishIntent.InlineMinSeverity) {
-		return d.PublishIntent.InlineMinSeverity
+	if d.PublishIntent != nil {
+		if value := normalizeLegacyInlineMinSeverity(d.PublishIntent.InlineMinSeverity); ValidInlineMinSeverity(value) {
+			return value
+		}
 	}
 	return ""
 }
 
 func validateInlineMinSeverity(value, field string) error {
 	if value != "" && !ValidInlineMinSeverity(value) {
-		return fmt.Errorf("%s: invalid inline_min_severity %q (must be %s, %s, %s, %s, or %s)", field, value, InlineMinSeverityCritical, InlineMinSeverityHigh, InlineMinSeverityMedium, InlineMinSeverityLow, InlineMinSeverityInfo)
+		return fmt.Errorf("%s: invalid inline_min_severity %q (must be %s, %s, %s, or %s)", field, value, InlineMinSeverityCritical, InlineMinSeverityError, InlineMinSeverityWarning, InlineMinSeverityInfo)
 	}
 	return nil
 }

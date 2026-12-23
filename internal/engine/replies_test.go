@@ -161,7 +161,7 @@ func seedReplyPR(t *testing.T, h *harness, i, n int) {
 	d := store.Draft{ID: fmt.Sprintf("d-%d-%d", i, n), Owner: "o", Repo: name, Number: n, Status: store.DraftPosted, Posted: &store.PostRecord{ReviewID: int64(n), PublisherID: 9, RootCommentIDs: map[string]int64{}}}
 	doc := state.PRDoc{Key: k, Repo: repo, Number: n, Tracked: true}
 	for j := range 2 {
-		f := finding.Finding{ID: fmt.Sprintf("f%d", j), Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityHigh, Kind: finding.KindBug}
+		f := finding.Finding{ID: fmt.Sprintf("f%d", j), Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityError, Kind: finding.KindBug}
 		root := int64(n*2 + j)
 		d.Posted.RootCommentIDs[f.ID] = root
 		d.Findings = append(d.Findings, f)

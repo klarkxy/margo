@@ -746,15 +746,13 @@ func (m *Model) assessmentCard(c *ui.Context, draft store.Draft) {
 }
 
 func (m *Model) severityText(severity finding.Severity) string {
-	switch severity {
+	switch severity.Canonical() {
 	case finding.SeverityCritical:
 		return m.Text("severityCritical")
-	case finding.SeverityHigh:
-		return m.Text("severityHigh")
-	case finding.SeverityMedium:
-		return m.Text("severityMedium")
-	case finding.SeverityLow:
-		return m.Text("severityLow")
+	case finding.SeverityError:
+		return m.Text("severityError")
+	case finding.SeverityWarning:
+		return m.Text("severityWarning")
 	case finding.SeverityInfo:
 		return m.Text("severityInfo")
 	default:

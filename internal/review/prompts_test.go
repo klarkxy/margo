@@ -28,7 +28,7 @@ func testInput() *source.ReviewInput {
 
 func TestReviewerAndSurveyPrefixesAreByteIdentical(t *testing.T) {
 	input := testInput()
-	known := finding.Finding{ID: "known", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 1, EndLine: 1, Title: "known"}
+	known := finding.Finding{ID: "known", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "x.go", StartLine: 1, EndLine: 1, Title: "known"}
 	input.Known = []finding.Finding{known}
 	input.Prior = []source.PriorFinding{{Finding: known, Replies: []source.ThreadReply{{Author: "alice", Body: "maybe fixed"}}}}
 	common := BuildCommon(input, "zh")

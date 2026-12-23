@@ -90,7 +90,7 @@ func buildFixtureDB(t *testing.T) string {
 
 	insertFinding := func(repo string, number int, id, status string, commentID int64, postedDraft, head string, updatedAt time.Time, reviewID int64) {
 		t.Helper()
-		findingJSON, err := json.Marshal(finding.Finding{ID: id, Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 1, EndLine: 2, Title: "t", Scenario: "s", Evidence: []finding.Ref{}, Status: "open"})
+		findingJSON, err := json.Marshal(finding.Finding{ID: id, Kind: finding.KindBug, Severity: finding.SeverityError, Path: "x.go", StartLine: 1, EndLine: 2, Title: "t", Scenario: "s", Evidence: []finding.Ref{}, Status: "open"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -310,7 +310,7 @@ func TestImportPRDocs(t *testing.T) {
 	if !f1.UpdatedAt.Equal(base.Add(4 * time.Hour)) {
 		t.Errorf("f1 updated at = %v, want %v", f1.UpdatedAt, base.Add(4*time.Hour))
 	}
-	if f1.Finding.Severity != finding.SeverityHigh || f1.Finding.Path != "x.go" {
+	if f1.Finding.Severity != finding.SeverityError || f1.Finding.Path != "x.go" {
 		t.Errorf("f1 finding = %#v", f1.Finding)
 	}
 

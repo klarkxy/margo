@@ -26,22 +26,20 @@ func TestIncompleteDirectionsInMarkdownAndTerminal(t *testing.T) {
 
 func TestSortFindingsOrdersBySeverityRank(t *testing.T) {
 	findings := []finding.Finding{
-		{Severity: finding.SeverityLow, Path: "z.go", StartLine: 1},
+		{Severity: finding.SeverityWarning, Path: "z.go", StartLine: 20},
 		{Severity: finding.SeverityCritical, Path: "z.go", StartLine: 1},
-		{Severity: finding.SeverityMedium, Path: "z.go", StartLine: 20},
-		{Severity: finding.SeverityHigh, Path: "z.go", StartLine: 1},
+		{Severity: finding.SeverityError, Path: "z.go", StartLine: 1},
 		{Severity: finding.SeverityInfo, Path: "z.go", StartLine: 1},
-		{Severity: finding.SeverityMedium, Path: "a.go", StartLine: 1},
-		{Severity: finding.SeverityMedium, Path: "z.go", StartLine: 10},
+		{Severity: finding.SeverityWarning, Path: "a.go", StartLine: 1},
+		{Severity: finding.SeverityWarning, Path: "z.go", StartLine: 10},
 	}
 	SortFindings(findings)
 	want := []finding.Severity{
 		finding.SeverityCritical,
-		finding.SeverityHigh,
-		finding.SeverityMedium,
-		finding.SeverityMedium,
-		finding.SeverityMedium,
-		finding.SeverityLow,
+		finding.SeverityError,
+		finding.SeverityWarning,
+		finding.SeverityWarning,
+		finding.SeverityWarning,
 		finding.SeverityInfo,
 	}
 	for i, severity := range want {

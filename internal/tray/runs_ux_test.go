@@ -655,8 +655,8 @@ func TestWorkbenchShotsRunsHumanUX(t *testing.T) {
 	dVerify.Title = prVerify.Title
 	dVerify.HeadSHA = prVerify.Head
 	dVerify.Findings = []finding.Finding{
-		{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "plugin.go", StartLine: 10, EndLine: 14, Title: "Handle empty payload without panicking"},
-		{ID: "f2", Kind: finding.KindInvestigate, Severity: finding.SeverityLow, Path: "plugin.go", StartLine: 40, EndLine: 45, Title: "Confirm timeout fallback"},
+		{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "plugin.go", StartLine: 10, EndLine: 14, Title: "Handle empty payload without panicking"},
+		{ID: "f2", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning, Path: "plugin.go", StartLine: 40, EndLine: 45, Title: "Confirm timeout fallback"},
 	}
 	dOld := draft("margo-888-1111111-1")
 	dOld.Owner, dOld.Repo, dOld.Number = "klarkxy", "margo", 888
@@ -664,8 +664,8 @@ func TestWorkbenchShotsRunsHumanUX(t *testing.T) {
 	dOld.Status = store.DraftOpen
 	dOld.CreatedAt = aOldDone.FinishedAt
 	dOld.Findings = []finding.Finding{
-		{ID: "o1", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "a.go", StartLine: 1, EndLine: 2, Title: "Old finding 1"},
-		{ID: "o2", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "b.go", StartLine: 3, EndLine: 4, Title: "Old finding 2"},
+		{ID: "o1", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "a.go", StartLine: 1, EndLine: 2, Title: "Old finding 1"},
+		{ID: "o2", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "b.go", StartLine: 3, EndLine: 4, Title: "Old finding 2"},
 	}
 
 	hist1 := testAttempt("hist-101-1", "klarkxy/dsh-plugins", 101, state.OutcomeSucceeded)

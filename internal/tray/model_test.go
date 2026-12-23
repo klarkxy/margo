@@ -2378,7 +2378,7 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	d.Findings[0].Path = "internal/tray/view.go"
 	d.Findings[0].StartLine = 10
 	d.Findings[0].EndLine = 25
-	d.Findings[0].Severity = finding.SeverityHigh
+	d.Findings[0].Severity = finding.SeverityError
 	d.Findings[0].Scenario = "When user clicks publish twice"
 	d.Findings[0].Evidence = []finding.Ref{{Path: "internal/tray/view.go", StartLine: 12, EndLine: 18, Note: "missing guard"}}
 	d.Findings[0].Example = "if busy { return }"

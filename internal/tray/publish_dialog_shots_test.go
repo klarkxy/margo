@@ -87,9 +87,9 @@ func publishShotFixture(t *testing.T, lang string, opts publishShotOptions) (*Mo
 	d.Owner, d.Repo, d.Number, d.HeadSHA = "klarkxy", "margo", 154, "32cca84f9a1b"
 	d.Title = long.title
 	d.Findings = []finding.Finding{
-		{ID: "race", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: long.title, Scenario: long.summary},
-		{ID: "cache", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: long.direction},
-		{ID: "timeout", Kind: finding.KindInvestigate, Severity: finding.SeverityLow, Path: "internal/api/client.go", StartLine: 77, EndLine: 80, Title: long.provider},
+		{ID: "race", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: long.title, Scenario: long.summary},
+		{ID: "cache", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: long.direction},
+		{ID: "timeout", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning, Path: "internal/api/client.go", StartLine: 77, EndLine: 80, Title: long.provider},
 	}
 	other := draft("draft-other")
 	other.Owner, other.Repo, other.Number = "klarkxy", "margo", 151

@@ -175,7 +175,7 @@ func TestFastPathSingleGroupPropagatesAndCheckpointsAssessment(t *testing.T) {
 		Base:    "base",
 		Head:    "head",
 		Diff:    &diff.Set{Files: []*diff.File{file}},
-		Prior:   []source.PriorFinding{{Finding: finding.Finding{ID: "p1", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "x.go", StartLine: 1, EndLine: 1, Title: "old"}}},
+		Prior:   []source.PriorFinding{{Finding: finding.Finding{ID: "p1", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "x.go", StartLine: 1, EndLine: 1, Title: "old"}}},
 	}
 	cpStore := NewCheckpointStore(t.TempDir())
 	failRecheck := true

@@ -19,9 +19,8 @@ Use `bug` or `security` only when the evidence demonstrates the failure: for exa
 Severity:
 
 - `critical`: data loss or silent corruption, exposure of secrets or an exploitable security hole, or a crash or outage on a main path for ordinary input.
-- `high`: a main feature fails or produces wrong results for ordinary input, without data loss.
-- `medium`: wrong behavior under realistic but less common conditions, such as concurrency, a specific configuration, or an error path, or a failure users will notice but can recover from.
-- `low`: wrong behavior limited to edge cases, or minor impact with an easy workaround.
+- `error`: a main feature fails or produces wrong results for ordinary input, without data loss.
+- `warning`: wrong behavior under realistic edge cases, concurrency, a specific configuration, or an error path, or a non-blocking failure users can recover from or work around.
 - `info`: a real but negligible defect, such as documentation or a comment that contradicts the code, a misleading message, or a test that no longer checks what it claims.
 
 A clear violation of an explicit rule from the "Repository rules" section is a finding when the rule applies to the changed path. Quote the rule in the evidence note.
@@ -68,7 +67,7 @@ Illustrative example of a well-formed finding, unrelated to the current change:
 ```json
 {
   "kind": "bug",
-  "severity": "low",
+  "severity": "warning",
   "path": "server/list.go",
   "start_line": 42,
   "end_line": 43,

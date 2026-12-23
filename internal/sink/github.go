@@ -164,7 +164,7 @@ func stricterVerdict(a, b string) string {
 }
 
 func recheckBlocksApproval(r finding.Recheck) bool {
-	return r.Severity.Rank() >= finding.SeverityHigh.Rank() &&
+	return r.Severity.Rank() >= finding.SeverityError.Rank() &&
 		(r.Status == finding.RecheckOpen || r.Status == finding.RecheckUnclear)
 }
 
@@ -177,7 +177,7 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 		if skippedByDropOrKind(f, drop) {
 			continue
 		}
-		if f.Severity.Rank() >= finding.SeverityHigh.Rank() {
+		if f.Severity.Rank() >= finding.SeverityError.Rank() {
 			return VerdictChangesRequested
 		}
 	}
@@ -787,15 +787,13 @@ func headMetadata(sha string) string {
 }
 
 func severityLight(severity finding.Severity) string {
-	switch severity {
+	switch severity.Canonical() {
 	case finding.SeverityCritical:
 		return "🔴"
-	case finding.SeverityHigh:
+	case finding.SeverityError:
 		return "🟠"
-	case finding.SeverityMedium:
+	case finding.SeverityWarning:
 		return "🟡"
-	case finding.SeverityLow:
-		return "🟢"
 	case finding.SeverityInfo:
 		return "🔵"
 	default:
@@ -876,7 +874,7 @@ func renderFinding(f finding.Finding, labels githubLabels, blobBase string, with
 	var b strings.Builder
 	fmt.Fprintf(&b, "<!-- margo %s -->\n", findingMetadata(f))
 	if light := severityLight(f.Severity); light != "" {
-		fmt.Fprintf(&b, "%s [%s] **%s**", light, f.Severity, f.Title)
+		fmt.Fprintf(&b, "%s [%s] **%s**", light, f.Severity.Canonical(), f.Title)
 	} else {
 		fmt.Fprintf(&b, "**%s**", f.Title)
 	}
@@ -923,9 +921,9 @@ func postableInline(f finding.Finding) bool {
 // inlineThreshold is the lowest severity that still earns an inline review
 // comment for this draft. Findings below it are folded into the review summary.
 func inlineThreshold(d store.Draft) finding.Severity {
-	threshold := finding.Severity(d.RenderedInlineMinSeverity())
+	threshold := finding.Severity(d.RenderedInlineMinSeverity()).Canonical()
 	if !threshold.Valid() {
-		return finding.SeverityLow
+		return finding.SeverityWarning
 	}
 	return threshold
 }
@@ -1036,14 +1034,13 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels gi
 func severityBreakdown(findings []finding.Finding) string {
 	order := []finding.Severity{
 		finding.SeverityCritical,
-		finding.SeverityHigh,
-		finding.SeverityMedium,
-		finding.SeverityLow,
+		finding.SeverityError,
+		finding.SeverityWarning,
 		finding.SeverityInfo,
 	}
 	counts := make(map[finding.Severity]int, len(order))
 	for _, f := range findings {
-		counts[f.Severity]++
+		counts[f.Severity.Canonical()]++
 	}
 	parts := make([]string, 0, len(order))
 	for _, sev := range order {

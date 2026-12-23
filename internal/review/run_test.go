@@ -69,7 +69,7 @@ func TestRunPipelineWithFakeModel(t *testing.T) {
 	}
 	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}}
 	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
-	findingArgs := `{"findings":[{"kind":"bug","severity":"low","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"note"}],"example":"example","fix":"fix"}]}`
+	findingArgs := `{"findings":[{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"note"}],"example":"example","fix":"fix"}]}`
 	streamer := &sequenceStreamer{responses: [][]llm.Event{
 		terminalEvents("submit_findings", findingArgs),
 	}}
@@ -107,7 +107,7 @@ func TestRunPipelineWithDebugArtifactsAndBoundedJSONL(t *testing.T) {
 	}
 	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}}
 	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
-	findingArgs := `{"findings":[{"kind":"bug","severity":"low","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"note"}],"example":"example","fix":"fix"}]}`
+	findingArgs := `{"findings":[{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"note"}],"example":"example","fix":"fix"}]}`
 	streamer := &sequenceStreamer{responses: [][]llm.Event{
 		terminalEvents("submit_findings", findingArgs),
 	}}
@@ -185,13 +185,13 @@ func TestRunRedactsFailureErrorSummary(t *testing.T) {
 
 func TestRunKeepsUnverifiedFindings(t *testing.T) {
 	streamer := &sequenceStreamer{responses: [][]llm.Event{
-		terminalEvents("", `{"findings":[{"kind":"investigate","severity":"high","path":"x.go","start_line":1,"end_line":1,"title":"Binary matches may be undercounted","scenario":"The Git output format for binary matches was not verified.","evidence":[]}]}`),
+		terminalEvents("", `{"findings":[{"kind":"investigate","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"Binary matches may be undercounted","scenario":"The Git output format for binary matches was not verified.","evidence":[]}]}`),
 	}}
 	result, err := Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Plan: "groups"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Findings) != 1 || result.Findings[0].Kind != finding.KindInvestigate || result.Findings[0].Severity != finding.SeverityHigh {
+	if len(result.Findings) != 1 || result.Findings[0].Kind != finding.KindInvestigate || result.Findings[0].Severity != finding.SeverityError {
 		t.Fatalf("expected a high-severity investigate finding, got %#v", result.Findings)
 	}
 }
@@ -281,7 +281,7 @@ func (s *surveyRoleStreamer) Stream(ctx context.Context, req llm.Request) iter.S
 			out = directionsJSON(s.planSize)
 		}
 	case strings.Contains(text, "review direction 1"):
-		out = `{"findings":[{"kind":"bug","severity":"low","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[]}]}`
+		out = `{"findings":[{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[]}]}`
 	case strings.Contains(text, "review direction "):
 		out = `{"findings":[]}`
 	}
@@ -738,7 +738,7 @@ func (s *selectiveBlockStreamer) Stream(ctx context.Context, req llm.Request) it
 			yield(llm.Event{}, ctx.Err())
 			return
 		}
-		for _, ev := range terminalEvents("submit_findings", `{"findings":[{"kind":"bug","severity":"low","path":"a/a.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[]}]}`) {
+		for _, ev := range terminalEvents("submit_findings", `{"findings":[{"kind":"bug","severity":"warning","path":"a/a.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[]}]}`) {
 			if !yield(ev, nil) {
 				return
 			}
@@ -1039,7 +1039,7 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 	}
 	for i, status := range want {
 		got := result.Rechecks[i]
-		if got.ID != input.Prior[i].Finding.ID || got.Status != status || got.Severity != finding.SeverityHigh {
+		if got.ID != input.Prior[i].Finding.ID || got.Status != status || got.Severity != finding.SeverityError {
 			t.Errorf("recheck %d: got %#v, want status %q", i, got, status)
 		}
 	}
@@ -1155,7 +1155,7 @@ func TestRecheckAcceptsReadDeduplicatedAgainstSurvey(t *testing.T) {
 }
 
 func findingForTest(id string) finding.Finding {
-	return finding.Finding{ID: id, Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 1, EndLine: 1, Title: "title", Scenario: "scenario"}
+	return finding.Finding{ID: id, Kind: finding.KindBug, Severity: finding.SeverityError, Path: "x.go", StartLine: 1, EndLine: 1, Title: "title", Scenario: "scenario"}
 }
 
 type errorStreamer struct{ err error }
@@ -1175,7 +1175,7 @@ func TestRecheckFailureMarksAllUnclear(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Rechecks) != 1 || result.Rechecks[0].Status != "unclear" || result.Rechecks[0].Severity != finding.SeverityHigh {
+	if len(result.Rechecks) != 1 || result.Rechecks[0].Status != "unclear" || result.Rechecks[0].Severity != finding.SeverityError {
 		t.Fatalf("rechecks %#v", result.Rechecks)
 	}
 	if len(result.Failures) == 0 || result.Failures[len(result.Failures)-1].Agent != "recheck" {
@@ -1195,7 +1195,7 @@ func TestKnownFindingsFilterAfterReview(t *testing.T) {
 	known.StartLine = 1
 	known.EndLine = 1
 	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}, Known: []finding.Finding{known}}
-	args := `{"findings":[{"kind":"bug","severity":"low","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"note"}]}]}`
+	args := `{"findings":[{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"note"}]}]}`
 	streamer := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("submit_findings", args)}}
 	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
 	if err != nil {
@@ -1221,8 +1221,8 @@ func TestDuplicateFindingIDsGetSuffixes(t *testing.T) {
 	file.Hunks = []*diff.Hunk{hunk}
 	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
 	args := `{"findings":[
-		{"kind":"bug","severity":"low","path":"x.go","start_line":1,"end_line":2,"title":"same title","scenario":"one","evidence":[{"path":"x.go","start_line":1,"end_line":2,"note":"one"}]},
-		{"kind":"bug","severity":"low","path":"x.go","start_line":10,"end_line":11,"title":"same title","scenario":"two","evidence":[{"path":"x.go","start_line":10,"end_line":11,"note":"two"}]}
+		{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":2,"title":"same title","scenario":"one","evidence":[{"path":"x.go","start_line":1,"end_line":2,"note":"one"}]},
+		{"kind":"bug","severity":"warning","path":"x.go","start_line":10,"end_line":11,"title":"same title","scenario":"two","evidence":[{"path":"x.go","start_line":10,"end_line":11,"note":"two"}]}
 	]}`
 	streamer := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("submit_findings", args)}}
 	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
@@ -1286,8 +1286,8 @@ func TestAnchorExcludedFilesAreReportedInIncrementalReview(t *testing.T) {
 func TestUniquifyFindingIDsAssignsSuffixesInLineOrder(t *testing.T) {
 	findings := []finding.Finding{
 		{ID: "abc123def456", Kind: finding.KindBug, Severity: finding.SeverityCritical, Path: "x.go", StartLine: 80, EndLine: 82, Title: "same"},
-		{ID: "abc123def456", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "x.go", StartLine: 10, EndLine: 11, Title: "same"},
-		{ID: "abc123def456", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "x.go", StartLine: 40, EndLine: 41, Title: "same"},
+		{ID: "abc123def456", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "x.go", StartLine: 10, EndLine: 11, Title: "same"},
+		{ID: "abc123def456", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "x.go", StartLine: 40, EndLine: 41, Title: "same"},
 	}
 	uniquifyFindingIDs(findings)
 	byLine := map[int]string{}
@@ -1307,8 +1307,8 @@ func TestUniquifyFindingIDsAssignsSuffixesInLineOrder(t *testing.T) {
 
 func TestUniquifyFindingIDsLeavesUniqueIDsAlone(t *testing.T) {
 	findings := []finding.Finding{
-		{ID: "abc123def456", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "x.go", StartLine: 10, EndLine: 11},
-		{ID: "fedcba654321", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "x.go", StartLine: 20, EndLine: 21},
+		{ID: "abc123def456", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "x.go", StartLine: 10, EndLine: 11},
+		{ID: "fedcba654321", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "x.go", StartLine: 20, EndLine: 21},
 	}
 	uniquifyFindingIDs(findings)
 	if findings[0].ID != "abc123def456" || findings[1].ID != "fedcba654321" {

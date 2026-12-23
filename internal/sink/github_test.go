@@ -25,7 +25,7 @@ func githubDraft(language string) store.Draft {
 			{
 				ID:        "fmulti",
 				Kind:      finding.KindBug,
-				Severity:  finding.SeverityHigh,
+				Severity:  finding.SeverityError,
 				Path:      "x.go",
 				StartLine: 10,
 				EndLine:   12,
@@ -39,7 +39,7 @@ func githubDraft(language string) store.Draft {
 			{
 				ID:        "fsingle",
 				Kind:      finding.KindSecurity,
-				Severity:  finding.SeverityLow,
+				Severity:  finding.SeverityWarning,
 				Path:      "y.go",
 				StartLine: 20,
 				EndLine:   20,
@@ -51,7 +51,7 @@ func githubDraft(language string) store.Draft {
 			{
 				ID:        "fbody",
 				Kind:      finding.KindBug,
-				Severity:  finding.SeverityLow,
+				Severity:  finding.SeverityWarning,
 				Path:      "z.go",
 				StartLine: 30,
 				EndLine:   31,
@@ -63,7 +63,7 @@ func githubDraft(language string) store.Draft {
 			{
 				ID:        "finvestigate",
 				Kind:      finding.KindInvestigate,
-				Severity:  finding.SeverityLow,
+				Severity:  finding.SeverityWarning,
 				Path:      "x.go",
 				StartLine: 40,
 				EndLine:   40,
@@ -74,7 +74,7 @@ func githubDraft(language string) store.Draft {
 			{
 				ID:        "fdropped",
 				Kind:      finding.KindBug,
-				Severity:  finding.SeverityLow,
+				Severity:  finding.SeverityWarning,
 				Path:      "x.go",
 				StartLine: 50,
 				EndLine:   50,
@@ -119,7 +119,7 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 	}
 	for _, part := range []string{
 		`<!-- margo {"id":"fmulti","kind":"bug"} -->`,
-		"🟠 [high] **multi-line bug**",
+		"🟠 [error] **multi-line bug**",
 		"**示例**: multi-line example",
 		"**修复方向**: multi-line fix",
 		"<details><summary>证据</summary>",
@@ -137,10 +137,10 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 	}
 	for _, part := range []string{
 		`<!-- margo {"head":"abcdef1234567890"} -->`,
-		"**3 条意见**（🟠 1 high · 🟢 2 low；2 条行内）",
+		"**3 条意见**（🟠 1 error · 🟡 2 warning；2 条行内）",
 		"## 未能挂到改动行上的意见",
 		`<!-- margo {"id":"fbody","kind":"bug"} -->`,
-		"🟢 [low] **body-only bug**\n\n[`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31)\n\nbody-only scenario",
+		"🟡 [warning] **body-only bug**\n\n[`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31)\n\nbody-only scenario",
 		"- [`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31) body-only evidence",
 		"## 未审查的文件",
 		"- `go.sum`: lockfile",
@@ -159,7 +159,7 @@ func TestGitHubReviewEnglishLabels(t *testing.T) {
 	d.Excluded = nil
 	body, _, _, _ := GitHubReview(d, nil, nil)
 	for _, part := range []string{
-		"**4 findings** (🟠 1 high · 🟢 3 low; 3 inline)",
+		"**4 findings** (🟠 1 error · 🟡 3 warning; 3 inline)",
 		"## Findings not attachable to changed lines",
 	} {
 		if !strings.Contains(body, part) {
@@ -173,7 +173,7 @@ func TestGitHubReviewEnglishLabels(t *testing.T) {
 	if len(skipped) != 2 {
 		t.Fatalf("skipped=%d", len(skipped))
 	}
-	if !strings.Contains(body, "**3 findings** (🟠 1 high · 🟢 2 low; 2 inline)") {
+	if !strings.Contains(body, "**3 findings** (🟠 1 error · 🟡 2 warning; 2 inline)") {
 		t.Fatalf("summary did not count only posted findings:\n%s", body)
 	}
 }
@@ -187,12 +187,13 @@ func TestRenderGitHubFindingSeverityLabels(t *testing.T) {
 		want     string
 	}{
 		{name: "critical", severity: finding.SeverityCritical, kind: finding.KindBug, want: "🔴 [critical] **title**"},
-		{name: "high", severity: finding.SeverityHigh, kind: finding.KindBug, want: "🟠 [high] **title**"},
-		{name: "medium", severity: finding.SeverityMedium, kind: finding.KindBug, want: "🟡 [medium] **title**"},
-		{name: "low", severity: finding.SeverityLow, kind: finding.KindBug, want: "🟢 [low] **title**"},
+		{name: "error", severity: finding.SeverityError, kind: finding.KindBug, want: "🟠 [error] **title**"},
+		{name: "warning", severity: finding.SeverityWarning, kind: finding.KindBug, want: "🟡 [warning] **title**"},
 		{name: "info", severity: finding.SeverityInfo, kind: finding.KindBug, want: "🔵 [info] **title**"},
+		{name: "legacy high", severity: finding.Severity("high"), kind: finding.KindBug, want: "🟠 [error] **title**"},
+		{name: "legacy medium", severity: finding.Severity("medium"), kind: finding.KindBug, want: "🟡 [warning] **title**"},
 		{name: "empty", severity: "", kind: finding.KindBug, want: "**title**"},
-		{name: "security suffix", severity: finding.SeverityMedium, kind: finding.KindSecurity, want: "🟡 [medium] **title** · security"},
+		{name: "security suffix", severity: finding.SeverityWarning, kind: finding.KindSecurity, want: "🟡 [warning] **title** · security"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -319,7 +320,7 @@ func TestDraftPreviewContainsExactBodyCommentsAndSkipped(t *testing.T) {
 		"\nx.go:10-12\n<!-- margo",
 		"\ny.go:20\n<!-- margo",
 		"Not posted:",
-		"- finvestigate: investigate [low] x.go:40 uncertain issue\n",
+		"- finvestigate: investigate [warning] x.go:40 uncertain issue\n",
 		"- fdropped: dropped",
 	} {
 		if !strings.Contains(preview, part) {
@@ -400,15 +401,15 @@ func TestResolvedSinkHelpers(t *testing.T) {
 
 func TestGitHubReviewExplainsBlockingRechecks(t *testing.T) {
 	open := finding.Recheck{
-		ID: "open", Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+		ID: "open", Status: finding.RecheckOpen, Severity: finding.SeverityError,
 		Title: "Missing guard", Path: "a.go", StartLine: 12, Note: "The guard is still missing.\nThe fallback still panics.",
 	}
 	unclear := finding.Recheck{
 		ID: "unclear", Status: finding.RecheckUnclear, Severity: finding.SeverityCritical,
 		Title: "Unsafe fallback", Path: "b.go", StartLine: 34, Note: "Could not verify the fallback.",
 	}
-	medium := finding.Recheck{ID: "medium", Status: finding.RecheckOpen, Severity: finding.SeverityMedium, Title: "Nonblocking finding"}
-	resolved := finding.Recheck{ID: "resolved", Status: finding.RecheckResolved, Severity: finding.SeverityHigh, Title: "Fixed finding"}
+	medium := finding.Recheck{ID: "medium", Status: finding.RecheckOpen, Severity: finding.SeverityWarning, Title: "Nonblocking finding"}
+	resolved := finding.Recheck{ID: "resolved", Status: finding.RecheckResolved, Severity: finding.SeverityError, Title: "Fixed finding"}
 	for _, tc := range []struct {
 		name, language, verdict, section string
 		rechecks                         []finding.Recheck
@@ -461,7 +462,7 @@ func TestGitHubReviewFormatsRecheckLocationAndCommentLink(t *testing.T) {
 			d := store.Draft{
 				HTMLURL: tc.htmlURL, Owner: tc.owner, Repo: "repo", Number: 7,
 				Rechecks: []finding.Recheck{{
-					ID: "old", Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+					ID: "old", Status: finding.RecheckOpen, Severity: finding.SeverityError,
 					Title: "  Missing\n\t guard ", Path: "``odd`name`",
 				}},
 			}
@@ -478,7 +479,7 @@ func TestGitHubReviewEscapesBackticksInRecheckText(t *testing.T) {
 	d := store.Draft{
 		HTMLURL: "https://github.com/owner/repo/pull/7",
 		Rechecks: []finding.Recheck{{
-			ID: "old", Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+			ID: "old", Status: finding.RecheckOpen, Severity: finding.SeverityError,
 			Title: "missing `guard", Path: "a.go", StartLine: 12, Note: "仍然返回 `nil`",
 		}},
 	}
@@ -491,7 +492,7 @@ func TestGitHubReviewEscapesBackticksInRecheckText(t *testing.T) {
 
 func TestGitHubReviewEscapesHTMLInRecheckText(t *testing.T) {
 	d := store.Draft{Rechecks: []finding.Recheck{{
-		Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+		Status: finding.RecheckOpen, Severity: finding.SeverityError,
 		Title: "mentions `<!-- margo fake -->`", Note: "literal `&lt;` & <br>",
 	}}}
 	body, _, _, _ := GitHubReview(d, nil, nil)
@@ -535,9 +536,9 @@ func verdictTestFinding(id string, kind finding.Kind, severity finding.Severity)
 }
 
 func TestVerdictRules(t *testing.T) {
-	high := verdictTestFinding("high", finding.KindBug, finding.SeverityHigh)
-	low := verdictTestFinding("low", finding.KindBug, finding.SeverityLow)
-	investigateHigh := verdictTestFinding("investigate", finding.KindInvestigate, finding.SeverityHigh)
+	high := verdictTestFinding("high", finding.KindBug, finding.SeverityError)
+	low := verdictTestFinding("low", finding.KindBug, finding.SeverityWarning)
+	investigateHigh := verdictTestFinding("investigate", finding.KindInvestigate, finding.SeverityError)
 	recheck := func(status string, severity finding.Severity) finding.Recheck {
 		return finding.Recheck{ID: "old", Status: status, Severity: severity, Kind: finding.KindBug, Title: "old"}
 	}
@@ -549,7 +550,7 @@ func TestVerdictRules(t *testing.T) {
 	}{
 		{name: "high", draft: store.Draft{Findings: []finding.Finding{high}}, expect: VerdictChangesRequested},
 		{name: "posted critical", draft: store.Draft{Findings: []finding.Finding{verdictTestFinding("critical", finding.KindBug, finding.SeverityCritical)}}, expect: VerdictChangesRequested},
-		{name: "posted medium", draft: store.Draft{Findings: []finding.Finding{verdictTestFinding("medium", finding.KindBug, finding.SeverityMedium)}}, expect: VerdictApproved},
+		{name: "posted medium", draft: store.Draft{Findings: []finding.Finding{verdictTestFinding("medium", finding.KindBug, finding.SeverityWarning)}}, expect: VerdictApproved},
 		{name: "low only", draft: store.Draft{Findings: []finding.Finding{low}}, expect: VerdictApproved},
 		{name: "zero findings", draft: store.Draft{}, expect: VerdictApproved},
 		{name: "incomplete directions", draft: store.Draft{IncompleteDirections: []string{"1. data flow"}}, expect: VerdictNeedsDecision},
@@ -560,16 +561,16 @@ func TestVerdictRules(t *testing.T) {
 		{name: "high beats incomplete", draft: store.Draft{Findings: []finding.Finding{high}, IncompleteDirections: []string{"1. data flow"}}, expect: VerdictChangesRequested},
 		{name: "dropped high", draft: store.Draft{Findings: []finding.Finding{high, low}}, drop: map[string]bool{"high": true}, expect: VerdictApproved},
 		{name: "investigate high not posted", draft: store.Draft{Findings: []finding.Finding{investigateHigh}}, expect: VerdictApproved},
-		{name: "open high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityHigh)}}, expect: VerdictChangesRequested},
+		{name: "open high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityError)}}, expect: VerdictChangesRequested},
 		{name: "open critical recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityCritical)}}, expect: VerdictChangesRequested},
-		{name: "unclear high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityHigh)}}, expect: VerdictNeedsDecision},
+		{name: "unclear high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityError)}}, expect: VerdictNeedsDecision},
 		{name: "unclear critical recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityCritical)}}, expect: VerdictNeedsDecision},
-		{name: "open low recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityLow)}}, expect: VerdictApproved},
-		{name: "open medium recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityMedium)}}, expect: VerdictApproved},
-		{name: "unclear low recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityLow)}}, expect: VerdictApproved},
-		{name: "resolved high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckResolved, finding.SeverityHigh)}}, expect: VerdictApproved},
+		{name: "open low recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityWarning)}}, expect: VerdictApproved},
+		{name: "open medium recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityWarning)}}, expect: VerdictApproved},
+		{name: "unclear low recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityWarning)}}, expect: VerdictApproved},
+		{name: "resolved high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckResolved, finding.SeverityError)}}, expect: VerdictApproved},
 		{name: "open empty severity recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, "")}}, expect: VerdictApproved},
-		{name: "open high recheck beats incomplete", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityHigh)}, IncompleteDirections: []string{"1. data flow"}}, expect: VerdictChangesRequested},
+		{name: "open high recheck beats incomplete", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityError)}, IncompleteDirections: []string{"1. data flow"}}, expect: VerdictChangesRequested},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -610,7 +611,7 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 		"",
 		"> 这是 AI 生成的审查，可能存在错误，仅供参考。",
 		"",
-		"**4 条意见**（🟠 1 high · 🟢 3 low；3 条行内）",
+		"**4 条意见**（🟠 1 error · 🟡 3 warning；3 条行内）",
 	}
 	if len(lines) < len(want) {
 		t.Fatalf("body too short:\n%s", body)
@@ -623,7 +624,7 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 
 	d = githubDraft("en")
 	d.Model = ""
-	d.Findings = []finding.Finding{verdictTestFinding("low", finding.KindBug, finding.SeverityLow)}
+	d.Findings = []finding.Finding{verdictTestFinding("low", finding.KindBug, finding.SeverityWarning)}
 	d.Excluded = nil
 	body, comments, _, _ := GitHubReview(d, nil, nil)
 	lines = strings.Split(body, "\n")
@@ -656,11 +657,11 @@ func TestGitHubReviewZeroFindingsHasApprovedBody(t *testing.T) {
 		HeadSHA:  "abcdef1234567890",
 		Model:    "model",
 		Language: "en",
-		Findings: []finding.Finding{verdictTestFinding("f1", finding.KindBug, finding.SeverityHigh)},
+		Findings: []finding.Finding{verdictTestFinding("f1", finding.KindBug, finding.SeverityError)},
 		Rechecks: []finding.Recheck{{ID: "r1", Status: finding.RecheckResolved, Title: "old"}},
 	}
 	singleBody, _, _, _ := GitHubReview(single, nil, nil)
-	if !strings.Contains(singleBody, "**1 finding** (🟠 1 high; 1 inline; 1 resolved)") {
+	if !strings.Contains(singleBody, "**1 finding** (🟠 1 error; 1 inline; 1 resolved)") {
 		t.Fatalf("single finding summary mismatch:\n%s", singleBody)
 	}
 }
@@ -708,9 +709,9 @@ func foldedDraft(language string) store.Draft {
 		HeadSHA:  "abcdef1234567890",
 		Language: language,
 		Findings: []finding.Finding{
-			{ID: "fhigh", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 10, EndLine: 10, Title: "high bug", Scenario: "high scenario", Inline: true},
-			{ID: "flow", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "y.go", StartLine: 20, EndLine: 20, Title: "low bug", Scenario: "low scenario", Inline: true},
-			{ID: "fbodylow", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "v.go", StartLine: 25, EndLine: 25, Title: "off-diff low bug", Scenario: "off-diff low scenario", Inline: false},
+			{ID: "fhigh", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "x.go", StartLine: 10, EndLine: 10, Title: "high bug", Scenario: "high scenario", Inline: true},
+			{ID: "flow", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "y.go", StartLine: 20, EndLine: 20, Title: "low bug", Scenario: "low scenario", Inline: true},
+			{ID: "fbodylow", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "v.go", StartLine: 25, EndLine: 25, Title: "off-diff low bug", Scenario: "off-diff low scenario", Inline: false},
 			{ID: "finfobody", Kind: finding.KindSecurity, Severity: finding.SeverityInfo, Path: "w.go", StartLine: 40, EndLine: 40, Title: "info off-diff", Scenario: "info off-diff scenario", Inline: false},
 			{ID: "finfo", Kind: finding.KindBug, Severity: finding.SeverityInfo, Path: "z.go", StartLine: 30, EndLine: 31, Title: "info nit", Scenario: "info scenario", Inline: true},
 		},
@@ -729,7 +730,7 @@ func TestGitHubReviewFoldsFindingsBelowInlineThreshold(t *testing.T) {
 		}
 	}
 	for _, part := range []string{
-		"**5 findings** (🟠 1 high · 🟢 2 low · 🔵 2 info; 2 inline)",
+		"**5 findings** (🟠 1 error · 🟡 2 warning · 🔵 2 info; 2 inline)",
 		"## Findings not attachable to changed lines",
 		"<details><summary>2 minor findings</summary>\n\n" +
 			`<!-- margo {"id":"finfobody","kind":"security"} -->` + "\n🔵 [info] **info off-diff** · security\n\n" +
@@ -785,7 +786,7 @@ func TestGitHubReviewKeepsEarlierInlineCommentWhenFolding(t *testing.T) {
 	if !strings.Contains(body, "<details><summary>1 minor findings</summary>") {
 		t.Fatalf("folded block does not count the remaining finding:\n%s", body)
 	}
-	if !strings.Contains(body, "**4 findings** (🟠 1 high · 🟢 2 low · 🔵 1 info; 2 inline)") {
+	if !strings.Contains(body, "**4 findings** (🟠 1 error · 🟡 2 warning · 🔵 1 info; 2 inline)") {
 		t.Fatalf("summary counts changed:\n%s", body)
 	}
 	preview := DraftPreview(d, nil, commentIDs)
