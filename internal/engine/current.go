@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -39,17 +40,37 @@ type runIndex struct {
 	byHead         map[string]runKey
 }
 
-// An untagged event can only be attributed within the current process.
+func (e *Engine) liveClient() (*gh.Client, string) {
+	c := e.readClient()
+	if c == nil {
+		return nil, ""
+	}
+	return c, c.CurrentToken()
+}
+
+func (e *Engine) sameLiveClient(a *AttemptView) bool {
+	c, tok := e.liveClient()
+	if a.client != c {
+		return false
+	}
+	return a.token == "" || tok == "" || a.token == tok
+}
+
+// An untagged event can only be attributed within the current process while
+// the active GitHub client and identity boundary remain unchanged.
 // Keep all events in policy summaries and history, including legacy records.
 func (e *Engine) currentOwner(pr *prState, a *AttemptView) bool {
 	if a == nil {
 		return false
 	}
 	pos := e.attemptPositions[a.ID]
-	if pos < pr.runs.first || !strings.EqualFold(a.login, e.me) {
+	if pos < pr.runs.first {
 		return false
 	}
-	return a.login != "" || pos >= e.replayedAttempts
+	if a.login == "" {
+		return pos >= e.replayedAttempts && e.sameLiveClient(a)
+	}
+	return strings.EqualFold(a.login, e.me)
 }
 
 func requestTrigger(req *state.Request) policy.Trigger {

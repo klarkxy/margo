@@ -65,6 +65,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	if err != nil {
 		return fmt.Errorf("load startup config: %w", err)
 	}
+	var startupLogin string
 	github, err := newGitHub(ctx, cfg.GitHub.User)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -81,6 +82,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 			fmt.Fprintf(logw, "warning: GitHub identity verification failed at startup (%v); GitHub operations paused until resolved\n", err)
 			github = nil
 		} else {
+			startupLogin = login
 			fmt.Fprintf(logw, "GitHub identity: %s\n", login)
 			if cfg.Watch.Who == "" || cfg.Watch.Who == "mine" {
 				fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
@@ -150,10 +152,11 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 			GitHub: github, GitHubFunc: getGitHub, NewGitHub: newGitHub, Book: book, LoadForPost: loadForPost,
 			CanWriteReview: w.CanWriteReview, WriteReviewAvailable: w.WriteReviewAvailable, Logf: logf,
 		},
-		LoadConfig: loadRuntimeConfig,
-		LoadActive: configFile.LoadActive,
-		Pool:       pool,
-		Logf:       logf,
+		LoadConfig:   loadRuntimeConfig,
+		LoadActive:   configFile.LoadActive,
+		Pool:         pool,
+		Logf:         logf,
+		InitialLogin: startupLogin,
 		OnPriority: func(cfg store.Config) {
 			priority := cfg.ProcessPriority
 			if priority == "" {
