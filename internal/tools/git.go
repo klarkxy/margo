@@ -109,7 +109,7 @@ func trimIncompleteUTF8(s string, end int) int {
 		start--
 	}
 	r, size := utf8.DecodeRuneInString(s[start:])
-	if r != utf8.RuneError && start+size > end {
+	if (r != utf8.RuneError || size > 1) && start+size > end {
 		return start
 	}
 	return end

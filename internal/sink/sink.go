@@ -20,6 +20,7 @@ type Metadata struct {
 	Excluded             []ExcludedFile         `json:"excluded,omitempty"`
 	IncompleteDirections []string               `json:"incomplete_directions,omitempty"`
 	Coverage             *store.CoverageSummary `json:"coverage,omitempty"`
+	Warnings             []string               `json:"warnings,omitempty"`
 	LogDir               string                 `json:"log_dir,omitempty"`
 	LiveInput            bool                   `json:"live_input,omitempty"`
 }
@@ -249,6 +250,12 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 		b.WriteString("\n## Incomplete directions\n\n")
 		for _, d := range meta.IncompleteDirections {
 			fmt.Fprintf(&b, "- %s\n", d)
+		}
+	}
+	if len(meta.Warnings) > 0 {
+		b.WriteString("\n## Warnings\n\n")
+		for _, w := range meta.Warnings {
+			fmt.Fprintf(&b, "- %s\n", w)
 		}
 	}
 	if len(meta.Excluded) > 0 {

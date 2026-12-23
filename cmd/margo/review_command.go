@@ -58,6 +58,16 @@ func printIncompleteDirections(directions []string) {
 	}
 }
 
+func printWarnings(warnings []string) {
+	if len(warnings) == 0 {
+		return
+	}
+	fmt.Println("Warnings:")
+	for _, w := range warnings {
+		fmt.Printf("- %s\n", w)
+	}
+}
+
 func printFailures(result review.Result) {
 	for _, failure := range result.Failures {
 		fmt.Fprintf(os.Stderr, "%s failed for group %d: %s\n", failure.Agent, failure.Group, failure.Error)
@@ -218,7 +228,7 @@ func printLocalResult(result review.Result, actualModel string, liveInput, asJSO
 	if result.Model != "" {
 		actualModel = result.Model
 	}
-	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Assessment: finding.CloneAssessment(result.Assessment), Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, Coverage: store.CloneCoverageSummary(result.Coverage), LogDir: result.LogDir, LiveInput: liveInput}
+	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Assessment: finding.CloneAssessment(result.Assessment), Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, Coverage: store.CloneCoverageSummary(result.Coverage), Warnings: result.Warnings, LogDir: result.LogDir, LiveInput: liveInput}
 	return printLocalReview(result, meta, asJSON, asMarkdown, verbose)
 }
 
@@ -248,6 +258,7 @@ func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdo
 		if cov := sink.CoverageTerminal(meta.Coverage); cov != "" {
 			fmt.Print(cov)
 		}
+		printWarnings(result.Warnings)
 		printExcluded(result.Excluded)
 	}
 	printFailures(result)

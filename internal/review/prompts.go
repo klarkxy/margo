@@ -524,6 +524,8 @@ func manifest(set *diff.Set) string {
 			lines = append(lines, fmt.Sprintf("D %s (-%d)", f.Path, f.Deleted))
 		case diff.StatusRenamed:
 			lines = append(lines, fmt.Sprintf("R %s -> %s (+%d -%d)", f.OldPath, f.Path, f.Added, f.Deleted))
+		case diff.StatusCopied:
+			lines = append(lines, fmt.Sprintf("C %s -> %s (+%d -%d)", f.OldPath, f.Path, f.Added, f.Deleted))
 		default:
 			lines = append(lines, fmt.Sprintf("M %s (+%d -%d)", f.Path, f.Added, f.Deleted))
 		}

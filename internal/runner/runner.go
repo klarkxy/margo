@@ -580,6 +580,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		LogDir:               result.LogDir,
 		IncompleteDirections: result.IncompleteDirections,
 		Coverage:             store.CloneCoverageSummary(result.Coverage),
+		Warnings:             result.Warnings,
 		Since:                input.Since,
 		FullReason:           input.FullReason,
 		Rechecks:             result.Rechecks,
