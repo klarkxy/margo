@@ -62,13 +62,22 @@ func shortModelName(model string) string {
 }
 
 func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect, selected bool) {
+	m.queuePRCardWithDrafts(c, view, canInspect, selected, nil, nil)
+}
+
+func (m *Model) queuePRCardWithDrafts(c *ui.Context, view engine.PRView, canInspect, selected bool, draftByID, draftByPR map[string]store.DraftSummary) {
 	pal := pal(c)
 	key := view.Key.String()
 	state := queueState(view)
-	meta := m.runNext(view)
-	if view.Current != nil && (state == "verify" || state == "filtered" || state == "candidate") {
-		if why := m.runReason(view.Current.Reason); why != "" {
-			meta = why + " · " + meta
+	var meta string
+	if state == "done" {
+		meta = m.queuePRDoneMeta(view, draftByID, draftByPR, time.Now())
+	} else {
+		meta = m.runNext(view)
+		if view.Current != nil && (state == "verify" || state == "filtered" || state == "candidate") {
+			if why := m.runReason(view.Current.Reason); why != "" {
+				meta = why + " · " + meta
+			}
 		}
 	}
 	var open func()

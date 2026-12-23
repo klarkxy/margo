@@ -116,7 +116,7 @@ func (m *Model) runDecision(c *ui.Context, pr engine.PRView, selected engine.Att
 	uiGroup(c, "", false, func() {
 		state := queueState(pr)
 		line := m.Text("runCurrentPR") + " · " + m.runStateLabel(state)
-		if state != "unknown" {
+		if state != "unknown" && s != nil && s.Attempts > 0 {
 			line += " · " + fmt.Sprintf(m.Text("runAttemptTotal"), s.Attempts)
 		}
 		ui.Text(c, line).FontSize(14).Bold().TextColor(p.Text)

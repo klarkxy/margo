@@ -3,7 +3,7 @@ package tray
 func init() {
 	for key, labels := range map[string][3]string{
 		"runRateWait":        {"限流解除后自动继续", "Resume when the rate limit resets", "レート制限の解除後に自動再開"},
-		"runState_candidate": {"候选", "Candidate", "候補"},
+		"runState_candidate": {"排队中", "Queued", "待機中"},
 		"runState_ci":        {"等待 CI", "Waiting for CI", "CI 待ち"},
 		"runState_verify":    {"待核验", "Awaiting verification", "確認待ち"},
 		"runState_github":    {"等待 GitHub 恢复", "Waiting for GitHub", "GitHub の復旧待ち"},
@@ -25,7 +25,7 @@ func init() {
 		"runNext_filtered":   {"查看审查范围和筛选条件", "Check review scope and filters", "レビュー範囲と条件を確認"},
 		"runNext_unknown":    {"服务未提供当前决策，请刷新或更新服务", "Current decision unavailable. Refresh or update the service", "現在の判定を取得できません。再読み込みするかサービスを更新してください"},
 		"runCurrentPR":       {"当前 PR", "Current PR", "現在の PR"},
-		"runSelectedAttempt": {"所选尝试", "Selected attempt", "選択した試行"},
+		"runSelectedAttempt": {"当前运行", "Selected run", "選択中の実行"},
 		"runNewHead":         {"当前提交 %s，所选记录属于旧提交 %s", "Current commit %s. Selected attempt belongs to earlier commit %s", "現在のコミットは %s です。選択した試行は以前のコミット %s のものです"},
 		"runAttemptTotal":    {"已执行 %d 次", "Attempts made: %d", "実行回数 %d 回"},
 		"runLastFailure":     {"上次失败", "Last failure", "前回の失敗"},
@@ -41,6 +41,32 @@ func init() {
 		"runTimeout":         {"审查超时", "Review timed out", "レビューがタイムアウトしました"},
 		"runInternal":        {"内部错误", "Internal error", "内部エラー"},
 		"runInterrupted":     {"审查中断", "Review interrupted", "レビューが中断されました"},
+
+		"runDonePassed":     {"通过", "Passed", "問題なし"},
+		"runDonePosted":     {"已发布", "Posted", "投稿済み"},
+		"runDoneReviewed":   {"已审查", "Reviewed", "レビュー済み"},
+		"runDoneDiscarded":  {"已丢弃", "Discarded", "破棄済み"},
+		"runDoneFindingOne": {"%d 条意见", "%d finding", "%d 件の指摘"},
+		"runDoneFindings":   {"%d 条意见", "%d findings", "%d 件の指摘"},
+		"relJustNow":        {"刚刚", "Just now", "たった今"},
+		"relMinutesAgo":     {"%d 分钟前", "%dm ago", "%d 分前"},
+		"relHoursAgo":       {"%d 小时前", "%dh ago", "%d 時間前"},
+		"relYesterday":      {"昨天", "Yesterday", "昨日"},
+		"relDaysAgo":        {"%d 天前", "%dd ago", "%d 日前"},
+
+		"prRoleNone":            {"外部贡献者", "External", "外部"},
+		"pollAffectedSep":       {"，", ", ", "、"},
+		"pollFailedOwnerOne":    {"%d 个所有者发现失败", "%d failed owner", "オーナー %d 件失敗"},
+		"pollFailedOwners":      {"%d 个所有者发现失败", "%d failed owners", "オーナー %d 件失敗"},
+		"pollFailedRepoOne":     {"%d 个仓库失败", "%d failed repo", "リポジトリ %d 件失敗"},
+		"pollFailedRepos":       {"%d 个仓库失败", "%d failed repos", "リポジトリ %d 件失敗"},
+		"pollSkippedRepoOne":    {"%d 个仓库跳过", "%d skipped repo", "リポジトリ %d 件スキップ"},
+		"pollSkippedRepos":      {"%d 个仓库跳过", "%d skipped repos", "リポジトリ %d 件スキップ"},
+		"errReconcileTarget":    {"%s 的发布结果待核对", "Publish result for %s needs reconciliation", "%s の投稿結果の確認が必要です"},
+		"errReconcileGeneric":   {"草稿发布结果待核对", "Draft publication needs reconciliation", "下書きの投稿結果の確認が必要です"},
+		"errDraftBusy":          {"草稿正在发布中", "Draft is currently being posted", "下書きを投稿中です"},
+		"errDraftAlreadyPosted": {"草稿已发布", "Draft has already been posted", "下書きはすでに投稿済みです"},
+		"errPublishIntentStale": {"发布状态已变化，请刷新后重试", "Publish state changed; refresh and try again", "投稿状態が変化しました。更新してから再試行してください"},
 	} {
 		for i, lang := range []string{"zh", "en", "ja"} {
 			stringTable[lang][key] = labels[i]

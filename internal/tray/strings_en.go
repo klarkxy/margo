@@ -254,7 +254,7 @@ var stringsEN = map[string]string{
 	"roleContrib":             "Contributor",
 	"roleFirstContrib":        "First-Time Contributor",
 	"roleFirstTimer":          "First Timer",
-	"roleNone":                "None",
+	"roleNone":                "External",
 	"emptyRepos":              "No watched repositories",
 	"repoModelLabel":          "Repo Model",
 	"repoMoreSettings":        "More settings",
