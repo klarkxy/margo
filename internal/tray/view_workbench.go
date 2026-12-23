@@ -106,6 +106,10 @@ func (m *Model) detailGroupsForMode(mode int, groups, filtered []RepoGroup, atte
 }
 
 func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary, access []gh.RepoAccess) {
+	if b := m.batchSnapshot(); b.Open {
+		m.batchView(c, b)
+		return
+	}
 	width, _ := c.Size()
 	if m.notificationView() != nil {
 		m.setManualReviewOpen(false)
@@ -126,6 +130,12 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 						m.workbenchTabs(c, len(attention))
 						if m.WBMode() != mode {
 							return
+						}
+						if b := m.batchSnapshot(); !b.Open && (b.Pending.BatchID != "" || b.Progress.BatchID != "") {
+							if uiButtonSmall(c, m.Text("batchProgress"), btnSecondary).AlignSelf(ui.Start).Clicked() {
+								m.showBatch(true)
+								c.Invalidate()
+							}
 						}
 						ui.Scroll(c).Grow(1).MinHeight(0).Key("empty-review").Children(func() {
 							ui.Column(c).FillWidth().Children(func() {

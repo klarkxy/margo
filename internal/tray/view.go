@@ -938,8 +938,8 @@ func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind, canRetry
 				TextColor(pal.TextMuted)
 			if kind == AttentionFailed && canRetryAll {
 				ui.Spacer(c)
-				if uiButtonSmall(c, m.Text("retryAll"), btnDanger).Clicked() {
-					m.Run(m.RetryAll)
+				if uiButtonSmall(c, m.Text("batchRetry"), btnSecondary).Clicked() {
+					m.openBatch(true)
 				}
 			}
 		})
@@ -1069,13 +1069,15 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.PRView, guide *firstRunGuide) []RepoGroup {
 	filtered := inboxGroups(attention)
 	selRepo, selNum := m.listSelection(filtered)
-	canRetryAll := slices.ContainsFunc(prs, canRetryPR)
+	canRetryAll := slices.ContainsFunc(prs, batchRetryCandidate)
 	retryableCount := 0
 	for _, view := range prs {
-		if canRetryPR(view) {
+		if batchRetryCandidate(view) {
 			retryableCount++
 		}
 	}
+	batch := m.batchSnapshot()
+	hasActiveBatch := !batch.Open && (batch.Pending.BatchID != "" || batch.Progress.BatchID != "")
 	kindCounts := map[AttentionKind]int{}
 	for _, item := range attention {
 		kindCounts[item.Kind]++
@@ -1084,6 +1086,12 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 		ui.Column(c).Gap(10).Padding(0, 4, 8, 0).Children(func() {
 			if guide != nil {
 				m.setupGuidePrompt(c, guide)
+			}
+			if hasActiveBatch && !canRetryAll {
+				if uiButtonSmall(c, m.Text("batchProgress"), btnSecondary).AlignSelf(ui.Start).Clicked() {
+					m.showBatch(true)
+					c.Invalidate()
+				}
 			}
 			if len(attention) == 0 {
 				m.sidebarEmpty(c, m.Text("inboxEmpty"))

@@ -67,7 +67,8 @@ type fakeClient struct {
 	postCalls         int
 	reconciled        []string
 	reviewRequests    []reviewRequest
-	reviewErrs        map[string]error
+	batchCommits      []engine.BatchCommit
+	batchCommitErr    error
 	reviewErr         error
 	cancelRequests    []string
 	cancelErr         error
@@ -175,11 +176,6 @@ func (f *fakeClient) RequestReview(_ context.Context, pr string, params state.Re
 	if f.reviewErr != nil {
 		return key, "", f.reviewErr
 	}
-	if f.reviewErrs != nil {
-		if err := f.reviewErrs[key.String()]; err != nil {
-			return key, "", err
-		}
-	}
 	return key, "requested-" + key.String(), nil
 }
 func (f *fakeClient) CancelReview(_ context.Context, pr string) error {
@@ -224,6 +220,7 @@ func errorPRView(repo string, number int, attemptID string) engine.PRView {
 	view := testPRView(repo, number)
 	attempt := testAttempt(attemptID, repo, number, state.OutcomeFailed)
 	attempt.Error = "failure"
+	view.Action, view.Reason = policy.ActionIdle, policy.ReasonFailed
 	view.Last = &attempt
 	return view
 }
@@ -1163,9 +1160,10 @@ func TestRetryAllReadsCurrentPRsAfterPartialRefresh(t *testing.T) {
 	}
 
 	f.prsErr = nil
-	if err := m.RetryAll(ctx); err != nil || len(f.reviewRequests) != 2 || f.reviewRequests[0].pr != "o/r#7" || f.reviewRequests[1].pr != "o/r#8" {
-		t.Fatalf("Retry All did not use the recovered PR list: error=%v requests=%v", err, f.reviewRequests)
+	if err := m.RetryAll(ctx); err != nil {
+		t.Fatal(err)
 	}
+	assertRetryAllPreview(t, m, f, "a2", "a3")
 }
 
 func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
@@ -1178,10 +1176,9 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 	manual.Title = "manual"
 	manual.Eligible = false
 	f := &fakeClient{
-		status:     api.Status{Language: "zh"},
-		prs:        []engine.PRView{running, seven, eight, manual},
-		drafts:     []store.Draft{draft("d1")},
-		reviewErrs: map[string]error{"o/r#8": errors.New("no")},
+		status: api.Status{Language: "zh"},
+		prs:    []engine.PRView{running, seven, eight, manual},
+		drafts: []store.Draft{draft("d1")},
 	}
 	m := NewModel(f)
 	if _, err := m.Refresh(context.Background()); err != nil {
@@ -1217,10 +1214,10 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 	if sevenItem.Badge != BadgeError || !sevenItem.HasDraft {
 		t.Fatalf("seven %#v", sevenItem)
 	}
-	err := m.RetryAll(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "o/r#8") || len(f.reviewRequests) != 2 {
-		t.Fatalf("retry all %v %#v", err, f.reviewRequests)
+	if err := m.RetryAll(context.Background()); err != nil {
+		t.Fatal(err)
 	}
+	assertRetryAllPreview(t, m, f, "a2", "a3")
 
 	f = &fakeClient{prs: []engine.PRView{running}, drafts: []store.Draft{draft("d1")}}
 	m = NewModel(f)
