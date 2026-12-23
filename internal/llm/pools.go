@@ -79,5 +79,9 @@ func IsFailoverEligibleError(err error) bool {
 	if errors.As(err, &idleErr) {
 		return true
 	}
+	var streamErr *StreamError
+	if errors.As(err, &streamErr) {
+		return true
+	}
 	return false
 }
