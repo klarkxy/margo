@@ -269,7 +269,7 @@ For an external store, run `margo review --layerfs-root /home/me/layers --layerf
 
 ## Development
 
-See the [repository settings task index and test commands](docs/repo-settings-acceptance.md).
+See the [repository settings task index and test commands](docs/repo-settings-acceptance.md) and the [GitHub recovery and PR scheduling acceptance guide](docs/github-recovery-acceptance.md).
 
 ```sh
 gofmt -l cmd internal prompts
