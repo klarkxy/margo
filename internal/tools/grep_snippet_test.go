@@ -148,7 +148,7 @@ func TestGrepCenteredWindowOnDependencyAndLayerFSBackends(t *testing.T) {
 		return string(itemJSON), nil
 	})
 	layerEnv := Env{
-		Snapshot: &layerfs.Snapshot{Backend: "layerfs-strict", Client: stub, Base: "main", Head: "dev", BaseSHA: "aaaa", HeadSHA: "bbbb"},
+		FS: NewLayerFSBackend(&layerfs.Snapshot{Backend: "layerfs-strict", Client: stub, Base: "main", Head: "dev", BaseSHA: "aaaa", HeadSHA: "bbbb"}, nil, "", nil),
 	}
 	layerOut, err := layerEnv.grep(context.Background(), json.RawMessage(`{"pattern":"targetDepSymbol"}`))
 	if err != nil {
@@ -273,7 +273,7 @@ func TestGrepLayerFSUnlocatedFallbackAndRegexInvalidInput(t *testing.T) {
 	}
 	stub := layerStub(func([]string) (string, error) { return string(itemJSON), nil })
 	strictEnv := Env{
-		Snapshot: &layerfs.Snapshot{Backend: "layerfs-strict", Client: stub, Base: "main", Head: "dev", BaseSHA: "aaaa", HeadSHA: "bbbb"},
+		FS: NewLayerFSBackend(&layerfs.Snapshot{Backend: "layerfs-strict", Client: stub, Base: "main", Head: "dev", BaseSHA: "aaaa", HeadSHA: "bbbb"}, nil, "", nil),
 	}
 	// Pattern with backreference that Go RE2 cannot compile, so column remains 0 in strict mode.
 	out, err := strictEnv.grep(context.Background(), json.RawMessage(`{"pattern":"(deep)\\1"}`))
@@ -290,7 +290,7 @@ func TestGrepLayerFSUnlocatedFallbackAndRegexInvalidInput(t *testing.T) {
 		return "", &layerfs.Error{Code: "InvalidInput", Message: "invalid regex pattern: unclosed group", Fix: "balance parentheses"}
 	})
 	regexEnv := Env{
-		Snapshot: &layerfs.Snapshot{Backend: "layerfs-strict", Client: regexStub, Base: "main", Head: "dev", BaseSHA: "aaaa", HeadSHA: "bbbb"},
+		FS: NewLayerFSBackend(&layerfs.Snapshot{Backend: "layerfs-strict", Client: regexStub, Base: "main", Head: "dev", BaseSHA: "aaaa", HeadSHA: "bbbb"}, nil, "", nil),
 	}
 	_, err = regexEnv.grep(context.Background(), json.RawMessage(`{"pattern":"foo("}`))
 	if err == nil || !strings.Contains(err.Error(), "balance parentheses") || !strings.Contains(err.Error(), "escape literal metacharacters") {
@@ -301,7 +301,7 @@ func TestGrepLayerFSUnlocatedFallbackAndRegexInvalidInput(t *testing.T) {
 		return "", &layerfs.Error{Code: "InvalidInput", Message: "invalid include glob syntax"}
 	})
 	globEnv := Env{
-		Snapshot: &layerfs.Snapshot{Backend: "layerfs-strict", Client: globStub, Base: "main", Head: "dev", BaseSHA: "aaaa", HeadSHA: "bbbb"},
+		FS: NewLayerFSBackend(&layerfs.Snapshot{Backend: "layerfs-strict", Client: globStub, Base: "main", Head: "dev", BaseSHA: "aaaa", HeadSHA: "bbbb"}, nil, "", nil),
 	}
 	_, err = globEnv.grep(context.Background(), json.RawMessage(`{"pattern":"foo","glob":"["}`))
 	if err == nil || strings.Contains(err.Error(), "invalid regular expression") {

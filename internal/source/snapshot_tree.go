@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -202,6 +204,272 @@ func (c *snapshotCache) applyChanges(ctx context.Context, branch, sha string, ch
 		if !utf8.Valid(blob) || len(encoded)+2 > maxApplyBytes {
 			// JSON changes only carry text. file.write accepts arbitrary stdin bytes.
 			if err := c.Call(ctx, blob, nil, "file", "write", c.project, branch, ch.path, "-m", message); err != nil {
+				return err
+			}
+			continue
+		}
+		if count == 0 {
+			batch.WriteByte('[')
+		} else {
+			batch.WriteByte(',')
+		}
+		batch.Write(encoded)
+		count++
+	}
+	return flush()
+}
+
+type worktreeOp struct {
+	path   string
+	remove bool
+	data   []byte
+}
+
+func parseStatusPorcelainZ(out string) []string {
+	seen := map[string]bool{}
+	var paths []string
+	add := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
+	for out != "" {
+		rec, rest, ok := strings.Cut(out, "\x00")
+		if !ok {
+			rec = out
+			out = ""
+		} else {
+			out = rest
+		}
+		if len(rec) < 4 || rec[2] != ' ' {
+			continue
+		}
+		x, y := rec[0], rec[1]
+		add(rec[3:])
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			if orig, next, hasOrig := strings.Cut(out, "\x00"); hasOrig {
+				add(orig)
+				out = next
+			}
+		}
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func readSafeWorktreeFile(root *os.Root, rel string) ([]byte, bool) {
+	parts := strings.Split(rel, "/")
+	if len(parts) == 0 {
+		return nil, false
+	}
+	cur := root
+	defer func() {
+		if cur != root {
+			cur.Close()
+		}
+	}()
+	for _, part := range parts[:len(parts)-1] {
+		if part == "" || part == "." || part == ".." {
+			return nil, false
+		}
+		before, err := cur.Lstat(part)
+		if err != nil || !before.IsDir() {
+			return nil, false
+		}
+		next, err := cur.OpenRoot(part)
+		if err != nil {
+			return nil, false
+		}
+		info, err := next.Stat(".")
+		if err != nil || !os.SameFile(before, info) {
+			next.Close()
+			return nil, false
+		}
+		if cur != root {
+			cur.Close()
+		}
+		cur = next
+	}
+	name := parts[len(parts)-1]
+	if name == "" || name == "." || name == ".." {
+		return nil, false
+	}
+	before, err := cur.Lstat(name)
+	if err != nil || !before.Mode().IsRegular() || before.Size() > maxApplyBytes {
+		return nil, false
+	}
+	f, err := cur.Open(name)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || !os.SameFile(before, info) {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxApplyBytes+1))
+	if err != nil || len(data) > maxApplyBytes {
+		return nil, false
+	}
+	return data, true
+}
+
+func (c *snapshotCache) headSyncedPaths(ctx context.Context, head string, candidates []string) (map[string]bool, error) {
+	if head == "" || len(candidates) == 0 {
+		return nil, nil
+	}
+	present := make(map[string]bool, len(candidates))
+	const chunkSize = 200
+	for start := 0; start < len(candidates); start += chunkSize {
+		end := min(len(candidates), start+chunkSize)
+		args := append([]string{"--literal-pathspecs", "ls-tree", "-l", "-z", "--full-tree", head, "--"}, candidates[start:end]...)
+		out, err := gitRun(ctx, c.dir, args...)
+		if err != nil {
+			return nil, err
+		}
+		for entry := range strings.SplitSeq(out, "\x00") {
+			if entry == "" {
+				continue
+			}
+			meta, name, ok := strings.Cut(entry, "\t")
+			if !ok {
+				continue
+			}
+			fields := strings.Fields(meta)
+			if len(fields) != 4 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
+				continue
+			}
+			size, err := strconv.ParseInt(fields[3], 10, 64)
+			if err != nil || size < 0 || size > maxApplyBytes {
+				continue
+			}
+			present[name] = true
+		}
+	}
+	return present, nil
+}
+
+func (c *snapshotCache) applyWorktreeDelta(ctx context.Context, branch, head string, hasHead bool) error {
+	statusOut, err := gitRun(ctx, c.dir, "status", "--porcelain=v1", "-z", "-uall")
+	if err != nil {
+		return err
+	}
+	affected := parseStatusPorcelainZ(statusOut)
+	if len(affected) == 0 {
+		return nil
+	}
+	root, err := os.OpenRoot(c.dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	var textWrites, binWrites []worktreeOp
+	var maybeRemove []string
+	for _, rel := range affected {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !utf8.ValidString(rel) || !tools.AllowedSnapshotPath(rel, c.sensitive) {
+			continue
+		}
+		data, ok := readSafeWorktreeFile(root, rel)
+		if !ok {
+			if hasHead {
+				maybeRemove = append(maybeRemove, rel)
+			}
+			continue
+		}
+		op := worktreeOp{path: "/" + rel, data: data}
+		if utf8.Valid(data) {
+			textWrites = append(textWrites, op)
+		} else {
+			binWrites = append(binWrites, op)
+		}
+	}
+
+	var removes []worktreeOp
+	if hasHead && len(maybeRemove) > 0 {
+		inHead, err := c.headSyncedPaths(ctx, head, maybeRemove)
+		if err != nil {
+			return err
+		}
+		for _, rel := range maybeRemove {
+			if inHead[rel] {
+				removes = append(removes, worktreeOp{path: "/" + rel, remove: true})
+			}
+		}
+	}
+
+	ops := make([]worktreeOp, 0, len(removes)+len(textWrites)+len(binWrites))
+	ops = append(ops, removes...)
+	ops = append(ops, textWrites...)
+	ops = append(ops, binWrites...)
+	if len(ops) == 0 {
+		return nil
+	}
+	return c.applyWorktreeOps(ctx, branch, ops)
+}
+
+func (c *snapshotCache) applyWorktreeOps(ctx context.Context, branch string, ops []worktreeOp) error {
+	const message = "sync worktree"
+	var batch bytes.Buffer
+	count := 0
+	flush := func() error {
+		if count == 0 {
+			return nil
+		}
+		batch.WriteByte(']')
+		err := c.Call(ctx, batch.Bytes(), nil, "file", "apply", c.project, branch, "-m", message)
+		batch.Reset()
+		count = 0
+		return err
+	}
+	for _, item := range ops {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if item.remove {
+			encoded, err := json.Marshal(map[string]string{"op": "rm", "path": item.path})
+			if err != nil {
+				return err
+			}
+			if count == 256 || batch.Len()+len(encoded)+2 > maxApplyBytes {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+			if count == 0 {
+				batch.WriteByte('[')
+			} else {
+				batch.WriteByte(',')
+			}
+			batch.Write(encoded)
+			count++
+			continue
+		}
+		if !utf8.Valid(item.data) {
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := c.Call(ctx, item.data, nil, "file", "write", c.project, branch, item.path, "-m", message); err != nil {
+				return err
+			}
+			continue
+		}
+		encoded, err := json.Marshal(map[string]string{"op": "write", "path": item.path, "content": string(item.data)})
+		if err != nil {
+			return err
+		}
+		if count == 256 || batch.Len()+len(encoded)+2 > maxApplyBytes {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		if len(encoded)+2 > maxApplyBytes {
+			if err := c.Call(ctx, item.data, nil, "file", "write", c.project, branch, item.path, "-m", message); err != nil {
 				return err
 			}
 			continue

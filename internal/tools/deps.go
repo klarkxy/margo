@@ -84,15 +84,15 @@ type dependencyFile struct {
 }
 
 func (env Env) canFallbackDependency(path string) bool {
-	return !env.Worktree && env.Base != "" && dependencyPath(path)
+	return !env.Worktree && env.baseRevision() != "" && dependencyPath(path)
 }
 
 func (env Env) dependencyFallbackNote() string {
-	return fmt.Sprintf("[dependency fallback: committed base %s]", env.Base)
+	return fmt.Sprintf("[dependency fallback: committed base %s]", env.baseRevision())
 }
 
 func (env Env) baseDependencyBlobs(ctx context.Context, path string, recursive bool) ([]dependencyFile, error) {
-	return env.treeBlobs(ctx, env.Base, recursive, path)
+	return env.treeBlobs(ctx, env.baseRevision(), recursive, path)
 }
 
 func (env Env) treeBlobs(ctx context.Context, rev string, recursive bool, paths ...string) ([]dependencyFile, error) {
@@ -119,12 +119,31 @@ func (env Env) treeBlobs(ctx context.Context, rev string, recursive bool, paths 
 	return files, nil
 }
 
+func (env Env) pinnedGitRepo() (gitDir, headSHA, baseSHA string) {
+	if pg, ok := env.FS.(pinnedGitProvider); ok {
+		return pg.pinnedGitRepo()
+	}
+	return "", "", ""
+}
+
+func (env Env) usesSnapshotFS() bool {
+	return env.FS != nil && env.FS.Name() != "local"
+}
+
 func (env Env) localDependencyGlob(glob string) bool {
-	return dependencyGlob(glob) && (env.Snapshot == nil || env.Snapshot.GitDir != "" || env.MainDir != "")
+	if !dependencyGlob(glob) {
+		return false
+	}
+	if env.FS == nil {
+		return true
+	}
+	return !env.FS.Identity().External || env.MainDir != ""
 }
 
 func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult, error) {
-	if env.Snapshot != nil {
+	snapshotFS := env.usesSnapshotFS()
+	gitDir, headSHA, baseSHA := env.pinnedGitRepo()
+	if snapshotFS {
 		env.RepoDir = env.MainDir
 	}
 	cleanGlob := strings.ReplaceAll(glob, "\\", "/")
@@ -143,10 +162,10 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 	var root string
 	var out depWalkResult
 	pinned := make(map[string]bool)
-	if s := env.Snapshot; s != nil && s.GitDir != "" {
+	if snapshotFS && gitDir != "" && headSHA != "" {
 		gitEnv := env
-		gitEnv.RepoDir = s.GitDir
-		files, err := gitEnv.treeBlobs(ctx, s.HeadSHA, true, prefix)
+		gitEnv.RepoDir = gitDir
+		files, err := gitEnv.treeBlobs(ctx, headSHA, true, prefix)
 		if err != nil {
 			return out, err
 		}
@@ -165,7 +184,7 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 		}
 	}
 
-	if env.RepoDir != "" || env.Snapshot == nil {
+	if env.RepoDir != "" || !snapshotFS {
 		out.root, err = fileRoot(env.RepoDir)
 		if err != nil {
 			return out, err
@@ -179,11 +198,11 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 		if len(out.files) > 0 || !os.IsNotExist(statErr) || !env.canFallbackDependency(prefix) {
 			return out, nil
 		}
-		if s := env.Snapshot; s != nil {
-			if s.GitDir == "" {
+		if snapshotFS {
+			if gitDir == "" || baseSHA == "" {
 				return out, nil
 			}
-			env.RepoDir, env.Base = s.GitDir, s.BaseSHA
+			env.RepoDir, env.Base = gitDir, baseSHA
 		}
 		files, err := env.baseDependencyBlobs(ctx, prefix, true)
 		if err != nil {
@@ -289,9 +308,10 @@ func (env Env) renderDependencyFiles(res depWalkResult) string {
 	if res.base {
 		b.WriteString(env.dependencyFallbackNote() + "\n")
 	}
+	snapshotFS := env.usesSnapshotFS()
 	for _, file := range res.files {
 		b.WriteString(file.path)
-		if env.Snapshot != nil && file.oid == "" {
+		if snapshotFS && file.oid == "" {
 			b.WriteString(" " + localDependencyNote)
 		}
 		b.WriteByte('\n')
@@ -326,20 +346,22 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 	result := grepResult{hit: res.hit}
 	var entries []grepEntry
 	var counts []pathCount
+	snapshotFS := env.usesSnapshotFS()
+	gitDir, _, _ := env.pinnedGitRepo()
 	for _, file := range res.files {
 		if err := ctx.Err(); err != nil {
 			return grepResult{}, err
 		}
 		rel := file.path
 		label := rel
-		if env.Snapshot != nil && file.oid == "" {
+		if snapshotFS && file.oid == "" {
 			label = localDependencyNote + " " + rel
 		}
 		var f io.ReadCloser
 		if file.oid != "" {
 			dir := env.RepoDir
-			if env.Snapshot != nil {
-				dir = env.Snapshot.GitDir
+			if gitDir != "" {
+				dir = gitDir
 			}
 			content, err := env.git(ctx, dir, "cat-file", "blob", file.oid)
 			if err != nil {

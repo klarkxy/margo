@@ -3,17 +3,18 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"slices"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
-	"github.com/klarkxy/margo/internal/layerfs"
 )
 
 type Env struct {
 	Outputs        *agent.OutputStore
 	Discussions    *Discussions
-	Snapshot       *layerfs.Snapshot
+	FS             codefs.Backend
 	RepoDir        string
 	MainDir        string
 	Base           string
@@ -53,8 +54,22 @@ func (t simpleTool) Call(ctx context.Context, args json.RawMessage) (string, err
 type readScope struct {
 	repo, main, base string
 	worktree         bool
-	snapshot         *layerfs.Snapshot
+	fs               codefs.Backend
 	sensitive        []string
+}
+
+func sameBackend(a, b codefs.Backend) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb {
+		return false
+	}
+	if ta.Comparable() {
+		return a == b
+	}
+	return false
 }
 
 // read_files already runs its own workers. Keep it exclusive at the agent level.
@@ -68,19 +83,23 @@ func (t simpleTool) ReadOnly() bool {
 
 // WithReadCache allows different views of one review to share file reads.
 func (env Env) WithReadCache() Env {
-	if env.Worktree {
-		env.Snapshot = nil
-	}
-	if env.Snapshot != nil {
-		env.Base = env.Snapshot.BaseSHA
+	if env.FS != nil && env.Base == "" {
+		env.Base = env.FS.Identity().Base
 	}
 	s := env.scope
-	if env.cache == nil || s == nil || s.repo != env.RepoDir || s.main != env.MainDir || s.base != env.Base || s.worktree != env.Worktree || s.snapshot != env.Snapshot || !slices.Equal(s.sensitive, env.SensitivePaths) {
-		env.scope = &readScope{env.RepoDir, env.MainDir, env.Base, env.Worktree, env.Snapshot, slices.Clone(env.SensitivePaths)}
+	if env.cache == nil || s == nil || s.repo != env.RepoDir || s.main != env.MainDir || s.base != env.Base || s.worktree != env.Worktree || !sameBackend(s.fs, env.FS) || !slices.Equal(s.sensitive, env.SensitivePaths) {
+		env.scope = &readScope{env.RepoDir, env.MainDir, env.Base, env.Worktree, env.FS, slices.Clone(env.SensitivePaths)}
 		env.cache = newFileReadCache()
 	}
 	env = env.withDiffCache()
 	return env
+}
+
+func (env Env) strictErr() error {
+	if sc, ok := env.FS.(codefs.StrictController); ok {
+		return sc.Err()
+	}
+	return nil
 }
 
 func All(env Env) []agent.Tool {

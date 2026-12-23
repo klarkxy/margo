@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/layerfs"
 )
 
@@ -58,6 +61,16 @@ func TestToolOutputIsDeterministicAcrossSnapshots(t *testing.T) {
 	writeFile(t, dir, "a.go", "unreviewed\n")
 	writeFile(t, dir, "extra.go", "needle\n")
 	gitRun(t, dir, "commit", "-am", "unreviewed")
+
+	// Zero-disk git-tree backend must produce byte-identical tool output.
+	gitTreeEnv := env
+	gitTreeEnv.FS = NewGitTreeBackend(dir, base, sha, env.SensitivePaths)
+	for i, c := range cases {
+		if got := callTool(t, gitTreeEnv, c.name, c.args); got != want[i] {
+			t.Errorf("git-tree %s %s got %q want %q", c.name, c.args, got, want[i])
+		}
+	}
+
 	stub := layerStub(func(a []string) (string, error) {
 		switch a[1] {
 		case "read":
@@ -88,12 +101,14 @@ func TestToolOutputIsDeterministicAcrossSnapshots(t *testing.T) {
 		}
 		return "", fmt.Errorf("unexpected request %q", a)
 	})
-	for _, mode := range []string{"layerfs-strict", "auto", "layerfs"} {
+	for _, mode := range []string{"layerfs-strict", "layerfs"} {
 		s := &layerfs.Snapshot{Backend: mode, Client: stub, Project: "s/p", Head: "head", Base: "base", GitDir: dir, HeadSHA: sha, BaseSHA: base}
+		var fallback codefs.Backend
 		if mode != "layerfs-strict" {
 			s.Client = layerStub(func([]string) (string, error) { return "", &layerfs.Error{Code: "Busy"} })
+			fallback = NewGitTreeBackend(dir, base, sha, env.SensitivePaths)
 		}
-		env.Snapshot = s
+		env.FS = NewLayerFSBackend(s, fallback, dir, env.SensitivePaths)
 		for i, c := range cases {
 			if got := callTool(t, env, c.name, c.args); got != want[i] {
 				t.Errorf("%s %s %s got %q want %q", mode, c.name, c.args, got, want[i])
@@ -134,7 +149,7 @@ func TestLayerExternalSnapshots(t *testing.T) {
 		}
 		return "", fmt.Errorf("unexpected request %q", a)
 	})
-	env := Env{Snapshot: s}
+	env := Env{FS: NewLayerFSBackend(s, nil, "", nil)}
 	for _, c := range []struct{ name, args, want string }{
 		{"git_log", `{"path":"a"}`, "abcdef123456 edit\ndef added\n"},
 		{"blame", `{"path":"a","start_line":2,"end_line":0}`, "abc (LayerFS 2) two\n"},
@@ -167,8 +182,9 @@ func TestLayerBinaryGrepAndDependencyFallback(t *testing.T) {
 		return "", &layerfs.Error{Code: "NotFound"}
 	})
 	env := Env{RepoDir: dir, Base: base}
+	snap := &layerfs.Snapshot{Backend: "layerfs", Client: stub, GitDir: dir, Base: "base", Head: "head", BaseSHA: base, HeadSHA: head}
 	snapshot := env
-	snapshot.Snapshot = &layerfs.Snapshot{Backend: "auto", Client: stub, GitDir: dir, Base: "base", Head: "head", BaseSHA: base, HeadSHA: head}
+	snapshot.FS = NewLayerFSBackend(snap, NewGitTreeBackend(dir, base, head, nil), "", nil)
 	for _, c := range []struct{ name, args string }{
 		{"read_file", `{"path":"vendor/pkg/lib.js"}`},
 		{"find_files", `{"glob":"vendor/**/*.js"}`},
@@ -181,8 +197,10 @@ func TestLayerBinaryGrepAndDependencyFallback(t *testing.T) {
 			t.Errorf("%s %s got %q want %q", c.name, c.args, got, want)
 		}
 	}
-	snapshot.MainDir = t.TempDir()
-	writeFile(t, snapshot.MainDir, "vendor/pkg/lib.js", "installed\n")
+	mainDir := t.TempDir()
+	writeFile(t, mainDir, "vendor/pkg/lib.js", "installed\n")
+	snapshot.MainDir = mainDir
+	snapshot.FS = NewLayerFSBackend(snap, NewGitTreeBackend(dir, base, head, nil), mainDir, nil)
 	if got := callTool(t, snapshot, "read_file", `{"path":"vendor/pkg/lib.js"}`); !strings.Contains(got, "installed") {
 		t.Fatal(got)
 	}
@@ -190,7 +208,7 @@ func TestLayerBinaryGrepAndDependencyFallback(t *testing.T) {
 
 func TestLayerExternalInitialCommitHasNoBase(t *testing.T) {
 	s := &layerfs.Snapshot{Head: "main", Base: "main", HeadSHA: "head1234", Client: layerStub(func([]string) (string, error) { return `{"text":"head","size":4}`, nil })}
-	got, err := All(Env{Snapshot: s})[1].Call(t.Context(), json.RawMessage(`{"path":"a"}`))
+	got, err := All(Env{FS: NewLayerFSBackend(s, nil, "", nil)})[1].Call(t.Context(), json.RawMessage(`{"path":"a"}`))
 	if err == nil || got != "" {
 		t.Fatalf("initial commit base returned %q, %v", got, err)
 	}
@@ -200,7 +218,7 @@ func TestLayerSnapshotSafetyAndStrictFailure(t *testing.T) {
 	failure := &layerfs.Error{Code: "Busy"}
 	calls := 0
 	s := &layerfs.Snapshot{Backend: "layerfs-strict", Head: "dev", Client: layerStub(func(a []string) (string, error) { calls++; return "", failure })}
-	env := Env{Snapshot: s, SensitivePaths: []string{"private.go"}}
+	env := Env{FS: NewLayerFSBackend(s, nil, "", []string{"private.go"}), SensitivePaths: []string{"private.go"}}
 	read := All(env)[0]
 	for _, p := range []string{".env.local", "a/.git/config", "../outside", "PRIVATE.go"} {
 		if AllowedSnapshotPath(p, env.SensitivePaths) {
@@ -216,5 +234,175 @@ func TestLayerSnapshotSafetyAndStrictFailure(t *testing.T) {
 	_, err := read.Call(t.Context(), json.RawMessage(`{"path":"a.go"}`))
 	if !errors.Is(err, failure) || !errors.Is(s.Err(), failure) {
 		t.Fatalf("got %v, recorded %v", err, s.Err())
+	}
+}
+
+// minimalBackend implements ONLY codefs.Backend (no Searcher, HistoryProvider,
+// Preloader, StrictController, or QuickPeeker) to verify fallback paths.
+type minimalBackend struct {
+	head map[string]string
+	base map[string]string
+}
+
+func (m *minimalBackend) Name() string { return "minimal" }
+func (m *minimalBackend) Identity() codefs.Identity {
+	return codefs.Identity{Backend: "minimal", Base: "base-rev", Head: "head-rev", External: true}
+}
+func (m *minimalBackend) IsFrozen() bool { return true }
+func (m *minimalBackend) ReadHead(_ context.Context, rel string) (codefs.FileBlob, error) {
+	v, ok := m.head[rel]
+	if !ok {
+		return codefs.FileBlob{}, os.ErrNotExist
+	}
+	return codefs.FileBlob{Content: v, Size: int64(len(v))}, nil
+}
+func (m *minimalBackend) ReadBase(_ context.Context, rel string) (codefs.FileBlob, error) {
+	v, ok := m.base[rel]
+	if !ok {
+		return codefs.FileBlob{}, os.ErrNotExist
+	}
+	return codefs.FileBlob{Content: v, Size: int64(len(v))}, nil
+}
+func (m *minimalBackend) FindFiles(_ context.Context, glob string) ([]string, error) {
+	var out []string
+	for k := range m.head {
+		if codefs.MatchGlobSegments(glob, k) {
+			out = append(out, k)
+		}
+	}
+	return out, nil
+}
+func (m *minimalBackend) FindBaseFiles(_ context.Context, glob string) ([]string, error) {
+	var out []string
+	for k := range m.base {
+		if codefs.MatchGlobSegments(glob, k) {
+			out = append(out, k)
+		}
+	}
+	return out, nil
+}
+
+func TestCodeFSFallbackGrepAndMissingHistory(t *testing.T) {
+	mock := &minimalBackend{
+		head: map[string]string{
+			"a.go":   "package p\nfunc FindMe() {}\n",
+			"b.txt":  "nothing here\nfindme lowercase\n",
+			"sec.go": "FindMe secret\n",
+		},
+		base: map[string]string{
+			"a.go": "package p\nfunc OldMe() {}\n",
+		},
+	}
+	env := Env{FS: mock, SensitivePaths: []string{"sec.go"}}
+
+	// Head grep falls back to codefs.FallbackGrep and respects sensitive paths.
+	out := callTool(t, env, "grep", `{"pattern":"FindMe","ignore_case":true}`)
+	if !strings.Contains(out, "a.go:2:func FindMe() {}") || !strings.Contains(out, "b.txt:2:findme lowercase") || strings.Contains(out, "sec.go") {
+		t.Fatalf("fallback head grep: %q", out)
+	}
+
+	// Base grep falls back to codefs.FallbackGrep and preserves base headers.
+	baseOut := callTool(t, env, "grep", `{"pattern":"OldMe","base":true}`)
+	if !strings.Contains(baseOut, "SIDE: base\nREVISION: base-rev\n") || !strings.Contains(baseOut, "a.go:2:func OldMe() {}") {
+		t.Fatalf("fallback base grep: %q", baseOut)
+	}
+
+	// History tools return clear unsupported error when backend lacks HistoryProvider.
+	for _, tc := range []struct {
+		index int
+		name  string
+		args  string
+	}{
+		{4, "git_log", `{"path":"a.go"}`},
+		{5, "blame", `{"path":"a.go","start_line":1,"end_line":2}`},
+	} {
+		_, err := All(env)[tc.index].Call(t.Context(), json.RawMessage(tc.args))
+		if err == nil || !strings.Contains(err.Error(), "not supported") {
+			t.Errorf("%s expected unsupported error, got %v", tc.name, err)
+		}
+	}
+}
+
+func TestQuickPeekerAndStrictCloneIsolation(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "foo.m", "\n  \n#import <Foundation/Foundation.h>\n")
+	writeFile(t, dir, ".env", "SECRET=1\n")
+	gitRun(t, dir, "add", "-f", "foo.m", ".env")
+	gitRun(t, dir, "commit", "-m", "base")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+	writeFile(t, dir, "foo.m", "\n% matlab comment\nfunction y = foo(x)\n")
+	gitRun(t, dir, "commit", "-am", "head")
+	head := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+
+	local := NewLocalBackend(dir, dir, base, true, nil)
+	qp := local.(codefs.QuickPeeker)
+	if line, ok := qp.PeekFirstNonBlankLine(t.Context(), "foo.m", false); !ok || line != "% matlab comment" {
+		t.Fatalf("local head peek = %q, %v", line, ok)
+	}
+	if line, ok := qp.PeekFirstNonBlankLine(t.Context(), "foo.m", true); !ok || line != "#import <Foundation/Foundation.h>" {
+		t.Fatalf("local base peek = %q, %v", line, ok)
+	}
+	if _, ok := qp.PeekFirstNonBlankLine(t.Context(), ".env", false); ok {
+		t.Fatal("local peek allowed denied .env")
+	}
+
+	// Symlink pointing outside repo must fail closed in local QuickPeeker.
+	outside := filepath.Join(t.TempDir(), "escape.m")
+	if err := os.WriteFile(outside, []byte("#import <UIKit/UIKit.h>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "escape.m")); err == nil {
+		if _, ok := qp.PeekFirstNonBlankLine(t.Context(), "escape.m", false); ok {
+			t.Fatal("local peek followed escaping symlink")
+		}
+	}
+
+	gt := NewGitTreeBackend(dir, base, head, nil)
+	gqp := gt.(codefs.QuickPeeker)
+	if line, ok := gqp.PeekFirstNonBlankLine(t.Context(), "foo.m", false); !ok || line != "% matlab comment" {
+		t.Fatalf("git-tree head peek = %q, %v", line, ok)
+	}
+	if line, ok := gqp.PeekFirstNonBlankLine(t.Context(), "foo.m", true); !ok || line != "#import <Foundation/Foundation.h>" {
+		t.Fatalf("git-tree base peek = %q, %v", line, ok)
+	}
+
+	// StrictController CloneIsolated must not poison parent backend error.
+	busy := &layerfs.Error{Code: "Busy"}
+	snap := &layerfs.Snapshot{
+		Backend: "layerfs-strict",
+		Project: "s/p",
+		Head:    "head",
+		Base:    "base",
+		HeadSHA: head,
+		BaseSHA: base,
+		Client: layerStub(func(a []string) (string, error) {
+			if slices.Contains(a, "--max-lines") {
+				return `{"text":"\n@interface Foo\n"}`, nil
+			}
+			return "", busy
+		}),
+	}
+	lb := NewLayerFSBackend(snap, nil, "", nil)
+	lqp := lb.(codefs.QuickPeeker)
+	if line, ok := lqp.PeekFirstNonBlankLine(t.Context(), "foo.m", false); !ok || line != "@interface Foo" {
+		t.Fatalf("layerfs peek = %q, %v", line, ok)
+	}
+	sc := lb.(codefs.StrictController)
+	cloned := sc.CloneIsolated()
+	_, err := cloned.ReadHead(t.Context(), "foo.m")
+	if !errors.Is(err, busy) {
+		t.Fatalf("expected busy error on clone, got %v", err)
+	}
+	if cloned.(codefs.StrictController).Err() == nil {
+		t.Fatal("expected clone to record strict error")
+	}
+	if sc.Err() != nil {
+		t.Fatalf("clone failure poisoned parent backend: %v", sc.Err())
+	}
+
+	// WithReadCache must NOT nil out Env.FS when Worktree is true.
+	wtEnv := Env{RepoDir: dir, MainDir: dir, Worktree: true, FS: lb}.WithReadCache()
+	if wtEnv.FS == nil || wtEnv.FS.Name() != "layerfs" || wtEnv.Base != base {
+		t.Fatalf("WithReadCache mutated FS/Base unexpectedly: FS=%v Base=%q", wtEnv.FS, wtEnv.Base)
 	}
 }

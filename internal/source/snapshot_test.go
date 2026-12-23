@@ -19,21 +19,25 @@ import (
 
 type fakeSnapshotStore struct {
 	trees                            map[string]map[string]string
+	root                             string
+	remote                           bool
 	probeErr                         error
 	timeout                          bool
 	writes, failAt, compacts, probes int
+	projects                         []string
 }
 
 func fakeSnapshots(t *testing.T) *fakeSnapshotStore {
 	t.Helper()
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
-	f := &fakeSnapshotStore{trees: map[string]map[string]string{}}
+	f := &fakeSnapshotStore{trees: map[string]map[string]string{}, root: "fake"}
 	old := newSnapshotClient
 	t.Cleanup(func() { newSnapshotClient = old })
 	newSnapshotClient = func(layerfs.Config) (snapshotClient, error) { return f, nil }
 	return f
 }
-func (f *fakeSnapshotStore) Root() string { return "fake" }
+func (f *fakeSnapshotStore) Root() string   { return f.root }
+func (f *fakeSnapshotStore) IsRemote() bool { return f.remote }
 func (f *fakeSnapshotStore) Probe(ctx context.Context) error {
 	f.probes++
 	if f.timeout {
@@ -42,7 +46,8 @@ func (f *fakeSnapshotStore) Probe(ctx context.Context) error {
 	}
 	return f.probeErr
 }
-func (f *fakeSnapshotStore) InitProject(context.Context, string) error {
+func (f *fakeSnapshotStore) InitProject(_ context.Context, project string) error {
+	f.projects = append(f.projects, project)
 	if f.trees["main"] != nil {
 		return &layerfs.Error{Code: "Exists"}
 	}
@@ -92,6 +97,9 @@ func (f *fakeSnapshotStore) Call(ctx context.Context, data []byte, out any, args
 		for _, op := range ops {
 			switch op.Op {
 			case "rm":
+				if _, ok := tree[op.Path]; !ok {
+					return &layerfs.Error{Code: "NotFound", Message: "missing " + op.Path}
+				}
 				delete(tree, op.Path)
 			case "write":
 				tree[op.Path] = op.Content
@@ -118,7 +126,7 @@ func snapshotRange(t *testing.T) Options {
 	writeFile(t, dir, "binary", string([]byte{0, 255}))
 	runGit(t, dir, "add", ".")
 	runGit(t, dir, "commit", "-m", "head")
-	return Options{RepoDir: dir, Base: "HEAD^", Head: "HEAD", SnapshotBackend: "layerfs-strict"}
+	return Options{RepoDir: dir, Base: "HEAD^", Head: "HEAD", FSBackend: "layerfs-strict"}
 }
 
 func TestSnapshotPublishAndReuse(t *testing.T) {
@@ -129,7 +137,10 @@ func TestSnapshotPublishAndReuse(t *testing.T) {
 	if _, _, err := Prepare(ctx, opts); !layerfs.IsCode(err, "Busy") {
 		t.Fatalf("strict failure = %v", err)
 	}
-	head := "c_" + gitOutput(t, opts.RepoDir, "rev-parse", "HEAD")[:16]
+	headSHA := gitOutput(t, opts.RepoDir, "rev-parse", "HEAD")
+	baseSHA := gitOutput(t, opts.RepoDir, "rev-parse", "HEAD^")
+	head := "c_" + headSHA[:16]
+	base := "c_" + baseSHA[:16]
 	if f.trees[head] != nil {
 		t.Fatal("published partial head")
 	}
@@ -139,9 +150,14 @@ func TestSnapshotPublishAndReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	s := input.Snapshot
-	if s == nil || s.Head != head || input.RepoDir != opts.RepoDir || !maps.Equal(f.trees[s.Base], map[string]string{"/before": "old", "/nested/stable": "same"}) || !maps.Equal(f.trees[head], map[string]string{"/after": "new", "/nested/stable": "same", "/binary": string([]byte{0, 255})}) {
-		t.Fatalf("incorrect snapshots: %v", f.trees)
+	if input.FS == nil || input.FS.Name() != "layerfs" || !input.IsFrozen() {
+		t.Fatalf("expected frozen layerfs backend, got %v", input.FS)
+	}
+	id := input.FS.Identity()
+	if id.Head != headSHA || id.Base != baseSHA || id.External || input.RepoDir != opts.RepoDir ||
+		!maps.Equal(f.trees[base], map[string]string{"/before": "old", "/nested/stable": "same"}) ||
+		!maps.Equal(f.trees[head], map[string]string{"/after": "new", "/nested/stable": "same", "/binary": string([]byte{0, 255})}) {
+		t.Fatalf("incorrect snapshots: id=%+v trees=%v", id, f.trees)
 	}
 	writes := f.writes
 	_, release, err := Prepare(ctx, opts)
@@ -172,14 +188,15 @@ func TestSnapshotBatchFailureAndStoreRebuild(t *testing.T) {
 			t.Fatalf("partial branch %s", name)
 		}
 	}
+	headBranch := "c_" + gitOutput(t, opts.RepoDir, "rev-parse", "HEAD")[:16]
 	for range 2 {
 		input, release, err := Prepare(t.Context(), opts)
 		if err != nil {
 			t.Fatal(err)
 		}
 		release()
-		if len(f.trees[input.Snapshot.Head]) != 260 {
-			t.Fatal("incomplete snapshot")
+		if input.FS == nil || len(f.trees[headBranch]) != 260 {
+			t.Fatalf("incomplete snapshot: fs=%v len=%d", input.FS, len(f.trees[headBranch]))
 		}
 		clear(f.trees)
 	}
@@ -192,10 +209,18 @@ func TestSnapshotFallback(t *testing.T) {
 		backend string
 		err     error
 		timeout bool
-	}{{"worktree", nil, false}, {"auto", os.ErrNotExist, false}, {"layerfs", errors.New("unsupported 1.x"), false}, {"auto", &layerfs.Error{Code: "Busy"}, false}, {"auto", &json.SyntaxError{}, false}, {"auto", nil, true}} {
+	}{
+		{"", nil, false},
+		{"local", nil, false},
+		{"layerfs", os.ErrNotExist, false},
+		{"layerfs", errors.New("unsupported 1.x"), false},
+		{"layerfs", &layerfs.Error{Code: "Busy"}, false},
+		{"layerfs", &json.SyntaxError{}, false},
+		{"layerfs", nil, true},
+	} {
 		f.probeErr = tc.err
 		f.timeout = tc.timeout
-		opts.SnapshotBackend = tc.backend
+		opts.FSBackend = tc.backend
 		opts.LayerFS.SyncTimeout = "10ms"
 		input, cleanup, err := Prepare(context.Background(), opts)
 		if err != nil {
@@ -203,12 +228,233 @@ func TestSnapshotFallback(t *testing.T) {
 		}
 		data, err := os.ReadFile(filepath.Join(input.RepoDir, "after"))
 		cleanup()
-		if err != nil || string(data) != "new" || input.RepoDir == opts.RepoDir || input.Snapshot != nil {
-			t.Fatalf("fallback %v: %v", tc, err)
+		if err != nil || string(data) != "new" || input.RepoDir == opts.RepoDir || input.FS == nil || input.FS.Name() != "local" || !input.IsFrozen() {
+			t.Fatalf("fallback %v: err=%v repo=%q fs=%v", tc, err, input.RepoDir, input.FS)
 		}
-		if tc.backend == "worktree" && f.probes != 0 {
-			t.Fatal("default probed LayerFS")
+		if (tc.backend == "" || tc.backend == "local") && f.probes != 0 {
+			t.Fatalf("default/local backend probed LayerFS: %d", f.probes)
 		}
+	}
+}
+
+func TestGitTreeZeroDiskAndFallbackToLocal(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	opts := snapshotRange(t)
+	opts.FSBackend = "git-tree"
+
+	input, cleanup, err := Prepare(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if input.RepoDir != opts.RepoDir || input.FS == nil || input.FS.Name() != "git-tree" || !input.IsFrozen() {
+		t.Fatalf("expected zero-disk git-tree backend: repo=%q fs=%v frozen=%v", input.RepoDir, input.FS, input.IsFrozen())
+	}
+	headSHA := gitOutput(t, opts.RepoDir, "rev-parse", "HEAD")
+	baseSHA := gitOutput(t, opts.RepoDir, "rev-parse", "HEAD^")
+	id := input.FS.Identity()
+	if id.Backend != "git-tree" || id.Head != headSHA || id.Base != baseSHA || id.External {
+		t.Fatalf("unexpected git-tree identity: %+v", id)
+	}
+	// Mutate working tree after Prepare; git-tree must remain pinned to headSHA.
+	writeFile(t, opts.RepoDir, "after", "dirty")
+	blob, err := input.FS.ReadHead(t.Context(), "after")
+	if err != nil || blob.Content != "new" {
+		t.Fatalf("git-tree ReadHead = %+v, %v", blob, err)
+	}
+	baseBlob, err := input.FS.ReadBase(t.Context(), "before")
+	if err != nil || baseBlob.Content != "old" {
+		t.Fatalf("git-tree ReadBase = %+v, %v", baseBlob, err)
+	}
+
+	// Verify git-tree failure falls back to local detached worktree with warning.
+	oldVerify := verifyGitTree
+	oldLog := logf
+	var warnings []string
+	verifyGitTree = func(context.Context, string, string, string) error {
+		return errors.New("corrupt object")
+	}
+	logf = func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	}
+	t.Cleanup(func() {
+		verifyGitTree = oldVerify
+		logf = oldLog
+	})
+
+	fbInput, fbCleanup, err := Prepare(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fbCleanup()
+	if fbInput.RepoDir == opts.RepoDir || fbInput.FS == nil || fbInput.FS.Name() != "local" || !fbInput.IsFrozen() {
+		t.Fatalf("expected local worktree fallback: repo=%q fs=%v", fbInput.RepoDir, fbInput.FS)
+	}
+	if len(warnings) == 0 || !strings.Contains(warnings[0], "git-tree unavailable") {
+		t.Fatalf("expected git-tree fallback warning, got %v", warnings)
+	}
+}
+
+func TestWorktreeLayerFSProjectionAndCleanup(t *testing.T) {
+	f := fakeSnapshots(t)
+	dir := initRepo(t)
+	writeFile(t, dir, "keep.txt", "same")
+	writeFile(t, dir, "mod.txt", "v1")
+	writeFile(t, dir, "del.txt", "gone")
+	writeFile(t, dir, "big.txt", "small")
+	writeFile(t, dir, "rename_old.txt", "moved")
+	writeFile(t, dir, ".env.local", "secret")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	baseSHA := gitOutput(t, dir, "rev-parse", "HEAD")
+
+	writeFile(t, dir, "keep.txt", "same-v2")
+	runGit(t, dir, "commit", "-am", "head")
+	headSHA := gitOutput(t, dir, "rev-parse", "HEAD")
+
+	// Apply working-tree mutations: modify, delete, rename, untracked, binary,
+	// sensitive, oversized (tracked -> removed from wt_*), and symlink (skipped).
+	writeFile(t, dir, "mod.txt", "v2")
+	if err := os.Remove(filepath.Join(dir, "del.txt")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "mv", "rename_old.txt", "rename_new.txt")
+	writeFile(t, dir, "untracked.txt", "hello")
+	writeFile(t, dir, "bin.dat", string([]byte{0, 1, 2, 255}))
+	writeFile(t, dir, ".env", "topsecret")
+	writeFile(t, dir, "big.txt", strings.Repeat("x", maxApplyBytes+1))
+	_ = os.Symlink("keep.txt", filepath.Join(dir, "link.txt"))
+
+	opts := Options{RepoDir: dir, Base: baseSHA, FSBackend: "layerfs-strict"}
+	input, cleanup, err := Prepare(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if input.Mode != ModeWorktree || input.FS == nil || input.FS.Name() != "layerfs" || !input.IsFrozen() {
+		cleanup()
+		t.Fatalf("expected frozen ModeWorktree layerfs backend: mode=%v fs=%v frozen=%v", input.Mode, input.FS, input.IsFrozen())
+	}
+
+	// Find ephemeral wt_* branch and verify cached c_<base16> + c_<head16>.
+	baseBranch := "c_" + baseSHA[:16]
+	headBranch := "c_" + headSHA[:16]
+	var wtBranch string
+	for name := range f.trees {
+		if strings.HasPrefix(name, "wt_") {
+			wtBranch = name
+		}
+	}
+	if wtBranch == "" || f.trees[baseBranch] == nil || f.trees[headBranch] == nil {
+		cleanup()
+		t.Fatalf("missing expected branches: %v", maps.Keys(f.trees))
+	}
+	wantWT := map[string]string{
+		"/keep.txt":       "same-v2",
+		"/mod.txt":        "v2",
+		"/rename_new.txt": "moved",
+		"/untracked.txt":  "hello",
+		"/bin.dat":        string([]byte{0, 1, 2, 255}),
+	}
+	if !maps.Equal(f.trees[wtBranch], wantWT) {
+		cleanup()
+		t.Fatalf("worktree projection mismatch:\ngot:  %v\nwant: %v", f.trees[wtBranch], wantWT)
+	}
+
+	// Cleanup must remove ephemeral wt_* branch while preserving cached c_* branches.
+	cleanup()
+	if f.trees[wtBranch] != nil {
+		t.Fatalf("cleanup did not remove ephemeral branch %s", wtBranch)
+	}
+	if f.trees[headBranch] == nil || f.trees[baseBranch] == nil {
+		t.Fatal("cleanup removed cached commit branches")
+	}
+
+	// Second Prepare reuses cached c_<head16> and only writes the worktree delta.
+	writesBefore := f.writes
+	_, cleanup2, err := Prepare(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup2()
+	// Expect only delta writes (1 text apply batch + 1 binary write = 2 writes).
+	if f.writes-writesBefore != 2 {
+		t.Fatalf("expected incremental worktree delta (2 writes), got %d", f.writes-writesBefore)
+	}
+}
+
+func TestWorktreeLayerFSUnbornRepoAndFallback(t *testing.T) {
+	f := fakeSnapshots(t)
+	dir := initRepo(t)
+	writeFile(t, dir, "first.go", "package p\n")
+	writeFile(t, dir, ".env", "hidden")
+
+	// Unborn repo (no commits): forks wt_* from main and imports untracked files.
+	input, cleanup, err := Prepare(t.Context(), Options{RepoDir: dir, FSBackend: "layerfs-strict"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wtBranch string
+	for name := range f.trees {
+		if strings.HasPrefix(name, "wt_") {
+			wtBranch = name
+		}
+	}
+	if wtBranch == "" || !maps.Equal(f.trees[wtBranch], map[string]string{"/first.go": "package p\n"}) || !input.IsFrozen() {
+		cleanup()
+		t.Fatalf("unborn worktree projection failed: branch=%q trees=%v", wtBranch, f.trees)
+	}
+	cleanup()
+	if f.trees[wtBranch] != nil {
+		t.Fatal("unborn cleanup did not remove wt_* branch")
+	}
+
+	// layerfs-strict fails on probe outage.
+	f.probeErr = &layerfs.Error{Code: "Unavailable", Message: "offline"}
+	if _, _, err := Prepare(t.Context(), Options{RepoDir: dir, FSBackend: "layerfs-strict"}); err == nil {
+		t.Fatal("expected layerfs-strict worktree failure")
+	}
+
+	// Non-strict layerfs falls back to live local filesystem (IsFrozen == false).
+	fbInput, fbCleanup, err := Prepare(t.Context(), Options{RepoDir: dir, FSBackend: "layerfs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fbCleanup()
+	if fbInput.FS == nil || fbInput.FS.Name() != "local" || fbInput.IsFrozen() {
+		t.Fatalf("expected live local fallback: fs=%v frozen=%v", fbInput.FS, fbInput.IsFrozen())
+	}
+}
+
+func TestSnapshotRemoteSkipsHostRootAndHashesRoot(t *testing.T) {
+	f := fakeSnapshots(t)
+	opts := snapshotRange(t)
+
+	// Remote client whose Root() looks like a path inside the repo must NOT fail
+	// host checkSnapshotCache or create directories on the host filesystem.
+	insideRepo := filepath.Join(opts.RepoDir, "remote-only-root-must-not-be-created")
+	f.remote = true
+	f.root = insideRepo
+	input, cleanup, err := Prepare(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("remote snapshot failed: %v", err)
+	}
+	cleanup()
+	if _, statErr := os.Stat(insideRepo); !os.IsNotExist(statErr) {
+		t.Fatalf("remote snapshot created host directory %q", insideRepo)
+	}
+	proj1 := input.FS.Identity().Project
+
+	// Changing client.Root() must produce a distinct project key to avoid index collisions.
+	f.root = "exec:docker:exec -i ctr2 layerfs:/var/cache/layerfs"
+	clear(f.trees)
+	input2, cleanup2, err := Prepare(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("second remote snapshot failed: %v", err)
+	}
+	cleanup2()
+	proj2 := input2.FS.Identity().Project
+	if proj1 == "" || proj2 == "" || proj1 == proj2 {
+		t.Fatalf("expected distinct project keys for distinct remote roots: %q vs %q", proj1, proj2)
 	}
 }
 
@@ -222,12 +468,12 @@ func TestSnapshotIncrementalPR(t *testing.T) {
 	runGit(t, origin, "commit", "-m", "next")
 	head := gitOutput(t, origin, "rev-parse", "HEAD")
 	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
-	input, release, err := PreparePR(context.Background(), PROptions{RepoDir: clone, PR: &PRRef{Number: 1}, BaseSHA: base, HeadSHA: head, Since: since, SnapshotBackend: "layerfs-strict"})
+	input, release, err := PreparePR(context.Background(), PROptions{RepoDir: clone, PR: &PRRef{Number: 1}, BaseSHA: base, HeadSHA: head, Since: since, FSBackend: "layerfs-strict"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
-	if input.Snapshot == nil || input.Snapshot.BaseSHA != since || input.Snapshot.HeadSHA != head || input.MergeBase != base || input.Anchor == nil || input.Mode != ModePR {
+	if input.FS == nil || input.FS.Identity().Base != since || input.FS.Identity().Head != head || input.MergeBase != base || input.Anchor == nil || input.Mode != ModePR {
 		t.Fatalf("bad incremental PR: %#v", input)
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gitx"
@@ -26,6 +26,7 @@ import (
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 type Mode int
@@ -92,7 +93,7 @@ type PriorFinding struct {
 }
 
 type ReviewInput struct {
-	Snapshot          *layerfs.Snapshot
+	FS                codefs.Backend
 	Mode              Mode
 	RepoDir           string
 	MainDir           string
@@ -116,6 +117,12 @@ type ReviewInput struct {
 	Anchor            *diff.Set
 	FullReason        string
 	IncrementalReason string
+}
+
+// IsFrozen reports whether the review input is backed by an immutable snapshot
+// rather than a live working tree on disk.
+func (input *ReviewInput) IsFrozen() bool {
+	return input != nil && (input.Mode != ModeWorktree || (input.FS != nil && input.FS.IsFrozen()))
 }
 
 func (input *ReviewInput) SensitivePaths() []string {
@@ -142,31 +149,31 @@ func (input *ReviewInput) SensitivePaths() []string {
 }
 
 type Options struct {
-	SnapshotBackend string
-	LayerFS         layerfs.Config
-	LayerFSProject  string
-	LayerFSBranch   string
-	LayerFSRoot     string
-	RepoDir         string
-	Base            string
-	Head            string
-	GeneratedGlobs  []string
+	FSBackend      string
+	LayerFS        layerfs.Config
+	LayerFSProject string
+	LayerFSBranch  string
+	LayerFSRoot    string
+	RepoDir        string
+	Base           string
+	Head           string
+	GeneratedGlobs []string
 }
 
 type PROptions struct {
-	OriginalHead    string // Published commit required by a targeted recheck.
-	TargetOnly      bool
-	SnapshotBackend string
-	LayerFS         layerfs.Config
-	RepoDir         string
-	Remote          string
-	PR              *PRRef
-	Since           string
-	SinceMergeBase  string
-	HeadSHA         string
-	BaseSHA         string
-	BaseRef         string
-	GeneratedGlobs  []string
+	OriginalHead   string // Published commit required by a targeted recheck.
+	TargetOnly     bool
+	FSBackend      string
+	LayerFS        layerfs.Config
+	RepoDir        string
+	Remote         string
+	PR             *PRRef
+	Since          string
+	SinceMergeBase string
+	HeadSHA        string
+	BaseSHA        string
+	BaseRef        string
+	GeneratedGlobs []string
 }
 
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -285,22 +292,22 @@ func Prepare(ctx context.Context, opts Options) (*ReviewInput, func(), error) {
 	if opts.Head != "" {
 		return prepareRange(ctx, abs, opts)
 	}
-	return prepareWorktree(ctx, abs, opts.Base, opts.GeneratedGlobs)
+	return prepareWorktree(ctx, abs, opts)
 }
 
-func prepareWorktree(ctx context.Context, dir, baseRev string, generatedGlobs []string) (*ReviewInput, func(), error) {
+func prepareWorktree(ctx context.Context, dir string, opts Options) (*ReviewInput, func(), error) {
 	head, hasHead := headCommit(ctx, dir)
 	base := emptyTree
 	if hasHead {
 		base = head
 	}
-	if baseRev != "" {
+	if opts.Base != "" {
 		// An explicit --base compares the working tree against
 		// merge-base(base, HEAD), the same revision git diff <base> uses.
 		if !hasHead {
-			return nil, nil, fmt.Errorf("--base %s requires a repository with at least one commit", baseRev)
+			return nil, nil, fmt.Errorf("--base %s requires a repository with at least one commit", opts.Base)
 		}
-		baseSHA, err := resolveCommit(ctx, dir, baseRev)
+		baseSHA, err := resolveCommit(ctx, dir, opts.Base)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -310,7 +317,7 @@ func prepareWorktree(ctx context.Context, dir, baseRev string, generatedGlobs []
 		}
 		base = strings.TrimSpace(out)
 		if base == "" {
-			return nil, nil, fmt.Errorf("--base %s and HEAD have no common ancestor", baseRev)
+			return nil, nil, fmt.Errorf("--base %s and HEAD have no common ancestor", opts.Base)
 		}
 	}
 	set, err := readDiff(ctx, dir, base)
@@ -321,7 +328,7 @@ func prepareWorktree(ctx context.Context, dir, baseRev string, generatedGlobs []
 		return nil, nil, err
 	}
 	set.Sort()
-	if err := applyExclusions(ctx, dir, set, generatedGlobs); err != nil {
+	if err := applyExclusions(ctx, dir, set, opts.GeneratedGlobs); err != nil {
 		return nil, nil, err
 	}
 	rules, err := loadRules(ctx, dir, base)
@@ -332,7 +339,27 @@ func prepareWorktree(ctx context.Context, dir, baseRev string, generatedGlobs []
 	if err != nil {
 		return nil, nil, err
 	}
-	return &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules, Checklists: checklists, ChecklistWarnings: checklistWarnings}, func() {}, nil
+	input := &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules, Checklists: checklists, ChecklistWarnings: checklistWarnings}
+	if opts.FSBackend == "layerfs" || opts.FSBackend == "layerfs-strict" {
+		snap, release, err := syncWorktreeSnapshot(ctx, input, head, hasHead, opts)
+		if err == nil {
+			var fallback codefs.Backend
+			if opts.FSBackend == "layerfs" {
+				fallback = tools.NewLocalBackend(dir, dir, base, true, input.SensitivePaths())
+			}
+			input.FS = tools.NewLayerFSBackend(snap, fallback, dir, input.SensitivePaths())
+			return input, release, nil
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if opts.FSBackend == "layerfs-strict" {
+			return nil, nil, fmt.Errorf("prepare LayerFS worktree snapshot: %w", err)
+		}
+		logf("warning: LayerFS worktree snapshot unavailable, using local filesystem: %v", err)
+	}
+	input.FS = tools.NewLocalBackend(dir, dir, base, true, input.SensitivePaths())
+	return input, func() {}, nil
 }
 
 var (
@@ -657,7 +684,24 @@ func prepareRange(ctx context.Context, dir string, opts Options) (*ReviewInput, 
 	if err != nil {
 		return nil, nil, err
 	}
-	return prepareCommittedRange(ctx, dir, PROptions{BaseSHA: baseSHA, BaseRef: opts.Base, HeadSHA: headSHA, SnapshotBackend: opts.SnapshotBackend, LayerFS: opts.LayerFS, GeneratedGlobs: opts.GeneratedGlobs})
+	return prepareCommittedRange(ctx, dir, PROptions{BaseSHA: baseSHA, BaseRef: opts.Base, HeadSHA: headSHA, FSBackend: opts.FSBackend, LayerFS: opts.LayerFS, GeneratedGlobs: opts.GeneratedGlobs})
+}
+
+var verifyGitTree = verifyGitTreeObjects
+
+func verifyGitTreeObjects(ctx context.Context, dir, baseSHA, headSHA string) error {
+	for _, rev := range []string{baseSHA, headSHA} {
+		if rev == "" {
+			return fmt.Errorf("missing commit SHA")
+		}
+		if _, err := gitRun(ctx, dir, "cat-file", "-e", rev+"^{commit}"); err != nil {
+			return err
+		}
+		if _, err := gitRun(ctx, dir, "cat-file", "-e", rev+"^{tree}"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func PruneWorktrees(ctx context.Context, repoDir string) {
@@ -681,26 +725,43 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (*Re
 		return nil, nil, err
 	}
 	mergeBase = strings.TrimSpace(mergeBase)
-	if opts.SnapshotBackend == "auto" || opts.SnapshotBackend == "layerfs" || opts.SnapshotBackend == "layerfs-strict" {
+	switch opts.FSBackend {
+	case "git-tree":
+		err := verifyGitTree(ctx, dir, mergeBase, headSHA)
+		var input *ReviewInput
+		if err == nil {
+			input, err = committedInput(ctx, dir, dir, mergeBase, opts)
+		}
+		if err == nil {
+			input.FS = tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths())
+			return input, func() {}, nil
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		logf("warning: git-tree unavailable, using local worktree: %v", err)
+	case "layerfs", "layerfs-strict":
 		input, err := committedInput(ctx, dir, dir, mergeBase, opts)
 		if err == nil {
+			var snap *layerfs.Snapshot
 			var release func()
-			input.Snapshot, release, err = syncSnapshot(ctx, input, opts)
+			snap, release, err = syncSnapshot(ctx, input, opts)
 			if err == nil {
+				var fallback codefs.Backend
+				if opts.FSBackend == "layerfs" {
+					fallback = tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths())
+				}
+				input.FS = tools.NewLayerFSBackend(snap, fallback, dir, input.SensitivePaths())
 				return input, release, nil
 			}
 		}
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
-		if opts.SnapshotBackend == "layerfs-strict" {
+		if opts.FSBackend == "layerfs-strict" {
 			return nil, nil, fmt.Errorf("prepare LayerFS snapshot: %w", err)
 		}
-		if opts.SnapshotBackend == "layerfs" {
-			logf("warning: LayerFS unavailable, using git worktree: %v", err)
-		} else {
-			slog.Debug("LayerFS unavailable, using git worktree", "error", err)
-		}
+		logf("warning: LayerFS unavailable, using local worktree: %v", err)
 	}
 	path, cleanup, err := addWorktree(ctx, dir, headSHA)
 	if err != nil {
@@ -711,6 +772,7 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (*Re
 		cleanup()
 		return nil, nil, err
 	}
+	input.FS = tools.NewLocalBackend(path, dir, input.Base, false, input.SensitivePaths())
 	return input, cleanup, nil
 }
 
