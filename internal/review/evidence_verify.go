@@ -18,9 +18,9 @@ import (
 	"strings"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
-	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/tools"
@@ -263,33 +263,16 @@ func (idx diffEvidenceIndex) coversRange(path string, start, end int) bool {
 	return false
 }
 
-func cloneIsolatedSnapshot(s *layerfs.Snapshot) *layerfs.Snapshot {
-	if s == nil {
-		return nil
-	}
-	// Copy only exported config fields (fresh mutex, nil failure, nil cancel) so
-	// strict backend errors during post-review evidence checks never poison the
-	// review's shared Snapshot.Err().
-	return &layerfs.Snapshot{
-		Client:  s.Client,
-		Project: s.Project,
-		Base:    s.Base,
-		Head:    s.Head,
-		GitDir:  s.GitDir,
-		BaseSHA: s.BaseSHA,
-		HeadSHA: s.HeadSHA,
-		Root:    s.Root,
-		Backend: s.Backend,
-	}
-}
-
 func findFileStatsTool(input *source.ReviewInput, existing []agent.Tool) agent.Tool {
-	if input == nil || (input.Snapshot == nil && input.RepoDir == "") {
+	if input == nil || (input.FS == nil && input.RepoDir == "") {
 		return nil
 	}
-	// Never reuse a shared tool backed by input.Snapshot when Snapshot != nil;
-	// use an isolated Snapshot copy so strict backend errors stay local.
-	if input.Snapshot == nil {
+	// Never reuse a shared tool backed by a StrictController; clone an isolated
+	// backend so strict backend errors during post-review evidence checks stay local.
+	fsBackend := input.FS
+	if sc, ok := input.FS.(codefs.StrictController); ok {
+		fsBackend = sc.CloneIsolated()
+	} else {
 		for _, t := range existing {
 			if t.Name() == "file_stats" {
 				return t
@@ -297,11 +280,11 @@ func findFileStatsTool(input *source.ReviewInput, existing []agent.Tool) agent.T
 		}
 	}
 	env := tools.Env{
-		Snapshot:       cloneIsolatedSnapshot(input.Snapshot),
+		FS:             fsBackend,
 		RepoDir:        input.RepoDir,
 		MainDir:        input.MainDir,
 		Base:           input.Base,
-		Worktree:       input.Mode == source.ModeWorktree,
+		Worktree:       input.Mode == source.ModeWorktree && !input.IsFrozen(),
 		SensitivePaths: input.SensitivePaths(),
 		Diff:           input.Diff,
 	}.WithReadCache()
@@ -368,11 +351,12 @@ func isFileNotFoundToolError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if errors.Is(err, fs.ErrNotExist) || layerfs.IsCode(err, "NotFound") {
+	if errors.Is(err, fs.ErrNotExist) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "no such file or directory") ||
+	return strings.Contains(msg, "layerfs notfound:") ||
+		strings.Contains(msg, "no such file or directory") ||
 		strings.Contains(msg, "the system cannot find the file specified") ||
 		strings.Contains(msg, "the system cannot find the path specified") ||
 		strings.Contains(msg, "file does not exist")
@@ -422,7 +406,8 @@ func VerifyFindingsEvidence(ctx context.Context, findings []finding.Finding, inp
 		if !ok {
 			return snapshotFileMeta{checkErr: true}
 		}
-		if meta.exists && !meta.binary && (diffIdx.binary[norm] || (input != nil && input.Snapshot == nil && isBinaryInRoot(input.RepoDir, norm))) {
+		localDisk := input != nil && (input.FS == nil || input.FS.Name() == "local")
+		if meta.exists && !meta.binary && (diffIdx.binary[norm] || (localDisk && isBinaryInRoot(input.RepoDir, norm))) {
 			meta.binary = true
 		}
 		cache[norm] = meta

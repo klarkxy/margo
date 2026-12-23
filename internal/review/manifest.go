@@ -13,7 +13,6 @@ import (
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
-	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/repopath"
@@ -1026,8 +1025,8 @@ func classifyFailure(err error) store.FailureClass {
 	if err == nil {
 		return store.FailureUnknown
 	}
-	var lfsErr *layerfs.Error
-	if errors.As(err, &lfsErr) {
+	msg := strings.ToLower(err.Error())
+	if strings.HasPrefix(msg, "layerfs ") || strings.Contains(msg, ": layerfs ") {
 		return store.FailureInternal
 	}
 	var idleErr *llm.StreamIdleError
@@ -1046,7 +1045,6 @@ func classifyFailure(err error) store.FailureClass {
 	if errors.As(err, &httpErr) || errors.As(err, &transportErr) || errors.As(err, &streamErr) || llm.IsFailoverEligibleError(err) {
 		return store.FailureProvider
 	}
-	msg := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(msg, "reached turn limit"):
 		return store.FailureTurnLimit

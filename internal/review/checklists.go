@@ -21,9 +21,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/gitx"
-	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/pathx"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/source"
@@ -906,15 +906,25 @@ func newInputPeeker(input *source.ReviewInput) func(ctx context.Context, path st
 		}
 		isDeleted := df != nil && df.Status == diff.StatusDeleted
 
+		if input.FS != nil {
+			if qp, ok := input.FS.(codefs.QuickPeeker); ok {
+				if line, ok := qp.PeekFirstNonBlankLine(ctx, clean, isDeleted); ok {
+					return line
+				}
+				return peekFromDiffFile(df)
+			}
+			if line, ok := peekFromBackend(ctx, input.FS, clean, isDeleted); ok {
+				return line
+			}
+			return peekFromDiffFile(df)
+		}
+
+		// Minimal fallback when input.FS == nil (e.g. unit tests constructing
+		// ReviewInput directly with only RepoDir/MainDir).
 		if isDeleted {
 			baseRef := input.Base
 			if baseRef == "" {
 				baseRef = input.MergeBase
-			}
-			if input.Snapshot != nil && input.Snapshot.Client != nil {
-				if line, ok := peekFromLayerFS(ctx, input.Snapshot, clean, true); ok {
-					return line
-				}
 			}
 			gitDir := input.MainDir
 			if gitDir == "" {
@@ -928,23 +938,15 @@ func newInputPeeker(input *source.ReviewInput) func(ctx context.Context, path st
 			return peekFromDiffFile(df)
 		}
 
-		// External LayerFS snapshot: read head page directly via Snapshot.Client.
-		if input.Snapshot != nil && input.Snapshot.Client != nil && input.Mode == source.ModeLayerFS {
-			if line, ok := peekFromLayerFS(ctx, input.Snapshot, clean, false); ok {
-				return line
-			}
-			return peekFromDiffFile(df)
-		}
-
 		// Prefer direct root-confined read when RepoDir holds the reviewed head
-		// (worktree mode, detached head worktree, or direct local test fixture).
+		// (live worktree mode, detached head worktree, or direct local test fixture).
 		useRepoDir := input.RepoDir != "" && (input.Mode == source.ModeWorktree || input.Head == "" || input.RepoDir != input.MainDir)
 		if useRepoDir {
 			if line, ok := peekFromRoot(input.RepoDir, clean, sensitive); ok {
 				return line
 			}
 		}
-		// Committed head without a checked-out worktree (e.g. LayerFS backed by git).
+		// Committed head without a checked-out worktree.
 		if input.Head != "" && input.MainDir != "" {
 			if line, ok := peekFromGit(ctx, input.MainDir, input.Head, clean); ok {
 				return line
@@ -953,6 +955,31 @@ func newInputPeeker(input *source.ReviewInput) func(ctx context.Context, path st
 		// Fallback to diff hunk lines only when hunk starts at line 1.
 		return peekFromDiffFile(df)
 	}
+}
+
+func peekFromBackend(ctx context.Context, fs codefs.Backend, cleanRel string, base bool) (string, bool) {
+	if fs == nil {
+		return "", false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callCtx, cancel := context.WithTimeout(ctx, sniffGitTimeout)
+	defer cancel()
+
+	var (
+		blob codefs.FileBlob
+		err  error
+	)
+	if base {
+		blob, err = fs.ReadBase(callCtx, cleanRel)
+	} else {
+		blob, err = fs.ReadHead(callCtx, cleanRel)
+	}
+	if err != nil || blob.Binary || (!base && blob.FromBase) {
+		return "", false
+	}
+	return firstNonBlankLine(blob.Content), true
 }
 
 func peekFromRoot(rootDir, cleanRel string, sensitive map[string]bool) (string, bool) {
@@ -992,44 +1019,6 @@ func peekFromRoot(rootDir, cleanRel string, sensitive map[string]bool) (string, 
 		return "", false
 	}
 	return firstNonBlankLineFromReader(f), true
-}
-
-func peekFromLayerFS(ctx context.Context, snap *layerfs.Snapshot, cleanRel string, base bool) (string, bool) {
-	if snap == nil || snap.Client == nil {
-		return "", false
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	callCtx, cancel := context.WithTimeout(ctx, sniffGitTimeout)
-	defer cancel()
-
-	branch, at := snap.Head, snap.HeadSHA
-	if base {
-		branch, at = snap.Base, snap.BaseSHA
-	}
-	if branch == "" {
-		return "", false
-	}
-	args := []string{"file", "read", snap.Project, branch}
-	arg := "/" + cleanRel
-	if strings.HasPrefix(arg, "-") {
-		args = append(args, "--")
-	}
-	args = append(args, arg)
-	if snap.GitDir == "" && at != "" {
-		args = append(args, "--at", at)
-	}
-	args = append(args, "--start-line", "1", "--max-lines", "32")
-
-	var page struct {
-		Text   *string
-		Binary bool
-	}
-	if err := snap.Client.Call(callCtx, nil, &page, args...); err != nil || page.Binary || page.Text == nil {
-		return "", false
-	}
-	return firstNonBlankLine(*page.Text), true
 }
 
 // peekFromGit reads the first non-blank line of ref:cleanRel via
