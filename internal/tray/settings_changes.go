@@ -6,7 +6,6 @@ import (
 	"maps"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/finding"
@@ -99,6 +98,8 @@ func (m *Model) pendingConfigFields() []string {
 		switch e.field {
 		case "concurrency":
 			draft.Concurrency = intToStr(m.cfgBase.Concurrency)
+		case "worker_concurrency":
+			draft.WorkerConcurrency = intToStr(m.cfgBase.WorkerConcurrency)
 		case "watch.limits.per_hour":
 			draft.LimitPerHour = intToStr(m.cfgBase.Watch.Limits.PerHour)
 		case "watch.limits.per_day":
@@ -211,6 +212,8 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		return choice("cfgIntensity", b.IntensityIdx, &f.IntensityIdx, m.intensityChoiceLabels()[1:])
 	case "concurrency":
 		return text("cfgConcurrency", b.Concurrency, &f.Concurrency)
+	case "worker_concurrency":
+		return text("cfgWorkerConcurrency", b.WorkerConcurrency, &f.WorkerConcurrency)
 	case "timeout":
 		return text("cfgTimeout", b.Timeout, &f.Timeout)
 	case "idle_timeout":
@@ -320,11 +323,14 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 	}
 	if strings.HasPrefix(key, "models.") && strings.HasSuffix(key, ".max_concurrency") {
 		modelKey := strings.TrimSuffix(strings.TrimPrefix(key, "models."), ".max_concurrency")
-		from := fmt.Sprintf(m.Text("limitDefault"), strconv.Itoa(store.DefaultModelConcurrency))
+		from := m.Text("modelConcurrencyUnlimited")
 		if ms, ok := b.Models[modelKey]; ok && ms.MaxConcurrency > 0 {
 			from = intToStr(ms.MaxConcurrency)
 		}
-		to := f.ModelConcurrencyInputs[modelKey]
+		to := strings.TrimSpace(f.ModelConcurrencyInputs[modelKey])
+		if to == "" || to == "0" {
+			to = m.Text("modelConcurrencyUnlimited")
+		}
 		return draftChange{
 			object: modelKey,
 			title:  m.Text("modelConcurrencyLabel"),

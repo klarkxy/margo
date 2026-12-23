@@ -1682,7 +1682,7 @@ func (m *Model) configInlineModelConcurrency(c *ui.Context, pal palette, poolNam
 	edit := raw
 	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, m.Text("modelConcurrencyShort")).FontSize(12).TextColor(pal.TextMuted)
-		input := uiCompactInput(c, &edit, strconv.Itoa(store.DefaultModelConcurrency), 56).
+		input := uiCompactInput(c, &edit, m.Text("modelConcurrencyUnlimitedShort"), 56).
 			Label(fmt.Sprintf(m.Text("modelConcurrencyFor"), fullSelection))
 		m.focusConfigEditor(focusKey, input)
 		if input.Changed() {
@@ -1720,11 +1720,11 @@ func (m *Model) configPerModelConcurrencySection(c *ui.Context, pal palette, ful
 	}
 	parsed, parseErr := parseOptInt(raw, fieldKey)
 	presets := [][2]string{
-		{"", fmt.Sprintf(m.Text("modelConcurrencyDefaultPreset"), store.DefaultModelConcurrency)},
+		{"", m.Text("modelConcurrencyUnlimited")},
+		{"2", "2"},
 		{"4", "4"},
-		{"12", "12"},
+		{"8", "8"},
 		{"16", "16"},
-		{"24", "24"},
 	}
 	ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(6).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 		ui.Text(c, fmt.Sprintf(m.Text("modelConcurrencyTitle"), displayModel)).FontSize(12).Bold().TextColor(pal.TextMuted).MaxLines(2)
@@ -1747,7 +1747,7 @@ func (m *Model) configPerModelConcurrencySection(c *ui.Context, pal palette, ful
 		})
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
 			edit := raw
-			placeholder := fmt.Sprintf(m.Text("limitDefault"), strconv.Itoa(store.DefaultModelConcurrency))
+			placeholder := m.Text("modelConcurrencyUnlimited")
 			input := uiCompactInput(c, &edit, placeholder, 110).
 				Label(fmt.Sprintf(m.Text("modelConcurrencyFor"), fullSelection))
 			m.focusConfigEditor(fieldKey, input)
@@ -1756,7 +1756,7 @@ func (m *Model) configPerModelConcurrencySection(c *ui.Context, pal palette, ful
 			}
 			ui.Text(c, m.Text("modelConcurrencyUnit")).FontSize(12).TextColor(pal.TextMuted)
 		})
-		ui.Text(c, fmt.Sprintf(m.Text("modelConcurrencyDesc"), store.DefaultModelConcurrency)).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+		ui.Text(c, m.Text("modelConcurrencyDesc")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
 		if parseErr != nil {
 			ui.Text(c, parseErr.Error()).FontSize(12).TextColor(pal.Danger).MaxLines(3)
 		} else {

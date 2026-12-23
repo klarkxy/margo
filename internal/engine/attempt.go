@@ -12,12 +12,17 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) bool {
+	return e.startAttemptWithLane(pr, now, target, nil)
+}
+
+func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *targetJob, lane *review.PoolLane) bool {
 	d := pr.decision
 	if target != nil {
 		d = policy.Decision{Trigger: triggerRecheck, Head: target.before.RecheckHead(target.request.Key()), RequestID: fmt.Sprint(target.request.ID)}
@@ -101,6 +106,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 	}
 	ra := &runningAttempt{
 		target:    target,
+		lane:      lane,
 		version:   e.pullVersion(pr.key),
 		attempt:   attempt,
 		cancel:    cancel,
@@ -117,7 +123,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 	}
 	e.indexStartedAttempt(view)
 	cfg := e.cfg
-	execCtx := e.readContext(attemptCtx)
+	execCtx := review.WithPoolLane(e.readContext(attemptCtx), lane)
 	if target != nil {
 		go e.executeTarget(execCtx, cfg, attempt, target)
 		return true
@@ -183,6 +189,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		return
 	}
 	pr.running = nil
+	e.pool.ReleaseLane(ra.lane)
 	defer ra.cancel()
 	pr.dirty = true
 	now := e.clock.Now()

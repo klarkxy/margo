@@ -71,7 +71,7 @@ margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
 margo doctor --quick @daily
 ```
 
-`concurrency` 限制同时进行的审查数量。审查内的 Agent 按模型共享并发槽：每个具体模型在所有进行中的审查里最多同时运行 `max_concurrency` 个 Agent（默认 8），模型繁忙时 survey 与 planner 阶段优先于 reviewer 扇出。可在 `margo-tray`（模型池 / 默认模型 / 供应商详情）中直接调整每个模型的 Agent 并发上限，或通过 `margo models --model <provider/model> --max-concurrency <N>` 修改而不覆盖默认 `@pool`。为模型池开启 `overflow`（`margo pools add --overflow`）后，当本轮审查的模型没有空闲槽，reviewer 与 recheck Agent 可以改在池里靠后的成员上启动；该 Agent 全程留在这个成员上，并从 survey 摘要开始，survey 与 planner 始终留在本轮审查的模型上：
+`concurrency` 限制最多同时进行的 PR 审查数（默认 2），`worker_concurrency` 限制全局最多同时运行的 Worker 数（默认 8，与模型无关）。待审查的 PR 只有在 PR 名额与 Worker 池均有空位时才会启动，池满时不会强行启动新 PR；只要空出 1–2 个 Worker，下一 PR 即可提前启动 survey 与 planner 阶段以降低等待时间。单模型并发 `max_concurrency` 默认不限流，可按需在 `margo-tray`（模型池 / 默认模型 / 供应商详情）或通过 `margo models --model <provider/model> --max-concurrency <N>` 单独设置，且不会覆盖默认 `@pool`。为模型池开启 `overflow`（`margo pools add --overflow`）后，当本轮审查的模型触发单模型并发上限且全局 Worker 仍有空位时，reviewer 与 recheck 会改在池里靠后的成员上启动；该 Agent 全程留在这个成员上并从 survey 摘要开始，survey 与 planner 始终留在本轮审查的模型上：
 
 ```json
 {

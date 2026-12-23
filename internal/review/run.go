@@ -289,7 +289,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if opts.Pool == nil {
 		opts.Pool = NewWorkerPool(opts.Concurrency)
 	}
-	opts.lane = &poolLane{}
+	if lane := poolLaneFromContext(ctx); lane != nil {
+		opts.lane = lane
+	} else {
+		opts.lane = &PoolLane{}
+	}
 	opts.Overflow = sanitizeOverflow(opts)
 	budgetFired := func() bool {
 		return budget != nil && budget.fired()

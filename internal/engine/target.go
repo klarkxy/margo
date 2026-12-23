@@ -126,7 +126,6 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 			if e.recheckStatus(q, viewer).Reason != policy.ReasonReady {
 				break
 			}
-			pr.rechecks = pr.rechecks[:i]
 			job := &targetJob{request: q, before: before, client: c, viewer: viewer}
 			if before.HasRecheckHandoff() && !before.BoundRecheck(key) {
 				for _, p := range e.pendingRechecks(k) {
@@ -136,10 +135,18 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 					}
 				}
 				if job.bound == nil {
+					pr.rechecks = pr.rechecks[:i]
 					continue
 				}
 			}
-			e.startAttempt(pr, now, job)
+			lane := e.pool.TryReserveLane(e.admissionEndpointsForPR(pr)...)
+			if lane == nil {
+				break
+			}
+			pr.rechecks = pr.rechecks[:i]
+			if !e.startAttemptWithLane(pr, now, job, lane) {
+				e.pool.ReleaseLane(lane)
+			}
 			break
 		}
 	}

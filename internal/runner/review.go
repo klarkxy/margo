@@ -111,11 +111,12 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 	canonical := func(endpoint string) string { return store.CanonicalModelEndpoint(cfg, endpoint) }
 	pool := opts.Pool
 	if pool == nil {
-		pool = review.NewWorkerPool(store.DefaultModelConcurrency)
-		pool.SetModelPolicy(
+		workerLimit := store.EffectiveWorkerConcurrency(cfg)
+		pool = review.NewWorkerPool(workerLimit)
+		pool.SetPolicy(
+			workerLimit,
 			canonical,
 			func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },
-			store.DefaultWorkerLimit(cfg),
 		)
 	}
 	overflowEnabled := poolCfg != nil && poolCfg.Overflow

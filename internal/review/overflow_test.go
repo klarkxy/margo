@@ -93,13 +93,15 @@ func runOverflowReview(t *testing.T, spare *overflowSpareStreamer, retryIncomple
 	if err != nil {
 		t.Fatal(err)
 	}
+	pool := NewWorkerPool(2)
+	pool.SetPolicy(2, nil, func(endpoint string) int { return 1 })
 	return Run(context.Background(), Options{
 		Input:           surveyTestInput(t),
 		Client:          &overflowHomeStreamer{release: release},
 		Model:           "home-model",
 		EndpointModel:   "home",
 		Plan:            "survey",
-		Pool:            NewWorkerPool(1),
+		Pool:            pool,
 		Overflow:        []Endpoint{{Name: "spare", Client: spare, Model: "spare-model", Effort: "low"}, {Name: "home", Client: spare}},
 		RetryIncomplete: retryIncomplete,
 		Artifacts:       artifacts,
@@ -170,7 +172,9 @@ func TestResumedAgentReturnsToItsCheckpointModel(t *testing.T) {
 	cp := &checkpointCoordinator{endpoint: "home"}
 	cp.cp.InProgressAgents = map[string]agent.TurnCheckpoint{"reviewer-d1": {Model: "spare", CompletedTurns: 3}}
 	spare := &overflowSpareStreamer{seen: make(chan struct{})}
-	opts := Options{Model: "home-model", EndpointModel: "home", Pool: NewWorkerPool(1), Overflow: []Endpoint{{Name: "spare", Client: spare, Model: "spare-model"}}}
+	pool := NewWorkerPool(2)
+	pool.SetPolicy(2, nil, func(endpoint string) int { return 1 })
+	opts := Options{Model: "home-model", EndpointModel: "home", Pool: pool, Overflow: []Endpoint{{Name: "spare", Client: spare, Model: "spare-model"}}}
 	slot, err := acquireAgentSlot(context.Background(), opts, cp, "reviewer-d1", priorityFanout, true)
 	if err != nil {
 		t.Fatal(err)

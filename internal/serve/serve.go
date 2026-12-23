@@ -129,7 +129,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		return grouped, nil
 	}
 	w := watch.New(watch.Options{GitHub: github, Owners: st, Pulls: watch.NewMemoryPullsCache(), Logf: logf, OpenRepos: openReposByOwner})
-	pool := review.NewWorkerPool(store.DefaultModelConcurrency)
+	pool := review.NewWorkerPool(store.EffectiveWorkerConcurrency(cfg))
 	var eng *engine.Engine
 	sampler := perf.NewSampler(5*time.Second, 720, func() (workers, limit, running int) {
 		if eng == nil {

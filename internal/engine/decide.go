@@ -56,10 +56,10 @@ func (e *Engine) reloadConfig() {
 			}
 		}
 	}
-	e.pool.SetModelPolicy(
+	e.pool.SetPolicy(
+		store.EffectiveWorkerConcurrency(cfg),
 		func(endpoint string) string { return store.CanonicalModelEndpoint(cfg, endpoint) },
 		func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },
-		store.DefaultWorkerLimit(cfg),
 	)
 	if e.onPriority != nil {
 		e.onPriority(cfg)
@@ -356,9 +356,54 @@ func (e *Engine) dispatch(now time.Time) {
 	e.dispatchRechecks(keys, now)
 }
 
+func (e *Engine) availablePRSlots() int {
+	prSlots := e.concurrency() - e.runningCount()
+	if prSlots <= 0 {
+		return 0
+	}
+	workerSlots := e.pool.AvailableSlots()
+	if workerSlots < prSlots {
+		return workerSlots
+	}
+	return prSlots
+}
+
+func (e *Engine) admissionEndpointsForPR(pr *prState) []string {
+	sel := strings.TrimSpace(e.targetSelectionForPR(pr))
+	if sel == "" {
+		return nil
+	}
+	if !store.IsPoolSyntax(sel) {
+		return []string{store.CanonicalModelEndpoint(e.cfg, sel)}
+	}
+	members, poolCfg, _, err := store.ExpandModelCandidates(e.cfg, sel)
+	if err != nil || len(members) == 0 {
+		return nil
+	}
+	healthy := make([]string, 0, len(members))
+	for _, member := range members {
+		if e.IsEndpointHealthy(member) {
+			healthy = append(healthy, store.CanonicalModelEndpoint(e.cfg, member))
+		}
+	}
+	if len(healthy) == 0 {
+		for _, member := range members {
+			healthy = append(healthy, store.CanonicalModelEndpoint(e.cfg, member))
+		}
+	}
+	if poolCfg != nil && poolCfg.EffectiveStrategy() == store.PoolStrategyFailover && len(healthy) > 0 {
+		return healthy[:1]
+	}
+	return healthy
+}
+
+func (e *Engine) poolCanStartPR(pr *prState) bool {
+	return e.pool.CanReserveLane(e.admissionEndpointsForPR(pr)...)
+}
+
 func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 	watchStarted := false
-	for slots := e.concurrency() - e.runningCount(); slots > 0; {
+	for slots := e.availablePRSlots(); slots > 0; {
 		var pick *prState
 		for _, k := range keys {
 			pr := e.prs[k]
@@ -369,6 +414,9 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 				continue
 			}
 			if pr.preparedDetail() == nil && e.preflightClient() != nil && (len(e.preparing) >= slots || e.preparing[k.FullName()] != nil) {
+				continue
+			}
+			if !e.poolCanStartPR(pr) {
 				continue
 			}
 			if pick == nil || e.beforeCandidate(pr, pick) {
@@ -411,11 +459,17 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 				continue
 			}
 		}
-		if !e.startAttempt(pick, now, nil) {
+		lane := e.pool.TryReserveLane(e.admissionEndpointsForPR(pick)...)
+		if lane == nil {
+			slots = e.availablePRSlots()
+			continue
+		}
+		if !e.startAttemptWithLane(pick, now, nil, lane) {
+			e.pool.ReleaseLane(lane)
 			pick.ready = false
 			continue
 		}
-		slots--
+		slots = e.availablePRSlots()
 		e.lastRepo = repo
 		if d.Trigger == policy.TriggerBatchRetry {
 			watchStarted = true

@@ -197,30 +197,3 @@ func CanonicalModelEndpoint(cfg Config, selection string) string {
 	}
 	return modelID
 }
-
-func DefaultWorkerLimit(cfg Config) int {
-	sel := strings.TrimSpace(cfg.Model)
-	if sel == "" {
-		return DefaultModelConcurrency
-	}
-	members, poolCfg, _, err := ExpandModelCandidates(cfg, sel)
-	if err != nil || len(members) == 0 {
-		return ModelConcurrency(cfg, sel)
-	}
-	if poolCfg != nil && !poolCfg.Overflow {
-		return ModelConcurrency(cfg, members[0])
-	}
-	seen := make(map[string]bool, len(members))
-	total := 0
-	for _, member := range members {
-		canon := CanonicalModelEndpoint(cfg, member)
-		if !seen[canon] {
-			seen[canon] = true
-			total += ModelConcurrency(cfg, canon)
-		}
-	}
-	if total <= 0 {
-		return DefaultModelConcurrency
-	}
-	return total
-}

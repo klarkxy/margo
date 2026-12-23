@@ -3,6 +3,7 @@ package tray
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -785,6 +786,16 @@ func (m *Model) concurrencyOptions() [][2]string {
 	return options
 }
 
+func (m *Model) workerConcurrencyOptions() [][2]string {
+	return [][2]string{
+		{"2", "2"},
+		{"4", "4"},
+		{"8", "8"},
+		{"12", "12"},
+		{"16", "16"},
+	}
+}
+
 func (m *Model) configSubReview(c *ui.Context) {
 	pal := pal(c)
 	card := func(title, desc string, body func()) {
@@ -877,7 +888,7 @@ func (m *Model) pollingWorkerLimitSummary() string {
 		members, poolCfg, poolKey, err := store.ExpandModelCandidates(draft, sel)
 		if err == nil && len(members) > 0 && poolCfg != nil {
 			seen := make(map[string]bool, len(members))
-			total, minLim, maxLim := 0, 0, 0
+			capped, minLim, maxLim := 0, 0, 0
 			for _, member := range members {
 				canon := store.CanonicalModelEndpoint(draft, member)
 				if seen[canon] {
@@ -885,7 +896,10 @@ func (m *Model) pollingWorkerLimitSummary() string {
 				}
 				seen[canon] = true
 				n := store.ModelConcurrency(draft, canon)
-				total += n
+				if n <= 0 {
+					continue
+				}
+				capped++
 				if minLim == 0 || n < minLim {
 					minLim = n
 				}
@@ -893,8 +907,11 @@ func (m *Model) pollingWorkerLimitSummary() string {
 					maxLim = n
 				}
 			}
-			if poolCfg.Overflow {
-				return fmt.Sprintf(m.Text("cfgWorkerLimitPoolOverflow"), "@"+poolKey, total)
+			if capped == 0 {
+				return fmt.Sprintf(m.Text("cfgWorkerLimitPoolUnlimited"), "@"+poolKey)
+			}
+			if capped < len(seen) {
+				return fmt.Sprintf(m.Text("cfgWorkerLimitPoolPartial"), "@"+poolKey, capped, len(seen))
 			}
 			if minLim == maxLim {
 				return fmt.Sprintf(m.Text("cfgWorkerLimitPoolSame"), "@"+poolKey, minLim)
@@ -902,7 +919,10 @@ func (m *Model) pollingWorkerLimitSummary() string {
 			return fmt.Sprintf(m.Text("cfgWorkerLimitPoolRange"), "@"+poolKey, minLim, maxLim)
 		}
 	}
-	return fmt.Sprintf(m.Text("cfgWorkerLimitSummary"), store.ModelConcurrency(draft, sel))
+	if n := store.ModelConcurrency(draft, sel); n > 0 {
+		return fmt.Sprintf(m.Text("cfgWorkerLimitSummary"), n)
+	}
+	return m.Text("cfgWorkerLimitUnlimited")
 }
 
 func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay, effDayLimit int) {
@@ -913,6 +933,8 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
 			m.limitTile(c, "concurrency", "cfgConcurrency", &m.cfgForm.Concurrency, intToStr(m.cfgBase.Concurrency), "2", "PR", m.Text("cfgConcurrencyDesc"),
 				m.concurrencyOptions(), nil)
+			m.limitTile(c, "worker_concurrency", "cfgWorkerConcurrency", &m.cfgForm.WorkerConcurrency, intToStr(m.cfgBase.WorkerConcurrency), strconv.Itoa(store.DefaultWorkerConcurrency), m.Text("cfgWorkerUnit"), m.Text("cfgWorkerConcurrencyDesc"),
+				m.workerConcurrencyOptions(), nil)
 		})
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 			ui.Text(c, m.pollingWorkerLimitSummary()).FontSize(12).Bold().TextColor(pal.TextMuted)

@@ -339,8 +339,17 @@ type ModelSettings struct {
 	MaxConcurrency int    `json:"max_concurrency,omitempty"`
 }
 
-const DefaultModelConcurrency = 8
+const DefaultWorkerConcurrency = 8
 
+func EffectiveWorkerConcurrency(cfg Config) int {
+	if cfg.WorkerConcurrency > 0 {
+		return cfg.WorkerConcurrency
+	}
+	return DefaultWorkerConcurrency
+}
+
+// ModelConcurrency returns the configured per-model concurrent worker cap,
+// or 0 when the model has no per-model rate limit (bounded only by the global worker limit).
 func ModelConcurrency(cfg Config, selection string) int {
 	if len(cfg.Models) > 0 {
 		canon := CanonicalModelEndpoint(cfg, selection)
@@ -354,7 +363,7 @@ func ModelConcurrency(cfg Config, selection string) int {
 			}
 		}
 	}
-	return DefaultModelConcurrency
+	return 0
 }
 
 func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID string) (ModelSettings, string) {
@@ -381,6 +390,7 @@ type Config struct {
 	Effort            string                   `json:"effort"`
 	Language          string                   `json:"language"`
 	Concurrency       int                      `json:"concurrency"`
+	WorkerConcurrency int                      `json:"worker_concurrency,omitempty"`
 	Plan              string                   `json:"plan"`
 	ProcessPriority   string                   `json:"process_priority,omitempty"`
 	Intensity         string                   `json:"intensity,omitempty"`
@@ -1068,6 +1078,9 @@ func validateConfig(cfg Config) error {
 	}
 	if cfg.Concurrency < 0 {
 		return fmt.Errorf("invalid concurrency %d", cfg.Concurrency)
+	}
+	if cfg.WorkerConcurrency < 0 {
+		return fmt.Errorf("invalid worker_concurrency %d", cfg.WorkerConcurrency)
 	}
 	if cfg.ProcessPriority != "" && cfg.ProcessPriority != "low" && cfg.ProcessPriority != "normal" {
 		return fmt.Errorf("invalid process_priority %q (must be low or normal)", cfg.ProcessPriority)

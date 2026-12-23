@@ -113,6 +113,8 @@ func TestEditableLimitErrorsBlockApply(t *testing.T) {
 	}{
 		{ConfigSubPolling, "concurrency", "cfgConcurrency", ""},
 		{ConfigSubPolling, "concurrency", "cfgConcurrency", "4.5"},
+		{ConfigSubPolling, "worker_concurrency", "cfgWorkerConcurrency", ""},
+		{ConfigSubPolling, "worker_concurrency", "cfgWorkerConcurrency", "4.5"},
 		{ConfigSubReview, "timeout", "cfgTimeout", "90days"},
 		{ConfigSubReview, "idle_timeout", "qIdleTimeout", "-1s"},
 		{ConfigSubPolling, "watch.interval", "qInterval", "0s"},
@@ -123,7 +125,11 @@ func TestEditableLimitErrorsBlockApply(t *testing.T) {
 		{ConfigSubUI, "logs.keep_days", "qKeepDays", "106752"},
 	} {
 		t.Run(tc.key+"/"+tc.value, func(t *testing.T) {
-			m, f := phaseBFixture(t, store.DefaultConfig())
+			cfg := store.DefaultConfig()
+			if tc.key == "worker_concurrency" && tc.value == "" {
+				cfg.WorkerConcurrency = store.DefaultWorkerConcurrency
+			}
+			m, f := phaseBFixture(t, cfg)
 			m.SetConfigSubPage(tc.page)
 			m.advReviewOpen, m.advPollingOpen = true, true
 			v := ui.NewTester(m.View, 1164, 1200)

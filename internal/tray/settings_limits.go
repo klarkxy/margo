@@ -92,7 +92,7 @@ func zeroUsesDefault(field, raw string) bool {
 	case "idle_timeout", "timeout":
 		d, err := time.ParseDuration(raw)
 		return err == nil && d == 0
-	case "concurrency", "logs.keep_days":
+	case "concurrency", "worker_concurrency", "logs.keep_days":
 		n, err := strconv.Atoi(raw)
 		return err == nil && n == 0
 	}

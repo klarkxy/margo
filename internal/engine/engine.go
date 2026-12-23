@@ -131,6 +131,7 @@ type runningAttempt struct {
 	stopAfterHold   bool
 	awaitingHandoff bool
 	target          *targetJob
+	lane            *review.PoolLane
 	version         pullVersion
 	attempt         Attempt
 	cancel          context.CancelFunc
@@ -315,6 +316,7 @@ type Engine struct {
 	readProbe            *prState
 	reads                *policy.GitHubReadGate
 	readChanged          <-chan struct{}
+	poolReady            chan struct{}
 	readStop             func() bool
 	readAt               time.Time
 	readEpoch            uint64
@@ -351,7 +353,7 @@ func New(opts Options) (*Engine, error) {
 		opts.LoadConfig = store.LoadConfig
 	}
 	if opts.Pool == nil {
-		opts.Pool = review.NewWorkerPool(store.DefaultModelConcurrency)
+		opts.Pool = review.NewWorkerPool(store.DefaultWorkerConcurrency)
 	}
 	shutdownGrace := opts.ShutdownGrace
 	if shutdownGrace <= 0 {
@@ -368,6 +370,7 @@ func New(opts Options) (*Engine, error) {
 		loadConfig:    opts.LoadConfig,
 		loadActive:    opts.LoadActive,
 		pool:          opts.Pool,
+		poolReady:     make(chan struct{}, 1),
 		clock:         opts.Clock,
 		reads:         policy.NewGitHubReadGate(opts.Clock.Now, nil),
 		logf:          opts.Logf,
@@ -384,6 +387,12 @@ func New(opts Options) (*Engine, error) {
 		pubCtx:        pubCtx,
 		pubCancel:     pubCancel,
 	}
+	e.pool.SetOnAvailable(func() {
+		select {
+		case e.poolReady <- struct{}{}:
+		default:
+		}
+	})
 	if rx, ok := opts.Executor.(*RunnerExecutor); ok && rx != nil {
 		if rx.IsEndpointHealthy == nil {
 			rx.IsEndpointHealthy = e.IsEndpointHealthy

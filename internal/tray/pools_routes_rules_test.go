@@ -711,10 +711,10 @@ func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
 		if _, raw := m.getModelConcurrencyInput("p1/m1", "m1"); raw != "12" {
 			t.Fatalf("coexisting bare+canon read = %q, want 12", raw)
 		}
-		// Clearing to default clears the bare override so runtime restores default 8.
+		// Clearing to default clears the bare override so runtime restores unlimited (0).
 		m.setModelConcurrencyInput("p1/m1", "m1", "")
-		if got := store.ModelConcurrency(m.cfgForm.reviewDraft(cfg), "p1/m1"); got != store.DefaultModelConcurrency {
-			t.Fatalf("after clearing default, ModelConcurrency = %d, want %d", got, store.DefaultModelConcurrency)
+		if got := store.ModelConcurrency(m.cfgForm.reviewDraft(cfg), "p1/m1"); got != 0 {
+			t.Fatalf("after clearing default, ModelConcurrency = %d, want 0 (unlimited)", got)
 		}
 
 		// Restoring original value under a legacy invalid owner config does not leave cfgDirty stuck.
@@ -748,7 +748,7 @@ func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
 		m.SetActivePage(PageConfig)
 		m.SetConfigSubPage(ConfigSubPolling)
 		v := ui.NewTester(m.View, 1180, 900)
-		wantPoolSummary := fmt.Sprintf(m.Text("cfgWorkerLimitPoolSame"), "@daily", store.DefaultModelConcurrency)
+		wantPoolSummary := fmt.Sprintf(m.Text("cfgWorkerLimitPoolUnlimited"), "@daily")
 		if !v.HasText(wantPoolSummary) {
 			t.Fatalf("missing pool worker limit summary %q on polling page: %q", wantPoolSummary, v.Texts())
 		}
@@ -764,10 +764,10 @@ func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
 			t.Fatalf("focusConfigKey was not consumed: %q", m.focusConfigKey)
 		}
 
-		// Concrete default model shows single-model summary, presets, and saves max_concurrency cleanly.
+		// Concrete default model shows unlimited summary by default, presets, and saves max_concurrency cleanly.
 		m.cfgForm.Model = "magpie/deepseek-v4.1-flash"
 		m.cfgBase.Model = "magpie/deepseek-v4.1-flash"
-		if got := m.pollingWorkerLimitSummary(); got != fmt.Sprintf(m.Text("cfgWorkerLimitSummary"), store.DefaultModelConcurrency) {
+		if got := m.pollingWorkerLimitSummary(); got != m.Text("cfgWorkerLimitUnlimited") {
 			t.Fatalf("concrete polling summary = %q", got)
 		}
 		m.JumpToModelConcurrency()
@@ -775,16 +775,16 @@ func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
 			t.Fatalf("concrete default model landed on tab %d, want modelsDefault", m.modelTab)
 		}
 		dv := ui.NewTester(func(c *ui.Context) { m.configModelDefaultSection(c, lightPalette) }, 900, 900)
-		if err := dv.Click("24"); err != nil {
-			t.Fatalf("click preset 24: %v", err)
+		if err := dv.Click("16"); err != nil {
+			t.Fatalf("click preset 16: %v", err)
 		}
 		dv.Frame()
 		next, err := m.cfgForm.toConfig(m.cfgBase)
-		if err != nil || next.Models["magpie/deepseek-v4.1-flash"].MaxConcurrency != 24 {
-			t.Fatalf("preset 24 projection: %+v err=%v", next.Models, err)
+		if err != nil || next.Models["magpie/deepseek-v4.1-flash"].MaxConcurrency != 16 {
+			t.Fatalf("preset 16 projection: %+v err=%v", next.Models, err)
 		}
-		if err := dv.Click(fmt.Sprintf(m.Text("modelConcurrencyDefaultPreset"), store.DefaultModelConcurrency)); err != nil {
-			t.Fatalf("click default preset: %v", err)
+		if err := dv.Click(m.Text("modelConcurrencyUnlimited")); err != nil {
+			t.Fatalf("click unlimited preset: %v", err)
 		}
 		dv.Frame()
 		next, err = m.cfgForm.toConfig(m.cfgBase)

@@ -222,6 +222,12 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("concurrency", fmt.Sprintf("%d", concurrency), concSource, concExplicit)
 
+	workerConc, workerSource, workerExplicit := DefaultWorkerConcurrency, "default", ""
+	if cfg.WorkerConcurrency > 0 {
+		workerConc, workerSource, workerExplicit = cfg.WorkerConcurrency, "config", fmt.Sprintf("%d", cfg.WorkerConcurrency)
+	}
+	add("worker_concurrency", fmt.Sprintf("%d", workerConc), workerSource, workerExplicit)
+
 	priority, prioSource, prioExplicit := "low", "default", ""
 	if cfg.ProcessPriority != "" {
 		priority, prioSource, prioExplicit = cfg.ProcessPriority, "config", cfg.ProcessPriority
