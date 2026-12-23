@@ -1,6 +1,8 @@
 package finding
 
 import (
+	"errors"
+	"os"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -283,11 +285,11 @@ func TestResolveLocationFullHeadFileFallback(t *testing.T) {
 		}},
 	}}}
 	head := "package p\nvar changed = true\n\nfunc helper() int {\n\treturn 42\n}\n"
-	readHead := func(path string) (string, bool) {
+	readHead := func(path string) (string, error) {
 		if path == "full.go" {
-			return head, true
+			return head, nil
 		}
-		return "", false
+		return "", os.ErrNotExist
 	}
 	f := Finding{Path: "full.go", StartLine: 100, EndLine: 100, ExistingCode: "return 42"}
 	if !ResolveLocation(&f, set, readHead) {
@@ -514,6 +516,265 @@ func TestFilterKnownDriftResilientFingerprintAndRenames(t *testing.T) {
 		}}
 		if got := FilterKnownWithDiff(foundAtHeadB, swapKnown, swapDiff); len(got) != 0 {
 			t.Fatalf("swapped file rename failed to filter known finding: %#v", got)
+		}
+	})
+
+	t.Run("numbered diff prefix stripped in CodeFingerprint across line shifts", func(t *testing.T) {
+		k1 := CodeFingerprint(KindBug, "x.go", "   10 + if err != nil {\n   11 + \treturn err\n   12 + }")
+		k2 := CodeFingerprint(KindBug, "x.go", "   42 + if err != nil {\n   43 + \treturn err\n   44 + }")
+		k3 := CodeFingerprint(KindBug, "x.go", "if err != nil { return err }")
+		if k1 == "" || k1 != k2 || k1 != k3 {
+			t.Fatalf("numbered diff fingerprints diverged: %q vs %q vs %q", k1, k2, k3)
+		}
+	})
+
+	t.Run("ambiguous common existing_code in one file does not filter distinct finding", func(t *testing.T) {
+		knownDup := []Finding{
+			{
+				ID:           Fingerprint(KindBug, "x.go", "Swallowed error on open"),
+				Kind:         KindBug,
+				Path:         "x.go",
+				StartLine:    10,
+				EndLine:      10,
+				ExistingCode: "return nil",
+				Title:        "Swallowed error on open",
+			},
+		}
+		foundBoth := []Finding{
+			{
+				ID:           Fingerprint(KindBug, "x.go", "Reworded open error"),
+				Kind:         KindBug,
+				Path:         "x.go",
+				StartLine:    10,
+				EndLine:      10,
+				ExistingCode: "return nil",
+				Title:        "Reworded open error",
+			},
+			{
+				ID:           Fingerprint(KindBug, "x.go", "Swallowed error on close"),
+				Kind:         KindBug,
+				Path:         "x.go",
+				StartLine:    80,
+				EndLine:      80,
+				ExistingCode: "return nil",
+				Title:        "Swallowed error on close",
+			},
+		}
+		got := FilterKnown(foundBoth, knownDup)
+		if len(got) != 1 || got[0].StartLine != 80 {
+			t.Fatalf("expected only distinct line-80 finding to survive, got %#v", got)
+		}
+
+		// Two known findings with same common snippet do not suppress a new 3rd location.
+		twoKnown := append(knownDup, Finding{
+			ID:           Fingerprint(KindBug, "x.go", "Swallowed error on write"),
+			Kind:         KindBug,
+			Path:         "x.go",
+			StartLine:    40,
+			EndLine:      40,
+			ExistingCode: "return nil",
+			Title:        "Swallowed error on write",
+		})
+		thirdNew := []Finding{{
+			ID:           Fingerprint(KindBug, "x.go", "Swallowed error on flush"),
+			Kind:         KindBug,
+			Path:         "x.go",
+			StartLine:    120,
+			EndLine:      120,
+			ExistingCode: "return nil",
+			Title:        "Swallowed error on flush",
+		}}
+		if got := FilterKnown(thirdNew, twoKnown); len(got) != 1 {
+			t.Fatalf("multi-known common snippet falsely filtered distinct finding: %#v", got)
+		}
+	})
+}
+
+func TestResolveLocationPrioritizesRemovedOverFullHead(t *testing.T) {
+	t.Run("deletion-only hunk does not jump to unrelated identical head line", func(t *testing.T) {
+		set := &diff.Set{Files: []*diff.File{{
+			Path:   "del.go",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				BaseStart: 50,
+				BaseCount: 1,
+				HeadStart: 10,
+				HeadCount: 0,
+				Lines: []diff.Line{
+					{Kind: diff.LineRemoved, BaseLine: 50, Text: "cleanup()"},
+				},
+			}},
+		}}}
+		readHead := func(path string) (string, error) {
+			if path == "del.go" {
+				return "package p\nfunc other() {\n\tcleanup()\n}\n", nil
+			}
+			return "", os.ErrNotExist
+		}
+		f := Finding{Path: "del.go", StartLine: 10, EndLine: 10, ExistingCode: "cleanup()"}
+		if ResolveLocation(&f, set, readHead) {
+			t.Fatalf("deletion-only hunk should not resolve to unrelated head line: %#v", f)
+		}
+		Anchor(&f, set)
+		if f.Inline || f.StartLine != 10 {
+			t.Fatalf("expected non-inline at 10, got %#v", f)
+		}
+	})
+
+	t.Run("mixed hunk snaps removed line to adjacent surviving head line instead of unrelated head line", func(t *testing.T) {
+		set := &diff.Set{Files: []*diff.File{{
+			Path:   "mixed.go",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 15,
+				HeadCount: 2,
+				Lines: []diff.Line{
+					{Kind: diff.LineContext, BaseLine: 15, HeadLine: 15, Text: "func a() {"},
+					{Kind: diff.LineRemoved, BaseLine: 16, Text: "\tcleanup()"},
+					{Kind: diff.LineContext, BaseLine: 17, HeadLine: 16, Text: "}"},
+				},
+			}},
+		}}}
+		readHead := func(path string) (string, error) {
+			if path == "mixed.go" {
+				return "package p\nfunc unrelated() {\n\tcleanup()\n}\n", nil
+			}
+			return "", os.ErrNotExist
+		}
+		f := Finding{Path: "mixed.go", StartLine: 16, EndLine: 16, ExistingCode: "cleanup()"}
+		if !ResolveLocation(&f, set, readHead) {
+			t.Fatal("expected mixed-hunk removed line to snap to surviving head line")
+		}
+		if f.StartLine != 16 || f.EndLine != 16 {
+			t.Fatalf("got %d-%d, want 16-16", f.StartLine, f.EndLine)
+		}
+	})
+}
+
+func TestResolveLocationPreservesRawStartLineForCrossFileDedupe(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{
+		{
+			Path:   "a.go",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 20,
+				HeadCount: 2,
+				Lines: []diff.Line{
+					{Kind: diff.LineAdded, HeadLine: 20, Text: "x := load()"},
+					{Kind: diff.LineAdded, HeadLine: 21, Text: "use(x)"},
+				},
+			}},
+		},
+		{
+			Path:   "b.go",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 40,
+				HeadCount: 1,
+				Lines: []diff.Line{
+					{Kind: diff.LineAdded, HeadLine: 40, Text: "save(x)"},
+				},
+			}},
+		},
+	}}
+	evidence := []Ref{
+		{Path: "a.go", StartLine: 18, EndLine: 20},
+		{Path: "b.go", StartLine: 40, EndLine: 40},
+	}
+	a := Finding{Kind: KindBug, Severity: SeverityHigh, Path: "a.go", StartLine: 18, EndLine: 20, ExistingCode: "x := load()", Evidence: evidence}
+	b := Finding{Kind: KindBug, Severity: SeverityLow, Path: "b.go", StartLine: 40, EndLine: 40, Evidence: evidence}
+	ResolveLocation(&a, set, nil)
+	Anchor(&a, set)
+	Anchor(&b, set)
+	if a.StartLine != 20 || a.rawStartLine != 18 {
+		t.Fatalf("expected rawStartLine=18 preserved after ResolveLocation, got start=%d raw=%d", a.StartLine, a.rawStartLine)
+	}
+	if out := Dedupe([]Finding{a, b}); len(out) != 1 {
+		t.Fatalf("cross-file dedupe failed after ResolveLocation moved start_line: %#v", out)
+	}
+}
+
+func TestResolveLocationWrongPathInUneditedFileStillRelocates(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{{
+		Path:   "edited.go",
+		Status: diff.StatusModified,
+		Hunks: []*diff.Hunk{{
+			HeadStart: 10,
+			HeadCount: 1,
+			Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 10, Text: "targetCall()"}},
+		}},
+	}}}
+	readHead := func(path string) (string, error) {
+		switch path {
+		case "unedited.go":
+			return "package p\nfunc old() {\n\ttargetCall()\n}\n", nil
+		case "edited.go":
+			return "package p\n\n\n\n\n\n\n\n\n\ttargetCall()\n", nil
+		default:
+			return "", os.ErrNotExist
+		}
+	}
+	f := Finding{Path: "unedited.go", StartLine: 10, EndLine: 10, ExistingCode: "targetCall()"}
+	if !ResolveLocation(&f, set, readHead) {
+		t.Fatal("expected relocation to edited.go")
+	}
+	Anchor(&f, set)
+	if !f.Inline || f.Path != "edited.go" || f.StartLine != 10 {
+		t.Fatalf("wrong-path unedited full-head hit blocked relocation: %#v", f)
+	}
+}
+
+func TestRelocateAcrossFilesChecksAllChangedFilesAndAbortsOnReadError(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{
+		{
+			Path:   "a.go",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 10,
+				HeadCount: 1,
+				Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 10, Text: "needle()"}},
+			}},
+		},
+		{
+			Path:   "b.go",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 1,
+				HeadCount: 1,
+				Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 1, Text: "otherChange()"}},
+			}},
+		},
+	}}
+
+	t.Run("does not relocate when another changed file matches in full head", func(t *testing.T) {
+		readHead := func(path string) (string, error) {
+			if path == "b.go" {
+				return "package p\nfunc f() {\n\tneedle()\n}\n", nil
+			}
+			return "", os.ErrNotExist
+		}
+		f := Finding{Path: "wrong.go", StartLine: 10, EndLine: 10, ExistingCode: "needle()"}
+		if RelocateAcrossFiles(&f, set, readHead) {
+			t.Fatalf("should treat diff+full-head cross-file match as ambiguous: %#v", f)
+		}
+		if f.Path != "wrong.go" {
+			t.Fatalf("path mutated to %q", f.Path)
+		}
+	})
+
+	t.Run("aborts relocation when reading another eligible file fails", func(t *testing.T) {
+		readHead := func(path string) (string, error) {
+			if path == "b.go" {
+				return "", errors.New("i/o timeout")
+			}
+			return "", os.ErrNotExist
+		}
+		f := Finding{Path: "wrong.go", StartLine: 10, EndLine: 10, ExistingCode: "needle()"}
+		if RelocateAcrossFiles(&f, set, readHead) {
+			t.Fatalf("should abort relocation on readHead error: %#v", f)
+		}
+		if f.Path != "wrong.go" {
+			t.Fatalf("path mutated to %q", f.Path)
 		}
 	})
 }

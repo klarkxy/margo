@@ -1,6 +1,8 @@
 package finding
 
 import (
+	"errors"
+	"os"
 	"regexp"
 	"strings"
 
@@ -8,8 +10,10 @@ import (
 )
 
 // HeadFileReader reads the head-side full text of a repository-relative path.
-// It returns ("", false) when the file is unavailable, deleted, binary, or denied.
-type HeadFileReader func(path string) (string, bool)
+// It returns os.ErrNotExist when the file is absent (or non-text/deleted), and
+// another non-nil error when reading fails so callers can distinguish missing
+// files from read failures.
+type HeadFileReader func(path string) (string, error)
 
 type numberedLine struct {
 	num  int
@@ -64,52 +68,66 @@ func ResolveLocation(f *Finding, set *diff.Set, readHead HeadFileReader) bool {
 	if file != nil && file.Status != diff.StatusDeleted && !file.Binary {
 		matches := findMatchesInDiffFile(file, target)
 		if span, status := pickClosestMatch(matches, f.StartLine); status == matchResolved {
-			f.StartLine = span.start
-			f.EndLine = span.end
+			setResolvedSpan(f, span)
 			return true
 		} else if status == matchAmbiguous {
 			return false
 		}
 	}
 
-	// 2. Search full head file text in f.Path.
-	if readHead != nil && f.Path != "" && (file == nil || (file.Status != diff.StatusDeleted && !file.Binary && file.ExcludedReason == "")) {
-		if content, ok := readHead(f.Path); ok {
-			matches := findMatchesInHeadContent(content, target)
-			if span, status := pickClosestMatch(matches, f.StartLine); status == matchResolved {
-				f.StartLine = span.start
-				f.EndLine = span.end
-				return true
-			} else if status == matchAmbiguous {
-				return false
-			}
-		}
-	}
-
-	// 3. If the snippet matches removed lines in f.Path, snap only to an
-	// adjacent surviving head line in the same hunk (never base line numbers).
-	// For pure deletion-only hunks (no surviving head lines), leave unmoved
-	// without relocating so Anchor degrades cleanly to Inline=false.
+	// 2. Check removed lines in f.Path BEFORE full-head search so a deleted
+	// snippet in a diff hunk snaps to an adjacent surviving head line (or
+	// degrades to Inline=false for deletion-only hunks) instead of jumping to
+	// an unrelated identical line elsewhere in the file.
 	if file != nil && !file.Binary {
 		span, status := resolveRemovedInDiffFile(file, target, f.StartLine)
 		switch status {
 		case matchResolved:
-			f.StartLine = span.start
-			f.EndLine = span.end
+			setResolvedSpan(f, span)
 			return true
 		case matchAmbiguous, matchDeletionOnly:
 			return false
 		}
 	}
 
+	// 3. Search full head file text in f.Path.
+	var nonCommentableSpan *lineSpan
+	if readHead != nil && f.Path != "" && (file == nil || (file.Status != diff.StatusDeleted && !file.Binary && file.ExcludedReason == "")) {
+		if content, err := readHead(f.Path); err == nil {
+			matches := findMatchesInHeadContent(content, target)
+			if span, status := pickClosestMatch(matches, f.StartLine); status == matchResolved {
+				if file != nil && hasCommentableOverlap(file, span) {
+					setResolvedSpan(f, span)
+					return true
+				}
+				// Non-commentable full-head hit (outside diff hunks or in an
+				// unedited file): give unique cross-file relocation a chance
+				// first before keeping this off-diff location.
+				s := span
+				nonCommentableSpan = &s
+			} else if status == matchAmbiguous && file != nil {
+				return false
+			}
+		}
+	}
+
 	// 4. Relocate across other changed files only on a unique file match.
-	return RelocateAcrossFiles(f, set, readHead)
+	if RelocateAcrossFiles(f, set, readHead) {
+		return true
+	}
+
+	if nonCommentableSpan != nil {
+		setResolvedSpan(f, *nonCommentableSpan)
+		return true
+	}
+	return false
 }
 
 // RelocateAcrossFiles searches other changed files in set for f.ExistingCode
-// on the head side. It updates f.Path, f.StartLine, and f.EndLine only when
-// exactly one other changed file matches and the match position inside that
-// file is unambiguous. Otherwise f is left unchanged.
+// on the head side (diff hunks and full head file when readHead is provided).
+// It updates f.Path, f.StartLine, and f.EndLine only when every eligible file
+// can be inspected without read failure, exactly one other changed file
+// matches, and the match position inside that file is unambiguous.
 func RelocateAcrossFiles(f *Finding, set *diff.Set, readHead HeadFileReader) bool {
 	if f == nil || set == nil {
 		return false
@@ -124,53 +142,45 @@ func RelocateAcrossFiles(f *Finding, set *diff.Set, readHead HeadFileReader) boo
 		matches []lineSpan
 	}
 
-	// Pass 1: head-side diff hunks across all other reviewable changed files.
-	var diffMatches []fileMatch
+	var matched []fileMatch
 	for _, df := range set.Files {
 		if !eligibleRelocationFile(df, f.Path) {
 			continue
 		}
-		if matches := findMatchesInDiffFile(df, target); len(matches) > 0 {
-			diffMatches = append(diffMatches, fileMatch{path: df.Path, matches: matches})
+		if diffMatches := findMatchesInDiffFile(df, target); len(diffMatches) > 0 {
+			matched = append(matched, fileMatch{path: df.Path, matches: diffMatches})
+			if len(matched) > 1 {
+				return false
+			}
+			continue
 		}
-	}
-	if len(diffMatches) > 1 {
-		return false
-	}
-	if len(diffMatches) == 1 {
-		span, status := pickClosestMatch(diffMatches[0].matches, f.StartLine)
-		if status != matchResolved {
+		if readHead == nil {
+			continue
+		}
+		content, err := readHead(df.Path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			// Abort relocation when an eligible file cannot be read, since
+			// partial coverage cannot prove cross-file uniqueness.
 			return false
 		}
-		applyRelocation(f, diffMatches[0].path, span)
-		return true
+		if headMatches := findMatchesInHeadContent(content, target); len(headMatches) > 0 {
+			matched = append(matched, fileMatch{path: df.Path, matches: headMatches})
+			if len(matched) > 1 {
+				return false
+			}
+		}
 	}
-
-	// Pass 2: full head text of other reviewable changed files when available.
-	if readHead == nil {
+	if len(matched) != 1 {
 		return false
 	}
-	var headMatches []fileMatch
-	for _, df := range set.Files {
-		if !eligibleRelocationFile(df, f.Path) {
-			continue
-		}
-		content, ok := readHead(df.Path)
-		if !ok {
-			continue
-		}
-		if matches := findMatchesInHeadContent(content, target); len(matches) > 0 {
-			headMatches = append(headMatches, fileMatch{path: df.Path, matches: matches})
-		}
-	}
-	if len(headMatches) != 1 {
-		return false
-	}
-	span, status := pickClosestMatch(headMatches[0].matches, f.StartLine)
+	span, status := pickClosestMatch(matched[0].matches, f.StartLine)
 	if status != matchResolved {
 		return false
 	}
-	applyRelocation(f, headMatches[0].path, span)
+	applyRelocation(f, matched[0].path, span)
 	return true
 }
 
@@ -183,15 +193,39 @@ func eligibleRelocationFile(df *diff.File, currentPath string) bool {
 		df.ExcludedReason == ""
 }
 
+func setResolvedSpan(f *Finding, span lineSpan) {
+	if f.rawStartLine == 0 && f.StartLine > 0 && span.start != f.StartLine {
+		f.rawStartLine = f.StartLine
+	}
+	f.StartLine = span.start
+	f.EndLine = span.end
+}
+
 func applyRelocation(f *Finding, newPath string, span lineSpan) {
 	oldPath := f.Path
 	oldDefaultID := Fingerprint(f.Kind, oldPath, f.Title)
 	f.Path = newPath
 	f.StartLine = span.start
 	f.EndLine = span.end
+	f.rawStartLine = 0
 	if f.ID == "" || f.ID == oldDefaultID {
 		f.ID = Fingerprint(f.Kind, newPath, f.Title)
 	}
+}
+
+func hasCommentableOverlap(file *diff.File, span lineSpan) bool {
+	if file == nil {
+		return false
+	}
+	for _, h := range file.Hunks {
+		if h == nil {
+			continue
+		}
+		if _, _, count := commentableRange(h, span.start, span.end); count > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func findDiffFile(set *diff.Set, path string) *diff.File {

@@ -155,16 +155,31 @@ func NormalizeCode(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+// NormalizeCodeForFingerprint normalizes existing_code for drift-resilient
+// matching. When all non-blank lines carry Margo numbered-diff prefixes, those
+// prefixes are stripped before collapsing whitespace so shifted line numbers
+// produce the same fingerprint as raw source lines.
+func NormalizeCodeForFingerprint(s string) string {
+	lines := parseExistingCode(s)
+	if len(lines) == 0 {
+		return ""
+	}
+	if stripped, ok := stripNumberedDiffLines(lines); ok {
+		lines = stripped
+	}
+	return NormalizeCode(strings.Join(lines, "\n"))
+}
+
 func Fingerprint(kind Kind, path, title string) string {
 	sum := sha1.Sum([]byte(string(kind) + "\x00" + path + "\x00" + NormalizeTitle(title)))
 	return hex.EncodeToString(sum[:])[:12]
 }
 
 // CodeFingerprint returns a drift-resilient secondary fingerprint derived from
-// kind, path, and whitespace-normalized existing_code. Returns "" when
-// existingCode contains no non-whitespace characters.
+// kind, path, and normalized existing_code. Returns "" when existingCode
+// contains no non-whitespace characters.
 func CodeFingerprint(kind Kind, path, existingCode string) string {
-	norm := NormalizeCode(existingCode)
+	norm := NormalizeCodeForFingerprint(existingCode)
 	if norm == "" {
 		return ""
 	}
@@ -539,7 +554,7 @@ func FilterKnownWithRenames(found, known []Finding, renames map[string]string) [
 		return found
 	}
 	knownBaseIDs := make(map[string]bool, len(known))
-	knownCodeKeys := make(map[string]bool, len(known))
+	knownByCode := make(map[string][]Finding, len(known))
 	var knownRenamedTitleKeys map[string]bool
 	if len(renames) > 0 {
 		knownRenamedTitleKeys = make(map[string]bool, len(known))
@@ -550,10 +565,16 @@ func FilterKnownWithRenames(found, known []Finding, renames map[string]string) [
 		}
 		mapped := resolveRenamePath(b.Path, renames)
 		if key := CodeFingerprint(b.Kind, mapped, b.ExistingCode); key != "" {
-			knownCodeKeys[key] = true
+			knownByCode[key] = append(knownByCode[key], b)
 		}
 		if knownRenamedTitleKeys != nil && b.Kind != "" && mapped != "" && b.Title != "" {
 			knownRenamedTitleKeys[Fingerprint(b.Kind, mapped, b.Title)] = true
+		}
+	}
+	foundCodeCounts := make(map[string]int, len(found))
+	for _, a := range found {
+		if key := CodeFingerprint(a.Kind, a.Path, a.ExistingCode); key != "" {
+			foundCodeCounts[key]++
 		}
 	}
 	out := found[:0]
@@ -563,8 +584,15 @@ func FilterKnownWithRenames(found, known []Finding, renames map[string]string) [
 		}
 		// Found findings are already at HEAD paths; compare directly against
 		// forward-mapped known paths.
-		if key := CodeFingerprint(a.Kind, a.Path, a.ExistingCode); key != "" && knownCodeKeys[key] {
-			continue
+		if key := CodeFingerprint(a.Kind, a.Path, a.ExistingCode); key != "" {
+			if matches := knownByCode[key]; len(matches) > 0 {
+				if len(matches) == 1 && foundCodeCounts[key] == 1 {
+					continue
+				}
+				if matchesAmbiguousKnownCode(a, matches) {
+					continue
+				}
+			}
 		}
 		if knownRenamedTitleKeys != nil && a.Kind != "" && a.Path != "" && a.Title != "" &&
 			knownRenamedTitleKeys[Fingerprint(a.Kind, a.Path, a.Title)] {
@@ -573,4 +601,18 @@ func FilterKnownWithRenames(found, known []Finding, renames map[string]string) [
 		out = append(out, a)
 	}
 	return out
+}
+
+func matchesAmbiguousKnownCode(a Finding, matches []Finding) bool {
+	normTitle := NormalizeTitle(a.Title)
+	aEnd := max(a.StartLine, a.EndLine)
+	for _, b := range matches {
+		if normTitle != "" && normTitle == NormalizeTitle(b.Title) {
+			return true
+		}
+		if a.StartLine > 0 && b.StartLine > 0 && overlaps(a.StartLine, aEnd, b.StartLine, max(b.StartLine, b.EndLine)) {
+			return true
+		}
+	}
+	return false
 }

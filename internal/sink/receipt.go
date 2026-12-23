@@ -8,6 +8,8 @@ import (
 
 func PublishMarker(id string) string { return "<!-- margo-publish:" + id + " -->" }
 
+func PublishPartMarker(id string) string { return "<!-- margo-publish:" + id + ":part -->" }
+
 // MatchResolution returns (0, true) for uncertain delivery. Retrying a POST in
 // that state could duplicate a reply, while picking an ID could claim a copy.
 func MatchResolution(comments []gh.PullComment, root, publisher int64, body, publishID string) (int64, bool) {

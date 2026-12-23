@@ -105,8 +105,9 @@ func TestPublishGitHubReviewBatchesBy50Comments(t *testing.T) {
 	})
 
 	res, err := PublishGitHubReview(context.Background(), client, PublishOptions{
-		Draft:      draft,
-		BodySuffix: "<!-- margo-publish:test -->",
+		Draft:          draft,
+		BodySuffix:     PublishMarker("intent-1"),
+		PartBodySuffix: PublishPartMarker("intent-1"),
 	})
 	if err != nil {
 		t.Fatalf("PublishGitHubReview error: %v", err)
@@ -120,13 +121,13 @@ func TestPublishGitHubReviewBatchesBy50Comments(t *testing.T) {
 			t.Errorf("batch %d had %d comments, want %d", i, got, want)
 		}
 	}
-	if !strings.Contains((*recorded)[0].Body, "<!-- margo-publish:test -->") {
-		t.Fatalf("primary batch missing publish marker: %q", (*recorded)[0].Body)
+	if (*recorded)[0].Body != PublishPartMarker("intent-1") || (*recorded)[1].Body != PublishPartMarker("intent-1") {
+		t.Fatalf("intermediate batches missing part marker: %q and %q", (*recorded)[0].Body, (*recorded)[1].Body)
 	}
-	if (*recorded)[1].Body != "" || (*recorded)[2].Body != "" {
-		t.Fatalf("continuation batches should have empty body, got %q and %q", (*recorded)[1].Body, (*recorded)[2].Body)
+	if !strings.Contains((*recorded)[2].Body, PublishMarker("intent-1")) || !strings.Contains((*recorded)[2].Body, "125 findings, 125 inline comments") {
+		t.Fatalf("final primary batch missing summary/marker:\n%s", (*recorded)[2].Body)
 	}
-	if res.Primary.ID != 100 || len(res.Reviews) != 3 || len(res.PostedComments) != 125 || len(res.Quarantined) != 0 {
+	if res.Primary.ID != 102 || len(res.Reviews) != 3 || len(res.PostedComments) != 125 || len(res.Quarantined) != 0 {
 		t.Fatalf("unexpected PublishResult: primary=%d reviews=%d postedComments=%d quarantined=%d",
 			res.Primary.ID, len(res.Reviews), len(res.PostedComments), len(res.Quarantined))
 	}
@@ -137,8 +138,8 @@ func TestPublishGitHubReviewBatchesBy50Comments(t *testing.T) {
 	}
 }
 
-func TestPublishGitHubReviewQuarantinesSingle422AndRebatches(t *testing.T) {
-	t.Run("first comment invalid via generic line 422 rebuilds primary body and rebatches", func(t *testing.T) {
+func TestPublishGitHubReviewQuarantinesSingle422AndKeepsExactPrimarySummary(t *testing.T) {
+	t.Run("generic 422 on comment 1 preserves split boundaries and posts exact final primary summary", func(t *testing.T) {
 		draft := makeInlineDraft(8)
 		client, recorded := newOfflineGitHubMock(t, func(req recordedReviewRequest, _ int) (int, any) {
 			for _, c := range req.Comments {
@@ -156,16 +157,10 @@ func TestPublishGitHubReviewQuarantinesSingle422AndRebatches(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PublishGitHubReview error: %v", err)
 		}
-		if len(res.Reviews) != 1 {
-			t.Fatalf("expected 1 submitted review after re-batching, got %d", len(res.Reviews))
-		}
 		if len(res.PostedComments) != 7 || len(res.Quarantined) != 1 || res.Quarantined[0].ID != "f001" {
 			t.Fatalf("unexpected quarantine outcome: posted=%d quarantined=%#v", len(res.PostedComments), res.Quarantined)
 		}
 		lastReq := (*recorded)[len(*recorded)-1]
-		if len(lastReq.Comments) != 7 {
-			t.Fatalf("re-batched request had %d comments, want 7", len(lastReq.Comments))
-		}
 		if !strings.Contains(lastReq.Body, "## Findings not attachable to changed lines") || !strings.Contains(lastReq.Body, "Finding 001") {
 			t.Fatalf("primary body missing degraded finding:\n%s", lastReq.Body)
 		}
@@ -174,7 +169,7 @@ func TestPublishGitHubReviewQuarantinesSingle422AndRebatches(t *testing.T) {
 		}
 	})
 
-	t.Run("middle comment invalid in multi-batch publish quarantines only invalid line", func(t *testing.T) {
+	t.Run("late comment 37 in 60-comment draft yields exact primary summary 60 findings 59 inline", func(t *testing.T) {
 		draft := makeInlineDraft(60)
 		client, recorded := newOfflineGitHubMock(t, func(req recordedReviewRequest, _ int) (int, any) {
 			for _, c := range req.Comments {
@@ -183,8 +178,8 @@ func TestPublishGitHubReviewQuarantinesSingle422AndRebatches(t *testing.T) {
 						"message": "Validation Failed",
 						"errors": []map[string]any{{
 							"resource": "PullRequestReviewComment",
-							"field":    "pull_request_review_comment.line",
-							"message":  "Line could not be resolved",
+							"field":    "line",
+							"code":     "invalid",
 						}},
 					}
 				}
@@ -202,27 +197,25 @@ func TestPublishGitHubReviewQuarantinesSingle422AndRebatches(t *testing.T) {
 		if len(res.Quarantined) != 1 || res.Quarantined[0].ID != "f037" {
 			t.Fatalf("unexpected quarantined findings: %#v", res.Quarantined)
 		}
-		// Final successful request should carry the degraded finding #37 and re-batched [38..60].
 		lastReq := (*recorded)[len(*recorded)-1]
-		if len(lastReq.Comments) != 23 {
-			t.Fatalf("re-batched tail had %d comments, want 23 (lines 38..60)", len(lastReq.Comments))
+		if !strings.Contains(lastReq.Body, "60 findings, 59 inline comments") {
+			t.Fatalf("primary summary count inaccurate after late quarantine:\n%s", lastReq.Body)
 		}
 		if !strings.Contains(lastReq.Body, "Finding 037") {
-			t.Fatalf("degraded finding 037 missing from follow-up body:\n%s", lastReq.Body)
+			t.Fatalf("degraded finding 037 missing from primary body:\n%s", lastReq.Body)
 		}
 	})
 
-	t.Run("explicit comments[idx] 422 quarantines directly in 2 calls", func(t *testing.T) {
-		draft := makeInlineDraft(6)
-		client, recorded := newOfflineGitHubMock(t, func(req recordedReviewRequest, _ int) (int, any) {
-			for i, c := range req.Comments {
-				if c.Line == 4 {
+	t.Run("two adjacent bad comments in 50-comment batch do not restart bisection from 50", func(t *testing.T) {
+		draft := makeInlineDraft(50)
+		fail422 := 0
+		client, _ := newOfflineGitHubMock(t, func(req recordedReviewRequest, _ int) (int, any) {
+			for _, c := range req.Comments {
+				if c.Line == 1 || c.Line == 2 {
+					fail422++
 					return http.StatusUnprocessableEntity, map[string]any{
-						"message": "Validation Failed",
-						"errors": []map[string]any{{
-							"field":   fmt.Sprintf("comments[%d].line", i),
-							"message": "must be part of the diff",
-						}},
+						"message": "Unprocessable Entity",
+						"errors":  []string{"Line could not be resolved"},
 					}
 				}
 			}
@@ -233,15 +226,71 @@ func TestPublishGitHubReviewQuarantinesSingle422AndRebatches(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PublishGitHubReview error: %v", err)
 		}
-		if len(*recorded) != 2 {
-			t.Fatalf("expected 2 HTTP calls with indexed 422 fast path, got %d", len(*recorded))
+		if len(res.PostedComments) != 48 || len(res.Quarantined) != 2 {
+			t.Fatalf("posted=%d quarantined=%d", len(res.PostedComments), len(res.Quarantined))
 		}
-		if len(res.PostedComments) != 5 || len(res.Quarantined) != 1 || res.Quarantined[0].ID != "f004" {
-			t.Fatalf("unexpected result: posted=%d quarantined=%#v", len(res.PostedComments), res.Quarantined)
+		// Preserving splitStack keeps 422 calls at ~8 instead of restarting from 50 (~12+).
+		if fail422 > 9 {
+			t.Fatalf("expected bounded 422 calls (<=9) preserving splitStack, got %d", fail422)
 		}
 	})
 
-	t.Run("all comments invalid degrades entire review to body-only", func(t *testing.T) {
+	t.Run("explicit comments[idx] 422 quarantines directly in 2 calls including per-comment body too long", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  func(i int) map[string]any
+		}{
+			{
+				name: "comments[i].line",
+				err: func(i int) map[string]any {
+					return map[string]any{
+						"message": "Validation Failed",
+						"errors": []map[string]any{{
+							"field":   fmt.Sprintf("comments[%d].line", i),
+							"message": "must be part of the diff",
+						}},
+					}
+				},
+			},
+			{
+				name: "per-comment body too long",
+				err: func(i int) map[string]any {
+					return map[string]any{
+						"message": "Validation Failed",
+						"errors": []map[string]any{{
+							"resource": "PullRequestReviewComment",
+							"field":    fmt.Sprintf("comments[%d].body", i),
+							"message":  "Body is too long",
+						}},
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				draft := makeInlineDraft(6)
+				client, recorded := newOfflineGitHubMock(t, func(req recordedReviewRequest, _ int) (int, any) {
+					for i, c := range req.Comments {
+						if c.Line == 4 {
+							return http.StatusUnprocessableEntity, tc.err(i)
+						}
+					}
+					return http.StatusOK, nil
+				})
+				res, err := PublishGitHubReview(context.Background(), client, PublishOptions{Draft: draft})
+				if err != nil {
+					t.Fatalf("PublishGitHubReview error: %v", err)
+				}
+				if len(*recorded) != 2 {
+					t.Fatalf("expected 2 HTTP calls with indexed 422 fast path, got %d", len(*recorded))
+				}
+				if len(res.PostedComments) != 5 || len(res.Quarantined) != 1 || res.Quarantined[0].ID != "f004" {
+					t.Fatalf("unexpected result: posted=%d quarantined=%#v", len(res.PostedComments), res.Quarantined)
+				}
+			})
+		}
+	})
+
+	t.Run("all comments invalid degrades entire review to body-only with zero inline count and no recheck hint", func(t *testing.T) {
 		draft := makeInlineDraft(3)
 		client, recorded := newOfflineGitHubMock(t, func(req recordedReviewRequest, _ int) (int, any) {
 			if len(req.Comments) > 0 {
@@ -262,6 +311,9 @@ func TestPublishGitHubReviewQuarantinesSingle422AndRebatches(t *testing.T) {
 				len(res.Reviews), len(res.PostedComments), len(res.Quarantined))
 		}
 		lastReq := (*recorded)[len(*recorded)-1]
+		if !strings.Contains(lastReq.Body, "3 findings, 0 inline comments") || strings.Contains(lastReq.Body, "/margo recheck") {
+			t.Fatalf("body-only fallback has inconsistent summary/recheck hint:\n%s", lastReq.Body)
+		}
 		for _, title := range []string{"Finding 001", "Finding 002", "Finding 003"} {
 			if !strings.Contains(lastReq.Body, title) {
 				t.Errorf("body-only fallback missing %q:\n%s", title, lastReq.Body)
@@ -276,6 +328,8 @@ func TestPublishGitHubReviewDoesNotQuarantineNonComment422(t *testing.T) {
 		body any
 	}{
 		{"stale commit sha", map[string]any{"message": "Validation Failed", "errors": []string{"Commit sha is not part of the pull request"}}},
+		{"commit could not be resolved", map[string]any{"message": "Validation Failed", "errors": []string{"Commit could not be resolved"}}},
+		{"review body too long", map[string]any{"message": "Validation Failed", "errors": []map[string]any{{"resource": "PullRequestReview", "field": "body", "message": "Body is too long"}}}},
 		{"closed PR", map[string]any{"message": "Pull request is closed"}},
 		{"generic 422 without comment detail", map[string]any{"message": "Unprocessable Entity"}},
 	} {
@@ -299,21 +353,52 @@ func TestPublishGitHubReviewDoesNotQuarantineNonComment422(t *testing.T) {
 	}
 }
 
-func TestPublishGitHubReviewPartialFailureTrimsUnsentPosted(t *testing.T) {
+func TestPublishGitHubReviewFailureBeforePrimaryLeavesQuarantinedAndPostedEmpty(t *testing.T) {
 	draft := makeInlineDraft(60)
-	client, _ := newOfflineGitHubMock(t, func(_ recordedReviewRequest, attempt int) (int, any) {
-		if attempt == 1 {
-			return http.StatusOK, nil
+	client, _ := newOfflineGitHubMock(t, func(req recordedReviewRequest, _ int) (int, any) {
+		for _, c := range req.Comments {
+			if c.Line == 1 {
+				return http.StatusUnprocessableEntity, map[string]any{
+					"message": "Validation Failed",
+					"errors":  []map[string]any{{"field": "comments[0].line", "message": "must be part of the diff"}},
+				}
+			}
+			if c.Line > 50 {
+				return http.StatusInternalServerError, map[string]any{"message": "server error"}
+			}
 		}
-		return http.StatusInternalServerError, map[string]any{"message": "server error"}
+		return http.StatusOK, nil
 	})
 
 	res, err := PublishGitHubReview(context.Background(), client, PublishOptions{Draft: draft})
 	if err == nil {
 		t.Fatal("expected error from failing second batch")
 	}
-	if res.Primary.ID != 100 || len(res.PostedComments) != 50 || len(res.Posted) != 50 {
-		t.Fatalf("expected partial primary result with 50 posted findings, got primary=%d comments=%d posted=%d",
-			res.Primary.ID, len(res.PostedComments), len(res.Posted))
+	if res.Primary.ID != 0 || len(res.Posted) != 0 || len(res.Quarantined) != 0 {
+		t.Fatalf("undelivered primary should not report Posted or Quarantined: primary=%d posted=%d quarantined=%d",
+			res.Primary.ID, len(res.Posted), len(res.Quarantined))
+	}
+	if len(res.Reviews) != 1 || len(res.PostedComments) != 49 {
+		t.Fatalf("expected 1 partial review with 49 posted comments, got reviews=%d comments=%d",
+			len(res.Reviews), len(res.PostedComments))
+	}
+}
+
+func TestPostedQuarantinedExcludedFromPreviewAndInlineChecks(t *testing.T) {
+	d := githubDraft("en")
+	d.Posted = &store.PostRecord{Quarantined: []string{"fmulti"}}
+	body, comments, posted, _ := GitHubReview(d, map[string]bool{"fdropped": true}, nil)
+	if len(comments) != 1 || len(posted) != 3 {
+		t.Fatalf("comments=%d posted=%d", len(comments), len(posted))
+	}
+	if InlineFinding(d, d.Findings[0]) {
+		t.Fatal("InlineFinding should return false for persisted quarantined finding")
+	}
+	if !strings.Contains(body, "3 findings, 1 inline comments") || !strings.Contains(body, "## Findings not attachable to changed lines") {
+		t.Fatalf("body did not reflect persisted quarantine:\n%s", body)
+	}
+	preview := DraftPreview(d, map[string]bool{"fdropped": true}, nil)
+	if strings.Contains(preview, "\nx.go:10-12\n<!-- margo") {
+		t.Fatalf("preview still listed quarantined finding as inline comment:\n%s", preview)
 	}
 }

@@ -569,8 +569,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	_ = artifacts.WriteDebugJSON("candidates.json", candidates)
 	readCtx, cancelRead := context.WithTimeout(parent, 10*time.Second)
 	defer cancelRead()
-	readHead := func(path string) (string, bool) {
-		return env.ReadHeadContent(readCtx, path)
+	var readHead finding.HeadFileReader
+	if env.RepoDir != "" || env.Snapshot != nil {
+		readHead = func(path string) (string, error) {
+			return env.ReadHeadContent(readCtx, path)
+		}
 	}
 	var anchored []finding.Finding
 	for _, c := range candidates {
