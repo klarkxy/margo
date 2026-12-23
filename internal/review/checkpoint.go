@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -392,10 +393,14 @@ type checkpointCoordinator struct {
 	outputs              *agent.OutputStore
 	retained             map[string]agent.ResultSource
 	discussionIncomplete func() bool
+	logf                 func(format string, args ...any)
 	store                *CheckpointStore
 	endpoint             string
+	saveMu               sync.Mutex
 	mu                   sync.Mutex
 	cp                   Checkpoint
+	dirtySeq             uint64
+	persistedSeq         uint64
 	closed               bool
 }
 
@@ -442,32 +447,73 @@ func newCheckpointCoordinator(store *CheckpointStore, key, endpoint string, fres
 	}
 }
 
-func (c *checkpointCoordinator) persistLocked() {
-	if c == nil || c.store == nil || c.closed {
-		return
-	}
-	_ = c.saveLocked(context.Background(), &c.cp)
+func (c *checkpointCoordinator) markDirtyLocked() uint64 {
+	c.dirtySeq++
+	return c.dirtySeq
 }
 
-func (c *checkpointCoordinator) saveLocked(ctx context.Context, cp *Checkpoint) error {
+func (c *checkpointCoordinator) snapshotLocked() Checkpoint {
 	if c.outputs != nil {
-		cp.Outputs = c.outputs.Sources()
+		c.cp.Outputs = c.outputs.Sources()
 	}
 	if c.discussionIncomplete != nil && c.discussionIncomplete() {
-		cp.DiscussionIncomplete = true
+		c.cp.DiscussionIncomplete = true
 	}
-	cp.UpdatedAt = time.Now().UTC()
-	if err := c.store.save(ctx, cp); err != nil {
-		return err
+	c.cp.UpdatedAt = time.Now().UTC()
+	snap := c.cp
+	snap.CompletedReviewers = maps.Clone(c.cp.CompletedReviewers)
+	snap.InProgressAgents = maps.Clone(c.cp.InProgressAgents)
+	snap.Outputs = maps.Clone(c.cp.Outputs)
+	return snap
+}
+
+func (c *checkpointCoordinator) persist(targetSeq uint64) {
+	if c == nil || c.store == nil {
+		return
 	}
-	c.retained = cp.Outputs
-	return nil
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+
+	c.mu.Lock()
+	if c.closed || c.persistedSeq >= targetSeq {
+		c.mu.Unlock()
+		return
+	}
+	snap := c.snapshotLocked()
+	seq := c.dirtySeq
+	logf := c.logf
+	c.mu.Unlock()
+
+	if err := c.store.save(context.Background(), &snap); err != nil {
+		if logf != nil {
+			logf("save checkpoint %s: %v", snap.Key, err)
+		}
+		return
+	}
+
+	c.mu.Lock()
+	if seq > c.persistedSeq {
+		c.persistedSeq = seq
+	}
+	c.retained = snap.Outputs
+	c.mu.Unlock()
+}
+
+func (c *checkpointCoordinator) retainedOutputs() map[string]agent.ResultSource {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.retained)
 }
 
 func (c *checkpointCoordinator) clear() {
 	if c == nil {
 		return
 	}
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
 	c.mu.Lock()
 	c.closed = true
 	clear(c.cp.InProgressAgents)
@@ -491,12 +537,14 @@ func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int,
 
 	onCheckpoint := func(next agent.TurnCheckpoint) {
 		c.mu.Lock()
-		defer c.mu.Unlock()
 		if c.closed {
+			c.mu.Unlock()
 			return
 		}
 		c.cp.InProgressAgents[agentName] = next
-		c.persistLocked()
+		seq := c.markDirtyLocked()
+		c.mu.Unlock()
+		c.persist(seq)
 	}
 	return resume, onCheckpoint
 }
@@ -538,20 +586,27 @@ func (c *checkpointCoordinator) recordSurveyDone(res agent.Result, report AgentR
 	if c == nil {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	marks := agent.ExtractCacheMarks(res.Messages)
 	repCopy := report
 	repCopy.Files = slices.Clone(report.Files)
+	clonedMsgs := agent.CloneMessagesWithCacheMarks(res.Messages, marks)
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	c.cp.SurveyDone = true
 	c.cp.SurveyEndpoint = c.endpoint
 	c.cp.SurveyTask = surveyTaskText
 	c.cp.SurveyText = res.Text
-	c.cp.SurveyMessages = agent.CloneMessagesWithCacheMarks(res.Messages, marks)
+	c.cp.SurveyMessages = clonedMsgs
 	c.cp.SurveyCache = marks
 	c.cp.SurveyReport = &repCopy
 	delete(c.cp.InProgressAgents, "survey")
-	c.persistLocked()
+	seq := c.markDirtyLocked()
+	c.mu.Unlock()
+	c.persist(seq)
 }
 
 func (c *checkpointCoordinator) directionsState() ([]Direction, *finding.Assessment, AgentReport, bool) {
@@ -583,8 +638,6 @@ func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, ass
 	if c == nil || len(directions) == 0 {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	dirs := make([]Direction, len(directions))
 	for i, d := range directions {
 		d.Questions = slices.Clone(d.Questions)
@@ -593,11 +646,20 @@ func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, ass
 	}
 	repCopy := report
 	repCopy.Files = slices.Clone(report.Files)
+	clonedAssessment := finding.CloneAssessment(assessment)
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	c.cp.Directions = dirs
-	c.cp.Assessment = finding.CloneAssessment(assessment)
+	c.cp.Assessment = clonedAssessment
 	c.cp.PlannerReport = &repCopy
 	delete(c.cp.InProgressAgents, "planner")
-	c.persistLocked()
+	seq := c.markDirtyLocked()
+	c.mu.Unlock()
+	c.persist(seq)
 }
 
 func (c *checkpointCoordinator) reviewerState(key string) (CompletedReviewer, bool) {
@@ -620,17 +682,24 @@ func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candid
 	if c == nil {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	repCopy := report
 	repCopy.Files = slices.Clone(report.Files)
-	c.cp.CompletedReviewers[key] = CompletedReviewer{
+	completed := CompletedReviewer{
 		Candidates: slices.Clone(candidates),
 		Assessment: finding.CloneAssessment(assessment),
 		Report:     repCopy,
 	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.cp.CompletedReviewers[key] = completed
 	delete(c.cp.InProgressAgents, agentName)
-	c.persistLocked()
+	seq := c.markDirtyLocked()
+	c.mu.Unlock()
+	c.persist(seq)
 }
 
 func (c *checkpointCoordinator) recheckState() ([]finding.Recheck, AgentReport, bool) {
@@ -656,15 +725,22 @@ func (c *checkpointCoordinator) recordRecheckDone(rechecks []finding.Recheck, re
 	if c == nil {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	repCopy := report
 	repCopy.Files = slices.Clone(report.Files)
+	clonedRechecks := slices.Clone(rechecks)
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	c.cp.RecheckDone = true
-	c.cp.Rechecks = slices.Clone(rechecks)
+	c.cp.Rechecks = clonedRechecks
 	c.cp.RecheckReport = &repCopy
 	delete(c.cp.InProgressAgents, "recheck")
-	c.persistLocked()
+	seq := c.markDirtyLocked()
+	c.mu.Unlock()
+	c.persist(seq)
 }
 
 func (c *checkpointCoordinator) inProgressEndpoint(agentName string) string {

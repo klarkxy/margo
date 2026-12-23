@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
 	"os"
 	"path/filepath"
@@ -418,5 +419,132 @@ func (s *routeErrStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq
 				return
 			}
 		}
+	}
+}
+
+func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *testing.T) {
+	cpDir := t.TempDir()
+	cpStore := NewCheckpointStore(cpDir)
+	input := surveyTestInput(t)
+
+	streamer := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
+		last := req.Messages[len(req.Messages)-1]
+		var text strings.Builder
+		for _, p := range last.Parts {
+			text.WriteString(p.Text)
+		}
+		switch {
+		case strings.Contains(text.String(), "plan the review"):
+			return terminalEvents("", `{"directions":[{"name":"data flow","focus":"check x","questions":["q1?"]},{"name":"concurrency","focus":"check y","questions":["q2?"]}]}`), nil
+		case strings.Contains(text.String(), "review direction 1"):
+			return terminalEvents("", `{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"d1 bug","scenario":"broken x","evidence":[]}]}`), nil
+		case strings.Contains(text.String(), "review direction 2"):
+			return nil, &llm.HTTPError{StatusCode: 400, Body: "content blocked"}
+		default:
+			return terminalEvents("", "survey overview"), nil
+		}
+	}}
+
+	// Single model (FailoverIncomplete=false, RetryIncomplete=true): non-transient 400 on d2
+	// must NOT discard d1's completed findings; it returns a partial result and retains checkpoint.
+	res, err := Run(context.Background(), Options{
+		Input:              input,
+		Client:             streamer,
+		Model:              "m1",
+		EndpointModel:      "p1/m1",
+		Plan:               "survey",
+		Checkpoints:        cpStore,
+		FailoverIncomplete: false,
+		RetryIncomplete:    true,
+	})
+	if err != nil {
+		t.Fatalf("expected partial review without error on single-model 400, got %v", err)
+	}
+	if len(res.Findings) != 1 || res.Findings[0].Title != "d1 bug" {
+		t.Fatalf("findings = %+v, want d1 bug preserved", res.Findings)
+	}
+	if len(res.IncompleteDirections) != 1 {
+		t.Fatalf("incomplete directions = %v, want 1", res.IncompleteDirections)
+	}
+	entries, _ := os.ReadDir(cpDir)
+	if len(entries) != 1 {
+		t.Fatalf("expected checkpoint retained after partial failure, got %d files", len(entries))
+	}
+
+	// Pool mode (FailoverIncomplete=true): the same 400 MUST return IncompleteRetryableError
+	// so ExecuteReview can fail over to a backup model.
+	_, err = Run(context.Background(), Options{
+		Input:              input,
+		Client:             streamer,
+		Model:              "m1",
+		EndpointModel:      "p1/m1",
+		Plan:               "survey",
+		Checkpoints:        cpStore,
+		FailoverIncomplete: true,
+		RetryIncomplete:    false,
+	})
+	var incErr *IncompleteRetryableError
+	if !errors.As(err, &incErr) {
+		t.Fatalf("expected IncompleteRetryableError when FailoverIncomplete=true, got %v", err)
+	}
+}
+
+func TestCheckpointCoordinatorConcurrentPersistAndErrorLogging(t *testing.T) {
+	cpDir := t.TempDir()
+	cpStore := NewCheckpointStore(cpDir)
+	key := strings.Repeat("b", 64)
+	cp := newCheckpointCoordinator(cpStore, key, "p1/m1", false)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name := fmt.Sprintf("reviewer-d%d", i+1)
+			_, onCP := cp.agentHooks(name, 0, "p1/m1")
+			for turn := 1; turn <= 5; turn++ {
+				onCP(agent.TurnCheckpoint{
+					Model:          "p1/m1",
+					CompletedTurns: turn,
+					BaseHistoryLen: 0,
+					Messages:       []llm.Message{llm.TextMessage("user", fmt.Sprintf("t%d", turn))},
+				})
+			}
+			cp.recordReviewerDone(fmt.Sprintf("d:%d", i+1), name, nil, nil, AgentReport{Name: name, Kind: "reviewer"})
+		}()
+	}
+	wg.Wait()
+
+	loaded, err := cpStore.Load(key)
+	if err != nil || loaded == nil {
+		t.Fatalf("Load after concurrent saves: loaded=%v err=%v", loaded, err)
+	}
+	if len(loaded.CompletedReviewers) != 8 || len(loaded.InProgressAgents) != 0 {
+		t.Fatalf("completed=%d inProgress=%d, want 8 and 0", len(loaded.CompletedReviewers), len(loaded.InProgressAgents))
+	}
+	cp.clear()
+	if afterClear, err := cpStore.Load(key); err != nil || afterClear != nil {
+		t.Fatalf("expected checkpoint deleted after clear, got %+v err=%v", afterClear, err)
+	}
+
+	// Verify persistence errors are logged instead of silently swallowed.
+	blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badCP := newCheckpointCoordinator(NewCheckpointStore(blockingFile), key, "p1/m1", false)
+	var logged []string
+	var logMu sync.Mutex
+	badCP.logf = func(format string, args ...any) {
+		logMu.Lock()
+		logged = append(logged, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+	badCP.recordReviewerDone("d:1", "reviewer-d1", nil, nil, AgentReport{Name: "reviewer-d1"})
+	logMu.Lock()
+	defer logMu.Unlock()
+	if len(logged) == 0 || !strings.Contains(logged[0], "save checkpoint") {
+		t.Fatalf("expected save checkpoint warning log, got %v", logged)
 	}
 }

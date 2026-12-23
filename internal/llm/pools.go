@@ -56,6 +56,32 @@ func NextPoolCandidates(cfg store.Config, selection string, isHealthy func(candi
 	return append(healthy, degraded...), pool, poolKey, nil
 }
 
+func IsTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Retryable()
+	}
+	var transportErr *TransportError
+	if errors.As(err, &transportErr) {
+		return true
+	}
+	var closedErr *StreamClosedError
+	if errors.As(err, &closedErr) {
+		return true
+	}
+	var idleErr *StreamIdleError
+	if errors.As(err, &idleErr) {
+		return true
+	}
+	return false
+}
+
 func IsFailoverEligibleError(err error) bool {
 	if err == nil {
 		return false
