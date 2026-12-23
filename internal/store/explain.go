@@ -302,6 +302,9 @@ func UnknownConfigKeys(data []byte) ([]UnknownKey, error) {
 }
 
 func legacyIgnoredConfigKey(path string) bool {
+	if path == "ptc" {
+		return true
+	}
 	if !strings.HasPrefix(path, "repos[") || !strings.HasSuffix(path, "].path") {
 		return false
 	}

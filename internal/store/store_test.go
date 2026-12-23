@@ -24,6 +24,13 @@ func TestLoadConfigIgnoresLegacyPTCField(t *testing.T) {
 		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		unknown, err := UnknownConfigKeys([]byte(raw))
+		if err != nil {
+			t.Fatalf("UnknownConfigKeys(%s): %v", strings.TrimSpace(raw), err)
+		}
+		if len(unknown) != 0 {
+			t.Fatalf("UnknownConfigKeys(%s): unexpected unknown keys %+v", strings.TrimSpace(raw), unknown)
+		}
 		cfg, err := LoadConfig()
 		if err != nil {
 			t.Fatalf("LoadConfig(%s): %v", strings.TrimSpace(raw), err)
@@ -37,6 +44,20 @@ func TestLoadConfigIgnoresLegacyPTCField(t *testing.T) {
 		if _, err := ResolveRun(cfg, nil, nil, RunFlags{}); err != nil {
 			t.Fatalf("ResolveRun(%s): %v", strings.TrimSpace(raw), err)
 		}
+		if err := SaveConfig(cfg); err != nil {
+			t.Fatalf("SaveConfig(%s): %v", strings.TrimSpace(raw), err)
+		}
+		saved, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(saved), `"ptc"`) {
+			t.Fatalf("SaveConfig(%s) kept legacy ptc key: %s", strings.TrimSpace(raw), saved)
+		}
+	}
+	// Non-legacy nested or similarly named keys must still be flagged.
+	if unknown, err := UnknownConfigKeys([]byte(`{"watch":{"ptc":true}}`)); err != nil || len(unknown) != 1 || unknown[0].Path != "watch.ptc" {
+		t.Fatalf("expected nested watch.ptc to remain unknown, got unknown=%+v err=%v", unknown, err)
 	}
 }
 

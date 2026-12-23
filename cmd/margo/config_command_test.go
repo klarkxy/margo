@@ -34,7 +34,7 @@ func TestConfigExplainIgnoresLegacyPTC(t *testing.T) {
 		var code int
 		out := captureStdout(t, func() { code = runConfig([]string{"explain", "--json"}) })
 		if code != 0 {
-			t.Fatalf("%s: exit %d", raw, code)
+			t.Fatalf("%s: explain exit %d", raw, code)
 		}
 		var got struct{ Settings []store.EffectiveSetting }
 		if err := json.Unmarshal([]byte(out), &got); err != nil {
@@ -44,6 +44,22 @@ func TestConfigExplainIgnoresLegacyPTC(t *testing.T) {
 			if s.Key == "ptc" {
 				t.Errorf("%s: unexpected ptc setting %+v", raw, s)
 			}
+		}
+
+		var validateCode int
+		validateOut := captureStdout(t, func() { validateCode = runConfig([]string{"validate", "--json"}) })
+		if validateCode != 0 {
+			t.Fatalf("%s: validate exit %d: %s", raw, validateCode, validateOut)
+		}
+		var report struct {
+			Valid  bool                `json:"valid"`
+			Issues []store.ConfigIssue `json:"issues"`
+		}
+		if err := json.Unmarshal([]byte(validateOut), &report); err != nil {
+			t.Fatalf("%s: unmarshal validate output %q: %v", raw, validateOut, err)
+		}
+		if !report.Valid || len(report.Issues) != 0 {
+			t.Fatalf("%s: expected valid config with 0 issues, got %+v", raw, report)
 		}
 	}
 }
