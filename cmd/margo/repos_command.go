@@ -142,7 +142,7 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	tokensPerDayFlag := fs.String("tokens-per-day", "", "daily token budget (e.g. 500k, 2M, 0, unlimited, default)")
 	autoPostFlag := fs.String("auto-post", "", "auto-post policy: true/on, false/off, or default/inherit")
 	maxLinesFlag := fs.String("max-lines", "", "review-scope line limit for automatic reviews (N), or unlimited/default to clear the override and follow the global limit")
-	inlineMinSeverityFlag := fs.String("inline-min-severity", "", "lowest severity that still gets an inline review comment: critical, high, medium, low, info, or default to clear the override")
+	inlineMinSeverityFlag := fs.String("inline-min-severity", "", "lowest severity that still gets an inline review comment: critical, error, warning, info, or default to clear the override")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: margo repos set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--max-lines N|unlimited] [--inline-min-severity LEVEL|default] [--auto-post true|false|default]")
 		fs.PrintDefaults()
@@ -302,7 +302,7 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 		if v == "" || v == "default" {
 			entry.InlineMinSeverity = ""
 		} else if !store.ValidInlineMinSeverity(v) {
-			fmt.Fprintf(stderr, "invalid --inline-min-severity %q (must be critical, high, medium, low, info, or default)\n", *inlineMinSeverityFlag)
+			fmt.Fprintf(stderr, "invalid --inline-min-severity %q (must be critical, error, warning, info, or default)\n", *inlineMinSeverityFlag)
 			return 2
 		} else {
 			entry.InlineMinSeverity = v

@@ -94,7 +94,7 @@ var (
 	planValues           = []string{"survey", "groups"}
 	intensityValues      = []string{store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
 	intensityChoices     = []string{"", store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
-	inlineSeverityValues = []string{"", store.InlineMinSeverityCritical, store.InlineMinSeverityHigh, store.InlineMinSeverityMedium, store.InlineMinSeverityLow, store.InlineMinSeverityInfo}
+	inlineSeverityValues = []string{"", store.InlineMinSeverityCritical, store.InlineMinSeverityError, store.InlineMinSeverityWarning, store.InlineMinSeverityInfo}
 	whoValues            = []string{"mine", "requested", "all"}
 	knownRoles           = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"}
 )
@@ -108,7 +108,7 @@ func (m *Model) intensityChoiceLabels() []string {
 }
 
 func (m *Model) inlineMinSeverityChoiceLabels() []string {
-	return []string{m.Text("inlineMinSeverityDefault"), m.Text("severityCritical"), m.Text("severityHigh"), m.Text("severityMedium"), m.Text("severityLow"), m.Text("severityInfo")}
+	return []string{m.Text("inlineMinSeverityDefault"), m.Text("severityCritical"), m.Text("severityError"), m.Text("severityWarning"), m.Text("severityInfo")}
 }
 
 func (m *Model) inlineMinSeverityLabel(value string) string {

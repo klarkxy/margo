@@ -83,8 +83,8 @@ func TestGitHubReviewRendersAssessmentAndIncrementalSinceAcrossLanguages(t *test
 }
 
 func TestVerdictCombinesAssessmentWithFindingsAndRechecks(t *testing.T) {
-	low := verdictTestFinding("low", finding.KindBug, finding.SeverityLow)
-	high := verdictTestFinding("high", finding.KindBug, finding.SeverityHigh)
+	low := verdictTestFinding("low", finding.KindBug, finding.SeverityWarning)
+	high := verdictTestFinding("high", finding.KindBug, finding.SeverityError)
 
 	tests := []struct {
 		name  string

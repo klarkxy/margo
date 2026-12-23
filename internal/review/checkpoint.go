@@ -212,7 +212,7 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, gro
 		_, _ = h.Write([]byte{'\n'})
 	}
 	// Version the identity separately from the persisted checkpoint layout.
-	writePart("v4")
+	writePart("v5")
 	writeToolContract(writePart)
 	if in := opts.Input; in != nil {
 		writePart("input")
@@ -268,6 +268,11 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, gro
 	} else {
 		writePart("")
 	}
+	writePart(template("task-review.md"))
+	writePart(template("format-findings.md"))
+	writePart(template("format-findings-assessed.md"))
+	writePart(assessmentInstructions(opts.Language))
+	writePart(strconv.FormatBool(common.FullDiff))
 	writePart(strconv.Itoa(len(groups)))
 	for _, g := range groups {
 		writePart(strconv.Itoa(g.Index))
@@ -275,6 +280,15 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, gro
 		writePart(strconv.Itoa(len(paths)))
 		for _, p := range paths {
 			writePart(p)
+		}
+		writeCheckpointGroupItems(writePart, g.Items)
+		checklistsSection := ""
+		if snap != nil {
+			checklistsSection = snap.RenderReviewSection(paths)
+		}
+		writePart(reviewTask(g, len(groups), common.FullDiff, false, opts.Language, checklistsSection))
+		if len(groups) == 1 && common.FullDiff {
+			writePart(reviewTask(g, len(groups), common.FullDiff, true, opts.Language, checklistsSection))
 		}
 	}
 	if opts.Experiments.Any() {
@@ -284,6 +298,47 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, gro
 		writePart(strconv.Itoa(opts.Experiments.SearchCheckpointRounds))
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func writeCheckpointGroupItems(writePart func(string), items []plan.Item) {
+	type normalizedItem struct {
+		path  string
+		hunks []int
+	}
+	norm := make([]normalizedItem, 0, len(items))
+	for _, item := range items {
+		p := ""
+		if item.File != nil {
+			p = item.File.Path
+		}
+		var hunks []int
+		if len(item.Hunks) > 0 {
+			hunks = slices.Clone(item.Hunks)
+			slices.Sort(hunks)
+			hunks = slices.Compact(hunks)
+		}
+		norm = append(norm, normalizedItem{path: p, hunks: hunks})
+	}
+	slices.SortFunc(norm, func(a, b normalizedItem) int {
+		if a.path != b.path {
+			return strings.Compare(a.path, b.path)
+		}
+		return slices.Compare(a.hunks, b.hunks)
+	})
+	writePart("group-items")
+	writePart(strconv.Itoa(len(norm)))
+	for _, item := range norm {
+		writePart(item.path)
+		if len(item.hunks) == 0 {
+			writePart("all-hunks")
+			continue
+		}
+		writePart("hunks")
+		writePart(strconv.Itoa(len(item.hunks)))
+		for _, idx := range item.hunks {
+			writePart(strconv.Itoa(idx))
+		}
+	}
 }
 
 // Hash the structured input before prompt truncation. Length framing preserves

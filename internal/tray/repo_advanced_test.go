@@ -34,7 +34,7 @@ func TestRepoAdvancedRoundTrip(t *testing.T) {
 			t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 			cfg := store.DefaultConfig()
 			cfg.Model = "default-model"
-			cfg.InlineMinSeverity = store.InlineMinSeverityHigh
+			cfg.InlineMinSeverity = store.InlineMinSeverityError
 			cfg.Repos = []store.RepoConfig{{Name: "org/app", WatchMode: store.RepoWatchInclude, Watch: true, TokensPerDay: 321, MaxLines: 456}, {Name: "org/other", Timeout: "90s", Language: "en", WatchMode: store.RepoWatchInclude}}
 			if err := store.SaveConfig(cfg); err != nil {
 				t.Fatal(err)

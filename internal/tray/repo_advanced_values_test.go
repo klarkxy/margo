@@ -15,7 +15,7 @@ func TestRepoAdvancedValuesAndOrigins(t *testing.T) {
 		t.Run(lang, func(t *testing.T) {
 			cfg := store.Config{
 				Model: "global", MaxLines: 850,
-				Repos: []store.RepoConfig{{Name: name, Effort: "medium", MaxLines: 42, TokensPerDay: 900, InlineMinSeverity: store.InlineMinSeverityHigh}},
+				Repos: []store.RepoConfig{{Name: name, Effort: "medium", MaxLines: 42, TokensPerDay: 900, InlineMinSeverity: store.InlineMinSeverityError}},
 			}
 			cfg.Watch.Limits.TokensPerDay = 2000000
 			m := &Model{cfgBase: cfg, cfgForm: newConfigForm(cfg), status: api.Status{Language: lang}}
@@ -35,7 +35,7 @@ func TestRepoAdvancedValuesAndOrigins(t *testing.T) {
 			contains(v.Language, m.Text("sourceBuiltinDefault"))
 			contains(v.Budget, m.Text("repoAdvNoBudget"), "2M")
 			contains(v.MaxLines, "850", m.Text("sourceGlobalDefault"))
-			contains(v.Inline, m.Text("severityHigh"), m.Text("sourceRepoShort"), m.Text("repoAdvInlineHint"))
+			contains(v.Inline, m.Text("severityError"), m.Text("sourceRepoShort"), m.Text("repoAdvInlineHint"))
 			contains(v.ModelSummary, "global", "1")
 			contains(v.InlineSummary, "1")
 			contains(v.ResourceSummary, "850", "2M")

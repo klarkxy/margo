@@ -28,7 +28,7 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 	d := store.Draft{ID: "posted", Owner: "o", Repo: "r", Number: 7, HeadSHA: "same", Status: store.DraftPosted, Posted: &store.PostRecord{ReviewID: 3, PublisherID: 9, RootCommentIDs: map[string]int64{}, ReplyIDs: map[int64]int64{15: 1}}}
 	doc := state.PRDoc{Key: k, Repo: "o/r", Number: 7, Tracked: true}
 	for i := int64(1); i <= 2; i++ {
-		f := finding.Finding{ID: fmt.Sprint("f", i), Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityHigh, Kind: finding.KindBug}
+		f := finding.Finding{ID: fmt.Sprint("f", i), Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityError, Kind: finding.KindBug}
 		d.Findings = append(d.Findings, f)
 		d.Posted.RootCommentIDs[f.ID] = i
 		doc.Findings = append(doc.Findings, state.FindingEntry{PRFinding: store.PRFinding{Repo: "o/r", Number: 7, PostedDraftID: d.ID, Finding: f, CommentID: i, Status: store.PRFindingOpen}})

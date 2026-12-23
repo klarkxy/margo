@@ -502,12 +502,18 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		reasons := skippedUnreviewedReasons(baseline)
 		if len(reasons) == 1 && reasons[0] == diff.ExclusionGroupLimit {
 			input.FullReason = "last published review skipped files over the group limit"
-		} else {
+		} else if len(reasons) > 0 {
 			names := make([]string, 0, len(reasons))
 			for _, reason := range reasons {
 				names = append(names, string(reason))
 			}
 			input.FullReason = "last published review skipped files (" + strings.Join(names, ", ") + ")"
+		} else if baseline.Coverage != nil && baseline.Coverage.IsIncomplete() {
+			input.FullReason = "last published review had incomplete coverage (" + string(baseline.Coverage.Status) + ")"
+		} else if len(baseline.IncompleteDirections) > 0 {
+			input.FullReason = "last published review had incomplete directions"
+		} else {
+			input.FullReason = "last published review was incomplete"
 		}
 	}
 	if input.PR != nil {
@@ -612,6 +618,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		Excluded:             excluded,
 		LogDir:               result.LogDir,
 		IncompleteDirections: result.IncompleteDirections,
+		Coverage:             store.CloneCoverageSummary(result.Coverage),
 		Warnings:             result.Warnings,
 		Since:                input.Since,
 		FullReason:           input.FullReason,
@@ -1441,6 +1448,9 @@ func retryPublishWrite(write func() error) error {
 }
 
 func skippedUnreviewedFiles(d store.Draft) bool {
+	if d.IsIncomplete() {
+		return true
+	}
 	for _, item := range d.Excluded {
 		switch item.Reason {
 		case diff.ExclusionGroupLimit, diff.ExclusionTimedOut, diff.ExclusionAgentFailed:

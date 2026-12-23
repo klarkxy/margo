@@ -100,7 +100,7 @@ func TestAACRSampleOfflineRunAndUnifiedMetrics(t *testing.T) {
 
 	outDir := filepath.Join(t.TempDir(), "sample-out")
 	rep, err := runAACRSample(t.Context(), sample, "", "fake-offline", outDir, review.Options{
-		Client: fixtureModel{text: `{"assessment":{"verdict":"changes-requested","summary":"panic","direction":""},"findings":[{"kind":"bug","severity":"high","path":"handler.go","start_line":3,"end_line":3,"title":"Panic in handler","scenario":"panics on call","evidence":[{"path":"handler.go","start_line":3,"end_line":3,"note":"panic call"}]}]}`},
+		Client: fixtureModel{text: `{"assessment":{"verdict":"changes-requested","summary":"panic","direction":""},"findings":[{"kind":"bug","severity":"error","path":"handler.go","start_line":3,"end_line":3,"title":"Panic in handler","scenario":"panics on call","evidence":[{"path":"handler.go","start_line":3,"end_line":3,"note":"panic call"}]}]}`},
 		Model:  "fake-offline",
 		Plan:   "groups",
 		Experiments: review.Experiments{
@@ -381,7 +381,7 @@ func TestAACRLocalRepoMissingCommitsFallsBackToPatchAndPureGitNormalizesBPrefix(
 		Comments:  []AACRComment{{ID: "G1", Path: "b/hit.go", StartLine: 2, EndLine: 2, Summary: "bug"}},
 	}
 	rep, err := runAACRSample(t.Context(), pureGitSample, "", "fake", t.TempDir(), review.Options{
-		Client: fixtureModel{text: `{"assessment":{"verdict":"changes-requested","summary":"bug","direction":""},"findings":[{"kind":"bug","severity":"high","path":"hit.go","start_line":2,"end_line":2,"title":"Bug","scenario":"s","evidence":[{"path":"hit.go","start_line":2,"end_line":2,"note":"n"}]}]}`},
+		Client: fixtureModel{text: `{"assessment":{"verdict":"changes-requested","summary":"bug","direction":""},"findings":[{"kind":"bug","severity":"error","path":"hit.go","start_line":2,"end_line":2,"title":"Bug","scenario":"s","evidence":[{"path":"hit.go","start_line":2,"end_line":2,"note":"n"}]}]}`},
 		Model:  "fake", Plan: "groups",
 	}, store.LogSettings{})
 	if err != nil {

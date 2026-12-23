@@ -13,7 +13,7 @@ import (
 
 func TestFinishTargetPropagatesWarningsToReplyDraft(t *testing.T) {
 	warn := "recheck reached context window limit and wrapped up early; review coverage may be incomplete."
-	f := finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "a.go", StartLine: 1, EndLine: 1, Title: "bug"}
+	f := finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "a.go", StartLine: 1, EndLine: 1, Title: "bug"}
 	q := followup.Recheck{
 		ID:        10,
 		RootID:    100,

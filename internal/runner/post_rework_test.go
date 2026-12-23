@@ -447,7 +447,7 @@ func testPostReconciliationPreservesSentVerdictBody(t *testing.T, lf ledgerFacto
 	db := lf.open(t)
 	draft := savePostTestDraft(t, db, nil)
 	prior := postTestFinding()
-	prior.Severity = finding.SeverityHigh
+	prior.Severity = finding.SeverityError
 	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: prior, Status: store.PRFindingOpen}}); err != nil {
 		t.Fatal(err)
 	}

@@ -58,7 +58,7 @@ func TestVerifyFindingsEvidenceAgainstRepoSnapshot(t *testing.T) {
 
 	findings := []finding.Finding{
 		{
-			ID: "f-ok", Kind: finding.KindBug, Severity: finding.SeverityHigh,
+			ID: "f-ok", Kind: finding.KindBug, Severity: finding.SeverityError,
 			Path: "pkg/app.go", StartLine: 4, EndLine: 4, Title: "valid refs",
 			Evidence: []finding.Ref{
 				{Path: "pkg/app.go", StartLine: 3, EndLine: 5, Note: "in diff"},
@@ -66,7 +66,7 @@ func TestVerifyFindingsEvidenceAgainstRepoSnapshot(t *testing.T) {
 			},
 		},
 		{
-			ID: "f-bad", Kind: finding.KindBug, Severity: finding.SeverityMedium,
+			ID: "f-bad", Kind: finding.KindBug, Severity: finding.SeverityWarning,
 			Path: "pkg/app.go", StartLine: 4, EndLine: 4, Title: "mixed invalid refs",
 			Evidence: []finding.Ref{
 				{Path: "../outside.go", StartLine: 1, EndLine: 1, Note: "traversal"},
@@ -148,7 +148,7 @@ func TestVerifyFindingsEvidenceDiffOnlyFallback(t *testing.T) {
 		}},
 	}
 	findings := []finding.Finding{{
-		ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh,
+		ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError,
 		Path: "a.go", StartLine: 11, EndLine: 12, Title: "bug",
 		Evidence: []finding.Ref{
 			{Path: "a.go", StartLine: 11, EndLine: 12, Note: "ok"},
@@ -179,7 +179,7 @@ func TestRunPopulatesEvidenceCheckNonDestructively(t *testing.T) {
 		return terminalEvents("", `{
 			"assessment": {"verdict": "changes-requested", "summary": "issue found", "direction": ""},
 			"findings": [{
-				"kind": "bug", "severity": "medium", "path": "x.go", "start_line": 1, "end_line": 1,
+				"kind": "bug", "severity": "warning", "path": "x.go", "start_line": 1, "end_line": 1,
 				"title": "fabricated evidence ref", "scenario": "scenario",
 				"evidence": [{"path": "x.go", "start_line": 1, "end_line": 99, "note": "bad line"}]
 			}]
@@ -256,7 +256,7 @@ func TestVerifyFindingsEvidenceEdgeCases(t *testing.T) {
 
 	findings := []finding.Finding{
 		{
-			ID: "f-special", Kind: finding.KindBug, Severity: finding.SeverityMedium,
+			ID: "f-special", Kind: finding.KindBug, Severity: finding.SeverityWarning,
 			Path: "[id]/page.tsx", StartLine: 5, EndLine: 5, Title: "special paths",
 			Evidence: []finding.Ref{
 				{Path: "[id]/page.tsx", StartLine: 1, EndLine: 15, Note: "bracket path"},
@@ -288,7 +288,7 @@ func TestVerifyFindingsEvidenceEdgeCases(t *testing.T) {
 
 	// Verify diff-only fallback wording distinguishes visible diff bound from full file lines.
 	diffOnlyReport := VerifyFindingsEvidence(context.Background(), []finding.Finding{{
-		ID: "f-diff", Kind: finding.KindBug, Severity: finding.SeverityLow,
+		ID: "f-diff", Kind: finding.KindBug, Severity: finding.SeverityWarning,
 		Path: "a.go", StartLine: 1, EndLine: 1, Title: "diff bound",
 		Evidence: []finding.Ref{{Path: "a.go", StartLine: 1, EndLine: 99, Note: "high"}},
 	}}, &source.ReviewInput{

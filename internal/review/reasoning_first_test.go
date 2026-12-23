@@ -142,7 +142,7 @@ func TestRunReasoningFirstParsesFindingsAndAssessment(t *testing.T) {
 				"path": "x.go", "start_line": 1, "end_line": 1,
 				"title": "Reasoning first bug", "scenario": "Explained before verdict",
 				"evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "line 1"}],
-				"kind": "bug", "severity": "high"
+				"kind": "bug", "severity": "error"
 			}],
 			"assessment": {
 				"summary": "Summary before verdict",
@@ -161,7 +161,7 @@ func TestRunReasoningFirstParsesFindingsAndAssessment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
-	if len(res.Findings) != 1 || res.Findings[0].Kind != finding.KindBug || res.Findings[0].Severity != finding.SeverityHigh {
+	if len(res.Findings) != 1 || res.Findings[0].Kind != finding.KindBug || res.Findings[0].Severity != finding.SeverityError {
 		t.Fatalf("unexpected findings: %+v", res.Findings)
 	}
 	if res.Assessment == nil || res.Assessment.Verdict != finding.AssessmentChangesRequested || res.Assessment.Summary != "Summary before verdict" {

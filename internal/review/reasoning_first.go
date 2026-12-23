@@ -64,7 +64,7 @@ const reasoningFirstFindingsItemsJSON = `{
           "example": { "type": "string" },
           "fix": { "type": "string" },
           "kind": { "enum": ["bug", "security", "investigate"] },
-          "severity": { "enum": ["critical", "high", "medium", "low", "info"] }
+          "severity": { "enum": ["critical", "error", "warning", "info"] }
         }
       }
     }`
@@ -83,7 +83,7 @@ const reasoningFirstFindingsFormat = `{
       "example": "...",
       "fix": "...",
       "kind": "bug | security | investigate",
-      "severity": "critical | high | medium | low | info"
+      "severity": "critical | error | warning | info"
     }
   ]
 }`
@@ -102,7 +102,7 @@ const reasoningFirstAssessedFindingsFormat = `{
       "example": "...",
       "fix": "...",
       "kind": "bug | security | investigate",
-      "severity": "critical | high | medium | low | info"
+      "severity": "critical | error | warning | info"
     }
   ],
   "assessment": {

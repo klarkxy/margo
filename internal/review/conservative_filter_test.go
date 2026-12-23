@@ -48,7 +48,7 @@ func TestConservativeFilterSchemaOrdersAnalysisBeforeCommentIDs(t *testing.T) {
 
 	// Verify order in task prompt format example.
 	task := BuildConservativeFilterTask([]finding.Finding{{
-		ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh,
+		ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError,
 		Path: "a.go", StartLine: 1, EndLine: 1, Title: "t", Scenario: "s",
 	}}, nil, "en")
 	jsonStart := strings.Index(task, "```json")
@@ -73,16 +73,16 @@ func TestConservativeFilterSchemaOrdersAnalysisBeforeCommentIDs(t *testing.T) {
 
 func TestApplyConservativeFilterDecisionProtectedVetoAndGrounds(t *testing.T) {
 	findings := []finding.Finding{
-		{ID: "p-mem", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "a.c", StartLine: 1, EndLine: 1, Title: "Possible use-after-free on buffer", Scenario: "freed before reuse"},
-		{ID: "p-conc", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "a.go", StartLine: 2, EndLine: 2, Title: "Data race on shared map", Scenario: "concurrent map write without lock"},
-		{ID: "p-link", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "a.h", StartLine: 3, EndLine: 3, Title: "ABI mismatch in exported header", Scenario: "declaration mismatch"},
-		{ID: "p-compat", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "api.go", StartLine: 4, EndLine: 4, Title: "Backward compatibility break in wire format", Scenario: "clients fail to decode"},
-		{ID: "p-param", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "b.go", StartLine: 5, EndLine: 5, Title: "Unused parameter ctx in handler", Scenario: "ignored parameter"},
-		{ID: "p-model", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "c.go", StartLine: 6, EndLine: 6, Title: "Generic title", Scenario: "model marks protected"},
+		{ID: "p-mem", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "a.c", StartLine: 1, EndLine: 1, Title: "Possible use-after-free on buffer", Scenario: "freed before reuse"},
+		{ID: "p-conc", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "a.go", StartLine: 2, EndLine: 2, Title: "Data race on shared map", Scenario: "concurrent map write without lock"},
+		{ID: "p-link", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "a.h", StartLine: 3, EndLine: 3, Title: "ABI mismatch in exported header", Scenario: "declaration mismatch"},
+		{ID: "p-compat", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "api.go", StartLine: 4, EndLine: 4, Title: "Backward compatibility break in wire format", Scenario: "clients fail to decode"},
+		{ID: "p-param", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "b.go", StartLine: 5, EndLine: 5, Title: "Unused parameter ctx in handler", Scenario: "ignored parameter"},
+		{ID: "p-model", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "c.go", StartLine: 6, EndLine: 6, Title: "Generic title", Scenario: "model marks protected"},
 		{ID: "inv-1", Kind: finding.KindInvestigate, Severity: finding.SeverityInfo, Path: "d.go", StartLine: 7, EndLine: 7, Title: "Check caller intent", Scenario: "investigate item"},
-		{ID: "rm-a", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "e.go", StartLine: 8, EndLine: 8, Title: "Wrong constant value", Scenario: "cites code absent from diff"},
-		{ID: "rm-b", Kind: finding.KindSecurity, Severity: finding.SeverityHigh, Path: "f.go", StartLine: 9, EndLine: 9, Title: "Missing auth check", Scenario: "claims auth not checked"},
-		{ID: "keep-weak", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "g.go", StartLine: 10, EndLine: 10, Title: "Edge case rounding", Scenario: "borderline bug"},
+		{ID: "rm-a", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "e.go", StartLine: 8, EndLine: 8, Title: "Wrong constant value", Scenario: "cites code absent from diff"},
+		{ID: "rm-b", Kind: finding.KindSecurity, Severity: finding.SeverityError, Path: "f.go", StartLine: 9, EndLine: 9, Title: "Missing auth check", Scenario: "claims auth not checked"},
+		{ID: "keep-weak", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "g.go", StartLine: 10, EndLine: 10, Title: "Edge case rounding", Scenario: "borderline bug"},
 	}
 
 	decision := ConservativeFilterDecision{
@@ -154,7 +154,7 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 	reviewerJSON := `{
 		"assessment": {"verdict": "changes-requested", "summary": "issues", "direction": ""},
 		"findings": [
-			{"kind": "bug", "severity": "medium", "path": "x.go", "start_line": 1, "end_line": 1, "title": "Spurious claim", "scenario": "absent from diff", "evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "line 1"}]},
+			{"kind": "bug", "severity": "warning", "path": "x.go", "start_line": 1, "end_line": 1, "title": "Spurious claim", "scenario": "absent from diff", "evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "line 1"}]},
 			{"kind": "investigate", "severity": "info", "path": "x.go", "start_line": 1, "end_line": 1, "title": "Check logging", "scenario": "confirm intent", "evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "line 1"}]}
 		]
 	}`
@@ -332,7 +332,7 @@ func TestConservativeFilterEmbedsSubjectDiffWhenNotFullInL2(t *testing.T) {
 		}},
 	}
 	candidates := []finding.Finding{{
-		ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityMedium,
+		ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityWarning,
 		Path: "pkg/a.go", StartLine: 10, EndLine: 10, Title: "Missing nil check",
 	}}
 
@@ -364,8 +364,8 @@ func TestConservativeFilterEmbedsSubjectDiffWhenNotFullInL2(t *testing.T) {
 	}
 	budgetInput := &source.ReviewInput{Mode: source.ModeRange, Diff: &diff.Set{Files: []*diff.File{huge, small}}}
 	budgetFindings := []finding.Finding{
-		{ID: "f-huge", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "pkg/huge.go", StartLine: 50, EndLine: 50, Title: "Bug in huge"},
-		{ID: "f-small", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "pkg/small.go", StartLine: 2, EndLine: 2, Title: "Bug in small"},
+		{ID: "f-huge", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "pkg/huge.go", StartLine: 50, EndLine: 50, Title: "Bug in huge"},
+		{ID: "f-small", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "pkg/small.go", StartLine: 2, EndLine: 2, Title: "Bug in small"},
 	}
 	excerpt, cov := renderCandidateSubjectDiff(budgetFindings, budgetInput, 450)
 	if !strings.Contains(excerpt, "targetLine()") || !strings.Contains(excerpt, "smallLine()") {
@@ -398,7 +398,7 @@ func TestConservativeFilterPropagatesCancellation(t *testing.T) {
 
 	reviewerJSON := `{
 		"assessment": {"verdict": "changes-requested", "summary": "issues", "direction": ""},
-		"findings": [{"kind": "bug", "severity": "medium", "path": "x.go", "start_line": 1, "end_line": 1, "title": "Bug", "scenario": "s", "evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "n"}]}]
+		"findings": [{"kind": "bug", "severity": "warning", "path": "x.go", "start_line": 1, "end_line": 1, "title": "Bug", "scenario": "s", "evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "n"}]}]
 	}`
 	stream := &cancelOnSecondCallStreamer{
 		first:  terminalEvents("", reviewerJSON),

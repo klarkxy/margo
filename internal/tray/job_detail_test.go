@@ -157,9 +157,9 @@ func TestJobFindingSummaryCountsEveryFinding(t *testing.T) {
 		rechecks   int
 		want       string
 	}{
-		{"rated with rechecks", []finding.Severity{finding.SeverityHigh, finding.SeverityHigh, finding.SeverityLow}, 1, "High 2 · Low 1 · Rechecks 1"},
+		{"rated with rechecks", []finding.Severity{finding.SeverityError, finding.SeverityError, finding.SeverityWarning}, 1, "Error 2 · Warning 1 · Rechecks 1"},
 		{"unrated only", []finding.Severity{""}, 0, "Unrated 1"},
-		{"rated and unknown", []finding.Severity{finding.SeverityMedium, "", "blocker"}, 0, "Medium 1 · Unrated 2"},
+		{"rated and unknown", []finding.Severity{finding.SeverityWarning, "", "blocker"}, 0, "Warning 1 · Unrated 2"},
 		{"none", nil, 1, "No findings · Rechecks 1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
