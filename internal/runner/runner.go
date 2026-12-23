@@ -90,7 +90,6 @@ type PRRequest struct {
 	Model   string
 	Effort  string
 	Plan    string
-	PTC     *bool
 	Timeout string
 	// MaxLines caps the review scope by changed lines. The caller decides
 	// whether a limit applies; zero means no limit.
@@ -321,7 +320,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		RepoName:          req.Owner + "/" + req.Repo,
 		Author:            pr.Author,
 		AuthorAssociation: pr.AuthorAssociation,
-		Flags:             store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout, Plan: req.Plan, PTC: req.PTC, Intensity: req.Intensity},
+		Flags:             store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout, Plan: req.Plan, Intensity: req.Intensity},
 	})
 	if err != nil {
 		return out, fmt.Errorf("%w: %v", ErrUsage, err)
@@ -533,7 +532,6 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		EffortSource:      settings.EffortSource,
 		Language:          settings.Language,
 		Plan:              plan,
-		PTC:               settings.PTC,
 		Intensity:         settings.Intensity,
 		ModelSource:       settings.ModelSource,
 		IdleTimeout:       settings.IdleTimeout,

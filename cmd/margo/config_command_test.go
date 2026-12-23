@@ -27,32 +27,39 @@ func writeTestConfig(t *testing.T, content string) {
 	}
 }
 
-func TestConfigExplainPTC(t *testing.T) {
+func TestConfigExplainIgnoresLegacyPTC(t *testing.T) {
 	isolateConfigTest(t)
-	for _, tc := range []struct{ config, flag, value, source string }{
-		{`{}`, "", "false", "default"},
-		{`{"ptc":true}`, "", "true", "config"},
-		{`{"ptc":true}`, "--ptc=false", "false", "flag"},
-		{`{"ptc":false}`, "--ptc=true", "true", "flag"},
-	} {
-		writeTestConfig(t, tc.config)
-		args := []string{"explain", "--json"}
-		if tc.flag != "" {
-			args = append(args, tc.flag)
+	for _, raw := range []string{`{}`, `{"ptc":true}`, `{"ptc":false}`} {
+		writeTestConfig(t, raw)
+		var code int
+		out := captureStdout(t, func() { code = runConfig([]string{"explain", "--json"}) })
+		if code != 0 {
+			t.Fatalf("%s: explain exit %d", raw, code)
 		}
-		out := captureStdout(t, func() { runConfig(args) })
 		var got struct{ Settings []store.EffectiveSetting }
 		if err := json.Unmarshal([]byte(out), &got); err != nil {
 			t.Fatal(err)
 		}
-		var ptc store.EffectiveSetting
 		for _, s := range got.Settings {
 			if s.Key == "ptc" {
-				ptc = s
+				t.Errorf("%s: unexpected ptc setting %+v", raw, s)
 			}
 		}
-		if ptc.Value != tc.value || ptc.Source != tc.source {
-			t.Errorf("%s %s: got %+v", tc.config, tc.flag, ptc)
+
+		var validateCode int
+		validateOut := captureStdout(t, func() { validateCode = runConfig([]string{"validate", "--json"}) })
+		if validateCode != 0 {
+			t.Fatalf("%s: validate exit %d: %s", raw, validateCode, validateOut)
+		}
+		var report struct {
+			Valid  bool                `json:"valid"`
+			Issues []store.ConfigIssue `json:"issues"`
+		}
+		if err := json.Unmarshal([]byte(validateOut), &report); err != nil {
+			t.Fatalf("%s: unmarshal validate output %q: %v", raw, validateOut, err)
+		}
+		if !report.Valid || len(report.Issues) != 0 {
+			t.Fatalf("%s: expected valid config with 0 issues, got %+v", raw, report)
 		}
 	}
 }

@@ -154,17 +154,3 @@ func TestRecheckFreshPrior(t *testing.T) {
 		t.Fatal("recheck missed late evidence")
 	}
 }
-
-func TestTargetPTCCatalog(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		input := &source.ReviewInput{Mode: source.ModePR, Diff: &diff.Set{}, Prior: []source.PriorFinding{{Finding: findingForTest("target")}}}
-		common := BuildCommon(&source.ReviewInput{Mode: input.Mode, Diff: &diff.Set{}}, "zh")
-		common.Change = "Recheck only the supplied finding at the current head."
-		client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[{"id":"target","status":"open"}]}`)}}
-		res, err := Run(t.Context(), Options{TargetOnly: true, Input: input, Client: client, Model: "fake", Artifacts: &Artifacts{Dir: t.TempDir()}, PTC: enabled, PTCSession: &PTCSession{executor: &fakeExecutor{}}})
-		if err != nil || len(client.requests) != 1 || res.PTC.Enabled != enabled || len(res.Rechecks) != 1 {
-			t.Fatal(err, res.PTC)
-		}
-		checkCatalog(t, client.requests[0], common, enabled)
-	}
-}

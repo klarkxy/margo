@@ -414,7 +414,7 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 			t.Fatalf("strict backend via %q: want HTTP 400, got %v", via, err)
 		}
 	}
-	key, id, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Fresh: true, PTC: new(false), SnapshotBackend: "layerfs"}, "")
+	key, id, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Fresh: true, SnapshotBackend: "layerfs"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,9 +425,6 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 		t.Fatal("manual request did not start immediately")
 	}
 	attempt := f.harness.AwaitStarted()
-	if attempt.Params.PTC == nil || *attempt.Params.PTC {
-		t.Fatal("lost explicit --ptc=false")
-	}
 	if attempt.Params.SnapshotBackend != "layerfs" {
 		t.Fatal("lost snapshot override")
 	}
@@ -438,6 +435,27 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 	if err := client.CancelReview(ctx, "o/r#1"); err != nil {
 		t.Fatal(err)
 	}
+
+	// Legacy JSON payloads with a "ptc" field are ignored cleanly by POST /api/reviews and ReviewParams.
+	var legacyParams state.ReviewParams
+	if err := json.Unmarshal([]byte(`{"ptc":true,"fresh":true,"plan":"groups"}`), &legacyParams); err != nil {
+		t.Fatalf("unmarshal legacy ReviewParams: %v", err)
+	}
+	if !legacyParams.Fresh || legacyParams.Plan != "groups" {
+		t.Fatalf("unexpected legacy ReviewParams: %+v", legacyParams)
+	}
+	var legacyOut struct {
+		PR        string `json:"pr"`
+		AttemptID string `json:"attempt_id"`
+	}
+	if err := client.do(ctx, "POST", "/api/reviews", map[string]any{"pr": "o/r#1", "ptc": true, "fresh": true}, &legacyOut); err != nil {
+		t.Fatalf("POST /api/reviews with legacy ptc field failed: %v", err)
+	}
+	legacyAttempt := f.harness.AwaitStarted()
+	if legacyAttempt.ID != legacyOut.AttemptID || !legacyAttempt.Params.Fresh {
+		t.Fatalf("legacy attempt mismatch: %+v vs %+v", legacyAttempt, legacyOut)
+	}
+	f.harness.FinishAndWait(legacyOut.AttemptID, engine.ExecResult{})
 }
 
 func TestAttemptsPagingAndETag(t *testing.T) {
