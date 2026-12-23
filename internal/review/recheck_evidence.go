@@ -91,18 +91,6 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, c
 	if r == nil || cp == nil || cp.BaseHistoryLen < 0 || cp.BaseHistoryLen >= len(cp.Messages) {
 		return
 	}
-	for _, page := range cp.CompactedPages {
-		r.recordPage(page)
-	}
-	if len(cp.CompactedReads) > 0 {
-		r.mu.Lock()
-		for _, cr := range cp.CompactedReads {
-			if cr.Path != "" && cr.First >= 1 && cr.Last >= cr.First {
-				r.reads = append(r.reads, recheckRead{path: cr.Path, first: cr.First, last: cr.Last, paged: true})
-			}
-		}
-		r.mu.Unlock()
-	}
 	callsByID := map[string]*llm.ToolUse{}
 	for _, msg := range cp.Messages[cp.BaseHistoryLen:] {
 		for _, part := range msg.Parts {

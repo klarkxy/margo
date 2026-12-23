@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -39,24 +38,21 @@ type RunConfig struct {
 	ToolChoice                    string
 	Finish                        func(text string) (json.RawMessage, error)
 	RetryFinish                   func(json.RawMessage) error
-	MaxTurns                      int
-	MaxTokens                     int
-	ContextWindow                 int
-	CompactionModelWindow         int
-	CompactionSoftRatio           float64
-	CompactionHardRatio           float64
-	TryAcquireAsyncCompactionSlot func() func()
-	ToolOutputCap                 int
-	SearchCheckpointAfter         int
-	SearchCheckpointText          string
-	IdleTimeout                   time.Duration
-	RemainingTime                 func() (remaining time.Duration, total time.Duration, ok bool)
-	History                       []llm.Message
-	Resume                        *TurnCheckpoint
-	OnCheckpoint                  func(TurnCheckpoint)
-	Logger                        Logger
-	OnFirstResponse               func()
-	OnReadPage                    func(ReadPage)
+	MaxTurns              int
+	MaxTokens             int
+	ContextWindow         int
+	ToolOutputCap         int
+	SearchCheckpointAfter int
+	SearchCheckpointText  string
+	WrapUpSignal          <-chan string
+	IdleTimeout           time.Duration
+	RemainingTime         func() (remaining time.Duration, total time.Duration, ok bool)
+	History               []llm.Message
+	Resume                *TurnCheckpoint
+	OnCheckpoint          func(TurnCheckpoint)
+	Logger                Logger
+	OnFirstResponse       func()
+	OnReadPage            func(ReadPage)
 }
 
 const maxFormatRetries = 2
@@ -98,7 +94,6 @@ type Stats struct {
 	LimitReminderFired    bool           `json:"limit_reminder_fired"`
 	StopReason            StopReason     `json:"stop_reason,omitempty"`
 	FormatRetries         int            `json:"format_retries"`
-	Compactions           int            `json:"compactions,omitempty"`
 	SearchCheckpointFired bool           `json:"search_checkpoint_fired,omitempty"`
 	Failed                bool           `json:"failed"`
 }
@@ -135,22 +130,19 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	cpModel := cfg.checkpointIdentity()
 
 	var messages []llm.Message
-	var compactedReads []CompactedRead
-	var compactedPages []ReadPage
 	var deltaUsage llm.Usage
 	var priorUsage llm.Usage
 	stats := Stats{ToolCalls: map[string]int{}}
 	streaks := newToolFailureStreak(nil)
 	limitReminderUsed := false
 	limitReminderActive := false
+	peerWrapUpFired := false
 	priorSearchRounds := 0
 	priorSearchFired := false
 	startTurn := 1
 
 	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
-		compactedReads = slices.Clone(cfg.Resume.CompactedReads)
-		compactedPages = slices.Clone(cfg.Resume.CompactedPages)
 		priorUsage = cfg.Resume.PriorUsage
 		stats.Turns = cfg.Resume.CompletedTurns
 		for k, v := range cfg.Resume.ToolCalls {
@@ -159,7 +151,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		stats.LimitReminderFired = cfg.Resume.LimitReminderFired
 		stats.StopReason = cfg.Resume.StopReason
 		stats.FormatRetries = cfg.Resume.FormatRetries
-		stats.Compactions = cfg.Resume.Compactions
 		stats.SearchCheckpointFired = cfg.Resume.SearchCheckpointFired
 		streaks = newToolFailureStreak(cfg.Resume.ToolFailureStreaks)
 		limitReminderUsed = cfg.Resume.LimitReminderUsed
@@ -176,11 +167,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 
 	logged := len(messages)
 	frozenEnd := frozenPrefixLen(baseHistoryLen, len(initial), messages)
-	compactor := newCompactionController(client, cfg, frozenEnd, stats.Compactions)
 	searchCheckpoint := newSearchCheckpointTracker(cfg.SearchCheckpointAfter, cfg.SearchCheckpointText, priorSearchRounds, priorSearchFired)
 	defer func() {
-		compactor.Close()
-		deltaUsage.Add(compactor.TakeUsage())
 		res.Usage = deltaUsage
 	}()
 	cumulativeUsage := func() llm.Usage {
@@ -201,7 +189,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if cfg.OnCheckpoint == nil {
 			return
 		}
-		deltaUsage.Add(compactor.TakeUsage())
 		cp := buildTurnCheckpoint(
 			cpModel,
 			completedTurn,
@@ -213,8 +200,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			limitReminderUsed,
 			limitReminderActive,
 		)
-		cp.CompactedReads = slices.Clone(compactedReads)
-		cp.CompactedPages = slices.Clone(compactedPages)
 		cp.SearchCheckpointRounds, cp.SearchCheckpointFired = searchCheckpoint.state()
 		cfg.OnCheckpoint(cp)
 	}
@@ -227,8 +212,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without a final reply")
 		}
-		compactor.tryApplyPending(&messages, &compactedReads, &compactedPages, &logged, &stats)
-		deltaUsage.Add(compactor.TakeUsage())
 		cum := cumulativeUsage()
 		if cfg.MaxTokens > 0 && cum.Total() >= cfg.MaxTokens && !limitReminderActive {
 			if stats.StopReason == StopReasonNone {
@@ -324,8 +307,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			stats.FormatRetries++
 			messages = append(messages, llm.TextMessage("user", feedback))
-			compactor.onFormatRetry(ctx, &messages, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens)
-			deltaUsage.Add(compactor.TakeUsage())
 			emitCheckpoint(turn)
 			continue
 		}
@@ -347,24 +328,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			return false
 		}
-		prelimCum := cumulativeUsage()
-		prelimTokenNear := cfg.MaxTokens > 0 && float64(prelimCum.Total()) >= 0.9*float64(cfg.MaxTokens)
-		prelimTimeNear := checkTimeNear()
-		prelimContextNear := cfg.ContextWindow > 0 && float64(lastPromptTokens) >= 0.9*float64(cfg.ContextWindow)
-		searchCheckpoint.recordRound(cfg.Tools, calls)
-		// Apply the search-checkpoint nudge BEFORE compactor.onTurnEnd takes an
-		// async snapshot so background compaction never overwrites the nudge.
-		if searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || prelimTimeNear || prelimTokenNear || turnsLeft <= 2 || prelimContextNear) {
-			if searchCheckpoint.apply(&messages, frozenEnd) {
-				stats.SearchCheckpointFired = true
-			}
-		}
-		compOutcome := compactor.onTurnEnd(ctx, turn, &messages, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens, limitReminderUsed)
-		deltaUsage.Add(compactor.TakeUsage())
 		cumAfter := cumulativeUsage()
 		tokenNear := cfg.MaxTokens > 0 && float64(cumAfter.Total()) >= 0.9*float64(cfg.MaxTokens)
 		timeNear := checkTimeNear()
-		contextNear := cfg.ContextWindow > 0 && float64(compOutcome.effectivePromptTokens) >= 0.9*float64(cfg.ContextWindow)
+		_, contextNear := checkWindowSafetyFuse(cfg.ContextWindow, lastPromptTokens, cfg.System, req.Tools, messages)
 		var limitReason StopReason
 		switch {
 		case timeNear:
@@ -376,12 +343,26 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		case turnsLeft <= 2:
 			limitReason = StopReasonTurns
 		}
+		searchCheckpoint.recordRound(cfg.Tools, calls)
+		if searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || limitReason != StopReasonNone) {
+			if searchCheckpoint.apply(&messages, frozenEnd) {
+				stats.SearchCheckpointFired = true
+			}
+		}
 		if !limitReminderUsed && limitReason != StopReasonNone {
 			limitReminderUsed = true
 			stats.LimitReminderFired = true
 			stats.StopReason = limitReason
 			limitReminderActive = true
-			messages = append(messages, llm.TextMessage("user", "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for."))
+			appendInlineReminder(&messages, frozenEnd, "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for.")
+		} else if !peerWrapUpFired && !limitReminderActive && cfg.WrapUpSignal != nil {
+			select {
+			case msg, ok := <-cfg.WrapUpSignal:
+				if ok && appendInlineReminder(&messages, frozenEnd, msg) {
+					peerWrapUpFired = true
+				}
+			default:
+			}
 		}
 		emitCheckpoint(turn)
 	}

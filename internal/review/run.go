@@ -985,10 +985,9 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		Finish:                        jsonFinish(rechecksSchemaFor(opts.Experiments.ReasoningFirst), logger),
 		RetryFinish:                   validateRebuttals,
 		OnReadPage:                    fileReader.recordPage,
-		MaxTurns:                      60,
-		ContextWindow:                 slot.ContextWindow,
-		TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
-		IdleTimeout:                   slot.IdleTimeout,
+		MaxTurns:        60,
+		ContextWindow:   slot.ContextWindow,
+		IdleTimeout:     slot.IdleTimeout,
 		Logger:                        logger,
 		History:                       history,
 		Resume:                        resume,
@@ -1382,10 +1381,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	defer release()
 	// Survey caps its own ContextWindow at half the real window so forked
 	// planner and direction reviewers inherit a compact prefix (<=45% of real
-	// window). Pass the unhalved model window to the summarizer and calibrate
-	// compaction to 75%/85% of the survey budget (37.5%/42.5% of real window)
-	// so Survey avoids premature 30% triggers while still compacting before
-	// the 90% (45% real) limit reminder.
+	// window).
 	contextWindow := opts.ContextWindow
 	if contextWindow > 0 {
 		contextWindow /= 2
@@ -1393,19 +1389,15 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	surveyEndpoint := opts.checkpointEndpoint()
 	resume, onCheckpoint := cp.agentHooks("survey", 0, surveyEndpoint)
 	cfg := agent.RunConfig{
-		Model:                         opts.Model,
-		CheckpointModel:               surveyEndpoint,
-		Effort:                        opts.Effort,
-		SessionID:                     opts.sessionID,
-		System:                        common.System,
-		Tools:                         toolset,
-		MaxTurns:                      60,
-		ContextWindow:                 contextWindow,
-		CompactionModelWindow:         opts.ContextWindow,
-		CompactionSoftRatio:           0.75,
-		CompactionHardRatio:           0.85,
-		TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(surveyEndpoint) },
-		IdleTimeout:                   opts.IdleTimeout,
+		Model:           opts.Model,
+		CheckpointModel: surveyEndpoint,
+		Effort:          opts.Effort,
+		SessionID:       opts.sessionID,
+		System:          common.System,
+		Tools:           toolset,
+		MaxTurns:        60,
+		ContextWindow:   contextWindow,
+		IdleTimeout:     opts.IdleTimeout,
 		Logger:                        logger,
 		Resume:                        resume,
 		OnCheckpoint:                  onCheckpoint,
@@ -1454,10 +1446,9 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		SessionID:                     opts.sessionID,
 		System:                        common.System,
 		Tools:                         toolset,
-		MaxTurns:                      3,
-		ContextWindow:                 opts.ContextWindow,
-		TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(plannerEndpoint) },
-		IdleTimeout:                   opts.IdleTimeout,
+		MaxTurns:        3,
+		ContextWindow:   opts.ContextWindow,
+		IdleTimeout:     opts.IdleTimeout,
 		Logger:                        logger,
 		History:                       survey.Messages,
 		Resume:                        resume,
@@ -1574,10 +1565,9 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				System:                        common.System,
 				Tools:                         toolset,
 				Finish:                        jsonFinish(findingsSchemaFor(opts.Experiments.ReasoningFirst), logger),
-				MaxTurns:                      60,
-				ContextWindow:                 slot.ContextWindow,
-				TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
-				SearchCheckpointAfter:         searchCheckpointAfter,
+				MaxTurns:              60,
+				ContextWindow:         slot.ContextWindow,
+				SearchCheckpointAfter: searchCheckpointAfter,
 				IdleTimeout:                   slot.IdleTimeout,
 				Logger:                        logger,
 				History:                       history,
@@ -1724,10 +1714,9 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			System:                        common.System,
 			Tools:                         toolset,
 			Finish:                        jsonFinish(schema, logger),
-			MaxTurns:                      60,
-			ContextWindow:                 slot.ContextWindow,
-			TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
-			SearchCheckpointAfter:         searchCheckpointAfter,
+			MaxTurns:              60,
+			ContextWindow:         slot.ContextWindow,
+			SearchCheckpointAfter: searchCheckpointAfter,
 			IdleTimeout:                   slot.IdleTimeout,
 			Logger:                        logger,
 			Resume:                        resume,

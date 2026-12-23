@@ -154,7 +154,7 @@ func countWireCacheBreakpoints(payload map[string]any) int {
 	return n
 }
 
-func TestCompactionPreservesAnthropicCachePrefixBytes(t *testing.T) {
+func TestSafetyFusePreservesAnthropicCachePrefixBytes(t *testing.T) {
 	common := CommonPrompts{
 		System:     "L0 review system prompt",
 		Repository: "L1 repository rules body",
@@ -182,24 +182,6 @@ func TestCompactionPreservesAnthropicCachePrefixBytes(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 
-		// Check if this is the compaction summarization call.
-		sysBlocks, _ := body["system"].([]any)
-		isCompact := false
-		if len(sysBlocks) > 0 {
-			if txt, _ := sysBlocks[0].(map[string]any)["text"].(string); strings.Contains(txt, "compaction assistant") {
-				isCompact = true
-			}
-		}
-		if isCompact {
-			writeAnthropicSSE(w, `{"type":"message_start","usage":{"input_tokens":50}}`)
-			writeAnthropicSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
-			writeAnthropicSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"### Completed\n- Checked f1.go"}}`)
-			writeAnthropicSSE(w, `{"type":"content_block_stop","index":0}`)
-			writeAnthropicSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}`)
-			writeAnthropicSSE(w, `{"type":"message_stop"}`)
-			return
-		}
-
 		mu.Lock()
 		mainTurn++
 		turn := mainTurn
@@ -207,10 +189,10 @@ func TestCompactionPreservesAnthropicCachePrefixBytes(t *testing.T) {
 		mu.Unlock()
 
 		switch turn {
-		case 1, 2, 3:
+		case 1, 2:
 			inputTok := 300
-			if turn == 3 {
-				inputTok = 850 // 85% >= 80% hard compaction threshold
+			if turn == 2 {
+				inputTok = 920 // >= 90% safety fuse threshold
 			}
 			writeAnthropicSSE(w, fmt.Sprintf(`{"type":"message_start","usage":{"input_tokens":%d,"cache_read_input_tokens":0}}`, inputTok))
 			writeAnthropicSSE(w, fmt.Sprintf(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call-%d","name":"read_file"}}`, turn))
@@ -219,7 +201,7 @@ func TestCompactionPreservesAnthropicCachePrefixBytes(t *testing.T) {
 			writeAnthropicSSE(w, `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}`)
 			writeAnthropicSSE(w, `{"type":"message_stop"}`)
 		default:
-			writeAnthropicSSE(w, `{"type":"message_start","usage":{"input_tokens":200,"cache_read_input_tokens":150}}`)
+			writeAnthropicSSE(w, `{"type":"message_start","usage":{"input_tokens":200,"cache_read_input_tokens":720}}`)
 			writeAnthropicSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
 			writeAnthropicSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\"findings\":[]}"}}`)
 			writeAnthropicSSE(w, `{"type":"content_block_stop","index":0}`)
@@ -236,7 +218,7 @@ func TestCompactionPreservesAnthropicCachePrefixBytes(t *testing.T) {
 	cfg := agent.RunConfig{
 		Model:         "claude-sonnet-4",
 		System:        common.System,
-		Tools:         []agent.Tool{staticReadTool{out: strings.Repeat("source line for compaction test\n", 80)}},
+		Tools:         []agent.Tool{staticReadTool{out: "source line\n"}},
 		History:       surveyHistory,
 		MaxTurns:      10,
 		ContextWindow: 1000,
@@ -245,16 +227,13 @@ func TestCompactionPreservesAnthropicCachePrefixBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agent.Run failed: %v", err)
 	}
-	if res.Stats.Compactions != 1 {
-		t.Fatalf("expected 1 compaction, got %d", res.Stats.Compactions)
+	if !res.Stats.LimitReminderFired || res.Stats.StopReason != agent.StopReasonContextWindow {
+		t.Fatalf("expected safety fuse to fire with context_window, got %+v", res.Stats)
 	}
-	if len(mainPayloads) != 4 {
-		t.Fatalf("expected 4 main Anthropic requests, got %d", len(mainPayloads))
+	if len(mainPayloads) != 3 {
+		t.Fatalf("expected 3 main Anthropic requests, got %d", len(mainPayloads))
 	}
 
-	// Compare wire-level JSON of system + frozen prefix messages[0..2] between Turn 2 (pre-compaction)
-	// and Turn 4 (post-compaction). Turn 2 and Turn 4 both have subsequent messages after the frozen
-	// prefix, so the rolling lastCacheable breakpoint sits at the tail in both requests.
 	frozenCount := len(surveyHistory) + 1 // Survey[0], Survey[1](Cache), DirectionTask[2]
 	wireHash := func(payload map[string]any) [sha256.Size]byte {
 		msgs := payload["messages"].([]any)
@@ -269,74 +248,19 @@ func TestCompactionPreservesAnthropicCachePrefixBytes(t *testing.T) {
 		return sha256.Sum256(raw)
 	}
 
-	preHash := wireHash(mainPayloads[1])
-	postHash := wireHash(mainPayloads[3])
-	if preHash != postHash {
-		t.Fatalf("Anthropic wire prefix (L0 + L1 + L2 + Survey + DirectionTask) changed after compaction!")
+	if wireHash(mainPayloads[1]) != wireHash(mainPayloads[2]) {
+		t.Fatalf("Anthropic wire prefix (L0 + L1 + L2 + Survey + DirectionTask) changed after safety fuse fired!")
 	}
-	if got := countWireCacheBreakpoints(mainPayloads[3]); got > 4 {
-		t.Fatalf("post-compaction Anthropic request exceeded 4 cache breakpoints: got %d", got)
+	if got := countWireCacheBreakpoints(mainPayloads[2]); got > 4 {
+		t.Fatalf("post-safety-fuse Anthropic request exceeded 4 cache breakpoints: got %d", got)
 	}
-	postMsgs := mainPayloads[3]["messages"].([]any)
-	// Assert strict Anthropic role alternation across all wire messages after compaction.
+	postMsgs := mainPayloads[2]["messages"].([]any)
 	for i := 1; i < len(postMsgs); i++ {
 		prevRole := postMsgs[i-1].(map[string]any)["role"]
 		currRole := postMsgs[i].(map[string]any)["role"]
 		if prevRole == currRole {
-			t.Fatalf("post-compaction Anthropic request has adjacent %v roles at indices %d and %d", currRole, i-1, i)
+			t.Fatalf("post-safety-fuse Anthropic request has adjacent %v roles at indices %d and %d", currRole, i-1, i)
 		}
-	}
-	ackMsg := postMsgs[frozenCount].(map[string]any)
-	if ackMsg["role"] != "assistant" {
-		t.Fatalf("expected synthetic assistant ack at index %d, got role=%v", frozenCount, ackMsg["role"])
-	}
-	ackBlocks := ackMsg["content"].([]any)
-	if _, hasCache := ackBlocks[0].(map[string]any)["cache_control"]; hasCache {
-		t.Fatalf("synthetic ack must not consume an Anthropic cache_control breakpoint")
-	}
-	summaryMsg := postMsgs[frozenCount+1].(map[string]any)
-	if summaryMsg["role"] != "user" {
-		t.Fatalf("expected new user summary message at index %d, got role=%v", frozenCount+1, summaryMsg["role"])
-	}
-	summaryBlocks := summaryMsg["content"].([]any)
-	if _, hasCache := summaryBlocks[0].(map[string]any)["cache_control"]; hasCache {
-		t.Fatalf("summary message must not consume an Anthropic cache_control breakpoint")
-	}
-}
-
-func TestRecheckRetainsCompactedReadProvenanceAcrossCheckpoint(t *testing.T) {
-	reader := &recheckFileReader{head: "deadbeef"}
-	cp := &agent.TurnCheckpoint{
-		CompletedTurns: 4,
-		BaseHistoryLen: 0,
-		Messages: []llm.Message{
-			llm.TextMessage("user", "recheck task"),
-		},
-		CompactedReads: []agent.CompactedRead{
-			{Path: "internal/auth/token.go", First: 10, Last: 45},
-		},
-		CompactedPages: []agent.ReadPage{
-			{
-				ID:    "p1",
-				Head:  "deadbeef",
-				Start: 0,
-				End:   20,
-				Windows: []agent.ReadWindow{
-					{Path: "internal/auth/session.go", First: 5, Bounds: []int{0, 10, 20}},
-				},
-			},
-		},
-	}
-
-	reader.seedFromResumedTurnCheckpoint(context.Background(), cp)
-
-	ev1 := rebuttalEvidence{Path: "internal/auth/token.go", Line: 25}
-	if got := ev1.readPath(reader.reads); got != "internal/auth/token.go" {
-		t.Fatalf("expected compacted read_file provenance to validate line 25, got %q", got)
-	}
-	ev2 := rebuttalEvidence{Path: "internal/auth/session.go", Line: 6}
-	if got := ev2.readPath(reader.reads); got != "internal/auth/session.go" {
-		t.Fatalf("expected compacted ReadPage provenance to validate line 6, got %q", got)
 	}
 }
 
