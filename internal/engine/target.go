@@ -226,6 +226,10 @@ func (e *Engine) finishTarget(pr *prState, ra *runningAttempt, result ExecResult
 			request.Head = ev.Head
 			d := newReplyDraft(request, job.before.Finding, result.Rechecks[0], result.Language, e.me, job.viewer, c.BaseURL)
 			d.Model, d.LogDir = result.Model, result.LogDir
+			if len(result.Warnings) > 0 {
+				d.Warnings = slices.Clone(result.Warnings)
+				d.Reply.Body = appendReplyWarnings(d.Reply.Body, result.Language, result.Warnings)
+			}
 			if result.closedRequests[request.ID] {
 				d.Reply.LocalReason = "thread_closed"
 			}
@@ -329,6 +333,26 @@ func consumedRechecks(a Attempt, draft store.Draft) []state.RecheckKey {
 		}
 	}
 	return keys
+}
+
+func appendReplyWarnings(body, language string, warnings []string) string {
+	if len(warnings) == 0 {
+		return body
+	}
+	heading := "Warnings:"
+	switch language {
+	case "zh", "ja":
+		heading = "警告："
+	}
+	var b strings.Builder
+	b.WriteString(strings.TrimRight(body, "\n"))
+	b.WriteString("\n\n")
+	b.WriteString(heading)
+	for _, w := range warnings {
+		b.WriteString("\n- ")
+		b.WriteString(w)
+	}
+	return b.String()
 }
 
 func newReplyDraft(q followup.Recheck, f finding.Finding, r finding.Recheck, language, login string, viewer int64, base string) store.Draft {

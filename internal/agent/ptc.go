@@ -20,6 +20,11 @@ type structuredReadTool interface {
 	ReadJSON(context.Context, json.RawMessage, int) (json.RawMessage, error)
 }
 
+type safeReadError interface {
+	error
+	SafeReadMessage() string
+}
+
 // StructuredRead forwards a wrapped tool without invoking its native evidence tracker.
 func StructuredRead(ctx context.Context, tool Tool, raw json.RawMessage, limit int) (json.RawMessage, error) {
 	t, ok := tool.(structuredReadTool)
@@ -37,22 +42,23 @@ func (cfg RunConfig) PTCHost() ptcworker.Host {
 
 func (cfg RunConfig) ptcHost(readLimit func() int) ptcworker.Host {
 	tools := slices.Clone(cfg.Tools)
-	resolve := func(name string, args json.RawMessage) (structuredReadTool, error) {
+	resolve := func(name string, args json.RawMessage) (structuredReadTool, json.RawMessage, error) {
 		t, ok := findTool(tools, name).(structuredReadTool)
 		if !ok || !ptc.IsReadTool(name) {
-			return nil, errors.New("read tool unavailable")
+			return nil, nil, errors.New("read tool unavailable")
 		}
-		if err := structured.Validate(args, t.Schema()); err != nil {
-			return nil, errors.New("invalid read arguments")
+		normalized, err := structured.NormalizeToolArgs(args, t.Schema())
+		if err != nil {
+			return nil, nil, errors.New("invalid read arguments")
 		}
-		return t, nil
+		return t, normalized, nil
 	}
 	return ptcworker.Host{
 		Validate: func(ctx context.Context, name string, args json.RawMessage) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			_, err := resolve(name, args)
+			_, _, err := resolve(name, args)
 			return err
 		},
 		Call: func(ctx context.Context, name string, args json.RawMessage) (data json.RawMessage, err error) {
@@ -64,12 +70,12 @@ func (cfg RunConfig) ptcHost(readLimit func() int) ptcworker.Host {
 					data, err = nil, errors.New("read failed")
 				}
 			}()
-			t, err := resolve(name, args)
+			t, normalized, err := resolve(name, args)
 			if err != nil {
 				return nil, err
 			}
 			limit := readLimit()
-			data, err = t.ReadJSON(ctx, args, limit)
+			data, err = t.ReadJSON(ctx, normalized, limit)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -78,6 +84,25 @@ func (cfg RunConfig) ptcHost(readLimit func() int) ptcworker.Host {
 			}
 			if errors.Is(err, ErrReadBudget) {
 				return nil, ErrReadBudget
+			}
+			var safeErr safeReadError
+			if errors.As(err, &safeErr) {
+				payload, marshalErr := json.Marshal(struct {
+					OK    bool       `json:"ok"`
+					Items []struct{} `json:"items"`
+					Error string     `json:"error"`
+				}{
+					OK:    false,
+					Items: []struct{}{},
+					Error: safeErr.SafeReadMessage(),
+				})
+				if marshalErr != nil {
+					return nil, errors.New("read failed")
+				}
+				if limit > 0 && len(payload) > limit {
+					return nil, ErrReadBudget
+				}
+				return payload, nil
 			}
 			if err != nil {
 				return nil, errors.New("read failed")
