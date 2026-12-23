@@ -92,6 +92,34 @@ func (h *clientHolder) Attempt(ctx context.Context, id string) (engine.AttemptVi
 	}
 	return c.Attempt(ctx, id)
 }
+func (h *clientHolder) PreviewBatchRetry(ctx context.Context, filter engine.BatchFilter) (engine.BatchPreview, error) {
+	c, err := h.get()
+	if err != nil {
+		return engine.BatchPreview{}, err
+	}
+	return c.PreviewBatchRetry(ctx, filter)
+}
+func (h *clientHolder) CommitBatchRetry(ctx context.Context, commit engine.BatchCommit) (engine.BatchProgress, error) {
+	c, err := h.get()
+	if err != nil {
+		return engine.BatchProgress{}, err
+	}
+	return c.CommitBatchRetry(ctx, commit)
+}
+func (h *clientHolder) BatchRetryProgress(ctx context.Context, id string) (engine.BatchProgress, error) {
+	c, err := h.get()
+	if err != nil {
+		return engine.BatchProgress{}, err
+	}
+	return c.BatchRetryProgress(ctx, id)
+}
+func (h *clientHolder) StopBatchRetry(ctx context.Context, id string) (engine.BatchProgress, error) {
+	c, err := h.get()
+	if err != nil {
+		return engine.BatchProgress{}, err
+	}
+	return c.StopBatchRetry(ctx, id)
+}
 func (h *clientHolder) RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
 	c, e := h.get()
 	if e != nil {

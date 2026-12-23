@@ -174,7 +174,7 @@ var stringTable = map[string]map[string]string{
 		"startService":            "启动服务",
 		"pause":                   "暂停监控",
 		"resume":                  "恢复监控",
-		"retryAll":                "全部重试",
+		"retryAll":                "批量重试",
 		"openMargo":               "打开 Margo",
 		"quitTray":                "退出托盘",
 		"minimizeWindow":          "最小化",

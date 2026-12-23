@@ -838,6 +838,12 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 				filtered = m.sidebarInbox(c, attention, prs, guide)
 				return
 			}
+			if b := m.batchSnapshot(); b.reopenable() {
+				if uiButtonSmall(c, m.Text(b.reopenLabelKey()), btnSecondary).AlignSelf(ui.Start).Clicked() {
+					m.showBatch(true)
+					c.Invalidate()
+				}
+			}
 			query, filter := m.searchQuery, m.filterTab
 			m.searchBox(c, &m.searchQuery, "searchPR", "clearSearch")
 			m.filterTabs(c)
@@ -938,8 +944,8 @@ func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind, canRetry
 				TextColor(pal.TextMuted)
 			if kind == AttentionFailed && canRetryAll {
 				ui.Spacer(c)
-				if uiButtonSmall(c, m.Text("retryAll"), btnDanger).Clicked() {
-					m.Run(m.RetryAll)
+				if uiButtonSmall(c, m.Text("batchRetry"), btnSecondary).Clicked() {
+					m.openBatch(true)
 				}
 			}
 		})
@@ -1069,13 +1075,15 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.PRView, guide *firstRunGuide) []RepoGroup {
 	filtered := inboxGroups(attention)
 	selRepo, selNum := m.listSelection(filtered)
-	canRetryAll := slices.ContainsFunc(prs, canRetryPR)
+	canRetryAll := slices.ContainsFunc(prs, batchRetryCandidate)
 	retryableCount := 0
 	for _, view := range prs {
-		if canRetryPR(view) {
+		if batchRetryCandidate(view) {
 			retryableCount++
 		}
 	}
+	batch := m.batchSnapshot()
+	willRenderFailedRetry := canRetryAll && len(attention) > 0
 	kindCounts := map[AttentionKind]int{}
 	for _, item := range attention {
 		kindCounts[item.Kind]++
@@ -1084,6 +1092,12 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 		ui.Column(c).Gap(10).Padding(0, 4, 8, 0).Children(func() {
 			if guide != nil {
 				m.setupGuidePrompt(c, guide)
+			}
+			if batch.reopenable() && !willRenderFailedRetry {
+				if uiButtonSmall(c, m.Text(batch.reopenLabelKey()), btnSecondary).AlignSelf(ui.Start).Clicked() {
+					m.showBatch(true)
+					c.Invalidate()
+				}
 			}
 			if len(attention) == 0 {
 				m.sidebarEmpty(c, m.Text("inboxEmpty"))
