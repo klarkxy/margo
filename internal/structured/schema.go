@@ -79,8 +79,16 @@ func validateValue(value any, schema any, path string) error {
 				return fmt.Errorf("%s must be a string", path)
 			}
 		case "integer":
-			n, ok := value.(float64)
-			if !ok || n != float64(int64(n)) {
+			var n float64
+			switch v := value.(type) {
+			case float64:
+				if v != float64(int64(v)) {
+					return fmt.Errorf("%s must be an integer", path)
+				}
+				n = v
+			case int64:
+				n = float64(v)
+			default:
 				return fmt.Errorf("%s must be an integer", path)
 			}
 			if min, ok := m["minimum"].(float64); ok && n < min {

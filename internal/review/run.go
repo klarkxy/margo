@@ -93,8 +93,32 @@ type Result struct {
 	LogDir               string
 	Duration             time.Duration
 	IncompleteDirections []string
+	Warnings             []string
 	Rechecks             []finding.Recheck
 	TimedOut             bool
+}
+
+func truncationWarnings(agents []AgentReport) []string {
+	var warnings []string
+	for _, a := range agents {
+		if !a.Stats.LimitReminderFired && a.Stats.StopReason == agent.StopReasonNone {
+			continue
+		}
+		reason := a.Stats.StopReason.Description()
+		if reason == "" {
+			reason = "budget limit"
+		}
+		label := a.Name
+		if a.Direction != "" {
+			label = fmt.Sprintf("%s (%s)", a.Name, a.Direction)
+		}
+		if a.Failed {
+			warnings = append(warnings, fmt.Sprintf("%s stopped at %s before completing; review coverage may be incomplete.", label, reason))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("%s reached %s and wrapped up early; review coverage may be incomplete.", label, reason))
+		}
+	}
+	return warnings
 }
 
 type reviewerOutcome struct {
@@ -218,6 +242,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.UsageByAgent[name] = usage
 		}, nil)
 		result.Agents = []AgentReport{out.report}
+		result.Warnings = truncationWarnings(result.Agents)
 		result.Rechecks = out.rechecks
 		result.Duration = time.Since(started)
 		result.TimedOut = budgetFired()
@@ -503,6 +528,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.Agents = append(result.Agents, report)
 		}
 	}
+	result.Warnings = truncationWarnings(result.Agents)
 	writeFailures := func() {
 		if len(result.Failures) > 0 || artifacts.Debug {
 			_ = artifacts.WriteJSON("failures.json", result.Failures)

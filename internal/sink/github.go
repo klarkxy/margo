@@ -24,6 +24,7 @@ type githubLabels struct {
 	minorFindings        string
 	notReviewed          string
 	incompleteDirections string
+	warnings             string
 	recheckHint          string
 	recheckBlockers      string
 	recheckOpen          string
@@ -48,6 +49,7 @@ func labelsFor(language string) githubLabels {
 			minorFindings:        "%d 条次要意见",
 			notReviewed:          "未审查的文件",
 			incompleteDirections: "未完整审查的方向",
+			warnings:             "警告",
 			recheckHint:          "在行内评论下回复，单独一行写 `/margo recheck`，可在下一行补充复查理由。",
 			recheckBlockers:      "仍未解决 / 待确认",
 			recheckOpen:          "未解决",
@@ -69,6 +71,7 @@ func labelsFor(language string) githubLabels {
 			minorFindings:        "%d 件の軽微な指摘",
 			notReviewed:          "未レビューのファイル",
 			incompleteDirections: "未完了のレビュー方向",
+			warnings:             "警告",
 			recheckHint:          "再確認を依頼するには、インラインコメントへの返信に `/margo recheck` を単独の行で書いてください。次の行に理由を追加できます。",
 			recheckBlockers:      "未解決 / 要確認",
 			recheckOpen:          "未解決",
@@ -90,6 +93,7 @@ func labelsFor(language string) githubLabels {
 			minorFindings:        "%d minor findings",
 			notReviewed:          "Files not reviewed",
 			incompleteDirections: "Incomplete directions",
+			warnings:             "Warnings",
 			recheckHint:          "Reply to an inline comment with `/margo recheck` on its own line. You can add a reason on the next line.",
 			recheckBlockers:      "Open / unclear rechecks",
 			recheckOpen:          "Open",
@@ -1141,6 +1145,14 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 			fmt.Fprintf(&incomplete, "\n- %s", item)
 		}
 		sections = append(sections, incomplete.String())
+	}
+	if len(d.Warnings) > 0 {
+		var warnings strings.Builder
+		fmt.Fprintf(&warnings, "## %s\n", labels.warnings)
+		for _, item := range d.Warnings {
+			fmt.Fprintf(&warnings, "\n- %s", item)
+		}
+		sections = append(sections, warnings.String())
 	}
 	if len(d.Excluded) > 0 {
 		excluded := append([]store.DraftExcluded(nil), d.Excluded...)
