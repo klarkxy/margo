@@ -25,7 +25,7 @@ func TestGitHubReviewInlineMinSeverityMediumFoldsLowAndInfo(t *testing.T) {
 		}
 	}
 	for _, part := range []string{
-		"Margo review of abcdef1: 5 findings, 1 inline comments; 0 resolved.",
+		"**5 findings** (🟠 1 high · 🟢 2 low · 🔵 2 info; 1 inline)",
 		"<details><summary>4 minor findings</summary>",
 		`<!-- margo {"id":"finfobody","kind":"security"} -->`,
 		`<!-- margo {"id":"finfo","kind":"bug"} -->`,
@@ -66,7 +66,7 @@ func TestGitHubReviewInlineMinSeverityInfoKeepsAllInline(t *testing.T) {
 			t.Errorf("info threshold did not keep %q inline", title)
 		}
 	}
-	if !strings.Contains(body, "Margo review of abcdef1: 5 findings, 3 inline comments; 0 resolved.") {
+	if !strings.Contains(body, "**5 findings** (🟠 1 high · 🟢 2 low · 🔵 2 info; 3 inline)") {
 		t.Fatalf("summary counts wrong:\n%s", body)
 	}
 	preview := DraftPreview(d, nil, nil)

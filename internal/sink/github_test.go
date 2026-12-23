@@ -120,8 +120,8 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 	for _, part := range []string{
 		`<!-- margo {"id":"fmulti","kind":"bug"} -->`,
 		"🟠 [high] **multi-line bug**",
-		"示例: multi-line example",
-		"修复方向: multi-line fix",
+		"**示例**: multi-line example",
+		"**修复方向**: multi-line fix",
 		"<details><summary>证据</summary>",
 		"- [`x.go:10-12`](https://github.com/owner/repo/blob/abcdef1234567890/x.go#L10-L12) multi-line evidence",
 	} {
@@ -137,7 +137,7 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 	}
 	for _, part := range []string{
 		`<!-- margo {"head":"abcdef1234567890"} -->`,
-		"Margo 审查 abcdef1：3 条意见，其中 2 条为行内评论；0 条已解决。",
+		"**3 条意见**（🟠 1 high · 🟢 2 low；2 条行内）",
 		"## 未能挂到改动行上的意见",
 		`<!-- margo {"id":"fbody","kind":"bug"} -->`,
 		"🟢 [low] **body-only bug**\n\n[`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31)\n\nbody-only scenario",
@@ -159,7 +159,7 @@ func TestGitHubReviewEnglishLabels(t *testing.T) {
 	d.Excluded = nil
 	body, _, _, _ := GitHubReview(d, nil, nil)
 	for _, part := range []string{
-		"Margo review of abcdef1: 4 findings, 3 inline comments; 0 resolved.",
+		"**4 findings** (🟠 1 high · 🟢 3 low; 3 inline)",
 		"## Findings not attachable to changed lines",
 	} {
 		if !strings.Contains(body, part) {
@@ -173,7 +173,7 @@ func TestGitHubReviewEnglishLabels(t *testing.T) {
 	if len(skipped) != 2 {
 		t.Fatalf("skipped=%d", len(skipped))
 	}
-	if !strings.Contains(body, "Margo review of abcdef1: 3 findings, 2 inline comments; 0 resolved.") {
+	if !strings.Contains(body, "**3 findings** (🟠 1 high · 🟢 2 low; 2 inline)") {
 		t.Fatalf("summary did not count only posted findings:\n%s", body)
 	}
 }
@@ -608,9 +608,9 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 		"Review: changes-requested",
 		"Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-flash max) @ `abcdef1`",
 		"",
-		"Margo 审查 abcdef1：4 条意见，其中 3 条为行内评论；0 条已解决。",
-		"",
 		"> 这是 AI 生成的审查，可能存在错误，仅供参考。",
+		"",
+		"**4 条意见**（🟠 1 high · 🟢 3 low；3 条行内）",
 	}
 	if len(lines) < len(want) {
 		t.Fatalf("body too short:\n%s", body)
@@ -648,8 +648,20 @@ func TestGitHubReviewZeroFindingsHasApprovedBody(t *testing.T) {
 	if len(comments) != 0 || len(posted) != 0 || len(skipped) != 0 {
 		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
 	}
-	if !strings.Contains(body, "\nReview: approved\nReviewer: [Margo](https://github.com/klarkxy/margo) (model) @ `abcdef1`\n\nMargo 审查 abcdef1：0 条意见") {
+	if !strings.Contains(body, "\nReview: approved\nReviewer: [Margo](https://github.com/klarkxy/margo) (model) @ `abcdef1`\n\n> 这是 AI 生成的审查，可能存在错误，仅供参考。\n\n**0 条意见**") {
 		t.Fatalf("body missing approved header:\n%s", body)
+	}
+	// Singular English finding and non-incremental resolved count.
+	single := store.Draft{
+		HeadSHA:  "abcdef1234567890",
+		Model:    "model",
+		Language: "en",
+		Findings: []finding.Finding{verdictTestFinding("f1", finding.KindBug, finding.SeverityHigh)},
+		Rechecks: []finding.Recheck{{ID: "r1", Status: finding.RecheckResolved, Title: "old"}},
+	}
+	singleBody, _, _, _ := GitHubReview(single, nil, nil)
+	if !strings.Contains(singleBody, "**1 finding** (🟠 1 high; 1 inline; 1 resolved)") {
+		t.Fatalf("single finding summary mismatch:\n%s", singleBody)
 	}
 }
 
@@ -717,12 +729,12 @@ func TestGitHubReviewFoldsFindingsBelowInlineThreshold(t *testing.T) {
 		}
 	}
 	for _, part := range []string{
-		"Margo review of abcdef1: 5 findings, 2 inline comments; 0 resolved.",
+		"**5 findings** (🟠 1 high · 🟢 2 low · 🔵 2 info; 2 inline)",
 		"## Findings not attachable to changed lines",
 		"<details><summary>2 minor findings</summary>\n\n" +
 			`<!-- margo {"id":"finfobody","kind":"security"} -->` + "\n🔵 [info] **info off-diff** · security\n\n" +
 			"[`w.go:40`](https://github.com/owner/repo/blob/abcdef1234567890/w.go#L40)\n\ninfo off-diff scenario",
-		`<!-- margo {"id":"finfo","kind":"bug"} -->` + "\n🔵 [info] **info nit**\n\n" +
+		"\n\n---\n\n" + `<!-- margo {"id":"finfo","kind":"bug"} -->` + "\n🔵 [info] **info nit**\n\n" +
 			"[`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31)\n\ninfo scenario",
 		"\n\n</details>",
 	} {
@@ -773,7 +785,7 @@ func TestGitHubReviewKeepsEarlierInlineCommentWhenFolding(t *testing.T) {
 	if !strings.Contains(body, "<details><summary>1 minor findings</summary>") {
 		t.Fatalf("folded block does not count the remaining finding:\n%s", body)
 	}
-	if !strings.Contains(body, "Margo review of abcdef1: 4 findings, 2 inline comments; 0 resolved.") {
+	if !strings.Contains(body, "**4 findings** (🟠 1 high · 🟢 2 low · 🔵 1 info; 2 inline)") {
 		t.Fatalf("summary counts changed:\n%s", body)
 	}
 	preview := DraftPreview(d, nil, commentIDs)
