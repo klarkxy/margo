@@ -226,6 +226,9 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 		writePart(in.Base)
 		writePart(in.Head)
 		writePart(in.MergeBase)
+		writePart(in.BaseTip)
+		writePart(in.BaseRef)
+		writePart(string(in.MergeStatus))
 		writePart(in.Since)
 		if in.PR == nil {
 			writePart("no-pr")

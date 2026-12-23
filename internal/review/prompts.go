@@ -93,6 +93,9 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 	} else if input.Since != "" {
 		description = "Incremental review: the diff below covers only the commits pushed since Margo's last published review of this pull request. The file list covers the whole pull request."
 	}
+	if meta := renderRevisionContext(input); meta != "" {
+		description += "\n\n" + meta
+	}
 	change := render(template("context-change.md"), map[string]string{
 		"CHANGE_DESCRIPTION": description,
 		"PULL_REQUEST":       renderPullRequest(input.PR),
@@ -144,6 +147,71 @@ func visibleDiffLines(files []*diff.File, items []plan.Item) map[string]map[int]
 		}
 	}
 	return visible
+}
+
+func renderRevisionContext(input *source.ReviewInput) string {
+	if input == nil {
+		return ""
+	}
+	if input.BaseRef == "" && input.BaseTip == "" && input.MergeStatus == source.MergeStatusUnknown && input.BehindBase == 0 {
+		return ""
+	}
+	var lines []string
+	switch {
+	case input.BaseRef != "" && input.BaseTip != "":
+		lines = append(lines, fmt.Sprintf("- Target base: `%s` (`%s`)", input.BaseRef, shortRev(input.BaseTip)))
+	case input.BaseRef != "":
+		lines = append(lines, fmt.Sprintf("- Target base: `%s`", input.BaseRef))
+	case input.BaseTip != "":
+		lines = append(lines, fmt.Sprintf("- Target base: `%s`", shortRev(input.BaseTip)))
+	}
+	if input.MergeBase != "" {
+		lines = append(lines, fmt.Sprintf("- Merge base: `%s`", shortRev(input.MergeBase)))
+	}
+	if input.Head != "" {
+		lines = append(lines, fmt.Sprintf("- Head: `%s`", shortRev(input.Head)))
+	}
+	if input.BaseTip != "" {
+		if input.BehindBase > 0 {
+			noun := "commits"
+			if input.BehindBase == 1 {
+				noun = "commit"
+			}
+			lines = append(lines, fmt.Sprintf("- Base freshness: %d %s behind current target base", input.BehindBase, noun))
+		} else {
+			lines = append(lines, "- Base freshness: up to date with current target base")
+		}
+	}
+	switch input.MergeStatus {
+	case source.MergeStatusClean:
+		lines = append(lines, "- Merge check against current base: clean")
+	case source.MergeStatusZeroDiff:
+		lines = append(lines, "- Merge check against current base: zero net diff (changes appear already applied on target base)")
+	case source.MergeStatusConflict:
+		if len(input.ConflictFiles) > 0 {
+			const maxShow = 10
+			shown := input.ConflictFiles
+			suffix := ""
+			if len(shown) > maxShow {
+				suffix = fmt.Sprintf(" (+%d more)", len(shown)-maxShow)
+				shown = shown[:maxShow]
+			}
+			lines = append(lines, fmt.Sprintf("- Merge check against current base: CONFLICT (%s%s)", strings.Join(shown, ", "), suffix))
+		} else {
+			lines = append(lines, "- Merge check against current base: CONFLICT")
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "Revision metadata:\n" + strings.Join(lines, "\n")
+}
+
+func shortRev(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
 }
 
 func renderKnownFindings(known []finding.Finding) string {

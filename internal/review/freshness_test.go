@@ -1,0 +1,148 @@
+package review
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/sink"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestBuildCommonIncludesRevisionMetadataDeterministically(t *testing.T) {
+	input := &source.ReviewInput{
+		Mode:          source.ModePR,
+		Base:          "1111111111111111",
+		MergeBase:     "1111111111111111",
+		BaseTip:       "2222222222222222",
+		BaseRef:       "main",
+		Head:          "3333333333333333",
+		BehindBase:    5,
+		MergeStatus:   source.MergeStatusConflict,
+		ConflictFiles: []string{"a.go", "b.go"},
+		Diff:          &diff.Set{},
+	}
+	c1 := BuildCommon(input, "en")
+	c2 := BuildCommon(input, "en")
+	if c1.System != c2.System || c1.Repository != c2.Repository || c1.Change != c2.Change {
+		t.Fatal("L0/L1/L2 prefixes must remain byte-identical across calls")
+	}
+	for _, want := range []string{
+		"Target base: `main` (`222222222222`)",
+		"Merge base: `111111111111`",
+		"Head: `333333333333`",
+		"5 commits behind current target base",
+		"CONFLICT (a.go, b.go)",
+	} {
+		if !strings.Contains(c1.Change, want) {
+			t.Fatalf("missing %q in context-change:\n%s", want, c1.Change)
+		}
+	}
+}
+
+func TestIncrementalReviewDropsUntouchedAnchorSizeLimit(t *testing.T) {
+	anchor := &diff.Set{Files: []*diff.File{
+		{Path: "ds-bot/client.js", ExcludedReason: diff.ExclusionSizeLimit},
+		{Path: "package-lock.json", ExcludedReason: "lockfile"},
+		{Path: "app.go", Status: diff.StatusModified},
+	}}
+	incremental := &diff.Set{Files: []*diff.File{
+		{Path: "app.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{
+			BaseStart: 1, BaseCount: 1, HeadStart: 1, HeadCount: 2,
+			Lines: []diff.Line{{Kind: diff.LineContext, Text: "package p", BaseLine: 1, HeadLine: 1}, {Kind: diff.LineAdded, Text: "var X = 1", HeadLine: 2}},
+		}}},
+	}}
+	input := &source.ReviewInput{
+		Mode:    source.ModePR,
+		RepoDir: t.TempDir(),
+		MainDir: t.TempDir(),
+		Base:    "since",
+		Since:   "since",
+		Head:    "head",
+		Diff:    incremental,
+		Anchor:  anchor,
+	}
+	result, err := Run(context.Background(), Options{
+		Input:  input,
+		Client: &sequenceStreamer{responses: [][]llm.Event{terminalEvents("submit_findings", `{"findings":[]}`)}},
+		Model:  "fake",
+		Plan:   "groups",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Excluded) != 1 || result.Excluded[0].Path != "package-lock.json" || result.Excluded[0].Reason != "lockfile" {
+		t.Fatalf("result.Excluded = %+v, want only non-blocking lockfile from Anchor", result.Excluded)
+	}
+	draft := store.Draft{HeadSHA: "head", Excluded: []store.DraftExcluded{{Path: result.Excluded[0].Path, Reason: result.Excluded[0].Reason}}}
+	if got := sink.Verdict(draft, nil); got != sink.VerdictApproved {
+		t.Fatalf("verdict = %q, want %q", got, sink.VerdictApproved)
+	}
+
+	// If the incremental push ITSELF introduces a size-limit exclusion, it MUST still be reported.
+	input.Diff.Files = append(input.Diff.Files, &diff.File{Path: "new_huge.go", ExcludedReason: diff.ExclusionSizeLimit})
+	got := initialExcludedFiles(input)
+	foundHuge := false
+	for _, x := range got {
+		if x.Path == "new_huge.go" && x.Reason == diff.ExclusionSizeLimit {
+			foundHuge = true
+		}
+		if x.Path == "ds-bot/client.js" {
+			t.Fatalf("untouched anchor size limit leaked into excluded: %+v", got)
+		}
+	}
+	if !foundHuge {
+		t.Fatalf("incremental size limit missing from excluded: %+v", got)
+	}
+}
+
+func TestMergeConflictPreventsApprovedVerdictAndAddsWarning(t *testing.T) {
+	input := &source.ReviewInput{
+		Mode:          source.ModePR,
+		RepoDir:       t.TempDir(),
+		MainDir:       t.TempDir(),
+		Base:          "mb",
+		MergeBase:     "mb",
+		BaseTip:       "base12345678",
+		BaseRef:       "main",
+		Head:          "head12345678",
+		BehindBase:    3,
+		MergeStatus:   source.MergeStatusConflict,
+		ConflictFiles: []string{"pkg/core.go"},
+		Diff: &diff.Set{Files: []*diff.File{{
+			Path:   "pkg/core.go",
+			Status: diff.StatusModified,
+			Added:  1,
+			Hunks: []*diff.Hunk{{
+				BaseStart: 1, BaseCount: 1, HeadStart: 1, HeadCount: 2,
+				Lines: []diff.Line{{Kind: diff.LineContext, Text: "package pkg", BaseLine: 1, HeadLine: 1}, {Kind: diff.LineAdded, Text: "var ok = true", HeadLine: 2}},
+			}},
+		}}},
+	}
+	result, err := Run(context.Background(), Options{
+		Input:    input,
+		Client:   &sequenceStreamer{responses: [][]llm.Event{terminalEvents("submit_findings", `{"findings":[],"assessment":{"verdict":"approved","summary":"Looks good.","direction":"Clean change."}}`)}},
+		Model:    "fake",
+		Plan:     "groups",
+		Language: "en",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Assessment == nil || result.Assessment.Verdict != sink.VerdictNeedsDecision {
+		t.Fatalf("assessment = %+v, want verdict %q", result.Assessment, sink.VerdictNeedsDecision)
+	}
+	if !strings.Contains(result.Assessment.Summary, "pkg/core.go") {
+		t.Fatalf("assessment summary missing conflict file: %q", result.Assessment.Summary)
+	}
+	if len(result.Warnings) == 0 || !strings.Contains(result.Warnings[0], "Merge conflict") {
+		t.Fatalf("warnings = %v, want merge conflict warning", result.Warnings)
+	}
+	draft := store.Draft{HeadSHA: "head12345678", Assessment: result.Assessment, Warnings: result.Warnings}
+	if got := sink.Verdict(draft, nil); got != sink.VerdictNeedsDecision {
+		t.Fatalf("sink.Verdict = %q, want %q", got, sink.VerdictNeedsDecision)
+	}
+}

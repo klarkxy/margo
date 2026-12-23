@@ -230,6 +230,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if head == "" && result.Draft != nil {
 		head = result.Draft.HeadSHA
 	}
+	if head == "" && result.Pull != nil {
+		head = result.Pull.HeadSHA
+	}
 	userCanceled := ra.cause == causeUserCanceled
 	stale := ra.awaitingHandoff && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
 	suppressPost := ra.awaitingHandoff && (stale || ra.cause == causeUserCanceled || ra.cause == causeSuperseded || ra.cause == causeStopped)
@@ -416,7 +419,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}()
 	}
 
-	if outcome == state.OutcomeSucceeded && draftID != "" {
+	if outcome == state.OutcomeSucceeded && result.SkippedNoOp && draftID == "" {
+		if err := e.book.RecordCoveredHead(key, head); err != nil {
+			e.logf("record covered head %s: %v", key, err)
+		}
+		e.recordPublication(pr, id, "", state.Publication{
+			Status:   "skipped",
+			Reason:   string(policy.ReasonAlreadyReviewed),
+			Warnings: []string{"Skipped no-op incremental review: 0 PR files changed since the last published review."},
+		})
+	} else if outcome == state.OutcomeSucceeded && draftID != "" {
 		incomplete := result.Draft != nil && result.Draft.IsIncomplete()
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), ra.attempt.Trigger)
 		switch {

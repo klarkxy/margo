@@ -94,6 +94,7 @@ type PRRequest struct {
 	// MaxLines caps the review scope by changed lines. The caller decides
 	// whether a limit applies; zero means no limit.
 	MaxLines        int
+	SkipNoOp        bool
 	Full            bool
 	Fresh           bool
 	Intensity       string
@@ -111,6 +112,7 @@ type PRResult struct {
 	ClosedPR     *gh.PR
 	PRUnverified bool
 	Pull         *gh.Pull
+	SkippedNoOp  bool
 }
 
 type PostResult struct {
@@ -439,6 +441,8 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		PR:              prRef,
 		HeadSHA:         pr.HeadSHA,
 		BaseSHA:         pr.BaseSHA,
+		BaseRef:         pr.BaseRef,
+		GeneratedGlobs:  store.GeneratedGlobsFor(d.Config, repoEntry),
 	}
 	if incremental {
 		opts.Since, opts.SinceMergeBase = baseline.HeadSHA, baseline.BaseSHA
@@ -453,6 +457,43 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	metaWG.Wait()
 	if discussionErr != nil {
 		return out, discussionErr
+	}
+	if input.MergeStatus == source.MergeStatusUnknown &&
+		((pr.Mergeable != nil && !*pr.Mergeable) || strings.EqualFold(pr.MergeableState, "dirty")) {
+		input.MergeStatus = source.MergeStatusConflict
+	}
+	if req.Target == nil && input.MergeStatus == source.MergeStatusZeroDiff {
+		fmt.Fprintf(stderr, "%s\n", zeroNetDiffWarning(input))
+		result := zeroNetDiffReviewResult(input, settings.Language, out.Model, out.Effort, out.ModelSource)
+		out.Review = result
+		excluded := make([]store.DraftExcluded, 0, len(result.Excluded))
+		for _, item := range result.Excluded {
+			excluded = append(excluded, store.DraftExcluded{Path: item.Path, Reason: item.Reason})
+		}
+		out.Draft = store.Draft{
+			Owner:      req.Owner,
+			Repo:       req.Repo,
+			Number:     req.Number,
+			Title:      pr.Title,
+			HTMLURL:    pr.HTMLURL,
+			BaseSHA:    input.MergeBase,
+			HeadSHA:    input.Head,
+			Model:      out.Model,
+			Effort:     out.Effort,
+			Plan:       plan,
+			Intensity:  settings.Intensity,
+			Language:   settings.Language,
+			Assessment: finding.CloneAssessment(result.Assessment),
+			Findings:   result.Findings,
+			Excluded:   excluded,
+			Warnings:   result.Warnings,
+			Since:      input.Since,
+			FullReason: input.FullReason,
+		}
+		if d.Tracker != nil {
+			d.Tracker.Stage("save")
+		}
+		return out, nil
 	}
 	if req.Target == nil && req.MaxLines > 0 {
 		if lines := reviewedLines(input.Diff); lines > req.MaxLines {
@@ -484,6 +525,11 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	if baselineOK && input.IncrementalReason != "" && input.Anchor != nil {
 		fmt.Fprintf(stderr, "incremental review (%s): %d of %d files changed since the last published review\n", input.IncrementalReason, len(input.Diff.Reviewed()), len(input.Anchor.Reviewed()))
+	}
+	if isNoOpIncremental(ctx, req, input, priors) {
+		fmt.Fprintf(stderr, "incremental review: 0 changed PR files and no recheck work; skipping no-op review\n")
+		out.SkippedNoOp = true
+		return out, nil
 	}
 	var progress func(string)
 	if d.Tracker != nil {

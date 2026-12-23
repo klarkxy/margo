@@ -153,6 +153,9 @@ func (opts Options) checkpointEndpoint() string {
 
 func Run(ctx context.Context, opts Options) (Result, error) {
 	result, err := runReview(ctx, opts)
+	if err == nil && !opts.TargetOnly {
+		applyMergeConflictOutcome(&result, opts.Input, opts.Language)
+	}
 	if err == nil && opts.Discussions.Incomplete() {
 		note := "Some requirement discussions could not be read. Acceptance criteria may be incomplete."
 		switch opts.Language {
@@ -304,11 +307,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		usageByAgent[name] = u
 		usageMu.Unlock()
 	}
-	excludedSet := opts.Input.Diff
-	if opts.Input.Anchor != nil {
-		excludedSet = opts.Input.Anchor
-	}
-	result := Result{LogDir: artifacts.Dir, Excluded: sink.ExcludedFiles(excludedSet)}
+	result := Result{LogDir: artifacts.Dir, Excluded: initialExcludedFiles(opts.Input)}
 	recheckCh := make(chan recheckOutcome, 1)
 	recheckStarted := false
 	recheckCtx, cancelRecheck := context.WithCancel(ctx)
