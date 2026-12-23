@@ -211,6 +211,89 @@ func TestRunFiltersKnownBeforeDedupeSoOverlappingNewFindingSurvives(t *testing.T
 	}
 }
 
+func TestRunDoesNotDropMergedNewFindingsAfterDedupe(t *testing.T) {
+	dir := t.TempDir()
+	// Line 2 has a known finding with common snippet "return nil".
+	// Lines 10-12 have two distinct overlapping NEW findings (one using "return nil"
+	// at line 12, outside the +/-5 drift window from line 2, and another spanning
+	// lines 6-11). After Dedupe merges lines 6-11 and 11-12 into 6-12, its StartLine
+	// (6) is within +/-5 of known line 2, so running FilterKnownWithDiff a second
+	// time after Dedupe would falsely drop the merged new finding!
+	lines := make([]string, 14)
+	lines[0] = "package p"
+	lines[1] = "\treturn nil" // line 2 (known)
+	for i := 2; i < 13; i++ {
+		lines[i] = "\tnoop()"
+	}
+	lines[5] = "\tsetupNewBug()" // line 6
+	lines[10] = "\ttriggerBug()" // line 11
+	lines[11] = "\treturn nil"   // line 12 (new bug sharing snippet, far from line 2)
+	content := strings.Join(lines, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var hunkLines []diff.Line
+	for i, text := range lines {
+		hunkLines = append(hunkLines, diff.Line{Kind: diff.LineAdded, HeadLine: i + 1, Text: text})
+	}
+	set := &diff.Set{Files: []*diff.File{{
+		Path:   "a.go",
+		Status: diff.StatusModified,
+		Added:  len(lines),
+		Hunks:  []*diff.Hunk{{HeadStart: 1, HeadCount: len(lines), Lines: hunkLines}},
+	}}}
+	known := []finding.Finding{{
+		ID:           finding.Fingerprint(finding.KindBug, "a.go", "Known early return"),
+		Kind:         finding.KindBug,
+		Path:         "a.go",
+		StartLine:    2,
+		EndLine:      2,
+		ExistingCode: "return nil",
+		Title:        "Known early return",
+	}}
+	reply := `{
+		"assessment": {"verdict": "changes-requested", "summary": "issues", "direction": ""},
+		"findings": [
+			{
+				"kind": "bug",
+				"severity": "error",
+				"path": "a.go",
+				"start_line": 6,
+				"end_line": 12,
+				"title": "New bug setup through trigger",
+				"scenario": "new bug",
+				"evidence": [{"path": "a.go", "start_line": 6, "end_line": 12, "note": "new"}]
+			},
+			{
+				"kind": "bug",
+				"severity": "warning",
+				"path": "a.go",
+				"start_line": 11,
+				"end_line": 12,
+				"existing_code": "return nil",
+				"title": "Silent error return in new handler",
+				"scenario": "new handler drops error",
+				"evidence": [{"path": "a.go", "start_line": 12, "end_line": 12, "note": "new return"}]
+			}
+		]
+	}`
+	stream := &routeStreamer{handler: func(llm.Request) []llm.Event {
+		return terminalEvents("", reply)
+	}}
+	res, err := Run(t.Context(), Options{
+		Input:  &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Diff: set, Known: known},
+		Plan:   "groups",
+		Client: stream,
+		Model:  "fake",
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if len(res.Findings) != 1 || res.Findings[0].Title != "New bug setup through trigger" {
+		t.Fatalf("post-dedupe filtering dropped surviving merged new finding: %#v", res.Findings)
+	}
+}
+
 func TestExistingCodeFormatDoesNotAffectL0ToL2CachePrefixes(t *testing.T) {
 	input := testInput()
 	common := BuildCommon(input, "en")

@@ -319,36 +319,18 @@ func (p RunnerPublisher) Reconcile(ctx context.Context, draftID, intentID string
 		return err
 	}
 	ghClient := p.githubClient()
+	// Startup reconciliation recovers an already-started publish intent (which
+	// may have been initiated manually or under earlier watch rules). Do not
+	// block recovery of already-landed part reviews using new-publish auto-post
+	// rules; only verify PR openness/non-draft status and publishing account.
 	allow := func(pr gh.PR) bool {
-		if !cfg.AnyAutoPostEnabled() || pr.Draft || pr.State != "open" {
+		if pr.Draft || pr.State != "open" {
 			return false
 		}
 		if ghClient != nil && !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), strings.TrimSpace(ghClient.User)) {
 			return false
 		}
-		me := strings.TrimSpace(cfg.GitHub.User)
-		if ghClient != nil && strings.TrimSpace(ghClient.User) != "" {
-			me = strings.TrimSpace(ghClient.User)
-		}
-		if p.Book != nil {
-			draft, derr := p.Book.LoadDraft(draftID)
-			if derr != nil || draft.IsIncomplete() {
-				return false
-			}
-			key := state.PRKey{Owner: draft.Owner, Repo: draft.Repo, Number: draft.Number}
-			tracked, hasPosted, _ := p.Book.Facts(key)
-			enabled, _ := cfg.EffectiveAutoPostFor(store.RouteContext{
-				RepoName:           draft.Owner + "/" + draft.Repo,
-				Me:                 me,
-				Author:             pr.Author,
-				AuthorAssociation:  pr.AuthorAssociation,
-				ReviewersKnown:     pr.ReviewersKnown,
-				RequestedReviewers: pr.RequestedReviewers,
-				HasPostedDraft:     tracked && hasPosted,
-			})
-			return enabled
-		}
-		return cfg.Watch.AutoPost
+		return true
 	}
 	_, err = runner.Reconcile(ctx, runner.Deps{
 		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub,

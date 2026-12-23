@@ -778,10 +778,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		anchored = append(anchored, f)
 	}
 	// Filter known findings BEFORE Dedupe so an overlapping known finding's
-	// ExistingCode cannot pollute a merged new finding, then filter again after
-	// Dedupe to catch merged spans matching prior findings.
+	// ExistingCode cannot pollute a merged new finding, and surviving merged
+	// findings are never dropped by widened line ranges after Dedupe.
 	filtered := finding.FilterKnownWithDiff(anchored, opts.Input.Known, opts.Input.Anchor, opts.Input.Diff)
-	result.Findings = finding.FilterKnownWithDiff(finding.Dedupe(filtered), opts.Input.Known, opts.Input.Anchor, opts.Input.Diff)
+	result.Findings = finding.Dedupe(filtered)
 	uniquifyFindingIDs(result.Findings)
 	for i := range result.Findings {
 		finding.Anchor(&result.Findings[i], anchorSet)

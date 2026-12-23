@@ -925,6 +925,17 @@ func definitivelyRejectedReview(err error) bool {
 	if errors.As(err, &notSent) {
 		return true
 	}
+	return definitivelyRejectedByGitHub(err)
+}
+
+// definitivelyRejectedByGitHub reports an explicit non-rate-limited HTTP 3xx/4xx
+// rejection response from GitHub's POST review endpoint, excluding local
+// preflight ReviewNotSentError failures where no request reached GitHub.
+func definitivelyRejectedByGitHub(err error) bool {
+	var notSent *gh.ReviewNotSentError
+	if errors.As(err, &notSent) {
+		return false
+	}
 	var apiErr *gh.APIError
 	if !errors.As(err, &apiErr) || apiErr.Method != http.MethodPost || apiErr.RateLimited {
 		return false
@@ -1276,8 +1287,10 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 	}
 	if len(found.parts) > 0 {
 		// Always clean up any unsubmitted PENDING review belonging to this
-		// intent even when earlier part reviews have already landed.
-		if err := deletePendingReviews(ctx, client, draft, found.unsubmitted); err != nil {
+		// intent even when earlier part reviews have already landed and
+		// Rejected422 was not previously recorded (for example after a crash
+		// or timeout mid-batch).
+		if err := cleanupPendingIntentReviews(ctx, client, draft, *intent); err != nil {
 			return store.PostRecord{}, err
 		}
 		if intent.Rejected422 || intent.RejectedWithoutReview {
@@ -1286,6 +1299,10 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 		}
 		abandonReason, valErr := validateRecoveryPR(ctx, d, client, draft)
 		if valErr != nil {
+			if errors.Is(valErr, ErrDraftPR) || errors.Is(valErr, ErrAutoPostSkipped) {
+				res, abandonErr := finalizePartialReceipt(ctx, d, client, draft, publication, drop, commentIDs, *intent, found.parts, token, valErr)
+				return store.PostRecord{}, &partialAbandonError{result: res, cause: abandonErr}
+			}
 			return store.PostRecord{}, valErr
 		}
 		if abandonReason != "" {
@@ -1328,7 +1345,7 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 		})
 		if pubErr != nil {
 			var apiErr *gh.APIError
-			if definitivelyRejectedReview(pubErr) && !(errors.As(pubErr, &apiErr) && apiErr.RateLimited) {
+			if definitivelyRejectedByGitHub(pubErr) && !(errors.As(pubErr, &apiErr) && apiErr.RateLimited) {
 				if errors.As(pubErr, &apiErr) && apiErr.Status == http.StatusUnprocessableEntity {
 					if markErr := d.Ledger.MarkPublishRejected422(draft.ID, token, intent.ID); markErr != nil {
 						return store.PostRecord{}, fmt.Errorf("%w; could not record rejection: %w", pubErr, markErr)
@@ -1586,11 +1603,12 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		result.ReviewAttempted = !errors.As(err, &notSent) || len(pub.Reviews) > 0
 		var apiErr *gh.APIError
 		if err != nil && len(pub.Reviews) > 0 {
-			// Earlier batch review(s) already landed on GitHub. For a
-			// deterministic 4xx / non-comment 422, clean up any leftover
-			// PENDING review and persist the already-landed part reviews as a
-			// partial receipt so the draft never becomes permanently wedged.
-			if definitivelyRejectedReview(err) && !(errors.As(err, &apiErr) && apiErr.RateLimited) {
+			// Earlier batch review(s) already landed on GitHub. For an explicit
+			// deterministic GitHub 3xx/4xx rejection (never a preflight
+			// ReviewNotSentError), clean up any leftover PENDING review and
+			// persist the already-landed part reviews as a partial receipt so
+			// the draft never becomes permanently wedged.
+			if definitivelyRejectedByGitHub(err) && !(errors.As(err, &apiErr) && apiErr.RateLimited) {
 				is422 := errors.As(err, &apiErr) && apiErr.Status == http.StatusUnprocessableEntity
 				if is422 {
 					if markErr := d.Ledger.MarkPublishRejected422(draftID, token, intent.ID); markErr != nil {

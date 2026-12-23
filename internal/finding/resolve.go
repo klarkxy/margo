@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/klarkxy/margo/internal/diff"
 )
@@ -72,15 +73,21 @@ func ResolveLocation(f *Finding, set *diff.Set, readHead HeadFileReader) bool {
 
 	// 1. Collect head-side diff matches in f.Path (context + added lines only).
 	var diffMatches []lineSpan
-	if file != nil && file.Status != diff.StatusDeleted && !file.Binary {
+	if file != nil && file.Status != diff.StatusDeleted && !file.Binary && file.ExcludedReason == "" {
 		diffMatches = findMatchesInDiffFile(file, target)
 	}
 
 	// 2. Collect full head file matches in f.Path.
 	var headMatches []lineSpan
 	if readHead != nil && f.Path != "" && (file == nil || (file.Status != diff.StatusDeleted && !file.Binary && file.ExcludedReason == "")) {
-		if content, err := readHead(f.Path); err == nil {
+		content, err := readHead(f.Path)
+		if err == nil {
 			headMatches = findMatchesInHeadContent(content, target)
+		} else if file != nil && !errors.Is(err, os.ErrNotExist) {
+			// When f.Path is a known changed file and reading it fails with a
+			// real I/O error (not missing), fall back to Anchor on f.Path
+			// instead of relocating to another file.
+			return false
 		}
 	}
 
@@ -88,7 +95,7 @@ func ResolveLocation(f *Finding, set *diff.Set, readHead HeadFileReader) bool {
 	// f.Path and compare distance to f.StartLine against any full-head match so
 	// neither a distant removed line nor a distant off-hunk head line hijacks
 	// the closer match.
-	if len(diffMatches) == 0 && file != nil && !file.Binary {
+	if len(diffMatches) == 0 && file != nil && !file.Binary && file.ExcludedReason == "" {
 		remCand, remStatus := resolveRemovedInDiffFile(file, target, f.StartLine)
 		if remStatus != matchNotFound {
 			headSpan, headStatus := pickClosestMatch(headMatches, f.StartLine)
@@ -130,7 +137,7 @@ func ResolveLocation(f *Finding, set *diff.Set, readHead HeadFileReader) bool {
 		//   - when f.Path matches ambiguously in full head, keep original path;
 		//   - when f.Path has a single non-commentable hit, allow unique
 		//     cross-file relocation first before keeping the off-diff hit.
-		if file != nil {
+		if file != nil && file.ExcludedReason == "" {
 			if status == matchResolved {
 				setResolvedSpan(f, span)
 				return true
@@ -184,7 +191,7 @@ func RelocateAcrossFiles(f *Finding, set *diff.Set, readHead HeadFileReader) boo
 		if readHead != nil {
 			content, err := readHead(df.Path)
 			if err != nil {
-				if !errors.Is(err, os.ErrNotExist) {
+				if !isNonTextReadError(err) {
 					// Abort relocation when an eligible file cannot be read,
 					// since partial coverage cannot prove uniqueness.
 					return false
@@ -218,7 +225,38 @@ func eligibleRelocationFile(df *diff.File, currentPath string) bool {
 		df.Path != currentPath &&
 		df.Status != diff.StatusDeleted &&
 		!df.Binary &&
-		df.ExcludedReason == ""
+		df.ExcludedReason == "" &&
+		!isSubmoduleDiffFile(df)
+}
+
+func isSubmoduleDiffFile(df *diff.File) bool {
+	if df == nil || len(df.Hunks) == 0 {
+		return false
+	}
+	sawSubproject := false
+	for _, h := range df.Hunks {
+		if h == nil || len(h.Lines) == 0 {
+			return false
+		}
+		for _, line := range h.Lines {
+			if !strings.HasPrefix(line.Text, "Subproject commit ") {
+				return false
+			}
+			sawSubproject = true
+		}
+	}
+	return sawSubproject
+}
+
+func isNonTextReadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.EISDIR) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "is a directory")
 }
 
 func setResolvedSpan(f *Finding, span lineSpan) {

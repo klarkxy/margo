@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
@@ -516,5 +517,88 @@ func TestPostedQuarantinedExcludedFromPreviewAndInlineChecks(t *testing.T) {
 	preview := DraftPreview(d, map[string]bool{"fdropped": true}, nil)
 	if strings.Contains(preview, "\nx.go:10-12\n<!-- margo") {
 		t.Fatalf("preview still listed quarantined finding as inline comment:\n%s", preview)
+	}
+}
+
+func TestPublishGitHubReviewOversizedPrimaryBodyFailsWithoutOrphanPartReviews(t *testing.T) {
+	draft := makeInlineDraft(4)
+	draft.Assessment = &finding.Assessment{
+		Verdict: finding.AssessmentChangesRequested,
+		Summary: strings.Repeat("primary body detail ", 40),
+	}
+	client, recorded := newOfflineGitHubMock(t, func(req recordedReviewRequest, _ int) (int, any) {
+		// Simulate server rejecting review bodies over 400 chars with unscoped
+		// "Body is too long" while all inline comments are under 200 chars.
+		if utf8.RuneCountInString(req.Body) > 400 {
+			return http.StatusUnprocessableEntity, map[string]any{
+				"message": "Validation Failed",
+				"errors":  []string{"Body is too long"},
+			}
+		}
+		return http.StatusOK, nil
+	})
+
+	res, err := PublishGitHubReview(context.Background(), client, PublishOptions{
+		Draft:          draft,
+		BodySuffix:     PublishMarker("intent-body-limit"),
+		PartBodySuffix: PublishPartMarker("intent-body-limit"),
+	})
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 APIError for oversized primary body, got %v", err)
+	}
+	if len(res.Reviews) != 0 || len(res.PostedComments) != 0 {
+		t.Fatalf("oversized primary body must NOT post orphan part reviews: reviews=%d postedComments=%d",
+			len(res.Reviews), len(res.PostedComments))
+	}
+	// Call 1: full batch with primaryBody fails 422; Call 2: empty-comments primaryBody probe fails 422 and stops.
+	if len(*recorded) != 2 {
+		t.Fatalf("expected exactly 2 calls (initial + primaryBody probe), got %d", len(*recorded))
+	}
+}
+
+func TestPublishGitHubReviewTruncatesOversizedQuarantinedFindingAndPreservesMarker(t *testing.T) {
+	draft := makeInlineDraft(2)
+	draft.Findings[1].Scenario = strings.Repeat("x", 70000)
+	marker := PublishMarker("intent-huge-quarantine")
+
+	client, recorded := newOfflineGitHubMock(t, func(req recordedReviewRequest, _ int) (int, any) {
+		if utf8.RuneCountInString(req.Body) > 65536 {
+			return http.StatusUnprocessableEntity, map[string]any{
+				"message": "Validation Failed",
+				"errors":  []string{"Body is too long"},
+			}
+		}
+		for _, c := range req.Comments {
+			if utf8.RuneCountInString(c.Body) > 65536 {
+				return http.StatusUnprocessableEntity, map[string]any{
+					"message": "Validation Failed",
+					"errors":  []string{"Body is too long"},
+				}
+			}
+		}
+		return http.StatusOK, nil
+	})
+
+	res, err := PublishGitHubReview(context.Background(), client, PublishOptions{
+		Draft:          draft,
+		BodySuffix:     marker,
+		PartBodySuffix: PublishPartMarker("intent-huge-quarantine"),
+	})
+	if err != nil {
+		t.Fatalf("oversized quarantined comment should be truncated to fit primary review body: %v", err)
+	}
+	if len(res.Quarantined) != 1 || res.Quarantined[0].ID != "f002" {
+		t.Fatalf("expected f002 quarantined, got %#v", res.Quarantined)
+	}
+	finalReq := (*recorded)[len(*recorded)-1]
+	if utf8.RuneCountInString(finalReq.Body) > maxGitHubReviewBodyRunes {
+		t.Fatalf("final primary body exceeded limit: %d runes", utf8.RuneCountInString(finalReq.Body))
+	}
+	if !strings.HasSuffix(strings.TrimSpace(finalReq.Body), marker) {
+		t.Fatalf("final primary body lost publish marker suffix")
+	}
+	if !strings.Contains(finalReq.Body, "(truncated)") {
+		t.Fatalf("expected quarantined giant finding to be truncated in primary body")
 	}
 }

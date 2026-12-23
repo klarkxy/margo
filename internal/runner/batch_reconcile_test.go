@@ -534,3 +534,103 @@ func TestPartialReceiptPersistFailureReturnsPublishPendingError(t *testing.T) {
 		t.Fatalf("failed partial receipt persistence while intent remains attached must return ErrPublishPending, got %v", err)
 	}
 }
+
+func TestReconcilePartsDeletesStalePendingReviewWithoutRejected422Flag(t *testing.T) {
+	ctx := context.Background()
+	head := strings.Repeat("a", 40)
+	ts := newBatchReviewServer(t, head)
+	ts.failReviewAttempt = 2 // Batch 1 lands; Batch 2 fails with 500 (so Rejected422 stays false).
+
+	db := openBookLedger(t)
+	draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+	deps := Deps{
+		Ledger: db,
+		GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
+	}
+	if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("expected pending intent, got %v", err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.PublishIntent == nil || loaded.PublishIntent.Rejected422 {
+		t.Fatalf("expected non-Rejected422 pending intent, got %#v err=%v", loaded, err)
+	}
+	// Simulate a leftover PENDING review created on GitHub during the crashed batch 2.
+	ts.mu.Lock()
+	ts.failReviewAttempt = 0
+	ts.reviews = append(ts.reviews, storedReview{
+		ID:       199,
+		Body:     sink.PublishMarker(loaded.PublishIntent.ID),
+		CommitID: head,
+		State:    "PENDING",
+	})
+	ts.mu.Unlock()
+
+	res, err := Post(ctx, deps, draft.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("reconcile resume after stale PENDING review without Rejected422 failed: %v", err)
+	}
+	ts.mu.Lock()
+	deleted := append([]int64(nil), ts.deletedReviewIDs...)
+	ts.mu.Unlock()
+	if len(deleted) != 1 || deleted[0] != 199 {
+		t.Fatalf("expected stale PENDING review 199 to be deleted before resume, got deleted=%v", deleted)
+	}
+	if res.ReviewID == 0 {
+		t.Fatalf("expected resumed primary review ID, got %#v", res)
+	}
+}
+
+type failSecondPostTransport struct {
+	base  http.RoundTripper
+	mu    sync.Mutex
+	posts int
+}
+
+func (f *failSecondPostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/reviews") {
+		f.mu.Lock()
+		f.posts++
+		n := f.posts
+		f.mu.Unlock()
+		if n == 2 {
+			// Return a preflight ReviewNotSentError (request never reached GitHub).
+			return nil, &gh.ReviewNotSentError{Err: errors.New("dial tcp: connection refused")}
+		}
+	}
+	return f.base.RoundTrip(req)
+}
+
+func TestPostPartsPreflightReviewNotSentPreservesPendingIntent(t *testing.T) {
+	ctx := context.Background()
+	head := strings.Repeat("a", 40)
+	ts := newBatchReviewServer(t, head)
+
+	baseClient := ts.server.Client()
+	httpClient := &http.Client{Transport: &failSecondPostTransport{base: baseClient.Transport}}
+
+	db := openBookLedger(t)
+	draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+	deps := Deps{
+		Ledger: db,
+		GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: httpClient},
+	}
+
+	_, err := Post(ctx, deps, draft.ID, nil, confirmYes)
+	if !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("preflight ReviewNotSentError after part 1 should preserve pending intent, got %v", err)
+	}
+	if errors.Is(err, ErrPartialAbandon) {
+		t.Fatalf("preflight ReviewNotSentError must NOT prematurely finalize partial receipt: %v", err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.PublishIntent == nil || loaded.Posted != nil {
+		t.Fatalf("expected open pending intent (not partial receipt), got %#v err=%v", loaded, err)
+	}
+
+	// Reconcile with healthy client completes remaining batch + primary review.
+	deps.GitHub = &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: baseClient}
+	res, err := Post(ctx, deps, draft.ID, nil, nil)
+	if err != nil || res.ReviewID == 0 {
+		t.Fatalf("subsequent reconcile after transient ReviewNotSentError failed: res=%#v err=%v", res, err)
+	}
+}

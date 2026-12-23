@@ -3,6 +3,7 @@ package finding
 import (
 	"errors"
 	"os"
+	"syscall"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -1144,5 +1145,114 @@ func TestResolveLocationCloserPureDeletionBeatsDistantMixedHunk(t *testing.T) {
 	Anchor(&f, set)
 	if f.Inline || f.StartLine != 10 {
 		t.Fatalf("expected Inline=false at 10, got %#v", f)
+	}
+}
+
+func TestResolveLocationReadErrorOnChangedPathFallsBackWithoutRelocating(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{
+		{
+			Path:   "a.go",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 1,
+				HeadCount: 1,
+				Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 1, Text: "package p"}},
+			}},
+		},
+		{
+			Path:   "b.go",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 5,
+				HeadCount: 1,
+				Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 5, Text: "needle()"}},
+			}},
+		},
+	}}
+	readHead := func(path string) (string, error) {
+		if path == "a.go" {
+			return "", errors.New("temporary i/o error")
+		}
+		return "", os.ErrNotExist
+	}
+	f := Finding{Path: "a.go", StartLine: 1, EndLine: 1, ExistingCode: "needle()"}
+	if ResolveLocation(&f, set, readHead) {
+		t.Fatalf("non-ErrNotExist error on f.Path must fall back instead of relocating: %#v", f)
+	}
+	if f.Path != "a.go" {
+		t.Fatalf("f.Path relocated to %q despite read error on original changed path", f.Path)
+	}
+}
+
+func TestRelocateAcrossFilesIgnoresSubmodulesAndEISDIR(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{
+		{
+			Path:   "vendor/submod",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 1,
+				HeadCount: 1,
+				Lines: []diff.Line{
+					{Kind: diff.LineRemoved, BaseLine: 1, Text: "Subproject commit 1111111111111111111111111111111111111111"},
+					{Kind: diff.LineAdded, HeadLine: 1, Text: "Subproject commit 2222222222222222222222222222222222222222"},
+				},
+			}},
+		},
+		{
+			Path:   "dirlink",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 1,
+				HeadCount: 1,
+				Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 1, Text: "something"}},
+			}},
+		},
+		{
+			Path:   "target.go",
+			Status: diff.StatusModified,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 12,
+				HeadCount: 1,
+				Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 12, Text: "relocateMe()"}},
+			}},
+		},
+	}}
+	readHead := func(path string) (string, error) {
+		switch path {
+		case "vendor/submod":
+			return "", errors.New("should not read submodule gitlink")
+		case "dirlink":
+			return "", &os.PathError{Op: "read", Path: path, Err: syscall.EISDIR}
+		default:
+			return "", os.ErrNotExist
+		}
+	}
+	f := Finding{Path: "wrong.go", StartLine: 12, EndLine: 12, ExistingCode: "relocateMe()"}
+	if !RelocateAcrossFiles(&f, set, readHead) {
+		t.Fatal("submodule/EISDIR entries must not abort cross-file relocation")
+	}
+	if f.Path != "target.go" || f.StartLine != 12 {
+		t.Fatalf("unexpected relocation result: %#v", f)
+	}
+}
+
+func TestResolveLocationSkipsExcludedFiles(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{{
+		Path:           "go.sum",
+		Status:         diff.StatusModified,
+		Lockfile:       true,
+		ExcludedReason: diff.ExclusionReason("lockfile"),
+		Hunks: []*diff.Hunk{{
+			HeadStart: 5,
+			HeadCount: 1,
+			Lines:     []diff.Line{{Kind: diff.LineAdded, HeadLine: 5, Text: "github.com/foo/bar v1.0.0 h1:abc"}},
+		}},
+	}}}
+	f := Finding{Path: "go.sum", StartLine: 1, EndLine: 1, ExistingCode: "github.com/foo/bar v1.0.0 h1:abc"}
+	if ResolveLocation(&f, set, nil) {
+		t.Fatalf("ResolveLocation must not snap onto excluded lockfile hunk: %#v", f)
+	}
+	if f.StartLine != 1 {
+		t.Fatalf("expected StartLine unchanged at 1, got %d", f.StartLine)
 	}
 }
