@@ -248,3 +248,85 @@ func TestPreparePRReviewAppliesWhoRouteModelAndEffort(t *testing.T) {
 		t.Fatalf("who:requested route model/effort ignored: seen=(%q,%q) result=(%q,%q)", seenModel, seenEffort, result.Model, result.Effort)
 	}
 }
+
+func TestPreparePRReviewIgnoresUntrackedPostedDraftAndVerifiesIdentity(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	secret.UseMemoryForTest(t)
+	_, base, head := setupReviewPRRepo(t)
+	var seenModels []string
+	var userCalls atomic.Int32
+	var authorIsBot atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			userCalls.Add(1)
+			fmt.Fprint(w, `{"login":"verified-bot"}`)
+		case "/repos/o/r/pulls/7":
+			if authorIsBot.Load() {
+				fmt.Fprintf(w, `{"number":7,"state":"open","user":{"login":"verified-bot"},"author_association":"OWNER","requested_reviewers":[],"head":{"sha":%q},"base":{"repo":{"full_name":"o/r"},"sha":%q,"ref":"main"}}`, head, base)
+				return
+			}
+			fmt.Fprintf(w, `{"number":7,"state":"open","user":{"login":"alice"},"author_association":"CONTRIBUTOR","requested_reviewers":[],"head":{"sha":%q},"base":{"repo":{"full_name":"o/r"},"sha":%q,"ref":"main"}}`, head, base)
+		case "/v1/chat/completions":
+			var payload struct {
+				Model string `json:"model"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Error(err)
+			}
+			seenModels = append(seenModels, payload.Model)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"{\"findings\":[]}"}}]}`)
+			fmt.Fprint(w, "\ndata: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "test", Protocol: store.ProtocolOpenAIChat, BaseURL: server.URL + "/v1"}}
+	cfg.Model = "test/fallback"
+	cfg.Routes = []store.RouteConfig{
+		{Name: "req", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview, Model: "test/req-model"},
+		{Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview, Model: "test/me-model"},
+	}
+
+	// 1. Save a posted draft WITHOUT Tracked=true (simulating manual margo pr + margo post).
+	db := openBookLedger(t)
+	d := &store.Draft{
+		Owner:   "o",
+		Repo:    "r",
+		Number:  7,
+		HeadSHA: head,
+	}
+	if err := db.SaveDraft(d); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkDraftPosted(d.ID, store.PostRecord{ReviewID: 123}); err != nil {
+		t.Fatal(err)
+	}
+	res1, err := reviewPRForTest(t.Context(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}}, PRRequest{
+		Owner: "o", Repo: "r", Number: 7, Me: "verified-bot",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res1.Model != "test/fallback" {
+		t.Fatalf("untracked posted draft falsely matched who:requested rule: model=%q", res1.Model)
+	}
+
+	// 2. When github.user and req.Me are both empty, PreparePRReview resolves
+	// identity via client.VerifyIdentity so who:me routes still match.
+	authorIsBot.Store(true)
+	res2, err := reviewPRForTest(t.Context(), Deps{Config: cfg, Ledger: openBookLedger(t), GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}}, PRRequest{
+		Owner: "o", Repo: "r", Number: 7,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if userCalls.Load() == 0 || res2.Model != "test/me-model" {
+		t.Fatalf("empty github.user failed VerifyIdentity resolution: userCalls=%d model=%q", userCalls.Load(), res2.Model)
+	}
+}

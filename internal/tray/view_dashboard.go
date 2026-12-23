@@ -922,13 +922,15 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 					m.applyRepoWatchMode(repo, modeIdx)
 					row.Mode = repo.EffectiveWatchMode()
 				}
-				if repo != nil && repo.EffectiveWatchMode() != "" && m.cfgForm.repoWatchConfig().HasOwner(row.Owner) &&
+				if !invalidName && repo != nil && repo.EffectiveWatchMode() != "" && m.cfgForm.repoWatchConfig().HasOwner(row.Owner) &&
 					uiButtonSmall(c, m.Text("repoFollowDiscovery"), btnSecondary).Clicked() {
 					m.undoMode(row, "")
 					row.Mode = ""
 					if ids := store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, row.Name); len(ids) == 1 {
+						row.Index = ids[0]
 						repo = &m.cfgForm.Repos[ids[0]]
 					} else {
+						row.Index = -1
 						repo = nil
 					}
 				}

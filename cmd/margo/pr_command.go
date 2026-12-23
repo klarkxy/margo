@@ -98,26 +98,31 @@ func runPRContext(parent context.Context, args []string) int {
 	defer stop()
 	if req.SnapshotBackend == "layerfs-strict" {
 		gitx.SetGitHubUser(cfg.GitHub.User)
-		// Populate HasPostedDraft from existing local state or running service
-		// so who: requested rules still match after GitHub drops the request.
+		// Populate HasPostedDraft and Me from the running service (per-PR view)
+		// or read-only local PR state so who: requested rules stay accurate
+		// beyond the newest 200 drafts and without matching untracked drafts.
 		prKey := state.NewPRKey(owner, repo, number)
+		hasPostedResolved := false
 		if client, derr := api.DiscoverContext(ctx); derr == nil {
-			if drafts, lerr := client.Drafts(ctx); lerr == nil {
-				for _, d := range drafts {
-					if state.NewPRKey(d.Owner, d.Repo, d.Number) == prKey && d.Status == store.DraftPosted {
-						req.HasPostedDraft = true
-						break
-					}
-				}
+			if pv, perr := client.PR(ctx, prKey); perr == nil && pv.HasPostedDraft != nil {
+				req.HasPostedDraft = pv.Tracked && *pv.HasPostedDraft
+				req.HasPostedDraftKnown = true
+				hasPostedResolved = true
 			}
 			if cfgSnap, cerr := client.Config(ctx); cerr == nil && strings.TrimSpace(cfgSnap.ActiveGitHubUser) != "" {
 				req.Me = strings.TrimSpace(cfgSnap.ActiveGitHubUser)
 			}
-		} else if stateDir, serr := store.StateDir(); serr == nil {
-			if st, oerr := state.Open(stateDir); oerr == nil {
-				if book, berr := state.OpenBook(st, time.Now); berr == nil {
-					tracked, posted, _ := book.Facts(prKey)
+			if req.Me == "" {
+				if login, ierr := client.GitHubIdentity(ctx); ierr == nil && strings.TrimSpace(login) != "" {
+					req.Me = strings.TrimSpace(login)
+				}
+			}
+		}
+		if !hasPostedResolved {
+			if stateDir, serr := store.StateDir(); serr == nil {
+				if tracked, posted, ferr := state.ReadPRFacts(stateDir, prKey); ferr == nil {
 					req.HasPostedDraft = tracked && posted
+					req.HasPostedDraftKnown = true
 				}
 			}
 		}

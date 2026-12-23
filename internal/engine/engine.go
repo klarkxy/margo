@@ -215,6 +215,7 @@ type PRView struct {
 	Head                string         `json:"head,omitempty"`
 	State               string         `json:"state,omitempty"`
 	Tracked             bool           `json:"tracked"`
+	HasPostedDraft      *bool          `json:"has_posted_draft,omitempty"`
 	Eligible            bool           `json:"eligible"`
 	Action              policy.Action  `json:"action,omitempty"`
 	Reason              policy.Reason  `json:"reason,omitempty"`

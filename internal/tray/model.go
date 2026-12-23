@@ -303,10 +303,11 @@ type Model struct {
 	repoTab               int
 	autoDiscoveryOpen     bool
 	justAddedRepo         string
-	rulePreviewRev        string
-	rulePreviewEdit       uint64
+	rulePreviewKey        string
+	rulePreviewAttemptKey string
 	rulePreviewBusy       bool
 	rulePreviewValid      bool
+	rulePreviewErr        error
 	rulePreview           api.WatchPreview
 	repoScroll            ui.ScrollState
 	repoDetailScroll      ui.ScrollState

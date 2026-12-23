@@ -76,6 +76,10 @@ type Deps struct {
 	OnFailover                  func(failedModel string, err error)
 }
 
+type trackedDraftFacts interface {
+	HasTrackedPostedDraft(owner, repo string, number int) bool
+}
+
 type PRRequest struct {
 	ExcludedReplies map[int64]bool
 	RefreshPending  func(context.Context) ([]followup.Recheck, error)
@@ -84,18 +88,19 @@ type PRRequest struct {
 	Target       *followup.Recheck
 	Pending      []followup.Recheck
 
-	Owner              string
-	Repo               string
-	Number             int
-	Me                 string
-	ReviewersKnown     bool
-	RequestedReviewers []string
-	HasPostedDraft     bool
-	Model              string
-	Effort             string
-	Plan               string
-	PTC                *bool
-	Timeout            string
+	Owner               string
+	Repo                string
+	Number              int
+	Me                  string
+	ReviewersKnown      bool
+	RequestedReviewers  []string
+	HasPostedDraft      bool
+	HasPostedDraftKnown bool
+	Model               string
+	Effort              string
+	Plan                string
+	PTC                 *bool
+	Timeout             string
 	// MaxLines caps the review scope by changed lines. The caller decides
 	// whether a limit applies; zero means no limit.
 	MaxLines        int
@@ -323,6 +328,14 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if me == "" {
 		me = strings.TrimSpace(d.Config.GitHub.User)
 	}
+	if me == "" && client != nil {
+		me = strings.TrimSpace(client.User)
+		if me == "" && store.RoutesUseWho(store.EffectiveRoutes(d.Config)) {
+			if login, idErr := client.VerifyIdentity(ctx); idErr == nil && strings.TrimSpace(login) != "" {
+				me = strings.TrimSpace(login)
+			}
+		}
+	}
 	reviewersKnown := req.ReviewersKnown
 	requestedReviewers := req.RequestedReviewers
 	if pull.ReviewersKnown {
@@ -330,9 +343,9 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		requestedReviewers = pull.RequestedReviewers
 	}
 	hasPostedDraft := req.HasPostedDraft
-	if !hasPostedDraft && d.Ledger != nil {
-		if _, ok, err := d.Ledger.LatestPostedDraft(req.Owner, req.Repo, req.Number); err == nil && ok {
-			hasPostedDraft = true
+	if !hasPostedDraft && !req.HasPostedDraftKnown && d.Ledger != nil {
+		if facts, ok := d.Ledger.(trackedDraftFacts); ok {
+			hasPostedDraft = facts.HasTrackedPostedDraft(req.Owner, req.Repo, req.Number)
 		}
 	}
 	settings, err := store.ResolveRunFor(d.Config, store.RunScope{

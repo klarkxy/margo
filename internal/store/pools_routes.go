@@ -328,9 +328,39 @@ func MatchRoutes(cfg Config, ctx RouteContext) []MatchedRoute {
 
 // MatchRouteConditions reports whether a single route's conditions match ctx.
 func MatchRouteConditions(route RouteConfig, ctx RouteContext) bool {
-	return matchRouteRepos(route.Repos, ctx.RepoName, ctx.RepoPath) &&
-		matchRouteAuthors(route.Authors, ctx.Author, ctx.AuthorAssociation) &&
-		matchRouteWhoState(route.Who, ctx) == whoMatched
+	return MatchRouteConditionsState(route, ctx) == RouteMatchYes
+}
+
+// RouteMatchState represents the tri-state result of evaluating a route's conditions.
+type RouteMatchState uint8
+
+const (
+	RouteMatchNo RouteMatchState = iota
+	RouteMatchYes
+	RouteMatchIdentityUnknown
+	RouteMatchReviewersUnknown
+)
+
+// MatchRouteConditionsState evaluates repo, author, and who conditions with
+// tri-state semantics so callers can distinguish definitive non-match from
+// unknown identity or reviewers.
+func MatchRouteConditionsState(route RouteConfig, ctx RouteContext) RouteMatchState {
+	if !matchRouteRepos(route.Repos, ctx.RepoName, ctx.RepoPath) {
+		return RouteMatchNo
+	}
+	if !matchRouteAuthors(route.Authors, ctx.Author, ctx.AuthorAssociation) {
+		return RouteMatchNo
+	}
+	switch matchRouteWhoState(route.Who, ctx) {
+	case whoMatched:
+		return RouteMatchYes
+	case whoIdentityUnknown:
+		return RouteMatchIdentityUnknown
+	case whoReviewersUnknown:
+		return RouteMatchReviewersUnknown
+	default:
+		return RouteMatchNo
+	}
 }
 
 type whoMatchState uint8
@@ -460,7 +490,7 @@ func EvaluateReviewRules(routes []RouteConfig, ctx RouteContext) RuleDecision {
 	return RuleDecision{State: RuleEvalNoMatch, Index: -1}
 }
 
-// RouteUsesRequested reports whether any action-deciding rule references requested.
+// RoutesUseRequested reports whether any action-deciding rule references requested.
 func RoutesUseRequested(routes []RouteConfig) bool {
 	for _, r := range routes {
 		if r.Action == "" {
@@ -470,6 +500,16 @@ func RoutesUseRequested(routes []RouteConfig) bool {
 			if strings.TrimPrefix(w, "!") == RouteWhoRequested {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// RoutesUseWho reports whether any route (action or model-only) has a who condition.
+func RoutesUseWho(routes []RouteConfig) bool {
+	for _, r := range routes {
+		if len(r.Who) > 0 {
+			return true
 		}
 	}
 	return false

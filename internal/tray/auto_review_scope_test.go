@@ -36,9 +36,10 @@ func TestOrderedRulesUIAndStopAutoPost(t *testing.T) {
 
 	m, f := discoveryT10Fixture(t, cfg, discoveryF58(false))
 	f.preview = api.WatchPreview{
-		Revision:         m.cfgRevision,
-		InventoryVersion: "inv.1",
-		Login:            "reviewer[bot]",
+		Revision:           m.cfgRevision,
+		InventoryVersion:   "inv.1",
+		Login:              "reviewer[bot]",
+		UnknownCountsKnown: true,
 		RuleHits: []api.WatchRuleHit{
 			{Index: 0, Name: "skip-bots", Action: store.RouteActionSkip, OpenPRs: 2, Skip: 2},
 			{Index: 1, Name: "requested", Action: store.RouteActionReview, OpenPRs: 1, Review: 1},
@@ -103,7 +104,7 @@ func TestOrderedRulesUIAndStopAutoPost(t *testing.T) {
 	waitPhaseB(t, func() bool {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		return m.rulePreviewValid && m.rulePreviewRev == m.cfgRevision
+		return m.rulePreviewValid && !m.rulePreviewBusy
 	})
 	v.Frame()
 	wantPrompt := fmt.Sprintf(m.Text("repoPostAddPrompt"), "Fei-Craft/DS-Bot", 9, 5)
@@ -204,24 +205,31 @@ func TestOrderedRulesReviewReworkRegressions(t *testing.T) {
 
 	// 2. Hit counts & post-add stats stay pending/unknown until server PreviewWatch responds.
 	m.prs = []engine.PRView{{Key: state.NewPRKey("o", "mixed", 1), State: "open", Author: "a"}}
-	if _, _, _, hasData := m.ruleLiveHitCounts(); hasData {
+	if _, _, _, _, hasData, _ := m.ruleLiveHitCounts(); hasData {
 		t.Fatal("ruleLiveHitCounts fabricated counts without valid server preview")
 	}
 	if _, _, _, known := m.repoPostAddStats("o/mixed", discoveryRead{}); known {
 		t.Fatal("repoPostAddStats fabricated counts without valid server preview")
 	}
 
-	// 2b. Unknown PR counts surface explicitly instead of showing definitive 0 hits.
+	// 2b. Unknown PR counts surface explicitly and older servers omitting UnknownCountsKnown stay pending.
 	m.cfgRevision = "rev1"
+	_, curKey, _ := m.rulePreviewCandidate(false)
 	m.rulePreview = api.WatchPreview{
 		RuleHits:       make([]api.WatchRuleHit, len(m.cfgForm.Routes)),
 		UnknownOpenPRs: 2,
 		RepoHits:       []api.WatchRepoPreview{{Name: "o/mixed", OpenPRs: 3, ReviewPRs: 1, UnknownPRs: 2}},
 	}
-	m.rulePreviewRev = m.cfgRevision
-	m.rulePreviewEdit = m.cfgEditRev
+	m.rulePreviewKey = curKey
 	m.rulePreviewValid = true
-	if _, _, unk, hasData := m.ruleLiveHitCounts(); !hasData || unk != 2 {
+	if _, _, _, _, hasData, _ := m.ruleLiveHitCounts(); hasData {
+		t.Fatal("ruleLiveHitCounts accepted preview without UnknownCountsKnown")
+	}
+	if _, _, _, known := m.repoPostAddStats("o/mixed", discoveryRead{}); known {
+		t.Fatal("repoPostAddStats accepted preview without UnknownCountsKnown")
+	}
+	m.rulePreview.UnknownCountsKnown = true
+	if _, _, _, unk, hasData, _ := m.ruleLiveHitCounts(); !hasData || unk != 2 {
 		t.Fatalf("ruleLiveHitCounts unknown = %d hasData=%v, want 2/true", unk, hasData)
 	}
 	if openC, revC, unkC, known := m.repoPostAddStats("o/mixed", discoveryRead{}); !known || openC != 3 || revC != 1 || unkC != 2 {
@@ -396,9 +404,10 @@ func TestZZShotsOrderedRules(t *testing.T) {
 		{Key: state.NewPRKey("klarkxy", "margo", 226), Title: "feat(watch): ordered review rules", Author: "stranger", AuthorAssociation: "NONE", State: "open", Action: policy.ActionIdle, Reason: policy.ReasonNoRuleMatched, RuleReason: policy.ReasonNoRuleMatched},
 	}
 	preview := api.WatchPreview{
-		Revision:         "current",
-		InventoryVersion: "inv.1",
-		Login:            "klarkxy",
+		Revision:           "current",
+		InventoryVersion:   "inv.1",
+		Login:              "klarkxy",
+		UnknownCountsKnown: true,
 		RuleHits: []api.WatchRuleHit{
 			{Index: 0, Name: "机器人跳过", Action: store.RouteActionSkip, OpenPRs: 12, Skip: 12},
 			{Index: 1, Name: "有人请我审", Action: store.RouteActionReview, OpenPRs: 3, Review: 3},
@@ -424,10 +433,10 @@ func TestZZShotsOrderedRules(t *testing.T) {
 		m.SetWindowVisible(true)
 		_, _ = m.Refresh(t.Context())
 		m.syncConfigFormUI()
+		_, key, _ := m.rulePreviewCandidate(false)
 		m.mu.Lock()
 		m.rulePreview = preview
-		m.rulePreviewRev = m.cfgRevision
-		m.rulePreviewEdit = m.cfgEditRev
+		m.rulePreviewKey = key
 		m.rulePreviewValid = true
 		m.mu.Unlock()
 		return m
@@ -463,4 +472,128 @@ func TestZZShotsOrderedRules(t *testing.T) {
 	m.Select("klarkxy/margo", 226)
 	save("pr-matched-rule-1164x751", m, 1164, 751)
 	save("pr-matched-rule-480x750", m, 480, 750)
+}
+
+func TestRulePreviewCacheInvalidationNoHotLoopAndPerRuleBadges(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{
+		{Name: "orgA/a", WatchMode: store.RepoWatchInclude},
+		{Name: "orgB/b", WatchMode: store.RepoWatchInclude},
+	}
+	cfg.Routes = []store.RouteConfig{
+		{Name: "req-a", Repos: []string{"orgA/*"}, Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview},
+		{Name: "skip-b", Repos: []string{"orgB/*"}, Authors: []string{"@*bot*"}, Action: store.RouteActionSkip},
+	}
+	m, f := discoveryT10Fixture(t, cfg, discoveryF58(false))
+	f.mu.Lock()
+	f.status.SnapshotVersion = 1
+	f.preview = api.WatchPreview{
+		UnknownCountsKnown: true,
+		UnknownOpenPRs:     1,
+		RuleHits: []api.WatchRuleHit{
+			{Index: 0, Name: "req-a", Action: store.RouteActionReview, OpenPRs: 0, UnknownPRs: 1},
+			{Index: 1, Name: "skip-b", Action: store.RouteActionSkip, OpenPRs: 3, Skip: 3, UnknownPRs: 0},
+		},
+	}
+	f.mu.Unlock()
+	_, _ = m.Refresh(t.Context())
+	m.syncConfigFormUI()
+	m.repoTab = reposRoutes
+	v := ui.NewTester(m.View, 1164, 900)
+	v.Frame()
+	waitPhaseB(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.rulePreviewValid && !m.rulePreviewBusy
+	})
+	v.Frame()
+
+	// 1. Unaffected rule #2 still shows confirmed hit badge while rule #1 shows (+1 pending).
+	texts := strings.Join(v.Texts(), " | ")
+	wantPending := fmt.Sprintf(m.Text("ruleHitsOpenPRsPending"), 0, 1)
+	wantExact := fmt.Sprintf(m.Text("ruleHitsOpenPRs"), 3)
+	if !strings.Contains(texts, wantPending) || !strings.Contains(texts, wantExact) {
+		t.Fatalf("expected %q and %q in %s", wantPending, wantExact, texts)
+	}
+
+	// 2. Toggling "+ New rule" invalidates preview key and triggers a new preview fetch.
+	f.mu.Lock()
+	beforeCalls := f.previewCalls
+	f.mu.Unlock()
+	if err := v.Click("+ " + m.Text("ruleAddToggleNew")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	waitPhaseB(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.previewCalls > beforeCalls
+	})
+	if !m.routeAddOpen {
+		t.Fatal("expected routeAddOpen=true")
+	}
+
+	// 3. Advancing SnapshotVersion invalidates cached preview and refetches.
+	f.mu.Lock()
+	f.status.SnapshotVersion = 2
+	beforeCalls = f.previewCalls
+	f.mu.Unlock()
+	_, _ = m.Refresh(t.Context())
+	v.Frame()
+	waitPhaseB(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.previewCalls > beforeCalls
+	})
+
+	// 4. Preview error does NOT hot-loop across frames and renders error + Retry button.
+	f.mu.Lock()
+	f.status.SnapshotVersion = 3
+	f.previewErr = &api.Error{Status: 409, Message: "conflict"}
+	beforeCalls = f.previewCalls
+	f.mu.Unlock()
+	_, _ = m.Refresh(t.Context())
+	v.Frame()
+	waitPhaseB(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.rulePreviewErr != nil && !m.rulePreviewBusy
+	})
+	for i := 0; i < 5; i++ {
+		v.Frame()
+	}
+	f.mu.Lock()
+	callsAfterErr := f.previewCalls
+	f.mu.Unlock()
+	if callsAfterErr != beforeCalls+1 {
+		t.Fatalf("expected exactly 1 failed preview call without hot loop, got %d", callsAfterErr-beforeCalls)
+	}
+	errTexts := strings.Join(v.Texts(), " | ")
+	if !strings.Contains(errTexts, m.Text("rulePreviewError")) || !strings.Contains(errTexts, m.Text("rulePreviewRetry")) {
+		t.Fatalf("expected preview error and retry button in %s", errTexts)
+	}
+}
+
+func TestInvalidRepoNameFollowDiscoveryDoesNotPanicOrDeleteBaseline(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{"acme"}
+	cfg.Repos = []store.RepoConfig{{Name: "acme/bad name", Watch: true, WatchMode: store.RepoWatchInclude}}
+	m, _ := discoveryT10Fixture(t, cfg, discoveryF58(false))
+	m.repoTab = reposList
+	m.inventoryFilter = inventoryIssues
+	m.SetExpanded("inventory:"+store.RepoKey("acme/bad name"), true)
+	v := ui.NewTester(m.View, 1164, 900)
+	v.Frame()
+
+	// Invalid repo row must NOT show "Follow auto-discovery" button.
+	if v.HasText(m.Text("repoFollowDiscovery")) {
+		t.Fatalf("invalid repo name should hide repoFollowDiscovery button")
+	}
+	// Calling undoMode directly on a baseline invalid repo must NOT delete the baseline row.
+	m.undoMode(repoRow{Name: "acme/bad name", Owner: "acme", Index: 0, Mode: store.RepoWatchInclude}, "")
+	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].Name != "acme/bad name" {
+		t.Fatalf("undoMode deleted baseline invalid repo: %+v", m.cfgForm.Repos)
+	}
+	// Rendering next frame must not panic even with out-of-bounds guard in repoNameRepair.
+	v.Frame()
 }

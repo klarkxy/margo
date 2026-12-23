@@ -40,6 +40,7 @@ func (e *Error) ConfigPath() string { return e.configPath }
 
 type Status struct {
 	InventoryVersion string        `json:"inventory_version,omitempty"`
+	SnapshotVersion  uint64        `json:"snapshot_version,omitempty"`
 	Version          string        `json:"version"`
 	APIVersion       int           `json:"api_version,omitempty"`
 	FormatVersion    int           `json:"format_version,omitempty"`

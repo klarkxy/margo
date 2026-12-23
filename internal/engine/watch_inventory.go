@@ -73,12 +73,13 @@ type WatchRepo struct {
 }
 
 type WatchRuleHit struct {
-	Index   int    `json:"index"`
-	Name    string `json:"name,omitempty"`
-	Action  string `json:"action,omitempty"`
-	OpenPRs int    `json:"open_prs"`
-	Review  int    `json:"review"`
-	Skip    int    `json:"skip"`
+	Index      int    `json:"index"`
+	Name       string `json:"name,omitempty"`
+	Action     string `json:"action,omitempty"`
+	OpenPRs    int    `json:"open_prs"`
+	Review     int    `json:"review"`
+	Skip       int    `json:"skip"`
+	UnknownPRs int    `json:"unknown_prs"`
 }
 
 type WatchRepoPreview struct {
@@ -87,12 +88,13 @@ type WatchRepoPreview struct {
 	ReviewPRs    int    `json:"review_prs"`
 	SkipPRs      int    `json:"skip_prs"`
 	UnmatchedPRs int    `json:"unmatched_prs"`
-	UnknownPRs   int    `json:"unknown_prs,omitempty"`
+	UnknownPRs   int    `json:"unknown_prs"`
 }
 
 type WatchPreview struct {
 	Revision             string             `json:"revision"`
 	InventoryVersion     string             `json:"inventory_version"`
+	SnapshotVersion      uint64             `json:"snapshot_version,omitempty"`
 	Login                string             `json:"login,omitempty"`
 	Added                []string           `json:"added"`
 	Removed              []string           `json:"removed"`
@@ -101,6 +103,7 @@ type WatchPreview struct {
 	RequiresConfirmation bool               `json:"requires_confirmation"`
 	RuleHits             []WatchRuleHit     `json:"rule_hits"`
 	UnmatchedOpenPRs     int                `json:"unmatched_open_prs"`
-	UnknownOpenPRs       int                `json:"unknown_open_prs,omitempty"`
+	UnknownOpenPRs       int                `json:"unknown_open_prs"`
+	UnknownCountsKnown   bool               `json:"unknown_counts_known,omitempty"`
 	RepoHits             []WatchRepoPreview `json:"repo_hits,omitempty"`
 }

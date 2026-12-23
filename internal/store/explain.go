@@ -269,7 +269,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	wadd("watch.interval", watch.Interval.String(), cfg.Watch.Interval != "", cfg.Watch.Interval)
 	wadd("watch.owners", strings.Join(cfg.Watch.Owners, ","), cfg.Watch.Owners != nil, strings.Join(cfg.Watch.Owners, ","))
-	if scope.RepoName != "" || scope.Author != "" || scope.AuthorAssociation != "" || scope.ReviewersKnown {
+	if scope.RepoName != "" || scope.RepoPath != "" || scope.Author != "" || scope.AuthorAssociation != "" || scope.ReviewersKnown || scope.HasPostedDraft || me != "" {
 		routeCtx := RouteContext{
 			RepoName:           scope.RepoName,
 			RepoPath:           scope.RepoPath,

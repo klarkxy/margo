@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -127,5 +129,60 @@ func TestPreviewWatchCountsUnknownReviewersSeparately(t *testing.T) {
 	}
 	if len(p.RepoHits) != 1 || p.RepoHits[0].OpenPRs != 2 || p.RepoHits[0].ReviewPRs != 1 || p.RepoHits[0].UnknownPRs != 1 {
 		t.Fatalf("unexpected repo hits: %+v", p.RepoHits)
+	}
+	if !p.UnknownCountsKnown || p.RuleHits[0].UnknownPRs != 1 {
+		t.Fatalf("expected UnknownCountsKnown=true and RuleHits[0].UnknownPRs=1, got %+v", p)
+	}
+}
+
+func TestPreviewWatchPerRuleUnknownIsolationAndModelOnlyUnknown(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{
+		{Name: "orgA/a", WatchMode: store.RepoWatchInclude},
+		{Name: "orgB/b", WatchMode: store.RepoWatchInclude},
+	}
+	cfg.Routes = []store.RouteConfig{
+		{Name: "model-req", Repos: []string{"orgB/*"}, Who: []string{store.RouteWhoRequested}, Model: "@fast"},
+		{Name: "req-a", Repos: []string{"orgA/*"}, Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview},
+		{Name: "skip-bots-b", Repos: []string{"orgB/*"}, Authors: []string{"@*bot*"}, Action: store.RouteActionSkip},
+	}
+	snap := Snapshot{
+		Version: 42,
+		Me:      "klarkxy",
+		config:  cfg,
+		Watch:   WatchInventory{ConfigRevision: "rev.1", InventoryVersion: "inv.1", Login: "klarkxy"},
+		openPRs: []previewPR{
+			{Repo: "orgA/a", Author: "alice", AuthorAssociation: "CONTRIBUTOR", ReviewersKnown: false},
+			{Repo: "orgB/b", Author: "ci-bot", AuthorAssociation: "NONE", ReviewersKnown: false},
+			{Repo: "orgB/b", Author: "ci-bot", AuthorAssociation: "NONE", ReviewersKnown: false},
+			{Repo: "orgB/b", Author: "ci-bot", AuthorAssociation: "NONE", ReviewersKnown: false},
+		},
+	}
+	p, err := snap.PreviewWatch(cfg, "rev.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.SnapshotVersion != 42 || !p.UnknownCountsKnown {
+		t.Fatalf("SnapshotVersion=%d UnknownCountsKnown=%v", p.SnapshotVersion, p.UnknownCountsKnown)
+	}
+	// Rule #0 (model-only who:requested on orgB/*): 0 confirmed, 3 pending.
+	if p.RuleHits[0].OpenPRs != 0 || p.RuleHits[0].UnknownPRs != 3 {
+		t.Fatalf("RuleHits[0] = %+v, want OpenPRs=0 UnknownPRs=3", p.RuleHits[0])
+	}
+	// Rule #1 (action who:requested on orgA/*): 0 confirmed, 1 pending.
+	if p.RuleHits[1].OpenPRs != 0 || p.RuleHits[1].UnknownPRs != 1 {
+		t.Fatalf("RuleHits[1] = %+v, want OpenPRs=0 UnknownPRs=1", p.RuleHits[1])
+	}
+	// Rule #2 (skip bots on orgB/*): unaffected by orgA/a unknown PR! Exact 3 confirmed, 0 pending.
+	if p.RuleHits[2].OpenPRs != 3 || p.RuleHits[2].Skip != 3 || p.RuleHits[2].UnknownPRs != 0 {
+		t.Fatalf("RuleHits[2] = %+v, want OpenPRs=3 Skip=3 UnknownPRs=0", p.RuleHits[2])
+	}
+	// JSON serialization always emits unknown_open_prs and unknown_prs even when 0.
+	data, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"unknown_counts_known":true`) || !strings.Contains(string(data), `"unknown_prs":0`) {
+		t.Fatalf("expected explicit unknown fields in JSON: %s", data)
 	}
 }

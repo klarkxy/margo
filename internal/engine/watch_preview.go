@@ -102,14 +102,16 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 		ruleHits[i] = WatchRuleHit{Index: i, Name: r.Name, Action: r.Action}
 	}
 	p := WatchPreview{
-		Revision:         revision,
-		InventoryVersion: inv.InventoryVersion,
-		Login:            inv.Login,
-		Added:            []string{},
-		Removed:          []string{},
-		UnknownOwners:    []string{},
-		PolicyChanges:    []string{},
-		RuleHits:         ruleHits,
+		Revision:           revision,
+		InventoryVersion:   inv.InventoryVersion,
+		SnapshotVersion:    s.Version,
+		Login:              inv.Login,
+		Added:              []string{},
+		Removed:            []string{},
+		UnknownOwners:      []string{},
+		PolicyChanges:      []string{},
+		RuleHits:           ruleHits,
+		UnknownCountsKnown: true,
 	}
 	old := s.config
 	known := map[string]bool{}
@@ -213,29 +215,60 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 			repoHitsByKey[repoKey] = rp
 		}
 		rp.OpenPRs++
-		// Model-only rules count every matching open PR without deciding action.
+		// Model-only rules evaluate independently with tri-state condition matching
+		// so unknown who inputs surface as per-rule pending counts rather than 0 hits.
 		for i, r := range nextRoutes {
-			if r.Action == "" && store.MatchRouteConditions(r, ctx) {
+			if r.Action != "" {
+				continue
+			}
+			switch store.MatchRouteConditionsState(r, ctx) {
+			case store.RouteMatchYes:
 				p.RuleHits[i].OpenPRs++
+			case store.RouteMatchIdentityUnknown, store.RouteMatchReviewersUnknown:
+				p.RuleHits[i].UnknownPRs++
 			}
 		}
-		decision := store.EvaluateReviewRules(nextRoutes, ctx)
-		switch decision.State {
-		case store.RuleEvalMatched:
-			p.RuleHits[decision.Index].OpenPRs++
-			if decision.Action == store.RouteActionReview {
-				p.RuleHits[decision.Index].Review++
-				rp.ReviewPRs++
-			} else if decision.Action == store.RouteActionSkip {
-				p.RuleHits[decision.Index].Skip++
-				rp.SkipPRs++
+		// Action rules evaluate top-to-bottom. Once an earlier action rule is
+		// indeterminate, this PR could match that rule or fall through to any
+		// subsequent action rule whose conditions are not definitively false.
+		decided := false
+		blockedUnknown := false
+		for i, r := range nextRoutes {
+			if r.Action == "" {
+				continue
 			}
-		case store.RuleEvalNoMatch:
-			p.UnmatchedOpenPRs++
-			rp.UnmatchedPRs++
-		case store.RuleEvalIdentityUnknown, store.RuleEvalReviewersUnknown:
-			p.UnknownOpenPRs++
-			rp.UnknownPRs++
+			st := store.MatchRouteConditionsState(r, ctx)
+			if !blockedUnknown {
+				switch st {
+				case store.RouteMatchYes:
+					p.RuleHits[i].OpenPRs++
+					if r.Action == store.RouteActionReview {
+						p.RuleHits[i].Review++
+						rp.ReviewPRs++
+					} else if r.Action == store.RouteActionSkip {
+						p.RuleHits[i].Skip++
+						rp.SkipPRs++
+					}
+					decided = true
+				case store.RouteMatchIdentityUnknown, store.RouteMatchReviewersUnknown:
+					p.RuleHits[i].UnknownPRs++
+					blockedUnknown = true
+				}
+				if decided {
+					break
+				}
+			} else if st != store.RouteMatchNo {
+				p.RuleHits[i].UnknownPRs++
+			}
+		}
+		if !decided {
+			if blockedUnknown {
+				p.UnknownOpenPRs++
+				rp.UnknownPRs++
+			} else {
+				p.UnmatchedOpenPRs++
+				rp.UnmatchedPRs++
+			}
 		}
 	}
 	if len(repoHitsByKey) > 0 {

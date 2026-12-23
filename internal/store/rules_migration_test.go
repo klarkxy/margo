@@ -542,3 +542,184 @@ func TestExplainConfigUnknownWhenAuthorOrRoleOmitted(t *testing.T) {
 		t.Fatalf("missing role should report unknown, got %+v", byKey["review.decision"])
 	}
 }
+
+func TestAutoPostMayExpandModelOnlyRuleAndWhoUnknownFallthrough(t *testing.T) {
+	// 1. Model-only rule with auto_post:true between narrowed/deleted review rule
+	// and later review rule MUST require confirmation.
+	modelAPBase := DefaultConfig()
+	modelAPBase.Watch.AutoPost = false
+	modelAPBase.Repos = []RepoConfig{{Name: "o/r", WatchMode: RepoWatchInclude}}
+	modelAPBase.Routes = []RouteConfig{
+		{Name: "team", Authors: []string{"OWNER", "MEMBER"}, Action: RouteActionReview},
+		{Name: "member-ap", Authors: []string{"MEMBER"}, AutoPost: boolPtr(true)},
+		{Name: "all", Action: RouteActionReview},
+	}
+	modelAPNarrow := modelAPBase
+	modelAPNarrow.Routes = CloneRoutes(modelAPBase.Routes)
+	modelAPNarrow.Routes[0].Authors = []string{"OWNER"}
+	if !AutoPostMayExpand(modelAPBase, modelAPNarrow) {
+		t.Fatal("narrowing review rule above model-only auto_post:true rule must require confirmation")
+	}
+	modelAPDelete := modelAPBase
+	modelAPDelete.Routes = CloneRoutes(modelAPBase.Routes[1:])
+	if !AutoPostMayExpand(modelAPBase, modelAPDelete) {
+		t.Fatal("deleting review rule above model-only auto_post:true rule must require confirmation")
+	}
+	modelAPDemote := modelAPBase
+	modelAPDemote.Routes = CloneRoutes(modelAPBase.Routes)
+	modelAPDemote.Routes[0].Action = ""
+	if !AutoPostMayExpand(modelAPBase, modelAPDemote) {
+		t.Fatal("demoting review rule above model-only auto_post:true rule must require confirmation")
+	}
+
+	// 2. Deleting or demoting a who-conditioned auto_post:true rule above another
+	// review rule MUST require confirmation because unknown reviewers/identity
+	// previously blocked auto-post.
+	whoBase := DefaultConfig()
+	whoBase.Watch.AutoPost = false
+	whoBase.Repos = []RepoConfig{{Name: "o/r", WatchMode: RepoWatchInclude}}
+	whoBase.Routes = []RouteConfig{
+		{Name: "req", Who: []string{RouteWhoRequested}, Action: RouteActionReview, AutoPost: boolPtr(true)},
+		{Name: "all", Action: RouteActionReview, AutoPost: boolPtr(true)},
+	}
+	whoDelete := whoBase
+	whoDelete.Routes = CloneRoutes(whoBase.Routes[1:])
+	if !AutoPostMayExpand(whoBase, whoDelete) {
+		t.Fatal("deleting who:requested auto_post:true rule above review rule must require confirmation")
+	}
+	whoDemote := whoBase
+	whoDemote.Routes = CloneRoutes(whoBase.Routes)
+	whoDemote.Routes[0].Action = ""
+	if !AutoPostMayExpand(whoBase, whoDemote) {
+		t.Fatal("demoting who:requested auto_post:true rule to model-only must require confirmation")
+	}
+
+	// 3. Earlier model-only auto_post:true before a deleted who rule must also confirm.
+	earlierAPBase := DefaultConfig()
+	earlierAPBase.Watch.AutoPost = false
+	earlierAPBase.Repos = []RepoConfig{{Name: "o/r", WatchMode: RepoWatchInclude}}
+	earlierAPBase.Routes = []RouteConfig{
+		{Name: "ap-all", AutoPost: boolPtr(true)},
+		{Name: "req", Who: []string{RouteWhoRequested}, Action: RouteActionReview},
+		{Name: "all", Action: RouteActionReview},
+	}
+	earlierAPDel := earlierAPBase
+	earlierAPDel.Routes = []RouteConfig{CloneRouteConfig(earlierAPBase.Routes[0]), CloneRouteConfig(earlierAPBase.Routes[2])}
+	if !AutoPostMayExpand(earlierAPBase, earlierAPDel) {
+		t.Fatal("deleting who rule below earlier model-only auto_post:true must require confirmation")
+	}
+}
+
+func TestAutoPostMayExpandBoundedMonotonicity(t *testing.T) {
+	// Exhaustive monotonicity check over representative small rule sets:
+	// whenever ANY PR context transitions from shouldAutoPost=false in base to
+	// shouldAutoPost=true in next, AutoPostMayExpand(base, next) MUST return true.
+	shouldAutoPost := func(cfg Config, ctx RouteContext) bool {
+		d := EvaluateReviewRules(EffectiveRoutes(cfg), ctx)
+		if d.State != RuleEvalMatched || d.Action != RouteActionReview {
+			return false
+		}
+		on, _ := cfg.EffectiveAutoPostFor(ctx)
+		return on
+	}
+	contexts := []RouteContext{
+		{RepoName: "o/r", Author: "me-user", AuthorAssociation: "OWNER", Me: "me-user", ReviewersKnown: true},
+		{RepoName: "o/r", Author: "alice", AuthorAssociation: "MEMBER", Me: "me-user", ReviewersKnown: true},
+		{RepoName: "o/r", Author: "alice", AuthorAssociation: "MEMBER", Me: "me-user", ReviewersKnown: false},
+		{RepoName: "o/r", Author: "alice", AuthorAssociation: "MEMBER", Me: "me-user", ReviewersKnown: true, RequestedReviewers: []string{"me-user"}},
+		{RepoName: "o/r", Author: "bob", AuthorAssociation: "CONTRIBUTOR", Me: "", ReviewersKnown: false},
+	}
+	candidates := []RouteConfig{
+		{Name: "team-rev", Authors: []string{"OWNER", "MEMBER"}, Action: RouteActionReview},
+		{Name: "owner-rev", Authors: []string{"OWNER"}, Action: RouteActionReview},
+		{Name: "req-ap", Who: []string{RouteWhoRequested}, Action: RouteActionReview, AutoPost: boolPtr(true)},
+		{Name: "req-model-ap", Who: []string{RouteWhoRequested}, AutoPost: boolPtr(true)},
+		{Name: "model-ap", Authors: []string{"MEMBER"}, AutoPost: boolPtr(true)},
+		{Name: "model-noap", Authors: []string{"MEMBER"}, AutoPost: boolPtr(false)},
+		{Name: "all-rev", Action: RouteActionReview},
+		{Name: "all-rev-ap", Action: RouteActionReview, AutoPost: boolPtr(true)},
+		{Name: "all-rev-noap", Action: RouteActionReview, AutoPost: boolPtr(false)},
+		{Name: "skip-member", Authors: []string{"MEMBER"}, Action: RouteActionSkip},
+	}
+	ruleSets := [][]RouteConfig{{}}
+	for _, r1 := range candidates {
+		ruleSets = append(ruleSets, []RouteConfig{r1})
+		for _, r2 := range candidates {
+			ruleSets = append(ruleSets, []RouteConfig{r1, r2})
+		}
+	}
+	for _, globalAP := range []bool{false, true} {
+		for _, baseRoutes := range ruleSets {
+			base := DefaultConfig()
+			base.Watch.AutoPost = globalAP
+			base.Repos = []RepoConfig{{Name: "o/r", WatchMode: RepoWatchInclude}}
+			base.Routes = baseRoutes
+			for _, nextRoutes := range ruleSets {
+				next := base
+				next.Routes = nextRoutes
+				if AutoPostMayExpand(base, next) {
+					continue
+				}
+				for _, ctx := range contexts {
+					if !shouldAutoPost(base, ctx) && shouldAutoPost(next, ctx) {
+						t.Fatalf("AutoPostMayExpand=false missed expansion!\nglobalAP=%v\nbase=%+v\nnext=%+v\nctx=%+v",
+							globalAP, baseRoutes, nextRoutes, ctx)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestLegacyModelOnlyWatchFalseOutsideOwnersStaysUnwatched(t *testing.T) {
+	// Matches pre-#226 origin/master behavior where watch_mode="" + watch=false
+	// inherited watch.owners and was NOT polled when owner was outside watch.owners.
+	t.Cleanup(SetConfigDirForTest(t.TempDir()))
+	raw := []byte(`{"watch":{"owners":["acme"]},"repos":[{"name":"other/app","watch":false,"model":"m"}]}`)
+	path, err := ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(cfg.Repos) != 1 || cfg.Repos[0].EffectivelyWatched(cfg.Watch) {
+		t.Fatalf("other/app should remain unwatched outside watch.owners, got %+v", cfg.Repos)
+	}
+}
+
+func TestExplainConfigOutputsReviewDecisionWhenOnlyMeSet(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.GitHub.User = "bot"
+	cfg.Routes = []RouteConfig{{Name: "all", Action: RouteActionReview}}
+
+	rows, err := ExplainConfig(cfg, ExplainScope{RepoIndex: -1, PersonIndex: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]EffectiveSetting{}
+	for _, r := range rows {
+		byKey[r.Key] = r
+	}
+	if byKey["review.decision"].Value != RouteActionReview || byKey["review.rule"].Value != "#1 all" {
+		t.Fatalf("expected review.decision/rule with github.user only, got %+v / %+v", byKey["review.decision"], byKey["review.rule"])
+	}
+
+	cfgWho := DefaultConfig()
+	cfgWho.Routes = []RouteConfig{{Name: "mine", Who: []string{RouteWhoMe}, Action: RouteActionReview}}
+	rows, err = ExplainConfig(cfgWho, ExplainScope{RepoIndex: -1, PersonIndex: -1, Me: "bot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey = map[string]EffectiveSetting{}
+	for _, r := range rows {
+		byKey[r.Key] = r
+	}
+	if byKey["review.decision"].Value != "unknown" || byKey["review.decision"].Source != "author_unknown" {
+		t.Fatalf("expected author_unknown for --me only, got %+v", byKey["review.decision"])
+	}
+}

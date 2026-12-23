@@ -395,6 +395,7 @@ func NewServer(b Backend) *Handler {
 		now := time.Now()
 		status := Status{
 			InventoryVersion: snap.Watch.InventoryVersion,
+			SnapshotVersion:  snap.Version,
 			Version:          buildVersion,
 			APIVersion:       APIVersion,
 			FormatVersion:    state.FormatVersion,
@@ -528,7 +529,13 @@ func NewServer(b Backend) *Handler {
 		key := state.NewPRKey(r.PathValue("owner"), r.PathValue("repo"), number)
 		for _, pv := range eng.Snapshot().PRs {
 			if pv.Key == key {
-				writeJSON(w, 200, map[string]any{"pull": *pv})
+				view := *pv
+				if book := eng.Book(); book != nil {
+					tracked, hasPosted, _ := book.Facts(key)
+					view.Tracked = tracked
+					view.HasPostedDraft = &hasPosted
+				}
+				writeJSON(w, 200, map[string]any{"pull": view})
 				return
 			}
 		}
@@ -608,7 +615,7 @@ func NewServer(b Backend) *Handler {
 		}
 		req := runner.PRRequest{
 			Owner: owner, Repo: repo, Number: number,
-			Me: me, HasPostedDraft: hasPostedDraft,
+			Me: me, HasPostedDraft: hasPostedDraft, HasPostedDraftKnown: true,
 			Model: body.Model, Effort: body.Effort, Plan: body.Plan, PTC: body.PTC,
 			Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh,
 			Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend,

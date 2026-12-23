@@ -4,8 +4,10 @@ import (
 	"context"
 	"os/exec"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -62,5 +64,77 @@ func TestPRQueueWithoutService(t *testing.T) {
 	defer restoreConfig()
 	if code := run([]string{"pr", "owner/repo#1", "--queue", "--model", "m"}); code != 1 {
 		t.Fatalf("exit = %d", code)
+	}
+}
+
+func TestPRStrictReadsTrackedPostedFactsWithoutMutatingState(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetStateDirForTest(t.TempDir()))
+
+	cfg := store.DefaultConfig()
+	cfg.Model = "m"
+	cfg.Routes = []store.RouteConfig{
+		{Name: "req", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview, Model: "m-req"},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir, err := store.StateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, err := state.OpenBook(st, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// PR #1: Tracked + posted top-level draft -> HasPostedDraft must be true.
+	k1 := state.NewPRKey("o", "r", 1)
+	d1 := &store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "h1"}
+	if err := book.SaveDraft(d1); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.SetTracked(k1); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.MarkDraftPosted(d1.ID, store.PostRecord{ReviewID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// PR #2: Untracked manual posted draft -> HasPostedDraft must be false.
+	d2 := &store.Draft{Owner: "o", Repo: "r", Number: 2, HeadSHA: "h2"}
+	if err := book.SaveDraft(d2); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.MarkDraftPosted(d2.ID, store.PostRecord{ReviewID: 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	var captured []runner.PRRequest
+	origPrepare := prepareLocalPR
+	prepareLocalPR = func(_ context.Context, _ runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		captured = append(captured, req)
+		return runner.PRResult{Model: "m"}, nil
+	}
+	t.Cleanup(func() { prepareLocalPR = origPrepare })
+
+	if code := runPRContext(t.Context(), []string{"o/r#1", "--snapshot-backend", "layerfs-strict"}); code != 0 {
+		t.Fatalf("strict PR #1 exit = %d", code)
+	}
+	if code := runPRContext(t.Context(), []string{"o/r#2", "--snapshot-backend", "layerfs-strict"}); code != 0 {
+		t.Fatalf("strict PR #2 exit = %d", code)
+	}
+	if len(captured) != 2 {
+		t.Fatalf("captured = %d, want 2", len(captured))
+	}
+	if !captured[0].HasPostedDraft || !captured[0].HasPostedDraftKnown {
+		t.Fatalf("tracked posted PR #1 req = %+v, want HasPostedDraft=true Known=true", captured[0])
+	}
+	if captured[1].HasPostedDraft || !captured[1].HasPostedDraftKnown {
+		t.Fatalf("untracked posted PR #2 req = %+v, want HasPostedDraft=false Known=true", captured[1])
 	}
 }

@@ -81,8 +81,9 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 	}
 	view.Title = pr.title
 	view.HTMLURL = pr.htmlURL
-	tracked, _, _ := e.book.Facts(pr.key)
+	tracked, hasPosted, _ := e.book.Facts(pr.key)
 	view.Tracked = tracked
+	view.HasPostedDraft = &hasPosted
 	view.Eligible = pr.decision.Eligible
 	view.Action = pr.decision.Action
 	view.Reason = pr.decision.Reason

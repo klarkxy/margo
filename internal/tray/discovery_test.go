@@ -34,6 +34,10 @@ func (f *fakeClient) WatchRepos(context.Context) (api.WatchInventory, error) {
 func (f *fakeClient) PreviewWatch(_ context.Context, _ store.Config, revision string) (api.WatchPreview, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.previewCalls++
+	if f.previewErr != nil {
+		return api.WatchPreview{}, f.previewErr
+	}
 	if f.inventory == nil {
 		return api.WatchPreview{}, &api.Error{Status: 404}
 	}

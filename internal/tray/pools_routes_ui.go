@@ -1083,8 +1083,8 @@ func (m *Model) routeInspectPanel(c *ui.Context, pal palette, choices routeChoic
 }
 
 func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
-	m.ensureRulePreview()
-	ruleHits, unmatchedOpen, unknownOpen, hasHits := m.ruleLiveHitCounts()
+	m.ensureRulePreview(m.routeAddOpen)
+	ruleHits, ruleUnknown, unmatchedOpen, unknownOpen, hasHits, previewErr := m.ruleLiveHitCounts()
 
 	ui.Column(c).
 		FillWidth().
@@ -1111,6 +1111,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 						delete(m.routeEditing, "route-new:inspect")
 						delete(m.routeEditing, "route-new:model-opts")
 					}
+					m.cfgEditRev++
 				}
 			})
 			ui.Text(c, m.Text("rulesSectionHintNew")).FontSize(12).TextColor(pal.TextMuted)
@@ -1152,12 +1153,16 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 								uiBadge(c, m.Text("ruleAutoPostOff"), toneNeutral)
 							}
 						}
-						if hasHits && unknownOpen == 0 && idx < len(ruleHits) {
+						if hasHits && idx < len(ruleHits) {
 							hitTone := toneNeutral
-							if ruleHits[idx] > 0 {
+							hitLabel := fmt.Sprintf(m.Text("ruleHitsOpenPRs"), ruleHits[idx])
+							if idx < len(ruleUnknown) && ruleUnknown[idx] > 0 {
+								hitTone = toneWarning
+								hitLabel = fmt.Sprintf(m.Text("ruleHitsOpenPRsPending"), ruleHits[idx], ruleUnknown[idx])
+							} else if ruleHits[idx] > 0 {
 								hitTone = toneInfo
 							}
-							uiBadge(c, fmt.Sprintf(m.Text("ruleHitsOpenPRs"), ruleHits[idx]), hitTone)
+							uiBadge(c, hitLabel, hitTone)
 						}
 						ui.Spacer(c)
 						if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s #%d", m.Text("poolMoveUp"), idx+1)).Clicked() {
@@ -1266,8 +1271,17 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 					if newModelOptsOpen {
 						m.routeOverridesEditor(c, pal, "route-new", &m.cfgForm.NewRouteModel, &m.cfgForm.NewRouteIntensity, &m.cfgForm.NewRouteEffort, false)
 					}
-					if hasHits && unknownOpen == 0 && len(ruleHits) > len(m.cfgForm.Routes) {
-						uiBadge(c, fmt.Sprintf(m.Text("ruleHitsOpenPRs"), ruleHits[len(m.cfgForm.Routes)]), toneInfo)
+					if hasHits && len(ruleHits) > len(m.cfgForm.Routes) {
+						draftIdx := len(m.cfgForm.Routes)
+						draftTone := toneInfo
+						draftLabel := fmt.Sprintf(m.Text("ruleHitsOpenPRs"), ruleHits[draftIdx])
+						if draftIdx < len(ruleUnknown) && ruleUnknown[draftIdx] > 0 {
+							draftTone = toneWarning
+							draftLabel = fmt.Sprintf(m.Text("ruleHitsOpenPRsPending"), ruleHits[draftIdx], ruleUnknown[draftIdx])
+						} else if ruleHits[draftIdx] == 0 {
+							draftTone = toneNeutral
+						}
+						uiBadge(c, draftLabel, draftTone)
 					}
 					ui.Text(c, m.Text("routeEditImpactSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
 					if m.routeInspectOpen(c, "route-new", m.Text("routeInspectToggle")) {
@@ -1289,6 +1303,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 							m.cfgForm.NewRouteModel = ""
 							m.cfgForm.NewRouteIntensity = ""
 							m.cfgForm.NewRouteEffort = ""
+							m.cfgEditRev++
 						}
 						if uiButtonSmall(c, "+ "+m.Text("ruleCreateBtnNew"), btnPrimary).Disabled(!routeHasOverrides(r)).Clicked() {
 							m.saveNewRouteDraft()
@@ -1302,6 +1317,14 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 			}
 			if hasHits && unknownOpen > 0 {
 				ui.Text(c, fmt.Sprintf(m.Text("ruleUnknownOpenPRs"), unknownOpen)).FontSize(12).TextColor(pal.Warning)
+			}
+			if !hasHits && previewErr != nil {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Text(c, m.Text("rulePreviewError")).FontSize(12).TextColor(pal.Warning)
+					if uiButtonSmall(c, m.Text("rulePreviewRetry"), btnSecondary).Clicked() {
+						m.retryRulePreview(m.routeAddOpen)
+					}
+				})
 			}
 		})
 }

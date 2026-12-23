@@ -39,6 +39,8 @@ type reviewRequest struct {
 type fakeClient struct {
 	inventory         *api.WatchInventory
 	preview           api.WatchPreview
+	previewErr        error
+	previewCalls      int
 	watchErr          error
 	mu                sync.Mutex
 	status            api.Status

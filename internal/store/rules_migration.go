@@ -379,27 +379,40 @@ func anyRepoOrGlobalAutoPostTrue(cfg Config) bool {
 	return false
 }
 
-func canFallthroughSafely(oldAP *bool, nextRules []ruleDecisionSig, fallthroughStart int, nextCfg Config) bool {
-	// If the shadowed rule explicitly enabled auto_post, falling through can never exceed true.
-	if oldAP != nil && *oldAP {
+func canFallthroughSafely(oldRule ruleDecisionSig, nextRules []ruleDecisionSig, fallthroughStart int, nextCfg Config) bool {
+	// Find the last later review rule reachable by fallthrough. If none exists,
+	// released PRs can only match skip or no rule at all.
+	lastReviewIdx := -1
+	for k := fallthroughStart; k < len(nextRules); k++ {
+		if nextRules[k].Action == RouteActionReview {
+			lastReviewIdx = k
+		}
+	}
+	if lastReviewIdx < 0 {
 		return true
 	}
-	// If any later rule in nextRules[fallthroughStart:] can review and auto-post
-	// (either explicitly via auto_post: true, or by inheriting an enabled repo/global
-	// auto_post), releasing shadowed PRs can expand auto-posting.
+	// Only treat an explicit auto_post:true rule as already covering released PRs
+	// when it has no who condition. Rules with who can previously block PRs via
+	// identity/reviewers unknown (ShouldAutoPost=false), so releasing them can
+	// expand auto-posting.
+	if oldRule.AutoPost != nil && *oldRule.AutoPost && len(oldRule.Who) == 0 {
+		return true
+	}
+	// Check every rule that can supply auto_post:true to a PR reaching a later
+	// review rule, including model-only (Action=="") rules. When oldRule had a
+	// who condition, it could also have blocked PRs before earlier model-only
+	// auto_post:true rules took effect, so scan from index 0.
+	scanStart := fallthroughStart
+	if len(oldRule.Who) > 0 {
+		scanStart = 0
+	}
 	repoOrGlobalOn := anyRepoOrGlobalAutoPostTrue(nextCfg)
-	for k := fallthroughStart; k < len(nextRules); k++ {
+	for k := scanStart; k <= lastReviewIdx; k++ {
 		r := nextRules[k]
-		if r.Action != RouteActionReview {
-			continue
+		if r.AutoPost != nil && *r.AutoPost {
+			return false
 		}
-		if r.AutoPost != nil {
-			if *r.AutoPost {
-				return false
-			}
-			continue
-		}
-		if repoOrGlobalOn {
+		if k >= fallthroughStart && r.Action == RouteActionReview && r.AutoPost == nil && repoOrGlobalOn {
 			return false
 		}
 	}
@@ -443,7 +456,7 @@ func rulesAutoPostMayExpand(base, next []RouteConfig, nextCfg Config) bool {
 			actionOK := a[i].Action == b[j].Action ||
 				(a[i].Action == RouteActionReview && b[j].Action == RouteActionSkip) ||
 				(a[i].Action == "" && b[j].Action == RouteActionSkip) ||
-				(a[i].Action == RouteActionReview && b[j].Action == "" && canFallthroughSafely(a[i].AutoPost, b, j+1, nextCfg))
+				(a[i].Action == RouteActionReview && b[j].Action == "" && canFallthroughSafely(a[i], b, j+1, nextCfg))
 			apOK := autoPostNarrowedOrSame(a[i].AutoPost, b[j].AutoPost, nextCfg)
 			if actionOK && apOK {
 				i++
@@ -452,7 +465,7 @@ func rulesAutoPostMayExpand(base, next []RouteConfig, nextCfg Config) bool {
 			}
 		} else if a[i].Action == RouteActionReview && b[j].Action == RouteActionReview &&
 			reviewRuleConditionsNarrowedOrEqual(a[i], b[j]) &&
-			canFallthroughSafely(a[i].AutoPost, b, j+1, nextCfg) &&
+			canFallthroughSafely(a[i], b, j+1, nextCfg) &&
 			autoPostNarrowedOrSame(a[i].AutoPost, b[j].AutoPost, nextCfg) {
 			i++
 			j++
@@ -464,7 +477,7 @@ func rulesAutoPostMayExpand(base, next []RouteConfig, nextCfg Config) bool {
 			continue
 		}
 		// Can we treat a[i] as a deleted review-only rule whose fallthrough cannot widen auto_post?
-		if a[i].Action == RouteActionReview && canFallthroughSafely(a[i].AutoPost, b, j, nextCfg) {
+		if a[i].Action == RouteActionReview && canFallthroughSafely(a[i], b, j, nextCfg) {
 			i++
 			continue
 		}
@@ -478,7 +491,7 @@ func rulesAutoPostMayExpand(base, next []RouteConfig, nextCfg Config) bool {
 	}
 	for ; i < len(a); i++ {
 		// Remaining deleted rules in a: deleting a skip rule or an auto_post=false rule can expand.
-		if a[i].Action == RouteActionSkip || !canFallthroughSafely(a[i].AutoPost, b, j, nextCfg) {
+		if a[i].Action == RouteActionSkip || !canFallthroughSafely(a[i], b, j, nextCfg) {
 			return true
 		}
 	}

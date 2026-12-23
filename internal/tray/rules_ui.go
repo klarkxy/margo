@@ -2,6 +2,9 @@ package tray
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -87,15 +90,71 @@ func (m *Model) autoPostSourceLabel(src string) string {
 	return m.localizedResolutionSource(strings.TrimSuffix(trimmed, ".auto_post"))
 }
 
+func (m *Model) rulePreviewCandidate(includeDraft bool) (store.Config, string, bool) {
+	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		return store.Config{}, "", false
+	}
+	if includeDraft {
+		cfg.Routes = m.previewRoutes(cfg.Routes)
+	}
+	return cfg, m.rulePreviewCacheKey(cfg), true
+}
+
+func (m *Model) rulePreviewCacheKey(cfg store.Config) string {
+	m.mu.Lock()
+	invVer := m.status.InventoryVersion
+	if invVer == "" {
+		invVer = m.discovery.inventory.InventoryVersion
+	}
+	snapVer := m.status.SnapshotVersion
+	readiness := m.status.Readiness
+	login := m.discovery.inventory.Login
+	pullsVer := m.pullsVersion
+	m.mu.Unlock()
+	payload, _ := json.Marshal(struct {
+		Rev      string              `json:"rev"`
+		Inv      string              `json:"inv"`
+		Snap     uint64              `json:"snap"`
+		Ready    string              `json:"ready"`
+		Login    string              `json:"login"`
+		Pulls    string              `json:"pulls"`
+		Owners   []string            `json:"owners"`
+		Repos    []store.RepoConfig  `json:"repos"`
+		Routes   []store.RouteConfig `json:"routes"`
+		AutoPost bool                `json:"auto_post"`
+		User     string              `json:"user"`
+	}{
+		Rev:      m.cfgRevision,
+		Inv:      invVer,
+		Snap:     snapVer,
+		Ready:    readiness,
+		Login:    login,
+		Pulls:    pullsVer,
+		Owners:   cfg.Watch.Owners,
+		Repos:    cfg.Repos,
+		Routes:   cfg.Routes,
+		AutoPost: cfg.Watch.AutoPost,
+		User:     cfg.GitHub.User,
+	})
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:16])
+}
+
 func (m *Model) repoPostAddStats(repo string, d discoveryRead) (openCount, reviewCount, unknownCount int, known bool) {
 	key := store.RepoKey(repo)
 	// Require live server PreviewWatch so open PR / rule evaluation counts are
-	// never fabricated from incomplete local PRView fields.
+	// never fabricated from incomplete local PRView fields. Evaluate against
+	// staged/saved rules only (never an unsaved new-rule draft on another tab).
+	_, previewKey, ok := m.rulePreviewCandidate(false)
+	if !ok {
+		return 0, 0, 0, false
+	}
 	m.mu.Lock()
-	previewValid := m.rulePreviewValid && m.rulePreviewRev == m.cfgRevision && m.rulePreviewEdit == m.cfgEditRev
+	previewValid := m.rulePreviewValid && m.rulePreviewKey == previewKey
 	preview := m.rulePreview
 	m.mu.Unlock()
-	if !previewValid {
+	if !previewValid || !preview.UnknownCountsKnown {
 		return 0, 0, 0, false
 	}
 	for _, rh := range preview.RepoHits {
@@ -122,7 +181,7 @@ func (m *Model) renderPostAddRepoPrompt(c *ui.Context, pal palette, d discoveryR
 		m.justAddedRepo = ""
 		return
 	}
-	m.ensureRulePreview()
+	m.ensureRulePreview(false)
 	openCount, reviewCount, unknownCount, known := m.repoPostAddStats(repo, d)
 	msg := fmt.Sprintf(m.Text("repoPostAddPromptPending"), repo)
 	if known {
@@ -147,62 +206,90 @@ func (m *Model) renderPostAddRepoPrompt(c *ui.Context, pal palette, d discoveryR
 	})
 }
 
-func (m *Model) ensureRulePreview() {
+func (m *Model) retryRulePreview(includeDraft bool) {
+	m.mu.Lock()
+	m.rulePreviewAttemptKey = ""
+	m.rulePreviewErr = nil
+	m.mu.Unlock()
+	m.ensureRulePreview(includeDraft)
+}
+
+func (m *Model) ensureRulePreview(includeDraft bool) {
 	if m.client == nil || m.cfgRevision == "" {
 		return
 	}
+	cfg, key, ok := m.rulePreviewCandidate(includeDraft)
+	if !ok {
+		return
+	}
 	m.mu.Lock()
-	if m.rulePreviewBusy || (m.rulePreviewValid && m.rulePreviewRev == m.cfgRevision && m.rulePreviewEdit == m.cfgEditRev) {
+	if m.rulePreviewBusy || (m.rulePreviewValid && m.rulePreviewKey == key) || m.rulePreviewAttemptKey == key {
 		m.mu.Unlock()
 		return
 	}
 	m.rulePreviewBusy = true
+	m.rulePreviewAttemptKey = key
 	rev := m.cfgRevision
-	editRev := m.cfgEditRev
+	wantInv := m.status.InventoryVersion
+	if wantInv == "" {
+		wantInv = m.discovery.inventory.InventoryVersion
+	}
+	wantLogin := m.discovery.inventory.Login
 	m.mu.Unlock()
 
-	cfg, err := m.cfgForm.toConfig(m.cfgBase)
-	if err != nil {
-		m.mu.Lock()
-		m.rulePreviewBusy = false
-		m.mu.Unlock()
-		return
-	}
-	cfg.Routes = m.previewRoutes(cfg.Routes)
-	m.Run(func(ctx context.Context) error {
-		ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
 		defer cancel()
 		p, err := m.client.PreviewWatch(ctx, cfg, rev)
 		m.mu.Lock()
 		m.rulePreviewBusy = false
-		if err == nil {
+		if err != nil {
+			m.rulePreviewErr = err
+		} else if (wantInv != "" && p.InventoryVersion != "" && p.InventoryVersion != wantInv) ||
+			(wantLogin != "" && p.Login != "" && !strings.EqualFold(p.Login, wantLogin)) {
+			// Snapshot generation or active account changed mid-flight; keep
+			// rulePreviewAttemptKey so we wait for Refresh to advance the key
+			// instead of spinning in a tight retry loop.
+			m.rulePreviewErr = nil
+		} else {
 			m.rulePreview = p
-			m.rulePreviewRev = rev
-			m.rulePreviewEdit = editRev
+			m.rulePreviewKey = key
 			m.rulePreviewValid = true
+			m.rulePreviewErr = nil
 		}
 		m.mu.Unlock()
-		return nil
-	})
+		if m.Redraw != nil {
+			m.Redraw()
+		}
+	}()
 }
 
-// ruleLiveHitCounts returns per-rule open PR hit counts, unmatched count, and
-// unknown/indeterminate count from POST /api/watch/preview when current.
-func (m *Model) ruleLiveHitCounts() (hits []int, unmatched, unknown int, hasData bool) {
-	routes := m.previewRoutes(m.cfgForm.Routes)
+// ruleLiveHitCounts returns per-rule open PR hit counts, per-rule unknown/pending
+// counts, unmatched count, total unknown count, whether valid preview data is
+// available for the current rules, and any preview error for the current key.
+func (m *Model) ruleLiveHitCounts() (hits, ruleUnknown []int, unmatched, unknown int, hasData bool, previewErr error) {
+	cfg, key, ok := m.rulePreviewCandidate(m.routeAddOpen)
+	if !ok {
+		return nil, nil, 0, 0, false, nil
+	}
 	m.mu.Lock()
-	valid := m.rulePreviewValid && m.rulePreviewRev == m.cfgRevision && m.rulePreviewEdit == m.cfgEditRev
+	valid := m.rulePreviewValid && m.rulePreviewKey == key
 	preview := m.rulePreview
+	if m.rulePreviewAttemptKey == key {
+		previewErr = m.rulePreviewErr
+	}
 	m.mu.Unlock()
 
-	if valid && len(preview.RuleHits) == len(routes) {
-		hits = make([]int, len(routes))
+	if valid && preview.UnknownCountsKnown && len(preview.RuleHits) == len(cfg.Routes) {
+		hits = make([]int, len(cfg.Routes))
+		ruleUnknown = make([]int, len(cfg.Routes))
 		for i, rh := range preview.RuleHits {
 			hits[i] = rh.OpenPRs
+			ruleUnknown[i] = rh.UnknownPRs
 		}
-		return hits, preview.UnmatchedOpenPRs, preview.UnknownOpenPRs, true
+		return hits, ruleUnknown, preview.UnmatchedOpenPRs, preview.UnknownOpenPRs, true, nil
 	}
-	return nil, 0, 0, false
+	return nil, nil, 0, 0, false, previewErr
 }
 
 func (m *Model) renderRuleConditionChips(c *ui.Context, pal palette, route store.RouteConfig) {

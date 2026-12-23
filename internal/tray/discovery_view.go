@@ -403,9 +403,9 @@ func (m *Model) repoOverrideSummary(repo store.RepoConfig) string {
 
 func (m *Model) undoMode(row repoRow, mode string) {
 	if mode == "" {
-		if store.FindRepo(m.cfgBase, row.Name) == nil && row.Index >= 0 && !m.cfgForm.Repos[row.Index].HasReviewOverrides() {
+		if len(store.RepoIndices(m.cfgBase, row.Name)) == 0 && row.Index >= 0 && row.Index < len(m.cfgForm.Repos) && !m.cfgForm.Repos[row.Index].HasReviewOverrides() {
 			m.deleteRepoRule(row.Index)
-		} else if row.Index >= 0 {
+		} else if row.Index >= 0 && row.Index < len(m.cfgForm.Repos) {
 			m.cfgForm.Repos[row.Index].SetWatchMode("")
 		}
 		m.stageConfigEdit()
