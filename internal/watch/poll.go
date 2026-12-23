@@ -136,7 +136,7 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 // PollDiscoveryOnly refreshes metadata and permissions without opening a
 // PR list, dispatching work or advancing coverage while paused.
 func (w *Watcher) PollDiscoveryOnly(ctx context.Context, cfg store.Config) error {
-	ctx, cancel := context.WithTimeout(ctx, w.roundBudget)
+	ctx, cancel := context.WithTimeout(ctx, min(w.roundBudget, 90*time.Second))
 	defer cancel()
 	ctx, err := w.startRound(ctx, cfg)
 	if err != nil {

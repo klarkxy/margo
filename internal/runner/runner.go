@@ -62,6 +62,8 @@ type Deps struct {
 	Ledger           Ledger
 	GitHub           *gh.Client
 	Pool             *review.WorkerPool
+	Live             *review.LiveTracker
+	AttemptID        string
 	Checkpoints      *review.CheckpointStore
 	RetriesRemaining int
 	Tracker          Tracker
@@ -111,8 +113,10 @@ type PRRequest struct {
 	// MaxLines caps the review scope by changed lines. The caller decides
 	// whether a limit applies; zero means no limit.
 	MaxLines        int
+	SkipNoOp        bool
 	Full            bool
 	Fresh           bool
+	Priority        bool
 	Intensity       string
 	SnapshotBackend string
 }
@@ -128,6 +132,7 @@ type PRResult struct {
 	ClosedPR     *gh.PR
 	PRUnverified bool
 	Pull         *gh.Pull
+	SkippedNoOp  bool
 }
 
 type PostResult struct {
@@ -247,7 +252,11 @@ func validatePRModel(cfg store.Config, model string) error {
 var executeReview = ExecuteReview
 
 func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
-	ctx = gh.WithReadClass(ctx, gh.ReadPrepare)
+	readClass := gh.ReadPrepare
+	if req.Priority {
+		readClass = gh.ReadInteractive
+	}
+	ctx = gh.WithReadClass(ctx, readClass)
 	out := PRResult{}
 	if err := ValidatePRRequest(d.Config, req); err != nil {
 		return out, err
@@ -439,6 +448,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		}
 	}
 	var discussionOnce sync.Once
+	var discussionReadFailed bool
 	loadDiscussion := func(ctx context.Context) {
 		discussionOnce.Do(func() {
 			comments, cerr := client.ListPullComments(ctx, req.Owner, req.Repo, req.Number)
@@ -447,6 +457,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 				return
 			}
 			if cerr != nil {
+				discussionReadFailed = true
 				if !errors.Is(cerr, context.Canceled) && !errors.Is(cerr, context.DeadlineExceeded) {
 					warnf("warning: could not read pull comments: %v\n", cerr)
 				}
@@ -489,6 +500,8 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		PR:              prRef,
 		HeadSHA:         pr.HeadSHA,
 		BaseSHA:         pr.BaseSHA,
+		BaseRef:         pr.BaseRef,
+		GeneratedGlobs:  store.GeneratedGlobsFor(d.Config, repoEntry),
 	}
 	if incremental {
 		opts.Since, opts.SinceMergeBase = baseline.HeadSHA, baseline.BaseSHA
@@ -504,12 +517,9 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if discussionErr != nil {
 		return out, discussionErr
 	}
-	if req.Target == nil && req.MaxLines > 0 {
-		if lines := reviewedLines(input.Diff); lines > req.MaxLines {
-			// Skip before any model call: an oversized PR would only burn the
-			// job timeout and the token budget.
-			return out, tooLargeErrorf("%d lines, over the %d line limit", lines, req.MaxLines)
-		}
+	if input.MergeStatus != source.MergeStatusZeroDiff &&
+		((pr.Mergeable != nil && !*pr.Mergeable) || strings.EqualFold(pr.MergeableState, "dirty")) {
+		input.MergeStatus = source.MergeStatusConflict
 	}
 	if skippedFiles {
 		reasons := skippedUnreviewedReasons(baseline)
@@ -529,6 +539,46 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			input.FullReason = "last published review was incomplete"
 		}
 	}
+	if req.Target == nil && input.MergeStatus == source.MergeStatusZeroDiff {
+		fmt.Fprintf(stderr, "%s\n", zeroNetDiffWarning(input))
+		result := zeroNetDiffReviewResult(input, settings.Language, out.Model, out.Effort, out.ModelSource)
+		out.Review = result
+		excluded := make([]store.DraftExcluded, 0, len(result.Excluded))
+		for _, item := range result.Excluded {
+			excluded = append(excluded, store.DraftExcluded{Path: item.Path, Reason: item.Reason})
+		}
+		out.Draft = store.Draft{
+			Owner:      req.Owner,
+			Repo:       req.Repo,
+			Number:     req.Number,
+			Title:      pr.Title,
+			HTMLURL:    pr.HTMLURL,
+			BaseSHA:    input.MergeBase,
+			HeadSHA:    input.Head,
+			Model:      out.Model,
+			Effort:     out.Effort,
+			Plan:       plan,
+			Intensity:  settings.Intensity,
+			Language:   settings.Language,
+			Assessment: finding.CloneAssessment(result.Assessment),
+			Findings:   result.Findings,
+			Excluded:   excluded,
+			Warnings:   result.Warnings,
+			Since:      input.Since,
+			FullReason: input.FullReason,
+		}
+		if d.Tracker != nil {
+			d.Tracker.Stage("save")
+		}
+		return out, nil
+	}
+	if req.Target == nil && req.MaxLines > 0 {
+		if lines := reviewedLines(input.Diff); lines > req.MaxLines {
+			// Skip before any model call: an oversized PR would only burn the
+			// job timeout and the token budget.
+			return out, tooLargeErrorf("%d lines, over the %d line limit", lines, req.MaxLines)
+		}
+	}
 	if input.PR != nil {
 		input.PR.Issues = fetchedIssues
 		input.PR.DiscoveryNote = discoveryNote
@@ -540,6 +590,11 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	if baselineOK && input.IncrementalReason != "" && input.Anchor != nil {
 		fmt.Fprintf(stderr, "incremental review (%s): %d of %d files changed since the last published review\n", input.IncrementalReason, len(input.Diff.Reviewed()), len(input.Anchor.Reviewed()))
+	}
+	if isNoOpIncremental(ctx, req, input, priors, discussionReadFailed) {
+		fmt.Fprintf(stderr, "incremental review: 0 changed PR files and no recheck work; skipping no-op review\n")
+		out.SkippedNoOp = true
+		return out, nil
 	}
 	var progress func(string)
 	if d.Tracker != nil {
@@ -590,6 +645,10 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		Stderr:            stderr,
 		Progress:          progress,
 		Pool:              d.Pool,
+		Priority:          req.Priority,
+		Live:              d.Live,
+		AttemptID:         d.AttemptID,
+		PR:                fmt.Sprintf("%s/%s#%d", req.Owner, req.Repo, req.Number),
 		Checkpoints:       d.Checkpoints,
 		Fresh:             req.Fresh,
 		RetriesRemaining:  d.RetriesRemaining,
@@ -1431,10 +1490,29 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 	return store.PostRecord{}, d.Ledger.CancelPublish(draft.ID, token, intent.ID)
 }
 
+func markMovedRepoDraftStale(d Deps, draft store.Draft, err error) error {
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) || (apiErr.Status != http.StatusMovedPermanently && apiErr.Status != http.StatusPermanentRedirect) {
+		return nil
+	}
+	if d.Ledger != nil {
+		if staleErr := d.Ledger.MarkDraftStale(draft.ID); staleErr != nil {
+			if d.Stderr != nil {
+				fmt.Fprintf(d.Stderr, "warning: could not mark moved-repo draft %s stale: %v\n", draft.ID, staleErr)
+			}
+			return refusedErrorf("repository %s/%s moved or renamed (HTTP %d); could not mark draft stale: %v", draft.Owner, draft.Repo, apiErr.Status, staleErr)
+		}
+	}
+	return refusedErrorf("repository %s/%s moved or renamed (HTTP %d); draft marked stale", draft.Owner, draft.Repo, apiErr.Status)
+}
+
 func checkPublishPR(ctx context.Context, d Deps, client *gh.Client, draft store.Draft) (gh.PR, error) {
 	draftID := draft.ID
 	pr, err := client.GetPR(ctx, draft.Owner, draft.Repo, draft.Number)
 	if err != nil {
+		if movedErr := markMovedRepoDraftStale(d, draft, err); movedErr != nil {
+			return gh.PR{}, movedErr
+		}
 		return gh.PR{}, fmt.Errorf("cannot verify PR %s/%s#%d: %w", draft.Owner, draft.Repo, draft.Number, err)
 	}
 	if !pr.Matches(draft.Owner, draft.Repo, draft.Number) || (pr.State != "closed" && (pr.State != "open" || pr.HeadSHA == "")) {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -192,13 +193,8 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		retryAfter, retryAfterAt := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		e := &HTTPError{
-			StatusCode:   resp.StatusCode,
-			Body:         SanitizeErrorBodyWithSecrets(string(b), apiKey(c.Provider)),
-			RetryAfter:   retryAfter,
-			RetryAfterAt: retryAfterAt,
-		}
+		e := &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBodyWithSecrets(string(b), apiKey(c.Provider))}
+		setRetryAfter(e, resp.Header, time.Now())
 		if protocol == ProtocolOpenAIChat && (resp.StatusCode == 400 || resp.StatusCode == 422) {
 			e.chatCacheKeyRejected = strings.Contains(strings.ToLower(e.Body), "prompt_cache_key") || chatCacheKeyFieldError(b)
 		}
@@ -207,35 +203,35 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 	return resp, nil
 }
 
-const maxRetryAfterSeconds = int64(24 * time.Hour / time.Second)
-
-func parseRetryAfter(raw string, now time.Time) (time.Duration, time.Time) {
-	d := parseRetryAfterHeader(raw, now)
-	if d <= 0 {
-		return 0, time.Time{}
+func setRetryAfter(e *HTTPError, header http.Header, now time.Time) {
+	if e == nil || !e.Retryable() {
+		return
 	}
-	return d, now.Add(d)
+	if d := parseRetryAfter(header, now); d > 0 {
+		e.RetryAfter = d
+		e.RetryAfterAt = now.Add(d)
+	}
 }
 
-func parseRetryAfterHeader(raw string, now time.Time) time.Duration {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+func parseRetryAfter(header http.Header, now time.Time) time.Duration {
+	if header == nil {
 		return 0
 	}
-	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
-		if secs <= 0 {
-			return 0
+	if text := strings.TrimSpace(header.Get("Retry-After")); text != "" {
+		if seconds, err := strconv.ParseUint(text, 10, 64); err == nil {
+			if seconds > 0 && seconds <= math.MaxInt64/uint64(time.Second) {
+				return time.Duration(seconds) * time.Second
+			}
+		} else if date, err := http.ParseTime(text); err == nil && date.After(now) {
+			d := date.Sub(now)
+			if date.Equal(now.Add(d)) {
+				return d
+			}
 		}
-		if secs > maxRetryAfterSeconds {
-			secs = maxRetryAfterSeconds
-		}
-		return time.Duration(secs) * time.Second
-	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
-		return time.Duration(maxRetryAfterSeconds) * time.Second
 	}
-	if at, err := http.ParseTime(raw); err == nil {
-		if d := at.Sub(now); d > 0 {
-			return d
+	if msText := strings.TrimSpace(header.Get("Retry-After-Ms")); msText != "" {
+		if ms, err := strconv.ParseUint(msText, 10, 64); err == nil && ms > 0 && ms <= math.MaxInt64/uint64(time.Millisecond) {
+			return time.Duration(ms) * time.Millisecond
 		}
 	}
 	return 0

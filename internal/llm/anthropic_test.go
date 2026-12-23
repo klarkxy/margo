@@ -2,8 +2,10 @@ package llm
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -147,5 +149,58 @@ func TestAnthropicRedactedThinkingRoundTrip(t *testing.T) {
 	blocks := messages[0].(map[string]any)["content"].([]any)
 	if blocks[0].(map[string]any)["type"] != "redacted_thinking" || blocks[0].(map[string]any)["data"] != "opaque" {
 		t.Fatalf("redacted block not round-tripped: %#v", blocks[0])
+	}
+}
+
+func TestAnthropicStreamErrorTypedRetryability(t *testing.T) {
+	cases := []struct {
+		name      string
+		payload   string
+		retryable bool
+	}{
+		{
+			name:      "rate_limit_error",
+			payload:   `{"type":"error","error":{"type":"rate_limit_error","message":"Too many requests; rate limit exceeded"}}`,
+			retryable: true,
+		},
+		{
+			name:      "overloaded_error",
+			payload:   `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`,
+			retryable: true,
+		},
+		{
+			name:      "invalid_request_error",
+			payload:   `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}`,
+			retryable: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, tc.payload)
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolAnthropic, BaseURL: server.URL}, IdleTimeout: time.Second}
+			var gotErr error
+			for _, err := range client.Stream(t.Context(), Request{Model: "m", System: "s", Messages: []Message{TextMessage("user", "x")}}) {
+				if err != nil {
+					gotErr = err
+				}
+			}
+			var streamErr *StreamError
+			if !errors.As(gotErr, &streamErr) {
+				t.Fatalf("expected *StreamError, got %T (%v)", gotErr, gotErr)
+			}
+			if streamErr.Retryable() != tc.retryable {
+				t.Fatalf("Retryable() = %v, want %v (err=%q)", streamErr.Retryable(), tc.retryable, streamErr.Error())
+			}
+			if IsFailoverEligibleError(gotErr) != tc.retryable {
+				t.Fatalf("IsFailoverEligibleError = %v, want %v", IsFailoverEligibleError(gotErr), tc.retryable)
+			}
+			if !strings.HasPrefix(streamErr.Error(), "anthropic stream error: ") {
+				t.Fatalf("unexpected error text: %q", streamErr.Error())
+			}
+		})
 	}
 }

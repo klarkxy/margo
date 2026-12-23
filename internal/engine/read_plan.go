@@ -179,6 +179,7 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 
 type detailRead struct {
 	batch        bool
+	priority     bool
 	updatedTitle string
 	waiters      []context.Context
 	stops        []func() bool
@@ -221,10 +222,15 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 	active := e.readClient()
 	ctx, cancel := context.WithTimeout(gh.WithReadLimits(e.readContext(e.bgCtx), time.Minute, e.clock.Now), time.Minute)
 	r := &detailRead{cancel: cancel, done: make(chan struct{})}
-	class := gh.ReadInteractive
+	class := gh.ReadPrepare
 	if prepare != nil {
-		class = gh.ReadPrepare
 		r.batch = prepare.Trigger == policy.TriggerBatchRetry
+		r.priority = e.isPriorityDecision(pr, *prepare)
+		if r.priority {
+			class = gh.ReadInteractive
+		}
+	} else if reopen || e.isPriorityPR(pr) {
+		class = gh.ReadInteractive
 	}
 	pr.detail = r
 	pr.dirty = true
@@ -240,7 +246,13 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 			defer close(r.done)
 			defer cancel()
 			if prepare != nil {
-				delete(e.preparing, key.FullName())
+				if r.priority {
+					if e.preparingPriority[key] == r {
+						delete(e.preparingPriority, key)
+					}
+				} else if e.preparing[key.FullName()] == r {
+					delete(e.preparing, key.FullName())
+				}
 			}
 			if pr.detail != r {
 				r.err = context.Canceled

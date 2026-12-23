@@ -701,6 +701,8 @@ func TestClassifyError(t *testing.T) {
 		{&llm.HTTPError{StatusCode: 400}, ErrClassProviderRejected},
 		{&llm.StreamClosedError{}, ErrClassProviderTransient},
 		{&llm.StreamIdleError{Idle: time.Minute}, ErrClassProviderTransient},
+		{&llm.StreamError{Prefix: "openai responses stream error", Type: "server_error", Summary: "the reply ended before it was complete"}, ErrClassProviderTransient},
+		{&llm.StreamError{Prefix: "openai responses stream error", Type: "invalid_request_error", Code: "context_length_exceeded", Summary: "too long"}, ErrClassProviderRejected},
 		{&llm.TransportError{Err: errors.New("dial tcp: connection refused")}, ErrClassProviderTransient},
 		{&gitx.TransientError{Err: errors.New("git fetch: RPC failed")}, ErrClassGitHubTransient},
 		{io.ErrUnexpectedEOF, ErrClassGitHubTransient},

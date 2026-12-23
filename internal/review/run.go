@@ -42,14 +42,20 @@ type Options struct {
 	Concurrency              int
 	MaxGroups                int
 	Pool                     *WorkerPool
+	Priority                 bool
+	Live                     *LiveTracker
+	AttemptID                string
+	PR                       string
 	Overflow                 []Endpoint
 	ContextWindow            int
 	IdleTimeout              time.Duration
 	Timeout                  time.Duration
 	Progress                 func(stage string)
+	Logf                     func(format string, args ...any)
 	Artifacts                *Artifacts
 	Checkpoints              *CheckpointStore
 	Fresh                    bool
+	FailoverIncomplete       bool
 	RetryIncomplete          bool
 	DebugLogs                bool
 	DisableBuiltInChecklists bool
@@ -166,6 +172,19 @@ func (opts Options) checkpointEndpoint() string {
 	return strings.TrimSpace(opts.Model)
 }
 
+func (opts Options) shouldRetryIncomplete(err error) bool {
+	if err == nil {
+		return false
+	}
+	if opts.FailoverIncomplete && llm.IsFailoverEligibleError(err) {
+		return true
+	}
+	if opts.RetryIncomplete && llm.IsTransientError(err) {
+		return true
+	}
+	return false
+}
+
 var errEveryReviewerFailed = errors.New("every reviewer failed")
 
 type everyReviewerFailedError struct {
@@ -186,6 +205,9 @@ func (e *everyReviewerFailedError) Is(target error) bool {
 
 func Run(ctx context.Context, opts Options) (Result, error) {
 	result, err := runReview(ctx, opts)
+	if err == nil && !opts.TargetOnly {
+		applyMergeConflictOutcome(&result, opts.Input, opts.Language)
+	}
 	if err == nil && opts.Discussions.Incomplete() {
 		note := "Some requirement discussions could not be read. Acceptance criteria may be incomplete."
 		switch opts.Language {
@@ -289,7 +311,12 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if opts.Pool == nil {
 		opts.Pool = NewWorkerPool(opts.Concurrency)
 	}
-	opts.lane = &poolLane{}
+	if lane := poolLaneFromContext(ctx); lane != nil && lane.BelongsTo(opts.Pool) {
+		opts.lane = lane
+		opts.Pool.SetLaneUrgent(lane, opts.Priority)
+	} else {
+		opts.lane = &PoolLane{urgent: opts.Priority}
+	}
 	opts.Overflow = sanitizeOverflow(opts)
 	budgetFired := func() bool {
 		return budget != nil && budget.fired()
@@ -373,10 +400,13 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	// whole review (including resumed turns) by its stable input identity.
 	opts.sessionID = fingerprint[:32]
 	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
-	if cp != nil && opts.Discussions != nil {
-		cp.discussionIncomplete = opts.Discussions.Incomplete
-		if cp.cp.DiscussionIncomplete {
-			opts.Discussions.MarkIncomplete()
+	if cp != nil {
+		cp.logf = opts.Logf
+		if opts.Discussions != nil {
+			cp.discussionIncomplete = opts.Discussions.Incomplete
+			if cp.cp.DiscussionIncomplete {
+				opts.Discussions.MarkIncomplete()
+			}
 		}
 	}
 
@@ -387,7 +417,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 	defer func() {
 		if cp != nil && cp.store != nil {
-			outputs.CloseKeeping(cp.retained)
+			outputs.CloseKeeping(cp.retainedOutputs())
 		} else {
 			outputs.Close()
 		}
@@ -420,7 +450,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		_ = manifestBuilder.SetRunFailure(store.FailureInternal, seedErr.Error())
 	}
 	var initialExcluded []sink.ExcludedFile
-	for _, item := range sink.ExcludedFiles(excludedSet) {
+	for _, item := range initialExcludedFiles(opts.Input) {
 		if manifestBuilder.HasSelected(item.Path) {
 			continue
 		}
@@ -532,7 +562,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 		if err != nil {
 			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: llm.SanitizeErrorText(err.Error())})
-			if missingModelEndpoint(err) || (opts.RetryIncomplete && !budgetFired() && llm.IsFailoverEligibleError(err)) {
+			if missingModelEndpoint(err) || (!budgetFired() && opts.shouldRetryIncomplete(err)) {
 				// Preserve survey turn checkpoint on disk so a backup model or backoff retry can resume cleanly.
 			} else if !budgetFired() {
 				err = nil
@@ -558,7 +588,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
-					if missingModelEndpoint(err) || (opts.RetryIncomplete && !budgetFired() && llm.IsFailoverEligibleError(err)) {
+					if missingModelEndpoint(err) || (!budgetFired() && opts.shouldRetryIncomplete(err)) {
 						// Return retryable planner error while preserving completed survey checkpoint.
 					} else if !budgetFired() {
 						err = nil
@@ -580,7 +610,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				}
 				_ = manifestBuilder.SealDirections()
 				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewersWithCheckpoint(ctx, opts, common, directions, surveyRes, toolset, artifacts, cp, !plannerFallback, addUsage, progress)
-				if err != nil && plannerFallback && !missingModelEndpoint(err) && !budgetFired() && !(opts.RetryIncomplete && llm.IsFailoverEligibleError(err)) {
+				if err != nil && plannerFallback && !missingModelEndpoint(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
 					result.Failures = append(result.Failures, reviewerFailures...)
 					result.Agents = append(result.Agents, reviewerAgents...)
 					reviewers, reviewerFailures, reviewerAgents = nil, nil, nil
@@ -728,16 +758,16 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		return result, ctx.Err()
 	}
 
-	if opts.RetryIncomplete && !result.TimedOut {
+	if (opts.RetryIncomplete || opts.FailoverIncomplete) && !result.TimedOut {
 		var failedAgents []string
 		var retryCauses []error
 		for _, outcome := range reviewers {
-			if outcome.err != nil && llm.IsFailoverEligibleError(outcome.err) {
+			if outcome.err != nil && opts.shouldRetryIncomplete(outcome.err) {
 				failedAgents = append(failedAgents, outcome.agentName)
 				retryCauses = append(retryCauses, outcome.err)
 			}
 		}
-		if recheckErr != nil && llm.IsFailoverEligibleError(recheckErr) {
+		if recheckErr != nil && opts.shouldRetryIncomplete(recheckErr) {
 			failedAgents = append(failedAgents, "recheck")
 			retryCauses = append(retryCauses, recheckErr)
 		}
@@ -956,12 +986,16 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		finish(err)
 		return out
 	}
+	liveLabel := fmt.Sprintf("%d prior", len(prior))
+	liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, "recheck", "recheck", liveLabel, opts.checkpointEndpoint())
+	defer func() { liveWorker.Finish(out.err) }()
 	slot, err := acquireAgentSlot(ctx, opts, cp, "recheck", priorityFanout, true)
 	if err != nil {
 		finish(err)
 		return out
 	}
 	defer slot.release()
+	liveWorker.SlotAcquired(slot.Name, slot.spilled)
 	slot.report(&report)
 	var history []llm.Message
 	if historyFor != nil {
@@ -981,6 +1015,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		Finish:                        jsonFinish(rechecksSchemaFor(opts.Experiments.ReasoningFirst), logger),
 		RetryFinish:                   validateRebuttals,
 		OnReadPage:                    fileReader.recordPage,
+		OnLiveEvent:                   liveWorker.OnAgentEvent,
 		MaxTurns:                      60,
 		ContextWindow:                 slot.ContextWindow,
 		TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
@@ -1358,15 +1393,18 @@ func decodeDirectionsPlan(raw json.RawMessage) ([]Direction, *finding.Assessment
 	return payload.Directions, finding.NormalizeAssessment(payload.Assessment), nil
 }
 
-func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (agent.Result, AgentReport, error) {
-	report := AgentReport{Name: "survey", Kind: "survey"}
+func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (res agent.Result, report AgentReport, err error) {
+	report = AgentReport{Name: "survey", Kind: "survey"}
 	logger, err := artifacts.Logger("survey")
 	if err != nil {
 		report.Failed = true
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return agent.Result{}, report, err
 	}
-	_, release, err := acquireWorkerSlot(ctx, opts.Pool, slotRequest{lane: opts.lane, priority: priorityCritical, home: opts.checkpointEndpoint()})
+	liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, "survey", "survey", "", opts.checkpointEndpoint())
+	defer func() { liveWorker.Finish(err) }()
+	var release func()
+	_, release, err = acquireWorkerSlot(ctx, opts.Pool, slotRequest{lane: opts.lane, priority: priorityCritical, home: opts.checkpointEndpoint()})
 	if err != nil {
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
@@ -1376,6 +1414,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		return agent.Result{}, report, err
 	}
 	defer release()
+	liveWorker.SlotAcquired(opts.checkpointEndpoint(), false)
 	// Survey caps its own ContextWindow at half the real window so forked
 	// planner and direction reviewers inherit a compact prefix (<=45% of real
 	// window). Pass the unhalved model window to the summarizer and calibrate
@@ -1403,6 +1442,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(surveyEndpoint) },
 		IdleTimeout:                   opts.IdleTimeout,
 		Logger:                        logger,
+		OnLiveEvent:                   liveWorker.OnAgentEvent,
 		Resume:                        resume,
 		OnCheckpoint:                  onCheckpoint,
 	}
@@ -1410,7 +1450,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	if taskText == "" {
 		taskText = surveyTaskForOpts(common, opts, opts.checklists)
 	}
-	res, err := runAgent(ctx, opts.Client, cfg, surveyInitialParts(common, taskText))
+	res, err = runAgent(ctx, opts.Client, cfg, surveyInitialParts(common, taskText))
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
@@ -1423,15 +1463,18 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	return res, report, err
 }
 
-func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage), onFirstResponse func()) ([]Direction, *finding.Assessment, AgentReport, error) {
-	report := AgentReport{Name: "planner", Kind: "planner"}
+func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage), onFirstResponse func()) (directions []Direction, assessment *finding.Assessment, report AgentReport, err error) {
+	report = AgentReport{Name: "planner", Kind: "planner"}
 	logger, err := artifacts.Logger("planner")
 	if err != nil {
 		report.Failed = true
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, nil, report, err
 	}
-	_, release, err := acquireWorkerSlot(ctx, opts.Pool, slotRequest{lane: opts.lane, priority: priorityCritical, home: opts.checkpointEndpoint()})
+	liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, "planner", "planner", "", opts.checkpointEndpoint())
+	defer func() { liveWorker.Finish(err) }()
+	var release func()
+	_, release, err = acquireWorkerSlot(ctx, opts.Pool, slotRequest{lane: opts.lane, priority: priorityCritical, home: opts.checkpointEndpoint()})
 	if err != nil {
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
@@ -1442,6 +1485,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	}
 	defer release()
 	plannerEndpoint := opts.checkpointEndpoint()
+	liveWorker.SlotAcquired(plannerEndpoint, false)
 	resume, onCheckpoint := cp.agentHooks("planner", len(survey.Messages), plannerEndpoint)
 	cfg := agent.RunConfig{
 		Model:                         opts.Model,
@@ -1455,24 +1499,25 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(plannerEndpoint) },
 		IdleTimeout:                   opts.IdleTimeout,
 		Logger:                        logger,
+		OnLiveEvent:                   liveWorker.OnAgentEvent,
 		History:                       survey.Messages,
 		Resume:                        resume,
 		OnCheckpoint:                  onCheckpoint,
 		OnFirstResponse:               onFirstResponse,
 		Finish:                        directionsFinishFor(opts.Experiments.ReasoningFirst, logger),
 	}
-	res, err := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithOptions(opts.Input, common.changeHintsFor(opts.Input), opts.Language, opts.Experiments.ReasoningFirst)}})
+	res, runErr := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithOptions(opts.Input, common.changeHintsFor(opts.Input), opts.Language, opts.Experiments.ReasoningFirst)}})
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
-	if err != nil {
-		err = timeoutError(ctx, err, opts.Timeout)
+	if runErr != nil {
+		err = timeoutError(ctx, runErr, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
 		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, nil, report, err
 	}
-	directions, assessment, err := decodeDirectionsPlan(res.Raw)
+	directions, assessment, err = decodeDirectionsPlan(res.Raw)
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true
@@ -1545,12 +1590,15 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				fail(err)
 				return
 			}
+			liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, name, "reviewer", directionLabel, opts.checkpointEndpoint())
+			defer func() { liveWorker.Finish(outcomes[i].err) }()
 			slot, err := acquireAgentSlot(ctx, opts, cp, name, priorityFanout, true)
 			if err != nil {
 				fail(fmt.Errorf("direction %d: %w", k, err))
 				return
 			}
 			defer slot.release()
+			liveWorker.SlotAcquired(slot.Name, slot.spilled)
 			slot.report(&reports[i])
 			history := surveyHistoryFor(opts, common, survey, slot.Endpoint)
 			var resume *agent.TurnCheckpoint
@@ -1576,6 +1624,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				SearchCheckpointAfter:         searchCheckpointAfter,
 				IdleTimeout:                   slot.IdleTimeout,
 				Logger:                        logger,
+				OnLiveEvent:                   liveWorker.OnAgentEvent,
 				History:                       history,
 				Resume:                        resume,
 				OnCheckpoint:                  onCheckpoint,
@@ -1685,6 +1734,9 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			fail(err)
 			return
 		}
+		liveLabel := fmt.Sprintf("group %d (%d files)", group.Index, len(files))
+		liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, name, "reviewer", liveLabel, opts.checkpointEndpoint())
+		defer func() { liveWorker.Finish(outcomes[i].err) }()
 		priority, spill := priorityFanout, true
 		if pinned := cp.inProgressEndpoint(name); firstResponse != nil && (pinned == "" || pinned == opts.checkpointEndpoint()) {
 			priority, spill = priorityCritical, false
@@ -1695,6 +1747,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			return
 		}
 		defer slot.release()
+		liveWorker.SlotAcquired(slot.Name, slot.spilled)
 		slot.report(&reports[i])
 		groupEnv := env
 		if !common.FullDiff {
@@ -1726,6 +1779,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			SearchCheckpointAfter:         searchCheckpointAfter,
 			IdleTimeout:                   slot.IdleTimeout,
 			Logger:                        logger,
+			OnLiveEvent:                   liveWorker.OnAgentEvent,
 			Resume:                        resume,
 			OnCheckpoint:                  onCheckpoint,
 			OnFirstResponse:               firstResponse,

@@ -1174,6 +1174,47 @@ func (b *Book) SetTracked(k PRKey) error {
 	return t.commit()
 }
 
+const maxCoveredHeads = 64
+
+func (b *Book) RecordCoveredHead(k PRKey, head string) error {
+	head = strings.ToLower(strings.TrimSpace(head))
+	if head == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if existing, ok := b.docs[k]; ok && existing.Tracked && slices.Contains(existing.CoveredHeads, head) {
+		return nil
+	}
+	t := b.tx()
+	doc := t.doc(k)
+	doc.Tracked = true
+	if !slices.Contains(doc.CoveredHeads, head) {
+		doc.CoveredHeads = append(doc.CoveredHeads, head)
+		if len(doc.CoveredHeads) > maxCoveredHeads {
+			doc.CoveredHeads = doc.CoveredHeads[len(doc.CoveredHeads)-maxCoveredHeads:]
+		}
+	}
+	t.dirty[k] = true
+	return t.commit()
+}
+
+func (b *Book) CoveredHeads(k PRKey) map[string]bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	covered := map[string]bool{}
+	doc, ok := b.docs[k]
+	if !ok {
+		return covered
+	}
+	for _, h := range doc.CoveredHeads {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			covered[h] = true
+		}
+	}
+	return covered
+}
+
 func (b *Book) Facts(k PRKey) (tracked, hasPostedDraft bool, reviewedHeads map[string]bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

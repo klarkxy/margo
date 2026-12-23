@@ -31,6 +31,7 @@ type configForm struct {
 	IntensityIdx           int
 	InlineMinSeverityIdx   int
 	Concurrency            string
+	WorkerConcurrency      string
 	IdleTimeout            string
 	Timeout                string
 	MaxLines               string
@@ -204,6 +205,7 @@ func newConfigForm(cfg store.Config) configForm {
 		IntensityIdx:         indexOfStr(intensityValues, cfg.Intensity),
 		InlineMinSeverityIdx: indexOfStr(inlineSeverityValues, cfg.InlineMinSeverity),
 		Concurrency:          intToStr(cfg.Concurrency),
+		WorkerConcurrency:    intToStr(cfg.WorkerConcurrency),
 		IdleTimeout:          cfg.IdleTimeout,
 		Timeout:              cfg.Timeout,
 		MaxLines:             intToStr(cfg.MaxLines),
@@ -329,6 +331,10 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	if err != nil {
 		return store.Config{}, err
 	}
+	workerConcurrency, err := parseOptInt(f.WorkerConcurrency, "worker_concurrency")
+	if err != nil {
+		return store.Config{}, err
+	}
 	perHour, err := parseOptInt(f.LimitPerHour, "watch.limits.per_hour")
 	if err != nil {
 		return store.Config{}, err
@@ -362,6 +368,7 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 
 	cfg := f.reviewDraft(base)
 	cfg.Concurrency = concurrency
+	cfg.WorkerConcurrency = workerConcurrency
 	cfg.MaxLines = maxLines
 	if len(f.ModelConcurrencyInputs) > 0 {
 		for _, key := range slices.Sorted(maps.Keys(f.ModelConcurrencyInputs)) {
@@ -598,6 +605,21 @@ func (m *Model) JumpToLimits() {
 	m.cfgSubPage = ConfigSubPolling
 	m.lastSettingsSub = ConfigSubPolling
 	m.mu.Unlock()
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
+func (m *Model) JumpToLiveRuns() {
+	m.mu.Lock()
+	m.activePage = PageRuns
+	m.runsTab = runsLive
+	m.enqueueAdvOpen = false
+	m.compactDetail = false
+	m.notification = nil
+	m.batch.Open = false
+	m.mu.Unlock()
+	m.refreshLiveAsync()
 	if m.Redraw != nil {
 		m.Redraw()
 	}
@@ -1358,6 +1380,16 @@ func postableCounts(findings []finding.Finding, dropped map[string]bool) (kept, 
 func (m *Model) SetWindowVisible(visible bool) {
 	m.mu.Lock()
 	m.windowVisible = visible
+	if !visible {
+		m.stopWorkerStreamLocked()
+		m.stream.workerID = ""
+		m.stream.worker = nil
+		m.stream.entries = nil
+		m.stream.loading = false
+		m.stream.connected = false
+		m.stream.eof = false
+		m.stream.err = nil
+	}
 	m.mu.Unlock()
 }
 

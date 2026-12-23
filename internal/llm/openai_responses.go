@@ -132,6 +132,10 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			OutputIndex int             `json:"output_index"`
 			Item        json.RawMessage `json:"item"`
 			Response    struct {
+				Error *struct {
+					Type string `json:"type"`
+					Code any    `json:"code"`
+				} `json:"error"`
 				Usage *struct {
 					InputTokens        int `json:"input_tokens"`
 					OutputTokens       int `json:"output_tokens"`
@@ -143,6 +147,11 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 					} `json:"output_tokens_details"`
 				} `json:"usage"`
 			} `json:"response"`
+			Error *struct {
+				Type string `json:"type"`
+				Code any    `json:"code"`
+			} `json:"error"`
+			Code any `json:"code"`
 		}
 		if err := json.Unmarshal([]byte(msg.Data), &ev); err != nil {
 			return yield(Event{}, fmt.Errorf("decode openai responses stream event: %w", err))
@@ -213,7 +222,30 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			if summary == "" {
 				summary = ev.Type
 			}
-			yield(Event{}, fmt.Errorf("openai responses stream error: %s", summary))
+			errType, errCode := "", ""
+			if ev.Response.Error != nil {
+				errType = ev.Response.Error.Type
+				if ev.Response.Error.Code != nil {
+					errCode = fmt.Sprint(ev.Response.Error.Code)
+				}
+			}
+			if ev.Error != nil {
+				if errType == "" {
+					errType = ev.Error.Type
+				}
+				if errCode == "" && ev.Error.Code != nil {
+					errCode = fmt.Sprint(ev.Error.Code)
+				}
+			}
+			if errCode == "" && ev.Code != nil {
+				errCode = fmt.Sprint(ev.Code)
+			}
+			yield(Event{}, &StreamError{
+				Prefix:  "openai responses stream error",
+				Type:    errType,
+				Code:    errCode,
+				Summary: summary,
+			})
 			return false
 		}
 		return true

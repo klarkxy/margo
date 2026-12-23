@@ -3,8 +3,11 @@ package llm
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -70,7 +73,114 @@ func TestPoolValidateAndCandidateOrdering(t *testing.T) {
 	if !IsFailoverEligibleError(&TransportError{Err: errors.New("connection refused")}) {
 		t.Fatal("transport error should be failover-eligible")
 	}
+	if !IsFailoverEligibleError(&StreamError{Prefix: "openai responses stream error", Type: "server_error", Summary: "the reply ended before it was complete"}) {
+		t.Fatal("stream error should be failover-eligible")
+	}
 	if IsFailoverEligibleError(context.Canceled) || IsFailoverEligibleError(context.DeadlineExceeded) {
 		t.Fatal("context cancellation/deadline must not fail over")
 	}
 }
+
+func TestIsTransientError(t *testing.T) {
+	for _, err := range []error{
+		&HTTPError{StatusCode: 429, Body: "rate limit"},
+		&HTTPError{StatusCode: 500, Body: "internal"},
+		&HTTPError{StatusCode: 503, Body: "overloaded"},
+		&TransportError{Err: errors.New("reset")},
+		&StreamClosedError{},
+		&StreamIdleError{Idle: time.Second},
+		&StreamError{Code: "rate_limit_exceeded", Summary: "rate limit"},
+	} {
+		if !IsTransientError(err) {
+			t.Fatalf("expected transient error for %T (%v)", err, err)
+		}
+	}
+	for _, err := range []error{
+		nil,
+		context.Canceled,
+		context.DeadlineExceeded,
+		&HTTPError{StatusCode: 400, Body: "bad request"},
+		&HTTPError{StatusCode: 401, Body: "unauthorized"},
+		&HTTPError{StatusCode: 402, Body: "quota"},
+		&HTTPError{StatusCode: 403, Body: "forbidden"},
+		&HTTPError{StatusCode: 404, Body: "not found"},
+		&HTTPError{StatusCode: 422, Body: "unprocessable"},
+		&StreamError{Code: "invalid_request_error", Summary: "bad request"},
+		errors.New("other"),
+	} {
+		if IsTransientError(err) {
+			t.Fatalf("expected non-transient error for %T (%v)", err, err)
+		}
+	}
+}
+
+func TestParseRetryAfterAndHTTPPost(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name   string
+		header http.Header
+		want   time.Duration
+	}{
+		{name: "seconds", header: http.Header{"Retry-After": {"12"}}, want: 12 * time.Second},
+		{name: "zero seconds", header: http.Header{"Retry-After": {"0"}}, want: 0},
+		{name: "overflow seconds", header: http.Header{"Retry-After": {"99999999999999999999"}}, want: 0},
+		{name: "http date future", header: http.Header{"Retry-After": {now.Add(25 * time.Second).Format(http.TimeFormat)}}, want: 25 * time.Second},
+		{name: "http date past", header: http.Header{"Retry-After": {now.Add(-10 * time.Second).Format(http.TimeFormat)}}, want: 0},
+		{name: "invalid header", header: http.Header{"Retry-After": {"not-a-date"}}, want: 0},
+		{name: "retry-after-ms", header: http.Header{"Retry-After-Ms": {"2500"}}, want: 2500 * time.Millisecond},
+		{name: "retry-after takes precedence over ms", header: http.Header{"Retry-After": {"7"}, "Retry-After-Ms": {"2500"}}, want: 7 * time.Second},
+		{name: "zero retry-after falls back to ms", header: http.Header{"Retry-After": {"0"}, "Retry-After-Ms": {"300"}}, want: 300 * time.Millisecond},
+		{name: "invalid retry-after falls back to ms", header: http.Header{"Retry-After": {"soon"}, "Retry-After-Ms": {"300"}}, want: 300 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		if got := parseRetryAfter(tc.header, now); got != tc.want {
+			t.Fatalf("%s: parseRetryAfter = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("X-Test-Case") {
+		case "429":
+			w.Header().Set("Retry-After", "9")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"slow down"}}`))
+		default:
+			w.Header().Set("Retry-After", "9")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad request"}}`))
+		}
+	}))
+	defer srv.Close()
+
+	client := &Client{
+		Provider:   Provider{Name: "test", Protocol: ProtocolOpenAIChat, BaseURL: srv.URL + "/v1"},
+		HTTPClient: srv.Client(),
+	}
+	req429 := func(code string) error {
+		rt := srv.Client().Transport
+		client.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			r = r.Clone(r.Context())
+			r.Header.Set("X-Test-Case", code)
+			return rt.RoundTrip(r)
+		})}
+		for _, err := range client.Stream(context.Background(), Request{Model: "m1"}) {
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	var httpErr *HTTPError
+	if err := req429("429"); !errors.As(err, &httpErr) || httpErr.StatusCode != 429 || httpErr.RetryAfter != 9*time.Second {
+		t.Fatalf("429 err = %v (httpErr=%+v), want RetryAfter=9s", err, httpErr)
+	}
+	httpErr = nil
+	if err := req429("400"); !errors.As(err, &httpErr) || httpErr.StatusCode != 400 || httpErr.RetryAfter != 0 {
+		t.Fatalf("400 err = %v (httpErr=%+v), want RetryAfter=0", err, httpErr)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

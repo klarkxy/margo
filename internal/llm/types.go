@@ -193,3 +193,55 @@ type StreamIdleError struct{ Idle time.Duration }
 func (e *StreamIdleError) Error() string {
 	return fmt.Sprintf("model stream idle for %s", e.Idle)
 }
+
+type StreamError struct {
+	Prefix  string
+	Type    string
+	Code    string
+	Summary string
+}
+
+func (e *StreamError) Error() string {
+	prefix := e.Prefix
+	if prefix == "" {
+		prefix = "model stream error"
+	}
+	if e.Summary == "" {
+		return prefix
+	}
+	return prefix + ": " + e.Summary
+}
+
+func (e *StreamError) Retryable() bool {
+	if e == nil {
+		return false
+	}
+	for _, token := range []string{e.Code, e.Type} {
+		switch strings.ToLower(strings.TrimSpace(token)) {
+		case "invalid_request_error", "context_length_exceeded", "authentication_error",
+			"permission_error", "not_found_error", "invalid_api_key",
+			"insufficient_quota", "billing_hard_limit_reached", "model_not_found",
+			"bad_request", "content_policy_violation":
+			return false
+		case "server_error", "api_error", "overloaded_error", "internal_error",
+			"service_unavailable", "rate_limit_exceeded", "rate_limit_error", "rate_limit",
+			"timeout", "bad_gateway", "gateway_timeout", "stream_error",
+			"500", "502", "503", "504", "429":
+			return true
+		}
+	}
+	lower := strings.ToLower(e.Summary)
+	for _, marker := range []string{
+		"server_error",
+		"overloaded_error",
+		"rate_limit",
+		"service_unavailable",
+		"the reply ended before it was complete",
+		"temporarily unavailable",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}

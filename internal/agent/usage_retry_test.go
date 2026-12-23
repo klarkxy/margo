@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"iter"
+	"net/http"
 	"testing"
 	"time"
 
@@ -80,6 +82,104 @@ func TestRunAccumulatesUsageAcrossStreamRetries(t *testing.T) {
 		want := llm.Usage{UncachedInput: 200, CacheWrite: 40}
 		if res.Usage != want {
 			t.Fatalf("usage = %+v, want %+v", res.Usage, want)
+		}
+	})
+}
+
+func TestRetryDelayForRateLimitsAndJitter(t *testing.T) {
+	origBase, origRL, origMax, origJitter := retryBaseDelay, retryRateLimitBaseDelay, retryMaxDelay, retryJitter
+	t.Cleanup(func() {
+		retryBaseDelay = origBase
+		retryRateLimitBaseDelay = origRL
+		retryMaxDelay = origMax
+		retryJitter = origJitter
+	})
+	retryBaseDelay = 2 * time.Second
+	retryRateLimitBaseDelay = 5 * time.Second
+	retryMaxDelay = 60 * time.Second
+
+	// Zero jitter baseline.
+	retryJitter = func(time.Duration) time.Duration { return 0 }
+	if d, ok := retryDelayFor(&llm.HTTPError{StatusCode: http.StatusTooManyRequests, RetryAfter: 10 * time.Second}, 1); !ok || d != 10*time.Second {
+		t.Fatalf("429 Retry-After 10s (no jitter) = %v, %v", d, ok)
+	}
+	if d, ok := retryDelayFor(&llm.HTTPError{StatusCode: http.StatusTooManyRequests}, 1); !ok || d != 5*time.Second {
+		t.Fatalf("429 default attempt 1 = %v, %v, want 5s", d, ok)
+	}
+	if d, ok := retryDelayFor(&llm.HTTPError{StatusCode: http.StatusTooManyRequests}, 3); !ok || d != 20*time.Second {
+		t.Fatalf("429 default attempt 3 = %v, %v, want 20s", d, ok)
+	}
+	if d, ok := retryDelayFor(&llm.HTTPError{StatusCode: http.StatusServiceUnavailable}, 2); !ok || d != 4*time.Second {
+		t.Fatalf("503 attempt 2 = %v, %v, want 4s", d, ok)
+	}
+	if d, ok := retryDelayFor(&llm.HTTPError{StatusCode: http.StatusTooManyRequests, RetryAfter: 90 * time.Second}, 1); ok || d != 0 {
+		t.Fatalf("429 Retry-After > max must short-circuit, got %v, %v", d, ok)
+	}
+	if d, ok := retryDelayFor(&llm.HTTPError{StatusCode: http.StatusBadRequest}, 1); ok || d != 0 {
+		t.Fatalf("400 must not retry, got %v, %v", d, ok)
+	}
+
+	// Max jitter adds bounded positive offset without shrinking below Retry-After.
+	retryJitter = func(maxExtra time.Duration) time.Duration { return maxExtra }
+	if d, ok := retryDelayFor(&llm.HTTPError{StatusCode: http.StatusTooManyRequests, RetryAfter: 10 * time.Second}, 1); !ok || d != 12*time.Second {
+		t.Fatalf("429 Retry-After 10s (max jitter) = %v, %v, want 12s", d, ok)
+	}
+	if d, ok := retryDelayFor(&llm.HTTPError{StatusCode: http.StatusServiceUnavailable}, 2); !ok || d != 5*time.Second {
+		t.Fatalf("503 attempt 2 (max jitter) = %v, %v, want 5s", d, ok)
+	}
+}
+
+func TestCallWithRetriesShortCircuitsLongRetryAfterAndHonorsShortRetryAfter(t *testing.T) {
+	origMax, origJitter := retryMaxDelay, retryJitter
+	t.Cleanup(func() {
+		retryMaxDelay = origMax
+		retryJitter = origJitter
+	})
+	retryMaxDelay = 60 * time.Second
+	retryJitter = func(time.Duration) time.Duration { return 0 }
+
+	t.Run("long Retry-After fails immediately for upstream failover", func(t *testing.T) {
+		streamer := &retrySequenceStreamer{
+			attempts: []func(yield func(llm.Event, error) bool){
+				func(yield func(llm.Event, error) bool) {
+					yield(llm.Event{}, &llm.HTTPError{StatusCode: http.StatusTooManyRequests, RetryAfter: 5 * time.Minute, Body: "hourly quota"})
+				},
+			},
+		}
+		_, _, err := callWithRetries(context.Background(), streamer, llm.Request{Model: "m1"}, nil, nil, nil)
+		var httpErr *llm.HTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("err = %v, want 429 HTTPError", err)
+		}
+		if streamer.calls != 1 {
+			t.Fatalf("calls = %d, want 1 (must not sleep/retry on long Retry-After)", streamer.calls)
+		}
+	})
+
+	t.Run("short Retry-After waits and succeeds on next attempt", func(t *testing.T) {
+		streamer := &retrySequenceStreamer{
+			attempts: []func(yield func(llm.Event, error) bool){
+				func(yield func(llm.Event, error) bool) {
+					yield(llm.Event{}, &llm.HTTPError{StatusCode: http.StatusTooManyRequests, RetryAfter: 15 * time.Millisecond})
+				},
+				func(yield func(llm.Event, error) bool) {
+					if !yield(llm.Event{Kind: llm.EventTextDelta, Text: "ok"}, nil) {
+						return
+					}
+					yield(llm.Event{Kind: llm.EventDone, StopReason: "end_turn"}, nil)
+				},
+			},
+		}
+		start := time.Now()
+		events, _, err := callWithRetries(context.Background(), streamer, llm.Request{Model: "m1"}, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("callWithRetries failed: %v", err)
+		}
+		if streamer.calls != 2 || len(events) == 0 {
+			t.Fatalf("calls=%d events=%d, want 2 attempts and non-empty events", streamer.calls, len(events))
+		}
+		if elapsed := time.Since(start); elapsed < 10*time.Millisecond {
+			t.Fatalf("elapsed = %v, expected Retry-After wait", elapsed)
 		}
 	})
 }
