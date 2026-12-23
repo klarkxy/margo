@@ -549,7 +549,7 @@ func checkRepoWindow(t *testing.T, dir, name, lang string, mode, w, h int) {
 	click("pickerEditRoutes")
 	enterGuestPreview(t, m, v)
 	if w == 360 {
-		v.Scroll(float32(w)/2, float32(h)*0.7, 0, 160)
+		v.Scroll(float32(w)/2, float32(h)*0.7, 0, 220)
 		v.Frame()
 		v.Advance(100 * time.Millisecond)
 		v.Advance(time.Second)
