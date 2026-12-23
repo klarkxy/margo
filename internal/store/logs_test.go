@@ -196,24 +196,18 @@ func TestCleanupLogsRemovesOrphanCheckpointTmpFiles(t *testing.T) {
 	}
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	key := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	activeKey := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	liveCP := filepath.Join(cpDir, key+".json")
 	if err := os.WriteFile(liveCP, []byte(`{"outputs":{"liveout":{}}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	activeCP := filepath.Join(cpDir, activeKey+".json")
-	if err := os.WriteFile(activeCP, []byte(`{"outputs":{}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	referencedTmp := filepath.Join(cpDir, key+".liveout.tmp")
 	orphanOutputTmp := filepath.Join(cpDir, key+".deadout.tmp")
 	inFlightOutputTmp := filepath.Join(cpDir, key+".inflight.tmp")
-	activeCPOutputTmp := filepath.Join(cpDir, activeKey+".unflushed.tmp")
 	orphanNoCPTmp := filepath.Join(cpDir, "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210.stale.tmp")
 	dotAtomicTmp := filepath.Join(cpDir, "."+key+".abcdef123456.tmp")
 	freshDotTmp := filepath.Join(cpDir, "."+key+".999999999999.tmp")
 
-	for _, f := range []string{referencedTmp, orphanOutputTmp, inFlightOutputTmp, activeCPOutputTmp, orphanNoCPTmp, dotAtomicTmp, freshDotTmp} {
+	for _, f := range []string{referencedTmp, orphanOutputTmp, inFlightOutputTmp, orphanNoCPTmp, dotAtomicTmp, freshDotTmp} {
 		if err := os.WriteFile(f, []byte("tmp"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -222,7 +216,7 @@ func TestCleanupLogsRemovesOrphanCheckpointTmpFiles(t *testing.T) {
 	twoHoursAgo := now.Add(-2 * time.Hour)
 	thirtyMinsAgo := now.Add(-30 * time.Minute)
 	// Older than 4h output cutoff (well under 14-day KeepDays).
-	for _, f := range []string{liveCP, referencedTmp, orphanOutputTmp, activeCPOutputTmp, orphanNoCPTmp} {
+	for _, f := range []string{referencedTmp, orphanOutputTmp, orphanNoCPTmp} {
 		if err := os.Chtimes(f, fiveHoursAgo, fiveHoursAgo); err != nil {
 			t.Fatal(err)
 		}
@@ -233,7 +227,7 @@ func TestCleanupLogsRemovesOrphanCheckpointTmpFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, f := range []string{freshDotTmp, activeCP} {
+	for _, f := range []string{liveCP, freshDotTmp} {
 		if err := os.Chtimes(f, thirtyMinsAgo, thirtyMinsAgo); err != nil {
 			t.Fatal(err)
 		}
@@ -247,7 +241,7 @@ func TestCleanupLogsRemovesOrphanCheckpointTmpFiles(t *testing.T) {
 			t.Fatalf("expected orphan temp %s removed, stat err = %v", filepath.Base(removed), err)
 		}
 	}
-	for _, kept := range []string{liveCP, activeCP, referencedTmp, inFlightOutputTmp, activeCPOutputTmp, freshDotTmp} {
+	for _, kept := range []string{liveCP, referencedTmp, inFlightOutputTmp, freshDotTmp} {
 		if _, err := os.Stat(kept); err != nil {
 			t.Fatalf("expected %s retained, err = %v", filepath.Base(kept), err)
 		}

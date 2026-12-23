@@ -134,11 +134,7 @@ func cleanupCheckpoints(cache string, now, cutoff time.Time) {
 	}
 	dotTmpCutoff := now.Add(-orphanCheckpointTmpAge)
 	outputTmpCutoff := now.Add(-orphanOutputTmpAge)
-	type cpState struct {
-		ids    map[string]struct{}
-		active bool
-	}
-	live := make(map[string]cpState)
+	live := make(map[string]map[string]struct{})
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -170,28 +166,23 @@ func cleanupCheckpoints(cache string, now, cutoff time.Time) {
 			continue
 		}
 		// Non-dot <64-char-key>.<id>.tmp files are read_result output payloads
-		// that may be held in memory by a long-running review before its next
-		// checkpoint save. Only prune them once older than orphanOutputTmpAge
-		// (4h) AND neither referenced by a live checkpoint nor belonging to a
-		// recently updated checkpoint.
+		// that may be held in memory by an active review before its next
+		// checkpoint save. Only prune unreferenced payloads once older than
+		// orphanOutputTmpAge (4h, well past the review timeout).
 		if !info.ModTime().Before(outputTmpCutoff) {
 			continue
 		}
 		key, rest, ok := strings.Cut(name, ".")
 		if ok && len(key) == 64 && strings.HasSuffix(rest, ".tmp") {
-			st, seen := live[key]
+			ids, seen := live[key]
 			if !seen {
-				ids, active, err := checkpointOutputs(filepath.Join(cpRoot, key+".json"), cutoff, outputTmpCutoff)
+				ids, err = checkpointOutputs(filepath.Join(cpRoot, key+".json"), cutoff)
 				if err != nil {
 					continue
 				}
-				st = cpState{ids: ids, active: active}
-				live[key] = st
+				live[key] = ids
 			}
-			if st.active {
-				continue
-			}
-			if _, ok := st.ids[strings.TrimSuffix(rest, ".tmp")]; ok {
+			if _, ok := ids[strings.TrimSuffix(rest, ".tmp")]; ok {
 				continue
 			}
 		}
@@ -200,31 +191,28 @@ func cleanupCheckpoints(cache string, now, cutoff time.Time) {
 }
 
 // A saved result can predate the latest checkpoint that still refers to it.
-func checkpointOutputs(path string, cutoff, activeCutoff time.Time) (map[string]struct{}, bool, error) {
+func checkpointOutputs(path string, cutoff time.Time) (map[string]struct{}, error) {
 	stamp, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return nil, false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if !stamp.Mode().IsRegular() || (!cutoff.IsZero() && stamp.ModTime().Before(cutoff)) {
-		return nil, false, nil
-	}
-	if !stamp.ModTime().Before(activeCutoff) {
-		return nil, true, nil
+		return nil, nil
 	}
 	var cp struct {
 		Outputs map[string]struct{} `json:"outputs"`
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if err := json.Unmarshal(data, &cp); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return cp.Outputs, false, nil
+	return cp.Outputs, nil
 }
 
 func CleanupLogs(now time.Time, settings LogSettings) {
