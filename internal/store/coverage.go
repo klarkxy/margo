@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"slices"
 	"sort"
 
@@ -137,6 +138,13 @@ func CloneCoverageSummary(src *CoverageSummary) *CoverageSummary {
 		return nil
 	}
 	return src.Sanitized()
+}
+
+// MarshalJSON always serializes the sanitized copy so sensitive paths can never
+// leak through Metadata, Draft, DraftSummary, or any other JSON consumer.
+func (c CoverageSummary) MarshalJSON() ([]byte, error) {
+	type coverageSummaryAlias CoverageSummary
+	return json.Marshal(coverageSummaryAlias(*c.Sanitized()))
 }
 
 // Sanitized returns a deep copy of c with sensitive paths stripped from

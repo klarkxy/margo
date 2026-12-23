@@ -23,9 +23,10 @@ func TestCoverageInJSONMarkdownAndTerminal(t *testing.T) {
 			{Path: ".env", Classification: store.FailureTimeout, Reason: "secret"},
 		},
 	}
+	// Pass unsanitized cov directly to verify JSON marshaling itself strips sensitive paths.
 	meta := Metadata{
 		Model:    "gpt-5",
-		Coverage: store.CloneCoverageSummary(cov),
+		Coverage: cov,
 	}
 
 	raw, err := json.Marshal(meta)

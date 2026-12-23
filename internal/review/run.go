@@ -164,6 +164,22 @@ func (opts Options) checkpointEndpoint() string {
 
 var errEveryReviewerFailed = errors.New("every reviewer failed")
 
+type everyReviewerFailedError struct {
+	cause error
+}
+
+func (e *everyReviewerFailedError) Error() string {
+	return fmt.Sprintf("%s: %v", errEveryReviewerFailed.Error(), e.cause)
+}
+
+func (e *everyReviewerFailedError) Unwrap() error {
+	return e.cause
+}
+
+func (e *everyReviewerFailedError) Is(target error) bool {
+	return target == errEveryReviewerFailed
+}
+
 func Run(ctx context.Context, opts Options) (Result, error) {
 	result, err := runReview(ctx, opts)
 	if err == nil && opts.Discussions.Incomplete() {
@@ -1412,7 +1428,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 		compactReports = append(compactReports, reports[i])
 	}
 	if failed == len(directions) {
-		return outcomes, compactFailures, compactReports, fmt.Errorf("%w: %w", errEveryReviewerFailed, errors.Join(errs...))
+		return outcomes, compactFailures, compactReports, &everyReviewerFailedError{cause: errors.Join(errs...)}
 	}
 	return outcomes, compactFailures, compactReports, nil
 }
@@ -1596,7 +1612,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		compactReports = append(compactReports, reports[i])
 	}
 	if failed == len(groups) {
-		return outcomes, compactFailures, compactReports, fmt.Errorf("%w: %w", errEveryReviewerFailed, errors.Join(errs...))
+		return outcomes, compactFailures, compactReports, &everyReviewerFailedError{cause: errors.Join(errs...)}
 	}
 	return outcomes, compactFailures, compactReports, nil
 }

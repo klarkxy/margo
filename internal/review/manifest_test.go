@@ -1121,3 +1121,15 @@ func TestTruncatedGraceRoundReviewerIsNotMarkedComplete(t *testing.T) {
 		t.Fatalf("failed = %+v, want b.go(turn_limit)", m.Coverage.Failed)
 	}
 }
+
+func TestEveryReviewerFailedErrorDoesNotPolluteEndpointFailures(t *testing.T) {
+	overflowErr := &EndpointError{Endpoint: "overflow/m2", Err: &llm.HTTPError{StatusCode: 503, Body: "overloaded"}}
+	wrapped := &everyReviewerFailedError{cause: errors.Join(overflowErr)}
+	if !errors.Is(wrapped, errEveryReviewerFailed) {
+		t.Fatal("expected errors.Is(wrapped, errEveryReviewerFailed) == true")
+	}
+	failures := EndpointFailures(wrapped, "primary/m1")
+	if len(failures) != 1 || failures["overflow/m2"] == nil || failures["primary/m1"] != nil {
+		t.Fatalf("EndpointFailures = %+v, want only overflow/m2 (primary/m1 must not be polluted)", failures)
+	}
+}
