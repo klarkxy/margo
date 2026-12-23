@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -129,5 +131,65 @@ func TestLiveSnapshotAndWorkerStreamSSE(t *testing.T) {
 	}
 	if !sawDelta || !sawEOF {
 		t.Fatalf("stream missing expected events: sawDelta=%v sawEOF=%v", sawDelta, sawEOF)
+	}
+
+	// Slow subscriber whose channel overflows still receives terminal worker state + eof.
+	w2 := live.StartWorker("att-2", "o/r#8", "reviewer-d2", "reviewer", "2. Burst", "p/model-a")
+	w2.SlotAcquired("p/model-a", false)
+	w2.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTurnStart, Turn: 1})
+	// Block reading in callback until burst + Finish complete.
+	firstPacket := make(chan struct{})
+	releaseReader := make(chan struct{})
+	var finalPkt *review.LiveWorker
+	var gotEOF bool
+	burstDone := make(chan error, 1)
+	go func() {
+		var once bool
+		burstDone <- client.StreamWorker(ctx, "att-2:reviewer-d2", func(pkt review.LiveStreamPacket) {
+			if !once {
+				once = true
+				close(firstPacket)
+				<-releaseReader
+			}
+			if pkt.Worker != nil {
+				cp := *pkt.Worker
+				finalPkt = &cp
+			}
+			if pkt.Op == "eof" {
+				gotEOF = true
+			}
+		})
+	}()
+	select {
+	case <-firstPacket:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first burst packet")
+	}
+	for i := 0; i < 200; i++ {
+		w2.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventToolStart, Turn: 1, ToolID: "t", Tool: "read_files", ArgsSummary: "a.go"})
+	}
+	w2.Finish(errors.New("boom"))
+	close(releaseReader)
+	select {
+	case err := <-burstDone:
+		if err != nil {
+			t.Fatalf("burst StreamWorker returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for burst StreamWorker completion")
+	}
+	if !gotEOF || finalPkt == nil || finalPkt.State != review.WorkerFailed {
+		t.Fatalf("slow subscriber missed terminal state: gotEOF=%v final=%+v", gotEOF, finalPkt)
+	}
+
+	// Premature server close without eof packet returns io.ErrUnexpectedEOF.
+	truncated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"op\":\"worker\",\"worker\":{\"id\":\"x\"}}\n\n"))
+	}))
+	defer truncated.Close()
+	truncClient := NewClient(truncated.URL, "tok")
+	if err := truncClient.StreamWorker(ctx, "x", nil); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated stream err = %v, want io.ErrUnexpectedEOF", err)
 	}
 }

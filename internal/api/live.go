@@ -63,6 +63,9 @@ func (h *Handler) registerLive() {
 		}
 		countsByAttempt := map[string]*workerCounts{}
 		for _, worker := range workers {
+			if worker.State.Terminal() {
+				continue
+			}
 			c := countsByAttempt[worker.AttemptID]
 			if c == nil {
 				c = &workerCounts{}
@@ -71,7 +74,7 @@ func (h *Handler) registerLive() {
 			c.total++
 			if worker.State == review.WorkerQueued {
 				c.waiting++
-			} else if !worker.State.Terminal() {
+			} else {
 				c.active++
 			}
 		}
@@ -170,13 +173,27 @@ func (h *Handler) registerLive() {
 
 		keepalive := time.NewTicker(15 * time.Second)
 		defer keepalive.Stop()
+		var lastSentSeq uint64
+		if len(replay) > 0 {
+			lastSentSeq = replay[len(replay)-1].Seq
+		}
 		for {
 			select {
 			case <-r.Context().Done():
 				return
 			case pkt, open := <-ch:
 				if !open {
+					if finalSnap, finalEntry, ok := h.live.WorkerTerminal(workerID); ok {
+						if finalEntry != nil && finalEntry.Seq > lastSentSeq {
+							_ = send(review.LiveStreamPacket{Op: "add", Entry: finalEntry})
+						}
+						_ = send(review.LiveStreamPacket{Op: "worker", Worker: &finalSnap})
+						_ = send(review.LiveStreamPacket{Op: "eof", Worker: &finalSnap})
+					}
 					return
+				}
+				if pkt.Entry != nil && pkt.Entry.Seq > lastSentSeq {
+					lastSentSeq = pkt.Entry.Seq
 				}
 				if err := send(pkt); err != nil {
 					return
@@ -225,6 +242,7 @@ func (c *Client) StreamWorker(ctx context.Context, workerID string, onPacket fun
 	}
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	sawEOF := false
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data:") {
@@ -242,6 +260,7 @@ func (c *Client) StreamWorker(ctx context.Context, workerID string, onPacket fun
 			onPacket(pkt)
 		}
 		if pkt.Op == "eof" {
+			sawEOF = true
 			return nil
 		}
 	}
@@ -251,5 +270,11 @@ func (c *Client) StreamWorker(ctx context.Context, workerID string, onPacket fun
 		}
 		return err
 	}
-	return ctx.Err()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !sawEOF {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }

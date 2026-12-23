@@ -837,7 +837,7 @@ func runCompactionCall(ctx context.Context, client Streamer, cfg RunConfig, snap
 		IdleTimeout: cfg.IdleTimeout,
 	}
 
-	events, retryUsage, err := callWithRetries(ctx, client, req, nil, nil)
+	events, retryUsage, err := callWithRetries(ctx, client, req, nil, nil, nil)
 	totalUsage := retryUsage
 	if err != nil {
 		return compactionCallResult{usage: totalUsage}, fmt.Errorf("context compaction: %w", err)

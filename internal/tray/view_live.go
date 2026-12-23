@@ -337,16 +337,20 @@ func (m *Model) openLiveAttemptDetail(pr api.LivePR, attempts []engine.AttemptVi
 
 func (m *Model) liveWorkersSection(c *ui.Context, workers []review.LiveWorker, activeStreamID string) {
 	pal := pal(c)
-	var shown []review.LiveWorker
+	var active, recent []review.LiveWorker
 	for _, w := range workers {
 		if m.liveFilterPR != "" && !strings.EqualFold(w.PR, m.liveFilterPR) {
 			continue
 		}
-		shown = append(shown, w)
+		if w.State.Terminal() {
+			recent = append(recent, w)
+		} else {
+			active = append(active, w)
+		}
 	}
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
-			uiSectionHeader(c, m.Text("liveActiveWorkersTitle"), fmt.Sprint(len(shown)))
+			uiSectionHeader(c, m.Text("liveActiveWorkersTitle"), fmt.Sprint(len(active)))
 			if m.liveFilterPR != "" {
 				uiBadge(c, fmt.Sprintf(m.Text("liveFilteredByPR"), m.liveFilterPR), toneAccent)
 				if uiButtonSmall(c, m.Text("liveFilterPRClear"), btnQuiet).Clicked() {
@@ -354,16 +358,24 @@ func (m *Model) liveWorkersSection(c *ui.Context, workers []review.LiveWorker, a
 				}
 			}
 		})
-		if len(shown) == 0 {
+		if len(active) == 0 {
 			ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Draw(func(p *ui.Painter, r ui.Rect) {
 				drawPanel(p, r, pal.Surface, pal.Border)
 			}).Children(func() {
 				ui.Text(c, m.Text("liveNoActiveWorkers")).FontSize(12.5).TextColor(pal.TextMuted)
 			})
-			return
+		} else {
+			for _, w := range active {
+				m.liveWorkerRow(c, w, true, w.ID == activeStreamID)
+			}
 		}
-		for _, w := range shown {
-			m.liveWorkerRow(c, w, true, w.ID == activeStreamID)
+		if len(recent) > 0 {
+			ui.Column(c).FillWidth().Padding(6, 0, 0, 0).Gap(8).Children(func() {
+				uiSectionHeader(c, m.Text("liveRecentWorkersTitle"), fmt.Sprint(len(recent)))
+				for _, w := range recent {
+					m.liveWorkerRow(c, w, true, w.ID == activeStreamID)
+				}
+			})
 		}
 	})
 }
@@ -444,16 +456,31 @@ func (m *Model) liveWorkerRow(c *ui.Context, w review.LiveWorker, showPR bool, s
 func (m *Model) jobLiveWorkers(c *ui.Context, attempt engine.AttemptView) {
 	workers := m.liveWorkersForAttempt(attempt.ID)
 	stream := m.workerStreamSnapshot()
-	if len(workers) == 0 && (!attemptRunning(attempt) || stream.workerID == "") {
+	streamBelongs := stream.worker != nil && stream.worker.AttemptID == attempt.ID
+	running := attemptRunning(attempt)
+	if !running && !streamBelongs {
 		return
 	}
-	streamBelongs := stream.worker != nil && stream.worker.AttemptID == attempt.ID
+	var active, finished []review.LiveWorker
+	for _, w := range workers {
+		if w.State.Terminal() {
+			finished = append(finished, w)
+		} else {
+			active = append(active, w)
+		}
+	}
+	if len(active) == 0 && len(finished) == 0 && !streamBelongs {
+		return
+	}
 	jobPanel(c, m.Text("liveAttemptWorkers"), func() {
-		if len(workers) == 0 {
+		if len(active) == 0 && len(finished) == 0 {
 			ui.Text(c, m.Text("liveNoActiveWorkers")).FontSize(12).TextColor(pal(c).TextMuted)
 		} else {
 			ui.Column(c).FillWidth().Gap(8).Children(func() {
-				for _, w := range workers {
+				for _, w := range active {
+					m.liveWorkerRow(c, w, false, stream.workerID == w.ID)
+				}
+				for _, w := range finished {
 					m.liveWorkerRow(c, w, false, stream.workerID == w.ID)
 				}
 			})

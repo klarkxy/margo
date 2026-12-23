@@ -259,6 +259,82 @@ func TestLiveAPINotFoundDegradesGracefully(t *testing.T) {
 	if fc.liveCalls != before {
 		t.Fatalf("expected subsequent refreshes to skip unsupported /api/live, calls %d -> %d", before, fc.liveCalls)
 	}
+
+	// Upgrading/restarting daemon clears liveUnsupported and resumes polling /api/live.
+	fc.liveErr = nil
+	fc.status.Version = "v2-upgraded"
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, stillUnsupported := m.liveSnapshot(); stillUnsupported {
+		t.Fatal("expected daemon upgrade to clear liveUnsupported")
+	}
+	if fc.liveCalls <= before {
+		t.Fatalf("expected upgraded daemon refresh to query /api/live, calls=%d", fc.liveCalls)
+	}
+}
+
+func TestJumpToLiveRunsClearsOverlaysAndTabSwitchClosesStream(t *testing.T) {
+	fc, _ := liveTestFixture()
+	fc.status.Language = "en"
+	m := NewModel(fc)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an open notification and batch overlay before clicking Live shortcut.
+	m.mu.Lock()
+	m.notification = &notificationDetail{repo: "klarkxy/margo", number: 154}
+	m.batch.Open = true
+	m.mu.Unlock()
+
+	m.JumpToLiveRuns()
+	if m.ActivePage() != PageRuns || m.runsTab != runsLive || m.notificationView() != nil || m.batchSnapshot().Open {
+		t.Fatalf("JumpToLiveRuns left overlay open: page=%d tab=%d notif=%v batch=%v",
+			m.ActivePage(), m.runsTab, m.notificationView(), m.batchSnapshot().Open)
+	}
+
+	// Opening stream on Live tab and switching to Queue tab closes the stream immediately.
+	m.openWorkerStream(fc.liveSnap.Workers[0])
+	v := ui.NewTester(m.View, 1180, 760)
+	v.Frame()
+	if err := v.Click(m.Text("runsTabQueue")); err != nil {
+		t.Fatalf("click Queue tab: %v", err)
+	}
+	v.Frame()
+	if sv := m.workerStreamSnapshot(); sv.workerID != "" {
+		t.Fatalf("switching Runs tab should close active stream, got workerID=%q", sv.workerID)
+	}
+}
+
+func TestLiveWorkersSectionSeparatesTerminalWorkersFromActive(t *testing.T) {
+	fc, now := liveTestFixture()
+	fc.status.Language = "en"
+	fc.liveSnap.Workers = append(fc.liveSnap.Workers, review.LiveWorker{
+		ID:         "att-101:survey",
+		AttemptID:  "att-101",
+		PR:         "klarkxy/margo#154",
+		Name:       "survey",
+		Kind:       "survey",
+		State:      review.WorkerDone,
+		Model:      "provider/deepseek-v4.1-flash",
+		StartedAt:  now.Add(-45 * time.Second),
+		UpdatedAt:  now.Add(-35 * time.Second),
+		FinishedAt: now.Add(-35 * time.Second),
+	})
+	m := NewModel(fc)
+	m.SetWindowVisible(true)
+	m.navigate(navRuns)
+	m.runsTab = runsLive
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	v := ui.NewTester(m.View, 1180, 760)
+	v.Frame()
+	if !v.HasText(m.Text("liveActiveWorkersTitle")) || !v.HasText(m.Text("liveRecentWorkersTitle")) {
+		t.Fatalf("expected separate active and recent worker sections: %q", v.Texts())
+	}
 }
 
 func TestWorkbenchShotsLiveRuntime(t *testing.T) {

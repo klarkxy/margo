@@ -330,6 +330,7 @@ func (m *Model) sectionTabs(c *ui.Context) {
 		prev := m.runsTab
 		m.secondaryTabs(c, "runs-sections", &m.runsTab, []string{m.Text("runsTabQueue"), m.Text("runsTabLive")})
 		if m.runsTab != prev {
+			m.closeWorkerStream()
 			if m.runsTab == runsLive {
 				m.setManualReviewOpen(false)
 				m.refreshLiveAsync()

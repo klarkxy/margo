@@ -33,15 +33,16 @@ type poolWaiter struct {
 }
 
 type WorkerPool struct {
-	mu        sync.Mutex
-	limit     int
-	idleLimit int
-	keyFor    func(endpoint string) string
-	limitFor  func(endpoint string) int
-	inUse     map[string]int
-	total     int
-	waiters   []*poolWaiter
-	seq       uint64
+	mu             sync.Mutex
+	limit          int
+	idleLimit      int
+	defaultBuckets []string
+	keyFor         func(endpoint string) string
+	limitFor       func(endpoint string) int
+	inUse          map[string]int
+	total          int
+	waiters        []*poolWaiter
+	seq            uint64
 }
 
 func NewWorkerPool(limit int) *WorkerPool {
@@ -57,6 +58,12 @@ func (p *WorkerPool) SetModelPolicy(keyFor func(endpoint string) string, limitFo
 	p.limitFor = limitFor
 	p.idleLimit = max(0, idleLimit)
 	p.wakeLocked()
+	p.mu.Unlock()
+}
+
+func (p *WorkerPool) SetDefaultBuckets(buckets []string) {
+	p.mu.Lock()
+	p.defaultBuckets = append([]string(nil), buckets...)
 	p.mu.Unlock()
 }
 
@@ -246,6 +253,11 @@ func (p *WorkerPool) Limit() int {
 	for _, w := range p.waiters {
 		add(p.bucketLocked(w.req.home))
 	}
+	if p.anyDefaultBucketSeenLocked(seen) {
+		for _, db := range p.defaultBuckets {
+			add(p.bucketLocked(db))
+		}
+	}
 	if total == 0 {
 		if p.idleLimit > 0 {
 			return p.idleLimit
@@ -272,6 +284,15 @@ type PoolSnapshot struct {
 	Buckets []PoolBucketSnapshot `json:"buckets,omitempty"`
 }
 
+func (p *WorkerPool) anyDefaultBucketSeenLocked(seen map[string]bool) bool {
+	for _, db := range p.defaultBuckets {
+		if seen[p.bucketLocked(db)] {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *WorkerPool) Snapshot() PoolSnapshot {
 	if p == nil {
 		return PoolSnapshot{}
@@ -279,7 +300,9 @@ func (p *WorkerPool) Snapshot() PoolSnapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	byBucket := map[string]*PoolBucketSnapshot{}
+	seen := map[string]bool{}
 	ensure := func(bucket string) *PoolBucketSnapshot {
+		seen[bucket] = true
 		if b, ok := byBucket[bucket]; ok {
 			return b
 		}
@@ -301,6 +324,11 @@ func (p *WorkerPool) Snapshot() PoolSnapshot {
 		bucket := p.bucketLocked(w.req.home)
 		b := ensure(bucket)
 		b.Waiting++
+	}
+	if p.anyDefaultBucketSeenLocked(seen) {
+		for _, db := range p.defaultBuckets {
+			ensure(p.bucketLocked(db))
+		}
 	}
 	buckets := make([]PoolBucketSnapshot, 0, len(byBucket))
 	totalLimit := 0

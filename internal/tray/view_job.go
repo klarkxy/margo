@@ -25,6 +25,9 @@ func (m *Model) openJob(attempt engine.AttemptView) {
 		m.mu.Unlock()
 	}
 	m.setManualReviewOpen(false)
+	if sv := m.workerStreamSnapshot(); sv.worker != nil && sv.worker.AttemptID != attempt.ID {
+		m.closeWorkerStream()
+	}
 	m.selectedAttempt = attempt
 	m.compactDetail = true
 	if m.Redraw != nil {

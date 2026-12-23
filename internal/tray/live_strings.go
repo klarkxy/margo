@@ -17,6 +17,7 @@ func init() {
 		"liveActivePRsTitle":     {"运行中的 PR", "Running PRs", "実行中の PR"},
 		"liveNoActivePRs":        {"当前没有正在运行的 PR。", "No pull requests are currently running.", "現在実行中の PR はありません。"},
 		"liveActiveWorkersTitle": {"运行中的 Workers", "Active workers", "稼働中のワーカー"},
+		"liveRecentWorkersTitle": {"最近结束的 Workers", "Recently finished", "直近に終了"},
 		"liveNoActiveWorkers":    {"当前没有活跃或排队的 Worker。", "No active or queued workers.", "稼働中または待機中のワーカーはありません。"},
 		"liveAttemptWorkers":     {"执行中的 Workers", "Workers", "ワーカー"},
 		"liveWorkerSummary":      {"%d 运行 · %d 等槽位", "%d active · %d waiting", "%d 稼働 · %d 待機"},

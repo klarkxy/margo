@@ -13,6 +13,7 @@ type LiveEventKind string
 
 const (
 	LiveEventTurnStart      LiveEventKind = "turn_start"
+	LiveEventTurnRetry      LiveEventKind = "turn_retry"
 	LiveEventReasoningDelta LiveEventKind = "reasoning_delta"
 	LiveEventTextDelta      LiveEventKind = "text_delta"
 	LiveEventToolStart      LiveEventKind = "tool_start"

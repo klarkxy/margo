@@ -609,6 +609,8 @@ func (m *Model) JumpToLiveRuns() {
 	m.runsTab = runsLive
 	m.enqueueAdvOpen = false
 	m.compactDetail = false
+	m.notification = nil
+	m.batch.Open = false
 	m.mu.Unlock()
 	m.refreshLiveAsync()
 	if m.Redraw != nil {

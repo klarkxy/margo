@@ -138,3 +138,75 @@ func TestLiveTrackerLifecycleCoalescingAndReplay(t *testing.T) {
 		t.Fatalf("failed snap = %+v", s2)
 	}
 }
+
+func TestWorkerPoolSnapshotIncludesIdleOverflowPoolMembers(t *testing.T) {
+	pool := NewWorkerPool(8)
+	pool.SetModelPolicy(
+		func(ep string) string { return ep },
+		func(string) int { return 8 },
+		16,
+	)
+	pool.SetDefaultBuckets([]string{"p1/m1", "p2/m2"})
+
+	lane := &poolLane{}
+	ep, err := pool.acquire(context.Background(), slotRequest{lane: lane, home: "p1/m1"})
+	if err != nil || ep != "p1/m1" {
+		t.Fatalf("acquire = %q, %v", ep, err)
+	}
+	defer pool.release(lane, ep)
+
+	snap := pool.Snapshot()
+	if snap.Active != 1 || snap.Limit != 16 || len(snap.Buckets) != 2 {
+		t.Fatalf("overflow pool snapshot = %+v, want active=1 limit=16 buckets=2", snap)
+	}
+	if snap.Buckets[0].Model != "p1/m1" || snap.Buckets[0].Active != 1 || snap.Buckets[1].Model != "p2/m2" || snap.Buckets[1].Active != 0 {
+		t.Fatalf("unexpected buckets = %+v", snap.Buckets)
+	}
+	if pool.Limit() != 16 {
+		t.Fatalf("pool.Limit() = %d, want 16", pool.Limit())
+	}
+}
+
+func TestLiveTrackerChunksLargeDeltasAndClearsRetryTail(t *testing.T) {
+	tracker := NewLiveTracker()
+	w := tracker.StartWorker("att-1", "o/r#1", "survey", "survey", "", "p/m1")
+	w.SlotAcquired("p/m1", false)
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTurnStart, Turn: 1})
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: "partial failed output"})
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTurnRetry, Turn: 1, Error: "stream closed"})
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: "clean retry output"})
+
+	_, replay, _, unsub, ok := tracker.Subscribe("att-1:survey")
+	if !ok {
+		t.Fatal("expected subscribe to succeed")
+	}
+	unsub()
+	for _, entry := range replay {
+		if entry.Kind == "text" && entry.Text == "partial failed output" {
+			t.Fatalf("retry should have discarded failed attempt tail: %+v", replay)
+		}
+	}
+
+	// Huge single delta (>64KB) must be split into bounded UTF-8 chunks and trimmed to <=64KB.
+	huge := ""
+	for i := 0; i < 40000; i++ {
+		huge += "中" // 3 bytes each => 120,000 bytes
+	}
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: huge})
+	_, replay2, _, unsub2, ok := tracker.Subscribe("att-1:survey")
+	if !ok {
+		t.Fatal("expected subscribe to succeed")
+	}
+	unsub2()
+	totalBytes := 0
+	for _, entry := range replay2 {
+		if len(entry.Text) > liveSingleEntryMaxBytes {
+			t.Fatalf("entry len %d exceeds single entry cap %d", len(entry.Text), liveSingleEntryMaxBytes)
+		}
+		totalBytes += len(entry.Text)
+	}
+	if totalBytes > liveWorkerMaxBytes {
+		t.Fatalf("total buffered bytes %d exceeds cap %d", totalBytes, liveWorkerMaxBytes)
+	}
+	w.Finish(nil)
+}

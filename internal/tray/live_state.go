@@ -17,14 +17,6 @@ const (
 	streamRedrawInterval = 120 * time.Millisecond
 )
 
-type liveReader interface {
-	Live(ctx context.Context) (api.LiveSnapshot, error)
-}
-
-type liveStreamer interface {
-	StreamWorker(ctx context.Context, workerID string, onPacket func(review.LiveStreamPacket)) error
-}
-
 type workerStreamState struct {
 	workerID    string
 	worker      *review.LiveWorker
@@ -81,14 +73,10 @@ func (m *Model) liveWorkersForAttempt(attemptID string) []review.LiveWorker {
 }
 
 func (m *Model) refreshLiveAsync() {
-	reader, ok := m.client.(liveReader)
-	if !ok {
-		return
-	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
 		defer cancel()
-		snap, err := reader.Live(ctx)
+		snap, err := m.client.Live(ctx)
 		m.mu.Lock()
 		if isNotFoundAPIError(err) {
 			m.liveUnsupported = true
@@ -138,7 +126,6 @@ func (m *Model) setStreamStepsOnly(stepsOnly bool) {
 }
 
 func (m *Model) openWorkerStream(worker review.LiveWorker) {
-	streamer, ok := m.client.(liveStreamer)
 	m.mu.Lock()
 	m.stopWorkerStreamLocked()
 	m.stream.gen++
@@ -151,16 +138,6 @@ func (m *Model) openWorkerStream(worker review.LiveWorker) {
 	m.stream.connected = false
 	m.stream.eof = false
 	m.stream.err = nil
-	if !ok {
-		m.stream.loading = false
-		m.stream.err = errors.New(m.Text("liveStreamUnsupported"))
-		redraw := m.Redraw
-		m.mu.Unlock()
-		if redraw != nil {
-			redraw()
-		}
-		return
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.stream.cancel = cancel
 	m.stream.loading = true
@@ -171,7 +148,7 @@ func (m *Model) openWorkerStream(worker review.LiveWorker) {
 	}
 
 	go func() {
-		err := streamer.StreamWorker(ctx, worker.ID, func(pkt review.LiveStreamPacket) {
+		err := m.client.StreamWorker(ctx, worker.ID, func(pkt review.LiveStreamPacket) {
 			m.applyWorkerStreamPacket(gen, pkt)
 		})
 		m.mu.Lock()

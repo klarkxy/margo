@@ -17,6 +17,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -75,6 +76,8 @@ type Client interface {
 	SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error)
 	Metrics(ctx context.Context) (api.Metrics, error)
 	Perf(ctx context.Context) (perf.Snapshot, error)
+	Live(ctx context.Context) (api.LiveSnapshot, error)
+	StreamWorker(ctx context.Context, workerID string, onPacket func(review.LiveStreamPacket)) error
 	Providers(ctx context.Context) ([]api.ProviderStatus, error)
 	SetProviderKey(ctx context.Context, name, key string) (api.ProviderStatus, error)
 	DeleteProviderKey(ctx context.Context, name string) (api.ProviderStatus, error)
@@ -550,6 +553,10 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	refreshID := m.rediscovery.RefreshID
 	fetchConfig := fetchDetails || m.configConnectionErr != nil
 	fetchPerf := m.windowVisible && m.activePage == PageTelemetry
+	serviceChanged := !m.online || status.Version != m.status.Version || status.APIVersion != m.status.APIVersion
+	if serviceChanged && m.liveUnsupported {
+		m.liveUnsupported = false
+	}
 	fetchLive := m.windowVisible && (m.activePage == PageRuns || m.activePage == PageTelemetry) && !m.liveUnsupported
 	m.mu.Unlock()
 	var attempts []engine.AttemptView
@@ -605,13 +612,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		})
 	}
 	if fetchLive {
-		if reader, ok := m.client.(liveReader); ok {
-			reads.Go(func() {
-				liveSnap, liveErr = refreshRead(ctx, reader.Live)
-			})
-		} else {
-			fetchLive = false
-		}
+		reads.Go(func() {
+			liveSnap, liveErr = refreshRead(ctx, m.client.Live)
+		})
 	}
 	reads.Wait()
 
@@ -860,6 +863,7 @@ func (m *Model) setOffline(err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.online = false
+	m.liveUnsupported = false
 	m.discovery = discoveryRead{err: err}
 	m.rediscovery = api.WatchRefresh{}
 	if !errors.Is(err, api.ErrNotRunning) || m.lastErr == nil {

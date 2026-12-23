@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
@@ -75,6 +76,7 @@ const (
 	liveWorkerMaxEvents     = 250
 	liveWorkerMaxBytes      = 64 << 10
 	liveDeltaBlockMaxBytes  = 2048
+	liveSingleEntryMaxBytes = 4096
 	liveFinishedRetention   = 90 * time.Second
 	liveMaxFinishedRetained = 32
 	liveSubscriberBuffer    = 128
@@ -127,7 +129,43 @@ func (r *liveWorkerRecord) trimLocked() {
 	}
 }
 
+func clampUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func splitUTF8Chunks(s string, maxBytes int) []string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return []string{s}
+	}
+	var chunks []string
+	for len(s) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		if cut == 0 {
+			_, cut = utf8.DecodeRuneInString(s)
+		}
+		chunks = append(chunks, s[:cut])
+		s = s[cut:]
+	}
+	if len(s) > 0 {
+		chunks = append(chunks, s)
+	}
+	return chunks
+}
+
 func (r *liveWorkerRecord) addEntryLocked(entry LiveStreamEntry) {
+	if len(entry.Text) > liveSingleEntryMaxBytes {
+		entry.Text = clampUTF8Bytes(entry.Text, liveSingleEntryMaxBytes-3) + "..."
+	}
 	r.nextSeq++
 	entry.Seq = r.nextSeq
 	r.meta.EventCount = r.nextSeq
@@ -142,30 +180,46 @@ func (r *liveWorkerRecord) appendDeltaLocked(kind string, turn int, delta string
 	if delta == "" {
 		return
 	}
-	if n := len(r.entries); n > 0 {
-		last := &r.entries[n-1]
-		if last.Kind == kind && last.Turn == turn && len(last.Text)+len(delta) <= liveDeltaBlockMaxBytes {
-			last.Text += delta
-			last.At = at
-			r.totalBytes += len(delta)
-			r.trimLocked()
-			e := LiveStreamEntry{
-				Seq:  last.Seq,
-				At:   at,
-				Kind: kind,
-				Turn: turn,
-				Text: delta,
+	for _, chunk := range splitUTF8Chunks(delta, liveDeltaBlockMaxBytes) {
+		if n := len(r.entries); n > 0 {
+			last := &r.entries[n-1]
+			if last.Kind == kind && last.Turn == turn && len(last.Text)+len(chunk) <= liveDeltaBlockMaxBytes {
+				last.Text += chunk
+				last.At = at
+				r.totalBytes += len(chunk)
+				r.trimLocked()
+				e := LiveStreamEntry{
+					Seq:  last.Seq,
+					At:   at,
+					Kind: kind,
+					Turn: turn,
+					Text: chunk,
+				}
+				r.broadcastLocked(LiveStreamPacket{Op: "append", Entry: &e})
+				continue
 			}
-			r.broadcastLocked(LiveStreamPacket{Op: "append", Entry: &e})
-			return
+		}
+		r.addEntryLocked(LiveStreamEntry{
+			At:   at,
+			Kind: kind,
+			Turn: turn,
+			Text: chunk,
+		})
+	}
+}
+
+func (r *liveWorkerRecord) discardTurnStreamTailLocked(turn int) {
+	for len(r.entries) > 0 {
+		last := r.entries[len(r.entries)-1]
+		if last.Turn != turn || (last.Kind != "reasoning" && last.Kind != "text") {
+			break
+		}
+		r.entries = r.entries[:len(r.entries)-1]
+		r.totalBytes -= len(last.Text) + len(last.ArgsSummary)
+		if r.totalBytes < 0 {
+			r.totalBytes = 0
 		}
 	}
-	r.addEntryLocked(LiveStreamEntry{
-		At:   at,
-		Kind: kind,
-		Turn: turn,
-		Text: delta,
-	})
 }
 
 type LiveTracker struct {
@@ -293,6 +347,21 @@ func (h *LiveWorkerHandle) OnAgentEvent(ev agent.LiveEvent) {
 			At:   now,
 			Kind: "turn_start",
 			Turn: ev.Turn,
+		})
+	case agent.LiveEventTurnRetry:
+		rec.discardTurnStreamTailLocked(ev.Turn)
+		rec.meta.State = WorkerThinking
+		msg := fmt.Sprintf("retrying turn %d", ev.Turn)
+		if ev.Error != "" {
+			msg += ": " + ev.Error
+		}
+		rec.meta.LastActivity = msg
+		metaChanged = true
+		rec.addEntryLocked(LiveStreamEntry{
+			At:   now,
+			Kind: "status",
+			Turn: ev.Turn,
+			Text: msg,
 		})
 	case agent.LiveEventReasoningDelta:
 		if rec.meta.State != WorkerThinking {
@@ -536,4 +605,28 @@ func (t *LiveTracker) Subscribe(workerID string) (LiveWorker, []LiveStreamEntry,
 		})
 	}
 	return snap, replay, ch, unsub, true
+}
+
+// WorkerTerminal returns the current snapshot and final stream entry (if any)
+// for a worker so an SSE handler can always emit a complete terminal eof even
+// when a slow subscriber's channel overflowed.
+func (t *LiveTracker) WorkerTerminal(workerID string) (LiveWorker, *LiveStreamEntry, bool) {
+	if t == nil {
+		return LiveWorker{}, nil, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	rec, ok := t.workers[workerID]
+	if !ok {
+		return LiveWorker{}, nil, false
+	}
+	snap := rec.snapshotLocked()
+	var last *LiveStreamEntry
+	if n := len(rec.entries); n > 0 {
+		e := rec.entries[n-1]
+		if e.Kind == "done" || e.Kind == "error" {
+			last = &e
+		}
+	}
+	return snap, last, true
 }
