@@ -529,11 +529,13 @@ func parseGrepArgs(raw json.RawMessage) (grepOptions, []string, error) {
 }
 
 type grepEntry struct {
-	binary bool
-	path   string
-	line   int
-	text   string
-	match  bool
+	binary   bool
+	path     string
+	line     int
+	column   int
+	matchLen int
+	text     string
+	match    bool
 }
 
 type grepUnit struct {
@@ -673,6 +675,9 @@ func parseGrepLine(raw string, known map[string]bool) (grepEntry, bool, bool) {
 		if sep != ':' && sep != '-' {
 			continue
 		}
+		if i == 0 {
+			continue
+		}
 		j := i + 1
 		for j < len(raw) && raw[j] >= '0' && raw[j] <= '9' {
 			j++
@@ -681,10 +686,29 @@ func parseGrepLine(raw string, known map[string]bool) (grepEntry, bool, bool) {
 			continue
 		}
 		num, err := strconv.Atoi(raw[i+1 : j])
-		if err != nil {
+		if err != nil || num < 1 {
 			continue
 		}
-		candidates = append(candidates, grepEntry{path: raw[:i], line: num, text: raw[j+1:], match: sep == ':'})
+		if sep == '-' {
+			candidates = append(candidates, grepEntry{path: raw[:i], line: num, text: raw[j+1:], match: false})
+			continue
+		}
+		k := j + 1
+		for k < len(raw) && raw[k] >= '0' && raw[k] <= '9' {
+			k++
+		}
+		if k == j+1 || k >= len(raw) || raw[k] != ':' {
+			continue
+		}
+		col, err := strconv.Atoi(raw[j+1 : k])
+		if err != nil || col < 1 {
+			continue
+		}
+		text := raw[k+1:]
+		if col-1 > len(text) {
+			continue
+		}
+		candidates = append(candidates, grepEntry{path: raw[:i], line: num, column: col, text: text, match: true})
 	}
 	if len(candidates) == 0 {
 		return grepEntry{}, false, false
@@ -817,19 +841,38 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 		offset = total
 	}
 	head := notesText(notes)
+	if total == 0 {
+		header := grepContentHeader(0, 0, 0, 0)
+		hint := grepNoMatchHint(o)
+		if len(head)+len(header)+1+len(hint) <= limit {
+			return head + header + "\n" + hint
+		}
+		return head + header + "\n"
+	}
 	page := units[offset:]
 	if len(page) > o.maxResults {
 		page = page[:o.maxResults]
 	}
+	page, excerpted := windowGrepPage(page)
 	sizes := make([]int, len(page))
 	for i := range page {
 		for _, e := range page[i].entries {
 			sizes[i] += len(e.path) + len(strconv.Itoa(e.line)) + len(e.text) + 3 // two separators and a newline
 		}
 	}
+	hintFor := func(n int) string {
+		var suffix string
+		for i := 0; i < n; i++ {
+			if excerpted[i] {
+				suffix = grepSnippetNote
+				break
+			}
+		}
+		return suffix + grepContentHint(offset, offset+n, total)
+	}
 	shown := fitItems(sizes, head,
 		func(n int) string { return grepContentHeader(total, len(files), n, offset) },
-		func(n int) string { return grepContentHint(offset, offset+n, total) },
+		hintFor,
 		limit)
 	if shown == 0 && len(page) > 0 {
 		u := page[0]
@@ -839,7 +882,7 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 		return head + header + "\n" + renderOversizeGrepUnit(u, offset, total, budget) + hint
 	}
 	header := grepContentHeader(total, len(files), shown, offset)
-	hint := grepContentHint(offset, offset+shown, total)
+	hint := hintFor(shown)
 	return head + header + "\n" + compactGrepPage(page[:shown]) + hint
 }
 
@@ -910,6 +953,10 @@ func renderGrepMatch(u grepUnit, budget int) string {
 			return cutText(prefix, budget)
 		}
 		room := budget - len(prefix) - 1
+		if e.column > 0 {
+			snippet, _, _ := centerGrepSnippet(e.text, e.column, e.matchLen, room)
+			return prefix + snippet + "\n"
+		}
 		return prefix + cutText(e.text, room) + "\n"
 	}
 	return ""
@@ -949,6 +996,14 @@ func renderGrepFiles(o grepOptions, files []string, notes []string, limit int) s
 		offset = total
 	}
 	head := notesText(notes)
+	if total == 0 {
+		header := grepFilesHeader(0, 0, 0)
+		hint := grepNoMatchHint(o)
+		if len(head)+len(header)+1+len(hint) <= limit {
+			return head + header + "\n" + hint
+		}
+		return head + header + "\n"
+	}
 	page := files[offset:]
 	if len(page) > o.maxResults {
 		page = page[:o.maxResults]
@@ -1000,6 +1055,14 @@ func renderGrepCount(o grepOptions, counts []pathCount, notes []string, limit in
 		offset = len(counts)
 	}
 	head := notesText(notes)
+	if len(counts) == 0 {
+		header := grepCountHeader(0, 0, 0, 0)
+		hint := grepNoMatchHint(o)
+		if len(head)+len(header)+1+len(hint) <= limit {
+			return head + header + "\n" + hint
+		}
+		return head + header + "\n"
+	}
 	page := counts[offset:]
 	if len(page) > o.maxResults {
 		page = page[:o.maxResults]

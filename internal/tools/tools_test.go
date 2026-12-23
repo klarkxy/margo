@@ -950,7 +950,7 @@ func TestGrepKeepsAMatchThatDoesNotFit(t *testing.T) {
 	writeFile(t, dir, "f.txt", "needle "+strings.Repeat("x", 30000)+"\nordinary needle\n")
 	gitRun(t, dir, "add", "-A")
 	gitRun(t, dir, "commit", "-m", "initial")
-	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true, OutputCap: 300}
 	out, err := env.grep(context.Background(), json.RawMessage(`{"pattern":"needle"}`))
 	if err != nil {
 		t.Fatal(err)

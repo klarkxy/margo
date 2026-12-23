@@ -113,3 +113,91 @@ func TestHTTPErrorKeepsBraceLeadingSummary(t *testing.T) {
 		t.Fatalf("HTTPError dropped sanitized summary: %q", got)
 	}
 }
+
+func TestSanitizeErrorTextStripsControlCharsBeforeRedaction(t *testing.T) {
+	cases := []struct {
+		name   string
+		input  string
+		leaked []string
+	}{
+		{
+			name:   "nul byte inside bearer token",
+			input:  "auth failed: Bearer AAA\x00BBB",
+			leaked: []string{"AAA", "BBB", "\x00"},
+		},
+		{
+			name:   "c0 bell and del inside basic token",
+			input:  "auth failed: Basic sec\x07ret\x7fToken99",
+			leaked: []string{"sec", "ret", "Token99", "\x07", "\x7f"},
+		},
+		{
+			name:   "c1 utf8 control runes inside api key prefix",
+			input:  "invalid key sk-123456\u00807890\u009fabcdef",
+			leaked: []string{"sk-123456", "7890", "abcdef", "\u0080", "\u009f"},
+		},
+		{
+			name:   "raw invalid c1 byte inside bearer token",
+			input:  "header: Bearer AAA\x80BBB\x9fCCC",
+			leaked: []string{"AAA", "BBB", "CCC", "\x80", "\x9f"},
+		},
+		{
+			name:   "ansi csi escape inside bearer token",
+			input:  "header: Bearer AAA\x1b[31mBBB\x1b[0m",
+			leaked: []string{"AAA", "BBB", "\x1b"},
+		},
+		{
+			name:   "nul byte inside header secret value",
+			input:  "x-api-key: top\x00secret\x0bvalue\nkeep this readable message",
+			leaked: []string{"top", "secret", "value", "\x00", "\x0b"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeErrorText(tc.input)
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Fatalf("expected [REDACTED] in %q", got)
+			}
+			for _, bad := range tc.leaked {
+				if strings.Contains(got, bad) {
+					t.Fatalf("sanitized text leaked %q in %q", bad, got)
+				}
+			}
+		})
+	}
+}
+
+func TestSanitizeErrorTextWithSecretsNeutralizesControlCharsFirst(t *testing.T) {
+	got := SanitizeErrorTextWithSecrets("upstream rejected key my\x00custom\u0085secret", "mycustomsecret")
+	if strings.Contains(got, "my") && strings.Contains(got, "secret") {
+		t.Fatalf("explicit secret with control bytes leaked: %q", got)
+	}
+	if !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("expected redaction marker in %q", got)
+	}
+
+	jsonBody := `{"error":{"type":"auth_error","message":"bad token Bearer AAA\u0000BBB\u001b[31mCCC"}}`
+	gotBody := SanitizeErrorBodyWithSecrets(jsonBody)
+	if strings.Contains(gotBody, "AAA") || strings.Contains(gotBody, "BBB") || strings.Contains(gotBody, "CCC") {
+		t.Fatalf("JSON error body leaked control-split token: %q", gotBody)
+	}
+	if !strings.Contains(gotBody, "auth_error") || !strings.Contains(gotBody, "[REDACTED]") {
+		t.Fatalf("unexpected sanitized JSON error: %q", gotBody)
+	}
+}
+
+func TestStripControlCharsPreservesNormalWhitespaceAndUTF8(t *testing.T) {
+	in := "line 1\tcol 2\nline 2\r\n中文错误\x00\x07\x1b[31m\u0080\u009f!"
+	got := stripControlChars(in)
+	want := "line 1\tcol 2\nline 2\r\n中文错误!"
+	if got != want {
+		t.Fatalf("stripControlChars(%q) = %q, want %q", in, got, want)
+	}
+	// Multi-line error preserves readable non-secret text on subsequent lines.
+	sanitized := SanitizeErrorText("x-api-key: sec\x00ret123\n中文提示\tok")
+	if strings.Contains(sanitized, "sec") || strings.Contains(sanitized, "ret123") {
+		t.Fatalf("leaked secret: %q", sanitized)
+	}
+	if !strings.Contains(sanitized, "中文提示 ok") {
+		t.Fatalf("lost readable UTF-8 text after newline: %q", sanitized)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const maxSanitizedErrorRunes = 256
@@ -18,7 +19,49 @@ var (
 	tokenPrefixRe  = regexp.MustCompile(`\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,}|ghu_[A-Za-z0-9]{12,}|ghs_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AIza[A-Za-z0-9_-]{16,})\b`)
 	urlUserInfoRe  = regexp.MustCompile(`(https?://)[^/\s@]+@`)
 	querySecretRe  = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|key|token|access[_-]?token|refresh[_-]?token|client[_-]?secret)=)([^&\s,;}\]#]+)`)
+	ansiCSIRe      = regexp.MustCompile(`(?:\x1b\[|\x{009b})[0-9;?]*[ -/]*[@-~]`)
 )
+
+// stripControlChars removes ANSI CSI escapes and C0/C1/DEL control bytes before
+// secret redaction so injected control bytes (e.g. "Bearer AAA\x00BBB") cannot
+// split tokens and evade regexes. Normal whitespace controls (\t, \n, \r) and
+// valid UTF-8 characters are preserved so line/token boundaries stay intact.
+func stripControlChars(s string) string {
+	if s == "" {
+		return ""
+	}
+	if strings.ContainsAny(s, "\x1b\u009b") {
+		s = ansiCSIRe.ReplaceAllString(s, "")
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			raw := s[i]
+			i++
+			// Drop stray raw C1 control bytes (0x80..0x9f); replace other
+			// invalid UTF-8 bytes with the replacement rune.
+			if raw >= 0x80 && raw <= 0x9f {
+				continue
+			}
+			b.WriteRune(utf8.RuneError)
+			continue
+		}
+		i += size
+		switch {
+		case r == '\t' || r == '\n' || r == '\r':
+			b.WriteRune(r)
+		case r == '\u2028' || r == '\u2029':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 func SanitizeErrorBody(raw string) string {
 	return SanitizeErrorBodyWithSecrets(raw)
@@ -53,11 +96,16 @@ func SanitizeErrorBodyWithSecrets(raw string, secrets ...string) string {
 }
 
 func SanitizeErrorTextWithSecrets(s string, secrets ...string) string {
+	s = stripControlChars(s)
 	s = redactExplicitSecrets(s, secrets...)
-	return SanitizeErrorText(s)
+	return sanitizePreparedErrorText(s)
 }
 
 func SanitizeErrorText(s string) string {
+	return sanitizePreparedErrorText(stripControlChars(s))
+}
+
+func sanitizePreparedErrorText(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""

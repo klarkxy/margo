@@ -16,6 +16,7 @@ const (
 	StatusDeleted  Status = "deleted"
 	StatusModified Status = "modified"
 	StatusRenamed  Status = "renamed"
+	StatusCopied   Status = "copied"
 )
 
 type LineKind byte
@@ -100,10 +101,31 @@ func Parse(data []byte) (*Set, error) {
 			return nil, fmt.Errorf("parse diff section starting at line %d: %w", start+1, err)
 		}
 		if f != nil {
-			s.Files = append(s.Files, f)
+			if n := len(s.Files); n > 0 && canMergeTypeChange(s.Files[n-1], f) {
+				mergeTypeChange(s.Files[n-1], f)
+			} else {
+				s.Files = append(s.Files, f)
+			}
 		}
 	}
 	return s, nil
+}
+
+func canMergeTypeChange(prev, curr *File) bool {
+	return prev.Status == StatusDeleted &&
+		curr.Status == StatusAdded &&
+		prev.Path != "" &&
+		prev.Path == curr.Path &&
+		prev.OldPath == "" &&
+		curr.OldPath == ""
+}
+
+func mergeTypeChange(dst, added *File) {
+	dst.Status = StatusModified
+	dst.Added += added.Added
+	dst.Deleted += added.Deleted
+	dst.Binary = dst.Binary || added.Binary
+	dst.Hunks = append(dst.Hunks, added.Hunks...)
 }
 
 func parseFile(lines []string) (*File, error) {
@@ -191,20 +213,38 @@ func parseFile(lines []string) (*File, error) {
 			f.Status = StatusRenamed
 			continue
 		}
+		if strings.HasPrefix(line, "copy from ") {
+			f.OldPath = decodeGitPath(strings.TrimPrefix(line, "copy from "))
+			f.Status = StatusCopied
+			continue
+		}
+		if strings.HasPrefix(line, "copy to ") {
+			f.Path = decodeGitPath(strings.TrimPrefix(line, "copy to "))
+			f.Status = StatusCopied
+			continue
+		}
 		if strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, "GIT binary patch") {
 			f.Binary = true
 			continue
 		}
 		if strings.HasPrefix(line, "--- ") {
 			p := parseFileHeaderPath(strings.TrimPrefix(line, "--- "))
-			if p != "/dev/null" {
+			if p == "/dev/null" {
+				if f.Status == StatusModified {
+					f.Status = StatusAdded
+				}
+			} else {
 				oldPath = strings.TrimPrefix(p, "a/")
 			}
 			continue
 		}
 		if strings.HasPrefix(line, "+++ ") {
 			p := parseFileHeaderPath(strings.TrimPrefix(line, "+++ "))
-			if p != "/dev/null" {
+			if p == "/dev/null" {
+				if f.Status == StatusModified {
+					f.Status = StatusDeleted
+				}
+			} else {
 				newPath = strings.TrimPrefix(p, "b/")
 			}
 			continue
@@ -221,7 +261,7 @@ func parseFile(lines []string) (*File, error) {
 			f.Path = newPath
 		}
 	}
-	if f.OldPath == "" && f.Status == StatusRenamed {
+	if f.OldPath == "" && (f.Status == StatusRenamed || f.Status == StatusCopied) {
 		f.OldPath = oldPath
 	}
 	if f.Status == "" {
@@ -327,10 +367,14 @@ func (s *Set) Excluded() []*File {
 func (f *File) ChangedLines() int { return f.Added + f.Deleted }
 
 func (f *File) DisplayStatus() string {
-	if f.Status == StatusRenamed {
+	switch f.Status {
+	case StatusRenamed:
 		return "renamed from " + f.OldPath
+	case StatusCopied:
+		return "copied from " + f.OldPath
+	default:
+		return string(f.Status)
 	}
-	return string(f.Status)
 }
 
 func IsBinaryData(data []byte) bool {

@@ -227,3 +227,112 @@ func TestNumberedDeletedFile(t *testing.T) {
 		t.Fatalf("deleted file rendered hunks: %q", got)
 	}
 }
+
+func TestParseCopyHeaders(t *testing.T) {
+	patch := "diff --git a/src.go b/dst.go\n" +
+		"similarity index 92%\n" +
+		"copy from src.go\n" +
+		"copy to dst.go\n" +
+		"index 1111111..2222222 100644\n" +
+		"--- a/src.go\n" +
+		"+++ b/dst.go\n" +
+		"@@ -1,2 +1,3 @@\n" +
+		" package p\n" +
+		"+var copied = true\n" +
+		" func f() {}\n" +
+		"diff --git \"a/dir/old \\t file.txt\" \"b/dir/new \\n file.txt\"\n" +
+		"similarity index 100%\n" +
+		"copy from \"dir/old \\t file.txt\"\n" +
+		"copy to \"dir/new \\n file.txt\"\n"
+	set, err := Parse([]byte(patch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(set.Files) != 2 {
+		t.Fatalf("got %d files, want 2", len(set.Files))
+	}
+	f0 := set.Files[0]
+	if f0.Status != StatusCopied || f0.OldPath != "src.go" || f0.Path != "dst.go" || f0.Added != 1 || f0.Deleted != 0 {
+		t.Fatalf("unexpected edited copy: %#v", f0)
+	}
+	if f0.DisplayStatus() != "copied from src.go" {
+		t.Fatalf("DisplayStatus = %q", f0.DisplayStatus())
+	}
+	if !strings.Contains(NumberedFile(f0, nil), "=== dst.go (copied from src.go, +1 -0) ===") {
+		t.Fatalf("unexpected NumberedFile header:\n%s", NumberedFile(f0, nil))
+	}
+	f1 := set.Files[1]
+	if f1.Status != StatusCopied || f1.OldPath != "dir/old \t file.txt" || f1.Path != "dir/new \n file.txt" {
+		t.Fatalf("unexpected quoted copy: %#v", f1)
+	}
+}
+
+func TestParseMergesTypeChangeDeleteAddPairs(t *testing.T) {
+	patch := "diff --git a/link.txt b/link.txt\n" +
+		"deleted file mode 100644\n" +
+		"index 1111111..0000000\n" +
+		"--- a/link.txt\n" +
+		"+++ /dev/null\n" +
+		"@@ -1,2 +0,0 @@\n" +
+		"-old one\n" +
+		"-old two\n" +
+		"diff --git a/link.txt b/link.txt\n" +
+		"new file mode 120000\n" +
+		"index 0000000..2222222\n" +
+		"--- /dev/null\n" +
+		"+++ b/link.txt\n" +
+		"@@ -0,0 +1 @@\n" +
+		"+target/file.txt\n" +
+		"\\ No newline at end of file\n" +
+		"diff --git a/regular.txt b/regular.txt\n" +
+		"deleted file mode 120000\n" +
+		"index 3333333..0000000\n" +
+		"--- a/regular.txt\n" +
+		"+++ /dev/null\n" +
+		"@@ -1 +0,0 @@\n" +
+		"-old/target\n" +
+		"diff --git a/regular.txt b/regular.txt\n" +
+		"new file mode 100644\n" +
+		"index 0000000..4444444\n" +
+		"--- /dev/null\n" +
+		"+++ b/regular.txt\n" +
+		"@@ -0,0 +1,2 @@\n" +
+		"+new one\n" +
+		"+new two\n" +
+		"diff --git a/gone.txt b/gone.txt\n" +
+		"deleted file mode 100644\n" +
+		"--- a/gone.txt\n" +
+		"+++ /dev/null\n" +
+		"@@ -1 +0,0 @@\n" +
+		"-bye\n" +
+		"diff --git a/other.txt b/other.txt\n" +
+		"new file mode 100644\n" +
+		"--- /dev/null\n" +
+		"+++ b/other.txt\n" +
+		"@@ -0,0 +1 @@\n" +
+		"+hi\n"
+	set, err := Parse([]byte(patch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(set.Files) != 4 {
+		t.Fatalf("got %d files, want 4: %#v", len(set.Files), set.Files)
+	}
+	link := set.Files[0]
+	if link.Path != "link.txt" || link.Status != StatusModified || link.Deleted != 2 || link.Added != 1 || len(link.Hunks) != 2 {
+		t.Fatalf("file->symlink merge wrong: %#v", link)
+	}
+	if link.Hunks[1].Lines[0].HeadLine != 1 || link.Hunks[1].Lines[0].Text != "target/file.txt" {
+		t.Fatalf("merged head hunk wrong: %#v", link.Hunks[1])
+	}
+	reg := set.Files[1]
+	if reg.Path != "regular.txt" || reg.Status != StatusModified || reg.Deleted != 1 || reg.Added != 2 || len(reg.Hunks) != 2 {
+		t.Fatalf("symlink->file merge wrong: %#v", reg)
+	}
+	if set.Files[2].Path != "gone.txt" || set.Files[2].Status != StatusDeleted {
+		t.Fatalf("unrelated delete altered: %#v", set.Files[2])
+	}
+	if set.Files[3].Path != "other.txt" || set.Files[3].Status != StatusAdded {
+		t.Fatalf("unrelated add altered: %#v", set.Files[3])
+	}
+}
