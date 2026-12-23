@@ -216,7 +216,7 @@ func SanitizeAssessmentDirection(raw string) string {
 }
 
 func SanitizeAssessmentSummaryText(raw string) string {
-	return sanitizeAssessmentText(raw, true, false)
+	return sanitizeAssessmentText(raw, false, false)
 }
 
 func SanitizeAssessmentDirectionText(raw string) string {

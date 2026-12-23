@@ -211,6 +211,9 @@ func TestMarkdownAndAssessmentTerminalIncludeAssessment(t *testing.T) {
 	if !strings.Contains(multiTerm, "Summary:\n  - Scope: touches `internal/sink`.\n  - Gap: no E2E test.\n") {
 		t.Fatalf("AssessmentTerminal multi-line summary mismatch:\n%s", multiTerm)
 	}
+	if got := SanitizeAssessmentSummaryText("- Scope: touches `internal/sink`.\n- Gap: no E2E test."); got != "Scope: touches `internal/sink`. Gap: no E2E test." {
+		t.Fatalf("SanitizeAssessmentSummaryText should stay single-line for compact UI callers, got %q", got)
+	}
 }
 
 func TestAssessmentSanitizerEdgeCases(t *testing.T) {
