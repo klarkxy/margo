@@ -60,15 +60,15 @@ type Status struct {
 		DayTokenLimit int64            `json:"day_token_limit"`
 		RepoDayTokens map[string]int64 `json:"repo_day_tokens,omitempty"`
 	} `json:"watch"`
-	RepoAccess       []gh.RepoAccess `json:"repo_access"`
-	WatchedRepos     []string        `json:"watched_repos"`
+	RepoAccess       []gh.RepoAccess      `json:"repo_access"`
+	WatchedRepos     []string             `json:"watched_repos"`
 	Concurrency      int                  `json:"concurrency"`
 	Running          int                  `json:"running"`
 	Ready            int                  `json:"ready"`
 	Workers          *review.PoolSnapshot `json:"workers,omitempty"`
 	BreakerOpenUntil *time.Time           `json:"breaker_open_until,omitempty"`
-	Attempts         map[string]int  `json:"attempts"`
-	Publish          map[string]int  `json:"publish"`
+	Attempts         map[string]int       `json:"attempts"`
+	Publish          map[string]int       `json:"publish"`
 }
 
 const (

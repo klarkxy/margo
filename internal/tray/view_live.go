@@ -229,7 +229,7 @@ func (m *Model) liveCapacityRow(c *ui.Context, prRunning, prLimit, prReady int, 
 							if b.Limit > 0 {
 								ratio = float32(b.Active) / float32(b.Limit)
 							}
-							ui.Row(c).Key("bucket:"+b.Model).FillWidth().Gap(8).AlignItems(ui.Center).Tooltip(b.Model).Children(func() {
+							ui.Row(c).Key("bucket:" + b.Model).FillWidth().Gap(8).AlignItems(ui.Center).Tooltip(b.Model).Children(func() {
 								ui.Text(c, shortModelName(b.Model)).FontSize(12).TextColor(pal.Text).
 									Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 								uiMeter(c, ratio, 56, 5)
@@ -561,7 +561,7 @@ func (m *Model) workerStreamPanel(c *ui.Context, stream workerStreamView, fullPa
 		})
 
 		// Scrollable event stream
-		ui.Scroll(c).Key("worker-stream:"+stream.workerID).Grow(1).MinHeight(0).Background(pal.SurfaceMuted).Children(func() {
+		ui.Scroll(c).Key("worker-stream:" + stream.workerID).Grow(1).MinHeight(0).Background(pal.SurfaceMuted).Children(func() {
 			ui.Column(c).FillWidth().Padding(12, 14, 16, 14).Gap(8).Children(func() {
 				if stream.err != nil {
 					ui.Text(c, firstLine(stream.err.Error())).FontSize(12.5).Bold().TextColor(pal.Danger)
