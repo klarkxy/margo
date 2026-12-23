@@ -28,7 +28,7 @@ type Request struct {
 	Inputs json.RawMessage `json:"inputs,omitempty"`
 }
 
-var readNames = []string{"grep", "find_files", "read_file", "read_base_file", "read_files", "file_stats", "git_log", "blame"}
+var readNames = []string{"grep", "find_files", "read_file", "read_base_file", "read_files", "read_diff", "file_stats", "git_log", "blame"}
 
 func IsReadTool(name string) bool { return slices.Contains(readNames, name) }
 

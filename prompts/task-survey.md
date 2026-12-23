@@ -2,6 +2,8 @@
 
 Before anyone reviews this change, you build a shared understanding of it. Several reviewers will continue from this conversation, each checking the change from a different direction, so everything you read and write here is what they start from.
 
+{{CHANGE_HINTS}}
+
 Find out the facts:
 
 - What the change sets out to do, as stated in the pull request description, linked issues, commit messages, comments, and documentation.

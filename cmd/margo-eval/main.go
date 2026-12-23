@@ -490,8 +490,12 @@ func writeReports(dir string, report Report) error {
 	for _, a := range report.Agents {
 		calls, _ := json.Marshal(a.Stats.ToolCalls)
 		reminders := ""
-		if a.Stats.LimitReminderFired {
-			reminders += "limit "
+		if a.Stats.LimitReminderFired || a.Stats.StopReason != "" {
+			if a.Stats.StopReason != "" {
+				reminders += "limit(" + string(a.Stats.StopReason) + ") "
+			} else {
+				reminders += "limit "
+			}
 		}
 		fmt.Fprintf(&b, "| %s | %s | %d | %d | %s | %d | %s | %v | %s |\n", a.Name, a.Kind, a.Group, a.Stats.Turns, escapeCell(string(calls)), a.Findings, reminders, a.Failed, escapeCell(a.Error))
 	}

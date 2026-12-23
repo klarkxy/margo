@@ -22,11 +22,20 @@ const (
 )
 
 type CommonPrompts struct {
-	System     string
-	Repository string
-	Change     string
-	FullDiff   bool
-	DiffBytes  int
+	System        string
+	Repository    string
+	Change        string
+	FullDiff      bool
+	DiffBytes     int
+	ChangeHints   string
+	hintsComputed bool
+}
+
+func (c CommonPrompts) changeHintsFor(input *source.ReviewInput) string {
+	if c.hintsComputed {
+		return c.ChangeHints
+	}
+	return renderChangeHints(input)
 }
 
 func template(name string) string {
@@ -91,7 +100,15 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 		"DIFF":               diffText,
 		"KNOWN_FINDINGS":     renderKnownFindings(input.Known),
 	})
-	return CommonPrompts{System: system, Repository: repo, Change: change, FullDiff: fullInL2, DiffBytes: len(full)}
+	return CommonPrompts{
+		System:        system,
+		Repository:    repo,
+		Change:        change,
+		FullDiff:      fullInL2,
+		DiffBytes:     len(full),
+		ChangeHints:   renderChangeHints(input),
+		hintsComputed: true,
+	}
 }
 
 // Use structured hunks only. A PR description or source line can imitate
@@ -436,36 +453,94 @@ func splitPath(p string) []string {
 	return strings.Split(strings.Trim(p, "/"), "/")
 }
 
-func SurveyTask(language string) string {
-	return surveyTask(language, "")
-}
-
-func SurveyTaskForInput(input *source.ReviewInput, language string) string {
-	resolver := NewChecklistResolver(input, false)
-	return surveyTask(language, resolver.RenderSurveySection(reviewedPaths(input), DefaultChecklistByteCap))
-}
-
-func surveyTaskForOpts(opts Options) string {
-	if opts.Input == nil {
-		return SurveyTask(opts.Language)
+func SurveyTask(input *source.ReviewInput, language string) string {
+	var checklists string
+	if input != nil {
+		checklists = NewChecklistResolver(input, false).RenderSurveySection(reviewedPaths(input), DefaultChecklistByteCap)
 	}
-	resolver := NewChecklistResolver(opts.Input, opts.DisableBuiltInChecklists)
-	return surveyTask(opts.Language, resolver.RenderSurveySection(reviewedPaths(opts.Input), effectiveChecklistByteCap(opts.ChecklistByteCap)))
+	return surveyTask(renderChangeHints(input), checklists, language)
 }
 
-func surveyTask(language, checklistsSection string) string {
+func surveyTaskForOpts(common CommonPrompts, opts Options) string {
+	hints := common.changeHintsFor(opts.Input)
+	var checklists string
+	if opts.Input != nil {
+		resolver := NewChecklistResolver(opts.Input, opts.DisableBuiltInChecklists)
+		checklists = resolver.RenderSurveySection(reviewedPaths(opts.Input), effectiveChecklistByteCap(opts.ChecklistByteCap))
+	}
+	return surveyTask(hints, checklists, opts.Language)
+}
+
+func surveyTask(hints, checklistsSection, language string) string {
 	return collapseBlankLines(render(template("task-survey.md"), map[string]string{
 		"LANGUAGE":           languageName(language),
+		"CHANGE_HINTS":       hints,
 		"CHECKLISTS_SECTION": checklistsSection,
 	}))
 }
 
 func PlanTask(input *source.ReviewInput, language string) string {
-	return render(template("task-plan.md"), map[string]string{
+	return planTaskWithHints(input, renderChangeHints(input), language)
+}
+
+func planTaskWithHints(input *source.ReviewInput, hints, language string) string {
+	return collapseBlankLines(render(template("task-plan.md"), map[string]string{
 		"LANGUAGE":                languageName(language),
 		"CHANGE_SCALE":            changeScale(input),
+		"CHANGE_HINTS":            hints,
 		"ASSESSMENT_INSTRUCTIONS": assessmentInstructions(language),
+	}))
+}
+
+func renderChangeHints(input *source.ReviewInput) string {
+	if input == nil || input.Diff == nil {
+		return ""
+	}
+	return plan.ChangeHints(input.Diff.Reviewed(), plan.DefaultHintMaxBytes)
+}
+
+func reviewGroups(files []*diff.File, common CommonPrompts, maxGroups int) (kept, dropped []plan.Group) {
+	return reviewGroupsWithChecklists(files, common, maxGroups, defaultChecklistResolver(), DefaultChecklistByteCap)
+}
+
+func reviewGroupsWithChecklists(files []*diff.File, common CommonPrompts, maxGroups int, resolver *ChecklistResolver, byteCap int) (kept, dropped []plan.Group) {
+	return plan.CappedWithOptions(files, plan.Options{
+		Budget:    plan.DefaultGroupDiffBudget,
+		MaxBudget: fullDiffCap,
+		MaxGroups: maxGroups,
+		Fits:      reviewGroupFits(common.FullDiff, resolver, byteCap),
 	})
+}
+
+func reviewGroupFits(fullInL2 bool, resolver *ChecklistResolver, byteCap int) func(plan.Group, int) bool {
+	taskTpl := template("task-review.md")
+	findingsFmt := strings.TrimSpace(template("format-findings.md"))
+	const emptyNote = "If you found no problem, reply with `{\"findings\": []}`. This is a normal result."
+	if resolver == nil {
+		resolver = defaultChecklistResolver()
+	}
+	byteCap = effectiveChecklistByteCap(byteCap)
+	return func(group plan.Group, budget int) bool {
+		var fileLines []string
+		for _, p := range group.Paths() {
+			fileLines = append(fileLines, "- "+p)
+		}
+		groupDiff := ""
+		if !fullInL2 {
+			groupDiff = "\nDiff for your group:\n\n" + group.Diff() + "\n"
+		}
+		rendered := collapseBlankLines(render(taskTpl, map[string]string{
+			"GROUP_INDEX":         "99",
+			"GROUP_COUNT":         "99",
+			"GROUP_FILES":         strings.Join(fileLines, "\n"),
+			"GROUP_DIFF":          groupDiff,
+			"ASSESSMENT_SECTION":  "",
+			"CHECKLISTS_SECTION":  resolver.RenderReviewSection(group.Paths(), byteCap),
+			"FINDINGS_FORMAT":     findingsFmt,
+			"EMPTY_FINDINGS_NOTE": emptyNote,
+		}))
+		return len(rendered) <= budget
+	}
 }
 
 func changeScale(input *source.ReviewInput) string {
@@ -559,6 +634,8 @@ func manifest(set *diff.Set) string {
 			lines = append(lines, fmt.Sprintf("D %s (-%d)", f.Path, f.Deleted))
 		case diff.StatusRenamed:
 			lines = append(lines, fmt.Sprintf("R %s -> %s (+%d -%d)", f.OldPath, f.Path, f.Added, f.Deleted))
+		case diff.StatusCopied:
+			lines = append(lines, fmt.Sprintf("C %s -> %s (+%d -%d)", f.OldPath, f.Path, f.Added, f.Deleted))
 		default:
 			lines = append(lines, fmt.Sprintf("M %s (+%d -%d)", f.Path, f.Added, f.Deleted))
 		}

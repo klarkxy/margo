@@ -78,7 +78,7 @@ func TestDifferentLanguageGroupsShareByteIdenticalL0ToL2Prefixes(t *testing.T) {
 
 	goParts := initialParts(common, ReviewTask(groupGo, 2, common.FullDiff, "en"))
 	sqlParts := initialParts(common, ReviewTask(groupSQL, 2, common.FullDiff, "en"))
-	surveyParts := surveyInitialParts(common, SurveyTaskForInput(input, "en"))
+	surveyParts := surveyInitialParts(common, SurveyTask(input, "en"))
 
 	if goParts[0].Text != sqlParts[0].Text || goParts[0].Text != surveyParts[0].Text {
 		t.Fatal("L1 prefix differs across language groups and survey")

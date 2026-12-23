@@ -167,7 +167,7 @@ func surveyHistoryFor(opts Options, common CommonPrompts, survey agent.Result, e
 	if ep.Name == opts.checkpointEndpoint() || strings.TrimSpace(survey.Text) == "" {
 		return survey.Messages
 	}
-	return syntheticSurveyHistory(common, surveyTaskForOpts(opts), survey.Text)
+	return syntheticSurveyHistory(common, surveyTaskForOpts(common, opts), survey.Text)
 }
 
 func syntheticSurveyHistory(common CommonPrompts, surveyTaskText, text string) []llm.Message {

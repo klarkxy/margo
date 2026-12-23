@@ -95,8 +95,41 @@ type Result struct {
 	LogDir               string
 	Duration             time.Duration
 	IncompleteDirections []string
+	Warnings             []string
 	Rechecks             []finding.Recheck
 	TimedOut             bool
+}
+
+func markTimeoutStop(report *AgentReport, err error) {
+	if errors.Is(err, ErrReviewTimeout) && report.Stats.StopReason == agent.StopReasonNone {
+		report.Stats.StopReason = agent.StopReasonDeadline
+	}
+}
+
+func truncationWarnings(agents []AgentReport) []string {
+	var warnings []string
+	for _, a := range agents {
+		if a.Kind != "reviewer" && a.Kind != "recheck" {
+			continue
+		}
+		if !a.Stats.LimitReminderFired && a.Stats.StopReason == agent.StopReasonNone {
+			continue
+		}
+		reason := a.Stats.StopReason.Description()
+		if reason == "" {
+			reason = "budget limit"
+		}
+		label := a.Name
+		if a.Direction != "" {
+			label = fmt.Sprintf("%s (%s)", a.Name, a.Direction)
+		}
+		if a.Failed {
+			warnings = append(warnings, fmt.Sprintf("%s stopped at %s before completing; review coverage may be incomplete.", label, reason))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("%s reached %s and wrapped up early; review coverage may be incomplete.", label, reason))
+		}
+	}
+	return warnings
 }
 
 type reviewerOutcome struct {
@@ -220,19 +253,26 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.UsageByAgent[name] = usage
 		}, nil)
 		result.Agents = []AgentReport{out.report}
+		result.Warnings = truncationWarnings(result.Agents)
 		result.Rechecks = out.rechecks
 		result.Duration = time.Since(started)
 		result.TimedOut = budgetFired()
 		if out.failure != nil {
 			result.Failures = []Failure{*out.failure}
 		}
+		if len(result.Failures) > 0 || artifacts.Debug {
+			_ = artifacts.WriteJSON("failures.json", result.Failures)
+		}
+		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
 		return result, out.err
 	}
 	common := BuildCommon(opts.Input, opts.Language)
 	if status.Enabled {
 		common.System += "\n\n" + template("ptc.md")
 	}
-	groups, droppedGroups := plan.Capped(opts.Input.Diff.Reviewed(), plan.DefaultGroupDiffBudget, fullDiffCap, opts.MaxGroups)
+	checklistResolver := NewChecklistResolver(opts.Input, opts.DisableBuiltInChecklists)
+	checklistCap := effectiveChecklistByteCap(opts.ChecklistByteCap)
+	groups, droppedGroups := reviewGroupsWithChecklists(opts.Input.Diff.Reviewed(), common, opts.MaxGroups, checklistResolver, checklistCap)
 	fastPath := shouldUseFastPath(opts, common)
 	if fastPath && len(groups) > 1 {
 		var items []plan.Item
@@ -268,7 +308,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			outputs.Close()
 		}
 	}()
-	env := tools.Env{Discussions: opts.Discussions, Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
+	env := tools.Env{Discussions: opts.Discussions, Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths(), Diff: opts.Input.Diff}.WithReadCache()
 	if common.FullDiff {
 		env.VisibleHead = visibleDiffLines(opts.Input.Diff.Reviewed(), nil)
 	}
@@ -359,7 +399,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var surveyRes agent.Result
 		var surveyReport AgentReport
 		var surveyRestored bool
-		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, surveyTaskForOpts(opts)); surveyRestored {
+		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, surveyTaskForOpts(common, opts)); surveyRestored {
 			result.Agents = append(result.Agents, surveyReport)
 		} else {
 			progress("survey")
@@ -505,6 +545,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.Agents = append(result.Agents, report)
 		}
 	}
+	result.Warnings = truncationWarnings(result.Agents)
 	writeFailures := func() {
 		if len(result.Failures) > 0 || artifacts.Debug {
 			_ = artifacts.WriteJSON("failures.json", result.Failures)
@@ -696,6 +737,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 			out.failure = &Failure{Agent: "recheck", Error: text}
 			report.Failed = true
 			report.Stats.Failed = true
+			markTimeoutStop(&report, err)
 			report.Error = text
 		}
 		out.report = report
@@ -1001,6 +1043,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return agent.Result{}, report, err
 	}
@@ -1024,13 +1067,14 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
 	}
-	res, err := opts.runAgent(ctx, cp, "survey", opts.Client, cfg, surveyInitialParts(common, surveyTaskForOpts(opts)))
+	res, err := opts.runAgent(ctx, cp, "survey", opts.Client, cfg, surveyInitialParts(common, surveyTaskForOpts(common, opts)))
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 	}
 	return res, report, err
@@ -1049,6 +1093,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, nil, report, err
 	}
@@ -1071,13 +1116,14 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		OnFirstResponse: onFirstResponse,
 		Finish:          directionsFinish(logger),
 	}
-	res, err := opts.runAgent(ctx, cp, "planner", opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: PlanTask(opts.Input, opts.Language)}})
+	res, err := opts.runAgent(ctx, cp, "planner", opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithHints(opts.Input, common.changeHintsFor(opts.Input), opts.Language)}})
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
 	if err != nil {
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
+		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, nil, report, err
 	}
@@ -1139,6 +1185,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				text := llm.SanitizeErrorText(err.Error())
 				reports[i].Failed = true
 				reports[i].Stats.Failed = true
+				markTimeoutStop(&reports[i], err)
 				reports[i].Error = text
 				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: text}
 				errs[i] = err
@@ -1267,6 +1314,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			text := llm.SanitizeErrorText(err.Error())
 			reports[i].Failed = true
 			reports[i].Stats.Failed = true
+			markTimeoutStop(&reports[i], err)
 			reports[i].Error = text
 			failures[i] = Failure{Agent: name, Group: group.Index, Files: files, Error: text}
 			errs[i] = err

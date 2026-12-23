@@ -440,7 +440,7 @@ func TestTaskTemplatesRenderChecklistsWithoutUnrenderedPlaceholders(t *testing.T
 	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
 
 	revTask := ReviewTask(groups[0], len(groups), true, "en")
-	survTask := SurveyTaskForInput(input, "en")
+	survTask := SurveyTask(input, "en")
 	dirTask := DirectionTaskForInput(input, []Direction{{
 		Name:      "SQL locks",
 		Focus:     "Check `db/001.sql` lock safety",

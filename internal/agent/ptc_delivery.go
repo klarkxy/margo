@@ -52,7 +52,11 @@ func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index in
 		}
 	}()
 	executor, ok := findTool(cfg.Tools, call.Name).(ptcExecutor)
-	if !ok || structured.Validate(call.Args, executor.Schema()) != nil {
+	if !ok {
+		return toolResultPart(*call, "PTC unavailable or invalid arguments", true)
+	}
+	args, err := structured.NormalizeToolArgs(call.Args, executor.Schema())
+	if err != nil {
 		return toolResultPart(*call, "PTC unavailable or invalid arguments", true)
 	}
 	budget.mu.Lock()
@@ -68,7 +72,7 @@ func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index in
 	if tx, ok := executor.(interface{ FinishPTCCall(bool) }); ok {
 		defer func() { tx.FinishPTCCall(part.ToolResult != nil && !part.ToolResult.IsError) }()
 	}
-	result, err := executor.ExecutePTC(ctx, call.Args, d.Host())
+	result, err := executor.ExecutePTC(ctx, args, d.Host())
 	return d.Finish(ctx, call.ID, result, err)
 }
 

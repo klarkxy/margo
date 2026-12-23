@@ -36,7 +36,9 @@ type SnapshotBackend interface {
 	ReadBase(context.Context, string) (FileBlob, error)
 	PreloadBase(context.Context, []string) map[string]error
 	FindFiles(context.Context, string) ([]string, error)
+	FindBaseFiles(context.Context, string) ([]string, error)
 	Grep(context.Context, GrepRequest) ([]GrepMatch, error)
+	GrepBase(context.Context, GrepRequest) ([]GrepMatch, error)
 	GitLog(context.Context, string, int) (string, error)
 	Blame(context.Context, string, int, int) (string, error)
 }
@@ -133,6 +135,8 @@ func (env worktreeBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch
 		args = append(args, "-l")
 	case "count":
 		args = append(args, "-c")
+	default:
+		args = append(args, "--column")
 	}
 	if env.Worktree {
 		args = append(args, "--untracked")
@@ -152,7 +156,7 @@ func (env worktreeBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch
 	if err != nil {
 		var ge *gitError
 		if !errors.As(err, &ge) || ge.ExitCode != 1 {
-			return nil, err
+			return nil, formatGrepError(err, o.Pattern)
 		}
 		out = ""
 	}
@@ -180,7 +184,7 @@ func (env worktreeBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch
 			entries, _ = parseGrepContent(out, env.knownPaths(ctx, o.Glob))
 		}
 		for _, e := range entries {
-			matches = append(matches, GrepMatch{Path: e.path, Line: e.line, Text: e.text, Binary: e.binary, IsHit: e.match})
+			matches = append(matches, GrepMatch{Path: e.path, Line: e.line, Column: e.column, Text: e.text, Binary: e.binary, IsHit: e.match})
 		}
 	}
 	return matches, nil

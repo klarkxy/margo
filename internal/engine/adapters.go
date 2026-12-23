@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -89,6 +90,7 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		rejected:       checks.rejected,
 		Language:       result.Language,
 		Rechecks:       result.Review.Rechecks,
+		Warnings:       slices.Clone(result.Review.Warnings),
 		Model:          result.Model,
 		ModelSource:    result.ModelSource,
 		LogDir:         result.Review.LogDir,
