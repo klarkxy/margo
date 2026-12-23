@@ -12,6 +12,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -326,7 +327,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if outcome == state.OutcomeSucceeded {
 		e.breakers.Record(endpoint, "", now)
 	} else if outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut {
-		e.breakers.RecordError(endpoint, result.Err, errClass, now)
+		failures := review.EndpointFailures(result.Err, endpoint)
+		if cause, ok := failures[endpoint]; ok {
+			e.breakers.RecordError(endpoint, cause, policy.ClassifyError(cause), now)
+		} else if len(failures) == 0 {
+			e.breakers.RecordError(endpoint, result.Err, errClass, now)
+		}
 	}
 	breakerChanged := !e.breakers.OpenUntil(endpoint, now).Equal(prevBreaker)
 

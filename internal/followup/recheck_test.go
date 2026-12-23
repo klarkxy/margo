@@ -317,6 +317,9 @@ func TestQueueRechecksIsolatesFailingPRWithBackoffAndQuarantine(t *testing.T) {
 		if b.PRFailures[7].Count != count || !b.PRFailures[7].NextTryAt.Equal(now.Add(wantBackoff)) {
 			t.Fatalf("count %d state = %+v, want backoff %v", count, b.PRFailures[7], wantBackoff)
 		}
+		if got, want := b.PRFailures[7].Quarantined(), count >= prQuarantineThreshold; got != want {
+			t.Fatalf("count %d Quarantined() = %v, want %v", count, got, want)
+		}
 	}
 
 	// Once PR #7 recovers after backoff, QueueRechecks queues it and clears PRFailures[7].

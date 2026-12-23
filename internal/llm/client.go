@@ -205,16 +205,23 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 	return resp, nil
 }
 
+const maxRetryAfterSeconds = int64(24 * time.Hour / time.Second)
+
 func parseRetryAfterHeader(raw string, now time.Time) time.Duration {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(raw); err == nil {
-		if secs > 0 {
-			return time.Duration(secs) * time.Second
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
 		}
-		return 0
+		if secs > maxRetryAfterSeconds {
+			secs = maxRetryAfterSeconds
+		}
+		return time.Duration(secs) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
+		return time.Duration(maxRetryAfterSeconds) * time.Second
 	}
 	if at, err := http.ParseTime(raw); err == nil {
 		if d := at.Sub(now); d > 0 {

@@ -1159,8 +1159,14 @@ func TestReconcileCancelsWedgedAmbiguousIntentAfterGraceWindow(t *testing.T) {
 			deps := postDeps(db, ts)
 			deps.Now = func() time.Time { return now }
 
-			// Initial 502 leaves an ambiguous PublishIntent with StartedAt set.
-			if _, err := Post(context.Background(), deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+			// Initial 502 with dropped finding leaves an ambiguous PublishIntent with StartedAt set.
+			f1 := postTestFinding()
+			f2 := postTestFinding()
+			f2.ID = "f2"
+			f2.StartLine = 2
+			f2.EndLine = 2
+			draft = savePostTestDraft(t, db, []finding.Finding{f1, f2})
+			if _, err := Post(context.Background(), deps, draft.ID, []string{f2.ID}, confirmYes); !errors.Is(err, store.ErrPublishPending) {
 				t.Fatalf("502 should leave publish pending: %v", err)
 			}
 			pending, err := db.LoadDraft(draft.ID)
@@ -1175,7 +1181,7 @@ func TestReconcileCancelsWedgedAmbiguousIntentAfterGraceWindow(t *testing.T) {
 			}
 
 			// Past the 2-minute grace window with confirmed absence on GitHub,
-			// Reconcile cancels the wedged intent cleanly.
+			// Reconcile cancels the wedged intent cleanly and preserves dropped findings in RetryDrops.
 			now = now.Add(time.Minute)
 			res, err := Reconcile(context.Background(), deps, draft.ID, pending.PublishIntent.ID)
 			if err != nil || res.ReviewID != 0 || len(res.Warnings) == 0 {
@@ -1184,6 +1190,9 @@ func TestReconcileCancelsWedgedAmbiguousIntentAfterGraceWindow(t *testing.T) {
 			cleared, err := db.LoadDraft(draft.ID)
 			if err != nil || cleared.PublishIntent != nil || cleared.Posted != nil || cleared.Status != store.DraftOpen {
 				t.Fatalf("draft should be unwedged: %#v, %v", cleared, err)
+			}
+			if !slices.Equal(cleared.RetryDrops, []string{f2.ID}) {
+				t.Fatalf("expected RetryDrops=%v preserved after unwedge, got %v", []string{f2.ID}, cleared.RetryDrops)
 			}
 
 			// Fresh Post now succeeds cleanly.

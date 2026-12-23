@@ -1055,7 +1055,7 @@ func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft
 	return out, nil
 }
 
-const ambiguousPublishGrace = 2 * time.Minute
+const AmbiguousPublishGrace = 2 * time.Minute
 
 func deletePendingReviews(ctx context.Context, client *gh.Client, draft store.Draft, pending []gh.PullReview) error {
 	for _, review := range pending {
@@ -1413,7 +1413,10 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 		if startedAt.IsZero() {
 			startedAt = draft.CreatedAt
 		}
-		if review.ID == 0 && !startedAt.IsZero() && !d.now().Before(startedAt.Add(ambiguousPublishGrace)) {
+		if review.ID == 0 && !startedAt.IsZero() && !d.now().Before(startedAt.Add(AmbiguousPublishGrace)) {
+			if err := d.Ledger.MarkPublishRejectedWithoutReview(draft.ID, token, intent.ID); err != nil {
+				return store.PostRecord{}, err
+			}
 			return store.PostRecord{}, d.Ledger.CancelPublish(draft.ID, token, intent.ID)
 		}
 		return store.PostRecord{}, errors.New("no matching submitted review found on GitHub; no new review was sent")
@@ -1555,7 +1558,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			case draft.PublishIntent.Rejected422 || draft.PublishIntent.RejectedWithoutReview:
 				result.Warnings = append(result.Warnings, rejectedPublishCleared(draftID))
 			default:
-				result.Warnings = append(result.Warnings, "no matching submitted review found on GitHub after grace window; stale publish intent cleared; run margo post "+draftID+" to preview and confirm a fresh publish")
+				result.Warnings = append(result.Warnings, "no matching submitted review found on GitHub after grace window; stale publish intent cleared; run margo post "+draftID+" to preview and confirm a fresh publish with the saved exclusions")
 			}
 			return result, nil
 		}

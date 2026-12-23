@@ -1,12 +1,14 @@
 package engine
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
 )
@@ -139,5 +141,41 @@ func TestPoolImmediate429CooldownMarksEndpointUnhealthy(t *testing.T) {
 	h.advance(policy.DefaultRateLimitCooldown)
 	if !h.engine.IsEndpointHealthy("p1/kimi") {
 		t.Fatal("p1/kimi should recover after 429 cooldown")
+	}
+}
+
+func TestFinishAttemptDoesNotMisattributeOverflow429ToPrimary(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Watch.Limits.PerHour = 20
+	h.cfg.Watch.Limits.PerDay = 100
+	h.cfg.Model = "p1/primary"
+	h.watcher.results = []watch.Result{
+		{
+			Me:      "me",
+			Outcome: &watch.PollOutcome{},
+			Repos: []watch.RepoPulls{
+				{Repo: "o/r1", Owner: "o", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+			},
+		},
+	}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+
+	att := h.awaitStarted()
+	// Attempt fails with a joined error where p1/primary got 503 and overflow p2/overflow got 429.
+	h.finishAndWait(att.ID, ExecResult{
+		Model: "p1/primary",
+		Err: errors.Join(
+			&review.EndpointError{Endpoint: "p1/primary", Err: &llm.HTTPError{StatusCode: 503, Body: "overloaded"}},
+			&review.EndpointError{Endpoint: "p2/overflow", Err: &llm.HTTPError{StatusCode: 429, Body: "rate limit"}},
+		),
+	})
+	// Single 503 on primary must NOT trigger immediate 429 cooldown on p1/primary.
+	if !h.engine.IsEndpointHealthy("p1/primary") {
+		t.Fatal("p1/primary should remain healthy after single 503 when 429 came from overflow endpoint")
 	}
 }

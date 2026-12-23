@@ -338,4 +338,23 @@ func TestHTTPErrorParsesRetryAfterHeader(t *testing.T) {
 	if got := parseRetryAfterHeader("invalid", now); got != 0 {
 		t.Fatalf("invalid Retry-After = %v, want 0", got)
 	}
+	// Huge Retry-After seconds must clamp cleanly without int64 multiplication overflow.
+	if got := parseRetryAfterHeader("99999999999999999999", now); got != 24*time.Hour {
+		t.Fatalf("overflow Retry-After = %v, want 24h", got)
+	}
+	if got := parseRetryAfterHeader("9223372036854775807", now); got != 24*time.Hour {
+		t.Fatalf("max-int64 Retry-After = %v, want 24h", got)
+	}
+	if got := parseRetryAfterHeader("-99999999999999999999", now); got != 0 {
+		t.Fatalf("negative overflow Retry-After = %v, want 0", got)
+	}
+	// ListModels also populates RetryAfter on HTTP 429.
+	if _, err := ListProviderModels(context.Background(), Provider{Name: "test", Protocol: ProtocolOpenAIChat, BaseURL: server.URL}, false); err == nil {
+		t.Fatal("expected ListProviderModels 429 error")
+	} else {
+		var listErr *HTTPError
+		if !errors.As(err, &listErr) || listErr.StatusCode != 429 || listErr.RetryAfter != 180*time.Second {
+			t.Fatalf("ListProviderModels HTTPError = %+v (err=%v), want 429 with 180s RetryAfter", listErr, err)
+		}
+	}
 }

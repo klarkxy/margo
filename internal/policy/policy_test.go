@@ -1128,4 +1128,15 @@ func TestBreakerImmediateRateLimitCooldown(t *testing.T) {
 	if !set.IsHealthy("p1/503", at) {
 		t.Fatal("single 503 should not open breaker immediately")
 	}
+
+	// Joined multi-error with 503 before 429 still detects 429 and takes the longest Retry-After.
+	joined := errors.Join(
+		&llm.HTTPError{StatusCode: 503, Body: "overloaded"},
+		&llm.HTTPError{StatusCode: 429, RetryAfter: 90 * time.Second},
+		&llm.HTTPError{StatusCode: 429, RetryAfter: 3 * time.Minute},
+	)
+	set.RecordError("p1/joined", joined, ErrClassProviderTransient, at)
+	if got := set.OpenUntil("p1/joined", at); !got.Equal(at.Add(3 * time.Minute)) {
+		t.Fatalf("joined 503+429 OpenUntil = %v, want %v", got, at.Add(3*time.Minute))
+	}
 }

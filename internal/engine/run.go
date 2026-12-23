@@ -341,6 +341,22 @@ func (e *Engine) reconcilePending(job pendingReconcile) {
 				break
 			}
 		}
+		if errors.Is(err, store.ErrPublishPending) && e.bgCtx.Err() == nil {
+			if draft, loadErr := e.book.LoadDraft(draftID); loadErr == nil && draft.Posted == nil && draft.PublishIntent != nil &&
+				draft.PublishIntent.ID == intentID && !draft.PublishIntent.RateLimited &&
+				!draft.PublishIntent.Rejected422 && !draft.PublishIntent.RejectedWithoutReview {
+				startedAt := draft.PublishIntent.StartedAt
+				if startedAt.IsZero() {
+					startedAt = draft.CreatedAt
+				}
+				if !startedAt.IsZero() {
+					if deadline := startedAt.Add(runner.AmbiguousPublishGrace); deadline.After(e.clock.Now()) {
+						job.notBefore = deadline
+						break
+					}
+				}
+			}
+		}
 		if err == nil || !gh.IsTransient(err) || e.bgCtx.Err() != nil {
 			break
 		}

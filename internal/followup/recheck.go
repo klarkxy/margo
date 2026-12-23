@@ -116,9 +116,19 @@ func (b *Inbox) enqueue(thread Thread, head string, t Trigger) {
 	b.Rechecks = append(b.Rechecks, Recheck{ID: t.CommentID, RootID: thread.RootID, PR: thread.PR, FindingID: thread.Finding.ID, DraftID: thread.DraftID, Head: head, Triggers: []Trigger{t}})
 }
 
+// Quarantined reports whether this PR has reached the quarantine threshold.
+func (f PRFailure) Quarantined() bool {
+	return f.Count >= prQuarantineThreshold
+}
+
 // QueueRechecks runs on Poll's single writer, including after 304 responses.
 // A crash before the atomic checkpoint leaves the candidates available for retry.
 func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh.Client, login, repo string, idx Index) error {
+	return QueueRechecksAt(ctx, st, book, c, login, repo, idx, followupNow())
+}
+
+// QueueRechecksAt runs QueueRechecks with an explicit clock timestamp.
+func QueueRechecksAt(ctx context.Context, st *state.Store, book *state.Book, c *gh.Client, login, repo string, idx Index, now time.Time) error {
 	viewer := c.ViewerID(login)
 	if viewer <= 0 {
 		return context.Canceled
@@ -151,7 +161,7 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 	}
 	var readErr error
 	ctx = gh.WithReadClass(ctx, gh.ReadFollowup)
-	now := followupNow().UTC()
+	now = now.UTC()
 	prKeys := make([]state.PRKey, 0, len(pending))
 	activePRs := make(map[int]bool, len(pending))
 	for k := range pending {
