@@ -119,6 +119,23 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },
 		)
 	}
+	if poolCfg != nil && poolCfg.EffectiveStrategy() == store.PoolStrategyRoundRobin && len(candidates) > 1 {
+		// Prefer round-robin members that currently have free per-model capacity
+		// so a freshly admitted PR does not stall on a saturated member while
+		// another healthy pool member is idle.
+		withCap := make([]string, 0, len(candidates))
+		saturated := make([]string, 0, len(candidates))
+		for _, c := range candidates {
+			if (opts.IsEndpointHealthy == nil || opts.IsEndpointHealthy(c)) && pool.HasModelCapacity(c) {
+				withCap = append(withCap, c)
+			} else {
+				saturated = append(saturated, c)
+			}
+		}
+		if len(withCap) > 0 {
+			candidates = append(withCap, saturated...)
+		}
+	}
 	overflowEnabled := poolCfg != nil && poolCfg.Overflow
 	resolvedClients := map[string]*llm.ResolvedModel{}
 	resolve := func(candidate string) (*llm.ResolvedModel, error) {

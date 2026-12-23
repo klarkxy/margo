@@ -364,3 +364,53 @@ func TestWorkerPoolLaneAdmissionRespectsPerModelCaps(t *testing.T) {
 	p.ReleaseLane(laneA)
 	p.ReleaseLane(laneB)
 }
+
+func TestWorkerPoolMixedCandidateLaneMatching(t *testing.T) {
+	// Case 1: no over-admission when a multi-endpoint idle lane shares finite buckets
+	// with single-endpoint lanes.
+	p := NewWorkerPool(4)
+	p.SetPolicy(4, nil, func(endpoint string) int {
+		if endpoint == "a" || endpoint == "b" {
+			return 1
+		}
+		return 0
+	})
+	lMix := p.TryReserveLane("a", "b")
+	lA := p.TryReserveLane("a")
+	if lMix == nil || lA == nil {
+		t.Fatalf("expected {a,b} and {a} admitted, got lMix=%v lA=%v", lMix, lA)
+	}
+	// Both finite slots (a=1, b=1) are now spoken for; {b} must not be over-admitted.
+	if p.CanReserveLane("b") || p.TryReserveLane("b") != nil {
+		t.Fatal("over-admitted {b} when {a,b} and {a} already claim both slots")
+	}
+	p.ReleaseLane(lMix)
+	p.ReleaseLane(lA)
+
+	// Case 2: no false blocking when an idle lane pinned to an already-full bucket "a"
+	// coexists with a new {a,b} candidate while bucket "b" is free.
+	holder := p.TryReserveLane("a")
+	if holder == nil {
+		t.Fatal("expected holder lane on a")
+	}
+	mustGrant(t, acquireAsync(p, context.Background(), slotRequest{lane: holder, home: "a"}))
+	// Suppose another idle lane only wants "a" (already full); it must not steal "b" from {a,b}.
+	staleA := &PoolLane{owner: p, endpoints: []string{"a"}}
+	p.mu.Lock()
+	p.lanes[staleA] = struct{}{}
+	p.mu.Unlock()
+	if !p.CanReserveLane("a", "b") {
+		t.Fatal("falsely blocked {a,b} while bucket b is free and stale lane only targets full bucket a")
+	}
+	p.ReleaseLane(staleA)
+	p.release(holder, "a")
+	p.ReleaseLane(holder)
+
+	// Case 3: lane ownership guard prevents cross-pool lane reuse.
+	other := NewWorkerPool(2)
+	l := p.TryReserveLane("a")
+	if !l.BelongsTo(p) || l.BelongsTo(other) {
+		t.Fatalf("BelongsTo(p)=%v BelongsTo(other)=%v, want true/false", l.BelongsTo(p), l.BelongsTo(other))
+	}
+	p.ReleaseLane(l)
+}

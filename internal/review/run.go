@@ -289,7 +289,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if opts.Pool == nil {
 		opts.Pool = NewWorkerPool(opts.Concurrency)
 	}
-	if lane := poolLaneFromContext(ctx); lane != nil {
+	if lane := poolLaneFromContext(ctx); lane != nil && lane.BelongsTo(opts.Pool) {
 		opts.lane = lane
 	} else {
 		opts.lane = &PoolLane{}

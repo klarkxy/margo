@@ -131,10 +131,11 @@ func run(args []string) int {
 	outDir, logDir, err := runCase(ctx, evalCase, repoDir, model, *outFlag, review.Options{
 		Client:        resolved.Client,
 		Model:         resolved.Model,
+		EndpointModel: model,
 		Effort:        effort,
 		Language:      cfg.Language,
 		Plan:          plan,
-		Concurrency:   cfg.Concurrency,
+		Pool:          evalWorkerPool(cfg),
 		MaxGroups:     store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, "")),
 		ContextWindow: resolved.ContextWindow,
 		IdleTimeout:   settings.IdleTimeout,
@@ -151,6 +152,17 @@ func run(args []string) int {
 	}
 	fmt.Printf("report: %s\nlog artifacts: %s\n", outDir, logDir)
 	return 0
+}
+
+func evalWorkerPool(cfg store.Config) *review.WorkerPool {
+	limit := store.EffectiveWorkerConcurrency(cfg)
+	pool := review.NewWorkerPool(limit)
+	pool.SetPolicy(
+		limit,
+		func(endpoint string) string { return store.CanonicalModelEndpoint(cfg, endpoint) },
+		func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },
+	)
+	return pool
 }
 
 func runCase(ctx context.Context, evalCase Case, repoDir, model, outDir string, opts review.Options, logSettings store.LogSettings) (string, string, error) {

@@ -353,6 +353,18 @@ func New(opts Options) (*Engine, error) {
 		opts.LoadConfig = store.LoadConfig
 	}
 	if opts.Pool == nil {
+		switch rx := opts.Executor.(type) {
+		case *RunnerExecutor:
+			if rx != nil && rx.Pool != nil {
+				opts.Pool = rx.Pool
+			}
+		case RunnerExecutor:
+			if rx.Pool != nil {
+				opts.Pool = rx.Pool
+			}
+		}
+	}
+	if opts.Pool == nil {
 		opts.Pool = review.NewWorkerPool(store.DefaultWorkerConcurrency)
 	}
 	shutdownGrace := opts.ShutdownGrace
@@ -393,13 +405,30 @@ func New(opts Options) (*Engine, error) {
 		default:
 		}
 	})
-	if rx, ok := opts.Executor.(*RunnerExecutor); ok && rx != nil {
+	switch rx := opts.Executor.(type) {
+	case *RunnerExecutor:
+		if rx != nil {
+			if rx.Pool == nil {
+				rx.Pool = e.pool
+			}
+			if rx.IsEndpointHealthy == nil {
+				rx.IsEndpointHealthy = e.IsEndpointHealthy
+			}
+			if rx.OnFailover == nil {
+				rx.OnFailover = e.RecordEndpointFailure
+			}
+		}
+	case RunnerExecutor:
+		if rx.Pool == nil {
+			rx.Pool = e.pool
+		}
 		if rx.IsEndpointHealthy == nil {
 			rx.IsEndpointHealthy = e.IsEndpointHealthy
 		}
 		if rx.OnFailover == nil {
 			rx.OnFailover = e.RecordEndpointFailure
 		}
+		e.executor = rx
 	}
 	e.publishSnapshot("starting")
 	return e, nil

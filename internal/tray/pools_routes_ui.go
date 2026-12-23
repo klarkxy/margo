@@ -1621,7 +1621,7 @@ func (m *Model) setModelConcurrencyInput(fullSelection, bareModelID, raw string)
 		}
 		if n == 0 {
 			// Clear any redundant sibling key (e.g. bare alongside canon) so
-			// restoring default 8 actually removes the runtime override.
+			// restoring unlimited (0) actually removes the runtime override.
 			for _, sibling := range candidates {
 				if sibling == key {
 					continue

@@ -22,8 +22,15 @@ type slotRequest struct {
 }
 
 type PoolLane struct {
+	owner     *WorkerPool
 	active    int
 	endpoints []string
+}
+
+// BelongsTo reports whether lane was reserved from p so review.Run never shares
+// mutable lane counters across two distinct WorkerPool instances.
+func (l *PoolLane) BelongsTo(p *WorkerPool) bool {
+	return l != nil && p != nil && l.owner == p
 }
 
 type poolLane = PoolLane
@@ -178,42 +185,112 @@ func (p *WorkerPool) canReserveLaneLocked(endpoints []string) bool {
 	if len(seen) == 0 {
 		return true
 	}
-	free := 0
 	for bucket := range seen {
-		limit := p.modelLimitLocked(bucket)
-		if limit <= 0 {
+		if p.modelLimitLocked(bucket) <= 0 {
 			return true
 		}
-		if rem := limit - p.inUse[bucket]; rem > 0 {
-			free += rem
+	}
+	// Exact bipartite matching between finite-only idle lanes and remaining
+	// per-bucket slots (rem[b] = max(0, limit(b) - inUse[b])).
+	// Incoming is admissible iff adding it increases maximum matching size by 1.
+	rem := map[string]int{}
+	addBucket := func(b string) {
+		if _, ok := rem[b]; ok {
+			return
+		}
+		if lim := p.modelLimitLocked(b); lim > 0 {
+			if free := lim - p.inUse[b]; free > 0 {
+				rem[b] = free
+			} else {
+				rem[b] = 0
+			}
 		}
 	}
-	if free <= 0 {
+	incoming := make([]string, 0, len(seen))
+	for b := range seen {
+		addBucket(b)
+		if rem[b] > 0 {
+			incoming = append(incoming, b)
+		}
+	}
+	if len(incoming) == 0 {
 		return false
 	}
+	var existing [][]string
 	for lane := range p.lanes {
 		if lane.active > 0 || len(lane.endpoints) == 0 {
 			continue
 		}
-		laneBuckets := p.normalizedBucketsLocked(lane.endpoints)
-		if len(laneBuckets) == 0 {
+		lb := p.normalizedBucketsLocked(lane.endpoints)
+		if len(lb) == 0 {
 			continue
 		}
-		subset := true
-		for b := range laneBuckets {
-			if !seen[b] {
-				subset = false
+		unlimited := false
+		for b := range lb {
+			if p.modelLimitLocked(b) <= 0 {
+				unlimited = true
 				break
 			}
 		}
-		if subset {
-			free--
-			if free <= 0 {
-				return false
+		if unlimited {
+			continue
+		}
+		var choices []string
+		for b := range lb {
+			addBucket(b)
+			if rem[b] > 0 {
+				choices = append(choices, b)
 			}
 		}
+		if len(choices) > 0 {
+			existing = append(existing, choices)
+		}
 	}
-	return free > 0
+	// Expand each bucket with rem[b] > 0 into rem[b] discrete slots and run
+	// Kuhn's augmenting-path matching. Existing lanes are matched first; if an
+	// augmenting path exists for incoming, it fits without displacing them.
+	slotOwner := make([]int, 0)
+	bucketSlots := make(map[string][]int, len(rem))
+	for b, n := range rem {
+		for i := 0; i < n; i++ {
+			idx := len(slotOwner)
+			slotOwner = append(slotOwner, -1)
+			bucketSlots[b] = append(bucketSlots[b], idx)
+		}
+	}
+	allLanes := append(existing, incoming)
+	var augment func(laneIdx int, visited []bool) bool
+	augment = func(laneIdx int, visited []bool) bool {
+		for _, b := range allLanes[laneIdx] {
+			for _, slot := range bucketSlots[b] {
+				if visited[slot] {
+					continue
+				}
+				visited[slot] = true
+				if slotOwner[slot] == -1 || augment(slotOwner[slot], visited) {
+					slotOwner[slot] = laneIdx
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for i := 0; i < len(existing); i++ {
+		augment(i, make([]bool, len(slotOwner)))
+	}
+	return augment(len(existing), make([]bool, len(slotOwner)))
+}
+
+// HasModelCapacity reports whether endpoint currently has free per-model
+// capacity (ignoring global worker saturation). Used by round-robin pools to
+// prefer a healthy member whose per-model cap is not full.
+func (p *WorkerPool) HasModelCapacity(endpoint string) bool {
+	if p == nil {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.modelFreeLocked(endpoint)
 }
 
 // CanReserveLane reports whether the pool currently has enough global and
@@ -241,7 +318,7 @@ func (p *WorkerPool) TryReserveLane(endpoints ...string) *PoolLane {
 	if p.lanes == nil {
 		p.lanes = map[*PoolLane]struct{}{}
 	}
-	lane := &PoolLane{endpoints: slices.Clone(endpoints)}
+	lane := &PoolLane{owner: p, endpoints: slices.Clone(endpoints)}
 	p.lanes[lane] = struct{}{}
 	return lane
 }
