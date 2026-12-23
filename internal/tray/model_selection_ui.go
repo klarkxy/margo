@@ -360,9 +360,15 @@ func (m *Model) configModelDefaultSection(c *ui.Context, pal palette) {
 				}
 			})
 		}
-		m.modelSelectionEditor(c, pal, modelsDefaultEditorTarget, "", selection, true, func(next string) {
+		editor := m.modelSelectionEditor(c, pal, modelsDefaultEditorTarget, "", selection, true, func(next string) {
 			m.cfgForm.Model = next
 			m.stageConfigEdit()
 		})
+		if selection != "" && !store.IsPoolSyntax(selection) {
+			committedProvider, committedModelID, _ := splitSelectionWithPools(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, selection)
+			if editor == nil || editor.source == committedProvider {
+				m.configPerModelConcurrencySection(c, pal, selection, committedModelID)
+			}
+		}
 	})
 }
