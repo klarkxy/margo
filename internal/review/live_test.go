@@ -11,8 +11,9 @@ import (
 )
 
 func TestWorkerPoolSnapshotReportsBucketsAndWaiters(t *testing.T) {
-	pool := NewWorkerPool(2)
-	pool.SetModelPolicy(
+	pool := NewWorkerPool(3)
+	pool.SetPolicy(
+		3,
 		func(ep string) string { return ep },
 		func(ep string) int {
 			if ep == "p/fast" {
@@ -20,7 +21,6 @@ func TestWorkerPoolSnapshotReportsBucketsAndWaiters(t *testing.T) {
 			}
 			return 2
 		},
-		3,
 	)
 
 	idle := pool.Snapshot()
@@ -46,7 +46,7 @@ func TestWorkerPoolSnapshotReportsBucketsAndWaiters(t *testing.T) {
 	for time.Now().Before(deadline) {
 		snap := pool.Snapshot()
 		if snap.Waiting == 1 {
-			if snap.Active != 1 || snap.Limit != 1 || len(snap.Buckets) != 1 {
+			if snap.Active != 1 || snap.Limit != 3 || len(snap.Buckets) != 1 {
 				t.Fatalf("active snapshot = %+v", snap)
 			}
 			b := snap.Buckets[0]
@@ -144,11 +144,11 @@ func TestLiveTrackerLifecycleCoalescingAndReplay(t *testing.T) {
 }
 
 func TestWorkerPoolSnapshotIncludesIdleOverflowPoolMembers(t *testing.T) {
-	pool := NewWorkerPool(8)
-	pool.SetModelPolicy(
+	pool := NewWorkerPool(16)
+	pool.SetPolicy(
+		16,
 		func(ep string) string { return ep },
 		func(string) int { return 8 },
-		16,
 	)
 	pool.SetDefaultBuckets([]string{"p1/m1", "p2/m2"})
 

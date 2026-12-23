@@ -318,7 +318,10 @@ func poolBucketsTooltip(buckets []review.PoolBucketSnapshot) string {
 	}
 	lines := make([]string, 0, len(buckets))
 	for _, b := range buckets {
-		line := fmt.Sprintf("%s: %d/%d", b.Model, b.Active, b.Limit)
+		line := fmt.Sprintf("%s: %d", b.Model, b.Active)
+		if b.Limit > 0 {
+			line = fmt.Sprintf("%s: %d/%d", b.Model, b.Active, b.Limit)
+		}
 		if b.Waiting > 0 {
 			line += fmt.Sprintf(" (+%d)", b.Waiting)
 		}

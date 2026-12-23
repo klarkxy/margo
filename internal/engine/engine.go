@@ -133,6 +133,7 @@ type runningAttempt struct {
 	stopAfterHold   bool
 	awaitingHandoff bool
 	target          *targetJob
+	lane            *review.PoolLane
 	version         pullVersion
 	attempt         Attempt
 	cancel          context.CancelFunc
@@ -319,6 +320,7 @@ type Engine struct {
 	readProbe            *prState
 	reads                *policy.GitHubReadGate
 	readChanged          <-chan struct{}
+	poolReady            chan struct{}
 	readStop             func() bool
 	readAt               time.Time
 	readEpoch            uint64
@@ -355,7 +357,19 @@ func New(opts Options) (*Engine, error) {
 		opts.LoadConfig = store.LoadConfig
 	}
 	if opts.Pool == nil {
-		opts.Pool = review.NewWorkerPool(store.DefaultModelConcurrency)
+		switch rx := opts.Executor.(type) {
+		case *RunnerExecutor:
+			if rx != nil && rx.Pool != nil {
+				opts.Pool = rx.Pool
+			}
+		case RunnerExecutor:
+			if rx.Pool != nil {
+				opts.Pool = rx.Pool
+			}
+		}
+	}
+	if opts.Pool == nil {
+		opts.Pool = review.NewWorkerPool(store.DefaultWorkerConcurrency)
 	}
 	shutdownGrace := opts.ShutdownGrace
 	if shutdownGrace <= 0 {
@@ -372,6 +386,7 @@ func New(opts Options) (*Engine, error) {
 		loadConfig:    opts.LoadConfig,
 		loadActive:    opts.LoadActive,
 		pool:          opts.Pool,
+		poolReady:     make(chan struct{}, 1),
 		clock:         opts.Clock,
 		reads:         policy.NewGitHubReadGate(opts.Clock.Now, nil),
 		logf:          opts.Logf,
@@ -388,13 +403,36 @@ func New(opts Options) (*Engine, error) {
 		pubCtx:        pubCtx,
 		pubCancel:     pubCancel,
 	}
-	if rx, ok := opts.Executor.(*RunnerExecutor); ok && rx != nil {
+	e.pool.SetOnAvailable(func() {
+		select {
+		case e.poolReady <- struct{}{}:
+		default:
+		}
+	})
+	switch rx := opts.Executor.(type) {
+	case *RunnerExecutor:
+		if rx != nil {
+			if rx.Pool == nil {
+				rx.Pool = e.pool
+			}
+			if rx.IsEndpointHealthy == nil {
+				rx.IsEndpointHealthy = e.IsEndpointHealthy
+			}
+			if rx.OnFailover == nil {
+				rx.OnFailover = e.RecordEndpointFailure
+			}
+		}
+	case RunnerExecutor:
+		if rx.Pool == nil {
+			rx.Pool = e.pool
+		}
 		if rx.IsEndpointHealthy == nil {
 			rx.IsEndpointHealthy = e.IsEndpointHealthy
 		}
 		if rx.OnFailover == nil {
 			rx.OnFailover = e.RecordEndpointFailure
 		}
+		e.executor = rx
 	}
 	e.publishSnapshot("starting")
 	return e, nil

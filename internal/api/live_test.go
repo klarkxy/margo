@@ -27,7 +27,7 @@ func TestLiveSnapshotAndWorkerStreamSSE(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool := review.NewWorkerPool(4)
-	pool.SetModelPolicy(func(s string) string { return s }, func(string) int { return 4 }, 4)
+	pool.SetPolicy(4, func(s string) string { return s }, func(string) int { return 4 })
 	live := review.NewLiveTracker()
 	eng, err := engine.New(engine.Options{
 		Store: st,

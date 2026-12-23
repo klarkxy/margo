@@ -139,7 +139,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		Logf:         logf,
 		OpenRepos:    openReposByOwner,
 	})
-	pool := review.NewWorkerPool(store.DefaultModelConcurrency)
+	pool := review.NewWorkerPool(store.EffectiveWorkerConcurrency(cfg))
 	live := review.NewLiveTracker()
 	var eng *engine.Engine
 	sampler := perf.NewSampler(5*time.Second, 720, func() (workers, limit, running int) {

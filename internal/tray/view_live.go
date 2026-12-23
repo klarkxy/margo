@@ -226,14 +226,18 @@ func (m *Model) liveCapacityRow(c *ui.Context, prRunning, prLimit, prReady int, 
 					ui.Column(c).FillWidth().Gap(5).Padding(4, 0, 0, 0).Children(func() {
 						for _, b := range pool.Buckets {
 							ratio := float32(0)
+							limitText := fmt.Sprintf("%d", b.Active)
 							if b.Limit > 0 {
 								ratio = float32(b.Active) / float32(b.Limit)
+								limitText = fmt.Sprintf("%d/%d", b.Active, b.Limit)
+							} else if pool.Limit > 0 {
+								ratio = float32(b.Active) / float32(pool.Limit)
 							}
 							ui.Row(c).Key("bucket:" + b.Model).FillWidth().Gap(8).AlignItems(ui.Center).Tooltip(b.Model).Children(func() {
 								ui.Text(c, shortModelName(b.Model)).FontSize(12).TextColor(pal.Text).
 									Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 								uiMeter(c, ratio, 56, 5)
-								ui.Text(c, fmt.Sprintf("%d/%d", b.Active, b.Limit)).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
+								ui.Text(c, limitText).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
 								if b.Waiting > 0 {
 									uiBadge(c, fmt.Sprintf(m.Text("liveBucketWaiting"), b.Waiting), toneWarning)
 								}

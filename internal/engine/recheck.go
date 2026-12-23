@@ -90,7 +90,7 @@ func (e *Engine) recheckStatus(q followup.Recheck, viewer int64) RecheckStatus {
 		return status
 	}
 	status.Reason, status.RetryAt = policy.RecheckGate(e.input(pr, e.clock.Now()))
-	if status.Reason == policy.ReasonReady && (pr.running != nil || pr.publishing || e.recheckCapacityBusy()) {
+	if status.Reason == policy.ReasonReady && (pr.running != nil || pr.publishing || e.recheckCapacityBusy() || !e.poolCanStartPR(pr)) {
 		status.Reason = "busy"
 	}
 	return status

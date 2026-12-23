@@ -114,6 +114,7 @@ func (f configForm) changedFields(base store.Config) ([]string, error) {
 	add("plan", base.Plan != next.Plan)
 	add("intensity", base.Intensity != next.Intensity)
 	add("concurrency", base.Concurrency != next.Concurrency)
+	add("worker_concurrency", base.WorkerConcurrency != next.WorkerConcurrency)
 	add("idle_timeout", base.IdleTimeout != next.IdleTimeout)
 	add("timeout", base.Timeout != next.Timeout)
 	add("max_lines", base.MaxLines != next.MaxLines)
