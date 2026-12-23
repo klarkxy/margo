@@ -323,5 +323,22 @@ func (b layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, e
 	if err != nil && (err == errSkippedBinary || b.fallback(ctx, err)) {
 		return b.worktreeBackend.Grep(ctx, o)
 	}
-	return matches, err
+	if err != nil {
+		return nil, formatGrepError(err, o.Pattern)
+	}
+	if (o.Mode == "" || o.Mode == "content") && b.RepoDir != "" && b.rev != "" && b.Snapshot.Backend != "layerfs-strict" {
+		matchRe := compileGrepRegex(o.Pattern, o.IgnoreCase)
+		for _, m := range matches {
+			if !m.IsHit || m.Binary || m.Column > 0 || len(m.Text) <= maxGrepSnippetBytes {
+				continue
+			}
+			if col, _ := locateGrepMatch(matchRe, m.Text, 0); col <= 0 {
+				if gitMatches, gitErr := b.worktreeBackend.Grep(ctx, o); gitErr == nil {
+					return gitMatches, nil
+				}
+				break
+			}
+		}
+	}
+	return matches, nil
 }

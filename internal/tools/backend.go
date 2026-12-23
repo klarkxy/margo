@@ -135,6 +135,8 @@ func (env worktreeBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch
 		args = append(args, "-l")
 	case "count":
 		args = append(args, "-c")
+	default:
+		args = append(args, "--column")
 	}
 	if env.Worktree {
 		args = append(args, "--untracked")
@@ -154,7 +156,7 @@ func (env worktreeBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch
 	if err != nil {
 		var ge *gitError
 		if !errors.As(err, &ge) || ge.ExitCode != 1 {
-			return nil, err
+			return nil, formatGrepError(err, o.Pattern)
 		}
 		out = ""
 	}
@@ -182,7 +184,7 @@ func (env worktreeBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch
 			entries, _ = parseGrepContent(out, env.knownPaths(ctx, o.Glob))
 		}
 		for _, e := range entries {
-			matches = append(matches, GrepMatch{Path: e.path, Line: e.line, Text: e.text, Binary: e.binary, IsHit: e.match})
+			matches = append(matches, GrepMatch{Path: e.path, Line: e.line, Column: e.column, Text: e.text, Binary: e.binary, IsHit: e.match})
 		}
 	}
 	return matches, nil

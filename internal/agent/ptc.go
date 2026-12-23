@@ -20,6 +20,11 @@ type structuredReadTool interface {
 	ReadJSON(context.Context, json.RawMessage, int) (json.RawMessage, error)
 }
 
+type safeReadError interface {
+	error
+	SafeReadMessage() string
+}
+
 // StructuredRead forwards a wrapped tool without invoking its native evidence tracker.
 func StructuredRead(ctx context.Context, tool Tool, raw json.RawMessage, limit int) (json.RawMessage, error) {
 	t, ok := tool.(structuredReadTool)
@@ -78,6 +83,25 @@ func (cfg RunConfig) ptcHost(readLimit func() int) ptcworker.Host {
 			}
 			if errors.Is(err, ErrReadBudget) {
 				return nil, ErrReadBudget
+			}
+			var safeErr safeReadError
+			if errors.As(err, &safeErr) {
+				payload, marshalErr := json.Marshal(struct {
+					OK    bool       `json:"ok"`
+					Items []struct{} `json:"items"`
+					Error string     `json:"error"`
+				}{
+					OK:    false,
+					Items: []struct{}{},
+					Error: safeErr.SafeReadMessage(),
+				})
+				if marshalErr != nil {
+					return nil, errors.New("read failed")
+				}
+				if limit > 0 && len(payload) > limit {
+					return nil, ErrReadBudget
+				}
+				return payload, nil
 			}
 			if err != nil {
 				return nil, errors.New("read failed")

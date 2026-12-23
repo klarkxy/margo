@@ -76,6 +76,7 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string, nat
 	}
 	var entries []grepEntry
 	counts := map[string]int{}
+	var matchRe = compileGrepRegex(o.pattern, o.ignoreCase)
 	for _, m := range matches {
 		if err := ctx.Err(); err != nil {
 			return grepResult{}, err
@@ -87,7 +88,11 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string, nat
 			if m.Binary {
 				m.Text = "[binary file matches]"
 			}
-			entries = append(entries, grepEntry{path: m.Path, line: m.Line, text: m.Text, binary: m.Binary, match: m.IsHit})
+			col, matchLen := m.Column, 0
+			if m.IsHit && !m.Binary {
+				col, matchLen = locateGrepMatch(matchRe, m.Text, col)
+			}
+			entries = append(entries, grepEntry{path: m.Path, line: m.Line, column: col, matchLen: matchLen, text: m.Text, binary: m.Binary, match: m.IsHit})
 		} else if m.IsHit {
 			counts[m.Path] += max(1, m.Count)
 		}
@@ -134,6 +139,8 @@ type searchItem struct {
 	Context        []searchContext `json:"context,omitempty"`
 	TextClipped    bool            `json:"text_clipped,omitempty"`
 	ContextClipped bool            `json:"context_clipped,omitempty"`
+	matchOffset    int
+	matchLen       int
 }
 
 type searchMeta struct {
@@ -211,6 +218,10 @@ func (env Env) searchJSON(ctx context.Context, name string, raw json.RawMessage)
 						item.Line = 0
 					} else if e.match {
 						item.Text = &e.text
+						if e.column > 0 {
+							item.matchOffset = e.column - 1
+							item.matchLen = e.matchLen
+						}
 					} else {
 						item.Context = append(item.Context, searchContext{e.line, e.text})
 					}
@@ -260,22 +271,26 @@ func searchPageJSON(ctx context.Context, limit, offset, maxResults, total int, p
 			if len(data) > budget && item.Text != nil {
 				text := *item.Text
 				item.TextClipped = true
-				lo, hi := 0, min(len(text), max(0, budget))
-				for lo < hi {
-					mid := (lo + hi + 1) / 2
-					*item.Text = text[:mid]
-					trial, _ := json.Marshal(item)
-					if len(trial) <= budget {
-						lo = mid
-					} else {
-						hi = mid - 1
+				if item.matchOffset > 0 {
+					_, data = clipCenteredJSONText(item, text, budget)
+				} else {
+					lo, hi := 0, min(len(text), max(0, budget))
+					for lo < hi {
+						mid := (lo + hi + 1) / 2
+						*item.Text = text[:mid]
+						trial, _ := json.Marshal(item)
+						if len(trial) <= budget {
+							lo = mid
+						} else {
+							hi = mid - 1
+						}
 					}
+					for lo > 0 && lo < len(text) && !utf8.RuneStart(text[lo]) {
+						lo--
+					}
+					*item.Text = text[:lo]
+					data, _ = json.Marshal(item)
 				}
-				for lo > 0 && lo < len(text) && !utf8.RuneStart(text[lo]) {
-					lo--
-				}
-				*item.Text = text[:lo]
-				data, _ = json.Marshal(item)
 			}
 			if len(data) > budget {
 				return nil, agent.ErrReadBudget
