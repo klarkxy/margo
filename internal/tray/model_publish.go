@@ -240,3 +240,43 @@ func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation
 	m.finishDraftLocked(confirm.draftID)
 	return nil
 }
+
+func (m *Model) ReconcileAll(ctx context.Context) error {
+	m.beginAction()
+	prs, err := m.client.PRs(ctx)
+	if err != nil {
+		return m.record(err)
+	}
+	drafts, err := m.client.Drafts(ctx)
+	if err != nil {
+		return m.record(err)
+	}
+	closed := make(map[string]bool, len(prs))
+	for _, view := range prs {
+		if closedForInbox(view) {
+			closed[prKeyForParts(view.Key.FullName(), view.Key.Number)] = true
+		}
+	}
+	publishing := m.publishingDraftIDs(prs, drafts)
+	var errs []error
+	for _, draft := range drafts {
+		if !actionableDraft(draft, publishing) || !draft.HasPublishIntent || draft.PublishIntentID == "" {
+			continue
+		}
+		if closed[prKeyForParts(draft.Owner+"/"+draft.Repo, draft.Number)] {
+			continue
+		}
+		m.draftOpMu.Lock()
+		_, rerr := m.client.ReconcileDraft(ctx, draft.ID, draft.PublishIntentID)
+		if rerr == nil {
+			m.mu.Lock()
+			m.finishDraftLocked(draft.ID)
+			m.mu.Unlock()
+		}
+		m.draftOpMu.Unlock()
+		if rerr != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", draft.ID, rerr))
+		}
+	}
+	return m.record(errors.Join(errs...))
+}

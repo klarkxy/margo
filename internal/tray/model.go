@@ -326,6 +326,7 @@ type Model struct {
 	repoShortcutQuery     bool
 	filterTab             int
 	wbMode                int
+	inboxKindFilter       AttentionKind
 	queueFilter           int
 	runPage               runHistoryPage
 	compactDetail         bool

@@ -52,6 +52,10 @@ func (e *Engine) currentOwner(pr *prState, a *AttemptView) bool {
 	return a.login != "" || pos >= e.replayedAttempts
 }
 
+func legacyUntagged(a *AttemptView) bool {
+	return a != nil && a.login == ""
+}
+
 func requestTrigger(req *state.Request) policy.Trigger {
 	if req.Via == string(policy.TriggerBatchRetry) {
 		return policy.TriggerBatchRetry
@@ -163,11 +167,19 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 	case v.Reason == policy.ReasonFailed:
 		if s.LastFailure != nil && s.LastFailure.ID == pr.decision.FailedAttemptID && pr.decision.FailedAttemptID != "" {
 			s.State = "failed"
+		} else if e.me != "" && pr.decision.FailedAttemptID != "" {
+			if failed := e.attempts[pr.decision.FailedAttemptID]; legacyUntagged(failed) && (failed.Outcome == state.OutcomeFailed || failed.Outcome == state.OutcomeTimedOut) {
+				s.State = "failed"
+			} else {
+				s.Reason = ""
+			}
 		} else {
 			s.Reason = ""
 		}
 	case v.Reason == policy.ReasonAlreadyReviewed:
-		if v.Last == nil || s.Latest != nil && s.Latest.Outcome == state.OutcomeSucceeded {
+		if v.Last == nil || s.Latest != nil && s.Latest.Outcome == state.OutcomeSucceeded ||
+			e.me != "" && (legacyUntagged(v.Last) && v.Last.Outcome == state.OutcomeSucceeded ||
+				v.Head != "" && !strings.EqualFold(v.Last.Head, v.Head)) {
 			s.State = "done"
 		}
 	case v.Action == policy.ActionIdle:
