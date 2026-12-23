@@ -14,8 +14,8 @@ func inlineSeverityDraft(id, repo string) store.Draft {
 	return store.Draft{
 		ID: id, Owner: "o", Repo: repo, Number: 7, HeadSHA: "abcdef1234567890", Language: "en",
 		Findings: []finding.Finding{
-			{ID: "fhigh", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 10, EndLine: 10, Title: "high bug", Scenario: "high scenario", Inline: true},
-			{ID: "flow", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "y.go", StartLine: 20, EndLine: 20, Title: "low bug", Scenario: "low scenario", Inline: true},
+			{ID: "fhigh", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "x.go", StartLine: 10, EndLine: 10, Title: "high bug", Scenario: "high scenario", Inline: true},
+			{ID: "flow", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "y.go", StartLine: 20, EndLine: 20, Title: "low bug", Scenario: "low scenario", Inline: true},
 			{ID: "finfo", Kind: finding.KindBug, Severity: finding.SeverityInfo, Path: "z.go", StartLine: 30, EndLine: 30, Title: "info nit", Scenario: "info scenario", Inline: true},
 		},
 	}
@@ -23,9 +23,9 @@ func inlineSeverityDraft(id, repo string) store.Draft {
 
 func TestDraftPreviewFollowsLiveInlineMinSeverity(t *testing.T) {
 	f := newAPIFixtureOpts(t, enginetest.Options{Config: func(cfg *store.Config) {
-		cfg.InlineMinSeverity = store.InlineMinSeverityLow
+		cfg.InlineMinSeverity = store.InlineMinSeverityWarning
 		cfg.Repos = []store.RepoConfig{
-			{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityMedium},
+			{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityError},
 			{Name: "o/info", InlineMinSeverity: store.InlineMinSeverityInfo},
 			{Name: "o/global"},
 		}
@@ -86,13 +86,13 @@ func TestDraftPreviewKeepsPublishedInlineMinSeveritySnapshot(t *testing.T) {
 		cfg.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityInfo}}
 	}}, stubRepoInfo{})
 	posted := inlineSeverityDraft("inline-posted", "r")
-	posted.Posted = &store.PostRecord{ReviewID: 1, HTMLURL: "https://example.invalid/review/1", InlineMinSeverity: store.InlineMinSeverityMedium}
+	posted.Posted = &store.PostRecord{ReviewID: 1, HTMLURL: "https://example.invalid/review/1", InlineMinSeverity: store.InlineMinSeverityError}
 	legacy := inlineSeverityDraft("inline-legacy", "r")
 	legacy.Posted = &store.PostRecord{ReviewID: 2, HTMLURL: "https://example.invalid/review/2"}
 	pending := inlineSeverityDraft("inline-pending", "r")
 	pending.PublishIntent = &store.PublishIntent{ID: "intent"}
 	pendingSnapshot := inlineSeverityDraft("inline-pending-snapshot", "r")
-	pendingSnapshot.PublishIntent = &store.PublishIntent{ID: "intent-2", InlineMinSeverity: store.InlineMinSeverityMedium}
+	pendingSnapshot.PublishIntent = &store.PublishIntent{ID: "intent-2", InlineMinSeverity: store.InlineMinSeverityError}
 	for _, d := range []*store.Draft{&posted, &legacy, &pending, &pendingSnapshot} {
 		if err := f.harness.Book.SaveDraft(d); err != nil {
 			t.Fatal(err)

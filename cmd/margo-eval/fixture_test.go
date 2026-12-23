@@ -95,8 +95,8 @@ func TestLocalCaseReports(t *testing.T) {
 
 	t.Run("hit, false positive, and miss", func(t *testing.T) {
 		report, markdown, err := runFixture(t, fixtureModel{text: `{"findings":[
-			{"kind":"bug","severity":"low","path":"hit.go","start_line":3,"end_line":3,"title":"Expected finding","scenario":"scenario","evidence":[{"path":"hit.go","start_line":3,"end_line":3,"note":"note"}],"example":"example","fix":"fix"},
-			{"kind":"bug","severity":"low","path":"known.go","start_line":3,"end_line":3,"title":"Known false positive","scenario":"scenario","evidence":[{"path":"known.go","start_line":3,"end_line":3,"note":"note"}],"example":"example","fix":"fix"}
+			{"kind":"bug","severity":"warning","path":"hit.go","start_line":3,"end_line":3,"title":"Expected finding","scenario":"scenario","evidence":[{"path":"hit.go","start_line":3,"end_line":3,"note":"note"}],"example":"example","fix":"fix"},
+			{"kind":"bug","severity":"warning","path":"known.go","start_line":3,"end_line":3,"title":"Known false positive","scenario":"scenario","evidence":[{"path":"known.go","start_line":3,"end_line":3,"note":"note"}],"example":"example","fix":"fix"}
 		]}`})
 		if err != nil {
 			t.Fatal(err)

@@ -11,19 +11,19 @@ import (
 func TestReposSetInlineMinSeverity(t *testing.T) {
 	isolateModelsTest(t)
 	var stdout, stderr bytes.Buffer
-	if code := runReposIO([]string{"set", "owner/repo", "--inline-min-severity", "medium"}, &stdout, &stderr); code != 0 {
+	if code := runReposIO([]string{"set", "owner/repo", "--inline-min-severity", "error"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("repos set --inline-min-severity exit %d: %s", code, stderr.String())
 	}
 	cfg, err := store.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Repos) != 1 || cfg.Repos[0].InlineMinSeverity != "medium" {
+	if len(cfg.Repos) != 1 || cfg.Repos[0].InlineMinSeverity != "error" {
 		t.Fatalf("saved repo = %#v", cfg.Repos)
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := runReposIO([]string{"list"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "inline_min_severity=medium") {
+	if code := runReposIO([]string{"list"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "inline_min_severity=error") {
 		t.Fatalf("repos list exit %d output %q", code, stdout.String())
 	}
 	stdout.Reset()
@@ -38,7 +38,7 @@ func TestReposSetInlineMinSeverity(t *testing.T) {
 	if cfg.Repos[0].InlineMinSeverity != "" || cfg.Repos[0].HasReviewOverrides() {
 		t.Fatalf("default did not clear the override: %#v", cfg.Repos[0])
 	}
-	for _, bad := range []string{"severe", "warning", "3"} {
+	for _, bad := range []string{"severe", "high", "medium", "low", "3"} {
 		stdout.Reset()
 		stderr.Reset()
 		if code := runReposIO([]string{"set", "owner/repo", "--inline-min-severity", bad}, &stdout, &stderr); code != 2 {
@@ -54,8 +54,8 @@ func TestReposSetInlineMinSeverity(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := runReposIO([]string{"set", "owner/repo", "--inline-min-severity", "low"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("repos set low exit %d: %s", code, stderr.String())
+	if code := runReposIO([]string{"set", "owner/repo", "--inline-min-severity", "warning"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repos set warning exit %d: %s", code, stderr.String())
 	}
 	stdout.Reset()
 	stderr.Reset()

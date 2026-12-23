@@ -30,7 +30,7 @@ func makeInlineDraft(n int) store.Draft {
 		findings[i] = finding.Finding{
 			ID:        fmt.Sprintf("f%03d", i+1),
 			Kind:      finding.KindBug,
-			Severity:  finding.SeverityHigh,
+			Severity:  finding.SeverityError,
 			Path:      "pkg/file.go",
 			StartLine: i + 1,
 			EndLine:   i + 1,

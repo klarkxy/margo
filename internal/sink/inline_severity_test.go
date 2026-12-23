@@ -4,12 +4,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func TestGitHubReviewInlineMinSeverityMediumFoldsLowAndInfo(t *testing.T) {
+func TestGitHubReviewInlineMinSeverityErrorFoldsWarningAndInfo(t *testing.T) {
 	d := foldedDraft("en")
-	d.InlineMinSeverity = store.InlineMinSeverityMedium
+	d.InlineMinSeverity = store.InlineMinSeverityError
 	body, comments, posted, skipped := GitHubReview(d, nil, nil)
 	if len(comments) != 1 || len(posted) != 5 || len(skipped) != 0 {
 		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
@@ -25,7 +26,7 @@ func TestGitHubReviewInlineMinSeverityMediumFoldsLowAndInfo(t *testing.T) {
 		}
 	}
 	for _, part := range []string{
-		"**5 findings** (🟠 1 high · 🟢 2 low · 🔵 2 info; 1 inline)",
+		"**5 findings** (🟠 1 error · 🟡 2 warning · 🔵 2 info; 1 inline)",
 		"<details><summary>4 minor findings</summary>",
 		`<!-- margo {"id":"finfobody","kind":"security"} -->`,
 		`<!-- margo {"id":"finfo","kind":"bug"} -->`,
@@ -66,7 +67,7 @@ func TestGitHubReviewInlineMinSeverityInfoKeepsAllInline(t *testing.T) {
 			t.Errorf("info threshold did not keep %q inline", title)
 		}
 	}
-	if !strings.Contains(body, "**5 findings** (🟠 1 high · 🟢 2 low · 🔵 2 info; 3 inline)") {
+	if !strings.Contains(body, "**5 findings** (🟠 1 error · 🟡 2 warning · 🔵 2 info; 3 inline)") {
 		t.Fatalf("summary counts wrong:\n%s", body)
 	}
 	preview := DraftPreview(d, nil, nil)
@@ -82,7 +83,7 @@ func TestGitHubReviewInlineMinSeverityTitlesPerLanguage(t *testing.T) {
 		"en": "<details><summary>4 minor findings</summary>",
 	} {
 		d := foldedDraft(language)
-		d.InlineMinSeverity = store.InlineMinSeverityMedium
+		d.InlineMinSeverity = store.InlineMinSeverityError
 		body, _, _, _ := GitHubReview(d, nil, nil)
 		if !strings.Contains(body, want) {
 			t.Errorf("%s body missing %q:\n%s", language, want, body)
@@ -106,15 +107,47 @@ func TestDraftPreviewMarksFoldedFindings(t *testing.T) {
 
 func TestGitHubReviewPostedSnapshotOverridesDraftThreshold(t *testing.T) {
 	d := foldedDraft("en")
-	d.InlineMinSeverity = store.InlineMinSeverityLow
+	d.InlineMinSeverity = store.InlineMinSeverityWarning
 	d.Posted = &store.PostRecord{} // written before the setting existed
 	_, comments, _, _ := GitHubReview(d, nil, nil)
 	if len(comments) != 3 {
 		t.Fatalf("historical posted draft with no snapshot should keep info inline, got %d comments", len(comments))
 	}
-	d.Posted.InlineMinSeverity = store.InlineMinSeverityHigh
+	d.Posted.InlineMinSeverity = store.InlineMinSeverityError
 	_, comments, _, _ = GitHubReview(d, nil, nil)
 	if len(comments) != 1 {
 		t.Fatalf("posted snapshot should win over live threshold, got %d comments", len(comments))
+	}
+}
+
+func TestGitHubReviewLegacyMediumSnapshotKeepsLegacyLowFoldedAndCanonicalPreview(t *testing.T) {
+	d := store.Draft{
+		ID:       "repo-7-abcdef1-legacy",
+		Owner:    "owner",
+		Repo:     "repo",
+		Number:   7,
+		HTMLURL:  "https://github.com/owner/repo/pull/7",
+		HeadSHA:  "abcdef1234567890",
+		Language: "en",
+		Posted:   &store.PostRecord{InlineMinSeverity: "medium"},
+		Findings: []finding.Finding{
+			{ID: "fmed", Kind: finding.KindBug, Severity: finding.Severity("medium"), Path: "x.go", StartLine: 10, EndLine: 10, Title: "legacy medium", Scenario: "med scenario", Inline: true},
+			{ID: "flow", Kind: finding.KindBug, Severity: finding.Severity("low"), Path: "y.go", StartLine: 20, EndLine: 20, Title: "legacy low", Scenario: "low scenario", Inline: true},
+			{ID: "finv", Kind: finding.KindInvestigate, Severity: finding.Severity("high"), Path: "z.go", StartLine: 30, EndLine: 30, Title: "legacy investigate", Scenario: "inv scenario", Inline: true},
+		},
+	}
+	body, comments, posted, skipped := GitHubReview(d, nil, nil)
+	if len(comments) != 1 || len(posted) != 2 || len(skipped) != 1 {
+		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
+	}
+	if !strings.Contains(comments[0].Body, "legacy medium") || !strings.Contains(body, "legacy low") {
+		t.Fatalf("legacy medium snapshot did not keep legacy low folded:\ncomments=%#v\nbody=%s", comments, body)
+	}
+	preview := DraftPreview(d, nil, nil)
+	if !strings.Contains(preview, "- flow [warning] y.go:20 legacy low") {
+		t.Fatalf("preview folded list did not canonicalize legacy severity:\n%s", preview)
+	}
+	if !strings.Contains(preview, "- finv: investigate [error] z.go:30 legacy investigate") {
+		t.Fatalf("preview not-posted investigate did not canonicalize legacy severity:\n%s", preview)
 	}
 }

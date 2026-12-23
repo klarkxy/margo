@@ -25,21 +25,35 @@ type Severity string
 
 const (
 	SeverityCritical Severity = "critical"
-	SeverityHigh     Severity = "high"
-	SeverityMedium   Severity = "medium"
-	SeverityLow      Severity = "low"
+	SeverityError    Severity = "error"
+	SeverityWarning  Severity = "warning"
 	SeverityInfo     Severity = "info"
 )
 
-func (s Severity) Rank() int {
+// Canonical maps legacy severity names ("high", "medium", "low") to their
+// current four-level equivalents while leaving canonical and unknown values intact.
+func (s Severity) Canonical() Severity {
 	switch s {
 	case SeverityCritical:
-		return 5
-	case SeverityHigh:
+		return SeverityCritical
+	case SeverityError, "high":
+		return SeverityError
+	case SeverityWarning, "medium", "low":
+		return SeverityWarning
+	case SeverityInfo:
+		return SeverityInfo
+	default:
+		return s
+	}
+}
+
+func (s Severity) Rank() int {
+	switch s.Canonical() {
+	case SeverityCritical:
 		return 4
-	case SeverityMedium:
+	case SeverityError:
 		return 3
-	case SeverityLow:
+	case SeverityWarning:
 		return 2
 	case SeverityInfo:
 		return 1
@@ -48,19 +62,31 @@ func (s Severity) Rank() int {
 	}
 }
 
-// Valid reports whether s is one of the five known severity levels.
+// Valid reports whether s is one of the four canonical severity levels.
 func (s Severity) Valid() bool {
-	return s.Rank() > 0
+	switch s {
+	case SeverityCritical, SeverityError, SeverityWarning, SeverityInfo:
+		return true
+	default:
+		return false
+	}
 }
 
 // Below reports a known severity ranked lower than threshold. An unknown
 // severity or threshold never counts as below, so a missing classification
 // keeps its inline comment and a missing threshold falls back to the default.
+// Legacy "low" findings remain below a legacy "medium" threshold so historical
+// snapshots and in-flight publish reconciliations keep their original folding.
 func (s Severity) Below(threshold Severity) bool {
-	if !s.Valid() || !threshold.Valid() {
+	if threshold == "medium" && s == "low" {
+		return true
+	}
+	cs := s.Canonical()
+	ct := threshold.Canonical()
+	if !cs.Valid() || !ct.Valid() {
 		return false
 	}
-	return s.Rank() < threshold.Rank()
+	return cs.Rank() < ct.Rank()
 }
 
 const (
@@ -193,7 +219,7 @@ func CandidateToFinding(c Candidate) Finding {
 	return Finding{
 		ID:           Fingerprint(c.Kind, c.Path, c.Title),
 		Kind:         c.Kind,
-		Severity:     c.Severity,
+		Severity:     c.Severity.Canonical(),
 		Path:         c.Path,
 		StartLine:    c.StartLine,
 		EndLine:      c.EndLine,

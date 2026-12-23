@@ -81,7 +81,7 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 		cfg.Repos = []store.RepoConfig{{
 			Name: "klarkxy/source", WatchMode: store.RepoWatchExclude, Model: "source-model", Effort: "high",
 			Intensity: store.IntensityHeavy, Plan: "groups", Language: "ja", Timeout: "20m", IdleTimeout: "2m",
-			TokensPerDay: 500_000, MaxLines: 12, InlineMinSeverity: store.InlineMinSeverityMedium, AutoPost: boolPtr(true),
+			TokensPerDay: 500_000, MaxLines: 12, InlineMinSeverity: store.InlineMinSeverityWarning, AutoPost: boolPtr(true),
 		}}
 		m, f := discoveryT10Fixture(t, cfg, discoveryF58(false))
 		m.openRepositoryPicker()
@@ -130,7 +130,7 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 		if copied == nil || copied.Name != "Klarkxy/New-App" || copied.Model != "source-model" || copied.Effort != "high" ||
 			copied.Intensity != store.IntensityHeavy || copied.Plan != "groups" || copied.Language != "ja" ||
 			copied.Timeout != "20m" || copied.IdleTimeout != "2m" || copied.TokensPerDay != 500_000 || copied.MaxLines != 12 ||
-			copied.InlineMinSeverity != store.InlineMinSeverityMedium ||
+			copied.InlineMinSeverity != store.InlineMinSeverityWarning ||
 			copied.AutoPost != nil || copied.EffectiveWatchMode() != store.RepoWatchExclude {
 			t.Fatalf("copied repository settings mismatch: %+v", copied)
 		}

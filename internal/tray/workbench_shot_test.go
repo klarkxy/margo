@@ -104,9 +104,9 @@ func TestWorkbenchShots(t *testing.T) {
 		Direction: "将异步拉取序号收口至 `Model` 状态锁统一校验，避免了在视图渲染层分散比对草稿 ID，分层边界清晰且维护成本低。",
 	}
 	d.Findings = []finding.Finding{
-		{ID: "race", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: "切换仓库后，较早返回的请求可能覆盖当前草稿", Scenario: "前一个请求晚于新请求完成时，界面仍会写入旧结果。", Fix: "在写入前核对草稿 ID 和请求序号。"},
-		{ID: "cache", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: "刷新失败时清空了上次可用的结果"},
-		{ID: "timeout", Kind: finding.KindInvestigate, Severity: finding.SeverityLow, Path: "internal/api/client.go", StartLine: 77, EndLine: 80, Title: "确认慢速连接下的超时策略是否符合预期"},
+		{ID: "race", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: "切换仓库后，较早返回的请求可能覆盖当前草稿", Scenario: "前一个请求晚于新请求完成时，界面仍会写入旧结果。", Fix: "在写入前核对草稿 ID 和请求序号。"},
+		{ID: "cache", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: "刷新失败时清空了上次可用的结果"},
+		{ID: "timeout", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning, Path: "internal/api/client.go", StartLine: 77, EndLine: 80, Title: "确认慢速连接下的超时策略是否符合预期"},
 	}
 	other := draft("other")
 	other.Owner, other.Repo, other.Number = "klarkxy", "margo", 151

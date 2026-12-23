@@ -229,7 +229,7 @@ func makeRunnerBatchFindings(n int) []finding.Finding {
 		out[i] = finding.Finding{
 			ID:        fmt.Sprintf("f%03d", i+1),
 			Kind:      finding.KindBug,
-			Severity:  finding.SeverityHigh,
+			Severity:  finding.SeverityError,
 			Path:      "pkg/file.go",
 			StartLine: i + 1,
 			EndLine:   i + 1,
@@ -469,7 +469,7 @@ func TestPostPartsNonComment422CleansPendingReviewAndFinalizesPartialReceipt(t *
 
 	// Also verify Partial receipt does NOT advance Rechecks status locally when
 	// GitHub resolution replies were never sent.
-	priorFinding := finding.Finding{ID: "prior-1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "old.go", StartLine: 1, EndLine: 1, Title: "prior"}
+	priorFinding := finding.Finding{ID: "prior-1", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "old.go", StartLine: 1, EndLine: 1, Title: "prior"}
 	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: priorFinding, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
 		t.Fatal(err)
 	}

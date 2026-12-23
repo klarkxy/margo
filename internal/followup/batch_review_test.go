@@ -13,7 +13,7 @@ func TestBuildRecognizesRepliesOnPartReviewRootComments(t *testing.T) {
 	fPart := finding.Finding{
 		ID:        "f001",
 		Kind:      finding.KindBug,
-		Severity:  finding.SeverityHigh,
+		Severity:  finding.SeverityError,
 		Path:      "a.go",
 		StartLine: 10,
 		EndLine:   10,
@@ -23,7 +23,7 @@ func TestBuildRecognizesRepliesOnPartReviewRootComments(t *testing.T) {
 	fPrimary := finding.Finding{
 		ID:        "f051",
 		Kind:      finding.KindBug,
-		Severity:  finding.SeverityHigh,
+		Severity:  finding.SeverityError,
 		Path:      "b.go",
 		StartLine: 20,
 		EndLine:   20,

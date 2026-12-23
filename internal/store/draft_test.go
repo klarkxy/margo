@@ -16,7 +16,7 @@ func TestSummarizeDraftIncomplete(t *testing.T) {
 	}
 	complete := Draft{
 		ID:       "d-complete",
-		Findings: []finding.Finding{{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityMedium}},
+		Findings: []finding.Finding{{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityWarning}},
 		Excluded: []DraftExcluded{{Path: "big.lock", Reason: diff.ExclusionSizeLimit}},
 	}
 	if sum := SummarizeDraft(complete, false); sum.Incomplete {
@@ -27,7 +27,7 @@ func TestSummarizeDraftIncomplete(t *testing.T) {
 func TestDraftIsIncomplete(t *testing.T) {
 	complete := Draft{
 		ID:       "d-complete",
-		Findings: []finding.Finding{{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityMedium}},
+		Findings: []finding.Finding{{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityWarning}},
 		Excluded: []DraftExcluded{
 			{Path: "big.lock", Reason: diff.ExclusionSizeLimit},
 			{Path: "extra.go", Reason: diff.ExclusionGroupLimit},

@@ -19,7 +19,7 @@ const findingsItemsJSON = `{
         "required": ["kind", "severity", "path", "start_line", "end_line", "title", "scenario", "evidence"],
         "properties": {
           "kind": { "enum": ["bug", "security", "investigate"] },
-          "severity": { "enum": ["critical", "high", "medium", "low", "info"] },
+          "severity": { "enum": ["critical", "error", "warning", "info"] },
           "path": { "type": "string" },
           "start_line": { "type": "integer", "minimum": 1 },
           "end_line": { "type": "integer", "minimum": 1 },

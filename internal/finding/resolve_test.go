@@ -353,7 +353,7 @@ func TestRelocateAcrossFilesUniqueAndAmbiguous(t *testing.T) {
 	t.Run("relocates on unique match and updates default fingerprint", func(t *testing.T) {
 		f := CandidateToFinding(Candidate{
 			Kind:         KindBug,
-			Severity:     SeverityHigh,
+			Severity:     SeverityError,
 			Path:         "wrong.go",
 			StartLine:    40,
 			EndLine:      40,
@@ -667,8 +667,8 @@ func TestFilterKnownDriftResilientFingerprintAndRenames(t *testing.T) {
 	})
 
 	t.Run("merged widened finding preserves member ExistingCode for FilterKnown", func(t *testing.T) {
-		a := Finding{Kind: KindBug, Severity: SeverityHigh, Path: "x.go", StartLine: 10, EndLine: 12, ExistingCode: "x := load()", Title: "load nil"}
-		b := Finding{Kind: KindBug, Severity: SeverityLow, Path: "x.go", StartLine: 12, EndLine: 14, ExistingCode: "use(x.Field)", Title: "deref"}
+		a := Finding{Kind: KindBug, Severity: SeverityError, Path: "x.go", StartLine: 10, EndLine: 12, ExistingCode: "x := load()", Title: "load nil"}
+		b := Finding{Kind: KindBug, Severity: SeverityWarning, Path: "x.go", StartLine: 12, EndLine: 14, ExistingCode: "use(x.Field)", Title: "deref"}
 		merged := Dedupe([]Finding{a, b})
 		knownSecond := []Finding{{
 			ID:           Fingerprint(KindBug, "x.go", "old deref title"),
@@ -846,8 +846,8 @@ func TestResolveLocationPreservesRawStartLineForCrossFileDedupe(t *testing.T) {
 		{Path: "a.go", StartLine: 18, EndLine: 20},
 		{Path: "b.go", StartLine: 40, EndLine: 40},
 	}
-	a := Finding{Kind: KindBug, Severity: SeverityHigh, Path: "a.go", StartLine: 18, EndLine: 20, ExistingCode: "x := load()", Evidence: evidence}
-	b := Finding{Kind: KindBug, Severity: SeverityLow, Path: "b.go", StartLine: 40, EndLine: 40, Evidence: evidence}
+	a := Finding{Kind: KindBug, Severity: SeverityError, Path: "a.go", StartLine: 18, EndLine: 20, ExistingCode: "x := load()", Evidence: evidence}
+	b := Finding{Kind: KindBug, Severity: SeverityWarning, Path: "b.go", StartLine: 40, EndLine: 40, Evidence: evidence}
 	ResolveLocation(&a, set, nil)
 	Anchor(&a, set)
 	Anchor(&b, set)

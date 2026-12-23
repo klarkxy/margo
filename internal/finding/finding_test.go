@@ -28,19 +28,38 @@ func TestSeverityRank(t *testing.T) {
 	tests := []struct {
 		severity Severity
 		want     int
+		valid    bool
+		canon    Severity
 	}{
-		{SeverityCritical, 5},
-		{SeverityHigh, 4},
-		{SeverityMedium, 3},
-		{SeverityLow, 2},
-		{SeverityInfo, 1},
-		{"", 0},
-		{Severity("unknown"), 0},
+		{SeverityCritical, 4, true, SeverityCritical},
+		{SeverityError, 3, true, SeverityError},
+		{SeverityWarning, 2, true, SeverityWarning},
+		{SeverityInfo, 1, true, SeverityInfo},
+		{Severity("high"), 3, false, SeverityError},
+		{Severity("medium"), 2, false, SeverityWarning},
+		{Severity("low"), 2, false, SeverityWarning},
+		{"", 0, false, ""},
+		{Severity("unknown"), 0, false, Severity("unknown")},
 	}
 	for _, tc := range tests {
 		if got := tc.severity.Rank(); got != tc.want {
 			t.Errorf("Severity(%q).Rank()=%d want %d", tc.severity, got, tc.want)
 		}
+		if got := tc.severity.Valid(); got != tc.valid {
+			t.Errorf("Severity(%q).Valid()=%v want %v", tc.severity, got, tc.valid)
+		}
+		if got := tc.severity.Canonical(); got != tc.canon {
+			t.Errorf("Severity(%q).Canonical()=%q want %q", tc.severity, got, tc.canon)
+		}
+	}
+	if !Severity("low").Below(Severity("medium")) {
+		t.Errorf(`Severity("low").Below(Severity("medium")) = false, want true`)
+	}
+	if Severity("medium").Below(Severity("medium")) {
+		t.Errorf(`Severity("medium").Below(Severity("medium")) = true, want false`)
+	}
+	if Severity("low").Below(SeverityWarning) {
+		t.Errorf(`Severity("low").Below(SeverityWarning) = true, want false`)
 	}
 }
 
@@ -64,9 +83,9 @@ func TestAnchorInsidePartialAndOutside(t *testing.T) {
 }
 
 func TestDedupeMergesOverlappingSameKindAndPath(t *testing.T) {
-	a := Finding{Kind: KindBug, Severity: SeverityLow, Path: "x.go", StartLine: 10, EndLine: 12, Title: "a", Evidence: []Ref{{Path: "x.go", StartLine: 1, EndLine: 1, Note: "a"}}}
-	b := Finding{Kind: KindBug, Severity: SeverityHigh, Path: "x.go", StartLine: 12, EndLine: 14, Title: "b", Evidence: []Ref{{Path: "x.go", StartLine: 2, EndLine: 2, Note: "b"}}}
-	c := Finding{Kind: KindSecurity, Severity: SeverityLow, Path: "x.go", StartLine: 10, EndLine: 12, Title: "c"}
+	a := Finding{Kind: KindBug, Severity: SeverityWarning, Path: "x.go", StartLine: 10, EndLine: 12, Title: "a", Evidence: []Ref{{Path: "x.go", StartLine: 1, EndLine: 1, Note: "a"}}}
+	b := Finding{Kind: KindBug, Severity: SeverityError, Path: "x.go", StartLine: 12, EndLine: 14, Title: "b", Evidence: []Ref{{Path: "x.go", StartLine: 2, EndLine: 2, Note: "b"}}}
+	c := Finding{Kind: KindSecurity, Severity: SeverityWarning, Path: "x.go", StartLine: 10, EndLine: 12, Title: "c"}
 	out := Dedupe([]Finding{a, b, c})
 	if len(out) != 2 {
 		t.Fatalf("got %d findings", len(out))
@@ -77,7 +96,7 @@ func TestDedupeMergesOverlappingSameKindAndPath(t *testing.T) {
 			merged = f
 		}
 	}
-	if merged.Severity != SeverityHigh || merged.StartLine != 10 || merged.EndLine != 14 || len(merged.Evidence) != 2 {
+	if merged.Severity != SeverityError || merged.StartLine != 10 || merged.EndLine != 14 || len(merged.Evidence) != 2 {
 		t.Fatalf("bad merge: %#v", merged)
 	}
 }
@@ -88,7 +107,7 @@ func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 	const service = "internal/serve/serve.go"
 
 	modelReport := Finding{
-		ID: "28a333da4659", Kind: KindBug, Severity: SeverityMedium, Inline: true,
+		ID: "28a333da4659", Kind: KindBug, Severity: SeverityError, Inline: true,
 		Path: model, StartLine: 771, EndLine: 774,
 		Title: "已保存的作者关联角色在芯片上不可见，关掉可见芯片也关不掉",
 		Evidence: []Ref{
@@ -101,7 +120,7 @@ func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 		},
 	}
 	dashboardReport := Finding{
-		ID: "d72aa4c9799f", Kind: KindBug, Severity: SeverityLow, Inline: true,
+		ID: "d72aa4c9799f", Kind: KindBug, Severity: SeverityWarning, Inline: true,
 		Path: dashboard, StartLine: 384, EndLine: 394,
 		Title:    "四个角色芯片之外的 author association 不会显示，但保存后仍然生效",
 		Scenario: "保存时会保留隐藏角色，\n轮询仍按它们放行。",
@@ -150,7 +169,7 @@ func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 
 	t.Run("overlap with an earlier member after the anchor moves", func(t *testing.T) {
 		third := Finding{
-			Kind: KindBug, Severity: SeverityLow, Path: dashboard, StartLine: 393, EndLine: 396,
+			Kind: KindBug, Severity: SeverityWarning, Path: dashboard, StartLine: 393, EndLine: 396,
 			Title: "Hidden roles stay active",
 		}
 		out := Dedupe([]Finding{dashboardReport, modelReport, third})
@@ -202,8 +221,8 @@ func TestAnchorThenDedupeMatchesOriginalAndClippedEvidenceStarts(t *testing.T) {
 		{Path: "y.go", StartLine: 22, EndLine: 22},
 	}
 	input := []Finding{
-		{Kind: KindBug, Severity: SeverityHigh, Path: "x.go", StartLine: 8, EndLine: 12, Evidence: evidence},
-		{Kind: KindBug, Severity: SeverityLow, Path: "y.go", StartLine: 20, EndLine: 22, Evidence: evidence},
+		{Kind: KindBug, Severity: SeverityError, Path: "x.go", StartLine: 8, EndLine: 12, Evidence: evidence},
+		{Kind: KindBug, Severity: SeverityWarning, Path: "y.go", StartLine: 20, EndLine: 22, Evidence: evidence},
 	}
 	for i := range input {
 		Anchor(&input[i], set)
@@ -222,8 +241,8 @@ func TestDedupeBreaksAnchorTiesDeterministicallyAndKeepsExample(t *testing.T) {
 		{Path: "a.go", StartLine: 10, EndLine: 12},
 		{Path: "b.go", StartLine: 20, EndLine: 22},
 	}
-	a := Finding{ID: "a", Kind: KindBug, Severity: SeverityMedium, Inline: true, Path: "a.go", StartLine: 10, EndLine: 12, Evidence: evidence}
-	b := Finding{ID: "b", Kind: KindBug, Severity: SeverityMedium, Inline: true, Path: "b.go", StartLine: 20, EndLine: 22,
+	a := Finding{ID: "a", Kind: KindBug, Severity: SeverityWarning, Inline: true, Path: "a.go", StartLine: 10, EndLine: 12, Evidence: evidence}
+	b := Finding{ID: "b", Kind: KindBug, Severity: SeverityWarning, Inline: true, Path: "b.go", StartLine: 20, EndLine: 22,
 		Title: "Triggers twice", Example: "Submit\nthe same request twice.", Evidence: evidence}
 	ref := Ref{Path: b.Path, StartLine: b.StartLine, EndLine: b.EndLine, Note: "Triggers twice — Submit the same request twice."}
 	for _, input := range [][]Finding{{a, b}, {b, a}} {
@@ -245,15 +264,15 @@ func TestDedupePreservesInlineAnchorOverHigherSeverityNonInline(t *testing.T) {
 		{Path: service, StartLine: 225, EndLine: 230},
 	}
 	inline := Finding{
-		Kind: KindBug, Severity: SeverityLow, Inline: true, Path: dashboard, StartLine: 384, EndLine: 394,
+		Kind: KindBug, Severity: SeverityWarning, Inline: true, Path: dashboard, StartLine: 384, EndLine: 394,
 		Title: "Hidden dashboard roles remain active", Evidence: evidence,
 	}
 	overlap := Finding{
-		Kind: KindBug, Severity: SeverityLow, Inline: true, Path: dashboard, StartLine: 390, EndLine: 396,
+		Kind: KindBug, Severity: SeverityWarning, Inline: true, Path: dashboard, StartLine: 390, EndLine: 396,
 		Title: "Hidden roles cannot be toggled",
 	}
 	nonInline := Finding{
-		ID: "high", Kind: KindBug, Severity: SeverityHigh, Path: service, StartLine: 225, EndLine: 230,
+		ID: "high", Kind: KindBug, Severity: SeverityError, Path: service, StartLine: 225, EndLine: 230,
 		Title: "Hidden roles bypass the dashboard filter", Scenario: "Polling still accepts hidden roles.", Evidence: evidence,
 	}
 	out := Dedupe([]Finding{inline, overlap, nonInline})
@@ -277,9 +296,9 @@ func TestDedupeFoldsGroupsMatchedByALaterBridge(t *testing.T) {
 	aRef := Ref{Path: "a.go", StartLine: 10, EndLine: 12}
 	bRef := Ref{Path: "b.go", StartLine: 50, EndLine: 52}
 	cRef := Ref{Path: "c.go", StartLine: 80, EndLine: 82}
-	a := Finding{Kind: KindBug, Severity: SeverityLow, Path: "a.go", StartLine: 10, EndLine: 12, Title: "A", Evidence: []Ref{aRef, bRef}}
-	b := Finding{Kind: KindBug, Severity: SeverityLow, Path: "b.go", StartLine: 50, EndLine: 52, Title: "B", Evidence: []Ref{aRef, bRef, cRef}}
-	c := Finding{ID: "high", Kind: KindBug, Severity: SeverityHigh, Path: "c.go", StartLine: 80, EndLine: 82, Title: "C", Evidence: []Ref{bRef, cRef}}
+	a := Finding{Kind: KindBug, Severity: SeverityWarning, Path: "a.go", StartLine: 10, EndLine: 12, Title: "A", Evidence: []Ref{aRef, bRef}}
+	b := Finding{Kind: KindBug, Severity: SeverityWarning, Path: "b.go", StartLine: 50, EndLine: 52, Title: "B", Evidence: []Ref{aRef, bRef, cRef}}
+	c := Finding{ID: "high", Kind: KindBug, Severity: SeverityError, Path: "c.go", StartLine: 80, EndLine: 82, Title: "C", Evidence: []Ref{bRef, cRef}}
 	out := Dedupe([]Finding{a, c, b})
 	if len(out) != 1 {
 		t.Fatalf("got %d findings, want one", len(out))
@@ -312,11 +331,11 @@ func TestDedupeWidensWinningAnchorAcrossFoldedMembers(t *testing.T) {
 		{Path: "a.go", StartLine: 10, EndLine: 12},
 		{Path: "c.go", StartLine: 90, EndLine: 100},
 	}
-	a := Finding{Kind: KindBug, Severity: SeverityLow, Path: "a.go", StartLine: 10, EndLine: 12, Inline: true, Evidence: evidence}
-	c := Finding{ID: "high", Kind: KindBug, Severity: SeverityHigh, Path: "c.go", StartLine: 80, EndLine: 90, Inline: true}
-	f := Finding{Kind: KindBug, Severity: SeverityLow, Path: "c.go", StartLine: 90, EndLine: 100, Inline: true, Evidence: evidence}
+	a := Finding{Kind: KindBug, Severity: SeverityWarning, Path: "a.go", StartLine: 10, EndLine: 12, Inline: true, Evidence: evidence}
+	c := Finding{ID: "high", Kind: KindBug, Severity: SeverityError, Path: "c.go", StartLine: 80, EndLine: 90, Inline: true}
+	f := Finding{Kind: KindBug, Severity: SeverityWarning, Path: "c.go", StartLine: 90, EndLine: 100, Inline: true, Evidence: evidence}
 
-	tail := Finding{Kind: KindBug, Severity: SeverityLow, Path: "c.go", StartLine: 100, EndLine: 110, Inline: true,
+	tail := Finding{Kind: KindBug, Severity: SeverityWarning, Path: "c.go", StartLine: 100, EndLine: 110, Inline: true,
 		Evidence: []Ref{evidence[0], {Path: "c.go", StartLine: 100, EndLine: 110}}}
 	withTail := a
 	withTail.Evidence = append(slices.Clone(evidence), tail.Evidence[1])
@@ -358,9 +377,9 @@ func TestDedupeKeepsHighestSeverity(t *testing.T) {
 		second Severity
 		want   Severity
 	}{
-		{name: "medium then critical", first: SeverityMedium, second: SeverityCritical, want: SeverityCritical},
-		{name: "critical then medium", first: SeverityCritical, second: SeverityMedium, want: SeverityCritical},
-		{name: "info then low", first: SeverityInfo, second: SeverityLow, want: SeverityLow},
+		{name: "warning then critical", first: SeverityWarning, second: SeverityCritical, want: SeverityCritical},
+		{name: "critical then warning", first: SeverityCritical, second: SeverityWarning, want: SeverityCritical},
+		{name: "info then warning", first: SeverityInfo, second: SeverityWarning, want: SeverityWarning},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -379,13 +398,12 @@ func TestDedupeKeepsHighestSeverity(t *testing.T) {
 
 func TestDedupeSortsBySeverityRank(t *testing.T) {
 	out := Dedupe([]Finding{
-		{Kind: KindBug, Severity: SeverityLow, Path: "x.go", StartLine: 30, EndLine: 30},
+		{Kind: KindBug, Severity: SeverityWarning, Path: "x.go", StartLine: 20, EndLine: 20},
 		{Kind: KindBug, Severity: SeverityCritical, Path: "x.go", StartLine: 1, EndLine: 1},
 		{Kind: KindBug, Severity: SeverityInfo, Path: "x.go", StartLine: 40, EndLine: 40},
-		{Kind: KindBug, Severity: SeverityHigh, Path: "x.go", StartLine: 10, EndLine: 10},
-		{Kind: KindBug, Severity: SeverityMedium, Path: "x.go", StartLine: 20, EndLine: 20},
+		{Kind: KindBug, Severity: SeverityError, Path: "x.go", StartLine: 10, EndLine: 10},
 	})
-	want := []Severity{SeverityCritical, SeverityHigh, SeverityMedium, SeverityLow, SeverityInfo}
+	want := []Severity{SeverityCritical, SeverityError, SeverityWarning, SeverityInfo}
 	if len(out) != len(want) {
 		t.Fatalf("got %d findings", len(out))
 	}
@@ -429,7 +447,7 @@ func TestAnchorShrinksRangeToFirstHunk(t *testing.T) {
 
 func TestDedupeAdoptsHigherSeverityContent(t *testing.T) {
 	lighter := Finding{
-		Kind: KindBug, Severity: SeverityMedium, Path: "x.go", StartLine: 10, EndLine: 12,
+		Kind: KindBug, Severity: SeverityWarning, Path: "x.go", StartLine: 10, EndLine: 12,
 		ID: Fingerprint(KindBug, "x.go", "extra log line"), Title: "extra log line", Scenario: "logs too much",
 	}
 	heavier := Finding{
@@ -459,7 +477,7 @@ func TestDedupeKeepsFirstContentWhenSeverityIsNotHigher(t *testing.T) {
 		ID: Fingerprint(KindBug, "x.go", "heavy"), Title: "heavy",
 	}
 	lighter := Finding{
-		Kind: KindBug, Severity: SeverityMedium, Path: "x.go", StartLine: 12, EndLine: 14,
+		Kind: KindBug, Severity: SeverityWarning, Path: "x.go", StartLine: 12, EndLine: 14,
 		ID: Fingerprint(KindBug, "x.go", "light"), Title: "light",
 	}
 	out := Dedupe([]Finding{heavier, lighter})
@@ -489,7 +507,7 @@ func TestBaseID(t *testing.T) {
 func TestCandidateToFindingDeduplicatesEvidence(t *testing.T) {
 	f := CandidateToFinding(Candidate{
 		Kind:      KindBug,
-		Severity:  SeverityMedium,
+		Severity:  SeverityWarning,
 		Path:      "a.go",
 		StartLine: 10,
 		EndLine:   12,
@@ -518,14 +536,14 @@ func TestCandidateToFindingDeduplicatesEvidence(t *testing.T) {
 
 func TestDedupeOverlappingFindingsDeduplicatesSharedEvidence(t *testing.T) {
 	low := Finding{
-		Kind: KindBug, Severity: SeverityLow, Path: "x.go", StartLine: 10, EndLine: 12, Title: "low",
+		Kind: KindBug, Severity: SeverityWarning, Path: "x.go", StartLine: 10, EndLine: 12, Title: "low",
 		Evidence: []Ref{
 			{Path: "x.go", StartLine: 10, EndLine: 12, Note: "low note"},
 			{Path: "y.go", StartLine: 5, EndLine: 5, Note: "only in low"},
 		},
 	}
 	high := Finding{
-		Kind: KindBug, Severity: SeverityHigh, Path: "x.go", StartLine: 11, EndLine: 14, Title: "high",
+		Kind: KindBug, Severity: SeverityError, Path: "x.go", StartLine: 11, EndLine: 14, Title: "high",
 		Evidence: []Ref{
 			{Path: "x.go", StartLine: 10, EndLine: 12, Note: "high note"},
 		},

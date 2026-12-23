@@ -254,13 +254,13 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 		case "planner":
 			writeSSE(`{"directions":[{"name":"flow","focus":"f1","questions":["q1?"]},{"name":"edge","focus":"f2","questions":["q2?"]}]}`, 40, 10)
 		case "d1":
-			writeSSE(`{"findings":[{"kind":"bug","severity":"high","path":"pkg/f1.go","start_line":2,"end_line":2,"title":"d1 bug","scenario":"bad","evidence":[]}]}`, 60, 15)
+			writeSSE(`{"findings":[{"kind":"bug","severity":"error","path":"pkg/f1.go","start_line":2,"end_line":2,"title":"d1 bug","scenario":"bad","evidence":[]}]}`, 60, 15)
 		case "d2":
 			if shouldFailD2 {
 				http.Error(w, `{"error":{"message":"transient 503"}}`, http.StatusServiceUnavailable)
 				return
 			}
-			writeSSE(`{"findings":[{"kind":"security","severity":"medium","path":"pkg/f2.go","start_line":3,"end_line":3,"title":"d2 sec","scenario":"bad2","evidence":[]}]}`, 70, 20)
+			writeSSE(`{"findings":[{"kind":"security","severity":"warning","path":"pkg/f2.go","start_line":3,"end_line":3,"title":"d2 sec","scenario":"bad2","evidence":[]}]}`, 70, 20)
 		}
 	}))
 	defer llmSrv.Close()

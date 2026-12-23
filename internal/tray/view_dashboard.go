@@ -1361,9 +1361,8 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 					}{
 						{"", m.Text("followDefault")},
 						{store.InlineMinSeverityCritical, m.Text("severityCritical")},
-						{store.InlineMinSeverityHigh, m.Text("severityHigh")},
-						{store.InlineMinSeverityMedium, m.Text("severityMedium")},
-						{store.InlineMinSeverityLow, m.Text("severityLow")},
+						{store.InlineMinSeverityError, m.Text("severityError")},
+						{store.InlineMinSeverityWarning, m.Text("severityWarning")},
 						{store.InlineMinSeverityInfo, m.Text("severityInfo")},
 					} {
 						selected := curInline == opt.value

@@ -32,8 +32,8 @@ func TestRunnerPublisherReconcileRefusesDraftPRPartialRecovery(t *testing.T) {
 		HeadSHA: head,
 		Status:  store.DraftOpen,
 		Findings: []finding.Finding{
-			{ID: "f001", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "a.go", StartLine: 1, EndLine: 1, Title: "b1", Scenario: "s1", Inline: true},
-			{ID: "f002", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "a.go", StartLine: 2, EndLine: 2, Title: "b2", Scenario: "s2", Inline: true},
+			{ID: "f001", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "a.go", StartLine: 1, EndLine: 1, Title: "b1", Scenario: "s1", Inline: true},
+			{ID: "f002", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "a.go", StartLine: 2, EndLine: 2, Title: "b2", Scenario: "s2", Inline: true},
 		},
 	}
 	if err := book.SaveDraft(&draft); err != nil {
@@ -181,7 +181,7 @@ func TestRunnerPublisherAutoPostPreservesReviewIDOnPartialAbandon(t *testing.T) 
 	findings := make([]finding.Finding, 55)
 	for i := range findings {
 		findings[i] = finding.Finding{
-			ID: fmt.Sprintf("f%03d", i+1), Kind: finding.KindBug, Severity: finding.SeverityHigh,
+			ID: fmt.Sprintf("f%03d", i+1), Kind: finding.KindBug, Severity: finding.SeverityError,
 			Path: "a.go", StartLine: i + 1, EndLine: i + 1, Title: fmt.Sprintf("b%d", i+1), Scenario: "s", Inline: true,
 		}
 	}
