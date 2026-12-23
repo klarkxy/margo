@@ -72,7 +72,7 @@ func (m *Model) runsSidebar(c *ui.Context, attempts []engine.AttemptView, prs []
 				c.Invalidate()
 			}
 		})
-		m.jobsQueue(c, attempts, prs, groups, resolvedDrafts(drafts))
+		m.jobsQueue(c, attempts, prs, groups, drafts)
 		if m.queueFilter == queueFilterFailed {
 			if uiButtonSmall(c, m.Text("batchRetry"), btnSecondary).AlignSelf(ui.Start).Clicked() {
 				m.openBatch(false)

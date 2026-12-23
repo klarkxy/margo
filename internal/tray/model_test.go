@@ -2259,7 +2259,7 @@ func TestDaemonHealthStatusState(t *testing.T) {
 	reset := now.Add(time.Hour)
 	status.Health.LastSuccessfulPollAt = &now
 	status.Health.PollSummary = &api.PollSummary{FailedOwners: 1, FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
-	want := []string{"Discovery paused", "GitHub limit reset " + statusLocalTime(reset), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last poll " + statusLocalTime(now)}
+	want := []string{"Discovery paused", "GitHub limit reset " + statusLocalTime(reset), "1 failed owner, 2 failed repos, 3 skipped repos", "Last poll " + statusLocalTime(now)}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("degraded health labels = %v, want %v", got, want)
 	}
@@ -2295,7 +2295,7 @@ func TestClosedTrayDaemonHealth(t *testing.T) {
 		{"ready with poll issues", &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &now, PollSummary: issue}, StateBusy, []string{
 			counts,
 			"GitHub limit reset " + statusLocalTime(reset),
-			"Failed owners: 0, failed repos: 2, skipped repos: 3",
+			"2 failed repos, 3 skipped repos",
 			"Last poll " + statusLocalTime(now),
 		}},
 	} {
