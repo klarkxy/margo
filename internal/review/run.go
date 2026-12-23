@@ -48,6 +48,7 @@ type Options struct {
 	Fresh           bool
 	RetryIncomplete bool
 	DebugLogs       bool
+	Experiments     Experiments
 
 	lane      *poolLane
 	sessionID string
@@ -92,6 +93,8 @@ type Result struct {
 	Warnings             []string
 	Rechecks             []finding.Recheck
 	TimedOut             bool
+	EvidenceCheck        *EvidenceVerificationReport
+	FilterReport         *ConservativeFilterReport
 }
 
 func markTimeoutStop(report *AgentReport, err error) {
@@ -493,7 +496,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			err = refreshErr
 		} else {
 			// A saved recheck or resumed tool turn describes only the original evidence.
-			if RecheckTask(fresh, opts.Language) != RecheckTask(opts.Input.Prior, opts.Language) {
+			if recheckTaskWithOptions(fresh, opts.Language, opts.Experiments.ReasoningFirst) != recheckTaskWithOptions(opts.Input.Prior, opts.Language, opts.Experiments.ReasoningFirst) {
 				recheckCP = nil
 			}
 			input := *opts.Input
@@ -602,6 +605,18 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	uniquifyFindingIDs(result.Findings)
 	for i := range result.Findings {
 		finding.Anchor(&result.Findings[i], anchorSet)
+	}
+	evReport := VerifyFindingsEvidence(ctx, result.Findings, opts.Input, toolset...)
+	result.EvidenceCheck = &evReport
+	_ = artifacts.WriteDebugJSON("evidence_check.json", evReport)
+	if opts.Experiments.ConservativeFilter {
+		filtered, filterRep, filterAgent := runConservativeFilter(ctx, opts, common, toolset, result.Findings, result.EvidenceCheck, artifacts, addUsage)
+		result.Findings = filtered
+		result.FilterReport = &filterRep
+		if filterAgent != nil {
+			result.Agents = append(result.Agents, *filterAgent)
+		}
+		_ = artifacts.WriteDebugJSON("conservative_filter.json", filterRep)
 	}
 	result.Candidates = candidates
 	if result.Assessment != nil {
@@ -751,7 +766,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		SessionID:                     opts.sessionID,
 		System:                        common.System,
 		Tools:                         toolset,
-		Finish:                        jsonFinish(rechecksSchema(), logger),
+		Finish:                        jsonFinish(rechecksSchemaFor(opts.Experiments.ReasoningFirst), logger),
 		RetryFinish:                   validateRebuttals,
 		OnReadPage:                    fileReader.recordPage,
 		MaxTurns:                      60,
@@ -763,7 +778,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		Resume:                        resume,
 		OnCheckpoint:                  onCheckpoint,
 	}
-	task := RecheckTask(prior, opts.Language)
+	task := recheckTaskWithOptions(prior, opts.Language, opts.Experiments.ReasoningFirst)
 	if opts.TargetOnly {
 		task += "\nFor this single finding, resolved also requires evidence in the same format as rebutted. Read and cite the changed head line that fixes the problem (for a deletion, cite the surviving line immediately before or after it) and explain the fix in note. Return exactly one result."
 	}
@@ -981,7 +996,11 @@ func shouldUseFastPath(opts Options, common CommonPrompts) bool {
 }
 
 func directionsFinish(logger agent.Logger) func(string) (json.RawMessage, error) {
-	base := jsonFinish(directionsSchema(), logger)
+	return directionsFinishFor(false, logger)
+}
+
+func directionsFinishFor(reasoningFirst bool, logger agent.Logger) func(string) (json.RawMessage, error) {
+	base := jsonFinish(directionsSchemaFor(reasoningFirst), logger)
 	return func(text string) (json.RawMessage, error) {
 		raw, err := base(text)
 		if err != nil {
@@ -1110,9 +1129,9 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		Resume:                        resume,
 		OnCheckpoint:                  onCheckpoint,
 		OnFirstResponse:               onFirstResponse,
-		Finish:                        directionsFinish(logger),
+		Finish:                        directionsFinishFor(opts.Experiments.ReasoningFirst, logger),
 	}
-	res, err := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithHints(opts.Input, common.changeHintsFor(opts.Input), opts.Language)}})
+	res, err := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithOptions(opts.Input, common.changeHintsFor(opts.Input), opts.Language, opts.Experiments.ReasoningFirst)}})
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
 	if err != nil {
@@ -1199,6 +1218,10 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 			if persistCheckpoints {
 				resume, onCheckpoint = cp.agentHooks(name, len(history), slot.Name)
 			}
+			searchCheckpointAfter := 0
+			if opts.Experiments.SearchCheckpointRounds > 0 && opts.Input != nil && opts.Input.Diff != nil && len(opts.Input.Diff.Reviewed()) > 1 {
+				searchCheckpointAfter = opts.Experiments.SearchCheckpointRounds
+			}
 			cfg := agent.RunConfig{
 				Model:                         slot.Model,
 				CheckpointModel:               slot.Name,
@@ -1206,17 +1229,18 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				SessionID:                     opts.sessionID,
 				System:                        common.System,
 				Tools:                         toolset,
-				Finish:                        jsonFinish(findingsSchema(), logger),
+				Finish:                        jsonFinish(findingsSchemaFor(opts.Experiments.ReasoningFirst), logger),
 				MaxTurns:                      60,
 				ContextWindow:                 slot.ContextWindow,
 				TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
+				SearchCheckpointAfter:         searchCheckpointAfter,
 				IdleTimeout:                   slot.IdleTimeout,
 				Logger:                        logger,
 				History:                       history,
 				Resume:                        resume,
 				OnCheckpoint:                  onCheckpoint,
 			}
-			initial := []llm.Part{{Kind: llm.PartText, Text: DirectionTask(directions, k, opts.Language)}}
+			initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithOptions(directions, k, opts.Language, opts.Experiments.ReasoningFirst)}}
 			res, err := runAgent(ctx, slot.Client, cfg, initial)
 			reports[i].Stats = res.Stats
 			outcomes[i].usage = res.Usage
@@ -1329,10 +1353,14 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			groupEnv.VisibleHead = visibleDiffLines(nil, group.Items)
 		}
 		toolset := tools.All(groupEnv)
-		task := reviewTask(group, len(groups), common.FullDiff, includeAssessment, opts.Language)
-		schema := findingsSchema()
+		task := reviewTaskWithOptions(group, len(groups), common.FullDiff, includeAssessment, opts.Language, opts.Experiments.ReasoningFirst)
+		schema := findingsSchemaFor(opts.Experiments.ReasoningFirst)
 		if includeAssessment {
-			schema = assessedFindingsSchema()
+			schema = assessedFindingsSchemaFor(opts.Experiments.ReasoningFirst)
+		}
+		searchCheckpointAfter := 0
+		if opts.Experiments.SearchCheckpointRounds > 0 && len(files) > 1 {
+			searchCheckpointAfter = opts.Experiments.SearchCheckpointRounds
 		}
 		resume, onCheckpoint := cp.agentHooks(name, 0, slot.Name)
 		cfg := agent.RunConfig{
@@ -1346,6 +1374,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			MaxTurns:                      60,
 			ContextWindow:                 slot.ContextWindow,
 			TryAcquireAsyncCompactionSlot: func() func() { return opts.Pool.TryAcquire(slot.Name) },
+			SearchCheckpointAfter:         searchCheckpointAfter,
 			IdleTimeout:                   slot.IdleTimeout,
 			Logger:                        logger,
 			Resume:                        resume,

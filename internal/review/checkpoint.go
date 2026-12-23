@@ -264,6 +264,12 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 			writePart(p)
 		}
 	}
+	if opts.Experiments.Any() {
+		writePart("experiments")
+		writePart(strconv.FormatBool(opts.Experiments.ConservativeFilter))
+		writePart(strconv.FormatBool(opts.Experiments.ReasoningFirst))
+		writePart(strconv.Itoa(opts.Experiments.SearchCheckpointRounds))
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
