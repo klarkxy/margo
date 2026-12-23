@@ -221,7 +221,6 @@ func TestReadDiffExcludedFilesAndMissingHints(t *testing.T) {
 		{Path: "gen/api.pb.go", Status: diff.StatusModified, Generated: true, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "GEN_BODY", HeadLine: 1}}}}},
 		{Path: "package-lock.json", Status: diff.StatusModified, Lockfile: true, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "LOCK_BODY", HeadLine: 1}}}}},
 		{Path: "huge.go", Status: diff.StatusModified, ExcludedReason: diff.ExclusionSizeLimit, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "HUGE_BODY", HeadLine: 1}}}}},
-		{Path: "nul.txt", Status: diff.StatusModified, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "a\x00b", HeadLine: 1}}}}},
 	}
 	for i := 1; i <= 13; i++ {
 		files = append(files, sampleDiffFile(fmt.Sprintf("dir/f%02d.go", i), "old", "new"))
@@ -229,13 +228,13 @@ func TestReadDiffExcludedFilesAndMissingHints(t *testing.T) {
 	env := Env{Diff: &diff.Set{Files: files}}
 
 	// Excluded files never return raw hunks and report their exclusion reason.
-	exclOut := callTool(t, env, "read_diff", `{"paths":["img.png","gen/api.pb.go","package-lock.json","huge.go","nul.txt"]}`)
+	exclOut := callTool(t, env, "read_diff", `{"paths":["img.png","gen/api.pb.go","package-lock.json","huge.go"]}`)
 	for _, want := range []string{"excluded: binary", "excluded: generated", "excluded: lockfile", "excluded: size limit"} {
 		if !strings.Contains(exclOut, want) {
 			t.Fatalf("missing %q in:\n%s", want, exclOut)
 		}
 	}
-	for _, leaked := range []string{"GEN_BODY", "LOCK_BODY", "HUGE_BODY", "\x00"} {
+	for _, leaked := range []string{"GEN_BODY", "LOCK_BODY", "HUGE_BODY"} {
 		if strings.Contains(exclOut, leaked) {
 			t.Fatalf("excluded body leaked %q:\n%s", leaked, exclOut)
 		}
@@ -251,7 +250,7 @@ func TestReadDiffExcludedFilesAndMissingHints(t *testing.T) {
 		!strings.Contains(missOut, "read_file") {
 		t.Fatalf("unexpected not-found hint:\n%s", missOut)
 	}
-	for _, excluded := range []string{"img.png", "gen/api.pb.go", "package-lock.json", "huge.go", "nul.txt", "dir/f11.go"} {
+	for _, excluded := range []string{"img.png", "gen/api.pb.go", "package-lock.json", "huge.go", "dir/f11.go"} {
 		if strings.Contains(missOut, excluded) {
 			t.Fatalf("unexpected path %q in hint:\n%s", excluded, missOut)
 		}
@@ -280,7 +279,7 @@ func TestReadDiffOutputCapUTF8(t *testing.T) {
 	}
 	env := Env{Diff: &diff.Set{Files: []*diff.File{f}}, OutputCap: 300}
 	out := callTool(t, env, "read_diff", `{"paths":["unicode.go"]}`)
-	if len(out) > 300 || !strings.HasSuffix(out, "[output truncated]\n") || strings.Contains(out, "\ufffd") {
+	if len(out) > 300 || (!strings.HasSuffix(out, "[output truncated]\n") && !strings.Contains(out, "[diff truncated for unicode.go")) || strings.Contains(out, "\ufffd") {
 		t.Fatalf("bad capped output (len=%d):\n%q", len(out), out)
 	}
 }
@@ -538,4 +537,275 @@ func findNamedTool(t *testing.T, set []agent.Tool, name string) agent.Tool {
 	}
 	t.Fatalf("tool %q not found", name)
 	return nil
+}
+
+func TestReadDiffBudgetPreservesTrailingFilesAndHints(t *testing.T) {
+	big := &diff.File{
+		Path:   "big.go",
+		Status: diff.StatusAdded,
+		Added:  80,
+		Hunks:  []*diff.Hunk{{HeadStart: 1, HeadCount: 80}},
+	}
+	for i := 1; i <= 80; i++ {
+		big.Hunks[0].Lines = append(big.Hunks[0].Lines, diff.Line{
+			Kind:     diff.LineAdded,
+			HeadLine: i,
+			Text:     fmt.Sprintf("bigLine_%03d := %q", i, strings.Repeat("a", 50)),
+		})
+	}
+	small := sampleDiffFile("small.go", "oldSmall()", "newSmall()")
+	env := Env{Diff: &diff.Set{Files: []*diff.File{big, small}}, OutputCap: 900}
+
+	out := callTool(t, env, "read_diff", `{"paths":["big.go","small.go","missing.go"]}`)
+	if len(out) > 900 {
+		t.Fatalf("output exceeded cap: len=%d", len(out))
+	}
+	if !strings.Contains(out, "[diff truncated for big.go;") {
+		t.Fatalf("expected truncation guidance for big.go:\n%s", out)
+	}
+	if !strings.Contains(out, diff.NumberedFile(small, nil)) {
+		t.Fatalf("trailing small.go was dropped or truncated:\n%s", out)
+	}
+	if !strings.Contains(out, "Diff not found for: missing.go") || !strings.Contains(out, "Diffs exist for: big.go, small.go") {
+		t.Fatalf("missing-path hint was dropped:\n%s", out)
+	}
+}
+
+func TestReadDiffPTCZeroCountsNoNaN(t *testing.T) {
+	addedOnly := &diff.File{
+		Path:   "added.go",
+		Status: diff.StatusAdded,
+		Added:  2,
+		Hunks: []*diff.Hunk{{
+			HeadStart: 1, HeadCount: 2,
+			Lines: []diff.Line{
+				{Kind: diff.LineAdded, HeadLine: 1, Text: "package a"},
+				{Kind: diff.LineAdded, HeadLine: 2, Text: "var X = 1"},
+			},
+		}},
+	}
+	deletedOnly := &diff.File{
+		Path:    "deleted.go",
+		Status:  diff.StatusDeleted,
+		Deleted: 3,
+	}
+	env := Env{Diff: &diff.Set{Files: []*diff.File{addedOnly, deletedOnly}}}
+	host := agent.RunConfig{Tools: All(env)}.PTCHost()
+
+	data, err := host.Call(t.Context(), "read_diff", []byte(`{"paths":["added.go","deleted.go"]}`))
+	if err != nil {
+		t.Fatalf("host.Call failed: %v", err)
+	}
+	if !strings.Contains(string(data), `"added":2,"deleted":0`) || !strings.Contains(string(data), `"added":0,"deleted":3`) {
+		t.Fatalf("zero counts omitted from PTC JSON: %s", data)
+	}
+
+	res, failure := ptc.Run(ptc.Request{
+		Code: `const r = read_diff({paths:['added.go','deleted.go']}); emit(r.items.reduce((s, x) => s + x.added + x.deleted, 0));`,
+	}, func(name string, args json.RawMessage) (json.RawMessage, error) {
+		return host.Call(t.Context(), name, args)
+	})
+	if failure != nil || len(res.Emits) != 1 || string(res.Emits[0]) != "5" {
+		t.Fatalf("PTC numeric sum failed: emits=%v failure=%v", res.Emits, failure)
+	}
+}
+
+func TestReadDiffSanitizesNULInReviewedFile(t *testing.T) {
+	f := &diff.File{
+		Path:   "nul.txt",
+		Status: diff.StatusModified,
+		Added:  1,
+		Hunks: []*diff.Hunk{{
+			HeadStart: 1, HeadCount: 1,
+			Lines: []diff.Line{{Kind: diff.LineAdded, HeadLine: 1, Text: "a\x00b"}},
+		}},
+	}
+	env := Env{Diff: &diff.Set{Files: []*diff.File{f}}}
+
+	native := callTool(t, env, "read_diff", `{"paths":["nul.txt"]}`)
+	if strings.ContainsRune(native, 0) || !strings.Contains(native, `a\x00b`) || strings.Contains(native, "excluded:") {
+		t.Fatalf("unexpected native NUL handling:\n%q", native)
+	}
+	missHint := callTool(t, env, "read_diff", `{"paths":["other.txt"]}`)
+	if !strings.Contains(missHint, "nul.txt") {
+		t.Fatalf("reviewed file with NUL should still be in available hint:\n%s", missHint)
+	}
+
+	host := agent.RunConfig{Tools: All(env)}.PTCHost()
+	data, err := host.Call(t.Context(), "read_diff", []byte(`{"paths":["nul.txt"]}`))
+	if err != nil || strings.Contains(string(data), `\u0000`) || !strings.Contains(string(data), `a\\x00b`) {
+		t.Fatalf("unexpected PTC NUL handling: data=%s err=%v", data, err)
+	}
+}
+
+func TestReadDiffNonRenamedOldPathNotAliasedButStillDenied(t *testing.T) {
+	copied := &diff.File{
+		Path:    "copy_dst.go",
+		OldPath: "copy_src.go",
+		Status:  diff.StatusModified,
+		Added:   1,
+		Hunks:   []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, HeadLine: 1, Text: "copied()"}}}},
+	}
+	copiedFromSecret := &diff.File{
+		Path:    "copied_from_env.txt",
+		OldPath: ".env",
+		Status:  diff.StatusModified,
+		Added:   1,
+		Hunks:   []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, HeadLine: 1, Text: "SECRET=1"}}}},
+	}
+	env := Env{Diff: &diff.Set{Files: []*diff.File{copied, copiedFromSecret}}}
+
+	// Non-renamed entry's OldPath must NOT alias lookups of copy_src.go.
+	out := callTool(t, env, "read_diff", `{"paths":["copy_src.go"]}`)
+	if !strings.Contains(out, "Diff not found for: copy_src.go") || strings.Contains(out, "copied()") {
+		t.Fatalf("non-renamed OldPath was wrongly aliased:\n%s", out)
+	}
+	// Requesting copy_dst.go works normally.
+	out = callTool(t, env, "read_diff", `{"paths":["copy_dst.go"]}`)
+	if !strings.Contains(out, "copied()") {
+		t.Fatalf("copy_dst.go lookup failed:\n%s", out)
+	}
+	// Copy from sensitive OldPath is STILL denied on both paths.
+	tool := findNamedTool(t, All(env), "read_diff")
+	for _, raw := range []string{`{"paths":["copied_from_env.txt"]}`, `{"paths":[".env"]}`} {
+		if got, err := tool.Call(t.Context(), json.RawMessage(raw)); err == nil || got != "" {
+			t.Fatalf("expected denied error for %s, got out=%q err=%v", raw, got, err)
+		}
+	}
+}
+
+func TestReadDiffIndexCacheAndLazyAvailable(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{
+		sampleDiffFile("b.go", "1", "2"),
+		sampleDiffFile("a.go", "3", "4"),
+	}}
+	env := Env{Diff: set}.WithReadCache()
+	if env.diffCache == nil {
+		t.Fatal("WithReadCache should initialize diffCache")
+	}
+	if _, err := env.readDiff(t.Context(), []byte(`{"paths":["a.go"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	idx1 := env.diffCache.idx
+	if idx1 == nil {
+		t.Fatal("expected cached diffIndex after first read_diff")
+	}
+	if idx1.available != nil {
+		t.Fatalf("available paths should not be built when no path was missing, got %v", idx1.available)
+	}
+	if _, err := env.readDiff(t.Context(), []byte(`{"paths":["missing.go"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if env.diffCache.idx != idx1 {
+		t.Fatal("expected subsequent read_diff to reuse cached diffIndex")
+	}
+	if len(idx1.available) != 2 || idx1.available[0] != "a.go" || idx1.available[1] != "b.go" {
+		t.Fatalf("expected lazily sorted available paths, got %v", idx1.available)
+	}
+}
+
+func TestReadDiffPTCDeduplicatesAndTinyBudgetNoEmptyClipped(t *testing.T) {
+	renamed := &diff.File{
+		Path:    "new.go",
+		OldPath: "old.go",
+		Status:  diff.StatusRenamed,
+		Added:   1,
+		Deleted: 1,
+		Hunks: []*diff.Hunk{{
+			BaseStart: 1, BaseCount: 1, HeadStart: 1, HeadCount: 1,
+			Lines: []diff.Line{
+				{Kind: diff.LineRemoved, Text: strings.Repeat("r", 40), BaseLine: 1},
+				{Kind: diff.LineAdded, Text: strings.Repeat("a", 40), HeadLine: 1},
+			},
+		}},
+	}
+	env := Env{Diff: &diff.Set{Files: []*diff.File{renamed}}}
+
+	// Requesting duplicate / rename alias paths deduplicates to 1 block with full budget.
+	host := agent.RunConfig{Tools: All(env), ToolOutputCap: 320}.PTCHost()
+	data, err := host.Call(t.Context(), "read_diff", []byte(`{"paths":["new.go","old.go","new.go"]}`))
+	if err != nil {
+		t.Fatalf("dedup call failed: %v", err)
+	}
+	var page readDiffPage
+	if err := json.Unmarshal(data, &page); err != nil {
+		t.Fatalf("unmarshal %s: %v", data, err)
+	}
+	if len(page.Items) != 1 || page.Truncated || page.Items[0].Truncated {
+		t.Fatalf("expected single untruncated deduplicated item, got %+v", page)
+	}
+
+	// Tiny budget where envelope fits (only ~8 bytes left for text, < 20 for text_clipped):
+	// must NOT set text_clipped on empty text and must NOT exceed ToolOutputCap or return ErrReadBudget.
+	empty := ""
+	zero := 0
+	probeEnv, _ := json.Marshal(readDiffPage{
+		Items: []readDiffBlock{{OK: true, Path: "new.go", OldPath: "old.go", Status: "renamed", Added: &zero, Deleted: &zero, Text: &empty}},
+	})
+	tinyCap := len(probeEnv) + 8
+	tinyHost := agent.RunConfig{Tools: All(env), ToolOutputCap: tinyCap}.PTCHost()
+	tinyData, err := tinyHost.Call(t.Context(), "read_diff", []byte(`{"paths":["new.go"]}`))
+	if err != nil {
+		t.Fatalf("tiny budget failed (cap=%d): %v", tinyCap, err)
+	}
+	if len(tinyData) > tinyCap {
+		t.Fatalf("tinyData len=%d exceeded cap=%d: %s", len(tinyData), tinyCap, tinyData)
+	}
+	var tinyPage readDiffPage
+	if err := json.Unmarshal(tinyData, &tinyPage); err != nil {
+		t.Fatalf("unmarshal %s: %v", tinyData, err)
+	}
+	if !tinyPage.Truncated || len(tinyPage.Items) != 1 || !tinyPage.Items[0].Truncated || tinyPage.Items[0].Clipped || *tinyPage.Items[0].Text != "" {
+		t.Fatalf("unexpected tiny budget page (should not set text_clipped on empty text): %+v", tinyPage)
+	}
+}
+
+func TestReadDiffHugeLineBounded(t *testing.T) {
+	huge := &diff.File{
+		Path:   "minified.js",
+		Status: diff.StatusAdded,
+		Added:  1,
+		Hunks: []*diff.Hunk{{
+			HeadStart: 1, HeadCount: 1,
+			Lines: []diff.Line{{Kind: diff.LineAdded, HeadLine: 1, Text: strings.Repeat("x<&界", 250000)}},
+		}},
+	}
+	env := Env{Diff: &diff.Set{Files: []*diff.File{huge}}, OutputCap: 400}
+	out := callTool(t, env, "read_diff", `{"paths":["minified.js"]}`)
+	if len(out) > 400 || strings.Contains(out, "\ufffd") {
+		t.Fatalf("native huge line exceeded cap or corrupted UTF-8: len=%d", len(out))
+	}
+	host := agent.RunConfig{Tools: All(env), ToolOutputCap: 400}.PTCHost()
+	data, err := host.Call(t.Context(), "read_diff", []byte(`{"paths":["minified.js"]}`))
+	if err != nil || len(data) > 400 {
+		t.Fatalf("PTC huge line failed: len=%d err=%v", len(data), err)
+	}
+}
+
+func TestJSONEncodedPrefixMatchesMarshal(t *testing.T) {
+	samples := []string{
+		"plain ascii 123",
+		`"quotes"\back\n\r\t\b\f` + "\x01\x1f<>&",
+		"unicode 界 \u2028 \u2029 \ufffd",
+		string([]byte{'a', 0xff, 0xfe, 'b', 0xe4, 0xb8, 0x96}),
+	}
+	for _, s := range samples {
+		marshaled, _ := json.Marshal(s)
+		wantLen := len(marshaled) - 2
+		prefix, gotLen, complete := jsonEncodedPrefix(s, wantLen)
+		if !complete || prefix != s || gotLen != wantLen {
+			t.Fatalf("full %q: got (%q, %d, %v), want (%q, %d, true)", s, prefix, gotLen, complete, s, wantLen)
+		}
+		for limit := 0; limit <= wantLen+2; limit++ {
+			p, n, comp := jsonEncodedPrefix(s, limit)
+			enc, _ := json.Marshal(p)
+			actual := len(enc) - 2
+			if actual != n || n > limit {
+				t.Fatalf("s=%q limit=%d: got len=%d actual=%d prefix=%q", s, limit, n, actual, p)
+			}
+			if comp != (p == s) {
+				t.Fatalf("s=%q limit=%d: complete=%v but p==s is %v", s, limit, comp, p == s)
+			}
+		}
+	}
 }

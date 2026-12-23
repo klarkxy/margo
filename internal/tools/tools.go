@@ -25,6 +25,7 @@ type Env struct {
 	sensitive      map[string]bool
 	cache          *fileReadCache
 	scope          *readScope
+	diffCache      *diffIndexCache
 }
 
 func (env Env) cap() int {
@@ -78,6 +79,7 @@ func (env Env) WithReadCache() Env {
 		env.scope = &readScope{env.RepoDir, env.MainDir, env.Base, env.Worktree, env.Snapshot, slices.Clone(env.SensitivePaths)}
 		env.cache = newFileReadCache()
 	}
+	env = env.withDiffCache()
 	return env
 }
 
