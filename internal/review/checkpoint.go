@@ -291,6 +291,12 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, gro
 			writePart(reviewTask(g, len(groups), common.FullDiff, true, opts.Language, checklistsSection))
 		}
 	}
+	if opts.Experiments.Any() {
+		writePart("experiments")
+		writePart(strconv.FormatBool(opts.Experiments.ConservativeFilter))
+		writePart(strconv.FormatBool(opts.Experiments.ReasoningFirst))
+		writePart(strconv.Itoa(opts.Experiments.SearchCheckpointRounds))
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 

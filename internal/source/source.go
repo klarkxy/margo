@@ -1071,6 +1071,15 @@ func applyExclusionsAt(ctx context.Context, dir, sourceRev string, set *diff.Set
 	return excludeFiles(set, generated)
 }
 
+// ExcludeDiffSet applies source-consistent sensitive-path stripping and
+// binary/generated/lockfile/size exclusions to an offline diff.Set.
+func ExcludeDiffSet(set *diff.Set) {
+	if set == nil {
+		return
+	}
+	_ = excludeFiles(set, nil)
+}
+
 func excludeFiles(set *diff.Set, generated map[string]bool) error {
 	total := 0
 	for _, f := range set.Files {

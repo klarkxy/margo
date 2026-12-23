@@ -297,7 +297,7 @@ func TestUnfinishedGroupWithFindingIsNeverMarkedCompleted(t *testing.T) {
 			files:     []string{"b.go"},
 			candidates: []finding.Candidate{{
 				Kind:      finding.KindBug,
-				Severity:  finding.SeverityHigh,
+				Severity:  finding.SeverityError,
 				Path:      "b.go",
 				StartLine: 1,
 				EndLine:   1,

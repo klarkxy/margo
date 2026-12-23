@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
-	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -195,19 +193,11 @@ func (r *recheckBatchFileReader) Call(ctx context.Context, raw json.RawMessage) 
 }
 
 func (e rebuttalEvidence) normalizedPath() string {
-	if strings.TrimSpace(e.Path) == "" || strings.ContainsAny(e.Path, "\r\n\x00") {
-		return ""
-	}
-	normalized := path.Clean(strings.ReplaceAll(e.Path, "\\", "/"))
-	if normalized == "." || normalized == ".." || strings.HasPrefix(normalized, "../") ||
-		path.IsAbs(normalized) || (len(normalized) > 1 && normalized[1] == ':') {
-		return ""
-	}
-	return normalized
+	return normalizeEvidencePath(e.Path)
 }
 
 func (e rebuttalEvidence) validLine() bool {
-	return e.Line >= 1 && e.Line <= maxRebuttalEvidenceLine && math.Trunc(e.Line) == e.Line
+	return validEvidenceLineFloat(e.Line)
 }
 
 func (e rebuttalEvidence) readPath(reads []recheckRead) string {
