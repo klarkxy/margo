@@ -22,6 +22,7 @@ func (m *Model) openJob(attempt engine.AttemptView) {
 	} else {
 		m.mu.Lock()
 		m.notification = nil
+		m.runsPRTarget = nil
 		m.mu.Unlock()
 	}
 	m.setManualReviewOpen(false)
@@ -37,10 +38,11 @@ func (m *Model) openJob(attempt engine.AttemptView) {
 }
 
 type jobDraftData struct {
-	sum    store.DraftSummary
-	full   store.Draft
-	loaded bool
-	err    error
+	sum     store.DraftSummary
+	full    store.Draft
+	loaded  bool
+	posting bool
+	err     error
 }
 
 func (m *Model) jobDraftData(attempt engine.AttemptView, drafts []store.DraftSummary) jobDraftData {
@@ -55,7 +57,7 @@ func (m *Model) jobDraftData(attempt engine.AttemptView, drafts []store.DraftSum
 		}
 	}
 	full, loaded, err := m.fullDraftFor(sum)
-	return jobDraftData{sum: sum, full: full, loaded: loaded, err: err}
+	return jobDraftData{sum: sum, full: full, loaded: loaded, posting: sum.Posting || m.isPostingDraft(sum.ID), err: err}
 }
 
 func jobPR(attempt engine.AttemptView, prs []engine.PRView) (engine.PRView, bool) {
@@ -298,9 +300,13 @@ func (m *Model) jobResult(c *ui.Context, attempt engine.AttemptView, data jobDra
 				ui.Text(c, m.attemptErrorText(attempt)).FontSize(12.5).LineHeight(1.4).TextColor(pal.Text)
 			}
 		}
-		m.attemptPublication(c, attempt)
-		if attempt.Publish != nil && attempt.Publish.Status == "posted" && strings.HasPrefix(attempt.Publish.HTMLURL, "https://") {
-			ui.Link(c, m.Text("notificationPostedReview"), attempt.Publish.HTMLURL).TextColor(pal.Accent)
+		if data.posting {
+			ui.Text(c, m.Text("publishingDraft")).FontSize(12.5).Bold().TextColor(pal.Accent)
+		} else {
+			m.attemptPublication(c, attempt)
+			if attempt.Publish != nil && attempt.Publish.Status == "posted" && strings.HasPrefix(attempt.Publish.HTMLURL, "https://") {
+				ui.Link(c, m.Text("notificationPostedReview"), attempt.Publish.HTMLURL).TextColor(pal.Accent)
+			}
 		}
 		if attempt.DraftID == "" {
 			return
@@ -365,6 +371,46 @@ func (m *Model) jobLogs(c *ui.Context, attempt engine.AttemptView) {
 	})
 }
 
+// Publication actions are tied to the selected run and its exact draft; the
+// PR's current publication state alone says nothing about a historical run.
+func (m *Model) jobPublishCheck(c *ui.Context, pr engine.PRView, attempt engine.AttemptView, data jobDraftData, groups []RepoGroup) {
+	if data.posting {
+		return
+	}
+	if pr.Current != nil {
+		latest := queueLatest(pr)
+		if pr.Current.State != "publish" || latest == nil || latest.ID != attempt.ID || latest.DraftID != attempt.DraftID {
+			return
+		}
+	} else if !publishFailed(attempt) || pr.Last == nil || pr.Last.ID != attempt.ID ||
+		pr.Last.DraftID != attempt.DraftID || pr.Head != "" && !strings.EqualFold(pr.Head, attempt.Head) {
+		return
+	}
+	draft := data.sum
+	if draft.ID != "" && draft.HasPublishIntent && draft.PublishIntentID != "" {
+		if uiButtonSmall(c, m.Text("reconcileDraft"), btnPrimary).AlignSelf(ui.Start).Clicked() {
+			m.Run(m.publishPreviewAction(draft.ID, draft.PublishIntentID))
+		}
+		return
+	}
+	repo, number := attemptPRParts(attempt)
+	item, ok := findPRItem(groups, strings.ToLower(repo), number)
+	if !ok {
+		return
+	}
+	if draft.ID != "" && item.HasDraft && item.Summary.ID == draft.ID && !draft.HasPublishIntent {
+		if uiButtonSmall(c, m.Text("draftPreviewPublish"), btnPrimary).AlignSelf(ui.Start).Clicked() {
+			m.Run(m.publishPreviewAction(draft.ID, ""))
+		}
+	} else if draft.ID == "" && !item.hasDraftWork() && len(item.publishingDrafts) == 0 {
+		// Older services can report a publication failure without a draft ID.
+		// Only offer navigation when there is no other draft to mistake for it.
+		if uiButtonSmall(c, m.Text("reconcileDraft"), btnPrimary).AlignSelf(ui.Start).Clicked() {
+			m.openRunsPRDetails(repo, number)
+		}
+	}
+}
+
 func (m *Model) jobActions(c *ui.Context, attempt engine.AttemptView, repo string, number int, pr engine.PRView, groups []RepoGroup) {
 	if repo == "" {
 		return
@@ -386,16 +432,16 @@ func (m *Model) jobActions(c *ui.Context, attempt engine.AttemptView, repo strin
 	jobPanel(c, m.Text("jobActions"), func() {
 		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 			if showPR && uiButtonSmall(c, m.Text("jobViewPR"), btnSecondary).Clicked() {
-				m.openReview(repo, number)
+				m.openRunsPRDetails(repo, number)
 			}
 			if showCancel && uiButtonSmall(c, m.Text("cancel"), btnDanger).Clicked() {
 				m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
 			} else if canRetry {
-				if uiButtonSmall(c, m.Text("jobRetryOriginal"), btnPrimary).Clicked() {
+				if uiButtonSmall(c, m.Text("jobRetryOriginal"), btnPrimary).Tooltip(m.Text("auditRetryOverridesHint")).Clicked() {
 					m.runRetry(repo, number, attempt.ID)
 				}
-				if uiButtonSmall(c, m.Text("jobRerunCurrent"), btnSecondary).Clicked() {
-					m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
+				if uiButtonSmall(c, m.Text("jobRerunCurrent"), btnSecondary).Tooltip(m.Text("auditRetryCurrentHint")).Clicked() {
+					m.runRetryWithCurrentSettings(repo, number, attempt.ID)
 				}
 			}
 		})
@@ -417,6 +463,9 @@ func (m *Model) jobDetail(c *ui.Context, attempt engine.AttemptView, prs []engin
 		attempt = *latest
 	}
 	data := m.jobDraftData(attempt, drafts)
+	if pr.Publishing && attempt.DraftID != "" && pr.Last != nil && pr.Last.ID == attempt.ID && pr.Last.DraftID == attempt.DraftID {
+		data.posting = true
+	}
 	title := pr.Title
 	if title == "" && data.loaded {
 		title = data.full.Title
@@ -448,7 +497,7 @@ func (m *Model) jobDetail(c *ui.Context, attempt engine.AttemptView, prs []engin
 					}
 				})
 				m.runDecision(c, pr, attempt)
-				m.runPublishCheck(c, pr, attempt, data.sum, groups)
+				m.jobPublishCheck(c, pr, attempt, data, groups)
 				m.jobLiveWorkers(c, attempt)
 				m.jobResult(c, attempt, data)
 				m.jobActions(c, attempt, repo, number, pr, groups)
