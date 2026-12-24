@@ -297,6 +297,14 @@ func (h *clientHolder) Metrics(ctx context.Context) (api.Metrics, error) {
 	return c.Metrics(ctx)
 }
 
+func (h *clientHolder) MetricsRange(ctx context.Context, window string) (api.Metrics, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.Metrics{}, e
+	}
+	return c.MetricsRange(ctx, window)
+}
+
 func (h *clientHolder) Perf(ctx context.Context) (perf.Snapshot, error) {
 	c, e := h.get()
 	if e != nil {

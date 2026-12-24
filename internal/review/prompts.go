@@ -733,7 +733,7 @@ func SurveyTask(input *source.ReviewInput, language string) string {
 		snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
 		checklists = snap.RenderSurveySection(reviewedPaths(input))
 	}
-	return surveyTask(renderChangeHints(input), checklists, language)
+	return surveyTask(renderChangeHints(input), checklists)
 }
 
 func surveyTaskForOpts(common CommonPrompts, opts Options, snap *checklistSnapshot) string {
@@ -745,12 +745,11 @@ func surveyTaskForOpts(common CommonPrompts, opts Options, snap *checklistSnapsh
 		}
 		checklists = snap.RenderSurveySection(reviewedPaths(opts.Input))
 	}
-	return surveyTask(hints, checklists, opts.Language)
+	return surveyTask(hints, checklists)
 }
 
-func surveyTask(hints, checklistsSection, language string) string {
+func surveyTask(hints, checklistsSection string) string {
 	return collapseBlankLines(render(template("task-survey.md"), map[string]string{
-		"LANGUAGE":           languageName(language),
 		"CHANGE_HINTS":       hints,
 		"CHECKLISTS_SECTION": checklistsSection,
 	}))

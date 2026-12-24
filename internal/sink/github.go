@@ -218,6 +218,13 @@ func recheckBlocksApproval(r finding.Recheck) bool {
 	return r.Severity.Rank() >= finding.SeverityWarning.Rank() && r.Kind != finding.KindInvestigate
 }
 
+// PostableFindingBlocksApproval reports whether a postable finding has a
+// severity high enough (warning or above) to prevent an approved verdict.
+func PostableFindingBlocksApproval(f finding.Finding) bool {
+	return (f.Kind == finding.KindBug || f.Kind == finding.KindSecurity) &&
+		f.Severity.Rank() >= finding.SeverityWarning.Rank()
+}
+
 func Verdict(d store.Draft, drop map[string]bool) string {
 	if d.Posted != nil && d.Posted.Verdict != "" {
 		return d.Posted.Verdict
@@ -232,7 +239,7 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 			if f.Severity.Rank() >= finding.SeverityError.Rank() {
 				return VerdictChangesRequested
 			}
-			if f.Severity.Rank() >= finding.SeverityWarning.Rank() {
+			if PostableFindingBlocksApproval(f) {
 				needsDecision = true
 			}
 			continue
