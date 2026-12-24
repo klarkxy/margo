@@ -166,14 +166,14 @@ func TestPrintLocalResultFrozenWorktreeOmitsLiveNotice(t *testing.T) {
 	frozenInput := &source.ReviewInput{Mode: source.ModeWorktree, FS: stubFrozenFS{frozen: true}}
 
 	liveOut, _ := captureOutput(t, func() {
-		printLocalResult(review.Result{}, "m", liveInput.Mode == source.ModeWorktree && !liveInput.IsFrozen(), false, false, false)
+		printLocalResult(review.Result{}, "m", liveInput.Mode == source.ModeWorktree && !liveInput.IsFrozen(), false, false, false, "")
 	})
 	if !strings.Contains(liveOut, source.LiveInputNotice) {
 		t.Fatalf("live worktree missing LiveInputNotice: %q", liveOut)
 	}
 
 	frozenOut, _ := captureOutput(t, func() {
-		printLocalResult(review.Result{}, "m", frozenInput.Mode == source.ModeWorktree && !frozenInput.IsFrozen(), false, false, false)
+		printLocalResult(review.Result{}, "m", frozenInput.Mode == source.ModeWorktree && !frozenInput.IsFrozen(), false, false, false, "")
 	})
 	if strings.Contains(frozenOut, source.LiveInputNotice) {
 		t.Fatalf("frozen worktree printed LiveInputNotice: %q", frozenOut)

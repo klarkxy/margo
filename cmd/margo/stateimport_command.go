@@ -26,28 +26,29 @@ func runStateImport(args []string) int {
 func runStateImportIO(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("state-import", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	stateDir, stateErr := store.StateDir()
-	defaultDB := ""
-	if stateErr == nil {
-		defaultDB = filepath.Join(stateDir, "margo.db")
-	}
-	dbPath := fs.String("db", defaultDB, "legacy SQLite database to import (read-only)")
+	dbPath := fs.String("db", "", "legacy SQLite database to import (read-only)")
 	outDir := fs.String("out", "", "destination state directory (must be empty or missing)")
 	asJSON := fs.Bool("json", false, "write JSON")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "Usage: margo state-import --out DIR [--db PATH] [--json]")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"db": true, "out": true})); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, map[string]bool{"db": true, "out": true})); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 0 || *outDir == "" {
 		fs.Usage()
 		return 2
 	}
+	stateDir, stateErr := store.StateDir()
 	if stateErr != nil {
 		fmt.Fprintln(stderr, stateErr)
 		return 2
+	}
+	dbSpecified := false
+	fs.Visit(func(f *flag.Flag) { dbSpecified = dbSpecified || f.Name == "db" })
+	if !dbSpecified {
+		*dbPath = filepath.Join(stateDir, "margo.db")
 	}
 	if err := checkStateImportOut(*outDir, stateDir); err != nil {
 		fmt.Fprintln(stderr, err)

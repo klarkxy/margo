@@ -24,14 +24,14 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func printExcluded(excluded []sink.ExcludedFile) {
+func printExcluded(l sink.ReportLanguage, excluded []sink.ExcludedFile) {
 	if len(excluded) == 0 {
 		return
 	}
-	fmt.Println("Not reviewed:")
+	fmt.Printf("%s:\n", l.NotReviewed())
 	for _, f := range excluded {
 		if f.Reason == diff.ExclusionAgentFailed {
-			fmt.Printf("Not reviewed (agent failed): %s\n", f.Path)
+			fmt.Printf("%s: %s\n", l.AgentFailedExclusion(), f.Path)
 		} else {
 			fmt.Printf("- %s: %s\n", f.Path, f.Reason)
 		}
@@ -84,38 +84,40 @@ func directionsOutsideCoverage(directions []string, cov *store.CoverageSummary) 
 	return out
 }
 
-func printIncompleteDirections(directions []string) {
+func printIncompleteDirections(l sink.ReportLanguage, directions []string) {
 	if len(directions) == 0 {
 		return
 	}
-	fmt.Println("Incomplete directions:")
+	fmt.Printf("%s:\n", l.IncompleteDirections())
 	for _, d := range directions {
 		fmt.Printf("- %s\n", d)
 	}
 }
 
-func printWarnings(warnings []string) {
+func printWarnings(l sink.ReportLanguage, warnings []string) {
 	if len(warnings) == 0 {
 		return
 	}
-	fmt.Println("Warnings:")
+	fmt.Printf("%s:\n", l.Warnings())
 	for _, w := range warnings {
 		fmt.Printf("- %s\n", w)
 	}
 }
 
-func printFailures(result review.Result) {
+func printFailures(l sink.ReportLanguage, result review.Result) {
+	line := l.Text("%s failed for group %d: %s\n", "%s 在第 %d 组运行失败: %s\n", "%s はグループ %d で失敗しました: %s\n")
 	for _, failure := range result.Failures {
-		fmt.Fprintf(os.Stderr, "%s failed for group %d: %s\n", failure.Agent, failure.Group, failure.Error)
+		fmt.Fprintf(os.Stderr, line, failure.Agent, failure.Group, failure.Error)
 	}
 }
 
-func printReviewSummary(w io.Writer, result review.Result, verbose bool) {
+func printReviewSummary(w io.Writer, result review.Result, verbose bool, l sink.ReportLanguage) {
 	if verbose {
-		fmt.Fprintf(w, "log artifacts: %s\n", result.LogDir)
+		fmt.Fprintf(w, "%s: %s\n", l.Text("log artifacts", "审查日志", "レビューログ"), result.LogDir)
 	}
 	usage := result.Usage
-	fmt.Fprintf(w, "usage: total=%d tokens (uncached_input=%d cache_read=%d cache_write=%d output=%d reasoning=%d)",
+	fmt.Fprintf(w, "%s: total=%d tokens (uncached_input=%d cache_read=%d cache_write=%d output=%d reasoning=%d)",
+		l.Text("usage", "用量", "使用量"),
 		usage.Total(), usage.UncachedInput, usage.CacheRead, usage.CacheWrite, usage.Output, usage.Reasoning)
 	if verbose {
 		fmt.Fprintf(w, " cache_hit_rate=%.1f%% duration=%s", usage.CacheHitRate()*100, result.Duration.Round(time.Millisecond))
@@ -256,18 +258,18 @@ func runReview(args []string) int {
 		}
 		return 1
 	}
-	return printLocalResult(result, reviewOpts.Model, input.Mode == source.ModeWorktree && !input.IsFrozen(), *asJSON, *asMarkdown, *verbose)
+	return printLocalResult(result, reviewOpts.Model, input.Mode == source.ModeWorktree && !input.IsFrozen(), *asJSON, *asMarkdown, *verbose, sink.ReportLanguage(reviewOpts.Language))
 }
 
-func printLocalResult(result review.Result, actualModel string, liveInput, asJSON, asMarkdown, verbose bool) int {
+func printLocalResult(result review.Result, actualModel string, liveInput, asJSON, asMarkdown, verbose bool, l sink.ReportLanguage) int {
 	if result.Model != "" {
 		actualModel = result.Model
 	}
 	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Assessment: finding.CloneAssessment(result.Assessment), Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, Coverage: store.CloneCoverageSummary(result.Coverage), Warnings: result.Warnings, LogDir: result.LogDir, LiveInput: liveInput}
-	return printLocalReview(result, meta, asJSON, asMarkdown, verbose)
+	return printLocalReview(result, meta, asJSON, asMarkdown, verbose, l)
 }
 
-func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdown, verbose bool) int {
+func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdown, verbose bool, l sink.ReportLanguage) int {
 	switch {
 	case asJSON:
 		payload := struct {
@@ -281,26 +283,26 @@ func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdo
 		}
 		fmt.Println(string(data))
 	case asMarkdown:
-		fmt.Print(sink.Markdown(result.Findings, meta))
+		fmt.Print(l.Markdown(result.Findings, meta))
 	default:
 		if meta.LiveInput {
-			fmt.Println(source.LiveInputNotice)
+			fmt.Println(l.LiveInputNotice())
 		}
-		if assessed := sink.AssessmentTerminal(result.Assessment); assessed != "" {
+		if assessed := l.AssessmentTerminal(result.Assessment); assessed != "" {
 			fmt.Print(assessed)
 		}
-		fmt.Print(sink.Terminal(result.Findings, verbose, directionsOutsideCoverage(result.IncompleteDirections, meta.Coverage)...))
-		if cov := sink.CoverageTerminal(meta.Coverage); cov != "" {
+		fmt.Print(l.Terminal(result.Findings, verbose, directionsOutsideCoverage(result.IncompleteDirections, meta.Coverage)...))
+		if cov := l.CoverageTerminal(meta.Coverage); cov != "" {
 			fmt.Print(cov)
 		}
-		printWarnings(result.Warnings)
-		printExcluded(excludedOutsideCoverage(result.Excluded, meta.Coverage))
+		printWarnings(l, result.Warnings)
+		printExcluded(l, excludedOutsideCoverage(result.Excluded, meta.Coverage))
 	}
-	printFailures(result)
+	printFailures(l, result)
 	if !asJSON && !asMarkdown {
-		printReviewSummary(os.Stdout, result, verbose)
+		printReviewSummary(os.Stdout, result, verbose, l)
 	} else if verbose {
-		printReviewSummary(os.Stderr, result, true)
+		printReviewSummary(os.Stderr, result, true, l)
 	}
 	return 0
 }
