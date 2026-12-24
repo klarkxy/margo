@@ -178,14 +178,28 @@ func TestRunPopulatesEvidenceCheckNonDestructively(t *testing.T) {
 	calls := 0
 	stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
 		calls++
-		return terminalEvents("", `{
-			"assessment": {"verdict": "changes-requested", "summary": "issue found", "direction": ""},
-			"findings": [{
-				"kind": "bug", "severity": "warning", "path": "x.go", "start_line": 1, "end_line": 1,
-				"title": "fabricated evidence ref", "scenario": "scenario",
-				"evidence": [{"path": "x.go", "start_line": 1, "end_line": 99, "note": "bad line"}]
-			}]
-		}`)
+		last := req.Messages[len(req.Messages)-1]
+		text := ""
+		for _, p := range last.Parts {
+			text += p.Text
+		}
+		switch {
+		case strings.Contains(text, "plan the review"):
+			return terminalEvents("", `{
+				"assessment": {"verdict": "changes-requested", "summary": "issue found", "direction": ""},
+				"directions": [{"name": "verify", "focus": "x.go", "questions": ["check x.go"]}]
+			}`)
+		case strings.Contains(text, "review direction"):
+			return terminalEvents("", `{
+				"findings": [{
+					"kind": "bug", "severity": "warning", "path": "x.go", "start_line": 1, "end_line": 1,
+					"title": "fabricated evidence ref", "scenario": "scenario",
+					"evidence": [{"path": "x.go", "start_line": 1, "end_line": 99, "note": "bad line"}]
+				}]
+			}`)
+		default:
+			return terminalEvents("", "survey summary")
+		}
 	}}
 
 	res, err := Run(t.Context(), Options{
@@ -197,8 +211,8 @@ func TestRunPopulatesEvidenceCheckNonDestructively(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
-	if calls != 1 {
-		t.Fatalf("expected 1 LLM call (zero LLM cost for evidence verification), got %d", calls)
+	if calls != 3 {
+		t.Fatalf("expected 3 LLM calls (survey+planner+direction; zero LLM cost for evidence verification), got %d", calls)
 	}
 	if len(res.Findings) != 1 {
 		t.Fatalf("evidence check must be non-destructive by default, got %d findings", len(res.Findings))

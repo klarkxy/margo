@@ -276,17 +276,20 @@ func TestManifestReasonSanitizesControlCharsBeforeRedaction(t *testing.T) {
 	}
 }
 
-func TestUnfinishedFastPathWithFindingIsNeverMarkedCompleted(t *testing.T) {
-	mb := NewManifestBuilder("fast_path")
+func TestUnfinishedSingleDirectionWithFindingIsNeverMarkedCompleted(t *testing.T) {
+	mb := NewManifestBuilder("survey")
 	_ = mb.RegisterSelected("a.go", "")
 	_ = mb.RegisterSelected("b.go", "")
 	_ = mb.SealSelected()
+	_ = mb.RegisterDirection("d:1", "1. flow")
+	_ = mb.SealDirections()
 
-	// Fast-path reviewer emitted a candidate finding before timing out.
+	// Single-direction reviewer emitted a candidate finding before timing out.
 	// Its files MUST stay failed and NEVER be marked completed.
 	outcome := reviewerOutcome{
-		agentName: fastPathAgentName,
+		agentName: "reviewer-d1",
 		group:     1,
+		direction: "1. flow",
 		files:     []string{"a.go", "b.go"},
 		candidates: []finding.Candidate{{
 			Kind:      finding.KindBug,
@@ -300,7 +303,7 @@ func TestUnfinishedFastPathWithFindingIsNeverMarkedCompleted(t *testing.T) {
 		err: &reviewTimeoutError{timeout: 30 * time.Second},
 	}
 
-	applyFastPathOutcome(mb, outcome, false, 0)
+	applyDirectionOutcomes(mb, []reviewerOutcome{outcome}, false, 0)
 	m, err := mb.Finalize(time.Second)
 	if err != nil {
 		t.Fatalf("Finalize: %v", err)
@@ -320,15 +323,24 @@ func TestUnfinishedFastPathWithFindingIsNeverMarkedCompleted(t *testing.T) {
 	}
 }
 
-func TestRunFastPathCoverageCompleteCancelledAndSkipped(t *testing.T) {
+func TestRunSmallDiffSurveyCoverageCompleteCancelledAndSkipped(t *testing.T) {
 	t.Run("all complete writes manifest.json", func(t *testing.T) {
 		artifacts, err := NewArtifacts()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer artifacts.Close()
-		streamer := &routeErrStreamer{handler: func(llm.Request) ([]llm.Event, error) {
-			return terminalEvents("submit_findings", `{"findings":[]}`), nil
+		streamer := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
+			last := req.Messages[len(req.Messages)-1].Parts
+			prompt := last[len(last)-1].Text
+			switch {
+			case strings.Contains(prompt, "survey the change"):
+				return terminalEvents("", "1. Purpose\nCheck x.go."), nil
+			case strings.Contains(prompt, "plan the review"):
+				return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"directions":[{"name":"flow","focus":"check x.go","questions":["ok?"]}]}`), nil
+			default:
+				return terminalEvents("submit_findings", `{"findings":[]}`), nil
+			}
 		}}
 		result, err := Run(context.Background(), Options{
 			Input:     testInput(),
@@ -773,11 +785,13 @@ func TestSnapshotFailureRecordedConsistentlyInResultAndManifest(t *testing.T) {
 
 func TestWarmCanceledUnderBudgetMapsToTimeoutAndOverridePendingCause(t *testing.T) {
 	// Synthetic context.Canceled under concurrent budgetFired maps to FailureTimeout.
-	mb := NewManifestBuilder("fast_path")
+	mb := NewManifestBuilder("survey")
 	_ = mb.RegisterSelected("a.go", "")
 	_ = mb.SealSelected()
+	_ = mb.RegisterDirection("d:1", "1. flow")
+	_ = mb.SealDirections()
 
-	applyFastPathOutcome(mb, reviewerOutcome{group: 1, files: []string{"a.go"}, err: context.Canceled}, true, 15*time.Second)
+	applyDirectionOutcomes(mb, []reviewerOutcome{{group: 1, direction: "1. flow", files: []string{"a.go"}, err: context.Canceled}}, true, 15*time.Second)
 	m, err := mb.Finalize(15 * time.Second)
 	if err != nil {
 		t.Fatalf("Finalize: %v", err)
@@ -834,13 +848,13 @@ func TestTruncatedGraceRoundReviewerIsNotMarkedComplete(t *testing.T) {
 		t.Fatal("expected non-nil Coverage")
 	}
 	if res.Coverage.Status != store.CoverageFailed {
-		t.Fatalf("single truncated group status = %q, want failed (not complete)", res.Coverage.Status)
+		t.Fatalf("single truncated direction status = %q, want failed (not complete)", res.Coverage.Status)
 	}
-	if res.Coverage.CompletedFiles != 0 || res.Coverage.FailedFiles != 1 {
-		t.Fatalf("counts = %+v, want completed=0 failed=1", res.Coverage)
+	if res.Coverage.CompletedFiles != 0 || res.Coverage.FailedFiles != 1 || res.Coverage.CompletedDirections != 0 || res.Coverage.FailedDirections != 1 {
+		t.Fatalf("counts = %+v, want completed=0 failed=1 for files and directions", res.Coverage)
 	}
-	if len(res.Coverage.Failures) != 1 || res.Coverage.Failures[0].Classification != store.FailureBudget {
-		t.Fatalf("failures = %+v, want budget classification", res.Coverage.Failures)
+	if len(res.Coverage.Failures) != 2 || res.Coverage.Failures[0].Classification != store.FailureBudget || res.Coverage.Failures[1].Classification != store.FailureBudget {
+		t.Fatalf("failures = %+v, want file+direction budget classifications", res.Coverage.Failures)
 	}
 
 	// Partial case: 1 clean direction + 1 turn-limited grace-round direction -> partial.
