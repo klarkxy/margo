@@ -16,14 +16,16 @@ import (
 )
 
 const (
-	defaultMaxResults = 100
-	hardMaxResults    = 500
-	defaultContext    = 0
-	hardMaxContext    = 10
-	defaultReadLines  = 2000
-	maxLineChars      = 2000
-	binaryMatchPrefix = "Binary file "
-	binaryMatchSuffix = " matches"
+	defaultMaxResults      = 100
+	hardMaxResults         = 500
+	defaultContext         = 0
+	adaptiveGrepContext    = 2
+	adaptiveGrepMaxMatches = 20
+	hardMaxContext         = 10
+	defaultReadLines       = 2000
+	maxLineChars           = 2000
+	binaryMatchPrefix      = "Binary file "
+	binaryMatchSuffix      = " matches"
 )
 
 type rangeArgs struct {
@@ -45,7 +47,7 @@ func adjust(name string, from, to any) string {
 	return fmt.Sprintf("[adjusted: %s %v -> %v]", name, from, to)
 }
 
-func repairRange(start, end *int) (int, int, []string) {
+func repairRange(start, end *int) (int, int, []string, error) {
 	var notes []string
 	s, e := 0, 0
 	if start != nil {
@@ -66,11 +68,9 @@ func repairRange(start, end *int) (int, int, []string) {
 		e = s
 	}
 	if end != nil && e > 0 && e < s {
-		notes = append(notes, adjust("start_line", s, e))
-		notes = append(notes, adjust("end_line", e, s))
-		s, e = e, s
+		return 0, 0, nil, fmt.Errorf("end_line (%d) < start_line (%d): end_line is a 1-based inclusive line number, not a line count; to read %d lines from %d use end_line=%d", e, s, e, s, s+e-1)
 	}
-	return s, e, notes
+	return s, e, notes, nil
 }
 
 func readWindow(start, end int, given bool, total int) (int, int, bool, error) {
@@ -247,7 +247,10 @@ func buildPreparedRead(prefix, content, pathNote string, a rangeArgs, extra []st
 	if strings.ContainsRune(content, 0) {
 		return preparedRead{}, errors.New("binary file omitted")
 	}
-	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
+	start, end, rangeNotes, err := repairRange(a.StartLine, a.EndLine)
+	if err != nil {
+		return preparedRead{}, err
+	}
 	notes = append(notes, rangeNotes...)
 	lines := splitLines(content)
 	total := len(lines)
@@ -488,14 +491,15 @@ func (env Env) blame(ctx context.Context, raw json.RawMessage) (string, error) {
 }
 
 type grepOptions struct {
-	pattern    string
-	glob       string
-	maxResults int
-	context    int
-	ignoreCase bool
-	mode       string
-	offset     int
-	base       bool
+	pattern         string
+	glob            string
+	maxResults      int
+	context         int
+	contextExplicit bool
+	ignoreCase      bool
+	mode            string
+	offset          int
+	base            bool
 }
 
 type grepArgs struct {
@@ -535,6 +539,7 @@ func parseGrepArgs(raw json.RawMessage) (grepOptions, []string, error) {
 		o.maxResults = v
 	}
 	if a.Context != nil {
+		o.contextExplicit = true
 		v := *a.Context
 		if v < 0 {
 			notes = append(notes, adjust("context", v, 0))
@@ -884,12 +889,16 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 		page = page[:o.maxResults]
 	}
 	page, excerpted, unlocated := windowGrepPage(page)
-	sizes := make([]int, len(page))
-	for i := range page {
-		for _, e := range page[i].entries {
-			sizes[i] += len(e.path) + len(strconv.Itoa(e.line)) + len(e.text) + 3 // two separators and a newline
+	unitSizes := func(items []grepUnit) []int {
+		sizes := make([]int, len(items))
+		for i := range items {
+			for _, e := range items[i].entries {
+				sizes[i] += len(e.path) + len(strconv.Itoa(e.line)) + len(e.text) + 3 // two separators and a newline
+			}
 		}
+		return sizes
 	}
+	sizes := unitSizes(page)
 	hintFor := func(n int) string {
 		var suffix string
 		hasExcerpt, hasUnlocated := false, false
@@ -909,10 +918,16 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 		}
 		return suffix + grepContentHint(offset, offset+n, total)
 	}
-	shown := fitItems(sizes, head,
-		func(n int) string { return grepContentHeader(total, len(files), n, offset) },
-		hintFor,
-		limit)
+	headerFor := func(n int) string { return grepContentHeader(total, len(files), n, offset) }
+	shown := fitItems(sizes, head, headerFor, hintFor, limit)
+	if !o.contextExplicit && shown < len(page) {
+		if plain, hadContext := stripGrepContext(page); hadContext {
+			if plainShown := fitItems(unitSizes(plain), head, headerFor, hintFor, limit); plainShown > shown {
+				page = plain
+				shown = plainShown
+			}
+		}
+	}
 	if shown == 0 && len(page) > 0 {
 		u := page[0]
 		header := grepContentHeader(total, len(files), 1, offset)
@@ -923,6 +938,23 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 	header := grepContentHeader(total, len(files), shown, offset)
 	hint := hintFor(shown)
 	return boundGrepOutput(head+header+"\n"+compactGrepPage(page[:shown])+hint, limit)
+}
+
+func stripGrepContext(page []grepUnit) ([]grepUnit, bool) {
+	hadContext := false
+	out := make([]grepUnit, len(page))
+	for i, u := range page {
+		entries := make([]grepEntry, 0, 1)
+		for _, e := range u.entries {
+			if e.match {
+				entries = append(entries, e)
+			} else {
+				hadContext = true
+			}
+		}
+		out[i] = grepUnit{path: u.path, line: u.line, entries: entries}
+	}
+	return out, hadContext
 }
 
 func renderOversizeGrepUnit(u grepUnit, offset, total, budget int) string {

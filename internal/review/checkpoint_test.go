@@ -245,8 +245,8 @@ func TestCheckpointInvalidatesOnDiffChangeAndRespectsFreshFlag(t *testing.T) {
 	// Changing diff produces a distinct fingerprint.
 	input2 := surveyTestInput(t)
 	input2.Diff.Files[0].Hunks[0].Lines[0].Text = "package x_modified"
-	fp1 := ComputeInputFingerprint(BuildCommon(input1, "zh"), Options{Plan: "survey", Language: "zh"}, nil, false)
-	fp2 := ComputeInputFingerprint(BuildCommon(input2, "zh"), Options{Plan: "survey", Language: "zh"}, nil, false)
+	fp1 := ComputeInputFingerprint(BuildCommon(input1, "zh"), Options{Plan: "survey", Language: "zh"}, false)
+	fp2 := ComputeInputFingerprint(BuildCommon(input2, "zh"), Options{Plan: "survey", Language: "zh"}, false)
 	if fp1 == fp2 {
 		t.Fatalf("expected distinct fingerprints when diff changes, both=%s", fp1)
 	}

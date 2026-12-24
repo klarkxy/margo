@@ -26,7 +26,7 @@ func TestLayerFSCheckpointIdentity(t *testing.T) {
 	seen := map[string]bool{}
 	for _, v := range [][4]string{{"root", "s/p", "a", "b"}, {"other", "s/p", "a", "b"}, {"root", "s/q", "a", "b"}, {"root", "s/p", "x", "b"}, {"root", "s/p", "a", "x"}} {
 		snap.Root, snap.Project, input.Base, input.Head = v[0], v[1], v[2], v[3]
-		key := ComputeInputFingerprint(CommonPrompts{}, Options{Input: input}, nil, false)
+		key := ComputeInputFingerprint(CommonPrompts{}, Options{Input: input}, false)
 		if seen[key] {
 			t.Fatal(v)
 		}
@@ -48,9 +48,9 @@ func TestLayerFSCheckpointIdentity(t *testing.T) {
 		Mode: source.ModeRange, RepoDir: repo, MainDir: repo, Base: "a", Head: "b", Diff: &diff.Set{},
 		FS: tools.NewLayerFSBackend(&layerfs.Snapshot{GitDir: repo, Root: "/other", Project: "margo/repo_1", BaseSHA: "a", HeadSHA: "b", Backend: "layerfs"}, nil, repo, nil),
 	}
-	kLocal := ComputeInputFingerprint(CommonPrompts{}, Options{Input: localIn}, nil, false)
-	kGitTree := ComputeInputFingerprint(CommonPrompts{}, Options{Input: gitTreeIn}, nil, false)
-	kLayerGit := ComputeInputFingerprint(CommonPrompts{}, Options{Input: layerGitIn}, nil, false)
+	kLocal := ComputeInputFingerprint(CommonPrompts{}, Options{Input: localIn}, false)
+	kGitTree := ComputeInputFingerprint(CommonPrompts{}, Options{Input: gitTreeIn}, false)
+	kLayerGit := ComputeInputFingerprint(CommonPrompts{}, Options{Input: layerGitIn}, false)
 	if kLocal != kGitTree || kLocal != kLayerGit {
 		t.Fatalf("non-external checkpoint keys diverged: local=%s git-tree=%s layerfs=%s", kLocal, kGitTree, kLayerGit)
 	}

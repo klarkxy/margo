@@ -2,6 +2,8 @@ package llm
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klarkxy/margo/internal/secret"
@@ -139,16 +142,224 @@ func ListProviderModels(ctx context.Context, provider Provider, refresh bool) ([
 	return listRemoteProviderModels(ctx, provider)
 }
 
-var listProviderModelsTimeout = 20 * time.Second
+var (
+	listProviderModelsTimeout        = 20 * time.Second
+	remoteContextWindowLookupTimeout = 3 * time.Second
+	remoteModelsCacheMu              sync.Mutex
+	remoteModelsCache                = map[string]remoteModelsCacheEntry{}
+	remoteModelsFly                  = map[string]*remoteModelsCall{}
+	remoteModelsCacheGen             uint64
+)
+
+type remoteModelsCacheEntry struct {
+	startedAt time.Time
+	fetchedAt time.Time
+	models    []ProviderModel
+	failed    bool
+}
+
+type remoteModelsCall struct {
+	done   chan struct{}
+	models []ProviderModel
+	err    error
+}
+
+const (
+	remoteModelsCacheTTL    = 10 * time.Minute
+	remoteModelsNegativeTTL = 2 * time.Minute
+)
+
+type rawProviderModel struct {
+	ID               string `json:"id"`
+	ContextWindow    int    `json:"context_window"`
+	ContextLength    int    `json:"context_length"`
+	MaxContextLength int    `json:"max_context_length"`
+	InputTokenLimit  int    `json:"input_token_limit"`
+	MaxInputTokens   int    `json:"max_input_tokens"`
+	MaxModelLen      int    `json:"max_model_len"`
+	ToolCall         *bool  `json:"tool_call,omitempty"`
+}
+
+func (m rawProviderModel) toProviderModel() ProviderModel {
+	cw := m.ContextWindow
+	if cw <= 0 {
+		cw = m.ContextLength
+	}
+	if cw <= 0 {
+		cw = m.MaxContextLength
+	}
+	if cw <= 0 {
+		cw = m.InputTokenLimit
+	}
+	if cw <= 0 {
+		cw = m.MaxInputTokens
+	}
+	if cw <= 0 {
+		cw = m.MaxModelLen
+	}
+	return ProviderModel{
+		ID:            m.ID,
+		ContextWindow: cw,
+		ToolCall:      m.ToolCall,
+	}
+}
+
+func remoteModelsCacheKey(provider Provider) string {
+	base := strings.TrimRight(strings.TrimSpace(provider.BaseURL), "/")
+	sum := sha256.Sum256([]byte(apiKey(provider)))
+	return provider.Name + "|" + provider.Protocol + "|" + base + "|" + hex.EncodeToString(sum[:8])
+}
+
+func ResetRemoteModelsCacheForTest() {
+	remoteModelsCacheMu.Lock()
+	remoteModelsCacheGen++
+	remoteModelsCache = map[string]remoteModelsCacheEntry{}
+	remoteModelsFly = map[string]*remoteModelsCall{}
+	remoteModelsCacheMu.Unlock()
+}
+
+func lookupModelContextWindow(models []ProviderModel, modelID string) int {
+	for _, item := range models {
+		if item.ID == modelID && item.ContextWindow > 0 {
+			return item.ContextWindow
+		}
+	}
+	return 0
+}
+
+func cachedRemoteProviderContextWindow(provider Provider, modelID string) int {
+	if strings.TrimSpace(provider.BaseURL) == "" {
+		return 0
+	}
+	cacheKey := remoteModelsCacheKey(provider)
+	remoteModelsCacheMu.Lock()
+	entry, ok := remoteModelsCache[cacheKey]
+	remoteModelsCacheMu.Unlock()
+	if !ok || entry.failed || time.Since(entry.fetchedAt) > remoteModelsCacheTTL {
+		return 0
+	}
+	return lookupModelContextWindow(entry.models, modelID)
+}
+
+// LookupRemoteContextWindow returns the declared context window for a non-Magpie
+// provider model, populating the TTL cache via a singleflight best-effort
+// GET /v1/models request when the cache is cold or expired. Failures are
+// non-fatal and return 0.
+func LookupRemoteContextWindow(ctx context.Context, provider Provider, modelID string) int {
+	if provider.Name == store.LocalMagpieProviderName || strings.TrimSpace(provider.BaseURL) == "" || modelID == "" {
+		return 0
+	}
+	cacheKey := remoteModelsCacheKey(provider)
+	now := time.Now()
+	remoteModelsCacheMu.Lock()
+	if entry, ok := remoteModelsCache[cacheKey]; ok {
+		ttl := remoteModelsCacheTTL
+		if entry.failed {
+			ttl = remoteModelsNegativeTTL
+		}
+		if now.Sub(entry.fetchedAt) <= ttl {
+			models := entry.models
+			failed := entry.failed
+			remoteModelsCacheMu.Unlock()
+			if failed {
+				return 0
+			}
+			return lookupModelContextWindow(models, modelID)
+		}
+	}
+	if call, ok := remoteModelsFly[cacheKey]; ok {
+		remoteModelsCacheMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-call.done:
+			if call.err != nil {
+				return 0
+			}
+			return lookupModelContextWindow(call.models, modelID)
+		}
+	}
+	gen := remoteModelsCacheGen
+	startedAt := time.Now()
+	call := &remoteModelsCall{done: make(chan struct{})}
+	remoteModelsFly[cacheKey] = call
+	remoteModelsCacheMu.Unlock()
+
+	go func() {
+		models, err := fetchRemoteProviderModels(context.WithoutCancel(ctx), provider, remoteContextWindowLookupTimeout)
+		fetchedAt := time.Now()
+		remoteModelsCacheMu.Lock()
+		if remoteModelsFly[cacheKey] == call {
+			delete(remoteModelsFly, cacheKey)
+		}
+		if remoteModelsCacheGen == gen {
+			existing, hasExisting := remoteModelsCache[cacheKey]
+			if !hasExisting || !existing.startedAt.After(startedAt) {
+				if err == nil {
+					remoteModelsCache[cacheKey] = remoteModelsCacheEntry{
+						startedAt: startedAt,
+						fetchedAt: fetchedAt,
+						models:    models,
+					}
+				} else if !hasExisting || existing.failed || fetchedAt.Sub(existing.fetchedAt) > remoteModelsCacheTTL {
+					remoteModelsCache[cacheKey] = remoteModelsCacheEntry{
+						startedAt: startedAt,
+						fetchedAt: fetchedAt,
+						failed:    true,
+					}
+				}
+			}
+		}
+		call.models = models
+		call.err = err
+		close(call.done)
+		remoteModelsCacheMu.Unlock()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return 0
+	case <-call.done:
+		if call.err != nil {
+			return 0
+		}
+		return lookupModelContextWindow(call.models, modelID)
+	}
+}
 
 func listRemoteProviderModels(ctx context.Context, provider Provider) ([]ProviderModel, error) {
+	startedAt := time.Now()
+	remoteModelsCacheMu.Lock()
+	gen := remoteModelsCacheGen
+	remoteModelsCacheMu.Unlock()
+	out, err := fetchRemoteProviderModels(ctx, provider, listProviderModelsTimeout)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(provider.BaseURL) != "" {
+		cacheKey := remoteModelsCacheKey(provider)
+		remoteModelsCacheMu.Lock()
+		if remoteModelsCacheGen == gen {
+			if existing, ok := remoteModelsCache[cacheKey]; !ok || !existing.startedAt.After(startedAt) {
+				remoteModelsCache[cacheKey] = remoteModelsCacheEntry{
+					startedAt: startedAt,
+					fetchedAt: time.Now(),
+					models:    out,
+				}
+			}
+		}
+		remoteModelsCacheMu.Unlock()
+	}
+	return out, nil
+}
+
+func fetchRemoteProviderModels(ctx context.Context, provider Provider, timeout time.Duration) ([]ProviderModel, error) {
 	if err := validateProviderCredentials(provider); err != nil {
 		return nil, err
 	}
 	if _, err := ValidateBaseURL(provider.BaseURL); err != nil {
 		return nil, fmt.Errorf("provider %q: %w", provider.Name, err)
 	}
-	timeout := listProviderModelsTimeout
 	child, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(child, http.MethodGet, endpoint(provider.BaseURL, "/v1/models"), nil)
@@ -186,7 +397,7 @@ func listRemoteProviderModels(ctx context.Context, provider Provider) ([]Provide
 		return nil, fmt.Errorf("list models: %w", httpErr)
 	}
 	var payload struct {
-		Data []ProviderModel `json:"data"`
+		Data []rawProviderModel `json:"data"`
 	}
 	const maxModelsResponseBytes = 8 << 20
 	lr := &io.LimitedReader{R: resp.Body, N: maxModelsResponseBytes + 1}
@@ -203,7 +414,9 @@ func listRemoteProviderModels(ctx context.Context, provider Provider) ([]Provide
 		return nil, err
 	}
 	out := make([]ProviderModel, len(payload.Data))
-	copy(out, payload.Data)
+	for i, item := range payload.Data {
+		out[i] = item.toProviderModel()
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
@@ -273,6 +486,8 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 			}
 			warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; context window unknown", err))
 		}
+	} else {
+		contextWindow = cachedRemoteProviderContextWindow(provider, modelID)
 	}
 	var results []store.DoctorResult
 	if protocol == "" {

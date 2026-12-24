@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -49,40 +47,6 @@ func agentReportByName(t *testing.T, result Result, name string) AgentReport {
 	return AgentReport{}
 }
 
-func TestBudgetTimeoutNamesTimeoutForGroupReviewer(t *testing.T) {
-	const timeout = 300 * time.Millisecond
-	artifacts, err := NewArtifacts()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer artifacts.Close()
-	result, err := Run(context.Background(), Options{Input: timeoutTestInput(t), Client: &selectiveBlockStreamer{}, Model: "fake", Plan: "groups", Timeout: timeout, Artifacts: artifacts})
-	if err != nil {
-		t.Fatalf("partial timeout review returned error: %v", err)
-	}
-	if !result.TimedOut {
-		t.Fatal("result not marked TimedOut")
-	}
-	assertTimeoutFailure(t, "failure", failureByAgent(t, result, "reviewer-g2").Error, timeout)
-	assertTimeoutFailure(t, "agent report", agentReportByName(t, result, "reviewer-g2").Error, timeout)
-	var excluded bool
-	for _, x := range result.Excluded {
-		if x.Path == "z/z.go" {
-			excluded = x.Reason == diff.ExclusionTimedOut
-		}
-	}
-	if !excluded {
-		t.Fatalf("unfinished group files not excluded as timed out: %#v", result.Excluded)
-	}
-	data, rerr := os.ReadFile(filepath.Join(result.LogDir, "failures.json"))
-	if rerr != nil {
-		t.Fatalf("expected failures.json: %v", rerr)
-	}
-	if !strings.Contains(string(data), wantTimeoutText(timeout)) || strings.Contains(string(data), "context canceled") {
-		t.Fatalf("failures.json does not name the timeout: %s", data)
-	}
-}
-
 func TestBudgetTimeoutNamesTimeoutWhileWaitingForSlot(t *testing.T) {
 	const timeout = 200 * time.Millisecond
 	artifacts, err := NewArtifacts()
@@ -90,12 +54,12 @@ func TestBudgetTimeoutNamesTimeoutWhileWaitingForSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer artifacts.Close()
-	result, err := Run(context.Background(), Options{Input: timeoutTestInput(t), Client: &blockAllStreamer{}, Model: "fake", Plan: "groups", Timeout: timeout, Pool: NewWorkerPool(1), Artifacts: artifacts})
+	result, err := Run(context.Background(), Options{Input: testInput(), Client: &blockAllStreamer{}, Model: "fake", Plan: "survey", Timeout: timeout, Pool: NewWorkerPool(1), Artifacts: artifacts})
 	if err == nil || !errors.Is(err, ErrReviewTimeout) {
 		t.Fatalf("expected a review timeout error, got %v", err)
 	}
-	if len(result.Failures) != 2 {
-		t.Fatalf("expected both groups to fail, got %#v", result.Failures)
+	if len(result.Failures) != 1 {
+		t.Fatalf("expected fast-path reviewer to fail, got %#v", result.Failures)
 	}
 	for _, failure := range result.Failures {
 		assertTimeoutFailure(t, failure.Agent, failure.Error, timeout)

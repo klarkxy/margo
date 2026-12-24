@@ -29,6 +29,9 @@ func (s *overflowHomeStreamer) Stream(ctx context.Context, req llm.Request) iter
 		case strings.Contains(text, "plan the review"):
 			out = `{"directions":[{"name":"first","focus":"f","questions":["q"]},{"name":"second","focus":"f","questions":["q"]}]}`
 		case strings.Contains(text, "review direction"):
+			if !yield(llm.Event{Kind: llm.EventReasoningDelta, Text: "working"}, nil) {
+				return
+			}
 			select {
 			case <-s.release:
 			case <-ctx.Done():

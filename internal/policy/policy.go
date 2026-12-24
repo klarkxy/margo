@@ -86,6 +86,7 @@ type ErrorClass string
 
 const (
 	ErrClassProviderTransient ErrorClass = "provider_transient"
+	ErrClassProviderQuota     ErrorClass = "provider_quota"
 	ErrClassGitHubTransient   ErrorClass = "github_transient"
 	ErrClassProviderRejected  ErrorClass = "provider_rejected"
 	ErrClassTimeout           ErrorClass = "timeout"
@@ -823,6 +824,9 @@ func ClassifyError(err error) ErrorClass {
 	}
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) {
+		if httpErr.IsQuotaExhausted() {
+			return ErrClassProviderQuota
+		}
 		if httpErr.Retryable() {
 			return ErrClassProviderTransient
 		}
@@ -903,6 +907,10 @@ func Transient(c ErrorClass) bool {
 	return c == ErrClassProviderTransient || c == ErrClassGitHubTransient
 }
 
+func TripsBreaker(c ErrorClass) bool {
+	return c == ErrClassProviderTransient || c == ErrClassProviderQuota
+}
+
 func Backoff(retry int) time.Duration {
 	switch retry {
 	case 1:
@@ -915,6 +923,7 @@ func Backoff(retry int) time.Duration {
 }
 
 const (
+	DefaultQuotaCooldown     = 20 * time.Minute
 	DefaultRateLimitCooldown = 2 * time.Minute
 	MinRateLimitCooldown     = 30 * time.Second
 	MaxRateLimitCooldown     = 10 * time.Minute
@@ -933,7 +942,7 @@ func RateLimitRetryAfter(err error) (time.Duration, bool) {
 		if e == nil {
 			return
 		}
-		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests {
+		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests && !httpErr.IsQuotaExhausted() {
 			found = true
 			if httpErr.RetryAfter > longest {
 				longest = httpErr.RetryAfter
@@ -958,11 +967,13 @@ type Breaker struct {
 	Threshold         int
 	Window            time.Duration
 	Cooldown          time.Duration
+	QuotaCooldown     time.Duration
 	RateLimitCooldown time.Duration
 
 	failures      []time.Time
 	lastFailure   time.Time
 	open          bool
+	openUntil     time.Time
 	cooldownUntil time.Time
 }
 
@@ -971,6 +982,7 @@ func NewBreaker() *Breaker {
 		Threshold:         3,
 		Window:            10 * time.Minute,
 		Cooldown:          5 * time.Minute,
+		QuotaCooldown:     DefaultQuotaCooldown,
 		RateLimitCooldown: DefaultRateLimitCooldown,
 	}
 }
@@ -978,8 +990,22 @@ func NewBreaker() *Breaker {
 func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	if class == "" {
 		b.failures = nil
+		b.lastFailure = time.Time{}
 		b.open = false
+		b.openUntil = time.Time{}
 		b.cooldownUntil = time.Time{}
+		return
+	}
+	if class == ErrClassProviderQuota {
+		cd := b.QuotaCooldown
+		if cd <= 0 {
+			cd = DefaultQuotaCooldown
+		}
+		b.lastFailure = at
+		b.open = true
+		if until := at.Add(cd); until.After(b.openUntil) {
+			b.openUntil = until
+		}
 		return
 	}
 	if class != ErrClassProviderTransient {
@@ -995,7 +1021,12 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 		}
 	}
 	b.failures = kept
-	b.open = b.Threshold > 0 && len(b.failures) >= b.Threshold
+	if b.Threshold > 0 && len(b.failures) >= b.Threshold {
+		b.open = true
+		if until := at.Add(b.Cooldown); until.After(b.openUntil) {
+			b.openUntil = until
+		}
+	}
 }
 
 func clampRateLimitCooldown(retryAfter, fallback time.Duration) time.Duration {
@@ -1028,7 +1059,7 @@ func rateLimitCooldownUntil(err error, at time.Time, defaultCooldown time.Durati
 		if e == nil {
 			return
 		}
-		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests {
+		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests && !httpErr.IsQuotaExhausted() {
 			found = true
 			cooldown := clampRateLimitCooldown(httpErr.RetryAfter, defaultCooldown)
 			origin := at
@@ -1072,7 +1103,11 @@ func (b *Breaker) recordRateLimitUntil(at, until time.Time) {
 func (b *Breaker) OpenUntil(now time.Time) time.Time {
 	var until time.Time
 	if b.open {
-		if u := b.lastFailure.Add(b.Cooldown); now.Before(u) {
+		u := b.openUntil
+		if u.IsZero() && !b.lastFailure.IsZero() {
+			u = b.lastFailure.Add(b.Cooldown)
+		}
+		if now.Before(u) {
 			until = u
 		}
 	}
@@ -1108,7 +1143,7 @@ func (s *BreakerSet) Record(endpoint string, class ErrorClass, at time.Time) {
 	defer s.mu.Unlock()
 	b, ok := s.breakers[key]
 	if !ok {
-		if class == "" || class != ErrClassProviderTransient {
+		if class == "" || !TripsBreaker(class) {
 			return
 		}
 		b = NewBreaker()
@@ -1132,9 +1167,31 @@ func (s *BreakerSet) RecordRateLimit(endpoint string, at time.Time, retryAfter t
 	b.RecordRateLimit(at, retryAfter)
 }
 
+func hasQuotaExhaustedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if httpErr, ok := err.(*llm.HTTPError); ok && httpErr.IsQuotaExhausted() {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range multi.Unwrap() {
+			if hasQuotaExhaustedError(child) {
+				return true
+			}
+		}
+		return false
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		return hasQuotaExhaustedError(single.Unwrap())
+	}
+	return false
+}
+
 // RecordError updates the endpoint breaker, applying an immediate short cooldown
-// for HTTP 429 rate-limit responses (anchored at response time when available)
-// and standard threshold counting otherwise.
+// for HTTP 429 rate-limit responses (anchored at response time when available),
+// an immediate long quota cooldown for quota-exhausted responses, and standard
+// threshold counting otherwise.
 func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, at time.Time) {
 	if s == nil {
 		return
@@ -1146,6 +1203,10 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 	if !ok {
 		b = NewBreaker()
 		s.breakers[key] = b
+	}
+	if class == ErrClassProviderQuota || hasQuotaExhaustedError(err) {
+		b.Record(ErrClassProviderQuota, at)
+		return
 	}
 	if until, is429 := rateLimitCooldownUntil(err, at, b.RateLimitCooldown); is429 {
 		b.recordRateLimitUntil(at, until)

@@ -89,6 +89,13 @@ func EndpointFailures(err error, home string) map[string]error {
 	return out
 }
 
+func effectiveContextWindow(_ string, configured int) int {
+	if configured > 0 {
+		return configured
+	}
+	return agent.DefaultFallbackContextWindow
+}
+
 func (opts Options) homeEndpoint() Endpoint {
 	return Endpoint{
 		Name:          opts.checkpointEndpoint(),
@@ -96,7 +103,7 @@ func (opts Options) homeEndpoint() Endpoint {
 		Model:         opts.Model,
 		Effort:        opts.Effort,
 		IdleTimeout:   opts.IdleTimeout,
-		ContextWindow: opts.ContextWindow,
+		ContextWindow: effectiveContextWindow(opts.Model, opts.ContextWindow),
 	}
 }
 
@@ -120,6 +127,7 @@ func sanitizeOverflow(opts Options) []Endpoint {
 		if ep.IdleTimeout == 0 {
 			ep.IdleTimeout = opts.IdleTimeout
 		}
+		ep.ContextWindow = effectiveContextWindow(ep.Model, ep.ContextWindow)
 		out = append(out, ep)
 	}
 	return out
@@ -167,17 +175,6 @@ func acquireAgentSlot(ctx context.Context, opts Options, cp *checkpointCoordinat
 	}
 	ep := opts.endpointNamed(name)
 	return agentSlot{Endpoint: ep, spilled: ep.Name != home.Name, release: release}, nil
-}
-
-func surveyHistoryFor(opts Options, common CommonPrompts, survey agent.Result, ep Endpoint) []llm.Message {
-	if ep.Name == opts.checkpointEndpoint() || strings.TrimSpace(survey.Text) == "" {
-		return survey.Messages
-	}
-	taskText := opts.surveyTaskText
-	if taskText == "" {
-		taskText = surveyTaskForOpts(common, opts, opts.checklists)
-	}
-	return syntheticSurveyHistory(common, taskText, survey.Text)
 }
 
 func syntheticSurveyHistory(common CommonPrompts, surveyTaskText, text string) []llm.Message {

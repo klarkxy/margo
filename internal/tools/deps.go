@@ -377,6 +377,11 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 		return grepResult{}, err
 	}
 	result := grepResult{hit: res.hit}
+	adaptive := o.mode == "content" && !o.contextExplicit
+	ctxLines := o.context
+	if adaptive {
+		ctxLines = adaptiveGrepContext
+	}
 	var entries []grepEntry
 	var counts []pathCount
 	snapshotFS := env.usesSnapshotFS()
@@ -441,7 +446,7 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 			continue
 		}
 		counts = append(counts, pathCount{path: label, count: count})
-		if o.context <= 0 {
+		if ctxLines <= 0 {
 			continue
 		}
 		for i, text := range lines {
@@ -451,7 +456,7 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 			if matched[i] {
 				continue
 			}
-			if !nearMatch(matched, i, o.context) {
+			if !nearMatch(matched, i, ctxLines) {
 				continue
 			}
 			entries = append(entries, grepEntry{path: label, line: i + 1, text: text})
@@ -466,7 +471,10 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 	result.notes = notes
 	result.counts = counts
 	if o.mode == "content" {
-		result.units = buildGrepUnits(entries, o.context)
+		if adaptive {
+			entries, ctxLines = applyAdaptiveGrepContext(entries, ctxLines)
+		}
+		result.units = buildGrepUnits(entries, ctxLines)
 	}
 	return result, ctx.Err()
 }

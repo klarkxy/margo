@@ -52,6 +52,7 @@ func TestIssueCatalogSharedAcrossReviewPaths(t *testing.T) {
 			survey := &surveyRoleStreamer{}
 			if path == "groups" {
 				opts.Plan = "groups"
+				opts.Client = survey
 			}
 			if path == "survey" {
 				opts.Client = survey
@@ -61,7 +62,7 @@ func TestIssueCatalogSharedAcrossReviewPaths(t *testing.T) {
 				t.Fatal(err)
 			}
 			requests, want := stream.requests, 1
-			if path == "survey" {
+			if path == "survey" || path == "groups" {
 				requests, want = survey.requests, 4
 			}
 			if len(requests) != want {
@@ -85,9 +86,9 @@ func TestIssueCatalogSharedAcrossReviewPaths(t *testing.T) {
 				}
 			}
 			if path != "empty" {
-				before := ComputeInputFingerprint(common, opts, nil, false)
+				before := ComputeInputFingerprint(common, opts, false)
 				in.PR.Issues[0].Body = "changed requirement"
-				if before == ComputeInputFingerprint(BuildCommon(in, "en"), opts, nil, false) {
+				if before == ComputeInputFingerprint(BuildCommon(in, "en"), opts, false) {
 					t.Fatal("reused stale checkpoint")
 				}
 			}

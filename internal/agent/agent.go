@@ -8,7 +8,6 @@ import (
 	"iter"
 	"math/rand/v2"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,34 +31,32 @@ type Streamer interface {
 }
 
 type RunConfig struct {
-	Model                         string
-	CheckpointModel               string
-	Effort                        string
-	SessionID                     string
-	System                        string
-	Tools                         []Tool
-	ToolChoice                    string
-	Finish                        func(text string) (json.RawMessage, error)
-	RetryFinish                   func(json.RawMessage) error
-	MaxTurns                      int
-	MaxTokens                     int
-	ContextWindow                 int
-	CompactionModelWindow         int
-	CompactionSoftRatio           float64
-	CompactionHardRatio           float64
-	TryAcquireAsyncCompactionSlot func() func()
-	ToolOutputCap                 int
-	SearchCheckpointAfter         int
-	SearchCheckpointText          string
-	IdleTimeout                   time.Duration
-	RemainingTime                 func() (remaining time.Duration, total time.Duration, ok bool)
-	History                       []llm.Message
-	Resume                        *TurnCheckpoint
-	OnCheckpoint                  func(TurnCheckpoint)
-	Logger                        Logger
-	OnFirstResponse               func()
-	OnReadPage                    func(ReadPage)
-	OnLiveEvent                   func(LiveEvent)
+	Model                 string
+	CheckpointModel       string
+	Effort                string
+	SessionID             string
+	System                string
+	Tools                 []Tool
+	ToolChoice            string
+	Finish                func(text string) (json.RawMessage, error)
+	RetryFinish           func(json.RawMessage) error
+	MaxTurns              int
+	MaxTokens             int
+	ContextWindow         int
+	ToolOutputCap         int
+	SearchCheckpointAfter int
+	SearchCheckpointText  string
+	WrapUpSignal          <-chan string
+	IdleTimeout           time.Duration
+	RemainingTime         func() (remaining time.Duration, total time.Duration, ok bool)
+	History               []llm.Message
+	Resume                *TurnCheckpoint
+	OnCheckpoint          func(TurnCheckpoint)
+	Logger                Logger
+	Observer              Observer
+	OnFirstResponse       func()
+	OnReadPage            func(ReadPage)
+	OnLiveEvent           func(LiveEvent)
 }
 
 const maxFormatRetries = 2
@@ -101,7 +98,6 @@ type Stats struct {
 	LimitReminderFired    bool           `json:"limit_reminder_fired"`
 	StopReason            StopReason     `json:"stop_reason,omitempty"`
 	FormatRetries         int            `json:"format_retries"`
-	Compactions           int            `json:"compactions,omitempty"`
 	SearchCheckpointFired bool           `json:"search_checkpoint_fired,omitempty"`
 	Failed                bool           `json:"failed"`
 }
@@ -138,22 +134,20 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	cpModel := cfg.checkpointIdentity()
 
 	var messages []llm.Message
-	var compactedReads []CompactedRead
-	var compactedPages []ReadPage
 	var deltaUsage llm.Usage
 	var priorUsage llm.Usage
 	stats := Stats{ToolCalls: map[string]int{}}
 	streaks := newToolFailureStreak(nil)
 	limitReminderUsed := false
 	limitReminderActive := false
+	contextFuseActive := false
+	peerWrapUpFired := false
 	priorSearchRounds := 0
 	priorSearchFired := false
 	startTurn := 1
 
 	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
-		compactedReads = slices.Clone(cfg.Resume.CompactedReads)
-		compactedPages = slices.Clone(cfg.Resume.CompactedPages)
 		priorUsage = cfg.Resume.PriorUsage
 		stats.Turns = cfg.Resume.CompletedTurns
 		for k, v := range cfg.Resume.ToolCalls {
@@ -162,11 +156,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		stats.LimitReminderFired = cfg.Resume.LimitReminderFired
 		stats.StopReason = cfg.Resume.StopReason
 		stats.FormatRetries = cfg.Resume.FormatRetries
-		stats.Compactions = cfg.Resume.Compactions
 		stats.SearchCheckpointFired = cfg.Resume.SearchCheckpointFired
 		streaks = newToolFailureStreak(cfg.Resume.ToolFailureStreaks)
 		limitReminderUsed = cfg.Resume.LimitReminderUsed
 		limitReminderActive = cfg.Resume.LimitReminderActive
+		contextFuseActive = cfg.Resume.ContextFuseActive || cfg.Resume.StopReason == StopReasonContextWindow
 		priorSearchRounds = cfg.Resume.SearchCheckpointRounds
 		priorSearchFired = cfg.Resume.SearchCheckpointFired
 		startTurn = cfg.Resume.CompletedTurns + 1
@@ -179,11 +173,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 
 	logged := len(messages)
 	frozenEnd := frozenPrefixLen(baseHistoryLen, len(initial), messages)
-	compactor := newCompactionController(client, cfg, frozenEnd, stats.Compactions)
 	searchCheckpoint := newSearchCheckpointTracker(cfg.SearchCheckpointAfter, cfg.SearchCheckpointText, priorSearchRounds, priorSearchFired)
 	defer func() {
-		compactor.Close()
-		deltaUsage.Add(compactor.TakeUsage())
 		res.Usage = deltaUsage
 	}()
 	cumulativeUsage := func() llm.Usage {
@@ -204,7 +195,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if cfg.OnCheckpoint == nil {
 			return
 		}
-		deltaUsage.Add(compactor.TakeUsage())
 		cp := buildTurnCheckpoint(
 			cpModel,
 			completedTurn,
@@ -215,9 +205,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			streaks.clone(),
 			limitReminderUsed,
 			limitReminderActive,
+			contextFuseActive,
 		)
-		cp.CompactedReads = slices.Clone(compactedReads)
-		cp.CompactedPages = slices.Clone(compactedPages)
 		cp.SearchCheckpointRounds, cp.SearchCheckpointFired = searchCheckpoint.state()
 		cfg.OnCheckpoint(cp)
 	}
@@ -230,8 +219,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without a final reply")
 		}
-		compactor.tryApplyPending(&messages, &compactedReads, &compactedPages, &logged, &stats)
-		deltaUsage.Add(compactor.TakeUsage())
 		cum := cumulativeUsage()
 		if cfg.MaxTokens > 0 && cum.Total() >= cfg.MaxTokens && !limitReminderActive {
 			if stats.StopReason == StopReasonNone {
@@ -240,8 +227,14 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached token limit without a final reply")
 		}
 		turnToolChoice := cfg.ToolChoice
-		if limitReminderActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns) {
+		turnEffort := cfg.Effort
+		turnMaxTokens := 0
+		if limitReminderActive || contextFuseActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns) {
 			turnToolChoice = llm.ToolChoiceNone
+		}
+		if contextFuseActive {
+			turnEffort = ""
+			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)
 		}
 		req := llm.Request{
 			Model:       cfg.Model,
@@ -249,57 +242,77 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			Messages:    append([]llm.Message(nil), messages...),
 			Tools:       toolDefs(cfg.Tools),
 			ToolChoice:  turnToolChoice,
-			Effort:      cfg.Effort,
+			MaxTokens:   turnMaxTokens,
+			Effort:      turnEffort,
 			SessionID:   cfg.SessionID,
 			IdleTimeout: cfg.IdleTimeout,
+		}
+		if logged > len(messages) {
+			logged = len(messages)
 		}
 		log(cfg.Logger, "request", map[string]any{"turn": turn, "new_messages": messages[logged:], "usage": cum})
 		emitLive(cfg.OnLiveEvent, LiveEvent{Kind: LiveEventTurnStart, Turn: turn})
 		logged = len(messages)
 		stats.Turns = turn
 		reqStart := time.Now()
+		var turnTTFT time.Duration
 		var firstRespOnce sync.Once
 		fireFirstResp := func() {
-			if cfg.OnFirstResponse != nil {
-				firstRespOnce.Do(func() {
-					cfg.OnFirstResponse()
+			firstRespOnce.Do(func() {
+				turnTTFT = time.Since(reqStart)
+				if cfg.OnFirstResponse != nil {
+					fn := cfg.OnFirstResponse
 					cfg.OnFirstResponse = nil
-				})
-			}
+					fn()
+				}
+			})
 		}
 		var onStreamEvent func(llm.Event)
 		var onStreamRetry func(error)
-		if cfg.OnLiveEvent != nil {
+		releaseFirstResp := func() {
+			if cfg.OnFirstResponse != nil {
+				fn := cfg.OnFirstResponse
+				cfg.OnFirstResponse = nil
+				fn()
+			}
+		}
+		if cfg.OnLiveEvent != nil || cfg.OnFirstResponse != nil {
 			currentTurn := turn
-			onStreamEvent = func(ev llm.Event) {
-				switch ev.Kind {
-				case llm.EventReasoningDelta:
-					delta := ev.Text
-					if ev.Reasoning != nil {
-						if ev.Reasoning.Complete {
-							break
+			if cfg.OnLiveEvent != nil {
+				onStreamEvent = func(ev llm.Event) {
+					switch ev.Kind {
+					case llm.EventReasoningDelta:
+						delta := ev.Text
+						if ev.Reasoning != nil {
+							if ev.Reasoning.Complete {
+								break
+							}
+							if ev.Reasoning.TextDelta != "" {
+								delta = ev.Reasoning.TextDelta
+							}
 						}
-						if ev.Reasoning.TextDelta != "" {
-							delta = ev.Reasoning.TextDelta
+						if delta != "" {
+							cfg.OnLiveEvent(LiveEvent{Kind: LiveEventReasoningDelta, Turn: currentTurn, Text: delta})
 						}
-					}
-					if delta != "" {
-						cfg.OnLiveEvent(LiveEvent{Kind: LiveEventReasoningDelta, Turn: currentTurn, Text: delta})
-					}
-				case llm.EventTextDelta:
-					if ev.Text != "" {
-						cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTextDelta, Turn: currentTurn, Text: ev.Text})
+					case llm.EventTextDelta:
+						if ev.Text != "" {
+							cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTextDelta, Turn: currentTurn, Text: ev.Text})
+						}
 					}
 				}
 			}
 			onStreamRetry = func(retryErr error) {
-				errText := ""
-				if retryErr != nil {
-					errText = truncateRunes(llm.SanitizeErrorText(retryErr.Error()), 160)
+				releaseFirstResp()
+				if cfg.OnLiveEvent != nil {
+					errText := ""
+					if retryErr != nil {
+						errText = truncateRunes(llm.SanitizeErrorText(retryErr.Error()), 160)
+					}
+					cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTurnRetry, Turn: currentTurn, Error: errText})
 				}
-				cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTurnRetry, Turn: currentTurn, Error: errText})
 			}
 		}
+		reqMsgCount := len(req.Messages)
 		events, retryUsage, err := callWithRetries(ctx, client, req, fireFirstResp, onStreamEvent, onStreamRetry)
 		deltaUsage.Add(retryUsage)
 		if elapsed := time.Since(reqStart); elapsed > slowest {
@@ -321,6 +334,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		assistant, usage, stopReason := assembleAssistant(events)
 		deltaUsage.Add(usage)
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
+		estPromptTokens := 0
+		if cfg.Observer != nil {
+			estPromptTokens = EstimatePromptTokens(cfg.System, req.Tools, req.Messages)
+		}
 		calls := toolUses(assistant)
 		log(cfg.Logger, "stream_result", map[string]any{"turn": turn, "assistant": assistant, "usage": usage})
 		if cfg.OnLiveEvent != nil {
@@ -358,22 +375,59 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				}
 			}
 			if finishErr == nil {
+				if cfg.Observer != nil {
+					cfg.Observer.OnTurn(TurnEvent{
+						Turn:                  turn,
+						TTFT:                  turnTTFT,
+						ActiveDuration:        time.Since(reqStart),
+						Usage:                 usage,
+						PromptTokens:          lastPromptTokens,
+						EstimatedPromptTokens: estPromptTokens,
+						StopReason:            stats.StopReason,
+						Timestamp:             time.Now(),
+					})
+				}
 				return Result{Text: text, Raw: append(json.RawMessage(nil), raw...), Usage: deltaUsage, Messages: messages, Stats: resultStats()}, nil
 			}
 			if stats.FormatRetries >= maxFormatRetries {
+				if cfg.Observer != nil {
+					cfg.Observer.OnTurn(TurnEvent{
+						Turn:                  turn,
+						TTFT:                  turnTTFT,
+						ActiveDuration:        time.Since(reqStart),
+						Usage:                 usage,
+						PromptTokens:          lastPromptTokens,
+						EstimatedPromptTokens: estPromptTokens,
+						StopReason:            stats.StopReason,
+						Timestamp:             time.Now(),
+					})
+				}
 				return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("final reply unusable after %d retries: %v", maxFormatRetries, finishErr)
 			}
 			stats.FormatRetries++
 			messages = append(messages, llm.TextMessage("user", feedback))
-			compactor.onFormatRetry(ctx, &messages, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens)
-			deltaUsage.Add(compactor.TakeUsage())
+			if cfg.Observer != nil {
+				cfg.Observer.OnTurn(TurnEvent{
+					Turn:                  turn,
+					TTFT:                  turnTTFT,
+					ActiveDuration:        time.Since(reqStart),
+					Usage:                 usage,
+					PromptTokens:          lastPromptTokens,
+					EstimatedPromptTokens: estPromptTokens,
+					StopReason:            stats.StopReason,
+					InjectedCause:         "format_retry",
+					Timestamp:             time.Now(),
+				})
+			}
 			emitCheckpoint(turn)
 			continue
 		}
 		for _, call := range calls {
 			stats.ToolCalls[call.Name]++
 		}
-		results := executeCallsForTurn(ctx, cfg, turn, messages, calls, streaks)
+		toolStart := time.Now()
+		results, toolDurations := executeCallsTimedForTurn(ctx, cfg, turn, messages, calls, streaks)
+		toolWallDur := time.Since(toolStart)
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
 		turnsLeft := cfg.MaxTurns - turn
 		checkTimeNear := func() bool {
@@ -388,24 +442,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			return false
 		}
-		prelimCum := cumulativeUsage()
-		prelimTokenNear := cfg.MaxTokens > 0 && float64(prelimCum.Total()) >= 0.9*float64(cfg.MaxTokens)
-		prelimTimeNear := checkTimeNear()
-		prelimContextNear := cfg.ContextWindow > 0 && float64(lastPromptTokens) >= 0.9*float64(cfg.ContextWindow)
-		searchCheckpoint.recordRound(cfg.Tools, calls)
-		// Apply the search-checkpoint nudge BEFORE compactor.onTurnEnd takes an
-		// async snapshot so background compaction never overwrites the nudge.
-		if searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || prelimTimeNear || prelimTokenNear || turnsLeft <= 2 || prelimContextNear) {
-			if searchCheckpoint.apply(&messages, frozenEnd) {
-				stats.SearchCheckpointFired = true
-			}
-		}
-		compOutcome := compactor.onTurnEnd(ctx, turn, &messages, &compactedReads, &compactedPages, &logged, &stats, lastPromptTokens, limitReminderUsed)
-		deltaUsage.Add(compactor.TakeUsage())
 		cumAfter := cumulativeUsage()
 		tokenNear := cfg.MaxTokens > 0 && float64(cumAfter.Total()) >= 0.9*float64(cfg.MaxTokens)
 		timeNear := checkTimeNear()
-		contextNear := cfg.ContextWindow > 0 && float64(compOutcome.effectivePromptTokens) >= 0.9*float64(cfg.ContextWindow)
+		estNextTokens, contextNear := checkWindowSafetyFuse(cfg.ContextWindow, lastPromptTokens, cfg.System, req.Tools, messages, reqMsgCount)
 		var limitReason StopReason
 		switch {
 		case timeNear:
@@ -417,12 +457,66 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		case turnsLeft <= 2:
 			limitReason = StopReasonTurns
 		}
+		var injectedCause string
+		searchCheckpoint.recordRound(cfg.Tools, calls)
+		if searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || limitReason != StopReasonNone) {
+			if searchCheckpoint.apply(&messages, frozenEnd) {
+				stats.SearchCheckpointFired = true
+				injectedCause = "search_checkpoint"
+			}
+		}
+		if contextNear {
+			contextFuseActive = true
+			win := effectiveSafetyContextWindow(cfg.ContextWindow)
+			maxIn := maxInputBudget(win)
+			reminderOverhead := EstimateTextTokens(limitReminderText)
+			saved := 0
+			if need := estNextTokens + reminderOverhead + 64 - maxIn; need > 0 {
+				saved = trimToolResultsForWrapUp(messages, frozenEnd, need)
+			}
+			hardInputCap := win - wrapUpMaxTokens(win) - 32
+			if remaining := estNextTokens - saved + reminderOverhead - hardInputCap; remaining > 0 {
+				compactTailForWrapUp(&messages, frozenEnd, remaining)
+				if logged > len(messages) {
+					logged = len(messages)
+				}
+			}
+		}
 		if !limitReminderUsed && limitReason != StopReasonNone {
 			limitReminderUsed = true
 			stats.LimitReminderFired = true
 			stats.StopReason = limitReason
 			limitReminderActive = true
-			messages = append(messages, llm.TextMessage("user", "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for."))
+			appendInlineReminder(&messages, frozenEnd, limitReminderText)
+			if limitReason == StopReasonContextWindow {
+				injectedCause = "safety_fuse"
+			} else {
+				injectedCause = "limit_reminder"
+			}
+		} else if !peerWrapUpFired && !limitReminderActive && cfg.WrapUpSignal != nil {
+			select {
+			case msg, ok := <-cfg.WrapUpSignal:
+				if ok && appendInlineReminder(&messages, frozenEnd, msg) {
+					peerWrapUpFired = true
+					injectedCause = "peer_wrapup"
+				}
+			default:
+			}
+		}
+		if cfg.Observer != nil {
+			cfg.Observer.OnTurn(TurnEvent{
+				Turn:                  turn,
+				TTFT:                  turnTTFT,
+				ActiveDuration:        time.Since(reqStart),
+				ToolDuration:          toolWallDur,
+				Usage:                 usage,
+				PromptTokens:          lastPromptTokens,
+				EstimatedPromptTokens: estPromptTokens,
+				ToolCalls:             ExtractToolCallRecords(calls, results, toolDurations),
+				StopReason:            stats.StopReason,
+				InjectedCause:         injectedCause,
+				Timestamp:             time.Now(),
+			})
 		}
 		emitCheckpoint(turn)
 	}
@@ -461,6 +555,7 @@ type callExecution struct {
 	part             llm.Part
 	normalizedArgs   json.RawMessage
 	exemptFromStreak bool
+	duration         time.Duration
 }
 
 func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse) []llm.Part {
@@ -468,13 +563,15 @@ func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, ca
 }
 
 func executeCallsWithStreaks(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak) []llm.Part {
-	return executeCallsForTurn(ctx, cfg, 0, messages, calls, streaks)
+	results, _ := executeCallsTimedForTurn(ctx, cfg, 0, messages, calls, streaks)
+	return results
 }
 
-func executeCallsForTurn(ctx context.Context, cfg RunConfig, turn int, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak) []llm.Part {
+func executeCallsTimedForTurn(ctx context.Context, cfg RunConfig, turn int, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak) ([]llm.Part, []time.Duration) {
 	priorReads := collectContextReads(messages)
 	execs := make([]callExecution, len(calls))
 	results := make([]llm.Part, len(calls))
+	durations := make([]time.Duration, len(calls))
 	ctx = readlimit.WithLimit(ctx, maxParallelToolCalls)
 	scheduleCalls(cfg.Tools, calls, func(i int) {
 		call := calls[i]
@@ -522,6 +619,7 @@ func executeCallsForTurn(ctx context.Context, cfg RunConfig, turn int, messages 
 	toolSucceeded := map[string]bool{}
 	toolFailed := map[string]bool{}
 	for i, call := range calls {
+		durations[i] = execs[i].duration
 		if len(execs[i].normalizedArgs) > 0 {
 			call.Args = execs[i].normalizedArgs
 		}
@@ -557,7 +655,7 @@ func executeCallsForTurn(ctx context.Context, cfg RunConfig, turn int, messages 
 		}
 		results[i] = part
 	}
-	return results
+	return results, durations
 }
 
 func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) llm.Part {
@@ -594,16 +692,18 @@ func executeOneResult(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (re
 	} else {
 		out, err = tool.Call(ctx, args)
 	}
-	perf.JobFrom(ctx).AddTool(time.Since(started))
+	toolDur := time.Since(started)
+	perf.JobFrom(ctx).AddTool(toolDur)
 	if err != nil {
 		return callExecution{
 			part:             toolResultPart(*call, err.Error(), true),
 			normalizedArgs:   args,
 			exemptFromStreak: ctx.Err() != nil || isExploratoryNotFoundError(err),
+			duration:         toolDur,
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return callExecution{part: toolResultPart(*call, err.Error(), true), normalizedArgs: args, exemptFromStreak: true}
+		return callExecution{part: toolResultPart(*call, err.Error(), true), normalizedArgs: args, exemptFromStreak: true, duration: toolDur}
 	}
 	if cfg.OnReadPage != nil && len(page.Windows) > 0 {
 		cfg.OnReadPage(page)
@@ -615,6 +715,7 @@ func executeOneResult(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (re
 		part:             part,
 		normalizedArgs:   args,
 		exemptFromStreak: ctx.Err() != nil,
+		duration:         toolDur,
 	}
 }
 

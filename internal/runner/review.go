@@ -96,6 +96,9 @@ func formatCandidateSource(baseSource, poolKey, candidate string) string {
 
 func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
 	stderr := writerOrDiscard(opts.Stderr)
+	if opts.Plan == "groups" {
+		fmt.Fprintf(stderr, "warning: plan \"groups\" is deprecated and now aliases \"survey\"\n")
+	}
 	candidates, poolCfg, poolKey, err := llm.NextPoolCandidates(cfg, opts.Model, opts.IsEndpointHealthy)
 	if err != nil {
 		return review.Result{}, err
@@ -148,6 +151,12 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		}
 		r, err := llm.ClientForModel(ctx, cfg, candidate)
 		if err == nil {
+			if r.ContextWindow == 0 && r.Provider.Name != store.LocalMagpieProviderName {
+				r.ContextWindow = llm.LookupRemoteContextWindow(ctx, r.Provider, r.Model)
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			}
 			resolvedClients[candidate] = r
 		}
 		return r, err
@@ -173,12 +182,14 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 
 	var cumulativeUsage llm.Usage
 	freshPending := opts.Fresh
+	var failoverWait time.Duration
 
 	for i := 0; i < len(candidates); i++ {
 		candidate := candidates[i]
 		if isFailed(candidate) {
 			continue
 		}
+		phaseStart := time.Now()
 		activeSource := formatCandidateSource(opts.ModelSource, poolKey, candidate)
 		fmt.Fprintf(stderr, "model: %s (%s)\n", candidate, activeSource)
 
@@ -186,6 +197,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		if err != nil {
 			markFailed(candidate)
 			if nextIdx := nextHealthyCandidate(i); nextIdx >= 0 && ctx.Err() == nil {
+				failoverWait += time.Since(phaseStart)
 				if opts.OnFailover != nil {
 					opts.OnFailover(candidate, err)
 				}
@@ -254,6 +266,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				ContextWindow:      resolved.ContextWindow,
 				IdleTimeout:        idleTimeout,
 				Timeout:            opts.Timeout,
+				FailoverWait:       failoverWait,
 				Progress:           opts.Progress,
 				Logf:               func(format string, args ...any) { fmt.Fprintf(stderr, "warning: "+format+"\n", args...) },
 				Checkpoints:        cpStore,
@@ -297,11 +310,14 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 					}
 				}
 				if !homeFailed && len(overflowFailed) > 0 {
+					failoverWait += time.Since(phaseStart)
+					phaseStart = time.Now()
 					fmt.Fprintf(stderr, "warning: pool @%s overflow member %s failed (%s); continuing on %s\n",
 						poolKey, strings.Join(overflowFailed, ", "), llm.SanitizeErrorText(err.Error()), candidate)
 					continue
 				}
 				if nextIdx := nextHealthyCandidate(i); nextIdx >= 0 {
+					failoverWait += time.Since(phaseStart)
 					if homeFailed && opts.OnFailover != nil {
 						opts.OnFailover(candidate, homeCause)
 					}

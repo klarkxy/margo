@@ -694,14 +694,12 @@ func TestRepairsOutOfRangeArguments(t *testing.T) {
 		t.Fatalf("unexpected header %q", out)
 	}
 	out, err = env.readFile(context.Background(), json.RawMessage(`{"path":"ok.txt","start_line":9,"end_line":5}`))
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatalf("expected error for end_line < start_line, got output %q", out)
 	}
-	if !strings.HasPrefix(out, "[adjusted: start_line 9 -> 5]\n[adjusted: end_line 5 -> 9]\n") {
-		t.Fatalf("missing repair notes %q", out)
-	}
-	if !strings.Contains(out, "ok.txt (lines 5-9 of 10)") {
-		t.Fatalf("unexpected header %q", out)
+	wantErr := "end_line (5) < start_line (9): end_line is a 1-based inclusive line number, not a line count; to read 5 lines from 9 use end_line=13"
+	if err.Error() != wantErr {
+		t.Fatalf("unexpected error %q, want %q", err.Error(), wantErr)
 	}
 	grepOut, err := env.grep(context.Background(), json.RawMessage(`{"pattern":"one","max_results":0}`))
 	if err != nil {
@@ -1295,5 +1293,149 @@ func TestCutLinesPreservesEarlierLinesAfterInvalidUTF8(t *testing.T) {
 	}
 	if !strings.HasPrefix(out, "bad\xffpath.bin: 5 lines\n1:3\n") {
 		t.Fatalf("cutLines dropped earlier lines: %q", out)
+	}
+}
+
+func TestRepairRangeRejectsEndBeforeStartAcrossTools(t *testing.T) {
+	dir := initRepo(t)
+	var b strings.Builder
+	for i := 1; i <= 300; i++ {
+		fmt.Fprintf(&b, "line %d\n", i)
+	}
+	writeFile(t, dir, "code.go", b.String())
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "commit", "-m", "initial")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+	env := Env{RepoDir: dir, MainDir: dir, Base: base, Worktree: true}
+
+	want := "end_line (16) < start_line (228): end_line is a 1-based inclusive line number, not a line count; to read 16 lines from 228 use end_line=243"
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"read_file", `{"path":"code.go","start_line":228,"end_line":16}`},
+		{"read_base_file", `{"path":"code.go","start_line":228,"end_line":16}`},
+		{"blame", `{"path":"code.go","start_line":228,"end_line":16}`},
+		{"file_stats", `{"path":"code.go","start_line":228,"end_line":16}`},
+		{"read_files", `{"files":[{"path":"code.go","start_line":228,"end_line":16}]}`},
+	} {
+		for _, tool := range All(env) {
+			if tool.Name() != tc.name {
+				continue
+			}
+			out, err := tool.Call(context.Background(), json.RawMessage(tc.args))
+			if err == nil || err.Error() != want || out != "" {
+				t.Errorf("%s: got out=%q err=%v, want err=%q", tc.name, out, err, want)
+			}
+		}
+	}
+
+	// Partial batch read reports corrective error inline for the bad item while keeping valid items.
+	mixed := callTool(t, env, "read_files", `{"files":[{"path":"code.go","start_line":1,"end_line":2},{"path":"code.go","start_line":228,"end_line":16}]}`)
+	if !strings.Contains(mixed, "code.go (lines 1-2 of 300)") || !strings.Contains(mixed, want) {
+		t.Fatalf("mixed read_files unexpected output:\n%s", mixed)
+	}
+
+	// end_line=0 remains valid open-ended range, and start_line==end_line reads 1 line.
+	openOut := callTool(t, env, "read_file", `{"path":"code.go","start_line":299,"end_line":0}`)
+	if !strings.Contains(openOut, "code.go (lines 299-300 of 300)") {
+		t.Fatalf("open-ended read unexpected:\n%s", openOut)
+	}
+	singleOut := callTool(t, env, "read_file", `{"path":"code.go","start_line":228,"end_line":228}`)
+	if !strings.Contains(singleOut, "code.go (lines 228-228 of 300)") {
+		t.Fatalf("single-line read unexpected:\n%s", singleOut)
+	}
+}
+
+func TestGrepAdaptiveContextBehavior(t *testing.T) {
+	dir := initRepo(t)
+	// File with 2 matches spaced far apart (<= 20 matches -> adaptive context=2).
+	var small strings.Builder
+	for i := 1; i <= 15; i++ {
+		if i == 4 || i == 12 {
+			fmt.Fprintf(&small, "needle_small line %d\n", i)
+		} else {
+			fmt.Fprintf(&small, "ctx line %d\n", i)
+		}
+	}
+	writeFile(t, dir, "small.txt", small.String())
+	writeFile(t, dir, "vendor/pkg/dep.txt", small.String())
+
+	// File with 20 matches (exact adaptive threshold) and 21 matches (> threshold).
+	var at20, over20 strings.Builder
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&at20, "before_%d\nhit20_%d\nafter_%d\n", i, i, i)
+	}
+	for i := 1; i <= 21; i++ {
+		fmt.Fprintf(&over20, "before_%d\nhit21_%d\nafter_%d\n", i, i, i)
+	}
+	writeFile(t, dir, "twenty.txt", at20.String())
+	writeFile(t, dir, "twentyone.txt", over20.String())
+	gitRun(t, dir, "add", "-f", "small.txt", "twenty.txt", "twentyone.txt")
+	gitRun(t, dir, "commit", "-m", "initial")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+
+	env := Env{RepoDir: dir, MainDir: dir, Base: base, Worktree: true}
+
+	// 1. Omitted context with <= 20 matches attaches context=2 on head, base, and dependency grep.
+	for _, tc := range []struct {
+		name string
+		args string
+		path string
+	}{
+		{"head", `{"pattern":"needle_small","glob":"small.txt"}`, "small.txt"},
+		{"base", `{"pattern":"needle_small","glob":"small.txt","base":true}`, "small.txt"},
+		{"dep", `{"pattern":"needle_small","glob":"vendor/**/*.txt"}`, "vendor/pkg/dep.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := callTool(t, env, "grep", tc.args)
+			for _, want := range []string{"ctx line 2", "ctx line 3", "needle_small line 4", "ctx line 5", "ctx line 6", "ctx line 10", "ctx line 11", "needle_small line 12", "ctx line 13", "ctx line 14"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("%s missing adaptive context line %q:\n%s", tc.name, want, out)
+				}
+			}
+			if strings.Contains(out, "ctx line 1\n") || strings.Contains(out, "ctx line 7\n") {
+				t.Errorf("%s attached more than 2 context lines:\n%s", tc.name, out)
+			}
+		})
+	}
+
+	// 2. Explicit context=0 MUST be respected (zero context lines).
+	for _, args := range []string{
+		`{"pattern":"needle_small","glob":"small.txt","context":0}`,
+		`{"pattern":"needle_small","glob":"small.txt","base":true,"context":0}`,
+		`{"pattern":"needle_small","glob":"vendor/**/*.txt","context":0}`,
+	} {
+		out := callTool(t, env, "grep", args)
+		if strings.Contains(out, "ctx line") {
+			t.Fatalf("explicit context=0 emitted context lines for %s:\n%s", args, out)
+		}
+		if !strings.Contains(out, "needle_small line 4") || !strings.Contains(out, "needle_small line 12") {
+			t.Fatalf("explicit context=0 lost matches for %s:\n%s", args, out)
+		}
+	}
+
+	// 3. Exact boundary 20 matches gets adaptive context; 21 matches drops adaptive context.
+	out20 := callTool(t, env, "grep", `{"pattern":"hit20_","glob":"twenty.txt"}`)
+	if !strings.Contains(out20, "before_1") || !strings.Contains(out20, "after_20") {
+		t.Fatalf("20 matches should attach adaptive context:\n%s", out20)
+	}
+	out21 := callTool(t, env, "grep", `{"pattern":"hit21_","glob":"twentyone.txt"}`)
+	if strings.Contains(out21, "before_1") || strings.Contains(out21, "after_21") {
+		t.Fatalf("21 matches should NOT attach adaptive context:\n%s", out21)
+	}
+	if !strings.Contains(out21, "Found 21 matches in 1 files (showing 21, offset 0)") {
+		t.Fatalf("21 matches header unexpected:\n%s", out21)
+	}
+
+	// 4. Tight output budget falls back cleanly to match-only when adaptive context would push matches off the page.
+	tightEnv := env
+	tightEnv.OutputCap = 120
+	tightOut := callTool(t, tightEnv, "grep", `{"pattern":"needle_small","glob":"small.txt"}`)
+	if len(tightOut) > tightEnv.cap() {
+		t.Fatalf("tight grep exceeded cap %d: %d", tightEnv.cap(), len(tightOut))
+	}
+	if !strings.Contains(tightOut, "needle_small line 4") || !strings.Contains(tightOut, "needle_small line 12") {
+		t.Fatalf("tight adaptive grep lost matches that fit without context:\n%s", tightOut)
 	}
 }

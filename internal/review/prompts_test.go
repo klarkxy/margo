@@ -12,7 +12,6 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/tools"
 )
@@ -33,8 +32,7 @@ func TestReviewerAndSurveyPrefixesAreByteIdentical(t *testing.T) {
 	input.Known = []finding.Finding{known}
 	input.Prior = []source.PriorFinding{{Finding: known, Replies: []source.ThreadReply{{Author: "alice", Body: "maybe fixed"}}}}
 	common := BuildCommon(input, "zh")
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, "zh")
+	reviewTask := fastPathTask(reviewedPaths(input), "zh", "", false)
 	surveyTask := SurveyTask(input, "zh")
 	reviewer := initialParts(common, reviewTask)
 	survey := initialParts(common, surveyTask)
@@ -60,7 +58,7 @@ func TestReviewerAndSurveyPrefixesAreByteIdentical(t *testing.T) {
 		t.Fatal("task placeholder was not rendered")
 	}
 }
-func TestVisibleDiffLinesRespectGroupBoundaries(t *testing.T) {
+func TestVisibleDiffLinesExcludesDeletedAndSensitive(t *testing.T) {
 	input := testInput()
 	f := input.Diff.Files[0]
 	f.Hunks = append(f.Hunks, &diff.Hunk{Lines: []diff.Line{
@@ -70,12 +68,8 @@ func TestVisibleDiffLinesRespectGroupBoundaries(t *testing.T) {
 	}})
 	other := &diff.File{Path: "private", ExcludedReason: "sensitive path", Hunks: f.Hunks}
 	deleted := &diff.File{Path: "gone", Status: diff.StatusDeleted, Hunks: f.Hunks}
-	partial := visibleDiffLines(nil, []plan.Item{{File: f, Hunks: []int{1}}, {File: other}, {File: deleted}})
-	if len(partial) != 1 || len(partial[f.Path]) != 2 || partial[f.Path][10] != "context" || partial[f.Path][11] != "added" {
-		t.Fatalf("visible lines: %v", partial)
-	}
-	full := visibleDiffLines(input.Diff.Reviewed(), nil)
-	if len(full[f.Path]) != 3 || full[f.Path][1] != "fmt.Println(1)" {
+	full := visibleDiffLines([]*diff.File{f, other, deleted})
+	if len(full) != 1 || len(full[f.Path]) != 3 || full[f.Path][1] != "fmt.Println(1)" || full[f.Path][10] != "context" || full[f.Path][11] != "added" {
 		t.Fatalf("full diff: %v", full)
 	}
 }
@@ -208,18 +202,20 @@ func TestPreparedSensitiveFilesDoNotReachReviewPrompts(t *testing.T) {
 	}
 	defer cleanup()
 	common := BuildCommon(input, "en")
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	if len(groups) != 1 || !common.FullDiff {
-		t.Fatalf("expected one group and an inline diff, got %d groups, inline=%t", len(groups), common.FullDiff)
+	if !common.FullDiff {
+		t.Fatalf("expected inline diff, got FullDiff=%t", common.FullDiff)
 	}
-	grouped := ReviewTask(groups[0], len(groups), false, "en")
-	for _, prompt := range []string{common.Change, grouped} {
-		if strings.Contains(prompt, "SYNTHETIC_") || !strings.Contains(prompt, "package normal") {
-			t.Fatalf("unexpected prompt content:\n%s", prompt)
+	fast := fastPathTask(reviewedPaths(input), "en", "", false)
+	for _, prompt := range []string{common.Change, fast} {
+		if strings.Contains(prompt, "SYNTHETIC_") {
+			t.Fatalf("unexpected sensitive content in prompt:\n%s", prompt)
 		}
 	}
+	if !strings.Contains(common.Change, "package normal") {
+		t.Fatalf("missing normal diff in L2:\n%s", common.Change)
+	}
 	for _, path := range []string{".env.tracked", "private.key"} {
-		if !strings.Contains(common.Change, "- "+path+": sensitive path") || strings.Contains(grouped, path) {
+		if !strings.Contains(common.Change, "- "+path+": sensitive path") || strings.Contains(fast, path) {
 			t.Fatalf("%s should appear only as an exclusion in the change manifest", path)
 		}
 	}
@@ -245,8 +241,7 @@ func TestPullRequestAppearsInL2AndPrefixesRemainIdentical(t *testing.T) {
 	if strings.Contains(common.Change, "{{PULL_REQUEST}}") {
 		t.Fatal("pull request placeholder was not rendered")
 	}
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, "zh")
+	reviewTask := fastPathTask(reviewedPaths(input), "zh", "", false)
 	surveyTask := SurveyTask(input, "zh")
 	reviewer := initialParts(common, reviewTask)
 	survey := initialParts(common, surveyTask)
@@ -403,8 +398,7 @@ func TestChangeHintsInjectedAtTaskLevelOnlyAndPreserveL0L2CachePrefix(t *testing
 		}
 	}
 
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	reviewer := initialParts(common, ReviewTask(groups[0], len(groups), common.FullDiff, "en"))
+	reviewer := initialParts(common, fastPathTask(reviewedPaths(input), "en", "", false))
 	survey := surveyInitialParts(common, surveyTask)
 	for i := 0; i < 2; i++ {
 		if reviewer[i].Text != survey[i].Text {
@@ -421,32 +415,95 @@ func TestChangeHintsInjectedAtTaskLevelOnlyAndPreserveL0L2CachePrefix(t *testing
 	}
 }
 
-func TestReviewGroupsEnforceRenderedTaskBudget(t *testing.T) {
-	// Two files whose combined raw diff fits in DefaultGroupDiffBudget (40000),
-	// but whose rendered ReviewTask (diff + template + file list) exceeds 40000.
-	payload := strings.Repeat("a", 19600)
-	f1 := &diff.File{
-		Path: "a/one.go", Status: diff.StatusModified, Added: 1,
-		Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: payload, HeadLine: 1}}}},
+func TestDiffBudgetBytesScalesWithContextWindow(t *testing.T) {
+	if got := diffBudgetBytes(0); got != fullDiffCap {
+		t.Fatalf("unknown window budget = %d, want %d", got, fullDiffCap)
 	}
-	f2 := &diff.File{
-		Path: "a/two.go", Status: diff.StatusModified, Added: 1,
-		Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: payload, HeadLine: 1}}}},
+	if got := diffBudgetBytes(32_000); got != 25_000 {
+		t.Fatalf("32k budget = %d, want 25000", got)
 	}
-	combinedRaw := len(diff.Numbered([]*diff.File{f1, f2}))
-	if combinedRaw > plan.DefaultGroupDiffBudget {
-		t.Fatalf("fixture raw diff %d exceeds %d", combinedRaw, plan.DefaultGroupDiffBudget)
+	if got := diffBudgetBytes(64_000); got != 50_000 {
+		t.Fatalf("64k budget = %d, want 50000", got)
 	}
-	common := CommonPrompts{FullDiff: false}
-	groups, dropped := reviewGroups([]*diff.File{f1, f2}, common, 0)
-	if len(dropped) != 0 || len(groups) != 2 {
-		t.Fatalf("got %d groups (%d dropped), want 2 groups when rendered task exceeds budget", len(groups), len(dropped))
+	if got := diffBudgetBytes(128_000); got != minDiffBudgetCap {
+		t.Fatalf("128k budget = %d, want %d", got, minDiffBudgetCap)
 	}
-	for _, g := range groups {
-		rendered := ReviewTask(g, len(groups), false, "en")
-		if len(rendered) > plan.DefaultGroupDiffBudget {
-			t.Fatalf("group %d rendered ReviewTask length %d exceeds budget %d", g.Index, len(rendered), plan.DefaultGroupDiffBudget)
+	if got := diffBudgetBytes(200_000); got != midDiffBudgetCap {
+		t.Fatalf("200k budget = %d, want %d", got, midDiffBudgetCap)
+	}
+	if got := diffBudgetBytes(256_000); got != midDiffBudgetCap {
+		t.Fatalf("256k budget = %d, want %d", got, midDiffBudgetCap)
+	}
+	mid := diffBudgetBytes(378_000)
+	if mid <= midDiffBudgetCap || mid >= maxDiffBudgetCap {
+		t.Fatalf("378k budget = %d, want strictly between %d and %d", mid, midDiffBudgetCap, maxDiffBudgetCap)
+	}
+	if got := diffBudgetBytes(500_000); got != maxDiffBudgetCap {
+		t.Fatalf("500k budget = %d, want %d", got, maxDiffBudgetCap)
+	}
+	if got := diffBudgetBytes(1_000_000); got != maxDiffBudgetCap {
+		t.Fatalf("1M budget = %d, want %d", got, maxDiffBudgetCap)
+	}
+}
+
+func TestBuildCommonWithBudgetFoldsTestsBeforeCoreSource(t *testing.T) {
+	makeFile := func(path, lineText string, count int) *diff.File {
+		lines := make([]diff.Line, 0, count)
+		for i := 1; i <= count; i++ {
+			lines = append(lines, diff.Line{Kind: diff.LineAdded, HeadLine: i, Text: lineText})
 		}
+		return &diff.File{
+			Path:   path,
+			Status: diff.StatusAdded,
+			Added:  count,
+			Hunks:  []*diff.Hunk{{HeadStart: 1, HeadCount: count, Lines: lines}},
+		}
+	}
+	core := makeFile("internal/service/core.go", "func CriticalLogic() error { return nil } // CORE_KEEP", 200)
+	testFixture := makeFile("internal/service/core_test.go", "var fixture = "+strings.Repeat("x", 500), 250)
+	dataFile := makeFile("testdata/golden.json", strings.Repeat("d", 500), 120)
+
+	input := &source.ReviewInput{
+		Mode: source.ModeWorktree,
+		Base: "base",
+		Diff: &diff.Set{Files: []*diff.File{core, testFixture, dataFile}},
+	}
+
+	// On a 128k model (100KB budget), testFixture (~125KB) + dataFile (~60KB) exceed budget.
+	// Folding tests/data first must keep core.go completely intact in L2.
+	smallWin := BuildCommonWithBudget(input, "en", 128_000)
+	if smallWin.FullDiff {
+		t.Fatal("expected small window to fold oversized test/data files")
+	}
+	if !smallWin.FoldedFiles["internal/service/core_test.go"] {
+		t.Fatalf("expected core_test.go folded, folded=%v", smallWin.FoldedFiles)
+	}
+	if smallWin.FoldedFiles["internal/service/core.go"] {
+		t.Fatalf("core.go should not be folded before tests/data, folded=%v", smallWin.FoldedFiles)
+	}
+	if !strings.Contains(smallWin.Change, "CORE_KEEP") {
+		t.Fatal("core.go diff body missing from L2")
+	}
+	if !strings.Contains(smallWin.Change, "[large diff omitted") || !strings.Contains(smallWin.Change, "use read_diff]") {
+		t.Fatal("folded placeholder missing from L2")
+	}
+
+	// VisibleHead must include non-folded core.go and exclude folded files.
+	visible := visibleDiffLinesForCommon(input.Diff.Reviewed(), smallWin)
+	if len(visible["internal/service/core.go"]) == 0 {
+		t.Fatal("non-folded core.go missing from VisibleHead")
+	}
+	if len(visible["internal/service/core_test.go"]) != 0 {
+		t.Fatal("folded core_test.go must be excluded from VisibleHead")
+	}
+
+	// On a 1M model (400KB budget), the same ~200KB diff fits completely without folding.
+	bigWin := BuildCommonWithBudget(input, "en", 1_000_000)
+	if !bigWin.FullDiff || len(bigWin.FoldedFiles) != 0 {
+		t.Fatalf("expected 1M window to keep full diff, FullDiff=%v folded=%v", bigWin.FullDiff, bigWin.FoldedFiles)
+	}
+	if strings.Contains(bigWin.Change, "[large diff omitted") {
+		t.Fatal("1M window unexpectedly folded diff")
 	}
 }
 
@@ -474,8 +531,11 @@ func TestFrozenWorktreeOmitsLiveInputNoticeAndPreservesPrefixes(t *testing.T) {
 		t.Fatalf("frozen worktree prompt should describe frozen working tree snapshot:\n%s", frozenCommon.Change)
 	}
 
-	groups := plan.Groups(frozenInput.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	reviewer := initialParts(frozenCommon, ReviewTask(groups[0], len(groups), frozenCommon.FullDiff, "en"))
+	var paths []string
+	for _, f := range frozenInput.Diff.Reviewed() {
+		paths = append(paths, f.Path)
+	}
+	reviewer := initialParts(frozenCommon, fastPathTask(paths, "en", "", false))
 	survey := initialParts(frozenCommon, SurveyTask(frozenInput, "en"))
 	recheck := initialParts(frozenCommon, RecheckTask(frozenInput.Prior, "en"))
 	for i := 0; i < 2; i++ {
@@ -491,7 +551,6 @@ func TestInternalReasoningAndHandoffsDefaultToEnglish(t *testing.T) {
 		ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError,
 		Path: "x.go", StartLine: 1, EndLine: 1, Title: "t", Scenario: "s",
 	}}}
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
 
 	for _, tc := range []struct {
 		code     string
@@ -527,9 +586,9 @@ func TestInternalReasoningAndHandoffsDefaultToEnglish(t *testing.T) {
 				t.Fatalf("plan task lost localized assessment instruction %q:\n%s", tc.wantName, planTask)
 			}
 
-			reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, tc.code)
+			reviewTask := fastPathTask([]string{"x.go"}, tc.code, "", false)
 			if !strings.Contains(reviewTask, "write them in "+tc.wantName) {
-				t.Fatalf("single-group review task lost localized assessment instruction %q:\n%s", tc.wantName, reviewTask)
+				t.Fatalf("fast-path review task lost localized assessment instruction %q:\n%s", tc.wantName, reviewTask)
 			}
 
 			recheck := RecheckTask(input.Prior, tc.code)
@@ -545,11 +604,6 @@ func TestInternalReasoningAndHandoffsDefaultToEnglish(t *testing.T) {
 				t.Fatalf("conservative filter task should not localize reasoning to %q:\n%s", tc.wantName, filter)
 			}
 		})
-	}
-
-	compaction := template("compaction.md")
-	if !strings.Contains(compaction, "Write the summary in English") {
-		t.Fatalf("compaction prompt should instruct English summary:\n%s", compaction)
 	}
 }
 

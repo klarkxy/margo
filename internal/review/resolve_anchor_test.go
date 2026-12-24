@@ -9,7 +9,6 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 )
 
@@ -297,9 +296,7 @@ func TestRunDoesNotDropMergedNewFindingsAfterDedupe(t *testing.T) {
 func TestExistingCodeFormatDoesNotAffectL0ToL2CachePrefixes(t *testing.T) {
 	input := testInput()
 	common := BuildCommon(input, "en")
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-
-	reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, "en")
+	reviewTask := fastPathTask(reviewedPaths(input), "en", "", false)
 	directionTask := DirectionTask([]Direction{{Name: "d1", Focus: "f1", Questions: []string{"q1"}}}, 1, "en")
 	surveyTask := SurveyTask(input, "en")
 

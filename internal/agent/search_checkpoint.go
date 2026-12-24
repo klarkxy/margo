@@ -15,8 +15,6 @@ const DefaultSearchCheckpointRounds = 5
 // rounds on multi-file reviews to remind the reviewer to check every assigned hunk.
 const DefaultSearchCheckpointPrompt = "Search checkpoint: you have spent several rounds inspecting context. Before continuing or finishing, double-check each assigned hunk in your diff to make sure no concrete bug, edge case, or contract break was overlooked. Keep investigating only if needed, or reply with your final JSON."
 
-const searchCheckpointAckText = "Understood. Reviewing the search checkpoint."
-
 type searchCheckpointTracker struct {
 	after  int
 	text   string
@@ -104,27 +102,30 @@ func (t *searchCheckpointTracker) apply(messages *[]llm.Message, frozenEnd int) 
 		return false
 	}
 	t.fired = true
+	return appendInlineReminder(messages, frozenEnd, t.text)
+}
+
+const inlineBridgeAckText = "Understood. Reviewing the reminder."
+
+// appendInlineReminder attaches a reminder after frozenEnd. When the trailing
+// message is a mutable user tool-result turn, it appends a trailing PartText
+// so OpenAI-Chat inlines it into the last tool message and Anthropic preserves
+// strict role alternation without mutating the cached prefix.
+func appendInlineReminder(messages *[]llm.Message, frozenEnd int, text string) bool {
+	text = strings.TrimSpace(text)
+	if messages == nil || text == "" {
+		return false
+	}
 	msgs := *messages
 	n := len(msgs)
 	if n > frozenEnd && n > 0 && msgs[n-1].Role == "user" {
-		// Attach as a trailing text block on the brand-new current-turn user
-		// tool-result message so earlier messages (including L0-L2 and prior
-		// turns) stay byte-identical and Anthropic role alternation holds.
-		cloned := slices.Clone(msgs[n-1].Parts)
-		cloned = append(cloned, llm.Part{Kind: llm.PartText, Text: t.text})
-		msgs[n-1].Parts = cloned
-		*messages = msgs
+		msgs[n-1].Parts = append(slices.Clone(msgs[n-1].Parts), llm.Part{Kind: llm.PartText, Text: text})
 		return true
 	}
 	if n > 0 && msgs[n-1].Role == "user" {
-		// Defensive fallback if the last message is inside frozenEnd: never
-		// mutate frozenEnd; insert a minimal non-cached assistant bridge first.
-		*messages = append(msgs,
-			llm.TextMessage("assistant", searchCheckpointAckText),
-			llm.TextMessage("user", t.text),
-		)
+		*messages = append(msgs, llm.TextMessage("assistant", inlineBridgeAckText), llm.TextMessage("user", text))
 		return true
 	}
-	*messages = append(msgs, llm.TextMessage("user", t.text))
+	*messages = append(msgs, llm.TextMessage("user", text))
 	return true
 }

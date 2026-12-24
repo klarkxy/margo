@@ -276,3 +276,127 @@ func TestGrokChatCacheRejectionFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIChatInlinesTrailingTextIntoLastToolResult(t *testing.T) {
+	req := Request{
+		Model:  "deepseek-reasoner",
+		System: "sys",
+		Messages: []Message{
+			{
+				Role: "user",
+				Parts: []Part{
+					{Kind: PartText, Text: "L1"},
+					{Kind: PartText, Text: "L2"},
+				},
+			},
+			{
+				Role: "assistant",
+				Parts: []Part{
+					{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolOpenAIChat, Text: "step 1 reasoning"}},
+					{Kind: PartToolUse, ToolUse: &ToolUse{ID: "call-1", Name: "read_file", Args: json.RawMessage(`{"path":"a.go"}`)}},
+					{Kind: PartToolUse, ToolUse: &ToolUse{ID: "call-2", Name: "grep", Args: json.RawMessage(`{"pattern":"foo"}`)}},
+				},
+			},
+			{
+				Role: "user",
+				Parts: []Part{
+					{Kind: PartToolResult, ToolResult: &ToolResult{ToolUseID: "call-1", Content: "file a content"}},
+					{Kind: PartToolResult, ToolResult: &ToolResult{ToolUseID: "call-2", Content: "grep result"}},
+					{Kind: PartText, Text: ""},
+					{Kind: PartText, Text: "[reminder 1]"},
+					{Kind: PartText, Text: "[reminder 2]"},
+				},
+			},
+			{
+				Role: "assistant",
+				Parts: []Part{
+					{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolOpenAIChat, Text: "step 2 reasoning"}},
+					{Kind: PartToolUse, ToolUse: &ToolUse{ID: "call-3", Name: "read_file", Args: json.RawMessage(`{"path":"b.go"}`)}},
+				},
+			},
+			{
+				Role: "user",
+				Parts: []Part{
+					{Kind: PartToolResult, ToolResult: &ToolResult{ToolUseID: "call-3", Content: ""}},
+					{Kind: PartText, Text: "[wrap up now]"},
+				},
+			},
+		},
+	}
+
+	msgs := openAIChatMessages(req)
+	// Expected roles: system, user (initial L1+L2), assistant, tool(call-1), tool(call-2+reminders), assistant, tool(call-3+wrapup)
+	wantRoles := []string{"system", "user", "assistant", "tool", "tool", "assistant", "tool"}
+	if len(msgs) != len(wantRoles) {
+		t.Fatalf("message count = %d, want %d: %#v", len(msgs), len(wantRoles), msgs)
+	}
+	for i, wantRole := range wantRoles {
+		m := msgs[i].(map[string]any)
+		if got := m["role"]; got != wantRole {
+			t.Fatalf("msg[%d] role = %v, want %q (all=%#v)", i, got, wantRole, msgs)
+		}
+	}
+
+	// Pure-text initial user message stays untouched as text array.
+	initUser := msgs[1].(map[string]any)
+	initParts := initUser["content"].([]any)
+	if len(initParts) != 2 {
+		t.Fatalf("initial user parts = %#v, want 2", initParts)
+	}
+
+	// Both assistant turns keep reasoning_content.
+	if got := msgs[2].(map[string]any)["reasoning_content"]; got != "step 1 reasoning" {
+		t.Fatalf("assistant 1 reasoning_content = %v", got)
+	}
+	if got := msgs[5].(map[string]any)["reasoning_content"]; got != "step 2 reasoning" {
+		t.Fatalf("assistant 2 reasoning_content = %v", got)
+	}
+
+	// First tool result stays untouched; second tool result gets trailing reminders separated by \n\n.
+	if got := msgs[3].(map[string]any)["content"]; got != "file a content" {
+		t.Fatalf("tool 1 content = %q", got)
+	}
+	wantTool2 := "grep result\n\n[reminder 1]\n\n[reminder 2]"
+	if got := msgs[4].(map[string]any)["content"]; got != wantTool2 {
+		t.Fatalf("tool 2 content = %q, want %q", got, wantTool2)
+	}
+
+	// Empty tool result content gets reminder directly without leading \n\n.
+	if got := msgs[6].(map[string]any)["content"]; got != "[wrap up now]" {
+		t.Fatalf("tool 3 content = %q, want %q", got, "[wrap up now]")
+	}
+
+	// Anthropic protocol keeps mixed tool_result + text blocks inside user message untouched.
+	anth := anthropicPayload(req)
+	anthMsgs := anth["messages"].([]any)
+	mixedAnth := anthMsgs[2].(map[string]any)
+	if mixedAnth["role"] != "user" {
+		t.Fatalf("anthropic mixed role = %v, want user", mixedAnth["role"])
+	}
+	blocks := mixedAnth["content"].([]any)
+	if len(blocks) != 4 {
+		t.Fatalf("anthropic mixed blocks = %d, want 4: %#v", len(blocks), blocks)
+	}
+
+	// Leading + trailing PartText in a mixed message also stays inlined into last tool message.
+	mixedLead := openAIChatMessages(Request{
+		System: "sys",
+		Messages: []Message{
+			{
+				Role: "user",
+				Parts: []Part{
+					{Kind: PartText, Text: "[before]"},
+					{Kind: PartToolResult, ToolResult: &ToolResult{ToolUseID: "c1", Content: "out"}},
+					{Kind: PartText, Text: "[after]"},
+				},
+			},
+		},
+	})
+	if len(mixedLead) != 2 {
+		t.Fatalf("mixedLead count = %d, want 2: %#v", len(mixedLead), mixedLead)
+	}
+	toolMsg := mixedLead[1].(map[string]any)
+	if toolMsg["role"] != "tool" || toolMsg["content"] != "out\n\n[before]\n\n[after]" {
+		t.Fatalf("mixedLead tool msg = %#v", toolMsg)
+	}
+}

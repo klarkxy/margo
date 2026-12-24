@@ -11,13 +11,11 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 )
 
 func TestReasoningFirstDefaultOffIsByteIdentical(t *testing.T) {
 	input := testInput()
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
 	dirs := []Direction{{Name: "d1", Focus: "f1", Questions: []string{"q1"}}}
 	prior := []source.PriorFinding{{Finding: findingForTest("f1")}}
 
@@ -33,9 +31,6 @@ func TestReasoningFirstDefaultOffIsByteIdentical(t *testing.T) {
 	if string(rechecksSchemaFor(false)) != string(rechecksSchema()) {
 		t.Fatal("rechecksSchemaFor(false) diverged from default")
 	}
-	if reviewTaskWithOptions(groups[0], 1, true, true, "en", "", false) != reviewTask(groups[0], 1, true, true, "en", "") {
-		t.Fatal("reviewTaskWithOptions(false) diverged from default")
-	}
 	if directionTaskWithOptions(dirs, 1, "en", "", false) != DirectionTask(dirs, 1, "en") {
 		t.Fatal("directionTaskWithOptions(false) diverged from default")
 	}
@@ -50,7 +45,7 @@ func TestReasoningFirstDefaultOffIsByteIdentical(t *testing.T) {
 func TestReasoningFirstOrderingAndL0L2CachePreservation(t *testing.T) {
 	input := testInput()
 	common := BuildCommon(input, "en")
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
+	paths := reviewedPaths(input)
 	dirs := []Direction{{Name: "d1", Focus: "f1", Questions: []string{"q1"}}}
 	prior := []source.PriorFinding{{Finding: findingForTest("f1")}}
 
@@ -81,7 +76,7 @@ func TestReasoningFirstOrderingAndL0L2CachePreservation(t *testing.T) {
 	}
 
 	// Check task prompt JSON examples.
-	rTask := reviewTaskWithOptions(groups[0], 1, true, true, "en", "", true)
+	rTask := fastPathTask(paths, "en", "", true)
 	rJSON := rTask[strings.Index(rTask, "```json"):]
 	if strings.Index(rJSON, `"scenario"`) >= strings.Index(rJSON, `"kind"`) ||
 		strings.Index(rJSON, `"summary"`) >= strings.Index(rJSON, `"verdict"`) {
@@ -115,7 +110,7 @@ func TestReasoningFirstOrderingAndL0L2CachePreservation(t *testing.T) {
 	}
 
 	// L0-L2 prefix stays 100% byte-identical between baseline and reasoning-first!
-	baseParts := initialParts(common, reviewTaskWithOptions(groups[0], 1, true, true, "en", "", false))
+	baseParts := initialParts(common, fastPathTask(paths, "en", "", false))
 	rfParts := initialParts(common, rTask)
 	if baseParts[0].Text != rfParts[0].Text || baseParts[1].Text != rfParts[1].Text {
 		t.Fatal("L1 or L2 changed when ReasoningFirst toggled")
@@ -256,10 +251,9 @@ func TestSearchCheckpointWiringMultiFileVsSingleFile(t *testing.T) {
 func TestCheckpointIdentityDistinguishesExperiments(t *testing.T) {
 	in := testInput()
 	common := BuildCommon(in, "en")
-	groups := plan.Groups(in.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
 
-	base := ComputeInputFingerprint(common, Options{Input: in, Language: "en", Plan: "groups"}, groups, false)
-	explicitZero := ComputeInputFingerprint(common, Options{Input: in, Language: "en", Plan: "groups", Experiments: Experiments{}}, groups, false)
+	base := ComputeInputFingerprint(common, Options{Input: in, Language: "en", Plan: "survey"}, false)
+	explicitZero := ComputeInputFingerprint(common, Options{Input: in, Language: "en", Plan: "survey", Experiments: Experiments{}}, false)
 	if base != explicitZero {
 		t.Fatal("zero-value Experiments must not change default checkpoint identity")
 	}
@@ -271,7 +265,7 @@ func TestCheckpointIdentityDistinguishesExperiments(t *testing.T) {
 	}
 	seen := map[string]bool{base: true}
 	for _, exp := range variants {
-		key := ComputeInputFingerprint(common, Options{Input: in, Language: "en", Plan: "groups", Experiments: exp}, groups, false)
+		key := ComputeInputFingerprint(common, Options{Input: in, Language: "en", Plan: "survey", Experiments: exp}, false)
 		if seen[key] {
 			t.Fatalf("experiment %+v collided with another checkpoint identity", exp)
 		}

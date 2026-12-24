@@ -153,6 +153,7 @@ type HTTPError struct {
 	RetryAfterAt time.Time
 
 	chatCacheKeyRejected bool
+	quotaExhausted       bool
 }
 
 func (e *HTTPError) Error() string {
@@ -168,7 +169,78 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("model API returned HTTP %d: %s", e.StatusCode, body)
 }
 
+// IsQuotaExhausted reports whether this error represents an account/billing
+// quota exhaustion (HTTP 429 with quota/credit exhaustion indicators) rather
+// than a transient RPM/TPM rate limit.
+func (e *HTTPError) IsQuotaExhausted() bool {
+	if e == nil || e.StatusCode != 429 {
+		return false
+	}
+	return e.quotaExhausted || isQuotaExhaustedBody(e.Body)
+}
+
+func isQuotaExhaustedCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "insufficient_quota", "billing_hard_limit_reached", "credits_exhausted", "insufficient_balance":
+		return true
+	}
+	return false
+}
+
+func isQuotaExhaustedBody(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var top map[string]any
+		if json.Unmarshal([]byte(trimmed), &top) == nil {
+			if respObj, ok := top["response"].(map[string]any); ok {
+				if nested, ok := respObj["error"].(map[string]any); ok {
+					if isQuotaExhaustedCode(stringField(nested, "type")) || isQuotaExhaustedCode(codeField(nested, "code")) {
+						return true
+					}
+				}
+			}
+			if nested, ok := top["error"].(map[string]any); ok {
+				if isQuotaExhaustedCode(stringField(nested, "type")) || isQuotaExhaustedCode(codeField(nested, "code")) {
+					return true
+				}
+			}
+			if isQuotaExhaustedCode(stringField(top, "type")) || isQuotaExhaustedCode(codeField(top, "code")) {
+				return true
+			}
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	for _, phrase := range []string{
+		"insufficient_quota",
+		"billing_hard_limit_reached",
+		"credits_exhausted",
+		"credits exhausted",
+		"insufficient balance",
+		"out of credits",
+		"billing hard limit",
+	} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "exceeded your current quota") {
+		for _, rateHint := range []string{"per minute", "per_minute", "perminute", "requests per", "tokens per", "retry in "} {
+			if strings.Contains(lower, rateHint) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func (e *HTTPError) Retryable() bool {
+	if e == nil || e.IsQuotaExhausted() {
+		return false
+	}
 	return e.StatusCode == 429 || e.StatusCode >= 500
 }
 

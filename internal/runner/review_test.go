@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -565,5 +566,122 @@ func TestReviewPRRepoSettingsFlowToReviewAndDraft(t *testing.T) {
 	}
 	if !strings.Contains(llmBody, "Japanese") && !strings.Contains(llmBody, "日本語") {
 		t.Fatalf("expected Japanese language instruction in LLM request, got: %s", llmBody)
+	}
+}
+
+func TestExecuteReviewWarnsDeprecatedGroupsPlan(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"findings\\\":[]}\"}}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer llmSrv.Close()
+
+	t.Setenv("TEST_DEPRECATED_GROUPS_KEY", "sk-test")
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{
+		Name:      "stub",
+		Protocol:  store.ProtocolOpenAIChat,
+		BaseURL:   llmSrv.URL + "/v1",
+		APIKeyEnv: "TEST_DEPRECATED_GROUPS_KEY",
+	}}
+	cfg.Model = "stub/m1"
+
+	var stderr bytes.Buffer
+	input := &source.ReviewInput{
+		Mode:    source.ModeWorktree,
+		RepoDir: t.TempDir(),
+		MainDir: t.TempDir(),
+		Base:    "base",
+		Diff: &diff.Set{Files: []*diff.File{{
+			Path: "a.go", Status: diff.StatusModified, Added: 1,
+			Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package a", HeadLine: 1}}}},
+		}}},
+	}
+	res, err := ExecuteReview(context.Background(), cfg, ReviewOptions{
+		Model:  cfg.Model,
+		Plan:   "groups",
+		Stderr: &stderr,
+	}, input)
+	if err != nil {
+		t.Fatalf("ExecuteReview failed: %v", err)
+	}
+	if !strings.Contains(stderr.String(), `plan "groups" is deprecated and now aliases "survey"`) {
+		t.Fatalf("expected deprecation warning on stderr, got: %q", stderr.String())
+	}
+	if res.Manifest == nil || res.Manifest.Mode != "fast_path" {
+		t.Fatalf("expected small legacy groups review to route via fast_path, got %+v", res.Manifest)
+	}
+}
+
+func TestExecuteReviewRecordsFailoverWaitInMetrics(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	llm.ResetPoolCursorsForTest()
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"quota exceeded"}}`))
+	}))
+	defer primary.Close()
+
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"findings\\\":[]}\"}}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer backup.Close()
+
+	t.Setenv("TEST_FAILOVER_PRIMARY_KEY", "sk-primary")
+	t.Setenv("TEST_FAILOVER_BACKUP_KEY", "sk-backup")
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{
+		{Name: "primary", Protocol: store.ProtocolOpenAIChat, BaseURL: primary.URL + "/v1", APIKeyEnv: "TEST_FAILOVER_PRIMARY_KEY"},
+		{Name: "backup", Protocol: store.ProtocolOpenAIChat, BaseURL: backup.URL + "/v1", APIKeyEnv: "TEST_FAILOVER_BACKUP_KEY"},
+	}
+	cfg.Pools = map[string]store.PoolConfig{
+		"daily": {
+			Strategy: store.PoolStrategyFailover,
+			Models:   []string{"primary/m1", "backup/m2"},
+		},
+	}
+
+	repoDir := t.TempDir()
+	input := &source.ReviewInput{
+		Mode:    source.ModeWorktree,
+		RepoDir: repoDir,
+		MainDir: repoDir,
+		Base:    "base",
+		Diff: &diff.Set{Files: []*diff.File{{
+			Path: "hello.go", Status: diff.StatusModified, Added: 1,
+			Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package hello", HeadLine: 1}}}},
+		}}},
+	}
+
+	var stderr bytes.Buffer
+	res, err := ExecuteReview(context.Background(), cfg, ReviewOptions{
+		Model:  "@daily",
+		Plan:   "survey",
+		Stderr: &stderr,
+	}, input)
+	if err != nil {
+		t.Fatalf("ExecuteReview failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if res.LogDir == "" {
+		t.Fatal("expected non-empty res.LogDir")
+	}
+	raw, err := os.ReadFile(filepath.Join(res.LogDir, "metrics.json"))
+	if err != nil {
+		t.Fatalf("read metrics.json: %v", err)
+	}
+	var m review.RunMetrics
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal metrics.json: %v", err)
+	}
+	if m.SchemaVersion != review.MetricsSchemaVersion {
+		t.Fatalf("SchemaVersion = %q, want %q", m.SchemaVersion, review.MetricsSchemaVersion)
+	}
+	if m.FailoverWaitMs < 20 {
+		t.Fatalf("expected FailoverWaitMs >= 20 after primary quota failover, got %d", m.FailoverWaitMs)
 	}
 }

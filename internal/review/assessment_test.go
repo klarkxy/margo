@@ -13,7 +13,6 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 )
 
@@ -251,19 +250,19 @@ func TestFastPathSingleGroupPropagatesAndCheckpointsAssessment(t *testing.T) {
 	}
 }
 
-func TestIncrementalPriorFindingsBypassFastPath(t *testing.T) {
+func TestHighRiskIncrementalPriorFindingsBypassFastPath(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "x.go"), []byte("package x\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "auth.go"), []byte("package auth\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	file := &diff.File{
-		Path:   "x.go",
+		Path:   "auth.go",
 		Status: diff.StatusModified,
 		Added:  3,
 		Hunks: []*diff.Hunk{{
 			HeadStart: 1,
 			HeadCount: 1,
-			Lines:     []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}},
+			Lines:     []diff.Line{{Kind: diff.LineAdded, Text: "package auth", HeadLine: 1}},
 		}},
 	}
 	input := &source.ReviewInput{
@@ -273,7 +272,7 @@ func TestIncrementalPriorFindingsBypassFastPath(t *testing.T) {
 		Base:    "base",
 		Head:    "head",
 		Diff:    &diff.Set{Files: []*diff.File{file}},
-		Prior:   []source.PriorFinding{{Finding: finding.Finding{ID: "p1", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "x.go", StartLine: 1, EndLine: 1, Title: "old"}}},
+		Prior:   []source.PriorFinding{{Finding: finding.Finding{ID: "p1", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "auth.go", StartLine: 1, EndLine: 1, Title: "old"}}},
 	}
 	var mu sync.Mutex
 	var sawSurvey, sawPlanner bool
@@ -293,7 +292,7 @@ func TestIncrementalPriorFindingsBypassFastPath(t *testing.T) {
 				mu.Lock()
 				sawPlanner = true
 				mu.Unlock()
-				return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"Checked x.go.","direction":""},"directions":[{"name":"fix","focus":"check fix","questions":["fixed?"]}]}`), nil
+				return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"Checked auth.go.","direction":""},"directions":[{"name":"fix","focus":"check fix","questions":["fixed?"]}]}`), nil
 			case strings.Contains(prompt, "review direction 1"):
 				return terminalEvents("", `{"findings":[]}`), nil
 			default:
@@ -306,86 +305,20 @@ func TestIncrementalPriorFindingsBypassFastPath(t *testing.T) {
 		t.Fatalf("Run failed: %v", err)
 	}
 	if !sawSurvey || !sawPlanner {
-		t.Fatalf("expected prior open findings to bypass fast path into survey+planner, sawSurvey=%v sawPlanner=%v agents=%+v", sawSurvey, sawPlanner, res.Agents)
+		t.Fatalf("expected high-risk incremental to bypass fast path into survey+planner, sawSurvey=%v sawPlanner=%v agents=%+v", sawSurvey, sawPlanner, res.Agents)
 	}
 }
 
-func TestMultiGroupReviewOmitsAssessment(t *testing.T) {
-	dir := t.TempDir()
-	var files []*diff.File
-	for _, rel := range []string{"pkg1/a.go", "pkg2/b.go"} {
-		full := filepath.Join(dir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte("package p\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		text := strings.Repeat("x", 30000)
-		files = append(files, &diff.File{
-			Path:   rel,
-			Status: diff.StatusModified,
-			Added:  1,
-			Hunks: []*diff.Hunk{{
-				HeadStart: 1,
-				HeadCount: 1,
-				Lines:     []diff.Line{{Kind: diff.LineAdded, Text: text, HeadLine: 1}},
-			}},
-		})
-	}
-	input := &source.ReviewInput{Mode: source.ModeRange, RepoDir: dir, MainDir: dir, Base: "base", Head: "head", Diff: &diff.Set{Files: files}}
-
-	var mu sync.Mutex
-	sawAssessmentPrompt := false
-	groupCalls := 0
-	streamer := &routedTestStreamer{
-		handler: func(_ int, req llm.Request) ([]llm.Event, error) {
-			last := req.Messages[len(req.Messages)-1].Parts
-			prompt := last[len(last)-1].Text
-			mu.Lock()
-			groupCalls++
-			if strings.Contains(prompt, `"assessment"`) {
-				sawAssessmentPrompt = true
-			}
-			mu.Unlock()
-			return terminalEvents("", `{"assessment":"unexpected-non-object","findings":[]}`), nil
-		},
-	}
-	res, err := Run(context.Background(), Options{
-		Input:     input,
-		Client:    streamer,
-		Model:     "m1",
-		Plan:      "groups",
-		MaxGroups: 4,
-		Language:  "en",
-	})
-	if err != nil {
-		t.Fatalf("Run failed: %v", err)
-	}
-	if groupCalls != 2 {
-		t.Fatalf("expected 2 group reviewer calls, got %d", groupCalls)
-	}
-	if sawAssessmentPrompt {
-		t.Fatal("partial-view group reviewer must not request assessment")
-	}
-	if res.Assessment != nil {
-		t.Fatalf("expected nil Assessment on multi-group review, got %+v", res.Assessment)
-	}
-}
-
-func TestPlanAndSingleGroupReviewTasksRenderCleanly(t *testing.T) {
+func TestPlanAndFastPathTasksRenderCleanly(t *testing.T) {
 	input := testInput()
 	common := BuildCommon(input, "zh")
-	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
 
 	planPrompt := PlanTask(input, "zh")
-	singleGroupPrompt := ReviewTask(groups[0], 1, true, "zh")
-	multiGroupPrompt := ReviewTask(groups[0], 2, true, "zh")
+	fastPrompt := fastPathTask([]string{"x.go"}, "zh", "", false)
 
 	for name, prompt := range map[string]string{
-		"plan":        planPrompt,
-		"singleGroup": singleGroupPrompt,
-		"multiGroup":  multiGroupPrompt,
+		"plan":     planPrompt,
+		"fastPath": fastPrompt,
 	} {
 		if strings.Contains(prompt, "{{") || strings.Contains(prompt, "}}") {
 			for _, line := range strings.Split(prompt, "\n") {
@@ -395,17 +328,14 @@ func TestPlanAndSingleGroupReviewTasksRenderCleanly(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(planPrompt, "Simplified Chinese") || !strings.Contains(singleGroupPrompt, "Simplified Chinese") {
+	if !strings.Contains(planPrompt, "Simplified Chinese") || !strings.Contains(fastPrompt, "Simplified Chinese") {
 		t.Fatal("expected Simplified Chinese language instruction in assessment tasks")
 	}
 	if !strings.Contains(planPrompt, "never refer to downstream reviewers") {
 		t.Fatal("PlanTask missing user-facing assessment guard against pipeline handoff prose")
 	}
-	if !strings.Contains(singleGroupPrompt, "BEFORE deciding any overall verdict or assessment") {
-		t.Fatal("single-group ReviewTask missing adversarial-first instruction")
-	}
-	if strings.Contains(multiGroupPrompt, `"assessment"`) {
-		t.Fatal("multi-group ReviewTask must not request assessment")
+	if !strings.Contains(fastPrompt, "BEFORE deciding any overall verdict or assessment") {
+		t.Fatal("fastPathTask missing adversarial-first instruction")
 	}
 	_ = common
 }

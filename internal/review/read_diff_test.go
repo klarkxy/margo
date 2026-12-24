@@ -11,7 +11,6 @@ import (
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 )
 
@@ -24,10 +23,10 @@ func toolCallEvents(id, name, args string) []llm.Event {
 	}
 }
 
-func TestReviewReadDiffAcrossGroupsAndL0Prefix(t *testing.T) {
+func TestReviewReadDiffFoldedFileAndL0Prefix(t *testing.T) {
 	dir := t.TempDir()
-	// Make two large files in separate directories so fullDiffCap is exceeded and
-	// groups mode gives each reviewer only its own group's diff.
+	// Make two large files so fullDiffCap is exceeded and L2 folds one of them
+	// with `[large diff omitted ...; use read_diff]` while Survey/directions run.
 	makeLargeFile := func(path, marker string) *diff.File {
 		lines := make([]diff.Line, 0, 200)
 		var content strings.Builder
@@ -51,7 +50,7 @@ func TestReviewReadDiffAcrossGroupsAndL0Prefix(t *testing.T) {
 		}
 	}
 	fa := makeLargeFile("alpha/a.go", "ALPHA_MARKER")
-	fb := makeLargeFile("beta/b.go", "BETA_MARKER")
+	fb := makeLargeFile("beta/b_test.go", "BETA_MARKER")
 	secret := &diff.File{
 		Path:           "secret.env",
 		Status:         diff.StatusAdded,
@@ -67,17 +66,13 @@ func TestReviewReadDiffAcrossGroupsAndL0Prefix(t *testing.T) {
 		Rules:   []source.RuleFile{{Path: "AGENTS.md", Content: "Keep it safe."}},
 	}
 	common := BuildCommon(in, "en")
-	if common.FullDiff {
-		t.Fatal("fixture should exceed fullDiffCap so groups mode omits full diff from L2")
-	}
-	groups := plan.Groups(in.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	if len(groups) < 2 {
-		t.Fatalf("expected at least 2 groups, got %d", len(groups))
+	if common.FullDiff || !common.FoldedFiles["beta/b_test.go"] || common.FoldedFiles["alpha/a.go"] {
+		t.Fatalf("expected beta/b_test.go folded and alpha/a.go kept in L2, FullDiff=%v folded=%v", common.FullDiff, common.FoldedFiles)
 	}
 
 	var mu sync.Mutex
 	var firstReq llm.Request
-	var sawCrossGroupDiff, sawDeniedSecret, sawPagedRead bool
+	var sawFoldedDiff, sawDeniedSecret, sawPagedRead bool
 	var betaSavedID string
 	client := &routeStreamer{handler: func(req llm.Request) []llm.Event {
 		mu.Lock()
@@ -85,38 +80,40 @@ func TestReviewReadDiffAcrossGroupsAndL0Prefix(t *testing.T) {
 		if firstReq.System == "" {
 			firstReq = req
 		} else {
-			// Verify L0 (System + Tools), L1 (Repository), and L2 (Change) are byte-identical across groups.
 			if req.System != firstReq.System || !reflect.DeepEqual(req.Tools, firstReq.Tools) {
-				t.Errorf("L0 mismatch across group reviewers")
+				t.Errorf("L0 mismatch across stages")
 			}
 			if req.Messages[0].Parts[0].Text != firstReq.Messages[0].Parts[0].Text ||
 				req.Messages[0].Parts[1].Text != firstReq.Messages[0].Parts[1].Text {
-				t.Errorf("L1/L2 mismatch across group reviewers")
+				t.Errorf("L1/L2 mismatch across stages")
 			}
 		}
-		taskText := req.Messages[0].Parts[2].Text
-		if !strings.Contains(taskText, "- alpha/a.go") {
+		lastParts := req.Messages[len(req.Messages)-1].Parts
+		lastText := lastParts[len(lastParts)-1].Text
+		if strings.Contains(lastText, "plan the review") {
+			return terminalEvents("", `{"directions":[{"name":"core","focus":"check alpha","questions":["ok?"]}],"assessment":{"verdict":"approved","summary":"ok","direction":""}}`)
+		}
+		if strings.Contains(lastText, "review direction") {
 			return terminalEvents("", `{"findings":[]}`)
 		}
+		// Survey exercises read_diff on the folded file, pages OutputStore via read_result, and tries secret.env.
 		switch len(req.Messages) {
 		case 1:
-			// Group 1 (alpha/a.go) calls read_diff for group 2's beta/b.go (>64KiB -> OutputStore).
-			return toolCallEvents("rd1", "read_diff", `{"paths":["beta/b.go"]}`)
+			return toolCallEvents("rd1", "read_diff", `{"paths":["beta/b_test.go"]}`)
 		case 3:
 			res := req.Messages[len(req.Messages)-1].Parts[0].ToolResult
-			if res == nil || res.IsError || !strings.Contains(res.Content, "=== beta/b.go (added, +200 -0) ===") || !strings.Contains(res.Content, "BETA_MARKER") {
-				t.Errorf("unexpected cross-group read_diff result: %+v", res)
+			if res == nil || res.IsError || !strings.Contains(res.Content, "=== beta/b_test.go (added, +200 -0) ===") || !strings.Contains(res.Content, "BETA_MARKER") {
+				t.Errorf("unexpected folded read_diff result: %+v", res)
 			} else {
-				sawCrossGroupDiff = true
+				sawFoldedDiff = true
 			}
 			marker := "[read_result id="
 			idx := strings.Index(res.Content, marker)
 			if idx < 0 {
 				t.Errorf("expected oversized read_diff to be saved to OutputStore, got len=%d", len(res.Content))
-				return terminalEvents("", `{"findings":[]}`)
+				return terminalEvents("", "survey summary")
 			}
 			betaSavedID, _, _ = strings.Cut(res.Content[idx+len(marker):], " ")
-			// Page from OutputStore via read_result AND try reading sensitive file via read_diff.
 			return toolCallEvents("rd2", "read_result", fmt.Sprintf(`{"id":%q,"offset":0}`, betaSavedID))
 		case 5:
 			res := req.Messages[len(req.Messages)-1].Parts[0].ToolResult
@@ -133,18 +130,18 @@ func TestReviewReadDiffAcrossGroupsAndL0Prefix(t *testing.T) {
 			} else {
 				t.Errorf("expected secret.env to be denied, got: %+v", res)
 			}
-			return terminalEvents("", `{"findings":[]}`)
+			return terminalEvents("", "survey summary")
 		default:
-			return terminalEvents("", `{"findings":[]}`)
+			return terminalEvents("", "survey summary")
 		}
 	}}
 
-	res, err := Run(t.Context(), Options{Input: in, Client: client, Model: "fake", Plan: "groups", Language: "en"})
+	res, err := Run(t.Context(), Options{Input: in, Client: client, Model: "fake", Plan: "survey", Language: "en"})
 	if err != nil || len(res.Failures) != 0 {
 		t.Fatalf("review failed: err=%v failures=%+v", err, res.Failures)
 	}
-	if !sawCrossGroupDiff || !sawPagedRead || !sawDeniedSecret {
-		t.Fatalf("missing assertions: crossGroup=%v paged=%v denied=%v", sawCrossGroupDiff, sawPagedRead, sawDeniedSecret)
+	if !sawFoldedDiff || !sawPagedRead || !sawDeniedSecret {
+		t.Fatalf("missing assertions: folded=%v paged=%v denied=%v", sawFoldedDiff, sawPagedRead, sawDeniedSecret)
 	}
 }
 

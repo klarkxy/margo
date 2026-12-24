@@ -182,6 +182,71 @@ func TestCleanupLogsExpiresOldCheckpoints(t *testing.T) {
 	}
 }
 
+func TestCleanupLogsPreservesMetricsPastMaxDebugRuns(t *testing.T) {
+	cache := t.TempDir()
+	restore := SetCacheDirForTest(cache)
+	defer restore()
+
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	logsRoot := filepath.Join(cache, "logs")
+	if err := os.MkdirAll(logsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	const totalRuns = DefaultMaxDebugLogRuns + 5
+	dirs := make([]string, totalRuns)
+	for i := 0; i < totalRuns; i++ {
+		name := filepath.Join(logsRoot, time.Date(2026, 12, 24, 0, i, 0, 0, time.UTC).Format("20060102-150405")+"-run")
+		if err := os.MkdirAll(name, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for file, content := range map[string]string{
+			"usage.json":        `{"total":{"uncached_input":10}}` + "\n",
+			"manifest.json":     `{"mode":"survey"}` + "\n",
+			"metrics.json":      `{"schema_version":"margo.metrics/v1"}` + "\n",
+			"reviewer-d1.jsonl": `{"type":"request"}` + "\n",
+			"agents.json":       `[]` + "\n",
+		} {
+			if err := os.WriteFile(filepath.Join(name, file), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ts := now.Add(-time.Duration(totalRuns-i) * time.Minute)
+		entries, _ := os.ReadDir(name)
+		for _, e := range entries {
+			_ = os.Chtimes(filepath.Join(name, e.Name()), ts, ts)
+		}
+		if err := os.Chtimes(name, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		dirs[i] = name
+	}
+
+	CleanupLogs(now, LogSettings{KeepDays: DefaultLogKeepDays, MaxDebugRuns: DefaultMaxDebugLogRuns})
+
+	// Oldest 5 runs have debug artifacts pruned, but compact summaries survive.
+	for _, dir := range dirs[:5] {
+		for _, kept := range []string{"usage.json", "manifest.json", "metrics.json"} {
+			if _, err := os.Stat(filepath.Join(dir, kept)); err != nil {
+				t.Fatalf("expected %s preserved in pruned run %s: %v", kept, dir, err)
+			}
+		}
+		for _, pruned := range []string{"reviewer-d1.jsonl", "agents.json"} {
+			if _, err := os.Stat(filepath.Join(dir, pruned)); !os.IsNotExist(err) {
+				t.Fatalf("expected %s pruned from old run %s, stat err=%v", pruned, dir, err)
+			}
+		}
+	}
+	// Newest DefaultMaxDebugLogRuns runs retain both metrics.json and debug logs.
+	for _, dir := range dirs[5:] {
+		for _, kept := range []string{"metrics.json", "reviewer-d1.jsonl", "agents.json"} {
+			if _, err := os.Stat(filepath.Join(dir, kept)); err != nil {
+				t.Fatalf("expected %s retained in recent run %s: %v", kept, dir, err)
+			}
+		}
+	}
+}
+
 func TestCleanupLogsRemovesOrphanCheckpointTmpFiles(t *testing.T) {
 	cache := t.TempDir()
 	restore := SetCacheDirForTest(cache)

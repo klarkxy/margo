@@ -11,6 +11,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/prompts"
@@ -19,6 +20,9 @@ import (
 const (
 	ruleFilesCap       = 60000
 	fullDiffCap        = 150000
+	minDiffBudgetCap   = 100000
+	midDiffBudgetCap   = 160000
+	maxDiffBudgetCap   = 400000
 	prDescriptionRunes = 8000
 )
 
@@ -28,8 +32,145 @@ type CommonPrompts struct {
 	Change        string
 	FullDiff      bool
 	DiffBytes     int
+	DiffBudget    int
+	FoldedFiles   map[string]bool
 	ChangeHints   string
 	hintsComputed bool
+}
+
+// diffBudgetBytes scales the L2 diff byte budget to the model's context window
+// (<128k scales proportionally down to 4KB, 128k -> 100KB, <=256k -> 160KB,
+// >=500k -> 400KB, unknown -> 150KB).
+func diffBudgetBytes(contextWindow int) int {
+	if contextWindow <= 0 {
+		return fullDiffCap
+	}
+	if contextWindow < 128_000 {
+		scaled := int(int64(contextWindow) * int64(minDiffBudgetCap) / 128_000)
+		return max(scaled, 4_000)
+	}
+	if contextWindow <= 128_000 {
+		return minDiffBudgetCap
+	}
+	if contextWindow <= 256_000 {
+		return midDiffBudgetCap
+	}
+	if contextWindow >= 500_000 {
+		return maxDiffBudgetCap
+	}
+	span := 500_000 - 256_000
+	extra := int(int64(contextWindow-256_000) * int64(maxDiffBudgetCap-midDiffBudgetCap) / int64(span))
+	return min(maxDiffBudgetCap, max(midDiffBudgetCap, midDiffBudgetCap+extra))
+}
+
+var foldPreferredDirs = map[string]bool{
+	"test": true, "tests": true, "testdata": true, "__tests__": true,
+	"__snapshots__": true, "fixture": true, "fixtures": true,
+	"mock": true, "mocks": true, "doc": true, "docs": true,
+	"example": true, "examples": true, "bench": true, "benchmarks": true,
+}
+
+var foldPreferredExts = map[string]bool{
+	".snap": true, ".golden": true, ".json": true, ".jsonl": true,
+	".yaml": true, ".yml": true, ".toml": true, ".xml": true,
+	".csv": true, ".tsv": true, ".svg": true, ".md": true,
+	".mdx": true, ".rst": true, ".txt": true, ".sql": true,
+	".lock": true, ".map": true,
+}
+
+func isFoldPreferredPath(p string) bool {
+	lower := strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+	for _, seg := range strings.Split(pathpkg.Dir(lower), "/") {
+		if foldPreferredDirs[seg] {
+			return true
+		}
+	}
+	base := pathpkg.Base(lower)
+	if strings.HasSuffix(base, ".pb.go") || strings.HasSuffix(base, ".min.js") || strings.HasSuffix(base, ".min.css") {
+		return true
+	}
+	if strings.HasPrefix(base, "test_") || strings.HasPrefix(base, "tests_") || strings.HasPrefix(base, "spec_") || strings.HasPrefix(base, "mock_") {
+		return true
+	}
+	if strings.Contains(base, "_test.") || strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") || strings.Contains(base, "_spec.") || strings.Contains(base, "_mock.") {
+		return true
+	}
+	return foldPreferredExts[pathpkg.Ext(base)]
+}
+
+func renderBudgetedDiff(files []*diff.File, budget int) (diffText string, totalBytes int, folded map[string]bool) {
+	if len(files) == 0 {
+		return "", 0, nil
+	}
+	if budget <= 0 {
+		budget = fullDiffCap
+	}
+	parts := make([]string, len(files))
+	for i, f := range files {
+		parts[i] = diff.NumberedFile(f, nil)
+		totalBytes += len(parts[i]) + 1
+	}
+	totalBytes-- // matches diff.Numbered trailing newline trim
+	joinParts := func() string {
+		var b strings.Builder
+		b.Grow(totalBytes + 1)
+		for _, p := range parts {
+			b.WriteString(p)
+			b.WriteByte('\n')
+		}
+		return strings.TrimSuffix(b.String(), "\n")
+	}
+	if totalBytes <= budget {
+		return joinParts(), totalBytes, nil
+	}
+
+	type foldCandidate struct {
+		idx       int
+		preferred bool
+		savings   int
+		path      string
+		stub      string
+	}
+	candidates := make([]foldCandidate, 0, len(files))
+	for i, f := range files {
+		stub := fmt.Sprintf("=== %s (%s, +%d -%d) ===\n[large diff omitted (+%d -%d lines, %d bytes); use read_diff]\n",
+			f.Path, f.DisplayStatus(), f.Added, f.Deleted, f.Added, f.Deleted, len(parts[i]))
+		savings := len(parts[i]) - len(stub)
+		if savings <= 0 {
+			continue
+		}
+		candidates = append(candidates, foldCandidate{
+			idx:       i,
+			preferred: isFoldPreferredPath(f.Path),
+			savings:   savings,
+			path:      f.Path,
+			stub:      stub,
+		})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].preferred != candidates[j].preferred {
+			return candidates[i].preferred
+		}
+		if candidates[i].savings != candidates[j].savings {
+			return candidates[i].savings > candidates[j].savings
+		}
+		return candidates[i].path < candidates[j].path
+	})
+
+	currentBytes := totalBytes
+	folded = map[string]bool{}
+	for _, c := range candidates {
+		if currentBytes <= budget {
+			break
+		}
+		parts[c.idx] = c.stub
+		currentBytes -= c.savings
+		folded[c.path] = true
+	}
+	if len(folded) == 0 {
+		folded = nil
+	}
+	return joinParts(), totalBytes, folded
 }
 
 func (c CommonPrompts) changeHintsFor(input *source.ReviewInput) string {
@@ -70,19 +211,28 @@ func assessmentInstructions(language string) string {
 	return strings.TrimSpace(render(template("assessment.md"), map[string]string{"LANGUAGE": languageName(language)}))
 }
 
+func ruleFilesBudget(contextWindow int) int {
+	if contextWindow <= 0 || contextWindow >= 128_000 {
+		return ruleFilesCap
+	}
+	scaled := int(int64(contextWindow) * int64(ruleFilesCap) / 128_000)
+	return max(scaled, 4_000)
+}
+
 func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
+	return BuildCommonWithBudget(input, language, 0)
+}
+
+func BuildCommonWithBudget(input *source.ReviewInput, language string, contextWindow int) CommonPrompts {
 	system := render(template("system.md"), map[string]string{"LANGUAGE": languageName(language)})
-	repo := render(template("context-repo.md"), map[string]string{"RULE_FILES": renderRuleFiles(input)})
+	repo := render(template("context-repo.md"), map[string]string{"RULE_FILES": renderRuleFilesWithCap(input, ruleFilesBudget(contextWindow))})
 	manifestSet := input.Diff
 	if input.Anchor != nil {
 		manifestSet = input.Anchor
 	}
-	full := diff.Numbered(input.Diff.Reviewed())
-	fullInL2 := len(full) <= fullDiffCap
-	diffText := full
-	if !fullInL2 {
-		diffText = "The full diff is too large to show here. Your task shows the diff for your group."
-	}
+	budget := diffBudgetBytes(contextWindow)
+	diffText, totalBytes, folded := renderBudgetedDiff(input.Diff.Reviewed(), budget)
+	fullInL2 := len(folded) == 0 && totalBytes <= budget
 	description := "Uncommitted changes in the working tree, compared with the last commit. " + source.LiveInputNotice
 	if input.Mode == source.ModeWorktree && input.IsFrozen() {
 		description = "Frozen snapshot of uncommitted changes in the working tree, compared with the last commit."
@@ -111,42 +261,46 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 		Repository:    repo,
 		Change:        change,
 		FullDiff:      fullInL2,
-		DiffBytes:     len(full),
+		DiffBytes:     totalBytes,
+		DiffBudget:    budget,
+		FoldedFiles:   folded,
 		ChangeHints:   renderChangeHints(input),
 		hintsComputed: true,
 	}
 }
 
-// Use structured hunks only. A PR description or source line can imitate
-// a numbered diff header, and a split file can span multiple agents.
-func visibleDiffLines(files []*diff.File, items []plan.Item) map[string]map[int]string {
-	visible := make(map[string]map[int]string)
-	add := func(f *diff.File, h *diff.Hunk) {
-		if f.Status == diff.StatusDeleted || f.ExcludedReason != "" {
-			return
-		}
-		for _, line := range h.Lines {
-			if line.Kind != diff.LineContext && line.Kind != diff.LineAdded {
-				continue
-			}
-			if visible[f.Path] == nil {
-				visible[f.Path] = make(map[int]string)
-			}
-			visible[f.Path][line.HeadLine] = line.Text
-		}
+func visibleDiffLinesForCommon(files []*diff.File, common CommonPrompts) map[string]map[int]string {
+	if len(common.FoldedFiles) == 0 {
+		return visibleDiffLines(files)
 	}
-	for _, item := range items {
-		if item.Hunks == nil {
-			files = append(files, item.File)
+	kept := make([]*diff.File, 0, len(files))
+	for _, f := range files {
+		if f == nil || common.FoldedFiles[f.Path] {
 			continue
 		}
-		for _, i := range item.Hunks {
-			add(item.File, item.File.Hunks[i])
-		}
+		kept = append(kept, f)
 	}
+	return visibleDiffLines(kept)
+}
+
+// Use structured hunks only. A PR description or source line can imitate
+// a numbered diff header.
+func visibleDiffLines(files []*diff.File) map[string]map[int]string {
+	visible := make(map[string]map[int]string)
 	for _, f := range files {
+		if f == nil || f.Status == diff.StatusDeleted || f.ExcludedReason != "" {
+			continue
+		}
 		for _, h := range f.Hunks {
-			add(f, h)
+			for _, line := range h.Lines {
+				if line.Kind != diff.LineContext && line.Kind != diff.LineAdded {
+					continue
+				}
+				if visible[f.Path] == nil {
+					visible[f.Path] = make(map[int]string)
+				}
+				visible[f.Path][line.HeadLine] = line.Text
+			}
 		}
 	}
 	return visible
@@ -435,6 +589,10 @@ func renderDiscussion(item source.LinkedIssue, budget int) (string, int) {
 }
 
 func renderRuleFiles(input *source.ReviewInput) string {
+	return renderRuleFilesWithCap(input, ruleFilesCap)
+}
+
+func renderRuleFilesWithCap(input *source.ReviewInput, maxCap int) string {
 	type renderedRule struct {
 		path   string
 		text   string
@@ -478,7 +636,7 @@ func renderRuleFiles(input *source.ReviewInput) string {
 	}
 	kept := append([]renderedRule(nil), rules...)
 	omitted := []string{}
-	if total > ruleFilesCap {
+	if total > maxCap {
 		byDistance := append([]renderedRule(nil), rules...)
 		sort.SliceStable(byDistance, func(i, j int) bool {
 			if byDistance[i].weight != byDistance[j].weight {
@@ -500,7 +658,7 @@ func renderRuleFiles(input *source.ReviewInput) string {
 				sort.Strings(omittedPaths)
 				keptSize += len("Omitted because of the size limit: "+strings.Join(omittedPaths, ", ")) + 2
 			}
-			if keptSize <= ruleFilesCap || n == 0 {
+			if keptSize <= maxCap || n == 0 {
 				keptCount = n
 				break
 			}
@@ -617,57 +775,6 @@ func renderChangeHints(input *source.ReviewInput) string {
 	return plan.ChangeHints(input.Diff.Reviewed(), plan.DefaultHintMaxBytes)
 }
 
-func reviewGroups(files []*diff.File, common CommonPrompts, maxGroups int) (kept, dropped []plan.Group) {
-	return reviewGroupsWithSnapshot(files, common, maxGroups, "en", newChecklistSnapshot(context.Background(), nil, false, DefaultChecklistByteCap))
-}
-
-func reviewGroupsWithSnapshot(files []*diff.File, common CommonPrompts, maxGroups int, language string, snap *checklistSnapshot) (kept, dropped []plan.Group) {
-	return plan.CappedWithOptions(files, plan.Options{
-		Budget:    plan.DefaultGroupDiffBudget,
-		MaxBudget: fullDiffCap,
-		MaxGroups: maxGroups,
-		Fits:      reviewGroupFits(common.FullDiff, language, snap),
-	})
-}
-
-func reviewGroupFits(fullInL2 bool, language string, snap *checklistSnapshot) func(plan.Group, int) bool {
-	taskTpl := template("task-review.md")
-	findingsFmt := strings.TrimSpace(template("format-findings.md"))
-	assessmentSection := ""
-	emptyNote := "If you found no problem, reply with `{\"findings\": []}`. This is a normal result."
-	if fullInL2 {
-		// Single-group full-diff reviews include assessment instructions and the
-		// assessed findings schema; size conservatively against that worst case.
-		assessmentSection = "\n" + assessmentInstructions(language) + "\n"
-		findingsFmt = strings.TrimSpace(template("format-findings-assessed.md"))
-		emptyNote = "If you found no line-level problem, set `\"findings\"` to `[]` and still include `\"assessment\"`. This is a normal result."
-	}
-	if snap == nil {
-		snap = newChecklistSnapshot(context.Background(), nil, false, DefaultChecklistByteCap)
-	}
-	return func(group plan.Group, budget int) bool {
-		var fileLines []string
-		for _, p := range group.Paths() {
-			fileLines = append(fileLines, "- "+p)
-		}
-		groupDiff := ""
-		if !fullInL2 {
-			groupDiff = "\nDiff for your group:\n\n" + group.Diff() + "\n"
-		}
-		rendered := collapseBlankLines(render(taskTpl, map[string]string{
-			"GROUP_INDEX":         "9999",
-			"GROUP_COUNT":         "9999",
-			"GROUP_FILES":         strings.Join(fileLines, "\n"),
-			"GROUP_DIFF":          groupDiff,
-			"ASSESSMENT_SECTION":  assessmentSection,
-			"CHECKLISTS_SECTION":  snap.RenderReviewSection(group.Paths()),
-			"FINDINGS_FORMAT":     findingsFmt,
-			"EMPTY_FINDINGS_NOTE": emptyNote,
-		}))
-		return len(rendered) <= budget
-	}
-}
-
 func changeScale(input *source.ReviewInput) string {
 	files, added, deleted := 0, 0, 0
 	if input != nil && input.Diff != nil {
@@ -775,36 +882,56 @@ func manifest(set *diff.Set) string {
 	return strings.Join(lines, "\n")
 }
 
-func ReviewTask(group plan.Group, count int, fullInL2 bool, language string) string {
-	checklistsSection := defaultChecklistResolver().RenderReviewSection(group.Paths(), DefaultChecklistByteCap)
-	return reviewTask(group, count, fullInL2, count == 1 && fullInL2, language, checklistsSection)
+func initialParts(common CommonPrompts, task string) []llm.Part {
+	return []llm.Part{
+		{Kind: llm.PartText, Text: common.Repository, Cache: true},
+		{Kind: llm.PartText, Text: common.Change, Cache: true},
+		{Kind: llm.PartText, Text: task},
+	}
 }
 
-func reviewTask(group plan.Group, count int, fullInL2, includeAssessment bool, language, checklistsSection string) string {
-	var fileLines []string
-	for _, p := range group.Paths() {
-		fileLines = append(fileLines, "- "+p)
+// surveyInitialParts omits the L1 breakpoint so Survey and its forked child
+// sessions stay within Anthropic's 4-breakpoint ceiling (L0 + L2 + Survey tail
+// + rolling turn).
+func surveyInitialParts(common CommonPrompts, task string) []llm.Part {
+	return []llm.Part{
+		{Kind: llm.PartText, Text: common.Repository},
+		{Kind: llm.PartText, Text: common.Change, Cache: true},
+		{Kind: llm.PartText, Text: task},
 	}
-	groupDiff := ""
-	if !fullInL2 {
-		groupDiff = "\nDiff for your group:\n\n" + group.Diff() + "\n"
+}
+
+func markLastPartCache(messages []llm.Message) []llm.Message {
+	if len(messages) == 0 {
+		return messages
 	}
-	assessmentSection := ""
-	findingsFormat := strings.TrimSpace(template("format-findings.md"))
-	emptyNote := "If you found no problem, reply with `{\"findings\": []}`. This is a normal result."
-	if includeAssessment {
-		assessmentSection = "\n" + assessmentInstructions(language) + "\n"
-		findingsFormat = strings.TrimSpace(template("format-findings-assessed.md"))
-		emptyNote = "If you found no line-level problem, set `\"findings\"` to `[]` and still include `\"assessment\"`. This is a normal result."
+	out := make([]llm.Message, len(messages))
+	copy(out, messages)
+	for i := len(out) - 1; i >= 0; i-- {
+		parts := out[i].Parts
+		for j := len(parts) - 1; j >= 0; j-- {
+			switch parts[j].Kind {
+			case llm.PartText:
+				if parts[j].Text == "" {
+					continue
+				}
+			case llm.PartToolUse:
+				if parts[j].ToolUse == nil {
+					continue
+				}
+			case llm.PartToolResult:
+				if parts[j].ToolResult == nil {
+					continue
+				}
+			default:
+				continue
+			}
+			cloned := make([]llm.Part, len(parts))
+			copy(cloned, parts)
+			cloned[j].Cache = true
+			out[i].Parts = cloned
+			return out
+		}
 	}
-	return collapseBlankLines(render(template("task-review.md"), map[string]string{
-		"GROUP_INDEX":         fmt.Sprint(group.Index),
-		"GROUP_COUNT":         fmt.Sprint(count),
-		"GROUP_FILES":         strings.Join(fileLines, "\n"),
-		"GROUP_DIFF":          groupDiff,
-		"ASSESSMENT_SECTION":  assessmentSection,
-		"CHECKLISTS_SECTION":  checklistsSection,
-		"FINDINGS_FORMAT":     findingsFormat,
-		"EMPTY_FINDINGS_NOTE": emptyNote,
-	}))
+	return out
 }
