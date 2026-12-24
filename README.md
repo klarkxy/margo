@@ -38,7 +38,7 @@ From a local checkout, `go build ./cmd/margo` and `go build ./cmd/margo-tray` (o
 
 ### Agent Skill (Headless CLI)
 
-If you prefer not to install `margo-tray`, point your coding agent to [skills/margo-cli/SKILL.md](skills/margo-cli/SKILL.md) (or install via `npx skills add klarkxy/margo@margo-cli`) to guide CLI installation, provider and model setup, local diff/PR reviews, and headless `margo serve` PR watching.
+If you prefer not to install `margo-tray`, point your coding agent directly to [skills/margo-cli/SKILL.md](skills/margo-cli/SKILL.md) to install `margo`, configure providers and models, run local diff/PR reviews, and operate headless `margo serve` PR watching.
 
 ## Setup
 

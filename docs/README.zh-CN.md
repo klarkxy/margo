@@ -38,7 +38,7 @@ go install github.com/klarkxy/margo/cmd/margo-tray@latest
 
 ### Agent Skill（无托盘 CLI）
 
-如果不想安装 `margo-tray`，可以直接让 Agent 读取 [skills/margo-cli/SKILL.md](../skills/margo-cli/SKILL.md)（或通过 `npx skills add klarkxy/margo@margo-cli` 安装），由 Agent 引导完成 `margo` CLI 安装、模型与供应商配置、本地 diff/PR 审查以及无托盘 `margo serve` PR 监听服务配置。
+如果不想安装 `margo-tray`，可以直接让 Agent 读取 [skills/margo-cli/SKILL.md](../skills/margo-cli/SKILL.md)，由 Agent 完成 `margo` CLI 安装、供应商与模型配置、本地 diff/PR 审查以及无托盘 `margo serve` PR 监听服务配置。
 
 ## 配置
 
