@@ -184,7 +184,7 @@ func (m *Model) configModelDefaultOverview(c *ui.Context, pal palette) {
 	providers := m.orderedProviderNames()
 	selection := strings.TrimSpace(m.cfgForm.Model)
 	poolNames := sortedPoolNames(m.cfgForm.Pools)
-	provider, modelID, isPool := splitSelectionWithPools(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, selection)
+	_, modelID, isPool := splitSelectionWithPools(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, selection)
 	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawPanel(p, r, pal.Surface, pal.Border)
 	}).Children(func() {
@@ -207,6 +207,10 @@ func (m *Model) configModelDefaultOverview(c *ui.Context, pal palette) {
 		}
 		if statusErr != nil {
 			ui.Text(c, m.friendlyStatusError(statusErr)).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+		}
+		if len(providers) == 0 && len(poolNames) == 0 && !m.providerStatusReady() && statusErr == nil {
+			ui.Text(c, m.Text("modelLoading")).FontSize(12).TextColor(pal.TextMuted)
+			return
 		}
 		if len(providers) == 0 && len(poolNames) == 0 {
 			ui.Text(c, m.Text("defaultModelEmptyGuide")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
@@ -234,6 +238,7 @@ func (m *Model) configModelDefaultOverview(c *ui.Context, pal palette) {
 				m.cfgForm.Model = next
 				m.stageConfigEdit()
 				m.SetExpanded(defaultModelDisclosure, false)
+				m.invalidateModelEditors()
 			}
 			m.renderInvalidModelSelection(c, pal, selection, statuses)
 			if len(poolNames) > 0 {
@@ -251,7 +256,7 @@ func (m *Model) configModelDefaultOverview(c *ui.Context, pal palette) {
 				m.modelSelectionEditor(c, pal, modelsDefaultEditorTarget, "", selection, true, pick)
 			}
 		}
-		if !isPool && provider != "" && modelID != "" {
+		if !isPool && modelID != "" {
 			key, _ := m.getModelConcurrencyInput(selection, modelID)
 			diagnosticsKey := "default-model:diagnostics"
 			diagnostics := m.IsExpanded(diagnosticsKey) || (key != "" && m.focusConfigKey == "models."+key+".max_concurrency")
@@ -308,6 +313,8 @@ func (m *Model) configSubModel(c *ui.Context) {
 	renderDetail := func() {
 		if m.customProvOpen {
 			m.configModelAddForm(c, pal)
+		} else if selectedName == "" && !m.providerStatusReady() && statusErr == nil {
+			ui.Text(c, m.Text("modelLoading")).FontSize(12).TextColor(pal.TextMuted)
 		} else if selectedName == "" {
 			m.configModelEmptyCard(c, pal)
 		} else {
@@ -947,7 +954,7 @@ func (m *Model) configSubReview(c *ui.Context) {
 			budgetWidth = 416
 		}
 		ui.Column(c).Grow(1).MinWidth(budgetWidth).Gap(6).Children(func() {
-			m.limitTile(c, numericLimit{field: "timeout", title: "cfgTimeout", original: m.cfgBase.Timeout, unit: durationUnits, description: m.Text("cfgTimeoutDesc"), specialKey: "cfgTimeoutNone", specialValue: "0s"}, &m.cfgForm.Timeout, nil)
+			m.limitTile(c, numericLimit{field: "timeout", title: "cfgTimeout", original: m.cfgBase.Timeout, unit: durationUnits, description: m.Text("cfgTimeoutDesc"), defaultKey: "cfgTimeoutNone"}, &m.cfgForm.Timeout, nil)
 			m.reviewJobLimit(c)
 		})
 	})
@@ -1110,7 +1117,7 @@ func (m *Model) autoPostScopeLines(c *ui.Context, cfg store.Config) {
 	var optIn, optOut []string
 	for _, r := range cfg.Repos {
 		name := strings.TrimSpace(r.Name)
-		if name == "" || r.AutoPost == nil {
+		if !store.ValidRepoName(name) || r.AutoPost == nil {
 			continue
 		}
 		if *r.AutoPost {
@@ -1124,7 +1131,7 @@ func (m *Model) autoPostScopeLines(c *ui.Context, cfg store.Config) {
 	} else if len(optIn) > 0 && !cfg.HasAnyRouteAutoPostEnabled() {
 		ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostScopeRepoOn"), strings.Join(optIn, ", "))).FontSize(12).TextColor(colors.Text)
 	} else if cfg.HasAnyRouteAutoPostEnabled() {
-		ui.Text(c, m.Text("cfgAutoPostGlobalOffRules")).FontSize(12).TextColor(colors.Text)
+		ui.Text(c, m.Text("cfgAutoPostConfiguredRules")).FontSize(12).TextColor(colors.Text)
 		if len(optIn) > 0 {
 			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostRepoOverridesOn"), strings.Join(optIn, ", "))).FontSize(12).TextColor(colors.TextMuted)
 		}

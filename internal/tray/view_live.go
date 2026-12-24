@@ -122,6 +122,9 @@ func (m *Model) liveRunsPage(c *ui.Context, status api.Status, prs []engine.PRVi
 				ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(8).Children(func() {
 					if uiDisclosure(c, m.Text("liveWorkerDetails"), open).Clicked() {
 						m.SetExpanded(liveWorkerDetailsKey, !open)
+						if open {
+							m.liveFilterPR = ""
+						}
 					}
 					if pool.Limit > 0 {
 						ui.Text(c, fmt.Sprintf(m.Text("liveWorkerCount"), pool.Active, pool.Limit, pool.Waiting)).FontSize(12).TextColor(pal.TextMuted)
@@ -332,7 +335,7 @@ func (m *Model) livePRSection(c *ui.Context, livePRs []api.LivePR, prLimit int, 
 }
 
 func (m *Model) openLiveAttemptDetail(pr api.LivePR, attempts []engine.AttemptView) {
-	m.runsTab = runsQueue
+	m.runsTab, m.queueFilter = runsQueue, queueFilterAll
 	for _, a := range attempts {
 		if a.ID == pr.AttemptID {
 			m.openJob(a)
