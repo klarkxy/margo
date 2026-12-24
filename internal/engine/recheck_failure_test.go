@@ -26,13 +26,19 @@ type pushRecheckStream struct{ err error }
 func (s pushRecheckStream) Stream(_ context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
 	return func(yield func(llm.Event, error) bool) {
 		last := req.Messages[len(req.Messages)-1]
+		task := last.Parts[len(last.Parts)-1].Text
 		response := `{"findings":[]}`
-		if strings.Contains(last.Parts[len(last.Parts)-1].Text, "rechecker") {
+		switch {
+		case strings.Contains(task, "rechecker"):
 			if s.err != nil {
 				yield(llm.Event{}, s.err)
 				return
 			}
 			response = `{"rechecks":[{"id":"f2","status":"unclear"}]}`
+		case strings.Contains(task, "# Your task: survey the change"):
+			response = "1. Purpose\nSmall change.\n2. Facts\nUpdated file.\n3. Open questions\nNone."
+		case strings.Contains(task, "# Next task: plan the review"):
+			response = `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"directions":[{"name":"change","focus":"check change","questions":["ok?"]}]}`
 		}
 		if yield(llm.Event{Kind: llm.EventTextDelta, Text: response}, nil) {
 			yield(llm.Event{Kind: llm.EventDone, StopReason: "stop"}, nil)

@@ -641,8 +641,17 @@ func TestIncrementalAnchorExclusionDoesNotOverlapCompletedFile(t *testing.T) {
 			{Path: "go.sum", Lockfile: true, ExcludedReason: "lockfile"},
 		}},
 	}
-	streamer := &routeErrStreamer{handler: func(llm.Request) ([]llm.Event, error) {
-		return terminalEvents("submit_findings", `{"findings":[]}`), nil
+	streamer := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
+		last := req.Messages[len(req.Messages)-1]
+		task := last.Parts[len(last.Parts)-1].Text
+		switch {
+		case strings.Contains(task, "# Your task: survey the change"):
+			return terminalEvents("", "1. Purpose\nSmall change.\n2. Facts\na.go updated.\n3. Open questions\nNone."), nil
+		case strings.Contains(task, "# Next task: plan the review"):
+			return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"directions":[{"name":"a","focus":"check a.go","questions":["ok?"]}]}`), nil
+		default:
+			return terminalEvents("submit_findings", `{"findings":[]}`), nil
+		}
 	}}
 	res, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
 	if err != nil {

@@ -128,9 +128,21 @@ func TestMergeConflictPreventsApprovedVerdictAndAddsWarning(t *testing.T) {
 			}},
 		}}},
 	}
+	streamer := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
+		last := req.Messages[len(req.Messages)-1]
+		task := last.Parts[len(last.Parts)-1].Text
+		switch {
+		case strings.Contains(task, "# Your task: survey the change"):
+			return terminalEvents("", "1. Purpose\nSet ok.\n2. Facts\npkg/core.go adds ok.\n3. Open questions\nNone."), nil
+		case strings.Contains(task, "# Next task: plan the review"):
+			return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"Looks good.","direction":"Clean change."},"directions":[{"name":"core","focus":"check core","questions":["is ok safe?"]}]}`), nil
+		default:
+			return terminalEvents("submit_findings", `{"findings":[]}`), nil
+		}
+	}}
 	result, err := Run(context.Background(), Options{
 		Input:    input,
-		Client:   &sequenceStreamer{responses: [][]llm.Event{terminalEvents("submit_findings", `{"findings":[],"assessment":{"verdict":"approved","summary":"Looks good.","direction":"Clean change."}}`)}},
+		Client:   streamer,
 		Model:    "fake",
 		Plan:     "groups",
 		Language: "en",
@@ -140,6 +152,9 @@ func TestMergeConflictPreventsApprovedVerdictAndAddsWarning(t *testing.T) {
 	}
 	if result.Assessment == nil || result.Assessment.Verdict != sink.VerdictNeedsDecision {
 		t.Fatalf("assessment = %+v, want verdict %q", result.Assessment, sink.VerdictNeedsDecision)
+	}
+	if !strings.Contains(result.Assessment.Summary, "Looks good.") {
+		t.Fatalf("expected model approved assessment summary preserved and downgraded, got %q", result.Assessment.Summary)
 	}
 	if strings.ContainsAny(result.Warnings[0], "\r\n") {
 		t.Fatalf("warning contains unsanitized newline: %q", result.Warnings[0])

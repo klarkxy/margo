@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"iter"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -400,13 +400,25 @@ func TestConservativeFilterPropagatesCancellation(t *testing.T) {
 	defer cancel()
 
 	reviewerJSON := `{
-		"assessment": {"verdict": "changes-requested", "summary": "issues", "direction": ""},
 		"findings": [{"kind": "bug", "severity": "warning", "path": "x.go", "start_line": 1, "end_line": 1, "title": "Bug", "scenario": "s", "evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "n"}]}]
 	}`
-	stream := &cancelOnSecondCallStreamer{
-		first:  terminalEvents("", reviewerJSON),
-		cancel: cancel,
-	}
+	var filterCalled atomic.Bool
+	stream := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
+		last := req.Messages[len(req.Messages)-1]
+		task := last.Parts[len(last.Parts)-1].Text
+		switch {
+		case req.ToolChoice == llm.ToolChoiceNone:
+			filterCalled.Store(true)
+			cancel()
+			return nil, context.Canceled
+		case strings.Contains(task, "# Your task: survey the change"):
+			return terminalEvents("", "1. Purpose\nPrint.\n2. Facts\nx.go prints 1.\n3. Open questions\nNone."), nil
+		case strings.Contains(task, "# Next task: plan the review"):
+			return terminalEvents("", `{"assessment":{"verdict":"changes-requested","summary":"issues","direction":""},"directions":[{"name":"print","focus":"check x.go","questions":["any bug?"]}]}`), nil
+		default:
+			return terminalEvents("", reviewerJSON), nil
+		}
+	}}
 	_, err := Run(ctx, Options{
 		Input:       input,
 		Plan:        "groups",
@@ -414,33 +426,10 @@ func TestConservativeFilterPropagatesCancellation(t *testing.T) {
 		Model:       "fake",
 		Experiments: Experiments{ConservativeFilter: true},
 	})
+	if !filterCalled.Load() {
+		t.Fatal("expected conservative filter stage to be invoked before cancellation")
+	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected parent context.Canceled to propagate instead of fail-open success, got %v", err)
-	}
-}
-
-type cancelOnSecondCallStreamer struct {
-	mu     sync.Mutex
-	calls  int
-	first  []llm.Event
-	cancel context.CancelFunc
-}
-
-func (s *cancelOnSecondCallStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
-	s.mu.Lock()
-	s.calls++
-	call := s.calls
-	s.mu.Unlock()
-	return func(yield func(llm.Event, error) bool) {
-		if call == 1 {
-			for _, ev := range s.first {
-				if !yield(ev, nil) {
-					return
-				}
-			}
-			return
-		}
-		s.cancel()
-		yield(llm.Event{}, context.Canceled)
 	}
 }
