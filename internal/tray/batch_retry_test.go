@@ -201,7 +201,7 @@ func TestBatchRetryFilterKeepsSelectedAttempts(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := m.batchSnapshot()
-	if b.Filter.Stage != "prepare" || !slices.Equal(b.Filter.AttemptIDs, []string{"b"}) || len(b.Preview.Items) != 1 || b.Preview.Items[0].AttemptID != "b" {
+	if b.Filter.Stage != "prepare" || !slices.Equal(b.Filter.AttemptIDs, []string{"a", "b"}) || len(b.Preview.Items) != 2 || b.Selected["a"] || !b.Selected["b"] {
 		t.Fatalf("re-preview expanded selection: %+v", b)
 	}
 }

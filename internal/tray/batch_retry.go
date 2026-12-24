@@ -134,21 +134,12 @@ func (m *Model) previewBatch(ctx context.Context, f engine.BatchFilter) error {
 		return nil
 	}
 	f.AttemptIDs = slices.Clone(f.AttemptIDs)
+	var selected map[string]bool
 	if b.Preview.ID != "" && b.Progress.BatchID == "" {
-		ids, _ := b.selection()
-		if len(ids) != len(b.Preview.Items) || b.ErrorKey == "batchExpired" {
-			if len(f.AttemptIDs) > 0 {
-				ids = slices.DeleteFunc(f.AttemptIDs, func(id string) bool { return !b.Selected[id] })
-			}
-			// An empty ID filter asks the service for every match.
-			if len(ids) == 0 {
-				m.mu.Unlock()
-				return nil
-			}
-			f.AttemptIDs = ids
-		}
+		// Refresh the original scope; selection only narrows a confirmed retry.
+		selected = maps.Clone(b.Selected)
 	}
-	*b = batchRetryState{Open: true, Busy: true, Filter: f}
+	*b = batchRetryState{Open: true, Busy: true, Filter: f, Selected: selected}
 	m.mu.Unlock()
 	return m.loadBatchPreview(ctx, f)
 }
@@ -185,9 +176,10 @@ func (m *Model) loadBatchPreview(ctx context.Context, f engine.BatchFilter) erro
 		b.ErrorKey = batchErrorKey(err)
 		return err
 	}
+	selected := b.Selected
 	*b = batchRetryState{Open: b.Open, Filter: f, Preview: p, Selected: make(map[string]bool, len(p.Items))}
 	for _, item := range p.Items {
-		b.Selected[item.AttemptID] = true
+		b.Selected[item.AttemptID] = selected == nil || selected[item.AttemptID]
 	}
 	return nil
 }

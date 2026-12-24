@@ -156,6 +156,11 @@ func TestUIModelsSingleEditor(t *testing.T) {
 		if !view.HasText(m.Text("defaultModelSec")) {
 			t.Fatalf("default model page missing: %q", view.Texts())
 		}
+		if _, ok := fieldAccess(view, "model-id"); ok {
+			t.Fatal("default editor should start folded")
+		}
+		clickAccessByName(t, view, m.Text("modelChangeDefault"))
+		waitModelReady(t, m, view, "alpha")
 		field, ok := fieldAccess(view, "model-id")
 		if !ok || field.Value != "alpha-1" {
 			t.Fatalf("single model input = %+v, want alpha-1", field)
@@ -230,6 +235,7 @@ func TestUIModelsSingleEditor(t *testing.T) {
 		m, view := newModelsModel(t, cfg, f)
 		waitModelReady(t, m, view, "alpha", "beta")
 		view.Frame()
+		clickAccessByName(t, view, m.Text("modelChangeDefault"))
 
 		clickTestFieldPlaceholder(t, view, "model-id")
 		view.Key(ui.Cmd, ui.KeyA)
@@ -251,7 +257,9 @@ func TestUIModelsSingleEditor(t *testing.T) {
 		if view.HasText("unconfirmed-old") {
 			t.Fatalf("unconfirmed text still rendered: %q", view.Texts())
 		}
-		if !view.HasText("beta-1") || view.HasText("alpha-1") {
+		_, betaCandidate := view.AccessByRole(ui.RoleButton, "beta-1")
+		_, alphaCandidate := view.AccessByRole(ui.RoleButton, "alpha-1")
+		if !betaCandidate || alphaCandidate {
 			t.Fatalf("candidates should follow the new source: %q", view.Texts())
 		}
 		if err := view.Click("beta-1"); err != nil {
@@ -261,6 +269,7 @@ func TestUIModelsSingleEditor(t *testing.T) {
 		if m.cfgForm.Model != "beta/beta-1" {
 			t.Fatalf("candidate choice = %q, want beta/beta-1", m.cfgForm.Model)
 		}
+		clickAccessByName(t, view, m.Text("modelChangeDefault"))
 		clickTestFieldPlaceholder(t, view, "model-id")
 		view.Key(ui.Cmd, ui.KeyA)
 		view.Type("throwaway")
@@ -340,6 +349,8 @@ func TestUIModelsSingleEditor(t *testing.T) {
 		m, view := newModelsModel(t, cfg, f)
 		waitModelReady(t, m, view, "alpha")
 		view.Frame()
+		clickAccessByName(t, view, m.Text("modelChangeDefault"))
+		waitModelReady(t, m, view, "alpha")
 		notice := ""
 		for _, text := range view.Texts() {
 			if strings.Contains(text, "legacy/team/model-v1") && strings.Contains(text, "legacy") {
@@ -377,6 +388,7 @@ func TestUIModelsSingleEditor(t *testing.T) {
 		m, view := newModelsModel(t, cfg, f)
 		waitModelReady(t, m, view, "magpie")
 		view.Frame()
+		clickAccessByName(t, view, m.Text("modelChangeDefault"))
 		if field, _ := fieldAccess(view, "model-id"); field.Value != "model-a" {
 			t.Fatalf("magpie default input = %q", field.Value)
 		}
@@ -429,6 +441,7 @@ func TestUIModelsSingleEditor(t *testing.T) {
 		if strings.Contains(strings.Join(view.Texts(), " | "), secret) {
 			t.Fatalf("secret appeared in Texts: %q", view.Texts())
 		}
+		clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
 		if err := view.Click(m.Text("probe")); err != nil {
 			t.Fatalf("click probe: %v; texts=%q", err, view.Texts())
 		}
@@ -492,6 +505,7 @@ func TestUIModelsSingleEditor(t *testing.T) {
 		m.syncConfigFormUI()
 		view := ui.NewTester(m.View, 1180, 1200)
 		view.Frame()
+		clickAccessByName(t, view, m.Text("modelChangeDefault"))
 		select {
 		case <-client.started:
 		case <-time.After(2 * time.Second):
@@ -590,6 +604,7 @@ func TestUIModelsSingleEditor(t *testing.T) {
 			view.ClickAt(target.Bounds.X+target.Bounds.W/2, target.Bounds.Y+target.Bounds.H/2)
 			view.Frame()
 		}
+		clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
 		clickProtocolChoice("anthropic")
 		if got := m.getModelProtocolOverride("openai/model-a", "model-a"); got != llm.ProtocolAnthropic {
 			t.Fatalf("model protocol override = %q, want anthropic", got)
@@ -807,6 +822,7 @@ func TestUIModelsEditorResetsOnConfigLifecycle(t *testing.T) {
 		m, view := newModelsModel(t, cfg, f)
 		waitModelReady(t, m, view, "alpha", "beta")
 		view.Frame()
+		clickAccessByName(t, view, m.Text("modelChangeDefault"))
 		chooseModelSource(t, view, m.Text("modelProvider"), "beta")
 		view.Frame()
 		waitModelReady(t, m, view, "beta")
@@ -877,6 +893,7 @@ func TestUIModelsEditorResetsOnConfigLifecycle(t *testing.T) {
 		if m.modelTab != modelsProviders {
 			t.Fatalf("provider tab = %d", m.modelTab)
 		}
+		clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
 		clickTestFieldPlaceholder(t, view, "model-id")
 		view.Key(ui.Cmd, ui.KeyA)
 		view.Type("unconfirmed-provider-model")
@@ -910,6 +927,7 @@ func TestUIModelsEditorResetsOnConfigLifecycle(t *testing.T) {
 		m, view := newModelsModel(t, cfg, f)
 		waitModelReady(t, m, view, "alpha")
 		view.Frame()
+		clickAccessByName(t, view, m.Text("modelChangeDefault"))
 		clickTestFieldPlaceholder(t, view, "model-id")
 		view.Key(ui.Cmd, ui.KeyA)
 		view.Type("tab-draft")
@@ -947,6 +965,8 @@ func TestUIModelsLocalMagpieInvalidCandidateFix(t *testing.T) {
 	m, view := newModelsModel(t, cfg, f)
 	waitModelReady(t, m, view, "magpie")
 	view.Frame()
+	clickAccessByName(t, view, m.Text("modelChangeDefault"))
+	waitModelReady(t, m, view, "magpie")
 	fixed := "magpie/legacy/team/model-v1"
 	label := strings.Replace(m.Text("fixModelSelection"), "%s", fixed, 1)
 	if err := view.Click(label); err != nil {

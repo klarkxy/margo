@@ -120,11 +120,11 @@ func (m *Model) queuePRCardWithDrafts(c *ui.Context, view engine.PRView, canInsp
 }
 
 func (m *Model) queueRetryButtons(c *ui.Context, repo string, number int, id string) {
-	if uiButtonSmall(c, m.Text("jobRetryShort"), btnQuiet).Tooltip(m.Text("jobRetryOriginal")).Shrink(0).Clicked() {
+	if uiButtonSmall(c, m.Text("jobRetryShort"), btnQuiet).Tooltip(m.Text("auditRetryOverridesHint")).Shrink(0).Clicked() {
 		m.runRetry(repo, number, id)
 	}
-	if uiButtonSmall(c, m.Text("jobRerunShort"), btnQuiet).Tooltip(m.Text("jobRerunCurrent")).Shrink(0).Clicked() {
-		m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
+	if uiButtonSmall(c, m.Text("jobRerunShort"), btnQuiet).Tooltip(m.Text("auditRetryCurrentHint")).Shrink(0).Clicked() {
+		m.runRetryWithCurrentSettings(repo, number, id)
 	}
 }
 

@@ -332,15 +332,11 @@ func TestUIBaselineFixtures(t *testing.T) {
 			}
 			for _, size := range baselineSizes {
 				v := baselineFrame(t, m, lang, "discovery", size, nil)
-				excluded := fmt.Sprintf(m.Text("discoverySkipSummary"), 36, 16, 20)
-				if size.w < inventoryCompactWidth {
-					excluded = fmt.Sprintf(m.Text("overviewSkipped"), 16, 20)
-				}
 				for _, want := range []string{
 					m.Text("discoveryKnown") + " 58",
 					m.Text("discoveryWatched") + " 22",
 					m.Text("discoveryIssues") + " 0",
-					excluded,
+					m.Text("discoveryExcluded") + " 36",
 					fmt.Sprintf(m.Text("legacyNoticesFold"), 2),
 					overrides,
 				} {
@@ -455,7 +451,7 @@ func TestUIBaselineFixtures(t *testing.T) {
 			t.Fatal(err)
 		}
 		baselineSettle(t, m, v, func(v *ui.Tester) bool {
-			return v.HasText("preview") && v.HasText(m.Text("cancel"))
+			return v.HasText(m.Text("publishReconcileHint")) && v.HasText(m.Text("previousSubmissionContent")) && v.HasText(m.Text("cancel"))
 		})
 		if !v.HasText(m.Text("reconcileDraft")) || !v.HasText(m.Text("cancel")) {
 			t.Fatalf("reconciliation dialog lost its actions: %q", v.Texts())
@@ -478,10 +474,11 @@ func TestUIBaselineFixtures(t *testing.T) {
 		for _, lang := range baselineLanguages {
 			clean, _ := baselineSettings(t, lang, false)
 			broken, _ := baselineSettings(t, lang, true)
-			notice := broken.invalidModelSelectionNotice()
-			if notice == "" {
+			broken.setModelSection(modelsDefault)
+			if broken.invalidModelSelectionNotice() == "" {
 				t.Fatalf("%s broken configuration reported no invalid model selection", lang)
 			}
+			notice := broken.Text("modelDefaultInvalid")
 			for _, size := range baselineSizes {
 				v := baselineFrame(t, clean, lang, "settings-clean", size, baselineSettingsReady(clean))
 				if clean.invalidModelSelectionNotice() != "" || v.HasText(notice) {

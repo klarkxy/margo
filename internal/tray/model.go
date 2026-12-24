@@ -362,6 +362,7 @@ type Model struct {
 	wbMode                int
 	inboxKindFilter       AttentionKind
 	queueFilter           int
+	runsPRTarget          *notificationDetail // Explicit Runs overview, independent of the selected queue row.
 	runPage               runHistoryPage
 	compactDetail         bool
 	dismissedReceipt      string
@@ -1138,6 +1139,7 @@ func (m *Model) Select(repo string, number int) {
 	m.SelectedRepo = strings.ToLower(repo)
 	m.SelectedNumber = number
 	m.notification = nil
+	m.runsPRTarget = nil
 }
 
 func (m *Model) Selection() (string, int) {
@@ -1268,6 +1270,16 @@ func retryReviewParams(attempt engine.AttemptView) state.ReviewParams {
 }
 
 func (m *Model) Retry(ctx context.Context, repo string, number int, expectedID string) error {
+	return m.retryFailedReview(ctx, repo, number, expectedID, false)
+}
+
+func (m *Model) runRetryWithCurrentSettings(repo string, number int, expectedID string) {
+	m.Run(func(ctx context.Context) error {
+		return m.retryFailedReview(ctx, repo, number, expectedID, true)
+	})
+}
+
+func (m *Model) retryFailedReview(ctx context.Context, repo string, number int, expectedID string, currentSettings bool) error {
 	m.beginAction()
 	prs, err := m.client.PRs(ctx)
 	if err != nil {
@@ -1281,7 +1293,11 @@ func (m *Model) Retry(ctx context.Context, repo string, number int, expectedID s
 		if !canRetryPR(view) || (expectedID != "" && last.ID != expectedID) {
 			break
 		}
-		_, _, err := m.client.RequestReview(ctx, view.Key.String(), retryReviewParams(*last), "tray")
+		params := state.ReviewParams{}
+		if !currentSettings {
+			params = retryReviewParams(*last)
+		}
+		_, _, err := m.client.RequestReview(ctx, view.Key.String(), params, "tray")
 		return m.record(err)
 	}
 	return m.record(errors.New(m.Text("retryNoLongerAvailable")))

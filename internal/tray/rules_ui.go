@@ -305,7 +305,7 @@ func (m *Model) ruleLiveHitCounts() (hits, ruleUnknown []int, unmatched, unknown
 	return nil, nil, 0, 0, false, previewErr
 }
 
-func (m *Model) renderRuleConditionChips(c *ui.Context, pal palette, route store.RouteConfig) {
+func (m *Model) renderRuleConditionChips(c *ui.Context, pal palette, route store.RouteConfig, rowIndex ...int) {
 	ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 		for _, w := range route.Who {
 			uiBadge(c, m.Text("ruleWhoLabel")+": "+m.ruleWhoTokenLabel(w), toneInfo)
@@ -320,6 +320,26 @@ func (m *Model) renderRuleConditionChips(c *ui.Context, pal palette, route store
 		for _, a := range route.Authors {
 			uiBadge(c, m.localizedAuthorToken(a), toneNeutral)
 		}
+	})
+	if route.Action == store.RouteActionReview && route.AutoPost == nil {
+		ui.Text(c, m.Text("rulePostInherits")).FontSize(12).TextColor(pal.TextMuted)
+	}
+	if route.Model == "" && route.Intensity == "" && route.Effort == "" && route.Plan == "" && route.Timeout == "" {
+		return
+	}
+	index := 0
+	if len(rowIndex) > 0 {
+		index = rowIndex[0]
+	}
+	key := fmt.Sprintf("rule-card:overrides:%d", index)
+	open := m.IsExpanded(key)
+	if uiDisclosure(c, m.Text("ruleModelOptions"), open).Key(key).Label(fmt.Sprintf("%s #%d", m.Text("ruleModelOptions"), index+1)).Clicked() {
+		m.SetExpanded(key, !open)
+	}
+	if !open {
+		return
+	}
+	ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 		if route.Model != "" {
 			uiBadge(c, m.Text("runPreviewModel")+": "+route.Model, toneAccent)
 		}
@@ -354,7 +374,7 @@ func (m *Model) ruleActionAndAutoPostEditor(c *ui.Context, pal palette, keyPrefi
 	prevAct := actIdx
 	ui.Column(c).FillWidth().Gap(4).Children(func() {
 		ui.Text(c, m.Text("ruleActionLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
-		uiSegmented(c, &actIdx, []string{m.Text("ruleActionReview"), m.Text("ruleActionSkip"), m.Text("ruleActionModelOnly")}, keyPrefix+":action")
+		uiSegmentedCompact(c, &actIdx, []string{m.Text("ruleActionReview"), m.Text("ruleActionSkip"), m.Text("ruleActionModelOnly")}, keyPrefix+":action")
 	})
 	if actIdx != prevAct {
 		*action = actions[actIdx]
@@ -364,7 +384,9 @@ func (m *Model) ruleActionAndAutoPostEditor(c *ui.Context, pal palette, keyPrefi
 		changed()
 	}
 
-	if *action != store.RouteActionSkip {
+	if *action == store.RouteActionSkip {
+		ui.Text(c, m.Text("ruleSkipOutcome")).FillWidth().FontSize(12).TextColor(pal.TextMuted)
+	} else {
 		apIdx := 0
 		if *autoPost != nil {
 			if **autoPost {
@@ -376,7 +398,7 @@ func (m *Model) ruleActionAndAutoPostEditor(c *ui.Context, pal palette, keyPrefi
 		prevAP := apIdx
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
 			ui.Text(c, m.Text("ruleAutoPostLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
-			uiSegmented(c, &apIdx, []string{m.Text("ruleAutoPostFollow"), m.Text("ruleAutoPostOff"), m.Text("ruleAutoPostOn")}, keyPrefix+":autopost")
+			uiSegmentedCompact(c, &apIdx, []string{m.Text("ruleAutoPostFollow"), m.Text("ruleAutoPostOff"), m.Text("ruleAutoPostOn")}, keyPrefix+":autopost")
 		})
 		if apIdx != prevAP {
 			switch apIdx {
@@ -391,6 +413,11 @@ func (m *Model) ruleActionAndAutoPostEditor(c *ui.Context, pal palette, keyPrefi
 			}
 			changed()
 		}
+		outcome := []string{"rulePostInherits", "rulePostLocalOutcome", "repoPostConditions"}[apIdx]
+		if *action == "" {
+			ui.Text(c, m.Text("ruleOverrideOutcome")).FillWidth().FontSize(12).TextColor(pal.TextMuted)
+		}
+		ui.Text(c, m.Text(outcome)).FillWidth().FontSize(12).TextColor(pal.TextMuted)
 	}
 }
 

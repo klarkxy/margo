@@ -124,6 +124,10 @@ func TestUIUsageCoverageAndJump(t *testing.T) {
 		ByRepo: []api.RepoMetrics{
 			{Repo: longRepo, Runs: 5, UsageRuns: 3, Usage: usage, AvgDuration: 12.5},
 			{Repo: "acme/short", Runs: 3, UsageRuns: 0},
+			{Repo: "acme/third", Runs: 1},
+			{Repo: "acme/fourth", Runs: 1},
+			{Repo: "acme/fifth", Runs: 1},
+			{Repo: "acme/sixth", Runs: 1},
 		},
 		Recent: []api.RunMetric{
 			{AttemptID: "run-1", Repo: longRepo, Number: 1, Model: longModel, Status: "done", DurationSec: 12.5, Usage: usage, HasUsage: true, CacheHitRate: 150000.0 / 210000.0, OutputTokSec: 32},
@@ -185,7 +189,7 @@ func TestUIUsageCoverageAndJump(t *testing.T) {
 	view := ui.NewTester(m.View, 1180, 760)
 	view.Frame()
 
-	labels := []string{m.Text("uTotalTokens"), m.Text("uCacheRate"), m.Text("uAvgSpeed"), m.Text("uSuccessRate")}
+	labels := []string{m.Text("uTotalTokens"), m.Text("uFinishedAttempts"), m.Text("uSuccessRate")}
 	wideRects := make([]ui.Rect, len(labels))
 	for i, label := range labels {
 		r, ok := view.Find(label)
@@ -196,7 +200,7 @@ func TestUIUsageCoverageAndJump(t *testing.T) {
 	}
 	for i := 1; i < len(wideRects); i++ {
 		if wideRects[i].X <= wideRects[i-1].X {
-			t.Fatalf("wide summary band should lay out four columns: %+v", wideRects)
+			t.Fatalf("wide summary band should lay out three columns: %+v", wideRects)
 		}
 		if d := wideRects[i].Y - wideRects[0].Y; d < -1 || d > 1 {
 			t.Fatalf("wide summary band columns share one row: %+v", wideRects)
@@ -212,6 +216,14 @@ func TestUIUsageCoverageAndJump(t *testing.T) {
 		t.Fatalf("360 summary columns = %d, want 1", got)
 	}
 
+	// Diagnostics are collapsed, while repository usage is visible.
+	if view.HasText(m.Text("uAvgSpeed")) || view.HasText(m.Text("uByModel")) || !view.HasText(m.Text("uRepoRanking")) {
+		t.Fatalf("unexpected default usage sections: %q", view.Texts())
+	}
+	if err := view.Click(m.Text("uUsageDetails")); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
 	// Content outside charts must expose every KPI value, its unit and denominator.
 	for _, want := range []string{
 		formatTokens(usage.Total()),
@@ -307,6 +319,20 @@ func TestUIUsageCoverageAndJump(t *testing.T) {
 	}
 	if !fullName {
 		t.Fatal("long model name does not expose its full text")
+	}
+	// The repository ranking is above diagnostics; start at the top again.
+	view = ui.NewTester(m.View, 1180, 760)
+	view.Frame()
+	if view.HasText("acme/sixth") {
+		t.Fatal("repository ranking should reveal only the top five by default")
+	}
+	allRepos := fmt.Sprintf(m.Text("uAllRepos"), 6)
+	if err := view.Click(allRepos); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	if !view.HasText("acme/sixth") {
+		t.Fatal("expanded repository ranking omitted the sixth entry")
 	}
 	revealTelemetryLabel(t, view, longRepo, 1180, 760)
 	repoButton, ok := view.AccessByRole(ui.RoleButton, longRepo)

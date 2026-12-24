@@ -401,9 +401,10 @@ func TestUIDefaultsPreviewOptIn(t *testing.T) {
 
 	t.Run("scheduling order usage effective value and unit", func(t *testing.T) {
 		cfg := store.DefaultConfig()
-		cfg.Watch.Limits.PerHour = 10
-		cfg.Watch.Limits.PerDay = 50
-		cfg.Watch.Limits.TokensPerDay = 2_000_000
+		cfg.Watch.Limits.PerHour = 20
+		cfg.Watch.Limits.PerDay = 100
+		cfg.Watch.Limits.TokensPerDay = 5_000_000
+		cfg.Watch.JobTimeout = "45m"
 		m, f := phaseBFixture(t, cfg)
 		f.status.Watch.Hour, f.status.Watch.HourLimit = 5, 20
 		f.status.Watch.Day, f.status.Watch.DayLimit = 32, 100
@@ -412,11 +413,29 @@ func TestUIDefaultsPreviewOptIn(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.SetConfigSubPage(ConfigSubPolling)
-		m.advPollingOpen = true
 		v := ui.NewTester(m.View, 1164, 2200)
 		v.Frame()
+		for _, key := range []string{"qInterval", "qJobTimeout", "cfgWorkerConcurrency"} {
+			if v.HasText(m.Text(key)) {
+				t.Fatalf("advanced scheduling field %s was shown before opening Advanced", key)
+			}
+		}
+		if v.HasText(fmt.Sprintf(m.Text("limitCandidate"), 20)) || v.HasText(fmt.Sprintf(m.Text("tokenCandidate"), "5M")) {
+			t.Fatal("unchanged quotas reported a pending value")
+		}
+		editLimit(t, v, m.Text("quotaHour"), "10")
+		editLimit(t, v, m.Text("quotaDay"), "50")
+		editLimit(t, v, m.Text("quotaTokensDay"), "2M")
+		checkDraftFields(t, m, "watch.limits.per_day", "watch.limits.per_hour", "watch.limits.tokens_per_day")
+		if f.saveCalls != 0 {
+			t.Fatal("editing quotas saved the draft")
+		}
+		if err := v.Click(m.Text("advancedToggle")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
 		texts := v.Texts()
-		order := []string{"cfgConcurrency", "cfgWorkerConcurrency", "cfgWaitForChecks", "qInterval", "qDebounce", "qJobTimeout", "quotaHour", "quotaDay", "quotaTokensDay"}
+		order := []string{"cfgWaitForChecks", "cfgConcurrency", "qDebounce", "limitQuotaGroup", "quotaHour", "quotaDay", "quotaTokensDay", "qInterval", "qJobTimeout", "cfgWorkerConcurrency"}
 		prev := -1
 		for _, key := range order {
 			idx := exactTextIndex(texts, m.Text(key))

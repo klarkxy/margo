@@ -56,6 +56,7 @@ func (m *Model) returnToList() {
 	m.setManualReviewOpen(false)
 	m.mu.Lock()
 	m.notification = nil
+	m.runsPRTarget = nil
 	m.mu.Unlock()
 }
 
@@ -84,7 +85,7 @@ func (m *Model) workbenchTabs(c *ui.Context, count int) {
 			m.Text("wbModePRs"),
 		}, "inbox-sections")
 		ui.Spacer(c)
-		if uiButtonStyled(c, m.Text("customLinkToggle"), btnSecondary, buttonPadX, 3.5, 12).Shrink(0).
+		if uiButtonStyled(c, m.Text("customLinkToggle"), btnPrimary, buttonPadX, 3.5, 12).Shrink(0).
 			Disabled(m.suspendedInput != nil && m.manualEnqueueBusy()).Clicked() {
 			m.setManualReviewOpen(true)
 			c.Invalidate()
@@ -126,7 +127,7 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 				if m.WBMode() == wbModeInbox && len(attention) == 0 && guide == nil {
 					msg, state := m.emptyReviewMessage(groups)
 					mode := m.WBMode()
-					ui.Column(c).FillWidth().Padding(20, 24).Gap(10).Children(func() {
+					ui.Column(c).FillWidth().Grow(1).MinHeight(0).Padding(12, 14).Gap(12).Children(func() {
 						m.workbenchTabs(c, len(attention))
 						if m.WBMode() != mode {
 							return
@@ -230,12 +231,16 @@ func (m *Model) emptyReview(c *ui.Context, msg string, state emptyReviewState) {
 			title = m.Text(state.offlineLabel)
 		}
 	}
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Padding(22).Gap(18).
+	gap, pad := float32(20), float32(24)
+	if width < compactWidth {
+		gap, pad = 12, 14
+	}
+	ui.Row(c).FillWidth().MaxWidth(820).AlignItems(ui.Center).Padding(pad).Gap(gap).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).Children(func() {
 		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(14).Children(func() {
-			ui.Text(c, title).FontSize(15).Bold().TextColor(pal.Text)
+			ui.Text(c, title).FontSize(20).Bold().TextColor(pal.Text)
 			switch msg {
 			case "empty":
 				ui.Text(c, m.Text("emptyHint")).FontSize(13).TextColor(pal.TextMuted)
@@ -243,7 +248,6 @@ func (m *Model) emptyReview(c *ui.Context, msg string, state emptyReviewState) {
 					if uiButton(c, m.Text("customLinkToggle"), btnPrimary).Clicked() {
 						m.setManualReviewOpen(true)
 					}
-					m.setupLinks(c)
 					m.setupReopenLink(c)
 				})
 			case "noMatches":
@@ -256,7 +260,7 @@ func (m *Model) emptyReview(c *ui.Context, msg string, state emptyReviewState) {
 					ui.Text(c, state.accessRepo).FontSize(13).Bold().TextColor(pal.Text)
 				}
 				ui.Text(c, m.Text("accessBlockedHint")).FontSize(13).TextColor(pal.TextMuted)
-				if uiButton(c, m.Text("openRepoAction"), btnSecondary).AlignSelf(ui.Start).Clicked() {
+				if uiButton(c, m.Text("openRepoAction"), btnPrimary).AlignSelf(ui.Start).Clicked() {
 					m.openRepoList(state.accessRepo)
 				}
 			case "inboxEmpty":
@@ -278,21 +282,12 @@ func (m *Model) emptyReview(c *ui.Context, msg string, state emptyReviewState) {
 				}
 			}
 		})
-		if width >= 930 && width-m.workbenchSidebarWidth(width) > 615 {
+		if (msg == "empty" || msg == "inboxEmpty") && width >= 930 && width-m.workbenchSidebarWidth(width) > 615 {
 			if img := margoArtwork(); img != nil {
 				ui.Image(c, img).Size(202, 187).Shrink(0)
 			}
 		}
 	})
-}
-
-func (m *Model) setupLinks(c *ui.Context) {
-	if uiButtonSmall(c, m.Text("navRepos"), btnSecondary).Clicked() {
-		m.openRepoList("")
-	}
-	if uiButtonSmall(c, m.Text("subModel"), btnSecondary).Clicked() {
-		m.JumpToModelSettings()
-	}
 }
 
 func (m *Model) setupReopenLink(c *ui.Context) {
@@ -403,10 +398,8 @@ func (m *Model) manualReview(c *ui.Context) {
 									m.enqueueFormError = nil
 									armedNow = true
 								}
-								if uiButtonSmall(c, m.Text("navRuns"), btnSecondary).Clicked() {
-									m.queueFilter = queueFilterAll
-									m.setManualReviewOpen(false)
-									m.navigate(navRuns)
+								if accepted, err := state.ParsePRKey(target); err == nil && uiButtonSmall(c, m.Text("auditOpenAcceptedPR"), btnSecondary).Clicked() {
+									m.openRunsPR(accepted)
 									c.Invalidate()
 								}
 							})

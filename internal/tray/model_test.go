@@ -3574,11 +3574,12 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 	}
 
 	pollView := ui.NewTester(m.View, 1180, 900)
-	for _, activeLbl := range []string{"2m", "3"} {
-		if err := pollView.Click(activeLbl); err != nil {
-			t.Fatalf("click active %q: %v", activeLbl, err)
-		}
+	if err := pollView.Click(m.Text("advancedToggle")); err != nil {
+		t.Fatal(err)
 	}
+	chooseLimit(t, pollView, m.Text("qInterval"), m.Text("limitFollowDefault"))
+	chooseLimit(t, pollView, m.Text("qJobTimeout"), m.Text("limitCustomValue"))
+	chooseLimit(t, pollView, m.Text("quotaHour"), m.Text("limitFollowDefault"))
 	if m.cfgForm.WatchInterval != "" || m.cfgForm.WatchTimeout != "45m0s" || m.cfgForm.LimitPerHour != "" {
 		t.Fatalf("clicking active options mutated form: interval=%q timeout=%q hour=%q", m.cfgForm.WatchInterval, m.cfgForm.WatchTimeout, m.cfgForm.LimitPerHour)
 	}
@@ -3586,9 +3587,7 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 		t.Fatalf("clicking active options triggered save: dirty=%v saveCalls=%d", m.cfgDirty, f.saveCalls)
 	}
 
-	if err := pollView.Click("10"); err != nil {
-		t.Fatalf("click new hourly quota: %v", err)
-	}
+	editLimit(t, pollView, m.Text("quotaHour"), "10")
 	clickConfigApply(t, m, pollView)
 	select {
 	case <-redraw:
@@ -3622,9 +3621,7 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 		}
 	}
 	offlinePollView := ui.NewTester(mOffline.View, 1180, 900)
-	if err := offlinePollView.Click("3m"); err != nil {
-		t.Fatalf("click watch.debounce 3m: %v", err)
-	}
+	editLimit(t, offlinePollView, mOffline.Text("qDebounce"), "3m")
 	clickConfigApply(t, mOffline, offlinePollView)
 	select {
 	case <-offlineRedraw:
@@ -3692,6 +3689,13 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 	m.SetConfigSubPage(ConfigSubUI)
 	onlineView.Frame()
 	wantVer := fmt.Sprintf("0.2.0 · API v%d", api.APIVersion)
+	if onlineView.HasText(wantVer) {
+		t.Fatal("service version should be behind Diagnostics")
+	}
+	if err := onlineView.Click(m.Text("limitDiagnostics")); err != nil {
+		t.Fatal(err)
+	}
+	onlineView.Frame()
 	if !onlineView.HasText(wantVer) {
 		t.Fatalf("online ConfigSubUI missing service version: %v", onlineView.Texts())
 	}

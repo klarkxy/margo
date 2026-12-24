@@ -1078,13 +1078,17 @@ func (m *Model) warningsBanner(c *ui.Context, warnings []shellWarning) {
 func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, attention []Attention, drafts []store.DraftSummary, guide *firstRunGuide) []RepoGroup {
 	pal := pal(c)
 	var filtered []RepoGroup
+	pad := float32(20)
+	if width, _ := c.Size(); width < compactWidth {
+		pad = 14
+	}
 
 	ui.Column(c).
 		Fill().
 		BorderWidth(0, 1, 0, 0).
 		BorderColor(pal.Border).
-		Padding(20, 24).
-		Gap(10).
+		Padding(12, pad).
+		Gap(12).
 		Children(func() {
 			m.workbenchTabs(c, len(attention))
 			if m.WBMode() == wbModeInbox {
@@ -1130,14 +1134,16 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 			}
 			selRepo, selNum := m.listSelection(filtered)
 
-			if len(allGroups) == 0 {
-				m.sidebarEmpty(c, m.Text("empty"))
-				return
-			}
 			if len(filtered) == 0 {
-				m.sidebarEmpty(c, m.Text("noMatches"))
-				if width, _ := c.Size(); width < compactWidth && uiButtonSmall(c, m.Text("clearFilters"), btnSecondary).Clicked() {
-					m.searchQuery, m.filterTab = "", 0
+				if width, _ := c.Size(); width < compactWidth {
+					msg, state := m.emptyReviewMessage(allGroups)
+					ui.Scroll(c).Grow(1).MinHeight(0).Key("empty-pr-list").Children(func() {
+						m.emptyReview(c, msg, state)
+					})
+				} else if len(allGroups) == 0 {
+					m.sidebarEmpty(c, m.Text("empty"))
+				} else {
+					m.sidebarEmpty(c, m.Text("noMatches"))
 				}
 				return
 			}
@@ -1460,8 +1466,9 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 			current = append(current, pr)
 		}
 	}
+	previousFilter := m.queueFilter
 	section := 0
-	if m.queueFilter == queueFilterHistory || len(current) == 0 && len(attempts) > 0 && m.queueFilter == queueFilterAll {
+	if m.queueFilter == queueFilterHistory || len(current) == 0 && len(attempts) > 0 && m.queueFilter == queueFilterAll && m.runsOverviewTarget() == nil {
 		section = 1
 	}
 	uiSegmentedCompact(c, &section, []string{
@@ -1490,8 +1497,8 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 	selectedKey := ""
 	if target != nil {
 		selectedKey = prKeyForParts(target.repo, target.number)
-	} else if item, _ := selectedItem(m, allGroups); item.Repo != "" {
-		selectedKey = prKeyForParts(item.Repo, item.Number)
+	} else if repo, number := m.Selection(); repo != "" {
+		selectedKey = prKeyForParts(repo, number)
 	}
 	if section == 1 {
 		m.historyNavigation(c, page, attempts)
@@ -1529,6 +1536,11 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 			}
 		})
 	})
+	if previousFilter != m.queueFilter {
+		m.mu.Lock()
+		m.runsPRTarget = nil
+		m.mu.Unlock()
+	}
 }
 
 func (m *Model) searchBox(c *ui.Context, query *string, hint string, clearLabel ...string) {

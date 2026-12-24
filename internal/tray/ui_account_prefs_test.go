@@ -496,6 +496,14 @@ func TestUIAccountGeneralPrefs(t *testing.T) {
 		before(t, view, theme, language)
 		before(t, view, language, notifications)
 		before(t, view, notifications, reopen)
+		before(t, view, reopen, m.Text("limitDiagnostics"))
+		if view.HasText(keep) {
+			t.Fatal("diagnostics were expanded by default")
+		}
+		if err := view.Click(m.Text("limitDiagnostics")); err != nil {
+			t.Fatal(err)
+		}
+		view.Frame()
 		before(t, view, reopen, keep)
 		before(t, view, keep, cfgPath)
 		before(t, view, cfgPath, service)

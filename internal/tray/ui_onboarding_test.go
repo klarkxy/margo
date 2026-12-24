@@ -56,6 +56,31 @@ func clickButtonBelow(t *testing.T, v *ui.Tester, name string, minY float32) {
 	t.Fatalf("button %q below y=%v missing: %q", name, minY, v.Texts())
 }
 
+func TestCompactAllPRsEmptyStatesOfferNextAction(t *testing.T) {
+	for _, lang := range []string{"zh", "en", "ja"} {
+		t.Run(lang, func(t *testing.T) {
+			m, _ := onboardingModel(t, lang, func(f *fakeClient) {
+				f.prs = []engine.PRView{testPRView("o/r", 42)}
+			})
+			m.setup.progress.Hidden = true
+			m.SetWBMode(wbModePRs)
+			m.searchQuery = "no-match"
+			v := ui.NewTester(m.View, 360, 550)
+			v.Frame()
+			if !v.HasText(m.Text("noMatchesHint")) {
+				t.Fatalf("missing next step: %q", v.Texts())
+			}
+			if err := v.Click(m.Text("clearFilters")); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			if m.searchQuery != "" || v.HasText(m.Text("noMatchesHint")) {
+				t.Fatalf("filters did not clear: %q", v.Texts())
+			}
+		})
+	}
+}
+
 func TestUIOnboardingSingleSurface(t *testing.T) {
 	t.Run("fresh install renders one guide and can exit", func(t *testing.T) {
 		m, f := onboardingModel(t, "zh", nil)
@@ -147,6 +172,8 @@ func TestUIOnboardingSingleSurface(t *testing.T) {
 		if m.enqueueAdvOpen {
 			t.Fatal("manual review editor did not close")
 		}
+		m.navigate(navReviews)
+		v.Frame()
 		clickSetup(t, m, v, "setupReopen")
 		if m.setupGuide() == nil || exactTextCount(v.Texts(), m.Text("setupTitle")) != 1 {
 			t.Fatalf("explicit reopen did not show the guide: %q", v.Texts())

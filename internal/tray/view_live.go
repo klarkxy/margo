@@ -116,9 +116,24 @@ func (m *Model) liveRunsPage(c *ui.Context, status api.Status, prs []engine.PRVi
 				} else if freshness.err != nil {
 					ui.Text(c, firstLine(freshness.err.Error())).FontSize(12).TextColor(pal.Danger)
 				}
-				m.liveCapacityRow(c, prRunning, prLimit, prReady, pool)
+				m.livePRCapacity(c, prRunning, prLimit, prReady)
 				m.livePRSection(c, livePRs, prLimit, attempts)
-				m.liveWorkersSection(c, snap.Workers, stream.workerID)
+				open := m.IsExpanded(liveWorkerDetailsKey)
+				ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(8).Children(func() {
+					if uiDisclosure(c, m.Text("liveWorkerDetails"), open).Clicked() {
+						m.SetExpanded(liveWorkerDetailsKey, !open)
+						if open {
+							m.liveFilterPR = ""
+						}
+					}
+					if pool.Limit > 0 {
+						ui.Text(c, fmt.Sprintf(m.Text("liveWorkerCount"), pool.Active, pool.Limit, pool.Waiting)).FontSize(12).TextColor(pal.TextMuted)
+					}
+				})
+				if open {
+					m.liveWorkerCapacity(c, pool)
+					m.liveWorkersSection(c, snap.Workers, stream.workerID)
+				}
 			})
 		})
 	}
@@ -160,94 +175,90 @@ func (m *Model) liveRunsPage(c *ui.Context, status api.Status, prs []engine.PRVi
 	})
 }
 
-func (m *Model) liveCapacityRow(c *ui.Context, prRunning, prLimit, prReady int, pool review.PoolSnapshot) {
+func (m *Model) livePRCapacity(c *ui.Context, prRunning, prLimit, prReady int) {
 	pal := pal(c)
 	prRatio := float32(0)
 	if prLimit > 0 {
 		prRatio = float32(prRunning) / float32(prLimit)
 	}
+	ui.Column(c).FillWidth().
+		Padding(14, 16, 14, 16).
+		Gap(8).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawPanel(p, r, pal.Surface, pal.Border)
+		}).
+		Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, m.Text("livePRLimitTitle")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				ui.Spacer(c)
+				if uiButtonSmall(c, m.Text("navConfig"), btnQuiet).Clicked() {
+					m.JumpToLimits()
+				}
+			})
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Text(c, fmt.Sprintf("%d/%d", prRunning, prLimit)).FontSize(22).Bold().TextColor(pal.Text).
+					ContentTransition(ui.ContentTransition{Numeric: true})
+				uiMeter(c, prRatio, 100, 6)
+			})
+			ui.Text(c, fmt.Sprintf(m.Text("livePRLimitSub"), prReady)).FontSize(12).TextColor(pal.TextDim)
+		})
+}
+
+const liveWorkerDetailsKey = "live:worker-details"
+
+func (m *Model) liveWorkerCapacity(c *ui.Context, pool review.PoolSnapshot) {
+	pal := pal(c)
 	workerRatio := float32(0)
 	if pool.Limit > 0 {
 		workerRatio = float32(pool.Active) / float32(pool.Limit)
 	}
-	ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Stretch).Children(func() {
-		// PR concurrency card
-		ui.Column(c).
-			Grow(1).
-			Basis(0).
-			MinWidth(260).
-			Padding(14, 16, 14, 16).
-			Gap(8).
-			Draw(func(p *ui.Painter, r ui.Rect) {
-				drawPanel(p, r, pal.Surface, pal.Border)
-			}).
-			Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, m.Text("livePRLimitTitle")).FontSize(12).Bold().TextColor(pal.TextMuted)
-					ui.Spacer(c)
-					if uiButtonSmall(c, m.Text("navConfig"), btnQuiet).Clicked() {
-						m.JumpToLimits()
-					}
-				})
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-					ui.Text(c, fmt.Sprintf("%d/%d", prRunning, prLimit)).FontSize(22).Bold().TextColor(pal.Text).
-						ContentTransition(ui.ContentTransition{Numeric: true})
-					uiMeter(c, prRatio, 100, 6)
-				})
-				ui.Text(c, fmt.Sprintf(m.Text("livePRLimitSub"), prReady)).FontSize(12).TextColor(pal.TextDim)
-			})
 
-		// Worker slots card (with per-model buckets)
-		ui.Column(c).
-			Grow(1).
-			Basis(0).
-			MinWidth(280).
-			Padding(14, 16, 14, 16).
-			Gap(8).
-			Draw(func(p *ui.Painter, r ui.Rect) {
-				drawPanel(p, r, pal.Surface, pal.Border)
-			}).
-			Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, m.Text("liveWorkerLimitTitle")).FontSize(12).Bold().TextColor(pal.TextMuted)
-					ui.Spacer(c)
-					if uiButtonSmall(c, m.Text("subModel"), btnQuiet).Clicked() {
-						m.JumpToModelSettings()
-					}
-				})
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-					ui.Text(c, fmt.Sprintf("%d/%d", pool.Active, pool.Limit)).FontSize(22).Bold().TextColor(pal.Text).
-						ContentTransition(ui.ContentTransition{Numeric: true})
-					uiMeter(c, workerRatio, 100, 6)
-				})
-				ui.Text(c, fmt.Sprintf(m.Text("liveWorkerLimitSub"), pool.Waiting)).FontSize(12).TextColor(pal.TextDim)
-				if len(pool.Buckets) == 0 {
-					ui.Text(c, m.Text("liveWorkerBucketsNone")).FontSize(11.5).TextColor(pal.TextDim)
-				} else {
-					ui.Column(c).FillWidth().Gap(5).Padding(4, 0, 0, 0).Children(func() {
-						for _, b := range pool.Buckets {
-							ratio := float32(0)
-							limitText := fmt.Sprintf("%d", b.Active)
-							if b.Limit > 0 {
-								ratio = float32(b.Active) / float32(b.Limit)
-								limitText = fmt.Sprintf("%d/%d", b.Active, b.Limit)
-							} else if pool.Limit > 0 {
-								ratio = float32(b.Active) / float32(pool.Limit)
-							}
-							ui.Row(c).Key("bucket:" + b.Model).FillWidth().Gap(8).AlignItems(ui.Center).Tooltip(b.Model).Children(func() {
-								ui.Text(c, shortModelName(b.Model)).FontSize(12).TextColor(pal.Text).
-									Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
-								uiMeter(c, ratio, 56, 5)
-								ui.Text(c, limitText).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
-								if b.Waiting > 0 {
-									uiBadge(c, fmt.Sprintf(m.Text("liveBucketWaiting"), b.Waiting), toneWarning)
-								}
-							})
-						}
-					})
+	ui.Column(c).FillWidth().
+		Padding(14, 16, 14, 16).
+		Gap(8).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawPanel(p, r, pal.Surface, pal.Border)
+		}).
+		Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, m.Text("liveWorkerLimitTitle")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				ui.Spacer(c)
+				if uiButtonSmall(c, m.Text("subModel"), btnQuiet).Clicked() {
+					m.JumpToModelSettings()
 				}
 			})
-	})
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Text(c, fmt.Sprintf("%d/%d", pool.Active, pool.Limit)).FontSize(22).Bold().TextColor(pal.Text).
+					ContentTransition(ui.ContentTransition{Numeric: true})
+				uiMeter(c, workerRatio, 100, 6)
+			})
+			ui.Text(c, fmt.Sprintf(m.Text("liveWorkerLimitSub"), pool.Waiting)).FontSize(12).TextColor(pal.TextDim)
+			if len(pool.Buckets) == 0 {
+				ui.Text(c, m.Text("liveWorkerBucketsNone")).FontSize(11.5).TextColor(pal.TextDim)
+			} else {
+				ui.Column(c).FillWidth().Gap(5).Padding(4, 0, 0, 0).Children(func() {
+					for _, b := range pool.Buckets {
+						ratio := float32(0)
+						limitText := fmt.Sprintf("%d", b.Active)
+						if b.Limit > 0 {
+							ratio = float32(b.Active) / float32(b.Limit)
+							limitText = fmt.Sprintf("%d/%d", b.Active, b.Limit)
+						} else if pool.Limit > 0 {
+							ratio = float32(b.Active) / float32(pool.Limit)
+						}
+						ui.Row(c).Key("bucket:" + b.Model).FillWidth().Gap(8).AlignItems(ui.Center).Tooltip(b.Model).Children(func() {
+							ui.Text(c, shortModelName(b.Model)).FontSize(12).TextColor(pal.Text).
+								Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+							uiMeter(c, ratio, 56, 5)
+							ui.Text(c, limitText).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
+							if b.Waiting > 0 {
+								uiBadge(c, fmt.Sprintf(m.Text("liveBucketWaiting"), b.Waiting), toneWarning)
+							}
+						})
+					}
+				})
+			}
+		})
 }
 
 func (m *Model) livePRSection(c *ui.Context, livePRs []api.LivePR, prLimit int, attempts []engine.AttemptView) {
@@ -302,6 +313,7 @@ func (m *Model) livePRSection(c *ui.Context, livePRs []api.LivePR, prLimit int, 
 								m.liveFilterPR = ""
 							} else {
 								m.liveFilterPR = pr.PR
+								m.SetExpanded(liveWorkerDetailsKey, true)
 							}
 						}
 						if uiButtonSmall(c, m.Text("liveOpenDetail"), btnQuiet).Clicked() {
@@ -323,7 +335,7 @@ func (m *Model) livePRSection(c *ui.Context, livePRs []api.LivePR, prLimit int, 
 }
 
 func (m *Model) openLiveAttemptDetail(pr api.LivePR, attempts []engine.AttemptView) {
-	m.runsTab = runsQueue
+	m.runsTab, m.queueFilter = runsQueue, queueFilterAll
 	for _, a := range attempts {
 		if a.ID == pr.AttemptID {
 			m.openJob(a)

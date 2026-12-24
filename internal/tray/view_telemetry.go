@@ -745,7 +745,7 @@ func (m *Model) telemetryRepoPanel(c *ui.Context, pal palette, rows []api.RepoMe
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
 		Children(func() {
-			ui.Text(c, m.Text("uByRepo")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			ui.Text(c, m.Text("uRepoRanking")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			if len(rows) == 0 {
 				ui.Text(c, m.Text("uNoMetrics")).FontSize(12).TextColor(pal.TextMuted)
 				return
@@ -754,6 +754,17 @@ func (m *Model) telemetryRepoPanel(c *ui.Context, pal palette, rows []api.RepoMe
 			m.telemetryTableHeader(c, pal, tracks, []string{
 				m.Text("uColRepo"), m.Text("uColRuns"), m.Text("uColTokens"), m.Text("uColAvgDur"),
 			})
+			const previewSize = 5
+			const allReposKey = "telemetry:all-repos"
+			if len(rows) > previewSize {
+				open := m.IsExpanded(allReposKey)
+				if uiDisclosure(c, fmt.Sprintf(m.Text("uAllRepos"), len(rows)), open).AlignSelf(ui.Start).Clicked() {
+					m.SetExpanded(allReposKey, !open)
+				}
+				if !open {
+					rows = rows[:previewSize]
+				}
+			}
 			for _, rm := range rows {
 				ui.Column(c).
 					Key("repo:"+rm.Repo).
@@ -816,20 +827,57 @@ func (m *Model) telemetryUsageContent(c *ui.Context, pal palette) {
 	loaded := !freshness.lastSuccess.IsZero()
 	m.telemetryUsageHeader(c, pal, metrics, freshness, rangeUnsupported)
 	tokVal, tokSub := m.telemetryTokensKPI(metrics, freshness)
-	cacheVal, cacheSub := m.telemetryCacheKPI(metrics, freshness)
-	speedVal, speedSub := m.telemetrySpeedKPI(metrics, freshness)
 	successVal, successSub := m.telemetrySuccessKPI(metrics, freshness)
-	totalTok := metrics.Usage.Total()
-
+	finishedVal, finishedSub := "--", ""
+	if sub, pending := m.telemetryPendingSub(freshness); pending {
+		finishedSub = sub
+	} else {
+		finishedVal = fmt.Sprint(telemetryFinishedAttempts(metrics))
+	}
 	width, _ := c.Size()
-	ui.Grid(c).FillWidth().Gap(12).Columns(telemetryCardColumns(width, 4)).Children(func() {
+	ui.Grid(c).FillWidth().Gap(12).Columns(telemetryCardColumns(width, 3)).Children(func() {
 		uiKPICard(c, m.Text("uTotalTokens"), tokVal, tokSub, nil)
-		uiKPICard(c, m.Text("uCacheRate"), cacheVal, cacheSub, nil)
-		uiKPICard(c, m.Text("uAvgSpeed"), speedVal, speedSub, nil)
+		uiKPICard(c, m.Text("uFinishedAttempts"), finishedVal, finishedSub, nil)
 		uiKPICard(c, m.Text("uSuccessRate"), successVal, successSub, nil)
 	})
 
-	if totalTok > 0 {
+	if metrics.TotalJobs == 0 {
+		emptyMsg := m.Text("uNoMetrics")
+		if effectiveRange != api.MetricsRangeAll {
+			emptyMsg = m.Text("uNoMetricsInRange")
+		}
+		if !loaded {
+			if freshness.err != nil {
+				emptyMsg = m.panelWarning("navTelemetry", freshness)
+			} else {
+				emptyMsg = m.Text("uLoadingMetrics")
+			}
+		}
+		m.sidebarEmpty(c, emptyMsg)
+		return
+	}
+
+	m.telemetryRepoPanel(c, pal, metrics.ByRepo)
+	const detailsKey = "telemetry:usage-details"
+	open := m.IsExpanded(detailsKey)
+	if uiDisclosure(c, m.Text("uUsageDetails"), open).AlignSelf(ui.Start).Clicked() {
+		m.SetExpanded(detailsKey, !open)
+	}
+	if open {
+		m.telemetryUsageDetails(c, pal, metrics, freshness)
+	}
+}
+
+func (m *Model) telemetryUsageDetails(c *ui.Context, pal palette, metrics api.Metrics, freshness panelFreshness) {
+	cacheVal, cacheSub := m.telemetryCacheKPI(metrics, freshness)
+	speedVal, speedSub := m.telemetrySpeedKPI(metrics, freshness)
+	width, _ := c.Size()
+	ui.Grid(c).FillWidth().Gap(12).Columns(telemetryCardColumns(width, 2)).Children(func() {
+		uiKPICard(c, m.Text("uCacheRate"), cacheVal, cacheSub, nil)
+		uiKPICard(c, m.Text("uAvgSpeed"), speedVal, speedSub, nil)
+	})
+
+	if metrics.Usage.Total() > 0 {
 		cacheRead, cacheWrite, uncachedIn, output, reasoning := telemetryCompositionValues(metrics.Usage)
 		segs := []uiSegment{
 			{m.Text("uCacheRead"), float64(cacheRead), pal.Info},
@@ -858,22 +906,6 @@ func (m *Model) telemetryUsageContent(c *ui.Context, pal palette) {
 					}
 				})
 			})
-	}
-
-	if metrics.TotalJobs == 0 {
-		emptyMsg := m.Text("uNoMetrics")
-		if effectiveRange != api.MetricsRangeAll {
-			emptyMsg = m.Text("uNoMetricsInRange")
-		}
-		if !loaded {
-			if freshness.err != nil {
-				emptyMsg = m.panelWarning("navTelemetry", freshness)
-			} else {
-				emptyMsg = m.Text("uLoadingMetrics")
-			}
-		}
-		m.sidebarEmpty(c, emptyMsg)
-		return
 	}
 
 	if len(metrics.Recent) > 0 {
@@ -923,10 +955,7 @@ func (m *Model) telemetryUsageContent(c *ui.Context, pal palette) {
 		})
 	}
 
-	ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Start).Wrap().Children(func() {
-		m.telemetryModelPanel(c, pal, metrics.ByModel)
-		m.telemetryRepoPanel(c, pal, metrics.ByRepo)
-	})
+	m.telemetryModelPanel(c, pal, metrics.ByModel)
 }
 
 func (m *Model) telemetryPage(c *ui.Context) {

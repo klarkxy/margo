@@ -45,9 +45,13 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 	// The newest global page can end before this pull request's attempts.
 	// Fill the history from the local API so the detail stays complete.
 	item.Attempts = m.detailAttemptsFor(item)
+	pad := float32(24)
+	if width, _ := c.Size(); width < compactWidth {
+		pad = 14
+	}
 	ui.Column(c).Fill().MinHeight(0).Children(func() {
 		ui.Scroll(c).Key("review:" + scrollKey).Grow(1).MinHeight(0).Background(pal.Canvas).Children(func() {
-			ui.Column(c).Padding(20, 24, 24, 24).Gap(14).Children(func() {
+			ui.Column(c).Padding(pad, pad, 24, pad).Gap(14).Children(func() {
 				if showObject {
 					m.notificationObject(c, target)
 					return
@@ -521,7 +525,11 @@ func (m *Model) attemptPublication(c *ui.Context, attempt engine.AttemptView) {
 	case "posted":
 		ui.Text(c, m.Text("autoPostPosted")).FontSize(12).Bold().TextColor(pal.Text)
 	case "failed":
-		ui.Text(c, m.Text("autoPostFailed")).FontSize(12).Bold().TextColor(pal.Danger)
+		label := "autoPostFailed"
+		if attempt.Publish.Reconcile {
+			label = "publicationOutcomeUnknown"
+		}
+		ui.Text(c, m.Text(label)).FontSize(12).Bold().TextColor(pal.Danger)
 		if attempt.Publish.Error != "" {
 			ui.Text(c, firstLine(attempt.Publish.Error)).FontSize(12).TextColor(pal.Danger)
 		}
@@ -568,8 +576,8 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 	droppedSet := dropSet(m.draftDropList(draft))
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
 		m.draftAutoPostNotice(c, item)
-		m.findingsComposition(c, item)
 		m.assessmentCard(c, draft)
+		m.findingsComposition(c, item)
 		for _, f := range draft.Findings {
 			f := f
 			kept := isPostableKind(f.Kind) && !droppedSet[f.ID]
@@ -1078,6 +1086,9 @@ func (m *Model) draftActions(c *ui.Context, item PRItem) {
 	kept, total := m.postableCounts(draft)
 	busy := m.isPostingDraft(draft.ID)
 	ui.Row(c).Key("actions:"+draft.ID).FillWidth().Wrap().Shrink(0).AlignItems(ui.Center).Padding(10, 16, 10, 16).Gap(12).Background(pal.Surface).BorderWidth(1, 0, 0, 0).BorderColor(pal.Border).Children(func() {
+		if kept == 0 {
+			ui.Text(c, m.Text("draftSummaryOnly")).FontSize(13).TextColor(pal.TextMuted)
+		}
 		ui.Text(c, fmt.Sprintf(m.Text("draftWillPublish"), kept, total)).FontSize(13).TextColor(pal.TextMuted)
 		if kept < total && uiButtonSmall(c, m.Text("draftSelectAll"), btnQuiet).Disabled(busy).Clicked() {
 			m.SetAllDroppedExceptBugs(draft.ID, draft.Findings, false)
@@ -1159,11 +1170,15 @@ func (m *Model) publishDialog(c *ui.Context) {
 			Width(min(820, max(1, width-2*margin))).
 			Height(min(600, max(1, height-2*margin)))
 
+		padX, padY, bodyPad := float32(18), float32(14), float32(16)
+		if width < 520 {
+			padX, padY, bodyPad = 12, 10, 10
+		}
 		ui.Column(c).Fill().Children(func() {
 			ui.Row(c).
 				FillWidth().
-				PaddingX(18).
-				PaddingY(14).
+				PaddingX(padX).
+				PaddingY(padY).
 				BorderWidth(0, 0, 1, 0).
 				BorderColor(pal.Border).
 				AlignItems(ui.Center).
@@ -1173,7 +1188,14 @@ func (m *Model) publishDialog(c *ui.Context) {
 					ui.Text(c, title).FontSize(15).Bold().TextColor(pal.Text).Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 				})
 
-			ui.Column(c).Grow(1).MinHeight(0).Padding(16).Gap(12).Children(func() {
+			ui.Column(c).Grow(1).MinHeight(0).Padding(bodyPad).Gap(8).Children(func() {
+				if !posting && (width >= 520 || confirm.intentID != "") {
+					hint := "publishPreviewHint"
+					if confirm.intentID != "" {
+						hint = "publishReconcileHint"
+					}
+					ui.Text(c, m.Text(hint)).FontSize(layoutMetaSize).TextColor(pal.TextMuted).FillWidth()
+				}
 				// The identity block binds the visible preview to one draft,
 				// head, account and selection before anything is posted.
 				ui.Column(c).
@@ -1207,7 +1229,18 @@ func (m *Model) publishDialog(c *ui.Context) {
 					Border(1, pal.BorderStrong).
 					Children(func() {
 						ui.Box(c).Padding(16).Children(func() {
-							ui.Text(c, confirm.preview).FontSize(13).LineHeight(1.45).TextColor(pal.Text)
+							show := true
+							if confirm.intentID != "" {
+								key := "reconcile-preview:" + confirm.intentID
+								show = m.IsExpanded(key)
+								if uiDisclosure(c, m.Text("previousSubmissionContent"), show).Clicked() {
+									show = !show
+									m.SetExpanded(key, show)
+								}
+							}
+							if show {
+								ui.Text(c, confirm.preview).FontSize(13).LineHeight(1.45).TextColor(pal.Text)
+							}
 						})
 					})
 

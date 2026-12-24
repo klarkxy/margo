@@ -98,7 +98,7 @@ func TestUIEndToEndNavigation(t *testing.T) {
 			if m.ConfigSubPage() != ConfigSubPolling {
 				t.Fatalf("scheduling subpage = %d", m.ConfigSubPage())
 			}
-			click(fmt.Sprintf(m.Text("cfgPRCount"), "3"))
+			editLimit(t, v, m.Text("cfgConcurrency"), "3")
 			if m.cfgForm.Concurrency != "3" || !m.cfgDirty {
 				t.Fatalf("scheduling edit not staged: concurrency=%q dirty=%v", m.cfgForm.Concurrency, m.cfgDirty)
 			}

@@ -55,7 +55,7 @@ func runDrafts(args []string) int {
 	fs.SetOutput(os.Stderr)
 	asJSON := fs.Bool("json", false, "write JSON")
 	all := fs.Bool("all", false, "page through all drafts")
-	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{})); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, map[string]bool{})); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() > 1 {
@@ -158,7 +158,7 @@ func runDraftsPreview(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: margo drafts preview <draft ID> [--drop finding-id[,finding-id...]] [--json]")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"drop": true})); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, map[string]bool{"drop": true})); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
@@ -242,7 +242,7 @@ func shortDraftSHA(sha string) string {
 func runDiscard(args []string) int {
 	fs := flag.NewFlagSet("discard", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {

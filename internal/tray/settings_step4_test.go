@@ -344,9 +344,7 @@ func TestConfigApplyShowsFieldErrorThenAppliesCorrection(t *testing.T) {
 	}
 	redraw := make(chan struct{}, 1)
 	m.Redraw = func() { redraw <- struct{}{} }
-	if err := view.Click(fmt.Sprintf(m.Text("cfgPRCount"), "3")); err != nil {
-		t.Fatal(err)
-	}
+	editLimit(t, view, m.Text("cfgConcurrency"), "3")
 	view.Frame()
 	if view.HasText(want) || m.configApplyError() != nil || !view.HasText(m.Text("cfgPendingChanges")) {
 		t.Fatalf("correcting a field did not clear stale validation feedback: %q", view.Texts())
@@ -423,16 +421,12 @@ func TestRevertingASettingsChoiceClearsDirty(t *testing.T) {
 	m.SetActivePage(PageConfig)
 	m.SetConfigSubPage(ConfigSubPolling)
 	view := ui.NewTester(m.View, 1180, 900)
-	if err := view.Click(fmt.Sprintf(m.Text("cfgPRCount"), "3")); err != nil {
-		t.Fatal(err)
-	}
+	editLimit(t, view, m.Text("cfgConcurrency"), "3")
 	view.Frame()
 	if !m.cfgDirty || !view.HasText(m.Text("cfgApplyChanges")) {
 		t.Fatal("new choice did not stage the edit")
 	}
-	if err := view.Click(fmt.Sprintf(m.Text("cfgPRCount"), "2")); err != nil {
-		t.Fatal(err)
-	}
+	editLimit(t, view, m.Text("cfgConcurrency"), "2")
 	view.Frame()
 	if m.cfgDirty || view.HasText(m.Text("cfgApplyChanges")) || f.saveCalls != 0 {
 		t.Fatal("reverting to baseline left the draft dirty or persisted it")

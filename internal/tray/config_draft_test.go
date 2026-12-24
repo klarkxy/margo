@@ -2,7 +2,6 @@ package tray
 
 import (
 	"errors"
-	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -44,9 +43,10 @@ func TestLogOnlyApplyPreservesInheritance(t *testing.T) {
 			m, client := phaseBFixture(t, cfg)
 			m.SetConfigSubPage(ConfigSubUI)
 			view := ui.NewTester(m.View, 1164, 751)
-			if err := view.Click("30d"); err != nil {
+			if err := view.Click(m.Text("limitDiagnostics")); err != nil {
 				t.Fatal(err)
 			}
+			editLimit(t, view, m.Text("qKeepDays"), "30")
 			m.SetConfigSubPage(ConfigSubReview)
 			view.Frame()
 			checkDraftFields(t, m, "logs.keep_days")
@@ -247,43 +247,45 @@ func TestAuthorChipRoundTripRestoresOriginal(t *testing.T) {
 	}
 }
 
-func TestPresetUndoRestoresInitialValue(t *testing.T) {
+func TestNumericLimitSourceRoundTrip(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Concurrency = 0
+	cfg.Watch.JobTimeout = "45m0s"
+	cfg.Watch.Limits.PerDay = 20
+	m, client := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubPolling)
+	m.advPollingOpen = true
+	v := ui.NewTester(m.View, 1180, 1300)
+	v.Frame()
+	concurrency := m.Text("cfgConcurrency")
+	if hasLimitEditor(v, concurrency) {
+		t.Fatal("inherited field unexpectedly has an editor")
+	}
+	chooseLimit(t, v, concurrency, m.Text("limitCustomValue"))
+	if !hasLimitEditor(v, concurrency) || m.cfgForm.Concurrency != "2" {
+		t.Fatal("Custom did not reveal its single numeric editor seeded with the default")
+	}
+	checkDraftFields(t, m, "concurrency")
+	chooseLimit(t, v, concurrency, m.Text("limitFollowDefault"))
+	checkDraftFields(t, m)
 	for _, tc := range []struct {
-		page                int
-		field, other, start string
+		label, field, original string
+		value                  *string
 	}{
-		{ConfigSubPolling, "concurrency", "3", "2"},
-		{ConfigSubPolling, "watch.interval", "15m", "2m"},
-		{ConfigSubPolling, "watch.job_timeout", "30m", "45m"},
-		{ConfigSubPolling, "watch.limits.per_hour", "10", "3"},
-		{ConfigSubUI, "logs.keep_days", "30d", "14d"},
+		{"qJobTimeout", "watch.job_timeout", "45m0s", &m.cfgForm.WatchTimeout},
+		{"quotaDay", "watch.limits.per_day", "20", &m.cfgForm.LimitPerDay},
 	} {
-		t.Run(tc.field, func(t *testing.T) {
-			cfg := store.DefaultConfig()
-			cfg.Concurrency = 0
-			cfg.Watch.JobTimeout = "45m0s"
-			m, client := phaseBFixture(t, cfg)
-			m.SetConfigSubPage(tc.page)
-			m.advPollingOpen = true
-			if tc.field == "concurrency" {
-				tc.other = fmt.Sprintf(m.Text("cfgPRCount"), tc.other)
-				tc.start = fmt.Sprintf(m.Text("cfgPRCount"), tc.start)
-			}
-			view := ui.NewTester(m.View, 1180, 1300)
-			if err := view.Click(tc.other); err != nil {
-				t.Fatal(err)
-			}
-			view.Frame()
-			checkDraftFields(t, m, tc.field)
-			if err := view.Click(tc.start); err != nil {
-				t.Fatal(err)
-			}
-			view.Frame()
-			checkDraftFields(t, m)
-			if client.saveCalls != 0 {
-				t.Fatal("preset selection wrote configuration")
-			}
-		})
+		label := m.Text(tc.label)
+		chooseLimit(t, v, label, m.Text("limitFollowDefault"))
+		checkDraftFields(t, m, tc.field)
+		chooseLimit(t, v, label, m.Text("limitCustomValue"))
+		if *tc.value != tc.original {
+			t.Fatalf("%s changed to %q", tc.field, *tc.value)
+		}
+		checkDraftFields(t, m)
+	}
+	if client.saveCalls != 0 {
+		t.Fatal("selecting a source wrote configuration")
 	}
 }
 

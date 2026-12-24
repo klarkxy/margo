@@ -32,13 +32,14 @@ func TestManualModelInputAlwaysAvailableWhenProviderListsModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.syncConfigFormUI()
-	_ = ui.Render(m.View, 1180, 1200, 1)
+	view := ui.NewTester(m.View, 1180, 1200)
+	clickAccessByName(t, view, m.Text("modelChangeDefault"))
 	waitPhaseB(t, func() bool {
 		models, _, loading := m.providerModelsSnapshot("upstream")
 		return !loading && len(models) == 1
 	})
 
-	view := ui.NewTester(m.View, 1180, 1200)
+	view.Frame()
 	if !view.HasText(m.Text("manualModelInputHint")) {
 		t.Fatalf("expected manual input hint even when /v1/models succeeded, got %q", view.Texts())
 	}
@@ -151,9 +152,9 @@ func TestModelPoolsUICreateReorderDefaultSetupAndInUseGuard(t *testing.T) {
 
 	// Set @daily as global default
 	view.Frame()
-	if err := view.Click(m.Text("poolSetDefaultBtn")); err != nil {
-		t.Fatalf("set pool default: %v", err)
-	}
+	clickAccessByName(t, view, m.Text("defaultModelSec"))
+	clickAccessByName(t, view, m.Text("modelChangeDefault"))
+	clickAccessByName(t, view, "@daily")
 	clickConfigApply(t, m, view)
 	waitPhaseB(t, func() bool {
 		return f.cfgSnapshot().Model == "@daily"
@@ -176,7 +177,7 @@ func TestModelPoolsUICreateReorderDefaultSetupAndInUseGuard(t *testing.T) {
 	if !m.poolReferenceUsed("@daily") || m.poolReferenceUsed("@unused") {
 		t.Fatal("poolReferenceUsed mismatch")
 	}
-	view.Frame()
+	clickAccessByName(t, view, m.Text("poolQuickPick"))
 	expectedBanner := fmt.Sprintf(m.Text("poolActiveDefaultBanner"), "@daily", "p2/m2 · p1/m1")
 	if !view.HasText(expectedBanner) {
 		t.Fatalf("missing active default pool banner %q in %q", expectedBanner, view.Texts())
@@ -261,9 +262,16 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 	}
 
 	view.Frame()
-	joined := strings.Join(view.Texts(), " | ")
-	if !strings.Contains(joined, "#2 acme-ext") || !strings.Contains(joined, m.Text("runPreviewModel")+": @heavy") {
-		t.Fatalf("route card summary missing in %q", joined)
+	modelOverride := m.Text("runPreviewModel") + ": @heavy"
+	if !view.HasText("#2 acme-ext") || view.HasText(modelOverride) {
+		t.Fatalf("saved rule or its collapsed model disclosure is incorrect: %q", view.Texts())
+	}
+	if err := view.Click(m.Text("ruleModelOptions")); err != nil {
+		t.Fatalf("open rule model details: %v", err)
+	}
+	view.Frame()
+	if !view.HasText(modelOverride) {
+		t.Fatalf("saved model missing from rule details: %q", view.Texts())
 	}
 }
 

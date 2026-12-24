@@ -189,8 +189,15 @@ func TestUIInventoryDeniedNoZero(t *testing.T) {
 	if !ok || math.Abs(float64(dash.X-header.X)) > 1 {
 		t.Fatalf("denied repository missing open PR placeholder in its column: header=%+v dash=%+v ok=%v", header, dash, ok)
 	}
+	if v.HasText(m.Text("repoAccessTitle")) {
+		t.Fatalf("the repository row should not duplicate the access panel: %q", v.Texts())
+	}
+	if err := v.Click("klarkxy/margo"); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
 	if !v.HasText(m.Text("repoAccessTitle")) || !v.HasText(m.Text("repoAccess_no_access")) {
-		t.Fatalf("access block is not shown directly on the page: %q", v.Texts())
+		t.Fatalf("opening the blocked repository did not expose repair: %q", v.Texts())
 	}
 }
 

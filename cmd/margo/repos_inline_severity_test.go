@@ -71,11 +71,8 @@ func TestReposSetInlineMinSeverity(t *testing.T) {
 	}
 }
 
-func TestUsageAndReposSetHelpDescribeInlineMinSeverity(t *testing.T) {
-	_, stderr := captureOutput(t, func() { usage() })
-	if !strings.Contains(stderr, "[--inline-min-severity LEVEL|default]") {
-		t.Fatalf("top-level usage does not list --inline-min-severity: %q", stderr)
-	}
+func TestReposSetHelpDescribesInlineMinSeverity(t *testing.T) {
+	t.Setenv("MARGO_UI_LANG", "en")
 	var stdout, help bytes.Buffer
 	runReposIO([]string{"set", "-h"}, &stdout, &help)
 	if !strings.Contains(help.String(), "--inline-min-severity") || !strings.Contains(help.String(), "inline review comment") {

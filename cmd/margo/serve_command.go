@@ -23,7 +23,7 @@ func runServe(args []string) int {
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "Usage: margo serve [status]\n\nPausing discovery in the tray stops polling for new PR work. It does not stop the service or cancel requested or running review attempts.")
 	}
-	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() == 1 && fs.Arg(0) == "status" {

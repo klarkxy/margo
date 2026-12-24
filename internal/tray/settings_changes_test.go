@@ -51,7 +51,7 @@ func TestReviewDefaultsKeyboardAndBudgetWarning(t *testing.T) {
 				t.Fatal("Tab must not submit")
 			}
 			v.Key(0, ui.KeyTab)
-			// The link opens the job limit editor without rewriting the draft.
+			// The link focuses the current job limit mode without rewriting the draft.
 			if err := v.Click(m.Text("cfgEditTotal")); err != nil {
 				t.Fatal(err)
 			}
@@ -59,12 +59,16 @@ func TestReviewDefaultsKeyboardAndBudgetWarning(t *testing.T) {
 			if m.ConfigSubPage() != ConfigSubPolling || !m.advPollingOpen || m.cfgForm.WatchTimeout != "" || m.cfgForm.Timeout != "45m" {
 				t.Fatalf("unexpected budget navigation: %d %v", m.ConfigSubPage(), m.advPollingOpen)
 			}
-			for _, a := range v.AccessAll() {
-				if a.Role == ui.RoleTextField && a.Focused && a.Name == m.Text("qJobTimeout") {
-					return
-				}
+			label := m.Text("qJobTimeout")
+			if !v.Focused(label+": "+m.Text("limitFollowDefault")) || hasLimitEditor(v, label) {
+				t.Fatal("job limit link did not focus the inherited mode")
 			}
-			t.Fatal("job limit editor did not get focus")
+			tab(label + ": " + m.Text("limitCustomValue"))
+			v.Key(0, ui.KeyEnter)
+			v.Frame()
+			if !hasLimitEditor(v, label) || !v.Focused(label) || m.cfgForm.WatchTimeout != "45m" || f.saveCalls != 0 {
+				t.Fatal("keyboard did not open and focus the custom editor without saving")
+			}
 		})
 	}
 }
@@ -84,9 +88,9 @@ func TestConfigBarUndoAndRepairPath(t *testing.T) {
 		}
 		v.Frame()
 	}
-	click("10m")
+	editLimit(t, v, m.Text("cfgTimeout"), "10m")
 	click(m.Text("subPolling"))
-	click(fmt.Sprintf(m.Text("cfgPRCount"), "3"))
+	editLimit(t, v, m.Text("cfgConcurrency"), "3")
 	checkDraftFields(t, m, "concurrency", "timeout")
 	fixed := visibleLabel(t, v, m.Text("cfgApplyChanges"), 480, 750)
 	v.Scroll(210, 350, 0, 450)

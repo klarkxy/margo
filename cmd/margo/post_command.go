@@ -40,7 +40,7 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	yes := fs.Bool("yes", false, "post without interactive confirmation")
 	reconcile := fs.Bool("reconcile", false, "reconcile an existing publish intent without posting")
 	asJSON := fs.Bool("json", false, "write JSON")
-	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"drop": true})); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, map[string]bool{"drop": true})); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {

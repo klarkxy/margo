@@ -177,6 +177,20 @@ func TestLiveRunsViewSeparatesPRAndWorkerLimitsAndStreams(t *testing.T) {
 		t.Fatalf("click Live tab: %v; texts=%q", err, v.Texts())
 	}
 	v.Frame()
+	if !v.HasText("klarkxy/margo#154") || v.HasText(m.Text("liveWorkerLimitTitle")) {
+		t.Fatalf("expected visible PRs and collapsed worker details: %q", v.Texts())
+	}
+	if err := v.Click(m.Text("liveFilterPR")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if disc, ok := v.AccessByRole(ui.RoleDisclosure, m.Text("liveWorkerDetails")); !ok || !disc.Expanded {
+		t.Fatalf("PR worker filter did not open details: %+v", disc)
+	}
+	if err := v.Click(m.Text("liveFilterPRClear")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
 	for _, want := range []string{
 		m.Text("livePRLimitTitle"),
 		m.Text("liveWorkerLimitTitle"),
@@ -332,6 +346,10 @@ func TestLiveWorkersSectionSeparatesTerminalWorkersFromActive(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := ui.NewTester(m.View, 1180, 760)
+	v.Frame()
+	if err := v.Click(m.Text("liveWorkerDetails")); err != nil {
+		t.Fatal(err)
+	}
 	v.Frame()
 	if !v.HasText(m.Text("liveActiveWorkersTitle")) || !v.HasText(m.Text("liveRecentWorkersTitle")) {
 		t.Fatalf("expected separate active and recent worker sections: %q", v.Texts())

@@ -21,7 +21,7 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-type githubLabels struct {
+type reportLabels struct {
 	example               string
 	fix                   string
 	evidence              string
@@ -55,10 +55,10 @@ type githubLabels struct {
 	disclaimer            string
 }
 
-func labelsFor(language string) githubLabels {
+func labelsFor(language string) reportLabels {
 	switch language {
 	case "zh":
-		return githubLabels{
+		return reportLabels{
 			example:               "示例",
 			fix:                   "修复方向",
 			evidence:              "证据",
@@ -92,7 +92,7 @@ func labelsFor(language string) githubLabels {
 			disclaimer:            "这是 AI 生成的审查，可能存在错误，仅供参考。",
 		}
 	case "ja":
-		return githubLabels{
+		return reportLabels{
 			example:               "例",
 			fix:                   "修正方針",
 			evidence:              "根拠",
@@ -126,7 +126,7 @@ func labelsFor(language string) githubLabels {
 			disclaimer:            "これは AI によるレビューです。誤りを含む可能性があるため、参考としてご利用ください。",
 		}
 	default:
-		return githubLabels{
+		return reportLabels{
 			example:               "Example",
 			fix:                   "Fix",
 			evidence:              "Evidence",
@@ -1006,13 +1006,13 @@ func githubLocationLink(blobBase, filePath string, start, end int) string {
 	return fmt.Sprintf("[%s](%s)", label, target)
 }
 
-func renderGitHubFinding(f finding.Finding, labels githubLabels, blobBase string) string {
+func renderGitHubFinding(f finding.Finding, labels reportLabels, blobBase string) string {
 	return renderFinding(f, labels, blobBase, !postableInline(f))
 }
 
 // renderFinding renders one finding. withLocation adds the file and line link
 // that an inline comment gets for free from its position on the diff.
-func renderFinding(f finding.Finding, labels githubLabels, blobBase string, withLocation bool) string {
+func renderFinding(f finding.Finding, labels reportLabels, blobBase string, withLocation bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "<!-- margo %s -->\n", findingMetadata(f))
 	if light := severityLight(f.Severity); light != "" {
@@ -1154,7 +1154,7 @@ func recheckPRURL(d store.Draft) string {
 	return ""
 }
 
-func writeRecheckDetails(b *strings.Builder, recheck finding.Recheck, commentID int64, prURL string, labels githubLabels) {
+func writeRecheckDetails(b *strings.Builder, recheck finding.Recheck, commentID int64, prURL string, labels reportLabels) {
 	if location := strings.Join(strings.Fields(recheck.Path), " "); location != "" {
 		if recheck.StartLine > 0 {
 			location = fmt.Sprintf("%s:%d", location, recheck.StartLine)
@@ -1169,7 +1169,7 @@ func writeRecheckDetails(b *strings.Builder, recheck finding.Recheck, commentID 
 	}
 }
 
-func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels githubLabels) string {
+func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels reportLabels) string {
 	if d.Posted != nil && strings.EqualFold(strings.TrimSpace(d.Posted.Verdict), VerdictApproved) {
 		return ""
 	}
@@ -1192,18 +1192,8 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels gi
 	return b.String()
 }
 
-func formatGitHubCoverageLine(cov *store.CoverageSummary, labels githubLabels) string {
-	parts := []string{fmt.Sprintf(labels.coverageFilesFormat, cov.ReviewedFiles(), cov.SelectedFiles)}
-	if cov.ReusedFiles > 0 {
-		parts = append(parts, fmt.Sprintf(labels.coverageReusedFormat, cov.ReusedFiles))
-	}
-	if cov.SkippedFiles > 0 {
-		parts = append(parts, fmt.Sprintf(labels.coverageSkippedFormat, cov.SkippedFiles))
-	}
-	if cov.SelectedDirections > 0 {
-		parts = append(parts, fmt.Sprintf(labels.coverageDirsFormat, cov.ReviewedDirections(), cov.SelectedDirections))
-	}
-	return fmt.Sprintf("%s: `%s` (%s)", labels.coverage, cov.Status, strings.Join(parts, ", "))
+func formatGitHubCoverageLine(cov *store.CoverageSummary, labels reportLabels, l ReportLanguage) string {
+	return fmt.Sprintf("%s: `%s` (%s)", labels.coverage, l.coverageStatus(cov.Status), coverageCountsText(cov, labels, false))
 }
 
 func severityBreakdown(findings []finding.Finding) string {
@@ -1226,7 +1216,7 @@ func severityBreakdown(findings []finding.Finding) string {
 	return strings.Join(parts, " · ")
 }
 
-func reviewSummaryLine(d store.Draft, posted []finding.Finding, inlineCount, resolvedCount int, labels githubLabels) string {
+func reviewSummaryLine(d store.Draft, posted []finding.Finding, inlineCount, resolvedCount int, labels reportLabels) string {
 	countFormat := labels.findingPlural
 	if len(posted) == 1 {
 		countFormat = labels.findingSingular
@@ -1270,6 +1260,7 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	drop = reviewDrops(d, drop)
 	quarantined := reviewQuarantined(d)
 	labels := labelsFor(d.Language)
+	language := ReportLanguage(d.Language)
 	blobBase := githubBlobBase(d)
 	threshold := inlineThreshold(d)
 	order := sortedDraftFindingIndices(d.Findings)
@@ -1338,12 +1329,17 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		assessmentSummary = SanitizeAssessmentSummary(d.Assessment.Summary)
 		assessmentDirection = SanitizeAssessmentDirection(d.Assessment.Direction)
 	}
-	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s\n\n> %s", headMetadata(d.HeadSHA), Verdict(d, drop), reviewer, labels.disclaimer)
+	verdict := Verdict(d, drop)
+	// Retain the canonical verdict line and head marker for existing consumers.
+	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s\n\n> %s", headMetadata(d.HeadSHA), verdict, reviewer, labels.disclaimer)
 	sections := []string{header, summary}
+	if displayVerdict := language.verdict(verdict); displayVerdict != verdict {
+		sections = append(sections, fmt.Sprintf("%s: %s", language.Text("Review verdict", "审查结论", "レビュー判定"), displayVerdict))
+	}
 	var cov *store.CoverageSummary
 	if d.Coverage != nil {
 		cov = d.Coverage.Sanitized()
-		sections = append(sections, formatGitHubCoverageLine(cov, labels))
+		sections = append(sections, formatGitHubCoverageLine(cov, labels, language))
 	}
 	if assessmentSummary != "" {
 		sections = append(sections, assessmentSummary)
@@ -2042,33 +2038,36 @@ func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts P
 	return result, nil
 }
 
-func skipReason(f finding.Finding, drop map[string]bool, commentIDs map[string]int64, threshold finding.Severity) string {
+func previewSkipReason(f finding.Finding, drop map[string]bool, commentIDs map[string]int64, threshold finding.Severity, l ReportLanguage) string {
 	if drop[f.ID] {
-		return "dropped"
+		return l.Text("dropped", "已排除", "除外済み")
 	}
 	if f.Kind == finding.KindInvestigate {
-		return "investigate"
+		return l.Text("investigate", "待调查", "要調査")
 	}
 	if foldedBefore(f, commentIDs, threshold) {
-		return "already posted inline"
+		return l.Text("already posted inline", "已发布为行内评论", "インラインコメントとして投稿済み")
 	}
-	return "not postable"
+	return l.Text("not postable", "不可发布", "投稿対象外")
 }
 
 func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) string {
 	drop = reviewDrops(d, drop)
 	body, comments, posted, skipped := GitHubReview(d, drop, commentIDs)
 	threshold := inlineThreshold(d)
+	l := ReportLanguage(d.Language)
+	none := l.Text("(none)", "（无）", "（なし）")
 	var b strings.Builder
-	fmt.Fprintf(&b, "Target: %s/%s#%d (head %s)\n", d.Owner, d.Repo, d.Number, shortSHA(d.HeadSHA))
+	target := l.Text("Target: %s/%s#%d (head %s)", "目标 PR: %s/%s#%d（提交 %s）", "対象 PR: %s/%s#%d（コミット %s）")
+	fmt.Fprintf(&b, target+"\n", d.Owner, d.Repo, d.Number, shortSHA(d.HeadSHA))
 	if d.HTMLURL != "" {
 		fmt.Fprintf(&b, "URL: %s\n", d.HTMLURL)
 	}
-	b.WriteString("\nReview body:\n\n")
+	fmt.Fprintf(&b, "\n%s:\n\n", l.Text("Review body", "审查正文", "レビュー本文"))
 	b.WriteString(body)
-	b.WriteString("\nInline comments:\n")
+	fmt.Fprintf(&b, "\n%s:\n", l.Text("Inline comments", "行内评论", "インラインコメント"))
 	if len(comments) == 0 {
-		b.WriteString("\n(none)\n")
+		fmt.Fprintf(&b, "\n%s\n", none)
 	} else {
 		commentIndex := 0
 		for _, f := range posted {
@@ -2089,13 +2088,13 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		}
 	}
 	if len(folded) > 0 {
-		b.WriteString("\nFolded into the review summary:\n")
+		fmt.Fprintf(&b, "\n%s:\n", l.Text("Folded into the review summary", "已合并到审查摘要", "レビュー概要にまとめた指摘"))
 		for _, f := range folded {
 			fmt.Fprintf(&b, "- %s [%s] %s %s\n", f.ID, f.Severity.Canonical(), githubLocation(f.Path, f.StartLine, f.EndLine), f.Title)
 		}
 	}
 	if len(d.Rechecks) > 0 {
-		b.WriteString("\nThread replies:\n")
+		fmt.Fprintf(&b, "\n%s:\n", l.Text("Thread replies", "评论回复", "スレッドへの返信"))
 		anyReplies := false
 		for _, recheck := range d.Rechecks {
 			if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] != 0 {
@@ -2104,15 +2103,15 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 			}
 		}
 		if !anyReplies {
-			b.WriteString("(none)\n")
+			fmt.Fprintln(&b, none)
 		}
 	}
-	b.WriteString("\nNot posted:\n")
+	fmt.Fprintf(&b, "\n%s:\n", l.Text("Not posted", "未发布", "未投稿"))
 	if len(skipped) == 0 {
-		b.WriteString("(none)\n")
+		fmt.Fprintln(&b, none)
 	} else {
 		for _, f := range skipped {
-			fmt.Fprintf(&b, "- %s: %s", f.ID, skipReason(f, drop, commentIDs, threshold))
+			fmt.Fprintf(&b, "- %s: %s", f.ID, previewSkipReason(f, drop, commentIDs, threshold, l))
 			if f.Kind == finding.KindInvestigate {
 				fmt.Fprintf(&b, " [%s] %s:%d %s", f.Severity.Canonical(), f.Path, f.StartLine, f.Title)
 			}

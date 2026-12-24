@@ -112,9 +112,11 @@ func TestInvalidLegacySelectionNoticeAndOneClickFix(t *testing.T) {
 	m, f := phaseBFixture(t, cfg)
 	f.providerModels = map[string][]llm.ProviderModel{"magpie": {{ID: "klarkxy/deepseek-v4.1-flash"}}}
 	m.SetConfigSubPage(ConfigSubModel)
-	_ = ui.Render(m.View, 1180, 1100, 1)
-	waitPhaseB(t, func() bool { models, _, _ := m.providerModelsSnapshot("magpie"); return len(models) == 1 })
+	m.setModelSection(modelsDefault)
 	view := ui.NewTester(m.View, 1180, 1100)
+	clickAccessByName(t, view, m.Text("modelChangeDefault"))
+	waitPhaseB(t, func() bool { models, _, _ := m.providerModelsSnapshot("magpie"); return len(models) == 1 })
+	view.Frame()
 	if !view.HasText(fmt.Sprintf(m.Text("invalidModelSelection"), cfg.Model, "klarkxy")) {
 		t.Fatalf("invalid selection notice missing: %q", view.Texts())
 	}
@@ -149,12 +151,13 @@ func TestProbeProviderRendersResults(t *testing.T) {
 	}
 	f.providerModels = map[string][]llm.ProviderModel{"magpie": {{ID: "model-a"}}}
 	m.SetConfigSubPage(ConfigSubModel)
-	_ = ui.Render(m.View, 1180, 1100, 1)
+	view := ui.NewTester(m.View, 1180, 1100)
+	clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
 	waitPhaseB(t, func() bool {
 		models, _, loading := m.providerModelsSnapshot("magpie")
 		return !loading && len(models) == 1
 	})
-	view := ui.NewTester(m.View, 1180, 1100)
+	view.Frame()
 	for _, text := range []string{m.Text("probePassed"), m.Text("probeSystem")} {
 		if !view.HasText(text) {
 			t.Fatalf("probe result missing %q in %q", text, view.Texts())
@@ -339,12 +342,13 @@ func TestModelSettingsMasterDetailFriendlyNotFoundAndNoDuplicateLabel(t *testing
 	m, f := phaseBFixture(t, cfg)
 	f.providerModelsErr = map[string]error{"magpie": errors.New("Not Found")}
 	m.SetConfigSubPage(ConfigSubModel)
-	_ = ui.Render(m.View, 1180, 1100, 1)
+	view := ui.NewTester(m.View, 1180, 1100)
+	clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
 	waitPhaseB(t, func() bool {
 		_, err, loading := m.providerModelsSnapshot("magpie")
 		return !loading && err != nil
 	})
-	view := ui.NewTester(m.View, 1180, 1100)
+	view.Frame()
 	if !view.HasText(m.Text("modelsErrNotFound")) {
 		t.Fatalf("expected friendly 404 hint %q in %q", m.Text("modelsErrNotFound"), view.Texts())
 	}
@@ -379,12 +383,13 @@ func TestModelSettingsProbeDetailsFoldedUntilExpanded(t *testing.T) {
 		return !running && len(results) == 2
 	})
 	m.SetConfigSubPage(ConfigSubModel)
-	_ = ui.Render(m.View, 1180, 1100, 1)
+	view := ui.NewTester(m.View, 1180, 1100)
+	clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
 	waitPhaseB(t, func() bool {
 		models, _, loading := m.providerModelsSnapshot("magpie")
 		return !loading && len(models) == 1
 	})
-	view := ui.NewTester(m.View, 1180, 1100)
+	view.Frame()
 	if !view.HasText(m.Text("probePassed")) || !view.HasText(m.Text("probeSystem")) {
 		t.Fatalf("expected active protocol probe summary, got %q", view.Texts())
 	}
@@ -426,12 +431,13 @@ func TestProbeUnmatchedFixedProtocolShowsNotProbed(t *testing.T) {
 	}
 	m.mu.Unlock()
 	m.SetConfigSubPage(ConfigSubModel)
-	_ = ui.Render(m.View, 1180, 1100, 1)
+	view := ui.NewTester(m.View, 1180, 1100)
+	clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
 	waitPhaseB(t, func() bool {
 		_, _, loading := m.providerModelsSnapshot("openai")
 		return !loading
 	})
-	view := ui.NewTester(m.View, 1180, 1100)
+	view.Frame()
 	if !view.HasText(m.Text("probeNone")) {
 		t.Fatalf("expected probeNone when configured protocol has no doctor record, got %q", view.Texts())
 	}

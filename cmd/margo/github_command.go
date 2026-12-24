@@ -229,7 +229,7 @@ func runGitHubStatus(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("github status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "write JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, args); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 0 {
@@ -258,7 +258,7 @@ func runGitHubImport(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("github import", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "write JSON")
-	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() > 1 {
@@ -313,7 +313,7 @@ func runGitHubLogin(args []string, stdin io.Reader, stdout, stderr io.Writer) in
 	web := fs.Bool("web", false, "authenticate in web browser using isolated ephemeral gh flow")
 	tokenStdin := fs.Bool("token-stdin", false, "read Personal Access Token from standard input")
 	jsonOut := fs.Bool("json", false, "write JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, args); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 0 {
@@ -386,7 +386,7 @@ func runGitHubUse(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	useDefault := fs.Bool("default", false, "switch back to default GitHub credentials")
 	jsonOut := fs.Bool("json", false, "write JSON")
-	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if (*useDefault && fs.NArg() != 0) || (!*useDefault && fs.NArg() != 1) {
@@ -459,7 +459,7 @@ func runGitHubLogout(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("github logout", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "write JSON")
-	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() > 1 {
@@ -538,7 +538,7 @@ func runGitHubAccept(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("github accept", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "write JSON")
-	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {

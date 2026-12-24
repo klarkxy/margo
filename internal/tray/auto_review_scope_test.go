@@ -290,9 +290,29 @@ func TestOrderedRulesReviewReworkRegressions(t *testing.T) {
 	cfgPT.Routes = []store.RouteConfig{{Name: "deep", Action: store.RouteActionReview, Plan: "groups", Timeout: "20m"}}
 	m.cfgBase, m.cfgForm = cfgPT, newConfigForm(cfgPT)
 	vCard := ui.NewTester(func(c *ui.Context) { m.renderRuleConditionChips(c, lightPalette, cfgPT.Routes[0]) }, 800, 200)
+	if vCard.HasText(m.Text("cfgTimeout") + ": 20m") {
+		t.Fatal("rule override details should start collapsed")
+	}
+	if err := vCard.Click(m.Text("ruleModelOptions")); err != nil {
+		t.Fatal(err)
+	}
+	vCard.Frame()
 	cardText := strings.Join(vCard.Texts(), " | ")
 	if !strings.Contains(cardText, m.Text("runPreviewPlan")+": "+m.planValueLabel("groups")) || !strings.Contains(cardText, m.Text("cfgTimeout")+": 20m") {
 		t.Fatalf("rule card missing plan/timeout badges: %s", cardText)
+	}
+
+	// Duplicate rule names still receive independent disclosure state by row.
+	cfgPT.Routes = []store.RouteConfig{{Name: "same", Model: "p/a"}, {Name: "same", Model: "p/b"}}
+	m.cfgForm = newConfigForm(cfgPT)
+	m.SetExpanded("rule-card:overrides:0", true)
+	vRules := ui.NewTester(func(c *ui.Context) {
+		m.renderRuleConditionChips(c, lightPalette, cfgPT.Routes[0], 0)
+		m.renderRuleConditionChips(c, lightPalette, cfgPT.Routes[1], 1)
+	}, 800, 240)
+	vRules.Frame()
+	if !vRules.HasText("p/a") || vRules.HasText("p/b") {
+		t.Fatalf("rule disclosure state leaked across rows: %q", vRules.Texts())
 	}
 
 	// 9. Settings PR preview distinguishes prRuleSkipped, prRoleExcluded, prAuthorExcluded, prNoRuleMatch.

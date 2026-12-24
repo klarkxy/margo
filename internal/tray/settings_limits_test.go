@@ -12,9 +12,42 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func chooseLimit(t *testing.T, v *ui.Tester, label, mode string) {
+	t.Helper()
+	v.Frame()
+	if err := v.Click(label + ": " + mode); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+}
+
+func hasLimitEditor(v *ui.Tester, label string) bool {
+	for _, a := range v.AccessAll() {
+		if a.Role == ui.RoleTextField && a.Name == label {
+			return true
+		}
+	}
+	return false
+}
+
+func localizedCustomMode(v *ui.Tester, label string) string {
+	for _, a := range v.AccessAll() {
+		for _, table := range stringTable {
+			mode := table["limitCustomValue"]
+			if a.Name == label+": "+mode {
+				return mode
+			}
+		}
+	}
+	return "Custom"
+}
+
 func editLimit(t *testing.T, v *ui.Tester, label, raw string) {
 	t.Helper()
 	v.Frame()
+	if !hasLimitEditor(v, label) {
+		chooseLimit(t, v, label, localizedCustomMode(v, label))
+	}
 	for _, a := range v.AccessAll() {
 		if a.Role == ui.RoleTextField && a.Name == label {
 			v.ClickAt(a.Bounds.X+a.Bounds.W/2, a.Bounds.Y+a.Bounds.H/2)
@@ -88,9 +121,7 @@ func TestEditableQuotaRoundTrip(t *testing.T) {
 			t.Fatalf("expected only the hourly limit to change: got %#v; want %#v", m.cfgBase, want)
 		}
 	}
-	if err := v.Click("10"); err != nil {
-		t.Fatal(err)
-	}
+	editLimit(t, v, m.Text("quotaHour"), "10")
 	v.Frame()
 	for _, label := range []string{fmt.Sprintf(m.Text("limitUsage"), 42, "1000"), fmt.Sprintf(m.Text("limitCandidate"), 10), m.Text("limitWait")} {
 		if !v.HasText(label) {
@@ -132,6 +163,7 @@ func TestEditableLimitErrorsBlockApply(t *testing.T) {
 			m, f := phaseBFixture(t, cfg)
 			m.SetConfigSubPage(tc.page)
 			m.advReviewOpen, m.advPollingOpen = true, true
+			m.SetExpanded("diagnostics:settings", true)
 			v := ui.NewTester(m.View, 1164, 1200)
 			editLimit(t, v, m.Text(tc.label), tc.value)
 			if m.configApplyError() != nil || !m.cfgDirty {
@@ -156,9 +188,7 @@ func TestLimitResetAndExplicitDefault(t *testing.T) {
 	checkDraftFields(t, m, "concurrency")
 	editLimit(t, v, m.Text("cfgConcurrency"), "2")
 	checkDraftFields(t, m, "concurrency")
-	if err := v.Click(m.Text("limitReset")); err != nil {
-		t.Fatal(err)
-	}
+	chooseLimit(t, v, m.Text("cfgConcurrency"), m.Text("limitFollowDefault"))
 	v.Frame()
 	checkDraftFields(t, m)
 	if f.saveCalls != 0 || m.cfgForm.Concurrency != "" {
@@ -169,7 +199,7 @@ func TestLimitResetAndExplicitDefault(t *testing.T) {
 	editLimit(t, v, m.Text("cfgTimeout"), "0")
 	checkDraftFields(t, m, "timeout")
 	m.SetConfigSubPage(ConfigSubPolling)
-	editLimit(t, v, m.Text("qDebounce"), "0s")
+	chooseLimit(t, v, m.Text("qDebounce"), m.Text("limitImmediately"))
 	editLimit(t, v, m.Text("quotaDay"), "0")
 	checkDraftFields(t, m, "timeout", "watch.debounce")
 	next, err := m.cfgForm.toConfig(m.cfgBase)
@@ -211,22 +241,18 @@ func TestLimitKeyboardRestoreOriginal(t *testing.T) {
 	t.Fatal("Tab never reached the concurrency editor")
 }
 
-func TestTimeoutPresetRestoresInheritanceAfterEmptyInput(t *testing.T) {
+func TestTimeoutDefaultRestoresInheritanceAfterEmptyInput(t *testing.T) {
 	m, client := phaseBFixture(t, store.DefaultConfig())
 	m.SetConfigSubPage(ConfigSubReview)
 	v := ui.NewTester(m.View, 1164, 900)
-	if err := v.Click("10m"); err != nil {
-		t.Fatal(err)
-	}
+	editLimit(t, v, m.Text("cfgTimeout"), "10m")
 	v.Frame()
 	checkDraftFields(t, m, "timeout")
 	editLimit(t, v, m.Text("cfgTimeout"), "")
 	if !m.cfgForm.emptyLimits["timeout"] {
 		t.Fatal("clearing text was treated as reset")
 	}
-	if err := v.Click(m.Text("cfgTimeoutNone")); err != nil {
-		t.Fatal(err)
-	}
+	chooseLimit(t, v, m.Text("cfgTimeout"), m.Text("cfgTimeoutNone"))
 	v.Frame()
 	checkDraftFields(t, m)
 	if m.cfgForm.Timeout != "" || client.saveCalls != 0 {
@@ -307,9 +333,7 @@ func TestGlobalDailyTokenBudgetRoundTripAndValidation(t *testing.T) {
 		}
 	}
 
-	if err := v.Click("2M"); err != nil {
-		t.Fatal(err)
-	}
+	editLimit(t, v, m.Text("quotaTokensDay"), "2M")
 	v.Frame()
 	for _, want := range []string{
 		fmt.Sprintf(m.Text("tokenUsage"), "2.5M", "5M"),

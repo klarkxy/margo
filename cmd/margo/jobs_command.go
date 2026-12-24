@@ -49,7 +49,7 @@ func runJobs(args []string) int {
 		fmt.Fprintln(fs.Output(), "Usage: margo jobs [attempt ID] [--json]\n       margo jobs <wait|retry> --help")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() > 1 {
@@ -174,13 +174,7 @@ func attemptTerminalExit(outcome string) (int, bool) {
 }
 
 func runJobsAction(action string, args []string) int {
-	ctx := context.Background()
-	if action == "wait" {
-		var stop context.CancelFunc
-		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-		defer stop()
-	}
-	return runJobsActionContext(ctx, action, args)
+	return runJobsActionContext(context.Background(), action, args)
 }
 
 func runJobsActionContext(ctx context.Context, action string, args []string) int {
@@ -210,8 +204,13 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 		fmt.Fprintln(fs.Output(), usage)
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"timeout": action == "wait"})); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, map[string]bool{"timeout": action == "wait"})); err != nil {
 		return flagExitCode(err)
+	}
+	if action == "wait" {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
 	}
 	if fs.NArg() != 1 {
 		return reportJobError(*asJSON, "", "", 2, errors.New("expected one attempt ID"))

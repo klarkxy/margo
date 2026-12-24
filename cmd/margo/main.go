@@ -24,6 +24,15 @@ func main() {
 }
 
 func run(args []string) int {
+	if len(args) > 0 {
+		if code, handled := dispatchCLIHelp(args, os.Stderr); handled {
+			return code
+		}
+	}
+	return runCommand(args)
+}
+
+func runCommand(args []string) int {
 	if len(args) == 0 {
 		return runReview(args)
 	}
@@ -58,13 +67,6 @@ func run(args []string) int {
 		return runConfig(args[1:])
 	case "state-import":
 		return runStateImport(args[1:])
-	case "help", "--help", "-h":
-		if len(args) != 1 {
-			fmt.Fprintf(os.Stderr, "unexpected argument %q\n", args[1])
-			return 2
-		}
-		usage()
-		return 0
 	default:
 		if strings.HasPrefix(args[0], "-") {
 			return runReview(args)
@@ -76,33 +78,7 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `Usage:
-  margo review [--fs BACKEND] [--layerfs-project STORE/PROJECT [--layerfs-branch BRANCH] [--layerfs-root DIR]] [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--fresh]
-  margo pr <owner/repo#N | PR URL> [--fs BACKEND] [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh]
-  margo drafts [--all] [draft ID] [--json]
-  margo drafts preview <draft ID> [--drop finding-id[,finding-id...]] [--json]
-  margo post <draft ID> [--reconcile | [--drop finding-id[,finding-id...]] [--yes]] [--json]
-  margo discard <draft ID>
-  margo jobs [attempt ID] [--json]
-  margo jobs wait <attempt ID> [--json] [--timeout DURATION]
-  margo jobs retry <attempt ID> [--fresh] [--json]
-  margo serve
-  margo serve status
-  margo github [status [--json] | login [--web | --token-stdin] [--json] | import [login] [--json] | use (<login> | --default) [--json] | logout [login] [--json] | accept <owner/repo> [--json]]
-  margo providers [list [--json] | add [name] [--preset NAME] [--url URL] [--protocol PROTO] [--key-stdin | --key-env ENV] [--model ID] | remove <name> | set-key <name> --key-stdin | clear-key <name> | test [name] [--model ID]]
-  margo pools [list [--json] | add <name> <model>... [--strategy failover|round_robin] [--overflow] [--set-default] | remove <name>]
-  margo models [--filter SUBSTR] [--provider NAME] [--json] [--set ID | --model ID] [--repo owner/repo|path | --author LOGIN] [--protocol PROTO] [--effort LEVEL] [--max-concurrency N]
-  margo repos [list [--json] | set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--max-lines N|unlimited] [--inline-min-severity LEVEL|default] [--auto-post true|false|default] | clear <owner/repo|path>]
-  margo config path
-  margo config validate [--json]
-  margo config explain [--repo owner/repo | --path DIR] [--author LOGIN] [--role ROLE] [--model ID] [--effort LEVEL] [--timeout DURATION] [--intensity LEVEL] [--json]
-  margo config limits [--per-hour N] [--per-day N] [--tokens-per-day N|0|unlimited] [--json]
-  margo doctor [--quick] [model]
-
-With no command, margo review is implied.
-With --layerfs-project, margo review reads committed changes directly from LayerFS.
-Without --layerfs-project or --head, margo review compares the working tree (staged, unstaged and untracked changes) against HEAD, or against merge-base(--base, HEAD) when --base is given. Pass --base REV --head REV to review committed changes only.
-`)
+	printRootHelp(os.Stderr, helpEnglish)
 }
 
 func exitCode(err error) int {
@@ -259,7 +235,7 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	quick := fs.Bool("quick", false, "skip 260-line prompt cache double-probe for fast connectivity check")
 	fs.Usage = func() { fmt.Fprintln(fs.Output(), "Usage: margo doctor [--quick] [model]") }
-	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() > 1 {

@@ -68,9 +68,13 @@ func (m *Model) runsPage(c *ui.Context, status api.Status, attempts []engine.Att
 
 func (m *Model) runsSidebar(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary, active int) {
 	pal := pal(c)
-	ui.Column(c).Fill().BorderWidth(0, 1, 0, 0).BorderColor(pal.Border).Padding(20, 24).Gap(10).Children(func() {
+	pad := float32(20)
+	if width, _ := c.Size(); width < compactWidth {
+		pad = 14
+	}
+	ui.Column(c).Fill().BorderWidth(0, 1, 0, 0).BorderColor(pal.Border).Padding(12, pad).Gap(12).Children(func() {
 		uiPageHeader(c, m.Text("navRuns"), fmt.Sprintf(m.Text("runsActiveCount"), active), func() {
-			button := uiButtonStyled(c, m.Text("customLinkToggle"), btnSecondary, 7.5, 3.5, 12).Shrink(0).
+			button := uiButtonStyled(c, m.Text("customLinkToggle"), btnPrimary, 7.5, 3.5, 12).Shrink(0).
 				Disabled(m.suspendedInput != nil && m.manualEnqueueBusy())
 			if button.Clicked() {
 				m.setManualReviewOpen(true)
@@ -91,17 +95,65 @@ func (m *Model) runsSidebar(c *ui.Context, attempts []engine.AttemptView, prs []
 	})
 }
 
-// runsDetail keeps a run snapshot even after it ages out of the newest-page
-// snapshot, and falls back to the selected PR overview when no run is selected.
+func (m *Model) runsOverviewTarget() *notificationDetail {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.notification != nil {
+		return m.notification
+	}
+	return m.runsPRTarget
+}
+
+// runsDetail keeps the selected history snapshot even if it ages out. The
+// current queue never substitutes an unrelated PR when filters hide a selection.
 func (m *Model) runsDetail(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary) {
 	if m.enqueueAdvOpen {
 		m.manualReview(c)
 		return
 	}
-	if m.notificationView() != nil || m.selectedAttempt.ID == "" {
-		m.detail(c, groups, groups)
+	if m.notificationView() != nil {
+		m.detail(c, groups, nil)
 		return
 	}
+	if m.selectedAttempt.ID == "" {
+		repo, number := m.Selection()
+		item, found := findPRItem(groups, repo, number)
+		target := m.runsOverviewTarget()
+		explicit := target != nil && target.repo == repo && target.number == number
+		if found && (explicit || matchesQueueFilter(item.View, m.queueFilter)) {
+			if item.View.Publishing || len(item.publishingDrafts) > 0 {
+				ui.Text(c, m.Text("publishingDraft")).FontSize(13).Bold().TextColor(pal(c).Accent).Margin(12, 24, 0, 24)
+			}
+			m.detail(c, groups, []RepoGroup{{Repo: repo, Items: []PRItem{item}}})
+			return
+		}
+		if explicit {
+			ui.Column(c).Fill().Padding(20, 24).Gap(8).Children(func() {
+				ui.Text(c, prRef(repo, number)).FontSize(15).Bold().TextColor(pal(c).Text)
+				ui.Link(c, m.Text("openGitHub"), target.pullURL()).TextColor(pal(c).Accent)
+			})
+			return
+		}
+	} else if m.queueFilter == queueFilterHistory || selectedAttemptInCurrentQueue(m.selectedAttempt, prs, m.queueFilter) ||
+		m.queueFilter == queueFilterAll && m.selectedAttempt.PR == "" {
+		m.runsAttemptDetail(c, attempts, prs, groups, drafts)
+		return
+	}
+	ui.Column(c).Fill().Padding(20, 24).Children(func() {
+		ui.Text(c, m.Text("auditQueueSelectRun")).FontSize(13).TextColor(pal(c).TextMuted)
+	})
+}
+
+func selectedAttemptInCurrentQueue(attempt engine.AttemptView, prs []engine.PRView, filter int) bool {
+	pr, found := jobPR(attempt, prs)
+	if !found || !matchesQueueFilter(pr, filter) {
+		return false
+	}
+	latest := queueLatest(pr)
+	return latest != nil && latest.ID == attempt.ID
+}
+
+func (m *Model) runsAttemptDetail(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary) {
 	for _, attempt := range attempts {
 		if attempt.ID == m.selectedAttempt.ID {
 			m.selectedAttempt = attempt

@@ -619,6 +619,16 @@ func TestRepoExcludedPreferencePendingIdentity(t *testing.T) {
 	}
 }
 
+func hasRecoveredReviewAccount(v *ui.Tester, m *Model, login string) bool {
+	operations := fmt.Sprintf(m.Text("repoAccessOperations"), m.Text("repoAccess_available"), m.Text("repoAccess_undetermined"))
+	for _, text := range v.Texts() {
+		if strings.HasPrefix(text, "@"+login+" · ") && strings.Contains(text, operations) && strings.Contains(text, m.Text("repoPostUnknown")) {
+			return true
+		}
+	}
+	return false
+}
+
 func TestRepoRecoversTemporaryIdentityError(t *testing.T) {
 	for _, timeout := range []bool{false, true} {
 		t.Run(fmt.Sprintf("timeout=%t", timeout), func(t *testing.T) {
@@ -671,7 +681,7 @@ func TestRepoRecoversTemporaryIdentityError(t *testing.T) {
 			}
 			waitPhaseB(t, func() bool {
 				v.Frame()
-				return strings.Contains(strings.Join(v.Texts(), " "), "@reviewer[bot] · "+m.Text("repoPostUnknown"))
+				return hasRecoveredReviewAccount(v, m, "reviewer[bot]")
 			})
 			if m.ActivePage() != PageRepos || f.saveCalls != 0 {
 				t.Fatal("recovery changed page or saved configuration")
@@ -775,7 +785,7 @@ func TestRepoIdentityAfterExternalSetup(t *testing.T) {
 	}
 	waitPhaseB(t, func() bool {
 		v.Frame()
-		return strings.Contains(strings.Join(v.Texts(), " "), "@newbot · "+m.Text("repoPostUnknown"))
+		return hasRecoveredReviewAccount(v, m, "newbot")
 	})
 	if m.ActivePage() != PageRepos || f.saveCalls != 0 {
 		t.Fatal("unexpected navigation or save")

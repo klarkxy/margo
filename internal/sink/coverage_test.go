@@ -103,7 +103,7 @@ func TestGitHubReviewAndVerdictReflectCoverageSummary(t *testing.T) {
 	zhDraft := partialDraft
 	zhDraft.Language = "zh"
 	zhBody, _, _, _ := GitHubReview(zhDraft, nil, nil)
-	for _, want := range []string{"审查覆盖率: `partial` (2/3 个文件)", "## 未完整审查的文件", "`internal/slow.go` (`timeout`)"} {
+	for _, want := range []string{"审查覆盖率: `部分完成` (2/3 个文件)", "## 未完整审查的文件", "`internal/slow.go` (`timeout`)"} {
 		if !strings.Contains(zhBody, want) {
 			t.Fatalf("zh GitHubReview body missing %q:\n%s", want, zhBody)
 		}

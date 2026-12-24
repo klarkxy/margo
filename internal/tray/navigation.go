@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -85,6 +86,7 @@ func (m *Model) navigate(dest int) {
 	if m.repoShortcutQuery {
 		m.clearRepoQuery()
 	}
+	m.runsPRTarget = nil
 	switch dest {
 	case navReviews:
 		m.activePage = PageWorkbench
@@ -111,6 +113,22 @@ func (m *Model) navigate(dest int) {
 			m.cfgSubPage = m.clampSettingsSubLocked(m.lastSettingsSub)
 		}
 	}
+}
+
+// openRunsPR is an explicit destination, not a fallback to a queue row. The
+// exact target stays usable while the accepted request enters the PR snapshot.
+func (m *Model) openRunsPR(key state.PRKey) {
+	m.setManualReviewOpen(false)
+	m.navigate(navRuns)
+	m.runsTab, m.queueFilter = runsQueue, queueFilterAll
+	m.openRunsPRDetails(key.FullName(), key.Number)
+}
+
+func (m *Model) openRunsPRDetails(repo string, number int) {
+	m.openReview(repo, number)
+	m.mu.Lock()
+	m.runsPRTarget = &notificationDetail{repo: strings.ToLower(repo), number: number}
+	m.mu.Unlock()
 }
 
 // Settings tabs remember their own page even while the shared settings page
@@ -335,6 +353,7 @@ func (m *Model) sectionTabs(c *ui.Context) {
 				m.setManualReviewOpen(false)
 				m.mu.Lock()
 				m.notification = nil
+				m.runsPRTarget = nil
 				m.batch.Open = false
 				m.mu.Unlock()
 				m.refreshLiveAsync()

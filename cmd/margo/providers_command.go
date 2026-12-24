@@ -106,7 +106,7 @@ func runProvidersList(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("providers list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "write JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, args); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 0 {
@@ -220,7 +220,7 @@ func runProvidersAdd(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	defaultModel := fs.String("model", "", "optional default model ID to set with this provider")
 	replace := fs.Bool("replace", false, "update existing provider if name already exists")
 	valueFlags := map[string]bool{"preset": true, "url": true, "protocol": true, "key-env": true, "model": true}
-	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, valueFlags)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() > 1 {
@@ -335,7 +335,7 @@ func runProvidersRemove(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("providers remove", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	keepKey := fs.Bool("keep-key", false, "keep API key in OS credential store")
-	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
@@ -373,7 +373,7 @@ func runProvidersSetKey(args []string, stdin io.Reader, stdout, stderr io.Writer
 	fs := flag.NewFlagSet("providers set-key", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	keyStdin := fs.Bool("key-stdin", true, "read API key from stdin")
-	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 || !*keyStdin {
@@ -441,7 +441,7 @@ func runProvidersTest(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	modelFlag := fs.String("model", "", "optional model ID to run a quick system+tool probe")
 	valueFlags := map[string]bool{"model": true}
-	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, valueFlags)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() > 1 {

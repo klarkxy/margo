@@ -54,12 +54,13 @@ type manualEnqueueForm struct {
 }
 
 type manualEnqueueResult struct {
-	form     manualEnqueueForm
-	key      state.PRKey
-	revision uint64
-	session  uint64
-	fromRow  bool
-	err      error
+	form         manualEnqueueForm
+	requestedKey state.PRKey
+	key          state.PRKey
+	revision     uint64
+	session      uint64
+	fromRow      bool
+	err          error
 }
 
 // The form itself is owned by the view. Never update its input controls from
@@ -123,9 +124,9 @@ func (m *Model) applyManualEnqueueResult() (inFlight bool, err error) {
 		// PR so pressing Submit again cannot replace the accepted request.
 		if result.err == nil {
 			if result.fromRow {
-				m.enqueueRowAccepted = result.key
+				m.enqueueRowAccepted = result.requestedKey
 			} else {
-				m.enqueueEarlierAccepted = result.key
+				m.enqueueEarlierAccepted = result.requestedKey
 			}
 		}
 		return inFlight, m.enqueueFormError
@@ -167,7 +168,7 @@ func (m *Model) prepareManualEnqueue() func(context.Context) error {
 	}
 	params := form.params()
 	result := manualEnqueueResult{
-		form: form, key: key, revision: m.enqueueFormRevision, session: m.enqueueFormSession,
+		form: form, requestedKey: key, revision: m.enqueueFormRevision, session: m.enqueueFormSession,
 		fromRow: m.suspendedInput != nil,
 	}
 	m.mu.Lock()
@@ -183,7 +184,10 @@ func (m *Model) prepareManualEnqueue() func(context.Context) error {
 	m.enqueueSuccess = ""
 	m.enqueueRepeatAllowed = false
 	return func(ctx context.Context) error {
-		_, _, result.err = m.client.RequestReview(ctx, ref, params, "tray")
+		result.key, _, result.err = m.client.RequestReview(ctx, ref, params, "tray")
+		if result.err == nil && state.ValidatePRKey(result.key) != nil {
+			result.key = result.requestedKey
+		}
 		m.mu.Lock()
 		m.enqueueInFlight = false
 		m.enqueueResult = &result

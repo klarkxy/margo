@@ -47,7 +47,7 @@ func runReposList(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "write JSON")
 	fs.Usage = func() { fmt.Fprintln(fs.Output(), "usage: margo repos [list] [--json]") }
-	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 0 {
@@ -164,7 +164,7 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 		"inline-min-severity": true,
 		"auto-post":           true,
 	}
-	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, valueFlags)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
@@ -351,7 +351,7 @@ func runReposClear(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("repos clear", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(fs.Output(), "usage: margo repos clear <owner/repo|path>") }
-	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {

@@ -1,0 +1,231 @@
+# 詳細リファレンス
+
+[はじめに](README.ja.md) · [ユーザーガイド](guide.ja.md) · [English](reference.md) · [简体中文](reference.zh-CN.md)
+
+このリファレンスでは、レビュー設定、ルーティング、リソース上限、バックグラウンド処理、ファイルシステムバックエンドを説明します。インストール、プロバイダーの設定、日常的なレビューの手順は[ユーザーガイド](guide.ja.md)をご覧ください。
+
+## プロバイダーとモデルの上書き設定
+
+現在のプリセットと対応プロトコルは、[モデルに接続する](guide.ja.md#connect-a-model)をご覧ください。次のコマンドで、モデルの検索、モデル単位のプロトコル指定、リポジトリ別または作成者別のモデル指定ができます。
+
+```sh
+margo models --filter claude
+margo models --set upstream/claude-sonnet-4-5 --protocol anthropic
+margo models --set upstream/deepseek-chat --repo owner/repo
+margo models --set upstream/deepseek-chat --author 'dependabot[bot]'
+```
+
+プロバイダー名とモデル ID は、実際に設定したものに置き換えてください。これらのコマンドは PowerShell と POSIX シェルの両方で使えます。
+
+## モデルプールと宣言的ルーティング
+
+複数のプロバイダーのモデルを `@<pool>` エイリアスにまとめると、レビューの実行単位で利用するモデルを固定でき、自動フェイルオーバーまたはラウンドロビン（`round_robin`）による負荷分散を利用できます。Margo は 1 回の実行で同じプールメンバーを各サブエージェントに割り当て、L0–L2 のプロンプトキャッシュを再利用します。障害のある接続先はエンドポイントごとのサーキットブレーカーで切り離し、予備モデルへの切り替え時はチェックポイントから完了済みのレビュー工程を再利用します。
+
+```sh
+margo pools add daily upstream/deepseek-chat deepseek/deepseek-chat --strategy failover --set-default
+margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
+margo doctor --quick @daily
+```
+
+`concurrency` は同時に実行できる PR レビュー数（既定値は 2）、`worker_concurrency` はモデルを問わず同時に稼働できるワーカーの総数（既定値は 8）を制限します。キューに入った PR は、PR の実行枠とワーカー枠の両方に空きができてから開始します。ワーカーが 1～2 枠空くだけでも次の PR の Survey と Planner を先行して実行できますが、ワーカーが満杯なら新しい PR を開始しません。
+
+ローカルから直接依頼したレビュー（`margo pr`、`margo jobs retry`、`margo-tray` の手動レビュー、ローカルの `POST /api/reviews`）はバックグラウンド処理より優先されます。バックグラウンドの `watch`、`batch_retry`、`/margo recheck` は直接依頼に含まれません。バックグラウンド処理で `concurrency` の枠が埋まっていても、ワーカーに空きがあれば、進行中のレビューを止めずに優先枠を 1 つ（`+1`）借りて開始できます。また、ワーカープールと GitHub の読み取りスケジューラーの両方でバックグラウンド処理より先に扱われます。
+
+モデルごとの `max_concurrency` は任意で、既定では無制限です。`margo-tray` のモデルプール、デフォルトモデル、プロバイダーの各画面、または `margo models --model <provider/model> --max-concurrency <N>` から、既定の `@pool` を変更せずに個々のモデルへ設定できます。`overflow` を有効にしたプール（`margo pools add --overflow`）では、実行中のモデルがモデル単位の上限に達していても、ワーカー全体に空きがあれば、レビュー担当または再確認担当のエージェントをプール内で後ろに並ぶモデルで開始できます。そのエージェントは Survey の要約を起点とし、自身の処理が終わるまで同じメンバーを使います。Survey と Planner は常に、そのレビューの実行に割り当てられたモデルを使います。
+
+```json
+{
+  "models": {
+    "upstream/deepseek-chat": { "max_concurrency": 4 }
+  },
+  "pools": {
+    "daily": { "models": ["upstream/deepseek-chat", "deepseek/deepseek-chat"], "overflow": true }
+  }
+}
+```
+
+複数のリポジトリや組織を運用する場合、`config.json` の `routes` は一致するルールを上から順に評価し、項目ごとに適用します。`repos` にはグロブと `!` による除外、`authors` には `@login*` 形式のグロブや GitHub のロール（`OWNER`、`MEMBER`、`COLLABORATOR`、`CONTRIBUTOR`、`FIRST_TIME_CONTRIBUTOR` など）を指定できます。この設定は既存の `repos[]` と `people[]` より優先されます。
+
+```json
+{
+  "model": "@daily",
+  "pools": {
+    "daily": {
+      "strategy": "failover",
+      "models": ["upstream/deepseek-chat", "deepseek/deepseek-chat"]
+    },
+    "heavy": {
+      "strategy": "failover",
+      "models": ["upstream/claude-opus-4-1"],
+      "effort": "high"
+    }
+  },
+  "routes": [
+    {
+      "name": "bots-fast",
+      "authors": ["@*bot*"],
+      "model": "deepseek/deepseek-chat",
+      "intensity": "light",
+      "effort": "low"
+    },
+    {
+      "name": "external-contributors",
+      "authors": ["CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"],
+      "intensity": "heavy",
+      "effort": "high"
+    },
+    {
+      "name": "core-org",
+      "repos": ["my-org/*", "!my-org/legacy-*"],
+      "model": "@heavy"
+    }
+  ]
+}
+```
+
+任意のリポジトリ、PR 作成者、ロールの組み合わせで、有効な設定と適用元のルールを確認できます。
+
+```sh
+margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
+```
+
+## リポジトリ単位の設定と日次トークン予算
+
+リポジトリ単位のレビュー設定（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`max_lines`、`inline_min_severity`、`auto_post`、`generated_globs`）は、`repos[]` または CLI の `margo repos` から上書きできます。一致する `routes` が `repos[]` より優先され、`repos[]` はグローバルの既定値より優先されます。
+
+```sh
+# リポジトリ別にモデル、レビュー設定、日次トークン予算、自動投稿ポリシーを指定
+margo repos set my-org/service --model @heavy --effort high --timeout 20m --idle-timeout 3m --language en --tokens-per-day 2M --auto-post false
+
+# 設定済みリポジトリを一覧表示し、default/unlimited で個別の上書きを解除するか、すべてのレビュー上書きを解除
+margo repos list
+margo repos set my-org/service --tokens-per-day unlimited --auto-post default
+margo repos clear my-org/service
+```
+
+`margo config limits` で、自動監視のグローバル上限（`watch.limits.per_hour`、`watch.limits.per_day`、`watch.limits.tokens_per_day`）を設定できます。日次トークン予算には接尾辞（`k`、`M`、`B`）や `unlimited` / `0` を使えます。予算はローカル時刻の暦日ごとに、自動監視によるレビューに適用されます。手動レビューは引き続き実行できます。当日のトークン使用量とリポジトリ別の内訳は `margo serve status` で確認できます。
+
+```sh
+margo config limits --per-hour 5 --per-day 30 --tokens-per-day 10M
+margo config limits --tokens-per-day unlimited
+margo config explain --repo my-org/service
+margo serve status
+```
+
+`max_lines` は変更行数でレビュー範囲に上限を設けます。`config.json` のグローバル設定と `repos[]` のリポジトリ設定があり、後者が優先されます。グローバルでは `0` または未設定が無制限を意味します。リポジトリでは `0`、`default`、`unlimited` が上書きの解除を意味し、グローバル値に従います。負の値はいずれの設定でも無効です。この上限が適用されるのは自動監視によるレビューだけで、トレイや CLI からの手動レビューは対象外です。Margo が実際にレビューする差分の追加行数と削除行数を合算します。ロックファイル、生成ファイル、バイナリなど、レビューから除外されたファイルは数えません。上限を超えた PR はモデルを呼び出す前にスキップされ、`too_large` として記録されます。同じ HEAD は再試行せず、新しいコミットが追加された時点で再判定します。
+
+```sh
+# 変更が 5000 行を超える PR の自動レビューをスキップ
+margo repos set my-org/service --max-lines 5000
+
+# リポジトリの上書きを解除し、グローバルの上限に戻す
+margo repos set my-org/service --max-lines unlimited
+margo config explain --repo my-org/service
+```
+
+`--max-lines unlimited`、`--max-lines default`、`--max-lines 0` はどれもリポジトリ設定を解除する指定で、グローバルの `max_lines` は引き続き適用されます。たとえばグローバルの上限が 100 行、リポジトリの上書きが 5000 行なら、解除後は 100 行に戻り、`margo config explain --repo` には `source=config` と表示されます。
+
+`inline_min_severity` は、インラインコメントとして投稿する指摘の最低重大度です。`critical`、`error`、`warning`、`info` を指定できます。既定値は `warning` です。その場合、`info` の指摘は別々のインラインコメントや通知ではなく、レビュー要約の折りたたみ可能な `<details>` 欄に入ります。`info` に設定すると、すべての指摘をインラインにする従来の動作に戻せます。`config.json` でグローバルに、または `repos[]` でリポジトリ単位に設定できます。リポジトリ設定が優先され、その値と出所は `margo config explain --repo` で確認できます。
+
+レビューの判定にはすべての指摘が引き続き反映されます。ローカルの下書き、トレイの詳細画面、`margo drafts preview` では、折りたたみ欄に入る指摘が表示で区別されます。投稿済みのレビューには投稿時点のしきい値が保持されるため、後で設定を変えても既存の履歴や投稿結果の照合用プレビューは変わりません。トレイでは**設定 → 公開**にグローバル設定があり、リポジトリ編集画面から個別に上書きできます。別のリポジトリへレビュー設定をコピーする際、`inline_min_severity` はほかのレビュー上書き設定とともに引き継ぎ、`auto_post` はグローバルの既定値に戻ります。重複する `repos[]` エントリを解消する際は適用前の要約にしきい値が表示され、グローバルのしきい値を変更した場合は未適用の変更一覧の**公開**に表示されます。
+
+```sh
+# 指摘の多いリポジトリで warning と info の指摘を要約の折りたたみ欄にまとめる
+margo repos set my-org/service --inline-min-severity error
+
+# リポジトリの上書きを解除し、グローバル設定に戻す
+margo repos set my-org/service --inline-min-severity default
+margo config explain --repo my-org/service
+```
+
+`margo pr` と `margo post` には GitHub の資格情報が必要です。`margo serve` と `margo-tray` は資格情報がなくても起動できるため、起動後にトレイ（**設定 → 公開**）または CLI で、Margo 専用の GitHub アカウントにログインするか既存のログインを取り込めます。CLI では `margo github login --web`、`margo github import [login]`、`printf '%s\n' "$TOKEN" | margo github login --token-stdin` を使えます。専用の資格情報は OS の資格情報ストアの Margo 専用領域に保存され、ターミナルの既定の `gh` ログインは変わりません。`margo-tray` や `margo github use` によるアカウントの切り替えは、`margo serve` を再起動せずに反映されます。`github.user` が未設定なら `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` の順に参照します。`github.user` が設定されていて、Margo 用の資格情報が保存されていない場合は、`gh auth token --hostname github.com --user <user>` にフォールバックします。
+
+自動レビューの対象を絞り込む際、`watch.authors` が未指定または `null` なら `OWNER`、`MEMBER`、`COLLABORATOR` が使われます。`CONTRIBUTOR` も指定できますが、既定値には含まれません。明示的な空のリストは、どの作成者にも一致しません。未知のロールや前後に空白のある値が含まれている場合は、リストを修正して確定するまで自動判定を一時停止します。トレイがロールを暗黙に除外することはありません。
+
+## インラインでの再確認と要件に関する議論
+
+`margo serve` が監視対象のオープン PR にインラインの指摘を投稿した後、権限のある参加者は、空コミットをプッシュせずに現在のコミットで指摘を 1 件だけ再確認できます。Margo が投稿した元のインラインスレッドに、`/margo recheck` を単独の行として返信します。次の行には反証やコードの場所を任意で添えられます。
+
+```text
+/margo recheck
+呼び出し元は writeLocked を呼ぶ前に、すでに s.mu.Lock() でロックを取得しています。
+```
+
+- **コマンドの対象と投稿元**：追跡対象は、監視中のオープン PR に、このローカル Margo インスタンスが現在の GitHub アカウントで投稿したインラインスレッドだけです。通常の返信、`@` メンション、Markdown の引用、コードブロックやインラインコード、ほかのボットやインスタンスのスレッド、PR 全体へのコメントは再確認の対象外です。
+- **実行権限**：`/margo recheck` を実行できるのは、人が使う GitHub アカウント（`type == "User"`）のうち、現在の PR の作成者か、リポジトリの `maintain` または `admin` 権限を確認できた共同作業者です。ボットアカウント、Margo 自身の返信と処理結果の通知、権限のないユーザー、権限を確認できないリクエストは無視されます。返信本文は信頼できない調査資料としてのみ扱い、権限や投稿設定には反映しません。
+- **ポーリング・予算・無効化**：新しい返信を探すのは、Margo がこのインスタンスで作成したアクティブなスレッドがある監視対象リポジトリだけです。5 分ごとにリポジトリ単位の差分取得 API（`GET /repos/{owner}/{repo}/pulls/comments`。更新のない区間では条件付きリクエストに `ETag` を再利用）を使います。読み取りには低優先度のキューを使い、通常のレビューの読み取りを優先します。監視を一時停止するとポーリングも止まります。通常の返信でモデルが呼び出されることはありません。明示的な `/margo recheck` は対象の `Recheck` 工程だけを実行し、Survey、Planner、すべてのレビュー担当エージェントを実行し直すことはありません。同一スレッドで短時間に届いたリクエストはまとめて処理し、処理済みコマンドの編集は無視します。同時実行枠、時間・日ごとのレビュー上限（`watch.limits.per_hour`、`watch.limits.per_day`）、日次トークン予算（`watch.limits.tokens_per_day`、`repos[].tokens_per_day`）は自動監視と共用します。`config.json` で `{"watch":{"followup":false}}` を設定すると、通常のプッシュに対するレビューとローカル履歴を維持したまま、返信のポーリングとコマンド実行を無効にできます。設定は `margo config explain` で確認できます。
+- **投稿時の動作**：個別の再確認で更新するのは指定された指摘だけです。現在のコードやテストを根拠として `rebutted`、`resolved`、`open`、`unclear` のいずれかを記録し、未解決のほかのブロッカーや PR 全体のレビュー基準は維持します。返信には有効な自動投稿ポリシー（一致する `routes[].auto_post`、次に `repos[].auto_post`、最後にグローバルの `watch.auto_post`）、現在の投稿アカウント、レビュー言語が適用されます。実行前と投稿前に、PR の状態、`HEAD`、アカウント、権限、スレッドの状態を再確認します。自動投稿がオフの場合やスレッドがすでに解決済みの場合は、確認待ちの返信をローカルの下書きとして残します（`margo drafts preview`、`margo post`、`margo discard`）。GitHub のスレッドを解決済みにしたり再開したりする操作は手動で行います。タイムアウトや再起動後は投稿意図とマーカーを照合するため、各リクエストへの返信は最大 1 件です。
+- **要件のコンテキスト**：PR レビューでは、GitHub の正式なクローズ対象 Issue のリンクと、PR の説明にある同一リポジトリの参照を、件数を限定した要件一覧にまとめます。読み取り専用ツール `read_discussion` を使えば、アクセスが許可された関連 Issue と現在の PR のコメントを必要に応じてページ単位で参照できます。
+
+## CLI の使用例
+
+```sh
+# ローカル差分のレビュー（--fresh で保存済みチェックポイントを使わずに実行）
+margo
+# 作業ツリー（ステージ済み・未ステージ・未追跡の変更）を merge-base(main, HEAD) と比較
+margo review --base main
+margo review --base main --fresh
+# コミット済みの変更のみ: merge-base(main, HEAD)..HEAD
+margo review --base main --head HEAD
+
+# GitHub PR の下書きを扱う
+margo pr 'owner/repo#123'
+margo pr 'owner/repo#123' --fresh
+margo drafts
+margo drafts preview <draft-id>
+margo post <draft-id>
+margo discard <draft-id>
+
+# バックグラウンドサービスとレビューの実行履歴
+margo serve
+margo serve status
+margo jobs
+margo jobs retry <attempt-id>
+```
+
+コマンド一覧は `margo --help`、個別のフラグや例は `margo help <command> [<subcommand>]`、実際に適用される既定値と優先順位は `margo config explain` で確認できます。
+
+主な動作仕様：
+
+- **統合レビュー処理**：レビューは共通の処理で `Survey -> Planner -> Parallel Directions -> Recheck` を実行します。1 回のレビュー内では、すべてのエージェントがバイト単位で同一の L0–L2 プロンプトキャッシュプレフィックス（`prompts/system.md` とツール定義、`prompts/context-repo.md`、`prompts/context-change.md`）を共有し、内部の推論と工程間の引き継ぎには英語を使います。ユーザー向けの出力には設定された言語（`zh`、`en`、`ja`）を使います。モデルのコンテキスト上限に近づくと、決定的な安全機構が大きすぎるツール結果を切り詰め、処理を締めくくる出力のサイズを制限します。フルレビューでは構造化された成果物 `metrics.json`、`usage.json`、`manifest.json` が生成されます。`margo-tray` はローカルサービス API を経由し、ワーカーのストリームをリアルタイムで表示し、期間別の使用量を確認できます。
+- **再開可能なチェックポイント**：レビューでは、入力のフィンガープリントにひもづけて 2 層のチェックポイントを保存します。一方は `survey`、`planner`、観点ごとの `reviewer`、`recheck` の工程単位、もう一方は同じモデルエンドポイントでのエージェント内のターン単位です。処理の中断、一時的な障害の再試行、`margo serve` の再起動、`@pool` のフェイルオーバー時には、完了済みの作業から自動的に再開します。`margo review`、`margo pr`、`margo jobs retry` に `--fresh` を追加すると最初から実行します。差分が変更されると以前のチェックポイントは自動的に無効になります。旧設定の `plan: "groups"` や `intensity` も互換性のため指定でき、実行時は統合レビュー処理が使われます。
+- `watch.wait_for_checks` を有効にすると、自動レビューは「CI チェックが存在しないことを確認済み」と「CI チェックを読み取れない状態（403/404 など）」を区別します。チェックが失敗または読み取り不能の場合はレビューを開始しません。サービスの稼働中、同じ HEAD を最大 24 時間にわたって再確認します。待機間隔は監視間隔から始まり、最長 1 時間まで倍増します。設定された監視間隔やレート制限による待機がそれより長い場合は、長い方に従います。一時停止中はこの読み取りも止まります。再試行が終了したら、手動レビューを依頼するか、新しいコミットをプッシュしてください。CI が実行中であることを確認できた場合は別の扱いとなり、HEAD を最初に検出してから最大 30 分待ちます。
+- `watch.who: requested` は個人宛てのレビュー依頼を追跡します。チームの所属から個人への依頼を推定することはありません。自動投稿の前に対象条件から外れた場合、下書きはローカルに残ります。レビュー依頼が復元されても既存の下書きは自動投稿されません。
+- 手動 PR レビューで生成された下書きはローカルに残ります。バックグラウンド監視によるレビューは、適用される自動投稿設定（一致する `routes[].auto_post`、次に `repos[].auto_post`、最後にグローバルの `watch.auto_post`）がオンなら自動投稿できます。再試行を使い切った後も失敗またはタイムアウトしたエージェントが残る場合、その不完全な下書きは自動投稿の対象外となり、手動確認用にローカルで開いた状態を維持します。
+- 投稿の中断後に下書きが照合待ちになったら、`margo post <draft-id> --reconcile` で元のレビュー投稿を照会し、重複投稿を避けます。
+- アップグレード前に `margo serve` と `margo-tray` の両方を停止し、状態ディレクトリをバックアップしてください。稼働中のビルドは `margo serve status` で確認できます。
+
+## ファイルシステムバックエンドと LayerFS
+
+必須の外部ランタイムは Git のみです。ファイルシステムバックエンドは `config.json` のトップレベルの `fs` ブロックで設定します。
+
+- `local`（既定値かつ最終フォールバック）：LayerFS の検出をスキップします。ローカルの作業ツリーをレビューする場合はディスクを直接読み取り、コミット範囲、PR、サービスでのレビューには detached 状態の Git worktree を使います。
+- `git-tree`：コミット済みのツリーを Git オブジェクトストアから直接読み取ります。コミット範囲、PR、サービスでのレビューに対応し、ディスクに detached worktree を展開しません。
+- `layerfs`：コミット範囲、PR、サービスでのレビューに LayerFS v2 のスナップショットを使います。ローカルの作業ツリーも任意でスナップショットに反映でき、レビュー中に未コミットの変更がずれるのを防げます。検出や同期に失敗すると警告を出し、`local` にフォールバックします（コミット済みの変更には detached Git worktree、作業ツリーには実際のディレクトリ）。スナップショット作成後の読み取りに失敗した場合、コミット済みの変更は同じ固定コミットの `git-tree` に、作業ツリーの変更はローカルディスクを使う `local` にフォールバックします。
+
+```json
+{
+  "fs": {
+    "backend": "layerfs",
+    "layerfs": {
+      "command": "docker",
+      "args": ["exec", "-i", "margo-layerfs", "layerfs"],
+      "root": "/data/layerfs",
+      "sync_timeout": "60s",
+      "call_timeout": "15s"
+    }
+  }
+}
+```
+
+`margo review` または `margo pr` に `--fs` を指定して、バックエンドをコマンド単位で上書きできます（`local`、`git-tree`、`layerfs`、または CLI 専用の `layerfs-strict`）。`layerfs-strict` はバックエンドエラー時にフォールバックせず、その場で失敗します。このモードの PR レビューはフォアグラウンドで実行され、結果をローカルに出力します。サービス履歴や下書きには保存されません。サービス API と `--queue` はこのモードを受け付けません。依存関係を検索する際は固定したコミットを優先し、ローカルにインストールされたファイルで補う場合はその出所を表示します。途中で打ち切られた読み取りを安全に再開するには、LayerFS が連続したバイトオフセットとそれを裏付ける証明を返す必要があります。LayerFS を有効にした後は `margo doctor` で設定を確認できます。
+
+[LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c24de70d217fa95e510c85beb2575ecfc6) をソースからビルドしてください。Margo は MCP や FUSE を介さず、2.x の JSON CLI を直接呼び出します。`fs.layerfs.command` には実行ファイルのパスを指定できます。`docker` などのラッパーを使う場合は `fs.layerfs.args` と組み合わせます（`args` を設定する場合は `command` が必須）。空欄の場合は Linux/macOS では `PATH` から探し、Windows では WSL2 から起動します。ディストリビューションは `fs.layerfs.wsl_distro` で指定します。`fs.layerfs.root` は LayerFS ストアのパスです。WSL のストアは `/mnt` ではなく、`$HOME/.cache/margo/layerfs` など Linux 側のネイティブファイルシステムに置いてください。
+
+`docker exec` または `podman exec`（`args[0] == "exec"`）を使う場合、Margo は `exec` の直後に `-e LAYERFS_CALLER=margo` と `-e LAYERFS_ROOT=<root>` を自動で追加します。`LAYERFS_ROOT` が `-e` / `--env` で渡されている場合は、既存の指定が使われます。新規プロジェクトはコンテナ内で `/bin/sh` と `mktemp -d` を使って初期化します。`ssh` の場合、Margo は引数を POSIX シェル向けにクォートし、`LAYERFS_CALLER=margo` と `LAYERFS_ROOT=<root>` を自動で転送します（リモートコマンドに設定済みの値はそのまま使われます）。ほかのカスタムリモートラッパーでは、必要に応じて `LAYERFS_ROOT` をリモートコマンドまたはリモート環境に設定してください。リモートプロジェクトの自動初期化は WSL2、`docker` / `podman exec`、`ssh` に対応します。Margo が管理する `margo/layerfs` キャッシュには追跡対象ファイルの内容が含まれます。公開せずに扱ってください。キャッシュは Git から再作成できます。SQLite の WAL を NORMAL モードで使う場合、電源断時のデータ耐久性は保証されません。
+
+外部ストアを使う場合は `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature` を実行します。`--base` を指定しなければ分岐点から比較します。特定の 2 つの参照を比較するには、ブランチの指定を `--base A --head B` に置き換えてください。外部プロジェクトのレビュー対象はコミット済みのデータのみで、Git へのフォールバックはありません。LayerFS は外部ストアの検索でバイナリを対象外とし、大きなパッチを省く場合があります。省略されたパッチについては、Margo がサイズを理由とする除外として表示します。管理対象のスナップショットでは 8 MiB を超える Git blob をスキップするため、検索で一部のファイルが見つからないことがあります。Git で完全な検索範囲が必要なら `--fs local` または `--fs git-tree` を使ってください。
+
+## ライセンス
+
+Copyright 2026 klarkxy. Apache License, Version 2.0 に基づいて公開しています。詳細は [LICENSE](../LICENSE) をご覧ください。

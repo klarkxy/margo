@@ -1,12 +1,20 @@
 # Margo Documentation
 
-Index of user guides, architecture notes, offline evaluation docs, and acceptance records.
+## Start here
 
-## User Guides
+| Language | Desktop quickstart | User guide | CLI for agents and scripts |
+| --- | --- | --- | --- |
+| English | [Getting started](../README.md) | [User guide](guide.md) | [CLI](guide.md#cli-for-agents-and-scripts) |
+| 简体中文 | [快速开始](README.zh-CN.md) | [使用指南](guide.zh-CN.md) | [CLI](guide.zh-CN.md#cli-for-agents-and-scripts) |
+| 日本語 | [はじめに](README.ja.md) | [ユーザーガイド](guide.ja.md) | [CLI](guide.ja.md#cli-for-agents-and-scripts) |
 
-- [README (English)](../README.md) — installation, provider & pool setup, declarative routing, CLI usage, and LayerFS backends.
-- [README (简体中文)](README.zh-CN.md) — 安装、模型供应商与模型池配置、路由规则、CLI 使用与 LayerFS 后端说明。
-- [Margo CLI Agent Skill](../skills/margo-cli/SKILL.md) — headless CLI guide for agents covering installation, model selection, local/PR reviews, and `margo serve` setup without `margo-tray`.
+## Advanced reference
+
+[English](reference.md) · [简体中文](reference.zh-CN.md) · [日本語](reference.ja.md)
+
+Model pools, declarative routing, repository overrides, concurrency and budgets, inline rechecks, checkpoint behavior, and filesystem backends.
+
+[Headless CLI Agent skill](../skills/margo-cli/SKILL.md) — setup and operation for coding agents.
 
 ## Architecture Overview
 
@@ -25,7 +33,7 @@ Index of user guides, architecture notes, offline evaluation docs, and acceptanc
    - Internal reasoning and intermediate handoffs default to English; user-facing findings, recheck notes, and direction assessments use the configured output language (`zh`, `en`, `ja`).
    - `internal/plan` computes deterministic change hints (`ChangeHints`) injected into task prompts.
 3. **Execution Stages (`internal/review`)**:
-   - **Survey -> Planner -> Directions -> Recheck** (`run.go`, `handoff.go`, `launch_gate.go`, `wrapup.go`, `recheck_evidence.go`): all non-empty changes run a factual Survey pass (`Do not judge`), plan independent review directions, fan out direction reviewers with a prompt-cache warmup `launchGate` and peer wrap-up signals, and verify prior findings on incremental PR updates.
+   - **Survey -> Planner -> Directions -> Recheck** (`run.go`, `handoff.go`, `launch_gate.go`, `wrapup.go`, `recheck_evidence.go`): all non-empty changes run a factual Survey pass before judgment, plan independent review directions, fan out direction reviewers with a prompt-cache warmup `launchGate` and peer wrap-up signals, and verify prior findings on incremental PR updates.
    - **Context-Window Safety Fuse** (`internal/agent/safety_fuse.go`): tracks reported prompt usage plus new tool-output token deltas, trims oversized tool results deterministically, compacts tail turns below hard window limits when needed, and bounds wrap-up `MaxTokens`.
    - **Artifacts & Telemetry** (`artifacts.go`, `manifest.go`, `metrics.go`, `checkpoint.go`): full review runs write `usage.json`, `manifest.json`, and `metrics.json`, and persist two-tier stage/turn checkpoints for resume and pool failover.
 
@@ -35,6 +43,16 @@ Index of user guides, architecture notes, offline evaluation docs, and acceptanc
 - `internal/policy` owns eligibility decisions (`Decide`), auto-post gating (`ShouldAutoPost`), endpoint circuit breakers (`BreakerSet`), and GitHub read cooldowns (`GitHubReadGate`).
 - `internal/engine` runs a single actor loop coordinating watch polls, fast-lane local manual requests, CI preflight windows, batch retries, `/margo recheck` follow-ups (`internal/followup`), and publish reconciliation over `internal/state`.
 - `internal/runner` resolves models/pools (`internal/llm`), performs cached best-effort remote context-window lookup, collects linked issues and PR discussion context (`tools.Discussions`), and drives `review.Run` with checkpoint reuse and pool overflow/failover.
+
+## Development
+
+```sh
+gofmt -l cmd internal prompts
+go vet ./...
+go test ./...
+```
+
+To run an offline evaluation case: `go run ./cmd/margo-eval run eval/cases/CASE.json --model MODEL_ID`.
 
 ## Evaluation & Acceptance Records
 
