@@ -15,6 +15,7 @@ const batchTimeLayout = "2006-01-02 15:04"
 
 type batchFilterForm struct {
 	preview, repo, stage, cause, from, until, expanded string
+	filtersOpen                                        bool
 }
 
 func (m *Model) openBatch(review bool) {
@@ -46,7 +47,7 @@ func (m *Model) batchFilters(c *ui.Context, b batchRetryState) bool {
 	colors := pal(c)
 	f := &m.batchForm
 	if f.preview != b.Preview.ID && !b.Busy {
-		*f = batchFilterForm{preview: b.Preview.ID, repo: b.Filter.Repo, stage: b.Filter.Stage, cause: b.Filter.ErrorType}
+		*f = batchFilterForm{preview: b.Preview.ID, repo: b.Filter.Repo, stage: b.Filter.Stage, cause: b.Filter.ErrorType, filtersOpen: f.filtersOpen}
 		if !b.Filter.From.IsZero() {
 			f.from = b.Filter.From.Local().Format(batchTimeLayout)
 		}
@@ -54,23 +55,46 @@ func (m *Model) batchFilters(c *ui.Context, b batchRetryState) bool {
 			f.until = b.Filter.Until.Local().Format(batchTimeLayout)
 		}
 	}
-	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
-		for _, field := range []struct {
-			key, hint string
-			value     *string
-		}{
-			{"batchRepo", "owner/repo", &f.repo}, {"batchFrom", "YYYY-MM-DD HH:MM", &f.from}, {"batchUntil", "YYYY-MM-DD HH:MM", &f.until}, {"batchStage", "prepare", &f.stage}, {"batchCause", "github_transient", &f.cause},
-		} {
-			ui.Column(c).Key(field.key).Width(188).Gap(4).Children(func() {
-				ui.Text(c, m.Text(field.key)).FontSize(12).TextColor(colors.TextMuted)
-				_ = ui.TextInputBase(c, field.value).FillWidth().Padding(8).Placeholder(field.hint).Background(colors.Surface).Radius(6).Border(1, colors.BorderStrong).FontSize(13).TextColor(colors.Text).Disabled(b.Busy).Changed()
-			})
+	if uiDisclosure(c, m.Text("batchAdvancedFilters"), f.filtersOpen).AlignSelf(ui.Start).Clicked() {
+		f.filtersOpen = !f.filtersOpen
+		c.Invalidate()
+	}
+	var active []string
+	for _, field := range []struct{ key, value string }{
+		{"batchRepo", b.Filter.Repo}, {"batchStage", b.Filter.Stage}, {"batchCause", b.Filter.ErrorType},
+	} {
+		if field.value != "" {
+			active = append(active, m.Text(field.key)+": "+field.value)
 		}
-	})
+	}
+	if !b.Filter.From.IsZero() {
+		active = append(active, m.Text("batchFrom")+": "+b.Filter.From.Local().Format(batchTimeLayout))
+	}
+	if !b.Filter.Until.IsZero() {
+		active = append(active, m.Text("batchUntil")+": "+b.Filter.Until.Local().Format(batchTimeLayout))
+	}
+	if !f.filtersOpen && len(active) > 0 {
+		ui.Text(c, strings.Join(active, " · ")).FontSize(12).TextColor(colors.TextMuted)
+	}
+	if f.filtersOpen {
+		ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+			for _, field := range []struct {
+				key, hint string
+				value     *string
+			}{
+				{"batchRepo", "owner/repo", &f.repo}, {"batchFrom", "YYYY-MM-DD HH:MM", &f.from}, {"batchUntil", "YYYY-MM-DD HH:MM", &f.until}, {"batchStage", "prepare", &f.stage}, {"batchCause", "github_transient", &f.cause},
+			} {
+				ui.Column(c).Key(field.key).Width(188).Gap(4).Children(func() {
+					ui.Text(c, m.Text(field.key)).FontSize(12).TextColor(colors.TextMuted)
+					_ = ui.TextInputBase(c, field.value).FillWidth().Padding(8).Placeholder(field.hint).Background(colors.Surface).Radius(6).Border(1, colors.BorderStrong).FontSize(13).TextColor(colors.Text).Disabled(b.Busy).Changed()
+				})
+			}
+		})
+	}
 	from, e1 := batchTime(f.from)
 	until, e2 := batchTime(f.until)
 	invalid := e1 != nil || e2 != nil || (!until.IsZero() && !from.Before(until))
-	if invalid {
+	if invalid && f.filtersOpen {
 		ui.Text(c, m.Text("batchTimeError")).FontSize(12).TextColor(colors.Danger)
 	}
 	if len(b.Filter.AttemptIDs) > 0 {
@@ -87,17 +111,19 @@ func (m *Model) batchFilters(c *ui.Context, b batchRetryState) bool {
 	if partial {
 		next.AttemptIDs = selected
 	}
-	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
-		if uiButtonSmall(c, m.Text("batchTransient"), btnSecondary).Disabled(b.Busy).Clicked() {
-			f.cause = "github_transient"
-			next.ErrorType = f.cause
-			c.Invalidate()
-		}
-		if uiButtonSmall(c, m.Text("batchPreview"), btnSecondary).Disabled(b.Busy || invalid || (partial && len(selected) == 0)).Clicked() {
-			m.runBatchPreview(next)
-		}
-	})
-	if next.ErrorType == "github_transient" {
+	if f.filtersOpen {
+		ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+			if uiButtonSmall(c, m.Text("batchTransient"), btnSecondary).Disabled(b.Busy).Clicked() {
+				f.cause = "github_transient"
+				next.ErrorType = f.cause
+				c.Invalidate()
+			}
+			if uiButtonSmall(c, m.Text("batchPreview"), btnSecondary).Disabled(b.Busy || invalid || (partial && len(selected) == 0)).Clicked() {
+				m.runBatchPreview(next)
+			}
+		})
+	}
+	if next.ErrorType == "github_transient" && (f.filtersOpen || b.Filter.ErrorType == "github_transient") {
 		ui.Text(c, m.Text("batchLegacy")).FontSize(12).TextColor(colors.TextMuted)
 	}
 	changed := invalid || next.Repo != b.Filter.Repo || next.Stage != b.Filter.Stage || next.ErrorType != b.Filter.ErrorType || !from.Equal(b.Filter.From) || !until.Equal(b.Filter.Until)
@@ -156,16 +182,20 @@ func (m *Model) batchView(c *ui.Context, b batchRetryState) {
 				if progress {
 					items = b.Progress.Items
 					m.batchReceipt(c, b)
-				} else if !pending {
-					changed = m.batchFilters(c, b)
-				} else if uiButtonSmall(c, m.Text("batchReplay"), btnPrimary).Disabled(b.Busy).Clicked() {
+				} else if pending && uiButtonSmall(c, m.Text("batchReplay"), btnPrimary).Disabled(b.Busy).Clicked() {
 					m.Run(m.confirmBatch)
 				}
-				ui.Text(c, m.batchWait()).FontSize(12).TextColor(colors.TextMuted)
 				pages := max(1, (len(items)+batchPageSize-1)/batchPageSize)
 				page := min(max(0, b.Page), pages-1)
 				start := page * batchPageSize
 				visible := items[start:min(start+batchPageSize, len(items))]
+				if progress || pending || b.Preview.Verify > 0 {
+					ui.Text(c, m.batchWait()).FontSize(12).TextColor(colors.TextMuted)
+				}
+				if !progress && !pending {
+					m.batchPreviewSummary(c, b.Preview)
+					changed = m.batchFilters(c, b)
+				}
 				editable := !progress && !pending && !b.Busy && !changed
 				if !progress && !pending {
 					m.batchSelection(c, b, visible, editable)
@@ -191,35 +221,76 @@ func (m *Model) batchView(c *ui.Context, b batchRetryState) {
 	})
 }
 
+func (m *Model) batchPreviewSummary(c *ui.Context, p engine.BatchPreview) {
+	if p.ID == "" {
+		return
+	}
+	ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
+		uiBadge(c, fmt.Sprintf(m.Text("batchReadyCount"), p.Retryable), toneAccent)
+		if p.Verify > 0 {
+			uiBadge(c, fmt.Sprintf(m.Text("batchVerifyCount"), p.Verify), toneWarning)
+		}
+		if skipped := len(p.Items) - p.Retryable - p.Verify; skipped > 0 {
+			uiBadge(c, fmt.Sprintf(m.Text("batchSkippedCount"), skipped), toneNeutral)
+		}
+	})
+}
+
 func (m *Model) batchSelection(c *ui.Context, b batchRetryState, visible []engine.BatchItem, editable bool) {
 	p := b.Preview
 	colors := pal(c)
 	var ids, pageIDs []string
 	selectedIDs, runnable := b.selection()
 	selected := len(selectedIDs)
+	ready, verify := 0, 0
 	for _, i := range p.Items {
 		ids = append(ids, i.AttemptID)
+		if b.Selected[i.AttemptID] {
+			switch i.Status {
+			case "ready":
+				ready++
+			case "verify":
+				verify++
+			}
+		}
 	}
 	for _, i := range visible {
 		pageIDs = append(pageIDs, i.AttemptID)
 	}
 	if p.ID != "" {
-		ui.Text(c, fmt.Sprintf(m.Text("batchSummary"), p.Hits, p.PRs, p.Retryable, p.Verify, len(p.Items)-p.Retryable-p.Verify)).FontSize(14).Bold().TextColor(colors.Text)
 		ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-			ui.Text(c, fmt.Sprintf(m.Text("batchSelected"), selected, len(ids))).FontSize(12).TextColor(colors.TextMuted)
+			ui.Text(c, fmt.Sprintf(m.Text("batchSelectionCounts"), selected, len(ids), ready)).FontSize(12).TextColor(colors.TextMuted)
 			for _, a := range []struct {
 				key string
 				ids []string
 				on  bool
 			}{{"batchSelectPage", pageIDs, true}, {"batchSelectAll", ids, true}, {"batchClear", ids, false}} {
-				if uiButtonSmall(c, m.Text(a.key), btnSecondary).Disabled(b.Busy || len(ids) == 0).Clicked() {
+				if uiButtonSmall(c, m.Text(a.key), btnSecondary).Disabled(!editable || len(ids) == 0).Clicked() {
 					m.toggleBatch(a.ids, a.on)
 					c.Invalidate()
 				}
 			}
 		})
 	}
+	if p.ID != "" && !runnable {
+		key := "batchNoReady"
+		if verify > 0 {
+			key = "batchVerifyOnly"
+		} else if p.Retryable > 0 {
+			key = "batchChooseReady"
+		}
+		ui.Text(c, m.Text(key)).FontSize(12).TextColor(colors.TextMuted)
+	}
 	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+		if ready == 0 && verify > 0 {
+			if uiButtonSmall(c, m.Text("batchCheckAgain"), btnSecondary).Disabled(!editable).Clicked() {
+				filter := b.Filter
+				if selected != len(ids) {
+					filter.AttemptIDs = selectedIDs
+				}
+				m.runBatchPreview(filter)
+			}
+		}
 		key := "batchConfirm"
 		if selected != len(ids) || b.ErrorKey == "batchExpired" {
 			key = "batchRepreview"
