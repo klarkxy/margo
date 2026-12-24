@@ -70,7 +70,10 @@ func TestRunPipelineWithFakeModel(t *testing.T) {
 	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}}
 	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
 	findingArgs := `{"findings":[{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"note"}],"example":"example","fix":"fix"}]}`
+	planArgs := `{"directions":[{"name":"flow","focus":"x.go","questions":["ok?"]}]}`
 	streamer := &sequenceStreamer{responses: [][]llm.Event{
+		terminalEvents("", "survey summary"),
+		terminalEvents("", planArgs),
 		terminalEvents("submit_findings", findingArgs),
 	}}
 	artifacts, err := NewArtifacts()
@@ -87,13 +90,13 @@ func TestRunPipelineWithFakeModel(t *testing.T) {
 	if len(result.Findings) != 1 || !result.Findings[0].Inline {
 		t.Fatalf("bad findings: %#v", result.Findings)
 	}
-	if result.Usage.UncachedInput != 10 {
+	if result.Usage.UncachedInput != 30 {
 		t.Fatalf("usage not accumulated: %#v", result.Usage)
 	}
 	if _, err := os.Stat(filepath.Join(result.LogDir, "usage.json")); err != nil {
 		t.Fatalf("artifact usage.json missing: %v", err)
 	}
-	for _, name := range []string{"candidates.json", "findings.json", "reviewer-fast.jsonl", "verdicts.json"} {
+	for _, name := range []string{"candidates.json", "findings.json", "survey.jsonl", "planner.jsonl", "reviewer-d1.jsonl", "verdicts.json"} {
 		if _, err := os.Stat(filepath.Join(result.LogDir, name)); !os.IsNotExist(err) {
 			t.Fatalf("artifact %s unexpectedly exists in default minimal mode: %v", name, err)
 		}
@@ -107,8 +110,11 @@ func TestRunPipelineWithDebugArtifactsAndBoundedJSONL(t *testing.T) {
 	}
 	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}}
 	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
+	planArgs := `{"directions":[{"name":"flow","focus":"x.go","questions":["ok?"]}]}`
 	findingArgs := `{"findings":[{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"note"}],"example":"example","fix":"fix"}]}`
 	streamer := &sequenceStreamer{responses: [][]llm.Event{
+		terminalEvents("", "survey summary"),
+		terminalEvents("", planArgs),
 		terminalEvents("submit_findings", findingArgs),
 	}}
 	artifacts, err := NewArtifactsWithOptions(ArtifactsOptions{Debug: true, MaxDebugFileBytes: 512})
@@ -119,7 +125,7 @@ func TestRunPipelineWithDebugArtifactsAndBoundedJSONL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"candidates.json", "findings.json", "usage.json", "reviewer-fast.jsonl"} {
+	for _, name := range []string{"candidates.json", "findings.json", "usage.json", "survey.jsonl", "planner.jsonl", "reviewer-d1.jsonl"} {
 		if _, err := os.Stat(filepath.Join(result.LogDir, name)); err != nil {
 			t.Fatalf("debug artifact %s missing: %v", name, err)
 		}
@@ -138,7 +144,7 @@ func TestRunPipelineWithDebugArtifactsAndBoundedJSONL(t *testing.T) {
 	if len(decoded) != 1 || decoded[0].Example != "example" || decoded[0].Fix != "fix" {
 		t.Fatalf("candidate JSON does not include example/fix: %s", data)
 	}
-	jsonlData, err := os.ReadFile(filepath.Join(result.LogDir, "reviewer-fast.jsonl"))
+	jsonlData, err := os.ReadFile(filepath.Join(result.LogDir, "reviewer-d1.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -796,21 +802,7 @@ func TestLegacyGroupsPlanAliasesSurvey(t *testing.T) {
 type http503ReviewerStreamer struct{}
 
 func (s *http503ReviewerStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
-	reviewer := false
-	if len(req.Messages) > 0 && len(req.Messages[0].Parts) > 0 {
-		reviewer = strings.Contains(req.Messages[0].Parts[len(req.Messages[0].Parts)-1].Text, "review group")
-	}
-	return func(yield func(llm.Event, error) bool) {
-		if reviewer {
-			yield(llm.Event{}, &llm.HTTPError{StatusCode: 503})
-			return
-		}
-		for _, ev := range terminalEvents("submit_findings", `{"findings":[]}`) {
-			if !yield(ev, nil) {
-				return
-			}
-		}
-	}
+	return (&surveyThenHTTP503DirectionStreamer{}).Stream(ctx, req)
 }
 
 func TestEveryReviewerFailedWrapsModelError(t *testing.T) {
@@ -1190,17 +1182,35 @@ func TestDuplicateFindingIDsGetSuffixes(t *testing.T) {
 type blockingRecheckStreamer struct{}
 
 func (s *blockingRecheckStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
-	isRecheck := false
-	if len(req.Messages) > 0 && len(req.Messages[len(req.Messages)-1].Parts) > 0 {
-		isRecheck = strings.Contains(req.Messages[len(req.Messages)-1].Parts[len(req.Messages[len(req.Messages)-1].Parts)-1].Text, "rechecker")
+	lastText := ""
+	if len(req.Messages) > 0 {
+		for _, p := range req.Messages[len(req.Messages)-1].Parts {
+			lastText += p.Text
+		}
 	}
+	isRecheck := strings.Contains(lastText, "rechecker")
+	isPlan := strings.Contains(lastText, "plan the review")
+	isDirection := strings.Contains(lastText, "review direction")
 	return func(yield func(llm.Event, error) bool) {
-		if isRecheck {
+		switch {
+		case isRecheck:
 			<-ctx.Done()
 			yield(llm.Event{}, ctx.Err())
-			return
+		case isPlan:
+			for _, ev := range terminalEvents("", `{"directions":[{"name":"flow","focus":"x.go","questions":["ok?"]}]}`) {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		case isDirection:
+			yield(llm.Event{}, errors.New("reviewer failed"))
+		default:
+			for _, ev := range terminalEvents("", "survey summary") {
+				if !yield(ev, nil) {
+					return
+				}
+			}
 		}
-		yield(llm.Event{}, errors.New("reviewer failed"))
 	}
 }
 
@@ -1379,7 +1389,7 @@ func TestSingleDirectionPlanRunsOneReviewer(t *testing.T) {
 	}
 }
 
-func TestSmallChangeHitsFastPath(t *testing.T) {
+func TestSmallChangeRunsSurveyPlannerAndSingleDirection(t *testing.T) {
 	dir := t.TempDir()
 	cmd := exec.Command("git", "init")
 	cmd.Dir = dir
@@ -1390,6 +1400,8 @@ func TestSmallChangeHitsFastPath(t *testing.T) {
 	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
 
 	streamer := &sequenceStreamer{responses: [][]llm.Event{
+		terminalEvents("", "1. Purpose\nUpdate x.go.\n2. Facts\nx.go:1\n3. Open questions\nNone."),
+		terminalEvents("", `{"assessment":{"verdict":"approved","summary":"Checked x.go.","direction":""},"directions":[{"name":"x","focus":"check x.go","questions":["ok?"]}]}`),
 		terminalEvents("", `{"findings":[]}`),
 	}}
 	artifacts, err := NewArtifacts()
@@ -1400,11 +1412,14 @@ func TestSmallChangeHitsFastPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
-	if len(streamer.requests) != 1 {
-		t.Fatalf("expected 1 LLM request on fast-path, got %d", len(streamer.requests))
+	if len(streamer.requests) != 3 {
+		t.Fatalf("expected 3 LLM requests (survey, planner, reviewer-d1), got %d", len(streamer.requests))
 	}
-	if len(result.Agents) != 1 || result.Agents[0].Name != fastPathAgentName {
-		t.Fatalf("expected single %s on fast-path, got %+v", fastPathAgentName, result.Agents)
+	if result.Manifest == nil || result.Manifest.Mode != "survey" {
+		t.Fatalf("expected survey manifest mode, got %+v", result.Manifest)
+	}
+	if len(result.Agents) != 3 || result.Agents[0].Name != "survey" || result.Agents[1].Name != "planner" || result.Agents[2].Name != "reviewer-d1" {
+		t.Fatalf("expected survey -> planner -> reviewer-d1 on small change, got %+v", result.Agents)
 	}
 }
 
