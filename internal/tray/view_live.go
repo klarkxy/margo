@@ -478,7 +478,11 @@ func (m *Model) jobLiveWorkers(c *ui.Context, attempt engine.AttemptView) {
 		return
 	}
 	jobPanel(c, m.Text("liveAttemptWorkers"), func() {
-		revealStream := streamBelongs && m.streamScrollGen != stream.gen
+		revealKey := fmt.Sprintf("%s:%d", attempt.ID, stream.gen)
+		revealStream := streamBelongs && m.streamInlineRevealKey != revealKey
+		if revealStream {
+			m.streamInlineRevealKey = revealKey
+		}
 		renderInlineStream := func() {
 			panelWrap := ui.Column(c).Key("worker-stream-inline:" + stream.workerID).FillWidth().Height(320)
 			if revealStream {
@@ -518,10 +522,10 @@ func (m *Model) jobLiveWorkers(c *ui.Context, attempt engine.AttemptView) {
 	})
 }
 
-func coalesceStreamEntries(entries []review.LiveStreamEntry, stepsOnly bool) []review.LiveStreamEntry {
+func coalesceStreamEntries(entries []streamEntry, stepsOnly bool) []review.LiveStreamEntry {
 	out := make([]review.LiveStreamEntry, 0, len(entries))
 	for i := 0; i < len(entries); {
-		entry := entries[i]
+		entry := entries[i].LiveStreamEntry
 		if stepsOnly && (entry.Kind == "reasoning" || entry.Kind == "text") {
 			i++
 			continue
@@ -533,7 +537,7 @@ func coalesceStreamEntries(entries []review.LiveStreamEntry, stepsOnly bool) []r
 		}
 		j := i + 1
 		total := len(entry.Text)
-		for j < len(entries) && entries[j].Kind == entry.Kind && entries[j].Turn == entry.Turn {
+		for j < len(entries) && !entries[j].gapBefore && entries[j].Kind == entry.Kind && entries[j].Turn == entry.Turn {
 			total += len(entries[j].Text)
 			j++
 		}
@@ -557,13 +561,29 @@ func (m *Model) workerStreamPanel(c *ui.Context, stream workerStreamView, fullPa
 	if m.streamScrollGen != stream.gen {
 		m.streamScrollGen = stream.gen
 		m.streamScrollRev = stream.rev
+		m.streamFollow = true
+		m.streamPinned = true
+		m.streamScrollLastY = 0
+		m.streamScrollLastMaxY = 0
 		m.streamScroll = ui.ScrollState{Y: math.MaxFloat32}
-	}
-	atBottom := m.streamScroll.Y >= m.streamScroll.MaxY
-	if m.streamScrollRev != stream.rev {
+	} else {
+		resizedWhileFollowing := m.streamFollow && !m.streamPinned &&
+			m.streamScroll.MaxY != m.streamScrollLastMaxY &&
+			m.streamScroll.Y == m.streamScrollLastY
+		if m.streamScroll.Y >= m.streamScroll.MaxY {
+			m.streamFollow = true
+		} else if !resizedWhileFollowing {
+			m.streamFollow = false
+		}
+		m.streamPinned = false
+		revChanged := m.streamScrollRev != stream.rev
 		m.streamScrollRev = stream.rev
-		if atBottom {
+		if m.streamFollow && (revChanged || m.streamScroll.Y < m.streamScroll.MaxY) {
 			m.streamScroll.Y = math.MaxFloat32
+			m.streamPinned = true
+		} else {
+			m.streamScrollLastY = m.streamScroll.Y
+			m.streamScrollLastMaxY = m.streamScroll.MaxY
 		}
 	}
 
@@ -618,8 +638,10 @@ func (m *Model) workerStreamPanel(c *ui.Context, stream workerStreamView, fullPa
 					uiBadge(c, m.Text("liveStreamLive"), toneInfo)
 				}
 				ui.Spacer(c)
-				if !atBottom && m.streamScroll.MaxY > 0 {
+				if !m.streamFollow && m.streamScroll.MaxY > 0 {
 					if uiButtonSmall(c, m.Text("liveStreamBottom"), btnQuiet).Clicked() {
+						m.streamFollow = true
+						m.streamPinned = true
 						m.streamScroll.Y = math.MaxFloat32
 					}
 				}

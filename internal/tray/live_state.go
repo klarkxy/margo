@@ -17,10 +17,16 @@ const (
 	streamRedrawInterval = 120 * time.Millisecond
 )
 
+type streamEntry struct {
+	review.LiveStreamEntry
+	gapBefore bool
+}
+
 type workerStreamState struct {
 	workerID    string
 	worker      *review.LiveWorker
-	entries     []review.LiveStreamEntry
+	entries     []streamEntry
+	lastSeq     uint64
 	loading     bool
 	connected   bool
 	eof         bool
@@ -37,7 +43,7 @@ type workerStreamView struct {
 	rev       uint64
 	workerID  string
 	worker    *review.LiveWorker
-	entries   []review.LiveStreamEntry
+	entries   []streamEntry
 	loading   bool
 	connected bool
 	eof       bool
@@ -113,7 +119,7 @@ func (m *Model) workerStreamSnapshot() workerStreamView {
 		cp.ActiveTools = append([]string(nil), s.worker.ActiveTools...)
 		workerCopy = &cp
 	}
-	entries := append([]review.LiveStreamEntry(nil), s.entries...)
+	entries := append([]streamEntry(nil), s.entries...)
 	return workerStreamView{
 		gen:       s.gen,
 		rev:       s.rev,
@@ -148,6 +154,7 @@ func (m *Model) openWorkerStream(worker review.LiveWorker) {
 	m.stream.workerID = worker.ID
 	m.stream.worker = &cp
 	m.stream.entries = nil
+	m.stream.lastSeq = 0
 	m.stream.connected = false
 	m.stream.eof = false
 	m.stream.err = nil
@@ -173,8 +180,10 @@ func (m *Model) openWorkerStream(worker review.LiveWorker) {
 		if err != nil && !errors.Is(err, context.Canceled) {
 			m.stream.connected = false
 			m.stream.err = err
+			m.stream.rev++
 		} else if err == nil {
 			m.stream.eof = true
+			m.stream.rev++
 		}
 		if m.stream.redrawTimer != nil {
 			m.stream.redrawTimer.Stop()
@@ -207,7 +216,14 @@ func (m *Model) applyWorkerStreamPacket(gen uint64, pkt review.LiveStreamPacket)
 		}
 	case "add":
 		if pkt.Entry != nil {
-			m.stream.entries = append(m.stream.entries, *pkt.Entry)
+			gap := m.stream.lastSeq > 0 && pkt.Entry.Seq > m.stream.lastSeq+1
+			if pkt.Entry.Seq > m.stream.lastSeq {
+				m.stream.lastSeq = pkt.Entry.Seq
+			}
+			m.stream.entries = append(m.stream.entries, streamEntry{
+				LiveStreamEntry: *pkt.Entry,
+				gapBefore:       gap,
+			})
 			if len(m.stream.entries) > trayMaxStreamEntries {
 				m.stream.entries = m.stream.entries[len(m.stream.entries)-trayMaxStreamEntries:]
 			}
@@ -223,10 +239,16 @@ func (m *Model) applyWorkerStreamPacket(gen uint64, pkt review.LiveStreamPacket)
 				m.stream.entries[n-1].Text += pkt.Entry.Text
 				m.stream.entries[n-1].At = pkt.Entry.At
 			} else {
-				m.stream.entries = append(m.stream.entries, *pkt.Entry)
+				m.stream.entries = append(m.stream.entries, streamEntry{
+					LiveStreamEntry: *pkt.Entry,
+					gapBefore:       true,
+				})
 				if len(m.stream.entries) > trayMaxStreamEntries {
 					m.stream.entries = m.stream.entries[len(m.stream.entries)-trayMaxStreamEntries:]
 				}
+			}
+			if pkt.Entry.Seq > m.stream.lastSeq {
+				m.stream.lastSeq = pkt.Entry.Seq
 			}
 			m.stream.rev++
 		}
@@ -250,6 +272,7 @@ func (m *Model) applyWorkerStreamPacket(gen uint64, pkt review.LiveStreamPacket)
 			m.stream.worker = &cp
 		}
 		m.stream.eof = true
+		m.stream.rev++
 		immediate = true
 	}
 	if immediate {
@@ -294,6 +317,7 @@ func (m *Model) closeWorkerStream() {
 	m.stream.workerID = ""
 	m.stream.worker = nil
 	m.stream.entries = nil
+	m.stream.lastSeq = 0
 	m.stream.loading = false
 	m.stream.connected = false
 	m.stream.eof = false

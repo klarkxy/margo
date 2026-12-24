@@ -146,7 +146,6 @@ func splitUTF8Chunks(s string, maxBytes int) []string {
 		return []string{s}
 	}
 	var chunks []string
-	minBoundary := maxBytes / 2
 	for len(s) > maxBytes {
 		cut := maxBytes
 		for cut > 0 && !utf8.RuneStart(s[cut]) {
@@ -154,10 +153,6 @@ func splitUTF8Chunks(s string, maxBytes int) []string {
 		}
 		if cut == 0 {
 			_, cut = utf8.DecodeRuneInString(s)
-		} else if minBoundary > 0 && cut > minBoundary {
-			if boundary := preferredChunkCut(s, minBoundary, cut); boundary > 0 {
-				cut = boundary
-			}
 		}
 		chunks = append(chunks, s[:cut])
 		s = s[cut:]
@@ -166,20 +161,6 @@ func splitUTF8Chunks(s string, maxBytes int) []string {
 		chunks = append(chunks, s)
 	}
 	return chunks
-}
-
-func preferredChunkCut(s string, minCut, maxCut int) int {
-	for i := maxCut - 1; i >= minCut-1; i-- {
-		if s[i] == '\n' {
-			return i + 1
-		}
-	}
-	for i := maxCut - 1; i >= minCut-1; i-- {
-		if s[i] == ' ' || s[i] == '\t' {
-			return i + 1
-		}
-	}
-	return 0
 }
 
 func (r *liveWorkerRecord) addEntryLocked(entry LiveStreamEntry) {

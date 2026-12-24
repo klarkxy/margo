@@ -384,6 +384,29 @@ func TestWorkbenchShotsLiveRuntime(t *testing.T) {
 	}
 	renderShot("runs-live-stream", 1180, 760)
 	renderShot("runs-live-stream-compact", 480, 750)
+
+	// Queue detail inline stream panel placed directly beneath the selected worker,
+	// plus scrolled-up state showing the Bottom button.
+	m.runsTab = runsQueue
+	m.openJob(fc.attempts[0])
+	gen := m.workerStreamSnapshot().gen
+	for i := 7; i <= 26; i++ {
+		m.applyWorkerStreamPacket(gen, review.LiveStreamPacket{
+			Op: "add",
+			Entry: &review.LiveStreamEntry{
+				Seq:  uint64(i),
+				At:   time.Now(),
+				Kind: "status",
+				Text: fmt.Sprintf("stream line %02d for inline scroll check", i),
+			},
+		})
+	}
+	renderShot("runs-queue-inline-stream", 1180, 760)
+	// Simulate scrolled-up state to inspect the Bottom button in the header.
+	m.streamFollow = false
+	m.streamScroll.Y = 0
+	renderShot("runs-queue-inline-stream-paused", 1180, 760)
+	renderShot("runs-queue-inline-stream-compact", 480, 750)
 	m.closeWorkerStream()
 }
 
@@ -643,6 +666,130 @@ func TestJobLiveWorkersPlacesStreamDirectlyBelowSelectedWorker(t *testing.T) {
 	}
 	if !(row2.Y < stream2.Y && stream2.Y < row3.Y) {
 		t.Fatalf("expected w2 stream panel directly below w2 and above w3: row2.Y=%v stream2.Y=%v row3.Y=%v", row2.Y, stream2.Y, row3.Y)
+	}
+	m.closeWorkerStream()
+}
+
+func TestWorkerStreamDoesNotCoalesceAcrossSeqGaps(t *testing.T) {
+	fc, now := liveTestFixture()
+	fc.status.Language = "en"
+	w1 := fc.liveSnap.Workers[0]
+	fc.liveStreamPackets[w1.ID] = []review.LiveStreamPacket{
+		{Op: "worker", Worker: &w1},
+		{Op: "add", Entry: &review.LiveStreamEntry{Seq: 10, At: now, Kind: "reasoning", Turn: 1, Text: "before gap"}},
+		// Seq 11 and 12 dropped due to slow subscriber channel overflow.
+		{Op: "add", Entry: &review.LiveStreamEntry{Seq: 13, At: now, Kind: "reasoning", Turn: 1, Text: "after gap"}},
+		{Op: "add", Entry: &review.LiveStreamEntry{Seq: 14, At: now, Kind: "reasoning", Turn: 1, Text: " continued"}},
+		// Orphaned append whose initial add (Seq 15) was dropped.
+		{Op: "append", Entry: &review.LiveStreamEntry{Seq: 15, At: now, Kind: "reasoning", Turn: 1, Text: "orphaned tail"}},
+	}
+
+	m := NewModel(fc)
+	m.SetWindowVisible(true)
+	m.navigate(navRuns)
+	m.runsTab = runsLive
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.openWorkerStream(w1)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(m.workerStreamSnapshot().entries) >= 4 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	v := ui.NewTester(m.View, 1180, 760)
+	v.Frame()
+
+	texts := v.Texts()
+	reasoningCards := 0
+	foundBefore := false
+	foundAfterJoined := false
+	foundOrphan := false
+	for _, txt := range texts {
+		if txt == m.Text("liveStreamReasoning") {
+			reasoningCards++
+		}
+		if txt == "before gap" {
+			foundBefore = true
+		}
+		if txt == "after gap continued" {
+			foundAfterJoined = true
+		}
+		if txt == "orphaned tail" {
+			foundOrphan = true
+		}
+		if strings.Contains(txt, "before gapafter gap") || strings.Contains(txt, "continuedorphaned") {
+			t.Fatalf("coalesced across dropped packet gap: %q", txt)
+		}
+	}
+	if reasoningCards != 3 || !foundBefore || !foundAfterJoined || !foundOrphan {
+		t.Fatalf("expected 3 separate reasoning cards around gaps (cards=%d before=%v afterJoined=%v orphan=%v), texts=%q",
+			reasoningCards, foundBefore, foundAfterJoined, foundOrphan, texts)
+	}
+	m.closeWorkerStream()
+}
+
+func TestWorkerStreamStaysPinnedAfterViewportResizeAndLiveToDetailReveal(t *testing.T) {
+	fc, now := liveTestFixture()
+	fc.status.Language = "en"
+	w1 := fc.liveSnap.Workers[0]
+	packets := []review.LiveStreamPacket{{Op: "worker", Worker: &w1}}
+	for i := 1; i <= 20; i++ {
+		packets = append(packets, review.LiveStreamPacket{
+			Op: "add",
+			Entry: &review.LiveStreamEntry{
+				Seq:  uint64(i),
+				At:   now,
+				Kind: "reasoning",
+				Turn: 1,
+				Text: fmt.Sprintf("Long reasoning paragraph %02d that wraps differently when the viewport narrows significantly.\n", i),
+			},
+		})
+	}
+	fc.liveStreamPackets[w1.ID] = packets
+
+	m := NewModel(fc)
+	m.SetWindowVisible(true)
+	m.navigate(navRuns)
+	m.runsTab = runsLive
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.openWorkerStream(w1)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(m.workerStreamSnapshot().entries) >= 20 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	v := ui.NewTester(m.View, 1180, 760)
+	v.Frame()
+	if m.streamScroll.MaxY <= 0 || m.streamScroll.Y != m.streamScroll.MaxY {
+		t.Fatalf("expected pinned at bottom before resize: %+v", m.streamScroll)
+	}
+
+	// Simulate viewport narrowing (MaxY grows without user scrolling): must stay following bottom.
+	v.Frame() // settle pinned flag
+	v.SetSize(960, 560)
+	v.Frame()
+	v.Frame()
+	if !m.streamFollow || m.streamScroll.Y != m.streamScroll.MaxY {
+		t.Fatalf("expected viewport resize to keep bottom follow active: follow=%v scroll=%+v", m.streamFollow, m.streamScroll)
+	}
+
+	// Navigating from Live tab to Queue detail for the same attempt resets inline reveal tracking.
+	m.openLiveAttemptDetail(fc.liveSnap.PRs[0], fc.attempts)
+	if m.streamInlineRevealKey != "" {
+		t.Fatalf("expected openLiveAttemptDetail -> openJob to clear inline reveal key, got %q", m.streamInlineRevealKey)
+	}
+	v.Frame()
+	if m.streamInlineRevealKey == "" {
+		t.Fatalf("expected Queue detail render to mark inline stream revealed")
 	}
 	m.closeWorkerStream()
 }

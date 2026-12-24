@@ -287,6 +287,11 @@ type Model struct {
 	streamScroll             ui.ScrollState
 	streamScrollGen          uint64
 	streamScrollRev          uint64
+	streamFollow             bool
+	streamPinned             bool
+	streamScrollLastY        float32
+	streamScrollLastMaxY     float32
+	streamInlineRevealKey    string
 	lastErr                  error
 	actionErr                error
 	online                   bool
