@@ -247,6 +247,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			SessionID:   cfg.SessionID,
 			IdleTimeout: cfg.IdleTimeout,
 		}
+		if logged > len(messages) {
+			logged = len(messages)
+		}
 		log(cfg.Logger, "request", map[string]any{"turn": turn, "new_messages": messages[logged:], "usage": cum})
 		emitLive(cfg.OnLiveEvent, LiveEvent{Kind: LiveEventTurnStart, Turn: turn})
 		logged = len(messages)
@@ -474,6 +477,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			hardInputCap := win - wrapUpMaxTokens(win) - 32
 			if remaining := estNextTokens - saved + reminderOverhead - hardInputCap; remaining > 0 {
 				compactTailForWrapUp(&messages, frozenEnd, remaining)
+				if logged > len(messages) {
+					logged = len(messages)
+				}
 			}
 		}
 		if !limitReminderUsed && limitReason != StopReasonNone {

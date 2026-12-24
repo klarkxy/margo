@@ -317,3 +317,65 @@ func TestWindowSafetyFuseCompactsManyTinyToolCallsBelowHardWindow(t *testing.T) 
 		}
 	}
 }
+
+func TestWindowSafetyFuseMultiTurnTailCompactionClampsLoggedSlice(t *testing.T) {
+	tinyOut := strings.Repeat("a", 64) // 16 tokens each
+	tool := testTool{name: "grep", schema: `{"type":"object"}`, out: tinyOut}
+
+	singleCallTurn := func(id string, inTok int) []llm.Event {
+		return []llm.Event{
+			{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: inTok, Output: 10}},
+			{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: id, Name: "grep"}},
+			{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{}`}},
+			{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+			{Kind: llm.EventDone, StopReason: "tool_use"},
+		}
+	}
+	burstEvents := []llm.Event{
+		{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 600, Output: 50}},
+	}
+	for i := 0; i < 100; i++ {
+		burstEvents = append(burstEvents,
+			llm.Event{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: i, ID: "b" + strings.Repeat("0", 3) + string(rune('a'+i%26)), Name: "grep"}},
+			llm.Event{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: i, Args: `{}`}},
+			llm.Event{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: i}},
+		)
+	}
+	burstEvents = append(burstEvents, llm.Event{Kind: llm.EventDone, StopReason: "tool_use"})
+	finalTurn := []llm.Event{
+		{Kind: llm.EventTextDelta, Text: `{"findings":[]}`},
+		{Kind: llm.EventDone, StopReason: "end_turn"},
+	}
+
+	streamer := &fakeStreamer{responses: [][]llm.Event{
+		singleCallTurn("c1", 200),
+		singleCallTurn("c2", 300),
+		burstEvents,
+		finalTurn,
+	}}
+	cfg := RunConfig{
+		Model:         "fake",
+		System:        "sys",
+		Tools:         []Tool{tool},
+		MaxTurns:      10,
+		ContextWindow: 2000,
+	}
+	res, err := Run(context.Background(), streamer, cfg, []llm.Part{
+		{Kind: llm.PartText, Text: "L1", Cache: true},
+		{Kind: llm.PartText, Text: "task"},
+	})
+	if err != nil {
+		t.Fatalf("multi-turn tail compaction Run failed: %v", err)
+	}
+	if len(streamer.requests) != 4 || !res.Stats.LimitReminderFired {
+		t.Fatalf("expected 4 turns with LimitReminderFired, got reqs=%d stats=%+v", len(streamer.requests), res.Stats)
+	}
+	req4 := streamer.requests[3]
+	if req4.ToolChoice != llm.ToolChoiceNone {
+		t.Fatalf("turn 4 ToolChoice = %q, want %q", req4.ToolChoice, llm.ToolChoiceNone)
+	}
+	est4 := EstimatePromptTokens(cfg.System, req4.Tools, req4.Messages)
+	if est4+req4.MaxTokens >= cfg.ContextWindow {
+		t.Fatalf("turn 4 prompt (%d) + MaxTokens (%d) = %d >= window (%d)", est4, req4.MaxTokens, est4+req4.MaxTokens, cfg.ContextWindow)
+	}
+}
