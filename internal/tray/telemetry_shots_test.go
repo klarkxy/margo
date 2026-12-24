@@ -146,6 +146,38 @@ func TestWorkbenchShotsTelemetry(t *testing.T) {
 	fewModel.telemetryTab = telemetryUsage
 	renderAll(fewModel, "t15-usage-few")
 
+	// Time-sliced view ("Today" with scoped data).
+	shotUntil := time.Date(2026, 12, 24, 13, 8, 0, 0, time.Local)
+	shotTodayStart := time.Date(2026, 12, 24, 0, 0, 0, 0, time.Local)
+	todayMetrics := telemetryShotMetrics(2, false, false)
+	todayMetrics.Range = api.MetricsRangeToday
+	todayMetrics.RangeSince = &shotTodayStart
+	todayMetrics.RangeUntil = &shotUntil
+	todayMetrics.TotalJobs = 4
+	todayMetrics.DoneJobs = 3
+	todayMetrics.ErrorJobs = 1
+	todayMetrics.RunningJobs = 0
+	todayMetrics.SuccessRate = 0.75
+	todayMetrics.UsageJobs = 4
+	todayMetrics.FinishedUsageJobs = 4
+	todayClient := &fakeClient{
+		status:  status,
+		cfg:     cfg,
+		hasCfg:  true,
+		metrics: telemetryShotMetrics(4, false, false),
+		metricsByRange: map[string]api.Metrics{
+			api.MetricsRangeToday: todayMetrics,
+		},
+		perfSnap: perfSnap,
+	}
+	todayModel := newModel(todayClient)
+	todayModel.telemetryTab = telemetryUsage
+	todayModel.mu.Lock()
+	todayModel.usageRange = api.MetricsRangeToday
+	todayModel.mu.Unlock()
+	refresh(todayModel)
+	renderAll(todayModel, "t15-usage-today")
+
 	// Latest read failed but old values remain (metrics and resources).
 	staleClient := &fakeClient{status: status, cfg: cfg, hasCfg: true, metrics: telemetryShotMetrics(4, true, true), perfSnap: perfSnap}
 	staleModel := newModel(staleClient)

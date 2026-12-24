@@ -785,6 +785,66 @@ func TestMetricsMappingAndCache(t *testing.T) {
 	}
 }
 
+func TestMetricsRangeEndpointAndValidation(t *testing.T) {
+	f := newAPIFixtureOpts(t, enginetest.Options{NoAutoStart: true}, stubRepoInfo{})
+	now := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC)
+	f.harness.Clock.SetNow(now)
+
+	seed := func(id, model string, at time.Time, tokens int) {
+		if err := f.harness.Store.AppendAttempt(state.AttemptEvent{
+			Ev: state.EvStarted, ID: id, At: at.Add(-time.Minute), PR: "o/r#1", Head: "h", Trigger: "watch", Model: model,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.harness.Store.AppendAttempt(state.AttemptEvent{
+			Ev: state.EvFinished, ID: id, At: at, Outcome: state.OutcomeSucceeded, Model: model, Usage: &state.Usage{Output: tokens},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("0000000000001aaa", "m-today", now.Add(-2*time.Hour), 100)
+	seed("0000000000002aaa", "m-week", now.Add(-48*time.Hour), 200)
+	seed("0000000000003aaa", "m-old", now.Add(-45*24*time.Hour), 400)
+	f.harness.Start()
+	f.harness.Barrier()
+
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	all, err := client.Metrics(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all.Range != MetricsRangeAll || all.TotalJobs != 3 || all.Usage.Output != 700 {
+		t.Fatalf("all metrics = %+v", all)
+	}
+
+	today, err := client.MetricsRange(ctx, MetricsRangeToday)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if today.Range != MetricsRangeToday || today.TotalJobs != 1 || today.Usage.Output != 100 || today.RangeSince == nil || today.RangeUntil == nil {
+		t.Fatalf("today metrics = %+v", today)
+	}
+
+	week, err := client.MetricsRange(ctx, MetricsRangeWeek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if week.Range != MetricsRangeWeek || week.TotalJobs != 2 || week.Usage.Output != 300 {
+		t.Fatalf("week metrics = %+v", week)
+	}
+
+	// Invalid range returns 400.
+	w := f.request(t, "GET", "/api/metrics?range=bogus", "Bearer "+f.token, f.addr, "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid range status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+}
+
 func TestGitHubIdentityUsesServiceCredentials(t *testing.T) {
 	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/user" || r.Header.Get("Authorization") != "Bearer service-token" {

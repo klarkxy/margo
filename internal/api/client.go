@@ -668,6 +668,16 @@ func (c *Client) ProbeProvider(ctx context.Context, name, model string) ([]store
 }
 
 func (c *Client) Metrics(ctx context.Context) (Metrics, error) {
+	return c.MetricsRange(ctx, "")
+}
+
+func (c *Client) MetricsRange(ctx context.Context, window string) (Metrics, error) {
+	path := "/api/metrics"
+	if w := strings.TrimSpace(window); w != "" && !strings.EqualFold(w, MetricsRangeAll) {
+		q := url.Values{}
+		q.Set("range", w)
+		path += "?" + q.Encode()
+	}
 	var out Metrics
-	return out, c.do(ctx, "GET", "/api/metrics", nil, &out)
+	return out, c.do(ctx, "GET", path, nil, &out)
 }

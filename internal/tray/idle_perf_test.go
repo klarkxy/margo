@@ -28,6 +28,11 @@ func (c *countingClient) Metrics(ctx context.Context) (api.Metrics, error) {
 	return c.fakeClient.Metrics(ctx)
 }
 
+func (c *countingClient) MetricsRange(ctx context.Context, window string) (api.Metrics, error) {
+	c.metricsCalls.Add(1)
+	return c.fakeClient.MetricsRange(ctx, window)
+}
+
 func TestRefreshSkipsMetricsAndConfigWhileWindowHidden(t *testing.T) {
 	fc := &countingClient{
 		fakeClient: &fakeClient{

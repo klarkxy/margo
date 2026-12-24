@@ -457,6 +457,118 @@ func (m *Model) ConfigAndMetrics() (api.ConfigSnapshot, api.Metrics) {
 	return m.configSnap, m.metrics
 }
 
+type usageViewSnapshot struct {
+	selectedRange string
+	loadedRange   string
+	metrics       api.Metrics
+	freshness     panelFreshness
+	loading       bool
+	unsupported   bool
+}
+
+func normalizeUsageRange(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case api.MetricsRangeToday:
+		return api.MetricsRangeToday
+	case api.MetricsRange24h:
+		return api.MetricsRange24h
+	case api.MetricsRangeWeek:
+		return api.MetricsRangeWeek
+	case api.MetricsRange7d:
+		return api.MetricsRange7d
+	case api.MetricsRangeMonth:
+		return api.MetricsRangeMonth
+	case api.MetricsRange30d:
+		return api.MetricsRange30d
+	default:
+		return api.MetricsRangeAll
+	}
+}
+
+func (m *Model) fetchMetrics(ctx context.Context, rng string) (api.Metrics, error) {
+	rng = normalizeUsageRange(rng)
+	if rng == api.MetricsRangeAll {
+		return m.client.Metrics(ctx)
+	}
+	return m.client.MetricsRange(ctx, rng)
+}
+
+func (m *Model) applyMetricsReadLocked(reqRange string, got api.Metrics, err error) {
+	m.metricsRangeLoading = false
+	m.refresh.metrics.record(err)
+	if err != nil {
+		return
+	}
+	if reqRange != api.MetricsRangeAll && got.Range == "" {
+		m.usageRangeUnsupported = true
+		m.metricsLoadedRange = api.MetricsRangeAll
+	} else {
+		m.usageRangeUnsupported = false
+		if got.Range != "" {
+			m.metricsLoadedRange = normalizeUsageRange(got.Range)
+		} else {
+			m.metricsLoadedRange = reqRange
+		}
+	}
+	m.metrics = got
+}
+
+func (m *Model) UsageRange() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return normalizeUsageRange(m.usageRange)
+}
+
+func (m *Model) SetUsageRange(rng string) {
+	next := normalizeUsageRange(rng)
+	m.mu.Lock()
+	if normalizeUsageRange(m.usageRange) == next {
+		m.mu.Unlock()
+		return
+	}
+	m.usageRange = next
+	m.metricsReqSeq++
+	seq := m.metricsReqSeq
+	m.metricsRangeLoading = true
+	m.usageRangeUnsupported = false
+	m.mu.Unlock()
+	m.refreshMetricsRangeAsync(next, seq)
+}
+
+func (m *Model) refreshMetricsRangeAsync(reqRange string, seq uint64) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
+		defer cancel()
+		got, err := m.fetchMetrics(ctx, reqRange)
+		m.mu.Lock()
+		if m.metricsReqSeq == seq && normalizeUsageRange(m.usageRange) == reqRange {
+			m.applyMetricsReadLocked(reqRange, got, err)
+		}
+		redraw := m.Redraw
+		m.mu.Unlock()
+		if redraw != nil {
+			redraw()
+		}
+	}()
+}
+
+func (m *Model) usageMetricsSnapshot() usageViewSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	loaded := m.metricsLoadedRange
+	if loaded == "" && !m.refresh.metrics.lastSuccess.IsZero() {
+		loaded = api.MetricsRangeAll
+	}
+	return usageViewSnapshot{
+		selectedRange: normalizeUsageRange(m.usageRange),
+		loadedRange:   loaded,
+		metrics:       m.metrics,
+		freshness:     m.refresh.metrics.withConnectionError(m.lastErr),
+		loading:       m.metricsRangeLoading,
+		unsupported:   m.usageRangeUnsupported,
+	}
+}
+
 func (m *Model) metricsSnapshot() (api.Metrics, panelFreshness) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

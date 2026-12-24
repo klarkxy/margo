@@ -27,6 +27,11 @@ func (c *usageReadCounter) Metrics(ctx context.Context) (api.Metrics, error) {
 	return c.fakeClient.Metrics(ctx)
 }
 
+func (c *usageReadCounter) MetricsRange(ctx context.Context, window string) (api.Metrics, error) {
+	c.metricsReads.Add(1)
+	return c.fakeClient.MetricsRange(ctx, window)
+}
+
 func (c *usageReadCounter) Perf(ctx context.Context) (perf.Snapshot, error) {
 	c.perfReads.Add(1)
 	return c.fakeClient.Perf(ctx)
@@ -521,10 +526,114 @@ func TestTelemetrySystemCPUSamplingStates(t *testing.T) {
 	}
 }
 
+func TestUIUsageRangeSwitchingAndEmptyRange(t *testing.T) {
+	loc := time.Local
+	until := time.Date(2026, 12, 24, 13, 8, 0, 0, loc)
+	todayStart := time.Date(2026, 12, 24, 0, 0, 0, 0, loc)
+	weekStart := time.Date(2026, 12, 21, 0, 0, 0, 0, loc)
+
+	allUsage := llm.Usage{UncachedInput: 50000, CacheRead: 150000, Output: 40000}
+	weekUsage := llm.Usage{UncachedInput: 10000, CacheRead: 30000, Output: 10000}
+	client := &usageReadCounter{fakeClient: &fakeClient{
+		status: api.Status{Language: "en"},
+		cfg:    store.DefaultConfig(),
+		hasCfg: true,
+		metrics: api.Metrics{
+			Range:        api.MetricsRangeAll,
+			TotalJobs:    20,
+			DoneJobs:     18,
+			ErrorJobs:    2,
+			SuccessRate:  0.9,
+			UsageJobs:    20,
+			Usage:        allUsage,
+			CacheHitRate: 0.75,
+		},
+		metricsByRange: map[string]api.Metrics{
+			api.MetricsRangeWeek: {
+				Range:        api.MetricsRangeWeek,
+				RangeSince:   &weekStart,
+				RangeUntil:   &until,
+				TotalJobs:    5,
+				DoneJobs:     5,
+				SuccessRate:  1.0,
+				UsageJobs:    5,
+				Usage:        weekUsage,
+				CacheHitRate: 0.75,
+			},
+			api.MetricsRangeToday: {
+				Range:      api.MetricsRangeToday,
+				RangeSince: &todayStart,
+				RangeUntil: &until,
+				TotalJobs:  0,
+			},
+		},
+	}}
+
+	m := NewModel(client)
+	m.SetWindowVisible(true)
+	m.SetActivePage(PageTelemetry)
+	done := make(chan struct{}, 8)
+	m.Redraw = func() {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+
+	view := ui.NewTester(m.View, 1180, 760)
+	view.Frame()
+	if !view.HasText(formatTokens(allUsage.Total())) {
+		t.Fatalf("initial view missing all-time tokens: %q", view.Texts())
+	}
+
+	// Click "This week" and verify scoped metrics render.
+	if err := view.Click(m.Text("uRangeWeek")); err != nil {
+		t.Fatalf("click week range: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for week range load")
+	}
+	view.Frame()
+	if m.UsageRange() != api.MetricsRangeWeek {
+		t.Fatalf("usage range = %q, want week", m.UsageRange())
+	}
+	if !view.HasText(formatTokens(weekUsage.Total())) || !strings.Contains(strings.Join(view.Texts(), " "), "This week (12-21–12-24)") {
+		t.Fatalf("week view missing expected tokens or scope: %q", view.Texts())
+	}
+
+	// Click "Today" (empty slice) and verify empty-in-range state keeps the switcher usable.
+	if err := view.Click(m.Text("uRangeToday")); err != nil {
+		t.Fatalf("click today range: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for today range load")
+	}
+	view.Frame()
+	if !view.HasText(m.Text("uNoMetricsInRange")) {
+		t.Fatalf("empty today slice missing empty-in-range message: %q", view.Texts())
+	}
+	if !view.HasText(m.Text("uRangeAll")) {
+		t.Fatalf("empty today slice hid range switcher: %q", view.Texts())
+	}
+
+	// Verify narrow layout has no overflow with the range bar.
+	view.SetSize(360, 550)
+	view.Frame()
+	telemetryNoOverflow(t, view, 360, 550)
+}
+
 func revealTelemetryLabel(t *testing.T, view *ui.Tester, label string, width, height int) ui.Rect {
 	t.Helper()
+	const statusBarHeight = 32
 	for i := 0; i < 40; i++ {
-		if r, ok := view.Find(label); ok && r.W > 0 && r.H > 0 && r.X >= 0 && r.Y >= 0 && r.X+r.W <= float32(width) && r.Y+r.H <= float32(height) {
+		if r, ok := view.Find(label); ok && r.W > 0 && r.H > 0 && r.X >= 0 && r.Y >= 0 && r.X+r.W <= float32(width) && r.Y+r.H <= float32(height-statusBarHeight) {
 			return r
 		}
 		view.Scroll(float32(width)/2, float32(height)/2, 0, 120)
