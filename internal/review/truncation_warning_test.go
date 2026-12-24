@@ -688,4 +688,52 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 	if got := sink.Verdict(store.Draft{Coverage: allTruncRes.Coverage, Findings: allTruncRes.Findings}, nil); got != sink.VerdictNeedsDecision {
 		t.Fatalf("all-truncated verdict = %q, want %q", got, sink.VerdictNeedsDecision)
 	}
+
+	// Verify that a single-direction plan failing with a format error still returns
+	// *IncompleteRetryableError when RetryIncomplete=true instead of short-circuiting
+	// on everyReviewerFailedError.
+	singleFormatFailClient := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+		isPlanner, isD1 := false, false
+		for _, m := range req.Messages {
+			for _, p := range m.Parts {
+				if strings.Contains(p.Text, "plan the review") {
+					isPlanner = true
+				}
+				if strings.Contains(p.Text, "review direction 1") {
+					isD1 = true
+				}
+			}
+		}
+		switch {
+		case isPlanner:
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":"ok"},"directions":[{"name":"only-dir","focus":"a.go","questions":["ok?"]}]}`},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		case isD1:
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: `not valid json at all`},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		default:
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: "Survey summary."},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		}
+	}}
+	_, err = Run(context.Background(), Options{
+		Input:           input,
+		Client:          singleFormatFailClient,
+		Model:           "fake",
+		Plan:            "survey",
+		Language:        "en",
+		RetryIncomplete: true,
+	})
+	if !errors.As(err, &incErr) {
+		t.Fatalf("single-direction format error with RetryIncomplete=true: err = %v, want *IncompleteRetryableError", err)
+	}
 }

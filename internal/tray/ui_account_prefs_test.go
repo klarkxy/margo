@@ -491,12 +491,11 @@ func TestUIAccountGeneralPrefs(t *testing.T) {
 		view := ui.NewTester(m.View, 1180, 1200)
 		view.Frame()
 		theme, language := m.Text("cfgThemeMode"), m.Text("cfgLanguage")
-		notifications, reopen := m.Text("cfgNotifications"), m.Text("setupReopen")
+		notifications := m.Text("cfgNotifications")
 		keep, cfgPath, service := m.Text("qKeepDays"), m.Text("cfgPath"), m.Text("cfgServiceVersion")
 		before(t, view, theme, language)
 		before(t, view, language, notifications)
-		before(t, view, notifications, reopen)
-		before(t, view, reopen, m.Text("limitDiagnostics"))
+		before(t, view, notifications, m.Text("limitDiagnostics"))
 		if view.HasText(keep) {
 			t.Fatal("diagnostics were expanded by default")
 		}
@@ -504,7 +503,7 @@ func TestUIAccountGeneralPrefs(t *testing.T) {
 			t.Fatal(err)
 		}
 		view.Frame()
-		before(t, view, reopen, keep)
+		before(t, view, notifications, keep)
 		before(t, view, keep, cfgPath)
 		before(t, view, cfgPath, service)
 		if !view.HasText(m.Text("cfgLocalPrefTag")) || !view.HasText(m.Text("cfgPendingConfigTag")) || !view.HasText(m.Text("cfgPendingConfigHint")) {

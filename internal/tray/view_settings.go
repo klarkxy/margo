@@ -1289,10 +1289,6 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 			ui.Text(c, m.Text("cfgNotificationsHint")).FontSize(12).TextColor(pal.TextDim).MaxLines(2)
 		})
 
-	if uiButtonSmall(c, m.Text("setupReopen"), btnSecondary).AlignSelf(ui.Start).Clicked() {
-		m.openSetupGuide()
-	}
-
 	if keys := m.UnknownConfigKeys(); len(keys) > 0 {
 		paths := make([]string, 0, len(keys))
 		for _, key := range keys {

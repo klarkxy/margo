@@ -33,7 +33,7 @@ func (m *Model) overviewPage(c *ui.Context, status api.Status, attempts []engine
 	}
 	queued := 0
 	for _, view := range prs {
-		if prQueuedOrRetrying(view) {
+		if matchesQueueFilter(view, queueFilterWaiting) {
 			queued++
 		}
 	}
@@ -168,7 +168,9 @@ func (m *Model) overviewSystemAlerts(c *ui.Context, status api.Status, cfgSnap a
 				onClick:   func() { m.navigate(navModels) },
 			})
 		}
-		if cfgLoaded && strings.TrimSpace(cfgSnap.ActiveGitHubUser) == "" {
+		githubConnected := strings.TrimSpace(cfgSnap.ActiveGitHubUser) != "" ||
+			(status.Health != nil && status.Health.LastSuccessfulPollAt != nil)
+		if cfgLoaded && !githubConnected {
 			alerts = append(alerts, sysAlert{
 				text:      m.Text("ovMissingGitHub"),
 				tone:      toneWarning,
@@ -283,7 +285,7 @@ func (m *Model) overviewActiveSection(c *ui.Context, prs []engine.PRView) {
 	pal := pal(c)
 	var active []engine.PRView
 	for _, view := range prs {
-		if view.Running != nil || prQueuedOrRetrying(view) {
+		if matchesQueueFilter(view, queueFilterRunning) || matchesQueueFilter(view, queueFilterWaiting) {
 			active = append(active, view)
 		}
 	}
@@ -299,7 +301,9 @@ func (m *Model) overviewActiveSection(c *ui.Context, prs []engine.PRView) {
 			uiSectionHeader(c, m.Text("ovActiveRuns"), fmt.Sprint(totalActive))
 			ui.Spacer(c)
 			if uiButtonSmall(c, m.Text("ovViewAllRuns"), btnQuiet).Clicked() {
-				m.JumpToLiveRuns()
+				m.navigate(navRuns)
+				m.runsTab = runsQueue
+				m.queueFilter = queueFilterAll
 			}
 		})
 		ui.Column(c).FillWidth().Padding(8, 10, 8, 10).Gap(4).
@@ -355,6 +359,9 @@ func (m *Model) overviewRecentSection(c *ui.Context, attempts []engine.AttemptVi
 			uiSectionHeader(c, m.Text("ovRecentRuns"), fmt.Sprint(len(recent)))
 			ui.Spacer(c)
 			if uiButtonSmall(c, m.Text("ovViewAllRuns"), btnQuiet).Clicked() {
+				m.mu.Lock()
+				m.runPage = runHistoryPage{}
+				m.mu.Unlock()
 				m.navigate(navRuns)
 				m.runsTab = runsQueue
 				m.queueFilter = queueFilterHistory
@@ -387,6 +394,9 @@ func (m *Model) overviewRecentSection(c *ui.Context, attempts []engine.AttemptVi
 					}
 					meta := strings.Join(metaParts, " · ")
 					open := func() {
+						m.mu.Lock()
+						m.runPage = runHistoryPage{}
+						m.mu.Unlock()
 						m.navigate(navRuns)
 						m.runsTab = runsQueue
 						m.queueFilter = queueFilterHistory

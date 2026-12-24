@@ -825,6 +825,17 @@ func ClassifyError(err error) ErrorClass {
 	if errors.Is(err, context.Canceled) {
 		return ErrClassCanceled
 	}
+	var incompleteErr *review.IncompleteRetryableError
+	if errors.As(err, &incompleteErr) {
+		if incompleteErr.Cause != nil {
+			switch c := ClassifyError(incompleteErr.Cause); c {
+			case ErrClassProviderQuota, ErrClassProviderTransient, ErrClassGitHubTransient,
+				ErrClassProviderRejected, ErrClassRefused, ErrClassTooLarge:
+				return c
+			}
+		}
+		return ErrClassIncompleteRetry
+	}
 	if failure, ok := gh.ReadFailureOf(err); ok && failure.Kind == gh.ReadTimeout {
 		return ErrClassGitHubTransient
 	}
@@ -836,15 +847,6 @@ func ClassifyError(err error) ErrorClass {
 	}
 	if errors.Is(err, runner.ErrRefused) || errors.Is(err, runner.ErrUsage) {
 		return ErrClassRefused
-	}
-	var incompleteErr *review.IncompleteRetryableError
-	if errors.As(err, &incompleteErr) {
-		if incompleteErr.Cause != nil {
-			if c := ClassifyError(incompleteErr.Cause); c != ErrClassInternal {
-				return c
-			}
-		}
-		return ErrClassIncompleteRetry
 	}
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) {

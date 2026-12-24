@@ -709,6 +709,54 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		writeFailures()
 		return result, snapErr
 	}
+	retryableDirectionErr := func(dirErr error) bool {
+		if dirErr == nil {
+			return false
+		}
+		var httpErr *llm.HTTPError
+		if errors.As(dirErr, &httpErr) {
+			return httpErr.Retryable() || httpErr.IsQuotaExhausted()
+		}
+		var streamErr *llm.StreamError
+		if errors.As(dirErr, &streamErr) {
+			return streamErr.Retryable()
+		}
+		switch classifyFailure(dirErr) {
+		case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
+			return true
+		default:
+			return false
+		}
+	}
+	collectRetryableIncomplete := func() *IncompleteRetryableError {
+		if !opts.RetryIncomplete && !opts.FailoverIncomplete {
+			return nil
+		}
+		var failedAgents []string
+		var retryCauses []error
+		for _, outcome := range reviewers {
+			switch {
+			case outcome.err != nil && (opts.shouldRetryIncomplete(outcome.err) || (opts.RetryIncomplete && retryableDirectionErr(outcome.err))):
+				failedAgents = append(failedAgents, outcome.agentName)
+				retryCauses = append(retryCauses, outcome.err)
+			case outcome.err == nil && opts.RetryIncomplete && isTruncatedStop(outcome.stats):
+				failedAgents = append(failedAgents, outcome.agentName)
+				retryCauses = append(retryCauses, errors.New(truncationFailureReason(outcome.stats)))
+			}
+		}
+		if recheckErr != nil && opts.shouldRetryIncomplete(recheckErr) {
+			failedAgents = append(failedAgents, "recheck")
+			retryCauses = append(retryCauses, recheckErr)
+		}
+		if len(failedAgents) == 0 {
+			return nil
+		}
+		return &IncompleteRetryableError{
+			FailedAgents: failedAgents,
+			Cause:        errors.Join(retryCauses...),
+		}
+	}
+
 	if budgetFired() && parent.Err() == nil {
 		timeoutReason := (&reviewTimeoutError{timeout: opts.Timeout}).Error()
 		succeeded := 0
@@ -724,7 +772,17 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 		_ = manifestBuilder.OverridePendingFailureCause(store.FailureTimeout, timeoutReason)
 		result.TimedOut = true
+		if inc := collectRetryableIncomplete(); inc != nil {
+			writeFailures()
+			return result, inc
+		}
 	} else if err != nil {
+		if parent.Err() == nil && errors.Is(err, errEveryReviewerFailed) {
+			if inc := collectRetryableIncomplete(); inc != nil {
+				writeFailures()
+				return result, inc
+			}
+		}
 		if parent.Err() != nil {
 			_ = manifestBuilder.SetRunFailure(classifyFailure(parent.Err()), parent.Err().Error())
 		} else if !errors.Is(err, errEveryReviewerFailed) {
@@ -748,37 +806,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		return result, ctx.Err()
 	}
 
-	if (opts.RetryIncomplete || opts.FailoverIncomplete) && !result.TimedOut {
-		var failedAgents []string
-		var retryCauses []error
-		for _, outcome := range reviewers {
-			retryableDirectionErr := func(err error) bool {
-				switch classifyFailure(err) {
-				case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
-					return true
-				default:
-					return false
-				}
-			}
-			switch {
-			case outcome.err != nil && (opts.shouldRetryIncomplete(outcome.err) || (opts.RetryIncomplete && (retryableDirectionErr(outcome.err) || isTruncatedStop(outcome.stats)))):
-				failedAgents = append(failedAgents, outcome.agentName)
-				retryCauses = append(retryCauses, outcome.err)
-			case outcome.err == nil && opts.RetryIncomplete && isTruncatedStop(outcome.stats):
-				failedAgents = append(failedAgents, outcome.agentName)
-				retryCauses = append(retryCauses, errors.New(truncationFailureReason(outcome.stats)))
-			}
-		}
-		if recheckErr != nil && opts.shouldRetryIncomplete(recheckErr) {
-			failedAgents = append(failedAgents, "recheck")
-			retryCauses = append(retryCauses, recheckErr)
-		}
-		if len(failedAgents) > 0 {
+	if !result.TimedOut {
+		if inc := collectRetryableIncomplete(); inc != nil {
 			writeFailures()
-			return result, &IncompleteRetryableError{
-				FailedAgents: failedAgents,
-				Cause:        errors.Join(retryCauses...),
-			}
+			return result, inc
 		}
 	}
 
@@ -1350,7 +1381,8 @@ func runDirectionReviewersWithCheckpoint(
 				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: text}
 				errs[i] = err
 				outcomes[i].err = err
-				if persistCheckpoints {
+				var idleErr *llm.StreamIdleError
+				if persistCheckpoints && !errors.As(err, &idleErr) {
 					switch classifyFailure(err) {
 					case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
 						cp.clearInProgressAgent(name)
