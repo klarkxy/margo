@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 func TestVerifyFindingsEvidenceAgainstRepoSnapshot(t *testing.T) {
@@ -311,7 +313,8 @@ func (failingLayerFSCaller) Call(context.Context, []byte, any, ...string) error 
 }
 
 func TestVerifyFindingsEvidenceR2Hardening(t *testing.T) {
-	// 1. Strict LayerFS error during evidence check must NOT fail shared input.Snapshot!
+	// 1. Strict LayerFS error during evidence check must NOT fail shared input.FS,
+	// even when a shared toolset built from input.FS is passed in.
 	sharedSnap := &layerfs.Snapshot{
 		Client:  failingLayerFSCaller{},
 		Project: "margo/test",
@@ -319,17 +322,19 @@ func TestVerifyFindingsEvidenceR2Hardening(t *testing.T) {
 		Head:    "c_head",
 		Backend: "layerfs-strict",
 	}
+	sharedFS := tools.NewLayerFSBackend(sharedSnap, nil, "", nil)
 	snapInput := &source.ReviewInput{
-		Mode:     source.ModePR,
-		Snapshot: sharedSnap,
-		Diff:     &diff.Set{Files: []*diff.File{{Path: "a.go", Status: diff.StatusModified, Added: 1}}},
+		Mode: source.ModePR,
+		FS:   sharedFS,
+		Diff: &diff.Set{Files: []*diff.File{{Path: "a.go", Status: diff.StatusModified, Added: 1}}},
 	}
+	sharedTools := tools.All(tools.Env{FS: sharedFS}.WithReadCache())
 	rep := VerifyFindingsEvidence(context.Background(), []finding.Finding{{
 		ID: "f1", Path: "a.go", StartLine: 1, EndLine: 1,
 		Evidence: []finding.Ref{{Path: "a.go", StartLine: 1, EndLine: 1, Note: "n"}},
-	}}, snapInput)
+	}}, snapInput, sharedTools...)
 	if sharedSnap.Err() != nil {
-		t.Fatalf("evidence verification poisoned shared input.Snapshot.Err(): %v", sharedSnap.Err())
+		t.Fatalf("evidence verification poisoned shared StrictController.Err(): %v", sharedSnap.Err())
 	}
 	if rep.Findings[0].Refs[0].Reason != EvidenceCheckError {
 		t.Fatalf("expected EvidenceCheckError on strict backend failure, got %+v", rep.Findings[0].Refs[0])
@@ -344,6 +349,12 @@ func TestVerifyFindingsEvidenceR2Hardening(t *testing.T) {
 	}
 	if !isFileNotFoundToolError(os.ErrNotExist) {
 		t.Fatal("os.ErrNotExist must be classified as file_missing")
+	}
+	if !isFileNotFoundToolError(&layerfs.Error{Code: "NotFound", Message: "missing"}) {
+		t.Fatal("layerfs NotFound must be classified as file_missing")
+	}
+	if isFileNotFoundToolError(&layerfs.Error{Code: "Unavailable", Message: "daemon down"}) {
+		t.Fatal("layerfs Unavailable must not be classified as file_missing")
 	}
 
 	// 3. Repo-internal absolute paths normalize cleanly while outside-repo absolute paths remain invalid.
@@ -401,4 +412,193 @@ func TestVerifyFindingsEvidenceR2Hardening(t *testing.T) {
 	if gapRep.Findings[0].Refs[1].Verified || gapRep.Findings[0].Refs[2].Verified {
 		t.Fatalf("lines outside HeadCount>0 hunks must not verify in diff-only mode: %+v", gapRep.Findings[0].Refs)
 	}
+}
+
+type staticTextLayerFSCaller struct {
+	content string
+}
+
+func (s staticTextLayerFSCaller) Call(_ context.Context, _ []byte, out any, _ ...string) error {
+	raw, _ := json.Marshal(map[string]any{
+		"text":   s.content,
+		"binary": false,
+		"size":   len(s.content),
+		"commit": "c_head",
+	})
+	return json.Unmarshal(raw, out)
+}
+
+func TestVerifyFindingsEvidenceGitTreeAndFrozenWorktreeDoNotProbeLiveDiskBinary(t *testing.T) {
+	t.Run("git-tree reads committed head and ignores binary bytes on live disk RepoDir", func(t *testing.T) {
+		dir := t.TempDir()
+		git := func(args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v: %v: %s", args, err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		git("init")
+		if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pkg", "doc.txt"), []byte("line1\nline2\nline3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pkg", "real.bin"), []byte("PNG\x00\x01\x02"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "pkg/doc.txt", "pkg/real.bin")
+		git("-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", "commit", "-m", "head")
+		headSHA := git("rev-parse", "HEAD")
+
+		// Mutate live disk: turn text file into binary and binary file into text.
+		if err := os.WriteFile(filepath.Join(dir, "pkg", "doc.txt"), []byte("PNG\x00\x01\x02live-binary"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pkg", "real.bin"), []byte("plain text on live disk\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		input := &source.ReviewInput{
+			Mode:    source.ModeRange,
+			RepoDir: dir,
+			MainDir: dir,
+			Base:    headSHA,
+			Head:    headSHA,
+			FS:      tools.NewGitTreeBackend(dir, headSHA, headSHA, nil),
+			Diff: &diff.Set{Files: []*diff.File{
+				{Path: "pkg/doc.txt", Status: diff.StatusModified, Added: 3},
+				{Path: "pkg/real.bin", Status: diff.StatusModified, Added: 1},
+			}},
+		}
+		rep := VerifyFindingsEvidence(context.Background(), []finding.Finding{{
+			ID: "f-gt", Path: "pkg/doc.txt", StartLine: 1, EndLine: 3,
+			Evidence: []finding.Ref{
+				{Path: "pkg/doc.txt", StartLine: 1, EndLine: 3, Note: "text in git tree"},
+				{Path: "pkg/doc.txt", StartLine: 1, EndLine: 10, Note: "past committed line count"},
+				{Path: "pkg/real.bin", StartLine: 1, EndLine: 1, Note: "binary in git tree"},
+			},
+		}}, input)
+		refs := rep.Findings[0].Refs
+		if !refs[0].Verified || refs[0].MaxLine != 3 {
+			t.Fatalf("expected git-tree text file to verify despite binary live disk, got %+v", refs[0])
+		}
+		if refs[1].Verified || refs[1].Reason != EvidenceLineOutOfRange || refs[1].MaxLine != 3 {
+			t.Fatalf("expected git-tree line bound 3, got %+v", refs[1])
+		}
+		if refs[2].Verified || refs[2].Reason != EvidenceBinaryFile {
+			t.Fatalf("expected git-tree binary file to fail as EvidenceBinaryFile, got %+v", refs[2])
+		}
+	})
+
+	t.Run("frozen layerfs ModeWorktree ignores binary bytes on live disk RepoDir", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte("PNG\x00\x01\x02live-binary"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap := &layerfs.Snapshot{
+			Client:  staticTextLayerFSCaller{content: "package app\n\nfunc Run() {}\n"},
+			Project: "margo/repo_1",
+			Head:    "wt_1",
+			GitDir:  dir,
+			Backend: "layerfs-strict",
+		}
+		input := &source.ReviewInput{
+			Mode:    source.ModeWorktree,
+			RepoDir: dir,
+			MainDir: dir,
+			FS:      tools.NewLayerFSBackend(snap, nil, dir, nil),
+			Diff:    &diff.Set{Files: []*diff.File{{Path: "app.go", Status: diff.StatusModified, Added: 3}}},
+		}
+		rep := VerifyFindingsEvidence(context.Background(), []finding.Finding{{
+			ID: "f-wt", Path: "app.go", StartLine: 1, EndLine: 3,
+			Evidence: []finding.Ref{
+				{Path: "app.go", StartLine: 1, EndLine: 3, Note: "text in frozen layerfs"},
+			},
+		}}, input)
+		if !rep.Findings[0].Refs[0].Verified || rep.Findings[0].Refs[0].MaxLine != 3 {
+			t.Fatalf("expected frozen layerfs worktree file to verify despite binary live disk, got %+v", rep.Findings[0].Refs[0])
+		}
+	})
+}
+
+func TestVerifyFindingsEvidenceWorktreeLayerFSFallbackDetectsBinary(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "assets", "logo.bin"), []byte("PNG\x00\x01\x02binary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "app.go"), []byte("package pkg\nfunc Run() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("non-strict worktree layerfs fallback to local disk detects binary files", func(t *testing.T) {
+		snap := &layerfs.Snapshot{
+			Client:  failingLayerFSCaller{},
+			Project: "margo/repo_1",
+			Head:    "wt_1",
+			GitDir:  dir,
+			Backend: "layerfs",
+		}
+		fallback := tools.NewLocalBackend(dir, dir, "", true, nil)
+		input := &source.ReviewInput{
+			Mode:    source.ModeWorktree,
+			RepoDir: dir,
+			MainDir: dir,
+			FS:      tools.NewLayerFSBackend(snap, fallback, dir, nil),
+			Diff: &diff.Set{Files: []*diff.File{
+				{Path: "pkg/app.go", Status: diff.StatusModified, Added: 2},
+			}},
+		}
+		rep := VerifyFindingsEvidence(context.Background(), []finding.Finding{{
+			ID: "f-fb", Path: "pkg/app.go", StartLine: 1, EndLine: 2,
+			Evidence: []finding.Ref{
+				{Path: "assets/logo.bin", StartLine: 1, EndLine: 1, Note: "binary on fallback disk"},
+				{Path: "pkg/app.go", StartLine: 1, EndLine: 2, Note: "text on fallback disk"},
+			},
+		}}, input)
+		refs := rep.Findings[0].Refs
+		if refs[0].Verified || refs[0].Reason != EvidenceBinaryFile {
+			t.Fatalf("expected fallback binary file to fail with EvidenceBinaryFile, got %+v", refs[0])
+		}
+		if !refs[1].Verified || refs[1].MaxLine != 2 {
+			t.Fatalf("expected fallback text file to verify with MaxLine=2, got %+v", refs[1])
+		}
+	})
+
+	t.Run("non-strict worktree layerfs serving frozen text still ignores binary live disk", func(t *testing.T) {
+		snap := &layerfs.Snapshot{
+			Client:  staticTextLayerFSCaller{content: "line1\nline2\n"},
+			Project: "margo/repo_1",
+			Head:    "wt_1",
+			GitDir:  dir,
+			Backend: "layerfs",
+		}
+		fallback := tools.NewLocalBackend(dir, dir, "", true, nil)
+		input := &source.ReviewInput{
+			Mode:    source.ModeWorktree,
+			RepoDir: dir,
+			MainDir: dir,
+			FS:      tools.NewLayerFSBackend(snap, fallback, dir, nil),
+			Diff:    &diff.Set{},
+		}
+		rep := VerifyFindingsEvidence(context.Background(), []finding.Finding{{
+			ID: "f-frozen", Path: "assets/logo.bin", StartLine: 1, EndLine: 2,
+			Evidence: []finding.Ref{
+				{Path: "assets/logo.bin", StartLine: 1, EndLine: 2, Note: "frozen text in layerfs"},
+			},
+		}}, input)
+		if !rep.Findings[0].Refs[0].Verified || rep.Findings[0].Refs[0].MaxLine != 2 {
+			t.Fatalf("expected frozen layerfs text to verify without probing live disk binary, got %+v", rep.Findings[0].Refs[0])
+		}
+	})
 }

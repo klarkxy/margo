@@ -586,21 +586,21 @@ func NewServer(b Backend) *Handler {
 
 	h.mux.HandleFunc("POST /api/reviews", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			PR              string `json:"pr"`
-			Model           string `json:"model"`
-			Effort          string `json:"effort"`
-			Plan            string `json:"plan"`
-			Timeout         string `json:"timeout"`
-			Full            bool   `json:"full"`
-			Fresh           bool   `json:"fresh"`
-			Intensity       string `json:"intensity"`
-			SnapshotBackend string `json:"snapshot_backend"`
-			Via             string `json:"via"`
+			PR        string `json:"pr"`
+			Model     string `json:"model"`
+			Effort    string `json:"effort"`
+			Plan      string `json:"plan"`
+			Timeout   string `json:"timeout"`
+			Full      bool   `json:"full"`
+			Fresh     bool   `json:"fresh"`
+			Intensity string `json:"intensity"`
+			FSBackend string `json:"fs_backend"`
+			Via       string `json:"via"`
 		}
 		if !decode(w, r, &body) {
 			return
 		}
-		if body.SnapshotBackend == "layerfs-strict" {
+		if body.FSBackend == "layerfs-strict" {
 			writeError(w, fmt.Errorf("%w: layerfs-strict requires a foreground CLI review", runner.ErrUsage))
 			return
 		}
@@ -630,7 +630,7 @@ func NewServer(b Backend) *Handler {
 			Me: me, HasPostedDraft: hasPostedDraft, HasPostedDraftKnown: true,
 			Model: body.Model, Effort: body.Effort, Plan: body.Plan,
 			Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh,
-			Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend,
+			Intensity: body.Intensity, FSBackend: body.FSBackend,
 		}
 		if err := runner.ValidatePRRequest(config, req); err != nil {
 			writeError(w, err)
@@ -658,7 +658,7 @@ func NewServer(b Backend) *Handler {
 				}
 			}
 		}
-		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend}
+		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, FSBackend: body.FSBackend}
 		id, err := eng.Request(r.Context(), key, params, via)
 		if err != nil {
 			writeError(w, err)

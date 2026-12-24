@@ -398,9 +398,13 @@ func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID
 	return ModelSettings{}, ""
 }
 
+type FSConfig struct {
+	Backend string         `json:"backend,omitempty"`
+	LayerFS layerfs.Config `json:"layerfs,omitzero"`
+}
+
 type Config struct {
-	SnapshotBackend   string                   `json:"snapshot_backend,omitempty"`
-	LayerFS           layerfs.Config           `json:"layerfs,omitzero"`
+	FS                FSConfig                 `json:"fs,omitzero"`
 	Model             string                   `json:"model"`
 	Effort            string                   `json:"effort"`
 	Language          string                   `json:"language"`
@@ -1080,30 +1084,43 @@ func configReplacementMode(mode os.FileMode, goos string) os.FileMode {
 	return mode
 }
 
-func ValidSnapshotBackend(s string) bool {
-	return s == "worktree" || s == "auto" || s == "layerfs"
+func ValidFSBackend(s string) bool {
+	return s == "local" || s == "git-tree" || s == "layerfs"
+}
+
+func ValidCLIFSBackend(s string) bool {
+	return ValidFSBackend(s) || s == "layerfs-strict"
 }
 
 func validateConfig(cfg Config) error {
-	if cfg.SnapshotBackend != "" && !ValidSnapshotBackend(cfg.SnapshotBackend) {
-		return fmt.Errorf("invalid snapshot_backend %q (must be worktree, auto, or layerfs)", cfg.SnapshotBackend)
+	if cfg.FS.Backend != "" && !ValidFSBackend(cfg.FS.Backend) {
+		return fmt.Errorf("invalid fs.backend %q (must be local, git-tree, or layerfs)", cfg.FS.Backend)
 	}
 	for _, field := range []struct{ name, value string }{
-		{"sync_timeout", cfg.LayerFS.SyncTimeout},
-		{"call_timeout", cfg.LayerFS.CallTimeout},
+		{"sync_timeout", cfg.FS.LayerFS.SyncTimeout},
+		{"call_timeout", cfg.FS.LayerFS.CallTimeout},
 	} {
 		if field.value != "" {
 			if d, err := time.ParseDuration(field.value); err != nil || d <= 0 {
-				return fmt.Errorf("layerfs.%s must be a positive duration, got %q", field.name, field.value)
+				return fmt.Errorf("fs.layerfs.%s must be a positive duration, got %q", field.name, field.value)
 			}
 		}
 	}
 	for _, field := range []struct{ name, value string }{
-		{"command", cfg.LayerFS.Command},
-		{"wsl_distro", cfg.LayerFS.WSLDistro},
+		{"command", cfg.FS.LayerFS.Command},
+		{"root", cfg.FS.LayerFS.Root},
+		{"wsl_distro", cfg.FS.LayerFS.WSLDistro},
 	} {
 		if field.value != "" && (strings.TrimSpace(field.value) == "" || strings.ContainsAny(field.value, "\x00\r\n")) {
-			return fmt.Errorf("invalid layerfs.%s", field.name)
+			return fmt.Errorf("invalid fs.layerfs.%s", field.name)
+		}
+	}
+	if len(cfg.FS.LayerFS.Args) > 0 && strings.TrimSpace(cfg.FS.LayerFS.Command) == "" {
+		return fmt.Errorf("fs.layerfs.args requires fs.layerfs.command")
+	}
+	for i, arg := range cfg.FS.LayerFS.Args {
+		if strings.ContainsAny(arg, "\x00\r\n") {
+			return fmt.Errorf("invalid fs.layerfs.args[%d]", i)
 		}
 	}
 	if cfg.Language != "" && cfg.Language != "zh" && cfg.Language != "en" && cfg.Language != "ja" {

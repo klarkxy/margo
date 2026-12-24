@@ -10,6 +10,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
@@ -445,6 +446,41 @@ func TestReviewGroupsEnforceRenderedTaskBudget(t *testing.T) {
 		rendered := ReviewTask(g, len(groups), false, "en")
 		if len(rendered) > plan.DefaultGroupDiffBudget {
 			t.Fatalf("group %d rendered ReviewTask length %d exceeds budget %d", g.Index, len(rendered), plan.DefaultGroupDiffBudget)
+		}
+	}
+}
+
+func TestFrozenWorktreeOmitsLiveInputNoticeAndPreservesPrefixes(t *testing.T) {
+	liveInput := testInput()
+	liveInput.FS = tools.NewLocalBackend(t.TempDir(), "", "base", true, nil)
+	if liveInput.IsFrozen() {
+		t.Fatal("expected live local worktree backend not to be frozen")
+	}
+	liveCommon := BuildCommon(liveInput, "en")
+	if !strings.Contains(liveCommon.Change, source.LiveInputNotice) {
+		t.Fatalf("live worktree should include LiveInputNotice:\n%s", liveCommon.Change)
+	}
+
+	frozenInput := testInput()
+	frozenInput.FS = tools.NewLayerFSBackend(&layerfs.Snapshot{Project: "margo/repo_1", Head: "wt_1", Backend: "layerfs"}, nil, "", nil)
+	if !frozenInput.IsFrozen() {
+		t.Fatal("expected LayerFS worktree backend to be frozen")
+	}
+	frozenCommon := BuildCommon(frozenInput, "en")
+	if strings.Contains(frozenCommon.Change, source.LiveInputNotice) {
+		t.Fatalf("frozen worktree must not include LiveInputNotice:\n%s", frozenCommon.Change)
+	}
+	if !strings.Contains(frozenCommon.Change, "Frozen snapshot of uncommitted changes in the working tree") {
+		t.Fatalf("frozen worktree prompt should describe frozen working tree snapshot:\n%s", frozenCommon.Change)
+	}
+
+	groups := plan.Groups(frozenInput.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
+	reviewer := initialParts(frozenCommon, ReviewTask(groups[0], len(groups), frozenCommon.FullDiff, "en"))
+	survey := initialParts(frozenCommon, SurveyTask(frozenInput, "en"))
+	recheck := initialParts(frozenCommon, RecheckTask(frozenInput.Prior, "en"))
+	for i := 0; i < 2; i++ {
+		if reviewer[i].Text != survey[i].Text || reviewer[i].Text != recheck[i].Text {
+			t.Fatalf("L%d differs between reviewer, survey, and recheck on frozen worktree", i+1)
 		}
 	}
 }

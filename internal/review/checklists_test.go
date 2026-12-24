@@ -13,11 +13,13 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/tools"
 	"github.com/klarkxy/margo/prompts"
 )
 
@@ -626,16 +628,18 @@ func TestDotMSnifferDeletedLayerFSAndSnapshotCaching(t *testing.T) {
 		}
 	})
 
-	t.Run("external LayerFS .m file reads head via Snapshot.Client and caches per snapshot", func(t *testing.T) {
+	t.Run("external LayerFS .m file reads head via FS QuickPeeker and caches per snapshot", func(t *testing.T) {
 		caller := &fakeLayerFSCaller{text: "#import <UIKit/UIKit.h>\n@implementation A\n@end\n"}
+		snapCfg := &layerfs.Snapshot{
+			Client:  caller,
+			Project: "store/proj",
+			Head:    "main",
+			HeadSHA: "abc123",
+			Backend: "layerfs-strict",
+		}
 		input := &source.ReviewInput{
 			Mode: source.ModeLayerFS,
-			Snapshot: &layerfs.Snapshot{
-				Client:  caller,
-				Project: "store/proj",
-				Head:    "main",
-				HeadSHA: "abc123",
-			},
+			FS:   tools.NewLayerFSBackend(snapCfg, nil, "", nil),
 			Diff: &diff.Set{Files: []*diff.File{{
 				Path:   "ios/view.m",
 				Status: diff.StatusModified,
@@ -649,6 +653,131 @@ func TestDotMSnifferDeletedLayerFSAndSnapshotCaching(t *testing.T) {
 		_ = snap.RenderSurveySection([]string{"ios/view.m"})
 		if caller.calls.Load() != 1 {
 			t.Fatalf("expected exactly 1 LayerFS sniff call across snapshot reuse, got %d", caller.calls.Load())
+		}
+	})
+
+	t.Run("frozen ModeWorktree peeks via FS and never reads live disk", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "ios"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Live disk has MATLAB code, while frozen LayerFS snapshot has Objective-C.
+		if err := os.WriteFile(filepath.Join(dir, "ios", "view.m"), []byte("function y = f(x)\ny = x + 1;\nend\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		caller := &fakeLayerFSCaller{text: "#import <UIKit/UIKit.h>\n@implementation View\n@end\n"}
+		snapCfg := &layerfs.Snapshot{
+			Client:  caller,
+			Project: "margo/repo_1",
+			Head:    "wt_1",
+			GitDir:  dir,
+			Backend: "layerfs-strict",
+		}
+		input := &source.ReviewInput{
+			Mode:    source.ModeWorktree,
+			RepoDir: dir,
+			MainDir: dir,
+			FS:      tools.NewLayerFSBackend(snapCfg, nil, dir, nil),
+			Diff: &diff.Set{Files: []*diff.File{{
+				Path:   "ios/view.m",
+				Status: diff.StatusModified,
+				Hunks:  []*diff.Hunk{{HeadStart: 20, HeadCount: 1}},
+			}}},
+		}
+		if !input.IsFrozen() {
+			t.Fatal("expected LayerFS ModeWorktree input to be frozen")
+		}
+		got := NewChecklistResolver(input, false).Resolve("ios/view.m")
+		if !strings.Contains(got, "# Objective-C") {
+			t.Fatalf("expected frozen worktree to sniff via FS (Objective-C), not live disk (MATLAB), got:\n%s", got)
+		}
+		if caller.calls.Load() != 1 {
+			t.Fatalf("expected 1 LayerFS peek call, got %d", caller.calls.Load())
+		}
+	})
+
+	t.Run("git-tree backend peeks committed head and base instead of live disk", func(t *testing.T) {
+		dir := t.TempDir()
+		git := func(args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v: %v: %s", args, err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		git("init")
+		if err := os.WriteFile(filepath.Join(dir, "deleted.m"), []byte("#import <Foundation/Foundation.h>\n@interface Old\n@end\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "keep.m"), []byte("function y = f(x)\ny = x;\nend\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "deleted.m", "keep.m")
+		git("-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", "commit", "-m", "base")
+		baseSHA := git("rev-parse", "HEAD")
+
+		if err := os.Remove(filepath.Join(dir, "deleted.m")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "keep.m"), []byte("#import <UIKit/UIKit.h>\n@implementation Keep\n@end\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "-A")
+		git("-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", "commit", "-m", "head")
+		headSHA := git("rev-parse", "HEAD")
+
+		// Mutate live disk to MATLAB so reading live disk would misclassify keep.m.
+		if err := os.WriteFile(filepath.Join(dir, "keep.m"), []byte("function y = live(x)\ny = x;\nend\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		input := &source.ReviewInput{
+			Mode:    source.ModeRange,
+			RepoDir: dir,
+			MainDir: dir,
+			Base:    baseSHA,
+			Head:    headSHA,
+			FS:      tools.NewGitTreeBackend(dir, baseSHA, headSHA, nil),
+			Diff: &diff.Set{Files: []*diff.File{
+				{Path: "keep.m", Status: diff.StatusModified, Hunks: []*diff.Hunk{{HeadStart: 20, HeadCount: 1}}},
+				{Path: "deleted.m", Status: diff.StatusDeleted, Hunks: []*diff.Hunk{{BaseStart: 20, BaseCount: 1}}},
+			}},
+		}
+		resolver := NewChecklistResolver(input, false)
+		if got := resolver.Resolve("keep.m"); !strings.Contains(got, "# Objective-C") {
+			t.Fatalf("expected git-tree head sniff to resolve Objective-C, got:\n%s", got)
+		}
+		if got := resolver.Resolve("deleted.m"); !strings.Contains(got, "# Objective-C") {
+			t.Fatalf("expected git-tree deleted base sniff to resolve Objective-C, got:\n%s", got)
+		}
+	})
+
+	t.Run("non-QuickPeeker backend falls back to ReadHead and ReadBase", func(t *testing.T) {
+		backend := minimalCodeFSBackend{
+			head: map[string]codefs.FileBlob{
+				"head.m": {Content: "\n#import <UIKit/UIKit.h>\n@end\n"},
+			},
+			base: map[string]codefs.FileBlob{
+				"gone.m": {Content: "// ObjC deleted file\n"},
+			},
+		}
+		input := &source.ReviewInput{
+			Mode: source.ModeWorktree,
+			FS:   backend,
+			Diff: &diff.Set{Files: []*diff.File{
+				{Path: "head.m", Status: diff.StatusModified, Hunks: []*diff.Hunk{{HeadStart: 20, HeadCount: 1}}},
+				{Path: "gone.m", Status: diff.StatusDeleted, Hunks: []*diff.Hunk{{BaseStart: 20, BaseCount: 1}}},
+			}},
+		}
+		resolver := NewChecklistResolver(input, false)
+		if got := resolver.Resolve("head.m"); !strings.Contains(got, "# Objective-C") {
+			t.Fatalf("expected ReadHead fallback to resolve Objective-C, got:\n%s", got)
+		}
+		if got := resolver.Resolve("gone.m"); !strings.Contains(got, "# Objective-C") {
+			t.Fatalf("expected ReadBase fallback to resolve Objective-C, got:\n%s", got)
 		}
 	})
 
@@ -666,4 +795,32 @@ func TestDotMSnifferDeletedLayerFSAndSnapshotCaching(t *testing.T) {
 			t.Fatalf("expected ChecklistWarnings in Result.Warnings, got %+v", res.Warnings)
 		}
 	})
+}
+
+// minimalCodeFSBackend implements only the core codefs.Backend interface (no QuickPeeker).
+type minimalCodeFSBackend struct {
+	head map[string]codefs.FileBlob
+	base map[string]codefs.FileBlob
+}
+
+func (m minimalCodeFSBackend) Name() string              { return "minimal" }
+func (m minimalCodeFSBackend) Identity() codefs.Identity { return codefs.Identity{Backend: "minimal"} }
+func (m minimalCodeFSBackend) IsFrozen() bool            { return true }
+func (m minimalCodeFSBackend) ReadHead(_ context.Context, rel string) (codefs.FileBlob, error) {
+	blob, ok := m.head[rel]
+	if !ok {
+		return codefs.FileBlob{}, os.ErrNotExist
+	}
+	return blob, nil
+}
+func (m minimalCodeFSBackend) ReadBase(_ context.Context, rel string) (codefs.FileBlob, error) {
+	blob, ok := m.base[rel]
+	if !ok {
+		return codefs.FileBlob{}, os.ErrNotExist
+	}
+	return blob, nil
+}
+func (m minimalCodeFSBackend) FindFiles(context.Context, string) ([]string, error) { return nil, nil }
+func (m minimalCodeFSBackend) FindBaseFiles(context.Context, string) ([]string, error) {
+	return nil, nil
 }

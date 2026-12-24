@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 func TestManifestBuilderSealAndTransitionInvariants(t *testing.T) {
@@ -713,6 +715,8 @@ func TestClassifyFailureTypedClasses(t *testing.T) {
 		{"turn limit", errors.New("agent reached turn limit without a final reply"), store.FailureTurnLimit},
 		{"token limit", errors.New("agent reached token limit without a final reply"), store.FailureBudget},
 		{"invalid json", errors.New("reviewer group 1 submitted invalid findings JSON: bad"), store.FailureFormat},
+		{"layerfs error", &layerfs.Error{Code: "Unavailable", Message: "daemon down"}, store.FailureInternal},
+		{"wrapped layerfs error", fmt.Errorf("read head: %w", &layerfs.Error{Code: "Unavailable", Message: "daemon down"}), store.FailureInternal},
 		{"unknown", errors.New("something unexpected"), store.FailureUnknown},
 	}
 	for _, tc := range cases {
@@ -995,9 +999,9 @@ func TestSnapshotFailureRecordedConsistentlyInResultAndManifest(t *testing.T) {
 	snap := &layerfs.Snapshot{Client: unavailableLayer{}, Backend: "layerfs-strict"}
 	snap.Fail(&layerfs.Error{Code: "Unavailable"})
 	input := &source.ReviewInput{
-		Mode:     source.ModeLayerFS,
-		Diff:     &diff.Set{Files: []*diff.File{{Path: "a.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "x", HeadLine: 1}}}}}}},
-		Snapshot: snap,
+		Mode: source.ModeLayerFS,
+		Diff: &diff.Set{Files: []*diff.File{{Path: "a.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "x", HeadLine: 1}}}}}}},
+		FS:   tools.NewLayerFSBackend(snap, nil, "", nil),
 	}
 	res, err := Run(context.Background(), Options{
 		Input:     input,

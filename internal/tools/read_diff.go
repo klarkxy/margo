@@ -221,7 +221,7 @@ func (env Env) prepareReadDiff(ctx context.Context, raw json.RawMessage) ([]reso
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	if err := env.Snapshot.Err(); err != nil {
+	if err := env.strictErr(); err != nil {
 		return nil, nil, err
 	}
 	var a readDiffArgs
@@ -274,7 +274,7 @@ func (env Env) prepareReadDiff(ctx context.Context, raw json.RawMessage) ([]reso
 		}
 		resolved[i] = item
 	}
-	if err := env.Snapshot.Err(); err != nil {
+	if err := env.strictErr(); err != nil {
 		return nil, nil, err
 	}
 	return resolved, idx, nil

@@ -217,10 +217,13 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, gro
 	writeToolContract(writePart)
 	if in := opts.Input; in != nil {
 		writePart("input")
-		if s := in.Snapshot; s != nil && s.GitDir == "" {
-			writePart("layerfs")
-			writePart(s.Root)
-			writePart(s.Project)
+		if in.FS != nil {
+			id := in.FS.Identity()
+			if id.External {
+				writePart(id.Backend)
+				writePart(id.Root)
+				writePart(id.Project)
+			}
 		}
 		root := in.MainDir
 		if root == "" {

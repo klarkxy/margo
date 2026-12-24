@@ -287,7 +287,7 @@ func (env Env) prepareHeadRead(ctx context.Context, rel, pathNote string, a rang
 }
 
 func (env Env) prepareBaseRead(ctx context.Context, rel, pathNote string, a rangeArgs) (preparedRead, error) {
-	if env.Base == "" {
+	if env.baseRevision() == "" {
 		return preparedRead{}, fmt.Errorf("no base version is available")
 	}
 	content, err := env.readBaseContent(ctx, rel)
@@ -343,7 +343,7 @@ func (env Env) readBaseContent(ctx context.Context, rel string) (string, error) 
 
 func (env Env) headBlob(ctx context.Context, rel string) (FileBlob, error) {
 	// A cached workspace name may now resolve through a different link.
-	if _, cached := env.cache.getHead(rel); cached && env.Snapshot == nil {
+	if _, cached := env.cache.getHead(rel); cached && env.RepoDir != "" && (env.FS == nil || (env.FS.Name() == "local" && !env.FS.IsFrozen())) {
 		root, err := fileRoot(env.RepoDir)
 		if err != nil {
 			return FileBlob{}, err
@@ -370,7 +370,7 @@ func (env Env) readHeadFile(ctx context.Context, rel string) (string, string, er
 // is binary / base-only), and returns another non-nil error on read or policy
 // failure so callers can distinguish absent files from unreadable ones.
 func (env Env) ReadHeadContent(ctx context.Context, path string) (string, error) {
-	if env.RepoDir == "" && env.Snapshot == nil {
+	if env.RepoDir == "" && env.FS == nil {
 		return "", os.ErrNotExist
 	}
 	env = env.withSensitivePaths()
@@ -617,24 +617,6 @@ func (env Env) filterAllowedPaths(paths []string) []string {
 		}
 	}
 	return kept
-}
-
-func (env worktreeBackend) knownPaths(ctx context.Context, glob string) map[string]bool {
-	args := []string{"ls-files", "--cached", "--others", "--exclude-standard"}
-	if env.rev != "" {
-		args = []string{"ls-tree", "-r", "--name-only", env.rev}
-	} else if glob != "" {
-		args = append(args, "--", ":(glob)"+glob)
-	}
-	out, err := env.git(ctx, env.RepoDir, append([]string{"-c", "core.quotePath=false"}, args...)...)
-	if err != nil {
-		return nil
-	}
-	known := map[string]bool{}
-	for _, p := range splitLines(out) {
-		known[p] = true
-	}
-	return known
 }
 
 func parseGrepCounts(out string) []pathCount {

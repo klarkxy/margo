@@ -112,13 +112,13 @@ type PRRequest struct {
 	Timeout             string
 	// MaxLines caps the review scope by changed lines. The caller decides
 	// whether a limit applies; zero means no limit.
-	MaxLines        int
-	SkipNoOp        bool
-	Full            bool
-	Fresh           bool
-	Priority        bool
-	Intensity       string
-	SnapshotBackend string
+	MaxLines  int
+	SkipNoOp  bool
+	Full      bool
+	Fresh     bool
+	Priority  bool
+	Intensity string
+	FSBackend string
 }
 
 type PRResult struct {
@@ -206,8 +206,8 @@ func ValidatePRRequest(cfg store.Config, req PRRequest) error {
 	if err := validatePlanAndTimeout(cfg, req.Plan, req.Timeout); err != nil {
 		return err
 	}
-	if req.SnapshotBackend != "" && req.SnapshotBackend != "layerfs-strict" && !store.ValidSnapshotBackend(req.SnapshotBackend) {
-		return usageErrorf("unknown snapshot backend %q", req.SnapshotBackend)
+	if req.FSBackend != "" && !store.ValidCLIFSBackend(req.FSBackend) {
+		return usageErrorf("unknown fs backend %q", req.FSBackend)
 	}
 	if !store.ValidIntensity(req.Intensity) {
 		return usageErrorf("unknown intensity %q (must be light, medium, or heavy)", req.Intensity)
@@ -491,17 +491,17 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	skippedFiles := baselineOK && !req.Full && skippedUnreviewedFiles(baseline)
 	incremental := baselineOK && !req.Full && !skippedFiles
 	opts := source.PROptions{
-		OriginalHead:    originalHead,
-		TargetOnly:      req.Target != nil,
-		SnapshotBackend: cmp.Or(req.SnapshotBackend, d.Config.SnapshotBackend, "worktree"),
-		LayerFS:         d.Config.LayerFS,
-		RepoDir:         repoDir,
-		Remote:          remote,
-		PR:              prRef,
-		HeadSHA:         pr.HeadSHA,
-		BaseSHA:         pr.BaseSHA,
-		BaseRef:         pr.BaseRef,
-		GeneratedGlobs:  store.GeneratedGlobsFor(d.Config, repoEntry),
+		OriginalHead:   originalHead,
+		TargetOnly:     req.Target != nil,
+		FSBackend:      cmp.Or(req.FSBackend, d.Config.FS.Backend, "local"),
+		LayerFS:        d.Config.FS.LayerFS,
+		RepoDir:        repoDir,
+		Remote:         remote,
+		PR:             prRef,
+		HeadSHA:        pr.HeadSHA,
+		BaseSHA:        pr.BaseSHA,
+		BaseRef:        pr.BaseRef,
+		GeneratedGlobs: store.GeneratedGlobsFor(d.Config, repoEntry),
 	}
 	if incremental {
 		opts.Since, opts.SinceMergeBase = baseline.HeadSHA, baseline.BaseSHA

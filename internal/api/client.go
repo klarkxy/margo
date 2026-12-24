@@ -292,7 +292,7 @@ func (c *Client) RequestReview(ctx context.Context, pr string, params state.Revi
 	}
 	body := map[string]any{
 		"pr": pr, "model": params.Model, "effort": params.Effort, "plan": params.Plan,
-		"timeout": params.Timeout, "full": params.Full, "fresh": params.Fresh, "intensity": params.Intensity, "snapshot_backend": params.SnapshotBackend, "via": via,
+		"timeout": params.Timeout, "full": params.Full, "fresh": params.Fresh, "intensity": params.Intensity, "fs_backend": params.FSBackend, "via": via,
 	}
 	if err := c.do(ctx, "POST", "/api/reviews", body, &out); err != nil {
 		return state.PRKey{}, "", err

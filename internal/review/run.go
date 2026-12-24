@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
@@ -203,6 +204,14 @@ func (e *everyReviewerFailedError) Is(target error) bool {
 	return target == errEveryReviewerFailed
 }
 
+func strictController(input *source.ReviewInput) codefs.StrictController {
+	if input == nil || input.FS == nil {
+		return nil
+	}
+	sc, _ := input.FS.(codefs.StrictController)
+	return sc
+}
+
 func Run(ctx context.Context, opts Options) (Result, error) {
 	result, err := runReview(ctx, opts)
 	if err == nil && !opts.TargetOnly {
@@ -225,9 +234,11 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 		result.Assessment.Summary = appendSummaryNote(result.Assessment.Summary, note)
 	}
-	if err == nil && opts.Input != nil && opts.Input.Snapshot != nil {
-		if failure := opts.Input.Snapshot.Err(); failure != nil {
-			return result, failure
+	if err == nil {
+		if sc := strictController(opts.Input); sc != nil {
+			if failure := sc.Err(); failure != nil {
+				return result, failure
+			}
 		}
 	}
 	return result, err
@@ -256,8 +267,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	parent := ctx
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
-	if opts.Input != nil && opts.Input.Snapshot != nil {
-		defer opts.Input.Snapshot.Bind(cancel)()
+	if sc := strictController(opts.Input); sc != nil {
+		defer sc.Bind(cancel)()
 	}
 	var budget *timeBudget
 	if opts.Timeout > 0 {
@@ -278,8 +289,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		_ = os.Remove(filepath.Join(opts.Artifacts.Dir, "manifest.json"))
 	}
 	snapshotErr := func() error {
-		if opts.Input != nil && opts.Input.Snapshot != nil {
-			return opts.Input.Snapshot.Err()
+		if sc := strictController(opts.Input); sc != nil {
+			return sc.Err()
 		}
 		return nil
 	}
@@ -343,7 +354,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if opts.TargetOnly {
 		outputs := &agent.OutputStore{Dir: artifacts.Dir, Head: opts.Input.Head}
 		defer outputs.Close()
-		env := tools.Env{Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
+		env := tools.Env{Outputs: outputs, OutputCap: agent.ProgramOutputCap, FS: opts.Input.FS, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree && !opts.Input.IsFrozen(), SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
 		progress("recheck")
 		common := BuildCommon(&source.ReviewInput{Mode: opts.Input.Mode, Diff: &diff.Set{}}, opts.Language)
 		common.Change = "Recheck only the supplied finding at the current head."
@@ -361,13 +372,18 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.Failures = []Failure{*out.failure}
 		}
 		retErr := out.err
-		if snapErr := snapshotErr(); snapErr != nil {
+		snapErr := snapshotErr()
+		if snapErr != nil {
 			retErr = snapErr
 		}
 		mb := NewManifestBuilder("recheck")
 		_ = mb.SealSelected()
 		if retErr != nil {
-			_ = mb.SetRunFailure(classifyFailure(retErr), retErr.Error())
+			class := classifyFailure(retErr)
+			if snapErr != nil && class == store.FailureUnknown {
+				class = store.FailureInternal
+			}
+			_ = mb.SetRunFailure(class, retErr.Error())
 		}
 		if manifest, merr := mb.Finalize(result.Duration); merr == nil {
 			summary := manifest.Summary()
@@ -422,7 +438,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			outputs.Close()
 		}
 	}()
-	env := tools.Env{Discussions: opts.Discussions, Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths(), Diff: opts.Input.Diff}.WithReadCache()
+	env := tools.Env{Discussions: opts.Discussions, Outputs: outputs, OutputCap: agent.ProgramOutputCap, FS: opts.Input.FS, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree && !opts.Input.IsFrozen(), SensitivePaths: opts.Input.SensitivePaths(), Diff: opts.Input.Diff}.WithReadCache()
 	if common.FullDiff {
 		env.VisibleHead = visibleDiffLines(opts.Input.Diff.Reviewed(), nil)
 	}
@@ -520,7 +536,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		return result, seedErr
 	}
 	if snapErr := snapshotErr(); snapErr != nil {
-		_ = manifestBuilder.SetRunFailure(classifyFailure(snapErr), snapErr.Error())
+		class := classifyFailure(snapErr)
+		if class == store.FailureUnknown {
+			class = store.FailureInternal
+		}
+		_ = manifestBuilder.SetRunFailure(class, snapErr.Error())
 		finalize()
 		return result, snapErr
 	}
@@ -715,7 +735,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		finalize()
 	}
 	if snapErr := snapshotErr(); snapErr != nil {
-		_ = manifestBuilder.SetRunFailure(classifyFailure(snapErr), snapErr.Error())
+		class := classifyFailure(snapErr)
+		if class == store.FailureUnknown {
+			class = store.FailureInternal
+		}
+		_ = manifestBuilder.SetRunFailure(class, snapErr.Error())
 		writeFailures()
 		return result, snapErr
 	}
@@ -798,7 +822,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	readCtx, cancelRead := context.WithTimeout(parent, 10*time.Second)
 	defer cancelRead()
 	var readHead finding.HeadFileReader
-	if env.RepoDir != "" || env.Snapshot != nil {
+	if env.RepoDir != "" || env.FS != nil {
 		readHead = func(path string) (string, error) {
 			return env.ReadHeadContent(readCtx, path)
 		}

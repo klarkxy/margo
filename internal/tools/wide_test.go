@@ -279,7 +279,8 @@ func TestOversizeDependencyProvenance(t *testing.T) {
 		origin := "[dependency fallback: committed base " + base + "]"
 		if local {
 			origin = "[dependency fallback: local installation]"
-			env.Snapshot = &layerfs.Snapshot{Backend: "layerfs-strict", GitDir: dir, BaseSHA: base, HeadSHA: head, Base: "base", Head: "head", Client: layerStub(func([]string) (string, error) { return "", &layerfs.Error{Code: "NotFound"} })}
+			snap := &layerfs.Snapshot{Backend: "layerfs-strict", GitDir: dir, BaseSHA: base, HeadSHA: head, Base: "base", Head: "head", Client: layerStub(func([]string) (string, error) { return "", &layerfs.Error{Code: "NotFound"} })}
+			env.FS = NewLayerFSBackend(snap, nil, main, nil)
 		}
 		for _, name := range []string{"read_file", "read_files"} {
 			args := `{"path":"node_modules/pkg/index.js","start_line":0}`

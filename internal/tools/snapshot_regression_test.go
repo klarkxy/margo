@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/layerfs"
 )
 
@@ -24,7 +25,10 @@ func busySnapshot(t *testing.T, mode string) *layerfs.Snapshot {
 }
 
 func TestSnapshotDependencyPrecedence(t *testing.T) {
-	env := Env{Snapshot: busySnapshot(t, "auto"), MainDir: t.TempDir()}
+	s := busySnapshot(t, "layerfs")
+	mainDir := t.TempDir()
+	fallback := NewGitTreeBackend(s.GitDir, s.BaseSHA, s.HeadSHA, nil)
+	env := Env{FS: NewLayerFSBackend(s, fallback, mainDir, nil), MainDir: mainDir}
 	for _, folder := range []string{"vendor", "node_modules"} {
 		prefix := folder + "/pkg/"
 		writeFile(t, env.MainDir, prefix+"common.js", "needle shadow\n")
@@ -50,21 +54,25 @@ func TestSnapshotStrictMissingTrackedDependency(t *testing.T) {
 	s.Client = layerStub(func([]string) (string, error) { return "", &layerfs.Error{Code: "NotFound"} })
 	dir := t.TempDir()
 	writeFile(t, dir, "vendor/pkg/common.js", "shadow")
-	got, err := All(Env{Snapshot: s, MainDir: dir})[0].Call(t.Context(), []byte(`{"path":"vendor/pkg/common.js"}`))
+	got, err := All(Env{FS: NewLayerFSBackend(s, nil, dir, nil), MainDir: dir})[0].Call(t.Context(), []byte(`{"path":"vendor/pkg/common.js"}`))
 	if err == nil || s.Err() == nil || got != "" {
 		t.Fatal(got, err, s.Err())
 	}
 }
 
 func TestSnapshotBusyBaseReads(t *testing.T) {
-	for _, mode := range []string{"layerfs-strict", "auto", "layerfs"} {
+	for _, mode := range []string{"layerfs-strict", "layerfs"} {
 		s := busySnapshot(t, mode)
 		for _, tc := range []struct {
 			index int
 			args  string
 		}{{7, `{"files":[{"path":"vendor/pkg/common.js","base":true},{"path":"vendor/pkg/head_only.js","base":true}]}`}, {1, `{"path":"vendor/pkg/common.js"}`}} {
 			snap := &layerfs.Snapshot{Backend: mode, Client: s.Client, GitDir: s.GitDir, HeadSHA: s.HeadSHA, BaseSHA: s.BaseSHA, Base: s.Base}
-			got, err := All(Env{Snapshot: snap})[tc.index].Call(t.Context(), []byte(tc.args))
+			var fallback codefs.Backend
+			if mode != "layerfs-strict" {
+				fallback = NewGitTreeBackend(snap.GitDir, snap.BaseSHA, snap.HeadSHA, nil)
+			}
+			got, err := All(Env{FS: NewLayerFSBackend(snap, fallback, "", nil)})[tc.index].Call(t.Context(), []byte(tc.args))
 			if mode == "layerfs-strict" {
 				if !layerfs.IsCode(err, "Busy") || !layerfs.IsCode(snap.Err(), "Busy") {
 					t.Errorf("%d: %q %v %v", tc.index, got, err, snap.Err())
@@ -89,7 +97,7 @@ func TestSnapshotLongLine(t *testing.T) {
 			}
 			return fmt.Sprintf(`{"size":%d,"text":"end\n"}`, len(chunk)+4), nil
 		})
-		got, err := All(Env{Snapshot: s})[6].Call(t.Context(), []byte(`{"path":"long.js"}`))
+		got, err := All(Env{FS: NewLayerFSBackend(s, nil, "", nil)})[6].Call(t.Context(), []byte(`{"path":"long.js"}`))
 		if err != nil || !strings.Contains(got, "49156 bytes, longest line 49155 chars") {
 			t.Fatal(got, err)
 		}
@@ -142,7 +150,7 @@ func TestSnapshotReadContinuation(t *testing.T) {
 					return `{"size":9,"text":"def"}`, nil
 				}
 			})
-			got, err := All(Env{Snapshot: s})[0].Call(context.Background(), []byte(`{"path":"long.js"}`))
+			got, err := All(Env{FS: NewLayerFSBackend(s, nil, "", nil)})[0].Call(context.Background(), []byte(`{"path":"long.js"}`))
 			if fault == "" {
 				if err != nil || !strings.Contains(got, "汉abcdef") {
 					t.Fatal(got, err)

@@ -203,7 +203,7 @@ func testDoc() PRDoc {
 		Repo:   key.FullName(),
 		Number: key.Number,
 		Request: &Request{
-			Params:      ReviewParams{Model: "m", Effort: "high", Full: true, Intensity: "medium"},
+			Params:      ReviewParams{Model: "m", Effort: "high", Full: true, Intensity: "medium", FSBackend: "git-tree"},
 			RequestedAt: createdAt,
 			Via:         "legacy",
 		},
@@ -270,8 +270,15 @@ func TestSaveLoadPRRoundtrip(t *testing.T) {
 	if !entry.UpdatedAt.Equal(doc.Findings[0].UpdatedAt) {
 		t.Errorf("updated at = %v, want %v", entry.UpdatedAt, doc.Findings[0].UpdatedAt)
 	}
-	if loaded.Request == nil || loaded.Request.Via != "legacy" || loaded.Request.Params.Model != "m" || !loaded.Request.Params.Full {
+	if loaded.Request == nil || loaded.Request.Via != "legacy" || loaded.Request.Params.Model != "m" || !loaded.Request.Params.Full || loaded.Request.Params.FSBackend != "git-tree" {
 		t.Errorf("request = %#v", loaded.Request)
+	}
+	rawPR, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawPR), `"fs_backend": "git-tree"`) {
+		t.Errorf("saved PR JSON missing fs_backend:\n%s", rawPR)
 	}
 
 	docs, report, err := s.LoadPRs()

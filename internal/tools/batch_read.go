@@ -14,6 +14,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/readlimit"
@@ -60,13 +61,14 @@ func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedB
 	items := make([]validatedBatchItem, len(a.Files))
 	var uncachedBase []string
 	seenBase := map[string]bool{}
+	baseRev := env.baseRevision()
 	for i, item := range a.Files {
 		rel, pathNote, err := env.cleanPath(item.Path)
 		if err != nil {
 			return nil, nil, err
 		}
 		items[i] = validatedBatchItem{raw: item, rel: rel, pathNote: pathNote}
-		if item.Base && env.Base != "" && !strings.ContainsAny(rel, "\r\n") && !seenBase[rel] {
+		if item.Base && baseRev != "" && !strings.ContainsAny(rel, "\r\n") && !seenBase[rel] {
 			seenBase[rel] = true
 			if _, ok := env.cache.getBase(rel); !ok {
 				uncachedBase = append(uncachedBase, rel)
@@ -77,18 +79,28 @@ func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedB
 	ctx = readlimit.WithLimit(ctx, readlimit.RoundLimit)
 	var preloadedErrs map[string]error
 	if len(uncachedBase) >= 2 {
-		release, err := readlimit.Acquire(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		func() {
-			defer release()
-			paths, finish := env.cache.reserveBase(uncachedBase)
-			defer finish()
-			if len(paths) > 0 {
-				preloadedErrs = env.backend().PreloadBase(ctx, paths)
+		b := env.backend()
+		_, hasCachePreloader := b.(baseCachePreloader)
+		_, hasPreloader := b.(codefs.Preloader)
+		if hasCachePreloader || hasPreloader {
+			release, err := readlimit.Acquire(ctx)
+			if err != nil {
+				return nil, nil, err
 			}
-		}()
+			func() {
+				defer release()
+				paths, finish := env.cache.reserveBase(uncachedBase)
+				defer finish()
+				if len(paths) == 0 {
+					return
+				}
+				if bp, ok := b.(baseCachePreloader); ok {
+					preloadedErrs = bp.preloadBaseInto(ctx, env.cache, paths)
+				} else if p, ok := b.(codefs.Preloader); ok {
+					preloadedErrs = p.PreloadBase(ctx, paths)
+				}
+			}()
+		}
 	}
 
 	outcomes := make([]batchItemOutcome, len(items))
@@ -133,7 +145,7 @@ func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedB
 		}()
 	}
 	wg.Wait()
-	if err := env.Snapshot.Err(); err != nil {
+	if err := env.strictErr(); err != nil {
 		return nil, nil, err
 	}
 
@@ -312,7 +324,11 @@ func waterFillBudgets(sizes []int, budget int) []int {
 }
 
 func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]error {
-	cmd, err := gitx.Command(ctx, env.RepoDir, "cat-file", "--batch")
+	return preloadGitBase(ctx, env.RepoDir, env.Base, rels, false, env.cache, nil)
+}
+
+func preloadGitBase(ctx context.Context, repoDir, baseRev string, rels []string, rejectBinary bool, cache *fileReadCache, storeBlob func(string, FileBlob)) map[string]error {
+	cmd, err := gitx.Command(ctx, repoDir, "cat-file", "--batch")
 	if err != nil {
 		return nil
 	}
@@ -325,7 +341,7 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 	var stdinBuf strings.Builder
 	specs := make([]string, len(rels))
 	for i, rel := range rels {
-		spec := env.Base + ":" + rel
+		spec := baseRev + ":" + rel
 		specs[i] = spec
 		stdinBuf.WriteString(spec)
 		stdinBuf.WriteByte('\n')
@@ -360,7 +376,7 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 		}
 		header := strings.TrimSuffix(line, "\n")
 		if header == specs[i]+" missing" {
-			errs[rel] = fmt.Errorf("read base %s: path %s does not exist in %s", rel, rel, env.Base)
+			errs[rel] = fmt.Errorf("read base %s: path %s does not exist in %s", rel, rel, baseRev)
 			continue
 		}
 		fields := strings.Fields(header)
@@ -396,11 +412,20 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 		if delim, err := br.ReadByte(); err != nil || delim != '\n' {
 			return errs
 		}
-		if env.Snapshot != nil && (bytes.IndexByte(buf, 0) >= 0 || !utf8.Valid(buf)) {
+		if rejectBinary && (bytes.IndexByte(buf, 0) >= 0 || !utf8.Valid(buf)) {
 			errs[rel] = fmt.Errorf("read base %s: binary file (%d bytes)", rel, size)
+			if storeBlob != nil {
+				storeBlob(rel, FileBlob{Size: size, Binary: true})
+			}
 			continue
 		}
-		env.cache.putBase(rel, string(buf))
+		content := string(buf)
+		if cache != nil {
+			cache.putBase(rel, content)
+		}
+		if storeBlob != nil {
+			storeBlob(rel, FileBlob{Content: content, Size: size})
+		}
 	}
 
 	finished = true

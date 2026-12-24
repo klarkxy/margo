@@ -5,13 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-
-	"github.com/klarkxy/margo/internal/layerfs"
 )
 
 const (
@@ -35,10 +32,13 @@ func parseFindArgs(raw json.RawMessage) (findArgs, error) {
 }
 
 func (env Env) baseRevision() string {
-	if env.Snapshot != nil {
-		return env.Snapshot.BaseSHA
+	if env.Base != "" {
+		return env.Base
 	}
-	return env.Base
+	if env.FS != nil {
+		return env.FS.Identity().Base
+	}
+	return ""
 }
 
 func baseFindPrefix(baseRev string) string {
@@ -109,11 +109,11 @@ func (env Env) normalizeBaseGlob(glob string, allowEmpty bool) (string, error) {
 	return normalized, nil
 }
 
-func (env worktreeBackend) FindBaseFiles(ctx context.Context, glob string) ([]string, error) {
-	if env.Base == "" {
+func findGitTreeFiles(ctx context.Context, env Env, rev, glob string) ([]string, error) {
+	if rev == "" {
 		return nil, fmt.Errorf("no base version is available")
 	}
-	blobs, err := env.treeBlobs(ctx, env.Base, true)
+	blobs, err := env.treeBlobs(ctx, rev, true)
 	if err != nil {
 		return nil, err
 	}
@@ -126,13 +126,20 @@ func (env worktreeBackend) FindBaseFiles(ctx context.Context, glob string) ([]st
 	return files, nil
 }
 
-func (env worktreeBackend) GrepBase(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
-	if env.Base == "" {
+func (b *localBackend) FindBaseFiles(ctx context.Context, glob string) ([]string, error) {
+	return findGitTreeFiles(ctx, b.env, b.env.Base, glob)
+}
+
+func (b *localBackend) GrepBase(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
+	if b.env.Base == "" {
 		return nil, fmt.Errorf("no base version is available")
 	}
-	baseEnv := env.Env.withSensitivePaths()
+	return grepGitTree(ctx, b.env, b.env.Base, o)
+}
+
+func grepGitTree(ctx context.Context, env Env, rev string, o GrepRequest) ([]GrepMatch, error) {
+	baseEnv := env.withSensitivePaths()
 	baseEnv.Worktree = false
-	baseBackend := worktreeBackend{Env: baseEnv, rev: env.Base}
 
 	args := []string{"-c", "core.quotePath=false", "-c", "color.ui=false", "-c", "color.grep=false", "grep", "--no-color", "-z", "-n", "-E"}
 	if o.Mode == "" || o.Mode == "content" {
@@ -150,30 +157,30 @@ func (env worktreeBackend) GrepBase(ctx context.Context, o GrepRequest) ([]GrepM
 	case "count":
 		args = append(args, "-c")
 	}
-	args = append(args, "-e", o.Pattern, baseBackend.rev, "--")
+	args = append(args, "-e", o.Pattern, rev, "--")
 	if o.Glob != "" {
 		args = append(args, ":(glob)"+o.Glob)
 	}
-	for _, path := range baseBackend.SensitivePaths {
+	for _, path := range baseEnv.SensitivePaths {
 		args = append(args, ":(exclude,literal,icase)"+path)
 	}
-	out, err := baseBackend.git(ctx, baseBackend.RepoDir, args...)
+	out, err := baseEnv.git(ctx, baseEnv.RepoDir, args...)
 	if err != nil {
 		var ge *gitError
 		if !errors.As(err, &ge) || ge.ExitCode != 1 {
-			return nil, err
+			return nil, formatGrepError(err, o.Pattern)
 		}
 		return nil, nil
 	}
-	matches := parseBaseGrepOutput(baseBackend, out, o)
+	matches := parseTreeGrepOutput(baseEnv, rev, out, o)
 	if len(matches) == 0 {
 		return nil, nil
 	}
-	return baseBackend.filterRegularBaseMatches(ctx, matches)
+	return filterRegularTreeMatches(ctx, baseEnv, rev, matches)
 }
 
-func parseBaseGrepOutput(env worktreeBackend, out string, o GrepRequest) []GrepMatch {
-	revPrefix := env.rev + ":"
+func parseTreeGrepOutput(env Env, rev, out string, o GrepRequest) []GrepMatch {
+	revPrefix := rev + ":"
 	binPrefix := binaryMatchPrefix + revPrefix
 	var matches []GrepMatch
 	switch o.Mode {
@@ -291,7 +298,7 @@ func useFullBaseTree(paths []string) bool {
 	return false
 }
 
-func (env worktreeBackend) filterRegularBaseMatches(ctx context.Context, matches []GrepMatch) ([]GrepMatch, error) {
+func filterRegularTreeMatches(ctx context.Context, env Env, rev string, matches []GrepMatch) ([]GrepMatch, error) {
 	seen := make(map[string]bool, len(matches))
 	paths := make([]string, 0, len(matches))
 	for _, m := range matches {
@@ -308,9 +315,9 @@ func (env worktreeBackend) filterRegularBaseMatches(ctx context.Context, matches
 	var blobs []dependencyFile
 	var err error
 	if useFullBaseTree(paths) {
-		blobs, err = env.treeBlobs(ctx, env.rev, true)
+		blobs, err = env.treeBlobs(ctx, rev, true)
 	} else {
-		blobs, err = env.treeBlobs(ctx, env.rev, false, paths...)
+		blobs, err = env.treeBlobs(ctx, rev, false, paths...)
 	}
 	if err != nil {
 		return nil, err
@@ -325,94 +332,6 @@ func (env worktreeBackend) filterRegularBaseMatches(ctx context.Context, matches
 		}
 	}
 	return kept, nil
-}
-
-func (b layerfsBackend) fallbackBase(ctx context.Context, err error) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	if b.Snapshot.Backend == "layerfs-strict" {
-		if !layerfs.IsCode(err, "NotFound") && !layerfs.IsCode(err, "InvalidInput") {
-			b.Snapshot.Fail(err)
-		}
-		return false
-	}
-	if !layerfs.IsCode(err, "NotFound") {
-		level := slog.LevelDebug
-		if b.Snapshot.Backend == "layerfs" {
-			level = slog.LevelWarn
-		}
-		slog.Log(ctx, level, "LayerFS tool unavailable, reading Git commit")
-	}
-	return b.RepoDir != "" && b.Base != ""
-}
-
-func (b layerfsBackend) FindBaseFiles(ctx context.Context, glob string) ([]string, error) {
-	if b.Snapshot.BaseSHA == "" {
-		return nil, fmt.Errorf("no base version is available")
-	}
-	var files []string
-	err := b.pages(ctx, b.args("glob", glob, true), func(row layerRow) bool {
-		if row.Type == "file" && matchGlobSegments(glob, row.Path) {
-			files = append(files, row.Path)
-		}
-		return true
-	})
-	if err == nil || !b.fallbackBase(ctx, err) {
-		return files, err
-	}
-	return b.worktreeBackend.FindBaseFiles(ctx, glob)
-}
-
-func (b layerfsBackend) GrepBase(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
-	if b.Snapshot.BaseSHA == "" {
-		return nil, fmt.Errorf("no base version is available")
-	}
-	args := append(b.args("grep", o.Pattern, true), "--detail")
-	if o.Glob != "" {
-		args = append(args, "--include", o.Glob)
-	}
-	if o.IgnoreCase {
-		args = append(args, "-i")
-	}
-	if o.Context > 0 {
-		args = append(args, "-C", strconv.Itoa(o.Context))
-	}
-	switch o.Mode {
-	case "files":
-		args = append(args, "--files-only")
-	case "count":
-		args = append(args, "--count")
-	}
-	var matches []GrepMatch
-	type key struct {
-		path string
-		line int
-	}
-	seen := map[key]int{}
-	err := b.pages(ctx, args, func(row layerRow) bool {
-		if row.Path == "" || (row.Type != "" && row.Type != "file") || o.Glob != "" && !matchGlobSegments(o.Glob, row.Path) {
-			return true
-		}
-		m := GrepMatch{Path: row.Path, Line: row.Line, Text: row.Text, IsHit: !row.Context, Binary: row.Binary, Count: row.Count}
-		if m.Binary {
-			m.Line = 1
-		}
-		k := key{m.Path, m.Line}
-		if i, ok := seen[k]; ok {
-			if m.IsHit {
-				matches[i] = m
-			}
-			return true
-		}
-		seen[k] = len(matches)
-		matches = append(matches, m)
-		return true
-	})
-	if err != nil && (err == errSkippedBinary || b.fallbackBase(ctx, err)) {
-		return b.worktreeBackend.GrepBase(ctx, o)
-	}
-	return matches, err
 }
 
 func (env Env) queryBaseFiles(ctx context.Context, glob string) ([]string, error) {
