@@ -95,7 +95,6 @@ func TestRunSurveyDirectionsWritesMetricsAndSurvivesCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// auth.go is a high-risk path token so shouldUseFastPath returns false and Survey+Directions runs.
 	diffSet := &diff.Set{
 		Files: []*diff.File{
 			{
@@ -318,7 +317,7 @@ func TestRunSurveyDirectionsWritesMetricsAndSurvivesCleanup(t *testing.T) {
 	}
 }
 
-func TestRunFastPathWritesMetricsWithToolTelemetry(t *testing.T) {
+func TestRunSmallDiffSurveyWritesMetricsWithToolTelemetry(t *testing.T) {
 	repoDir := t.TempDir()
 	initCmd := exec.Command("git", "init")
 	initCmd.Dir = repoDir
@@ -350,10 +349,21 @@ func TestRunFastPathWritesMetricsWithToolTelemetry(t *testing.T) {
 		Base:    "base",
 		Diff:    &diff.Set{Files: []*diff.File{file}},
 	}
-	findingArgs := `{"findings":[],"assessment":{"verdict":"approved","summary":"Looks good"}}`
 	streamer := &sequenceStreamer{
 		responses: [][]llm.Event{
-			// Turn 1: swapped range read_file (error from repairRange) + narrow read_file + 0-match grep
+			// Survey
+			{
+				{Kind: llm.EventTextDelta, Text: "1. Purpose\nAdd Greet.\n2. Facts\nhello.go:3-4\n3. Open questions\nNone."},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 800, CacheRead: 200, Output: 50}},
+				{Kind: llm.EventDone, StopReason: "stop"},
+			},
+			// Planner (1 direction)
+			{
+				{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"Looks good","direction":""},"directions":[{"name":"greet","focus":"check Greet","questions":["returns hi?"]}]}`},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 100, CacheRead: 1000, Output: 60}},
+				{Kind: llm.EventDone, StopReason: "stop"},
+			},
+			// Reviewer-d1 Turn 1: swapped range read_file (error) + narrow read_file + 0-match grep
 			{
 				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "fp1", Name: "read_file"}},
 				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"hello.go","start_line":5,"end_line":1}`}},
@@ -367,9 +377,9 @@ func TestRunFastPathWritesMetricsWithToolTelemetry(t *testing.T) {
 				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 1000, CacheRead: 1000, Output: 80}},
 				{Kind: llm.EventDone, StopReason: "tool_use"},
 			},
-			// Turn 2: final reply
+			// Reviewer-d1 Turn 2: final reply
 			{
-				{Kind: llm.EventTextDelta, Text: findingArgs},
+				{Kind: llm.EventTextDelta, Text: `{"findings":[]}`},
 				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 200, CacheRead: 2000, Output: 40}},
 				{Kind: llm.EventDone, StopReason: "stop"},
 			},
@@ -384,14 +394,14 @@ func TestRunFastPathWritesMetricsWithToolTelemetry(t *testing.T) {
 	res, err := Run(context.Background(), Options{
 		Input:         input,
 		Client:        streamer,
-		Model:         "fake-fast",
+		Model:         "fake-model",
 		Effort:        "medium",
 		Plan:          "survey",
 		ContextWindow: 64000,
 		Artifacts:     artifacts,
 	})
 	if err != nil {
-		t.Fatalf("FastPath Run failed: %v", err)
+		t.Fatalf("Small-diff survey Run failed: %v", err)
 	}
 
 	raw, err := os.ReadFile(filepath.Join(res.LogDir, "metrics.json"))
@@ -402,23 +412,23 @@ func TestRunFastPathWritesMetricsWithToolTelemetry(t *testing.T) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatalf("unmarshal metrics.json: %v", err)
 	}
-	if m.Mode != "fast_path" {
-		t.Fatalf("Mode = %q, want fast_path", m.Mode)
+	if m.Mode != "survey" {
+		t.Fatalf("Mode = %q, want survey", m.Mode)
 	}
-	if len(m.Directions) != 0 {
-		t.Fatalf("expected no Directions on fast_path, got %+v", m.Directions)
+	if len(m.Directions) != 1 || m.Directions[0].DirectionID != "d:1" {
+		t.Fatalf("expected 1 direction on small-diff survey, got %+v", m.Directions)
 	}
-	if len(m.Agents) != 1 {
-		t.Fatalf("len(Agents) = %d, want 1: %+v", len(m.Agents), m.Agents)
+	if len(m.Agents) != 3 {
+		t.Fatalf("len(Agents) = %d, want 3 (survey, planner, reviewer-d1): %+v", len(m.Agents), m.Agents)
 	}
-	fp := m.Agents[0]
-	if fp.Name != fastPathAgentName || fp.Kind != "fast_path" || fp.Model != "fake-fast" || fp.Effort != "medium" {
-		t.Fatalf("unexpected fast_path agent meta: %+v", fp)
+	rev := m.Agents[2]
+	if rev.Name != "reviewer-d1" || rev.Kind != "reviewer" || rev.Model != "fake-model" || rev.Effort != "medium" {
+		t.Fatalf("unexpected reviewer-d1 agent meta: %+v", rev)
 	}
-	if fp.Turns != 2 || !almostEqual(fp.Turn1CacheHitRate, 0.50, 1e-6) {
-		t.Fatalf("unexpected fast_path turns/cache hit: %+v", fp)
+	if rev.Turns != 2 || !almostEqual(rev.Turn1CacheHitRate, 0.50, 1e-6) {
+		t.Fatalf("unexpected reviewer-d1 turns/cache hit: %+v", rev)
 	}
-	if fp.RangeSwapCount != 1 || fp.ReadTotal != 2 || fp.ReadSpanLE40 != 1 || fp.GrepTotal != 1 || fp.GrepZeroMatch != 1 {
-		t.Fatalf("unexpected fast_path tool telemetry: %+v", fp)
+	if rev.RangeSwapCount != 1 || rev.ReadTotal != 2 || rev.ReadSpanLE40 != 1 || rev.GrepTotal != 1 || rev.GrepZeroMatch != 1 {
+		t.Fatalf("unexpected reviewer-d1 tool telemetry: %+v", rev)
 	}
 }

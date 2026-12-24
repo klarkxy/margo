@@ -7,7 +7,6 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
 )
 
@@ -32,7 +31,7 @@ func TestIssueCatalogBudget(t *testing.T) {
 }
 
 func TestIssueCatalogSharedAcrossReviewPaths(t *testing.T) {
-	for _, path := range []string{"survey", "groups", "fast", "empty"} {
+	for _, path := range []string{"survey", "groups", "empty"} {
 		t.Run(path, func(t *testing.T) {
 			in := surveyTestInput(t)
 			in.Mode = source.ModePR
@@ -40,31 +39,23 @@ func TestIssueCatalogSharedAcrossReviewPaths(t *testing.T) {
 			if path != "empty" {
 				in.PR.Issues = []source.LinkedIssue{{Number: 12, Relation: "closing", Source: "GitHub", Body: "fixed requirement", DiscussionError: "permission denied"}}
 			}
-			if path == "fast" || path == "empty" {
+			if path == "empty" {
 				in.Diff.Files = in.Diff.Files[:1]
 			}
 			artifacts, err := NewArtifacts()
 			if err != nil {
 				t.Fatal(err)
 			}
-			stream := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
-			opts := Options{Input: in, Client: stream, Model: "fake", Plan: "survey", Artifacts: artifacts, Language: "en"}
 			survey := &surveyRoleStreamer{}
+			opts := Options{Input: in, Client: survey, Model: "fake", Plan: "survey", Artifacts: artifacts, Language: "en"}
 			if path == "groups" {
 				opts.Plan = "groups"
-				opts.Client = survey
-			}
-			if path == "survey" {
-				opts.Client = survey
 			}
 			common := BuildCommon(in, "en")
 			if _, err := Run(context.Background(), opts); err != nil {
 				t.Fatal(err)
 			}
-			requests, want := stream.requests, 1
-			if path == "survey" || path == "groups" {
-				requests, want = survey.requests, 4
-			}
+			requests, want := survey.requests, 4
 			if len(requests) != want {
 				t.Fatalf("got %d requests, want %d", len(requests), want)
 			}
@@ -86,9 +77,9 @@ func TestIssueCatalogSharedAcrossReviewPaths(t *testing.T) {
 				}
 			}
 			if path != "empty" {
-				before := ComputeInputFingerprint(common, opts, false)
+				before := ComputeInputFingerprint(common, opts)
 				in.PR.Issues[0].Body = "changed requirement"
-				if before == ComputeInputFingerprint(BuildCommon(in, "en"), opts, false) {
+				if before == ComputeInputFingerprint(BuildCommon(in, "en"), opts) {
 					t.Fatal("reused stale checkpoint")
 				}
 			}

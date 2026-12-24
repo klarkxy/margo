@@ -296,13 +296,10 @@ func TestRunDoesNotDropMergedNewFindingsAfterDedupe(t *testing.T) {
 func TestExistingCodeFormatDoesNotAffectL0ToL2CachePrefixes(t *testing.T) {
 	input := testInput()
 	common := BuildCommon(input, "en")
-	reviewTask := fastPathTask(reviewedPaths(input), "en", "", false)
 	directionTask := DirectionTask([]Direction{{Name: "d1", Focus: "f1", Questions: []string{"q1"}}}, 1, "en")
 	surveyTask := SurveyTask(input, "en")
+	recheckTask := RecheckTask(nil, "en")
 
-	if !strings.Contains(reviewTask, `"existing_code"`) {
-		t.Fatalf("ReviewTask missing optional existing_code field:\n%s", reviewTask)
-	}
 	if !strings.Contains(directionTask, `"existing_code"`) {
 		t.Fatalf("DirectionTask missing optional existing_code field:\n%s", directionTask)
 	}
@@ -310,11 +307,11 @@ func TestExistingCodeFormatDoesNotAffectL0ToL2CachePrefixes(t *testing.T) {
 		t.Fatal("existing_code prompt instructions must live only in L3 task formats, not L0-L2")
 	}
 
-	rParts := initialParts(common, reviewTask)
 	dParts := initialParts(common, directionTask)
-	sParts := initialParts(common, surveyTask)
+	sParts := surveyInitialParts(common, surveyTask)
+	rcParts := initialParts(common, recheckTask)
 	for i := 0; i < 2; i++ {
-		if rParts[i].Text != dParts[i].Text || rParts[i].Text != sParts[i].Text {
+		if dParts[i].Text != sParts[i].Text || dParts[i].Text != rcParts[i].Text {
 			t.Fatalf("L%d cache prefix diverged across tasks", i+1)
 		}
 	}

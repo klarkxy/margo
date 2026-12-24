@@ -225,7 +225,7 @@ margo jobs retry <attempt-id>
 
 关键行为约定：
 
-- **统一审查流水线**：小规模低风险改动走单 Agent FastPath 审查，其余改动执行 `Survey -> Planner -> 并行方向 Reviewer -> Recheck`。同一次审查内全部 Agent 共享字节完全一致的 L0-L2 提示词缓存前缀（`prompts/system.md` 与工具定义、`prompts/context-repo.md`、`prompts/context-change.md`），内部推理与中间交接默认使用英文，面向用户的最终意见与评估按配置的语言输出（`zh`/`en`/`ja`）。逼近模型上下文窗口上限时由确定性安全熔断裁剪超长工具输出并限制收尾输出上限。常规完整审查会落盘结构化的 `metrics.json`、`usage.json` 与 `manifest.json`；`margo-tray` 通过本地 API 展示实时 Worker 流式输出与按时间范围切片的用量统计。
+- **统一审查流水线**：所有非空改动统一走 `Survey -> Planner -> 并行方向 Reviewer -> Recheck` 流水线，确保先做客观代码调研再做缺陷判断。同一次审查内全部 Agent 共享字节完全一致的 L0-L2 提示词缓存前缀（`prompts/system.md` 与工具定义、`prompts/context-repo.md`、`prompts/context-change.md`），内部推理与中间交接默认使用英文，面向用户的最终意见与评估按配置的语言输出（`zh`/`en`/`ja`）。逼近模型上下文窗口上限时由确定性安全熔断裁剪超长工具输出并限制收尾输出上限。常规完整审查会落盘结构化的 `metrics.json`、`usage.json` 与 `manifest.json`；`margo-tray` 通过本地 API 展示实时 Worker 流式输出与按时间范围切片的用量统计。
 - **可续接检查点**：审查过程按输入指纹持久化双层检查点（包含 `survey`、`planner`、各方向 `reviewer` 与 `recheck` 阶段结果，以及同一模型端点下的多轮工具调用进度）。任务中断、瞬时报错重试、`margo serve` 重启或 `@pool` 跨模型容灾切换时会自动断点续接；在 `margo review`、`margo pr` 或 `margo jobs retry` 中传入 `--fresh` 可强制从头重跑，代码 diff 一旦变化也会自动使旧检查点失效。历史配置中的 `plan: "groups"` 与 `intensity` 仍保持兼容并统一走当前审查流水线。
 - 启用 `watch.wait_for_checks` 后，自动审查会区分「确认没有 CI」和「无法读取 CI」（含 403/404）。CI 失败或无法读取时不会放行。服务运行期间，同一提交从轮询间隔开始按倍数退避重查，间隔最长一小时，最多重查 24 小时；若配置的间隔或限流等待时间更长，则以更长者为准。暂停时停止重查。重查结束后，可手动发起审查或推送新提交。已确认仍在运行的 CI 则沿用原有规则，自首次发现提交起最多等 30 分钟。
 - `watch.who: requested` 只识别对个人的审查请求，不推断团队成员身份。自动发布前若不再符合条件，草稿会保留在本地；重新请求审查不会自动补发已有草稿。

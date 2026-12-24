@@ -15,7 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/tools"
 )
 
-func TestDiscussionFastPathFailure(t *testing.T) {
+func TestDiscussionReadFailureDowngradesApprovedVerdict(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "private details", 403) }))
 	defer server.Close()
 	d := tools.NewDiscussions(&gh.Client{BaseURL: server.URL, HTTP: server.Client()}, "o", "r", 7, nil)
@@ -29,14 +29,22 @@ func TestDiscussionFastPathFailure(t *testing.T) {
 				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: `{"number":7,"kind":"comments"}`}},
 				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}}, {Kind: llm.EventDone, StopReason: "tool_use"}}, nil
 		}
-		last, _ := json.Marshal(req.Messages[len(req.Messages)-1])
-		if !strings.Contains(string(last), "permission denied") || strings.Contains(string(last), "private details") {
-			t.Errorf("tool response %s", last)
+		if call == 2 {
+			last, _ := json.Marshal(req.Messages[len(req.Messages)-1])
+			if !strings.Contains(string(last), "permission denied") || strings.Contains(string(last), "private details") {
+				t.Errorf("tool response %s", last)
+			}
+			return terminalEvents("", "1. Purpose\nCheck x.go.\n2. Facts\nx.go:1\n3. Open questions\nDiscussion failed."), nil
 		}
-		return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"Checked x.go.","direction":""},"findings":[]}`), nil
+		lastParts := req.Messages[len(req.Messages)-1].Parts
+		prompt := lastParts[len(lastParts)-1].Text
+		if strings.Contains(prompt, "plan the review") {
+			return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"Checked x.go.","direction":""},"directions":[{"name":"d1","focus":"check x.go","questions":["ok?"]}]}`), nil
+		}
+		return terminalEvents("", `{"findings":[]}`), nil
 	}}
 	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fast", Plan: "survey", Language: "en", Discussions: d})
-	if err != nil || result.Assessment == nil || result.Assessment.Verdict != "needs-decision" || !strings.Contains(result.Assessment.Summary, "may be incomplete") || streamer.calls != 2 {
+	if err != nil || result.Assessment == nil || result.Assessment.Verdict != "needs-decision" || !strings.Contains(result.Assessment.Summary, "may be incomplete") || streamer.calls != 4 {
 		t.Fatalf("assessment=%+v calls=%d err=%v", result.Assessment, streamer.calls, err)
 	}
 }
@@ -49,8 +57,17 @@ func TestDiscussionIncompletePreservesChangesRequestedVerdict(t *testing.T) {
 	input := testInput()
 	input.Mode = source.ModePR
 	input.PR = &source.PRRef{Owner: "o", Repo: "r", Number: 7}
-	streamer := &routedTestStreamer{handler: func(_ int, _ llm.Request) ([]llm.Event, error) {
-		return terminalEvents("", `{"assessment":{"verdict":"changes-requested","summary":"Wrong layer.","direction":"Fix root cause."},"findings":[]}`), nil
+	streamer := &routedTestStreamer{handler: func(_ int, req llm.Request) ([]llm.Event, error) {
+		lastParts := req.Messages[len(req.Messages)-1].Parts
+		prompt := lastParts[len(lastParts)-1].Text
+		switch {
+		case strings.Contains(prompt, "survey the change"):
+			return terminalEvents("", "1. Purpose\nCheck x.go."), nil
+		case strings.Contains(prompt, "plan the review"):
+			return terminalEvents("", `{"assessment":{"verdict":"changes-requested","summary":"Wrong layer.","direction":"Fix root cause."},"directions":[{"name":"d1","focus":"check x.go","questions":["ok?"]}]}`), nil
+		default:
+			return terminalEvents("", `{"findings":[]}`), nil
+		}
 	}}
 	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fast", Plan: "survey", Language: "en", Discussions: d})
 	if err != nil || result.Assessment == nil || result.Assessment.Verdict != "changes-requested" || !strings.Contains(result.Assessment.Summary, "may be incomplete") {

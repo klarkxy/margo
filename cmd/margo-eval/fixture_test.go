@@ -151,13 +151,26 @@ type fixtureModel struct {
 	err  error
 }
 
-func (m fixtureModel) Stream(context.Context, llm.Request) iter.Seq2[llm.Event, error] {
+func (m fixtureModel) Stream(_ context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	lastText := ""
+	if len(req.Messages) > 0 {
+		for _, p := range req.Messages[len(req.Messages)-1].Parts {
+			lastText += p.Text
+		}
+	}
 	return func(yield func(llm.Event, error) bool) {
 		if m.err != nil {
 			yield(llm.Event{}, m.err)
 			return
 		}
-		if yield(llm.Event{Kind: llm.EventTextDelta, Text: m.text}, nil) {
+		out := "survey summary"
+		switch {
+		case strings.Contains(lastText, "plan the review"):
+			out = `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"directions":[{"name":"fixture","focus":"all","questions":["ok?"]}]}`
+		case strings.Contains(lastText, "review direction"):
+			out = m.text
+		}
+		if yield(llm.Event{Kind: llm.EventTextDelta, Text: out}, nil) {
 			yield(llm.Event{Kind: llm.EventDone, StopReason: "stop"}, nil)
 		}
 	}

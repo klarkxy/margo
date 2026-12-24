@@ -202,21 +202,6 @@ func TestLaunchGateHoldTimeoutAutoOpensStalledLeader(t *testing.T) {
 	rel()
 }
 
-func TestFastPathStartsRecheckAfterGateNoDeadlock(t *testing.T) {
-	input := testInput()
-	input.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
-	st := &blockingRecheckStreamer{}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, err := Run(ctx, Options{Input: input, Client: st, Model: "fake", Plan: "survey", Concurrency: 2})
-	if err == nil {
-		t.Fatal("expected fastpath reviewer error")
-	}
-	if ctx.Err() != nil {
-		t.Fatalf("fastpath deadlocked waiting on launchGate: %v", ctx.Err())
-	}
-}
-
 type plannerNoEarlyRecheckStreamer struct {
 	plannerDone  atomic.Bool
 	recheckEarly atomic.Bool

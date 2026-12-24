@@ -128,8 +128,28 @@ func TestRecheckPageCheckpointResume(t *testing.T) {
 	phase, reads := 0, 0
 	var id string
 	stream := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
-		if !strings.Contains(req.Messages[0].Parts[2].Text, "rechecker") {
-			return terminalEvents("", `{"findings":[]}`), nil
+		isRecheck := false
+		for _, msg := range req.Messages {
+			for _, p := range msg.Parts {
+				if strings.Contains(p.Text, "rechecker") {
+					isRecheck = true
+				}
+			}
+		}
+		if !isRecheck {
+			last := req.Messages[len(req.Messages)-1]
+			lastText := ""
+			for _, p := range last.Parts {
+				lastText += p.Text
+			}
+			switch {
+			case strings.Contains(lastText, "plan the review"):
+				return terminalEvents("", `{"directions":[{"name":"check","focus":"x.go","questions":["q?"]}]}`), nil
+			case strings.Contains(lastText, "review direction"):
+				return terminalEvents("", `{"findings":[]}`), nil
+			default:
+				return terminalEvents("", "survey summary"), nil
+			}
 		}
 		call := func(name, args string) ([]llm.Event, error) {
 			return []llm.Event{

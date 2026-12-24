@@ -81,9 +81,10 @@ func TestDifferentLanguageGroupsShareByteIdenticalL0ToL2Prefixes(t *testing.T) {
 		}
 	}
 
-	snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
-	goParts := initialParts(common, fastPathTask([]string{goFile.Path}, "en", snap.RenderReviewSection([]string{goFile.Path}), false))
-	sqlParts := initialParts(common, fastPathTask([]string{sqlFile.Path}, "en", snap.RenderReviewSection([]string{sqlFile.Path}), false))
+	goDir := DirectionTaskForInput(input, []Direction{{Name: "Go server", Focus: "Check api/server.go", Questions: []string{"ok?"}}}, 1, "en")
+	sqlDir := DirectionTaskForInput(input, []Direction{{Name: "SQL migration", Focus: "Check db/001_migrate.sql", Questions: []string{"ok?"}}}, 1, "en")
+	goParts := initialParts(common, goDir)
+	sqlParts := initialParts(common, sqlDir)
 	surveyParts := surveyInitialParts(common, SurveyTask(input, "en"))
 
 	if goParts[0].Text != sqlParts[0].Text || goParts[0].Text != surveyParts[0].Text {

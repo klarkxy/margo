@@ -34,7 +34,7 @@ type RunMetricsInit struct {
 // AgentMeta identifies an agent registered with a MetricsCollector.
 type AgentMeta struct {
 	Name        string
-	Kind        string // "survey", "planner", "reviewer", "fast_path", "recheck", "filter"
+	Kind        string // "survey", "planner", "reviewer", "recheck", "filter"
 	Model       string
 	Effort      string
 	Spilled     bool

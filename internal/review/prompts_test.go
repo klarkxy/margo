@@ -32,7 +32,7 @@ func TestReviewerAndSurveyPrefixesAreByteIdentical(t *testing.T) {
 	input.Known = []finding.Finding{known}
 	input.Prior = []source.PriorFinding{{Finding: known, Replies: []source.ThreadReply{{Author: "alice", Body: "maybe fixed"}}}}
 	common := BuildCommon(input, "zh")
-	reviewTask := fastPathTask(reviewedPaths(input), "zh", "", false)
+	reviewTask := DirectionTask([]Direction{{Name: "check", Focus: "check x.go", Questions: []string{"ok?"}}}, 1, "zh")
 	surveyTask := SurveyTask(input, "zh")
 	reviewer := initialParts(common, reviewTask)
 	survey := initialParts(common, surveyTask)
@@ -85,8 +85,31 @@ func TestReviewFoldsDiffButRecheckReadsNumberedEvidence(t *testing.T) {
 	}
 	input.Prior = []source.PriorFinding{{Finding: findingForTest("f1"), Replies: []source.ThreadReply{{Body: "The caller checks ok."}}}}
 	stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
-		recheck := strings.Contains(req.Messages[0].Parts[2].Text, "rechecker")
-		if len(req.Messages) == 1 {
+		isRecheck := false
+		isPlanner := false
+		isDirection := false
+		for _, msg := range req.Messages {
+			for _, p := range msg.Parts {
+				if strings.Contains(p.Text, "rechecker") {
+					isRecheck = true
+				}
+				if strings.Contains(p.Text, "plan the review") {
+					isPlanner = true
+				}
+				if strings.Contains(p.Text, "review direction ") || strings.Contains(p.Text, "## Direction") {
+					isDirection = true
+				}
+			}
+		}
+		if isPlanner {
+			return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"guard present","direction":""},"directions":[{"name":"guard","focus":"x.go","questions":["ok?"]}]}`)
+		}
+		if !isRecheck && !isDirection {
+			return terminalEvents("", "survey summary")
+		}
+		lastMsg := req.Messages[len(req.Messages)-1]
+		last := lastMsg.Parts[0]
+		if last.ToolResult == nil {
 			return []llm.Event{
 				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "read", Name: "read_file"}},
 				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: `{"path":"x.go"}`}},
@@ -94,22 +117,17 @@ func TestReviewFoldsDiffButRecheckReadsNumberedEvidence(t *testing.T) {
 				{Kind: llm.EventDone, StopReason: "tool_use"},
 			}
 		}
-		last := req.Messages[len(req.Messages)-1].Parts[0]
-		if last.ToolResult == nil {
-			t.Error("expected read result")
-			return terminalEvents("", "{}")
-		}
 		body := last.ToolResult.Content
-		if recheck {
+		if isRecheck {
 			if !strings.Contains(body, "    1  "+line) {
 				t.Errorf("recheck missing original evidence: %s", body)
 			}
 			return terminalEvents("", `{"rechecks":[{"id":"f1","status":"rebutted","note":"Guarded at x.go:1.","evidence":{"path":"x.go","line":1}}]}`)
 		}
 		if !strings.Contains(body, "[Same as diff: head lines 1-1]") || strings.Contains(body, line) {
-			t.Errorf("group repeated diff: %s", body)
+			t.Errorf("direction reviewer repeated diff: %s", body)
 		}
-		return terminalEvents("", `{"findings":[],"assessment":{"verdict":"approved","summary":"guard present","direction":""}}`)
+		return terminalEvents("", `{"findings":[]}`)
 	}}
 	res, err := Run(t.Context(), Options{Input: input, Plan: "groups", Client: stream, Model: "fake"})
 	if err != nil || len(res.Failures) != 0 || len(res.Rechecks) != 1 || res.Rechecks[0].Status != finding.RecheckRebutted {
@@ -205,8 +223,9 @@ func TestPreparedSensitiveFilesDoNotReachReviewPrompts(t *testing.T) {
 	if !common.FullDiff {
 		t.Fatalf("expected inline diff, got FullDiff=%t", common.FullDiff)
 	}
-	fast := fastPathTask(reviewedPaths(input), "en", "", false)
-	for _, prompt := range []string{common.Change, fast} {
+	surv := SurveyTask(input, "en")
+	plan := PlanTask(input, "en")
+	for _, prompt := range []string{common.Change, surv, plan} {
 		if strings.Contains(prompt, "SYNTHETIC_") {
 			t.Fatalf("unexpected sensitive content in prompt:\n%s", prompt)
 		}
@@ -215,7 +234,7 @@ func TestPreparedSensitiveFilesDoNotReachReviewPrompts(t *testing.T) {
 		t.Fatalf("missing normal diff in L2:\n%s", common.Change)
 	}
 	for _, path := range []string{".env.tracked", "private.key"} {
-		if !strings.Contains(common.Change, "- "+path+": sensitive path") || strings.Contains(fast, path) {
+		if !strings.Contains(common.Change, "- "+path+": sensitive path") || strings.Contains(surv, path) || strings.Contains(plan, path) {
 			t.Fatalf("%s should appear only as an exclusion in the change manifest", path)
 		}
 	}
@@ -241,7 +260,7 @@ func TestPullRequestAppearsInL2AndPrefixesRemainIdentical(t *testing.T) {
 	if strings.Contains(common.Change, "{{PULL_REQUEST}}") {
 		t.Fatal("pull request placeholder was not rendered")
 	}
-	reviewTask := fastPathTask(reviewedPaths(input), "zh", "", false)
+	reviewTask := DirectionTask([]Direction{{Name: "check", Focus: "check x.go", Questions: []string{"ok?"}}}, 1, "zh")
 	surveyTask := SurveyTask(input, "zh")
 	reviewer := initialParts(common, reviewTask)
 	survey := initialParts(common, surveyTask)
@@ -398,7 +417,7 @@ func TestChangeHintsInjectedAtTaskLevelOnlyAndPreserveL0L2CachePrefix(t *testing
 		}
 	}
 
-	reviewer := initialParts(common, fastPathTask(reviewedPaths(input), "en", "", false))
+	reviewer := initialParts(common, DirectionTask([]Direction{{Name: "check", Focus: "check", Questions: []string{"ok?"}}}, 1, "en"))
 	survey := surveyInitialParts(common, surveyTask)
 	for i := 0; i < 2; i++ {
 		if reviewer[i].Text != survey[i].Text {
@@ -531,11 +550,7 @@ func TestFrozenWorktreeOmitsLiveInputNoticeAndPreservesPrefixes(t *testing.T) {
 		t.Fatalf("frozen worktree prompt should describe frozen working tree snapshot:\n%s", frozenCommon.Change)
 	}
 
-	var paths []string
-	for _, f := range frozenInput.Diff.Reviewed() {
-		paths = append(paths, f.Path)
-	}
-	reviewer := initialParts(frozenCommon, fastPathTask(paths, "en", "", false))
+	reviewer := initialParts(frozenCommon, DirectionTask([]Direction{{Name: "check", Focus: "check", Questions: []string{"ok?"}}}, 1, "en"))
 	survey := initialParts(frozenCommon, SurveyTask(frozenInput, "en"))
 	recheck := initialParts(frozenCommon, RecheckTask(frozenInput.Prior, "en"))
 	for i := 0; i < 2; i++ {
@@ -586,11 +601,6 @@ func TestInternalReasoningAndHandoffsDefaultToEnglish(t *testing.T) {
 				t.Fatalf("plan task lost localized assessment instruction %q:\n%s", tc.wantName, planTask)
 			}
 
-			reviewTask := fastPathTask([]string{"x.go"}, tc.code, "", false)
-			if !strings.Contains(reviewTask, "write them in "+tc.wantName) {
-				t.Fatalf("fast-path review task lost localized assessment instruction %q:\n%s", tc.wantName, reviewTask)
-			}
-
 			recheck := RecheckTask(input.Prior, tc.code)
 			if !strings.Contains(recheck, "Write each note in "+tc.wantName+" in one or two sentences.") {
 				t.Fatalf("recheck task lost localized note language %q:\n%s", tc.wantName, recheck)
@@ -611,7 +621,7 @@ func TestRunSendsEnglishReasoningPromptsForSurveyAndGroups(t *testing.T) {
 	for _, planMode := range []string{"survey", "groups"} {
 		t.Run(planMode, func(t *testing.T) {
 			input := testInput()
-			if planMode == "survey" {
+			if planMode == "survey" || planMode == "groups" {
 				input = surveyTestInput(t)
 			}
 			var reqs []llm.Request
@@ -645,7 +655,7 @@ func TestRunSendsEnglishReasoningPromptsForSurveyAndGroups(t *testing.T) {
 					t.Fatalf("req %d missing Simplified Chinese final output instruction", i)
 				}
 			}
-			if planMode == "survey" {
+			if planMode == "survey" || planMode == "groups" {
 				if len(reqs) < 3 {
 					t.Fatalf("survey plan expected >=3 requests, got %d", len(reqs))
 				}

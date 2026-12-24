@@ -24,8 +24,7 @@ Index of user guides, architecture notes, offline evaluation docs, and acceptanc
    - Internal reasoning and intermediate handoffs default to English; user-facing findings, recheck notes, and direction assessments use the configured output language (`zh`, `en`, `ja`).
    - `internal/plan` computes deterministic change hints (`ChangeHints`) injected into task prompts.
 3. **Execution Stages (`internal/review`)**:
-   - **FastPath** (`fastpath.go`): small, low-risk diffs run a single review agent directly.
-   - **Survey -> Planner -> Directions -> Recheck** (`run.go`, `handoff.go`, `launch_gate.go`, `wrapup.go`, `recheck_evidence.go`): larger diffs run a Survey pass, plan independent review directions, fan out direction reviewers with a prompt-cache warmup `launchGate` and peer wrap-up signals, and verify prior findings on incremental PR updates.
+   - **Survey -> Planner -> Directions -> Recheck** (`run.go`, `handoff.go`, `launch_gate.go`, `wrapup.go`, `recheck_evidence.go`): all non-empty changes run a factual Survey pass (`Do not judge`), plan independent review directions, fan out direction reviewers with a prompt-cache warmup `launchGate` and peer wrap-up signals, and verify prior findings on incremental PR updates.
    - **Context-Window Safety Fuse** (`internal/agent/safety_fuse.go`): tracks reported prompt usage plus new tool-output token deltas, trims oversized tool results deterministically, compacts tail turns below hard window limits when needed, and bounds wrap-up `MaxTokens`.
    - **Artifacts & Telemetry** (`artifacts.go`, `manifest.go`, `metrics.go`, `checkpoint.go`): full review runs write `usage.json`, `manifest.json`, and `metrics.json`, and persist two-tier stage/turn checkpoints for resume and pool failover.
 

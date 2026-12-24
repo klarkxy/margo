@@ -245,8 +245,8 @@ func TestCheckpointInvalidatesOnDiffChangeAndRespectsFreshFlag(t *testing.T) {
 	// Changing diff produces a distinct fingerprint.
 	input2 := surveyTestInput(t)
 	input2.Diff.Files[0].Hunks[0].Lines[0].Text = "package x_modified"
-	fp1 := ComputeInputFingerprint(BuildCommon(input1, "zh"), Options{Plan: "survey", Language: "zh"}, false)
-	fp2 := ComputeInputFingerprint(BuildCommon(input2, "zh"), Options{Plan: "survey", Language: "zh"}, false)
+	fp1 := ComputeInputFingerprint(BuildCommon(input1, "zh"), Options{Plan: "survey", Language: "zh"})
+	fp2 := ComputeInputFingerprint(BuildCommon(input2, "zh"), Options{Plan: "survey", Language: "zh"})
 	if fp1 == fp2 {
 		t.Fatalf("expected distinct fingerprints when diff changes, both=%s", fp1)
 	}
@@ -276,8 +276,9 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 		}},
 	}
 
-	// Run 1: group reviewer succeeds; recheck Turn 1 calls read_file("caller.go"), Turn 2 fails 503.
+	// Run 1: survey + planner + direction reviewer succeed; recheck Turn 1 calls read_file("caller.go"), Turn 2 fails 503.
 	failRecheck := true
+	directionCalls := 0
 	streamer := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
 		last := req.Messages[len(req.Messages)-1]
 		isRecheck := false
@@ -289,7 +290,16 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 			}
 		}
 		if !isRecheck {
-			return terminalEvents("submit_findings", `{"findings":[]}`), nil
+			task := last.Parts[len(last.Parts)-1].Text
+			switch {
+			case strings.Contains(task, "# Your task: survey the change"):
+				return terminalEvents("", "1. Purpose\nCheck guard.\n2. Facts\ncaller.go checks ok.\n3. Open questions\nNone."), nil
+			case strings.Contains(task, "# Next task: plan the review"):
+				return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"directions":[{"name":"guard","focus":"check guard","questions":["is ok checked?"]}]}`), nil
+			default:
+				directionCalls++
+				return terminalEvents("submit_findings", `{"findings":[]}`), nil
+			}
 		}
 		if last.Parts[0].Kind != llm.PartToolResult {
 			return []llm.Event{
@@ -318,7 +328,7 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 		t.Fatal("expected run 1 to fail on recheck turn 2")
 	}
 
-	// Run 2: group reviewer is skipped from L1 checkpoint; recheck resumes at Turn 2 and validates caller.go:1 evidence!
+	// Run 2: survey, planner, and direction reviewer are reused from L1 checkpoints; recheck resumes at Turn 2 and validates caller.go:1 evidence!
 	failRecheck = false
 	res2, err := Run(ctx, Options{
 		Input:           input,
@@ -331,6 +341,9 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("run 2 failed: %v", err)
+	}
+	if directionCalls != 1 {
+		t.Fatalf("direction reviewer called %d times, want 1 (reused from checkpoint on run 2)", directionCalls)
 	}
 	if len(res2.Rechecks) != 1 || res2.Rechecks[0].Status != finding.RecheckRebutted {
 		t.Fatalf("expected rebutted status preserved across turn checkpoint resume, got %+v", res2.Rechecks)

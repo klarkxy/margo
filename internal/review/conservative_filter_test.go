@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"iter"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -151,26 +151,51 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reviewerJSON := `{
+	plannerJSON := `{
 		"assessment": {"verdict": "changes-requested", "summary": "issues", "direction": ""},
+		"directions": [{"name": "check", "focus": "x.go", "questions": ["any defects?"]}]
+	}`
+	reviewerJSON := `{
 		"findings": [
 			{"kind": "bug", "severity": "warning", "path": "x.go", "start_line": 1, "end_line": 1, "title": "Spurious claim", "scenario": "absent from diff", "evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "line 1"}]},
 			{"kind": "investigate", "severity": "info", "path": "x.go", "start_line": 1, "end_line": 1, "title": "Check logging", "scenario": "confirm intent", "evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "line 1"}]}
 		]
 	}`
+	reviewStepEvents := func(req llm.Request) ([]llm.Event, bool) {
+		if req.ToolChoice == llm.ToolChoiceNone {
+			return nil, true
+		}
+		last := req.Messages[len(req.Messages)-1]
+		text := ""
+		for _, p := range last.Parts {
+			text += p.Text
+		}
+		switch {
+		case strings.Contains(text, "plan the review"):
+			return terminalEvents("", plannerJSON), false
+		case strings.Contains(text, "review direction"):
+			return terminalEvents("", reviewerJSON), false
+		default:
+			return terminalEvents("", "survey summary"), false
+		}
+	}
 
 	t.Run("default OFF skips filter call", func(t *testing.T) {
 		calls := 0
 		stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
 			calls++
-			return terminalEvents("", reviewerJSON)
+			ev, isFilter := reviewStepEvents(req)
+			if isFilter {
+				t.Fatal("unexpected conservative filter call when disabled")
+			}
+			return ev
 		}}
 		res, err := Run(t.Context(), Options{Input: input, Plan: "groups", Client: stream, Model: "fake"})
 		if err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
-		if calls != 1 {
-			t.Fatalf("default OFF must not invoke filter LLM, got %d calls", calls)
+		if calls != 3 {
+			t.Fatalf("default OFF must not invoke filter LLM beyond survey+planner+direction, got %d calls", calls)
 		}
 		if res.FilterReport != nil {
 			t.Fatalf("expected nil FilterReport when disabled, got %+v", res.FilterReport)
@@ -186,10 +211,9 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 		stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
 			mu.Lock()
 			reqs = append(reqs, req)
-			n := len(reqs)
 			mu.Unlock()
-			if n == 1 {
-				return terminalEvents("", reviewerJSON)
+			if ev, isFilter := reviewStepEvents(req); !isFilter {
+				return ev
 			}
 			// Extract the finding ID from the filter task prompt.
 			taskText := req.Messages[0].Parts[2].Text
@@ -210,28 +234,29 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
-		if len(reqs) != 2 {
-			t.Fatalf("expected 2 LLM calls (reviewer + filter), got %d", len(reqs))
+		if len(reqs) != 4 {
+			t.Fatalf("expected 4 LLM calls (survey + planner + direction + filter), got %d", len(reqs))
 		}
+		reviewerReq, filterReq := reqs[2], reqs[3]
 		// Verify L0 (tools + system), L1, and L2 are 100% byte-identical between reviewer and filter!
-		if reqs[0].System != reqs[1].System {
+		if reviewerReq.System != filterReq.System {
 			t.Fatal("L0 system prompt differed between reviewer and conservative filter")
 		}
-		if len(reqs[0].Tools) != len(reqs[1].Tools) || len(reqs[1].Tools) == 0 {
-			t.Fatalf("L0 tools differed between reviewer (%d) and conservative filter (%d)", len(reqs[0].Tools), len(reqs[1].Tools))
+		if len(reviewerReq.Tools) != len(filterReq.Tools) || len(filterReq.Tools) == 0 {
+			t.Fatalf("L0 tools differed between reviewer (%d) and conservative filter (%d)", len(reviewerReq.Tools), len(filterReq.Tools))
 		}
-		for i := range reqs[0].Tools {
-			if reqs[0].Tools[i].Name != reqs[1].Tools[i].Name || string(reqs[0].Tools[i].Schema) != string(reqs[1].Tools[i].Schema) {
+		for i := range reviewerReq.Tools {
+			if reviewerReq.Tools[i].Name != filterReq.Tools[i].Name || string(reviewerReq.Tools[i].Schema) != string(filterReq.Tools[i].Schema) {
 				t.Fatalf("L0 tool[%d] differed between reviewer and conservative filter", i)
 			}
 		}
-		if reqs[1].ToolChoice != llm.ToolChoiceNone {
-			t.Fatalf("expected conservative filter ToolChoice=none, got %q", reqs[1].ToolChoice)
+		if filterReq.ToolChoice != llm.ToolChoiceNone {
+			t.Fatalf("expected conservative filter ToolChoice=none, got %q", filterReq.ToolChoice)
 		}
-		if reqs[0].Messages[0].Parts[0].Text != reqs[1].Messages[0].Parts[0].Text {
+		if reviewerReq.Messages[0].Parts[0].Text != filterReq.Messages[0].Parts[0].Text {
 			t.Fatal("L1 repo prompt differed between reviewer and conservative filter")
 		}
-		if reqs[0].Messages[0].Parts[1].Text != reqs[1].Messages[0].Parts[1].Text {
+		if reviewerReq.Messages[0].Parts[1].Text != filterReq.Messages[0].Parts[1].Text {
 			t.Fatal("L2 change prompt differed between reviewer and conservative filter")
 		}
 		if res.FilterReport == nil || len(res.FilterReport.Removed) != 1 || len(res.FilterReport.SkippedInvestigate) != 1 {
@@ -243,10 +268,13 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 	})
 
 	t.Run("fail-open keeps all findings when filter errors", func(t *testing.T) {
-		failStream := &errorOnSecondCallStreamer{
-			first: terminalEvents("", reviewerJSON),
-			err:   errors.New("filter backend error"),
-		}
+		failStream := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
+			ev, isFilter := reviewStepEvents(req)
+			if isFilter {
+				return nil, errors.New("filter backend error")
+			}
+			return ev, nil
+		}}
 		res, err := Run(t.Context(), Options{
 			Input:       input,
 			Plan:        "groups",
@@ -264,31 +292,6 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 			t.Fatalf("expected FilterReport.Error recorded, got %+v", res.FilterReport)
 		}
 	})
-}
-
-type errorOnSecondCallStreamer struct {
-	mu    sync.Mutex
-	calls int
-	first []llm.Event
-	err   error
-}
-
-func (s *errorOnSecondCallStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
-	s.mu.Lock()
-	s.calls++
-	call := s.calls
-	s.mu.Unlock()
-	return func(yield func(llm.Event, error) bool) {
-		if call == 1 {
-			for _, ev := range s.first {
-				if !yield(ev, nil) {
-					return
-				}
-			}
-			return
-		}
-		yield(llm.Event{}, s.err)
-	}
 }
 
 func TestDetectProtectedCategoryMultilingual(t *testing.T) {
@@ -397,13 +400,25 @@ func TestConservativeFilterPropagatesCancellation(t *testing.T) {
 	defer cancel()
 
 	reviewerJSON := `{
-		"assessment": {"verdict": "changes-requested", "summary": "issues", "direction": ""},
 		"findings": [{"kind": "bug", "severity": "warning", "path": "x.go", "start_line": 1, "end_line": 1, "title": "Bug", "scenario": "s", "evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "n"}]}]
 	}`
-	stream := &cancelOnSecondCallStreamer{
-		first:  terminalEvents("", reviewerJSON),
-		cancel: cancel,
-	}
+	var filterCalled atomic.Bool
+	stream := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
+		last := req.Messages[len(req.Messages)-1]
+		task := last.Parts[len(last.Parts)-1].Text
+		switch {
+		case req.ToolChoice == llm.ToolChoiceNone:
+			filterCalled.Store(true)
+			cancel()
+			return nil, context.Canceled
+		case strings.Contains(task, "# Your task: survey the change"):
+			return terminalEvents("", "1. Purpose\nPrint.\n2. Facts\nx.go prints 1.\n3. Open questions\nNone."), nil
+		case strings.Contains(task, "# Next task: plan the review"):
+			return terminalEvents("", `{"assessment":{"verdict":"changes-requested","summary":"issues","direction":""},"directions":[{"name":"print","focus":"check x.go","questions":["any bug?"]}]}`), nil
+		default:
+			return terminalEvents("", reviewerJSON), nil
+		}
+	}}
 	_, err := Run(ctx, Options{
 		Input:       input,
 		Plan:        "groups",
@@ -411,33 +426,10 @@ func TestConservativeFilterPropagatesCancellation(t *testing.T) {
 		Model:       "fake",
 		Experiments: Experiments{ConservativeFilter: true},
 	})
+	if !filterCalled.Load() {
+		t.Fatal("expected conservative filter stage to be invoked before cancellation")
+	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected parent context.Canceled to propagate instead of fail-open success, got %v", err)
-	}
-}
-
-type cancelOnSecondCallStreamer struct {
-	mu     sync.Mutex
-	calls  int
-	first  []llm.Event
-	cancel context.CancelFunc
-}
-
-func (s *cancelOnSecondCallStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
-	s.mu.Lock()
-	s.calls++
-	call := s.calls
-	s.mu.Unlock()
-	return func(yield func(llm.Event, error) bool) {
-		if call == 1 {
-			for _, ev := range s.first {
-				if !yield(ev, nil) {
-					return
-				}
-			}
-			return
-		}
-		s.cancel()
-		yield(llm.Event{}, context.Canceled)
 	}
 }

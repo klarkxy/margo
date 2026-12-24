@@ -490,8 +490,8 @@ func TestStragglerRatioEdgeCases(t *testing.T) {
 }
 
 func TestWriteToAutoFinalizesAndBatchReadMetrics(t *testing.T) {
-	c := NewMetricsCollector(RunMetricsInit{Mode: "fast_path", DiffBytes: 512, ReviewedLines: 20})
-	obs := c.AgentObserver(AgentMeta{Name: "reviewer-fast", Kind: "fast_path", Model: "m1"})
+	c := NewMetricsCollector(RunMetricsInit{Mode: "survey", DiffBytes: 512, ReviewedLines: 20})
+	obs := c.AgentObserver(AgentMeta{Name: "reviewer-d1", Kind: "reviewer", Model: "m1"})
 	obs.OnTurn(agent.TurnEvent{
 		Turn:           1,
 		ActiveDuration: 2 * time.Second,
@@ -520,7 +520,7 @@ func TestWriteToAutoFinalizesAndBatchReadMetrics(t *testing.T) {
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if got.SchemaVersion != MetricsSchemaVersion || got.Mode != "fast_path" || len(got.Agents) != 1 {
+	if got.SchemaVersion != MetricsSchemaVersion || got.Mode != "survey" || len(got.Agents) != 1 {
 		t.Fatalf("unexpected auto-finalized metrics: %+v", got)
 	}
 	a := got.Agents[0]
