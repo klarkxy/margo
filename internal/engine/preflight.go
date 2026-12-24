@@ -83,7 +83,7 @@ func (e *Engine) failPreflight(pr *prState, d policy.Decision, err error) {
 	}
 	now := e.clock.Now()
 	ev := state.AttemptEvent{
-		Ev: state.EvPreflightFailed, ID: newAttemptID(now), At: now, PR: pr.key.String(), Login: e.me,
+		Ev: state.EvPreflightFailed, ID: newAttemptID(now), At: now, PR: pr.key.String(), Login: e.displayLogin(),
 		Head: d.Head, Gen: pr.gen, Trigger: string(d.Trigger), Retry: d.Retry, RequestID: d.RequestID,
 		Stage: "prepare", Outcome: state.OutcomeFailed, ErrorClass: string(class), Error: llm.SanitizeErrorText(err.Error()),
 	}
@@ -104,9 +104,10 @@ func (e *Engine) failPreflight(pr *prState, d policy.Decision, err error) {
 // A single durable event preserves retry history across restarts without
 // inventing a running review or charging the watch quota.
 func (e *Engine) indexPreflightFailure(pr *prState, ev state.AttemptEvent) {
+	client, token := e.liveClient()
 	v := &AttemptView{
-		login: ev.Login,
-		ID:    ev.ID, PR: ev.PR, Head: ev.Head, Trigger: policy.Trigger(ev.Trigger), Retry: ev.Retry,
+		login: ev.Login, client: client, token: token,
+		ID: ev.ID, PR: ev.PR, Head: ev.Head, Trigger: policy.Trigger(ev.Trigger), Retry: ev.Retry,
 		Params: ev.Params, StartedAt: ev.At, FinishedAt: ev.At, Stage: ev.Stage,
 		Outcome: ev.Outcome, ErrorClass: policy.ErrorClass(ev.ErrorClass), Error: ev.Error,
 	}

@@ -68,7 +68,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		attempt.replyLogin, attempt.replyViewer = e.me, c.ViewerID(e.me)
 	}
 	ev := state.AttemptEvent{
-		Ev: state.EvStarted, ID: attempt.ID, At: now, Login: e.me,
+		Ev: state.EvStarted, ID: attempt.ID, At: now, Login: e.displayLogin(),
 		PR: pr.key.String(), Head: head, Gen: pr.gen,
 		Trigger: string(attempt.Trigger), Retry: attempt.Retry,
 		RequestID: attempt.RequestID,
@@ -117,9 +117,10 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	pr.running = ra
 	pr.ready = false
 	pr.dirty = true
+	client, token := e.liveClient()
 	view := &AttemptView{
-		login: ev.Login,
-		ID:    attempt.ID, PR: pr.key.String(), Head: head, Trigger: attempt.Trigger,
+		login: ev.Login, client: client, token: token,
+		ID: attempt.ID, PR: pr.key.String(), Head: head, Trigger: attempt.Trigger,
 		Retry: attempt.Retry, Params: paramsCopy, StartedAt: now,
 	}
 	e.indexStartedAttempt(view)
@@ -249,8 +250,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	userCanceled := ra.cause == causeUserCanceled
 	stale := ra.awaitingHandoff && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
 	suppressPost := ra.awaitingHandoff && (stale || ra.cause == causeUserCanceled || ra.cause == causeSuperseded || ra.cause == causeStopped)
+	var finishLogin string
+	if view.login == "" && e.me != "" && e.currentOwner(pr, view) {
+		finishLogin = e.me
+	}
 	ev := state.AttemptEvent{
-		Ev: state.EvFinished, ID: id, At: now, PR: key.String(),
+		Ev: state.EvFinished, ID: id, At: now, Login: finishLogin, PR: key.String(),
 		Head: head, Outcome: outcome, UserCanceled: userCanceled,
 		ErrorClass: string(errClass), Error: errText,
 		Stage: ra.stage, Model: result.Model, ModelSource: result.ModelSource,
@@ -348,6 +353,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	breakerChanged := !e.breakers.OpenUntil(endpoint, now).Equal(prevBreaker)
 
+	if view.login == "" && finishLogin != "" {
+		view.login = finishLogin
+	}
 	view.Outcome = outcome
 	view.ErrorClass = errClass
 	view.Error = errText

@@ -54,6 +54,9 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			return
 		}
 		appliedFinish[view.ID] = true
+		if view.login == "" && ev.Login != "" {
+			view.login = ev.Login
+		}
 		view.Outcome = ev.Outcome
 		view.ErrorClass = policy.ErrorClass(ev.ErrorClass)
 		view.Error = ev.Error

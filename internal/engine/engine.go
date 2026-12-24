@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -117,6 +118,7 @@ type Options struct {
 	Clock         Clock
 	Logf          func(format string, args ...any)
 	OnPriority    func(cfg store.Config)
+	InitialLogin  string
 	ShutdownGrace time.Duration
 }
 
@@ -240,6 +242,9 @@ type PRView struct {
 
 type AttemptView struct {
 	login       string              // Journal owner, used only to scope the current run.
+	boundLogin  string              // In-process owner bound once initial discovery verifies the live client.
+	client      *gh.Client          // Live GitHub client when started before identity discovery.
+	token       string              // Active client token snapshot when client was captured.
 	ID          string              `json:"id"`
 	PR          string              `json:"pr"`
 	Head        string              `json:"head,omitempty"`
@@ -303,6 +308,7 @@ type Engine struct {
 	haveConfig           bool
 	paused               bool
 	me                   string
+	initialLogin         string
 	breakers             *policy.BreakerSet
 	prs                  map[state.PRKey]*prState
 	attempts             map[string]*AttemptView
@@ -392,6 +398,7 @@ func New(opts Options) (*Engine, error) {
 		logf:          opts.Logf,
 		onPriority:    opts.OnPriority,
 		shutdownGrace: shutdownGrace,
+		initialLogin:  strings.TrimSpace(opts.InitialLogin),
 		events:        make(chan func(), 512),
 		breakers:      policy.NewBreakerSet(),
 		prs:           map[state.PRKey]*prState{},

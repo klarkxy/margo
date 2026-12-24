@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -34,22 +35,86 @@ type runHistory struct {
 // boundary is a start position, so late completions cannot cross it.
 type runIndex struct {
 	login          string
+	client         *gh.Client
+	token          string
 	first, indexed int
 	byRun          map[runKey]runHistory
 	byHead         map[string]runKey
 }
 
-// An untagged event can only be attributed within the current process.
+func (e *Engine) displayLogin() string {
+	if e.me != "" {
+		return e.me
+	}
+	return e.initialLogin
+}
+
+func (e *Engine) liveClient() (*gh.Client, string) {
+	c := e.readClient()
+	if c == nil {
+		return nil, ""
+	}
+	return c, c.CurrentToken()
+}
+
+func (e *Engine) sameLiveClient(a *AttemptView) bool {
+	c, tok := e.liveClient()
+	if a.client != c {
+		return false
+	}
+	return a.token == "" || tok == "" || a.token == tok
+}
+
+// An untagged event can only be attributed within the current process while
+// the active GitHub client and identity boundary remain unchanged.
 // Keep all events in policy summaries and history, including legacy records.
 func (e *Engine) currentOwner(pr *prState, a *AttemptView) bool {
 	if a == nil {
 		return false
 	}
 	pos := e.attemptPositions[a.ID]
-	if pos < pr.runs.first || !strings.EqualFold(a.login, e.me) {
+	if pos < pr.runs.first {
 		return false
 	}
-	return a.login != "" || pos >= e.replayedAttempts
+	owner := a.login
+	if owner == "" {
+		owner = a.boundLogin
+	}
+	if owner == "" {
+		if pos < e.replayedAttempts || !e.sameLiveClient(a) {
+			return false
+		}
+		if e.me != "" {
+			a.boundLogin = e.me
+		}
+		return true
+	}
+	return strings.EqualFold(owner, e.displayLogin())
+}
+
+func (e *Engine) bindUntaggedAttempts(login string) {
+	if login == "" {
+		return
+	}
+	for _, pr := range e.prs {
+		bind := func(id string) {
+			a := e.attempts[id]
+			if a == nil || a.login != "" || a.boundLogin != "" {
+				return
+			}
+			pos := e.attemptPositions[id]
+			if pos < pr.runs.first || pos < e.replayedAttempts || !e.sameLiveClient(a) {
+				return
+			}
+			a.boundLogin = login
+		}
+		if pr.running != nil {
+			bind(pr.running.attempt.ID)
+		}
+		for _, s := range pr.summaries {
+			bind(s.ID)
+		}
+	}
 }
 
 func legacyUntagged(a *AttemptView) bool {
@@ -65,8 +130,10 @@ func requestTrigger(req *state.Request) policy.Trigger {
 
 func (e *Engine) runHistory(pr *prState, v *PRView) runHistory {
 	idx := &pr.runs
-	if !strings.EqualFold(idx.login, e.me) {
-		*idx = runIndex{first: idx.first, login: e.me}
+	login := e.displayLogin()
+	client, token := e.liveClient()
+	if !strings.EqualFold(idx.login, login) || idx.client != client || idx.token != token {
+		*idx = runIndex{first: idx.first, login: login, client: client, token: token}
 	}
 	for _, a := range pr.summaries[idx.indexed:] {
 		if !e.currentOwner(pr, e.attempts[a.ID]) {
