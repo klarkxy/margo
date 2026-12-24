@@ -1167,9 +1167,31 @@ func (s *BreakerSet) RecordRateLimit(endpoint string, at time.Time, retryAfter t
 	b.RecordRateLimit(at, retryAfter)
 }
 
+func hasQuotaExhaustedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if httpErr, ok := err.(*llm.HTTPError); ok && httpErr.IsQuotaExhausted() {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range multi.Unwrap() {
+			if hasQuotaExhaustedError(child) {
+				return true
+			}
+		}
+		return false
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		return hasQuotaExhaustedError(single.Unwrap())
+	}
+	return false
+}
+
 // RecordError updates the endpoint breaker, applying an immediate short cooldown
-// for HTTP 429 rate-limit responses (anchored at response time when available)
-// and standard threshold counting otherwise.
+// for HTTP 429 rate-limit responses (anchored at response time when available),
+// an immediate long quota cooldown for quota-exhausted responses, and standard
+// threshold counting otherwise.
 func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, at time.Time) {
 	if s == nil {
 		return
@@ -1182,8 +1204,8 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 		b = NewBreaker()
 		s.breakers[key] = b
 	}
-	if class == ErrClassProviderQuota {
-		b.Record(class, at)
+	if class == ErrClassProviderQuota || hasQuotaExhaustedError(err) {
+		b.Record(ErrClassProviderQuota, at)
 		return
 	}
 	if until, is429 := rateLimitCooldownUntil(err, at, b.RateLimitCooldown); is429 {

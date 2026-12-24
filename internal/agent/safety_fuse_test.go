@@ -179,4 +179,13 @@ func TestWindowSafetyFuseCountsNewToolOutputDeltaWithUsage(t *testing.T) {
 	if len(streamer.requests) != 2 || streamer.requests[1].ToolChoice != llm.ToolChoiceNone {
 		t.Fatalf("expected turn 2 with ToolChoiceNone, got %d requests", len(streamer.requests))
 	}
+	// Oversized tool output must be trimmed before the wrap-up request so the
+	// final prompt stays inside the window budget while preserving tool_call_id pairing.
+	req2Last := streamer.requests[1].Messages[len(streamer.requests[1].Messages)-1]
+	if req2Last.Role != "user" || len(req2Last.Parts) < 2 || req2Last.Parts[0].ToolResult == nil {
+		t.Fatalf("expected tool_result + reminder on turn 2, got %+v", req2Last)
+	}
+	if !strings.Contains(req2Last.Parts[0].ToolResult.Content, trimmedToolResultNotice) {
+		t.Fatalf("expected oversized tool result to be trimmed for wrap-up, got len=%d", len(req2Last.Parts[0].ToolResult.Content))
+	}
 }

@@ -89,6 +89,21 @@ func EndpointFailures(err error, home string) map[string]error {
 	return out
 }
 
+func effectiveContextWindow(model string, configured int) int {
+	if configured > 0 {
+		return configured
+	}
+	lower := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.Contains(lower, "gemini"):
+		return 1_000_000
+	case strings.Contains(lower, "claude"):
+		return 200_000
+	default:
+		return agent.DefaultFallbackContextWindow
+	}
+}
+
 func (opts Options) homeEndpoint() Endpoint {
 	return Endpoint{
 		Name:          opts.checkpointEndpoint(),
@@ -96,7 +111,7 @@ func (opts Options) homeEndpoint() Endpoint {
 		Model:         opts.Model,
 		Effort:        opts.Effort,
 		IdleTimeout:   opts.IdleTimeout,
-		ContextWindow: opts.ContextWindow,
+		ContextWindow: effectiveContextWindow(opts.Model, opts.ContextWindow),
 	}
 }
 
@@ -120,6 +135,7 @@ func sanitizeOverflow(opts Options) []Endpoint {
 		if ep.IdleTimeout == 0 {
 			ep.IdleTimeout = opts.IdleTimeout
 		}
+		ep.ContextWindow = effectiveContextWindow(ep.Model, ep.ContextWindow)
 		out = append(out, ep)
 	}
 	return out

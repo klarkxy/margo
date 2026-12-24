@@ -315,23 +315,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 					}
 				}
 			}
-			if cfg.Observer != nil && retryUsage.Total() > 0 {
-				cfg.Observer.OnTurn(TurnEvent{
-					Turn:           turn,
-					TTFT:           turnTTFT,
-					ActiveDuration: time.Since(reqStart),
-					Usage:          retryUsage,
-					StopReason:     stats.StopReason,
-					Timestamp:      time.Now(),
-				})
-			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
 		}
 		fireFirstResp()
 		assistant, usage, stopReason := assembleAssistant(events)
 		deltaUsage.Add(usage)
-		turnUsage := usage
-		turnUsage.Add(retryUsage)
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 		estPromptTokens := 0
 		if cfg.Observer != nil {
@@ -379,7 +367,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 						Turn:                  turn,
 						TTFT:                  turnTTFT,
 						ActiveDuration:        time.Since(reqStart),
-						Usage:                 turnUsage,
+						Usage:                 usage,
 						PromptTokens:          lastPromptTokens,
 						EstimatedPromptTokens: estPromptTokens,
 						StopReason:            stats.StopReason,
@@ -394,7 +382,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 						Turn:                  turn,
 						TTFT:                  turnTTFT,
 						ActiveDuration:        time.Since(reqStart),
-						Usage:                 turnUsage,
+						Usage:                 usage,
 						PromptTokens:          lastPromptTokens,
 						EstimatedPromptTokens: estPromptTokens,
 						StopReason:            stats.StopReason,
@@ -410,7 +398,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 					Turn:                  turn,
 					TTFT:                  turnTTFT,
 					ActiveDuration:        time.Since(reqStart),
-					Usage:                 turnUsage,
+					Usage:                 usage,
 					PromptTokens:          lastPromptTokens,
 					EstimatedPromptTokens: estPromptTokens,
 					StopReason:            stats.StopReason,
@@ -444,7 +432,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		cumAfter := cumulativeUsage()
 		tokenNear := cfg.MaxTokens > 0 && float64(cumAfter.Total()) >= 0.9*float64(cfg.MaxTokens)
 		timeNear := checkTimeNear()
-		_, contextNear := checkWindowSafetyFuse(cfg.ContextWindow, lastPromptTokens, cfg.System, req.Tools, messages, reqMsgCount)
+		estNextTokens, contextNear := checkWindowSafetyFuse(cfg.ContextWindow, lastPromptTokens, cfg.System, req.Tools, messages, reqMsgCount)
 		var limitReason StopReason
 		switch {
 		case timeNear:
@@ -469,6 +457,12 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			stats.LimitReminderFired = true
 			stats.StopReason = limitReason
 			limitReminderActive = true
+			if contextNear {
+				maxIn := maxInputBudget(effectiveSafetyContextWindow(cfg.ContextWindow))
+				if estNextTokens > maxIn {
+					trimToolResultsForWrapUp(messages, frozenEnd, estNextTokens-maxIn+64)
+				}
+			}
 			appendInlineReminder(&messages, frozenEnd, "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for.")
 			if limitReason == StopReasonContextWindow {
 				injectedCause = "safety_fuse"
@@ -491,7 +485,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				TTFT:                  turnTTFT,
 				ActiveDuration:        time.Since(reqStart),
 				ToolDuration:          toolWallDur,
-				Usage:                 turnUsage,
+				Usage:                 usage,
 				PromptTokens:          lastPromptTokens,
 				EstimatedPromptTokens: estPromptTokens,
 				ToolCalls:             ExtractToolCallRecords(calls, results, toolDurations),

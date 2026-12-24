@@ -373,6 +373,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 	}
 	defer artifacts.Close()
+	opts.ContextWindow = effectiveContextWindow(opts.Model, opts.ContextWindow)
 	if opts.TargetOnly {
 		return runTargetOnlyRecheck(ctx, opts, artifacts, started, budgetFired, snapshotErr, earlyFailResult, progress)
 	}

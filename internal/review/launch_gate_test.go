@@ -137,7 +137,7 @@ func TestLaunchGateAcquiredBeforePoolSlotDoesNotHogPool(t *testing.T) {
 }
 
 func TestLaunchGateBroadcastsAllWaitersOnRelease(t *testing.T) {
-	gate := newLaunchGate()
+	gate := newLaunchGateWithTimeout(time.Minute)
 	leaderRel, err := gate.Acquire(context.Background())
 	if err != nil {
 		t.Fatalf("leader Acquire failed: %v", err)
@@ -145,8 +145,9 @@ func TestLaunchGateBroadcastsAllWaitersOnRelease(t *testing.T) {
 
 	const siblings = 8
 	var started sync.WaitGroup
-	var woke atomic.Int32
-	allWoke := make(chan struct{})
+	var inParallel atomic.Int32
+	allInside := make(chan struct{})
+	proceed := make(chan struct{})
 	var wg sync.WaitGroup
 	started.Add(siblings)
 	for i := 0; i < siblings; i++ {
@@ -160,25 +161,45 @@ func TestLaunchGateBroadcastsAllWaitersOnRelease(t *testing.T) {
 				return
 			}
 			defer rel()
-			if woke.Add(1) == siblings {
-				close(allWoke)
+			if inParallel.Add(1) == siblings {
+				close(allInside)
 			}
+			// Hold before calling rel() so a serial 1-slot semaphore would deadlock here.
+			<-proceed
 		}()
 	}
 	started.Wait()
 	time.Sleep(20 * time.Millisecond)
-	if got := woke.Load(); got != 0 {
+	if got := inParallel.Load(); got != 0 {
 		t.Fatalf("%d siblings woke before leader released barrier", got)
 	}
 
-	// Leader release must broadcast and wake ALL siblings in parallel (not one-by-one).
 	leaderRel()
 	select {
-	case <-allWoke:
+	case <-allInside:
 	case <-time.After(time.Second):
-		t.Fatalf("only %d/%d siblings woke after leader released", woke.Load(), siblings)
+		close(proceed)
+		t.Fatalf("only %d/%d siblings entered concurrently after leader release", inParallel.Load(), siblings)
 	}
+	close(proceed)
 	wg.Wait()
+}
+
+func TestLaunchGateHoldTimeoutAutoOpensStalledLeader(t *testing.T) {
+	gate := newLaunchGateWithTimeout(25 * time.Millisecond)
+	leaderRel, err := gate.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("leader Acquire failed: %v", err)
+	}
+	defer leaderRel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	rel, err := gate.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("sibling stayed blocked past holdTimeout: %v", err)
+	}
+	rel()
 }
 
 func TestFastPathStartsRecheckAfterGateNoDeadlock(t *testing.T) {
