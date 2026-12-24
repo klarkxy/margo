@@ -3,6 +3,17 @@ package tray
 func init() {
 	for key, labels := range map[string][3]string{
 		"uUsageScope":                 {"数据范围：全部审查 %d 次（已结束 %d = 成功 %d + 失败 %d；取消 %d · 运行中 %d）", "Scope: all %d attempts (finished %d = succeeded %d + failed %d; canceled %d, running %d)", "対象範囲：全レビュー %d 件（完了 %d = 成功 %d + 失敗 %d；キャンセル %d・実行中 %d）"},
+		"uUsageScopeRange":            {"数据范围：%s · 审查 %d 次（已结束 %d = 成功 %d + 失败 %d；取消 %d · 运行中 %d）", "Scope: %s · %d attempts (finished %d = succeeded %d + failed %d; canceled %d, running %d)", "対象範囲：%s・レビュー %d 件（完了 %d = 成功 %d + 失敗 %d；キャンセル %d・実行中 %d）"},
+		"uRangeLabel":                 {"时间范围", "Range", "期間"},
+		"uRangeToday":                 {"今天", "Today", "今日"},
+		"uRange24h":                   {"近 24 小时", "24h", "24時間"},
+		"uRangeWeek":                  {"本周", "This week", "今週"},
+		"uRange7d":                    {"近 7 天", "7d", "7日間"},
+		"uRangeMonth":                 {"本月", "This month", "今月"},
+		"uRange30d":                   {"近 30 天", "30d", "30日間"},
+		"uRangeAll":                   {"全部", "All", "すべて"},
+		"uNoMetricsInRange":           {"当前时间范围内暂无审查记录", "No attempts in this time range", "この期間のレビュー記録はありません"},
+		"uRangeUnsupported":           {"当前后台服务版本暂不支持按时间范围筛选，仍显示全部统计。", "The running service does not support time-range filtering yet; showing all-time metrics.", "実行中のサービスは期間フィルターに未対応のため、全期間の統計を表示しています。"},
 		"uUsageQueued":                {" · 排队 %d", " · queued %d", "・待機 %d"},
 		"uRefreshedAt":                {"更新于 %s", "Updated %s", "%s に更新"},
 		"uUsageCoverageFull":          {"已结束审查用量覆盖 %d/%d（无缺失）", "Usage coverage for finished attempts: %d/%d (none missing)", "完了レビューの使用量カバー %d/%d（欠損なし）"},

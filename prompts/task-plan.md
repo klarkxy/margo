@@ -29,4 +29,4 @@ Reply without calling a tool, with JSON in this format and nothing else:
 }
 ```
 
-Write `name`, `focus`, and `questions` in {{LANGUAGE}}.
+Write `focus` and `questions` in English (keep `name`, `assessment.summary`, and `assessment.direction` in {{LANGUAGE}}).

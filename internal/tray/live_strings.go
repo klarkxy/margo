@@ -34,6 +34,7 @@ func init() {
 		"liveStreamLive":         {"实时连接中", "Live", "接続中"},
 		"liveStreamAll":          {"全部流式", "Full stream", "全出力"},
 		"liveStreamStepsOnly":    {"仅步骤", "Steps only", "手順のみ"},
+		"liveStreamBottom":       {"回到底部", "Bottom", "最下部へ"},
 		"liveStreamReasoning":    {"思考", "Reasoning", "思考"},
 		"liveStreamOutput":       {"输出", "Output", "出力"},
 		"liveStreamTurn":         {"第 %d 轮", "Turn %d", "ターン %d"},

@@ -29,6 +29,7 @@ func (m *Model) openJob(attempt engine.AttemptView) {
 		m.closeWorkerStream()
 	}
 	m.selectedAttempt = attempt
+	m.streamInlineRevealKey = ""
 	m.compactDetail = true
 	if m.Redraw != nil {
 		m.Redraw()

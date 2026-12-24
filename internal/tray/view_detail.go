@@ -722,7 +722,7 @@ func (m *Model) assessmentCard(c *ui.Context, draft store.Draft) {
 	}
 	conflictCount := 0
 	if verdict == sink.VerdictApproved {
-		conflictCount = findingPostableCount(draft.Findings)
+		conflictCount = findingApprovalConflictCount(draft.Findings)
 	}
 	width, _ := c.Size()
 	directionKey := directionExpandKey(draft.ID)
@@ -840,11 +840,17 @@ func (m *Model) recheckStatusText(status string) string {
 	}
 }
 
-func findingKindTone(kind finding.Kind) tone {
-	if kind == finding.KindBug || kind == finding.KindSecurity {
+func findingSeverityTone(severity finding.Severity) tone {
+	switch severity.Canonical() {
+	case finding.SeverityCritical, finding.SeverityError:
 		return toneDanger
+	case finding.SeverityWarning:
+		return toneWarning
+	case finding.SeverityInfo:
+		return toneInfo
+	default:
+		return toneNeutral
 	}
-	return toneWarning
 }
 
 func findingExpandKey(draftID, findingID string) string {
@@ -878,9 +884,27 @@ func (m *Model) findingCardForDraft(c *ui.Context, draft store.Draft, f finding.
 	key := findingExpandKey(draft.ID, f.ID)
 	width, _ := c.Size()
 	narrow := findingNarrowLayout(width)
-	kindLabel := m.Text("investigate")
-	if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
-		kindLabel = m.Text("kindDefect")
+	badges := func() {
+		if f.Severity != "" {
+			uiBadge(c, m.severityText(f.Severity), findingSeverityTone(f.Severity))
+		}
+		switch f.Kind {
+		case finding.KindSecurity:
+			uiBadge(c, m.Text("kindSecurity"), toneDanger)
+		case finding.KindBug:
+			if f.Severity == "" {
+				uiBadge(c, m.Text("kindBug"), toneNeutral)
+			}
+		default:
+			t := toneNeutral
+			if f.Severity == "" {
+				t = toneWarning
+			}
+			uiBadge(c, m.Text("investigate"), t).Tooltip(m.Text("investigateHint"))
+		}
+		if folded {
+			uiBadge(c, m.Text("findingFolded"), toneNeutral).Tooltip(m.Text("findingFoldedHint"))
+		}
 	}
 	action := func() {
 		if !postable {
@@ -923,13 +947,7 @@ func (m *Model) findingCardForDraft(c *ui.Context, draft store.Draft, f finding.
 		Children(func() {
 			if narrow {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					uiBadge(c, kindLabel, findingKindTone(f.Kind))
-					if f.Severity != "" {
-						ui.Text(c, m.severityText(f.Severity)).FontSize(12).Bold().TextColor(pal.TextMuted)
-					}
-					if folded {
-						uiBadge(c, m.Text("findingFolded"), toneNeutral)
-					}
+					badges()
 					title()
 				})
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
@@ -938,13 +956,7 @@ func (m *Model) findingCardForDraft(c *ui.Context, draft store.Draft, f finding.
 				})
 			} else {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					uiBadge(c, kindLabel, findingKindTone(f.Kind))
-					if f.Severity != "" {
-						ui.Text(c, m.severityText(f.Severity)).FontSize(12).Bold().TextColor(pal.TextMuted)
-					}
-					if folded {
-						uiBadge(c, m.Text("findingFolded"), toneNeutral)
-					}
+					badges()
 					title()
 					action()
 				})

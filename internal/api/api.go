@@ -212,6 +212,14 @@ func readDoctorRaw() ([]byte, bool, store.DoctorState, error) {
 
 func cloneMetrics(m Metrics) Metrics {
 	out := m
+	if m.RangeSince != nil {
+		s := *m.RangeSince
+		out.RangeSince = &s
+	}
+	if m.RangeUntil != nil {
+		u := *m.RangeUntil
+		out.RangeUntil = &u
+	}
 	out.ByModel = append([]ModelMetrics(nil), m.ByModel...)
 	out.ByRepo = append([]RepoMetrics(nil), m.ByRepo...)
 	out.Recent = append([]RunMetric(nil), m.Recent...)
@@ -1203,13 +1211,19 @@ func NewServer(b Backend) *Handler {
 	})
 
 	h.mux.HandleFunc("GET /api/metrics", func(w http.ResponseWriter, r *http.Request) {
+		rawRange := r.URL.Query().Get("range")
+		rangeName, since, until, ok := resolveMetricsWindow(rawRange, eng.Now())
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid metrics range %q", rawRange)})
+			return
+		}
 		snap := eng.Snapshot()
 		docRaw, docExists, doc, docErr := readDoctorRaw()
 		var docHash [32]byte
 		if docExists {
 			docHash = sha256.Sum256(docRaw)
 		}
-		if docErr == nil {
+		if docErr == nil && rangeName == MetricsRangeAll {
 			h.metricsCache.mu.Lock()
 			if h.metricsCache.valid && h.metricsCache.version == snap.Version && h.metricsCache.doctorExists == docExists && h.metricsCache.doctorHash == docHash {
 				etag := h.metricsCache.etag
@@ -1224,8 +1238,8 @@ func NewServer(b Backend) *Handler {
 			h.metricsCache.mu.Unlock()
 		}
 
-		computed := buildMetrics(eng.Attempts("", 0), snap, doc.Results, docErr)
-		if docErr == nil && computed.RunningJobs == 0 {
+		computed := buildMetricsForWindow(eng.Attempts("", 0), snap, doc.Results, docErr, rangeName, since, until)
+		if docErr == nil && rangeName == MetricsRangeAll && computed.RunningJobs == 0 {
 			etag := fmt.Sprintf(`"m-%d-%x"`, snap.Version, docHash[:8])
 			h.metricsCache.mu.Lock()
 			if !h.metricsCache.valid || snap.Version >= h.metricsCache.version {

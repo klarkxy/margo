@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
@@ -369,6 +370,13 @@ func (e *Engine) attemptsByDraftIDsLocked(ids []string) map[string]AttemptView {
 
 func (e *Engine) DraftMetaVersion() uint64 {
 	return e.draftMetaRev.Load()
+}
+
+func (e *Engine) Now() time.Time {
+	if e == nil || e.clock == nil {
+		return time.Now()
+	}
+	return e.clock.Now()
 }
 
 func (e *Engine) AttemptsByDraftIDs(ctx context.Context, ids []string) map[string]AttemptView {
