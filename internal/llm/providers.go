@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klarkxy/margo/internal/secret"
@@ -139,7 +140,64 @@ func ListProviderModels(ctx context.Context, provider Provider, refresh bool) ([
 	return listRemoteProviderModels(ctx, provider)
 }
 
-var listProviderModelsTimeout = 20 * time.Second
+var (
+	listProviderModelsTimeout = 20 * time.Second
+	remoteModelsCacheMu       sync.Mutex
+	remoteModelsCache         = map[string]remoteModelsCacheEntry{}
+)
+
+type remoteModelsCacheEntry struct {
+	fetchedAt time.Time
+	models    []ProviderModel
+}
+
+const remoteModelsCacheTTL = 10 * time.Minute
+
+type rawProviderModel struct {
+	ID               string `json:"id"`
+	ContextWindow    int    `json:"context_window"`
+	ContextLength    int    `json:"context_length"`
+	MaxContextLength int    `json:"max_context_length"`
+	InputTokenLimit  int    `json:"input_token_limit"`
+	ToolCall         *bool  `json:"tool_call,omitempty"`
+}
+
+func (m rawProviderModel) toProviderModel() ProviderModel {
+	cw := m.ContextWindow
+	if cw <= 0 {
+		cw = m.ContextLength
+	}
+	if cw <= 0 {
+		cw = m.MaxContextLength
+	}
+	if cw <= 0 {
+		cw = m.InputTokenLimit
+	}
+	return ProviderModel{
+		ID:            m.ID,
+		ContextWindow: cw,
+		ToolCall:      m.ToolCall,
+	}
+}
+
+func cachedRemoteProviderContextWindow(provider Provider, modelID string) int {
+	if provider.BaseURL == "" {
+		return 0
+	}
+	cacheKey := provider.Name + "|" + provider.BaseURL
+	remoteModelsCacheMu.Lock()
+	entry, ok := remoteModelsCache[cacheKey]
+	remoteModelsCacheMu.Unlock()
+	if !ok || time.Since(entry.fetchedAt) > remoteModelsCacheTTL {
+		return 0
+	}
+	for _, item := range entry.models {
+		if item.ID == modelID && item.ContextWindow > 0 {
+			return item.ContextWindow
+		}
+	}
+	return 0
+}
 
 func listRemoteProviderModels(ctx context.Context, provider Provider) ([]ProviderModel, error) {
 	if err := validateProviderCredentials(provider); err != nil {
@@ -186,7 +244,7 @@ func listRemoteProviderModels(ctx context.Context, provider Provider) ([]Provide
 		return nil, fmt.Errorf("list models: %w", httpErr)
 	}
 	var payload struct {
-		Data []ProviderModel `json:"data"`
+		Data []rawProviderModel `json:"data"`
 	}
 	const maxModelsResponseBytes = 8 << 20
 	lr := &io.LimitedReader{R: resp.Body, N: maxModelsResponseBytes + 1}
@@ -203,8 +261,16 @@ func listRemoteProviderModels(ctx context.Context, provider Provider) ([]Provide
 		return nil, err
 	}
 	out := make([]ProviderModel, len(payload.Data))
-	copy(out, payload.Data)
+	for i, item := range payload.Data {
+		out[i] = item.toProviderModel()
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	if provider.BaseURL != "" {
+		cacheKey := provider.Name + "|" + provider.BaseURL
+		remoteModelsCacheMu.Lock()
+		remoteModelsCache[cacheKey] = remoteModelsCacheEntry{fetchedAt: time.Now(), models: out}
+		remoteModelsCacheMu.Unlock()
+	}
 	return out, nil
 }
 
@@ -273,6 +339,8 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 			}
 			warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; context window unknown", err))
 		}
+	} else {
+		contextWindow = cachedRemoteProviderContextWindow(provider, modelID)
 	}
 	var results []store.DoctorResult
 	if protocol == "" {

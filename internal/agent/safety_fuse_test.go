@@ -188,4 +188,16 @@ func TestWindowSafetyFuseCountsNewToolOutputDeltaWithUsage(t *testing.T) {
 	if !strings.Contains(req2Last.Parts[0].ToolResult.Content, trimmedToolResultNotice) {
 		t.Fatalf("expected oversized tool result to be trimmed for wrap-up, got len=%d", len(req2Last.Parts[0].ToolResult.Content))
 	}
+	if streamer.requests[1].MaxTokens <= 0 || streamer.requests[1].Effort != "" {
+		t.Fatalf("expected bounded wrap-up MaxTokens and cleared Effort, got MaxTokens=%d Effort=%q", streamer.requests[1].MaxTokens, streamer.requests[1].Effort)
+	}
+	// Verify standard 128k / 200k windows keep input budget + wrap-up output strictly below hard window.
+	for _, win := range []int{128_000, 200_000} {
+		if maxInputBudget(win)+maxOutputTokenReserve >= win {
+			t.Fatalf("window=%d: maxInputBudget(%d) + maxOutputTokenReserve(%d) >= window", win, maxInputBudget(win), maxOutputTokenReserve)
+		}
+		if maxInputBudget(win)+wrapUpMaxTokens(win) >= win {
+			t.Fatalf("window=%d: maxInputBudget(%d) + wrapUpMaxTokens(%d) >= window", win, maxInputBudget(win), wrapUpMaxTokens(win))
+		}
+	}
 }

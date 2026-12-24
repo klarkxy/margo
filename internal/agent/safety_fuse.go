@@ -10,10 +10,12 @@ import (
 const (
 	windowSafetyFuseRatio = 0.90
 	// DefaultFallbackContextWindow provides a conservative safety-fuse ceiling
-	// when a non-Magpie provider omits model context window metadata.
+	// when a provider omits model context window metadata.
 	DefaultFallbackContextWindow = 128_000
 	maxOutputTokenReserve        = 25_600
+	outputReserveSafetyMargin    = 1_024
 	trimmedToolResultPreviewMax  = 256
+	trimmedToolResultMinTokens   = 32
 	trimmedToolResultNotice      = "\n...[truncated to fit context window for final summary]"
 )
 
@@ -82,18 +84,36 @@ func effectiveSafetyContextWindow(configured int) int {
 	return DefaultFallbackContextWindow
 }
 
-// maxInputBudget reserves output headroom (covering Anthropic default/high-effort
-// max_tokens up to 25,600) so a wrap-up turn stays below the hard context limit.
+// maxInputBudget reserves output headroom (always covering Anthropic
+// default/high-effort max_tokens up to 25,600 plus safety margin on standard
+// windows >= 64k) so a wrap-up turn stays below the hard context limit.
 func maxInputBudget(contextWindow int) int {
 	if contextWindow <= 0 {
 		return 0
 	}
-	reserve := min(contextWindow/8, maxOutputTokenReserve)
+	reserve := maxOutputTokenReserve + outputReserveSafetyMargin
+	if contextWindow < 64_000 {
+		reserve = max(contextWindow/8, 64)
+	}
 	budget := contextWindow - reserve
+	if budget < 1 {
+		budget = 1
+	}
 	if ratioCap := int(windowSafetyFuseRatio * float64(contextWindow)); ratioCap < budget {
 		return ratioCap
 	}
 	return budget
+}
+
+// wrapUpMaxTokens returns an explicit bounded output token limit for forced
+// context-window wrap-up turns so input + max_tokens cannot exceed the window.
+func wrapUpMaxTokens(contextWindow int) int {
+	win := effectiveSafetyContextWindow(contextWindow)
+	avail := win - maxInputBudget(win) - outputReserveSafetyMargin
+	if avail <= 0 {
+		avail = max(win/8, 256)
+	}
+	return min(avail, 16_384)
 }
 
 func checkWindowSafetyFuse(contextWindow, reportedPromptTokens int, system string, tools []llm.ToolDef, msgs []llm.Message, reportedMsgCount int) (int, bool) {
@@ -129,7 +149,7 @@ func trimToolResultsForWrapUp(messages []llm.Message, frozenEnd, excessTokens in
 				continue
 			}
 			tok := EstimateTextTokens(p.ToolResult.Content)
-			if tok > trimmedToolResultPreviewMax/2 {
+			if tok > trimmedToolResultMinTokens {
 				cands = append(cands, candidate{msgIdx: i, partIdx: j, tokens: tok})
 			}
 		}

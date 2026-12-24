@@ -224,8 +224,14 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached token limit without a final reply")
 		}
 		turnToolChoice := cfg.ToolChoice
+		turnEffort := cfg.Effort
+		turnMaxTokens := 0
 		if limitReminderActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns) {
 			turnToolChoice = llm.ToolChoiceNone
+		}
+		if stats.StopReason == StopReasonContextWindow {
+			turnEffort = ""
+			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)
 		}
 		req := llm.Request{
 			Model:       cfg.Model,
@@ -233,7 +239,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			Messages:    append([]llm.Message(nil), messages...),
 			Tools:       toolDefs(cfg.Tools),
 			ToolChoice:  turnToolChoice,
-			Effort:      cfg.Effort,
+			MaxTokens:   turnMaxTokens,
+			Effort:      turnEffort,
 			SessionID:   cfg.SessionID,
 			IdleTimeout: cfg.IdleTimeout,
 		}
@@ -452,17 +459,17 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				injectedCause = "search_checkpoint"
 			}
 		}
+		if contextNear {
+			maxIn := maxInputBudget(effectiveSafetyContextWindow(cfg.ContextWindow))
+			if estNextTokens > maxIn {
+				trimToolResultsForWrapUp(messages, frozenEnd, estNextTokens-maxIn+64)
+			}
+		}
 		if !limitReminderUsed && limitReason != StopReasonNone {
 			limitReminderUsed = true
 			stats.LimitReminderFired = true
 			stats.StopReason = limitReason
 			limitReminderActive = true
-			if contextNear {
-				maxIn := maxInputBudget(effectiveSafetyContextWindow(cfg.ContextWindow))
-				if estNextTokens > maxIn {
-					trimToolResultsForWrapUp(messages, frozenEnd, estNextTokens-maxIn+64)
-				}
-			}
 			appendInlineReminder(&messages, frozenEnd, "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for.")
 			if limitReason == StopReasonContextWindow {
 				injectedCause = "safety_fuse"
