@@ -170,8 +170,8 @@ func (e *Engine) deferAutoPost(pr *prState, attemptID, draftID, head string, tri
 
 func (e *Engine) queueDeferred(pr *prState, attemptID, draftID, head string, trigger policy.Trigger, pub state.Publication) {
 	reason := pub.Reason
-	if trigger != policy.TriggerWatch || !e.effectiveAutoPostForPR(pr) {
-		if trigger != policy.TriggerWatch {
+	if (trigger != policy.TriggerWatch && trigger != policy.TriggerBatchRetry) || !e.effectiveAutoPostForPR(pr) {
+		if trigger != policy.TriggerWatch && trigger != policy.TriggerBatchRetry {
 			reason = string(policy.ReasonManualRequest)
 		} else {
 			reason = ReasonAutoPostDisabled
@@ -253,9 +253,6 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 			continue
 		case draft.Status != store.DraftOpen:
 			e.abandonDeferred(pr, id, d, ReasonDraftHandled)
-			continue
-		case draft.IsIncomplete():
-			e.abandonDeferred(pr, id, d, ReasonDraftIncomplete)
 			continue
 		}
 		// An emergency stop or an account switch disables auto-post for
@@ -349,7 +346,9 @@ func (e *Engine) markObsoleteDraftStale(draftID, reason string) {
 	if draftID == "" || e.book == nil {
 		return
 	}
-	if reason != ReasonHeadChanged && reason != string(policy.ReasonClosed) && reason != ReasonRepoMoved {
+	switch reason {
+	case ReasonHeadChanged, string(policy.ReasonClosed), ReasonRepoMoved, ReasonCanceledHead:
+	default:
 		return
 	}
 	if err := e.book.MarkDraftStale(draftID); err != nil {
@@ -364,7 +363,7 @@ func (e *Engine) restoreDeferredPublications() {
 	for _, id := range e.order {
 		view := e.attempts[id]
 		if view == nil || view.Publish == nil || view.Publish.Status != PublicationDeferred ||
-			view.DraftID == "" || (view.Trigger != policy.TriggerWatch && view.Trigger != triggerRecheck) {
+			view.DraftID == "" || (view.Trigger != policy.TriggerWatch && view.Trigger != policy.TriggerBatchRetry && view.Trigger != triggerRecheck) {
 			continue
 		}
 		key, err := state.ParsePRKey(view.PR)

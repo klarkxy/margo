@@ -16,7 +16,7 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func TestTerminalAttemptFirstSeenAfterBaselineNotifies(t *testing.T) {
+func TestTerminalAttemptFirstSeenAfterBaselineStaysQuiet(t *testing.T) {
 	f := &fakeClient{status: api.Status{Language: "zh"}}
 	m := NewModel(f)
 	if _, err := m.Refresh(context.Background()); err != nil {
@@ -27,49 +27,8 @@ func TestTerminalAttemptFirstSeenAfterBaselineNotifies(t *testing.T) {
 	f.attempts = []engine.AttemptView{readyAttempt}
 	f.drafts = []store.Draft{draft("d1")}
 	events, err := m.Refresh(context.Background())
-	if err != nil || len(events) != 1 {
-		t.Fatalf("done events %#v %v", events, err)
-	}
-	if got, ok := events[0].(EventDraftReady); !ok || got.AttemptID != "a9" {
-		t.Fatalf("event %#v", events[0])
-	}
-
-	m = NewModel(f)
-	f.attempts = nil
-	_, _ = m.Refresh(context.Background())
-	f.attempts = []engine.AttemptView{testAttempt("a10", "o/r", 7, state.OutcomeFailed)}
-	f.attempts[0].Error = "boom"
-	events, _ = m.Refresh(context.Background())
-	if len(events) != 1 {
-		t.Fatalf("error events %#v", events)
-	}
-	if got, ok := events[0].(EventReviewError); !ok || got.AttemptID != "a10" {
-		t.Fatalf("event %#v", events[0])
-	}
-}
-
-func TestUniqueAttemptErrorsNotifyWithoutClearingDedupe(t *testing.T) {
-	f := &fakeClient{status: api.Status{Language: "zh"}, attempts: []engine.AttemptView{testRunningAttempt("a1", "o/r", 7)}}
-	m := NewModel(f)
-	_, _ = m.Refresh(context.Background())
-	f.attempts[0].Outcome = state.OutcomeFailed
-	f.attempts[0].FinishedAt = time.Now()
-	f.attempts[0].Error = "first"
-	events, _ := m.Refresh(context.Background())
-	if len(events) != 1 {
-		t.Fatalf("first error %#v", events)
-	}
-	f.attempts = []engine.AttemptView{testRunningAttempt("a2", "o/r", 7)}
-	_, _ = m.Refresh(context.Background())
-	f.attempts[0].Outcome = state.OutcomeFailed
-	f.attempts[0].FinishedAt = time.Now()
-	f.attempts[0].Error = "second"
-	events, _ = m.Refresh(context.Background())
-	if len(events) != 1 {
-		t.Fatalf("second error %#v", events)
-	}
-	if got := events[0].(EventReviewError).Error; got != "second" {
-		t.Fatalf("second error event %#v", events[0])
+	if err != nil || len(events) != 0 {
+		t.Fatalf("expected quiet refresh events, got %#v %v", events, err)
 	}
 }
 

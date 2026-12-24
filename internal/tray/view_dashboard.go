@@ -1,7 +1,6 @@
 package tray
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -97,16 +96,6 @@ func (m *Model) queuePRCardWithDrafts(c *ui.Context, view engine.PRView, canInsp
 			}
 		}
 	}
-	var actions func()
-	if state != "unknown" && prCanCancel(view) {
-		actions = func() {
-			if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
-				m.Run(func(ctx context.Context) error { return m.Cancel(ctx, view.Key.FullName(), view.Key.Number) })
-			}
-		}
-	} else if latest := queueLatest(view); state == "failed" && latest != nil && canRetryAttempt(*latest, view) {
-		actions = func() { m.queueRetryButtons(c, view.Key.FullName(), view.Key.Number, latest.ID) }
-	}
 	uiListRow(c, "qpr:"+key+":"+view.Head, rowState{
 		Selected: selected,
 		Busy:     state == "running",
@@ -116,7 +105,7 @@ func (m *Model) queuePRCardWithDrafts(c *ui.Context, view engine.PRView, canInsp
 			uiBadge(c, m.runStateLabel(state), queueTone(state))
 			ui.Text(c, key).FontSize(layoutMetaSize).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 		})
-	}, rest, actions)
+	}, rest, nil)
 }
 
 func (m *Model) queueRetryButtons(c *ui.Context, repo string, number int, id string) {

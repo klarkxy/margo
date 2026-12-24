@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
 	"os"
 	"os/exec"
@@ -15,7 +16,9 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 type contextLimitStreamer struct{}
@@ -398,5 +401,339 @@ func (s *scriptedStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq
 				return
 			}
 		}
+	}
+}
+
+func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.T) {
+	cpDir := t.TempDir()
+	input := truncationTestInput(t)
+	d1Calls := 0
+	d2Calls := 0
+	makeClient := func() *scriptedStreamer {
+		return &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			hasToolResult := false
+			isPlanner := false
+			isD1 := false
+			isD2 := false
+			for _, m := range req.Messages {
+				for _, p := range m.Parts {
+					if p.ToolResult != nil || strings.Contains(p.Text, "close to the limit") {
+						hasToolResult = true
+					}
+					if strings.Contains(p.Text, "plan the review") {
+						isPlanner = true
+					}
+					if strings.Contains(p.Text, "review direction 1") {
+						isD1 = true
+					}
+					if strings.Contains(p.Text, "review direction 2") {
+						isD2 = true
+					}
+				}
+			}
+			switch {
+			case isPlanner:
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":"ok"},"directions":[{"name":"dir-clean","focus":"a.go","questions":["ok?"]},{"name":"dir-truncated","focus":"a.go","questions":["ok?"]}]}`},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "end_turn"},
+				}, nil
+			case isD1 && !isD2:
+				d1Calls++
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: `{"findings":[{"kind":"bug","severity":"warning","path":"a.go","start_line":1,"end_line":1,"title":"clean bug","scenario":"real issue","evidence":[{"path":"a.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "end_turn"},
+				}, nil
+			case isD2:
+				d2Calls++
+				if !hasToolResult {
+					return []llm.Event{
+						{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "c1", Name: "read_file"}},
+						{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go"}`}},
+						{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+						{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950, Output: 20}},
+						{Kind: llm.EventDone, StopReason: "tool_use"},
+					}, nil
+				}
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: `{"findings":[{"kind":"bug","severity":"error","path":"a.go","start_line":1,"end_line":1,"title":"truncated bug","scenario":"half baked","evidence":[{"path":"a.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "end_turn"},
+				}, nil
+			default:
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: "Survey summary."},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "end_turn"},
+				}, nil
+			}
+		}}
+	}
+
+	// Attempt 1 with RetryIncomplete=true: dir-truncated triggers IncompleteRetryableError,
+	// while dir-clean is checkpointed.
+	_, err := Run(context.Background(), Options{
+		Input:           input,
+		Client:          makeClient(),
+		Model:           "fake",
+		Plan:            "survey",
+		Language:        "en",
+		ContextWindow:   1000,
+		Checkpoints:     NewCheckpointStore(cpDir),
+		RetryIncomplete: true,
+	})
+	var incErr *IncompleteRetryableError
+	if !errors.As(err, &incErr) {
+		t.Fatalf("attempt 1 err = %v, want *IncompleteRetryableError", err)
+	}
+	if d1Calls != 1 || d2Calls == 0 {
+		t.Fatalf("attempt 1 calls: d1=%d d2=%d", d1Calls, d2Calls)
+	}
+
+	// Final attempt with RetryIncomplete=false: dir-clean is reused from checkpoint (d1Calls stays 1),
+	// dir-truncated runs again, still hits budget limit, and is dropped cleanly without polluting findings.
+	d2Before := d2Calls
+	res, err := Run(context.Background(), Options{
+		Input:           input,
+		Client:          makeClient(),
+		Model:           "fake",
+		Plan:            "survey",
+		Language:        "en",
+		ContextWindow:   1000,
+		Checkpoints:     NewCheckpointStore(cpDir),
+		RetryIncomplete: false,
+	})
+	if err != nil {
+		t.Fatalf("final attempt err = %v, want nil", err)
+	}
+	if d1Calls != 1 {
+		t.Fatalf("expected dir-clean to be reused from checkpoint, got d1Calls=%d", d1Calls)
+	}
+	if d2Calls <= d2Before {
+		t.Fatalf("expected dir-truncated to re-run on retry, d2Calls=%d before=%d", d2Calls, d2Before)
+	}
+	if len(res.Findings) != 1 || res.Findings[0].Title != "clean bug" {
+		t.Fatalf("expected truncated direction findings to be dropped and clean findings kept, got %+v", res.Findings)
+	}
+	if len(res.IncompleteDirections) != 1 || res.IncompleteDirections[0] != "2. dir-truncated" {
+		t.Fatalf("expected dropped truncated direction in IncompleteDirections, got %+v", res.IncompleteDirections)
+	}
+
+	// Verify that a truncated direction clears its stale turn checkpoint so a
+	// subsequent retry (RetryIncomplete=true) that finishes cleanly is accepted.
+	cpDirRecover := t.TempDir()
+	truncateD2 := true
+	d1RecoverCalls, d2RecoverCalls := 0, 0
+	makeRecoverClient := func() *scriptedStreamer {
+		return &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			hasToolResult := false
+			isPlanner := false
+			isD1 := false
+			isD2 := false
+			for _, m := range req.Messages {
+				for _, p := range m.Parts {
+					if p.ToolResult != nil || strings.Contains(p.Text, "close to the limit") {
+						hasToolResult = true
+					}
+					if strings.Contains(p.Text, "plan the review") {
+						isPlanner = true
+					}
+					if strings.Contains(p.Text, "review direction 1") {
+						isD1 = true
+					}
+					if strings.Contains(p.Text, "review direction 2") {
+						isD2 = true
+					}
+				}
+			}
+			switch {
+			case isPlanner:
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":"ok"},"directions":[{"name":"dir-clean","focus":"a.go","questions":["ok?"]},{"name":"dir-flaky","focus":"a.go","questions":["ok?"]}]}`},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "end_turn"},
+				}, nil
+			case isD1 && !isD2:
+				d1RecoverCalls++
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: `{"findings":[{"kind":"bug","severity":"error","path":"a.go","start_line":1,"end_line":1,"title":"clean bug","scenario":"real","evidence":[{"path":"a.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "end_turn"},
+				}, nil
+			case isD2:
+				d2RecoverCalls++
+				if truncateD2 && !hasToolResult {
+					return []llm.Event{
+						{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "c1", Name: "read_file"}},
+						{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go"}`}},
+						{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+						{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950, Output: 20}},
+						{Kind: llm.EventDone, StopReason: "tool_use"},
+					}, nil
+				}
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: `{"findings":[{"kind":"security","severity":"warning","path":"a.go","start_line":1,"end_line":1,"title":"recovered bug","scenario":"recovered cleanly","evidence":[{"path":"a.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "end_turn"},
+				}, nil
+			default:
+				return []llm.Event{
+					{Kind: llm.EventTextDelta, Text: "Survey summary."},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+					{Kind: llm.EventDone, StopReason: "end_turn"},
+				}, nil
+			}
+		}}
+	}
+	if _, err := Run(context.Background(), Options{
+		Input:           input,
+		Client:          makeRecoverClient(),
+		Model:           "fake",
+		Plan:            "survey",
+		Language:        "en",
+		ContextWindow:   1000,
+		Checkpoints:     NewCheckpointStore(cpDirRecover),
+		RetryIncomplete: true,
+	}); !errors.As(err, &incErr) {
+		t.Fatalf("recovery attempt 1 err = %v, want *IncompleteRetryableError", err)
+	}
+	truncateD2 = false
+	recovered, err := Run(context.Background(), Options{
+		Input:           input,
+		Client:          makeRecoverClient(),
+		Model:           "fake",
+		Plan:            "survey",
+		Language:        "en",
+		ContextWindow:   1000,
+		Checkpoints:     NewCheckpointStore(cpDirRecover),
+		RetryIncomplete: true,
+	})
+	if err != nil {
+		t.Fatalf("recovery attempt 2 err = %v, want clean completion", err)
+	}
+	if d1RecoverCalls != 1 || d2RecoverCalls < 2 {
+		t.Fatalf("expected d1 reused and d2 retried cleanly: d1=%d d2=%d", d1RecoverCalls, d2RecoverCalls)
+	}
+	if len(recovered.Findings) != 2 {
+		t.Fatalf("expected both clean and recovered findings, got %+v", recovered.Findings)
+	}
+
+	// Verify that when EVERY direction truncates on the final attempt (0 surviving directions),
+	// Run returns an error instead of producing a bogus 0-finding approved draft.
+	allTruncClient := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+		hasToolResult := false
+		isPlanner := false
+		isD1 := false
+		for _, m := range req.Messages {
+			for _, p := range m.Parts {
+				if p.ToolResult != nil || strings.Contains(p.Text, "close to the limit") {
+					hasToolResult = true
+				}
+				if strings.Contains(p.Text, "plan the review") {
+					isPlanner = true
+				}
+				if strings.Contains(p.Text, "review direction 1") {
+					isD1 = true
+				}
+			}
+		}
+		switch {
+		case isPlanner:
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":"ok"},"directions":[{"name":"only-dir","focus":"a.go","questions":["ok?"]}]}`},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		case isD1:
+			if !hasToolResult {
+				return []llm.Event{
+					{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "c1", Name: "read_file"}},
+					{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go"}`}},
+					{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950, Output: 20}},
+					{Kind: llm.EventDone, StopReason: "tool_use"},
+				}, nil
+			}
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: `{"findings":[]}`},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		default:
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: "Survey summary."},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		}
+	}}
+	// Verify that when EVERY direction truncates on the final attempt (0 surviving directions),
+	// findings are dropped and CoverageFailed prevents a bogus approved verdict.
+	allTruncRes, err := Run(context.Background(), Options{
+		Input:           input,
+		Client:          allTruncClient,
+		Model:           "fake",
+		Plan:            "survey",
+		Language:        "en",
+		ContextWindow:   1000,
+		RetryIncomplete: false,
+	})
+	if err != nil {
+		t.Fatalf("all-truncated final attempt err = %v, want nil with CoverageFailed", err)
+	}
+	if allTruncRes.Coverage == nil || allTruncRes.Coverage.Status != store.CoverageFailed {
+		t.Fatalf("all-truncated coverage = %+v, want CoverageFailed", allTruncRes.Coverage)
+	}
+	if got := sink.Verdict(store.Draft{Coverage: allTruncRes.Coverage, Findings: allTruncRes.Findings}, nil); got != sink.VerdictNeedsDecision {
+		t.Fatalf("all-truncated verdict = %q, want %q", got, sink.VerdictNeedsDecision)
+	}
+
+	// Verify that a single-direction plan failing with a format error still returns
+	// *IncompleteRetryableError when RetryIncomplete=true instead of short-circuiting
+	// on everyReviewerFailedError.
+	singleFormatFailClient := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+		isPlanner, isD1 := false, false
+		for _, m := range req.Messages {
+			for _, p := range m.Parts {
+				if strings.Contains(p.Text, "plan the review") {
+					isPlanner = true
+				}
+				if strings.Contains(p.Text, "review direction 1") {
+					isD1 = true
+				}
+			}
+		}
+		switch {
+		case isPlanner:
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":"ok"},"directions":[{"name":"only-dir","focus":"a.go","questions":["ok?"]}]}`},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		case isD1:
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: `not valid json at all`},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		default:
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: "Survey summary."},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		}
+	}}
+	_, err = Run(context.Background(), Options{
+		Input:           input,
+		Client:          singleFormatFailClient,
+		Model:           "fake",
+		Plan:            "survey",
+		Language:        "en",
+		RetryIncomplete: true,
+	})
+	if !errors.As(err, &incErr) {
+		t.Fatalf("single-direction format error with RetryIncomplete=true: err = %v, want *IncompleteRetryableError", err)
 	}
 }

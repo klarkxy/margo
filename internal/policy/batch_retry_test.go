@@ -1,9 +1,12 @@
 package policy
 
 import (
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/state"
 )
 
@@ -14,8 +17,10 @@ func TestBatchRetryLimits(t *testing.T) {
 	if d.Action != ActionRun || d.Head != "abc" || d.Params.Fresh || d.Trigger != TriggerBatchRetry {
 		t.Fatal(d)
 	}
-	if ok, _ := ShouldAutoPost(in, d.Trigger); ok {
-		t.Fatal("batch retry may publish")
+	watchIn := baseInput()
+	watchIn.AutoPost = true
+	if ok, reason := ShouldAutoPost(watchIn, d.Trigger); !ok {
+		t.Fatalf("batch retry should honor auto-post when eligible, got ok=%v reason=%q", ok, reason)
 	}
 	for _, tc := range []struct {
 		reason Reason
@@ -116,5 +121,37 @@ func TestBatchTerminalEvidence(t *testing.T) {
 		if d := Decide(in); d.Reason != ReasonFailed || d.FailedAttemptID != tc.want {
 			t.Fatalf("%+v: %+v", tc, d)
 		}
+	}
+}
+
+func TestIncompleteRetryableErrorClassificationAndBreakerIsolation(t *testing.T) {
+	truncErr := &review.IncompleteRetryableError{
+		FailedAgents: []string{"reviewer-d2"},
+		Cause:        errors.New("reviewer reached turn limit"),
+	}
+	if got := ClassifyError(truncErr); got != ErrClassIncompleteRetry {
+		t.Fatalf("ClassifyError(turn limit) = %q, want %q", got, ErrClassIncompleteRetry)
+	}
+	if !Transient(ErrClassIncompleteRetry) {
+		t.Fatal("ErrClassIncompleteRetry must be transient so analyzeSequence retries it")
+	}
+	if TripsBreaker(ErrClassIncompleteRetry) {
+		t.Fatal("ErrClassIncompleteRetry must not trip the shared endpoint breaker")
+	}
+	b := NewBreaker()
+	now := time.Now()
+	for range 5 {
+		b.Record(ErrClassIncompleteRetry, now)
+	}
+	if b.open {
+		t.Fatal("task-level incomplete retries must not open the endpoint circuit breaker")
+	}
+
+	rejectedErr := &review.IncompleteRetryableError{
+		FailedAgents: []string{"reviewer-d1"},
+		Cause:        &llm.HTTPError{StatusCode: 400},
+	}
+	if got := ClassifyError(rejectedErr); got != ErrClassProviderRejected {
+		t.Fatalf("ClassifyError(HTTP 400 incomplete) = %q, want %q", got, ErrClassProviderRejected)
 	}
 }

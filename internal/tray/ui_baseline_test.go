@@ -355,82 +355,48 @@ func TestUIBaselineFixtures(t *testing.T) {
 		if len(d.Findings) != 3 {
 			t.Fatalf("review sample has %d findings, want 3", len(d.Findings))
 		}
-		if kept, total := m.postableCounts(d); kept != 2 || total != 2 {
-			t.Fatalf("publishable findings = %d of %d, want 2 of 2", kept, total)
-		}
-		published := fmt.Sprintf(m.Text("draftWillPublish"), 2, 2)
 		wide := baselineSizes[0]
-		v := baselineFrame(t, m, "zh", "review", wide, func(v *ui.Tester) bool { return v.HasText(published) })
-		// The split layout keeps the list beside the detail.
-		visibleLabel(t, v, prRef(baselineRepo, 151), float32(wide.w), float32(wide.h))
-		visibleLabel(t, v, m.Text("draftPreviewPublish"), float32(wide.w), float32(wide.h))
+
+		// Default page is Overview: read-only status summary without publish/discard controls.
+		ov := baselineFrame(t, m, "zh", "overview", wide, func(v *ui.Tester) bool { return v.HasText(m.Text("ovRecentRuns")) })
+		if ov.HasText(m.Text("draftPreviewPublish")) || ov.HasText(m.Text("discardDraft")) {
+			t.Fatalf("overview exposed publish/discard controls: %q", ov.Texts())
+		}
+
+		// Navigating to the PR opens its read-only detail inside Runs.
+		m.JumpToPR(baselineRepo, 154)
+		v := baselineFrame(t, m, "zh", "review", wide, func(v *ui.Tester) bool {
+			return v.HasText(fmt.Sprintf("%s 3", m.Text("resultsTab")))
+		})
 		if !v.HasText(m.Text("localOnly")) || !v.HasText(fmt.Sprintf("%s 3", m.Text("resultsTab"))) {
 			t.Fatalf("detail lost the three findings or the local-only marker: %q", v.Texts())
 		}
+		if v.HasText(m.Text("draftPreviewPublish")) || v.HasText(m.Text("discardDraft")) {
+			t.Fatalf("read-only PR detail exposed publish/discard actions: %q", v.Texts())
+		}
 
-		// Switching to history hides the draft actions; returning restores them.
+		// Switching between findings and history tabs stays read-only.
 		if err := v.Click(fmt.Sprintf("%s 1", m.Text("historyTab"))); err != nil {
 			t.Fatal(err)
 		}
-		baselineSettle(t, m, v, func(v *ui.Tester) bool { return m.historyDraft == d.ID && !v.HasText(m.Text("draftPreviewPublish")) })
+		baselineSettle(t, m, v, func(v *ui.Tester) bool { return m.historyDraft == d.ID })
 		if m.historyDraft != d.ID || v.HasText(m.Text("draftPreviewPublish")) || v.HasText(m.Text("discardDraft")) {
 			t.Fatalf("history exposed draft actions: %q", v.Texts())
 		}
 		if err := v.Click(fmt.Sprintf("%s 3", m.Text("resultsTab"))); err != nil {
 			t.Fatal(err)
 		}
-		baselineSettle(t, m, v, func(v *ui.Tester) bool { return v.HasText(published) })
-		if !v.HasText(published) || !v.HasText(m.Text("discardDraft")) {
-			t.Fatalf("returning from history lost the draft actions: %q", v.Texts())
+		baselineSettle(t, m, v, func(v *ui.Tester) bool { return m.historyDraft == "" })
+		if v.HasText(m.Text("draftPreviewPublish")) || v.HasText(m.Text("discardDraft")) {
+			t.Fatalf("returning from history exposed draft actions: %q", v.Texts())
 		}
 
-		// The publish preview opens on demand and never writes.
-		if err := v.Click(m.Text("draftPreviewPublish")); err != nil {
-			t.Fatal(err)
-		}
-		baselineSettle(t, m, v, func(v *ui.Tester) bool {
-			return v.HasText(m.Text("confirmPublish")) && v.HasText("preview")
-		})
-		visibleLabel(t, v, m.Text("confirmPublish"), float32(wide.w), float32(wide.h))
-		visibleLabel(t, v, m.Text("cancel"), float32(wide.w), float32(wide.h))
-		baselineShot(t, fmt.Sprintf("baseline-review-publish-zh-%dx%d", wide.w, wide.h), v)
-		if err := v.Click(m.Text("cancel")); err != nil {
-			t.Fatal(err)
-		}
-		baselineSettle(t, m, v, func(v *ui.Tester) bool { return !v.HasText(m.Text("confirmPublish")) })
-		if m.publishState() != nil {
-			t.Fatal("cancel left the publish dialog open")
-		}
-
-		// A compact window shows list and detail one at a time.
-		detail := baselineSizes[1]
-		compact := baselineFrame(t, m, "zh", "review", detail, nil)
-		if compact.HasText(m.Text("backToList")) {
-			t.Fatalf("compact window opened on the detail: %q", compact.Texts())
-		}
-		if err := compact.Click(d.Title); err != nil {
-			t.Fatal(err)
-		}
-		baselineSettle(t, m, compact, func(v *ui.Tester) bool {
-			return v.HasText(m.Text("backToList")) && v.HasText(published)
-		})
-		visibleLabel(t, compact, m.Text("backToList"), float32(detail.w), float32(detail.h))
-		visibleLabel(t, compact, m.Text("draftPreviewPublish"), float32(detail.w), float32(detail.h))
-		baselineNoOverflow(t, compact, detail)
-		baselineShot(t, fmt.Sprintf("baseline-review-detail-zh-%dx%d", detail.w, detail.h), compact)
-		if err := compact.Click(m.Text("backToList")); err != nil {
-			t.Fatal(err)
-		}
-		baselineSettle(t, m, compact, func(v *ui.Tester) bool { return !v.HasText(m.Text("backToList")) })
-		if m.compactDetail || compact.HasText(m.Text("backToList")) {
-			t.Fatalf("back to list did not return to the list: %q", compact.Texts())
-		}
-
-		list := baselineSizes[2]
-		narrow := baselineFrame(t, m, "zh", "review", list, nil)
-		visibleLabel(t, narrow, prRef(baselineRepo, 154), float32(list.w), float32(list.h))
-		if narrow.HasText(m.Text("backToList")) || narrow.HasText(m.Text("draftPreviewPublish")) {
-			t.Fatalf("narrow window showed detail controls in the list: %q", narrow.Texts())
+		// Compact and narrow widths render cleanly without overflow.
+		for _, size := range baselineSizes[1:] {
+			compact := baselineFrame(t, m, "zh", "review-detail", size, nil)
+			if compact.HasText(m.Text("draftPreviewPublish")) || compact.HasText(m.Text("discardDraft")) {
+				t.Fatalf("%dx%d showed publish/discard controls: %q", size.w, size.h, compact.Texts())
+			}
 		}
 
 		f.mu.Lock()
@@ -442,26 +408,11 @@ func TestUIBaselineFixtures(t *testing.T) {
 
 	t.Run("unconfirmed-publish", func(t *testing.T) {
 		m, f := baselineReceipt(t, "zh")
+		m.JumpToPR(baselineRepo, 155)
 		wide := baselineSizes[0]
 		v := baselineFrame(t, m, "zh", "receipt", wide, func(v *ui.Tester) bool { return v.HasText(m.Text("reconciliationPending")) })
-		if _, ok := v.AccessByRole(ui.RoleButton, m.Text("reconcileDraft")); !ok {
-			t.Fatalf("unconfirmed publish has no reconciliation action: %q", v.Texts())
-		}
-		if err := v.Click(m.Text("reconcileDraft")); err != nil {
-			t.Fatal(err)
-		}
-		baselineSettle(t, m, v, func(v *ui.Tester) bool {
-			return v.HasText(m.Text("publishReconcileHint")) && v.HasText(m.Text("previousSubmissionContent")) && v.HasText(m.Text("cancel"))
-		})
-		if !v.HasText(m.Text("reconcileDraft")) || !v.HasText(m.Text("cancel")) {
-			t.Fatalf("reconciliation dialog lost its actions: %q", v.Texts())
-		}
-		if err := v.Click(m.Text("cancel")); err != nil {
-			t.Fatal(err)
-		}
-		baselineSettle(t, m, v, func(v *ui.Tester) bool { return !v.HasText(m.Text("cancel")) })
-		if m.publishState() != nil {
-			t.Fatal("cancel left the reconciliation dialog open")
+		if _, ok := v.AccessByRole(ui.RoleButton, m.Text("reconcileDraft")); ok {
+			t.Fatalf("unconfirmed publish unexpectedly exposed manual reconciliation action: %q", v.Texts())
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -526,25 +477,15 @@ func TestUIBaselineFixtures(t *testing.T) {
 		for _, lang := range baselineLanguages {
 			long := baselineLongText[lang]
 			m, _ := baselineReview(t, lang)
-			published := fmt.Sprintf(m.Text("draftWillPublish"), 2, 2)
+			m.JumpToPR(baselineRepo, 154)
 			for _, size := range baselineSizes {
-				m.compactDetail = size.name == "detail"
-				want := func(v *ui.Tester) bool { return v.HasText(prRef(baselineRepo, 151)) }
-				if size.name != "list" {
-					want = func(v *ui.Tester) bool { return v.HasText(published) }
-				}
+				want := func(v *ui.Tester) bool { return v.HasText(baselineHead(long.title)) }
 				v := baselineFrame(t, m, lang, "long-text", size, want)
 				if !v.HasText(baselineHead(long.title)) {
 					t.Fatalf("%s %dx%d lost the long title: %q", lang, size.w, size.h, v.Texts())
 				}
-				switch size.name {
-				case "wide", "detail":
-					visibleLabel(t, v, m.Text("draftPreviewPublish"), float32(size.w), float32(size.h))
-					if !v.HasText(baselineHead(long.summary)) || !v.HasText(baselineHead(long.direction)) {
-						t.Fatalf("%s %dx%d lost the long assessment: %q", lang, size.w, size.h, v.Texts())
-					}
-				default:
-					visibleLabel(t, v, prRef(baselineRepo, 154), float32(size.w), float32(size.h))
+				if !v.HasText(baselineHead(long.summary)) || !v.HasText(baselineHead(long.direction)) {
+					t.Fatalf("%s %dx%d lost the long assessment: %q", lang, size.w, size.h, v.Texts())
 				}
 			}
 		}
@@ -553,13 +494,12 @@ func TestUIBaselineFixtures(t *testing.T) {
 	t.Run("theme", func(t *testing.T) {
 		m, _ := baselineReview(t, "zh")
 		wide := baselineSizes[0]
-		published := fmt.Sprintf(m.Text("draftWillPublish"), 2, 2)
 		var palettes []palette
 		var texts [][]string
 		for _, dark := range []bool{false, true} {
 			var got palette
 			v := ui.NewTesterWith(func(c *ui.Context) { m.View(c); got = pal(c) }, wide.w, wide.h, ui.TesterOptions{Dark: dark})
-			baselineSettle(t, m, v, func(v *ui.Tester) bool { return v.HasText(published) })
+			baselineSettle(t, m, v, func(v *ui.Tester) bool { return v.HasText(m.Text("ovRecentRuns")) })
 			palettes = append(palettes, got)
 			texts = append(texts, v.Texts())
 			name := "light"

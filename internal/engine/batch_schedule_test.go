@@ -34,19 +34,22 @@ func TestBatchRetryPacesPendingPreflights(t *testing.T) {
 			t.Fatalf("unexpected batch attempt %+v", a)
 		}
 		v := q.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", a.PR.Repo, a.PR.Number, "abc")})
-		if v.DraftID == "" || v.Publish != nil {
-			t.Fatalf("expected private draft: %+v", v)
+		if v.DraftID == "" {
+			t.Fatalf("expected draft: %+v", v)
+		}
+		select {
+		case id := <-q.publisher.posts:
+			if id != v.DraftID {
+				t.Fatalf("published %q, want %q", id, v.DraftID)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("expected auto-post for batch retry %s", v.DraftID)
 		}
 		q.advance(5*time.Second - time.Millisecond)
 		if got := q.recovered.Load(); got != int32(n) {
 			t.Fatalf("after %d starts got %d detail reads", n, got)
 		}
 		q.advance(time.Millisecond)
-	}
-	select {
-	case id := <-q.publisher.posts:
-		t.Fatalf("published %s", id)
-	default:
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/providerurl"
@@ -45,6 +46,7 @@ type configForm struct {
 	WatchOwners            string
 	WatchDebounce          string
 	WatchTimeout           string
+	WatchMaxRetries        string
 	WatchAutoPost          bool
 	WatchWaitForChecks     bool
 	LimitPerHour           string
@@ -217,6 +219,7 @@ func newConfigForm(cfg store.Config) configForm {
 		WatchOwners:          strings.Join(cfg.Watch.Owners, ", "),
 		WatchDebounce:        cfg.Watch.Debounce,
 		WatchTimeout:         cfg.Watch.JobTimeout,
+		WatchMaxRetries:      optIntPtrToStr(cfg.Watch.MaxRetries),
 		WatchAutoPost:        cfg.Watch.AutoPost,
 		WatchWaitForChecks:   cfg.Watch.WaitForChecks == nil || *cfg.Watch.WaitForChecks,
 		LimitPerHour:         intToStr(cfg.Watch.Limits.PerHour),
@@ -250,6 +253,13 @@ func intToStr(n int) string {
 		return ""
 	}
 	return strconv.Itoa(n)
+}
+
+func optIntPtrToStr(p *int) string {
+	if p == nil {
+		return ""
+	}
+	return strconv.Itoa(*p)
 }
 
 func formatEditableTokenBudget(n int64) string {
@@ -428,6 +438,15 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Watch.Owners = owners
 	cfg.Watch.Debounce = draftText(base.Watch.Debounce, f.WatchDebounce)
 	cfg.Watch.JobTimeout = draftText(base.Watch.JobTimeout, f.WatchTimeout)
+	if rawRetries := strings.TrimSpace(f.WatchMaxRetries); rawRetries != "" {
+		retries, err := parseOptInt(rawRetries, "watch.max_retries")
+		if err != nil {
+			return store.Config{}, err
+		}
+		cfg.Watch.MaxRetries = &retries
+	} else {
+		cfg.Watch.MaxRetries = nil
+	}
 	cfg.Watch.AutoPost = f.WatchAutoPost
 	if base.Watch.WaitForChecks != nil || !f.WatchWaitForChecks {
 		wait := f.WatchWaitForChecks
@@ -701,9 +720,11 @@ func (m *Model) SetWBMode(mode int) {
 func (m *Model) JumpToPR(repo string, number int) {
 	m.Select(repo, number)
 	m.mu.Lock()
-	m.activePage = PageWorkbench
-	m.wbMode = wbModePRs
-	m.searchQuery, m.filterTab = "", 0
+	m.activePage = PageRuns
+	m.runsTab = runsQueue
+	m.queueFilter = queueFilterAll
+	m.selectedAttempt = engine.AttemptView{}
+	m.runsPRTarget = &notificationDetail{repo: strings.ToLower(repo), number: number}
 	m.compactDetail = true
 	m.setManualReviewOpen(false)
 	m.mu.Unlock()

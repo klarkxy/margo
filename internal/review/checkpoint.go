@@ -645,6 +645,25 @@ func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candid
 	c.persist(seq)
 }
 
+func (c *checkpointCoordinator) clearInProgressAgent(agentName string) {
+	if c == nil || agentName == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	if _, ok := c.cp.InProgressAgents[agentName]; !ok {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.cp.InProgressAgents, agentName)
+	seq := c.markDirtyLocked()
+	c.mu.Unlock()
+	c.persist(seq)
+}
+
 func (c *checkpointCoordinator) recheckState() ([]finding.Recheck, AgentReport, bool) {
 	if c == nil {
 		return nil, AgentReport{}, false

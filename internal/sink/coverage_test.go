@@ -64,7 +64,7 @@ func TestCoverageInJSONMarkdownAndTerminal(t *testing.T) {
 	}
 }
 
-func TestGitHubReviewAndVerdictReflectCoverageSummary(t *testing.T) {
+func TestGitHubReviewAndVerdictOmitInternalCoverageSummary(t *testing.T) {
 	partialDraft := store.Draft{
 		Owner:    "o",
 		Repo:     "r",
@@ -86,59 +86,39 @@ func TestGitHubReviewAndVerdictReflectCoverageSummary(t *testing.T) {
 		},
 	}
 
-	if got := Verdict(partialDraft, nil); got != VerdictNeedsDecision {
-		t.Fatalf("Verdict(partialDraft) = %q, want %q", got, VerdictNeedsDecision)
+	if got := Verdict(partialDraft, nil); got != VerdictApproved {
+		t.Fatalf("Verdict(partialDraft) = %q, want %q", got, VerdictApproved)
+	}
+	failedCovDraft := partialDraft
+	failedCov := *partialDraft.Coverage
+	failedCov.Status = store.CoverageFailed
+	failedCov.CompletedFiles = 0
+	failedCovDraft.Coverage = &failedCov
+	if got := Verdict(failedCovDraft, nil); got != VerdictNeedsDecision {
+		t.Fatalf("Verdict(failedCovDraft) = %q, want %q", got, VerdictNeedsDecision)
 	}
 
 	body, _, _, _ := GitHubReview(partialDraft, nil, nil)
-	for _, want := range []string{"Review: needs-decision", "Coverage: `partial` (2/3 files)", "## Unreviewed files", "`internal/slow.go` (`timeout`)"} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("GitHubReview body missing %q:\n%s", want, body)
-		}
+	if !strings.Contains(body, "Review: approved") {
+		t.Fatalf("GitHubReview body missing approved verdict:\n%s", body)
 	}
-	if strings.Contains(body, "id_rsa") {
-		t.Fatalf("sensitive path leaked into GitHubReview body:\n%s", body)
+	for _, forbidden := range []string{"Coverage:", "## Unreviewed files", "internal/slow.go", "id_rsa", "timeout", "Margo", "claude-sonnet-4-5"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("GitHubReview body leaked %q:\n%s", forbidden, body)
+		}
 	}
 
 	zhDraft := partialDraft
 	zhDraft.Language = "zh"
 	zhBody, _, _, _ := GitHubReview(zhDraft, nil, nil)
-	for _, want := range []string{"审查覆盖率: `部分完成` (2/3 个文件)", "## 未完整审查的文件", "`internal/slow.go` (`timeout`)"} {
-		if !strings.Contains(zhBody, want) {
-			t.Fatalf("zh GitHubReview body missing %q:\n%s", want, zhBody)
+	for _, forbidden := range []string{"审查覆盖率", "未完整审查的文件", "internal/slow.go", "Margo"} {
+		if strings.Contains(zhBody, forbidden) {
+			t.Fatalf("zh GitHubReview body leaked %q:\n%s", forbidden, zhBody)
 		}
-	}
-
-	completeDraft := store.Draft{
-		Owner:    "o",
-		Repo:     "r",
-		Number:   42,
-		HeadSHA:  "abcdef1234567",
-		Model:    "claude-sonnet-4-5",
-		Language: "en",
-		Coverage: &store.CoverageSummary{
-			Status:         store.CoverageComplete,
-			Mode:           "groups",
-			SelectedFiles:  2,
-			CompletedFiles: 2,
-		},
-	}
-	if got := Verdict(completeDraft, nil); got != VerdictApproved {
-		t.Fatalf("Verdict(completeDraft) = %q, want %q", got, VerdictApproved)
-	}
-	completeBody, _, _, _ := GitHubReview(completeDraft, nil, nil)
-	if !strings.Contains(completeBody, "Coverage: `complete` (2/2 files)") {
-		t.Fatalf("complete GitHubReview missing coverage line:\n%s", completeBody)
-	}
-	if strings.Contains(completeBody, "## Unreviewed files") {
-		t.Fatalf("complete GitHubReview should not include Unreviewed files section:\n%s", completeBody)
 	}
 }
 
-func TestSinkDeduplicatesExcludedAndUnifiesCoverageDirections(t *testing.T) {
-	// Finding #14: Coverage.IncompleteDirections populated while legacy IncompleteDirections is empty,
-	// with no UnreviewedFiles and no RunFailure -> must NOT render empty "## Unreviewed files" heading,
-	// and MUST render "## Incomplete directions" and VerdictNeedsDecision.
+func TestSinkKeepsLocalCoverageAndHidesItFromGitHubReview(t *testing.T) {
 	surveyOnlyCov := &store.CoverageSummary{
 		Status:               store.CoveragePartial,
 		Mode:                 "survey",
@@ -158,15 +138,14 @@ func TestSinkDeduplicatesExcludedAndUnifiesCoverageDirections(t *testing.T) {
 		Language: "en",
 		Coverage: surveyOnlyCov,
 	}
-	if got := Verdict(d, nil); got != VerdictNeedsDecision {
-		t.Fatalf("Verdict = %q, want needs-decision", got)
+	if got := Verdict(d, nil); got != VerdictApproved {
+		t.Fatalf("Verdict = %q, want approved", got)
 	}
 	body, _, _, _ := GitHubReview(d, nil, nil)
-	if strings.Contains(body, "## Unreviewed files") {
-		t.Fatalf("must not render empty Unreviewed files heading:\n%s", body)
-	}
-	if !strings.Contains(body, "## Incomplete directions") || !strings.Contains(body, "- 2. concurrency") {
-		t.Fatalf("missing unified Incomplete directions in GitHubReview:\n%s", body)
+	for _, forbidden := range []string{"## Unreviewed files", "## Incomplete directions", "2. concurrency", "Coverage:", "gpt-5", "Margo"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("GitHubReview leaked %q:\n%s", forbidden, body)
+		}
 	}
 	md := Markdown(nil, Metadata{Model: "gpt-5", Coverage: surveyOnlyCov})
 	if !strings.Contains(md, "## Incomplete directions") || !strings.Contains(md, "- 2. concurrency") {
@@ -177,8 +156,7 @@ func TestSinkDeduplicatesExcludedAndUnifiesCoverageDirections(t *testing.T) {
 		t.Fatalf("missing Incomplete directions in CoverageTerminal:\n%s", term)
 	}
 
-	// Finding #15: Failed file present in both Coverage.UnreviewedFiles and Excluded must not appear twice;
-	// non-selected pre-dispatch exclusions (e.g. lockfile) remain in Not reviewed.
+	// Local Markdown and CoverageTerminal continue to deduplicate excluded vs coverage.
 	dedupDraft := store.Draft{
 		Owner:    "o",
 		Repo:     "r",
@@ -201,11 +179,10 @@ func TestSinkDeduplicatesExcludedAndUnifiesCoverageDirections(t *testing.T) {
 		},
 	}
 	ghBody, _, _, _ := GitHubReview(dedupDraft, nil, nil)
-	if strings.Count(ghBody, "`z.go`") != 1 {
-		t.Fatalf("expected z.go once in GitHubReview, got:\n%s", ghBody)
-	}
-	if !strings.Contains(ghBody, "## Files not reviewed") || !strings.Contains(ghBody, "`go.sum`: lockfile") {
-		t.Fatalf("expected go.sum in Files not reviewed:\n%s", ghBody)
+	for _, forbidden := range []string{"## Files not reviewed", "go.sum", "z.go", "Coverage:"} {
+		if strings.Contains(ghBody, forbidden) {
+			t.Fatalf("GitHubReview leaked %q:\n%s", forbidden, ghBody)
+		}
 	}
 
 	mdDedup := Markdown(nil, Metadata{
@@ -223,7 +200,6 @@ func TestSinkDeduplicatesExcludedAndUnifiesCoverageDirections(t *testing.T) {
 		t.Fatalf("expected go.sum in Markdown Not reviewed:\n%s", mdDedup)
 	}
 
-	// Finding #3: group-limit skip reason is preserved in Unreviewed files and not duplicated in Excluded.
 	skipCov := &store.CoverageSummary{
 		Status:          store.CoveragePartial,
 		Mode:            "groups",
@@ -232,23 +208,6 @@ func TestSinkDeduplicatesExcludedAndUnifiesCoverageDirections(t *testing.T) {
 		SkippedFiles:    1,
 		UnreviewedFiles: []string{"extra.go"},
 		SkipReasons:     map[string]string{"extra.go": "group limit"},
-	}
-	skipDraft := store.Draft{
-		Owner:    "o",
-		Repo:     "r",
-		Number:   9,
-		HeadSHA:  "abcdef1234567",
-		Model:    "gpt-5",
-		Language: "en",
-		Excluded: []store.DraftExcluded{
-			{Path: "extra.go", Reason: diff.ExclusionGroupLimit},
-			{Path: "go.sum", Reason: "lockfile"},
-		},
-		Coverage: skipCov,
-	}
-	skipGH, _, _, _ := GitHubReview(skipDraft, nil, nil)
-	if !strings.Contains(skipGH, "`extra.go` (`group limit`)") || strings.Count(skipGH, "`extra.go`") != 1 {
-		t.Fatalf("expected extra.go once with group limit reason in GitHubReview:\n%s", skipGH)
 	}
 	skipMD := Markdown(nil, Metadata{
 		Model:    "gpt-5",

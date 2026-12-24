@@ -9,9 +9,17 @@ import (
 
 // Older pages never enter the live attempt feed used by notifications.
 type runHistoryPage struct {
+	gen          uint64
 	rows         []engine.AttemptView
 	cursor       string
 	loading, end bool
+}
+
+func (m *Model) resetHistoryPage() {
+	m.mu.Lock()
+	m.runPage = runHistoryPage{gen: m.runPage.gen + 1}
+	m.notification = nil
+	m.mu.Unlock()
 }
 
 func (m *Model) historySnapshot() runHistoryPage {
@@ -21,11 +29,17 @@ func (m *Model) historySnapshot() runHistoryPage {
 }
 
 func (m *Model) olderRuns(ctx context.Context, before string) error {
+	m.mu.Lock()
+	gen := m.runPage.gen
+	m.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 	defer cancel()
 	rows, err := m.client.Attempts(ctx, 200, before)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.runPage.gen != gen {
+		return nil
+	}
 	m.runPage.loading = false
 	if err != nil {
 		m.actionErr = err
@@ -35,7 +49,7 @@ func (m *Model) olderRuns(ctx context.Context, before string) error {
 		m.runPage.end = true
 		return nil
 	}
-	m.runPage = runHistoryPage{rows: rows, cursor: before, end: len(rows) < 200}
+	m.runPage = runHistoryPage{gen: gen, rows: rows, cursor: before, end: len(rows) < 200}
 	return nil
 }
 
@@ -45,9 +59,7 @@ func (m *Model) historyNavigation(c *ui.Context, p runHistoryPage, rows []engine
 	}
 	ui.Row(c).FillWidth().Gap(6).Children(func() {
 		if p.cursor != "" && uiButtonSmall(c, m.runText("recent"), btnQuiet).Disabled(p.loading).Clicked() {
-			m.mu.Lock()
-			m.runPage = runHistoryPage{}
-			m.mu.Unlock()
+			m.resetHistoryPage()
 			return
 		}
 		if p.end {

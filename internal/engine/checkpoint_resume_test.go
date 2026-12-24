@@ -26,7 +26,7 @@ import (
 	"github.com/klarkxy/margo/internal/watch"
 )
 
-func TestEngineAutoPostSkipsIncompleteDraftsAndLeavesOpen(t *testing.T) {
+func TestEngineAutoPostPublishesAfterExhaustedIncompleteDirections(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.Watch.AutoPost = true
 	h.cfg.Watch.Debounce = "1ms"
@@ -55,53 +55,30 @@ func TestEngineAutoPostSkipsIncompleteDraftsAndLeavesOpen(t *testing.T) {
 	h.releasePoll()
 	h.advance(2 * time.Millisecond)
 
-	// PR #1: IncompleteDirections -> auto-post MUST be skipped.
+	// After retries are exhausted and dropped directions are recorded only locally,
+	// unattended auto-post publishes PRs #1..#4 without stranding drafts for human confirmation.
 	a1 := h.awaitStarted()
 	d1 := draftFor("o", "r", 1, "h1")
 	d1.IncompleteDirections = []string{"2. concurrency"}
 	v1 := h.finishAndWait(a1.ID, ExecResult{Model: "m", Draft: d1})
-	if v1.Publish == nil || v1.Publish.Status != "skipped" || len(v1.Publish.Warnings) == 0 {
-		t.Fatalf("PR #1 incomplete direction publish = %+v, want skipped with warning", v1.Publish)
+	if postedID := <-h.publisher.posts; postedID != v1.DraftID {
+		t.Fatalf("PR #1 auto-posted draft = %q, want %q", postedID, v1.DraftID)
 	}
 
-	// PR #2: ExclusionAgentFailed -> auto-post MUST be skipped.
 	a2 := h.awaitStarted()
 	d2 := draftFor("o", "r", 2, "h2")
 	d2.Excluded = []store.DraftExcluded{{Path: "pkg/a.go", Reason: diff.ExclusionAgentFailed}}
 	v2 := h.finishAndWait(a2.ID, ExecResult{Model: "m", Draft: d2})
-	if v2.Publish == nil || v2.Publish.Status != "skipped" || len(v2.Publish.Warnings) == 0 {
-		t.Fatalf("PR #2 agent-failed exclusion publish = %+v, want skipped with warning", v2.Publish)
+	if postedID := <-h.publisher.posts; postedID != v2.DraftID {
+		t.Fatalf("PR #2 auto-posted draft = %q, want %q", postedID, v2.DraftID)
 	}
 
-	// PR #3: ExclusionTimedOut -> auto-post MUST be skipped.
 	a3 := h.awaitStarted()
 	d3 := draftFor("o", "r", 3, "h3")
 	d3.Excluded = []store.DraftExcluded{{Path: "pkg/b.go", Reason: diff.ExclusionTimedOut}}
 	v3 := h.finishAndWait(a3.ID, ExecResult{Model: "m", Draft: d3})
-	if v3.Publish == nil || v3.Publish.Status != "skipped" || len(v3.Publish.Warnings) == 0 {
-		t.Fatalf("PR #3 timed-out exclusion publish = %+v, want skipped with warning", v3.Publish)
-	}
-
-	// Confirm zero publisher calls were emitted for PRs #1..#3 and all 3 drafts remain open.
-	select {
-	case unexpected := <-h.publisher.posts:
-		t.Fatalf("incomplete draft %s was sent to publisher", unexpected)
-	default:
-	}
-	for _, vid := range []string{v1.DraftID, v2.DraftID, v3.DraftID} {
-		saved, err := h.book.LoadDraft(vid)
-		if err != nil || saved.Status != store.DraftOpen {
-			t.Fatalf("draft %s status = %q err=%v, want open", vid, saved.Status, err)
-		}
-		// Defense-in-depth check on RunnerPublisher.AutoPost directly.
-		rpub := RunnerPublisher{
-			Book:        h.book,
-			LoadForPost: func() (store.Config, error) { return h.cfg, nil },
-		}
-		direct := rpub.AutoPost(context.Background(), vid, nil)
-		if direct.Status != "skipped" || len(direct.Warnings) == 0 {
-			t.Fatalf("RunnerPublisher.AutoPost(%s) = %+v, want skipped with warning", vid, direct)
-		}
+	if postedID := <-h.publisher.posts; postedID != v3.DraftID {
+		t.Fatalf("PR #3 auto-posted draft = %q, want %q", postedID, v3.DraftID)
 	}
 
 	// PR #4: Complete draft -> auto-post proceeds normally.

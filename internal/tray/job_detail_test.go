@@ -132,20 +132,18 @@ func TestJobDetailShowsDraftFindingsAndUsage(t *testing.T) {
 	}
 }
 
-func TestJobDetailViewPRButtonOnlyWhenPRIsGrouped(t *testing.T) {
+func TestJobDetailStaysReadOnlyForGroupedPR(t *testing.T) {
 	attempt := testAttempt("job-open-pr", "o/r", 7, state.OutcomeSucceeded)
 	pr := testPRView("o/r", 7)
 	pr.Title = "open grouped PR"
 	m, v := openJobDetailModel(t, 1180, 760, attempt, pr)
-	if _, ok := v.AccessByRole(ui.RoleButton, m.Text("jobViewPR")); !ok {
-		t.Fatalf("View PR details missing for grouped PR: %q", v.Texts())
+	if !v.HasText(m.Text("jobRuntime")) || !v.HasText(pr.Title) {
+		t.Fatalf("job detail missing runtime or title: %q", v.Texts())
 	}
-	if err := v.Click(m.Text("jobViewPR")); err != nil {
-		t.Fatal(err)
-	}
-	v.Frame()
-	if m.selectedAttempt.ID != "" || v.HasText(m.Text("jobRuntime")) {
-		t.Fatalf("View PR details did not switch to the PR detail; selected=%q texts=%q", m.selectedAttempt.ID, v.Texts())
+	for _, key := range []string{"jobViewPR", "jobRetryOriginal", "jobRerunCurrent", "cancel"} {
+		if _, ok := v.AccessByRole(ui.RoleButton, m.Text(key)); ok {
+			t.Fatalf("read-only job detail must not expose %q button: %q", key, v.Texts())
+		}
 	}
 }
 
@@ -176,61 +174,20 @@ func TestJobFindingSummaryCountsEveryFinding(t *testing.T) {
 	}
 }
 
-func TestRunCardClickReplacesManualReviewEditor(t *testing.T) {
+func TestRunsClickOpensClosedJobDetail(t *testing.T) {
 	attempt := testAttempt("job-manual", "o/r", 7, state.OutcomeSucceeded)
 	pr := closedJobPR("o/r", 7, "closed job title")
 	m := jobsModel(t, &fakeClient{attempts: []engine.AttemptView{attempt}, prs: []engine.PRView{pr}})
 	v := ui.NewTester(m.View, 1180, 760)
-	if err := v.Click(m.Text("customLinkToggle")); err != nil {
-		t.Fatal(err)
-	}
-	const pasted = "https://github.com/o/other/pull/9"
-	m.enqueuePR = pasted
-	v.Frame()
-	if !v.HasText(m.Text("refHint")) {
-		t.Fatalf("manual editor missing: %q", v.Texts())
+	if v.HasText(m.Text("customLinkToggle")) {
+		t.Fatalf("runs page must not show manual review button: %q", v.Texts())
 	}
 	if err := v.Click(pr.Title); err != nil {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if v.HasText(m.Text("refHint")) || !v.HasText(m.Text("jobRuntime")) {
-		t.Fatalf("run card click left the manual editor in the detail pane: %q", v.Texts())
-	}
-	if err := v.Click(m.Text("customLinkToggle")); err != nil {
-		t.Fatal(err)
-	}
-	v.Frame()
-	if m.enqueuePR != pasted || !v.HasText(m.Text("refHint")) {
-		t.Fatalf("reopened editor lost the pasted link: %q", m.enqueuePR)
-	}
-}
-
-func TestPRRowClickReplacesPastedLinkEditor(t *testing.T) {
-	target := testPRView("o/r", 8)
-	m := jobsModel(t, &fakeClient{prs: []engine.PRView{testPRView("o/r", 7), target}})
-	m.SetWBMode(wbModePRs)
-	m.Select("o/r", 7)
-	v := ui.NewTester(m.View, 1180, 760)
-	if err := v.Click(m.Text("customLinkToggle")); err != nil {
-		t.Fatal(err)
-	}
-	const pasted = "https://github.com/o/other/pull/9"
-	m.enqueuePR = pasted
-	v.Frame()
-	if err := v.Click(m.Text("navWorkbench")); err != nil {
-		t.Fatal(err)
-	}
-	v.Frame()
-	if err := v.Click(target.Title); err != nil {
-		t.Fatal(err)
-	}
-	v.Frame()
-	if repo, n := m.Selection(); repo != "o/r" || n != 8 || v.HasText(m.Text("refHint")) {
-		t.Fatalf("row click selected %s#%d and kept the editor: %q", repo, n, v.Texts())
-	}
-	if m.enqueuePR != pasted {
-		t.Fatalf("row click discarded the pasted link: %q", m.enqueuePR)
+	if !v.HasText(m.Text("jobRuntime")) {
+		t.Fatalf("run card click did not open job detail: %q", v.Texts())
 	}
 }
 

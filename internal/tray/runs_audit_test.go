@@ -113,8 +113,8 @@ func TestRunsAuditPublicationStaysWithExactDraft(t *testing.T) {
 	}
 	pr.Publishing = false
 	v.Frame()
-	if v.HasText(m.Text("publishingDraft")) || !hasAction("draftPreviewPublish") {
-		t.Fatalf("exact current draft action missing: %q", v.Texts())
+	if v.HasText(m.Text("publishingDraft")) || hasAction("draftPreviewPublish") || hasAction("reconcileDraft") {
+		t.Fatalf("read-only run detail must not expose publish actions: %q", v.Texts())
 	}
 	groups[0].Items[0].Summary.ID = "another-draft"
 	v.Frame()

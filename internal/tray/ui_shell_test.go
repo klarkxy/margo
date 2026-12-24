@@ -313,8 +313,8 @@ func TestUIShellSingleNavigation(t *testing.T) {
 	m.searchQuery, m.filterTab = "fix", 2
 	m.navigate(navRuns)
 	m.JumpToPR("klarkxy/margo", 7)
-	if m.ActivePage() != PageWorkbench || m.WBMode() != wbModePRs || m.searchQuery != "" || m.filterTab != 0 {
-		t.Fatalf("JumpToPR did not override ordinary review state: page=%d mode=%d query=%q filter=%d", m.ActivePage(), m.WBMode(), m.searchQuery, m.filterTab)
+	if m.ActivePage() != PageRuns || m.runsTab != runsQueue || m.queueFilter != queueFilterAll {
+		t.Fatalf("JumpToPR did not open Runs PR detail: page=%d tab=%d filter=%d", m.ActivePage(), m.runsTab, m.queueFilter)
 	}
 }
 
@@ -396,6 +396,10 @@ func TestUIShellStatusWarningsAndServiceActions(t *testing.T) {
 		failed.Frame()
 		if err := failed.Click(m3.Text("startService")); err != nil {
 			t.Fatalf("failed start has no retry entry: %v", err)
+		}
+		deadline = time.Now().Add(time.Second)
+		for retries.Load() == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
 		}
 		if retries.Load() != 1 {
 			t.Fatalf("retry entry invoked %d times", retries.Load())
@@ -486,6 +490,7 @@ func TestUIShellStatusWarningsAndServiceActions(t *testing.T) {
 		if _, err := m.Refresh(context.Background()); err != nil {
 			t.Fatal(err)
 		}
+		m.navigate(navRuns)
 		labels := m.discoveryHealthLabels(f.status.Health)
 		view := ui.NewTester(m.View, 480, 750)
 		view.Frame()

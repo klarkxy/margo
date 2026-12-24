@@ -106,6 +106,8 @@ func (m *Model) pendingConfigFields() []string {
 			draft.LimitPerDay = intToStr(m.cfgBase.Watch.Limits.PerDay)
 		case "watch.limits.tokens_per_day":
 			draft.LimitTokensPerDay = formatEditableTokenBudget(m.cfgBase.Watch.Limits.TokensPerDay)
+		case "watch.max_retries":
+			draft.WatchMaxRetries = optIntPtrToStr(m.cfgBase.Watch.MaxRetries)
 		case "logs.keep_days":
 			draft.LogsKeepDays = intToStr(m.cfgBase.Logs.KeepDays)
 		case "max_lines":
@@ -134,7 +136,7 @@ func (m *Model) configChangeObject(key string) string {
 		return m.Text("cfgObjectModel")
 	case "effort", "plan", "intensity", "timeout", "idle_timeout", "max_lines":
 		return m.Text("cfgObjectReview")
-	case "concurrency", "worker_concurrency", "watch.interval", "watch.debounce", "watch.job_timeout",
+	case "concurrency", "worker_concurrency", "watch.interval", "watch.debounce", "watch.job_timeout", "watch.max_retries",
 		"watch.limits.per_hour", "watch.limits.per_day", "watch.limits.tokens_per_day", "watch.wait_for_checks":
 		return m.Text("subPolling")
 	case "inline_min_severity", "watch.auto_post":
@@ -228,6 +230,8 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		return text("qDebounce", b.WatchDebounce, &f.WatchDebounce)
 	case "watch.job_timeout":
 		return text("qJobTimeout", b.WatchTimeout, &f.WatchTimeout)
+	case "watch.max_retries":
+		return text("qMaxRetries", b.WatchMaxRetries, &f.WatchMaxRetries)
 	case "watch.limits.per_hour":
 		return text("quotaHour", b.LimitPerHour, &f.LimitPerHour)
 	case "watch.limits.per_day":

@@ -259,15 +259,14 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 		}
 		needsDecision = true
 	}
+	if !needsDecision && d.Coverage != nil && d.Coverage.Status == store.CoverageFailed {
+		needsDecision = true
+	}
 	if !needsDecision {
-		if len(mergedIncompleteDirections(d.IncompleteDirections, d.Coverage)) > 0 || d.Coverage.IsIncomplete() {
-			needsDecision = true
-		} else {
-			for _, item := range d.Excluded {
-				if item.Reason.BlocksApproval() {
-					needsDecision = true
-					break
-				}
+		for _, item := range d.Excluded {
+			if item.Reason.BlocksApproval() {
+				needsDecision = true
+				break
 			}
 		}
 	}
@@ -1312,34 +1311,19 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		}
 	}
 	summary := reviewSummaryLine(d, posted, inlineCount, resolvedCount, labels)
-	reviewer := "Reviewer: [Margo](" + margoRepoURL + ")"
-	// Provider and group names belong to routing, not public attribution.
-	selection := strings.TrimRight(strings.TrimSpace(d.Model), "/")
-	model := strings.TrimSpace(selection[strings.LastIndexByte(selection, '/')+1:])
-	effort := strings.TrimSpace(d.Effort)
-	if model == "" && effort != "" {
-		effort = "effort " + effort
-	}
-	if attribution := strings.TrimSpace(model + " " + effort); attribution != "" {
-		reviewer += " (" + attribution + ")"
-	}
-	reviewer += " @ `" + shortSHA(d.HeadSHA) + "`"
 	var assessmentSummary, assessmentDirection string
 	if d.Assessment != nil {
 		assessmentSummary = SanitizeAssessmentSummary(d.Assessment.Summary)
 		assessmentDirection = SanitizeAssessmentDirection(d.Assessment.Direction)
 	}
 	verdict := Verdict(d, drop)
-	// Retain the canonical verdict line and head marker for existing consumers.
-	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s\n\n> %s", headMetadata(d.HeadSHA), verdict, reviewer, labels.disclaimer)
+	// Retain only the invisible head marker for incremental rechecks and the
+	// public review verdict + disclaimer; never expose Margo-internal system
+	// details, model routing, coverage stats, unreviewed files, or directions.
+	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n\n> %s", headMetadata(d.HeadSHA), verdict, labels.disclaimer)
 	sections := []string{header, summary}
 	if displayVerdict := language.verdict(verdict); displayVerdict != verdict {
 		sections = append(sections, fmt.Sprintf("%s: %s", language.Text("Review verdict", "审查结论", "レビュー判定"), displayVerdict))
-	}
-	var cov *store.CoverageSummary
-	if d.Coverage != nil {
-		cov = d.Coverage.Sanitized()
-		sections = append(sections, formatGitHubCoverageLine(cov, labels, language))
 	}
 	if assessmentSummary != "" {
 		sections = append(sections, assessmentSummary)
@@ -1388,67 +1372,6 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	}
 	if rebuttedBody.Len() > 0 {
 		sections = append(sections, rebuttedBody.String())
-	}
-	if cov != nil && (len(cov.UnreviewedFiles) > 0 || cov.RunFailure != nil) {
-		var covSection strings.Builder
-		fmt.Fprintf(&covSection, "## %s\n", labels.unreviewedFiles)
-		if cov.RunFailure != nil {
-			if cov.RunFailure.Reason != "" {
-				fmt.Fprintf(&covSection, "\n%s (`%s`): %s\n", labels.runFailure, cov.RunFailure.Classification, escapeRecheckText(cov.RunFailure.Reason))
-			} else {
-				fmt.Fprintf(&covSection, "\n%s: `%s`\n", labels.runFailure, cov.RunFailure.Classification)
-			}
-		}
-		if len(cov.UnreviewedFiles) > 0 {
-			reasons := unreviewedReasonByPath(cov)
-			for _, p := range cov.UnreviewedFiles {
-				if reason := reasons[p]; reason != "" {
-					fmt.Fprintf(&covSection, "\n- %s (%s)", codeSpan(p), codeSpan(reason))
-				} else {
-					fmt.Fprintf(&covSection, "\n- %s", codeSpan(p))
-				}
-			}
-		}
-		sections = append(sections, covSection.String())
-	}
-	incompleteDirs := mergedIncompleteDirections(d.IncompleteDirections, cov)
-	if len(incompleteDirs) > 0 {
-		var incomplete strings.Builder
-		fmt.Fprintf(&incomplete, "## %s\n", labels.incompleteDirections)
-		for _, item := range incompleteDirs {
-			fmt.Fprintf(&incomplete, "\n- %s", item)
-		}
-		sections = append(sections, incomplete.String())
-	}
-	if len(d.Warnings) > 0 {
-		var warnings strings.Builder
-		fmt.Fprintf(&warnings, "## %s\n", labels.warnings)
-		for _, item := range d.Warnings {
-			fmt.Fprintf(&warnings, "\n- %s", item)
-		}
-		sections = append(sections, warnings.String())
-	}
-	coveredReasons := unreviewedReasonByPath(cov)
-	var excluded []store.DraftExcluded
-	for _, item := range d.Excluded {
-		if coveredReasons[item.Path] != "" {
-			continue
-		}
-		excluded = append(excluded, item)
-	}
-	if len(excluded) > 0 {
-		sort.SliceStable(excluded, func(i, j int) bool {
-			if excluded[i].Path != excluded[j].Path {
-				return excluded[i].Path < excluded[j].Path
-			}
-			return excluded[i].Reason < excluded[j].Reason
-		})
-		var files strings.Builder
-		fmt.Fprintf(&files, "## %s\n", labels.notReviewed)
-		for _, item := range excluded {
-			fmt.Fprintf(&files, "\n- `%s`: %s", item.Path, item.Reason)
-		}
-		sections = append(sections, files.String())
 	}
 	body = strings.Join(sections, "\n\n") + "\n"
 	return body, items, posted, skipped

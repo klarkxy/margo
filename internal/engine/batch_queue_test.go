@@ -309,8 +309,18 @@ func TestBatchRetryTerminalAcrossRestart(t *testing.T) {
 				result = ExecResult{Draft: draftFor("o", "bad", 2, "abc")}
 			}
 			v := q.finishAndWait(a.ID, result)
-			if v.Outcome != outcome || v.Publish != nil || outcome == state.OutcomeFailed && v.ErrorClass != policy.ErrClassGitHubTransient || outcome == state.OutcomeSucceeded && v.DraftID == "" {
+			if v.Outcome != outcome || outcome == state.OutcomeFailed && (v.Publish != nil || v.ErrorClass != policy.ErrClassGitHubTransient) || outcome == state.OutcomeSucceeded && v.DraftID == "" {
 				t.Fatal(v)
+			}
+			if outcome == state.OutcomeSucceeded {
+				select {
+				case id := <-q.publisher.posts:
+					if id != v.DraftID {
+						t.Fatalf("published %q, want %q", id, v.DraftID)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("expected auto-post for succeeded batch retry %s", v.DraftID)
+				}
 			}
 			check := func(h *harness) {
 				t.Helper()
@@ -321,7 +331,7 @@ func TestBatchRetryTerminalAcrossRestart(t *testing.T) {
 				}
 				select {
 				case id := <-h.publisher.posts:
-					t.Fatalf("published %s", id)
+					t.Fatalf("unexpected extra publish %s", id)
 				default:
 				}
 				progress, err := h.engine.BatchRetryProgress(h.ctx, c.BatchID)

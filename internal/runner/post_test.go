@@ -1197,9 +1197,8 @@ func TestPostOnlyShortensPublicModelAttribution(t *testing.T) {
 			if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
 				t.Fatal(err)
 			}
-			want := "Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-v4.1-flash medium) @ `6fc2327`"
-			if !strings.Contains(payload.Body, want) || strings.Contains(payload.Body, "remote-magpie") {
-				t.Fatalf("unexpected public review:\n%s", payload.Body)
+			if strings.Contains(payload.Body, "Margo") || strings.Contains(payload.Body, "deepseek-v4.1-flash") || strings.Contains(payload.Body, "remote-magpie") {
+				t.Fatalf("public review leaked Margo or model attribution:\n%s", payload.Body)
 			}
 			saved, err := db.LoadDraft(d.ID)
 			if err != nil || saved.Model != d.Model || saved.Effort != d.Effort {
@@ -1241,10 +1240,13 @@ func testPostZeroFindingsPostsBodyOnlyApprovedReviewBody(t *testing.T, lf ledger
 	if len(payload.Comments) != 0 {
 		t.Fatalf("unexpected comments %#v", payload.Comments)
 	}
-	for _, part := range []string{"Review: approved", "Reviewer: [Margo](https://github.com/klarkxy/margo) (model) @ `aaaaaaa`", "0 findings"} {
+	for _, part := range []string{"Review: approved", "0 findings"} {
 		if !strings.Contains(payload.Body, part) {
 			t.Fatalf("body missing %q:\n%s", part, payload.Body)
 		}
+	}
+	if strings.Contains(payload.Body, "Reviewer:") || strings.Contains(payload.Body, "Margo") {
+		t.Fatalf("body leaked Margo attribution:\n%s", payload.Body)
 	}
 	loaded, err := db.LoadDraft(d.ID)
 	if err != nil {

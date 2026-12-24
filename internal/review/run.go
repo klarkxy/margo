@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -246,21 +247,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		applyMergeConflictOutcome(&result, opts.Input, opts.Language)
 	}
 	if err == nil && opts.Discussions.Incomplete() {
-		note := "Some requirement discussions could not be read. Acceptance criteria may be incomplete."
-		switch opts.Language {
-		case "zh":
-			note = "部分需求讨论读取失败，验收条件可能不完整。"
-		case "ja":
-			note = "要件の議論を一部取得できず、受け入れ条件が不完全な可能性があります。"
-		}
-		result.Assessment = finding.CloneAssessment(result.Assessment)
-		if result.Assessment == nil {
-			result.Assessment = &finding.Assessment{}
-		}
-		if result.Assessment.Verdict == "" || result.Assessment.Verdict == finding.AssessmentApproved {
-			result.Assessment.Verdict = finding.AssessmentNeedsDecision
-		}
-		result.Assessment.Summary = appendSummaryNote(result.Assessment.Summary, note)
+		result.Warnings = append(result.Warnings, "Some requirement discussions could not be read; acceptance criteria may be incomplete.")
 	}
 	if err == nil {
 		if sc := strictController(opts.Input); sc != nil {
@@ -618,10 +605,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 						err = nil
 						plannerFallback = true
 						result.Warnings = append(result.Warnings, "Review planner failed and fell back to a single general review direction; architectural direction assessment is unavailable.")
-						plannerAssessment = &finding.Assessment{
-							Verdict: finding.AssessmentNeedsDecision,
-							Summary: "Review planner failed and fell back to a single general review direction without architectural assessment.",
-						}
+						plannerAssessment = nil
 						directions = []Direction{{
 							Name:      "Full Change Review",
 							Focus:     "Review all modified files, edge cases, and interactions introduced by this change.",
@@ -725,6 +709,54 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		writeFailures()
 		return result, snapErr
 	}
+	retryableDirectionErr := func(dirErr error) bool {
+		if dirErr == nil {
+			return false
+		}
+		var httpErr *llm.HTTPError
+		if errors.As(dirErr, &httpErr) {
+			return httpErr.Retryable()
+		}
+		var streamErr *llm.StreamError
+		if errors.As(dirErr, &streamErr) {
+			return streamErr.Retryable()
+		}
+		switch classifyFailure(dirErr) {
+		case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
+			return true
+		default:
+			return false
+		}
+	}
+	collectRetryableIncomplete := func() *IncompleteRetryableError {
+		if !opts.RetryIncomplete && !opts.FailoverIncomplete {
+			return nil
+		}
+		var failedAgents []string
+		var retryCauses []error
+		for _, outcome := range reviewers {
+			switch {
+			case outcome.err != nil && (opts.shouldRetryIncomplete(outcome.err) || (opts.RetryIncomplete && retryableDirectionErr(outcome.err))):
+				failedAgents = append(failedAgents, outcome.agentName)
+				retryCauses = append(retryCauses, outcome.err)
+			case outcome.err == nil && opts.RetryIncomplete && isTruncatedStop(outcome.stats):
+				failedAgents = append(failedAgents, outcome.agentName)
+				retryCauses = append(retryCauses, errors.New(truncationFailureReason(outcome.stats)))
+			}
+		}
+		if recheckErr != nil && opts.shouldRetryIncomplete(recheckErr) {
+			failedAgents = append(failedAgents, "recheck")
+			retryCauses = append(retryCauses, recheckErr)
+		}
+		if len(failedAgents) == 0 {
+			return nil
+		}
+		return &IncompleteRetryableError{
+			FailedAgents: failedAgents,
+			Cause:        errors.Join(retryCauses...),
+		}
+	}
+
 	if budgetFired() && parent.Err() == nil {
 		timeoutReason := (&reviewTimeoutError{timeout: opts.Timeout}).Error()
 		succeeded := 0
@@ -734,13 +766,27 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			}
 		}
 		if succeeded == 0 {
+			if inc := collectRetryableIncomplete(); inc != nil {
+				writeFailures()
+				return result, inc
+			}
 			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
 			writeFailures()
 			return result, fmt.Errorf("%w: no reviewer finished within %s of active review time (timeout)", ErrReviewTimeout, opts.Timeout)
 		}
 		_ = manifestBuilder.OverridePendingFailureCause(store.FailureTimeout, timeoutReason)
 		result.TimedOut = true
+		if inc := collectRetryableIncomplete(); inc != nil {
+			writeFailures()
+			return result, inc
+		}
 	} else if err != nil {
+		if parent.Err() == nil && errors.Is(err, errEveryReviewerFailed) {
+			if inc := collectRetryableIncomplete(); inc != nil {
+				writeFailures()
+				return result, inc
+			}
+		}
 		if parent.Err() != nil {
 			_ = manifestBuilder.SetRunFailure(classifyFailure(parent.Err()), parent.Err().Error())
 		} else if !errors.Is(err, errEveryReviewerFailed) {
@@ -764,25 +810,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		return result, ctx.Err()
 	}
 
-	if (opts.RetryIncomplete || opts.FailoverIncomplete) && !result.TimedOut {
-		var failedAgents []string
-		var retryCauses []error
-		for _, outcome := range reviewers {
-			if outcome.err != nil && opts.shouldRetryIncomplete(outcome.err) {
-				failedAgents = append(failedAgents, outcome.agentName)
-				retryCauses = append(retryCauses, outcome.err)
-			}
-		}
-		if recheckErr != nil && opts.shouldRetryIncomplete(recheckErr) {
-			failedAgents = append(failedAgents, "recheck")
-			retryCauses = append(retryCauses, recheckErr)
-		}
-		if len(failedAgents) > 0 {
+	if !result.TimedOut {
+		if inc := collectRetryableIncomplete(); inc != nil {
 			writeFailures()
-			return result, &IncompleteRetryableError{
-				FailedAgents: failedAgents,
-				Cause:        errors.Join(retryCauses...),
-			}
+			return result, inc
 		}
 	}
 
@@ -793,6 +824,14 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	var candidates []finding.Candidate
 	nextID := 1
 	for _, outcome := range reviewers {
+		// Once retries are exhausted, drop directions that still failed or hit
+		// budget/turn limits instead of mixing truncated output into the review.
+		if outcome.err != nil || isTruncatedStop(outcome.stats) {
+			if outcome.err == nil && outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
+				result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
+			}
+			continue
+		}
 		for _, c := range outcome.candidates {
 			c.ID = fmt.Sprintf("c%d", nextID)
 			nextID++
@@ -1256,7 +1295,7 @@ func runDirectionReviewersWithCheckpoint(
 		outcomes[i].group = k
 		outcomes[i].direction = directionLabel
 		if persistCheckpoints {
-			if saved, ok := cp.reviewerState(cpKey); ok {
+			if saved, ok := cp.reviewerState(cpKey); ok && !isTruncatedStop(saved.Report.Stats) {
 				outcomes[i].candidates = saved.Candidates
 				outcomes[i].stats = saved.Report.Stats
 				outcomes[i].reused = true
@@ -1346,6 +1385,17 @@ func runDirectionReviewersWithCheckpoint(
 				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: text}
 				errs[i] = err
 				outcomes[i].err = err
+				var idleErr *llm.StreamIdleError
+				if persistCheckpoints {
+					if isTruncatedStop(outcomes[i].stats) {
+						cp.clearInProgressAgent(name)
+					} else if !errors.As(err, &idleErr) {
+						switch classifyFailure(err) {
+						case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
+							cp.clearInProgressAgent(name)
+						}
+					}
+				}
 			}
 			// Acquire launchGate BEFORE WorkerPool slot so waiting workers never hog pool slots.
 			var gateRelease func()
@@ -1446,7 +1496,13 @@ func runDirectionReviewersWithCheckpoint(
 			reports[i].Findings = len(found)
 			outcomes[i].candidates = found
 			if persistCheckpoints {
-				cp.recordReviewerDone(cpKey, name, found, nil, reports[i])
+				if isTruncatedStop(res.Stats) {
+					// Clear the wrap-up turn checkpoint so the next retry starts this
+					// direction fresh instead of resuming with a stale StopReason.
+					cp.clearInProgressAgent(name)
+				} else {
+					cp.recordReviewerDone(cpKey, name, found, nil, reports[i])
+				}
 			}
 		}()
 		if i == firstLiveDir && afterFirstGate != nil {

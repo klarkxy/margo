@@ -226,6 +226,7 @@ type WatchConfig struct {
 	Debounce      string            `json:"debounce"`
 	MaxJobs       int               `json:"max_jobs"`
 	JobTimeout    string            `json:"job_timeout"`
+	MaxRetries    *int              `json:"max_retries,omitempty"`
 	AutoPost      bool              `json:"auto_post"`
 	WaitForChecks *bool             `json:"wait_for_checks,omitempty"`
 	FollowUp      *bool             `json:"followup,omitempty"`
@@ -241,6 +242,7 @@ func (w WatchConfig) MarshalJSON() ([]byte, error) {
 		Debounce      string            `json:"debounce"`
 		MaxJobs       int               `json:"max_jobs"`
 		JobTimeout    string            `json:"job_timeout"`
+		MaxRetries    *int              `json:"max_retries,omitempty"`
 		AutoPost      bool              `json:"auto_post"`
 		WaitForChecks *bool             `json:"wait_for_checks,omitempty"`
 		Owners        []string          `json:"owners,omitempty"`
@@ -252,6 +254,7 @@ func (w WatchConfig) MarshalJSON() ([]byte, error) {
 		Debounce:      w.Debounce,
 		MaxJobs:       w.MaxJobs,
 		JobTimeout:    w.JobTimeout,
+		MaxRetries:    w.MaxRetries,
 		AutoPost:      w.AutoPost,
 		WaitForChecks: w.WaitForChecks,
 		Owners:        w.Owners,

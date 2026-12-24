@@ -100,23 +100,21 @@ func checkClosedPRReceipt(t *testing.T, status string) {
 	}
 
 	attn := attentionItems(groups, nil)
-	if len(attn) != 0 || !strings.Contains(m.Tooltip(), fmt.Sprintf(m.Text("tipCounts"), 0, 0, 0)) {
+	if len(attn) != 0 || !strings.Contains(m.Tooltip(), fmt.Sprintf(m.Text("tipCounts"), 0, 0)) {
 		t.Fatalf("closed PR left in attention: %+v, tooltip %q", attn, m.Tooltip())
 	}
 
-	m.setup.escaped = true // existing installation, not first-run onboarding
-	inbox := ui.NewTester(m.View, 1180, 760)
-	if !inbox.HasText(fmt.Sprintf(m.Text("wbModeInbox"), 0)) || !inbox.HasText(m.Text("inboxEmpty")) || inbox.HasText(reconcileDraft.ID) {
-		t.Fatalf("closed receipt leaked into the inbox: %q", inbox.Texts())
+	overview := ui.NewTester(m.View, 1180, 760)
+	if overview.HasText(reconcileDraft.ID) || overview.HasText(m.Text("reconcileDraft")) {
+		t.Fatalf("closed receipt leaked into overview: %q", overview.Texts())
 	}
-	m.SetWBMode(wbModePRs)
-	m.filterTab = pendingPRFilter
+	m.JumpToPR("klarkxy/dsh-plugins", 101)
 	all := ui.NewTester(m.View, 1180, 760)
 	if !all.HasText(reconcileDraft.ID) || !all.HasText(m.Text("reconciliationPending")) || !all.HasText(m.Text("reason_closed")) {
-		t.Fatalf("closed receipt missing from All PRs: %q", all.Texts())
+		t.Fatalf("closed receipt missing from Runs PR detail: %q", all.Texts())
 	}
-	if _, ok := all.AccessByRole(ui.RoleButton, m.Text("reconcileDraft")); !ok {
-		t.Fatalf("All PRs missing the reconciliation action: %q", all.Texts())
+	if _, ok := all.AccessByRole(ui.RoleButton, m.Text("reconcileDraft")); ok {
+		t.Fatalf("Runs PR detail must remain read-only without reconcile button: %q", all.Texts())
 	}
 	if len(item101.Attempts) != 1 || item101.Attempts[0].ID != attempt.ID {
 		t.Fatalf("lost review history: %+v", item101.Attempts)
@@ -202,26 +200,26 @@ func TestClosedReceiptReturnsToInboxWhenClosureNoLongerApplies(t *testing.T) {
 		}
 	}
 	check("closed", []engine.PRView{view}, 0, StateIdle)
-	check("missing observation", nil, 1, StatePending)
+	check("missing observation", nil, 1, StateIdle)
 	view.State = ""
-	check("reason alone", []engine.PRView{view}, 1, StatePending)
+	check("reason alone", []engine.PRView{view}, 1, StateIdle)
 	view.State = "closed"
 	view.Request = &state.Request{Via: "tray"}
-	check("manual request", []engine.PRView{view}, 1, StatePending)
+	check("manual request", []engine.PRView{view}, 1, StateBusy)
 	view.Request = nil
 	running := testRunningAttempt("run", "o/r", 7)
 	view.Running = &running
-	check("running", []engine.PRView{view}, 1, StatePending)
+	check("running", []engine.PRView{view}, 1, StateBusy)
 	view.Running = nil
 	view.Publishing = true
 	check("publishing", []engine.PRView{view}, 0, StateBusy)
-	check("reopened", []engine.PRView{testPRView("o/r", 7)}, 1, StatePending)
+	check("reopened", []engine.PRView{testPRView("o/r", 7)}, 1, StateIdle)
 
 	live := draft("new-draft")
 	live.Number = 8
 	f.drafts = append(f.drafts, live)
 	view.Publishing = false
-	check("unrelated open draft", []engine.PRView{view}, 1, StatePending)
+	check("unrelated open draft", []engine.PRView{view}, 1, StateIdle)
 	if got := attentionItems(m.Groups(), nil)[0]; got.Kind != AttentionDraft || got.Number != live.Number {
 		t.Fatalf("expected only the live draft, got %+v", got)
 	}

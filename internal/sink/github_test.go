@@ -142,12 +142,13 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 		`<!-- margo {"id":"fbody","kind":"bug"} -->`,
 		"🟡 [warning] **body-only bug**\n\n[`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31)\n\nbody-only scenario",
 		"- [`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31) body-only evidence",
-		"## 未审查的文件",
-		"- `go.sum`: lockfile",
 	} {
 		if !strings.Contains(body, part) {
 			t.Errorf("body missing %q:\n%s", part, body)
 		}
+	}
+	if strings.Contains(body, "## 未审查的文件") || strings.Contains(body, "go.sum") {
+		t.Fatalf("body leaked excluded files section:\n%s", body)
 	}
 	if strings.Contains(body, "finvestigate") || strings.Contains(body, "fdropped") {
 		t.Fatalf("body includes a skipped finding:\n%s", body)
@@ -335,47 +336,18 @@ func TestDraftPreviewContainsExactBodyCommentsAndSkipped(t *testing.T) {
 	}
 }
 
-func TestGitHubReviewIncompleteDirectionsLabels(t *testing.T) {
-	for _, tc := range []struct {
-		language string
-		heading  string
-	}{
-		{language: "zh", heading: "## 未完整审查的方向"},
-		{language: "en", heading: "## Incomplete directions"},
-	} {
-		d := githubDraft(tc.language)
-		d.IncompleteDirections = []string{"1. data flow", "2. error paths"}
-		body, _, _, _ := GitHubReview(d, nil, nil)
-		for _, part := range []string{tc.heading, "- 1. data flow", "- 2. error paths"} {
-			if !strings.Contains(body, part) {
-				t.Errorf("%s body missing %q:\n%s", tc.language, part, body)
-			}
-		}
-	}
-}
-
-func TestGitHubReviewWarningsLabels(t *testing.T) {
+func TestGitHubReviewHidesIncompleteDirectionsAndWarnings(t *testing.T) {
 	warn := "reviewer-d1 (1. auth) reached turn limit and wrapped up early; review coverage may be incomplete."
-	for _, tc := range []struct {
-		language string
-		heading  string
-	}{
-		{language: "zh", heading: "## 警告"},
-		{language: "ja", heading: "## 警告"},
-		{language: "en", heading: "## Warnings"},
-	} {
-		d := githubDraft(tc.language)
+	for _, lang := range []string{"zh", "ja", "en"} {
+		d := githubDraft(lang)
+		d.IncompleteDirections = []string{"1. data flow", "2. error paths"}
 		d.Warnings = []string{warn}
 		body, _, _, _ := GitHubReview(d, nil, nil)
-		for _, part := range []string{tc.heading, "- " + warn} {
-			if !strings.Contains(body, part) {
-				t.Errorf("%s body missing %q:\n%s", tc.language, part, body)
+		for _, forbidden := range []string{"## 未完整审查的方向", "## Incomplete directions", "1. data flow", "2. error paths", "## 警告", "## Warnings", warn} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("%s body leaked internal metadata %q:\n%s", lang, forbidden, body)
 			}
 		}
-	}
-	cleanBody, _, _, _ := GitHubReview(githubDraft("en"), nil, nil)
-	if strings.Contains(cleanBody, "## Warnings") {
-		t.Fatalf("clean body unexpectedly included warnings section:\n%s", cleanBody)
 	}
 }
 
@@ -599,10 +571,10 @@ func TestVerdictRules(t *testing.T) {
 		{name: "info only", draft: store.Draft{Findings: []finding.Finding{infoBug}}, expect: VerdictApproved},
 		{name: "info security only", draft: store.Draft{Findings: []finding.Finding{infoSec}}, expect: VerdictApproved},
 		{name: "zero findings", draft: store.Draft{}, expect: VerdictApproved},
-		{name: "incomplete directions", draft: store.Draft{IncompleteDirections: []string{"1. data flow"}}, expect: VerdictNeedsDecision},
-		{name: "size limit exclusion", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "big.go", Reason: "size limit"}}}, expect: VerdictNeedsDecision},
-		{name: "agent failed exclusion", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "x.go", Reason: "agent failed"}}}, expect: VerdictNeedsDecision},
-		{name: "sensitive path only exclusion", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: ".env", Reason: "sensitive path"}}}, expect: VerdictNeedsDecision},
+		{name: "incomplete directions dropped cleanly", draft: store.Draft{IncompleteDirections: []string{"1. data flow"}}, expect: VerdictApproved},
+		{name: "size limit exclusion forces needs-decision", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "big.go", Reason: "size limit"}}}, expect: VerdictNeedsDecision},
+		{name: "agent failed exclusion forces needs-decision", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "x.go", Reason: "agent failed"}}}, expect: VerdictNeedsDecision},
+		{name: "sensitive path only exclusion without assessment", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: ".env", Reason: "sensitive path"}}}, expect: VerdictNeedsDecision},
 		{name: "sensitive path alongside approved assessment", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: ".env.example", Reason: "sensitive path"}}, Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved}}, expect: VerdictApproved},
 		{name: "lockfile exclusion only", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "go.sum", Reason: "lockfile"}}}, expect: VerdictApproved},
 		{name: "binary and generated exclusions only", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "a.bin", Reason: "binary"}, {Path: "gen.go", Reason: "generated"}}}, expect: VerdictApproved},
@@ -691,7 +663,6 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	want := []string{
 		`<!-- margo {"head":"abcdef1234567890"} -->`,
 		"Review: changes-requested",
-		"Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-flash max) @ `abcdef1`",
 		"",
 		"> 这是 AI 生成的审查，可能存在错误，仅供参考。",
 		"",
@@ -705,6 +676,11 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 			t.Fatalf("line %d = %q want %q\nbody:\n%s", i, lines[i], line, body)
 		}
 	}
+	for _, forbidden := range []string{"Reviewer:", "Margo", "deepseek-flash", "max"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("body leaked %q:\n%s", forbidden, body)
+		}
+	}
 
 	d = githubDraft("en")
 	d.Model = ""
@@ -712,18 +688,11 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	d.Excluded = nil
 	body, comments, _, _ := GitHubReview(d, nil, nil)
 	lines = strings.Split(body, "\n")
-	if lines[1] != "Review: needs-decision" || lines[2] != "Reviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`" {
+	if lines[1] != "Review: needs-decision" {
 		t.Fatalf("header lines:\n%s", strings.Join(lines[:5], "\n"))
 	}
 	if len(comments) != 1 {
 		t.Fatalf("low finding was not posted as a comment: %#v", comments)
-	}
-
-	d.Effort = "high"
-	body, _, _, _ = GitHubReview(d, nil, nil)
-	lines = strings.Split(body, "\n")
-	if lines[2] != "Reviewer: [Margo](https://github.com/klarkxy/margo) (effort high) @ `abcdef1`" {
-		t.Fatalf("effort-only header line:\n%s", strings.Join(lines[:5], "\n"))
 	}
 }
 
@@ -733,7 +702,7 @@ func TestGitHubReviewZeroFindingsHasApprovedBody(t *testing.T) {
 	if len(comments) != 0 || len(posted) != 0 || len(skipped) != 0 {
 		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
 	}
-	if !strings.Contains(body, "\nReview: approved\nReviewer: [Margo](https://github.com/klarkxy/margo) (model) @ `abcdef1`\n\n> 这是 AI 生成的审查，可能存在错误，仅供参考。\n\n**0 条意见**") {
+	if !strings.Contains(body, "\nReview: approved\n\n> 这是 AI 生成的审查，可能存在错误，仅供参考。\n\n**0 条意见**") {
 		t.Fatalf("body missing approved header:\n%s", body)
 	}
 	// Singular English finding and non-incremental resolved count.

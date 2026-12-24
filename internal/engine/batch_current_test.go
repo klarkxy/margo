@@ -162,7 +162,7 @@ func TestBatchStopHeld(t *testing.T) {
 			if retry.Trigger != policy.TriggerBatchRetry || retry.RequestID != next.Items[0].RequestID || retry.ExpectedHead != a.Head {
 				t.Fatal(retry)
 			}
-			if result := h.finishAndWait(retry.ID, ExecResult{Draft: draftFor("o", "bad", 2, "abc")}); result.Outcome != state.OutcomeSucceeded || result.DraftID == "" || result.Publish != nil {
+			if result := h.finishAndWait(retry.ID, ExecResult{Draft: draftFor("o", "bad", 2, "abc")}); result.Outcome != state.OutcomeSucceeded || result.DraftID == "" {
 				t.Fatal(result)
 			}
 			if after, err := h.engine.PreviewBatchRetry(h.ctx, BatchFilter{}); err != nil || after.Retryable != 0 || after.Skipped["succeeded"] != 1 {

@@ -141,10 +141,7 @@ func TestDiscoveryVerificationSkipsOnlyUnverifiedFailureNotification(t *testing.
 	realFailure.ErrorClass = policy.ErrClassTimeout
 	f.attempts = []engine.AttemptView{pending, realFailure}
 	events, err := m.Refresh(t.Context())
-	if err != nil || len(events) != 1 {
-		t.Fatalf("events: %+v, err %v", events, err)
-	}
-	if alert, ok := events[0].(EventReviewError); !ok || alert.AttemptID != "a2" || alert.Publish {
-		t.Fatal(events)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("expected quiet refresh without interrupting notifications, got events=%+v err=%v", events, err)
 	}
 }

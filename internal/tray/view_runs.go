@@ -73,25 +73,8 @@ func (m *Model) runsSidebar(c *ui.Context, attempts []engine.AttemptView, prs []
 		pad = 14
 	}
 	ui.Column(c).Fill().BorderWidth(0, 1, 0, 0).BorderColor(pal.Border).Padding(12, pad).Gap(12).Children(func() {
-		uiPageHeader(c, m.Text("navRuns"), fmt.Sprintf(m.Text("runsActiveCount"), active), func() {
-			button := uiButtonStyled(c, m.Text("customLinkToggle"), btnPrimary, 7.5, 3.5, 12).Shrink(0).
-				Disabled(m.suspendedInput != nil && m.manualEnqueueBusy())
-			if button.Clicked() {
-				m.setManualReviewOpen(true)
-				c.Invalidate()
-			}
-		})
+		uiPageHeader(c, m.Text("navRuns"), fmt.Sprintf(m.Text("runsActiveCount"), active), nil)
 		m.jobsQueue(c, attempts, prs, groups, drafts)
-		if m.queueFilter == queueFilterFailed {
-			if uiButtonSmall(c, m.Text("batchRetry"), btnSecondary).AlignSelf(ui.Start).Clicked() {
-				m.openBatch(false)
-			}
-		} else if b := m.batchSnapshot(); b.reopenable() {
-			if uiButtonSmall(c, m.Text(b.reopenLabelKey()), btnSecondary).AlignSelf(ui.Start).Clicked() {
-				m.showBatch(true)
-				c.Invalidate()
-			}
-		}
 	})
 }
 

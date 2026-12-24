@@ -235,7 +235,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 	}
 	current := ra.version == e.pullVersion(key) && ra.cause == ""
-	verifiedClosed := current && result.ClosedPR != nil && result.ClosedPR.State == "closed" && result.ClosedPR.Matches(key.Owner, key.Repo, key.Number)
+	verifiedClosed := current && ((result.ClosedPR != nil && result.ClosedPR.State == "closed" && result.ClosedPR.Matches(key.Owner, key.Repo, key.Number)) ||
+		(!result.PRUnverified && errClass == policy.ErrClassRefused && strings.Contains(errText, "is closed; only open PRs can be reviewed")))
 	if (outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut) && !verifiedClosed &&
 		(result.PRUnverified || result.ClosedPR != nil || (errClass == policy.ErrClassRefused && needsVerification(errText))) {
 		errClass = policy.ErrClassUnverified
@@ -291,7 +292,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 		// Persist the hold with the draft finish so a crash before the publication
 		// journal entry cannot strand a completed watch review.
-		if !suppressPost && ra.attempt.Trigger == policy.TriggerWatch && e.effectiveAutoPostForPR(pr) && !draft.IsIncomplete() {
+		if !suppressPost && !draftCoverageFailed(&draft) && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
 		checked.closedRequests = result.closedRequests
@@ -457,7 +458,6 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			Warnings: []string{"Skipped no-op incremental review: 0 PR files changed since the last published review."},
 		})
 	} else if outcome == state.OutcomeSucceeded && draftID != "" {
-		incomplete := result.Draft != nil && result.Draft.IsIncomplete()
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), ra.attempt.Trigger)
 		switch {
 		case suppressPost:
@@ -466,17 +466,20 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 				why = ReasonHeadChanged
 			}
 			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: why})
+		case draftCoverageFailed(result.Draft):
+			if ok {
+				e.recordPublication(pr, id, draftID, state.Publication{
+					Status:   "skipped",
+					Warnings: []string{incompleteAutoPostWarning(draftID)},
+				})
+			}
 		case ev.Publish != nil:
 			e.queueDeferred(pr, id, draftID, head, ra.attempt.Trigger, *ev.Publish)
 		case !ok:
 			// A hold that can clear later keeps the draft queued for a retry.
-			if deferrableAutoPostReason(reason) && !incomplete {
+			if deferrableAutoPostReason(reason) {
 				e.deferAutoPost(pr, id, draftID, head, ra.attempt.Trigger, string(reason))
 			}
-		case incomplete:
-			warn := incompleteAutoPostWarning(draftID)
-			e.logf("attempt %s: %s", id, warn)
-			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Warnings: []string{warn}})
 		case e.shutdown:
 			// A review that only finishes during graceful shutdown is queued
 			// for the next start, which confirms the scope before publishing.

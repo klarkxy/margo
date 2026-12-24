@@ -141,17 +141,12 @@ func TestUIEndToEndNavigation(t *testing.T) {
 				t.Fatalf("staged edit lost across pages: concurrency=%q dirty=%v", m.cfgForm.Concurrency, m.cfgDirty)
 			}
 
-			// Reviews: select PR #13 (b, the first row under the reversed All PRs
-			// order), then return to the remembered scheduling subpage and open
-			// PR preview on the review defaults subpage.
+			// Overview -> Runs: select PR #13, then return to Settings and open PR preview.
 			click(m.Text("navWorkbench"))
 			if m.destination() != navReviews {
-				t.Fatalf("reviews destination = %d", m.destination())
+				t.Fatalf("overview destination = %d", m.destination())
 			}
-			click(m.Text("wbModePRs"))
-			if m.WBMode() != wbModePRs {
-				t.Fatalf("review mode = %d", m.WBMode())
-			}
+			click(m.Text("navRuns"))
 			click("Add routing rules")
 			if repo, number := m.Selection(); repo != "acme/app" || number != 13 {
 				t.Fatalf("selection = %s#%d", repo, number)
@@ -230,8 +225,8 @@ func TestUIEndToEndNavigation(t *testing.T) {
 			}
 			m.navigate(navReviews)
 			v.Frame()
-			if m.WBMode() != wbModePRs || v.HasText(m.Text("prApplied")) {
-				t.Fatalf("review mode lost or preview leaked to workbench: mode=%d", m.WBMode())
+			if v.HasText(m.Text("prApplied")) || !v.HasText(m.Text("ovRecentRuns")) {
+				t.Fatalf("overview not rendered or preview leaked: %q", v.Texts())
 			}
 
 			// Navigation, preview and explicit jumps must stay read-only.
@@ -252,9 +247,8 @@ func TestUIEndToEndNavigation(t *testing.T) {
 	}
 }
 
-// TestUIEndToEndAcceptance covers the sample PR #154 acceptance walk: unselect
-// one finding, open run history, return to the finding list, switch PRs and
-// come back with the selection and totals intact.
+// TestUIEndToEndAcceptance covers inspecting a PR's read-only findings and
+// run history inside Runs without any write side effects.
 func TestUIEndToEndAcceptance(t *testing.T) {
 	d := draft("acceptance-154")
 	d.Owner, d.Repo, d.Number, d.HeadSHA = "klarkxy", "margo", 154, "32cca84"
@@ -269,47 +263,25 @@ func TestUIEndToEndAcceptance(t *testing.T) {
 	f := &fakeClient{status: status, drafts: []store.Draft{d}, attempts: []engine.AttemptView{a}, prs: []engine.PRView{pr154, pr160}}
 	m := NewModel(f)
 	m.SetWindowVisible(true)
-	m.setup.escaped = true
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	m.Select("klarkxy/margo", 154)
+	m.JumpToPR("klarkxy/margo", 154)
 	v := ui.NewTester(m.View, 1180, 760)
-	baselineSettle(t, m, v, nil)
-	click := func(label string) {
-		t.Helper()
-		v.Frame()
-		if err := v.Click(label); err != nil {
-			t.Fatalf("click %q: %v (texts=%q)", label, err, v.Texts())
-		}
-		v.Frame()
+	baselineSettle(t, m, v, func(v *ui.Tester) bool { return v.HasText(fmt.Sprintf(m.Text("findingsScope"), 3, 2, 1)) })
+	if v.HasText(m.Text("draftPreviewPublish")) || v.HasText(m.Text("discardDraft")) {
+		t.Fatalf("read-only PR detail exposed draft approval buttons: %q", v.Texts())
 	}
-
-	click(m.Text("publish"))
-	selected := fmt.Sprintf(m.Text("draftWillPublish"), 1, 2)
-	if !v.HasText(selected) {
-		t.Fatalf("unselecting one finding lost the 1/2 count: %q", v.Texts())
+	if err := v.Click(fmt.Sprintf("%s 1", m.Text("historyTab"))); err != nil {
+		t.Fatalf("click history tab: %v", err)
 	}
-	click(fmt.Sprintf("%s 1", m.Text("historyTab")))
-	if v.HasText(m.Text("discardDraft")) || v.HasText(m.Text("draftPreviewPublish")) {
-		t.Fatalf("run history exposed draft actions: %q", v.Texts())
+	v.Frame()
+	if err := v.Click(fmt.Sprintf("%s 3", m.Text("resultsTab"))); err != nil {
+		t.Fatalf("click results tab: %v", err)
 	}
-	click(fmt.Sprintf("%s 3", m.Text("resultsTab")))
-	if !v.HasText(selected) || !v.HasText(m.Text("discardDraft")) {
-		t.Fatalf("returning from history lost selection or actions: %q", v.Texts())
-	}
-
-	click(m.Text("wbModePRs"))
-	click(pr160.Title)
-	if repo, number := m.Selection(); repo != "klarkxy/margo" || number != 160 {
-		t.Fatalf("selection did not move to PR 160: %s#%d", repo, number)
-	}
-	click(pr154.Title)
-	if repo, number := m.Selection(); repo != "klarkxy/margo" || number != 154 {
-		t.Fatalf("selection did not return to PR 154: %s#%d", repo, number)
-	}
-	if !v.HasText(selected) || !v.HasText(fmt.Sprintf(m.Text("findingsScope"), 3, 2, 1)) {
-		t.Fatalf("switching PRs lost the selection or finding totals: %q", v.Texts())
+	v.Frame()
+	if !v.HasText(fmt.Sprintf(m.Text("findingsScope"), 3, 2, 1)) {
+		t.Fatalf("returning from history lost finding totals: %q", v.Texts())
 	}
 	f.mu.Lock()
 	saves, posts := f.saveCalls, f.postCalls
@@ -329,8 +301,8 @@ func TestUIEndToEndLocalesAndThemes(t *testing.T) {
 		dest  int
 		marks []string
 	}{
-		{name: "reviews", dest: navReviews, marks: []string{"navWorkbench", "wbModePRs"}},
-		{name: "runs", dest: navRuns, marks: []string{"navRuns", "customLinkToggle"}},
+		{name: "overview", dest: navReviews, marks: []string{"navWorkbench", "ovRecentRuns"}},
+		{name: "runs", dest: navRuns, marks: []string{"navRuns", "runsTabQueue", "runsTabLive"}},
 		{name: "repos", dest: navRepositories, marks: []string{"navRepos", "repoListTab", "routesTab"}},
 		{name: "models", dest: navModels, marks: []string{"subModel", "defaultModelSec", "cfgProvSec", "poolQuickPick"}},
 		{name: "usage", dest: navTelemetry, marks: []string{"navTelemetry", "usageTab", "uLocalResources"}},

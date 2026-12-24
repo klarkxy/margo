@@ -58,7 +58,16 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	retriesRemaining := max(0, policy.MaxRetries-a.Retry)
+	maxRetries := policy.MaxRetries
+	if watchSettings, err := store.ResolveWatch(cfg); err == nil {
+		maxRetries = policy.EffectiveMaxRetries(watchSettings)
+	}
+	retriesRemaining := max(0, maxRetries-a.Retry)
+	if a.Trigger == policy.TriggerBatchRetry {
+		// Batch retries are one-shot attempts; drop truncated directions rather than
+		// failing with IncompleteRetryableError when no follow-up batch retry exists.
+		retriesRemaining = 0
+	}
 	deps := runner.Deps{
 		Config:            cfg,
 		Ledger:            x.Book,
@@ -212,6 +221,10 @@ func incompleteAutoPostWarning(draftID string) string {
 	return fmt.Sprintf("auto-post skipped: review draft %s is incomplete (one or more agents failed or timed out); inspect or publish manually with: margo post %s", draftID, draftID)
 }
 
+func draftCoverageFailed(d *store.Draft) bool {
+	return d != nil && d.Coverage != nil && d.Coverage.Status == store.CoverageFailed
+}
+
 func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication {
 	cfg, err := p.loadForPost()
 	if err != nil {
@@ -227,12 +240,8 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 			if !cfg.EffectiveAutoPost(draft.Owner+"/"+draft.Repo) && !cfg.HasAnyRouteAutoPostEnabled() {
 				return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 			}
-			if draft.IsIncomplete() {
-				warn := incompleteAutoPostWarning(draftID)
-				if p.Logf != nil {
-					p.Logf("auto-post draft %s: %s", draftID, warn)
-				}
-				return state.Publication{Status: "skipped", Warnings: []string{warn}}
+			if draftCoverageFailed(&draft) {
+				return state.Publication{Status: "skipped", Warnings: []string{incompleteAutoPostWarning(draftID)}}
 			}
 		}
 	} else if !cfg.Watch.AutoPost {

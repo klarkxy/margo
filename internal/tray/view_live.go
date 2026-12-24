@@ -1,7 +1,6 @@
 package tray
 
 import (
-	"context"
 	"fmt"
 	"math"
 	"strings"
@@ -11,7 +10,6 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/review"
-	"github.com/klarkxy/margo/internal/state"
 )
 
 func workerStateTone(s review.WorkerState) tone {
@@ -318,11 +316,6 @@ func (m *Model) livePRSection(c *ui.Context, livePRs []api.LivePR, prLimit int, 
 						}
 						if uiButtonSmall(c, m.Text("liveOpenDetail"), btnQuiet).Clicked() {
 							m.openLiveAttemptDetail(pr, attempts)
-						}
-						if key, err := state.ParsePRKey(pr.PR); err == nil {
-							if uiButtonSmall(c, m.Text("cancel"), btnDanger).Clicked() {
-								m.Run(func(ctx context.Context) error { return m.Cancel(ctx, key.FullName(), key.Number) })
-							}
 						}
 					})
 				})

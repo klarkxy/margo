@@ -16,7 +16,6 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
-	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
@@ -669,73 +668,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			openDrafts[draft.ID] = draft
 		}
 	}
-	type postedCandidate struct {
-		attempt engine.AttemptView
-		key     notifyKey
-	}
 	var events []Event
 	var markKeys []notifyKey
-	var postedCandidates []postedCandidate
-	mark := func(key notifyKey) {
-		markKeys = append(markKeys, key)
-		notified[key] = true
-	}
-	if attemptsFresh && attemptNotificationsReady {
-		resolved := resolvedDrafts(drafts)
-		for _, attempt := range attempts {
-			draftKey := notifyKey{attemptID: attempt.ID, kind: "draft"}
-			postedKey := notifyKey{attemptID: attempt.ID, kind: "posted"}
-			errorKey := notifyKey{attemptID: attempt.ID, kind: "error"}
-			repo, number := attemptPRParts(attempt)
-			old, seen := oldAttempts[attempt.ID]
-			if attemptError(attempt) && attempt.ErrorClass != policy.ErrClassUnverified && attempt.ErrorClass != policy.ErrClassTooLarge &&
-				(!seen || attemptRunning(old)) && !notified[errorKey] {
-				events = append(events, EventReviewError{Repo: repo, Number: number, AttemptID: attempt.ID, Error: attempt.Error})
-				mark(errorKey)
-			}
-			if !draftsFresh {
-				continue
-			}
-			oldDraft, draftSeen := draftNotificationAttempts[attempt.ID]
-			if publishFailed(attempt) && (!draftSeen || !publishFailed(oldDraft)) && !resolved[attempt.DraftID] && !notified[errorKey] {
-				events = append(events, EventReviewError{Repo: repo, Number: number, AttemptID: attempt.ID, Error: attempt.Publish.Error, Publish: true})
-				mark(errorKey)
-				continue
-			}
-			if attemptDone(attempt) && (!draftSeen || !attemptDone(oldDraft)) && attempt.DraftID != "" {
-				if draft, ok := openDrafts[attempt.DraftID]; ok && !notified[draftKey] {
-					events = append(events, EventDraftReady{Repo: repo, Number: number, DraftID: attempt.DraftID, Findings: draft.PostableCount, AttemptID: attempt.ID})
-					mark(draftKey)
-				}
-			}
-			if publishPosted(attempt) && (!draftSeen || !publishPosted(oldDraft)) && !notified[postedKey] {
-				if summary, ok := draftSummaries[attempt.DraftID]; ok {
-					events = append(events, EventDraftPosted{Repo: repo, Number: number, DraftID: attempt.DraftID, Findings: summary.PostableCount, AttemptID: attempt.ID})
-					mark(postedKey)
-				} else if attempt.DraftID != "" {
-					postedCandidates = append(postedCandidates, postedCandidate{attempt: attempt, key: postedKey})
-				}
-			}
-		}
-	}
 	draftNotificationsComplete := draftsFresh
-	for _, candidate := range postedCandidates {
-		if ctx.Err() != nil {
-			draftNotificationsComplete = false
-			break
-		}
-		draft, _, err := m.client.DraftPreview(ctx, candidate.attempt.DraftID, nil)
-		if err != nil && ctx.Err() != nil {
-			draftNotificationsComplete = false
-			break
-		}
-		if err != nil {
-			continue
-		}
-		repo, number := attemptPRParts(candidate.attempt)
-		events = append(events, EventDraftPosted{Repo: repo, Number: number, DraftID: candidate.attempt.DraftID, Findings: countPostable(draft.Findings), AttemptID: candidate.attempt.ID})
-		mark(candidate.key)
-	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1056,27 +991,7 @@ func (m *Model) TrayState() State {
 			return StateOffline
 		}
 	}
-	resolved := resolvedDrafts(drafts)
-	closed := make(map[state.PRKey]bool)
-	for _, view := range prs {
-		if relevantError(view, resolved) {
-			return StateError
-		}
-		if closedForInbox(view) {
-			closed[view.Key] = true
-		}
-	}
 	publishing := m.publishingDraftIDs(prs, drafts)
-	for _, draft := range drafts {
-		if actionableDraft(draft, publishing) && !closed[state.NewPRKey(draft.Owner, draft.Repo, draft.Number)] {
-			return StatePending
-		}
-	}
-	for _, access := range status.RepoAccess {
-		if repoAccessActionable(access) {
-			return StatePending
-		}
-	}
 	for _, attempt := range attempts {
 		if attemptRunning(attempt) {
 			return StateBusy
@@ -1094,7 +1009,7 @@ func (m *Model) TrayState() State {
 }
 
 func (m *Model) Tooltip() string {
-	status, attempts, prs, drafts, err, online, refresh := m.refreshSnapshot()
+	status, attempts, prs, _, err, online, refresh := m.refreshSnapshot()
 	if !online {
 		label := refresh.offlineLabel(err)
 		tip := "Margo: " + m.Text(label)
@@ -1114,7 +1029,6 @@ func (m *Model) Tooltip() string {
 			queued++
 		}
 	}
-	attentionCount := len(attentionItems(m.groupsFor(attempts, prs, drafts), status.RepoAccess))
 	var lines []string
 	health := status.Health
 	if health != nil {
@@ -1122,7 +1036,7 @@ func (m *Model) Tooltip() string {
 			lines = append(lines, m.Text(label))
 		}
 	}
-	lines = append(lines, fmt.Sprintf(m.Text("tipCounts"), running, queued, attentionCount))
+	lines = append(lines, fmt.Sprintf(m.Text("tipCounts"), running, queued))
 	if health != nil {
 		lines = append(lines, m.discoveryHealthLabels(health)...)
 	}

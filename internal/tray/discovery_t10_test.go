@@ -433,7 +433,7 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 		if _, err := m.Refresh(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		m.SetWBMode(wbModePRs)
+		m.JumpToPR("o/r", 7)
 		page := ui.NewTester(m.View, 1180, 760)
 		if !page.HasText(m.Text("reason_verification_pending")) || !page.HasText(m.Text("errClass_pr_unverified")) {
 			t.Fatalf("verification pending explanation missing: %q", page.Texts())
