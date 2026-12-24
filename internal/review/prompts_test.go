@@ -519,7 +519,7 @@ func TestInternalReasoningAndHandoffsDefaultToEnglish(t *testing.T) {
 			}
 
 			planTask := PlanTask(input, tc.code)
-			wantPlanLine := "Write `name`, `focus`, and `questions` in English (keep `assessment.summary` and `assessment.direction` in " + tc.wantName + ")."
+			wantPlanLine := "Write `focus` and `questions` in English (keep `name`, `assessment.summary`, and `assessment.direction` in " + tc.wantName + ")."
 			if !strings.Contains(planTask, wantPlanLine) {
 				t.Fatalf("plan task missing %q:\n%s", wantPlanLine, planTask)
 			}
@@ -550,5 +550,60 @@ func TestInternalReasoningAndHandoffsDefaultToEnglish(t *testing.T) {
 	compaction := template("compaction.md")
 	if !strings.Contains(compaction, "Write the summary in English") {
 		t.Fatalf("compaction prompt should instruct English summary:\n%s", compaction)
+	}
+}
+
+func TestRunSendsEnglishReasoningPromptsForSurveyAndGroups(t *testing.T) {
+	for _, planMode := range []string{"survey", "groups"} {
+		t.Run(planMode, func(t *testing.T) {
+			input := testInput()
+			if planMode == "survey" {
+				input = surveyTestInput(t)
+			}
+			var reqs []llm.Request
+			stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+				reqs = append(reqs, req)
+				last := req.Messages[len(req.Messages)-1]
+				task := last.Parts[len(last.Parts)-1].Text
+				switch {
+				case strings.Contains(task, "# Your task: survey the change"):
+					return terminalEvents("", "1. Purpose: print 1.\n2. Facts: x.go:1.\n3. Open questions: none.")
+				case strings.Contains(task, "# Next task: plan the review"):
+					return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"- 范围：单行打印。\n- 验证缺口：无。","direction":""},"directions":[{"name":"输出行为","focus":"Check print behavior","questions":["Does x.go print 1?"]}]}`)
+				case strings.Contains(task, "# Next task: review direction"):
+					return terminalEvents("", `{"findings":[]}`)
+				default:
+					return terminalEvents("", `{"findings":[],"assessment":{"verdict":"approved","summary":"- 范围：单行打印。\n- 验证缺口：无。","direction":""}}`)
+				}
+			}}
+			res, err := Run(t.Context(), Options{Input: input, Plan: planMode, Language: "zh", Client: stream, Model: "fake"})
+			if err != nil || len(res.Failures) != 0 {
+				t.Fatalf("Run(%s): err=%v failures=%v", planMode, err, res.Failures)
+			}
+			if len(reqs) == 0 {
+				t.Fatalf("Run(%s): expected at least one LLM request", planMode)
+			}
+			for i, req := range reqs {
+				if !strings.Contains(req.System, "Always do your internal thinking, reasoning, and intermediate handoffs in English, regardless of the final output language.") {
+					t.Fatalf("req %d missing English internal reasoning instruction", i)
+				}
+				if !strings.Contains(req.System, "in Simplified Chinese.") {
+					t.Fatalf("req %d missing Simplified Chinese final output instruction", i)
+				}
+			}
+			if planMode == "survey" {
+				if len(reqs) < 3 {
+					t.Fatalf("survey plan expected >=3 requests, got %d", len(reqs))
+				}
+				surveyTask := reqs[0].Messages[0].Parts[2].Text
+				if !strings.Contains(surveyTask, "Write the reply in English") {
+					t.Fatalf("survey request missing English handoff instruction:\n%s", surveyTask)
+				}
+				planTask := reqs[1].Messages[len(reqs[1].Messages)-1].Parts[0].Text
+				if !strings.Contains(planTask, "Write `focus` and `questions` in English (keep `name`, `assessment.summary`, and `assessment.direction` in Simplified Chinese).") {
+					t.Fatalf("planner request missing split direction/user-facing language instruction:\n%s", planTask)
+				}
+			}
+		})
 	}
 }
