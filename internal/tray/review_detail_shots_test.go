@@ -67,9 +67,9 @@ func TestWorkbenchShots04DetailStates(t *testing.T) {
 		Direction: "把异步拉取序号收口到模型状态锁统一校验，避免在视图渲染层分散比对草稿编号，分层边界清晰且维护成本低。",
 	})
 	conflict.Findings = []finding.Finding{
-		{ID: "race", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: "切换仓库后，较早返回的请求可能覆盖当前草稿", Scenario: "前一个请求晚于新请求完成时，界面仍会写入旧结果。", Fix: "在写入前核对草稿 ID 和请求序号。"},
-		{ID: "cache", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: "刷新失败时清空了上次可用的结果"},
-		{ID: "timeout", Kind: finding.KindInvestigate, Severity: finding.SeverityLow, Path: "internal/api/client.go", StartLine: 77, EndLine: 80, Title: "确认慢速连接下的超时策略是否符合预期"},
+		{ID: "race", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: "切换仓库后，较早返回的请求可能覆盖当前草稿", Scenario: "前一个请求晚于新请求完成时，界面仍会写入旧结果。", Fix: "在写入前核对草稿 ID 和请求序号。"},
+		{ID: "cache", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: "刷新失败时清空了上次可用的结果"},
+		{ID: "timeout", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning, Path: "internal/api/client.go", StartLine: 77, EndLine: 80, Title: "确认慢速连接下的超时策略是否符合预期"},
 	}
 	run := testAttempt("run-154", "klarkxy/margo", 154, state.OutcomeSucceeded)
 	run.Trigger = policy.TriggerManual
@@ -101,7 +101,7 @@ func TestWorkbenchShots04DetailStates(t *testing.T) {
 		Summary: "只有待核实项，没有必改问题。",
 	})
 	local.Findings = []finding.Finding{
-		{ID: "timeout", Kind: finding.KindInvestigate, Severity: finding.SeverityLow, Path: "internal/api/client.go", StartLine: 77, EndLine: 80, Title: "确认慢速连接下的超时策略是否符合预期"},
+		{ID: "timeout", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning, Path: "internal/api/client.go", StartLine: 77, EndLine: 80, Title: "确认慢速连接下的超时策略是否符合预期"},
 	}
 	m = t04ShotFixture(t, []store.Draft{local}, nil)
 	m.Select("klarkxy/margo", 156)
@@ -115,7 +115,7 @@ func TestWorkbenchShots04DetailStates(t *testing.T) {
 		Direction: "勾选范围与发布动作分开展示。",
 	})
 	unselected.Findings = []finding.Finding{
-		{ID: "b", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: "切换仓库后，较早返回的请求可能覆盖当前草稿"},
+		{ID: "b", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: "切换仓库后，较早返回的请求可能覆盖当前草稿"},
 		{ID: "s", Kind: finding.KindSecurity, Severity: finding.SeverityCritical, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: "刷新失败时清空了上次可用的结果"},
 	}
 	m = t04ShotFixture(t, []store.Draft{unselected}, nil)

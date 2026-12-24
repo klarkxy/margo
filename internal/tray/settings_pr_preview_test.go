@@ -155,13 +155,15 @@ func TestPRPreviewScopeAndVersions(t *testing.T) {
 	s := m.prPreviewSnapshot()
 	a := f.prs[0]
 	base := m.comparePR(s, a, false)
-	m.cfgForm.UseDefaultAuthors = false
-	m.cfgForm.WatchAuthors = "OWNER"
+	m.cfgForm.Routes = []store.RouteConfig{
+		{Name: "skip-non-owner", Authors: []string{"!OWNER"}, Action: store.RouteActionSkip},
+		{Name: "owner", Authors: []string{"OWNER"}, Effort: "medium"},
+	}
 	m.stageConfigEdit()
 	s = m.prPreviewSnapshot()
 	r := m.comparePR(s, a, false)
-	if r.appliedScope != "prScopeMatch" || r.draftScope != "prRoleExcluded" {
-		t.Fatalf("author filters: %+v", r)
+	if r.appliedScope != "prScopeMatch" || r.draftScope != "prRuleSkipped" {
+		t.Fatalf("skip rule filter: %+v", r)
 	}
 	for name, edit := range map[string]func(*prPreviewSnapshot){
 		"inventory changed":   func(x *prPreviewSnapshot) { x.discovery.inventory.InventoryVersion = "other" },
@@ -414,7 +416,7 @@ func TestUIDefaultsPreviewOptIn(t *testing.T) {
 		v := ui.NewTester(m.View, 1164, 2200)
 		v.Frame()
 		texts := v.Texts()
-		order := []string{"cfgConcurrency", "cfgWaitForChecks", "qInterval", "qDebounce", "qJobTimeout", "quotaHour", "quotaDay", "quotaTokensDay"}
+		order := []string{"cfgConcurrency", "cfgWorkerConcurrency", "cfgWaitForChecks", "qInterval", "qDebounce", "qJobTimeout", "quotaHour", "quotaDay", "quotaTokensDay"}
 		prev := -1
 		for _, key := range order {
 			idx := exactTextIndex(texts, m.Text(key))

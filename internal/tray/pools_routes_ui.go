@@ -77,16 +77,7 @@ func clonePoolsMap(src map[string]store.PoolConfig) map[string]store.PoolConfig 
 }
 
 func cloneRoutesSlice(src []store.RouteConfig) []store.RouteConfig {
-	if src == nil {
-		return nil
-	}
-	out := make([]store.RouteConfig, len(src))
-	for i, r := range src {
-		r.Repos = slices.Clone(r.Repos)
-		r.Authors = slices.Clone(r.Authors)
-		out[i] = r
-	}
-	return out
+	return store.CloneRoutes(src)
 }
 
 func (m *Model) getModelProtocolOverride(fullSelection, bareModelID string) string {
@@ -244,10 +235,12 @@ func (m *Model) saveNewPoolDraft() bool {
 		next = existing
 	}
 	next.Strategy = strategy
+	next.Overflow = m.cfgForm.NewPoolOverflow
 	next.Models = members
 	m.cfgForm.Pools[name] = next
 	m.cfgForm.NewPoolName = ""
 	m.cfgForm.NewPoolStrategy = store.PoolStrategyFailover
+	m.cfgForm.NewPoolOverflow = false
 	m.cfgForm.NewPoolMember = ""
 	m.cfgForm.NewPoolMembers = nil
 	m.poolAddOpen = false
@@ -309,6 +302,9 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 						uiBadge(c, m.Text("providerDefaultTag"), toneSuccess)
 					}
 					uiBadge(c, m.poolStrategyLabel(pool), toneNeutral)
+					if pool.Overflow {
+						uiBadge(c, m.Text("poolOverflowTag"), toneInfo)
+					}
 					if len(refs) > 0 {
 						uiBadge(c, fmt.Sprintf(m.Text("poolRefCount"), len(refs)), toneInfo)
 					} else {
@@ -347,22 +343,34 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 					m.stageConfigEdit()
 				}
 
+				overflow := pool.Overflow
+				if uiSwitch(c, &overflow, m.Text("poolOverflowLabel")).Changed() {
+					pool.Overflow = overflow
+					m.cfgForm.Pools[name] = pool
+					m.stageConfigEdit()
+				}
+				ui.Text(c, m.Text("poolOverflowHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+
 				moveFrom, moveTo := -1, -1
 				removeMember := -1
 				for idx, member := range pool.Models {
 					idx, member := idx, member
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, fmt.Sprintf("%d.", idx+1)).FontSize(12).TextColor(pal.TextMuted)
-						ui.Text(c, member).FontSize(12).TextColor(pal.Text).Grow(1).MaxLines(1).Ellipsis("...")
-						if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("poolMoveUp"), member)).Clicked() {
-							moveFrom, moveTo = idx, idx-1
-						}
-						if idx+1 < len(pool.Models) && uiButtonStyled(c, m.Text("poolMoveDown"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("poolMoveDown"), member)).Clicked() {
-							moveFrom, moveTo = idx, idx+1
-						}
-						if len(pool.Models) > 1 && uiButtonStyled(c, m.Text("cfgDelete"), btnDanger, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("cfgDelete"), member)).Clicked() {
-							removeMember = idx
-						}
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+							ui.Text(c, fmt.Sprintf("%d.", idx+1)).FontSize(12).TextColor(pal.TextMuted)
+							ui.Text(c, member).FontSize(12).TextColor(pal.Text).Grow(1).MinWidth(120).MaxLines(1).Ellipsis("...")
+							m.configInlineModelConcurrency(c, pal, name, member, "")
+							if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("poolMoveUp"), member)).Clicked() {
+								moveFrom, moveTo = idx, idx-1
+							}
+							if idx+1 < len(pool.Models) && uiButtonStyled(c, m.Text("poolMoveDown"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("poolMoveDown"), member)).Clicked() {
+								moveFrom, moveTo = idx, idx+1
+							}
+							if len(pool.Models) > 1 && uiButtonStyled(c, m.Text("cfgDelete"), btnDanger, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("cfgDelete"), member)).Clicked() {
+								removeMember = idx
+							}
+						})
+						m.configModelConcurrencyError(c, pal, member, "")
 					})
 				}
 				if moveFrom >= 0 && moveTo >= 0 {
@@ -434,6 +442,13 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 					}
 				})
 
+				newOverflow := m.cfgForm.NewPoolOverflow
+				if uiSwitch(c, &newOverflow, m.Text("poolOverflowLabel")).Changed() {
+					m.cfgForm.NewPoolOverflow = newOverflow
+					m.cfgEditRev++
+				}
+				ui.Text(c, m.Text("poolOverflowHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+
 				ui.Text(c, m.Text("poolMembersLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				rmDraft := -1
 				for idx, member := range m.cfgForm.NewPoolMembers {
@@ -462,6 +477,7 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 					if uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
 						m.poolAddOpen = false
 						m.cfgForm.NewPoolName = ""
+						m.cfgForm.NewPoolOverflow = false
 						m.cfgForm.NewPoolMember = ""
 						m.cfgForm.NewPoolMembers = nil
 					}
@@ -520,12 +536,16 @@ func (m *Model) saveNewRouteDraft() bool {
 	m.cfgForm.NewRouteName = ""
 	m.cfgForm.NewRouteRepos = ""
 	m.cfgForm.NewRouteAuthors = ""
+	m.cfgForm.NewRouteWho = nil
+	m.cfgForm.NewRouteAction = store.RouteActionReview
+	m.cfgForm.NewRouteAutoPost = nil
 	m.cfgForm.NewRouteModel = ""
 	m.cfgForm.NewRouteIntensity = ""
 	m.cfgForm.NewRouteEffort = ""
 	m.routeAddOpen = false
 	delete(m.routeEditing, "route-new:advanced")
 	delete(m.routeEditing, "route-new:inspect")
+	delete(m.routeEditing, "route-new:model-opts")
 	m.stageConfigEdit()
 	return true
 }
@@ -589,6 +609,17 @@ func (m *Model) localizedAuthorToken(token string) string {
 }
 
 func (m *Model) routeSummary(route store.RouteConfig) string {
+	var parts []string
+	if route.Action != "" {
+		parts = append(parts, m.ruleActionLabel(route.Action))
+	}
+	if len(route.Who) > 0 {
+		whoLabels := make([]string, 0, len(route.Who))
+		for _, w := range route.Who {
+			whoLabels = append(whoLabels, m.ruleWhoTokenLabel(w))
+		}
+		parts = append(parts, m.Text("ruleWhoLabel")+"："+strings.Join(whoLabels, ", "))
+	}
 	reposSummary := strings.Join(route.Repos, ", ")
 	if reposSummary == "" {
 		reposSummary = m.Text("routeAllRepos")
@@ -602,7 +633,17 @@ func (m *Model) routeSummary(route store.RouteConfig) string {
 		authorsSummary = m.Text("routeAllAuthors")
 	}
 	summaryLine := fmt.Sprintf(m.Text("routeSummaryFormat"), m.Text("routeSummaryRepos"), reposSummary, m.Text("routeSummaryAuthors"), authorsSummary)
+	if len(parts) > 0 {
+		summaryLine = strings.Join(parts, " · ") + " · " + summaryLine
+	}
 	var overrides []string
+	if route.AutoPost != nil {
+		if *route.AutoPost {
+			overrides = append(overrides, m.Text("ruleAutoPostOn"))
+		} else {
+			overrides = append(overrides, m.Text("ruleAutoPostOff"))
+		}
+	}
 	if route.Model != "" {
 		overrides = append(overrides, m.Text("runPreviewModel")+" "+route.Model)
 	}
@@ -711,9 +752,32 @@ func (m *Model) resolveRoutePreview(cfg store.Config) (runPreview, error) {
 }
 
 func (m *Model) sampleScope() store.RunScope {
-	scope := store.RunScope{RepoName: m.runPreviewRepo, Author: m.runPreviewAuthor}
+	me := strings.TrimSpace(m.discoverySnapshot().inventory.Login)
+	if me == "" {
+		m.mu.Lock()
+		me = strings.TrimSpace(m.configSnap.ActiveGitHubUser)
+		m.mu.Unlock()
+	}
+	if me == "" {
+		me = strings.TrimSpace(m.cfgBase.GitHub.User)
+	}
+	scope := store.RunScope{
+		RepoName:       m.runPreviewRepo,
+		Author:         m.runPreviewAuthor,
+		Me:             me,
+		HasPostedDraft: m.runPreviewPosted,
+	}
 	if i := m.runPreviewRoleIdx - 1; i >= 0 && i < len(knownRoles) {
 		scope.AuthorAssociation = knownRoles[i]
+	}
+	switch m.runPreviewReqIdx {
+	case 1:
+		scope.ReviewersKnown = true
+		if me != "" {
+			scope.RequestedReviewers = []string{me}
+		}
+	case 2:
+		scope.ReviewersKnown = true
 	}
 	return scope
 }
@@ -757,6 +821,20 @@ func (m *Model) runPreviewRows(p runPreview) []previewRow {
 	}
 }
 
+func (m *Model) previewUsesRequested() bool {
+	if m.runPreviewReqIdx != 0 || m.runPreviewPosted {
+		return true
+	}
+	for _, r := range m.previewRoutes(m.cfgForm.Routes) {
+		for _, w := range r.Who {
+			if strings.TrimPrefix(strings.TrimSpace(w), "!") == store.RouteWhoRequested {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (m *Model) runPreviewInputs(c *ui.Context, pal palette, roleKey string) {
 	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
 		uiField(c, m.Text("runPreviewRepo"), &m.runPreviewRepo, "owner/repo")
@@ -780,13 +858,39 @@ func (m *Model) runPreviewInputs(c *ui.Context, pal palette, roleKey string) {
 		ui.Text(c, m.Text("runPreviewRole")).FontSize(12).Bold().TextColor(pal.TextMuted)
 		uiSegmented(c, &m.runPreviewRoleIdx, roleLabels, roleKey)
 	})
+	if m.previewUsesRequested() {
+		if m.runPreviewReqIdx < 0 || m.runPreviewReqIdx > 2 {
+			m.runPreviewReqIdx = 0
+		}
+		ui.Column(c).FillWidth().Gap(5).Children(func() {
+			ui.Text(c, m.Text("runPreviewRequested")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+				uiSegmented(c, &m.runPreviewReqIdx, []string{
+					m.Text("runPreviewUnspecified"),
+					m.Text("runPreviewRequestedYes"),
+					m.Text("runPreviewRequestedNo"),
+				}, roleKey+":req")
+				if uiButtonChoice(c, m.Text("runPreviewPostedDraft"), m.runPreviewPosted).Clicked() {
+					m.runPreviewPosted = !m.runPreviewPosted
+				}
+			})
+		})
+	}
 
 }
 
 func (m *Model) routeMatches() string {
 	cfg := store.Config{Routes: m.previewRoutes(m.cfgForm.Routes)}
 	s := previewScope(cfg, m.sampleScope())
-	matches := store.MatchRoutes(cfg, store.RouteContext{RepoName: s.RepoName, Author: s.Author, AuthorAssociation: s.AuthorAssociation})
+	matches := store.MatchRoutes(cfg, store.RouteContext{
+		RepoName:           s.RepoName,
+		Author:             s.Author,
+		AuthorAssociation:  s.AuthorAssociation,
+		Me:                 s.Me,
+		ReviewersKnown:     s.ReviewersKnown,
+		RequestedReviewers: s.RequestedReviewers,
+		HasPostedDraft:     s.HasPostedDraft,
+	})
 	var confirmed, pending []string
 	matched := make([]bool, len(cfg.Routes))
 	for _, match := range matches {
@@ -838,6 +942,72 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 			return
 		}
 		ui.Text(c, m.routeMatches()).FontSize(12.5).Bold().TextColor(pal.Accent)
+		if cfg, cerr := m.cfgForm.toConfig(m.cfgBase); cerr == nil {
+			cfg.Routes = m.previewRoutes(cfg.Routes)
+			s := previewScope(cfg, m.sampleScope())
+			ctx := store.RouteContext{
+				RepoName:           s.RepoName,
+				Author:             s.Author,
+				AuthorAssociation:  s.AuthorAssociation,
+				Me:                 s.Me,
+				ReviewersKnown:     s.ReviewersKnown,
+				RequestedReviewers: s.RequestedReviewers,
+				HasPostedDraft:     s.HasPostedDraft,
+			}
+			routes := store.EffectiveRoutes(cfg)
+			decisionUnknown := ""
+			for _, r := range routes {
+				if r.Action == "" {
+					continue
+				}
+				if reason := uncertainRoute(r, s); reason != "" {
+					decisionUnknown = reason
+					break
+				}
+				if store.MatchRouteConditions(r, ctx) {
+					break
+				}
+			}
+			eval := store.EvaluateReviewRules(routes, ctx)
+			decisionText := m.Text("prNoRuleMatched")
+			switch {
+			case decisionUnknown != "":
+				decisionText = m.Text(decisionUnknown)
+			case eval.State == store.RuleEvalIdentityUnknown:
+				decisionText = m.Text("previewIdentity")
+			case eval.State == store.RuleEvalReviewersUnknown:
+				decisionText = m.Text("previewRequested")
+			case eval.State == store.RuleEvalMatched:
+				name := strings.TrimSpace(eval.Route.Name)
+				if name == "" {
+					name = fmt.Sprintf("routes[%d]", eval.Index)
+				}
+				decisionText = fmt.Sprintf("#%d %s · %s", eval.Index+1, name, m.ruleActionLabel(eval.Action))
+			}
+			apOn, apSrc := cfg.EffectiveAutoPostFor(ctx)
+			apVal := m.Text("ruleAutoPostOff")
+			if apOn {
+				apVal = m.Text("ruleAutoPostOn")
+			}
+			apSourceLabel := m.autoPostSourceLabel(apSrc)
+			if decisionUnknown != "" || eval.State == store.RuleEvalIdentityUnknown || eval.State == store.RuleEvalReviewersUnknown {
+				if slices.ContainsFunc(routes, func(r store.RouteConfig) bool { return r.AutoPost != nil }) {
+					apVal = m.Text("prUncertain")
+					apSourceLabel = ""
+				}
+			}
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, m.Text("ruleDecisionCol")).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106)
+				ui.Text(c, decisionText).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0)
+			})
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, m.Text("ruleAutoPostCol")).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106)
+				ui.Text(c, apVal).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0)
+				if apSourceLabel != "" {
+					ui.Text(c, apSourceLabel).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(38)
+				}
+			})
+		}
 		m.routeMoveControls(c, pal)
 		m.routeComparison(c, pal, resolved)
 		for _, row := range m.runPreviewRows(resolved) {
@@ -954,6 +1124,24 @@ func (m *Model) routeInspectSamples(c *ui.Context, pal palette, choices routeCho
 			}
 		}
 	})
+	if m.previewUsesRequested() {
+		if m.runPreviewReqIdx < 0 || m.runPreviewReqIdx > 2 {
+			m.runPreviewReqIdx = 0
+		}
+		ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Wrap().Children(func() {
+			ui.Text(c, m.Text("runPreviewRequested")).FontSize(12).TextColor(pal.TextMuted)
+			reqLabels := []string{m.Text("runPreviewUnspecified"), m.Text("runPreviewRequestedYes"), m.Text("runPreviewRequestedNo")}
+			for idx, label := range reqLabels {
+				idx := idx
+				if uiButtonChoice(c, label, m.runPreviewReqIdx == idx).Clicked() {
+					m.runPreviewReqIdx = idx
+				}
+			}
+			if uiButtonChoice(c, m.Text("runPreviewPostedDraft"), m.runPreviewPosted).Clicked() {
+				m.runPreviewPosted = !m.runPreviewPosted
+			}
+		})
+	}
 }
 
 // routeInspectPanel shows the shared sample and the resolver's per-field
@@ -985,6 +1173,9 @@ func (m *Model) routeInspectPanel(c *ui.Context, pal palette, choices routeChoic
 }
 
 func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
+	m.ensureRulePreview(m.routeAddOpen)
+	ruleHits, ruleUnknown, unmatchedOpen, unknownOpen, hasHits, previewErr := m.ruleLiveHitCounts()
+
 	ui.Column(c).
 		FillWidth().
 		Padding(14, 16, 14, 16).
@@ -994,26 +1185,26 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 		}).
 		Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				ui.Text(c, m.Text("routesSectionTitle")).FontSize(13.5).Bold().TextColor(pal.Text)
+				ui.Text(c, m.Text("rulesSectionTitleNew")).FontSize(13.5).Bold().TextColor(pal.Text)
 				ui.Spacer(c)
 				if !m.previewOpen && uiButtonSmall(c, m.Text("routeTry"), btnSecondary).Clicked() {
 					m.previewOpen = true
 					m.previewDetails = false
 				}
-				if uiButtonSmall(c, "+ "+m.Text("routeAddToggle"), btnSecondary).Clicked() {
+				if uiButtonSmall(c, "+ "+m.Text("ruleAddToggleNew"), btnPrimary).Clicked() {
 					m.routeAddOpen = !m.routeAddOpen
 					if !m.routeAddOpen {
 						delete(m.routeEditing, "route-new:advanced")
 						delete(m.routeEditing, "route-new:inspect")
+						delete(m.routeEditing, "route-new:model-opts")
 					}
+					m.cfgEditRev++
 				}
 			})
-			if len(m.cfgForm.Routes) > 0 || m.routeAddOpen {
-				ui.Text(c, m.Text("routesSectionHint")).FontSize(12).TextColor(pal.TextMuted)
-			}
+			ui.Text(c, m.Text("rulesSectionHintNew")).FontSize(12).TextColor(pal.TextMuted)
 
 			if len(m.cfgForm.Routes) == 0 && !m.routeAddOpen {
-				ui.Text(c, m.Text("routesEmpty")).FontSize(12).TextColor(pal.TextMuted)
+				ui.Text(c, m.Text("rulesEmptyNew")).FontSize(12).TextColor(pal.Warning)
 			}
 
 			var choices routeChoices
@@ -1027,14 +1218,39 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 				route := &m.cfgForm.Routes[idx]
 				editKey := fmt.Sprintf("route-edit:%d", idx)
 				editing := m.routeEditing[editKey]
+				modelOptsKey := editKey + ":model-opts"
+				hasModelOpts := route.Model != "" || route.Effort != "" || route.Intensity != "" || route.Plan != "" || route.Timeout != ""
+				modelOptsOpen, modelOptsSet := m.routeEditing[modelOptsKey]
+				if !modelOptsSet {
+					modelOptsOpen = hasModelOpts
+				}
 
-				ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(7).Background(pal.SurfaceMuted).Radius(6).Children(func() {
+				ui.Column(c).Key(fmt.Sprintf("rule-card:%d", idx)).FillWidth().Padding(10, 12, 10, 12).Gap(7).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 					title := strings.TrimSpace(route.Name)
 					if title == "" {
 						title = fmt.Sprintf("routes[%d]", idx)
 					}
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-						ui.Text(c, fmt.Sprintf("#%d %s", idx+1, title)).FontSize(12).Bold().TextColor(pal.Text).MaxWidthPercent(100).MaxLines(2).Ellipsis("...")
+						ui.Text(c, fmt.Sprintf("#%d %s", idx+1, title)).FontSize(13).Bold().TextColor(pal.Text).MaxWidthPercent(100).MaxLines(2).Ellipsis("...")
+						uiBadge(c, m.ruleActionLabel(route.Action), m.ruleActionTone(route.Action))
+						if route.AutoPost != nil {
+							if *route.AutoPost {
+								uiBadge(c, m.Text("ruleAutoPostOn"), toneWarning)
+							} else {
+								uiBadge(c, m.Text("ruleAutoPostOff"), toneNeutral)
+							}
+						}
+						if hasHits && idx < len(ruleHits) {
+							hitTone := toneNeutral
+							hitLabel := fmt.Sprintf(m.Text("ruleHitsOpenPRs"), ruleHits[idx])
+							if idx < len(ruleUnknown) && ruleUnknown[idx] > 0 {
+								hitTone = toneWarning
+								hitLabel = fmt.Sprintf(m.Text("ruleHitsOpenPRsPending"), ruleHits[idx], ruleUnknown[idx])
+							} else if ruleHits[idx] > 0 {
+								hitTone = toneInfo
+							}
+							uiBadge(c, hitLabel, hitTone)
+						}
 						ui.Spacer(c)
 						if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s #%d", m.Text("poolMoveUp"), idx+1)).Clicked() {
 							moveFrom, moveTo = idx, idx-1
@@ -1055,6 +1271,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 								delete(m.routeEditing, editKey)
 								delete(m.routeEditing, editKey+":advanced")
 								delete(m.routeEditing, editKey+":inspect")
+								delete(m.routeEditing, modelOptsKey)
 							} else {
 								m.routeEditing[editKey] = true
 							}
@@ -1064,18 +1281,39 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 						}
 					})
 
-					ui.Text(c, m.routeSummary(*route)).FontSize(12).TextColor(pal.Text)
-
+					if !editing {
+						m.renderRuleConditionChips(c, pal, *route)
+					}
 					m.routeWarning(c, pal, *route)
 					m.routeNotices(c, pal, idx, *route)
 					if editing {
 						if uiField(c, m.Text("routeNameLabel"), &route.Name, "external-contributors").Changed() {
 							m.stageConfigEdit()
 						}
+						m.ruleActionAndAutoPostEditor(c, pal, fmt.Sprintf("route:%d", idx), &route.Action, &route.AutoPost, true)
 						ui.Text(c, m.Text("routeEditMatchSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
+						m.ruleWhoEditor(c, pal, &route.Who, true)
 						m.routeConditions(c, editKey, route, false, choices)
-						ui.Text(c, m.Text("routeEditOverrideSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
-						m.routeOverridesEditor(c, pal, fmt.Sprintf("route:%d", idx), &route.Model, &route.Intensity, &route.Effort, true)
+						m.ruleRoleChipsEditor(c, pal, &route.Authors, false)
+						if uiDisclosure(c, m.Text("ruleModelOptions"), modelOptsOpen).Clicked() {
+							if m.routeEditing == nil {
+								m.routeEditing = map[string]bool{}
+							}
+							m.routeEditing[modelOptsKey] = !modelOptsOpen
+						}
+						if modelOptsOpen {
+							m.routeOverridesEditor(c, pal, fmt.Sprintf("route:%d", idx), &route.Model, &route.Intensity, &route.Effort, true)
+							if route.Plan != "" || route.Timeout != "" {
+								ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+									if route.Plan != "" {
+										uiBadge(c, m.Text("runPreviewPlan")+": "+m.planValueLabel(route.Plan), toneNeutral)
+									}
+									if route.Timeout != "" {
+										uiBadge(c, m.Text("cfgTimeout")+": "+route.Timeout, toneNeutral)
+									}
+								})
+							}
+						}
 						ui.Text(c, m.Text("routeEditImpactSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
 						if m.routeInspectOpen(c, editKey, fmt.Sprintf("%s #%d", m.Text("routeInspectToggle"), idx+1)) {
 							m.routeInspectPanel(c, pal, choices)
@@ -1094,16 +1332,44 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 			}
 
 			if m.routeAddOpen {
-				ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
+				ui.Column(c).Key("rule-card:new").FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 					r := m.cfgForm.newRouteDraft()
 					if uiField(c, m.Text("routeNameLabel"), &m.cfgForm.NewRouteName, r.Name).Changed() {
 						m.cfgEditRev++
 					}
+					m.ruleActionAndAutoPostEditor(c, pal, "route-new", &m.cfgForm.NewRouteAction, &m.cfgForm.NewRouteAutoPost, false)
 					ui.Text(c, m.Text("routeEditMatchSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
+					m.ruleWhoEditor(c, pal, &m.cfgForm.NewRouteWho, false)
 					m.routeConditions(c, "route-new", &r, true, choices)
+					m.ruleRoleChipsEditor(c, pal, &r.Authors, true)
+					r = m.cfgForm.newRouteDraft()
 					m.routeWarning(c, pal, r)
-					ui.Text(c, m.Text("routeEditOverrideSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
-					m.routeOverridesEditor(c, pal, "route-new", &m.cfgForm.NewRouteModel, &m.cfgForm.NewRouteIntensity, &m.cfgForm.NewRouteEffort, false)
+					newHasModelOpts := m.cfgForm.NewRouteModel != "" || m.cfgForm.NewRouteIntensity != "" || m.cfgForm.NewRouteEffort != ""
+					newModelOptsOpen, newModelOptsSet := m.routeEditing["route-new:model-opts"]
+					if !newModelOptsSet {
+						newModelOptsOpen = newHasModelOpts
+					}
+					if uiDisclosure(c, m.Text("ruleModelOptions"), newModelOptsOpen).Clicked() {
+						if m.routeEditing == nil {
+							m.routeEditing = map[string]bool{}
+						}
+						m.routeEditing["route-new:model-opts"] = !newModelOptsOpen
+					}
+					if newModelOptsOpen {
+						m.routeOverridesEditor(c, pal, "route-new", &m.cfgForm.NewRouteModel, &m.cfgForm.NewRouteIntensity, &m.cfgForm.NewRouteEffort, false)
+					}
+					if hasHits && len(ruleHits) > len(m.cfgForm.Routes) {
+						draftIdx := len(m.cfgForm.Routes)
+						draftTone := toneInfo
+						draftLabel := fmt.Sprintf(m.Text("ruleHitsOpenPRs"), ruleHits[draftIdx])
+						if draftIdx < len(ruleUnknown) && ruleUnknown[draftIdx] > 0 {
+							draftTone = toneWarning
+							draftLabel = fmt.Sprintf(m.Text("ruleHitsOpenPRsPending"), ruleHits[draftIdx], ruleUnknown[draftIdx])
+						} else if ruleHits[draftIdx] == 0 {
+							draftTone = toneNeutral
+						}
+						uiBadge(c, draftLabel, draftTone)
+					}
 					ui.Text(c, m.Text("routeEditImpactSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
 					if m.routeInspectOpen(c, "route-new", m.Text("routeInspectToggle")) {
 						m.routeInspectPanel(c, pal, choices)
@@ -1114,24 +1380,44 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 							m.routeAddOpen = false
 							delete(m.routeEditing, "route-new:advanced")
 							delete(m.routeEditing, "route-new:inspect")
+							delete(m.routeEditing, "route-new:model-opts")
 							m.cfgForm.NewRouteName = ""
 							m.cfgForm.NewRouteRepos = ""
 							m.cfgForm.NewRouteAuthors = ""
+							m.cfgForm.NewRouteWho = nil
+							m.cfgForm.NewRouteAction = store.RouteActionReview
+							m.cfgForm.NewRouteAutoPost = nil
 							m.cfgForm.NewRouteModel = ""
 							m.cfgForm.NewRouteIntensity = ""
 							m.cfgForm.NewRouteEffort = ""
+							m.cfgEditRev++
 						}
-						if uiButtonSmall(c, "+ "+m.Text("routeCreateBtn"), btnPrimary).Disabled(!routeHasOverrides(r)).Clicked() {
+						if uiButtonSmall(c, "+ "+m.Text("ruleCreateBtnNew"), btnPrimary).Disabled(!routeHasOverrides(r)).Clicked() {
 							m.saveNewRouteDraft()
 						}
 					})
+				})
+			}
+
+			if hasHits && unmatchedOpen > 0 {
+				ui.Text(c, fmt.Sprintf(m.Text("ruleUnmatchedOpenPRs"), unmatchedOpen)).FontSize(12).TextColor(pal.TextMuted)
+			}
+			if hasHits && unknownOpen > 0 {
+				ui.Text(c, fmt.Sprintf(m.Text("ruleUnknownOpenPRs"), unknownOpen)).FontSize(12).TextColor(pal.Warning)
+			}
+			if !hasHits && previewErr != nil {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Text(c, m.Text("rulePreviewError")).FontSize(12).TextColor(pal.Warning)
+					if uiButtonSmall(c, m.Text("rulePreviewRetry"), btnSecondary).Clicked() {
+						m.retryRulePreview(m.routeAddOpen)
+					}
 				})
 			}
 		})
 }
 
 func (m *Model) roleLabel(role string) string {
-	switch role {
+	switch strings.ToUpper(strings.TrimSpace(role)) {
 	case "MANNEQUIN":
 		return m.Text("roleMannequin")
 	case "OWNER":
@@ -1227,4 +1513,254 @@ func (m *Model) configPerModelProtocolSection(c *ui.Context, pal palette, provid
 	if protoIdx != prevProto {
 		m.setModelProtocolOverride(fullSelection, modelID, modelProtocolChoices[protoIdx])
 	}
+}
+
+func poolMemberConcurrencyFocusKey(poolName, modelKey string) string {
+	return "pool:" + poolName + ":models." + modelKey + ".max_concurrency"
+}
+
+func (m *Model) modelConcurrencyCandidates(fullSelection, bareModelID string) []string {
+	fullSelection = strings.TrimSpace(fullSelection)
+	bareModelID = strings.TrimSpace(bareModelID)
+	if fullSelection == "" || store.IsPoolSyntax(fullSelection) {
+		return nil
+	}
+	canonCfg := store.Config{Providers: m.cfgForm.Providers, AllowLocalMagpie: m.cfgBase.AllowLocalMagpie}
+	canon := store.CanonicalModelEndpoint(canonCfg, fullSelection)
+	if bareModelID == "" {
+		if trimmed, ok := strings.CutPrefix(fullSelection, "//"); ok {
+			bareModelID = trimmed
+		} else if canon != "" {
+			if prefix, rest, ok := strings.Cut(canon, "/"); ok && prefix != "" && rest != "" {
+				if prefix == store.LocalMagpieProviderName && len(m.cfgForm.Providers) == 0 {
+					bareModelID = rest
+				} else {
+					for _, p := range m.cfgForm.Providers {
+						if p.Name == prefix {
+							bareModelID = rest
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	var out []string
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" || strings.HasPrefix(k, "//") || slices.Contains(out, k) {
+			return
+		}
+		out = append(out, k)
+	}
+	// Match runtime WorkerPool limitFor (ModelConcurrency on canonical bucket):
+	// never write max_concurrency to a // selection key that limitFor ignores.
+	add(canon)
+	if !strings.HasPrefix(fullSelection, "//") {
+		add(fullSelection)
+	}
+	add(bareModelID)
+	return out
+}
+
+func (m *Model) getModelConcurrencyInput(fullSelection, bareModelID string) (key, raw string) {
+	candidates := m.modelConcurrencyCandidates(fullSelection, bareModelID)
+	if len(candidates) == 0 {
+		return "", ""
+	}
+	for _, cand := range candidates {
+		if v, ok := m.cfgForm.ModelConcurrencyInputs[cand]; ok {
+			return cand, v
+		}
+	}
+	for _, cand := range candidates {
+		if ms, ok := m.cfgForm.Models[cand]; ok && ms.MaxConcurrency > 0 {
+			return cand, strconv.Itoa(ms.MaxConcurrency)
+		}
+	}
+	for _, cand := range candidates {
+		if _, ok := m.cfgForm.Models[cand]; ok {
+			return cand, ""
+		}
+	}
+	return candidates[0], ""
+}
+
+func (m *Model) setModelConcurrencyInput(fullSelection, bareModelID, raw string) {
+	candidates := m.modelConcurrencyCandidates(fullSelection, bareModelID)
+	if len(candidates) == 0 {
+		return
+	}
+	key, _ := m.getModelConcurrencyInput(fullSelection, bareModelID)
+	if key == "" {
+		key = candidates[0]
+	}
+	fieldKey := "models." + key + ".max_concurrency"
+	n, parseErr := parseOptInt(raw, fieldKey)
+	if parseErr == nil {
+		if n == 0 && strings.TrimSpace(raw) == "" && m.cfgBase.Models[key].MaxConcurrency == 0 {
+			delete(m.cfgForm.ModelConcurrencyInputs, key)
+			if len(m.cfgForm.ModelConcurrencyInputs) == 0 {
+				m.cfgForm.ModelConcurrencyInputs = nil
+			}
+		} else {
+			if m.cfgForm.ModelConcurrencyInputs == nil {
+				m.cfgForm.ModelConcurrencyInputs = map[string]string{}
+			}
+			m.cfgForm.ModelConcurrencyInputs[key] = raw
+		}
+		if m.cfgForm.Models == nil && n > 0 {
+			m.cfgForm.Models = map[string]store.ModelSettings{}
+		}
+		ms := m.cfgForm.Models[key]
+		ms.MaxConcurrency = n
+		if ms == (store.ModelSettings{}) {
+			delete(m.cfgForm.Models, key)
+		} else {
+			m.cfgForm.Models[key] = ms
+		}
+		if n == 0 {
+			// Clear any redundant sibling key (e.g. bare alongside canon) so
+			// restoring unlimited (0) actually removes the runtime override.
+			for _, sibling := range candidates {
+				if sibling == key {
+					continue
+				}
+				delete(m.cfgForm.ModelConcurrencyInputs, sibling)
+				if sib, ok := m.cfgForm.Models[sibling]; ok && sib.MaxConcurrency > 0 {
+					sib.MaxConcurrency = 0
+					if sib == (store.ModelSettings{}) {
+						delete(m.cfgForm.Models, sibling)
+					} else {
+						m.cfgForm.Models[sibling] = sib
+					}
+				}
+			}
+			if len(m.cfgForm.ModelConcurrencyInputs) == 0 {
+				m.cfgForm.ModelConcurrencyInputs = nil
+			}
+		}
+		if len(m.cfgForm.Models) == 0 {
+			m.cfgForm.Models = nil
+		}
+	} else {
+		if m.cfgForm.ModelConcurrencyInputs == nil {
+			m.cfgForm.ModelConcurrencyInputs = map[string]string{}
+		}
+		m.cfgForm.ModelConcurrencyInputs[key] = raw
+	}
+	m.stageConfigEdit()
+}
+
+func uiCompactInput(c *ui.Context, value *string, placeholder string, width float32) ui.Element {
+	colors := pal(c)
+	var input ui.Element
+	ui.Row(c).
+		Width(width).
+		PaddingX(8).
+		PaddingY(4).
+		AlignItems(ui.Center).
+		Background(colors.Surface).
+		Border(1, colors.BorderStrong).
+		Radius(6).
+		Children(func() {
+			input = ui.TextInputBase(c, value).
+				Grow(1).
+				Placeholder(placeholder).
+				FontSize(12).
+				TextColor(colors.Text)
+		})
+	return input
+}
+
+func (m *Model) configInlineModelConcurrency(c *ui.Context, pal palette, poolName, fullSelection, bareModelID string) {
+	key, raw := m.getModelConcurrencyInput(fullSelection, bareModelID)
+	if key == "" {
+		return
+	}
+	focusKey := poolMemberConcurrencyFocusKey(poolName, key)
+	edit := raw
+	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, m.Text("modelConcurrencyShort")).FontSize(12).TextColor(pal.TextMuted)
+		input := uiCompactInput(c, &edit, m.Text("modelConcurrencyUnlimitedShort"), 56).
+			Label(fmt.Sprintf(m.Text("modelConcurrencyFor"), fullSelection))
+		m.focusConfigEditor(focusKey, input)
+		if input.Changed() {
+			m.setModelConcurrencyInput(fullSelection, bareModelID, edit)
+		}
+	})
+}
+
+func (m *Model) configModelConcurrencyError(c *ui.Context, pal palette, fullSelection, bareModelID string) {
+	key, raw := m.getModelConcurrencyInput(fullSelection, bareModelID)
+	if key == "" {
+		return
+	}
+	fieldKey := "models." + key + ".max_concurrency"
+	if _, err := parseOptInt(raw, fieldKey); err != nil {
+		ui.Text(c, err.Error()).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+		return
+	}
+	m.configFieldError(c, fieldKey)
+}
+
+func (m *Model) configPerModelConcurrencySection(c *ui.Context, pal palette, fullSelection, bareModelID string) {
+	fullSelection = strings.TrimSpace(fullSelection)
+	if fullSelection == "" || store.IsPoolSyntax(fullSelection) {
+		return
+	}
+	key, raw := m.getModelConcurrencyInput(fullSelection, bareModelID)
+	if key == "" {
+		return
+	}
+	fieldKey := "models." + key + ".max_concurrency"
+	displayModel := strings.TrimSpace(bareModelID)
+	if displayModel == "" {
+		displayModel = fullSelection
+	}
+	parsed, parseErr := parseOptInt(raw, fieldKey)
+	presets := [][2]string{
+		{"", m.Text("modelConcurrencyUnlimited")},
+		{"2", "2"},
+		{"4", "4"},
+		{"8", "8"},
+		{"16", "16"},
+	}
+	ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(6).Background(pal.SurfaceMuted).Radius(6).Children(func() {
+		ui.Text(c, fmt.Sprintf(m.Text("modelConcurrencyTitle"), displayModel)).FontSize(12).Bold().TextColor(pal.TextMuted).MaxLines(2)
+		ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
+			for _, opt := range presets {
+				opt := opt
+				selected := false
+				if parseErr == nil {
+					if opt[0] == "" {
+						selected = parsed == 0
+					} else {
+						want, _ := strconv.Atoi(opt[0])
+						selected = parsed == want
+					}
+				}
+				if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
+					m.setModelConcurrencyInput(fullSelection, bareModelID, opt[0])
+				}
+			}
+		})
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+			edit := raw
+			placeholder := m.Text("modelConcurrencyUnlimited")
+			input := uiCompactInput(c, &edit, placeholder, 110).
+				Label(fmt.Sprintf(m.Text("modelConcurrencyFor"), fullSelection))
+			m.focusConfigEditor(fieldKey, input)
+			if input.Changed() {
+				m.setModelConcurrencyInput(fullSelection, bareModelID, edit)
+			}
+			ui.Text(c, m.Text("modelConcurrencyUnit")).FontSize(12).TextColor(pal.TextMuted)
+		})
+		ui.Text(c, m.Text("modelConcurrencyDesc")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+		if parseErr != nil {
+			ui.Text(c, parseErr.Error()).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+		} else {
+			m.configFieldError(c, fieldKey)
+		}
+	})
 }

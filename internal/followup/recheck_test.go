@@ -1,6 +1,8 @@
 package followup
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -8,8 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestRecheckMergeWindow(t *testing.T) {
@@ -179,5 +183,157 @@ func TestRecheckPageGap(t *testing.T) {
 				t.Fatalf("recovery: %+v", b.Rechecks)
 			}
 		})
+	}
+}
+
+func TestQueueRechecksIsolatesFailingPRWithBackoffAndQuarantine(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+	oldNow := followupNow
+	followupNow = func() time.Time { return now }
+	t.Cleanup(func() { followupNow = oldNow })
+
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkDoc := func(prNum int, rootID int64) state.PRDoc {
+		f := finding.Finding{ID: fmt.Sprintf("f-%d", prNum), Title: "bug", Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityError, Kind: finding.KindBug}
+		d := store.Draft{ID: fmt.Sprintf("d-%d", prNum), Owner: "o", Repo: "r", Number: prNum, Status: store.DraftPosted, Findings: []finding.Finding{f}, Posted: &store.PostRecord{ReviewID: int64(prNum * 10), PublisherID: 9, RootCommentIDs: map[string]int64{f.ID: rootID}}}
+		row := store.PRFinding{Repo: "o/r", Number: prNum, PostedDraftID: d.ID, Finding: f, CommentID: rootID, Status: store.PRFindingOpen}
+		return state.PRDoc{Key: state.NewPRKey("o", "r", prNum), Repo: "o/r", Number: prNum, Tracked: true, Drafts: []store.Draft{d}, Findings: []state.FindingEntry{{PRFinding: row}}}
+	}
+	if err := st.SavePR(mkDoc(7, 100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SavePR(mkDoc(8, 200)); err != nil {
+		t.Fatal(err)
+	}
+
+	var pr7Calls, pr8Calls atomic.Int32
+	var pr7Healthy atomic.Bool
+	start := now.Add(-time.Hour)
+	at := start.Add(5 * time.Minute).Format(time.RFC3339)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", now.Format(http.TimeFormat))
+		reply7 := fmt.Sprintf(`{"id":101,"in_reply_to_id":100,"user":{"id":42,"login":"alice","type":"User"},"body":"/margo recheck\npoison","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r/pulls/7"}`, at, at, r.Host)
+		reply8 := fmt.Sprintf(`{"id":201,"in_reply_to_id":200,"user":{"id":42,"login":"alice","type":"User"},"body":"/margo recheck\nhealthy","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r/pulls/8"}`, at, at, r.Host)
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"id":9,"login":"me"}`)
+		case "/repos/o/r/pulls/comments":
+			// First page at per_page=100 overflows 4 MiB; fallback per_page=25 succeeds!
+			if r.URL.Query().Get("per_page") == "100" {
+				_, _ = w.Write(bytes.Repeat([]byte("x"), (4<<20)+1))
+				return
+			}
+			fmt.Fprintf(w, "[%s,%s]", reply7, reply8)
+		case "/repos/o/r/pulls/7":
+			fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"h7"}}`)
+		case "/repos/o/r/pulls/8":
+			fmt.Fprint(w, `{"number":8,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"h8"}}`)
+		case "/repos/o/r/pulls/7/comments":
+			pr7Calls.Add(1)
+			if !pr7Healthy.Load() {
+				_, _ = w.Write(bytes.Repeat([]byte("x"), (4<<20)+1))
+				return
+			}
+			fmt.Fprintf(w, `[{"id":100,"pull_request_review_id":70,"user":{"id":9}},%s]`, reply7)
+		case "/repos/o/r/pulls/8/comments":
+			pr8Calls.Add(1)
+			fmt.Fprintf(w, `[{"id":200,"pull_request_review_id":80,"user":{"id":9}},%s]`, reply8)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	if _, err := c.CurrentUser(ctx); err != nil {
+		t.Fatal(err)
+	}
+	book, err := state.OpenBook(st, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := Registered(book, 9, func(state.PRKey) bool { return true })["o/r"]
+
+	// Poll succeeds via adaptive per_page fallback and advances Since/RootSince.
+	if err := Poll(ctx, st, c, "me", "o/r", idx, start); err != nil {
+		t.Fatalf("Poll with adaptive fallback failed: %v", err)
+	}
+	b, err := LoadInbox(st, server.URL, 9, "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !b.Since.After(start) || !b.RootSince[100].Equal(b.Since) || !b.RootSince[200].Equal(b.Since) {
+		t.Fatalf("Poll did not advance Since/RootSince: since=%v roots=%v", b.Since, b.RootSince)
+	}
+
+	// Pass 1: PR #7 fails with ErrResponseTooLarge, PR #8 still succeeds and is queued!
+	err = QueueRechecks(ctx, st, book, c, "me", "o/r", idx)
+	if !errors.Is(err, gh.ErrResponseTooLarge) {
+		t.Fatalf("pass 1 expected ErrResponseTooLarge, got %v", err)
+	}
+	b, err = LoadInbox(st, server.URL, 9, "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := b.Request(201); !ok {
+		t.Fatalf("healthy PR #8 recheck was blocked by failing PR #7: %+v", b.Rechecks)
+	}
+	fail := b.PRFailures[7]
+	if fail.Count != 1 || fail.Code != "response_too_large" || !fail.NextTryAt.Equal(now.Add(10*time.Minute)) {
+		t.Fatalf("unexpected PR #7 failure state: %+v", fail)
+	}
+	callsAfterPass1 := pr7Calls.Load()
+
+	// Pass 2 (5 minutes later, still in 10m backoff): PR #7 is skipped cleanly with no error.
+	now = now.Add(5 * time.Minute)
+	if err := QueueRechecks(ctx, st, book, c, "me", "o/r", idx); err != nil {
+		t.Fatalf("pass 2 during backoff should succeed cleanly, got %v", err)
+	}
+	if pr7Calls.Load() != callsAfterPass1 {
+		t.Fatalf("PR #7 was polled during backoff: calls %d -> %d", callsAfterPass1, pr7Calls.Load())
+	}
+
+	// Escalate failures through quarantine threshold (counts 2, 3, 4, 5).
+	wantBackoffs := []time.Duration{30 * time.Minute, 2 * time.Hour, 6 * time.Hour, 24 * time.Hour}
+	for i, wantBackoff := range wantBackoffs {
+		b, _ = LoadInbox(st, server.URL, 9, "o/r")
+		now = b.PRFailures[7].NextTryAt
+		err = QueueRechecks(ctx, st, book, c, "me", "o/r", idx)
+		count := i + 2
+		if count < prQuarantineThreshold && !errors.Is(err, gh.ErrResponseTooLarge) {
+			t.Fatalf("count %d expected ErrResponseTooLarge, got %v", count, err)
+		}
+		if count >= prQuarantineThreshold && err != nil {
+			t.Fatalf("quarantined count %d should suppress repo error, got %v", count, err)
+		}
+		b, _ = LoadInbox(st, server.URL, 9, "o/r")
+		if b.PRFailures[7].Count != count || !b.PRFailures[7].NextTryAt.Equal(now.Add(wantBackoff)) {
+			t.Fatalf("count %d state = %+v, want backoff %v", count, b.PRFailures[7], wantBackoff)
+		}
+		if got, want := b.PRFailures[7].Quarantined(), count >= prQuarantineThreshold; got != want {
+			t.Fatalf("count %d Quarantined() = %v, want %v", count, got, want)
+		}
+	}
+
+	// Once PR #7 recovers after backoff, QueueRechecks queues it and clears PRFailures[7].
+	pr7Healthy.Store(true)
+	b, _ = LoadInbox(st, server.URL, 9, "o/r")
+	now = b.PRFailures[7].NextTryAt
+	if err := QueueRechecks(ctx, st, book, c, "me", "o/r", idx); err != nil {
+		t.Fatalf("recovery pass failed: %v", err)
+	}
+	b, _ = LoadInbox(st, server.URL, 9, "o/r")
+	if _, ok := b.Request(101); !ok {
+		t.Fatalf("recovered PR #7 recheck not queued: %+v", b.Rechecks)
+	}
+	if _, stillFailed := b.PRFailures[7]; stillFailed {
+		t.Fatalf("PRFailures[7] not cleared after recovery: %+v", b.PRFailures)
 	}
 }

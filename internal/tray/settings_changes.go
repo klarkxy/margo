@@ -53,6 +53,28 @@ func (m *Model) pendingConfigFields() []string {
 			base.Watch.Owners = nil
 			draft.WatchOwners, draft.ConfirmOwnerRepair = "", false
 			continue
+		case strings.HasPrefix(e.field, "models.") && strings.HasSuffix(e.field, ".max_concurrency"):
+			modelKey := strings.TrimSuffix(strings.TrimPrefix(e.field, "models."), ".max_concurrency")
+			invalid = append(invalid, e.field)
+			draft.ModelConcurrencyInputs = maps.Clone(draft.ModelConcurrencyInputs)
+			delete(draft.ModelConcurrencyInputs, modelKey)
+			draft.Models = maps.Clone(draft.Models)
+			baseVal := base.Models[modelKey].MaxConcurrency
+			if cur, ok := draft.Models[modelKey]; ok || baseVal > 0 {
+				if draft.Models == nil {
+					draft.Models = map[string]store.ModelSettings{}
+				}
+				cur.MaxConcurrency = baseVal
+				if cur == (store.ModelSettings{}) {
+					delete(draft.Models, modelKey)
+					if len(draft.Models) == 0 {
+						draft.Models = nil
+					}
+				} else {
+					draft.Models[modelKey] = cur
+				}
+			}
+			continue
 		case strings.HasPrefix(e.field, "repos.") && strings.HasSuffix(e.field, ".tokens_per_day"):
 			repoKey := strings.TrimSuffix(strings.TrimPrefix(e.field, "repos."), ".tokens_per_day")
 			invalid = append(invalid, e.field)
@@ -76,6 +98,8 @@ func (m *Model) pendingConfigFields() []string {
 		switch e.field {
 		case "concurrency":
 			draft.Concurrency = intToStr(m.cfgBase.Concurrency)
+		case "worker_concurrency":
+			draft.WorkerConcurrency = intToStr(m.cfgBase.WorkerConcurrency)
 		case "watch.limits.per_hour":
 			draft.LimitPerHour = intToStr(m.cfgBase.Watch.Limits.PerHour)
 		case "watch.limits.per_day":
@@ -110,7 +134,7 @@ func (m *Model) configChangeObject(key string) string {
 		return m.Text("cfgObjectModel")
 	case "effort", "plan", "intensity", "timeout", "idle_timeout", "max_lines":
 		return m.Text("cfgObjectReview")
-	case "concurrency", "watch.interval", "watch.debounce", "watch.job_timeout",
+	case "concurrency", "worker_concurrency", "watch.interval", "watch.debounce", "watch.job_timeout",
 		"watch.limits.per_hour", "watch.limits.per_day", "watch.limits.tokens_per_day", "watch.wait_for_checks":
 		return m.Text("subPolling")
 	case "inline_min_severity", "watch.auto_post":
@@ -130,6 +154,9 @@ func (m *Model) configChangeObject(key string) string {
 	case "language", "logs.keep_days":
 		return m.Text("cfgObjectGeneral")
 	default:
+		if strings.HasPrefix(key, "models.") {
+			return m.Text("cfgObjectModel")
+		}
 		if strings.HasPrefix(key, "labels.") {
 			return m.Text("cfgObjectPublish")
 		}
@@ -185,6 +212,8 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		return choice("cfgIntensity", b.IntensityIdx, &f.IntensityIdx, m.intensityChoiceLabels()[1:])
 	case "concurrency":
 		return text("cfgConcurrency", b.Concurrency, &f.Concurrency)
+	case "worker_concurrency":
+		return text("cfgWorkerConcurrency", b.WorkerConcurrency, &f.WorkerConcurrency)
 	case "timeout":
 		return text("cfgTimeout", b.Timeout, &f.Timeout)
 	case "idle_timeout":
@@ -268,7 +297,13 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 	case "pools":
 		return group("poolsSectionTitle", b.Pools, f.Pools, func() { f.Pools = b.Pools })
 	case "models":
-		return group("cfgModelOverrides", b.Models, f.Models, func() { f.Models = b.Models })
+		return group("cfgModelOverrides", b.Models, f.Models, func() {
+			f.Models = maps.Clone(b.Models)
+			if len(f.Models) == 0 {
+				f.Models = nil
+			}
+			f.ModelConcurrencyInputs = nil
+		})
 	case "routes":
 		return group("routesTab", b.Routes, f.Routes, func() {
 			if m.canUndoRouteMove() && m.routeMove.origin == m.routePreviewOrigin() {
@@ -285,6 +320,43 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 			clear(f.RepoTokenInputs)
 			clear(f.RepoMaxLinesInputs)
 		})
+	}
+	if strings.HasPrefix(key, "models.") && strings.HasSuffix(key, ".max_concurrency") {
+		modelKey := strings.TrimSuffix(strings.TrimPrefix(key, "models."), ".max_concurrency")
+		from := m.Text("modelConcurrencyUnlimited")
+		if ms, ok := b.Models[modelKey]; ok && ms.MaxConcurrency > 0 {
+			from = intToStr(ms.MaxConcurrency)
+		}
+		to := strings.TrimSpace(f.ModelConcurrencyInputs[modelKey])
+		if to == "" || to == "0" {
+			to = m.Text("modelConcurrencyUnlimited")
+		}
+		return draftChange{
+			object: modelKey,
+			title:  m.Text("modelConcurrencyLabel"),
+			from:   from,
+			to:     to,
+			undo: func() {
+				delete(f.ModelConcurrencyInputs, modelKey)
+				if len(f.ModelConcurrencyInputs) == 0 {
+					f.ModelConcurrencyInputs = nil
+				}
+				baseVal := b.Models[modelKey].MaxConcurrency
+				cur := f.Models[modelKey]
+				cur.MaxConcurrency = baseVal
+				if cur == (store.ModelSettings{}) {
+					delete(f.Models, modelKey)
+					if len(f.Models) == 0 {
+						f.Models = nil
+					}
+				} else {
+					if f.Models == nil {
+						f.Models = map[string]store.ModelSettings{}
+					}
+					f.Models[modelKey] = cur
+				}
+			},
+		}
 	}
 	return m.repoChange(key, b.Repos)
 }
@@ -305,12 +377,39 @@ func (m *Model) configGroupSummary(group any) string {
 	case map[string]store.PoolConfig:
 		for _, name := range slices.Sorted(maps.Keys(v)) {
 			pool := v[name]
-			parts = append(parts, strings.TrimSpace("@"+name+" · "+pool.EffectiveStrategy()+" · "+strings.Join(pool.Models, ", ")+" "+m.effortValueLabel(pool.Effort)+" "+pool.IdleTimeout))
+			line := "@" + name + " · " + pool.EffectiveStrategy() + " · " + strings.Join(pool.Models, ", ")
+			if pool.Overflow {
+				line += " · " + m.Text("poolOverflowTag")
+			}
+			var extras []string
+			if strings.TrimSpace(pool.Effort) != "" {
+				extras = append(extras, m.effortValueLabel(pool.Effort))
+			}
+			if strings.TrimSpace(pool.IdleTimeout) != "" {
+				extras = append(extras, pool.IdleTimeout)
+			}
+			if len(extras) > 0 {
+				line += " · " + strings.Join(extras, " ")
+			}
+			parts = append(parts, strings.TrimSpace(line))
 		}
 	case map[string]store.ModelSettings:
 		for _, name := range slices.Sorted(maps.Keys(v)) {
 			model := v[name]
-			parts = append(parts, strings.TrimSpace(fmt.Sprintf("%s · %s %s %s %s", name, model.Protocol, m.effortValueLabel(model.Effort), model.IdleTimeout, intToStr(model.MaxConcurrency))))
+			var details []string
+			if model.Protocol != "" {
+				details = append(details, model.Protocol)
+			}
+			if strings.TrimSpace(model.Effort) != "" {
+				details = append(details, m.effortValueLabel(model.Effort))
+			}
+			if model.IdleTimeout != "" {
+				details = append(details, model.IdleTimeout)
+			}
+			if model.MaxConcurrency > 0 {
+				details = append(details, fmt.Sprintf("%s %d", m.Text("modelConcurrencyShort"), model.MaxConcurrency))
+			}
+			parts = append(parts, strings.TrimSpace(name+" · "+strings.Join(details, " ")))
 		}
 	case []store.RepoConfig:
 		for _, repo := range v {
@@ -460,7 +559,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 				r := &f.Repos[z]
 				r.TokensPerDay = 0
 				delete(f.RepoTokenInputs, name)
-				if r.EffectiveWatchMode() == store.RepoWatchInherit && !r.HasReviewOverrides() {
+				if r.WatchMode == "" && !r.Watch && !r.HasReviewOverrides() && store.FindRepo(m.cfgBase, r.Name) == nil {
 					m.deleteRepoRule(z)
 				}
 			}),
@@ -483,7 +582,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 				r := &f.Repos[z]
 				r.MaxLines = 0
 				delete(f.RepoMaxLinesInputs, name)
-				if r.EffectiveWatchMode() == store.RepoWatchInherit && !r.HasReviewOverrides() {
+				if r.WatchMode == "" && !r.Watch && !r.HasReviewOverrides() && store.FindRepo(m.cfgBase, r.Name) == nil {
 					m.deleteRepoRule(z)
 				}
 			}),
@@ -593,6 +692,16 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			to:     format(r.AutoPost),
 			undo: undoField(func(r *store.RepoConfig) {
 				r.AutoPost = cloneBoolPtr(old.AutoPost)
+			}),
+		}
+	case "generated_globs":
+		return draftChange{
+			object: old.Name,
+			title:  m.Text("repoGeneratedGlobsLabel"),
+			from:   show(strings.Join(old.GeneratedGlobs, ", ")),
+			to:     show(strings.Join(r.GeneratedGlobs, ", ")),
+			undo: undoField(func(r *store.RepoConfig) {
+				r.GeneratedGlobs = slices.Clone(old.GeneratedGlobs)
 			}),
 		}
 	case "watch":

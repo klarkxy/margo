@@ -25,6 +25,9 @@ func (m *Model) openJob(attempt engine.AttemptView) {
 		m.mu.Unlock()
 	}
 	m.setManualReviewOpen(false)
+	if sv := m.workerStreamSnapshot(); sv.worker != nil && sv.worker.AttemptID != attempt.ID {
+		m.closeWorkerStream()
+	}
 	m.selectedAttempt = attempt
 	m.compactDetail = true
 	if m.Redraw != nil {
@@ -236,11 +239,11 @@ func (m *Model) jobResources(c *ui.Context, attempt engine.AttemptView) {
 func jobFindingSummary(m *Model, draft store.Draft) string {
 	counts := map[finding.Severity]int{}
 	for _, item := range draft.Findings {
-		counts[item.Severity]++
+		counts[item.Severity.Canonical()]++
 	}
 	var parts []string
 	unrated := len(draft.Findings)
-	for _, severity := range []finding.Severity{finding.SeverityCritical, finding.SeverityHigh, finding.SeverityMedium, finding.SeverityLow, finding.SeverityInfo} {
+	for _, severity := range []finding.Severity{finding.SeverityCritical, finding.SeverityError, finding.SeverityWarning, finding.SeverityInfo} {
 		if counts[severity] > 0 {
 			parts = append(parts, fmt.Sprintf("%s %d", m.severityText(severity), counts[severity]))
 			unrated -= counts[severity]
@@ -445,6 +448,7 @@ func (m *Model) jobDetail(c *ui.Context, attempt engine.AttemptView, prs []engin
 				})
 				m.runDecision(c, pr, attempt)
 				m.runPublishCheck(c, pr, attempt, data.sum, groups)
+				m.jobLiveWorkers(c, attempt)
 				m.jobResult(c, attempt, data)
 				m.jobActions(c, attempt, repo, number, pr, groups)
 				m.jobRuntimePanel(c, attempt)

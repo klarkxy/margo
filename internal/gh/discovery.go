@@ -71,6 +71,8 @@ func ReadErrorCode(err error) string {
 		return "cancelled"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
+	case errors.Is(err, ErrResponseTooLarge):
+		return "response_too_large"
 	case errors.As(err, &api):
 		if api.RateLimited {
 			return "rate_limited"

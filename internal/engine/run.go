@@ -226,7 +226,6 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		e.logf("recover retry batches: %v", err)
 		readiness = "recovery_failed"
 	}
-	e.restoreDeferredPublications()
 
 	settings, err := e.store.LoadSettings()
 	if err != nil {
@@ -257,6 +256,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	}
 
 	e.reloadConfig()
+	e.restoreDeferredPublications()
 
 	if readiness != "recovery_failed" && e.publisher != nil {
 		for _, draftID := range e.book.PendingIntents() {
@@ -342,6 +342,22 @@ func (e *Engine) reconcilePending(job pendingReconcile) {
 			if at := api.RetryNotBefore(e.clock.Now()); !at.IsZero() {
 				job.notBefore = at
 				break
+			}
+		}
+		if errors.Is(err, store.ErrPublishPending) && e.bgCtx.Err() == nil {
+			if draft, loadErr := e.book.LoadDraft(draftID); loadErr == nil && draft.Posted == nil && draft.PublishIntent != nil &&
+				draft.PublishIntent.ID == intentID && !draft.PublishIntent.RateLimited &&
+				!draft.PublishIntent.Rejected422 && !draft.PublishIntent.RejectedWithoutReview {
+				startedAt := draft.PublishIntent.StartedAt
+				if startedAt.IsZero() {
+					startedAt = draft.CreatedAt
+				}
+				if !startedAt.IsZero() {
+					if deadline := startedAt.Add(runner.AmbiguousPublishGrace); deadline.After(e.clock.Now()) {
+						job.notBefore = deadline
+						break
+					}
+				}
 			}
 		}
 		if err == nil || !gh.IsTransient(err) || e.bgCtx.Err() != nil {
@@ -468,6 +484,8 @@ func (e *Engine) loop(ctx context.Context) {
 		select {
 		case <-e.readChanged:
 			e.wakeReads()
+		case <-e.poolReady:
+			e.wakePool()
 		case fn := <-e.events:
 			fn()
 		case <-done:
@@ -475,6 +493,14 @@ func (e *Engine) loop(ctx context.Context) {
 			done = nil
 		}
 	}
+}
+
+func (e *Engine) wakePool() {
+	if e.shutdown || e.paused || e.recoveryFailed {
+		return
+	}
+	e.dispatch(e.clock.Now())
+	e.publishSnapshot("")
 }
 
 func (e *Engine) runningAttempts() []*runningAttempt {

@@ -90,11 +90,7 @@ func draftRepos(base, edited []store.RepoConfig) []store.RepoConfig {
 // Omitted and empty matchers both mean "all". Compare copies so a draft
 // can return to its saved state without normalizing the original config.
 func equalDraftRoute(a, b store.RouteConfig) bool {
-	if !slices.Equal(a.Repos, b.Repos) || !slices.Equal(a.Authors, b.Authors) {
-		return false
-	}
-	a.Repos, a.Authors = b.Repos, b.Authors
-	return reflect.DeepEqual(a, b)
+	return store.EqualRouteConfig(a, b)
 }
 
 // Compute the change set from the same candidate that Apply will send. Do not
@@ -118,6 +114,7 @@ func (f configForm) changedFields(base store.Config) ([]string, error) {
 	add("plan", base.Plan != next.Plan)
 	add("intensity", base.Intensity != next.Intensity)
 	add("concurrency", base.Concurrency != next.Concurrency)
+	add("worker_concurrency", base.WorkerConcurrency != next.WorkerConcurrency)
 	add("idle_timeout", base.IdleTimeout != next.IdleTimeout)
 	add("timeout", base.Timeout != next.Timeout)
 	add("max_lines", base.MaxLines != next.MaxLines)
@@ -163,7 +160,7 @@ func repoRowChangeKey(name string) string {
 
 func isRepoField(part string) bool {
 	switch part {
-	case "name", "watch", "model", "effort", "intensity", "plan", "timeout", "idle_timeout", "max_lines", "inline_min_severity", "language", "tokens_per_day", "auto_post":
+	case "name", "watch", "model", "effort", "intensity", "plan", "timeout", "idle_timeout", "max_lines", "inline_min_severity", "language", "tokens_per_day", "auto_post", "generated_globs":
 		return true
 	}
 	return false
@@ -232,6 +229,9 @@ func changedRepoFields(before, after []store.RepoConfig) []string {
 		}
 		if !equalBoolPtr(old.AutoPost, repo.AutoPost) {
 			fields = append(fields, prefix+".auto_post")
+		}
+		if !slices.Equal(old.GeneratedGlobs, repo.GeneratedGlobs) {
+			fields = append(fields, prefix+".generated_globs")
 		}
 	}
 	for key := range index {

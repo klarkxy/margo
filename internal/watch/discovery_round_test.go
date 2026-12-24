@@ -809,3 +809,54 @@ func TestInvalidPullRowPreservesCoverageAndCache(t *testing.T) {
 		t.Fatal("valid round did not restore coverage")
 	}
 }
+
+func TestPartialDiscoveryGraceWindow(t *testing.T) {
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	var failRefresh atomic.Bool
+	w := roundWatcher(t, Options{Now: func() time.Time { return now }}, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"o"}`)
+		case "/user/repos", "/users/o/repos":
+			if failRefresh.Load() {
+				w.WriteHeader(503)
+				return
+			}
+			if r.URL.Path == "/user/repos" {
+				fmt.Fprint(w, `[{"full_name":"o/r"}]`)
+				return
+			}
+			fmt.Fprint(w, "[]")
+		case "/graphql":
+			w.WriteHeader(503)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	})
+	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}
+	roundPoll(t, w, cfg)
+	if got := w.AutoHoldReason("o/r"); got != "" {
+		t.Fatalf("initial hold = %q, want empty", got)
+	}
+	// Past 1h refresh TTL but within the 15-minute grace window: even if the
+	// routine hourly refresh fails and marks the owner stale, it must NOT
+	// immediately trigger partial_discovery.
+	failRefresh.Store(true)
+	now = now.Add(ownerRefreshTTL + 5*time.Minute)
+	roundPoll(t, w, cfg)
+	if snap := w.DiscoverySnapshot(); snap.Owners["o"].State != "stale" {
+		t.Fatalf("expected stale state after failed hourly refresh, got %+v", snap.Owners["o"])
+	}
+	if got := w.AutoHoldReason("o/r"); got != "" {
+		t.Fatalf("within grace window after failed hourly refresh hold = %q, want empty", got)
+	}
+	// Unconfirmed repos must still hold even within the stale grace window.
+	if got := w.AutoHoldReason("o/unconfirmed"); got != string(policy.ReasonPartialDiscovery) {
+		t.Fatalf("unconfirmed repo within stale grace hold = %q, want %q", got, policy.ReasonPartialDiscovery)
+	}
+	// At/past 1h + 15m grace window: must trigger partial_discovery.
+	now = now.Add(10 * time.Minute)
+	if got := w.AutoHoldReason("o/r"); got != string(policy.ReasonPartialDiscovery) {
+		t.Fatalf("past grace window hold = %q, want %q", got, policy.ReasonPartialDiscovery)
+	}
+}

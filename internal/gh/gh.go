@@ -58,11 +58,21 @@ type Client struct {
 	affiliatedTk         string
 }
 
+type APIErrorDetail struct {
+	Resource string `json:"resource,omitempty"`
+	Field    string `json:"field,omitempty"`
+	Code     string `json:"code,omitempty"`
+	Message  string `json:"message,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+}
+
 type APIError struct {
 	Method       string
 	Path         string
 	Status       int
 	Message      string
+	Errors       []APIErrorDetail
+	RawErrors    []string
 	RetryAfter   time.Duration
 	retryAt      time.Time
 	RateLimited  bool
@@ -105,6 +115,8 @@ type PR struct {
 	HeadSHA            string
 	BaseSHA            string
 	BaseRef            string
+	Mergeable          *bool
+	MergeableState     string
 }
 
 // Matches requires the target repository, never the fork that supplied the head.
@@ -465,7 +477,40 @@ func parseAPIErrorAt(method, path string, status int, header http.Header, data [
 		path = strings.ReplaceAll(path, token, "[redacted]")
 		message = strings.ReplaceAll(message, token, "[redacted]")
 	}
-	apiErr := &APIError{Method: method, Path: path, Status: status, Message: message}
+	redactDetail := func(s string) string {
+		if strings.Contains(strings.ToLower(s), "authorization") {
+			return http.StatusText(status)
+		}
+		if token != "" {
+			s = strings.ReplaceAll(s, token, "[redacted]")
+		}
+		return s
+	}
+	var parsedErrors []APIErrorDetail
+	var rawErrors []string
+	if len(payload.Errors) > 0 && string(payload.Errors) != "null" {
+		var items []json.RawMessage
+		if err := json.Unmarshal(payload.Errors, &items); err == nil {
+			for _, rawItem := range items {
+				var text string
+				if err := json.Unmarshal(rawItem, &text); err == nil {
+					rawErrors = append(rawErrors, redactDetail(text))
+					continue
+				}
+				var detail APIErrorDetail
+				if err := json.Unmarshal(rawItem, &detail); err == nil &&
+					(detail.Resource != "" || detail.Field != "" || detail.Code != "" || detail.Message != "" || detail.Detail != "") {
+					detail.Resource = redactDetail(detail.Resource)
+					detail.Field = redactDetail(detail.Field)
+					detail.Code = redactDetail(detail.Code)
+					detail.Message = redactDetail(detail.Message)
+					detail.Detail = redactDetail(detail.Detail)
+					parsedErrors = append(parsedErrors, detail)
+				}
+			}
+		}
+	}
+	apiErr := &APIError{Method: method, Path: path, Status: status, Message: message, Errors: parsedErrors, RawErrors: rawErrors}
 	apiErr.RetryAfter = retryDelay(header.Get("Retry-After"), now)
 	if apiErr.RetryAfter > 0 {
 		apiErr.retryAt = now.Add(apiErr.RetryAfter)
@@ -714,7 +759,7 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 		return status, header, data, readErr
 	}
 	if len(data) > 4<<20 {
-		return status, header, nil, fmt.Errorf("GitHub %s %s: response larger than 4 MiB", method, path)
+		return status, header, nil, fmt.Errorf("GitHub %s %s: %w", method, path, ErrResponseTooLarge)
 	}
 	if resource == "core" {
 		c.recordRateLimit(header)
@@ -755,6 +800,9 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 
 // ErrResponseDecode marks a successful HTTP response with an unusable body.
 var ErrResponseDecode = errors.New("decode GitHub response")
+
+// ErrResponseTooLarge marks a GitHub HTTP response body exceeding the 4 MiB limit.
+var ErrResponseTooLarge = errors.New("response larger than 4 MiB")
 
 func (c *Client) do(ctx context.Context, method, path string, payload any, out any) error {
 	return c.doWithDate(ctx, method, path, payload, out, nil)
@@ -803,6 +851,8 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		State              string            `json:"state"`
 		Draft              bool              `json:"draft"`
 		Locked             bool              `json:"locked"`
+		Mergeable          *bool             `json:"mergeable"`
+		MergeableState     string            `json:"mergeable_state"`
 		HTMLURL            string            `json:"html_url"`
 		AuthorAssociation  string            `json:"author_association"`
 		User               struct {
@@ -839,6 +889,8 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		HeadSHA:           payload.Head.SHA,
 		BaseSHA:           payload.Base.SHA,
 		BaseRef:           payload.Base.Ref,
+		Mergeable:         payload.Mergeable,
+		MergeableState:    payload.MergeableState,
 	}, nil
 }
 
@@ -879,8 +931,7 @@ func (c *Client) CreateReview(ctx context.Context, owner, repo string, number in
 	return result, nil
 }
 
-func (c *Client) ListReviews(ctx context.Context, owner, repo string, number int) ([]PullReview, error) {
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews?per_page=5", url.PathEscape(owner), url.PathEscape(repo), number)
+func (c *Client) listReviewsPage(ctx context.Context, path string) ([]PullReview, error) {
 	var reviews []PullReview
 	for path != "" {
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
@@ -898,6 +949,23 @@ func (c *Client) ListReviews(ctx context.Context, owner, repo string, number int
 		path = linkNext(header)
 	}
 	return reviews, nil
+}
+
+func (c *Client) ListReviews(ctx context.Context, owner, repo string, number int) ([]PullReview, error) {
+	basePath := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", url.PathEscape(owner), url.PathEscape(repo), number)
+	var lastErr error
+	for i, perPage := range adaptiveCommentPageSizes {
+		path := fmt.Sprintf("%s?per_page=%d", basePath, perPage)
+		reviews, err := c.listReviewsPage(ctx, path)
+		if err == nil {
+			return reviews, nil
+		}
+		lastErr = err
+		if !errors.Is(err, ErrResponseTooLarge) || ctx.Err() != nil || i == len(adaptiveCommentPageSizes)-1 {
+			return nil, err
+		}
+	}
+	return nil, lastErr
 }
 
 func (c *Client) DeletePendingReview(ctx context.Context, owner, repo string, number int, reviewID int64) error {
@@ -963,13 +1031,23 @@ var inlineCodePattern = regexp.MustCompile("`+[^`]*`+")
 
 var githubRefLink = regexp.MustCompile(`(?i)\[[^\]\n]*\]\((https://github\.com/[^/\s]+/[^/\s]+/(?:issues|pull)/[0-9]+)[^\s)]*\)`)
 
-var closingKeyword = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b:?[ \t]+$`)
+// Match explicit requirement/closing intent keywords only, keeping weaker
+// background references ("See", "Ref", "Related", "相关", "关联") as "mention"
+// so they remain readable via read_discussion without crowding out explicit
+// closing references in the 12-item discovery cap or diluting L2 body budgets.
+// Chinese keywords require a left boundary (start of prefix, whitespace, or
+// punctuation/Markdown delimiter) so negated compounds like "不相关", "未解决",
+// "非需求", or "已关闭" are never promoted to "requirement".
+var requirementKeyword = regexp.MustCompile(`(?i)(?:\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?|part\s+of|tracks?|implements?|addresses?)\b(?:[ \t]+issue)?[ \t]*[*_]*(?:[:：][ \t]*|[ \t]+)|(?:^|[\s,，。；;、：:(\[（【/*_\-|>])(?:(?:关联|相关)?需求|修复|解决|关闭|对应|跟踪)(?:[ \t]*issue)?[ \t]*[*_]*[:：]?[ \t]*)$`)
+
+var requirementListSeparator = regexp.MustCompile(`(?i)^[ \t]*[*_]*(?:[,，、][ \t]*(?:(?:and|和|&)[ \t]*)?|(?:and|和|&)[ \t]*)[*_]*[ \t]*$`)
 
 func bodyIssueRefs(body, owner, repo string, self int) []IssueRef {
 	body = githubRefLink.ReplaceAllString(stripCodeSpans(body), "$1")
 	matches := issueRefPattern.FindAllStringSubmatchIndex(body, -1)
 	var out []IssueRef
 	previous := 0
+	lastWasReq := false
 	for _, m := range matches {
 		prefix := body[previous:m[0]]
 		previous = m[1]
@@ -986,28 +1064,33 @@ func bodyIssueRefs(body, owner, repo string, self int) []IssueRef {
 			if m[0] > 0 {
 				prev := body[m[0]-1]
 				if prev >= 'a' && prev <= 'z' || prev >= 'A' && prev <= 'Z' || prev >= '0' && prev <= '9' || prev == '&' || prev == '/' {
+					lastWasReq = false
 					continue
 				}
 			}
 			sameRepo = true
 			numberText = body[m[14]:m[15]]
 			if len(numberText) > 1 && numberText[0] == '0' {
+				lastWasReq = false
 				continue
 			}
 		}
 		if !sameRepo {
+			lastWasReq = false
 			continue
 		}
 		n, err := parsePositiveInt(numberText)
 		if err != nil || n == self {
+			lastWasReq = false
 			continue
 		}
 		relation := "mention"
 		if m[2] >= 0 && strings.EqualFold(body[m[5]+1:m[6]-1], "pull") {
 			relation = "related PR"
-		} else if closingKeyword.MatchString(prefix) {
+		} else if requirementKeyword.MatchString(prefix) || (lastWasReq && requirementListSeparator.MatchString(prefix)) {
 			relation = "requirement"
 		}
+		lastWasReq = relation == "requirement"
 		out = append(out, IssueRef{Number: n, Relation: relation, Source: "body"})
 	}
 	return out
@@ -1406,7 +1489,9 @@ func pullCommentFromPayload(payload pullCommentPayload) PullComment {
 	return PullComment{ID: payload.ID, ReviewID: payload.ReviewID, AuthorID: payload.User.ID, AuthorType: payload.User.Type, InReplyToID: payload.InReplyToID, Author: payload.User.Login, Body: payload.Body, Path: payload.Path, Line: payload.Line, CreatedAt: payload.CreatedAt}
 }
 
-func (c *Client) listPullComments(ctx context.Context, path string) ([]PullComment, error) {
+var adaptiveCommentPageSizes = []int{100, 25, 10, 5}
+
+func (c *Client) listPullCommentsPage(ctx context.Context, path string) ([]PullComment, error) {
 	var comments []PullComment
 	for path != "" {
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
@@ -1430,14 +1515,30 @@ func (c *Client) listPullComments(ctx context.Context, path string) ([]PullComme
 	return comments, nil
 }
 
+func (c *Client) listPullComments(ctx context.Context, basePath string) ([]PullComment, error) {
+	var lastErr error
+	for i, perPage := range adaptiveCommentPageSizes {
+		path := fmt.Sprintf("%s?per_page=%d", basePath, perPage)
+		comments, err := c.listPullCommentsPage(ctx, path)
+		if err == nil {
+			return comments, nil
+		}
+		lastErr = err
+		if !errors.Is(err, ErrResponseTooLarge) || ctx.Err() != nil || i == len(adaptiveCommentPageSizes)-1 {
+			return comments, err
+		}
+	}
+	return nil, lastErr
+}
+
 func (c *Client) ListReviewComments(ctx context.Context, owner, repo string, number int, reviewID int64) ([]PullComment, error) {
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews/%d/comments?per_page=100", url.PathEscape(owner), url.PathEscape(repo), number, reviewID)
-	return c.listPullComments(ctx, path)
+	basePath := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews/%d/comments", url.PathEscape(owner), url.PathEscape(repo), number, reviewID)
+	return c.listPullComments(ctx, basePath)
 }
 
 func (c *Client) ListPullComments(ctx context.Context, owner, repo string, number int) ([]PullComment, error) {
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments?per_page=100", url.PathEscape(owner), url.PathEscape(repo), number)
-	comments, err := c.listPullComments(ctx, path)
+	basePath := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments", url.PathEscape(owner), url.PathEscape(repo), number)
+	comments, err := c.listPullComments(ctx, basePath)
 	if err != nil {
 		return nil, err
 	}

@@ -160,7 +160,7 @@ func TestRecheckPageCheckpointResume(t *testing.T) {
 			return nil, err
 		}
 		if phase == 0 || phase == 1 && frame.Next == nil {
-			return nil, &llm.HTTPError{StatusCode: 400, Body: "interrupt after page"}
+			return nil, &llm.HTTPError{StatusCode: 429, RetryAfter: 5 * time.Minute, Body: "interrupt after page"}
 		}
 		if frame.Next != nil {
 			return call("read_result", fmt.Sprintf(`{"id":%q,"offset":%d}`, id, *frame.Next))

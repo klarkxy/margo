@@ -101,6 +101,26 @@ func (b *timeBudget) fired() bool {
 	return b.expired
 }
 
+func (b *timeBudget) remaining() (time.Duration, time.Duration, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.timeout <= 0 {
+		return 0, 0, false
+	}
+	if b.expired {
+		return 0, b.timeout, true
+	}
+	elapsed := b.elapsed
+	if b.active > 0 {
+		elapsed += time.Since(b.since)
+	}
+	rem := b.timeout - elapsed
+	if rem < 0 {
+		rem = 0
+	}
+	return rem, b.timeout, true
+}
+
 func (b *timeBudget) close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()

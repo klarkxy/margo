@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/state"
@@ -68,6 +70,8 @@ type Backend struct {
 	Config          func() (store.Config, error)
 	ConfigFile      *ConfigFile
 	Sampler         *perf.Sampler
+	Pool            *review.WorkerPool
+	Live            *review.LiveTracker
 }
 
 type Handler struct {
@@ -88,6 +92,8 @@ type Handler struct {
 	cfg             func() (store.Config, error)
 	metricsCache    metricsCacheState
 	sampler         *perf.Sampler
+	pool            *review.WorkerPool
+	live            *review.LiveTracker
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -366,11 +372,14 @@ func NewServer(b Backend) *Handler {
 		webLogin:        b.WebLogin,
 		cfg:             cfg,
 		sampler:         b.Sampler,
+		pool:            b.Pool,
+		live:            b.Live,
 	}
 
 	h.registerWatch()
 	h.registerBatchRetry()
 	h.registerGitHubAuth(configFile)
+	h.registerLive()
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		snap := eng.Snapshot()
 		language, settings, access := snap.WatchStatus()
@@ -395,6 +404,7 @@ func NewServer(b Backend) *Handler {
 		now := time.Now()
 		status := Status{
 			InventoryVersion: snap.Watch.InventoryVersion,
+			SnapshotVersion:  snap.Version,
 			Version:          buildVersion,
 			APIVersion:       APIVersion,
 			FormatVersion:    state.FormatVersion,
@@ -404,6 +414,10 @@ func NewServer(b Backend) *Handler {
 			WatchedRepos:     watchedRepos,
 			Concurrency:      snap.Concurrency,
 			Running:          snap.Running,
+		}
+		if h.pool != nil {
+			ps := h.pool.Snapshot()
+			status.Workers = &ps
 		}
 		if !snap.BreakerOpenUntil.IsZero() && snap.BreakerOpenUntil.After(now) {
 			until := snap.BreakerOpenUntil
@@ -528,7 +542,13 @@ func NewServer(b Backend) *Handler {
 		key := state.NewPRKey(r.PathValue("owner"), r.PathValue("repo"), number)
 		for _, pv := range eng.Snapshot().PRs {
 			if pv.Key == key {
-				writeJSON(w, 200, map[string]any{"pull": *pv})
+				view := *pv
+				if book := eng.Book(); book != nil {
+					tracked, hasPosted, _ := book.Facts(key)
+					view.Tracked = tracked
+					view.HasPostedDraft = &hasPosted
+				}
+				writeJSON(w, 200, map[string]any{"pull": view})
 				return
 			}
 		}
@@ -570,7 +590,6 @@ func NewServer(b Backend) *Handler {
 			Model           string `json:"model"`
 			Effort          string `json:"effort"`
 			Plan            string `json:"plan"`
-			PTC             *bool  `json:"ptc"`
 			Timeout         string `json:"timeout"`
 			Full            bool   `json:"full"`
 			Fresh           bool   `json:"fresh"`
@@ -595,7 +614,24 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
-		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, PTC: body.PTC, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend}
+		key := state.NewPRKey(owner, repo, number)
+		snap := eng.Snapshot()
+		me := strings.TrimSpace(snap.Me)
+		if me == "" {
+			me = strings.TrimSpace(config.GitHub.User)
+		}
+		hasPostedDraft := false
+		if book := eng.Book(); book != nil {
+			tracked, posted, _ := book.Facts(key)
+			hasPostedDraft = tracked && posted
+		}
+		req := runner.PRRequest{
+			Owner: owner, Repo: repo, Number: number,
+			Me: me, HasPostedDraft: hasPostedDraft, HasPostedDraftKnown: true,
+			Model: body.Model, Effort: body.Effort, Plan: body.Plan,
+			Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh,
+			Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend,
+		}
 		if err := runner.ValidatePRRequest(config, req); err != nil {
 			writeError(w, err)
 			return
@@ -604,9 +640,8 @@ func NewServer(b Backend) *Handler {
 		if via == "" {
 			via = "api"
 		}
-		key := state.NewPRKey(owner, repo, number)
 		knownClosed := false
-		for _, pv := range eng.Snapshot().PRs {
+		for _, pv := range snap.PRs {
 			if pv.Key == key {
 				knownClosed = pv.State == "closed"
 				break
@@ -623,7 +658,7 @@ func NewServer(b Backend) *Handler {
 				}
 			}
 		}
-		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, PTC: body.PTC, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend}
+		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, SnapshotBackend: body.SnapshotBackend}
 		id, err := eng.Request(r.Context(), key, params, via)
 		if err != nil {
 			writeError(w, err)
@@ -724,18 +759,48 @@ func NewServer(b Backend) *Handler {
 			beforeCreated = parsed
 			beforeID = cursorParts[1]
 		}
+		draftMetaVer := uint64(0)
+		readyForEnrich := false
+		if eng != nil {
+			draftMetaVer = eng.DraftMetaVersion()
+			readyForEnrich = eng.Snapshot().Readiness != "starting"
+		}
+		enrichDraftSummaries := func(summaries []store.DraftSummary) {
+			if !readyForEnrich || len(summaries) == 0 {
+				return
+			}
+			ids := make([]string, len(summaries))
+			for i, s := range summaries {
+				ids[i] = s.ID
+			}
+			byDraft := eng.AttemptsByDraftIDs(r.Context(), ids)
+			for i := range summaries {
+				a, ok := byDraft[summaries[i].ID]
+				if !ok {
+					continue
+				}
+				summaries[i].Trigger = string(a.Trigger)
+				if a.Publish != nil {
+					summaries[i].PublishStatus = a.Publish.Status
+					summaries[i].PublishReason = a.Publish.Reason
+					summaries[i].PublishError = a.Publish.Error
+					summaries[i].PublishWarnings = slices.Clone(a.Publish.Warnings)
+				}
+			}
+		}
 		if pendingOnly {
-			if checkETagMatch(w, r, fmt.Sprintf(`"pending-drafts-%s-%d-%d-%s"`, book.DraftsVersion(), limit, beforeCreated, beforeID)) {
+			if checkETagMatch(w, r, fmt.Sprintf(`"pending-drafts-%s-%t-%d-%d-%d-%s"`, book.DraftsVersion(), readyForEnrich, draftMetaVer, limit, beforeCreated, beforeID)) {
 				return
 			}
 			summaries, total, next := book.ListPendingDraftSummaries(limit, beforeCreated, beforeID)
 			if summaries == nil {
 				summaries = []store.DraftSummary{}
 			}
+			enrichDraftSummaries(summaries)
 			writeJSON(w, 200, PendingDraftPage{Drafts: summaries, Total: total, NextBefore: next})
 			return
 		}
-		if checkETagMatch(w, r, fmt.Sprintf(`"d-%s-%d-%d-%s"`, book.DraftsVersion(), limit, beforeCreated, beforeID)) {
+		if checkETagMatch(w, r, fmt.Sprintf(`"d-%s-%t-%d-%d-%d-%s"`, book.DraftsVersion(), readyForEnrich, draftMetaVer, limit, beforeCreated, beforeID)) {
 			return
 		}
 		summaries, err := book.ListDraftSummaries(limit, beforeCreated, beforeID)
@@ -746,6 +811,7 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
+		enrichDraftSummaries(summaries)
 		writeJSON(w, 200, map[string]any{"drafts": summaries})
 	}
 	h.mux.HandleFunc("GET /api/drafts", draftSummaries)

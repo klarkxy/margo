@@ -55,7 +55,7 @@ func (e *Engine) planChecks(keys []state.PRKey, now time.Time) bool {
 		return false
 	}
 	w := &e.checkWindow
-	slots := max(0, e.concurrency()-e.runningCount()) + 1
+	slots := max(0, e.availablePRSlots()) + 1
 	retrySlots := 1
 	var fresh, retries []*prState
 	for _, k := range keys {

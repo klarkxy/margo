@@ -454,7 +454,7 @@ func (ts *postTestServer) requestPayload() []byte {
 }
 
 func postTestFinding() finding.Finding {
-	return finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 10, EndLine: 12, Title: "bug title", Scenario: "bug scenario", Evidence: []finding.Ref{{Path: "x.go", StartLine: 10, EndLine: 12, Note: "note"}}, Inline: true}
+	return finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "x.go", StartLine: 10, EndLine: 12, Title: "bug title", Scenario: "bug scenario", Evidence: []finding.Ref{{Path: "x.go", StartLine: 10, EndLine: 12, Note: "note"}}, Inline: true}
 }
 
 func openPostTestDB(t *testing.T) testLedger {
@@ -1306,7 +1306,7 @@ func testPostSameHeadReviewUsesUnresolvedFindingsForVerdictBody(t *testing.T, lf
 		{name: "dismissed", priorStatus: store.PRFindingDismissed, verdict: "approved"},
 		{
 			name: "explicitly resolved", priorStatus: store.PRFindingOpen, verdict: "approved",
-			rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityHigh}},
+			rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityError}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1412,7 +1412,7 @@ func testPostedReviewKeepsVerdictAfterPriorFindingIsResolvedBody(t *testing.T, l
 	}
 	resolution := store.Draft{
 		Owner: first.Owner, Repo: first.Repo, Number: first.Number, HeadSHA: first.HeadSHA,
-		Rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityHigh}},
+		Rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityError}},
 	}
 	if err := db.SaveDraft(&resolution); err != nil {
 		t.Fatal(err)
@@ -1646,5 +1646,35 @@ func TestPostAndReconcileNilLedgerReturnErrorWithoutPanic(t *testing.T) {
 	}
 	if _, err := Reconcile(context.Background(), Deps{}, "draft-1", "intent-1"); err == nil {
 		t.Fatal("Reconcile with nil Ledger succeeded, want error")
+	}
+}
+
+func TestPostMarksDraftStaleWhenRepositoryMoved301(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			db := lf.open(t)
+			d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "/repos/o/renamed/pulls/7", http.StatusMovedPermanently)
+			}))
+			defer srv.Close()
+			httpClient := srv.Client()
+			httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			deps := Deps{
+				Ledger: db,
+				GitHub: &gh.Client{BaseURL: srv.URL, Token: "tok", HTTP: httpClient},
+			}
+			_, err := Post(context.Background(), deps, d.ID, nil, confirmYes)
+			if !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "moved or renamed") {
+				t.Fatalf("Post 301 err = %v, want ErrRefused with moved or renamed", err)
+			}
+			loaded, err := db.LoadDraft(d.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if loaded.Status != store.DraftStale {
+				t.Fatalf("draft status after 301 = %q, want %q", loaded.Status, store.DraftStale)
+			}
+		})
 	}
 }

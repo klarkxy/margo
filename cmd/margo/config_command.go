@@ -81,15 +81,20 @@ func runConfigValidate(args []string) int {
 	if unknownErr != nil {
 		problems = append(problems, problem{Path: "", Message: fmt.Sprintf("invalid JSON: %v", unknownErr)})
 	}
-	notices, noticeErr := store.LegacyConfigNotices(data)
-	if noticeErr != nil {
-		notices = []store.ConfigNotice{}
-	}
 	cfg, err := store.LoadConfig()
 	if err != nil {
 		problems = append(problems, problem{Path: "", Message: err.Error()})
 	} else if err := store.ValidateModelTransition(store.Config{}, cfg); err != nil {
 		problems = append(problems, problem{Path: "", Message: err.Error()})
+	}
+	// Re-read raw config after LoadConfig so notices produced during first-time
+	// migration (e.g. rules_migration_excluded_repos) are reported immediately.
+	if fresh, readErr := readRawConfig(); readErr == nil {
+		data = fresh
+	}
+	notices, noticeErr := store.LegacyConfigNotices(data)
+	if noticeErr != nil {
+		notices = []store.ConfigNotice{}
 	}
 	for _, issue := range store.ConfigIssues(cfg) {
 		problems = append(problems, problem{Path: issue.Field, Message: issue.Message})
@@ -120,6 +125,8 @@ func runConfigValidate(args []string) int {
 				fmt.Printf("note: %s: %q is a local path; it matches only local margo review, not PR reviews\n", notice.Field, notice.Value)
 			case store.NoticeInvalidRepoPattern:
 				fmt.Printf("note: %s: %q is not a valid repository pattern; use owner/repo or owner/*\n", notice.Field, notice.Value)
+			case store.NoticeLegacyInheritExcluded:
+				fmt.Printf("note: %s: %q was migrated from legacy inherit mode to exclude because its owner is not in watch.owners\n", notice.Field, notice.Value)
 			}
 		}
 		if len(problems) == 0 {
@@ -138,11 +145,12 @@ func runConfigExplain(args []string) int {
 	pathDir := fs.String("path", "", "local repository directory")
 	author := fs.String("author", "", "PR author login")
 	role := fs.String("role", "", "GitHub author association (e.g. OWNER, MEMBER, CONTRIBUTOR)")
+	meFlag := fs.String("me", "", "GitHub reviewer login for evaluating who conditions (defaults to github.user)")
+	requested := fs.Bool("requested", false, "assume review was requested from --me / github.user")
 	model := fs.String("model", "", "model override")
 	effort := fs.String("effort", "", "effort override")
 	timeout := fs.String("timeout", "", "timeout override")
 	intensity := fs.String("intensity", "", "intensity override")
-	ptc := fs.Bool("ptc", false, "enable programmatic tool calling")
 	plan := fs.String("plan", "", "plan override")
 	jsonOut := fs.Bool("json", false, "json output")
 	if err := fs.Parse(args); err != nil {
@@ -162,7 +170,7 @@ func runConfigExplain(args []string) int {
 		return 1
 	}
 	scope := store.ExplainScope{RepoIndex: -1, PersonIndex: -1}
-	scope.Flags = store.RunFlags{Model: *model, Effort: *effort, Timeout: *timeout, Plan: *plan, PTC: ptcOverride(fs, ptc), Intensity: *intensity}
+	scope.Flags = store.RunFlags{Model: *model, Effort: *effort, Timeout: *timeout, Plan: *plan, Intensity: *intensity}
 	if *repoName != "" {
 		owner, repo, ok := runner.SplitRepoName(*repoName)
 		if !ok || !store.ValidRepoName(*repoName) {
@@ -204,6 +212,23 @@ func runConfigExplain(args []string) int {
 	}
 	if *role != "" {
 		scope.AuthorAssociation = strings.ToUpper(strings.TrimSpace(*role))
+	}
+	me := strings.TrimPrefix(strings.TrimSpace(*meFlag), "@")
+	if me == "" {
+		me = strings.TrimSpace(cfg.GitHub.User)
+	}
+	scope.Me = me
+	requestedPassed := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "requested" {
+			requestedPassed = true
+		}
+	})
+	if requestedPassed {
+		scope.ReviewersKnown = true
+		if *requested && me != "" {
+			scope.RequestedReviewers = []string{me}
+		}
 	}
 	settings, err := store.ExplainConfig(cfg, scope)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -52,6 +53,9 @@ const (
 	ReasonWhoMismatch         Reason = "who_mismatch"
 	ReasonDraftPR             Reason = "draft_pr"
 	ReasonAuthorNotAllowed    Reason = "author_not_allowed"
+	ReasonRuleReview          Reason = "rule_review"
+	ReasonRuleSkip            Reason = "rule_skip"
+	ReasonNoRuleMatched       Reason = "no_rule_matched"
 	ReasonLockedNoAccess      Reason = "locked_no_access"
 	ReasonAlreadyReviewed     Reason = "already_reviewed"
 	ReasonFailed              Reason = "failed"
@@ -125,6 +129,7 @@ type DocFacts struct {
 	Tracked        bool
 	HasPostedDraft bool
 	ReviewedHeads  map[string]bool
+	CoveredHeads   map[string]bool
 }
 
 type AttemptSummary struct {
@@ -151,6 +156,8 @@ type Input struct {
 	VerificationPending bool
 	Now                 time.Time
 	Settings            store.WatchSettings
+	Routes              []store.RouteConfig
+	RepoName            string
 	AutoPost            bool
 	Me                  string
 	Paused              bool
@@ -170,14 +177,17 @@ type Input struct {
 type Decision struct {
 	FailedAttemptID string // Evidence for ReasonFailed in the current PR snapshot.
 
-	Action    Action
-	Reason    Reason
-	Trigger   Trigger
-	Head      string
-	RequestID string
-	Params    state.ReviewParams
-	Retry     int
-	At        time.Time
+	Action           Action
+	Reason           Reason
+	RuleReason       Reason
+	MatchedRuleIndex int // -1 when no review rule matched
+	MatchedRuleName  string
+	Trigger          Trigger
+	Head             string
+	RequestID        string
+	Params           state.ReviewParams
+	Retry            int
+	At               time.Time
 
 	NeedChecks   bool
 	Tracked      bool
@@ -238,56 +248,72 @@ func (c *Checks) retryChecks(d Decision, now time.Time, interval time.Duration) 
 	return d
 }
 
-func matchesWho(in Input) bool {
+func effectivePolicyRules(in Input) []store.RouteConfig {
+	if in.Routes != nil {
+		return in.Routes
+	}
+	if in.Settings.Routes != nil {
+		return in.Settings.Routes
+	}
+	if in.Settings.Who != "" || in.Settings.Authors != nil {
+		if rule, ok := store.LegacyWatchRule(in.Settings.Who, in.Settings.Authors); ok {
+			return []store.RouteConfig{rule}
+		}
+		return []store.RouteConfig{}
+	}
+	return nil
+}
+
+func routeContextFor(in Input) store.RouteContext {
+	ctx := store.RouteContext{
+		RepoName:       in.RepoName,
+		Me:             in.Me,
+		HasPostedDraft: in.Doc.Tracked && in.Doc.HasPostedDraft,
+	}
+	if in.Pull != nil {
+		ctx.Author = in.Pull.Author
+		ctx.AuthorAssociation = in.Pull.AuthorAssociation
+		ctx.ReviewersKnown = in.Pull.ReviewersKnown
+		ctx.RequestedReviewers = in.Pull.RequestedReviewers
+	}
+	return ctx
+}
+
+func evaluateRules(in Input) (store.RuleDecision, []store.RouteConfig) {
+	rules := effectivePolicyRules(in)
+	if in.Pull == nil {
+		return store.RuleDecision{State: store.RuleEvalNoMatch, Index: -1}, rules
+	}
+	return store.EvaluateReviewRules(rules, routeContextFor(in)), rules
+}
+
+func ruleAllowsReview(eval store.RuleDecision) bool {
+	return eval.State == store.RuleEvalMatched && eval.Action == store.RouteActionReview
+}
+
+func applyRuleMeta(d *Decision, eval store.RuleDecision) {
+	d.MatchedRuleIndex = -1
+	d.MatchedRuleName = ""
+	d.RuleReason = ""
+	switch eval.State {
+	case store.RuleEvalMatched:
+		d.MatchedRuleIndex = eval.Index
+		d.MatchedRuleName = eval.Route.Name
+		if eval.Action == store.RouteActionReview {
+			d.RuleReason = ReasonRuleReview
+		} else {
+			d.RuleReason = ReasonRuleSkip
+		}
+	case store.RuleEvalNoMatch:
+		d.RuleReason = ReasonNoRuleMatched
+	}
+}
+
+func computeEligible(in Input, eval store.RuleDecision) bool {
 	if in.Pull == nil {
 		return false
 	}
-	who := in.Settings.Who
-	match := false
-	switch who {
-	case "mine":
-		match = in.Me != "" && strings.EqualFold(in.Pull.Author, in.Me)
-	case "requested":
-		if in.Me != "" && in.Pull.ReviewersKnown {
-			for _, reviewer := range in.Pull.RequestedReviewers {
-				if strings.EqualFold(reviewer, in.Me) {
-					match = true
-					break
-				}
-			}
-		}
-	case "all":
-		match = true
-	}
-	if !match && who == "requested" && in.Doc.Tracked && in.Doc.HasPostedDraft {
-		// GitHub drops the review request once our review is submitted.
-		match = true
-	}
-	return match
-}
-
-func reviewersUnknown(in Input) bool {
-	return in.Settings.Who == "requested" && !in.Pull.ReviewersKnown && !(in.Doc.Tracked && in.Doc.HasPostedDraft)
-}
-
-func whoNeedsIdentity(who string) bool {
-	return who != "all"
-}
-
-func authorAllowed(authors []string, association string) bool {
-	for _, author := range authors {
-		if strings.EqualFold(author, association) {
-			return true
-		}
-	}
-	return false
-}
-
-func computeEligible(in Input) bool {
-	if in.Pull == nil {
-		return false
-	}
-	eligible := matchesWho(in) && !in.Pull.Draft && authorAllowed(in.Settings.Authors, in.Pull.AuthorAssociation)
+	eligible := ruleAllowsReview(eval) && !in.Pull.Draft
 	if eligible && in.Pull.Locked && !in.Repo.WriteReview {
 		eligible = false
 	}
@@ -382,15 +408,19 @@ func awaitingAccess(attempts []AttemptSummary, req *state.Request) bool {
 }
 
 func Decide(in Input) Decision {
-	var d Decision
+	d := Decision{MatchedRuleIndex: -1}
 	head := ""
+	eval, rules := evaluateRules(in)
 	if in.Pull != nil {
 		head = in.Pull.HeadSHA
-		d.Tracked = matchesWho(in) || in.Doc.Tracked
-		d.Eligible = computeEligible(in)
+		applyRuleMeta(&d, eval)
+		allows := ruleAllowsReview(eval)
+		d.Tracked = allows || in.Doc.Tracked
+		d.Eligible = computeEligible(in, eval)
 		// A new manual request or a repository hold must not keep an
 		// existing automatic attempt alive after an explicit revocation.
-		if in.Settings.Who == "requested" && in.Me != "" && in.Pull.ReviewersKnown && !matchesWho(in) {
+		if store.RoutesUseRequested(rules) && in.Me != "" && in.Pull.ReviewersKnown && !allows &&
+			(eval.State == store.RuleEvalMatched || eval.State == store.RuleEvalNoMatch) {
 			d.Stop = StopWatch
 		}
 	}
@@ -476,11 +506,11 @@ func Decide(in Input) Decision {
 		d.Stop = StopWatch
 		return d
 	}
-	if in.Me == "" && whoNeedsIdentity(in.Settings.Who) {
+	if eval.State == store.RuleEvalIdentityUnknown {
 		d.Action, d.Reason = ActionWait, ReasonIdentityUnknown
 		return d
 	}
-	if reviewersUnknown(in) {
+	if eval.State == store.RuleEvalReviewersUnknown {
 		d.Action, d.Reason, d.Stop = ActionWait, ReasonReviewersUnknown, StopWatch
 		return d
 	}
@@ -488,12 +518,12 @@ func Decide(in Input) Decision {
 		d.Action = ActionIdle
 		d.Stop = StopWatch
 		switch {
-		case !matchesWho(in):
-			d.Reason = ReasonWhoMismatch
+		case eval.State == store.RuleEvalMatched && eval.Action == store.RouteActionSkip:
+			d.Reason = ReasonRuleSkip
+		case eval.State == store.RuleEvalNoMatch:
+			d.Reason = ReasonNoRuleMatched
 		case in.Pull.Draft:
 			d.Reason = ReasonDraftPR
-		case !authorAllowed(in.Settings.Authors, in.Pull.AuthorAssociation):
-			d.Reason = ReasonAuthorNotAllowed
 		default:
 			d.Reason = ReasonLockedNoAccess
 		}
@@ -528,6 +558,7 @@ func Decide(in Input) Decision {
 		}
 	}
 	if in.Doc.ReviewedHeads[lowerHead] ||
+		in.Doc.CoveredHeads[lowerHead] ||
 		(headSeq.terminal && headSeq.outcome == state.OutcomeSucceeded) ||
 		(headSeq.neutral && watchSeq.terminal && watchSeq.outcome == state.OutcomeSucceeded) {
 		d.Action, d.Reason = ActionIdle, ReasonAlreadyReviewed
@@ -752,20 +783,21 @@ func watchAccess(in Input) (bool, Reason) {
 	if in.Repo.AutoHoldReason != "" {
 		return false, Reason(in.Repo.AutoHoldReason)
 	}
-	if in.Me == "" && whoNeedsIdentity(in.Settings.Who) {
+	eval, _ := evaluateRules(in)
+	if eval.State == store.RuleEvalIdentityUnknown {
 		return false, ReasonIdentityUnknown
 	}
-	if reviewersUnknown(in) {
+	if eval.State == store.RuleEvalReviewersUnknown {
 		return false, ReasonReviewersUnknown
 	}
-	if !computeEligible(in) {
+	if !computeEligible(in, eval) {
 		switch {
-		case !matchesWho(in):
-			return false, ReasonWhoMismatch
+		case eval.State == store.RuleEvalMatched && eval.Action == store.RouteActionSkip:
+			return false, ReasonRuleSkip
+		case eval.State == store.RuleEvalNoMatch:
+			return false, ReasonNoRuleMatched
 		case in.Pull.Draft:
 			return false, ReasonDraftPR
-		case !authorAllowed(in.Settings.Authors, in.Pull.AuthorAssociation):
-			return false, ReasonAuthorNotAllowed
 		default:
 			return false, ReasonLockedNoAccess
 		}
@@ -803,6 +835,13 @@ func ClassifyError(err error) ErrorClass {
 	var idle *llm.StreamIdleError
 	if errors.As(err, &idle) {
 		return ErrClassProviderTransient
+	}
+	var streamErr *llm.StreamError
+	if errors.As(err, &streamErr) {
+		if streamErr.Retryable() {
+			return ErrClassProviderTransient
+		}
+		return ErrClassProviderRejected
 	}
 	var transport *llm.TransportError
 	if errors.As(err, &transport) {
@@ -875,24 +914,72 @@ func Backoff(retry int) time.Duration {
 	}
 }
 
-type Breaker struct {
-	Threshold int
-	Window    time.Duration
-	Cooldown  time.Duration
+const (
+	DefaultRateLimitCooldown = 2 * time.Minute
+	MinRateLimitCooldown     = 30 * time.Second
+	MaxRateLimitCooldown     = 10 * time.Minute
+)
 
-	failures    []time.Time
-	lastFailure time.Time
-	open        bool
+// RateLimitRetryAfter reports whether err (or any error in a wrapped/joined
+// error tree) is an LLM HTTP 429 rate-limit response and returns the longest
+// parsed Retry-After duration found.
+func RateLimitRetryAfter(err error) (time.Duration, bool) {
+	var (
+		found   bool
+		longest time.Duration
+		walk    func(error)
+	)
+	walk = func(e error) {
+		if e == nil {
+			return
+		}
+		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests {
+			found = true
+			if httpErr.RetryAfter > longest {
+				longest = httpErr.RetryAfter
+			}
+			return
+		}
+		if multi, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, child := range multi.Unwrap() {
+				walk(child)
+			}
+			return
+		}
+		if single, ok := e.(interface{ Unwrap() error }); ok {
+			walk(single.Unwrap())
+		}
+	}
+	walk(err)
+	return longest, found
+}
+
+type Breaker struct {
+	Threshold         int
+	Window            time.Duration
+	Cooldown          time.Duration
+	RateLimitCooldown time.Duration
+
+	failures      []time.Time
+	lastFailure   time.Time
+	open          bool
+	cooldownUntil time.Time
 }
 
 func NewBreaker() *Breaker {
-	return &Breaker{Threshold: 3, Window: 10 * time.Minute, Cooldown: 5 * time.Minute}
+	return &Breaker{
+		Threshold:         3,
+		Window:            10 * time.Minute,
+		Cooldown:          5 * time.Minute,
+		RateLimitCooldown: DefaultRateLimitCooldown,
+	}
 }
 
 func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	if class == "" {
 		b.failures = nil
 		b.open = false
+		b.cooldownUntil = time.Time{}
 		return
 	}
 	if class != ErrClassProviderTransient {
@@ -911,15 +998,88 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	b.open = b.Threshold > 0 && len(b.failures) >= b.Threshold
 }
 
+func clampRateLimitCooldown(retryAfter, fallback time.Duration) time.Duration {
+	cooldown := fallback
+	if cooldown <= 0 {
+		cooldown = DefaultRateLimitCooldown
+	}
+	if retryAfter > 0 {
+		cooldown = retryAfter
+		if cooldown < MinRateLimitCooldown {
+			cooldown = MinRateLimitCooldown
+		}
+		if cooldown > MaxRateLimitCooldown {
+			cooldown = MaxRateLimitCooldown
+		}
+	}
+	return cooldown
+}
+
+// rateLimitCooldownUntil walks err (including wrapped/joined error trees) and
+// computes the latest effective cooldown deadline anchored at each 429's
+// response time (falling back to at when RetryAfterAt is unset).
+func rateLimitCooldownUntil(err error, at time.Time, defaultCooldown time.Duration) (time.Time, bool) {
+	var (
+		found  bool
+		latest time.Time
+		walk   func(error)
+	)
+	walk = func(e error) {
+		if e == nil {
+			return
+		}
+		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests {
+			found = true
+			cooldown := clampRateLimitCooldown(httpErr.RetryAfter, defaultCooldown)
+			origin := at
+			if !httpErr.RetryAfterAt.IsZero() && httpErr.RetryAfter > 0 {
+				origin = httpErr.RetryAfterAt.Add(-httpErr.RetryAfter)
+			}
+			if until := origin.Add(cooldown); until.After(latest) {
+				latest = until
+			}
+			return
+		}
+		if multi, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, child := range multi.Unwrap() {
+				walk(child)
+			}
+			return
+		}
+		if single, ok := e.(interface{ Unwrap() error }); ok {
+			walk(single.Unwrap())
+		}
+	}
+	walk(err)
+	return latest, found
+}
+
+// RecordRateLimit puts the endpoint into an immediate short cooldown on HTTP 429
+// rather than waiting for 3 consecutive failures, and still counts toward the
+// longer breaker threshold if rate limits persist.
+func (b *Breaker) RecordRateLimit(at time.Time, retryAfter time.Duration) {
+	cooldown := clampRateLimitCooldown(retryAfter, b.RateLimitCooldown)
+	b.recordRateLimitUntil(at, at.Add(cooldown))
+}
+
+func (b *Breaker) recordRateLimitUntil(at, until time.Time) {
+	if until.After(at) && until.After(b.cooldownUntil) {
+		b.cooldownUntil = until
+	}
+	b.Record(ErrClassProviderTransient, at)
+}
+
 func (b *Breaker) OpenUntil(now time.Time) time.Time {
-	if !b.open {
-		return time.Time{}
+	var until time.Time
+	if b.open {
+		if u := b.lastFailure.Add(b.Cooldown); now.Before(u) {
+			until = u
+		}
 	}
-	until := b.lastFailure.Add(b.Cooldown)
-	if now.Before(until) {
-		return until
+	if !b.cooldownUntil.IsZero() && now.Before(b.cooldownUntil) && b.cooldownUntil.After(until) {
+		until = b.cooldownUntil
 	}
-	return time.Time{}
+	return until
 }
 
 type BreakerSet struct {
@@ -953,6 +1113,43 @@ func (s *BreakerSet) Record(endpoint string, class ErrorClass, at time.Time) {
 		}
 		b = NewBreaker()
 		s.breakers[key] = b
+	}
+	b.Record(class, at)
+}
+
+func (s *BreakerSet) RecordRateLimit(endpoint string, at time.Time, retryAfter time.Duration) {
+	if s == nil {
+		return
+	}
+	key := normalizeEndpointKey(endpoint)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.breakers[key]
+	if !ok {
+		b = NewBreaker()
+		s.breakers[key] = b
+	}
+	b.RecordRateLimit(at, retryAfter)
+}
+
+// RecordError updates the endpoint breaker, applying an immediate short cooldown
+// for HTTP 429 rate-limit responses (anchored at response time when available)
+// and standard threshold counting otherwise.
+func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, at time.Time) {
+	if s == nil {
+		return
+	}
+	key := normalizeEndpointKey(endpoint)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.breakers[key]
+	if !ok {
+		b = NewBreaker()
+		s.breakers[key] = b
+	}
+	if until, is429 := rateLimitCooldownUntil(err, at, b.RateLimitCooldown); is429 {
+		b.recordRateLimitUntil(at, until)
+		return
 	}
 	b.Record(class, at)
 }

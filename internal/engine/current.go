@@ -35,9 +35,18 @@ type runHistory struct {
 // boundary is a start position, so late completions cannot cross it.
 type runIndex struct {
 	login          string
+	client         *gh.Client
+	token          string
 	first, indexed int
 	byRun          map[runKey]runHistory
 	byHead         map[string]runKey
+}
+
+func (e *Engine) displayLogin() string {
+	if e.me != "" {
+		return e.me
+	}
+	return e.initialLogin
 }
 
 func (e *Engine) liveClient() (*gh.Client, string) {
@@ -67,10 +76,49 @@ func (e *Engine) currentOwner(pr *prState, a *AttemptView) bool {
 	if pos < pr.runs.first {
 		return false
 	}
-	if a.login == "" {
-		return pos >= e.replayedAttempts && e.sameLiveClient(a)
+	owner := a.login
+	if owner == "" {
+		owner = a.boundLogin
 	}
-	return strings.EqualFold(a.login, e.me)
+	if owner == "" {
+		if pos < e.replayedAttempts || !e.sameLiveClient(a) {
+			return false
+		}
+		if e.me != "" {
+			a.boundLogin = e.me
+		}
+		return true
+	}
+	return strings.EqualFold(owner, e.displayLogin())
+}
+
+func (e *Engine) bindUntaggedAttempts(login string) {
+	if login == "" {
+		return
+	}
+	for _, pr := range e.prs {
+		bind := func(id string) {
+			a := e.attempts[id]
+			if a == nil || a.login != "" || a.boundLogin != "" {
+				return
+			}
+			pos := e.attemptPositions[id]
+			if pos < pr.runs.first || pos < e.replayedAttempts || !e.sameLiveClient(a) {
+				return
+			}
+			a.boundLogin = login
+		}
+		if pr.running != nil {
+			bind(pr.running.attempt.ID)
+		}
+		for _, s := range pr.summaries {
+			bind(s.ID)
+		}
+	}
+}
+
+func legacyUntagged(a *AttemptView) bool {
+	return a != nil && a.login == ""
 }
 
 func requestTrigger(req *state.Request) policy.Trigger {
@@ -82,8 +130,10 @@ func requestTrigger(req *state.Request) policy.Trigger {
 
 func (e *Engine) runHistory(pr *prState, v *PRView) runHistory {
 	idx := &pr.runs
-	if !strings.EqualFold(idx.login, e.me) {
-		*idx = runIndex{first: idx.first, login: e.me}
+	login := e.displayLogin()
+	client, token := e.liveClient()
+	if !strings.EqualFold(idx.login, login) || idx.client != client || idx.token != token {
+		*idx = runIndex{first: idx.first, login: login, client: client, token: token}
 	}
 	for _, a := range pr.summaries[idx.indexed:] {
 		if !e.currentOwner(pr, e.attempts[a.ID]) {
@@ -184,11 +234,23 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 	case v.Reason == policy.ReasonFailed:
 		if s.LastFailure != nil && s.LastFailure.ID == pr.decision.FailedAttemptID && pr.decision.FailedAttemptID != "" {
 			s.State = "failed"
+		} else if e.me != "" && pr.decision.FailedAttemptID != "" {
+			if failed, ok := e.attemptByID(pr.decision.FailedAttemptID); ok && legacyUntagged(&failed) && (failed.Outcome == state.OutcomeFailed || failed.Outcome == state.OutcomeTimedOut) {
+				s.State = "failed"
+				s.LastFailure = &failed
+				if s.Latest == nil {
+					s.Latest = &failed
+				}
+			} else {
+				s.Reason = ""
+			}
 		} else {
 			s.Reason = ""
 		}
 	case v.Reason == policy.ReasonAlreadyReviewed:
-		if v.Last == nil || s.Latest != nil && s.Latest.Outcome == state.OutcomeSucceeded {
+		if v.Last == nil || s.Latest != nil && s.Latest.Outcome == state.OutcomeSucceeded ||
+			e.me != "" && (legacyUntagged(v.Last) && v.Last.Outcome == state.OutcomeSucceeded ||
+				v.Head != "" && !strings.EqualFold(v.Last.Head, v.Head) && (legacyUntagged(v.Last) || e.currentOwner(pr, v.Last))) {
 			s.State = "done"
 		}
 	case v.Action == policy.ActionIdle:

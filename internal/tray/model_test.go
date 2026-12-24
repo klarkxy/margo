@@ -25,6 +25,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -37,57 +38,69 @@ type reviewRequest struct {
 }
 
 type fakeClient struct {
-	inventory         *api.WatchInventory
-	preview           api.WatchPreview
-	watchErr          error
-	mu                sync.Mutex
-	status            api.Status
-	prs               []engine.PRView
-	attempts          []engine.AttemptView
-	drafts            []store.Draft
-	metrics           api.Metrics
-	cfg               store.Config
-	hasCfg            bool
-	cfgErr            error
-	effective         api.EffectiveConfig
-	effectiveErr      error
-	saveErr           error
-	saveCalls         int
-	statusErr         error
-	prsErr            error
-	attemptsErr       error
-	draftsErr         error
-	metricsErr        error
-	perfSnap          perf.Snapshot
-	perfErr           error
-	perfCalls         int
-	previewDrops      []string
-	previewIDs        []string
-	postDrops         []string
-	postCalls         int
-	reconciled        []string
-	reviewRequests    []reviewRequest
-	batchCommits      []engine.BatchCommit
-	batchCommitErr    error
-	reviewErr         error
-	cancelRequests    []string
-	cancelErr         error
-	lastAttemptLimit  int
-	lastAttemptBefore string
-	postErr           error
-	postResult        *runner.PostResult
-	githubLogin       string
-	identityErr       error
-	providerStatuses  []api.ProviderStatus
-	providerModels    map[string][]llm.ProviderModel
-	providerModelsErr map[string]error
-	providerKeys      map[string]string
-	setKeyOrder       []string
-	probeCalls        []string
-	probeResults      []store.DoctorResult
-	probeSelected     string
-	probeErr          error
-	actionOrder       []string
+	inventory           *api.WatchInventory
+	preview             api.WatchPreview
+	previewErr          error
+	previewCalls        int
+	watchErr            error
+	mu                  sync.Mutex
+	status              api.Status
+	prs                 []engine.PRView
+	attempts            []engine.AttemptView
+	drafts              []store.Draft
+	metrics             api.Metrics
+	cfg                 store.Config
+	hasCfg              bool
+	cfgErr              error
+	effective           api.EffectiveConfig
+	effectiveErr        error
+	saveErr             error
+	saveCalls           int
+	statusErr           error
+	prsErr              error
+	attemptsErr         error
+	draftsErr           error
+	metricsErr          error
+	perfSnap            perf.Snapshot
+	perfErr             error
+	perfCalls           int
+	liveSnap            api.LiveSnapshot
+	liveErr             error
+	liveCalls           int
+	liveStreamPackets   map[string][]review.LiveStreamPacket
+	liveStreamErr       error
+	liveStreamBlock     bool
+	liveStreamCalls     int
+	previewDrops        []string
+	previewIDs          []string
+	postDrops           []string
+	postCalls           int
+	reconciled          []string
+	reviewRequests      []reviewRequest
+	batchCommits        []engine.BatchCommit
+	batchCommitErr      error
+	reviewErr           error
+	cancelRequests      []string
+	cancelErr           error
+	lastAttemptLimit    int
+	lastAttemptBefore   string
+	postErr             error
+	postResult          *runner.PostResult
+	githubLogin         string
+	identityErr         error
+	providerStatuses    []api.ProviderStatus
+	providerModels      map[string][]llm.ProviderModel
+	providerModelsErr   map[string]error
+	providerKeys        map[string]string
+	setKeyOrder         []string
+	acceptInviteCalls   []string
+	acceptInviteErr     error
+	acceptInviteRefresh *api.WatchRefresh
+	probeCalls          []string
+	probeResults        []store.DoctorResult
+	probeSelected       string
+	probeErr            error
+	actionOrder         []string
 }
 
 func TestRepoAccessPanelFromDaemonStatus(t *testing.T) {
@@ -322,6 +335,39 @@ func (f *fakeClient) Perf(context.Context) (perf.Snapshot, error) {
 	defer f.mu.Unlock()
 	f.perfCalls++
 	return f.perfSnap, f.perfErr
+}
+func (f *fakeClient) Live(context.Context) (api.LiveSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.liveCalls++
+	return f.liveSnap, f.liveErr
+}
+func (f *fakeClient) StreamWorker(ctx context.Context, workerID string, onPacket func(review.LiveStreamPacket)) error {
+	f.mu.Lock()
+	f.liveStreamCalls++
+	err := f.liveStreamErr
+	block := f.liveStreamBlock
+	pkts := append([]review.LiveStreamPacket(nil), f.liveStreamPackets[workerID]...)
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, pkt := range pkts {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if onPacket != nil {
+			onPacket(pkt)
+		}
+		if pkt.Op == "eof" {
+			return nil
+		}
+	}
+	if block {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
 }
 func (f *fakeClient) Providers(context.Context) ([]api.ProviderStatus, error) {
 	f.mu.Lock()
@@ -582,7 +628,8 @@ func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
 	m.syncConfigFormUI()
 	m.cfgForm.Model = "unsaved-model"
 	m.cfgForm.WatchOwners = "unsaved-owner"
-	m.repoTab = reposDiscovery
+	m.repoTab = reposList
+	m.autoDiscoveryOpen = true
 	m.cfgForm.Repos[0].Watch = true
 	m.cfgForm.Repos[0].Model = "unsaved-repo-model"
 	m.cfgDirty = true
@@ -2215,8 +2262,8 @@ func TestServiceBuildLabelAndUpgradeWarning(t *testing.T) {
 		t.Fatalf("legacy service warning = %q", got)
 	}
 	v2 := api.Status{Version: "v2.0.0", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}
-	if got := m.serviceBuildLabel(v2); got != "v2.0.0 · API v2" {
-		t.Fatalf("v2 service build label = %q", got)
+	if want := fmt.Sprintf("v2.0.0 · API v%d", api.APIVersion); m.serviceBuildLabel(v2) != want {
+		t.Fatalf("v2 service build label = %q, want %q", m.serviceBuildLabel(v2), want)
 	}
 	if got := m.serviceVersionWarning(v2); got != "" {
 		t.Fatalf("v2 service warning = %q, want empty", got)
@@ -2259,7 +2306,7 @@ func TestDaemonHealthStatusState(t *testing.T) {
 	reset := now.Add(time.Hour)
 	status.Health.LastSuccessfulPollAt = &now
 	status.Health.PollSummary = &api.PollSummary{FailedOwners: 1, FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
-	want := []string{"Discovery paused", "GitHub limit reset " + statusLocalTime(reset), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last poll " + statusLocalTime(now)}
+	want := []string{"Discovery paused", "GitHub limit reset " + statusLocalTime(reset), "1 failed owner, 2 failed repos, 3 skipped repos", "Last poll " + statusLocalTime(now)}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("degraded health labels = %v, want %v", got, want)
 	}
@@ -2295,7 +2342,7 @@ func TestClosedTrayDaemonHealth(t *testing.T) {
 		{"ready with poll issues", &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &now, PollSummary: issue}, StateBusy, []string{
 			counts,
 			"GitHub limit reset " + statusLocalTime(reset),
-			"Failed owners: 0, failed repos: 2, skipped repos: 3",
+			"2 failed repos, 3 skipped repos",
 			"Last poll " + statusLocalTime(now),
 		}},
 	} {
@@ -2372,7 +2419,7 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	d.Findings[0].Path = "internal/tray/view.go"
 	d.Findings[0].StartLine = 10
 	d.Findings[0].EndLine = 25
-	d.Findings[0].Severity = finding.SeverityHigh
+	d.Findings[0].Severity = finding.SeverityError
 	d.Findings[0].Scenario = "When user clicks publish twice"
 	d.Findings[0].Evidence = []finding.Ref{{Path: "internal/tray/view.go", StartLine: 12, EndLine: 18, Note: "missing guard"}}
 	d.Findings[0].Example = "if busy { return }"
@@ -2479,7 +2526,7 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 
 	m.SetActivePage(PageRuns)
 	m.enqueueAdvOpen = true
-	for qf := 0; qf < 5; qf++ {
+	for qf := 0; qf <= queueFilterHistory; qf++ {
 		m.queueFilter = qf
 		_ = ui.Render(m.View, 1180, 760, 1)
 	}
@@ -2867,7 +2914,7 @@ func TestAutoPostConfirmation(t *testing.T) {
 	}
 	click("cfgAutoPost")
 	wait()
-	for _, label := range []string{"@service-bot", "team/watched", "discover-org", m.Text("whoReq"), m.Text("cfgAutoPostWarning"), m.Text("cfgAutoPostDiscovered"), m.Text("cfgAutoPostExisting")} {
+	for _, label := range []string{"@service-bot", "team/watched", "discover-org", m.Text("ruleActiveSummary"), m.Text("cfgAutoPostWarning"), m.Text("cfgAutoPostDiscovered"), m.Text("cfgAutoPostExisting")} {
 		if !tester.HasText(label) {
 			t.Errorf("missing confirmation detail %q", label)
 		}
@@ -3220,6 +3267,56 @@ func TestGroupsDraftOriginUsesAttemptsBeforeHistoryTruncation(t *testing.T) {
 	if item.DraftOrigin != draftOriginUnknown {
 		t.Fatalf("DraftOrigin without matching attempt = %v, want %v", item.DraftOrigin, draftOriginUnknown)
 	}
+
+	// When the producing attempt falls out of the global 200-attempt window,
+	// DraftSummary publication metadata still preserves origin and reason.
+	summaryWithPub := store.SummarizeDraft(d, false)
+	summaryWithPub.Trigger = string(policy.TriggerWatch)
+	summaryWithPub.PublishStatus = "skipped"
+	summaryWithPub.PublishReason = engine.ReasonAccountUnverified
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryWithPub})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginNotPosted {
+		t.Fatalf("DraftOrigin from summary = %v, want %v", item.DraftOrigin, draftOriginNotPosted)
+	}
+
+	summaryFailed := store.SummarizeDraft(d, false)
+	summaryFailed.Trigger = string(policy.TriggerWatch)
+	summaryFailed.PublishStatus = "failed"
+	summaryFailed.PublishError = "HTTP 301: Moved Permanently"
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryFailed})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginAutoFailed {
+		t.Fatalf("DraftOrigin from failed summary = %v, want %v", item.DraftOrigin, draftOriginAutoFailed)
+	}
+
+	summaryIncomplete := store.SummarizeDraft(d, false)
+	summaryIncomplete.Trigger = string(policy.TriggerWatch)
+	summaryIncomplete.Incomplete = true
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryIncomplete})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginIncomplete {
+		t.Fatalf("DraftOrigin from incomplete watch summary = %v, want %v", item.DraftOrigin, draftOriginIncomplete)
+	}
+
+	summaryRecheck := store.SummarizeDraft(d, false)
+	summaryRecheck.Trigger = "recheck"
+	summaryRecheck.PublishStatus = "skipped"
+	summaryRecheck.PublishReason = engine.ReasonRepoMoved
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryRecheck})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginNotPosted {
+		t.Fatalf("DraftOrigin from recheck summary = %v, want %v", item.DraftOrigin, draftOriginNotPosted)
+	}
+
+	// Missing Trigger must stay unknown even if Incomplete, avoiding mislabeling legacy/manual drafts.
+	summaryUntagged := store.SummarizeDraft(d, false)
+	summaryUntagged.Incomplete = true
+	groups = m.groupsFor(nil, nil, []store.DraftSummary{summaryUntagged})
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || item.DraftOrigin != draftOriginUnknown {
+		t.Fatalf("DraftOrigin from untagged incomplete summary = %v, want %v", item.DraftOrigin, draftOriginUnknown)
+	}
 }
 
 func TestGroupsMarksReviewedCurrentHead(t *testing.T) {
@@ -3567,7 +3664,8 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 	}
 	m.SetConfigSubPage(ConfigSubUI)
 	onlineView.Frame()
-	if !onlineView.HasText("0.2.0 · API v2") {
+	wantVer := fmt.Sprintf("0.2.0 · API v%d", api.APIVersion)
+	if !onlineView.HasText(wantVer) {
 		t.Fatalf("online ConfigSubUI missing service version: %v", onlineView.Texts())
 	}
 
@@ -3577,7 +3675,7 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 	if !offlineView.HasText(m.Text("serviceOffline")) {
 		t.Fatalf("offline ConfigSubUI missing offline label %q: %v", m.Text("serviceOffline"), offlineView.Texts())
 	}
-	if offlineView.HasText("0.2.0 · API v2") {
+	if offlineView.HasText(wantVer) {
 		t.Fatalf("offline ConfigSubUI should not show version label: %v", offlineView.Texts())
 	}
 }

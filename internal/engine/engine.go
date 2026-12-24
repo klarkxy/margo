@@ -40,21 +40,26 @@ type PRProber interface {
 var ErrStopped = errors.New("engine stopped")
 
 type Attempt struct {
-	replyLogin     string
-	replyViewer    int64
-	RefreshPending func(context.Context) ([]followup.Recheck, error)
-	Preflight      *gh.PR
-	closedRequests map[int64]bool
-	Pending        []followup.Recheck
-	ExpectedHead   string
-	ID             string
-	PR             state.PRKey
-	Head           string
-	Trigger        policy.Trigger
-	Retry          int
-	RequestID      string
-	Params         state.ReviewParams
-	Gen            uint64
+	replyLogin         string
+	replyViewer        int64
+	RefreshPending     func(context.Context) ([]followup.Recheck, error)
+	Preflight          *gh.PR
+	closedRequests     map[int64]bool
+	Pending            []followup.Recheck
+	ExpectedHead       string
+	ID                 string
+	PR                 state.PRKey
+	Head               string
+	Trigger            policy.Trigger
+	Priority           bool
+	Retry              int
+	RequestID          string
+	Params             state.ReviewParams
+	Gen                uint64
+	Me                 string
+	ReviewersKnown     bool
+	RequestedReviewers []string
+	HasPostedDraft     bool
 }
 
 type Progress struct{ Stage, Head string }
@@ -65,6 +70,7 @@ type ExecResult struct {
 	RecheckInput   []followup.Recheck
 	Language       string
 	Rechecks       []finding.Recheck
+	Warnings       []string
 	Draft          *store.Draft
 	Usage          *state.Usage
 	Perf           *state.Perf
@@ -74,6 +80,7 @@ type ExecResult struct {
 	ClosedPR       *gh.PR
 	PRUnverified   bool
 	Pull           *gh.Pull
+	SkippedNoOp    bool
 	Err            error
 }
 
@@ -128,6 +135,7 @@ type runningAttempt struct {
 	stopAfterHold   bool
 	awaitingHandoff bool
 	target          *targetJob
+	lane            *review.PoolLane
 	version         pullVersion
 	attempt         Attempt
 	cancel          context.CancelFunc
@@ -177,9 +185,20 @@ type prState struct {
 	dirty          bool
 }
 
+type previewPR struct {
+	Repo               string
+	Author             string
+	AuthorAssociation  string
+	Draft              bool
+	ReviewersKnown     bool
+	RequestedReviewers []string
+	HasPostedDraft     bool
+}
+
 type Snapshot struct {
-	Watch  WatchInventory
-	config store.Config
+	Watch   WatchInventory
+	config  store.Config
+	openPRs []previewPR
 
 	Version          uint64
 	Readiness        string
@@ -202,9 +221,13 @@ type PRView struct {
 	Head                string         `json:"head,omitempty"`
 	State               string         `json:"state,omitempty"`
 	Tracked             bool           `json:"tracked"`
+	HasPostedDraft      *bool          `json:"has_posted_draft,omitempty"`
 	Eligible            bool           `json:"eligible"`
 	Action              policy.Action  `json:"action,omitempty"`
 	Reason              policy.Reason  `json:"reason,omitempty"`
+	RuleReason          policy.Reason  `json:"rule_reason,omitempty"`
+	MatchedRuleIndex    *int           `json:"matched_rule_index,omitempty"`
+	MatchedRuleName     string         `json:"matched_rule_name,omitempty"`
 	At                  time.Time      `json:"at,omitempty,omitzero"`
 	Request             *state.Request `json:"request,omitempty"`
 	Running             *AttemptView   `json:"running,omitempty"`
@@ -219,6 +242,7 @@ type PRView struct {
 
 type AttemptView struct {
 	login       string              // Journal owner, used only to scope the current run.
+	boundLogin  string              // In-process owner bound once initial discovery verifies the live client.
 	client      *gh.Client          // Live GitHub client when started before identity discovery.
 	token       string              // Active client token snapshot when client was captured.
 	ID          string              `json:"id"`
@@ -250,29 +274,31 @@ type tokenSpend struct {
 }
 
 type Engine struct {
-	batchCleanup   map[state.PRKey]string
-	batches        map[string]*retryBatch
-	previews       map[string]BatchPreview
-	batchTimer     func() bool
-	lastBatchStart time.Time
-	nextBatch      time.Time
-	preparing      map[string]*detailRead
-	lastRepo       string
-	preferFresh    bool
-	scopeRevision  uint64
-	discovery      discoveryCoordinator
-	loadActive     func() (store.Config, string, error)
-	store          *state.Store
-	book           *state.Book
-	watcher        Watcher
-	executor       Executor
-	publisher      Publisher
-	loadConfig     func() (store.Config, error)
-	pool           *review.WorkerPool
-	clock          Clock
-	logf           func(format string, args ...any)
-	onPriority     func(cfg store.Config)
-	shutdownGrace  time.Duration
+	batchCleanup      map[state.PRKey]string
+	batches           map[string]*retryBatch
+	previews          map[string]BatchPreview
+	batchTimer        func() bool
+	lastBatchStart    time.Time
+	nextBatch         time.Time
+	preparing         map[string]*detailRead
+	preparingPriority map[state.PRKey]*detailRead
+	lastRepo          string
+	preferFresh       bool
+	scopeRevision     uint64
+	draftMetaRev      atomic.Uint64
+	discovery         discoveryCoordinator
+	loadActive        func() (store.Config, string, error)
+	store             *state.Store
+	book              *state.Book
+	watcher           Watcher
+	executor          Executor
+	publisher         Publisher
+	loadConfig        func() (store.Config, error)
+	pool              *review.WorkerPool
+	clock             Clock
+	logf              func(format string, args ...any)
+	onPriority        func(cfg store.Config)
+	shutdownGrace     time.Duration
 
 	events   chan func()
 	snapshot atomic.Pointer[Snapshot]
@@ -282,6 +308,7 @@ type Engine struct {
 	haveConfig           bool
 	paused               bool
 	me                   string
+	initialLogin         string
 	breakers             *policy.BreakerSet
 	prs                  map[state.PRKey]*prState
 	attempts             map[string]*AttemptView
@@ -299,6 +326,7 @@ type Engine struct {
 	readProbe            *prState
 	reads                *policy.GitHubReadGate
 	readChanged          <-chan struct{}
+	poolReady            chan struct{}
 	readStop             func() bool
 	readAt               time.Time
 	readEpoch            uint64
@@ -335,7 +363,19 @@ func New(opts Options) (*Engine, error) {
 		opts.LoadConfig = store.LoadConfig
 	}
 	if opts.Pool == nil {
-		opts.Pool = review.NewWorkerPool(store.DefaultModelConcurrency)
+		switch rx := opts.Executor.(type) {
+		case *RunnerExecutor:
+			if rx != nil && rx.Pool != nil {
+				opts.Pool = rx.Pool
+			}
+		case RunnerExecutor:
+			if rx.Pool != nil {
+				opts.Pool = rx.Pool
+			}
+		}
+	}
+	if opts.Pool == nil {
+		opts.Pool = review.NewWorkerPool(store.DefaultWorkerConcurrency)
 	}
 	shutdownGrace := opts.ShutdownGrace
 	if shutdownGrace <= 0 {
@@ -352,12 +392,13 @@ func New(opts Options) (*Engine, error) {
 		loadConfig:    opts.LoadConfig,
 		loadActive:    opts.LoadActive,
 		pool:          opts.Pool,
+		poolReady:     make(chan struct{}, 1),
 		clock:         opts.Clock,
 		reads:         policy.NewGitHubReadGate(opts.Clock.Now, nil),
 		logf:          opts.Logf,
 		onPriority:    opts.OnPriority,
 		shutdownGrace: shutdownGrace,
-		me:            strings.TrimSpace(opts.InitialLogin),
+		initialLogin:  strings.TrimSpace(opts.InitialLogin),
 		events:        make(chan func(), 512),
 		breakers:      policy.NewBreakerSet(),
 		prs:           map[state.PRKey]*prState{},
@@ -369,13 +410,36 @@ func New(opts Options) (*Engine, error) {
 		pubCtx:        pubCtx,
 		pubCancel:     pubCancel,
 	}
-	if rx, ok := opts.Executor.(*RunnerExecutor); ok && rx != nil {
+	e.pool.SetOnAvailable(func() {
+		select {
+		case e.poolReady <- struct{}{}:
+		default:
+		}
+	})
+	switch rx := opts.Executor.(type) {
+	case *RunnerExecutor:
+		if rx != nil {
+			if rx.Pool == nil {
+				rx.Pool = e.pool
+			}
+			if rx.IsEndpointHealthy == nil {
+				rx.IsEndpointHealthy = e.IsEndpointHealthy
+			}
+			if rx.OnFailover == nil {
+				rx.OnFailover = e.RecordEndpointFailure
+			}
+		}
+	case RunnerExecutor:
+		if rx.Pool == nil {
+			rx.Pool = e.pool
+		}
 		if rx.IsEndpointHealthy == nil {
 			rx.IsEndpointHealthy = e.IsEndpointHealthy
 		}
 		if rx.OnFailover == nil {
 			rx.OnFailover = e.RecordEndpointFailure
 		}
+		e.executor = rx
 	}
 	e.publishSnapshot("starting")
 	return e, nil
@@ -432,7 +496,7 @@ func (e *Engine) RecordEndpointFailure(endpoint string, err error) {
 	e.send(func() {
 		now := e.clock.Now()
 		prev := e.breakers.OpenUntil(endpoint, now)
-		e.breakers.Record(endpoint, class, now)
+		e.breakers.RecordError(endpoint, err, class, now)
 		if !e.breakers.OpenUntil(endpoint, now).Equal(prev) {
 			e.decideAndDispatch(nil)
 		}

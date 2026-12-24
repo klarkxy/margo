@@ -104,9 +104,9 @@ func TestWorkbenchShots(t *testing.T) {
 		Direction: "将异步拉取序号收口至 `Model` 状态锁统一校验，避免了在视图渲染层分散比对草稿 ID，分层边界清晰且维护成本低。",
 	}
 	d.Findings = []finding.Finding{
-		{ID: "race", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: "切换仓库后，较早返回的请求可能覆盖当前草稿", Scenario: "前一个请求晚于新请求完成时，界面仍会写入旧结果。", Fix: "在写入前核对草稿 ID 和请求序号。"},
-		{ID: "cache", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: "刷新失败时清空了上次可用的结果"},
-		{ID: "timeout", Kind: finding.KindInvestigate, Severity: finding.SeverityLow, Path: "internal/api/client.go", StartLine: 77, EndLine: 80, Title: "确认慢速连接下的超时策略是否符合预期"},
+		{ID: "race", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: "切换仓库后，较早返回的请求可能覆盖当前草稿", Scenario: "前一个请求晚于新请求完成时，界面仍会写入旧结果。", Fix: "在写入前核对草稿 ID 和请求序号。"},
+		{ID: "cache", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: "刷新失败时清空了上次可用的结果"},
+		{ID: "timeout", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning, Path: "internal/api/client.go", StartLine: 77, EndLine: 80, Title: "确认慢速连接下的超时策略是否符合预期"},
 	}
 	other := draft("other")
 	other.Owner, other.Repo, other.Number = "klarkxy", "margo", 151
@@ -126,9 +126,17 @@ func TestWorkbenchShots(t *testing.T) {
 	f.attempts = []engine.AttemptView{b, a, *failed.Last}
 	f.prs = []engine.PRView{testPRView(repo, 154), testPRView(repo, 151), failed, testPRView(repo, 155), testPRView(repo, 156)}
 	f.prs[0].Head, f.prs[0].Title, f.prs[0].Author = d.HeadSHA, "fix(tray): keep draft selection across refreshes", "klarkxy"
+	f.prs[0].Last = &a
+	f.prs[0].Current = &engine.RunStatus{State: "done", Latest: &a, Attempts: 1}
 	f.prs[1].Title = "feat(engine): reuse review checkpoints"
+	f.prs[1].Current = &engine.RunStatus{State: "done", Attempts: 1}
+	f.prs[2].Current = &engine.RunStatus{State: "failed", Latest: failed.Last, LastFailure: failed.Last, Attempts: 1}
+	f.prs[3].Title = "feat(tray): stream active review status"
 	f.prs[3].Running = &b
+	f.prs[3].Current = &engine.RunStatus{State: "running", Latest: &b, Attempts: 1}
+	f.prs[4].Title = "chore(queue): schedule queued review"
 	f.prs[4].Request = &state.Request{Via: "tray"}
+	f.prs[4].Current = &engine.RunStatus{State: "candidate"}
 	m.Select(repo, 154)
 	shot("review", 1180, 760)
 	m.historyDraft = d.ID
@@ -170,11 +178,29 @@ func TestWorkbenchShots(t *testing.T) {
 	shot("jobsDetailNarrow", 360, 550)
 	m.compactDetail = false
 	m.selectedAttempt = engine.AttemptView{}
-	for i, name := range []string{"jobsActive", "jobsFailed", "jobsDone"} {
-		m.queueFilter = i + 1
-		shot(name, 1180, 760)
+	for _, qf := range []struct {
+		filter int
+		name   string
+	}{
+		{queueFilterRunning, "jobsRunning"},
+		{queueFilterWaiting, "jobsWaiting"},
+		{queueFilterFailed, "jobsFailed"},
+		{queueFilterDone, "jobsDone"},
+	} {
+		matched := false
+		for _, pr := range f.prs {
+			if matchesQueueFilter(pr, qf.filter) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("%s shot fixture has no matching PR for filter %d", qf.name, qf.filter)
+		}
+		m.queueFilter = qf.filter
+		shot(qf.name, 1180, 760)
 	}
-	m.queueFilter = 0
+	m.queueFilter = queueFilterAll
 	shot("jobsCompact", 480, 750)
 	shot("jobsNarrow", 360, 550)
 	m.navigate(navRuns)
@@ -187,10 +213,6 @@ func TestWorkbenchShots(t *testing.T) {
 	m.setManualReviewOpen(false)
 	m.SetActivePage(PageRepos)
 	shot("repos", 1180, 760)
-	m.repoTab = reposDiscovery
-	shot("discovery", 1180, 760)
-	m.repoTab = reposScope
-	shot("scope", 1180, 760)
 	m.repoTab = reposRoutes
 	m.previewOpen = true
 	m.runPreviewRepo = "klarkxy/margo"

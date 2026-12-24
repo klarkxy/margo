@@ -26,7 +26,6 @@ type ReviewOptions struct {
 	EffortSource      string
 	Language          string
 	Plan              string
-	PTC               bool
 	Intensity         string
 	ModelSource       string
 	IdleTimeout       time.Duration
@@ -35,6 +34,10 @@ type ReviewOptions struct {
 	Stderr            io.Writer
 	Progress          func(stage string)
 	Pool              *review.WorkerPool
+	Priority          bool
+	Live              *review.LiveTracker
+	AttemptID         string
+	PR                string
 	Checkpoints       *review.CheckpointStore
 	Fresh             bool
 	RetriesRemaining  int
@@ -112,12 +115,30 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 	canonical := func(endpoint string) string { return store.CanonicalModelEndpoint(cfg, endpoint) }
 	pool := opts.Pool
 	if pool == nil {
-		pool = review.NewWorkerPool(store.DefaultModelConcurrency)
-		pool.SetModelPolicy(
+		workerLimit := store.EffectiveWorkerConcurrency(cfg)
+		pool = review.NewWorkerPool(workerLimit)
+		pool.SetPolicy(
+			workerLimit,
 			canonical,
 			func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },
-			store.DefaultWorkerLimit(cfg),
 		)
+	}
+	if poolCfg != nil && poolCfg.EffectiveStrategy() == store.PoolStrategyRoundRobin && len(candidates) > 1 {
+		// Prefer round-robin members that currently have free per-model capacity
+		// so a freshly admitted PR does not stall on a saturated member while
+		// another healthy pool member is idle.
+		withCap := make([]string, 0, len(candidates))
+		saturated := make([]string, 0, len(candidates))
+		for _, c := range candidates {
+			if (opts.IsEndpointHealthy == nil || opts.IsEndpointHealthy(c)) && pool.HasModelCapacity(c) {
+				withCap = append(withCap, c)
+			} else {
+				saturated = append(saturated, c)
+			}
+		}
+		if len(withCap) > 0 {
+			candidates = append(withCap, saturated...)
+		}
 	}
 	overflowEnabled := poolCfg != nil && poolCfg.Overflow
 	resolvedClients := map[string]*llm.ResolvedModel{}
@@ -150,7 +171,6 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		return -1
 	}
 
-	var ptcSession review.PTCSession
 	var cumulativeUsage llm.Usage
 	freshPending := opts.Fresh
 
@@ -213,30 +233,34 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				lang = cfg.Language
 			}
 			res, err := review.Run(ctx, review.Options{
-				TargetOnly:      opts.TargetOnly,
-				RefreshPrior:    opts.RefreshPrior,
-				OriginalHead:    opts.OriginalHead,
-				Input:           input,
-				Discussions:     opts.Discussions,
-				Client:          resolved.Client,
-				Model:           resolved.Model,
-				EndpointModel:   candidate,
-				Effort:          effort,
-				Language:        lang,
-				Plan:            opts.Plan,
-				PTC:             opts.PTC,
-				PTCSession:      &ptcSession,
-				MaxGroups:       store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
-				Pool:            pool,
-				Overflow:        overflow,
-				ContextWindow:   resolved.ContextWindow,
-				IdleTimeout:     idleTimeout,
-				Timeout:         opts.Timeout,
-				Progress:        opts.Progress,
-				Checkpoints:     cpStore,
-				Fresh:           runFresh,
-				RetryIncomplete: len(overflow) > 0 || nextHealthyCandidate(i) >= 0 || opts.RetriesRemaining > 0,
-				DebugLogs:       logSettings.Debug,
+				TargetOnly:         opts.TargetOnly,
+				RefreshPrior:       opts.RefreshPrior,
+				OriginalHead:       opts.OriginalHead,
+				Input:              input,
+				Discussions:        opts.Discussions,
+				Client:             resolved.Client,
+				Model:              resolved.Model,
+				EndpointModel:      candidate,
+				Effort:             effort,
+				Language:           lang,
+				Plan:               opts.Plan,
+				MaxGroups:          store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
+				Pool:               pool,
+				Priority:           opts.Priority,
+				Live:               opts.Live,
+				AttemptID:          opts.AttemptID,
+				PR:                 opts.PR,
+				Overflow:           overflow,
+				ContextWindow:      resolved.ContextWindow,
+				IdleTimeout:        idleTimeout,
+				Timeout:            opts.Timeout,
+				Progress:           opts.Progress,
+				Logf:               func(format string, args ...any) { fmt.Fprintf(stderr, "warning: "+format+"\n", args...) },
+				Checkpoints:        cpStore,
+				Fresh:              runFresh,
+				FailoverIncomplete: len(overflow) > 0 || nextHealthyCandidate(i) >= 0,
+				RetryIncomplete:    opts.RetriesRemaining > 0,
+				DebugLogs:          logSettings.Debug,
 			})
 			cumulativeUsage.Add(res.Usage)
 			res.Usage = cumulativeUsage
@@ -255,17 +279,21 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				slices.Sort(failedNames)
 				homeCanon := canonical(candidate)
 				homeFailed := false
+				var homeCause error
 				var overflowFailed []string
 				for _, endpoint := range failedNames {
 					cause := failures[endpoint]
 					markFailed(endpoint)
-					if opts.OnFailover != nil {
-						opts.OnFailover(endpoint, cause)
-					}
 					if endpoint == candidate || canonical(endpoint) == homeCanon {
 						homeFailed = true
+						if homeCause == nil {
+							homeCause = cause
+						}
 					} else {
 						overflowFailed = append(overflowFailed, endpoint)
+						if opts.OnFailover != nil {
+							opts.OnFailover(endpoint, cause)
+						}
 					}
 				}
 				if !homeFailed && len(overflowFailed) > 0 {
@@ -274,6 +302,9 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 					continue
 				}
 				if nextIdx := nextHealthyCandidate(i); nextIdx >= 0 {
+					if homeFailed && opts.OnFailover != nil {
+						opts.OnFailover(candidate, homeCause)
+					}
 					fmt.Fprintf(stderr, "warning: pool @%s member %s failed (%s); failing over to %s\n",
 						poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[nextIdx])
 					i = nextIdx - 1

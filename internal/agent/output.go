@@ -52,13 +52,10 @@ func (s *OutputStore) CloseKeeping(retained map[string]ResultSource) {
 }
 
 func (s *OutputStore) save(ctx context.Context, call *llm.ToolUse, text string) string {
-	return s.saveWindows(ctx, text, sourceWindows(call, text))
-}
-
-func (s *OutputStore) saveWindows(ctx context.Context, text string, windows []ReadWindow) string {
 	if s.Dir == "" || ctx.Err() != nil {
 		return ""
 	}
+	windows := sourceWindows(call, text)
 	id := rand.Text()
 	var f *os.File
 	var err error
@@ -160,10 +157,6 @@ func (cfg RunConfig) outputLimit() int {
 }
 
 func modelOutput(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out string) llm.Part {
-	return modelOutputWithWindows(ctx, cfg, call, out, nil)
-}
-
-func modelOutputWithWindows(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out string, windows []ReadWindow) llm.Part {
 	if len(out) > maxToolResult {
 		return toolResultPart(*call, "tool result exceeds 16 MiB; request a smaller range", true)
 	}
@@ -189,12 +182,7 @@ func modelOutputWithWindows(ctx context.Context, cfg RunConfig, call *llm.ToolUs
 	}
 	hint := compactedSuffix
 	if store, ok := findTool(cfg.Tools, "read_result").(*OutputStore); ok && limit > 128 {
-		var id string
-		if call.Name == "run_code" {
-			id = store.saveWindows(ctx, full, windows)
-		} else {
-			id = store.save(ctx, call, full)
-		}
+		id := store.save(ctx, call, full)
 		if id != "" {
 			hint = "\n[read_result id=" + id + " offset=0]" + compactedSuffix
 		} else {

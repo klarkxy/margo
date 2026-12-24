@@ -82,6 +82,49 @@ func TestDeferredAutoPostAbandonedWhenAccountUnverifiedOnRestart(t *testing.T) {
 	assertAbandoned(t, h, id, ReasonAccountUnverified)
 }
 
+// When a dedicated GitHub user is configured, restoring a legacy/untagged
+// deferred publication after restart uses the configured account rather than
+// abandoning it before config is loaded.
+func TestDeferredAutoPostRestoresConfiguredAccountAcrossRestart(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.AutoPost = true
+	h.cfg.GitHub.User = "me"
+	draft := store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "aaa111", Title: "review"}
+	if err := h.book.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	id := "0000000000001abac"
+	at := h.clock.Now()
+	for _, ev := range []state.AttemptEvent{
+		{Ev: state.EvStarted, ID: id, At: at.Add(-2 * time.Minute), PR: "o/r#1", Head: "aaa111", Trigger: "watch"},
+		{Ev: state.EvFinished, ID: id, At: at.Add(-time.Minute), Head: "aaa111", Outcome: state.OutcomeSucceeded, DraftID: draft.ID},
+		{Ev: state.EvPublished, ID: id, At: at.Add(-time.Minute), DraftID: draft.ID, Publish: &state.Publication{
+			Status: PublicationDeferred, Reason: "scan_unverified",
+		}},
+	} {
+		if err := h.store.AppendAttempt(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "aaa111"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	select {
+	case posted := <-h.publisher.posts:
+		if posted != draft.ID {
+			t.Fatalf("posted draft %s, want %s", posted, draft.ID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deferred publication with configured account was not resumed after restart")
+	}
+	h.barrier()
+	v, _ := h.engine.Attempt(id)
+	if v.Publish == nil || v.Publish.Status != "posted" {
+		t.Fatalf("publication after restart = %+v, want posted", v.Publish)
+	}
+}
+
 // A deferred publication recorded by the current code names its account, so a
 // restart under the same account still publishes it once.
 func TestDeferredAutoPostKeepsAccountAcrossRestart(t *testing.T) {

@@ -170,7 +170,7 @@ func TestDiscardChangesWhileEditingTextFieldDoesNotAutoSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := ui.NewTester(m.View, 1180, 760)
-	if err := view.Click(m.Text("repoDiscoveryTab")); err != nil {
+	if err := view.Click(m.Text("ruleAutoDiscoveryTitle")); err != nil {
 		t.Fatal(err)
 	}
 	view.Frame()
@@ -207,7 +207,7 @@ func TestNavigatingAwayFromFocusedCfgFieldKeepsDraft(t *testing.T) {
 		}
 	}
 	view := ui.NewTester(m.View, 1180, 760)
-	if err := view.Click(m.Text("repoDiscoveryTab")); err != nil {
+	if err := view.Click(m.Text("ruleAutoDiscoveryTitle")); err != nil {
 		t.Fatal(err)
 	}
 	view.Frame()
@@ -520,12 +520,10 @@ func TestDetachedRepoFormDoesNotHideConfigApplyFailure(t *testing.T) {
 				}
 			}
 			m.SetActivePage(PageRepos)
+			m.autoDiscoveryOpen = true
 			view.Frame()
-			if err := view.Click(m.Text("repoDiscoveryTab")); err != nil {
-				t.Fatal(err)
-			}
-			if m.repoTab != reposDiscovery || m.cfgForm.NewRepoName != "acme" || !view.HasText(message) {
-				t.Fatal("switching to Discovery lost the detached repo input or Apply failure")
+			if m.repoTab != reposList || m.cfgForm.NewRepoName != "acme" || !view.HasText(message) {
+				t.Fatal("switching to Repositories lost the detached repo input or Apply failure")
 			}
 			clickTestFieldPlaceholder(t, view, "org-or-user")
 			view.Type("acme")

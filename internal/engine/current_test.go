@@ -448,4 +448,152 @@ func TestCurrentRunUntaggedInProcessIsolatedAcrossClientOrAccountSwitch(t *testi
 			t.Fatalf("new account inherited running attempt across boundary: %+v", got)
 		}
 	})
+
+	t.Run("same_account_token_rotation_after_discovery_preserves_running", func(t *testing.T) {
+		h := newHarness(t)
+		client := &gh.Client{Token: "tok-a"}
+		cw := &liveClientWatcher{fakeWatcher: h.watcher, client: client}
+		h.engine.watcher = cw
+		key := state.NewPRKey("o", "r", 1)
+		now := h.clock.Now()
+		h.engine.observeOpenPull(key, openPull(1, "author", "abc"), now)
+		if err := h.book.SetRequest(key, state.Request{ID: "req-1", RequestedAt: now, Via: "cli"}); err != nil {
+			t.Fatal(err)
+		}
+		pr := h.engine.prs[key]
+		pr.decision = policy.Decision{Action: policy.ActionRun, Reason: policy.ReasonManualRequest, Trigger: policy.TriggerManual, RequestID: "req-1", Head: "abc"}
+		if !h.engine.startAttempt(pr, now, nil) {
+			t.Fatal("startAttempt returned false")
+		}
+		defer func() {
+			if pr.running != nil {
+				pr.running.cancel()
+				pr.running = nil
+			}
+		}()
+
+		// First poll discovers "alice" on tok-a, binding the in-process untagged attempt.
+		h.engine.bindUntaggedAttempts("alice")
+		h.engine.me = "alice"
+		if got := h.engine.buildPRView(pr).Current; got.State != "running" {
+			t.Fatalf("after discovery = %+v", got)
+		}
+
+		// In-place 401 refresh rotates token for the same account.
+		client.Token = "tok-a-rotated"
+		if got := h.engine.buildPRView(pr).Current; got.State != "running" || got.Attempts != 1 {
+			t.Fatalf("same-account token rotation dropped running state: %+v", got)
+		}
+	})
+
+	t.Run("run_history_invalidates_on_token_change_without_login_change", func(t *testing.T) {
+		h := newHarness(t)
+		client := &gh.Client{Token: "tok-a"}
+		cw := &liveClientWatcher{fakeWatcher: h.watcher, client: client}
+		h.engine.watcher = cw
+		key := state.NewPRKey("o", "r", 1)
+		now := h.clock.Now()
+		h.engine.observeOpenPull(key, openPull(1, "author", "abc"), now)
+		pr := h.engine.prs[key]
+		h.engine.indexPreflightFailure(pr, state.AttemptEvent{
+			ID: "pre-1", PR: key.String(), Head: "abc", At: now,
+			Trigger: string(policy.TriggerWatch), Outcome: state.OutcomeFailed,
+		})
+		pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonFailed, FailedAttemptID: "pre-1"}
+		if got := h.engine.buildPRView(pr).Current; got.State != "failed" || got.Attempts != 1 {
+			t.Fatalf("before token change = %+v", got)
+		}
+		client.Token = "tok-b"
+		if got := h.engine.buildPRView(pr).Current; got.State == "failed" || got.Attempts != 0 || got.LastFailure != nil {
+			t.Fatalf("stale runHistory after token change = %+v", got)
+		}
+	})
+
+	t.Run("initial_login_does_not_seed_me_before_first_poll", func(t *testing.T) {
+		h := newHarness(t)
+		eng, err := New(Options{
+			Store:        h.store,
+			Book:         h.book,
+			Watcher:      h.watcher,
+			Clock:        h.clock,
+			InitialLogin: "smoke-bot",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if eng.me != "" {
+			t.Fatalf("eng.me = %q, want empty before first poll completes", eng.me)
+		}
+		if eng.displayLogin() != "smoke-bot" {
+			t.Fatalf("eng.displayLogin() = %q, want smoke-bot", eng.displayLogin())
+		}
+	})
+}
+
+func TestCurrentRunLegacyUntaggedReplay(t *testing.T) {
+	t.Run("already reviewed", func(t *testing.T) {
+		h := newHarness(t)
+		key := state.NewPRKey("o", "r", 1)
+		now := h.clock.Now()
+		for _, ev := range []state.AttemptEvent{
+			{Ev: state.EvStarted, ID: "legacy-done", PR: key.String(), Head: "abc", Trigger: string(policy.TriggerWatch), At: now},
+			{Ev: state.EvFinished, ID: "legacy-done", PR: key.String(), Head: "abc", Trigger: string(policy.TriggerWatch), At: now, Outcome: state.OutcomeSucceeded},
+		} {
+			if err := h.store.AppendAttempt(ev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e, _ := recoverFinishForTest(t, h)
+		e.watcher = h.watcher
+		e.observeOpenPull(key, openPull(1, "author", "abc"), now)
+		pr := e.prs[key]
+		pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonAlreadyReviewed}
+		e.me = ""
+		if got := e.buildPRView(pr).Current; got.State != "unknown" {
+			t.Fatalf("unverified login: %+v", got)
+		}
+		e.me = "me"
+		if got := e.buildPRView(pr).Current; got.State != "done" || got.Attempts != 0 || got.Latest != nil {
+			t.Fatalf("legacy already reviewed: %+v", got)
+		}
+		e.observeOpenPull(key, openPull(1, "author", "def"), now)
+		if got := e.buildPRView(pr).Current; got.State != "done" {
+			t.Fatalf("reviewed new head with older legacy attempt: %+v", got)
+		}
+		// Another named account's attempt on a different head must remain isolated.
+		e.indexPreflightFailure(pr, state.AttemptEvent{
+			ID: "other-head", Login: "other", PR: key.String(), Head: "otherhead",
+			Trigger: string(policy.TriggerWatch), At: now, Outcome: state.OutcomeFailed,
+		})
+		if got := e.buildPRView(pr).Current; got.State != "unknown" {
+			t.Fatalf("other account attempt on different head must stay unknown: %+v", got)
+		}
+	})
+
+	t.Run("terminal failure", func(t *testing.T) {
+		h := newHarness(t)
+		key := state.NewPRKey("o", "r", 2)
+		now := h.clock.Now()
+		ev := state.AttemptEvent{
+			Ev: state.EvPreflightFailed, ID: "legacy-fail", PR: key.String(), Head: "abc",
+			Trigger: string(policy.TriggerWatch), At: now,
+			Outcome: state.OutcomeFailed, ErrorClass: string(policy.ErrClassProviderRejected),
+		}
+		if err := h.store.AppendAttempt(ev); err != nil {
+			t.Fatal(err)
+		}
+		e, _ := recoverFinishForTest(t, h)
+		e.watcher = h.watcher
+		e.observeOpenPull(key, openPull(2, "author", "abc"), now)
+		pr := e.prs[key]
+		pr.decision = policy.Decide(e.input(pr, now))
+		e.me = ""
+		if got := e.buildPRView(pr).Current; got.State != "unknown" {
+			t.Fatalf("unverified login: %+v", got)
+		}
+		e.me = "me"
+		if got := e.buildPRView(pr).Current; got.State != "failed" || got.Attempts != 0 || got.LastFailure == nil || got.LastFailure.ID != "legacy-fail" || got.Latest == nil || got.Latest.ID != "legacy-fail" {
+			t.Fatalf("legacy terminal failure: %+v", got)
+		}
+	})
 }

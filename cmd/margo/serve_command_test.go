@@ -178,3 +178,49 @@ func TestServeStatusPrintsDailyTokenBudgetAndRepoBreakdown(t *testing.T) {
 		}
 	})
 }
+
+func TestServeStatusPrintsLivePRsAndWorkers(t *testing.T) {
+	cache := t.TempDir()
+	t.Cleanup(store.SetCacheDirForTest(cache))
+	stateDir := filepath.Join(cache, "state")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now().Add(-30 * time.Second).UTC().Format(time.RFC3339)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/perf":
+			fmt.Fprint(w, `{"priority":"low","live":{"system_cpu":20,"margo_cpu":4,"subprocs_active":1,"workers":3,"worker_limit":8,"memory_mb":60}}`)
+		case "/api/status":
+			fmt.Fprintf(w, `{"version":"dev","api_version":%d,"format_version":%d,"readiness":"ready","concurrency":2,"running":1,"ready":2,"workers":{"active":3,"waiting":1,"limit":8,"buckets":[{"model":"p/m1","active":3,"waiting":1,"limit":8}]}}`, api.APIVersion, state.FormatVersion)
+		case "/api/live":
+			fmt.Fprintf(w, `{"pr_concurrency":2,"pr_running":1,"pr_ready":2,"pool":{"active":3,"waiting":1,"limit":8,"buckets":[{"model":"p/m1","active":3,"waiting":1,"limit":8}]},"prs":[{"pr":"o/r#42","attempt_id":"a1","stage":"directions 1/4","started_at":%q,"active_workers":3,"waiting_workers":1,"total_workers":4}],"workers":[{"id":"a1:reviewer-d1","attempt_id":"a1","pr":"o/r#42","name":"reviewer-d1","kind":"reviewer","label":"1. Safety","state":"tool","model":"p/m1","turn":2,"last_activity":"read_files main.go","started_at":%q,"updated_at":%q}]}`, started, started, started)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	data := fmt.Appendf(nil, `{"addr":%q,"token":"test-token"}`, strings.TrimPrefix(server.URL, "http://"))
+	if err := os.WriteFile(filepath.Join(stateDir, "serve.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
+		t.Fatalf("serve status exit = %d: %s", code, stderr.String())
+	}
+	got := stdout.String()
+	for _, want := range []string{
+		"Running: 1/2, ready: 2",
+		"Worker slots: 3/8 active, 1 waiting (p/m1 3/8 (+1 waiting))",
+		"Active PRs (1/2):",
+		"o/r#42 [directions 1/4]",
+		"[workers: 3 active, 1 waiting]",
+		"Active workers (1):",
+		"o/r#42 reviewer-d1 (1. Safety) [p/m1] tool turn 2 - read_files main.go",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("serve status output missing %q:\n%s", want, got)
+		}
+	}
+}

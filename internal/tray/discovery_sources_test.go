@@ -20,15 +20,16 @@ func TestDiscoverySourceListAndIdentity(t *testing.T) {
 	inv := &api.WatchInventory{Login: "reviewer", State: "complete", ConfigRevision: "current",
 		Owners: []api.WatchOwner{{Name: "TEAM", State: "complete"}},
 		Repos: []api.WatchRepo{
-			{Name: "Team/follow", WatchMode: store.RepoWatchInherit, InScope: true},
-			{Name: "team/fork", WatchMode: store.RepoWatchInherit},
+			{Name: "Team/follow", WatchMode: "", InScope: true},
+			{Name: "team/fork", WatchMode: ""},
 			{Name: "team/keep", WatchMode: store.RepoWatchInclude, InScope: true},
 			{Name: "team/skip", WatchMode: store.RepoWatchExclude},
 			{Name: "outside/project", WatchMode: store.RepoWatchInclude, InScope: true},
 		},
 	}
 	m, f := discoveryT10Fixture(t, cfg, inv)
-	m.repoTab = reposDiscovery
+	m.repoTab = reposList
+	m.autoDiscoveryOpen = true
 	v := ui.NewTester(m.View, 1164, 900)
 	v.Frame()
 	identity := fmt.Sprintf(m.Text("cfgGitHubActive"), "@reviewer")
@@ -70,7 +71,8 @@ func TestDiscoverySourceListAndIdentity(t *testing.T) {
 		t.Fatal("picker lost or applied the draft")
 	}
 
-	m.repoTab = reposDiscovery
+	m.repoTab = reposList
+	m.autoDiscoveryOpen = true
 	const raw = "team，TEAM,other\n@bad"
 	m.cfgForm.WatchOwners = raw
 	m.stageConfigEdit()
@@ -90,7 +92,8 @@ func TestDiscoverySourceListAndIdentity(t *testing.T) {
 	inv.State = "partial"
 	inv.Owners = []api.WatchOwner{{Name: "TEAM", State: "failed", Persistence: "failed", Errors: []string{"primary:timeout"}}}
 	failed, _ := discoveryT10Fixture(t, cfg, inv)
-	failed.repoTab = reposDiscovery
+	failed.repoTab = reposList
+	failed.autoDiscoveryOpen = true
 	view := ui.NewTester(failed.View, 480, 1000)
 	view.Frame()
 	for _, text := range []string{failed.Text("discovery_failed"), failed.Text("discovery_persistence_failed"), failed.discoveryReadError("primary:timeout"), failed.Text("discoveryRefresh")} {

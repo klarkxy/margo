@@ -192,7 +192,8 @@ func (m *Model) explanationBlock(c *ui.Context, ex explanation, view engine.PRVi
 		textColor = pal.Danger
 	}
 	ui.Column(c).FillWidth().Gap(7).Children(func() {
-		sentence := ui.Text(c, m.Text(ex.key)).
+		explanationText := m.Text(ex.key)
+		sentence := ui.Text(c, explanationText).
 			FontSize(13).
 			TextColor(textColor).
 			MaxLines(2).
@@ -282,6 +283,22 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 
 			if decision := m.decisionLabel(item.View); decision != "" {
 				ui.Text(c, decision).FontSize(12).TextColor(colors.TextMuted)
+			}
+			if matched := m.matchedRuleText(item.View); matched != "" {
+				ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+					ruleTone := toneInfo
+					if item.View.RuleReason == policy.ReasonRuleSkip || item.View.Reason == policy.ReasonRuleSkip {
+						ruleTone = toneNeutral
+					} else if item.View.RuleReason == policy.ReasonNoRuleMatched || item.View.Reason == policy.ReasonNoRuleMatched {
+						ruleTone = toneWarning
+					}
+					uiBadge(c, matched, ruleTone)
+					if item.View.Reason != policy.ReasonRuleSkip && item.View.Reason != policy.ReasonNoRuleMatched {
+						if uiButtonSmall(c, m.Text("prCreateRuleFrom"), btnQuiet).Clicked() {
+							m.createRuleFromPR(item.Repo, item.Author, item.View.AuthorAssociation)
+						}
+					}
+				})
 			}
 			closed := prIsClosed(item.View)
 			showRerunRow := !closed && !verifyingPR(item.View) && !item.hasCurrentHeadDraftWork() && item.View.Running == nil && !prQueuedOrRetrying(item.View)
@@ -550,6 +567,7 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 	draft := item.Draft
 	droppedSet := dropSet(m.draftDropList(draft))
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
+		m.draftAutoPostNotice(c, item)
 		m.findingsComposition(c, item)
 		m.assessmentCard(c, draft)
 		for _, f := range draft.Findings {
@@ -560,6 +578,70 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 
 		m.rechecksAndButtons(c, item)
 	})
+}
+
+func (m *Model) draftAutoPostNotice(c *ui.Context, item PRItem) {
+	if !item.HasDraft || item.Summary.HasPublishIntent {
+		return
+	}
+	status, reason, errText := item.Summary.PublishStatus, item.Summary.PublishReason, item.Summary.PublishError
+	warnings := item.Summary.PublishWarnings
+	for _, attempt := range m.detailAttemptsFor(item) {
+		if attempt.DraftID != item.Summary.ID || attempt.Publish == nil {
+			continue
+		}
+		status = attempt.Publish.Status
+		reason = attempt.Publish.Reason
+		errText = attempt.Publish.Error
+		warnings = attempt.Publish.Warnings
+		break
+	}
+	origin := item.DraftOrigin
+	if origin == draftOriginUnknown || origin == draftOriginManual {
+		return
+	}
+	if status == "posted" {
+		return
+	}
+	reasonText := m.publicationReasonText(reason)
+	errLine := ""
+	if status == "failed" && strings.TrimSpace(errText) != "" {
+		errLine = firstLine(errText)
+	}
+	if reasonText == "" && errLine == "" && len(warnings) == 0 && origin != draftOriginIncomplete {
+		return
+	}
+	pal := pal(c)
+	headingColor := pal.TextMuted
+	if origin == draftOriginAutoFailed {
+		headingColor = pal.Danger
+	} else if origin == draftOriginIncomplete || origin == draftOriginDeferred {
+		headingColor = pal.Warning
+	}
+	ui.Column(c).
+		Key("autopost-notice:"+item.Summary.ID).
+		FillWidth().
+		Padding(10, 14, 10, 14).
+		Gap(4).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawPanel(p, r, pal.Surface, pal.Border)
+		}).
+		Children(func() {
+			if label := m.draftOriginLabel(origin); label != "" {
+				ui.Text(c, label).FontSize(12).Bold().TextColor(headingColor)
+			}
+			if reasonText != "" {
+				ui.Text(c, reasonText).FontSize(12).TextColor(pal.Text)
+			}
+			if errLine != "" {
+				ui.Text(c, errLine).FontSize(12).TextColor(pal.Danger)
+			}
+			for _, w := range warnings {
+				if strings.TrimSpace(w) != "" {
+					ui.Text(c, w).FontSize(12).TextColor(pal.TextMuted)
+				}
+			}
+		})
 }
 
 func (m *Model) findingsComposition(c *ui.Context, item PRItem) {
@@ -729,15 +811,13 @@ func (m *Model) assessmentCard(c *ui.Context, draft store.Draft) {
 }
 
 func (m *Model) severityText(severity finding.Severity) string {
-	switch severity {
+	switch severity.Canonical() {
 	case finding.SeverityCritical:
 		return m.Text("severityCritical")
-	case finding.SeverityHigh:
-		return m.Text("severityHigh")
-	case finding.SeverityMedium:
-		return m.Text("severityMedium")
-	case finding.SeverityLow:
-		return m.Text("severityLow")
+	case finding.SeverityError:
+		return m.Text("severityError")
+	case finding.SeverityWarning:
+		return m.Text("severityWarning")
 	case finding.SeverityInfo:
 		return m.Text("severityInfo")
 	default:
@@ -1120,7 +1200,7 @@ func (m *Model) publishDialog(c *ui.Context) {
 					})
 
 				if err := m.ActionError(); err != nil {
-					ui.Text(c, firstLine(err.Error())).FontSize(13).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
+					ui.Text(c, m.formatActionError(err)).FontSize(13).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
 				}
 				id, url, warnings := m.publishDialogFeedback(confirm)
 				m.reviewReceiptLink(c, id, url)

@@ -8,7 +8,6 @@ import (
 )
 
 type RunFlags struct {
-	PTC       *bool
 	Model     string
 	Effort    string
 	Timeout   string
@@ -17,7 +16,6 @@ type RunFlags struct {
 }
 
 type RunSettings struct {
-	PTC         bool
 	Model       string
 	Effort      string
 	ModelSource string
@@ -27,15 +25,19 @@ type RunSettings struct {
 }
 
 type RunScope struct {
-	Repo              *RepoConfig
-	RepoIndex         int
-	Person            *PersonConfig
-	PersonIndex       int
-	RepoName          string
-	RepoPath          string
-	Author            string
-	AuthorAssociation string
-	Flags             RunFlags
+	Repo               *RepoConfig
+	RepoIndex          int
+	Person             *PersonConfig
+	PersonIndex        int
+	RepoName           string
+	RepoPath           string
+	Author             string
+	AuthorAssociation  string
+	Me                 string
+	ReviewersKnown     bool
+	RequestedReviewers []string
+	HasPostedDraft     bool
+	Flags              RunFlags
 }
 
 type ResolvedRun struct {
@@ -116,10 +118,14 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 	}
 
 	matchedRoutes := MatchRoutes(cfg, RouteContext{
-		RepoName:          repoName,
-		RepoPath:          repoPath,
-		Author:            author,
-		AuthorAssociation: scope.AuthorAssociation,
+		RepoName:           repoName,
+		RepoPath:           repoPath,
+		Author:             author,
+		AuthorAssociation:  scope.AuthorAssociation,
+		Me:                 scope.Me,
+		ReviewersKnown:     scope.ReviewersKnown,
+		RequestedReviewers: scope.RequestedReviewers,
+		HasPostedDraft:     scope.HasPostedDraft,
 	})
 
 	routeModel, routeModelRun, routeModelExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Model })
@@ -129,10 +135,6 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 	routeTimeout, routeTimeoutRun, routeTimeoutExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Timeout })
 
 	settings := ResolvedRun{}
-	settings.PTC = cfg.PTC
-	if flags.PTC != nil {
-		settings.PTC = *flags.PTC
-	}
 	switch {
 	case flags.Model != "":
 		settings.Model = flags.Model
@@ -362,6 +364,7 @@ type WatchSettings struct {
 	Interval      time.Duration
 	Who           string
 	Authors       []string
+	Routes        []RouteConfig
 	Debounce      time.Duration
 	MaxJobs       int
 	JobTimeout    time.Duration
@@ -385,6 +388,7 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 		Interval:      2 * time.Minute,
 		Who:           "mine",
 		Authors:       DefaultWatchAuthors(),
+		Routes:        EffectiveRoutes(cfg),
 		Debounce:      5 * time.Minute,
 		MaxJobs:       defaultMaxJobs,
 		JobTimeout:    45 * time.Minute,

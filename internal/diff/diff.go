@@ -16,6 +16,7 @@ const (
 	StatusDeleted  Status = "deleted"
 	StatusModified Status = "modified"
 	StatusRenamed  Status = "renamed"
+	StatusCopied   Status = "copied"
 )
 
 type LineKind byte
@@ -50,6 +51,7 @@ const (
 	ExclusionAgentFailed ExclusionReason = "agent failed"
 	ExclusionGroupLimit  ExclusionReason = "group limit"
 	ExclusionTimedOut    ExclusionReason = "timed out"
+	ExclusionGenerated   ExclusionReason = "generated"
 )
 
 func (r ExclusionReason) BlocksApproval() bool {
@@ -100,10 +102,32 @@ func Parse(data []byte) (*Set, error) {
 			return nil, fmt.Errorf("parse diff section starting at line %d: %w", start+1, err)
 		}
 		if f != nil {
-			s.Files = append(s.Files, f)
+			if n := len(s.Files); n > 0 && canMergeTypeChange(s.Files[n-1], f) {
+				mergeTypeChange(s.Files[n-1], f)
+			} else {
+				s.Files = append(s.Files, f)
+			}
 		}
 	}
 	return s, nil
+}
+
+func canMergeTypeChange(prev, curr *File) bool {
+	return prev.Status == StatusDeleted &&
+		curr.Status == StatusAdded &&
+		!prev.Binary &&
+		!curr.Binary &&
+		prev.Path != "" &&
+		prev.Path == curr.Path &&
+		prev.OldPath == "" &&
+		curr.OldPath == ""
+}
+
+func mergeTypeChange(dst, added *File) {
+	dst.Status = StatusModified
+	dst.Added += added.Added
+	dst.Deleted += added.Deleted
+	dst.Hunks = append(dst.Hunks, added.Hunks...)
 }
 
 func parseFile(lines []string) (*File, error) {
@@ -191,20 +215,38 @@ func parseFile(lines []string) (*File, error) {
 			f.Status = StatusRenamed
 			continue
 		}
+		if strings.HasPrefix(line, "copy from ") {
+			f.OldPath = decodeGitPath(strings.TrimPrefix(line, "copy from "))
+			f.Status = StatusCopied
+			continue
+		}
+		if strings.HasPrefix(line, "copy to ") {
+			f.Path = decodeGitPath(strings.TrimPrefix(line, "copy to "))
+			f.Status = StatusCopied
+			continue
+		}
 		if strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, "GIT binary patch") {
 			f.Binary = true
 			continue
 		}
 		if strings.HasPrefix(line, "--- ") {
 			p := parseFileHeaderPath(strings.TrimPrefix(line, "--- "))
-			if p != "/dev/null" {
+			if p == "/dev/null" {
+				if f.Status == StatusModified {
+					f.Status = StatusAdded
+				}
+			} else {
 				oldPath = strings.TrimPrefix(p, "a/")
 			}
 			continue
 		}
 		if strings.HasPrefix(line, "+++ ") {
 			p := parseFileHeaderPath(strings.TrimPrefix(line, "+++ "))
-			if p != "/dev/null" {
+			if p == "/dev/null" {
+				if f.Status == StatusModified {
+					f.Status = StatusDeleted
+				}
+			} else {
 				newPath = strings.TrimPrefix(p, "b/")
 			}
 			continue
@@ -221,7 +263,7 @@ func parseFile(lines []string) (*File, error) {
 			f.Path = newPath
 		}
 	}
-	if f.OldPath == "" && f.Status == StatusRenamed {
+	if f.OldPath == "" && (f.Status == StatusRenamed || f.Status == StatusCopied) {
 		f.OldPath = oldPath
 	}
 	if f.Status == "" {
@@ -233,7 +275,7 @@ func parseFile(lines []string) (*File, error) {
 func parseDiffGitPaths(line string) (string, string) {
 	rest := strings.TrimPrefix(line, "diff --git ")
 	var oldPath, newPath string
-	if quoted, err := strconv.QuotedPrefix(rest); err == nil && strings.HasPrefix(rest, `"`) {
+	if quoted, ok := gitQuotedPrefix(rest); ok {
 		oldPath, newPath = quoted, strings.TrimPrefix(rest[len(quoted):], " ")
 	} else if old, new, ok := strings.Cut(rest, ` "b/`); ok {
 		oldPath, newPath = old, `"b/`+new
@@ -247,22 +289,73 @@ func parseDiffGitPaths(line string) (string, string) {
 }
 
 func parseFileHeaderPath(path string) string {
-	if strings.HasPrefix(path, `"`) {
-		if quoted, err := strconv.QuotedPrefix(path); err == nil {
-			return decodeGitPath(quoted)
-		}
+	if quoted, ok := gitQuotedPrefix(path); ok {
+		return decodeGitPath(quoted)
 	}
 	path, _, _ = strings.Cut(path, "\t")
 	return path
 }
 
-func decodeGitPath(p string) string {
-	if strings.HasPrefix(p, `"`) {
-		if decoded, err := strconv.Unquote(p); err == nil {
-			return decoded
+func gitQuotedPrefix(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '"' {
+		return "", false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == '"' {
+			return s[:i+1], true
 		}
 	}
-	return p
+	return "", false
+}
+
+// decodeGitPath decodes Git's C-style quoted pathnames at the byte level so
+// octal-escaped or raw non-UTF-8 filename bytes are preserved intact.
+func decodeGitPath(p string) string {
+	if len(p) < 2 || p[0] != '"' || p[len(p)-1] != '"' {
+		return p
+	}
+	raw := p[1 : len(p)-1]
+	buf := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' || i+1 >= len(raw) {
+			buf = append(buf, raw[i])
+			continue
+		}
+		i++
+		switch raw[i] {
+		case 'a':
+			buf = append(buf, '\a')
+		case 'b':
+			buf = append(buf, '\b')
+		case 'f':
+			buf = append(buf, '\f')
+		case 'n':
+			buf = append(buf, '\n')
+		case 'r':
+			buf = append(buf, '\r')
+		case 't':
+			buf = append(buf, '\t')
+		case 'v':
+			buf = append(buf, '\v')
+		case '\\', '"':
+			buf = append(buf, raw[i])
+		default:
+			if raw[i] >= '0' && raw[i] <= '3' && i+2 < len(raw) &&
+				raw[i+1] >= '0' && raw[i+1] <= '7' &&
+				raw[i+2] >= '0' && raw[i+2] <= '7' {
+				val := (raw[i]-'0')<<6 | (raw[i+1]-'0')<<3 | (raw[i+2] - '0')
+				buf = append(buf, val)
+				i += 2
+				continue
+			}
+			buf = append(buf, '\\', raw[i])
+		}
+	}
+	return string(buf)
 }
 
 func atoiDefault(s string, def int) int {
@@ -327,10 +420,14 @@ func (s *Set) Excluded() []*File {
 func (f *File) ChangedLines() int { return f.Added + f.Deleted }
 
 func (f *File) DisplayStatus() string {
-	if f.Status == StatusRenamed {
+	switch f.Status {
+	case StatusRenamed:
 		return "renamed from " + f.OldPath
+	case StatusCopied:
+		return "copied from " + f.OldPath
+	default:
+		return string(f.Status)
 	}
-	return string(f.Status)
 }
 
 func IsBinaryData(data []byte) bool {

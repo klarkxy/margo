@@ -169,7 +169,7 @@ func TestUIInventoryNineRows(t *testing.T) {
 func TestUIInventoryDeniedNoZero(t *testing.T) {
 	inv := discoveryF58(false)
 	inv.Repos = []api.WatchRepo{{
-		Name: "klarkxy/margo", InScope: true, WatchMode: store.RepoWatchInherit,
+		Name: "klarkxy/margo", InScope: true, WatchMode: "",
 		Sources: []string{"owner"}, ScopeReason: "owner",
 		Scan: "blocked", ReadPulls: "no_access", WriteReview: "no_access",
 	}}
@@ -259,14 +259,13 @@ func TestUIInventoryNoticesAndEditorRoundTrip(t *testing.T) {
 		lastY = r.Y
 	}
 
-	// Inherit, explicit include and exclude round-trip on the same repository.
+	// Explicit exclude and include round-trip on the same repository.
 	for _, step := range []struct {
 		key  string
 		mode string
 	}{
 		{"repoWatchExclude", store.RepoWatchExclude},
 		{"repoWatchInclude", store.RepoWatchInclude},
-		{"repoWatchInherit", store.RepoWatchInherit},
 	} {
 		if err := v.Click(m.Text(step.key)); err != nil {
 			t.Fatal(err)

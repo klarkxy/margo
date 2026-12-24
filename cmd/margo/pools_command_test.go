@@ -99,6 +99,9 @@ func TestPoolsCLIRoutesExplainAndDoctorPoolProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(cfg.Repos) > 0 {
+		cfg.Repos[0].SetWatchMode(store.RepoWatchExclude)
+	}
 	cfg.Routes = []store.RouteConfig{
 		{
 			Name:      "feicraft-ext",

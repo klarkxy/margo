@@ -206,6 +206,9 @@ func (m *Model) addRepoDraft() error {
 		r := store.RepoConfig{Name: name}
 		f.Repos = append(f.Repos, r)
 		m.applyRepoWatchMode(&f.Repos[len(f.Repos)-1], f.NewRepoMode)
+		if f.Repos[len(f.Repos)-1].EffectiveWatchMode() == store.RepoWatchInclude {
+			m.justAddedRepo = name
+		}
 	}
 	f.NewRepoName, f.NewRepoMode = "", 0
 	m.manualRepoOpen = false
@@ -217,9 +220,9 @@ func (m *Model) addRepoDraft() error {
 // watch_mode and the legacy watch bit are one logical field.
 // Choices are one-based positions within the candidates for this repository.
 type repoChoices struct {
-	Name, Mode, Model, Effort                                                                            int
-	Intensity, Plan, Timeout, IdleTimeout, Language, TokensPerDay, MaxLines, InlineMinSeverity, AutoPost int
-	Rename                                                                                               string
+	Name, Mode, Model, Effort                                                                                            int
+	Intensity, Plan, Timeout, IdleTimeout, Language, TokensPerDay, MaxLines, InlineMinSeverity, AutoPost, GeneratedGlobs int
+	Rename                                                                                                               string
 }
 
 func (m *Model) repositoryChoices(key string) *repoChoices {
@@ -381,6 +384,9 @@ func (m *Model) repoResolutionSummary(res repoResolution) string {
 		}
 		add("auto_post", m.Text("repoAutoPostLabel"), val)
 	}
+	if len(cfg.GeneratedGlobs) > 0 {
+		add("generated_globs", m.Text("repoGeneratedGlobsLabel"), strings.Join(cfg.GeneratedGlobs, ", "))
+	}
 	if len(parts) == 0 {
 		return ""
 	}
@@ -395,6 +401,23 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 		}
 		return ids[sel-1]
 	}
+	var generatedGlobs []string
+	generatedGlobsSource := pick(choice.Name)
+	if choice.GeneratedGlobs > 0 {
+		generatedGlobsSource = pick(choice.GeneratedGlobs)
+		generatedGlobs = slices.Clone(repos[generatedGlobsSource].GeneratedGlobs)
+	} else {
+		generatedGlobs = slices.Clone(repos[generatedGlobsSource].GeneratedGlobs)
+		if len(generatedGlobs) == 0 {
+			for _, id := range ids {
+				if len(repos[id].GeneratedGlobs) > 0 {
+					generatedGlobsSource = id
+					generatedGlobs = slices.Clone(repos[id].GeneratedGlobs)
+					break
+				}
+			}
+		}
+	}
 	r := store.RepoConfig{
 		Name:              repos[pick(choice.Name)].Name,
 		Model:             repos[pick(choice.Model)].Model,
@@ -408,6 +431,7 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 		MaxLines:          repos[pick(choice.MaxLines)].MaxLines,
 		InlineMinSeverity: repos[pick(choice.InlineMinSeverity)].InlineMinSeverity,
 		AutoPost:          cloneBoolPtr(repos[pick(choice.AutoPost)].AutoPost),
+		GeneratedGlobs:    generatedGlobs,
 	}
 	r.SetWatchMode(repos[pick(choice.Mode)].EffectiveWatchMode())
 	sources := map[string]int{
@@ -415,7 +439,7 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 		"intensity": pick(choice.Intensity), "plan": pick(choice.Plan), "timeout": pick(choice.Timeout),
 		"idle_timeout": pick(choice.IdleTimeout), "language": pick(choice.Language), "tokens_per_day": pick(choice.TokensPerDay),
 		"max_lines": pick(choice.MaxLines), "inline_min_severity": pick(choice.InlineMinSeverity),
-		"auto_post": pick(choice.AutoPost),
+		"auto_post": pick(choice.AutoPost), "generated_globs": generatedGlobsSource,
 	}
 	fieldValue := func(id int, key string) string {
 		rr := repos[id]
@@ -452,6 +476,8 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 				return "true"
 			}
 			return "false"
+		case "generated_globs":
+			return strings.Join(rr.GeneratedGlobs, ", ")
 		}
 		return ""
 	}
@@ -483,6 +509,9 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 // would remount the field, hide the row, or transiently merge two identities.
 func (m *Model) repoNameRepair(c *ui.Context, pal palette, idx int) func() {
 	f := &m.cfgForm
+	if idx < 0 || idx >= len(f.Repos) {
+		return nil
+	}
 	key := store.RepoKey(f.Repos[idx].Name)
 	choice := m.repositoryChoices(key)
 	var stage func()

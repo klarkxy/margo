@@ -253,6 +253,13 @@ func (b *Book) PRFindings(repo string, number int) ([]store.PRFinding, error) {
 	return out, nil
 }
 
+// HasTrackedPostedDraft reports whether the PR is tracked and has at least one
+// posted top-level review draft (excluding reply drafts).
+func (b *Book) HasTrackedPostedDraft(owner, repo string, number int) bool {
+	tracked, posted, _ := b.Facts(NewPRKey(owner, repo, number))
+	return tracked && posted
+}
+
 func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -683,6 +690,9 @@ func (b *Book) BeginPublish(id, token string, intent store.PublishIntent) (store
 		return store.PublishIntent{}, err
 	}
 	intent.ID = intentID
+	if intent.StartedAt.IsZero() {
+		intent.StartedAt = b.now().UTC()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	key, draft, err := b.claimedBookDraft(id, token)
@@ -871,18 +881,20 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 		for _, entry := range entries {
 			upsertFindingEntry(clone, entry, publishedAt, record.ReviewID)
 		}
-		if work.Reply == nil {
+		if work.Reply == nil && !record.Partial {
 			for _, recheck := range work.Rechecks {
 				setFindingStatus(clone, recheck.ID, recheck.Status, work.HeadSHA, publishedAt, record.ReviewID)
 			}
 		}
 		rec := record
+		rec.ReviewIDs = slices.Clone(record.ReviewIDs)
+		rec.Quarantined = slices.Clone(record.Quarantined)
 		work.Posted = &rec
 		if work.Reply != nil {
 			work.Reply.AutoPending = false
 			work.Reply.RetryAt = time.Time{}
 			work.Reply.LocalReason = ""
-		} else if work.PublishIntent.AutoReplies && record.ReviewID > 0 {
+		} else if !record.Partial && work.PublishIntent.AutoReplies && record.ReviewID > 0 {
 			// The receipt and the authorization to resume its replies must survive together.
 			for i := range clone.Drafts {
 				child := &clone.Drafts[i]
@@ -894,9 +906,17 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 		}
 	} else if work.Posted.ReviewID != record.ReviewID {
 		return fmt.Errorf("cannot repair findings for review %d", record.ReviewID)
-	} else if len(record.RootCommentIDs) > 0 {
-		work.Posted.PublisherID = record.PublisherID
-		work.Posted.RootCommentIDs = maps.Clone(record.RootCommentIDs)
+	} else {
+		if len(record.RootCommentIDs) > 0 {
+			work.Posted.PublisherID = record.PublisherID
+			work.Posted.RootCommentIDs = maps.Clone(record.RootCommentIDs)
+		}
+		if len(record.ReviewIDs) > 0 {
+			work.Posted.ReviewIDs = slices.Clone(record.ReviewIDs)
+		}
+		if len(record.Quarantined) > 0 {
+			work.Posted.Quarantined = slices.Clone(record.Quarantined)
+		}
 	}
 	for _, entry := range entries {
 		if entry.CommentID == 0 {
@@ -1152,6 +1172,47 @@ func (b *Book) SetTracked(k PRKey) error {
 	doc.Tracked = true
 	t.dirty[k] = true
 	return t.commit()
+}
+
+const maxCoveredHeads = 64
+
+func (b *Book) RecordCoveredHead(k PRKey, head string) error {
+	head = strings.ToLower(strings.TrimSpace(head))
+	if head == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if existing, ok := b.docs[k]; ok && existing.Tracked && slices.Contains(existing.CoveredHeads, head) {
+		return nil
+	}
+	t := b.tx()
+	doc := t.doc(k)
+	doc.Tracked = true
+	if !slices.Contains(doc.CoveredHeads, head) {
+		doc.CoveredHeads = append(doc.CoveredHeads, head)
+		if len(doc.CoveredHeads) > maxCoveredHeads {
+			doc.CoveredHeads = doc.CoveredHeads[len(doc.CoveredHeads)-maxCoveredHeads:]
+		}
+	}
+	t.dirty[k] = true
+	return t.commit()
+}
+
+func (b *Book) CoveredHeads(k PRKey) map[string]bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	covered := map[string]bool{}
+	doc, ok := b.docs[k]
+	if !ok {
+		return covered
+	}
+	for _, h := range doc.CoveredHeads {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			covered[h] = true
+		}
+	}
+	return covered
 }
 
 func (b *Book) Facts(k PRKey) (tracked, hasPostedDraft bool, reviewedHeads map[string]bool) {

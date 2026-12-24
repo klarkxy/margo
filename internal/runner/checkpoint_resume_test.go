@@ -118,7 +118,7 @@ func TestExecuteReviewPoolPartialStageFailoverResumesAndAccumulatesUsage(t *test
 		case "planner":
 			writeAnthropicTextSSE(w, "", "", `{"directions":[{"name":"data flow","focus":"check v1","questions":["q1?"]},{"name":"bounds","focus":"check v2","questions":["q2?"]}]}`, 80, 20)
 		case "d1":
-			writeAnthropicTextSSE(w, "", "", `{"findings":[{"kind":"bug","severity":"high","path":"pkg/file1.go","start_line":2,"end_line":2,"title":"primary bug","scenario":"bad v1","evidence":[]}]}`, 90, 30)
+			writeAnthropicTextSSE(w, "", "", `{"findings":[{"kind":"bug","severity":"error","path":"pkg/file1.go","start_line":2,"end_line":2,"title":"primary bug","scenario":"bad v1","evidence":[]}]}`, 90, 30)
 		case "d2":
 			http.Error(w, `{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}`, http.StatusServiceUnavailable)
 		}
@@ -138,7 +138,7 @@ func TestExecuteReviewPoolPartialStageFailoverResumesAndAccumulatesUsage(t *test
 
 		switch stage {
 		case "d2":
-			writeOpenAIChatTextSSE(w, `{"findings":[{"kind":"security","severity":"medium","path":"pkg/file2.go","start_line":3,"end_line":3,"title":"backup sec","scenario":"bad v2","evidence":[]}]}`, 70, 15)
+			writeOpenAIChatTextSSE(w, `{"findings":[{"kind":"security","severity":"warning","path":"pkg/file2.go","start_line":3,"end_line":3,"title":"backup sec","scenario":"bad v2","evidence":[]}]}`, 70, 15)
 		default:
 			http.Error(w, "unexpected stage on backup: "+stage, http.StatusInternalServerError)
 		}

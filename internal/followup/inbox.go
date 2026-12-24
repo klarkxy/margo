@@ -14,17 +14,27 @@ import (
 	"github.com/klarkxy/margo/internal/state"
 )
 
+// PRFailure tracks consecutive ListPullComments failures for one PR so a single
+// poison-pill PR backs off and is isolated from other PRs in the same repo.
+type PRFailure struct {
+	Count     int       `json:"count"`
+	Code      string    `json:"code,omitempty"`
+	LastAt    time.Time `json:"last_at,omitzero"`
+	NextTryAt time.Time `json:"next_try_at,omitzero"`
+}
+
 // Inbox is a single writer's checkpoint for one GitHub identity and repository.
 // Pending contains only local thread candidates. Readers must recheck ownership
 // and the current reply before acting on a version.
 type Inbox struct {
-	Enabled   time.Time
-	Since     time.Time
-	ETag      string              `json:"empty_page_etag,omitempty"` // Older validators may cover skipped rows.
-	Covered   []int64             `json:"covered_roots,omitempty"`   // Legacy roots shared Since.
-	RootSince map[int64]time.Time `json:"root_since,omitempty"`
-	Pending   map[int64][]gh.ReplyComment
-	Rechecks  []Recheck `json:",omitempty"`
+	Enabled    time.Time
+	Since      time.Time
+	ETag       string              `json:"empty_page_etag,omitempty"` // Older validators may cover skipped rows.
+	Covered    []int64             `json:"covered_roots,omitempty"`   // Legacy roots shared Since.
+	RootSince  map[int64]time.Time `json:"root_since,omitempty"`
+	Pending    map[int64][]gh.ReplyComment
+	Rechecks   []Recheck         `json:",omitempty"`
+	PRFailures map[int]PRFailure `json:"pr_failures,omitempty"`
 }
 
 func inboxName(host string, viewer int64, repo string) string {

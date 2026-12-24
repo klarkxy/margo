@@ -18,7 +18,7 @@ func TestDiscovery_T06ChooseEachField(t *testing.T) {
 	m.cfgForm = newConfigForm(cfg)
 	m.resolveRepoConflict([]int{0, 1}, repoChoices{Name: 2, Model: 2, Effort: 1, Mode: 2})
 	got := m.cfgForm.Repos
-	if len(got) != 1 || got[0] != (store.RepoConfig{Name: "a/r", Model: "test", Effort: "high", WatchMode: "exclude"}) || len(cfg.Repos) != 2 || cfg.Repos[0].Model != "" {
+	if len(got) != 1 || !store.EqualRepoConfig(got[0], store.RepoConfig{Name: "a/r", Model: "test", Effort: "high", WatchMode: "exclude"}) || len(cfg.Repos) != 2 || cfg.Repos[0].Model != "" {
 		t.Fatal(got)
 	}
 }
@@ -32,14 +32,14 @@ func TestDiscovery_T07EditExistingRepo(t *testing.T) {
 		t.Fatal(m.cfgForm, err)
 	}
 	r := &m.cfgForm.Repos[0]
-	for _, mode := range []int{1, 2, 0, 1} {
+	for _, mode := range []int{0, 1, 0, 1} {
 		m.applyRepoWatchMode(r, mode)
-		if r.Model != "mod" || r.Effort != "high" || r.Watch != (mode == 1) {
+		if r.Model != "mod" || r.Effort != "high" || r.Watch != (mode == 0) {
 			t.Fatal(*r)
 		}
 	}
 	m.cfgForm = newConfigForm(cfg)
-	if m.cfgForm.Repos[0] != cfg.Repos[0] || cfg.Repos[0].Watch {
+	if !store.EqualRepoConfig(m.cfgForm.Repos[0], cfg.Repos[0]) || cfg.Repos[0].Watch {
 		t.Fatal("staging wrote to original")
 	}
 }

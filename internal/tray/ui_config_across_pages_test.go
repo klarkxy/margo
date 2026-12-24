@@ -422,7 +422,7 @@ func TestUIConfigChangeObjectMapping(t *testing.T) {
 		"model": m.Text("cfgObjectModel"), "models": m.Text("cfgObjectModel"),
 		"effort": m.Text("cfgObjectReview"), "plan": m.Text("cfgObjectReview"), "intensity": m.Text("cfgObjectReview"),
 		"timeout": m.Text("cfgObjectReview"), "idle_timeout": m.Text("cfgObjectReview"), "max_lines": m.Text("cfgObjectReview"),
-		"concurrency": m.Text("subPolling"), "watch.interval": m.Text("subPolling"), "watch.debounce": m.Text("subPolling"),
+		"concurrency": m.Text("subPolling"), "worker_concurrency": m.Text("subPolling"), "watch.interval": m.Text("subPolling"), "watch.debounce": m.Text("subPolling"),
 		"watch.job_timeout": m.Text("subPolling"), "watch.limits.per_hour": m.Text("subPolling"),
 		"watch.limits.per_day": m.Text("subPolling"), "watch.limits.tokens_per_day": m.Text("subPolling"),
 		"watch.wait_for_checks": m.Text("subPolling"),
@@ -559,8 +559,8 @@ func TestUIConfigLocateJumpsByFieldType(t *testing.T) {
 		needsFocus bool
 		prepare    func()
 	}{
-		{"watch.authors", PageRepos, -1, func() bool { return m.repoTab == reposScope }, false, nil},
-		{"watch.owners", PageRepos, -1, func() bool { return m.repoTab == reposDiscovery }, true, nil},
+		{"watch.authors", PageRepos, -1, func() bool { return m.repoTab == reposRoutes }, false, nil},
+		{"watch.owners", PageRepos, -1, func() bool { return m.repoTab == reposList && m.autoDiscoveryOpen }, true, nil},
 		{"repos.acme/app.timeout", PageRepos, -1, func() bool {
 			return m.IsExpanded("repo-advanced:acme/app:resources") && m.repoQuery == "acme/app"
 		}, true, nil},

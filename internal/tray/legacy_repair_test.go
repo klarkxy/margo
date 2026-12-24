@@ -31,7 +31,7 @@ func TestLegacyRepoNameRepair(t *testing.T) {
 			clickTestFieldPlaceholder(t, v, "owner/repo")
 			v.Type(tc.target)
 			v.Frame()
-			if m.cfgForm.Repos[1] != original || m.cfgBase.Repos[1] != original || f.saveCalls != 0 {
+			if !store.EqualRepoConfig(m.cfgForm.Repos[1], original) || !store.EqualRepoConfig(m.cfgBase.Repos[1], original) || f.saveCalls != 0 {
 				t.Fatal("typing mutated saved settings")
 			}
 			if tc.warning != "" {
@@ -50,7 +50,7 @@ func TestLegacyRepoNameRepair(t *testing.T) {
 			want := slices.Clone(cfg.Repos)
 			want[1].Name = tc.target
 			next, err := m.cfgForm.toConfig(cfg)
-			if err != nil || !slices.Equal(next.Repos, want) || m.cfgBase.Repos[1] != original || !m.cfgDirty || f.saveCalls != 0 || v.HasText("bad-name") || !v.HasText(tc.target) {
+			if err != nil || !slices.EqualFunc(next.Repos, want, store.EqualRepoConfig) || !store.EqualRepoConfig(m.cfgBase.Repos[1], original) || !m.cfgDirty || f.saveCalls != 0 || v.HasText("bad-name") || !v.HasText(tc.target) {
 				t.Fatalf("rename lost settings or exposed a stale row: %+v, %v", next.Repos, err)
 			}
 		})
@@ -77,7 +77,7 @@ func TestLegacyRepoRepairAfterConflict(t *testing.T) {
 	v.Frame()
 	next, err := m.cfgForm.toConfig(cfg)
 	want := store.RepoConfig{Name: "acme/repo", Model: "keep", WatchMode: store.RepoWatchExclude, Effort: "medium"}
-	if err != nil || len(next.Repos) != 1 || next.Repos[0] != want || f.saveCalls != 0 {
+	if err != nil || len(next.Repos) != 1 || !store.EqualRepoConfig(next.Repos[0], want) || f.saveCalls != 0 {
 		t.Fatalf("lost selected fields: %+v, %v", next.Repos, err)
 	}
 }
@@ -88,7 +88,7 @@ func TestLegacyRoleRepairGate(t *testing.T) {
 	cfg.Watch.Authors = []string{"FUTURE_ROLE", "CONTRIBUTOR"}
 	m, f := phaseBFixture(t, cfg)
 	m.SetActivePage(PageRepos)
-	m.repoTab = reposScope
+	m.repoTab = reposRoutes
 	v := ui.NewTester(m.View, 1164, 1100)
 	click := func(label string) {
 		t.Helper()

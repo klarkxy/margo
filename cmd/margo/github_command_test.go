@@ -254,3 +254,47 @@ func TestGitHubCommandSwitchAndLogoutClearRepoAutoPostTrueOnly(t *testing.T) {
 	}
 	verifyCleared("github logout")
 }
+
+func TestGitHubAcceptOffline(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	var patched int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user/repository_invitations":
+			fmt.Fprint(w, `[{"id":77,"repository":{"full_name":"klarkxy/novel-net","private":true},"html_url":"https://github.com/klarkxy/novel-net/invitations"}]`)
+		case r.Method == http.MethodPatch && r.URL.Path == "/user/repository_invitations/77":
+			patched++
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	oldBase, oldHTTP := githubVerifyBaseURL, githubVerifyHTTPClient
+	githubVerifyBaseURL = srv.URL
+	githubVerifyHTTPClient = srv.Client()
+	t.Cleanup(func() {
+		githubVerifyBaseURL = oldBase
+		githubVerifyHTTPClient = oldHTTP
+	})
+	t.Setenv("GH_TOKEN", "tok-default")
+
+	var out, errBuf bytes.Buffer
+	if code := runGitHubIO([]string{"accept", "bad-name"}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Fatalf("bad name code=%d stderr=%s", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runGitHubIO([]string{"accept", "klarkxy/novel-net", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("accept code=%d stderr=%s", code, errBuf.String())
+	}
+	if patched != 1 || !strings.Contains(out.String(), `"repo": "klarkxy/novel-net"`) {
+		t.Fatalf("unexpected accept output: patched=%d out=%s", patched, out.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runGitHubIO([]string{"accept", "klarkxy/missing"}, strings.NewReader(""), &out, &errBuf); code != 1 {
+		t.Fatalf("missing invite code=%d stderr=%s", code, errBuf.String())
+	}
+}

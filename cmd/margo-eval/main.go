@@ -60,8 +60,16 @@ func main() {
 }
 
 func run(args []string) int {
+	if len(args) >= 1 {
+		switch args[0] {
+		case "aacr":
+			return runAACRCommand(args[1:])
+		case "compare":
+			return runCompareCommand(args[1:])
+		}
+	}
 	if len(args) < 2 || args[0] != "run" {
-		fmt.Fprint(os.Stderr, "usage: margo-eval run <case.json> [--model M] [--effort E] [--plan survey|groups] [--timeout DURATION] [--out DIR]\n")
+		fmt.Fprint(os.Stderr, "usage: margo-eval <run <case.json> | aacr <dataset.json|jsonl> | compare <baseline> <treatment>> [flags]\n")
 		return 2
 	}
 	casePath := args[1]
@@ -72,6 +80,7 @@ func run(args []string) int {
 	planFlag := fs.String("plan", "", "planning mode")
 	timeoutFlag := fs.String("timeout", "", "active review time limit (time waiting for a worker slot does not count)")
 	outFlag := fs.String("out", "", "output directory")
+	expFlags := bindExperimentFlags(fs)
 	if err := fs.Parse(args[2:]); err != nil {
 		return 2
 	}
@@ -122,14 +131,16 @@ func run(args []string) int {
 	outDir, logDir, err := runCase(ctx, evalCase, repoDir, model, *outFlag, review.Options{
 		Client:        resolved.Client,
 		Model:         resolved.Model,
+		EndpointModel: model,
 		Effort:        effort,
 		Language:      cfg.Language,
 		Plan:          plan,
-		Concurrency:   cfg.Concurrency,
+		Pool:          evalWorkerPool(cfg),
 		MaxGroups:     store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, "")),
 		ContextWindow: resolved.ContextWindow,
 		IdleTimeout:   settings.IdleTimeout,
 		Timeout:       settings.Timeout,
+		Experiments:   *expFlags,
 	}, logSettings)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -143,7 +154,22 @@ func run(args []string) int {
 	return 0
 }
 
+func evalWorkerPool(cfg store.Config) *review.WorkerPool {
+	limit := store.EffectiveWorkerConcurrency(cfg)
+	pool := review.NewWorkerPool(limit)
+	pool.SetPolicy(
+		limit,
+		func(endpoint string) string { return store.CanonicalModelEndpoint(cfg, endpoint) },
+		func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },
+	)
+	return pool
+}
+
 func runCase(ctx context.Context, evalCase Case, repoDir, model, outDir string, opts review.Options, logSettings store.LogSettings) (string, string, error) {
+	return runCaseWithNormalization(ctx, evalCase, repoDir, model, outDir, opts, logSettings, false)
+}
+
+func runCaseWithNormalization(ctx context.Context, evalCase Case, repoDir, model, outDir string, opts review.Options, logSettings store.LogSettings, normalizeAACRPrefixes bool) (string, string, error) {
 	input, cleanup, err := source.Prepare(ctx, source.Options{RepoDir: repoDir, Base: evalCase.Base, Head: evalCase.Head})
 	if err != nil {
 		return "", "", err
@@ -152,6 +178,9 @@ func runCase(ctx context.Context, evalCase Case, repoDir, model, outDir string, 
 	defer func() { store.CleanupLogs(time.Now(), logSettings) }()
 	if evalCase.PR != nil {
 		input.PR = &source.PRRef{Title: evalCase.PR.Title, Body: evalCase.PR.Body, Author: evalCase.PR.Author, Issues: evalCase.PR.Issues}
+	}
+	if normalizeAACRPrefixes {
+		evalCase = normalizeCasePathsAgainstDiff(evalCase, input.Diff)
 	}
 	opts.Input = input
 	opts.DebugLogs = logSettings.Debug
@@ -169,6 +198,7 @@ func runCase(ctx context.Context, evalCase Case, repoDir, model, outDir string, 
 		return "", "", err
 	}
 	report := buildReport(evalCase, model, opts.Effort, opts.Plan, duration, result)
+	report.Experiments = opts.Experiments
 	if reviewErr != nil {
 		report.Error = reviewErr.Error()
 	}
@@ -311,25 +341,33 @@ type UnmatchedActual struct {
 }
 
 type Report struct {
-	Case            string               `json:"case"`
-	Model           string               `json:"model"`
-	Effort          string               `json:"effort"`
-	Plan            string               `json:"plan"`
-	Error           string               `json:"error,omitempty"`
-	Duration        string               `json:"duration"`
-	LogDir          string               `json:"log_dir"`
-	Expected        []ExpectedReport     `json:"expected"`
-	KnownFalseHits  []KnownFalseHit      `json:"known_false_hits"`
-	UnmatchedActual []UnmatchedActual    `json:"unmatched_actual"`
-	Usage           llmUsage             `json:"usage"`
-	Agents          []review.AgentReport `json:"agents"`
-	Failures        []review.Failure     `json:"failures"`
-	CacheHitRate    float64              `json:"cache_hit_rate"`
-	AutoRecall      float64              `json:"auto_recall"`
-	MatchedExpected int                  `json:"matched_expected"`
-	TotalExpected   int                  `json:"total_expected"`
-	TotalActual     int                  `json:"total_actual"`
-	KnownFalseTotal int                  `json:"known_false_total"`
+	Case            string                             `json:"case"`
+	Model           string                             `json:"model"`
+	Effort          string                             `json:"effort"`
+	Plan            string                             `json:"plan"`
+	Experiments     review.Experiments                 `json:"experiments,omitempty"`
+	Error           string                             `json:"error,omitempty"`
+	Duration        string                             `json:"duration"`
+	DurationMs      int64                              `json:"duration_ms"`
+	LogDir          string                             `json:"log_dir"`
+	Expected        []ExpectedReport                   `json:"expected"`
+	KnownFalseHits  []KnownFalseHit                    `json:"known_false_hits"`
+	UnmatchedActual []UnmatchedActual                  `json:"unmatched_actual"`
+	Usage           llmUsage                           `json:"usage"`
+	TotalTokens     int                                `json:"total_tokens"`
+	Agents          []review.AgentReport               `json:"agents"`
+	Failures        []review.Failure                   `json:"failures"`
+	EvidenceCheck   *review.EvidenceVerificationReport `json:"evidence_check,omitempty"`
+	FilterReport    *review.ConservativeFilterReport   `json:"filter_report,omitempty"`
+	CacheHitRate    float64                            `json:"cache_hit_rate"`
+	Precision       float64                            `json:"precision"`
+	Recall          float64                            `json:"recall"`
+	F1              float64                            `json:"f1"`
+	AutoRecall      float64                            `json:"auto_recall"`
+	MatchedExpected int                                `json:"matched_expected"`
+	TotalExpected   int                                `json:"total_expected"`
+	TotalActual     int                                `json:"total_actual"`
+	KnownFalseTotal int                                `json:"known_false_total"`
 }
 
 type llmUsage = struct {
@@ -441,6 +479,22 @@ func buildReport(evalCase Case, model, effort, plan string, duration time.Durati
 	report.Usage = llmUsage(result.Usage)
 	report.Agents = result.Agents
 	report.Failures = result.Failures
+	report.EvidenceCheck = result.EvidenceCheck
+	report.FilterReport = result.FilterReport
+	report.DurationMs = duration.Milliseconds()
+	metrics := computeEvalMetrics(
+		report.MatchedExpected,
+		report.TotalExpected,
+		report.TotalActual,
+		distinctKnownFalseHits(report.KnownFalseHits),
+		report.KnownFalseTotal,
+		report.DurationMs,
+		report.Usage,
+	)
+	report.Precision = metrics.Precision
+	report.Recall = metrics.Recall
+	report.F1 = metrics.F1
+	report.TotalTokens = metrics.TotalTokens
 	report.CacheHitRate = result.Usage.CacheHitRate()
 	if len(evalCase.Expected) > 0 {
 		report.AutoRecall = float64(report.MatchedExpected) / float64(len(evalCase.Expected))
@@ -459,7 +513,11 @@ func writeReports(dir string, report Report) error {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Eval report: %s\n\n", report.Case)
-	fmt.Fprintf(&b, "- model: `%s`\n- effort: `%s`\n- plan: `%s`\n- duration: %s\n- log artifacts: `%s`\n- auto recall: %d/%d (%.1f%%)\n- actual findings: %d\n- known false positives hit: %d/%d\n- cache hit rate: %.1f%%\n", report.Model, report.Effort, report.Plan, report.Duration, report.LogDir, report.MatchedExpected, report.TotalExpected, report.AutoRecall*100, report.TotalActual, distinctKnownFalseHits(report.KnownFalseHits), report.KnownFalseTotal, report.CacheHitRate*100)
+	fmt.Fprintf(&b, "- model: `%s`\n- effort: `%s`\n- plan: `%s`\n- duration: %s\n- log artifacts: `%s`\n- precision: %.1f%% (%d/%d)\n- auto recall: %d/%d (%.1f%%)\n- F1: %.1f%%\n- actual findings: %d\n- known false positives hit: %d/%d\n- total tokens: %d\n- cache hit rate: %.1f%%\n", report.Model, report.Effort, report.Plan, report.Duration, report.LogDir, report.Precision*100, report.MatchedExpected, report.TotalActual, report.MatchedExpected, report.TotalExpected, report.AutoRecall*100, report.F1*100, report.TotalActual, distinctKnownFalseHits(report.KnownFalseHits), report.KnownFalseTotal, report.TotalTokens, report.CacheHitRate*100)
+	if report.Experiments.Any() {
+		fmt.Fprintf(&b, "- experiments: conservative_filter=%v, reasoning_first=%v, search_checkpoint=%d\n",
+			report.Experiments.ConservativeFilter, report.Experiments.ReasoningFirst, report.Experiments.SearchCheckpointRounds)
+	}
 	if report.Error != "" {
 		fmt.Fprintf(&b, "- error: %s\n", report.Error)
 	}
@@ -490,8 +548,12 @@ func writeReports(dir string, report Report) error {
 	for _, a := range report.Agents {
 		calls, _ := json.Marshal(a.Stats.ToolCalls)
 		reminders := ""
-		if a.Stats.LimitReminderFired {
-			reminders += "limit "
+		if a.Stats.LimitReminderFired || a.Stats.StopReason != "" {
+			if a.Stats.StopReason != "" {
+				reminders += "limit(" + string(a.Stats.StopReason) + ") "
+			} else {
+				reminders += "limit "
+			}
 		}
 		fmt.Fprintf(&b, "| %s | %s | %d | %d | %s | %d | %s | %v | %s |\n", a.Name, a.Kind, a.Group, a.Stats.Turns, escapeCell(string(calls)), a.Findings, reminders, a.Failed, escapeCell(a.Error))
 	}

@@ -1,7 +1,9 @@
 package gh
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -165,4 +167,98 @@ func TestReplyIdentityClock(t *testing.T) {
 	if c.ViewerID("me") != 0 || !c.ViewerTime("me").IsZero() {
 		t.Fatal("identity leaked across account switch")
 	}
+}
+
+func TestReplyPageAdaptivePerPageFallback(t *testing.T) {
+	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("page1_fallback_drops_etag_and_preserves_next_link", func(t *testing.T) {
+		var seen []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			seen = append(seen, fmt.Sprintf("pp=%s,p=%s,inm=%s", q.Get("per_page"), q.Get("page"), r.Header.Get("If-None-Match")))
+			if q.Get("per_page") == "100" {
+				_, _ = w.Write(bytes.Repeat([]byte("x"), (4<<20)+1))
+				return
+			}
+			nextQ := "since=2026-01-01T00%3A00%3A00Z&sort=updated&direction=asc&per_page=" + q.Get("per_page") + "&page=2"
+			w.Header().Set("Link", `<https://api.github.com/repos/o/r/pulls/comments?`+nextQ+`>; rel="next"`)
+			w.Header().Set("ETag", `"fallback-etag"`)
+			fmt.Fprint(w, "["+replyRow+"]")
+		}))
+		defer server.Close()
+		c := realHostTestClient(t, server)
+		page, err := c.ReplyPage(t.Context(), "o/r", since, "", `"stale-100"`)
+		if err != nil {
+			t.Fatalf("ReplyPage failed: %v", err)
+		}
+		if len(page.Comments) != 1 || page.ETag != "" || !strings.Contains(page.Next, "per_page=25&page=2") {
+			t.Fatalf("unexpected page: %+v", page)
+		}
+		if len(seen) != 2 || seen[0] != `pp=100,p=,inm="stale-100"` || seen[1] != "pp=25,p=,inm=" {
+			t.Fatalf("seen requests = %v", seen)
+		}
+	})
+
+	t.Run("page2_preserves_offset_alignment_across_stepdown", func(t *testing.T) {
+		var seen []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			seen = append(seen, q.Get("per_page")+":"+q.Get("page"))
+			if q.Get("per_page") != "5" {
+				_, _ = w.Write(bytes.Repeat([]byte("x"), (4<<20)+1))
+				return
+			}
+			p, _ := strconv.Atoi(q.Get("page"))
+			nextQ := fmt.Sprintf("since=2026-01-01T00%%3A00%%3A00Z&sort=updated&direction=asc&per_page=5&page=%d", p+1)
+			w.Header().Set("Link", `<https://api.github.com/repos/o/r/pulls/comments?`+nextQ+`>; rel="next"`)
+			fmt.Fprint(w, "["+replyRow+"]")
+		}))
+		defer server.Close()
+		c := realHostTestClient(t, server)
+		// Starting at per_page=100, page=2 (offset 100):
+		// 100:2 -> 25:5 (offset 100) -> 10:11 (offset 100) -> 5:21 (offset 100) -> next 5:22
+		page, err := c.ReplyPage(t.Context(), "o/r", since, "https://api.github.com"+replyNext, "")
+		if err != nil {
+			t.Fatalf("ReplyPage failed: %v", err)
+		}
+		if !strings.Contains(page.Next, "per_page=5&page=22") {
+			t.Fatalf("page.Next = %q, want per_page=5&page=22", page.Next)
+		}
+		want := []string{"100:2", "25:5", "10:11", "5:21"}
+		if !reflect.DeepEqual(seen, want) {
+			t.Fatalf("seen = %v, want %v", seen, want)
+		}
+
+		// Starting at per_page=25, page=2 (offset 25):
+		// 25 is not divisible by 10, so must skip 10 and step straight to 5:6 (offset 25).
+		seen = nil
+		next25 := "https://api.github.com/repos/o/r/pulls/comments?since=2026-01-01T00%3A00%3A00Z&sort=updated&direction=asc&per_page=25&page=2"
+		page2, err := c.ReplyPage(t.Context(), "o/r", since, next25, "")
+		if err != nil {
+			t.Fatalf("ReplyPage from 25:2 failed: %v", err)
+		}
+		if !strings.Contains(page2.Next, "per_page=5&page=7") {
+			t.Fatalf("page2.Next = %q, want per_page=5&page=7", page2.Next)
+		}
+		if !reflect.DeepEqual(seen, []string{"25:2", "5:6"}) {
+			t.Fatalf("seen from 25:2 = %v, want [25:2 5:6]", seen)
+		}
+	})
+
+	t.Run("rejects_unallowed_per_page_and_returns_ErrResponseTooLarge_when_exhausted", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(bytes.Repeat([]byte("x"), (4<<20)+1))
+		}))
+		defer server.Close()
+		c := realHostTestClient(t, server)
+		badNext := "https://api.github.com/repos/o/r/pulls/comments?since=2026-01-01T00%3A00%3A00Z&sort=updated&direction=asc&per_page=50&page=2"
+		if _, err := c.ReplyPage(t.Context(), "o/r", since, badNext, ""); err == nil {
+			t.Fatal("expected unallowed per_page=50 to be rejected")
+		}
+		_, err := c.ReplyPage(t.Context(), "o/r", since, "", "")
+		if !errors.Is(err, ErrResponseTooLarge) {
+			t.Fatalf("expected ErrResponseTooLarge when exhausted, got %v", err)
+		}
+	})
 }

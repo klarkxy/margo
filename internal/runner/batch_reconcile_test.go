@@ -1,0 +1,636 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/sink"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type batchReviewServer struct {
+	server             *httptest.Server
+	mu                 sync.Mutex
+	headSHA            string
+	prState            string
+	prDraft            bool
+	failReviewAttempt  int
+	failReview422Msg   string
+	leavePendingOn422  bool
+	failListComments   bool
+	quarantineLine     int
+	reviewAttempts     int
+	deletedReviewIDs   []int64
+	nextReviewID       int64
+	nextCommentID      int64
+	reviews            []storedReview
+	commentsByReviewID map[int64][]gh.PullComment
+}
+
+type storedReview struct {
+	ID          int64
+	Body        string
+	CommitID    string
+	State       string
+	SubmittedAt time.Time
+}
+
+func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
+	t.Helper()
+	s := &batchReviewServer{
+		headSHA:            headSHA,
+		prState:            "open",
+		nextReviewID:       100,
+		nextCommentID:      1000,
+		commentsByReviewID: map[int64][]gh.PullComment{},
+	}
+	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			_ = json.NewEncoder(w).Encode(map[string]string{"login": "Margo"})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+			s.mu.Lock()
+			head := s.headSHA
+			state := s.prState
+			isDraft := s.prDraft
+			s.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   7,
+				"title":    "batch PR",
+				"body":     "body",
+				"state":    state,
+				"draft":    isDraft,
+				"locked":   false,
+				"html_url": "https://github.com/o/r/pull/7",
+				"user":     map[string]any{"login": "alice"},
+				"head":     map[string]any{"sha": head},
+				"base":     map[string]any{"repo": map[string]any{"full_name": "o/r"}, "sha": strings.Repeat("c", 40), "ref": "main"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+			var req struct {
+				CommitID string             `json:"commit_id"`
+				Body     string             `json:"body"`
+				Comments []gh.ReviewComment `json:"comments"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			s.mu.Lock()
+			s.reviewAttempts++
+			attempt := s.reviewAttempts
+			failAttempt := s.failReviewAttempt
+			fail422Msg := s.failReview422Msg
+			leavePending := s.leavePendingOn422
+			badLine := s.quarantineLine
+			s.mu.Unlock()
+
+			if failAttempt > 0 && attempt == failAttempt {
+				if fail422Msg != "" {
+					if leavePending {
+						s.mu.Lock()
+						pid := s.nextReviewID
+						s.nextReviewID++
+						s.reviews = append(s.reviews, storedReview{ID: pid, Body: req.Body, CommitID: req.CommitID, State: "PENDING"})
+						s.mu.Unlock()
+					}
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_ = json.NewEncoder(w).Encode(map[string]any{"message": "Validation Failed", "errors": []string{fail422Msg}})
+					return
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "transient batch failure"})
+				return
+			}
+			if badLine > 0 {
+				for i, c := range req.Comments {
+					if c.Line == badLine {
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"message": "Validation Failed",
+							"errors": []map[string]any{{
+								"resource": "PullRequestReviewComment",
+								"field":    fmt.Sprintf("comments[%d].line", i),
+								"message":  "must be part of the diff",
+							}},
+						})
+						return
+					}
+				}
+			}
+
+			s.mu.Lock()
+			id := s.nextReviewID
+			s.nextReviewID++
+			submitted := time.Date(2026, 1, 2, 3, 4, int(id-100), 0, time.UTC)
+			s.reviews = append(s.reviews, storedReview{ID: id, Body: req.Body, CommitID: req.CommitID, State: "COMMENTED", SubmittedAt: submitted})
+			for _, c := range req.Comments {
+				cid := s.nextCommentID
+				s.nextCommentID++
+				s.commentsByReviewID[id] = append(s.commentsByReviewID[id], gh.PullComment{
+					ID:       cid,
+					ReviewID: id,
+					Path:     c.Path,
+					Body:     c.Body,
+					AuthorID: 77,
+				})
+			}
+			s.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           id,
+				"html_url":     fmt.Sprintf("https://github.com/o/r/pull/7#pullrequestreview-%d", id),
+				"submitted_at": submitted,
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/7/reviews/"):
+			var reviewID int64
+			_, _ = fmt.Sscanf(r.URL.Path, "/repos/o/r/pulls/7/reviews/%d", &reviewID)
+			s.mu.Lock()
+			s.deletedReviewIDs = append(s.deletedReviewIDs, reviewID)
+			kept := s.reviews[:0]
+			for _, rev := range s.reviews {
+				if rev.ID != reviewID {
+					kept = append(kept, rev)
+				}
+			}
+			s.reviews = kept
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+			s.mu.Lock()
+			reviews := append([]storedReview(nil), s.reviews...)
+			s.mu.Unlock()
+			out := make([]map[string]any, 0, len(reviews))
+			for _, rev := range reviews {
+				state := rev.State
+				if state == "" {
+					state = "COMMENTED"
+				}
+				item := map[string]any{
+					"id":        rev.ID,
+					"html_url":  fmt.Sprintf("https://github.com/o/r/pull/7#pullrequestreview-%d", rev.ID),
+					"body":      rev.Body,
+					"commit_id": rev.CommitID,
+					"state":     state,
+					"user":      map[string]any{"login": "Margo"},
+				}
+				if !rev.SubmittedAt.IsZero() {
+					item["submitted_at"] = rev.SubmittedAt
+				}
+				out = append(out, item)
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/7/reviews/") && strings.HasSuffix(r.URL.Path, "/comments"):
+			s.mu.Lock()
+			failList := s.failListComments
+			s.mu.Unlock()
+			if failList {
+				http.Error(w, "comments temporarily unavailable", http.StatusInternalServerError)
+				return
+			}
+			var reviewID int64
+			_, _ = fmt.Sscanf(r.URL.Path, "/repos/o/r/pulls/7/reviews/%d/comments", &reviewID)
+			s.mu.Lock()
+			comments := append([]gh.PullComment(nil), s.commentsByReviewID[reviewID]...)
+			s.mu.Unlock()
+			out := make([]map[string]any, 0, len(comments))
+			for _, c := range comments {
+				out = append(out, map[string]any{
+					"id":                     c.ID,
+					"pull_request_review_id": c.ReviewID,
+					"path":                   c.Path,
+					"body":                   c.Body,
+					"user":                   map[string]any{"id": c.AuthorID, "login": "Margo"},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		default:
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(s.server.Close)
+	return s
+}
+
+func makeRunnerBatchFindings(n int) []finding.Finding {
+	out := make([]finding.Finding, n)
+	for i := 0; i < n; i++ {
+		out[i] = finding.Finding{
+			ID:        fmt.Sprintf("f%03d", i+1),
+			Kind:      finding.KindBug,
+			Severity:  finding.SeverityError,
+			Path:      "pkg/file.go",
+			StartLine: i + 1,
+			EndLine:   i + 1,
+			Title:     fmt.Sprintf("Bug %03d", i+1),
+			Scenario:  fmt.Sprintf("Scenario %03d", i+1),
+			Inline:    true,
+		}
+	}
+	return out
+}
+
+func TestPostMultiBatchFailureKeepsPendingIntentAndResumesWithoutDuplicates(t *testing.T) {
+	ctx := context.Background()
+	head := strings.Repeat("a", 40)
+	ts := newBatchReviewServer(t, head)
+	ts.failReviewAttempt = 2 // Batch 1 (50 comments) succeeds; Batch 2 fails with 500.
+
+	db := openBookLedger(t)
+	draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+	deps := Deps{
+		Ledger: db,
+		GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
+	}
+
+	_, err := Post(ctx, deps, draft.ID, nil, confirmYes)
+	if !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("subsequent batch failure must keep publish intent pending, got %v", err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.Status != store.DraftOpen || loaded.Posted != nil || loaded.PublishIntent == nil {
+		t.Fatalf("draft should remain open with pending intent after mid-batch failure: status=%q posted=%#v intent=%#v err=%v",
+			loaded.Status, loaded.Posted, loaded.PublishIntent, err)
+	}
+
+	// Reconcile resumes only the unsent batch (10 comments) + primary review.
+	ts.mu.Lock()
+	ts.failReviewAttempt = 0
+	ts.mu.Unlock()
+
+	res, err := Post(ctx, deps, draft.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("reconcile after partial batch failed: %v", err)
+	}
+	if !res.Reconciled || res.ReviewID != 101 {
+		t.Fatalf("unexpected reconcile result: %#v", res)
+	}
+	loaded, err = db.LoadDraft(draft.ID)
+	if err != nil || loaded.Status != store.DraftPosted || loaded.PublishIntent != nil || loaded.Posted == nil {
+		t.Fatalf("draft not finalized after reconcile: %#v, %v", loaded, err)
+	}
+	if len(loaded.Posted.ReviewIDs) != 2 || loaded.Posted.ReviewIDs[0] != 100 || loaded.Posted.ReviewIDs[1] != 101 {
+		t.Fatalf("PostRecord.ReviewIDs = %v, want [100 101]", loaded.Posted.ReviewIDs)
+	}
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 60 {
+		t.Fatalf("PRFindings count=%d err=%v, want 60", len(rows), err)
+	}
+	for _, row := range rows {
+		if row.CommentID == 0 {
+			t.Fatalf("finding %s missing persisted CommentID after multi-batch reconcile", row.Finding.ID)
+		}
+	}
+	// Ensure no duplicate inline comments were posted across the two reviews.
+	ts.mu.Lock()
+	totalComments := len(ts.commentsByReviewID[100]) + len(ts.commentsByReviewID[101])
+	ts.mu.Unlock()
+	if totalComments != 60 {
+		t.Fatalf("posted %d total inline comments across reviews, want 60 (no duplicates)", totalComments)
+	}
+}
+
+func TestPostMultiBatchReconcileReadsCommentsAcrossAllReviewIDsAndPersistsQuarantine(t *testing.T) {
+	ctx := context.Background()
+	head := strings.Repeat("a", 40)
+	ts := newBatchReviewServer(t, head)
+	ts.quarantineLine = 55     // Comment 55 in batch 2 triggers 422 quarantine.
+	ts.failListComments = true // Force pending intent after both reviews land so reconcile must span ReviewIDs.
+
+	db := openBookLedger(t)
+	draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+	deps := Deps{
+		Ledger: db,
+		GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
+	}
+
+	_, err := Post(ctx, deps, draft.ID, nil, confirmYes)
+	if !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("expected pending intent when ListReviewComments fails, got %v", err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.Posted == nil || len(loaded.Posted.ReviewIDs) != 2 {
+		t.Fatalf("expected PostRecord with 2 ReviewIDs, got %#v, %v", loaded.Posted, err)
+	}
+	if len(loaded.Posted.Quarantined) != 1 || loaded.Posted.Quarantined[0] != "f055" {
+		t.Fatalf("expected persisted Quarantined=[f055], got %v", loaded.Posted.Quarantined)
+	}
+	// Preview of posted draft must treat f055 as non-inline.
+	if sink.InlineFinding(loaded, loaded.Findings[54]) {
+		t.Fatal("quarantined finding f055 still treated as inline")
+	}
+
+	// Reconcile now reads comments across both review IDs and skips quarantined f055.
+	ts.mu.Lock()
+	ts.failListComments = false
+	ts.mu.Unlock()
+
+	res, err := Post(ctx, deps, draft.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("reconcile across multiple review IDs failed: %v", err)
+	}
+	if !res.Reconciled {
+		t.Fatalf("expected Reconciled=true: %#v", res)
+	}
+	loaded, err = db.LoadDraft(draft.ID)
+	if err != nil || loaded.PublishIntent != nil {
+		t.Fatalf("pending intent was not cleared: %#v, %v", loaded.PublishIntent, err)
+	}
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 60 {
+		t.Fatalf("PRFindings count=%d err=%v, want 60", len(rows), err)
+	}
+	for _, row := range rows {
+		if row.Finding.ID == "f055" {
+			if row.CommentID != 0 || row.Finding.Inline {
+				t.Fatalf("quarantined finding f055 should have CommentID=0 and Inline=false: %#v", row)
+			}
+			continue
+		}
+		if row.CommentID == 0 {
+			t.Fatalf("valid finding %s missing CommentID after multi-review reconcile", row.Finding.ID)
+		}
+	}
+}
+
+func TestPartialBatchRecoveryRevalidatesPRAndAbandonsOnStaleOrClosedPR(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*batchReviewServer)
+	}{
+		{"head moved", func(s *batchReviewServer) { s.headSHA = strings.Repeat("b", 40) }},
+		{"PR closed", func(s *batchReviewServer) { s.prState = "closed" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			head := strings.Repeat("a", 40)
+			ts := newBatchReviewServer(t, head)
+			ts.failReviewAttempt = 2 // Batch 1 lands; Batch 2 fails with 500.
+
+			db := openBookLedger(t)
+			draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+			deps := Deps{
+				Ledger: db,
+				GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
+			}
+			if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+				t.Fatalf("expected pending intent after mid-batch 500, got %v", err)
+			}
+
+			ts.mu.Lock()
+			ts.failReviewAttempt = 0
+			attemptsBefore := ts.reviewAttempts
+			tc.mutate(ts)
+			ts.mu.Unlock()
+
+			res, err := Post(ctx, deps, draft.ID, nil, nil)
+			if !errors.Is(err, ErrPartialAbandon) {
+				t.Fatalf("expected ErrPartialAbandon abandoning stale/closed partial recovery, got %v", err)
+			}
+			if errors.Is(err, ErrRefused) {
+				t.Fatalf("partial abandon should not reuse pre-publish ErrRefused: %v", err)
+			}
+			if res.ReviewID != 100 {
+				t.Fatalf("expected partial receipt ReviewID=100, got %#v", res)
+			}
+			ts.mu.Lock()
+			attemptsAfter := ts.reviewAttempts
+			ts.mu.Unlock()
+			if attemptsAfter != attemptsBefore {
+				t.Fatalf("reconcile must not POST new reviews to stale/closed PR: attempts %d -> %d", attemptsBefore, attemptsAfter)
+			}
+			loaded, err := db.LoadDraft(draft.ID)
+			if err != nil || loaded.PublishIntent != nil || loaded.Posted == nil || !loaded.Posted.Partial || len(loaded.Posted.ReviewIDs) != 1 || loaded.Posted.ReviewIDs[0] != 100 {
+				t.Fatalf("expected finalized partial receipt with cleared intent, got %#v, %v", loaded, err)
+			}
+		})
+	}
+
+	t.Run("SkipDraft refuses automatic recovery when PR became draft without sending review", func(t *testing.T) {
+		ctx := context.Background()
+		head := strings.Repeat("a", 40)
+		ts := newBatchReviewServer(t, head)
+		ts.failReviewAttempt = 2
+
+		db := openBookLedger(t)
+		draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+		deps := Deps{
+			Ledger:        db,
+			GitHub:        &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
+			SkipDraft:     true,
+			AllowAutoPost: func(gh.PR) bool { return true },
+		}
+		if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+			t.Fatalf("expected pending intent, got %v", err)
+		}
+		ts.mu.Lock()
+		ts.failReviewAttempt = 0
+		ts.prDraft = true
+		attemptsBefore := ts.reviewAttempts
+		ts.mu.Unlock()
+
+		if _, err := Post(ctx, deps, draft.ID, nil, nil); !errors.Is(err, ErrDraftPR) {
+			t.Fatalf("expected ErrDraftPR on draft PR auto-recovery, got %v", err)
+		}
+		ts.mu.Lock()
+		attemptsAfter := ts.reviewAttempts
+		ts.mu.Unlock()
+		if attemptsAfter != attemptsBefore {
+			t.Fatalf("must not POST review to draft PR: attempts %d -> %d", attemptsBefore, attemptsAfter)
+		}
+	})
+}
+
+func TestPostPartsNonComment422CleansPendingReviewAndFinalizesPartialReceipt(t *testing.T) {
+	ctx := context.Background()
+	head := strings.Repeat("a", 40)
+	ts := newBatchReviewServer(t, head)
+	ts.failReviewAttempt = 2
+	ts.failReview422Msg = "Commit sha is not part of the pull request"
+	ts.leavePendingOn422 = true
+
+	db := openBookLedger(t)
+	draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+	deps := Deps{
+		Ledger: db,
+		GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
+	}
+
+	// Also verify Partial receipt does NOT advance Rechecks status locally when
+	// GitHub resolution replies were never sent.
+	priorFinding := finding.Finding{ID: "prior-1", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "old.go", StartLine: 1, EndLine: 1, Title: "prior"}
+	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: priorFinding, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	draft.Rechecks = []finding.Recheck{{ID: "prior-1", Status: finding.RecheckResolved, Title: "prior"}}
+	if err := db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Post(ctx, deps, draft.ID, nil, confirmYes)
+	if !errors.Is(err, ErrPartialAbandon) {
+		t.Fatalf("expected ErrPartialAbandon after post-parts non-comment 422, got %v", err)
+	}
+	if res.ReviewID != 100 {
+		t.Fatalf("expected landed part review ID 100, got %#v", res)
+	}
+	ts.mu.Lock()
+	deleted := append([]int64(nil), ts.deletedReviewIDs...)
+	ts.mu.Unlock()
+	if len(deleted) != 1 || deleted[0] != 101 {
+		t.Fatalf("expected leftover PENDING review 101 to be deleted, got deleted=%v", deleted)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.PublishIntent != nil || loaded.Posted == nil || !loaded.Posted.Partial || len(loaded.Posted.ReviewIDs) != 1 || loaded.Posted.ReviewIDs[0] != 100 {
+		t.Fatalf("draft should have partial receipt and cleared intent (not wedged): %#v, %v", loaded, err)
+	}
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 51 {
+		t.Fatalf("expected 50 landed PRFindings + 1 prior finding, got %d err=%v", len(rows), err)
+	}
+	for _, row := range rows {
+		if row.Finding.ID == "prior-1" && row.Status != store.PRFindingOpen {
+			t.Fatalf("partial receipt must not advance unsent recheck status: %#v", row)
+		}
+	}
+}
+
+func TestPartialReceiptPersistFailureReturnsPublishPendingError(t *testing.T) {
+	ctx := context.Background()
+	head := strings.Repeat("a", 40)
+	ts := newBatchReviewServer(t, head)
+	ts.failReviewAttempt = 2 // Batch 1 lands; Batch 2 fails with 500.
+
+	db := openBookLedger(t)
+	draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+	deps := Deps{
+		Ledger: db,
+		GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
+	}
+	if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("expected pending intent, got %v", err)
+	}
+
+	// Now PR closes, AND ListReviewComments fails when trying to persist the partial receipt.
+	ts.mu.Lock()
+	ts.failReviewAttempt = 0
+	ts.prState = "closed"
+	ts.failListComments = true
+	ts.mu.Unlock()
+
+	_, err := Post(ctx, deps, draft.ID, nil, nil)
+	if !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("failed partial receipt persistence while intent remains attached must return ErrPublishPending, got %v", err)
+	}
+}
+
+func TestReconcilePartsDeletesStalePendingReviewWithoutRejected422Flag(t *testing.T) {
+	ctx := context.Background()
+	head := strings.Repeat("a", 40)
+	ts := newBatchReviewServer(t, head)
+	ts.failReviewAttempt = 2 // Batch 1 lands; Batch 2 fails with 500 (so Rejected422 stays false).
+
+	db := openBookLedger(t)
+	draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+	deps := Deps{
+		Ledger: db,
+		GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: ts.server.Client()},
+	}
+	if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("expected pending intent, got %v", err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.PublishIntent == nil || loaded.PublishIntent.Rejected422 {
+		t.Fatalf("expected non-Rejected422 pending intent, got %#v err=%v", loaded, err)
+	}
+	// Simulate a leftover PENDING review created on GitHub during the crashed batch 2.
+	ts.mu.Lock()
+	ts.failReviewAttempt = 0
+	ts.reviews = append(ts.reviews, storedReview{
+		ID:       199,
+		Body:     sink.PublishMarker(loaded.PublishIntent.ID),
+		CommitID: head,
+		State:    "PENDING",
+	})
+	ts.mu.Unlock()
+
+	res, err := Post(ctx, deps, draft.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("reconcile resume after stale PENDING review without Rejected422 failed: %v", err)
+	}
+	ts.mu.Lock()
+	deleted := append([]int64(nil), ts.deletedReviewIDs...)
+	ts.mu.Unlock()
+	if len(deleted) != 1 || deleted[0] != 199 {
+		t.Fatalf("expected stale PENDING review 199 to be deleted before resume, got deleted=%v", deleted)
+	}
+	if res.ReviewID == 0 {
+		t.Fatalf("expected resumed primary review ID, got %#v", res)
+	}
+}
+
+type failSecondPostTransport struct {
+	base  http.RoundTripper
+	mu    sync.Mutex
+	posts int
+}
+
+func (f *failSecondPostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/reviews") {
+		f.mu.Lock()
+		f.posts++
+		n := f.posts
+		f.mu.Unlock()
+		if n == 2 {
+			// Return a preflight ReviewNotSentError (request never reached GitHub).
+			return nil, &gh.ReviewNotSentError{Err: errors.New("dial tcp: connection refused")}
+		}
+	}
+	return f.base.RoundTrip(req)
+}
+
+func TestPostPartsPreflightReviewNotSentPreservesPendingIntent(t *testing.T) {
+	ctx := context.Background()
+	head := strings.Repeat("a", 40)
+	ts := newBatchReviewServer(t, head)
+
+	baseClient := ts.server.Client()
+	httpClient := &http.Client{Transport: &failSecondPostTransport{base: baseClient.Transport}}
+
+	db := openBookLedger(t)
+	draft := savePostTestDraft(t, db, makeRunnerBatchFindings(60))
+	deps := Deps{
+		Ledger: db,
+		GitHub: &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: httpClient},
+	}
+
+	_, err := Post(ctx, deps, draft.ID, nil, confirmYes)
+	if !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("preflight ReviewNotSentError after part 1 should preserve pending intent, got %v", err)
+	}
+	if errors.Is(err, ErrPartialAbandon) {
+		t.Fatalf("preflight ReviewNotSentError must NOT prematurely finalize partial receipt: %v", err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.PublishIntent == nil || loaded.Posted != nil {
+		t.Fatalf("expected open pending intent (not partial receipt), got %#v err=%v", loaded, err)
+	}
+
+	// Reconcile with healthy client completes remaining batch + primary review.
+	deps.GitHub = &gh.Client{BaseURL: ts.server.URL, Token: "token", HTTP: baseClient}
+	res, err := Post(ctx, deps, draft.ID, nil, nil)
+	if err != nil || res.ReviewID == 0 {
+		t.Fatalf("subsequent reconcile after transient ReviewNotSentError failed: res=%#v err=%v", res, err)
+	}
+}

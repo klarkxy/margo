@@ -245,7 +245,7 @@ func TestChangeUndoRestoresRoleAndOwnerMode(t *testing.T) {
 	checkDraftFields(t, m, "timeout")
 	got, err := m.cfgForm.toConfig(cfg)
 	if err != nil || !m.cfgForm.usesDefaultAuthors() || m.cfgForm.ConfirmRoleRepair || m.cfgForm.ConfirmOwnerRepair ||
-		got.Watch.Authors != nil || !slices.Equal(got.Watch.Owners, cfg.Watch.Owners) || got.Repos[0] != cfg.Repos[0] || client.saveCalls != 0 {
+		got.Watch.Authors != nil || !slices.Equal(got.Watch.Owners, cfg.Watch.Owners) || !store.EqualRepoConfig(got.Repos[0], cfg.Repos[0]) || client.saveCalls != 0 {
 		t.Fatal("undo changed raw scope values, retained a repair decision or wrote the draft")
 	}
 }
@@ -279,7 +279,7 @@ func TestChangeBarLegacyLimitUndoAndLocateRole(t *testing.T) {
 		t.Fatal("legacy role must block Apply")
 	}
 	click(m.Text("cfgLocate"))
-	if m.ActivePage() != PageRepos || m.repoTab != reposScope || !v.HasText(m.Text("repoConfirmRoles")) || m.cfgForm.ConfirmRoleRepair || m.cfgForm.Concurrency != "9" {
+	if m.ActivePage() != PageRepos || m.repoTab != reposRoutes || !v.HasText(m.Text("repoConfirmRoles")) || m.cfgForm.ConfirmRoleRepair || m.cfgForm.Concurrency != "9" {
 		t.Fatal("role repair must open without losing the draft or granting consent")
 	}
 }

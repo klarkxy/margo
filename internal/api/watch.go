@@ -1,16 +1,29 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+const acceptInvitationServerTimeout = 20 * time.Second
+
+type AcceptInvitationResult struct {
+	Repo    string        `json:"repo"`
+	Refresh *WatchRefresh `json:"refresh,omitempty"`
+}
 
 func writeConfigIssues(w http.ResponseWriter, issues []store.ConfigIssue) {
 	for i := range issues {
@@ -99,4 +112,87 @@ func (h *Handler) registerWatch() {
 		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"refresh_id": refresh.RefreshID, "coalesced": refresh.Coalesced, "mode": refresh.Mode, "state": refresh.State})
 	})
+	h.mux.HandleFunc("POST /api/watch/invitations/accept", func(w http.ResponseWriter, r *http.Request) {
+		body := decodeWatch[struct {
+			Repo string `json:"repo"`
+		}](w, r)
+		if body == nil {
+			return
+		}
+		repo := strings.TrimSpace(body.Repo)
+		if !store.ValidRepoName(repo) {
+			invalidWatchInput(w, "repo", "invalid_repo", "expected owner/repo")
+			return
+		}
+		ghClient := h.currentGitHub()
+		if ghClient == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"code":  "github_unavailable",
+				"error": "no active GitHub client is available; check GitHub credentials or restart the service",
+			})
+			return
+		}
+		acceptCtx, cancel := context.WithTimeout(r.Context(), acceptInvitationServerTimeout)
+		defer cancel()
+		accepted, err := ghClient.AcceptRepositoryInvitation(acceptCtx, repo)
+		if err != nil {
+			writeAcceptInvitationError(w, err)
+			return
+		}
+		out := AcceptInvitationResult{Repo: accepted}
+		if h.engine != nil {
+			if refresh, err := h.engine.ForceRefreshWatch(r.Context()); err == nil {
+				out.Refresh = &refresh
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+}
+
+func writeAcceptInvitationError(w http.ResponseWriter, err error) {
+	msg := llm.SanitizeErrorText(err.Error())
+	if errors.Is(err, gh.ErrInvitationNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"code": "invitation_not_found", "error": msg})
+		return
+	}
+	var ghErr *gh.APIError
+	if errors.As(err, &ghErr) {
+		if ghErr.RateLimited || ghErr.Status == http.StatusTooManyRequests {
+			retrySecs := retryAfterSeconds(ghErr.RetryAfter, ghErr.ResetAt)
+			if retrySecs > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
+			}
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"code": "rate_limited", "error": msg, "retry_after": retrySecs})
+			return
+		}
+		if ghErr.Status == http.StatusConflict || ghErr.Status == http.StatusUnprocessableEntity {
+			writeJSON(w, http.StatusConflict, map[string]string{"code": "invitation_conflict", "error": msg})
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "github_error", "error": msg})
+		return
+	}
+	if f, ok := gh.ReadFailureOf(err); ok {
+		if f.Kind == gh.ReadRateLimit {
+			retrySecs := retryAfterSeconds(0, f.RetryAt)
+			if retrySecs > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
+			}
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"code": "rate_limited", "error": msg, "retry_after": retrySecs})
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "github_error", "error": msg})
+		return
+	}
+	writeError(w, err)
+}
+
+func retryAfterSeconds(delay time.Duration, until time.Time) int {
+	if delay <= 0 && !until.IsZero() {
+		delay = time.Until(until)
+	}
+	if delay <= 0 {
+		return 0
+	}
+	return int(math.Ceil(delay.Seconds()))
 }

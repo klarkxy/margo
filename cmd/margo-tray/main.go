@@ -18,6 +18,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/serve"
 	"github.com/klarkxy/margo/internal/state"
@@ -197,6 +198,13 @@ func (h *clientHolder) RefreshWatch(ctx context.Context) (api.WatchRefresh, erro
 	}
 	return c.RefreshWatch(ctx)
 }
+func (h *clientHolder) AcceptRepoInvitation(ctx context.Context, repo string) (api.AcceptInvitationResult, error) {
+	c, err := h.get()
+	if err != nil {
+		return api.AcceptInvitationResult{}, err
+	}
+	return c.AcceptRepoInvitation(ctx, repo)
+}
 func (h *clientHolder) PreviewWatch(ctx context.Context, cfg store.Config, revision string) (api.WatchPreview, error) {
 	c, err := h.get()
 	if err != nil {
@@ -296,6 +304,24 @@ func (h *clientHolder) Perf(ctx context.Context) (perf.Snapshot, error) {
 	}
 	return c.Perf(ctx)
 }
+
+func (h *clientHolder) Live(ctx context.Context) (api.LiveSnapshot, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.LiveSnapshot{}, e
+	}
+	return c.Live(ctx)
+}
+
+func (h *clientHolder) StreamWorker(ctx context.Context, workerID string, onPacket func(review.LiveStreamPacket)) error {
+	c, e := h.get()
+	if e != nil {
+		return e
+	}
+	return c.StreamWorker(ctx, workerID, onPacket)
+}
+
+var _ trayapp.Client = (*clientHolder)(nil)
 
 func (h *clientHolder) Providers(ctx context.Context) ([]api.ProviderStatus, error) {
 	c, e := h.get()
@@ -399,12 +425,14 @@ func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "serve" {
 		os.Exit(runTrayServe(os.Args[2:]))
 	}
-	log.SetFlags(0)
+	log.SetFlags(log.LstdFlags)
 	app := mygo.App
 	app.SetName("Margo")
 	if !app.RequestSingleInstanceLock() {
 		return
 	}
+	closeTrayLog := initTrayLog()
+	defer closeTrayLog()
 	holder := &clientHolder{}
 	model := trayapp.NewModel(holder)
 	if prefsPath := trayapp.DefaultPrefsPath(); prefsPath != "" {

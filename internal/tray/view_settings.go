@@ -3,6 +3,7 @@ package tray
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -593,13 +594,16 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 			editor = m.modelSelectionEditor(c, pal, target, selectedName, selection, false, applyDefault)
 		})
 
-		// Step 3: Protocol Overrides
+		// Step 3: Per-model Agent Concurrency & Protocol Overrides
 		activeModelForOverride := ""
 		if editor != nil {
 			activeModelForOverride = strings.TrimSpace(editor.text)
 		}
 		if activeModelForOverride == "" && showDefault {
 			activeModelForOverride = defaultModelID
+		}
+		if activeModelForOverride != "" {
+			m.configPerModelConcurrencySection(c, pal, llm.FormatModelSelection(selectedName, activeModelForOverride), activeModelForOverride)
 		}
 		override := m.getModelProtocolOverride(llm.FormatModelSelection(selectedName, activeModelForOverride), activeModelForOverride)
 		var otherOverrides []string
@@ -782,6 +786,16 @@ func (m *Model) concurrencyOptions() [][2]string {
 	return options
 }
 
+func (m *Model) workerConcurrencyOptions() [][2]string {
+	return [][2]string{
+		{"2", "2"},
+		{"4", "4"},
+		{"8", "8"},
+		{"12", "12"},
+		{"16", "16"},
+	}
+}
+
 func (m *Model) configSubReview(c *ui.Context) {
 	pal := pal(c)
 	card := func(title, desc string, body func()) {
@@ -867,13 +881,67 @@ func (m *Model) configSubReview(c *ui.Context) {
 	})
 }
 
+func (m *Model) pollingWorkerLimitSummary() string {
+	draft := m.cfgForm.reviewDraft(m.cfgBase)
+	sel := strings.TrimSpace(draft.Model)
+	if store.IsPoolSyntax(sel) {
+		members, poolCfg, poolKey, err := store.ExpandModelCandidates(draft, sel)
+		if err == nil && len(members) > 0 && poolCfg != nil {
+			seen := make(map[string]bool, len(members))
+			capped, minLim, maxLim := 0, 0, 0
+			for _, member := range members {
+				canon := store.CanonicalModelEndpoint(draft, member)
+				if seen[canon] {
+					continue
+				}
+				seen[canon] = true
+				n := store.ModelConcurrency(draft, canon)
+				if n <= 0 {
+					continue
+				}
+				capped++
+				if minLim == 0 || n < minLim {
+					minLim = n
+				}
+				if n > maxLim {
+					maxLim = n
+				}
+			}
+			if capped == 0 {
+				return fmt.Sprintf(m.Text("cfgWorkerLimitPoolUnlimited"), "@"+poolKey)
+			}
+			if capped < len(seen) {
+				return fmt.Sprintf(m.Text("cfgWorkerLimitPoolPartial"), "@"+poolKey, capped, len(seen))
+			}
+			if minLim == maxLim {
+				return fmt.Sprintf(m.Text("cfgWorkerLimitPoolSame"), "@"+poolKey, minLim)
+			}
+			return fmt.Sprintf(m.Text("cfgWorkerLimitPoolRange"), "@"+poolKey, minLim, maxLim)
+		}
+	}
+	if n := store.ModelConcurrency(draft, sel); n > 0 {
+		return fmt.Sprintf(m.Text("cfgWorkerLimitSummary"), n)
+	}
+	return m.Text("cfgWorkerLimitUnlimited")
+}
+
 func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay, effDayLimit int) {
 	pal := pal(c)
 	defaults, _ := store.ResolveWatch(store.Config{})
 
-	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		m.limitTile(c, "concurrency", "cfgConcurrency", &m.cfgForm.Concurrency, intToStr(m.cfgBase.Concurrency), "2", "PR", m.Text("cfgConcurrencyDesc"),
-			m.concurrencyOptions(), nil)
+	ui.Column(c).FillWidth().Gap(6).Children(func() {
+		ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
+			m.limitTile(c, "concurrency", "cfgConcurrency", &m.cfgForm.Concurrency, intToStr(m.cfgBase.Concurrency), "2", "PR", m.Text("cfgConcurrencyDesc"),
+				m.concurrencyOptions(), nil)
+			m.limitTile(c, "worker_concurrency", "cfgWorkerConcurrency", &m.cfgForm.WorkerConcurrency, intToStr(m.cfgBase.WorkerConcurrency), strconv.Itoa(store.DefaultWorkerConcurrency), m.Text("cfgWorkerUnit"), m.Text("cfgWorkerConcurrencyDesc"),
+				m.workerConcurrencyOptions(), nil)
+		})
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+			ui.Text(c, m.pollingWorkerLimitSummary()).FontSize(12).Bold().TextColor(pal.TextMuted)
+			if uiButtonSmall(c, m.Text("cfgEditModelConcurrency"), btnSecondary).Clicked() {
+				m.JumpToModelConcurrency()
+			}
+		})
 	})
 	ui.Column(c).
 		FillWidth().

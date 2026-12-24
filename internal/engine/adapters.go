@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
@@ -24,6 +26,7 @@ type RunnerExecutor struct {
 	NewGitHub         func(context.Context, string) (*gh.Client, error)
 	Book              *state.Book
 	Pool              *review.WorkerPool
+	Live              *review.LiveTracker
 	Checkpoints       *review.CheckpointStore
 	Sampler           *perf.Sampler
 	Logf              func(format string, args ...any)
@@ -62,6 +65,8 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		GitHub:            x.githubClient(),
 		NewGitHub:         x.NewGitHub,
 		Pool:              x.Pool,
+		Live:              x.Live,
+		AttemptID:         a.ID,
 		Checkpoints:       x.Checkpoints,
 		RetriesRemaining:  retriesRemaining,
 		Tracker:           progressTracker{progress: progress},
@@ -72,35 +77,38 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	}
 	checks := replyChecks{client: deps.GitHub, attempt: a, closed: map[int64]bool{}, rejected: map[state.RecheckKey]bool{}, excluded: map[int64]bool{}}
 	req := runner.PRRequest{
-
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
-		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan, PTC: a.Params.PTC,
+		Me: a.Me, ReviewersKnown: a.ReviewersKnown, RequestedReviewers: a.RequestedReviewers, HasPostedDraft: a.HasPostedDraft, HasPostedDraftKnown: true,
+		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
-		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
+		Fresh: a.Params.Fresh && a.Retry == 0, Priority: a.Priority, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
 	}
 	if err := checks.prepare(ctx, &req, target); err != nil {
 		return ExecResult{Err: err, PRUnverified: true}
 	}
 	req.ExpectedHead = a.ExpectedHead
 	req.MaxLines = requestMaxLines(cfg, a)
+	req.SkipNoOp = a.Trigger == policy.TriggerWatch
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
 		closedRequests: checks.closed,
 		rejected:       checks.rejected,
 		Language:       result.Language,
 		Rechecks:       result.Review.Rechecks,
+		Warnings:       slices.Clone(result.Review.Warnings),
 		Model:          result.Model,
 		ModelSource:    result.ModelSource,
 		LogDir:         result.Review.LogDir,
 		ClosedPR:       result.ClosedPR,
 		PRUnverified:   result.PRUnverified,
 		Pull:           result.Pull,
+		SkippedNoOp:    result.SkippedNoOp,
 		Err:            err,
 	}
 	if target != nil {
 		out.RecheckInput = req.Pending
 	}
-	if err == nil && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
+	if err == nil && !result.SkippedNoOp && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
 		draft := result.Draft
 		out.Draft = &draft
 		out.RecheckInput = append([]followup.Recheck{}, result.RecheckInput...)
@@ -197,6 +205,7 @@ type RunnerPublisher struct {
 	CanWriteReview       func(owner, repo string) error
 	WriteReviewAvailable func(owner, repo string) bool
 	Logf                 func(format string, args ...any)
+	Now                  func() time.Time
 }
 
 func incompleteAutoPostWarning(draftID string) string {
@@ -215,7 +224,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	if p.Book != nil {
 		if draft, derr := p.Book.LoadDraft(draftID); derr == nil {
 			isReply = draft.Reply != nil
-			if !cfg.EffectiveAutoPost(draft.Owner + "/" + draft.Repo) {
+			if !cfg.EffectiveAutoPost(draft.Owner+"/"+draft.Repo) && !cfg.HasAnyRouteAutoPostEnabled() {
 				return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 			}
 			if draft.IsIncomplete() {
@@ -235,7 +244,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	}
 	posted, err := runner.Post(ctx, runner.Deps{
 		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub, SkipDraft: true, AllowAutoPost: allow,
-		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
+		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable, Now: p.Now,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
 	// Reviews defer only the initial GetPR; replies also verify identity,
@@ -269,6 +278,14 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		// on.
 		return state.Publication{Status: PublicationDeferred, Reason: ReasonDraftBusy, Account: publishAccountOf(cfg, ghClient)}
 	}
+	if errors.Is(err, runner.ErrPartialAbandon) {
+		out.Status = "failed"
+		out.Error = llm.SanitizeErrorText(err.Error())
+		if p.Logf != nil {
+			p.Logf("auto-post draft %s: %s", draftID, out.Error)
+		}
+		return out
+	}
 	if errors.Is(err, runner.ErrRefused) {
 		text := err.Error()
 		switch {
@@ -276,6 +293,8 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 			return state.Publication{Status: "skipped", Reason: string(policy.ReasonClosed)}
 		case strings.Contains(text, "draft is stale"):
 			return state.Publication{Status: "skipped", Reason: ReasonHeadChanged}
+		case strings.Contains(text, "moved or renamed"):
+			return state.Publication{Status: "skipped", Reason: ReasonRepoMoved}
 		}
 	}
 	if err != nil {
@@ -308,9 +327,24 @@ func (p RunnerPublisher) Reconcile(ctx context.Context, draftID, intentID string
 	if err != nil {
 		return err
 	}
+	ghClient := p.githubClient()
+	// Startup reconciliation recovers an already-started publish intent (which
+	// may have been initiated manually or under earlier watch rules). Do not
+	// block recovery of already-landed part reviews using new-publish auto-post
+	// rules; only verify PR openness/non-draft status and publishing account.
+	allow := func(pr gh.PR) bool {
+		if pr.Draft || pr.State != "open" {
+			return false
+		}
+		if ghClient != nil && !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), strings.TrimSpace(ghClient.User)) {
+			return false
+		}
+		return true
+	}
 	_, err = runner.Reconcile(ctx, runner.Deps{
-		Config: cfg, Ledger: p.Book, GitHub: p.githubClient(), NewGitHub: p.NewGitHub,
-		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
+		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub,
+		SkipDraft: true, AllowAutoPost: allow,
+		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable, Now: p.Now,
 	}, draftID, intentID)
 	return err
 }

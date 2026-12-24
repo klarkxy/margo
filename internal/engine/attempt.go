@@ -12,12 +12,17 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) bool {
+	return e.startAttemptWithLane(pr, now, target, nil)
+}
+
+func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *targetJob, lane *review.PoolLane) bool {
 	d := pr.decision
 	if target != nil {
 		d = policy.Decision{Trigger: triggerRecheck, Head: target.before.RecheckHead(target.request.Key()), RequestID: fmt.Sprint(target.request.ID)}
@@ -31,16 +36,22 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 	if head == "" && pr.obs != nil {
 		head = pr.obs.HeadSHA
 	}
+	routeCtx := e.routeContextForPR(pr)
 	attempt := Attempt{
-		Preflight: pr.preparedDetail(),
-		ID:        newAttemptID(now),
-		PR:        pr.key,
-		Head:      head,
-		Trigger:   d.Trigger,
-		Retry:     d.Retry,
-		RequestID: d.RequestID,
-		Params:    d.Params,
-		Gen:       pr.gen,
+		Preflight:          pr.preparedDetail(),
+		ID:                 newAttemptID(now),
+		PR:                 pr.key,
+		Head:               head,
+		Trigger:            d.Trigger,
+		Priority:           target == nil && e.isPriorityDecision(pr, d),
+		Retry:              d.Retry,
+		RequestID:          d.RequestID,
+		Params:             d.Params,
+		Gen:                pr.gen,
+		Me:                 routeCtx.Me,
+		ReviewersKnown:     routeCtx.ReviewersKnown,
+		RequestedReviewers: slices.Clone(routeCtx.RequestedReviewers),
+		HasPostedDraft:     routeCtx.HasPostedDraft,
 	}
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
@@ -57,7 +68,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 		attempt.replyLogin, attempt.replyViewer = e.me, c.ViewerID(e.me)
 	}
 	ev := state.AttemptEvent{
-		Ev: state.EvStarted, ID: attempt.ID, At: now, Login: e.me,
+		Ev: state.EvStarted, ID: attempt.ID, At: now, Login: e.displayLogin(),
 		PR: pr.key.String(), Head: head, Gen: pr.gen,
 		Trigger: string(attempt.Trigger), Retry: attempt.Retry,
 		RequestID: attempt.RequestID,
@@ -96,6 +107,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 	}
 	ra := &runningAttempt{
 		target:    target,
+		lane:      lane,
 		version:   e.pullVersion(pr.key),
 		attempt:   attempt,
 		cancel:    cancel,
@@ -113,7 +125,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) boo
 	}
 	e.indexStartedAttempt(view)
 	cfg := e.cfg
-	execCtx := e.readContext(attemptCtx)
+	execCtx := review.WithPoolLane(e.readContext(attemptCtx), lane)
 	if target != nil {
 		go e.executeTarget(execCtx, cfg, attempt, target)
 		return true
@@ -179,6 +191,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		return
 	}
 	pr.running = nil
+	e.pool.ReleaseLane(ra.lane)
 	defer ra.cancel()
 	pr.dirty = true
 	now := e.clock.Now()
@@ -231,6 +244,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if head == "" && result.Draft != nil {
 		head = result.Draft.HeadSHA
 	}
+	if head == "" && result.Pull != nil {
+		head = result.Pull.HeadSHA
+	}
 	userCanceled := ra.cause == causeUserCanceled
 	stale := ra.awaitingHandoff && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
 	suppressPost := ra.awaitingHandoff && (stale || ra.cause == causeUserCanceled || ra.cause == causeSuperseded || ra.cause == causeStopped)
@@ -275,7 +291,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 		// Persist the hold with the draft finish so a crash before the publication
 		// journal entry cannot strand a completed watch review.
-		if !suppressPost && ra.attempt.Trigger == policy.TriggerWatch && e.cfg.EffectiveAutoPost(key.FullName()) && !draft.IsIncomplete() {
+		if !suppressPost && ra.attempt.Trigger == policy.TriggerWatch && e.effectiveAutoPostForPR(pr) && !draft.IsIncomplete() {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
 		checked.closedRequests = result.closedRequests
@@ -324,9 +340,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
 	if outcome == state.OutcomeSucceeded {
-		e.breakers.Record(endpoint, "", now)
+		if result.Draft == nil || !result.Draft.IsIncomplete() {
+			e.breakers.Record(endpoint, "", now)
+		}
 	} else if outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut {
-		e.breakers.Record(endpoint, errClass, now)
+		failures := review.EndpointFailures(result.Err, endpoint)
+		if cause, ok := failures[endpoint]; ok {
+			e.breakers.RecordError(endpoint, cause, policy.ClassifyError(cause), now)
+		} else if len(failures) == 0 {
+			e.breakers.RecordError(endpoint, result.Err, errClass, now)
+		}
 	}
 	breakerChanged := !e.breakers.OpenUntil(endpoint, now).Equal(prevBreaker)
 
@@ -424,7 +447,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}()
 	}
 
-	if outcome == state.OutcomeSucceeded && draftID != "" {
+	if outcome == state.OutcomeSucceeded && result.SkippedNoOp && draftID == "" {
+		if err := e.book.RecordCoveredHead(key, head); err != nil {
+			e.logf("record covered head %s: %v", key, err)
+		}
+		e.recordPublication(pr, id, "", state.Publication{
+			Status:   "skipped",
+			Reason:   string(policy.ReasonAlreadyReviewed),
+			Warnings: []string{"Skipped no-op incremental review: 0 PR files changed since the last published review."},
+		})
+	} else if outcome == state.OutcomeSucceeded && draftID != "" {
 		incomplete := result.Draft != nil && result.Draft.IsIncomplete()
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), ra.attempt.Trigger)
 		switch {
@@ -547,6 +579,9 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 				e.settleAutoPost(pr, attemptID, draftID, head, trigger, *refused, publication)
 			default:
 				e.recordPublication(pr, attemptID, draftID, publication)
+				if publication.Status == "skipped" {
+					e.markObsoleteDraftStale(draftID, publication.Reason)
+				}
 				if publication.Status == "failed" && version == e.pullVersion(key) && needsVerification(publication.Error) {
 					pr.requireVerification("publication_unverified")
 				}

@@ -123,31 +123,74 @@ func TestWatchPreviewUnknownExpansion(t *testing.T) {
 }
 
 func TestWatchPreviewEffectivePolicy(t *testing.T) {
+	on, off := true, false
 	for _, tc := range []struct {
-		name, beforeWho, afterWho string
-		before, after             []string
-		changes                   []string
-		confirm                   bool
+		name    string
+		before  []store.RouteConfig
+		after   []store.RouteConfig
+		changes []string
+		confirm bool
 	}{
-		{"defaults", "", "mine", nil, []string{"collaborator", "Member", "OWNER"}, nil, false},
-		{"reordered", "mine", "", []string{"owner", "OWNER", "member"}, []string{"MEMBER", "OWNER"}, nil, false},
-		{"narrow both", "all", "requested", nil, []string{"OWNER"}, []string{"watch.who", "watch.authors"}, false},
-		{"deny all", "mine", "mine", nil, []string{}, []string{"watch.authors"}, false},
-		{"restore defaults", "mine", "mine", []string{}, nil, []string{"watch.authors"}, true},
-		{"repair malformed", "", "", []string{" owner "}, []string{"OWNER"}, []string{"watch.authors"}, true},
-		{"swap roles", "all", "mine", []string{"OWNER"}, []string{"MEMBER"}, []string{"watch.who", "watch.authors"}, true},
-		{"different audience", "mine", "requested", nil, nil, []string{"watch.who"}, true},
+		{
+			name:    "model only override does not expand",
+			before:  []store.RouteConfig{{Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview}},
+			after:   []store.RouteConfig{{Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview, Model: "fast"}},
+			changes: []string{"routes"},
+			confirm: false,
+		},
+		{
+			name:    "add skip rule narrows",
+			before:  []store.RouteConfig{{Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview}},
+			after:   []store.RouteConfig{{Name: "bots", Authors: []string{"@*bot*"}, Action: store.RouteActionSkip}, {Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview}},
+			changes: []string{"routes"},
+			confirm: false,
+		},
+		{
+			name:    "delete review rule narrows",
+			before:  []store.RouteConfig{{Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview}},
+			after:   []store.RouteConfig{},
+			changes: []string{"routes"},
+			confirm: false,
+		},
+		{
+			name:    "add review rule expands",
+			before:  []store.RouteConfig{{Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview}},
+			after:   []store.RouteConfig{{Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview}, {Name: "req", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview}},
+			changes: []string{"routes"},
+			confirm: true,
+		},
+		{
+			name:    "remove skip rule expands",
+			before:  []store.RouteConfig{{Name: "bots", Authors: []string{"@*bot*"}, Action: store.RouteActionSkip}, {Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview}},
+			after:   []store.RouteConfig{{Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview}},
+			changes: []string{"routes"},
+			confirm: true,
+		},
+		{
+			name:    "enable rule auto_post expands",
+			before:  []store.RouteConfig{{Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview, AutoPost: &off}},
+			after:   []store.RouteConfig{{Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview, AutoPost: &on}},
+			changes: []string{"routes", "routes.auto_post"},
+			confirm: true,
+		},
+		{
+			name:    "disable rule auto_post narrows",
+			before:  []store.RouteConfig{{Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview, AutoPost: &on}},
+			after:   []store.RouteConfig{{Name: "mine", Who: []string{store.RouteWhoMe}, Action: store.RouteActionReview, AutoPost: &off}},
+			changes: []string{"routes", "routes.auto_post"},
+			confirm: false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := store.DefaultConfig()
 			cfg.Watch.AutoPost = true
-			cfg.Watch.Who, cfg.Watch.Authors = tc.beforeWho, tc.before
+			cfg.Routes = tc.before
 			snap := Snapshot{config: cfg, Watch: WatchInventory{ConfigRevision: "v"}}
 			next := cfg
-			next.Watch.Who, next.Watch.Authors = tc.afterWho, tc.after
+			next.Routes = tc.after
 			p, err := snap.PreviewWatch(next, "v")
 			if err != nil || p.RequiresConfirmation != tc.confirm || !slices.Equal(p.PolicyChanges, tc.changes) {
-				t.Fatalf("preview: %+v %v", p, err)
+				t.Fatalf("preview: %+v %v (want confirm=%v changes=%v)", p, err, tc.confirm, tc.changes)
 			}
 		})
 	}

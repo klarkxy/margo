@@ -330,6 +330,7 @@ func (e *Engine) openRepos(now time.Time) map[string]bool {
 // A paused refresh can replace the discovery identity without passing
 // through handlePollResult. Neither checks nor invitations may follow it.
 func (e *Engine) clearReviewerFacts() {
+	e.initialLogin = ""
 	for _, pr := range e.prs {
 		pr.runs = runIndex{first: len(e.order), indexed: len(pr.summaries)}
 		pr.dirty = true
@@ -369,13 +370,18 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 	}
 	delete(e.loggedOnce, "poll")
 	if result.Me != "" {
-		if e.me != "" && !strings.EqualFold(e.me, result.Me) {
+		if (e.me != "" && !strings.EqualFold(e.me, result.Me)) ||
+			(e.me == "" && e.initialLogin != "" && !strings.EqualFold(e.initialLogin, result.Me)) {
 			e.clearReviewerFacts()
 			e.scopeRevision++
 			e.me = result.Me
 			e.kickPoll(ctx)
 			return
 		}
+		if e.me == "" {
+			e.bindUntaggedAttempts(result.Me)
+		}
+		e.initialLogin = ""
 		e.me = result.Me
 	}
 	if result.Outcome == nil {
@@ -560,7 +566,7 @@ func (e *Engine) closePull(key state.PRKey) error {
 	pr.verificationReason = ""
 	pr.probeRetry = probeRetry{}
 	pr.obs = &policy.Observation{State: "closed"}
-	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed}
+	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed, MatchedRuleIndex: -1}
 	pr.invalidateChecks()
 	pr.cancelDetail()
 	pr.dirty = true

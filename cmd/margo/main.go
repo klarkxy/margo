@@ -14,7 +14,6 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/ptcworker"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
@@ -29,11 +28,6 @@ func run(args []string) int {
 		return runReview(args)
 	}
 	switch args[0] {
-	case ptcworker.Entry:
-		if len(args) != 1 || ptcworker.Main() != nil {
-			return 1
-		}
-		return 0
 	case "review":
 		return runReview(args[1:])
 	case "pr":
@@ -83,8 +77,8 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprint(os.Stderr, `Usage:
-  margo review [--snapshot-backend BACKEND] [--layerfs-project STORE/PROJECT [--layerfs-branch BRANCH] [--layerfs-root DIR]] [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--ptc=true|false] [--intensity light|medium|heavy] [--timeout DURATION] [--fresh]
-  margo pr <owner/repo#N | PR URL> [--snapshot-backend BACKEND] [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--ptc=true|false] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh]
+  margo review [--snapshot-backend BACKEND] [--layerfs-project STORE/PROJECT [--layerfs-branch BRANCH] [--layerfs-root DIR]] [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--fresh]
+  margo pr <owner/repo#N | PR URL> [--snapshot-backend BACKEND] [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh]
   margo drafts [--all] [draft ID] [--json]
   margo drafts preview <draft ID> [--drop finding-id[,finding-id...]] [--json]
   margo post <draft ID> [--reconcile | [--drop finding-id[,finding-id...]] [--yes]] [--json]
@@ -94,10 +88,10 @@ func usage() {
   margo jobs retry <attempt ID> [--fresh] [--json]
   margo serve
   margo serve status
-  margo github [status [--json] | login [--web | --token-stdin] [--json] | import [login] [--json] | use (<login> | --default) [--json] | logout [login] [--json]]
+  margo github [status [--json] | login [--web | --token-stdin] [--json] | import [login] [--json] | use (<login> | --default) [--json] | logout [login] [--json] | accept <owner/repo> [--json]]
   margo providers [list [--json] | add [name] [--preset NAME] [--url URL] [--protocol PROTO] [--key-stdin | --key-env ENV] [--model ID] | remove <name> | set-key <name> --key-stdin | clear-key <name> | test [name] [--model ID]]
-  margo pools [list [--json] | add <name> <model>... [--strategy failover|round_robin] [--set-default] | remove <name>]
-  margo models [--filter SUBSTR] [--provider NAME] [--json] [--set ID] [--repo owner/repo|path | --author LOGIN] [--protocol PROTO] [--effort LEVEL]
+  margo pools [list [--json] | add <name> <model>... [--strategy failover|round_robin] [--overflow] [--set-default] | remove <name>]
+  margo models [--filter SUBSTR] [--provider NAME] [--json] [--set ID | --model ID] [--repo owner/repo|path | --author LOGIN] [--protocol PROTO] [--effort LEVEL] [--max-concurrency N]
   margo repos [list [--json] | set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--max-lines N|unlimited] [--inline-min-severity LEVEL|default] [--auto-post true|false|default] | clear <owner/repo|path>]
   margo config path
   margo config validate [--json]

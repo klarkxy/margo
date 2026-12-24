@@ -36,8 +36,25 @@ func TestDiscussionFastPathFailure(t *testing.T) {
 		return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"Checked x.go.","direction":""},"findings":[]}`), nil
 	}}
 	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fast", Plan: "survey", Language: "en", Discussions: d})
-	if err != nil || result.Assessment == nil || !strings.Contains(result.Assessment.Summary, "may be incomplete") || streamer.calls != 2 {
+	if err != nil || result.Assessment == nil || result.Assessment.Verdict != "needs-decision" || !strings.Contains(result.Assessment.Summary, "may be incomplete") || streamer.calls != 2 {
 		t.Fatalf("assessment=%+v calls=%d err=%v", result.Assessment, streamer.calls, err)
+	}
+}
+
+func TestDiscussionIncompletePreservesChangesRequestedVerdict(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "forbidden", 403) }))
+	defer server.Close()
+	d := tools.NewDiscussions(&gh.Client{BaseURL: server.URL, HTTP: server.Client()}, "o", "r", 7, nil)
+	d.MarkIncomplete()
+	input := testInput()
+	input.Mode = source.ModePR
+	input.PR = &source.PRRef{Owner: "o", Repo: "r", Number: 7}
+	streamer := &routedTestStreamer{handler: func(_ int, _ llm.Request) ([]llm.Event, error) {
+		return terminalEvents("", `{"assessment":{"verdict":"changes-requested","summary":"Wrong layer.","direction":"Fix root cause."},"findings":[]}`), nil
+	}}
+	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fast", Plan: "survey", Language: "en", Discussions: d})
+	if err != nil || result.Assessment == nil || result.Assessment.Verdict != "changes-requested" || !strings.Contains(result.Assessment.Summary, "may be incomplete") {
+		t.Fatalf("assessment=%+v err=%v", result.Assessment, err)
 	}
 }
 
@@ -71,7 +88,29 @@ func TestDiscussionFailureSurvivesResume(t *testing.T) {
 	opts.Model = "backup"
 	opts.Discussions = tools.NewDiscussions(client, "o", "r", 7, nil)
 	result, err := Run(context.Background(), opts)
-	if err != nil || backup.surveyCalls != 0 || result.Assessment == nil || !strings.Contains(result.Assessment.Summary, "may be incomplete") {
+	if err != nil || backup.surveyCalls != 0 || result.Assessment == nil || result.Assessment.Verdict != "needs-decision" || !strings.Contains(result.Assessment.Summary, "may be incomplete") {
 		t.Fatalf("resume assessment=%+v survey calls=%d err=%v", result.Assessment, backup.surveyCalls, err)
+	}
+}
+
+func TestAppendSummaryNote(t *testing.T) {
+	note := "Some requirement discussions could not be read. Acceptance criteria may be incomplete."
+	tests := []struct {
+		name    string
+		summary string
+		want    string
+	}{
+		{name: "empty", summary: "", want: note},
+		{name: "single line prose", summary: "Checked x.go.", want: "Checked x.go. " + note},
+		{name: "single bullet", summary: "- Scope: touches x.go.", want: "- Scope: touches x.go.\n- " + note},
+		{name: "multi bullet", summary: "- Scope: touches x.go.\n- Gap: no E2E test.", want: "- Scope: touches x.go.\n- Gap: no E2E test.\n- " + note},
+		{name: "dedup exact note", summary: "- Scope: touches x.go.\n- " + note, want: "- Scope: touches x.go.\n- " + note},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := appendSummaryNote(tc.summary, note); got != tc.want {
+				t.Fatalf("appendSummaryNote(%q) = %q, want %q", tc.summary, got, tc.want)
+			}
+		})
 	}
 }

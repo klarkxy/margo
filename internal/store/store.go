@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -69,26 +70,26 @@ func ValidateProviders(providers []ProviderConfig) error {
 }
 
 const (
-	RepoWatchInherit = "inherit"
 	RepoWatchInclude = "include"
 	RepoWatchExclude = "exclude"
 )
 
 type RepoConfig struct {
-	Name              string `json:"name"`
-	Watch             bool   `json:"watch"`
-	WatchMode         string `json:"watch_mode,omitempty"`
-	Model             string `json:"model,omitempty"`
-	Effort            string `json:"effort,omitempty"`
-	Intensity         string `json:"intensity,omitempty"`
-	Plan              string `json:"plan,omitempty"`
-	Timeout           string `json:"timeout,omitempty"`
-	IdleTimeout       string `json:"idle_timeout,omitempty"`
-	MaxLines          int    `json:"max_lines,omitempty"`
-	InlineMinSeverity string `json:"inline_min_severity,omitempty"`
-	Language          string `json:"language,omitempty"`
-	TokensPerDay      int64  `json:"tokens_per_day,omitempty"`
-	AutoPost          *bool  `json:"auto_post,omitempty"`
+	Name              string   `json:"name"`
+	Watch             bool     `json:"watch"`
+	WatchMode         string   `json:"watch_mode,omitempty"`
+	Model             string   `json:"model,omitempty"`
+	Effort            string   `json:"effort,omitempty"`
+	Intensity         string   `json:"intensity,omitempty"`
+	Plan              string   `json:"plan,omitempty"`
+	Timeout           string   `json:"timeout,omitempty"`
+	IdleTimeout       string   `json:"idle_timeout,omitempty"`
+	MaxLines          int      `json:"max_lines,omitempty"`
+	InlineMinSeverity string   `json:"inline_min_severity,omitempty"`
+	Language          string   `json:"language,omitempty"`
+	TokensPerDay      int64    `json:"tokens_per_day,omitempty"`
+	AutoPost          *bool    `json:"auto_post,omitempty"`
+	GeneratedGlobs    []string `json:"generated_globs,omitempty"`
 }
 
 func (r RepoConfig) HasReviewOverrides() bool {
@@ -102,13 +103,17 @@ func (r RepoConfig) HasReviewOverrides() bool {
 		r.InlineMinSeverity != "" ||
 		r.Language != "" ||
 		r.TokensPerDay > 0 ||
-		r.AutoPost != nil
+		r.AutoPost != nil ||
+		len(r.GeneratedGlobs) > 0
 }
 
 func CloneRepoConfig(r RepoConfig) RepoConfig {
 	if r.AutoPost != nil {
 		v := *r.AutoPost
 		r.AutoPost = &v
+	}
+	if r.GeneratedGlobs != nil {
+		r.GeneratedGlobs = slices.Clone(r.GeneratedGlobs)
 	}
 	return r
 }
@@ -132,28 +137,39 @@ func equalBoolPtr(a, b *bool) bool {
 }
 
 func EqualRepoConfig(a, b RepoConfig) bool {
-	if !equalBoolPtr(a.AutoPost, b.AutoPost) {
-		return false
-	}
-	a.AutoPost = nil
-	b.AutoPost = nil
-	return a == b
+	return a.Name == b.Name &&
+		a.Watch == b.Watch &&
+		a.WatchMode == b.WatchMode &&
+		a.Model == b.Model &&
+		a.Effort == b.Effort &&
+		a.Intensity == b.Intensity &&
+		a.Plan == b.Plan &&
+		a.Timeout == b.Timeout &&
+		a.IdleTimeout == b.IdleTimeout &&
+		a.MaxLines == b.MaxLines &&
+		a.InlineMinSeverity == b.InlineMinSeverity &&
+		a.Language == b.Language &&
+		a.TokensPerDay == b.TokensPerDay &&
+		equalBoolPtr(a.AutoPost, b.AutoPost) &&
+		slices.Equal(a.GeneratedGlobs, b.GeneratedGlobs)
 }
 
+// EffectiveWatchMode returns RepoWatchInclude for explicitly polled repos
+// (watch_mode="include" or watch=true), RepoWatchExclude for explicitly
+// excluded repos, or "" for override-only entries that follow watch.owners
+// auto-discovery (matching legacy implicit inherit semantics without pinning
+// forks or surviving removal from watch.owners).
 func (r RepoConfig) EffectiveWatchMode() string {
 	switch strings.ToLower(strings.TrimSpace(r.WatchMode)) {
 	case RepoWatchInclude:
 		return RepoWatchInclude
 	case RepoWatchExclude:
 		return RepoWatchExclude
-	case RepoWatchInherit:
-		return RepoWatchInherit
-	default:
-		if r.Watch {
-			return RepoWatchInclude
-		}
-		return RepoWatchInherit
 	}
+	if r.Watch {
+		return RepoWatchInclude
+	}
+	return ""
 }
 
 func (r *RepoConfig) SetWatchMode(mode string) {
@@ -177,8 +193,8 @@ func (r RepoConfig) EffectivelyWatched(watch WatchConfig) bool {
 	case RepoWatchExclude:
 		return false
 	default:
-		owner, repoName, ok := strings.Cut(strings.TrimSpace(r.Name), "/")
-		return ok && owner != "" && repoName != "" && !strings.Contains(repoName, "/") && watch.HasOwner(owner)
+		owner, _, ok := strings.Cut(strings.TrimSpace(r.Name), "/")
+		return ok && watch.HasOwner(owner)
 	}
 }
 
@@ -205,8 +221,8 @@ type WatchLimitsConfig struct {
 
 type WatchConfig struct {
 	Interval      string            `json:"interval"`
-	Who           string            `json:"who"`
-	Authors       []string          `json:"authors"`
+	Who           string            `json:"who,omitempty"`
+	Authors       []string          `json:"authors,omitempty"`
 	Debounce      string            `json:"debounce"`
 	MaxJobs       int               `json:"max_jobs"`
 	JobTimeout    string            `json:"job_timeout"`
@@ -215,6 +231,37 @@ type WatchConfig struct {
 	FollowUp      *bool             `json:"followup,omitempty"`
 	Owners        []string          `json:"owners,omitempty"`
 	Limits        WatchLimitsConfig `json:"limits"`
+}
+
+func (w WatchConfig) MarshalJSON() ([]byte, error) {
+	type watchConfigAlias struct {
+		Interval      string            `json:"interval"`
+		Who           string            `json:"who,omitempty"`
+		Authors       *[]string         `json:"authors,omitempty"`
+		Debounce      string            `json:"debounce"`
+		MaxJobs       int               `json:"max_jobs"`
+		JobTimeout    string            `json:"job_timeout"`
+		AutoPost      bool              `json:"auto_post"`
+		WaitForChecks *bool             `json:"wait_for_checks,omitempty"`
+		Owners        []string          `json:"owners,omitempty"`
+		Limits        WatchLimitsConfig `json:"limits"`
+	}
+	out := watchConfigAlias{
+		Interval:      w.Interval,
+		Who:           w.Who,
+		Debounce:      w.Debounce,
+		MaxJobs:       w.MaxJobs,
+		JobTimeout:    w.JobTimeout,
+		AutoPost:      w.AutoPost,
+		WaitForChecks: w.WaitForChecks,
+		Owners:        w.Owners,
+		Limits:        w.Limits,
+	}
+	if w.Authors != nil {
+		authors := w.Authors
+		out.Authors = &authors
+	}
+	return json.Marshal(out)
 }
 
 type LogsConfig struct {
@@ -307,8 +354,17 @@ type ModelSettings struct {
 	MaxConcurrency int    `json:"max_concurrency,omitempty"`
 }
 
-const DefaultModelConcurrency = 8
+const DefaultWorkerConcurrency = 8
 
+func EffectiveWorkerConcurrency(cfg Config) int {
+	if cfg.WorkerConcurrency > 0 {
+		return cfg.WorkerConcurrency
+	}
+	return DefaultWorkerConcurrency
+}
+
+// ModelConcurrency returns the configured per-model concurrent worker cap,
+// or 0 when the model has no per-model rate limit (bounded only by the global worker limit).
 func ModelConcurrency(cfg Config, selection string) int {
 	if len(cfg.Models) > 0 {
 		canon := CanonicalModelEndpoint(cfg, selection)
@@ -322,7 +378,7 @@ func ModelConcurrency(cfg Config, selection string) int {
 			}
 		}
 	}
-	return DefaultModelConcurrency
+	return 0
 }
 
 func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID string) (ModelSettings, string) {
@@ -343,13 +399,13 @@ func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID
 }
 
 type Config struct {
-	PTC               bool                     `json:"ptc,omitempty"`
 	SnapshotBackend   string                   `json:"snapshot_backend,omitempty"`
 	LayerFS           layerfs.Config           `json:"layerfs,omitzero"`
 	Model             string                   `json:"model"`
 	Effort            string                   `json:"effort"`
 	Language          string                   `json:"language"`
 	Concurrency       int                      `json:"concurrency"`
+	WorkerConcurrency int                      `json:"worker_concurrency,omitempty"`
 	Plan              string                   `json:"plan"`
 	ProcessPriority   string                   `json:"process_priority,omitempty"`
 	Intensity         string                   `json:"intensity,omitempty"`
@@ -357,6 +413,7 @@ type Config struct {
 	Timeout           string                   `json:"timeout,omitempty"`
 	MaxLines          int                      `json:"max_lines,omitempty"`
 	InlineMinSeverity string                   `json:"inline_min_severity,omitempty"`
+	GeneratedGlobs    []string                 `json:"generated_globs,omitempty"`
 	Models            map[string]ModelSettings `json:"models,omitempty"`
 	Pools             map[string]PoolConfig    `json:"pools,omitempty"`
 	Providers         []ProviderConfig         `json:"providers,omitempty"`
@@ -374,11 +431,72 @@ func (c Config) FollowUpEnabled() bool {
 	return c.Watch.FollowUp == nil || *c.Watch.FollowUp
 }
 
+func GeneratedGlobsFor(cfg Config, repo *RepoConfig) []string {
+	var out []string
+	for _, g := range cfg.GeneratedGlobs {
+		if trimmed := strings.TrimSpace(g); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if repo != nil {
+		for _, g := range repo.GeneratedGlobs {
+			if trimmed := strings.TrimSpace(g); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
 func (c Config) EffectiveAutoPost(repoName string) bool {
 	if r := FindRepo(c, repoName); r != nil && r.AutoPost != nil {
 		return *r.AutoPost
 	}
 	return c.Watch.AutoPost
+}
+
+// EffectiveAutoPostFor resolves auto-post with precedence:
+// rule auto_post > repo auto_post > global watch.auto_post.
+// Only rules up to and including the deciding action rule apply so a lower-priority
+// fallback rule never leaks auto_post into PRs matched by an earlier rule.
+func (c Config) EffectiveAutoPostFor(ctx RouteContext) (bool, string) {
+	routes := EffectiveRoutes(c)
+	decision := EvaluateReviewRules(routes, ctx)
+	limit := len(routes)
+	if decision.State == RuleEvalMatched && decision.Index >= 0 {
+		limit = decision.Index + 1
+	}
+	for i := 0; i < limit; i++ {
+		r := routes[i]
+		if r.AutoPost == nil {
+			continue
+		}
+		if matchRouteRepos(r.Repos, ctx.RepoName, ctx.RepoPath) &&
+			matchRouteAuthors(r.Authors, ctx.Author, ctx.AuthorAssociation) &&
+			matchRouteWhoState(r.Who, ctx) == whoMatched {
+			return *r.AutoPost, RouteExplainLabel(i, r) + ".auto_post"
+		}
+	}
+	if r := FindRepo(c, ctx.RepoName); r != nil && r.AutoPost != nil {
+		src := "repo " + r.Name + ".auto_post"
+		if ids := RepoIndices(c, ctx.RepoName); len(ids) == 1 {
+			src = fmt.Sprintf("repos[%d].auto_post", ids[0])
+		}
+		return *r.AutoPost, src
+	}
+	if c.Watch.AutoPost {
+		return true, "watch.auto_post"
+	}
+	return false, "default"
+}
+
+func (c Config) HasAnyRouteAutoPostEnabled() bool {
+	for _, r := range c.Routes {
+		if r.AutoPost != nil && *r.AutoPost {
+			return true
+		}
+	}
+	return false
 }
 
 func (c Config) AnyAutoPostEnabled() bool {
@@ -390,6 +508,9 @@ func (c Config) AnyAutoPostEnabled() bool {
 			return true
 		}
 	}
+	if c.HasAnyRouteAutoPostEnabled() {
+		return true
+	}
 	return false
 }
 
@@ -399,14 +520,25 @@ func (c *Config) DisableAllAutoPost() bool {
 		c.Watch.AutoPost = false
 		changed = true
 	}
-	cloned := false
+	clonedRepos := false
 	for i := range c.Repos {
 		if c.Repos[i].AutoPost != nil && *c.Repos[i].AutoPost {
-			if !cloned {
+			if !clonedRepos {
 				c.Repos = CloneRepos(c.Repos)
-				cloned = true
+				clonedRepos = true
 			}
 			c.Repos[i].AutoPost = nil
+			changed = true
+		}
+	}
+	clonedRoutes := false
+	for i := range c.Routes {
+		if c.Routes[i].AutoPost != nil && *c.Routes[i].AutoPost {
+			if !clonedRoutes {
+				c.Routes = CloneRoutes(c.Routes)
+				clonedRoutes = true
+			}
+			c.Routes[i].AutoPost = nil
 			changed = true
 		}
 	}
@@ -507,7 +639,7 @@ func ConfigPath() (string, error) {
 }
 
 func DefaultConfig() Config {
-	return Config{Effort: "", Language: "zh", Concurrency: 2, Plan: "survey"}
+	return Config{Effort: "", Language: "zh", Concurrency: 2, Plan: "survey", Routes: DefaultRoutes()}
 }
 
 func LoadConfig() (Config, error) {
@@ -535,7 +667,9 @@ func loadConfigRevision(lastGood *Config) (Config, string, error) {
 
 type configOnDisk struct {
 	*Config
-	ModelSelectionsMigrated bool `json:"model_selections_migrated"`
+	ModelSelectionsMigrated     bool     `json:"model_selections_migrated"`
+	RulesMigrated               bool     `json:"rules_migrated"`
+	RulesMigrationExcludedRepos []string `json:"rules_migration_excluded_repos,omitempty"`
 }
 
 func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string, error) {
@@ -557,6 +691,8 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 		}
 		return Config{}, "", err
 	}
+	// Disk config is authoritative for routes (even when empty after migration).
+	cfg.Routes = nil
 	parsed := &configOnDisk{Config: &cfg}
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return invalid(fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err))
@@ -564,21 +700,47 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 	if parsed == nil {
 		return invalid(fmt.Errorf("%w: parse %s: config must be a JSON object", ErrInvalidConfig, path))
 	}
+	currentData := data
 	var migrated []byte
 	if !parsed.ModelSelectionsMigrated {
-		migrated, err = migrateLegacyModelSelections(data, cfg.Providers)
-		if err == nil && migrated != nil {
+		var m []byte
+		m, err = migrateLegacyModelSelections(currentData, cfg.Providers)
+		if err == nil && m != nil {
+			migrated = m
+			currentData = m
 			cfg = DefaultConfig()
-			err = json.Unmarshal(migrated, parsed)
+			cfg.Routes = nil
+			parsed = &configOnDisk{Config: &cfg}
+			err = json.Unmarshal(currentData, parsed)
 		}
 		if err != nil {
 			return invalid(fmt.Errorf("%w: migrate %s: %w", ErrInvalidConfig, path, err))
 		}
 	}
+	if !parsed.RulesMigrated {
+		var m []byte
+		var shouldPersist bool
+		m, shouldPersist, err = migrateLegacyRules(currentData)
+		if err == nil && m != nil {
+			if shouldPersist {
+				migrated = m
+			}
+			currentData = m
+			cfg = DefaultConfig()
+			cfg.Routes = nil
+			parsed = &configOnDisk{Config: &cfg}
+			err = json.Unmarshal(currentData, parsed)
+		}
+		if err != nil {
+			return invalid(fmt.Errorf("%w: migrate rules %s: %w", ErrInvalidConfig, path, err))
+		}
+	}
 	cfg.Providers = normalizeLegacyDeepSeekProviders(cfg.Providers)
+	cfg.InlineMinSeverity = normalizeLegacyInlineMinSeverity(cfg.InlineMinSeverity)
 	repos := cfg.Repos[:0]
 	for _, repo := range cfg.Repos {
 		if strings.TrimSpace(repo.Name) != "" {
+			repo.InlineMinSeverity = normalizeLegacyInlineMinSeverity(repo.InlineMinSeverity)
 			repos = append(repos, repo)
 		}
 	}
@@ -802,7 +964,8 @@ func saveConfig(cfg Config, revision string, previousAuthors []string) (string, 
 	if err != nil {
 		return "", err
 	}
-	data, err := encodeConfigData(configOnDisk{Config: &cfg, ModelSelectionsMigrated: true})
+	rulesMigrated := cfg.Watch.Who == "" && cfg.Watch.Authors == nil
+	data, err := encodeConfigData(configOnDisk{Config: &cfg, ModelSelectionsMigrated: true, RulesMigrated: rulesMigrated})
 	if err != nil {
 		return "", err
 	}
@@ -949,6 +1112,9 @@ func validateConfig(cfg Config) error {
 	if cfg.Concurrency < 0 {
 		return fmt.Errorf("invalid concurrency %d", cfg.Concurrency)
 	}
+	if cfg.WorkerConcurrency < 0 {
+		return fmt.Errorf("invalid worker_concurrency %d", cfg.WorkerConcurrency)
+	}
 	if cfg.ProcessPriority != "" && cfg.ProcessPriority != "low" && cfg.ProcessPriority != "normal" {
 		return fmt.Errorf("invalid process_priority %q (must be low or normal)", cfg.ProcessPriority)
 	}
@@ -964,14 +1130,13 @@ func validateConfig(cfg Config) error {
 	for i, repo := range cfg.Repos {
 		name := strings.TrimSpace(repo.Name)
 		rawMode := strings.ToLower(strings.TrimSpace(repo.WatchMode))
-		if rawMode != "" && rawMode != RepoWatchInherit && rawMode != RepoWatchInclude && rawMode != RepoWatchExclude {
-			return fmt.Errorf("repo %q has invalid watch_mode %q (must be inherit, include, or exclude)", repo.Name, repo.WatchMode)
+		if rawMode != "" && rawMode != RepoWatchInclude && rawMode != RepoWatchExclude {
+			return fmt.Errorf("repo %q has invalid watch_mode %q (must be include or exclude)", repo.Name, repo.WatchMode)
 		}
-		if repo.Watch && (rawMode == RepoWatchInherit || rawMode == RepoWatchExclude) {
+		if repo.Watch && rawMode == RepoWatchExclude {
 			return fmt.Errorf("repo %q cannot set watch=true with watch_mode=%q", repo.Name, rawMode)
 		}
-		mode := repo.EffectiveWatchMode()
-		if mode == RepoWatchInclude || mode == RepoWatchExclude {
+		if rawMode == RepoWatchInclude || rawMode == RepoWatchExclude || repo.Watch {
 			owner, rname, ok := strings.Cut(name, "/")
 			if !ok || owner == "" || rname == "" || strings.Contains(rname, "/") {
 				return fmt.Errorf("watched repo %q must use owner/repo format", repo.Name)
@@ -1010,6 +1175,12 @@ func validateConfig(cfg Config) error {
 		if name == "" && (repo.TokensPerDay > 0 || repo.AutoPost != nil) {
 			return fmt.Errorf("repos[%d]: tokens_per_day and auto_post require a GitHub owner/repo name", i)
 		}
+		if err := validateGeneratedGlobs(repo.GeneratedGlobs, fmt.Sprintf("repos[%d].generated_globs", i)); err != nil {
+			return err
+		}
+	}
+	if err := validateGeneratedGlobs(cfg.GeneratedGlobs, "generated_globs"); err != nil {
+		return err
 	}
 	if cfg.IdleTimeout != "" {
 		if d, err := time.ParseDuration(cfg.IdleTimeout); err != nil || d < 0 {
@@ -1059,6 +1230,26 @@ func validateConfig(cfg Config) error {
 		return err
 	}
 	return ValidateProviders(cfg.Providers)
+}
+
+func validateGeneratedGlobs(globs []string, field string) error {
+	for i, raw := range globs {
+		pat := strings.TrimSpace(raw)
+		if pat == "" {
+			return fmt.Errorf("%s[%d]: glob pattern must not be empty", field, i)
+		}
+		norm := strings.TrimPrefix(pathpkg.Clean(filepath.ToSlash(pat)), "./")
+		norm = strings.TrimPrefix(norm, "/")
+		for _, seg := range strings.Split(norm, "/") {
+			if seg == "**" {
+				continue
+			}
+			if _, err := pathpkg.Match(seg, ""); err != nil {
+				return fmt.Errorf("%s[%d]: invalid glob pattern %q: %w", field, i, raw, err)
+			}
+		}
+	}
+	return nil
 }
 
 type DoctorResult struct {
