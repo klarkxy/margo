@@ -236,7 +236,7 @@ func TestBatchRetryRequiresReadySelection(t *testing.T) {
 				if err := m.confirmBatch(t.Context()); err != nil {
 					t.Fatal(err)
 				}
-				if !ok || !button.Disabled || !v.HasText(m.Text("batch_verify")) || f.commits != 0 || m.batchSnapshot().Pending.BatchID != "" {
+				if !ok || !button.Disabled || !v.HasText(m.Text("batch_verify")) || !v.HasText(m.Text("batchVerifyOnly")) || !v.HasText(m.Text("batchCheckAgain")) || f.commits != 0 || m.batchSnapshot().Pending.BatchID != "" {
 					t.Fatalf("verify only: disabled=%v commits=%d", button.Disabled, f.commits)
 				}
 			})
@@ -322,9 +322,23 @@ func TestBatchRetryReasonsAndPartialReceipt(t *testing.T) {
 			v.Frame()
 			v.Frame()
 			button, ok := v.AccessByRole(ui.RoleButton, m.Text("batchConfirm"))
-			if !ok || !button.Disabled || !v.HasText(m.Text("batchLegacy")) {
+			if !ok || !button.Disabled || !v.HasText(m.Text("batchLegacy")) || !v.HasText(m.Text("batchCause")+": github_transient") {
 				t.Fatalf("skips-only preview %v", v.Texts())
 			}
+			if v.HasText(m.Text("batchPreview")) {
+				t.Fatal("advanced filters should be collapsed by default")
+			}
+			if err := v.Click(m.Text("batchAdvancedFilters")); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			if !v.HasText(m.Text("batchPreview")) || !v.HasText(m.Text("batchTransient")) {
+				t.Fatalf("advanced filter actions were not revealed: %q", v.Texts())
+			}
+			if err := v.Click(m.Text("batchAdvancedFilters")); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
 			for _, r := range reasons {
 				if !v.HasText(m.Text("batch_skipped") + " · " + m.Text("batch_"+r)) {
 					t.Errorf("missing reason %s", r)

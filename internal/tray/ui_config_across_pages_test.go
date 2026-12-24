@@ -136,6 +136,7 @@ func TestUIConfigAcrossPages(t *testing.T) {
 	m.SetConfigSubPage(ConfigSubModel)
 	view.Frame()
 	baselineSettle(t, m, view, func(*ui.Tester) bool { return m.providerStatusReady() })
+	clickAccessByName(t, view, m.Text("modelChangeDefault"))
 	clickTestFieldPlaceholder(t, view, "model-id")
 	view.Key(ui.Cmd, ui.KeyA)
 	view.Type("m2")
@@ -148,7 +149,7 @@ func TestUIConfigAcrossPages(t *testing.T) {
 	// Scheduling tab: raise concurrency.
 	m.SetConfigSubPage(ConfigSubPolling)
 	view.Frame()
-	click(fmt.Sprintf(m.Text("cfgPRCount"), "3"))
+	editLimit(t, view, m.Text("cfgConcurrency"), "3")
 	if m.cfgForm.Concurrency != "3" {
 		t.Fatalf("schedule edit was not staged: %q", m.cfgForm.Concurrency)
 	}
@@ -292,7 +293,7 @@ func TestUIConfigUndoLastChangeRestoresCleanState(t *testing.T) {
 		}
 		view.Frame()
 	}
-	click(fmt.Sprintf(m.Text("cfgPRCount"), "3"))
+	editLimit(t, view, m.Text("cfgConcurrency"), "3")
 	m.cfgForm.LogsKeepDays = "30"
 	m.stageConfigEdit()
 	view.Frame()
@@ -322,7 +323,7 @@ func TestUIConfigActionBarDoesNotCoverLastItem(t *testing.T) {
 			m.SetActivePage(PageConfig)
 			m.SetConfigSubPage(ConfigSubReview)
 			m.cfgForm.Concurrency = "3"
-			m.cfgForm.LogsKeepDays = "30"
+			m.cfgForm.MaxLines = "1000"
 			m.stageConfigEdit()
 			view := ui.NewTester(m.View, size.w, size.h)
 			view.Frame()
@@ -338,9 +339,9 @@ func TestUIConfigActionBarDoesNotCoverLastItem(t *testing.T) {
 			if pos, ok := view.Find(fmt.Sprintf(m.Text("cfgChangeCount"), 2)); ok && pos.Y-8 < barTop {
 				barTop = pos.Y - 8
 			}
-			// Scroll until the last review control (max_lines) sits above the bar.
+			// Scroll until the last review control’s custom editor sits above the bar.
 			for i := 0; i < 60; i++ {
-				if a, ok := fieldAccess(view, m.Text("cfgMaxLinesNone")); ok && a.Bounds.H > 0 &&
+				if a, ok := fieldAccess(view, m.Text("qMaxLines")); ok && a.Bounds.H > 0 &&
 					a.Bounds.Y >= 0 && a.Bounds.Y+a.Bounds.H <= barTop-2 {
 					return
 				}
@@ -587,6 +588,16 @@ func TestUIConfigLocateJumpsByFieldType(t *testing.T) {
 			}
 			if m.focusConfigKey != "" {
 				t.Fatalf("locate %s did not consume its one-shot focus: %q", tc.key, m.focusConfigKey)
+			}
+			modeLabel := map[string]string{"watch.job_timeout": "qJobTimeout", "logs.keep_days": "qKeepDays", "idle_timeout": "qIdleTimeout"}[tc.key]
+			if modeLabel != "" {
+				want := m.Text(modeLabel) + ": " + m.Text("limitFollowDefault")
+				for _, a := range view.AccessAll() {
+					if a.Role == ui.RoleButton && a.Name == want && a.Focused {
+						return
+					}
+				}
+				t.Fatalf("locate %s did not focus source %q", tc.key, want)
 			}
 			if tc.needsFocus && !focusedTextField(view) {
 				t.Fatalf("locate %s left no focused editor: %q", tc.key, view.Texts())
