@@ -106,6 +106,8 @@ func (m *Model) pendingConfigFields() []string {
 			draft.LimitPerDay = intToStr(m.cfgBase.Watch.Limits.PerDay)
 		case "watch.limits.tokens_per_day":
 			draft.LimitTokensPerDay = formatEditableTokenBudget(m.cfgBase.Watch.Limits.TokensPerDay)
+		case "watch.max_retries":
+			draft.WatchMaxRetries = optIntPtrToStr(m.cfgBase.Watch.MaxRetries)
 		case "logs.keep_days":
 			draft.LogsKeepDays = intToStr(m.cfgBase.Logs.KeepDays)
 		case "max_lines":

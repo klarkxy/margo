@@ -46,7 +46,7 @@
 
 | 触发来源 | `policy.ShouldAutoPost` | 默认产物 | 远端写入行为 | 异常与中断处理 |
 | --- | --- | --- | --- | --- |
-| 自动巡检（`watch`） | 仓库有效 `AutoPost` 开启、草稿完整、非未核验/暂停/受阻/取消且无挂起复查时为 `true` | 草稿 + 自动发布 | 派发前通过本地状态与读门控校验资格（`allow(nil)`），实际发布前再通过实时 `GetPR` 复核权限、状态与 head，确认一致后创建远端发布意图 | GitHub 读冷却/限流/关停时转入 `PublicationDeferred`，同账号恢复后重试；无权限或 head 变更记录 `skipped`；回执未知走 `reconcilePending` |
+| 自动巡检（`watch`） | 仓库有效 `AutoPost` 开启、非未核验/暂停/受阻/取消且无挂起复查时为 `true` | 草稿 + 自动发布 | 派发前通过本地状态与读门控校验资格（`allow(nil)`），实际发布前再通过实时 `GetPR` 复核权限、状态与 head，确认一致后创建远端发布意图 | GitHub 读冷却/限流/关停时转入 `PublicationDeferred`，同账号恢复后重试；无权限或 head 变更记录 `skipped`；回执未知走 `reconcilePending` |
 | 手动触发（`manual`） | 恒为 `false`（`ReasonManualRequest`） | 仅本地草稿 | 不自动写入远端，需用户在托盘或 CLI 显式发布 | 取消/新 head 中止当前尝试；重启后由 `Book.Request` 恢复并受启动节流 |
 | 批量重试（`batch_retry`） | 与 `watch` 一致（遵循有效 `AutoPost` 开关） | 草稿 + 自动发布（开启 `AutoPost` 时） | 有效 `AutoPost` 开启时自动发布，关闭时保留本地草稿 | 强制关闭 `Params.Fresh`；受 watch 配额、读冷却与 5s 节流约束；若目标 head 变更、已关闭、已成功、已取消或切账号则跳过并清理请求 |
 | 显式复查（`recheck`） | 复用 `ShouldAutoPost(..., TriggerWatch)` | 单条回复草稿 | 仅满足自动发布条件且原线程未关闭、未被整篇审查接管时在原线程回复一次 | 线程关闭或被接管时标记 `skipped` |

@@ -89,6 +89,14 @@ func TestGitHubReviewAndVerdictOmitInternalCoverageSummary(t *testing.T) {
 	if got := Verdict(partialDraft, nil); got != VerdictApproved {
 		t.Fatalf("Verdict(partialDraft) = %q, want %q", got, VerdictApproved)
 	}
+	failedCovDraft := partialDraft
+	failedCov := *partialDraft.Coverage
+	failedCov.Status = store.CoverageFailed
+	failedCov.CompletedFiles = 0
+	failedCovDraft.Coverage = &failedCov
+	if got := Verdict(failedCovDraft, nil); got != VerdictNeedsDecision {
+		t.Fatalf("Verdict(failedCovDraft) = %q, want %q", got, VerdictNeedsDecision)
+	}
 
 	body, _, _, _ := GitHubReview(partialDraft, nil, nil)
 	if !strings.Contains(body, "Review: approved") {

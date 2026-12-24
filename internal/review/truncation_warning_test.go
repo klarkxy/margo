@@ -616,4 +616,65 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 	if len(recovered.Findings) != 2 {
 		t.Fatalf("expected both clean and recovered findings, got %+v", recovered.Findings)
 	}
+
+	// Verify that when EVERY direction truncates on the final attempt (0 surviving directions),
+	// Run returns an error instead of producing a bogus 0-finding approved draft.
+	allTruncClient := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+		hasToolResult := false
+		isPlanner := false
+		isD1 := false
+		for _, m := range req.Messages {
+			for _, p := range m.Parts {
+				if p.ToolResult != nil || strings.Contains(p.Text, "close to the limit") {
+					hasToolResult = true
+				}
+				if strings.Contains(p.Text, "plan the review") {
+					isPlanner = true
+				}
+				if strings.Contains(p.Text, "review direction 1") {
+					isD1 = true
+				}
+			}
+		}
+		switch {
+		case isPlanner:
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":"ok"},"directions":[{"name":"only-dir","focus":"a.go","questions":["ok?"]}]}`},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		case isD1:
+			if !hasToolResult {
+				return []llm.Event{
+					{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "c1", Name: "read_file"}},
+					{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go"}`}},
+					{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+					{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950, Output: 20}},
+					{Kind: llm.EventDone, StopReason: "tool_use"},
+				}, nil
+			}
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: `{"findings":[]}`},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		default:
+			return []llm.Event{
+				{Kind: llm.EventTextDelta, Text: "Survey summary."},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "end_turn"},
+			}, nil
+		}
+	}}
+	if _, err := Run(context.Background(), Options{
+		Input:           input,
+		Client:          allTruncClient,
+		Model:           "fake",
+		Plan:            "survey",
+		Language:        "en",
+		ContextWindow:   1000,
+		RetryIncomplete: false,
+	}); err == nil {
+		t.Fatal("expected error when every direction truncated with zero surviving directions")
+	}
 }

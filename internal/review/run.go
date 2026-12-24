@@ -752,8 +752,16 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var failedAgents []string
 		var retryCauses []error
 		for _, outcome := range reviewers {
+			retryableDirectionErr := func(err error) bool {
+				switch classifyFailure(err) {
+				case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
+					return true
+				default:
+					return false
+				}
+			}
 			switch {
-			case outcome.err != nil && (opts.shouldRetryIncomplete(outcome.err) || (opts.RetryIncomplete && classifyFailure(outcome.err) == store.FailureTurnLimit)):
+			case outcome.err != nil && (opts.shouldRetryIncomplete(outcome.err) || (opts.RetryIncomplete && (retryableDirectionErr(outcome.err) || isTruncatedStop(outcome.stats)))):
 				failedAgents = append(failedAgents, outcome.agentName)
 				retryCauses = append(retryCauses, outcome.err)
 			case outcome.err == nil && opts.RetryIncomplete && isTruncatedStop(outcome.stats):
@@ -779,13 +787,21 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		anchorSet = opts.Input.Anchor
 	}
 	var candidates []finding.Candidate
+	var droppedCauses []error
+	droppedCount := 0
 	nextID := 1
 	for _, outcome := range reviewers {
 		// Once retries are exhausted, drop directions that still failed or hit
 		// budget/turn limits instead of mixing truncated output into the review.
 		if outcome.err != nil || isTruncatedStop(outcome.stats) {
-			if outcome.err == nil && outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
-				result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
+			droppedCount++
+			if outcome.err != nil {
+				droppedCauses = append(droppedCauses, outcome.err)
+			} else {
+				droppedCauses = append(droppedCauses, errors.New(truncationFailureReason(outcome.stats)))
+				if outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
+					result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
+				}
 			}
 			continue
 		}
@@ -795,6 +811,12 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			c.Group = outcome.group
 			candidates = append(candidates, c)
 		}
+	}
+	if len(reviewers) > 0 && droppedCount == len(reviewers) {
+		cause := errors.Join(droppedCauses...)
+		_ = manifestBuilder.SetRunFailure(classifyFailure(cause), cause.Error())
+		writeFailures()
+		return result, &everyReviewerFailedError{cause: cause}
 	}
 	_ = artifacts.WriteDebugJSON("candidates.json", candidates)
 	readCtx, cancelRead := context.WithTimeout(parent, 10*time.Second)
@@ -1252,7 +1274,7 @@ func runDirectionReviewersWithCheckpoint(
 		outcomes[i].group = k
 		outcomes[i].direction = directionLabel
 		if persistCheckpoints {
-			if saved, ok := cp.reviewerState(cpKey); ok {
+			if saved, ok := cp.reviewerState(cpKey); ok && !isTruncatedStop(saved.Report.Stats) {
 				outcomes[i].candidates = saved.Candidates
 				outcomes[i].stats = saved.Report.Stats
 				outcomes[i].reused = true
@@ -1342,6 +1364,16 @@ func runDirectionReviewersWithCheckpoint(
 				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: text}
 				errs[i] = err
 				outcomes[i].err = err
+				if persistCheckpoints {
+					switch classifyFailure(err) {
+					case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
+						cp.clearInProgressAgent(name)
+					default:
+						if isTruncatedStop(outcomes[i].stats) {
+							cp.clearInProgressAgent(name)
+						}
+					}
+				}
 			}
 			// Acquire launchGate BEFORE WorkerPool slot so waiting workers never hog pool slots.
 			var gateRelease func()
