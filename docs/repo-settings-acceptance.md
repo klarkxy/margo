@@ -12,6 +12,16 @@
 
 预览中的开放 PR 总数包含可能未通过初筛的 PR，不能直接当作待审数；写权限未知时，能否发布仍待确认；部分来源不可用时，预览可能只涵盖部分影响。
 
+### Walkthrough (English): Watch one external repository in the tray
+
+1. In **Repositories > Discovery**, check the owners you follow. If you sign in as `reviewer` and follow `team`, leave `outside` off the list.
+2. Open **Repository list > Add repository**. Enter `outside/project` and choose **Always watch**. In the repository details, select **Local draft only** before you apply changes. This choice survives changes to global auto-post and resets of review parameters.
+3. To check the effect of **Follow discovery**, select it and read the explanation below the selector. This repository would leave monitoring. Undo the pending edit before applying to keep **Always watch**.
+
+Under **Auto-review scope**, a PR must match both the account relationship and the author role. Even with **Any relationship**, the default roles exclude an external author with the `CONTRIBUTOR` role. Expanding the role list affects all watched repositories. A model preview in **Advanced · Exceptions** leaves screening rules unchanged.
+
+An open PR count in previews includes PRs that may fail screening, unknown write access leaves publishing unconfirmed, and if a source is unavailable the preview may cover only part of the change.
+
 ## 任务索引
 
 | 任务 | Issue | PR |
