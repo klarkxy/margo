@@ -24,4 +24,4 @@ Summarize in one sentence the immediate next step the reviewer was pursuing.
 2. Preserve important findings and conclusions from any prior `<previous_review_summary>` block if one appears in the history.
 3. Avoid repetition and omit any heading that has no relevant content.
 4. Keep the summary concise and factual; do not invent facts not present in the history.
-5. Output plain Markdown directly with no preamble and no outer code fence.
+5. Write the summary in English and output plain Markdown directly with no preamble and no outer code fence.
