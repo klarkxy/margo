@@ -203,7 +203,7 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 		if gerr != nil {
 			return grepResult{}, gerr
 		}
-		req := GrepRequest{Pattern: o.pattern, Glob: cleanGlob, IgnoreCase: o.ignoreCase, Context: o.context, Mode: o.mode}
+		req := GrepRequest{Pattern: o.pattern, Glob: cleanGlob, IgnoreCase: o.ignoreCase, Context: o.context, Mode: o.mode, ExcludePath: env.deniedPath}
 		if s, ok := b.(codefs.Searcher); ok {
 			matches, err = s.GrepBase(ctx, req)
 		} else {
@@ -217,7 +217,7 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 		if env.localDependencyGlob(o.glob) {
 			return env.queryDependencyGrep(ctx, o, notes)
 		}
-		req := GrepRequest{Pattern: o.pattern, Glob: o.glob, IgnoreCase: o.ignoreCase, Context: o.context, Mode: o.mode}
+		req := GrepRequest{Pattern: o.pattern, Glob: o.glob, IgnoreCase: o.ignoreCase, Context: o.context, Mode: o.mode, ExcludePath: env.deniedPath}
 		if s, ok := b.(codefs.Searcher); ok {
 			matches, err = s.Grep(ctx, req)
 		} else {

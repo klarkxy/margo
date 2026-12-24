@@ -20,6 +20,7 @@ type GrepRequest struct {
 	IgnoreCase    bool
 	Context       int
 	Mode          string
+	ExcludePath   func(string) bool
 }
 
 // GrepMatch represents one search result row (content line, context line,

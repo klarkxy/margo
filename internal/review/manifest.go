@@ -13,6 +13,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/repopath"
@@ -1025,10 +1026,11 @@ func classifyFailure(err error) store.FailureClass {
 	if err == nil {
 		return store.FailureUnknown
 	}
-	msg := strings.ToLower(err.Error())
-	if strings.HasPrefix(msg, "layerfs ") || strings.Contains(msg, ": layerfs ") {
+	var lfsErr *layerfs.Error
+	if errors.As(err, &lfsErr) {
 		return store.FailureInternal
 	}
+	msg := strings.ToLower(err.Error())
 	var idleErr *llm.StreamIdleError
 	if errors.Is(err, ErrReviewTimeout) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &idleErr) {
 		return store.FailureTimeout

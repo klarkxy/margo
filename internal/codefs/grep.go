@@ -61,6 +61,9 @@ func FallbackGrep(ctx context.Context, b Backend, base bool, req GrepRequest) ([
 		if p == "" {
 			continue
 		}
+		if req.ExcludePath != nil && req.ExcludePath(p) {
+			continue
+		}
 		if req.Glob != "" && !MatchGlobSegments(req.Glob, p) {
 			continue
 		}

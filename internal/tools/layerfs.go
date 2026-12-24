@@ -249,6 +249,9 @@ func (b *layerfsBackend) ReadHead(ctx context.Context, rel string) (FileBlob, er
 			blob, err = gt.gitBlob(ctx, gt.headSHA, rel, false)
 		} else {
 			blob, err = b.fallback.ReadHead(ctx, rel)
+			if err == nil && !blob.FromBase && dependencyPath(rel) && b.fallback != nil && !b.fallback.IsFrozen() {
+				blob.Local = true
+			}
 		}
 	}
 	if (errors.Is(err, os.ErrNotExist) || layerfs.IsCode(err, "NotFound")) && dependencyPath(rel) {
