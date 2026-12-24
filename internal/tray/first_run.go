@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	setupGuideMaxWidth   = 690
+	setupGuideMaxWidth   = 760
 	setupArtworkMinWidth = 900
 	setupArtworkWidth    = 120
 	setupArtworkHeight   = 111
@@ -361,6 +361,11 @@ func (m *Model) setupGuideStatusAndSteps(c *ui.Context, g *firstRunGuide) {
 					go m.StartService()
 				}
 			}
+		} else if g.warning == "setupReadFailed" {
+			ui.Text(c, m.Text("setupConfigHint")).FontSize(layoutMetaSize).TextColor(colors.TextMuted).FillWidth()
+			if uiButtonSmall(c, m.Text("navConfig"), btnPrimary).AlignSelf(ui.Start).Clicked() {
+				m.navigate(navSettings)
+			}
 		}
 		return
 	}
@@ -375,7 +380,12 @@ func (m *Model) setupGuideStatusAndSteps(c *ui.Context, g *firstRunGuide) {
 		case "setupStatePending":
 			stateColor = colors.Warning
 		}
-		ui.Column(c).Key(key).FillWidth().Gap(5).Children(func() {
+		active := primary == key
+		step := ui.Column(c).Key(key).FillWidth().Gap(6).Padding(8, 10)
+		if active {
+			step.Background(colors.AccentSoft).Radius(layoutGroupRadius)
+		}
+		step.Children(func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, m.Text(titleKey)).FontSize(13.5).Bold().TextColor(colors.Text).Grow(1).MinWidth(0)
 				ui.Text(c, m.Text(decision.state)).FontSize(12).TextColor(stateColor).Shrink(0)
@@ -385,7 +395,7 @@ func (m *Model) setupGuideStatusAndSteps(c *ui.Context, g *firstRunGuide) {
 			}
 			ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 				if !skipped {
-					actions(primary == key)
+					actions(active)
 				}
 				if decision.state == "setupStateDone" {
 					return
@@ -475,12 +485,15 @@ func (m *Model) setupGuideSurface(c *ui.Context, g *firstRunGuide) {
 				ui.Row(c).FillWidth().Gap(16).AlignItems(ui.Start).Children(func() {
 					ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(12).Children(func() {
 						ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, m.Text("setupTitle")).FontSize(18).Bold().TextColor(colors.Text).Grow(1).MinWidth(0)
+							ui.Text(c, m.Text("setupTitle")).FontSize(22).Bold().TextColor(colors.Text).Grow(1).MinWidth(0)
 							if uiButtonSmall(c, m.Text("setupHide"), btnSecondary).Clicked() {
 								m.hideSetupGuide()
 							}
 						})
 						ui.Text(c, m.Text("setupIntro")).FontSize(12).TextColor(colors.TextMuted).FillWidth()
+						if g.warning == "" {
+							ui.Text(c, m.setupProgressLabel(g)).FontSize(layoutMetaSize).TextColor(colors.TextMuted)
+						}
 						m.setupGuideStatusAndSteps(c, g)
 					})
 					if width >= setupArtworkMinWidth {
