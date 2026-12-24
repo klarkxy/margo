@@ -246,21 +246,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		applyMergeConflictOutcome(&result, opts.Input, opts.Language)
 	}
 	if err == nil && opts.Discussions.Incomplete() {
-		note := "Some requirement discussions could not be read. Acceptance criteria may be incomplete."
-		switch opts.Language {
-		case "zh":
-			note = "部分需求讨论读取失败，验收条件可能不完整。"
-		case "ja":
-			note = "要件の議論を一部取得できず、受け入れ条件が不完全な可能性があります。"
-		}
-		result.Assessment = finding.CloneAssessment(result.Assessment)
-		if result.Assessment == nil {
-			result.Assessment = &finding.Assessment{}
-		}
-		if result.Assessment.Verdict == "" || result.Assessment.Verdict == finding.AssessmentApproved {
-			result.Assessment.Verdict = finding.AssessmentNeedsDecision
-		}
-		result.Assessment.Summary = appendSummaryNote(result.Assessment.Summary, note)
+		result.Warnings = append(result.Warnings, "Some requirement discussions could not be read; acceptance criteria may be incomplete.")
 	}
 	if err == nil {
 		if sc := strictController(opts.Input); sc != nil {
@@ -618,10 +604,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 						err = nil
 						plannerFallback = true
 						result.Warnings = append(result.Warnings, "Review planner failed and fell back to a single general review direction; architectural direction assessment is unavailable.")
-						plannerAssessment = &finding.Assessment{
-							Verdict: finding.AssessmentNeedsDecision,
-							Summary: "Review planner failed and fell back to a single general review direction without architectural assessment.",
-						}
+						plannerAssessment = nil
 						directions = []Direction{{
 							Name:      "Full Change Review",
 							Focus:     "Review all modified files, edge cases, and interactions introduced by this change.",
@@ -768,9 +751,13 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var failedAgents []string
 		var retryCauses []error
 		for _, outcome := range reviewers {
-			if outcome.err != nil && opts.shouldRetryIncomplete(outcome.err) {
+			switch {
+			case outcome.err != nil && (opts.shouldRetryIncomplete(outcome.err) || (opts.RetryIncomplete && classifyFailure(outcome.err) == store.FailureTurnLimit)):
 				failedAgents = append(failedAgents, outcome.agentName)
 				retryCauses = append(retryCauses, outcome.err)
+			case outcome.err == nil && opts.RetryIncomplete && isTruncatedStop(outcome.stats):
+				failedAgents = append(failedAgents, outcome.agentName)
+				retryCauses = append(retryCauses, errors.New(truncationFailureReason(outcome.stats)))
 			}
 		}
 		if recheckErr != nil && opts.shouldRetryIncomplete(recheckErr) {
@@ -793,6 +780,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	var candidates []finding.Candidate
 	nextID := 1
 	for _, outcome := range reviewers {
+		// Once retries are exhausted, drop directions that still failed or hit
+		// budget/turn limits instead of mixing truncated output into the review.
+		if outcome.err != nil || isTruncatedStop(outcome.stats) {
+			continue
+		}
 		for _, c := range outcome.candidates {
 			c.ID = fmt.Sprintf("c%d", nextID)
 			nextID++
@@ -1445,7 +1437,7 @@ func runDirectionReviewersWithCheckpoint(
 			}
 			reports[i].Findings = len(found)
 			outcomes[i].candidates = found
-			if persistCheckpoints {
+			if persistCheckpoints && !isTruncatedStop(res.Stats) {
 				cp.recordReviewerDone(cpKey, name, found, nil, reports[i])
 			}
 		}()

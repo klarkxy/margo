@@ -3,7 +3,6 @@ package tray
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"testing"
 
@@ -13,21 +12,17 @@ import (
 )
 
 func TestNotificationPrefsDefaultsAndPersistence(t *testing.T) {
-	if defaultNotificationsEnabledForOS("windows") {
-		t.Fatal("windows should disable desktop notifications by default")
-	}
-	for _, goos := range []string{"darwin", "linux"} {
-		if !defaultNotificationsEnabledForOS(goos) {
-			t.Fatalf("%s should enable desktop notifications by default", goos)
+	for _, goos := range []string{"windows", "darwin", "linux"} {
+		if defaultNotificationsEnabledForOS(goos) {
+			t.Fatalf("%s should disable desktop notifications by default", goos)
 		}
 	}
 
 	var unset Prefs
-	if unset.notificationsEnabledForOS("windows") {
-		t.Fatal("unset prefs on windows should default to disabled")
-	}
-	if !unset.notificationsEnabledForOS("darwin") || !unset.notificationsEnabledForOS("linux") {
-		t.Fatal("unset prefs on non-windows should default to enabled")
+	for _, goos := range []string{"windows", "darwin", "linux"} {
+		if unset.notificationsEnabledForOS(goos) {
+			t.Fatalf("unset prefs on %s should default to disabled", goos)
+		}
 	}
 
 	on, off := true, false
@@ -48,8 +43,8 @@ func TestNotificationPrefsDefaultsAndPersistence(t *testing.T) {
 	if prefs.Notifications != nil {
 		t.Fatalf("missing prefs Notifications = %v, want nil", *prefs.Notifications)
 	}
-	if got, want := prefs.NotificationsEnabled(), runtime.GOOS != "windows"; got != want {
-		t.Fatalf("missing prefs NotificationsEnabled() = %v, want %v", got, want)
+	if prefs.NotificationsEnabled() {
+		t.Fatalf("missing prefs NotificationsEnabled() = true, want false")
 	}
 
 	if err := os.WriteFile(path, []byte(`{"theme":"dark"}`), 0o600); err != nil {

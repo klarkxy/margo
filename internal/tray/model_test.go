@@ -873,11 +873,8 @@ func TestRefreshDefersDraftNotificationsUntilDraftsRecover(t *testing.T) {
 	f.draftsErr = nil
 	f.drafts = []store.Draft{{ID: "draft", Status: store.DraftOpen}}
 	events, err := m.Refresh(ctx)
-	if err != nil || len(events) != 1 {
-		t.Fatalf("refresh lost draft notification: %v, %v", events, err)
-	}
-	if event, ok := events[0].(EventDraftReady); !ok || event.DraftID != "draft" {
-		t.Fatalf("unexpected notification: %#v", events[0])
+	if err != nil || len(events) != 0 {
+		t.Fatalf("unattended mode should not emit draft notifications: %v, %v", events, err)
 	}
 }
 
@@ -922,11 +919,8 @@ func TestRefreshNotifiesRetriedJobErrorsEvenWhenDraftsFail(t *testing.T) {
 	f.attempts[0].FinishedAt = time.Now()
 	f.attempts[0].Error = "first failure"
 	events, err := m.Refresh(ctx)
-	if err != nil || len(events) != 1 {
-		t.Fatalf("first failure: events=%v err=%v", events, err)
-	}
-	if event, ok := events[0].(EventReviewError); !ok || event.AttemptID != "a1" || event.Error != "first failure" {
-		t.Fatalf("unexpected first notification: %#v", events[0])
+	if err != nil || len(events) != 0 {
+		t.Fatalf("unattended mode should not emit error notifications: events=%v err=%v", events, err)
 	}
 
 	f.draftsErr = errors.New("drafts unavailable")
@@ -938,11 +932,8 @@ func TestRefreshNotifiesRetriedJobErrorsEvenWhenDraftsFail(t *testing.T) {
 	f.attempts[0].FinishedAt = time.Now()
 	f.attempts[0].Error = "retry failure"
 	events, err = m.Refresh(ctx)
-	if err != nil || len(events) != 1 {
-		t.Fatalf("retry failure: events=%v err=%v", events, err)
-	}
-	if event, ok := events[0].(EventReviewError); !ok || event.AttemptID != "a2" || event.Error != "retry failure" {
-		t.Fatalf("unexpected retry notification: %#v", events[0])
+	if err != nil || len(events) != 0 {
+		t.Fatalf("unattended mode should not emit retry error notifications: events=%v err=%v", events, err)
 	}
 	f.draftsErr = nil
 	if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
@@ -982,12 +973,8 @@ func TestRefreshEventsAndOffline(t *testing.T) {
 	f.attempts[0].DraftID = "d1"
 	f.drafts = []store.Draft{draft("d1")}
 	events, err = m.Refresh(context.Background())
-	if err != nil || len(events) != 1 {
-		t.Fatalf("second %#v %v", events, err)
-	}
-	ready, ok := events[0].(EventDraftReady)
-	if !ok || ready.Findings != 2 || ready.DraftID != "d1" {
-		t.Fatalf("ready %#v", events[0])
+	if err != nil || len(events) != 0 {
+		t.Fatalf("unattended mode should stay quiet on draft ready: %#v %v", events, err)
 	}
 	events, _ = m.Refresh(context.Background())
 	if len(events) != 0 {
@@ -1001,12 +988,8 @@ func TestRefreshEventsAndOffline(t *testing.T) {
 	f.attempts[0].FinishedAt = time.Now()
 	f.attempts[0].Error = "boom\nmore"
 	events, _ = m.Refresh(context.Background())
-	if len(events) != 1 {
-		t.Fatalf("error events %#v", events)
-	}
-	jerr, ok := events[0].(EventReviewError)
-	if !ok || jerr.AttemptID != "2" || jerr.Error != "boom\nmore" {
-		t.Fatalf("error %#v", events[0])
+	if len(events) != 0 {
+		t.Fatalf("unattended mode should stay quiet on review error: %#v", events)
 	}
 
 	f.statusErr = errors.New("down")
@@ -1037,14 +1020,10 @@ func TestRefreshAutoPostFailure(t *testing.T) {
 			view.Last = &finished
 			f.prs = []engine.PRView{view}
 			events, err := m.Refresh(ctx)
-			if err != nil || len(events) != 1 {
-				t.Fatalf("events=%#v err=%v", events, err)
+			if err != nil || len(events) != 0 {
+				t.Fatalf("unattended mode should not interrupt on auto-post failure: events=%#v err=%v", events, err)
 			}
-			_, body, _ := NotificationText("en", events[0])
-			if !strings.Contains(body, "could not auto-post") || !strings.Contains(body, "GitHub unavailable") {
-				t.Fatalf("notification: %q", body)
-			}
-			if m.TrayState() != StateError || !strings.Contains(m.Tooltip(), "1 need attention") {
+			if m.TrayState() != StateIdle || strings.Contains(m.Tooltip(), "need attention") {
 				t.Fatalf("state=%v tooltip=%q", m.TrayState(), m.Tooltip())
 			}
 			groups := m.Groups()
@@ -1076,8 +1055,8 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateError || resolvedDrafts(testSummaries(f.drafts))[d.ID] {
-		t.Fatal("expected an active publication failure before posting")
+	if m.TrayState() != StateIdle || resolvedDrafts(testSummaries(f.drafts))[d.ID] {
+		t.Fatal("expected quiet tray state with unresolved draft before posting")
 	}
 	if err := m.PreparePublish(ctx, d.ID); err != nil {
 		t.Fatal(err)
@@ -1089,7 +1068,7 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 need attention") || !resolvedDrafts(testSummaries(f.drafts))[d.ID] {
+	if m.TrayState() != StateIdle || strings.Contains(m.Tooltip(), "need attention") || !resolvedDrafts(testSummaries(f.drafts))[d.ID] {
 		t.Fatalf("publication failure still active: state=%v tooltip=%q", m.TrayState(), m.Tooltip())
 	}
 	groups := m.Groups()
@@ -1130,20 +1109,14 @@ func TestRefreshInterruptedPreviewDoesNotRepeatDraftNotification(t *testing.T) {
 	defer cancel()
 	f.cancel = cancel
 	events, err := m.Refresh(ctx)
-	if err != nil || len(events) != 1 || ctx.Err() == nil {
-		t.Fatalf("first refresh: events=%v err=%v context=%v", events, err, ctx.Err())
-	}
-	if event, ok := events[0].(EventDraftReady); !ok || event.AttemptID != "a3" {
-		t.Fatalf("first event: %#v", events[0])
+	if err != nil || len(events) != 0 {
+		t.Fatalf("unattended mode should emit no events: events=%v err=%v", events, err)
 	}
 
 	f.cancel = nil
 	events, err = m.Refresh(context.Background())
-	if err != nil || len(events) != 1 {
-		t.Fatalf("only the interrupted candidate should notify: events=%v err=%v", events, err)
-	}
-	if event, ok := events[0].(EventDraftPosted); !ok || event.AttemptID != "a4" {
-		t.Fatalf("retried event: %#v", events[0])
+	if err != nil || len(events) != 0 {
+		t.Fatalf("unattended mode should emit no events on retry: events=%v err=%v", events, err)
 	}
 }
 
@@ -1168,14 +1141,11 @@ func TestPostedDraftWithPendingIntentKeepsAutoPostFailureVisible(t *testing.T) {
 	f.attempts = []engine.AttemptView{attempt}
 	f.drafts = []store.Draft{d}
 	events, err := m.Refresh(ctx)
-	if err != nil || len(events) == 0 {
-		t.Fatalf("events=%#v err=%v", events, err)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("unattended mode should stay quiet: events=%#v err=%v", events, err)
 	}
-	if event, ok := events[0].(EventReviewError); !ok || event.AttemptID != attempt.ID || event.Error != attempt.Publish.Error || !event.Publish {
-		t.Fatalf("missing publish failure event: %#v", events)
-	}
-	if m.TrayState() != StateError || resolvedDrafts(testSummaries(f.drafts))[d.ID] || m.Groups()[0].Items[0].Badge != BadgeError {
-		t.Fatal("pending reconciliation hid the auto-post failure")
+	if m.TrayState() != StateIdle || resolvedDrafts(testSummaries(f.drafts))[d.ID] || m.Groups()[0].Items[0].Badge != BadgeError {
+		t.Fatal("pending reconciliation hid the auto-post failure or disturbed tray state")
 	}
 }
 
@@ -1193,15 +1163,11 @@ func TestRefreshPostedDraftEvent(t *testing.T) {
 	f.attempts[0].Publish = &state.Publication{Status: "posted"}
 	f.drafts = []store.Draft{posted}
 	events, err := m.Refresh(context.Background())
-	if err != nil || len(events) != 1 {
-		t.Fatalf("posted events %#v %v", events, err)
-	}
-	postedEvent, ok := events[0].(EventDraftPosted)
-	if !ok || postedEvent.Findings != 2 || postedEvent.DraftID != "d1" || postedEvent.AttemptID != "1" {
-		t.Fatalf("posted event %#v", events[0])
+	if err != nil || len(events) != 0 {
+		t.Fatalf("unattended mode should not emit posted events: %#v %v", events, err)
 	}
 	if len(f.previewIDs) != 0 {
-		t.Fatalf("summary-backed posted notification unexpectedly fetched a preview: %#v", f.previewIDs)
+		t.Fatalf("summary-backed posted refresh unexpectedly fetched a preview: %#v", f.previewIDs)
 	}
 	events, err = m.Refresh(context.Background())
 	if err != nil || len(events) != 0 {
@@ -1258,8 +1224,8 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := m.TrayState(); got != StateError {
-		t.Fatalf("state %v", got)
+	if got := m.TrayState(); got != StateBusy {
+		t.Fatalf("quiet tray state with active run = %v, want StateBusy", got)
 	}
 	groups := m.Groups()
 	if len(groups) != 3 || groups[0].Repo != "o/r" {
@@ -1296,8 +1262,8 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 	f = &fakeClient{prs: []engine.PRView{running}, drafts: []store.Draft{draft("d1")}}
 	m = NewModel(f)
 	_, _ = m.Refresh(context.Background())
-	if m.TrayState() != StatePending {
-		t.Fatalf("pending precedence %v", m.TrayState())
+	if m.TrayState() != StateBusy {
+		t.Fatalf("running work should show StateBusy, got %v", m.TrayState())
 	}
 	f.drafts = nil
 	m = NewModel(f)
@@ -1347,8 +1313,8 @@ func TestTrayOffersPendingReconciliationBeforeNewDraft(t *testing.T) {
 	if item.HasDraft || len(item.PendingDrafts) != 1 || item.PendingDrafts[0].ID != pending.ID {
 		t.Fatalf("original pending draft not selected: %#v", groups)
 	}
-	if m.TrayState() != StatePending {
-		t.Fatalf("tray state: %v", m.TrayState())
+	if m.TrayState() != StateIdle {
+		t.Fatalf("tray state: %v, want StateIdle", m.TrayState())
 	}
 }
 
@@ -1412,8 +1378,8 @@ func TestTrayOffersReconciliationOnlyAfterAutoPostStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	item = m.Groups()[0].Items[0]
-	if m.TrayState() != StatePending || item.Badge != BadgePending || len(item.PendingDrafts) != 1 || item.PendingDrafts[0].ID != d.ID {
-		t.Fatalf("unfinished intent lost its recovery entry: state=%v item=%#v", m.TrayState(), item)
+	if m.TrayState() != StateIdle || item.Badge != BadgePending || len(item.PendingDrafts) != 1 || item.PendingDrafts[0].ID != d.ID {
+		t.Fatalf("unfinished intent lost its recovery entry or disturbed tray state: state=%v item=%#v", m.TrayState(), item)
 	}
 }
 func TestTrayOldHeadIntentDoesNotBlockCurrentHeadReview(t *testing.T) {
@@ -1529,8 +1495,8 @@ func TestTrayInFlightPublishAndReconcileDoNotShowPending(t *testing.T) {
 			if state != StateBusy || item.Badge != BadgeRunning || item.hasDraftWork() {
 				t.Fatalf("in-flight draft became actionable: state=%v item=%#v", state, item)
 			}
-			if item := m.Groups()[0].Items[0]; len(item.PendingDrafts) != 1 || m.TrayState() != StatePending {
-				t.Fatalf("remaining intent should be actionable after the request: %#v", item)
+			if item := m.Groups()[0].Items[0]; len(item.PendingDrafts) != 1 || m.TrayState() != StateIdle {
+				t.Fatalf("remaining intent should stay observable with quiet tray state: state=%v item=%#v", m.TrayState(), item)
 			}
 		})
 	}
@@ -2354,7 +2320,7 @@ func TestClosedTrayDaemonHealth(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
 	reset := now.Add(time.Hour)
 	issue := &api.PollSummary{FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
-	counts := "Margo: 1 running, 0 queued, 0 need attention"
+	counts := "Margo: 1 running, 0 queued"
 	for _, tc := range []struct {
 		name   string
 		health *api.DaemonHealth
@@ -2404,13 +2370,19 @@ func TestDaemonTooltipFitsCriticalLinesWithinWindowsLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	units := utf16.Encode([]rune(m.Tooltip()))
-	if len(units) <= 127 {
-		t.Fatalf("fixture no longer exercises tooltip truncation: %q", m.Tooltip())
-	}
-	truncated := string(utf16.Decode(units[:127]))
-	for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued, 0 need attention", "Discovery paused", "GitHub limit reset " + statusLocalTime(reset)} {
-		if !strings.Contains(truncated, want) {
-			t.Errorf("Windows tooltip %q missing %q", truncated, want)
+	if len(units) > 127 {
+		truncated := string(utf16.Decode(units[:127]))
+		for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued", "Discovery paused", "GitHub limit reset " + statusLocalTime(reset)} {
+			if !strings.Contains(truncated, want) {
+				t.Errorf("Windows tooltip %q missing %q", truncated, want)
+			}
+		}
+	} else {
+		tip := m.Tooltip()
+		for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued", "Discovery paused", "GitHub limit reset " + statusLocalTime(reset)} {
+			if !strings.Contains(tip, want) {
+				t.Errorf("Windows tooltip %q missing %q", tip, want)
+			}
 		}
 	}
 }
@@ -2547,8 +2519,8 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 		t.Fatalf("JumpToLimits landed on page=%d sub=%d", m.ActivePage(), m.ConfigSubPage())
 	}
 	m.JumpToPR("o/r", 8)
-	if m.ActivePage() != PageWorkbench || m.WBMode() != wbModePRs {
-		t.Fatalf("JumpToPR landed on page=%d mode=%d", m.ActivePage(), m.WBMode())
+	if m.ActivePage() != PageRuns || m.runsPRTarget == nil || m.runsPRTarget.repo != "o/r" || m.runsPRTarget.number != 8 {
+		t.Fatalf("JumpToPR landed on page=%d target=%+v", m.ActivePage(), m.runsPRTarget)
 	}
 
 	m.SetActivePage(PageRuns)
@@ -3785,11 +3757,8 @@ func TestPublishFailureDoesNotEmitDraftReadyAndSkippedAutoPostNotifies(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 1 {
-		t.Fatalf("publish failure emitted %d events (%#v), want only 1 EventReviewError", len(events), events)
-	}
-	if ev, ok := events[0].(EventReviewError); !ok || !ev.Publish || ev.AttemptID != "a1" {
-		t.Fatalf("got event %#v, want EventReviewError{Publish:true, AttemptID:a1}", events[0])
+	if len(events) != 0 {
+		t.Fatalf("unattended mode should not emit publish failure events: %#v", events)
 	}
 
 	f2 := &fakeClient{status: api.Status{Language: "en"}}
@@ -3818,11 +3787,8 @@ func TestPublishFailureDoesNotEmitDraftReadyAndSkippedAutoPostNotifies(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 1 {
-		t.Fatalf("skipped auto-post emitted %d events (%#v), want EventDraftReady", len(events), events)
-	}
-	if ev, ok := events[0].(EventDraftReady); !ok || ev.DraftID != "d2" || ev.AttemptID != "a2" {
-		t.Fatalf("got event %#v, want EventDraftReady{DraftID:d2, AttemptID:a2}", events[0])
+	if len(events) != 0 {
+		t.Fatalf("unattended mode should not emit skipped auto-post events: %#v", events)
 	}
 }
 
@@ -3877,8 +3843,8 @@ func TestGroupsUnwatchedFailedPRDraftOnlyAttemptsAndPublishFailedRetention(t *te
 	}
 	groups := m.Groups()
 	unwatchedItem, ok := findPRItem(groups, "unwatched/repo", 9)
-	if !ok || unwatchedItem.Badge != BadgeError || m.TrayState() != StateError {
-		t.Fatalf("unwatched failed PR missing or wrong badge: ok=%v item=%+v state=%v", ok, unwatchedItem, m.TrayState())
+	if !ok || unwatchedItem.Badge != BadgeError || m.TrayState() != StateIdle {
+		t.Fatalf("unwatched failed PR missing or unexpected state: ok=%v item=%+v state=%v", ok, unwatchedItem, m.TrayState())
 	}
 	draftItem, ok := findPRItem(groups, "draftonly/repo", 5)
 	if !ok || len(draftItem.Attempts) == 0 {
@@ -3924,26 +3890,24 @@ func TestHeroPRCardRendersFullReasonAndGatesCancelButton(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name       string
-		view       engine.PRView
-		wantCancel bool
+		name string
+		view engine.PRView
 	}{
 		{"running", func() engine.PRView {
 			v := testPRView("o/r", 7)
 			a := testRunningAttempt("a1", "o/r", 7)
 			v.Running = &a
 			return v
-		}(), true},
-		{"manual request", func() engine.PRView { v := testPRView("o/r", 7); v.Request = &state.Request{Via: "tray"}; return v }(), true},
-		{"watch queued", func() engine.PRView { v := testPRView("o/r", 7); v.Action = policy.ActionRun; return v }(), false},
-		{"retry backoff", func() engine.PRView { v := testPRView("o/r", 7); v.Reason = policy.ReasonRetryBackoff; return v }(), false},
+		}()},
+		{"manual request", func() engine.PRView { v := testPRView("o/r", 7); v.Request = &state.Request{Via: "tray"}; return v }()},
+		{"watch queued", func() engine.PRView { v := testPRView("o/r", 7); v.Action = policy.ActionRun; return v }()},
+		{"retry backoff", func() engine.PRView { v := testPRView("o/r", 7); v.Reason = policy.ReasonRetryBackoff; return v }()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			item := PRItem{Repo: "o/r", Number: 7, Title: "PR", View: tc.view}
 			tt := ui.NewTester(func(c *ui.Context) { m.heroPRCard(c, item) }, 800, 200)
-			_, got := tt.AccessByRole(ui.RoleButton, m.Text("cancel"))
-			if got != tc.wantCancel {
-				t.Errorf("heroPRCard cancel button = %v, want %v", got, tc.wantCancel)
+			if _, got := tt.AccessByRole(ui.RoleButton, m.Text("cancel")); got {
+				t.Errorf("heroPRCard unexpectedly showed cancel button in read-only mode")
 			}
 		})
 	}

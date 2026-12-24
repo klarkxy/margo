@@ -161,12 +161,10 @@ func (m *Model) View(c *ui.Context) {
 			case PageConfig:
 				m.settingsPage(c)
 			default:
-				m.workbench(c, attempts, prs, allGroups, drafts, status.RepoAccess)
+				m.overviewPage(c, status, attempts, prs, allGroups, drafts, online, offlineLabel)
 			}
 			m.statusBar(c, status, attempts, online, offlineLabel, lastErr)
 			m.flushUnmountedCfgFields()
-			m.publishDialog(c)
-			m.discardDialog(c)
 			m.configConfirmDialog(c)
 		})
 	})
@@ -244,12 +242,11 @@ func (m *Model) compactNavRow(c *ui.Context, groups []RepoGroup, access []gh.Rep
 
 func (m *Model) primaryNav(c *ui.Context, groups []RepoGroup, access []gh.RepoAccess, activeRuns int, barHeight float32) {
 	colors := pal(c)
-	wbBadge := len(attentionItems(groups, access))
 	items := []struct {
 		label string
 		badge int
 	}{
-		{m.Text("navWorkbench"), wbBadge},
+		{m.Text("navWorkbench"), 0},
 		{m.Text("navRuns"), activeRuns},
 		{m.Text("navRepos"), 0},
 		{m.Text("subModel"), 0},

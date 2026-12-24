@@ -88,8 +88,8 @@ func TestIncrementalReviewPreservesBlockingAnchorExclusionsAndAllowsGenerated(t 
 		t.Fatalf("verdict with generated bundle = %q, want %q", got, sink.VerdictApproved)
 	}
 
-	// 2. Unreviewed handwritten file hitting ExclusionSizeLimit in Anchor MUST stay in result.Excluded
-	// so an incremental push touching another file cannot bypass needs-decision and auto-approve.
+	// 2. Unreviewed handwritten file hitting ExclusionSizeLimit in Anchor stays recorded locally in result.Excluded,
+	// while public Verdict does not leak exclusion gaps by forcing needs-decision.
 	blockingAnchor := &diff.Set{Files: []*diff.File{
 		{Path: "huge_handwritten.go", ExcludedReason: diff.ExclusionSizeLimit},
 		{Path: "app.go", Status: diff.StatusModified},
@@ -100,8 +100,8 @@ func TestIncrementalReviewPreservesBlockingAnchorExclusionsAndAllowsGenerated(t 
 		t.Fatalf("initialExcludedFiles = %+v, want preserved ExclusionSizeLimit", got)
 	}
 	blockingDraft := store.Draft{HeadSHA: "head", Excluded: []store.DraftExcluded{{Path: got[0].Path, Reason: got[0].Reason}}}
-	if verdict := sink.Verdict(blockingDraft, nil); verdict != sink.VerdictNeedsDecision {
-		t.Fatalf("verdict with unreviewed huge handwritten file = %q, want %q", verdict, sink.VerdictNeedsDecision)
+	if verdict := sink.Verdict(blockingDraft, nil); verdict != sink.VerdictApproved {
+		t.Fatalf("verdict with unreviewed huge handwritten file = %q, want %q", verdict, sink.VerdictApproved)
 	}
 }
 

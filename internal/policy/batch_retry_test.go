@@ -14,8 +14,10 @@ func TestBatchRetryLimits(t *testing.T) {
 	if d.Action != ActionRun || d.Head != "abc" || d.Params.Fresh || d.Trigger != TriggerBatchRetry {
 		t.Fatal(d)
 	}
-	if ok, _ := ShouldAutoPost(in, d.Trigger); ok {
-		t.Fatal("batch retry may publish")
+	watchIn := baseInput()
+	watchIn.AutoPost = true
+	if ok, reason := ShouldAutoPost(watchIn, d.Trigger); !ok {
+		t.Fatalf("batch retry should honor auto-post when eligible, got ok=%v reason=%q", ok, reason)
 	}
 	for _, tc := range []struct {
 		reason Reason

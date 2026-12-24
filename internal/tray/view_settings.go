@@ -1069,6 +1069,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 	row(func() {
 		m.limitTile(c, numericLimit{field: "concurrency", title: "cfgConcurrency", original: intToStr(m.cfgBase.Concurrency), fallback: strconv.Itoa(defaults.MaxJobs), unit: "PR", description: m.Text("cfgConcurrencyDesc")}, &m.cfgForm.Concurrency, nil)
 		m.limitTile(c, numericLimit{field: "watch.debounce", title: "qDebounce", original: m.cfgBase.Watch.Debounce, fallback: "5m", unit: durationUnits, description: m.Text("qDebounceDesc"), specialKey: "limitImmediately", specialValue: "0s"}, &m.cfgForm.WatchDebounce, nil)
+		m.limitTile(c, numericLimit{field: "watch.max_retries", title: "qMaxRetries", original: optIntPtrToStr(m.cfgBase.Watch.MaxRetries), fallback: strconv.Itoa(defaults.MaxRetries), unit: m.Text("limitRetriesUnit"), description: m.Text("qMaxRetriesDesc"), specialKey: "limitNoRetry", specialValue: "0"}, &m.cfgForm.WatchMaxRetries, nil)
 	})
 	ui.Text(c, m.Text("limitQuotaGroup")).FontSize(13).Bold().TextColor(colors.Text)
 	quota := func(field, title string, value *string, original, defaultValue int, usage quotaUsage) {

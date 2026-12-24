@@ -443,6 +443,11 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		Note: "watch.max_jobs is deprecated and ignored; concurrency now bounds concurrent reviews",
 	})
 	wadd("watch.job_timeout", watch.JobTimeout.String(), cfg.Watch.JobTimeout != "", cfg.Watch.JobTimeout)
+	maxRetriesExplicit := ""
+	if cfg.Watch.MaxRetries != nil {
+		maxRetriesExplicit = strconv.Itoa(*cfg.Watch.MaxRetries)
+	}
+	wadd("watch.max_retries", strconv.Itoa(watch.MaxRetries), cfg.Watch.MaxRetries != nil, maxRetriesExplicit)
 	waitExplicit := ""
 	if cfg.Watch.WaitForChecks != nil {
 		waitExplicit = fmt.Sprintf("%t", *cfg.Watch.WaitForChecks)

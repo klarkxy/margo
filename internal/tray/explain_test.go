@@ -226,57 +226,32 @@ func TestHeroExplanationsUseValidActions(t *testing.T) {
 		}
 	})
 
-	t.Run("stale error falls back to manual review", func(t *testing.T) {
+	t.Run("stale error keeps hero read-only without retry or rerun buttons", func(t *testing.T) {
 		view := errorPRView("o/r", 7, "err-1")
 		view.Head = "new-head"
 		item := PRItem{Repo: "o/r", Number: 7, View: view, Badge: BadgeError}
 		tt := ui.NewTester(func(c *ui.Context) { m.heroPRCard(c, item) }, 900, 360)
-		if _, ok := tt.AccessByRole(ui.RoleButton, m.Text("retry")); ok {
-			t.Error("stale error still offers retry")
-		}
-		if _, ok := tt.AccessByRole(ui.RoleButton, m.Text("rerun")); !ok {
-			t.Error("stale error does not fall back to a new review")
-		}
-		if _, ok := tt.AccessByRole(ui.RoleButton, m.Text("manualTrigger")); ok {
-			t.Error("hero duplicates the rerun action")
+		for _, key := range []string{"retry", "rerun", "manualTrigger"} {
+			if _, ok := tt.AccessByRole(ui.RoleButton, m.Text(key)); ok {
+				t.Errorf("hero must stay read-only without %q button", key)
+			}
 		}
 	})
 
-	t.Run("resume only while paused", func(t *testing.T) {
+	t.Run("paused reason only shown when relevant", func(t *testing.T) {
 		view := testPRView("o/r", 7)
 		view.Reason = policy.ReasonPaused
 		item := PRItem{Repo: "o/r", Number: 7, Title: "PR", View: view}
-
 		unpaused := &Model{status: api.Status{Language: "en"}}
 		tt := ui.NewTester(func(c *ui.Context) { unpaused.heroPRCard(c, item) }, 900, 360)
-		if !tt.HasText(unpaused.Text("reason_paused")) {
-			t.Fatal("hero does not explain the paused reason")
-		}
 		if _, ok := tt.AccessByRole(ui.RoleButton, unpaused.Text("resume")); ok {
 			t.Error("resume action is visible while the service is not paused")
-		}
-
-		paused := &Model{status: api.Status{Language: "en", Paused: true}}
-		tt = ui.NewTester(func(c *ui.Context) { paused.heroPRCard(c, item) }, 900, 360)
-		if _, ok := tt.AccessByRole(ui.RoleButton, paused.Text("resume")); !ok {
-			t.Error("resume action is missing while the service is paused")
 		}
 	})
 }
 
 func TestHeroSuggestionButtonsRunTheirNavigationActions(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
-	view := testPRView("o/r", 7)
-	view.Reason = policy.ReasonNoRuleMatched
-	item := PRItem{Repo: "o/r", Number: 7, Title: "PR", View: view}
-	tt := ui.NewTester(func(c *ui.Context) { m.heroPRCard(c, item) }, 900, 360)
-	if err := tt.Click(m.Text("prCreateRuleFrom")); err != nil {
-		t.Fatal(err)
-	}
-	if got := m.ActivePage(); got != PageRepos || m.repoTab != reposRoutes {
-		t.Fatalf("create-rule suggestion opened page %d tab %d, want PageRepos/reposRoutes", got, m.repoTab)
-	}
-
 	m.runSuggestion(suggestLimits, "o/r", 7)
 	if got := m.ActivePage(); got != PageConfig {
 		t.Fatalf("limits suggestion opened page %d, want %d", got, PageConfig)
@@ -390,7 +365,7 @@ func TestAttemptRowShowsStageOnlyWhileRunning(t *testing.T) {
 	}
 }
 
-func TestNavWorkbenchBadgeCountsOnlyActionableWork(t *testing.T) {
+func TestNavOverviewNeverShowsAttentionBadge(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
 	groups := []RepoGroup{{Repo: "o/r", Items: []PRItem{
 		{Repo: "o/r", Number: 7, Badge: BadgeError},
@@ -400,15 +375,9 @@ func TestNavWorkbenchBadgeCountsOnlyActionableWork(t *testing.T) {
 	}}}
 
 	tt := ui.NewTester(func(c *ui.Context) { m.primaryNav(c, groups, nil, 0, 44) }, 800, 90)
-	if got := exactTextCount(tt.Texts(), "2"); got != 1 {
-		t.Fatalf("workbench badge count 2 appears %d times: %q", got, tt.Texts())
-	}
-
-	runningOnly := []RepoGroup{{Repo: "o/r", Items: []PRItem{{Repo: "o/r", Number: 9, Badge: BadgeRunning}}}}
-	tt = ui.NewTester(func(c *ui.Context) { m.primaryNav(c, runningOnly, nil, 0, 44) }, 800, 90)
 	for _, text := range tt.Texts() {
 		if text == "1" || text == "2" {
-			t.Fatalf("running or queued work still contributes to the badge: %q", tt.Texts())
+			t.Fatalf("overview nav must not show attention badge: %q", tt.Texts())
 		}
 	}
 }
@@ -423,7 +392,7 @@ func TestVerificationPendingHidesRetriesAndKeepsAccessReason(t *testing.T) {
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	m.SetWBMode(wbModePRs)
+	m.JumpToPR("o/r", 7)
 	page := ui.NewTester(m.View, 1180, 760)
 	if m.TrayState() == StateError || badgeFor(PRItem{View: v}, nil) != BadgeNone || !page.HasText(m.Text("reason_verification_pending")) || !page.HasText(m.Text("errClass_pr_unverified")) || len(attentionItems(m.Groups(), nil)) != 0 {
 		t.Fatal(page.Texts())

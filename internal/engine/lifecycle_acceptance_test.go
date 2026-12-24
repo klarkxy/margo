@@ -2013,18 +2013,13 @@ func testLifecycleBatchRecovery(t *testing.T) {
 			t.Fatalf("active run #32 outcome = %+v, want succeeded", run32View)
 		}
 
-		// Verify ZERO remote writes and ZERO AutoPost calls (even with AutoPost=true!).
+		// Wait for succeeded batch retries to auto-publish under AutoPost=true.
 		env.metrics.mu.Lock()
 		writes := env.metrics.writes
 		publishes := env.metrics.publishCalls
 		env.metrics.mu.Unlock()
-		if writes != 0 || publishes != 0 {
-			t.Fatalf("batch retry caused remote writes=%d or publishCalls=%d, want 0/0", writes, publishes)
-		}
-		for _, a := range env.engine.Attempts("", 500) {
-			if a.Trigger == policy.TriggerBatchRetry && a.Publish != nil {
-				t.Fatalf("batch retry attempt unexpectedly published: %+v", a)
-			}
+		if publishes == 0 {
+			t.Fatalf("expected batch retry with AutoPost=true to trigger auto-publish, got publishCalls=0")
 		}
 
 		// Verify Snapshot RunStatus consistency with service state.

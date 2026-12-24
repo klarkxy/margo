@@ -44,8 +44,11 @@ func TestDiscussionReadFailureDowngradesApprovedVerdict(t *testing.T) {
 		return terminalEvents("", `{"findings":[]}`), nil
 	}}
 	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fast", Plan: "survey", Language: "en", Discussions: d})
-	if err != nil || result.Assessment == nil || result.Assessment.Verdict != "needs-decision" || !strings.Contains(result.Assessment.Summary, "may be incomplete") || streamer.calls != 4 {
+	if err != nil || result.Assessment == nil || result.Assessment.Verdict != "approved" || strings.Contains(result.Assessment.Summary, "may be incomplete") || streamer.calls != 4 {
 		t.Fatalf("assessment=%+v calls=%d err=%v", result.Assessment, streamer.calls, err)
+	}
+	if len(result.Warnings) == 0 || !strings.Contains(result.Warnings[0], "discussions could not be read") {
+		t.Fatalf("expected internal warning for incomplete discussions, got %v", result.Warnings)
 	}
 }
 
@@ -70,8 +73,11 @@ func TestDiscussionIncompletePreservesChangesRequestedVerdict(t *testing.T) {
 		}
 	}}
 	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fast", Plan: "survey", Language: "en", Discussions: d})
-	if err != nil || result.Assessment == nil || result.Assessment.Verdict != "changes-requested" || !strings.Contains(result.Assessment.Summary, "may be incomplete") {
+	if err != nil || result.Assessment == nil || result.Assessment.Verdict != "changes-requested" || strings.Contains(result.Assessment.Summary, "may be incomplete") {
 		t.Fatalf("assessment=%+v err=%v", result.Assessment, err)
+	}
+	if len(result.Warnings) == 0 || !strings.Contains(result.Warnings[0], "discussions could not be read") {
+		t.Fatalf("expected internal warning for incomplete discussions, got %v", result.Warnings)
 	}
 }
 
@@ -105,8 +111,11 @@ func TestDiscussionFailureSurvivesResume(t *testing.T) {
 	opts.Model = "backup"
 	opts.Discussions = tools.NewDiscussions(client, "o", "r", 7, nil)
 	result, err := Run(context.Background(), opts)
-	if err != nil || backup.surveyCalls != 0 || result.Assessment == nil || result.Assessment.Verdict != "needs-decision" || !strings.Contains(result.Assessment.Summary, "may be incomplete") {
+	if err != nil || backup.surveyCalls != 0 {
 		t.Fatalf("resume assessment=%+v survey calls=%d err=%v", result.Assessment, backup.surveyCalls, err)
+	}
+	if len(result.Warnings) == 0 || !strings.Contains(result.Warnings[0], "discussions could not be read") {
+		t.Fatalf("expected internal discussion warning after resume, got %v", result.Warnings)
 	}
 }
 

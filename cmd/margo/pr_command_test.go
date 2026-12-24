@@ -82,7 +82,7 @@ func (f fakePRDraftClient) Draft(context.Context, string) (store.Draft, string, 
 	return f.draft, f.preview, nil
 }
 
-func TestPrintPRResultDoesNotRepeatUnreviewedFilesFromPreview(t *testing.T) {
+func TestPrintPRResultOmitsInternalUnreviewedFilesFromPreview(t *testing.T) {
 	d := store.Draft{
 		ID:       "d1",
 		Owner:    "o",
@@ -107,8 +107,8 @@ func TestPrintPRResultDoesNotRepeatUnreviewedFilesFromPreview(t *testing.T) {
 			t.Fatalf("exit = %d", code)
 		}
 	})
-	if strings.Count(out, "slow.go") != 1 {
-		t.Fatalf("expected slow.go once in margo pr output (not duplicated by CoverageTerminal):\n%s", out)
+	if strings.Contains(out, "slow.go") || strings.Contains(out, "Coverage:") {
+		t.Fatalf("expected public PR preview to hide internal unreviewed/coverage info:\n%s", out)
 	}
 }
 

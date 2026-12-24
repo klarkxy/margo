@@ -42,7 +42,7 @@ func TestEngineRepoAutoPostOverrideEnablesWhenGlobalFalse(t *testing.T) {
 	h.advance(2 * time.Millisecond)
 
 	posted := map[string]bool{}
-	var onCompleteDraftID string
+	var onCompleteDraftID, onIncompleteDraftID string
 	for range 3 {
 		a := h.awaitStarted()
 		d := draftFor(a.PR.Owner, a.PR.Repo, a.PR.Number, a.Head)
@@ -54,20 +54,20 @@ func TestEngineRepoAutoPostOverrideEnablesWhenGlobalFalse(t *testing.T) {
 			onCompleteDraftID = v.DraftID
 		}
 		if a.PR.Repo == "on" && a.PR.Number == 2 {
-			if v.Publish == nil || v.Publish.Status != "skipped" || len(v.Publish.Warnings) == 0 {
-				t.Fatalf("incomplete draft on repo auto_post=true: publish = %+v, want skipped with warning", v.Publish)
-			}
+			onIncompleteDraftID = v.DraftID
 		}
 	}
 
-	select {
-	case id := <-h.publisher.posts:
-		posted[id] = true
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for auto-post on repo with auto_post=true")
+	for range 2 {
+		select {
+		case id := <-h.publisher.posts:
+			posted[id] = true
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for auto-post on repo with auto_post=true")
+		}
 	}
-	if !posted[onCompleteDraftID] {
-		t.Fatalf("posted drafts = %v, want %s", posted, onCompleteDraftID)
+	if !posted[onCompleteDraftID] || !posted[onIncompleteDraftID] {
+		t.Fatalf("posted drafts = %v, want %s and %s", posted, onCompleteDraftID, onIncompleteDraftID)
 	}
 	h.barrier()
 	select {
@@ -168,22 +168,27 @@ func TestRunnerPublisherAutoPostEnforcesPerRepoOverride(t *testing.T) {
 		t.Fatal("GitHub API should not be called when repo auto_post=false")
 	}
 
-	// 2. Global false + repo auto_post=true + incomplete draft -> passes repo gate and hits incomplete guard.
+	// 2. Global false + repo auto_post=true + incomplete draft -> passes repo gate and attempts auto-post
+	// (hits the 500 test server -> deferred), while o/off (inherits global false) stays skipped without calling GitHub.
 	cfgGlobalOffRepoOn := store.DefaultConfig()
 	cfgGlobalOffRepoOn.GitHub.User = "me"
 	cfgGlobalOffRepoOn.Watch.AutoPost = false
 	cfgGlobalOffRepoOn.Repos = []store.RepoConfig{{Name: "o/on", AutoPost: boolPtr(true)}}
 	pub.LoadForPost = func() (store.Config, error) { return cfgGlobalOffRepoOn, nil }
-	res := pub.AutoPost(context.Background(), onIncompleteID, nil)
-	if res.Status != "skipped" || len(res.Warnings) == 0 {
-		t.Fatalf("global=false repo=true incomplete AutoPost = %+v, want skipped with incomplete warning", res)
-	}
-	// Same config against o/off (inherits global false) -> skipped silently without warning.
+	// Same config against o/off (inherits global false) -> skipped silently without calling GitHub.
 	if res := pub.AutoPost(context.Background(), offID, nil); res.Status != "skipped" || len(res.Warnings) != 0 {
 		t.Fatalf("global=false repo=inherit AutoPost = %+v, want silent skipped", res)
 	}
+	if ghCalled {
+		t.Fatal("GitHub API should not be called when repo inherits global auto_post=false")
+	}
+	res := pub.AutoPost(context.Background(), onIncompleteID, nil)
+	if !ghCalled || res.Status == "skipped" {
+		t.Fatalf("global=false repo=true incomplete AutoPost = %+v (ghCalled=%v), want auto-post attempt", res, ghCalled)
+	}
 
 	// 3. No Book + global false + repo auto_post=true -> skipped defensively.
+	ghCalled = false
 	pubNoBook := RunnerPublisher{
 		GitHub:      ghClient,
 		Book:        nil,
@@ -193,7 +198,7 @@ func TestRunnerPublisherAutoPostEnforcesPerRepoOverride(t *testing.T) {
 		t.Fatalf("nil Book global=false AutoPost = %+v, want skipped", res)
 	}
 	if ghCalled {
-		t.Fatal("GitHub API should never have been called")
+		t.Fatal("GitHub API should never have been called when Book is nil")
 	}
 }
 

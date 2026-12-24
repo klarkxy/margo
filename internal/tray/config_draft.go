@@ -134,6 +134,7 @@ func (f configForm) changedFields(base store.Config) ([]string, error) {
 	add("watch.owners", !slices.Equal(a.Owners, b.Owners))
 	add("watch.debounce", a.Debounce != b.Debounce)
 	add("watch.job_timeout", a.JobTimeout != b.JobTimeout)
+	add("watch.max_retries", !reflect.DeepEqual(a.MaxRetries, b.MaxRetries))
 	add("watch.auto_post", a.AutoPost != b.AutoPost)
 	add("watch.wait_for_checks", !reflect.DeepEqual(a.WaitForChecks, b.WaitForChecks))
 	add("watch.limits.per_hour", a.Limits.PerHour != b.Limits.PerHour)

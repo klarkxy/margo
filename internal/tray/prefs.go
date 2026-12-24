@@ -19,8 +19,8 @@ func defaultNotificationsEnabled() bool {
 	return defaultNotificationsEnabledForOS(runtime.GOOS)
 }
 
-func defaultNotificationsEnabledForOS(goos string) bool {
-	return goos != "windows"
+func defaultNotificationsEnabledForOS(_ string) bool {
+	return false
 }
 
 func (p Prefs) NotificationsEnabled() bool {

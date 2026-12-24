@@ -228,6 +228,8 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		return text("qDebounce", b.WatchDebounce, &f.WatchDebounce)
 	case "watch.job_timeout":
 		return text("qJobTimeout", b.WatchTimeout, &f.WatchTimeout)
+	case "watch.max_retries":
+		return text("qMaxRetries", b.WatchMaxRetries, &f.WatchMaxRetries)
 	case "watch.limits.per_hour":
 		return text("quotaHour", b.LimitPerHour, &f.LimitPerHour)
 	case "watch.limits.per_day":

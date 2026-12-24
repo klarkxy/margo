@@ -497,10 +497,8 @@ func (m *Model) jobDetail(c *ui.Context, attempt engine.AttemptView, prs []engin
 					}
 				})
 				m.runDecision(c, pr, attempt)
-				m.jobPublishCheck(c, pr, attempt, data, groups)
 				m.jobLiveWorkers(c, attempt)
 				m.jobResult(c, attempt, data)
-				m.jobActions(c, attempt, repo, number, pr, groups)
 				m.jobRuntimePanel(c, attempt)
 				m.jobResources(c, attempt)
 				m.jobLogs(c, attempt)

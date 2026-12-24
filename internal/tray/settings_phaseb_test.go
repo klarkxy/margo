@@ -52,7 +52,7 @@ func TestSettingsTabOrderAndProfessionalLabels(t *testing.T) {
 	view.Frame()
 	texts := strings.Join(view.Texts(), " | ")
 	pos := 0
-	for _, label := range []string{"审查", "仓库", "模型", "用量", "设置", "审查默认值", "调度与额度", "发布", "通用"} {
+	for _, label := range []string{"概览", "运行", "仓库", "模型", "用量", "设置", "审查默认值", "调度与额度", "发布", "通用"} {
 		next := strings.Index(texts[pos:], label)
 		if next < 0 {
 			t.Fatalf("tab missing or out of order %q in %q", label, texts)
@@ -257,7 +257,7 @@ func TestChooseModelTrimsAndDoesNotAutoSaveDraft(t *testing.T) {
 	}
 }
 
-func TestWorkbenchEmptyHeroQuickActionsNavigate(t *testing.T) {
+func TestOverviewEmptyStateAndConfigNavigation(t *testing.T) {
 	cfg := store.DefaultConfig()
 	f := &fakeClient{status: api.Status{Language: "zh", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
 	m := NewModel(f)
@@ -266,23 +266,15 @@ func TestWorkbenchEmptyHeroQuickActionsNavigate(t *testing.T) {
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	m.setup.progress.Hidden = true // ordinary empty state after dismissing onboarding
 	view := ui.NewTester(m.View, 1180, 900)
-	if !view.HasText(m.Text("emptyHint")) {
-		t.Fatalf("empty workbench hint missing: %q", view.Texts())
+	if !view.HasText(m.Text("ovRecentEmpty")) {
+		t.Fatalf("empty overview hint missing: %q", view.Texts())
 	}
-	if err := view.Click(m.Text("customLinkToggle")); err != nil {
-		t.Fatalf("click manual review quick action: %v", err)
-	}
-	view.Frame()
-	if !m.enqueueAdvOpen {
-		t.Fatal("expected customLinkToggle to expand manual enqueue form")
-	}
-	if m.WBMode() != wbModeInbox {
-		t.Fatalf("WBMode = %d, want wbModeInbox (%d)", m.WBMode(), wbModeInbox)
+	if view.HasText(m.Text("customLinkToggle")) {
+		t.Fatalf("overview must not render manual review trigger: %q", view.Texts())
 	}
 	if err := view.Click(m.Text("subModel")); err != nil {
-		t.Fatalf("click model services quick action: %v", err)
+		t.Fatalf("click model services nav: %v", err)
 	}
 	if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubModel {
 		t.Fatalf("got page=%d sub=%d, want PageConfig/ConfigSubModel", m.ActivePage(), m.ConfigSubPage())

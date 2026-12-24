@@ -58,7 +58,11 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	retriesRemaining := max(0, policy.MaxRetries-a.Retry)
+	maxRetries := policy.MaxRetries
+	if watchSettings, err := store.ResolveWatch(cfg); err == nil {
+		maxRetries = policy.EffectiveMaxRetries(watchSettings)
+	}
+	retriesRemaining := max(0, maxRetries-a.Retry)
 	deps := runner.Deps{
 		Config:            cfg,
 		Ledger:            x.Book,
@@ -226,13 +230,6 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 			isReply = draft.Reply != nil
 			if !cfg.EffectiveAutoPost(draft.Owner+"/"+draft.Repo) && !cfg.HasAnyRouteAutoPostEnabled() {
 				return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
-			}
-			if draft.IsIncomplete() {
-				warn := incompleteAutoPostWarning(draftID)
-				if p.Logf != nil {
-					p.Logf("auto-post draft %s: %s", draftID, warn)
-				}
-				return state.Publication{Status: "skipped", Warnings: []string{warn}}
 			}
 		}
 	} else if !cfg.Watch.AutoPost {

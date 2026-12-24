@@ -46,11 +46,8 @@ func TestModelRunPreservesRefreshNotifications(t *testing.T) {
 	if err != nil {
 		t.Fatalf("poller refresh: %v", err)
 	}
-	if len(events) != 1 {
-		t.Fatalf("expected 1 buffered event, got %+v", events)
-	}
-	if _, ok := events[0].(EventDraftReady); !ok {
-		t.Fatalf("expected buffered EventDraftReady, got %+v", events)
+	if len(events) != 0 {
+		t.Fatalf("expected quiet refresh without interrupting events, got %+v", events)
 	}
 }
 
@@ -79,14 +76,8 @@ func TestModelRunInvokesOnEventsCallback(t *testing.T) {
 	m.Run(nil)
 	select {
 	case ev := <-gotEvents:
-		if len(ev) != 1 {
-			t.Fatalf("expected 1 event via OnEvents, got %+v", ev)
-		}
-		if _, ok := ev[0].(EventDraftReady); !ok {
-			t.Fatalf("expected EventDraftReady, got %+v", ev[0])
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for OnEvents")
+		t.Fatalf("expected quiet refresh with no OnEvents interrupt, got %+v", ev)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 

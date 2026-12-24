@@ -141,7 +141,7 @@ func TestDiscoveryVerificationDoesNotOfferRetry(t *testing.T) {
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	m.SetWBMode(wbModePRs)
+	m.JumpToPR("o/r", 7)
 	page := ui.NewTester(m.View, 1180, 760)
 	if m.Groups()[0].Items[0].Badge == BadgeManual || !page.HasText(m.Text("reason_verification_pending")) || !page.HasText(m.Text("errClass_pr_unverified")) || page.HasText(m.Text("errClass_internal")) || len(attentionItems(m.Groups(), nil)) > 0 {
 		t.Fatal(page.Texts())

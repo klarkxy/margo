@@ -61,8 +61,8 @@ func TestAttemptRowsMoveRetryFromPRDetailToQueue(t *testing.T) {
 		t.Error("PR detail attempt history still shows a retry button")
 	}
 	queueView := ui.NewTester(func(c *ui.Context) { m.queuePRCard(c, errPR, true, false) }, 640, 140)
-	if _, ok := queueView.AccessByRole(ui.RoleButton, m.Text("jobRetryShort")); !ok {
-		t.Error("queue card lost the retry button for a retryable error attempt")
+	if _, ok := queueView.AccessByRole(ui.RoleButton, m.Text("jobRetryShort")); ok {
+		t.Error("read-only queue card must not render inline retry button")
 	}
 	if canRetryAttempt(oldErr, errPR) {
 		t.Error("historical failed attempt should not be retryable")
@@ -90,7 +90,7 @@ func TestAttemptRowsMoveRetryFromPRDetailToQueue(t *testing.T) {
 	manualQueued.Request = &state.Request{Via: "tray"}
 	manualQueued.Current = &engine.RunStatus{State: "candidate"}
 	qManualView := ui.NewTester(func(c *ui.Context) { m.queuePRCard(c, manualQueued, false, false) }, 640, 120)
-	if _, ok := qManualView.AccessByRole(ui.RoleButton, m.Text("cancel")); !ok {
-		t.Error("manual-requested PR should show cancel button in queue")
+	if _, ok := qManualView.AccessByRole(ui.RoleButton, m.Text("cancel")); ok {
+		t.Error("read-only queue should not show cancel button")
 	}
 }

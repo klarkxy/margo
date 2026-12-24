@@ -102,9 +102,6 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 						for _, pending := range item.PendingDrafts {
 							feedback := m.publishFeedbackForDraft(pending)
 							ui.Row(c).Key("reconcile:" + pending.ID).Gap(8).AlignItems(ui.Center).Children(func() {
-								if uiButton(c, m.Text("reconcileDraft"), btnSecondary).Clicked() {
-									m.Run(m.publishPreviewAction(pending.ID, pending.PublishIntentID))
-								}
 								ui.Text(c, pending.ID).FontSize(12).TextColor(pal.TextDim)
 								m.reviewReceiptLink(c, feedback.ReviewID, feedback.HTMLURL)
 							})
@@ -142,9 +139,6 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 				})
 			})
 		})
-		if item.HasFullDraft && !showObject && m.historyDraft != item.Summary.ID {
-			m.draftActions(c, item)
-		}
 	})
 }
 
@@ -232,11 +226,6 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, fmt.Sprintf("%s#%d", item.Repo, item.Number)).FontSize(13).TextColor(colors.TextMuted)
 				ui.Spacer(c)
-				if prCanCancel(item.View) {
-					if uiButtonSmall(c, m.Text("cancel"), btnDanger).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, item.Repo, item.Number) })
-					}
-				}
 				if strings.HasPrefix(item.HTMLURL, "https://") || strings.HasPrefix(item.HTMLURL, "http://") {
 					ui.Link(c, m.Text("openGitHub"), item.HTMLURL).
 						FontSize(13).
@@ -305,21 +294,12 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 				})
 			}
 			closed := prIsClosed(item.View)
-			showRerunRow := !closed && !verifyingPR(item.View) && !item.hasCurrentHeadDraftWork() && item.View.Running == nil && !prQueuedOrRetrying(item.View)
 			if item.Badge == BadgeError && item.View.Last != nil {
-				m.explanationBlock(c, explainAttemptError(*item.View.Last), item.View, item.Repo, item.Number, true, showRerunRow)
-			} else if closed || verifyingPR(item.View) || showRerunRow {
+				m.explanationBlock(c, explainAttemptError(*item.View.Last), item.View, item.Repo, item.Number, true, true)
+			} else if closed || verifyingPR(item.View) {
 				if ex, ok := explainPR(item.View); ok {
-					m.explanationBlock(c, ex, item.View, item.Repo, item.Number, false, showRerunRow)
+					m.explanationBlock(c, ex, item.View, item.Repo, item.Number, false, true)
 				}
-			}
-
-			if showRerunRow {
-				label := "rerun"
-				if item.Badge == BadgeManual {
-					label = "manualTrigger"
-				}
-				m.manualActions(c, item, label)
 			}
 		})
 }
@@ -581,7 +561,7 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 		for _, f := range draft.Findings {
 			f := f
 			kept := isPostableKind(f.Kind) && !droppedSet[f.ID]
-			m.findingCardForDraft(c, draft, f, kept, true)
+			m.findingCardForDraft(c, draft, f, kept, false)
 		}
 
 		m.rechecksAndButtons(c, item)
@@ -1067,17 +1047,6 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 				}
 			})
 	}
-
-	if item.canRerunDraft() && item.hasCurrentHeadDraftWork() && item.View.Running == nil && !prQueuedOrRetrying(item.View) {
-		m.manualActions(c, item, "rerun")
-	}
-	// Keep destructive actions outside the publish and rerun action row.
-	ui.Row(c).FillWidth().Padding(8, 0, 0, 0).Children(func() {
-		ui.Spacer(c)
-		if uiButtonSmall(c, m.Text("discardDraft"), btnDanger).Disabled(m.isPostingDraft(draft.ID)).Clicked() {
-			m.requestDiscard(draft)
-		}
-	})
 }
 
 func (m *Model) draftActions(c *ui.Context, item PRItem) {

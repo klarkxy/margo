@@ -368,6 +368,8 @@ type WatchSettings struct {
 	Debounce      time.Duration
 	MaxJobs       int
 	JobTimeout    time.Duration
+	MaxRetries    int
+	MaxRetriesSet bool
 	WaitForChecks bool
 	FollowUp      bool
 	PerHour       int
@@ -376,6 +378,8 @@ type WatchSettings struct {
 	KeepDays      int
 	Logs          LogSettings
 }
+
+const DefaultWatchMaxRetries = 3
 
 func DefaultWatchAuthors() []string { return []string{"OWNER", "MEMBER", "COLLABORATOR"} }
 
@@ -392,6 +396,7 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 		Debounce:      5 * time.Minute,
 		MaxJobs:       defaultMaxJobs,
 		JobTimeout:    45 * time.Minute,
+		MaxRetries:    DefaultWatchMaxRetries,
 		WaitForChecks: true,
 		FollowUp:      true,
 		PerHour:       3,
@@ -442,6 +447,13 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 		if settings.JobTimeout, err = parseRunDuration(cfg.Watch.JobTimeout, "watch.job_timeout"); err != nil || settings.JobTimeout <= 0 {
 			return settings, fmt.Errorf("invalid watch.job_timeout %q", cfg.Watch.JobTimeout)
 		}
+	}
+	if cfg.Watch.MaxRetries != nil {
+		if *cfg.Watch.MaxRetries < 0 {
+			return settings, fmt.Errorf("invalid watch.max_retries %d", *cfg.Watch.MaxRetries)
+		}
+		settings.MaxRetries = *cfg.Watch.MaxRetries
+		settings.MaxRetriesSet = true
 	}
 	if cfg.Watch.Limits.PerHour != 0 {
 		if cfg.Watch.Limits.PerHour < 0 {

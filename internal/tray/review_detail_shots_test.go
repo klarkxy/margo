@@ -75,10 +75,9 @@ func TestWorkbenchShots04DetailStates(t *testing.T) {
 	run.Trigger = policy.TriggerManual
 	run.DraftID, run.Head = conflict.ID, conflict.HeadSHA
 	m := t04ShotFixture(t, []store.Draft{conflict}, []engine.AttemptView{run})
-	m.Select("klarkxy/margo", 154)
-	actions := fmt.Sprintf(m.Text("draftWillPublish"), 2, 2)
+	m.JumpToPR("klarkxy/margo", 154)
 	wantConflict := func(v *ui.Tester) bool {
-		return v.HasText(actions) && v.HasText(fmt.Sprintf(m.Text("verdictConflictApproved"), 2))
+		return v.HasText(fmt.Sprintf(m.Text("verdictConflictApproved"), 2))
 	}
 	render("review-conflict", m, 1180, 760, false, wantConflict)
 	render("review-conflict-compact", m, 480, 750, true, wantConflict)
@@ -91,9 +90,9 @@ func TestWorkbenchShots04DetailStates(t *testing.T) {
 	})
 	zero.Findings = nil
 	m = t04ShotFixture(t, []store.Draft{zero}, nil)
-	m.Select("klarkxy/margo", 155)
+	m.JumpToPR("klarkxy/margo", 155)
 	render("review-zero-findings", m, 1180, 760, false, func(v *ui.Tester) bool {
-		return v.HasText(fmt.Sprintf(m.Text("draftWillPublish"), 0, 0))
+		return v.HasText(m.Text("noIssuesFound"))
 	})
 
 	local := t04ShotDraft("t04-shot-local", 156, "feat: keep investigate findings local", &finding.Assessment{
@@ -104,9 +103,9 @@ func TestWorkbenchShots04DetailStates(t *testing.T) {
 		{ID: "timeout", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning, Path: "internal/api/client.go", StartLine: 77, EndLine: 80, Title: "确认慢速连接下的超时策略是否符合预期"},
 	}
 	m = t04ShotFixture(t, []store.Draft{local}, nil)
-	m.Select("klarkxy/margo", 156)
+	m.JumpToPR("klarkxy/margo", 156)
 	render("review-local-only", m, 1180, 760, false, func(v *ui.Tester) bool {
-		return v.HasText(fmt.Sprintf(m.Text("draftWillPublish"), 0, 0))
+		return v.HasText(m.Text("localOnly"))
 	})
 
 	unselected := t04ShotDraft("t04-shot-unselected", 157, "fix: record which findings stay selected", &finding.Assessment{
@@ -119,10 +118,8 @@ func TestWorkbenchShots04DetailStates(t *testing.T) {
 		{ID: "s", Kind: finding.KindSecurity, Severity: finding.SeverityCritical, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: "刷新失败时清空了上次可用的结果"},
 	}
 	m = t04ShotFixture(t, []store.Draft{unselected}, nil)
-	m.Select("klarkxy/margo", 157)
-	m.SetDropped(unselected.ID, "b", true)
-	m.SetDropped(unselected.ID, "s", true)
+	m.JumpToPR("klarkxy/margo", 157)
 	render("review-all-unselected", m, 1180, 760, false, func(v *ui.Tester) bool {
-		return v.HasText(fmt.Sprintf(m.Text("draftWillPublish"), 0, 2))
+		return v.HasText("切换仓库后，较早返回的请求可能覆盖当前草稿")
 	})
 }

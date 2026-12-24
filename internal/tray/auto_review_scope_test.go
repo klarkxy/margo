@@ -160,21 +160,20 @@ func TestPRListMatchedRuleAndCreateRuleFromPR(t *testing.T) {
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	m.SetActivePage(PageWorkbench)
-	m.SetWBMode(wbModePRs)
-	m.Select("Fei-Craft/DS-Bot", 99)
+	m.JumpToPR("Fei-Craft/DS-Bot", 99)
 	v := ui.NewTester(m.View, 1164, 751)
 	v.Frame()
 	texts := strings.Join(v.Texts(), " | ")
-	if !strings.Contains(texts, fmt.Sprintf(m.Text("prMatchedRuleSkip"), 1, "skip-bots")) {
-		t.Fatalf("PR list missing matched skip rule text: %s", texts)
-	}
 	if !strings.Contains(texts, m.Text("prNoRuleMatched")) {
-		t.Fatalf("PR list missing no_rule_matched text: %s", texts)
+		t.Fatalf("PR detail missing no_rule_matched text: %s", texts)
 	}
-	if err := v.Click(m.Text("prCreateRuleFrom")); err != nil {
-		t.Fatalf("click create rule from PR: %v", err)
+	m.JumpToPR("Fei-Craft/DS-Bot", 42)
+	v.Frame()
+	texts42 := strings.Join(v.Texts(), " | ")
+	if !strings.Contains(texts42, fmt.Sprintf(m.Text("prMatchedRuleSkip"), 1, "skip-bots")) {
+		t.Fatalf("PR detail missing matched skip rule text: %s", texts42)
 	}
+	m.createRuleFromPR("Fei-Craft/DS-Bot", "alice", "CONTRIBUTOR")
 	v.Frame()
 	if m.ActivePage() != PageRepos || m.repoTab != reposRoutes || !m.routeAddOpen {
 		t.Fatalf("create rule from PR did not open rules editor: page=%d tab=%d open=%v", m.ActivePage(), m.repoTab, m.routeAddOpen)

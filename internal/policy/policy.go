@@ -200,6 +200,19 @@ type Decision struct {
 const MaxRetries = 3
 const ChecksPendingLimit = 30 * time.Minute
 
+func EffectiveMaxRetries(settings store.WatchSettings) int {
+	if settings.MaxRetriesSet {
+		if settings.MaxRetries < 0 {
+			return 0
+		}
+		return settings.MaxRetries
+	}
+	if settings.MaxRetries > 0 {
+		return settings.MaxRetries
+	}
+	return MaxRetries
+}
+
 // CheckInterval keeps even an invalid/zero polling interval from busy-looping.
 func CheckInterval(interval time.Duration) time.Duration {
 	if interval <= 0 {
@@ -330,7 +343,7 @@ type seqAnalysis struct {
 	due          time.Time
 }
 
-func analyzeSequence(seq []AttemptSummary) seqAnalysis {
+func analyzeSequence(seq []AttemptSummary, maxRetries int) seqAnalysis {
 	if len(seq) == 0 {
 		return seqAnalysis{neutral: true}
 	}
@@ -343,7 +356,7 @@ func analyzeSequence(seq []AttemptSummary) seqAnalysis {
 		// open observation must not reset the same head/request's retry budget.
 		// too_large and refused are settled per head: the same head is not
 		// retried, and a new head is judged again.
-		if (Transient(last.ErrorClass) || last.ErrorClass == ErrClassUnverified) && last.Retry < MaxRetries {
+		if (Transient(last.ErrorClass) || last.ErrorClass == ErrClassUnverified) && last.Retry < maxRetries {
 			next := last.Retry + 1
 			return seqAnalysis{retryPending: true, nextRetry: next, due: last.FinishedAt.Add(Backoff(next))}
 		}
@@ -460,9 +473,10 @@ func Decide(in Input) Decision {
 		d.ClearRequest = true
 		in.Request = nil
 	}
+	maxRetries := EffectiveMaxRetries(in.Settings)
 	if in.Request != nil {
 		manualSeq := manualAttempts(in.Attempts, in.Request)
-		seq := analyzeSequence(manualSeq)
+		seq := analyzeSequence(manualSeq, maxRetries)
 		params := in.Request.Params
 		if len(manualSeq) > 0 {
 			params.Fresh = false
@@ -534,7 +548,7 @@ func Decide(in Input) Decision {
 	lowerHead := strings.ToLower(head)
 	onHead := attemptsOnHead(in.Attempts, head, false)
 	watched := attemptsOnHead(onHead, head, true)
-	headSeq, watchSeq := analyzeSequence(onHead), analyzeSequence(watched)
+	headSeq, watchSeq := analyzeSequence(onHead, maxRetries), analyzeSequence(watched, maxRetries)
 	var failedID string
 	if n := len(onHead); n > 0 {
 		last := onHead[n-1]
@@ -750,7 +764,7 @@ func quotaWait(starts []time.Time, now time.Time, window time.Duration, limit in
 }
 
 func ShouldAutoPost(in Input, trigger Trigger) (bool, Reason) {
-	if trigger != TriggerWatch {
+	if trigger != TriggerWatch && trigger != TriggerBatchRetry {
 		return false, ReasonManualRequest
 	}
 	if in.VerificationPending {
@@ -821,6 +835,15 @@ func ClassifyError(err error) ErrorClass {
 	}
 	if errors.Is(err, runner.ErrRefused) || errors.Is(err, runner.ErrUsage) {
 		return ErrClassRefused
+	}
+	var incompleteErr *review.IncompleteRetryableError
+	if errors.As(err, &incompleteErr) {
+		if incompleteErr.Cause != nil {
+			if c := ClassifyError(incompleteErr.Cause); c == ErrClassProviderQuota || Transient(c) {
+				return c
+			}
+		}
+		return ErrClassProviderTransient
 	}
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) {
