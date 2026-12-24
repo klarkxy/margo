@@ -138,7 +138,16 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 		}
 	}
 	ui.Text(c, r.Name).FillWidth().FontSize(16).Bold().TextColor(pal.Text).Tooltip(r.Name)
-	ui.Text(c, state+" · "+m.inventorySourceLabel(r)).FontSize(12).TextColor(pal.TextMuted)
+	ui.Text(c, state).FontSize(13).Bold().TextColor(pal.TextMuted)
+	width, _ := c.Size()
+	editExceptions := func() {
+		if uiButtonSmall(c, m.Text("pickerEditRoutes"), btnSecondary).Clicked() {
+			m.openRepoSettings(r.Name, reposRoutes)
+		}
+	}
+	if width < 480 {
+		ui.Row(c).FillWidth().Children(editExceptions)
+	}
 	warn := func(text string) { ui.Text(c, text).FontSize(12).TextColor(pal.Danger) }
 	if inv.Paused || inv.State == "paused" {
 		warn(m.Text("discoveryPaused"))
@@ -151,8 +160,8 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 	if writeLimited {
 		warn(m.Text("overviewWriteDenied"))
 	}
-	if r.ErrorCode != nil {
-		warn(m.discoveryReadError(*r.ErrorCode))
+	if !scanDenied(r) && r.ErrorCode != nil {
+		warn(m.scanStatusLabel(r))
 	}
 	fact := func(key, live, draft string) {
 		text := m.Text(key) + "   " + live
@@ -168,12 +177,14 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 			m.openRepoSettings(r.Name, reposRoutes)
 		}
 	})
-	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() { fact("overviewDestination", current.destination, after.destination) })
-		if uiButtonSmall(c, m.Text("pickerEditRoutes"), btnSecondary).Clicked() {
-			m.openRepoSettings(r.Name, reposRoutes)
-		}
-	})
+	if width < 480 {
+		fact("overviewDestination", current.destination, after.destination)
+	} else {
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Children(func() { fact("overviewDestination", current.destination, after.destination) })
+			editExceptions()
+		})
+	}
 	if !r.InScope && (r.Scan != "pending_discovery" || current.mode == store.RepoWatchExclude || r.ScopeReason == "explicit_exclude") {
 		ui.Text(c, m.Text("repoPostRetained")).FontSize(12).TextColor(pal.TextMuted)
 	}
@@ -182,7 +193,7 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 		if inv.Login != "" {
 			permission = fmt.Sprintf(m.Text("repoAccessOperations"), m.Text("repoAccess_"+orDefault(r.ReadPulls, "undetermined")), m.Text("repoAccess_"+orDefault(r.WriteReview, "undetermined")))
 			if current.autoPost && r.ReadPulls == "available" && !writeLimited && r.WriteReview != "available" {
-				permission = m.Text("repoPostUnknown")
+				permission += " · " + m.Text("repoPostUnknown")
 			}
 			permission = "@" + inv.Login + " · " + permission
 		}
@@ -201,21 +212,18 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 		ui.Text(c, m.Text("discoveryColOpen")+" — · "+label).FontSize(12).TextColor(pal.TextMuted)
 		return
 	}
-	status := m.scanStatusLabel(r)
-	if scanDenied(r) || !r.InScope {
-		status = m.discoveryLabel("not_attempted") + m.historicalOpenPRs(r)
-		if scanDenied(r) {
-			status = m.Text("discovery_blocked") + m.historicalOpenPRs(r)
-		}
+	openCount := m.openPRCountLabel(r)
+	if openCount == "—" && r.InScope && !scanDenied(r) {
+		openCount += " · " + m.scanStatusLabel(r)
 	}
 	key := "scan:" + store.RepoKey(r.Name)
 	open := m.IsExpanded(key)
 	ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-		ui.Text(c, m.Text("discoveryColOpen")+" "+m.openPRCountLabel(r)+" · "+status).FontSize(12).TextColor(pal.TextMuted)
+		ui.Text(c, m.Text("discoveryColOpen")+" "+openCount).FontSize(12).TextColor(pal.TextMuted)
 		if uiDisclosure(c, m.Text("overviewDiagnostics"), open).Clicked() {
 			m.SetExpanded(key, !open)
 		}
-		if issueRepo(r) && uiButtonSmall(c, m.Text("discoveryRefresh"), btnSecondary).Clicked() {
+		if r.InScope && !scanDenied(r) && (r.Scan == "failed" || r.Scan == "rate_limited" || r.Stale) && !inv.Paused && uiButtonSmall(c, m.Text("discoveryRefresh"), btnSecondary).Clicked() {
 			m.Run(m.rediscover)
 		}
 	})
