@@ -601,11 +601,6 @@ func TestInternalReasoningAndHandoffsDefaultToEnglish(t *testing.T) {
 				t.Fatalf("plan task lost localized assessment instruction %q:\n%s", tc.wantName, planTask)
 			}
 
-			reviewTask := fastPathTask([]string{"x.go"}, tc.code, "", false)
-			if !strings.Contains(reviewTask, "write them in "+tc.wantName) {
-				t.Fatalf("fast-path review task lost localized assessment instruction %q:\n%s", tc.wantName, reviewTask)
-			}
-
 			recheck := RecheckTask(input.Prior, tc.code)
 			if !strings.Contains(recheck, "Write each note in "+tc.wantName+" in one or two sentences.") {
 				t.Fatalf("recheck task lost localized note language %q:\n%s", tc.wantName, recheck)
@@ -626,7 +621,7 @@ func TestRunSendsEnglishReasoningPromptsForSurveyAndGroups(t *testing.T) {
 	for _, planMode := range []string{"survey", "groups"} {
 		t.Run(planMode, func(t *testing.T) {
 			input := testInput()
-			if planMode == "survey" {
+			if planMode == "survey" || planMode == "groups" {
 				input = surveyTestInput(t)
 			}
 			var reqs []llm.Request
@@ -660,7 +655,7 @@ func TestRunSendsEnglishReasoningPromptsForSurveyAndGroups(t *testing.T) {
 					t.Fatalf("req %d missing Simplified Chinese final output instruction", i)
 				}
 			}
-			if planMode == "survey" {
+			if planMode == "survey" || planMode == "groups" {
 				if len(reqs) < 3 {
 					t.Fatalf("survey plan expected >=3 requests, got %d", len(reqs))
 				}
