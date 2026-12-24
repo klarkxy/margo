@@ -22,9 +22,6 @@ func TestReasoningFirstDefaultOffIsByteIdentical(t *testing.T) {
 	if string(findingsSchemaFor(false)) != string(findingsSchema()) {
 		t.Fatal("findingsSchemaFor(false) diverged from default")
 	}
-	if string(assessedFindingsSchemaFor(false)) != string(assessedFindingsSchema()) {
-		t.Fatal("assessedFindingsSchemaFor(false) diverged from default")
-	}
 	if string(directionsSchemaFor(false)) != string(directionsSchema()) {
 		t.Fatal("directionsSchemaFor(false) diverged from default")
 	}
@@ -45,7 +42,6 @@ func TestReasoningFirstDefaultOffIsByteIdentical(t *testing.T) {
 func TestReasoningFirstOrderingAndL0L2CachePreservation(t *testing.T) {
 	input := testInput()
 	common := BuildCommon(input, "en")
-	paths := reviewedPaths(input)
 	dirs := []Direction{{Name: "d1", Focus: "f1", Questions: []string{"q1"}}}
 	prior := []source.PriorFinding{{Finding: findingForTest("f1")}}
 
@@ -54,12 +50,6 @@ func TestReasoningFirstOrderingAndL0L2CachePreservation(t *testing.T) {
 	if strings.Index(fs, `"scenario"`) >= strings.Index(fs, `"kind"`) ||
 		strings.Index(fs, `"evidence"`) >= strings.Index(fs, `"severity"`) {
 		t.Fatalf("reasoning-first findings schema must put scenario/evidence before kind/severity:\n%s", fs)
-	}
-
-	afs := string(assessedFindingsSchemaFor(true))
-	if strings.Index(afs, `"summary"`) >= strings.Index(afs, `"verdict"`) ||
-		strings.Index(afs, `"findings"`) >= strings.Index(afs, `"assessment"`) {
-		t.Fatalf("reasoning-first assessed schema must put findings and summary before verdict:\n%s", afs)
 	}
 
 	ds := string(directionsSchemaFor(true))
@@ -76,13 +66,6 @@ func TestReasoningFirstOrderingAndL0L2CachePreservation(t *testing.T) {
 	}
 
 	// Check task prompt JSON examples.
-	rTask := fastPathTask(paths, "en", "", true)
-	rJSON := rTask[strings.Index(rTask, "```json"):]
-	if strings.Index(rJSON, `"scenario"`) >= strings.Index(rJSON, `"kind"`) ||
-		strings.Index(rJSON, `"summary"`) >= strings.Index(rJSON, `"verdict"`) {
-		t.Fatalf("reasoning-first review task example wrong order:\n%s", rJSON)
-	}
-
 	dTask := directionTaskWithOptions(dirs, 1, "en", "", true)
 	dJSON := dTask[strings.Index(dTask, "```json"):]
 	if strings.Index(dJSON, `"scenario"`) >= strings.Index(dJSON, `"kind"`) {
@@ -110,8 +93,8 @@ func TestReasoningFirstOrderingAndL0L2CachePreservation(t *testing.T) {
 	}
 
 	// L0-L2 prefix stays 100% byte-identical between baseline and reasoning-first!
-	baseParts := initialParts(common, fastPathTask(paths, "en", "", false))
-	rfParts := initialParts(common, rTask)
+	baseParts := initialParts(common, DirectionTask(dirs, 1, "en"))
+	rfParts := initialParts(common, dTask)
 	if baseParts[0].Text != rfParts[0].Text || baseParts[1].Text != rfParts[1].Text {
 		t.Fatal("L1 or L2 changed when ReasoningFirst toggled")
 	}
@@ -128,23 +111,36 @@ func TestRunReasoningFirstParsesFindingsAndAssessment(t *testing.T) {
 		t.Fatal(err)
 	}
 	stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
-		task := req.Messages[0].Parts[2].Text
-		if strings.Index(task, `"scenario"`) >= strings.Index(task, `"kind"`) {
-			t.Errorf("expected reasoning-first task prompt, got:\n%s", task)
-		}
-		return terminalEvents("", `{
-			"findings": [{
-				"path": "x.go", "start_line": 1, "end_line": 1,
-				"title": "Reasoning first bug", "scenario": "Explained before verdict",
-				"evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "line 1"}],
-				"kind": "bug", "severity": "error"
-			}],
-			"assessment": {
-				"summary": "Summary before verdict",
-				"direction": "Fix line 1",
-				"verdict": "changes-requested"
+		lastParts := req.Messages[len(req.Messages)-1].Parts
+		task := lastParts[len(lastParts)-1].Text
+		switch {
+		case strings.Contains(task, "survey the change"):
+			return terminalEvents("", "1. Purpose\nCheck x.go.\n2. Facts\nx.go:1\n3. Open questions\nAny bug?")
+		case strings.Contains(task, "plan the review"):
+			if strings.Index(task, `"summary"`) >= strings.Index(task, `"verdict"`) {
+				t.Errorf("expected reasoning-first plan prompt, got:\n%s", task)
 			}
-		}`)
+			return terminalEvents("", `{
+				"directions": [{"name": "d1", "focus": "check x.go", "questions": ["bug?"]}],
+				"assessment": {
+					"summary": "Summary before verdict",
+					"direction": "Fix line 1",
+					"verdict": "changes-requested"
+				}
+			}`)
+		default:
+			if strings.Index(task, `"scenario"`) >= strings.Index(task, `"kind"`) {
+				t.Errorf("expected reasoning-first direction prompt, got:\n%s", task)
+			}
+			return terminalEvents("", `{
+				"findings": [{
+					"path": "x.go", "start_line": 1, "end_line": 1,
+					"title": "Reasoning first bug", "scenario": "Explained before verdict",
+					"evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "line 1"}],
+					"kind": "bug", "severity": "error"
+				}]
+			}`)
+		}
 	}}
 	res, err := Run(t.Context(), Options{
 		Input:       input,
@@ -182,22 +178,31 @@ func TestSearchCheckpointWiringMultiFileVsSingleFile(t *testing.T) {
 		}
 		var mu sync.Mutex
 		var reqs []llm.Request
-		turn := 0
+		reviewerTurn := 0
 		stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
-			mu.Lock()
-			turn++
-			cur := turn
-			reqs = append(reqs, req)
-			mu.Unlock()
-			if cur <= 2 {
-				return []llm.Event{
-					{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "r" + string(rune('0'+cur)), Name: "file_stats"}},
-					{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: `{"path":"` + files[0].Path + `"}`}},
-					{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
-					{Kind: llm.EventDone, StopReason: "tool_use"},
+			lastParts := req.Messages[len(req.Messages)-1].Parts
+			prompt := lastParts[len(lastParts)-1].Text
+			switch {
+			case strings.Contains(prompt, "survey the change"):
+				return terminalEvents("", "1. Purpose\nCheck files.\n2. Facts\nNone.\n3. Open questions\nCheck?")
+			case strings.Contains(prompt, "plan the review"):
+				return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"directions":[{"name":"d1","focus":"check","questions":["ok?"]}]}`)
+			default:
+				mu.Lock()
+				reviewerTurn++
+				cur := reviewerTurn
+				reqs = append(reqs, req)
+				mu.Unlock()
+				if cur <= 2 {
+					return []llm.Event{
+						{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "r" + string(rune('0'+cur)), Name: "file_stats"}},
+						{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: `{"path":"` + files[0].Path + `"}`}},
+						{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
+						{Kind: llm.EventDone, StopReason: "tool_use"},
+					}
 				}
+				return terminalEvents("", `{"findings":[]}`)
 			}
-			return terminalEvents("", `{"findings":[],"assessment":{"verdict":"approved","summary":"ok","direction":""}}`)
 		}}
 		res, err := Run(t.Context(), Options{
 			Input:       input,
@@ -217,7 +222,7 @@ func TestSearchCheckpointWiringMultiFileVsSingleFile(t *testing.T) {
 
 	t.Run("single file stays off", func(t *testing.T) {
 		res, reqs := runWithFiles(t, []*diff.File{f1})
-		if len(res.Agents) != 1 || res.Agents[0].Stats.SearchCheckpointFired {
+		if len(res.Agents) != 3 || res.Agents[2].Stats.SearchCheckpointFired {
 			t.Fatalf("single-file review should not fire search checkpoint: %+v", res.Agents)
 		}
 		for _, req := range reqs {
@@ -233,7 +238,7 @@ func TestSearchCheckpointWiringMultiFileVsSingleFile(t *testing.T) {
 
 	t.Run("multi file fires once and keeps L0-L2 prefix identical", func(t *testing.T) {
 		res, reqs := runWithFiles(t, []*diff.File{f1, f2})
-		if len(res.Agents) != 1 || !res.Agents[0].Stats.SearchCheckpointFired {
+		if len(res.Agents) != 3 || !res.Agents[2].Stats.SearchCheckpointFired {
 			t.Fatalf("multi-file review should fire search checkpoint: %+v", res.Agents)
 		}
 		if len(reqs) != 3 {
@@ -252,8 +257,8 @@ func TestCheckpointIdentityDistinguishesExperiments(t *testing.T) {
 	in := testInput()
 	common := BuildCommon(in, "en")
 
-	base := ComputeInputFingerprint(common, Options{Input: in, Language: "en", Plan: "survey"}, false)
-	explicitZero := ComputeInputFingerprint(common, Options{Input: in, Language: "en", Plan: "survey", Experiments: Experiments{}}, false)
+	base := ComputeInputFingerprint(common, Options{Input: in, Language: "en", Plan: "survey"})
+	explicitZero := ComputeInputFingerprint(common, Options{Input: in, Language: "en", Plan: "survey", Experiments: Experiments{}})
 	if base != explicitZero {
 		t.Fatal("zero-value Experiments must not change default checkpoint identity")
 	}
@@ -265,7 +270,7 @@ func TestCheckpointIdentityDistinguishesExperiments(t *testing.T) {
 	}
 	seen := map[string]bool{base: true}
 	for _, exp := range variants {
-		key := ComputeInputFingerprint(common, Options{Input: in, Language: "en", Plan: "survey", Experiments: exp}, false)
+		key := ComputeInputFingerprint(common, Options{Input: in, Language: "en", Plan: "survey", Experiments: exp})
 		if seen[key] {
 			t.Fatalf("experiment %+v collided with another checkpoint identity", exp)
 		}

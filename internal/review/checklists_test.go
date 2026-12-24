@@ -470,9 +470,6 @@ func TestTaskTemplatesRenderChecklistsWithoutUnrenderedPlaceholders(t *testing.T
 			{Path: "db/001.sql", Status: diff.StatusAdded, Added: 3},
 		}},
 	}
-	snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
-	paths := reviewedPaths(input)
-	revTask := fastPathTask(paths, "en", snap.RenderReviewSection(paths), false)
 	survTask := SurveyTask(input, "en")
 	dirTask := DirectionTaskForInput(input, []Direction{{
 		Name:      "SQL locks",
@@ -481,7 +478,6 @@ func TestTaskTemplatesRenderChecklistsWithoutUnrenderedPlaceholders(t *testing.T
 	}}, 1, "en")
 
 	for name, task := range map[string]string{
-		"review":    revTask,
 		"survey":    survTask,
 		"direction": dirTask,
 	} {
@@ -503,7 +499,7 @@ func TestCheckpointIdentityReflectsChecklistOverrides(t *testing.T) {
 	optsB := Options{Input: baseInput, Language: "en", Plan: "survey", DisableBuiltInChecklists: true}
 
 	common := BuildCommon(baseInput, "en")
-	if ComputeInputFingerprint(common, optsA, false) == ComputeInputFingerprint(common, optsB, false) {
+	if ComputeInputFingerprint(common, optsA) == ComputeInputFingerprint(common, optsB) {
 		t.Fatal("toggling DisableBuiltInChecklists must change checkpoint fingerprint")
 	}
 }
