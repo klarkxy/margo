@@ -45,6 +45,7 @@ func (m *Model) limitTile(c *ui.Context, spec numericLimit, value *string, feedb
 		defaultKey = "limitFollowDefault"
 	}
 	pick := func(raw string) {
+		m.SetExpanded("limit-custom:"+spec.field, false)
 		*value = raw
 		if spec.specialValue != "" && choiceValuesEqual(spec.specialValue, raw) && choiceValuesEqual(raw, spec.original) {
 			*value = spec.original
@@ -55,9 +56,13 @@ func (m *Model) limitTile(c *ui.Context, spec numericLimit, value *string, feedb
 	ui.Column(c).Key("limit:"+spec.field).Grow(1).MinWidth(210).Padding(12, 14, 12, 14).Gap(8).
 		Draw(func(p *ui.Painter, r ui.Rect) { drawPanel(p, r, colors.Surface, colors.Border) }).Children(func() {
 		ui.Text(c, label).FontSize(12).Bold().TextColor(colors.TextMuted)
-		inherited := strings.TrimSpace(*value) == "" && !m.cfgForm.emptyLimits[spec.field]
-		special := !inherited && spec.specialValue != "" && choiceValuesEqual(*value, spec.specialValue)
-		custom := !inherited && !special
+		editing := m.IsExpanded("limit-custom:" + spec.field)
+		inherited := !editing && strings.TrimSpace(*value) == "" && !m.cfgForm.emptyLimits[spec.field]
+		special := !editing && !inherited && spec.specialValue != "" && choiceValuesEqual(*value, spec.specialValue)
+		if spec.field == "timeout" && !editing && choiceValuesEqual(*value, "0s") {
+			inherited = true
+		}
+		custom := editing || (!inherited && !special)
 		ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
 			button := func(key string, selected bool) ui.Element {
 				text := m.Text(key)
@@ -83,9 +88,11 @@ func (m *Model) limitTile(c *ui.Context, spec numericLimit, value *string, feedb
 					seed = spec.fallback
 				}
 				*value = seed
-				m.setEmptyLimit(spec.field, seed == "")
+				m.SetExpanded("limit-custom:"+spec.field, true)
 				m.focusConfigKey = spec.field
-				m.stageConfigEdit()
+				if seed != "" {
+					m.stageConfigEdit()
+				}
 			}
 		})
 		if custom {
@@ -93,6 +100,7 @@ func (m *Model) limitTile(c *ui.Context, spec numericLimit, value *string, feedb
 				input := uiField(c, "", value, m.Text("limitRequired")).Label(label)
 				m.focusConfigEditor(spec.field, input)
 				if input.Changed() {
+					m.SetExpanded("limit-custom:"+spec.field, true)
 					m.setEmptyLimit(spec.field, strings.TrimSpace(*value) == "")
 					m.stageConfigEdit()
 				}

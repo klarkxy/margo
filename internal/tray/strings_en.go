@@ -43,6 +43,7 @@ var stringsEN = map[string]string{
 	"discovery_not_applicable":     "Not scanned",
 	"discovery_blocked":            "Access blocked",
 	"discovery_rate_limited":       "Rate limited",
+	"discovery_cooldown":            "Service cooldown; retrying later",
 	"discovery_wait":               "Waiting",
 	"discovery_run":                "Ready to run",
 	"discovery_idle":               "No action scheduled",

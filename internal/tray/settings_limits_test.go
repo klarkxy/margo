@@ -252,7 +252,7 @@ func TestTimeoutDefaultRestoresInheritanceAfterEmptyInput(t *testing.T) {
 	if !m.cfgForm.emptyLimits["timeout"] {
 		t.Fatal("clearing text was treated as reset")
 	}
-	chooseLimit(t, v, m.Text("cfgTimeout"), m.Text("limitFollowDefault"))
+	chooseLimit(t, v, m.Text("cfgTimeout"), m.Text("cfgTimeoutNone"))
 	v.Frame()
 	checkDraftFields(t, m)
 	if m.cfgForm.Timeout != "" || client.saveCalls != 0 {
