@@ -1,292 +1,50 @@
 # Margo
 
 <p align="center">
-  <img src="docs/assets/margo.png" alt="Margo, drawn in crayon: a girl with purple eyes in a checkered top hat with flowers, smiling with her chin on her gloved hands" width="360">
+  <img src="docs/assets/margo.png" alt="Margo, drawn in crayon, wearing a checkered hat with flowers" width="300">
 </p>
 
-<p align="center"><em>Margo has notes.</em></p>
+[简体中文](docs/README.zh-CN.md) · [日本語](docs/README.ja.md)
 
-[简体中文](docs/README.zh-CN.md) | [Docs Index](docs/README.md)
+Margo is a local-first code review agent for Git diffs and GitHub pull requests. Use the desktop app to run reviews, inspect evidence-backed findings and coverage, and decide what to post. The [CLI](docs/guide.md#cli-for-agents-and-scripts) is a fully supported interface for agents, scripts, and reviewing local changes.
 
-Margo is a local-first code review agent for git diffs and GitHub pull requests. It inspects repositories with read-only tools and outputs terminal text, JSON, Markdown, or local GitHub review drafts, pairing evidence-gated inline findings with a concrete verification summary and architectural `## Direction assessment` (`approved`, `needs-decision`, or `changes-requested`). Unverified hypotheses stay local as `investigate` entries and are never posted to GitHub.
+## Get started on the desktop
 
-## Install
+You need Git on `PATH` and a Go toolchain matching [go.mod](go.mod) to build from source. On Linux, the desktop app needs a graphical session and GTK 3; for a tray icon, install an AppIndicator library such as `libayatana-appindicator3-1` on Debian/Ubuntu.
 
-Requirements:
+**Windows (PowerShell)**
 
-- `git` on `PATH`
-- Go toolchain matching `go.mod` (no C compiler required)
-- An API key for an `openai-chat`, `openai-responses`, or `anthropic` provider
+```powershell
+git clone https://github.com/klarkxy/margo.git
+cd margo
+go build -ldflags=-H=windowsgui -o margo-tray.exe ./cmd/margo-tray
+.\margo-tray.exe
+```
 
-Install the CLI:
+**macOS and Linux (POSIX shell)**
 
 ```sh
-go install github.com/klarkxy/margo/cmd/margo@latest
+git clone https://github.com/klarkxy/margo.git
+cd margo
+go build -o margo-tray ./cmd/margo-tray
+./margo-tray
 ```
 
-Optional desktop tray app (`margo-tray` starts and talks to its own background service; build CLI and tray from the same revision):
+Already cloned Margo? Run the last two commands from the checkout. The tray starts or connects to the local service; choose **Open Margo** from its tray menu if the window is hidden.
 
-```sh
-# Windows
-go install -ldflags=-H=windowsgui github.com/klarkxy/margo/cmd/margo-tray@latest
+## Run your first PR review
 
-# macOS and Linux
-go install github.com/klarkxy/margo/cmd/margo-tray@latest
-```
+1. **Connect a model.** In **Models**, add a provider and its API key, then select a tool-capable default model. Margo sends review context, including code excerpts, to the configured endpoint. Choose one approved for your repository. See [provider setup and data flow](docs/guide.md#connect-a-model).
+2. **Connect GitHub.** In **Settings → Publishing**, sign in or import your existing `gh` login. Start with manual reviews and keep auto-post off.
+3. **Review one PR.** In **Review**, choose **Review a PR** and enter the GitHub PR URL or `owner/repo#123`. Follow progress in **Runs**, then open the local draft in **Review**.
+4. **Decide what to share.** Read the findings, verification summary, and direction assessment. Preview the GitHub review, omit findings as needed, and confirm to post—or leave the draft local.
 
-From a local checkout, `go build ./cmd/margo` and `go build ./cmd/margo-tray` (on Windows add `-ldflags -H=windowsgui`) produce the same binaries. On Linux, `margo-tray` requires GTK 3 and a graphical session; the tray icon also requires `libayatana-appindicator3-1`. GUI launchers do not inherit shell variables, so store API keys in the OS credential keyring (`margo providers` or `margo-tray`), set user environment variables, or start `margo-tray` from a configured shell.
+## Next steps
 
-### Agent Skill (Headless CLI)
+- [User guide](docs/guide.md) — connect providers, review and publish, enable automation, or troubleshoot.
+- [CLI for agents and scripts](docs/guide.md#cli-for-agents-and-scripts) — build the CLI, review local diffs, queue PR reviews, and consume JSON.
+- [Advanced reference](docs/reference.md) · [Documentation index](docs/README.md)
 
-If you prefer not to install `margo-tray`, point your coding agent directly to [skills/margo-cli/SKILL.md](skills/margo-cli/SKILL.md) to install `margo`, configure providers and models, run local diff/PR reviews, and operate headless `margo serve` PR watching.
+- [Headless Agent skill](skills/margo-cli/SKILL.md) — CLI installation, configuration, and background operation for coding agents.
 
-## Setup
-
-Onboard a provider from the CLI using built-in presets (`openai`, `anthropic`, `deepseek`, `gemini`, `openrouter`, `magpie`) or a custom gateway URL. API keys are never written to `config.json`; store them in the OS credential keyring via `--key-stdin` (or `margo-tray`), or reference an environment variable via `--key-env`:
-
-```sh
-# Add a preset provider and store its key in the OS keyring
-printf '%s\n' "$DEEPSEEK_API_KEY" | margo providers add --preset deepseek --key-stdin --model deepseek-chat
-
-# Add a custom multi-protocol aggregator with protocol auto-inference
-printf '%s\n' "$GATEWAY_KEY" | margo providers add upstream --url https://gateway.example.com/v1 --key-stdin
-
-# Search models, assign per-repo or per-author defaults, or set a per-model protocol override
-margo models --filter claude
-margo models --set upstream/claude-sonnet-4-5 --protocol anthropic
-margo models --set upstream/deepseek-chat --repo owner/repo
-margo models --set upstream/deepseek-chat --author dependabot[bot]
-
-# Fast connectivity check (skips the 260-line prompt cache double-probe) or full doctor check
-margo doctor --quick
-margo doctor
-margo config validate
-```
-
-Non-loopback providers must use `https://`. Run `margo config path` to locate `config.json`.
-
-### Model Pools and Declarative Routing
-
-Combine models across providers into `@<pool>` aliases for sticky per-attempt execution and automatic failover (or `round_robin` load distribution). Within a single review attempt, Margo pins one pool member across all sub-agents to preserve L0-L2 prompt cache hits, isolates degraded endpoints with per-endpoint circuit breakers, and reuses completed review stages from checkpoints when failing over to a backup model:
-
-```sh
-margo pools add daily upstream/deepseek-chat deepseek/deepseek-chat --strategy failover --set-default
-margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
-margo doctor --quick @daily
-```
-
-`concurrency` caps how many PR reviews run at once (default 2), and `worker_concurrency` caps how many workers run at once across all models (default 8, model-independent). A queued PR only starts when both a PR slot and a free worker slot are available—so even 1–2 free workers let the next PR begin its survey and planner stages early, while a saturated worker pool never force-starts extra PRs. Direct local manual reviews (`margo pr`, `margo jobs retry`, `margo-tray` manual submissions, and local `POST /api/reviews`, excluding background `watch`, `batch_retry`, and `/margo recheck`) take priority over background work: when background jobs fill `concurrency` (and worker capacity is available), a direct local review can immediately borrow one express slot (`+1`) without aborting in-flight background reviews, and jumps ahead of background jobs in both the worker pool and the GitHub read scheduler. Per-model `max_concurrency` is optional and defaults to unlimited; set it per concrete model in `margo-tray` (Model Pools / Default Model / Providers) or via `margo models --model <provider/model> --max-concurrency <N>` without changing your default `@pool`. A pool with `overflow` (`margo pools add --overflow`) lets a reviewer or recheck agent start on a later pool member when the attempt's model hits its per-model cap while global workers remain free; the agent stays on that member for its whole run and starts from the survey summary, while survey and planner always stay on the attempt's model:
-
-```json
-{
-  "models": {
-    "upstream/deepseek-chat": { "max_concurrency": 4 }
-  },
-  "pools": {
-    "daily": { "models": ["upstream/deepseek-chat", "deepseek/deepseek-chat"], "overflow": true }
-  }
-}
-```
-
-For multi-repo and multi-organization setups, `routes` in `config.json` evaluates matching rules top-to-bottom per field (`repos` globs with `!` exclusions x `authors` `@login*` globs or GitHub roles such as `OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`), taking precedence over legacy `repos[]` and `people[]` entries:
-
-```json
-{
-  "model": "@daily",
-  "pools": {
-    "daily": {
-      "strategy": "failover",
-      "models": ["upstream/deepseek-chat", "deepseek/deepseek-chat"]
-    },
-    "heavy": {
-      "strategy": "failover",
-      "models": ["upstream/claude-opus-4-1"],
-      "effort": "high"
-    }
-  },
-  "routes": [
-    {
-      "name": "bots-fast",
-      "authors": ["@*bot*"],
-      "model": "deepseek/deepseek-chat",
-      "intensity": "light",
-      "effort": "low"
-    },
-    {
-      "name": "external-contributors",
-      "authors": ["CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"],
-      "intensity": "heavy",
-      "effort": "high"
-    },
-    {
-      "name": "core-org",
-      "repos": ["my-org/*", "!my-org/legacy-*"],
-      "model": "@heavy"
-    }
-  ]
-}
-```
-
-Inspect effective settings and rule attribution for any repository, author, and role combination:
-
-```sh
-margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
-```
-
-### Repository-Level Settings and Daily Token Budgets
-
-Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, `tokens_per_day`, `max_lines`, `inline_min_severity`, `auto_post`, and `generated_globs`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
-
-```sh
-# Configure per-repository model, review settings, daily token budget, and auto-post policy
-margo repos set my-org/service --model @heavy --effort high --timeout 20m --idle-timeout 3m --language en --tokens-per-day 2M --auto-post false
-
-# List configured repositories, clear one field with default/unlimited, or clear all review overrides
-margo repos list
-margo repos set my-org/service --tokens-per-day unlimited --auto-post default
-margo repos clear my-org/service
-```
-
-Set global automatic watch limits (`watch.limits.per_hour`, `watch.limits.per_day`, and `watch.limits.tokens_per_day`) with `margo config limits`. Daily token budgets accept shorthand suffixes (`k`, `M`, `B`) or `unlimited`/`0` and apply to automatic watch reviews across the local calendar day (manual reviews still run). Inspect today's token usage and per-repository totals with `margo serve status`:
-
-```sh
-margo config limits --per-hour 5 --per-day 30 --tokens-per-day 10M
-margo config limits --tokens-per-day unlimited
-margo config explain --repo my-org/service
-margo serve status
-```
-
-`max_lines` caps the review scope by changed lines. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one. The two scopes read `0` differently: a global `0` or an omitted global value means no limit, while a repository `0`, `default` or `unlimited` clears the repository override so the repository follows the global value. A negative value is rejected in either scope. The limit applies to automatic watch reviews only, so a manual review from the tray or the CLI is never limited. The count comes from the diff Margo will actually review (added plus deleted lines), so lockfiles, generated files, binaries and other excluded files do not count. An oversized pull request is skipped before any model call and recorded as `too_large`, which is not retried on the same head and is judged again after a new commit:
-
-```sh
-# Skip automatic reviews of pull requests above 5000 changed lines
-margo repos set my-org/service --max-lines 5000
-
-# Clear the repository override so it follows the global limit again
-margo repos set my-org/service --max-lines unlimited
-margo config explain --repo my-org/service
-```
-
-`--max-lines unlimited`, `--max-lines default` and `--max-lines 0` all clear the repository override so the repository follows the global `max_lines`; none of them exempts the repository from a global limit. With a global limit of 100 and a repository override of 5000, clearing the override brings that repository back to 100, and `margo config explain --repo` reports `source=config`.
-
-`inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `error`, `warning` or `info`. The default is `warning`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one, and `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged. The tray exposes the global value under **Settings -> Publishing** and the per-repository value in the repository editor. Copying review settings to a new repository carries `inline_min_severity` with the other review overrides while `auto_post` returns to the global default, resolving duplicate `repos[]` entries shows the threshold in the pending-result summary, and a staged global threshold change is listed under **Publishing**:
-
-```sh
-# Fold warning and info findings for one noisy repository
-margo repos set my-org/service --inline-min-severity error
-
-# Clear the repository override so it follows the global value again
-margo repos set my-org/service --inline-min-severity default
-margo config explain --repo my-org/service
-```
-
-GitHub credentials are required for `margo pr` and `margo post`; `margo serve` and `margo-tray` can start without credentials so you can sign in or import a dedicated Margo account from `margo-tray` (**Settings -> Publishing**) or the CLI (`margo github login --web`, `margo github import [login]`, `printf '%s\n' "$TOKEN" | margo github login --token-stdin`). Dedicated credentials are stored in Margo's OS keyring namespace without modifying your terminal's default `gh` login, and switching accounts via `margo-tray` or `margo github use` applies live without restarting `margo serve`. When `github.user` is unset, Margo uses `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`; when `github.user` is set without a Margo keyring entry, Margo falls back to `gh auth token --hostname github.com --user <user>`.
-
-For automatic screening, omitted or null `watch.authors` uses `OWNER`, `MEMBER` and `COLLABORATOR`. `CONTRIBUTOR` is valid but not a default. An explicit empty list matches nobody. An unknown role or surrounding whitespace pauses automatic screening until the list is corrected and confirmed; the tray never silently drops a role.
-
-### Inline Recheck Commands and Requirement Discussions
-
-When `margo serve` publishes inline findings on a monitored open PR, authorized participants can ask Margo to verify a single finding on the current commit without pushing an empty commit. Reply in Margo's original inline thread with `/margo recheck` on its own line, optionally followed by counter-evidence or a code pointer on the next line:
-
-```text
-/margo recheck
-Callers already acquire s.mu.Lock() before calling writeLocked.
-```
-
-- **Command and ownership scope**: Only inline review threads published by this local Margo instance under the current GitHub account on monitored open PRs are tracked. Ordinary discussion replies, `@`-mentions, Markdown quotes, fenced or inline code, other bots' or instances' threads, and general PR comments do not trigger a recheck.
-- **Authorization**: Only human GitHub accounts (`type == "User"`) who are the current PR author or verified repository `maintain` or `admin` collaborators can trigger `/margo recheck`. Bot accounts, Margo's own replies and receipts, unauthorized users, and unverified permissions are ignored. Reply text is treated as untrusted investigation evidence only and never alters permissions or publishing settings.
-- **Polling, budgets, and disabling**: Reply discovery polls only monitored repositories with active local Margo threads every 5 minutes via repository-level incremental listing (`GET /repos/{owner}/{repo}/pulls/comments` with conditional `ETag` reuse on empty windows) on a low-priority read queue that yields to normal review reads and stops when paused. Ordinary replies incur zero model calls. Explicit `/margo recheck` requests run only the targeted `Recheck` stage (not Survey, Planner, or full Reviewers), merge short-window triggers in the same thread, ignore edits to already-handled commands, and share automatic watch concurrency, hourly/daily review limits (`watch.limits.per_hour`, `watch.limits.per_day`), and daily token budgets (`watch.limits.tokens_per_day`, `repos[].tokens_per_day`). Set `{"watch":{"followup":false}}` in `config.json` (inspect with `margo config explain`) to disable follow-up polling and command execution while keeping normal push reviews and local history intact.
-- **Publishing behavior**: Targeted rechecks update only the requested finding (`rebutted`, `resolved`, `open`, or `unclear` with current code/test evidence), leaving other open blockers and the whole-PR review baseline intact. Replies follow the effective auto-post policy (`watch.auto_post` / `repos[].auto_post`), current publishing identity, and review language, and re-verify PR state, `HEAD`, identity, authorization, and thread status before running and before posting. When auto-post is disabled or the thread is already resolved, Margo keeps the pending reply draft locally (`margo drafts preview`, `margo post`, `margo discard`) and never closes or reopens GitHub threads automatically. Publish intents and markers reconcile after timeouts or restarts so each request produces at most one reply.
-- **Requirement context**: PR reviews merge formal GitHub closing-issue links with same-repository description references into a bounded requirement catalog and expose a read-only `read_discussion` tool for paging through authorized linked issues and current PR comments on demand.
-
-## Usage
-
-```sh
-# Local diff review (pass --fresh to ignore saved checkpoints)
-margo
-# Working tree (staged, unstaged and untracked changes) against merge-base(main, HEAD)
-margo review --base main
-margo review --base main --fresh
-# Committed changes only: merge-base(main, HEAD)..HEAD
-margo review --base main --head HEAD
-
-# GitHub PR draft workflow
-margo pr owner/repo#123
-margo pr owner/repo#123 --fresh
-margo drafts
-margo drafts preview <draft-id>
-margo post <draft-id>
-margo discard <draft-id>
-
-# Background service and attempts
-margo serve
-margo serve status
-margo jobs
-margo jobs retry <attempt-id>
-```
-
-Run `margo --help` for subcommands and flags, and `margo config explain` for effective defaults and precedence.
-
-Key invariants:
-
-- **Unified review pipeline**: All non-empty reviews run `Survey -> Planner -> Parallel Directions -> Recheck`, separating factual codebase exploration from judgment. All agents in a review share byte-identical L0-L2 prompt cache prefixes (`prompts/system.md` + tools, `prompts/context-repo.md`, `prompts/context-change.md`), perform internal reasoning and intermediate handoffs in English, and write user-facing output in the configured language (`zh`, `en`, or `ja`). A deterministic context-window safety fuse trims oversized tool results and bounds wrap-up output when approaching the model context limit. Full review runs write structured `metrics.json`, `usage.json`, and `manifest.json` artifacts; `margo-tray` surfaces live worker streams and time-range usage telemetry via the local service API.
-- **Resumable checkpoints**: Reviews persist two-tier checkpoints keyed by input fingerprint (`survey`, `planner`, per-direction `reviewer`, and `recheck` stages, plus intra-agent turn state on the same model endpoint). Interrupted runs, transient retries, `margo serve` restarts, and `@pool` failovers resume from completed work automatically; pass `--fresh` on `margo review`, `margo pr`, or `margo jobs retry` to start from scratch, and any diff change invalidates old checkpoints automatically. Legacy `plan: "groups"` and `intensity` settings remain accepted for config compatibility and run through the unified pipeline.
-- With `watch.wait_for_checks` enabled, automatic reviews distinguish a confirmed empty CI result from an unreadable one (including 403/404). Failed or unreadable checks block the review. The same head is rechecked with exponential backoff for up to 24 hours in the running service, starting at the watch interval and doubling up to an hour. Longer configured intervals and rate-limit delays are respected. Pausing suspends these reads. After retries end, request a manual review or push a new commit. Confirmed pending CI retains its separate 30-minute wait from first seeing the head.
-- `watch.who: requested` tracks individual reviewer requests, not team membership. If eligibility is lost before auto-post, the draft stays local. Restoring the request does not automatically repost an existing draft.
-- Manual reviews save local drafts only. Only watch-triggered reviews auto-post when effective auto-post is enabled (`watch.auto_post` globally, or overridden per repository via `repos[].auto_post`), and incomplete drafts (where any scheduled agent failed or timed out after exhausting retries) skip auto-post and stay open locally for manual inspection.
-- If a draft is marked reconciliation pending after an interrupted publish, run `margo post <draft-id> --reconcile` to look up the original review without posting a duplicate.
-- Stop `margo serve` and `margo-tray` and back up the state directory before upgrading. Verify the running build with `margo serve status`.
-
-### Filesystem backends and LayerFS
-
-Git remains the only required external runtime. Configure the filesystem backend under the top-level `fs` block in `config.json`:
-
-- `local` (default and final fallback): skips LayerFS detection. Local working tree reviews read disk directly, while committed ranges, PRs, and service reviews use a detached Git worktree.
-- `git-tree`: zero-disk Git object backend that reads committed trees directly from Git object storage without checking out a detached worktree on disk (for committed ranges, PRs, and service reviews).
-- `layerfs`: uses LayerFS v2 snapshots for committed ranges, PRs, service reviews, and optional local working tree snapshot projection so uncommitted edits do not drift mid-review. On probe or sync failures, Margo warns and falls back to `local` (a detached Git worktree for committed reviews, or the live directory for working tree reviews). On runtime read failures after snapshot setup, committed LayerFS reviews fall back to `git-tree` on the same pinned commit, while working-tree LayerFS reviews fall back to `local` disk.
-
-```json
-{
-  "fs": {
-    "backend": "layerfs",
-    "layerfs": {
-      "command": "docker",
-      "args": ["exec", "-i", "margo-layerfs", "layerfs"],
-      "root": "/data/layerfs",
-      "sync_timeout": "60s",
-      "call_timeout": "15s"
-    }
-  }
-}
-```
-
-Override the configured backend per command with `--fs` on `margo review` or `margo pr` (`local`, `git-tree`, `layerfs`, or CLI-only `layerfs-strict`). `layerfs-strict` fails immediately on backend errors instead of falling back. Strict PR reviews run in the foreground and print the result locally, with no service history or saved draft; the service API and `--queue` reject strict mode. Dependency searches prefer the pinned commit and label supplemental files from local installations. A truncated read needs a continuous byte offset and a proof from LayerFS to resume safely. Run `margo doctor` to check an enabled LayerFS configuration.
-
-Build [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c24de70d217fa95e510c85beb2575ecfc6) from source. Margo invokes the 2.x JSON CLI directly, without MCP or FUSE. Set `fs.layerfs.command` to an executable path (or a wrapper such as `docker` with `fs.layerfs.args`, which requires `fs.layerfs.command`), or leave it empty for `PATH` lookup on Linux/macOS and WSL2 on Windows (`fs.layerfs.wsl_distro` selects the distribution). Use `fs.layerfs.root` to set the LayerFS store path; keep WSL stores on native Linux storage under `$HOME/.cache/margo/layerfs`, outside `/mnt`. When using `docker exec` or `podman exec` (`args[0] == "exec"`), Margo automatically injects `-e LAYERFS_CALLER=margo` and `-e LAYERFS_ROOT=<root>` right after `exec` (unless `LAYERFS_ROOT` is already passed via `-e`/`--env`) and initializes new projects inside the container via `/bin/sh` + `mktemp -d`. For `ssh`, Margo automatically forwards `LAYERFS_CALLER=margo` and `LAYERFS_ROOT=<root>` (unless already set in the remote command) with POSIX-quoted arguments. For other custom remote wrappers, set `LAYERFS_ROOT` in the remote command or remote environment if needed (automatic remote project initialization is supported for WSL2, `docker`/`podman exec`, and `ssh`). The managed `margo/layerfs` cache contains tracked file contents. Treat it as private and rebuildable from Git. SQLite WAL in NORMAL mode offers no power-loss durability guarantee.
-
-For an external store, run `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature`. The comparison starts at the fork point unless you specify `--base`. Replace the branch option with `--base A --head B` to compare explicit refs. Only committed data is reviewed, and external projects have no Git fallback. LayerFS skips binary files in external searches and can omit large patches; Margo marks omitted patches as size exclusions. Managed snapshots skip blobs over 8 MiB, so snapshot searches can miss those files. Use `--fs local` or `--fs git-tree` for full Git search coverage.
-
-## Documentation & Development
-
-See the [Documentation Index & Architecture Map](docs/README.md), including:
-
-- [Offline Evaluation & Experiment Switches](eval/EXPERIMENTS.md)
-- [GitHub Recovery & PR Scheduling Guide](docs/github-recovery-acceptance.md)
-- [Repository Settings Acceptance & Verification](docs/repo-settings-acceptance.md)
-- [Desktop UI Acceptance Record](docs/desktop-ui-acceptance.md)
-
-```sh
-gofmt -l cmd internal prompts
-go vet ./...
-go test ./...
-```
-
-Run an evaluation case locally:
-
-```sh
-go run ./cmd/margo-eval run eval/cases/<case>.json --model <id>
-```
-
-## License
-
-Copyright 2026 klarkxy. Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+[Apache License 2.0](LICENSE)
