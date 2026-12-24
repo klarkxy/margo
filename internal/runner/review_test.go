@@ -608,8 +608,8 @@ func TestExecuteReviewWarnsDeprecatedGroupsPlan(t *testing.T) {
 	if !strings.Contains(stderr.String(), `plan "groups" is deprecated and now aliases "survey"`) {
 		t.Fatalf("expected deprecation warning on stderr, got: %q", stderr.String())
 	}
-	if res.Manifest == nil || res.Manifest.Mode != "fast_path" {
-		t.Fatalf("expected small legacy groups review to route via fast_path, got %+v", res.Manifest)
+	if res.Manifest == nil || res.Manifest.Mode != "survey" {
+		t.Fatalf("expected legacy groups review to route via survey, got %+v", res.Manifest)
 	}
 }
 

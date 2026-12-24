@@ -25,7 +25,7 @@ func checkpointInputDiff(content string) *diff.Set {
 func checkpointInputKey(in *source.ReviewInput) string {
 	opts := Options{Input: in, Language: "en", Plan: "survey"}
 	common := BuildCommon(in, opts.Language)
-	return ComputeInputFingerprint(common, opts, false)
+	return ComputeInputFingerprint(common, opts)
 }
 
 func TestCheckpointIdentityUsesUntruncatedDiff(t *testing.T) {

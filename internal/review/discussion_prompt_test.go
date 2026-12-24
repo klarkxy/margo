@@ -8,7 +8,6 @@ import (
 func TestDiscussionPromptCoverage(t *testing.T) {
 	input := testInput()
 	common := BuildCommon(input, "en")
-	fast := fastPathTask(reviewedPaths(input), "en", "", false)
 	direction := DirectionTask([]Direction{{Name: "compatibility"}}, 1, "en")
 	for _, tc := range []struct {
 		role string
@@ -19,7 +18,6 @@ func TestDiscussionPromptCoverage(t *testing.T) {
 		{"survey", SurveyTask(input, "en"), []string{"read_discussion", "URL and date", "acceptance criterion", "tradeoff", "obsolete proposals", "unresolved contradictions", "failed or partial"}},
 		{"direction", direction, []string{"read_discussion", "Independently verify", "original sources and code"}},
 		{"plan", PlanTask(input, "en"), []string{"failed or partial discussion reads", "unresolved contradictions"}},
-		{"fast", fast, []string{"read_discussion", "acceptance criteria", "Independently verify", "failed or partial discussion reads", "unresolved contradictions"}},
 	} {
 		for _, phrase := range tc.want {
 			if !strings.Contains(tc.text, phrase) {

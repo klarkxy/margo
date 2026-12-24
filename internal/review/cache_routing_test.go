@@ -62,13 +62,10 @@ func (s *missingEndpointStreamer) Stream(ctx context.Context, req llm.Request) i
 }
 
 func TestMissingModelStopsBeforeFanout(t *testing.T) {
-	for _, stage := range []string{"survey", "planner", "fastpath"} {
+	for _, stage := range []string{"survey", "planner"} {
 		t.Run(stage, func(t *testing.T) {
 			client := &missingEndpointStreamer{allowSurvey: stage == "planner"}
 			opts := Options{Input: surveyTestInput(t), Client: client, Model: "fake", Plan: "survey", Language: "zh"}
-			if stage == "fastpath" {
-				opts.Input = testInput()
-			}
 			_, err := Run(t.Context(), opts)
 			var e *llm.HTTPError
 			if !errors.As(err, &e) || e.StatusCode != 404 {

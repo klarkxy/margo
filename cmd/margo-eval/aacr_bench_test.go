@@ -278,9 +278,14 @@ type toolCallingModel struct {
 func (m *toolCallingModel) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
 	m.calls++
 	cur := m.calls
+	last := req.Messages[len(req.Messages)-1]
+	lastText := ""
+	for _, p := range last.Parts {
+		lastText += p.Text
+	}
 	return func(yield func(llm.Event, error) bool) {
 		if cur == 1 {
-			// Ask find_files + read_file in the offline patch review.
+			// Ask find_files + read_file in Survey turn 1 of the offline patch review.
 			for _, ev := range []llm.Event{
 				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "t1", Name: "find_files"}},
 				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"glob":"**/*"}`}},
@@ -297,14 +302,20 @@ func (m *toolCallingModel) Stream(ctx context.Context, req llm.Request) iter.Seq
 			return
 		}
 		// Inspect tool results returned to model: must NOT leak CWD repo files like aacr_bench.go!
-		last := req.Messages[len(req.Messages)-1]
 		for _, p := range last.Parts {
 			if p.ToolResult != nil && strings.Contains(p.ToolResult.Content, "aacr_bench.go") {
 				yield(llm.Event{}, os.ErrPermission)
 				return
 			}
 		}
-		yield(llm.Event{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"findings":[]}`}, nil)
+		switch {
+		case strings.Contains(lastText, "plan the review"):
+			yield(llm.Event{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"directions":[{"name":"handler","focus":"handler.go","questions":["ok?"]}]}`}, nil)
+		case strings.Contains(lastText, "review direction"):
+			yield(llm.Event{Kind: llm.EventTextDelta, Text: `{"findings":[]}`}, nil)
+		default:
+			yield(llm.Event{Kind: llm.EventTextDelta, Text: "survey summary"}, nil)
+		}
 		yield(llm.Event{Kind: llm.EventDone, StopReason: "end_turn"}, nil)
 	}
 }
@@ -334,8 +345,8 @@ func TestAACROfflinePatchIsolatesRepoFromCWD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("offline patch run failed (possible CWD repo leak): %v", err)
 	}
-	if model.calls != 2 || rep.Error != "" {
-		t.Fatalf("expected 2 turns with clean isolated tools, calls=%d err=%q", model.calls, rep.Error)
+	if model.calls != 4 || rep.Error != "" {
+		t.Fatalf("expected 4 calls (2 survey + planner + direction) with clean isolated tools, calls=%d err=%q", model.calls, rep.Error)
 	}
 }
 

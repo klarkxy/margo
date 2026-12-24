@@ -152,7 +152,7 @@ func TestSurveyPlannerPropagatesAndCheckpointsAssessment(t *testing.T) {
 	}
 }
 
-func TestFastPathSingleGroupPropagatesAndCheckpointsAssessment(t *testing.T) {
+func TestSmallDiffRunsSurveyAndPlannerWithPriorRecheck(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "x.go"), []byte("package x\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -174,105 +174,7 @@ func TestFastPathSingleGroupPropagatesAndCheckpointsAssessment(t *testing.T) {
 		Base:    "base",
 		Head:    "head",
 		Diff:    &diff.Set{Files: []*diff.File{file}},
-	}
-	cpStore := NewCheckpointStore(t.TempDir())
-	failTurn2 := true
-	var mu sync.Mutex
-	reviewerCalls := 0
-	missingAssessmentPrompt := false
-
-	streamer := &routedTestStreamer{
-		handler: func(call int, req llm.Request) ([]llm.Event, error) {
-			first := req.Messages[0].Parts
-			prompt := first[len(first)-1].Text
-			mu.Lock()
-			if !strings.Contains(prompt, `"assessment"`) {
-				missingAssessmentPrompt = true
-			}
-			reviewerCalls++
-			shouldFail := failTurn2
-			mu.Unlock()
-			if call == 1 {
-				return []llm.Event{
-					{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "r1", Name: "read_file"}},
-					{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: `{"path":"x.go"}`}},
-					{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
-					{Kind: llm.EventDone, StopReason: "tool_use"},
-				}, nil
-			}
-			if shouldFail {
-				return nil, &llm.HTTPError{StatusCode: 401, Body: "unauthorized"}
-			}
-			return terminalEvents("", `{
-				"assessment": {
-					"verdict": "approved",
-					"summary": "Verified `+"`x.go`"+` initialization.",
-					"direction": ""
-				},
-				"findings": []
-			}`), nil
-		},
-	}
-
-	_, err := Run(context.Background(), Options{
-		Input:           input,
-		Client:          streamer,
-		Model:           "m1",
-		Plan:            "survey",
-		Language:        "en",
-		Checkpoints:     cpStore,
-		RetryIncomplete: true,
-	})
-	if err == nil {
-		t.Fatal("expected retryable failure on turn 2")
-	}
-
-	failTurn2 = false
-	res, err := Run(context.Background(), Options{
-		Input:       input,
-		Client:      streamer,
-		Model:       "m1",
-		Plan:        "survey",
-		Language:    "en",
-		Checkpoints: cpStore,
-	})
-	if err != nil {
-		t.Fatalf("resumed fastPath Run failed: %v", err)
-	}
-	if missingAssessmentPrompt {
-		t.Fatal("fastPath single-group prompt missed assessment instructions")
-	}
-	if reviewerCalls != 3 {
-		t.Fatalf("expected 3 total calls (turn1 + failed turn2 + resumed turn2), got %d", reviewerCalls)
-	}
-	if res.Assessment == nil || res.Assessment.Verdict != finding.AssessmentApproved || res.Assessment.Direction != "" {
-		t.Fatalf("unexpected fastPath Assessment: %+v", res.Assessment)
-	}
-}
-
-func TestHighRiskIncrementalPriorFindingsBypassFastPath(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "auth.go"), []byte("package auth\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	file := &diff.File{
-		Path:   "auth.go",
-		Status: diff.StatusModified,
-		Added:  3,
-		Hunks: []*diff.Hunk{{
-			HeadStart: 1,
-			HeadCount: 1,
-			Lines:     []diff.Line{{Kind: diff.LineAdded, Text: "package auth", HeadLine: 1}},
-		}},
-	}
-	input := &source.ReviewInput{
-		Mode:    source.ModePR,
-		RepoDir: dir,
-		MainDir: dir,
-		Base:    "base",
-		Head:    "head",
-		Diff:    &diff.Set{Files: []*diff.File{file}},
-		Prior:   []source.PriorFinding{{Finding: finding.Finding{ID: "p1", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "auth.go", StartLine: 1, EndLine: 1, Title: "old"}}},
+		Prior:   []source.PriorFinding{{Finding: finding.Finding{ID: "p1", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "x.go", StartLine: 1, EndLine: 1, Title: "old"}}},
 	}
 	var mu sync.Mutex
 	var sawSurvey, sawPlanner bool
@@ -292,7 +194,7 @@ func TestHighRiskIncrementalPriorFindingsBypassFastPath(t *testing.T) {
 				mu.Lock()
 				sawPlanner = true
 				mu.Unlock()
-				return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"Checked auth.go.","direction":""},"directions":[{"name":"fix","focus":"check fix","questions":["fixed?"]}]}`), nil
+				return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"Checked x.go.","direction":""},"directions":[{"name":"fix","focus":"check fix","questions":["fixed?"]}]}`), nil
 			case strings.Contains(prompt, "review direction 1"):
 				return terminalEvents("", `{"findings":[]}`), nil
 			default:
@@ -305,20 +207,20 @@ func TestHighRiskIncrementalPriorFindingsBypassFastPath(t *testing.T) {
 		t.Fatalf("Run failed: %v", err)
 	}
 	if !sawSurvey || !sawPlanner {
-		t.Fatalf("expected high-risk incremental to bypass fast path into survey+planner, sawSurvey=%v sawPlanner=%v agents=%+v", sawSurvey, sawPlanner, res.Agents)
+		t.Fatalf("expected small diff to run survey+planner, sawSurvey=%v sawPlanner=%v agents=%+v", sawSurvey, sawPlanner, res.Agents)
 	}
 }
 
-func TestPlanAndFastPathTasksRenderCleanly(t *testing.T) {
+func TestPlanAndDirectionTasksRenderCleanly(t *testing.T) {
 	input := testInput()
 	common := BuildCommon(input, "zh")
 
 	planPrompt := PlanTask(input, "zh")
-	fastPrompt := fastPathTask([]string{"x.go"}, "zh", "", false)
+	dirPrompt := DirectionTask([]Direction{{Name: "逻辑核查", Focus: "检查 x.go", Questions: []string{"是否存在边界错误？"}}}, 1, "zh")
 
 	for name, prompt := range map[string]string{
-		"plan":     planPrompt,
-		"fastPath": fastPrompt,
+		"plan":      planPrompt,
+		"direction": dirPrompt,
 	} {
 		if strings.Contains(prompt, "{{") || strings.Contains(prompt, "}}") {
 			for _, line := range strings.Split(prompt, "\n") {
@@ -328,14 +230,11 @@ func TestPlanAndFastPathTasksRenderCleanly(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(planPrompt, "Simplified Chinese") || !strings.Contains(fastPrompt, "Simplified Chinese") {
-		t.Fatal("expected Simplified Chinese language instruction in assessment tasks")
+	if !strings.Contains(common.System, "Simplified Chinese") || !strings.Contains(planPrompt, "Simplified Chinese") {
+		t.Fatal("expected Simplified Chinese language instruction in system and plan prompts")
 	}
 	if !strings.Contains(planPrompt, "never refer to downstream reviewers") {
 		t.Fatal("PlanTask missing user-facing assessment guard against pipeline handoff prose")
-	}
-	if !strings.Contains(fastPrompt, "BEFORE deciding any overall verdict or assessment") {
-		t.Fatal("fastPathTask missing adversarial-first instruction")
 	}
 	_ = common
 }
