@@ -15,7 +15,6 @@ import (
 const (
 	inventoryFullWidth    = 960
 	inventoryCompactWidth = 780
-	inventorySourceWidth  = 180
 	inventoryScanWidth    = 176
 	inventoryOpenWidth    = 120
 	inventoryExpandWidth  = 32
@@ -74,62 +73,66 @@ func (m *Model) inventoryRowShell(c *ui.Context, pal palette, name string, cells
 	})
 }
 
-func (m *Model) rowOverrideSummary(row repoRow) string {
-	if row.Index >= 0 && row.Index < len(m.cfgForm.Repos) {
-		return m.repoOverrideSummary(m.cfgForm.Repos[row.Index])
+func (m *Model) inventoryRowStatus(r api.WatchRepo) (label string, issue bool) {
+	label = m.Text("discoveryWatched")
+	if !r.InScope {
+		label = m.Text("discoveryExcluded")
 	}
-	return ""
+	switch {
+	case r.ScopeReason == "config_conflict":
+		return m.Text("discovery_config_conflict"), true
+	case repoHasPendingInvite(r):
+		return m.Text("repoAccess_pending_invitation"), true
+	case scanDenied(r):
+		return m.Text("discovery_blocked"), true
+	case r.WriteReview == "no_access":
+		return m.Text("overviewWriteDenied"), true
+	case r.ScopeReason == "pending_discovery":
+		return m.Text("overviewUnknown"), false
+	case r.InScope && r.Scan != "success":
+		return m.discoveryLabel(orDefault(r.Scan, "not_attempted")), issueRepo(r)
+	case r.InScope && r.Stale:
+		return m.Text("discovery_stale"), true
+	case issueRepo(r):
+		return label + " · " + m.Text("discoveryIssues"), true
+	default:
+		return label, false
+	}
 }
 
-func (m *Model) inventoryRowCells(c *ui.Context, pal palette, r api.WatchRepo, row repoRow, full, singleLine bool) {
-	if !singleLine {
-		ui.Column(c).FillWidth().Gap(2).Children(func() {
-			ui.Text(c, r.Name).FontSize(13).Bold().TextColor(pal.Text).Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				color := pal.TextMuted
-				if issueRepo(r) {
-					color = pal.Danger
-				}
-				if m.repoSelection == store.RepoKey(r.Name) {
-					ui.Text(c, m.Text("overviewMode")+" · "+m.modeLabel(r.WatchMode)).FontSize(12).TextColor(pal.TextMuted)
-					return
-				}
-				status := m.scanStatusLabel(r)
-				ui.Text(c, status).FontSize(12).TextColor(color).Grow(1).Shrink(1).MinWidth(0).MaxLines(2).Ellipsis("...")
-				ui.Text(c, m.Text("discoveryColOpen")+" "+m.openPRCountLabel(r)).FontSize(12).TextColor(pal.TextMuted).Shrink(0).NoWrap()
-			})
-			if summary := m.rowOverrideSummary(row); summary != "" {
+func (m *Model) inventoryRowCells(c *ui.Context, pal palette, r api.WatchRepo, row repoRow, singleLine bool) {
+	status, issue := m.inventoryRowStatus(r)
+	statusColor := pal.TextMuted
+	if issue {
+		statusColor = pal.Danger
+	}
+	open := m.openPRCountLabel(r)
+	if m.repoSelection == store.RepoKey(r.Name) {
+		open = "—" // The selected row's count is shown in its detail pane.
+	}
+	name := func() {
+		ui.Text(c, r.Name).FontSize(13).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
+		if row.Index >= 0 && row.Index < len(m.cfgForm.Repos) {
+			if summary := m.repoOverrideSummary(m.cfgForm.Repos[row.Index]); summary != "" {
 				ui.Text(c, summary).FontSize(11.5).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
 			}
-			if issueRepo(r) && r.ErrorCode != nil {
-				ui.Text(c, m.discoveryReadError(*r.ErrorCode)).FontSize(11.5).TextColor(pal.Danger)
-			}
+		}
+	}
+	if !singleLine {
+		ui.Column(c).FillWidth().Gap(2).Children(func() {
+			name()
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, status).FontSize(12).TextColor(statusColor).Grow(1).MinWidth(0).MaxLines(2).Ellipsis("...")
+				if open != "—" {
+					ui.Text(c, m.Text("discoveryColOpen")+" "+open).FontSize(12).TextColor(pal.TextMuted).Shrink(0).NoWrap()
+				}
+			})
 		})
 		return
 	}
 	ui.Row(c).FillWidth().Gap(inventoryCellGap).AlignItems(ui.Center).Children(func() {
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-			ui.Text(c, r.Name).FontSize(13).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
-			if summary := m.rowOverrideSummary(row); summary != "" {
-				ui.Text(c, summary).FontSize(11.5).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
-			}
-		})
-		if full {
-			source := m.inventorySourceLabel(r)
-			ui.Text(c, source).FontSize(12).TextColor(pal.TextMuted).Width(inventorySourceWidth).Shrink(0).MaxLines(1).Ellipsis("...").Tooltip(source)
-		}
-		statusColor := pal.TextMuted
-		if issueRepo(r) {
-			statusColor = pal.Danger
-		}
-		status := m.scanStatusLabel(r)
-		ui.Column(c).Width(inventoryScanWidth).Shrink(0).Gap(1).Children(func() {
-			ui.Text(c, status).FontSize(12).TextColor(statusColor).MaxLines(2).Ellipsis("...").Tooltip(status)
-			if issueRepo(r) && r.ErrorCode != nil {
-				ui.Text(c, m.discoveryReadError(*r.ErrorCode)).FontSize(11.5).TextColor(pal.Danger)
-			}
-		})
-		open := m.openPRCountLabel(r)
+		ui.Column(c).Grow(1).MinWidth(0).Children(name)
+		ui.Text(c, status).FontSize(12).TextColor(statusColor).Width(inventoryScanWidth).Shrink(0).MaxLines(2).Ellipsis("...").Tooltip(status)
 		openColor := pal.TextMuted
 		if open != "—" {
 			openColor = pal.Text
@@ -138,8 +141,8 @@ func (m *Model) inventoryRowCells(c *ui.Context, pal palette, r api.WatchRepo, r
 	})
 }
 
-func (m *Model) stagedRowCells(c *ui.Context, pal palette, row repoRow, full, singleLine bool) {
-	status := m.Text("discovery_pending_discovery") + " · " + m.Text("discovery_not_attempted")
+func (m *Model) stagedRowCells(c *ui.Context, pal palette, row repoRow, singleLine bool) {
+	status := m.Text("inventoryNotInSnapshot") + " → " + m.modeLabel(row.Mode)
 	if !singleLine {
 		ui.Column(c).FillWidth().Gap(2).Children(func() {
 			ui.Text(c, row.Name).FontSize(13).Bold().TextColor(pal.Text).Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
@@ -156,9 +159,6 @@ func (m *Model) stagedRowCells(c *ui.Context, pal palette, row repoRow, full, si
 			ui.Text(c, row.Name).FontSize(13).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
 			ui.Text(c, m.Text("repoPreview")).FontSize(11.5).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
 		})
-		if full {
-			ui.Text(c, "—").FontSize(12).TextColor(pal.TextMuted).Width(inventorySourceWidth).Shrink(0)
-		}
 		ui.Column(c).Width(inventoryScanWidth).Shrink(0).Gap(1).Children(func() {
 			ui.Text(c, status).FontSize(12).TextColor(pal.TextMuted).MaxLines(2).Ellipsis("...")
 		})
@@ -166,14 +166,11 @@ func (m *Model) stagedRowCells(c *ui.Context, pal palette, row repoRow, full, si
 	})
 }
 
-func (m *Model) inventoryTableHeader(c *ui.Context, pal palette, full bool) {
+func (m *Model) inventoryTableHeader(c *ui.Context, pal palette) {
 	ui.Row(c).FillWidth().Padding(4, 14, 4, 14).Gap(inventoryCellGap).AlignItems(ui.Center).Children(func() {
 		ui.Row(c).Grow(1).MinWidth(0).Gap(inventoryCellGap).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, m.Text("discoveryColRepo")).FontSize(11.5).Bold().TextColor(pal.TextDim).Grow(1).Shrink(1).MinWidth(0).NoWrap()
-			if full {
-				ui.Text(c, m.Text("discoveryColSource")).FontSize(11.5).Bold().TextColor(pal.TextDim).Width(inventorySourceWidth).Shrink(0).NoWrap()
-			}
-			ui.Text(c, m.Text("discoveryColScan")).FontSize(11.5).Bold().TextColor(pal.TextDim).Width(inventoryScanWidth).Shrink(0).NoWrap()
+			ui.Text(c, m.Text("inventoryStatus")).FontSize(11.5).Bold().TextColor(pal.TextDim).Width(inventoryScanWidth).Shrink(0).NoWrap()
 			ui.Text(c, m.Text("discoveryColOpen")).FontSize(11.5).Bold().TextColor(pal.TextDim).Width(inventoryOpenWidth).Shrink(0).NoWrap()
 		})
 		ui.Box(c).Width(inventoryExpandWidth).Shrink(0)
@@ -184,7 +181,6 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 	inv := d.inventory
 	progress := m.refreshProgress()
 	width, _ := c.Size()
-	fullColumns := !split && width >= inventoryFullWidth
 	singleLine := !split && width >= inventoryCompactWidth
 	totals := selectInventory(inv.Repos, inventoryAll, "")
 	watchedCount := len(inv.Repos) - totals.excluded
@@ -193,8 +189,17 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		var shownAccess map[string]bool
 		if !split {
-			m.repoAccessPanel(c, access)
+			// Inventory rows already surface their access state and open the repair view.
+			// Keep the legacy panel only for access records with no inventory row.
+			var unmatched []gh.RepoAccess
 			for _, st := range access {
+				if d.err == nil && slices.ContainsFunc(inv.Repos, func(r api.WatchRepo) bool {
+					return store.RepoKey(r.Name) == store.RepoKey(st.Repo) && repoHasAccessIssue(r) &&
+						len(selectInventory([]api.WatchRepo{r}, m.inventoryFilter, m.repoQuery).rows) > 0
+				}) {
+					continue
+				}
+				unmatched = append(unmatched, st)
 				if repoAccessActionable(st) {
 					if shownAccess == nil {
 						shownAccess = map[string]bool{}
@@ -202,6 +207,7 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 					shownAccess[store.RepoKey(st.Repo)] = true
 				}
 			}
+			m.repoAccessPanel(c, unmatched)
 		}
 
 		search := func() {
@@ -212,12 +218,12 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 			}
 		}
 		refresh := func() {
-			if uiButtonSmall(c, m.Text("discoveryRefresh"), btnPrimary).Clicked() {
+			if uiButtonSmall(c, m.Text("discoveryRefresh"), btnSecondary).Clicked() {
 				m.Run(m.rediscover)
 			}
 		}
 		add := func() {
-			if uiButtonSmall(c, m.Text("manualAddToggle"), btnSecondary).Clicked() {
+			if uiButtonSmall(c, m.Text("manualAddToggle"), btnPrimary).Clicked() {
 				m.manualRepoOpen = !m.manualRepoOpen
 			}
 		}
@@ -225,16 +231,16 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, m.Text("cfgReposSec")).FontSize(14).Bold().TextColor(pal.Text).NoWrap()
 				ui.Row(c).Grow(1).MinWidth(160).Children(search)
-				refresh()
 				add()
+				refresh()
 			})
 		} else {
 			ui.Column(c).FillWidth().Gap(6).Children(func() {
 				ui.Text(c, m.Text("cfgReposSec")).FontSize(14).Bold().TextColor(pal.Text)
 				ui.Row(c).FillWidth().Children(search)
 				ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-					refresh()
 					add()
+					refresh()
 				})
 			})
 		}
@@ -247,7 +253,7 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 			}
 			ui.Text(c, m.discoveryState(d)).FontSize(13).Bold().TextColor(color)
 		}
-		if d.err == nil && progress.RefreshID != "" {
+		if d.err == nil && progress.RefreshID != "" && (progress.State != "complete" || inv.Paused) {
 			key := orDefault(progress.State, "queued")
 			if key == "complete" && progress.Mode == "discovery_only" && inv.Paused {
 				key = "paused_complete"
@@ -264,22 +270,19 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 		if inv.ConfigRevision != "" && inv.ConfigRevision != m.cfgRevision {
 			ui.Text(c, m.Text("discoverySync")).FontSize(13).TextColor(pal.Accent)
 		}
+		if d.err == nil && inv.LastFullCoverageAt != nil {
+			ui.Text(c, fmt.Sprintf(m.Text("inventoryLastCoverage"), watchTime(inv.LastFullCoverageAt))).FontSize(12).TextColor(pal.TextMuted)
+		}
 		if showStats {
 			counts := []int{watchedCount, len(inv.Repos), totals.excluded, totals.issues}
 			ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 				for i, key := range []string{"discoveryWatched", "discoveryKnown", "discoveryExcluded", "discoveryIssues"} {
 					label := fmt.Sprintf("%s %d", m.Text(key), counts[i])
-					if i == inventoryExcluded && totals.excluded > 0 && singleLine {
-						label = fmt.Sprintf(m.Text("discoverySkipSummary"), totals.excluded, totals.forks, totals.archived)
-					}
 					if uiButtonChoice(c, label, m.inventoryFilter == i).Clicked() {
 						m.inventoryFilter = i
 					}
 				}
 			})
-			if !singleLine && totals.excluded > 0 {
-				ui.Text(c, fmt.Sprintf(m.Text("overviewSkipped"), totals.forks, totals.archived)).FontSize(12).TextColor(pal.TextMuted)
-			}
 		}
 		filter := m.inventoryFilter
 		s := selectInventory(inv.Repos, filter, m.repoQuery)
@@ -319,21 +322,55 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 				}
 			})
 		}
+		savedMode := func(name string) string {
+			if repo := store.FindRepo(m.cfgBase, name); repo != nil {
+				return repo.EffectiveWatchMode()
+			}
+			return ""
+		}
+		liveModeChange := func(r api.WatchRepo) bool {
+			row := editors[store.RepoKey(r.Name)]
+			return m.cfgDirty && m.cfgRevision != "" && inv.ConfigRevision == m.cfgRevision &&
+				len(row.ConfigIndices) < 2 && store.ValidRepoName(r.Name) && r.ScopeReason != "config_conflict" && row.Mode != savedMode(r.Name)
+		}
+		pending := 0
+		for _, r := range s.rows {
+			if liveModeChange(r) {
+				pending++
+			}
+		}
 		ui.Column(c).FillWidth().Gap(0).Children(func() {
 			if len(staged) > 0 {
-				ui.Text(c, fmt.Sprintf(m.Text("discoveryPreviewRows"), len(staged))).FontSize(12).TextColor(pal.TextMuted).Padding(4, 0, 2, 14)
-			}
-			if singleLine && matches > 0 {
-				m.inventoryTableHeader(c, pal, fullColumns)
+				ui.Text(c, fmt.Sprintf(m.Text("discoveryPreviewRows"), len(staged))).FontSize(12).Bold().TextColor(pal.Accent).Padding(4, 0, 2, 14)
 			}
 			for _, row := range staged {
 				m.inventoryRowShell(c, pal, row.Name, func() {
-					m.stagedRowCells(c, pal, row, fullColumns, singleLine)
+					m.stagedRowCells(c, pal, row, singleLine)
 				})
 			}
+			if pending > 0 {
+				ui.Text(c, m.Text("inventoryPendingMode")).FontSize(12).Bold().TextColor(pal.Accent).Padding(4, 0, 2, 14)
+			}
 			for _, r := range s.rows {
+				if !liveModeChange(r) {
+					continue
+				}
 				m.inventoryRowShell(c, pal, r.Name, func() {
-					m.inventoryRowCells(c, pal, r, editors[store.RepoKey(r.Name)], fullColumns, singleLine)
+					ui.Column(c).FillWidth().Gap(2).Children(func() {
+						ui.Text(c, r.Name).FontSize(13).Bold().TextColor(pal.Text)
+						ui.Text(c, m.modeLabel(savedMode(r.Name))+" → "+m.modeLabel(editors[store.RepoKey(r.Name)].Mode)).FontSize(12).TextColor(pal.Accent)
+					})
+				})
+			}
+			if singleLine && len(s.rows) > pending {
+				m.inventoryTableHeader(c, pal)
+			}
+			for _, r := range s.rows {
+				if liveModeChange(r) {
+					continue
+				}
+				m.inventoryRowShell(c, pal, r.Name, func() {
+					m.inventoryRowCells(c, pal, r, editors[store.RepoKey(r.Name)], singleLine)
 				})
 			}
 		})
@@ -447,19 +484,9 @@ func (m *Model) inventorySourceLabel(r api.WatchRepo) string {
 func (m *Model) inventoryDetails(c *ui.Context, pal palette, r api.WatchRepo) {
 	line := func(text string) { ui.Text(c, text).FontSize(12).TextColor(pal.TextMuted) }
 	line(fmt.Sprintf(m.Text("discoveryFacts"), m.inventoryTags(r.Sources), m.inventoryTags(r.Flags), m.modeLabel(r.WatchMode)))
-	if !r.InScope && r.ScopeReason != "" {
-		line(m.discoveryLabel(r.ScopeReason))
-	}
-	line(fmt.Sprintf(m.Text("repoAccessOperations"), m.Text("repoAccess_"+orDefault(r.ReadPulls, "undetermined")), m.Text("repoAccess_"+orDefault(r.WriteReview, "undetermined"))))
 	line(m.scanProgress(r, m.discoverySnapshot()))
-	if r.InScope && !scanDenied(r) && uiButtonSmall(c, m.Text("pickerEditScope"), btnQuiet).AlignSelf(ui.Start).Clicked() {
-		m.openRepoSettings(r.Name, reposRoutes)
-	}
 	if r.ErrorCode != nil {
 		ui.Text(c, m.discoveryReadError(*r.ErrorCode)).FontSize(12).TextColor(pal.Danger)
-	}
-	if r.AutoHoldReason != "" {
-		ui.Text(c, m.Text("discoveryHeld")+": "+m.discoveryLabel(r.AutoHoldReason)).FontSize(12).TextColor(pal.Danger)
 	}
 }
 

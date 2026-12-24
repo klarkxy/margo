@@ -290,6 +290,13 @@ func TestOrderedRulesReviewReworkRegressions(t *testing.T) {
 	cfgPT.Routes = []store.RouteConfig{{Name: "deep", Action: store.RouteActionReview, Plan: "groups", Timeout: "20m"}}
 	m.cfgBase, m.cfgForm = cfgPT, newConfigForm(cfgPT)
 	vCard := ui.NewTester(func(c *ui.Context) { m.renderRuleConditionChips(c, lightPalette, cfgPT.Routes[0]) }, 800, 200)
+	if vCard.HasText(m.Text("cfgTimeout") + ": 20m") {
+		t.Fatal("rule override details should start collapsed")
+	}
+	if err := vCard.Click(m.Text("ruleModelOptions")); err != nil {
+		t.Fatal(err)
+	}
+	vCard.Frame()
 	cardText := strings.Join(vCard.Texts(), " | ")
 	if !strings.Contains(cardText, m.Text("runPreviewPlan")+": "+m.planValueLabel("groups")) || !strings.Contains(cardText, m.Text("cfgTimeout")+": 20m") {
 		t.Fatalf("rule card missing plan/timeout badges: %s", cardText)

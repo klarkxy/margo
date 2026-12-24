@@ -119,8 +119,8 @@ func TestUIFindingsVerdictAndScope(t *testing.T) {
 			}
 		}
 		comp, model := t04ExactIndex(texts, m.Text("findingsComposition")), t04ExactIndex(texts, m.Text("modelSuggestion"))
-		if comp < 0 || model < 0 || comp >= model {
-			t.Fatalf("composition must render before the model suggestion: composition=%d model=%d texts=%q", comp, model, texts)
+		if comp < 0 || model < 0 || model >= comp {
+			t.Fatalf("model suggestion must render before the composition: composition=%d model=%d texts=%q", comp, model, texts)
 		}
 		boxes := t04PublishBoxes(v, m.Text("publish"))
 		if len(boxes) != 2 {
