@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"net/http"
 	"net/http/httptest"
@@ -571,8 +572,24 @@ func TestReviewPRRepoSettingsFlowToReviewAndDraft(t *testing.T) {
 
 func TestExecuteReviewWarnsDeprecatedGroupsPlan(t *testing.T) {
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		content := `{"findings":[]}`
+		switch {
+		case strings.Contains(body, "# Next task: review direction"):
+			content = `{"findings":[]}`
+		case strings.Contains(body, "# Next task: plan the review"):
+			content = `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"directions":[{"name":"a","focus":"check a.go","questions":["ok?"]}]}`
+		case strings.Contains(body, "# Your task: survey the change"):
+			content = "1. Purpose\nSmall change.\n2. Facts\na.go updated.\n3. Open questions\nNone."
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"findings\\\":[]}\"}}]}\n\ndata: [DONE]\n\n"))
+		encoded, _ := json.Marshal(content)
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%s}}]}\n\ndata: [DONE]\n\n", encoded)
 	}))
 	defer llmSrv.Close()
 
@@ -610,6 +627,9 @@ func TestExecuteReviewWarnsDeprecatedGroupsPlan(t *testing.T) {
 	}
 	if res.Manifest == nil || res.Manifest.Mode != "survey" {
 		t.Fatalf("expected legacy groups review to route via survey, got %+v", res.Manifest)
+	}
+	if len(res.Failures) != 0 {
+		t.Fatalf("expected unified survey/planner execution without failures, got %+v", res.Failures)
 	}
 }
 

@@ -548,6 +548,12 @@ func TestSurveyPlannerInvalidFallsBackToGroups(t *testing.T) {
 	if len(fallbackMsgs) < 3 {
 		t.Fatalf("expected fallback reviewer to inherit survey messages, got %d messages", len(fallbackMsgs))
 	}
+	if result.Assessment == nil || result.Assessment.Verdict != finding.AssessmentNeedsDecision {
+		t.Fatalf("planner fallback assessment = %+v, want %q", result.Assessment, finding.AssessmentNeedsDecision)
+	}
+	if len(result.Warnings) == 0 || !strings.Contains(result.Warnings[0], "planner failed") {
+		t.Fatalf("planner fallback warnings = %v, want planner failure warning", result.Warnings)
+	}
 }
 
 type surveyFailStreamer struct {

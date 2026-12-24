@@ -617,6 +617,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					if !missingModelEndpoint(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
 						err = nil
 						plannerFallback = true
+						result.Warnings = append(result.Warnings, "Review planner failed and fell back to a single general review direction; architectural direction assessment is unavailable.")
+						plannerAssessment = &finding.Assessment{
+							Verdict: finding.AssessmentNeedsDecision,
+							Summary: "Review planner failed and fell back to a single general review direction without architectural assessment.",
+						}
 						directions = []Direction{{
 							Name:      "Full Change Review",
 							Focus:     "Review all modified files, edge cases, and interactions introduced by this change.",
@@ -703,7 +708,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.Agents = append(result.Agents, report)
 		}
 	}
-	result.Warnings = append(append([]string(nil), opts.Input.ChecklistWarnings...), truncationWarnings(result.Agents)...)
+	result.Warnings = append(append(append([]string(nil), opts.Input.ChecklistWarnings...), result.Warnings...), truncationWarnings(result.Agents)...)
 	writeFailures := func() {
 		if len(result.Failures) > 0 || artifacts.Debug {
 			_ = artifacts.WriteJSON("failures.json", result.Failures)
