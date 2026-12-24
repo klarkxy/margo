@@ -1,7 +1,6 @@
 package tray
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -56,7 +55,7 @@ func TestReviewLimitsAcrossTray(t *testing.T) {
 			}
 			v.Frame()
 			visibleLabel(t, v, m.Text("cfgWaitForChecksDesc"), 480, 750)
-			visibleLabel(t, v, fmt.Sprintf(m.Text("cfgPRCount"), "2"), 480, 750)
+			visibleLabel(t, v, m.Text("cfgConcurrency"), 480, 750)
 			m.navigate(navReviews)
 			m.Select("o/r", 7)
 			m.compactDetail = true

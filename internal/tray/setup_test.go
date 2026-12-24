@@ -207,12 +207,13 @@ func TestSetupChecklistRendersAndNavigates(t *testing.T) {
 	}
 	m.SetActivePage(PageWorkbench)
 	tester := ui.NewTester(m.View, 480, 750)
-	for _, text := range []string{"初始配置", "1  默认模型", "2  审查范围", "3  发布方式", "仅手动", "选择仓库", "保留草稿", "待确认", "未完成"} {
+	for _, key := range []string{"setupTitle", "setupModelTitle", "setupScopeTitle", "setupPublishTitle", "setupManual", "setupPicker", "setupKeepLocal", "setupStatePending", "setupStateNotDone"} {
+		text := m.Text(key)
 		if !tester.HasText(text) {
 			t.Fatalf("setup guide missing %q", text)
 		}
 	}
-	if err := tester.Click("检查模型设置"); err != nil {
+	if err := tester.Click(m.Text("suggestModel")); err != nil {
 		t.Fatalf("click model suggestion: %v", err)
 	}
 	if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubModel {
@@ -227,8 +228,8 @@ func TestSetupChecklistPublishAndRepoNavigation(t *testing.T) {
 		page int
 		sub  int
 	}{
-		{"publish", "账号与发布", PageConfig, ConfigSubPublish},
-		{"repos", "选择仓库", PageRepos, ConfigSubModel},
+		{"publish", "setupPosting", PageConfig, ConfigSubPublish},
+		{"repos", "setupPicker", PageRepos, ConfigSubModel},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeClient{cfg: store.DefaultConfig(), hasCfg: true}
@@ -238,7 +239,7 @@ func TestSetupChecklistPublishAndRepoNavigation(t *testing.T) {
 			}
 			m.SetActivePage(PageWorkbench)
 			tester := ui.NewTester(m.View, 480, 750)
-			if err := tester.Click(tc.want); err != nil {
+			if err := tester.Click(m.Text(tc.want)); err != nil {
 				t.Fatalf("click %q: %v", tc.want, err)
 			}
 			assertSetupReadOnly(t, m, f)
