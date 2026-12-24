@@ -315,18 +315,6 @@ type repoResolution struct {
 	Diffs   map[string]bool // fields where conflicting entries differed
 }
 
-func (m *Model) roleRepairPending() bool {
-	if m.cfgForm.ConfirmRoleRepair {
-		return false
-	}
-	for _, issue := range store.ConfigIssues(m.cfgBase) {
-		if issue.Code == "invalid_role" {
-			return true
-		}
-	}
-	return false
-}
-
 func (m *Model) repoResolutionSummary(res repoResolution) string {
 	cfg := res.Config
 	pick := func(key string) string {

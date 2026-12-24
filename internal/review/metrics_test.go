@@ -417,7 +417,6 @@ func TestSurveyWasteEstTokensBreakdownAndNoDoubleCount(t *testing.T) {
 func TestMetricsCollectorConcurrencyAndNilSafety(t *testing.T) {
 	// Nil safety.
 	var nilCollector *MetricsCollector
-	nilCollector.SetMode("fast_path")
 	nilCollector.RecordFailoverWait(time.Second)
 	nilCollector.RecordSurveyMessages(nil)
 	nilCollector.RecordDirectionResult("d:1", "n", "f", 1, nil)

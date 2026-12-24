@@ -1,6 +1,28 @@
 # 仓库配置验收索引
 
-操作示例见[中文说明](README.zh-CN.md#在托盘中单独监控一个外部仓库)和[英文说明](../README.md#watch-one-external-repository-in-the-tray)。
+本文档汇总仓库设置系列 R01–R11 的交付索引、手动操作样例与离线复现步骤。
+
+## 操作示例：在托盘中单独监控一个外部仓库
+
+1. 打开 **仓库 > 自动发现**，查看来源名单。假设登录账号是 `reviewer`，来源是 `team`，保留这份名单即可，无需添加 `outside`。
+2. 打开 **仓库列表 > 添加仓库**，输入 `outside/project`，选择 **始终监控**。在仓库详情里选择 **仅存本地草稿**，再应用更改。以后切换全局自动发布或恢复审查参数，都会保留该仓库的发布选择。
+3. 试着改选 **跟随自动发现**，查看选项下方的说明。该仓库会退出监控。在应用前撤回这项修改，即可保留 **始终监控**。
+
+在 **自动审查范围** 中，PR 需同时满足账号关系和作者角色两个条件。即使选择 **不限关系**，角色为 `CONTRIBUTOR` 的外部贡献者仍在默认角色名单之外。扩大角色名单会影响所有监控仓库。在 **高级 · 例外规则** 中试算模型只会展示参数，不改变初筛资格。
+
+预览中的开放 PR 总数包含可能未通过初筛的 PR，不能直接当作待审数；写权限未知时，能否发布仍待确认；部分来源不可用时，预览可能只涵盖部分影响。
+
+### Walkthrough (English): Watch one external repository in the tray
+
+1. In **Repositories > Discovery**, check the owners you follow. If you sign in as `reviewer` and follow `team`, leave `outside` off the list.
+2. Open **Repository list > Add repository**. Enter `outside/project` and choose **Always watch**. In the repository details, select **Local draft only** before you apply changes. This choice survives changes to global auto-post and resets of review parameters.
+3. To check the effect of **Follow discovery**, select it and read the explanation below the selector. This repository would leave monitoring. Undo the pending edit before applying to keep **Always watch**.
+
+Under **Auto-review scope**, a PR must match both the account relationship and the author role. Even with **Any relationship**, the default roles exclude an external author with the `CONTRIBUTOR` role. Expanding the role list affects all watched repositories. A model preview in **Advanced · Exceptions** leaves screening rules unchanged.
+
+An open PR count in previews includes PRs that may fail screening, unknown write access leaves publishing unconfirmed, and if a source is unavailable the preview may cover only part of the change.
+
+## 任务索引
 
 | 任务 | Issue | PR |
 | --- | --- | --- |

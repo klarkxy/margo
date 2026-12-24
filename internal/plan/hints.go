@@ -82,24 +82,6 @@ func IsCommentOnly(f *diff.File) bool {
 	return summary == commentOnlySummary
 }
 
-func isItemCommentOnly(item Item) bool {
-	if item.File == nil {
-		return false
-	}
-	if item.Hunks == nil {
-		return IsCommentOnly(item.File)
-	}
-	hunks := make([]*diff.Hunk, 0, len(item.Hunks))
-	for _, idx := range item.Hunks {
-		if idx >= 0 && idx < len(item.File.Hunks) {
-			hunks = append(hunks, item.File.Hunks[idx])
-		}
-	}
-	sub := *item.File
-	sub.Hunks = hunks
-	return IsCommentOnly(&sub)
-}
-
 func leadingIndent(s string) int {
 	n := 0
 	for n < len(s) && (s[n] == ' ' || s[n] == '\t') {
@@ -367,12 +349,11 @@ func ChangeHints(files []*diff.File, maxBytes int) string {
 	sorted := append([]*diff.File(nil), files...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
 
-	// Compute lightweight profiles without building full numbered diff strings
-	// or affinity edges.
+	// Compute lightweight profiles without building full numbered diff strings.
 	profiles := make([]fileProfile, len(sorted))
 	var migrations, configKeys, commentOnly, coordinated, shared []string
 	for i, f := range sorted {
-		info := profileFile(f, false)
+		info := profileFile(f)
 		profiles[i] = info
 		safePath := sanitizeHintPath(f.Path)
 		if info.commentOnly {
@@ -382,7 +363,7 @@ func ChangeHints(files []*diff.File, maxBytes int) string {
 		}
 	}
 
-	postings, _ := buildPostings(sorted, profiles)
+	postings := buildPostings(sorted, profiles)
 	for _, row := range sharedChanges(postings) {
 		line, cat := formatSharedRow(sorted, row)
 		switch cat {

@@ -298,11 +298,11 @@ func surveyTestInput(t *testing.T) *source.ReviewInput {
 	return &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: files}}
 }
 
-func TestSurveyDirectionsIndependentOfGroupLimit(t *testing.T) {
+func TestSurveyRunsAllPlannedDirections(t *testing.T) {
 	const directions = 8
 	streamer := &surveyRoleStreamer{planSize: directions}
 	result, err := Run(t.Context(), Options{
-		Input: surveyTestInput(t), Client: streamer, Model: "fake", MaxGroups: 6,
+		Input: surveyTestInput(t), Client: streamer, Model: "fake",
 	})
 	if err != nil {
 		t.Fatal(err)
