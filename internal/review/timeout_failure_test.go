@@ -47,6 +47,43 @@ func agentReportByName(t *testing.T, result Result, name string) AgentReport {
 	return AgentReport{}
 }
 
+type blockBothDirectionsStreamer struct{}
+
+func (s *blockBothDirectionsStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	last := req.Messages[len(req.Messages)-1]
+	text := ""
+	for _, p := range last.Parts {
+		text += p.Text
+	}
+	switch {
+	case strings.Contains(text, "plan the review"):
+		out := `{"directions":[{"name":"d1","focus":"f1","questions":["q1?"]},{"name":"d2","focus":"f2","questions":["q2?"]}]}`
+		return func(yield func(llm.Event, error) bool) {
+			for _, ev := range terminalEvents("", out) {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}
+	case strings.Contains(text, "review direction"):
+		return func(yield func(llm.Event, error) bool) {
+			if !yield(llm.Event{Kind: llm.EventTextDelta, Text: ""}, nil) {
+				return
+			}
+			<-ctx.Done()
+			yield(llm.Event{}, ctx.Err())
+		}
+	default:
+		return func(yield func(llm.Event, error) bool) {
+			for _, ev := range terminalEvents("", "1. Purpose\nCheck.") {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}
+	}
+}
+
 func TestBudgetTimeoutNamesTimeoutWhileWaitingForSlot(t *testing.T) {
 	const timeout = 200 * time.Millisecond
 	artifacts, err := NewArtifacts()
@@ -54,12 +91,12 @@ func TestBudgetTimeoutNamesTimeoutWhileWaitingForSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer artifacts.Close()
-	result, err := Run(context.Background(), Options{Input: testInput(), Client: &blockAllStreamer{}, Model: "fake", Plan: "survey", Timeout: timeout, Pool: NewWorkerPool(1), Artifacts: artifacts})
+	result, err := Run(context.Background(), Options{Input: testInput(), Client: &blockBothDirectionsStreamer{}, Model: "fake", Plan: "survey", Timeout: timeout, Pool: NewWorkerPool(1), Artifacts: artifacts})
 	if err == nil || !errors.Is(err, ErrReviewTimeout) {
 		t.Fatalf("expected a review timeout error, got %v", err)
 	}
-	if len(result.Failures) != 1 {
-		t.Fatalf("expected fast-path reviewer to fail, got %#v", result.Failures)
+	if len(result.Failures) != 2 {
+		t.Fatalf("expected active and slot-waiting direction reviewers to fail, got %#v", result.Failures)
 	}
 	for _, failure := range result.Failures {
 		assertTimeoutFailure(t, failure.Agent, failure.Error, timeout)
