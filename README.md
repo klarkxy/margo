@@ -36,6 +36,10 @@ go install github.com/klarkxy/margo/cmd/margo-tray@latest
 
 From a local checkout, `go build ./cmd/margo` and `go build ./cmd/margo-tray` (on Windows add `-ldflags -H=windowsgui`) produce the same binaries. On Linux, `margo-tray` requires GTK 3 and a graphical session; the tray icon also requires `libayatana-appindicator3-1`. GUI launchers do not inherit shell variables, so store API keys in the OS credential keyring (`margo providers` or `margo-tray`), set user environment variables, or start `margo-tray` from a configured shell.
 
+### Agent Skill (Headless CLI)
+
+If you prefer not to install `margo-tray`, point your coding agent directly to [skills/margo-cli/SKILL.md](skills/margo-cli/SKILL.md) to install `margo`, configure providers and models, run local diff/PR reviews, and operate headless `margo serve` PR watching.
+
 ## Setup
 
 Onboard a provider from the CLI using built-in presets (`openai`, `anthropic`, `deepseek`, `gemini`, `openrouter`, `magpie`) or a custom gateway URL. API keys are never written to `config.json`; store them in the OS credential keyring via `--key-stdin` (or `margo-tray`), or reference an environment variable via `--key-env`:
