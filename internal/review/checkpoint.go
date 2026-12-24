@@ -196,15 +196,15 @@ func (s *CheckpointStore) Delete(key string) error {
 	return err
 }
 
-func ComputeInputFingerprint(common CommonPrompts, opts Options, fastPath bool) string {
+func ComputeInputFingerprint(common CommonPrompts, opts Options) string {
 	snap := opts.checklists
 	if snap == nil {
 		snap = newChecklistSnapshot(context.Background(), opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap)
 	}
-	return computeInputFingerprintWithSnapshot(common, opts, fastPath, snap)
+	return computeInputFingerprintWithSnapshot(common, opts, snap)
 }
 
-func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, fastPath bool, snap *checklistSnapshot) string {
+func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, snap *checklistSnapshot) string {
 	h := sha256.New()
 	writePart := func(val string) {
 		_, _ = fmt.Fprintf(h, "%d:", len(val))
@@ -212,7 +212,7 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, fas
 		_, _ = h.Write([]byte{'\n'})
 	}
 	// Version the identity separately from the persisted checkpoint layout.
-	writePart("v6")
+	writePart("v7")
 	writeToolContract(writePart)
 	if in := opts.Input; in != nil {
 		writePart("input")
@@ -267,25 +267,15 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, fas
 	}
 	writePart(opts.Language)
 	writePart(normalizePlan(opts.Plan))
-	writePart(strconv.FormatBool(fastPath))
 	if opts.Input != nil && len(opts.Input.Prior) > 0 {
 		writePart(RecheckTask(opts.Input.Prior, opts.Language))
 	} else {
 		writePart("")
 	}
-	writePart(template("task-review.md"))
+	writePart(template("task-direction.md"))
 	writePart(template("format-findings.md"))
-	writePart(template("format-findings-assessed.md"))
 	writePart(assessmentInstructions(opts.Language))
 	writePart(strconv.FormatBool(common.FullDiff))
-	if fastPath && opts.Input != nil && opts.Input.Diff != nil {
-		paths := reviewedPaths(opts.Input)
-		checklistsSection := ""
-		if snap != nil {
-			checklistsSection = snap.RenderReviewSection(paths)
-		}
-		writePart(fastPathTask(paths, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst))
-	}
 	if opts.Experiments.Any() {
 		writePart("experiments")
 		writePart(strconv.FormatBool(opts.Experiments.ConservativeFilter))

@@ -55,17 +55,6 @@ func findingsSchema() json.RawMessage {
 }`)
 }
 
-func assessedFindingsSchema() json.RawMessage {
-	return json.RawMessage(`{
-  "type": "object",
-  "required": ["findings"],
-  "properties": {
-    "assessment": ` + assessmentPropertyJSON + `,
-    "findings": ` + findingsItemsJSON + `
-  }
-}`)
-}
-
 type Direction struct {
 	Name      string   `json:"name"`
 	Focus     string   `json:"focus"`

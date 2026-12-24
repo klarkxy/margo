@@ -381,11 +381,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	common := BuildCommonWithBudget(opts.Input, opts.Language, opts.ContextWindow)
 	opts.checklists = newChecklistSnapshot(ctx, opts.Input, opts.DisableBuiltInChecklists, opts.ChecklistByteCap)
 	reviewed := opts.Input.Diff.Reviewed()
-	fastPath := shouldUseFastPath(opts, common)
-	if !fastPath && len(reviewed) > 0 {
+	if len(reviewed) > 0 {
 		opts.surveyTaskText = surveyTaskForOpts(common, opts, opts.checklists)
 	}
-	fingerprint := computeInputFingerprintWithSnapshot(common, opts, fastPath, opts.checklists)
+	fingerprint := computeInputFingerprintWithSnapshot(common, opts, opts.checklists)
 	// Route the whole review (including resumed turns) by its stable input identity.
 	opts.sessionID = fingerprint[:32]
 	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
@@ -441,9 +440,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		excludedSet = opts.Input.Anchor
 	}
 	initialMode := "survey"
-	if fastPath {
-		initialMode = "fast_path"
-	}
 	reviewedLines := 0
 	for _, f := range reviewed {
 		reviewedLines += f.Added + f.Deleted
@@ -579,28 +575,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	case len(reviewed) == 0:
 		progress("recheck")
 		startRecheck(nil, 1, true)
-	case fastPath:
-		outcome, fail, rep, rerr := runFastPathReviewer(ctx, opts, common, reviewed, env, artifacts, cp, gate, addUsage, progress, func() {
-			startRecheck(nil, 2, true)
-		})
-		reviewers = []reviewerOutcome{outcome}
-		reviewerAgents = []AgentReport{rep}
-		if fail != nil {
-			reviewerFailures = []Failure{*fail}
-		}
-		err = rerr
-		applyFastPathOutcome(manifestBuilder, outcome, budgetFired() && parent.Err() == nil, opts.Timeout)
-		if rerr == nil {
-			result.Assessment = outcome.assessment
-		} else {
-			reason := diff.ExclusionAgentFailed
-			if budgetFired() && (errors.Is(rerr, context.Canceled) || errors.Is(rerr, ErrReviewTimeout)) {
-				reason = diff.ExclusionTimedOut
-			}
-			for _, p := range outcome.files {
-				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: p, Reason: reason})
-			}
-		}
 	default:
 		var surveyRes agent.Result
 		var surveyReport AgentReport

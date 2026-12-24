@@ -1142,39 +1142,6 @@ func truncationFailureReason(stats agent.Stats) string {
 	return "reviewer reached budget limit and wrapped up early"
 }
 
-// applyFastPathOutcome records the single-agent FastPath reviewer outcome
-// against all selected files in the coverage manifest.
-func applyFastPathOutcome(mb *ManifestBuilder, outcome reviewerOutcome, budgetFired bool, timeout time.Duration) {
-	if mb == nil {
-		return
-	}
-	if outcome.err != nil {
-		class := classifyFailure(outcome.err)
-		reason := outcome.err.Error()
-		if budgetFired && (errors.Is(outcome.err, context.Canceled) || errors.Is(outcome.err, ErrReviewTimeout)) {
-			class = store.FailureTimeout
-			reason = (&reviewTimeoutError{timeout: timeout}).Error()
-		}
-		for _, p := range outcome.files {
-			_ = mb.MarkFailed(p, class, reason)
-		}
-		return
-	}
-	if isTruncatedStop(outcome.stats) {
-		class := classifyStopReason(outcome.stats)
-		reason := truncationFailureReason(outcome.stats)
-		for _, p := range outcome.files {
-			_ = mb.MarkFailed(p, class, reason)
-		}
-		return
-	}
-	if outcome.reused {
-		_ = mb.MarkAllPendingFilesReused()
-		return
-	}
-	_ = mb.MarkAllPendingFilesCompleted()
-}
-
 // applyDirectionOutcomes records terminal direction outcomes for survey mode
 // and reconciles the sealed file denominator against direction completeness.
 // CRITICAL: files are marked completed/reused ONLY when every planned direction

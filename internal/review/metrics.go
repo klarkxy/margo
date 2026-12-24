@@ -34,7 +34,7 @@ type RunMetricsInit struct {
 // AgentMeta identifies an agent registered with a MetricsCollector.
 type AgentMeta struct {
 	Name        string
-	Kind        string // "survey", "planner", "reviewer", "fast_path", "recheck", "filter"
+	Kind        string // "survey", "planner", "reviewer", "recheck", "filter"
 	Model       string
 	Effort      string
 	Spilled     bool
@@ -158,7 +158,7 @@ func NewMetricsCollector(init RunMetricsInit) *MetricsCollector {
 	}
 }
 
-// SetMode updates the effective review mode (e.g. "survey", "fast_path", "groups").
+// SetMode updates the effective review mode (e.g. "survey", "recheck").
 func (c *MetricsCollector) SetMode(mode string) {
 	if c == nil {
 		return

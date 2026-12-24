@@ -87,30 +87,6 @@ const reasoningFirstFindingsFormat = `{
   ]
 }`
 
-const reasoningFirstAssessedFindingsFormat = `{
-  "findings": [
-    {
-      "path": "path/to/file",
-      "start_line": 1,
-      "end_line": 1,
-      "title": "...",
-      "scenario": "...",
-      "evidence": [
-        { "path": "path/to/file", "start_line": 1, "end_line": 1, "note": "..." }
-      ],
-      "example": "...",
-      "fix": "...",
-      "kind": "bug | security | investigate",
-      "severity": "critical | error | warning | info"
-    }
-  ],
-  "assessment": {
-    "summary": "...",
-    "direction": "...",
-    "verdict": "approved | needs-decision | changes-requested"
-  }
-}`
-
 const defaultPlanJSONBlock = "```json\n" + `{
   "assessment": {
     "verdict": "approved | needs-decision | changes-requested",
@@ -146,20 +122,6 @@ func findingsSchemaFor(reasoningFirst bool) json.RawMessage {
   "required": ["findings"],
   "properties": {
     "findings": ` + reasoningFirstFindingsItemsJSON + `
-  }
-}`)
-}
-
-func assessedFindingsSchemaFor(reasoningFirst bool) json.RawMessage {
-	if !reasoningFirst {
-		return assessedFindingsSchema()
-	}
-	return json.RawMessage(`{
-  "type": "object",
-  "required": ["findings"],
-  "properties": {
-    "findings": ` + reasoningFirstFindingsItemsJSON + `,
-    "assessment": ` + reasoningFirstAssessmentPropertyJSON + `
   }
 }`)
 }
