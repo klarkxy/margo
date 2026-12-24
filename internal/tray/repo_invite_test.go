@@ -15,6 +15,17 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestAccessMatchesInventoryRepoIncludesRenamedAndUndetermined(t *testing.T) {
+	st := gh.RepoAccess{Repo: "org/old-name", RenamedTo: "org/new-name", ReadPulls: gh.AccessUndetermined, WriteReview: gh.AccessNoAccess}
+	r := api.WatchRepo{Name: "org/new-name"}
+	if !accessMatchesInventoryRepo(st, r) {
+		t.Fatal("renamed actionable access record did not match visible inventory row")
+	}
+	if !repoAccessActionable(st) {
+		t.Fatal("no-access state should remain actionable with read permission undetermined")
+	}
+}
+
 func TestRepositoryPickerInviteHelperAndAccept(t *testing.T) {
 	f := &fakeClient{
 		githubLogin: "margo-bot",

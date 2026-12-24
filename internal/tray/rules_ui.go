@@ -305,7 +305,7 @@ func (m *Model) ruleLiveHitCounts() (hits, ruleUnknown []int, unmatched, unknown
 	return nil, nil, 0, 0, false, previewErr
 }
 
-func (m *Model) renderRuleConditionChips(c *ui.Context, pal palette, route store.RouteConfig) {
+func (m *Model) renderRuleConditionChips(c *ui.Context, pal palette, route store.RouteConfig, rowIndex ...int) {
 	ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 		for _, w := range route.Who {
 			uiBadge(c, m.Text("ruleWhoLabel")+": "+m.ruleWhoTokenLabel(w), toneInfo)
@@ -327,9 +327,13 @@ func (m *Model) renderRuleConditionChips(c *ui.Context, pal palette, route store
 	if route.Model == "" && route.Intensity == "" && route.Effort == "" && route.Plan == "" && route.Timeout == "" {
 		return
 	}
-	key := "rule-card:overrides:" + route.Name
+	index := 0
+	if len(rowIndex) > 0 {
+		index = rowIndex[0]
+	}
+	key := fmt.Sprintf("rule-card:overrides:%d", index)
 	open := m.IsExpanded(key)
-	if uiDisclosure(c, m.Text("ruleModelOptions"), open).Clicked() {
+	if uiDisclosure(c, m.Text("ruleModelOptions"), open).Key(key).Label(fmt.Sprintf("%s #%d", m.Text("ruleModelOptions"), index+1)).Clicked() {
 		m.SetExpanded(key, !open)
 	}
 	if !open {

@@ -15,7 +15,7 @@ func TestAutoPostRuleOnlyScope(t *testing.T) {
 		t.Run(lang, func(t *testing.T) {
 			m, _ := onboardingModel(t, lang, nil)
 			v := ui.NewTester(func(c *ui.Context) { m.autoPostScopeLines(c, cfg) }, 520, 350)
-			if !v.HasText(m.Text("cfgAutoPostGlobalOffRules")) || !v.HasText(m.Text("cfgAutoPostRulePrecedence")) || v.HasText(m.Text("cfgAutoPostScopeOff")) {
+			if !v.HasText(m.Text("cfgAutoPostConfiguredRules")) || !v.HasText(m.Text("cfgAutoPostRulePrecedence")) || v.HasText(m.Text("cfgAutoPostScopeOff")) {
 				t.Fatalf("misleading scope for rule-only auto-post: %v", v.Texts())
 			}
 		})

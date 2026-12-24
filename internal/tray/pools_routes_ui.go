@@ -314,7 +314,7 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 				}
 				ui.Text(c, m.Text(strategyHint)).FontSize(12).TextColor(pal.TextMuted).MaxLines(2)
 				advanced := m.IsExpanded(advancedKey) || strings.HasPrefix(m.focusConfigKey, "pool:"+name+":models.")
-				if uiDisclosure(c, m.Text("poolAdvanced"), advanced).Key(advancedKey).AlignSelf(ui.Start).FocusRing(true).Clicked() {
+				if uiDisclosure(c, m.Text("poolAdvanced"), advanced).Key(advancedKey).Label(m.Text("poolAdvanced") + " " + ref).AlignSelf(ui.Start).FocusRing(true).Clicked() {
 					advanced = !advanced
 				}
 				m.SetExpanded(advancedKey, advanced)
@@ -456,10 +456,10 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 					}
 				})
 
-				advanced := m.IsExpanded("pool-advanced:new")
-				if uiDisclosure(c, m.Text("poolAdvanced"), advanced).Clicked() {
+				advanced := m.IsExpanded("pool-new:advanced")
+				if uiDisclosure(c, m.Text("poolAdvanced"), advanced).Key("pool-new:advanced").Label(m.Text("poolAdvanced") + " · " + m.Text("poolAddToggle")).Clicked() {
 					advanced = !advanced
-					m.SetExpanded("pool-advanced:new", advanced)
+					m.SetExpanded("pool-new:advanced", advanced)
 				}
 				if advanced {
 					newOverflow := m.cfgForm.NewPoolOverflow
@@ -1303,7 +1303,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 					})
 
 					if !editing {
-						m.renderRuleConditionChips(c, pal, *route)
+						m.renderRuleConditionChips(c, pal, *route, idx)
 					}
 					m.routeWarning(c, pal, *route)
 					m.routeNotices(c, pal, idx, *route)
