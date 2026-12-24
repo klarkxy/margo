@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/state"
@@ -189,5 +190,45 @@ func TestPRStrictReadsTrackedPostedFactsWithoutMutatingState(t *testing.T) {
 	}
 	if tracked, posted, err := state.ReadPRFacts(stateDir, state.NewPRKey("o", "r", 3)); err != nil || !tracked || !posted {
 		t.Fatalf("legacy posted draft ReadPRFacts = (%v,%v,%v), want (true,true,nil)", tracked, posted, err)
+	}
+}
+
+func TestPRResultReportUsesDraftLanguage(t *testing.T) {
+	draft := store.Draft{
+		ID: "d1", Owner: "o", Repo: "r", Number: 7, HeadSHA: "abcdef1234567",
+		Rechecks: []finding.Recheck{{ID: "recheck-1", Status: finding.RecheckResolved, Title: "model title", Note: "model note"}},
+	}
+	output := func(language string, asJSON bool) string {
+		draft.Language = language
+		client := fakePRDraftClient{draft: draft, preview: sink.DraftPreview(draft, nil, nil)}
+		attempt := engine.AttemptView{ID: "a1", DraftID: draft.ID, Model: "fake/model"}
+		return captureStdout(t, func() {
+			if code := printPRResult(t.Context(), client, attempt, asJSON, false); code != 0 {
+				t.Fatalf("printPRResult exit = %d", code)
+			}
+		})
+	}
+	englishJSON := output("en", true)
+	for _, want := range []string{`"draft_id": "d1"`, `"attempt_id": "a1"`, `"status": "resolved"`} {
+		if !strings.Contains(englishJSON, want) {
+			t.Errorf("JSON missing %q:\n%s", want, englishJSON)
+		}
+	}
+	for _, tc := range []struct{ lang, saved, heading, status, command string }{
+		{"zh", "草稿已保存", "复核结果", "已解决", "发布命令"},
+		{"ja", "下書きを保存しました", "再確認の結果", "解決済み", "投稿コマンド"},
+		{"", "Draft saved", "Rechecks", "resolved", "Post with"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			out := output(tc.lang, false)
+			for _, want := range []string{tc.saved + ": d1", tc.heading + ":", tc.status + " recheck-1: model title model note", tc.command + ": margo post d1"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("report missing %q:\n%s", want, out)
+				}
+			}
+			if got := output(tc.lang, true); got != englishJSON {
+				t.Errorf("locale changed JSON:\n%s\nwant:\n%s", got, englishJSON)
+			}
+		})
 	}
 }

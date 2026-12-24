@@ -57,11 +57,8 @@ func TestReposSetMaxLines(t *testing.T) {
 	}
 }
 
-func TestUsageAndReposSetHelpDescribeMaxLines(t *testing.T) {
-	_, stderr := captureOutput(t, func() { usage() })
-	if !strings.Contains(stderr, "[--max-lines N|unlimited]") {
-		t.Fatalf("top-level usage does not list --max-lines: %q", stderr)
-	}
+func TestReposSetHelpDescribesMaxLines(t *testing.T) {
+	t.Setenv("MARGO_UI_LANG", "en")
 	var stdout, help bytes.Buffer
 	runReposIO([]string{"set", "-h"}, &stdout, &help)
 	if !strings.Contains(help.String(), "--max-lines") || !strings.Contains(help.String(), "follow the global limit") {

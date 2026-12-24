@@ -353,7 +353,7 @@ func runModels(args []string) int {
 	concurrencyFlag := fs.Int("max-concurrency", 0, "optional cap on concurrent workers for this model (0 restores unlimited)")
 	jsonOut := fs.Bool("json", false, "write JSON model list")
 	valueFlags := map[string]bool{"set": true, "model": true, "repo": true, "author": true, "filter": true, "provider": true, "protocol": true, "effort": true, "max-concurrency": true}
-	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, valueFlags)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 0 {

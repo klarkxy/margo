@@ -54,7 +54,7 @@ func runPoolsList(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("pools list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "write JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, args); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 0 {
@@ -125,7 +125,7 @@ func runPoolsAdd(args []string, stdout, stderr io.Writer) int {
 	setDefault := fs.Bool("set-default", false, "set global default model to @<name>")
 	replace := fs.Bool("replace", false, "overwrite existing pool if it already exists")
 	valueFlags := map[string]bool{"strategy": true, "effort": true, "idle-timeout": true}
-	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, valueFlags)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() < 2 {
@@ -210,7 +210,7 @@ func runPoolsAdd(args []string, stdout, stderr io.Writer) int {
 func runPoolsRemove(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("pools remove", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, args); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {

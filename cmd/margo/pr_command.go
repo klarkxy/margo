@@ -126,7 +126,7 @@ func runPRContext(parent context.Context, args []string) int {
 			fmt.Fprintln(os.Stderr, llm.SanitizeErrorText(err.Error()))
 			return exitCode(err)
 		}
-		return printLocalResult(pr.Review, pr.Model, false, *asJSON, false, *verbose)
+		return printLocalResult(pr.Review, pr.Model, false, *asJSON, false, *verbose, sink.ReportLanguage(pr.Language))
 	}
 	client, code := mustServiceClient(ctx, os.Stderr)
 	if client == nil {
@@ -291,27 +291,28 @@ func printPRResult(ctx context.Context, client interface {
 		fmt.Println(string(data))
 		return 0
 	}
-	fmt.Printf("Draft saved: %s\n\n", draft.ID)
+	l := sink.ReportLanguage(draft.Language)
+	fmt.Printf("%s: %s\n\n", l.Text("Draft saved", "草稿已保存", "下書きを保存しました"), draft.ID)
 	fmt.Print(preview)
 	if len(draft.Rechecks) > 0 {
-		fmt.Println("\nRechecks:")
+		fmt.Printf("\n%s:\n", l.Text("Rechecks", "复核结果", "再確認の結果"))
 		for _, recheck := range draft.Rechecks {
-			fmt.Printf("- %s %s: %s %s\n", recheck.Status, recheck.ID, recheck.Title, recheck.Note)
+			fmt.Printf("- %s %s: %s %s\n", l.RecheckStatus(recheck.Status), recheck.ID, recheck.Title, recheck.Note)
 		}
 	}
-	fmt.Printf("\nPost with: margo post %s\n", draft.ID)
-	printExcluded(excludedOutsideCoverage(sinkExcluded(draft.Excluded), meta.Coverage))
-	printIncompleteDirections(directionsOutsideCoverage(draft.IncompleteDirections, meta.Coverage))
+	fmt.Printf("\n%s: margo post %s\n", l.Text("Post with", "发布命令", "投稿コマンド"), draft.ID)
+	printExcluded(l, excludedOutsideCoverage(sinkExcluded(draft.Excluded), meta.Coverage))
+	printIncompleteDirections(l, directionsOutsideCoverage(draft.IncompleteDirections, meta.Coverage))
 	if preview == "" {
-		if cov := sink.CoverageTerminal(meta.Coverage); cov != "" {
+		if cov := l.CoverageTerminal(meta.Coverage); cov != "" {
 			fmt.Print(cov)
 		}
 	}
-	printWarnings(draft.Warnings)
+	printWarnings(l, draft.Warnings)
 	if verbose {
 		usage := llmUsage(attempt.Usage)
-		fmt.Printf("model=%s duration=%s usage: total=%d tokens (uncached_input=%d cache_read=%d cache_write=%d output=%d reasoning=%d)\n",
-			attempt.Model, attempt.FinishedAt.Sub(attempt.StartedAt).Round(time.Millisecond), usage.Total(), usage.UncachedInput, usage.CacheRead, usage.CacheWrite, usage.Output, usage.Reasoning)
+		fmt.Printf("model=%s duration=%s %s: total=%d tokens (uncached_input=%d cache_read=%d cache_write=%d output=%d reasoning=%d)\n",
+			attempt.Model, attempt.FinishedAt.Sub(attempt.StartedAt).Round(time.Millisecond), l.Text("usage", "用量", "使用量"), usage.Total(), usage.UncachedInput, usage.CacheRead, usage.CacheWrite, usage.Output, usage.Reasoning)
 	}
 	return 0
 }

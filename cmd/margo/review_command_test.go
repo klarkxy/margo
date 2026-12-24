@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
@@ -16,7 +17,7 @@ import (
 func TestVerboseReviewPreservesJSON(t *testing.T) {
 	var code int
 	out := captureStdout(t, func() {
-		code = printLocalReview(review.Result{LogDir: "test-logs"}, sink.Metadata{LogDir: "test-logs"}, true, false, true)
+		code = printLocalReview(review.Result{LogDir: "test-logs"}, sink.Metadata{LogDir: "test-logs"}, true, false, true, "")
 	})
 	if code != 0 || !json.Valid([]byte(out)) || !strings.Contains(out, "test-logs") {
 		t.Fatalf("exit = %d, stdout = %q", code, out)
@@ -48,12 +49,12 @@ func TestPrintReviewSummary(t *testing.T) {
 	}
 	const usage = "usage: total=46 tokens (uncached_input=10 cache_read=20 cache_write=10 output=6 reasoning=4)"
 	var out strings.Builder
-	printReviewSummary(&out, result, false)
+	printReviewSummary(&out, result, false, "")
 	if got, want := out.String(), usage+"\n"; got != want {
 		t.Errorf("default summary = %q, want %q", got, want)
 	}
 	out.Reset()
-	printReviewSummary(&out, result, true)
+	printReviewSummary(&out, result, true, "")
 	if got, want := out.String(), "log artifacts: review-logs\n"+usage+" cache_hit_rate=50.0% duration=1s\n"; got != want {
 		t.Errorf("verbose summary = %q, want %q", got, want)
 	}
@@ -94,7 +95,7 @@ func TestLocalReviewOutputsCoverageSummary(t *testing.T) {
 	}
 	res := review.Result{LogDir: "test-logs", Coverage: cov}
 	jsonOut := captureStdout(t, func() {
-		if code := printLocalResult(res, "fake", false, true, false, false); code != 0 {
+		if code := printLocalResult(res, "fake", false, true, false, false, ""); code != 0 {
 			t.Fatalf("json exit = %d", code)
 		}
 	})
@@ -105,7 +106,7 @@ func TestLocalReviewOutputsCoverageSummary(t *testing.T) {
 		t.Fatalf("sensitive path leaked in json output:\n%s", jsonOut)
 	}
 	mdOut := captureStdout(t, func() {
-		if code := printLocalResult(res, "fake", false, false, true, false); code != 0 {
+		if code := printLocalResult(res, "fake", false, false, true, false, ""); code != 0 {
 			t.Fatalf("md exit = %d", code)
 		}
 	})
@@ -113,11 +114,59 @@ func TestLocalReviewOutputsCoverageSummary(t *testing.T) {
 		t.Fatalf("unexpected md output:\n%s", mdOut)
 	}
 	termOut := captureStdout(t, func() {
-		if code := printLocalResult(res, "fake", false, false, false, false); code != 0 {
+		if code := printLocalResult(res, "fake", false, false, false, false, ""); code != 0 {
 			t.Fatalf("term exit = %d", code)
 		}
 	})
 	if !strings.Contains(termOut, "Coverage: partial (1/2 files)") || !strings.Contains(termOut, "- z.go (timeout)") || strings.Contains(termOut, ".env") {
 		t.Fatalf("unexpected terminal output:\n%s", termOut)
+	}
+}
+
+func TestLocalReviewReportUsesEffectiveLanguage(t *testing.T) {
+	result := review.Result{
+		Assessment: &finding.Assessment{Verdict: sink.VerdictNeedsDecision, Summary: "model summary", Direction: "model direction"},
+		Coverage: &store.CoverageSummary{
+			Status: store.CoveragePartial, SelectedFiles: 2, CompletedFiles: 1, FailedFiles: 1,
+			UnreviewedFiles: []string{"slow.go"},
+			Failures:        []store.CoverageFailure{{Path: "slow.go", Classification: store.FailureTimeout}},
+		},
+		Warnings: []string{"raw diagnostic"},
+	}
+	output := func(l sink.ReportLanguage, asJSON, asMarkdown bool) string {
+		return captureStdout(t, func() {
+			if code := printLocalResult(result, "fake/model", true, asJSON, asMarkdown, false, l); code != 0 {
+				t.Fatalf("printLocalResult exit = %d", code)
+			}
+		})
+	}
+	englishJSON := output("en", true, false)
+	if !json.Valid([]byte(englishJSON)) || !strings.Contains(englishJSON, `"verdict": "needs-decision"`) || !strings.Contains(englishJSON, `"status": "partial"`) {
+		t.Fatalf("unexpected English JSON:\n%s", englishJSON)
+	}
+	for _, tc := range []struct {
+		lang                                      sink.ReportLanguage
+		terminal, markdown, noFindings, liveInput string
+	}{
+		{"zh", "审查覆盖率: 部分完成 (1/2 个文件)", "# Margo 审查报告", "未发现问题。", "正在审查实时工作区"},
+		{"ja", "レビューカバレッジ: 一部完了 (1/2 ファイル)", "# Margo レビュー", "指摘事項はありません。", "作業ツリーを直接レビューしています"},
+	} {
+		t.Run(string(tc.lang), func(t *testing.T) {
+			for _, mode := range []bool{false, true} {
+				out := output(tc.lang, false, mode)
+				framing := tc.terminal
+				if mode {
+					framing = tc.markdown
+				}
+				for _, want := range []string{framing, tc.noFindings, tc.liveInput, "model summary", "model direction", "raw diagnostic", "slow.go", "timeout"} {
+					if !strings.Contains(out, want) {
+						t.Errorf("missing %q (Markdown=%t):\n%s", want, mode, out)
+					}
+				}
+			}
+			if got := output(tc.lang, true, false); got != englishJSON {
+				t.Errorf("locale changed JSON:\n%s\nwant:\n%s", got, englishJSON)
+			}
+		})
 	}
 }
