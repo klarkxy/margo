@@ -57,7 +57,11 @@ func (m *Model) settingsPage(c *ui.Context) {
 			scroll.Fill()
 		}
 		scroll.Children(func() {
-			ui.Column(c).Key("page:settings").FillWidth().MaxWidth(maxWidth).Padding(16, 24, 24, 24).Gap(16).Transition(uiPanelTransition).Children(func() {
+			pad := float32(24)
+			if width < compactWidth {
+				pad = 14
+			}
+			ui.Column(c).Key("page:settings").FillWidth().MaxWidth(maxWidth).Padding(16, pad, 24, pad).Gap(16).Transition(uiPanelTransition).Children(func() {
 
 				if !ready || freshness.err != nil {
 					m.renderConfigLoadState(c, freshness, path, ready)
@@ -75,8 +79,10 @@ func (m *Model) settingsPage(c *ui.Context) {
 					body.Children(func() {
 						switch sub {
 						case ConfigSubReview:
+							ui.Text(c, m.Text("settingsReviewIntro")).FontSize(layoutBodySize).TextColor(pal.TextMuted).FillWidth()
 							m.configSubReview(c)
 						case ConfigSubPolling:
+							ui.Text(c, m.Text("settingsPollingIntro")).FontSize(layoutBodySize).TextColor(pal.TextMuted).FillWidth()
 							m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
 						case ConfigSubPublish:
 							m.configSubPublish(c, cfgSnap)
@@ -91,7 +97,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 								}
 								m.configModelPoolsSection(c, pal)
 							case modelsDefault:
-								m.configModelDefaultSection(c, pal)
+								m.configModelDefaultOverview(c, pal)
 							default:
 								m.configSubModel(c)
 							}
@@ -165,6 +171,109 @@ var providerTemplateLabels = [...]string{"Magpie", "OpenAI", "Anthropic", "DeepS
 // At this logical window width the provider rail and editor can sit side by side.
 const modelProviderRailBreakpoint = 960
 
+const defaultModelDisclosure = "model-default:choose"
+
+func (m *Model) openDefaultModelChooser() {
+	m.setModelSection(modelsDefault)
+	m.SetExpanded(defaultModelDisclosure, true)
+}
+
+func (m *Model) configModelDefaultOverview(c *ui.Context, pal palette) {
+	m.ensureProviderStatuses()
+	statuses, statusErr := m.providerStateSnapshot()
+	providers := m.orderedProviderNames()
+	selection := strings.TrimSpace(m.cfgForm.Model)
+	poolNames := sortedPoolNames(m.cfgForm.Pools)
+	provider, modelID, isPool := splitSelectionWithPools(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, selection)
+	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
+		drawPanel(p, r, pal.Surface, pal.Border)
+	}).Children(func() {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+			ui.Text(c, m.Text("defaultModelSec")).FontSize(13.5).Bold().TextColor(pal.Text)
+			if m.cfgForm.Model != m.cfgBase.Model {
+				uiBadge(c, m.Text("cfgPendingConfigTag"), toneWarning)
+			}
+		})
+		if selection == "" {
+			ui.Text(c, m.Text("modelDefaultUnset")).FontSize(12).TextColor(pal.TextMuted)
+		} else {
+			label := selection
+			if name, ok := store.ParsePoolRef(selection); ok {
+				if _, exact, found := store.LookupPool(m.cfgForm.Pools, name); found {
+					label = "@" + exact
+				}
+			}
+			ui.Text(c, label).FontSize(15).Bold().TextColor(pal.Text).MaxLines(2)
+		}
+		if statusErr != nil {
+			ui.Text(c, m.friendlyStatusError(statusErr)).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+		}
+		if len(providers) == 0 && len(poolNames) == 0 {
+			ui.Text(c, m.Text("defaultModelEmptyGuide")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+			if uiButtonSmall(c, m.Text("modelConnectAction"), btnPrimary).AlignSelf(ui.Start).Clicked() {
+				m.setModelSection(modelsProviders)
+			}
+			if uiButtonSmall(c, m.Text("noticeRepairRoutes"), btnSecondary).AlignSelf(ui.Start).Clicked() {
+				m.jumpToConfigField("routes")
+			}
+			return
+		}
+		open := m.IsExpanded(defaultModelDisclosure)
+		if uiDisclosure(c, m.Text("modelChangeDefault"), open).Key(defaultModelDisclosure).AlignSelf(ui.Start).FocusRing(true).Clicked() {
+			open = !open
+			m.SetExpanded(defaultModelDisclosure, open)
+			if !open {
+				m.invalidateModelEditors()
+			}
+		}
+		if !open && selection != "" && !validModelOrPoolSelectionLocal(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, selection) {
+			ui.Text(c, m.Text("modelDefaultInvalid")).FontSize(12).Bold().TextColor(pal.Danger)
+		}
+		if open {
+			pick := func(next string) {
+				m.cfgForm.Model = next
+				m.stageConfigEdit()
+				m.SetExpanded(defaultModelDisclosure, false)
+			}
+			m.renderInvalidModelSelection(c, pal, selection, statuses)
+			if len(poolNames) > 0 {
+				ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, m.Text("poolsSectionTitle")).FontSize(12).Bold().TextColor(pal.TextMuted)
+					for _, name := range poolNames {
+						ref := "@" + name
+						if uiButtonChoice(c, ref, strings.EqualFold(selection, ref)).Key(ref).Clicked() {
+							pick(ref)
+						}
+					}
+				})
+			}
+			if len(providers) > 0 {
+				m.modelSelectionEditor(c, pal, modelsDefaultEditorTarget, "", selection, true, pick)
+			}
+		}
+		if !isPool && provider != "" && modelID != "" {
+			key, _ := m.getModelConcurrencyInput(selection, modelID)
+			diagnosticsKey := "default-model:diagnostics"
+			diagnostics := m.IsExpanded(diagnosticsKey) || (key != "" && m.focusConfigKey == "models."+key+".max_concurrency")
+			if uiDisclosure(c, m.Text("modelDiagnostics"), diagnostics).Key(diagnosticsKey).AlignSelf(ui.Start).FocusRing(true).Clicked() {
+				diagnostics = !diagnostics
+			}
+			m.SetExpanded(diagnosticsKey, diagnostics)
+			if diagnostics {
+				m.configPerModelConcurrencySection(c, pal, selection, modelID)
+			}
+		}
+		ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+			if uiButtonSmall(c, m.Text("modelPoolManage"), btnSecondary).Clicked() {
+				m.setModelSection(modelsPools)
+			}
+			if uiButtonSmall(c, m.Text("noticeRepairRoutes"), btnSecondary).Clicked() {
+				m.jumpToConfigField("routes")
+			}
+		})
+	})
+}
+
 func (m *Model) configSubModel(c *ui.Context) {
 	pal := pal(c)
 	m.ensureProviderStatuses()
@@ -202,7 +311,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 		} else if selectedName == "" {
 			m.configModelEmptyCard(c, pal)
 		} else {
-			m.configModelProviderDetail(c, pal, selectedName, statuses, activeDefaultProvider, defaultModelID, selection)
+			m.configModelProviderDetail(c, pal, selectedName, activeDefaultProvider, defaultModelID, selection)
 		}
 		if err := m.ActionError(); err != nil {
 			ui.Text(c, firstLine(err.Error())).FontSize(12).TextColor(pal.Danger).MaxLines(3)
@@ -385,10 +494,13 @@ func (m *Model) configModelAddForm(c *ui.Context, pal palette) {
 		} else if f.NewProvKeyEnv != "" {
 			ui.Text(c, fmt.Sprintf(m.Text("providerTryEnv"), f.NewProvKeyEnv)).FontSize(12).TextColor(pal.TextMuted)
 		}
+		if !local && f.NewProvKeyEnv == "" {
+			ui.Text(c, m.Text("providerSavedWithoutKeyHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(2)
+		}
 		if !local || m.providerAddAdvanced || m.providerAddKey != "" {
 			ui.Column(c).Key(fmt.Sprintf("provider-add-key:%d", m.providerKeyGeneration)).FillWidth().Children(func() {
 				key := m.providerAddKey
-				if uiField(c, m.Text("providerAPIKeyOptional"), &key, "sk-...").Password().Changed() {
+				if uiField(c, m.Text("providerAPIKey"), &key, "sk-...").Password().Changed() {
 					m.providerAddKey = key
 				}
 			})
@@ -409,7 +521,7 @@ func (m *Model) configModelAddForm(c *ui.Context, pal palette) {
 	})
 }
 
-func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedName string, statuses []api.ProviderStatus, defaultProvider, defaultModelID, selection string) {
+func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedName string, defaultProvider, defaultModelID, selection string) {
 	status, _ := m.providerStatus(selectedName)
 	provIdx := m.providerIndexByName(selectedName)
 	provCfg, _ := m.providerConfigFor(selectedName)
@@ -422,7 +534,6 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 		m.clearProviderSecrets()
 		m.providerDetailTarget = provCfg
 	}
-	builtin := isProviderTemplate(provCfg)
 	urlFieldKey := "provider.url." + selectedName
 	clearURLFocus := func() {
 		if m.focusConfigKey == urlFieldKey {
@@ -437,7 +548,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 		deleted := false
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 			uiCodeChip(c, selectedName)
-			keyLine, keyColor, keyExtra := m.providerKeyStatusLines(status, pal)
+			keyLine, keyColor, _ := m.providerKeyStatusLines(status, pal)
 			if status.KeySource == "none" && status.APIKeyEnv == "" {
 				keyColor = pal.TextMuted
 			}
@@ -448,13 +559,10 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 				deleted = true
 				return
 			}
-			_ = keyExtra
 		})
 		if deleted {
 			return
 		}
-
-		m.renderInvalidModelSelection(c, pal, selection, statuses)
 
 		// Step 1: Gateway & API Key. Ready connections stay folded to one
 		// summary line; a missing credential, key failure or pending target
@@ -572,40 +680,83 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 			}
 		})
 
-		// Step 2: The shared single model editor, scoped to this provider.
-		target := "provider-detail:" + selectedName
-		applyDefault := func(next string) {
-			m.cfgForm.Model = next
-			m.stageConfigEdit()
+		if connectionReady && targetApplied && failure == "" && status.KeyStoreError == "" {
+			ui.Text(c, m.Text("providerAwaitingTest")).FontSize(12).TextColor(pal.TextMuted)
 		}
-		showDefault := isDefaultProvider && !store.IsPoolSyntax(selection)
-		var editor *modelEditorState
-		ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				ui.Text(c, m.Text("providerStepModel")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				if showDefault {
-					if m.cfgForm.Model != m.cfgBase.Model {
-						uiBadge(c, m.Text("cfgPendingConfigTag"), toneWarning)
-					} else {
-						uiBadge(c, m.Text("providerDefaultTag"), toneAccent)
+		action := "modelChangeDefault"
+		if selection == "" {
+			action = "providerChooseDefault"
+		}
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+			ui.Text(c, m.Text("defaultModelSec")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			ui.Text(c, orDefault(selection, m.Text("modelDefaultUnset"))).FontSize(13).TextColor(pal.Text).MaxLines(2)
+			if uiButtonSmall(c, m.Text(action), btnSecondary).Clicked() {
+				m.openDefaultModelChooser()
+			}
+		})
+
+		// A diagnostic model is not a default selection. Keep the probe and
+		// its settings attached to this provider and model ID.
+		target := "provider-detail:" + selectedName
+		diagnosticsKey := "model-diagnostics:" + selectedName
+		diagnostics := m.IsExpanded(diagnosticsKey)
+		editor := m.modelEditor(target)
+		locateModel := strings.TrimSuffix(strings.TrimPrefix(m.focusConfigKey, "models."), ".max_concurrency")
+		locatedID, locate := strings.CutPrefix(locateModel, selectedName+"/")
+		locate = locate && locatedID != "" && strings.HasPrefix(m.focusConfigKey, "models.") && strings.HasSuffix(m.focusConfigKey, ".max_concurrency")
+		syncKey := m.modelEditorSyncKey(selectedName, selection)
+		if editor.synced != syncKey {
+			editor.synced, editor.source, editor.text = syncKey, selectedName, ""
+			if isDefaultProvider {
+				editor.text = defaultModelID
+			}
+		}
+		if locate {
+			diagnostics = true
+			editor.text = locatedID
+			m.SetExpanded(diagnosticsKey, true)
+		}
+		if uiDisclosure(c, m.Text("providerTestDiagnostics"), diagnostics).Key(diagnosticsKey).AlignSelf(ui.Start).FocusRing(true).Clicked() {
+			diagnostics = !diagnostics
+			m.SetExpanded(diagnosticsKey, diagnostics)
+		}
+		if !diagnostics {
+			return
+		}
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Wrap().Children(func() {
+			uiField(c, m.Text("modelID"), &editor.text, "model-id")
+			if uiButtonSmall(c, m.Text("providerFetchModels"), btnSecondary).Clicked() {
+				m.ensureProviderModels(selectedName, true)
+			}
+		})
+		m.ensureProviderModels(selectedName, false)
+		models, modelsErr, loading := m.providerModelsSnapshot(selectedName)
+		if loading {
+			ui.Text(c, m.Text("modelLoading")).FontSize(12).TextColor(pal.TextMuted)
+		} else if modelsErr != nil {
+			ui.Text(c, m.friendlyModelsError(modelsErr)).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+		}
+		if len(models) > 0 {
+			ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
+				for _, id := range filterModelIDs(models, editor.text) {
+					if uiButtonChoice(c, id, id == editor.text).Key(id).Clicked() {
+						editor.text = id
 					}
 				}
 			})
-			editor = m.modelSelectionEditor(c, pal, target, selectedName, selection, false, applyDefault)
-		})
-
-		// Step 3: Per-model Agent Concurrency & Protocol Overrides
-		activeModelForOverride := ""
-		if editor != nil {
-			activeModelForOverride = strings.TrimSpace(editor.text)
 		}
-		if activeModelForOverride == "" && showDefault {
-			activeModelForOverride = defaultModelID
-		}
+		activeModelForOverride := strings.TrimSpace(editor.text)
+		full := llm.FormatModelSelection(selectedName, activeModelForOverride)
 		if activeModelForOverride != "" {
-			m.configPerModelConcurrencySection(c, pal, llm.FormatModelSelection(selectedName, activeModelForOverride), activeModelForOverride)
+			for _, model := range models {
+				if model.ID == activeModelForOverride && model.ContextWindow > 0 {
+					ui.Text(c, fmt.Sprintf(m.Text("modelContextWindow"), model.ContextWindow)).FontSize(12).TextColor(pal.TextMuted)
+					break
+				}
+			}
+			m.configPerModelConcurrencySection(c, pal, full, activeModelForOverride)
 		}
-		override := m.getModelProtocolOverride(llm.FormatModelSelection(selectedName, activeModelForOverride), activeModelForOverride)
+		override := m.getModelProtocolOverride(full, activeModelForOverride)
 		var otherOverrides []string
 		for selection, settings := range m.cfgForm.Models {
 			id, ok := strings.CutPrefix(selection, selectedName+"/")
@@ -614,42 +765,33 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 			}
 		}
 		sort.Strings(otherOverrides)
-		if !builtin || m.providerDetailAdvanced || override != "" || len(otherOverrides) > 0 {
-			ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
-				ui.Text(c, m.Text("providerStepProtocol")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				if provIdx >= 0 && status.KeySource != "magpie" {
-					protocols := []string{"", llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat, llm.ProtocolAnthropic}
-					protoIdx := indexOfStr(protocols, m.cfgForm.Providers[provIdx].Protocol)
-					prevProto := protoIdx
-					ui.Column(c).FillWidth().Gap(4).Children(func() {
-						uiSegmented(c, &protoIdx, []string{m.Text("protocolAuto"), "openai-responses", "openai-chat", "anthropic"}, "provider-protocol-edit-"+selectedName)
-					})
-					if protoIdx != prevProto {
-						m.cfgForm.Providers[provIdx].Protocol = protocols[protoIdx]
-						m.stageConfigEdit()
-					}
-				} else {
-					ui.Text(c, m.Text("providerMagpieAutoProto")).FontSize(12).TextColor(pal.TextMuted)
+		ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
+			ui.Text(c, m.Text("providerStepProtocol")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			if provIdx >= 0 && status.KeySource != "magpie" {
+				protocols := []string{"", llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat, llm.ProtocolAnthropic}
+				protoIdx := indexOfStr(protocols, m.cfgForm.Providers[provIdx].Protocol)
+				prevProto := protoIdx
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					uiSegmented(c, &protoIdx, []string{m.Text("protocolAuto"), "openai-responses", "openai-chat", "anthropic"}, "provider-protocol-edit-"+selectedName)
+				})
+				if protoIdx != prevProto {
+					m.cfgForm.Providers[provIdx].Protocol = protocols[protoIdx]
+					m.stageConfigEdit()
 				}
-				if activeModelForOverride != "" && status.KeySource != "magpie" {
-					m.configPerModelProtocolSection(c, pal, selectedName, activeModelForOverride)
-				} else if override != "" {
-					ui.Text(c, activeModelForOverride+" · "+override).FontSize(12).TextColor(pal.TextMuted)
-				}
-				for _, line := range otherOverrides {
-					ui.Text(c, line).FontSize(12).TextColor(pal.TextMuted)
-				}
-			})
-		}
-
-		// Step 4: Compact Connectivity Probe
-		probeModelID := activeModelForOverride
-		if probeModelID != "" {
-			effectiveProto := provCfg.Protocol
-			if override := m.getModelProtocolOverride(llm.FormatModelSelection(selectedName, probeModelID), probeModelID); override != "" {
-				effectiveProto = override
+			} else {
+				ui.Text(c, m.Text("providerMagpieAutoProto")).FontSize(12).TextColor(pal.TextMuted)
 			}
-			m.configModelProbeSection(c, pal, selectedName, effectiveProto, probeModelID)
+			if activeModelForOverride != "" && status.KeySource != "magpie" {
+				m.configPerModelProtocolSection(c, pal, selectedName, activeModelForOverride)
+			} else if override != "" {
+				ui.Text(c, activeModelForOverride+" · "+override).FontSize(12).TextColor(pal.TextMuted)
+			}
+			for _, line := range otherOverrides {
+				ui.Text(c, line).FontSize(12).TextColor(pal.TextMuted)
+			}
+		})
+		if activeModelForOverride != "" {
+			m.configModelProbeSection(c, pal, selectedName, orDefault(override, provCfg.Protocol), activeModelForOverride)
 		}
 	})
 }
@@ -778,24 +920,6 @@ func (m *Model) configModelProbeSection(c *ui.Context, pal palette, providerName
 	})
 }
 
-func (m *Model) concurrencyOptions() [][2]string {
-	options := [][2]string{{"1", m.Text("cfgOnePR")}}
-	for _, value := range []string{"2", "3", "5", "8"} {
-		options = append(options, [2]string{value, fmt.Sprintf(m.Text("cfgPRCount"), value)})
-	}
-	return options
-}
-
-func (m *Model) workerConcurrencyOptions() [][2]string {
-	return [][2]string{
-		{"2", "2"},
-		{"4", "4"},
-		{"8", "8"},
-		{"12", "12"},
-		{"16", "16"},
-	}
-}
-
 func (m *Model) configSubReview(c *ui.Context) {
 	pal := pal(c)
 	card := func(title, desc string, body func()) {
@@ -823,8 +947,7 @@ func (m *Model) configSubReview(c *ui.Context) {
 			budgetWidth = 416
 		}
 		ui.Column(c).Grow(1).MinWidth(budgetWidth).Gap(6).Children(func() {
-			m.limitTile(c, "timeout", "cfgTimeout", &m.cfgForm.Timeout, m.cfgBase.Timeout, m.Text("cfgTimeoutNone"), durationUnits, m.Text("cfgTimeoutDesc"),
-				[][2]string{{"0s", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}, nil)
+			m.limitTile(c, numericLimit{field: "timeout", title: "cfgTimeout", original: m.cfgBase.Timeout, unit: durationUnits, description: m.Text("cfgTimeoutDesc"), specialKey: "cfgTimeoutNone", specialValue: "0s"}, &m.cfgForm.Timeout, nil)
 			m.reviewJobLimit(c)
 		})
 	})
@@ -870,14 +993,9 @@ func (m *Model) configSubReview(c *ui.Context) {
 			ui.Spacer(c)
 		})
 		if m.advReviewOpen || m.hasConfigFieldError("idle_timeout") {
-			m.limitTile(c, "idle_timeout", "qIdleTimeout", &m.cfgForm.IdleTimeout, m.cfgBase.IdleTimeout, "2m", durationUnits, m.Text("qIdleTimeoutDesc"),
-				[][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}}, nil)
+			m.limitTile(c, numericLimit{field: "idle_timeout", title: "qIdleTimeout", original: m.cfgBase.IdleTimeout, fallback: "2m", unit: durationUnits, description: m.Text("qIdleTimeoutDesc")}, &m.cfgForm.IdleTimeout, nil)
 		}
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			m.cfgField(c, "max_lines", m.Text("qMaxLines"), &m.cfgForm.MaxLines, m.Text("cfgMaxLinesNone"), nil)
-			ui.Text(c, m.Text("qMaxLinesDesc")).FontSize(12).TextColor(pal.TextMuted)
-			m.configFieldError(c, "max_lines")
-		})
+		m.limitTile(c, numericLimit{field: "max_lines", title: "qMaxLines", original: intToStr(m.cfgBase.MaxLines), unit: m.Text("limitLinesUnit"), description: m.Text("qMaxLinesDesc"), defaultKey: "tokenUnlimited"}, &m.cfgForm.MaxLines, nil)
 	})
 }
 
@@ -926,82 +1044,65 @@ func (m *Model) pollingWorkerLimitSummary() string {
 }
 
 func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay, effDayLimit int) {
-	pal := pal(c)
+	colors := pal(c)
 	defaults, _ := store.ResolveWatch(store.Config{})
-
-	ui.Column(c).FillWidth().Gap(6).Children(func() {
-		ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-			m.limitTile(c, "concurrency", "cfgConcurrency", &m.cfgForm.Concurrency, intToStr(m.cfgBase.Concurrency), "2", "PR", m.Text("cfgConcurrencyDesc"),
-				m.concurrencyOptions(), nil)
-			m.limitTile(c, "worker_concurrency", "cfgWorkerConcurrency", &m.cfgForm.WorkerConcurrency, intToStr(m.cfgBase.WorkerConcurrency), strconv.Itoa(store.DefaultWorkerConcurrency), m.Text("cfgWorkerUnit"), m.Text("cfgWorkerConcurrencyDesc"),
-				m.workerConcurrencyOptions(), nil)
+	panel := func(body func()) {
+		ui.Column(c).FillWidth().Padding(12, 16).Gap(8).
+			Draw(func(p *ui.Painter, r ui.Rect) { drawPanel(p, r, colors.Surface, colors.Border) }).Children(body)
+	}
+	row := func(body func()) { ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Start).Children(body) }
+	panel(func() {
+		waitForChecks := m.cfgForm.WatchWaitForChecks
+		if uiSwitch(c, &waitForChecks, m.Text("cfgWaitForChecks")).Changed() {
+			m.cfgForm.WatchWaitForChecks = waitForChecks
+			m.stageConfigEdit()
+		}
+		ui.Text(c, m.Text("cfgWaitForChecksDesc")).FontSize(12).TextColor(colors.TextMuted)
+	})
+	row(func() {
+		m.limitTile(c, numericLimit{field: "concurrency", title: "cfgConcurrency", original: intToStr(m.cfgBase.Concurrency), fallback: strconv.Itoa(defaults.MaxJobs), unit: "PR", description: m.Text("cfgConcurrencyDesc")}, &m.cfgForm.Concurrency, nil)
+		m.limitTile(c, numericLimit{field: "watch.debounce", title: "qDebounce", original: m.cfgBase.Watch.Debounce, fallback: "5m", unit: durationUnits, description: m.Text("qDebounceDesc"), specialKey: "limitImmediately", specialValue: "0s"}, &m.cfgForm.WatchDebounce, nil)
+	})
+	ui.Text(c, m.Text("limitQuotaGroup")).FontSize(13).Bold().TextColor(colors.Text)
+	quota := func(field, title string, value *string, original, defaultValue int, usage quotaUsage) {
+		fallback := strconv.Itoa(defaultValue)
+		m.limitTile(c, numericLimit{field: field, title: title, original: intToStr(original), fallback: fallback, unit: m.Text("limitStarts")}, value, func() {
+			m.quotaFeedback(c, field, *value, fallback, original, usage)
 		})
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-			ui.Text(c, m.pollingWorkerLimitSummary()).FontSize(12).Bold().TextColor(pal.TextMuted)
+	}
+	status, _, _, _, _, _, _ := m.refreshSnapshot()
+	row(func() {
+		quota("watch.limits.per_hour", "quotaHour", &m.cfgForm.LimitPerHour, m.cfgBase.Watch.Limits.PerHour, defaults.PerHour, quotaUsage{usedHour, effHourLimit})
+		quota("watch.limits.per_day", "quotaDay", &m.cfgForm.LimitPerDay, m.cfgBase.Watch.Limits.PerDay, defaults.PerDay, quotaUsage{usedDay, effDayLimit})
+		m.tokenLimitTile(c, tokenQuotaUsage{used: status.Watch.DayTokens, current: status.Watch.DayTokenLimit})
+	})
+	panel(func() {
+		details := []string{"watch.interval", "watch.job_timeout", "worker_concurrency"}
+		open := m.advPollingOpen
+		for _, key := range details {
+			open = open || m.hasConfigFieldError(key) || m.focusConfigKey == key
+		}
+		if uiDisclosure(c, m.Text("advancedToggle"), open).Clicked() {
+			m.advPollingOpen = !open
+			open = !open
+		} else if open {
+			m.advPollingOpen = true
+		}
+		if !open {
+			return
+		}
+		row(func() {
+			m.limitTile(c, numericLimit{field: "watch.interval", title: "qInterval", original: m.cfgBase.Watch.Interval, fallback: "2m", unit: durationUnits, description: m.Text("qIntervalDesc")}, &m.cfgForm.WatchInterval, nil)
+			m.limitTile(c, numericLimit{field: "watch.job_timeout", title: "qJobTimeout", original: m.cfgBase.Watch.JobTimeout, fallback: "45m", unit: durationUnits}, &m.cfgForm.WatchTimeout, nil)
+			m.limitTile(c, numericLimit{field: "worker_concurrency", title: "cfgWorkerConcurrency", original: intToStr(m.cfgBase.WorkerConcurrency), fallback: strconv.Itoa(store.DefaultWorkerConcurrency), unit: m.Text("cfgWorkerUnit"), description: m.Text("cfgWorkerConcurrencyDesc")}, &m.cfgForm.WorkerConcurrency, nil)
+		})
+		row(func() {
+			ui.Text(c, m.pollingWorkerLimitSummary()).FontSize(12).Bold().TextColor(colors.TextMuted)
 			if uiButtonSmall(c, m.Text("cfgEditModelConcurrency"), btnSecondary).Clicked() {
 				m.JumpToModelConcurrency()
 			}
 		})
 	})
-	ui.Column(c).
-		FillWidth().
-		Padding(15, 18, 15, 18).
-		Gap(8).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawPanel(p, r, pal.Surface, pal.Border)
-		}).
-		Children(func() {
-			waitForChecks := m.cfgForm.WatchWaitForChecks
-			if uiSwitch(c, &waitForChecks, m.Text("cfgWaitForChecks")).Changed() {
-				m.cfgForm.WatchWaitForChecks = waitForChecks
-				m.stageConfigEdit()
-			}
-			ui.Text(c, m.Text("cfgWaitForChecksDesc")).FontSize(12).TextColor(pal.TextMuted)
-		})
-
-	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		m.limitTile(c, "watch.interval", "qInterval", &m.cfgForm.WatchInterval, m.cfgBase.Watch.Interval, "2m", durationUnits, m.Text("qIntervalDesc"),
-			[][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}, {"15m", "15m"}}, nil)
-		m.limitTile(c, "watch.debounce", "qDebounce", &m.cfgForm.WatchDebounce, m.cfgBase.Watch.Debounce, "5m", durationUnits, m.Text("qDebounceDesc"),
-			[][2]string{{"0s", "0s"}, {"1m", "1m"}, {"3m", "3m"}, {"5m", "5m"}}, nil)
-	})
-
-	ui.Column(c).
-		FillWidth().
-		Padding(12, 16, 12, 16).
-		Gap(10).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawPanel(p, r, pal.Surface, pal.Border)
-		}).
-		Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				if uiDisclosure(c, m.Text("advancedToggle"), m.advPollingOpen).Clicked() {
-					m.advPollingOpen = !m.advPollingOpen
-				}
-				ui.Spacer(c)
-			})
-			if m.advPollingOpen || m.hasConfigFieldError("watch.job_timeout") {
-				ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-					m.limitTile(c, "watch.job_timeout", "qJobTimeout", &m.cfgForm.WatchTimeout, m.cfgBase.Watch.JobTimeout, "45m", durationUnits, "",
-						[][2]string{{"30m", "30m"}, {"45m", "45m"}, {"90m", "90m"}}, nil)
-				})
-			}
-		})
-
-	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		m.limitTile(c, "watch.limits.per_hour", "quotaHour", &m.cfgForm.LimitPerHour, intToStr(m.cfgBase.Watch.Limits.PerHour), intToStr(defaults.PerHour), m.Text("limitStarts"), "",
-			[][2]string{{"3", "3"}, {"5", "5"}, {"10", "10"}, {"30", "30"}}, &quotaUsage{usedHour, effHourLimit})
-		m.limitTile(c, "watch.limits.per_day", "quotaDay", &m.cfgForm.LimitPerDay, intToStr(m.cfgBase.Watch.Limits.PerDay), intToStr(defaults.PerDay), m.Text("limitStarts"), "",
-			[][2]string{{"20", "20"}, {"50", "50"}, {"100", "100"}, {"300", "300"}}, &quotaUsage{usedDay, effDayLimit})
-	})
-
-	status, _, _, _, _, _, _ := m.refreshSnapshot()
-	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		m.tokenLimitTile(c, "watch.limits.tokens_per_day", "quotaTokensDay", &m.cfgForm.LimitTokensPerDay, m.cfgBase.Watch.Limits.TokensPerDay, m.Text("quotaTokensDayDesc"),
-			[][2]string{{"0", m.Text("tokenUnlimited")}, {"500K", "500K"}, {"2M", "2M"}, {"5M", "5M"}, {"10M", "10M"}},
-			tokenQuotaUsage{used: status.Watch.DayTokens, current: status.Watch.DayTokenLimit})
-	})
-
 }
 
 func (m *Model) autoPostScopeLines(c *ui.Context, cfg store.Config) {
@@ -1019,17 +1120,23 @@ func (m *Model) autoPostScopeLines(c *ui.Context, cfg store.Config) {
 		}
 	}
 	if cfg.Watch.AutoPost {
-		ui.Text(c, m.Text("cfgAutoPostScopeGlobal")).FontSize(12).TextColor(colors.Text).MaxLines(3)
-		if len(optOut) > 0 {
-			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostScopeOptOut"), strings.Join(optOut, ", "))).FontSize(12).TextColor(colors.TextMuted).MaxLines(2)
+		ui.Text(c, m.Text("cfgAutoPostScopeGlobal")).FontSize(12).TextColor(colors.Text)
+	} else if len(optIn) > 0 && !cfg.HasAnyRouteAutoPostEnabled() {
+		ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostScopeRepoOn"), strings.Join(optIn, ", "))).FontSize(12).TextColor(colors.Text)
+	} else if cfg.HasAnyRouteAutoPostEnabled() {
+		ui.Text(c, m.Text("cfgAutoPostGlobalOffRules")).FontSize(12).TextColor(colors.Text)
+		if len(optIn) > 0 {
+			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostRepoOverridesOn"), strings.Join(optIn, ", "))).FontSize(12).TextColor(colors.TextMuted)
 		}
-		return
+	} else {
+		ui.Text(c, m.Text("cfgAutoPostScopeOff")).FontSize(12).TextColor(colors.TextMuted)
 	}
-	if len(optIn) > 0 {
-		ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostScopeRepoOn"), strings.Join(optIn, ", "))).FontSize(12).TextColor(colors.Text).MaxLines(3)
-		return
+	if len(optOut) > 0 && cfg.AnyAutoPostEnabled() {
+		ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostScopeOptOut"), strings.Join(optOut, ", "))).FontSize(12).TextColor(colors.TextMuted)
 	}
-	ui.Text(c, m.Text("cfgAutoPostScopeOff")).FontSize(12).TextColor(colors.TextMuted).MaxLines(3)
+	if len(cfg.Routes) > 0 && cfg.AnyAutoPostEnabled() {
+		ui.Text(c, m.Text("cfgAutoPostRulePrecedence")).FontSize(12).TextColor(colors.TextMuted)
+	}
 }
 
 func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
@@ -1178,9 +1285,31 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 		m.openSetupGuide()
 	}
 
+	if keys := m.UnknownConfigKeys(); len(keys) > 0 {
+		paths := make([]string, 0, len(keys))
+		for _, key := range keys {
+			if key.Suggestion != "" {
+				paths = append(paths, fmt.Sprintf(m.Text("unknownKeysSuggest"), key.Path, key.Suggestion))
+			} else {
+				paths = append(paths, key.Path)
+			}
+		}
+		ui.Row(c).FillWidth().Padding(4, 14, 4, 14).Children(func() {
+			ui.Text(c, fmt.Sprintf(m.Text("unknownKeysWarn"), strings.Join(paths, ", "))).FontSize(12).TextColor(pal.Warning)
+		})
+	}
+
+	const key = "diagnostics:settings"
+	open := m.IsExpanded(key) || m.focusConfigKey == "logs.keep_days" || m.hasConfigFieldError("logs.keep_days")
+	if uiDisclosure(c, m.Text("limitDiagnostics"), open).Clicked() {
+		open = !open
+	}
+	m.SetExpanded(key, open)
+	if !open {
+		return
+	}
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		m.limitTile(c, "logs.keep_days", "qKeepDays", &m.cfgForm.LogsKeepDays, intToStr(m.cfgBase.Logs.KeepDays), intToStr(store.DefaultLogKeepDays), m.Text("limitDays"), "",
-			[][2]string{{"7", "7d"}, {"14", "14d"}, {"30", "30d"}, {"90", "90d"}}, nil)
+		m.limitTile(c, numericLimit{field: "logs.keep_days", title: "qKeepDays", original: intToStr(m.cfgBase.Logs.KeepDays), fallback: strconv.Itoa(store.DefaultLogKeepDays), unit: m.Text("limitDays")}, &m.cfgForm.LogsKeepDays, nil)
 		if cfgPath != "" {
 			ui.Column(c).
 				Grow(1).
@@ -1219,17 +1348,4 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 
 	})
 
-	if keys := m.UnknownConfigKeys(); len(keys) > 0 {
-		paths := make([]string, 0, len(keys))
-		for _, key := range keys {
-			if key.Suggestion != "" {
-				paths = append(paths, fmt.Sprintf(m.Text("unknownKeysSuggest"), key.Path, key.Suggestion))
-			} else {
-				paths = append(paths, key.Path)
-			}
-		}
-		ui.Row(c).FillWidth().Padding(4, 14, 4, 14).Children(func() {
-			ui.Text(c, fmt.Sprintf(m.Text("unknownKeysWarn"), strings.Join(paths, ", "))).FontSize(12).TextColor(pal.Warning)
-		})
-	}
 }
