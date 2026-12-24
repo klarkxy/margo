@@ -292,7 +292,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 		// Persist the hold with the draft finish so a crash before the publication
 		// journal entry cannot strand a completed watch review.
-		if !suppressPost && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
+		if !suppressPost && !draftCoverageFailed(&draft) && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
 		checked.closedRequests = result.closedRequests
@@ -466,6 +466,13 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 				why = ReasonHeadChanged
 			}
 			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: why})
+		case draftCoverageFailed(result.Draft):
+			if ok {
+				e.recordPublication(pr, id, draftID, state.Publication{
+					Status:   "skipped",
+					Warnings: []string{incompleteAutoPostWarning(draftID)},
+				})
+			}
 		case ev.Publish != nil:
 			e.queueDeferred(pr, id, draftID, head, ra.attempt.Trigger, *ev.Publish)
 		case !ok:

@@ -787,21 +787,13 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		anchorSet = opts.Input.Anchor
 	}
 	var candidates []finding.Candidate
-	var droppedCauses []error
-	droppedCount := 0
 	nextID := 1
 	for _, outcome := range reviewers {
 		// Once retries are exhausted, drop directions that still failed or hit
 		// budget/turn limits instead of mixing truncated output into the review.
 		if outcome.err != nil || isTruncatedStop(outcome.stats) {
-			droppedCount++
-			if outcome.err != nil {
-				droppedCauses = append(droppedCauses, outcome.err)
-			} else {
-				droppedCauses = append(droppedCauses, errors.New(truncationFailureReason(outcome.stats)))
-				if outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
-					result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
-				}
+			if outcome.err == nil && outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
+				result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
 			}
 			continue
 		}
@@ -811,12 +803,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			c.Group = outcome.group
 			candidates = append(candidates, c)
 		}
-	}
-	if len(reviewers) > 0 && droppedCount == len(reviewers) {
-		cause := errors.Join(droppedCauses...)
-		_ = manifestBuilder.SetRunFailure(classifyFailure(cause), cause.Error())
-		writeFailures()
-		return result, &everyReviewerFailedError{cause: cause}
 	}
 	_ = artifacts.WriteDebugJSON("candidates.json", candidates)
 	readCtx, cancelRead := context.WithTimeout(parent, 10*time.Second)

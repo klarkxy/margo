@@ -16,7 +16,9 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 type contextLimitStreamer struct{}
@@ -666,7 +668,9 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 			}, nil
 		}
 	}}
-	if _, err := Run(context.Background(), Options{
+	// Verify that when EVERY direction truncates on the final attempt (0 surviving directions),
+	// findings are dropped and CoverageFailed prevents a bogus approved verdict.
+	allTruncRes, err := Run(context.Background(), Options{
 		Input:           input,
 		Client:          allTruncClient,
 		Model:           "fake",
@@ -674,7 +678,14 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		Language:        "en",
 		ContextWindow:   1000,
 		RetryIncomplete: false,
-	}); err == nil {
-		t.Fatal("expected error when every direction truncated with zero surviving directions")
+	})
+	if err != nil {
+		t.Fatalf("all-truncated final attempt err = %v, want nil with CoverageFailed", err)
+	}
+	if allTruncRes.Coverage == nil || allTruncRes.Coverage.Status != store.CoverageFailed {
+		t.Fatalf("all-truncated coverage = %+v, want CoverageFailed", allTruncRes.Coverage)
+	}
+	if got := sink.Verdict(store.Draft{Coverage: allTruncRes.Coverage, Findings: allTruncRes.Findings}, nil); got != sink.VerdictNeedsDecision {
+		t.Fatalf("all-truncated verdict = %q, want %q", got, sink.VerdictNeedsDecision)
 	}
 }

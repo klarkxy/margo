@@ -221,6 +221,10 @@ func incompleteAutoPostWarning(draftID string) string {
 	return fmt.Sprintf("auto-post skipped: review draft %s is incomplete (one or more agents failed or timed out); inspect or publish manually with: margo post %s", draftID, draftID)
 }
 
+func draftCoverageFailed(d *store.Draft) bool {
+	return d != nil && d.Coverage != nil && d.Coverage.Status == store.CoverageFailed
+}
+
 func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication {
 	cfg, err := p.loadForPost()
 	if err != nil {
@@ -235,6 +239,9 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 			isReply = draft.Reply != nil
 			if !cfg.EffectiveAutoPost(draft.Owner+"/"+draft.Repo) && !cfg.HasAnyRouteAutoPostEnabled() {
 				return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
+			}
+			if draftCoverageFailed(&draft) {
+				return state.Publication{Status: "skipped", Warnings: []string{incompleteAutoPostWarning(draftID)}}
 			}
 		}
 	} else if !cfg.Watch.AutoPost {
