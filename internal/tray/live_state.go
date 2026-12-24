@@ -28,10 +28,13 @@ type workerStreamState struct {
 	stepsOnly   bool
 	cancel      context.CancelFunc
 	gen         uint64
+	rev         uint64
 	redrawTimer *time.Timer
 }
 
 type workerStreamView struct {
+	gen       uint64
+	rev       uint64
 	workerID  string
 	worker    *review.LiveWorker
 	entries   []review.LiveStreamEntry
@@ -112,6 +115,8 @@ func (m *Model) workerStreamSnapshot() workerStreamView {
 	}
 	entries := append([]review.LiveStreamEntry(nil), s.entries...)
 	return workerStreamView{
+		gen:       s.gen,
+		rev:       s.rev,
 		workerID:  s.workerID,
 		worker:    workerCopy,
 		entries:   entries,
@@ -125,7 +130,10 @@ func (m *Model) workerStreamSnapshot() workerStreamView {
 
 func (m *Model) setStreamStepsOnly(stepsOnly bool) {
 	m.mu.Lock()
-	m.stream.stepsOnly = stepsOnly
+	if m.stream.stepsOnly != stepsOnly {
+		m.stream.stepsOnly = stepsOnly
+		m.stream.rev++
+	}
 	m.mu.Unlock()
 }
 
@@ -133,6 +141,7 @@ func (m *Model) openWorkerStream(worker review.LiveWorker) {
 	m.mu.Lock()
 	m.stopWorkerStreamLocked()
 	m.stream.gen++
+	m.stream.rev++
 	gen := m.stream.gen
 	cp := worker
 	cp.ActiveTools = append([]string(nil), worker.ActiveTools...)
@@ -202,6 +211,7 @@ func (m *Model) applyWorkerStreamPacket(gen uint64, pkt review.LiveStreamPacket)
 			if len(m.stream.entries) > trayMaxStreamEntries {
 				m.stream.entries = m.stream.entries[len(m.stream.entries)-trayMaxStreamEntries:]
 			}
+			m.stream.rev++
 			if pkt.Entry.Kind != "reasoning" && pkt.Entry.Kind != "text" {
 				immediate = true
 			}
@@ -218,6 +228,7 @@ func (m *Model) applyWorkerStreamPacket(gen uint64, pkt review.LiveStreamPacket)
 					m.stream.entries = m.stream.entries[len(m.stream.entries)-trayMaxStreamEntries:]
 				}
 			}
+			m.stream.rev++
 		}
 	case "truncate_turn":
 		if pkt.Entry != nil {
@@ -229,6 +240,7 @@ func (m *Model) applyWorkerStreamPacket(gen uint64, pkt review.LiveStreamPacket)
 				}
 				m.stream.entries = m.stream.entries[:len(m.stream.entries)-1]
 			}
+			m.stream.rev++
 			immediate = true
 		}
 	case "eof":

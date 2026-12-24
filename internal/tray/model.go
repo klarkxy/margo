@@ -284,6 +284,9 @@ type Model struct {
 	liveUnsupported          bool
 	liveFilterPR             string
 	stream                   workerStreamState
+	streamScroll             ui.ScrollState
+	streamScrollGen          uint64
+	streamScrollRev          uint64
 	lastErr                  error
 	actionErr                error
 	online                   bool

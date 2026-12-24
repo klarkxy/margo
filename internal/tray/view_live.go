@@ -3,6 +3,7 @@ package tray
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -477,28 +478,95 @@ func (m *Model) jobLiveWorkers(c *ui.Context, attempt engine.AttemptView) {
 		return
 	}
 	jobPanel(c, m.Text("liveAttemptWorkers"), func() {
+		revealStream := streamBelongs && m.streamScrollGen != stream.gen
+		renderInlineStream := func() {
+			panelWrap := ui.Column(c).Key("worker-stream-inline:" + stream.workerID).FillWidth().Height(320)
+			if revealStream {
+				panelWrap.ScrollIntoView()
+			}
+			panelWrap.Children(func() {
+				m.workerStreamPanel(c, stream, false)
+			})
+		}
+
+		renderedStream := false
 		if len(active) == 0 && len(finished) == 0 {
 			ui.Text(c, m.Text("liveNoActiveWorkers")).FontSize(12).TextColor(pal(c).TextMuted)
 		} else {
 			ui.Column(c).FillWidth().Gap(8).Children(func() {
+				renderWorker := func(w review.LiveWorker) {
+					streaming := stream.workerID == w.ID
+					ui.Column(c).Key("jobworker:" + w.ID).FillWidth().Gap(4).Children(func() {
+						m.liveWorkerRow(c, w, false, streaming)
+						if streaming && streamBelongs {
+							renderedStream = true
+							renderInlineStream()
+						}
+					})
+				}
 				for _, w := range active {
-					m.liveWorkerRow(c, w, false, stream.workerID == w.ID)
+					renderWorker(w)
 				}
 				for _, w := range finished {
-					m.liveWorkerRow(c, w, false, stream.workerID == w.ID)
+					renderWorker(w)
 				}
 			})
 		}
-		if streamBelongs {
-			ui.Column(c).FillWidth().Height(320).Padding(8, 0, 0, 0).Children(func() {
-				m.workerStreamPanel(c, stream, false)
-			})
+		if streamBelongs && !renderedStream {
+			ui.Column(c).FillWidth().Padding(8, 0, 0, 0).Children(renderInlineStream)
 		}
 	})
 }
 
+func coalesceStreamEntries(entries []review.LiveStreamEntry, stepsOnly bool) []review.LiveStreamEntry {
+	out := make([]review.LiveStreamEntry, 0, len(entries))
+	for i := 0; i < len(entries); {
+		entry := entries[i]
+		if stepsOnly && (entry.Kind == "reasoning" || entry.Kind == "text") {
+			i++
+			continue
+		}
+		if entry.Kind != "reasoning" && entry.Kind != "text" {
+			out = append(out, entry)
+			i++
+			continue
+		}
+		j := i + 1
+		total := len(entry.Text)
+		for j < len(entries) && entries[j].Kind == entry.Kind && entries[j].Turn == entry.Turn {
+			total += len(entries[j].Text)
+			j++
+		}
+		if j > i+1 {
+			var b strings.Builder
+			b.Grow(total)
+			for k := i; k < j; k++ {
+				b.WriteString(entries[k].Text)
+			}
+			entry.Text = b.String()
+			entry.At = entries[j-1].At
+		}
+		out = append(out, entry)
+		i = j
+	}
+	return out
+}
+
 func (m *Model) workerStreamPanel(c *ui.Context, stream workerStreamView, fullPane bool) {
 	pal := pal(c)
+	if m.streamScrollGen != stream.gen {
+		m.streamScrollGen = stream.gen
+		m.streamScrollRev = stream.rev
+		m.streamScroll = ui.ScrollState{Y: math.MaxFloat32}
+	}
+	atBottom := m.streamScroll.Y >= m.streamScroll.MaxY
+	if m.streamScrollRev != stream.rev {
+		m.streamScrollRev = stream.rev
+		if atBottom {
+			m.streamScroll.Y = math.MaxFloat32
+		}
+	}
+
 	w := stream.worker
 	title := m.Text("liveStreamTitle")
 	if w != nil {
@@ -550,6 +618,11 @@ func (m *Model) workerStreamPanel(c *ui.Context, stream workerStreamView, fullPa
 					uiBadge(c, m.Text("liveStreamLive"), toneInfo)
 				}
 				ui.Spacer(c)
+				if !atBottom && m.streamScroll.MaxY > 0 {
+					if uiButtonSmall(c, m.Text("liveStreamBottom"), btnQuiet).Clicked() {
+						m.streamScroll.Y = math.MaxFloat32
+					}
+				}
 				mode := 0
 				if stream.stepsOnly {
 					mode = 1
@@ -565,7 +638,7 @@ func (m *Model) workerStreamPanel(c *ui.Context, stream workerStreamView, fullPa
 		})
 
 		// Scrollable event stream
-		ui.Scroll(c).Key("worker-stream:" + stream.workerID).Grow(1).MinHeight(0).Background(pal.SurfaceMuted).Children(func() {
+		ui.Scroll(c).Key("worker-stream:" + stream.workerID).TrackScroll(&m.streamScroll).Grow(1).MinHeight(0).Background(pal.SurfaceMuted).Children(func() {
 			ui.Column(c).FillWidth().Padding(12, 14, 16, 14).Gap(8).Children(func() {
 				if stream.err != nil {
 					ui.Text(c, firstLine(stream.err.Error())).FontSize(12.5).Bold().TextColor(pal.Danger)
@@ -574,9 +647,10 @@ func (m *Model) workerStreamPanel(c *ui.Context, stream workerStreamView, fullPa
 					ui.Text(c, m.Text("liveStreamConnecting")).FontSize(12.5).TextColor(pal.TextMuted)
 					return
 				}
+				entries := coalesceStreamEntries(stream.entries, stream.stepsOnly)
 				shown := 0
-				for _, entry := range stream.entries {
-					if stream.stepsOnly && (entry.Kind == "reasoning" || entry.Kind == "text") {
+				for _, entry := range entries {
+					if (entry.Kind == "reasoning" || entry.Kind == "text") && strings.TrimSpace(entry.Text) == "" {
 						continue
 					}
 					m.workerStreamEntryRow(c, entry)

@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -213,4 +214,46 @@ func TestLiveTrackerChunksLargeDeltasAndClearsRetryTail(t *testing.T) {
 		t.Fatalf("total buffered bytes %d exceeds cap %d", totalBytes, liveWorkerMaxBytes)
 	}
 	w.Finish(nil)
+}
+
+func TestSplitUTF8ChunksPrefersNaturalBoundaries(t *testing.T) {
+	// Prefer newline over later whitespace within [maxBytes/2, maxBytes].
+	input := "alpha beta gamma\ndelta epsilon zeta eta theta"
+	chunks := splitUTF8Chunks(input, 24)
+	if len(chunks) < 2 {
+		t.Fatalf("expected multiple chunks, got %q", chunks)
+	}
+	if chunks[0] != "alpha beta gamma\n" {
+		t.Fatalf("first chunk = %q, want newline boundary %q", chunks[0], "alpha beta gamma\n")
+	}
+	if got := strings.Join(chunks, ""); got != input {
+		t.Fatalf("rejoined = %q, want %q", got, input)
+	}
+	for i, c := range chunks {
+		if len(c) > 24 {
+			t.Fatalf("chunk[%d] len %d > 24: %q", i, len(c), c)
+		}
+	}
+
+	// Fall back to space boundary so English words are not split mid-word.
+	words := "so for survey the real hard window is 2x cfg and plenty"
+	wordChunks := splitUTF8Chunks(words, 24)
+	if wordChunks[0] != "so for survey the real " {
+		t.Fatalf("word chunk[0] = %q, want space boundary %q", wordChunks[0], "so for survey the real ")
+	}
+	if got := strings.Join(wordChunks, ""); got != words {
+		t.Fatalf("rejoined words = %q, want %q", got, words)
+	}
+
+	// Spaceless multibyte UTF-8 still splits cleanly on rune boundaries.
+	cjk := strings.Repeat("思考", 10) // 60 bytes
+	cjkChunks := splitUTF8Chunks(cjk, 10)
+	if got := strings.Join(cjkChunks, ""); got != cjk {
+		t.Fatalf("rejoined cjk = %q, want %q", got, cjk)
+	}
+	for i, c := range cjkChunks {
+		if len(c) > 10 {
+			t.Fatalf("cjk chunk[%d] len %d > 10", i, len(c))
+		}
+	}
 }
