@@ -143,9 +143,9 @@ func TestUIRulesFieldOrigins(t *testing.T) {
 		m.providerModelRequested["p1"] = true
 		m.providerModelCache["p1"] = []llm.ProviderModel{{ID: "m1"}, {ID: "m2"}, {ID: "m3"}}
 		v := ui.NewTester(func(c *ui.Context) { m.configModelPoolsSection(c, lightPalette) }, 900, 1400)
-		if !v.HasText(fmt.Sprintf(m.Text("poolRefCount"), 4)) || !v.HasText(m.Text("poolUnused")) ||
+		if v.HasText(fmt.Sprintf(m.Text("poolRefCount"), 4)) || v.HasText(m.Text("poolUnused")) ||
 			!v.HasText(m.Text("poolStrategyFailover")) || !v.HasText(m.Text("poolStrategyRoundRobin")) ||
-			!v.HasText(m.Text("poolStrategyHint")) || !v.HasText(fmt.Sprintf(m.Text("poolMembersCount"), 1)) {
+			!v.HasText(fmt.Sprintf(m.Text("poolMembersCount"), 1)) {
 			t.Fatalf("pool summary missing: %q", v.Texts())
 		}
 		if disc, ok := v.AccessByRole(ui.RoleDisclosure, fmt.Sprintf(m.Text("poolMembersCount"), 1)); ok && disc.Expanded {
@@ -156,6 +156,13 @@ func TestUIRulesFieldOrigins(t *testing.T) {
 			t.Fatal("disclosure did not expand the pool")
 		}
 
+		if !v.HasText(m.Text("poolFailoverSummary")) {
+			t.Fatal("expanded pool did not explain failover")
+		}
+		clickAccessByName(t, v, m.Text("poolAdvanced"))
+		if !v.HasText(fmt.Sprintf(m.Text("poolRefCount"), 4)) {
+			t.Fatal("advanced pool details did not show references")
+		}
 		deleteName := fmt.Sprintf("%s %s", m.Text("cfgDelete"), "@daily")
 		clickAccessByName(t, v, deleteName)
 		err := m.ActionError()
@@ -203,8 +210,13 @@ func TestUIRulesFieldOrigins(t *testing.T) {
 			t.Fatal("removing the added member did not restore the draft")
 		}
 
-		// An unreferenced pool can be deleted.
+		// An unreferenced pool can be deleted from its own advanced details.
+		clickAccessByName(t, v, fmt.Sprintf(m.Text("poolMembersCount"), 1))
 		clickAccessByName(t, v, fmt.Sprintf(m.Text("poolMembersCount"), 2))
+		clickAccessByName(t, v, m.Text("poolAdvanced"))
+		if !v.HasText(m.Text("poolUnused")) {
+			t.Fatal("advanced details did not mark the unreferenced pool")
+		}
 		clickAccessByName(t, v, fmt.Sprintf("%s %s", m.Text("cfgDelete"), "@spare"))
 		if _, ok := m.cfgForm.Pools["spare"]; ok {
 			t.Fatal("unreferenced pool was kept")
@@ -620,15 +632,16 @@ func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
 		m.SetExpanded("pool:daily", true)
 
 		v := ui.NewTester(func(c *ui.Context) { m.configModelPoolsSection(c, lightPalette) }, 900, 1200)
+		if v.HasText(m.Text("poolOverflowLabel")) {
+			t.Fatal("overflow should start folded")
+		}
+		clickAccessByName(t, v, m.Text("poolAdvanced"))
 		if !v.HasText(m.Text("poolOverflowLabel")) {
 			t.Fatalf("missing overflow switch: %q", v.Texts())
 		}
 		clickAccessByName(t, v, m.Text("poolOverflowLabel"))
 		if !m.cfgForm.Pools["daily"].Overflow || !m.cfgDirty {
 			t.Fatalf("overflow toggle did not stage: %+v dirty=%v", m.cfgForm.Pools["daily"], m.cfgDirty)
-		}
-		if !v.HasText(m.Text("poolOverflowTag")) {
-			t.Fatalf("overflow badge missing after enable: %q", v.Texts())
 		}
 		summary := m.configGroupSummary(m.cfgForm.Pools)
 		if !strings.Contains(summary, m.Text("poolOverflowTag")) || strings.Contains(summary, m.Text("effortFollowDefault")) {
@@ -748,6 +761,10 @@ func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
 		m.SetActivePage(PageConfig)
 		m.SetConfigSubPage(ConfigSubPolling)
 		v := ui.NewTester(m.View, 1180, 900)
+		if err := v.Click(m.Text("advancedToggle")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
 		wantPoolSummary := fmt.Sprintf(m.Text("cfgWorkerLimitPoolUnlimited"), "@daily")
 		if !v.HasText(wantPoolSummary) {
 			t.Fatalf("missing pool worker limit summary %q on polling page: %q", wantPoolSummary, v.Texts())
@@ -774,7 +791,7 @@ func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
 		if m.modelTab != modelsDefault {
 			t.Fatalf("concrete default model landed on tab %d, want modelsDefault", m.modelTab)
 		}
-		dv := ui.NewTester(func(c *ui.Context) { m.configModelDefaultSection(c, lightPalette) }, 900, 900)
+		dv := ui.NewTester(func(c *ui.Context) { m.configModelDefaultOverview(c, lightPalette) }, 900, 900)
 		if err := dv.Click("16"); err != nil {
 			t.Fatalf("click preset 16: %v", err)
 		}
