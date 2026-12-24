@@ -71,7 +71,7 @@ margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
 margo doctor --quick @daily
 ```
 
-`concurrency` caps how many PR reviews run at once (default 2), and `worker_concurrency` caps how many workers run at once across all models (default 8, model-independent). A queued PR only starts when both a PR slot and a free worker slot are available—so even 1–2 free workers let the next PR begin its survey and planner stages early, while a saturated worker pool never force-starts extra PRs. Per-model `max_concurrency` is optional and defaults to unlimited; set it per concrete model in `margo-tray` (Model Pools / Default Model / Providers) or via `margo models --model <provider/model> --max-concurrency <N>` without changing your default `@pool`. A pool with `overflow` (`margo pools add --overflow`) lets a reviewer or recheck agent start on a later pool member when the attempt's model hits its per-model cap while global workers remain free; the agent stays on that member for its whole run and starts from the survey summary, while survey and planner always stay on the attempt's model:
+`concurrency` caps how many PR reviews run at once (default 2), and `worker_concurrency` caps how many workers run at once across all models (default 8, model-independent). A queued PR only starts when both a PR slot and a free worker slot are available—so even 1–2 free workers let the next PR begin its survey and planner stages early, while a saturated worker pool never force-starts extra PRs. Direct local manual reviews (`margo pr`, `margo jobs retry`, `margo-tray` manual submissions, and local `POST /api/reviews`, excluding background `watch`, `batch_retry`, and `/margo recheck`) take priority over background work: when background jobs fill `concurrency` (and worker capacity is available), a direct local review can immediately borrow one express slot (`+1`) without aborting in-flight background reviews, and jumps ahead of background jobs in both the worker pool and the GitHub read scheduler. Per-model `max_concurrency` is optional and defaults to unlimited; set it per concrete model in `margo-tray` (Model Pools / Default Model / Providers) or via `margo models --model <provider/model> --max-concurrency <N>` without changing your default `@pool`. A pool with `overflow` (`margo pools add --overflow`) lets a reviewer or recheck agent start on a later pool member when the attempt's model hits its per-model cap while global workers remain free; the agent stays on that member for its whole run and starts from the survey summary, while survey and planner always stay on the attempt's model:
 
 ```json
 {
@@ -141,7 +141,7 @@ An open count of 323 includes PRs that may fail screening. Unknown write access 
 
 ### Repository-Level Settings and Daily Token Budgets
 
-Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, `tokens_per_day`, `max_lines`, `inline_min_severity`, and `auto_post`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
+Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, `tokens_per_day`, `max_lines`, `inline_min_severity`, `auto_post`, and `generated_globs`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
 
 ```sh
 # Configure per-repository model, review settings, daily token budget, and auto-post policy
@@ -242,22 +242,34 @@ Key invariants:
 - If a draft is marked reconciliation pending after an interrupted publish, run `margo post <draft-id> --reconcile` to look up the original review without posting a duplicate.
 - Stop `margo serve` and `margo-tray` and back up the state directory before upgrading. Verify the running build with `margo serve status`.
 
-### Optional LayerFS snapshots
+### Filesystem backends and LayerFS
 
-Git remains the only required external runtime. The default `worktree` skips LayerFS detection. Local working tree reviews, including `review --base X`, always read disk. For committed ranges, PRs and service reviews, add these top-level settings to `config.json`.
+Git remains the only required external runtime. Configure the filesystem backend under the top-level `fs` block in `config.json`:
+
+- `local` (default and final fallback): skips LayerFS detection. Local working tree reviews read disk directly, while committed ranges, PRs, and service reviews use a detached Git worktree.
+- `git-tree`: zero-disk Git object backend that reads committed trees directly from Git object storage without checking out a detached worktree on disk (for committed ranges, PRs, and service reviews).
+- `layerfs`: uses LayerFS v2 snapshots for committed ranges, PRs, service reviews, and optional local working tree snapshot projection so uncommitted edits do not drift mid-review. On probe or sync failures, Margo warns and falls back to `local` (a detached Git worktree for committed reviews, or the live directory for working tree reviews). On runtime read failures after snapshot setup, committed LayerFS reviews fall back to `git-tree` on the same pinned commit, while working-tree LayerFS reviews fall back to `local` disk.
 
 ```json
 {
-  "snapshot_backend": "auto",
-  "layerfs": {"command": "", "wsl_distro": "", "sync_timeout": "60s", "call_timeout": "15s"}
+  "fs": {
+    "backend": "layerfs",
+    "layerfs": {
+      "command": "docker",
+      "args": ["exec", "-i", "margo-layerfs", "layerfs"],
+      "root": "/data/layerfs",
+      "sync_timeout": "60s",
+      "call_timeout": "15s"
+    }
+  }
 }
 ```
 
-`auto` tries LayerFS quietly. `layerfs` warns on fallback. A failed probe or sync uses a detached Git worktree. A failed tool read uses the same Git commit directly. Override the setting with `--snapshot-backend` on `review` or `pr`. CLI-only `layerfs-strict` fails on backend errors. Strict PR reviews run in the foreground and print the result locally, with no service history or saved draft. The service API and `--queue` reject strict mode. Dependency searches prefer the pinned commit and label supplemental files from local installations. A truncated read needs a continuous byte offset and a proof from LayerFS to resume safely. Run `margo doctor` to check an enabled installation.
+Override the configured backend per command with `--fs` on `margo review` or `margo pr` (`local`, `git-tree`, `layerfs`, or CLI-only `layerfs-strict`). `layerfs-strict` fails immediately on backend errors instead of falling back. Strict PR reviews run in the foreground and print the result locally, with no service history or saved draft; the service API and `--queue` reject strict mode. Dependency searches prefer the pinned commit and label supplemental files from local installations. A truncated read needs a continuous byte offset and a proof from LayerFS to resume safely. Run `margo doctor` to check an enabled LayerFS configuration.
 
-Build [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c24de70d217fa95e510c85beb2575ecfc6) from source. Margo invokes the 2.x JSON CLI directly, without MCP or FUSE. Set `command` to an executable path or leave it empty for PATH lookup on Linux/macOS and WSL2 on Windows. Choose a distribution with `wsl_distro`. Keep the WSL store on native Linux storage under `$HOME/.cache/margo/layerfs`, outside `/mnt`. The managed `margo/layerfs` cache contains tracked file contents. Treat it as private and rebuildable from Git. SQLite WAL in NORMAL mode offers no power-loss durability guarantee.
+Build [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c24de70d217fa95e510c85beb2575ecfc6) from source. Margo invokes the 2.x JSON CLI directly, without MCP or FUSE. Set `fs.layerfs.command` to an executable path (or a wrapper such as `docker` with `fs.layerfs.args`, which requires `fs.layerfs.command`), or leave it empty for `PATH` lookup on Linux/macOS and WSL2 on Windows (`fs.layerfs.wsl_distro` selects the distribution). Use `fs.layerfs.root` to set the LayerFS store path; keep WSL stores on native Linux storage under `$HOME/.cache/margo/layerfs`, outside `/mnt`. When using `docker exec` or `podman exec` (`args[0] == "exec"`), Margo automatically injects `-e LAYERFS_CALLER=margo` and `-e LAYERFS_ROOT=<root>` right after `exec` (unless `LAYERFS_ROOT` is already passed via `-e`/`--env`) and initializes new projects inside the container via `/bin/sh` + `mktemp -d`. For `ssh`, Margo automatically forwards `LAYERFS_CALLER=margo` and `LAYERFS_ROOT=<root>` (unless already set in the remote command) with POSIX-quoted arguments. For other custom remote wrappers, set `LAYERFS_ROOT` in the remote command or remote environment if needed (automatic remote project initialization is supported for WSL2, `docker`/`podman exec`, and `ssh`). The managed `margo/layerfs` cache contains tracked file contents. Treat it as private and rebuildable from Git. SQLite WAL in NORMAL mode offers no power-loss durability guarantee.
 
-For an external store, run `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature`. The comparison starts at the fork point unless you specify `--base`. Replace the branch option with `--base A --head B` to compare explicit refs. Only committed data is reviewed. External projects have no Git fallback. LayerFS skips binary files in external searches and can omit large patches. Margo marks omitted patches as size exclusions. Managed snapshots skip blobs over 8 MiB, so snapshot searches can miss those files. Use `--snapshot-backend worktree` for full Git search coverage.
+For an external store, run `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature`. The comparison starts at the fork point unless you specify `--base`. Replace the branch option with `--base A --head B` to compare explicit refs. Only committed data is reviewed, and external projects have no Git fallback. LayerFS skips binary files in external searches and can omit large patches; Margo marks omitted patches as size exclusions. Managed snapshots skip blobs over 8 MiB, so snapshot searches can miss those files. Use `--fs local` or `--fs git-tree` for full Git search coverage.
 
 ## Development
 

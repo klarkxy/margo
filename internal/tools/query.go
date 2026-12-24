@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"unicode/utf8"
+
+	"github.com/klarkxy/margo/internal/codefs"
 )
 
 type fileMetrics struct {
@@ -100,7 +102,12 @@ func (env Env) gitLogData(ctx context.Context, raw json.RawMessage) (metadataDat
 			max = *a.Max
 		}
 	}
-	out, err := env.backend().GitLog(ctx, rel, max)
+	b := env.backend()
+	hp, ok := b.(codefs.HistoryProvider)
+	if !ok {
+		return metadataData{}, fmt.Errorf("git_log is not supported by filesystem backend %q", b.Name())
+	}
+	out, err := hp.GitLog(ctx, rel, max)
 	if err != nil {
 		return metadataData{}, err
 	}
@@ -150,7 +157,12 @@ func (env Env) blameData(ctx context.Context, raw json.RawMessage) (metadataData
 		notes = append(notes, adjust("end_line", end, total))
 		end = total
 	}
-	out, err := env.backend().Blame(ctx, rel, start, end)
+	b := env.backend()
+	hp, ok := b.(codefs.HistoryProvider)
+	if !ok {
+		return metadataData{}, fmt.Errorf("blame is not supported by filesystem backend %q", b.Name())
+	}
+	out, err := hp.Blame(ctx, rel, start, end)
 	if err != nil {
 		return metadataData{}, err
 	}
@@ -192,6 +204,7 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 	}
 	var matches []GrepMatch
 	var err error
+	b := env.backend()
 	if o.base {
 		baseRev := env.baseRevision()
 		if baseRev == "" {
@@ -201,7 +214,12 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 		if gerr != nil {
 			return grepResult{}, gerr
 		}
-		matches, err = env.backend().GrepBase(ctx, GrepRequest{Pattern: o.pattern, Glob: cleanGlob, IgnoreCase: o.ignoreCase, Context: reqContext, Mode: o.mode})
+		req := GrepRequest{Pattern: o.pattern, Glob: cleanGlob, IgnoreCase: o.ignoreCase, Context: reqContext, Mode: o.mode, ExcludePath: env.deniedPath}
+		if s, ok := b.(codefs.Searcher); ok {
+			matches, err = s.GrepBase(ctx, req)
+		} else {
+			matches, err = codefs.FallbackGrep(ctx, b, true, req)
+		}
 		if err != nil {
 			return grepResult{}, err
 		}
@@ -210,7 +228,12 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 		if env.localDependencyGlob(o.glob) {
 			return env.queryDependencyGrep(ctx, o, notes)
 		}
-		matches, err = env.backend().Grep(ctx, GrepRequest{Pattern: o.pattern, Glob: o.glob, IgnoreCase: o.ignoreCase, Context: reqContext, Mode: o.mode})
+		req := GrepRequest{Pattern: o.pattern, Glob: o.glob, IgnoreCase: o.ignoreCase, Context: reqContext, Mode: o.mode, ExcludePath: env.deniedPath}
+		if s, ok := b.(codefs.Searcher); ok {
+			matches, err = s.Grep(ctx, req)
+		} else {
+			matches, err = codefs.FallbackGrep(ctx, b, false, req)
+		}
 		if err != nil {
 			return grepResult{}, err
 		}

@@ -1209,10 +1209,11 @@ func runAACRCommand(args []string) int {
 		rep, runErr := runAACRSample(ctx, sample, *repoRootFlag, settings.Model, sampleOut, review.Options{
 			Client:        resolved.Client,
 			Model:         resolved.Model,
+			EndpointModel: settings.Model,
 			Effort:        settings.Effort,
 			Language:      cfg.Language,
 			Plan:          planMode,
-			Concurrency:   cfg.Concurrency,
+			Pool:          evalWorkerPool(cfg),
 			MaxGroups:     store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, "")),
 			ContextWindow: resolved.ContextWindow,
 			IdleTimeout:   settings.IdleTimeout,

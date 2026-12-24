@@ -245,7 +245,7 @@ func TestChangeUndoRestoresRoleAndOwnerMode(t *testing.T) {
 	checkDraftFields(t, m, "timeout")
 	got, err := m.cfgForm.toConfig(cfg)
 	if err != nil || !m.cfgForm.usesDefaultAuthors() || m.cfgForm.ConfirmRoleRepair || m.cfgForm.ConfirmOwnerRepair ||
-		got.Watch.Authors != nil || !slices.Equal(got.Watch.Owners, cfg.Watch.Owners) || got.Repos[0] != cfg.Repos[0] || client.saveCalls != 0 {
+		got.Watch.Authors != nil || !slices.Equal(got.Watch.Owners, cfg.Watch.Owners) || !store.EqualRepoConfig(got.Repos[0], cfg.Repos[0]) || client.saveCalls != 0 {
 		t.Fatal("undo changed raw scope values, retained a repair decision or wrote the draft")
 	}
 }

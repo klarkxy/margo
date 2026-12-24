@@ -1,12 +1,20 @@
 package engine
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/secret"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
 )
@@ -86,5 +94,302 @@ func TestPerEndpointBreakerIsolatesHealthyProvidersAndPools(t *testing.T) {
 	}
 	if got := byPR["flaky/r4#4"]; got == nil || got.Reason != policy.ReasonBreakerOpen {
 		t.Fatalf("flaky/r4#4 view = %+v, want breaker_open", got)
+	}
+}
+
+func TestSingleModelTransientFailureCountsOnceTowardBreaker(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	secret.UseMemoryForTest(t)
+
+	_, baseSHA, headSHA := setupEngineCheckpointRepo(t)
+	cpStore := review.NewCheckpointStore(t.TempDir())
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/9":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":             9,
+				"state":              "open",
+				"title":              "breaker test pr",
+				"body":               "",
+				"html_url":           "https://github.com/o/r/pull/9",
+				"author_association": "OWNER",
+				"user":               map[string]any{"login": "me"},
+				"base":               map[string]any{"sha": baseSHA},
+				"head":               map[string]any{"sha": headSHA},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghSrv.Close()
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "300")
+		http.Error(w, `{"error":{"message":"upstream overloaded"}}`, http.StatusServiceUnavailable)
+	}))
+	defer llmSrv.Close()
+
+	if err := secret.Set("up", "sk-test"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, err := state.OpenBook(st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := newFakeClock()
+	watcher := newFakeWatcher()
+	pub := newFakePublisher()
+
+	cfg := store.DefaultConfig()
+	cfg.Concurrency = 1
+	cfg.Model = "up/m1"
+	cfg.Plan = "groups"
+	cfg.Providers = []store.ProviderConfig{
+		{Name: "up", Protocol: store.ProtocolOpenAIChat, BaseURL: llmSrv.URL + "/v1"},
+	}
+	cfg.Repos = []store.RepoConfig{{Name: "o/r"}}
+
+	ghClient := &gh.Client{
+		BaseURL: ghSrv.URL,
+		Token:   "gh-token",
+		HTTP:    ghSrv.Client(),
+	}
+	eng, err := New(Options{
+		LoadConfig: func() (store.Config, error) { return cfg, nil },
+		Store:      st,
+		Book:       book,
+		Watcher:    watcher,
+		Executor: &RunnerExecutor{
+			GitHub:      ghClient,
+			Book:        book,
+			Checkpoints: cpStore,
+		},
+		Publisher: pub,
+		Clock:     clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = eng.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	watcher.release <- struct{}{}
+
+	key := state.NewPRKey("o", "r", 9)
+	waitAttempt := func(prevID string) AttemptView {
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := eng.Snapshot()
+			for _, pv := range snap.PRs {
+				if pv.Key == key && pv.Last != nil && pv.Last.ID != prevID && pv.Last.Outcome != "" {
+					return *pv.Last
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for attempt after %q", prevID)
+		return AttemptView{}
+	}
+
+	if _, err := eng.Request(ctx, key, state.ReviewParams{}, "cli"); err != nil {
+		t.Fatal(err)
+	}
+	a1 := waitAttempt("")
+	if a1.Outcome != state.OutcomeFailed || a1.ErrorClass != policy.ErrClassProviderTransient {
+		t.Fatalf("attempt 1 = %+v, want failed / provider_transient", a1)
+	}
+	if !eng.IsEndpointHealthy("up/m1") {
+		t.Fatal("breaker opened after 1st failure (double-counting regression)")
+	}
+
+	clock.Advance(policy.Backoff(1) + time.Second)
+	a2 := waitAttempt(a1.ID)
+	if a2.Outcome != state.OutcomeFailed || a2.ErrorClass != policy.ErrClassProviderTransient {
+		t.Fatalf("attempt 2 = %+v, want failed / provider_transient", a2)
+	}
+	if !eng.IsEndpointHealthy("up/m1") {
+		t.Fatal("breaker opened after 2nd failure; threshold is 3 (double-counting regression)")
+	}
+
+	clock.Advance(policy.Backoff(2) + time.Second)
+	a3 := waitAttempt(a2.ID)
+	if a3.Outcome != state.OutcomeFailed || a3.ErrorClass != policy.ErrClassProviderTransient {
+		t.Fatalf("attempt 3 = %+v, want failed / provider_transient", a3)
+	}
+	if eng.IsEndpointHealthy("up/m1") {
+		t.Fatal("breaker should open after 3rd transient failure")
+	}
+}
+
+func TestIncompleteDraftDoesNotResetEndpointBreaker(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Watch.Limits.PerHour = 20
+	h.cfg.Watch.Limits.PerDay = 100
+	h.cfg.Model = "p1/flaky"
+	h.watcher.results = []watch.Result{
+		{
+			Me:      "me",
+			Outcome: &watch.PollOutcome{},
+			Repos: []watch.RepoPulls{
+				{Repo: "o/r1", Owner: "o", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+				{Repo: "o/r2", Owner: "o", RepoName: "r2", Pulls: []gh.Pull{openPull(2, "me", "h2")}},
+				{Repo: "o/r3", Owner: "o", RepoName: "r3", Pulls: []gh.Pull{openPull(3, "me", "h3")}},
+				{Repo: "o/r4", Owner: "o", RepoName: "r4", Pulls: []gh.Pull{openPull(4, "me", "h4")}},
+			},
+		},
+	}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+
+	// 2 transient 503 failures leave breaker closed (threshold=3).
+	for range 2 {
+		att := h.awaitStarted()
+		h.finishAndWait(att.ID, ExecResult{
+			Model: "p1/flaky",
+			Err:   &llm.HTTPError{StatusCode: 503, Body: "overloaded"},
+		})
+	}
+	if !h.engine.IsEndpointHealthy("p1/flaky") {
+		t.Fatal("p1/flaky should remain healthy after 2 failures")
+	}
+
+	// An incomplete draft must NOT clear the 2 accumulated transient failures.
+	att3 := h.awaitStarted()
+	partial := draftFor(att3.PR.Owner, att3.PR.Repo, att3.PR.Number, att3.Head)
+	partial.IncompleteDirections = []string{"2. edge"}
+	h.finishAndWait(att3.ID, ExecResult{Model: "p1/flaky", Draft: partial})
+	if !h.engine.IsEndpointHealthy("p1/flaky") {
+		t.Fatal("p1/flaky should still be healthy after partial draft")
+	}
+
+	// A 3rd transient failure must now open the breaker.
+	att4 := h.awaitStarted()
+	h.finishAndWait(att4.ID, ExecResult{
+		Model: "p1/flaky",
+		Err:   &llm.HTTPError{StatusCode: 503, Body: "overloaded"},
+	})
+	if h.engine.IsEndpointHealthy("p1/flaky") {
+		t.Fatal("p1/flaky breaker should open on 3rd transient failure after incomplete draft")
+	}
+}
+
+func TestPoolImmediate429CooldownMarksEndpointUnhealthy(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Watch.Limits.PerHour = 20
+	h.cfg.Watch.Limits.PerDay = 100
+	h.cfg.Pools = map[string]store.PoolConfig{
+		"daily": {
+			Strategy: store.PoolStrategyFailover,
+			Models:   []string{"p1/kimi", "p2/deepseek"},
+		},
+	}
+	h.cfg.Model = "@daily"
+	h.watcher.results = []watch.Result{
+		{
+			Me:      "me",
+			Outcome: &watch.PollOutcome{},
+			Repos: []watch.RepoPulls{
+				{Repo: "o/r1", Owner: "o", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+			},
+		},
+	}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+
+	att := h.awaitStarted()
+	// Simulate pool failover reporting a single HTTP 429 on primary member p1/kimi.
+	h.engine.RecordEndpointFailure("p1/kimi", &llm.HTTPError{StatusCode: 429, Body: "usage limit"})
+	h.barrier()
+
+	if h.engine.IsEndpointHealthy("p1/kimi") {
+		t.Fatal("p1/kimi should be immediately unhealthy after single HTTP 429 failover")
+	}
+	if !h.engine.IsEndpointHealthy("p2/deepseek") {
+		t.Fatal("p2/deepseek must remain healthy")
+	}
+	// Finish the attempt on the backup model.
+	h.finishAndWait(att.ID, ExecResult{
+		Model: "p2/deepseek",
+		Draft: draftFor("o", "r1", 1, "h1"),
+	})
+	// Primary stays in cooldown until DefaultRateLimitCooldown elapses, then recovers.
+	if h.engine.IsEndpointHealthy("p1/kimi") {
+		t.Fatal("p1/kimi should remain in cooldown before expiry")
+	}
+	h.advance(policy.DefaultRateLimitCooldown)
+	if !h.engine.IsEndpointHealthy("p1/kimi") {
+		t.Fatal("p1/kimi should recover after 429 cooldown")
+	}
+}
+
+func TestFinishAttemptDoesNotMisattributeOverflow429ToPrimary(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Watch.Limits.PerHour = 20
+	h.cfg.Watch.Limits.PerDay = 100
+	h.cfg.Model = "p1/primary"
+	h.watcher.results = []watch.Result{
+		{
+			Me:      "me",
+			Outcome: &watch.PollOutcome{},
+			Repos: []watch.RepoPulls{
+				{Repo: "o/r1", Owner: "o", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+			},
+		},
+	}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+
+	att := h.awaitStarted()
+	// Attempt fails with a joined error where p1/primary got 503 and overflow p2/overflow got 429.
+	h.finishAndWait(att.ID, ExecResult{
+		Model: "p1/primary",
+		Err: errors.Join(
+			&review.EndpointError{Endpoint: "p1/primary", Err: &llm.HTTPError{StatusCode: 503, Body: "overloaded"}},
+			&review.EndpointError{Endpoint: "p2/overflow", Err: &llm.HTTPError{StatusCode: 429, Body: "rate limit"}},
+		),
+	})
+	// Single 503 on primary must NOT trigger immediate 429 cooldown on p1/primary.
+	if !h.engine.IsEndpointHealthy("p1/primary") {
+		t.Fatal("p1/primary should remain healthy after single 503 when 429 came from overflow endpoint")
+	}
+
+	// Same-endpoint [503, 429] across directions must preserve the 429 and trigger immediate cooldown.
+	h.advance(time.Minute + 2*time.Millisecond)
+	att2 := h.awaitStarted()
+	h.finishAndWait(att2.ID, ExecResult{
+		Model: "p1/primary",
+		Err: errors.Join(
+			&review.EndpointError{Endpoint: "p1/primary", Err: &llm.HTTPError{StatusCode: 503, Body: "overloaded"}},
+			&review.EndpointError{Endpoint: "p1/primary", Err: &llm.HTTPError{StatusCode: 429, Body: "rate limit"}},
+		),
+	})
+	if h.engine.IsEndpointHealthy("p1/primary") {
+		t.Fatal("p1/primary should enter immediate 429 cooldown when one direction returned 503 and another returned 429")
 	}
 }

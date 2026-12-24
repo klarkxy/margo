@@ -701,6 +701,8 @@ func TestClassifyError(t *testing.T) {
 		{&llm.HTTPError{StatusCode: 400}, ErrClassProviderRejected},
 		{&llm.StreamClosedError{}, ErrClassProviderTransient},
 		{&llm.StreamIdleError{Idle: time.Minute}, ErrClassProviderTransient},
+		{&llm.StreamError{Prefix: "openai responses stream error", Type: "server_error", Summary: "the reply ended before it was complete"}, ErrClassProviderTransient},
+		{&llm.StreamError{Prefix: "openai responses stream error", Type: "invalid_request_error", Code: "context_length_exceeded", Summary: "too long"}, ErrClassProviderRejected},
 		{&llm.TransportError{Err: errors.New("dial tcp: connection refused")}, ErrClassProviderTransient},
 		{&gitx.TransientError{Err: errors.New("git fetch: RPC failed")}, ErrClassGitHubTransient},
 		{io.ErrUnexpectedEOF, ErrClassGitHubTransient},
@@ -1134,5 +1136,91 @@ func TestChecksUnavailableIsNotAPass(t *testing.T) {
 		if d.Action != ActionWait || d.Reason != ReasonChecksUnknown || d.NeedChecks || !d.At.Equal(testNow.Add(tc.delay)) {
 			t.Fatalf("API %d: %+v", tc.api.Status, d)
 		}
+	}
+}
+
+func TestBreakerImmediateRateLimitCooldown(t *testing.T) {
+	set := NewBreakerSet()
+	at := testNow
+
+	// A single HTTP 429 immediately puts the endpoint into short cooldown (no 3-failure wait).
+	err429 := &llm.HTTPError{StatusCode: 429, Body: "rate limit"}
+	set.RecordError("p1/kimi", err429, ErrClassProviderTransient, at)
+	if set.IsHealthy("p1/kimi", at) {
+		t.Fatal("p1/kimi should be immediately unhealthy after a single HTTP 429")
+	}
+	wantUntil := at.Add(DefaultRateLimitCooldown)
+	if got := set.OpenUntil("p1/kimi", at); !got.Equal(wantUntil) {
+		t.Fatalf("OpenUntil = %v, want %v", got, wantUntil)
+	}
+	// Recovers once the short cooldown expires.
+	if !set.IsHealthy("p1/kimi", wantUntil) {
+		t.Fatal("p1/kimi should recover after short 429 cooldown")
+	}
+
+	// Retry-After header is honored and clamped to [MinRateLimitCooldown, MaxRateLimitCooldown].
+	set.RecordError("p1/retry-short", &llm.HTTPError{StatusCode: 429, RetryAfter: 5 * time.Second}, ErrClassProviderTransient, at)
+	if got := set.OpenUntil("p1/retry-short", at); !got.Equal(at.Add(MinRateLimitCooldown)) {
+		t.Fatalf("short Retry-After OpenUntil = %v, want %v", got, at.Add(MinRateLimitCooldown))
+	}
+	set.RecordError("p1/retry-mid", &llm.HTTPError{StatusCode: 429, RetryAfter: 4 * time.Minute}, ErrClassProviderTransient, at)
+	if got := set.OpenUntil("p1/retry-mid", at); !got.Equal(at.Add(4 * time.Minute)) {
+		t.Fatalf("mid Retry-After OpenUntil = %v, want %v", got, at.Add(4*time.Minute))
+	}
+	set.RecordError("p1/retry-huge", &llm.HTTPError{StatusCode: 429, RetryAfter: 24 * time.Hour}, ErrClassProviderTransient, at)
+	if got := set.OpenUntil("p1/retry-huge", at); !got.Equal(at.Add(MaxRateLimitCooldown)) {
+		t.Fatalf("huge Retry-After OpenUntil = %v, want %v", got, at.Add(MaxRateLimitCooldown))
+	}
+
+	// Wrapped 429 inside IncompleteRetryableError also triggers immediate cooldown.
+	wrapped := &review.IncompleteRetryableError{FailedAgents: []string{"reviewer-d1"}, Cause: err429}
+	set.RecordError("p1/wrapped", wrapped, ErrClassProviderTransient, at)
+	if set.IsHealthy("p1/wrapped", at) {
+		t.Fatal("wrapped 429 should trigger immediate cooldown")
+	}
+
+	// Success clears 429 cooldown immediately.
+	set.Record("p1/wrapped", "", at.Add(10*time.Second))
+	if !set.IsHealthy("p1/wrapped", at.Add(10*time.Second)) {
+		t.Fatal("success should clear 429 cooldown")
+	}
+
+	// Non-429 HTTP 503 still requires 3 consecutive failures.
+	set.RecordError("p1/503", &llm.HTTPError{StatusCode: 503}, ErrClassProviderTransient, at)
+	if !set.IsHealthy("p1/503", at) {
+		t.Fatal("single 503 should not open breaker immediately")
+	}
+
+	// Joined multi-error with 503 before 429 still detects 429 and takes the longest Retry-After.
+	joined := errors.Join(
+		&llm.HTTPError{StatusCode: 503, Body: "overloaded"},
+		&llm.HTTPError{StatusCode: 429, RetryAfter: 90 * time.Second},
+		&llm.HTTPError{StatusCode: 429, RetryAfter: 3 * time.Minute},
+	)
+	set.RecordError("p1/joined", joined, ErrClassProviderTransient, at)
+	if got := set.OpenUntil("p1/joined", at); !got.Equal(at.Add(3 * time.Minute)) {
+		t.Fatalf("joined 503+429 OpenUntil = %v, want %v", got, at.Add(3*time.Minute))
+	}
+
+	// RetryAfterAt anchors cooldown to HTTP response time rather than recording time.
+	respAt := at
+	recordAt := at.Add(2 * time.Minute)
+	set.RecordError("p1/anchored", &llm.HTTPError{
+		StatusCode:   429,
+		RetryAfter:   3 * time.Minute,
+		RetryAfterAt: respAt.Add(3 * time.Minute),
+	}, ErrClassProviderTransient, recordAt)
+	if got := set.OpenUntil("p1/anchored", recordAt); !got.Equal(respAt.Add(3 * time.Minute)) {
+		t.Fatalf("anchored RetryAfterAt OpenUntil = %v, want %v (only 1m remaining)", got, respAt.Add(3*time.Minute))
+	}
+	// Already-expired RetryAfterAt does not re-cool the endpoint.
+	lateAt := at.Add(5 * time.Minute)
+	set.RecordError("p1/expired", &llm.HTTPError{
+		StatusCode:   429,
+		RetryAfter:   2 * time.Minute,
+		RetryAfterAt: respAt.Add(2 * time.Minute),
+	}, ErrClassProviderTransient, lateAt)
+	if !set.IsHealthy("p1/expired", lateAt) {
+		t.Fatalf("expired RetryAfterAt should not cool endpoint, OpenUntil=%v", set.OpenUntil("p1/expired", lateAt))
 	}
 }

@@ -71,7 +71,7 @@ margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
 margo doctor --quick @daily
 ```
 
-`concurrency` 限制最多同时进行的 PR 审查数（默认 2），`worker_concurrency` 限制全局最多同时运行的 Worker 数（默认 8，与模型无关）。待审查的 PR 只有在 PR 名额与 Worker 池均有空位时才会启动，池满时不会强行启动新 PR；只要空出 1–2 个 Worker，下一 PR 即可提前启动 survey 与 planner 阶段以降低等待时间。单模型并发 `max_concurrency` 默认不限流，可按需在 `margo-tray`（模型池 / 默认模型 / 供应商详情）或通过 `margo models --model <provider/model> --max-concurrency <N>` 单独设置，且不会覆盖默认 `@pool`。为模型池开启 `overflow`（`margo pools add --overflow`）后，当本轮审查的模型触发单模型并发上限且全局 Worker 仍有空位时，reviewer 与 recheck 会改在池里靠后的成员上启动；该 Agent 全程留在这个成员上并从 survey 摘要开始，survey 与 planner 始终留在本轮审查的模型上：
+`concurrency` 限制最多同时进行的 PR 审查数（默认 2），`worker_concurrency` 限制全局最多同时运行的 Worker 数（默认 8，与模型无关）。待审查的 PR 只有在 PR 名额与 Worker 池均有空位时才会启动，池满时不会强行启动新 PR；只要空出 1–2 个 Worker，下一 PR 即可提前启动 survey 与 planner 阶段以降低等待时间。本机直接手动发布的审查（`margo pr`、`margo jobs retry`、托盘手动提交/单条重试及本地 `POST /api/reviews`，不含后台 `watch`、`batch_retry` 批量重试和 `/margo recheck`）享有插队优先级：当后台任务占满 `concurrency` 槽位且 Worker 池有空位时，本机直接任务可立即借用 1 个快车道槽位（`+1`）启动而不中断在途后台审查，并在 Worker 并发池与 GitHub 只读调度队列中优先于所有后台任务抢槽。单模型并发 `max_concurrency` 默认不限流，可按需在 `margo-tray`（模型池 / 默认模型 / 供应商详情）或通过 `margo models --model <provider/model> --max-concurrency <N>` 单独设置，且不会覆盖默认 `@pool`。为模型池开启 `overflow`（`margo pools add --overflow`）后，当本轮审查的模型触发单模型并发上限且全局 Worker 仍有空位时，reviewer 与 recheck 会改在池里靠后的成员上启动；该 Agent 全程留在这个成员上并从 survey 摘要开始，survey 与 planner 始终留在本轮审查的模型上：
 
 ```json
 {
@@ -141,7 +141,7 @@ margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 
 ### 仓库级审查配置与每日 Token 预算
 
-可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`max_lines`、`inline_min_severity`、`auto_post`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
+可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`max_lines`、`inline_min_severity`、`auto_post`、`generated_globs`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
 
 ```sh
 # 为单个仓库配置模型、审查参数、每日 token 预算与自动发布策略
@@ -242,22 +242,34 @@ margo jobs retry <attempt-id>
 - 发布中断后若草稿标记为待核对，运行 `margo post <draft-id> --reconcile` 核对原审查结果，不会重复提交。
 - 升级前先停止 `margo serve` 与 `margo-tray` 并备份状态目录，重启后用 `margo serve status` 核对运行版本。
 
-### 可选的 LayerFS 快照
+### 文件系统后端与 LayerFS
 
-Git 仍是唯一必需的外部运行时。默认 `worktree` 跳过 LayerFS 探测。本地工作区审查（包括只传 `review --base X`）始终读磁盘。要为提交区间、PR 和服务审查启用快照，在 `config.json` 顶层加入以下设置。
+Git 仍是唯一必需的外部运行时。可在 `config.json` 顶层的 `fs` 区块中配置文件系统后端：
+
+- `local`（默认值与最终兜底后端）：跳过 LayerFS 探测。本地工作区审查直接读取磁盘，提交区间、PR 和服务审查使用分离式 Git Worktree。
+- `git-tree`：零落盘的 Git 对象库后端，直接从 Git 对象读取已提交文件树，不在磁盘创建分离式 Worktree（适用于提交区间、PR 和服务审查）。
+- `layerfs`：使用 LayerFS v2 快照进行提交区间、PR 和服务审查，并支持将本地工作区改动投影到冻结的 LayerFS 快照中，避免审查中途磁盘修改造成漂移。探测或同步失败时，Margo 会输出警告并回退到 `local`（提交审查使用分离式 Git Worktree，工作区审查使用当前工作目录）；快照就绪后的运行时读取失败，已提交 LayerFS 审查会回退到同一固定提交上的 `git-tree`，工作区 LayerFS 审查会回退到 `local` 本地磁盘。
 
 ```json
 {
-  "snapshot_backend": "auto",
-  "layerfs": {"command": "", "wsl_distro": "", "sync_timeout": "60s", "call_timeout": "15s"}
+  "fs": {
+    "backend": "layerfs",
+    "layerfs": {
+      "command": "docker",
+      "args": ["exec", "-i", "margo-layerfs", "layerfs"],
+      "root": "/data/layerfs",
+      "sync_timeout": "60s",
+      "call_timeout": "15s"
+    }
+  }
 }
 ```
 
-`auto` 静默回退，`layerfs` 回退时输出警告。探测或同步失败时创建分离式 Git Worktree，工具读取失败时直接查询同一 Git 提交。`review` 和 `pr` 可用 `--snapshot-backend` 覆盖配置。仅命令行支持的 `layerfs-strict` 在后端出错时返回失败。严格模式的 PR 审查在前台运行并直接输出结果，不写入服务历史或持久草稿。服务 API 和 `--queue` 均拒绝严格模式。依赖检索优先使用固定提交，来自本地安装目录的补充文件会标明来源。长行截断后，只有 LayerFS 返回连续字节偏移及对应证明时才能安全续读。启用后可用 `margo doctor` 检查安装状态。
+在 `margo review` 和 `margo pr` 中可用 `--fs` 覆盖配置（支持 `local`、`git-tree`、`layerfs` 及仅命令行支持的 `layerfs-strict`）。`layerfs-strict` 在后端出错时直接失败而不回退；严格模式的 PR 审查在前台运行并直接输出结果，不写入服务历史或持久草稿，服务 API 和 `--queue` 均拒绝严格模式。依赖检索优先使用固定提交，来自本地安装目录的补充文件会标明来源。长行截断后，只有 LayerFS 返回连续字节偏移及对应证明时才能安全续读。启用后可用 `margo doctor` 检查安装与配置状态。
 
-从源码构建 [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c24de70d217fa95e510c85beb2575ecfc6)。Margo 直连 2.x JSON CLI，无需 MCP 或 FUSE。`command` 可指定可执行文件路径，留空时 Linux/macOS 从 PATH 查找，Windows 通过 WSL2 运行，`wsl_distro` 可指定发行版。WSL 的 Store 使用 Linux 原生目录 `$HOME/.cache/margo/layerfs`，避开 `/mnt`。托管缓存 `margo/layerfs` 含受跟踪文件内容，应限制访问权限。SQLite WAL 的 NORMAL 模式无法保证断电持久性，缓存可从 Git 重建。
+从源码构建 [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c24de70d217fa95e510c85beb2575ecfc6)。Margo 直连 2.x JSON CLI，无需 MCP 或 FUSE。`fs.layerfs.command` 可指定可执行文件路径（或搭配 `fs.layerfs.args` 使用如 `docker` 等桥接命令；设置 `args` 时必须同时配置 `command`），留空时 Linux/macOS 从 `PATH` 查找，Windows 通过 WSL2 运行，可用 `fs.layerfs.wsl_distro` 指定发行版。`fs.layerfs.root` 用于指定 LayerFS 存储根目录；WSL 的存储应放在 Linux 原生目录（如 `$HOME/.cache/margo/layerfs`），避开 `/mnt`。使用 `docker exec` 或 `podman exec`（`args[0] == "exec"`）时，Margo 会自动在 `exec` 后注入 `-e LAYERFS_CALLER=margo` 与 `-e LAYERFS_ROOT=<root>`（若参数中已通过 `-e`/`--env` 显式传入 `LAYERFS_ROOT` 则不重复注入），并在容器内通过 `/bin/sh` + `mktemp -d` 初始化新项目。使用 `ssh` 时，Margo 会自动以 POSIX 单引号安全转义参数并转发 `LAYERFS_CALLER=margo` 与 `LAYERFS_ROOT=<root>`（若远程命令前缀已显式设置则不重复注入）；使用其他自定义远程包装命令时，如需指定 `LAYERFS_ROOT`，请在远程命令或远程环境中显式设置（远程项目自动初始化支持 WSL2、`docker`/`podman exec` 和 `ssh`）。托管缓存 `margo/layerfs` 含受跟踪文件内容，应限制访问权限。SQLite WAL 的 NORMAL 模式无法保证断电持久性，缓存可从 Git 重建。
 
-外部项目示例为 `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature`。默认从分叉点比较，可用 `--base` 指定基线。也可将分支选项换成 `--base A --head B` 比较两个明确的引用。只审查已提交内容，外部项目没有 Git 兜底。外部检索会跳过二进制文件，上游省略的大补丁会标记为超出大小限制。托管快照跳过大于 8 MiB 的文件，检索可能遗漏这些文件。需要完整 Git 检索范围时使用 `--snapshot-backend worktree`。
+外部项目示例为 `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature`。默认从分叉点比较，可用 `--base` 指定基线。也可将分支选项换成 `--base A --head B` 比较两个明确的引用。只审查已提交内容，外部项目没有 Git 兜底。外部检索会跳过二进制文件，上游省略的大补丁会标记为超出大小限制。托管快照跳过大于 8 MiB 的文件，检索可能遗漏这些文件。需要完整 Git 检索范围时使用 `--fs local` 或 `--fs git-tree`。
 
 ## 开发与测试
 

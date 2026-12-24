@@ -405,3 +405,97 @@ func TestSharedReadIdentityAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedReadInteractiveStrictPriority(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewReadScheduler()
+		defer s.Close()
+		c := &Client{Scheduler: s}
+		ctx := t.Context()
+		take := func(ctx context.Context) (func(int, http.Header, []byte) *APIError, error) {
+			return s.acquire(ctx, c.readLifetime(""), "host", "bot", "core")
+		}
+		// Advance the regular round-robin cursor to ReadCI so ReadInteractive
+		// is NOT next in cyclic order; it must still jump strictly ahead.
+		release, err := take(WithReadClass(ctx, ReadPrepare))
+		if err != nil {
+			t.Fatal(err)
+		}
+		order := make(chan string, 6)
+		enqueue := func(label string, class ReadClass) {
+			go func() {
+				done, e := take(WithReadClass(ctx, class))
+				if e != nil {
+					t.Error(e)
+					return
+				}
+				order <- label
+				done(200, nil, nil)
+			}()
+		}
+		enqueue("followup", ReadFollowup)
+		enqueue("ci", ReadCI)
+		enqueue("poll", ReadPoll)
+		enqueue("prepare", ReadPrepare)
+		synctest.Wait()
+		enqueue("interactive-1", ReadInteractive)
+		synctest.Wait()
+		enqueue("interactive-2", ReadInteractive)
+		synctest.Wait()
+		release(200, nil, nil)
+		var got []string
+		for range 6 {
+			got = append(got, <-order)
+		}
+		want := []string{"interactive-1", "interactive-2", "ci", "poll", "prepare", "followup"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("order = %v, want %v", got, want)
+		}
+	})
+}
+
+func TestSharedReadInteractiveYieldsAfterBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewReadScheduler()
+		defer s.Close()
+		c := &Client{Scheduler: s}
+		ctx := t.Context()
+		take := func(ctx context.Context) (func(int, http.Header, []byte) *APIError, error) {
+			return s.acquire(ctx, c.readLifetime(""), "host", "bot", "core")
+		}
+		release, err := take(WithReadClass(ctx, ReadPoll))
+		if err != nil {
+			t.Fatal(err)
+		}
+		order := make(chan string, 7)
+		enqueue := func(label string, class ReadClass) {
+			go func() {
+				done, e := take(WithReadClass(ctx, class))
+				if e != nil {
+					t.Error(e)
+					return
+				}
+				order <- label
+				done(200, nil, nil)
+			}()
+		}
+		enqueue("prepare", ReadPrepare)
+		enqueue("ci", ReadCI)
+		synctest.Wait()
+		for i := 1; i <= 5; i++ {
+			enqueue(fmt.Sprintf("interactive-%d", i), ReadInteractive)
+			synctest.Wait()
+		}
+		release(200, nil, nil)
+		var got []string
+		for range 7 {
+			got = append(got, <-order)
+		}
+		// After maxInteractiveBurst (4) consecutive interactive grants, one regular
+		// queue entry runs to prevent starvation before interactive resumes.
+		want := []string{"interactive-1", "interactive-2", "interactive-3", "interactive-4", "prepare", "interactive-5", "ci"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("order = %v, want %v", got, want)
+		}
+	})
+}

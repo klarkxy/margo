@@ -217,6 +217,8 @@ func runFastPathReviewer(
 	if err != nil {
 		return fail(err)
 	}
+	liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, fastPathAgentName, "reviewer", fmt.Sprintf("fast (%d files)", len(paths)), opts.checkpointEndpoint())
+	defer func() { liveWorker.Finish(outcome.err) }()
 
 	// Acquire launchGate BEFORE WorkerPool slot so waiting workers never hog pool slots.
 	gateStart := time.Now()
@@ -234,6 +236,7 @@ func runFastPathReviewer(
 		return fail(err)
 	}
 	defer slot.release()
+	liveWorker.SlotAcquired(slot.Name, slot.spilled)
 	if slot.spilled {
 		gateRelease()
 	}
@@ -264,6 +267,7 @@ func runFastPathReviewer(
 		IdleTimeout:           slot.IdleTimeout,
 		Logger:                logger,
 		Observer:              agentObserverInterface(obs),
+		OnLiveEvent:           liveWorker.OnAgentEvent,
 		Resume:                resume,
 		OnCheckpoint:          onCheckpoint,
 		OnFirstResponse:       gateRelease,

@@ -115,6 +115,8 @@ type PR struct {
 	HeadSHA            string
 	BaseSHA            string
 	BaseRef            string
+	Mergeable          *bool
+	MergeableState     string
 }
 
 // Matches requires the target repository, never the fork that supplied the head.
@@ -757,7 +759,7 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 		return status, header, data, readErr
 	}
 	if len(data) > 4<<20 {
-		return status, header, nil, fmt.Errorf("GitHub %s %s: response larger than 4 MiB", method, path)
+		return status, header, nil, fmt.Errorf("GitHub %s %s: %w", method, path, ErrResponseTooLarge)
 	}
 	if resource == "core" {
 		c.recordRateLimit(header)
@@ -798,6 +800,9 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 
 // ErrResponseDecode marks a successful HTTP response with an unusable body.
 var ErrResponseDecode = errors.New("decode GitHub response")
+
+// ErrResponseTooLarge marks a GitHub HTTP response body exceeding the 4 MiB limit.
+var ErrResponseTooLarge = errors.New("response larger than 4 MiB")
 
 func (c *Client) do(ctx context.Context, method, path string, payload any, out any) error {
 	return c.doWithDate(ctx, method, path, payload, out, nil)
@@ -846,6 +851,8 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		State              string            `json:"state"`
 		Draft              bool              `json:"draft"`
 		Locked             bool              `json:"locked"`
+		Mergeable          *bool             `json:"mergeable"`
+		MergeableState     string            `json:"mergeable_state"`
 		HTMLURL            string            `json:"html_url"`
 		AuthorAssociation  string            `json:"author_association"`
 		User               struct {
@@ -882,6 +889,8 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		HeadSHA:           payload.Head.SHA,
 		BaseSHA:           payload.Base.SHA,
 		BaseRef:           payload.Base.Ref,
+		Mergeable:         payload.Mergeable,
+		MergeableState:    payload.MergeableState,
 	}, nil
 }
 
@@ -922,8 +931,7 @@ func (c *Client) CreateReview(ctx context.Context, owner, repo string, number in
 	return result, nil
 }
 
-func (c *Client) ListReviews(ctx context.Context, owner, repo string, number int) ([]PullReview, error) {
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews?per_page=5", url.PathEscape(owner), url.PathEscape(repo), number)
+func (c *Client) listReviewsPage(ctx context.Context, path string) ([]PullReview, error) {
 	var reviews []PullReview
 	for path != "" {
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
@@ -941,6 +949,23 @@ func (c *Client) ListReviews(ctx context.Context, owner, repo string, number int
 		path = linkNext(header)
 	}
 	return reviews, nil
+}
+
+func (c *Client) ListReviews(ctx context.Context, owner, repo string, number int) ([]PullReview, error) {
+	basePath := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", url.PathEscape(owner), url.PathEscape(repo), number)
+	var lastErr error
+	for i, perPage := range adaptiveCommentPageSizes {
+		path := fmt.Sprintf("%s?per_page=%d", basePath, perPage)
+		reviews, err := c.listReviewsPage(ctx, path)
+		if err == nil {
+			return reviews, nil
+		}
+		lastErr = err
+		if !errors.Is(err, ErrResponseTooLarge) || ctx.Err() != nil || i == len(adaptiveCommentPageSizes)-1 {
+			return nil, err
+		}
+	}
+	return nil, lastErr
 }
 
 func (c *Client) DeletePendingReview(ctx context.Context, owner, repo string, number int, reviewID int64) error {
@@ -1464,7 +1489,9 @@ func pullCommentFromPayload(payload pullCommentPayload) PullComment {
 	return PullComment{ID: payload.ID, ReviewID: payload.ReviewID, AuthorID: payload.User.ID, AuthorType: payload.User.Type, InReplyToID: payload.InReplyToID, Author: payload.User.Login, Body: payload.Body, Path: payload.Path, Line: payload.Line, CreatedAt: payload.CreatedAt}
 }
 
-func (c *Client) listPullComments(ctx context.Context, path string) ([]PullComment, error) {
+var adaptiveCommentPageSizes = []int{100, 25, 10, 5}
+
+func (c *Client) listPullCommentsPage(ctx context.Context, path string) ([]PullComment, error) {
 	var comments []PullComment
 	for path != "" {
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
@@ -1488,14 +1515,30 @@ func (c *Client) listPullComments(ctx context.Context, path string) ([]PullComme
 	return comments, nil
 }
 
+func (c *Client) listPullComments(ctx context.Context, basePath string) ([]PullComment, error) {
+	var lastErr error
+	for i, perPage := range adaptiveCommentPageSizes {
+		path := fmt.Sprintf("%s?per_page=%d", basePath, perPage)
+		comments, err := c.listPullCommentsPage(ctx, path)
+		if err == nil {
+			return comments, nil
+		}
+		lastErr = err
+		if !errors.Is(err, ErrResponseTooLarge) || ctx.Err() != nil || i == len(adaptiveCommentPageSizes)-1 {
+			return comments, err
+		}
+	}
+	return nil, lastErr
+}
+
 func (c *Client) ListReviewComments(ctx context.Context, owner, repo string, number int, reviewID int64) ([]PullComment, error) {
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews/%d/comments?per_page=100", url.PathEscape(owner), url.PathEscape(repo), number, reviewID)
-	return c.listPullComments(ctx, path)
+	basePath := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews/%d/comments", url.PathEscape(owner), url.PathEscape(repo), number, reviewID)
+	return c.listPullComments(ctx, basePath)
 }
 
 func (c *Client) ListPullComments(ctx context.Context, owner, repo string, number int) ([]PullComment, error) {
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments?per_page=100", url.PathEscape(owner), url.PathEscape(repo), number)
-	comments, err := c.listPullComments(ctx, path)
+	basePath := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments", url.PathEscape(owner), url.PathEscape(repo), number)
+	comments, err := c.listPullComments(ctx, basePath)
 	if err != nil {
 		return nil, err
 	}

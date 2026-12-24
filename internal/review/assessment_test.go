@@ -110,13 +110,13 @@ func TestSurveyPlannerPropagatesAndCheckpointsAssessment(t *testing.T) {
 	}
 
 	_, err := Run(context.Background(), Options{
-		Input:           input,
-		Client:          streamer,
-		Model:           "primary",
-		Plan:            "survey",
-		Language:        "en",
-		Checkpoints:     cpStore,
-		RetryIncomplete: true,
+		Input:              input,
+		Client:             streamer,
+		Model:              "primary",
+		Plan:               "survey",
+		Language:           "en",
+		Checkpoints:        cpStore,
+		FailoverIncomplete: true,
 	})
 	if err == nil {
 		t.Fatal("expected retryable failure on direction 2")

@@ -112,14 +112,14 @@ func (k PRKey) fileName() string {
 }
 
 type ReviewParams struct {
-	Model           string `json:"model,omitempty"`
-	Effort          string `json:"effort,omitempty"`
-	Plan            string `json:"plan,omitempty"`
-	Timeout         string `json:"timeout,omitempty"`
-	Full            bool   `json:"full,omitempty"`
-	Fresh           bool   `json:"fresh,omitempty"`
-	Intensity       string `json:"intensity,omitempty"`
-	SnapshotBackend string `json:"snapshot_backend,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+	Plan      string `json:"plan,omitempty"`
+	Timeout   string `json:"timeout,omitempty"`
+	Full      bool   `json:"full,omitempty"`
+	Fresh     bool   `json:"fresh,omitempty"`
+	Intensity string `json:"intensity,omitempty"`
+	FSBackend string `json:"fs_backend,omitempty"`
 }
 
 type Request struct {
@@ -141,6 +141,7 @@ type FindingEntry struct {
 
 type PRDoc struct {
 	CanceledHead           string                  `json:"canceled_head,omitempty"`
+	CoveredHeads           []string                `json:"covered_heads,omitempty"`
 	Key                    PRKey                   `json:"-"`
 	Repo                   string                  `json:"repo"`
 	Number                 int                     `json:"number"`

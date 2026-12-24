@@ -667,3 +667,123 @@ func TestDaemonStartsWithoutGitHubCredentialsAndHotSwapsOnLogin(t *testing.T) {
 		t.Fatalf("GitHubIdentity after hot-swap = %q, %v", login, err)
 	}
 }
+
+func TestDaemonSeedsVerifiedStartupLoginIntoEngine(t *testing.T) {
+	configDir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(configDir))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	stateDir := t.TempDir()
+	t.Cleanup(store.SetStateDirForTest(stateDir))
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"github":{"user":"smoke-bot"},"model":"m","repos":[{"name":"o/slow","watch":true}],"watch":{"who":"all"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pollBlocked := make(chan struct{})
+	releasePoll := make(chan struct{})
+	var markBlocked sync.Once
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"smoke-bot"}`)
+		case "/repos/o/slow/pulls":
+			markBlocked.Do(func() { close(pollBlocked) })
+			select {
+			case <-releasePoll:
+				fmt.Fprint(w, `[]`)
+			case <-r.Context().Done():
+			}
+		case "/repos/o/r/pulls/1":
+			fmt.Fprint(w, `{"number":1,"state":"open","head":{"sha":"abc"},"base":{"repo":{"full_name":"o/r"}}}`)
+		case "/graphql":
+			fmt.Fprint(w, `{"data":{"viewer":{"login":"smoke-bot"},"repository":{"nameWithOwner":"o/slow","isPrivate":false,"viewerPermission":"WRITE","pullRequests":{"totalCount":0}}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(func() {
+		close(releasePoll)
+		github.Close()
+	})
+	newGitHub := func(context.Context, string) (*gh.Client, error) {
+		return &gh.Client{BaseURL: github.URL, Token: "fake", HTTP: github.Client(), User: "smoke-bot"}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	executor := enginetest.NewExecutor()
+	daemonCtx, cancelDaemon := context.WithCancel(context.WithoutCancel(t.Context()))
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		defer close(done)
+		runErr = run(daemonCtx, io.Discard, newGitHub, executor)
+	}()
+	t.Cleanup(func() {
+		cancelDaemon()
+		<-done
+		if runErr != nil {
+			t.Fatalf("daemon shutdown: %v", runErr)
+		}
+	})
+
+	var client *api.Client
+	for {
+		c, err := api.DiscoverContext(ctx)
+		if err == nil {
+			client = c
+			break
+		}
+		if !errors.Is(err, api.ErrNotRunning) {
+			t.Fatalf("discover daemon: %v", err)
+		}
+		select {
+		case <-done:
+			t.Fatalf("daemon exited before discovery: %v", runErr)
+		case <-ctx.Done():
+			t.Fatalf("wait for discovery: %v", ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	select {
+	case <-pollBlocked:
+	case <-ctx.Done():
+		t.Fatal("initial poll never reached /repos/o/slow/pulls")
+	}
+
+	key, _, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{}, "cli")
+	if err != nil {
+		t.Fatalf("RequestReview: %v", err)
+	}
+	var startedID string
+	select {
+	case a := <-executor.Started:
+		startedID = a.ID
+	case <-ctx.Done():
+		t.Fatal("manual review did not start while initial poll was blocked")
+	}
+
+	pull, err := client.PR(ctx, key)
+	if err != nil {
+		t.Fatalf("PR: %v", err)
+	}
+	if pull.Running == nil || pull.Current == nil || pull.Current.State != "running" {
+		t.Fatalf("expected running current state before first poll completes: running=%+v current=%+v", pull.Running, pull.Current)
+	}
+
+	st, err := state.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var startedLogin string
+	if _, err := st.ScanAttempts(func(ev state.AttemptEvent) error {
+		if ev.Ev == state.EvStarted && ev.ID == startedID {
+			startedLogin = ev.Login
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if startedLogin != "smoke-bot" {
+		t.Fatalf("started event login = %q, want %q", startedLogin, "smoke-bot")
+	}
+}

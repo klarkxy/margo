@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
@@ -38,15 +39,21 @@ type Options struct {
 	Concurrency              int
 	MaxGroups                int // Deprecated: retained for config/API compatibility, ignored.
 	Pool                     *WorkerPool
+	Priority                 bool
+	Live                     *LiveTracker
+	AttemptID                string
+	PR                       string
 	Overflow                 []Endpoint
 	ContextWindow            int
 	IdleTimeout              time.Duration
 	Timeout                  time.Duration
 	FailoverWait             time.Duration
 	Progress                 func(stage string)
+	Logf                     func(format string, args ...any)
 	Artifacts                *Artifacts
 	Checkpoints              *CheckpointStore
 	Fresh                    bool
+	FailoverIncomplete       bool
 	RetryIncomplete          bool
 	DebugLogs                bool
 	DisableBuiltInChecklists bool
@@ -195,6 +202,19 @@ func (opts Options) checkpointEndpoint() string {
 	return strings.TrimSpace(opts.Model)
 }
 
+func (opts Options) shouldRetryIncomplete(err error) bool {
+	if err == nil {
+		return false
+	}
+	if opts.FailoverIncomplete && llm.IsFailoverEligibleError(err) {
+		return true
+	}
+	if opts.RetryIncomplete && llm.IsTransientError(err) {
+		return true
+	}
+	return false
+}
+
 var errEveryReviewerFailed = errors.New("every reviewer failed")
 
 type everyReviewerFailedError struct {
@@ -213,8 +233,19 @@ func (e *everyReviewerFailedError) Is(target error) bool {
 	return target == errEveryReviewerFailed
 }
 
+func strictController(input *source.ReviewInput) codefs.StrictController {
+	if input == nil || input.FS == nil {
+		return nil
+	}
+	sc, _ := input.FS.(codefs.StrictController)
+	return sc
+}
+
 func Run(ctx context.Context, opts Options) (Result, error) {
 	result, err := runReview(ctx, opts)
+	if err == nil && !opts.TargetOnly {
+		applyMergeConflictOutcome(&result, opts.Input, opts.Language)
+	}
 	if err == nil && opts.Discussions.Incomplete() {
 		note := "Some requirement discussions could not be read. Acceptance criteria may be incomplete."
 		switch opts.Language {
@@ -232,9 +263,11 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 		result.Assessment.Summary = appendSummaryNote(result.Assessment.Summary, note)
 	}
-	if err == nil && opts.Input != nil && opts.Input.Snapshot != nil {
-		if failure := opts.Input.Snapshot.Err(); failure != nil {
-			return result, failure
+	if err == nil {
+		if sc := strictController(opts.Input); sc != nil {
+			if failure := sc.Err(); failure != nil {
+				return result, failure
+			}
 		}
 	}
 	return result, err
@@ -263,8 +296,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	parent := ctx
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
-	if opts.Input != nil && opts.Input.Snapshot != nil {
-		defer opts.Input.Snapshot.Bind(cancel)()
+	if sc := strictController(opts.Input); sc != nil {
+		defer sc.Bind(cancel)()
 	}
 	var budget *timeBudget
 	if opts.Timeout > 0 {
@@ -283,8 +316,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		_ = os.Remove(filepath.Join(opts.Artifacts.Dir, "manifest.json"))
 	}
 	snapshotErr := func() error {
-		if opts.Input != nil && opts.Input.Snapshot != nil {
-			return opts.Input.Snapshot.Err()
+		if sc := strictController(opts.Input); sc != nil {
+			return sc.Err()
 		}
 		return nil
 	}
@@ -316,10 +349,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if opts.Pool == nil {
 		opts.Pool = NewWorkerPool(opts.Concurrency)
 	}
-	if lane := poolLaneFromContext(ctx); lane != nil {
+	if lane := poolLaneFromContext(ctx); lane != nil && lane.BelongsTo(opts.Pool) {
 		opts.lane = lane
+		opts.Pool.SetLaneUrgent(lane, opts.Priority)
 	} else {
-		opts.lane = &PoolLane{}
+		opts.lane = &PoolLane{urgent: opts.Priority}
 	}
 	opts.Overflow = sanitizeOverflow(opts)
 	budgetFired := func() bool {
@@ -354,10 +388,13 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	// Route the whole review (including resumed turns) by its stable input identity.
 	opts.sessionID = fingerprint[:32]
 	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
-	if cp != nil && opts.Discussions != nil {
-		cp.discussionIncomplete = opts.Discussions.Incomplete
-		if cp.cp.DiscussionIncomplete {
-			opts.Discussions.MarkIncomplete()
+	if cp != nil {
+		cp.logf = opts.Logf
+		if opts.Discussions != nil {
+			cp.discussionIncomplete = opts.Discussions.Incomplete
+			if cp.cp.DiscussionIncomplete {
+				opts.Discussions.MarkIncomplete()
+			}
 		}
 	}
 
@@ -368,7 +405,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 	defer func() {
 		if cp != nil && cp.store != nil {
-			outputs.CloseKeeping(cp.retained)
+			outputs.CloseKeeping(cp.retainedOutputs())
 		} else {
 			outputs.Close()
 		}
@@ -377,11 +414,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		Discussions:    opts.Discussions,
 		Outputs:        outputs,
 		OutputCap:      agent.ProgramOutputCap,
-		Snapshot:       opts.Input.Snapshot,
+		FS:             opts.Input.FS,
 		RepoDir:        opts.Input.RepoDir,
 		MainDir:        opts.Input.MainDir,
 		Base:           opts.Input.Base,
-		Worktree:       opts.Input.Mode == source.ModeWorktree,
+		Worktree:       opts.Input.Mode == source.ModeWorktree && !opts.Input.IsFrozen(),
 		SensitivePaths: opts.Input.SensitivePaths(),
 		Diff:           opts.Input.Diff,
 	}.WithReadCache()
@@ -425,7 +462,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		_ = manifestBuilder.SetRunFailure(store.FailureInternal, seedErr.Error())
 	}
 	var initialExcluded []sink.ExcludedFile
-	for _, item := range sink.ExcludedFiles(excludedSet) {
+	for _, item := range initialExcludedFiles(opts.Input) {
 		if !manifestBuilder.HasSelected(item.Path) {
 			initialExcluded = append(initialExcluded, item)
 		}
@@ -508,7 +545,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		return result, seedErr
 	}
 	if snapErr := snapshotErr(); snapErr != nil {
-		_ = manifestBuilder.SetRunFailure(classifyFailure(snapErr), snapErr.Error())
+		class := classifyFailure(snapErr)
+		if class == store.FailureUnknown {
+			class = store.FailureInternal
+		}
+		_ = manifestBuilder.SetRunFailure(class, snapErr.Error())
 		finalize()
 		return result, snapErr
 	}
@@ -598,7 +639,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
-					if !missingModelEndpoint(err) && !budgetFired() && !(opts.RetryIncomplete && llm.IsFailoverEligibleError(err)) {
+					if !missingModelEndpoint(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
 						err = nil
 						plannerFallback = true
 						directions = []Direction{{
@@ -696,7 +737,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		finalize()
 	}
 	if snapErr := snapshotErr(); snapErr != nil {
-		_ = manifestBuilder.SetRunFailure(classifyFailure(snapErr), snapErr.Error())
+		class := classifyFailure(snapErr)
+		if class == store.FailureUnknown {
+			class = store.FailureInternal
+		}
+		_ = manifestBuilder.SetRunFailure(class, snapErr.Error())
 		writeFailures()
 		return result, snapErr
 	}
@@ -739,16 +784,16 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		return result, ctx.Err()
 	}
 
-	if opts.RetryIncomplete && !result.TimedOut {
+	if (opts.RetryIncomplete || opts.FailoverIncomplete) && !result.TimedOut {
 		var failedAgents []string
 		var retryCauses []error
 		for _, outcome := range reviewers {
-			if outcome.err != nil && llm.IsFailoverEligibleError(outcome.err) {
+			if outcome.err != nil && opts.shouldRetryIncomplete(outcome.err) {
 				failedAgents = append(failedAgents, outcome.agentName)
 				retryCauses = append(retryCauses, outcome.err)
 			}
 		}
-		if recheckErr != nil && llm.IsFailoverEligibleError(recheckErr) {
+		if recheckErr != nil && opts.shouldRetryIncomplete(recheckErr) {
 			failedAgents = append(failedAgents, "recheck")
 			retryCauses = append(retryCauses, recheckErr)
 		}
@@ -779,7 +824,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	readCtx, cancelRead := context.WithTimeout(parent, 10*time.Second)
 	defer cancelRead()
 	var readHead finding.HeadFileReader
-	if env.RepoDir != "" || env.Snapshot != nil {
+	if env.RepoDir != "" || env.FS != nil {
 		readHead = func(path string) (string, error) {
 			return env.ReadHeadContent(readCtx, path)
 		}
@@ -1046,8 +1091,8 @@ func decodeDirectionsPlan(raw json.RawMessage) ([]Direction, *finding.Assessment
 	return payload.Directions, finding.NormalizeAssessment(payload.Assessment), nil
 }
 
-func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (agent.Result, AgentReport, error) {
-	report := AgentReport{Name: "survey", Kind: "survey"}
+func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (res agent.Result, report AgentReport, err error) {
+	report = AgentReport{Name: "survey", Kind: "survey"}
 	model := optsMetricsModel(opts)
 	obs := opts.metrics.AgentObserver(AgentMeta{
 		Name:   "survey",
@@ -1061,8 +1106,11 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return agent.Result{}, report, err
 	}
+	liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, "survey", "survey", "", opts.checkpointEndpoint())
+	defer func() { liveWorker.Finish(err) }()
 	queueStart := time.Now()
-	_, release, err := acquireWorkerSlot(ctx, opts.Pool, slotRequest{lane: opts.lane, priority: priorityCritical, home: opts.checkpointEndpoint()})
+	var release func()
+	_, release, err = acquireWorkerSlot(ctx, opts.Pool, slotRequest{lane: opts.lane, priority: priorityCritical, home: opts.checkpointEndpoint()})
 	obs.RecordQueueWait(time.Since(queueStart))
 	if err != nil {
 		err = timeoutError(ctx, err, opts.Timeout)
@@ -1074,6 +1122,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	}
 	defer release()
 	obs.SetModel(model, opts.Effort, false)
+	liveWorker.SlotAcquired(opts.checkpointEndpoint(), false)
 	// Survey caps its own ContextWindow at half the real window so forked
 	// planner and direction reviewers inherit a compact prefix (<=45% of real window).
 	contextWindow := opts.ContextWindow
@@ -1094,6 +1143,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		IdleTimeout:     opts.IdleTimeout,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
+		OnLiveEvent:     liveWorker.OnAgentEvent,
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
 	}
@@ -1102,7 +1152,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		taskText = surveyTaskForOpts(common, opts, opts.checklists)
 	}
 	activeStart := time.Now()
-	res, err := runAgent(ctx, opts.Client, cfg, surveyInitialParts(common, taskText))
+	res, err = runAgent(ctx, opts.Client, cfg, surveyInitialParts(common, taskText))
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
@@ -1116,8 +1166,8 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	return res, report, err
 }
 
-func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) ([]Direction, *finding.Assessment, AgentReport, llm.Usage, error) {
-	report := AgentReport{Name: "planner", Kind: "planner"}
+func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (directions []Direction, assessment *finding.Assessment, report AgentReport, usage llm.Usage, err error) {
+	report = AgentReport{Name: "planner", Kind: "planner"}
 	model := optsMetricsModel(opts)
 	obs := opts.metrics.AgentObserver(AgentMeta{
 		Name:   "planner",
@@ -1131,8 +1181,11 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, nil, report, llm.Usage{}, err
 	}
+	liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, "planner", "planner", "", opts.checkpointEndpoint())
+	defer func() { liveWorker.Finish(err) }()
 	queueStart := time.Now()
-	_, release, err := acquireWorkerSlot(ctx, opts.Pool, slotRequest{lane: opts.lane, priority: priorityCritical, home: opts.checkpointEndpoint()})
+	var release func()
+	_, release, err = acquireWorkerSlot(ctx, opts.Pool, slotRequest{lane: opts.lane, priority: priorityCritical, home: opts.checkpointEndpoint()})
 	obs.RecordQueueWait(time.Since(queueStart))
 	if err != nil {
 		err = timeoutError(ctx, err, opts.Timeout)
@@ -1145,6 +1198,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	defer release()
 	obs.SetModel(model, opts.Effort, false)
 	plannerEndpoint := opts.checkpointEndpoint()
+	liveWorker.SlotAcquired(plannerEndpoint, false)
 	resume, onCheckpoint := cp.agentHooks("planner", len(survey.Messages), plannerEndpoint)
 	cfg := agent.RunConfig{
 		Model:           opts.Model,
@@ -1158,25 +1212,26 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		IdleTimeout:     opts.IdleTimeout,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
+		OnLiveEvent:     liveWorker.OnAgentEvent,
 		History:         survey.Messages,
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
 		Finish:          directionsFinishFor(opts.Experiments.ReasoningFirst, logger),
 	}
 	activeStart := time.Now()
-	res, err := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithOptions(opts.Input, common.changeHintsFor(opts.Input), opts.Language, opts.Experiments.ReasoningFirst)}})
+	res, runErr := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithOptions(opts.Input, common.changeHintsFor(opts.Input), opts.Language, opts.Experiments.ReasoningFirst)}})
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
-	if err != nil {
-		err = timeoutError(ctx, err, opts.Timeout)
+	if runErr != nil {
+		err = timeoutError(ctx, runErr, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
 		markTimeoutStop(&report, err)
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, nil, report, res.Usage, err
 	}
-	directions, assessment, err := decodeDirectionsPlan(res.Raw)
+	directions, assessment, err = decodeDirectionsPlan(res.Raw)
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true
@@ -1334,7 +1389,8 @@ func runDirectionReviewersWithCheckpoint(
 				fail(err)
 				return
 			}
-
+			liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, name, "reviewer", directionLabel, opts.checkpointEndpoint())
+			defer func() { liveWorker.Finish(outcomes[i].err) }()
 			slotStart := time.Now()
 			slot, err := acquireAgentSlot(ctx, opts, cp, name, priorityFanout, true)
 			obs.RecordQueueWait(time.Since(slotStart))
@@ -1343,6 +1399,7 @@ func runDirectionReviewersWithCheckpoint(
 				return
 			}
 			defer slot.release()
+			liveWorker.SlotAcquired(slot.Name, slot.spilled)
 			if slot.spilled {
 				gateRelease()
 			}
@@ -1377,6 +1434,7 @@ func runDirectionReviewersWithCheckpoint(
 				IdleTimeout:           slot.IdleTimeout,
 				Logger:                logger,
 				Observer:              agentObserverInterface(obs),
+				OnLiveEvent:           liveWorker.OnAgentEvent,
 				History:               history,
 				Resume:                resume,
 				OnCheckpoint:          onCheckpoint,

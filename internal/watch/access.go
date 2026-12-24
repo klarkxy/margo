@@ -176,7 +176,7 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 	if ghClient == nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(w.readContext(ctx), w.roundBudget)
+	ctx, cancel := context.WithTimeout(w.readContext(ctx), min(w.roundBudget, 90*time.Second))
 	defer cancel()
 	accessCheck := sync.OnceValue(func() *gh.AccessCheck {
 		if check := checkFor(ctx); check != nil {

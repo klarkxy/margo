@@ -2,11 +2,16 @@ package engine
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 func TestCurrentPRStatusVersusFailedAttempt(t *testing.T) {
@@ -276,6 +281,253 @@ func TestCurrentRunUnwatchedManual(t *testing.T) {
 			}
 		})
 	}
+}
+
+type liveClientWatcher struct {
+	*fakeWatcher
+	client *gh.Client
+}
+
+func (w *liveClientWatcher) GitHub() *gh.Client { return w.client }
+
+func TestCurrentRunSurvivesInitialIdentityDiscovery(t *testing.T) {
+	h := newHarness(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/o/r/pulls/1" {
+			fmt.Fprint(w, `{"number":1,"state":"open","head":{"sha":"abc"},"base":{"repo":{"full_name":"o/r"}}}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	client := &gh.Client{BaseURL: srv.URL, Token: "tok-a", HTTP: srv.Client()}
+	cw := &liveClientWatcher{fakeWatcher: h.watcher, client: client}
+	h.engine.watcher = cw
+	key := state.NewPRKey("o", "r", 1)
+	h.watcher.scopes[key.FullName()] = policy.RepoScope{WriteReview: true}
+	h.watcher.results = []watch.Result{
+		pullResult("o/r", "o", "r", openPull(1, "author", "abc")),
+	}
+	h.start()
+	defer h.stop()
+
+	// Start a manual review while the first poll is still in flight (e.me == "").
+	if _, err := h.engine.Request(h.ctx, key, state.ReviewParams{}, "cli"); err != nil {
+		t.Fatalf("Request: %v", err)
+	}
+	a := h.awaitStarted()
+	h.barrier()
+	before := h.engine.Snapshot().PRs[0]
+	if before.Running == nil || before.Current == nil || before.Current.State != "running" || before.Current.Attempts != 1 || before.Current.Latest == nil || before.Current.Latest.ID != a.ID {
+		t.Fatalf("before identity discovery: running=%+v current=%+v", before.Running, before.Current)
+	}
+
+	// Complete the first poll so e.me transitions "" -> "me" on the same client.
+	h.releasePoll()
+	h.barrier()
+	after := h.engine.Snapshot().PRs[0]
+	if after.Running == nil || after.Current == nil || after.Current.State != "running" || after.Current.Attempts != 1 || after.Current.Latest == nil || after.Current.Latest.ID != a.ID {
+		t.Fatalf("after identity discovery: running=%+v current=%+v", after.Running, after.Current)
+	}
+
+	// Finish after identity discovery and verify both live state and restart replay preserve ownership.
+	h.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "r", 1, "abc")})
+	done := h.engine.Snapshot().PRs[0].Current
+	if done == nil || done.State != "done" || done.Attempts != 1 || done.Latest == nil || done.Latest.ID != a.ID {
+		t.Fatalf("after finish: %+v", done)
+	}
+	h.stop()
+
+	replay, _ := recoverFinishForTest(t, h)
+	replay.observeOpenPull(key, openPull(1, "author", "abc"), h.clock.Now())
+	pr := replay.prs[key]
+	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonAlreadyReviewed}
+	for _, login := range []string{"", "other", "ME"} {
+		replay.me = login
+		got := replay.buildPRView(pr).Current
+		if login == "ME" {
+			if got.State != "done" || got.Attempts != 1 || got.Latest == nil || got.Latest.ID != a.ID {
+				t.Fatalf("replay for same login: %+v", got)
+			}
+		} else if got.State != "unknown" || got.Attempts != 0 || got.Latest != nil {
+			t.Fatalf("replay for %q should not inherit attempt: %+v", login, got)
+		}
+	}
+}
+
+func TestCurrentRunUntaggedInProcessIsolatedAcrossClientOrAccountSwitch(t *testing.T) {
+	t.Run("client_swap_before_discovery", func(t *testing.T) {
+		h := newHarness(t)
+		clientA := &gh.Client{Token: "tok-a"}
+		clientB := &gh.Client{Token: "tok-b"}
+		cw := &liveClientWatcher{fakeWatcher: h.watcher, client: clientA}
+		h.engine.watcher = cw
+		key := state.NewPRKey("o", "r", 1)
+		now := h.clock.Now()
+		h.engine.observeOpenPull(key, openPull(1, "author", "abc"), now)
+		if err := h.book.SetRequest(key, state.Request{ID: "req-1", RequestedAt: now, Via: "cli"}); err != nil {
+			t.Fatal(err)
+		}
+		pr := h.engine.prs[key]
+		pr.decision = policy.Decision{Action: policy.ActionRun, Reason: policy.ReasonManualRequest, Trigger: policy.TriggerManual, RequestID: "req-1", Head: "abc"}
+		if !h.engine.startAttempt(pr, now, nil) {
+			t.Fatal("startAttempt returned false")
+		}
+		defer func() {
+			pr.running.cancel()
+			pr.running = nil
+		}()
+		if got := h.engine.buildPRView(pr).Current; got.State != "running" {
+			t.Fatalf("initial running state = %+v", got)
+		}
+
+		// Swapping to a different client must invalidate the untagged in-process attempt.
+		cw.client = clientB
+		h.engine.me = "bob"
+		if got := h.engine.buildPRView(pr).Current; got.State == "running" || got.Attempts != 0 || got.Latest != nil {
+			t.Fatalf("swapped client inherited untagged running attempt: %+v", got)
+		}
+	})
+
+	t.Run("token_change_before_discovery", func(t *testing.T) {
+		h := newHarness(t)
+		client := &gh.Client{Token: "tok-a"}
+		cw := &liveClientWatcher{fakeWatcher: h.watcher, client: client}
+		h.engine.watcher = cw
+		key := state.NewPRKey("o", "r", 1)
+		now := h.clock.Now()
+		h.engine.observeOpenPull(key, openPull(1, "author", "abc"), now)
+		if err := h.book.SetRequest(key, state.Request{ID: "req-1", RequestedAt: now, Via: "cli"}); err != nil {
+			t.Fatal(err)
+		}
+		pr := h.engine.prs[key]
+		pr.decision = policy.Decision{Action: policy.ActionRun, Reason: policy.ReasonManualRequest, Trigger: policy.TriggerManual, RequestID: "req-1", Head: "abc"}
+		if !h.engine.startAttempt(pr, now, nil) {
+			t.Fatal("startAttempt returned false")
+		}
+		defer func() {
+			pr.running.cancel()
+			pr.running = nil
+		}()
+
+		client.Token = "tok-b"
+		h.engine.me = "bob"
+		if got := h.engine.buildPRView(pr).Current; got.State == "running" || got.Attempts != 0 || got.Latest != nil {
+			t.Fatalf("changed token inherited untagged running attempt: %+v", got)
+		}
+	})
+
+	t.Run("account_switch_clears_boundary", func(t *testing.T) {
+		h := newHarness(t)
+		client := &gh.Client{Token: "tok-a"}
+		cw := &liveClientWatcher{fakeWatcher: h.watcher, client: client}
+		h.engine.watcher = cw
+		key := state.NewPRKey("o", "r", 1)
+		now := h.clock.Now()
+		h.engine.observeOpenPull(key, openPull(1, "author", "abc"), now)
+		if err := h.book.SetRequest(key, state.Request{ID: "req-1", RequestedAt: now, Via: "cli"}); err != nil {
+			t.Fatal(err)
+		}
+		pr := h.engine.prs[key]
+		pr.decision = policy.Decision{Action: policy.ActionRun, Reason: policy.ReasonManualRequest, Trigger: policy.TriggerManual, RequestID: "req-1", Head: "abc"}
+		if !h.engine.startAttempt(pr, now, nil) {
+			t.Fatal("startAttempt returned false")
+		}
+		defer func() {
+			pr.running.cancel()
+			pr.running = nil
+		}()
+
+		h.engine.me = "alice"
+		if got := h.engine.buildPRView(pr).Current; got.State != "running" {
+			t.Fatalf("initial owner lost running state: %+v", got)
+		}
+		h.engine.clearReviewerFacts()
+		h.engine.me = "bob"
+		if got := h.engine.buildPRView(pr).Current; got.State == "running" || got.Attempts != 0 || got.Latest != nil {
+			t.Fatalf("new account inherited running attempt across boundary: %+v", got)
+		}
+	})
+
+	t.Run("same_account_token_rotation_after_discovery_preserves_running", func(t *testing.T) {
+		h := newHarness(t)
+		client := &gh.Client{Token: "tok-a"}
+		cw := &liveClientWatcher{fakeWatcher: h.watcher, client: client}
+		h.engine.watcher = cw
+		key := state.NewPRKey("o", "r", 1)
+		now := h.clock.Now()
+		h.engine.observeOpenPull(key, openPull(1, "author", "abc"), now)
+		if err := h.book.SetRequest(key, state.Request{ID: "req-1", RequestedAt: now, Via: "cli"}); err != nil {
+			t.Fatal(err)
+		}
+		pr := h.engine.prs[key]
+		pr.decision = policy.Decision{Action: policy.ActionRun, Reason: policy.ReasonManualRequest, Trigger: policy.TriggerManual, RequestID: "req-1", Head: "abc"}
+		if !h.engine.startAttempt(pr, now, nil) {
+			t.Fatal("startAttempt returned false")
+		}
+		defer func() {
+			if pr.running != nil {
+				pr.running.cancel()
+				pr.running = nil
+			}
+		}()
+
+		// First poll discovers "alice" on tok-a, binding the in-process untagged attempt.
+		h.engine.bindUntaggedAttempts("alice")
+		h.engine.me = "alice"
+		if got := h.engine.buildPRView(pr).Current; got.State != "running" {
+			t.Fatalf("after discovery = %+v", got)
+		}
+
+		// In-place 401 refresh rotates token for the same account.
+		client.Token = "tok-a-rotated"
+		if got := h.engine.buildPRView(pr).Current; got.State != "running" || got.Attempts != 1 {
+			t.Fatalf("same-account token rotation dropped running state: %+v", got)
+		}
+	})
+
+	t.Run("run_history_invalidates_on_token_change_without_login_change", func(t *testing.T) {
+		h := newHarness(t)
+		client := &gh.Client{Token: "tok-a"}
+		cw := &liveClientWatcher{fakeWatcher: h.watcher, client: client}
+		h.engine.watcher = cw
+		key := state.NewPRKey("o", "r", 1)
+		now := h.clock.Now()
+		h.engine.observeOpenPull(key, openPull(1, "author", "abc"), now)
+		pr := h.engine.prs[key]
+		h.engine.indexPreflightFailure(pr, state.AttemptEvent{
+			ID: "pre-1", PR: key.String(), Head: "abc", At: now,
+			Trigger: string(policy.TriggerWatch), Outcome: state.OutcomeFailed,
+		})
+		pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonFailed, FailedAttemptID: "pre-1"}
+		if got := h.engine.buildPRView(pr).Current; got.State != "failed" || got.Attempts != 1 {
+			t.Fatalf("before token change = %+v", got)
+		}
+		client.Token = "tok-b"
+		if got := h.engine.buildPRView(pr).Current; got.State == "failed" || got.Attempts != 0 || got.LastFailure != nil {
+			t.Fatalf("stale runHistory after token change = %+v", got)
+		}
+	})
+
+	t.Run("initial_login_does_not_seed_me_before_first_poll", func(t *testing.T) {
+		h := newHarness(t)
+		eng, err := New(Options{
+			Store:        h.store,
+			Book:         h.book,
+			Watcher:      h.watcher,
+			Clock:        h.clock,
+			InitialLogin: "smoke-bot",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if eng.me != "" {
+			t.Fatalf("eng.me = %q, want empty before first poll completes", eng.me)
+		}
+		if eng.displayLogin() != "smoke-bot" {
+			t.Fatalf("eng.displayLogin() = %q, want smoke-bot", eng.displayLogin())
+		}
+	})
 }
 
 func TestCurrentRunLegacyUntaggedReplay(t *testing.T) {

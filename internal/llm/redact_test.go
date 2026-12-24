@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSanitizeErrorBodyJSONDropsEchoedPromptAndRedactsSecrets(t *testing.T) {
@@ -309,5 +310,34 @@ func TestSanitizeErrorTextHardenedCSISplitsWordBoundariesAndRawJSONC1(t *testing
 	}
 	if !strings.Contains(gotExplicit, "[REDACTED]") {
 		t.Fatalf("expected [REDACTED] in %q", gotExplicit)
+	}
+}
+
+func TestHTTPErrorParsesRetryAfterHeader(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "180")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limit"}}`))
+	}))
+	defer server.Close()
+	c := &Client{
+		Provider: Provider{Name: "test", Protocol: ProtocolOpenAIChat, BaseURL: server.URL},
+	}
+	_, err := c.post(context.Background(), ProtocolOpenAIChat, map[string]any{}, "")
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("expected *HTTPError, got %T: %v", err, err)
+	}
+	if httpErr.StatusCode != 429 || httpErr.RetryAfter != 180*time.Second || httpErr.RetryAfterAt.IsZero() {
+		t.Fatalf("got StatusCode=%d RetryAfter=%v RetryAfterAt=%v, want 429, 180s, and non-zero RetryAfterAt", httpErr.StatusCode, httpErr.RetryAfter, httpErr.RetryAfterAt)
+	}
+	// ListModels also populates RetryAfter and RetryAfterAt on HTTP 429.
+	if _, err := ListProviderModels(context.Background(), Provider{Name: "test", Protocol: ProtocolOpenAIChat, BaseURL: server.URL}, false); err == nil {
+		t.Fatal("expected ListProviderModels 429 error")
+	} else {
+		var listErr *HTTPError
+		if !errors.As(err, &listErr) || listErr.StatusCode != 429 || listErr.RetryAfter != 180*time.Second || listErr.RetryAfterAt.IsZero() {
+			t.Fatalf("ListProviderModels HTTPError = %+v (err=%v), want 429 with 180s RetryAfter and RetryAfterAt", listErr, err)
+		}
 	}
 }

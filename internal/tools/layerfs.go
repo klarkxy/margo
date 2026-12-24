@@ -1,24 +1,122 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/layerfs"
 )
 
-type layerfsBackend struct{ worktreeBackend }
+type layerfsBackend struct {
+	snap     *layerfs.Snapshot
+	fallback codefs.Backend
+	mainDir  string
+	env      Env
+}
 
-func (layerfsBackend) Name() string { return "layerfs" }
+var (
+	_ codefs.Backend          = (*layerfsBackend)(nil)
+	_ codefs.Searcher         = (*layerfsBackend)(nil)
+	_ codefs.HistoryProvider  = (*layerfsBackend)(nil)
+	_ codefs.Preloader        = (*layerfsBackend)(nil)
+	_ codefs.StrictController = (*layerfsBackend)(nil)
+	_ codefs.QuickPeeker      = (*layerfsBackend)(nil)
+	_ sensitiveRebinder       = (*layerfsBackend)(nil)
+	_ baseCachePreloader      = (*layerfsBackend)(nil)
+	_ pinnedGitProvider       = (*layerfsBackend)(nil)
+)
 
-func (b layerfsBackend) args(op, arg string, base bool) []string {
-	s := b.Snapshot
+// NewLayerFSBackend constructs a codefs.Backend backed by a LayerFS snapshot.
+// fallback is used for non-strict outage/binary fallbacks (gitTreeBackend for
+// committed reviews, localBackend for worktree projections, or nil for strict
+// and external reviews).
+func NewLayerFSBackend(snap *layerfs.Snapshot, fallback codefs.Backend, mainDir string, sensitive []string) codefs.Backend {
+	var repoDir, baseSHA string
+	if snap != nil {
+		repoDir = snap.GitDir
+		baseSHA = snap.BaseSHA
+	}
+	env := Env{
+		RepoDir:        repoDir,
+		MainDir:        mainDir,
+		Base:           baseSHA,
+		Worktree:       false,
+		SensitivePaths: slices.Clone(sensitive),
+	}.withSensitivePaths()
+	return &layerfsBackend{
+		snap:     snap,
+		fallback: fallback,
+		mainDir:  mainDir,
+		env:      env,
+	}
+}
+
+func (b *layerfsBackend) Name() string { return "layerfs" }
+
+func (b *layerfsBackend) Identity() codefs.Identity {
+	if b.snap == nil {
+		return codefs.Identity{Backend: "layerfs"}
+	}
+	return codefs.Identity{
+		Backend:  "layerfs",
+		Root:     b.snap.Root,
+		Project:  b.snap.Project,
+		Base:     b.snap.BaseSHA,
+		Head:     b.snap.HeadSHA,
+		External: b.snap.GitDir == "",
+	}
+}
+
+func (b *layerfsBackend) IsFrozen() bool { return true }
+
+func (b *layerfsBackend) Bind(cancel context.CancelCauseFunc) func() {
+	return b.snap.Bind(cancel)
+}
+
+func (b *layerfsBackend) Err() error {
+	return b.snap.Err()
+}
+
+func (b *layerfsBackend) CloneIsolated() codefs.Backend {
+	if b == nil {
+		return nil
+	}
+	clone := *b
+	clone.snap = b.snap.CloneIsolated()
+	return &clone
+}
+
+func (b *layerfsBackend) pinnedGitRepo() (string, string, string) {
+	if b.snap == nil {
+		return "", "", ""
+	}
+	return b.snap.GitDir, b.snap.HeadSHA, b.snap.BaseSHA
+}
+
+func (b *layerfsBackend) withSensitive(paths []string) codefs.Backend {
+	if slices.Equal(b.env.SensitivePaths, paths) {
+		return b
+	}
+	clone := *b
+	clone.env.SensitivePaths = slices.Clone(paths)
+	clone.env.sensitive = nil
+	clone.env = clone.env.withSensitivePaths()
+	if rb, ok := clone.fallback.(sensitiveRebinder); ok {
+		clone.fallback = rb.withSensitive(paths)
+	}
+	return &clone
+}
+
+func (b *layerfsBackend) args(op, arg string, base bool) []string {
+	s := b.snap
 	branch, at := s.Head, s.HeadSHA
 	if base {
 		branch, at = s.Base, s.BaseSHA
@@ -34,35 +132,56 @@ func (b layerfsBackend) args(op, arg string, base bool) []string {
 	return args
 }
 
+func (b *layerfsBackend) isStrict() bool {
+	return b.snap != nil && b.snap.Backend == "layerfs-strict"
+}
+
+func (b *layerfsBackend) canBinaryGrepFallback(base bool) bool {
+	if b.snap == nil || b.snap.GitDir == "" {
+		return false
+	}
+	if base {
+		return b.snap.BaseSHA != ""
+	}
+	if b.snap.HeadSHA != "" {
+		return true
+	}
+	// Worktree projection (HeadSHA == "") has no pinned Git commit for head:
+	// strict mode must never fall back to live disk.
+	return !b.isStrict() && b.fallback != nil
+}
+
 // A missing path or invalid model query is not a backend outage.
-func (b layerfsBackend) fallback(ctx context.Context, err error) bool {
+func (b *layerfsBackend) shouldFallback(ctx context.Context, err error, base bool) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	if b.Snapshot.Backend == "layerfs-strict" {
+	if b.isStrict() {
 		if !layerfs.IsCode(err, "NotFound") && !layerfs.IsCode(err, "InvalidInput") {
-			b.Snapshot.Fail(err)
+			b.snap.Fail(err)
 		}
 		return false
 	}
 	if !layerfs.IsCode(err, "NotFound") {
-		level := slog.LevelDebug
-		if b.Snapshot.Backend == "layerfs" {
-			level = slog.LevelWarn
-		}
-		slog.Log(ctx, level, "LayerFS tool unavailable, reading Git commit")
+		slog.WarnContext(ctx, "LayerFS tool unavailable, using fallback backend")
 	}
-	return b.RepoDir != "" && b.rev != ""
+	if b.fallback == nil {
+		return false
+	}
+	if base {
+		return b.snap.BaseSHA != ""
+	}
+	return true
 }
 
-func (b layerfsBackend) read(ctx context.Context, rel string, base bool) (FileBlob, error) {
+func (b *layerfsBackend) read(ctx context.Context, rel string, base bool) (FileBlob, error) {
 	args := b.args("read", "/"+rel, base)
 	var text strings.Builder
 	var pinned string
-	if b.Snapshot.GitDir == "" {
-		pinned = b.Snapshot.HeadSHA
+	if b.snap.GitDir == "" {
+		pinned = b.snap.HeadSHA
 		if base {
-			pinned = b.Snapshot.BaseSHA
+			pinned = b.snap.BaseSHA
 		}
 	}
 	var size int64
@@ -77,7 +196,7 @@ func (b layerfsBackend) read(ctx context.Context, rel string, base bool) (FileBl
 			Proof     string `json:"next_offset_proof"`
 			Truncated bool   `json:"line_truncated"`
 		}
-		if err := b.Snapshot.Client.Call(ctx, nil, &page, args...); err != nil {
+		if err := b.snap.Client.Call(ctx, nil, &page, args...); err != nil {
 			if text.Len() > 0 && layerfs.IsCode(err, "InvalidInput") {
 				return FileBlob{}, errors.New("layerfs rejected read continuation")
 			}
@@ -113,7 +232,7 @@ func (b layerfsBackend) read(ctx context.Context, rel string, base bool) (FileBl
 		pinned = page.Commit
 		line = page.Next
 		args = b.args("read", "/"+rel, base)
-		if b.RepoDir != "" {
+		if b.snap.GitDir != "" {
 			args = append(args, "--at", page.Commit)
 		}
 		args = append(args, "--line", strconv.Itoa(line))
@@ -123,58 +242,51 @@ func (b layerfsBackend) read(ctx context.Context, rel string, base bool) (FileBl
 	}
 }
 
-func (b layerfsBackend) gitBlob(ctx context.Context, rev, rel string) (FileBlob, error) {
-	files, err := b.treeBlobs(ctx, rev, false, rel)
-	if err != nil {
-		return FileBlob{}, err
-	}
-	if len(files) != 1 || files[0].path != rel {
-		return FileBlob{}, fmt.Errorf("read %s: %w", rel, os.ErrNotExist)
-	}
-	data, err := b.git(ctx, b.RepoDir, "cat-file", "blob", files[0].oid)
-	if err != nil {
-		return FileBlob{}, err
-	}
-	blob := FileBlob{Size: int64(len(data)), Binary: strings.IndexByte(data, 0) >= 0 || !utf8.ValidString(data)}
-	if !blob.Binary {
-		blob.Content = data
-	}
-	return blob, nil
-}
-
-func (b layerfsBackend) ReadHead(ctx context.Context, rel string) (FileBlob, error) {
+func (b *layerfsBackend) ReadHead(ctx context.Context, rel string) (FileBlob, error) {
 	blob, err := b.read(ctx, rel, false)
-	if err != nil && b.fallback(ctx, err) {
-		blob, err = b.gitBlob(ctx, b.rev, rel)
+	if err != nil && b.shouldFallback(ctx, err, false) {
+		if gt, ok := b.fallback.(*gitTreeBackend); ok {
+			blob, err = gt.gitBlob(ctx, gt.headSHA, rel, false)
+		} else {
+			blob, err = b.fallback.ReadHead(ctx, rel)
+			if err == nil && !blob.FromBase && dependencyPath(rel) && b.fallback != nil && !b.fallback.IsFrozen() {
+				blob.Local = true
+			}
+		}
 	}
 	if (errors.Is(err, os.ErrNotExist) || layerfs.IsCode(err, "NotFound")) && dependencyPath(rel) {
 		// Strict mode may inspect Git metadata, but must not substitute disk
 		// contents for a tracked file missing from the LayerFS projection.
-		if b.Snapshot.Backend == "layerfs-strict" && b.RepoDir != "" {
-			files, e := b.treeBlobs(ctx, b.rev, false, rel)
+		if b.isStrict() && b.snap.GitDir != "" && b.snap.HeadSHA != "" {
+			files, e := b.env.treeBlobs(ctx, b.snap.HeadSHA, false, rel)
 			if e != nil {
 				return FileBlob{}, e
 			}
 			if len(files) > 0 {
 				failure := errors.New("tracked dependency missing from LayerFS snapshot")
-				b.Snapshot.Fail(failure)
+				b.snap.Fail(failure)
 				return FileBlob{}, failure
 			}
 		}
-		if b.MainDir != "" {
-			root, e := fileRoot(b.MainDir)
+		// In strict worktree projection mode (HeadSHA == ""), never fall back
+		// to live disk mainDir.
+		if b.mainDir != "" && !(b.isStrict() && b.snap.HeadSHA == "") {
+			root, e := fileRoot(b.mainDir)
 			if e != nil {
 				return FileBlob{}, e
 			}
-			path, e := b.secureJoin(root, rel)
+			path, e := b.env.secureJoin(root, rel)
 			if e != nil {
 				return FileBlob{}, e
 			}
 			if data, e := os.ReadFile(path); e == nil {
+				if bytes.IndexByte(data, 0) >= 0 {
+					return FileBlob{Size: int64(len(data)), Binary: true, Local: true}, nil
+				}
 				return FileBlob{Content: string(data), Size: int64(len(data)), Local: true}, nil
 			}
 		}
-		if b.Snapshot.BaseSHA != "" {
+		if b.snap.BaseSHA != "" {
 			blob, err = b.ReadBase(ctx, rel)
 			blob.FromBase = true
 		}
@@ -182,27 +294,37 @@ func (b layerfsBackend) ReadHead(ctx context.Context, rel string) (FileBlob, err
 	return blob, err
 }
 
-func (b layerfsBackend) ReadBase(ctx context.Context, rel string) (FileBlob, error) {
-	if b.Snapshot.BaseSHA == "" {
+func (b *layerfsBackend) ReadBase(ctx context.Context, rel string) (FileBlob, error) {
+	if b.snap.BaseSHA == "" {
 		return FileBlob{}, os.ErrNotExist
 	}
 	blob, err := b.read(ctx, rel, true)
-	if err != nil && b.fallback(ctx, err) {
-		return b.gitBlob(ctx, b.Base, rel)
+	if err != nil && b.shouldFallback(ctx, err, true) {
+		return b.fallback.ReadBase(ctx, rel)
 	}
 	return blob, err
 }
 
-func (b layerfsBackend) PreloadBase(ctx context.Context, rels []string) map[string]error {
+func (b *layerfsBackend) PreloadBase(ctx context.Context, rels []string) map[string]error {
+	return b.preloadBaseInto(ctx, nil, rels)
+}
+
+func (b *layerfsBackend) preloadBaseInto(ctx context.Context, cache *fileReadCache, rels []string) map[string]error {
 	// The batch workers load misses concurrently, including external snapshots.
-	if b.Snapshot.Backend == "layerfs-strict" || b.RepoDir == "" || b.Base == "" {
+	if b.isStrict() || b.fallback == nil || b.snap.GitDir == "" || b.snap.BaseSHA == "" {
 		return nil
 	}
-	blobs, err := b.treeBlobs(ctx, b.Base, false, rels...)
+	blobs, err := b.env.treeBlobs(ctx, b.snap.BaseSHA, false, rels...)
 	if err != nil || len(blobs) != len(rels) {
 		return nil
 	}
-	return b.preloadBaseFiles(ctx, rels)
+	if bp, ok := b.fallback.(baseCachePreloader); ok {
+		return bp.preloadBaseInto(ctx, cache, rels)
+	}
+	if p, ok := b.fallback.(codefs.Preloader); ok {
+		return p.PreloadBase(ctx, rels)
+	}
+	return nil
 }
 
 type layerRow struct {
@@ -212,7 +334,11 @@ type layerRow struct {
 	Truncated                                 bool `json:"line_truncated"`
 }
 
-func (b layerfsBackend) pages(ctx context.Context, args []string, visit func(layerRow) bool) error {
+func (b *layerfsBackend) pages(ctx context.Context, args []string, visit func(layerRow) bool) error {
+	return b.pagesWithBinaryFallback(ctx, args, false, visit)
+}
+
+func (b *layerfsBackend) pagesWithBinaryFallback(ctx context.Context, args []string, allowBinaryFallback bool, visit func(layerRow) bool) error {
 	seen := map[string]bool{}
 	for cursor := ""; ; {
 		var page struct {
@@ -224,19 +350,19 @@ func (b layerfsBackend) pages(ctx context.Context, args []string, visit func(lay
 		if cursor != "" {
 			cmd = append(cmd, "--cursor", cursor)
 		}
-		if err := b.Snapshot.Client.Call(ctx, nil, &page, cmd...); err != nil {
+		if err := b.snap.Client.Call(ctx, nil, &page, cmd...); err != nil {
 			return err
 		}
 		if page.Items == nil || seen[page.Next] {
 			return errors.New("invalid layerfs result page")
 		}
-		if page.Skipped > 0 && b.RepoDir != "" {
+		if page.Skipped > 0 && allowBinaryFallback {
 			return errSkippedBinary
 		}
 		for _, row := range page.Items {
 			if row.Path != "" {
 				row.Path = strings.TrimPrefix(row.Path, "/")
-				if rel, err := b.cleanRel(row.Path); err != nil || rel != row.Path {
+				if rel, err := b.env.cleanRel(row.Path); err != nil || rel != row.Path {
 					continue
 				}
 			}
@@ -257,7 +383,7 @@ func (b layerfsBackend) pages(ctx context.Context, args []string, visit func(lay
 
 var errSkippedBinary = errors.New("layerfs skipped binary files")
 
-func (b layerfsBackend) FindFiles(ctx context.Context, glob string) ([]string, error) {
+func (b *layerfsBackend) FindFiles(ctx context.Context, glob string) ([]string, error) {
 	var files []string
 	err := b.pages(ctx, b.args("glob", glob, false), func(row layerRow) bool {
 		if row.Type == "file" && matchGlobSegments(glob, row.Path) {
@@ -265,20 +391,47 @@ func (b layerfsBackend) FindFiles(ctx context.Context, glob string) ([]string, e
 		}
 		return true
 	})
-	if err == nil || !b.fallback(ctx, err) {
+	if err == nil || !b.shouldFallback(ctx, err, false) {
 		return files, err
 	}
-	blobs, err := b.treeBlobs(ctx, b.rev, true)
-	files = nil
-	for _, blob := range blobs {
-		if matchGlobSegments(glob, blob.path) {
-			files = append(files, blob.path)
-		}
-	}
-	return files, err
+	return b.fallback.FindFiles(ctx, glob)
 }
 
-func (b layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
+func (b *layerfsBackend) grepFallback(ctx context.Context, base bool, o GrepRequest) ([]GrepMatch, error) {
+	if b.fallback != nil && !b.isStrict() {
+		if s, ok := b.fallback.(codefs.Searcher); ok {
+			if base {
+				return s.GrepBase(ctx, o)
+			}
+			return s.Grep(ctx, o)
+		}
+		return codefs.FallbackGrep(ctx, b.fallback, base, o)
+	}
+	if b.snap.GitDir == "" {
+		return nil, errSkippedBinary
+	}
+	if base {
+		if b.snap.BaseSHA == "" {
+			return nil, errSkippedBinary
+		}
+		return grepGitTree(ctx, b.env, b.snap.BaseSHA, o)
+	}
+	if b.snap.HeadSHA != "" {
+		return grepGitTree(ctx, b.env, b.snap.HeadSHA, o)
+	}
+	if b.isStrict() {
+		return nil, errSkippedBinary
+	}
+	return (&localBackend{env: Env{
+		RepoDir:        b.snap.GitDir,
+		MainDir:        b.mainDir,
+		Base:           b.snap.BaseSHA,
+		Worktree:       true,
+		SensitivePaths: b.env.SensitivePaths,
+	}.withSensitivePaths()}).Grep(ctx, o)
+}
+
+func (b *layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
 	args := append(b.args("grep", o.Pattern, false), "--detail")
 	if o.Glob != "" {
 		args = append(args, "--include", o.Glob)
@@ -301,7 +454,7 @@ func (b layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, e
 		line int
 	}
 	seen := map[key]int{}
-	err := b.pages(ctx, args, func(row layerRow) bool {
+	err := b.pagesWithBinaryFallback(ctx, args, b.canBinaryGrepFallback(false), func(row layerRow) bool {
 		if row.Path == "" || o.Glob != "" && !matchGlobSegments(o.Glob, row.Path) {
 			return true
 		}
@@ -320,25 +473,136 @@ func (b layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, e
 		matches = append(matches, m)
 		return true
 	})
-	if err != nil && (err == errSkippedBinary || b.fallback(ctx, err)) {
-		return b.worktreeBackend.Grep(ctx, o)
+	if err != nil && ((err == errSkippedBinary && b.canBinaryGrepFallback(false)) || b.shouldFallback(ctx, err, false)) {
+		return b.grepFallback(ctx, false, o)
 	}
 	if err != nil {
 		return nil, formatGrepError(err, o.Pattern)
 	}
-	if (o.Mode == "" || o.Mode == "content") && b.RepoDir != "" && b.rev != "" && b.Snapshot.Backend != "layerfs-strict" {
+	if (o.Mode == "" || o.Mode == "content") && b.fallback != nil && !b.isStrict() {
 		matchRe := compileGrepRegex(o.Pattern, o.IgnoreCase)
 		for _, m := range matches {
 			if !m.IsHit || m.Binary || m.Column > 0 || len(m.Text) <= maxGrepSnippetBytes {
 				continue
 			}
 			if col, _ := locateGrepMatch(matchRe, m.Text, 0); col <= 0 {
-				if gitMatches, gitErr := b.worktreeBackend.Grep(ctx, o); gitErr == nil {
-					return gitMatches, nil
+				if fallbackMatches, fallbackErr := b.grepFallback(ctx, false, o); fallbackErr == nil {
+					return fallbackMatches, nil
 				}
 				break
 			}
 		}
+	}
+	return matches, nil
+}
+
+func (b *layerfsBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, base bool) (string, bool) {
+	clean, err := b.env.cleanRel(rel)
+	if err != nil || b.snap == nil || b.snap.Client == nil {
+		return "", false
+	}
+	if base && b.snap.BaseSHA == "" {
+		return "", false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	branch := b.snap.Head
+	if base {
+		branch = b.snap.Base
+	}
+	if branch != "" {
+		callCtx, cancel := context.WithTimeout(ctx, sniffTimeout)
+		defer cancel()
+		args := append(b.args("read", "/"+clean, base), "--start-line", "1", "--max-lines", "32")
+		var page struct {
+			Text   *string
+			Binary bool
+		}
+		if err := b.snap.Client.Call(callCtx, nil, &page, args...); err == nil {
+			if page.Binary || page.Text == nil {
+				return "", false
+			}
+			return firstNonBlankLine(*page.Text), true
+		} else if b.isStrict() && ctx.Err() == nil && !layerfs.IsCode(err, "NotFound") && !layerfs.IsCode(err, "InvalidInput") {
+			b.snap.Fail(err)
+		}
+	}
+	if !b.isStrict() && b.fallback != nil {
+		if qp, ok := b.fallback.(codefs.QuickPeeker); ok {
+			return qp.PeekFirstNonBlankLine(ctx, clean, base)
+		}
+	}
+	return "", false
+}
+
+func (b *layerfsBackend) FindBaseFiles(ctx context.Context, glob string) ([]string, error) {
+	if b.snap.BaseSHA == "" {
+		return nil, fmt.Errorf("no base version is available")
+	}
+	var files []string
+	err := b.pages(ctx, b.args("glob", glob, true), func(row layerRow) bool {
+		if row.Type == "file" && matchGlobSegments(glob, row.Path) {
+			files = append(files, row.Path)
+		}
+		return true
+	})
+	if err == nil || !b.shouldFallback(ctx, err, true) {
+		return files, err
+	}
+	return b.fallback.FindBaseFiles(ctx, glob)
+}
+
+func (b *layerfsBackend) GrepBase(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
+	if b.snap.BaseSHA == "" {
+		return nil, fmt.Errorf("no base version is available")
+	}
+	args := append(b.args("grep", o.Pattern, true), "--detail")
+	if o.Glob != "" {
+		args = append(args, "--include", o.Glob)
+	}
+	if o.IgnoreCase {
+		args = append(args, "-i")
+	}
+	if o.Context > 0 {
+		args = append(args, "-C", strconv.Itoa(o.Context))
+	}
+	switch o.Mode {
+	case "files":
+		args = append(args, "--files-only")
+	case "count":
+		args = append(args, "--count")
+	}
+	var matches []GrepMatch
+	type key struct {
+		path string
+		line int
+	}
+	seen := map[key]int{}
+	err := b.pagesWithBinaryFallback(ctx, args, b.canBinaryGrepFallback(true), func(row layerRow) bool {
+		if row.Path == "" || (row.Type != "" && row.Type != "file") || o.Glob != "" && !matchGlobSegments(o.Glob, row.Path) {
+			return true
+		}
+		m := GrepMatch{Path: row.Path, Line: row.Line, Text: row.Text, IsHit: !row.Context, Binary: row.Binary, Count: row.Count}
+		if m.Binary {
+			m.Line = 1
+		}
+		k := key{m.Path, m.Line}
+		if i, ok := seen[k]; ok {
+			if m.IsHit {
+				matches[i] = m
+			}
+			return true
+		}
+		seen[k] = len(matches)
+		matches = append(matches, m)
+		return true
+	})
+	if err != nil && ((err == errSkippedBinary && b.canBinaryGrepFallback(true)) || b.shouldFallback(ctx, err, true)) {
+		return b.grepFallback(ctx, true, o)
+	}
+	if err != nil {
+		return nil, formatGrepError(err, o.Pattern)
 	}
 	return matches, nil
 }

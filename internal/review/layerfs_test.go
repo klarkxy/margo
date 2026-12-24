@@ -8,26 +8,51 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 func TestLayerFSCheckpointIdentity(t *testing.T) {
-	input := &source.ReviewInput{Mode: source.ModeLayerFS, Diff: &diff.Set{}, Snapshot: &layerfs.Snapshot{}}
+	snap := &layerfs.Snapshot{}
+	input := &source.ReviewInput{Mode: source.ModeLayerFS, Diff: &diff.Set{}, FS: tools.NewLayerFSBackend(snap, nil, "", nil)}
 	if change := BuildCommon(input, "en").Change; strings.Contains(change, source.LiveInputNotice) || !strings.Contains(change, "LayerFS") {
 		t.Fatalf("unexpected external change prompt: %s", change)
 	}
 	seen := map[string]bool{}
 	for _, v := range [][4]string{{"root", "s/p", "a", "b"}, {"other", "s/p", "a", "b"}, {"root", "s/q", "a", "b"}, {"root", "s/p", "x", "b"}, {"root", "s/p", "a", "x"}} {
-		input.Snapshot.Root, input.Snapshot.Project, input.Base, input.Head = v[0], v[1], v[2], v[3]
+		snap.Root, snap.Project, input.Base, input.Head = v[0], v[1], v[2], v[3]
 		key := ComputeInputFingerprint(CommonPrompts{}, Options{Input: input}, false)
 		if seen[key] {
 			t.Fatal(v)
 		}
 		seen[key] = true
+	}
+
+	// Non-external git-backed backends on the same repo/commit must keep stable
+	// checkpoint identity across backend fallbacks.
+	repo := t.TempDir()
+	localIn := &source.ReviewInput{
+		Mode: source.ModeRange, RepoDir: repo, MainDir: repo, Base: "a", Head: "b", Diff: &diff.Set{},
+		FS: tools.NewLocalBackend(repo, repo, "a", false, nil),
+	}
+	gitTreeIn := &source.ReviewInput{
+		Mode: source.ModeRange, RepoDir: repo, MainDir: repo, Base: "a", Head: "b", Diff: &diff.Set{},
+		FS: tools.NewGitTreeBackend(repo, "a", "b", nil),
+	}
+	layerGitIn := &source.ReviewInput{
+		Mode: source.ModeRange, RepoDir: repo, MainDir: repo, Base: "a", Head: "b", Diff: &diff.Set{},
+		FS: tools.NewLayerFSBackend(&layerfs.Snapshot{GitDir: repo, Root: "/other", Project: "margo/repo_1", BaseSHA: "a", HeadSHA: "b", Backend: "layerfs"}, nil, repo, nil),
+	}
+	kLocal := ComputeInputFingerprint(CommonPrompts{}, Options{Input: localIn}, false)
+	kGitTree := ComputeInputFingerprint(CommonPrompts{}, Options{Input: gitTreeIn}, false)
+	kLayerGit := ComputeInputFingerprint(CommonPrompts{}, Options{Input: layerGitIn}, false)
+	if kLocal != kGitTree || kLocal != kLayerGit {
+		t.Fatalf("non-external checkpoint keys diverged: local=%s git-tree=%s layerfs=%s", kLocal, kGitTree, kLayerGit)
 	}
 }
 
@@ -59,8 +84,22 @@ func TestLayerFSRecheckAfterToolFailure(t *testing.T) {
 	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"auto", "layerfs-strict"} {
-		input := &source.ReviewInput{Mode: source.ModeRange, RepoDir: dir, MainDir: dir, Base: sha, Head: sha, Diff: &diff.Set{}, Snapshot: &layerfs.Snapshot{Client: unavailableLayer{}, GitDir: dir, HeadSHA: sha, BaseSHA: sha, Backend: mode}, Prior: []source.PriorFinding{{Finding: findingForTest("verified"), Replies: []source.ThreadReply{{Author: "alice", Body: "Guarded."}}}}}
+	for _, mode := range []string{"layerfs", "layerfs-strict"} {
+		snap := &layerfs.Snapshot{Client: unavailableLayer{}, GitDir: dir, HeadSHA: sha, BaseSHA: sha, Backend: mode}
+		var fallback codefs.Backend
+		if mode == "layerfs" {
+			fallback = tools.NewGitTreeBackend(dir, sha, sha, nil)
+		}
+		input := &source.ReviewInput{
+			Mode:    source.ModeRange,
+			RepoDir: dir,
+			MainDir: dir,
+			Base:    sha,
+			Head:    sha,
+			Diff:    &diff.Set{},
+			FS:      tools.NewLayerFSBackend(snap, fallback, dir, nil),
+			Prior:   []source.PriorFinding{{Finding: findingForTest("verified"), Replies: []source.ThreadReply{{Author: "alice", Body: "Guarded."}}}},
+		}
 		streamer := &sequenceStreamer{responses: [][]llm.Event{{
 			{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "read", Name: "read_file"}},
 			{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: `{"path":"caller.go"}`}},

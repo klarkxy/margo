@@ -43,6 +43,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		PR:                 pr.key,
 		Head:               head,
 		Trigger:            d.Trigger,
+		Priority:           target == nil && e.isPriorityDecision(pr, d),
 		Retry:              d.Retry,
 		RequestID:          d.RequestID,
 		Params:             d.Params,
@@ -67,7 +68,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		attempt.replyLogin, attempt.replyViewer = e.me, c.ViewerID(e.me)
 	}
 	ev := state.AttemptEvent{
-		Ev: state.EvStarted, ID: attempt.ID, At: now, Login: e.me,
+		Ev: state.EvStarted, ID: attempt.ID, At: now, Login: e.displayLogin(),
 		PR: pr.key.String(), Head: head, Gen: pr.gen,
 		Trigger: string(attempt.Trigger), Retry: attempt.Retry,
 		RequestID: attempt.RequestID,
@@ -116,9 +117,10 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	pr.running = ra
 	pr.ready = false
 	pr.dirty = true
+	client, token := e.liveClient()
 	view := &AttemptView{
-		login: ev.Login,
-		ID:    attempt.ID, PR: pr.key.String(), Head: head, Trigger: attempt.Trigger,
+		login: ev.Login, client: client, token: token,
+		ID: attempt.ID, PR: pr.key.String(), Head: head, Trigger: attempt.Trigger,
 		Retry: attempt.Retry, Params: paramsCopy, StartedAt: now,
 	}
 	e.indexStartedAttempt(view)
@@ -242,11 +244,18 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if head == "" && result.Draft != nil {
 		head = result.Draft.HeadSHA
 	}
+	if head == "" && result.Pull != nil {
+		head = result.Pull.HeadSHA
+	}
 	userCanceled := ra.cause == causeUserCanceled
 	stale := ra.awaitingHandoff && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
 	suppressPost := ra.awaitingHandoff && (stale || ra.cause == causeUserCanceled || ra.cause == causeSuperseded || ra.cause == causeStopped)
+	var finishLogin string
+	if view.login == "" && e.me != "" && e.currentOwner(pr, view) {
+		finishLogin = e.me
+	}
 	ev := state.AttemptEvent{
-		Ev: state.EvFinished, ID: id, At: now, PR: key.String(),
+		Ev: state.EvFinished, ID: id, At: now, Login: finishLogin, PR: key.String(),
 		Head: head, Outcome: outcome, UserCanceled: userCanceled,
 		ErrorClass: string(errClass), Error: errText,
 		Stage: ra.stage, Model: result.Model, ModelSource: result.ModelSource,
@@ -331,12 +340,22 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
 	if outcome == state.OutcomeSucceeded {
-		e.breakers.Record(endpoint, "", now)
+		if result.Draft == nil || !result.Draft.IsIncomplete() {
+			e.breakers.Record(endpoint, "", now)
+		}
 	} else if outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut {
-		e.breakers.Record(endpoint, errClass, now)
+		failures := review.EndpointFailures(result.Err, endpoint)
+		if cause, ok := failures[endpoint]; ok {
+			e.breakers.RecordError(endpoint, cause, policy.ClassifyError(cause), now)
+		} else if len(failures) == 0 {
+			e.breakers.RecordError(endpoint, result.Err, errClass, now)
+		}
 	}
 	breakerChanged := !e.breakers.OpenUntil(endpoint, now).Equal(prevBreaker)
 
+	if view.login == "" && finishLogin != "" {
+		view.login = finishLogin
+	}
 	view.Outcome = outcome
 	view.ErrorClass = errClass
 	view.Error = errText
@@ -428,7 +447,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}()
 	}
 
-	if outcome == state.OutcomeSucceeded && draftID != "" {
+	if outcome == state.OutcomeSucceeded && result.SkippedNoOp && draftID == "" {
+		if err := e.book.RecordCoveredHead(key, head); err != nil {
+			e.logf("record covered head %s: %v", key, err)
+		}
+		e.recordPublication(pr, id, "", state.Publication{
+			Status:   "skipped",
+			Reason:   string(policy.ReasonAlreadyReviewed),
+			Warnings: []string{"Skipped no-op incremental review: 0 PR files changed since the last published review."},
+		})
+	} else if outcome == state.OutcomeSucceeded && draftID != "" {
 		incomplete := result.Draft != nil && result.Draft.IsIncomplete()
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), ra.attempt.Trigger)
 		switch {
@@ -551,6 +579,9 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 				e.settleAutoPost(pr, attemptID, draftID, head, trigger, *refused, publication)
 			default:
 				e.recordPublication(pr, attemptID, draftID, publication)
+				if publication.Status == "skipped" {
+					e.markObsoleteDraftStale(draftID, publication.Reason)
+				}
 				if publication.Status == "failed" && version == e.pullVersion(key) && needsVerification(publication.Error) {
 					pr.requireVerification("publication_unverified")
 				}

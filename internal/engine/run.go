@@ -54,6 +54,9 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			return
 		}
 		appliedFinish[view.ID] = true
+		if view.login == "" && ev.Login != "" {
+			view.login = ev.Login
+		}
 		view.Outcome = ev.Outcome
 		view.ErrorClass = policy.ErrorClass(ev.ErrorClass)
 		view.Error = ev.Error
@@ -223,7 +226,6 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		e.logf("recover retry batches: %v", err)
 		readiness = "recovery_failed"
 	}
-	e.restoreDeferredPublications()
 
 	settings, err := e.store.LoadSettings()
 	if err != nil {
@@ -254,6 +256,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	}
 
 	e.reloadConfig()
+	e.restoreDeferredPublications()
 
 	if readiness != "recovery_failed" && e.publisher != nil {
 		for _, draftID := range e.book.PendingIntents() {
@@ -339,6 +342,22 @@ func (e *Engine) reconcilePending(job pendingReconcile) {
 			if at := api.RetryNotBefore(e.clock.Now()); !at.IsZero() {
 				job.notBefore = at
 				break
+			}
+		}
+		if errors.Is(err, store.ErrPublishPending) && e.bgCtx.Err() == nil {
+			if draft, loadErr := e.book.LoadDraft(draftID); loadErr == nil && draft.Posted == nil && draft.PublishIntent != nil &&
+				draft.PublishIntent.ID == intentID && !draft.PublishIntent.RateLimited &&
+				!draft.PublishIntent.Rejected422 && !draft.PublishIntent.RejectedWithoutReview {
+				startedAt := draft.PublishIntent.StartedAt
+				if startedAt.IsZero() {
+					startedAt = draft.CreatedAt
+				}
+				if !startedAt.IsZero() {
+					if deadline := startedAt.Add(runner.AmbiguousPublishGrace); deadline.After(e.clock.Now()) {
+						job.notBefore = deadline
+						break
+					}
+				}
 			}
 		}
 		if err == nil || !gh.IsTransient(err) || e.bgCtx.Err() != nil {

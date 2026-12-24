@@ -3,6 +3,7 @@ package tools
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -21,6 +22,9 @@ func TestSecureJoinBlocksSymlinkUnderUnicodeLowByteDir(t *testing.T) {
 	}
 	linkPath := filepath.Join(subDir, "escape.txt")
 	if err := os.Symlink(outsideFile, linkPath); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink unsupported: %v", err)
+		}
 		t.Fatal(err)
 	}
 

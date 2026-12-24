@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,6 +51,7 @@ type Attempt struct {
 	PR                 state.PRKey
 	Head               string
 	Trigger            policy.Trigger
+	Priority           bool
 	Retry              int
 	RequestID          string
 	Params             state.ReviewParams
@@ -78,6 +80,7 @@ type ExecResult struct {
 	ClosedPR       *gh.PR
 	PRUnverified   bool
 	Pull           *gh.Pull
+	SkippedNoOp    bool
 	Err            error
 }
 
@@ -115,6 +118,7 @@ type Options struct {
 	Clock         Clock
 	Logf          func(format string, args ...any)
 	OnPriority    func(cfg store.Config)
+	InitialLogin  string
 	ShutdownGrace time.Duration
 }
 
@@ -238,6 +242,9 @@ type PRView struct {
 
 type AttemptView struct {
 	login       string              // Journal owner, used only to scope the current run.
+	boundLogin  string              // In-process owner bound once initial discovery verifies the live client.
+	client      *gh.Client          // Live GitHub client when started before identity discovery.
+	token       string              // Active client token snapshot when client was captured.
 	ID          string              `json:"id"`
 	PR          string              `json:"pr"`
 	Head        string              `json:"head,omitempty"`
@@ -267,29 +274,31 @@ type tokenSpend struct {
 }
 
 type Engine struct {
-	batchCleanup   map[state.PRKey]string
-	batches        map[string]*retryBatch
-	previews       map[string]BatchPreview
-	batchTimer     func() bool
-	lastBatchStart time.Time
-	nextBatch      time.Time
-	preparing      map[string]*detailRead
-	lastRepo       string
-	preferFresh    bool
-	scopeRevision  uint64
-	discovery      discoveryCoordinator
-	loadActive     func() (store.Config, string, error)
-	store          *state.Store
-	book           *state.Book
-	watcher        Watcher
-	executor       Executor
-	publisher      Publisher
-	loadConfig     func() (store.Config, error)
-	pool           *review.WorkerPool
-	clock          Clock
-	logf           func(format string, args ...any)
-	onPriority     func(cfg store.Config)
-	shutdownGrace  time.Duration
+	batchCleanup      map[state.PRKey]string
+	batches           map[string]*retryBatch
+	previews          map[string]BatchPreview
+	batchTimer        func() bool
+	lastBatchStart    time.Time
+	nextBatch         time.Time
+	preparing         map[string]*detailRead
+	preparingPriority map[state.PRKey]*detailRead
+	lastRepo          string
+	preferFresh       bool
+	scopeRevision     uint64
+	draftMetaRev      atomic.Uint64
+	discovery         discoveryCoordinator
+	loadActive        func() (store.Config, string, error)
+	store             *state.Store
+	book              *state.Book
+	watcher           Watcher
+	executor          Executor
+	publisher         Publisher
+	loadConfig        func() (store.Config, error)
+	pool              *review.WorkerPool
+	clock             Clock
+	logf              func(format string, args ...any)
+	onPriority        func(cfg store.Config)
+	shutdownGrace     time.Duration
 
 	events   chan func()
 	snapshot atomic.Pointer[Snapshot]
@@ -299,6 +308,7 @@ type Engine struct {
 	haveConfig           bool
 	paused               bool
 	me                   string
+	initialLogin         string
 	breakers             *policy.BreakerSet
 	prs                  map[state.PRKey]*prState
 	attempts             map[string]*AttemptView
@@ -353,6 +363,18 @@ func New(opts Options) (*Engine, error) {
 		opts.LoadConfig = store.LoadConfig
 	}
 	if opts.Pool == nil {
+		switch rx := opts.Executor.(type) {
+		case *RunnerExecutor:
+			if rx != nil && rx.Pool != nil {
+				opts.Pool = rx.Pool
+			}
+		case RunnerExecutor:
+			if rx.Pool != nil {
+				opts.Pool = rx.Pool
+			}
+		}
+	}
+	if opts.Pool == nil {
 		opts.Pool = review.NewWorkerPool(store.DefaultWorkerConcurrency)
 	}
 	shutdownGrace := opts.ShutdownGrace
@@ -376,6 +398,7 @@ func New(opts Options) (*Engine, error) {
 		logf:          opts.Logf,
 		onPriority:    opts.OnPriority,
 		shutdownGrace: shutdownGrace,
+		initialLogin:  strings.TrimSpace(opts.InitialLogin),
 		events:        make(chan func(), 512),
 		breakers:      policy.NewBreakerSet(),
 		prs:           map[state.PRKey]*prState{},
@@ -393,13 +416,30 @@ func New(opts Options) (*Engine, error) {
 		default:
 		}
 	})
-	if rx, ok := opts.Executor.(*RunnerExecutor); ok && rx != nil {
+	switch rx := opts.Executor.(type) {
+	case *RunnerExecutor:
+		if rx != nil {
+			if rx.Pool == nil {
+				rx.Pool = e.pool
+			}
+			if rx.IsEndpointHealthy == nil {
+				rx.IsEndpointHealthy = e.IsEndpointHealthy
+			}
+			if rx.OnFailover == nil {
+				rx.OnFailover = e.RecordEndpointFailure
+			}
+		}
+	case RunnerExecutor:
+		if rx.Pool == nil {
+			rx.Pool = e.pool
+		}
 		if rx.IsEndpointHealthy == nil {
 			rx.IsEndpointHealthy = e.IsEndpointHealthy
 		}
 		if rx.OnFailover == nil {
 			rx.OnFailover = e.RecordEndpointFailure
 		}
+		e.executor = rx
 	}
 	e.publishSnapshot("starting")
 	return e, nil
@@ -456,7 +496,7 @@ func (e *Engine) RecordEndpointFailure(endpoint string, err error) {
 	e.send(func() {
 		now := e.clock.Now()
 		prev := e.breakers.OpenUntil(endpoint, now)
-		e.breakers.Record(endpoint, class, now)
+		e.breakers.RecordError(endpoint, err, class, now)
 		if !e.breakers.OpenUntil(endpoint, now).Equal(prev) {
 			e.decideAndDispatch(nil)
 		}

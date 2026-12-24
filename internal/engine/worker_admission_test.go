@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
 )
@@ -136,4 +138,47 @@ func TestWorkerPoolAdmissionPerModelCapDoesNotBlockOtherModel(t *testing.T) {
 	}
 	h.finishAndWait(repos["o/b"].ID, ExecResult{})
 	h.finishAndWait(third.ID, ExecResult{})
+}
+
+func TestEngineNewSharesPoolWithRunnerExecutor(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	dir := t.TempDir()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, err := state.OpenBook(st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: RunnerExecutor provides Pool, Engine adopts it.
+	shared := review.NewWorkerPool(3)
+	rxPtr := &RunnerExecutor{Book: book, Pool: shared}
+	e1, err := New(Options{Store: st, Book: book, Executor: rxPtr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e1.pool != shared {
+		t.Fatal("Engine.New did not adopt RunnerExecutor.Pool")
+	}
+
+	// Case 2: RunnerExecutor (pointer) has nil Pool, Engine injects its Pool.
+	rxNil := &RunnerExecutor{Book: book}
+	e2, err := New(Options{Store: st, Book: book, Executor: rxNil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rxNil.Pool != e2.pool {
+		t.Fatal("Engine.New did not inject its Pool into *RunnerExecutor")
+	}
+
+	// Case 3: RunnerExecutor (value) has nil Pool, Engine injects its Pool.
+	e3, err := New(Options{Store: st, Book: book, Executor: RunnerExecutor{Book: book}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if val, ok := e3.executor.(RunnerExecutor); !ok || val.Pool != e3.pool {
+		t.Fatal("Engine.New did not inject its Pool into value RunnerExecutor")
+	}
 }

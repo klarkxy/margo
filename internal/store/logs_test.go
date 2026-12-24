@@ -246,3 +246,69 @@ func TestCleanupLogsPreservesMetricsPastMaxDebugRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanupLogsRemovesOrphanCheckpointTmpFiles(t *testing.T) {
+	cache := t.TempDir()
+	restore := SetCacheDirForTest(cache)
+	defer restore()
+
+	cpDir, err := CheckpointsDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	key := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	liveCP := filepath.Join(cpDir, key+".json")
+	if err := os.WriteFile(liveCP, []byte(`{"outputs":{"liveout":{}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	referencedTmp := filepath.Join(cpDir, key+".liveout.tmp")
+	orphanOutputTmp := filepath.Join(cpDir, key+".deadout.tmp")
+	inFlightOutputTmp := filepath.Join(cpDir, key+".inflight.tmp")
+	orphanNoCPTmp := filepath.Join(cpDir, "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210.stale.tmp")
+	dotAtomicTmp := filepath.Join(cpDir, "."+key+".abcdef123456.tmp")
+	freshDotTmp := filepath.Join(cpDir, "."+key+".999999999999.tmp")
+
+	for _, f := range []string{referencedTmp, orphanOutputTmp, inFlightOutputTmp, orphanNoCPTmp, dotAtomicTmp, freshDotTmp} {
+		if err := os.WriteFile(f, []byte("tmp"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fiveHoursAgo := now.Add(-5 * time.Hour)
+	twoHoursAgo := now.Add(-2 * time.Hour)
+	thirtyMinsAgo := now.Add(-30 * time.Minute)
+	// Older than 4h output cutoff (well under 14-day KeepDays).
+	for _, f := range []string{referencedTmp, orphanOutputTmp, orphanNoCPTmp} {
+		if err := os.Chtimes(f, fiveHoursAgo, fiveHoursAgo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 2h old: past 1h dot-temp cutoff, but still within 4h active-review output window.
+	for _, f := range []string{dotAtomicTmp, inFlightOutputTmp} {
+		if err := os.Chtimes(f, twoHoursAgo, twoHoursAgo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{liveCP, freshDotTmp} {
+		if err := os.Chtimes(f, thirtyMinsAgo, thirtyMinsAgo); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Test even with KeepDays=0 to verify orphan .tmp cleanup runs independently.
+	CleanupLogs(now, LogSettings{KeepDays: 0, MaxDebugRuns: 5})
+
+	for _, removed := range []string{orphanOutputTmp, orphanNoCPTmp, dotAtomicTmp} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected orphan temp %s removed, stat err = %v", filepath.Base(removed), err)
+		}
+	}
+	for _, kept := range []string{liveCP, referencedTmp, inFlightOutputTmp, freshDotTmp} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s retained, err = %v", filepath.Base(kept), err)
+		}
+	}
+}

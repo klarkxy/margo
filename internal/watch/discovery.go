@@ -166,14 +166,14 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 			} else {
 				row.State = "complete"
 				row.LastCompleteAt = w.now()
-				row.NextDiscoveryAt = row.LastCompleteAt.Add(time.Hour)
+				row.NextDiscoveryAt = row.LastCompleteAt.Add(ownerRefreshTTL)
 			}
 		}
 		// A failed private visibility write is not a failed listing. Retry only
 		// the snapshot on the next pass, and do not reconcile absences until then.
 		if row.State == "complete" {
 			row.Persistence = "ok"
-			row.NextDiscoveryAt = row.LastCompleteAt.Add(time.Hour)
+			row.NextDiscoveryAt = row.LastCompleteAt.Add(ownerRefreshTTL)
 			row.Errors = slices.DeleteFunc(slices.Clone(row.Errors), func(code string) bool { return code == "persistence_failed" })
 			if w.owners != nil {
 				byOwner, err := openRepoNames()

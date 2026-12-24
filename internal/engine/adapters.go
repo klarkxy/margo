@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
@@ -25,6 +26,7 @@ type RunnerExecutor struct {
 	NewGitHub         func(context.Context, string) (*gh.Client, error)
 	Book              *state.Book
 	Pool              *review.WorkerPool
+	Live              *review.LiveTracker
 	Checkpoints       *review.CheckpointStore
 	Sampler           *perf.Sampler
 	Logf              func(format string, args ...any)
@@ -63,6 +65,8 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		GitHub:            x.githubClient(),
 		NewGitHub:         x.NewGitHub,
 		Pool:              x.Pool,
+		Live:              x.Live,
+		AttemptID:         a.ID,
 		Checkpoints:       x.Checkpoints,
 		RetriesRemaining:  retriesRemaining,
 		Tracker:           progressTracker{progress: progress},
@@ -77,13 +81,14 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		Me: a.Me, ReviewersKnown: a.ReviewersKnown, RequestedReviewers: a.RequestedReviewers, HasPostedDraft: a.HasPostedDraft, HasPostedDraftKnown: true,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
-		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity, SnapshotBackend: a.Params.SnapshotBackend,
+		Fresh: a.Params.Fresh && a.Retry == 0, Priority: a.Priority, Intensity: a.Params.Intensity, FSBackend: a.Params.FSBackend,
 	}
 	if err := checks.prepare(ctx, &req, target); err != nil {
 		return ExecResult{Err: err, PRUnverified: true}
 	}
 	req.ExpectedHead = a.ExpectedHead
 	req.MaxLines = requestMaxLines(cfg, a)
+	req.SkipNoOp = a.Trigger == policy.TriggerWatch
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
 		closedRequests: checks.closed,
@@ -97,12 +102,13 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		ClosedPR:       result.ClosedPR,
 		PRUnverified:   result.PRUnverified,
 		Pull:           result.Pull,
+		SkippedNoOp:    result.SkippedNoOp,
 		Err:            err,
 	}
 	if target != nil {
 		out.RecheckInput = req.Pending
 	}
-	if err == nil && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
+	if err == nil && !result.SkippedNoOp && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
 		draft := result.Draft
 		out.Draft = &draft
 		out.RecheckInput = append([]followup.Recheck{}, result.RecheckInput...)
@@ -199,6 +205,7 @@ type RunnerPublisher struct {
 	CanWriteReview       func(owner, repo string) error
 	WriteReviewAvailable func(owner, repo string) bool
 	Logf                 func(format string, args ...any)
+	Now                  func() time.Time
 }
 
 func incompleteAutoPostWarning(draftID string) string {
@@ -237,7 +244,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	}
 	posted, err := runner.Post(ctx, runner.Deps{
 		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub, SkipDraft: true, AllowAutoPost: allow,
-		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
+		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable, Now: p.Now,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
 	// Reviews defer only the initial GetPR; replies also verify identity,
@@ -286,6 +293,8 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 			return state.Publication{Status: "skipped", Reason: string(policy.ReasonClosed)}
 		case strings.Contains(text, "draft is stale"):
 			return state.Publication{Status: "skipped", Reason: ReasonHeadChanged}
+		case strings.Contains(text, "moved or renamed"):
+			return state.Publication{Status: "skipped", Reason: ReasonRepoMoved}
 		}
 	}
 	if err != nil {
@@ -335,7 +344,7 @@ func (p RunnerPublisher) Reconcile(ctx context.Context, draftID, intentID string
 	_, err = runner.Reconcile(ctx, runner.Deps{
 		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub,
 		SkipDraft: true, AllowAutoPost: allow,
-		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
+		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable, Now: p.Now,
 	}, draftID, intentID)
 	return err
 }

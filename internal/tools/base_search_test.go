@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/structured"
@@ -163,7 +164,7 @@ func TestBaseSearchNoBaseAvailable(t *testing.T) {
 		}
 	}
 
-	// External LayerFS snapshot without BaseSHA fails clearly without invoking LayerFS or poisoning Snapshot.Err().
+	// External LayerFS snapshot without BaseSHA fails clearly without invoking LayerFS or poisoning StrictController.Err().
 	calls := 0
 	s := &layerfs.Snapshot{
 		Backend: "layerfs-strict",
@@ -173,7 +174,7 @@ func TestBaseSearchNoBaseAvailable(t *testing.T) {
 		HeadSHA: "head1234",
 		Client:  layerStub(func([]string) (string, error) { calls++; return `{"items":[]}`, nil }),
 	}
-	snapSet := All(Env{Snapshot: s})
+	snapSet := All(Env{FS: NewLayerFSBackend(s, nil, "", nil)})
 	for _, tc := range []struct{ name, args string }{
 		{"grep", `{"pattern":"x","base":true}`},
 		{"find_files", `{"glob":"*","base":true}`},
@@ -375,13 +376,24 @@ func TestBaseSearchDeterministicAcrossLayerFSAndGit(t *testing.T) {
 		return "", fmt.Errorf("unexpected request %q", a)
 	})
 
-	for _, mode := range []string{"layerfs-strict", "auto", "layerfs"} {
+	// Zero-disk git-tree backend matches local backend deterministically.
+	gtEnv := env
+	gtEnv.FS = NewGitTreeBackend(dir, base, head, env.SensitivePaths)
+	for i, c := range cases {
+		if got := callTool(t, gtEnv, c.name, c.args); got != want[i] {
+			t.Errorf("git-tree %s %s:\ngot:  %q\nwant: %q", c.name, c.args, got, want[i])
+		}
+	}
+
+	for _, mode := range []string{"layerfs-strict", "layerfs"} {
 		s := &layerfs.Snapshot{Backend: mode, Client: stub, Project: "s/p", Head: "head", Base: "base", GitDir: dir, HeadSHA: head, BaseSHA: base}
+		var fallback codefs.Backend
 		if mode != "layerfs-strict" {
 			s.Client = layerStub(func([]string) (string, error) { return "", &layerfs.Error{Code: "Busy"} })
+			fallback = NewGitTreeBackend(dir, base, head, env.SensitivePaths)
 		}
 		snapEnv := env
-		snapEnv.Snapshot = s
+		snapEnv.FS = NewLayerFSBackend(s, fallback, dir, env.SensitivePaths)
 		for i, c := range cases {
 			if got := callTool(t, snapEnv, c.name, c.args); got != want[i] {
 				t.Errorf("%s %s %s:\ngot:  %q\nwant: %q", mode, c.name, c.args, got, want[i])
@@ -399,7 +411,7 @@ func TestBaseSearchDeterministicAcrossLayerFSAndGit(t *testing.T) {
 	} {
 		busy := &layerfs.Error{Code: "Busy"}
 		s := &layerfs.Snapshot{Backend: "layerfs-strict", Client: layerStub(func([]string) (string, error) { return "", busy }), Project: "s/p", Head: "head", Base: "base", GitDir: dir, HeadSHA: head, BaseSHA: base}
-		for _, tool := range All(Env{Snapshot: s}) {
+		for _, tool := range All(Env{FS: NewLayerFSBackend(s, nil, dir, nil)}) {
 			if tool.Name() != tc.name {
 				continue
 			}
@@ -430,7 +442,7 @@ func TestBaseSearchDeterministicAcrossLayerFSAndGit(t *testing.T) {
 			return `{"items":[{"path":"/old.go","line":4,"text":"func Old() {}"},{"path":"/link_escape.go","type":"symlink","line":1,"text":"func Old() {}"}]}`, nil
 		}),
 	}
-	extEnv := Env{Snapshot: ext}
+	extEnv := Env{FS: NewLayerFSBackend(ext, nil, "", nil)}
 	if out := callTool(t, extEnv, "find_files", `{"glob":"*.go","base":true}`); !strings.Contains(out, "REVISION: base1234\n") || !strings.Contains(out, "old.go\n") || strings.Contains(out, "link_escape.go") {
 		t.Fatalf("external find_files base: %q", out)
 	}
@@ -528,7 +540,7 @@ func TestBaseSearchSchemaAndOutputStore(t *testing.T) {
 func TestBaseGrepNULParsingBlocksColonMisattribution(t *testing.T) {
 	// Verify NUL-delimited parsing never misattributes a denied .key/.pem match to a crafted non-denied path prefix.
 	rev := "deadbeef"
-	b := worktreeBackend{Env: Env{Base: rev}.withSensitivePaths(), rev: rev}
+	envParse := Env{Base: rev}.withSensitivePaths()
 	rawContent := strings.Join([]string{
 		rev + ":certs/server.key\x001\x001\x001:safe.txt:1:needle_secret",
 		rev + ":certs/server.pem\x002\x00context_secret",
@@ -536,7 +548,7 @@ func TestBaseGrepNULParsingBlocksColonMisattribution(t *testing.T) {
 		rev + ":ok.go\x006\x00after_ok",
 		"Binary file " + rev + ":certs/bin.key matches",
 	}, "\n") + "\n"
-	matches := parseBaseGrepOutput(b, rawContent, GrepRequest{Mode: "content", Context: 1})
+	matches := parseTreeGrepOutput(envParse, rev, rawContent, GrepRequest{Mode: "content", Context: 1})
 	if len(matches) != 2 || matches[0].Path != "ok.go" || !matches[0].IsHit || matches[0].Line != 5 || matches[0].Column != 3 || matches[1].Path != "ok.go" || matches[1].IsHit || matches[1].Line != 6 {
 		t.Fatalf("unexpected parsed base content matches: %+v", matches)
 	}

@@ -98,10 +98,13 @@ func externalDiff(ctx context.Context, c layerfs.Caller, root string, o Options)
 		seen[cursor] = true
 	}
 	in.Diff.Sort()
-	if err := excludeFiles(in.Diff, nil); err != nil {
+	generated := map[string]bool{}
+	detectGeneratedFiles(ctx, "", "", in.Diff.Files, o.GeneratedGlobs, generated, nil)
+	if err := excludeFiles(in.Diff, generated); err != nil {
 		return nil, err
 	}
-	in.Snapshot = &layerfs.Snapshot{Client: c, Project: o.LayerFSProject, Root: root, Base: branch, Head: branch, BaseSHA: in.Base, HeadSHA: in.Head, Backend: "layerfs-strict"}
+	snap := &layerfs.Snapshot{Client: c, Project: o.LayerFSProject, Root: root, Base: branch, Head: branch, BaseSHA: in.Base, HeadSHA: in.Head, Backend: "layerfs-strict"}
+	in.FS = tools.NewLayerFSBackend(snap, nil, "", in.SensitivePaths())
 	return in, nil
 }
 

@@ -354,7 +354,12 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return nil, fmt.Errorf("list models: %w", &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBodyWithSecrets(string(body), apiKey(provider))})
+		httpErr := &HTTPError{
+			StatusCode: resp.StatusCode,
+			Body:       SanitizeErrorBodyWithSecrets(string(body), apiKey(provider)),
+		}
+		setRetryAfter(httpErr, resp.Header, time.Now())
+		return nil, fmt.Errorf("list models: %w", httpErr)
 	}
 	var payload struct {
 		Data []MagpieModel `json:"data"`

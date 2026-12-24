@@ -2,6 +2,7 @@ package llm
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -105,5 +106,65 @@ func TestOpenAIResponsesIncomplete(t *testing.T) {
 	events := collectEvents(t, client, Request{Model: "m", System: "s", Messages: []Message{TextMessage("user", "x")}})
 	if len(events) == 0 || events[len(events)-1].Kind != EventDone || events[len(events)-1].StopReason != "incomplete" {
 		t.Fatalf("bad incomplete events %#v", events)
+	}
+}
+
+func TestOpenAIResponsesStreamErrorTypedRetryability(t *testing.T) {
+	cases := []struct {
+		name      string
+		payload   string
+		retryable bool
+		wantCode  string
+	}{
+		{
+			name:      "response failed server_error",
+			payload:   `{"type":"response.failed","response":{"error":{"type":"server_error","code":"server_error","message":"the reply ended before it was complete"}}}`,
+			retryable: true,
+			wantCode:  "server_error",
+		},
+		{
+			name:      "error event rate_limit_exceeded",
+			payload:   `{"type":"error","error":{"type":"rate_limit_exceeded","code":"rate_limit_exceeded","message":"slow down"}}`,
+			retryable: true,
+			wantCode:  "rate_limit_exceeded",
+		},
+		{
+			name:      "response failed invalid_request_error",
+			payload:   `{"type":"response.failed","response":{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"too long"}}}`,
+			retryable: false,
+			wantCode:  "context_length_exceeded",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, tc.payload)
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}, IdleTimeout: time.Second}
+			var gotErr error
+			for _, err := range client.Stream(t.Context(), Request{Model: "m", System: "s", Messages: []Message{TextMessage("user", "x")}}) {
+				if err != nil {
+					gotErr = err
+				}
+			}
+			var streamErr *StreamError
+			if !errors.As(gotErr, &streamErr) {
+				t.Fatalf("expected *StreamError, got %T (%v)", gotErr, gotErr)
+			}
+			if streamErr.Code != tc.wantCode {
+				t.Fatalf("Code = %q, want %q", streamErr.Code, tc.wantCode)
+			}
+			if streamErr.Retryable() != tc.retryable {
+				t.Fatalf("Retryable() = %v, want %v (err=%q)", streamErr.Retryable(), tc.retryable, streamErr.Error())
+			}
+			if IsFailoverEligibleError(gotErr) != tc.retryable {
+				t.Fatalf("IsFailoverEligibleError = %v, want %v", IsFailoverEligibleError(gotErr), tc.retryable)
+			}
+			if !strings.HasPrefix(streamErr.Error(), "openai responses stream error: ") {
+				t.Fatalf("unexpected error text: %q", streamErr.Error())
+			}
+		})
 	}
 }

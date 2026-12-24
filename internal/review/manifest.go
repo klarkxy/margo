@@ -1029,6 +1029,7 @@ func classifyFailure(err error) store.FailureClass {
 	if errors.As(err, &lfsErr) {
 		return store.FailureInternal
 	}
+	msg := strings.ToLower(err.Error())
 	var idleErr *llm.StreamIdleError
 	if errors.Is(err, ErrReviewTimeout) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &idleErr) {
 		return store.FailureTimeout
@@ -1045,7 +1046,6 @@ func classifyFailure(err error) store.FailureClass {
 	if errors.As(err, &httpErr) || errors.As(err, &transportErr) || errors.As(err, &streamErr) || llm.IsFailoverEligibleError(err) {
 		return store.FailureProvider
 	}
-	msg := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(msg, "reached turn limit"):
 		return store.FailureTurnLimit

@@ -134,7 +134,7 @@ func reviewProgress(w io.Writer, structured bool) func(string) {
 func runReview(args []string) int {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	backend := snapshotFlag(fs)
+	backend := fsFlag(fs)
 	var opts source.Options
 	fs.Func("layerfs-project", "external LayerFS <store>/<project>", func(value string) error {
 		storeName, project, ok := strings.Cut(value, "/")
@@ -168,8 +168,8 @@ func runReview(args []string) int {
 		fmt.Fprintln(os.Stderr, "--layerfs-branch and --layerfs-root require --layerfs-project")
 		return 2
 	}
-	if opts.LayerFSProject != "" && *backend == "worktree" {
-		fmt.Fprintln(os.Stderr, "--layerfs-project cannot use --snapshot-backend=worktree")
+	if opts.LayerFSProject != "" && (*backend == "local" || *backend == "git-tree") {
+		fmt.Fprintf(os.Stderr, "--layerfs-project cannot use --fs=%s\n", *backend)
 		return 2
 	}
 	if opts.LayerFSProject != "" {
@@ -238,8 +238,9 @@ func runReview(args []string) int {
 	reviewOpts.Progress = reviewProgress(os.Stderr, *asJSON || *asMarkdown)
 	reviewOpts.Progress("prepare")
 	opts.Base, opts.Head = *base, *head
-	opts.SnapshotBackend = cmp.Or(*backend, cfg.SnapshotBackend, "worktree")
-	opts.LayerFS = cfg.LayerFS
+	opts.FSBackend = cmp.Or(*backend, cfg.FS.Backend, "local")
+	opts.LayerFS = cfg.FS.LayerFS
+	opts.GeneratedGlobs = store.GeneratedGlobsFor(cfg, scope.Repo)
 	input, cleanup, err := source.Prepare(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -255,7 +256,7 @@ func runReview(args []string) int {
 		}
 		return 1
 	}
-	return printLocalResult(result, reviewOpts.Model, input.Mode == source.ModeWorktree, *asJSON, *asMarkdown, *verbose)
+	return printLocalResult(result, reviewOpts.Model, input.Mode == source.ModeWorktree && !input.IsFrozen(), *asJSON, *asMarkdown, *verbose)
 }
 
 func printLocalResult(result review.Result, actualModel string, liveInput, asJSON, asMarkdown, verbose bool) int {

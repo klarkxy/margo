@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -195,12 +197,47 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 		if resp.StatusCode == http.StatusTooManyRequests {
 			e.quotaExhausted = isQuotaExhaustedBody(string(b))
 		}
+		setRetryAfter(e, resp.Header, time.Now())
 		if protocol == ProtocolOpenAIChat && (resp.StatusCode == 400 || resp.StatusCode == 422) {
 			e.chatCacheKeyRejected = strings.Contains(strings.ToLower(e.Body), "prompt_cache_key") || chatCacheKeyFieldError(b)
 		}
 		return nil, e
 	}
 	return resp, nil
+}
+
+func setRetryAfter(e *HTTPError, header http.Header, now time.Time) {
+	if e == nil || !e.Retryable() {
+		return
+	}
+	if d := parseRetryAfter(header, now); d > 0 {
+		e.RetryAfter = d
+		e.RetryAfterAt = now.Add(d)
+	}
+}
+
+func parseRetryAfter(header http.Header, now time.Time) time.Duration {
+	if header == nil {
+		return 0
+	}
+	if text := strings.TrimSpace(header.Get("Retry-After")); text != "" {
+		if seconds, err := strconv.ParseUint(text, 10, 64); err == nil {
+			if seconds > 0 && seconds <= math.MaxInt64/uint64(time.Second) {
+				return time.Duration(seconds) * time.Second
+			}
+		} else if date, err := http.ParseTime(text); err == nil && date.After(now) {
+			d := date.Sub(now)
+			if date.Equal(now.Add(d)) {
+				return d
+			}
+		}
+	}
+	if msText := strings.TrimSpace(header.Get("Retry-After-Ms")); msText != "" {
+		if ms, err := strconv.ParseUint(msText, 10, 64); err == nil && ms > 0 && ms <= math.MaxInt64/uint64(time.Millisecond) {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return 0
 }
 
 func (c *Client) Stream(ctx context.Context, req Request) iter.Seq2[Event, error] {

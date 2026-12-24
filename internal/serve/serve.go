@@ -65,6 +65,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	if err != nil {
 		return fmt.Errorf("load startup config: %w", err)
 	}
+	var startupLogin string
 	github, err := newGitHub(ctx, cfg.GitHub.User)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -81,6 +82,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 			fmt.Fprintf(logw, "warning: GitHub identity verification failed at startup (%v); GitHub operations paused until resolved\n", err)
 			github = nil
 		} else {
+			startupLogin = login
 			fmt.Fprintf(logw, "GitHub identity: %s\n", login)
 			if cfg.Watch.Who == "" || cfg.Watch.Who == "mine" {
 				fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
@@ -128,8 +130,19 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		}
 		return grouped, nil
 	}
-	w := watch.New(watch.Options{GitHub: github, Owners: st, Pulls: watch.NewMemoryPullsCache(), Logf: logf, OpenRepos: openReposByOwner})
+	// Give the production watcher enough round budget for serialized multi-repo
+	// discovery and PR listing while concurrent reviews share the GitHub read queue.
+	w := watch.New(watch.Options{
+		GitHub:       github,
+		Owners:       st,
+		Pulls:        watch.NewMemoryPullsCache(),
+		RoundBudget:  3 * time.Minute,
+		ProbeReserve: 20 * time.Second,
+		Logf:         logf,
+		OpenRepos:    openReposByOwner,
+	})
 	pool := review.NewWorkerPool(store.EffectiveWorkerConcurrency(cfg))
+	live := review.NewLiveTracker()
 	var eng *engine.Engine
 	sampler := perf.NewSampler(5*time.Second, 720, func() (workers, limit, running int) {
 		if eng == nil {
@@ -138,7 +151,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		return pool.InUse(), pool.Limit(), eng.Snapshot().Running
 	})
 	if executor == nil {
-		executor = &engine.RunnerExecutor{GitHub: github, GitHubFunc: getGitHub, NewGitHub: newGitHub, Book: book, Pool: pool, Sampler: sampler, Logf: logf, CanWriteReview: w.CanWriteReview}
+		executor = &engine.RunnerExecutor{GitHub: github, GitHubFunc: getGitHub, NewGitHub: newGitHub, Book: book, Pool: pool, Live: live, Sampler: sampler, Logf: logf, CanWriteReview: w.CanWriteReview}
 	}
 	lastPriority := ""
 	eng, err = engine.New(engine.Options{
@@ -150,10 +163,11 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 			GitHub: github, GitHubFunc: getGitHub, NewGitHub: newGitHub, Book: book, LoadForPost: loadForPost,
 			CanWriteReview: w.CanWriteReview, WriteReviewAvailable: w.WriteReviewAvailable, Logf: logf,
 		},
-		LoadConfig: loadRuntimeConfig,
-		LoadActive: configFile.LoadActive,
-		Pool:       pool,
-		Logf:       logf,
+		LoadConfig:   loadRuntimeConfig,
+		LoadActive:   configFile.LoadActive,
+		Pool:         pool,
+		Logf:         logf,
+		InitialLogin: startupLogin,
 		OnPriority: func(cfg store.Config) {
 			priority := cfg.ProcessPriority
 			if priority == "" {
@@ -185,7 +199,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 			gitx.SetGitHubUser(ghCfg.User)
 			w.SetGitHub(client)
 		},
-		Config: loadRuntimeConfig, ConfigFile: configFile, Sampler: sampler,
+		Config: loadRuntimeConfig, ConfigFile: configFile, Sampler: sampler, Pool: pool, Live: live,
 	})
 	addr, stopServer, err := api.Listen(ctx, handler, "")
 	if err != nil {

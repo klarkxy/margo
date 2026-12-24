@@ -43,7 +43,7 @@ func TestLayerFSExternal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.calls[0] != "commit diff shop/api feature --detail --with patch" || !strings.HasSuffix(f.calls[1], "--cursor next") || in.Snapshot.HeadSHA != "abcdef12" || in.Snapshot.BaseSHA != "12345678" {
+	if f.calls[0] != "commit diff shop/api feature --detail --with patch" || !strings.HasSuffix(f.calls[1], "--cursor next") || in.FS == nil || !in.IsFrozen() || in.FS.Identity().Head != "abcdef12" || in.FS.Identity().Base != "12345678" || !in.FS.Identity().External {
 		t.Fatal(f.calls, in)
 	}
 	files := in.Diff.Files

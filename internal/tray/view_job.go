@@ -25,6 +25,9 @@ func (m *Model) openJob(attempt engine.AttemptView) {
 		m.mu.Unlock()
 	}
 	m.setManualReviewOpen(false)
+	if sv := m.workerStreamSnapshot(); sv.worker != nil && sv.worker.AttemptID != attempt.ID {
+		m.closeWorkerStream()
+	}
 	m.selectedAttempt = attempt
 	m.compactDetail = true
 	if m.Redraw != nil {
@@ -445,6 +448,7 @@ func (m *Model) jobDetail(c *ui.Context, attempt engine.AttemptView, prs []engin
 				})
 				m.runDecision(c, pr, attempt)
 				m.runPublishCheck(c, pr, attempt, data.sum, groups)
+				m.jobLiveWorkers(c, attempt)
 				m.jobResult(c, attempt, data)
 				m.jobActions(c, attempt, repo, number, pr, groups)
 				m.jobRuntimePanel(c, attempt)

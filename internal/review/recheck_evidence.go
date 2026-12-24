@@ -337,11 +337,11 @@ func runTargetOnlyRecheck(
 	env := tools.Env{
 		Outputs:        outputs,
 		OutputCap:      agent.ProgramOutputCap,
-		Snapshot:       opts.Input.Snapshot,
+		FS:             opts.Input.FS,
 		RepoDir:        opts.Input.RepoDir,
 		MainDir:        opts.Input.MainDir,
 		Base:           opts.Input.Base,
-		Worktree:       opts.Input.Mode == source.ModeWorktree,
+		Worktree:       opts.Input.Mode == source.ModeWorktree && !opts.Input.IsFrozen(),
 		SensitivePaths: opts.Input.SensitivePaths(),
 	}.WithReadCache()
 	progress("recheck")
@@ -435,6 +435,9 @@ func runRecheckWithCheckpoint(
 		finish(err)
 		return out
 	}
+	liveLabel := fmt.Sprintf("%d prior", len(prior))
+	liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, "recheck", "recheck", liveLabel, opts.checkpointEndpoint())
+	defer func() { liveWorker.Finish(out.err) }()
 	// Acquire launchGate BEFORE WorkerPool slot so waiting workers never hog pool slots.
 	gateStart := time.Now()
 	gateRelease, err := gate.Acquire(ctx)
@@ -453,6 +456,7 @@ func runRecheckWithCheckpoint(
 		return out
 	}
 	defer slot.release()
+	liveWorker.SlotAcquired(slot.Name, slot.spilled)
 	if slot.spilled {
 		gateRelease()
 	}
@@ -481,6 +485,7 @@ func runRecheckWithCheckpoint(
 		IdleTimeout:     slot.IdleTimeout,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
+		OnLiveEvent:     liveWorker.OnAgentEvent,
 		History:         history,
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
