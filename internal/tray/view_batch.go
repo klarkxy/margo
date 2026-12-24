@@ -94,23 +94,13 @@ func (m *Model) batchFilters(c *ui.Context, b batchRetryState) bool {
 	from, e1 := batchTime(f.from)
 	until, e2 := batchTime(f.until)
 	invalid := e1 != nil || e2 != nil || (!until.IsZero() && !from.Before(until))
-	if invalid && f.filtersOpen {
+	if invalid {
 		ui.Text(c, m.Text("batchTimeError")).FontSize(12).TextColor(colors.Danger)
 	}
 	if len(b.Filter.AttemptIDs) > 0 {
 		ui.Text(c, fmt.Sprintf(m.Text("batchScope"), len(b.Filter.AttemptIDs))).FontSize(12).TextColor(colors.TextMuted)
 	}
 	next := engine.BatchFilter{Repo: strings.TrimSpace(f.repo), Stage: strings.TrimSpace(f.stage), ErrorType: strings.TrimSpace(f.cause), From: from, Until: until, AttemptIDs: b.Filter.AttemptIDs}
-	var selected []string
-	for _, item := range b.Preview.Items {
-		if b.Selected[item.AttemptID] {
-			selected = append(selected, item.AttemptID)
-		}
-	}
-	partial := len(selected) < len(b.Preview.Items)
-	if partial {
-		next.AttemptIDs = selected
-	}
 	if f.filtersOpen {
 		ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
 			if uiButtonSmall(c, m.Text("batchTransient"), btnSecondary).Disabled(b.Busy).Clicked() {
@@ -118,10 +108,10 @@ func (m *Model) batchFilters(c *ui.Context, b batchRetryState) bool {
 				next.ErrorType = f.cause
 				c.Invalidate()
 			}
-			if uiButtonSmall(c, m.Text("batchPreview"), btnSecondary).Disabled(b.Busy || invalid || (partial && len(selected) == 0)).Clicked() {
-				m.runBatchPreview(next)
-			}
 		})
+	}
+	if uiButtonSmall(c, m.Text("batchPreview"), btnSecondary).Disabled(b.Busy || invalid).Clicked() {
+		m.runBatchPreview(next)
 	}
 	if next.ErrorType == "github_transient" && (f.filtersOpen || b.Filter.ErrorType == "github_transient") {
 		ui.Text(c, m.Text("batchLegacy")).FontSize(12).TextColor(colors.TextMuted)
@@ -284,11 +274,7 @@ func (m *Model) batchSelection(c *ui.Context, b batchRetryState, visible []engin
 	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
 		if ready == 0 && verify > 0 {
 			if uiButtonSmall(c, m.Text("batchCheckAgain"), btnSecondary).Disabled(!editable).Clicked() {
-				filter := b.Filter
-				if selected != len(ids) {
-					filter.AttemptIDs = selectedIDs
-				}
-				m.runBatchPreview(filter)
+				m.runBatchPreview(b.Filter)
 			}
 		}
 		key := "batchConfirm"

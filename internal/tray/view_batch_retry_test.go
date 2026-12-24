@@ -325,8 +325,8 @@ func TestBatchRetryReasonsAndPartialReceipt(t *testing.T) {
 			if !ok || !button.Disabled || !v.HasText(m.Text("batchLegacy")) || !v.HasText(m.Text("batchCause")+": github_transient") {
 				t.Fatalf("skips-only preview %v", v.Texts())
 			}
-			if v.HasText(m.Text("batchPreview")) {
-				t.Fatal("advanced filters should be collapsed by default")
+			if !v.HasText(m.Text("batchPreview")) {
+				t.Fatal("collapsed filters should keep preview recovery visible")
 			}
 			if err := v.Click(m.Text("batchAdvancedFilters")); err != nil {
 				t.Fatal(err)
