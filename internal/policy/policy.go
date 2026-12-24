@@ -88,6 +88,7 @@ const (
 	ErrClassProviderTransient ErrorClass = "provider_transient"
 	ErrClassProviderQuota     ErrorClass = "provider_quota"
 	ErrClassGitHubTransient   ErrorClass = "github_transient"
+	ErrClassIncompleteRetry   ErrorClass = "incomplete_retry"
 	ErrClassProviderRejected  ErrorClass = "provider_rejected"
 	ErrClassTimeout           ErrorClass = "timeout"
 	ErrClassUnverified        ErrorClass = "pr_unverified"
@@ -839,11 +840,11 @@ func ClassifyError(err error) ErrorClass {
 	var incompleteErr *review.IncompleteRetryableError
 	if errors.As(err, &incompleteErr) {
 		if incompleteErr.Cause != nil {
-			if c := ClassifyError(incompleteErr.Cause); c == ErrClassProviderQuota || Transient(c) {
+			if c := ClassifyError(incompleteErr.Cause); c != ErrClassInternal {
 				return c
 			}
 		}
-		return ErrClassProviderTransient
+		return ErrClassIncompleteRetry
 	}
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) {
@@ -927,7 +928,7 @@ func TooLargeDetail(text, lang string) (string, bool) {
 }
 
 func Transient(c ErrorClass) bool {
-	return c == ErrClassProviderTransient || c == ErrClassGitHubTransient
+	return c == ErrClassProviderTransient || c == ErrClassGitHubTransient || c == ErrClassIncompleteRetry
 }
 
 func TripsBreaker(c ErrorClass) bool {

@@ -368,6 +368,7 @@ var stringTable = map[string]map[string]string{
 		"errClass_pr_unverified":      "审查时未能核实 PR 状态。",
 		"errClass_provider_transient": "模型服务暂时不可用（网络或限流），通常重试即可。",
 		"errClass_github_transient":   "GitHub 暂时不可用或限流，通常重试即可。",
+		"errClass_incomplete_retry":   "部分审查方向未完成，系统将自动通过检查点重试。",
 		"errClass_provider_rejected":  "模型服务拒绝了请求，常见原因是 API Key、模型名或额度有误。",
 		"errClass_timeout":            "审查超过了时间上限，没有产出意见。可以重试，或调长时限、换更轻的强度。",
 		"errClass_refused":            "当前无法执行该审查请求（例如 PR 已关闭、无仓库权限或参数无效）。",

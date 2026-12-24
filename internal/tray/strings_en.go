@@ -362,6 +362,7 @@ var stringsEN = map[string]string{
 	"errClass_pr_unverified":      "Could not verify the PR state during review.",
 	"errClass_provider_transient": "The model service is temporarily unavailable (network or rate limit); retrying usually works.",
 	"errClass_github_transient":   "GitHub is temporarily unavailable or rate limited; retrying usually works.",
+	"errClass_incomplete_retry":   "Some review directions did not finish; Margo will automatically retry via checkpoint.",
 	"errClass_provider_rejected":  "The model service rejected the request; the API key, model name, or quota is often the cause.",
 	"errClass_timeout":            "The review exceeded its time limit and produced no findings. Retry, lengthen the timeout, or use a lighter intensity.",
 	"errClass_refused":            "This review request cannot run (for example, the PR is closed, repository access is blocked, or options are invalid).",

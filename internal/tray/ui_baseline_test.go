@@ -358,7 +358,7 @@ func TestUIBaselineFixtures(t *testing.T) {
 		wide := baselineSizes[0]
 
 		// Default page is Overview: read-only status summary without publish/discard controls.
-		ov := baselineFrame(t, m, "zh", "overview", wide, func(v *ui.Tester) bool { return v.HasText(m.Text("ovRecentTitle")) })
+		ov := baselineFrame(t, m, "zh", "overview", wide, func(v *ui.Tester) bool { return v.HasText(m.Text("ovRecentRuns")) })
 		if ov.HasText(m.Text("draftPreviewPublish")) || ov.HasText(m.Text("discardDraft")) {
 			t.Fatalf("overview exposed publish/discard controls: %q", ov.Texts())
 		}
@@ -499,7 +499,7 @@ func TestUIBaselineFixtures(t *testing.T) {
 		for _, dark := range []bool{false, true} {
 			var got palette
 			v := ui.NewTesterWith(func(c *ui.Context) { m.View(c); got = pal(c) }, wide.w, wide.h, ui.TesterOptions{Dark: dark})
-			baselineSettle(t, m, v, func(v *ui.Tester) bool { return v.HasText(m.Text("ovRecentTitle")) })
+			baselineSettle(t, m, v, func(v *ui.Tester) bool { return v.HasText(m.Text("ovRecentRuns")) })
 			palettes = append(palettes, got)
 			texts = append(texts, v.Texts())
 			name := "light"

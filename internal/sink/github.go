@@ -259,6 +259,17 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 		}
 		needsDecision = true
 	}
+	if !needsDecision {
+		for _, item := range d.Excluded {
+			if item.Reason.BlocksApproval() {
+				needsDecision = true
+				break
+			}
+		}
+	}
+	if !needsDecision && d.Assessment == nil && len(d.Findings) == 0 && len(d.Rechecks) == 0 && hasSensitiveExclusion(d.Excluded) {
+		needsDecision = true
+	}
 	if needsDecision {
 		verdict = VerdictNeedsDecision
 	}

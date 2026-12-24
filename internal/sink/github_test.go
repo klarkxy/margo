@@ -572,9 +572,9 @@ func TestVerdictRules(t *testing.T) {
 		{name: "info security only", draft: store.Draft{Findings: []finding.Finding{infoSec}}, expect: VerdictApproved},
 		{name: "zero findings", draft: store.Draft{}, expect: VerdictApproved},
 		{name: "incomplete directions dropped cleanly", draft: store.Draft{IncompleteDirections: []string{"1. data flow"}}, expect: VerdictApproved},
-		{name: "size limit exclusion does not leak into verdict", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "big.go", Reason: "size limit"}}}, expect: VerdictApproved},
-		{name: "agent failed exclusion does not leak into verdict", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "x.go", Reason: "agent failed"}}}, expect: VerdictApproved},
-		{name: "sensitive path only exclusion without assessment", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: ".env", Reason: "sensitive path"}}}, expect: VerdictApproved},
+		{name: "size limit exclusion forces needs-decision", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "big.go", Reason: "size limit"}}}, expect: VerdictNeedsDecision},
+		{name: "agent failed exclusion forces needs-decision", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "x.go", Reason: "agent failed"}}}, expect: VerdictNeedsDecision},
+		{name: "sensitive path only exclusion without assessment", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: ".env", Reason: "sensitive path"}}}, expect: VerdictNeedsDecision},
 		{name: "sensitive path alongside approved assessment", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: ".env.example", Reason: "sensitive path"}}, Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved}}, expect: VerdictApproved},
 		{name: "lockfile exclusion only", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "go.sum", Reason: "lockfile"}}}, expect: VerdictApproved},
 		{name: "binary and generated exclusions only", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "a.bin", Reason: "binary"}, {Path: "gen.go", Reason: "generated"}}}, expect: VerdictApproved},
@@ -648,8 +648,8 @@ func TestVerdictUsesTypedReasonsFromPersistedDraft(t *testing.T) {
 		if item.Reason != want {
 			t.Errorf("persisted reason = %q, want %q", item.Reason, want)
 		}
-		if got := Verdict(store.Draft{Excluded: []store.DraftExcluded{item}}, nil); got != VerdictApproved {
-			t.Errorf("verdict for %s = %q, want %q", item.Reason, got, VerdictApproved)
+		if got := Verdict(store.Draft{Excluded: []store.DraftExcluded{item}}, nil); got != VerdictNeedsDecision {
+			t.Errorf("verdict for %s = %q, want %q", item.Reason, got, VerdictNeedsDecision)
 		}
 	}
 }

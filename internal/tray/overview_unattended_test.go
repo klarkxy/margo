@@ -140,15 +140,87 @@ func TestRunsPageIsStrictlyReadOnly(t *testing.T) {
 		status:   api.Status{Health: &api.DaemonHealth{Readiness: api.DaemonReady}},
 		attempts: []engine.AttemptView{failed},
 		prs:      []engine.PRView{pr},
+		liveSnap: api.LiveSnapshot{
+			PRs: []api.LivePR{{PR: "o/r#6", Title: "Active review", AttemptID: "a-run", Stage: "directions", StartedAt: now.Add(-10 * time.Second)}},
+		},
 	})
 	m.navigate(navRuns)
 	m.openJob(failed)
 	v := ui.NewTester(m.View, 1180, 760)
 	v.Frame()
-	for _, forbidden := range []string{m.Text("customLinkToggle"), m.Text("batchRetry"), m.Text("jobRetryOriginal"), m.Text("jobRerunCurrent"), m.Text("draftPreviewPublish"), m.Text("discardDraft")} {
-		if v.HasText(forbidden) {
-			t.Fatalf("runs page rendered interactive/interrupting button %q: %q", forbidden, v.Texts())
+	for _, forbidden := range []string{m.Text("customLinkToggle"), m.Text("batchRetry"), m.Text("jobRetryOriginal"), m.Text("jobRerunCurrent"), m.Text("draftPreviewPublish"), m.Text("discardDraft"), m.Text("retry"), m.Text("cancel")} {
+		if _, ok := v.AccessByRole(ui.RoleButton, forbidden); ok {
+			t.Fatalf("runs job detail rendered interactive button %q: %q", forbidden, v.Texts())
 		}
+	}
+
+	// Runs PR detail hero must also be read-only (no retry or cancel buttons).
+	m.openRunsPRDetails("o/r", 5)
+	v.Frame()
+	for _, forbidden := range []string{m.Text("retry"), m.Text("cancel"), m.Text("draftPreviewPublish"), m.Text("discardDraft")} {
+		if _, ok := v.AccessByRole(ui.RoleButton, forbidden); ok {
+			t.Fatalf("runs PR detail rendered interactive button %q: %q", forbidden, v.Texts())
+		}
+	}
+
+	// Runs Live tab must also omit cancel controls.
+	m.JumpToLiveRuns()
+	v.Frame()
+	if _, ok := v.AccessByRole(ui.RoleButton, m.Text("cancel")); ok {
+		t.Fatalf("runs live tab rendered cancel button: %q", v.Texts())
+	}
+}
+
+func TestOverviewKPICardsAndActiveRowNavigation(t *testing.T) {
+	now := time.Now()
+	running := testRunningAttempt("a-run", "o/r", 11)
+	running.StartedAt = now.Add(-20 * time.Second)
+	pr := testPRView("o/r", 11)
+	pr.Title = "Active PR"
+	pr.Running = &running
+	pr.Current = &engine.RunStatus{State: "running", Latest: &running}
+
+	st := api.Status{
+		Health:   &api.DaemonHealth{Readiness: api.DaemonReady},
+		Attempts: map[string]int{state.OutcomeSucceeded: 4, state.OutcomeFailed: 1},
+	}
+	st.Watch.DayTokens = 5000
+	st.Watch.DayTokenLimit = 100000
+
+	m := newOverviewFixture(t, &fakeClient{
+		status:   st,
+		attempts: []engine.AttemptView{running},
+		prs:      []engine.PRView{pr},
+	})
+
+	// Leave a stale Runs filter before returning to Overview.
+	m.navigate(navRuns)
+	m.queueFilter = queueFilterFailed
+	m.SetActivePage(PageWorkbench)
+
+	v := ui.NewTester(m.View, 1180, 760)
+	v.Frame()
+	// Token card preserves its token limit subtitle instead of being overwritten by attempt totals.
+	if !v.HasText("5.0K / 100.0K") {
+		t.Fatalf("token KPI card lost token limit subtitle: %q", v.Texts())
+	}
+	// Clicking an active row resets stale queueFilter so job detail renders instead of placeholder.
+	if err := v.Click("Active PR"); err != nil {
+		t.Fatalf("failed clicking active row on overview: %v", err)
+	}
+	v.Frame()
+	if m.ActivePage() != PageRuns || m.queueFilter != queueFilterAll || m.selectedAttempt.ID != running.ID {
+		t.Fatalf("active row click state: page=%d filter=%d attempt=%q", m.ActivePage(), m.queueFilter, m.selectedAttempt.ID)
+	}
+
+	// Clicking the Running KPI card navigates to Runs Live.
+	m.SetActivePage(PageWorkbench)
+	v.Frame()
+	if err := v.Click(m.Text("ovRunningTitle")); err != nil {
+		t.Fatalf("running KPI card is not clickable: %v", err)
+	}
+	if m.ActivePage() != PageRuns || m.runsTab != runsLive {
+		t.Fatalf("running KPI click landed on page=%d tab=%d", m.ActivePage(), m.runsTab)
 	}
 }
 

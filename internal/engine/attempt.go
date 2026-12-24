@@ -228,10 +228,6 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			outcome = state.OutcomeTimedOut
 			errClass = policy.ErrClassTimeout
 			errText = fmt.Sprintf("job timed out after %s", e.settings.JobTimeout)
-		case errors.Is(result.Err, context.Canceled):
-			outcome = state.OutcomeInterrupted
-			errClass = policy.ErrClassCanceled
-			errText = llm.SanitizeErrorText(result.Err.Error())
 		default:
 			outcome = state.OutcomeFailed
 			errClass = policy.ClassifyError(result.Err)
@@ -240,7 +236,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	current := ra.version == e.pullVersion(key) && ra.cause == ""
 	verifiedClosed := current && ((result.ClosedPR != nil && result.ClosedPR.State == "closed" && result.ClosedPR.Matches(key.Owner, key.Repo, key.Number)) ||
-		(errClass == policy.ErrClassRefused && strings.Contains(errText, "only open PRs can be reviewed")))
+		(!result.PRUnverified && errClass == policy.ErrClassRefused && strings.Contains(errText, "is closed; only open PRs can be reviewed")))
 	if (outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut) && !verifiedClosed &&
 		(result.PRUnverified || result.ClosedPR != nil || (errClass == policy.ErrClassRefused && needsVerification(errText))) {
 		errClass = policy.ErrClassUnverified

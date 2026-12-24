@@ -397,6 +397,10 @@ func TestUIShellStatusWarningsAndServiceActions(t *testing.T) {
 		if err := failed.Click(m3.Text("startService")); err != nil {
 			t.Fatalf("failed start has no retry entry: %v", err)
 		}
+		deadline = time.Now().Add(time.Second)
+		for retries.Load() == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
 		if retries.Load() != 1 {
 			t.Fatalf("retry entry invoked %d times", retries.Load())
 		}

@@ -205,20 +205,29 @@ func (m *Model) overviewSystemAlerts(c *ui.Context, status api.Status, cfgSnap a
 func (m *Model) overviewKPIRow(c *ui.Context, status api.Status, running, prLimit, queued, workerActive, workerLimit int, online bool) {
 	pal := pal(c)
 	card := func(key, title, value, sub string, meterRatio float32, showMeter bool, onClick func()) {
-		box := ui.Column(c).Key("ov-kpi:" + key).Grow(1).Basis(0).MinWidth(200).Padding(14, 16, 14, 16).Gap(6).
-			Draw(func(p *ui.Painter, r ui.Rect) { drawPanel(p, r, pal.Surface, pal.Border) })
+		var box ui.Element
 		if onClick != nil {
-			box = box.Cursor(ui.CursorPointer)
+			box = ui.ButtonBase(c).Key("ov-kpi:"+key).Grow(1).Basis(0).MinWidth(200).Padding(14, 16, 14, 16).Cursor(ui.CursorPointer)
+		} else {
+			box = ui.Column(c).Key("ov-kpi:"+key).Grow(1).Basis(0).MinWidth(200).Padding(14, 16, 14, 16)
 		}
-		box.Children(func() {
-			ui.Text(c, title).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
-			ui.Text(c, value).FontSize(22).Bold().TextColor(pal.Text).NoWrap()
-			if showMeter {
-				uiMeter(c, meterRatio, 180, 4).FillWidth()
+		box.Draw(func(p *ui.Painter, r ui.Rect) {
+			bg := pal.Surface
+			if onClick != nil && box.Hovered() {
+				bg = pal.SurfaceHover
 			}
-			if sub != "" {
-				ui.Text(c, sub).FontSize(12).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
-			}
+			drawPanel(p, r, bg, pal.Border)
+		}).Children(func() {
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				ui.Text(c, title).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
+				ui.Text(c, value).FontSize(22).Bold().TextColor(pal.Text).NoWrap()
+				if showMeter {
+					uiMeter(c, meterRatio, 180, 4).FillWidth()
+				}
+				if sub != "" {
+					ui.Text(c, sub).FontSize(12).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
+				}
+			})
 		})
 		if onClick != nil && box.Clicked() {
 			onClick()
@@ -253,11 +262,6 @@ func (m *Model) overviewKPIRow(c *ui.Context, status api.Status, running, prLimi
 	if status.Watch.DayTokenLimit > 0 {
 		tokSub = fmt.Sprintf("%s / %s", formatTokens(int(status.Watch.DayTokens)), formatTokens(int(status.Watch.DayTokenLimit)))
 	}
-	succeeded := status.Attempts["succeeded"]
-	failed := status.Attempts["failed"]
-	if succeeded > 0 || failed > 0 {
-		tokSub = fmt.Sprintf(m.Text("ovAttemptsSummary"), succeeded, failed)
-	}
 
 	ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.Stretch).Children(func() {
 		card("running", m.Text("ovRunningTitle"), runningVal, runningSub, 0, false, func() { m.JumpToLiveRuns() })
@@ -286,12 +290,13 @@ func (m *Model) overviewActiveSection(c *ui.Context, prs []engine.PRView) {
 	if len(active) == 0 {
 		return
 	}
+	totalActive := len(active)
 	if len(active) > 6 {
 		active = active[:6]
 	}
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			uiSectionHeader(c, m.Text("ovActiveRuns"), fmt.Sprint(len(active)))
+			uiSectionHeader(c, m.Text("ovActiveRuns"), fmt.Sprint(totalActive))
 			ui.Spacer(c)
 			if uiButtonSmall(c, m.Text("ovViewAllRuns"), btnQuiet).Clicked() {
 				m.JumpToLiveRuns()
@@ -308,6 +313,7 @@ func (m *Model) overviewActiveSection(c *ui.Context, prs []engine.PRView) {
 					open := func() {
 						m.navigate(navRuns)
 						m.runsTab = runsQueue
+						m.queueFilter = queueFilterAll
 						if latest := queueLatest(view); latest != nil {
 							m.openJob(*latest)
 						} else {

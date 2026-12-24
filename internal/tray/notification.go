@@ -55,6 +55,7 @@ func (m *Model) OpenNotification(ctx context.Context, event Event) {
 	m.mu.Lock()
 	m.SelectedRepo, m.SelectedNumber = pending.repo, number
 	m.activePage, m.runsTab = PageRuns, runsQueue
+	m.compactDetail = true
 	m.notification = pending
 	m.mu.Unlock()
 

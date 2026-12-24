@@ -347,8 +347,7 @@ func (e *Engine) markObsoleteDraftStale(draftID, reason string) {
 		return
 	}
 	switch reason {
-	case ReasonHeadChanged, string(policy.ReasonClosed), ReasonRepoMoved,
-		ReasonAccountUnverified, ReasonAccountChanged, ReasonCanceledHead, string(policy.ReasonDraftPR):
+	case ReasonHeadChanged, string(policy.ReasonClosed), ReasonRepoMoved, ReasonCanceledHead:
 	default:
 		return
 	}

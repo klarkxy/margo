@@ -92,7 +92,7 @@ func TestWorkbenchShots04DetailStates(t *testing.T) {
 	m = t04ShotFixture(t, []store.Draft{zero}, nil)
 	m.JumpToPR("klarkxy/margo", 155)
 	render("review-zero-findings", m, 1180, 760, false, func(v *ui.Tester) bool {
-		return v.HasText(m.Text("noIssuesFound"))
+		return v.HasText(zero.Assessment.Summary)
 	})
 
 	local := t04ShotDraft("t04-shot-local", 156, "feat: keep investigate findings local", &finding.Assessment{

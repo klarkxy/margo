@@ -362,6 +362,7 @@ var stringsJA = map[string]string{
 	"errClass_pr_unverified":      "レビュー時に PR の状態を確認できませんでした。",
 	"errClass_provider_transient": "モデルサービスが一時的に利用できません（ネットワークまたはレート制限）。通常は再試行で解決します。",
 	"errClass_github_transient":   "GitHub が一時的に利用できないかレート制限中です。通常は再試行で解決します。",
+	"errClass_incomplete_retry":   "一部のレビュー方向が完了しませんでした。チェックポイントから自動的に再試行します。",
 	"errClass_provider_rejected":  "モデルサービスがリクエストを拒否しました。API キー、モデル名、またはクォータの誤りがよくある原因です。",
 	"errClass_timeout":            "レビューが時間上限を超え、指摘を生成できませんでした。再試行するか、制限時間を延ばすか、より軽い強度にしてください。",
 	"errClass_refused":            "このレビュー要求を実行できません（PR がクローズ済み、権限不足、または設定が無効です）。",

@@ -134,7 +134,7 @@ func (m *Model) configChangeObject(key string) string {
 		return m.Text("cfgObjectModel")
 	case "effort", "plan", "intensity", "timeout", "idle_timeout", "max_lines":
 		return m.Text("cfgObjectReview")
-	case "concurrency", "worker_concurrency", "watch.interval", "watch.debounce", "watch.job_timeout",
+	case "concurrency", "worker_concurrency", "watch.interval", "watch.debounce", "watch.job_timeout", "watch.max_retries",
 		"watch.limits.per_hour", "watch.limits.per_day", "watch.limits.tokens_per_day", "watch.wait_for_checks":
 		return m.Text("subPolling")
 	case "inline_min_severity", "watch.auto_post":

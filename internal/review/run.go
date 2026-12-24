@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -783,6 +784,9 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		// Once retries are exhausted, drop directions that still failed or hit
 		// budget/turn limits instead of mixing truncated output into the review.
 		if outcome.err != nil || isTruncatedStop(outcome.stats) {
+			if outcome.err == nil && outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
+				result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
+			}
 			continue
 		}
 		for _, c := range outcome.candidates {
@@ -1437,8 +1441,14 @@ func runDirectionReviewersWithCheckpoint(
 			}
 			reports[i].Findings = len(found)
 			outcomes[i].candidates = found
-			if persistCheckpoints && !isTruncatedStop(res.Stats) {
-				cp.recordReviewerDone(cpKey, name, found, nil, reports[i])
+			if persistCheckpoints {
+				if isTruncatedStop(res.Stats) {
+					// Clear the wrap-up turn checkpoint so the next retry starts this
+					// direction fresh instead of resuming with a stale StopReason.
+					cp.clearInProgressAgent(name)
+				} else {
+					cp.recordReviewerDone(cpKey, name, found, nil, reports[i])
+				}
 			}
 		}()
 		if i == firstLiveDir && afterFirstGate != nil {

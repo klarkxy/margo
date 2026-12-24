@@ -174,14 +174,17 @@ func (m *Model) previousReceipt(c *ui.Context, current PRItem) {
 	})
 }
 
-func (m *Model) explanationBlock(c *ui.Context, ex explanation, view engine.PRView, repo string, number int, isError, omitReviewNow bool) {
+func (m *Model) explanationBlock(c *ui.Context, ex explanation, view engine.PRView, repo string, number int, isError, readOnly bool) {
 	pal := pal(c)
 	primary, secondary := m.visibleSuggestions(ex, view)
-	if omitReviewNow {
-		if primary == suggestReviewNow {
+	if readOnly {
+		isWrite := func(s suggestion) bool {
+			return s == suggestReviewNow || s == suggestRetry || s == suggestResume
+		}
+		if isWrite(primary) {
 			primary, secondary = secondary, suggestNone
 		}
-		if secondary == suggestReviewNow {
+		if isWrite(secondary) {
 			secondary = suggestNone
 		}
 	}
@@ -367,7 +370,7 @@ func (m *Model) attemptList(c *ui.Context, item PRItem) {
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		for _, attempt := range item.Attempts {
 			attempt := attempt
-			m.attemptRow(c, attempt, true, false)
+			m.attemptRow(c, attempt, false, false)
 		}
 	})
 }

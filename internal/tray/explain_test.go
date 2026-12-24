@@ -86,6 +86,7 @@ func TestExplanationTablesCoverPolicyStatesInAllLanguages(t *testing.T) {
 	}{
 		{policy.ErrClassProviderTransient, "模型服务暂时不可用（网络或限流），通常重试即可。"},
 		{policy.ErrClassGitHubTransient, "GitHub 暂时不可用或限流，通常重试即可。"},
+		{policy.ErrClassIncompleteRetry, "部分审查方向未完成，系统将自动通过检查点重试。"},
 		{policy.ErrClassProviderRejected, "模型服务拒绝了请求，常见原因是 API Key、模型名或额度有误。"},
 		{policy.ErrClassTimeout, "审查超过了时间上限，没有产出意见。可以重试，或调长时限、换更轻的强度。"},
 		{policy.ErrClassUnverified, "审查时未能核实 PR 状态。"},
@@ -174,15 +175,15 @@ func TestExplainAttemptErrorFallsBackFromOutcome(t *testing.T) {
 func TestHeroExplanationsUseValidActions(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
 
-	t.Run("relevant error offers retry", func(t *testing.T) {
+	t.Run("relevant error explains failure without retry button", func(t *testing.T) {
 		view := errorPRView("o/r", 7, "err-1")
 		item := PRItem{Repo: "o/r", Number: 7, View: view, Badge: BadgeError}
 		tt := ui.NewTester(func(c *ui.Context) { m.heroPRCard(c, item) }, 900, 360)
 		if !tt.HasText(m.Text("errClass_internal")) {
 			t.Fatalf("hero does not explain the error: %q", tt.Texts())
 		}
-		if _, ok := tt.AccessByRole(ui.RoleButton, m.Text("retry")); !ok {
-			t.Error("relevant error does not offer retry")
+		if _, ok := tt.AccessByRole(ui.RoleButton, m.Text("retry")); ok {
+			t.Error("read-only hero should not offer retry button")
 		}
 	})
 
