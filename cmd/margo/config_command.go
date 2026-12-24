@@ -59,8 +59,8 @@ func readRawConfig() ([]byte, error) {
 func runConfigValidate(args []string) int {
 	fs := flag.NewFlagSet("config validate", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", false, "json output")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := parseCLIFlags(fs, args); err != nil {
+		return flagExitCode(err)
 	}
 	if fs.NArg() != 0 {
 		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", fs.Arg(0))
@@ -153,8 +153,8 @@ func runConfigExplain(args []string) int {
 	intensity := fs.String("intensity", "", "intensity override")
 	plan := fs.String("plan", "", "plan override")
 	jsonOut := fs.Bool("json", false, "json output")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := parseCLIFlags(fs, args); err != nil {
+		return flagExitCode(err)
 	}
 	if fs.NArg() != 0 {
 		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", fs.Arg(0))
@@ -264,7 +264,7 @@ func runConfigLimitsIO(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(fs.Output(), "usage: margo config limits [--per-hour N] [--per-day N] [--tokens-per-day N|0|unlimited] [--json]")
 	}
 	valueFlags := map[string]bool{"per-hour": true, "per-day": true, "tokens-per-day": true}
-	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {
+	if err := parseCLIFlags(fs, interspersedFlagArgs(args, valueFlags)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 0 {
