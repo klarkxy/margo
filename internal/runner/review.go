@@ -256,7 +256,6 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				Effort:             effort,
 				Language:           lang,
 				Plan:               opts.Plan,
-				MaxGroups:          store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
 				Pool:               pool,
 				Priority:           opts.Priority,
 				Live:               opts.Live,

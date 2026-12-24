@@ -146,19 +146,6 @@ func NewManifestBuilder(mode string) *ManifestBuilder {
 	}
 }
 
-// SetMode updates the recorded execution mode before Finalize (e.g. when survey
-// mode falls back to groups mode).
-func (b *ManifestBuilder) SetMode(mode string) {
-	if b == nil {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.frozen && strings.TrimSpace(mode) != "" {
-		b.mode = strings.TrimSpace(mode)
-	}
-}
-
 // SetSensitivePaths registers additional repository paths known to be sensitive
 // so they are never admitted into the selected set, excluded set, or summaries.
 // Any already-registered matching file or exclusion is purged immediately.
@@ -364,22 +351,6 @@ func (b *ManifestBuilder) SealDirections() error {
 	return nil
 }
 
-// ClearDirections discards tentative fallback directions when survey mode falls
-// back to groups mode. The sealed file denominator remains untouched.
-func (b *ManifestBuilder) ClearDirections() error {
-	if b == nil {
-		return errNilManifest
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.frozen {
-		return errManifestFrozen
-	}
-	clear(b.directions)
-	b.directionsSealed = false
-	return nil
-}
-
 // SetRunFailure records a run-level stop cause (such as caller cancellation or
 // a fatal invariant error). Its presence forces Status to CoverageFailed while
 // leaving already-completed outcomes intact. First recorded cause wins.
@@ -512,11 +483,6 @@ func (b *ManifestBuilder) transitionFile(filePath string, to itemState, class st
 // mark a file completed merely because an unfinished group emitted findings.
 func (b *ManifestBuilder) MarkCompleted(filePath string) error {
 	return b.transitionFile(filePath, itemCompleted, "", "")
-}
-
-// MarkReused marks a selected file as reused from a completed checkpoint.
-func (b *ManifestBuilder) MarkReused(filePath string) error {
-	return b.transitionFile(filePath, itemReused, "", "")
 }
 
 // MarkFailed marks a selected file as failed with a typed FailureClass.

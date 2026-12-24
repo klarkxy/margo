@@ -158,16 +158,6 @@ func NewMetricsCollector(init RunMetricsInit) *MetricsCollector {
 	}
 }
 
-// SetMode updates the effective review mode (e.g. "survey", "recheck").
-func (c *MetricsCollector) SetMode(mode string) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.init.Mode = mode
-	c.mu.Unlock()
-}
-
 // RecordFailoverWait accumulates wall time spent waiting on model failover.
 func (c *MetricsCollector) RecordFailoverWait(d time.Duration) {
 	if c == nil || d <= 0 {

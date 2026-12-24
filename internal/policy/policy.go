@@ -929,40 +929,6 @@ const (
 	MaxRateLimitCooldown     = 10 * time.Minute
 )
 
-// RateLimitRetryAfter reports whether err (or any error in a wrapped/joined
-// error tree) is an LLM HTTP 429 rate-limit response and returns the longest
-// parsed Retry-After duration found.
-func RateLimitRetryAfter(err error) (time.Duration, bool) {
-	var (
-		found   bool
-		longest time.Duration
-		walk    func(error)
-	)
-	walk = func(e error) {
-		if e == nil {
-			return
-		}
-		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests && !httpErr.IsQuotaExhausted() {
-			found = true
-			if httpErr.RetryAfter > longest {
-				longest = httpErr.RetryAfter
-			}
-			return
-		}
-		if multi, ok := e.(interface{ Unwrap() []error }); ok {
-			for _, child := range multi.Unwrap() {
-				walk(child)
-			}
-			return
-		}
-		if single, ok := e.(interface{ Unwrap() error }); ok {
-			walk(single.Unwrap())
-		}
-	}
-	walk(err)
-	return longest, found
-}
-
 type Breaker struct {
 	Threshold         int
 	Window            time.Duration

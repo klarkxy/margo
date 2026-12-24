@@ -37,7 +37,6 @@ type Options struct {
 	Language                 string
 	Plan                     string
 	Concurrency              int
-	MaxGroups                int // Deprecated: retained for config/API compatibility, ignored.
 	Pool                     *WorkerPool
 	Priority                 bool
 	Live                     *LiveTracker
