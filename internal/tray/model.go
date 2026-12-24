@@ -567,6 +567,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.usageRangeUnsupported = false
 	}
 	metricsRange := normalizeUsageRange(m.usageRange)
+	if fetchDetails || serviceChanged {
+		m.metricsReqSeq++
+	}
 	metricsSeq := m.metricsReqSeq
 	fetchLive := m.windowVisible && (m.activePage == PageRuns || m.activePage == PageTelemetry) && !m.liveUnsupported
 	m.mu.Unlock()

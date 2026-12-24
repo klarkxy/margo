@@ -332,19 +332,19 @@ func TestTelemetryUsageScopeRangesAndBounds(t *testing.T) {
 
 func TestTelemetryRangeSwitchErrorsAndLegacyFallback(t *testing.T) {
 	allMetrics := api.Metrics{
-		Range:      api.MetricsRangeAll,
-		TotalJobs:  10,
-		DoneJobs:   9,
-		ErrorJobs:  1,
-		UsageJobs:  10,
-		Usage:      llm.Usage{UncachedInput: 10000, Output: 2000},
+		Range:     api.MetricsRangeAll,
+		TotalJobs: 10,
+		DoneJobs:  9,
+		ErrorJobs: 1,
+		UsageJobs: 10,
+		Usage:     llm.Usage{UncachedInput: 10000, Output: 2000},
 	}
 	todayMetrics := api.Metrics{
-		Range:      api.MetricsRangeToday,
-		TotalJobs:  2,
-		DoneJobs:   2,
-		UsageJobs:  2,
-		Usage:      llm.Usage{UncachedInput: 1000, Output: 200},
+		Range:     api.MetricsRangeToday,
+		TotalJobs: 2,
+		DoneJobs:  2,
+		UsageJobs: 2,
+		Usage:     llm.Usage{UncachedInput: 1000, Output: 200},
 	}
 	f := &fakeClient{
 		status:  api.Status{Language: "en"},
@@ -425,5 +425,86 @@ func TestTelemetryRangeSwitchErrorsAndLegacyFallback(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(view.Texts(), " "), "Scope: all 10 attempts") {
 		t.Fatalf("legacy daemon should label scope as all-time: %q", view.Texts())
+	}
+}
+
+type blockingRangeClient struct {
+	*fakeClient
+	started chan struct{}
+	release chan struct{}
+	first   bool
+}
+
+func (c *blockingRangeClient) MetricsRange(ctx context.Context, window string) (api.Metrics, error) {
+	c.mu.Lock()
+	isFirst := !c.first && window == api.MetricsRangeToday
+	if isFirst {
+		c.first = true
+	}
+	c.mu.Unlock()
+	if isFirst {
+		close(c.started)
+		<-c.release
+		return api.Metrics{}, errors.New("stale async range timeout")
+	}
+	return c.fakeClient.MetricsRange(ctx, window)
+}
+
+func TestTelemetryOlderSameRangeAsyncDoesNotOverwriteNewerRefresh(t *testing.T) {
+	todayMetrics := api.Metrics{
+		Range:     api.MetricsRangeToday,
+		TotalJobs: 3,
+		DoneJobs:  3,
+		UsageJobs: 3,
+		Usage:     llm.Usage{UncachedInput: 1500, Output: 500},
+	}
+	client := &blockingRangeClient{
+		fakeClient: &fakeClient{
+			status:  api.Status{Language: "en"},
+			metrics: api.Metrics{Range: api.MetricsRangeAll, TotalJobs: 10},
+			metricsByRange: map[string]api.Metrics{
+				api.MetricsRangeToday: todayMetrics,
+			},
+		},
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	m := NewModel(client)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+	done := make(chan struct{}, 4)
+	m.Redraw = func() {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+
+	// Start slow async range switch to today.
+	m.SetUsageRange(api.MetricsRangeToday)
+	<-client.started
+
+	// Periodic Refresh for the same range ("today") completes first with fresh metrics.
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatalf("periodic refresh: %v", err)
+	}
+	snap := m.usageMetricsSnapshot()
+	if snap.loadedRange != api.MetricsRangeToday || snap.metrics.TotalJobs != 3 || snap.freshness.err != nil {
+		t.Fatalf("after periodic refresh: %+v", snap)
+	}
+
+	// Now release the older in-flight async request which returns an error.
+	close(client.release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stale async request to finish")
+	}
+
+	snap = m.usageMetricsSnapshot()
+	if snap.loadedRange != api.MetricsRangeToday || snap.metrics.TotalJobs != 3 || snap.freshness.err != nil {
+		t.Fatalf("stale async response overwrote newer refresh: %+v", snap)
 	}
 }

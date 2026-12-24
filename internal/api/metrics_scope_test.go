@@ -212,6 +212,8 @@ func TestBuildMetricsForWindowSlicing(t *testing.T) {
 		mk("a-30d", "o/30d", "m-30d", state.OutcomeSucceeded, time.Date(2026, 11, 28, 10, 0, 0, 0, loc), time.Date(2026, 11, 28, 10, 1, 0, 0, loc), 3200),
 		// Nov 1 (53 days ago: only in all)
 		mk("a-old", "o/old", "m-old", state.OutcomeSucceeded, time.Date(2026, 11, 1, 10, 0, 0, 0, loc), time.Date(2026, 11, 1, 10, 1, 0, 0, loc), 6400),
+		// Finished after until (excluded from bounded ranges, included in all)
+		mk("a-future", "o/future", "m-future", state.OutcomeSucceeded, now.Add(time.Second), now.Add(2*time.Second), 12800),
 	}
 	doctor := []store.DoctorResult{{Provider: "p", Model: "m", SystemOK: true, ToolsOK: true, CacheOK: true}}
 
@@ -227,7 +229,7 @@ func TestBuildMetricsForWindowSlicing(t *testing.T) {
 		{MetricsRange7d, 6, 1560, true},
 		{MetricsRangeMonth, 7, 3160, true},
 		{MetricsRange30d, 8, 6360, true},
-		{MetricsRangeAll, 9, 12760, false},
+		{MetricsRangeAll, 10, 25560, false},
 	}
 
 	for _, tc := range cases {

@@ -209,16 +209,23 @@ func attemptMetricTime(a engine.AttemptView) time.Time {
 	return a.StartedAt
 }
 
-func filterAttemptsSince(attempts []engine.AttemptView, since time.Time) []engine.AttemptView {
-	if since.IsZero() {
+func filterAttemptsInWindow(attempts []engine.AttemptView, since, until time.Time) []engine.AttemptView {
+	if since.IsZero() && until.IsZero() {
 		return attempts
 	}
 	filtered := make([]engine.AttemptView, 0, len(attempts))
 	for _, a := range attempts {
 		ts := attemptMetricTime(a)
-		if !ts.IsZero() && !ts.Before(since) {
-			filtered = append(filtered, a)
+		if ts.IsZero() {
+			continue
 		}
+		if !since.IsZero() && ts.Before(since) {
+			continue
+		}
+		if !until.IsZero() && ts.After(until) {
+			continue
+		}
+		filtered = append(filtered, a)
 	}
 	return filtered
 }
@@ -231,7 +238,7 @@ func buildMetricsForWindow(attempts []engine.AttemptView, snap *engine.Snapshot,
 	if rangeName == "" {
 		rangeName = MetricsRangeAll
 	}
-	attempts = filterAttemptsSince(attempts, since)
+	attempts = filterAttemptsInWindow(attempts, since, until)
 	m := Metrics{
 		Range:  rangeName,
 		Doctor: make([]store.DoctorResult, len(doctor)),
