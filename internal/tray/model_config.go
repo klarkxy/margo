@@ -1266,6 +1266,16 @@ func findingPostableCount(findings []finding.Finding) int {
 	return total
 }
 
+func findingApprovalConflictCount(findings []finding.Finding) int {
+	total := 0
+	for _, f := range findings {
+		if isPostableKind(f.Kind) && !f.Severity.Below(finding.SeverityWarning) {
+			total++
+		}
+	}
+	return total
+}
+
 func (f configForm) repoWatchConfig() store.WatchConfig {
 	owners, _, _ := parseWatchOwners(f.WatchOwners)
 	return store.WatchConfig{Owners: owners}
