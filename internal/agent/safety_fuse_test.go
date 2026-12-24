@@ -263,3 +263,57 @@ func TestWindowSafetyFuseBoundsMaxTokensWhenTimeNearWinsStopReason(t *testing.T)
 		t.Fatalf("expected medium 70-token tool results to fall back to %q, got %+v", trimmedToolResultOmitted, lastMsg.Parts)
 	}
 }
+
+func TestWindowSafetyFuseCompactsManyTinyToolCallsBelowHardWindow(t *testing.T) {
+	tinyOut := strings.Repeat("a", 64) // 16 tokens each (<= trimmedToolResultMinTokens)
+	tool := testTool{name: "grep", schema: `{"type":"object"}`, out: tinyOut}
+
+	const numCalls = 120
+	events := []llm.Event{
+		{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 500, Output: 50}},
+	}
+	for i := 0; i < numCalls; i++ {
+		events = append(events,
+			llm.Event{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: i, ID: "c" + strings.Repeat("0", 4) + string(rune('a'+i%26)), Name: "grep"}},
+			llm.Event{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: i, Args: `{}`}},
+			llm.Event{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: i}},
+		)
+	}
+	events = append(events, llm.Event{Kind: llm.EventDone, StopReason: "tool_use"})
+	finalTurn := []llm.Event{
+		{Kind: llm.EventTextDelta, Text: `{"findings":[]}`},
+		{Kind: llm.EventDone, StopReason: "end_turn"},
+	}
+
+	streamer := &fakeStreamer{responses: [][]llm.Event{events, finalTurn}}
+	cfg := RunConfig{
+		Model:         "fake",
+		System:        "sys",
+		Tools:         []Tool{tool},
+		MaxTurns:      10,
+		ContextWindow: 2000,
+	}
+	res, err := Run(context.Background(), streamer, cfg, []llm.Part{
+		{Kind: llm.PartText, Text: "L1", Cache: true},
+		{Kind: llm.PartText, Text: "task"},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !res.Stats.LimitReminderFired || len(streamer.requests) != 2 {
+		t.Fatalf("expected safety fuse wrap-up on turn 2, got stats=%+v reqs=%d", res.Stats, len(streamer.requests))
+	}
+	req2 := streamer.requests[1]
+	est2 := EstimatePromptTokens(cfg.System, req2.Tools, req2.Messages)
+	if est2+req2.MaxTokens >= cfg.ContextWindow {
+		t.Fatalf("turn 2 prompt (%d) + MaxTokens (%d) = %d >= window (%d)", est2, req2.MaxTokens, est2+req2.MaxTokens, cfg.ContextWindow)
+	}
+	if req2.Messages[0].Parts[0].Text != "L1" {
+		t.Fatalf("frozen prefix mutated: %+v", req2.Messages[0])
+	}
+	for i := 1; i < len(req2.Messages); i++ {
+		if req2.Messages[i-1].Role == req2.Messages[i].Role {
+			t.Fatalf("duplicate consecutive role %q at index %d", req2.Messages[i].Role, i)
+		}
+	}
+}

@@ -464,10 +464,16 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		if contextNear {
 			contextFuseActive = true
-			maxIn := maxInputBudget(effectiveSafetyContextWindow(cfg.ContextWindow))
+			win := effectiveSafetyContextWindow(cfg.ContextWindow)
+			maxIn := maxInputBudget(win)
 			reminderOverhead := EstimateTextTokens(limitReminderText)
-			if estNextTokens+reminderOverhead+64 > maxIn {
-				trimToolResultsForWrapUp(messages, frozenEnd, estNextTokens+reminderOverhead+64-maxIn)
+			saved := 0
+			if need := estNextTokens + reminderOverhead + 64 - maxIn; need > 0 {
+				saved = trimToolResultsForWrapUp(messages, frozenEnd, need)
+			}
+			hardInputCap := win - wrapUpMaxTokens(win) - 32
+			if remaining := estNextTokens - saved + reminderOverhead - hardInputCap; remaining > 0 {
+				compactTailForWrapUp(&messages, frozenEnd, remaining)
 			}
 		}
 		if !limitReminderUsed && limitReason != StopReasonNone {

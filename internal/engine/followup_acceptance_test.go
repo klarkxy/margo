@@ -436,6 +436,10 @@ func TestFollowupAcceptanceMultiBotRestart(t *testing.T) {
 	var restartedPhase atomic.Bool
 
 	llmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
 		n := llmCalls.Add(1)
 		if !restartedPhase.Load() {
 			if n == 1 {
@@ -912,6 +916,10 @@ func TestFollowupAcceptanceFourScenariosMetrics(t *testing.T) {
 
 		var llmMu sync.Mutex
 		llmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
 			turn := atomic.AddInt32(&m.modelCalls, 1)
 			resp := sseScriptedResponse{
 				toolCallID:   "call-read-lock",
@@ -1101,6 +1109,10 @@ func TestFollowupAcceptanceFourScenariosMetrics(t *testing.T) {
 		var sawComment37 atomic.Bool
 		var llmMu sync.Mutex
 		llmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
 			var payload map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&payload)
 			rawPayload, _ := json.Marshal(payload)
