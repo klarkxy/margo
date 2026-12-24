@@ -8,7 +8,6 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -51,6 +50,12 @@ func SortFindings(findings []finding.Finding) {
 }
 
 func AssessmentTerminal(a *finding.Assessment) string {
+	return ReportLanguage("").AssessmentTerminal(a)
+}
+
+func (l ReportLanguage) AssessmentTerminal(a *finding.Assessment) string {
+	labels := labelsFor(string(l))
+	summaryLabel := l.Text("Summary", "摘要", "概要")
 	if a == nil {
 		return ""
 	}
@@ -62,11 +67,11 @@ func AssessmentTerminal(a *finding.Assessment) string {
 	}
 	var b strings.Builder
 	if verdict != "" {
-		fmt.Fprintf(&b, "Direction verdict: %s\n", verdict)
+		fmt.Fprintf(&b, "%s: %s\n", l.directionVerdictLabel(), l.verdict(verdict))
 	}
 	if summary != "" {
 		if strings.Contains(summary, "\n") {
-			b.WriteString("Summary:\n")
+			fmt.Fprintf(&b, "%s:\n", summaryLabel)
 			for _, line := range strings.Split(summary, "\n") {
 				if line == "" {
 					b.WriteByte('\n')
@@ -75,11 +80,11 @@ func AssessmentTerminal(a *finding.Assessment) string {
 				fmt.Fprintf(&b, "  %s\n", line)
 			}
 		} else {
-			fmt.Fprintf(&b, "Summary: %s\n", summary)
+			fmt.Fprintf(&b, "%s: %s\n", summaryLabel, summary)
 		}
 	}
 	if direction != "" {
-		b.WriteString("Direction assessment:\n")
+		fmt.Fprintf(&b, "%s:\n", labels.directionAssessment)
 		for _, line := range strings.Split(direction, "\n") {
 			if line == "" {
 				b.WriteByte('\n')
@@ -92,10 +97,15 @@ func AssessmentTerminal(a *finding.Assessment) string {
 }
 
 func Terminal(findings []finding.Finding, verbose bool, incompleteDirections ...string) string {
+	return ReportLanguage("").Terminal(findings, verbose, incompleteDirections...)
+}
+
+func (l ReportLanguage) Terminal(findings []finding.Finding, verbose bool, incompleteDirections ...string) string {
+	labels := labelsFor(string(l))
 	SortFindings(findings)
 	var b strings.Builder
 	if len(findings) == 0 {
-		b.WriteString("No findings.\n")
+		fmt.Fprintln(&b, l.noFindings())
 	} else {
 		for _, f := range findings {
 			fmt.Fprintf(&b, "[%s/%s] %s:%d", f.Kind, f.Severity, f.Path, f.StartLine)
@@ -106,20 +116,20 @@ func Terminal(findings []finding.Finding, verbose bool, incompleteDirections ...
 			fmt.Fprintf(&b, "  %s\n", f.Scenario)
 			if verbose {
 				for _, ev := range f.Evidence {
-					fmt.Fprintf(&b, "  evidence: %s:%d-%d %s\n", ev.Path, ev.StartLine, ev.EndLine, ev.Note)
+					fmt.Fprintf(&b, "  %s: %s:%d-%d %s\n", l.Text("evidence", labels.evidence, labels.evidence), ev.Path, ev.StartLine, ev.EndLine, ev.Note)
 				}
 				if f.Example != "" {
-					fmt.Fprintf(&b, "  example: %s\n", f.Example)
+					fmt.Fprintf(&b, "  %s: %s\n", l.Text("example", labels.example, labels.example), f.Example)
 				}
 				if f.Fix != "" {
-					fmt.Fprintf(&b, "  fix: %s\n", f.Fix)
+					fmt.Fprintf(&b, "  %s: %s\n", l.Text("fix", labels.fix, labels.fix), f.Fix)
 				}
-				fmt.Fprintf(&b, "  inline: %v\n", f.Inline)
+				fmt.Fprintf(&b, "%s: %v\n", l.Text("  inline", "  行内意见", "  インライン指摘"), f.Inline)
 			}
 		}
 	}
 	if len(incompleteDirections) > 0 {
-		b.WriteString("Incomplete directions:\n")
+		fmt.Fprintf(&b, "%s:\n", labels.incompleteDirections)
 		for _, direction := range incompleteDirections {
 			fmt.Fprintf(&b, "- %s\n", direction)
 		}
@@ -127,18 +137,18 @@ func Terminal(findings []finding.Finding, verbose bool, incompleteDirections ...
 	return b.String()
 }
 
-func coverageCountsText(cov *store.CoverageSummary) string {
-	parts := []string{fmt.Sprintf("%d/%d files", cov.ReviewedFiles(), cov.SelectedFiles)}
+func coverageCountsText(cov *store.CoverageSummary, labels reportLabels, includeReusedDirections bool) string {
+	parts := []string{fmt.Sprintf(labels.coverageFilesFormat, cov.ReviewedFiles(), cov.SelectedFiles)}
 	if cov.ReusedFiles > 0 {
-		parts = append(parts, fmt.Sprintf("%d reused", cov.ReusedFiles))
+		parts = append(parts, fmt.Sprintf(labels.coverageReusedFormat, cov.ReusedFiles))
 	}
 	if cov.SkippedFiles > 0 {
-		parts = append(parts, fmt.Sprintf("%d skipped", cov.SkippedFiles))
+		parts = append(parts, fmt.Sprintf(labels.coverageSkippedFormat, cov.SkippedFiles))
 	}
 	if cov.SelectedDirections > 0 {
-		dirPart := fmt.Sprintf("%d/%d directions", cov.ReviewedDirections(), cov.SelectedDirections)
-		if cov.ReusedDirections > 0 {
-			dirPart += fmt.Sprintf(" (%d reused)", cov.ReusedDirections)
+		dirPart := fmt.Sprintf(labels.coverageDirsFormat, cov.ReviewedDirections(), cov.SelectedDirections)
+		if includeReusedDirections && cov.ReusedDirections > 0 {
+			dirPart += fmt.Sprintf(" ("+labels.coverageReusedFormat+")", cov.ReusedDirections)
 		}
 		parts = append(parts, dirPart)
 	}
@@ -202,22 +212,27 @@ func filterExcludedAgainstCoverage(excluded []ExcludedFile, cov *store.CoverageS
 }
 
 func CoverageTerminal(cov *store.CoverageSummary) string {
+	return ReportLanguage("").CoverageTerminal(cov)
+}
+
+func (l ReportLanguage) CoverageTerminal(cov *store.CoverageSummary) string {
 	if cov == nil {
 		return ""
 	}
 	cov = cov.Sanitized()
+	labels := labelsFor(string(l))
 	var b strings.Builder
-	fmt.Fprintf(&b, "Coverage: %s (%s)\n", cov.Status, coverageCountsText(cov))
+	fmt.Fprintf(&b, "%s: %s (%s)\n", labels.coverage, l.coverageStatus(cov.Status), coverageCountsText(cov, labels, true))
 	if cov.RunFailure != nil {
 		if cov.RunFailure.Reason != "" {
-			fmt.Fprintf(&b, "Run failure (%s): %s\n", cov.RunFailure.Classification, cov.RunFailure.Reason)
+			fmt.Fprintf(&b, "%s (%s): %s\n", labels.runFailure, cov.RunFailure.Classification, cov.RunFailure.Reason)
 		} else {
-			fmt.Fprintf(&b, "Run failure: %s\n", cov.RunFailure.Classification)
+			fmt.Fprintf(&b, "%s: %s\n", labels.runFailure, cov.RunFailure.Classification)
 		}
 	}
 	if len(cov.UnreviewedFiles) > 0 {
 		reasons := unreviewedReasonByPath(cov)
-		b.WriteString("Unreviewed files:\n")
+		fmt.Fprintf(&b, "%s:\n", labels.unreviewedFiles)
 		for _, p := range cov.UnreviewedFiles {
 			if reason := reasons[p]; reason != "" {
 				fmt.Fprintf(&b, "- %s (%s)\n", p, reason)
@@ -227,7 +242,7 @@ func CoverageTerminal(cov *store.CoverageSummary) string {
 		}
 	}
 	if len(cov.IncompleteDirections) > 0 {
-		b.WriteString("Incomplete directions:\n")
+		fmt.Fprintf(&b, "%s:\n", labels.incompleteDirections)
 		for _, d := range cov.IncompleteDirections {
 			fmt.Fprintf(&b, "- %s\n", d)
 		}
@@ -236,31 +251,36 @@ func CoverageTerminal(cov *store.CoverageSummary) string {
 }
 
 func Markdown(findings []finding.Finding, meta Metadata) string {
+	return ReportLanguage("").Markdown(findings, meta)
+}
+
+func (l ReportLanguage) Markdown(findings []finding.Finding, meta Metadata) string {
+	labels := labelsFor(string(l))
 	SortFindings(findings)
 	var b strings.Builder
-	b.WriteString("# Margo review\n\n")
-	fmt.Fprintf(&b, "Model: `%s`  \n", meta.Model)
+	fmt.Fprintf(&b, "# %s\n\n", l.Text("Margo review", "Margo 审查报告", "Margo レビュー"))
+	fmt.Fprintf(&b, "%s: `%s`  \n", l.Text("Model", "模型", "モデル"), meta.Model)
 	if meta.Assessment != nil && strings.TrimSpace(meta.Assessment.Verdict) != "" {
-		fmt.Fprintf(&b, "Direction verdict: `%s`  \n", strings.ToLower(strings.TrimSpace(meta.Assessment.Verdict)))
+		fmt.Fprintf(&b, "%s: `%s`  \n", l.directionVerdictLabel(), l.verdict(strings.ToLower(strings.TrimSpace(meta.Assessment.Verdict))))
 	}
 	var cov *store.CoverageSummary
 	if meta.Coverage != nil {
 		cov = meta.Coverage.Sanitized()
-		fmt.Fprintf(&b, "Coverage: `%s` (%s)  \n", cov.Status, coverageCountsText(cov))
+		fmt.Fprintf(&b, "%s: `%s` (%s)  \n", labels.coverage, l.coverageStatus(cov.Status), coverageCountsText(cov, labels, true))
 	}
 	if meta.LiveInput {
-		fmt.Fprintf(&b, "\n%s\n", source.LiveInputNotice)
+		fmt.Fprintf(&b, "\n%s\n", l.LiveInputNotice())
 	}
 	if meta.Assessment != nil {
 		if summary := SanitizeAssessmentSummary(meta.Assessment.Summary); summary != "" {
 			fmt.Fprintf(&b, "\n%s\n", summary)
 		}
 		if direction := SanitizeAssessmentDirection(meta.Assessment.Direction); direction != "" {
-			fmt.Fprintf(&b, "\n## Direction assessment\n\n%s\n", direction)
+			fmt.Fprintf(&b, "\n## %s\n\n%s\n", labels.directionAssessment, direction)
 		}
 	}
 	if len(findings) == 0 {
-		b.WriteString("\nNo findings.\n")
+		fmt.Fprintf(&b, "\n%s\n", l.noFindings())
 	} else {
 		for _, f := range findings {
 			fmt.Fprintf(&b, "\n## [%s/%s] %s\n\n", f.Kind, f.Severity, f.Title)
@@ -271,32 +291,32 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 			b.WriteString("`\n\n")
 			fmt.Fprintf(&b, "%s\n", f.Scenario)
 			if len(f.Evidence) > 0 {
-				b.WriteString("\nEvidence:\n")
+				fmt.Fprintf(&b, "\n%s:\n", labels.evidence)
 				for _, ev := range f.Evidence {
 					fmt.Fprintf(&b, "- `%s:%d-%d` %s\n", ev.Path, ev.StartLine, ev.EndLine, ev.Note)
 				}
 			}
 			if f.Example != "" {
-				fmt.Fprintf(&b, "\nExample: %s\n", f.Example)
+				fmt.Fprintf(&b, "\n%s: %s\n", labels.example, f.Example)
 			}
 			if f.Fix != "" {
-				fmt.Fprintf(&b, "\nFix: %s\n", f.Fix)
+				fmt.Fprintf(&b, "\n%s: %s\n", labels.fix, f.Fix)
 			}
 		}
 	}
 	if cov != nil && (cov.IsIncomplete() || len(cov.UnreviewedFiles) > 0 || cov.RunFailure != nil) {
-		b.WriteString("\n## Coverage\n\n")
-		fmt.Fprintf(&b, "Status: `%s` (%s)\n", cov.Status, coverageCountsText(cov))
+		fmt.Fprintf(&b, "\n## %s\n\n", labels.coverage)
+		fmt.Fprintf(&b, "%s: `%s` (%s)\n", l.Text("Status", "状态", "状態"), l.coverageStatus(cov.Status), coverageCountsText(cov, labels, true))
 		if cov.RunFailure != nil {
 			if cov.RunFailure.Reason != "" {
-				fmt.Fprintf(&b, "\nRun failure (`%s`): %s\n", cov.RunFailure.Classification, cov.RunFailure.Reason)
+				fmt.Fprintf(&b, "\n%s (`%s`): %s\n", labels.runFailure, cov.RunFailure.Classification, cov.RunFailure.Reason)
 			} else {
-				fmt.Fprintf(&b, "\nRun failure: `%s`\n", cov.RunFailure.Classification)
+				fmt.Fprintf(&b, "\n%s: `%s`\n", labels.runFailure, cov.RunFailure.Classification)
 			}
 		}
 		if len(cov.UnreviewedFiles) > 0 {
 			reasons := unreviewedReasonByPath(cov)
-			b.WriteString("\nUnreviewed files:\n\n")
+			fmt.Fprintf(&b, "\n%s:\n\n", labels.unreviewedFiles)
 			for _, p := range cov.UnreviewedFiles {
 				if reason := reasons[p]; reason != "" {
 					fmt.Fprintf(&b, "- `%s` (`%s`)\n", p, reason)
@@ -308,23 +328,23 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 	}
 	incompleteDirs := mergedIncompleteDirections(meta.IncompleteDirections, cov)
 	if len(incompleteDirs) > 0 {
-		b.WriteString("\n## Incomplete directions\n\n")
+		fmt.Fprintf(&b, "\n## %s\n\n", labels.incompleteDirections)
 		for _, d := range incompleteDirs {
 			fmt.Fprintf(&b, "- %s\n", d)
 		}
 	}
 	if len(meta.Warnings) > 0 {
-		b.WriteString("\n## Warnings\n\n")
+		fmt.Fprintf(&b, "\n## %s\n\n", labels.warnings)
 		for _, w := range meta.Warnings {
 			fmt.Fprintf(&b, "- %s\n", w)
 		}
 	}
 	excluded := filterExcludedAgainstCoverage(meta.Excluded, cov)
 	if len(excluded) > 0 {
-		b.WriteString("\n## Not reviewed\n\n")
+		fmt.Fprintf(&b, "\n## %s\n\n", l.NotReviewed())
 		for _, f := range excluded {
 			if f.Reason == diff.ExclusionAgentFailed {
-				fmt.Fprintf(&b, "Not reviewed (agent failed): `%s`\n", f.Path)
+				fmt.Fprintf(&b, "%s: `%s`\n", l.AgentFailedExclusion(), f.Path)
 			} else {
 				fmt.Fprintf(&b, "- `%s`: %s\n", f.Path, f.Reason)
 			}
