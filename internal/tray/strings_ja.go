@@ -43,7 +43,7 @@ var stringsJA = map[string]string{
 	"discovery_not_applicable":     "未スキャン",
 	"discovery_blocked":            "アクセス拒否",
 	"discovery_rate_limited":       "レート制限",
-	"discovery_cooldown":            "サービス冷却中・後で再試行",
+	"discovery_cooldown":           "サービス冷却中・後で再試行",
 	"discovery_wait":               "待機中",
 	"discovery_run":                "実行準備完了",
 	"discovery_idle":               "予定なし",

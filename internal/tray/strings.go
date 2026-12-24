@@ -49,7 +49,7 @@ var stringTable = map[string]map[string]string{
 		"discovery_not_applicable":     "未扫描",
 		"discovery_blocked":            "访问受阻",
 		"discovery_rate_limited":       "已限流",
-		"discovery_cooldown":            "服务暂时冷却，稍后重试",
+		"discovery_cooldown":           "服务暂时冷却，稍后重试",
 		"discovery_wait":               "等待",
 		"discovery_run":                "准备执行",
 		"discovery_idle":               "无计划任务",
