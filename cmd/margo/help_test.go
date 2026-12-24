@@ -112,6 +112,7 @@ func TestCLIHelpInvalidTopicsAndFlagBoundaries(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"review", "--", "--help"}, {"pr", "invalid-ref", "--model", "-h"},
+		{"review", "extra", "--help"}, {"config", "explain", "extra", "--help"},
 		{"review", "--model", "--help", "not-a-positional"},
 		{"config", "explain", "--model=-h", "extra"}, {"jobs", "--", "--help"},
 	} {
@@ -199,5 +200,42 @@ func TestCLIReviewHelpOptionsMatchParsers(t *testing.T) {
 				t.Errorf("%s help flags %v; want parser flags %v\n%s", path, got, want, output)
 			}
 		})
+	}
+}
+
+func TestCLIReviewHelpEnglishLayerFSDescriptions(t *testing.T) {
+	t.Setenv("MARGO_UI_LANG", "en")
+	out := captureCLIHelp(t, "review", "--help")
+	for _, name := range []string{"fs", "layerfs-project", "layerfs-branch", "layerfs-root"} {
+		want := helpFlagText[name][helpEnglish]
+		if want == "" || !strings.Contains(out, want) {
+			t.Errorf("English --%s description missing: %q\n%s", name, want, out)
+		}
+	}
+}
+
+func TestParseCLIFlagsHelpPositionalBoundary(t *testing.T) {
+	t.Setenv("MARGO_UI_LANG", "en")
+	for _, positional := range []string{"extra", "-", ""} {
+		for _, help := range []string{"--help", "-h"} {
+			for _, interspersed := range []bool{false, true} {
+				fs := flag.NewFlagSet("config explain", flag.ContinueOnError)
+				var out strings.Builder
+				fs.SetOutput(&out)
+				fs.String("repo", "", "repository")
+				args := []string{"--repo", "owner/repo", positional, help}
+				if interspersed {
+					args = interspersedFlagArgs(args, map[string]bool{"repo": true})
+				}
+				err := parseCLIFlags(fs, args)
+				if interspersed {
+					if err != flag.ErrHelp || !strings.Contains(out.String(), "Examples:") {
+						t.Errorf("interspersed %q => %v, %q", args, err, out.String())
+					}
+				} else if err != nil || out.Len() != 0 || !slices.Equal(fs.Args(), []string{positional, help}) {
+					t.Errorf("ordinary %q => %v, %q, remaining %q", args, err, out.String(), fs.Args())
+				}
+			}
+		}
 	}
 }

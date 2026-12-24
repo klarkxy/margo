@@ -111,14 +111,12 @@ func printCommandHelp(w io.Writer, lang helpLanguage, path string, fs *flag.Flag
 				}
 				spec += " " + metavar
 			}
-			if lang != helpEnglish || usage == "" {
-				localized, ok := helpFlagText[path+"/"+f.Name]
-				if !ok {
-					localized = helpFlagText[f.Name]
-				}
-				if localized[lang] != "" {
-					usage = localized[lang]
-				}
+			localized, ok := helpFlagText[path+"/"+f.Name]
+			if !ok {
+				localized = helpFlagText[f.Name]
+			}
+			if localized[lang] != "" {
+				usage = localized[lang]
 			}
 			if f.DefValue != "" && f.DefValue != "false" && f.DefValue != "0" {
 				label := helpText{"default", "默认值", "既定値"}
@@ -137,7 +135,8 @@ func printCommandHelp(w io.Writer, lang helpLanguage, path string, fs *flag.Flag
 
 func isHelpFlag(arg string) bool { return arg == "--help" || arg == "-h" }
 
-// hasHelpFlag skips values and stops at the flag terminator. Do not parse user
+// hasHelpFlag skips values and stops at the flag terminator or first positional
+// argument when a FlagSet is supplied. Do not parse user
 // values merely to display help: a flag's parser can have side effects.
 func hasHelpFlag(args []string, fs *flag.FlagSet) bool {
 	for i := 0; i < len(args); i++ {
@@ -148,7 +147,13 @@ func hasHelpFlag(args []string, fs *flag.FlagSet) bool {
 		if isHelpFlag(arg) {
 			return true
 		}
-		if fs == nil || len(arg) < 2 || arg[0] != '-' {
+		if len(arg) < 2 || arg[0] != '-' {
+			if fs != nil {
+				break
+			}
+			continue
+		}
+		if fs == nil {
 			continue
 		}
 		name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
@@ -236,9 +241,20 @@ func dispatchCLIHelp(args []string, w io.Writer) (int, bool) {
 			return helpTopicError(w, cliHelpLanguage(), path+" "+rest[0]), true
 		}
 	}
-	if fs := reviewHelpFlags(path); fs != nil && hasHelpFlag(rest, fs) {
-		printCommandHelp(w, cliHelpLanguage(), path, fs)
-		return 0, true
+	if fs := reviewHelpFlags(path); fs != nil {
+		if path == "pr" {
+			valueFlags := map[string]bool{}
+			fs.VisitAll(func(f *flag.Flag) {
+				if value, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !value.IsBoolFlag() {
+					valueFlags[f.Name] = true
+				}
+			})
+			rest = interspersedFlagArgs(rest, valueFlags)
+		}
+		if hasHelpFlag(rest, fs) {
+			printCommandHelp(w, cliHelpLanguage(), path, fs)
+			return 0, true
+		}
 	}
 	if overviewHasNoFlags(path) && hasHelpFlag(rest, nil) {
 		printCommandHelp(w, cliHelpLanguage(), path, nil)
@@ -289,10 +305,10 @@ var helpFlagText = map[string]helpText{
 	"md":                       {"Write Markdown.", "以 Markdown 格式输出。", "Markdown 形式で出力します。"},
 	"v":                        {"Show verbose output.", "输出详细信息。", "詳細を出力します。"},
 	"fresh":                    {"Start from scratch instead of resuming a saved checkpoint.", "忽略已保存的检查点，从头开始。", "保存済みチェックポイントを使わず、最初から実行します。"},
-	"fs":                       {"", "文件系统后端：local、git-tree、layerfs 或 layerfs-strict。", "ファイルシステムのバックエンド: local、git-tree、layerfs、layerfs-strict。"},
+	"fs":                       {"Filesystem backend: local, git-tree, layerfs, or layerfs-strict.", "文件系统后端：local、git-tree、layerfs 或 layerfs-strict。", "ファイルシステムのバックエンド: local、git-tree、layerfs、layerfs-strict。"},
 	"base":                     {"Base revision; without --head compare the working tree against merge-base(REV, HEAD).", "基准版本；省略 --head 时，将工作区与 merge-base(REV, HEAD) 比较。", "基準リビジョン。--head を省くと作業ツリーを merge-base(REV, HEAD) と比較します。"},
 	"head":                     {"Head revision for reviewing committed changes only; requires --base.", "仅审查已提交变更的目标版本；须指定 --base。", "コミット済みの変更のみをレビューする対象リビジョン。--base が必要です。"},
-	"layerfs-project":          {"External LayerFS project.", "外部 LayerFS 项目。", "外部 LayerFS プロジェクト。"},
+	"layerfs-project":          {"External LayerFS project in STORE/PROJECT format.", "外部 LayerFS 项目。", "外部 LayerFS プロジェクト。"},
 	"layerfs-branch":           {"External LayerFS branch.", "外部 LayerFS 分支。", "外部 LayerFS ブランチ。"},
 	"layerfs-root":             {"External LayerFS home directory.", "外部 LayerFS 主目录。", "外部 LayerFS のホームディレクトリ。"},
 	"model":                    {"Model ID to use for this review.", "指定模型 ID。", "使用するモデル ID を指定します。"},

@@ -302,6 +302,19 @@ func TestOrderedRulesReviewReworkRegressions(t *testing.T) {
 		t.Fatalf("rule card missing plan/timeout badges: %s", cardText)
 	}
 
+	// Duplicate rule names still receive independent disclosure state by row.
+	cfgPT.Routes = []store.RouteConfig{{Name: "same", Model: "p/a"}, {Name: "same", Model: "p/b"}}
+	m.cfgForm = newConfigForm(cfgPT)
+	m.SetExpanded("rule-card:overrides:0", true)
+	vRules := ui.NewTester(func(c *ui.Context) {
+		m.renderRuleConditionChips(c, lightPalette, cfgPT.Routes[0], 0)
+		m.renderRuleConditionChips(c, lightPalette, cfgPT.Routes[1], 1)
+	}, 800, 240)
+	vRules.Frame()
+	if !vRules.HasText("p/a") || vRules.HasText("p/b") {
+		t.Fatalf("rule disclosure state leaked across rows: %q", vRules.Texts())
+	}
+
 	// 9. Settings PR preview distinguishes prRuleSkipped, prRoleExcluded, prAuthorExcluded, prNoRuleMatch.
 	s := prPreviewSnapshot{
 		version: "v1",
