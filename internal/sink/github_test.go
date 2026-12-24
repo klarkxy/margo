@@ -313,15 +313,15 @@ func TestDraftPreviewContainsExactBodyCommentsAndSkipped(t *testing.T) {
 	body, _, _, _ := GitHubReview(d, drop, nil)
 	preview := DraftPreview(d, drop, nil)
 	for _, part := range []string{
-		"Target: owner/repo#7 (head abcdef1)",
+		"目标 PR: owner/repo#7（提交 abcdef1）",
 		"URL: https://github.com/owner/repo/pull/7",
-		"Review body:",
-		"Inline comments:",
+		"审查正文:",
+		"行内评论:",
 		"\nx.go:10-12\n<!-- margo",
 		"\ny.go:20\n<!-- margo",
-		"Not posted:",
-		"- finvestigate: investigate [warning] x.go:40 uncertain issue\n",
-		"- fdropped: dropped",
+		"未发布:",
+		"- finvestigate: 待调查 [warning] x.go:40 uncertain issue\n",
+		"- fdropped: 已排除",
 	} {
 		if !strings.Contains(preview, part) {
 			t.Errorf("preview missing %q:\n%s", part, preview)
