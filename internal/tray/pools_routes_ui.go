@@ -287,41 +287,50 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 			pool := m.cfgForm.Pools[name]
 			ref := "@" + name
 			isDefault := strings.EqualFold(currentDefault, ref)
-			refs := m.poolReferences(ref)
 			expandKey := "pool:" + name
+			advancedKey := "pool-advanced:" + name
 			expanded := m.IsExpanded(expandKey)
-			ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Draw(func(p *ui.Painter, r ui.Rect) {
+			ui.Column(c).Key(ref).FillWidth().Padding(10, 12, 10, 12).Gap(8).Draw(func(p *ui.Painter, r ui.Rect) {
 				drawPanel(p, r, pal.SurfaceMuted, pal.Border)
 			}).Children(func() {
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-					if uiDisclosure(c, fmt.Sprintf(m.Text("poolMembersCount"), len(pool.Models)), expanded).Clicked() {
-						m.SetExpanded(expandKey, !expanded)
-					}
 					uiCodeChip(c, ref)
 					if isDefault {
 						uiBadge(c, m.Text("providerDefaultTag"), toneSuccess)
 					}
 					uiBadge(c, m.poolStrategyLabel(pool), toneNeutral)
-					if pool.Overflow {
-						uiBadge(c, m.Text("poolOverflowTag"), toneInfo)
-					}
-					if len(refs) > 0 {
-						uiBadge(c, fmt.Sprintf(m.Text("poolRefCount"), len(refs)), toneInfo)
-					} else {
-						uiBadge(c, m.Text("poolUnused"), toneNeutral)
-					}
-					ui.Spacer(c)
-					if !isDefault && uiButtonSmall(c, m.Text("poolSetDefaultBtn"), btnSecondary).Clicked() {
-						m.cfgForm.Model = ref
-						m.stageConfigEdit()
-					}
-					if uiButtonSmall(c, m.Text("cfgDelete"), btnDanger).Label(fmt.Sprintf("%s %s", m.Text("cfgDelete"), ref)).Clicked() {
-						deleteKey = name
+					if uiDisclosure(c, fmt.Sprintf(m.Text("poolMembersCount"), len(pool.Models)), expanded).Key(expandKey).FocusRing(true).Clicked() {
+						expanded = !expanded
+						m.SetExpanded(expandKey, expanded)
 					}
 				})
-				ui.Text(c, m.Text("poolStrategyHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
 				if !expanded {
+					ui.Text(c, strings.Join(pool.Models, " → ")).FontSize(12).TextColor(pal.TextMuted).MaxLines(2).Ellipsis("...")
 					return
+				}
+				strategyHint := "poolFailoverSummary"
+				if pool.EffectiveStrategy() == store.PoolStrategyRoundRobin {
+					strategyHint = "poolRoundRobinSummary"
+				}
+				ui.Text(c, m.Text(strategyHint)).FontSize(12).TextColor(pal.TextMuted).MaxLines(2)
+				advanced := m.IsExpanded(advancedKey) || strings.HasPrefix(m.focusConfigKey, "pool:"+name+":models.")
+				if uiDisclosure(c, m.Text("poolAdvanced"), advanced).Key(advancedKey).AlignSelf(ui.Start).FocusRing(true).Clicked() {
+					advanced = !advanced
+				}
+				m.SetExpanded(advancedKey, advanced)
+				if advanced {
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+						refs := m.poolReferences(ref)
+						if len(refs) > 0 {
+							uiBadge(c, fmt.Sprintf(m.Text("poolRefCount"), len(refs)), toneInfo)
+							ui.Text(c, strings.Join(refs, m.Text("poolRefSeparator"))).FontSize(12).TextColor(pal.TextMuted).MaxLines(2)
+						} else {
+							uiBadge(c, m.Text("poolUnused"), toneNeutral)
+						}
+						if uiButtonSmall(c, m.Text("cfgDelete"), btnDanger).Label(fmt.Sprintf("%s %s", m.Text("cfgDelete"), ref)).Clicked() {
+							deleteKey = name
+						}
+					})
 				}
 
 				stratIdx := 0
@@ -343,13 +352,15 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 					m.stageConfigEdit()
 				}
 
-				overflow := pool.Overflow
-				if uiSwitch(c, &overflow, m.Text("poolOverflowLabel")).Changed() {
-					pool.Overflow = overflow
-					m.cfgForm.Pools[name] = pool
-					m.stageConfigEdit()
+				if advanced {
+					overflow := pool.Overflow
+					if uiSwitch(c, &overflow, m.Text("poolOverflowLabel")).Changed() {
+						pool.Overflow = overflow
+						m.cfgForm.Pools[name] = pool
+						m.stageConfigEdit()
+					}
+					ui.Text(c, m.Text("poolOverflowHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
 				}
-				ui.Text(c, m.Text("poolOverflowHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
 
 				moveFrom, moveTo := -1, -1
 				removeMember := -1
@@ -359,7 +370,9 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
 							ui.Text(c, fmt.Sprintf("%d.", idx+1)).FontSize(12).TextColor(pal.TextMuted)
 							ui.Text(c, member).FontSize(12).TextColor(pal.Text).Grow(1).MinWidth(120).MaxLines(1).Ellipsis("...")
-							m.configInlineModelConcurrency(c, pal, name, member, "")
+							if advanced {
+								m.configInlineModelConcurrency(c, pal, name, member, "")
+							}
 							if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("poolMoveUp"), member)).Clicked() {
 								moveFrom, moveTo = idx, idx-1
 							}
@@ -413,6 +426,7 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 			} else {
 				delete(m.cfgForm.Pools, deleteKey)
 				m.SetExpanded("pool:"+deleteKey, false)
+				m.SetExpanded("pool-advanced:"+deleteKey, false)
 				m.stageConfigEdit()
 			}
 		}
@@ -442,12 +456,19 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 					}
 				})
 
-				newOverflow := m.cfgForm.NewPoolOverflow
-				if uiSwitch(c, &newOverflow, m.Text("poolOverflowLabel")).Changed() {
-					m.cfgForm.NewPoolOverflow = newOverflow
-					m.cfgEditRev++
+				advanced := m.IsExpanded("pool-advanced:new")
+				if uiDisclosure(c, m.Text("poolAdvanced"), advanced).Clicked() {
+					advanced = !advanced
+					m.SetExpanded("pool-advanced:new", advanced)
 				}
-				ui.Text(c, m.Text("poolOverflowHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+				if advanced {
+					newOverflow := m.cfgForm.NewPoolOverflow
+					if uiSwitch(c, &newOverflow, m.Text("poolOverflowLabel")).Changed() {
+						m.cfgForm.NewPoolOverflow = newOverflow
+						m.cfgEditRev++
+					}
+					ui.Text(c, m.Text("poolOverflowHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+				}
 
 				ui.Text(c, m.Text("poolMembersLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				rmDraft := -1

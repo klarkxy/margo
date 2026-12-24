@@ -107,8 +107,7 @@ func TestProviderOnboardingCredentialsAndManualModel(t *testing.T) {
 			clickOnboarding(t, view, m.Text("cfgAddApplyProvider"))
 			waitPhaseB(t, func() bool {
 				view.Frame()
-				_, err, loading := m.providerModelsSnapshot(tc.name)
-				return !m.customProvOpen && m.providerStatusReady() && !loading && err != nil
+				return !m.customProvOpen && m.providerStatusReady() && view.HasText(m.Text("providerAwaitingTest"))
 			})
 			view.Frame()
 			if !slices.Equal(f.actionOrderSnapshot(), []string{"save"}) || view.HasText(m.Text("providerAPIKey")) || view.HasText(m.Text("providerStepProtocol")) {
@@ -118,12 +117,20 @@ func TestProviderOnboardingCredentialsAndManualModel(t *testing.T) {
 			if len(cfg.Providers) != 1 || cfg.Providers[0].APIKeyEnv != tc.env || tc.source == "magpie" && !cfg.AllowLocalMagpie {
 				t.Fatal("template defaults missing")
 			}
+			clickAccessByName(t, view, m.Text("providerChooseDefault"))
+			waitPhaseB(t, func() bool {
+				view.Frame()
+				_, err, loading := m.providerModelsSnapshot(tc.name)
+				return !loading && err != nil
+			})
 			clickTestFieldPlaceholder(t, view, "model-id")
 			view.Type("manual-v1")
 			clickOnboarding(t, view, m.Text("providerSetDefaultModel"))
 			if m.cfgForm.Model != tc.name+"/manual-v1" || !m.cfgDirty || f.cfgSnapshot().Model == m.cfgForm.Model {
 				t.Fatal("manual model should be staged even when listing failed")
 			}
+			clickAccessByName(t, view, m.Text("cfgProvSec"))
+			clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
 			clickOnboarding(t, view, m.Text("probe"))
 			waitPhaseB(t, func() bool { return slices.Equal(f.probeCallsSnapshot(), []string{tc.name + "/manual-v1"}) })
 			f.mu.Lock()
@@ -302,9 +309,13 @@ func TestProviderOnboardingVisibleProtocolOverrides(t *testing.T) {
 	m, _ := phaseBFixture(t, cfg)
 	view := ui.NewTester(m.View, 1180, 1100)
 	view.Frame()
-	if m.providerDetailAdvanced || !view.HasText(m.Text("providerStepProtocol")) ||
+	if m.providerDetailAdvanced || view.HasText(m.Text("providerStepProtocol")) {
+		t.Fatal("provider protocol details should start folded")
+	}
+	clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
+	if !view.HasText(m.Text("providerStepProtocol")) ||
 		!view.HasText(fmt.Sprintf(m.Text("modelProtocolOverride"), "current")) ||
 		!view.HasText("other · "+llm.ProtocolAnthropic) || view.HasText("unrelated · "+llm.ProtocolOpenAIChat) {
-		t.Fatal("collapsed template must show its effective protocol overrides only")
+		t.Fatal("diagnostics must show this provider's protocol overrides only")
 	}
 }
