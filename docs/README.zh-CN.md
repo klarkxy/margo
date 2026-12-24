@@ -36,6 +36,10 @@ go install github.com/klarkxy/margo/cmd/margo-tray@latest
 
 在本地源码目录执行 `go build ./cmd/margo` 与 `go build ./cmd/margo-tray`（Windows 加 `-ldflags -H=windowsgui`）可构建相同程序。Linux 下运行 `margo-tray` 需要 GTK 3 与图形会话，显示托盘图标还需 `libayatana-appindicator3-1`。图形启动器不会继承终端环境变量，可通过系统凭据库（`margo providers` 或 `margo-tray`）保存密钥、设置用户级环境变量，或从已配置变量的终端启动 `margo-tray`。
 
+### Agent Skill（无托盘 CLI）
+
+如果不想安装 `margo-tray`，可以直接让 Agent 读取 [skills/margo-cli/SKILL.md](../skills/margo-cli/SKILL.md)（或通过 `npx skills add klarkxy/margo@margo-cli` 安装），由 Agent 引导完成 `margo` CLI 安装、模型与供应商配置、本地 diff/PR 审查以及无托盘 `margo serve` PR 监听服务配置。
+
 ## 配置
 
 通过 CLI 内置预设（`openai`、`anthropic`、`deepseek`、`gemini`、`openrouter`、`magpie`）或自定义网关地址即可接入模型供应商。Margo 不会把 API 密钥写入 `config.json`；可通过 `--key-stdin`（或 `margo-tray`）存入系统凭据库，或通过 `--key-env` 引用环境变量：

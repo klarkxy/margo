@@ -6,6 +6,7 @@ Index of user guides, architecture notes, offline evaluation docs, and acceptanc
 
 - [README (English)](../README.md) — installation, provider & pool setup, declarative routing, CLI usage, and LayerFS backends.
 - [README (简体中文)](README.zh-CN.md) — 安装、模型供应商与模型池配置、路由规则、CLI 使用与 LayerFS 后端说明。
+- [Margo CLI Agent Skill](../skills/margo-cli/SKILL.md) — headless CLI guide for agents covering installation, model selection, local/PR reviews, and `margo serve` setup without `margo-tray`.
 
 ## Architecture Overview
 
