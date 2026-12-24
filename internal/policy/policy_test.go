@@ -1223,4 +1223,15 @@ func TestBreakerImmediateRateLimitCooldown(t *testing.T) {
 	if !set.IsHealthy("p1/expired", lateAt) {
 		t.Fatalf("expired RetryAfterAt should not cool endpoint, OpenUntil=%v", set.OpenUntil("p1/expired", lateAt))
 	}
+
+	// Quota exhaustion 429 via RecordError must apply DefaultQuotaCooldown (20m),
+	// not the shorter 2m RateLimitCooldown.
+	quotaErr := &llm.HTTPError{
+		StatusCode: 429,
+		Body:       `{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}`,
+	}
+	set.RecordError("p1/quota", quotaErr, ClassifyError(quotaErr), at)
+	if got := set.OpenUntil("p1/quota", at); !got.Equal(at.Add(DefaultQuotaCooldown)) {
+		t.Fatalf("quota 429 RecordError OpenUntil = %v, want %v", got, at.Add(DefaultQuotaCooldown))
+	}
 }

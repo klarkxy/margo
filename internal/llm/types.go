@@ -217,7 +217,6 @@ func isQuotaExhaustedBody(body string) bool {
 		"insufficient_quota",
 		"billing_hard_limit_reached",
 		"credits_exhausted",
-		"exceeded your current quota",
 		"credits exhausted",
 		"insufficient balance",
 		"out of credits",
@@ -226,6 +225,14 @@ func isQuotaExhaustedBody(body string) bool {
 		if strings.Contains(lower, phrase) {
 			return true
 		}
+	}
+	if strings.Contains(lower, "exceeded your current quota") {
+		for _, rateHint := range []string{"per minute", "per_minute", "perminute", "requests per", "tokens per", "retry in "} {
+			if strings.Contains(lower, rateHint) {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }

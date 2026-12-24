@@ -66,10 +66,12 @@ func EstimatePromptTokens(system string, tools []llm.ToolDef, msgs []llm.Message
 	return total
 }
 
-func checkWindowSafetyFuse(contextWindow, reportedPromptTokens int, system string, tools []llm.ToolDef, msgs []llm.Message) (int, bool) {
+func checkWindowSafetyFuse(contextWindow, reportedPromptTokens int, system string, tools []llm.ToolDef, msgs []llm.Message, reportedMsgCount int) (int, bool) {
 	effective := reportedPromptTokens
 	if effective <= 0 {
 		effective = EstimatePromptTokens(system, tools, msgs)
+	} else if reportedMsgCount >= 0 && reportedMsgCount < len(msgs) {
+		effective += EstimateMessagesTokens(msgs[reportedMsgCount:])
 	}
 	return effective, contextWindow > 0 && float64(effective) >= windowSafetyFuseRatio*float64(contextWindow)
 }

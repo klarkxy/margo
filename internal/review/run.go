@@ -579,8 +579,9 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		progress("recheck")
 		startRecheck(nil, 1, true)
 	case fastPath:
-		startRecheck(nil, 2, true)
-		outcome, fail, rep, rerr := runFastPathReviewer(ctx, opts, common, reviewed, env, artifacts, cp, gate, addUsage, progress)
+		outcome, fail, rep, rerr := runFastPathReviewer(ctx, opts, common, reviewed, env, artifacts, cp, gate, addUsage, progress, func() {
+			startRecheck(nil, 2, true)
+		})
 		reviewers = []reviewerOutcome{outcome}
 		reviewerAgents = []AgentReport{rep}
 		if fail != nil {

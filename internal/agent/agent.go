@@ -256,37 +256,50 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		var onStreamEvent func(llm.Event)
 		var onStreamRetry func(error)
-		if cfg.OnLiveEvent != nil {
+		releaseFirstResp := func() {
+			if cfg.OnFirstResponse != nil {
+				fn := cfg.OnFirstResponse
+				cfg.OnFirstResponse = nil
+				fn()
+			}
+		}
+		if cfg.OnLiveEvent != nil || cfg.OnFirstResponse != nil {
 			currentTurn := turn
-			onStreamEvent = func(ev llm.Event) {
-				switch ev.Kind {
-				case llm.EventReasoningDelta:
-					delta := ev.Text
-					if ev.Reasoning != nil {
-						if ev.Reasoning.Complete {
-							break
+			if cfg.OnLiveEvent != nil {
+				onStreamEvent = func(ev llm.Event) {
+					switch ev.Kind {
+					case llm.EventReasoningDelta:
+						delta := ev.Text
+						if ev.Reasoning != nil {
+							if ev.Reasoning.Complete {
+								break
+							}
+							if ev.Reasoning.TextDelta != "" {
+								delta = ev.Reasoning.TextDelta
+							}
 						}
-						if ev.Reasoning.TextDelta != "" {
-							delta = ev.Reasoning.TextDelta
+						if delta != "" {
+							cfg.OnLiveEvent(LiveEvent{Kind: LiveEventReasoningDelta, Turn: currentTurn, Text: delta})
 						}
-					}
-					if delta != "" {
-						cfg.OnLiveEvent(LiveEvent{Kind: LiveEventReasoningDelta, Turn: currentTurn, Text: delta})
-					}
-				case llm.EventTextDelta:
-					if ev.Text != "" {
-						cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTextDelta, Turn: currentTurn, Text: ev.Text})
+					case llm.EventTextDelta:
+						if ev.Text != "" {
+							cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTextDelta, Turn: currentTurn, Text: ev.Text})
+						}
 					}
 				}
 			}
 			onStreamRetry = func(retryErr error) {
-				errText := ""
-				if retryErr != nil {
-					errText = truncateRunes(llm.SanitizeErrorText(retryErr.Error()), 160)
+				releaseFirstResp()
+				if cfg.OnLiveEvent != nil {
+					errText := ""
+					if retryErr != nil {
+						errText = truncateRunes(llm.SanitizeErrorText(retryErr.Error()), 160)
+					}
+					cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTurnRetry, Turn: currentTurn, Error: errText})
 				}
-				cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTurnRetry, Turn: currentTurn, Error: errText})
 			}
 		}
+		reqMsgCount := len(req.Messages)
 		events, retryUsage, err := callWithRetries(ctx, client, req, fireFirstResp, onStreamEvent, onStreamRetry)
 		deltaUsage.Add(retryUsage)
 		if elapsed := time.Since(reqStart); elapsed > slowest {
@@ -302,11 +315,23 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 					}
 				}
 			}
+			if cfg.Observer != nil && retryUsage.Total() > 0 {
+				cfg.Observer.OnTurn(TurnEvent{
+					Turn:           turn,
+					TTFT:           turnTTFT,
+					ActiveDuration: time.Since(reqStart),
+					Usage:          retryUsage,
+					StopReason:     stats.StopReason,
+					Timestamp:      time.Now(),
+				})
+			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
 		}
 		fireFirstResp()
 		assistant, usage, stopReason := assembleAssistant(events)
 		deltaUsage.Add(usage)
+		turnUsage := usage
+		turnUsage.Add(retryUsage)
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 		estPromptTokens := 0
 		if cfg.Observer != nil {
@@ -354,7 +379,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 						Turn:                  turn,
 						TTFT:                  turnTTFT,
 						ActiveDuration:        time.Since(reqStart),
-						Usage:                 usage,
+						Usage:                 turnUsage,
 						PromptTokens:          lastPromptTokens,
 						EstimatedPromptTokens: estPromptTokens,
 						StopReason:            stats.StopReason,
@@ -369,7 +394,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 						Turn:                  turn,
 						TTFT:                  turnTTFT,
 						ActiveDuration:        time.Since(reqStart),
-						Usage:                 usage,
+						Usage:                 turnUsage,
 						PromptTokens:          lastPromptTokens,
 						EstimatedPromptTokens: estPromptTokens,
 						StopReason:            stats.StopReason,
@@ -385,7 +410,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 					Turn:                  turn,
 					TTFT:                  turnTTFT,
 					ActiveDuration:        time.Since(reqStart),
-					Usage:                 usage,
+					Usage:                 turnUsage,
 					PromptTokens:          lastPromptTokens,
 					EstimatedPromptTokens: estPromptTokens,
 					StopReason:            stats.StopReason,
@@ -419,7 +444,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		cumAfter := cumulativeUsage()
 		tokenNear := cfg.MaxTokens > 0 && float64(cumAfter.Total()) >= 0.9*float64(cfg.MaxTokens)
 		timeNear := checkTimeNear()
-		_, contextNear := checkWindowSafetyFuse(cfg.ContextWindow, lastPromptTokens, cfg.System, req.Tools, messages)
+		_, contextNear := checkWindowSafetyFuse(cfg.ContextWindow, lastPromptTokens, cfg.System, req.Tools, messages, reqMsgCount)
 		var limitReason StopReason
 		switch {
 		case timeNear:
@@ -466,7 +491,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				TTFT:                  turnTTFT,
 				ActiveDuration:        time.Since(reqStart),
 				ToolDuration:          toolWallDur,
-				Usage:                 usage,
+				Usage:                 turnUsage,
 				PromptTokens:          lastPromptTokens,
 				EstimatedPromptTokens: estPromptTokens,
 				ToolCalls:             ExtractToolCallRecords(calls, results, toolDurations),

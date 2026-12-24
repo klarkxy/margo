@@ -136,37 +136,63 @@ func TestLaunchGateAcquiredBeforePoolSlotDoesNotHogPool(t *testing.T) {
 	}
 }
 
-func TestLaunchGateConcurrentContention(t *testing.T) {
+func TestLaunchGateBroadcastsAllWaitersOnRelease(t *testing.T) {
 	gate := newLaunchGate()
+	leaderRel, err := gate.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("leader Acquire failed: %v", err)
+	}
+
+	const siblings = 8
+	var started sync.WaitGroup
+	var woke atomic.Int32
+	allWoke := make(chan struct{})
 	var wg sync.WaitGroup
-	var mu sync.Mutex
-	inGate := 0
-	maxInGate := 0
-	for i := 0; i < 16; i++ {
+	started.Add(siblings)
+	for i := 0; i < siblings; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			started.Done()
 			rel, err := gate.Acquire(context.Background())
 			if err != nil {
-				t.Errorf("Acquire: %v", err)
+				t.Errorf("sibling Acquire: %v", err)
 				return
 			}
 			defer rel()
-			mu.Lock()
-			inGate++
-			if inGate > maxInGate {
-				maxInGate = inGate
+			if woke.Add(1) == siblings {
+				close(allWoke)
 			}
-			mu.Unlock()
-			time.Sleep(time.Millisecond)
-			mu.Lock()
-			inGate--
-			mu.Unlock()
 		}()
 	}
+	started.Wait()
+	time.Sleep(20 * time.Millisecond)
+	if got := woke.Load(); got != 0 {
+		t.Fatalf("%d siblings woke before leader released barrier", got)
+	}
+
+	// Leader release must broadcast and wake ALL siblings in parallel (not one-by-one).
+	leaderRel()
+	select {
+	case <-allWoke:
+	case <-time.After(time.Second):
+		t.Fatalf("only %d/%d siblings woke after leader released", woke.Load(), siblings)
+	}
 	wg.Wait()
-	if maxInGate != 1 {
-		t.Fatalf("max concurrent holders inside launchGate = %d, want 1", maxInGate)
+}
+
+func TestFastPathStartsRecheckAfterGateNoDeadlock(t *testing.T) {
+	input := testInput()
+	input.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
+	st := &blockingRecheckStreamer{}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := Run(ctx, Options{Input: input, Client: st, Model: "fake", Plan: "survey", Concurrency: 2})
+	if err == nil {
+		t.Fatal("expected fastpath reviewer error")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("fastpath deadlocked waiting on launchGate: %v", ctx.Err())
 	}
 }
 

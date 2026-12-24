@@ -141,3 +141,42 @@ func TestAppendInlineReminderPreservesFrozenPrefix(t *testing.T) {
 		t.Fatalf("expected assistant bridge + user reminder, got %+v", msgs)
 	}
 }
+
+func TestWindowSafetyFuseCountsNewToolOutputDeltaWithUsage(t *testing.T) {
+	largeOut := strings.Repeat("func deltaOutputLine() { return 99 }\n", 80) // ~2960 bytes -> ~740 tokens
+	tool := testTool{name: "read_file", schema: `{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}`, out: largeOut}
+
+	// Turn 1 reports prompt usage of 300 tokens (well below 90% of 1000),
+	// but the tool output returned in turn 1 adds ~740 tokens -> next prompt > 1000.
+	usageToolTurn := []llm.Event{
+		{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 300, Output: 20}},
+		{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "call-1", Name: "read_file"}},
+		{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go"}`}},
+		{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+		{Kind: llm.EventDone, StopReason: "tool_use"},
+	}
+	finalTurn := []llm.Event{
+		{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950, Output: 20}},
+		{Kind: llm.EventTextDelta, Text: `{"findings":[]}`},
+		{Kind: llm.EventDone, StopReason: "end_turn"},
+	}
+
+	streamer := &fakeStreamer{responses: [][]llm.Event{usageToolTurn, finalTurn}}
+	cfg := RunConfig{
+		Model:         "fake",
+		System:        "sys",
+		Tools:         []Tool{tool},
+		MaxTurns:      10,
+		ContextWindow: 1000,
+	}
+	res, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !res.Stats.LimitReminderFired || res.Stats.StopReason != StopReasonContextWindow {
+		t.Fatalf("expected safety fuse to fire using reported usage + new tool output delta, got %+v", res.Stats)
+	}
+	if len(streamer.requests) != 2 || streamer.requests[1].ToolChoice != llm.ToolChoiceNone {
+		t.Fatalf("expected turn 2 with ToolChoiceNone, got %d requests", len(streamer.requests))
+	}
+}

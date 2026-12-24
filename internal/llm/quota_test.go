@@ -89,6 +89,12 @@ func TestHTTPErrorQuotaExhaustedClassification(t *testing.T) {
 			wantRetry: true,
 		},
 		{
+			name:      "429 transient gemini per-minute quota stays retryable",
+			err:       &HTTPError{StatusCode: 429, Body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generate_content_free_tier_requests_per_minute. Please retry in 12s."}}`},
+			wantQuota: false,
+			wantRetry: true,
+		},
+		{
 			name:      "429 empty body",
 			err:       &HTTPError{StatusCode: 429, Body: ""},
 			wantQuota: false,

@@ -172,6 +172,7 @@ func runFastPathReviewer(
 	gate *launchGate,
 	addUsage func(string, llm.Usage),
 	progress func(string),
+	afterGate func(),
 ) (reviewerOutcome, *Failure, AgentReport, error) {
 	paths := make([]string, 0, len(files))
 	for _, f := range files {
@@ -185,6 +186,9 @@ func runFastPathReviewer(
 		files:     paths,
 	}
 	if saved, ok := cp.reviewerState(fastPathCheckpointKey); ok {
+		if afterGate != nil {
+			afterGate()
+		}
 		outcome.candidates = saved.Candidates
 		outcome.assessment = saved.Assessment
 		outcome.stats = saved.Report.Stats
@@ -220,7 +224,8 @@ func runFastPathReviewer(
 	liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, fastPathAgentName, "reviewer", fmt.Sprintf("fast (%d files)", len(paths)), opts.checkpointEndpoint())
 	defer func() { liveWorker.Finish(outcome.err) }()
 
-	// Acquire launchGate BEFORE WorkerPool slot so waiting workers never hog pool slots.
+	// Acquire launchGate BEFORE starting recheck or acquiring WorkerPool slot
+	// so FastPath deterministically leads the barrier and queued workers never hog pool slots.
 	gateStart := time.Now()
 	gateRelease, err := gate.Acquire(ctx)
 	obs.RecordQueueWait(time.Since(gateStart))
@@ -228,6 +233,9 @@ func runFastPathReviewer(
 		return fail(err)
 	}
 	defer gateRelease()
+	if afterGate != nil {
+		afterGate()
+	}
 
 	slotStart := time.Now()
 	slot, err := acquireAgentSlot(ctx, opts, cp, fastPathAgentName, priorityCritical, false)

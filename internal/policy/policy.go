@@ -942,7 +942,7 @@ func RateLimitRetryAfter(err error) (time.Duration, bool) {
 		if e == nil {
 			return
 		}
-		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests {
+		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests && !httpErr.IsQuotaExhausted() {
 			found = true
 			if httpErr.RetryAfter > longest {
 				longest = httpErr.RetryAfter
@@ -1059,7 +1059,7 @@ func rateLimitCooldownUntil(err error, at time.Time, defaultCooldown time.Durati
 		if e == nil {
 			return
 		}
-		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests {
+		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests && !httpErr.IsQuotaExhausted() {
 			found = true
 			cooldown := clampRateLimitCooldown(httpErr.RetryAfter, defaultCooldown)
 			origin := at
@@ -1181,6 +1181,10 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 	if !ok {
 		b = NewBreaker()
 		s.breakers[key] = b
+	}
+	if class == ErrClassProviderQuota {
+		b.Record(class, at)
+		return
 	}
 	if until, is429 := rateLimitCooldownUntil(err, at, b.RateLimitCooldown); is429 {
 		b.recordRateLimitUntil(at, until)
