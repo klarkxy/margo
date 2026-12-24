@@ -177,6 +177,11 @@ func (m *Model) inventoryTableHeader(c *ui.Context, pal palette) {
 	})
 }
 
+func accessMatchesInventoryRepo(access gh.RepoAccess, repo api.WatchRepo) bool {
+	key := store.RepoKey(repo.Name)
+	return key != "" && (key == store.RepoKey(access.Repo) || key == store.RepoKey(access.RenamedTo))
+}
+
 func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, access []gh.RepoAccess, split bool) {
 	inv := d.inventory
 	progress := m.refreshProgress()
@@ -194,7 +199,7 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 			var unmatched []gh.RepoAccess
 			for _, st := range access {
 				if d.err == nil && slices.ContainsFunc(inv.Repos, func(r api.WatchRepo) bool {
-					return store.RepoKey(r.Name) == store.RepoKey(st.Repo) && repoHasAccessIssue(r) &&
+					return accessMatchesInventoryRepo(st, r) && repoAccessActionable(st) &&
 						len(selectInventory([]api.WatchRepo{r}, m.inventoryFilter, m.repoQuery).rows) > 0
 				}) {
 					continue

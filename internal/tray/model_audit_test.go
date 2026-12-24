@@ -82,7 +82,7 @@ func TestModelAuditPoolAdvanced(t *testing.T) {
 	if !v.HasText("openai/a") || !v.HasText("openai/b") || !v.HasText(m.Text("poolFailoverSummary")) || v.HasText(m.Text("poolOverflowLabel")) {
 		t.Fatalf("pool summary: %q", v.Texts())
 	}
-	clickAccessByName(t, v, m.Text("poolAdvanced"))
+	clickAccessByName(t, v, m.Text("poolAdvanced")+" @daily")
 	if !v.HasText(m.Text("poolOverflowLabel")) || !v.HasText(m.Text("modelConcurrencyShort")) {
 		t.Fatalf("expanded pool diagnostics: %q", v.Texts())
 	}

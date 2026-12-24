@@ -159,7 +159,7 @@ func TestUIRulesFieldOrigins(t *testing.T) {
 		if !v.HasText(m.Text("poolFailoverSummary")) {
 			t.Fatal("expanded pool did not explain failover")
 		}
-		clickAccessByName(t, v, m.Text("poolAdvanced"))
+		clickAccessByName(t, v, m.Text("poolAdvanced")+" @daily")
 		if !v.HasText(fmt.Sprintf(m.Text("poolRefCount"), 4)) {
 			t.Fatal("advanced pool details did not show references")
 		}
@@ -213,7 +213,7 @@ func TestUIRulesFieldOrigins(t *testing.T) {
 		// An unreferenced pool can be deleted from its own advanced details.
 		clickAccessByName(t, v, fmt.Sprintf(m.Text("poolMembersCount"), 1))
 		clickAccessByName(t, v, fmt.Sprintf(m.Text("poolMembersCount"), 2))
-		clickAccessByName(t, v, m.Text("poolAdvanced"))
+		clickAccessByName(t, v, m.Text("poolAdvanced")+" @spare")
 		if !v.HasText(m.Text("poolUnused")) {
 			t.Fatal("advanced details did not mark the unreferenced pool")
 		}
@@ -635,7 +635,7 @@ func TestPoolOverflowAndModelConcurrencyUI(t *testing.T) {
 		if v.HasText(m.Text("poolOverflowLabel")) {
 			t.Fatal("overflow should start folded")
 		}
-		clickAccessByName(t, v, m.Text("poolAdvanced"))
+		clickAccessByName(t, v, m.Text("poolAdvanced")+" @daily")
 		if !v.HasText(m.Text("poolOverflowLabel")) {
 			t.Fatalf("missing overflow switch: %q", v.Texts())
 		}
