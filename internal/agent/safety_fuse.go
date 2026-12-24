@@ -15,8 +15,10 @@ const (
 	maxOutputTokenReserve        = 25_600
 	outputReserveSafetyMargin    = 1_024
 	trimmedToolResultPreviewMax  = 256
-	trimmedToolResultMinTokens   = 32
+	trimmedToolResultMinTokens   = 16
 	trimmedToolResultNotice      = "\n...[truncated to fit context window for final summary]"
+	trimmedToolResultOmitted     = "[omitted to fit context window]"
+	limitReminderText            = "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for."
 )
 
 // EstimateTextTokens approximates token count for mixed ASCII and non-ASCII text.
@@ -86,13 +88,14 @@ func effectiveSafetyContextWindow(configured int) int {
 
 // maxInputBudget reserves output headroom (always covering Anthropic
 // default/high-effort max_tokens up to 25,600 plus safety margin on standard
-// windows >= 64k) so a wrap-up turn stays below the hard context limit.
+// windows >= 128k, and 12.5% on smaller or halved survey windows) so a wrap-up
+// turn stays below the hard context limit.
 func maxInputBudget(contextWindow int) int {
 	if contextWindow <= 0 {
 		return 0
 	}
 	reserve := maxOutputTokenReserve + outputReserveSafetyMargin
-	if contextWindow < 64_000 {
+	if contextWindow < DefaultFallbackContextWindow {
 		reserve = max(contextWindow/8, 64)
 	}
 	budget := contextWindow - reserve
@@ -106,14 +109,19 @@ func maxInputBudget(contextWindow int) int {
 }
 
 // wrapUpMaxTokens returns an explicit bounded output token limit for forced
-// context-window wrap-up turns so input + max_tokens cannot exceed the window.
+// context-window wrap-up turns so maxInputBudget(win) + wrapUpMaxTokens(win)
+// always stays strictly below win with headroom for inline reminders.
 func wrapUpMaxTokens(contextWindow int) int {
 	win := effectiveSafetyContextWindow(contextWindow)
-	avail := win - maxInputBudget(win) - outputReserveSafetyMargin
-	if avail <= 0 {
-		avail = max(win/8, 256)
+	avail := win - maxInputBudget(win)
+	if avail <= 1 {
+		return 1
 	}
-	return min(avail, 16_384)
+	margin := min(outputReserveSafetyMargin, max(avail/4, 32))
+	if avail <= margin {
+		return max(1, avail/2)
+	}
+	return min(avail-margin, 16_384)
 }
 
 func checkWindowSafetyFuse(contextWindow, reportedPromptTokens int, system string, tools []llm.ToolDef, msgs []llm.Message, reportedMsgCount int) (int, bool) {
@@ -129,10 +137,11 @@ func checkWindowSafetyFuse(contextWindow, reportedPromptTokens int, system strin
 
 // trimToolResultsForWrapUp deterministically trims the largest tool_result
 // payloads after frozenEnd until the estimated prompt fits inside maxInput.
-// It preserves frozen L0-L2 prefixes and every tool_call_id pairing.
-func trimToolResultsForWrapUp(messages []llm.Message, frozenEnd, excessTokens int) {
+// It preserves frozen L0-L2 prefixes and every tool_call_id pairing, and
+// returns the estimated number of tokens reclaimed.
+func trimToolResultsForWrapUp(messages []llm.Message, frozenEnd, excessTokens int) int {
 	if excessTokens <= 0 || frozenEnd >= len(messages) {
-		return
+		return 0
 	}
 	type candidate struct {
 		msgIdx  int
@@ -174,13 +183,18 @@ func trimToolResultsForWrapUp(messages []llm.Message, frozenEnd, excessTokens in
 		preview := truncateUTF8Prefix(tr.Content, trimmedToolResultPreviewMax) + trimmedToolResultNotice
 		newTok := EstimateTextTokens(preview)
 		if newTok >= c.tokens {
-			continue
+			preview = trimmedToolResultOmitted
+			newTok = EstimateTextTokens(preview)
+			if newTok >= c.tokens {
+				continue
+			}
 		}
 		tr.Content = preview
 		clonedParts[c.partIdx].ToolResult = &tr
 		msg.Parts = clonedParts
 		saved += c.tokens - newTok
 	}
+	return saved
 }
 
 func truncateUTF8Prefix(s string, maxBytes int) string {

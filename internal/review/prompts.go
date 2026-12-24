@@ -39,10 +39,15 @@ type CommonPrompts struct {
 }
 
 // diffBudgetBytes scales the L2 diff byte budget to the model's context window
-// (<=128k -> 100KB, <=256k -> 160KB, >=500k -> 400KB, unknown -> 150KB).
+// (<128k scales proportionally down to 4KB, 128k -> 100KB, <=256k -> 160KB,
+// >=500k -> 400KB, unknown -> 150KB).
 func diffBudgetBytes(contextWindow int) int {
 	if contextWindow <= 0 {
 		return fullDiffCap
+	}
+	if contextWindow < 128_000 {
+		scaled := int(int64(contextWindow) * int64(minDiffBudgetCap) / 128_000)
+		return max(scaled, 4_000)
 	}
 	if contextWindow <= 128_000 {
 		return minDiffBudgetCap
@@ -206,13 +211,21 @@ func assessmentInstructions(language string) string {
 	return strings.TrimSpace(render(template("assessment.md"), map[string]string{"LANGUAGE": languageName(language)}))
 }
 
+func ruleFilesBudget(contextWindow int) int {
+	if contextWindow <= 0 || contextWindow >= 128_000 {
+		return ruleFilesCap
+	}
+	scaled := int(int64(contextWindow) * int64(ruleFilesCap) / 128_000)
+	return max(scaled, 4_000)
+}
+
 func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 	return BuildCommonWithBudget(input, language, 0)
 }
 
 func BuildCommonWithBudget(input *source.ReviewInput, language string, contextWindow int) CommonPrompts {
 	system := render(template("system.md"), map[string]string{"LANGUAGE": languageName(language)})
-	repo := render(template("context-repo.md"), map[string]string{"RULE_FILES": renderRuleFiles(input)})
+	repo := render(template("context-repo.md"), map[string]string{"RULE_FILES": renderRuleFilesWithCap(input, ruleFilesBudget(contextWindow))})
 	manifestSet := input.Diff
 	if input.Anchor != nil {
 		manifestSet = input.Anchor
@@ -576,6 +589,10 @@ func renderDiscussion(item source.LinkedIssue, budget int) (string, int) {
 }
 
 func renderRuleFiles(input *source.ReviewInput) string {
+	return renderRuleFilesWithCap(input, ruleFilesCap)
+}
+
+func renderRuleFilesWithCap(input *source.ReviewInput, maxCap int) string {
 	type renderedRule struct {
 		path   string
 		text   string
@@ -619,7 +636,7 @@ func renderRuleFiles(input *source.ReviewInput) string {
 	}
 	kept := append([]renderedRule(nil), rules...)
 	omitted := []string{}
-	if total > ruleFilesCap {
+	if total > maxCap {
 		byDistance := append([]renderedRule(nil), rules...)
 		sort.SliceStable(byDistance, func(i, j int) bool {
 			if byDistance[i].weight != byDistance[j].weight {
@@ -641,7 +658,7 @@ func renderRuleFiles(input *source.ReviewInput) string {
 				sort.Strings(omittedPaths)
 				keptSize += len("Omitted because of the size limit: "+strings.Join(omittedPaths, ", ")) + 2
 			}
-			if keptSize <= ruleFilesCap || n == 0 {
+			if keptSize <= maxCap || n == 0 {
 				keptCount = n
 				break
 			}

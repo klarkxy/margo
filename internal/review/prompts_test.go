@@ -419,6 +419,12 @@ func TestDiffBudgetBytesScalesWithContextWindow(t *testing.T) {
 	if got := diffBudgetBytes(0); got != fullDiffCap {
 		t.Fatalf("unknown window budget = %d, want %d", got, fullDiffCap)
 	}
+	if got := diffBudgetBytes(32_000); got != 25_000 {
+		t.Fatalf("32k budget = %d, want 25000", got)
+	}
+	if got := diffBudgetBytes(64_000); got != 50_000 {
+		t.Fatalf("64k budget = %d, want 50000", got)
+	}
 	if got := diffBudgetBytes(128_000); got != minDiffBudgetCap {
 		t.Fatalf("128k budget = %d, want %d", got, minDiffBudgetCap)
 	}

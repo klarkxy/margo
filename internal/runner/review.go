@@ -151,6 +151,9 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		}
 		r, err := llm.ClientForModel(ctx, cfg, candidate)
 		if err == nil {
+			if r.ContextWindow == 0 && r.Provider.Name != store.LocalMagpieProviderName {
+				r.ContextWindow = llm.LookupRemoteContextWindow(ctx, r.Provider, r.Model)
+			}
 			resolvedClients[candidate] = r
 		}
 		return r, err

@@ -815,3 +815,43 @@ func TestListModelsAttemptCapAppliesDespiteGenerousCallerDeadline(t *testing.T) 
 		t.Fatalf("want TransportError wrapping listModelsTimeoutError despite generous caller deadline, got %T %v", err, err)
 	}
 }
+
+func TestLookupRemoteContextWindowCachesAndInvalidatesOnKeyChange(t *testing.T) {
+	ResetRemoteModelsCacheForTest()
+	defer ResetRemoteModelsCacheForTest()
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") == "Bearer key-2" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"m-custom","max_input_tokens":200000}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"m-custom","context_length":64000}]}`))
+	}))
+	defer server.Close()
+
+	p1 := Provider{Name: "gw", Protocol: ProtocolOpenAIChat, BaseURL: server.URL + "/v1", APIKey: "key-1"}
+	if got := LookupRemoteContextWindow(context.Background(), p1, "m-custom"); got != 64000 {
+		t.Fatalf("first lookup = %d, want 64000", got)
+	}
+	if got := LookupRemoteContextWindow(context.Background(), p1, "m-custom"); got != 64000 {
+		t.Fatalf("cached lookup = %d, want 64000", got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 cached request for key-1, got %d", calls.Load())
+	}
+
+	p2 := Provider{Name: "gw", Protocol: ProtocolOpenAIChat, BaseURL: server.URL + "/v1", APIKey: "key-2"}
+	if got := LookupRemoteContextWindow(context.Background(), p2, "m-custom"); got != 200000 {
+		t.Fatalf("rotated-key lookup = %d, want 200000", got)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected key rotation to miss cache and issue 2nd request, got %d", calls.Load())
+	}
+}

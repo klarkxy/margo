@@ -105,6 +105,10 @@ func TestExecuteReviewPoolPartialStageFailoverResumesAndAccumulatesUsage(t *test
 	}
 
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		body := string(raw)
 		stage := classifyPrompt(body)
@@ -126,6 +130,10 @@ func TestExecuteReviewPoolPartialStageFailoverResumesAndAccumulatesUsage(t *test
 	defer primary.Close()
 
 	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		body := string(raw)
 		stage := classifyPrompt(body)
@@ -224,6 +232,10 @@ func TestExecuteReviewFreshPurgesFirstRunningCandidateAndPreservesLaterFailover(
 	seedSurvey := 0
 	// Seed a partial checkpoint on disk (survey succeeds, planner fails with non-retried failover-eligible HTTP error).
 	seedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(raw), "plan the review") {
 			http.Error(w, `{"error":{"message":"quota exceeded"}}`, http.StatusPaymentRequired)
@@ -259,6 +271,10 @@ func TestExecuteReviewFreshPurgesFirstRunningCandidateAndPreservesLaterFailover(
 	primarySurvey := 0
 	backupSurvey := 0
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(raw), "plan the review") {
 			http.Error(w, `{"error":{"message":"quota exceeded"}}`, http.StatusPaymentRequired)
@@ -272,6 +288,10 @@ func TestExecuteReviewFreshPurgesFirstRunningCandidateAndPreservesLaterFailover(
 	defer primary.Close()
 
 	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		body := string(raw)
 		switch {

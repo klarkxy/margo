@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
 )
@@ -191,13 +192,74 @@ func TestWindowSafetyFuseCountsNewToolOutputDeltaWithUsage(t *testing.T) {
 	if streamer.requests[1].MaxTokens <= 0 || streamer.requests[1].Effort != "" {
 		t.Fatalf("expected bounded wrap-up MaxTokens and cleared Effort, got MaxTokens=%d Effort=%q", streamer.requests[1].MaxTokens, streamer.requests[1].Effort)
 	}
-	// Verify standard 128k / 200k windows keep input budget + wrap-up output strictly below hard window.
+	// Verify all window sizes (small and standard) keep input budget + wrap-up output strictly below hard window.
+	for _, win := range []int{600, 1000, 4096, 8192, 16_384, 32_000, 64_000, 128_000, 200_000} {
+		if maxInputBudget(win)+wrapUpMaxTokens(win) >= win {
+			t.Fatalf("window=%d: maxInputBudget(%d) + wrapUpMaxTokens(%d) >= window", win, maxInputBudget(win), wrapUpMaxTokens(win))
+		}
+	}
 	for _, win := range []int{128_000, 200_000} {
 		if maxInputBudget(win)+maxOutputTokenReserve >= win {
 			t.Fatalf("window=%d: maxInputBudget(%d) + maxOutputTokenReserve(%d) >= window", win, maxInputBudget(win), maxOutputTokenReserve)
 		}
-		if maxInputBudget(win)+wrapUpMaxTokens(win) >= win {
-			t.Fatalf("window=%d: maxInputBudget(%d) + wrapUpMaxTokens(%d) >= window", win, maxInputBudget(win), wrapUpMaxTokens(win))
+	}
+}
+
+func TestWindowSafetyFuseBoundsMaxTokensWhenTimeNearWinsStopReason(t *testing.T) {
+	medOut := strings.Repeat("x", 280) // 70 tokens (< 78-token preview, must fall back to omitted placeholder)
+	tool := testTool{name: "read_file", schema: `{"type":"object"}`, out: medOut}
+
+	usageToolTurn := []llm.Event{
+		{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 27_900, Output: 50}},
+		{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "call-1", Name: "read_file"}},
+		{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{}`}},
+		{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+		{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 1, ID: "call-2", Name: "read_file"}},
+		{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 1, Args: `{}`}},
+		{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 1}},
+		{Kind: llm.EventDone, StopReason: "tool_use"},
+	}
+	finalTurn := []llm.Event{
+		{Kind: llm.EventTextDelta, Text: `{"findings":[]}`},
+		{Kind: llm.EventDone, StopReason: "end_turn"},
+	}
+
+	streamer := &fakeStreamer{responses: [][]llm.Event{usageToolTurn, finalTurn}}
+	cfg := RunConfig{
+		Model:         "fake",
+		System:        "sys",
+		Tools:         []Tool{tool},
+		MaxTurns:      10,
+		ContextWindow: 32_000,
+		Effort:        "high",
+		RemainingTime: func() (time.Duration, time.Duration, bool) {
+			return 5 * time.Second, time.Minute, true
+		},
+	}
+	res, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res.Stats.StopReason != StopReasonDeadline {
+		t.Fatalf("StopReason = %q, want %q", res.Stats.StopReason, StopReasonDeadline)
+	}
+	if len(streamer.requests) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(streamer.requests))
+	}
+	req2 := streamer.requests[1]
+	wantMax := wrapUpMaxTokens(32_000)
+	if req2.MaxTokens != wantMax || req2.Effort != "" || req2.ToolChoice != llm.ToolChoiceNone {
+		t.Fatalf("turn 2 wrap-up constraints not applied when timeNear won: MaxTokens=%d (want %d) Effort=%q ToolChoice=%q",
+			req2.MaxTokens, wantMax, req2.Effort, req2.ToolChoice)
+	}
+	lastMsg := req2.Messages[len(req2.Messages)-1]
+	trimmedCount := 0
+	for _, p := range lastMsg.Parts {
+		if p.Kind == llm.PartToolResult && p.ToolResult != nil && p.ToolResult.Content == trimmedToolResultOmitted {
+			trimmedCount++
 		}
+	}
+	if trimmedCount == 0 {
+		t.Fatalf("expected medium 70-token tool results to fall back to %q, got %+v", trimmedToolResultOmitted, lastMsg.Parts)
 	}
 }

@@ -140,6 +140,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	streaks := newToolFailureStreak(nil)
 	limitReminderUsed := false
 	limitReminderActive := false
+	contextFuseActive := false
 	peerWrapUpFired := false
 	priorSearchRounds := 0
 	priorSearchFired := false
@@ -159,6 +160,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		streaks = newToolFailureStreak(cfg.Resume.ToolFailureStreaks)
 		limitReminderUsed = cfg.Resume.LimitReminderUsed
 		limitReminderActive = cfg.Resume.LimitReminderActive
+		contextFuseActive = cfg.Resume.ContextFuseActive || cfg.Resume.StopReason == StopReasonContextWindow
 		priorSearchRounds = cfg.Resume.SearchCheckpointRounds
 		priorSearchFired = cfg.Resume.SearchCheckpointFired
 		startTurn = cfg.Resume.CompletedTurns + 1
@@ -203,6 +205,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			streaks.clone(),
 			limitReminderUsed,
 			limitReminderActive,
+			contextFuseActive,
 		)
 		cp.SearchCheckpointRounds, cp.SearchCheckpointFired = searchCheckpoint.state()
 		cfg.OnCheckpoint(cp)
@@ -226,10 +229,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		turnToolChoice := cfg.ToolChoice
 		turnEffort := cfg.Effort
 		turnMaxTokens := 0
-		if limitReminderActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns) {
+		if limitReminderActive || contextFuseActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns) {
 			turnToolChoice = llm.ToolChoiceNone
 		}
-		if stats.StopReason == StopReasonContextWindow {
+		if contextFuseActive {
 			turnEffort = ""
 			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)
 		}
@@ -460,9 +463,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 		}
 		if contextNear {
+			contextFuseActive = true
 			maxIn := maxInputBudget(effectiveSafetyContextWindow(cfg.ContextWindow))
-			if estNextTokens > maxIn {
-				trimToolResultsForWrapUp(messages, frozenEnd, estNextTokens-maxIn+64)
+			reminderOverhead := EstimateTextTokens(limitReminderText)
+			if estNextTokens+reminderOverhead+64 > maxIn {
+				trimToolResultsForWrapUp(messages, frozenEnd, estNextTokens+reminderOverhead+64-maxIn)
 			}
 		}
 		if !limitReminderUsed && limitReason != StopReasonNone {
@@ -470,7 +475,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			stats.LimitReminderFired = true
 			stats.StopReason = limitReason
 			limitReminderActive = true
-			appendInlineReminder(&messages, frozenEnd, "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for.")
+			appendInlineReminder(&messages, frozenEnd, limitReminderText)
 			if limitReason == StopReasonContextWindow {
 				injectedCause = "safety_fuse"
 			} else {
