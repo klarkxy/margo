@@ -174,7 +174,7 @@ func TestPlannerToolCallDoesNotEmitCoverageIncompleteWarning(t *testing.T) {
 		},
 		// Planner turn 2: valid directions plan
 		{
-			{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":"ok"},"directions":[{"name":"core","description":"check a.go","files":["a.go"]}]}`},
+			{Kind: llm.EventTextDelta, Text: `{"assessment":{"verdict":"approved","summary":"ok","direction":"ok"},"directions":[{"name":"core","focus":"check a.go","questions":["ok?"]}]}`},
 			{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
 			{Kind: llm.EventDone, StopReason: "end_turn"},
 		},
