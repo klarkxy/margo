@@ -281,7 +281,10 @@ func TestUIFindingsVerdictAndScope(t *testing.T) {
 		d.Number = 7
 		d.Title = "fix: uncheck findings"
 		d.HeadSHA = "abcdef123456"
-		d.Assessment = &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "两条必改问题。"}
+		d.Assessment = &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "两条警告及以上问题。"}
+		d.Findings[0].Severity = finding.SeverityError
+		d.Findings[1].Severity = finding.SeverityCritical
+		d.Findings[2].Severity = finding.SeverityWarning
 		run := testAttempt("run-7", repo, 7, state.OutcomeSucceeded)
 		run.DraftID = d.ID
 		run.Head = d.HeadSHA
@@ -529,8 +532,9 @@ func TestFindingCardBadgesAndSeverityTones(t *testing.T) {
 		{ID: "info", Kind: finding.KindBug, Severity: finding.SeverityInfo},
 		{ID: "inv", Kind: finding.KindInvestigate, Severity: finding.SeverityError},
 		{ID: "unrated", Kind: finding.KindBug},
-	}); got != 3 {
-		t.Fatalf("findingApprovalConflictCount = %d, want 3", got)
+		{ID: "unknown", Kind: finding.KindBug, Severity: finding.Severity("unknown")},
+	}); got != 2 {
+		t.Fatalf("findingApprovalConflictCount = %d, want 2", got)
 	}
 
 	cfg := store.DefaultConfig()

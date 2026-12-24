@@ -17,6 +17,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/providerurl"
+	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -1269,7 +1270,7 @@ func findingPostableCount(findings []finding.Finding) int {
 func findingApprovalConflictCount(findings []finding.Finding) int {
 	total := 0
 	for _, f := range findings {
-		if isPostableKind(f.Kind) && !f.Severity.Below(finding.SeverityWarning) {
+		if sink.PostableFindingBlocksApproval(f) {
 			total++
 		}
 	}
