@@ -6,7 +6,7 @@
 
 <p align="center"><em>Margo has notes.</em></p>
 
-[English](../README.md)
+[English](../README.md) | [文档索引](README.md)
 
 Margo 是一个本地优先的 git diff 与 GitHub PR 代码审查 agent。它通过只读工具检查仓库改动，输出终端文本、JSON、Markdown 或本地 GitHub review 草稿，在有证据支撑的行内缺陷审查之外提供具体的核验摘要与架构级 `## 方向评估`（`approved`、`needs-decision` 或 `changes-requested`）。未验证的假设仅作为 `investigate` 保留在本地，不会发布到 GitHub。
 
@@ -129,23 +129,13 @@ margo doctor --quick @daily
 margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 ```
 
-### 在托盘中单独监控一个外部仓库
-
-1. 打开 **仓库 > 自动发现**，查看来源名单。假设登录账号是 `reviewer`，来源是 `team`，保留这份名单即可，无需添加 `outside`。
-2. 打开 **仓库列表 > 添加仓库**，输入 `outside/project`，选择 **始终监控**。在仓库详情里选择 **仅存本地草稿**，再应用更改。以后切换全局自动发布或恢复审查参数，都会保留该仓库的发布选择。
-3. 试着改选 **跟随自动发现**，查看选项下方的说明。该仓库会退出监控。在应用前撤回这项修改，即可保留 **始终监控**。
-
-在 **自动审查范围** 中，PR 需同时满足账号关系和作者角色两个条件。即使选择 **不限关系**，角色为 `CONTRIBUTOR` 的外部贡献者仍在默认角色名单之外。扩大角色名单会影响所有监控仓库。在 **高级 · 例外规则** 中试算模型只会展示参数，不改变初筛资格。
-
-323 个开放 PR 中可能包含未通过初筛的 PR，不能直接当作待审数。写权限未知时，能否发布仍待确认。部分来源不可用时，预览可能只涵盖部分影响。
-
 ### 仓库级审查配置与每日 Token 预算
 
 可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`max_lines`、`inline_min_severity`、`auto_post`、`generated_globs`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
 
 ```sh
 # 为单个仓库配置模型、审查参数、每日 token 预算与自动发布策略
-margo repos set my-org/service --model @heavy --effort high --intensity heavy --plan groups --timeout 20m --idle-timeout 3m --language en --tokens-per-day 2M --auto-post false
+margo repos set my-org/service --model @heavy --effort high --intensity heavy --timeout 20m --idle-timeout 3m --language en --tokens-per-day 2M --auto-post false
 
 # 查看已配置仓库、用 default/unlimited 清除单个字段，或清空全部审查覆盖项
 margo repos list
@@ -235,7 +225,8 @@ margo jobs retry <attempt-id>
 
 关键行为约定：
 
-- 审查过程按输入指纹持久化双层检查点（包含 `survey`、`planner`、各方向或各分组 `reviewer` 与 `recheck` 阶段结果，以及同一模型端点下的多轮工具调用进度）。任务中断、瞬时报错重试、`margo serve` 重启或 `@pool` 跨模型容灾切换时会自动断点续接；在 `margo review`、`margo pr` 或 `margo jobs retry` 中传入 `--fresh` 可强制从头重跑，代码 diff 一旦变化也会自动使旧检查点失效。
+- **统一审查流水线**：小规模低风险改动走单 Agent FastPath 审查，其余改动执行 `Survey -> Planner -> 并行方向 Reviewer -> Recheck`。同一次审查内全部 Agent 共享字节完全一致的 L0-L2 提示词缓存前缀（`prompts/system.md` 与工具定义、`prompts/context-repo.md`、`prompts/context-change.md`），内部推理与中间交接默认使用英文，面向用户的最终意见与评估按配置的语言输出（`zh`/`en`/`ja`）。逼近模型上下文窗口上限时由确定性安全熔断裁剪超长工具输出并限制收尾输出上限。每次审查都会落盘结构化的 `metrics.json`、`usage.json` 与 `manifest.json`；`margo-tray` 通过本地 API 展示实时 Worker 流式输出与按时间范围切片的用量统计。
+- **可续接检查点**：审查过程按输入指纹持久化双层检查点（包含 `survey`、`planner`、各方向 `reviewer` 与 `recheck` 阶段结果，以及同一模型端点下的多轮工具调用进度）。任务中断、瞬时报错重试、`margo serve` 重启或 `@pool` 跨模型容灾切换时会自动断点续接；在 `margo review`、`margo pr` 或 `margo jobs retry` 中传入 `--fresh` 可强制从头重跑，代码 diff 一旦变化也会自动使旧检查点失效。历史配置中的 `plan: "groups"` 仍保持兼容并统一走当前审查流水线。
 - 启用 `watch.wait_for_checks` 后，自动审查会区分「确认没有 CI」和「无法读取 CI」（含 403/404）。CI 失败或无法读取时不会放行。服务运行期间，同一提交从轮询间隔开始按倍数退避重查，间隔最长一小时，最多重查 24 小时；若配置的间隔或限流等待时间更长，则以更长者为准。暂停时停止重查。重查结束后，可手动发起审查或推送新提交。已确认仍在运行的 CI 则沿用原有规则，自首次发现提交起最多等 30 分钟。
 - `watch.who: requested` 只识别对个人的审查请求，不推断团队成员身份。自动发布前若不再符合条件，草稿会保留在本地；重新请求审查不会自动补发已有草稿。
 - 手动审查只生成本地草稿；只有当最终生效的自动发布已开启（全局 `watch.auto_post` 或通过 `repos[].auto_post` 按仓库覆盖）时，自动轮询审查才会自动发布。若重试耗尽后仍存在失败或超时的子 agent（不完整草稿），系统会自动跳过自动发布并将草稿保留为本地 `open` 状态供人工核查。
@@ -271,9 +262,14 @@ Git 仍是唯一必需的外部运行时。可在 `config.json` 顶层的 `fs` �
 
 外部项目示例为 `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature`。默认从分叉点比较，可用 `--base` 指定基线。也可将分支选项换成 `--base A --head B` 比较两个明确的引用。只审查已提交内容，外部项目没有 Git 兜底。外部检索会跳过二进制文件，上游省略的大补丁会标记为超出大小限制。托管快照跳过大于 8 MiB 的文件，检索可能遗漏这些文件。需要完整 Git 检索范围时使用 `--fs local` 或 `--fs git-tree`。
 
-## 开发与测试
+## 文档与开发测试
 
-参见[仓库配置任务索引与测试命令](repo-settings-acceptance.md)和[GitHub 故障恢复与 PR 调度验收文档](github-recovery-acceptance.md)。
+参见[文档索引与架构总览](README.md)，包含：
+
+- [离线评测与实验开关](../eval/EXPERIMENTS.md)
+- [GitHub 故障恢复与 PR 调度验收文档](github-recovery-acceptance.md)
+- [仓库配置任务索引与测试命令](repo-settings-acceptance.md)
+- [桌面 UI 改版验收记录](desktop-ui-acceptance.md)
 
 ```sh
 gofmt -l cmd internal prompts

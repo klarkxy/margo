@@ -2,12 +2,50 @@ package plan
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
 )
+
+func diffFile(path string, lines ...diff.Line) *diff.File {
+	f := &diff.File{Path: path, Status: diff.StatusModified}
+	h := &diff.Hunk{BaseStart: 1, HeadStart: 1}
+	base, head := 1, 1
+	for _, l := range lines {
+		switch l.Kind {
+		case diff.LineAdded:
+			l.HeadLine = head
+			head++
+			f.Added++
+			h.HeadCount++
+		case diff.LineRemoved:
+			l.BaseLine = base
+			base++
+			f.Deleted++
+			h.BaseCount++
+		default:
+			l.Kind = diff.LineContext
+			l.BaseLine = base
+			l.HeadLine = head
+			base++
+			head++
+			h.BaseCount++
+			h.HeadCount++
+		}
+		h.Lines = append(h.Lines, l)
+	}
+	f.Hunks = []*diff.Hunk{h}
+	return f
+}
+
+func addedFile(path string, textLines ...string) *diff.File {
+	lines := make([]diff.Line, 0, len(textLines))
+	for _, t := range textLines {
+		lines = append(lines, diff.Line{Kind: diff.LineAdded, Text: t})
+	}
+	return diffFile(path, lines...)
+}
 
 func TestIsCommentOnlyAndDirectives(t *testing.T) {
 	cases := []struct {
@@ -212,68 +250,6 @@ func TestIsCommentOnlyAndDirectives(t *testing.T) {
 				t.Fatalf("IsCommentOnly(%s) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
-	}
-}
-
-func commentFile(path string, lines int) *diff.File {
-	text := make([]string, lines)
-	for i := range lines {
-		text[i] = fmt.Sprintf("// documentation note %d", i)
-	}
-	return addedFile(path, text...)
-}
-
-func TestCappedDemotesCommentOnlyBeforeLogicGroups(t *testing.T) {
-	// Logic files are LARGER than comment-only files. Without demotion, Capped
-	// would drop the larger logic groups and keep the smaller comment-only groups.
-	logic1 := addedFile("a/logic1.go", padLines("logicA", 40)...)
-	logic2 := addedFile("b/logic2.go", padLines("logicB", 40)...)
-	logic3 := addedFile("c/logic3.go", padLines("logicC", 40)...)
-	directive := addedFile("d/build_tag.go", append([]string{"//go:build linux"}, padLines("// note", 35)...)...)
-	comment1 := commentFile("e/comments1.go", 20)
-	comment2 := commentFile("f/comments2.go", 20)
-
-	budget := len(diff.NumberedFile(logic1, nil)) + 20
-	kept, dropped := Capped([]*diff.File{logic1, logic2, logic3, directive, comment1, comment2}, budget, budget, 4)
-	if len(kept) != 4 {
-		t.Fatalf("kept %d groups, want 4", len(kept))
-	}
-	var keptPaths, droppedPaths []string
-	for _, g := range kept {
-		keptPaths = append(keptPaths, g.Paths()...)
-	}
-	for _, g := range dropped {
-		droppedPaths = append(droppedPaths, g.Paths()...)
-	}
-	for _, mustKeep := range []string{logic1.Path, logic2.Path, logic3.Path, directive.Path} {
-		if !slices.Contains(keptPaths, mustKeep) {
-			t.Fatalf("logic/directive file %s was dropped; kept=%v dropped=%v", mustKeep, keptPaths, droppedPaths)
-		}
-	}
-	for _, mustDrop := range []string{comment1.Path, comment2.Path} {
-		if !slices.Contains(droppedPaths, mustDrop) {
-			t.Fatalf("comment-only file %s was not demoted; kept=%v dropped=%v", mustDrop, keptPaths, droppedPaths)
-		}
-	}
-}
-
-func TestCappedSeparatesInterleavedCommentFileToPreserveLogic(t *testing.T) {
-	// a/logic.go and c/logic.go together fit in 1 group, while alphabetical
-	// packing with b/comments.go in between would otherwise strand c/logic.go.
-	logicA := addedFile("a/logic.go", padLines("alpha", 15)...)
-	commentB := commentFile("b/comments.go", 14)
-	logicC := addedFile("c/logic.go", padLines("gamma", 15)...)
-
-	budget := len(diff.Numbered([]*diff.File{logicA, logicC}))
-	kept, dropped := Capped([]*diff.File{logicA, commentB, logicC}, budget, budget, 1)
-	if len(kept) != 1 || len(dropped) != 1 {
-		t.Fatalf("kept=%d dropped=%d, want 1 and 1", len(kept), len(dropped))
-	}
-	if !slices.Equal(kept[0].Paths(), []string{logicA.Path, logicC.Path}) {
-		t.Fatalf("kept paths = %v, want both logic files", kept[0].Paths())
-	}
-	if !slices.Equal(dropped[0].Paths(), []string{commentB.Path}) {
-		t.Fatalf("dropped paths = %v, want comment file", dropped[0].Paths())
 	}
 }
 

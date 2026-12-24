@@ -2,7 +2,7 @@
 
 This document records the commands and decision criteria for running paired A/B evaluations on `eval/cases/` and locally exported `Alibaba-Aone/aacr-bench` datasets once the Margo review pipeline stabilizes.
 
-All evaluation commands operate strictly offline with respect to GitHub: `cmd/margo-eval` never writes to real GitHub repositories or pull requests, and only writes reports under the local `--out` or cache directory.
+All evaluation commands operate strictly offline with respect to GitHub: `cmd/margo-eval` never writes to real GitHub repositories or pull requests, and only writes reports (`report.json`, `metrics.json`, `usage.json`, `manifest.json`) under the local `--out` or cache directory.
 
 ## Available Opt-In Experiment Flags (All Default OFF)
 

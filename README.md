@@ -6,7 +6,7 @@
 
 <p align="center"><em>Margo has notes.</em></p>
 
-[简体中文](docs/README.zh-CN.md)
+[简体中文](docs/README.zh-CN.md) | [Docs Index](docs/README.md)
 
 Margo is a local-first code review agent for git diffs and GitHub pull requests. It inspects repositories with read-only tools and outputs terminal text, JSON, Markdown, or local GitHub review drafts, pairing evidence-gated inline findings with a concrete verification summary and architectural `## Direction assessment` (`approved`, `needs-decision`, or `changes-requested`). Unverified hypotheses stay local as `investigate` entries and are never posted to GitHub.
 
@@ -129,23 +129,13 @@ Inspect effective settings and rule attribution for any repository, author, and 
 margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 ```
 
-### Watch one external repository in the tray
-
-1. In **Repositories > Discovery**, check the owners you follow. If you sign in as `reviewer` and follow `team`, leave `outside` off the list.
-2. Open **Repository list > Add repository**. Enter `outside/project` and choose **Always watch**. In the repository details, select **Local draft only** before you apply changes. This choice survives changes to global auto-post and resets of review parameters.
-3. To check the effect of **Follow discovery**, select it and read the explanation below the selector. This repository would leave monitoring. Undo the pending edit before applying to keep **Always watch**.
-
-Under **Auto-review scope**, a PR must match both the account relationship and the author role. Even with **Any relationship**, the default roles exclude an external author with the `CONTRIBUTOR` role. Expanding the role list affects all watched repositories. A model preview in **Advanced · Exceptions** leaves screening rules unchanged.
-
-An open count of 323 includes PRs that may fail screening. Unknown write access leaves publishing unconfirmed. If a source is unavailable, the preview may cover only part of the change.
-
 ### Repository-Level Settings and Daily Token Budgets
 
 Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, `tokens_per_day`, `max_lines`, `inline_min_severity`, `auto_post`, and `generated_globs`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
 
 ```sh
 # Configure per-repository model, review settings, daily token budget, and auto-post policy
-margo repos set my-org/service --model @heavy --effort high --intensity heavy --plan groups --timeout 20m --idle-timeout 3m --language en --tokens-per-day 2M --auto-post false
+margo repos set my-org/service --model @heavy --effort high --intensity heavy --timeout 20m --idle-timeout 3m --language en --tokens-per-day 2M --auto-post false
 
 # List configured repositories, clear one field with default/unlimited, or clear all review overrides
 margo repos list
@@ -235,7 +225,8 @@ Run `margo --help` for subcommands and flags, and `margo config explain` for eff
 
 Key invariants:
 
-- Reviews persist two-tier checkpoints keyed by input fingerprint (`survey`, `planner`, per-direction or per-group `reviewer`, and `recheck` stages, plus intra-agent turn state on the same model endpoint). Interrupted runs, transient retries, `margo serve` restarts, and `@pool` failovers resume from completed work automatically; pass `--fresh` on `margo review`, `margo pr`, or `margo jobs retry` to start from scratch, and any diff change invalidates old checkpoints automatically.
+- **Unified review pipeline**: Small, low-risk diffs use a single-agent FastPath review; larger or higher-risk changes run `Survey -> Planner -> Parallel Directions -> Recheck`. All agents in a review share byte-identical L0-L2 prompt cache prefixes (`prompts/system.md` + tools, `prompts/context-repo.md`, `prompts/context-change.md`), perform internal reasoning and intermediate handoffs in English, and write user-facing output in the configured language (`zh`, `en`, or `ja`). A deterministic context-window safety fuse trims oversized tool results and bounds wrap-up output when approaching the model context limit. Each run writes structured `metrics.json`, `usage.json`, and `manifest.json` artifacts; `margo-tray` surfaces live worker streams and time-range usage telemetry via the local service API.
+- **Resumable checkpoints**: Reviews persist two-tier checkpoints keyed by input fingerprint (`survey`, `planner`, per-direction `reviewer`, and `recheck` stages, plus intra-agent turn state on the same model endpoint). Interrupted runs, transient retries, `margo serve` restarts, and `@pool` failovers resume from completed work automatically; pass `--fresh` on `margo review`, `margo pr`, or `margo jobs retry` to start from scratch, and any diff change invalidates old checkpoints automatically. Legacy `plan: "groups"` configs remain accepted and run through the unified pipeline.
 - With `watch.wait_for_checks` enabled, automatic reviews distinguish a confirmed empty CI result from an unreadable one (including 403/404). Failed or unreadable checks block the review. The same head is rechecked with exponential backoff for up to 24 hours in the running service, starting at the watch interval and doubling up to an hour. Longer configured intervals and rate-limit delays are respected. Pausing suspends these reads. After retries end, request a manual review or push a new commit. Confirmed pending CI retains its separate 30-minute wait from first seeing the head.
 - `watch.who: requested` tracks individual reviewer requests, not team membership. If eligibility is lost before auto-post, the draft stays local. Restoring the request does not automatically repost an existing draft.
 - Manual reviews save local drafts only. Only watch-triggered reviews auto-post when effective auto-post is enabled (`watch.auto_post` globally, or overridden per repository via `repos[].auto_post`), and incomplete drafts (where any scheduled agent failed or timed out after exhausting retries) skip auto-post and stay open locally for manual inspection.
@@ -271,9 +262,14 @@ Build [LayerFS v2.0.0](https://github.com/Ephemeral-AI-Lab/layerfs/tree/1a8d46c2
 
 For an external store, run `margo review --layerfs-root /home/me/layers --layerfs-project shop/api --layerfs-branch feature`. The comparison starts at the fork point unless you specify `--base`. Replace the branch option with `--base A --head B` to compare explicit refs. Only committed data is reviewed, and external projects have no Git fallback. LayerFS skips binary files in external searches and can omit large patches; Margo marks omitted patches as size exclusions. Managed snapshots skip blobs over 8 MiB, so snapshot searches can miss those files. Use `--fs local` or `--fs git-tree` for full Git search coverage.
 
-## Development
+## Documentation & Development
 
-See the [repository settings task index and test commands](docs/repo-settings-acceptance.md) and the [GitHub recovery and PR scheduling acceptance guide](docs/github-recovery-acceptance.md).
+See the [Documentation Index & Architecture Map](docs/README.md), including:
+
+- [Offline Evaluation & Experiment Switches](eval/EXPERIMENTS.md)
+- [GitHub Recovery & PR Scheduling Guide](docs/github-recovery-acceptance.md)
+- [Repository Settings Acceptance & Verification](docs/repo-settings-acceptance.md)
+- [Desktop UI Acceptance Record](docs/desktop-ui-acceptance.md)
 
 ```sh
 gofmt -l cmd internal prompts

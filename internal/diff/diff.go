@@ -507,17 +507,3 @@ func Numbered(files []*File) string {
 	}
 	return strings.TrimSuffix(b.String(), "\n")
 }
-
-func NumberedItems(items []ItemRef) string {
-	var b strings.Builder
-	for _, item := range items {
-		b.WriteString(NumberedFile(item.File, item.Hunks))
-		b.WriteByte('\n')
-	}
-	return strings.TrimSuffix(b.String(), "\n")
-}
-
-type ItemRef struct {
-	File  *File
-	Hunks []int
-}

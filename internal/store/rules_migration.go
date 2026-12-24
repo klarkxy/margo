@@ -358,15 +358,6 @@ func reviewRuleConditionsNarrowedOrEqual(old, next ruleDecisionSig) bool {
 	return authorsOK
 }
 
-func hasRuleAutoPostTrueFrom(rules []ruleDecisionSig, start int) bool {
-	for k := start; k < len(rules); k++ {
-		if rules[k].AutoPost != nil && *rules[k].AutoPost {
-			return true
-		}
-	}
-	return false
-}
-
 func anyRepoOrGlobalAutoPostTrue(cfg Config) bool {
 	if cfg.Watch.AutoPost {
 		return true

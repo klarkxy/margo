@@ -425,28 +425,6 @@ func uiMeter(c *ui.Context, ratio float32, width, height float32) ui.Element {
 	})
 }
 
-func uiPageBar(c *ui.Context, leading, actions func()) {
-	colors := pal(c)
-	ui.Row(c).
-		FillWidth().
-		Padding(0, 0, 12, 0).
-		BorderWidth(0, 0, 1, 0).
-		BorderColor(colors.Border).
-		AlignItems(ui.Center).
-		Gap(12).
-		Wrap().
-		Shrink(0).
-		Children(func() {
-			if leading != nil {
-				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(leading)
-			}
-			ui.Spacer(c)
-			if actions != nil {
-				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(actions)
-			}
-		})
-}
-
 func uiSectionHeader(c *ui.Context, title, count string) {
 	colors := pal(c)
 	ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {

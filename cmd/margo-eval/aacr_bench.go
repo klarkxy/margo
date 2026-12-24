@@ -1214,7 +1214,6 @@ func runAACRCommand(args []string) int {
 			Language:      cfg.Language,
 			Plan:          planMode,
 			Pool:          evalWorkerPool(cfg),
-			MaxGroups:     store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, "")),
 			ContextWindow: resolved.ContextWindow,
 			IdleTimeout:   settings.IdleTimeout,
 			Timeout:       settings.Timeout,
