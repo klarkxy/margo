@@ -75,6 +75,7 @@ type Client interface {
 	DeleteGitHubAccount(ctx context.Context, login string) (api.GitHubAuthStatus, error)
 	SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error)
 	Metrics(ctx context.Context) (api.Metrics, error)
+	MetricsRange(ctx context.Context, window string) (api.Metrics, error)
 	Perf(ctx context.Context) (perf.Snapshot, error)
 	Live(ctx context.Context) (api.LiveSnapshot, error)
 	StreamWorker(ctx context.Context, workerID string, onPacket func(review.LiveStreamPacket)) error
@@ -278,6 +279,11 @@ type Model struct {
 	cfgSaveTip               string
 	pendingCfg               *pendingConfig
 	metrics                  api.Metrics
+	usageRange               string
+	metricsLoadedRange       string
+	metricsReqSeq            uint64
+	metricsRangeLoading      bool
+	usageRangeUnsupported    bool
 	perf                     perf.Snapshot
 	live                     api.LiveSnapshot
 	liveFresh                panelFreshness
@@ -557,6 +563,11 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	if serviceChanged && m.liveUnsupported {
 		m.liveUnsupported = false
 	}
+	if serviceChanged && m.usageRangeUnsupported {
+		m.usageRangeUnsupported = false
+	}
+	metricsRange := normalizeUsageRange(m.usageRange)
+	metricsSeq := m.metricsReqSeq
 	fetchLive := m.windowVisible && (m.activePage == PageRuns || m.activePage == PageTelemetry) && !m.liveUnsupported
 	m.mu.Unlock()
 	var attempts []engine.AttemptView
@@ -603,7 +614,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	}
 	if fetchDetails {
 		reads.Go(func() {
-			metrics, metricsErr = refreshRead(ctx, m.client.Metrics)
+			metrics, metricsErr = refreshRead(ctx, func(ctx context.Context) (api.Metrics, error) {
+				return m.fetchMetrics(ctx, metricsRange)
+			})
 		})
 	}
 	if fetchPerf {
@@ -774,11 +787,8 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	if fetchInventory && (cfgGen != m.cfgGen || active != "" && login != "" && !strings.EqualFold(active, login)) {
 		m.clearDiscoveryLocked()
 	}
-	if fetchDetails {
-		m.refresh.metrics.record(metricsErr)
-		if metricsErr == nil {
-			m.metrics = metrics
-		}
+	if fetchDetails && m.metricsReqSeq == metricsSeq && normalizeUsageRange(m.usageRange) == metricsRange {
+		m.applyMetricsReadLocked(metricsRange, metrics, metricsErr)
 	}
 	if fetchPerf {
 		m.refresh.perf.record(perfErr)

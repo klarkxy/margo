@@ -13,6 +13,70 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+type usageRangeOption struct {
+	key      string
+	labelKey string
+}
+
+var usageRangeOptions = []usageRangeOption{
+	{key: api.MetricsRangeToday, labelKey: "uRangeToday"},
+	{key: api.MetricsRange24h, labelKey: "uRange24h"},
+	{key: api.MetricsRangeWeek, labelKey: "uRangeWeek"},
+	{key: api.MetricsRange7d, labelKey: "uRange7d"},
+	{key: api.MetricsRangeMonth, labelKey: "uRangeMonth"},
+	{key: api.MetricsRange30d, labelKey: "uRange30d"},
+	{key: api.MetricsRangeAll, labelKey: "uRangeAll"},
+}
+
+func usageRangeIndex(rng string) int {
+	norm := normalizeUsageRange(rng)
+	for i, opt := range usageRangeOptions {
+		if opt.key == norm {
+			return i
+		}
+	}
+	return len(usageRangeOptions) - 1
+}
+
+func (m *Model) usageRangeLabel(rng string) string {
+	return m.Text(usageRangeOptions[usageRangeIndex(rng)].labelKey)
+}
+
+func formatUsageRangeBounds(rangeName string, since, until *time.Time) string {
+	if since == nil || since.IsZero() {
+		return ""
+	}
+	s := since.Local()
+	if until == nil || until.IsZero() {
+		if rangeName == api.MetricsRangeToday || rangeName == api.MetricsRange24h {
+			return s.Format("01-02 15:04")
+		}
+		return s.Format("01-02")
+	}
+	u := until.Local()
+	sameDay := s.Year() == u.Year() && s.Month() == u.Month() && s.Day() == u.Day()
+	switch rangeName {
+	case api.MetricsRangeToday:
+		if sameDay {
+			return fmt.Sprintf("%s–%s", s.Format("15:04"), u.Format("15:04"))
+		}
+		return fmt.Sprintf("%s–%s", s.Format("01-02 15:04"), u.Format("01-02 15:04"))
+	case api.MetricsRange24h:
+		if sameDay {
+			return fmt.Sprintf("%s–%s", s.Format("15:04"), u.Format("15:04"))
+		}
+		return fmt.Sprintf("%s–%s", s.Format("01-02 15:04"), u.Format("15:04"))
+	default:
+		if sameDay {
+			return fmt.Sprintf("%s %s–%s", s.Format("01-02"), s.Format("15:04"), u.Format("15:04"))
+		}
+		if s.Year() != u.Year() {
+			return fmt.Sprintf("%s–%s", s.Format("2006-01-02"), u.Format("2006-01-02"))
+		}
+		return fmt.Sprintf("%s–%s", s.Format("01-02"), u.Format("01-02"))
+	}
+}
+
 func hasLegacyUsage(u llm.Usage) bool {
 	return u.Total() > 0 || u.Reasoning > 0
 }
@@ -49,14 +113,32 @@ func (m *Model) telemetryUsageMetaLine(metrics api.Metrics, freshness panelFresh
 	if freshness.lastSuccess.IsZero() {
 		return ""
 	}
-	line := fmt.Sprintf(m.Text("uUsageScope"),
-		metrics.TotalJobs,
-		telemetryFinishedAttempts(metrics),
-		metrics.DoneJobs,
-		metrics.ErrorJobs,
-		metrics.CanceledJobs,
-		metrics.RunningJobs,
-	)
+	rng := normalizeUsageRange(metrics.Range)
+	var line string
+	if rng == api.MetricsRangeAll {
+		line = fmt.Sprintf(m.Text("uUsageScope"),
+			metrics.TotalJobs,
+			telemetryFinishedAttempts(metrics),
+			metrics.DoneJobs,
+			metrics.ErrorJobs,
+			metrics.CanceledJobs,
+			metrics.RunningJobs,
+		)
+	} else {
+		label := m.usageRangeLabel(rng)
+		if span := formatUsageRangeBounds(rng, metrics.RangeSince, metrics.RangeUntil); span != "" {
+			label = fmt.Sprintf("%s (%s)", label, span)
+		}
+		line = fmt.Sprintf(m.Text("uUsageScopeRange"),
+			label,
+			metrics.TotalJobs,
+			telemetryFinishedAttempts(metrics),
+			metrics.DoneJobs,
+			metrics.ErrorJobs,
+			metrics.CanceledJobs,
+			metrics.RunningJobs,
+		)
+	}
 	line += fmt.Sprintf(m.Text("uUsageQueued"), metrics.QueuedJobs)
 	if freshness.err == nil {
 		line += " · " + fmt.Sprintf(m.Text("uRefreshedAt"), freshness.lastSuccess.Local().Format("15:04:05"))
@@ -339,11 +421,14 @@ func (m *Model) telemetryHeaderPanel(c *ui.Context, pal palette, items []telemet
 		})
 }
 
-func (m *Model) telemetryUsageHeader(c *ui.Context, pal palette, metrics api.Metrics, freshness panelFreshness) {
+func (m *Model) telemetryUsageHeader(c *ui.Context, pal palette, metrics api.Metrics, freshness panelFreshness, rangeUnsupported bool) {
 	loaded := !freshness.lastSuccess.IsZero()
 	var items []telemetryHeaderItem
 	if meta := m.telemetryUsageMetaLine(metrics, freshness); meta != "" {
 		items = append(items, telemetryHeaderItem{text: meta, color: pal.TextMuted})
+	}
+	if rangeUnsupported {
+		items = append(items, telemetryHeaderItem{text: m.Text("uRangeUnsupported"), color: pal.Warning, bold: true, maxLines: 2})
 	}
 	if line, stale := m.telemetryFreshnessLineFor("navTelemetry", freshness); line != "" {
 		color := pal.Warning
@@ -691,10 +776,45 @@ func (m *Model) telemetryRepoPanel(c *ui.Context, pal palette, rows []api.RepoMe
 		})
 }
 
+func (m *Model) telemetryUsageRangeBar(c *ui.Context, pal palette, selectedRange string) {
+	idx := usageRangeIndex(selectedRange)
+	labels := make([]string, len(usageRangeOptions))
+	for i, opt := range usageRangeOptions {
+		labels[i] = m.Text(opt.labelKey)
+	}
+	next := idx
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+		ui.Text(c, m.Text("uRangeLabel")).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
+		uiSegmentedCompact(c, &next, labels, "telemetry-usage-range").Shrink(1).MinWidth(0)
+	})
+	if next != idx && next >= 0 && next < len(usageRangeOptions) {
+		m.SetUsageRange(usageRangeOptions[next].key)
+	}
+}
+
 func (m *Model) telemetryUsageContent(c *ui.Context, pal palette) {
-	metrics, freshness := m.metricsSnapshot()
+	snap := m.usageMetricsSnapshot()
+	m.telemetryUsageRangeBar(c, pal, snap.selectedRange)
+
+	metrics := snap.metrics
+	freshness := snap.freshness
+	effectiveRange := snap.selectedRange
+	rangeUnsupported := false
+	if snap.selectedRange != snap.loadedRange {
+		if snap.unsupported {
+			effectiveRange = api.MetricsRangeAll
+			metrics.Range = api.MetricsRangeAll
+			rangeUnsupported = true
+		} else if snap.loading {
+			metrics = api.Metrics{Range: snap.selectedRange}
+			freshness = panelFreshness{}
+		} else {
+			metrics = api.Metrics{Range: snap.selectedRange}
+			freshness = panelFreshness{err: snap.freshness.err}
+		}
+	}
 	loaded := !freshness.lastSuccess.IsZero()
-	m.telemetryUsageHeader(c, pal, metrics, freshness)
+	m.telemetryUsageHeader(c, pal, metrics, freshness, rangeUnsupported)
 	tokVal, tokSub := m.telemetryTokensKPI(metrics, freshness)
 	cacheVal, cacheSub := m.telemetryCacheKPI(metrics, freshness)
 	speedVal, speedSub := m.telemetrySpeedKPI(metrics, freshness)
@@ -742,6 +862,9 @@ func (m *Model) telemetryUsageContent(c *ui.Context, pal palette) {
 
 	if metrics.TotalJobs == 0 {
 		emptyMsg := m.Text("uNoMetrics")
+		if effectiveRange != api.MetricsRangeAll {
+			emptyMsg = m.Text("uNoMetricsInRange")
+		}
 		if !loaded {
 			if freshness.err != nil {
 				emptyMsg = m.panelWarning("navTelemetry", freshness)

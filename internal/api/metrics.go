@@ -2,6 +2,7 @@ package api
 
 import (
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/engine"
@@ -9,6 +10,16 @@ import (
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
+)
+
+const (
+	MetricsRangeAll   = "all"
+	MetricsRangeToday = "today"
+	MetricsRange24h   = "24h"
+	MetricsRangeWeek  = "week"
+	MetricsRange7d    = "7d"
+	MetricsRangeMonth = "month"
+	MetricsRange30d   = "30d"
 )
 
 type RunMetric struct {
@@ -47,6 +58,9 @@ type RepoMetrics struct {
 }
 
 type Metrics struct {
+	Range             string               `json:"range,omitempty"`
+	RangeSince        *time.Time           `json:"range_since,omitempty"`
+	RangeUntil        *time.Time           `json:"range_until,omitempty"`
 	TotalJobs         int                  `json:"total_jobs"`
 	DoneJobs          int                  `json:"done_jobs"`
 	ErrorJobs         int                  `json:"error_jobs"`
@@ -153,9 +167,82 @@ func (g *usageAgg) add(a engine.AttemptView, class string) {
 	}
 }
 
+func resolveMetricsWindow(raw string, now time.Time) (name string, since, until time.Time, ok bool) {
+	name = strings.ToLower(strings.TrimSpace(raw))
+	if name == "" {
+		name = MetricsRangeAll
+	}
+	loc := now.Location()
+	if loc == nil {
+		loc = time.Local
+		now = now.In(loc)
+	}
+	y, mo, d := now.Date()
+	switch name {
+	case MetricsRangeAll:
+		return MetricsRangeAll, time.Time{}, time.Time{}, true
+	case MetricsRangeToday:
+		return MetricsRangeToday, time.Date(y, mo, d, 0, 0, 0, 0, loc), now, true
+	case MetricsRange24h:
+		return MetricsRange24h, now.Add(-24 * time.Hour), now, true
+	case MetricsRangeWeek:
+		wd := int(now.Weekday())
+		if wd == 0 {
+			wd = 7
+		}
+		return MetricsRangeWeek, time.Date(y, mo, d-(wd-1), 0, 0, 0, 0, loc), now, true
+	case MetricsRange7d:
+		return MetricsRange7d, now.Add(-7 * 24 * time.Hour), now, true
+	case MetricsRangeMonth:
+		return MetricsRangeMonth, time.Date(y, mo, 1, 0, 0, 0, 0, loc), now, true
+	case MetricsRange30d:
+		return MetricsRange30d, now.Add(-30 * 24 * time.Hour), now, true
+	default:
+		return "", time.Time{}, time.Time{}, false
+	}
+}
+
+func attemptMetricTime(a engine.AttemptView) time.Time {
+	if !a.FinishedAt.IsZero() {
+		return a.FinishedAt
+	}
+	return a.StartedAt
+}
+
+func filterAttemptsSince(attempts []engine.AttemptView, since time.Time) []engine.AttemptView {
+	if since.IsZero() {
+		return attempts
+	}
+	filtered := make([]engine.AttemptView, 0, len(attempts))
+	for _, a := range attempts {
+		ts := attemptMetricTime(a)
+		if !ts.IsZero() && !ts.Before(since) {
+			filtered = append(filtered, a)
+		}
+	}
+	return filtered
+}
+
 func buildMetrics(attempts []engine.AttemptView, snap *engine.Snapshot, doctor []store.DoctorResult, docErr error) Metrics {
+	return buildMetricsForWindow(attempts, snap, doctor, docErr, MetricsRangeAll, time.Time{}, time.Time{})
+}
+
+func buildMetricsForWindow(attempts []engine.AttemptView, snap *engine.Snapshot, doctor []store.DoctorResult, docErr error, rangeName string, since, until time.Time) Metrics {
+	if rangeName == "" {
+		rangeName = MetricsRangeAll
+	}
+	attempts = filterAttemptsSince(attempts, since)
 	m := Metrics{
+		Range:  rangeName,
 		Doctor: make([]store.DoctorResult, len(doctor)),
+	}
+	if !since.IsZero() {
+		s := since
+		m.RangeSince = &s
+	}
+	if !until.IsZero() {
+		u := until
+		m.RangeUntil = &u
 	}
 	for i, dr := range doctor {
 		if dr.Error != "" {

@@ -49,6 +49,9 @@ type fakeClient struct {
 	attempts            []engine.AttemptView
 	drafts              []store.Draft
 	metrics             api.Metrics
+	metricsByRange      map[string]api.Metrics
+	metricsRanges       []string
+	metricsLegacyIgnore bool
 	cfg                 store.Config
 	hasCfg              bool
 	cfgErr              error
@@ -329,6 +332,30 @@ func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.metrics, f.metricsErr
+}
+func (f *fakeClient) MetricsRange(_ context.Context, window string) (api.Metrics, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.metricsRanges = append(f.metricsRanges, window)
+	if f.metricsErr != nil {
+		return api.Metrics{}, f.metricsErr
+	}
+	if f.metricsLegacyIgnore {
+		return f.metrics, nil
+	}
+	if f.metricsByRange != nil {
+		if m, ok := f.metricsByRange[window]; ok {
+			if m.Range == "" && window != "" {
+				m.Range = window
+			}
+			return m, nil
+		}
+	}
+	m := f.metrics
+	if m.Range == "" && window != "" {
+		m.Range = window
+	}
+	return m, nil
 }
 func (f *fakeClient) Perf(context.Context) (perf.Snapshot, error) {
 	f.mu.Lock()

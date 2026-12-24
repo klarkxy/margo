@@ -279,3 +279,151 @@ func TestTelemetryUsageScopeMixedOutcomes(t *testing.T) {
 		})
 	}
 }
+
+func TestTelemetryUsageScopeRangesAndBounds(t *testing.T) {
+	loc := time.Local
+	until := time.Date(2026, 12, 24, 13, 8, 0, 0, loc)
+	todayStart := time.Date(2026, 12, 24, 0, 0, 0, 0, loc)
+	day24Start := until.Add(-24 * time.Hour)
+	weekStart := time.Date(2026, 12, 21, 0, 0, 0, 0, loc)
+	crossYearStart := time.Date(2025, 12, 15, 0, 0, 0, 0, loc)
+	crossYearEnd := time.Date(2026, 1, 14, 10, 0, 0, 0, loc)
+
+	if got := formatUsageRangeBounds(api.MetricsRangeToday, &todayStart, &until); got != "00:00–13:08" {
+		t.Fatalf("today bounds = %q, want 00:00–13:08", got)
+	}
+	if got := formatUsageRangeBounds(api.MetricsRange24h, &day24Start, &until); got != "12-23 13:08–13:08" {
+		t.Fatalf("24h bounds = %q, want 12-23 13:08–13:08", got)
+	}
+	if got := formatUsageRangeBounds(api.MetricsRangeWeek, &weekStart, &until); got != "12-21–12-24" {
+		t.Fatalf("week bounds = %q, want 12-21–12-24", got)
+	}
+	if got := formatUsageRangeBounds(api.MetricsRange30d, &crossYearStart, &crossYearEnd); got != "2025-12-15–2026-01-14" {
+		t.Fatalf("cross-year bounds = %q, want 2025-12-15–2026-01-14", got)
+	}
+
+	loaded := panelFreshness{lastSuccess: until}
+	metrics := api.Metrics{
+		Range:      api.MetricsRangeToday,
+		RangeSince: &todayStart,
+		RangeUntil: &until,
+		TotalJobs:  5,
+		DoneJobs:   4,
+		ErrorJobs:  1,
+		QueuedJobs: 2,
+	}
+	for _, tc := range []struct {
+		lang string
+		want string
+	}{
+		{lang: "zh", want: "数据范围：今天 (00:00–13:08) · 审查 5 次（已结束 5 = 成功 4 + 失败 1；取消 0 · 运行中 0） · 排队 2"},
+		{lang: "en", want: "Scope: Today (00:00–13:08) · 5 attempts (finished 5 = succeeded 4 + failed 1; canceled 0, running 0) · queued 2"},
+		{lang: "ja", want: "対象範囲：今日 (00:00–13:08)・レビュー 5 件（完了 5 = 成功 4 + 失敗 1；キャンセル 0・実行中 0）・待機 2"},
+	} {
+		m := NewModel(&fakeClient{status: api.Status{Language: tc.lang}})
+		if _, err := m.Refresh(context.Background()); err != nil {
+			t.Fatalf("refresh (%s): %v", tc.lang, err)
+		}
+		if meta := m.telemetryUsageMetaLine(metrics, loaded); !strings.Contains(meta, tc.want) {
+			t.Fatalf("meta (%s) = %q, want %q", tc.lang, meta, tc.want)
+		}
+	}
+}
+
+func TestTelemetryRangeSwitchErrorsAndLegacyFallback(t *testing.T) {
+	allMetrics := api.Metrics{
+		Range:      api.MetricsRangeAll,
+		TotalJobs:  10,
+		DoneJobs:   9,
+		ErrorJobs:  1,
+		UsageJobs:  10,
+		Usage:      llm.Usage{UncachedInput: 10000, Output: 2000},
+	}
+	todayMetrics := api.Metrics{
+		Range:      api.MetricsRangeToday,
+		TotalJobs:  2,
+		DoneJobs:   2,
+		UsageJobs:  2,
+		Usage:      llm.Usage{UncachedInput: 1000, Output: 200},
+	}
+	f := &fakeClient{
+		status:  api.Status{Language: "en"},
+		metrics: allMetrics,
+		metricsByRange: map[string]api.Metrics{
+			api.MetricsRangeToday: todayMetrics,
+		},
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+	if m.UsageRange() != api.MetricsRangeAll {
+		t.Fatalf("default usage range = %q, want all", m.UsageRange())
+	}
+
+	// Switch to today and wait for async load.
+	done := make(chan struct{}, 4)
+	m.Redraw = func() {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+	m.SetUsageRange(api.MetricsRangeToday)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async range refresh")
+	}
+	snap := m.usageMetricsSnapshot()
+	if snap.selectedRange != api.MetricsRangeToday || snap.loadedRange != api.MetricsRangeToday || snap.metrics.TotalJobs != 2 {
+		t.Fatalf("after switching to today: %+v", snap)
+	}
+
+	// Failing while switching to another range must not pretend today's data belongs to week.
+	f.mu.Lock()
+	f.metricsErr = errors.New("week read failed")
+	f.mu.Unlock()
+	m.SetUsageRange(api.MetricsRangeWeek)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for failed week range refresh")
+	}
+	snap = m.usageMetricsSnapshot()
+	if snap.selectedRange != api.MetricsRangeWeek || snap.loadedRange != api.MetricsRangeToday || snap.freshness.err == nil {
+		t.Fatalf("failed switch state = %+v", snap)
+	}
+	m.SetActivePage(PageTelemetry)
+	view := ui.NewTester(m.View, 1180, 760)
+	view.Frame()
+	texts := strings.Join(view.Texts(), " | ")
+	if strings.Contains(texts, formatTokens(todayMetrics.Usage.Total())) || !strings.Contains(texts, "week read failed") {
+		t.Fatalf("failed range switch showed wrong-range data or dropped error: %q", texts)
+	}
+
+	// Legacy daemon ignores ?range=... and returns Range=="": fall back honestly to all-time with notice.
+	f.mu.Lock()
+	f.metricsErr = nil
+	f.metricsLegacyIgnore = true
+	f.metrics = api.Metrics{TotalJobs: 10, DoneJobs: 9, ErrorJobs: 1, UsageJobs: 10, Usage: llm.Usage{UncachedInput: 10000, Output: 2000}}
+	f.mu.Unlock()
+	m.SetUsageRange(api.MetricsRangeMonth)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for legacy fallback refresh")
+	}
+	snap = m.usageMetricsSnapshot()
+	if !snap.unsupported || snap.loadedRange != api.MetricsRangeAll {
+		t.Fatalf("legacy daemon snapshot = %+v, want unsupported=true loadedRange=all", snap)
+	}
+	view.Frame()
+	if !view.HasText(m.Text("uRangeUnsupported")) {
+		t.Fatalf("legacy daemon missing fallback notice: %q", view.Texts())
+	}
+	if !strings.Contains(strings.Join(view.Texts(), " "), "Scope: all 10 attempts") {
+		t.Fatalf("legacy daemon should label scope as all-time: %q", view.Texts())
+	}
+}

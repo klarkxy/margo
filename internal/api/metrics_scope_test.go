@@ -111,3 +111,147 @@ func TestBuildMetricsDoesNotDoubleCountReasoningInModelSort(t *testing.T) {
 		t.Fatalf("ByModel order = %+v, want model-b first (Total=800 > 600)", m.ByModel)
 	}
 }
+
+func TestResolveMetricsWindow(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*3600)
+	// Thursday, 2026-12-24 13:09:00+08:00
+	thu := time.Date(2026, 12, 24, 13, 9, 0, 0, loc)
+
+	name, since, until, ok := resolveMetricsWindow("", thu)
+	if !ok || name != MetricsRangeAll || !since.IsZero() || !until.IsZero() {
+		t.Fatalf("empty range = (%q, %v, %v, %v)", name, since, until, ok)
+	}
+
+	name, since, until, ok = resolveMetricsWindow("TODAY", thu)
+	wantToday := time.Date(2026, 12, 24, 0, 0, 0, 0, loc)
+	if !ok || name != MetricsRangeToday || !since.Equal(wantToday) || !until.Equal(thu) {
+		t.Fatalf("today = (%q, %v, %v, %v), want %v", name, since, until, ok, wantToday)
+	}
+
+	name, since, until, ok = resolveMetricsWindow(MetricsRange24h, thu)
+	if !ok || name != MetricsRange24h || !since.Equal(thu.Add(-24*time.Hour)) || !until.Equal(thu) {
+		t.Fatalf("24h = (%q, %v, %v, %v)", name, since, until, ok)
+	}
+
+	name, since, until, ok = resolveMetricsWindow(MetricsRangeWeek, thu)
+	wantMon := time.Date(2026, 12, 21, 0, 0, 0, 0, loc)
+	if !ok || name != MetricsRangeWeek || !since.Equal(wantMon) || !until.Equal(thu) {
+		t.Fatalf("week(thu) = (%q, %v, %v, %v), want %v", name, since, until, ok, wantMon)
+	}
+
+	// Sunday belongs to the week starting the prior Monday.
+	sun := time.Date(2026, 12, 27, 10, 0, 0, 0, loc)
+	_, sinceSun, _, ok := resolveMetricsWindow(MetricsRangeWeek, sun)
+	if !ok || !sinceSun.Equal(wantMon) {
+		t.Fatalf("week(sun) since = %v, want %v", sinceSun, wantMon)
+	}
+
+	// Wednesday Jan 1 crosses back into prior year's Monday Dec 30.
+	newYear := time.Date(2025, 1, 1, 9, 0, 0, 0, loc)
+	wantNewYearMon := time.Date(2024, 12, 30, 0, 0, 0, 0, loc)
+	_, sinceNY, _, ok := resolveMetricsWindow(MetricsRangeWeek, newYear)
+	if !ok || !sinceNY.Equal(wantNewYearMon) {
+		t.Fatalf("week(jan1) since = %v, want %v", sinceNY, wantNewYearMon)
+	}
+
+	name, since, until, ok = resolveMetricsWindow(MetricsRange7d, thu)
+	if !ok || name != MetricsRange7d || !since.Equal(thu.Add(-7*24*time.Hour)) || !until.Equal(thu) {
+		t.Fatalf("7d = (%q, %v, %v, %v)", name, since, until, ok)
+	}
+
+	name, since, until, ok = resolveMetricsWindow(MetricsRangeMonth, thu)
+	wantMonth := time.Date(2026, 12, 1, 0, 0, 0, 0, loc)
+	if !ok || name != MetricsRangeMonth || !since.Equal(wantMonth) || !until.Equal(thu) {
+		t.Fatalf("month = (%q, %v, %v, %v), want %v", name, since, until, ok, wantMonth)
+	}
+
+	name, since, until, ok = resolveMetricsWindow(MetricsRange30d, thu)
+	if !ok || name != MetricsRange30d || !since.Equal(thu.Add(-30*24*time.Hour)) || !until.Equal(thu) {
+		t.Fatalf("30d = (%q, %v, %v, %v)", name, since, until, ok)
+	}
+
+	if _, _, _, ok := resolveMetricsWindow("invalid", thu); ok {
+		t.Fatal("expected invalid range to fail")
+	}
+}
+
+func TestBuildMetricsForWindowSlicing(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*3600)
+	// Thursday 2026-12-24 13:00+08:00
+	now := time.Date(2026, 12, 24, 13, 0, 0, 0, loc)
+	mk := func(id, repo, model, outcome string, started, finished time.Time, tokens int) engine.AttemptView {
+		return engine.AttemptView{
+			ID:         id,
+			PR:         repo + "#1",
+			Head:       "h",
+			Trigger:    "watch",
+			Model:      model,
+			StartedAt:  started,
+			FinishedAt: finished,
+			Outcome:    outcome,
+			Usage:      &state.Usage{UncachedInput: tokens},
+		}
+	}
+
+	attempts := []engine.AttemptView{
+		// Running right now (today)
+		mk("a-running", "o/today", "m-today", "", now.Add(-5*time.Minute), time.Time{}, 10),
+		// Finished today 2h ago (today)
+		mk("a-today", "o/today", "m-today", state.OutcomeSucceeded, now.Add(-2*time.Hour-time.Minute), now.Add(-2*time.Hour), 100),
+		// Started yesterday 23:55, finished today 00:05 (counts in today via FinishedAt)
+		mk("a-midnight", "o/today", "m-today", state.OutcomeSucceeded, time.Date(2026, 12, 23, 23, 55, 0, 0, loc), time.Date(2026, 12, 24, 0, 5, 0, 0, loc), 50),
+		// Yesterday evening 18h ago (in 24h, week, 7d, month, 30d; NOT today)
+		mk("a-24h", "o/day", "m-day", state.OutcomeFailed, now.Add(-18*time.Hour-time.Minute), now.Add(-18*time.Hour), 200),
+		// Monday Dec 21 10:00 (in week, 7d, month, 30d; NOT 24h)
+		mk("a-week", "o/week", "m-week", state.OutcomeSucceeded, time.Date(2026, 12, 21, 9, 59, 0, 0, loc), time.Date(2026, 12, 21, 10, 0, 0, 0, loc), 400),
+		// 5 days ago Dec 19 (in 7d, month, 30d; NOT week)
+		mk("a-7d", "o/7d", "m-7d", state.OutcomeSucceeded, now.Add(-5*24*time.Hour-time.Minute), now.Add(-5*24*time.Hour), 800),
+		// Dec 5 (in month, 30d; NOT 7d)
+		mk("a-month", "o/month", "m-month", state.OutcomeSucceeded, time.Date(2026, 12, 5, 10, 0, 0, 0, loc), time.Date(2026, 12, 5, 10, 1, 0, 0, loc), 1600),
+		// Nov 28 (26 days ago: in 30d; NOT month)
+		mk("a-30d", "o/30d", "m-30d", state.OutcomeSucceeded, time.Date(2026, 11, 28, 10, 0, 0, 0, loc), time.Date(2026, 11, 28, 10, 1, 0, 0, loc), 3200),
+		// Nov 1 (53 days ago: only in all)
+		mk("a-old", "o/old", "m-old", state.OutcomeSucceeded, time.Date(2026, 11, 1, 10, 0, 0, 0, loc), time.Date(2026, 11, 1, 10, 1, 0, 0, loc), 6400),
+	}
+	doctor := []store.DoctorResult{{Provider: "p", Model: "m", SystemOK: true, ToolsOK: true, CacheOK: true}}
+
+	cases := []struct {
+		rng       string
+		wantJobs  int
+		wantTok   int
+		wantSince bool
+	}{
+		{MetricsRangeToday, 3, 160, true},
+		{MetricsRange24h, 4, 360, true},
+		{MetricsRangeWeek, 5, 760, true},
+		{MetricsRange7d, 6, 1560, true},
+		{MetricsRangeMonth, 7, 3160, true},
+		{MetricsRange30d, 8, 6360, true},
+		{MetricsRangeAll, 9, 12760, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.rng, func(t *testing.T) {
+			name, since, until, ok := resolveMetricsWindow(tc.rng, now)
+			if !ok {
+				t.Fatalf("resolveMetricsWindow(%q) failed", tc.rng)
+			}
+			got := buildMetricsForWindow(attempts, nil, doctor, nil, name, since, until)
+			if got.Range != tc.rng {
+				t.Fatalf("Range = %q, want %q", got.Range, tc.rng)
+			}
+			if (got.RangeSince != nil) != tc.wantSince || (got.RangeUntil != nil) != tc.wantSince {
+				t.Fatalf("bounds presence = (%v, %v), want %v", got.RangeSince != nil, got.RangeUntil != nil, tc.wantSince)
+			}
+			if got.TotalJobs != tc.wantJobs {
+				t.Fatalf("TotalJobs = %d, want %d", got.TotalJobs, tc.wantJobs)
+			}
+			if got.Usage.Total() != tc.wantTok {
+				t.Fatalf("Usage.Total() = %d, want %d", got.Usage.Total(), tc.wantTok)
+			}
+			if len(got.Doctor) != 1 {
+				t.Fatalf("Doctor results dropped for range %q: %+v", tc.rng, got.Doctor)
+			}
+		})
+	}
+}
