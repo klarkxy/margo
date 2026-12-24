@@ -28,7 +28,7 @@ func (m *Model) overviewPage(c *ui.Context, status api.Status, attempts []engine
 			running++
 		}
 	}
-	if status.Health != nil && status.Running > running {
+	if status.Running > running {
 		running = status.Running
 	}
 	queued := 0
@@ -359,9 +359,7 @@ func (m *Model) overviewRecentSection(c *ui.Context, attempts []engine.AttemptVi
 			uiSectionHeader(c, m.Text("ovRecentRuns"), fmt.Sprint(len(recent)))
 			ui.Spacer(c)
 			if uiButtonSmall(c, m.Text("ovViewAllRuns"), btnQuiet).Clicked() {
-				m.mu.Lock()
-				m.runPage = runHistoryPage{}
-				m.mu.Unlock()
+				m.resetHistoryPage()
 				m.navigate(navRuns)
 				m.runsTab = runsQueue
 				m.queueFilter = queueFilterHistory
@@ -394,9 +392,7 @@ func (m *Model) overviewRecentSection(c *ui.Context, attempts []engine.AttemptVi
 					}
 					meta := strings.Join(metaParts, " · ")
 					open := func() {
-						m.mu.Lock()
-						m.runPage = runHistoryPage{}
-						m.mu.Unlock()
+						m.resetHistoryPage()
 						m.navigate(navRuns)
 						m.runsTab = runsQueue
 						m.queueFilter = queueFilterHistory

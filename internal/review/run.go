@@ -715,7 +715,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 		var httpErr *llm.HTTPError
 		if errors.As(dirErr, &httpErr) {
-			return httpErr.Retryable() || httpErr.IsQuotaExhausted()
+			return httpErr.Retryable()
 		}
 		var streamErr *llm.StreamError
 		if errors.As(dirErr, &streamErr) {
@@ -766,6 +766,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			}
 		}
 		if succeeded == 0 {
+			if inc := collectRetryableIncomplete(); inc != nil {
+				writeFailures()
+				return result, inc
+			}
 			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
 			writeFailures()
 			return result, fmt.Errorf("%w: no reviewer finished within %s of active review time (timeout)", ErrReviewTimeout, opts.Timeout)
@@ -1382,12 +1386,12 @@ func runDirectionReviewersWithCheckpoint(
 				errs[i] = err
 				outcomes[i].err = err
 				var idleErr *llm.StreamIdleError
-				if persistCheckpoints && !errors.As(err, &idleErr) {
-					switch classifyFailure(err) {
-					case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
+				if persistCheckpoints {
+					if isTruncatedStop(outcomes[i].stats) {
 						cp.clearInProgressAgent(name)
-					default:
-						if isTruncatedStop(outcomes[i].stats) {
+					} else if !errors.As(err, &idleErr) {
+						switch classifyFailure(err) {
+						case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
 							cp.clearInProgressAgent(name)
 						}
 					}
