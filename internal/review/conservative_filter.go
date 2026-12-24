@@ -414,7 +414,7 @@ func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidenc
 		}
 		b.WriteByte('\n')
 	}
-	fmt.Fprintf(&b, "## Output format\n\nWrite `reasoning` in %s. Always emit `analysis` BEFORE `comment_ids` so you evaluate protected subjects and removal grounds before selecting IDs to remove. Reply without calling any tool, with JSON in this exact format and nothing else:\n\n", languageName(language))
+	b.WriteString("## Output format\n\nWrite `reasoning` in English. Always emit `analysis` BEFORE `comment_ids` so you evaluate protected subjects and removal grounds before selecting IDs to remove. Reply without calling any tool, with JSON in this exact format and nothing else:\n\n")
 	b.WriteString("```json\n")
 	b.WriteString(`{
   "analysis": [

@@ -484,3 +484,71 @@ func TestFrozenWorktreeOmitsLiveInputNoticeAndPreservesPrefixes(t *testing.T) {
 		}
 	}
 }
+
+func TestInternalReasoningAndHandoffsDefaultToEnglish(t *testing.T) {
+	input := testInput()
+	input.Prior = []source.PriorFinding{{Finding: finding.Finding{
+		ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityError,
+		Path: "x.go", StartLine: 1, EndLine: 1, Title: "t", Scenario: "s",
+	}}}
+	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
+
+	for _, tc := range []struct {
+		code     string
+		wantName string
+	}{
+		{code: "zh", wantName: "Simplified Chinese"},
+		{code: "ja", wantName: "Japanese"},
+		{code: "en", wantName: "English"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			common := BuildCommon(input, tc.code)
+			if !strings.Contains(common.System, "Always do your internal thinking, reasoning, and intermediate handoffs in English, regardless of the final output language.") {
+				t.Fatalf("system prompt missing English internal reasoning instruction:\n%s", common.System)
+			}
+			if !strings.Contains(common.System, "Write `title`, `scenario`, `evidence` notes, `example`, and `fix` in "+tc.wantName+".") {
+				t.Fatalf("system prompt lost localized finding language %q:\n%s", tc.wantName, common.System)
+			}
+
+			survey := SurveyTask(input, tc.code)
+			if !strings.Contains(survey, "Write the reply in English, as plain text with these three sections:") {
+				t.Fatalf("survey task should request English handoff:\n%s", survey)
+			}
+			if tc.code != "en" && strings.Contains(survey, tc.wantName) {
+				t.Fatalf("survey task should not localize intermediate handoff to %q:\n%s", tc.wantName, survey)
+			}
+
+			planTask := PlanTask(input, tc.code)
+			wantPlanLine := "Write `name`, `focus`, and `questions` in English (keep `assessment.summary` and `assessment.direction` in " + tc.wantName + ")."
+			if !strings.Contains(planTask, wantPlanLine) {
+				t.Fatalf("plan task missing %q:\n%s", wantPlanLine, planTask)
+			}
+			if !strings.Contains(planTask, "write them in "+tc.wantName) {
+				t.Fatalf("plan task lost localized assessment instruction %q:\n%s", tc.wantName, planTask)
+			}
+
+			reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, tc.code)
+			if !strings.Contains(reviewTask, "write them in "+tc.wantName) {
+				t.Fatalf("single-group review task lost localized assessment instruction %q:\n%s", tc.wantName, reviewTask)
+			}
+
+			recheck := RecheckTask(input.Prior, tc.code)
+			if !strings.Contains(recheck, "Write each note in "+tc.wantName+" in one or two sentences.") {
+				t.Fatalf("recheck task lost localized note language %q:\n%s", tc.wantName, recheck)
+			}
+
+			filter := BuildConservativeFilterTask([]finding.Finding{input.Prior[0].Finding}, nil, tc.code)
+			if !strings.Contains(filter, "Write `reasoning` in English.") {
+				t.Fatalf("conservative filter task should request English reasoning:\n%s", filter)
+			}
+			if tc.code != "en" && strings.Contains(filter, tc.wantName) {
+				t.Fatalf("conservative filter task should not localize reasoning to %q:\n%s", tc.wantName, filter)
+			}
+		})
+	}
+
+	compaction := template("compaction.md")
+	if !strings.Contains(compaction, "Write the summary in English") {
+		t.Fatalf("compaction prompt should instruct English summary:\n%s", compaction)
+	}
+}
