@@ -1,0 +1,155 @@
+package tray
+
+import (
+	"fmt"
+	"sort"
+)
+
+// msg is one string in the three UI languages.
+type msg struct{ zh, en, ja string }
+
+var catalog = map[string]msg{}
+
+// register adds strings to the catalog. Each page file registers its own
+// strings from init; a duplicate key is a programming error.
+func register(m map[string]msg) {
+	for k, v := range m {
+		if _, dup := catalog[k]; dup {
+			panic("tray: duplicate string key " + k)
+		}
+		catalog[k] = v
+	}
+}
+
+func tr(lang, key string) string {
+	m, ok := catalog[key]
+	if !ok {
+		return key
+	}
+	switch lang {
+	case "en":
+		return m.en
+	case "ja":
+		return m.ja
+	default:
+		return m.zh
+	}
+}
+
+func trf(lang, key string, args ...any) string { return fmt.Sprintf(tr(lang, key), args...) }
+
+// T returns a string in the window's language. UI thread.
+func (a *App) T(key string) string { return tr(a.Language(), key) }
+
+// Tf formats a string in the window's language. UI thread.
+func (a *App) Tf(key string, args ...any) string { return trf(a.Language(), key, args...) }
+
+// catalogKeys lists every key, for tests.
+func catalogKeys() []string {
+	keys := make([]string, 0, len(catalog))
+	for k := range catalog {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func init() {
+	register(map[string]msg{
+		// Navigation.
+		"nav.prs":      {"PR", "Pull requests", "PR"},
+		"nav.repos":    {"仓库", "Repositories", "リポジトリ"},
+		"nav.usage":    {"用量", "Usage", "使用量"},
+		"nav.settings": {"设置", "Settings", "設定"},
+
+		// Service state.
+		"service.online":         {"运行中", "Running", "稼働中"},
+		"service.paused":         {"已暂停", "Paused", "一時停止中"},
+		"service.offline":        {"服务未运行", "Service not running", "サービス停止中"},
+		"service.starting":       {"正在启动服务", "Starting service", "サービスを起動中"},
+		"service.startFailed":    {"服务启动失败", "Service failed to start", "サービスの起動に失敗"},
+		"service.recovering":     {"服务正在恢复", "Service is recovering", "サービスを復旧中"},
+		"service.recoveryFailed": {"服务恢复失败，请查看日志", "Service recovery failed; check the log", "サービスの復旧に失敗しました。ログを確認してください"},
+		"service.degraded":       {"部分数据未能刷新", "Some data failed to refresh", "一部のデータを更新できませんでした"},
+		"service.start":          {"启动服务", "Start service", "サービスを起動"},
+		"service.pause":          {"暂停", "Pause", "一時停止"},
+		"service.resume":         {"恢复", "Resume", "再開"},
+		"service.reviewing":      {"审查 %d/%d", "Reviewing %d/%d", "レビュー中 %d/%d"},
+		"service.lastPoll":       {"上次轮询", "Last poll", "前回のポーリング"},
+		"service.workers":        {"Worker", "Workers", "ワーカー"},
+		"service.hourStarts":     {"近 1 小时启动", "Starts in last hour", "直近 1 時間の開始"},
+		"service.dayStarts":      {"近 24 小时启动", "Starts in last 24 h", "直近 24 時間の開始"},
+		"service.dayTokens":      {"今日 Token", "Tokens today", "本日のトークン"},
+		"service.version":        {"版本", "Version", "バージョン"},
+		"service.unlimited":      {"不限", "No limit", "無制限"},
+
+		// Tray icon and menu.
+		"tray.counts":      {"审查中 %d · 需处理 %d", "Reviewing %d · Needs you %d", "レビュー中 %d · 要対応 %d"},
+		"tray.open":        {"打开 Margo", "Open Margo", "Margo を開く"},
+		"tray.pause":       {"暂停监控", "Pause watching", "監視を一時停止"},
+		"tray.resume":      {"恢复监控", "Resume watching", "監視を再開"},
+		"tray.openAtLogin": {"开机启动", "Open at login", "ログイン時に起動"},
+		"tray.notify":      {"桌面通知", "Desktop notifications", "デスクトップ通知"},
+		"tray.quit":        {"退出", "Quit", "終了"},
+
+		// Notifications.
+		"notify.ready0":        {"%s 审查完成，没有意见，等待发布", "%s reviewed with no comments; ready to publish", "%s のレビューが完了しました（指摘なし）。公開待ちです"},
+		"notify.ready":         {"%s 审查完成，%d 条意见等待发布", "%s reviewed; %d comments ready to publish", "%s のレビューが完了しました。指摘 %d 件が公開待ちです"},
+		"notify.posted0":       {"已发布 %s 的审查，没有意见", "Published the review of %s with no comments", "%s のレビューを公開しました（指摘なし）"},
+		"notify.posted":        {"已发布 %s 的审查，%d 条意见", "Published the review of %s with %d comments", "%s のレビューを公開しました（指摘 %d 件）"},
+		"notify.failed":        {"%s 审查失败", "Review of %s failed", "%s のレビューに失敗しました"},
+		"notify.publishFailed": {"%s 发布失败", "Publishing %s failed", "%s の公開に失敗しました"},
+
+		// PR display states.
+		"kind.skipped": {"已跳过", "Skipped", "スキップ"},
+		"kind.queued":  {"排队", "Queued", "待機中"},
+		"kind.ci":      {"等待 CI", "Waiting for CI", "CI 待ち"},
+		"kind.running": {"审查中", "Reviewing", "レビュー中"},
+		"kind.draft":   {"待发布", "To publish", "公開待ち"},
+		"kind.done":    {"已完成", "Done", "完了"},
+		"kind.failed":  {"失败", "Failed", "失敗"},
+		"kind.closed":  {"已关闭", "Closed", "クローズ"},
+
+		"attn.failed":     {"审查失败，自动重试已停止", "Review failed; automatic retries stopped", "レビューに失敗し、自動再試行を停止しました"},
+		"attn.publishErr": {"发布到 GitHub 失败", "Publishing to GitHub failed", "GitHub への公開に失敗しました"},
+		"attn.draft":      {"草稿等待发布", "Draft waits to be published", "下書きが公開待ちです"},
+		"attn.reconcile":  {"上次发布结果未确认，请先核对", "The last publish is unconfirmed; check it first", "前回の公開結果が未確認です。先に確認してください"},
+
+		// Common words and actions.
+		"common.failed":   {"失败", "Failed", "失敗"},
+		"common.cancel":   {"取消", "Cancel", "キャンセル"},
+		"common.confirm":  {"确认", "Confirm", "確認"},
+		"common.save":     {"保存", "Save", "保存"},
+		"common.discard":  {"放弃", "Discard", "破棄"},
+		"common.close":    {"关闭", "Close", "閉じる"},
+		"common.retry":    {"重试", "Retry", "再試行"},
+		"common.refresh":  {"刷新", "Refresh", "更新"},
+		"common.edit":     {"编辑", "Edit", "編集"},
+		"common.remove":   {"移除", "Remove", "削除"},
+		"common.add":      {"添加", "Add", "追加"},
+		"common.default":  {"默认", "Default", "デフォルト"},
+		"common.defaultV": {"默认（%s）", "Default (%s)", "デフォルト（%s）"},
+		"common.none":     {"无", "None", "なし"},
+		"common.loading":  {"加载中…", "Loading…", "読み込み中…"},
+		"common.unknown":  {"未知", "Unknown", "不明"},
+		"common.on":       {"开", "On", "オン"},
+		"common.off":      {"关", "Off", "オフ"},
+		"common.search":   {"搜索", "Search", "検索"},
+		"common.openGH":   {"在 GitHub 打开", "Open on GitHub", "GitHub で開く"},
+		"common.copied":   {"已复制", "Copied", "コピーしました"},
+		"common.saved":    {"已保存", "Saved", "保存しました"},
+		"common.done":     {"完成", "Done", "完了"},
+		"common.more":     {"更多", "More", "その他"},
+		"common.empty":    {"暂无内容", "Nothing here", "項目がありません"},
+		"common.inherit":  {"继承：%s", "Inherited: %s", "継承: %s"},
+		"common.reset":    {"恢复继承", "Reset to inherited", "継承に戻す"},
+
+		// Relative time.
+		"time.justNow":   {"刚刚", "just now", "たった今"},
+		"time.minutes":   {"%d 分钟前", "%dm ago", "%d 分前"},
+		"time.hours":     {"%d 小时前", "%dh ago", "%d 時間前"},
+		"time.yesterday": {"昨天", "yesterday", "昨日"},
+		"time.days":      {"%d 天前", "%dd ago", "%d 日前"},
+		"time.in":        {"%s 后", "in %s", "%s 後"},
+	})
+}

@@ -1,330 +1,132 @@
 package tray
 
-import (
-	"strings"
-	"time"
+import "github.com/egoist/mygo/ui"
 
-	"github.com/egoist/mygo/ui"
-)
-
+// palette holds every color the window uses. Views take colors only from
+// here (through pal), never from literals.
 type palette struct {
-	Dark         bool
-	Canvas       ui.Color
-	Surface      ui.Color
-	SurfaceMuted ui.Color
-	SurfaceHover ui.Color
-	Border       ui.Color
-	BorderStrong ui.Color
-	Text         ui.Color
-	TextMuted    ui.Color
-	TextDim      ui.Color
-	Accent       ui.Color
-	AccentHover  ui.Color
-	AccentText   ui.Color
-	AccentSoft   ui.Color
-	Danger       ui.Color
-	Warning      ui.Color
-	Success      ui.Color
-	Info         ui.Color
-}
-
-func tinted(color ui.Color, dark bool) ui.Color {
-	if dark {
-		return color.Alpha(0.18)
-	}
-	return color.Alpha(0.12)
-}
-
-func makePalette(dark bool, canvas, surface, surfaceMuted, surfaceHover, border, borderStrong, text, textMuted, textDim, accent, accentHover, accentText, danger, warning, success, info string) palette {
-	p := palette{
-		Dark:         dark,
-		Canvas:       ui.Hex(canvas),
-		Surface:      ui.Hex(surface),
-		SurfaceMuted: ui.Hex(surfaceMuted),
-		SurfaceHover: ui.Hex(surfaceHover),
-		Border:       ui.Hex(border),
-		BorderStrong: ui.Hex(borderStrong),
-		Text:         ui.Hex(text),
-		TextMuted:    ui.Hex(textMuted),
-		TextDim:      ui.Hex(textDim),
-		Accent:       ui.Hex(accent),
-		AccentHover:  ui.Hex(accentHover),
-		AccentText:   ui.Hex(accentText),
-		Danger:       ui.Hex(danger),
-		Warning:      ui.Hex(warning),
-		Success:      ui.Hex(success),
-		Info:         ui.Hex(info),
-	}
-	p.AccentSoft = tinted(p.Accent, dark)
-	return p
-}
-
-var darkPalette = makePalette(true,
-	"#15171B", "#1C1F24", "#181A1E", "#23272D", "#2C3138", "#3D434C",
-	"#E6E8EB", "#A1A8B2", "#6F7782",
-	"#9D8BFF", "#B0A1FF", "#16131F",
-	"#F07A7A", "#E2A947", "#57C690", "#73A9FF",
-)
-
-var lightPalette = makePalette(false,
-	"#F5F6F8", "#FFFFFF", "#EFF1F4", "#F2F4F7", "#DFE3E8", "#C5CCD5",
-	"#1C2026", "#5B6470", "#8C95A1",
-	"#5B3FD9", "#4C31C4", "#FFFFFF",
-	"#C53030", "#A86100", "#1E7F46", "#2563C9",
-)
-
-func paletteFor(dark bool) palette {
-	if dark {
-		return darkPalette
-	}
-	return lightPalette
-}
-
-func pal(c *ui.Context) palette {
-	if c != nil && c.Theme() != nil && c.Theme().Dark {
-		return darkPalette
-	}
-	return lightPalette
-}
-
-func dialogShadow(dark bool) ui.Color {
-	if dark {
-		return ui.Hex("#000000").Alpha(0.35)
-	}
-	return ui.Hex("#000000").Alpha(0.12)
+	Bg, Surface, SurfaceHover, Sidebar ui.Color
+	Border, Divider                    ui.Color
+	Text, Muted, Faint                 ui.Color
+	Accent, AccentHover, AccentText    ui.Color
+	AccentSoft                         ui.Color
+	Success, Warning, Danger, Info     ui.Color
+	SuccessSoft, WarningSoft           ui.Color
+	DangerSoft, InfoSoft, NeutralSoft  ui.Color
 }
 
 var (
-	uiCardTransition = ui.ElementTransition{
-		Position:  true,
-		Colors:    true,
-		Shadows:   true,
-		Animation: &ui.Snappy,
+	lightPalette = palette{
+		Bg:           ui.Hex("#ffffff"),
+		Surface:      ui.Hex("#f6f6f8"),
+		SurfaceHover: ui.Hex("#ececf1"),
+		Sidebar:      ui.Hex("#f4f4f6"),
+		Border:       ui.Hex("#dcdce3"),
+		Divider:      ui.Hex("#e8e8ee"),
+		Text:         ui.Hex("#1d1d22"),
+		Muted:        ui.Hex("#62626e"),
+		Faint:        ui.Hex("#9a9aa6"),
+		Accent:       ui.Hex("#6d5ae6"),
+		AccentHover:  ui.Hex("#5e4bd6"),
+		AccentText:   ui.Hex("#ffffff"),
+		AccentSoft:   ui.Hex("#eeebfd"),
+		Success:      ui.Hex("#1f8a4c"),
+		Warning:      ui.Hex("#b26b00"),
+		Danger:       ui.Hex("#c93434"),
+		Info:         ui.Hex("#2f6fd0"),
+		SuccessSoft:  ui.Hex("#e5f4ea"),
+		WarningSoft:  ui.Hex("#fbf0dc"),
+		DangerSoft:   ui.Hex("#fbe7e7"),
+		InfoSoft:     ui.Hex("#e6effb"),
+		NeutralSoft:  ui.Hex("#eeeef2"),
 	}
-	uiShadowTransition = ui.ElementTransition{
-		Colors:    true,
-		Shadows:   true,
-		Animation: &ui.Snappy,
-	}
-	uiDialogTransition = ui.ElementTransition{
-		Animation: &ui.Snappy,
-		Enter:     &ui.Motion{Scale: 0.98, Opacity: 0},
-	}
-	uiPanelTransition = ui.ElementTransition{
-		Colors:    true,
-		Animation: &ui.Snappy,
-	}
-	uiColorTransition = ui.ElementTransition{
-		Colors:    true,
-		Animation: &ui.Snappy,
+	darkPalette = palette{
+		Bg:           ui.Hex("#18181c"),
+		Surface:      ui.Hex("#222228"),
+		SurfaceHover: ui.Hex("#2b2b33"),
+		Sidebar:      ui.Hex("#1e1e23"),
+		Border:       ui.Hex("#34343d"),
+		Divider:      ui.Hex("#2a2a31"),
+		Text:         ui.Hex("#ececf1"),
+		Muted:        ui.Hex("#a3a3b0"),
+		Faint:        ui.Hex("#6f6f7c"),
+		Accent:       ui.Hex("#8b7cf6"),
+		AccentHover:  ui.Hex("#9a8df8"),
+		AccentText:   ui.Hex("#ffffff"),
+		AccentSoft:   ui.Hex("#2c2847"),
+		Success:      ui.Hex("#4cc27e"),
+		Warning:      ui.Hex("#e0a23a"),
+		Danger:       ui.Hex("#ef6b6b"),
+		Info:         ui.Hex("#6aa3f0"),
+		SuccessSoft:  ui.Hex("#1d3326"),
+		WarningSoft:  ui.Hex("#3a2f1a"),
+		DangerSoft:   ui.Hex("#3d2224"),
+		InfoSoft:     ui.Hex("#1d2b40"),
+		NeutralSoft:  ui.Hex("#2a2a31"),
 	}
 )
 
-func applyDialogChrome(backdrop, panel ui.Element, colors palette) {
-	scrim := ui.Hex("#000000").Alpha(0.32)
-	if colors.Dark {
-		scrim = ui.Hex("#000000").Alpha(0.48)
-	}
-	backdrop.Background(scrim)
-	panel.
-		Background(colors.Surface).
-		Border(1, colors.Border).
-		Radius(10).
-		Shadow(0, 8, 24, 0, dialogShadow(colors.Dark)).
-		Transition(uiDialogTransition)
-}
-
-func uiTheme(dark bool) *ui.Theme {
-	colors := paletteFor(dark)
-	var t *ui.Theme
-	if dark {
-		t = ui.DarkTheme()
-	} else {
-		t = ui.LightTheme()
-	}
-	t.Dark = dark
-	t.Background = colors.Canvas
-	t.Surface = colors.Surface
-	t.SurfaceHover = colors.SurfaceHover
-	t.SurfacePressed = colors.SurfaceHover
-	t.Border = colors.BorderStrong
-	t.Text = colors.Text
-	t.TextMuted = colors.TextMuted
-	t.Accent = colors.Accent
-	t.AccentHover = colors.AccentHover
-	t.AccentPressed = colors.AccentHover
-	t.AccentText = colors.AccentText
-	t.InactiveAccent = colors.Accent
-	t.Danger = colors.Danger
-	t.Warning = colors.Warning
-	t.Success = colors.Success
-	t.Focus = colors.Accent
-	t.FocusRingWidth = 1.5
-	t.FocusRingOffset = 1
-	t.Scrollbar = colors.BorderStrong
-	t.ScrollbarWidth = 6
-	t.Radius = 6
-	t.FontSize = 13
-	return t
-}
-
-func drawRoundedSurface(p *ui.Painter, r ui.Rect, bg, border ui.Color, radius float32) {
-	if r.W <= 0 || r.H <= 0 {
-		return
-	}
-	p.Fill(r, bg, radius)
-	if border != ui.Transparent {
-		p.Stroke(r, border, radius, 1)
-	}
-}
-
-func drawPanel(p *ui.Painter, r ui.Rect, bg, border ui.Color) {
-	drawRoundedSurface(p, r, bg, border, 8)
-}
-
-func drawListRow(p *ui.Painter, r ui.Rect, colors palette, hovered, selected bool) {
-	bg, border := colors.Surface, colors.Border
-	if hovered {
-		bg = colors.SurfaceHover
-	}
-	if selected {
-		bg, border = colors.AccentSoft, colors.Accent
-	}
-	drawRoundedSurface(p, r, bg, border, 6)
-}
-
-type btnVariant int
-
+// Type scale and spacing, in DIPs.
 const (
-	btnPrimary btnVariant = iota
-	btnSecondary
-	btnQuiet
-	btnDanger
-	btnDangerSolid
+	fsSmall   = 12
+	fsBody    = 13
+	fsSection = 15
+	fsTitle   = 18
+	fsBig     = 24
+
+	sp1 = 4
+	sp2 = 8
+	sp3 = 12
+	sp4 = 16
+	sp5 = 24
+
+	radius = 6
 )
 
-func uiButton(c *ui.Context, label string, v btnVariant) ui.Element {
-	return uiButtonStyled(c, label, v, 12, 6, 13)
-}
-
-func uiButtonSmall(c *ui.Context, label string, v btnVariant) ui.Element {
-	return uiButtonStyled(c, label, v, 9, 3.5, 12.5)
-}
-
-func uiButtonStyled(c *ui.Context, label string, v btnVariant, padX, padY, fontSize float32) ui.Element {
-	colors := pal(c)
-	btn := ui.ButtonBase(c).
-		PaddingX(padX).
-		PaddingY(padY).
-		Cursor(ui.CursorPointer).
-		Transition(uiColorTransition).
-		Shrink(0)
-	hovered := btn.Hovered()
-	pressed := btn.Pressed()
-
-	bg, hoverBg, fg, hoverFg, border := buttonColors(colors, v)
-	fill := bg
-	textCol := fg
-	borderCol := border
-	if hovered || pressed {
-		fill = hoverBg
-		textCol = hoverFg
+// pal returns the palette of the theme the view is built with.
+func pal(c *ui.Context) *palette {
+	if c.Theme().Dark {
+		return &darkPalette
 	}
-
-	btn.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawFill, drawBorder := fill, borderCol
-		if btn.IsDisabled() {
-			drawFill = colors.SurfaceMuted
-			drawBorder = colors.Border
-		}
-		drawRoundedSurface(p, r, drawFill, drawBorder, 6)
-	}).Children(func() {
-		textColor := textCol
-		if btn.IsDisabled() {
-			textColor = colors.TextDim
-		}
-		ui.Text(c, label).FontSize(fontSize).TextColor(textColor).NoWrap()
-	})
-	return btn
+	return &lightPalette
 }
 
-func buttonColors(colors palette, v btnVariant) (bg, hoverBg, fg, hoverFg, border ui.Color) {
-	switch v {
-	case btnPrimary:
-		return colors.Accent, colors.AccentHover, colors.AccentText, colors.AccentText, colors.Accent
-	case btnQuiet:
-		return ui.Transparent, colors.SurfaceHover, colors.TextMuted, colors.Text, ui.Transparent
-	case btnDanger:
-		return colors.Surface, tinted(colors.Danger, colors.Dark), colors.Danger, colors.Danger, colors.Danger.Alpha(0.5)
-	case btnDangerSolid:
-		return colors.Danger, colors.Danger.Alpha(0.86), ui.Hex("#FFFFFF"), ui.Hex("#FFFFFF"), colors.Danger
-	default:
-		return colors.Surface, colors.SurfaceHover, colors.Text, colors.Text, colors.BorderStrong
+// applyTheme sets the window theme from the user's preference. UI thread.
+func (a *App) applyTheme(c *ui.Context) {
+	dark := c.Theme().Dark // the system appearance: the theme resets every frame
+	switch a.theme {
+	case 1:
+		dark = false
+	case 2:
+		dark = true
 	}
-}
-
-func uiButtonSmallText(c *ui.Context, label string, v btnVariant, text ui.Color) ui.Element {
-	colors := pal(c)
-	btn := ui.ButtonBase(c).
-		PaddingX(9).
-		PaddingY(3.5).
-		Cursor(ui.CursorPointer).
-		Transition(uiColorTransition).
-		Shrink(0)
-	bg, hoverBg, _, _, border := buttonColors(colors, v)
-	fill := bg
-	if btn.Hovered() || btn.Pressed() {
-		fill = hoverBg
+	var t ui.Theme
+	p := &lightPalette
+	if dark {
+		t = *ui.DarkTheme()
+		p = &darkPalette
+	} else {
+		t = *ui.LightTheme()
 	}
-	btn.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawFill, drawBorder := fill, border
-		if btn.IsDisabled() {
-			drawFill = colors.SurfaceMuted
-			drawBorder = colors.Border
-		}
-		drawRoundedSurface(p, r, drawFill, drawBorder, 6)
-	}).Children(func() {
-		textColor := text
-		if btn.IsDisabled() {
-			textColor = colors.TextDim
-		}
-		ui.Text(c, label).FontSize(12.5).TextColor(textColor).NoWrap()
-	})
-	return btn
+	t = *t.WithPreferences(c.Preferences())
+	t = *t.WithAccent(p.Accent)
+	t.Background = p.Bg
+	t.Surface = p.Surface
+	t.SurfaceHover = p.SurfaceHover
+	t.Border = p.Border
+	t.Text = p.Text
+	t.TextMuted = p.Muted
+	t.Danger = p.Danger
+	t.Warning = p.Warning
+	t.Success = p.Success
+	t.InactiveAccent = p.Accent
+	t.Radius = radius
+	t.Spacing = 4
+	t.FontSize = fsBody
+	c.SetTheme(&t)
 }
 
-func uiButtonChoice(c *ui.Context, label string, selected bool) ui.Element {
-	colors := pal(c)
-	btn := ui.ButtonBase(c).
-		PaddingX(9).
-		PaddingY(3.5).
-		Cursor(ui.CursorPointer).
-		Transition(uiColorTransition).
-		Shrink(0)
-	btn.Draw(func(p *ui.Painter, r ui.Rect) {
-		bg, border := colors.Surface, colors.BorderStrong
-		if selected {
-			bg, border = colors.AccentSoft, colors.Accent
-		} else if btn.Hovered() || btn.Pressed() {
-			bg = colors.SurfaceHover
-		}
-		if btn.IsDisabled() {
-			bg, border = colors.SurfaceMuted, colors.Border
-		}
-		drawRoundedSurface(p, r, bg, border, 6)
-	}).Children(func() {
-		fg := colors.Text
-		if btn.IsDisabled() {
-			fg = colors.TextDim
-		}
-		text := ui.Text(c, label).FontSize(12.5).TextColor(fg).NoWrap()
-		if selected {
-			text.Bold()
-		}
-	})
-	return btn
-}
-
+// tone is a semantic color pair for chips and dots.
 type tone int
 
 const (
@@ -336,453 +138,71 @@ const (
 	toneAccent
 )
 
-func toneColor(colors palette, t tone) ui.Color {
+func (p *palette) tone(t tone) (fg, bg ui.Color) {
 	switch t {
 	case toneInfo:
-		return colors.Info
+		return p.Info, p.InfoSoft
 	case toneSuccess:
-		return colors.Success
+		return p.Success, p.SuccessSoft
 	case toneWarning:
-		return colors.Warning
+		return p.Warning, p.WarningSoft
 	case toneDanger:
-		return colors.Danger
+		return p.Danger, p.DangerSoft
 	case toneAccent:
-		return colors.Accent
+		return p.Accent, p.AccentSoft
 	default:
-		return colors.TextMuted
+		return p.Muted, p.NeutralSoft
 	}
 }
 
-func toneBackground(colors palette, t tone) ui.Color {
-	if t == toneNeutral {
-		return colors.SurfaceMuted
-	}
-	return tinted(toneColor(colors, t), colors.Dark)
-}
-
-func uiBadge(c *ui.Context, text string, t tone) ui.Element {
-	colors := pal(c)
-	return ui.Row(c).
-		PaddingX(6).
-		PaddingY(1.5).
-		AlignItems(ui.Center).
-		Shrink(0).
-		Background(toneBackground(colors, t)).
-		Radius(4).
-		Children(func() {
-			ui.Text(c, text).FontSize(11.5).Bold().TextColor(toneColor(colors, t)).NoWrap()
-		})
-}
-
-func badgeTone(b Badge) tone {
-	switch b {
-	case BadgeError:
-		return toneDanger
-	case BadgePending:
-		return toneWarning
-	case BadgeRunning:
+func kindTone(k prKind) tone {
+	switch k {
+	case kindRunning:
 		return toneInfo
-	case BadgeQueued, BadgeManual:
-		return toneNeutral
+	case kindDraft:
+		return toneAccent
+	case kindDone:
+		return toneSuccess
+	case kindFailed:
+		return toneDanger
+	case kindCI, kindQueued:
+		return toneWarning
 	default:
 		return toneNeutral
 	}
 }
 
-func uiStatusDot(c *ui.Context, color ui.Color, pulse bool) ui.Element {
-	return ui.Box(c).Size(12, 12).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
-		cx, cy := r.X+r.W/2, r.Y+r.H/2
-		if pulse {
-			const period = 1600
-			ms := float64(p.Now().UnixMilli() % period)
-			t := float32(ms / period)
-			p.After(120 * time.Millisecond)
-			ringR := 4 + t*3
-			ringRect := ui.Rect{X: cx - ringR, Y: cy - ringR, W: ringR * 2, H: ringR * 2}
-			p.Stroke(ringRect, color.Alpha(1-t), ringR, 1.4)
-		}
-		const d float32 = 8
-		dotRect := ui.Rect{X: cx - d/2, Y: cy - d/2, W: d, H: d}
-		p.Fill(dotRect, color, d/2)
-	})
-}
-
-func uiMeter(c *ui.Context, ratio float32, width, height float32) ui.Element {
-	colors := pal(c)
-	clamped := max(float32(0), min(float32(1), ratio))
-	return ui.Box(c).Size(width, height).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
-		p.Fill(r, colors.SurfaceMuted, 2)
-		fillW := r.W * clamped
-		if fillW > 0 {
-			fill := colors.Accent
-			if clamped >= 1 {
-				fill = colors.Danger
-			} else if clamped > 0.75 {
-				fill = colors.Warning
-			}
-			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, fill, 2)
-		}
-	})
-}
-
-func uiSectionHeader(c *ui.Context, title, count string) {
-	colors := pal(c)
-	ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, title).FontSize(15).Bold().TextColor(colors.Text).NoWrap()
-		if count != "" {
-			ui.Text(c, count).FontSize(12).TextColor(colors.TextDim).NoWrap()
-		}
-	})
-}
-
-func uiChevron(c *ui.Context, deg float32) ui.Element {
-	colors := pal(c)
-	return ui.Box(c).Size(14, 14).Shrink(0).Rotate(deg).Draw(func(p *ui.Painter, r ui.Rect) {
-		var path ui.Path
-		path.MoveTo(r.X+4.5, r.Y+3).LineTo(r.X+10, r.Y+7).LineTo(r.X+4.5, r.Y+11)
-		p.StrokePath(&path, 1.6, colors.TextMuted)
-	})
-}
-
-func uiCodeChip(c *ui.Context, text string) ui.Element {
-	colors := pal(c)
-	return ui.Box(c).
-		PaddingX(6).
-		PaddingY(1.5).
-		Radius(4).
-		Background(colors.SurfaceMuted).
-		Border(1, colors.Border).
-		Shrink(0).
-		Children(func() {
-			ui.Text(c, text).FontSize(12).TextColor(colors.TextMuted).NoWrap()
-		})
-}
-
-func uiSwitch(c *ui.Context, on *bool, label string) ui.Element {
-	colors := pal(c)
-	sw := ui.SwitchBase(c, on).
-		Gap(10).
-		AlignItems(ui.Center).
-		Cursor(ui.CursorPointer)
-	target := float32(0)
-	if *on {
-		target = 1
+func kindKey(k prKind) string {
+	switch k {
+	case kindQueued:
+		return "kind.queued"
+	case kindCI:
+		return "kind.ci"
+	case kindRunning:
+		return "kind.running"
+	case kindDraft:
+		return "kind.draft"
+	case kindDone:
+		return "kind.done"
+	case kindFailed:
+		return "kind.failed"
+	case kindClosed:
+		return "kind.closed"
+	default:
+		return "kind.skipped"
 	}
-	pos := sw.AnimateTo("sw", target, ui.Snappy)
-	sw.Children(func() {
-		ui.Box(c).
-			Size(34, 18).
-			Shrink(0).
-			Draw(func(p *ui.Painter, r ui.Rect) {
-				track := colors.SurfaceMuted
-				if *on {
-					track = colors.Accent
-				}
-				p.Fill(r, track, 9)
-				if !*on {
-					p.Stroke(r, colors.BorderStrong, 9, 1)
-				}
-				const thumb = float32(14)
-				travel := r.W - thumb - 4
-				tx := r.X + 2 + travel*pos
-				ty := r.Y + (r.H-thumb)/2
-				p.Fill(ui.Rect{X: tx, Y: ty, W: thumb, H: thumb}, ui.Hex("#FFFFFF"), thumb/2)
-			})
-		if label != "" {
-			ui.Text(c, label).FontSize(13).TextColor(colors.Text)
-		}
-	})
-	return sw
 }
 
-func uiField(c *ui.Context, label string, value *string, placeholder string) ui.Element {
-	colors := pal(c)
-	var input ui.Element
-	ui.Column(c).Grow(1).MinWidth(130).Gap(5).Children(func() {
-		if label != "" {
-			ui.Text(c, label).FontSize(12).Bold().TextColor(colors.TextMuted)
-		}
-		ui.Row(c).
-			FillWidth().
-			PaddingX(10).
-			PaddingY(6).
-			AlignItems(ui.Center).
-			Background(colors.Surface).
-			Border(1, colors.BorderStrong).
-			Radius(6).
-			Children(func() {
-				input = ui.TextInputBase(c, value).
-					Grow(1).
-					Placeholder(placeholder).
-					FontSize(13).
-					TextColor(colors.Text)
-			})
-	})
-	return input
-}
-
-func uiSegmented(c *ui.Context, selected *int, labels []string, matchKey string) ui.Element {
-	return uiSegmentedStyled(c, selected, labels, matchKey, 10, 4, 12.5)
-}
-
-func uiSegmentedCompact(c *ui.Context, selected *int, labels []string, matchKey string) ui.Element {
-	return uiSegmentedStyled(c, selected, labels, matchKey, 6.5, 3.5, 12)
-}
-
-func uiSegmentedStyled(c *ui.Context, selected *int, labels []string, matchKey string, padX, padY, fontSize float32) ui.Element {
-	colors := pal(c)
-	tabs := ui.TabsBase(c, selected, len(labels))
-	return tabs.List.
-		Gap(2).
-		Wrap().
-		Padding(2).
-		Background(colors.SurfaceMuted).
-		Border(1, colors.Border).
-		Radius(7).
-		Children(func() {
-			for i, lbl := range labels {
-				active := *selected == i
-				tab := tabs.Tab(i).
-					PaddingX(padX).
-					PaddingY(padY).
-					Center().
-					Cursor(ui.CursorPointer).
-					Radius(5)
-				fg := colors.TextMuted
-				if active {
-					fg = colors.Text
-					tab.Background(colors.Surface).Border(1, colors.BorderStrong)
-					tab.Transition(ui.ElementTransition{
-						Match:     matchKey,
-						Colors:    true,
-						Animation: &ui.Snappy,
-					})
-				} else if tab.Hovered() {
-					fg = colors.Text
-				}
-				tab.Children(func() {
-					text := ui.Text(c, lbl).FontSize(fontSize).TextColor(fg).NoWrap()
-					if active {
-						text.Bold()
-					}
-				})
-			}
-		})
-}
-
-func uiKPICard(c *ui.Context, title, value, sub string, onClick func()) ui.Element {
-	colors := pal(c)
-	var card ui.Element
-	if onClick != nil {
-		card = ui.ButtonBase(c).
-			Grow(1).
-			MinWidth(180).
-			Padding(13, 14, 13, 14).
-			Cursor(ui.CursorPointer)
-	} else {
-		card = ui.Column(c).
-			Grow(1).
-			MinWidth(180).
-			Padding(13, 14, 13, 14)
+func attnKey(r attnReason) string {
+	switch r {
+	case attnFailed:
+		return "attn.failed"
+	case attnPublishErr:
+		return "attn.publishErr"
+	case attnDraft:
+		return "attn.draft"
+	case attnReconcile:
+		return "attn.reconcile"
 	}
-
-	card.Draw(func(p *ui.Painter, r ui.Rect) {
-		bg := colors.Surface
-		if onClick != nil && card.Hovered() {
-			bg = colors.SurfaceHover
-		}
-		drawPanel(p, r, bg, colors.Border)
-	}).Children(func() {
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Text(c, title).FontSize(12).TextColor(colors.TextMuted).NoWrap()
-			ui.Text(c, value).
-				FontSize(24).
-				Bold().
-				TextColor(colors.Text).
-				ContentTransition(ui.ContentTransition{Numeric: true})
-			if sub != "" {
-				ui.Text(c, sub).FontSize(12).TextColor(colors.TextDim).MaxLines(1).Ellipsis("...")
-			}
-		})
-	})
-
-	if onClick != nil && card.Clicked() {
-		onClick()
-	}
-	return card
-}
-
-type uiSegment struct {
-	Label string
-	Value float64
-	Color ui.Color
-}
-
-func uiStackedBar(c *ui.Context, segments []uiSegment) ui.Element {
-	colors := pal(c)
-	var active []uiSegment
-	total := 0.0
-	for _, seg := range segments {
-		if seg.Value > 0 {
-			active = append(active, seg)
-			total += seg.Value
-		}
-	}
-	return ui.Box(c).
-		FillWidth().
-		Height(10).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			p.Fill(r, colors.SurfaceMuted, 4)
-			if total <= 0 || len(active) == 0 {
-				return
-			}
-			p.Clip(r, 4, func() {
-				x := r.X
-				for i, seg := range active {
-					w := r.W * float32(seg.Value/total)
-					if i == len(active)-1 || x+w > r.X+r.W {
-						w = r.X + r.W - x
-					}
-					if w > 0 {
-						p.Fill(ui.Rect{X: x, Y: r.Y, W: w, H: r.H}, seg.Color, 0)
-					}
-					x += w
-				}
-			})
-		})
-}
-
-type uiBarItem struct {
-	Key     string
-	Label   string
-	Value   float64
-	Tooltip string
-	Color   ui.Color
-	Missing bool
-}
-
-func uiBarChart(c *ui.Context, items []uiBarItem, maxVal float64, height float32) ui.Element {
-	colors := pal(c)
-	if maxVal <= 0 {
-		for _, it := range items {
-			if it.Value > maxVal {
-				maxVal = it.Value
-			}
-		}
-	}
-	if maxVal <= 0 {
-		maxVal = 1
-	}
-	return ui.Row(c).
-		FillWidth().
-		Height(height).
-		Padding(12, 8, 4, 8).
-		Gap(6).
-		AlignItems(ui.End).
-		Clip().
-		Children(func() {
-			availH := max(float32(40), height-40)
-			for _, it := range items {
-				frac := float32(it.Value / maxVal)
-				if frac < 0.05 && it.Value > 0 {
-					frac = 0.05
-				}
-				frac = min(float32(1), frac)
-				col := ui.Column(c).Key(it.Key).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(4)
-				if it.Tooltip != "" {
-					col.Tooltip(it.Tooltip)
-				}
-				barH := col.AnimateTo("h", availH*frac, ui.Snappy)
-				col.Children(func() {
-					if it.Missing {
-						ui.Box(c).
-							FillWidth().
-							Height(2).
-							Background(colors.BorderStrong).
-							Radius(1)
-					} else {
-						ui.Box(c).
-							FillWidth().
-							Height(barH).
-							Background(it.Color).
-							Radius(2)
-					}
-					ui.Text(c, it.Label).FontSize(12).TextColor(colors.TextDim).MaxLines(1).Ellipsis("")
-				})
-			}
-		})
-}
-
-func uiDisclosure(c *ui.Context, label string, open bool) ui.Element {
-	colors := pal(c)
-	btn := ui.ButtonBase(c).
-		Role(ui.RoleDisclosure).
-		Label(label).
-		Expanded(open).
-		PaddingX(8).
-		PaddingY(3).
-		Gap(5).
-		AlignItems(ui.Center).
-		Cursor(ui.CursorPointer).
-		Radius(5)
-	if btn.Hovered() {
-		btn.Background(colors.SurfaceHover)
-	}
-	btn.Children(func() {
-		deg := float32(0)
-		if open {
-			deg = 90
-		}
-		uiChevron(c, deg)
-		ui.Text(c, label).FontSize(12).Bold().TextColor(colors.TextMuted).NoWrap()
-	})
-	return btn
-}
-
-func uiChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string, controls ...func()) bool {
-	colors := pal(c)
-	explicit := strings.TrimSpace(*value)
-	cur := explicit
-	if cur == "" {
-		cur = fallback
-	}
-	changed := false
-	ui.Column(c).
-		Grow(1).
-		MinWidth(240).
-		Padding(12, 14, 12, 14).
-		Gap(8).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawPanel(p, r, colors.Surface, colors.Border)
-		}).
-		Children(func() {
-			ui.Text(c, label).FontSize(12).Bold().TextColor(colors.TextMuted)
-			if explicit == "" && subtitle != "" {
-				ui.Text(c, subtitle).FontSize(12).TextColor(colors.TextDim)
-			}
-			ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
-				for _, opt := range options {
-					selected := choiceValuesEqual(cur, opt[0])
-					if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
-						*value = opt[0]
-						changed = true
-					}
-				}
-			})
-			for _, render := range controls {
-				render()
-			}
-		})
-	return changed
-}
-
-func choiceValuesEqual(a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	if ad, err := time.ParseDuration(a); err == nil {
-		if bd, err := time.ParseDuration(b); err == nil {
-			return ad == bd
-		}
-	}
-	return a == b
+	return ""
 }

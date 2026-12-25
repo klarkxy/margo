@@ -1,259 +1,277 @@
 package tray
 
 import (
-	"maps"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
 	"reflect"
-	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// An unset option can have the same selected segment as an explicit value.
-// Returning to the initial segment also restores the original provenance.
-func draftChoice(original string, choices []string, selected int) string {
-	if selected == indexOfStr(choices, original) {
-		return original
-	}
-	return choices[max(0, min(selected, len(choices)-1))]
+// configDraft is the one editing model for service configuration: every page
+// edits work, and a single bar at the bottom of the window saves or discards
+// all pending edits together.
+type configDraft struct {
+	loaded    bool
+	base      store.Config // as last read or saved
+	work      store.Config // edited copy
+	revision  string
+	remoteRev string // a newer revision seen while edits were pending
+	saveErr   string
 }
 
-// Returning to the highlighted preset restores an inherited value or the
-// original spelling of an equivalent duration, rather than pinning the label.
-func (m *Model) stagePresetEdit(input *string, original, fallback string) {
-	selected := original
-	if strings.TrimSpace(selected) == "" {
-		selected = fallback
+func cloneConfig(cfg store.Config) store.Config {
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return cfg
 	}
-	if choiceValuesEqual(*input, selected) {
-		*input = original
-	}
-	m.stageConfigEdit()
-}
-
-func (f *configForm) swapRoutes(i, j int) {
-	f.Routes[i], f.Routes[j] = f.Routes[j], f.Routes[i]
-	f.routeOriginalNames[i], f.routeOriginalNames[j] = f.routeOriginalNames[j], f.routeOriginalNames[i]
-}
-
-func draftText(original, input string) string {
-	if input == original {
-		return original
-	}
-	return strings.TrimSpace(input)
-}
-
-func equalBoolPtr(a, b *bool) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func cloneBoolPtr(v *bool) *bool {
-	if v == nil {
-		return nil
-	}
-	c := *v
-	return &c
-}
-
-func draftRepos(base, edited []store.RepoConfig) []store.RepoConfig {
-	out := store.CloneRepos(edited)
-	if slices.EqualFunc(base, edited, store.EqualRepoConfig) {
-		return out
-	}
-	// Repair may combine fields from several rows or rename a repository.
-	// Preserve selected literals rather than choosing an arbitrary source row
-	// by name, and trim new input.
-	names := make(map[string]bool, len(base))
-	timeouts, idleTimeouts := make(map[string]bool, len(base)), make(map[string]bool, len(base))
-	for _, repo := range base {
-		names[repo.Name] = true
-		timeouts[repo.Timeout] = true
-		idleTimeouts[repo.IdleTimeout] = true
-	}
-	for i, repo := range out {
-		if !names[repo.Name] {
-			out[i].Name = strings.TrimSpace(repo.Name)
-		}
-		if !timeouts[repo.Timeout] {
-			out[i].Timeout = strings.TrimSpace(repo.Timeout)
-		}
-		if !idleTimeouts[repo.IdleTimeout] {
-			out[i].IdleTimeout = strings.TrimSpace(repo.IdleTimeout)
-		}
+	var out store.Config
+	if err := json.Unmarshal(data, &out); err != nil {
+		return cfg
 	}
 	return out
 }
 
-// Omitted and empty matchers both mean "all". Compare copies so a draft
-// can return to its saved state without normalizing the original config.
-func equalDraftRoute(a, b store.RouteConfig) bool {
-	return store.EqualRouteConfig(a, b)
-}
-
-// Compute the change set from the same candidate that Apply will send. Do not
-// journal UI events: a later edit can undo just one of several staged changes.
-// Order-sensitive lists such as routes are one setting; repositories have
-// stable names, so moving a row does not attribute edits to another repository.
-func (f configForm) changedFields(base store.Config) ([]string, error) {
-	next, err := f.toConfig(base)
-	if err != nil {
-		return nil, err
-	}
-	var fields []string
-	add := func(key string, changed bool) {
-		if changed {
-			fields = append(fields, key)
-		}
-	}
-	add("model", base.Model != next.Model)
-	add("effort", base.Effort != next.Effort)
-	add("language", base.Language != next.Language)
-	add("plan", base.Plan != next.Plan)
-	add("intensity", base.Intensity != next.Intensity)
-	add("concurrency", base.Concurrency != next.Concurrency)
-	add("worker_concurrency", base.WorkerConcurrency != next.WorkerConcurrency)
-	add("idle_timeout", base.IdleTimeout != next.IdleTimeout)
-	add("timeout", base.Timeout != next.Timeout)
-	add("max_lines", base.MaxLines != next.MaxLines)
-	add("inline_min_severity", base.InlineMinSeverity != next.InlineMinSeverity)
-	add("models", !maps.Equal(base.Models, next.Models))
-	add("pools", !maps.EqualFunc(base.Pools, next.Pools, func(a, b store.PoolConfig) bool { return reflect.DeepEqual(a, b) }))
-	add("routes", !slices.EqualFunc(base.Routes, next.Routes, equalDraftRoute))
-	add("providers", !slices.Equal(base.Providers, next.Providers))
-	add("people", !slices.Equal(base.People, next.People))
-	if !slices.EqualFunc(base.Repos, next.Repos, store.EqualRepoConfig) {
-		fields = append(fields, changedRepoFields(base.Repos, next.Repos)...)
-	}
-	a, b := base.Watch, next.Watch
-	add("watch.interval", a.Interval != b.Interval)
-	add("watch.who", a.Who != b.Who)
-	add("watch.authors", !reflect.DeepEqual(a.Authors, b.Authors))
-	add("watch.owners", !slices.Equal(a.Owners, b.Owners))
-	add("watch.debounce", a.Debounce != b.Debounce)
-	add("watch.job_timeout", a.JobTimeout != b.JobTimeout)
-	add("watch.max_retries", !reflect.DeepEqual(a.MaxRetries, b.MaxRetries))
-	add("watch.auto_post", a.AutoPost != b.AutoPost)
-	add("watch.wait_for_checks", !reflect.DeepEqual(a.WaitForChecks, b.WaitForChecks))
-	add("watch.limits.per_hour", a.Limits.PerHour != b.Limits.PerHour)
-	add("watch.limits.per_day", a.Limits.PerDay != b.Limits.PerDay)
-	add("watch.limits.tokens_per_day", a.Limits.TokensPerDay != b.Limits.TokensPerDay)
-	add("logs.keep_days", base.Logs.KeepDays != next.Logs.KeepDays)
-	add("labels.approved", base.Labels.Approved != next.Labels.Approved)
-	add("labels.changes_requested", base.Labels.ChangesRequested != next.Labels.ChangesRequested)
-	add("labels.needs_decision", base.Labels.NeedsDecision != next.Labels.NeedsDecision)
-	add("labels.re_review", base.Labels.ReReview != next.Labels.ReReview)
-	add("labels.reviewer", base.Labels.Reviewer != next.Labels.Reviewer)
-	slices.Sort(fields)
-	return slices.Compact(fields), nil
-}
-
-// A trailing empty field separates a dotted repository name such as org/app.model
-// from the model field of org/app in the draft summary.
-func repoRowChangeKey(name string) string {
-	if dot := strings.LastIndexByte(name, '.'); dot >= 0 && (dot == len(name)-1 || isRepoField(name[dot+1:])) {
-		return "repos." + name + "."
-	}
-	return "repos." + name
-}
-
-func isRepoField(part string) bool {
-	switch part {
-	case "name", "watch", "model", "effort", "intensity", "plan", "timeout", "idle_timeout", "max_lines", "inline_min_severity", "language", "tokens_per_day", "auto_post", "generated_globs":
-		return true
-	}
-	return false
-}
-
-func changedRepoFields(before, after []store.RepoConfig) []string {
-	index := make(map[string]int, len(before))
-	for i, repo := range before {
-		key := store.RepoKey(repo.Name)
-		if _, duplicate := index[key]; duplicate || key == "" {
-			return []string{"repos"} // do not hide an invalid or ambiguous edit
-		}
-		index[key] = i
-	}
-	var fields []string
-	last := -1
-	for _, repo := range after {
-		key := store.RepoKey(repo.Name)
-		prefix := "repos." + key
-		i, exists := index[key]
-		if !exists {
-			fields = append(fields, repoRowChangeKey(key))
-			continue
-		}
-		delete(index, key)
-		if i < last {
-			fields = append(fields, "repos.order")
-		}
-		last = i
-		old := before[i]
-		if old.Name != repo.Name {
-			fields = append(fields, prefix+".name")
-		}
-		if old.Watch != repo.Watch || old.WatchMode != repo.WatchMode {
-			fields = append(fields, prefix+".watch")
-		}
-		if old.Model != repo.Model {
-			fields = append(fields, prefix+".model")
-		}
-		if old.Effort != repo.Effort {
-			fields = append(fields, prefix+".effort")
-		}
-		if old.Intensity != repo.Intensity {
-			fields = append(fields, prefix+".intensity")
-		}
-		if old.Plan != repo.Plan {
-			fields = append(fields, prefix+".plan")
-		}
-		if old.Timeout != repo.Timeout {
-			fields = append(fields, prefix+".timeout")
-		}
-		if old.IdleTimeout != repo.IdleTimeout {
-			fields = append(fields, prefix+".idle_timeout")
-		}
-		if old.MaxLines != repo.MaxLines {
-			fields = append(fields, prefix+".max_lines")
-		}
-		if old.InlineMinSeverity != repo.InlineMinSeverity {
-			fields = append(fields, prefix+".inline_min_severity")
-		}
-		if old.Language != repo.Language {
-			fields = append(fields, prefix+".language")
-		}
-		if old.TokensPerDay != repo.TokensPerDay {
-			fields = append(fields, prefix+".tokens_per_day")
-		}
-		if !equalBoolPtr(old.AutoPost, repo.AutoPost) {
-			fields = append(fields, prefix+".auto_post")
-		}
-		if !slices.Equal(old.GeneratedGlobs, repo.GeneratedGlobs) {
-			fields = append(fields, prefix+".generated_globs")
-		}
-	}
-	for key := range index {
-		fields = append(fields, repoRowChangeKey(key))
-	}
-	return fields
-}
-
-func (f *configForm) adoptAddedProviders(before, saved []store.ProviderConfig) {
-	if len(saved) <= len(before) {
+// sync takes a new snapshot. Pending edits are never overwritten; a newer
+// server revision is remembered so saving reports the conflict.
+func (d *configDraft) sync(s *Snapshot) {
+	if !s.ConfigLoaded {
 		return
 	}
-	seen := make(map[string]bool, len(before)+len(f.Providers))
-	for _, providers := range [][]store.ProviderConfig{before, f.Providers} {
-		for _, provider := range providers {
-			seen[provider.Name] = true
+	rev := s.Config.Revision
+	if !d.loaded || (!d.dirty() && rev != d.revision) {
+		d.base = cloneConfig(s.Config.Config)
+		d.work = cloneConfig(s.Config.Config)
+		d.revision = rev
+		d.remoteRev = ""
+		d.loaded = true
+		return
+	}
+	if rev != d.revision {
+		d.remoteRev = rev
+	} else {
+		d.remoteRev = ""
+	}
+}
+
+func (d *configDraft) dirty() bool {
+	return d.loaded && !reflect.DeepEqual(d.base, d.work)
+}
+
+func (d *configDraft) discard() {
+	d.work = cloneConfig(d.base)
+	d.saveErr = ""
+}
+
+// saveConfig saves the draft. UI thread.
+func (a *App) saveConfig() {
+	d := &a.cfg
+	if !d.dirty() {
+		return
+	}
+	work, rev := cloneConfig(d.work), d.revision
+	var saved api.ConfigSnapshot
+	a.do("config.save", func(ctx context.Context) error {
+		var err error
+		saved, err = a.client.SaveConfig(ctx, work, rev)
+		return err
+	}, func(err error) {
+		if err != nil {
+			d.saveErr = a.configErrorText(err)
+			return
+		}
+		d.saveErr = ""
+		d.base = cloneConfig(saved.Config)
+		d.work = cloneConfig(saved.Config)
+		d.revision = saved.Revision
+		d.remoteRev = ""
+		a.toast(a.T("common.saved"))
+		a.requestReload(func(r *reloadFlags) { r.config, r.inventory, r.metrics = true, true, true })
+	})
+}
+
+func (a *App) configErrorText(err error) string {
+	var apiErr *api.Error
+	if errors.As(err, &apiErr) {
+		if apiErr.Status == http.StatusConflict || apiErr.Code == "revision_conflict" {
+			return a.T("cfg.conflict")
+		}
+		if len(apiErr.Issues) > 0 {
+			parts := make([]string, 0, len(apiErr.Issues))
+			for _, is := range apiErr.Issues {
+				parts = append(parts, strings.TrimSpace(is.Field+": "+is.Message))
+			}
+			return strings.Join(parts, "; ")
 		}
 	}
-	for _, provider := range saved {
-		if !seen[provider.Name] {
-			f.Providers = append(f.Providers, provider)
-		}
+	return firstLine(errText(err))
+}
+
+// saveBar shows pending configuration edits at the bottom of the window.
+func (a *App) saveBar(c *ui.Context) {
+	d := &a.cfg
+	if !d.dirty() {
+		return
 	}
+	p := pal(c)
+	ui.Row(c).FillWidth().Gap(sp2).Padding(sp2, sp5).AlignItems(ui.Center).
+		Background(p.Surface).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
+		text, color := a.T("cfg.unsaved"), p.Text
+		switch {
+		case d.saveErr != "":
+			text, color = d.saveErr, p.Danger
+		case d.remoteRev != "":
+			text, color = a.T("cfg.remoteChanged"), p.Warning
+		}
+		ui.Text(c, text).FontSize(fsBody).TextColor(color).Grow(1).MaxLines(2)
+		if ui.Button(c, a.T("common.discard")).Disabled(a.isBusy("config.save")).Clicked() {
+			d.discard()
+		}
+		if ui.PrimaryButton(c, a.T("common.save")).Disabled(a.isBusy("config.save")).Clicked() {
+			a.saveConfig()
+		}
+	})
+}
+
+// Fields whose empty value means "inherit" -----------------------------------
+
+// fieldRow is a setting: a label with an optional help mark, then the control.
+func fieldRow(c *ui.Context, label, help string, control func()) {
+	p := pal(c)
+	ui.Row(c).FillWidth().Gap(sp4).Padding(sp2, 0).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Width(200).Shrink(0).Gap(sp1).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, label).FontSize(fsBody).TextColor(p.Text)
+			if help != "" {
+				infoTip(c, help)
+			}
+		})
+		ui.Row(c).Grow(1).Gap(sp2).AlignItems(ui.Center).Children(control)
+	})
+}
+
+// resetMark is a small button that clears an override.
+func resetMark(c *ui.Context, a *App, show bool, clear func()) {
+	if !show {
+		return
+	}
+	if ui.Button(c, "↺").Tooltip(a.T("common.reset")).Label(a.T("common.reset")).Clicked() {
+		clear()
+	}
+}
+
+// optText edits a string whose empty value inherits `inherited`.
+func optText(c *ui.Context, a *App, key, label, help string, value *string, inherited string) {
+	fieldRow(c, label, help, func() {
+		in := ui.TextInput(c.Key(key), value).Grow(1).MaxWidth(360)
+		if inherited != "" {
+			in.Placeholder(a.Tf("common.defaultV", inherited))
+		} else {
+			in.Placeholder(a.T("common.default"))
+		}
+		resetMark(c, a, *value != "", func() { *value = "" })
+	})
+}
+
+// optInt edits a positive integer whose zero value inherits `inherited`.
+func optInt(c *ui.Context, a *App, key, label, help, unit string, value *int, inherited string) {
+	fieldRow(c, label, help, func() {
+		text := ""
+		if *value > 0 {
+			text = strconv.Itoa(*value)
+		}
+		in := ui.TextInput(c.Key(key), &text).Width(140)
+		if inherited != "" {
+			in.Placeholder(a.Tf("common.defaultV", inherited))
+		} else {
+			in.Placeholder(a.T("common.default"))
+		}
+		if in.Changed() {
+			n, err := strconv.Atoi(strings.TrimSpace(text))
+			if strings.TrimSpace(text) == "" {
+				*value = 0
+			} else if err == nil && n >= 0 {
+				*value = n
+			}
+		}
+		if unit != "" {
+			muted(c, unit)
+		}
+		resetMark(c, a, *value > 0, func() { *value = 0 })
+	})
+}
+
+// choice is one option of an enumerated setting.
+type choice struct {
+	value string
+	label string
+}
+
+// optChoice picks one of a few values; the first segment inherits.
+func optChoice(c *ui.Context, a *App, label, help string, value *string, options []choice, inherited string) {
+	fieldRow(c, label, help, func() {
+		labels := make([]string, 0, len(options)+1)
+		def := a.T("common.default")
+		if inherited != "" {
+			def = a.Tf("common.defaultV", inherited)
+		}
+		labels = append(labels, def)
+		idx := 0
+		for i, o := range options {
+			labels = append(labels, o.label)
+			if strings.EqualFold(o.value, *value) && *value != "" {
+				idx = i + 1
+			}
+		}
+		if ui.Segmented(c, &idx, labels...).Label(label).Changed() {
+			if idx == 0 {
+				*value = ""
+			} else {
+				*value = options[idx-1].value
+			}
+		}
+	})
+}
+
+// optBool picks inherit, on or off for an optional boolean.
+func optBool(c *ui.Context, a *App, label, help string, value **bool, inherited bool) {
+	fieldRow(c, label, help, func() {
+		inh := a.T("common.off")
+		if inherited {
+			inh = a.T("common.on")
+		}
+		idx := 0
+		if *value != nil {
+			if **value {
+				idx = 1
+			} else {
+				idx = 2
+			}
+		}
+		if ui.Segmented(c, &idx, a.Tf("common.defaultV", inh), a.T("common.on"), a.T("common.off")).Label(label).Changed() {
+			switch idx {
+			case 0:
+				*value = nil
+			case 1:
+				v := true
+				*value = &v
+			default:
+				v := false
+				*value = &v
+			}
+		}
+	})
+}
+
+func init() {
+	register(map[string]msg{
+		"cfg.unsaved":       {"有未保存的更改", "You have unsaved changes", "未保存の変更があります"},
+		"cfg.remoteChanged": {"配置已在别处修改，保存前请先放弃本地更改并重新编辑", "The configuration changed elsewhere; discard and edit again before saving", "設定が別の場所で変更されました。破棄してから編集し直してください"},
+		"cfg.conflict":      {"配置已在别处修改，请放弃更改后重试", "The configuration changed elsewhere; discard your changes and try again", "設定が別の場所で変更されました。変更を破棄して再試行してください"},
+	})
 }
