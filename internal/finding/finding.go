@@ -492,48 +492,70 @@ func Dedupe(in []Finding) []Finding {
 	}
 	groups := make([]group, 0, len(in))
 	for _, f := range in {
-		kept := groups[:0]
-		firstMatch := -1
-		for _, g := range groups {
+		type matchKind uint8
+		const (
+			matchNone matchKind = iota
+			matchSemantic
+			matchStructural
+		)
+		matches := make([]matchKind, len(groups))
+		primary := -1
+		for i, g := range groups {
 			if g.finding.Kind != f.Kind {
-				kept = append(kept, g)
 				continue
 			}
-			structural := slices.ContainsFunc(g.members, func(member Finding) bool {
+			if slices.ContainsFunc(g.members, func(member Finding) bool {
 				if member.Path == f.Path {
 					return overlaps(member.StartLine, member.EndLine, f.StartLine, f.EndLine)
 				}
 				return sameCrossFileCause(member, f)
-			})
-			semantic := false
-			if !structural && !groupHasSourceGroup(g.members, f.sourceGroup) {
-				semantic = slices.ContainsFunc(g.members, func(member Finding) bool {
-					return member.Path == f.Path && sameSemanticCause(member, f)
-				})
+			}) {
+				matches[i] = matchStructural
+				if primary == -1 || matches[primary] != matchStructural {
+					primary = i
+				}
+				continue
 			}
-			if !structural && !semantic {
+			if !groupHasSourceGroup(g.members, f.sourceGroup) && slices.ContainsFunc(g.members, func(member Finding) bool {
+				return member.Path == f.Path && sameSemanticCause(member, f)
+			}) {
+				matches[i] = matchSemantic
+				if primary == -1 {
+					primary = i
+				}
+			}
+		}
+		if primary == -1 {
+			groups = append(groups, group{finding: f, members: []Finding{f}})
+			continue
+		}
+		groups[primary].finding = mergeFindings(groups[primary].finding, f)
+		groups[primary].members = append(groups[primary].members, f)
+		primaryStructural := matches[primary] == matchStructural
+
+		kept := make([]group, 0, len(groups))
+		targetIdx := -1
+		for i, g := range groups {
+			if i == primary {
+				targetIdx = len(kept)
 				kept = append(kept, g)
 				continue
 			}
-			if firstMatch == -1 {
-				firstMatch = len(kept)
-				g.finding = mergeFindings(g.finding, f)
-				g.members = append(g.members, f)
+			if matches[i] == matchNone {
 				kept = append(kept, g)
-			} else {
-				target := &kept[firstMatch]
-				// Never transitively collapse two groups that share a same-direction
-				// member via a semantic-only match.
-				if !structural && groupsShareSourceGroup(target.members, g.members) {
-					kept = append(kept, g)
-					continue
-				}
-				target.finding = mergeFindings(target.finding, g.finding)
-				target.members = append(target.members, g.members...)
+				continue
 			}
-		}
-		if firstMatch == -1 {
-			kept = append(kept, group{finding: f, members: []Finding{f}})
+			// Never transitively collapse two groups that share a same-direction
+			// member unless BOTH links to f are structural.
+			if (!primaryStructural || matches[i] != matchStructural) && groupsShareSourceGroup(groups[primary].members, g.members) {
+				kept = append(kept, g)
+				continue
+			}
+			groups[primary].finding = mergeFindings(groups[primary].finding, g.finding)
+			groups[primary].members = append(groups[primary].members, g.members...)
+			if targetIdx >= 0 {
+				kept[targetIdx] = groups[primary]
+			}
 		}
 		groups = kept
 	}

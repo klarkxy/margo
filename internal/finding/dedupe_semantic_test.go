@@ -433,4 +433,35 @@ func TestDedupeSemanticGroupLevelBlocksTransitiveSameDirectionMerge(t *testing.T
 			}
 		})
 	}
+
+	t.Run("mixed semantic and structural match prefers structural without bridging same direction", func(t *testing.T) {
+		dir2OverlapsB := CandidateToFinding(Candidate{
+			Kind:      KindBug,
+			Severity:  SeverityWarning,
+			Path:      "pkg/config/load.go",
+			StartLine: 50,
+			EndLine:   52,
+			Title:     "`parseConfig` result dereferenced without nil check",
+			Scenario:  "Missing nil check after `parseConfig` causes nil pointer dereference.",
+			Evidence:  []Ref{{Path: "pkg/config/load.go", StartLine: 50, EndLine: 52, Note: "overlapping dir2 evidence"}},
+			Group:     2,
+		})
+		out := Dedupe([]Finding{dir1A, dir1B, dir2OverlapsB})
+		if len(out) != 2 {
+			t.Fatalf("mixed semantic+structural bridge collapsed same-direction findings: got %d: %#v", len(out), out)
+		}
+		// dir2OverlapsB must merge into dir1B (lines 50-52), leaving dir1A (lines 40-42) intact.
+		var sawA, sawBWithDir2 bool
+		for _, f := range out {
+			if f.StartLine == 40 && f.EndLine == 42 {
+				sawA = true
+			}
+			if f.StartLine == 50 && f.EndLine == 52 && len(f.Evidence) == 1 {
+				sawBWithDir2 = true
+			}
+		}
+		if !sawA || !sawBWithDir2 {
+			t.Fatalf("expected dir1A intact and dir2 merged with overlapping dir1B, got %#v", out)
+		}
+	})
 }

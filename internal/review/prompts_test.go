@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -696,9 +697,12 @@ func TestSystemPromptPrecisionGuardrailsAndPrefixInvariance(t *testing.T) {
 	// Run full review with survey, planner, direction, recheck, and conservative filter
 	// and assert byte-identical L0 (System + Tools), L1, and L2 across every request.
 	bugID := finding.Fingerprint(finding.KindBug, "x.go", "Spurious bug")
+	var mu sync.Mutex
 	var reqs []llm.Request
 	stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		mu.Lock()
 		reqs = append(reqs, req)
+		mu.Unlock()
 		if req.ToolChoice == llm.ToolChoiceNone {
 			return terminalEvents("", `{"analysis":[{"id":"`+bugID+`","protected_category":"none","ground":"keep","reasoning":"ok"}],"comment_ids":[]}`)
 		}
