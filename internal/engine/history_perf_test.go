@@ -251,7 +251,27 @@ func TestIncrementalStatusSummaryAndWindowParity(t *testing.T) {
 		t.Fatalf("readiness = %q", readiness)
 	}
 
-	// Mutate live: add a running attempt, transition deferred -> skipped, reconcile publish.
+	assertSummaryParity := func(step string) StatusSummary {
+		t.Helper()
+		all := e.attemptsPage("", 0)
+		gotSummary := e.statusSummary(now)
+		wantSummary := fullScanStatusSummary(all, now)
+		if !maps.Equal(gotSummary.Attempts, wantSummary.Attempts) {
+			t.Fatalf("%s: Attempts = %+v, want %+v", step, gotSummary.Attempts, wantSummary.Attempts)
+		}
+		if !maps.Equal(gotSummary.Publish, wantSummary.Publish) {
+			t.Fatalf("%s: Publish = %+v, want %+v", step, gotSummary.Publish, wantSummary.Publish)
+		}
+		if gotSummary.WatchHour != wantSummary.WatchHour || gotSummary.WatchDay != wantSummary.WatchDay {
+			t.Fatalf("%s: Watch = (%d, %d), want (%d, %d)", step, gotSummary.WatchHour, gotSummary.WatchDay, wantSummary.WatchHour, wantSummary.WatchDay)
+		}
+		if gotSummary.DayTokens != wantSummary.DayTokens || !maps.Equal(gotSummary.RepoDayTokens, wantSummary.RepoDayTokens) {
+			t.Fatalf("%s: DayTokens = (%d, %+v), want (%d, %+v)", step, gotSummary.DayTokens, gotSummary.RepoDayTokens, wantSummary.DayTokens, wantSummary.RepoDayTokens)
+		}
+		return gotSummary
+	}
+
+	// Mutate live: add a running attempt, transition deferred -> skipped, then reconcile publish.
 	pr1 := e.pr(state.NewPRKey("OrgA", "RepoOne", 10))
 	running := &AttemptView{
 		ID:        "a-running",
@@ -262,26 +282,19 @@ func TestIncrementalStatusSummaryAndWindowParity(t *testing.T) {
 	}
 	e.indexStartedAttempt(running)
 	e.recordPublication(e.pr(state.NewPRKey("orgA", "RepoTwo", 2)), "a-midnight", "d-mid", state.Publication{Status: "skipped", Reason: ReasonHeadChanged})
-	e.recordReconciledPublish("d-mid", store.PostRecord{ReviewID: 99, HTMLURL: "https://example.test/99"})
+	afterRecordPub := assertSummaryParity("after recordPublication")
+	if afterRecordPub.Publish["skipped"] != 1 || afterRecordPub.Publish[PublicationDeferred] != 0 {
+		t.Fatalf("after recordPublication: Publish = %+v, want skipped=1 deferred=0", afterRecordPub.Publish)
+	}
 
-	// Check full-scan parity for StatusSummary.
-	all := e.attemptsPage("", 0)
-	gotSummary := e.statusSummary(now)
-	wantSummary := fullScanStatusSummary(all, now)
-	if !maps.Equal(gotSummary.Attempts, wantSummary.Attempts) {
-		t.Fatalf("Attempts = %+v, want %+v", gotSummary.Attempts, wantSummary.Attempts)
-	}
-	if !maps.Equal(gotSummary.Publish, wantSummary.Publish) {
-		t.Fatalf("Publish = %+v, want %+v", gotSummary.Publish, wantSummary.Publish)
-	}
-	if gotSummary.WatchHour != wantSummary.WatchHour || gotSummary.WatchDay != wantSummary.WatchDay {
-		t.Fatalf("Watch = (%d, %d), want (%d, %d)", gotSummary.WatchHour, gotSummary.WatchDay, wantSummary.WatchHour, wantSummary.WatchDay)
-	}
-	if gotSummary.DayTokens != wantSummary.DayTokens || !maps.Equal(gotSummary.RepoDayTokens, wantSummary.RepoDayTokens) {
-		t.Fatalf("DayTokens = (%d, %+v), want (%d, %+v)", gotSummary.DayTokens, gotSummary.RepoDayTokens, wantSummary.DayTokens, wantSummary.RepoDayTokens)
+	e.recordReconciledPublish("d-mid", store.PostRecord{ReviewID: 99, HTMLURL: "https://example.test/99"})
+	afterReconcile := assertSummaryParity("after recordReconciledPublish")
+	if afterReconcile.Publish["posted"] != 2 || afterReconcile.Publish["skipped"] != 0 {
+		t.Fatalf("after recordReconciledPublish: Publish = %+v, want posted=2 skipped=0", afterReconcile.Publish)
 	}
 
 	// Check full-scan parity for AttemptsInWindow across multiple ranges.
+	all := e.attemptsPage("", 0)
 	windows := []struct {
 		name         string
 		since, until time.Time
@@ -351,5 +364,75 @@ func TestAttemptHistoryIndexPreservesStartOrder(t *testing.T) {
 	}
 	if page := e.attemptsPage("missing", 10); len(page) != 0 {
 		t.Fatalf("unknown cursor returned a page: %+v", page)
+	}
+}
+
+func TestIndexStartedAttemptDuplicateIDEvictsPrior(t *testing.T) {
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	e := &Engine{
+		attempts: map[string]*AttemptView{},
+		prs:      map[state.PRKey]*prState{},
+	}
+	prKey := state.NewPRKey("Org", "Repo", 1)
+	e.pr(prKey)
+
+	first := &AttemptView{
+		ID:         "dup-1",
+		PR:         prKey.String(),
+		Trigger:    policy.TriggerWatch,
+		StartedAt:  now.Add(-20 * time.Minute),
+		FinishedAt: now.Add(-15 * time.Minute),
+		Outcome:    state.OutcomeFailed,
+		Publish:    &state.Publication{Status: PublicationDeferred},
+		Usage:      &state.Usage{UncachedInput: 100},
+	}
+	other := &AttemptView{
+		ID:         "other-1",
+		PR:         prKey.String(),
+		Trigger:    policy.TriggerWatch,
+		StartedAt:  now.Add(-10 * time.Minute),
+		FinishedAt: now.Add(-5 * time.Minute),
+		Outcome:    state.OutcomeSucceeded,
+		Publish:    &state.Publication{Status: "posted"},
+		Usage:      &state.Usage{UncachedInput: 200},
+	}
+	e.indexStartedAttempt(first)
+	e.indexStartedAttempt(other)
+
+	// Re-index dup-1 with a different day, trigger, outcome, and publication status.
+	replacement := &AttemptView{
+		ID:         "dup-1",
+		PR:         prKey.String(),
+		Trigger:    policy.TriggerManual,
+		StartedAt:  now.Add(-48 * time.Hour),
+		FinishedAt: now.Add(-47 * time.Hour),
+		Outcome:    state.OutcomeSucceeded,
+		Publish:    &state.Publication{Status: "skipped"},
+		Usage:      &state.Usage{UncachedInput: 50},
+	}
+	e.indexStartedAttempt(replacement)
+
+	all := e.attemptsPage("", 0)
+	if len(all) != 2 || all[0].ID != "dup-1" || all[1].ID != "other-1" {
+		t.Fatalf("attemptsPage = %+v, want [dup-1, other-1]", all)
+	}
+	gotSummary := e.statusSummary(now)
+	wantSummary := fullScanStatusSummary(all, now)
+	if !maps.Equal(gotSummary.Attempts, wantSummary.Attempts) {
+		t.Fatalf("Attempts = %+v, want %+v", gotSummary.Attempts, wantSummary.Attempts)
+	}
+	if !maps.Equal(gotSummary.Publish, wantSummary.Publish) {
+		t.Fatalf("Publish = %+v, want %+v", gotSummary.Publish, wantSummary.Publish)
+	}
+	if gotSummary.WatchHour != wantSummary.WatchHour || gotSummary.WatchDay != wantSummary.WatchDay {
+		t.Fatalf("Watch = (%d, %d), want (%d, %d)", gotSummary.WatchHour, gotSummary.WatchDay, wantSummary.WatchHour, wantSummary.WatchDay)
+	}
+	if gotSummary.DayTokens != wantSummary.DayTokens || !maps.Equal(gotSummary.RepoDayTokens, wantSummary.RepoDayTokens) {
+		t.Fatalf("DayTokens = (%d, %+v), want (%d, %+v)", gotSummary.DayTokens, gotSummary.RepoDayTokens, wantSummary.DayTokens, wantSummary.RepoDayTokens)
+	}
+	gotWindow := e.attemptsInWindow(now.Add(-24*time.Hour), now)
+	wantWindow := fullScanWindow(all, now.Add(-24*time.Hour), now)
+	if !reflect.DeepEqual(gotWindow, wantWindow) {
+		t.Fatalf("attemptsInWindow = %+v, want %+v", gotWindow, wantWindow)
 	}
 }

@@ -278,11 +278,14 @@ type StatusSummary struct {
 
 type attemptIndexMeta struct {
 	outcome       string
-	hasPublish    bool
 	publishStatus string
-	hasMetricDay  bool
 	metricDay     int64
 	metricSlot    int
+	watchDay      int64
+	watchSlot     int
+	hasPublish    bool
+	hasMetricDay  bool
+	hasWatchDay   bool
 }
 
 type tokenSpend struct {

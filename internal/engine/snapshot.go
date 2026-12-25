@@ -177,6 +177,66 @@ func (e *Engine) removeFromMetricDay(day int64, slot int) {
 	}
 }
 
+func (e *Engine) addToWatchDay(pos int, day int64) int {
+	if e.watchStartByDay == nil {
+		e.watchStartByDay = make(map[int64][]int)
+	}
+	bucket := e.watchStartByDay[day]
+	slot := len(bucket)
+	e.watchStartByDay[day] = append(bucket, pos)
+	if !e.hasWatchDay || day > e.maxWatchDay {
+		e.hasWatchDay = true
+		e.maxWatchDay = day
+	}
+	return slot
+}
+
+func (e *Engine) removeFromWatchDay(day int64, slot int) {
+	bucket := e.watchStartByDay[day]
+	lastIdx := len(bucket) - 1
+	if slot < 0 || slot > lastIdx {
+		return
+	}
+	if slot != lastIdx {
+		movedPos := bucket[lastIdx]
+		bucket[slot] = movedPos
+		if movedPos >= 0 && movedPos < len(e.attemptMeta) {
+			e.attemptMeta[movedPos].watchSlot = slot
+		}
+	}
+	bucket = bucket[:lastIdx]
+	if len(bucket) == 0 {
+		delete(e.watchStartByDay, day)
+		if len(e.watchStartByDay) == 0 {
+			e.hasWatchDay = false
+			e.maxWatchDay = 0
+		}
+	} else {
+		e.watchStartByDay[day] = bucket
+	}
+}
+
+func (e *Engine) evictAttemptAt(pos int) {
+	if pos < 0 || pos >= len(e.attemptMeta) {
+		return
+	}
+	meta := &e.attemptMeta[pos]
+	adjustCount(e.outcomeCounts, outcomeCountKey(meta.outcome), -1)
+	if meta.hasPublish {
+		adjustCount(e.publishCounts, meta.publishStatus, -1)
+	}
+	if meta.hasMetricDay {
+		e.removeFromMetricDay(meta.metricDay, meta.metricSlot)
+	}
+	if meta.hasWatchDay {
+		e.removeFromWatchDay(meta.watchDay, meta.watchSlot)
+	}
+	*meta = attemptIndexMeta{}
+	if pos < len(e.order) {
+		e.order[pos] = ""
+	}
+}
+
 // indexStartedAttempt maintains the position of the newest occurrence so
 // history cursors keep their original newest-start-first meaning.
 func (e *Engine) indexStartedAttempt(view *AttemptView) {
@@ -185,6 +245,9 @@ func (e *Engine) indexStartedAttempt(view *AttemptView) {
 	}
 	if e.outcomeCounts == nil {
 		e.outcomeCounts = make(map[string]int)
+	}
+	if oldPos, exists := e.attemptPositions[view.ID]; exists {
+		e.evictAttemptAt(oldPos)
 	}
 	pos := len(e.order)
 	e.attemptPositions[view.ID] = pos
@@ -209,19 +272,13 @@ func (e *Engine) indexStartedAttempt(view *AttemptView) {
 		meta.metricDay = day
 		meta.metricSlot = e.addToMetricDay(pos, day)
 	}
-	e.attemptMeta = append(e.attemptMeta, meta)
-
 	if view.Trigger == policy.TriggerWatch && !view.StartedAt.IsZero() {
-		if e.watchStartByDay == nil {
-			e.watchStartByDay = make(map[int64][]int)
-		}
 		day := unixDay(view.StartedAt)
-		e.watchStartByDay[day] = append(e.watchStartByDay[day], pos)
-		if !e.hasWatchDay || day > e.maxWatchDay {
-			e.hasWatchDay = true
-			e.maxWatchDay = day
-		}
+		meta.hasWatchDay = true
+		meta.watchDay = day
+		meta.watchSlot = e.addToWatchDay(pos, day)
 	}
+	e.attemptMeta = append(e.attemptMeta, meta)
 
 	if key, err := state.ParsePRKey(view.PR); err == nil {
 		if pr, ok := e.prs[key]; ok {

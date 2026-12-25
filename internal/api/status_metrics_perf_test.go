@@ -67,77 +67,108 @@ func TestStatusEndpointByteEquivalentParity(t *testing.T) {
 	f.harness.Start()
 	f.harness.Barrier()
 
-	w := f.request(t, "GET", "/api/status", "Bearer "+f.token, f.addr, "")
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d body %s", w.Code, w.Body.String())
-	}
-	var got Status
-	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-		t.Fatal(err)
-	}
-
-	// Build expected Status via full-history scan over eng.Attempts("", 0).
-	expected := got
-	dayStart, nextDay := policy.DayWindow(now)
-	counts := map[string]int{}
-	publish := map[string]int{}
-	var watchHour, watchDay int
-	var dayTokens int64
-	repoDayTokens := map[string]int64{}
-	for _, a := range f.harness.Engine.Attempts("", 0) {
-		if a.Outcome == "" {
-			counts["running"]++
-		} else {
-			counts[a.Outcome]++
-		}
-		if a.Publish != nil {
-			publish[a.Publish.Status]++
-		}
-		if a.Trigger == policy.TriggerWatch {
-			if now.Sub(a.StartedAt) < time.Hour {
-				watchHour++
+	allAttempts := f.harness.Engine.Attempts("", 0)
+	expectedJSONAt := func(base Status, at time.Time) ([]byte, Status) {
+		t.Helper()
+		expected := base
+		dStart, nextDay := policy.DayWindow(at)
+		counts := map[string]int{}
+		publish := map[string]int{}
+		var watchHour, watchDay int
+		var dayTokens int64
+		repoDayTokens := map[string]int64{}
+		for _, a := range allAttempts {
+			if a.Outcome == "" {
+				counts["running"]++
+			} else {
+				counts[a.Outcome]++
 			}
-			if now.Sub(a.StartedAt) < 24*time.Hour {
-				watchDay++
+			if a.Publish != nil {
+				publish[a.Publish.Status]++
 			}
-		}
-		if a.Usage != nil {
-			ts := a.FinishedAt
-			if ts.IsZero() {
-				ts = a.StartedAt
+			if a.Trigger == policy.TriggerWatch {
+				if at.Sub(a.StartedAt) < time.Hour {
+					watchHour++
+				}
+				if at.Sub(a.StartedAt) < 24*time.Hour {
+					watchDay++
+				}
 			}
-			if !ts.Before(dayStart) && ts.Before(nextDay) {
-				if tok := a.Usage.Total(); tok > 0 {
-					dayTokens += tok
-					if k, err := state.ParsePRKey(a.PR); err == nil {
-						repoDayTokens[k.FullName()] += tok
+			if a.Usage != nil {
+				ts := a.FinishedAt
+				if ts.IsZero() {
+					ts = a.StartedAt
+				}
+				if !ts.Before(dStart) && ts.Before(nextDay) {
+					if tok := a.Usage.Total(); tok > 0 {
+						dayTokens += tok
+						if k, err := state.ParsePRKey(a.PR); err == nil {
+							repoDayTokens[k.FullName()] += tok
+						}
 					}
 				}
 			}
 		}
-	}
-	expected.Attempts = counts
-	expected.Publish = publish
-	expected.Watch.Hour = watchHour
-	expected.Watch.Day = watchDay
-	expected.Watch.DayTokens = dayTokens
-	expected.Watch.RepoDayTokens = nil
-	if len(repoDayTokens) > 0 {
-		expected.Watch.RepoDayTokens = repoDayTokens
+		expected.Attempts = counts
+		expected.Publish = publish
+		expected.Watch.Hour = watchHour
+		expected.Watch.Day = watchDay
+		expected.Watch.DayTokens = dayTokens
+		expected.Watch.RepoDayTokens = nil
+		if len(repoDayTokens) > 0 {
+			expected.Watch.RepoDayTokens = repoDayTokens
+		}
+		b, err := json.Marshal(expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b, expected
 	}
 
-	gotJSON, err := json.Marshal(got)
-	if err != nil {
-		t.Fatal(err)
+	var (
+		got      Status
+		gotJSON  []byte
+		wantJSON []byte
+		expected Status
+		reqTime  time.Time
+		matched  bool
+	)
+	for range 3 {
+		before := time.Now()
+		w := f.request(t, "GET", "/api/status", "Bearer "+f.token, f.addr, "")
+		after := time.Now()
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d body %s", w.Code, w.Body.String())
+		}
+		got = Status{}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		wantBefore, expBefore := expectedJSONAt(got, before)
+		wantAfter, _ := expectedJSONAt(got, after)
+		if !bytes.Equal(wantBefore, wantAfter) {
+			// Request straddled midnight or a 1h/24h watch-age threshold; retry.
+			continue
+		}
+		var err error
+		gotJSON, err = json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantJSON = wantBefore
+		expected = expBefore
+		reqTime = before
+		matched = true
+		break
 	}
-	wantJSON, err := json.Marshal(expected)
-	if err != nil {
-		t.Fatal(err)
+	if !matched {
+		t.Fatal("GET /api/status repeatedly straddled a day or watch-age boundary")
 	}
 	if !bytes.Equal(gotJSON, wantJSON) {
 		t.Fatalf("GET /api/status JSON mismatch:\ngot  = %s\nwant = %s", gotJSON, wantJSON)
 	}
-	if got.Watch.DayTokens != expected.Watch.DayTokens || len(got.Watch.RepoDayTokens) == 0 {
+	reqDayStart, _ := policy.DayWindow(reqTime)
+	if reqDayStart.Equal(dayStart) && (got.Watch.DayTokens != expected.Watch.DayTokens || len(got.Watch.RepoDayTokens) == 0) {
 		t.Fatalf("DayTokens = %d RepoDayTokens = %+v", got.Watch.DayTokens, got.Watch.RepoDayTokens)
 	}
 }
@@ -248,11 +279,6 @@ func TestMetricsEndpointWindowParityAndOutOfOrderCompletion(t *testing.T) {
 				if etag == "" {
 					t.Fatal("range=all missing ETag")
 				}
-				req := httptest.NewRequest("GET", "http://"+f.addr+"/api/metrics?range=all", nil)
-				req.Host = f.addr
-				req.Header.Set("Authorization", "Bearer "+f.token)
-				req.Header.Set("If-None-Match", etag)
-				w304 := httptest.NewRecorder()
 				h := f.handler()
 				// Populate cache on h first, then check 304.
 				w1 := httptest.NewRecorder()
@@ -260,7 +286,14 @@ func TestMetricsEndpointWindowParityAndOutOfOrderCompletion(t *testing.T) {
 				req1.Host = f.addr
 				req1.Header.Set("Authorization", "Bearer "+f.token)
 				h.ServeHTTP(w1, req1)
-				req.Header.Set("If-None-Match", w1.Header().Get("ETag"))
+				if gotETag := w1.Header().Get("ETag"); gotETag != etag {
+					t.Fatalf("range=all cached ETag = %q, want %q", gotETag, etag)
+				}
+				req := httptest.NewRequest("GET", "http://"+f.addr+"/api/metrics?range=all", nil)
+				req.Host = f.addr
+				req.Header.Set("Authorization", "Bearer "+f.token)
+				req.Header.Set("If-None-Match", etag)
+				w304 := httptest.NewRecorder()
 				h.ServeHTTP(w304, req)
 				if w304.Code != http.StatusNotModified {
 					t.Fatalf("range=all conditional GET = %d, want 304", w304.Code)
@@ -344,9 +377,7 @@ func newLargeHistoryHandler(tb testing.TB, total, recent int, now time.Time) (*H
 	if err != nil {
 		tb.Fatal(err)
 	}
-	ctx, cancel := tb.Context(), func() {}
-	runCtx, runCancel := context.WithCancel(ctx)
-	cancel = runCancel
+	runCtx, cancel := context.WithCancel(tb.Context())
 	done := make(chan error, 1)
 	go func() { done <- eng.Run(runCtx) }()
 	tb.Cleanup(func() {
