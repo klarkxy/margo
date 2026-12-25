@@ -2,7 +2,7 @@
 
 ## Start here
 
-| Language | Desktop quickstart | User guide | CLI for agents and scripts |
+| Language | Quickstart | User guide | CLI for agents and scripts |
 | --- | --- | --- | --- |
 | English | [Getting started](../README.md) | [User guide](guide.md) | [CLI](guide.md#cli-for-agents-and-scripts) |
 | 简体中文 | [快速开始](README.zh-CN.md) | [使用指南](guide.zh-CN.md) | [CLI](guide.zh-CN.md#cli-for-agents-and-scripts) |
@@ -20,8 +20,8 @@ Model pools, declarative routing, repository overrides, concurrency and budgets,
 
 ### Entry Points
 
-- `cmd/margo` — CLI (`review`, `pr`, `drafts`, `post`, `discard`, `serve`, `jobs`, `providers`, `models`, `pools`, `repos`, `github`, `config`, `doctor`).
-- `cmd/margo-tray` — desktop tray UI; communicates with `margo serve` strictly over the local HTTP API (`internal/api`).
+- `cmd/margo` — primary CLI and background daemon (`review`, `pr`, `drafts`, `post`, `discard`, `serve`, `jobs`, `providers`, `models`, `pools`, `repos`, `github`, `config`, `doctor`).
+- `cmd/margo-tray` — optional desktop monitoring dashboard and tray UI; communicates with `margo serve` strictly over the local HTTP API (`internal/api`).
 - `cmd/margo-eval` — evaluation harness (`run`, `aacr`, `compare`); never writes to GitHub (`run` clones/fetches case repositories into the local cache on cold cache).
 
 ### Review Pipeline (`internal/review`, `internal/agent`, `internal/tools`)
