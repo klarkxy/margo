@@ -1,6 +1,9 @@
 package review
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 const assessmentPropertyJSON = `{
       "type": "object",
@@ -63,15 +66,22 @@ type Direction struct {
 }
 
 func directionsSchema() json.RawMessage {
-	return json.RawMessage(`{
+	return directionsSchemaWithMax(maxDirections)
+}
+
+func directionsSchemaWithMax(maxDirs int) json.RawMessage {
+	if maxDirs <= 0 {
+		maxDirs = maxDirections
+	}
+	return json.RawMessage(fmt.Sprintf(`{
   "type": "object",
   "required": ["directions"],
   "properties": {
-    "assessment": ` + assessmentPropertyJSON + `,
+    "assessment": %s,
     "directions": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 12,
+      "maxItems": %d,
       "items": {
         "type": "object",
         "required": ["name", "focus", "questions"],
@@ -84,7 +94,7 @@ func directionsSchema() json.RawMessage {
       }
     }
   }
-}`)
+}`, assessmentPropertyJSON, maxDirs))
 }
 
 func rechecksSchema() json.RawMessage {

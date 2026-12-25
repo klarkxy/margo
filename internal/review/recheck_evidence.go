@@ -461,7 +461,8 @@ func runRecheckWithCheckpoint(
 		gateRelease()
 	}
 	slot.report(&report)
-	obs.SetModel(slotMetricsModel(slot), slot.Effort, slot.spilled)
+	effort := opts.stageEffort(slot.Effort, stageRecheck)
+	obs.SetModel(slotMetricsModel(slot), effort, slot.spilled)
 	var history []llm.Message
 	if historyFor != nil {
 		history = historyFor(slot.Endpoint)
@@ -473,7 +474,7 @@ func runRecheckWithCheckpoint(
 	cfg := agent.RunConfig{
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
-		Effort:          slot.Effort,
+		Effort:          effort,
 		SessionID:       opts.sessionID,
 		System:          common.System,
 		Tools:           toolset,
@@ -485,7 +486,7 @@ func runRecheckWithCheckpoint(
 		IdleTimeout:     slot.IdleTimeout,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
-		OnLiveEvent:     liveWorker.OnAgentEvent,
+		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
 		History:         history,
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,

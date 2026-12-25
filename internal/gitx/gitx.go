@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -200,6 +201,38 @@ func isCachedCloneDir(cache, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
+func hasCoreLongpathsArg(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "" {
+			continue
+		}
+		if a == "--" || !strings.HasPrefix(a, "-") {
+			return false
+		}
+		if a == "-c" {
+			if i+1 < len(args) && isCoreLongpathsConfig(args[i+1]) {
+				return true
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-c") && isCoreLongpathsConfig(a[2:]) {
+			return true
+		}
+		switch a {
+		case "-C", "--git-dir", "--work-tree", "--namespace", "--config-env":
+			i++
+		}
+	}
+	return false
+}
+
+func isCoreLongpathsConfig(kv string) bool {
+	key, _, _ := strings.Cut(kv, "=")
+	return strings.EqualFold(strings.TrimSpace(key), "core.longpaths")
+}
+
 func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error) {
 	cache, err := store.CacheDir()
 	if err != nil {
@@ -209,7 +242,11 @@ func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error)
 	if err := ensureHooksDir(hooksDir); err != nil {
 		return nil, err
 	}
-	all := []string{"-c", "core.quotepath=off", "-c", "gc.auto=0", "-c", "grep.threads=4", "-c", "pack.threads=2", "-c", "core.hooksPath=" + hooksDir, "-C", dir}
+	all := []string{"-c", "core.quotepath=off", "-c", "gc.auto=0", "-c", "grep.threads=4", "-c", "pack.threads=2", "-c", "core.hooksPath=" + hooksDir}
+	if runtime.GOOS == "windows" && !hasCoreLongpathsArg(args) {
+		all = append(all, "-c", "core.longpaths=true")
+	}
+	all = append(all, "-C", dir)
 	all = append(all, args...)
 	cmd := exec.CommandContext(ctx, "git", all...)
 	proc.HideWindow(cmd)

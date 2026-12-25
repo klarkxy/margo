@@ -127,17 +127,24 @@ func findingsSchemaFor(reasoningFirst bool) json.RawMessage {
 }
 
 func directionsSchemaFor(reasoningFirst bool) json.RawMessage {
-	if !reasoningFirst {
-		return directionsSchema()
+	return directionsSchemaForMax(reasoningFirst, maxDirections)
+}
+
+func directionsSchemaForMax(reasoningFirst bool, maxDirs int) json.RawMessage {
+	if maxDirs <= 0 {
+		maxDirs = maxDirections
 	}
-	return json.RawMessage(`{
+	if !reasoningFirst {
+		return directionsSchemaWithMax(maxDirs)
+	}
+	return json.RawMessage(fmt.Sprintf(`{
   "type": "object",
   "required": ["directions"],
   "properties": {
     "directions": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 12,
+      "maxItems": %d,
       "items": {
         "type": "object",
         "required": ["name", "focus", "questions"],
@@ -149,9 +156,9 @@ func directionsSchemaFor(reasoningFirst bool) json.RawMessage {
         }
       }
     },
-    "assessment": ` + reasoningFirstAssessmentPropertyJSON + `
+    "assessment": %s
   }
-}`)
+}`, maxDirs, reasoningFirstAssessmentPropertyJSON))
 }
 
 func rechecksSchemaFor(reasoningFirst bool) json.RawMessage {
@@ -187,8 +194,15 @@ func rechecksSchemaFor(reasoningFirst bool) json.RawMessage {
 }
 
 func directionTaskWithOptions(directions []Direction, index int, language, checklistsSection string, reasoningFirst bool) string {
+	return directionTaskWithBudget(directions, index, language, checklistsSection, reasoningFirst, defaultDirectionMaxTurns)
+}
+
+func directionTaskWithBudget(directions []Direction, index int, language, checklistsSection string, reasoningFirst bool, maxTurns int) string {
+	if maxTurns <= 0 {
+		maxTurns = defaultDirectionMaxTurns
+	}
 	if !reasoningFirst {
-		return directionTask(directions, index, language, checklistsSection)
+		return directionTask(directions, index, language, checklistsSection, maxTurns)
 	}
 	d := directions[index-1]
 	task := render(template("task-direction.md"), map[string]string{
@@ -199,6 +213,7 @@ func directionTaskWithOptions(directions []Direction, index int, language, check
 		"DIRECTION_QUESTIONS": directionQuestions(d),
 		"OTHER_DIRECTIONS":    otherDirections(directions, index),
 		"CHECKLISTS_SECTION":  checklistsSection,
+		"DIRECTION_MAX_TURNS": fmt.Sprint(maxTurns),
 		"FINDINGS_FORMAT":     reasoningFirstFindingsFormat,
 		"LANGUAGE":            languageName(language),
 	})
@@ -206,7 +221,11 @@ func directionTaskWithOptions(directions []Direction, index int, language, check
 }
 
 func planTaskWithOptions(input *source.ReviewInput, hints, language string, reasoningFirst bool) string {
-	base := planTaskWithHints(input, hints, language)
+	return planTaskWithOptionsAndMax(input, hints, language, reasoningFirst, reviewScaleBudgetFor(input, "").MaxDirections)
+}
+
+func planTaskWithOptionsAndMax(input *source.ReviewInput, hints, language string, reasoningFirst bool, maxDirs int) string {
+	base := planTaskWithHintsAndMax(input, hints, language, maxDirs)
 	if !reasoningFirst {
 		return base
 	}

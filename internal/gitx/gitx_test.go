@@ -141,3 +141,24 @@ func TestLocalGitCommandsSkipTokenResolutionAndNetworkCommandsCacheToken(t *test
 		t.Fatalf("expected 2 token resolutions after invalidation, got %d", got)
 	}
 }
+
+func TestHasCoreLongpathsArg(t *testing.T) {
+	cases := []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"status"}, false},
+		{[]string{"-c", "core.longpaths=true", "worktree", "add"}, true},
+		{[]string{"-c", "CORE.LONGPATHS=false", "status"}, true},
+		{[]string{"-ccore.longpaths=true", "status"}, true},
+		{[]string{"-c", "http.sslVerify=true", "-c", "core.longpaths=true", "fetch"}, true},
+		{[]string{"-c", "core.autocrlf=false", "status"}, false},
+		{[]string{"status", "-c", "core.longpaths=true"}, false},
+		{[]string{"--", "-c", "core.longpaths=true"}, false},
+	}
+	for _, tc := range cases {
+		if got := hasCoreLongpathsArg(tc.args); got != tc.want {
+			t.Errorf("hasCoreLongpathsArg(%v) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
+}

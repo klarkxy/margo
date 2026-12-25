@@ -4,9 +4,241 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
+
+type reviewStage string
+
+const (
+	stageSurvey             reviewStage = "survey"
+	stagePlanner            reviewStage = "planner"
+	stageAssessment         reviewStage = "assessment"
+	stageConservativeFilter reviewStage = "conservative-filter"
+	stageReviewer           reviewStage = "reviewer"
+	stageRecheck            reviewStage = "recheck"
+
+	defaultSurveyMaxTurns    = 60
+	defaultDirectionMaxTurns = 60
+)
+
+// defaultStageEffort returns the stage-tiered reasoning effort used when the
+// caller/config did not specify an explicit effort override.
+func defaultStageEffort(stage reviewStage, intensity string) string {
+	switch stage {
+	case stageSurvey, stagePlanner, stageAssessment, stageConservativeFilter:
+		return "low"
+	case stageReviewer, stageRecheck:
+		if strings.EqualFold(strings.TrimSpace(intensity), store.IntensityHeavy) {
+			return "high"
+		}
+		return "medium"
+	default:
+		return "medium"
+	}
+}
+
+// resolveStageEffort preserves any explicit effort override (from CLI flag,
+// route, repo, person, pool, model, or config) and falls back to the
+// stage-tiered default only when explicitEffort is unset/empty.
+func resolveStageEffort(explicitEffort string, stage reviewStage, intensity string) string {
+	if trimmed := strings.TrimSpace(explicitEffort); trimmed != "" {
+		return trimmed
+	}
+	return defaultStageEffort(stage, intensity)
+}
+
+type reviewScaleBudget struct {
+	Tier                 string
+	MaxDirections        int
+	SurveyMaxTurns       int
+	DirectionMaxTurns    int
+	SoftOutputTokenLimit int
+}
+
+func diffScaleMetrics(input *source.ReviewInput) (reviewedFiles int, changedLines int) {
+	if input == nil || input.Diff == nil {
+		return 0, 0
+	}
+	for _, f := range input.Diff.Reviewed() {
+		if f == nil {
+			continue
+		}
+		reviewedFiles++
+		changedLines += f.Added + f.Deleted
+	}
+	return reviewedFiles, changedLines
+}
+
+// reviewScaleBudgetFor adapts maxDirections, survey/direction turn caps, and
+// the review-wide soft output-token budget to diff size and review intensity.
+func reviewScaleBudgetFor(input *source.ReviewInput, intensity string) reviewScaleBudget {
+	files, lines := diffScaleMetrics(input)
+	normIntensity := strings.ToLower(strings.TrimSpace(intensity))
+
+	var b reviewScaleBudget
+	switch {
+	case lines <= 100 && files <= 3:
+		b = reviewScaleBudget{
+			Tier:                 "small",
+			MaxDirections:        3,
+			SurveyMaxTurns:       12,
+			DirectionMaxTurns:    16,
+			SoftOutputTokenLimit: 24_000,
+		}
+	case lines <= 400 && files <= 10:
+		b = reviewScaleBudget{
+			Tier:                 "medium",
+			MaxDirections:        5,
+			SurveyMaxTurns:       20,
+			DirectionMaxTurns:    24,
+			SoftOutputTokenLimit: 48_000,
+		}
+	case lines <= 1200 && files <= 25:
+		b = reviewScaleBudget{
+			Tier:                 "large",
+			MaxDirections:        6,
+			SurveyMaxTurns:       30,
+			DirectionMaxTurns:    35,
+			SoftOutputTokenLimit: 80_000,
+		}
+	default:
+		b = reviewScaleBudget{
+			Tier:                 "xlarge",
+			MaxDirections:        8,
+			SurveyMaxTurns:       40,
+			DirectionMaxTurns:    45,
+			SoftOutputTokenLimit: 120_000,
+		}
+	}
+
+	switch normIntensity {
+	case store.IntensityMedium:
+		switch b.Tier {
+		case "small":
+			b.MaxDirections = 4
+			b.SurveyMaxTurns = 16
+			b.DirectionMaxTurns = 22
+			b.SoftOutputTokenLimit = 36_000
+		case "medium":
+			b.MaxDirections = 6
+			b.SurveyMaxTurns = 26
+			b.DirectionMaxTurns = 32
+			b.SoftOutputTokenLimit = 64_000
+		case "large":
+			b.MaxDirections = 9
+			b.SurveyMaxTurns = 40
+			b.DirectionMaxTurns = 45
+			b.SoftOutputTokenLimit = 100_000
+		default:
+			b.MaxDirections = 12
+			b.SurveyMaxTurns = 50
+			b.DirectionMaxTurns = 55
+			b.SoftOutputTokenLimit = 150_000
+		}
+	case store.IntensityHeavy:
+		switch b.Tier {
+		case "small":
+			b.MaxDirections = 6
+			b.SurveyMaxTurns = 24
+			b.DirectionMaxTurns = 30
+			b.SoftOutputTokenLimit = 60_000
+		case "medium":
+			b.MaxDirections = 8
+			b.SurveyMaxTurns = 36
+			b.DirectionMaxTurns = 40
+			b.SoftOutputTokenLimit = 100_000
+		case "large":
+			b.MaxDirections = 12
+			b.SurveyMaxTurns = 50
+			b.DirectionMaxTurns = 55
+			b.SoftOutputTokenLimit = 160_000
+		default:
+			b.MaxDirections = 12
+			b.SurveyMaxTurns = 60
+			b.DirectionMaxTurns = 60
+			b.SoftOutputTokenLimit = 220_000
+		}
+	}
+	if b.MaxDirections < minDirections {
+		b.MaxDirections = minDirections
+	}
+	if b.MaxDirections > maxDirections {
+		b.MaxDirections = maxDirections
+	}
+	return b
+}
+
+func usageOutputTokens(u llm.Usage) int {
+	if u.Reasoning > u.Output {
+		return u.Reasoning
+	}
+	return u.Output
+}
+
+// softBudgetTracker accumulates review-wide output tokens across all live
+// stages/turns and notifies registered wrap-up coordinators immediately.
+type softBudgetTracker struct {
+	outputTokens atomic.Int64
+	mu           sync.Mutex
+	onUpdate     []func()
+}
+
+func newSoftBudgetTracker() *softBudgetTracker {
+	return &softBudgetTracker{}
+}
+
+func (t *softBudgetTracker) AddUsage(u llm.Usage) {
+	if t == nil {
+		return
+	}
+	if out := usageOutputTokens(u); out > 0 {
+		t.outputTokens.Add(int64(out))
+	}
+	t.mu.Lock()
+	listeners := append([]func(){}, t.onUpdate...)
+	t.mu.Unlock()
+	for _, fn := range listeners {
+		fn()
+	}
+}
+
+func (t *softBudgetTracker) OutputTokens() int {
+	if t == nil {
+		return 0
+	}
+	return int(t.outputTokens.Load())
+}
+
+func (t *softBudgetTracker) OnUpdate(fn func()) {
+	if t == nil || fn == nil {
+		return
+	}
+	t.mu.Lock()
+	t.onUpdate = append(t.onUpdate, fn)
+	t.mu.Unlock()
+}
+
+func wrapLiveEventWithBudget(next func(agent.LiveEvent), tracker *softBudgetTracker) func(agent.LiveEvent) {
+	if tracker == nil {
+		return next
+	}
+	return func(ev agent.LiveEvent) {
+		if next != nil {
+			next(ev)
+		}
+		if ev.Kind == agent.LiveEventTurnDone && ev.Usage != nil {
+			tracker.AddUsage(*ev.Usage)
+		}
+	}
+}
 
 var ErrReviewTimeout = errors.New("review timeout")
 

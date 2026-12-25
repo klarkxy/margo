@@ -258,8 +258,9 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, sna
 	writePart(common.Repository)
 	writePart(common.Change)
 	hints := common.changeHintsFor(opts.Input)
+	scaleBudget := opts.effectiveScaleBudget()
 	writePart(surveyTaskForOpts(common, opts, snap))
-	writePart(planTaskWithHints(opts.Input, hints, opts.Language))
+	writePart(planTaskWithHintsAndMax(opts.Input, hints, opts.Language, scaleBudget.MaxDirections))
 	if snap != nil {
 		writePart(snap.canonicalHash)
 	} else {
@@ -267,6 +268,8 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, sna
 	}
 	writePart(opts.Language)
 	writePart(normalizePlan(opts.Plan))
+	writePart(strings.ToLower(strings.TrimSpace(opts.Intensity)))
+	writePart(strconv.Itoa(scaleBudget.DirectionMaxTurns))
 	if opts.Input != nil && len(opts.Input.Prior) > 0 {
 		writePart(RecheckTask(opts.Input.Prior, opts.Language))
 	} else {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -41,6 +42,30 @@ type Client struct {
 	IdleTimeout time.Duration
 
 	chatCacheKeyRejected atomic.Bool
+	rejectedFields       sync.Map
+}
+
+type rejectedFieldKey struct {
+	protocol string
+	field    string
+	model    string
+}
+
+func (c *Client) isFieldRejected(protocol, field, model string) bool {
+	_, ok := c.rejectedFields.Load(rejectedFieldKey{
+		protocol: protocol,
+		field:    field,
+		model:    strings.ToLower(strings.TrimSpace(model)),
+	})
+	return ok
+}
+
+func (c *Client) markFieldRejected(protocol, field, model string) {
+	c.rejectedFields.Store(rejectedFieldKey{
+		protocol: protocol,
+		field:    field,
+		model:    strings.ToLower(strings.TrimSpace(model)),
+	}, struct{}{})
 }
 
 var defaultHTTPTransport = newSharedTransport()
@@ -198,8 +223,21 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 			e.quotaExhausted = isQuotaExhaustedBody(string(b))
 		}
 		setRetryAfter(e, resp.Header, time.Now())
-		if protocol == ProtocolOpenAIChat && (resp.StatusCode == 400 || resp.StatusCode == 422) {
-			e.chatCacheKeyRejected = strings.Contains(strings.ToLower(e.Body), "prompt_cache_key") || chatCacheKeyFieldError(b)
+		if resp.StatusCode == 400 || resp.StatusCode == 422 {
+			lowerBody := strings.ToLower(e.Body)
+			switch protocol {
+			case ProtocolOpenAIChat:
+				e.chatCacheKeyRejected = strings.Contains(lowerBody, "prompt_cache_key") || fieldRejectedError(b, "prompt_cache_key")
+				e.chatReasoningEffortRejected = isUnsupportedFieldError(b, lowerBody, "reasoning_effort")
+			case ProtocolOpenAIResponses:
+				if !strings.Contains(lowerBody, "encrypted_content") && !strings.Contains(lowerBody, "include") {
+					e.responsesReasoningRejected = isUnsupportedFieldError(b, lowerBody, "reasoning.effort", "reasoning")
+				} else if strings.Contains(lowerBody, "reasoning.effort") {
+					e.responsesReasoningRejected = isUnsupportedFieldError(b, lowerBody, "reasoning.effort")
+				}
+			case ProtocolAnthropic:
+				e.anthropicThinkingRejected = isUnsupportedFieldError(b, lowerBody, "thinking", "budget_tokens")
+			}
 		}
 		return nil, e
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/tools"
 )
 
@@ -308,7 +309,7 @@ func TestSurveyRunsAllPlannedDirections(t *testing.T) {
 	const directions = 8
 	streamer := &surveyRoleStreamer{planSize: directions}
 	result, err := Run(t.Context(), Options{
-		Input: surveyTestInput(t), Client: streamer, Model: "fake",
+		Input: surveyTestInput(t), Client: streamer, Model: "fake", Intensity: store.IntensityHeavy,
 	})
 	if err != nil {
 		t.Fatal(err)

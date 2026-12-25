@@ -761,7 +761,7 @@ func runConservativeFilter(
 	}
 	defer slot.release()
 	slot.report(&report)
-	filterEffort := effectiveFilterEffort(slot.Effort)
+	filterEffort := effectiveFilterEffort(opts.stageEffort(slot.Effort, stageConservativeFilter))
 	obs.SetModel(slotMetricsModel(slot), filterEffort, slot.spilled)
 
 	cfg := agent.RunConfig{

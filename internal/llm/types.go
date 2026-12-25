@@ -152,8 +152,11 @@ type HTTPError struct {
 	RetryAfter   time.Duration
 	RetryAfterAt time.Time
 
-	chatCacheKeyRejected bool
-	quotaExhausted       bool
+	chatCacheKeyRejected        bool
+	chatReasoningEffortRejected bool
+	responsesReasoningRejected  bool
+	anthropicThinkingRejected   bool
+	quotaExhausted              bool
 }
 
 func (e *HTTPError) Error() string {
