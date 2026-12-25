@@ -432,47 +432,23 @@ func NewServer(b Backend) *Handler {
 			status.BreakerOpenUntil = &until
 		}
 		// Startup recovery runs before the actor can serve requests.
-		var attempts []engine.AttemptView
-		if snap.Readiness != "starting" {
-			attempts = eng.Attempts("", 0)
-		}
-		dayStart, nextDay := policy.DayWindow(now)
 		counts := map[string]int{}
 		publish := map[string]int{}
 		var watchHour, watchDay int
 		var dayTokens int64
-		repoDayTokens := map[string]int64{}
-		for _, a := range attempts {
-			if a.Outcome == "" {
-				counts["running"]++
-			} else {
-				counts[a.Outcome]++
+		var repoDayTokens map[string]int64
+		if snap.Readiness != "starting" {
+			summary := eng.StatusSummary(now)
+			if summary.Attempts != nil {
+				counts = summary.Attempts
 			}
-			if a.Publish != nil {
-				publish[a.Publish.Status]++
+			if summary.Publish != nil {
+				publish = summary.Publish
 			}
-			if a.Trigger == policy.TriggerWatch {
-				if now.Sub(a.StartedAt) < time.Hour {
-					watchHour++
-				}
-				if now.Sub(a.StartedAt) < 24*time.Hour {
-					watchDay++
-				}
-			}
-			if a.Usage != nil {
-				ts := a.FinishedAt
-				if ts.IsZero() {
-					ts = a.StartedAt
-				}
-				if !ts.Before(dayStart) && ts.Before(nextDay) {
-					if tok := a.Usage.Total(); tok > 0 {
-						dayTokens += tok
-						if k, err := state.ParsePRKey(a.PR); err == nil {
-							repoDayTokens[k.FullName()] += tok
-						}
-					}
-				}
-			}
+			watchHour = summary.WatchHour
+			watchDay = summary.WatchDay
+			dayTokens = summary.DayTokens
+			repoDayTokens = summary.RepoDayTokens
 		}
 		ready := 0
 		for _, pv := range snap.PRs {
@@ -1238,7 +1214,13 @@ func NewServer(b Backend) *Handler {
 			h.metricsCache.mu.Unlock()
 		}
 
-		computed := buildMetricsForWindow(eng.Attempts("", 0), snap, doc.Results, docErr, rangeName, since, until)
+		var attempts []engine.AttemptView
+		if rangeName == MetricsRangeAll {
+			attempts = eng.Attempts("", 0)
+		} else {
+			attempts = eng.AttemptsInWindow(since, until)
+		}
+		computed := buildMetricsForWindow(attempts, snap, doc.Results, docErr, rangeName, since, until)
 		if docErr == nil && rangeName == MetricsRangeAll && computed.RunningJobs == 0 {
 			etag := fmt.Sprintf(`"m-%d-%x"`, snap.Version, docHash[:8])
 			h.metricsCache.mu.Lock()

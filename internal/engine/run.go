@@ -74,6 +74,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		view.LogDir = ev.LogDir
 		view.Usage = ev.Usage
 		view.Perf = ev.Perf
+		e.syncAttemptIndex(view)
 		delete(started, view.ID)
 		key, err := state.ParsePRKey(view.PR)
 		if err != nil {
@@ -151,6 +152,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			}
 			if pub, ok := published[ev.ID]; ok {
 				view.Publish = pub
+				e.syncAttemptIndex(view)
 				delete(published, ev.ID)
 			}
 		case state.EvFinished:
@@ -162,6 +164,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		case state.EvPublished:
 			if view, ok := e.attempts[ev.ID]; ok {
 				view.Publish = ev.Publish
+				e.syncAttemptIndex(view)
 			} else {
 				published[ev.ID] = ev.Publish
 			}
@@ -431,6 +434,7 @@ func (e *Engine) recordReconciledPublish(draftID string, rec store.PostRecord) {
 	}
 	pubCopy := pub
 	v.Publish = &pubCopy
+	e.syncAttemptIndex(v)
 	if key, err := state.ParsePRKey(v.PR); err == nil {
 		if pr, ok := e.prs[key]; ok {
 			pr.dirty = true

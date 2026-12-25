@@ -1,7 +1,10 @@
 package engine
 
 import (
+	"cmp"
+	"maps"
 	"slices"
+	"time"
 
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
@@ -110,15 +113,116 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 	return view
 }
 
+func unixDay(t time.Time) int64 {
+	const secondsPerDay = 86400
+	sec := t.Unix()
+	d := sec / secondsPerDay
+	if sec < 0 && sec%secondsPerDay != 0 {
+		d--
+	}
+	return d
+}
+
+func attemptMetricTime(view *AttemptView) time.Time {
+	if !view.FinishedAt.IsZero() {
+		return view.FinishedAt
+	}
+	return view.StartedAt
+}
+
+func outcomeCountKey(outcome string) string {
+	if outcome == "" {
+		return "running"
+	}
+	return outcome
+}
+
+func adjustCount(counts map[string]int, key string, delta int) {
+	next := counts[key] + delta
+	if next <= 0 {
+		delete(counts, key)
+		return
+	}
+	counts[key] = next
+}
+
+func (e *Engine) addToMetricDay(pos int, day int64) int {
+	if e.metricByDay == nil {
+		e.metricByDay = make(map[int64][]int)
+	}
+	bucket := e.metricByDay[day]
+	slot := len(bucket)
+	e.metricByDay[day] = append(bucket, pos)
+	return slot
+}
+
+func (e *Engine) removeFromMetricDay(day int64, slot int) {
+	bucket := e.metricByDay[day]
+	lastIdx := len(bucket) - 1
+	if slot < 0 || slot > lastIdx {
+		return
+	}
+	if slot != lastIdx {
+		movedPos := bucket[lastIdx]
+		bucket[slot] = movedPos
+		if movedPos >= 0 && movedPos < len(e.attemptMeta) {
+			e.attemptMeta[movedPos].metricSlot = slot
+		}
+	}
+	bucket = bucket[:lastIdx]
+	if len(bucket) == 0 {
+		delete(e.metricByDay, day)
+	} else {
+		e.metricByDay[day] = bucket
+	}
+}
+
 // indexStartedAttempt maintains the position of the newest occurrence so
 // history cursors keep their original newest-start-first meaning.
 func (e *Engine) indexStartedAttempt(view *AttemptView) {
 	if e.attemptPositions == nil {
 		e.attemptPositions = make(map[string]int)
 	}
-	e.attemptPositions[view.ID] = len(e.order)
+	if e.outcomeCounts == nil {
+		e.outcomeCounts = make(map[string]int)
+	}
+	pos := len(e.order)
+	e.attemptPositions[view.ID] = pos
 	e.attempts[view.ID] = view
 	e.order = append(e.order, view.ID)
+
+	meta := attemptIndexMeta{
+		outcome: view.Outcome,
+	}
+	adjustCount(e.outcomeCounts, outcomeCountKey(view.Outcome), 1)
+	if view.Publish != nil {
+		if e.publishCounts == nil {
+			e.publishCounts = make(map[string]int)
+		}
+		meta.hasPublish = true
+		meta.publishStatus = view.Publish.Status
+		adjustCount(e.publishCounts, view.Publish.Status, 1)
+	}
+	if ts := attemptMetricTime(view); !ts.IsZero() {
+		day := unixDay(ts)
+		meta.hasMetricDay = true
+		meta.metricDay = day
+		meta.metricSlot = e.addToMetricDay(pos, day)
+	}
+	e.attemptMeta = append(e.attemptMeta, meta)
+
+	if view.Trigger == policy.TriggerWatch && !view.StartedAt.IsZero() {
+		if e.watchStartByDay == nil {
+			e.watchStartByDay = make(map[int64][]int)
+		}
+		day := unixDay(view.StartedAt)
+		e.watchStartByDay[day] = append(e.watchStartByDay[day], pos)
+		if !e.hasWatchDay || day > e.maxWatchDay {
+			e.hasWatchDay = true
+			e.maxWatchDay = day
+		}
+	}
+
 	if key, err := state.ParsePRKey(view.PR); err == nil {
 		if pr, ok := e.prs[key]; ok {
 			pr.historyRev++
@@ -126,7 +230,66 @@ func (e *Engine) indexStartedAttempt(view *AttemptView) {
 	}
 }
 
+// syncAttemptIndex updates incremental outcome counts, publication counts, and
+// metric-time day buckets after any mutation to view.Outcome, view.FinishedAt,
+// or view.Publish. It is idempotent because it diffs against e.attemptMeta.
+func (e *Engine) syncAttemptIndex(view *AttemptView) {
+	if view == nil {
+		return
+	}
+	pos, ok := e.attemptPositions[view.ID]
+	if !ok || pos < 0 || pos >= len(e.attemptMeta) {
+		return
+	}
+	meta := &e.attemptMeta[pos]
+	if view.Outcome != meta.outcome {
+		if e.outcomeCounts == nil {
+			e.outcomeCounts = make(map[string]int)
+		}
+		adjustCount(e.outcomeCounts, outcomeCountKey(meta.outcome), -1)
+		adjustCount(e.outcomeCounts, outcomeCountKey(view.Outcome), 1)
+		meta.outcome = view.Outcome
+	}
+	newHasPub := view.Publish != nil
+	var newPubStatus string
+	if newHasPub {
+		newPubStatus = view.Publish.Status
+	}
+	if newHasPub != meta.hasPublish || (newHasPub && newPubStatus != meta.publishStatus) {
+		if e.publishCounts == nil {
+			e.publishCounts = make(map[string]int)
+		}
+		if meta.hasPublish {
+			adjustCount(e.publishCounts, meta.publishStatus, -1)
+		}
+		if newHasPub {
+			adjustCount(e.publishCounts, newPubStatus, 1)
+		}
+		meta.hasPublish = newHasPub
+		meta.publishStatus = newPubStatus
+	}
+	ts := attemptMetricTime(view)
+	newHasMetricDay := !ts.IsZero()
+	var newMetricDay int64
+	if newHasMetricDay {
+		newMetricDay = unixDay(ts)
+	}
+	if newHasMetricDay != meta.hasMetricDay || (newHasMetricDay && newMetricDay != meta.metricDay) {
+		if meta.hasMetricDay {
+			e.removeFromMetricDay(meta.metricDay, meta.metricSlot)
+			meta.hasMetricDay = false
+			meta.metricSlot = 0
+		}
+		if newHasMetricDay {
+			meta.hasMetricDay = true
+			meta.metricDay = newMetricDay
+			meta.metricSlot = e.addToMetricDay(pos, newMetricDay)
+		}
+	}
+}
+
 func (e *Engine) indexFinishedAttempt(pr *prState, view *AttemptView) {
+	e.syncAttemptIndex(view)
 	if view.Outcome == "" {
 		return
 	}
@@ -212,4 +375,166 @@ func (e *Engine) attemptByID(id string) (AttemptView, bool) {
 		return AttemptView{}, false
 	}
 	return *view, true
+}
+
+func (e *Engine) statusSummary(now time.Time) StatusSummary {
+	counts := make(map[string]int, len(e.outcomeCounts))
+	maps.Copy(counts, e.outcomeCounts)
+	publish := make(map[string]int, len(e.publishCounts))
+	maps.Copy(publish, e.publishCounts)
+
+	var watchHour, watchDay int
+	if e.hasWatchDay && len(e.watchStartByDay) > 0 {
+		startDay := unixDay(now.Add(-24 * time.Hour))
+		visitWatchDay := func(day int64) {
+			for _, pos := range e.watchStartByDay[day] {
+				view := e.attempts[e.order[pos]]
+				if view == nil || view.Trigger != policy.TriggerWatch {
+					continue
+				}
+				age := now.Sub(view.StartedAt)
+				if age < time.Hour {
+					watchHour++
+				}
+				if age < 24*time.Hour {
+					watchDay++
+				}
+			}
+		}
+		if startDay <= e.maxWatchDay {
+			if e.maxWatchDay-startDay+1 <= int64(len(e.watchStartByDay)) {
+				for d := startDay; d <= e.maxWatchDay; d++ {
+					visitWatchDay(d)
+				}
+			} else {
+				for d := range e.watchStartByDay {
+					if d >= startDay {
+						visitWatchDay(d)
+					}
+				}
+			}
+		}
+	}
+
+	dayStart, nextDay := policy.DayWindow(now)
+	var dayTokens int64
+	var repoDayTokens map[string]int64
+	if len(e.metricByDay) > 0 {
+		tokenStartDay := unixDay(dayStart)
+		tokenEndDay := unixDay(nextDay)
+		visitTokenDay := func(day int64) {
+			for _, pos := range e.metricByDay[day] {
+				view := e.attempts[e.order[pos]]
+				if view == nil || view.Usage == nil {
+					continue
+				}
+				ts := attemptMetricTime(view)
+				if ts.Before(dayStart) || !ts.Before(nextDay) {
+					continue
+				}
+				if tok := view.Usage.Total(); tok > 0 {
+					dayTokens += tok
+					if k, err := state.ParsePRKey(view.PR); err == nil {
+						if repoDayTokens == nil {
+							repoDayTokens = make(map[string]int64)
+						}
+						repoDayTokens[k.FullName()] += tok
+					}
+				}
+			}
+		}
+		if tokenEndDay-tokenStartDay+1 <= int64(len(e.metricByDay)) {
+			for d := tokenStartDay; d <= tokenEndDay; d++ {
+				visitTokenDay(d)
+			}
+		} else {
+			for d := range e.metricByDay {
+				if d >= tokenStartDay && d <= tokenEndDay {
+					visitTokenDay(d)
+				}
+			}
+		}
+	}
+
+	return StatusSummary{
+		Attempts:      counts,
+		Publish:       publish,
+		WatchHour:     watchHour,
+		WatchDay:      watchDay,
+		DayTokens:     dayTokens,
+		RepoDayTokens: repoDayTokens,
+	}
+}
+
+func (e *Engine) attemptsInWindow(since, until time.Time) []AttemptView {
+	if since.IsZero() && until.IsZero() {
+		return e.attemptsPage("", 0)
+	}
+	if !since.IsZero() && !until.IsZero() && until.Before(since) {
+		return []AttemptView{}
+	}
+	if len(e.metricByDay) == 0 {
+		return []AttemptView{}
+	}
+	var matches []int
+	visitDay := func(day int64) {
+		for _, pos := range e.metricByDay[day] {
+			view := e.attempts[e.order[pos]]
+			if view == nil {
+				continue
+			}
+			ts := attemptMetricTime(view)
+			if ts.IsZero() {
+				continue
+			}
+			if !since.IsZero() && ts.Before(since) {
+				continue
+			}
+			if !until.IsZero() && ts.After(until) {
+				continue
+			}
+			matches = append(matches, pos)
+		}
+	}
+	switch {
+	case !since.IsZero() && !until.IsZero():
+		startDay := unixDay(since)
+		endDay := unixDay(until)
+		if endDay-startDay+1 <= int64(len(e.metricByDay)) {
+			for d := startDay; d <= endDay; d++ {
+				visitDay(d)
+			}
+		} else {
+			for d := range e.metricByDay {
+				if d >= startDay && d <= endDay {
+					visitDay(d)
+				}
+			}
+		}
+	case !since.IsZero():
+		startDay := unixDay(since)
+		for d := range e.metricByDay {
+			if d >= startDay {
+				visitDay(d)
+			}
+		}
+	default:
+		endDay := unixDay(until)
+		for d := range e.metricByDay {
+			if d <= endDay {
+				visitDay(d)
+			}
+		}
+	}
+	if len(matches) == 0 {
+		return []AttemptView{}
+	}
+	slices.SortFunc(matches, func(a, b int) int {
+		return cmp.Compare(b, a)
+	})
+	out := make([]AttemptView, len(matches))
+	for i, pos := range matches {
+		out[i] = *e.attempts[e.order[pos]]
+	}
+	return out
 }
