@@ -2,18 +2,24 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	pathpkg "path"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/codefs"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/pathx"
+	"github.com/klarkxy/margo/internal/perf"
 )
 
 const localDependencyNote = "[dependency fallback: local installation]"
@@ -386,6 +392,24 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 	var counts []pathCount
 	snapshotFS := env.usesSnapshotFS()
 	gitDir, _, _ := env.pinnedGitRepo()
+	var oids []string
+	for _, file := range res.files {
+		if file.oid != "" {
+			oids = append(oids, file.oid)
+		}
+	}
+	var batch *gitBlobBatch
+	if len(oids) > 0 {
+		dir := env.RepoDir
+		if gitDir != "" {
+			dir = gitDir
+		}
+		batch, err = env.openGitBlobBatch(ctx, dir, oids)
+		if err != nil {
+			return grepResult{}, err
+		}
+		defer batch.abort()
+	}
 	for _, file := range res.files {
 		if err := ctx.Err(); err != nil {
 			return grepResult{}, err
@@ -395,40 +419,59 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 		if snapshotFS && file.oid == "" {
 			label = localDependencyNote + " " + rel
 		}
-		var f io.ReadCloser
+		var r io.Reader
+		var closeFile func()
 		if file.oid != "" {
-			dir := env.RepoDir
-			if gitDir != "" {
-				dir = gitDir
-			}
-			content, err := env.git(ctx, dir, "cat-file", "blob", file.oid)
+			r, err = batch.next(file.oid)
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return grepResult{}, ctxErr
+				}
 				return grepResult{}, err
 			}
-			f = io.NopCloser(strings.NewReader(content))
 		} else {
 			full, err := env.secureJoin(res.root, rel)
 			if err != nil {
 				continue
 			}
-			f, err = os.Open(full)
+			f, err := os.Open(full)
 			if err != nil {
 				continue
 			}
+			r = f
+			closeFile = func() { _ = f.Close() }
 		}
-		scanner := bufio.NewScanner(f)
+		scanner := bufio.NewScanner(r)
 		scanner.Buffer(make([]byte, 4096), 1024*1024)
 		var lines []string
 		for scanner.Scan() {
 			if err := ctx.Err(); err != nil {
-				_ = f.Close()
+				if closeFile != nil {
+					closeFile()
+				}
 				return grepResult{}, err
 			}
 			lines = append(lines, scanner.Text())
 		}
-		_ = f.Close()
-		if scanner.Err() != nil {
+		if closeFile != nil {
+			closeFile()
+		}
+		if err := ctx.Err(); err != nil {
+			return grepResult{}, err
+		}
+		if scanErr := scanner.Err(); scanErr != nil {
+			if file.oid != "" && !errors.Is(scanErr, bufio.ErrTooLong) {
+				return grepResult{}, batch.fail(scanErr)
+			}
 			result.hit = true
+		}
+		if file.oid != "" {
+			if err := batch.finishBlob(); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return grepResult{}, ctxErr
+				}
+				return grepResult{}, err
+			}
 		}
 		matched := make([]bool, len(lines))
 		count := 0
@@ -462,6 +505,14 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 			entries = append(entries, grepEntry{path: label, line: i + 1, text: text})
 		}
 	}
+	if batch != nil {
+		if err := batch.close(); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return grepResult{}, ctxErr
+			}
+			return grepResult{}, err
+		}
+	}
 	if res.base {
 		notes = append(notes, env.dependencyFallbackNote())
 	}
@@ -489,4 +540,159 @@ func nearMatch(matched []bool, i, context int) bool {
 		}
 	}
 	return false
+}
+
+type gitBlobBatch struct {
+	env    Env
+	cmd    *exec.Cmd
+	br     *bufio.Reader
+	stderr bytes.Buffer
+	done   func()
+	cur    *io.LimitedReader
+	closed bool
+}
+
+func (env Env) openGitBlobBatch(ctx context.Context, dir string, oids []string) (*gitBlobBatch, error) {
+	cmd, err := gitx.Command(ctx, dir, "cat-file", "--batch")
+	if err != nil {
+		return nil, err
+	}
+	if len(cmd.Env) == 0 {
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+	} else {
+		cmd.Env = append(cmd.Env, "LC_ALL=C")
+	}
+	var stdinBuf strings.Builder
+	for _, oid := range oids {
+		stdinBuf.WriteString(oid)
+		stdinBuf.WriteByte('\n')
+	}
+	cmd.Stdin = strings.NewReader(stdinBuf.String())
+	batch := &gitBlobBatch{env: env, cmd: cmd}
+	cmd.Stderr = &batch.stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	done, err := perf.Start(ctx, cmd)
+	if err != nil {
+		return nil, err
+	}
+	batch.br = bufio.NewReader(stdout)
+	batch.done = done
+	return batch, nil
+}
+
+func (b *gitBlobBatch) next(oid string) (*io.LimitedReader, error) {
+	line, err := b.br.ReadString('\n')
+	if err != nil {
+		return nil, b.fail(err)
+	}
+	header := strings.TrimRight(line, "\r\n")
+	if header == oid+" missing" {
+		return nil, b.fail(fmt.Errorf("git cat-file: missing blob %s", oid))
+	}
+	fields := strings.Fields(header)
+	if len(fields) != 3 || fields[0] != oid || fields[1] != "blob" {
+		return nil, b.fail(fmt.Errorf("git cat-file: unexpected header %q", header))
+	}
+	size, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil || size < 0 {
+		return nil, b.fail(fmt.Errorf("git cat-file: invalid blob size %q", fields[2]))
+	}
+	b.cur = &io.LimitedReader{R: b.br, N: size}
+	return b.cur, nil
+}
+
+func (b *gitBlobBatch) finishBlob() error {
+	if b.cur == nil {
+		return nil
+	}
+	cur := b.cur
+	b.cur = nil
+	if cur.N > 0 {
+		if _, err := io.Copy(io.Discard, cur); err != nil {
+			return b.fail(err)
+		}
+		if cur.N > 0 {
+			return b.fail(io.ErrUnexpectedEOF)
+		}
+	}
+	delim, err := b.br.ReadByte()
+	if err != nil {
+		return b.fail(err)
+	}
+	if delim != '\n' {
+		return b.fail(fmt.Errorf("git cat-file: expected trailing newline, got %q", delim))
+	}
+	return nil
+}
+
+func (b *gitBlobBatch) close() error {
+	if b == nil || b.closed {
+		return nil
+	}
+	b.closed = true
+	err := b.cmd.Wait()
+	b.done()
+	if err != nil {
+		return b.gitErr(err, "")
+	}
+	return nil
+}
+
+func (b *gitBlobBatch) abort() {
+	if b == nil || b.closed {
+		return
+	}
+	b.closed = true
+	if b.cmd.Process != nil {
+		_ = b.cmd.Process.Kill()
+	}
+	_ = b.cmd.Wait()
+	b.done()
+}
+
+func (b *gitBlobBatch) fail(fallbackErr error) error {
+	if b == nil {
+		return fallbackErr
+	}
+	var waitErr error
+	if !b.closed {
+		b.closed = true
+		if b.cmd.Process != nil {
+			_ = b.cmd.Process.Kill()
+		}
+		waitErr = b.cmd.Wait()
+		b.done()
+	}
+	if msg := strings.TrimSpace(b.stderr.String()); msg != "" {
+		return b.gitErr(waitErr, msg)
+	}
+	if fallbackErr != nil {
+		return &gitError{ExitCode: gitExitCode(waitErr), Output: b.env.sanitize(fallbackErr.Error())}
+	}
+	if waitErr != nil {
+		return b.gitErr(waitErr, "")
+	}
+	return nil
+}
+
+func (b *gitBlobBatch) gitErr(err error, msg string) error {
+	if msg == "" {
+		msg = strings.TrimSpace(b.stderr.String())
+	}
+	if msg == "" && err != nil {
+		msg = err.Error()
+	}
+	return &gitError{ExitCode: gitExitCode(err), Output: b.env.sanitize(msg)}
+}
+
+func gitExitCode(err error) int {
+	code := 1
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() >= 0 {
+		code = exitErr.ExitCode()
+	}
+	return code
 }
