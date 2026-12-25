@@ -8,11 +8,14 @@ import (
 	"github.com/klarkxy/margo/internal/source"
 )
 
-// Experiments holds opt-in review experiment flags (all default OFF) for
-// paired A/B evaluation without altering the L0-L2 prompt cache prefix.
+// Experiments holds review experiment and verification flags for paired A/B
+// evaluation and runtime configuration without altering the L0-L2 prompt cache prefix.
 type Experiments struct {
 	// ConservativeFilter enables the post-dedupe conservative secondary filter.
 	ConservativeFilter bool `json:"conservative_filter,omitempty"`
+	// FilterEffort optionally overrides the reasoning effort for the conservative
+	// secondary filter. When empty, the filter caps slot effort at "low".
+	FilterEffort string `json:"filter_effort,omitempty"`
 	// ReasoningFirst reorders task-level JSON schemas so reasoning/evidence
 	// fields precede verdict/severity/status decisions.
 	ReasoningFirst bool `json:"reasoning_first,omitempty"`
@@ -21,9 +24,9 @@ type Experiments struct {
 	SearchCheckpointRounds int `json:"search_checkpoint_rounds,omitempty"`
 }
 
-// Any reports whether any opt-in experiment flag is active.
+// Any reports whether any experiment flag is active.
 func (e Experiments) Any() bool {
-	return e.ConservativeFilter || e.ReasoningFirst || e.SearchCheckpointRounds > 0
+	return e.ConservativeFilter || e.FilterEffort != "" || e.ReasoningFirst || e.SearchCheckpointRounds > 0
 }
 
 const reasoningFirstAssessmentPropertyJSON = `{

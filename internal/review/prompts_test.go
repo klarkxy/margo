@@ -671,3 +671,29 @@ func TestRunSendsEnglishReasoningPromptsForSurveyAndGroups(t *testing.T) {
 		})
 	}
 }
+
+func TestSystemPromptPrecisionGuardrailsAndPrefixInvariance(t *testing.T) {
+	input := testInput()
+	common := BuildCommon(input, "en")
+	for _, want := range []string{
+		"Never classify a claim as `bug` or `security` when it depends on unverified third-party dependency internals or uninspected binary/generated assets",
+		"inspect sibling implementations and existing unit tests in the repository to verify the behavior is not intentional by design",
+		"Do not report pre-existing defects in untouched code unless the diff directly introduces, exposes, or regresses them",
+	} {
+		if !strings.Contains(common.System, want) {
+			t.Fatalf("system prompt missing precision rule %q:\n%s", want, common.System)
+		}
+	}
+	// Verify L0/L1/L2 remain byte-identical across all agent task types including conservative filter.
+	survey := surveyInitialParts(common, SurveyTask(input, "en"))
+	reviewer := initialParts(common, DirectionTask([]Direction{{Name: "check", Focus: "x.go", Questions: []string{"ok?"}}}, 1, "en"))
+	recheck := initialParts(common, RecheckTask(input.Prior, "en"))
+	filter := initialParts(common, BuildConservativeFilterTask([]finding.Finding{{
+		ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "x.go", StartLine: 1, EndLine: 1, Title: "t", Scenario: "s",
+	}}, nil, "en"))
+	for i := 0; i < 2; i++ {
+		if survey[i].Text != reviewer[i].Text || survey[i].Text != recheck[i].Text || survey[i].Text != filter[i].Text {
+			t.Fatalf("L%d prefix diverged across agents", i+1)
+		}
+	}
+}

@@ -156,6 +156,7 @@ type Finding struct {
 
 	rawStartLine int
 	mergedCodes  []string
+	sourceGroup  int
 }
 
 type Candidate struct {
@@ -230,6 +231,7 @@ func CandidateToFinding(c Candidate) Finding {
 		Example:      c.Example,
 		Fix:          c.Fix,
 		Status:       "open",
+		sourceGroup:  c.Group,
 	}
 }
 
@@ -324,11 +326,29 @@ func sameCrossFileCause(a, b Finding) bool {
 	return aShared && bShared && (aExact || bExact)
 }
 
+func evidenceRichness(f Finding) (refs, noted int) {
+	deduped := DedupeEvidence(f.Evidence)
+	for _, r := range deduped {
+		if strings.TrimSpace(r.Note) != "" {
+			noted++
+		}
+	}
+	return len(deduped), noted
+}
+
+func compareRichness(a, b Finding) int {
+	aRefs, aNoted := evidenceRichness(a)
+	bRefs, bNoted := evidenceRichness(b)
+	return cmp.Or(cmp.Compare(aRefs, bRefs), cmp.Compare(aNoted, bNoted))
+}
+
 func mergeSeparateAnchors(a, b Finding) Finding {
 	severity := cmp.Compare(b.Severity.Rank(), a.Severity.Rank())
-	if severity > 0 || (severity == 0 && a.Inline == b.Inline && compareAnchors(b, a) < 0) {
+	richness := compareRichness(b, a)
+	if severity > 0 || (severity == 0 && (richness > 0 || (richness == 0 && a.Inline == b.Inline && compareAnchors(b, a) < 0))) {
 		a, b = b, a
 	}
+	prevCode := a.ExistingCode
 	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
 	related := []Ref{relatedAnchor(b)}
 	if b.Inline && !a.Inline {
@@ -337,6 +357,7 @@ func mergeSeparateAnchors(a, b Finding) Finding {
 		a.ExistingCode = b.ExistingCode
 		a.rawStartLine = b.rawStartLine
 	}
+	a.mergedCodes = unionMergedCodes(a.mergedCodes, b.mergedCodes, prevCode, b.ExistingCode, a.ExistingCode)
 	for _, ref := range related {
 		if !hasNonEmptyEvidenceAt(a.Evidence, ref.Path, ref.StartLine) {
 			a.Evidence = unionEvidence(a.Evidence, []Ref{ref})
@@ -369,7 +390,8 @@ func mergeFindings(a, b Finding) Finding {
 		return mergeSeparateAnchors(a, b)
 	}
 	prevCode := a.ExistingCode
-	bHigher := b.Severity.Rank() > a.Severity.Rank()
+	sevCmp := cmp.Compare(b.Severity.Rank(), a.Severity.Rank())
+	bHigher := sevCmp > 0 || (sevCmp == 0 && compareRichness(b, a) > 0)
 	if bHigher {
 		a.ID = b.ID
 		a.Severity = b.Severity
@@ -454,7 +476,7 @@ func Dedupe(in []Finding) []Finding {
 		for _, g := range groups {
 			if g.finding.Kind != f.Kind || !slices.ContainsFunc(g.members, func(member Finding) bool {
 				if member.Path == f.Path {
-					return overlaps(member.StartLine, member.EndLine, f.StartLine, f.EndLine)
+					return overlaps(member.StartLine, member.EndLine, f.StartLine, f.EndLine) || sameSemanticCause(member, f)
 				}
 				return sameCrossFileCause(member, f)
 			}) {

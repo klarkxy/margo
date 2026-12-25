@@ -281,6 +281,9 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, sna
 		writePart(strconv.FormatBool(opts.Experiments.ConservativeFilter))
 		writePart(strconv.FormatBool(opts.Experiments.ReasoningFirst))
 		writePart(strconv.Itoa(opts.Experiments.SearchCheckpointRounds))
+		if opts.Experiments.FilterEffort != "" {
+			writePart(opts.Experiments.FilterEffort)
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

@@ -38,11 +38,13 @@ type ReviewOptions struct {
 	Live              *review.LiveTracker
 	AttemptID         string
 	PR                string
-	Checkpoints       *review.CheckpointStore
-	Fresh             bool
-	RetriesRemaining  int
-	IsEndpointHealthy func(model string) bool
-	OnFailover        func(failedModel string, err error)
+	Checkpoints        *review.CheckpointStore
+	Fresh              bool
+	RetriesRemaining   int
+	ConservativeFilter *bool
+	FilterEffort       string
+	IsEndpointHealthy  func(model string) bool
+	OnFailover         func(failedModel string, err error)
 }
 
 func ResolvePlan(configPlan, flagPlan string) string {
@@ -244,6 +246,10 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			if lang == "" {
 				lang = cfg.Language
 			}
+			conservativeFilter := cfg.ConservativeFilterEnabled()
+			if opts.ConservativeFilter != nil {
+				conservativeFilter = *opts.ConservativeFilter
+			}
 			res, err := review.Run(ctx, review.Options{
 				TargetOnly:         opts.TargetOnly,
 				RefreshPrior:       opts.RefreshPrior,
@@ -273,6 +279,10 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				FailoverIncomplete: len(overflow) > 0 || nextHealthyCandidate(i) >= 0,
 				RetryIncomplete:    opts.RetriesRemaining > 0,
 				DebugLogs:          logSettings.Debug,
+				Experiments: review.Experiments{
+					ConservativeFilter: conservativeFilter,
+					FilterEffort:       opts.FilterEffort,
+				},
 			})
 			cumulativeUsage.Add(res.Usage)
 			res.Usage = cumulativeUsage

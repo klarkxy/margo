@@ -418,9 +418,10 @@ type Config struct {
 	Intensity         string                   `json:"intensity,omitempty"`
 	IdleTimeout       string                   `json:"idle_timeout,omitempty"`
 	Timeout           string                   `json:"timeout,omitempty"`
-	MaxLines          int                      `json:"max_lines,omitempty"`
-	InlineMinSeverity string                   `json:"inline_min_severity,omitempty"`
-	GeneratedGlobs    []string                 `json:"generated_globs,omitempty"`
+	MaxLines           int                      `json:"max_lines,omitempty"`
+	InlineMinSeverity  string                   `json:"inline_min_severity,omitempty"`
+	ConservativeFilter *bool                    `json:"conservative_filter,omitempty"`
+	GeneratedGlobs     []string                 `json:"generated_globs,omitempty"`
 	Models            map[string]ModelSettings `json:"models,omitempty"`
 	Pools             map[string]PoolConfig    `json:"pools,omitempty"`
 	Providers         []ProviderConfig         `json:"providers,omitempty"`
@@ -436,6 +437,12 @@ type Config struct {
 
 func (c Config) FollowUpEnabled() bool {
 	return c.Watch.FollowUp == nil || *c.Watch.FollowUp
+}
+
+// ConservativeFilterEnabled reports whether the post-dedupe conservative
+// secondary filter is active. It defaults to true unless explicitly set to false.
+func (c Config) ConservativeFilterEnabled() bool {
+	return c.ConservativeFilter == nil || *c.ConservativeFilter
 }
 
 func GeneratedGlobsFor(cfg Config, repo *RepoConfig) []string {
