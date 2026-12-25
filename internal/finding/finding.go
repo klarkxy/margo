@@ -464,6 +464,27 @@ func widenAnchor(anchor *Finding, members []Finding) {
 	}
 }
 
+func groupHasSourceGroup(members []Finding, sourceGroup int) bool {
+	if sourceGroup <= 0 {
+		return false
+	}
+	for _, m := range members {
+		if m.sourceGroup == sourceGroup {
+			return true
+		}
+	}
+	return false
+}
+
+func groupsShareSourceGroup(a, b []Finding) bool {
+	for _, ma := range a {
+		if ma.sourceGroup > 0 && groupHasSourceGroup(b, ma.sourceGroup) {
+			return true
+		}
+	}
+	return false
+}
+
 func Dedupe(in []Finding) []Finding {
 	type group struct {
 		finding Finding
@@ -474,12 +495,23 @@ func Dedupe(in []Finding) []Finding {
 		kept := groups[:0]
 		firstMatch := -1
 		for _, g := range groups {
-			if g.finding.Kind != f.Kind || !slices.ContainsFunc(g.members, func(member Finding) bool {
+			if g.finding.Kind != f.Kind {
+				kept = append(kept, g)
+				continue
+			}
+			structural := slices.ContainsFunc(g.members, func(member Finding) bool {
 				if member.Path == f.Path {
-					return overlaps(member.StartLine, member.EndLine, f.StartLine, f.EndLine) || sameSemanticCause(member, f)
+					return overlaps(member.StartLine, member.EndLine, f.StartLine, f.EndLine)
 				}
 				return sameCrossFileCause(member, f)
-			}) {
+			})
+			semantic := false
+			if !structural && !groupHasSourceGroup(g.members, f.sourceGroup) {
+				semantic = slices.ContainsFunc(g.members, func(member Finding) bool {
+					return member.Path == f.Path && sameSemanticCause(member, f)
+				})
+			}
+			if !structural && !semantic {
 				kept = append(kept, g)
 				continue
 			}
@@ -490,6 +522,12 @@ func Dedupe(in []Finding) []Finding {
 				kept = append(kept, g)
 			} else {
 				target := &kept[firstMatch]
+				// Never transitively collapse two groups that share a same-direction
+				// member via a semantic-only match.
+				if !structural && groupsShareSourceGroup(target.members, g.members) {
+					kept = append(kept, g)
+					continue
+				}
 				target.finding = mergeFindings(target.finding, g.finding)
 				target.members = append(target.members, g.members...)
 			}

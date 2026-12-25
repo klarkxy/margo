@@ -508,25 +508,22 @@ func TestApplyConservativeFilterDecisionDowngradeToInvestigate(t *testing.T) {
 	}
 }
 
-func TestEffectiveFilterEffortCapsHighToLowAndRespectsOverride(t *testing.T) {
+func TestEffectiveFilterEffortCapsHighToLow(t *testing.T) {
 	cases := []struct {
-		filterEffort string
-		slotEffort   string
-		want         string
+		slotEffort string
+		want       string
 	}{
-		{"", "", ""},
-		{"", "high", "low"},
-		{"", "xhigh", "low"},
-		{"", "medium", "low"},
-		{"", "low", "low"},
-		{"", "minimal", "minimal"},
-		{"", "none", "none"},
-		{"medium", "high", "medium"},
-		{"low", "", "low"},
+		{"", ""},
+		{"high", "low"},
+		{"xhigh", "low"},
+		{"medium", "low"},
+		{"low", "low"},
+		{"minimal", "minimal"},
+		{"none", "none"},
 	}
 	for _, tc := range cases {
-		if got := effectiveFilterEffort(tc.filterEffort, tc.slotEffort); got != tc.want {
-			t.Errorf("effectiveFilterEffort(%q, %q) = %q, want %q", tc.filterEffort, tc.slotEffort, got, tc.want)
+		if got := effectiveFilterEffort(tc.slotEffort); got != tc.want {
+			t.Errorf("effectiveFilterEffort(%q) = %q, want %q", tc.slotEffort, got, tc.want)
 		}
 	}
 }

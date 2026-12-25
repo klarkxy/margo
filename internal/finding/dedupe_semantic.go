@@ -53,6 +53,21 @@ var proseStopwords = map[string]bool{
 	"without": true, "instead": true, "because": true, "between": true, "through": true,
 	"using": true, "used": true, "uses": true, "use": true,
 	"bug": true, "issue": true, "problem": true, "defect": true, "failure": true,
+	"finding": true, "findings": true, "error": true, "errors": true, "err": true,
+	"nil": true, "null": true, "none": true, "true": true, "false": true,
+	"missing": true, "invalid": true, "empty": true, "fail": true, "fails": true, "failed": true,
+	"wrong": true, "incorrect": true, "broken": true, "unexpected": true,
+	"behavior": true, "behaviour": true, "silently": true, "ignored": true,
+	"handle": true, "handles": true, "handled": true, "handling": true, "handler": true,
+	"request": true, "response": true, "client": true, "server": true, "state": true,
+	"field": true, "fields": true, "struct": true, "slice": true, "string": true,
+	"bool": true, "default": true, "config": true, "option": true, "options": true,
+	"param": true, "params": true, "parameter": true, "parameters": true, "argument": true, "arguments": true,
+	"input": true, "output": true, "data": true, "key": true, "keys": true,
+	"item": true, "items": true, "path": true, "name": true, "type": true,
+	"status": true, "body": true, "header": true, "context": true, "ctx": true,
+	"map": true, "list": true, "array": true, "size": true, "count": true, "index": true,
+	"start": true, "end": true, "next": true, "prev": true, "first": true, "last": true,
 	"code": true, "line": true, "lines": true, "file": true, "files": true,
 	"function": true, "method": true, "value": true, "values": true,
 	"return": true, "returns": true, "returned": true, "returning": true,
@@ -411,6 +426,33 @@ func hasEvidenceOverlappingAnchor(refs []Ref, target Finding) bool {
 	return false
 }
 
+func subtractSet(base, exclude map[string]bool) map[string]bool {
+	if len(base) == 0 {
+		return nil
+	}
+	if len(exclude) == 0 {
+		return base
+	}
+	out := make(map[string]bool, len(base))
+	for k := range base {
+		if !exclude[k] {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func unionSet(a, b map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(a)+len(b))
+	for k := range a {
+		out[k] = true
+	}
+	for k := range b {
+		out[k] = true
+	}
+	return out
+}
+
 // sameSemanticCause deterministically detects cross-direction duplicate findings
 // targeting the same file within a small line proximity window that share
 // normalized symbol/identifier or root-cause overlap.
@@ -436,35 +478,43 @@ func sameSemanticCause(a, b Finding) bool {
 	causesB := extractRootCauses(b)
 	sharedCauses := setIntersectionCount(causesA, causesB)
 
-	termsA := extractContentTerms(a.Title + "\n" + a.Scenario)
-	termsB := extractContentTerms(b.Title + "\n" + b.Scenario)
-	sharedTerms := setIntersectionCount(termsA, termsB)
+	// If both findings map to explicit, disjoint root-cause buckets, they
+	// describe distinct failure mechanisms and must not be semantically merged.
+	if len(causesA) > 0 && len(causesB) > 0 && sharedCauses == 0 {
+		return false
+	}
+
+	// Exclude code symbols from prose content terms so sharing a function/type
+	// name does not inflate term similarity by itself.
+	allSyms := unionSet(symsA, symsB)
+	termsA := subtractSet(extractContentTerms(a.Title+"\n"+a.Scenario), allSyms)
+	termsB := subtractSet(extractContentTerms(b.Title+"\n"+b.Scenario), allSyms)
 	termJaccard := setJaccard(termsA, termsB)
 	termOverlap := setOverlapCoeff(termsA, termsB)
 
-	titleTermsA := extractContentTerms(a.Title)
-	titleTermsB := extractContentTerms(b.Title)
+	titleTermsA := subtractSet(extractContentTerms(a.Title), allSyms)
+	titleTermsB := subtractSet(extractContentTerms(b.Title), allSyms)
 	titleJaccard := setJaccard(titleTermsA, titleTermsB)
 
-	// Rule 1: Shared code symbol + shared root cause or meaningful phrasing overlap.
-	if sharedSyms >= 1 && (sharedCauses >= 1 || termJaccard >= 0.25 || sharedTerms >= 3) {
+	// Rule 1: Shared code symbol + matching root-cause bucket or strong non-symbol phrasing overlap.
+	if sharedSyms >= 1 && (sharedCauses >= 1 || (len(termsA) >= 2 && len(termsB) >= 2 && termJaccard >= 0.35)) {
 		return true
 	}
-	// Rule 2: Multiple shared specific symbols in close proximity with supporting overlap.
-	if sharedSyms >= 2 && dist <= semanticCloseProximityWindow && (sharedCauses >= 1 || termOverlap >= 0.30) {
+	// Rule 2: Multiple shared specific symbols in close proximity with corroborating root cause or phrasing.
+	if sharedSyms >= 2 && dist <= semanticCloseProximityWindow && (sharedCauses >= 1 || (len(termsA) >= 2 && len(termsB) >= 2 && termJaccard >= 0.35)) {
 		return true
 	}
-	// Rule 3: Strong root-cause + phrasing overlap in close proximity without explicit symbols.
-	if dist <= semanticCloseProximityWindow && sharedCauses >= 1 && (titleJaccard >= 0.35 || termJaccard >= 0.35) {
+	// Rule 3: Matching root-cause bucket + strong non-symbol phrasing overlap in close proximity.
+	if dist <= semanticCloseProximityWindow && sharedCauses >= 1 && ((len(titleTermsA) >= 2 && len(titleTermsB) >= 2 && titleJaccard >= 0.40) || (len(termsA) >= 3 && len(termsB) >= 3 && termJaccard >= 0.40)) {
 		return true
 	}
-	// Rule 4: Very high title similarity within proximity (e.g., near-identical wording).
-	if dist <= semanticTitleProximityWindow && len(titleTermsA) >= 3 && len(titleTermsB) >= 3 && titleJaccard >= 0.55 {
+	// Rule 4: Very high non-symbol title similarity within proximity (e.g., near-identical wording).
+	if dist <= semanticTitleProximityWindow && len(titleTermsA) >= 3 && len(titleTermsB) >= 3 && titleJaccard >= 0.60 {
 		return true
 	}
 	// Rule 5: Mutual anchor cross-reference in evidence within proximity with corroborating signal.
 	if hasEvidenceOverlappingAnchor(a.Evidence, b) && hasEvidenceOverlappingAnchor(b.Evidence, a) {
-		if sharedSyms >= 1 || sharedCauses >= 1 || termOverlap >= 0.25 {
+		if sharedCauses >= 1 || (sharedSyms >= 1 && termOverlap >= 0.25) || termJaccard >= 0.30 {
 			return true
 		}
 	}

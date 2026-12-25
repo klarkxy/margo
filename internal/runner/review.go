@@ -42,7 +42,6 @@ type ReviewOptions struct {
 	Fresh              bool
 	RetriesRemaining   int
 	ConservativeFilter *bool
-	FilterEffort       string
 	IsEndpointHealthy  func(model string) bool
 	OnFailover         func(failedModel string, err error)
 }
@@ -281,7 +280,6 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				DebugLogs:          logSettings.Debug,
 				Experiments: review.Experiments{
 					ConservativeFilter: conservativeFilter,
-					FilterEffort:       opts.FilterEffort,
 				},
 			})
 			cumulativeUsage.Add(res.Usage)

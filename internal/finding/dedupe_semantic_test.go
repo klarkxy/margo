@@ -322,3 +322,115 @@ func TestDedupeSemanticMutualAnchorEvidenceMerges(t *testing.T) {
 		t.Fatalf("expected merged evidence to include %#v, got %#v", wantRef, out[0].Evidence)
 	}
 }
+
+func TestDedupeSemanticDoesNotOverMergeSimilarWordingDistinctBugsInSameFunction(t *testing.T) {
+	cases := []struct {
+		name string
+		a, b Finding
+	}{
+		{
+			name: "same function sharing symbol and generic error/empty/config words",
+			a: CandidateToFinding(Candidate{
+				Kind:      KindBug,
+				Severity:  SeverityWarning,
+				Path:      "pkg/config/load.go",
+				StartLine: 40,
+				EndLine:   42,
+				Title:     "`parseConfig` fails to handle empty config path error",
+				Scenario:  "When input path is empty, `parseConfig` returns a wrong error value without fallback.",
+				Group:     1,
+			}),
+			b: CandidateToFinding(Candidate{
+				Kind:      KindBug,
+				Severity:  SeverityWarning,
+				Path:      "pkg/config/load.go",
+				StartLine: 48,
+				EndLine:   50,
+				Title:     "`parseConfig` fails to handle missing config field error",
+				Scenario:  "When input field is missing, `parseConfig` returns a wrong error value without validation.",
+				Group:     2,
+			}),
+		},
+		{
+			name: "same function with disjoint root-cause buckets despite shared phrasing",
+			a: CandidateToFinding(Candidate{
+				Kind:      KindBug,
+				Severity:  SeverityError,
+				Path:      "pkg/batch/worker.go",
+				StartLine: 60,
+				EndLine:   62,
+				Title:     "`processBatch` leaks file handle when archive parsing fails",
+				Scenario:  "Opened archive stream is not closed on parse failure.",
+				Group:     1,
+			}),
+			b: CandidateToFinding(Candidate{
+				Kind:      KindBug,
+				Severity:  SeverityError,
+				Path:      "pkg/batch/worker.go",
+				StartLine: 66,
+				EndLine:   68,
+				Title:     "`processBatch` panics with index out of bounds when archive parsing fails",
+				Scenario:  "Slice index out of range on empty archive entries.",
+				Group:     2,
+			}),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := Dedupe([]Finding{tc.a, tc.b})
+			if len(out) != 2 {
+				t.Fatalf("distinct bugs in same function were over-merged: %#v", out)
+			}
+		})
+	}
+}
+
+func TestDedupeSemanticGroupLevelBlocksTransitiveSameDirectionMerge(t *testing.T) {
+	dir1A := CandidateToFinding(Candidate{
+		Kind:      KindBug,
+		Severity:  SeverityError,
+		Path:      "pkg/config/load.go",
+		StartLine: 40,
+		EndLine:   42,
+		Title:     "Nil pointer dereference on `parseConfig` result in primary branch",
+		Scenario:  "`parseConfig` returns nil and primary branch dereferences it.",
+		Group:     1,
+	})
+	dir2 := CandidateToFinding(Candidate{
+		Kind:      KindBug,
+		Severity:  SeverityWarning,
+		Path:      "pkg/config/load.go",
+		StartLine: 45,
+		EndLine:   47,
+		Title:     "`parseConfig` result dereferenced without nil check",
+		Scenario:  "Missing nil check after `parseConfig` causes nil pointer dereference.",
+		Group:     2,
+	})
+	dir1B := CandidateToFinding(Candidate{
+		Kind:      KindBug,
+		Severity:  SeverityError,
+		Path:      "pkg/config/load.go",
+		StartLine: 50,
+		EndLine:   52,
+		Title:     "Nil pointer dereference on `parseConfig` result in fallback branch",
+		Scenario:  "`parseConfig` returns nil and fallback branch dereferences it.",
+		Group:     1,
+	})
+
+	for _, tc := range []struct {
+		name string
+		in   []Finding
+	}{
+		{name: "dir1A then dir2 then dir1B", in: []Finding{dir1A, dir2, dir1B}},
+		{name: "dir1A then dir1B then dir2", in: []Finding{dir1A, dir1B, dir2}},
+		{name: "dir2 then dir1A then dir1B", in: []Finding{dir2, dir1A, dir1B}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := Dedupe(tc.in)
+			if len(out) != 2 {
+				t.Fatalf("transitive semantic merge collapsed same-direction findings: got %d findings: %#v", len(out), out)
+			}
+		})
+	}
+}

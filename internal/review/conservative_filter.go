@@ -167,10 +167,7 @@ func isDowngradeGround(g RemovalGround) bool {
 	return g == GroundUnverifiedDependencyOrAsset || g == GroundPreExistingUntouched
 }
 
-func effectiveFilterEffort(configuredFilterEffort, slotEffort string) string {
-	if eff := strings.TrimSpace(configuredFilterEffort); eff != "" {
-		return eff
-	}
+func effectiveFilterEffort(slotEffort string) string {
 	eff := strings.TrimSpace(slotEffort)
 	if eff == "" {
 		return ""
@@ -747,7 +744,7 @@ func runConservativeFilter(
 	}
 	defer slot.release()
 	slot.report(&report)
-	filterEffort := effectiveFilterEffort(opts.Experiments.FilterEffort, slot.Effort)
+	filterEffort := effectiveFilterEffort(slot.Effort)
 	obs.SetModel(slotMetricsModel(slot), filterEffort, slot.spilled)
 
 	cfg := agent.RunConfig{

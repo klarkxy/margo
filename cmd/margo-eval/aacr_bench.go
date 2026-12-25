@@ -1131,7 +1131,7 @@ func loadSuiteOrReport(target string) (SuiteReport, error) {
 
 func bindExperimentFlags(fs *flag.FlagSet) *review.Experiments {
 	var exp review.Experiments
-	fs.BoolVar(&exp.ConservativeFilter, "conservative-filter", false, "enable opt-in conservative secondary filter after dedupe (default off)")
+	fs.BoolVar(&exp.ConservativeFilter, "conservative-filter", false, "enable conservative secondary filter after dedupe in eval runs (default off for A/B baselines; default on in normal reviews)")
 	fs.BoolVar(&exp.ReasoningFirst, "reasoning-first", false, "enable opt-in reasoning-before-decision task JSON schemas (default off)")
 	fs.IntVar(&exp.SearchCheckpointRounds, "search-checkpoint", 0, "enable opt-in search-checkpoint user nudge after N read-only search rounds on multi-file reviews (0 = off)")
 	return &exp

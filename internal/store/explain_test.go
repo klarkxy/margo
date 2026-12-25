@@ -87,6 +87,7 @@ func TestExplainConfigDefaults(t *testing.T) {
 		"plan":                  {"survey", "default"},
 		"intensity":             {"light", "default"},
 		"language":              {"zh", "default"},
+		"conservative_filter":   {"true", "default"},
 		"idle_timeout":          {"2m0s", "default"},
 		"timeout":               {"no limit", "default"},
 		"logs.keep_days":        {"14", "default"},
@@ -100,6 +101,12 @@ func TestExplainConfigDefaults(t *testing.T) {
 		if s.Value != want[0] || s.Source != want[1] {
 			t.Errorf("%s = %#v, want value %q source %q", key, s, want[0], want[1])
 		}
+	}
+
+	disabled := false
+	gotDisabled := explainMap(t, Config{Model: "m", ConservativeFilter: &disabled}, ExplainScope{RepoIndex: -1, PersonIndex: -1})
+	if s := gotDisabled["conservative_filter"]; s.Value != "false" || s.Source != "config" || s.Explicit != "false" {
+		t.Errorf("conservative_filter disabled = %#v, want value=false source=config explicit=false", s)
 	}
 }
 

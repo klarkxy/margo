@@ -4,11 +4,11 @@ This document records the commands and decision criteria for running paired A/B 
 
 All evaluation commands operate strictly offline with respect to GitHub: `cmd/margo-eval` never writes to real GitHub repositories or pull requests, and only writes reports (`report.json`, `metrics.json`, `usage.json`, `manifest.json`) under the local `--out` or cache directory.
 
-## Available Opt-In Experiment Flags (All Default OFF)
+## Available Experiment Flags in `margo-eval` (Opt-In for Paired A/B Baselines)
 
 All three experiments preserve the byte-identical L0-L2 prompt cache prefix (`prompts/system.md`, `prompts/context-repo.md`, `prompts/context-change.md`):
 
-1. **`--conservative-filter`**: Enables the post-dedupe conservative secondary filter (`internal/review/conservative_filter.go`) with asymmetric loss framing, protected-subject veto (applied before correctness checks), 2-ground removal bar (Ground A: absent from diff; Ground B: single-step literal diff contradiction), `investigate` exemption, and `analysis`-before-`comment_ids` schema ordering.
+1. **`--conservative-filter`**: Enables the post-dedupe conservative secondary filter (`internal/review/conservative_filter.go`) in offline eval runs (opt-in in `margo-eval` for clean A/B comparisons; ON by default in normal Margo reviews unless `"conservative_filter": false` is set in `config.json`). Features asymmetric loss framing, protected-subject removal veto for 5 core categories, 2-ground removal bar (`ground_a_absent_from_diff`, `ground_b_literal_contradiction`), non-destructive `downgrade_to_investigate` for unverified third-party dependency/asset speculation and purely pre-existing untouched issues (with deterministic diff added-line guard), `investigate` exemption, low effort capping, zero-LLM no-op when no eligible findings exist, fail-open error handling, and `analysis`-before-`comment_ids`/`downgrade_to_investigate` schema ordering.
    - Note: Deterministic zero-LLM evidence citation checks (`internal/review/evidence_verify.go`) run non-destructively on every review and record `evidence_check` in `report.json` without extra LLM calls.
 2. **`--reasoning-first`**: Enables task-level reasoning-before-decision JSON schemas (`internal/review/reasoning_first.go`) placing `scenario`/`evidence`/`summary`/`note` before `kind`/`severity`/`assessment.verdict`/`recheck.status`.
 3. **`--search-checkpoint N`** (e.g. `5`): Appends one cache-safe `user` checkpoint reminder after `N` read-only search rounds on multi-file reviews (`internal/agent/search_checkpoint.go`), preserving Anthropic role alternation.

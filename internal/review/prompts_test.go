@@ -674,6 +674,14 @@ func TestRunSendsEnglishReasoningPromptsForSurveyAndGroups(t *testing.T) {
 
 func TestSystemPromptPrecisionGuardrailsAndPrefixInvariance(t *testing.T) {
 	input := testInput()
+	input.RepoDir = t.TempDir()
+	input.MainDir = input.RepoDir
+	if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prior := finding.Finding{ID: "known", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "x.go", StartLine: 1, EndLine: 1, Title: "prior"}
+	input.Prior = []source.PriorFinding{{Finding: prior}}
+
 	common := BuildCommon(input, "en")
 	for _, want := range []string{
 		"Never classify a claim as `bug` or `security` when it depends on unverified third-party dependency internals or uninspected binary/generated assets",
@@ -684,16 +692,66 @@ func TestSystemPromptPrecisionGuardrailsAndPrefixInvariance(t *testing.T) {
 			t.Fatalf("system prompt missing precision rule %q:\n%s", want, common.System)
 		}
 	}
-	// Verify L0/L1/L2 remain byte-identical across all agent task types including conservative filter.
-	survey := surveyInitialParts(common, SurveyTask(input, "en"))
-	reviewer := initialParts(common, DirectionTask([]Direction{{Name: "check", Focus: "x.go", Questions: []string{"ok?"}}}, 1, "en"))
-	recheck := initialParts(common, RecheckTask(input.Prior, "en"))
-	filter := initialParts(common, BuildConservativeFilterTask([]finding.Finding{{
-		ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "x.go", StartLine: 1, EndLine: 1, Title: "t", Scenario: "s",
-	}}, nil, "en"))
-	for i := 0; i < 2; i++ {
-		if survey[i].Text != reviewer[i].Text || survey[i].Text != recheck[i].Text || survey[i].Text != filter[i].Text {
-			t.Fatalf("L%d prefix diverged across agents", i+1)
+
+	// Run full review with survey, planner, direction, recheck, and conservative filter
+	// and assert byte-identical L0 (System + Tools), L1, and L2 across every request.
+	bugID := finding.Fingerprint(finding.KindBug, "x.go", "Spurious bug")
+	var reqs []llm.Request
+	stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		reqs = append(reqs, req)
+		if req.ToolChoice == llm.ToolChoiceNone {
+			return terminalEvents("", `{"analysis":[{"id":"`+bugID+`","protected_category":"none","ground":"keep","reasoning":"ok"}],"comment_ids":[]}`)
+		}
+		last := req.Messages[len(req.Messages)-1]
+		task := last.Parts[len(last.Parts)-1].Text
+		switch {
+		case strings.Contains(task, "rechecker"):
+			return terminalEvents("", `{"rechecks":[{"id":"known","status":"open","note":"still open"}]}`)
+		case strings.Contains(task, "plan the review"):
+			return terminalEvents("", `{"assessment":{"verdict":"changes-requested","summary":"issues","direction":""},"directions":[{"name":"check","focus":"x.go","questions":["ok?"]}]}`)
+		case strings.Contains(task, "review direction"):
+			return terminalEvents("", `{"findings":[{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"Spurious bug","scenario":"s","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`)
+		default:
+			return terminalEvents("", "1. Purpose\nPrint.\n2. Facts\nx.go:1.\n3. Open questions\nNone.")
+		}
+	}}
+	res, err := Run(t.Context(), Options{
+		Input:       input,
+		Plan:        "survey",
+		Language:    "en",
+		Client:      stream,
+		Model:       "fake",
+		Experiments: Experiments{ConservativeFilter: true},
+	})
+	if err != nil || len(res.Failures) != 0 {
+		t.Fatalf("Run failed: err=%v failures=%+v", err, res.Failures)
+	}
+	if len(reqs) != 5 {
+		t.Fatalf("expected 5 requests (survey + planner + direction + recheck + filter), got %d", len(reqs))
+	}
+	base := reqs[0]
+	if base.System != common.System || len(base.Tools) == 0 {
+		t.Fatalf("unexpected L0 baseline: systemMatch=%v tools=%d", base.System == common.System, len(base.Tools))
+	}
+	for i, req := range reqs[1:] {
+		if req.System != base.System {
+			t.Fatalf("req[%d] L0 System prompt diverged", i+1)
+		}
+		if len(req.Tools) != len(base.Tools) {
+			t.Fatalf("req[%d] L0 tool count %d != %d", i+1, len(req.Tools), len(base.Tools))
+		}
+		for j := range base.Tools {
+			if req.Tools[j].Name != base.Tools[j].Name ||
+				req.Tools[j].Description != base.Tools[j].Description ||
+				string(req.Tools[j].Schema) != string(base.Tools[j].Schema) {
+				t.Fatalf("req[%d] L0 tool[%d] (%s) diverged from baseline", i+1, j, base.Tools[j].Name)
+			}
+		}
+		if req.Messages[0].Parts[0].Text != base.Messages[0].Parts[0].Text {
+			t.Fatalf("req[%d] L1 repo prefix diverged", i+1)
+		}
+		if req.Messages[0].Parts[1].Text != base.Messages[0].Parts[1].Text {
+			t.Fatalf("req[%d] L2 change prefix diverged", i+1)
 		}
 	}
 }

@@ -13,9 +13,6 @@ import (
 type Experiments struct {
 	// ConservativeFilter enables the post-dedupe conservative secondary filter.
 	ConservativeFilter bool `json:"conservative_filter,omitempty"`
-	// FilterEffort optionally overrides the reasoning effort for the conservative
-	// secondary filter. When empty, the filter caps slot effort at "low".
-	FilterEffort string `json:"filter_effort,omitempty"`
 	// ReasoningFirst reorders task-level JSON schemas so reasoning/evidence
 	// fields precede verdict/severity/status decisions.
 	ReasoningFirst bool `json:"reasoning_first,omitempty"`
@@ -26,7 +23,7 @@ type Experiments struct {
 
 // Any reports whether any experiment flag is active.
 func (e Experiments) Any() bool {
-	return e.ConservativeFilter || e.FilterEffort != "" || e.ReasoningFirst || e.SearchCheckpointRounds > 0
+	return e.ConservativeFilter || e.ReasoningFirst || e.SearchCheckpointRounds > 0
 }
 
 const reasoningFirstAssessmentPropertyJSON = `{
