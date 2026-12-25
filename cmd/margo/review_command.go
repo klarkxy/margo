@@ -133,6 +133,71 @@ func reviewProgress(w io.Writer, structured bool) func(string) {
 	}
 }
 
+var (
+	prepareLocalSource = source.Prepare
+	executeLocalReview = runner.ExecuteReview
+)
+
+func resolveReviewFSBackend(flagBackend, configBackend, base, head string) string {
+	defaultBackend := "local"
+	if strings.TrimSpace(base) != "" && strings.TrimSpace(head) != "" {
+		defaultBackend = "git-tree"
+	}
+	return cmp.Or(flagBackend, configBackend, defaultBackend)
+}
+
+func hasPartialErrorWarning(warnings []string, errText string) bool {
+	needle := strings.ToLower(strings.Join(strings.Fields(errText), " "))
+	for _, w := range warnings {
+		lower := strings.ToLower(strings.Join(strings.Fields(w), " "))
+		if needle != "" && strings.Contains(lower, needle) {
+			return true
+		}
+		if strings.Contains(lower, "partial") ||
+			strings.Contains(lower, "review coverage may be incomplete") ||
+			strings.Contains(lower, "timed out") ||
+			strings.Contains(lower, "timeout") ||
+			strings.Contains(lower, "deadline") ||
+			strings.Contains(lower, "cancel") ||
+			strings.Contains(lower, "interrupted") {
+			return true
+		}
+	}
+	return false
+}
+
+func ensurePartialErrorWarning(warnings []string, errText string) []string {
+	out := append([]string(nil), warnings...)
+	if hasPartialErrorWarning(out, errText) {
+		return out
+	}
+	msg := strings.Join(strings.Fields(errText), " ")
+	if msg == "" {
+		return append(out, "Partial review results: review ended with an error.")
+	}
+	return append(out, fmt.Sprintf("Partial review results: %s", msg))
+}
+
+func finishLocalReview(result review.Result, err error, actualModel string, liveInput, asJSON, asMarkdown, verbose bool, l sink.ReportLanguage) int {
+	if err == nil {
+		return printLocalResult(result, actualModel, liveInput, asJSON, asMarkdown, verbose, l)
+	}
+	errText := llm.SanitizeErrorText(err.Error())
+	fmt.Fprintln(os.Stderr, errText)
+	if len(result.Findings) > 0 {
+		result.Warnings = ensurePartialErrorWarning(result.Warnings, errText)
+		_ = printLocalResult(result, actualModel, liveInput, asJSON, asMarkdown, verbose, l)
+		if result.LogDir != "" && !(verbose && (asJSON || asMarkdown)) {
+			fmt.Fprintf(os.Stderr, "log artifacts: %s\n", result.LogDir)
+		}
+		return exitCode(err)
+	}
+	if result.LogDir != "" {
+		fmt.Fprintf(os.Stderr, "log artifacts: %s\n", result.LogDir)
+	}
+	return exitCode(err)
+}
+
 func runReview(args []string) int {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -240,25 +305,18 @@ func runReview(args []string) int {
 	reviewOpts.Progress = reviewProgress(os.Stderr, *asJSON || *asMarkdown)
 	reviewOpts.Progress("prepare")
 	opts.Base, opts.Head = *base, *head
-	opts.FSBackend = cmp.Or(*backend, cfg.FS.Backend, "local")
+	opts.FSBackend = resolveReviewFSBackend(*backend, cfg.FS.Backend, opts.Base, opts.Head)
 	opts.LayerFS = cfg.FS.LayerFS
 	opts.GeneratedGlobs = store.GeneratedGlobsFor(cfg, scope.Repo)
-	input, cleanup, err := source.Prepare(ctx, opts)
+	input, cleanup, err := prepareLocalSource(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	defer cleanup()
 	defer func() { store.CleanupLogs(time.Now(), logSettings) }()
-	result, err := runner.ExecuteReview(ctx, cfg, reviewOpts, input)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, llm.SanitizeErrorText(err.Error()))
-		if result.LogDir != "" {
-			fmt.Fprintf(os.Stderr, "log artifacts: %s\n", result.LogDir)
-		}
-		return 1
-	}
-	return printLocalResult(result, reviewOpts.Model, input.Mode == source.ModeWorktree && !input.IsFrozen(), *asJSON, *asMarkdown, *verbose, sink.ReportLanguage(reviewOpts.Language))
+	result, err := executeLocalReview(ctx, cfg, reviewOpts, input)
+	return finishLocalReview(result, err, reviewOpts.Model, input.Mode == source.ModeWorktree && !input.IsFrozen(), *asJSON, *asMarkdown, *verbose, sink.ReportLanguage(reviewOpts.Language))
 }
 
 func printLocalResult(result review.Result, actualModel string, liveInput, asJSON, asMarkdown, verbose bool, l sink.ReportLanguage) int {

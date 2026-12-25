@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +14,7 @@ import (
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/sink"
+	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -168,5 +172,259 @@ func TestLocalReviewReportUsesEffectiveLanguage(t *testing.T) {
 				t.Errorf("locale changed JSON:\n%s\nwant:\n%s", got, englishJSON)
 			}
 		})
+	}
+}
+
+func TestResolveReviewFSBackend(t *testing.T) {
+	tests := []struct {
+		name          string
+		flagBackend   string
+		configBackend string
+		base          string
+		head          string
+		want          string
+	}{
+		{name: "worktree default local", want: "local"},
+		{name: "worktree vs base default local", base: "main", want: "local"},
+		{name: "committed range defaults to git-tree", base: "main", head: "HEAD", want: "git-tree"},
+		{name: "committed range respects flag local", flagBackend: "local", base: "main", head: "HEAD", want: "local"},
+		{name: "committed range respects config local", configBackend: "local", base: "main", head: "HEAD", want: "local"},
+		{name: "committed range respects config layerfs", configBackend: "layerfs", base: "main", head: "HEAD", want: "layerfs"},
+		{name: "flag overrides config in range", flagBackend: "layerfs", configBackend: "local", base: "main", head: "HEAD", want: "layerfs"},
+		{name: "worktree respects flag layerfs", flagBackend: "layerfs", want: "layerfs"},
+		{name: "worktree respects config git-tree", configBackend: "git-tree", want: "git-tree"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveReviewFSBackend(tc.flagBackend, tc.configBackend, tc.base, tc.head); got != tc.want {
+				t.Fatalf("resolveReviewFSBackend(%q, %q, %q, %q) = %q, want %q", tc.flagBackend, tc.configBackend, tc.base, tc.head, got, tc.want)
+			}
+		})
+	}
+}
+
+func setupReviewCommandStubs(t *testing.T, cfgFSBackend string) *source.Options {
+	t.Helper()
+	store.IsolateUserDirsForTest(t)
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "fake", BaseURL: "https://example.invalid/v1", APIKeyEnv: "MARGO_TEST_KEY"}}
+	cfg.Model = "fake/model"
+	cfg.FS.Backend = cfgFSBackend
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var gotOpts source.Options
+	oldPrepare := prepareLocalSource
+	oldExec := executeLocalReview
+	t.Cleanup(func() {
+		prepareLocalSource = oldPrepare
+		executeLocalReview = oldExec
+	})
+	prepareLocalSource = func(_ context.Context, opts source.Options) (*source.ReviewInput, func(), error) {
+		gotOpts = opts
+		mode := source.ModeWorktree
+		if opts.Head != "" {
+			mode = source.ModeRange
+		}
+		return &source.ReviewInput{Mode: mode, Base: opts.Base, Head: opts.Head}, func() {}, nil
+	}
+	executeLocalReview = func(_ context.Context, _ store.Config, _ runner.ReviewOptions, _ *source.ReviewInput) (review.Result, error) {
+		return review.Result{Model: "fake/model"}, nil
+	}
+	return &gotOpts
+}
+
+func TestRunReviewDefaultsFSBackendByMode(t *testing.T) {
+	tests := []struct {
+		name         string
+		cfgFSBackend string
+		args         []string
+		wantBackend  string
+	}{
+		{name: "committed range defaults git-tree", args: []string{"--base", "main", "--head", "HEAD", "--json"}, wantBackend: "git-tree"},
+		{name: "committed range flag local", args: []string{"--base", "main", "--head", "HEAD", "--fs", "local", "--json"}, wantBackend: "local"},
+		{name: "committed range config local", cfgFSBackend: "local", args: []string{"--base", "main", "--head", "HEAD", "--json"}, wantBackend: "local"},
+		{name: "worktree with base defaults local", args: []string{"--base", "main", "--json"}, wantBackend: "local"},
+		{name: "worktree defaults local", args: []string{"--json"}, wantBackend: "local"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotOpts := setupReviewCommandStubs(t, tc.cfgFSBackend)
+			var code int
+			stdout, stderr := captureOutput(t, func() {
+				code = runReview(tc.args)
+			})
+			if code != 0 {
+				t.Fatalf("runReview(%v) exit=%d, stderr=%q, stdout=%q", tc.args, code, stderr, stdout)
+			}
+			if gotOpts.FSBackend != tc.wantBackend {
+				t.Fatalf("runReview(%v) FSBackend = %q, want %q", tc.args, gotOpts.FSBackend, tc.wantBackend)
+			}
+		})
+	}
+}
+
+func TestFinishLocalReviewPartialFindingsOnError(t *testing.T) {
+	sampleFinding := finding.Finding{
+		Kind:      finding.KindBug,
+		Severity:  finding.SeverityError,
+		Path:      "pkg/foo.go",
+		StartLine: 10,
+		EndLine:   12,
+		Title:     "Nil dereference on empty response",
+		Scenario:  "Calling handler with empty body panics.",
+	}
+	baseResult := review.Result{
+		Model:                "fake/model",
+		Findings:             []finding.Finding{sampleFinding},
+		IncompleteDirections: []string{"concurrency"},
+		Warnings:             []string{"ignored invalid .margo/checklists.json from base revision"},
+		LogDir:               "partial-logs",
+	}
+
+	t.Run("json renders partial findings and warning with error exit", func(t *testing.T) {
+		var code int
+		stdout, stderr := captureOutput(t, func() {
+			code = finishLocalReview(baseResult, fmt.Errorf("review timed out: %w", context.DeadlineExceeded), "fake/model", false, true, false, false, "en")
+		})
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1", code)
+		}
+		if !strings.Contains(stderr, "review timed out") || !strings.Contains(stderr, "log artifacts: partial-logs") {
+			t.Fatalf("stderr = %q, want error and log artifacts", stderr)
+		}
+		var payload struct {
+			Findings []finding.Finding `json:"findings"`
+			Metadata sink.Metadata     `json:"metadata"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+			t.Fatalf("invalid JSON stdout (%v):\n%s", err, stdout)
+		}
+		if len(payload.Findings) != 1 || payload.Findings[0].Title != sampleFinding.Title {
+			t.Fatalf("findings = %+v, want 1 partial finding", payload.Findings)
+		}
+		if len(payload.Metadata.IncompleteDirections) != 1 || payload.Metadata.IncompleteDirections[0] != "concurrency" {
+			t.Fatalf("incomplete_directions = %v, want [concurrency]", payload.Metadata.IncompleteDirections)
+		}
+		if len(payload.Metadata.Warnings) != 2 || !strings.Contains(payload.Metadata.Warnings[1], "Partial review results:") {
+			t.Fatalf("warnings = %v, want checklist warning + appended partial error warning", payload.Metadata.Warnings)
+		}
+	})
+
+	t.Run("markdown renders partial findings on cancel with exit 3", func(t *testing.T) {
+		var code int
+		stdout, stderr := captureOutput(t, func() {
+			code = finishLocalReview(baseResult, fmt.Errorf("review canceled: %w", context.Canceled), "fake/model", false, false, true, false, "en")
+		})
+		if code != 3 {
+			t.Fatalf("exit = %d, want 3", code)
+		}
+		if !strings.Contains(stderr, "review canceled") {
+			t.Fatalf("stderr = %q, want cancel error", stderr)
+		}
+		for _, want := range []string{"# Margo review", sampleFinding.Title, "concurrency", "Partial review results:"} {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("markdown stdout missing %q:\n%s", want, stdout)
+			}
+		}
+	})
+
+	t.Run("terminal renders partial findings and does not duplicate existing partial warning", func(t *testing.T) {
+		res := baseResult
+		res.Warnings = []string{"reviewer-d1 stopped at time deadline before completing; review coverage may be incomplete."}
+		var code int
+		stdout, stderr := captureOutput(t, func() {
+			code = finishLocalReview(res, context.DeadlineExceeded, "fake/model", false, false, false, false, "en")
+		})
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1", code)
+		}
+		if !strings.Contains(stderr, "deadline exceeded") {
+			t.Fatalf("stderr = %q, want deadline error", stderr)
+		}
+		if !strings.Contains(stdout, sampleFinding.Title) || !strings.Contains(stdout, "concurrency") {
+			t.Fatalf("terminal stdout missing partial finding or incomplete direction:\n%s", stdout)
+		}
+		if strings.Contains(stdout, "Partial review results:") {
+			t.Fatalf("unexpected duplicate partial warning in stdout:\n%s", stdout)
+		}
+	})
+
+	t.Run("discussion incomplete warning still appends partial error warning", func(t *testing.T) {
+		res := baseResult
+		res.Warnings = []string{"Some requirement discussions could not be read; acceptance criteria may be incomplete."}
+		var code int
+		stdout, _ := captureOutput(t, func() {
+			code = finishLocalReview(res, errors.New("provider stream stalled"), "fake/model", false, true, false, false, "en")
+		})
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1", code)
+		}
+		if !strings.Contains(stdout, "Partial review results: provider stream stalled") {
+			t.Fatalf("expected appended partial warning alongside discussion warning:\n%s", stdout)
+		}
+	})
+
+	t.Run("zero findings on error keeps stdout empty", func(t *testing.T) {
+		res := review.Result{Model: "fake/model", LogDir: "empty-logs"}
+		var code int
+		stdout, stderr := captureOutput(t, func() {
+			code = finishLocalReview(res, context.DeadlineExceeded, "fake/model", false, true, false, false, "en")
+		})
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1", code)
+		}
+		if stdout != "" {
+			t.Fatalf("expected empty stdout when no partial findings exist, got %q", stdout)
+		}
+		if !strings.Contains(stderr, "deadline exceeded") || !strings.Contains(stderr, "log artifacts: empty-logs") {
+			t.Fatalf("stderr = %q, want error and log artifacts", stderr)
+		}
+	})
+}
+
+func TestRunReviewEmitsPartialJSONOnError(t *testing.T) {
+	setupReviewCommandStubs(t, "")
+	executeLocalReview = func(_ context.Context, _ store.Config, _ runner.ReviewOptions, _ *source.ReviewInput) (review.Result, error) {
+		return review.Result{
+			Model: "fake/model",
+			Findings: []finding.Finding{{
+				Kind:      finding.KindBug,
+				Severity:  finding.SeverityWarning,
+				Path:      "a.go",
+				StartLine: 3,
+				EndLine:   3,
+				Title:     "Unchecked error return",
+				Scenario:  "Write error is silently discarded.",
+			}},
+			IncompleteDirections: []string{"security"},
+			LogDir:               "run-logs",
+		}, fmt.Errorf("active review timed out: %w", context.DeadlineExceeded)
+	}
+	var code int
+	stdout, stderr := captureOutput(t, func() {
+		code = runReview([]string{"--base", "main", "--head", "HEAD", "--json"})
+	})
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1, stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stderr, "active review timed out") {
+		t.Fatalf("stderr = %q, want timeout error", stderr)
+	}
+	var payload struct {
+		Findings []finding.Finding `json:"findings"`
+		Metadata sink.Metadata     `json:"metadata"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+		t.Fatalf("invalid JSON stdout (%v):\n%s", err, stdout)
+	}
+	if len(payload.Findings) != 1 || payload.Findings[0].Title != "Unchecked error return" {
+		t.Fatalf("unexpected findings: %+v", payload.Findings)
+	}
+	if len(payload.Metadata.IncompleteDirections) != 1 || payload.Metadata.IncompleteDirections[0] != "security" {
+		t.Fatalf("unexpected incomplete directions: %v", payload.Metadata.IncompleteDirections)
+	}
+	if len(payload.Metadata.Warnings) == 0 || !strings.Contains(payload.Metadata.Warnings[0], "Partial review results:") {
+		t.Fatalf("unexpected warnings: %v", payload.Metadata.Warnings)
 	}
 }

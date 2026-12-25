@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -178,7 +181,9 @@ type PROptions struct {
 
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
-func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
+var gitRun = gitRunExec
+
+func gitRunExec(ctx context.Context, dir string, args ...string) (string, error) {
 	canRefreshToken := gitx.IsNetworkSubcommand(args) && gitx.IsCachedCloneDir(dir)
 	for attempt := 0; attempt < 2; attempt++ {
 		cmd, err := gitx.Command(ctx, dir, args...)
@@ -776,6 +781,23 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (*Re
 	return input, cleanup, nil
 }
 
+func newWorktreeDirName(rev string) string {
+	return formatWorktreeDirName(os.Getpid(), worktreeSeq.Add(1), randomWorktreeTag(rev))
+}
+
+func formatWorktreeDirName(pid int, seq uint64, tag string) string {
+	return fmt.Sprintf("w%s-%s-%s", strconv.FormatInt(int64(pid), 36), strconv.FormatUint(seq, 36), tag)
+}
+
+func randomWorktreeTag(rev string) string {
+	var buf [3]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", rev, time.Now().UnixNano(), os.Getpid())))
+	return hex.EncodeToString(sum[:3])
+}
+
 func addWorktree(ctx context.Context, dir, headSHA string) (string, func(), error) {
 	cache, err := store.CacheDir()
 	if err != nil {
@@ -785,17 +807,13 @@ func addWorktree(ctx context.Context, dir, headSHA string) (string, func(), erro
 	if err := ensurePrivateDir(worktrees); err != nil {
 		return "", nil, err
 	}
-	headLabel := headSHA
-	if len(headLabel) > 12 {
-		headLabel = headLabel[:12]
-	}
-	path := filepath.Join(worktrees, fmt.Sprintf("%s-%d-%d-%d", headLabel, time.Now().UnixNano(), os.Getpid(), worktreeSeq.Add(1)))
+	path := filepath.Join(worktrees, newWorktreeDirName(headSHA))
 	unlock, err := lockRepo(ctx, dir)
 	if err != nil {
 		return "", nil, err
 	}
 	_, _ = gitRun(ctx, dir, "worktree", "prune")
-	_, wtErr := gitRun(ctx, dir, "worktree", "add", "--detach", path, headSHA)
+	_, wtErr := gitRun(ctx, dir, "-c", "core.longpaths=true", "worktree", "add", "--detach", path, headSHA)
 	if wtErr != nil {
 		_ = os.RemoveAll(path)
 		pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
@@ -896,7 +914,7 @@ func removeWorktree(dir, path string) {
 	}
 	defer unlock()
 	removeCtx, cancelRemove := context.WithTimeout(context.Background(), 30*time.Second)
-	_, _ = gitRun(removeCtx, dir, "worktree", "remove", "--force", path)
+	_, _ = gitRun(removeCtx, dir, "-c", "core.longpaths=true", "worktree", "remove", "--force", path)
 	cancelRemove()
 	_ = os.RemoveAll(path)
 	pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
@@ -909,8 +927,29 @@ func removeWorktree(dir, path string) {
 
 const deadWorktreeMinAge = 5 * time.Minute
 
+func isLowerHex(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func parseWorktreePID(name string) (int, bool) {
 	parts := strings.Split(name, "-")
+	if len(parts) == 3 && strings.HasPrefix(parts[0], "w") && len(parts[0]) > 1 {
+		pid, err1 := strconv.ParseInt(parts[0][1:], 36, 64)
+		seq, err2 := strconv.ParseUint(parts[1], 36, 64)
+		if err1 == nil && err2 == nil && pid > 0 && pid <= math.MaxInt && seq > 0 && len(parts[2]) >= 4 && len(parts[2]) <= 12 && isLowerHex(parts[2]) {
+			return int(pid), true
+		}
+		return 0, false
+	}
 	if len(parts) < 4 {
 		return 0, false
 	}
@@ -1291,37 +1330,11 @@ func unsupportedCheckAttrSource(err error) bool {
 }
 
 func generatedAttrsViaWorktree(ctx context.Context, dir, sourceRev string, files []*diff.File) (map[string]bool, map[string]bool, error) {
-	cache, err := store.CacheDir()
+	path, cleanup, err := addWorktree(ctx, dir, sourceRev)
 	if err != nil {
 		return nil, nil, err
 	}
-	worktrees := filepath.Join(cache, "worktrees")
-	if err := ensurePrivateDir(worktrees); err != nil {
-		return nil, nil, err
-	}
-	label := sourceRev
-	if len(label) > 12 {
-		label = label[:12]
-	}
-	path := filepath.Join(worktrees, fmt.Sprintf("%s-%d-%d-%d", label, time.Now().UnixNano(), os.Getpid(), worktreeSeq.Add(1)))
-	unlock, err := lockRepo(ctx, dir)
-	if err != nil {
-		return nil, nil, err
-	}
-	_, _ = gitRun(ctx, dir, "worktree", "prune")
-	_, wtErr := gitRun(ctx, dir, "worktree", "add", "--detach", path, sourceRev)
-	if wtErr != nil {
-		_ = os.RemoveAll(path)
-		pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
-		cancelPrune()
-	}
-	unlock()
-	if wtErr != nil {
-		return nil, nil, wtErr
-	}
-	_ = os.Chmod(path, 0o700)
-	defer removeWorktree(dir, path)
+	defer cleanup()
 	return checkGeneratedAttrs(ctx, path, "", files)
 }
 
