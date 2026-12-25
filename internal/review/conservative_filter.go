@@ -29,18 +29,20 @@ const (
 	ProtectedUnusedParams        ProtectedCategory = "unused_params"
 )
 
-// RemovalGround identifies the exhaustive grounds under which the opt-in
-// conservative secondary filter may remove a finding.
+// RemovalGround identifies the exhaustive grounds under which the
+// conservative secondary filter may remove or downgrade a finding.
 type RemovalGround string
 
 const (
-	GroundKeep                 RemovalGround = "keep"
-	GroundAbsentFromDiff       RemovalGround = "ground_a_absent_from_diff"
-	GroundLiteralContradiction RemovalGround = "ground_b_literal_contradiction"
+	GroundKeep                        RemovalGround = "keep"
+	GroundAbsentFromDiff              RemovalGround = "ground_a_absent_from_diff"
+	GroundLiteralContradiction        RemovalGround = "ground_b_literal_contradiction"
+	GroundUnverifiedDependencyOrAsset RemovalGround = "downgrade_unverified_dependency_or_asset"
+	GroundPreExistingUntouched        RemovalGround = "downgrade_pre_existing_untouched"
 )
 
 // FilterAnalysisEntry records the filter's per-finding reasoning BEFORE
-// committing final removal IDs.
+// committing final removal or downgrade IDs.
 type FilterAnalysisEntry struct {
 	ID                string            `json:"id"`
 	ProtectedCategory ProtectedCategory `json:"protected_category"`
@@ -50,14 +52,15 @@ type FilterAnalysisEntry struct {
 
 // ConservativeFilterDecision is the structured JSON reply returned by the
 // conservative secondary filter. Note that analysis is ordered strictly before
-// comment_ids so the model evaluates protected subjects and grounds before
-// committing removal IDs.
+// comment_ids and downgrade_to_investigate so the model evaluates protected
+// subjects and grounds before committing action IDs.
 type ConservativeFilterDecision struct {
-	Analysis   []FilterAnalysisEntry `json:"analysis"`
-	CommentIDs []string              `json:"comment_ids"`
+	Analysis               []FilterAnalysisEntry `json:"analysis"`
+	CommentIDs             []string              `json:"comment_ids"`
+	DowngradeToInvestigate []string              `json:"downgrade_to_investigate,omitempty"`
 }
 
-// FilteredFindingRecord records a single removed or vetoed finding decision.
+// FilteredFindingRecord records a single removed, downgraded, or vetoed finding decision.
 type FilteredFindingRecord struct {
 	ID                string            `json:"id"`
 	Ground            RemovalGround     `json:"ground,omitempty"`
@@ -65,20 +68,22 @@ type FilteredFindingRecord struct {
 	Reasoning         string            `json:"reasoning,omitempty"`
 }
 
-// ConservativeFilterReport summarizes the outcome of the opt-in conservative filter.
+// ConservativeFilterReport summarizes the outcome of the conservative filter.
 type ConservativeFilterReport struct {
 	Enabled            bool                    `json:"enabled"`
 	EvaluatedCount     int                     `json:"evaluated_count"`
 	KeptCount          int                     `json:"kept_count"`
 	Removed            []FilteredFindingRecord `json:"removed,omitempty"`
+	Downgraded         []FilteredFindingRecord `json:"downgraded,omitempty"`
 	Vetoed             []FilteredFindingRecord `json:"vetoed,omitempty"`
 	SkippedInvestigate []string                `json:"skipped_investigate,omitempty"`
 	Error              string                  `json:"error,omitempty"`
 }
 
-// conservativeFilterSchema defines the JSON schema for the opt-in secondary
-// filter. Load-bearing ordering: "analysis" strictly precedes "comment_ids" in
-// both "required" and "properties".
+// conservativeFilterSchema defines the JSON schema for the secondary filter.
+// Load-bearing ordering: "analysis" strictly precedes "comment_ids" and
+// "downgrade_to_investigate" in "properties" (and precedes "comment_ids" in
+// "required").
 func conservativeFilterSchema() json.RawMessage {
 	return json.RawMessage(`{
   "type": "object",
@@ -105,7 +110,9 @@ func conservativeFilterSchema() json.RawMessage {
             "enum": [
               "keep",
               "ground_a_absent_from_diff",
-              "ground_b_literal_contradiction"
+              "ground_b_literal_contradiction",
+              "downgrade_unverified_dependency_or_asset",
+              "downgrade_pre_existing_untouched"
             ]
           },
           "reasoning": { "type": "string" }
@@ -113,6 +120,10 @@ func conservativeFilterSchema() json.RawMessage {
       }
     },
     "comment_ids": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "downgrade_to_investigate": {
       "type": "array",
       "items": { "type": "string" }
     }
@@ -143,9 +154,88 @@ func normalizeRemovalGround(g RemovalGround) RemovalGround {
 		return GroundAbsentFromDiff
 	case GroundLiteralContradiction:
 		return GroundLiteralContradiction
+	case GroundUnverifiedDependencyOrAsset:
+		return GroundUnverifiedDependencyOrAsset
+	case GroundPreExistingUntouched:
+		return GroundPreExistingUntouched
 	default:
 		return GroundKeep
 	}
+}
+
+func isDowngradeGround(g RemovalGround) bool {
+	return g == GroundUnverifiedDependencyOrAsset || g == GroundPreExistingUntouched
+}
+
+func effectiveFilterEffort(slotEffort string) string {
+	eff := strings.TrimSpace(slotEffort)
+	if eff == "" {
+		return ""
+	}
+	switch strings.ToLower(eff) {
+	case "none", "minimal", "low":
+		return eff
+	default:
+		return "low"
+	}
+}
+
+func rangeTouchesDiffHunk(path string, start, end int, input *source.ReviewInput, diffIdx diffEvidenceIndex) bool {
+	if input == nil {
+		return false
+	}
+	norm := normalizeEvidencePath(path)
+	if norm == "" {
+		return false
+	}
+	if start < 1 {
+		start = 1
+	}
+	if end < start {
+		end = start
+	}
+	if diffIdx.overlapsHunk(norm, start, end) {
+		return true
+	}
+	for _, set := range []*diff.Set{input.Diff, input.Anchor} {
+		if set == nil {
+			continue
+		}
+		for _, df := range set.Files {
+			if df == nil || normalizeEvidencePath(df.Path) != norm {
+				continue
+			}
+			if df.Status == diff.StatusAdded {
+				return true
+			}
+			for _, h := range df.Hunks {
+				if h == nil {
+					continue
+				}
+				// Guard zero-context pure deletion hunks (HeadCount == 0) at their insertion boundary.
+				if h.HeadCount == 0 && h.BaseCount > 0 {
+					boundaryStart := max(1, h.HeadStart)
+					boundaryEnd := h.HeadStart + 1
+					if start <= boundaryEnd && boundaryStart <= end {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func findingTouchesDiffHunk(f finding.Finding, input *source.ReviewInput, diffIdx diffEvidenceIndex) bool {
+	if rangeTouchesDiffHunk(f.Path, f.StartLine, f.EndLine, input, diffIdx) {
+		return true
+	}
+	for _, ref := range f.Evidence {
+		if rangeTouchesDiffHunk(ref.Path, ref.StartLine, ref.EndLine, input, diffIdx) {
+			return true
+		}
+	}
+	return false
 }
 
 var protectedCategoryMatchers = []struct {
@@ -287,6 +377,12 @@ func applyConservativeFilterDecisionWithContext(
 			requestedRemove[trimmed] = true
 		}
 	}
+	requestedDowngrade := make(map[string]bool, len(decision.DowngradeToInvestigate))
+	for _, id := range decision.DowngradeToInvestigate {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			requestedDowngrade[trimmed] = true
+		}
+	}
 	analysisByID := make(map[string]FilterAnalysisEntry, len(decision.Analysis))
 	for _, entry := range decision.Analysis {
 		id := strings.TrimSpace(entry.ID)
@@ -304,31 +400,50 @@ func applyConservativeFilterDecisionWithContext(
 		}
 		report.EvaluatedCount++
 		entry, hasEntry := analysisByID[f.ID]
+		ground := normalizeRemovalGround(entry.Ground)
+		reasoning := strings.TrimSpace(entry.Reasoning)
 
-		// Step 1: Protected-subject veto applied BEFORE correctness check.
+		// Step 1: Protected-subject veto against removal applied BEFORE correctness check.
 		protected := DetectProtectedCategory(f)
 		if protected == ProtectedNone && hasEntry {
 			protected = normalizeProtectedCategory(entry.ProtectedCategory)
 		}
-		if protected != ProtectedNone {
-			if requestedRemove[f.ID] {
-				report.Vetoed = append(report.Vetoed, FilteredFindingRecord{
+		if protected != ProtectedNone && requestedRemove[f.ID] {
+			report.Vetoed = append(report.Vetoed, FilteredFindingRecord{
+				ID:                f.ID,
+				ProtectedCategory: protected,
+				Reasoning:         reasoning,
+			})
+			kept = append(kept, f)
+			continue
+		}
+
+		// Step 2: Downgrade to investigate (non-destructive conversion of bug/security -> investigate).
+		if requestedDowngrade[f.ID] && !requestedRemove[f.ID] && hasEntry {
+			if isDowngradeGround(ground) && reasoning != "" {
+				if ground == GroundPreExistingUntouched && input != nil && (input.Diff != nil || input.Anchor != nil) && findingTouchesDiffHunk(f, input, diffIdx) {
+					kept = append(kept, f)
+					continue
+				}
+				f.Kind = finding.KindInvestigate
+				report.Downgraded = append(report.Downgraded, FilteredFindingRecord{
 					ID:                f.ID,
+					Ground:            ground,
 					ProtectedCategory: protected,
-					Reasoning:         strings.TrimSpace(entry.Reasoning),
+					Reasoning:         reasoning,
 				})
+				kept = append(kept, f)
+				continue
 			}
 			kept = append(kept, f)
 			continue
 		}
 
-		// Step 2: 2-ground removal bar (Ground A or Ground B only).
-		if !requestedRemove[f.ID] || !hasEntry {
+		// Step 3: 2-ground removal bar (Ground A or Ground B only, never protected).
+		if protected != ProtectedNone || !requestedRemove[f.ID] || !hasEntry {
 			kept = append(kept, f)
 			continue
 		}
-		ground := normalizeRemovalGround(entry.Ground)
-		reasoning := strings.TrimSpace(entry.Reasoning)
 		if (ground != GroundAbsentFromDiff && ground != GroundLiteralContradiction) || reasoning == "" {
 			kept = append(kept, f)
 			continue
@@ -374,18 +489,22 @@ func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidenc
 	b.WriteString("You are reviewing deduplicated bug/security findings before publication.\n\n")
 	b.WriteString("## Asymmetric loss rule\n\n")
 	b.WriteString("Dropping a real bug is far worse than keeping a borderline finding. Your default decision for every finding is KEEP. Remove a finding ONLY when you can prove beyond reasonable doubt that it meets one of the two exhaustive removal grounds below.\n\n")
-	b.WriteString("## Step 1: Protected-subject veto (apply BEFORE checking correctness)\n\n")
-	b.WriteString("Before evaluating whether a finding is right or wrong, classify `protected_category`. If a finding concerns any of the following five protected subjects, set `protected_category` accordingly, set `ground` to `keep`, and NEVER place its ID in `comment_ids`:\n")
+	b.WriteString("## Step 1: Protected-subject removal veto (apply BEFORE checking removal)\n\n")
+	b.WriteString("Before evaluating removal, classify `protected_category`. If a finding concerns any of the following five protected subjects, set `protected_category` accordingly and NEVER place its ID in `comment_ids` (never delete it):\n")
 	b.WriteString("1. `memory_safety` (use-after-free, double-free, out-of-bounds, nil/null dereference, memory/resource leak, uninitialized memory)\n")
 	b.WriteString("2. `concurrency` (data race, race condition, deadlock, lock ordering, atomicity, concurrent map access, goroutine leak)\n")
 	b.WriteString("3. `declarations_linkage` (declarations, linkage, symbol/ABI/signature/interface/header/visibility breaks)\n")
 	b.WriteString("4. `behavioral_compat` (behavioral or backward-compatibility breaks, API/wire/protocol/schema/serialization compatibility)\n")
 	b.WriteString("5. `unused_params` (unused, ignored, or shadowed parameters/arguments)\n\n")
-	b.WriteString("## Step 2: Exhaustive two-ground removal bar\n\n")
-	b.WriteString("Only when `protected_category` is `none` may you consider removal, and ONLY on one of two grounds:\n")
+	b.WriteString("## Step 2: Exhaustive two-ground removal bar (`comment_ids`)\n\n")
+	b.WriteString("Only when `protected_category` is `none` may you remove a finding via `comment_ids`, and ONLY on one of two grounds:\n")
 	b.WriteString("- `ground_a_absent_from_diff`: the cited code, symbol, or line does not exist in the subject diff at all.\n")
-	b.WriteString("- `ground_b_literal_contradiction`: a literal line visible in the subject diff directly contradicts the finding's factual claim in a single step with zero speculation.\n")
-	b.WriteString("Do NOT remove a finding for low impact, style, speculation, or assumed intent.\n\n")
+	b.WriteString("- `ground_b_literal_contradiction`: a literal line visible in the subject diff directly contradicts the finding's factual claim in a single step with zero speculation.\n\n")
+	b.WriteString("## Step 3: Downgrade to `investigate` (`downgrade_to_investigate`)\n\n")
+	b.WriteString("Instead of deleting a finding, downgrade `bug`/`security` to `investigate` via `downgrade_to_investigate` ONLY on one of two grounds:\n")
+	b.WriteString("- `downgrade_unverified_dependency_or_asset`: the claim relies on unverified third-party dependency internals or uninspected binary/generated assets rather than inspected repository source or lockfiles.\n")
+	b.WriteString("- `downgrade_pre_existing_untouched`: the finding complains solely about a pre-existing issue in code untouched by the diff (not introduced, exposed, or regressed by the diff).\n")
+	b.WriteString("Do NOT remove or downgrade a finding for low impact, style, speculation, or assumed intent.\n\n")
 	var cov *filterDiffCoverage
 	if !fullInL2 {
 		var excerpt string
@@ -415,18 +534,19 @@ func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidenc
 		}
 		b.WriteByte('\n')
 	}
-	b.WriteString("## Output format\n\nWrite `reasoning` in English. Always emit `analysis` BEFORE `comment_ids` so you evaluate protected subjects and removal grounds before selecting IDs to remove. Reply without calling any tool, with JSON in this exact format and nothing else:\n\n")
+	b.WriteString("## Output format\n\nWrite `reasoning` in English. Always emit `analysis` BEFORE `comment_ids` and `downgrade_to_investigate` so you evaluate protected subjects and grounds before selecting action IDs. Reply without calling any tool, with JSON in this exact format and nothing else:\n\n")
 	b.WriteString("```json\n")
 	b.WriteString(`{
   "analysis": [
     {
       "id": "finding-id",
       "protected_category": "none | memory_safety | concurrency | declarations_linkage | behavioral_compat | unused_params",
-      "ground": "keep | ground_a_absent_from_diff | ground_b_literal_contradiction",
+      "ground": "keep | ground_a_absent_from_diff | ground_b_literal_contradiction | downgrade_unverified_dependency_or_asset | downgrade_pre_existing_untouched",
       "reasoning": "one concise sentence"
     }
   ],
-  "comment_ids": ["id-to-remove-only-when-ground-a-or-b-and-not-protected"]
+  "comment_ids": ["id-to-remove-only-when-ground-a-or-b-and-not-protected"],
+  "downgrade_to_investigate": ["id-to-downgrade-only-when-downgrade-ground"]
 }`)
 	b.WriteString("\n```\n")
 	return b.String(), cov
@@ -641,13 +761,13 @@ func runConservativeFilter(
 	}
 	defer slot.release()
 	slot.report(&report)
-	effort := opts.stageEffort(slot.Effort, stageConservativeFilter)
-	obs.SetModel(slotMetricsModel(slot), effort, slot.spilled)
+	filterEffort := effectiveFilterEffort(opts.stageEffort(slot.Effort, stageConservativeFilter))
+	obs.SetModel(slotMetricsModel(slot), filterEffort, slot.spilled)
 
 	cfg := agent.RunConfig{
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
-		Effort:          effort,
+		Effort:          filterEffort,
 		SessionID:       opts.sessionID,
 		System:          common.System,
 		Tools:           toolset,

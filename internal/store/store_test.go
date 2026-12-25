@@ -720,3 +720,35 @@ func TestRevisionSaveRequiresLegacyRoleRepair(t *testing.T) {
 		t.Fatalf("unexpected repair migration: routes=%+v watch=%+v keep=%d err=%v", got.Routes, got.Watch, got.Logs.KeepDays, err)
 	}
 }
+
+func TestConfigConservativeFilterEnabledDefaultAndOptOut(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+
+	def := DefaultConfig()
+	if !def.ConservativeFilterEnabled() {
+		t.Fatal("ConservativeFilterEnabled should default to true")
+	}
+
+	disabled := false
+	def.ConservativeFilter = &disabled
+	if def.ConservativeFilterEnabled() {
+		t.Fatal("ConservativeFilterEnabled should be false when explicitly disabled")
+	}
+	if err := SaveConfig(def); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	loaded, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if loaded.ConservativeFilter == nil || *loaded.ConservativeFilter || loaded.ConservativeFilterEnabled() {
+		t.Fatalf("expected persisted conservative_filter=false, got %+v", loaded.ConservativeFilter)
+	}
+
+	enabled := true
+	loaded.ConservativeFilter = &enabled
+	if !loaded.ConservativeFilterEnabled() {
+		t.Fatal("ConservativeFilterEnabled should be true when explicitly enabled")
+	}
+}

@@ -17,32 +17,33 @@ import (
 )
 
 type ReviewOptions struct {
-	RefreshPrior      func(context.Context) ([]source.PriorFinding, error)
-	Discussions       *tools.Discussions
-	TargetOnly        bool
-	OriginalHead      string
-	Model             string
-	Effort            string
-	EffortSource      string
-	Language          string
-	Plan              string
-	Intensity         string
-	ModelSource       string
-	IdleTimeout       time.Duration
-	IdleSource        string
-	Timeout           time.Duration
-	Stderr            io.Writer
-	Progress          func(stage string)
-	Pool              *review.WorkerPool
-	Priority          bool
-	Live              *review.LiveTracker
-	AttemptID         string
-	PR                string
-	Checkpoints       *review.CheckpointStore
-	Fresh             bool
-	RetriesRemaining  int
-	IsEndpointHealthy func(model string) bool
-	OnFailover        func(failedModel string, err error)
+	RefreshPrior       func(context.Context) ([]source.PriorFinding, error)
+	Discussions        *tools.Discussions
+	TargetOnly         bool
+	OriginalHead       string
+	Model              string
+	Effort             string
+	EffortSource       string
+	Language           string
+	Plan               string
+	Intensity          string
+	ModelSource        string
+	IdleTimeout        time.Duration
+	IdleSource         string
+	Timeout            time.Duration
+	Stderr             io.Writer
+	Progress           func(stage string)
+	Pool               *review.WorkerPool
+	Priority           bool
+	Live               *review.LiveTracker
+	AttemptID          string
+	PR                 string
+	Checkpoints        *review.CheckpointStore
+	Fresh              bool
+	RetriesRemaining   int
+	ConservativeFilter *bool
+	IsEndpointHealthy  func(model string) bool
+	OnFailover         func(failedModel string, err error)
 }
 
 func ResolvePlan(configPlan, flagPlan string) string {
@@ -244,6 +245,10 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			if lang == "" {
 				lang = cfg.Language
 			}
+			conservativeFilter := cfg.ConservativeFilterEnabled()
+			if opts.ConservativeFilter != nil {
+				conservativeFilter = *opts.ConservativeFilter
+			}
 			res, err := review.Run(ctx, review.Options{
 				TargetOnly:         opts.TargetOnly,
 				RefreshPrior:       opts.RefreshPrior,
@@ -274,6 +279,9 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				FailoverIncomplete: len(overflow) > 0 || nextHealthyCandidate(i) >= 0,
 				RetryIncomplete:    opts.RetriesRemaining > 0,
 				DebugLogs:          logSettings.Debug,
+				Experiments: review.Experiments{
+					ConservativeFilter: conservativeFilter,
+				},
 			})
 			cumulativeUsage.Add(res.Usage)
 			res.Usage = cumulativeUsage

@@ -705,3 +705,116 @@ func TestExecuteReviewRecordsFailoverWaitInMetrics(t *testing.T) {
 		t.Fatalf("expected FailoverWaitMs >= 20 after primary quota failover, got %d", m.FailoverWaitMs)
 	}
 }
+
+func TestExecuteReviewConservativeFilterDefaultOnAndOptOut(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	t.Setenv("TEST_CF_KEY", "sk-test")
+
+	bugTitle := "Unverified third-party library behavior"
+	bugID := finding.Fingerprint(finding.KindBug, "a.go", bugTitle)
+	var filterCalls int
+	var filterEffort string
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		var payload struct {
+			Effort     string `json:"reasoning_effort"`
+			ToolChoice any    `json:"tool_choice"`
+			Messages   []struct {
+				Content any `json:"content"`
+			} `json:"messages"`
+		}
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &payload)
+		body := string(raw)
+		content := `{"findings":[]}`
+		switch {
+		case payload.ToolChoice == "none" || strings.Contains(body, "conservative secondary verification filter"):
+			filterCalls++
+			filterEffort = payload.Effort
+			content = fmt.Sprintf(`{"analysis":[{"id":%q,"protected_category":"none","ground":"downgrade_unverified_dependency_or_asset","reasoning":"Dependency internals were not read."}],"comment_ids":[],"downgrade_to_investigate":[%q]}`, bugID, bugID)
+		case strings.Contains(body, "# Next task: review direction"):
+			content = fmt.Sprintf(`{"findings":[{"kind":"bug","severity":"error","path":"a.go","start_line":1,"end_line":1,"title":%q,"scenario":"speculates about third-party internals","evidence":[{"path":"a.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`, bugTitle)
+		case strings.Contains(body, "# Next task: plan the review"):
+			content = `{"assessment":{"verdict":"changes-requested","summary":"issues","direction":""},"directions":[{"name":"a","focus":"check a.go","questions":["ok?"]}]}`
+		case strings.Contains(body, "# Your task: survey the change"):
+			content = "1. Purpose\nSmall change.\n2. Facts\na.go updated.\n3. Open questions\nNone."
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		encoded, _ := json.Marshal(content)
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%s}}]}\n\ndata: [DONE]\n\n", encoded)
+	}))
+	defer llmSrv.Close()
+
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte("package a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := &source.ReviewInput{
+		Mode:    source.ModeWorktree,
+		RepoDir: repoDir,
+		MainDir: repoDir,
+		Base:    "base",
+		Diff: &diff.Set{Files: []*diff.File{{
+			Path: "a.go", Status: diff.StatusModified, Added: 1,
+			Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package a", HeadLine: 1}}}},
+		}}},
+	}
+
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{
+		Name:      "stub",
+		Protocol:  store.ProtocolOpenAIChat,
+		BaseURL:   llmSrv.URL + "/v1",
+		APIKeyEnv: "TEST_CF_KEY",
+	}}
+	cfg.Model = "stub/m1"
+
+	// Default ON: filter runs at low effort (capped from high) and downgrades the unverified bug.
+	res, err := ExecuteReview(context.Background(), cfg, ReviewOptions{
+		Model:  cfg.Model,
+		Effort: "high",
+		Plan:   "survey",
+	}, input)
+	if err != nil {
+		t.Fatalf("ExecuteReview default ON failed: %v", err)
+	}
+	if filterCalls != 1 {
+		t.Fatalf("expected conservative filter called once by default, got %d", filterCalls)
+	}
+	if filterEffort != "low" {
+		t.Fatalf("expected filter effort capped to low, got %q", filterEffort)
+	}
+	if res.FilterReport == nil || !res.FilterReport.Enabled || len(res.FilterReport.Downgraded) != 1 {
+		t.Fatalf("unexpected FilterReport: %+v", res.FilterReport)
+	}
+	if len(res.Findings) != 1 || res.Findings[0].Kind != finding.KindInvestigate {
+		t.Fatalf("expected downgraded investigate finding, got %+v", res.Findings)
+	}
+
+	// Explicit opt-out via config disables filter.
+	disable := false
+	cfg.ConservativeFilter = &disable
+	filterCalls = 0
+	resOptOut, err := ExecuteReview(context.Background(), cfg, ReviewOptions{
+		Model:  cfg.Model,
+		Effort: "high",
+		Plan:   "survey",
+	}, input)
+	if err != nil {
+		t.Fatalf("ExecuteReview opt-out failed: %v", err)
+	}
+	if filterCalls != 0 {
+		t.Fatalf("expected 0 filter calls when disabled in config, got %d", filterCalls)
+	}
+	if resOptOut.FilterReport != nil {
+		t.Fatalf("expected nil FilterReport when disabled, got %+v", resOptOut.FilterReport)
+	}
+	if len(resOptOut.Findings) != 1 || resOptOut.Findings[0].Kind != finding.KindBug {
+		t.Fatalf("expected original bug finding preserved when filter disabled, got %+v", resOptOut.Findings)
+	}
+}

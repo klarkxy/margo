@@ -160,8 +160,10 @@ func TestExecuteReviewPoolPartialStageFailoverResumesAndAccumulatesUsage(t *test
 		t.Fatal(err)
 	}
 
+	disableFilter := false
 	cfg := store.DefaultConfig()
 	cfg.Concurrency = 1
+	cfg.ConservativeFilter = &disableFilter
 	cfg.Providers = []store.ProviderConfig{
 		{Name: "primary", Protocol: store.ProtocolAnthropic, BaseURL: primary.URL + "/v1"},
 		{Name: "backup", Protocol: store.ProtocolOpenAIChat, BaseURL: backup.URL + "/v1"},

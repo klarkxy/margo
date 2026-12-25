@@ -135,8 +135,8 @@ func TestStageTieredDefaultEffortAndExplicitOverrides(t *testing.T) {
 	t.Run("heavy intensity raises default reviewer/recheck to high while keeping survey/planner/filter low", func(t *testing.T) {
 		runCase(t, "", store.IntensityHeavy, "low", "low", "high", "high", "low")
 	})
-	t.Run("explicit effort override is preserved across all stages", func(t *testing.T) {
-		runCase(t, "high", store.IntensityLight, "high", "high", "high", "high", "high")
+	t.Run("explicit effort override is preserved across review stages while filter caps at low", func(t *testing.T) {
+		runCase(t, "high", store.IntensityLight, "high", "high", "high", "high", "low")
 	})
 	t.Run("explicit low effort override is preserved even under heavy intensity", func(t *testing.T) {
 		runCase(t, "low", store.IntensityHeavy, "low", "low", "low", "low", "low")

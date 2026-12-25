@@ -1311,16 +1311,29 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		}
 	}
 	summary := reviewSummaryLine(d, posted, inlineCount, resolvedCount, labels)
+	reviewer := "Reviewer: [Margo](" + margoRepoURL + ")"
+	// Provider and group names belong to routing, not public attribution.
+	selection := strings.TrimRight(strings.TrimSpace(d.Model), "/")
+	model := strings.TrimSpace(selection[strings.LastIndexByte(selection, '/')+1:])
+	effort := strings.TrimSpace(d.Effort)
+	if model == "" && effort != "" {
+		effort = "effort " + effort
+	}
+	if attribution := strings.TrimSpace(model + " " + effort); attribution != "" {
+		reviewer += " (" + attribution + ")"
+	}
+	reviewer += " @ `" + shortSHA(d.HeadSHA) + "`"
 	var assessmentSummary, assessmentDirection string
 	if d.Assessment != nil {
 		assessmentSummary = SanitizeAssessmentSummary(d.Assessment.Summary)
 		assessmentDirection = SanitizeAssessmentDirection(d.Assessment.Direction)
 	}
 	verdict := Verdict(d, drop)
-	// Retain only the invisible head marker for incremental rechecks and the
-	// public review verdict + disclaimer; never expose Margo-internal system
-	// details, model routing, coverage stats, unreviewed files, or directions.
-	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n\n> %s", headMetadata(d.HeadSHA), verdict, labels.disclaimer)
+	// Retain the invisible head marker for incremental rechecks, the public
+	// verdict + Margo reviewer attribution header, and the disclaimer; never
+	// expose internal routing prefixes, coverage stats, unreviewed files, or
+	// incomplete directions.
+	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s\n\n> %s", headMetadata(d.HeadSHA), verdict, reviewer, labels.disclaimer)
 	sections := []string{header, summary}
 	if displayVerdict := language.verdict(verdict); displayVerdict != verdict {
 		sections = append(sections, fmt.Sprintf("%s: %s", language.Text("Review verdict", "审查结论", "レビュー判定"), displayVerdict))
