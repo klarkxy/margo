@@ -45,39 +45,45 @@ Put the built binary on `PATH` (or invoke `./margo` / `.\margo.exe`). Run `margo
    margo doctor --quick
    ```
 
-   Pass `--key-stdin` instead of `--key-env` to store keys in the OS keyring, or `--url` for OpenRouter and custom gateways.
+   Check the probe output for `system=true tools=true` (`margo doctor --quick` can still exit `0` when a model probe fails, and may exit `1` if watch is configured and GitHub access checks fail). As an alternative to `--key-env`, pipe a key into `--key-stdin` to store it in the OS keyring (`printf '%s\n' "$DEEPSEEK_API_KEY" | margo providers add --preset deepseek --key-stdin --model deepseek-chat`); use `--key-env` on headless hosts without a keyring, `--replace` when overwriting an existing provider, and `--url` for OpenRouter or custom gateways.
 
-2. **Review local changes.** Run from any Git repository (local diffs stay local and do not require GitHub auth):
+2. **Review local changes.** Run from any Git repository (results print locally and do not require GitHub auth):
 
    ```sh
    margo review --json                 # working tree vs HEAD
    margo review --base main --json     # working tree vs merge-base(main, HEAD)
    ```
 
-3. **Review a GitHub PR and publish a draft.** Connect GitHub via `margo github login --web`, `margo github import` (requires `gh`), or `GH_TOKEN`/`GITHUB_TOKEN`. `margo pr` auto-starts the local service if needed and always saves a local draft first:
+3. **Review a GitHub PR and publish a draft.** Connect GitHub via `margo github login --web` or `margo github import` (both require `gh` and an OS keyring), or on headless hosts use `GH_TOKEN`/`GITHUB_TOKEN` (with `github.user` unset) or `gh auth login`. `margo pr` auto-starts the local service if needed and always saves a local draft first:
 
    ```sh
-   margo github status --json
+   margo github status --json          # verify identity_error is empty and verified_login matches
    margo pr owner/repo#123 --json
    margo drafts preview <draft-id> --json
-   margo post <draft-id>
+   margo post <draft-id>               # interactive confirmation; scripts/agents use --yes --json
    ```
 
-   Inspect findings, coverage, and direction assessments before posting, or run `margo discard <draft-id>` to leave it unpublished.
+   Note that `margo github status --json` exits `0` even when `identity_error` is non-empty (and falls back to offline local auth if the daemon is unreachable). Inspect findings, coverage, and direction assessments before posting—leave the draft local without posting, or run `margo discard <draft-id>` to discard it.
 
-4. **Run background PR watch (optional).** Add a repository to watch scope and keep `margo serve` running:
+4. **Run background PR watch (optional).** Add a repository to watch scope:
 
    ```sh
    margo repos set owner/repo --watch include
-   margo serve
+   ```
+
+   If the local service is already running (for example, auto-started by `margo pr`), it reloads the updated config automatically—check it with `margo serve status`. Otherwise, start `margo serve` in a dedicated terminal or service manager (it runs in the foreground), then check status from another terminal:
+
+   ```sh
+   margo serve                         # foreground daemon
+   # in another terminal:
    margo serve status
    ```
 
 ## Desktop monitoring dashboard (optional)
 
-`margo-tray` is an optional desktop tray app that connects to `margo serve` strictly over the local HTTP API (`internal/api`). Use it as a lightweight monitoring dashboard to view service health, active and queued reviews, run history, token usage, and configuration at a glance—it is not required to run or automate Margo.
+`margo-tray` is an optional desktop tray app that connects to the local service strictly over the local HTTP API (`internal/api`). Use it as a lightweight monitoring dashboard to view service health, active and queued reviews, run history, token usage, and configuration at a glance—it is not required to run or automate Margo.
 
-On Linux, the desktop app needs a graphical session and GTK 3; for a tray icon, install an AppIndicator library such as `libayatana-appindicator3-1` on Debian/Ubuntu.
+On Linux, the desktop app needs a graphical session and GTK 3; for a tray icon, install an AppIndicator library such as `libayatana-appindicator3-1` on Debian/Ubuntu. Run the build commands below from a Margo source checkout root (if you installed the CLI via `go install`, run `git clone https://github.com/klarkxy/margo.git && cd margo` first):
 
 **Windows (PowerShell)**
 
@@ -93,7 +99,7 @@ go build -o margo-tray ./cmd/margo-tray
 ./margo-tray
 ```
 
-The tray connects to an existing `margo serve` instance or starts one; choose **Open Margo** from the tray menu if the window is hidden.
+The tray connects to an existing local service or starts one (`margo-tray serve`); choose **Open Margo** from the tray menu if the window is hidden.
 
 ## Next steps
 

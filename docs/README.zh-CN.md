@@ -45,39 +45,45 @@ go build -o margo.exe ./cmd/margo
    margo doctor --quick
    ```
 
-   如需将密钥存入系统凭据库，可将 `--key-env` 换为 `--key-stdin`；接入 OpenRouter 或自定义网关时传入 `--url`。
+   请确认输出中对应协议显示 `system=true tools=true`（探测失败时 `margo doctor --quick` 仍可能返回退出码 `0`；若已配置 watch 且 GitHub 访问检查失败则可能返回 `1`）。如需将密钥存入系统凭据库，可通过管道传入 `--key-stdin` 作为 `--key-env` 的替代方案（例如 `printf '%s\n' "$DEEPSEEK_API_KEY" | margo providers add --preset deepseek --key-stdin --model deepseek-chat`）；无系统凭据库的 headless 环境请使用 `--key-env`，覆盖已有供应商配置需加 `--replace`，接入 OpenRouter 或自定义网关时传入 `--url`。
 
-2. **审查本地改动。** 在任意 Git 仓库目录下运行（仅本地输出，无需 GitHub 登录）：
+2. **审查本地改动。** 在任意 Git 仓库目录下运行（结果仅输出在本地，无需 GitHub 登录）：
 
    ```sh
    margo review --json                 # 工作区相对 HEAD 的改动
    margo review --base main --json     # 工作区相对 merge-base(main, HEAD) 的改动
    ```
 
-3. **审查 GitHub PR 并发布草稿。** 通过 `margo github login --web`、`margo github import`（需 `gh`）或 `GH_TOKEN`/`GITHUB_TOKEN` 连接 GitHub。`margo pr` 会按需自动拉起本地服务，并始终先保存为本地草稿：
+3. **审查 GitHub PR 并发布草稿。** 通过 `margo github login --web` 或 `margo github import` 连接 GitHub（两者均需 `gh` 和可用的系统凭据库）；无凭据库环境建议使用 `GH_TOKEN`/`GITHUB_TOKEN`（保持 `github.user` 未设置）或先执行 `gh auth login`。`margo pr` 会按需自动拉起本地服务，并始终先保存为本地草稿：
 
    ```sh
-   margo github status --json
+   margo github status --json          # 确认 identity_error 为空且 verified_login 正确
    margo pr owner/repo#123 --json
    margo drafts preview <draft-id> --json
-   margo post <draft-id>
+   margo post <draft-id>               # 交互式确认；脚本与 agent 获授权后使用 --yes --json
    ```
 
-   发布前请先查看审查意见、覆盖范围和方向评估；如不发布，可用 `margo discard <draft-id>` 丢弃草稿。
+   注意 `margo github status --json` 在 `identity_error` 非空时仍会退出 `0`（守护进程不可达时会回退读取离线本地凭据）。发布前请先查看审查意见、覆盖范围和方向评估；暂不发布可直接保留本地草稿，不再需要时可用 `margo discard <draft-id>` 丢弃。
 
-4. **运行后台 PR 自动巡检（可选）。** 将仓库纳入监控范围并运行 `margo serve`：
+4. **运行后台 PR 自动巡检（可选）。** 将仓库纳入监控范围：
 
    ```sh
    margo repos set owner/repo --watch include
-   margo serve
+   ```
+
+   如果本地服务已在运行（例如第 3 步 `margo pr` 自动拉起），服务会自动重载配置，直接执行 `margo serve status` 检查即可；若尚未运行，请在独立终端或服务管理器中启动前台进程 `margo serve`，再到另一终端查看状态：
+
+   ```sh
+   margo serve                         # 前台常驻进程
+   # 在另一终端执行：
    margo serve status
    ```
 
 ## 桌面监控看板（可选）
 
-`margo-tray` 是可选的桌面托盘应用，仅通过本地 HTTP API（`internal/api`）连接 `margo serve`。它作为轻量的看板与监控入口，用于直观查看服务健康状态、运行中与排队中的审查、历史记录、用量统计及当前配置；使用和自动化运行 Margo 并不依赖桌面端。
+`margo-tray` 是可选的桌面托盘应用，仅通过本地 HTTP API（`internal/api`）连接本地后台服务。它作为轻量的看板与监控入口，用于直观查看服务健康状态、运行中与排队中的审查、历史记录、用量统计及当前配置；使用和自动化运行 Margo 并不依赖桌面端。
 
-Linux 桌面应用需要图形会话和 GTK 3；显示托盘图标还需 AppIndicator 库，例如 Debian/Ubuntu 上的 `libayatana-appindicator3-1`。
+Linux 桌面应用需要图形会话和 GTK 3；显示托盘图标还需 AppIndicator 库，例如 Debian/Ubuntu 上的 `libayatana-appindicator3-1`。请在 Margo 源码仓库根目录执行以下构建命令（若此前通过 `go install` 安装 CLI，请先执行 `git clone https://github.com/klarkxy/margo.git && cd margo`）：
 
 **Windows（PowerShell）**
 
@@ -93,7 +99,7 @@ go build -o margo-tray ./cmd/margo-tray
 ./margo-tray
 ```
 
-托盘应用会连接已在运行的 `margo serve` 或自动拉起服务；窗口未显示时，从托盘菜单选择**打开 Margo**。
+托盘应用会连接已在运行的本地服务，或自动拉起本地服务（`margo-tray serve`）；窗口未显示时，从托盘菜单选择**打开 Margo**。
 
 ## 下一步
 
