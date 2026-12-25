@@ -641,12 +641,13 @@ func runConservativeFilter(
 	}
 	defer slot.release()
 	slot.report(&report)
-	obs.SetModel(slotMetricsModel(slot), slot.Effort, slot.spilled)
+	effort := opts.stageEffort(slot.Effort, stageConservativeFilter)
+	obs.SetModel(slotMetricsModel(slot), effort, slot.spilled)
 
 	cfg := agent.RunConfig{
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
-		Effort:          slot.Effort,
+		Effort:          effort,
 		SessionID:       opts.sessionID,
 		System:          common.System,
 		Tools:           toolset,

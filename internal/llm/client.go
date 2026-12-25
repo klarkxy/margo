@@ -40,7 +40,8 @@ type Client struct {
 	UserAgent   string
 	IdleTimeout time.Duration
 
-	chatCacheKeyRejected atomic.Bool
+	chatCacheKeyRejected        atomic.Bool
+	chatReasoningEffortRejected atomic.Bool
 }
 
 var defaultHTTPTransport = newSharedTransport()
@@ -199,7 +200,9 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 		}
 		setRetryAfter(e, resp.Header, time.Now())
 		if protocol == ProtocolOpenAIChat && (resp.StatusCode == 400 || resp.StatusCode == 422) {
-			e.chatCacheKeyRejected = strings.Contains(strings.ToLower(e.Body), "prompt_cache_key") || chatCacheKeyFieldError(b)
+			lowerBody := strings.ToLower(e.Body)
+			e.chatCacheKeyRejected = strings.Contains(lowerBody, "prompt_cache_key") || chatFieldRejectedError(b, "prompt_cache_key")
+			e.chatReasoningEffortRejected = strings.Contains(lowerBody, "reasoning_effort") || chatFieldRejectedError(b, "reasoning_effort")
 		}
 		return nil, e
 	}

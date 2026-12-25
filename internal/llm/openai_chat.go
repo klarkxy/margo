@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"net/http"
 	"strings"
 )
 
@@ -152,7 +153,7 @@ func openAIChatMessages(req Request) []any {
 	return out
 }
 
-func chatCacheKeyFieldError(body []byte) bool {
+func chatFieldRejectedError(body []byte, field string) bool {
 	var failure struct {
 		Error struct {
 			Param string `json:"param"`
@@ -164,12 +165,12 @@ func chatCacheKeyFieldError(body []byte) bool {
 	if json.Unmarshal(body, &failure) != nil {
 		return false
 	}
-	if failure.Error.Param == "prompt_cache_key" {
+	if failure.Error.Param == field {
 		return true
 	}
 	for _, detail := range failure.Detail {
-		for _, field := range detail.Loc {
-			if field == "prompt_cache_key" {
+		for _, loc := range detail.Loc {
+			if loc == field {
 				return true
 			}
 		}
@@ -187,13 +188,44 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	if withKey {
 		payload["prompt_cache_key"] = session
 	}
-	resp, err := c.post(ctx, ProtocolOpenAIChat, payload, session)
-	var e *HTTPError
-	if withKey && errors.As(err, &e) && e.chatCacheKeyRejected {
-		delete(payload, "prompt_cache_key")
+	withEffort := req.Effort != "" && !c.chatReasoningEffortRejected.Load()
+	if !withEffort {
+		delete(payload, "reasoning_effort")
+	}
+	var resp *http.Response
+	var err error
+	droppedKey := false
+	droppedEffort := false
+	for attempt := 0; attempt < 3; attempt++ {
 		resp, err = c.post(ctx, ProtocolOpenAIChat, payload, session)
 		if err == nil {
-			c.chatCacheKeyRejected.Store(true)
+			if droppedKey {
+				c.chatCacheKeyRejected.Store(true)
+			}
+			if droppedEffort {
+				c.chatReasoningEffortRejected.Store(true)
+			}
+			break
+		}
+		var e *HTTPError
+		if !errors.As(err, &e) {
+			break
+		}
+		retried := false
+		if withKey && e.chatCacheKeyRejected {
+			delete(payload, "prompt_cache_key")
+			withKey = false
+			droppedKey = true
+			retried = true
+		}
+		if withEffort && e.chatReasoningEffortRejected {
+			delete(payload, "reasoning_effort")
+			withEffort = false
+			droppedEffort = true
+			retried = true
+		}
+		if !retried {
+			break
 		}
 	}
 	if err != nil {

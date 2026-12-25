@@ -400,3 +400,47 @@ func TestOpenAIChatInlinesTrailingTextIntoLastToolResult(t *testing.T) {
 		t.Fatalf("mixedLead tool msg = %#v", toolMsg)
 	}
 }
+
+func TestOpenAIChatReasoningEffortRejectionFallbackAndCache(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"message", 400, `{"error":{"message":"unknown parameter reasoning_effort"}}`},
+		{"param", 422, `{"error":{"param":"reasoning_effort","message":"unsupported field"}}`},
+		{"loc", 400, `{"detail":[{"loc":["body","reasoning_effort"],"msg":"extra field"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if n == 1 {
+					if body["reasoning_effort"] != "low" {
+						t.Errorf("first request reasoning_effort = %v, want low", body["reasoning_effort"])
+					}
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				if _, has := body["reasoning_effort"]; has {
+					t.Errorf("request %d unexpectedly sent reasoning_effort after rejection", n)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+			c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+			req := Request{Model: "compat-model", Effort: "low", Messages: []Message{TextMessage("user", "hi")}}
+			collectEvents(t, c, req)
+			collectEvents(t, c, req)
+			if calls.Load() != 3 {
+				t.Fatalf("calls = %d, want 3 (initial 400 + fallback retry + cached follow-up)", calls.Load())
+			}
+		})
+	}
+}

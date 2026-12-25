@@ -35,8 +35,10 @@ type Options struct {
 	Model                    string
 	EndpointModel            string
 	Effort                   string
+	EffortSource             string
 	Language                 string
 	Plan                     string
+	Intensity                string
 	Concurrency              int
 	Pool                     *WorkerPool
 	Priority                 bool
@@ -45,6 +47,7 @@ type Options struct {
 	PR                       string
 	Overflow                 []Endpoint
 	ContextWindow            int
+	SoftOutputTokenBudget    int
 	IdleTimeout              time.Duration
 	Timeout                  time.Duration
 	FailoverWait             time.Duration
@@ -65,6 +68,8 @@ type Options struct {
 	checklists     *checklistSnapshot
 	surveyTaskText string
 	metrics        *MetricsCollector
+	scaleBudget    reviewScaleBudget
+	budgetTracker  *softBudgetTracker
 }
 
 type Failure struct {
@@ -200,6 +205,21 @@ func (opts Options) checkpointEndpoint() string {
 		return strings.TrimSpace(opts.EndpointModel)
 	}
 	return strings.TrimSpace(opts.Model)
+}
+
+func (opts Options) effectiveScaleBudget() reviewScaleBudget {
+	b := opts.scaleBudget
+	if b.MaxDirections <= 0 || b.SurveyMaxTurns <= 0 || b.DirectionMaxTurns <= 0 {
+		b = reviewScaleBudgetFor(opts.Input, opts.Intensity)
+	}
+	if opts.SoftOutputTokenBudget > 0 {
+		b.SoftOutputTokenLimit = opts.SoftOutputTokenBudget
+	}
+	return b
+}
+
+func (opts Options) stageEffort(explicit string, stage reviewStage) string {
+	return resolveStageEffort(explicit, stage, opts.Intensity)
 }
 
 func (opts Options) shouldRetryIncomplete(err error) bool {
@@ -360,6 +380,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 	defer artifacts.Close()
 	opts.ContextWindow = effectiveContextWindow(opts.Model, opts.ContextWindow)
+	opts.scaleBudget = reviewScaleBudgetFor(opts.Input, opts.Intensity)
+	if opts.SoftOutputTokenBudget > 0 {
+		opts.scaleBudget.SoftOutputTokenLimit = opts.SoftOutputTokenBudget
+	}
+	opts.budgetTracker = newSoftBudgetTracker()
 	if opts.TargetOnly {
 		return runTargetOnlyRecheck(ctx, opts, artifacts, started, budgetFired, snapshotErr, earlyFailResult, progress)
 	}
@@ -757,6 +782,69 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 	}
 
+	completedDirectionCount := func() int {
+		n := 0
+		for _, outcome := range reviewers {
+			if outcome.err == nil && !isTruncatedStop(outcome.stats) {
+				n++
+			}
+		}
+		return n
+	}
+	partialPreservationWarning := func(reason string, completed, incomplete int) string {
+		return fmt.Sprintf("Review %s before all directions finished; preserved findings from %d completed %s (%d incomplete).", reason, completed, plural(completed, "direction"), incomplete)
+	}
+	populateCompletedFindings := func() ([]finding.Candidate, []finding.Finding) {
+		anchorSet := opts.Input.Diff
+		if opts.Input.Anchor != nil {
+			anchorSet = opts.Input.Anchor
+		}
+		var candidates []finding.Candidate
+		nextID := 1
+		for _, outcome := range reviewers {
+			// Once retries are exhausted, drop directions that still failed or hit
+			// budget/turn limits instead of mixing truncated output into the review.
+			if outcome.err != nil || isTruncatedStop(outcome.stats) {
+				if outcome.err == nil && outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
+					result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
+				}
+				continue
+			}
+			for _, c := range outcome.candidates {
+				c.ID = fmt.Sprintf("c%d", nextID)
+				nextID++
+				c.Group = outcome.group
+				candidates = append(candidates, c)
+			}
+		}
+		_ = artifacts.WriteDebugJSON("candidates.json", candidates)
+		readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
+		defer cancelRead()
+		var readHead finding.HeadFileReader
+		if env.RepoDir != "" || env.FS != nil {
+			readHead = func(path string) (string, error) {
+				return env.ReadHeadContent(readCtx, path)
+			}
+		}
+		var anchored []finding.Finding
+		for _, c := range candidates {
+			f := finding.CandidateToFinding(c)
+			finding.ResolveLocation(&f, anchorSet, readHead)
+			finding.Anchor(&f, anchorSet)
+			anchored = append(anchored, f)
+		}
+		// Filter known findings BEFORE Dedupe so an overlapping known finding's
+		// ExistingCode cannot pollute a merged new finding.
+		filtered := finding.FilterKnownWithDiff(anchored, opts.Input.Known, opts.Input.Anchor, opts.Input.Diff)
+		result.Findings = finding.Dedupe(filtered)
+		uniquifyFindingIDs(result.Findings)
+		for i := range result.Findings {
+			finding.Anchor(&result.Findings[i], anchorSet)
+		}
+		result.Candidates = candidates
+		return candidates, anchored
+	}
+
 	if budgetFired() && parent.Err() == nil {
 		timeoutReason := (&reviewTimeoutError{timeout: opts.Timeout}).Error()
 		succeeded := 0
@@ -776,7 +864,14 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 		_ = manifestBuilder.OverridePendingFailureCause(store.FailureTimeout, timeoutReason)
 		result.TimedOut = true
+		if completed := completedDirectionCount(); completed > 0 && len(result.IncompleteDirections) > 0 {
+			result.Warnings = append(result.Warnings, partialPreservationWarning("timed out", completed, len(result.IncompleteDirections)))
+		}
 		if inc := collectRetryableIncomplete(); inc != nil {
+			if completedDirectionCount() > 0 {
+				populateCompletedFindings()
+				_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
+			}
 			writeFailures()
 			return result, inc
 		}
@@ -785,6 +880,16 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			if inc := collectRetryableIncomplete(); inc != nil {
 				writeFailures()
 				return result, inc
+			}
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(parent.Err(), context.DeadlineExceeded) {
+			result.TimedOut = true
+		}
+		if completed := completedDirectionCount(); completed > 0 {
+			populateCompletedFindings()
+			_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
+			if len(result.IncompleteDirections) > 0 {
+				result.Warnings = append(result.Warnings, partialPreservationWarning("stopped early", completed, len(result.IncompleteDirections)))
 			}
 		}
 		if parent.Err() != nil {
@@ -805,6 +910,18 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		if cause == nil {
 			cause = ctx.Err()
 		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(parent.Err(), context.DeadlineExceeded) {
+			result.TimedOut = true
+		}
+		if completed := completedDirectionCount(); completed > 0 {
+			populateCompletedFindings()
+			_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
+			reason := "was canceled"
+			if result.TimedOut {
+				reason = "timed out"
+			}
+			result.Warnings = append(result.Warnings, partialPreservationWarning(reason, completed, len(result.IncompleteDirections)))
+		}
 		_ = manifestBuilder.SetRunFailure(classifyFailure(cause), cause.Error())
 		writeFailures()
 		return result, ctx.Err()
@@ -812,57 +929,16 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 
 	if !result.TimedOut {
 		if inc := collectRetryableIncomplete(); inc != nil {
+			if completedDirectionCount() > 0 {
+				populateCompletedFindings()
+				_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
+			}
 			writeFailures()
 			return result, inc
 		}
 	}
 
-	anchorSet := opts.Input.Diff
-	if opts.Input.Anchor != nil {
-		anchorSet = opts.Input.Anchor
-	}
-	var candidates []finding.Candidate
-	nextID := 1
-	for _, outcome := range reviewers {
-		// Once retries are exhausted, drop directions that still failed or hit
-		// budget/turn limits instead of mixing truncated output into the review.
-		if outcome.err != nil || isTruncatedStop(outcome.stats) {
-			if outcome.err == nil && outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
-				result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
-			}
-			continue
-		}
-		for _, c := range outcome.candidates {
-			c.ID = fmt.Sprintf("c%d", nextID)
-			nextID++
-			c.Group = outcome.group
-			candidates = append(candidates, c)
-		}
-	}
-	_ = artifacts.WriteDebugJSON("candidates.json", candidates)
-	readCtx, cancelRead := context.WithTimeout(parent, 10*time.Second)
-	defer cancelRead()
-	var readHead finding.HeadFileReader
-	if env.RepoDir != "" || env.FS != nil {
-		readHead = func(path string) (string, error) {
-			return env.ReadHeadContent(readCtx, path)
-		}
-	}
-	var anchored []finding.Finding
-	for _, c := range candidates {
-		f := finding.CandidateToFinding(c)
-		finding.ResolveLocation(&f, anchorSet, readHead)
-		finding.Anchor(&f, anchorSet)
-		anchored = append(anchored, f)
-	}
-	// Filter known findings BEFORE Dedupe so an overlapping known finding's
-	// ExistingCode cannot pollute a merged new finding.
-	filtered := finding.FilterKnownWithDiff(anchored, opts.Input.Known, opts.Input.Anchor, opts.Input.Diff)
-	result.Findings = finding.Dedupe(filtered)
-	uniquifyFindingIDs(result.Findings)
-	for i := range result.Findings {
-		finding.Anchor(&result.Findings[i], anchorSet)
-	}
+	candidates, anchored := populateCompletedFindings()
 	evCtx, cancelEv := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	evReport := VerifyFindingsEvidence(evCtx, result.Findings, opts.Input, toolset...)
 	cancelEv()
@@ -1078,13 +1154,20 @@ func directionsFinish(logger agent.Logger) func(string) (json.RawMessage, error)
 }
 
 func directionsFinishFor(reasoningFirst bool, logger agent.Logger) func(string) (json.RawMessage, error) {
-	base := jsonFinish(directionsSchemaFor(reasoningFirst), logger)
+	return directionsFinishForMax(reasoningFirst, maxDirections, logger)
+}
+
+func directionsFinishForMax(reasoningFirst bool, maxDirs int, logger agent.Logger) func(string) (json.RawMessage, error) {
+	if maxDirs <= 0 {
+		maxDirs = maxDirections
+	}
+	base := jsonFinish(directionsSchemaForMax(reasoningFirst, maxDirs), logger)
 	return func(text string) (json.RawMessage, error) {
 		raw, err := base(text)
 		if err != nil {
 			return raw, err
 		}
-		if _, _, err := decodeDirectionsPlan(raw); err != nil {
+		if _, _, err := decodeDirectionsPlanWithMax(raw, maxDirs); err != nil {
 			return raw, err
 		}
 		return raw, nil
@@ -1097,6 +1180,13 @@ func decodeDirections(raw json.RawMessage) ([]Direction, error) {
 }
 
 func decodeDirectionsPlan(raw json.RawMessage) ([]Direction, *finding.Assessment, error) {
+	return decodeDirectionsPlanWithMax(raw, maxDirections)
+}
+
+func decodeDirectionsPlanWithMax(raw json.RawMessage, maxDirs int) ([]Direction, *finding.Assessment, error) {
+	if maxDirs <= 0 {
+		maxDirs = maxDirections
+	}
 	var payload struct {
 		Directions []Direction         `json:"directions"`
 		Assessment *finding.Assessment `json:"assessment,omitempty"`
@@ -1104,8 +1194,8 @@ func decodeDirectionsPlan(raw json.RawMessage) ([]Direction, *finding.Assessment
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, nil, err
 	}
-	if len(payload.Directions) < minDirections || len(payload.Directions) > maxDirections {
-		return nil, nil, fmt.Errorf("directions must have between %d and %d entries, got %d", minDirections, maxDirections, len(payload.Directions))
+	if len(payload.Directions) < minDirections || len(payload.Directions) > maxDirs {
+		return nil, nil, fmt.Errorf("directions must have between %d and %d entries, got %d", minDirections, maxDirs, len(payload.Directions))
 	}
 	return payload.Directions, finding.NormalizeAssessment(payload.Assessment), nil
 }
@@ -1113,11 +1203,13 @@ func decodeDirectionsPlan(raw json.RawMessage) ([]Direction, *finding.Assessment
 func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (res agent.Result, report AgentReport, err error) {
 	report = AgentReport{Name: "survey", Kind: "survey"}
 	model := optsMetricsModel(opts)
+	effort := opts.stageEffort(opts.Effort, stageSurvey)
+	scaleBudget := opts.effectiveScaleBudget()
 	obs := opts.metrics.AgentObserver(AgentMeta{
 		Name:   "survey",
 		Kind:   "survey",
 		Model:  model,
-		Effort: opts.Effort,
+		Effort: effort,
 	})
 	logger, err := artifacts.Logger("survey")
 	if err != nil {
@@ -1140,7 +1232,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		return agent.Result{}, report, err
 	}
 	defer release()
-	obs.SetModel(model, opts.Effort, false)
+	obs.SetModel(model, effort, false)
 	liveWorker.SlotAcquired(opts.checkpointEndpoint(), false)
 	// Survey caps its own ContextWindow at half the real window so forked
 	// planner and direction reviewers inherit a compact prefix (<=45% of real window).
@@ -1153,16 +1245,16 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	cfg := agent.RunConfig{
 		Model:           opts.Model,
 		CheckpointModel: surveyEndpoint,
-		Effort:          opts.Effort,
+		Effort:          effort,
 		SessionID:       opts.sessionID,
 		System:          common.System,
 		Tools:           toolset,
-		MaxTurns:        60,
+		MaxTurns:        scaleBudget.SurveyMaxTurns,
 		ContextWindow:   contextWindow,
 		IdleTimeout:     opts.IdleTimeout,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
-		OnLiveEvent:     liveWorker.OnAgentEvent,
+		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
 	}
@@ -1188,11 +1280,13 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (directions []Direction, assessment *finding.Assessment, report AgentReport, usage llm.Usage, err error) {
 	report = AgentReport{Name: "planner", Kind: "planner"}
 	model := optsMetricsModel(opts)
+	effort := opts.stageEffort(opts.Effort, stagePlanner)
+	scaleBudget := opts.effectiveScaleBudget()
 	obs := opts.metrics.AgentObserver(AgentMeta{
 		Name:   "planner",
 		Kind:   "planner",
 		Model:  model,
-		Effort: opts.Effort,
+		Effort: effort,
 	})
 	logger, err := artifacts.Logger("planner")
 	if err != nil {
@@ -1215,14 +1309,14 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		return nil, nil, report, llm.Usage{}, err
 	}
 	defer release()
-	obs.SetModel(model, opts.Effort, false)
+	obs.SetModel(model, effort, false)
 	plannerEndpoint := opts.checkpointEndpoint()
 	liveWorker.SlotAcquired(plannerEndpoint, false)
 	resume, onCheckpoint := cp.agentHooks("planner", len(survey.Messages), plannerEndpoint)
 	cfg := agent.RunConfig{
 		Model:           opts.Model,
 		CheckpointModel: plannerEndpoint,
-		Effort:          opts.Effort,
+		Effort:          effort,
 		SessionID:       opts.sessionID,
 		System:          common.System,
 		Tools:           toolset,
@@ -1231,14 +1325,14 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		IdleTimeout:     opts.IdleTimeout,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
-		OnLiveEvent:     liveWorker.OnAgentEvent,
+		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
 		History:         survey.Messages,
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
-		Finish:          directionsFinishFor(opts.Experiments.ReasoningFirst, logger),
+		Finish:          directionsFinishForMax(opts.Experiments.ReasoningFirst, scaleBudget.MaxDirections, logger),
 	}
 	activeStart := time.Now()
-	res, runErr := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithOptions(opts.Input, common.changeHintsFor(opts.Input), opts.Language, opts.Experiments.ReasoningFirst)}})
+	res, runErr := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithOptionsAndMax(opts.Input, common.changeHintsFor(opts.Input), opts.Language, opts.Experiments.ReasoningFirst, scaleBudget.MaxDirections)}})
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
@@ -1250,7 +1344,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, nil, report, res.Usage, err
 	}
-	directions, assessment, err = decodeDirectionsPlan(res.Raw)
+	directions, assessment, err = decodeDirectionsPlanWithMax(res.Raw, scaleBudget.MaxDirections)
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true
@@ -1308,7 +1402,21 @@ func runDirectionReviewersWithCheckpoint(
 		liveCount++
 	}
 
-	wrapUp := newPeerWrapUpCoordinator(ctx, peerWrapUpConfig{Total: liveCount})
+	scaleBudget := opts.effectiveScaleBudget()
+	wrapUpCfg := peerWrapUpConfig{
+		Total: liveCount,
+	}
+	if opts.budgetTracker != nil && scaleBudget.SoftOutputTokenLimit > 0 {
+		wrapUpCfg.SoftOutputTokenBudget = scaleBudget.SoftOutputTokenLimit
+		wrapUpCfg.OutputTokens = opts.budgetTracker.OutputTokens
+	}
+	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil && opts.Timeout > 0 {
+		wrapUpCfg.RemainingTime = budget.remaining
+	}
+	wrapUp := newPeerWrapUpCoordinator(ctx, wrapUpCfg)
+	if wrapUp != nil && opts.budgetTracker != nil {
+		opts.budgetTracker.OnUpdate(wrapUp.NotifyBudget)
+	}
 	defer wrapUp.Close()
 
 	var wg sync.WaitGroup
@@ -1434,7 +1542,8 @@ func runDirectionReviewersWithCheckpoint(
 				gateRelease()
 			}
 			slot.report(&reports[i])
-			obs.SetModel(slotMetricsModel(slot), slot.Effort, slot.spilled)
+			effort := opts.stageEffort(slot.Effort, stageReviewer)
+			obs.SetModel(slotMetricsModel(slot), effort, slot.spilled)
 
 			wrapUp.MarkStarted(liveIdx)
 			defer wrapUp.MarkFinished(liveIdx)
@@ -1452,26 +1561,26 @@ func runDirectionReviewersWithCheckpoint(
 			cfg := agent.RunConfig{
 				Model:                 slot.Model,
 				CheckpointModel:       slot.Name,
-				Effort:                slot.Effort,
+				Effort:                effort,
 				SessionID:             opts.sessionID,
 				System:                common.System,
 				Tools:                 toolset,
 				Finish:                jsonFinish(findingsSchemaFor(opts.Experiments.ReasoningFirst), logger),
-				MaxTurns:              60,
+				MaxTurns:              scaleBudget.DirectionMaxTurns,
 				ContextWindow:         slot.ContextWindow,
 				SearchCheckpointAfter: searchCheckpointAfter,
 				WrapUpSignal:          wrapUp.Signal(liveIdx),
 				IdleTimeout:           slot.IdleTimeout,
 				Logger:                logger,
 				Observer:              agentObserverInterface(obs),
-				OnLiveEvent:           liveWorker.OnAgentEvent,
+				OnLiveEvent:           wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
 				History:               history,
 				Resume:                resume,
 				OnCheckpoint:          onCheckpoint,
 				OnFirstResponse:       gateRelease,
 			}
 			checklistsSection := snap.RenderDirectionSection(directions[k-1], reviewed)
-			initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithOptions(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst)}}
+			initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithBudget(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst, scaleBudget.DirectionMaxTurns)}}
 			activeStart := time.Now()
 			res, err := runAgent(ctx, slot.Client, cfg, initial)
 			activeEnd := time.Now()

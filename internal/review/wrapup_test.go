@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -87,5 +88,98 @@ func TestPeerWrapUpRespectsMinElapsedFloor(t *testing.T) {
 	case <-coord.Signal(1):
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("expected nudge after crossing MinElapsed floor")
+	}
+}
+
+func TestSoftOutputBudgetWrapUpNotifiesSingleAndMultipleWorkersOnce(t *testing.T) {
+	for _, total := range []int{1, 2} {
+		t.Run(strings.Repeat("w", total), func(t *testing.T) {
+			var tokens atomic.Int64
+			coord := newPeerWrapUpCoordinator(context.Background(), peerWrapUpConfig{
+				Total:                 total,
+				PollInterval:          10 * time.Millisecond,
+				SoftOutputTokenBudget: 1000,
+				SoftOutputFraction:    0.75,
+				OutputTokens:          func() int { return int(tokens.Load()) },
+			})
+			if coord == nil {
+				t.Fatalf("expected non-nil coordinator for total=%d with soft output budget", total)
+			}
+			defer coord.Close()
+			for i := 0; i < total; i++ {
+				coord.MarkStarted(i)
+			}
+
+			// Below 75% (749 < 750): must not fire.
+			tokens.Store(749)
+			coord.NotifyBudget()
+			for i := 0; i < total; i++ {
+				select {
+				case msg := <-coord.Signal(i):
+					t.Fatalf("worker %d nudged early at 749/1000: %q", i, msg)
+				case <-time.After(30 * time.Millisecond):
+				}
+			}
+
+			// At 75% (750 >= 750): all active workers get nudged once.
+			tokens.Store(750)
+			coord.NotifyBudget()
+			for i := 0; i < total; i++ {
+				select {
+				case msg := <-coord.Signal(i):
+					if !strings.Contains(msg, "output-token budget") {
+						t.Fatalf("worker %d unexpected message: %q", i, msg)
+					}
+				case <-time.After(500 * time.Millisecond):
+					t.Fatalf("worker %d did not receive soft output budget wrap-up", i)
+				}
+			}
+
+			// Must fire at most once per worker.
+			tokens.Store(950)
+			coord.NotifyBudget()
+			for i := 0; i < total; i++ {
+				select {
+				case msg := <-coord.Signal(i):
+					t.Fatalf("worker %d nudged twice: %q", i, msg)
+				case <-time.After(30 * time.Millisecond):
+				}
+			}
+		})
+	}
+}
+
+func TestSoftTimeBudgetWrapUpNotifiesAt75PercentElapsed(t *testing.T) {
+	var remMs atomic.Int64
+	remMs.Store(400) // 60% elapsed of 1000ms -> below 75% threshold
+	coord := newPeerWrapUpCoordinator(context.Background(), peerWrapUpConfig{
+		Total:            1,
+		PollInterval:     10 * time.Millisecond,
+		SoftTimeFraction: 0.75,
+		RemainingTime: func() (time.Duration, time.Duration, bool) {
+			return time.Duration(remMs.Load()) * time.Millisecond, time.Second, true
+		},
+	})
+	if coord == nil {
+		t.Fatal("expected non-nil coordinator with time budget")
+	}
+	defer coord.Close()
+	coord.MarkStarted(0)
+
+	select {
+	case msg := <-coord.Signal(0):
+		t.Fatalf("nudged too early at 60%% elapsed: %q", msg)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	remMs.Store(200) // 80% elapsed (>= 75% threshold)
+	coord.NotifyBudget()
+	select {
+	case msg := <-coord.Signal(0):
+		if !strings.Contains(msg, "time budget") {
+			t.Fatalf("unexpected time wrap-up message: %q", msg)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("worker did not receive soft time wrap-up signal")
 	}
 }
