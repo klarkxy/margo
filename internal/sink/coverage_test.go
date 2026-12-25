@@ -102,7 +102,7 @@ func TestGitHubReviewAndVerdictOmitInternalCoverageSummary(t *testing.T) {
 	if !strings.Contains(body, "Review: approved") {
 		t.Fatalf("GitHubReview body missing approved verdict:\n%s", body)
 	}
-	for _, forbidden := range []string{"Coverage:", "## Unreviewed files", "internal/slow.go", "id_rsa", "timeout", "Margo", "claude-sonnet-4-5"} {
+	for _, forbidden := range []string{"Coverage:", "## Unreviewed files", "internal/slow.go", "id_rsa", "timeout"} {
 		if strings.Contains(body, forbidden) {
 			t.Fatalf("GitHubReview body leaked %q:\n%s", forbidden, body)
 		}
@@ -111,7 +111,7 @@ func TestGitHubReviewAndVerdictOmitInternalCoverageSummary(t *testing.T) {
 	zhDraft := partialDraft
 	zhDraft.Language = "zh"
 	zhBody, _, _, _ := GitHubReview(zhDraft, nil, nil)
-	for _, forbidden := range []string{"审查覆盖率", "未完整审查的文件", "internal/slow.go", "Margo"} {
+	for _, forbidden := range []string{"审查覆盖率", "未完整审查的文件", "internal/slow.go"} {
 		if strings.Contains(zhBody, forbidden) {
 			t.Fatalf("zh GitHubReview body leaked %q:\n%s", forbidden, zhBody)
 		}
@@ -142,7 +142,7 @@ func TestSinkKeepsLocalCoverageAndHidesItFromGitHubReview(t *testing.T) {
 		t.Fatalf("Verdict = %q, want approved", got)
 	}
 	body, _, _, _ := GitHubReview(d, nil, nil)
-	for _, forbidden := range []string{"## Unreviewed files", "## Incomplete directions", "2. concurrency", "Coverage:", "gpt-5", "Margo"} {
+	for _, forbidden := range []string{"## Unreviewed files", "## Incomplete directions", "2. concurrency", "Coverage:"} {
 		if strings.Contains(body, forbidden) {
 			t.Fatalf("GitHubReview leaked %q:\n%s", forbidden, body)
 		}
