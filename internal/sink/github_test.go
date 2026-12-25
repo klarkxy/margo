@@ -663,6 +663,7 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	want := []string{
 		`<!-- margo {"head":"abcdef1234567890"} -->`,
 		"Review: changes-requested",
+		"Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-flash max) @ `abcdef1`",
 		"",
 		"> 这是 AI 生成的审查，可能存在错误，仅供参考。",
 		"",
@@ -676,10 +677,8 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 			t.Fatalf("line %d = %q want %q\nbody:\n%s", i, lines[i], line, body)
 		}
 	}
-	for _, forbidden := range []string{"Reviewer:", "Margo", "deepseek-flash", "max"} {
-		if strings.Contains(body, forbidden) {
-			t.Fatalf("body leaked %q:\n%s", forbidden, body)
-		}
+	if strings.Contains(body, "deepseek/") {
+		t.Fatalf("body leaked provider prefix:\n%s", body)
 	}
 
 	d = githubDraft("en")
@@ -688,11 +687,18 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	d.Excluded = nil
 	body, comments, _, _ := GitHubReview(d, nil, nil)
 	lines = strings.Split(body, "\n")
-	if lines[1] != "Review: needs-decision" {
+	if lines[1] != "Review: needs-decision" || lines[2] != "Reviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`" {
 		t.Fatalf("header lines:\n%s", strings.Join(lines[:5], "\n"))
 	}
 	if len(comments) != 1 {
 		t.Fatalf("low finding was not posted as a comment: %#v", comments)
+	}
+
+	d.Effort = "high"
+	body, _, _, _ = GitHubReview(d, nil, nil)
+	lines = strings.Split(body, "\n")
+	if lines[2] != "Reviewer: [Margo](https://github.com/klarkxy/margo) (effort high) @ `abcdef1`" {
+		t.Fatalf("effort-only header line:\n%s", strings.Join(lines[:5], "\n"))
 	}
 }
 
@@ -702,7 +708,7 @@ func TestGitHubReviewZeroFindingsHasApprovedBody(t *testing.T) {
 	if len(comments) != 0 || len(posted) != 0 || len(skipped) != 0 {
 		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
 	}
-	if !strings.Contains(body, "\nReview: approved\n\n> 这是 AI 生成的审查，可能存在错误，仅供参考。\n\n**0 条意见**") {
+	if !strings.Contains(body, "\nReview: approved\nReviewer: [Margo](https://github.com/klarkxy/margo) (model) @ `abcdef1`\n\n> 这是 AI 生成的审查，可能存在错误，仅供参考。\n\n**0 条意见**") {
 		t.Fatalf("body missing approved header:\n%s", body)
 	}
 	// Singular English finding and non-incremental resolved count.

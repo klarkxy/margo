@@ -7,16 +7,16 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func TestGitHubRenderOmitsModelAndMargoAttribution(t *testing.T) {
+func TestGitHubRenderModelDisplayDoubleSlashSelection(t *testing.T) {
 	d := store.Draft{
 		HeadSHA: "abcdef1234567890",
 		Model:   "//klarkxy/deepseek-v4.1-flash",
-		Effort:  "high",
 	}
 	body, _, _, _ := GitHubReview(d, nil, nil)
-	for _, forbidden := range []string{"Reviewer:", "Margo", "deepseek-v4.1-flash", "klarkxy", "effort"} {
-		if strings.Contains(body, forbidden) {
-			t.Fatalf("GitHubReview must not expose %q, got body:\n%s", forbidden, body)
-		}
+	if !strings.Contains(body, "Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-v4.1-flash) @ `abcdef1`") {
+		t.Fatalf("expected public model name without a vendor prefix, got body:\n%s", body)
+	}
+	if strings.Contains(body, "//klarkxy") {
+		t.Fatalf("GitHubReview must not expose vendor routing prefix, got body:\n%s", body)
 	}
 }
