@@ -42,8 +42,9 @@ func TestConservativeFilterSchemaOrdersAnalysisBeforeCommentIDs(t *testing.T) {
 	props := schema[propsIdx:]
 	aIdx := strings.Index(props, `"analysis":`)
 	cIdx := strings.Index(props, `"comment_ids":`)
-	if aIdx < 0 || cIdx < 0 || aIdx >= cIdx {
-		t.Fatalf("analysis must appear before comment_ids in properties (aIdx=%d, cIdx=%d)", aIdx, cIdx)
+	dIdx := strings.Index(props, `"downgrade_to_investigate":`)
+	if aIdx < 0 || cIdx < 0 || dIdx < 0 || aIdx >= cIdx || aIdx >= dIdx {
+		t.Fatalf("analysis must appear before comment_ids and downgrade_to_investigate in properties (aIdx=%d, cIdx=%d, dIdx=%d)", aIdx, cIdx, dIdx)
 	}
 
 	// Verify order in task prompt format example.
@@ -56,14 +57,19 @@ func TestConservativeFilterSchemaOrdersAnalysisBeforeCommentIDs(t *testing.T) {
 		t.Fatal("filter task missing json block")
 	}
 	block := task[jsonStart:]
-	if strings.Index(block, `"analysis"`) >= strings.Index(block, `"comment_ids"`) {
-		t.Fatalf("filter task JSON example must place analysis before comment_ids:\n%s", block)
+	if strings.Index(block, `"analysis"`) >= strings.Index(block, `"comment_ids"`) ||
+		strings.Index(block, `"analysis"`) >= strings.Index(block, `"downgrade_to_investigate"`) {
+		t.Fatalf("filter task JSON example must place analysis before comment_ids and downgrade_to_investigate:\n%s", block)
 	}
 
-	// Verify schema accepts valid payloads and rejects missing fields.
+	// Verify schema accepts valid payloads (with or without downgrade_to_investigate) and rejects missing fields.
 	valid := `{"analysis":[{"id":"f1","protected_category":"none","ground":"ground_a_absent_from_diff","reasoning":"absent"}],"comment_ids":["f1"]}`
 	if err := structured.Validate(json.RawMessage(valid), conservativeFilterSchema()); err != nil {
 		t.Fatalf("valid payload rejected: %v", err)
+	}
+	validDowngrade := `{"analysis":[{"id":"f1","protected_category":"none","ground":"downgrade_unverified_dependency_or_asset","reasoning":"did not inspect asset"},{"id":"f2","protected_category":"memory_safety","ground":"downgrade_pre_existing_untouched","reasoning":"pre-existing in untouched function"}],"comment_ids":[],"downgrade_to_investigate":["f1","f2"]}`
+	if err := structured.Validate(json.RawMessage(validDowngrade), conservativeFilterSchema()); err != nil {
+		t.Fatalf("valid downgrade payload rejected: %v", err)
 	}
 	missingAnalysis := `{"comment_ids":["f1"]}`
 	if err := structured.Validate(json.RawMessage(missingAnalysis), conservativeFilterSchema()); err == nil {
@@ -432,4 +438,197 @@ func TestConservativeFilterPropagatesCancellation(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected parent context.Canceled to propagate instead of fail-open success, got %v", err)
 	}
+}
+
+func TestApplyConservativeFilterDecisionDowngradeToInvestigate(t *testing.T) {
+	input := &source.ReviewInput{
+		Mode: source.ModeRange,
+		Diff: &diff.Set{Files: []*diff.File{
+			{
+				Path: "pkg/changed.go", Status: diff.StatusModified, Added: 2, Deleted: 1,
+				Hunks: []*diff.Hunk{
+					{
+						HeadStart: 10, HeadCount: 4,
+						Lines: []diff.Line{
+							{Kind: diff.LineContext, HeadLine: 10, Text: "func run() {"},
+							{Kind: diff.LineAdded, HeadLine: 11, Text: "    useWerkzeug()"},
+							{Kind: diff.LineAdded, HeadLine: 12, Text: "    loadAsset()"},
+							{Kind: diff.LineContext, HeadLine: 13, Text: "}"},
+						},
+					},
+					{
+						BaseStart: 20, BaseCount: 3, HeadStart: 20, HeadCount: 2,
+						Lines: []diff.Line{
+							{Kind: diff.LineContext, BaseLine: 20, HeadLine: 20, Text: "func deref(p *int) int {"},
+							{Kind: diff.LineRemoved, BaseLine: 21, Text: "    if p == nil { return 0 }"},
+							{Kind: diff.LineContext, BaseLine: 22, HeadLine: 21, Text: "    return *p"},
+						},
+					},
+				},
+			},
+		}},
+	}
+	findings := []finding.Finding{
+		{ID: "dep-fp", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "pkg/changed.go", StartLine: 11, EndLine: 11, Title: "Werkzeug 0.7 rejects header option", Scenario: "assumes dependency internals"},
+		{ID: "asset-fp", Kind: finding.KindSecurity, Severity: finding.SeverityWarning, Path: "pkg/changed.go", StartLine: 12, EndLine: 12, Title: "syntaxes.bin missing rule", Scenario: "assumes binary asset contents"},
+		{ID: "pre-untouched", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "pkg/untouched.go", StartLine: 50, EndLine: 52, Title: "Pre-existing nil pointer dereference in legacy helper", Scenario: "untouched file"},
+		{ID: "pre-same-file-outside-hunk", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "pkg/changed.go", StartLine: 100, EndLine: 105, Title: "Pre-existing bug in untouched function", Scenario: "outside all diff hunks"},
+		{ID: "pre-actually-added", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "pkg/changed.go", StartLine: 11, EndLine: 11, Title: "Added line bug mislabeled pre-existing", Scenario: "directly added in diff"},
+		{ID: "del-context-regression", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "pkg/changed.go", StartLine: 21, EndLine: 21, Title: "Removed nil guard exposes dereference", Scenario: "context line inside deletion hunk"},
+		{ID: "caller-evidence-in-hunk", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "pkg/caller.go", StartLine: 5, EndLine: 5, Title: "Caller passes nil to deref", Scenario: "deletion hunk removed nil guard", Evidence: []finding.Ref{{Path: "pkg/changed.go", StartLine: 21, EndLine: 21, Note: "guard removed above return *p"}}},
+		{ID: "bad-ground", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "pkg/changed.go", StartLine: 12, EndLine: 12, Title: "Keep ground cannot downgrade", Scenario: "borderline"},
+		{ID: "protected-remove-and-downgrade", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "pkg/changed.go", StartLine: 11, EndLine: 11, Title: "Data race on shared map", Scenario: "concurrent write"},
+	}
+	decision := ConservativeFilterDecision{
+		Analysis: []FilterAnalysisEntry{
+			{ID: "dep-fp", ProtectedCategory: ProtectedNone, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "Claim speculates about Werkzeug internals without reading source."},
+			{ID: "asset-fp", ProtectedCategory: ProtectedNone, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "Binary asset syntaxes.bin was never inspected."},
+			{ID: "pre-untouched", ProtectedCategory: ProtectedMemorySafety, Ground: GroundPreExistingUntouched, Reasoning: "pkg/untouched.go was not modified or exposed by this diff."},
+			{ID: "pre-same-file-outside-hunk", ProtectedCategory: ProtectedNone, Ground: GroundPreExistingUntouched, Reasoning: "Function at lines 100-105 is untouched and outside all diff hunks."},
+			{ID: "pre-actually-added", ProtectedCategory: ProtectedNone, Ground: GroundPreExistingUntouched, Reasoning: "Model wrongly called added line pre-existing."},
+			{ID: "del-context-regression", ProtectedCategory: ProtectedMemorySafety, Ground: GroundPreExistingUntouched, Reasoning: "Model wrongly called context line in deletion hunk pre-existing."},
+			{ID: "caller-evidence-in-hunk", ProtectedCategory: ProtectedMemorySafety, Ground: GroundPreExistingUntouched, Reasoning: "Model missed evidence overlapping deletion hunk."},
+			{ID: "bad-ground", ProtectedCategory: ProtectedNone, Ground: GroundKeep, Reasoning: "Not a downgrade ground."},
+			{ID: "protected-remove-and-downgrade", ProtectedCategory: ProtectedConcurrency, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "Contradictory remove + downgrade on protected category."},
+		},
+		CommentIDs:             []string{"protected-remove-and-downgrade"},
+		DowngradeToInvestigate: []string{"dep-fp", "asset-fp", "pre-untouched", "pre-same-file-outside-hunk", "pre-actually-added", "del-context-regression", "caller-evidence-in-hunk", "bad-ground", "protected-remove-and-downgrade"},
+	}
+
+	kept, rep := applyConservativeFilterDecisionWithContext(findings, decision, input, true, nil)
+	if len(kept) != len(findings) {
+		t.Fatalf("downgrade must never delete findings: got %d kept, want %d", len(kept), len(findings))
+	}
+	if len(rep.Removed) != 0 {
+		t.Fatalf("expected 0 removed, got %+v", rep.Removed)
+	}
+	if len(rep.Vetoed) != 1 || rep.Vetoed[0].ID != "protected-remove-and-downgrade" {
+		t.Fatalf("expected protected removal vetoed, got %+v", rep.Vetoed)
+	}
+	if len(rep.Downgraded) != 4 {
+		t.Fatalf("expected 4 downgraded findings, got %d: %+v", len(rep.Downgraded), rep.Downgraded)
+	}
+	byID := map[string]finding.Finding{}
+	for _, f := range kept {
+		byID[f.ID] = f
+	}
+	for _, id := range []string{"dep-fp", "asset-fp", "pre-untouched", "pre-same-file-outside-hunk"} {
+		if byID[id].Kind != finding.KindInvestigate {
+			t.Errorf("expected %q downgraded to investigate, got %q", id, byID[id].Kind)
+		}
+	}
+	for _, id := range []string{"pre-actually-added", "del-context-regression", "caller-evidence-in-hunk", "bad-ground", "protected-remove-and-downgrade"} {
+		if byID[id].Kind == finding.KindInvestigate {
+			t.Errorf("expected %q NOT downgraded, got investigate", id)
+		}
+	}
+}
+
+func TestEffectiveFilterEffortCapsHighToLow(t *testing.T) {
+	cases := []struct {
+		slotEffort string
+		want       string
+	}{
+		{"", ""},
+		{"high", "low"},
+		{"xhigh", "low"},
+		{"medium", "low"},
+		{"low", "low"},
+		{"minimal", "minimal"},
+		{"none", "none"},
+	}
+	for _, tc := range cases {
+		if got := effectiveFilterEffort(tc.slotEffort); got != tc.want {
+			t.Errorf("effectiveFilterEffort(%q) = %q, want %q", tc.slotEffort, got, tc.want)
+		}
+	}
+}
+
+func TestConservativeFilterZeroLLMNoopWhenEligibleCountZeroAndLowEffortWhenActive(t *testing.T) {
+	input := testInput()
+	input.RepoDir = t.TempDir()
+	input.MainDir = input.RepoDir
+	if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	plannerJSON := `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"directions":[{"name":"check","focus":"x.go","questions":["ok?"]}]}`
+
+	t.Run("zero-LLM no-op when only investigate findings exist", func(t *testing.T) {
+		reviewerJSON := `{"findings":[{"kind":"investigate","severity":"info","path":"x.go","start_line":1,"end_line":1,"title":"Confirm intent","scenario":"unknown","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`
+		calls := 0
+		stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+			calls++
+			if req.ToolChoice == llm.ToolChoiceNone {
+				t.Fatal("filter must be zero-LLM no-op when eligibleCount == 0")
+			}
+			task := req.Messages[len(req.Messages)-1].Parts[len(req.Messages[len(req.Messages)-1].Parts)-1].Text
+			switch {
+			case strings.Contains(task, "plan the review"):
+				return terminalEvents("", plannerJSON)
+			case strings.Contains(task, "review direction"):
+				return terminalEvents("", reviewerJSON)
+			default:
+				return terminalEvents("", "survey summary")
+			}
+		}}
+		res, err := Run(t.Context(), Options{
+			Input:       input,
+			Plan:        "survey",
+			Client:      stream,
+			Model:       "fake",
+			Effort:      "high",
+			Experiments: Experiments{ConservativeFilter: true},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if calls != 3 {
+			t.Fatalf("expected 3 LLM calls (no filter LLM call), got %d", calls)
+		}
+		if res.FilterReport == nil || !res.FilterReport.Enabled || res.FilterReport.EvaluatedCount != 0 || len(res.FilterReport.SkippedInvestigate) != 1 {
+			t.Fatalf("unexpected FilterReport: %+v", res.FilterReport)
+		}
+	})
+
+	t.Run("runs at low effort when review runs at high effort and downgrades", func(t *testing.T) {
+		reviewerJSON := `{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"Unverified dependency claim","scenario":"speculates about third-party library","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`
+		bugID := finding.Fingerprint(finding.KindBug, "x.go", "Unverified dependency claim")
+		var filterEffort string
+		stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+			if req.ToolChoice == llm.ToolChoiceNone {
+				filterEffort = req.Effort
+				return terminalEvents("", `{"analysis":[{"id":"`+bugID+`","protected_category":"none","ground":"downgrade_unverified_dependency_or_asset","reasoning":"Dependency internals were not read."}],"comment_ids":[],"downgrade_to_investigate":["`+bugID+`"]}`)
+			}
+			task := req.Messages[len(req.Messages)-1].Parts[len(req.Messages[len(req.Messages)-1].Parts)-1].Text
+			switch {
+			case strings.Contains(task, "plan the review"):
+				return terminalEvents("", plannerJSON)
+			case strings.Contains(task, "review direction"):
+				return terminalEvents("", reviewerJSON)
+			default:
+				return terminalEvents("", "survey summary")
+			}
+		}}
+		res, err := Run(t.Context(), Options{
+			Input:       input,
+			Plan:        "survey",
+			Client:      stream,
+			Model:       "fake",
+			Effort:      "high",
+			Experiments: Experiments{ConservativeFilter: true},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if filterEffort != "low" {
+			t.Fatalf("expected filter effort capped to low, got %q", filterEffort)
+		}
+		if len(res.Findings) != 1 || res.Findings[0].Kind != finding.KindInvestigate {
+			t.Fatalf("expected finding downgraded to investigate, got %+v", res.Findings)
+		}
+		if res.FilterReport == nil || len(res.FilterReport.Downgraded) != 1 || res.FilterReport.Downgraded[0].Ground != GroundUnverifiedDependencyOrAsset {
+			t.Fatalf("unexpected FilterReport: %+v", res.FilterReport)
+		}
+	})
 }
