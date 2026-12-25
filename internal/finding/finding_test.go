@@ -562,3 +562,30 @@ func TestDedupeOverlappingFindingsDeduplicatesSharedEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestCloneFindingClearsTransientFields(t *testing.T) {
+	orig := Finding{
+		ID:           "f1",
+		Kind:         KindBug,
+		Severity:     SeverityError,
+		Path:         "a.go",
+		StartLine:    10,
+		EndLine:      14,
+		ExistingCode: "cfg := load()",
+		Title:        "Load fails on nil",
+		Evidence:     []Ref{{Path: "a.go", StartLine: 10, EndLine: 12, Note: "orig"}},
+		rawStartLine: 9,
+		mergedCodes:  []string{"use(cfg.Field)"},
+	}
+	cloned := CloneFinding(orig)
+	if cloned.rawStartLine != 0 {
+		t.Fatalf("rawStartLine = %d, want 0", cloned.rawStartLine)
+	}
+	if cloned.mergedCodes != nil {
+		t.Fatalf("mergedCodes = %#v, want nil", cloned.mergedCodes)
+	}
+	cloned.Evidence[0].Note = "mutated"
+	if orig.Evidence[0].Note != "orig" {
+		t.Fatalf("mutating cloned Evidence affected original: %q", orig.Evidence[0].Note)
+	}
+}

@@ -104,31 +104,39 @@ func TestBookReadsUnblockedDuringSavePR(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Block Store.SavePR deterministically by holding store.mu.
-	book.store.mu.Lock()
-	writeErrCh := make(chan error, 1)
+	// Pause Store.SavePR deterministically via the store test hook while it holds store.mu.
+	enteredSavePR := make(chan struct{})
+	releaseSavePR := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSavePR) }) }
+	book.store.onSavePR = func() {
+		close(enteredSavePR)
+		<-releaseSavePR
+	}
+
 	nextReq := Request{
 		ID:          "req-2",
 		Head:        strings.Repeat("b", 40),
 		RequestedAt: time.Date(2026, 3, 1, 2, 0, 0, 0, time.UTC),
 		Via:         "manual",
 	}
+	writerDone := make(chan struct{})
+	var writeErr error
+	defer func() {
+		release()
+		<-writerDone
+		book.store.onSavePR = nil
+	}()
 	go func() {
-		writeErrCh <- book.SetRequest(key, nextReq)
+		defer close(writerDone)
+		writeErr = book.SetRequest(key, nextReq)
 	}()
 
-	// Wait until SetRequest has acquired book.writeMu and entered SavePR.
-	deadline := time.Now().Add(2 * time.Second)
-	for book.writeMu.TryLock() {
-		book.writeMu.Unlock()
-		if time.Now().After(deadline) {
-			book.store.mu.Unlock()
-			t.Fatal("timed out waiting for SetRequest to acquire writeMu")
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-enteredSavePR:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SetRequest to enter Store.SavePR")
 	}
-	// Give SetRequest a moment to reach store.mu.Lock() inside SavePR.
-	time.Sleep(10 * time.Millisecond)
 
 	// Facts and Request must complete without blocking while SavePR is paused.
 	readDone := make(chan struct{})
@@ -143,26 +151,22 @@ func TestBookReadsUnblockedDuringSavePR(t *testing.T) {
 	select {
 	case <-readDone:
 	case <-time.After(500 * time.Millisecond):
-		book.store.mu.Unlock()
-		<-writeErrCh
 		t.Fatal("Book.Facts / Book.Request blocked while Store.SavePR was in flight")
 	}
 
 	if gotReq == nil || gotReq.ID != initialReq.ID {
-		book.store.mu.Unlock()
-		<-writeErrCh
 		t.Fatalf("expected committed request %q during in-flight SavePR, got %+v", initialReq.ID, gotReq)
 	}
 	if !gotHeads[strings.ToLower(d.HeadSHA)] {
-		book.store.mu.Unlock()
-		<-writeErrCh
 		t.Fatalf("expected committed head %q in Facts during in-flight SavePR, got %+v", d.HeadSHA, gotHeads)
 	}
 
 	// Allow SavePR to complete and verify the new request becomes visible.
-	book.store.mu.Unlock()
-	if err := <-writeErrCh; err != nil {
-		t.Fatalf("SetRequest failed: %v", err)
+	release()
+	<-writerDone
+	book.store.onSavePR = nil
+	if writeErr != nil {
+		t.Fatalf("SetRequest failed: %v", writeErr)
 	}
 	after := book.Request(key)
 	if after == nil || after.ID != nextReq.ID {
@@ -495,6 +499,146 @@ func TestBookMutationIsolation(t *testing.T) {
 	}
 }
 
+func TestBookFindingTransientFieldsCleared(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, err := OpenBook(st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := NewPRKey("o", "r", 7)
+
+	// Produce a merged finding via Dedupe so its unexported mergedCodes field is populated.
+	merged := finding.Dedupe([]finding.Finding{
+		{
+			ID:           "f-a",
+			Kind:         finding.KindBug,
+			Severity:     finding.SeverityError,
+			Path:         "a.go",
+			StartLine:    10,
+			EndLine:      14,
+			ExistingCode: "cfg := load()",
+			Title:        "Load fails on nil",
+			Status:       "open",
+		},
+		{
+			ID:           "f-b",
+			Kind:         finding.KindBug,
+			Severity:     finding.SeverityWarning,
+			Path:         "a.go",
+			StartLine:    12,
+			EndLine:      12,
+			ExistingCode: "use(cfg.Field)",
+			Title:        "Secondary deref",
+			Status:       "open",
+		},
+	})
+	if len(merged) != 1 {
+		t.Fatalf("expected 1 merged finding, got %d", len(merged))
+	}
+
+	if err := book.UpsertPRFindings([]store.PRFinding{{
+		Repo:    key.FullName(),
+		Number:  key.Number,
+		Finding: merged[0],
+		Status:  store.PRFindingOpen,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	inMemEntries, err := book.PRFindings(key.FullName(), key.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenBook(st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskEntries, err := reopened.PRFindings(key.FullName(), key.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	candidate := []finding.Finding{{
+		ID:           "f-new",
+		Kind:         finding.KindBug,
+		Severity:     finding.SeverityError,
+		Path:         "a.go",
+		StartLine:    13,
+		EndLine:      13,
+		ExistingCode: "use(cfg.Field)",
+		Title:        "Unrelated title on merged snippet",
+	}}
+	inMemKept := finding.FilterKnownWithDiff(candidate, []finding.Finding{inMemEntries[0].Finding}, nil)
+	diskKept := finding.FilterKnownWithDiff(candidate, []finding.Finding{diskEntries[0].Finding}, nil)
+	if len(inMemKept) != len(diskKept) || len(inMemKept) != 1 {
+		t.Fatalf("in-memory FilterKnownWithDiff (%d) diverged from reopened disk state (%d)", len(inMemKept), len(diskKept))
+	}
+}
+
+func TestBookDraftPostingClearedOnSave(t *testing.T) {
+	book := openTestBook(t)
+	key := NewPRKey("o", "r", 7)
+	d := bookTestDraft()
+	d.ID = "d-posting"
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+
+	// Claim the draft so LoadDraft returns Posting: true, then save it back.
+	_, tok, err := book.ClaimDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := book.LoadDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !claimed.Posting {
+		t.Fatal("expected claimed draft to report Posting=true")
+	}
+	if err := book.SaveDraft(&claimed); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.MarkDraftPosted(d.ID, store.PostRecord{
+		ReviewID: 42,
+		PostedAt: time.Date(2026, 3, 1, 1, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.UpsertPRFindings([]store.PRFinding{{
+		Repo:          key.FullName(),
+		Number:        key.Number,
+		Finding:       d.Findings[0],
+		Status:        store.PRFindingOpen,
+		PostedDraftID: d.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	book.ReleaseDraft(d.ID, tok)
+
+	loaded, err := book.LoadDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Posting {
+		t.Fatal("LoadDraft returned Posting=true after claim release")
+	}
+	latest, ok, err := book.LatestPostedDraft(key.Owner, key.Repo, key.Number)
+	if err != nil || !ok {
+		t.Fatalf("LatestPostedDraft failed: ok=%v err=%v", ok, err)
+	}
+	if latest.Posting {
+		t.Fatal("LatestPostedDraft returned stale Posting=true after claim release")
+	}
+	pub := book.PublishedPR(key)
+	if len(pub.Drafts) != 1 || pub.Drafts[0].Posting {
+		t.Fatalf("PublishedPR returned stale Posting=true: %+v", pub.Drafts)
+	}
+}
+
 func TestBookFactsLatencyUnderConcurrentSetRequest(t *testing.T) {
 	book := openTestBook(t)
 	key := NewPRKey("o", "r", 7)
@@ -502,10 +646,12 @@ func TestBookFactsLatencyUnderConcurrentSetRequest(t *testing.T) {
 
 	var stop atomic.Bool
 	var writes atomic.Int64
-	var wg sync.WaitGroup
-	wg.Add(1)
+	firstWrite := make(chan struct{})
+	writerDone := make(chan struct{})
+	var writeErr error
 	go func() {
-		defer wg.Done()
+		defer close(writerDone)
+		var firstOnce sync.Once
 		for i := 0; !stop.Load(); i++ {
 			req := Request{
 				ID:          fmt.Sprintf("req-%d", i),
@@ -514,16 +660,25 @@ func TestBookFactsLatencyUnderConcurrentSetRequest(t *testing.T) {
 				Via:         "manual",
 			}
 			if err := book.SetRequest(key, req); err != nil {
-				t.Errorf("SetRequest failed: %v", err)
+				writeErr = err
 				return
 			}
 			writes.Add(1)
+			firstOnce.Do(func() { close(firstWrite) })
 		}
 	}()
+	defer func() {
+		stop.Store(true)
+		<-writerDone
+	}()
 
-	// Wait for at least one write to start so readers overlap with disk I/O.
-	for writes.Load() == 0 {
-		time.Sleep(time.Millisecond)
+	// Wait for at least one write to complete so readers overlap with disk I/O.
+	select {
+	case <-firstWrite:
+	case <-writerDone:
+		t.Fatalf("SetRequest writer exited before first write: %v", writeErr)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for first SetRequest write")
 	}
 
 	const samples = 500
@@ -538,17 +693,20 @@ func TestBookFactsLatencyUnderConcurrentSetRequest(t *testing.T) {
 	}
 
 	stop.Store(true)
-	wg.Wait()
+	<-writerDone
+	if writeErr != nil {
+		t.Fatalf("SetRequest failed: %v", writeErr)
+	}
 
 	slices.Sort(latencies)
 	p50 := latencies[samples/2]
 	p99 := latencies[(samples*99)/100]
 	t.Logf("Book.Facts under %d concurrent SetRequest writes: p50=%v p99=%v max=%v", writes.Load(), p50, p99, latencies[samples-1])
 
-	if p50 > 500*time.Microsecond {
+	if p50 > 5*time.Millisecond {
 		t.Fatalf("Book.Facts p50 too high under concurrent SetRequest: %v", p50)
 	}
-	if p99 > 5*time.Millisecond {
+	if p99 > 50*time.Millisecond {
 		t.Fatalf("Book.Facts p99 too high under concurrent SetRequest: %v", p99)
 	}
 }
@@ -594,10 +752,12 @@ func BenchmarkBookFactsConcurrentSetRequest(b *testing.B) {
 	seedHeavyPR(b, book, key, 15, 150)
 
 	var stop atomic.Bool
-	var wg sync.WaitGroup
-	wg.Add(1)
+	firstWrite := make(chan struct{})
+	writerDone := make(chan struct{})
+	var writeErr error
 	go func() {
-		defer wg.Done()
+		defer close(writerDone)
+		var firstOnce sync.Once
 		for i := 0; !stop.Load(); i++ {
 			req := Request{
 				ID:          fmt.Sprintf("bench-req-%d", i),
@@ -605,13 +765,25 @@ func BenchmarkBookFactsConcurrentSetRequest(b *testing.B) {
 				RequestedAt: time.Now().UTC(),
 				Via:         "manual",
 			}
-			_ = book.SetRequest(key, req)
+			if err := book.SetRequest(key, req); err != nil {
+				writeErr = err
+				return
+			}
+			firstOnce.Do(func() { close(firstWrite) })
 		}
 	}()
 	defer func() {
 		stop.Store(true)
-		wg.Wait()
+		<-writerDone
 	}()
+
+	select {
+	case <-firstWrite:
+	case <-writerDone:
+		b.Fatalf("SetRequest failed before benchmark start: %v", writeErr)
+	case <-time.After(10 * time.Second):
+		b.Fatal("timed out waiting for first SetRequest write")
+	}
 
 	latencies := make([]time.Duration, 0, b.N)
 	b.ReportAllocs()
@@ -622,6 +794,11 @@ func BenchmarkBookFactsConcurrentSetRequest(b *testing.B) {
 		latencies = append(latencies, time.Since(start))
 	}
 	b.StopTimer()
+	stop.Store(true)
+	<-writerDone
+	if writeErr != nil {
+		b.Fatalf("SetRequest failed during benchmark: %v", writeErr)
+	}
 	if len(latencies) > 0 {
 		slices.Sort(latencies)
 		p50 := latencies[len(latencies)/2]

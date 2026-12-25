@@ -68,8 +68,7 @@ func OpenBook(s *Store, now func() time.Time) (*Book, error) {
 }
 
 func cloneFinding(f finding.Finding) finding.Finding {
-	f.Evidence = slices.Clone(f.Evidence)
-	return f
+	return finding.CloneFinding(f)
 }
 
 func clonePRFinding(p store.PRFinding) store.PRFinding {
@@ -141,6 +140,7 @@ func cloneDraft(d store.Draft) store.Draft {
 	d.RetryDrops = slices.Clone(d.RetryDrops)
 	d.Rechecks = slices.Clone(d.Rechecks)
 	d.PendingRechecks = slices.Clone(d.PendingRechecks)
+	d.Posting = false
 	d.InlineMinSeverity = ""
 	return d
 }
@@ -308,8 +308,10 @@ func (t *bookTx) commit() error {
 }
 
 // commitWith persists all dirty PR documents while holding only b.writeMu,
-// then acquires b.mu.Lock() to publish each saved document and run apply
-// atomically with the final document swap.
+// then acquires b.mu.Lock() once to publish all saved documents and run apply
+// atomically. If a multi-PR batch fails mid-way, any PRs already persisted to
+// disk are still published to keep memory consistent with disk, apply is
+// skipped, and the save error is returned.
 func (t *bookTx) commitWith(apply func()) error {
 	keys := make([]PRKey, 0, len(t.docs))
 	for key := range t.docs {
@@ -331,21 +333,29 @@ func (t *bookTx) commitWith(apply func()) error {
 		}
 		return nil
 	}
-	for i, key := range keys {
-		doc := t.docs[key]
-		if err := t.book.store.SavePR(*doc); err != nil {
-			return err
+	nSaved := 0
+	var saveErr error
+	for _, key := range keys {
+		if err := t.book.store.SavePR(*t.docs[key]); err != nil {
+			saveErr = err
+			break
 		}
+		nSaved++
+	}
+	if nSaved > 0 {
 		t.book.mu.Lock()
-		t.book.draftIndex.replaceDocument(t.book.docs[key], doc)
-		t.book.docs[key] = doc
-		t.book.version++
-		if i == len(keys)-1 && apply != nil {
+		for _, key := range keys[:nSaved] {
+			doc := t.docs[key]
+			t.book.draftIndex.replaceDocument(t.book.docs[key], doc)
+			t.book.docs[key] = doc
+			t.book.version++
+		}
+		if saveErr == nil && apply != nil {
 			apply()
 		}
 		t.book.mu.Unlock()
 	}
-	return nil
+	return saveErr
 }
 
 func sortDocDrafts(doc *PRDoc) {
