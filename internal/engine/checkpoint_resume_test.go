@@ -262,8 +262,10 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 	watcher := newFakeWatcher()
 	pub := newFakePublisher()
 
+	disableFilter := false
 	cfg := store.DefaultConfig()
 	cfg.Concurrency = 1
+	cfg.ConservativeFilter = &disableFilter
 	cfg.Model = "up/m1"
 	cfg.Plan = "survey"
 	cfg.Providers = []store.ProviderConfig{
