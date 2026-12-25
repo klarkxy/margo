@@ -407,32 +407,32 @@ type FSConfig struct {
 }
 
 type Config struct {
-	FS                FSConfig                 `json:"fs,omitzero"`
-	Model             string                   `json:"model"`
-	Effort            string                   `json:"effort"`
-	Language          string                   `json:"language"`
-	Concurrency       int                      `json:"concurrency"`
-	WorkerConcurrency int                      `json:"worker_concurrency,omitempty"`
-	Plan              string                   `json:"plan"`
-	ProcessPriority   string                   `json:"process_priority,omitempty"`
-	Intensity         string                   `json:"intensity,omitempty"`
-	IdleTimeout       string                   `json:"idle_timeout,omitempty"`
-	Timeout           string                   `json:"timeout,omitempty"`
+	FS                 FSConfig                 `json:"fs,omitzero"`
+	Model              string                   `json:"model"`
+	Effort             string                   `json:"effort"`
+	Language           string                   `json:"language"`
+	Concurrency        int                      `json:"concurrency"`
+	WorkerConcurrency  int                      `json:"worker_concurrency,omitempty"`
+	Plan               string                   `json:"plan"`
+	ProcessPriority    string                   `json:"process_priority,omitempty"`
+	Intensity          string                   `json:"intensity,omitempty"`
+	IdleTimeout        string                   `json:"idle_timeout,omitempty"`
+	Timeout            string                   `json:"timeout,omitempty"`
 	MaxLines           int                      `json:"max_lines,omitempty"`
 	InlineMinSeverity  string                   `json:"inline_min_severity,omitempty"`
 	ConservativeFilter *bool                    `json:"conservative_filter,omitempty"`
 	GeneratedGlobs     []string                 `json:"generated_globs,omitempty"`
-	Models            map[string]ModelSettings `json:"models,omitempty"`
-	Pools             map[string]PoolConfig    `json:"pools,omitempty"`
-	Providers         []ProviderConfig         `json:"providers,omitempty"`
-	AllowLocalMagpie  bool                     `json:"allow_local_magpie,omitempty"`
-	Routes            []RouteConfig            `json:"routes,omitempty"`
-	Repos             []RepoConfig             `json:"repos,omitempty"`
-	People            []PersonConfig           `json:"people,omitempty"`
-	Watch             WatchConfig              `json:"watch,omitempty"`
-	Logs              LogsConfig               `json:"logs,omitempty"`
-	Labels            LabelsConfig             `json:"labels,omitempty"`
-	GitHub            GitHubConfig             `json:"github,omitempty"`
+	Models             map[string]ModelSettings `json:"models,omitempty"`
+	Pools              map[string]PoolConfig    `json:"pools,omitempty"`
+	Providers          []ProviderConfig         `json:"providers,omitempty"`
+	AllowLocalMagpie   bool                     `json:"allow_local_magpie,omitempty"`
+	Routes             []RouteConfig            `json:"routes,omitempty"`
+	Repos              []RepoConfig             `json:"repos,omitempty"`
+	People             []PersonConfig           `json:"people,omitempty"`
+	Watch              WatchConfig              `json:"watch,omitempty"`
+	Logs               LogsConfig               `json:"logs,omitempty"`
+	Labels             LabelsConfig             `json:"labels,omitempty"`
+	GitHub             GitHubConfig             `json:"github,omitempty"`
 }
 
 func (c Config) FollowUpEnabled() bool {

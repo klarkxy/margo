@@ -14,11 +14,11 @@ const (
 )
 
 var (
-	backtickCodeRe  = regexp.MustCompile("`([^`\r\n]{2,80})`")
+	backtickCodeRe   = regexp.MustCompile("`([^`\r\n]{2,80})`")
 	qualifiedIdentRe = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b`)
-	snakeIdentRe    = regexp.MustCompile(`\b[a-zA-Z][a-zA-Z0-9]*_[a-zA-Z0-9_]+\b`)
-	camelIdentRe    = regexp.MustCompile(`\b(?:[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)\b`)
-	asciiWordRe     = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_]{2,}`)
+	snakeIdentRe     = regexp.MustCompile(`\b[a-zA-Z][a-zA-Z0-9]*_[a-zA-Z0-9_]+\b`)
+	camelIdentRe     = regexp.MustCompile(`\b(?:[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)\b`)
+	asciiWordRe      = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_]{2,}`)
 )
 
 var genericSymbolStopwords = map[string]bool{

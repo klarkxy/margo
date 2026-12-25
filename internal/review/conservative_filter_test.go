@@ -445,16 +445,26 @@ func TestApplyConservativeFilterDecisionDowngradeToInvestigate(t *testing.T) {
 		Mode: source.ModeRange,
 		Diff: &diff.Set{Files: []*diff.File{
 			{
-				Path: "pkg/changed.go", Status: diff.StatusModified, Added: 2,
-				Hunks: []*diff.Hunk{{
-					HeadStart: 10, HeadCount: 4,
-					Lines: []diff.Line{
-						{Kind: diff.LineContext, HeadLine: 10, Text: "func run() {"},
-						{Kind: diff.LineAdded, HeadLine: 11, Text: "    useWerkzeug()"},
-						{Kind: diff.LineAdded, HeadLine: 12, Text: "    loadAsset()"},
-						{Kind: diff.LineContext, HeadLine: 13, Text: "}"},
+				Path: "pkg/changed.go", Status: diff.StatusModified, Added: 2, Deleted: 1,
+				Hunks: []*diff.Hunk{
+					{
+						HeadStart: 10, HeadCount: 4,
+						Lines: []diff.Line{
+							{Kind: diff.LineContext, HeadLine: 10, Text: "func run() {"},
+							{Kind: diff.LineAdded, HeadLine: 11, Text: "    useWerkzeug()"},
+							{Kind: diff.LineAdded, HeadLine: 12, Text: "    loadAsset()"},
+							{Kind: diff.LineContext, HeadLine: 13, Text: "}"},
+						},
 					},
-				}},
+					{
+						BaseStart: 20, BaseCount: 3, HeadStart: 20, HeadCount: 2,
+						Lines: []diff.Line{
+							{Kind: diff.LineContext, BaseLine: 20, HeadLine: 20, Text: "func deref(p *int) int {"},
+							{Kind: diff.LineRemoved, BaseLine: 21, Text: "    if p == nil { return 0 }"},
+							{Kind: diff.LineContext, BaseLine: 22, HeadLine: 21, Text: "    return *p"},
+						},
+					},
+				},
 			},
 		}},
 	}
@@ -462,7 +472,10 @@ func TestApplyConservativeFilterDecisionDowngradeToInvestigate(t *testing.T) {
 		{ID: "dep-fp", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "pkg/changed.go", StartLine: 11, EndLine: 11, Title: "Werkzeug 0.7 rejects header option", Scenario: "assumes dependency internals"},
 		{ID: "asset-fp", Kind: finding.KindSecurity, Severity: finding.SeverityWarning, Path: "pkg/changed.go", StartLine: 12, EndLine: 12, Title: "syntaxes.bin missing rule", Scenario: "assumes binary asset contents"},
 		{ID: "pre-untouched", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "pkg/untouched.go", StartLine: 50, EndLine: 52, Title: "Pre-existing nil pointer dereference in legacy helper", Scenario: "untouched file"},
+		{ID: "pre-same-file-outside-hunk", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "pkg/changed.go", StartLine: 100, EndLine: 105, Title: "Pre-existing bug in untouched function", Scenario: "outside all diff hunks"},
 		{ID: "pre-actually-added", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "pkg/changed.go", StartLine: 11, EndLine: 11, Title: "Added line bug mislabeled pre-existing", Scenario: "directly added in diff"},
+		{ID: "del-context-regression", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "pkg/changed.go", StartLine: 21, EndLine: 21, Title: "Removed nil guard exposes dereference", Scenario: "context line inside deletion hunk"},
+		{ID: "caller-evidence-in-hunk", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "pkg/caller.go", StartLine: 5, EndLine: 5, Title: "Caller passes nil to deref", Scenario: "deletion hunk removed nil guard", Evidence: []finding.Ref{{Path: "pkg/changed.go", StartLine: 21, EndLine: 21, Note: "guard removed above return *p"}}},
 		{ID: "bad-ground", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "pkg/changed.go", StartLine: 12, EndLine: 12, Title: "Keep ground cannot downgrade", Scenario: "borderline"},
 		{ID: "protected-remove-and-downgrade", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "pkg/changed.go", StartLine: 11, EndLine: 11, Title: "Data race on shared map", Scenario: "concurrent write"},
 	}
@@ -471,12 +484,15 @@ func TestApplyConservativeFilterDecisionDowngradeToInvestigate(t *testing.T) {
 			{ID: "dep-fp", ProtectedCategory: ProtectedNone, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "Claim speculates about Werkzeug internals without reading source."},
 			{ID: "asset-fp", ProtectedCategory: ProtectedNone, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "Binary asset syntaxes.bin was never inspected."},
 			{ID: "pre-untouched", ProtectedCategory: ProtectedMemorySafety, Ground: GroundPreExistingUntouched, Reasoning: "pkg/untouched.go was not modified or exposed by this diff."},
+			{ID: "pre-same-file-outside-hunk", ProtectedCategory: ProtectedNone, Ground: GroundPreExistingUntouched, Reasoning: "Function at lines 100-105 is untouched and outside all diff hunks."},
 			{ID: "pre-actually-added", ProtectedCategory: ProtectedNone, Ground: GroundPreExistingUntouched, Reasoning: "Model wrongly called added line pre-existing."},
+			{ID: "del-context-regression", ProtectedCategory: ProtectedMemorySafety, Ground: GroundPreExistingUntouched, Reasoning: "Model wrongly called context line in deletion hunk pre-existing."},
+			{ID: "caller-evidence-in-hunk", ProtectedCategory: ProtectedMemorySafety, Ground: GroundPreExistingUntouched, Reasoning: "Model missed evidence overlapping deletion hunk."},
 			{ID: "bad-ground", ProtectedCategory: ProtectedNone, Ground: GroundKeep, Reasoning: "Not a downgrade ground."},
 			{ID: "protected-remove-and-downgrade", ProtectedCategory: ProtectedConcurrency, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "Contradictory remove + downgrade on protected category."},
 		},
 		CommentIDs:             []string{"protected-remove-and-downgrade"},
-		DowngradeToInvestigate: []string{"dep-fp", "asset-fp", "pre-untouched", "pre-actually-added", "bad-ground", "protected-remove-and-downgrade"},
+		DowngradeToInvestigate: []string{"dep-fp", "asset-fp", "pre-untouched", "pre-same-file-outside-hunk", "pre-actually-added", "del-context-regression", "caller-evidence-in-hunk", "bad-ground", "protected-remove-and-downgrade"},
 	}
 
 	kept, rep := applyConservativeFilterDecisionWithContext(findings, decision, input, true, nil)
@@ -489,19 +505,19 @@ func TestApplyConservativeFilterDecisionDowngradeToInvestigate(t *testing.T) {
 	if len(rep.Vetoed) != 1 || rep.Vetoed[0].ID != "protected-remove-and-downgrade" {
 		t.Fatalf("expected protected removal vetoed, got %+v", rep.Vetoed)
 	}
-	if len(rep.Downgraded) != 3 {
-		t.Fatalf("expected 3 downgraded findings, got %d: %+v", len(rep.Downgraded), rep.Downgraded)
+	if len(rep.Downgraded) != 4 {
+		t.Fatalf("expected 4 downgraded findings, got %d: %+v", len(rep.Downgraded), rep.Downgraded)
 	}
 	byID := map[string]finding.Finding{}
 	for _, f := range kept {
 		byID[f.ID] = f
 	}
-	for _, id := range []string{"dep-fp", "asset-fp", "pre-untouched"} {
+	for _, id := range []string{"dep-fp", "asset-fp", "pre-untouched", "pre-same-file-outside-hunk"} {
 		if byID[id].Kind != finding.KindInvestigate {
 			t.Errorf("expected %q downgraded to investigate, got %q", id, byID[id].Kind)
 		}
 	}
-	for _, id := range []string{"pre-actually-added", "bad-ground", "protected-remove-and-downgrade"} {
+	for _, id := range []string{"pre-actually-added", "del-context-regression", "caller-evidence-in-hunk", "bad-ground", "protected-remove-and-downgrade"} {
 		if byID[id].Kind == finding.KindInvestigate {
 			t.Errorf("expected %q NOT downgraded, got investigate", id)
 		}

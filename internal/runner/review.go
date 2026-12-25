@@ -17,27 +17,27 @@ import (
 )
 
 type ReviewOptions struct {
-	RefreshPrior      func(context.Context) ([]source.PriorFinding, error)
-	Discussions       *tools.Discussions
-	TargetOnly        bool
-	OriginalHead      string
-	Model             string
-	Effort            string
-	EffortSource      string
-	Language          string
-	Plan              string
-	Intensity         string
-	ModelSource       string
-	IdleTimeout       time.Duration
-	IdleSource        string
-	Timeout           time.Duration
-	Stderr            io.Writer
-	Progress          func(stage string)
-	Pool              *review.WorkerPool
-	Priority          bool
-	Live              *review.LiveTracker
-	AttemptID         string
-	PR                string
+	RefreshPrior       func(context.Context) ([]source.PriorFinding, error)
+	Discussions        *tools.Discussions
+	TargetOnly         bool
+	OriginalHead       string
+	Model              string
+	Effort             string
+	EffortSource       string
+	Language           string
+	Plan               string
+	Intensity          string
+	ModelSource        string
+	IdleTimeout        time.Duration
+	IdleSource         string
+	Timeout            time.Duration
+	Stderr             io.Writer
+	Progress           func(stage string)
+	Pool               *review.WorkerPool
+	Priority           bool
+	Live               *review.LiveTracker
+	AttemptID          string
+	PR                 string
 	Checkpoints        *review.CheckpointStore
 	Fresh              bool
 	RetriesRemaining   int

@@ -180,20 +180,22 @@ func effectiveFilterEffort(slotEffort string) string {
 	}
 }
 
-func findingTouchesDiffAddedLines(f finding.Finding, input *source.ReviewInput) bool {
+func rangeTouchesDiffHunk(path string, start, end int, input *source.ReviewInput, diffIdx diffEvidenceIndex) bool {
 	if input == nil {
 		return false
 	}
-	norm := normalizeEvidencePath(f.Path)
+	norm := normalizeEvidencePath(path)
 	if norm == "" {
 		return false
 	}
-	start, end := f.StartLine, f.EndLine
 	if start < 1 {
 		start = 1
 	}
 	if end < start {
 		end = start
+	}
+	if diffIdx.overlapsHunk(norm, start, end) {
+		return true
 	}
 	for _, set := range []*diff.Set{input.Diff, input.Anchor} {
 		if set == nil {
@@ -210,12 +212,27 @@ func findingTouchesDiffAddedLines(f finding.Finding, input *source.ReviewInput) 
 				if h == nil {
 					continue
 				}
-				for _, line := range h.Lines {
-					if line.Kind == diff.LineAdded && line.HeadLine >= start && line.HeadLine <= end {
+				// Guard zero-context pure deletion hunks (HeadCount == 0) at their insertion boundary.
+				if h.HeadCount == 0 && h.BaseCount > 0 {
+					boundaryStart := max(1, h.HeadStart)
+					boundaryEnd := h.HeadStart + 1
+					if start <= boundaryEnd && boundaryStart <= end {
 						return true
 					}
 				}
 			}
+		}
+	}
+	return false
+}
+
+func findingTouchesDiffHunk(f finding.Finding, input *source.ReviewInput, diffIdx diffEvidenceIndex) bool {
+	if rangeTouchesDiffHunk(f.Path, f.StartLine, f.EndLine, input, diffIdx) {
+		return true
+	}
+	for _, ref := range f.Evidence {
+		if rangeTouchesDiffHunk(ref.Path, ref.StartLine, ref.EndLine, input, diffIdx) {
+			return true
 		}
 	}
 	return false
@@ -404,7 +421,7 @@ func applyConservativeFilterDecisionWithContext(
 		// Step 2: Downgrade to investigate (non-destructive conversion of bug/security -> investigate).
 		if requestedDowngrade[f.ID] && !requestedRemove[f.ID] && hasEntry {
 			if isDowngradeGround(ground) && reasoning != "" {
-				if ground == GroundPreExistingUntouched && input != nil && (input.Diff != nil || input.Anchor != nil) && findingTouchesDiffAddedLines(f, input) {
+				if ground == GroundPreExistingUntouched && input != nil && (input.Diff != nil || input.Anchor != nil) && findingTouchesDiffHunk(f, input, diffIdx) {
 					kept = append(kept, f)
 					continue
 				}
