@@ -72,6 +72,10 @@ func insertDraftPageKey(order []draftPageKey, key draftPageKey) []draftPageKey {
 // the Book mutex is held. Status/receipt changes replace the row pointer but
 // don't disturb its order unless the author actually changed CreatedAt.
 func (index *draftIndex) replaceDocument(previous, next *PRDoc) {
+	if previous != nil && len(previous.Drafts) == len(next.Drafts) &&
+		(len(next.Drafts) == 0 || &previous.Drafts[0] == &next.Drafts[0]) {
+		return
+	}
 	keep := make(map[string]struct{}, len(next.Drafts))
 	for i := range next.Drafts {
 		draft := &next.Drafts[i]
@@ -122,8 +126,8 @@ type draftPageRow struct {
 
 // draftPage captures the page, total and claim state from the same Book version.
 func (b *Book) draftPage(limit int, beforeCreatedAt int64, beforeID string, pendingOnly bool) ([]draftPageRow, int, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	index := &b.draftIndex
 	order := index.order
 	if pendingOnly {
