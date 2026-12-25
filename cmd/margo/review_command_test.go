@@ -331,7 +331,7 @@ func TestFinishLocalReviewPartialFindingsOnError(t *testing.T) {
 
 	t.Run("terminal renders partial findings and does not duplicate existing partial warning", func(t *testing.T) {
 		res := baseResult
-		res.Warnings = []string{"reviewer-d1 stopped at time deadline before completing; review coverage may be incomplete."}
+		res.Warnings = []string{"Partial findings preserved after timeout (1 incomplete direction)."}
 		var code int
 		stdout, stderr := captureOutput(t, func() {
 			code = finishLocalReview(res, context.DeadlineExceeded, "fake/model", false, false, false, false, "en")
@@ -347,6 +347,56 @@ func TestFinishLocalReviewPartialFindingsOnError(t *testing.T) {
 		}
 		if strings.Contains(stdout, "Partial review results:") {
 			t.Fatalf("unexpected duplicate partial warning in stdout:\n%s", stdout)
+		}
+	})
+
+	t.Run("unrelated truncation warning still appends partial error warning", func(t *testing.T) {
+		res := baseResult
+		res.Warnings = []string{"reviewer-d1 stopped at context window limit before completing; review coverage may be incomplete."}
+		var code int
+		stdout, _ := captureOutput(t, func() {
+			code = finishLocalReview(res, errors.New("provider stream stalled"), "fake/model", false, true, false, false, "en")
+		})
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1", code)
+		}
+		var payload struct {
+			Metadata sink.Metadata `json:"metadata"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+			t.Fatalf("invalid JSON stdout (%v):\n%s", err, stdout)
+		}
+		if len(payload.Metadata.Warnings) != 2 || !strings.Contains(payload.Metadata.Warnings[1], "Partial review results: provider stream stalled") {
+			t.Fatalf("warnings = %v, want truncation warning + appended partial error warning", payload.Metadata.Warnings)
+		}
+	})
+
+	t.Run("verbose terminal and json avoid duplicate log artifacts line", func(t *testing.T) {
+		var code int
+		stdout, stderr := captureOutput(t, func() {
+			code = finishLocalReview(baseResult, context.DeadlineExceeded, "fake/model", false, false, false, true, "en")
+		})
+		if code != 1 {
+			t.Fatalf("verbose terminal exit = %d, want 1", code)
+		}
+		if got := strings.Count(stdout, "log artifacts: partial-logs"); got != 1 {
+			t.Fatalf("verbose terminal stdout log artifacts count = %d, want 1:\n%s", got, stdout)
+		}
+		if got := strings.Count(stderr, "log artifacts: partial-logs"); got != 0 {
+			t.Fatalf("verbose terminal stderr duplicated log artifacts (%d):\n%s", got, stderr)
+		}
+
+		stdout, stderr = captureOutput(t, func() {
+			code = finishLocalReview(baseResult, context.DeadlineExceeded, "fake/model", false, true, false, true, "en")
+		})
+		if code != 1 {
+			t.Fatalf("verbose json exit = %d, want 1", code)
+		}
+		if !json.Valid([]byte(stdout)) {
+			t.Fatalf("verbose json stdout invalid:\n%s", stdout)
+		}
+		if got := strings.Count(stderr, "log artifacts: partial-logs"); got != 1 {
+			t.Fatalf("verbose json stderr log artifacts count = %d, want 1:\n%s", got, stderr)
 		}
 	})
 

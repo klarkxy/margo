@@ -153,13 +153,7 @@ func hasPartialErrorWarning(warnings []string, errText string) bool {
 		if needle != "" && strings.Contains(lower, needle) {
 			return true
 		}
-		if strings.Contains(lower, "partial") ||
-			strings.Contains(lower, "review coverage may be incomplete") ||
-			strings.Contains(lower, "timed out") ||
-			strings.Contains(lower, "timeout") ||
-			strings.Contains(lower, "deadline") ||
-			strings.Contains(lower, "cancel") ||
-			strings.Contains(lower, "interrupted") {
+		if strings.Contains(lower, "partial") {
 			return true
 		}
 	}
@@ -187,7 +181,7 @@ func finishLocalReview(result review.Result, err error, actualModel string, live
 	if len(result.Findings) > 0 {
 		result.Warnings = ensurePartialErrorWarning(result.Warnings, errText)
 		_ = printLocalResult(result, actualModel, liveInput, asJSON, asMarkdown, verbose, l)
-		if result.LogDir != "" && !(verbose && (asJSON || asMarkdown)) {
+		if result.LogDir != "" && !verbose {
 			fmt.Fprintf(os.Stderr, "log artifacts: %s\n", result.LogDir)
 		}
 		return exitCode(err)

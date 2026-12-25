@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -186,5 +187,56 @@ func TestParseWorktreePIDCompactAndCleanStaleWorktrees(t *testing.T) {
 	}
 	if !exists(aliveOld) {
 		t.Fatal("alive compact PID worktree should be preserved")
+	}
+}
+
+func TestCommittedExclusionsUsesGeneratedAttrsFallbackForGitTree(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	dir := initRepo(t)
+	writeFile(t, dir, ".gitattributes", "gen.go linguist-generated=true\n")
+	writeFile(t, dir, "gen.go", "package p\nvar G = 1\n")
+	writeFile(t, dir, "hand.go", "package p\nvar H = 1\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	baseSHA := gitOutput(t, dir, "rev-parse", "HEAD")
+
+	writeFile(t, dir, "gen.go", "package p\nvar G = 2\n")
+	writeFile(t, dir, "hand.go", "package p\nvar H = 2\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "head")
+
+	orig := gitRun
+	var sawUnsupportedSource bool
+	gitRun = func(ctx context.Context, d string, args ...string) (string, error) {
+		if len(args) >= 3 && args[0] == "check-attr" && slices.Contains(args, "--source") {
+			sawUnsupportedSource = true
+			return "", errors.New("git check-attr: error: unknown option `source'")
+		}
+		return orig(ctx, d, args...)
+	}
+	t.Cleanup(func() { gitRun = orig })
+
+	input, cleanup, err := Prepare(context.Background(), Options{
+		RepoDir:   dir,
+		Base:      baseSHA,
+		Head:      "HEAD",
+		FSBackend: "git-tree",
+	})
+	if err != nil {
+		t.Fatalf("Prepare(git-tree): %v", err)
+	}
+	defer cleanup()
+
+	if !sawUnsupportedSource {
+		t.Fatal("expected check-attr --source to be attempted")
+	}
+	if input.FS == nil || input.FS.Name() != "git-tree" {
+		t.Fatalf("expected git-tree backend to be preserved, got %v", input.FS)
+	}
+	if reviewed := input.Diff.Reviewed(); len(reviewed) != 1 || reviewed[0].Path != "hand.go" {
+		t.Fatalf("reviewed = %+v, want only hand.go", reviewed)
+	}
+	if excluded := input.Diff.Excluded(); len(excluded) != 1 || excluded[0].Path != "gen.go" || excluded[0].ExcludedReason != diff.ExclusionGenerated {
+		t.Fatalf("excluded = %+v, want gen.go generated", excluded)
 	}
 }

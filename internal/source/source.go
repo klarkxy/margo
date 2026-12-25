@@ -892,12 +892,7 @@ func committedExclusions(ctx context.Context, input *ReviewInput, set *diff.Set,
 	if input.RepoDir != input.MainDir {
 		return applyExclusions(ctx, input.RepoDir, set, globs)
 	}
-	generated, explicitFalse, err := checkGeneratedAttrs(ctx, input.MainDir, input.Head, set.Files)
-	if err != nil {
-		return err
-	}
-	detectGeneratedFiles(ctx, input.MainDir, input.Head, set.Files, globs, generated, explicitFalse)
-	return excludeFiles(set, generated)
+	return applyExclusionsAt(ctx, input.MainDir, input.Head, set, globs)
 }
 
 // removeWorktree drops a temporary worktree. The repository lock is waited for
