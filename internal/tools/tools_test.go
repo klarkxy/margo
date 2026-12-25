@@ -1606,57 +1606,109 @@ func TestQueryDependencyGrepCommittedOver1MiBLineDrainsStream(t *testing.T) {
 func TestQueryDependencyGrepContextCanceledMidStream(t *testing.T) {
 	dir := initRepo(t)
 	var blob strings.Builder
-	for i := 0; i < 200; i++ {
-		fmt.Fprintf(&blob, "line %d content\n", i)
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&blob, "line %03d content payload padding for pipe buffer\n", i)
 	}
-	for i := 0; i < 20; i++ {
-		writeFile(t, dir, fmt.Sprintf("vendor/pkg%02d/file.txt", i), blob.String())
-	}
+	writeFile(t, dir, "vendor/pkg00/file.txt", blob.String())
 	gitRun(t, dir, "add", "-f", "vendor")
 	gitRun(t, dir, "commit", "-m", "add vendor")
 	head := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
 
 	env := Env{RepoDir: dir, Base: head, Worktree: false}
 	files, err := env.treeBlobs(t.Context(), head, true, "vendor")
-	if err != nil || len(files) != 20 {
+	if err != nil || len(files) != 1 {
 		t.Fatalf("treeBlobs: len=%d err=%v", len(files), err)
 	}
-	oids := make([]string, len(files))
-	for i, f := range files {
-		oids[i] = f.oid
+	oids := make([]string, 32)
+	for i := range oids {
+		oids[i] = files[0].oid
 	}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	batch, err := env.openGitBlobBatch(ctx, dir, oids)
-	if err != nil {
-		t.Fatalf("openGitBlobBatch: %v", err)
-	}
-	defer batch.abort()
+	t.Run("next_after_cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		batch, err := env.openGitBlobBatch(ctx, dir, oids)
+		if err != nil {
+			t.Fatalf("openGitBlobBatch: %v", err)
+		}
+		defer batch.abort()
 
-	// Read first blob normally, then cancel context mid-stream.
-	r, err := batch.next(oids[0])
-	if err != nil {
-		t.Fatalf("batch.next(0): %v", err)
-	}
-	if _, err := r.Read(make([]byte, 16)); err != nil {
-		t.Fatalf("read first blob: %v", err)
-	}
-	if err := batch.finishBlob(); err != nil {
-		t.Fatalf("finishBlob(0): %v", err)
-	}
-	cancel()
+		r, err := batch.next(oids[0])
+		if err != nil {
+			t.Fatalf("batch.next(0): %v", err)
+		}
+		if _, err := r.Read(make([]byte, 16)); err != nil {
+			t.Fatalf("read first blob: %v", err)
+		}
+		if err := batch.finishBlob(); err != nil {
+			t.Fatalf("finishBlob(0): %v", err)
+		}
+		cancel()
 
-	// Aborting after cancellation must clean up without hanging.
-	batch.abort()
+		if _, err := batch.next(oids[1]); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from batch.next after cancel, got %v", err)
+		}
+		if !batch.closed {
+			t.Fatalf("expected batch to be closed after canceled next")
+		}
+	})
 
-	// Also verify queryDependencyGrep returns context.Canceled on an already-canceled context.
-	o, _, err := parseGrepArgs(json.RawMessage(`{"pattern":"line","glob":"vendor/**/*.txt"}`))
-	if err != nil {
-		t.Fatal(err)
+	t.Run("finishBlob_after_cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		batch, err := env.openGitBlobBatch(ctx, dir, oids)
+		if err != nil {
+			t.Fatalf("openGitBlobBatch: %v", err)
+		}
+		defer batch.abort()
+
+		r, err := batch.next(oids[0])
+		if err != nil {
+			t.Fatalf("batch.next(0): %v", err)
+		}
+		if _, err := r.Read(make([]byte, 16)); err != nil {
+			t.Fatalf("read first blob: %v", err)
+		}
+		cancel()
+
+		if err := batch.finishBlob(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from batch.finishBlob after cancel, got %v", err)
+		}
+		if !batch.closed {
+			t.Fatalf("expected batch to be closed after canceled finishBlob")
+		}
+	})
+
+	t.Run("queryDependencyGrep_canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		o, _, err := parseGrepArgs(json.RawMessage(`{"pattern":"line","glob":"vendor/**/*.txt"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.queryDependencyGrep(ctx, o, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+}
+
+func TestLimitedBufferCapsStderr(t *testing.T) {
+	b := limitedBuffer{limit: 16}
+	n, err := b.Write([]byte("0123456789"))
+	if err != nil || n != 10 {
+		t.Fatalf("first write: n=%d err=%v", n, err)
 	}
-	if _, err := env.queryDependencyGrep(ctx, o, nil); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got %v", err)
+	n, err = b.Write([]byte("abcdefghij"))
+	if err != nil || n != 10 {
+		t.Fatalf("second write: n=%d err=%v", n, err)
+	}
+	n, err = b.Write([]byte("extra"))
+	if err != nil || n != 5 {
+		t.Fatalf("third write: n=%d err=%v", n, err)
+	}
+	want := "0123456789abcdef\n[stderr truncated]"
+	if got := b.String(); got != want {
+		t.Fatalf("limitedBuffer.String() = %q, want %q", got, want)
 	}
 }
 
