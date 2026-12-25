@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 )
@@ -114,8 +115,22 @@ func openAIResponsesInput(messages []Message) []any {
 }
 
 func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Seq2[Event, error] {
-	payload := openAIResponsesPayload(req)
-	resp, err := c.post(ctx, ProtocolOpenAIResponses, payload, effectiveSessionID(req))
+	withReasoning := req.Effort != "" && !c.isFieldRejected(ProtocolOpenAIResponses, "reasoning", req.Model)
+	payloadReq := req
+	if !withReasoning {
+		payloadReq.Effort = ""
+	}
+	payload := openAIResponsesPayload(payloadReq)
+	session := effectiveSessionID(req)
+	resp, err := c.post(ctx, ProtocolOpenAIResponses, payload, session)
+	var e *HTTPError
+	if withReasoning && errors.As(err, &e) && e.responsesReasoningRejected {
+		delete(payload, "reasoning")
+		resp, err = c.post(ctx, ProtocolOpenAIResponses, payload, session)
+		if err == nil {
+			c.markFieldRejected(ProtocolOpenAIResponses, "reasoning", req.Model)
+		}
+	}
 	if err != nil {
 		return func(yield func(Event, error) bool) { yield(Event{}, err) }
 	}

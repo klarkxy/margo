@@ -154,6 +154,8 @@ type HTTPError struct {
 
 	chatCacheKeyRejected        bool
 	chatReasoningEffortRejected bool
+	responsesReasoningRejected  bool
+	anthropicThinkingRejected   bool
 	quotaExhausted              bool
 }
 

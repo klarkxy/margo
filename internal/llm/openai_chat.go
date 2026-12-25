@@ -153,7 +153,7 @@ func openAIChatMessages(req Request) []any {
 	return out
 }
 
-func chatFieldRejectedError(body []byte, field string) bool {
+func fieldRejectedError(body []byte, field string) bool {
 	var failure struct {
 		Error struct {
 			Param string `json:"param"`
@@ -188,7 +188,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	if withKey {
 		payload["prompt_cache_key"] = session
 	}
-	withEffort := req.Effort != "" && !c.chatReasoningEffortRejected.Load()
+	withEffort := req.Effort != "" && !c.isFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model)
 	if !withEffort {
 		delete(payload, "reasoning_effort")
 	}
@@ -203,7 +203,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 				c.chatCacheKeyRejected.Store(true)
 			}
 			if droppedEffort {
-				c.chatReasoningEffortRejected.Store(true)
+				c.markFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model)
 			}
 			break
 		}

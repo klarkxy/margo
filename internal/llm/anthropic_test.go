@@ -3,9 +3,11 @@ package llm
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -200,6 +202,68 @@ func TestAnthropicStreamErrorTypedRetryability(t *testing.T) {
 			}
 			if !strings.HasPrefix(streamErr.Error(), "anthropic stream error: ") {
 				t.Fatalf("unexpected error text: %q", streamErr.Error())
+			}
+		})
+	}
+}
+
+func TestAnthropicThinkingRejectionFallbackAndCache(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"message_thinking", 400, `{"type":"error","error":{"type":"invalid_request_error","message":"thinking is not supported by this model"}}`},
+		{"param_thinking", 422, `{"error":{"param":"thinking","message":"unsupported field"}}`},
+		{"message_budget_tokens", 400, `{"error":{"message":"invalid field budget_tokens"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				model, _ := body["model"].(string)
+				if model == "claude-3-5-sonnet" && n == 1 {
+					if _, has := body["thinking"]; !has {
+						t.Errorf("first request missing thinking block")
+					}
+					if body["max_tokens"].(float64) != 25600 {
+						t.Errorf("first high-effort request max_tokens = %v, want 25600", body["max_tokens"])
+					}
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				if model == "claude-3-5-sonnet" {
+					if _, has := body["thinking"]; has {
+						t.Errorf("request %d unexpectedly sent thinking after rejection", n)
+					}
+					if body["max_tokens"].(float64) != 16384 {
+						t.Errorf("fallback max_tokens = %v, want default 16384 (not thinking-bumped 25600)", body["max_tokens"])
+					}
+				} else if model == "claude-sonnet-4" {
+					if _, has := body["thinking"]; !has {
+						t.Errorf("claude-sonnet-4 lost thinking after claude-3-5-sonnet rejection")
+					}
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`)
+				writeSSE(w, `{"type":"message_stop"}`)
+			}))
+			defer srv.Close()
+			c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+			req := Request{Model: "claude-3-5-sonnet", System: "s", Effort: "high", Messages: []Message{TextMessage("user", "hi")}}
+			collectEvents(t, c, req)
+			collectEvents(t, c, req)
+			// Distinct model on the same client still receives thinking.
+			other := req
+			other.Model = "claude-sonnet-4"
+			collectEvents(t, c, other)
+			if calls.Load() != 4 {
+				t.Fatalf("calls = %d, want 4 (400 + fallback + cached follow-up + claude-sonnet-4)", calls.Load())
 			}
 		})
 	}

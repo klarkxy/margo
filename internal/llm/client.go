@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -40,8 +41,31 @@ type Client struct {
 	UserAgent   string
 	IdleTimeout time.Duration
 
-	chatCacheKeyRejected        atomic.Bool
-	chatReasoningEffortRejected atomic.Bool
+	chatCacheKeyRejected atomic.Bool
+	rejectedFields       sync.Map
+}
+
+type rejectedFieldKey struct {
+	protocol string
+	field    string
+	model    string
+}
+
+func (c *Client) isFieldRejected(protocol, field, model string) bool {
+	_, ok := c.rejectedFields.Load(rejectedFieldKey{
+		protocol: protocol,
+		field:    field,
+		model:    strings.ToLower(strings.TrimSpace(model)),
+	})
+	return ok
+}
+
+func (c *Client) markFieldRejected(protocol, field, model string) {
+	c.rejectedFields.Store(rejectedFieldKey{
+		protocol: protocol,
+		field:    field,
+		model:    strings.ToLower(strings.TrimSpace(model)),
+	}, struct{}{})
 }
 
 var defaultHTTPTransport = newSharedTransport()
@@ -199,10 +223,23 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 			e.quotaExhausted = isQuotaExhaustedBody(string(b))
 		}
 		setRetryAfter(e, resp.Header, time.Now())
-		if protocol == ProtocolOpenAIChat && (resp.StatusCode == 400 || resp.StatusCode == 422) {
+		if resp.StatusCode == 400 || resp.StatusCode == 422 {
 			lowerBody := strings.ToLower(e.Body)
-			e.chatCacheKeyRejected = strings.Contains(lowerBody, "prompt_cache_key") || chatFieldRejectedError(b, "prompt_cache_key")
-			e.chatReasoningEffortRejected = strings.Contains(lowerBody, "reasoning_effort") || chatFieldRejectedError(b, "reasoning_effort")
+			switch protocol {
+			case ProtocolOpenAIChat:
+				e.chatCacheKeyRejected = strings.Contains(lowerBody, "prompt_cache_key") || fieldRejectedError(b, "prompt_cache_key")
+				e.chatReasoningEffortRejected = strings.Contains(lowerBody, "reasoning_effort") || fieldRejectedError(b, "reasoning_effort")
+			case ProtocolOpenAIResponses:
+				e.responsesReasoningRejected = fieldRejectedError(b, "reasoning") ||
+					fieldRejectedError(b, "reasoning.effort") ||
+					strings.Contains(lowerBody, "reasoning.effort") ||
+					(strings.Contains(lowerBody, "reasoning") && !strings.Contains(lowerBody, "encrypted_content") && !strings.Contains(lowerBody, "include"))
+			case ProtocolAnthropic:
+				e.anthropicThinkingRejected = fieldRejectedError(b, "thinking") ||
+					fieldRejectedError(b, "budget_tokens") ||
+					strings.Contains(lowerBody, "thinking") ||
+					strings.Contains(lowerBody, "budget_tokens")
+			}
 		}
 		return nil, e
 	}

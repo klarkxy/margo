@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"strings"
@@ -159,8 +160,24 @@ type anthropicUsage struct {
 }
 
 func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Event, error] {
-	payload := anthropicPayload(req)
-	resp, err := c.post(ctx, ProtocolAnthropic, payload, effectiveSessionID(req))
+	withThinking := effortBudget(req.Effort) > 0 && !c.isFieldRejected(ProtocolAnthropic, "thinking", req.Model)
+	payloadReq := req
+	if !withThinking {
+		payloadReq.Effort = ""
+	}
+	payload := anthropicPayload(payloadReq)
+	session := effectiveSessionID(req)
+	resp, err := c.post(ctx, ProtocolAnthropic, payload, session)
+	var e *HTTPError
+	if withThinking && errors.As(err, &e) && e.anthropicThinkingRejected {
+		noEffortReq := req
+		noEffortReq.Effort = ""
+		payload = anthropicPayload(noEffortReq)
+		resp, err = c.post(ctx, ProtocolAnthropic, payload, session)
+		if err == nil {
+			c.markFieldRejected(ProtocolAnthropic, "thinking", req.Model)
+		}
+	}
 	if err != nil {
 		return func(yield func(Event, error) bool) { yield(Event{}, err) }
 	}
