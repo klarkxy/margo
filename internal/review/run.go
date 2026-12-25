@@ -35,7 +35,6 @@ type Options struct {
 	Model                    string
 	EndpointModel            string
 	Effort                   string
-	EffortSource             string
 	Language                 string
 	Plan                     string
 	Intensity                string
@@ -791,8 +790,15 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 		return n
 	}
-	partialPreservationWarning := func(reason string, completed, incomplete int) string {
-		return fmt.Sprintf("Review %s before all directions finished; preserved findings from %d completed %s (%d incomplete).", reason, completed, plural(completed, "direction"), incomplete)
+	appendPartialPreservationWarning := func(reason string, completed int) {
+		if completed <= 0 {
+			return
+		}
+		if incomplete := len(result.IncompleteDirections); incomplete > 0 {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("Review %s before all directions finished; preserved findings from %d completed %s (%d incomplete).", reason, completed, plural(completed, "direction"), incomplete))
+			return
+		}
+		result.Warnings = append(result.Warnings, fmt.Sprintf("Review %s after all %d %s finished; preserved completed direction findings while follow-up stages were incomplete.", reason, completed, plural(completed, "direction")))
 	}
 	populateCompletedFindings := func() ([]finding.Candidate, []finding.Finding) {
 		anchorSet := opts.Input.Diff
@@ -864,13 +870,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 		_ = manifestBuilder.OverridePendingFailureCause(store.FailureTimeout, timeoutReason)
 		result.TimedOut = true
-		if completed := completedDirectionCount(); completed > 0 && len(result.IncompleteDirections) > 0 {
-			result.Warnings = append(result.Warnings, partialPreservationWarning("timed out", completed, len(result.IncompleteDirections)))
-		}
 		if inc := collectRetryableIncomplete(); inc != nil {
-			if completedDirectionCount() > 0 {
+			if completed := completedDirectionCount(); completed > 0 {
 				populateCompletedFindings()
 				_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
+				appendPartialPreservationWarning("timed out", completed)
 			}
 			writeFailures()
 			return result, inc
@@ -889,7 +893,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			populateCompletedFindings()
 			_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
 			if len(result.IncompleteDirections) > 0 {
-				result.Warnings = append(result.Warnings, partialPreservationWarning("stopped early", completed, len(result.IncompleteDirections)))
+				appendPartialPreservationWarning("stopped early", completed)
 			}
 		}
 		if parent.Err() != nil {
@@ -920,7 +924,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			if result.TimedOut {
 				reason = "timed out"
 			}
-			result.Warnings = append(result.Warnings, partialPreservationWarning(reason, completed, len(result.IncompleteDirections)))
+			appendPartialPreservationWarning(reason, completed)
 		}
 		_ = manifestBuilder.SetRunFailure(classifyFailure(cause), cause.Error())
 		writeFailures()
@@ -939,6 +943,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 
 	candidates, anchored := populateCompletedFindings()
+	if result.TimedOut {
+		if completed := completedDirectionCount(); completed > 0 && len(result.IncompleteDirections) > 0 {
+			appendPartialPreservationWarning("timed out", completed)
+		}
+	}
 	evCtx, cancelEv := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	evReport := VerifyFindingsEvidence(evCtx, result.Findings, opts.Input, toolset...)
 	cancelEv()
@@ -1404,7 +1413,8 @@ func runDirectionReviewersWithCheckpoint(
 
 	scaleBudget := opts.effectiveScaleBudget()
 	wrapUpCfg := peerWrapUpConfig{
-		Total: liveCount,
+		Total:          liveCount,
+		SoftTurnBudget: scaleBudget.DirectionMaxTurns,
 	}
 	if opts.budgetTracker != nil && scaleBudget.SoftOutputTokenLimit > 0 {
 		wrapUpCfg.SoftOutputTokenBudget = scaleBudget.SoftOutputTokenLimit
@@ -1558,6 +1568,18 @@ func runDirectionReviewersWithCheckpoint(
 			if opts.Experiments.SearchCheckpointRounds > 0 && len(reviewed) > 1 {
 				searchCheckpointAfter = opts.Experiments.SearchCheckpointRounds
 			}
+			onDirLiveEvent := wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)
+			if wrapUp != nil {
+				baseLive := onDirLiveEvent
+				onDirLiveEvent = func(ev agent.LiveEvent) {
+					if baseLive != nil {
+						baseLive(ev)
+					}
+					if ev.Kind == agent.LiveEventTurnDone && ev.Turn > 0 {
+						wrapUp.RecordTurn(liveIdx, ev.Turn)
+					}
+				}
+			}
 			cfg := agent.RunConfig{
 				Model:                 slot.Model,
 				CheckpointModel:       slot.Name,
@@ -1573,7 +1595,7 @@ func runDirectionReviewersWithCheckpoint(
 				IdleTimeout:           slot.IdleTimeout,
 				Logger:                logger,
 				Observer:              agentObserverInterface(obs),
-				OnLiveEvent:           wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
+				OnLiveEvent:           onDirLiveEvent,
 				History:               history,
 				Resume:                resume,
 				OnCheckpoint:          onCheckpoint,

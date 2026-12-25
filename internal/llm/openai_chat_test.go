@@ -444,3 +444,43 @@ func TestOpenAIChatReasoningEffortRejectionFallbackAndCache(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIChatInvalidEffortValueDoesNotPoisonCache(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if n == 1 {
+			w.WriteHeader(400)
+			fmt.Fprint(w, `{"error":{"code":"invalid_value","param":"reasoning_effort","message":"Invalid value for 'reasoning_effort': 'xhigh' is not supported. Supported values are: 'low', 'medium', 'high'."}}`)
+			return
+		}
+		if body["reasoning_effort"] != "medium" {
+			t.Errorf("follow-up request reasoning_effort = %v, want medium (cache was poisoned)", body["reasoning_effort"])
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+	var gotErr error
+	for _, err := range c.Stream(context.Background(), Request{Model: "m1", Effort: "xhigh", Messages: []Message{TextMessage("user", "hi")}}) {
+		if err != nil {
+			gotErr = err
+		}
+	}
+	if gotErr == nil {
+		t.Fatal("expected HTTP 400 for invalid effort value without silent retry")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls after invalid_value = %d, want 1 (no fallback retry)", calls.Load())
+	}
+	collectEvents(t, c, Request{Model: "m1", Effort: "medium", Messages: []Message{TextMessage("user", "hi")}})
+	if calls.Load() != 2 {
+		t.Fatalf("total calls = %d, want 2", calls.Load())
+	}
+}

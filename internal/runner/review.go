@@ -254,7 +254,6 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				Model:              resolved.Model,
 				EndpointModel:      candidate,
 				Effort:             effort,
-				EffortSource:       opts.EffortSource,
 				Language:           lang,
 				Plan:               opts.Plan,
 				Intensity:          opts.Intensity,

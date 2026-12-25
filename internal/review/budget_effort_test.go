@@ -456,4 +456,125 @@ func TestPartialFindingsPreservedOnParentCancelAndDeadline(t *testing.T) {
 			t.Fatalf("IncompleteDirections = %v, want [2. slow]", res.IncompleteDirections)
 		}
 	})
+
+	t.Run("cancel after all directions finish omits zero-incomplete phrasing", func(t *testing.T) {
+		input := makeDiffInput(t, 1, 10)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		st := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+			last := req.Messages[len(req.Messages)-1]
+			task := ""
+			for _, p := range last.Parts {
+				task += p.Text
+			}
+			switch {
+			case strings.Contains(task, "# Your task: survey the change"):
+				return terminalEvents("", "1. Purpose: test.\n2. Facts: f1.go:1.\n3. Open questions: none.")
+			case strings.Contains(task, "# Next task: plan the review"):
+				return terminalEvents("", `{"assessment":{"verdict":"changes-requested","summary":"issue","direction":""},"directions":[{"name":"only","focus":"check f1.go","questions":["q1?"]}]}`)
+			default:
+				return terminalEvents("", `{"findings":[{"kind":"bug","severity":"error","path":"f1.go","start_line":1,"end_line":1,"title":"completed bug","scenario":"real issue","evidence":[{"path":"f1.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`)
+			}
+		}}
+		res, err := Run(ctx, Options{
+			Input:    input,
+			Client:   st,
+			Model:    "fake",
+			Language: "en",
+			RefreshPrior: func(context.Context) ([]source.PriorFinding, error) {
+				cancel()
+				return nil, nil
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if len(res.Findings) != 1 || res.Findings[0].Title != "completed bug" {
+			t.Fatalf("expected completed finding preserved, got %+v", res.Findings)
+		}
+		if len(res.IncompleteDirections) != 0 {
+			t.Fatalf("IncompleteDirections = %v, want empty", res.IncompleteDirections)
+		}
+		joined := strings.Join(res.Warnings, "\n")
+		if strings.Contains(joined, "0 incomplete") {
+			t.Fatalf("warning must not say (0 incomplete): %v", res.Warnings)
+		}
+		if !strings.Contains(joined, "after all 1 direction finished") {
+			t.Fatalf("unexpected follow-up interruption warning: %v", res.Warnings)
+		}
+	})
+}
+
+func TestSoftTurnBudgetTriggersGracefulWrapUpBeforeHardTruncation(t *testing.T) {
+	input := makeDiffInput(t, 1, 10) // small diff: DirectionMaxTurns=16 -> soft wrap-up at turn 12, hard at turn 14
+	var sawTurnWrapUp atomic.Bool
+	var dirTurns atomic.Int32
+	streamer := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		isPlanner := false
+		isDirection := false
+		hasTurnWrapUp := false
+		for _, m := range req.Messages {
+			for _, p := range m.Parts {
+				if strings.Contains(p.Text, "# Next task: plan the review") {
+					isPlanner = true
+				}
+				if strings.Contains(p.Text, "# Next task: review direction") {
+					isDirection = true
+				}
+				if strings.Contains(p.Text, "most of your turn budget") {
+					hasTurnWrapUp = true
+				}
+				if p.ToolResult != nil && strings.Contains(p.ToolResult.Content, "most of your turn budget") {
+					hasTurnWrapUp = true
+				}
+			}
+		}
+		switch {
+		case isPlanner:
+			return terminalEvents("", `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"directions":[{"name":"core","focus":"check f1.go","questions":["ok?"]}]}`)
+		case isDirection:
+			turn := dirTurns.Add(1)
+			if hasTurnWrapUp {
+				sawTurnWrapUp.Store(true)
+				return terminalEvents("", `{"findings":[{"kind":"bug","severity":"error","path":"f1.go","start_line":1,"end_line":1,"title":"turn-wrapped finding","scenario":"real issue","evidence":[{"path":"f1.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`)
+			}
+			// Keep calling read_file on each turn until soft turn wrap-up fires at turn 12.
+			return []llm.Event{
+				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: fmt.Sprintf("c%d", turn), Name: "read_file"}},
+				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"f1.go"}`}},
+				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 50, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "tool_use"},
+			}
+		default:
+			return terminalEvents("", "1. Purpose: test.\n2. Facts: f1.go:1.\n3. Open questions: check f1.go.")
+		}
+	}}
+
+	res, err := Run(t.Context(), Options{
+		Input:                 input,
+		Client:                streamer,
+		Model:                 "fake",
+		Language:              "en",
+		SoftOutputTokenBudget: 1_000_000, // ensure turn wrap-up, not token wrap-up, fires
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !sawTurnWrapUp.Load() {
+		t.Fatalf("direction reviewer did not receive soft turn-budget wrap-up (dirTurns=%d)", dirTurns.Load())
+	}
+	if dirTurns.Load() != 13 {
+		t.Fatalf("dirTurns = %d, want 13 (12 tool turns + 1 clean wrap-up turn before hard limit at turn 14)", dirTurns.Load())
+	}
+	if len(res.Findings) != 1 || res.Findings[0].Title != "turn-wrapped finding" {
+		t.Fatalf("expected clean wrap-up finding to be preserved, got %+v", res.Findings)
+	}
+	if len(res.IncompleteDirections) != 0 {
+		t.Fatalf("IncompleteDirections = %v, want empty", res.IncompleteDirections)
+	}
+	d1 := agentReportByName(t, res, "reviewer-d1")
+	if d1.Stats.LimitReminderFired {
+		t.Fatalf("soft turn wrap-up must not trip hard LimitReminderFired: %+v", d1.Stats)
+	}
 }

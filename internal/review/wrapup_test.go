@@ -183,3 +183,42 @@ func TestSoftTimeBudgetWrapUpNotifiesAt75PercentElapsed(t *testing.T) {
 		t.Fatal("worker did not receive soft time wrap-up signal")
 	}
 }
+
+func TestSoftTurnBudgetWrapUpFiresPerWorkerBeforeHardLimit(t *testing.T) {
+	coord := newPeerWrapUpCoordinator(context.Background(), peerWrapUpConfig{
+		Total:          2,
+		PollInterval:   10 * time.Millisecond,
+		SoftTurnBudget: 16, // 75% = 12, strictly before hard turnsLeft<=2 at turn 14
+	})
+	if coord == nil {
+		t.Fatal("expected non-nil coordinator with soft turn budget")
+	}
+	defer coord.Close()
+	coord.MarkStarted(0)
+	coord.MarkStarted(1)
+
+	coord.RecordTurn(0, 11)
+	coord.RecordTurn(1, 5)
+	select {
+	case msg := <-coord.Signal(0):
+		t.Fatalf("worker 0 nudged early at turn 11/16: %q", msg)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	coord.RecordTurn(0, 12)
+	select {
+	case msg := <-coord.Signal(0):
+		if !strings.Contains(msg, "turn budget") {
+			t.Fatalf("unexpected turn wrap-up message: %q", msg)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("worker 0 did not receive soft turn wrap-up at turn 12/16")
+	}
+
+	// Worker 1 at turn 5 must remain un-nudged.
+	select {
+	case msg := <-coord.Signal(1):
+		t.Fatalf("worker 1 nudged at turn 5/16: %q", msg)
+	case <-time.After(30 * time.Millisecond):
+	}
+}

@@ -25,6 +25,10 @@ func effortBudget(effort string) int {
 }
 
 func anthropicPayload(req Request) map[string]any {
+	return anthropicPayloadWithOptions(req, true)
+}
+
+func anthropicPayloadWithOptions(req Request, includeThinking bool) map[string]any {
 	maxTokens := req.MaxTokens
 	if maxTokens == 0 {
 		maxTokens = 16384
@@ -38,7 +42,7 @@ func anthropicPayload(req Request) map[string]any {
 			"text":          req.System,
 			"cache_control": map[string]any{"type": "ephemeral"},
 		}},
-		"messages": anthropicMessages(req.Messages),
+		"messages": anthropicMessagesWithOptions(req.Messages, includeThinking),
 	}
 	if len(req.Tools) > 0 {
 		tools := make([]any, 0, len(req.Tools))
@@ -50,10 +54,12 @@ func anthropicPayload(req Request) map[string]any {
 			payload["tool_choice"] = map[string]any{"type": "none"}
 		}
 	}
-	if budget := effortBudget(req.Effort); budget > 0 {
-		payload["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
-		if maxTokens <= budget {
-			payload["max_tokens"] = budget + 1024
+	if includeThinking {
+		if budget := effortBudget(req.Effort); budget > 0 {
+			payload["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
+			if maxTokens <= budget {
+				payload["max_tokens"] = budget + 1024
+			}
 		}
 	}
 	return payload
@@ -64,6 +70,10 @@ func anthropicPayload(req Request) map[string]any {
 const maxAnthropicMessageBreakpoints = 3
 
 func anthropicMessages(messages []Message) []any {
+	return anthropicMessagesWithOptions(messages, true)
+}
+
+func anthropicMessagesWithOptions(messages []Message, includeThinking bool) []any {
 	out := make([]any, 0, len(messages))
 	var lastCacheable map[string]any
 	var explicitCached []map[string]any
@@ -112,7 +122,7 @@ func anthropicMessages(messages []Message) []any {
 				blocks = append(blocks, b)
 				lastCacheable = b
 			case PartReasoning:
-				if p.Reasoning == nil || (p.Reasoning.Protocol != "" && p.Reasoning.Protocol != ProtocolAnthropic) {
+				if !includeThinking || p.Reasoning == nil || (p.Reasoning.Protocol != "" && p.Reasoning.Protocol != ProtocolAnthropic) {
 					continue
 				}
 				var b map[string]any
@@ -160,19 +170,20 @@ type anthropicUsage struct {
 }
 
 func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Event, error] {
-	withThinking := effortBudget(req.Effort) > 0 && !c.isFieldRejected(ProtocolAnthropic, "thinking", req.Model)
+	thinkingRejected := c.isFieldRejected(ProtocolAnthropic, "thinking", req.Model)
+	withThinking := effortBudget(req.Effort) > 0 && !thinkingRejected
 	payloadReq := req
 	if !withThinking {
 		payloadReq.Effort = ""
 	}
-	payload := anthropicPayload(payloadReq)
+	payload := anthropicPayloadWithOptions(payloadReq, !thinkingRejected)
 	session := effectiveSessionID(req)
 	resp, err := c.post(ctx, ProtocolAnthropic, payload, session)
 	var e *HTTPError
 	if withThinking && errors.As(err, &e) && e.anthropicThinkingRejected {
 		noEffortReq := req
 		noEffortReq.Effort = ""
-		payload = anthropicPayload(noEffortReq)
+		payload = anthropicPayloadWithOptions(noEffortReq, false)
 		resp, err = c.post(ctx, ProtocolAnthropic, payload, session)
 		if err == nil {
 			c.markFieldRejected(ProtocolAnthropic, "thinking", req.Model)

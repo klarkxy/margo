@@ -228,17 +228,15 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 			switch protocol {
 			case ProtocolOpenAIChat:
 				e.chatCacheKeyRejected = strings.Contains(lowerBody, "prompt_cache_key") || fieldRejectedError(b, "prompt_cache_key")
-				e.chatReasoningEffortRejected = strings.Contains(lowerBody, "reasoning_effort") || fieldRejectedError(b, "reasoning_effort")
+				e.chatReasoningEffortRejected = isUnsupportedFieldError(b, lowerBody, "reasoning_effort")
 			case ProtocolOpenAIResponses:
-				e.responsesReasoningRejected = fieldRejectedError(b, "reasoning") ||
-					fieldRejectedError(b, "reasoning.effort") ||
-					strings.Contains(lowerBody, "reasoning.effort") ||
-					(strings.Contains(lowerBody, "reasoning") && !strings.Contains(lowerBody, "encrypted_content") && !strings.Contains(lowerBody, "include"))
+				if !strings.Contains(lowerBody, "encrypted_content") && !strings.Contains(lowerBody, "include") {
+					e.responsesReasoningRejected = isUnsupportedFieldError(b, lowerBody, "reasoning.effort", "reasoning")
+				} else if strings.Contains(lowerBody, "reasoning.effort") {
+					e.responsesReasoningRejected = isUnsupportedFieldError(b, lowerBody, "reasoning.effort")
+				}
 			case ProtocolAnthropic:
-				e.anthropicThinkingRejected = fieldRejectedError(b, "thinking") ||
-					fieldRejectedError(b, "budget_tokens") ||
-					strings.Contains(lowerBody, "thinking") ||
-					strings.Contains(lowerBody, "budget_tokens")
+				e.anthropicThinkingRejected = isUnsupportedFieldError(b, lowerBody, "thinking", "budget_tokens")
 			}
 		}
 		return nil, e

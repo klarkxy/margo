@@ -178,6 +178,144 @@ func fieldRejectedError(body []byte, field string) bool {
 	return false
 }
 
+// isUnsupportedFieldError reports whether an HTTP 400/422 error body indicates
+// that one of fields is unknown/unsupported as a request parameter (rather than
+// an invalid enum value or a combination conflict with another parameter such
+// as tool_choice or max_tokens).
+func isUnsupportedFieldError(body []byte, sanitizedLower string, fields ...string) bool {
+	var failure struct {
+		Error struct {
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+			Param   string `json:"param"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Detail []struct {
+			Type string `json:"type"`
+			Loc  []any  `json:"loc"`
+			Msg  string `json:"msg"`
+		} `json:"detail"`
+	}
+	parsed := json.Unmarshal(body, &failure) == nil
+
+	matchesField := func(s string) bool {
+		lower := strings.ToLower(s)
+		for _, f := range fields {
+			if lower == f || strings.Contains(lower, f) {
+				return true
+			}
+		}
+		return false
+	}
+
+	paramMatch := false
+	locMatch := false
+	locExtra := false
+	locValueErr := false
+	msgLower := sanitizedLower
+	if parsed {
+		if failure.Error.Message != "" {
+			msgLower = strings.ToLower(failure.Error.Message)
+		}
+		if failure.Error.Param != "" && matchesField(failure.Error.Param) {
+			paramMatch = true
+		}
+		for _, detail := range failure.Detail {
+			hit := false
+			for _, loc := range detail.Loc {
+				if s, ok := loc.(string); ok && matchesField(s) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				continue
+			}
+			locMatch = true
+			dType := strings.ToLower(detail.Type)
+			dMsg := strings.ToLower(detail.Msg)
+			if strings.Contains(dType, "enum") || strings.Contains(dType, "literal") || strings.Contains(dType, "value_error") {
+				locValueErr = true
+			}
+			if dType == "extra_forbidden" || containsAnySubstr(dMsg,
+				"extra", "not permitted", "unknown", "unsupported", "unrecognized", "not allowed", "unexpected",
+			) {
+				locExtra = true
+			}
+		}
+	}
+
+	if !paramMatch && !locMatch && !matchesField(msgLower) {
+		return false
+	}
+	if locValueErr {
+		return false
+	}
+	if parsed {
+		switch strings.ToLower(strings.TrimSpace(failure.Error.Code)) {
+		case "invalid_value", "invalid_enum", "enum":
+			return false
+		}
+	}
+	// Reject value/range errors and cross-parameter conflicts so they never
+	// disable effort/thinking permanently for the model.
+	if containsAnySubstr(msgLower,
+		"invalid value",
+		"must be one of",
+		"supported values",
+		"allowed values",
+		"valid values",
+		"expected one of",
+		"tool_choice",
+		"cannot be used with",
+		"cannot be combined",
+		"max_tokens",
+		"must be greater than",
+		"must be less than",
+		"at least",
+		"minimum",
+		"maximum",
+	) {
+		return false
+	}
+
+	if locExtra {
+		return true
+	}
+	if parsed {
+		switch strings.ToLower(strings.TrimSpace(failure.Error.Code)) {
+		case "unknown_parameter", "unsupported_parameter", "extra_forbidden", "unrecognized_request_argument":
+			return true
+		}
+	}
+	return containsAnySubstr(msgLower,
+		"unknown parameter",
+		"unknown field",
+		"unrecognized",
+		"extra field",
+		"extra inputs are not permitted",
+		"unexpected keyword",
+		"unexpected field",
+		"additional properties are not allowed",
+		"unsupported parameter",
+		"unsupported field",
+		"unsupported option",
+		"not supported",
+		"does not support",
+		"not allowed",
+		"not permitted",
+	)
+}
+
+func containsAnySubstr(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	payload := openAIChatPayload(req)
 	session := effectiveSessionID(req)
