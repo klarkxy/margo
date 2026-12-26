@@ -267,6 +267,27 @@ type AttemptView struct {
 	Publish     *state.Publication  `json:"publish,omitempty"`
 }
 
+type StatusSummary struct {
+	Attempts      map[string]int
+	Publish       map[string]int
+	WatchHour     int
+	WatchDay      int
+	DayTokens     int64
+	RepoDayTokens map[string]int64
+}
+
+type attemptIndexMeta struct {
+	outcome       string
+	publishStatus string
+	metricDay     int64
+	metricSlot    int
+	watchDay      int64
+	watchSlot     int
+	hasPublish    bool
+	hasMetricDay  bool
+	hasWatchDay   bool
+}
+
 type tokenSpend struct {
 	at     time.Time
 	repo   string
@@ -314,6 +335,13 @@ type Engine struct {
 	attempts             map[string]*AttemptView
 	order                []string
 	attemptPositions     map[string]int
+	attemptMeta          []attemptIndexMeta
+	outcomeCounts        map[string]int
+	publishCounts        map[string]int
+	metricByDay          map[int64][]int
+	watchStartByDay      map[int64][]int
+	hasWatchDay          bool
+	maxWatchDay          int64
 	replayedAttempts     int
 	lastByDraft          map[string]string
 	deferred             map[string]deferredPublication
