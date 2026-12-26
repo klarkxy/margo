@@ -306,7 +306,7 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 	if !e.shutdown && d.Action == policy.ActionWait && d.At.After(now) && !isReadWait(d.Reason) {
 		epoch, version := pr.timerEpoch, e.pullVersion(pr.key)
 		key := pr.key
-		delay := d.At.Sub(now)
+		delay := d.At.Sub(e.clock.Now())
 		pr.timerStop = e.clock.AfterFunc(delay, func() {
 			e.send(func() {
 				if e.shutdown || e.prs[key] != pr || pr.timerEpoch != epoch || version != e.pullVersion(key) {
