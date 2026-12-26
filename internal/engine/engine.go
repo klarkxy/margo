@@ -305,6 +305,7 @@ type Engine struct {
 	nextBatch         time.Time
 	preparing         map[string]*detailRead
 	preparingPriority map[state.PRKey]*detailRead
+	preparedPriority  map[state.PRKey]priorityPreflight
 	lastRepo          string
 	preferFresh       bool
 	scopeRevision     uint64

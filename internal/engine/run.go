@@ -500,7 +500,9 @@ func (e *Engine) loop(ctx context.Context) {
 }
 
 func (e *Engine) wakePool() {
-	if e.shutdown || e.paused || e.recoveryFailed {
+	// Pausing watch does not pause an explicit local request.
+	if e.shutdown || e.recoveryFailed {
+		e.pool.SetPriorityWaiters(nil, 0)
 		return
 	}
 	e.dispatch(e.clock.Now())
@@ -519,6 +521,7 @@ func (e *Engine) runningAttempts() []*runningAttempt {
 
 func (e *Engine) beginShutdown() {
 	e.shutdown = true
+	e.pool.SetPriorityWaiters(nil, 0)
 	e.stopReplies()
 	if e.batchTimer != nil {
 		e.batchTimer()
