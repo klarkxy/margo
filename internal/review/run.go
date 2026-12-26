@@ -1383,7 +1383,8 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		Finish:          directionsFinishForMax(opts.Experiments.ReasoningFirst, scaleBudget.MaxDirections, logger),
 	}
 	activeStart := time.Now()
-	res, runErr := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithOptionsAndMax(opts.Input, common.changeHintsFor(opts.Input), opts.Language, opts.Experiments.ReasoningFirst, scaleBudget.MaxDirections)}})
+	hints := plannerHints(common.changeHintsFor(opts.Input), survey.Messages)
+	res, runErr := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithOptionsAndMax(opts.Input, hints, opts.Language, opts.Experiments.ReasoningFirst, scaleBudget.MaxDirections)}})
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
@@ -1638,7 +1639,7 @@ func runDirectionReviewersWithCheckpoint(
 				OnCheckpoint:          onCheckpoint,
 				OnFirstResponse:       gateRelease,
 			}
-			checklistsSection := snap.RenderDirectionSection(directions[k-1], reviewed)
+			checklistsSection := snap.directionChecklistForHistory(directions[k-1], reviewed, history)
 			initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithBudget(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst, scaleBudget.DirectionMaxTurns)}}
 			activeStart := time.Now()
 			res, err := runAgent(ctx, slot.Client, cfg, initial)

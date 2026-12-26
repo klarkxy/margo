@@ -397,11 +397,7 @@ func (s *checklistSnapshot) RenderReviewSection(paths []string) string {
 }
 
 func (s *checklistSnapshot) RenderDirectionSection(d Direction, reviewed []*diff.File) string {
-	if s == nil {
-		return ""
-	}
-	paths, priority := directionChecklistPlan(d, reviewed)
-	return formatReviewChecklistSection(renderChecklistsWithLookup(paths, s.lookup, s.byteCap, priority))
+	return s.directionChecklistForHistory(d, reviewed, nil)
 }
 
 func (s *checklistSnapshot) RenderSurveySection(paths []string) string {
