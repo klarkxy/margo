@@ -362,6 +362,61 @@ func identicalReadLines(prev, next contextReadWindow) bool {
 	return true
 }
 
+func (w contextReadWindow) receipt(first, last int) string {
+	return fmt.Sprintf("[Unchanged in context: %s lines %d-%d (of %d lines) are identical to the earlier read of lines %d-%d above.]\n", w.prefix, first, last, w.total, w.first, w.last)
+}
+
+// ResolveHeadReadReceipts recovers only the numbered ranges that a resumed
+// worker actually requested. Its inherited history alone is not evidence.
+// A fresh disk read could produce a different answer from the saved one.
+func ResolveHeadReadReceipts(prior []llm.Message, call *llm.ToolUse, output string) []ReadSection {
+	if call == nil || !strings.Contains(output, dedupReceiptPrefix) || strings.HasSuffix(output, hardTruncatedSuffix) {
+		return nil
+	}
+	var reads []contextReadWindow
+	var restored []ReadSection
+	resolve := func(path, body string) {
+		first, last, ok := parseDedupReceiptSpan(body)
+		if !ok {
+			return
+		}
+		if reads == nil {
+			reads = collectContextReads(prior)
+		}
+		for i := len(reads) - 1; i >= 0; i-- {
+			w := reads[i]
+			if w.tool != "read_file" || !headerMatchesCall(w.tool, path, w.prefix) || w.first > last || w.last < first {
+				continue
+			}
+			if w.first <= first && last <= w.last && body == w.receipt(first, last) {
+				restored = append(restored, ReadSection{Path: w.prefix, First: first, Last: last, Output: w.content})
+			}
+			break
+		}
+	}
+	switch call.Name {
+	case "read_file":
+		if args, ok := parseReadCallArgs(call.Args); ok && !args.Outline {
+			resolve(args.Path, output)
+		}
+	case "read_files":
+		args, ok := parseBatchReadCallArgs(call.Args)
+		if !ok {
+			return nil
+		}
+		sections, ok := splitBatchReadSections(output, len(args.Files))
+		if !ok {
+			return nil
+		}
+		for i, item := range args.Files {
+			if !item.Base && !item.Outline {
+				resolve(item.Path, sections[i])
+			}
+		}
+	}
+	return restored
+}
+
 func dedupSingleSection(toolName, rawPath string, outline bool, body string, prior []contextReadWindow) (string, []contextReadWindow) {
 	w, ok := extractReadWindow(toolName, rawPath, outline, body)
 	if !ok {
@@ -373,8 +428,7 @@ func dedupSingleSection(toolName, rawPath string, outline bool, body string, pri
 			continue
 		}
 		if prev.total == w.total && prev.first <= w.first && w.last <= prev.last && identicalReadLines(prev, w) {
-			receipt := fmt.Sprintf("[Unchanged in context: %s lines %d-%d (of %d lines) are identical to the earlier read of lines %d-%d above.]\n", w.prefix, w.first, w.last, w.total, prev.first, prev.last)
-			return receipt, prior
+			return prev.receipt(w.first, w.last), prior
 		}
 		// Do not skip over a more recent conflicting range.
 		break

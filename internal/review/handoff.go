@@ -134,28 +134,7 @@ func slimSurveyHistory(common CommonPrompts, surveyTaskText string, survey agent
 	assistantText := summary
 	history := []llm.Message{msg0}
 	if len(reads) > 0 && budget > 0 {
-		var included []citedExcerpt
-		used := 0
-		// Reserve room for current code before spending the rest on
-		// historical comparisons, even if a batch listed its base first.
-		for _, base := range []bool{false, true} {
-			for _, r := range reads {
-				if r.isBase != base {
-					continue
-				}
-				label := r.path
-				if r.isBase {
-					label += " (base)"
-				}
-				entry := "### " + label + "\n" + strings.TrimSpace(r.output)
-				tok := agent.EstimateTextTokens(entry) + 4
-				if used+tok > budget {
-					continue
-				}
-				used += tok
-				included = append(included, citedExcerpt{r.message, entry, tok})
-			}
-		}
+		included, used := selectCitedExcerpts(reads, budget)
 		slices.SortStableFunc(included, func(a, b citedExcerpt) int { return a.message - b.message })
 		if warmHome {
 			end, covered := cachedSurveyPrefix(survey.Messages, included, budget-used)
@@ -180,6 +159,57 @@ func slimSurveyHistory(common CommonPrompts, surveyTaskText string, survey agent
 	}
 
 	return markLastPartCache(append(history, llm.TextMessage("assistant", assistantText)))
+}
+
+func (r surveySourceRead) covers(other surveySourceRead) bool {
+	return r.path == other.path && r.isBase == other.isBase && r.first <= other.first && r.last >= other.last
+}
+
+// Keep a narrower citation until its replacement actually fits. Reserve
+// space for current code before considering historical comparisons.
+func selectCitedExcerpts(reads []surveySourceRead, budget int) ([]citedExcerpt, int) {
+	type selection struct {
+		read    surveySourceRead
+		excerpt citedExcerpt
+	}
+	var chosen []selection
+	used := 0
+	for _, base := range []bool{false, true} {
+	nextRead:
+		for _, r := range reads {
+			if r.isBase != base {
+				continue
+			}
+			reclaim := 0
+			for _, prev := range chosen {
+				if prev.read.covers(r) {
+					continue nextRead
+				}
+				if r.covers(prev.read) {
+					reclaim += prev.excerpt.tokens
+				}
+			}
+			label := r.path
+			if base {
+				label += " (base)"
+			}
+			entry := "### " + label + "\n" + strings.TrimSpace(r.output)
+			cost := agent.EstimateTextTokens(entry) + 4
+			if used-reclaim+cost > budget {
+				continue
+			}
+			if reclaim > 0 {
+				chosen = slices.DeleteFunc(chosen, func(prev selection) bool { return r.covers(prev.read) })
+			}
+			used += cost - reclaim
+			chosen = append(chosen, selection{r, citedExcerpt{r.message, entry, cost}})
+		}
+	}
+	out := make([]citedExcerpt, len(chosen))
+	for i, s := range chosen {
+		out[i] = s.excerpt
+	}
+	return out, used
 }
 
 // Keep complete, consecutive tool turns that the planner has already read
@@ -283,36 +313,11 @@ func extractSurveyCitedReads(messages []llm.Message, summary string) []surveySou
 		return nil
 	}
 
-	// Deduplicate superseded reads: if a later read covers the same or wider
-	// line range of the same (path, isBase), drop the earlier superseded read;
-	// if an earlier read already strictly covers a later read, drop the later one.
-	deduped := make([]surveySourceRead, 0, len(rawReads))
-	for _, r := range rawReads {
-		coveredByExisting := false
-		kept := deduped[:0]
-		for _, prev := range deduped {
-			if prev.path == r.path && prev.isBase == r.isBase {
-				if prev.first <= r.first && prev.last >= r.last && prev.output != "" {
-					coveredByExisting = true
-					kept = append(kept, prev)
-					continue
-				}
-				if r.first <= prev.first && r.last >= prev.last {
-					continue // prev is superseded by r
-				}
-			}
-			kept = append(kept, prev)
-		}
-		deduped = kept
-		if !coveredByExisting {
-			deduped = append(deduped, r)
-		}
-	}
-
+	// Keep affordable alternatives until the destination's budget is known.
 	// Keep only reads cited in survey.Text so uncited exploratory noise is stripped.
 	lowerSummary := strings.ReplaceAll(strings.ToLower(summary), "\\", "/")
 	var cited []surveySourceRead
-	for _, r := range deduped {
+	for _, r := range rawReads {
 		if readPathCited(lowerSummary, r.path) {
 			cited = append(cited, r)
 		}

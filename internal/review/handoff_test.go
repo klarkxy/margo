@@ -12,9 +12,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 )
 
-func TestWarmCompactHandoffReusesOnlyCompleteHomeTurns(t *testing.T) {
-	opts := Options{Model: "home", ContextWindow: 256_000, surveyTaskText: "task"}
-	common := CommonPrompts{Repository: "repo", Change: "diff"}
+func largeCitedSurvey(common CommonPrompts) agent.Result {
 	survey := agent.Result{Text: "See a.go and b.go for the two call sites.", Messages: []llm.Message{{Role: "user", Parts: surveyInitialParts(common, "task")}}}
 	add := func(id, tool, args, content string) {
 		survey.Messages = append(survey.Messages,
@@ -29,6 +27,13 @@ func TestWarmCompactHandoffReusesOnlyCompleteHomeTurns(t *testing.T) {
 	add("two", "grep", `{"pattern":"noise"}`, strings.Repeat("noise ", 70_000))
 	add("three", "read_file", `{"path":"b.go"}`, "b.go (lines 1-1 of 1)\n    1  second-source\n")
 	survey.Messages = append(survey.Messages, llm.TextMessage("assistant", survey.Text))
+	return survey
+}
+
+func TestWarmCompactHandoffReusesOnlyCompleteHomeTurns(t *testing.T) {
+	opts := Options{Model: "home", ContextWindow: 256_000, surveyTaskText: "task"}
+	common := CommonPrompts{Repository: "repo", Change: "diff"}
+	survey := largeCitedSurvey(common)
 	history, full := directionHistory(opts, common, survey, 5, true)
 	if full {
 		t.Fatal("oversized transcript must be compacted")
@@ -58,6 +63,35 @@ func TestWarmCompactHandoffReusesOnlyCompleteHomeTurns(t *testing.T) {
 	survey.Messages[2].Parts[0].ToolResult.ToolUseID = "wrong"
 	if end, _ := cachedSurveyPrefix(survey.Messages, []citedExcerpt{{message: 2, tokens: 3000}}, 9000); end != 0 {
 		t.Fatal("unpaired tool results cannot cross the cut")
+	}
+}
+
+func TestCompactHandoffRetainsAffordableBaseRead(t *testing.T) {
+	summary := "Check api/types.go:105 against the base."
+	narrow := "base version of api/types.go (lines 105-105 of 1000)\n  105  narrow evidence\n"
+	wide := "base version of api/types.go (lines 1-1000 of 1000)\n    1  wide evidence " + strings.Repeat("data ", 14000) + "\n  105  narrow evidence\n 1000  last\n"
+	for _, reverse := range []bool{false, true} {
+		survey := agent.Result{Text: summary, Messages: []llm.Message{llm.TextMessage("user", "task")}}
+		add := func(id, name, args, output string) {
+			survey.Messages = append(survey.Messages,
+				llm.Message{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: id, Name: name, Args: json.RawMessage(args)}}}},
+				llm.Message{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: id, Content: output}}}})
+		}
+		direct := func() { add("a", "read_base_file", `{"path":"api/types.go","start_line":105,"end_line":105}`, narrow) }
+		if !reverse {
+			direct()
+		}
+		add("b", "read_files", `{"files":[{"path":"api/types.go","base":true}]}`, "=== [1/1] ===\n"+wide)
+		if reverse {
+			direct()
+		}
+		for _, window := range []int{32000, 256000} {
+			msgs := slimSurveyHistory(CommonPrompts{}, "task", survey, window, false)
+			text := msgs[1].Parts[0].Text
+			if strings.Count(text, "narrow evidence") != 1 || strings.Contains(text, "wide evidence") != (window == 256000) || !strings.Contains(text, "### api/types.go (base)") || agent.EstimateMessagesTokens(msgs) > window*45/100 {
+				t.Errorf("window=%d reverse=%v handoff: %.200s", window, reverse, text)
+			}
+		}
 	}
 }
 

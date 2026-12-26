@@ -70,6 +70,7 @@ type Checkpoint struct {
 	Directions    []Direction         `json:"directions,omitempty"`
 	Assessment    *finding.Assessment `json:"assessment,omitempty"`
 	PlannerReport *AgentReport        `json:"planner_report,omitempty"`
+	PlannerCold   bool                `json:"planner_cold,omitempty"`
 
 	CompletedReviewers map[string]CompletedReviewer `json:"completed_reviewers,omitempty"`
 
@@ -555,14 +556,21 @@ func (c *checkpointCoordinator) recordSurveyDone(res agent.Result, report AgentR
 	c.persist(seq)
 }
 
-func (c *checkpointCoordinator) directionsState() ([]Direction, *finding.Assessment, AgentReport, bool) {
+type savedPlan struct {
+	directions []Direction
+	assessment *finding.Assessment
+	report     AgentReport
+	warm       bool
+}
+
+func (c *checkpointCoordinator) directionsState() *savedPlan {
 	if c == nil {
-		return nil, nil, AgentReport{}, false
+		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.cp.Directions) == 0 {
-		return nil, nil, AgentReport{}, false
+		return nil
 	}
 	dirs := make([]Direction, len(c.cp.Directions))
 	for i, d := range c.cp.Directions {
@@ -577,10 +585,16 @@ func (c *checkpointCoordinator) directionsState() ([]Direction, *finding.Assessm
 	} else {
 		report = AgentReport{Name: "planner", Kind: "planner"}
 	}
-	return dirs, finding.CloneAssessment(c.cp.Assessment), report, true
+	// Preserve the handoff that determined the worker's base history.
+	// Older checkpoints default to warm, as before. A different endpoint
+	// always receives a synthetic history without the original tool turns.
+	return &savedPlan{
+		directions: dirs, assessment: finding.CloneAssessment(c.cp.Assessment), report: report,
+		warm: !c.cp.PlannerCold && c.cp.SurveyEndpoint == c.endpoint,
+	}
 }
 
-func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, assessment *finding.Assessment, report AgentReport) {
+func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, assessment *finding.Assessment, report AgentReport, warm bool) {
 	if c == nil || len(directions) == 0 {
 		return
 	}
@@ -602,6 +616,7 @@ func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, ass
 	c.cp.Directions = dirs
 	c.cp.Assessment = clonedAssessment
 	c.cp.PlannerReport = &repCopy
+	c.cp.PlannerCold = !warm
 	delete(c.cp.InProgressAgents, "planner")
 	seq := c.markDirtyLocked()
 	c.mu.Unlock()

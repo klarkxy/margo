@@ -111,12 +111,12 @@ type recheckRead struct {
 
 type recheckFileReader struct {
 	agent.Tool
-	outputs   *agent.OutputStore
-	batchTool agent.Tool
-	mu        sync.Mutex
-	reads     []recheckRead
-	head      string
-	pages     map[string][]byteSpan
+	outputs *agent.OutputStore
+
+	mu    sync.Mutex
+	reads []recheckRead
+	head  string
+	pages map[string][]byteSpan
 }
 
 type recheckBatchFileReader struct {
@@ -143,19 +143,19 @@ func trackRecheckReads(toolset []agent.Tool) ([]agent.Tool, *recheckFileReader) 
 				toolset = slices.Clone(toolset)
 				cloned = true
 			}
-			reader.batchTool = tool
+
 			toolset[i] = &recheckBatchFileReader{Tool: tool, tracker: reader}
 		}
 	}
 	return toolset, reader
 }
 
-func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, cp *agent.TurnCheckpoint) {
+func (r *recheckFileReader) seedFromResumedTurnCheckpoint(cp *agent.TurnCheckpoint) {
 	if r == nil || cp == nil || cp.BaseHistoryLen < 0 || cp.BaseHistoryLen >= len(cp.Messages) {
 		return
 	}
 	callsByID := map[string]*llm.ToolUse{}
-	for _, msg := range cp.Messages[cp.BaseHistoryLen:] {
+	for i, msg := range cp.Messages[cp.BaseHistoryLen:] {
 		for _, part := range msg.Parts {
 			switch part.Kind {
 			case llm.PartToolUse:
@@ -178,35 +178,30 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, c
 							r.recordPage(page)
 						}
 					}
-				case "read_file":
-					if p, first, last, ok := agent.HeadReadWindow(tu.Args, content); ok {
-						r.mu.Lock()
-						r.reads = append(r.reads, recheckRead{path: p, output: content, first: first, last: last})
-						r.mu.Unlock()
-					} else if strings.HasPrefix(content, "[Unchanged in context:") && r.Tool != nil {
-						_, _ = r.Call(ctx, tu.Args)
+				case "read_file", "read_files":
+					var windows []agent.ReadSection
+					if tu.Name == "read_files" {
+						windows = agent.BatchHeadReadWindows(tu.Args, content)
+					} else if p, first, last, ok := agent.HeadReadWindow(tu.Args, content); ok {
+						windows = []agent.ReadSection{{Path: p, Output: content, First: first, Last: last}}
 					}
-				case "read_files":
-					if windows := agent.BatchHeadReadWindows(tu.Args, content); len(windows) > 0 {
-						r.mu.Lock()
-						for _, w := range windows {
-							r.reads = append(r.reads, recheckRead{path: w.Path, output: w.Output, first: w.First, last: w.Last})
-						}
-						r.mu.Unlock()
-					} else if !strings.HasSuffix(content, "\n[output truncated]\n") && strings.Contains(content, "[Unchanged in context:") && r.batchTool != nil {
-						if out, err := r.batchTool.Call(ctx, tu.Args); err == nil {
-							if windows := agent.BatchHeadReadWindows(tu.Args, out); len(windows) > 0 {
-								r.mu.Lock()
-								for _, w := range windows {
-									r.reads = append(r.reads, recheckRead{path: w.Path, output: w.Output, first: w.First, last: w.Last})
-								}
-								r.mu.Unlock()
-							}
-						}
-					}
+					prior := cp.Messages[:cp.BaseHistoryLen+i]
+					windows = append(windows, agent.ResolveHeadReadReceipts(prior, tu, content)...)
+					r.recordWindows(windows)
 				}
 			}
 		}
+	}
+}
+
+func (r *recheckFileReader) recordWindows(windows []agent.ReadSection) {
+	if len(windows) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, w := range windows {
+		r.reads = append(r.reads, recheckRead{path: w.Path, output: w.Output, first: w.First, last: w.Last})
 	}
 }
 
@@ -233,13 +228,7 @@ func (r *recheckBatchFileReader) Call(ctx context.Context, raw json.RawMessage) 
 	if err != nil || len(output) > agent.ModelOutputCap || strings.ContainsRune(output, 0) {
 		return output, err
 	}
-	if windows := agent.BatchHeadReadWindows(raw, output); len(windows) > 0 {
-		r.tracker.mu.Lock()
-		for _, w := range windows {
-			r.tracker.reads = append(r.tracker.reads, recheckRead{path: w.Path, output: w.Output, first: w.First, last: w.Last})
-		}
-		r.tracker.mu.Unlock()
-	}
+	r.tracker.recordWindows(agent.BatchHeadReadWindows(raw, output))
 	return output, nil
 }
 
@@ -466,7 +455,7 @@ func runRecheckWithCheckpoint(
 	toolset, fileReader := trackRecheckReads(toolset)
 	resume, onCheckpoint := cp.agentHooks("recheck", len(history), slot.Name)
 	fileReader.head = opts.Input.Head
-	fileReader.seedFromResumedTurnCheckpoint(ctx, resume)
+	fileReader.seedFromResumedTurnCheckpoint(resume)
 	cfg := agent.RunConfig{
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,

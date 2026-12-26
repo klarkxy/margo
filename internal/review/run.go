@@ -586,21 +586,23 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			var plannerAssessment *finding.Assessment
 			var plannerReport AgentReport
 			var plannerUsage llm.Usage
-			var plannerDur time.Duration
+			var plannerWarm bool
 			plannerFallback := false
-			if savedDirs, savedAssessment, savedReport, ok := cp.directionsState(); ok {
-				directions = savedDirs
-				plannerAssessment = savedAssessment
-				plannerReport = savedReport
+			if saved := cp.directionsState(); saved != nil {
+				directions = saved.directions
+				plannerAssessment = saved.assessment
+				plannerReport = saved.report
+				plannerWarm = saved.warm
 				result.Agents = append(result.Agents, plannerReport)
 			} else {
 				progress("plan")
 				planStarted := time.Now()
 				directions, plannerAssessment, plannerReport, plannerUsage, err = runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, cp, addUsage)
-				plannerDur = time.Since(planStarted)
+				plannerDur := time.Since(planStarted)
 				result.Agents = append(result.Agents, plannerReport)
 				if err == nil {
-					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport)
+					plannerWarm = isPlannerCacheWarm(plannerUsage, plannerDur, false)
+					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport, plannerWarm)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
 					if !endpointBlocksFallback(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
@@ -618,7 +620,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			}
 			if err == nil {
 				result.Assessment = plannerAssessment
-				plannerWarm := isPlannerCacheWarm(plannerUsage, plannerDur, plannerFallback)
+
 				workerCount := len(directions)
 				if len(opts.Input.Prior) > 0 && opts.RefreshPrior == nil {
 					workerCount++
