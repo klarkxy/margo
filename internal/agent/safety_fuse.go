@@ -135,9 +135,9 @@ func checkWindowSafetyFuse(contextWindow, reportedPromptTokens int, system strin
 	return effective, effective >= maxInputBudget(win)
 }
 
-// trimToolResultsForWrapUp deterministically trims the largest tool_result
-// payloads after frozenEnd until the estimated prompt fits inside maxInput.
-// Pass 1 trims large tool results to a 256-byte preview (or omitted placeholder
+// trimToolResultsForWrapUp works backward from the newest tool results so
+// earlier cached messages remain byte-identical. Within each turn prefer
+// the largest result. Pass 1 keeps a preview (or an omitted placeholder
 // when smaller); if saved < excessTokens, Pass 2 collapses any remaining or
 // previously-previewed tool results above the placeholder size down to
 // trimmedToolResultOmitted. It preserves frozen L0-L2 prefixes and every
@@ -168,11 +168,11 @@ func trimToolResultsForWrapUp(messages []llm.Message, frozenEnd, excessTokens in
 			}
 		}
 		slices.SortFunc(cands, func(a, b candidate) int {
-			if a.tokens != b.tokens {
-				return b.tokens - a.tokens
-			}
 			if a.msgIdx != b.msgIdx {
 				return b.msgIdx - a.msgIdx
+			}
+			if a.tokens != b.tokens {
+				return b.tokens - a.tokens
 			}
 			return a.partIdx - b.partIdx
 		})
@@ -187,7 +187,10 @@ func trimToolResultsForWrapUp(messages []llm.Message, frozenEnd, excessTokens in
 		msg := &messages[c.msgIdx]
 		clonedParts := append([]llm.Part(nil), msg.Parts...)
 		tr := *clonedParts[c.partIdx].ToolResult
-		preview := truncateUTF8Prefix(tr.Content, trimmedToolResultPreviewMax) + trimmedToolResultNotice
+		// A small overrun should not discard the entire last source read.
+		// Keep as much of the original text as the remaining budget permits.
+		target := c.tokens - (excessTokens - saved) - EstimateTextTokens(trimmedToolResultNotice)
+		preview := wrapUpPreview(tr.Content, target) + trimmedToolResultNotice
 		newTok := EstimateTextTokens(preview)
 		if newTok >= c.tokens {
 			preview = trimmedToolResultOmitted
@@ -221,6 +224,24 @@ func trimToolResultsForWrapUp(messages []llm.Message, frozenEnd, excessTokens in
 		saved += c.tokens - omittedTok
 	}
 	return saved
+}
+
+func wrapUpPreview(text string, target int) string {
+	if target <= 0 {
+		return truncateUTF8Prefix(text, trimmedToolResultPreviewMax)
+	}
+	ascii, other := 0, 0
+	for i, r := range text {
+		if r < utf8.RuneSelf {
+			ascii++
+		} else {
+			other++
+		}
+		if (ascii+3)/4+other > target {
+			return truncateUTF8Prefix(text, max(i, trimmedToolResultPreviewMax))
+		}
+	}
+	return text
 }
 
 // compactTailForWrapUp drops oldest non-frozen (assistant, user) tool-exchange

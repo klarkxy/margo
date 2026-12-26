@@ -138,11 +138,13 @@ margo repos set my-org/service --inline-min-severity default
 margo config explain --repo my-org/service
 ```
 
-`conservative_filter` は重複排除後の軽量な保守的二次検証を制御し、`bug`・`security`・`investigate` のすべての指摘を評価対象として既定で有効（`true`）です。指摘が 0 件の場合はモデル呼び出しを行わず、推論強度を `low` に抑え、エラー時は fail-open で元の結果を保持します。主要な安全性・互換性カテゴリの削除を拒否し、リポジトリ内の矛盾根拠がない純粋な外部依存・バイナリアセット推測は削除します（リポジトリ内の根拠に基づく問題への外部依存削除・格下げはハードガードで阻止します）。部分的に外部検証が必要な指摘や未変更コードの既存指摘は `investigate` に格下げできます。無効にするには `config.json` に `"conservative_filter": false` を設定します（`margo config explain` で確認可能）。
+`conservative_filter` は重複排除後の軽量な保守的二次検証を制御し、`bug`・`security`・`investigate` のすべての指摘を評価対象として既定で有効（`true`）です。指摘が 0 件の場合はモデル呼び出しを行わず、通常は推論強度を `low` に抑え、エラー時は fail-open で元の結果を保持します。主要な安全性・互換性カテゴリの削除を拒否し、リポジトリ内の矛盾根拠がない純粋な外部依存・バイナリアセット推測は削除します（リポジトリ内の根拠に基づく問題への外部依存削除・格下げはハードガードで阻止します）。部分的に外部検証が必要な指摘や未変更コードの既存指摘は `investigate` に格下げできます。無効にするには `config.json` に `"conservative_filter": false` を設定します（`margo config explain` で確認可能）。
 
 `margo pr` と `margo post` には GitHub の資格情報が必要です。`margo serve` と `margo-tray` は資格情報がなくても起動できるため、起動後にトレイ（**設定 → 公開**）または CLI で、Margo 専用の GitHub アカウントにログインするか既存のログインを取り込めます。CLI では `margo github login --web`、`margo github import [login]`、`printf '%s\n' "$TOKEN" | margo github login --token-stdin` を使えます。専用の資格情報は OS の資格情報ストアの Margo 専用領域に保存され、ターミナルの既定の `gh` ログインは変わりません。`margo-tray` や `margo github use` によるアカウントの切り替えは、`margo serve` を再起動せずに反映されます。`github.user` が未設定なら `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` の順に参照します。`github.user` が設定されていて、Margo 用の資格情報が保存されていない場合は、`gh auth token --hostname github.com --user <user>` にフォールバックします。
 
 自動レビューの対象を絞り込む際、`watch.authors` が未指定または `null` なら `OWNER`、`MEMBER`、`COLLABORATOR` が使われます。`CONTRIBUTOR` も指定できますが、既定値には含まれません。明示的な空のリストは、どの作成者にも一致しません。未知のロールや前後に空白のある値が含まれている場合は、リストを修正して確定するまで自動判定を一時停止します。トレイがロールを暗黙に除外することはありません。
+
+`magpie/codex/gpt-6.3-astra` では推論強度を変えるとプロンプトキャッシュが無効になる場合があります。二次検証には調査時と同じ強度を使い、コンテキスト上限での終了処理には現在の強度を維持します。どちらもツールは無効です。この経路のウィンドウが明示されていればその値が優先されます。未指定の場合は標準の 272,000 トークンを使い、他の経路の拡張ウィンドウは参照しません。
 
 ## インラインでの再確認と要件に関する議論
 

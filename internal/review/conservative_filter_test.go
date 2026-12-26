@@ -264,11 +264,13 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 		}}
 
 		res, err := Run(t.Context(), Options{
-			Input:       input,
-			Plan:        "groups",
-			Client:      stream,
-			Model:       "fake",
-			Experiments: Experiments{ConservativeFilter: true},
+			Input:         input,
+			Plan:          "groups",
+			Client:        stream,
+			Model:         "codex/gpt-6.3-astra",
+			EndpointModel: "magpie/codex/gpt-6.3-astra",
+			Effort:        "medium",
+			Experiments:   Experiments{ConservativeFilter: true},
 		})
 		if err != nil {
 			t.Fatalf("Run failed: %v", err)
@@ -277,6 +279,11 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 			t.Fatalf("expected 4 LLM calls (survey + planner + direction + filter), got %d", len(reqs))
 		}
 		reviewerReq, filterReq := reqs[2], reqs[3]
+		for i, req := range reqs {
+			if req.Effort != "medium" || req.SessionID == "" || req.SessionID != filterReq.SessionID {
+				t.Fatalf("stage %d changed effort or cache key: %q, %q", i, req.Effort, req.SessionID)
+			}
+		}
 		// Verify L0 (tools + system), L1, and L2 are 100% byte-identical between reviewer and filter!
 		if reviewerReq.System != filterReq.System {
 			t.Fatal("L0 system prompt differed between reviewer and conservative filter")

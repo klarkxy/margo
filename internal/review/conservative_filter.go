@@ -397,6 +397,16 @@ func effectiveFilterEffort(slotEffort string) string {
 	}
 }
 
+func (opts Options) filterEffort(slot agentSlot) string {
+	// Direct Codex Astra partitions cached prefixes by reasoning effort.
+	// The filter starts at L2, so use the same effort as the initial survey.
+	// Keep tool_choice=none and the local tool execution guard intact.
+	if llm.EffortScopedCache(slot.Name) {
+		return opts.stageEffort(slot.Effort, stageSurvey)
+	}
+	return effectiveFilterEffort(opts.stageEffort(slot.Effort, stageConservativeFilter))
+}
+
 func rangeTouchesDiffHunk(path string, start, end int, input *source.ReviewInput, diffIdx diffEvidenceIndex) bool {
 	if input == nil {
 		return false
@@ -996,7 +1006,7 @@ func runConservativeFilter(
 	}
 	defer slot.release()
 	slot.report(&report)
-	filterEffort := effectiveFilterEffort(opts.stageEffort(slot.Effort, stageConservativeFilter))
+	filterEffort := opts.filterEffort(slot)
 	obs.SetModel(slotMetricsModel(slot), filterEffort, slot.spilled)
 
 	cfg := agent.RunConfig{

@@ -21,6 +21,15 @@ import (
 
 const Version = "0.1.0"
 
+// The direct upstream ID is distinct from Magpie's auto and group routes.
+const magpieCodexAstra = "codex/gpt-6.3-astra"
+
+// EffortScopedCache identifies routes where changing reasoning effort
+// invalidates a previously cached prompt even with the same session ID.
+func EffortScopedCache(selection string) bool {
+	return selection == store.LocalMagpieProviderName+"/"+magpieCodexAstra
+}
+
 func magpieSettingsPath() string {
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
 		return filepath.Join(xdg, "magpie", "settings.json")

@@ -249,7 +249,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			turnToolChoice = llm.ToolChoiceNone
 		}
 		if contextFuseActive {
-			turnEffort = ""
+			// Changing the effort on direct Astra invalidates the whole
+			// prompt cache. The output cap still bounds the final response.
+			if !llm.EffortScopedCache(cfg.checkpointIdentity()) {
+				turnEffort = ""
+			}
 			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)
 		}
 		req := llm.Request{
@@ -505,7 +509,12 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			reminderOverhead := EstimateTextTokens(limitReminderText)
 			saved := 0
 			if need := estNextTokens + reminderOverhead + 64 - maxIn; need > 0 {
-				saved = trimToolResultsForWrapUp(messages, frozenEnd, need)
+				// Prefer trimming new output over rewriting tokens already
+				// cached by the previous request. Keep every call paired.
+				saved = trimToolResultsForWrapUp(messages, max(frozenEnd, reqMsgCount), need)
+				if saved < need {
+					saved += trimToolResultsForWrapUp(messages[:reqMsgCount], frozenEnd, need-saved)
+				}
 			}
 			hardInputCap := win - wrapUpMaxTokens(win) - 32
 			if remaining := estNextTokens - saved + reminderOverhead - hardInputCap; remaining > 0 {
