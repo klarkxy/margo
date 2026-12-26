@@ -1,5 +1,8 @@
 # GitHub 故障恢复与 PR 调度验收文档（G01-G12）
 
+> [!NOTE]
+> 文中涉及 `internal/tray` 的测试用例与截图命令对应已被重写替换的旧版桌面界面，仅作历史记录；服务端行为部分仍然有效。
+
 本文档汇总 GitHub 故障恢复系列（[#274](https://github.com/klarkxy/margo/issues/274) 至 [#285](https://github.com/klarkxy/margo/issues/285)）的处理顺序、状态归属、重启恢复、发布差异、退避参数、任务索引与离线实测结果。
 
 上游仓库设置与条件解释（#263-#273）见[仓库配置验收索引](repo-settings-acceptance.md)。本系列聚焦运行期行为：沿用既有筛选语义，不依赖规则引擎改造；发现与核验不生成审查尝试记录；发布回执未知时沿用独立的核对（reconcile）流程。

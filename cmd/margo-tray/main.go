@@ -442,7 +442,7 @@ func main() {
 	closeTrayLog := initTrayLog()
 	defer closeTrayLog()
 	holder := &clientHolder{}
-	model := trayapp.NewModel(holder)
+	model := trayapp.NewApp(holder)
 	if prefsPath := trayapp.DefaultPrefsPath(); prefsPath != "" {
 		model.BindPrefsFile(prefsPath)
 	}
@@ -455,6 +455,7 @@ func main() {
 		default:
 		}
 	}
+	model.Wake = triggerPoll
 	var win *mygo.Window
 	var trayIcon *mygo.Tray
 	var targetsMu sync.Mutex
@@ -476,7 +477,7 @@ func main() {
 		targetsMu.Lock()
 		event := targets[id]
 		targetsMu.Unlock()
-		model.OpenNotification(pollCtx, event)
+		model.OpenNotification(event)
 		showWindow()
 	})
 	app.WhenReady(func() {
@@ -487,25 +488,9 @@ func main() {
 		}
 		win = mygo.NewWindow(mygo.WindowOptions{
 			Title: "Margo", Width: width, Height: height,
-			// Hide the native caption, but retain resize edges and Windows Snap
-			// support for the maximize button drawn by the view.
-			TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, Hidden: true,
+			MinWidth: 800, MinHeight: 560, Hidden: true,
 			Content: ui.View(model.View),
 		})
-		model.WindowControls = &trayapp.WindowControls{
-			Minimize: win.Minimize,
-			ToggleMaximize: func() {
-				if win.IsMaximized() {
-					win.Unmaximize()
-				} else {
-					win.Maximize()
-				}
-			},
-			Close:       win.Close,
-			IsMaximized: win.IsMaximized,
-		}
-		win.OnMaximize(win.Invalidate)
-		win.OnUnmaximize(win.Invalidate)
 		model.Redraw = func() {
 			if win != nil && model.WindowVisible() {
 				win.Invalidate()
@@ -519,28 +504,27 @@ func main() {
 			}
 		})
 		makeMenu := func() *mygo.Menu {
-			status, _, _, _, _, online := model.Snapshot()
-			pauseLabel := model.Text("pause")
-			if status.Paused {
-				pauseLabel = model.Text("resume")
+			paused, online := model.Paused()
+			pauseLabel := model.Text("tray.pause")
+			if paused {
+				pauseLabel = model.Text("tray.resume")
 			}
 			return mygo.NewMenu([]*mygo.MenuItem{
-				{Label: model.Text("openMargo"), Click: func(*mygo.MenuItem, *mygo.Window) { showWindow() }},
+				{Label: model.Text("tray.open"), Click: func(*mygo.MenuItem, *mygo.Window) { showWindow() }},
 				{Label: pauseLabel, Disabled: !online, Click: func(*mygo.MenuItem, *mygo.Window) {
 					model.Run(func(ctx context.Context) error {
-						if status.Paused {
+						if paused {
 							return model.Resume(ctx)
 						}
 						return model.Pause(ctx)
 					})
 				}},
-				{Label: model.Text("openAtLogin"), Type: mygo.MenuItemCheckbox, Checked: app.OpenAtLogin(), Click: func(item *mygo.MenuItem, _ *mygo.Window) { _ = app.SetOpenAtLogin(item.IsChecked()) }},
-				{Label: model.Text("cfgNotifications"), Type: mygo.MenuItemCheckbox, Checked: model.NotificationsEnabled(), Click: func(item *mygo.MenuItem, _ *mygo.Window) {
+				{Label: model.Text("tray.openAtLogin"), Type: mygo.MenuItemCheckbox, Checked: app.OpenAtLogin(), Click: func(item *mygo.MenuItem, _ *mygo.Window) { _ = app.SetOpenAtLogin(item.IsChecked()) }},
+				{Label: model.Text("tray.notify"), Type: mygo.MenuItemCheckbox, Checked: model.NotificationsEnabled(), Click: func(item *mygo.MenuItem, _ *mygo.Window) {
 					model.SetNotificationsEnabled(item.IsChecked())
-					model.Redraw()
 				}},
 				mygo.Separator(),
-				{Label: model.Text("quitTray"), Click: func(*mygo.MenuItem, *mygo.Window) { app.Quit() }},
+				{Label: model.Text("tray.quit"), Click: func(*mygo.MenuItem, *mygo.Window) { app.Quit() }},
 			})
 		}
 		menu := makeMenu()
@@ -588,7 +572,6 @@ func main() {
 				_ = mygo.NewNotification(mygo.NotificationOptions{ID: id, Title: title, Body: body}).Show()
 			})
 		}
-		model.OnEvents = notifyEvents
 		model.StartService = startService
 		go startService()
 		go func() {
@@ -641,7 +624,7 @@ var (
 	lastTrayTooltip string
 )
 
-func updateTray(t *mygo.Tray, model *trayapp.Model) {
+func updateTray(t *mygo.Tray, model *trayapp.App) {
 	// SetIcon and SetToolTip force Windows Explorer to redraw the tray area.
 	trayUpdateMu.Lock()
 	defer trayUpdateMu.Unlock()

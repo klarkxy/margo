@@ -61,7 +61,7 @@ func TestDispatchNotificationsRespectsToggle(t *testing.T) {
 	dispatchNotifications(t.Context(), func() bool { return true }, func() string { return "en" }, events, func(id, title, body string, _ trayapp.Event) {
 		sent = append(sent, id+"|"+title+"|"+body)
 	})
-	if len(sent) != 1 || sent[0] != "draft:d1|Margo|Margo has 2 comments on o/r#7" {
+	if len(sent) != 1 || sent[0] != "draft:d1|Margo|o/r#7 reviewed; 2 comments ready to publish" {
 		t.Fatalf("enabled notifications sent = %v", sent)
 	}
 

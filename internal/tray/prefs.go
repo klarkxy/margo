@@ -6,56 +6,44 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
+	"sync"
 )
 
+// Prefs are the preferences of this computer's window, kept apart from the
+// service configuration.
 type Prefs struct {
 	Theme         string        `json:"theme"`
 	Notifications *bool         `json:"notifications,omitempty"`
 	Setup         SetupProgress `json:"setup,omitzero"`
 }
 
-func defaultNotificationsEnabled() bool {
-	return defaultNotificationsEnabledForOS(runtime.GOOS)
+// SetupProgress records only local onboarding decisions.
+type SetupProgress struct {
+	Hidden bool `json:"hidden,omitempty"`
 }
 
-func defaultNotificationsEnabledForOS(_ string) bool {
-	return false
-}
-
-func (p Prefs) NotificationsEnabled() bool {
-	return p.notificationsEnabledForOS(runtime.GOOS)
-}
-
-func (p Prefs) notificationsEnabledForOS(goos string) bool {
-	if p.Notifications != nil {
-		return *p.Notifications
-	}
-	return defaultNotificationsEnabledForOS(goos)
-}
-
+// ThemeMode is 0 for the system appearance, 1 for light and 2 for dark.
 func (p Prefs) ThemeMode() int {
 	switch p.Theme {
 	case "light":
 		return 1
 	case "dark":
 		return 2
-	default:
-		return 0
 	}
+	return 0
 }
 
-func PrefsForThemeMode(mode int) Prefs {
+func themeName(mode int) string {
 	switch mode {
 	case 1:
-		return Prefs{Theme: "light"}
+		return "light"
 	case 2:
-		return Prefs{Theme: "dark"}
-	default:
-		return Prefs{Theme: "system"}
+		return "dark"
 	}
+	return "system"
 }
 
+// DefaultPrefsPath is where the window keeps its preferences.
 func DefaultPrefsPath() string {
 	dir, err := os.UserConfigDir()
 	if err != nil || dir == "" {
@@ -64,6 +52,7 @@ func DefaultPrefsPath() string {
 	return filepath.Join(dir, "margo", "tray.json")
 }
 
+// LoadPrefs reads preferences; a missing file gives the defaults.
 func LoadPrefs(path string) (Prefs, error) {
 	prefs := Prefs{Theme: "system"}
 	data, err := os.ReadFile(path)
@@ -86,6 +75,7 @@ func LoadPrefs(path string) (Prefs, error) {
 	return prefs, nil
 }
 
+// SavePrefs writes preferences atomically.
 func SavePrefs(path string, prefs Prefs) error {
 	if prefs.Theme == "" {
 		prefs.Theme = "system"
@@ -115,10 +105,6 @@ func SavePrefs(path string, prefs Prefs) error {
 			_ = os.Remove(tmpName)
 		}
 	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
@@ -133,21 +119,31 @@ func SavePrefs(path string, prefs Prefs) error {
 	return nil
 }
 
-// SetupProgress records only local onboarding decisions. It has no authority
-// over model selection, repository scope, credentials or auto-post settings.
-type SetupProgress struct {
-	SkipModel   bool `json:"skip_model,omitempty"`
-	SkipScope   bool `json:"skip_scope,omitempty"`
-	SkipPublish bool `json:"skip_publish,omitempty"`
-	ManualOnly  bool `json:"manual_only,omitempty"`
-	KeepLocal   bool `json:"keep_local,omitempty"`
-	Hidden      bool `json:"hidden,omitempty"`
+// prefsBinding reloads before each edit so an unreadable file is never
+// replaced, and applies only the user's change.
+type prefsBinding struct {
+	mu   sync.Mutex
+	load func() (Prefs, error)
+	save func(Prefs) error
 }
 
-// BindPrefsFile reloads before each explicit edit. Never replace unreadable
-// preferences; once repaired, apply only the user's change to the current file.
-func (m *Model) BindPrefsFile(path string) {
-	m.bindPrefs(func() (Prefs, error) {
+func (b *prefsBinding) update(change func(*Prefs)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.load == nil || b.save == nil {
+		return
+	}
+	next, err := b.load()
+	if err != nil {
+		return
+	}
+	change(&next)
+	_ = b.save(next)
+}
+
+// BindPrefsFile loads preferences from path and saves edits back to it.
+func (a *App) BindPrefsFile(path string) {
+	a.BindPrefs(func() (Prefs, error) {
 		prefs, err := LoadPrefs(path)
 		if err != nil {
 			log.Printf("read tray preferences %s: %v", path, err)
@@ -162,41 +158,28 @@ func (m *Model) BindPrefsFile(path string) {
 	})
 }
 
-// BindPrefs installs both UI callbacks over the same loaded preferences.
-func (m *Model) BindPrefs(prefs Prefs, save func(Prefs) error) {
-	m.bindPrefs(func() (Prefs, error) { return prefs, nil }, func(next Prefs) error {
-		if err := save(next); err != nil {
-			return err
-		}
-		prefs = next
-		return nil
-	})
+// BindPrefs installs preference storage. Call it before the window shows.
+func (a *App) BindPrefs(load func() (Prefs, error), save func(Prefs) error) {
+	prefs, _ := load()
+	a.prefs.mu.Lock()
+	a.prefs.load, a.prefs.save = load, save
+	a.prefs.mu.Unlock()
+	a.theme = prefs.ThemeMode()
+	a.setup.hidden = prefs.Setup.Hidden
+	a.mu.Lock()
+	a.notifyOn = prefs.Notifications != nil && *prefs.Notifications
+	a.mu.Unlock()
 }
 
-func (m *Model) bindPrefs(load func() (Prefs, error), save func(Prefs) error) {
-	prefs, _ := load()
-	m.SetThemeMode(prefs.ThemeMode())
-	m.SetNotificationsEnabled(prefs.NotificationsEnabled())
-	m.setup.progress = prefs.Setup
-	m.OnThemeChange = func(mode int) {
-		if next, err := load(); err == nil {
-			next.Theme = PrefsForThemeMode(mode).Theme
-			_ = save(next)
-		}
-	}
-	m.OnNotificationsChange = func(enabled bool) {
-		if next, err := load(); err == nil {
-			v := enabled
-			next.Notifications = &v
-			_ = save(next)
-		}
-	}
-	m.setup.persist = func(change func(*SetupProgress)) (SetupProgress, error) {
-		next, err := load()
-		if err != nil {
-			return SetupProgress{}, err
-		}
-		change(&next.Setup)
-		return next.Setup, save(next)
-	}
+// setThemeMode changes and persists the theme preference. UI thread.
+func (a *App) setThemeMode(mode int) {
+	a.theme = mode
+	name := themeName(mode)
+	a.prefs.update(func(p *Prefs) { p.Theme = name })
+}
+
+// setSetupHidden persists dismissing the first-run checklist. UI thread.
+func (a *App) setSetupHidden(hidden bool) {
+	a.setup.hidden = hidden
+	a.prefs.update(func(p *Prefs) { p.Setup.Hidden = hidden })
 }
