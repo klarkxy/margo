@@ -37,7 +37,7 @@ func TestWorkerPoolPriorityAdmissionSharesSurplus(t *testing.T) {
 		synctest.Wait()
 		two := acquireAsync(p, ctx, work)
 		synctest.Wait()
-		if p.SetPriorityWaiters([][]string{{"limited"}}) {
+		if p.SetPriorityWaiters([][]string{{"limited"}}, 1) {
 			t.Fatal("admitted against saturated model")
 		}
 		first()
@@ -93,7 +93,7 @@ func TestWorkerPoolPriorityAdmissionReturnsUnusedWorker(t *testing.T) {
 				holder := p.TryAcquire("bg")
 				bg := acquireAsync(p, ctx, slotRequest{home: "bg", priority: priorityFanout})
 				synctest.Wait()
-				if p.SetPriorityWaiters([][]string{{"local"}}) {
+				if p.SetPriorityWaiters([][]string{{"local"}}, 1) {
 					t.Fatal("admitted while full")
 				}
 				holder()
@@ -102,7 +102,7 @@ func TestWorkerPoolPriorityAdmissionReturnsUnusedWorker(t *testing.T) {
 				}
 				var lane *PoolLane
 				if action == "withdraw" {
-					p.SetPriorityWaiters(nil)
+					p.SetPriorityWaiters(nil, 0)
 				} else {
 					lane = p.TryAdmit(true, "local")
 					if lane == nil {
@@ -165,8 +165,168 @@ func TestWorkerPoolPriorityAdmissionPreservesIdleLane(t *testing.T) {
 	p.ReleaseLane(lane)
 	// A worker freed just before interest was registered. Do not sleep
 	// waiting for another release that might never arrive.
-	if !p.SetPriorityWaiters([][]string{{"local"}}) {
+	if !p.SetPriorityWaiters([][]string{{"local"}}, 1) {
 		t.Fatal("lost release before registration")
 	}
-	p.SetPriorityWaiters(nil)
+	p.SetPriorityWaiters(nil, 0)
+}
+
+func TestWorkerPoolPriorityAdmissionConsecutiveReleases(t *testing.T) {
+	for _, when := range []string{"before-dispatch", "between-dispatches", "newly-prepared"} {
+		t.Run(when, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				p := NewWorkerPool(2)
+				first, second := p.TryAcquire("bg"), p.TryAcquire("bg")
+				bg := acquireAsync(p, ctx, slotRequest{home: "bg", priority: priorityFanout})
+				synctest.Wait()
+				waiting := [][]string{{"a"}, {"b"}}
+				if when == "newly-prepared" {
+					// A completes preflight while B already awaits a worker.
+					waiting = waiting[1:]
+				}
+				if p.SetPriorityWaiters(waiting, 2) {
+					t.Fatal("full pool reported capacity")
+				}
+				first()
+				if when == "before-dispatch" {
+					second()
+				}
+				a := p.TryAdmit(true, "a")
+				if a == nil {
+					t.Fatal("first priority lane missed its slot")
+				}
+				if when != "before-dispatch" {
+					second()
+				}
+				b := p.TryAdmit(true, "b")
+				if b == nil || p.InUse() != 0 || p.Snapshot().Waiting != 1 {
+					t.Fatalf("background took a priority admission: %+v", p.Snapshot())
+				}
+				// Acquire in reverse order. Each start owns one independent slot.
+				mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: b, home: "b"}))
+				mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: a, home: "a"}))
+				if p.InUseFor("bg") != 0 || p.InUse() != 2 {
+					t.Fatalf("unexpected grants: %+v", p.Snapshot())
+				}
+				p.release(a, "a")
+				p.ReleaseLane(a)
+				mustGrant(t, bg)
+				p.release(nil, "bg")
+				p.release(b, "b")
+				p.ReleaseLane(b)
+				if s := p.Snapshot(); s.Active != 0 || s.Waiting != 0 || p.AvailableSlots() != 2 {
+					t.Fatalf("pool leak: %+v", s)
+				}
+			})
+		})
+	}
+}
+
+func TestWorkerPoolPriorityAdmissionConcurrentStarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := NewWorkerPool(3)
+		p.SetPolicy(3, nil, func(string) int { return 1 })
+		holder := p.TryAcquire("busy")
+		bg := acquireAsync(p, ctx, slotRequest{home: "busy", priority: priorityFanout})
+		synctest.Wait()
+		a, b := p.TryAdmit(true, "a"), p.TryAdmit(true, "b")
+		if a == nil || b == nil {
+			t.Fatal("expected two eligible priority lanes")
+		}
+		holder()
+		mustGrant(t, bg)
+		late := acquireAsync(p, ctx, slotRequest{home: "other", priority: priorityFanout})
+		synctest.Wait()
+		if p.InUse() != 1 || p.TryAcquire("other") != nil {
+			t.Fatalf("second start lost its first worker: %+v", p.Snapshot())
+		}
+		p.ReleaseLane(a)
+		mustGrant(t, late)
+		if p.TryAcquire("extra") != nil {
+			t.Fatal("releasing A discarded B's protection")
+		}
+		mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: b, home: "b"}))
+		if p.InUse() != 3 || p.InUseFor("b") != 1 {
+			t.Fatal(p.Snapshot())
+		}
+		p.release(b, "b")
+		p.ReleaseLane(b)
+		p.release(nil, "busy")
+		p.release(nil, "other")
+	})
+}
+
+func TestWorkerPoolPriorityAdmissionIndependentGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := NewWorkerPool(2)
+		a := p.TryAdmit(true, "a")
+		time.Sleep(firstWorkerGrace / 2)
+		b := p.TryAdmit(true, "b")
+		if a == nil || b == nil {
+			t.Fatal("two start slots required")
+		}
+		bg := &PoolLane{}
+		for range 2 {
+			acquireAsync(p, ctx, slotRequest{lane: bg, home: "bg", priority: priorityFanout})
+		}
+		synctest.Wait()
+		if s := p.Snapshot(); s.Active != 0 || s.Waiting != 2 {
+			t.Fatalf("unprotected starts: %+v", s)
+		}
+		// Only A's virtual timer has fired. B still owns its first slot.
+		time.Sleep(firstWorkerGrace / 2)
+		synctest.Wait()
+		if s := p.Snapshot(); s.Active != 1 || s.Waiting != 1 {
+			t.Fatalf("shared expiry: %+v", s)
+		}
+		time.Sleep(firstWorkerGrace / 2)
+		synctest.Wait()
+		if s := p.Snapshot(); s.Active != 2 || s.Waiting != 0 {
+			t.Fatalf("stale hold: %+v", s)
+		}
+		p.release(bg, "bg")
+		p.release(bg, "bg")
+		p.ReleaseLane(a)
+		p.ReleaseLane(b)
+	})
+}
+
+func TestWorkerPoolPriorityAdmissionMixedStarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewWorkerPool(3)
+		p.SetPolicy(3, func(ep string) string {
+			if ep == "alias" {
+				return "a"
+			}
+			return ep
+		}, func(string) int { return 1 })
+		flexible := p.TryAdmit(true, "a", "b")
+		pinned := p.TryAdmit(true, "alias")
+		if flexible == nil || pinned == nil {
+			t.Fatal("expected both starts to fit")
+		}
+		if p.TryAcquire("a") != nil || p.TryAcquire("b") != nil {
+			t.Fatal("lost a required model slot")
+		}
+		spare := p.TryAcquire("c")
+		if spare == nil {
+			t.Fatal("model protection stranded unrelated capacity")
+		}
+		mustGrant(t, acquireAsync(p, t.Context(), slotRequest{lane: flexible, home: "b"}))
+		mustGrant(t, acquireAsync(p, t.Context(), slotRequest{lane: pinned, home: "a"}))
+		if p.InUseFor("alias") != 1 || p.InUseFor("b") != 1 || p.InUse() != 3 {
+			t.Fatal(p.Snapshot())
+		}
+		spare()
+		p.release(flexible, "b")
+		p.release(pinned, "a")
+		p.ReleaseLane(flexible)
+		p.ReleaseLane(pinned)
+	})
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -35,6 +36,7 @@ type admissionExecutor struct {
 type admissionCall struct {
 	attempt Attempt
 	release chan struct{}
+	done    <-chan struct{}
 }
 
 func (x *admissionExecutor) PreflightClient() *gh.Client { return x.client }
@@ -48,9 +50,12 @@ func (x *admissionExecutor) Run(ctx context.Context, cfg store.Config, a Attempt
 		Path: "x.go", Status: diff.StatusModified, Added: 101,
 		Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}},
 	}
+	done := make(chan struct{})
+	defer close(done)
+	stream := &admissionStream{admissionExecutor: x, attempt: a, done: done}
 	_, err := review.Run(ctx, review.Options{
 		Input:  &source.ReviewInput{Mode: source.ModePR, Head: a.Head, Diff: &diff.Set{Files: []*diff.File{file}}},
-		Client: admissionStream{x, a}, Model: model, Pool: x.pool, Priority: a.Priority,
+		Client: stream, Model: model, Pool: x.pool, Priority: a.Priority,
 		Intensity: store.IntensityHeavy, DisableBuiltInChecklists: true,
 	})
 	return ExecResult{Err: err}
@@ -59,9 +64,11 @@ func (x *admissionExecutor) Run(ctx context.Context, cfg store.Config, a Attempt
 type admissionStream struct {
 	*admissionExecutor
 	attempt Attempt
+	done    <-chan struct{}
+	arrived atomic.Bool
 }
 
-func (s admissionStream) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+func (s *admissionStream) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
 	return func(yield func(llm.Event, error) bool) {
 		last := req.Messages[len(req.Messages)-1]
 		task := last.Parts[len(last.Parts)-1].Text
@@ -72,7 +79,6 @@ func (s admissionStream) Stream(ctx context.Context, req llm.Request) iter.Seq2[
 		case strings.Contains(task, "# Next task: plan the review"):
 			n := 1
 			if !s.attempt.Priority {
-
 				n = s.directions[s.attempt.PR.Number-1]
 			}
 			dirs := make([]string, n)
@@ -86,7 +92,7 @@ func (s admissionStream) Stream(ctx context.Context, req llm.Request) iter.Seq2[
 		// background PR's first direction before letting siblings compete;
 		// otherwise earlier PRs can fill the pool before the last gate opens.
 		if block && !s.attempt.Priority {
-			if int(s.leaders.Add(1)) == len(s.directions) {
+			if !s.arrived.Swap(true) && int(s.leaders.Add(1)) == len(s.directions) {
 				close(s.allReady)
 			}
 			select {
@@ -99,7 +105,7 @@ func (s admissionStream) Stream(ctx context.Context, req llm.Request) iter.Seq2[
 			return
 		}
 		if block {
-			call := admissionCall{s.attempt, make(chan struct{})}
+			call := admissionCall{attempt: s.attempt, release: make(chan struct{}), done: s.done}
 			select {
 			case s.calls <- call:
 			case <-ctx.Done():
@@ -115,15 +121,35 @@ func (s admissionStream) Stream(ctx context.Context, req llm.Request) iter.Seq2[
 	}
 }
 
+// Run the real worker grace and shutdown timers on virtual time. Wait settles
+// every runnable goroutine before a check, without advancing to the next timer.
+func admissionTest(t *testing.T, name string, test func(*testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) { synctest.Test(t, test) })
+}
+
+func admissionClient(handler http.Handler) *gh.Client {
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		return w.Result(), nil
+	})
+	return &gh.Client{BaseURL: "https://admission.test", HTTP: &http.Client{Transport: transport}}
+}
+
 func (x *admissionExecutor) next(t *testing.T, repo string) admissionCall {
 	t.Helper()
+	synctest.Wait()
 	select {
 	case c := <-x.calls:
 		if c.attempt.PR.Repo != repo {
 			t.Fatalf("next worker went to %s, want %s (pool %+v)", c.attempt.PR, repo, x.pool.Snapshot())
 		}
 		return c
-	case <-time.After(5 * time.Second):
+	default:
 		t.Fatalf("no worker for %s (pool %+v)", repo, x.pool.Snapshot())
 		return admissionCall{}
 	}
@@ -153,16 +179,13 @@ func startAdmissionFanout(t *testing.T, workers, prs int, client *gh.Client, dir
 	t.Cleanup(h.stop)
 	h.releasePoll()
 	h.advance(2 * time.Millisecond)
+	synctest.Wait()
+	if s := x.pool.Snapshot(); int(x.leaders.Load()) != len(directions) || s.Active != workers || s.Waiting != total-workers {
+		t.Fatalf("fanout leaders=%d, want %d, pool=%+v", x.leaders.Load(), len(directions), s)
+	}
 	active := make([]admissionCall, workers)
 	for i := range active {
 		active[i] = x.next(t, "bg")
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for x.pool.Snapshot().Waiting != total-workers {
-		if time.Now().After(deadline) {
-			t.Fatalf("fanout did not saturate the pool: %+v", x.pool.Snapshot())
-		}
-		time.Sleep(time.Millisecond)
 	}
 	return h, x, active
 }
@@ -178,7 +201,7 @@ func TestPriorityAdmissionBeforeBackgroundFanout(t *testing.T) {
 		// The sole background lane becomes idle on release, but has waiters.
 		{"tray", "up/bg", 1, 1, []int{3}},
 	} {
-		t.Run(tc.via, func(t *testing.T) {
+		admissionTest(t, tc.via, func(t *testing.T) {
 			h, x, bg := startAdmissionFanout(t, tc.workers, tc.prs, nil, tc.directions...)
 			key := state.NewPRKey("o", "local", 2)
 			id, err := h.engine.Request(h.ctx, key, state.ReviewParams{Model: tc.model}, tc.via)
@@ -221,7 +244,7 @@ func TestPriorityAdmissionBeforeBackgroundFanout(t *testing.T) {
 
 func TestPriorityAdmissionPreflightUnderLoad(t *testing.T) {
 	for _, action := range []string{"start", "cancel", "shutdown"} {
-		t.Run(action, func(t *testing.T) {
+		admissionTest(t, action, func(t *testing.T) {
 			started, respond := make(chan struct{}), make(chan struct{})
 			var reads atomic.Int32
 			mux := http.NewServeMux()
@@ -236,23 +259,16 @@ func TestPriorityAdmissionPreflightUnderLoad(t *testing.T) {
 				}
 				fmt.Fprintf(w, `{"number":%s,"state":"open","head":{"sha":"abc"},"user":{"login":"me"},"author_association":"MEMBER","base":{"repo":{"full_name":"o/%s"}}}`, r.PathValue("num"), r.PathValue("repo"))
 			})
-			srv := httptest.NewServer(mux)
-			t.Cleanup(srv.Close)
-			h, x, bg := startAdmissionFanout(t, 1, 1, &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}, 3)
+			h, x, bg := startAdmissionFanout(t, 1, 1, admissionClient(mux), 3)
 			key := state.NewPRKey("o", "local", 2)
 			if id, err := h.engine.Request(h.ctx, key, state.ReviewParams{Model: "up/local"}, "cli"); err != nil || id != "" {
 				t.Fatalf("manual request id=%q err=%v", id, err)
 			}
+			synctest.Wait()
 			select {
 			case <-started:
-			case <-time.After(5 * time.Second):
+			default:
 				t.Fatal("manual preflight did not start under load")
-			}
-			done, err := callActor(h.engine, h.ctx, func() (<-chan struct{}, error) {
-				return h.engine.prs[key].detail.done, nil
-			})
-			if err != nil {
-				t.Fatal(err)
 			}
 
 			// The first released worker is usable by background work throughout
@@ -260,11 +276,7 @@ func TestPriorityAdmissionPreflightUnderLoad(t *testing.T) {
 			close(bg[0].release)
 			second := x.next(t, "bg")
 			close(respond)
-			select {
-			case <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("manual preflight did not settle")
-			}
+			synctest.Wait()
 			for range 3 {
 				h.engine.DocChanged(key)
 			}
@@ -273,7 +285,13 @@ func TestPriorityAdmissionPreflightUnderLoad(t *testing.T) {
 				t.Fatalf("waiting for worker: pool=%+v running=%d GETs=%d", got, h.engine.Snapshot().Running, reads.Load())
 			}
 			if action == "shutdown" {
+				h.cancel()
+				<-second.done // review.Run has unwound before we inspect the pool.
 				h.stop()
+				synctest.Wait()
+				if h.engine.shutdownGraceExpired {
+					t.Fatal("engine abandoned the attempt during shutdown")
+				}
 				if s := x.pool.Snapshot(); s.Active != 0 || s.Waiting != 0 || x.pool.AvailableSlots() != 1 {
 					t.Fatalf("shutdown leaked pool state: %+v", s)
 				}
@@ -310,6 +328,10 @@ func TestPriorityAdmissionPreflightUnderLoad(t *testing.T) {
 }
 
 func TestPriorityAdmissionCappedEndpointDoesNotBlockAnother(t *testing.T) {
+	synctest.Test(t, testPriorityAdmissionCappedEndpoint)
+}
+
+func testPriorityAdmissionCappedEndpoint(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.Concurrency, h.cfg.WorkerConcurrency = 1, 2
 	h.cfg.Providers = []store.ProviderConfig{{Name: "up"}}
@@ -321,10 +343,7 @@ func TestPriorityAdmissionCappedEndpointDoesNotBlockAnother(t *testing.T) {
 		n := gets[repo[0]-'a'].Add(1)
 		fmt.Fprintf(w, `{"number":1,"state":"open","head":{"sha":"head%d"},"user":{"login":"me"},"base":{"repo":{"full_name":"o/%s"}}}`, n, repo)
 	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	client := &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}
-	h.engine.executor = queueExecutor{h.exec, client}
+	h.engine.executor = queueExecutor{h.exec, admissionClient(mux)}
 	h.start()
 	defer h.stop()
 	h.releasePoll()
@@ -340,23 +359,7 @@ func TestPriorityAdmissionCappedEndpointDoesNotBlockAnother(t *testing.T) {
 		if id, err := h.engine.Request(h.ctx, key, state.ReviewParams{Model: model}, "tray"); err != nil || id != "" {
 			t.Fatalf("queued %s: id=%q err=%v", repo, id, err)
 		}
-		// The local server may already have answered by the time Request returns.
-		done, err := callActor(h.engine, h.ctx, func() (<-chan struct{}, error) {
-			if read := h.engine.prs[key].detail; read != nil {
-				return read.done, nil
-			}
-			return nil, nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if done != nil {
-			select {
-			case <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("preflight did not finish")
-			}
-		}
+		synctest.Wait()
 		return key
 	}
 	a := request("a", "up/busy")
@@ -380,4 +383,64 @@ func TestPriorityAdmissionCappedEndpointDoesNotBlockAnother(t *testing.T) {
 		t.Fatalf("unexpected resumed request %+v, reads=%d", next, gets[0].Load())
 	}
 	h.finishAndWait(next.ID, successResult("head1"))
+}
+
+func TestPriorityAdmissionSimultaneousReleases(t *testing.T) {
+	for _, tc := range []struct {
+		name, model string
+		prs, want   int
+	}{
+		{"two-ready", "up/shared", 2, 2},
+		{"one-express-slot", "up/shared", 1, 1},
+		{"one-model-slot", "up/local", 2, 1},
+	} {
+		admissionTest(t, tc.name, func(t *testing.T) {
+			h, x, bg := startAdmissionFanout(t, 2, tc.prs, nil, 3)
+			keys := []state.PRKey{state.NewPRKey("o", "local", 1), state.NewPRKey("o", "local", 2)}
+			for i, via := range []string{"cli", "tray"} {
+				if id, err := h.engine.Request(h.ctx, keys[i], state.ReviewParams{Model: tc.model}, via); err != nil || id != "" {
+					t.Fatalf("request %d: id=%q err=%v", i, id, err)
+				}
+			}
+
+			// Both workers finish while the actor is busy. Only the releases
+			// that a ready PR can use should survive the ordinary refill.
+			resume := make(chan struct{})
+			h.engine.send(func() { <-resume })
+			synctest.Wait()
+			close(bg[0].release)
+			close(bg[1].release)
+			synctest.Wait()
+			s := x.pool.Snapshot()
+			close(resume)
+			if s.Active != 2-tc.want || s.Waiting != tc.want-1 {
+				t.Fatalf("want %d priority openings, pool=%+v", tc.want, s)
+			}
+			var tail admissionCall
+			if tc.want == 1 {
+				tail = x.next(t, "bg")
+			}
+			started := make(map[state.PRKey]bool)
+			for range tc.want {
+				call := x.next(t, "local")
+				started[call.attempt.PR] = true
+			}
+			if !started[keys[0]] || len(started) != tc.want || x.pool.InUseFor(tc.model) != tc.want || x.pool.InUse() != 2 {
+				t.Fatalf("started=%v pool=%+v", started, x.pool.Snapshot())
+			}
+			for i := len(keys) - 1; i >= 0; i-- {
+				if err := h.engine.Cancel(h.ctx, keys[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.want == 2 {
+				tail = x.next(t, "bg")
+			}
+			close(tail.release)
+			synctest.Wait()
+			if s := x.pool.Snapshot(); s.Active != 0 || s.Waiting != 0 || x.pool.AvailableSlots() != 2 {
+				t.Fatalf("leaked grants: %+v", s)
+			}
+		})
+	}
 }
