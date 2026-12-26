@@ -43,11 +43,21 @@ func TestActiveTimeoutAcrossOverflowRetryAndHomeFailover(t *testing.T) {
 		{"disabled", false, 0, []time.Duration{0, 0, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			job, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+			defer cancel()
 			var limits []time.Duration
 			var failures []string
 			rejection := &llm.HTTPError{StatusCode: 401}
 			opts := ReviewOptions{Model: "@daily", Timeout: tc.timeout, shareTimeout: tc.shared, OnFailover: func(name string, err error) { failures = append(failures, name) }}
 			run := func(ctx context.Context, pass review.Options) (review.Result, error) {
+				if (pass.JobWindow != nil) != tc.shared {
+					t.Fatalf("unexpected service deadline guard: shared=%v", tc.shared)
+				}
+				if pass.JobWindow != nil {
+					if left := pass.JobWindow(); left <= 0 || left > 8*time.Minute {
+						t.Fatalf("job window=%v", left)
+					}
+				}
 				limits = append(limits, pass.Timeout)
 				res := review.Result{Usage: llm.Usage{Output: 1}}
 				switch len(limits) {
@@ -70,7 +80,7 @@ func TestActiveTimeoutAcrossOverflowRetryAndHomeFailover(t *testing.T) {
 					return res, nil
 				}
 			}
-			res, err := executeReviewPasses(t.Context(), cfg, opts, nil, run)
+			res, err := executeReviewPasses(job, cfg, opts, nil, run)
 			if !slices.Equal(limits, tc.want) || res.Usage.Output != len(tc.want) || res.ActiveTime != 6*time.Minute {
 				t.Fatalf("pass budgets=%v usage=%v active=%v", limits, res.Usage, res.ActiveTime)
 			}

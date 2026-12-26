@@ -51,10 +51,10 @@ func ManualRetryTimeExhausted(history []AttemptSummary, latestID string, job tim
 	return exhausted
 }
 
-// Charge failed or interrupted attempts to one watch head or one explicit
-// request. The persisted timestamps survive restarts. Time between attempts
-// (debounce, cooldown and queueing) is free. Reserve half a job beyond the
-// initial job budget. A new request or a new head gets a fresh allowance.
+// A fresh manual request has its own allowance. An explicitly requested
+// batch retry gets one job. Before launching more automatic work, watch
+// counts failed, timed-out and interrupted PR reviews of the same head.
+// Targeted rechecks and time between attempts are outside this budget.
 func retryTimeLimit(seq []AttemptSummary, job time.Duration) (time.Duration, bool) {
 	if job <= 0 {
 		return 0, false
@@ -72,8 +72,9 @@ func retryTimeLimit(seq []AttemptSummary, job time.Duration) (time.Duration, boo
 		}
 		elapsed := a.FinishedAt.Sub(a.StartedAt)
 		if a.Outcome == state.OutcomeInterrupted {
-			// Startup recovery timestamps an orphan at restart. Downtime
-			// beyond the old job deadline cannot have been execution time.
+			// An orphan's exact stop time is unknown. Charge the upper bound
+			// through restart, including possible downtime before the historical
+			// deadline, so crashes cannot reset retries.
 			limit := a.JobTimeout
 			if limit <= 0 { // Legacy start events did not record the effective cap.
 				limit = job

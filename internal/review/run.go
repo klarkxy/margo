@@ -49,6 +49,7 @@ type Options struct {
 	SoftOutputTokenBudget    int
 	IdleTimeout              time.Duration
 	Timeout                  time.Duration
+	JobWindow                func() time.Duration // Optional service cap after preparation, failover or slot waits.
 	FailoverWait             time.Duration
 	Progress                 func(stage string)
 	Logf                     func(format string, args ...any)
@@ -329,6 +330,9 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	var budget *timeBudget
 	if opts.Timeout > 0 {
 		budget = newTimeBudget(parent, opts.Timeout, cancel)
+		if opts.JobWindow != nil {
+			budget.reserveJobTime(opts.JobWindow)
+		}
 		defer func() {
 			remaining, total, _ := budget.remaining()
 			out.ActiveTime = total - remaining
@@ -680,7 +684,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					metrics.RecordDirectionResult(dirID, dir.Name, dir.Focus, len(reviewers[i].candidates), nil)
 					metrics.RecordDirectionStats(dirID, reviewers[i].stats.Turns, reviewers[i].duration, reviewers[i].usage)
 				}
-				applyDirectionOutcomes(manifestBuilder, reviewers, budgetFired() && parent.Err() == nil, opts.Timeout)
+				applyDirectionOutcomes(manifestBuilder, reviewers, budgetFired() && parent.Err() == nil, budget.limit(opts.Timeout))
 				for _, failure := range reviewerFailures {
 					if failure.Direction != "" {
 						result.IncompleteDirections = append(result.IncompleteDirections, failure.Direction)
@@ -872,6 +876,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		return candidates, anchored
 	}
 
+	// All reviewers and rechecks have released their slots. Report the cap
+	// they actually received after any waits for service capacity.
+	opts.Timeout = budget.limit(opts.Timeout)
+
 	if budgetFired() && parent.Err() == nil {
 		timeoutReason := (&reviewTimeoutError{timeout: opts.Timeout}).Error()
 		succeeded := 0
@@ -887,7 +895,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			}
 			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
 			writeFailures()
-			return result, fmt.Errorf("%w: no reviewer finished within %s of active review time (timeout)", ErrReviewTimeout, opts.Timeout)
+			return result, fmt.Errorf("%w: no reviewer finished (%s)", ErrReviewTimeout, timeoutReason)
 		}
 		_ = manifestBuilder.OverridePendingFailureCause(store.FailureTimeout, timeoutReason)
 		result.TimedOut = true

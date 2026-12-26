@@ -57,6 +57,10 @@ func activeReviewTimeout(ctx context.Context, settings store.ResolvedRun, servic
 	if !ok {
 		return 0
 	}
+	return serviceReviewWindow(deadline)
+}
+
+func serviceReviewWindow(deadline time.Time) time.Duration {
 	left := max(time.Until(deadline), 0)
 	return left - left/5
 }
@@ -206,6 +210,10 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 	freshPending := opts.Fresh
 	var failoverWait, activeTime time.Duration
 	passTimeout := opts.Timeout
+	var jobWindow func() time.Duration
+	if deadline, ok := ctx.Deadline(); ok && opts.shareTimeout && opts.Timeout > 0 {
+		jobWindow = func() time.Duration { return serviceReviewWindow(deadline) }
+	}
 
 	for i := 0; i < len(candidates); i++ {
 		candidate := candidates[i]
@@ -293,6 +301,7 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 				ContextWindow:      resolved.ContextWindow,
 				IdleTimeout:        idleTimeout,
 				Timeout:            passTimeout,
+				JobWindow:          jobWindow,
 				FailoverWait:       failoverWait,
 				Progress:           opts.Progress,
 				Logf:               func(format string, args ...any) { fmt.Fprintf(stderr, "warning: "+format+"\n", args...) },

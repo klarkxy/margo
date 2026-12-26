@@ -99,6 +99,75 @@ func TestInterruptedBudgetEvidenceAndHistoricalLimits(t *testing.T) {
 	}
 }
 
+func TestExplicitReviewsDoNotRefillWatchTime(t *testing.T) {
+	for _, trigger := range []Trigger{TriggerManual, TriggerBatchRetry} {
+		t.Run(string(trigger), func(t *testing.T) {
+			in := baseInput()
+			in.Settings.JobTimeout = 90 * time.Minute
+			in.LastFinishedID = "explicit"
+			in.Attempts = []AttemptSummary{
+				{ID: "watch", Head: "abc123", Trigger: TriggerWatch, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: testNow.Add(-4 * time.Hour), FinishedAt: testNow.Add(-4*time.Hour + 10*time.Minute)},
+				{ID: "explicit", Head: "ABC123", Trigger: trigger, RequestID: "prior", Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: testNow.Add(-3 * time.Hour), FinishedAt: testNow.Add(-100 * time.Minute)},
+			}
+			// 10m watch + 80m explicitly requested work. Only the failed
+			// watch attempt advances the automatic retry ordinal.
+			if d := Decide(in); d.Action != ActionRun || d.Trigger != TriggerWatch || d.Retry != 1 || d.RetryTimeLimit != 45*time.Minute {
+				t.Fatalf("watch should receive only the head remainder: %+v", d)
+			}
+			latest := AttemptSummary{
+				ID: "latest", Head: "abc123", Trigger: trigger, RequestID: "next",
+				Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient,
+				StartedAt: testNow.Add(-80 * time.Minute), FinishedAt: testNow.Add(-25 * time.Minute),
+			}
+			if trigger == TriggerManual {
+				latest.RequestID, latest.Retry = "prior", 1
+			}
+			in.Attempts = append(in.Attempts, latest)
+			in.LastFinishedID = latest.ID
+			if trigger == TriggerManual {
+				in.Request = &state.Request{ID: latest.RequestID, Head: in.Pull.HeadSHA}
+				if d := Decide(in); !d.ClearRequest || d.Reason != ReasonFailed {
+					t.Fatalf("manual allowance not exhausted: %+v", d)
+				}
+				in.Request = nil
+			}
+			if d := Decide(in); d.Action != ActionIdle || d.Reason != ReasonFailed || d.FailedAttemptID != "latest" {
+				t.Fatalf("exhausted head restarted automatically: %+v", d)
+			}
+			in.Request = &state.Request{ID: "fresh", Head: in.Pull.HeadSHA, RequestedAt: testNow}
+			if trigger == TriggerBatchRetry {
+				in.Request.Via = string(trigger)
+				in.Request.BatchAccount = in.Me
+				in.Request.BatchAttemptID = in.LastFinishedID
+			}
+			if d := Decide(in); d.Action != ActionRun || d.Trigger != trigger || d.RetryTimeLimit != 0 || d.Retry != 0 {
+				t.Fatalf("explicit retry blocked by watch budget: %+v", d)
+			}
+		})
+	}
+}
+
+func TestInterruptedRetriesChargeAtMostTheirActualDeadlines(t *testing.T) {
+	in := baseInput()
+	in.Settings.JobTimeout = 45 * time.Minute
+	in.Attempts = []AttemptSummary{
+		{ID: "first", Trigger: TriggerWatch, Head: in.Pull.HeadSHA, Outcome: state.OutcomeInterrupted, JobTimeout: 45 * time.Minute, StartedAt: testNow.Add(-4 * 24 * time.Hour), FinishedAt: testNow.Add(-2 * 24 * time.Hour)},
+	}
+	const remaining = 22*time.Minute + 30*time.Second
+	if d := Decide(in); d.Action != ActionRun || d.RetryTimeLimit != remaining {
+		t.Fatalf("first restart: %+v", d)
+	}
+	in.Attempts = append(in.Attempts, AttemptSummary{ID: "second", Trigger: TriggerWatch, Head: in.Pull.HeadSHA, Outcome: state.OutcomeInterrupted, JobTimeout: remaining, StartedAt: testNow.Add(-2 * 24 * time.Hour), FinishedAt: testNow})
+	if d := Decide(in); d.Action != ActionIdle || d.Reason != ReasonFailed || d.InterruptedBudgetID != "second" {
+		t.Fatalf("repeated crash reset the allowance: %+v", d)
+	}
+	// When a shutdown was journaled before downtime, only execution counts.
+	in.Attempts[1].FinishedAt = in.Attempts[1].StartedAt.Add(time.Minute)
+	if d := Decide(in); d.Action != ActionRun || d.RetryTimeLimit != remaining-time.Minute {
+		t.Fatalf("charged a known idle interval: %+v", d)
+	}
+}
+
 func TestRepeatedAuthenticationFailuresBackOffPerEndpoint(t *testing.T) {
 	b := NewBreakerSet()
 	auth := &llm.HTTPError{StatusCode: 401}
