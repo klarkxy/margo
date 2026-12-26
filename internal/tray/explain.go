@@ -68,16 +68,17 @@ var reasonExplanations = map[policy.Reason]explanation{
 }
 
 var errorExplanations = map[policy.ErrorClass]explanation{
-	policy.ErrClassProviderTransient: {key: "errClass_provider_transient", primary: suggestRetry},
-	policy.ErrClassGitHubTransient:   {key: "errClass_github_transient", primary: suggestRetry},
-	policy.ErrClassIncompleteRetry:   {key: "errClass_incomplete_retry", primary: suggestNone},
-	policy.ErrClassProviderRejected:  {key: "errClass_provider_rejected", primary: suggestModel, secondary: suggestRetry},
-	policy.ErrClassTimeout:           {key: "errClass_timeout", primary: suggestRetry, secondary: suggestReview, secondaryLabelKey: "suggestTimeout"},
-	policy.ErrClassUnverified:        {key: "errClass_pr_unverified", primary: suggestNone},
-	policy.ErrClassRefused:           {key: "errClass_refused", primary: suggestNone},
-	policy.ErrClassTooLarge:          {key: "errClass_too_large", primary: suggestNone},
-	policy.ErrClassCanceled:          {key: "errClass_canceled", primary: suggestReviewNow},
-	policy.ErrClassInternal:          {key: "errClass_internal", primary: suggestRetry},
+	policy.ErrClassProviderTransient:     {key: "errClass_provider_transient", primary: suggestRetry},
+	policy.ErrClassProviderStreamBreaker: {key: "errClass_provider_stream_breaker", primary: suggestModel, secondary: suggestRetry},
+	policy.ErrClassGitHubTransient:       {key: "errClass_github_transient", primary: suggestRetry},
+	policy.ErrClassIncompleteRetry:       {key: "errClass_incomplete_retry", primary: suggestNone},
+	policy.ErrClassProviderRejected:      {key: "errClass_provider_rejected", primary: suggestModel, secondary: suggestRetry},
+	policy.ErrClassTimeout:               {key: "errClass_timeout", primary: suggestRetry, secondary: suggestReview, secondaryLabelKey: "suggestTimeout"},
+	policy.ErrClassUnverified:            {key: "errClass_pr_unverified", primary: suggestNone},
+	policy.ErrClassRefused:               {key: "errClass_refused", primary: suggestNone},
+	policy.ErrClassTooLarge:              {key: "errClass_too_large", primary: suggestNone},
+	policy.ErrClassCanceled:              {key: "errClass_canceled", primary: suggestReviewNow},
+	policy.ErrClassInternal:              {key: "errClass_internal", primary: suggestRetry},
 }
 
 func explainPR(view engine.PRView) (explanation, bool) {

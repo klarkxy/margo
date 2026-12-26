@@ -77,7 +77,7 @@ func (m *Model) runFailureLabel(a engine.AttemptView) string {
 	switch key {
 	case "errClass_github_transient":
 		key = "runGitHubError"
-	case "errClass_provider_transient":
+	case "errClass_provider_transient", "errClass_provider_stream_breaker":
 		key = "runModelError"
 	case "errClass_timeout":
 		key = "runTimeout"

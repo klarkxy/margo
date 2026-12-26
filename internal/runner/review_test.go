@@ -736,7 +736,7 @@ func TestExecuteReviewConservativeFilterDefaultOnAndOptOut(t *testing.T) {
 		case payload.ToolChoice == "none" || strings.Contains(body, "conservative secondary verification filter"):
 			filterCalls++
 			filterEffort = payload.Effort
-			content = fmt.Sprintf(`{"analysis":[{"id":%q,"protected_category":"none","ground":"downgrade_unverified_dependency_or_asset","reasoning":"Dependency internals were not read."}],"comment_ids":[],"downgrade_to_investigate":[%q]}`, bugID, bugID)
+			content = fmt.Sprintf(`{"analysis":[{"id":%q,"protected_category":"none","repo_grounded_contradiction":false,"ground":"downgrade_unverified_dependency_or_asset","reasoning":"Dependency internals were not read."}],"comment_ids":[],"downgrade_to_investigate":[%q]}`, bugID, bugID)
 		case strings.Contains(body, "# Next task: review direction"):
 			content = fmt.Sprintf(`{"findings":[{"kind":"bug","severity":"error","path":"a.go","start_line":1,"end_line":1,"title":%q,"scenario":"speculates about third-party internals","evidence":[{"path":"a.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`, bugTitle)
 		case strings.Contains(body, "# Next task: plan the review"):
