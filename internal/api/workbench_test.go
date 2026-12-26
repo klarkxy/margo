@@ -97,6 +97,9 @@ func TestWorkbenchLocalHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err := client.Status(t.Context())
+	if !reflect.DeepEqual(st.DirectionLimits, directionLimits()) || len(st.DirectionLimits) != 3 {
+		t.Fatalf("workbench limits missing: %v", st.DirectionLimits)
+	}
 	if err != nil || !st.Workbench || !reflect.DeepEqual(st.Alerts, alerts) {
 		t.Fatal("different alert semantics", err)
 	}

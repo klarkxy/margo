@@ -426,6 +426,7 @@ func NewServer(b Backend) *Handler {
 			Concurrency:      snap.Concurrency,
 			Running:          snap.Running,
 		}
+		status.DirectionLimits = directionLimits()
 		if h.pool != nil {
 			ps := h.pool.Snapshot()
 			status.Workers = &ps

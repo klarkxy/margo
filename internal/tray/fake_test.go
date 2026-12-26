@@ -148,7 +148,7 @@ func (f *fakeClient) CancelReview(_ context.Context, pr string) error {
 
 func (f *fakeClient) PreviewBatchRetry(context.Context, engine.BatchFilter) (engine.BatchPreview, error) {
 	f.record("batch preview")
-	return engine.BatchPreview{ID: "batch-preview", Retryable: 2, Account: "margorita"}, nil
+	return engine.BatchPreview{ID: "batch-preview", Retryable: 1, Account: "margorita", Items: []engine.BatchItem{{AttemptID: "att-fail", Status: "ready", Key: mustKey("fei-craft/ds-bot#4616")}}}, nil
 }
 
 func (f *fakeClient) CommitBatchRetry(_ context.Context, commit engine.BatchCommit) (engine.BatchProgress, error) {
@@ -350,6 +350,7 @@ func sampleClient() *fakeClient {
 		InventoryVersion: "inv-1", Concurrency: 10, Running: 2,
 		Health: &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &poll},
 	}
+	f.status.DirectionLimits = map[string]api.DirectionRange{"light": {Min: 3, Max: 8}, "medium": {Min: 4, Max: 12}, "heavy": {Min: 6, Max: 12}}
 	f.status.Watch.Hour, f.status.Watch.HourLimit = 13, 1000
 	f.status.Watch.Day, f.status.Watch.DayLimit = 468, 10000
 	f.status.Watch.DayTokens = 5_359_670_000

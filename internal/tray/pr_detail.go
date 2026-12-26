@@ -15,7 +15,6 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
-	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -180,8 +179,7 @@ func (a *App) liveReview(c *ui.Context, it PRItem, d *prDetails) {
 			continue
 		}
 		total++
-		switch worker.State {
-		case review.WorkerDone, review.WorkerFailed, review.WorkerCanceled:
+		if worker.State.Terminal() {
 			done++
 		}
 		if worker.Usage != nil {

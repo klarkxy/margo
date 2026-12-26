@@ -343,24 +343,36 @@ func (a *App) previewRetry(ids []string) {
 	})
 }
 
+func batchEligible(item engine.BatchItem) bool {
+	return item.AttemptID != "" && (item.Status == "ready" || item.Status == "verify")
+}
+
+// The preview items drive both the checkboxes and the submitted scope.
+// Aggregate counters cannot add a task that wasn't shown as selectable.
+func (b batchView) selection() (ids []string, total int) {
+	for _, item := range b.preview.Items {
+		if !batchEligible(item) {
+			continue
+		}
+		total++
+		if !b.excluded[item.AttemptID] {
+			ids = append(ids, item.AttemptID)
+		}
+	}
+	return ids, total
+}
+
 func (a *App) retryBatch(action string) {
 	b := a.prs.batch
-	commit := engine.BatchCommit{PreviewID: b.preview.ID, Account: b.preview.Account, BatchID: b.id, All: true}
+	commit := engine.BatchCommit{PreviewID: b.preview.ID, Account: b.preview.Account, BatchID: b.id}
 	if action == "commit" {
 		if !a.batchValid(b) {
 			a.toast(a.T("pr.changed"))
 			return
 		}
-		if len(b.excluded) > 0 {
-			commit.All = false
-			for _, item := range b.preview.Items {
-				if item.Status != "skipped" && !b.excluded[item.AttemptID] {
-					commit.AttemptIDs = append(commit.AttemptIDs, item.AttemptID)
-				}
-			}
-			if len(commit.AttemptIDs) == 0 {
-				return
-			}
+		commit.AttemptIDs, _ = b.selection()
+		if len(commit.AttemptIDs) == 0 {
+			return
 		}
 	}
 	var result engine.BatchProgress
@@ -395,10 +407,11 @@ func (a *App) batchDialog(c *ui.Context) {
 		_, h := c.Size()
 		ui.Column(c).Width(520).Gap(sp3).Children(func() {
 			preview := b.progress.BatchID == ""
+			selected, total := b.selection()
 			items := b.progress.Items
 			if preview {
 				items = b.preview.Items
-				ui.Text(c, a.Tf("pr.batchConfirm", b.preview.Retryable+b.preview.Verify-len(b.excluded), b.preview.Retryable+b.preview.Verify, b.preview.Account)).Bold()
+				ui.Text(c, a.Tf("pr.batchConfirm", len(selected), total, b.preview.Account)).Bold()
 				ui.Text(c, a.T("pr.batchWarning")).TextColor(pal(c).Warning).FillWidth()
 				if !a.batchValid(*b) {
 					ui.Text(c, a.T("pr.changed")).TextColor(pal(c).Danger)
@@ -413,7 +426,7 @@ func (a *App) batchDialog(c *ui.Context) {
 						if it.Reason != "" && it.Reason != it.Status {
 							line += "  " + a.stage(it.Reason)
 						}
-						if preview && it.Status != "skipped" {
+						if preview && batchEligible(it) {
 							include := !b.excluded[it.AttemptID]
 							if ui.Checkbox(c.Key(it.AttemptID), &include, line).Changed() {
 								if include {
@@ -434,7 +447,7 @@ func (a *App) batchDialog(c *ui.Context) {
 					b.open = false
 				}
 				if preview {
-					if ui.PrimaryButton(c, a.T("common.retry")).Disabled(busy || !a.batchValid(*b) || b.preview.Retryable+b.preview.Verify <= len(b.excluded)).Clicked() {
+					if ui.PrimaryButton(c, a.T("common.retry")).Disabled(busy || !a.batchValid(*b) || len(selected) == 0).Clicked() {
 						a.retryBatch("commit")
 					}
 				} else if b.running() {

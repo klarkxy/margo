@@ -63,6 +63,7 @@ row opens the corresponding PRs.
 | --- | --- |
 | `GET /api/pulls?view=workbench` | The usual pull rows with a nested `review` object for state, attention, reason and draft ID. The GitHub state is unchanged. |
 | `GET /api/pulls/{owner}/{repo}/{number}/timeline` | Current request and scheduled wait on the first page, plus attempts and publication records. Pass the returned `before` cursor for earlier attempts. |
+| `GET /api/status` | The `workbench` capability and `direction_limits` for each intensity let the tray display limits from the running engine. |
 | `GET /api/alerts` | Service problems also included in `GET /api/status`. The tray adds local conditions such as an unavailable service. |
 | `POST /api/rules/test` | Accepts `config`, `ref` and optional `author`. Returns effective values with their sources. No GitHub request or configuration write. |
 | `GET /api/metrics` | Includes the bounded `trend` series computed from the same window as the summary. |

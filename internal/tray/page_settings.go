@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -120,8 +119,10 @@ func (a *App) sections(c *ui.Context) []settingsSection {
 			{"field.intensity", func() { intensityField(c, a, &cfg.Intensity, "light") }},
 			{"field.plan", func() { planField(c, a, &cfg.Plan, "survey") }},
 			{"set.groups", func() {
-				lo, hi := review.DirectionLimitRange(cfg.Intensity)
-				v := fmt.Sprintf("%d – %d", lo, hi)
+				v := a.T("set.automatic")
+				if cap, ok := a.snap.Status.DirectionLimits[store.ResolveIntensity(cfg.Intensity, "")]; ok {
+					v = fmt.Sprintf("%d – %d", cap.Min, cap.Max)
+				}
 				fieldRow(c, a.T("set.groups"), a.T("set.byIntensity"), func() { ui.Text(c, v) })
 			}},
 			{"field.lang", func() { languageField(c, a, &cfg.Language, "zh") }},

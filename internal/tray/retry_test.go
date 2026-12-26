@@ -31,6 +31,27 @@ func TestBatchCommitsOnlyCheckedAttempts(t *testing.T) {
 		t.Fatalf("selection widened: %+v", f.commit)
 	}
 }
+func TestBatchSelectionUsesVisibleCandidates(t *testing.T) {
+	f := &captureBatchClient{fakeClient: sampleClient()}
+	a := newTestApp(f.fakeClient)
+	a.drain()
+	a.client = f
+	b := sampleBatch(a)
+	b.preview.Retryable, b.preview.Verify = 0, 99
+	b.preview.Items = append(b.preview.Items, engine.BatchItem{AttemptID: "unknown", Status: "held"})
+	b.excluded["not-in-response"] = true
+	ids, n := b.selection()
+	if n != 2 || !slices.Equal(ids, []string{"one", "two"}) {
+		t.Fatalf("can retry %d, selected %v", n, ids)
+	}
+	a.prs.batch = b
+	a.retryBatch("commit")
+	settle(t, a, func() bool { return !a.isBusy("batch") })
+	if f.commit.All || !slices.Equal(ids, f.commit.AttemptIDs) {
+		t.Fatal(f.commit)
+	}
+}
+
 func TestSingleRetryStaysManualEvenWithAutoPost(t *testing.T) {
 	f := sampleClient()
 	f.prs[1].Current.LastFailure.Params = &state.ReviewParams{Model: "deepseek/test", Fresh: true}
