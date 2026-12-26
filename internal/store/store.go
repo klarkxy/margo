@@ -656,6 +656,16 @@ func ConfigPath() (string, error) {
 	return filepath.Join(dir, "config.json"), nil
 }
 
+// ReadConfigFile returns the on-disk bytes without parsing or migrating them.
+// Raw consumers keep their own missing-file semantics.
+func ReadConfigFile() ([]byte, error) {
+	path, err := ConfigPath()
+	if err != nil {
+		return nil, err
+	}
+	return readConfigBytes(path)
+}
+
 func DefaultConfig() Config {
 	return Config{Effort: "", Language: "zh", Concurrency: 2, Plan: "survey", Routes: DefaultRoutes()}
 }
@@ -917,6 +927,9 @@ func SaveConfigAtRevision(cfg Config, revision string) (string, error) {
 		return "", ErrConfigConflict
 	}
 	if err != nil {
+		if !errors.Is(err, ErrInvalidConfig) {
+			return "", err
+		}
 		// Structurally invalid files can be repaired with their exact revision.
 		path, pathErr := ConfigPath()
 		if pathErr != nil {
@@ -939,7 +952,7 @@ func SaveConfigAtRevision(cfg Config, revision string) (string, error) {
 }
 
 func readConfigData(path string) ([]byte, string, error) {
-	data, err := os.ReadFile(path)
+	data, err := readConfigBytes(path)
 	if errors.Is(err, os.ErrNotExist) {
 		if info, statErr := os.Lstat(path); statErr != nil || info.Mode()&os.ModeSymlink == 0 {
 			return nil, MissingConfigRevision, nil
@@ -1075,16 +1088,20 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 	if err := tmp.Close(); err != nil {
 		return "", err
 	}
-	if revision != "" {
+	checkRevision := func() error {
+		if revision == "" {
+			return nil
+		}
 		_, current, err := readConfigData(path)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if revision != current {
-			return "", ErrConfigConflict
+			return ErrConfigConflict
 		}
+		return nil
 	}
-	if err := os.Rename(tmpName, target); err != nil {
+	if err := replaceConfigFile(tmpName, target, checkRevision); err != nil {
 		return "", err
 	}
 	cleanup = false

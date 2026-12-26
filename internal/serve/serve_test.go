@@ -508,6 +508,70 @@ func TestConfigLoadersRaw(t *testing.T) {
 	}
 }
 
+func TestConfigLoadersDuringAtomicReplacement(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	configs := [2]store.Config{store.DefaultConfig(), store.DefaultConfig()}
+	versions := map[string]string{}
+	contents := map[string]bool{}
+	revision := store.MissingConfigRevision
+	for i, name := range []string{"first", "second"} {
+		configs[i].Model = name
+		configs[i].GitHub.User = "disk-" + name
+		next, err := store.SaveConfigAtRevision(configs[i], revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revision = next
+		versions[next] = name
+		data, err := store.ReadConfigFile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		contents[string(data)] = true
+	}
+	_, file, strict := configLoadersWithGitHub(configs[1], revision, io.Discard, func() store.GitHubConfig {
+		return store.GitHubConfig{User: "verified"}
+	})
+
+	// Write outside the loader mutex, as an independent CLI invocation would.
+	// Each individual read may see either complete revision.
+	start := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		<-start
+		current := revision
+		for i := range 16 {
+			next, err := store.SaveConfigAtRevision(configs[i%2], current)
+			if err != nil {
+				done <- err
+				return
+			}
+			current = next
+		}
+		done <- nil
+	}()
+	close(start)
+	defer func() {
+		if err := <-done; err != nil {
+			t.Errorf("atomic save: %v", err)
+		}
+	}()
+	for range 64 {
+		cfg, rev, active, err := file.LoadSnapshot()
+		if err != nil || rev != active || versions[rev] != cfg.Model || cfg.GitHub.User != "disk-"+cfg.Model {
+			t.Fatalf("snapshot: model=%q user=%q rev=%q active=%q err=%v", cfg.Model, cfg.GitHub.User, rev, active, err)
+		}
+		raw, err := file.Raw()
+		if err != nil || !contents[string(raw)] {
+			t.Fatalf("incomplete raw config: %d bytes, %v", len(raw), err)
+		}
+		live, err := strict()
+		if err != nil || live.GitHub.User != "verified" {
+			t.Fatalf("strict load: user=%q err=%v", live.GitHub.User, err)
+		}
+	}
+}
+
 func TestConfigReloadKeepsLastGoodWhenProviderReferenceBreaks(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(store.SetConfigDirForTest(dir))
