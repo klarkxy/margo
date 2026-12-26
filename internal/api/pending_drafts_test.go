@@ -119,7 +119,7 @@ func TestTrayDraftsFallsBackOnlyWhenPendingEndpointIsMissing(t *testing.T) {
 }
 
 func TestPendingDraftETagTracksMembershipAndPosting(t *testing.T) {
-	f := newAPIFixture(t)
+	f := newAPIFixtureOpts(t, enginetest.Options{NoAutoStart: true}, stubRepoInfo{access: []gh.RepoAccess{}})
 	book := f.harness.Book
 	draft := store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: strings.Repeat("a", 40)}
 	if err := book.SaveDraft(&draft); err != nil {
@@ -157,6 +157,12 @@ func TestPendingDraftETagTracksMembershipAndPosting(t *testing.T) {
 		return gotTag
 	}
 	etag := get("", http.StatusOK, 1, false)
+	get(etag, http.StatusNotModified, 0, false)
+	// Startup enables attempt enrichment. This deliberately invalidates the
+	// tag even when no draft changed, so drive that transition explicitly.
+	f.harness.Start()
+	f.harness.Barrier()
+	etag = get(etag, http.StatusOK, 1, false)
 	get(etag, http.StatusNotModified, 0, false)
 	_, token, err := book.ClaimDraft(draft.ID)
 	if err != nil {
