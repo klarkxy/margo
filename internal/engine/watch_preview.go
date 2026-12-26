@@ -5,9 +5,21 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
 )
+
+// RuleContext returns observed facts for one pull without any GitHub I/O.
+func (s *Snapshot) RuleContext(key state.PRKey) (store.RouteContext, bool) {
+	for _, p := range s.openPRs {
+		if p.Number == key.Number && strings.EqualFold(p.Repo, key.FullName()) {
+			return store.RouteContext{RepoName: p.Repo, Author: p.Author, AuthorAssociation: p.AuthorAssociation, Me: s.Me,
+				ReviewersKnown: p.ReviewersKnown, RequestedReviewers: slices.Clone(p.RequestedReviewers), HasPostedDraft: p.HasPostedDraft}, true
+		}
+	}
+	return store.RouteContext{}, false
+}
 
 func ownerKeys(cfg store.Config) map[string]string {
 	owners := map[string]string{}
@@ -60,7 +72,7 @@ func repoAutoPostMap(cfg store.Config) map[string]string {
 }
 
 func watchScopeChanged(a, b store.Config) bool {
-	return !maps.EqualFunc(ownerKeys(a), ownerKeys(b), strings.EqualFold) || !maps.Equal(scopeRules(a), scopeRules(b)) || !strings.EqualFold(a.GitHub.User, b.GitHub.User)
+	return a.Watch.IncludeForks != b.Watch.IncludeForks || !maps.EqualFunc(ownerKeys(a), ownerKeys(b), strings.EqualFold) || !maps.Equal(scopeRules(a), scopeRules(b)) || !strings.EqualFold(a.GitHub.User, b.GitHub.User)
 }
 
 func routeAutoPostChanged(a, b []store.RouteConfig) bool {
@@ -130,6 +142,9 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 	a, b := scopeRules(old), scopeRules(next)
 	if !maps.Equal(a, b) {
 		p.PolicyChanges = append(p.PolicyChanges, "repos")
+	}
+	if old.Watch.IncludeForks != next.Watch.IncludeForks {
+		p.PolicyChanges = append(p.PolicyChanges, "watch.include_forks")
 	}
 	if old.Watch.AutoPost != next.Watch.AutoPost {
 		p.PolicyChanges = append(p.PolicyChanges, "watch.auto_post")

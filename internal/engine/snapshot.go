@@ -38,6 +38,7 @@ func (e *Engine) publishSnapshot(readiness string) {
 		if pr.obs != nil && pr.obs.State == "open" {
 			tracked, hasPosted, _ := e.book.Facts(pr.key)
 			openPRs = append(openPRs, previewPR{
+				Number:             pr.key.Number,
 				Repo:               pr.key.FullName(),
 				Author:             pr.obs.Author,
 				AuthorAssociation:  pr.obs.AuthorAssociation,

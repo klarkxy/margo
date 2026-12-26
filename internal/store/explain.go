@@ -460,6 +460,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		waitExplicit = fmt.Sprintf("%t", *cfg.Watch.WaitForChecks)
 	}
 	wadd("watch.wait_for_checks", fmt.Sprintf("%t", watch.WaitForChecks), cfg.Watch.WaitForChecks != nil, waitExplicit)
+	wadd("watch.include_forks", fmt.Sprint(cfg.Watch.IncludeForks), cfg.Watch.IncludeForks, fmt.Sprint(cfg.Watch.IncludeForks))
 	followupExplicit := ""
 	if cfg.Watch.FollowUp != nil {
 		followupExplicit = fmt.Sprintf("%t", *cfg.Watch.FollowUp)

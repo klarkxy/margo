@@ -1,0 +1,48 @@
+package tray
+
+import (
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/policy"
+)
+
+// Summarize failures in the user's language. The exact service diagnostic
+// remains available on the corresponding attempt in the timeline.
+func (a *App) failureText(at *engine.AttemptView) string {
+	if at == nil {
+		return ""
+	}
+	k := "failure." + string(at.ErrorClass)
+	if _, ok := catalog[k]; ok {
+		return a.T(k)
+	}
+	return firstLine(at.Error)
+}
+
+func modelFailure(at *engine.AttemptView) bool {
+	if at == nil {
+		return false
+	}
+	switch at.ErrorClass {
+	case policy.ErrClassProviderStreamBreaker, policy.ErrClassProviderRejected, policy.ErrClassProviderQuota, policy.ErrClassProviderTransient:
+		return true
+	}
+	return false
+}
+
+func init() {
+	register(map[string]msg{
+		"failure.pr_unverified":           {"审查时未能核实 PR 状态。", "Could not verify the PR state during review.", "レビュー時に PR の状態を確認できませんでした。"},
+		"failure.provider_transient":      {"模型服务暂时不可用（网络或限流），通常重试即可。", "The model service is temporarily unavailable (network or rate limit). Retrying usually works.", "モデルサービスが一時的に利用できません（ネットワークまたはレート制限）。通常は再試行で解決します。"},
+		"failure.provider_stream_breaker": {"模型流连续返回空响应或中断，已触发熔断以防持续重试，可更换模型或稍后重试。", "The model stream repeatedly returned empty or truncated responses and tripped the breaker. Switch models or retry later.", "モデルストリームで空応答または途中切断が連続したためサーキットブレーカーが作動しました。モデルを切り替えるか、後で再試行してください。"},
+		"failure.github_transient":        {"GitHub 暂时不可用或限流，通常重试即可。", "GitHub is temporarily unavailable or rate limited. Retrying usually works.", "GitHub が一時的に利用できないかレート制限中です。通常は再試行で解決します。"},
+		"failure.incomplete_retry":        {"部分审查方向未完成，请核对重试状态。", "Some review tasks did not finish. Check the retry status.", "一部のレビューが完了しませんでした。再試行の状態を確認してください。"},
+		"failure.provider_rejected":       {"模型服务拒绝了请求，常见原因是 API Key、模型名或额度有误。", "The model service rejected the request. The API key, model name, or quota is often the cause.", "モデルサービスがリクエストを拒否しました。API キー、モデル名、またはクォータの誤りがよくある原因です。"},
+		"failure.timeout":                 {"审查超过了时间上限，没有产出意见。可以重试，或调长时限、换更轻的强度。", "The review exceeded its time limit and produced no findings. Retry, lengthen the timeout, or use a lighter intensity.", "レビューが時間上限を超え、指摘を生成できませんでした。再試行するか、制限時間を延ばすか、より軽い強度にしてください。"},
+		"failure.refused":                 {"当前无法执行该审查请求（例如 PR 已关闭、无仓库权限或参数无效）。", "This review request cannot run (for example, the PR is closed, repository access is blocked, or options are invalid).", "このレビュー要求を実行できません（PR がクローズ済み、権限不足、または設定が無効です）。"},
+		"failure.canceled":                {"审查已取消。", "The review was canceled.", "レビューはキャンセルされました。"},
+		"failure.internal":                {"Margo 内部出错。可以重试，反复出现请查看日志。", "Margo hit an internal error. Retry, and check the logs if it keeps happening.", "Margo の内部エラーです。再試行でき、繰り返す場合はログを確認してください。"},
+		"failure.too_large":               {"审查范围超过行数上限，本次自动审查已跳过。", "The review scope exceeds the line limit, so this automatic review was skipped.", "レビュー範囲が行数上限を超えたため、この自動レビューはスキップされました。"},
+		"failure.provider_quota":          {"模型服务额度已用完，可更换模型或等待额度恢复。", "Provider quota exhausted. Switch models or wait for the quota to reset.", "プロバイダーの上限に達しました。モデルを切り替えるか、上限のリセットを待ってください。"},
+		"failure.models":                  {"模型设置", "Models", "モデル設定"},
+	})
+}

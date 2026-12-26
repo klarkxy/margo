@@ -79,9 +79,11 @@ go build -o margo.exe ./cmd/margo
    margo serve status
    ```
 
-## 桌面监控看板（可选）
+## 桌面审查窗口（可选）
 
-`margo-tray` 是可选的桌面托盘应用，仅通过本地 HTTP API（`internal/api`）连接本地后台服务。它作为轻量的看板与监控入口，用于直观查看服务健康状态、运行中与排队中的审查、历史记录、用量统计及当前配置；使用和自动化运行 Margo 并不依赖桌面端。
+`margo-tray` 通过本地 HTTP API 连接服务。在 **PR** 中处理待办、跟踪审查进度、预览即将发布到 GitHub 的内容。在 **仓库** 中管理发现范围、测试规则，在 **用量** 中看趋势，在 **设置** 中连接账号和模型。CLI 与自动化可以独立使用。
+
+建议托盘和服务使用同一版本。服务配置共享一份跨页草稿。保存时如果可能扩大自动发布范围，窗口会要求确认。**立即全部停用** 会直接关闭自动发布，其他修改仍保留在草稿中。自动发现默认排除 Fork，可通过 `watch.include_forks` 开启。
 
 Linux 桌面应用需要图形会话和 GTK 3；显示托盘图标还需 AppIndicator 库，例如 Debian/Ubuntu 上的 `libayatana-appindicator3-1`。请在 Margo 源码仓库根目录执行以下构建命令（若此前通过 `go install` 安装 CLI，请先执行 `git clone https://github.com/klarkxy/margo.git && cd margo`）：
 

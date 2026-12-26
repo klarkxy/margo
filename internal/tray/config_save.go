@@ -1,0 +1,219 @@
+package tray
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type saveProposal struct {
+	open               bool
+	config             store.Config
+	revision, identity string
+	preview            api.WatchPreview
+}
+
+func (a *App) configReady() bool {
+	return a.cfg.loaded && a.snap.Online && a.snap.ConfigErr == nil && a.cfg.remoteRev == "" && !a.isBusy("config.save") && !a.isBusy("github.action") &&
+		a.schemaCompatible()
+}
+
+func (d *configDraft) changes() int {
+	x, y := reflect.ValueOf(d.base), reflect.ValueOf(d.work)
+	count := 0
+	for i := 0; i < x.NumField(); i++ {
+		if !reflect.DeepEqual(x.Field(i).Interface(), y.Field(i).Interface()) {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *App) resetEditors() {
+	a.repos = reposPage{tab: a.repos.tab, filter: a.repos.filter, query: a.repos.query}
+	a.models = modelsState{}
+}
+
+func affectsScope(base, next store.Config) bool {
+	return !slices.Equal(base.Watch.Owners, next.Watch.Owners) || base.Watch.IncludeForks != next.Watch.IncludeForks ||
+		base.Watch.AutoPost != next.Watch.AutoPost || !reflect.DeepEqual(base.Repos, next.Repos) ||
+		!reflect.DeepEqual(store.EffectiveRoutes(base), store.EffectiveRoutes(next)) || store.AutoPostMayExpand(base, next)
+}
+
+// saveConfig validates and previews the exact draft before a possible expansion.
+// A preview does not confer permission to save subsequent edits.
+func (a *App) saveConfig() {
+	d := &a.cfg
+	if !a.configReady() || !d.dirty() || a.isBusy("config.preview") {
+		return
+	}
+	if issues := store.ValidateConfigDraft(d.work); len(issues) > 0 {
+		d.saveErr = issues[0].Field + " " + issues[0].Message
+		return
+	}
+	p := saveProposal{config: cloneConfig(d.work), revision: d.revision, identity: a.identity()}
+	d.saveErr = ""
+	if !affectsScope(d.base, p.config) || !p.config.AnyAutoPostEnabled() {
+		a.commitConfig(p, false)
+		return
+	}
+	a.query("config.preview", func(ctx context.Context) error {
+		var err error
+		p.preview, err = a.client.PreviewWatch(ctx, p.config, p.revision)
+		return err
+	}, func(err error) {
+		if !a.proposalCurrent(&p) {
+			a.toast(a.T("cfg.changed"))
+			return
+		}
+		if err != nil {
+			d.saveErr = a.configErrorText(err)
+			return
+		}
+		if p.preview.RequiresConfirmation || store.AutoPostMayExpand(d.base, p.config) {
+			p.open = true
+			d.confirm = &p
+			return
+		}
+		a.commitConfig(p, false)
+	})
+}
+
+func (a *App) proposalCurrent(p *saveProposal) bool {
+	return a.configReady() && a.cfg.revision == p.revision && p.identity == a.identity() && reflect.DeepEqual(cloneConfig(a.cfg.work), p.config)
+}
+
+func (a *App) confirmConfig(c *ui.Context) {
+	d := &a.cfg
+	p := d.confirm
+	if p == nil {
+		return
+	}
+	if !a.proposalCurrent(p) {
+		d.confirm = nil
+		return
+	}
+	ui.Modal(c.Key("post-policy"), &p.open, func() {
+		prev := p.preview
+		ui.Column(c).Width(515).Gap(sp3).Children(func() {
+			ui.Text(c, a.T("cfg.confirm")).FontSize(fsTitle).Bold()
+			login := prev.Login
+			if login == "" {
+				login = p.identity
+			}
+			n := max(0, a.snap.Inventory.Summary.InScope+len(prev.Added)-len(prev.Removed))
+			ui.Text(c, a.Tf("cfg.impact", login, n, len(prev.Added), len(prev.Removed))).FillWidth()
+			if len(prev.UnknownOwners) > 0 {
+				ui.Text(c, a.Tf("cfg.unknown", strings.Join(prev.UnknownOwners, ", "))).TextColor(pal(c).Warning).FillWidth()
+			}
+			if !prev.UnknownCountsKnown || prev.UnknownOpenPRs > 0 {
+				ui.Text(c, a.T("cfg.incomplete")).TextColor(pal(c).Warning)
+			}
+			ui.Scroll(c).FillWidth().MaxHeight(162).Children(func() {
+				ui.Column(c).FillWidth().Gap(sp1).Children(func() {
+					for _, name := range prev.Added {
+						ui.Text(c, "+ "+name)
+					}
+					for _, name := range prev.Removed {
+						ui.Text(c, "− "+name)
+					}
+					for _, rule := range prev.RuleHits {
+						muted(c, fmt.Sprintf("%d  %s   %d PR", rule.Index+1, rule.Name, rule.OpenPRs))
+					}
+				})
+			})
+			valid := login != "" && strings.EqualFold(login, p.identity) && a.snap.Auth.IdentityError == "" && a.snap.AuthErr == nil
+			if !valid {
+				ui.Text(c, a.T("cfg.identity")).TextColor(pal(c).Danger)
+			}
+			if a.dialogButtons(c, &p.open, a.T("cfg.approve"), valid, false) {
+				a.commitConfig(*p, false)
+			}
+		})
+	})
+	if !p.open {
+		d.confirm = nil
+	}
+}
+
+// Stop automatic publication immediately using only the last saved revision.
+// Other pending edits stay in the editor and cannot turn posting back on.
+func (a *App) disablePosting() {
+	if !a.configReady() {
+		return
+	}
+	next := cloneConfig(a.cfg.base)
+	if !next.DisableAllAutoPost() {
+		a.cfg.work.DisableAllAutoPost()
+		return
+	}
+	a.commitConfig(saveProposal{config: next, revision: a.cfg.revision}, true)
+}
+
+func (a *App) commitConfig(p saveProposal, stop bool) {
+	d := &a.cfg
+	if !a.configReady() || (!stop && !a.proposalCurrent(&p)) {
+		return
+	}
+	var saved api.ConfigSnapshot
+	changed := errors.New(a.T("cfg.changed"))
+	confirmed := p.preview.RequiresConfirmation || store.AutoPostMayExpand(d.base, p.config)
+	a.do("config.save", func(ctx context.Context) error {
+		if confirmed {
+			latest, err := a.client.PreviewWatch(ctx, p.config, p.revision)
+			if err != nil {
+				return err
+			}
+			if latest.Login != p.preview.Login || latest.InventoryVersion != p.preview.InventoryVersion ||
+				!slices.Equal(latest.Added, p.preview.Added) || !slices.Equal(latest.Removed, p.preview.Removed) || !slices.Equal(latest.UnknownOwners, p.preview.UnknownOwners) {
+				return changed
+			}
+		}
+		var err error
+		saved, err = a.client.SaveConfig(ctx, p.config, p.revision)
+		return err
+	}, func(err error) {
+		if err != nil {
+			d.saveErr = a.configErrorText(err)
+			a.toast(d.saveErr)
+			return
+		}
+		d.savedAt = time.Now()
+		d.base = cloneConfig(saved.Config)
+		if stop {
+			d.work.DisableAllAutoPost()
+		} else if reflect.DeepEqual(cloneConfig(d.work), p.config) {
+			d.work = cloneConfig(saved.Config)
+		}
+		d.revision, d.remoteRev, d.saveErr = saved.Revision, "", ""
+		d.confirm = nil
+		next := *a.snap
+		next.Config = saved
+		a.snap = &next
+		a.toast(a.T("common.saved"))
+		a.requestReload(func(r *reloadFlags) {
+			r.config, r.inventory, r.metrics, r.providers, r.auth = true, true, true, true, true
+		})
+	})
+}
+
+func init() {
+	register(map[string]msg{
+		"cfg.changes":    {"%d 项配置已更改", "%d changed settings", "設定変更 %d 件"},
+		"cfg.changed":    {"配置或监控范围有变化，请重新保存并核对。", "Configuration or scope changed. Review and save again.", "設定または範囲が変わりました。再確認してください。"},
+		"cfg.confirm":    {"确认自动发布范围", "Confirm automatic publication", "自動公開の範囲を確認"},
+		"cfg.impact":     {"发布身份 @%s，变更后监控 %d 个已知仓库，新增 %d 个，移除 %d 个。匹配的审查会直接发布到 GitHub。", "Publishing as @%s. %d known repositories in scope, %d added, %d removed. Matching reviews will be posted to GitHub.", "@%s として公開。対象は既知の %d 件、追加 %d 件、削除 %d 件。一致するレビューは GitHub に公開されます。"},
+		"cfg.unknown":    {"以下账号的仓库范围尚未确定，后续发现的仓库也可能自动发布。%s", "Future repositories may also be included for %s", "今後検出されるリポジトリも含まれる可能性があります。%s"},
+		"cfg.incomplete": {"部分 PR 的匹配结果尚未确定。", "Some PR matches are still unknown.", "一部の PR の適用結果は未確定です。"},
+		"cfg.identity":   {"请先核实 GitHub 发布身份。", "Verify the GitHub account first.", "先に GitHub アカウントを確認してください。"},
+		"cfg.approve":    {"确认并保存", "Confirm and save", "確認して保存"},
+	})
+}

@@ -149,12 +149,12 @@ func (h *clientHolder) DraftPreview(ctx context.Context, id string, drop []strin
 	}
 	return c.DraftPreview(ctx, id, drop)
 }
-func (h *clientHolder) PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error) {
+func (h *clientHolder) PostDraftAs(ctx context.Context, id string, drop []string, login, head string) (runner.PostResult, error) {
 	c, e := h.get()
 	if e != nil {
 		return runner.PostResult{}, e
 	}
-	return c.PostDraft(ctx, id, drop)
+	return c.PostDraftAs(ctx, id, drop, login, head)
 }
 func (h *clientHolder) ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error) {
 	c, e := h.get()
@@ -329,6 +329,35 @@ func (h *clientHolder) StreamWorker(ctx context.Context, workerID string, onPack
 	return c.StreamWorker(ctx, workerID, onPacket)
 }
 
+func (h *clientHolder) Workbench(ctx context.Context) ([]api.WorkbenchPull, string, error) {
+	c, e := h.get()
+	if e != nil {
+		return nil, "", e
+	}
+	return c.Workbench(ctx)
+}
+func (h *clientHolder) Timeline(ctx context.Context, key state.PRKey, before string) (api.Timeline, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.Timeline{}, e
+	}
+	return c.Timeline(ctx, key, before)
+}
+func (h *clientHolder) TestRules(ctx context.Context, in api.RuleTest) ([]store.EffectiveSetting, error) {
+	c, e := h.get()
+	if e != nil {
+		return nil, e
+	}
+	return c.TestRules(ctx, in)
+}
+func (h *clientHolder) DraftReview(ctx context.Context, id string, drop []string) (api.DraftReview, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.DraftReview{}, e
+	}
+	return c.DraftReview(ctx, id, drop)
+}
+
 var _ trayapp.Client = (*clientHolder)(nil)
 
 func (h *clientHolder) Providers(ctx context.Context) ([]api.ProviderStatus, error) {
@@ -442,11 +471,12 @@ func main() {
 	closeTrayLog := initTrayLog()
 	defer closeTrayLog()
 	holder := &clientHolder{}
-	model := trayapp.NewModel(holder)
+	model := trayapp.NewApp(holder)
 	if prefsPath := trayapp.DefaultPrefsPath(); prefsPath != "" {
 		model.BindPrefsFile(prefsPath)
 	}
 	model.OpenPath = mygo.Shell.OpenPath
+	model.OpenURL = mygo.Shell.OpenExternal
 	pollCtx, stopPoll := context.WithCancel(context.Background())
 	wakePoll := make(chan struct{}, 1)
 	triggerPoll := func() {
@@ -455,10 +485,12 @@ func main() {
 		default:
 		}
 	}
+	model.Wake = triggerPoll
 	var win *mygo.Window
 	var trayIcon *mygo.Tray
 	var targetsMu sync.Mutex
 	targets := map[string]trayapp.Event{}
+	var targetOrder []string
 	quitting := false
 	showWindow := func() {
 		model.SetWindowVisible(true)
@@ -476,7 +508,7 @@ func main() {
 		targetsMu.Lock()
 		event := targets[id]
 		targetsMu.Unlock()
-		model.OpenNotification(pollCtx, event)
+		model.OpenNotification(event)
 		showWindow()
 	})
 	app.WhenReady(func() {
@@ -487,25 +519,9 @@ func main() {
 		}
 		win = mygo.NewWindow(mygo.WindowOptions{
 			Title: "Margo", Width: width, Height: height,
-			// Hide the native caption, but retain resize edges and Windows Snap
-			// support for the maximize button drawn by the view.
-			TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, Hidden: true,
+			MinWidth: 800, MinHeight: 560, Hidden: true,
 			Content: ui.View(model.View),
 		})
-		model.WindowControls = &trayapp.WindowControls{
-			Minimize: win.Minimize,
-			ToggleMaximize: func() {
-				if win.IsMaximized() {
-					win.Unmaximize()
-				} else {
-					win.Maximize()
-				}
-			},
-			Close:       win.Close,
-			IsMaximized: win.IsMaximized,
-		}
-		win.OnMaximize(win.Invalidate)
-		win.OnUnmaximize(win.Invalidate)
 		model.Redraw = func() {
 			if win != nil && model.WindowVisible() {
 				win.Invalidate()
@@ -519,28 +535,30 @@ func main() {
 			}
 		})
 		makeMenu := func() *mygo.Menu {
-			status, _, _, _, _, online := model.Snapshot()
-			pauseLabel := model.Text("pause")
-			if status.Paused {
-				pauseLabel = model.Text("resume")
+			paused, online := model.Paused()
+			status, inbox := model.MenuStatus()
+			pauseLabel := model.Text("tray.pause")
+			if paused {
+				pauseLabel = model.Text("tray.resume")
 			}
 			return mygo.NewMenu([]*mygo.MenuItem{
-				{Label: model.Text("openMargo"), Click: func(*mygo.MenuItem, *mygo.Window) { showWindow() }},
+				{Label: model.Text("tray.open"), Click: func(*mygo.MenuItem, *mygo.Window) { showWindow() }},
+				{Label: status, Disabled: true},
+				{Label: inbox, Click: func(*mygo.MenuItem, *mygo.Window) { model.OpenInbox(); showWindow() }},
 				{Label: pauseLabel, Disabled: !online, Click: func(*mygo.MenuItem, *mygo.Window) {
 					model.Run(func(ctx context.Context) error {
-						if status.Paused {
+						if paused {
 							return model.Resume(ctx)
 						}
 						return model.Pause(ctx)
 					})
 				}},
-				{Label: model.Text("openAtLogin"), Type: mygo.MenuItemCheckbox, Checked: app.OpenAtLogin(), Click: func(item *mygo.MenuItem, _ *mygo.Window) { _ = app.SetOpenAtLogin(item.IsChecked()) }},
-				{Label: model.Text("cfgNotifications"), Type: mygo.MenuItemCheckbox, Checked: model.NotificationsEnabled(), Click: func(item *mygo.MenuItem, _ *mygo.Window) {
+				{Label: model.Text("tray.openAtLogin"), Type: mygo.MenuItemCheckbox, Checked: app.OpenAtLogin(), Click: func(item *mygo.MenuItem, _ *mygo.Window) { _ = app.SetOpenAtLogin(item.IsChecked()) }},
+				{Label: model.Text("tray.notify"), Type: mygo.MenuItemCheckbox, Checked: model.NotificationsEnabled(), Click: func(item *mygo.MenuItem, _ *mygo.Window) {
 					model.SetNotificationsEnabled(item.IsChecked())
-					model.Redraw()
 				}},
 				mygo.Separator(),
-				{Label: model.Text("quitTray"), Click: func(*mygo.MenuItem, *mygo.Window) { app.Quit() }},
+				{Label: model.Text("tray.quit"), Click: func(*mygo.MenuItem, *mygo.Window) { app.Quit() }},
 			})
 		}
 		menu := makeMenu()
@@ -583,17 +601,23 @@ func main() {
 		notifyEvents := func(events []trayapp.Event) {
 			dispatchNotifications(pollCtx, model.NotificationsEnabled, model.Language, events, func(id, title, body string, event trayapp.Event) {
 				targetsMu.Lock()
+				if _, present := targets[id]; !present {
+					targetOrder = append(targetOrder, id)
+					if len(targetOrder) > 256 {
+						delete(targets, targetOrder[0])
+						targetOrder = targetOrder[1:]
+					}
+				}
 				targets[id] = event
 				targetsMu.Unlock()
 				_ = mygo.NewNotification(mygo.NotificationOptions{ID: id, Title: title, Body: body}).Show()
 			})
 		}
-		model.OnEvents = notifyEvents
 		model.StartService = startService
 		go startService()
 		go func() {
-			ticker := time.NewTicker(3 * time.Second)
-			defer ticker.Stop()
+			timer := time.NewTimer(3 * time.Second)
+			defer timer.Stop()
 			refresh := func() {
 				events := pollRefresh(pollCtx, model.Refresh, func(ctx context.Context) error {
 					client, err := api.DiscoverContext(ctx)
@@ -620,11 +644,15 @@ func main() {
 				select {
 				case <-pollCtx.Done():
 					return
-				case <-ticker.C:
-					refresh()
+				case <-timer.C:
 				case <-wakePoll:
-					refresh()
 				}
+				refresh()
+				delay := 15 * time.Second
+				if model.WindowVisible() {
+					delay = 3 * time.Second
+				}
+				timer.Reset(delay)
 			}
 		}()
 	})
@@ -641,7 +669,7 @@ var (
 	lastTrayTooltip string
 )
 
-func updateTray(t *mygo.Tray, model *trayapp.Model) {
+func updateTray(t *mygo.Tray, model *trayapp.App) {
 	// SetIcon and SetToolTip force Windows Explorer to redraw the tray area.
 	trayUpdateMu.Lock()
 	defer trayUpdateMu.Unlock()

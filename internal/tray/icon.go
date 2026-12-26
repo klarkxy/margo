@@ -9,6 +9,17 @@ import (
 	"sync"
 )
 
+// State is what the tray icon shows.
+type State int
+
+const (
+	StateOffline State = iota
+	StateIdle
+	StateBusy
+	StatePending
+	StateError
+)
+
 type iconKey struct {
 	state State
 	dark  bool
@@ -19,6 +30,7 @@ var iconCache struct {
 	icons map[iconKey][]byte
 }
 
+// StatusIcon draws the tray icon for a state, as PNG.
 func StatusIcon(state State, dark bool) []byte {
 	iconCache.Lock()
 	defer iconCache.Unlock()

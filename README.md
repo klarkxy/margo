@@ -79,9 +79,11 @@ Put the built binary on `PATH` (or invoke `./margo` / `.\margo.exe`). Run `margo
    margo serve status
    ```
 
-## Desktop monitoring dashboard (optional)
+## Desktop review window (optional)
 
-`margo-tray` is an optional desktop tray app that connects to the local service strictly over the local HTTP API (`internal/api`). Use it as a lightweight monitoring dashboard to view service health, active and queued reviews, run history, token usage, and configuration at a glance—it is not required to run or automate Margo.
+`margo-tray` uses the local HTTP API. Start with **PRs** to see what needs attention, follow a running review or preview the exact GitHub comment before publishing. Use **Repositories** to edit discovery and test rules, **Usage** for trends and **Settings** to connect accounts and models. The CLI and automation work independently.
+
+Use the same build for the tray and service. Service changes share a draft across pages. Saving a change that can expand automatic posting asks for confirmation. **Stop all now** turns off automatic posting immediately and keeps other edits in the draft. Forks stay excluded from owner discovery unless you opt in with `watch.include_forks`.
 
 On Linux, the desktop app needs a graphical session and GTK 3; for a tray icon, install an AppIndicator library such as `libayatana-appindicator3-1` on Debian/Ubuntu. Run the build commands below from a Margo source checkout root (if you installed the CLI via `go install`, run `git clone https://github.com/klarkxy/margo.git && cd margo` first):
 

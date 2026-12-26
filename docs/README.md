@@ -21,7 +21,7 @@ Model pools, declarative routing, repository overrides, concurrency and budgets,
 ### Entry Points
 
 - `cmd/margo` — primary CLI and background daemon (`review`, `pr`, `drafts`, `post`, `discard`, `serve`, `jobs`, `providers`, `models`, `pools`, `repos`, `github`, `config`, `doctor`).
-- `cmd/margo-tray` — optional desktop monitoring dashboard and tray UI; communicates with `margo serve` strictly over the local HTTP API (`internal/api`).
+- `cmd/margo-tray` — optional desktop PR inbox, repository rules, usage and settings. It communicates with `margo serve` through the local HTTP API (`internal/api`). See [desktop behavior and checks](desktop-workbench.md).
 - `cmd/margo-eval` — evaluation harness (`run`, `aacr`, `compare`); never writes to GitHub (`run` clones/fetches case repositories into the local cache on cold cache).
 
 ### Review Pipeline (`internal/review`, `internal/agent`, `internal/tools`)

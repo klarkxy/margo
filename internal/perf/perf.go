@@ -198,6 +198,8 @@ type Sample struct {
 }
 
 type Snapshot struct {
+	DiskFree        uint64   `json:"disk_free,omitempty"`
+	DiskTotal       uint64   `json:"disk_total,omitempty"`
 	Cores           int      `json:"cores"`
 	Priority        string   `json:"priority"`
 	UptimeSec       float64  `json:"uptime_sec"`

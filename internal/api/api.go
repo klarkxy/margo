@@ -220,6 +220,7 @@ func cloneMetrics(m Metrics) Metrics {
 		u := *m.RangeUntil
 		out.RangeUntil = &u
 	}
+	out.Trend = slices.Clone(m.Trend)
 	out.ByModel = append([]ModelMetrics(nil), m.ByModel...)
 	out.ByRepo = append([]RepoMetrics(nil), m.ByRepo...)
 	out.Recent = append([]RunMetric(nil), m.Recent...)
@@ -385,10 +386,11 @@ func NewServer(b Backend) *Handler {
 	}
 
 	h.registerWatch()
+	h.registerWorkbench()
 	h.registerBatchRetry()
 	h.registerGitHubAuth(configFile)
 	h.registerLive()
-	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+	statusHandler := func(w http.ResponseWriter, r *http.Request) {
 		snap := eng.Snapshot()
 		language, settings, access := snap.WatchStatus()
 		// CLI edits can predate the next poll. Only display settings come
@@ -411,6 +413,7 @@ func NewServer(b Backend) *Handler {
 		}
 		now := time.Now()
 		status := Status{
+			Workbench:        true,
 			InventoryVersion: snap.Watch.InventoryVersion,
 			SnapshotVersion:  snap.Version,
 			Version:          buildVersion,
@@ -423,6 +426,7 @@ func NewServer(b Backend) *Handler {
 			Concurrency:      snap.Concurrency,
 			Running:          snap.Running,
 		}
+		status.DirectionLimits = directionLimits()
 		if h.pool != nil {
 			ps := h.pool.Snapshot()
 			status.Workers = &ps
@@ -492,8 +496,15 @@ func NewServer(b Backend) *Handler {
 				status.RepoAccess = h.watcher.RepoAccess()
 			}
 		}
+		status.Alerts = ServiceAlerts(status, now)
+		if r.URL.Path == "/api/alerts" {
+			writeJSON(w, 200, map[string]any{"alerts": status.Alerts})
+			return
+		}
 		writeJSON(w, 200, status)
-	})
+	}
+	h.mux.HandleFunc("GET /api/status", statusHandler)
+	h.mux.HandleFunc("GET /api/alerts", statusHandler)
 
 	h.mux.HandleFunc("GET /api/pulls", func(w http.ResponseWriter, r *http.Request) {
 		snap := eng.Snapshot()
@@ -513,6 +524,11 @@ func NewServer(b Backend) *Handler {
 			if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasPendingDraft(pv.Key) || hasRecentFailedAttempt(*pv, book, now) {
 				pulls = append(pulls, *pv)
 			}
+		}
+		if r.URL.Query().Get("view") == "workbench" {
+			pending, _, _ := book.ListPendingDraftSummaries(0, 0, "")
+			writeJSON(w, 200, map[string]any{"pulls": workbenchPulls(pulls, pending), "inventory_version": snap.Watch.InventoryVersion})
+			return
 		}
 		writeJSON(w, 200, map[string]any{"pulls": pulls, "inventory_version": snap.Watch.InventoryVersion})
 	})
@@ -861,8 +877,10 @@ func NewServer(b Backend) *Handler {
 
 	h.mux.HandleFunc("POST /api/drafts/{id}/post", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Drop    []string
-			Confirm bool
+			Drop          []string
+			Confirm       bool
+			ExpectedLogin string `json:"expected_login"`
+			ExpectedHead  string `json:"expected_head"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -877,7 +895,23 @@ func NewServer(b Backend) *Handler {
 			return
 		}
 		draftID := r.PathValue("id")
-		result, err := runner.Post(r.Context(), deps(config), draftID, body.Drop, func(store.Draft, string) bool { return true })
+		d := deps(config)
+		if body.ExpectedLogin != "" || body.ExpectedHead != "" {
+			// Bind the confirmation to this exact client, even if a new default
+			// GitHub account is selected between the preview and the click.
+			if d.GitHub == nil || body.ExpectedLogin == "" || body.ExpectedHead == "" {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "incomplete publication identity"})
+				return
+			}
+			login, err := d.GitHub.VerifyIdentity(r.Context())
+			if err != nil || !strings.EqualFold(login, body.ExpectedLogin) {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "publication identity changed, preview the draft again"})
+				return
+			}
+		}
+		result, err := runner.Post(r.Context(), d, draftID, body.Drop, func(draft store.Draft, _ string) bool {
+			return body.ExpectedHead == "" || strings.EqualFold(draft.HeadSHA, body.ExpectedHead)
+		})
 		if draft, derr := book.LoadDraft(draftID); derr == nil {
 			docChanged(draft)
 		}
@@ -979,7 +1013,12 @@ func NewServer(b Backend) *Handler {
 
 	snapshotCfg := func(config store.Config, revision string) ConfigSnapshot {
 		path, _ := store.ConfigPath()
+		logs := ""
+		if dir, err := store.CacheDir(); err == nil && dir != "" {
+			logs = filepath.Join(dir, "logs")
+		}
 		return ConfigSnapshot{
+			LogDir: logs,
 			Config: config, Path: path, Revision: revision, ActiveGitHubUser: h.activeGitHubUser(), Issues: store.ConfigIssues(config), ActiveRevision: revision,
 			RestartRequired: h.restartRequiredFor(config),
 		}
@@ -1001,7 +1040,13 @@ func NewServer(b Backend) *Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"providers": providerStatuses(r.Context(), config)})
 	})
 
-	h.mux.HandleFunc("PUT /api/providers/{name}/key", func(w http.ResponseWriter, r *http.Request) {
+	// A legacy default provider has an empty name. An empty path segment
+	// would be redirected by ServeMux before reaching the handler.
+	registerProvider := func(method, operation string, handler http.HandlerFunc) {
+		h.mux.HandleFunc(method+" /api/providers/{name}/"+operation, handler)
+		h.mux.HandleFunc(method+" /api/default-provider/"+operation, handler)
+	}
+	registerProvider("PUT", "key", func(w http.ResponseWriter, r *http.Request) {
 		config, ok := loadSavedConfig(w)
 		if !ok {
 			return
@@ -1031,7 +1076,7 @@ func NewServer(b Backend) *Handler {
 		writeJSON(w, http.StatusOK, providerStatusForConfig(provider))
 	})
 
-	h.mux.HandleFunc("DELETE /api/providers/{name}/key", func(w http.ResponseWriter, r *http.Request) {
+	registerProvider("DELETE", "key", func(w http.ResponseWriter, r *http.Request) {
 		config, ok := loadSavedConfig(w)
 		if !ok {
 			return
@@ -1050,7 +1095,7 @@ func NewServer(b Backend) *Handler {
 		writeJSON(w, http.StatusOK, providerStatusForConfig(provider))
 	})
 
-	h.mux.HandleFunc("GET /api/providers/{name}/models", func(w http.ResponseWriter, r *http.Request) {
+	registerProvider("GET", "models", func(w http.ResponseWriter, r *http.Request) {
 		config, ok := loadSavedConfig(w)
 		if !ok {
 			return
@@ -1068,7 +1113,7 @@ func NewServer(b Backend) *Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"models": models})
 	})
 
-	h.mux.HandleFunc("POST /api/providers/{name}/probe", func(w http.ResponseWriter, r *http.Request) {
+	registerProvider("POST", "probe", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Model string `json:"model"`
 		}
@@ -1183,7 +1228,11 @@ func NewServer(b Backend) *Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "perf sampling is not enabled on this service"})
 			return
 		}
-		writeJSON(w, 200, h.sampler.Snapshot())
+		sample := h.sampler.Snapshot()
+		if dir, err := store.StateDir(); err == nil {
+			sample.DiskFree, sample.DiskTotal = diskSpace(dir)
+		}
+		writeJSON(w, 200, sample)
 	})
 
 	h.mux.HandleFunc("GET /api/metrics", func(w http.ResponseWriter, r *http.Request) {
