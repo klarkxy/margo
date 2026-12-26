@@ -2,12 +2,88 @@ package runner
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+func TestActiveTimeoutAcrossOverflowRetryAndHomeFailover(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	secret.UseMemoryForTest(t)
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	cfg := store.DefaultConfig()
+	const home, peer, backup = "home/gpt-4.1", "peer/gpt-4.1", "backup/gpt-4.1"
+	for _, provider := range []string{"home", "peer", "backup"} {
+		if err := secret.Set(provider, "test"); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Providers = append(cfg.Providers, store.ProviderConfig{Name: provider, Protocol: store.ProtocolOpenAIChat, BaseURL: server.URL + "/v1"})
+	}
+	cfg.Pools = map[string]store.PoolConfig{"daily": {Models: []string{home, peer, backup}, Strategy: store.PoolStrategyFailover, Overflow: true}}
+
+	for _, tc := range []struct {
+		name    string
+		shared  bool
+		timeout time.Duration
+		want    []time.Duration
+	}{
+		{"service", true, 8 * time.Minute, []time.Duration{8 * time.Minute, 6 * time.Minute, 2 * time.Minute}},
+		{"exhausted", true, 6 * time.Minute, []time.Duration{6 * time.Minute, 4 * time.Minute}},
+		{"explicit", false, 8 * time.Minute, []time.Duration{8 * time.Minute, 8 * time.Minute, 8 * time.Minute}},
+		{"disabled", false, 0, []time.Duration{0, 0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var limits []time.Duration
+			var failures []string
+			rejection := &llm.HTTPError{StatusCode: 401}
+			opts := ReviewOptions{Model: "@daily", Timeout: tc.timeout, shareTimeout: tc.shared, OnFailover: func(name string, err error) { failures = append(failures, name) }}
+			run := func(ctx context.Context, pass review.Options) (review.Result, error) {
+				limits = append(limits, pass.Timeout)
+				res := review.Result{Usage: llm.Usage{Output: 1}}
+				switch len(limits) {
+				case 1:
+					if pass.EndpointModel != home || len(pass.Overflow) != 2 {
+						t.Fatalf("first pass %s, peers=%d", pass.EndpointModel, len(pass.Overflow))
+					}
+					res.ActiveTime = 2 * time.Minute
+					return res, &review.EndpointError{Endpoint: peer, Err: rejection}
+				case 2:
+					if pass.EndpointModel != home || len(pass.Overflow) != 1 || pass.Overflow[0].Name != backup {
+						t.Fatal("failed peer was not removed")
+					}
+					res.ActiveTime = 4 * time.Minute
+					return res, rejection
+				default:
+					if pass.EndpointModel != backup {
+						t.Fatalf("did not switch home: %s", pass.EndpointModel)
+					}
+					return res, nil
+				}
+			}
+			res, err := executeReviewPasses(t.Context(), cfg, opts, nil, run)
+			if !slices.Equal(limits, tc.want) || res.Usage.Output != len(tc.want) || res.ActiveTime != 6*time.Minute {
+				t.Fatalf("pass budgets=%v usage=%v active=%v", limits, res.Usage, res.ActiveTime)
+			}
+			if tc.name == "exhausted" {
+				if !errors.Is(err, rejection) || res.Model != home || !slices.Equal(failures, []string{peer}) {
+					t.Fatalf("lost terminal failure or counted twice: %s %v %v", res.Model, err, failures)
+				}
+			} else if err != nil || !slices.Equal(failures, []string{peer, home}) {
+				t.Fatalf("failovers=%v err=%v", failures, err)
+			}
+		})
+	}
+}
 
 func TestServiceActiveTimeoutUsesRemainingJobBudgetOnlyByDefault(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

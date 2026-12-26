@@ -70,6 +70,35 @@ func TestManualRetryDoesNotResetAllowanceOrChargeHolds(t *testing.T) {
 	}
 }
 
+func TestInterruptedBudgetEvidenceAndHistoricalLimits(t *testing.T) {
+	for _, trigger := range []Trigger{TriggerWatch, TriggerManual} {
+		in := baseInput()
+		in.Settings.JobTimeout = 8 * time.Minute
+		if trigger == TriggerManual {
+			in.Request = &state.Request{ID: "request", RequestedAt: testNow.Add(-3 * time.Hour)}
+		}
+		in.Attempts = []AttemptSummary{
+			{ID: "failure", Head: "abc123", Trigger: trigger, RequestID: "request", Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: testNow.Add(-2 * time.Hour), FinishedAt: testNow.Add(-114 * time.Minute)},
+			{ID: "interrupted", Head: "abc123", Trigger: trigger, RequestID: "request", Outcome: state.OutcomeInterrupted, StartedAt: testNow.Add(-time.Hour), FinishedAt: testNow, JobTimeout: 6 * time.Minute},
+		}
+		if d := Decide(in); d.Reason != ReasonFailed || d.FailedAttemptID != "failure" || d.ClearRequest != (trigger == TriggerManual) {
+			t.Fatalf("wrong failure for %s: %+v", trigger, d)
+		}
+		in.Settings.JobTimeout = 10 * time.Minute
+		if d := Decide(in); d.RetryTimeLimit != 3*time.Minute {
+			t.Fatalf("downtime charged for %s: %+v", trigger, d)
+		}
+		in.Attempts[1].JobTimeout = 0
+		if d := Decide(in); d.Reason != ReasonFailed {
+			t.Fatalf("legacy fallback missing: %+v", d)
+		}
+		in.Attempts[0].Outcome = state.OutcomeInterrupted
+		if d := Decide(in); d.Reason != ReasonFailed || d.FailedAttemptID != "" || d.InterruptedBudgetID != "interrupted" {
+			t.Fatalf("interruptions misreported: %+v", d)
+		}
+	}
+}
+
 func TestRepeatedAuthenticationFailuresBackOffPerEndpoint(t *testing.T) {
 	b := NewBreakerSet()
 	auth := &llm.HTTPError{StatusCode: 401}

@@ -101,7 +101,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
 			RequestID: requestIDs[view.ID],
 			Outcome:   view.Outcome, UserCanceled: ev.UserCanceled, ErrorClass: view.ErrorClass,
-			StartedAt: view.StartedAt, FinishedAt: view.FinishedAt,
+			StartedAt: view.StartedAt, FinishedAt: view.FinishedAt, JobTimeout: view.jobTimeout,
 		})
 	}
 
@@ -133,7 +133,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 				Trigger:   trigger,
 				Retry:     ev.Retry,
 				Params:    paramsCopy,
-				StartedAt: ev.At,
+				StartedAt: ev.At, jobTimeout: ev.JobTimeout,
 			}
 			started[ev.ID] = view
 			e.indexStartedAttempt(view)

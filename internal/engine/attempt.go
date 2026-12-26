@@ -76,7 +76,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		Ev: state.EvStarted, ID: attempt.ID, At: now, Login: e.displayLogin(),
 		PR: pr.key.String(), Head: head, Gen: pr.gen,
 		Trigger: string(attempt.Trigger), Retry: attempt.Retry,
-		RequestID: attempt.RequestID,
+		RequestID: attempt.RequestID, JobTimeout: attempt.JobTimeout,
 	}
 	var paramsCopy *state.ReviewParams
 	if attempt.Params != (state.ReviewParams{}) {
@@ -130,6 +130,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	e.indexStartedAttempt(view)
 	cfg := e.cfg
 	execCtx := review.WithPoolLane(e.readContext(attemptCtx), lane)
+	execCtx = review.WithEndpointAuth(execCtx, e.recordEndpointAuth)
 	if target != nil {
 		go e.executeTarget(execCtx, cfg, attempt, target)
 		return true
@@ -350,7 +351,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	case state.OutcomeSucceeded:
 		failures = result.endpointLimits
 		if failures[endpoint] == nil && (result.Draft == nil || !result.Draft.IsIncomplete()) {
-			e.breakers.Record(endpoint, "", now)
+			e.breakers.RecordReviewSuccess(endpoint)
 		}
 	case state.OutcomeFailed, state.OutcomeTimedOut:
 		failures = review.EndpointFailuresWithLimits(result.Err, endpoint, result.endpointLimits)
@@ -430,7 +431,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		ID: id, Head: head, Trigger: ra.attempt.Trigger, Retry: ra.attempt.Retry,
 		RequestID: ra.attempt.RequestID,
 		Outcome:   outcome, UserCanceled: userCanceled, ErrorClass: errClass,
-		StartedAt: ra.startedAt, FinishedAt: now,
+		StartedAt: ra.startedAt, FinishedAt: now, JobTimeout: ra.attempt.JobTimeout,
 	})
 	if errClass == stoppedHeldClass {
 		// Retain the interrupted batch in policy history so it cannot seed a watch.

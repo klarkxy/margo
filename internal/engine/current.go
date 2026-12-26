@@ -200,6 +200,8 @@ func (e *Engine) runHistory(pr *prState, v *PRView) runHistory {
 	return idx.byRun[idx.byHead[head]]
 }
 
+const retryTimeExhausted = "retry_time_exhausted"
+
 func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 	h := e.runHistory(pr, v)
 	s := &RunStatus{State: "unknown", Reason: string(v.Reason), Attempts: h.count}
@@ -232,7 +234,9 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 		v.Reason == policy.ReasonAccessBlocked, v.VerificationPending && v.Request == nil:
 		s.State = "verify"
 	case v.Reason == policy.ReasonFailed:
-		if s.LastFailure != nil && s.LastFailure.ID == pr.decision.FailedAttemptID && pr.decision.FailedAttemptID != "" {
+		if s.Latest != nil && s.Latest.ID == pr.decision.InterruptedBudgetID && s.Latest.Outcome == state.OutcomeInterrupted {
+			s.State, s.Reason = "failed", retryTimeExhausted
+		} else if s.LastFailure != nil && s.LastFailure.ID == pr.decision.FailedAttemptID && pr.decision.FailedAttemptID != "" {
 			s.State = "failed"
 		} else if e.me != "" && pr.decision.FailedAttemptID != "" {
 			if failed, ok := e.attemptByID(pr.decision.FailedAttemptID); ok && legacyUntagged(&failed) && (failed.Outcome == state.OutcomeFailed || failed.Outcome == state.OutcomeTimedOut) {
@@ -264,6 +268,11 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 			case state.OutcomeFailed, state.OutcomeTimedOut:
 				s.State, s.Reason = "failed", string(policy.ReasonFailed)
 				return s
+			case state.OutcomeInterrupted:
+				if policy.ManualRetryTimeExhausted(pr.summaries, a.ID, e.settings.JobTimeout) {
+					s.State, s.Reason = "failed", retryTimeExhausted
+					return s
+				}
 			}
 		}
 		if v.Head != "" || v.Reason == policy.ReasonClosed {

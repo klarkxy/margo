@@ -244,6 +244,7 @@ type PRView struct {
 }
 
 type AttemptView struct {
+	jobTimeout  time.Duration       // Effective execution cap from the start event, including shortened retries.
 	login       string              // Journal owner, used only to scope the current run.
 	boundLogin  string              // In-process owner bound once initial discovery verifies the live client.
 	client      *gh.Client          // Live GitHub client when started before identity discovery.
@@ -514,6 +515,12 @@ func prKeyOrder(keys []state.PRKey) {
 
 func (e *Engine) IsEndpointHealthy(endpoint string) bool {
 	return e.breakers.IsHealthy(endpoint, e.clock.Now())
+}
+
+func (e *Engine) recordEndpointAuth(endpoint string, success bool) {
+	if e.breakers.RecordAuth(endpoint, success, e.clock.Now()) {
+		e.send(func() { e.decideAndDispatch(nil) })
+	}
 }
 
 func (e *Engine) RecordEndpointFailure(endpoint string, err error) {

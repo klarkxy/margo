@@ -81,17 +81,17 @@ type Failure struct {
 }
 
 type AgentReport struct {
-	Name      string         `json:"name"`
-	Kind      string         `json:"kind"`
-	Group     int            `json:"group"`
-	Direction string         `json:"direction,omitempty"`
-	Files     []string       `json:"files"`
-	Model     string         `json:"model,omitempty"`
-	Stats     agent.Stats    `json:"stats"`
-	Findings  int            `json:"findings,omitempty"`
-	Failed    bool           `json:"failed"`
-	Error     string         `json:"error,omitempty"`
-	limit     *llm.HTTPError // In-memory signal only, never restored from a checkpoint.
+	Name      string      `json:"name"`
+	Kind      string      `json:"kind"`
+	Group     int         `json:"group"`
+	Direction string      `json:"direction,omitempty"`
+	Files     []string    `json:"files"`
+	Model     string      `json:"model,omitempty"`
+	Stats     agent.Stats `json:"stats"`
+	Findings  int         `json:"findings,omitempty"`
+	Failed    bool        `json:"failed"`
+	Error     string      `json:"error,omitempty"`
+	limit     error       // In-memory signal only, never restored from a checkpoint.
 }
 
 type Result struct {
@@ -108,6 +108,7 @@ type Result struct {
 	UsageByAgent         map[string]llm.Usage
 	LogDir               string
 	Duration             time.Duration
+	ActiveTime           time.Duration `json:"-"` // Time charged to Timeout while at least one slot was active.
 	IncompleteDirections []string
 	Warnings             []string
 	Rechecks             []finding.Recheck
@@ -192,7 +193,25 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil && cfg.RemainingTime == nil {
 		cfg.RemainingTime = budget.remaining
 	}
-	return agent.Run(ctx, client, cfg, initial)
+	observe, _ := ctx.Value(endpointAuthKey{}).(func(string, bool))
+	if observe == nil {
+		return agent.Run(ctx, client, cfg, initial)
+	}
+	next := cfg.OnLiveEvent
+	cfg.OnLiveEvent = func(ev agent.LiveEvent) {
+		if ev.Kind == agent.LiveEventTurnDone {
+			observe(cfg.CheckpointModel, true)
+		}
+		if next != nil {
+			next(ev)
+		}
+	}
+	res, err := agent.Run(ctx, client, cfg, initial)
+	if isUnauthorized(err) {
+		observe(cfg.CheckpointModel, false)
+		err = &ReportedAuthError{err}
+	}
+	return res, err
 }
 
 func (opts Options) checkpointEndpoint() string {
@@ -310,7 +329,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	var budget *timeBudget
 	if opts.Timeout > 0 {
 		budget = newTimeBudget(parent, opts.Timeout, cancel)
-		defer budget.close()
+		defer func() {
+			remaining, total, _ := budget.remaining()
+			out.ActiveTime = total - remaining
+			budget.close()
+		}()
 		ctx = context.WithValue(ctx, budgetKey{}, budget)
 	}
 	if opts.IdleTimeout == 0 {

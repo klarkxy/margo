@@ -642,6 +642,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		IdleTimeout:       settings.IdleTimeout,
 		IdleSource:        settings.IdleSource,
 		Timeout:           activeReviewTimeout(ctx, settings, d.AttemptID != ""),
+		shareTimeout:      d.AttemptID != "" && settings.TimeoutSource == "default",
 		Stderr:            stderr,
 		Progress:          progress,
 		Pool:              d.Pool,

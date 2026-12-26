@@ -4,16 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/secret"
+	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
@@ -322,6 +325,84 @@ func TestIncompleteRetryPreservesOtherWorkersLimits(t *testing.T) {
 	h.advance(policy.DefaultAuthCooldown + time.Second)
 	if !h.engine.IsEndpointHealthy("p1/home") || h.engine.IsEndpointHealthy("p2/peer") {
 		t.Fatal("worker-specific cooldowns expired together")
+	}
+}
+
+func TestSkippedReviewDoesNotResetAuthStreak(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Model = "p1/home"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "head"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	att := h.awaitStarted()
+	h.engine.recordEndpointAuth(h.cfg.Model, false)
+	h.advance(policy.DefaultAuthCooldown)
+	h.finishAndWait(att.ID, ExecResult{Model: h.cfg.Model, SkippedNoOp: true})
+	h.engine.recordEndpointAuth(h.cfg.Model, false)
+	now := h.clock.Now()
+	if got := h.engine.breakers.OpenUntil(h.cfg.Model, now); !got.Equal(now.Add(2 * policy.DefaultAuthCooldown)) {
+		t.Fatalf("no-op reset auth streak, open until %v", got)
+	}
+}
+
+type unauthorizedStream struct{}
+
+func (unauthorizedStream) Stream(context.Context, llm.Request) iter.Seq2[llm.Event, error] {
+	return func(yield func(llm.Event, error) bool) {
+		yield(llm.Event{}, &llm.HTTPError{StatusCode: http.StatusUnauthorized})
+	}
+}
+
+func TestDelayedWorkerAuthFailureIsCountedOnce(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Model = "p1/home"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "head"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	att := h.awaitStarted()
+	at := h.clock.Now()
+	h.engine.recordEndpointAuth(h.cfg.Model, false)
+	h.advance(time.Second)
+	dir := t.TempDir()
+	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Diff: &diff.Set{Files: []*diff.File{
+		{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}},
+	}}}
+	observed := 0
+	ctx := review.WithEndpointAuth(t.Context(), func(endpoint string, success bool) {
+		if endpoint != h.cfg.Model || success {
+			t.Errorf("unexpected model response: %s success=%v", endpoint, success)
+		}
+		observed++
+		h.engine.recordEndpointAuth(endpoint, success)
+	})
+	res, err := review.Run(ctx, review.Options{Input: input, Model: "home", EndpointModel: h.cfg.Model, Client: unauthorizedStream{}, Artifacts: &review.Artifacts{Dir: dir}})
+	res.Model = h.cfg.Model
+	limits := res.EndpointLimits()
+	if observed != 1 || policy.ClassifyError(err) != policy.ErrClassProviderRejected || policy.ClassifyError(limits[h.cfg.Model]) != policy.ErrClassProviderRejected {
+		t.Fatalf("observations=%d err=%v limits=%v", observed, err, limits)
+	}
+	if got := h.engine.breakers.OpenUntil(h.cfg.Model, h.clock.Now()); !got.Equal(at.Add(policy.DefaultAuthCooldown)) {
+		t.Fatalf("concurrent rejection changed cooldown: %v", got)
+	}
+	// The other workers outlive the original cooldown. Both the failover
+	// callback and the terminal result must retain the cause without replaying it.
+	h.advance(3 * time.Minute)
+	h.engine.RecordEndpointFailure(h.cfg.Model, err)
+	h.barrier()
+	if !h.engine.IsEndpointHealthy(h.cfg.Model) {
+		t.Fatal("failover replayed a rejection")
+	}
+	h.engine.recordEndpointAuth(h.cfg.Model, true)
+	limits["p2/peer"] = &llm.HTTPError{StatusCode: http.StatusTooManyRequests}
+	view := h.finishAndWait(att.ID, ExecResult{Model: h.cfg.Model, Err: err, endpointLimits: limits})
+	if view.ErrorClass != policy.ErrClassProviderRejected || !h.engine.IsEndpointHealthy(h.cfg.Model) || h.engine.IsEndpointHealthy("p2/peer") {
+		t.Fatalf("late rejection or missing peer limit: %+v", view)
 	}
 }
 

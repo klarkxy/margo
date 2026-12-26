@@ -19,6 +19,38 @@ func retryBackoff(last AttemptSummary, next int) time.Duration {
 	return delay
 }
 
+func latestFailureID(seq []AttemptSummary) string {
+	for i := len(seq) - 1; i >= 0; i-- {
+		if seq[i].Outcome == state.OutcomeFailed || seq[i].Outcome == state.OutcomeTimedOut {
+			return seq[i].ID
+		}
+	}
+	return ""
+}
+
+func (d *Decision) exhaustRetryTime(seq []AttemptSummary) {
+	d.Action, d.Reason = ActionIdle, ReasonFailed
+	d.FailedAttemptID = latestFailureID(seq)
+	if d.FailedAttemptID == "" {
+		d.InterruptedBudgetID = seq[len(seq)-1].ID
+	}
+}
+
+// ManualRetryTimeExhausted reconstructs the result after an unwatched
+// manual request has been cleared. Without an ID we cannot separate legacy
+// requests once their creation timestamps are gone.
+func ManualRetryTimeExhausted(history []AttemptSummary, latestID string, job time.Duration) bool {
+	if len(history) == 0 {
+		return false
+	}
+	last := history[len(history)-1]
+	if last.ID != latestID || last.Trigger != TriggerManual || last.RequestID == "" || last.Outcome != state.OutcomeInterrupted {
+		return false
+	}
+	_, exhausted := retryTimeLimit(manualAttempts(history, &state.Request{ID: last.RequestID}), job)
+	return exhausted
+}
+
 // Charge failed or interrupted attempts to one watch head or one explicit
 // request. The persisted timestamps survive restarts. Time between attempts
 // (debounce, cooldown and queueing) is free. Reserve half a job beyond the
@@ -42,7 +74,11 @@ func retryTimeLimit(seq []AttemptSummary, job time.Duration) (time.Duration, boo
 		if a.Outcome == state.OutcomeInterrupted {
 			// Startup recovery timestamps an orphan at restart. Downtime
 			// beyond the old job deadline cannot have been execution time.
-			elapsed = min(elapsed, job)
+			limit := a.JobTimeout
+			if limit <= 0 { // Legacy start events did not record the effective cap.
+				limit = job
+			}
+			elapsed = min(elapsed, limit)
 		}
 		remaining -= elapsed
 		if remaining <= 0 {
@@ -55,7 +91,44 @@ func retryTimeLimit(seq []AttemptSummary, job time.Duration) (time.Duration, boo
 	return remaining, false
 }
 
+// RecordAuth observes a completed model request or an authentication rejection.
+// It never clears ordinary failures, quota or rate limits. The return value
+// indicates a change in availability that may require a scheduling update.
+func (s *BreakerSet) RecordAuth(endpoint string, success bool, at time.Time) bool {
+	if s == nil {
+		return false
+	}
+	key := normalizeEndpointKey(endpoint)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.breakers[key]
+	if b == nil {
+		b = NewBreaker()
+		s.breakers[key] = b
+	}
+	before := b.OpenUntil(at)
+	if success {
+		b.recordAuthSuccess(at)
+	} else {
+		b.recordAuthFailure(at)
+	}
+	return !before.Equal(b.OpenUntil(at))
+}
+
+func (b *Breaker) recordAuthSuccess(at time.Time) {
+	if at.Before(b.lastAuth) {
+		return
+	}
+	b.lastAuth = at
+	b.authCooldown = 0
+	b.authUntil = time.Time{}
+}
+
 func (b *Breaker) recordAuthFailure(at time.Time) {
+	if at.Before(b.lastAuth) {
+		return
+	}
+	b.lastAuth = at
 	// Concurrent requests rejected during the same cooldown count once.
 	if at.Before(b.authUntil) {
 		return
@@ -65,7 +138,4 @@ func (b *Breaker) recordAuthFailure(at time.Time) {
 	}
 	b.authCooldown = min(16*time.Minute, max(DefaultAuthCooldown, 2*b.authCooldown))
 	b.authUntil = at.Add(b.authCooldown)
-	if b.authUntil.After(b.cooldownUntil) {
-		b.cooldownUntil = b.authUntil
-	}
 }

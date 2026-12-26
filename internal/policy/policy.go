@@ -146,6 +146,7 @@ type AttemptSummary struct {
 	ErrorClass   ErrorClass
 	StartedAt    time.Time
 	FinishedAt   time.Time
+	JobTimeout   time.Duration // Actual cap set at start. Zero for legacy journal entries.
 }
 
 type TokenBudget struct {
@@ -178,7 +179,8 @@ type Input struct {
 }
 
 type Decision struct {
-	FailedAttemptID string // Evidence for ReasonFailed in the current PR snapshot.
+	FailedAttemptID     string // Evidence for ReasonFailed in the current PR snapshot.
+	InterruptedBudgetID string // Exhausted on an interruption with no failed attempt to cite.
 
 	Action           Action
 	Reason           Reason
@@ -484,8 +486,7 @@ func Decide(in Input) Decision {
 			limit, exhausted := retryTimeLimit(manualSeq, in.Settings.JobTimeout)
 			if exhausted {
 				d.ClearRequest = true
-				d.Action, d.Reason = ActionIdle, ReasonFailed
-				d.FailedAttemptID = manualSeq[len(manualSeq)-1].ID
+				d.exhaustRetryTime(manualSeq)
 				return d
 			}
 			d.RetryTimeLimit = limit
@@ -574,13 +575,7 @@ func Decide(in Input) Decision {
 			if watchSeq.neutral {
 				headSeq = seqAnalysis{terminal: true, outcome: last.Outcome}
 				if last.Outcome == state.OutcomeInterrupted {
-					failedID = ""
-					for i := n - 2; i >= 0; i-- {
-						if onHead[i].Outcome == state.OutcomeFailed || onHead[i].Outcome == state.OutcomeTimedOut {
-							failedID = onHead[i].ID
-							break
-						}
-					}
+					failedID = latestFailureID(onHead)
 				}
 			}
 		}
@@ -615,8 +610,7 @@ func Decide(in Input) Decision {
 	if len(onHead) > 0 {
 		limit, exhausted := retryTimeLimit(onHead, in.Settings.JobTimeout)
 		if exhausted {
-			d.Action, d.Reason = ActionIdle, ReasonFailed
-			d.FailedAttemptID = onHead[len(onHead)-1].ID
+			d.exhaustRetryTime(onHead)
 			return d
 		}
 		d.RetryTimeLimit = limit
@@ -991,6 +985,7 @@ type Breaker struct {
 	failures      []time.Time
 	authCooldown  time.Duration
 	authUntil     time.Time
+	lastAuth      time.Time
 	lastFailure   time.Time
 	open          bool
 	openUntil     time.Time
@@ -1007,15 +1002,18 @@ func NewBreaker() *Breaker {
 	}
 }
 
+func (b *Breaker) resetFailures() {
+	b.failures = nil
+	b.lastFailure = time.Time{}
+	b.open = false
+	b.openUntil = time.Time{}
+	b.cooldownUntil = time.Time{}
+}
+
 func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	if class == "" {
-		b.failures = nil
-		b.authCooldown = 0
-		b.authUntil = time.Time{}
-		b.lastFailure = time.Time{}
-		b.open = false
-		b.openUntil = time.Time{}
-		b.cooldownUntil = time.Time{}
+		b.resetFailures()
+		b.recordAuthSuccess(at)
 		return
 	}
 	if class == ErrClassProviderQuota {
@@ -1084,6 +1082,9 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 		if e == nil {
 			return
 		}
+		if _, reported := e.(*review.ReportedAuthError); reported {
+			return // Counted at response time, potentially long before this aggregate.
+		}
 		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr != nil {
 			if httpErr.StatusCode == http.StatusUnauthorized {
 				limits.auth = true
@@ -1150,6 +1151,9 @@ func (b *Breaker) OpenUntil(now time.Time) time.Time {
 			until = u
 		}
 	}
+	if now.Before(b.authUntil) && b.authUntil.After(until) {
+		until = b.authUntil
+	}
 	if !b.cooldownUntil.IsZero() && now.Before(b.cooldownUntil) && b.cooldownUntil.After(until) {
 		until = b.cooldownUntil
 	}
@@ -1171,6 +1175,19 @@ func normalizeEndpointKey(endpoint string) string {
 		return "(default)"
 	}
 	return key
+}
+
+// RecordReviewSuccess closes the ordinary breaker. A successful review
+// may have reused checkpoints or skipped the model entirely.
+func (s *BreakerSet) RecordReviewSuccess(endpoint string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b := s.breakers[normalizeEndpointKey(endpoint)]; b != nil {
+		b.resetFailures()
+	}
 }
 
 func (s *BreakerSet) Record(endpoint string, class ErrorClass, at time.Time) {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
@@ -98,7 +99,18 @@ func TestExecuteReviewOverflowsDirectionsToIdlePoolMember(t *testing.T) {
 
 	var failovers []string
 	var stderr bytes.Buffer
-	res, err := ExecuteReview(context.Background(), cfg, ReviewOptions{
+	var homeSuccess, peerSuccess atomic.Int32
+	ctx := review.WithEndpointAuth(t.Context(), func(endpoint string, success bool) {
+		switch {
+		case success && endpoint == "primary/deepseek-v4.1-flash":
+			homeSuccess.Add(1)
+		case success && endpoint == "backup/glm-5.3-flash":
+			peerSuccess.Add(1)
+		default:
+			t.Errorf("unexpected request outcome for %s: success=%v", endpoint, success)
+		}
+	})
+	res, err := ExecuteReview(ctx, cfg, ReviewOptions{
 		Model:      "@daily",
 		Plan:       "survey",
 		Stderr:     &stderr,
@@ -109,6 +121,9 @@ func TestExecuteReviewOverflowsDirectionsToIdlePoolMember(t *testing.T) {
 	}
 	if res.Model != "primary/deepseek-v4.1-flash" || len(failovers) != 0 {
 		t.Fatalf("model=%q failovers=%v", res.Model, failovers)
+	}
+	if homeSuccess.Load() != 3 || peerSuccess.Load() != 1 {
+		t.Fatalf("successful turns: home=%d peer=%d", homeSuccess.Load(), peerSuccess.Load())
 	}
 	if backupDirections.Load() != 1 {
 		t.Fatalf("backup directions = %d, want 1", backupDirections.Load())

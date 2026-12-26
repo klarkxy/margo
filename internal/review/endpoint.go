@@ -42,6 +42,25 @@ type Endpoint struct {
 	ContextWindow int
 }
 
+type endpointAuthKey struct{}
+
+// WithEndpointAuth reports successful model turns and non-retryable 401s
+// as each worker receives them, including overflow workers. Calls may overlap.
+func WithEndpointAuth(ctx context.Context, observe func(endpoint string, success bool)) context.Context {
+	return context.WithValue(ctx, endpointAuthKey{}, observe)
+}
+
+// ReportedAuthError preserves the original rejection for classification and
+// failover without counting it a second time when the review finishes.
+type ReportedAuthError struct{ error }
+
+func (e *ReportedAuthError) Unwrap() error { return e.error }
+
+func isUnauthorized(err error) bool {
+	var e *llm.HTTPError
+	return errors.As(err, &e) && e.StatusCode == http.StatusUnauthorized
+}
+
 type EndpointError struct {
 	Endpoint string
 	Err      error
@@ -54,8 +73,11 @@ func (report *AgentReport) fail(err error) {
 	if errors.Is(err, ErrReviewTimeout) && report.Stats.StopReason == agent.StopReasonNone {
 		report.Stats.StopReason = agent.StopReasonDeadline
 	}
+	var reported *ReportedAuthError
 	var e *llm.HTTPError
-	if errors.As(err, &e) && (e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusTooManyRequests || e.IsQuotaExhausted()) {
+	if errors.As(err, &reported) {
+		report.limit = reported
+	} else if errors.As(err, &e) && (e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusTooManyRequests || e.IsQuotaExhausted()) {
 		report.limit = e
 	}
 }

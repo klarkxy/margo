@@ -31,6 +31,7 @@ type ReviewOptions struct {
 	IdleTimeout        time.Duration
 	IdleSource         string
 	Timeout            time.Duration
+	shareTimeout       bool // Only service-derived defaults span all failover passes.
 	Stderr             io.Writer
 	Progress           func(stage string)
 	Pool               *review.WorkerPool
@@ -110,6 +111,10 @@ func formatCandidateSource(baseSource, poolKey, candidate string) string {
 }
 
 func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
+	return executeReviewPasses(ctx, cfg, opts, input, review.Run)
+}
+
+func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput, run func(context.Context, review.Options) (review.Result, error)) (review.Result, error) {
 	stderr := writerOrDiscard(opts.Stderr)
 	if opts.Plan == "groups" {
 		fmt.Fprintf(stderr, "warning: plan \"groups\" is deprecated and now aliases \"survey\"\n")
@@ -199,7 +204,8 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 
 	var cumulativeUsage llm.Usage
 	freshPending := opts.Fresh
-	var failoverWait time.Duration
+	var failoverWait, activeTime time.Duration
+	passTimeout := opts.Timeout
 
 	for i := 0; i < len(candidates); i++ {
 		candidate := candidates[i]
@@ -265,7 +271,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			if opts.ConservativeFilter != nil {
 				conservativeFilter = *opts.ConservativeFilter
 			}
-			res, err := review.Run(ctx, review.Options{
+			res, err := run(ctx, review.Options{
 				TargetOnly:         opts.TargetOnly,
 				RefreshPrior:       opts.RefreshPrior,
 				OriginalHead:       opts.OriginalHead,
@@ -286,7 +292,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				Overflow:           overflow,
 				ContextWindow:      resolved.ContextWindow,
 				IdleTimeout:        idleTimeout,
-				Timeout:            opts.Timeout,
+				Timeout:            passTimeout,
 				FailoverWait:       failoverWait,
 				Progress:           opts.Progress,
 				Logf:               func(format string, args ...any) { fmt.Fprintf(stderr, "warning: "+format+"\n", args...) },
@@ -302,11 +308,21 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			})
 			cumulativeUsage.Add(res.Usage)
 			res.Usage = cumulativeUsage
+			activeTime += res.ActiveTime
+			res.ActiveTime = activeTime
 			res.Model = candidate
 			res.Effort = effort
 			res.ModelSource = activeSource
 			if err == nil {
 				return res, nil
+			}
+			if opts.shareTimeout && opts.Timeout > 0 {
+				// FailoverWait includes queue waits. Charge only the union of
+				// occupied slot intervals, also when retrying without a peer.
+				passTimeout = opts.Timeout - activeTime
+				if passTimeout <= 0 {
+					return res, err // Zero would disable the next pass's timeout.
+				}
 			}
 			if ctx.Err() == nil && !errors.Is(err, review.ErrReviewTimeout) && llm.IsFailoverEligibleError(err) {
 				failures := review.EndpointFailuresWithLimits(err, candidate, res.EndpointLimits())
