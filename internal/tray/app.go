@@ -28,7 +28,13 @@ import (
 // Client is the subset of the local service API the window uses.
 type Client interface {
 	Status(ctx context.Context) (api.Status, error)
-	PRsWithInventory(ctx context.Context) ([]engine.PRView, string, error)
+	Workbench(ctx context.Context) ([]api.WorkbenchPull, string, error)
+	Timeline(ctx context.Context, key state.PRKey, before string) (api.Timeline, error)
+	Attempts(ctx context.Context, limit int, before string) ([]engine.AttemptView, error)
+	DraftReview(ctx context.Context, id string, drop []string) (api.DraftReview, error)
+	TestRules(ctx context.Context, in api.RuleTest) ([]store.EffectiveSetting, error)
+	BatchRetryProgress(ctx context.Context, id string) (engine.BatchProgress, error)
+	StopBatchRetry(ctx context.Context, id string) (engine.BatchProgress, error)
 	PRAttempts(ctx context.Context, key state.PRKey, limit int) ([]engine.AttemptView, error)
 	Attempt(ctx context.Context, id string) (engine.AttemptView, error)
 	RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error)
@@ -37,7 +43,7 @@ type Client interface {
 	CommitBatchRetry(ctx context.Context, commit engine.BatchCommit) (engine.BatchProgress, error)
 	Drafts(ctx context.Context) ([]store.DraftSummary, error)
 	DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error)
-	PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error)
+	PostDraftAs(ctx context.Context, id string, drop []string, login, head string) (runner.PostResult, error)
 	ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error)
 	DiscardDraft(ctx context.Context, id string) error
 	Pause(ctx context.Context) error
@@ -90,17 +96,20 @@ type App struct {
 	Wake         func()             // ask the poller to refresh now
 	StartService func()             // discover or start the background service
 	OpenPath     func(string) error // open a local folder or file
+	OpenURL      func(string) error
 
-	mu       sync.Mutex
-	pending  []func()
-	visible  bool
-	lang     string
-	notifyOn bool
-	summary  traySummary
-	hints    fetchHints
-	reload   reloadFlags
-	starting bool
-	startErr bool
+	mu              sync.Mutex
+	pending         []func()
+	lastWasSnapshot bool
+	visible         bool
+	lang            string
+	uiLang          string
+	notifyOn        bool
+	summary         traySummary
+	hints           fetchHints
+	reload          reloadFlags
+	starting        bool
+	startErr        bool
 
 	refreshMu sync.Mutex
 	last      *Snapshot // owned by Refresh
@@ -132,6 +141,7 @@ func NewApp(client Client) *App {
 		busy:   map[string]bool{},
 	}
 	a.hints.page = PagePRs
+	a.hints.metricsRange = api.MetricsRangeToday
 	a.usage.rangeIdx = 0
 	return a
 }
@@ -140,6 +150,7 @@ func NewApp(client Client) *App {
 func (a *App) post(fn func()) {
 	a.mu.Lock()
 	a.pending = append(a.pending, fn)
+	a.lastWasSnapshot = false
 	a.mu.Unlock()
 	a.requestRedraw()
 }
@@ -161,6 +172,7 @@ func (a *App) drain() {
 	a.mu.Lock()
 	queued := a.pending
 	a.pending = nil
+	a.lastWasSnapshot = false
 	a.mu.Unlock()
 	for _, fn := range queued {
 		fn()
@@ -171,6 +183,15 @@ func (a *App) drain() {
 // it runs so the button that started it can be disabled; done runs on the UI
 // thread with the action's error. A successful action also refreshes data.
 func (a *App) do(key string, fn func(ctx context.Context) error, done func(err error)) {
+	a.runAction(key, fn, done, true)
+}
+
+// query loads one panel without starting another poll on every response.
+func (a *App) query(key string, fn func(context.Context) error, done func(error)) {
+	a.runAction(key, fn, done, false)
+}
+
+func (a *App) runAction(key string, fn func(context.Context) error, done func(error), refresh bool) {
 	if key != "" {
 		if a.busy[key] {
 			return
@@ -178,7 +199,11 @@ func (a *App) do(key string, fn func(ctx context.Context) error, done func(err e
 		a.busy[key] = true
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), actionTimeout)
+		timeout := actionTimeout
+		if key == "provider.probe" {
+			timeout = 125 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		err := fn(ctx)
 		cancel()
 		a.post(func() {
@@ -189,7 +214,9 @@ func (a *App) do(key string, fn func(ctx context.Context) error, done func(err e
 				done(err)
 			}
 		})
-		a.wake()
+		if refresh {
+			a.wake()
+		}
 	}()
 }
 
@@ -329,6 +356,9 @@ func (a *App) serviceStartState() (starting, failed bool) {
 
 // OpenNotification shows the pull request an event is about.
 func (a *App) OpenNotification(event Event) {
+	if event == nil {
+		return
+	}
 	repo, number := event.pr()
 	if repo == "" || number <= 0 {
 		return
@@ -340,8 +370,14 @@ func (a *App) OpenNotification(event Event) {
 func (a *App) openPR(repo string, number int) {
 	a.navigate(PagePRs)
 	a.prs.filter = prFilterAll
+	a.prs.filterChosen = true
+	a.setup.hidden = true
+	a.setup.force = false
+	a.prs.dialog = reviewDialog{}
+	a.prs.manual = manualForm{}
 	a.prs.query = ""
 	a.prs.selected = prKey(repo, number)
+	a.prs.target = a.prs.selected
 	a.prs.scrollToSelected = true
 }
 

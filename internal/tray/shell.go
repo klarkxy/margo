@@ -9,13 +9,23 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 )
 
-const sidebarWidth = 196
+func navWidth(c *ui.Context) float32 {
+	w, _ := c.Size()
+	if w < 960 {
+		return 148
+	}
+	if w < 1120 {
+		return 168
+	}
+	return 184
+}
 
 // shell lays out the sidebar, the global notices and the current page.
 func (a *App) shell(c *ui.Context) {
 	p := pal(c)
+	a.setHints(func(h *fetchHints) { h.live = false; h.perf = false; h.githubGH = false })
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
-		ui.Column(c).Width(sidebarWidth).Shrink(0).FillHeight().Background(p.Sidebar).
+		ui.Column(c).Width(navWidth(c)).Shrink(0).FillHeight().Background(p.Sidebar).
 			BorderWidth(0, 1, 0, 0).BorderColor(p.Divider).Children(func() {
 			a.brand(c)
 			a.navigation(c)
@@ -23,7 +33,7 @@ func (a *App) shell(c *ui.Context) {
 		})
 		ui.Column(c).Grow(1).FillHeight().Children(func() {
 			a.alerts(c)
-			ui.Column(c).Grow(1).FillWidth().Children(func() {
+			ui.Column(c).Grow(1).FillWidth().Disabled(a.isBusy("config.save")).Children(func() {
 				if a.setupNeeded() {
 					a.setupView(c)
 					return
@@ -64,16 +74,20 @@ func (a *App) navigation(c *ui.Context) {
 	}
 	page := a.page
 	nav := ui.Sidebar(c, &page, func() {
-		ui.SidebarItem(c, string(PagePRs), nil, a.T("nav.prs")).Children(func() {
+		ui.SidebarItem(c, string(PagePRs), pullIcon, a.T("nav.prs")).Children(func() {
 			if attention > 0 {
 				ui.Badge(c, fmt.Sprint(attention))
 			}
 		})
-		ui.SidebarItem(c, string(PageRepos), nil, a.T("nav.repos"))
-		ui.SidebarItem(c, string(PageUsage), nil, a.T("nav.usage"))
-		ui.SidebarItem(c, string(PageSettings), nil, a.T("nav.settings"))
+		ui.SidebarItem(c, string(PageRepos), repoIcon, a.T("nav.repos"))
+		ui.SidebarItem(c, string(PageUsage), usageIcon, a.T("nav.usage"))
+		ui.SidebarItem(c, string(PageSettings), settingsIcon, a.T("nav.settings"))
 	}).FillWidth().Grow(1).Background(ui.Transparent).Label("Margo")
 	if nav.Changed() {
+		if a.setupNeeded() {
+			a.setup.force = false
+			a.setSetupHidden(true)
+		}
 		a.navigate(Page(page))
 	}
 }
@@ -171,15 +185,15 @@ type alert struct {
 	run    func()
 }
 
-// alerts shows system-level problems above the page, at most two at once.
+// Show one alert at a time. Other notices expand on demand.
 func (a *App) alerts(c *ui.Context) {
 	list := a.collectAlerts()
 	if len(list) == 0 {
 		return
 	}
 	shown := list
-	if !a.settings.alertsExpanded && len(shown) > 2 {
-		shown = shown[:2]
+	if !a.settings.alertsExpanded && len(shown) > 1 {
+		shown = shown[:1]
 	}
 	ui.Column(c).FillWidth().Children(func() {
 		for i, al := range shown {
@@ -189,8 +203,8 @@ func (a *App) alerts(c *ui.Context) {
 				}
 			})
 		}
-		if len(list) > 2 {
-			label := a.Tf("alert.more", len(list)-2)
+		if len(list) > 1 {
+			label := a.Tf("alert.more", len(list)-1)
 			if a.settings.alertsExpanded {
 				label = a.T("alert.fewer")
 			}
@@ -218,46 +232,62 @@ func (a *App) collectAlerts() []alert {
 		}
 		return out
 	}
+	if al := a.setupReminder(); al.text != "" {
+		out = append(out, al)
+	}
 	st := s.Status
-	if h := st.Health; h != nil {
-		switch h.Readiness {
-		case api.DaemonRecoveryFailed:
-			out = append(out, alert{tone: toneDanger, text: a.T("service.recoveryFailed")})
-		case api.DaemonStarting:
-			out = append(out, alert{tone: toneInfo, text: a.T("service.recovering")})
-		}
-		if ps := h.PollSummary; ps != nil {
-			if ps.RateLimited {
-				text := a.T("alert.rateLimited")
-				if ps.RateLimitResetAt != nil {
-					text = a.Tf("alert.rateLimitedUntil", fmtClock(*ps.RateLimitResetAt))
-				}
-				out = append(out, alert{tone: toneWarning, text: text})
-			} else if n := ps.FailedOwners + ps.FailedRepos; n > 0 {
-				out = append(out, alert{tone: toneWarning, text: a.Tf("alert.scanFailed", n), action: a.T("alert.view"), run: func() {
-					a.navigate(PageRepos)
-					a.repos.filter = repoFilterProblem
-				}})
+	if st.APIVersion != 0 && st.APIVersion != api.APIVersion {
+		out = append(out, alert{tone: toneDanger, text: a.Tf("alert.mismatch", st.APIVersion, api.APIVersion), action: a.T("alert.view"), run: func() { a.jumpSettings("about") }})
+	}
+	list := st.Alerts
+	if list == nil {
+		list = api.ServiceAlerts(st, time.Now())
+	}
+	for _, issue := range list {
+		al := alert{tone: toneWarning, action: a.T("alert.view"), run: func() { a.jumpSettings("about") }}
+		switch issue.Code {
+		case "recovery_failed":
+			al.tone, al.text = toneDanger, a.T("service.recoveryFailed")
+		case "starting":
+			al.tone, al.text = toneInfo, a.T("service.recovering")
+		case "rate_limited":
+			al.text = a.T("alert.rateLimited")
+			if issue.Until != nil {
+				al.text = a.Tf("alert.rateLimitedUntil", fmtClock(*issue.Until))
 			}
+		case "scan_failed":
+			al.text = a.Tf("alert.scanFailed", issue.Count)
+			al.run = func() { a.navigate(PageRepos); a.repos.tab = 0; a.repos.filter = repoFilterProblem }
+		case "breaker_open":
+			if issue.Until == nil {
+				continue
+			}
+			al.text = a.Tf("alert.breaker", fmtClock(*issue.Until))
+			al.run = func() { a.jumpSettings("models") }
+		case "tokens", "dayQuota", "hourQuota":
+			al.text, al.action, al.run = a.T("alert."+issue.Code), a.T("alert.adjust"), a.jumpLimits
+		default:
+			continue
 		}
+		out = append(out, al)
 	}
-	if s.AuthLoaded && s.Auth.IdentityError != "" {
-		out = append(out, alert{tone: toneDanger, text: a.Tf("alert.github", firstLine(s.Auth.IdentityError)), action: a.T("alert.fix"), run: func() {
-			a.navigate(PageSettings)
-			a.settings.jump = "github"
-		}})
+	if s.AuthLoaded && s.Auth.IdentityError != "" && !s.Auth.WebLogin.InProgress() && (s.Auth.ConfiguredUser != "" || s.Auth.Source != "none") {
+		out = append(out, alert{tone: toneDanger, text: a.Tf("alert.github", firstLine(s.Auth.IdentityError)), action: a.T("alert.fix"), run: func() { a.jumpSettings("github") }})
 	}
-	if st.BreakerOpenUntil != nil && st.BreakerOpenUntil.After(time.Now()) {
-		out = append(out, alert{tone: toneWarning, text: a.Tf("alert.breaker", fmtClock(*st.BreakerOpenUntil))})
+	if s.ConfigErr != nil {
+		out = append(out, alert{tone: toneDanger, text: a.Tf("alert.configRead", firstLine(errText(s.ConfigErr))), action: a.T("common.retry"), run: a.wake})
 	}
-	w := st.Watch
-	switch {
-	case w.DayTokenLimit > 0 && w.DayTokens >= w.DayTokenLimit:
-		out = append(out, alert{tone: toneWarning, text: a.T("alert.tokens"), action: a.T("alert.adjust"), run: a.jumpLimits})
-	case w.DayLimit > 0 && w.Day >= w.DayLimit:
-		out = append(out, alert{tone: toneWarning, text: a.T("alert.dayQuota"), action: a.T("alert.adjust"), run: a.jumpLimits})
-	case w.HourLimit > 0 && w.Hour >= w.HourLimit:
-		out = append(out, alert{tone: toneWarning, text: a.T("alert.hourQuota"), action: a.T("alert.adjust"), run: a.jumpLimits})
+	if s.ProvidersErr != nil {
+		out = append(out, alert{tone: toneWarning, text: firstLine(errText(s.ProvidersErr)), action: a.T("alert.view"), run: func() { a.jumpSettings("models") }})
+	}
+	if s.AuthErr != nil {
+		out = append(out, alert{tone: toneWarning, text: a.Tf("alert.github", firstLine(errText(s.AuthErr))), action: a.T("common.retry"), run: func() { a.requestReload(func(r *reloadFlags) { r.auth = true }) }})
+	}
+	for _, provider := range s.Providers {
+		if provider.KeyStoreError != "" {
+			out = append(out, alert{tone: toneWarning, text: provider.Name + " · " + firstLine(provider.KeyStoreError), action: a.T("alert.fix"), run: func() { a.jumpSettings("models") }})
+			break
+		}
 	}
 	if s.ConfigLoaded && len(s.Config.Issues) > 0 {
 		out = append(out, alert{tone: toneWarning, text: a.Tf("alert.configIssues", len(s.Config.Issues), firstLine(s.Config.Issues[0].Message)), action: a.T("alert.view"), run: func() {
@@ -277,13 +307,20 @@ func (a *App) startService() {
 	}
 }
 
-func (a *App) jumpLimits() {
+func (a *App) jumpSettings(id string) {
+	a.setup.force = false
+	a.setup.hidden = true
 	a.navigate(PageSettings)
-	a.settings.jump = "limits"
+	a.settings.jump = id
+}
+func (a *App) jumpLimits() {
+	a.jumpSettings("limits")
 }
 
 func init() {
 	register(map[string]msg{
+		"alert.mismatch":         {"服务 API 版本为 %d，窗口需要 %d。请更新配套程序。", "Service API %d, expected %d. Update Margo.", "サービス API は %d です。%d に更新してください。"},
+		"alert.configRead":       {"读取配置失败 %s", "Could not load configuration. %s", "設定を取得できません。%s"},
 		"alert.more":             {"还有 %d 条提醒", "%d more notices", "ほか %d 件の通知"},
 		"alert.fewer":            {"收起", "Show fewer", "折りたたむ"},
 		"alert.view":             {"查看", "View", "表示"},

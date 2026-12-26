@@ -214,9 +214,10 @@ func fmtDuration(d time.Duration) string {
 	if d < 0 {
 		d = -d
 	}
+	d = d.Round(time.Second)
 	switch {
 	case d < time.Minute:
-		return fmt.Sprintf("%ds", int(d.Round(time.Second)/time.Second))
+		return fmt.Sprintf("%ds", int(d/time.Second))
 	case d < time.Hour:
 		m := int(d / time.Minute)
 		s := int((d % time.Minute).Round(time.Second) / time.Second)

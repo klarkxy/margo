@@ -1,6 +1,12 @@
 package tray
 
-import "github.com/egoist/mygo/ui"
+import (
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
 
 const (
 	prFilterAttention = iota
@@ -8,17 +14,62 @@ const (
 	prFilterAll
 )
 
-// prsPage is the state of the PR page.
 type prsPage struct {
+	exclusions       map[string]map[string]bool
 	filter           int
-	filterChosen     bool // the user picked a filter; do not switch automatically
-	query            string
-	selected         string // PRItem.Key
+	filterChosen     bool
+	query, selected  string
+	target           string
+	receipts         map[string]postReceipt
 	scrollToSelected bool
 	list             ui.ListState
+	row              int
 	split            float32
+	history          historyPage
+	detail           *prDetails
+	manual           manualForm
+	batch            batchView
+	dialog           reviewDialog
 }
 
-func (a *App) prsView(c *ui.Context) {
-	pageHeader(c, a.T("nav.prs"), nil)
+type prDetails struct {
+	key, head, draftID, account, signature string
+	revision                               uint64
+	timeline                               api.Timeline
+	timelineErr, draftErr                  error
+	loading, fetching                      bool
+	draft                                  store.Draft
+	dropped                                map[string]bool
+	opened                                 map[string]*bool
+}
+
+func (d *prDetails) expanded(key string) *bool {
+	if d.opened[key] == nil {
+		d.opened[key] = new(bool)
+	}
+	return d.opened[key]
+}
+
+type manualForm struct {
+	open         bool
+	repo, number string
+	params       state.ReviewParams
+}
+
+type batchView struct {
+	open     bool
+	preview  engine.BatchPreview
+	progress engine.BatchProgress
+	id       string
+}
+
+func (b batchView) running() bool {
+	return b.progress.BatchID != "" && !b.progress.Done && !b.progress.Stopped
+}
+
+type reviewDialog struct {
+	open                                              bool
+	action, key, id, intent, head, identity, revision string
+	drops                                             []string
+	preview                                           api.DraftReview
 }

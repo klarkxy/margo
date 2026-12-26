@@ -149,12 +149,12 @@ func (h *clientHolder) DraftPreview(ctx context.Context, id string, drop []strin
 	}
 	return c.DraftPreview(ctx, id, drop)
 }
-func (h *clientHolder) PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error) {
+func (h *clientHolder) PostDraftAs(ctx context.Context, id string, drop []string, login, head string) (runner.PostResult, error) {
 	c, e := h.get()
 	if e != nil {
 		return runner.PostResult{}, e
 	}
-	return c.PostDraft(ctx, id, drop)
+	return c.PostDraftAs(ctx, id, drop, login, head)
 }
 func (h *clientHolder) ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error) {
 	c, e := h.get()
@@ -329,6 +329,35 @@ func (h *clientHolder) StreamWorker(ctx context.Context, workerID string, onPack
 	return c.StreamWorker(ctx, workerID, onPacket)
 }
 
+func (h *clientHolder) Workbench(ctx context.Context) ([]api.WorkbenchPull, string, error) {
+	c, e := h.get()
+	if e != nil {
+		return nil, "", e
+	}
+	return c.Workbench(ctx)
+}
+func (h *clientHolder) Timeline(ctx context.Context, key state.PRKey, before string) (api.Timeline, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.Timeline{}, e
+	}
+	return c.Timeline(ctx, key, before)
+}
+func (h *clientHolder) TestRules(ctx context.Context, in api.RuleTest) ([]store.EffectiveSetting, error) {
+	c, e := h.get()
+	if e != nil {
+		return nil, e
+	}
+	return c.TestRules(ctx, in)
+}
+func (h *clientHolder) DraftReview(ctx context.Context, id string, drop []string) (api.DraftReview, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.DraftReview{}, e
+	}
+	return c.DraftReview(ctx, id, drop)
+}
+
 var _ trayapp.Client = (*clientHolder)(nil)
 
 func (h *clientHolder) Providers(ctx context.Context) ([]api.ProviderStatus, error) {
@@ -447,6 +476,7 @@ func main() {
 		model.BindPrefsFile(prefsPath)
 	}
 	model.OpenPath = mygo.Shell.OpenPath
+	model.OpenURL = mygo.Shell.OpenExternal
 	pollCtx, stopPoll := context.WithCancel(context.Background())
 	wakePoll := make(chan struct{}, 1)
 	triggerPoll := func() {
@@ -460,6 +490,7 @@ func main() {
 	var trayIcon *mygo.Tray
 	var targetsMu sync.Mutex
 	targets := map[string]trayapp.Event{}
+	var targetOrder []string
 	quitting := false
 	showWindow := func() {
 		model.SetWindowVisible(true)
@@ -505,12 +536,15 @@ func main() {
 		})
 		makeMenu := func() *mygo.Menu {
 			paused, online := model.Paused()
+			status, inbox := model.MenuStatus()
 			pauseLabel := model.Text("tray.pause")
 			if paused {
 				pauseLabel = model.Text("tray.resume")
 			}
 			return mygo.NewMenu([]*mygo.MenuItem{
 				{Label: model.Text("tray.open"), Click: func(*mygo.MenuItem, *mygo.Window) { showWindow() }},
+				{Label: status, Disabled: true},
+				{Label: inbox, Click: func(*mygo.MenuItem, *mygo.Window) { model.OpenInbox(); showWindow() }},
 				{Label: pauseLabel, Disabled: !online, Click: func(*mygo.MenuItem, *mygo.Window) {
 					model.Run(func(ctx context.Context) error {
 						if paused {
@@ -567,6 +601,13 @@ func main() {
 		notifyEvents := func(events []trayapp.Event) {
 			dispatchNotifications(pollCtx, model.NotificationsEnabled, model.Language, events, func(id, title, body string, event trayapp.Event) {
 				targetsMu.Lock()
+				if _, present := targets[id]; !present {
+					targetOrder = append(targetOrder, id)
+					if len(targetOrder) > 256 {
+						delete(targets, targetOrder[0])
+						targetOrder = targetOrder[1:]
+					}
+				}
 				targets[id] = event
 				targetsMu.Unlock()
 				_ = mygo.NewNotification(mygo.NotificationOptions{ID: id, Title: title, Body: body}).Show()
@@ -575,8 +616,8 @@ func main() {
 		model.StartService = startService
 		go startService()
 		go func() {
-			ticker := time.NewTicker(3 * time.Second)
-			defer ticker.Stop()
+			timer := time.NewTimer(3 * time.Second)
+			defer timer.Stop()
 			refresh := func() {
 				events := pollRefresh(pollCtx, model.Refresh, func(ctx context.Context) error {
 					client, err := api.DiscoverContext(ctx)
@@ -603,11 +644,15 @@ func main() {
 				select {
 				case <-pollCtx.Done():
 					return
-				case <-ticker.C:
-					refresh()
+				case <-timer.C:
 				case <-wakePoll:
-					refresh()
 				}
+				refresh()
+				delay := 15 * time.Second
+				if model.WindowVisible() {
+					delay = 3 * time.Second
+				}
+				timer.Reset(delay)
 			}
 		}()
 	})

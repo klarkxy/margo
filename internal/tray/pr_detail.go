@@ -1,0 +1,441 @@
+package tray
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func (a *App) loadTimeline(d *prDetails, key state.PRKey, before string) {
+	if d.loading {
+		return
+	}
+	d.loading = true
+	d.timelineErr = nil
+	var page api.Timeline
+	a.query("", func(ctx context.Context) error {
+		var err error
+		page, err = a.client.Timeline(ctx, key, before)
+		var apiErr *api.Error
+		if before == "" && errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+			records, legacyErr := a.client.PRAttempts(ctx, key, 200)
+			page = api.BuildTimeline(nil, records, 0)
+			return legacyErr
+		}
+		return err
+	}, func(err error) {
+		if a.prs.detail != d {
+			return
+		}
+		d.loading = false
+		d.timelineErr = err
+		if err == nil {
+			if before == "" {
+				d.timeline = page
+			} else {
+				d.timeline.Events = append(d.timeline.Events, page.Events...)
+				d.timeline.Before = page.Before
+			}
+		}
+	})
+}
+
+func (a *App) loadDraft(d *prDetails) {
+	if d.draftID == "" || d.fetching {
+		return
+	}
+	d.fetching = true
+	d.draftErr = nil
+	id := d.draftID
+	var draft store.Draft
+	a.query("", func(ctx context.Context) error {
+		var err error
+		draft, _, err = a.client.DraftPreview(ctx, id, nil)
+		return err
+	}, func(err error) {
+		if a.prs.detail != d {
+			return
+		}
+		d.fetching = false
+		if err == nil && (draft.ID != id || prKey(draft.Owner+"/"+draft.Repo, draft.Number) != d.key) {
+			err = fmt.Errorf("%s", a.T("pr.changed"))
+		}
+		d.draftErr = err
+		if err == nil {
+			d.draft = draft
+			d.dropped = a.prs.exclusions[d.draftID]
+			if d.dropped == nil {
+				d.dropped = map[string]bool{}
+				for _, k := range draft.RetryDrops {
+					d.dropped[k] = true
+				}
+			}
+			for key := range d.dropped {
+				if !slices.ContainsFunc(draft.Findings, func(f finding.Finding) bool { return f.ID == key }) {
+					delete(d.dropped, key)
+				}
+			}
+		}
+	})
+}
+
+func (a *App) details(it PRItem) *prDetails {
+	id, sig := "", string(it.Kind)+":"+it.Reason
+	if it.Draft != nil {
+		id = it.Draft.ID
+		sig += fmt.Sprint(it.Draft.Status, it.Draft.Posting, it.Draft.PublishIntentID, it.Draft.RetryDrops)
+	} else if it.View.Last != nil && it.View.Last.Head == it.View.Head && !isReplyDraft(it.View.Last.DraftID) && it.Kind == kindDone {
+		id = it.View.Last.DraftID
+	}
+	if cur := it.View.Current; cur != nil {
+		sig += cur.NextAt.String()
+	}
+	p := a.prs.detail
+	if p == nil || p.key != it.Key || p.head != it.View.Head || p.draftID != id || p.account != a.identity() || p.signature != sig {
+		p = &prDetails{key: it.Key, head: it.View.Head, draftID: id, account: a.identity(), signature: sig, revision: it.View.AttemptsRevision, opened: map[string]*bool{}}
+		a.prs.detail = p
+		a.loadTimeline(p, it.View.Key, "")
+		a.loadDraft(p)
+	} else if !p.loading && it.View.AttemptsRevision != p.revision {
+		p.revision = it.View.AttemptsRevision
+		a.loadTimeline(p, it.View.Key, "")
+	}
+	return p
+}
+
+func (a *App) prDetail(c *ui.Context, it PRItem) {
+	d := a.details(it)
+	p := pal(c)
+	w, _ := c.Size()
+	pad := float32(sp5)
+	if w-navWidth(c)-a.prs.split < 480 {
+		pad = sp3
+	}
+	ui.Scroll(c.Key("detail-" + it.Key)).Fill().Children(func() {
+		ui.Column(c).FillWidth().Gap(sp2).Padding(sp5, pad).Children(func() {
+			title := it.Title
+			if title == "" {
+				title = prID(it.View.Key)
+			}
+			ui.Text(c, title).FontSize(fsTitle).Bold().Selectable().FillWidth().TextColor(p.Text)
+			ref := prID(it.View.Key)
+			if it.Author != "" {
+				ref += "   @" + it.Author
+			}
+			if it.View.Head != "" {
+				ref += "   " + shortHead(it.View.Head)
+			}
+			muted(c, ref).Selectable().FillWidth()
+			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Margin(sp2, 0, sp1, 0).Children(func() {
+				label := a.T(kindKey(it.Kind))
+				if it.Kind == kindDone && it.Draft != nil && it.Draft.Status == store.DraftPosted {
+					label = a.T("pr.posted")
+				}
+				chip(c, label, kindTone(it.Kind)).Shrink(0)
+				if reason := a.reason(it); reason != "" && reason != label {
+					ui.Text(c, reason).Grow(1).Selectable().MaxLines(3).Tooltip(reason)
+				}
+			})
+			a.prActions(c, it, d)
+			a.showReceipt(c, it)
+			if it.Kind == kindRunning {
+				a.liveReview(c, it, d)
+			}
+			if d.draftID != "" {
+				a.conclusion(c, d, it)
+			}
+			a.timeline(c, d, it)
+		})
+	})
+}
+
+func (a *App) liveReview(c *ui.Context, it PRItem, d *prDetails) {
+	a.setHints(func(h *fetchHints) { h.live = true })
+	at := it.View.Running
+	if at == nil {
+		return
+	}
+	var tokens int64
+	done, total := 0, 0
+	var details []string
+	for _, worker := range a.snap.Live.Workers {
+		if worker.AttemptID != at.ID {
+			continue
+		}
+		total++
+		switch worker.State {
+		case review.WorkerDone, review.WorkerFailed, review.WorkerCanceled:
+			done++
+		}
+		if worker.Usage != nil {
+			tokens += int64(worker.Usage.Total())
+		}
+		label := worker.Label
+		if label == "" {
+			label = worker.Name
+		}
+		details = append(details, strings.Join([]string{label, a.stage(string(worker.State)), worker.Model, strings.Join(worker.ActiveTools, ", ")}, "  "))
+	}
+	if tokens == 0 && at.Usage != nil {
+		tokens = at.Usage.Total()
+	}
+	sectionTitle(c, a.T("pr.live"), nil)
+	ui.Row(c).FillWidth().Gap(sp3).Children(func() {
+		if total > 0 {
+			ui.Text(c, a.Tf("pr.progress", done, total))
+		}
+		if !at.StartedAt.IsZero() {
+			muted(c, fmtDuration(time.Since(at.StartedAt)))
+		}
+		if tokens > 0 {
+			muted(c, fmtTokens(tokens)+" Token")
+		}
+	})
+	if total > 0 {
+		ui.Collapsible(c, a.T("pr.directions"), d.expanded("workers"), func() {
+			for _, line := range details {
+				ui.Text(c, line).Selectable().FillWidth()
+			}
+		}).FillWidth()
+	}
+}
+
+func (a *App) conclusion(c *ui.Context, d *prDetails, it PRItem) {
+	sectionTitle(c, a.T("pr.conclusion"), nil)
+	if d.fetching {
+		muted(c, a.T("common.loading"))
+		return
+	}
+	if d.draftErr != nil {
+		if banner(c, toneWarning, firstLine(errText(d.draftErr)), a.T("common.retry")) {
+			a.loadDraft(d)
+		}
+		return
+	}
+	draft := &d.draft
+	if draft.IsIncomplete() {
+		chip(c, a.T("pr.partial"), toneWarning)
+		if len(draft.IncompleteDirections) > 0 {
+			muted(c, strings.Join(draft.IncompleteDirections, ", "))
+		}
+	}
+	if draft.Assessment != nil {
+		if draft.Assessment.Verdict != "" {
+			ui.Text(c, a.stage(draft.Assessment.Verdict)).FontWeight(600)
+		}
+		if draft.Assessment.Summary != "" {
+			renderMD(c, draft.Assessment.Summary)
+		}
+	}
+	for _, warning := range draft.Warnings {
+		ui.Text(c, warning).TextColor(pal(c).Warning).FillWidth().Selectable()
+	}
+	if draft.HeadSHA != "" && it.View.Head != "" && !strings.EqualFold(draft.HeadSHA, it.View.Head) {
+		chip(c, a.T("pr.older")+" "+shortHead(draft.HeadSHA), toneWarning)
+	}
+	if len(draft.Findings) == 0 {
+		muted(c, a.T("pr.clear"))
+		return
+	}
+	groups := map[string][]finding.Finding{}
+	for _, f := range draft.Findings {
+		k := string(f.Severity.Canonical())
+		if _, ok := catalog["severity."+k]; !ok {
+			k = "other"
+		}
+		groups[k] = append(groups[k], f)
+	}
+	for _, k := range []string{"critical", "error", "warning", "info", "other"} {
+		findings := groups[k]
+		if len(findings) == 0 {
+			continue
+		}
+		ui.Collapsible(c.Key(k), fmt.Sprintf("%s   %d", a.T("severity."+k), len(findings)), d.expanded("severity-"+k), func() {
+			for _, f := range findings {
+				ui.Column(c.Key(f.ID)).FillWidth().Padding(sp2, sp2, sp3, sp2).Gap(sp1).Children(func() {
+					ui.Text(c, f.Title).FontWeight(600).Selectable().FillWidth()
+					muted(c, fmt.Sprintf("%s:%d", f.Path, f.StartLine)).Selectable().FillWidth()
+					for _, s := range []string{f.Scenario, f.Example, f.Fix} {
+						if s != "" {
+							renderMD(c, s)
+						}
+					}
+					if draft.Status == store.DraftOpen && draft.PublishIntent == nil && f.ID != "" {
+						include := !d.dropped[f.ID]
+						if ui.Checkbox(c, &include, a.T("pr.include")).Changed() {
+							d.dropped[f.ID] = !include
+							if a.prs.exclusions == nil {
+								a.prs.exclusions = map[string]map[string]bool{}
+							}
+							a.prs.exclusions[d.draftID] = d.dropped
+						}
+					}
+				})
+			}
+		}).FillWidth()
+	}
+}
+
+func renderMD(c *ui.Context, text string) {
+	// GitHub text remains inert; external navigation has its own explicit button.
+	markdown.View(c, text, &markdown.Options{OnLink: func(string) {}}).FillWidth()
+}
+
+func (a *App) timeline(c *ui.Context, d *prDetails, it PRItem) {
+	sectionTitle(c, a.T("pr.timeline"), func() {
+		ui.Spacer(c)
+		if ui.Button(c, a.T("common.refresh")).Disabled(d.loading || !a.snap.Online).Clicked() {
+			a.loadTimeline(d, it.View.Key, "")
+		}
+	})
+	if d.timelineErr != nil {
+		ui.Text(c, firstLine(errText(d.timelineErr))).TextColor(pal(c).Danger).FillWidth()
+	}
+	if len(d.timeline.Events) == 0 && !d.loading && d.timelineErr == nil {
+		muted(c, a.T("pr.noEvents"))
+	}
+	for i, e := range d.timeline.Events {
+		ui.Column(c.Key(i)).FillWidth().Padding(sp2, 0).Gap(sp1).BorderWidth(1, 0, 0, 0).BorderColor(pal(c).Divider).Children(func() {
+			switch {
+			case e.Attempt != nil:
+				a.attemptRow(c, d, e.Attempt)
+			case e.Publication != nil:
+				pub := e.Publication
+				ui.Text(c, fmtClock(e.At)+"    "+a.T("pr.publish")+" · "+a.stage(pub.Status)).FontWeight(600)
+				if pub.Error != "" {
+					ui.Text(c, pub.Error).Selectable().TextColor(pal(c).Danger)
+				}
+				for _, warning := range pub.Warnings {
+					muted(c, warning)
+				}
+			case e.Kind == "wait":
+				muted(c, fmtClock(e.At)+"  "+a.T("pr.next")+" · "+a.reason(it))
+			case e.Kind == "request":
+				muted(c, fmtClock(e.At)+"  "+a.T("pr.manual"))
+			}
+		})
+	}
+	if d.loading {
+		muted(c, a.T("common.loading"))
+	} else if d.timeline.Before != "" {
+		if ui.Button(c, a.T("pr.history")).Clicked() {
+			a.loadTimeline(d, it.View.Key, d.timeline.Before)
+		}
+	}
+}
+
+func (a *App) attemptRow(c *ui.Context, d *prDetails, at *engine.AttemptView) {
+	outcome := at.Outcome
+	if outcome == "" {
+		outcome = "running"
+	}
+	t := toneNeutral
+	switch outcome {
+	case state.OutcomeSucceeded:
+		t = toneSuccess
+	case state.OutcomeFailed, state.OutcomeTimedOut:
+		t = toneDanger
+	case "running":
+		t = toneInfo
+	}
+	values := []string{fmtClock(at.StartedAt), a.stage(outcome)}
+	if at.Model != "" {
+		values = append(values, at.Model)
+	}
+	if !at.FinishedAt.IsZero() && !at.StartedAt.IsZero() {
+		values = append(values, fmtDuration(at.FinishedAt.Sub(at.StartedAt)))
+	}
+	if at.Usage != nil {
+		values = append(values, fmtTokens(at.Usage.Total())+" Token")
+	}
+	ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
+		dot(c, t)
+		ui.Collapsible(c.Key(at.ID), strings.Join(values, "   "), d.expanded("attempt-"+at.ID), func() {
+			ui.Column(c).Gap(sp2).FillWidth().Children(func() {
+				muted(c, strings.Join([]string{a.stage(string(at.Trigger)), shortHead(at.Head), at.ID}, "  ")).Selectable().FillWidth()
+				if at.Error != "" {
+					ui.Text(c, at.Error).FillWidth().Selectable().TextColor(pal(c).Danger)
+				}
+				if at.Stage != "" {
+					muted(c, a.stage(at.Stage))
+				}
+				if at.LogDir != "" && a.OpenPath != nil && filepath.IsAbs(at.LogDir) {
+					if ui.Button(c, a.T("pr.logs")).Clicked() {
+						a.toastErr(a.OpenPath(at.LogDir))
+					}
+				}
+				if at.DraftID != "" && at.DraftID != d.draftID && !isReplyDraft(at.DraftID) {
+					if ui.Button(c, a.T("pr.older")).Clicked() {
+						a.openHistorical(at.DraftID, d.key)
+					}
+				}
+			})
+		}).Grow(1)
+	})
+}
+
+func (d *prDetails) drops() []string {
+	ids := []string{}
+	for id, off := range d.dropped {
+		if off {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func init() {
+	register(map[string]msg{
+		"pr.timeline":   {"时间线", "Timeline", "タイムライン"},
+		"pr.noEvents":   {"暂无审查记录", "No review history", "レビュー履歴なし"},
+		"pr.next":       {"下次检查", "Next check", "次回確認"},
+		"pr.conclusion": {"审查结论", "Review", "レビュー結果"},
+		"pr.older":      {"查看历史版本", "View previous revision", "過去の版を表示"},
+		"pr.partial":    {"审查覆盖不完整", "Incomplete review coverage", "レビュー範囲が不完全です"},
+		"pr.clear":      {"没有审查意见", "No findings", "指摘なし"},
+		"pr.include":    {"发布这条意见", "Include in review", "この指摘を含める"},
+		"pr.logs":       {"打开日志目录", "Open log folder", "ログフォルダーを開く"},
+		"pr.live":       {"实时进度", "Live progress", "進捗"},
+		"pr.progress":   {"已结束 %d / %d", "Finished %d / %d", "完了 %d / %d"},
+		"pr.directions": {"审查方向", "Review tasks", "レビュー項目"},
+		"pr.changed":    {"PR、草稿或账号已变化，请重新确认", "PR, draft or account changed. Check again.", "PR、下書きまたはアカウントが変更されました。再確認してください。"},
+	})
+}
+
+func init() {
+	register(map[string]msg{
+		"severity.critical": {"严重", "Critical", "重大"},
+		"severity.error":    {"错误", "Error", "エラー"},
+		"severity.warning":  {"警告", "Warning", "警告"},
+		"severity.info":     {"提示", "Info", "情報"},
+		"severity.other":    {"其他", "Other", "その他"},
+	})
+}
+
+func init() {
+	register(map[string]msg{
+		"stage.queued":            {"排队", "Queued", "待機中"},
+		"stage.thinking":          {"思考中", "Thinking", "思考中"},
+		"stage.streaming":         {"生成中", "Generating", "生成中"},
+		"stage.tool":              {"调用工具", "Using tools", "ツール使用中"},
+		"stage.done":              {"已完成", "Finished", "完了"},
+		"stage.approved":          {"通过", "Approved", "承認"},
+		"stage.changes_requested": {"需要修改", "Changes requested", "変更を要求"},
+		"stage.needs_decision":    {"需要决策", "Decision needed", "判断が必要"},
+	})
+}

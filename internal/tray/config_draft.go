@@ -1,13 +1,13 @@
 package tray
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -24,6 +24,8 @@ type configDraft struct {
 	revision  string
 	remoteRev string // a newer revision seen while edits were pending
 	saveErr   string
+	savedAt   time.Time
+	confirm   *saveProposal
 }
 
 func cloneConfig(cfg store.Config) store.Config {
@@ -41,7 +43,7 @@ func cloneConfig(cfg store.Config) store.Config {
 // sync takes a new snapshot. Pending edits are never overwritten; a newer
 // server revision is remembered so saving reports the conflict.
 func (d *configDraft) sync(s *Snapshot) {
-	if !s.ConfigLoaded {
+	if !s.ConfigLoaded || s.ConfigErr != nil || !d.savedAt.IsZero() && s.FetchedAt.Before(d.savedAt) {
 		return
 	}
 	rev := s.Config.Revision
@@ -50,6 +52,7 @@ func (d *configDraft) sync(s *Snapshot) {
 		d.work = cloneConfig(s.Config.Config)
 		d.revision = rev
 		d.remoteRev = ""
+		d.saveErr = ""
 		d.loaded = true
 		return
 	}
@@ -66,34 +69,8 @@ func (d *configDraft) dirty() bool {
 
 func (d *configDraft) discard() {
 	d.work = cloneConfig(d.base)
+	d.confirm = nil
 	d.saveErr = ""
-}
-
-// saveConfig saves the draft. UI thread.
-func (a *App) saveConfig() {
-	d := &a.cfg
-	if !d.dirty() {
-		return
-	}
-	work, rev := cloneConfig(d.work), d.revision
-	var saved api.ConfigSnapshot
-	a.do("config.save", func(ctx context.Context) error {
-		var err error
-		saved, err = a.client.SaveConfig(ctx, work, rev)
-		return err
-	}, func(err error) {
-		if err != nil {
-			d.saveErr = a.configErrorText(err)
-			return
-		}
-		d.saveErr = ""
-		d.base = cloneConfig(saved.Config)
-		d.work = cloneConfig(saved.Config)
-		d.revision = saved.Revision
-		d.remoteRev = ""
-		a.toast(a.T("common.saved"))
-		a.requestReload(func(r *reloadFlags) { r.config, r.inventory, r.metrics = true, true, true })
-	})
 }
 
 func (a *App) configErrorText(err error) string {
@@ -122,7 +99,7 @@ func (a *App) saveBar(c *ui.Context) {
 	p := pal(c)
 	ui.Row(c).FillWidth().Gap(sp2).Padding(sp2, sp5).AlignItems(ui.Center).
 		Background(p.Surface).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-		text, color := a.T("cfg.unsaved"), p.Text
+		text, color := a.Tf("cfg.changes", d.changes()), p.Text
 		switch {
 		case d.saveErr != "":
 			text, color = d.saveErr, p.Danger
@@ -132,11 +109,14 @@ func (a *App) saveBar(c *ui.Context) {
 		ui.Text(c, text).FontSize(fsBody).TextColor(color).Grow(1).MaxLines(2)
 		if ui.Button(c, a.T("common.discard")).Disabled(a.isBusy("config.save")).Clicked() {
 			d.discard()
+			d.sync(a.snap)
+			a.resetEditors()
 		}
-		if ui.PrimaryButton(c, a.T("common.save")).Disabled(a.isBusy("config.save")).Clicked() {
+		if ui.PrimaryButton(c, a.T("common.save")).Disabled(!a.configReady() || a.isBusy("config.preview")).Clicked() {
 			a.saveConfig()
 		}
 	})
+	a.confirmConfig(c)
 }
 
 // Fields whose empty value means "inherit" -----------------------------------
@@ -145,7 +125,8 @@ func (a *App) saveBar(c *ui.Context) {
 func fieldRow(c *ui.Context, label, help string, control func()) {
 	p := pal(c)
 	ui.Row(c).FillWidth().Gap(sp4).Padding(sp2, 0).AlignItems(ui.Center).Children(func() {
-		ui.Row(c).Width(200).Shrink(0).Gap(sp1).AlignItems(ui.Center).Children(func() {
+		w, _ := c.Size()
+		ui.Row(c).Width(min(182, w*0.18)).Shrink(0).Gap(sp1).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, label).FontSize(fsBody).TextColor(p.Text)
 			if help != "" {
 				infoTip(c, help)
@@ -168,7 +149,7 @@ func resetMark(c *ui.Context, a *App, show bool, clear func()) {
 // optText edits a string whose empty value inherits `inherited`.
 func optText(c *ui.Context, a *App, key, label, help string, value *string, inherited string) {
 	fieldRow(c, label, help, func() {
-		in := ui.TextInput(c.Key(key), value).Grow(1).MaxWidth(360)
+		in := ui.TextInput(c.Key(key), value).Label(label).Grow(1).MaxWidth(360)
 		if inherited != "" {
 			in.Placeholder(a.Tf("common.defaultV", inherited))
 		} else {
@@ -185,7 +166,7 @@ func optInt(c *ui.Context, a *App, key, label, help, unit string, value *int, in
 		if *value > 0 {
 			text = strconv.Itoa(*value)
 		}
-		in := ui.TextInput(c.Key(key), &text).Width(140)
+		in := ui.TextInput(c.Key(key), &text).Width(140).Label(label)
 		if inherited != "" {
 			in.Placeholder(a.Tf("common.defaultV", inherited))
 		} else {
@@ -215,26 +196,17 @@ type choice struct {
 // optChoice picks one of a few values; the first segment inherits.
 func optChoice(c *ui.Context, a *App, label, help string, value *string, options []choice, inherited string) {
 	fieldRow(c, label, help, func() {
-		labels := make([]string, 0, len(options)+1)
 		def := a.T("common.default")
+		for _, o := range options {
+			if o.value == inherited {
+				inherited = o.label
+				break
+			}
+		}
 		if inherited != "" {
 			def = a.Tf("common.defaultV", inherited)
 		}
-		labels = append(labels, def)
-		idx := 0
-		for i, o := range options {
-			labels = append(labels, o.label)
-			if strings.EqualFold(o.value, *value) && *value != "" {
-				idx = i + 1
-			}
-		}
-		if ui.Segmented(c, &idx, labels...).Label(label).Changed() {
-			if idx == 0 {
-				*value = ""
-			} else {
-				*value = options[idx-1].value
-			}
-		}
+		selectChoice(c, label, value, append([]choice{{"", def}}, options...))
 	})
 }
 

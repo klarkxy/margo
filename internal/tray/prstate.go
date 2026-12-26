@@ -6,51 +6,54 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
-	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 // prKind is the one state a pull request shows in the window. Every page
 // uses this vocabulary.
-type prKind int
+type prKind string
 
 const (
-	kindSkipped prKind = iota // filtered by rules, scope, size or quota
-	kindQueued                // waiting for a slot, a retry, GitHub or verification
-	kindCI                    // waiting for CI
-	kindRunning               // reviewing or publishing now
-	kindDraft                 // a draft waits to be published
-	kindDone                  // reviewed for the current head
-	kindFailed                // automatic retries stopped
-	kindClosed                // closed or merged
+	kindSkipped prKind = "skipped"
+	kindQueued  prKind = "queued"
+	kindCI      prKind = "ci"
+	kindRunning prKind = "running"
+	kindDraft   prKind = "draft"
+	kindDone    prKind = "done"
+	kindFailed  prKind = "failed"
+	kindClosed  prKind = "closed"
 )
 
-// attnReason says why a pull request needs the user. attnNone means it does not.
-type attnReason int
+type attnReason string
 
 const (
-	attnNone       attnReason = iota
-	attnFailed                // the review failed and retries stopped
-	attnPublishErr            // publishing failed
-	attnDraft                 // a draft waits to be published
-	attnReconcile             // a publish attempt must be checked before anything else
+	attnNone       attnReason = ""
+	attnFailed     attnReason = "failed"
+	attnPublishErr attnReason = "publish"
+	attnDraft      attnReason = "draft"
+	attnReconcile  attnReason = "reconcile"
+	attnVerify     attnReason = "verify"
+	attnBlocked    attnReason = "blocked"
 )
 
 // PRItem is a pull request with its derived display state.
 type PRItem struct {
-	Key       string // lower-case owner/repo#number
-	Repo      string
-	Number    int
-	Title     string
-	URL       string
-	Author    string
-	View      engine.PRView
-	Draft     *store.DraftSummary // the active draft for the current head, if any
-	Kind      prKind
-	Attention attnReason
-	Activity  time.Time
+	Key        string // lower-case owner/repo#number
+	Repo       string
+	Number     int
+	Title      string
+	URL        string
+	Author     string
+	View       engine.PRView
+	Draft      *store.DraftSummary // the active draft for the current head, if any
+	Kind       prKind
+	Attention  attnReason
+	Activity   time.Time
+	Reason     string
+	Historical bool
 }
 
 func prKey(repo string, number int) string {
@@ -63,128 +66,52 @@ func isReplyDraft(id string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(id)), "reply-")
 }
 
-func activeDraft(d store.DraftSummary) bool {
-	return !isReplyDraft(d.ID) && d.Status != store.DraftDiscarded && d.Status != store.DraftStale
+func classifyPRs(prs []engine.PRView, drafts []store.DraftSummary) []PRItem {
+	rows := make([]api.WorkbenchPull, len(prs))
+	for i, v := range prs {
+		rows[i].PRView = v
+	}
+	return inbox(rows, drafts)
 }
 
-// classifyPRs derives display state for every pull request.
-func classifyPRs(prs []engine.PRView, drafts []store.DraftSummary) []PRItem {
-	byID := make(map[string]store.DraftSummary, len(drafts))
-	byPR := make(map[string][]store.DraftSummary)
+func inbox(rows []api.WorkbenchPull, drafts []store.DraftSummary) []PRItem {
+	byPR := make(map[state.PRKey][]store.DraftSummary)
 	for _, d := range drafts {
-		if d.ID != "" {
-			byID[d.ID] = d
-		}
-		if d.Owner != "" && d.Repo != "" && d.Number > 0 && activeDraft(d) {
-			k := prKey(d.Owner+"/"+d.Repo, d.Number)
+		if d.ID != "" && d.Owner != "" && d.Repo != "" && d.Number > 0 && !isReplyDraft(d.ID) {
+			k := state.NewPRKey(d.Owner, d.Repo, d.Number)
 			byPR[k] = append(byPR[k], d)
 		}
 	}
-	items := make([]PRItem, 0, len(prs))
-	for _, v := range prs {
-		items = append(items, classifyPR(v, byID, byPR))
+	items := make([]PRItem, 0, len(rows))
+	add := func(v engine.PRView, r api.ReviewState, d *store.DraftSummary) {
+		if r.State == "" || d != nil || r.DraftID != "" {
+			r = api.DescribePull(v, d)
+		}
+		repo := v.Key.FullName()
+		it := PRItem{Key: prKey(repo, v.Key.Number), Repo: repo, Number: v.Key.Number, Title: v.Title,
+			Author: v.Author, View: v, Draft: d, Kind: prKind(r.State), Attention: attnReason(r.Attention), Reason: r.Reason,
+			URL: fmt.Sprintf("https://github.com/%s/pull/%d", repo, v.Key.Number), Activity: activityTime(v, d)}
+		items = append(items, it)
+	}
+	for _, row := range rows {
+		v := row.PRView
+		add(v, row.Review, api.ReviewDraft(v, byPR[v.Key]))
+		delete(byPR, v.Key)
+	}
+	for key, ds := range byPR {
+		v := engine.PRView{Key: key}
+		if d := api.ReviewDraft(v, ds); d != nil && store.NeedsDraftAttention(d.Status, d.HasPublishIntent) {
+			v.Title = d.Title
+			add(v, api.ReviewState{}, d)
+		}
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		if !items[i].Activity.Equal(items[j].Activity) {
 			return items[i].Activity.After(items[j].Activity)
 		}
-		if items[i].Repo != items[j].Repo {
-			return strings.ToLower(items[i].Repo) < strings.ToLower(items[j].Repo)
-		}
-		return items[i].Number > items[j].Number
+		return items[i].Key < items[j].Key
 	})
 	return items
-}
-
-func classifyPR(v engine.PRView, byID map[string]store.DraftSummary, byPR map[string][]store.DraftSummary) PRItem {
-	repo := v.Key.FullName()
-	it := PRItem{
-		Key:    prKey(repo, v.Key.Number),
-		Repo:   repo,
-		Number: v.Key.Number,
-		Title:  v.Title,
-		URL:    v.HTMLURL,
-		Author: v.Author,
-		View:   v,
-	}
-	if it.URL == "" {
-		it.URL = fmt.Sprintf("https://github.com/%s/pull/%d", repo, v.Key.Number)
-	}
-	if d, ok := currentDraft(v, byID, byPR); ok {
-		it.Draft = &d
-	}
-	st := ""
-	if v.Current != nil {
-		st = v.Current.State
-	}
-	closed := v.State == "closed" || v.Reason == policy.ReasonClosed
-	publishing := v.Publishing || it.Draft != nil && it.Draft.Posting
-	switch {
-	case st == "running" || publishing:
-		it.Kind = kindRunning
-	case it.Draft != nil && it.Draft.HasPublishIntent:
-		it.Kind, it.Attention = kindDraft, attnReconcile
-	case closed:
-		it.Kind = kindClosed
-	case st == "publish":
-		it.Kind, it.Attention = kindFailed, attnPublishErr
-	case st == "failed":
-		it.Kind, it.Attention = kindFailed, attnFailed
-	case it.Draft != nil && it.Draft.Status == store.DraftOpen:
-		it.Kind, it.Attention = kindDraft, attnDraft
-	case st == "ci":
-		it.Kind = kindCI
-	case st == "candidate" || st == "retry" || st == "verify" || st == "github":
-		it.Kind = kindQueued
-	case st == "done":
-		it.Kind = kindDone
-	case it.Draft != nil && it.Draft.Status == store.DraftPosted:
-		it.Kind = kindDone
-	default:
-		it.Kind = kindSkipped
-	}
-	it.Activity = activityTime(v, it.Draft)
-	return it
-}
-
-func headMatches(v engine.PRView, d store.DraftSummary) bool {
-	return v.Head == "" || d.HeadSHA == "" || strings.EqualFold(d.HeadSHA, v.Head)
-}
-
-// currentDraft finds the active draft for the pull request's current head:
-// the one the latest attempt produced, else the newest one for that head.
-func currentDraft(v engine.PRView, byID map[string]store.DraftSummary, byPR map[string][]store.DraftSummary) (store.DraftSummary, bool) {
-	try := func(id string) (store.DraftSummary, bool) {
-		if id == "" || isReplyDraft(id) {
-			return store.DraftSummary{}, false
-		}
-		d, ok := byID[id]
-		if !ok || !activeDraft(d) || !headMatches(v, d) {
-			return store.DraftSummary{}, false
-		}
-		return d, true
-	}
-	if v.Current != nil && v.Current.Latest != nil {
-		if d, ok := try(v.Current.Latest.DraftID); ok {
-			return d, true
-		}
-	}
-	if v.Last != nil && (v.Head == "" || strings.EqualFold(v.Last.Head, v.Head)) {
-		if d, ok := try(v.Last.DraftID); ok {
-			return d, true
-		}
-	}
-	var best store.DraftSummary
-	found := false
-	for _, d := range byPR[prKey(v.Key.FullName(), v.Key.Number)] {
-		if !headMatches(v, d) {
-			continue
-		}
-		if !found || d.CreatedAt.After(best.CreatedAt) {
-			best, found = d, true
-		}
-	}
-	return best, found
 }
 
 func attemptTime(a *engine.AttemptView) time.Time {

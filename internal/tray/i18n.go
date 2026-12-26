@@ -57,7 +57,7 @@ func catalogKeys() []string {
 func init() {
 	register(map[string]msg{
 		// Navigation.
-		"nav.prs":      {"PR", "Pull requests", "PR"},
+		"nav.prs":      {"PR", "PRs", "PR"},
 		"nav.repos":    {"仓库", "Repositories", "リポジトリ"},
 		"nav.usage":    {"用量", "Usage", "使用量"},
 		"nav.settings": {"设置", "Settings", "設定"},

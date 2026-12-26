@@ -12,6 +12,7 @@ import (
 // Prefs are the preferences of this computer's window, kept apart from the
 // service configuration.
 type Prefs struct {
+	Language      string        `json:"language,omitempty"`
 	Theme         string        `json:"theme"`
 	Notifications *bool         `json:"notifications,omitempty"`
 	Setup         SetupProgress `json:"setup,omitzero"`
@@ -167,6 +168,10 @@ func (a *App) BindPrefs(load func() (Prefs, error), save func(Prefs) error) {
 	a.theme = prefs.ThemeMode()
 	a.setup.hidden = prefs.Setup.Hidden
 	a.mu.Lock()
+	a.uiLang = prefs.Language
+	if a.uiLang != "" {
+		a.lang = normalizeLanguage(a.uiLang)
+	}
 	a.notifyOn = prefs.Notifications != nil && *prefs.Notifications
 	a.mu.Unlock()
 }

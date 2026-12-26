@@ -7,18 +7,17 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
-	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 const (
-	refreshTimeout     = 15 * time.Second
-	inventoryMaxAge    = 30 * time.Second
-	authMaxAge         = 60 * time.Second
-	providersMaxAge    = 30 * time.Second
-	metricsMaxAge      = 15 * time.Second
-	metricsIdleMaxAge  = 2 * time.Minute
+	refreshTimeout    = 15 * time.Second
+	inventoryMaxAge   = 30 * time.Second
+	authMaxAge        = 60 * time.Second
+	providersMaxAge   = 30 * time.Second
+	metricsMaxAge     = 15 * time.Second
+	metricsIdleMaxAge = 2 * time.Minute
 )
 
 // Snapshot is one immutable read of the service. Views never mutate it.
@@ -29,7 +28,7 @@ type Snapshot struct {
 
 	Status api.Status
 
-	PRs      []engine.PRView
+	PRs      []api.WorkbenchPull
 	PRsErr   error
 	PRsStale bool // the list belongs to an older discovery generation
 	Drafts   []store.DraftSummary
@@ -147,13 +146,13 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 
 	var (
 		wg           sync.WaitGroup
-		prs          []engine.PRView
+		prs          []api.WorkbenchPull
 		pullsVersion string
 		prsErr       error
 		drafts       []store.DraftSummary
 		draftsErr    error
 	)
-	wg.Go(func() { prs, pullsVersion, prsErr = a.client.PRsWithInventory(ctx) })
+	wg.Go(func() { prs, pullsVersion, prsErr = a.client.Workbench(ctx) })
 	wg.Go(func() { drafts, draftsErr = a.client.Drafts(ctx) })
 
 	if visible || !prev.ConfigLoaded || reload.config {
@@ -182,7 +181,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 			}
 		})
 	}
-	if visible && (reload.auth || !prev.AuthLoaded || now.Sub(prev.authAt) > authMaxAge) {
+	if visible && (reload.auth || !prev.AuthLoaded || prev.Auth.WebLogin.InProgress() || now.Sub(prev.authAt) > authMaxAge) {
 		wg.Go(func() {
 			auth, err := a.client.GitHubAuth(ctx, false, hints.githubGH)
 			next.AuthErr = err
@@ -249,7 +248,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	if draftsErr == nil {
 		next.Drafts = drafts
 	}
-	next.Items = classifyPRs(next.PRs, next.Drafts)
+	next.Items = inbox(next.PRs, next.Drafts)
 
 	var events []Event
 	if prsErr == nil && draftsErr == nil {
@@ -266,13 +265,40 @@ func (a *App) publish(s *Snapshot) {
 	a.mu.Lock()
 	a.summary = sum
 	if s.Online {
-		a.lang = normalizeLanguage(s.Status.Language)
+		a.lang = normalizeLanguage(fallback(a.uiLang, s.Status.Language))
 	}
+	apply := func() {
+		// A GET started before a completed save must not roll it back.
+		next := s
+		if !a.cfg.savedAt.IsZero() && s.FetchedAt.Before(a.cfg.savedAt) {
+			copy := *s
+			copy.Config = a.snap.Config
+			copy.ConfigLoaded = a.snap.ConfigLoaded
+			next = &copy
+		}
+		previousAccount := a.identity()
+		a.snap = next
+		a.cfg.sync(next)
+		if login := a.identity(); previousAccount != login {
+			a.prs.history = historyPage{account: login}
+			a.prs.dialog = reviewDialog{}
+			a.prs.batch = batchView{}
+			a.prs.receipts = nil
+			a.prs.exclusions = nil
+			a.prs.target = ""
+			a.prs.detail = nil
+		}
+	}
+	// A hidden window may not draw a frame for days. Keep the most recent
+	// snapshot, preserving the order of any queued actions and navigation.
+	if a.lastWasSnapshot {
+		a.pending[len(a.pending)-1] = apply
+	} else {
+		a.pending = append(a.pending, apply)
+	}
+	a.lastWasSnapshot = true
 	a.mu.Unlock()
-	a.post(func() {
-		a.snap = s
-		a.cfg.sync(s)
-	})
+	a.requestRedraw()
 }
 
 func summarize(s *Snapshot) traySummary {

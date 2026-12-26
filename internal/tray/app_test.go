@@ -121,6 +121,7 @@ func TestShots(t *testing.T) {
 		for _, p := range []Page{PagePRs, PageRepos, PageUsage, PageSettings} {
 			a := newTestApp(sampleClient())
 			a.page = string(p)
+			a.OpenURL = func(string) error { return nil }
 			if p == PagePRs {
 				a.prs.selected = "fei-craft/ds-bot#4616"
 			}

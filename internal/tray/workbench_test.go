@@ -1,0 +1,464 @@
+package tray
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func newWindow(f *fakeClient) (*App, *ui.Tester) {
+	a := newTestApp(f)
+	a.OpenURL = func(link string) error { f.record("url " + link); return nil }
+	tt := ui.NewTester(a.View, 1180, 760)
+	tt.Frame()
+	return a, tt
+}
+
+func click(t *testing.T, tt *ui.Tester, label string) {
+	t.Helper()
+	if err := tt.Click(label); err != nil {
+		t.Fatalf("click %q: %v; visible = %q", label, err, tt.Texts())
+	}
+	tt.Frame()
+}
+
+func framesUntil(t *testing.T, tt *ui.Tester, ok func() bool) {
+	t.Helper()
+	until := time.Now().Add(5 * time.Second)
+	for !ok() {
+		if time.Now().After(until) {
+			t.Fatalf("condition did not settle: %q", tt.Texts())
+		}
+		time.Sleep(time.Millisecond)
+		tt.Frame()
+	}
+	tt.Frame()
+}
+
+func settle(t *testing.T, a *App, ok func() bool) {
+	t.Helper()
+	until := time.Now().Add(5 * time.Second)
+	for {
+		a.drain()
+		if ok() {
+			return
+		}
+		if time.Now().After(until) {
+			t.Fatalf("action did not finish: %v, save=%q, toast=%v", a.busy, a.cfg.saveErr, a.toasts)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestPRSelectionAndFilters(t *testing.T) {
+	f := sampleClient()
+	a, tt := newWindow(f)
+	if a.prs.filter != prFilterAttention || a.prs.selected != "fei-craft/ds-bot#4616" {
+		t.Fatalf("initial selection %d %q", a.prs.filter, a.prs.selected)
+	}
+	click(t, tt, a.T("pr.active"))
+	if a.prs.filter != prFilterActive || !tt.HasText(f.prs[0].Title) {
+		t.Fatal(tt.Texts())
+	}
+	click(t, tt, a.T("pr.all"))
+	click(t, tt, a.T("pr.search"))
+	tt.Type("dorothy")
+	tt.Frame()
+	if a.prs.selected != "klarkxy/dorothy#7" {
+		t.Fatalf("search selected %q, texts %q", a.prs.selected, tt.Texts())
+	}
+	a.OpenNotification(EventReviewError{Repo: "fei-craft/ds-bot", Number: 4616})
+	tt.Frame()
+	if a.prs.query != "" || a.prs.selected != "fei-craft/ds-bot#4616" {
+		t.Fatalf("notification not selected: %q", a.prs.selected)
+	}
+	click(t, tt, a.T("common.openGH"))
+	if !f.called("url https://github.com/fei-craft/ds-bot/pull/4616") {
+		t.Fatal("wrong external link")
+	}
+}
+
+func TestDraftPreviewGuardsAndPublish(t *testing.T) {
+	f := sampleClient()
+	a, tt := newWindow(f)
+	a.OpenNotification(EventDraftReady{Repo: "klarkxy/dorothy", Number: 7})
+	framesUntil(t, tt, func() bool { return a.prs.detail != nil && a.prs.detail.draft.ID == "draft-dorothy-7" })
+	if !tt.HasText(a.T("pr.conclusion")) {
+		t.Fatal(tt.Texts())
+	}
+	click(t, tt, a.T("pr.publish"))
+	framesUntil(t, tt, func() bool { return a.prs.dialog.open })
+	if f.called("post draft-dorothy-7") {
+		t.Fatal("preview posted without confirmation")
+	}
+	q := a.prs.dialog
+	if !a.reviewValid(q) {
+		t.Fatalf("invalid initial preview: %+v", q)
+	}
+	for _, change := range []func(*reviewDialog){
+		func(q *reviewDialog) { q.head = "new" }, func(q *reviewDialog) { q.identity = "other" }, func(q *reviewDialog) { q.key = "wrong/repo#3" }, func(q *reviewDialog) { q.revision = "newer" }, func(q *reviewDialog) { q.preview.HeadSHA = "other" },
+	} {
+		bad := q
+		change(&bad)
+		if a.reviewValid(bad) {
+			t.Fatalf("accepted changed preview %+v", bad)
+		}
+		a.executeReview(bad)
+	}
+	if f.called("post draft-dorothy-7") || a.isBusy("pr.action") {
+		t.Fatal("started a stale publication")
+	}
+	click(t, tt, a.T("common.cancel"))
+	if f.called("post draft-dorothy-7") {
+		t.Fatal("cancel posted a draft")
+	}
+	a.executeReview(q)
+	settle(t, a, func() bool { return !a.isBusy("pr.action") })
+	if !f.called("post draft-dorothy-7") {
+		t.Fatalf("publish did not reach service, toasts %q", a.toasts)
+	}
+}
+
+func TestChangedAccountBlocksPostEvenBeforeRefresh(t *testing.T) {
+	f := sampleClient()
+	a := newTestApp(f)
+	a.drain()
+	a.openPR("klarkxy/dorothy", 7)
+	it, ok := a.selectedPR()
+	if !ok {
+		t.Fatal("missing draft")
+	}
+	d := a.details(it)
+	settle(t, a, func() bool { return !d.fetching && !d.loading })
+	a.previewPublication(it, d)
+	settle(t, a, func() bool { return !a.isBusy("pr.preview") })
+	f.mu.Lock()
+	f.auth.VerifiedLogin = "someoneelse"
+	f.mu.Unlock()
+	a.executeReview(a.prs.dialog)
+	settle(t, a, func() bool { return !a.isBusy("pr.action") })
+	if f.called("post draft-dorothy-7") {
+		t.Fatal("publication crossed accounts")
+	}
+}
+
+func TestDiscardNeedsConfirmation(t *testing.T) {
+	f := sampleClient()
+	a, tt := newWindow(f)
+	a.OpenNotification(EventDraftReady{Repo: "klarkxy/dorothy", Number: 7})
+	tt.Frame()
+	click(t, tt, a.T("pr.discard"))
+	if !a.prs.dialog.open || f.called("discard draft-dorothy-7") {
+		t.Fatal("missing confirmation")
+	}
+	click(t, tt, a.T("common.cancel"))
+	if f.called("discard draft-dorothy-7") {
+		t.Fatal("cancel discarded draft")
+	}
+}
+
+func TestManualReviewAndBatchPreview(t *testing.T) {
+	f := sampleClient()
+	a, tt := newWindow(f)
+	click(t, tt, "+")
+	if !a.prs.manual.open {
+		t.Fatal("manual dialog closed")
+	}
+	a.prs.manual.repo = "klarkxy/doro"
+	a.prs.manual.number = "12"
+	tt.Frame()
+	click(t, tt, a.T("pr.start"))
+	framesUntil(t, tt, func() bool { return !a.isBusy("pr.action") })
+	if !f.called("review klarkxy/doro#12") {
+		t.Fatalf("manual review not started: %q", tt.Texts())
+	}
+	if ids := failedIDs(a.snap.Items); !slices.Equal(ids, []string{"att-fail"}) {
+		t.Fatalf("batch scope %v", ids)
+	}
+	a.previewRetry([]string{"att-fail"})
+	settle(t, a, func() bool { return !a.isBusy("batch") })
+	if !f.called("batch preview") || f.called("batch commit") {
+		t.Fatal("retry missing preview")
+	}
+	a.retryBatch("commit")
+	settle(t, a, func() bool { return !a.isBusy("batch") })
+	if !f.called("batch commit") || !a.prs.batch.running() {
+		t.Fatal("no batch progress")
+	}
+	a.retryBatch("stop")
+	settle(t, a, func() bool { return !a.isBusy("batch") })
+	if !f.called("stop batch-1") || a.prs.batch.running() {
+		t.Fatal("batch not stopped")
+	}
+}
+
+func TestRepositoryAndRuleInteraction(t *testing.T) {
+	f := sampleClient()
+	a, tt := newWindow(f)
+	click(t, tt, a.T("nav.repos"))
+	click(t, tt, "Fei-Craft/DS-Bot")
+	if !tt.HasText(a.T("repo.mode")) {
+		t.Fatalf("no editor: %q", tt.Texts())
+	}
+	if a.cfg.dirty() {
+		t.Fatal("opening a repository changed the draft")
+	}
+	click(t, tt, a.T("common.close"))
+	click(t, tt, a.T("repo.rules"))
+	click(t, tt, a.T("rule.add"))
+	if !a.repos.rule.edit {
+		t.Fatal("no rule editor")
+	}
+	a.repos.rule.draft.Name = "review changes"
+	tt.Frame()
+	click(t, tt, a.T("common.done"))
+	if len(a.cfg.work.Routes) != 2 || !a.cfg.dirty() {
+		t.Fatal("rule not in draft")
+	}
+	click(t, tt, a.T("common.discard"))
+	if a.cfg.dirty() || len(a.cfg.work.Routes) != 1 {
+		t.Fatal("discard did not clear rule draft")
+	}
+	if f.called("save config") {
+		t.Fatal("editor made unexpected service write")
+	}
+}
+
+func TestUsageDrillDownAndWindowChange(t *testing.T) {
+	f := sampleClient()
+	a, tt := newWindow(f)
+	click(t, tt, a.T("nav.usage"))
+	click(t, tt, a.T("usage.7d"))
+	if a.hints.metricsRange != api.MetricsRange7d {
+		t.Fatalf("time filter %q", a.hints.metricsRange)
+	}
+	if _, err := a.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	click(t, tt, "fei-craft/ds-bot")
+	if a.page != string(PagePRs) || a.prs.query != "fei-craft/ds-bot#" || a.prs.filter != prFilterAll {
+		t.Fatalf("navigation %s %q", a.page, a.prs.query)
+	}
+}
+
+func TestSettingsSearchAndLocalTheme(t *testing.T) {
+	f := sampleClient()
+	a, tt := newWindow(f)
+	click(t, tt, a.T("nav.settings"))
+	click(t, tt, a.T("set.search"))
+	tt.Type(a.T("set.theme"))
+	tt.Frame()
+	if tt.HasText(a.T("field.intensity")) || !tt.HasText(a.T("set.dark")) {
+		t.Fatalf("settings search %q", tt.Texts())
+	}
+	click(t, tt, a.T("set.dark"))
+	if a.theme != 2 || a.cfg.dirty() || f.called("save config") {
+		t.Fatal("theme did not remain local")
+	}
+}
+
+func TestConfigSavePreviewAndStop(t *testing.T) {
+	f := sampleClient()
+	f.config.Config.Watch.AutoPost = false
+	f.preview = api.WatchPreview{Login: "margorita", RequiresConfirmation: true, InventoryVersion: "inv-1", UnknownCountsKnown: true}
+	a := newTestApp(f)
+	a.drain()
+	a.cfg.work.Watch.AutoPost = true
+	a.saveConfig()
+	settle(t, a, func() bool { return !a.isBusy("config.preview") })
+	if a.cfg.confirm == nil || f.called("save config") {
+		t.Fatalf("unguarded save, err=%s", a.cfg.saveErr)
+	}
+	proposal := *a.cfg.confirm
+	a.cfg.work.Effort = "high"
+	a.commitConfig(proposal, false)
+	if a.isBusy("config.save") {
+		t.Fatal("approved stale edits")
+	}
+	a.cfg.work.Effort = ""
+	a.commitConfig(proposal, false)
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if !a.cfg.base.Watch.AutoPost || a.cfg.dirty() {
+		t.Fatalf("save failed %q", a.cfg.saveErr)
+	}
+	a.cfg.work.Timeout = "30m"
+	a.disablePosting()
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if a.cfg.base.AnyAutoPostEnabled() || a.cfg.work.AnyAutoPostEnabled() || a.cfg.base.Timeout != "" || a.cfg.work.Timeout != "30m" || !a.cfg.dirty() {
+		t.Fatal("stop either saved unrelated changes, lost edits or retained posting")
+	}
+}
+
+func TestConfigConflictAndWriteErrors(t *testing.T) {
+	f := sampleClient()
+	a := newTestApp(f)
+	a.drain()
+	a.cfg.work.Effort = "high"
+	f.saveErr = errors.New("disk full")
+	a.saveConfig()
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if !a.cfg.dirty() || !strings.Contains(a.cfg.saveErr, "disk full") {
+		t.Fatalf("lost edits after %q", a.cfg.saveErr)
+	}
+	f.config.Revision = "other"
+	f.config.Config.Effort = "low"
+	if _, err := a.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	a.drain()
+	if a.cfg.remoteRev != "other" || a.cfg.work.Effort != "high" || a.configReady() {
+		t.Fatal("conflicting config became writable")
+	}
+	a.cfg.discard()
+	a.cfg.sync(a.snap)
+	if a.cfg.work.Effort != "low" {
+		t.Fatal("did not load new revision")
+	}
+}
+
+func TestHiddenRefreshCoalescesWithoutLosingActions(t *testing.T) {
+	f := sampleClient()
+	a := NewApp(f)
+	a.OpenNotification(nil)
+	var got []int
+	for j := range 40 {
+		if j%10 == 0 {
+			a.post(func() { got = append(got, j) })
+		}
+		if _, err := a.Refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(a.pending) > 8 {
+		t.Fatalf("retained %d closures for a hidden window", len(a.pending))
+	}
+	a.drain()
+	if !slices.Equal(got, []int{0, 10, 20, 30}) {
+		t.Fatalf("actions reordered %v", got)
+	}
+}
+
+func TestOnboardingAndCredentials(t *testing.T) {
+	f := sampleClient()
+	f.auth = api.GitHubAuthStatus{}
+	f.config.Config.GitHub = store.GitHubConfig{}
+	f.config.ActiveGitHubUser = ""
+	f.config.Config.Model = ""
+	f.config.Config.Providers = nil
+	f.config.Config.Watch.Owners = nil
+	f.providers = nil
+	a, tt := newWindow(f)
+	if !tt.HasText(a.T("setup.welcome")) {
+		t.Fatal(tt.Texts())
+	}
+	click(t, tt, a.T("gh.token"))
+	check := "placeholder-for-ui-test"
+	a.settings.github.token = check
+	tt.Frame()
+	if strings.Contains(strings.Join(tt.Texts(), " "), check) {
+		t.Fatal("unmasked token in account dialog")
+	}
+	click(t, tt, a.T("common.cancel"))
+	if a.settings.github.token != "" || f.called("token login") {
+		t.Fatal("token retained after cancellation")
+	}
+	click(t, tt, a.T("setup.later"))
+	if a.setupNeeded() || !a.setup.hidden || a.setupReminder().text == "" {
+		t.Fatal("skip or reminder state lost")
+	}
+}
+
+func TestNoServiceWritesDuringNavigation(t *testing.T) {
+	f := sampleClient()
+	a, tt := newWindow(f)
+	for _, lang := range []string{"en", "ja", "zh"} {
+		a.mu.Lock()
+		a.lang = lang
+		a.mu.Unlock()
+		for _, dark := range []bool{true, false} {
+			tt.SetDark(dark)
+			tt.SetSize(800, 560)
+			for _, page := range []Page{PagePRs, PageRepos, PageUsage, PageSettings} {
+				a.navigate(page)
+				tt.Frame()
+				if a.cfg.dirty() {
+					t.Fatalf("navigation changed settings on %s", page)
+				}
+				if !tt.HasText(a.T("nav.repos")) {
+					t.Fatalf("missing localized sidebar in %s", lang)
+				}
+			}
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) != 0 {
+		t.Fatalf("unexpected service actions on render: %q", f.calls)
+	}
+}
+
+func TestDraftClassificationIsolation(t *testing.T) {
+	f := sampleClient()
+	d := f.drafts[0]
+	d.HeadSHA = "old"
+	d.HasPublishIntent = true
+	d.PublishIntentID = "intent"
+	extra := store.DraftSummary{Owner: "o", Repo: "r", Number: 4, ID: "old-open", Status: store.DraftOpen, HeadSHA: "x"}
+	rows := classifyPRs(f.prs, []store.DraftSummary{d, extra})
+	at := slices.IndexFunc(rows, func(it PRItem) bool { return it.Key == "klarkxy/dorothy#7" })
+	if rows[at].Attention != attnReconcile {
+		t.Fatal("lost older receipt")
+	}
+	if !slices.ContainsFunc(rows, func(it PRItem) bool { return it.Key == "o/r#4" && it.Attention == attnDraft }) {
+		t.Fatal("lost orphan draft")
+	}
+	d.HasPublishIntent = false
+	if api.ReviewDraft(f.prs[2], []store.DraftSummary{d}) != nil {
+		t.Fatal("old draft available for new head")
+	}
+}
+
+func TestPreferencesKeepUnrelatedOptions(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "tray.json")
+	want := Prefs{Theme: "dark", Language: "ja", Setup: SetupProgress{Hidden: true}}
+	if err := SavePrefs(name, want); err != nil {
+		t.Fatal(err)
+	}
+	a := NewApp(sampleClient())
+	a.BindPrefsFile(name)
+	a.SetNotificationsEnabled(true)
+	got, err := LoadPrefs(name)
+	if err != nil || got.Notifications == nil || !*got.Notifications {
+		t.Fatal("notifications not saved", err)
+	}
+	got.Notifications = nil
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("preferences changed %+v", got)
+	}
+}
+
+func TestStableReviewReferences(t *testing.T) {
+	f := sampleClient()
+	a := newTestApp(f)
+	a.drain()
+	list := []engine.PRView{f.prs[1]}
+	list[0].Head = "next"
+	if len(failedIDs(classifyPRs(list, nil))) > 0 {
+		t.Fatal("old failure included after a push")
+	}
+	if prID(state.NewPRKey("O", "R", 123)) != "o/r#123" {
+		t.Fatal("noncanonical key")
+	}
+}
