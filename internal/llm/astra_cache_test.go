@@ -1,9 +1,11 @@
 package llm
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/store"
@@ -60,5 +62,88 @@ func TestAstraRouteDoesNotAffectOtherProviders(t *testing.T) {
 	c := Client{Provider: Provider{Name: "other"}}
 	if c.EffortScopedCache(magpieCodexAstra) {
 		t.Fatal("inherited Magpie policy from model name alone")
+	}
+}
+
+func TestAstraReviewTaskBoundaryOnWire(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider, model string
+		split                 bool
+	}{
+		{"direct", "magpie", magpieCodexAstra, true},
+		{"other provider", "other", magpieCodexAstra, false},
+		{"auto route", "magpie", "auto/gpt-6.3-astra", false},
+		{"other model", "magpie", "codex/other", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type requestBody struct {
+				Input        json.RawMessage
+				Instructions string
+				Key          string `json:"prompt_cache_key"`
+				Choice       string `json:"tool_choice"`
+			}
+			bodies := make(chan requestBody, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var p requestBody
+				if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+					t.Error(err)
+				}
+				bodies <- p
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"type":"response.completed","response":{}}`)
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Name: tc.provider, Protocol: ProtocolOpenAIResponses, BaseURL: server.URL, APIKey: "test-key"}}
+			for _, filter := range []bool{false, true} {
+				task := "survey"
+				if filter {
+					task = "filter"
+				}
+				history := []Message{{Role: "user", Parts: []Part{
+					{Kind: PartText, Text: "repo\n", Cache: filter},
+					{Kind: PartText, Text: "change\n", Cache: true},
+					{Kind: PartText, Text: task},
+				}}}
+				if !filter {
+					history = append(history, TextMessage("assistant", "answer"), TextMessage("user", "plan"))
+				}
+				want := history
+				if tc.split {
+					want = append([]Message{
+						{Role: "user", Parts: []Part{{Kind: PartText, Text: "repo\n"}, {Kind: PartText, Text: "change\n"}}},
+						TextMessage("user", task),
+					}, history[1:]...)
+				}
+				req := Request{System: "system", Model: tc.model, Messages: history, Tools: []ToolDef{{Name: "read", Schema: json.RawMessage(`{"type":"object"}`)}}}
+				if filter {
+					req.ToolChoice = ToolChoiceNone
+				}
+				collectEvents(t, client, req)
+				p := <-bodies
+				expected, err := json.Marshal(openAIResponsesInput(want))
+				if err != nil || string(p.Input) != string(expected) {
+					t.Errorf("request input = %s, want %s (error %v)", p.Input, expected, err)
+				}
+				if p.Choice != req.ToolChoice || p.Key != PromptCacheKey("system", "repo\n") || p.Instructions != "system" {
+					t.Errorf("unexpected tool choice, cache key or instructions: %+v", p)
+				}
+				if len(history[0].Parts) != 3 || !history[0].Parts[1].Cache || history[0].Parts[2].Text != task {
+					t.Fatalf("mutated original history: %+v", history)
+				}
+			}
+		})
+	}
+}
+
+func TestAstraPrefixPreservesUnmarkedAndMixedMessages(t *testing.T) {
+	for _, m := range []Message{
+		TextMessage("user", "task"),
+		{Role: "user", Parts: []Part{{Kind: PartText}, {Kind: PartText}, {Kind: PartText, Text: "task"}}},
+		{Role: "user", Parts: []Part{{Kind: PartText}, {Kind: PartText, Cache: true}, {Kind: PartToolResult}}},
+		{Role: "assistant", Parts: []Part{{Kind: PartText}, {Kind: PartText, Cache: true}, {Kind: PartText, Text: "task"}}},
+	} {
+		if got := splitAstraReviewPrefix([]Message{m}); len(got) != 1 || !reflect.DeepEqual(got[0], m) {
+			t.Fatalf("changed unrelated message: %+v", got)
+		}
 	}
 }
