@@ -85,6 +85,7 @@ func TestExplanationTablesCoverPolicyStatesInAllLanguages(t *testing.T) {
 		zh    string
 	}{
 		{policy.ErrClassProviderTransient, "模型服务暂时不可用（网络或限流），通常重试即可。"},
+		{policy.ErrClassProviderStreamBreaker, "模型流连续返回空响应或中断，已触发熔断以防持续重试，可更换模型或稍后重试。"},
 		{policy.ErrClassGitHubTransient, "GitHub 暂时不可用或限流，通常重试即可。"},
 		{policy.ErrClassIncompleteRetry, "部分审查方向未完成，系统将自动通过检查点重试。"},
 		{policy.ErrClassProviderRejected, "模型服务拒绝了请求，常见原因是 API Key、模型名或额度有误。"},

@@ -104,7 +104,7 @@ func TestApplyConservativeFilterDecisionProtectedVetoAndGrounds(t *testing.T) {
 		{ID: "inv-lit-rm", Kind: finding.KindInvestigate, Severity: finding.SeverityInfo, Path: "d3.js", StartLine: 143, EndLine: 143, Title: "Object branch unreachable in production", Scenario: "claims object branch is never called"},
 		{ID: "rm-a", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "e.go", StartLine: 8, EndLine: 8, Title: "Wrong constant value", Scenario: "cites code absent from diff"},
 		{ID: "rm-b", Kind: finding.KindSecurity, Severity: finding.SeverityError, Path: "f.go", StartLine: 9, EndLine: 9, Title: "Missing auth check", Scenario: "claims auth not checked"},
-		{ID: "rm-c-bug", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "assets.rs", StartLine: 12, EndLine: 12, Title: "syntaxes.bin may omit diff first_line_match", Scenario: "binary asset cannot be inspected"},
+		{ID: "rm-c-bug", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "assets.rs", StartLine: 12, EndLine: 12, Title: "syntaxes.bin may omit diff first_line_match", Scenario: "binary asset cannot be inspected", Evidence: []finding.Ref{{Path: "assets/syntaxes.bin", StartLine: 1, EndLine: 1, Note: "binary asset"}}},
 		{ID: "keep-weak", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "g.go", StartLine: 10, EndLine: 10, Title: "Edge case rounding", Scenario: "borderline bug"},
 	}
 
@@ -903,9 +903,9 @@ func TestConservativeFilterHardGuardBlocksModelMislabeledRepoBugs(t *testing.T) 
 			Evidence: []finding.Ref{{Path: "internal/upload/handler.go", StartLine: 40, EndLine: 55, Note: "missing size check"}},
 		},
 		// Cross-file repo-internal bug that even contains an explicit external phrase in passing
-		// must still be blocked from destructive Ground C deletion.
+		// must be blocked from BOTH destructive Ground C deletion AND external-dep downgrade.
 		{
-			ID: "cross-file-bug", Kind: finding.KindBug, Severity: finding.SeverityError,
+			ID: "cross-file-bug-rm", Kind: finding.KindBug, Severity: finding.SeverityError,
 			Path: "internal/router/match.go", StartLine: 20, EndLine: 30,
 			Title:    "Router normalizes path differently from auth middleware",
 			Scenario: "match.go uses raw path while auth.go cleans it; helper dependency source is not installed.",
@@ -913,6 +913,45 @@ func TestConservativeFilterHardGuardBlocksModelMislabeledRepoBugs(t *testing.T) 
 				{Path: "internal/router/match.go", StartLine: 20, EndLine: 30, Note: "raw path"},
 				{Path: "internal/router/auth.go", StartLine: 12, EndLine: 18, Note: "cleaned path"},
 			},
+		},
+		{
+			ID: "cross-file-bug-dg", Kind: finding.KindSecurity, Severity: finding.SeverityError,
+			Path: "modules/caddyhttp/urlpatternmatcher.go", StartLine: 91, EndLine: 96,
+			Title:    "url_pattern matches raw RequestURI unlike MatchPath (explicit external phrase downgrade)",
+			Scenario: "Passes raw RequestURI instead of CleanPath; helper dependency source is not installed.",
+			Evidence: []finding.Ref{
+				{Path: "modules/caddyhttp/urlpatternmatcher.go", StartLine: 91, EndLine: 96, Note: "passes RequestURI"},
+				{Path: "modules/caddyhttp/matchers.go", StartLine: 714, EndLine: 722, Note: "MatchPathRE uses cleanPath"},
+			},
+		},
+		// Test-versus-code contradiction (source + *_test.go) must count as multi-file repo evidence
+		// and be blocked from BOTH Ground C deletion and external-dep downgrade.
+		{
+			ID: "test-vs-code-dg", Kind: finding.KindBug, Severity: finding.SeverityError,
+			Path: "internal/router/match.go", StartLine: 12, EndLine: 18,
+			Title:    "Implementation contradicts unit test expectation for path normalization",
+			Scenario: "Test asserts clean path while implementation returns raw path; helper dependency source is not installed.",
+			Evidence: []finding.Ref{
+				{Path: "internal/router/match.go", StartLine: 12, EndLine: 18, Note: "returns raw path"},
+				{Path: "internal/router/match_test.go", StartLine: 20, EndLine: 30, Note: "test asserts clean path"},
+			},
+		},
+		// Single-file repo bug containing an explicit external phrase without deterministic
+		// binary/vendored evidence must STILL be blocked from destructive Ground C deletion.
+		{
+			ID: "single-file-bug-rm", Kind: finding.KindBug, Severity: finding.SeverityError,
+			Path: "internal/cli/flags.go", StartLine: 40, EndLine: 45,
+			Title:    "Flag parser misreads separator after --",
+			Scenario: "Loop skips terminator check; downstream behavior cannot be verified locally.",
+			Evidence: []finding.Ref{{Path: "internal/cli/flags.go", StartLine: 40, EndLine: 45, Note: "misses --"}},
+		},
+		// Affirmative Chinese phrasing and middleware "not installed in" must NOT trigger external signal.
+		{
+			ID: "affirmative-zh-dg", Kind: finding.KindSecurity, Severity: finding.SeverityError,
+			Path: "internal/auth/verify.go", StartLine: 10, EndLine: 15,
+			Title:    "调用方忽略签名校验错误",
+			Scenario: "仓库内该包源码可核对，但调用方忽略了返回的错误；middleware is not installed in the router chain.",
+			Evidence: []finding.Ref{{Path: "internal/auth/verify.go", StartLine: 10, EndLine: 15, Note: "ignores err"}},
 		},
 		// Deterministic vendored path speculation -> still allowed to remove via Ground C.
 		{
@@ -937,12 +976,16 @@ func TestConservativeFilterHardGuardBlocksModelMislabeledRepoBugs(t *testing.T) 
 			{ID: "pkg-json-bug", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "External dependency not vendored"},
 			{ID: "go-mod-bug", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "External dependency not vendored"},
 			{ID: "generic-kw-bug", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "External dependency not vendored"},
-			{ID: "cross-file-bug", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "External dependency not vendored"},
+			{ID: "cross-file-bug-rm", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "External dependency not vendored"},
+			{ID: "cross-file-bug-dg", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "External dependency not vendored"},
+			{ID: "test-vs-code-dg", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "External dependency not vendored"},
+			{ID: "single-file-bug-rm", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "External dependency not vendored"},
+			{ID: "affirmative-zh-dg", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "External dependency not vendored"},
 			{ID: "vendored-spec", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "Pure external vendored library speculation."},
 			{ID: "inv-spec", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "Pure unseen external DSH 0.2.3 speculation."},
 		},
-		CommentIDs:             []string{"pr10-n4-rm", "pkg-json-bug", "generic-kw-bug", "cross-file-bug", "vendored-spec", "inv-spec"},
-		DowngradeToInvestigate: []string{"pr10-n4-dg", "go-mod-bug"},
+		CommentIDs:             []string{"pr10-n4-rm", "pkg-json-bug", "generic-kw-bug", "cross-file-bug-rm", "single-file-bug-rm", "vendored-spec", "inv-spec"},
+		DowngradeToInvestigate: []string{"pr10-n4-dg", "go-mod-bug", "cross-file-bug-dg", "test-vs-code-dg", "affirmative-zh-dg"},
 	}
 
 	kept, rep := applyConservativeFilterDecisionWithContext(findings, decision, nil, nil, true, nil)
@@ -965,7 +1008,11 @@ func TestConservativeFilterHardGuardBlocksModelMislabeledRepoBugs(t *testing.T) 
 		{"pkg-json-bug", finding.KindBug},
 		{"go-mod-bug", finding.KindBug},
 		{"generic-kw-bug", finding.KindSecurity},
-		{"cross-file-bug", finding.KindBug},
+		{"cross-file-bug-rm", finding.KindBug},
+		{"cross-file-bug-dg", finding.KindSecurity},
+		{"test-vs-code-dg", finding.KindBug},
+		{"single-file-bug-rm", finding.KindBug},
+		{"affirmative-zh-dg", finding.KindSecurity},
 	} {
 		got, ok := byID[wantKept.id]
 		if !ok {

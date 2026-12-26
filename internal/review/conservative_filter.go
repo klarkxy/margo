@@ -208,16 +208,15 @@ var repoManifestOrLockFileNames = map[string]bool{
 	"build.gradle.kts":  true,
 }
 
-// explicitExternalSpeculationPhrases matches unambiguous statements inside the
-// finding itself that a third-party/external dependency or binary asset is
-// absent, uninstalled, unreadable, or uninspectable locally. Generic words
-// like "dependency", "third-party", "binary asset", or model-generated filter
-// reasoning are intentionally excluded so repo-internal defects cannot bypass
-// the hard guard.
+// explicitExternalSpeculationPhrases matches unambiguous negative statements
+// inside the finding itself that a third-party/external dependency or binary
+// asset is absent, uninstalled, unreadable, or uninspectable locally. Generic
+// words ("dependency", "third-party", "binary asset"), affirmative statements,
+// and model-generated filter reasoning are intentionally excluded.
 var explicitExternalSpeculationPhrases = []string{
 	// English
 	"not vendored", "source is not installed", "dependency is not installed", "dependencies are not installed",
-	"package is not installed", "library is not installed", "not installed locally", "not installed in",
+	"package is not installed", "library is not installed", "not installed locally",
 	"absent from checkout", "not in checkout", "unbundled", "not available locally",
 	"cannot be inspected", "cannot be verified locally", "cannot verify locally",
 	"uninspected binary", "unreadable binary", "uninspected asset", "unreadable asset",
@@ -231,7 +230,7 @@ var explicitExternalSpeculationPhrases = []string{
 	"node_modules", "vendor/",
 	// Chinese
 	"未安装依赖", "依赖未安装", "包未安装", "未安装该依赖", "未安装第三方",
-	"不在仓库", "不在检出", "无对照制品", "无制品源码", "无源码可核对", "包源码可核对",
+	"不在仓库", "不在检出", "无对照制品", "无制品源码", "无源码可核对", "无法核对包源码",
 	"无法在本地核对", "无法在仓库内核实", "无法在仓库内验证", "仓库内无法验证", "仓库内无法核实",
 	"依赖内部", "依赖源码", "未检视的二进制", "不可读的二进制", "无法检视",
 	// Japanese
@@ -261,7 +260,7 @@ func isExternalDepOrAssetPath(raw string) bool {
 	return false
 }
 
-func isTestOrManifestPath(raw string) bool {
+func isRepoManifestOrLockPath(raw string) bool {
 	norm := strings.ToLower(normalizeEvidencePath(raw))
 	if norm == "" {
 		return true
@@ -270,20 +269,7 @@ func isTestOrManifestPath(raw string) bool {
 	if idx := strings.LastIndexByte(norm, '/'); idx >= 0 {
 		base = norm[idx+1:]
 	}
-	if repoManifestOrLockFileNames[base] {
-		return true
-	}
-	if strings.HasPrefix(norm, "test/") || strings.HasPrefix(norm, "tests/") ||
-		strings.Contains(norm, "/test/") || strings.Contains(norm, "/tests/") ||
-		strings.Contains(norm, "/__tests__/") {
-		return true
-	}
-	return strings.HasSuffix(base, "_test.go") ||
-		strings.Contains(base, ".test.") ||
-		strings.Contains(base, ".spec.") ||
-		strings.HasPrefix(base, "test_") ||
-		strings.HasSuffix(base, "_test.py") ||
-		strings.HasSuffix(base, "_test.rs")
+	return repoManifestOrLockFileNames[base]
 }
 
 func findingHasBinaryEvidence(findingID string, evidence *EvidenceVerificationReport) bool {
@@ -315,10 +301,10 @@ func hasDeterministicExternalDepOrAssetEvidence(f finding.Finding, evidence *Evi
 	return false
 }
 
-// hasCrossFileRepoSourceEvidence reports whether a finding cites at least two
-// distinct non-test, non-manifest, non-external repository source files whose
-// citations were not deterministically flagged missing/binary.
-func hasCrossFileRepoSourceEvidence(f finding.Finding, evidence *EvidenceVerificationReport) bool {
+// hasMultiFileRepoEvidence reports whether a finding cites at least two
+// distinct non-manifest, non-external repository files (including test-versus-
+// code pairs) whose citations were not deterministically flagged missing/binary.
+func hasMultiFileRepoEvidence(f finding.Finding, evidence *EvidenceVerificationReport) bool {
 	badPaths := map[string]bool{}
 	if evidence != nil && f.ID != "" {
 		for _, fc := range evidence.Findings {
@@ -337,7 +323,7 @@ func hasCrossFileRepoSourceEvidence(f finding.Finding, evidence *EvidenceVerific
 	files := map[string]bool{}
 	add := func(raw string) {
 		norm := strings.ToLower(normalizeEvidencePath(raw))
-		if norm == "" || badPaths[norm] || isExternalDepOrAssetPath(norm) || isTestOrManifestPath(norm) {
+		if norm == "" || badPaths[norm] || isExternalDepOrAssetPath(norm) || isRepoManifestOrLockPath(norm) {
 			return
 		}
 		files[norm] = true
@@ -349,15 +335,11 @@ func hasCrossFileRepoSourceEvidence(f finding.Finding, evidence *EvidenceVerific
 	return len(files) >= 2
 }
 
-// hasExternalDepOrAssetSignal reports whether the finding itself or its
-// deterministic evidence check references an external dependency/vendored path,
-// binary asset, or explicit local uninspectability of external dependency/asset
-// internals. Model-generated filter reasoning and repo-owned manifests are
-// excluded so mislabeled repo-internal defects cannot bypass the guard.
-func hasExternalDepOrAssetSignal(f finding.Finding, evidence *EvidenceVerificationReport) bool {
-	if hasDeterministicExternalDepOrAssetEvidence(f, evidence) {
-		return true
-	}
+// hasExplicitExternalSpeculationSignal reports whether the finding itself
+// states that external dependency internals or binary assets cannot be
+// inspected locally. Model-generated filter reasoning and repo-owned manifests
+// are excluded.
+func hasExplicitExternalSpeculationSignal(f finding.Finding) bool {
 	var b strings.Builder
 	b.WriteString(f.Title)
 	b.WriteByte('\n')
@@ -379,16 +361,28 @@ func externalDepActionBlocked(f finding.Finding, ground RemovalGround, entry Fil
 	if entry.RepoGroundedContradiction {
 		return true
 	}
-	if !hasExternalDepOrAssetSignal(f, evidence) {
+	hasDetExt := hasDeterministicExternalDepOrAssetEvidence(f, evidence)
+
+	// Destructive Ground C deletion on bug/security findings requires
+	// deterministic external/binary artifact evidence (EvidenceBinaryFile,
+	// node_modules/, vendor/, or binary/compiled asset extensions); natural-
+	// language phrases alone can never delete a bug/security finding.
+	if ground == GroundSpeculativeExternalDepOrAsset && f.Kind != finding.KindInvestigate {
+		return !hasDetExt
+	}
+
+	// Investigate Ground C removal and bug/security external-dep downgrade both
+	// require either deterministic external/binary evidence or an explicit
+	// uninspectability statement inside the finding itself.
+	if !hasDetExt && !hasExplicitExternalSpeculationSignal(f) {
 		return true
 	}
-	// Destructive Ground C removal on bug/security findings requires either
-	// deterministic external/binary artifact evidence or absence of cross-file
-	// repo-internal source evidence.
-	if ground == GroundSpeculativeExternalDepOrAsset &&
-		f.Kind != finding.KindInvestigate &&
-		!hasDeterministicExternalDepOrAssetEvidence(f, evidence) &&
-		hasCrossFileRepoSourceEvidence(f, evidence) {
+
+	// For bug/security downgrade_unverified_dependency_or_asset without
+	// deterministic external/binary evidence, also block when the finding cites
+	// multiple distinct repo files (including test-vs-code pairs) so mislabeled
+	// repo-grounded contradictions cannot silently disappear via downgrade.
+	if ground == GroundUnverifiedDependencyOrAsset && !hasDetExt && hasMultiFileRepoEvidence(f, evidence) {
 		return true
 	}
 	return false
