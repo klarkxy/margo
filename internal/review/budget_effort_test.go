@@ -149,6 +149,13 @@ func TestDiffScaleAdaptiveCapsAndIntensityScaling(t *testing.T) {
 	large := makeDiffInput(t, 12, 60)  // 12 files, 720 lines
 	xlarge := makeDiffInput(t, 30, 60) // 30 files, 1800 lines
 
+	for _, level := range []string{"", store.IntensityLight, store.IntensityMedium, store.IntensityHeavy} {
+		lo, hi := DirectionLimitRange(level)
+		if lo != reviewScaleBudgetFor(small, level).MaxDirections || hi != reviewScaleBudgetFor(xlarge, level).MaxDirections {
+			t.Fatalf("direction caps for %q: %d–%d", level, lo, hi)
+		}
+	}
+
 	bSmall := reviewScaleBudgetFor(small, "")
 	bMed := reviewScaleBudgetFor(medium, "")
 	bLarge := reviewScaleBudgetFor(large, "")

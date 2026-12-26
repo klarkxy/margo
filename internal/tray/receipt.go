@@ -1,0 +1,64 @@
+package tray
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/runner"
+)
+
+type postReceipt struct {
+	id, head, identity string
+	result             runner.PostResult
+	err                error
+}
+
+func reviewLink(target, ref string) bool {
+	u, err := url.Parse(target)
+	return err == nil && u.User == nil && u.Scheme == "https" && u.Host == "github.com" && strings.EqualFold(strings.Split(target, "#")[0], ref)
+}
+
+func (a *App) showReceipt(c *ui.Context, it PRItem) {
+	r, ok := a.prs.receipts[it.Key]
+	var id int64
+	var link string
+	if it.Draft != nil {
+		id, link = it.Draft.PostedReviewID, it.Draft.PostedHTMLURL
+		if it.Draft.PublishError != "" {
+			ui.Text(c, firstLine(it.Draft.PublishError)).FillWidth().TextColor(pal(c).Danger)
+		}
+		for _, w := range it.Draft.PublishWarnings {
+			muted(c, firstLine(w)).FillWidth()
+		}
+	}
+	if ok && r.identity == a.identity() && r.head == it.View.Head && (it.Draft == nil || it.Draft.ID == r.id) {
+		if r.result.ReviewID != 0 {
+			id, link = r.result.ReviewID, r.result.HTMLURL
+		}
+		if r.err != nil {
+			ui.Text(c, firstLine(errText(r.err))).FillWidth().TextColor(pal(c).Danger)
+		}
+		for _, w := range r.result.Warnings {
+			ui.Text(c, firstLine(w)).FillWidth().TextColor(pal(c).Warning)
+		}
+	}
+	if id == 0 {
+		return
+	}
+	label := fmt.Sprintf("%s #%d", a.T("pr.receipt"), id)
+	if a.OpenURL != nil && reviewLink(link, it.URL) {
+		if ui.Button(c, label).Clicked() {
+			a.toastErr(a.OpenURL(link))
+		}
+	} else {
+		muted(c, label).Selectable()
+	}
+}
+
+func init() {
+	register(map[string]msg{
+		"pr.receipt": {"发布回执", "Published review", "公開記録"},
+	})
+}

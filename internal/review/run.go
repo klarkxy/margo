@@ -214,6 +214,9 @@ func (opts Options) effectiveScaleBudget() reviewScaleBudget {
 }
 
 func (opts Options) stageEffort(explicit string, stage reviewStage) string {
+	if (stage == stageSurvey || stage == stagePlanner) && agent.EffortScopedCache(opts.Client, opts.Model) {
+		stage = stageReviewer
+	}
 	return resolveStageEffort(explicit, stage, opts.Intensity)
 }
 

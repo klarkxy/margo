@@ -1,0 +1,393 @@
+package tray
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+const (
+	refreshTimeout    = 15 * time.Second
+	inventoryMaxAge   = 30 * time.Second
+	authMaxAge        = 60 * time.Second
+	providersMaxAge   = 30 * time.Second
+	metricsMaxAge     = 15 * time.Second
+	metricsIdleMaxAge = 2 * time.Minute
+)
+
+// Snapshot is one immutable read of the service. Views never mutate it.
+type Snapshot struct {
+	generation uint64 // advances on reconnect, including between hidden frames
+	Online     bool
+	Err        error // why the service is unreachable, when offline
+	FetchedAt  time.Time
+
+	Status api.Status
+
+	PRs      []api.WorkbenchPull
+	PRsErr   error
+	PRsStale bool // the list belongs to an older discovery generation
+	Drafts   []store.DraftSummary
+	DraftErr error
+	Items    []PRItem // classified pull requests, newest activity first
+
+	Config       api.ConfigSnapshot
+	ConfigErr    error
+	ConfigLoaded bool
+	Effective    api.EffectiveConfig
+
+	Inventory       api.WatchInventory
+	InventoryErr    error
+	InventoryLoaded bool
+	inventoryAt     time.Time
+
+	Auth       api.GitHubAuthStatus
+	AuthErr    error
+	AuthLoaded bool
+	authAt     time.Time
+
+	Providers       []api.ProviderStatus
+	ProvidersErr    error
+	ProvidersLoaded bool
+	providersAt     time.Time
+
+	Metrics       api.Metrics
+	MetricsRange  string
+	MetricsErr    error
+	MetricsLoaded bool
+	metricsAt     time.Time
+
+	Perf       perf.Snapshot
+	PerfErr    error
+	PerfLoaded bool
+
+	Live       api.LiveSnapshot
+	LiveLoaded bool
+}
+
+// fetchHints tells the poller what the visible page needs.
+type fetchHints struct {
+	page         Page
+	metricsRange string
+	perf         bool
+	live         bool
+	githubGH     bool
+}
+
+// reloadFlags force a read on the next refresh, after an action changed it.
+type reloadFlags struct {
+	config, inventory, auth, providers, metrics bool
+}
+
+type traySummary struct {
+	online    bool
+	paused    bool
+	state     State
+	running   int
+	attention int
+	degraded  bool
+	readiness string
+}
+
+// requestReload marks data to read again and wakes the poller.
+func (a *App) requestReload(apply func(*reloadFlags)) {
+	a.mu.Lock()
+	apply(&a.reload)
+	a.mu.Unlock()
+	a.wake()
+}
+
+// setHints publishes what the current frame needs fetched. UI thread.
+func (a *App) setHints(apply func(*fetchHints)) {
+	a.mu.Lock()
+	apply(&a.hints)
+	a.mu.Unlock()
+}
+
+// Refresh reads the service once and publishes a new snapshot. It returns
+// the notification events found since the previous refresh.
+func (a *App) Refresh(ctx context.Context) ([]Event, error) {
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
+
+	a.mu.Lock()
+	visible := a.visible
+	hints := a.hints
+	reload := a.reload
+	a.reload = reloadFlags{}
+	a.mu.Unlock()
+
+	prev := a.last
+	if prev == nil {
+		prev = &Snapshot{}
+	}
+	next := *prev
+	now := time.Now()
+	next.FetchedAt = now
+
+	statusCtx, cancelStatus := context.WithTimeout(ctx, refreshTimeout)
+	status, err := a.client.Status(statusCtx)
+	cancelStatus()
+	if err != nil {
+		next.Online = false
+		next.Err = err
+		a.publish(&next)
+		return nil, err
+	}
+	next.Online, next.Err = true, nil
+	if !prev.Online {
+		next.generation++
+		reload = reloadFlags{config: true, inventory: true, auth: true, providers: true, metrics: true}
+	}
+	next.Status = status
+
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
+
+	var (
+		wg           sync.WaitGroup
+		prs          []api.WorkbenchPull
+		pullsVersion string
+		prsErr       error
+		drafts       []store.DraftSummary
+		draftsErr    error
+	)
+	wg.Go(func() { prs, pullsVersion, prsErr = a.client.Workbench(ctx) })
+	wg.Go(func() { drafts, draftsErr = a.client.Drafts(ctx) })
+
+	if visible || !prev.ConfigLoaded || reload.config {
+		wg.Go(func() {
+			cfg, err := a.client.Config(ctx)
+			next.ConfigErr = err
+			if err == nil {
+				changed := !prev.ConfigLoaded || cfg.Revision != prev.Config.Revision || cfg.ActiveRevision != prev.Config.ActiveRevision
+				next.Config, next.ConfigLoaded = cfg, true
+				if changed || reload.config {
+					if eff, err := a.client.ConfigEffective(ctx); err == nil {
+						next.Effective = eff
+					}
+				}
+			}
+		})
+	}
+	if visible && (reload.inventory || !prev.InventoryLoaded || now.Sub(prev.inventoryAt) > inventoryMaxAge ||
+		status.InventoryVersion != "" && status.InventoryVersion != prev.Inventory.InventoryVersion) {
+		wg.Go(func() {
+			inv, err := a.client.WatchRepos(ctx)
+			next.InventoryErr = err
+			next.inventoryAt = now
+			if err == nil {
+				next.Inventory, next.InventoryLoaded = inv, true
+			}
+		})
+	}
+	if visible && (reload.auth || !prev.AuthLoaded || prev.Auth.WebLogin.InProgress() || now.Sub(prev.authAt) > authMaxAge) {
+		wg.Go(func() {
+			auth, err := a.client.GitHubAuth(ctx, false, hints.githubGH)
+			next.AuthErr = err
+			next.authAt = now
+			if err == nil {
+				next.Auth, next.AuthLoaded = auth, true
+			}
+		})
+	}
+	if visible && (reload.providers || !prev.ProvidersLoaded || now.Sub(prev.providersAt) > providersMaxAge) {
+		wg.Go(func() {
+			providers, err := a.client.Providers(ctx)
+			next.ProvidersErr = err
+			next.providersAt = now
+			if err == nil {
+				next.Providers, next.ProvidersLoaded = providers, true
+			}
+		})
+	}
+	metricsAge := metricsIdleMaxAge
+	if hints.page == PageUsage {
+		metricsAge = metricsMaxAge
+	}
+	if visible && (reload.metrics || !prev.MetricsLoaded || prev.MetricsRange != hints.metricsRange || now.Sub(prev.metricsAt) > metricsAge) {
+		window := hints.metricsRange
+		wg.Go(func() {
+			var m api.Metrics
+			var err error
+			if window == "" {
+				m, err = a.client.Metrics(ctx)
+			} else {
+				m, err = a.client.MetricsRange(ctx, window)
+			}
+			next.MetricsErr = err
+			next.metricsAt = now
+			if err == nil {
+				next.Metrics, next.MetricsRange, next.MetricsLoaded = m, window, true
+			}
+		})
+	}
+	if visible && hints.perf {
+		wg.Go(func() {
+			p, err := a.client.Perf(ctx)
+			next.PerfErr = err
+			if err == nil {
+				next.Perf, next.PerfLoaded = p, true
+			}
+		})
+	}
+	if visible && hints.live {
+		wg.Go(func() {
+			if live, err := a.client.Live(ctx); err == nil {
+				next.Live, next.LiveLoaded = live, true
+			}
+		})
+	}
+	wg.Wait()
+
+	next.PRsErr, next.DraftErr = prsErr, draftsErr
+	if prsErr == nil {
+		next.PRs = prs
+		next.PRsStale = pullsVersion != "" && status.InventoryVersion != "" && pullsVersion != status.InventoryVersion
+	}
+	if draftsErr == nil {
+		next.Drafts = drafts
+	}
+	next.Items = inbox(next.PRs, next.Drafts)
+
+	var events []Event
+	if prsErr == nil && draftsErr == nil {
+		events = a.notify.observe(next.Items, next.Drafts)
+	}
+	a.publish(&next)
+	return events, nil
+}
+
+// publish stores the snapshot for the next refresh and hands it to the UI.
+func (a *App) publish(s *Snapshot) {
+	a.last = s
+	sum := summarize(s)
+	a.mu.Lock()
+	a.summary = sum
+	if s.Online {
+		a.lang = normalizeLanguage(fallback(a.uiLang, s.Status.Language))
+	}
+	apply := func() {
+		// A GET started before a completed save must not roll it back.
+		next := s
+		if !a.cfg.savedAt.IsZero() && s.FetchedAt.Before(a.cfg.savedAt) {
+			copy := *s
+			copy.Config = a.snap.Config
+			copy.ConfigLoaded = a.snap.ConfigLoaded
+			next = &copy
+		}
+		previousAccount := a.identity()
+		if next.generation != a.snap.generation || next.Config.Revision != a.snap.Config.Revision {
+			a.models.catalog = nil
+			a.models.provider.results = nil
+			a.models.provider.selected = ""
+			a.models.provider.testedModel = ""
+		}
+		a.snap = next
+		a.cfg.sync(next)
+		a.recoverModelList()
+		if login := a.identity(); previousAccount != login {
+			a.prs.history = historyPage{account: login}
+			a.prs.dialog = reviewDialog{}
+			a.prs.batch = batchView{}
+			a.prs.receipts = nil
+			a.prs.exclusions = nil
+			a.prs.target = ""
+			a.prs.detail = nil
+		}
+	}
+	// A hidden window may not draw a frame for days. Keep the most recent
+	// snapshot, preserving the order of any queued actions and navigation.
+	if a.lastWasSnapshot {
+		a.pending[len(a.pending)-1] = apply
+	} else {
+		a.pending = append(a.pending, apply)
+	}
+	a.lastWasSnapshot = true
+	a.mu.Unlock()
+	a.requestRedraw()
+}
+
+func summarize(s *Snapshot) traySummary {
+	sum := traySummary{online: s.Online, paused: s.Status.Paused, running: s.Status.Running}
+	if !s.Online {
+		sum.state = StateOffline
+		return sum
+	}
+	sum.readiness = s.Status.Readiness
+	if h := s.Status.Health; h != nil && h.Readiness != "" {
+		sum.readiness = h.Readiness
+	}
+	for _, it := range s.Items {
+		if it.Attention != attnNone {
+			sum.attention++
+		}
+	}
+	sum.degraded = s.PRsErr != nil || s.DraftErr != nil || s.ConfigErr != nil
+	switch {
+	case sum.readiness == api.DaemonRecoveryFailed:
+		sum.state = StateError
+	case sum.readiness != "" && sum.readiness != api.DaemonReady:
+		sum.state = StateOffline
+	case sum.attention > 0:
+		sum.state = StatePending
+	case sum.running > 0:
+		sum.state = StateBusy
+	default:
+		sum.state = StateIdle
+	}
+	return sum
+}
+
+func normalizeLanguage(lang string) string {
+	lang = strings.ToLower(strings.TrimSpace(lang))
+	switch {
+	case strings.HasPrefix(lang, "en"):
+		return "en"
+	case strings.HasPrefix(lang, "ja"):
+		return "ja"
+	default:
+		return "zh"
+	}
+}
+
+// TrayState is the state the tray icon shows. Safe from any goroutine.
+func (a *App) TrayState() State {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.summary.state
+}
+
+// Tooltip is the tray icon's tooltip. Safe from any goroutine.
+func (a *App) Tooltip() string {
+	a.mu.Lock()
+	sum, lang := a.summary, a.lang
+	starting, failed := a.starting, a.startErr
+	a.mu.Unlock()
+	if !sum.online {
+		switch {
+		case starting:
+			return "Margo: " + tr(lang, "service.starting")
+		case failed:
+			return "Margo: " + tr(lang, "service.startFailed")
+		}
+		return "Margo: " + tr(lang, "service.offline")
+	}
+	lines := []string{"Margo"}
+	if sum.paused {
+		lines[0] += " · " + tr(lang, "service.paused")
+	}
+	lines = append(lines, trf(lang, "tray.counts", sum.running, sum.attention))
+	if sum.readiness == api.DaemonRecoveryFailed {
+		lines = append(lines, tr(lang, "service.recoveryFailed"))
+	}
+	if sum.degraded {
+		lines = append(lines, tr(lang, "service.degraded"))
+	}
+	return strings.Join(lines, "\n")
+}

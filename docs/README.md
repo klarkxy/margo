@@ -21,7 +21,7 @@ Model pools, declarative routing, repository overrides, concurrency and budgets,
 ### Entry Points
 
 - `cmd/margo` — primary CLI and background daemon (`review`, `pr`, `drafts`, `post`, `discard`, `serve`, `jobs`, `providers`, `models`, `pools`, `repos`, `github`, `config`, `doctor`).
-- `cmd/margo-tray` — optional desktop monitoring dashboard and tray UI; communicates with `margo serve` strictly over the local HTTP API (`internal/api`).
+- `cmd/margo-tray` — optional desktop PR inbox, repository rules, usage and settings. It communicates with `margo serve` through the local HTTP API (`internal/api`). See [desktop behavior and checks](desktop-workbench.md).
 - `cmd/margo-eval` — evaluation harness (`run`, `aacr`, `compare`); never writes to GitHub (`run` clones/fetches case repositories into the local cache on cold cache).
 
 ### Review Pipeline (`internal/review`, `internal/agent`, `internal/tools`)
@@ -56,6 +56,7 @@ To run an offline evaluation case: `go run ./cmd/margo-eval run eval/cases/CASE.
 
 ## Evaluation & Acceptance Records
 
+- [Code Review Benchmark](benchmarks.md) — Margo, Codex, Pi and Doro on 20 public pull requests, with fixed budgets and a separate Margo retry analysis.
 - [Offline Evaluation & Experiment Switches](../eval/EXPERIMENTS.md) — paired A/B evaluation workflow (`--conservative-filter`, `--reasoning-first`, `--search-checkpoint`) and decision criteria.
 - [GitHub Recovery & PR Scheduling Acceptance (G01-G12)](github-recovery-acceptance.md) — PR lifecycle state machine, backoff curves, restart recovery, and offline lifecycle verification.
 - [Repository Settings Acceptance (R01-R11)](repo-settings-acceptance.md) — tray repository discovery, auto-review scope, external repository walkthrough, and regression commands.

@@ -44,6 +44,18 @@ func newAcceptanceWatcher(client *gh.Client, base, head string) *acceptanceWatch
 
 func (w *acceptanceWatcher) GitHub() *gh.Client { return w.client }
 
+// Run publishes readiness before starting its first asynchronous poll. That
+// poll rebuilds the discovery inventory, so wait for it to be recorded before
+// the next actor call installs the fixture's explicit access and starts replies.
+func (w *acceptanceWatcher) waitForInitialPoll(t *testing.T) {
+	t.Helper()
+	select {
+	case <-w.recorded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial discovery poll was not processed")
+	}
+}
+
 func (w *acceptanceWatcher) Poll(_ context.Context, _ store.Config, _ map[string]bool) (watch.Result, error) {
 	return watch.Result{
 		Me:      "me",
@@ -514,9 +526,7 @@ func TestFollowupAcceptanceMultiBotRestart(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		go func() { _ = e.Run(ctx) }()
-		waitUntil(t, 5*time.Second, "engine ready", func() bool {
-			return e.Snapshot().Readiness == "ready"
-		})
+		w.waitForInitialPoll(t)
 		if err := e.call(t.Context(), func() error {
 			e.me = "me"
 			e.discovery.inventory = WatchInventory{
@@ -955,10 +965,11 @@ func TestFollowupAcceptanceFourScenariosMetrics(t *testing.T) {
 		if _, err := ghClient.CurrentUser(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		w := newAcceptanceWatcher(ghClient, repo.base, repo.head)
 		e, err := New(Options{
 			Store:      st,
 			Book:       book,
-			Watcher:    newAcceptanceWatcher(ghClient, repo.base, repo.head),
+			Watcher:    w,
 			Executor:   &RunnerExecutor{Book: book, GitHub: ghClient, Pool: review.NewWorkerPool(2), Checkpoints: review.NewCheckpointStore(t.TempDir()), Logf: t.Logf},
 			Publisher:  &RunnerPublisher{Book: book, GitHub: ghClient, LoadForPost: func() (store.Config, error) { return cfg, nil }, Logf: t.Logf},
 			Clock:      clock,
@@ -975,7 +986,7 @@ func TestFollowupAcceptanceFourScenariosMetrics(t *testing.T) {
 			<-e.loopDone
 			cancel()
 		}()
-		waitUntil(t, 5*time.Second, name+" engine ready", func() bool { return e.Snapshot().Readiness == "ready" })
+		w.waitForInitialPoll(t)
 
 		k := state.NewPRKey("o", "r", 7)
 		if err := e.call(t.Context(), func() error {

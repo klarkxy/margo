@@ -58,6 +58,7 @@ type RepoMetrics struct {
 }
 
 type Metrics struct {
+	Trend             []MetricBucket       `json:"trend,omitempty"`
 	Range             string               `json:"range,omitempty"`
 	RangeSince        *time.Time           `json:"range_since,omitempty"`
 	RangeUntil        *time.Time           `json:"range_until,omitempty"`
@@ -241,6 +242,7 @@ func buildMetricsForWindow(attempts []engine.AttemptView, snap *engine.Snapshot,
 	attempts = filterAttemptsInWindow(attempts, since, until)
 	m := Metrics{
 		Range:  rangeName,
+		Trend:  metricTrend(attempts, since, until),
 		Doctor: make([]store.DoctorResult, len(doctor)),
 	}
 	if !since.IsZero() {

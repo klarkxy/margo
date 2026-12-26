@@ -30,6 +30,13 @@ type Streamer interface {
 	Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error]
 }
 
+// EffortScopedCache reports whether this provider partitions cache entries
+// by reasoning effort. Other streamers keep the ordinary stage policy.
+func EffortScopedCache(client Streamer, model string) bool {
+	c, ok := client.(interface{ EffortScopedCache(string) bool })
+	return ok && c.EffortScopedCache(model)
+}
+
 type RunConfig struct {
 	Model                     string
 	CheckpointModel           string
@@ -249,7 +256,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			turnToolChoice = llm.ToolChoiceNone
 		}
 		if contextFuseActive {
-			turnEffort = ""
+			// The output cap still bounds the final response. Preserve any
+			// effort reduction from stream-drop recovery.
+			if !EffortScopedCache(client, cfg.Model) {
+				turnEffort = ""
+			}
 			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)
 		}
 		req := llm.Request{
@@ -505,7 +516,12 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			reminderOverhead := EstimateTextTokens(limitReminderText)
 			saved := 0
 			if need := estNextTokens + reminderOverhead + 64 - maxIn; need > 0 {
-				saved = trimToolResultsForWrapUp(messages, frozenEnd, need)
+				// Prefer trimming new output over rewriting tokens already
+				// cached by the previous request. Keep every call paired.
+				saved = trimToolResultsForWrapUp(messages, max(frozenEnd, reqMsgCount), need)
+				if saved < need {
+					saved += trimToolResultsForWrapUp(messages[:reqMsgCount], frozenEnd, need-saved)
+				}
 			}
 			hardInputCap := win - wrapUpMaxTokens(win) - 32
 			if remaining := estNextTokens - saved + reminderOverhead - hardInputCap; remaining > 0 {
