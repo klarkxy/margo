@@ -430,7 +430,7 @@ func (h *LiveWorkerHandle) OnAgentEvent(ev agent.LiveEvent) {
 			IsError:     ev.IsError,
 			Text:        ev.Error,
 		})
-	case agent.LiveEventTurnDone:
+	case agent.LiveEventTurnDone, agent.LiveEventFailedUsage:
 		if ev.Usage != nil {
 			if rec.meta.Usage == nil {
 				u := *ev.Usage
@@ -439,6 +439,9 @@ func (h *LiveWorkerHandle) OnAgentEvent(ev agent.LiveEvent) {
 				rec.meta.Usage.Add(*ev.Usage)
 			}
 			metaChanged = true
+		}
+		if ev.Kind == agent.LiveEventFailedUsage {
+			break
 		}
 		rec.addEntryLocked(LiveStreamEntry{
 			At:   now,

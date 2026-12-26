@@ -373,7 +373,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	var openCalls chatToolStream
 	finishReason := ""
 	finished := false
-	var sent Usage
+	var usage chatUsageAccumulator
 	return iterateSSE(ctx, resp, idle, func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
 		if msg.Event == "error" && (msg.Data == "" || msg.Data == "[DONE]") {
 			yield(Event{}, chatStreamError(msg.Data, apiKey(c.Provider)))
@@ -425,8 +425,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 		// Even a failed request can carry a final usage record. Report it
 		// before the terminal error and never emit choices from that record.
 		if chunk.Usage != nil {
-			if delta := chunk.Usage.delta(sent); delta != (Usage{}) {
-				sent.Add(delta)
+			if delta := usage.add(*chunk.Usage); delta != (Usage{}) {
 				if !yield(Event{Kind: EventUsage, Usage: &delta}, nil) {
 					return false
 				}
@@ -569,20 +568,34 @@ func (u chatUsage) normalized() Usage {
 	return Usage{UncachedInput: miss, CacheRead: hit, Output: u.CompletionTokens, Reasoning: u.CompletionTokensDetails.ReasoningTokens}
 }
 
-// A chat usage record describes the whole request. Some gateways forward
-// partial or repeated totals before the final chunk, including on failure.
-// Late cache details reclassify already reported input without changing
-// its total (so UncachedInput in this delta may be negative).
-func (u chatUsage) delta(sent Usage) Usage {
-	current := u.normalized()
-	input := max(sent.UncachedInput+sent.CacheRead, current.UncachedInput+current.CacheRead)
-	hit := max(sent.CacheRead, current.CacheRead)
-	return Usage{
-		UncachedInput: input - hit - sent.UncachedInput,
-		CacheRead:     hit - sent.CacheRead,
-		Output:        max(0, current.Output-sent.Output),
-		Reasoning:     max(0, current.Reasoning-sent.Reasoning),
+// Chat usage records are cumulative but may contain only some counters.
+// Merge the native hit and miss counters independently. An explicitly
+// reported cached_tokens (including zero) takes precedence on later frames.
+type chatUsageAccumulator struct {
+	totals chatUsage
+	sent   Usage
+}
+
+func (a *chatUsageAccumulator) add(u chatUsage) Usage {
+	t := &a.totals
+	t.PromptTokens = max(t.PromptTokens, u.PromptTokens)
+	t.PromptCacheHitTokens = max(t.PromptCacheHitTokens, u.PromptCacheHitTokens)
+	t.PromptCacheMissTokens = max(t.PromptCacheMissTokens, u.PromptCacheMissTokens)
+	if u.PromptTokensDetails.CachedTokens != nil {
+		t.PromptTokensDetails = u.PromptTokensDetails
 	}
+	t.CompletionTokens = max(t.CompletionTokens, u.CompletionTokens)
+	t.CompletionTokensDetails.ReasoningTokens = max(t.CompletionTokensDetails.ReasoningTokens, u.CompletionTokensDetails.ReasoningTokens)
+	current := t.normalized()
+	// Either input counter can decrease as the provider refines the split.
+	delta := Usage{
+		UncachedInput: current.UncachedInput - a.sent.UncachedInput,
+		CacheRead:     current.CacheRead - a.sent.CacheRead,
+		Output:        current.Output - a.sent.Output,
+		Reasoning:     current.Reasoning - a.sent.Reasoning,
+	}
+	a.sent = current
+	return delta
 }
 
 // A gateway may report an upstream error after the HTTP 200 headers, even
@@ -593,5 +606,5 @@ func chatStreamError(data, key string) *StreamError {
 	if nested, ok := fields["error"].(map[string]any); ok {
 		fields = nested
 	}
-	return newStreamError("openai chat stream error", stringField(fields, "type"), codeField(fields, "code"), SanitizeErrorBodyWithSecrets(data, key), key)
+	return newStreamError("openai chat stream error", stringField(fields, "type"), codeField(fields, "code"), SanitizeErrorBodyWithSecrets(data, key), key, data)
 }

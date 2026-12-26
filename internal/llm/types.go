@@ -159,6 +159,7 @@ type HTTPError struct {
 	responsesReasoningRejected  bool
 	anthropicThinkingRejected   bool
 	quotaExhausted              bool
+	longUsageWindow             bool
 }
 
 func (e *HTTPError) Error() string {

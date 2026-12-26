@@ -390,40 +390,17 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 		}
 		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		httpErr := &HTTPError{
-			StatusCode: resp.StatusCode,
-			Body:       SanitizeErrorBodyWithSecrets(string(body), apiKey(provider)),
-		}
-		setRetryAfter(httpErr, resp.Header, time.Now())
-		return nil, fmt.Errorf("list models: %w", httpErr)
-	}
-	var payload struct {
-		Data []MagpieModel `json:"data"`
-	}
-	const maxModelsResponseBytes = 8 << 20
-	lr := &io.LimitedReader{R: resp.Body, N: maxModelsResponseBytes + 1}
-	if err := json.NewDecoder(lr).Decode(&payload); err != nil {
-		if lr.N <= 0 {
-			return nil, fmt.Errorf("list models: response exceeded %d bytes limit", maxModelsResponseBytes)
-		}
-		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || child.Err() == context.DeadlineExceeded) {
-			return nil, &TransportError{Err: listModelsTimeoutError{timeout}}
-		}
-		if isTransientTransportError(err) || (ctx.Err() == nil && errors.Is(err, io.ErrUnexpectedEOF)) {
-			return nil, &TransportError{Err: err}
-		}
+	models, err := readModelCatalog[MagpieModel](ctx, child, resp, provider, timeout)
+	if err != nil {
 		return nil, err
 	}
-	out := payload.Data[:0]
-	for _, m := range payload.Data {
+	out := models[:0]
+	for _, m := range models {
 		if m.ToolCall {
 			out = append(out, m)
 		}
 	}
-	clear(payload.Data[len(out):])
+	clear(models[len(out):])
 	return out, nil
 }
 

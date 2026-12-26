@@ -367,6 +367,43 @@ func listRemoteProviderModels(ctx context.Context, provider Provider) ([]Provide
 	return fetchRemoteProviderModels(ctx, provider, listProviderModelsTimeout)
 }
 
+// An HTTP 200 with a missing or null data field is not an empty catalog.
+// Never let an error envelope seed the successful model-list cache.
+func readModelCatalog[T any](ctx, child context.Context, resp *http.Response, provider Provider, timeout time.Duration) ([]T, error) {
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		received := time.Now()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, fmt.Errorf("list models: %w", newProviderHTTPError(resp.StatusCode, resp.Header, received, string(body), apiKey(provider)))
+	}
+	var payload struct {
+		Data  []T             `json:"data"`
+		Error json.RawMessage `json:"error"`
+	}
+	const maxModelsResponseBytes = 8 << 20
+	lr := &io.LimitedReader{R: resp.Body, N: maxModelsResponseBytes + 1}
+	dec := json.NewDecoder(lr)
+	if err := dec.Decode(&payload); err != nil {
+		if lr.N <= 0 {
+			return nil, fmt.Errorf("list models: response exceeded %d bytes limit", maxModelsResponseBytes)
+		}
+		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || child.Err() == context.DeadlineExceeded) {
+			return nil, &TransportError{Err: listModelsTimeoutError{timeout}}
+		}
+		if isTransientTransportError(err) || (ctx.Err() == nil && errors.Is(err, io.ErrUnexpectedEOF)) {
+			return nil, &TransportError{Err: err}
+		}
+		return nil, err
+	}
+	if dec.InputOffset() > maxModelsResponseBytes {
+		return nil, fmt.Errorf("list models: response exceeded %d bytes limit", maxModelsResponseBytes)
+	}
+	if payload.Data == nil || len(payload.Error) > 0 && string(payload.Error) != "null" {
+		return nil, errors.New("list models: invalid catalog response")
+	}
+	return payload.Data, nil
+}
+
 func fetchRemoteProviderModels(ctx context.Context, provider Provider, timeout time.Duration) ([]ProviderModel, error) {
 	if err := validateProviderCredentials(provider); err != nil {
 		return nil, err
@@ -400,35 +437,12 @@ func fetchRemoteProviderModels(ctx context.Context, provider Provider, timeout t
 		}
 		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		httpErr := &HTTPError{
-			StatusCode: resp.StatusCode,
-			Body:       SanitizeErrorBodyWithSecrets(string(body), apiKey(provider)),
-		}
-		setRetryAfter(httpErr, resp.Header, time.Now())
-		return nil, fmt.Errorf("list models: %w", httpErr)
-	}
-	var payload struct {
-		Data []rawProviderModel `json:"data"`
-	}
-	const maxModelsResponseBytes = 8 << 20
-	lr := &io.LimitedReader{R: resp.Body, N: maxModelsResponseBytes + 1}
-	if err := json.NewDecoder(lr).Decode(&payload); err != nil {
-		if lr.N <= 0 {
-			return nil, fmt.Errorf("list models: response exceeded %d bytes limit", maxModelsResponseBytes)
-		}
-		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || child.Err() == context.DeadlineExceeded) {
-			return nil, &TransportError{Err: listModelsTimeoutError{timeout}}
-		}
-		if isTransientTransportError(err) || (ctx.Err() == nil && errors.Is(err, io.ErrUnexpectedEOF)) {
-			return nil, &TransportError{Err: err}
-		}
+	models, err := readModelCatalog[rawProviderModel](ctx, child, resp, provider, timeout)
+	if err != nil {
 		return nil, err
 	}
-	out := make([]ProviderModel, len(payload.Data))
-	for i, item := range payload.Data {
+	out := make([]ProviderModel, len(models))
+	for i, item := range models {
 		out[i] = item.toProviderModel()
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })

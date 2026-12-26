@@ -24,7 +24,7 @@ func TestStreamEndpointSignalsMatchRetryAndFailover(t *testing.T) {
 		{"context_length_exceeded", "invalid_request_error", 0, false, false},
 		{"content_policy_violation", "permission_error", 0, false, false},
 	} {
-		err := newStreamError("provider stream error", tc.typ, tc.code, "upstream rejection", "")
+		err := newStreamError("provider stream error", tc.typ, tc.code, "upstream rejection", "", "upstream rejection")
 		var status *HTTPError
 		if errors.As(err, &status) != (tc.status != 0) || status != nil && (status.StatusCode != tc.status || status.IsQuotaExhausted() != tc.quota) ||
 			IsTransientError(err) != tc.retry || IsFailoverEligibleError(err) != (tc.status != 0) || err.Error() != "provider stream error: upstream rejection" {
@@ -63,7 +63,7 @@ func TestUsageWindowRetryAfter(t *testing.T) {
 				body = string(b)
 			}
 			e := &HTTPError{StatusCode: tc.status, Body: SanitizeErrorBody(body)}
-			setRetryAfter(e, http.Header{"Retry-After": {tc.header}}, now)
+			e.setLimits(http.Header{"Retry-After": {tc.header}}, now, body)
 			wantAt := time.Time{}
 			if tc.want > 0 {
 				wantAt = now.Add(tc.want)

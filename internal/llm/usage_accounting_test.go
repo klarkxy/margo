@@ -106,6 +106,50 @@ func TestAnthropicMessageStartNestedAndFlatUsage(t *testing.T) {
 	}
 }
 
+func TestChatUsageMergesPartialCountersBeforeNormalization(t *testing.T) {
+	const hit = `"prompt_cache_hit_tokens":80`
+	const miss = `"prompt_cache_miss_tokens":20`
+	const total = `"prompt_tokens":100`
+	const corrected = `"prompt_tokens_details":{"cached_tokens":60}`
+	const zero = `"prompt_tokens_details":{"cached_tokens":0}`
+	for _, tc := range []struct {
+		name             string
+		records          []string
+		cached, uncached int
+	}{
+		{"native split", []string{hit, miss, hit}, 80, 20},
+		{"reverse split", []string{miss, hit, miss}, 80, 20},
+		{"detail replaces native", []string{total, hit, corrected, hit}, 60, 40},
+		{"explicit zero", []string{hit, zero, total, hit}, 0, 100},
+		{"detail wins before total", []string{corrected, hit, miss, total}, 60, 40},
+		{"late total caps provisional hit", []string{`"prompt_cache_hit_tokens":110`, total}, 100, 0},
+		{"late detail correction", []string{total, corrected, zero}, 0, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for _, record := range tc.records {
+					writeSSE(w, `{"usage":{`+record+`}}`)
+				}
+				writeSSE(w, "[DONE]")
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: server.URL}}
+			var got Usage
+			for _, ev := range collectEvents(t, client, Request{Model: "m"}) {
+				if ev.Kind == EventUsage {
+					got.Add(*ev.Usage)
+					if got.UncachedInput < 0 || got.CacheRead < 0 {
+						t.Fatalf("negative intermediate total: %+v", got)
+					}
+				}
+			}
+			if got.CacheRead != tc.cached || got.UncachedInput != tc.uncached {
+				t.Fatalf("got %+v, want cached=%d uncached=%d", got, tc.cached, tc.uncached)
+			}
+		})
+	}
+}
+
 func TestChatUsageCountsEachRequestOnce(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeSSE(w, `{"choices":[{"delta":{"content":"ok"}}],"usage":{"prompt_tokens":50,"completion_tokens":2}}`)

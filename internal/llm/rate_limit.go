@@ -8,10 +8,39 @@ import (
 	"time"
 )
 
+// Keep bounded upstream text local to classification. Errors and logs carry
+// only the sanitized diagnostic and typed limits.
+func newProviderHTTPError(status int, header http.Header, received time.Time, raw, key string) *HTTPError {
+	e := &HTTPError{StatusCode: status, Body: SanitizeErrorBodyWithSecrets(raw, key)}
+	e.setLimits(header, received, raw)
+	return e
+}
+
+func (e *HTTPError) setLimits(header http.Header, received time.Time, raw string) {
+	if e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusPaymentRequired {
+		if summary, ok := extractJSONErrorSummary(strings.TrimSpace(raw)); ok {
+			raw = summary
+		}
+		e.quotaExhausted = e.quotaExhausted || isQuotaExhaustedBody(raw)
+		e.longUsageWindow = longUsageWindow(raw)
+	}
+	if !e.Retryable() {
+		return
+	}
+	delay := parseRetryAfter(header, received)
+	if delay == 0 && e.StatusCode == http.StatusTooManyRequests {
+		delay = usageResetDelay(raw, received)
+	}
+	if delay > 0 {
+		e.RetryAfter = delay
+		e.RetryAfterAt = received.Add(delay)
+	}
+}
+
 // After sending HTTP 200, gateways can still deliver an error in the stream.
 // Map only structured, endpoint-wide signals. Request validation and policy
 // errors keep their original classification.
-func newStreamError(prefix, typ, code, summary, key string) *StreamError {
+func newStreamError(prefix, typ, code, summary, key, raw string) *StreamError {
 	e := &StreamError{Prefix: prefix, Type: SanitizeErrorTextWithSecrets(typ, key), Code: SanitizeErrorTextWithSecrets(code, key), Summary: summary}
 	status := 0
 	billing := isQuotaExhaustedCode(e.Code) || isQuotaExhaustedCode(e.Type)
@@ -38,7 +67,7 @@ func newStreamError(prefix, typ, code, summary, key string) *StreamError {
 	}
 	if status != 0 {
 		e.status = &HTTPError{StatusCode: status, Body: summary, quotaExhausted: billing}
-		setRetryAfter(e.status, nil, time.Now())
+		e.status.setLimits(nil, time.Now(), raw)
 	}
 	return e
 }
@@ -75,6 +104,10 @@ func (e *HTTPError) UsageWindowLimited() bool {
 	if e == nil || e.StatusCode != http.StatusTooManyRequests || e.RetryAfter > 0 {
 		return false
 	}
-	body := strings.ToLower(e.Body)
+	return e.longUsageWindow || longUsageWindow(e.Body)
+}
+
+func longUsageWindow(raw string) bool {
+	body := strings.ToLower(raw)
 	return strings.Contains(body, "-hour usage limit") && strings.Contains(body, "-hour window ends")
 }

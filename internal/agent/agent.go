@@ -272,6 +272,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		var onStreamEvent func(llm.Event)
 		var onStreamRetry func(error, retryInfo)
+		var onFailedUsage func(llm.Usage)
 		releaseFirstResp := func() {
 			if cfg.OnFirstResponse != nil {
 				fn := cfg.OnFirstResponse
@@ -282,6 +283,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if cfg.OnLiveEvent != nil || cfg.OnFirstResponse != nil || cfg.Logger != nil {
 			currentTurn := turn
 			if cfg.OnLiveEvent != nil {
+				onFailedUsage = func(u llm.Usage) {
+					cfg.OnLiveEvent(LiveEvent{Kind: LiveEventFailedUsage, Turn: currentTurn, Usage: &u})
+				}
 				onStreamEvent = func(ev llm.Event) {
 					switch ev.Kind {
 					case llm.EventReasoningDelta:
@@ -321,6 +325,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		reqMsgCount := len(req.Messages)
 		reply, retryUsage, err := callWithRetries(ctx, client, req, streamOptions{
 			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
+			failedUsage: onFailedUsage,
 		})
 		deltaUsage.Add(retryUsage)
 		if elapsed := time.Since(reqStart); elapsed > slowest {
@@ -768,12 +773,16 @@ func retryDelayFor(err error, retryNum int) (time.Duration, bool) {
 	}
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) {
-		if httpErr.RetryAfter > 0 {
-			if httpErr.RetryAfter > retryMaxDelay {
+		if httpErr.RetryAfter > 0 || !httpErr.RetryAfterAt.IsZero() {
+			delay := httpErr.RetryAfter
+			if !httpErr.RetryAfterAt.IsZero() {
+				delay = max(0, time.Until(httpErr.RetryAfterAt))
+			}
+			if delay > retryMaxDelay {
 				return 0, false
 			}
-			extra := min(httpErr.RetryAfter/4, 2*time.Second)
-			return min(httpErr.RetryAfter+retryJitter(extra), retryMaxDelay), true
+			extra := min(delay/4, 2*time.Second)
+			return min(delay+retryJitter(extra), retryMaxDelay), true
 		}
 		if httpErr.StatusCode == http.StatusTooManyRequests {
 			if httpErr.UsageWindowLimited() {
@@ -792,6 +801,7 @@ type streamOptions struct {
 	first       func()
 	event       func(llm.Event)
 	retry       func(error, retryInfo)
+	failedUsage func(llm.Usage)
 }
 
 func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts streamOptions) (streamReply, llm.Usage, error) {
@@ -809,6 +819,11 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 			return reply, failedUsage, nil
 		}
 		failedUsage.Add(reply.usage)
+		// A failed request can still be billed. Publish it once, without
+		// treating the failed response as a completed turn or a cache probe.
+		if opts.failedUsage != nil && reply.usage != (llm.Usage{}) {
+			opts.failedUsage(reply.usage)
+		}
 		info.elapsed = time.Since(info.start)
 		failedTime += info.elapsed
 		last = err

@@ -19,6 +19,7 @@ const (
 	LiveEventToolStart      LiveEventKind = "tool_start"
 	LiveEventToolDone       LiveEventKind = "tool_done"
 	LiveEventTurnDone       LiveEventKind = "turn_done"
+	LiveEventFailedUsage    LiveEventKind = "failed_attempt_usage"
 )
 
 type LiveEvent struct {

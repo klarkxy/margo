@@ -234,7 +234,7 @@ func wrapLiveEventWithBudget(next func(agent.LiveEvent), tracker *softBudgetTrac
 		if next != nil {
 			next(ev)
 		}
-		if ev.Kind == agent.LiveEventTurnDone && ev.Usage != nil {
+		if (ev.Kind == agent.LiveEventTurnDone || ev.Kind == agent.LiveEventFailedUsage) && ev.Usage != nil {
 			tracker.AddUsage(*ev.Usage)
 		}
 	}

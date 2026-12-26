@@ -253,11 +253,7 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		e := &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBodyWithSecrets(string(b), apiKey(c.Provider))}
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusPaymentRequired {
-			e.quotaExhausted = isQuotaExhaustedBody(string(b))
-		}
-		setRetryAfter(e, resp.Header, received)
+		e := newProviderHTTPError(resp.StatusCode, resp.Header, received, string(b), apiKey(c.Provider))
 		if resp.StatusCode == 400 || resp.StatusCode == 422 {
 			lowerBody := strings.ToLower(e.Body)
 			switch protocol {
@@ -278,20 +274,6 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 	}
 	resp.Body = &streamBody{ReadCloser: resp.Body, cancel: cancel}
 	return resp, nil
-}
-
-func setRetryAfter(e *HTTPError, header http.Header, now time.Time) {
-	if e == nil || !e.Retryable() {
-		return
-	}
-	d := parseRetryAfter(header, now)
-	if d == 0 && e.StatusCode == http.StatusTooManyRequests {
-		d = usageResetDelay(e.Body, now)
-	}
-	if d > 0 {
-		e.RetryAfter = d
-		e.RetryAfterAt = now.Add(d)
-	}
 }
 
 func parseRetryAfter(header http.Header, now time.Time) time.Duration {

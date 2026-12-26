@@ -86,6 +86,23 @@ func TestRunAccumulatesUsageAcrossStreamRetries(t *testing.T) {
 	})
 }
 
+func TestRetryDelayUsesRemainingTime(t *testing.T) {
+	prev := retryJitter
+	t.Cleanup(func() { retryJitter = prev })
+	retryJitter = func(time.Duration) time.Duration { return 0 }
+	for _, d := range []time.Duration{30 * time.Second, 65 * time.Second} {
+		now := time.Now()
+		e := &llm.HTTPError{StatusCode: 429, RetryAfter: d, RetryAfterAt: now.Add(5 * time.Second)}
+		if delay, ok := retryDelayFor(e, 1); !ok || delay > 5*time.Second || delay < 5*time.Second-time.Since(now) {
+			t.Errorf("ignored elapsed body read, delay=%v retry=%t", delay, ok)
+		}
+		e.RetryAfterAt = now.Add(-time.Second)
+		if delay, ok := retryDelayFor(e, 1); !ok || delay != 0 {
+			t.Errorf("expired retry should proceed immediately, delay=%v retry=%t", delay, ok)
+		}
+	}
+}
+
 func TestRetryDelayForRateLimitsAndJitter(t *testing.T) {
 	origBase, origRL, origMax, origJitter := retryBaseDelay, retryRateLimitBaseDelay, retryMaxDelay, retryJitter
 	t.Cleanup(func() {

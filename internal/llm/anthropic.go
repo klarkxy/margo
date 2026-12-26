@@ -247,7 +247,7 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 		}
 		if ev.Error != nil {
 			key := apiKey(c.Provider)
-			yield(Event{}, newStreamError("anthropic stream error", ev.Error.Type, "", SanitizeErrorTextWithSecrets(ev.Error.Message, key), key))
+			yield(Event{}, newStreamError("anthropic stream error", ev.Error.Type, "", SanitizeErrorTextWithSecrets(ev.Error.Message, key), key, ev.Error.Message))
 			return false
 		}
 		switch ev.Type {
