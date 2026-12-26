@@ -34,9 +34,17 @@ func compactGrepPage(page []grepUnit) string {
 				}
 			}
 			if n >= 8 {
-				writeVisibleMatches(&out, group[:n])
-				group = group[n:]
-				continue
+				var marker strings.Builder
+				writeVisibleMatches(&marker, group[:n])
+				rawBytes := 0
+				for _, u := range group[:n] {
+					rawBytes += len(strconv.Itoa(u.line)) + len(u.entries[0].text) + 3
+				}
+				if marker.Len() <= rawBytes {
+					out.WriteString(marker.String())
+					group = group[n:]
+					continue
+				}
 			}
 			unit := group[0]
 			group = group[1:]

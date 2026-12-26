@@ -118,6 +118,9 @@ func TestChatUsageMergesPartialCountersBeforeNormalization(t *testing.T) {
 		cached, uncached int
 	}{
 		{"native split", []string{hit, miss, hit}, 80, 20},
+		{"infer from miss", []string{total, miss}, 80, 20},
+		{"native total survives reclassification", []string{hit, miss, zero}, 0, 100},
+		{"native total with detail", []string{hit, miss, corrected}, 60, 40},
 		{"reverse split", []string{miss, hit, miss}, 80, 20},
 		{"detail replaces native", []string{total, hit, corrected, hit}, 60, 40},
 		{"explicit zero", []string{hit, zero, total, hit}, 0, 100},

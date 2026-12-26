@@ -395,10 +395,13 @@ func readModelCatalog[T any](ctx, child context.Context, resp *http.Response, pr
 		}
 		return nil, err
 	}
-	if dec.InputOffset() > maxModelsResponseBytes {
+	// Only a single JSON document followed by whitespace is a catalog.
+	// Read to EOF within the same byte bound, including trailing bytes.
+	endErr := dec.Decode(new(json.RawMessage))
+	if lr.N <= 0 {
 		return nil, fmt.Errorf("list models: response exceeded %d bytes limit", maxModelsResponseBytes)
 	}
-	if payload.Data == nil || len(payload.Error) > 0 && string(payload.Error) != "null" {
+	if endErr != io.EOF || payload.Data == nil || len(payload.Error) > 0 && string(payload.Error) != "null" {
 		return nil, errors.New("list models: invalid catalog response")
 	}
 	return payload.Data, nil

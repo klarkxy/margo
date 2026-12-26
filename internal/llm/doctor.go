@@ -28,6 +28,17 @@ func completeOnce(ctx context.Context, c *Client, req Request) (completion, erro
 	var text strings.Builder
 	toolArgs := map[int][]byte{}
 	toolNames := map[int]string{}
+	finishTool := func(idx int) {
+		if args := toolArgs[idx]; len(args) > 0 {
+			name := toolNames[idx]
+			if name == "" {
+				name = strconv.Itoa(idx)
+			}
+			out.ToolArgs[name] = string(args)
+		}
+		delete(toolArgs, idx)
+		delete(toolNames, idx)
+	}
 	var streamErr error
 	for ev, err := range c.Stream(ctx, req) {
 		if err != nil {
@@ -50,17 +61,16 @@ func completeOnce(ctx context.Context, c *Client, req Request) (completion, erro
 				}
 				toolArgs[call.Index] = append(args, call.Args...)
 			}
+			if ev.Kind == EventToolCallEnd && ev.ToolCall != nil {
+				finishTool(ev.ToolCall.Index)
+			}
 		case EventUsage:
 			if ev.Usage != nil {
 				out.Usage.Add(*ev.Usage)
 			}
 		case EventDone:
-			for idx, args := range toolArgs {
-				name := toolNames[idx]
-				if name == "" {
-					name = strconv.Itoa(idx)
-				}
-				out.ToolArgs[name] = string(args)
+			for idx := range toolArgs {
+				finishTool(idx)
 			}
 			return out, nil
 		}

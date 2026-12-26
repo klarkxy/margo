@@ -12,7 +12,7 @@ import (
 )
 
 func TestProviderCatalogRejectsInvalidSuccess(t *testing.T) {
-	for _, body := range []string{`{"error":{"message":"bad catalog"}}`, `{"data":[],"error":"denied"}`, `{}`, `{"data":null}`, `null`} {
+	for _, body := range []string{`{"error":{"message":"bad catalog"}}`, `{"data":[],"error":"denied"}`, `{}`, `{"data":null}`, `null`, `{"data":[]}{"error":{"message":"gateway failure"}}`, `{"data":[]}noise`} {
 		t.Run(body, func(t *testing.T) {
 			ResetRemoteModelsCacheForTest()
 			t.Cleanup(ResetRemoteModelsCacheForTest)
@@ -52,6 +52,25 @@ func TestProviderCatalogRejectsInvalidSuccess(t *testing.T) {
 	}
 }
 
+func TestStreamQuotaExemptionSurvivesRedaction(t *testing.T) {
+	data := `{"error":{"type":"rate_limit_error","message":"You exceeded your current quota. ` + strings.Repeat("x", 310) + ` Requests per minute exceeded. Please retry in 12s."}}`
+	err := chatStreamError(data, "")
+	if !err.Retryable() || err.status.IsQuotaExhausted() {
+		t.Fatal("short rate limit misclassified as exhausted quota")
+	}
+}
+
+func TestModelCatalogRejectsOversizedTrailingWhitespace(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"data":[]}`+strings.Repeat(" ", 8<<20))
+	}))
+	defer s.Close()
+	_, err := listRemoteProviderModels(t.Context(), Provider{Name: "stub", BaseURL: s.URL})
+	if err == nil || !strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("oversized catalog: %v", err)
+	}
+}
+
 func TestProviderErrorSignalsBeforeRedaction(t *testing.T) {
 	until := time.Now().UTC().Add(6 * time.Minute).Truncate(time.Second)
 	reset := "usage will reset at " + until.Format(time.DateTime) + " UTC"
@@ -66,6 +85,7 @@ func TestProviderErrorSignalsBeforeRedaction(t *testing.T) {
 		{"window", window, "", 429, true, false},
 		{"header wins", window + " " + reset, "3", 429, false, false},
 		{"billing", "credits exhausted", "", 402, false, true},
+		{"outer billing with nested diagnostic", `{"code":"insufficient_quota","error":{"message":"Account disabled"}}`, "", 429, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

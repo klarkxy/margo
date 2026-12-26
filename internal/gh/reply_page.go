@@ -111,14 +111,7 @@ func (c *Client) ReplyPage(ctx context.Context, repo string, since time.Time, ne
 		result.ETag = ""
 	}
 	result.Date, _ = http.ParseTime(h.Get("Date"))
-	if status == http.StatusNotModified && activeETag != "" {
-		result.NotModified = true
-		if result.ETag == "" {
-			result.ETag = activeETag
-		}
-		return result, nil
-	}
-	if status != http.StatusOK {
+	if status != http.StatusOK && !(status == http.StatusNotModified && activeETag != "") {
 		return ReplyPage{}, parseAPIError(http.MethodGet, request, status, h, data, c.currentToken())
 	}
 	for _, line := range h.Values("Link") {
@@ -140,6 +133,13 @@ func (c *Client) ReplyPage(ctx context.Context, repo string, since time.Time, ne
 				return ReplyPage{}, fmt.Errorf("%w: unsupported relation", errReplyLink)
 			}
 		}
+	}
+	if status == http.StatusNotModified {
+		result.NotModified = true
+		if result.ETag == "" {
+			result.ETag = activeETag
+		}
+		return result, nil
 	}
 	var rows []struct {
 		pullCommentPayload

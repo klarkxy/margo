@@ -279,6 +279,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				Checkpoints:        cpStore,
 				Fresh:              runFresh,
 				FailoverIncomplete: len(overflow) > 0 || nextHealthyCandidate(i) >= 0,
+				FailoverAvailable:  func() bool { return nextHealthyCandidate(i) >= 0 },
 				RetryIncomplete:    opts.RetriesRemaining > 0,
 				DebugLogs:          logSettings.Debug,
 				Experiments: review.Experiments{

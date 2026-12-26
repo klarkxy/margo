@@ -47,6 +47,19 @@ func newSearchBackend() *searchBackend {
 	}}
 }
 
+func TestSparseVisibleGrepNeverExpandsPastPageBudget(t *testing.T) {
+	var units []grepUnit
+	for i := 1; i <= 90; i++ {
+		line := i * 2
+		entry := grepEntry{path: "a", line: line, match: true, inDiff: i%9 != 0}
+		units = append(units, grepUnit{path: "a", line: line, entries: []grepEntry{entry}})
+	}
+	got := renderGrepContent(grepOptions{maxResults: 100, contextExplicit: true}, units, nil, 630)
+	if !strings.Contains(got, "showing 90") || !strings.Contains(got, ":180:") || strings.Contains(got, "truncated") {
+		t.Fatalf("claimed a complete page but dropped the tail: %s", got)
+	}
+}
+
 func TestVisibleGrepCacheSeparatesDiffViews(t *testing.T) {
 	const path = "pkg/long-table.go"
 	var lines []string

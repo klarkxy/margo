@@ -287,7 +287,11 @@ func (b *localBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, er
 	default:
 		entries, ambiguous := parseGrepContent(out, nil)
 		if ambiguous {
-			entries, _ = parseGrepContent(out, b.knownPaths(ctx, o.Glob))
+			paths, err := b.knownPaths(ctx, o.Glob)
+			if err != nil {
+				return nil, fmt.Errorf("resolve grep paths: %w", err)
+			}
+			entries, _ = parseGrepContent(out, paths)
 		}
 		for _, e := range entries {
 			matches = append(matches, GrepMatch{Path: e.path, Line: e.line, Column: e.column, Text: e.text, Binary: e.binary, IsHit: e.match})
@@ -296,20 +300,21 @@ func (b *localBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, er
 	return matches, nil
 }
 
-func (b *localBackend) knownPaths(ctx context.Context, glob string) map[string]bool {
+func (b *localBackend) knownPaths(ctx context.Context, glob string) (map[string]bool, error) {
 	args := []string{"ls-files", "--cached", "--others", "--exclude-standard"}
 	if glob != "" {
 		args = append(args, "--", ":(glob)"+glob)
 	}
 	out, err := b.env.git(ctx, b.env.RepoDir, append([]string{"-c", "core.quotePath=false"}, args...)...)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	known := map[string]bool{}
 	for _, p := range splitLines(out) {
 		known[p] = true
 	}
-	return known
+	return known, nil
+
 }
 
 func (b *localBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, base bool) (string, bool) {

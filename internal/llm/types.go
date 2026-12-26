@@ -158,6 +158,7 @@ type HTTPError struct {
 	chatReasoningEffortRejected bool
 	responsesReasoningRejected  bool
 	anthropicThinkingRejected   bool
+	quotaChecked                bool
 	quotaExhausted              bool
 	longUsageWindow             bool
 }
@@ -182,7 +183,7 @@ func (e *HTTPError) IsQuotaExhausted() bool {
 	if e == nil || (e.StatusCode != 402 && e.StatusCode != 429) {
 		return false
 	}
-	return e.quotaExhausted || isQuotaExhaustedBody(e.Body)
+	return e.quotaExhausted || !e.quotaChecked && isQuotaExhaustedBody(e.Body)
 }
 
 func isQuotaExhaustedCode(code string) bool {

@@ -344,7 +344,9 @@ func (c *MetricsCollector) Finalize(totalWall time.Duration) RunMetrics {
 				if dm.DurationMs == 0 {
 					dm.DurationMs = durationToMs(d.duration)
 				}
-				if dm.Usage == (llm.Usage{}) {
+				// Completed turn observations exclude failed stream attempts.
+				// The agent's billed total includes both.
+				if d.usage != (llm.Usage{}) {
 					dm.Usage = d.usage
 				}
 			}

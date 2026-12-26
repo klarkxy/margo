@@ -18,6 +18,11 @@ func newProviderHTTPError(status int, header http.Header, received time.Time, ra
 
 func (e *HTTPError) setLimits(header http.Header, received time.Time, raw string) {
 	if e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusPaymentRequired {
+		// Classify the entire envelope before selecting its nested message.
+		// Remember a negative result too: the redacted prefix can omit a
+		// per-minute qualifier and look like a billing error on its own.
+		e.quotaChecked = true
+		e.quotaExhausted = e.quotaExhausted || isQuotaExhaustedBody(raw)
 		if summary, ok := extractJSONErrorSummary(strings.TrimSpace(raw)); ok {
 			raw = summary
 		}

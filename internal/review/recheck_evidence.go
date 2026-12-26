@@ -469,7 +469,7 @@ func runRecheckWithCheckpoint(
 		MaxTurns:        60,
 		ContextWindow:   slot.ContextWindow,
 		IdleTimeout:     slot.IdleTimeout,
-		CanFailover:     opts.FailoverIncomplete,
+		CanFailover:     opts.canFailover,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),

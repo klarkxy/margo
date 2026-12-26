@@ -93,6 +93,7 @@ func TestSlowStreamYieldsToAvailableFailover(t *testing.T) {
 	}{
 		{"slow with backup", true, 750 * time.Millisecond, 2},
 		{"slow without backup", false, 750 * time.Millisecond, 4},
+		{"backup entered cooldown", true, 750 * time.Millisecond, 4},
 		{"fast errors despite backoff", true, 50 * time.Millisecond, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,7 +105,7 @@ func TestSlowStreamYieldsToAvailableFailover(t *testing.T) {
 					}
 				}
 				streamer := &retrySequenceStreamer{attempts: []func(func(llm.Event, error) bool){fail, fail, fail, fail}}
-				res, err := Run(t.Context(), streamer, RunConfig{Model: "m", IdleTimeout: time.Second, CanFailover: tc.failover}, []llm.Part{{Text: "check"}})
+				res, err := Run(t.Context(), streamer, RunConfig{Model: "m", IdleTimeout: time.Second, CanFailover: func() bool { return tc.failover && (tc.name != "backup entered cooldown" || streamer.calls < 2) }}, []llm.Part{{Text: "check"}})
 				if !llm.IsFailoverEligibleError(err) || streamer.calls != tc.want || res.Usage.CacheRead != 3*tc.want {
 					t.Fatalf("%d attempts, usage %+v, error %v", streamer.calls, res.Usage, err)
 				}

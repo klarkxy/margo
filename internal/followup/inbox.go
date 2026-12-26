@@ -156,12 +156,20 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 			start := len(current)
 			if page.NotModified {
 				if !revalidate {
+					if page.Next != "" {
+						// A cached empty page cannot account for a continuation.
+						// Read it unconditionally before moving the cursor.
+						tag = ""
+						continue
+					}
 					return nil // persisted validator for an empty single page
 				}
 				// A 304 verifies just this page. Keep checking the chain,
 				// even if the response omitted the original Link header.
 				current = append(current, previous[cached.start:cached.end]...)
-				page.Next = cached.next
+				if page.Next == "" {
+					page.Next = cached.next
+				}
 			}
 			dirty := false
 			for _, r := range page.Comments {

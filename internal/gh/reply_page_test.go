@@ -61,6 +61,26 @@ func TestReplyPage(t *testing.T) {
 	}
 }
 
+func TestReplyPageChecksContinuationOnNotModified(t *testing.T) {
+	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, next := range []string{replyNext, strings.Replace(replyNext, "page=2", "page=3", 1)} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Link", "<https://api.github.com"+next+`>; rel="next"`)
+			w.WriteHeader(http.StatusNotModified)
+		}))
+		c := realHostTestClient(t, server)
+		page, err := c.ReplyPage(t.Context(), "o/r", since, "", `"validator"`)
+		server.Close()
+		if next == replyNext {
+			if err != nil || !page.NotModified || page.Next != "https://api.github.com"+replyNext {
+				t.Errorf("lost explicit continuation: %+v %v", page, err)
+			}
+		} else if !errors.Is(err, errReplyLink) {
+			t.Errorf("accepted skipped page: %+v %v", page, err)
+		}
+	}
+}
+
 func TestReplyPageRejectsInvalidData(t *testing.T) {
 	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct{ body, link string }{

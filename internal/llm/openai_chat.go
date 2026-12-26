@@ -491,6 +491,10 @@ func (s *chatToolStream) delta(index int, id, name, args string, yield func(Even
 		s.calls[index] = c
 		s.order = append(s.order, c)
 	}
+	if id != "" && c.start.ID != "" && id != c.start.ID || name != "" && c.start.Name != "" && name != c.start.Name {
+		yield(Event{}, errors.New("openai chat: conflicting tool call identity"))
+		return false
+	}
 	if !c.started {
 		if c.start.ID == "" {
 			c.start.ID = id
@@ -512,8 +516,12 @@ func (s *chatToolStream) delta(index int, id, name, args string, yield func(Even
 func (s *chatToolStream) flush(finish bool, yield func(Event, error) bool) bool {
 	for s.started < len(s.order) {
 		c := s.order[s.started]
-		if !finish && (c.start.ID == "" || c.start.Name == "") {
-			break
+		if c.start.ID == "" || c.start.Name == "" {
+			if !finish {
+				break
+			}
+			yield(Event{}, errors.New("openai chat: incomplete tool call identity"))
+			return false
 		}
 		if !yield(Event{Kind: EventToolCallStart, ToolCall: &c.start}, nil) {
 			return false
@@ -540,10 +548,10 @@ func (s *chatToolStream) flush(finish bool, yield func(Event, error) bool) bool 
 }
 
 type chatUsage struct {
-	PromptTokens          int `json:"prompt_tokens"`
-	CompletionTokens      int `json:"completion_tokens"`
-	PromptCacheHitTokens  int `json:"prompt_cache_hit_tokens"`
-	PromptCacheMissTokens int `json:"prompt_cache_miss_tokens"`
+	PromptTokens          int  `json:"prompt_tokens"`
+	CompletionTokens      int  `json:"completion_tokens"`
+	PromptCacheHitTokens  *int `json:"prompt_cache_hit_tokens"`
+	PromptCacheMissTokens *int `json:"prompt_cache_miss_tokens"`
 	PromptTokensDetails   struct {
 		CachedTokens *int `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
@@ -555,15 +563,25 @@ type chatUsage struct {
 func (u chatUsage) normalized() Usage {
 	// Gateways can expose both the OpenAI and DeepSeek counters. They
 	// describe the same input and must never be added together.
-	hit := u.PromptCacheHitTokens
-	if cached := u.PromptTokensDetails.CachedTokens; cached != nil {
-		hit = *cached
+	var hit, miss int
+	if u.PromptCacheHitTokens != nil {
+		hit = max(0, *u.PromptCacheHitTokens)
 	}
-	hit = max(0, hit)
-	miss := max(0, u.PromptCacheMissTokens)
-	if u.PromptTokens > 0 {
-		hit = min(hit, u.PromptTokens)
-		miss = u.PromptTokens - hit
+	if u.PromptCacheMissTokens != nil {
+		miss = max(0, *u.PromptCacheMissTokens)
+	}
+	total := u.PromptTokens
+	if total == 0 && u.PromptCacheHitTokens != nil && u.PromptCacheMissTokens != nil {
+		total = hit + miss
+	}
+	if cached := u.PromptTokensDetails.CachedTokens; cached != nil {
+		hit = max(0, *cached)
+	} else if u.PromptCacheHitTokens == nil && u.PromptCacheMissTokens != nil && *u.PromptCacheMissTokens >= 0 && total > 0 {
+		hit = max(0, total-miss)
+	}
+	if total > 0 {
+		hit = min(hit, total)
+		miss = total - hit
 	}
 	return Usage{UncachedInput: miss, CacheRead: hit, Output: u.CompletionTokens, Reasoning: u.CompletionTokensDetails.ReasoningTokens}
 }
@@ -579,8 +597,12 @@ type chatUsageAccumulator struct {
 func (a *chatUsageAccumulator) add(u chatUsage) Usage {
 	t := &a.totals
 	t.PromptTokens = max(t.PromptTokens, u.PromptTokens)
-	t.PromptCacheHitTokens = max(t.PromptCacheHitTokens, u.PromptCacheHitTokens)
-	t.PromptCacheMissTokens = max(t.PromptCacheMissTokens, u.PromptCacheMissTokens)
+	if n := u.PromptCacheHitTokens; n != nil && (t.PromptCacheHitTokens == nil || *n > *t.PromptCacheHitTokens) {
+		t.PromptCacheHitTokens = n
+	}
+	if n := u.PromptCacheMissTokens; n != nil && (t.PromptCacheMissTokens == nil || *n > *t.PromptCacheMissTokens) {
+		t.PromptCacheMissTokens = n
+	}
 	if u.PromptTokensDetails.CachedTokens != nil {
 		t.PromptTokensDetails = u.PromptTokensDetails
 	}

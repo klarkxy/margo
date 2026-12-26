@@ -385,7 +385,7 @@ func ResolveHeadReadReceipts(prior []llm.Message, call *llm.ToolUse, output stri
 		}
 		for i := len(reads) - 1; i >= 0; i-- {
 			w := reads[i]
-			if w.tool != "read_file" || !headerMatchesCall(w.tool, path, w.prefix) || w.first > last || w.last < first {
+			if w.tool != "read_file" || w.first > last || w.last < first || !strings.HasPrefix(body, dedupReceiptPrefix+" "+w.prefix+" lines ") || !headerMatchesCall(w.tool, path, w.prefix) {
 				continue
 			}
 			if w.first <= first && last <= w.last && body == w.receipt(first, last) {

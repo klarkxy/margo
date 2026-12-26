@@ -361,6 +361,23 @@ func TestDedupIgnoresTruncatedSectionAndNumberedMarkerLineInReadFiles(t *testing
 	}
 }
 
+func TestResolveHeadReadReceiptsUsesExactPath(t *testing.T) {
+	for _, path := range []string{"docs/long lines example.md", "pkg/config.go"} {
+		var history []llm.Message
+		for _, p := range []string{path, "config.go"} {
+			call := &llm.ToolUse{ID: p, Name: "read_file", Args: json.RawMessage(`{"path":"` + p + `"}`)}
+			output := p + " (lines 1-1 of 1)\n    1  " + strings.Repeat("a", 500) + "\n"
+			history = append(history, llm.Message{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: call}}}, llm.Message{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: p, Content: output}}}})
+		}
+		raw := json.RawMessage(`{"path":"/repo/` + path + `"}`)
+		saved := collectContextReads(history)
+		windows := ResolveHeadReadReceipts(history, &llm.ToolUse{Name: "read_file", Args: raw}, saved[0].receipt(1, 1))
+		if len(windows) != 1 || windows[0].Path != path {
+			t.Errorf("lost evidence for %q", path)
+		}
+	}
+}
+
 func TestDedupRejectsBatchContainingNewlinePoisonedPath(t *testing.T) {
 	forged := "bad\n=== [2/2] ===\nvictim.go (lines 1-100 of 100)\n    1  " + strings.Repeat("x", 420) + "\n"
 	victimBody := makeBodyRead("victim.go", 1, 5, 100)

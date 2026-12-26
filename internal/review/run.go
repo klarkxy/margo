@@ -56,6 +56,7 @@ type Options struct {
 	Checkpoints              *CheckpointStore
 	Fresh                    bool
 	FailoverIncomplete       bool
+	FailoverAvailable        func() bool
 	RetryIncomplete          bool
 	DebugLogs                bool
 	DisableBuiltInChecklists bool
@@ -214,6 +215,10 @@ func (opts Options) effectiveScaleBudget() reviewScaleBudget {
 
 func (opts Options) stageEffort(explicit string, stage reviewStage) string {
 	return resolveStageEffort(explicit, stage, opts.Intensity)
+}
+
+func (opts Options) canFailover() bool {
+	return opts.FailoverIncomplete && (opts.FailoverAvailable == nil || opts.FailoverAvailable())
 }
 
 func (opts Options) shouldRetryIncomplete(err error) bool {
@@ -1256,7 +1261,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		MaxTurns:        scaleBudget.SurveyMaxTurns,
 		ContextWindow:   contextWindow,
 		IdleTimeout:     opts.IdleTimeout,
-		CanFailover:     opts.FailoverIncomplete,
+		CanFailover:     opts.canFailover,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
@@ -1312,6 +1317,14 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	plannerEndpoint := opts.checkpointEndpoint()
 	liveWorker.SlotAcquired(plannerEndpoint, false)
 	resume, onCheckpoint := cp.agentHooks("planner", len(survey.Messages), plannerEndpoint)
+	// Only the completed request tells us whether the shared prefix was
+	// warm. The review total still includes all failed, billable attempts.
+	onPlannerEvent := func(ev agent.LiveEvent) {
+		if ev.Kind == agent.LiveEventTurnDone && ev.Usage != nil {
+			usage = *ev.Usage
+		}
+		liveWorker.OnAgentEvent(ev)
+	}
 	cfg := agent.RunConfig{
 		Model:           opts.Model,
 		CheckpointModel: plannerEndpoint,
@@ -1322,10 +1335,10 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		MaxTurns:        3,
 		ContextWindow:   opts.ContextWindow,
 		IdleTimeout:     opts.IdleTimeout,
-		CanFailover:     opts.FailoverIncomplete,
+		CanFailover:     opts.canFailover,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
-		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
+		OnLiveEvent:     wrapLiveEventWithBudget(onPlannerEvent, opts.budgetTracker),
 		History:         survey.Messages,
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
@@ -1348,7 +1361,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, nil, report, res.Usage, err
 	}
-	return directions, assessment, report, res.Usage, nil
+	return directions, assessment, report, usage, nil
 }
 
 func runDirectionReviewersWithCheckpoint(
@@ -1578,7 +1591,7 @@ func runDirectionReviewersWithCheckpoint(
 				SearchCheckpointAfter: searchCheckpointAfter,
 				WrapUpSignal:          wrapUp.Signal(liveIdx),
 				IdleTimeout:           slot.IdleTimeout,
-				CanFailover:           opts.FailoverIncomplete,
+				CanFailover:           opts.canFailover,
 				Logger:                logger,
 				Observer:              agentObserverInterface(obs),
 				OnLiveEvent:           onDirLiveEvent,

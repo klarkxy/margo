@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"slices"
+	"time"
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/readlimit"
@@ -54,6 +55,9 @@ func (b *gitTreeBackend) preloadReads(ctx context.Context, cache *fileReadCache,
 	if len(paths) < 2 || ctx.Err() != nil || !pinnedTreeRevision(rev) {
 		return
 	}
+	// Speculative work must not occupy every reader for an entire review.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	var finish func()
 	if base {
 		paths, finish = cache.reserveBase(paths)

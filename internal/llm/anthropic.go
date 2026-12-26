@@ -258,6 +258,10 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 				Name string `json:"name"`
 			}
 			_ = json.Unmarshal(ev.ContentBlock, &block)
+			if prev := blocks[ev.Index]; prev != nil && (prev.typeName == "tool_use" || block.Type == "tool_use") {
+				yield(Event{}, errors.New("anthropic: overlapping tool blocks"))
+				return false
+			}
 			st := &anthropicBlockState{typeName: block.Type}
 			if block.Type == "redacted_thinking" {
 				r := &ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic, Raw: append([]byte(nil), ev.ContentBlock...), Complete: true}
@@ -291,6 +295,10 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 				}
 				return yield(Event{Kind: EventReasoningDelta, Reasoning: &ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic, SignatureDelta: delta.Signature}}, nil)
 			case "input_json_delta":
+				if st == nil || st.typeName != "tool_use" {
+					yield(Event{}, errors.New("anthropic: tool arguments outside a tool block"))
+					return false
+				}
 				return yield(Event{Kind: EventToolCallArgsDelta, ToolCall: &ToolCallDelta{Index: ev.Index, Args: delta.PartialJSON}}, nil)
 			}
 		case "content_block_stop":

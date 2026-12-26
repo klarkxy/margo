@@ -124,6 +124,7 @@ type responseCall struct {
 	itemID, callID, name string
 	pending              strings.Builder
 	closed               map[string]bool
+	awaitingSnapshot     bool
 }
 
 func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name, args string, yield func(Event, error) bool) bool {
@@ -138,6 +139,17 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 	}
 	if itemID != "" && c.closed[itemID] {
 		return true // Repeated final snapshot or stale fragment.
+	}
+	if c.awaitingSnapshot {
+		// An argument-done marker without a snapshot still permits a
+		// later output_item.done to supply the authoritative arguments.
+		if kind == EventToolCallStart && itemID != "" && c.itemID != "" && itemID != c.itemID {
+			if !calls.event(EventToolCallEnd, index, c.itemID, "", "", "", yield) {
+				return false
+			}
+		} else if kind == EventToolCallArgsDelta && (itemID == "" || itemID == c.itemID) {
+			return true
+		}
 	}
 	if itemID == "" && len(c.closed) > 0 {
 		if c.callID == "" && kind != EventToolCallStart {
@@ -187,6 +199,7 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 			c.closed = make(map[string]bool)
 		}
 		c.closed[c.itemID] = true
+		c.awaitingSnapshot = false
 		c.callID, c.name, c.itemID = "", "", ""
 	}
 	return yield(Event{Kind: kind, ToolCall: &ToolCallDelta{Index: index, ID: itemID, Args: args}}, nil)
@@ -287,6 +300,13 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 		case "response.function_call_arguments.delta":
 			return calls.event(EventToolCallArgsDelta, ev.OutputIndex, ev.ItemID, "", "", ev.Delta, yield)
 		case "response.function_call_arguments.done":
+			if ev.Arguments == "" {
+				c := calls[ev.OutputIndex]
+				if c != nil && c.callID != "" && (ev.ItemID == "" || ev.ItemID == c.itemID) {
+					c.awaitingSnapshot = true
+					return true
+				}
+			}
 			return calls.event(EventToolCallEnd, ev.OutputIndex, ev.ItemID, "", "", ev.Arguments, yield)
 		case "response.incomplete", "response.completed", "response.failed", "error":
 			if usage := ev.Response.Usage; usage != nil {

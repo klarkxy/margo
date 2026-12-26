@@ -10,6 +10,17 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 )
 
+func TestDirectionMetricsUseBilledRetryUsage(t *testing.T) {
+	metrics := NewMetricsCollector(RunMetricsInit{Mode: "survey"})
+	obs := metrics.AgentObserver(AgentMeta{Name: "reviewer-d1", Kind: "reviewer", DirectionID: "d:1"})
+	obs.OnTurn(agent.TurnEvent{Turn: 1, Usage: llm.Usage{Output: 13}})
+	metrics.RecordDirectionStats("d:1", 1, 0, llm.Usage{Output: 30})
+	got := metrics.Finalize(0).Directions
+	if len(got) != 1 || got[0].Usage.Output != 30 || got[0].Turns != 1 {
+		t.Fatalf("direction total: %+v", got)
+	}
+}
+
 func TestFailedStreamOutputIsBudgetedOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

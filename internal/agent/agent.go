@@ -48,7 +48,7 @@ type RunConfig struct {
 	SearchCheckpointText  string
 	WrapUpSignal          <-chan string
 	IdleTimeout           time.Duration
-	CanFailover           bool // A healthy alternative can resume a failed agent.
+	CanFailover           func() bool // Recheck availability before cutting short a slow retry.
 	RemainingTime         func() (remaining time.Duration, total time.Duration, ok bool)
 	History               []llm.Message
 	Resume                *TurnCheckpoint
@@ -797,7 +797,7 @@ func retryDelayFor(err error, retryNum int) (time.Duration, bool) {
 }
 
 type streamOptions struct {
-	canFailover bool
+	canFailover func() bool
 	first       func()
 	event       func(llm.Event)
 	retry       func(error, retryInfo)
@@ -832,7 +832,7 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		// Two slow, failed streams can consume most of a review budget.
 		// Preserve the full retry allowance for short blips or a lone
 		// endpoint. Exclude backoff from the measured provider time.
-		slow := opts.canFailover && req.IdleTimeout > 0 && failedTime >= req.IdleTimeout
+		slow := attempt >= 1 && req.IdleTimeout > 0 && failedTime >= req.IdleTimeout && opts.canFailover != nil && opts.canFailover()
 		if attempt == 3 || attempt >= 1 && (err == emptyStream || slow) {
 			break
 		}
