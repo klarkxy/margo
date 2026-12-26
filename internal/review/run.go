@@ -634,10 +634,14 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					workerCount++
 				}
 				var verbatim bool
-				historyFor, verbatim = directionHistory(opts, common, surveyRes, workerCount, plannerWarm)
+				cache := plannerCache{warm: plannerWarm}
+				if plannerReport.Stats.Turns == 1 {
+					cache.singleTurn = plannerUsage
+				}
+				historyFor, verbatim = directionHistory(opts, common, surveyRes, workerCount, cache)
 				// A successful, single-turn Planner just warmed this exact prefix.
 				// Keep the barrier for new prefixes, spillover and unknown usage.
-				if verbatim && plannerWarm && plannerUsage.CacheRead > 0 && plannerReport.Stats.Turns == 1 && len(opts.Overflow) == 0 {
+				if verbatim && cache.measuredWarm() && len(opts.Overflow) == 0 {
 					gate = nil
 				}
 				for i, direction := range directions {

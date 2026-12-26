@@ -34,7 +34,7 @@ func TestWarmCompactHandoffReusesOnlyCompleteHomeTurns(t *testing.T) {
 	opts := Options{Model: "home", ContextWindow: 256_000, surveyTaskText: "task"}
 	common := CommonPrompts{Repository: "repo", Change: "diff"}
 	survey := largeCitedSurvey(common)
-	history, full := directionHistory(opts, common, survey, 5, true)
+	history, full := directionHistory(opts, common, survey, 5, plannerCache{warm: true})
 	if full {
 		t.Fatal("oversized transcript must be compacted")
 	}
@@ -50,7 +50,7 @@ func TestWarmCompactHandoffReusesOnlyCompleteHomeTurns(t *testing.T) {
 	if agent.EstimateMessagesTokens(warm) > handoffTargetMaxTokens {
 		t.Fatal("handoff exceeds budget")
 	}
-	cold, _ := directionHistory(opts, common, survey, 5, false)
+	cold, _ := directionHistory(opts, common, survey, 5, plannerCache{})
 	for _, msgs := range [][]llm.Message{history(Endpoint{Name: "overflow", ContextWindow: home.ContextWindow}), cold(home)} {
 		if len(msgs) != 2 || len(msgs[1].Parts) != 1 || !strings.Contains(msgs[1].Parts[0].Text, "first-source") ||
 			!strings.Contains(msgs[1].Parts[0].Text, "second-source") || strings.Contains(msgs[1].Parts[0].Text, "same-endpoint only") {
@@ -192,6 +192,68 @@ func TestShouldSlimSurveyHistoryGating(t *testing.T) {
 	}
 }
 
+func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
+	common := CommonPrompts{Repository: "repo", Change: strings.Repeat("a", 184_000)}
+	survey := agent.Result{Text: strings.Repeat("facts ", 1_000)}
+	survey.Messages = []llm.Message{
+		{Role: "user", Parts: surveyInitialParts(common, "task")},
+		{Role: "assistant", Parts: []llm.Part{
+			{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "c", Name: "grep", Args: json.RawMessage(`{"pattern":"test"}`)}},
+		}},
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "c", Content: "a.go:10: test"}}}},
+		llm.TextMessage("assistant", survey.Text),
+	}
+	warm := plannerCache{warm: true, singleTurn: llm.Usage{CacheRead: 52_000, UncachedInput: 3_000}}
+	for _, tc := range []struct {
+		name, provider string
+		window         int
+		cache          plannerCache
+		wantFull       bool
+	}{
+		{"hot", "magpie", 272_000, warm, true},
+		{"other provider", "other", 272_000, warm, false},
+		{"no fresh usage", "magpie", 272_000, plannerCache{warm: true}, false},
+		{"expired", "magpie", 272_000, plannerCache{singleTurn: warm.singleTurn}, false},
+		{"low reuse", "magpie", 272_000, plannerCache{warm: true, singleTurn: llm.Usage{CacheRead: 32_000, UncachedInput: 23_000}}, false},
+		{"reported prompt too large", "magpie", 272_000, plannerCache{warm: true, singleTurn: llm.Usage{CacheRead: 95_000}}, false},
+		{"window too small", "magpie", 100_000, warm, false},
+		{"reported input exceeds share", "magpie", 120_000, warm, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := Options{Model: "codex/gpt-6.3-astra", EndpointModel: "//codex/gpt-6.3-astra", ContextWindow: tc.window,
+				surveyTaskText: "task", Client: &llm.Client{Provider: llm.Provider{Name: tc.provider}}}
+			history, full := directionHistory(opts, common, survey, 7, tc.cache)
+			home := history(opts.homeEndpoint())
+			overflow := history(Endpoint{Name: "spare", ContextWindow: tc.window})
+			if full != tc.wantFull || (&home[0] == &survey.Messages[0]) != tc.wantFull || len(overflow) != 2 {
+				t.Fatalf("full=%v home=%d overflow=%d", full, len(home), len(overflow))
+			}
+			if !reflect.DeepEqual(home[0], survey.Messages[0]) || !reflect.DeepEqual(overflow[0], survey.Messages[0]) {
+				t.Fatal("changed the common prompt")
+			}
+		})
+	}
+}
+
+func TestWarmSurveyDoesNotRetainLargeUncitedOutput(t *testing.T) {
+	for _, tc := range []struct {
+		summary, overhead int
+		want              bool
+	}{
+		{1_000, 100, true},
+		{1_000, 300, false},
+		{20_000, 2_049, false},
+	} {
+		prefix := llm.TextMessage("user", strings.Repeat("d", 150_000))
+		history := func(n int) []llm.Message {
+			return []llm.Message{prefix, llm.TextMessage("assistant", strings.Repeat("x", 4*n))}
+		}
+		if got := worthKeepingSurvey(history(tc.summary+tc.overhead), history(tc.summary)); got != tc.want {
+			t.Errorf("summary=%d overhead=%d kept=%v", tc.summary, tc.overhead, got)
+		}
+	}
+}
+
 func TestIsPlannerCacheWarm(t *testing.T) {
 	if !isPlannerCacheWarm(llm.Usage{}, 5*time.Second, false) {
 		t.Fatal("zero usage fast planner should default to warm")
@@ -219,7 +281,7 @@ func TestDirectionHistorySharedPerReviewAndWindow(t *testing.T) {
 			llm.TextMessage("assistant", "raw history"),
 		},
 	}
-	historyFor, verbatim := directionHistory(opts, CommonPrompts{}, survey, 4, true)
+	historyFor, verbatim := directionHistory(opts, CommonPrompts{}, survey, 4, plannerCache{warm: true})
 	if !verbatim || &historyFor(opts.homeEndpoint())[0] != &survey.Messages[0] {
 		t.Fatal("worker lost the warm prefix")
 	}
@@ -240,7 +302,7 @@ func TestDirectionHistorySharedPerReviewAndWindow(t *testing.T) {
 	if &other[0] == &results[0][0] {
 		t.Fatal("different windows must have independent budgets")
 	}
-	cold, verbatim := directionHistory(opts, CommonPrompts{}, survey, 4, false)
+	cold, verbatim := directionHistory(opts, CommonPrompts{}, survey, 4, plannerCache{})
 	if verbatim || &cold(opts.homeEndpoint())[0] == &survey.Messages[0] {
 		t.Fatal("cold endpoint used raw history")
 	}
