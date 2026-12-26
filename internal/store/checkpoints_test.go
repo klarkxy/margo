@@ -113,6 +113,25 @@ func TestCheckpointImportMarkerLifetime(t *testing.T) {
 	checkCheckpointFiles(t, false, marker)
 }
 
+func TestCheckpointFinishMarkerExpiresWithCache(t *testing.T) {
+	dir := t.TempDir()
+	aged := time.Now().Add(-2 * CheckpointTTL)
+	key := strings.Repeat("a", 64)
+	expired := putCheckpointFile(t, dir, CheckpointFinishMarker(key), "old", aged)
+	recent := putCheckpointFile(t, dir, CheckpointFinishMarker(strings.Repeat("b", 64)), "new", time.Now())
+	release, err := AcquireCheckpoint(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	cleanupCheckpoints(dir, time.Now(), 0)
+	checkCheckpointFiles(t, true, expired, recent)
+	release()
+	cleanupCheckpoints(dir, time.Now(), 0)
+	checkCheckpointFiles(t, false, expired)
+	checkCheckpointFiles(t, true, recent)
+}
+
 func TestCheckpointEvictionAccountsForOverlappingCleanup(t *testing.T) {
 	dir, now := t.TempDir(), time.Now()
 	old := putCheckpointFile(t, dir, strings.Repeat("a", 64)+".json", "12345678", now.Add(-12*time.Hour))
@@ -126,6 +145,18 @@ func TestCheckpointEvictionAccountsForOverlappingCleanup(t *testing.T) {
 	}
 	evictCheckpoints(dir, groups, now, 8)
 	checkCheckpointFiles(t, true, newer)
+
+	// The disappearing group may sort after the first eviction candidate.
+	putCheckpointFile(t, dir, filepath.Base(old), "12345678", now.Add(-12*time.Hour))
+	groups, err = checkpointInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(newer); err != nil {
+		t.Fatal(err)
+	}
+	evictCheckpoints(dir, groups, now, 8)
+	checkCheckpointFiles(t, true, old)
 }
 
 func TestCheckpointPruneUsesWriterTimeAndRechecksUnderLease(t *testing.T) {

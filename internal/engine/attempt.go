@@ -458,12 +458,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	} else if current && result.Pull != nil && result.Pull.Number == key.Number && result.Pull.State == "open" && result.Pull.HeadSHA != "" {
 		e.observeOpenPull(key, *result.Pull, now)
 	}
-	// The old worker could still hold its lease at the time of a push or
-	// closure. Revisit that observation now that its outputs are closed.
-	if pr.obs != nil && pr.obs.State == "closed" {
-		e.pruneCheckpoints(key, "", "")
-	} else if pr.obs != nil && pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, head) {
-		e.pruneCheckpoints(key, pr.obs.HeadSHA, "")
+	// The original observation may have skipped this worker's leased key.
+	// Only revisit its revision. Replaying a stale observation with a new
+	// cutoff could delete a newer head already saved by another process.
+	if head != "" && pr.obs != nil && (pr.obs.State == "closed" ||
+		(pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, head))) {
+		e.queueCheckpointCleanup(key, "", head, false)
 	}
 	// A head change and a successful finish can both apply to this event.
 	if outcome == state.OutcomeSucceeded && draftID != "" && result.Draft != nil && result.Draft.HeadSHA != "" {

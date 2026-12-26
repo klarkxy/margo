@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,6 +75,42 @@ func TestCheckpointCleanupOnObservedPushAndConfirmedClose(t *testing.T) {
 	checkPRCheckpoint(t, dir, current, false)
 	checkPRCheckpoint(t, dir, other, true)
 	checkPRCheckpoint(t, dir, legacy, true)
+}
+
+func TestCheckpointSupersededExitDoesNotReplayStaleObservation(t *testing.T) {
+	h := newHarness(t)
+	dir := t.TempDir()
+	h.engine.executor = checkpointExecutor{h.exec, review.NewCheckpointStore(dir)}
+	h.cfg.Watch.Debounce = "1ms"
+	h.watcher.results = []watch.Result{
+		pullResult("o/r", "o", "r", openPull(1, "me", "first")),
+		pullResult("o/r", "o", "r", openPull(1, "me", "second")),
+	}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	first := h.awaitStarted()
+	old := seedPRCheckpoint(t, dir, "a", first.PR.String(), "first")
+	release, err := store.AcquireCheckpoint(dir, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	h.advance(10 * time.Minute)
+	h.releasePoll()
+	h.exec.waitCanceled(t, first.ID)
+	// Another process has already observed a third head.
+	newer := seedPRCheckpoint(t, dir, "c", first.PR.String(), "third")
+	release()
+	v := h.finishAndWait(first.ID, ExecResult{Err: errors.New("superseded")})
+	if v.Outcome != state.OutcomeSuperseded {
+		t.Fatalf("outcome=%v", v.Outcome)
+	}
+	h.stop()
+	h.engine.bgWG.Wait()
+	checkPRCheckpoint(t, dir, old, false)
+	checkPRCheckpoint(t, dir, newer, true)
 }
 
 func TestCheckpointFinishUsesActualRevision(t *testing.T) {

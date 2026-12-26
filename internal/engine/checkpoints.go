@@ -30,15 +30,28 @@ type checkpointEvent struct {
 	finished map[string]time.Time
 }
 
-// The actor only queues work. Coalesce observations received in a poll and
-// serialize scans. An empty current head without a finish means confirmed
-// closure. A finish applies only to its own revision, even after a force push.
+// Coalesce observations and serialize scans. An empty current head without
+// a finish means confirmed closure. A finish applies only to its revision.
 func (e *Engine) pruneCheckpoints(key state.PRKey, current, finished string) {
+	e.queueCheckpointCleanup(key, current, finished, finished != "")
+}
+
+func (e *Engine) queueCheckpointCleanup(key state.PRKey, current, finished string, durable bool) {
 	provider, ok := e.executor.(interface {
 		checkpointStore() *review.CheckpointStore
 	})
 	if !ok {
 		return
+	}
+	s := provider.checkpointStore()
+	pr := key.String()
+	// Use the writer's clock, not the scheduler clock. Only durable
+	// completions invalidate future loads before the sweep has run.
+	now := time.Now()
+	if durable {
+		if err := s.RecordFinish(pr, finished, now); err != nil {
+			e.logf("record checkpoint finish for %s: %v", pr, err)
+		}
 	}
 	gc := &e.checkpointGC
 	gc.mu.Lock()
@@ -46,10 +59,7 @@ func (e *Engine) pruneCheckpoints(key state.PRKey, current, finished string) {
 	if gc.pending == nil {
 		gc.pending = make(map[string]checkpointEvent)
 	}
-	pr := key.String()
 	event := gc.pending[pr]
-	// Compare with the UTC timestamp written by the checkpoint writer.
-	now := time.Now()
 	if finished == "" {
 		event.current, event.observed = current, now
 	} else {
@@ -63,7 +73,6 @@ func (e *Engine) pruneCheckpoints(key state.PRKey, current, finished string) {
 		return
 	}
 	gc.running = true
-	s := provider.checkpointStore()
 	e.bgWG.Add(1)
 	go func() {
 		defer e.bgWG.Done()

@@ -204,6 +204,40 @@ func TestCheckpointFourStagesKeepCleanTurnAcrossTimeout(t *testing.T) {
 	}
 }
 
+func TestCheckpointRejectedFallbackCannotClaimPinnedProgress(t *testing.T) {
+	for _, end := range []error{errors.New("interrupted"), context.DeadlineExceeded, &llm.HTTPError{StatusCode: 400, Body: "context_length_exceeded"}} {
+		s := NewCheckpointStore(t.TempDir())
+		key := strings.Repeat("e", 64)
+		c := newCheckpointCoordinator(s, key, "backup", false)
+		c.saveTurn("recheck", agent.TurnCheckpoint{Model: "home", CompletedTurns: 5, Messages: []llm.Message{llm.TextMessage("user", "pinned")}})
+		cfg := agent.RunConfig{Model: "backup", MaxTurns: 5, Finish: func(string) (json.RawMessage, error) { return nil, errors.New("schema") }}
+		var requests int
+		client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			requests++
+			switch requests {
+			case 1:
+				return terminalEvents("", "bad"), nil
+			case 2:
+				if req.ToolChoice != llm.ToolChoiceNone {
+					t.Fatal("expected format correction")
+				}
+				return toolCallEvents("denied", "read_file", "{}"), nil
+			default:
+				return nil, end
+			}
+		}}
+		_, err := c.runAgent(t.Context(), "recheck", client, cfg, []llm.Part{{Text: "backup task"}}, nil)
+		if !errors.Is(err, end) || requests != 3 {
+			t.Fatalf("requests=%d err=%v", requests, err)
+		}
+		home := newCheckpointCoordinator(s, key, "home", false)
+		resume, _ := home.agentHooks("recheck", agent.RunConfig{Model: "home", MaxTurns: 10})
+		if resume == nil || resume.CompletedTurns != 5 || resume.Messages[0].Parts[0].Text != "pinned" || resume.DisabledToolTurns != 0 {
+			t.Fatalf("backup replaced original after %v: %+v", end, resume)
+		}
+	}
+}
+
 func TestCheckpointForeignFuseKeepsPinnedProgress(t *testing.T) {
 	s := NewCheckpointStore(t.TempDir())
 	key := strings.Repeat("f", 64)

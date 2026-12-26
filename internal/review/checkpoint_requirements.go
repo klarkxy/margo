@@ -43,12 +43,17 @@ func (cp *Checkpoint) updateRequirements(pr *source.PRRef, compare bool) bool {
 		}
 	}
 	for _, issue := range pr.Issues {
-		if !issue.IsRequirement() {
-			continue
-		}
 		n := issue.Number
 		prior, exists := cp.Requirements[n]
 		kind := issue.Relation
+		if !issue.IsRequirement() {
+			// A failed closing-link lookup can leave only the PR's mention.
+			// Its independently fetched title and body are still authoritative.
+			if !compare || !next.Incomplete || !exists || kind != "mention" {
+				continue
+			}
+			kind = next.Kinds[n]
+		}
 		if kind == "" {
 			kind = "requirement"
 		}

@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -40,36 +41,30 @@ func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key 
 	if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	// The v7 client still owns the old paths. A separate, empty marker
-	// prevents repeated imports after a fresh run or a completed v8 review.
-	mark := func() error {
-		f, err := os.OpenFile(marker, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
-		if err != nil {
-			return err
-		}
-		return f.Close()
-	}
 	if opts.Fresh {
-		return mark()
+		return markImported(marker)
 	}
 	cp, err := s.Load(old)
 	if err != nil || cp == nil {
 		return err
 	}
+	cp.setOwner(opts.Input)
+	if s.finishedBefore(cp.PR, cp.Head, cp.UpdatedAt) {
+		return markImported(marker)
+	}
 	// An exact v7 match already includes this request's rendered issues.
 	cp.updateRequirements(opts.Input.PR, false)
-	cp.Key = key
+	cp.Key, cp.ImportedFrom = key, old
 	cp.UpdatedAt = time.Now().UTC()
-	cp.setOwner(opts.Input)
 	cp.refreshMessages(common, opts)
 	// Link payloads before publishing the new record. A crash leaves either
 	// the original intact or both records readable. Only host-issued IDs for
 	// this head can become paths. Missing files still carry read evidence.
 	outputs := agent.ResumeOutputs(s.dir, old, opts.Input.Head, cp.Outputs)
 	cp.Outputs = outputs.Sources()
-	var linked []string
+	var createdPaths []string
 	defer func() {
-		for _, path := range linked {
+		for _, path := range createdPaths {
 			_ = os.Remove(path)
 		}
 	}()
@@ -93,19 +88,89 @@ func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key 
 		if err != nil {
 			return err
 		}
-		if err := os.Link(src, dst); err != nil {
-			if other, statErr := os.Lstat(dst); statErr == nil && os.SameFile(info, other) {
-				continue
-			}
+		created, err := importPayload(src, dst, info, os.Link)
+		if err != nil {
 			return err
 		}
-		linked = append(linked, dst)
+		if created {
+			createdPaths = append(createdPaths, dst)
+		}
 	}
 	if err := s.save(context.Background(), cp); err != nil {
 		return err
 	}
-	linked = nil
+	createdPaths = nil
 	// Old clients do not acquire our leases. Leave their original record,
 	// linked payloads and not-yet-checkpointed output paths intact.
-	return mark()
+	return markImported(marker)
+}
+
+// The source key travels with the atomic v8 save. The v7 fingerprint might
+// already differ on the next attempt (for example, after a base push).
+func (s *CheckpointStore) repairImportMarker(old, key string) error {
+	if err := store.ValidateCheckpointKey(old); err != nil {
+		return err
+	}
+	if old == key {
+		return os.ErrInvalid
+	}
+	marker := filepath.Join(s.dir, store.CheckpointImportMarker(old))
+	if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	release, err := store.AcquireCheckpoint(s.dir, old)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if _, err := os.Lstat(filepath.Join(s.dir, old+".json")); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return markImported(marker)
+}
+
+func markImported(marker string) error {
+	f, err := os.OpenFile(marker, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// Prefer a link, but cache volumes need not support one. Only roll back
+// paths created by this attempt, never an existing destination.
+func importPayload(src, dst string, info os.FileInfo, link func(string, string) error) (bool, error) {
+	if err := link(src, dst); err == nil {
+		return true, nil
+	} else if other, statErr := os.Lstat(dst); !errors.Is(statErr, os.ErrNotExist) {
+		if statErr == nil && os.SameFile(info, other) {
+			return false, nil
+		}
+		return false, err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return false, err
+	}
+	defer in.Close()
+	current, err := in.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !os.SameFile(info, current) || !current.Mode().IsRegular() || current.Size() != info.Size() {
+		return false, os.ErrInvalid
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return false, err
+	}
+	_, copyErr := io.CopyN(out, in, info.Size())
+	if err := errors.Join(copyErr, out.Close()); err != nil {
+		_ = os.Remove(dst)
+		return false, err
+	}
+	return true, nil
 }

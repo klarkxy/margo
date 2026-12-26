@@ -59,9 +59,11 @@ type Checkpoint struct {
 	DiscussionIncomplete bool              `json:"discussion_incomplete,omitempty"`
 	Version              int               `json:"version"`
 	Key                  string            `json:"key"`
+	ImportedFrom         string            `json:"imported_from,omitempty"`
 	UpdatedAt            time.Time         `json:"updated_at"`
 	Requirements         map[int]string    `json:"requirements,omitempty"`
 	RequirementLinks     *requirementLinks `json:"requirement_links,omitempty"`
+	DiffBudget           int               `json:"diff_budget,omitempty"`
 
 	SurveyDone     bool          `json:"survey_done,omitempty"`
 	SurveyEndpoint string        `json:"survey_endpoint,omitempty"`
@@ -173,12 +175,15 @@ func (s *CheckpointStore) save(ctx context.Context, cp *Checkpoint) error {
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
+	return s.writeFile(ctx, cp.Key, cp.Key+".json", append(data, '\n'))
+}
+
+func (s *CheckpointStore) writeFile(ctx context.Context, key, name string, data []byte) error {
 	var rnd [6]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return err
 	}
-	tmpPath := filepath.Join(s.dir, fmt.Sprintf(".%s.%s.tmp", cp.Key, hex.EncodeToString(rnd[:])))
+	tmpPath := filepath.Join(s.dir, fmt.Sprintf(".%s.%s.tmp", key, hex.EncodeToString(rnd[:])))
 	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
@@ -187,12 +192,47 @@ func (s *CheckpointStore) save(ctx context.Context, cp *Checkpoint) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	target := filepath.Join(s.dir, cp.Key+".json")
+	target := filepath.Join(s.dir, name)
 	if err := state.RenameFile(tmpPath, target); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
 	return nil
+}
+
+func finishKey(pr, head string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.ToLower(pr)+"\x00"+strings.ToLower(head))))
+}
+
+// RecordFinish publishes a revision cutoff before the engine starts its
+// asynchronous sweep. A new invocation may acquire its lease before that
+// sweep, or even in a different process using the same cache.
+func (s *CheckpointStore) RecordFinish(pr, head string, when time.Time) error {
+	if s == nil || pr == "" || head == "" {
+		return nil
+	}
+	key := finishKey(pr, head)
+	release, err := store.AcquireCheckpoint(s.dir, key)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if !s.finishedBefore(pr, head, when) {
+		return s.writeFile(context.Background(), key, store.CheckpointFinishMarker(key), []byte(when.UTC().Format(time.RFC3339Nano)))
+	}
+	return nil
+}
+
+func (s *CheckpointStore) finishedBefore(pr, head string, written time.Time) bool {
+	if pr == "" || head == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(s.dir, store.CheckpointFinishMarker(finishKey(pr, head))))
+	if err != nil {
+		return false
+	}
+	cutoff, err := time.Parse(time.RFC3339Nano, string(data))
+	return err == nil && written.Before(cutoff)
 }
 
 func (s *CheckpointStore) Delete(key string) error {
@@ -521,7 +561,7 @@ func (c *checkpointCoordinator) clear() {
 	}
 }
 
-func (c *checkpointCoordinator) surveyState(common CommonPrompts, surveyTaskText string) (agent.Result, AgentReport, bool) {
+func (c *checkpointCoordinator) surveyState(common CommonPrompts, opts Options, toolset []agent.Tool) (agent.Result, AgentReport, bool) {
 	if c == nil {
 		return agent.Result{}, AgentReport{}, false
 	}
@@ -540,9 +580,15 @@ func (c *checkpointCoordinator) surveyState(common CommonPrompts, surveyTaskText
 		}
 		taskText := c.cp.SurveyTask
 		if taskText == "" {
-			taskText = surveyTaskText
+			taskText = opts.surveyTaskText
 		}
 		msgs = syntheticSurveyHistory(common, taskText, summaryText)
+	}
+	if len(c.cp.Directions) == 0 {
+		msgs = restoredPlannerHistory(opts, common, toolset, agent.Result{Text: c.cp.SurveyText, Messages: msgs})
+		if msgs == nil {
+			return agent.Result{}, AgentReport{}, false
+		}
 	}
 	var report AgentReport
 	if c.cp.SurveyReport != nil {

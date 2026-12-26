@@ -11,6 +11,30 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 )
 
+func TestCheckpointBilledCorrectionBeforeUnbilledFailure(t *testing.T) {
+	for _, wantRefusals := range []int{0, 1, 2} {
+		var saved TurnCheckpoint
+		cfg := RunConfig{Model: "m", MaxTurns: 5, Tools: []Tool{readTool()}, SearchCheckpointAfter: 2,
+			Finish:       func(string) (json.RawMessage, error) { return nil, errors.New("invalid") },
+			OnCheckpoint: func(cp TurnCheckpoint) { saved = cp }}
+		interrupt := &llm.HTTPError{StatusCode: 503, RetryAfter: time.Hour}
+		bad := textEvents("invalid", "stop")
+		bad[1].Usage = &llm.Usage{Reasoning: 9}
+		client := &fakeStreamer{responses: [][]llm.Event{toolEvents("read_file", `{"path":"a.go"}`), bad}}
+		for range wantRefusals {
+			client.responses = append(client.responses, toolEvents("grep", "{}"))
+		}
+		client.errs = append(make([]error, len(client.responses)), interrupt)
+		client.responses = append(client.responses, nil)
+		res, err := Run(t.Context(), client, cfg, []llm.Part{{Text: "task"}})
+		if !errors.Is(err, interrupt) || saved.CompletedTurns != 1 || len(saved.Messages) != 3 || saved.FormatRetries != 0 ||
+			saved.PriorUsage != res.Usage || saved.PriorBudgetOutput() != 11+2*wantRefusals || saved.DisabledToolTurns != wantRefusals ||
+			saved.SearchCheckpointFired || saved.SearchCheckpointRounds != 1 || res.Stats.SearchCheckpointFired {
+			t.Fatalf("refusals=%d: err=%v usage=%+v saved=%+v", wantRefusals, err, res.Usage, saved)
+		}
+	}
+}
+
 func TestCheckpointRefusalBeforeFirstUsefulToolTurn(t *testing.T) {
 	var saved TurnCheckpoint
 	cfg := RunConfig{Model: "m", MaxTurns: 12, Finish: func(string) (json.RawMessage, error) { return nil, errors.New("invalid JSON") },

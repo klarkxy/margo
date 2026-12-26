@@ -46,6 +46,36 @@ func TestCheckpointRequirementIdentity(t *testing.T) {
 	}
 }
 
+func TestCheckpointIncompleteDiscoveryValidatesMentionedRequirement(t *testing.T) {
+	link := source.LinkedIssue{Number: 42, Relation: "closing", Title: "required", Body: "one\r\ntwo"}
+	for _, tc := range []struct {
+		name, title, body, readError string
+		reuse                        bool
+	}{
+		{"normalized", "required", "one\ntwo", "", true},
+		{"unavailable", "", "", "timeout", true},
+		{"body changed", "required", "three", "", false},
+		{"title changed", "different", "one\ntwo", "", false},
+		{"body removed", "required", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cp Checkpoint
+			cp.refreshRequirements(&source.PRRef{Issues: []source.LinkedIssue{link}})
+			digest := cp.Requirements[42]
+			partial := &source.PRRef{DiscoveryNote: "closing lookup failed", Issues: []source.LinkedIssue{
+				{Number: 42, Relation: "mention", Title: tc.title, Body: tc.body, ReadError: tc.readError},
+				{Number: 43, Relation: "mention", Title: "unrelated"},
+			}}
+			if got := cp.refreshRequirements(partial); got != tc.reuse {
+				t.Fatalf("reuse = %v, want %v", got, tc.reuse)
+			}
+			if len(cp.Requirements) != 1 || cp.Requirements[42] != digest || cp.RequirementLinks.Kinds[42] != "closing" || cp.RequirementLinks.Titles[42] != link.Title {
+				t.Fatal("changed confirmed requirements during partial discovery")
+			}
+		})
+	}
+}
+
 func TestCheckpointRequirementsRetainLastKnownFactsAcrossOutages(t *testing.T) {
 	link := source.LinkedIssue{Number: 12, Relation: "closing", Body: "one\r\ntwo", Title: "test"}
 	pr := &source.PRRef{Issues: []source.LinkedIssue{link}}

@@ -25,26 +25,43 @@ func receiptSource(reads []contextReadWindow, tool, path, body string, first, la
 // handoff. Never reread disk or grant the worker the survey's entire range.
 // If the original source cannot be proven, restart without seeding evidence.
 func RebaseReadReceipts(old, next *TurnCheckpoint) bool {
+	// Most workers do not have receipts. Avoid parsing both survey
+	// transcripts in that case, especially for a large parallel fan-out.
+	tail := next.Messages[next.BaseHistoryLen:]
+	if !slices.ContainsFunc(tail, func(msg llm.Message) bool {
+		return slices.ContainsFunc(msg.Parts, func(part llm.Part) bool {
+			return part.ToolResult != nil && !part.ToolResult.IsError && strings.Contains(part.ToolResult.Content, dedupReceiptPrefix)
+		})
+	}) {
+		return true
+	}
+	// Maintain both indexes in delivery order, including earlier results
+	// in this turn and earlier sections of the same read_files result.
+	reads := receiptHistory{
+		before: collectContextReads(old.Messages[:old.BaseHistoryLen]),
+		after:  collectContextReads(next.Messages[:next.BaseHistoryLen]),
+	}
 	calls := make(map[string]*llm.ToolUse)
-	for i, msg := range next.Messages[next.BaseHistoryLen:] {
+	for i, msg := range tail {
 		for j, part := range msg.Parts {
 			if call := part.ToolUse; call != nil {
 				calls[call.ID] = call
 			}
 			result := part.ToolResult
-			if result == nil || result.IsError || !strings.Contains(result.Content, dedupReceiptPrefix) {
+			if result == nil || result.IsError {
 				continue
 			}
 			call := calls[result.ToolUseID]
 			if call == nil {
-				return false
+				if strings.Contains(result.Content, dedupReceiptPrefix) {
+					return false
+				}
+				continue
 			}
 			if !isSingleDedupReadTool(call.Name) && call.Name != "read_files" {
 				continue
 			}
-			before := old.Messages[:old.BaseHistoryLen+i]
-			after := next.Messages[:next.BaseHistoryLen+i]
-			content, ok := rebaseReadResult(call, result.Content, before, after)
+			content, ok := reads.rebaseResult(call, result.Content)
 			if !ok {
 				return false
 			}
@@ -60,51 +77,59 @@ func RebaseReadReceipts(old, next *TurnCheckpoint) bool {
 	return true
 }
 
-func rebaseReadResult(call *llm.ToolUse, content string, before, after []llm.Message) (string, bool) {
-	var oldReads, newReads []contextReadWindow
-	restore := func(tool, path, section string) (string, bool) {
-		if !IsDedupReceipt(section) {
-			return section, true
+type receiptHistory struct {
+	before, after []contextReadWindow
+}
+
+func (r *receiptHistory) restore(tool, path string, outline bool, section string) (string, bool) {
+	if !IsDedupReceipt(section) {
+		if w, ok := extractReadWindow(tool, path, outline, section); ok {
+			r.before = append(r.before, w)
+			r.after = append(r.after, w)
 		}
-		first, last, ok := parseDedupReceiptSpan(section)
-		if !ok {
-			return "", false
-		}
-		if oldReads == nil {
-			oldReads = collectContextReads(before)
-			newReads = collectContextReads(after)
-		}
-		old, ok := receiptSource(oldReads, tool, path, section, first, last)
-		if !ok {
-			return "", false
-		}
-		if current, ok := receiptSource(newReads, tool, path, section, first, last); ok && current.content == old.content {
-			return section, true
-		}
-		return old.numberedExcerpt(first, last)
+		return section, true
 	}
+	first, last, ok := parseDedupReceiptSpan(section)
+	if !ok || outline {
+		return "", false
+	}
+	old, ok := receiptSource(r.before, tool, path, section, first, last)
+	if !ok {
+		return "", false
+	}
+	if current, ok := receiptSource(r.after, tool, path, section, first, last); ok && current.content == old.content {
+		return section, true
+	}
+	excerpt, ok := old.numberedExcerpt(first, last)
+	if w, valid := extractReadWindow(tool, path, false, excerpt); ok && valid {
+		r.after = append(r.after, w)
+	}
+	return excerpt, ok
+}
+
+func (r *receiptHistory) rebaseResult(call *llm.ToolUse, content string) (string, bool) {
+	// Malformed or compacted results cannot seed a later receipt. They
+	// need no rewriting themselves unless they contain a receipt.
+	unparsed := func() (string, bool) { return content, !strings.Contains(content, dedupReceiptPrefix) }
 	if call.Name != "read_files" {
 		args, ok := parseReadCallArgs(call.Args)
-		if !ok || args.Outline {
-			return "", false
+		if !ok {
+			return unparsed()
 		}
-		return restore(call.Name, args.Path, content)
+		return r.restore(call.Name, args.Path, args.Outline, content)
 	}
 	args, ok := parseBatchReadCallArgs(call.Args)
 	if !ok {
-		return "", false
+		return unparsed()
 	}
 	parts, ok := splitBatchReadSections(content, len(args.Files))
 	if !ok {
-		return "", false
+		return unparsed()
 	}
 	var out strings.Builder
 	for i, part := range parts {
 		item := args.Files[i]
-		if item.Outline && IsDedupReceipt(part) {
-			return "", false
-		}
-		body, ok := restore(effectiveReadToolName(item.Base), item.Path, part)
+		body, ok := r.restore(effectiveReadToolName(item.Base), item.Path, item.Outline, part)
 		if !ok {
 			return "", false
 		}

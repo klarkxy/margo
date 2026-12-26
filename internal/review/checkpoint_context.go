@@ -2,10 +2,12 @@ package review
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/state"
@@ -88,13 +90,15 @@ func beginCheckpoint(opts Options, common CommonPrompts, key string) (*checkpoin
 		// success cleanup delete it after a failed import.
 		return skip(err)
 	}
-	if opts.Fresh {
-		if err := store.DeleteCheckpointFiles(s.dir, key); err != nil {
+	c := newCheckpointCoordinator(s, key, opts.checkpointEndpoint(), false)
+	// Finish a previously interrupted import before any path (including
+	// --fresh and requirements invalidation) can remove its only receipt.
+	if old := c.cp.ImportedFrom; old != "" {
+		if err := s.repairImportMarker(old, key); err != nil {
 			return skip(err)
 		}
 	}
-	c := newCheckpointCoordinator(s, key, opts.checkpointEndpoint(), opts.Fresh)
-	if !c.cp.refreshRequirements(opts.Input.PR) {
+	if opts.Fresh || s.finishedBefore(c.cp.PR, c.cp.Head, c.cp.UpdatedAt) || !c.cp.refreshRequirements(opts.Input.PR) {
 		if err := store.DeleteCheckpointFiles(s.dir, key); err != nil {
 			return skip(err)
 		}
@@ -118,8 +122,21 @@ func (cp *Checkpoint) refreshMessages(common CommonPrompts, opts Options) {
 			msgs[0].Parts[1].Text = common.Change
 		}
 	}
+	// Folding only removes files as the diff budget shrinks. Do not replay
+	// shorthand referring to lines no longer supplied in the common diff.
+	mayHide := len(common.FoldedFiles) > 0 && (cp.DiffBudget == 0 || common.DiffBudget < cp.DiffBudget)
+	cp.DiffBudget = common.DiffBudget
+	if mayHide && hasHiddenDiffReferences(cp.SurveyMessages, 0, common.Change) {
+		// Keep the summary, plan and completed directions. Workers with a
+		// clean tail can rebase onto the resulting synthetic survey.
+		cp.SurveyMessages, cp.SurveyCache = nil, nil
+	}
 	refresh(cp.SurveyMessages)
 	for name, turn := range cp.InProgressAgents {
+		if mayHide && hasHiddenDiffReferences(turn.Messages, turn.BaseHistoryLen, common.Change) {
+			delete(cp.InProgressAgents, name)
+			continue
+		}
 		refresh(turn.Messages)
 		// A v7 recheck task can itself contain raw/long thread replies.
 		if name == "recheck" && len(opts.Input.Prior) > 0 && turn.BaseHistoryLen >= 0 && turn.BaseHistoryLen < len(turn.Messages) {
@@ -129,6 +146,49 @@ func (cp *Checkpoint) refreshMessages(common CommonPrompts, opts Options) {
 			}
 		}
 	}
+}
+
+func hasHiddenDiffReferences(msgs []llm.Message, start int, change string) bool {
+	if start < 0 || start >= len(msgs) || len(msgs[0].Parts) < 2 || msgs[0].Parts[1].Text == change {
+		return false
+	}
+	for _, msg := range msgs[start:] {
+		for _, part := range msg.Parts {
+			if result := part.ToolResult; result != nil && !result.IsError &&
+				(strings.Contains(result.Content, "[Same as diff: head lines ") || strings.Contains(result.Content, "[Matches in diff at head lines ")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func plannerInitial(opts Options, common CommonPrompts, history []llm.Message) []llm.Part {
+	hints := plannerHints(common.changeHintsFor(opts.Input), history)
+	task := planTaskWithOptionsAndMax(opts.Input, hints, opts.Language, opts.Experiments.ReasoningFirst, opts.effectiveScaleBudget().MaxDirections)
+	return []llm.Part{{Kind: llm.PartText, Text: task}}
+}
+
+// A completed survey can outlive the window it was collected in. Check
+// the actual next request, even when the planner has no saved turn yet.
+func restoredPlannerHistory(opts Options, common CommonPrompts, tools []agent.Tool, survey agent.Result) []llm.Message {
+	cfg := agent.RunConfig{System: common.System, Tools: tools, ContextWindow: opts.ContextWindow}
+	fits := func(history []llm.Message) bool {
+		task := llm.Message{Role: "user", Parts: plannerInitial(opts, common, history)}
+		return cfg.PromptFits(append(slices.Clip(history), task))
+	}
+	if fits(survey.Messages) {
+		return survey.Messages
+	}
+	if strings.TrimSpace(survey.Text) != "" {
+		if slim := slimSurveyHistory(common, opts.surveyTaskText, survey, opts.ContextWindow, false); fits(slim) {
+			return slim
+		}
+		if summary := syntheticSurveyHistory(common, opts.surveyTaskText, survey.Text); fits(summary) {
+			return summary
+		}
+	}
+	return nil
 }
 
 // Older snapshots predate explicit attempt-only part markers. Only recognize

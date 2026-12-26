@@ -29,6 +29,16 @@ func (c *checkpointCoordinator) runAgent(ctx context.Context, name string, clien
 	}
 	if save := cfg.OnCheckpoint; save != nil {
 		cfg.OnCheckpoint = func(turn agent.TurnCheckpoint) {
+			// An accounting-only fallback has no evidence of its own. Neither
+			// its refusal nor its expiry may displace an unaccepted snapshot.
+			if !ownsTurn && turn.CompletedTurns == 0 {
+				c.mu.Lock()
+				_, pinned := c.cp.InProgressAgents[name]
+				c.mu.Unlock()
+				if pinned {
+					return
+				}
+			}
 			ownsTurn = true
 			save(turn)
 		}
@@ -57,7 +67,7 @@ func (c *checkpointCoordinator) agentHooks(name string, cfg agent.RunConfig) (*a
 	existing, ok := c.cp.InProgressAgents[name]
 	c.mu.Unlock()
 	var resume *agent.TurnCheckpoint
-	if ok {
+	if model := workerCheckpointModel(cfg); ok && (existing.Model == "" || model == "" || existing.Model == model) {
 		clean := existing.ForRetry(cfg.MaxTurns, cfg.MaxTokens)
 		// Repair legacy records even if the next request fails before
 		// generating a new checkpoint. Other workers keep their progress.
@@ -79,14 +89,18 @@ func (c *checkpointCoordinator) agentHooks(name string, cfg agent.RunConfig) (*a
 	}
 }
 
+func workerCheckpointModel(cfg agent.RunConfig) string {
+	if model := strings.TrimSpace(cfg.CheckpointModel); model != "" {
+		return model
+	}
+	return strings.TrimSpace(cfg.Model)
+}
+
 // The same endpoint can switch between a verbatim and a slim survey handoff
 // when its reported context window changes. Validate both survey boundaries
 // before joining the current immutable prefix to the saved worker-only tail.
 func workerHistoryForRetry(turn *agent.TurnCheckpoint, cfg agent.RunConfig) *agent.TurnCheckpoint {
-	model := strings.TrimSpace(cfg.CheckpointModel)
-	if model == "" {
-		model = strings.TrimSpace(cfg.Model)
-	}
+	model := workerCheckpointModel(cfg)
 	if turn.ValidFor(model, len(cfg.History)) {
 		return turn
 	}

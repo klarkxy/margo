@@ -17,7 +17,9 @@ import (
 )
 
 const (
-	CheckpointTTL          = 48 * time.Hour
+	CheckpointTTL = 48 * time.Hour
+	// Logical size of independent checkpoint namespaces. During migration
+	// a v7 and v8 payload each count, whether copied or hard-linked.
 	checkpointCacheBytes   = 200 << 20
 	orphanCheckpointTmpAge = time.Hour
 	orphanOutputTmpAge     = 4 * time.Hour
@@ -135,15 +137,10 @@ func checkpointInventory(dir string) (map[string]*checkpointFiles, error) {
 	groups := make(map[string]*checkpointFiles)
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".lock") {
-			key := strings.TrimSuffix(name[1:], ".lock")
-			// A crash may leave a lock file with no associated checkpoint.
-			if ValidateCheckpointKey(key) == nil {
-				if info, err := entry.Info(); err == nil && info.Mode().IsRegular() && time.Since(info.ModTime()) > CheckpointTTL {
-					if release, err := acquireCheckpoint(dir, key, true); err == nil {
-						release()
-					}
-				}
+		if strings.HasPrefix(name, ".") && (strings.HasSuffix(name, ".lock") || strings.HasSuffix(name, ".finished")) {
+			key, _, _ := strings.Cut(name[1:], ".")
+			if ValidateCheckpointKey(key) == nil && (name == "."+key+".lock" || name == CheckpointFinishMarker(key)) {
+				expireCheckpointMetadata(dir, key, entry)
 			}
 			continue
 		}
@@ -176,6 +173,26 @@ func checkpointInventory(dir string) (map[string]*checkpointFiles, error) {
 		group.size += info.Size()
 	}
 	return groups, nil
+}
+
+// A crash can leave a lock with no record. Completion cutoffs can also
+// outlive every key they matched. Both use the same lease as their writer.
+func expireCheckpointMetadata(dir, key string, entry os.DirEntry) {
+	info, err := entry.Info()
+	if err != nil || !info.Mode().IsRegular() || time.Since(info.ModTime()) <= CheckpointTTL {
+		return
+	}
+	release, err := acquireCheckpoint(dir, key, true)
+	if err != nil {
+		return
+	}
+	defer release() // Unlock removes a stale lock.
+	if entry.Name() == CheckpointFinishMarker(key) {
+		path := filepath.Join(dir, entry.Name())
+		if current, err := os.Lstat(path); err == nil && os.SameFile(info, current) {
+			_ = os.Remove(path)
+		}
+	}
 }
 
 // Recheck the record under the lease. A save between the directory scan and
@@ -290,6 +307,7 @@ func cleanupCheckpoints(dir string, now time.Time, limit int64) {
 					err := group.remove(dir)
 					release()
 					if err == nil {
+						delete(groups, group.key)
 						continue
 					}
 				} else {
@@ -303,12 +321,7 @@ func cleanupCheckpoints(dir string, now time.Time, limit int64) {
 	if total <= limit {
 		return
 	}
-	// TTL and orphan removal (or an overlapping PR event) may have freed
-	// only part of a group. Recount before considering any live records.
-	groups, err = checkpointInventory(dir)
-	if err == nil {
-		evictCheckpoints(dir, groups, now, limit)
-	}
+	evictCheckpoints(dir, groups, now, limit)
 }
 
 func evictCheckpoints(dir string, groups map[string]*checkpointFiles, now time.Time, limit int64) {
@@ -339,42 +352,54 @@ func evictCheckpoints(dir string, groups map[string]*checkpointFiles, now time.T
 				release()
 				continue
 			}
+			// The concurrent PR sweep may already have removed a newer
+			// record. Confirm enough bytes still exist before evicting
+			// anything, even the first and oldest candidate.
+			if !checkpointLimitExceeded(dir, retained, limit) {
+				release()
+				break
+			}
 			err := group.remove(dir)
 			release()
 			if err == nil {
 				total -= group.size
-				continue
 			}
 		}
-		// The group may have disappeared between inventory and acquisition,
-		// or only some removals succeeded. Do not evict a second record on
-		// account of bytes already freed by the first.
-		total -= group.missingBytes(dir)
 	}
 }
 
-func (g *checkpointFiles) missingBytes(dir string) int64 {
-	var freed int64
-	check := func(file os.FileInfo) {
+// Only count bytes confirmed on disk, up to the original snapshot sizes.
+// Stop as soon as the limit is exceeded. Newer groups are least likely to
+// have been removed by our own previous LRU passes.
+func checkpointLimitExceeded(dir string, groups []*checkpointFiles, limit int64) bool {
+	count := func(file os.FileInfo) {
 		current, err := os.Lstat(filepath.Join(dir, file.Name()))
-		if errors.Is(err, os.ErrNotExist) {
-			freed += file.Size()
-		} else if err == nil && current.Size() < file.Size() {
-			freed += file.Size() - current.Size()
+		if err == nil && current.Mode().IsRegular() {
+			limit -= min(file.Size(), current.Size())
 		}
 	}
-	if g.record != nil {
-		check(g.record)
+	for i := len(groups) - 1; i >= 0; i-- {
+		group := groups[i]
+		if group.record != nil {
+			count(group.record)
+		}
+		for _, tmp := range group.temps {
+			count(tmp)
+		}
+		if limit < 0 {
+			return true
+		}
 	}
-	for _, tmp := range g.temps {
-		check(tmp)
-	}
-	return freed
+	return false
 }
 
 // Do not use .tmp: an older client would discard the marker after an hour.
 // Reclaim it with the source, or as an orphan if an older client deletes it.
 func CheckpointImportMarker(key string) string { return "." + key + ".imported" }
+
+// Completion cutoffs cover all input keys for one PR revision. Their lifetime
+// is bounded by the same TTL as the records they invalidate.
+func CheckpointFinishMarker(key string) string { return "." + key + ".finished" }
 
 // A saved result can predate the latest checkpoint that still refers to it.
 // Keep the orphan grace periods for older writers without leases.

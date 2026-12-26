@@ -114,6 +114,75 @@ func TestLegacyCheckpointUpgradeOwnsBothKeysAndPreservesOutputs(t *testing.T) {
 	}
 }
 
+func TestCheckpointImportWithoutHardLinksIsExclusive(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "target")
+	if err := os.WriteFile(src, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noLinks := func(string, string) error { return errors.ErrUnsupported }
+	if created, err := importPayload(src, dst, info, noLinks); err != nil || !created {
+		t.Fatalf("copy failed: created=%v err=%v", created, err)
+	}
+	if data, err := os.ReadFile(dst); err != nil || string(data) != "original" {
+		t.Fatal("copy lost payload")
+	}
+	if err := os.WriteFile(dst, []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if created, err := importPayload(src, dst, info, noLinks); err == nil || created {
+		t.Fatal("accepted unrelated copy")
+	}
+	for path, want := range map[string]string{src: "original", dst: "unrelated"} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != want {
+			t.Fatalf("changed %s", path)
+		}
+	}
+}
+
+func TestCheckpointImportRepairsInterruptedMarkerBeforeCleanup(t *testing.T) {
+	for _, fresh := range []bool{false, true} {
+		opts, common, old, key := legacyFixture(t)
+		s := opts.Checkpoints
+		if err := s.Save(&Checkpoint{Version: checkpointFormatVersion, Key: old, SurveyDone: true, SurveyText: "legacy"}); err != nil {
+			t.Fatal(err)
+		}
+		c, release := beginCheckpoint(opts, common, key)
+		release()
+		if c == nil || c.cp.ImportedFrom != old {
+			t.Fatal("missing migration source")
+		}
+		// Simulate termination after publishing v8, before marking v7.
+		marker := filepath.Join(s.dir, store.CheckpointImportMarker(old))
+		if err := os.Remove(marker); err != nil {
+			t.Fatal(err)
+		}
+		opts.Fresh = fresh
+		opts.Input.BaseTip = "new base"
+		newCommon := BuildCommonWithBudget(opts.Input, opts.Language, opts.ContextWindow)
+		c, release = beginCheckpoint(opts, newCommon, key)
+		if c == nil || c.cp.SurveyDone == fresh {
+			t.Fatal("unexpected recovered state")
+		}
+		c.finish(opts)
+		release()
+		opts.Fresh = false
+		opts.Input.BaseTip = ""
+		next, release := beginCheckpoint(opts, common, key)
+		release()
+		if next == nil || next.cp.SurveyDone {
+			t.Fatal("reimported completed work")
+		}
+		if original, err := s.Load(old); err != nil || original == nil || original.SurveyText != "legacy" {
+			t.Fatal("repair damaged source")
+		}
+	}
+}
+
 func TestCheckpointRetryAdaptsChangedSurveyHandoffOnlyOnSameEndpoint(t *testing.T) {
 	common := CommonPrompts{Repository: "repo", Change: "diff"}
 	survey := largeCitedSurvey(common)

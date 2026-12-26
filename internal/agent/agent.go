@@ -360,17 +360,19 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
 		})
 		deltaUsage.Add(retryUsage)
-		if err != nil && retryUsage != (llm.Usage{}) && ctx.Err() == nil {
+		if err != nil && retryUsage != (llm.Usage{}) {
 			progress.updateUsage(cumulativeUsage(), false)
 		}
 		if elapsed := time.Since(reqStart); elapsed > slowest {
 			slowest = elapsed
 		}
 		if err != nil {
-			if stats.StopReason == StopReasonNone {
-				if contextWindowRejected(err) {
-					stats.StopReason = StopReasonContextWindow
-				} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// A provider rejection invalidates this history even if a local
+			// reminder already requested a final reply.
+			if contextWindowRejected(err) {
+				stats.StopReason = StopReasonContextWindow
+			} else if stats.StopReason == StopReasonNone {
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					stats.StopReason = StopReasonDeadline
 				} else if cfg.RemainingTime != nil {
 					if rem, _, ok := cfg.RemainingTime(); ok && rem <= 0 {
@@ -442,6 +444,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				}
 				return Result{Text: text, Raw: append(json.RawMessage(nil), raw...), Usage: deltaUsage, Messages: messages, Stats: resultStats()}, nil
 			}
+			// Charge the unusable answer even if the next request returns
+			// no usage, or this was the final correction attempt.
+			progress.updateUsage(cumulativeUsage(), false)
 			if stats.FormatRetries >= maxFormatRetries {
 				if cfg.Observer != nil {
 					cfg.Observer.OnTurn(TurnEvent{
@@ -512,8 +517,18 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			limitReason = StopReasonTurns
 		}
 		var injectedCause string
-		searchCheckpoint.recordRound(cfg.Tools, calls)
-		if searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || limitReason != StopReasonNone) {
+		if turnToolChoice == llm.ToolChoiceNone {
+			// Account for the request as sent, before this turn can newly
+			// trigger a limit reminder. Expired budgets keep only usage.
+			if !contextFuseActive && !timeNear && !tokenNear && stats.StopReason != StopReasonDeadline && stats.StopReason != StopReasonTokens {
+				progress.rejectToolTurn(cfg, initial, cumAfter)
+			} else {
+				progress.updateUsage(cumAfter, false)
+			}
+		} else {
+			searchCheckpoint.recordRound(cfg.Tools, calls)
+		}
+		if turnToolChoice != llm.ToolChoiceNone && searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || limitReason != StopReasonNone) {
 			if searchCheckpoint.apply(&messages, frozenEnd) {
 				stats.SearchCheckpointFired = true
 				injectedCause = "search_checkpoint"
@@ -576,8 +591,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				cause = injectedCause
 			}
 			progress.save(*snapshot, cause, limitReason == StopReasonDeadline || limitReason == StopReasonTokens)
-		} else if turnToolChoice == llm.ToolChoiceNone && !limitReminderUsed && !contextFuseActive && ctx.Err() == nil {
-			progress.rejectToolTurn(cfg, initial, cumulativeUsage())
 		}
 		if cfg.Observer != nil {
 			cfg.Observer.OnTurn(TurnEvent{

@@ -122,6 +122,7 @@ func (cp *TurnCheckpoint) ForRetry(maxTurns, maxTokens int) *TurnCheckpoint {
 		}
 	}
 	if end < len(msgs) {
+		clean.rollbackSearch(msgs[end:])
 		clean.ToolCalls = maps.Clone(cp.ToolCalls)
 		clean.ToolFailureStreaks = maps.Clone(cp.ToolFailureStreaks)
 		for _, msg := range msgs[end:] {
@@ -165,6 +166,26 @@ func (cp *TurnCheckpoint) ForRetry(maxTurns, maxTokens int) *TurnCheckpoint {
 		return nil
 	}
 	return &clean
+}
+
+// Old writers advanced the search tracker on rejected tool turns. It
+// stopped counting at the first reminder, which may be in the removed tail.
+func (cp *TurnCheckpoint) rollbackSearch(tail []llm.Message) {
+	rounds := 0
+	for _, msg := range tail {
+		if msg.Role == "assistant" && isReadOnlySearchRound(nil, toolUses(msg)) {
+			rounds++
+		}
+		if cp.SearchCheckpointFired && msg.Role == "user" && slices.ContainsFunc(msg.Parts, func(p llm.Part) bool {
+			return p.Kind == llm.PartText && p.Text == DefaultSearchCheckpointPrompt
+		}) {
+			cp.SearchCheckpointFired = false
+			break
+		}
+	}
+	if !cp.SearchCheckpointFired {
+		cp.SearchCheckpointRounds = max(0, cp.SearchCheckpointRounds-rounds)
+	}
 }
 
 func ExtractCacheMarks(messages []llm.Message) [][2]int {
@@ -267,6 +288,9 @@ func (p *retryProgress) updateUsage(usage llm.Usage, rejected bool) {
 	if p.last == nil || p.publish == nil {
 		return
 	}
+	if !rejected && p.last.PriorUsage == usage && p.last.PriorBudgetOutput() == p.budgetOutput {
+		return
+	}
 	turn := *p.last
 	turn.PriorUsage = usage
 	turn.BudgetOutputTokens = p.budgetOutput
@@ -309,13 +333,14 @@ func contextWindowRejected(err error) bool {
 	return false
 }
 
-// CheckpointFits uses the same reserve as the live context fuse, including
-// the current endpoint's system text and tool schemas before the first request.
 func (cfg RunConfig) CheckpointFits(cp *TurnCheckpoint) bool {
-	if cp == nil {
-		return false
-	}
-	_, near := checkWindowSafetyFuse(cfg.ContextWindow, 0, cfg.System, toolDefs(cfg.Tools), cp.Messages, 0)
+	return cp != nil && cfg.PromptFits(cp.Messages)
+}
+
+// PromptFits uses the live fuse's reserve and the current system and tool
+// schemas for both resumed turns and completed survey handoffs.
+func (cfg RunConfig) PromptFits(messages []llm.Message) bool {
+	_, near := checkWindowSafetyFuse(cfg.ContextWindow, 0, cfg.System, toolDefs(cfg.Tools), messages, 0)
 	return !near
 }
 

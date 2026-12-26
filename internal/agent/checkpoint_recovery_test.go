@@ -86,6 +86,32 @@ func TestRetryRollsBackRejectedToolCallsAfterFormatError(t *testing.T) {
 	}
 }
 
+func TestRetryRollsBackOnlyDiscardedSearchRounds(t *testing.T) {
+	for _, fired := range []string{"kept", "removed", "pending"} {
+		turn := TurnCheckpoint{CompletedTurns: 4, FormatRetries: 1, SearchCheckpointFired: fired != "pending",
+			Messages: []llm.Message{llm.TextMessage("user", "task")}}
+		for i, id := range []string{"kept", "removed", "last"} {
+			if i == 1 {
+				turn.Messages = append(turn.Messages, llm.TextMessage("assistant", "bad"), llm.TextMessage("user", "repair"))
+			}
+			call := llm.ToolUse{ID: id, Name: "grep"}
+			result := []llm.Part{toolResultPart(call, "output", i > 0)}
+			if id == fired {
+				result = append(result, llm.Part{Kind: llm.PartText, Text: DefaultSearchCheckpointPrompt})
+				turn.SearchCheckpointRounds = i + 1
+			}
+			turn.Messages = append(turn.Messages, llm.Message{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &call}}}, llm.Message{Role: "user", Parts: result})
+		}
+		if fired == "pending" {
+			turn.SearchCheckpointRounds = 3
+		}
+		clean := turn.ForRetry(12, 0)
+		if clean == nil || clean.CompletedTurns != 1 || clean.SearchCheckpointRounds != 1 || clean.SearchCheckpointFired != (fired == "kept") {
+			t.Fatalf("%s: invalid search state: %+v", fired, clean)
+		}
+	}
+}
+
 func TestRetrySavesOnlyCleanToolTurn(t *testing.T) {
 	for _, deadline := range []bool{true, false} {
 		client := &fakeStreamer{responses: [][]llm.Event{
@@ -101,10 +127,13 @@ func TestRetrySavesOnlyCleanToolTurn(t *testing.T) {
 			cfg.RemainingTime = func() (time.Duration, time.Duration, bool) { return time.Second, time.Minute, true }
 		}
 		res, err := Run(t.Context(), client, cfg, []llm.Part{{Text: "task"}})
-		if err == nil || res.Stats.FormatRetries != 2 || res.Stats.LimitReminderFired != deadline || len(snapshots) != 1 {
+		if err == nil || res.Stats.FormatRetries != 2 || res.Stats.LimitReminderFired != deadline || len(snapshots) != 4 {
 			t.Fatalf("deadline=%t: %+v saved=%d err=%v", deadline, res.Stats, len(snapshots), err)
 		}
-		cp := snapshots[0]
+		cp := snapshots[len(snapshots)-1]
+		if cp.PriorUsage != res.Usage || cp.PriorBudgetOutput() != 8 {
+			t.Fatalf("correction usage lost: %+v, result %+v", cp, res.Usage)
+		}
 		data, _ := json.Marshal(cp)
 		if cp.CompletedTurns != 1 || cp.LimitReminderUsed || cp.LimitReminderActive || cp.LimitReminderFired || cp.StopReason != "" ||
 			cp.FormatRetries != 0 || len(cp.Messages) != 3 || strings.Contains(string(data), limitReminderText) {

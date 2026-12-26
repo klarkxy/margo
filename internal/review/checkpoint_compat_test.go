@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
@@ -24,6 +25,50 @@ func legacyFixture(t *testing.T) (Options, CommonPrompts, string, string) {
 	opts.checklists = newChecklistSnapshot(t.Context(), in, false, 0)
 	common := BuildCommonWithBudget(in, "en", opts.ContextWindow)
 	return opts, common, checkpointFingerprint(common, opts, opts.checklists, true), ComputeInputFingerprint(common, opts)
+}
+
+func TestCheckpointFinishBlocksReuseBeforeSweep(t *testing.T) {
+	opts, common, old, key := legacyFixture(t)
+	s := opts.Checkpoints
+	cutoff := time.Now().UTC()
+	for _, k := range []string{old, key} {
+		cp := Checkpoint{Version: checkpointFormatVersion, Key: k, SurveyDone: true, SurveyText: "finished", UpdatedAt: cutoff.Add(-time.Minute)}
+		if k == key {
+			cp.setOwner(opts.Input)
+		}
+		if err := s.Save(&cp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.RecordFinish("O/R#7", "REVISION", cutoff); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordFinish("o/r#7", "revision", cutoff.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if s.finishedBefore("o/r#8", "revision", time.Time{}) || s.finishedBefore("o/r#7", "next", time.Time{}) ||
+		s.finishedBefore("o/r#7", "revision", cutoff) {
+		t.Fatal("finish crossed PR, head or writer boundary")
+	}
+	// No sweep has run, and a new store has no in-memory state to rely on.
+	opts.Checkpoints = NewCheckpointStore(s.dir)
+	c, release := beginCheckpoint(opts, common, key)
+	if c == nil || c.cp.SurveyDone {
+		t.Fatal("reused finished work")
+	}
+	c.recordSurveyDone(agent.Result{Text: "new"}, AgentReport{}, "task")
+	release()
+	c, release = beginCheckpoint(opts, common, key)
+	if c == nil || c.cp.SurveyText != "new" {
+		t.Fatal("rejected new progress")
+	}
+	c.finish(opts)
+	release()
+	c, release = beginCheckpoint(opts, common, key)
+	defer release()
+	if c == nil || c.cp.SurveyDone {
+		t.Fatal("reimported finished v7 progress")
+	}
 }
 
 func TestCheckpointV7RawLineEndingsAndLegacyExcerpts(t *testing.T) {

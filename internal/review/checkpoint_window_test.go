@@ -6,10 +6,63 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
 )
+
+func TestCheckpointRestoredSurveyFitsPlannerRequest(t *testing.T) {
+	opts, _, _, _ := legacyFixture(t)
+	opts.ContextWindow = 32_000
+	common := BuildCommonWithBudget(opts.Input, "en", opts.ContextWindow)
+	opts.surveyTaskText = surveyTaskForOpts(common, opts, opts.checklists)
+	key := ComputeInputFingerprint(common, opts)
+	c := newCheckpointCoordinator(opts.Checkpoints, key, "m", false)
+	survey := largeCitedSurvey(common)
+	survey.Messages[0].Parts = surveyInitialParts(common, opts.surveyTaskText)
+	c.recordSurveyDone(survey, AgentReport{}, opts.surveyTaskText)
+	client := &sequenceStreamer{responses: [][]llm.Event{
+		terminalEvents("", `{"directions":[{"name":"one","focus":"focus","questions":["check?"]}]}`),
+		terminalEvents("", `{"findings":[]}`),
+	}}
+	opts.Client = client
+	_, err := Run(t.Context(), opts)
+	if err != nil || len(client.requests) != 2 {
+		t.Fatalf("requests=%d err=%v", len(client.requests), err)
+	}
+	req := client.requests[0]
+	if len(req.Messages) != 3 || !strings.Contains(req.Messages[1].Parts[0].Text, survey.Text) ||
+		!strings.Contains(req.Messages[2].Parts[0].Text, "plan the review") || agent.EstimatePromptTokens(req.System, req.Tools, req.Messages) >= opts.ContextWindow {
+		t.Fatal("planner did not receive a compact survey")
+	}
+	opts.ContextWindow = 512_000
+	if got := restoredPlannerHistory(opts, common, nil, survey); len(got) != len(survey.Messages) {
+		t.Fatal("unnecessary compaction")
+	}
+	common.System = strings.Repeat("system ", 400_000)
+	if restoredPlannerHistory(opts, common, nil, survey) != nil {
+		t.Fatal("system text alone exceeds window")
+	}
+}
+
+func TestCheckpointFoldedDiffDoesNotReplayDanglingReferences(t *testing.T) {
+	old := CommonPrompts{Repository: "repo", Change: "full", DiffBudget: 160000}
+	current := CommonPrompts{Repository: "repo", Change: "folded", DiffBudget: 100000, FoldedFiles: map[string]bool{"a.go": true}}
+	for _, marker := range []string{"[Same as diff: head lines 1-10]", "[Matches in diff at head lines 1-10]"} {
+		survey := largeCitedSurvey(old)
+		survey.Messages[2].Parts[0].ToolResult.Content = marker
+		cp := Checkpoint{SurveyDone: true, SurveyText: survey.Text, SurveyMessages: survey.Messages, DiffBudget: old.DiffBudget,
+			InProgressAgents: map[string]agent.TurnCheckpoint{
+				"survey":  {CompletedTurns: 1, Messages: agent.CloneMessagesWithCacheMarks(survey.Messages[:3], nil)},
+				"planner": {BaseHistoryLen: len(survey.Messages), CompletedTurns: 1, Messages: append(agent.CloneMessagesWithCacheMarks(survey.Messages, nil), llm.TextMessage("user", "plan"))},
+			}}
+		cp.refreshMessages(current, Options{})
+		if len(cp.SurveyMessages) != 0 || cp.SurveyText == "" || !cp.SurveyDone || len(cp.InProgressAgents) != 1 || cp.InProgressAgents["planner"].CompletedTurns != 1 {
+			t.Fatal("folded evidence survived, or unaffected work was dropped")
+		}
+	}
+}
 
 func TestCheckpointRejectsOversizedResumeBeforeSeeding(t *testing.T) {
 	for _, extra := range []string{"transcript", "system", "tools"} {
@@ -42,6 +95,35 @@ func TestCheckpointRejectsOversizedResumeBeforeSeeding(t *testing.T) {
 				t.Fatal("smaller window erased useful progress")
 			}
 		})
+	}
+}
+
+func TestCheckpointProviderWindowRejectionOverridesAttemptReminder(t *testing.T) {
+	for _, deadline := range []bool{false, true} {
+		s := NewCheckpointStore(t.TempDir())
+		key := strings.Repeat("a", 64)
+		c := newCheckpointCoordinator(s, key, "m", false)
+		cfg := agent.RunConfig{Model: "m", MaxTurns: 3, Tools: []agent.Tool{staticReadTool{out: "evidence"}}}
+		if deadline {
+			cfg.RemainingTime = func() (time.Duration, time.Duration, bool) { return time.Second, time.Minute, true }
+		}
+		rejected := &llm.HTTPError{StatusCode: 400, Body: "context_length_exceeded"}
+		client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			if len(req.Messages) == 1 {
+				return toolCallEvents("id", "read_file", `{"path":"a.go"}`), nil
+			}
+			if req.ToolChoice != llm.ToolChoiceNone {
+				t.Error("expected hard reminder")
+			}
+			return nil, rejected
+		}}
+		res, err := c.runAgent(t.Context(), "planner", client, cfg, []llm.Part{{Text: "plan"}}, nil)
+		if !errors.Is(err, rejected) || res.Stats.StopReason != agent.StopReasonContextWindow {
+			t.Fatalf("deadline=%t stats=%+v err=%v", deadline, res.Stats, err)
+		}
+		if cp, err := s.Load(key); err != nil || cp == nil || len(cp.InProgressAgents) != 0 {
+			t.Fatalf("rejected planner survived: %+v %v", cp, err)
+		}
 	}
 }
 

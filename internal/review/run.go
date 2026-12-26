@@ -575,7 +575,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var surveyRes agent.Result
 		var surveyReport AgentReport
 		var surveyRestored bool
-		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.surveyTaskText); surveyRestored {
+		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts, toolset); surveyRestored {
 			result.Agents = append(result.Agents, surveyReport)
 		} else {
 			progress("survey")
@@ -1364,8 +1364,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		Finish:          directionsFinishForMax(opts.Experiments.ReasoningFirst, scaleBudget.MaxDirections, logger),
 	}
 	activeStart := time.Now()
-	hints := plannerHints(common.changeHintsFor(opts.Input), survey.Messages)
-	res, runErr := cp.runAgent(ctx, "planner", opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithOptionsAndMax(opts.Input, hints, opts.Language, opts.Experiments.ReasoningFirst, scaleBudget.MaxDirections)}}, nil)
+	res, runErr := cp.runAgent(ctx, "planner", opts.Client, cfg, plannerInitial(opts, common, survey.Messages), nil)
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
