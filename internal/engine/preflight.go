@@ -78,6 +78,35 @@ func waitingForEndpoints(waiting [][]string, endpoints []string) bool {
 	return slices.ContainsFunc(waiting, func(other []string) bool { return slices.Equal(other, endpoints) })
 }
 
+// A prepared request whose detail expired at the moment of release gets a
+// short chance to refresh. Do not hold a worker during the HTTP read or let
+// a stalled refresh block the background queue indefinitely.
+func (e *Engine) protectPriorityRefresh(key state.PRKey, r *detailRead) {
+	r.refreshing = true
+	timer := time.AfterFunc(time.Second, func() {
+		e.send(func() {
+			if !e.shutdown && e.preparingPriority[key] == r {
+				r.refreshing = false
+				e.dispatch(e.clock.Now())
+			}
+		})
+	})
+	r.stops = append(r.stops, timer.Stop)
+}
+
+func (e *Engine) priorityRefreshes(keys []state.PRKey) [][]string {
+	if len(e.preparingPriority) == 0 {
+		return nil
+	}
+	var refreshes [][]string
+	for _, key := range keys {
+		if r := e.preparingPriority[key]; r != nil && r.refreshing && !r.canceled {
+			refreshes = append(refreshes, e.admissionEndpointsForPR(e.prs[key]))
+		}
+	}
+	return refreshes
+}
+
 func (e *Engine) preflightClient() *gh.Client {
 	if x, ok := e.executor.(interface{ PreflightClient() *gh.Client }); ok {
 		return x.PreflightClient()

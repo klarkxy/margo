@@ -174,6 +174,87 @@ func TestPriorityPreflightFullPoolBoundsSlowRefreshes(t *testing.T) {
 	})
 }
 
+func TestExpiredPriorityPreflightDoesNotLoseTheOpening(t *testing.T) {
+	for _, slow := range []bool{false, true} {
+		admissionTest(t, fmt.Sprintf("slow=%t", slow), func(t *testing.T) {
+			var reads atomic.Int32
+			respond := make(chan struct{})
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /repos/o/{repo}/pulls/{num}", func(w http.ResponseWriter, r *http.Request) {
+				if r.PathValue("repo") == "local" && reads.Add(1) > 1 {
+					select {
+					case <-respond:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				fmt.Fprintf(w, `{"number":%s,"state":"open","head":{"sha":"abc"},"user":{"login":"me"},"author_association":"MEMBER","base":{"repo":{"full_name":"o/%s"}}}`, r.PathValue("num"), r.PathValue("repo"))
+			})
+			h, x, bg := startAdmissionFanout(t, 1, 1, admissionClient(mux), 2)
+			key := queuedManual(t, h, "local", "up/bg")
+			time.Sleep(6 * time.Second)
+			close(bg[0].release)
+			synctest.Wait()
+			if reads.Load() != 2 || len(x.calls) != 0 {
+				t.Fatalf("background took a released worker ahead of revalidation: reads=%d calls=%d", reads.Load(), len(x.calls))
+			}
+			if slow {
+				// A stalled refresh must not starve the existing review.
+				time.Sleep(2 * time.Second)
+				tail := x.next(t, "bg")
+				close(respond)
+				synctest.Wait()
+				close(tail.release)
+			} else {
+				close(respond)
+			}
+			started := x.next(t, "local")
+			if err := h.engine.Cancel(h.ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			h.waitFinish(started.attempt.ID)
+			if !slow {
+				tail := x.next(t, "bg")
+				close(tail.release)
+			}
+			h.waitFinish(bg[0].attempt.ID)
+		})
+	}
+}
+
+func TestCappedPreparedModelDoesNotSuppressOtherRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPriorityHarness(t)
+		h.cfg.Concurrency, h.cfg.WorkerConcurrency = 1, 1
+		h.cfg.Providers = []store.ProviderConfig{{Name: "up"}}
+		h.cfg.Models = map[string]store.ModelSettings{"up/busy": {MaxConcurrency: 1}}
+		var reads atomic.Int32
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /repos/o/{repo}/pulls/1", func(w http.ResponseWriter, r *http.Request) {
+			repo := r.PathValue("repo")
+			if repo == "free" {
+				reads.Add(1)
+			}
+			fmt.Fprintf(w, `{"number":1,"state":"open","head":{"sha":"abc"},"user":{"login":"me"},"base":{"repo":{"full_name":"o/%s"}}}`, repo)
+		})
+		h.engine.executor = queueExecutor{h.exec, admissionClient(mux)}
+		h.start()
+		defer h.stop()
+		h.releasePoll()
+		release := h.engine.pool.TryAcquire("up/busy")
+		defer release()
+		free := queuedManual(t, h, "free", "up/free")
+		time.Sleep(4 * time.Second)
+		queuedManual(t, h, "busy", "up/busy")
+		time.Sleep(2 * time.Second)
+		h.engine.DocChanged(free)
+		synctest.Wait()
+		if reads.Load() != 2 {
+			t.Fatalf("unexpected free-model preflight count %d, want 2", reads.Load())
+		}
+	})
+}
+
 func TestPriorityPreflightAgeAtAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -286,11 +367,13 @@ func TestPriorityPreflightFreshOnReplay(t *testing.T) {
 		name, outcome    string
 		class            policy.ErrorClass
 		priorFresh, want bool
+		retry, wantRetry int
 	}{
-		{"guard", state.OutcomeSuperseded, policy.ErrClassRefused, true, true},
-		{"already-consumed", state.OutcomeSuperseded, policy.ErrClassRefused, false, false},
-		{"running", state.OutcomeSuperseded, "", true, false},
-		{"interrupted", state.OutcomeInterrupted, "", true, false},
+		{"guard", state.OutcomeSuperseded, policy.ErrClassRefused, true, true, 0, 0},
+		{"already-consumed", state.OutcomeSuperseded, policy.ErrClassRefused, false, false, 0, 0},
+		{"retry-guard", state.OutcomeSuperseded, policy.ErrClassRefused, false, false, 2, 2},
+		{"running", state.OutcomeSuperseded, "", true, false, 0, 0},
+		{"interrupted", state.OutcomeInterrupted, "", true, false, 0, 0},
 	} {
 		admissionTest(t, tc.name, func(t *testing.T) {
 			h := newPriorityHarness(t)
@@ -300,6 +383,7 @@ func TestPriorityPreflightFreshOnReplay(t *testing.T) {
 				t.Fatal(err)
 			}
 			start := state.AttemptEvent{Ev: state.EvStarted, ID: "0000000000001aaaa", At: h.clock.Now(), PR: key.String(), Head: "h1", Trigger: "manual", RequestID: req.ID, Params: &state.ReviewParams{Fresh: tc.priorFresh}}
+			start.Retry = tc.retry
 			if err := h.store.AppendAttempt(start); err != nil {
 				t.Fatal(err)
 			}
@@ -313,8 +397,8 @@ func TestPriorityPreflightFreshOnReplay(t *testing.T) {
 			defer h.stop()
 			h.releasePoll()
 			a := h.awaitStarted()
-			if a.RequestID != req.ID || a.Head != "h2" || a.Params.Fresh != tc.want {
-				t.Fatalf("replayed attempt=%+v, want fresh=%t", a, tc.want)
+			if a.RequestID != req.ID || a.Head != "h2" || a.Params.Fresh != tc.want || a.Retry != tc.wantRetry {
+				t.Fatalf("replayed attempt=%+v, want fresh=%t retry=%d", a, tc.want, tc.wantRetry)
 			}
 			h.finishAndWait(a.ID, successResult(a.Head))
 		})

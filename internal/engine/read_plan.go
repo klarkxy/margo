@@ -180,6 +180,7 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 type detailRead struct {
 	batch        bool
 	priority     bool
+	refreshing   bool
 	updatedTitle string
 	waiters      []context.Context
 	stops        []func() bool

@@ -375,12 +375,14 @@ func (p *WorkerPool) TryAdmit(urgent bool, endpoints ...string) *PoolLane {
 
 // TryAdmitPriority publishes all prepared requests in FIFO order and reserves
 // the first feasible one under the same lock as releases and worker grants.
-// The returned index refers to the input order. The pool owns candidates.
-func (p *WorkerPool) TryAdmitPriority(candidates [][]string, slots int) (int, *PoolLane) {
+// The returned index refers to the input order. Refreshes may protect an
+// opening after ready candidates, but cannot launch until revalidated.
+// The pool owns both lists.
+func (p *WorkerPool) TryAdmitPriority(candidates [][]string, slots int, refreshing ...[]string) (int, *PoolLane) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	ready := p.setPriorityWaitersLocked(candidates, slots)
-	if len(ready) == 0 {
+	ready := p.setPriorityWaitersLocked(append(candidates, refreshing...), slots)
+	if len(ready) == 0 || ready[0] >= len(candidates) {
 		return -1, nil
 	}
 	i := ready[0]

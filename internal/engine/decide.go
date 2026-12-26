@@ -471,8 +471,9 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		prioritySlots := min(base-priorityRunning, base+expressConcurrency-inFlight)
 		canRunPriority := prioritySlots > 0
 		canRunNormal := total < base && inFlight < base+min(priorityActive, expressConcurrency) && workerSlots > 0
+		refreshes := e.priorityRefreshes(keys)
 		if !canRunNormal && !canRunPriority {
-			e.pool.SetPriorityWaiters(nil, 0)
+			e.pool.SetPriorityWaiters(refreshes, len(refreshes))
 			break
 		}
 
@@ -523,7 +524,16 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		for _, pr := range prepared {
 			waiting = append(waiting, e.admissionEndpointsForPR(pr))
 		}
-		if i, lane := e.pool.TryAdmitPriority(waiting, prioritySlots); lane != nil {
+		// Keep expired but previously verified requests behind fresh ones
+		// until the actor can start their refresh. Clearing them first would
+		// synchronously wake a background waiter on the same model.
+		slots := max(prioritySlots, len(refreshes))
+		for _, pr := range priorityReads {
+			if _, ok := e.preparedPriority[pr.key]; ok {
+				refreshes = append(refreshes, e.admissionEndpointsForPR(pr))
+			}
+		}
+		if i, lane := e.pool.TryAdmitPriority(waiting, slots, refreshes...); lane != nil {
 			pr := prepared[i]
 			e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
 			if pr.decision.Action != policy.ActionRun || !e.isPriorityPR(pr) || !e.priorityDetailReady(pr) {
@@ -541,6 +551,9 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		// next opening. Let a different model prepare even if that one is full.
 		var refresh *prState
 		var oldest time.Time
+		hasViableWaiter := workerSlots == 0 && slices.ContainsFunc(waiting, func(models []string) bool {
+			return e.pool.CanRefreshPriority(models...)
+		})
 		for _, pr := range priorityReads {
 			endpoints := e.admissionEndpointsForPR(pr)
 			if waitingForEndpoints(waiting, endpoints) {
@@ -555,7 +568,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 				// not immediately trigger another expired request's GET.
 				if workerSlots == 0 {
 					at := cached.fact.Started
-					if len(waiting) == 0 && (refresh == nil || at.Before(oldest) || at.Equal(oldest) && e.comparePriority(pr, refresh) < 0) {
+					if !hasViableWaiter && (refresh == nil || at.Before(oldest) || at.Equal(oldest) && e.comparePriority(pr, refresh) < 0) {
 						refresh, oldest = pr, at
 					}
 					continue
@@ -601,6 +614,9 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 					}
 					decision := pick.decision
 					e.preparingPriority[pick.key] = e.readDetail(pick, client, false, &decision)
+					if _, ok := e.preparedPriority[pick.key]; ok {
+						e.protectPriorityRefresh(pick.key, e.preparingPriority[pick.key])
+					}
 					pick.ready = false
 					continue
 				}

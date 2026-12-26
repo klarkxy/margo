@@ -56,13 +56,14 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
 		// A guarded head mismatch is refused before the runner opens a
-		// checkpoint. Carry only an unused --fresh across that handoff.
-		// Both the refusal and the original flags survive journal replay.
-		if attempt.Priority && req.ID != "" && req.Params.Fresh && attempt.Retry == 0 && len(pr.summaries) > 0 {
+		// checkpoint. Preserve the retry number and any unused --fresh
+		// across that handoff, including after journal replay.
+		if attempt.Priority && req.ID != "" && len(pr.summaries) > 0 {
 			last := pr.summaries[len(pr.summaries)-1]
 			if last.RequestID == req.ID && last.Outcome == state.OutcomeSuperseded && last.ErrorClass == policy.ErrClassRefused {
+				attempt.Retry = max(attempt.Retry, last.Retry)
 				prior := e.attempts[last.ID]
-				attempt.Params.Fresh = prior != nil && prior.Params != nil && prior.Params.Fresh
+				attempt.Params.Fresh = req.Params.Fresh && attempt.Retry == 0 && prior != nil && prior.Params != nil && prior.Params.Fresh
 			}
 		}
 	}
