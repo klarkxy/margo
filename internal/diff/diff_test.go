@@ -186,6 +186,26 @@ func TestParseIgnoresUnrecognizedLinesAfterCompletedHunk(t *testing.T) {
 	}
 }
 
+func TestNumberedFileOffsets(t *testing.T) {
+	f := &File{Path: "file.go", Status: StatusModified, Hunks: []*Hunk{
+		{HeadStart: 1, HeadCount: 1, Lines: []Line{{Kind: LineAdded, HeadLine: 1, Text: "é"}}},
+		{HeadStart: 5, Lines: []Line{{Kind: LineRemoved, BaseLine: 4, Text: "old"}}},
+	}}
+	got, offsets := NumberedFile(f, nil), f.NumberedOffsets()
+	if f.NumberedSize() != len(got) || len(offsets) != 3 || offsets[2] != len(got) {
+		t.Fatalf("unexpected numbered file or offsets: %q %v", got, offsets)
+	}
+	for i := range f.Hunks {
+		if text := got[:offsets[0]] + got[offsets[i]:offsets[i+1]]; text != NumberedFile(f, []int{i}) {
+			t.Fatalf("hunk %d: %q", i, text)
+		}
+	}
+	f.Status = StatusDeleted
+	if text, offsets := NumberedFile(f, nil), f.NumberedOffsets(); f.NumberedSize() != len(text) || len(offsets) != 1 || offsets[0] != len(text) {
+		t.Fatalf("unexpected deleted file: %q %v", text, offsets)
+	}
+}
+
 func TestNumberedFileGolden(t *testing.T) {
 	f := &File{
 		Path:    "packages/x/store.ts",
@@ -214,6 +234,31 @@ func TestNumberedFileGolden(t *testing.T) {
 		"  122   return b\n"
 	if got != want {
 		t.Fatalf("numbered diff mismatch\nwant:\n%s\ngot:\n%s", want, got)
+	}
+}
+
+func TestNumberedSizeTracksAllRenderedBytes(t *testing.T) {
+	f := &File{Path: "pkg/新.go", OldPath: "pkg/原.go", Added: 100000, Deleted: 1,
+		Hunks: []*Hunk{nil, {
+			HeadStart: 99999, HeadCount: 2, Lines: []Line{
+				{Kind: LineContext, HeadLine: 99999, Text: "é"},
+				{Kind: LineRemoved, BaseLine: 100000, Text: "a\x00b"},
+				{Kind: LineAdded, HeadLine: 100000, Text: "中文"},
+				{Kind: 0, Text: "ignored"},
+			},
+		}, {HeadStart: 100001, Lines: []Line{{Kind: LineRemoved, BaseLine: 1, Text: "old"}}}}}
+	for _, status := range []Status{StatusAdded, StatusModified, StatusRenamed, StatusCopied, StatusDeleted} {
+		f.Status = status
+		rendered := NumberedFile(f, nil)
+		offsets := f.NumberedOffsets()
+		if f.NumberedSize() != len(rendered) || offsets[len(offsets)-1] != len(rendered) ||
+			offsets[0] != len(NumberedFile(f, []int{})) {
+			t.Fatalf("status=%q size=%d actual=%d offsets=%v", status, f.NumberedSize(), len(rendered), offsets)
+		}
+		if status != StatusDeleted && (!strings.Contains(rendered, "99999   é\n") ||
+			!strings.Contains(rendered, "100000 + 中文\n") || !strings.Contains(rendered, "      - a\x00b  [base 100000]\n")) {
+			t.Fatalf("invalid line formatting: %q", rendered)
+		}
 	}
 }
 

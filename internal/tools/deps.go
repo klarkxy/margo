@@ -109,7 +109,7 @@ func (env Env) baseDependencyBlobs(ctx context.Context, path string, recursive b
 	return env.treeBlobs(ctx, env.baseRevision(), recursive, path)
 }
 
-func (env Env) treeBlobs(ctx context.Context, rev string, recursive bool, paths ...string) ([]dependencyFile, error) {
+func (env Env) listTreeBlobs(ctx context.Context, rev string, recursive bool, paths ...string) (treeListing, error) {
 	args := []string{"--literal-pathspecs", "ls-tree", "-z", "--full-tree"}
 	if recursive {
 		args = append(args, "-r")
@@ -117,7 +117,7 @@ func (env Env) treeBlobs(ctx context.Context, rev string, recursive bool, paths 
 	args = append(args, rev, "--")
 	out, err := env.git(ctx, env.RepoDir, append(args, paths...)...)
 	if err != nil {
-		return nil, err
+		return treeListing{}, err
 	}
 	var files []dependencyFile
 	for entry := range strings.SplitSeq(out, "\x00") {
@@ -130,7 +130,7 @@ func (env Env) treeBlobs(ctx context.Context, rev string, recursive bool, paths 
 			files = append(files, dependencyFile{path: name, oid: fields[2]})
 		}
 	}
-	return files, nil
+	return treeListing{files: files, bytes: len(out)}, nil
 }
 
 func (env Env) pinnedGitRepo() (gitDir, headSHA, baseSHA string) {
@@ -826,13 +826,4 @@ func (b *gitBlobBatch) gitErr(err error, msg string) error {
 		msg = err.Error()
 	}
 	return &gitError{ExitCode: gitExitCode(err), Output: b.env.sanitize(msg)}
-}
-
-func gitExitCode(err error) int {
-	code := 1
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() >= 0 {
-		code = exitErr.ExitCode()
-	}
-	return code
 }

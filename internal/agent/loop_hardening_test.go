@@ -451,6 +451,69 @@ func TestNormalizedArgsWrittenBackForDedupAndCheckpoint(t *testing.T) {
 	}
 }
 
+func TestRejectedToolArgsDoNotPoisonHistoryOrResume(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, args, want string
+	}{
+		{"truncated", "read_file", `{"path":"a.go"`, `{}`},
+		{"unknown", "missing", `{"path":`, `{}`},
+		{"schema error", "read_file", `{"path":7}`, `{"path":7}`},
+		{"trailing control tokens", "read_file", `{"path":7}<|end|>`, `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			read := callbackTool{
+				name: "read_file", schema: `{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}`,
+				fn: func(context.Context, json.RawMessage) (string, error) {
+					called = true
+					return "", nil
+				},
+			}
+			var saved TurnCheckpoint
+			logger := &streamTestLogger{t: t}
+			cfg := RunConfig{
+				Model: "fake", Tools: []Tool{read}, MaxTurns: 6,
+				Logger: logger,
+				OnCheckpoint: func(cp TurnCheckpoint) {
+					data, err := json.Marshal(cp)
+					if err != nil {
+						t.Fatalf("marshal turn %d: %v", cp.CompletedTurns, err)
+					}
+					if err := json.Unmarshal(data, &saved); err != nil {
+						t.Fatal(err)
+					}
+				},
+			}
+			first := &fakeStreamer{responses: [][]llm.Event{
+				toolEvents(tc.tool, tc.args), textEvents("done", "stop"),
+			}}
+			initial := []llm.Part{{Kind: llm.PartText, Text: "task", Cache: true}}
+			if _, err := Run(t.Context(), first, cfg, initial); err != nil {
+				t.Fatal(err)
+			}
+			if logger.replies != 2 {
+				t.Fatalf("expected both stream records, got %d", logger.replies)
+			}
+			cfg.Resume = &saved
+			resume := &fakeStreamer{responses: [][]llm.Event{textEvents("done", "stop")}}
+			if _, err := Run(t.Context(), resume, cfg, initial); err != nil {
+				t.Fatal(err)
+			}
+			if called || saved.CompletedTurns != 1 || saved.ToolFailureStreaks[tc.tool] != 1 {
+				t.Fatalf("rejected call executed or failure lost: called=%t checkpoint=%+v", called, saved)
+			}
+			for _, req := range []llm.Request{first.requests[1], resume.requests[0]} {
+				call := toolUses(req.Messages[1])[0]
+				results := toolResultsFromReq(req)
+				if !req.Messages[0].Parts[0].Cache || string(call.Args) != tc.want || len(results) != 1 ||
+					!results[0].IsError || results[0].ToolUseID != call.ID || results[0].Content == "" {
+					t.Fatalf("invalid failure history: %+v, %+v", call, results)
+				}
+			}
+		})
+	}
+}
+
 func TestParallelSameToolStreakIsOrderIndependent(t *testing.T) {
 	tool := callbackTool{
 		name:   "grep",

@@ -340,19 +340,28 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		endpoint = e.targetSelectionForPR(pr)
 	}
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
-	if outcome == state.OutcomeSucceeded {
-		if result.Draft == nil || !result.Draft.IsIncomplete() {
+	breakerChanged := false
+	var failures map[string]error
+	switch outcome {
+	case state.OutcomeSucceeded:
+		failures = result.endpointLimits
+		if failures[endpoint] == nil && (result.Draft == nil || !result.Draft.IsIncomplete()) {
 			e.breakers.Record(endpoint, "", now)
 		}
-	} else if outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut {
-		failures := review.EndpointFailures(result.Err, endpoint)
-		if cause, ok := failures[endpoint]; ok {
-			e.breakers.RecordError(endpoint, cause, policy.ClassifyError(cause), now)
-		} else if len(failures) == 0 {
+	case state.OutcomeFailed, state.OutcomeTimedOut:
+		failures = review.EndpointFailuresWithLimits(result.Err, endpoint, result.endpointLimits)
+		if len(failures) == 0 {
 			e.breakers.RecordError(endpoint, result.Err, errClass, now)
 		}
 	}
-	breakerChanged := !e.breakers.OpenUntil(endpoint, now).Equal(prevBreaker)
+	for name, cause := range failures {
+		before := e.breakers.OpenUntil(name, now)
+		e.breakers.RecordError(name, cause, policy.ClassifyError(cause), now)
+		if !e.breakers.OpenUntil(name, now).Equal(before) {
+			breakerChanged = true
+		}
+	}
+	breakerChanged = breakerChanged || !e.breakers.OpenUntil(endpoint, now).Equal(prevBreaker)
 
 	if view.login == "" && finishLogin != "" {
 		view.login = finishLogin

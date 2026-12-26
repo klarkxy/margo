@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -131,6 +132,9 @@ func (e *Engine) startReplies() {
 			}
 			if err != nil && ctx.Err() == nil {
 				code := gh.ReadErrorCode(err)
+				if errors.Is(err, followup.ErrReplyPagesChanged) {
+					code = "reply_pages_changed"
+				}
 				failures[repo] = code
 				if code == "rate_limited" || c.ReadBlockedUntil("core").After(e.clock.Now()) {
 					break

@@ -291,6 +291,72 @@ func TestIncompleteDraftDoesNotResetEndpointBreaker(t *testing.T) {
 	}
 }
 
+func TestIncompleteRetryPreservesOtherWorkersLimits(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Model = "p1/home"
+	h.watcher.results = []watch.Result{{
+		Me: "me", Outcome: &watch.PollOutcome{},
+		Repos: []watch.RepoPulls{{Repo: "o/r", Owner: "o", RepoName: "r", Pulls: []gh.Pull{openPull(1, "me", "h1")}}},
+	}}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	att := h.awaitStarted()
+	view := h.finishAndWait(att.ID, ExecResult{
+		Model: "p1/home",
+		Err:   &review.IncompleteRetryableError{FailedAgents: []string{"transient"}, Cause: &llm.HTTPError{StatusCode: 503}},
+		endpointLimits: map[string]error{
+			"p1/home": &llm.HTTPError{StatusCode: 401},
+			"p2/peer": &llm.HTTPError{StatusCode: 402, Body: "credits exhausted"},
+		},
+	})
+	if view.Outcome != state.OutcomeFailed || view.ErrorClass != policy.ErrClassProviderTransient {
+		t.Fatalf("changed retry cause: %+v", view)
+	}
+	if h.engine.IsEndpointHealthy("p1/home") || h.engine.IsEndpointHealthy("p2/peer") || !h.engine.IsEndpointHealthy("p3/other") {
+		t.Fatal("lost a worker rejection or cooled down an unrelated endpoint")
+	}
+	h.advance(policy.DefaultAuthCooldown + time.Second)
+	if !h.engine.IsEndpointHealthy("p1/home") || h.engine.IsEndpointHealthy("p2/peer") {
+		t.Fatal("worker-specific cooldowns expired together")
+	}
+}
+
+func TestPartialDraftPreservesEndpointLimits(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Model = "p1/home"
+	h.watcher.results = []watch.Result{{
+		Me: "me", Outcome: &watch.PollOutcome{},
+		Repos: []watch.RepoPulls{{Repo: "o/r", Owner: "o", RepoName: "r", Pulls: []gh.Pull{openPull(1, "me", "h1")}}},
+	}}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	att := h.awaitStarted()
+	partial := draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head)
+	partial.IncompleteDirections = []string{"2. edge"}
+	view := h.finishAndWait(att.ID, ExecResult{Model: "p1/home", Draft: partial, endpointLimits: map[string]error{
+		"p1/home": &llm.HTTPError{StatusCode: 401},
+		"p2/peer": &llm.HTTPError{StatusCode: 429, Body: "credits exhausted"},
+	}})
+	if view.Outcome != state.OutcomeSucceeded || view.DraftID == "" {
+		t.Fatalf("partial draft was lost: %+v", view)
+	}
+	if h.engine.IsEndpointHealthy("p1/home") || h.engine.IsEndpointHealthy("p2/peer") || !h.engine.IsEndpointHealthy("p3/other") {
+		t.Fatal("cooldowns did not isolate failed endpoints")
+	}
+	h.advance(policy.DefaultAuthCooldown + time.Second)
+	if !h.engine.IsEndpointHealthy("p1/home") || h.engine.IsEndpointHealthy("p2/peer") {
+		t.Fatal("billing and authentication cooldowns should expire independently")
+	}
+}
+
 func TestPoolImmediate429CooldownMarksEndpointUnhealthy(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.Concurrency = 1
@@ -342,6 +408,17 @@ func TestPoolImmediate429CooldownMarksEndpointUnhealthy(t *testing.T) {
 	if !h.engine.IsEndpointHealthy("p1/kimi") {
 		t.Fatal("p1/kimi should recover after 429 cooldown")
 	}
+
+	h.engine.RecordEndpointFailure("p1/kimi", &llm.HTTPError{StatusCode: http.StatusUnauthorized})
+	h.engine.RecordEndpointFailure("p2/deepseek", &llm.HTTPError{StatusCode: http.StatusBadRequest})
+	h.barrier()
+	if h.engine.IsEndpointHealthy("p1/kimi") || !h.engine.IsEndpointHealthy("p2/deepseek") {
+		t.Fatal("only the endpoint that rejected authentication should be cooling down")
+	}
+	h.advance(policy.DefaultAuthCooldown)
+	if !h.engine.IsEndpointHealthy("p1/kimi") {
+		t.Fatal("primary should become eligible for a fresh login after the auth cooldown")
+	}
 }
 
 func TestFinishAttemptDoesNotMisattributeOverflow429ToPrimary(t *testing.T) {
@@ -374,6 +451,9 @@ func TestFinishAttemptDoesNotMisattributeOverflow429ToPrimary(t *testing.T) {
 			&review.EndpointError{Endpoint: "p2/overflow", Err: &llm.HTTPError{StatusCode: 429, Body: "rate limit"}},
 		),
 	})
+	if h.engine.IsEndpointHealthy("p2/overflow") {
+		t.Fatal("overflow rejection did not reach the overflow breaker")
+	}
 	// Single 503 on primary must NOT trigger immediate 429 cooldown on p1/primary.
 	if !h.engine.IsEndpointHealthy("p1/primary") {
 		t.Fatal("p1/primary should remain healthy after single 503 when 429 came from overflow endpoint")

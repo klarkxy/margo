@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"iter"
+	"strings"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/llm"
@@ -93,5 +94,40 @@ func TestOnFirstResponseFiresBeforeEventDone(t *testing.T) {
 	close(gate)
 	if err := <-done; err != nil {
 		t.Fatalf("Run failed: %v", err)
+	}
+}
+
+func TestDisabledToolsAreNeverInvokedEvenIfProviderIgnoresChoice(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		choice := llm.ToolChoiceNone
+		turns := [][]llm.Event{toolEvents("noop", `{}`), textEvents(`{"ok":true}`, "stop")}
+		if retry {
+			choice = ""
+			turns = append([][]llm.Event{textEvents("bad", "stop")}, turns...)
+		}
+		st := &fakeStreamer{responses: turns}
+		invoked := false
+		tool := callbackTool{name: "noop", schema: `{"type":"object"}`, fn: func(context.Context, json.RawMessage) (string, error) {
+			invoked = true
+			return "unexpected", nil
+		}}
+		res, err := Run(t.Context(), st, RunConfig{
+			Model: "m", Tools: []Tool{tool}, ToolChoice: choice, MaxTurns: 6,
+			Finish: func(text string) (json.RawMessage, error) {
+				if !json.Valid([]byte(text)) {
+					return nil, errors.New("expected JSON")
+				}
+				return json.RawMessage(text), nil
+			},
+		}, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+		if err != nil || invoked || res.Text != `{"ok":true}` {
+			t.Fatalf("retry=%t invoked=%t result=%q err=%v", retry, invoked, res.Text, err)
+		}
+		req := st.requests[len(st.requests)-1]
+		results := toolResultsFromReq(req)
+		if len(req.Tools) != 1 || len(results) != 1 || !results[0].IsError || results[0].ToolUseID != "call-1" ||
+			!strings.Contains(results[0].Content, "disabled") {
+			t.Fatalf("missing tool definition or paired rejection: %+v", req)
+		}
 	}
 }

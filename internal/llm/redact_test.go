@@ -323,7 +323,7 @@ func TestHTTPErrorParsesRetryAfterHeader(t *testing.T) {
 	c := &Client{
 		Provider: Provider{Name: "test", Protocol: ProtocolOpenAIChat, BaseURL: server.URL},
 	}
-	_, err := c.post(context.Background(), ProtocolOpenAIChat, map[string]any{}, "")
+	_, err := c.post(context.Background(), ProtocolOpenAIChat, map[string]any{}, "", time.Second)
 	var httpErr *HTTPError
 	if !errors.As(err, &httpErr) {
 		t.Fatalf("expected *HTTPError, got %T: %v", err, err)

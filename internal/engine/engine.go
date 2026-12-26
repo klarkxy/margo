@@ -65,6 +65,7 @@ type Attempt struct {
 type Progress struct{ Stage, Head string }
 
 type ExecResult struct {
+	endpointLimits map[string]error
 	rejected       map[state.RecheckKey]bool
 	closedRequests map[int64]bool
 	RecheckInput   []followup.Recheck
@@ -518,7 +519,9 @@ func (e *Engine) RecordEndpointFailure(endpoint string, err error) {
 		return
 	}
 	class := policy.ClassifyError(err)
-	if !policy.TripsBreaker(class) {
+	// Rejections can contain a typed HTTP 401 that affects the endpoint.
+	// RecordError keeps other request-specific rejections out of the breaker.
+	if !policy.TripsBreaker(class) && class != policy.ErrClassProviderRejected {
 		return
 	}
 	e.send(func() {

@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -367,15 +366,11 @@ func measureDiffSection(ctx context.Context, files []*diff.File, pathNote string
 		if fi > 0 {
 			size++
 		}
-		size += len("=== ") + len(f.Path) + len(" (") + len(f.DisplayStatus()) + len(", +") + digitCount(f.Added) + len(" -") + digitCount(f.Deleted) + len(") ===\n")
+		size += f.NumberedHeaderSize()
 		if size >= limit {
 			return limit, nil
 		}
 		if f.Status == diff.StatusDeleted {
-			size += len("(file deleted; read the old version with read_base_file)\n")
-			if size >= limit {
-				return limit, nil
-			}
 			continue
 		}
 		for _, h := range f.Hunks {
@@ -385,11 +380,7 @@ func measureDiffSection(ctx context.Context, files []*diff.File, pathNote string
 			if h == nil {
 				continue
 			}
-			if h.HeadCount == 0 {
-				size += len("@@ head after ") + digitCount(h.HeadStart) + len(" (deletion only) @@\n")
-			} else {
-				size += len("@@ head ") + digitCount(h.HeadStart) + 1 + digitCount(h.HeadStart+h.HeadCount-1) + len(" @@\n")
-			}
+			size += h.NumberedHeaderSize()
 			if size >= limit {
 				return limit, nil
 			}
@@ -399,15 +390,9 @@ func measureDiffSection(ctx context.Context, files []*diff.File, pathNote string
 						return 0, err
 					}
 				}
-				textLen := len(l.Text)
-				if nuls := strings.Count(l.Text, "\x00"); nuls > 0 {
-					textLen += nuls * 3 // "\x00" (1 byte) -> `\x00` (4 bytes)
-				}
-				switch l.Kind {
-				case diff.LineContext, diff.LineAdded:
-					size += max(5, digitCount(l.HeadLine)) + 3 + textLen + 1
-				case diff.LineRemoved:
-					size += 8 + textLen + len("  [base ") + digitCount(l.BaseLine) + len("]\n")
+				if n := l.NumberedSize(); n > 0 {
+					// sanitizeDiffText replaces each NUL byte with four bytes.
+					size += n + strings.Count(l.Text, "\x00")*3
 				}
 				if size >= limit {
 					return limit, nil
@@ -416,10 +401,6 @@ func measureDiffSection(ctx context.Context, files []*diff.File, pathNote string
 		}
 	}
 	return size, nil
-}
-
-func digitCount(n int) int {
-	return len(strconv.Itoa(n))
 }
 
 func diffTruncNote(path string) string {

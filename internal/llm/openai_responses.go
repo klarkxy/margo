@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"strings"
 )
 
 func openAIResponsesPayload(req Request) map[string]any {
@@ -114,6 +115,96 @@ func openAIResponsesInput(messages []Message) []any {
 	return out
 }
 
+// Responses uses item IDs for fragments and call IDs for tool results.
+// A provider may send fragments before the start or reuse an output index.
+// Keep only identities of closed items, and buffer only pre-start fragments.
+type responseCalls map[int]*responseCall
+
+type responseCall struct {
+	itemID, callID, name string
+	pending              strings.Builder
+	closed               map[string]bool
+	awaitingSnapshot     bool
+}
+
+func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name, args string, yield func(Event, error) bool) bool {
+	c := calls[index]
+	if c == nil {
+		c = &responseCall{}
+		calls[index] = c
+	}
+	reject := func() bool {
+		yield(Event{}, errors.New("openai responses: mismatched function call item"))
+		return false
+	}
+	if itemID != "" && c.closed[itemID] {
+		return true // Repeated final snapshot or stale fragment.
+	}
+	if c.awaitingSnapshot {
+		// An argument-done marker without a snapshot still permits a
+		// later output_item.done to supply the authoritative arguments.
+		if kind == EventToolCallStart && itemID != "" && c.itemID != "" && itemID != c.itemID {
+			if !calls.event(EventToolCallEnd, index, c.itemID, "", "", "", yield) {
+				return false
+			}
+		} else if kind == EventToolCallArgsDelta && (itemID == "" || itemID == c.itemID) {
+			return true
+		}
+	}
+	if itemID == "" && len(c.closed) > 0 {
+		if c.callID == "" && kind != EventToolCallStart {
+			return true
+		}
+		return reject() // Can't disambiguate a reused index.
+	}
+	if c.itemID != "" && itemID != "" && c.itemID != itemID {
+		return reject()
+	}
+	if itemID != "" {
+		c.itemID = itemID
+	}
+	switch kind {
+	case EventToolCallStart:
+		if callID == "" {
+			callID = c.itemID
+		}
+		if callID == "" || name == "" {
+			return reject()
+		}
+		if c.callID != "" {
+			if c.callID != callID || c.name != name {
+				return reject()
+			}
+			return true
+		}
+		c.callID, c.name = callID, name
+		if !yield(Event{Kind: kind, ToolCall: &ToolCallDelta{Index: index, ID: callID, Name: name}}, nil) {
+			return false
+		}
+		if c.pending.Len() == 0 {
+			return true
+		}
+		kind, args = EventToolCallArgsDelta, c.pending.String()
+		c.pending.Reset()
+	case EventToolCallArgsDelta:
+		if c.callID == "" {
+			c.pending.WriteString(args)
+			return true
+		}
+	case EventToolCallEnd:
+		if c.callID == "" || callID != "" && callID != c.callID {
+			return reject()
+		}
+		if c.closed == nil {
+			c.closed = make(map[string]bool)
+		}
+		c.closed[c.itemID] = true
+		c.awaitingSnapshot = false
+		c.callID, c.name, c.itemID = "", "", ""
+	}
+	return yield(Event{Kind: kind, ToolCall: &ToolCallDelta{Index: index, ID: itemID, Args: args}}, nil)
+}
+
 func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	withReasoning := req.Effort != "" && !c.isFieldRejected(ProtocolOpenAIResponses, "reasoning", req.Model)
 	payloadReq := req
@@ -122,11 +213,12 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 	}
 	payload := openAIResponsesPayload(payloadReq)
 	session := effectiveSessionID(req)
-	resp, err := c.post(ctx, ProtocolOpenAIResponses, payload, session)
+	idle := c.idleTimeout(req.IdleTimeout)
+	resp, err := c.post(ctx, ProtocolOpenAIResponses, payload, session, idle)
 	var e *HTTPError
 	if withReasoning && errors.As(err, &e) && e.responsesReasoningRejected {
 		delete(payload, "reasoning")
-		resp, err = c.post(ctx, ProtocolOpenAIResponses, payload, session)
+		resp, err = c.post(ctx, ProtocolOpenAIResponses, payload, session, idle)
 		if err == nil {
 			c.markFieldRejected(ProtocolOpenAIResponses, "reasoning", req.Model)
 		}
@@ -135,14 +227,15 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 		return func(yield func(Event, error) bool) { yield(Event{}, err) }
 	}
 	finished := false
-	items := map[string]json.RawMessage{}
-	return iterateSSE(ctx, resp, c.idleTimeout(req.IdleTimeout), func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
+	calls := responseCalls{}
+	return iterateSSE(ctx, resp, idle, func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
 		if msg.Data == "" || msg.Data == "[DONE]" {
 			return true
 		}
 		var ev struct {
 			Type        string          `json:"type"`
 			Delta       string          `json:"delta"`
+			Arguments   string          `json:"arguments"`
 			ItemID      string          `json:"item_id"`
 			OutputIndex int             `json:"output_index"`
 			Item        json.RawMessage `json:"item"`
@@ -169,7 +262,8 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			Code any `json:"code"`
 		}
 		if err := json.Unmarshal([]byte(msg.Data), &ev); err != nil {
-			return yield(Event{}, fmt.Errorf("decode openai responses stream event: %w", err))
+			yield(Event{}, fmt.Errorf("decode openai responses stream event: %w", err))
+			return false
 		}
 		switch ev.Type {
 		case "response.output_text.delta":
@@ -183,56 +277,61 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 				Type              string `json:"type"`
 				CallID            string `json:"call_id"`
 				Name              string `json:"name"`
+				Arguments         string `json:"arguments"`
 				EncryptedContent  string `json:"encrypted_content"`
 				EncryptedContents string `json:"encrypted_contents"`
 			}
 			_ = json.Unmarshal(ev.Item, &item)
-			if item.ID != "" {
-				items[item.ID] = append([]byte(nil), ev.Item...)
-			}
-			if item.Type == "function_call" && ev.Type == "response.output_item.added" {
-				id := item.CallID
-				if id == "" {
-					id = item.ID
+			if item.Type == "function_call" {
+				kind := EventToolCallStart
+				if ev.Type == "response.output_item.done" {
+					kind = EventToolCallEnd
 				}
-				return yield(Event{Kind: EventToolCallStart, ToolCall: &ToolCallDelta{Index: ev.OutputIndex, ID: id, Name: item.Name}}, nil)
+				return calls.event(kind, ev.OutputIndex, item.ID, item.CallID, item.Name, item.Arguments, yield)
 			}
 			if item.Type == "reasoning" && ev.Type == "response.output_item.done" {
 				encrypted := item.EncryptedContent
 				if encrypted == "" {
 					encrypted = item.EncryptedContents
 				}
-				r := &ReasoningBlock{Index: ev.OutputIndex, Protocol: ProtocolOpenAIResponses, EncryptedContent: encrypted, Raw: append([]byte(nil), ev.Item...), Complete: true}
+				r := &ReasoningBlock{Index: ev.OutputIndex, Protocol: ProtocolOpenAIResponses, EncryptedContent: encrypted, Raw: ev.Item, Complete: true}
 				return yield(Event{Kind: EventReasoningDelta, Reasoning: r}, nil)
 			}
 		case "response.function_call_arguments.delta":
-			return yield(Event{Kind: EventToolCallArgsDelta, ToolCall: &ToolCallDelta{Index: ev.OutputIndex, ID: ev.ItemID, Args: ev.Delta}}, nil)
+			return calls.event(EventToolCallArgsDelta, ev.OutputIndex, ev.ItemID, "", "", ev.Delta, yield)
 		case "response.function_call_arguments.done":
-			return yield(Event{Kind: EventToolCallEnd, ToolCall: &ToolCallDelta{Index: ev.OutputIndex, ID: ev.ItemID}}, nil)
-		case "response.incomplete", "response.completed":
-			if ev.Response.Usage != nil {
-				cached := ev.Response.Usage.InputTokensDetails.CachedTokens
-				uncached := ev.Response.Usage.InputTokens - cached
-				if uncached < 0 {
-					uncached = 0
+			if ev.Arguments == "" {
+				c := calls[ev.OutputIndex]
+				if c != nil && c.callID != "" && (ev.ItemID == "" || ev.ItemID == c.itemID) {
+					c.awaitingSnapshot = true
+					return true
 				}
+			}
+			return calls.event(EventToolCallEnd, ev.OutputIndex, ev.ItemID, "", "", ev.Arguments, yield)
+		case "response.incomplete", "response.completed", "response.failed", "error":
+			if usage := ev.Response.Usage; usage != nil {
+				input := max(0, usage.InputTokens)
+				cached := min(input, max(0, usage.InputTokensDetails.CachedTokens))
 				u := &Usage{
-					UncachedInput: uncached,
+					UncachedInput: input - cached,
 					CacheRead:     cached,
-					Output:        ev.Response.Usage.OutputTokens,
-					Reasoning:     ev.Response.Usage.OutputTokensDetails.ReasoningTokens,
+					Output:        usage.OutputTokens,
+					Reasoning:     usage.OutputTokensDetails.ReasoningTokens,
 				}
 				if !yield(Event{Kind: EventUsage, Usage: u}, nil) {
 					return false
 				}
 			}
-			finished = true
-			stopReason := "completed"
-			if ev.Type == "response.incomplete" {
-				stopReason = "incomplete"
+			if ev.Type == "response.completed" || ev.Type == "response.incomplete" {
+				for _, call := range calls {
+					if call.pending.Len() != 0 {
+						yield(Event{}, errors.New("openai responses: function call arguments without a start"))
+						return false
+					}
+				}
+				finished = true
+				return yield(Event{Kind: EventDone, StopReason: strings.TrimPrefix(ev.Type, "response.")}, nil)
 			}
-			return yield(Event{Kind: EventDone, StopReason: stopReason}, nil)
-		case "response.failed", "error":
 			summary := SanitizeErrorBodyWithSecrets(msg.Data, apiKey(c.Provider))
 			if summary == "" {
 				summary = ev.Type
@@ -255,12 +354,7 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			if errCode == "" && ev.Code != nil {
 				errCode = fmt.Sprint(ev.Code)
 			}
-			yield(Event{}, &StreamError{
-				Prefix:  "openai responses stream error",
-				Type:    errType,
-				Code:    errCode,
-				Summary: summary,
-			})
+			yield(Event{}, newStreamError("openai responses stream error", errType, errCode, summary, apiKey(c.Provider), msg.Data))
 			return false
 		}
 		return true

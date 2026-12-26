@@ -100,6 +100,7 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	req.SkipNoOp = a.Trigger == policy.TriggerWatch
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
+		endpointLimits: result.Review.EndpointLimits(),
 		closedRequests: checks.closed,
 		rejected:       checks.rejected,
 		Language:       result.Language,

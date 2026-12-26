@@ -233,7 +233,7 @@ func TestRecheckPageCheckpointResume(t *testing.T) {
 		saved := agent.ResumeOutputs(dir, key, input.Head, cp.Outputs)
 		r := &recheckFileReader{head: input.Head, outputs: saved}
 		turn := cp.InProgressAgents["recheck"]
-		r.seedFromResumedTurnCheckpoint(t.Context(), &turn)
+		r.seedFromResumedTurnCheckpoint(&turn)
 		for _, line := range []float64{2, 3} {
 			got := (rebuttalEvidence{Path: "x.go", Line: line}).readPath(r.reads)
 			if (got == "x.go") != (phase == 1) {

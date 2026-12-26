@@ -319,6 +319,7 @@ func containsAnySubstr(s string, subs ...string) bool {
 func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	payload := openAIChatPayload(req)
 	session := effectiveSessionID(req)
+	idle := c.idleTimeout(req.IdleTimeout)
 	// Grok supports the routing key on Chat Completions. Other compatible
 	// endpoints can reject unknown fields, so keep their request shape intact.
 	model := req.Model[strings.LastIndexByte(req.Model, '/')+1:]
@@ -335,7 +336,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	droppedKey := false
 	droppedEffort := false
 	for attempt := 0; attempt < 3; attempt++ {
-		resp, err = c.post(ctx, ProtocolOpenAIChat, payload, session)
+		resp, err = c.post(ctx, ProtocolOpenAIChat, payload, session, idle)
 		if err == nil {
 			if droppedKey {
 				c.chatCacheKeyRejected.Store(true)
@@ -369,28 +370,33 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	if err != nil {
 		return func(yield func(Event, error) bool) { yield(Event{}, err) }
 	}
-	openCalls := map[int]bool{}
+	var openCalls chatToolStream
 	finishReason := ""
 	finished := false
-	hasContent := false
-	hasReasoning := false
-	hasToolCalls := false
-	hasUsage := false
-	return iterateSSE(ctx, resp, c.idleTimeout(req.IdleTimeout), func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
+	var hasContent, hasReasoning bool
+	var usage chatUsageAccumulator
+	return iterateSSE(ctx, resp, idle, func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
+		if msg.Event == "error" && (msg.Data == "" || msg.Data == "[DONE]") {
+			yield(Event{}, chatStreamError(msg.Data, apiKey(c.Provider)))
+			return false
+		}
 		if msg.Data == "" {
 			return true
 		}
 		if msg.Data == "[DONE]" {
 			finished = true
-			if finishReason == "" && !hasUsage {
-				if len(openCalls) > 0 {
+			if finishReason == "" && usage.sent == (Usage{}) {
+				if len(openCalls.order) > 0 {
 					yield(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-tool-call without finish_reason or usage"})
 					return false
 				}
-				if hasReasoning && !hasContent && !hasToolCalls {
+				if hasReasoning && !hasContent {
 					yield(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-reasoning without finish_reason or usage"})
 					return false
 				}
+			}
+			if !openCalls.flush(true, yield) {
+				return false
 			}
 			stop := finishReason
 			if stop == "" {
@@ -399,6 +405,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 			return yield(Event{Kind: EventDone, StopReason: stop}, nil)
 		}
 		var chunk struct {
+			Error   json.RawMessage `json:"error"`
 			Choices []struct {
 				Index int `json:"index"`
 				Delta struct {
@@ -416,19 +423,28 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
-			Usage *struct {
-				PromptTokens        int `json:"prompt_tokens"`
-				CompletionTokens    int `json:"completion_tokens"`
-				PromptTokensDetails struct {
-					CachedTokens int `json:"cached_tokens"`
-				} `json:"prompt_tokens_details"`
-				CompletionTokensDetails struct {
-					ReasoningTokens int `json:"reasoning_tokens"`
-				} `json:"completion_tokens_details"`
-			} `json:"usage"`
+			Usage *chatUsage `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(msg.Data), &chunk); err != nil {
-			return yield(Event{}, fmt.Errorf("decode openai chat stream event: %w", err))
+			if msg.Event == "error" {
+				yield(Event{}, chatStreamError(msg.Data, apiKey(c.Provider)))
+				return false
+			}
+			yield(Event{}, fmt.Errorf("decode openai chat stream event: %w", err))
+			return false
+		}
+		// Even a failed request can carry a final usage record. Report it
+		// before the terminal error and never emit choices from that record.
+		if chunk.Usage != nil {
+			if delta := usage.add(*chunk.Usage); delta != (Usage{}) {
+				if !yield(Event{Kind: EventUsage, Usage: &delta}, nil) {
+					return false
+				}
+			}
+		}
+		if msg.Event == "error" || len(chunk.Error) > 0 && string(chunk.Error) != "null" {
+			yield(Event{}, chatStreamError(msg.Data, apiKey(c.Provider)))
+			return false
 		}
 		for _, choice := range chunk.Choices {
 			if choice.Delta.Content != "" {
@@ -445,48 +461,185 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 				}
 			}
 			for _, call := range choice.Delta.ToolCalls {
-				hasToolCalls = true
-				if !openCalls[call.Index] && (call.ID != "" || call.Function.Name != "") {
-					openCalls[call.Index] = true
-					if !yield(Event{Kind: EventToolCallStart, ToolCall: &ToolCallDelta{Index: call.Index, ID: call.ID, Name: call.Function.Name}}, nil) {
-						return false
-					}
-				}
-				if call.Function.Arguments != "" {
-					if !yield(Event{Kind: EventToolCallArgsDelta, ToolCall: &ToolCallDelta{Index: call.Index, Args: call.Function.Arguments}}, nil) {
-						return false
-					}
+				if !openCalls.delta(call.Index, call.ID, call.Function.Name, call.Function.Arguments, yield) {
+					return false
 				}
 			}
 			if choice.FinishReason != "" {
 				finishReason = choice.FinishReason
-				for idx := range openCalls {
-					delete(openCalls, idx)
-					if !yield(Event{Kind: EventToolCallEnd, ToolCall: &ToolCallDelta{Index: idx}}, nil) {
-						return false
-					}
+				if !openCalls.flush(true, yield) {
+					return false
 				}
-			}
-		}
-		if chunk.Usage != nil {
-			cached := chunk.Usage.PromptTokensDetails.CachedTokens
-			uncached := chunk.Usage.PromptTokens - cached
-			if uncached < 0 {
-				uncached = 0
-			}
-			u := &Usage{
-				UncachedInput: uncached,
-				CacheRead:     cached,
-				Output:        chunk.Usage.CompletionTokens,
-				Reasoning:     chunk.Usage.CompletionTokensDetails.ReasoningTokens,
-			}
-			if u.Total() > 0 || u.Reasoning > 0 {
-				hasUsage = true
-			}
-			if !yield(Event{Kind: EventUsage, Usage: u}, nil) {
-				return false
 			}
 		}
 		return true
 	})
+}
+
+// A gateway can split a tool's ID, name and arguments across chunks.
+// Queue only incomplete starts and calls waiting behind them so interleaved
+// deltas still create one complete start per index, in first-seen order.
+type chatToolStream struct {
+	calls   map[int]*chatTool
+	order   []*chatTool
+	started int
+}
+
+type chatTool struct {
+	start   ToolCallDelta
+	pending strings.Builder
+	started bool
+}
+
+func (s *chatToolStream) delta(index int, id, name, args string, yield func(Event, error) bool) bool {
+	if id == "" && name == "" && args == "" {
+		return true
+	}
+	c := s.calls[index]
+	if c == nil {
+		if s.calls == nil {
+			s.calls = make(map[int]*chatTool)
+		}
+		c = &chatTool{start: ToolCallDelta{Index: index}}
+		s.calls[index] = c
+		s.order = append(s.order, c)
+	}
+	if id != "" && c.start.ID != "" && id != c.start.ID || name != "" && c.start.Name != "" && name != c.start.Name {
+		yield(Event{}, errors.New("openai chat: conflicting tool call identity"))
+		return false
+	}
+	if !c.started {
+		if c.start.ID == "" {
+			c.start.ID = id
+		}
+		if c.start.Name == "" {
+			c.start.Name = name
+		}
+		if !s.flush(false, yield) {
+			return false
+		}
+		if !c.started {
+			c.pending.WriteString(args)
+			return true
+		}
+	}
+	return args == "" || yield(Event{Kind: EventToolCallArgsDelta, ToolCall: &ToolCallDelta{Index: index, Args: args}}, nil)
+}
+
+func (s *chatToolStream) flush(finish bool, yield func(Event, error) bool) bool {
+	for s.started < len(s.order) {
+		c := s.order[s.started]
+		if c.start.ID == "" || c.start.Name == "" {
+			if !finish {
+				break
+			}
+			yield(Event{}, errors.New("openai chat: incomplete tool call identity"))
+			return false
+		}
+		if !yield(Event{Kind: EventToolCallStart, ToolCall: &c.start}, nil) {
+			return false
+		}
+		c.started = true
+		s.started++
+		if c.pending.Len() > 0 {
+			args := &ToolCallDelta{Index: c.start.Index, Args: c.pending.String()}
+			c.pending.Reset()
+			if !yield(Event{Kind: EventToolCallArgsDelta, ToolCall: args}, nil) {
+				return false
+			}
+		}
+	}
+	if finish {
+		for _, c := range s.order {
+			if !yield(Event{Kind: EventToolCallEnd, ToolCall: &ToolCallDelta{Index: c.start.Index}}, nil) {
+				return false
+			}
+		}
+		*s = chatToolStream{}
+	}
+	return true
+}
+
+type chatUsage struct {
+	PromptTokens          int  `json:"prompt_tokens"`
+	CompletionTokens      int  `json:"completion_tokens"`
+	PromptCacheHitTokens  *int `json:"prompt_cache_hit_tokens"`
+	PromptCacheMissTokens *int `json:"prompt_cache_miss_tokens"`
+	PromptTokensDetails   struct {
+		CachedTokens *int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	CompletionTokensDetails struct {
+		ReasoningTokens int `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+}
+
+func (u chatUsage) normalized() Usage {
+	// Gateways can expose both the OpenAI and DeepSeek counters. They
+	// describe the same input and must never be added together.
+	var hit, miss int
+	if u.PromptCacheHitTokens != nil {
+		hit = max(0, *u.PromptCacheHitTokens)
+	}
+	if u.PromptCacheMissTokens != nil {
+		miss = max(0, *u.PromptCacheMissTokens)
+	}
+	total := u.PromptTokens
+	if total == 0 && u.PromptCacheHitTokens != nil && u.PromptCacheMissTokens != nil {
+		total = hit + miss
+	}
+	if cached := u.PromptTokensDetails.CachedTokens; cached != nil {
+		hit = max(0, *cached)
+	} else if u.PromptCacheHitTokens == nil && u.PromptCacheMissTokens != nil && *u.PromptCacheMissTokens >= 0 && total > 0 {
+		hit = max(0, total-miss)
+	}
+	if total > 0 {
+		hit = min(hit, total)
+		miss = total - hit
+	}
+	return Usage{UncachedInput: miss, CacheRead: hit, Output: u.CompletionTokens, Reasoning: u.CompletionTokensDetails.ReasoningTokens}
+}
+
+// Chat usage records are cumulative but may contain only some counters.
+// Merge the native hit and miss counters independently. An explicitly
+// reported cached_tokens (including zero) takes precedence on later frames.
+type chatUsageAccumulator struct {
+	totals chatUsage
+	sent   Usage
+}
+
+func (a *chatUsageAccumulator) add(u chatUsage) Usage {
+	t := &a.totals
+	t.PromptTokens = max(t.PromptTokens, u.PromptTokens)
+	if n := u.PromptCacheHitTokens; n != nil && (t.PromptCacheHitTokens == nil || *n > *t.PromptCacheHitTokens) {
+		t.PromptCacheHitTokens = n
+	}
+	if n := u.PromptCacheMissTokens; n != nil && (t.PromptCacheMissTokens == nil || *n > *t.PromptCacheMissTokens) {
+		t.PromptCacheMissTokens = n
+	}
+	if u.PromptTokensDetails.CachedTokens != nil {
+		t.PromptTokensDetails = u.PromptTokensDetails
+	}
+	t.CompletionTokens = max(t.CompletionTokens, u.CompletionTokens)
+	t.CompletionTokensDetails.ReasoningTokens = max(t.CompletionTokensDetails.ReasoningTokens, u.CompletionTokensDetails.ReasoningTokens)
+	current := t.normalized()
+	// Either input counter can decrease as the provider refines the split.
+	delta := Usage{
+		UncachedInput: current.UncachedInput - a.sent.UncachedInput,
+		CacheRead:     current.CacheRead - a.sent.CacheRead,
+		Output:        current.Output - a.sent.Output,
+		Reasoning:     current.Reasoning - a.sent.Reasoning,
+	}
+	a.sent = current
+	return delta
+}
+
+// A gateway may report an upstream error after the HTTP 200 headers, even
+// after sending some text. Never accept that partial answer as a final reply.
+func chatStreamError(data, key string) *StreamError {
+	var fields map[string]any
+	_ = json.Unmarshal([]byte(data), &fields)
+	if nested, ok := fields["error"].(map[string]any); ok {
+		fields = nested
+	}
+	return newStreamError("openai chat stream error", stringField(fields, "type"), codeField(fields, "code"), SanitizeErrorBodyWithSecrets(data, key), key, data)
 }

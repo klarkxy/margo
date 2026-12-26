@@ -300,6 +300,7 @@ type Model struct {
 	lastErr                  error
 	actionErr                error
 	online                   bool
+	connectionGen            uint64
 	windowVisible            bool
 
 	configConnectionErr error
@@ -765,6 +766,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.refresh.startDiscovered = false
 	}
 	if !wasOnline {
+		m.connectionGen++
 		if draftsFresh && len(m.fullDraftErr) > 0 {
 			clear(m.fullDraftErr)
 			clear(m.fullDraftErrKeys)
@@ -778,6 +780,11 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		}
 		if m.providerStatusesErr != nil {
 			m.providerStatusLoaded = false
+		}
+		for name, err := range m.providerModelErrs {
+			if isServiceConnectionError(err) {
+				delete(m.providerModelRequested, name)
+			}
 		}
 	}
 	if len(m.pendingEvents) > 0 {

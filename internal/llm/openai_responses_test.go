@@ -111,6 +111,109 @@ func TestOpenAIResponsesIncomplete(t *testing.T) {
 	}
 }
 
+func TestResponsesToolArgumentSnapshots(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w, `{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`)
+		writeSSE(w, `{"type":"response.output_item.added","output_index":3,"item":{"id":"fc_2","type":"function_call","call_id":"call_2","name":"grep"}}`)
+		writeSSE(w, `{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\"path\":"}`)
+		writeSSE(w, `{"type":"response.output_item.done","output_index":3,"item":{"id":"fc_2","type":"function_call","arguments":"{\"pattern\":\"y\"}"}}`)
+		writeSSE(w, `{"type":"response.function_call_arguments.done","output_index":1,"item_id":"fc_1","arguments":"{\"path\":\"x\"}"}`)
+		writeSSE(w, `{"type":"response.output_item.done","output_index":1,"item":{"id":"fc_1","type":"function_call","arguments":"{\"path\":\"x\"}"}}`)
+		writeSSE(w, `{"type":"response.completed"}`)
+	}))
+	defer server.Close()
+	client := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: server.URL, APIKey: "test-key"}}
+	req := Request{Model: "model"}
+	var ends []*ToolCallDelta
+	for _, ev := range collectEvents(t, client, req) {
+		if ev.Kind == EventToolCallEnd {
+			ends = append(ends, ev.ToolCall)
+		}
+	}
+	if len(ends) != 2 || ends[0].Index != 3 || ends[0].Args != `{"pattern":"y"}` || ends[1].Index != 1 || ends[1].Args != `{"path":"x"}` {
+		t.Fatalf("unexpected completed calls: %+v", ends)
+	}
+	got, err := completeOnce(t.Context(), client, req)
+	if err != nil || got.ToolArgs["grep"] != `{"pattern":"y"}` || got.ToolArgs["read_file"] != `{"path":"x"}` {
+		t.Fatalf("probe arguments %+v, %v", got, err)
+	}
+}
+
+func TestResponsesOrdersToolFragmentsByItem(t *testing.T) {
+	const startA = `{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"a","call_id":"callA","name":"first"}}`
+	const startB = `{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"b","call_id":"callB","name":"second"}}`
+	const deltaA = `{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"a","delta":"{}"}`
+	const deltaB = `{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"b","delta":"[]"}`
+	const doneA = `{"type":"response.function_call_arguments.done","output_index":1,"item_id":"a","arguments":"{}"}`
+	const lateA = `{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"a","arguments":"{}"}}`
+	const anonymous = `{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}`
+	for _, tc := range []struct {
+		name   string
+		frames []string
+		events string
+		fail   bool
+	}{
+		{"before start", []string{deltaA, startA, doneA}, "start:callA args:{} end", false},
+		{"wrong start", []string{deltaA, startB}, "", true},
+		{"mixed pending", []string{deltaA, deltaB}, "", true},
+		{"missing start", []string{deltaA}, "", true},
+		{"overlapping calls", []string{startA, startB}, "start:callA", true},
+		{"duplicate start", []string{startA, startA, deltaA, doneA}, "start:callA args:{} end", false},
+		{"late fragments", []string{startA, doneA, deltaA, anonymous, lateA}, "start:callA end", false},
+		{"reused index", []string{startA, doneA, startB, deltaA, lateA, deltaB}, "start:callA end start:callB args:[]", false},
+		{"early reuse", []string{startA, doneA, deltaB, startB}, "start:callA end start:callB args:[]", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for _, frame := range tc.frames {
+					writeSSE(w, frame)
+				}
+				writeSSE(w, `{"type":"response.completed"}`)
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}}
+			var events []string
+			var streamErr error
+			for ev, err := range client.Stream(t.Context(), Request{Model: "m"}) {
+				if err != nil {
+					streamErr = err
+					break
+				}
+				switch ev.Kind {
+				case EventToolCallStart:
+					events = append(events, "start:"+ev.ToolCall.ID)
+				case EventToolCallArgsDelta:
+					events = append(events, "args:"+ev.ToolCall.Args)
+				case EventToolCallEnd:
+					events = append(events, "end")
+				}
+			}
+			if got := strings.Join(events, " "); got != tc.events || (streamErr != nil) != tc.fail {
+				t.Fatalf("got %q, %v; want %q fail=%v", got, streamErr, tc.events, tc.fail)
+			}
+		})
+	}
+}
+
+func TestResponsesRejectsMismatchedToolItem(t *testing.T) {
+	for _, kind := range []string{"delta", "done"} {
+		t.Run(kind, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"a","type":"function_call","name":"read_file"}}`)
+				writeSSE(w, fmt.Sprintf(`{"type":"response.function_call_arguments.%s","output_index":0,"item_id":"b","arguments":"{}","delta":"{}"}`, kind))
+				writeSSE(w, `{"type":"response.completed"}`)
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: server.URL, APIKey: "test-key"}}
+			if _, err := completeOnce(t.Context(), client, Request{Model: "model"}); err == nil || !strings.Contains(err.Error(), "mismatched function call") {
+				t.Fatalf("mismatched tool event: %v", err)
+			}
+		})
+	}
+}
+
 func TestOpenAIResponsesStreamErrorTypedRetryability(t *testing.T) {
 	cases := []struct {
 		name      string

@@ -526,18 +526,31 @@ func (m *Model) ensureProviderModels(name string, refresh bool) {
 	m.providerModelRequested[name] = true
 	m.providerModelLoading[name] = true
 	m.providerModelErrs[name] = nil
+	connectionGen := m.connectionGen
 	m.mu.Unlock()
-	m.Run(func(ctx context.Context) error {
-		models, err := m.client.ProviderModels(ctx, name, refresh)
+	// Listing models is a read. The local API client already bounds this
+	// request. Run would clear the last action error and poll the whole
+	// workbench again for each provider displayed.
+	go func() {
+		models, err := m.client.ProviderModels(context.Background(), name, refresh)
 		m.mu.Lock()
-		if m.providerModelGen[name] == gen {
-			delete(m.providerModelLoading, name)
-			m.providerModelCache[name] = models
-			m.providerModelErrs[name] = err
+		if m.providerModelGen[name] != gen {
+			m.mu.Unlock()
+			return
+		}
+		delete(m.providerModelLoading, name)
+		m.providerModelCache[name] = models
+		m.providerModelErrs[name] = err
+		if m.online && connectionGen != m.connectionGen && isServiceConnectionError(err) {
+			// A request can span an entire disconnect and reconnect, even
+			// if the tray was online at both ends.
+			delete(m.providerModelRequested, name)
 		}
 		m.mu.Unlock()
-		return err
-	})
+		if m.Redraw != nil {
+			m.Redraw()
+		}
+	}()
 }
 
 func (m *Model) probeModel(provider, modelID string) {

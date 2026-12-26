@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
@@ -26,6 +27,7 @@ type checkpointTestStreamer struct {
 	d1Calls     int
 	d2Turns     int
 	failD2Turn2 bool
+	d2Failure   error
 	protocol    string
 	requests    []llm.Request
 }
@@ -65,6 +67,8 @@ func (s *checkpointTestStreamer) Stream(ctx context.Context, req llm.Request) it
 				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 40, Output: 10}},
 				{Kind: llm.EventDone, StopReason: "tool_use"},
 			}
+		} else if s.d2Failure != nil {
+			streamErr = s.d2Failure
 		} else if s.failD2Turn2 {
 			streamErr = &llm.HTTPError{StatusCode: 503, Body: "upstream overloaded"}
 		} else {
@@ -151,6 +155,40 @@ func TestCheckpointSameModelResumesFailedDirectionAtTurn2AndCleansUp(t *testing.
 	entriesAfter, _ := os.ReadDir(cpDir)
 	if len(entriesAfter) != 0 {
 		t.Fatalf("expected checkpoint deleted after clean completion, got %d files", len(entriesAfter))
+	}
+}
+
+func TestCheckpointKeepsColdPlannerHistoryOnRetry(t *testing.T) {
+	first := &checkpointTestStreamer{protocol: llm.ProtocolAnthropic, d2Failure: &llm.HTTPError{StatusCode: 503, RetryAfter: 2 * time.Minute}}
+	opts := Options{Input: surveyTestInput(t), Client: first, Language: "zh", Model: "home", EndpointModel: "p/home", ContextWindow: 256000, Plan: "survey", Checkpoints: NewCheckpointStore(t.TempDir()), RetryIncomplete: true}
+	common := BuildCommonWithBudget(opts.Input, opts.Language, opts.ContextWindow)
+	survey := largeCitedSurvey(common)
+	key := ComputeInputFingerprint(common, opts)
+	cp := newCheckpointCoordinator(opts.Checkpoints, key, opts.checkpointEndpoint(), false)
+	cp.recordSurveyDone(survey, AgentReport{Name: "survey", Kind: "survey"}, "task")
+	// The planner reports fully uncached input. The active reviewer saves
+	// its first turn against a short handoff without the raw read turn.
+	_, err := Run(t.Context(), opts)
+	var incomplete *IncompleteRetryableError
+	if !errors.As(err, &incomplete) || first.surveyCalls != 0 || first.planCalls != 1 {
+		t.Fatalf("seed: survey=%d plan=%d err=%v", first.surveyCalls, first.planCalls, err)
+	}
+	saved, err := opts.Checkpoints.Load(key)
+	if err != nil || saved == nil || len(saved.InProgressAgents) != 1 {
+		t.Fatalf("missing saved reviewer: %v", err)
+	}
+	for _, turn := range saved.InProgressAgents {
+		if turn.BaseHistoryLen != 2 || turn.CompletedTurns != 1 {
+			t.Fatalf("saved base=%d turn=%d", turn.BaseHistoryLen, turn.CompletedTurns)
+		}
+	}
+	retry := &checkpointTestStreamer{protocol: llm.ProtocolAnthropic, d2Turns: 1}
+	opts.Client = retry
+	if _, err := Run(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if len(retry.requests) != 1 || retry.d2Turns != 2 {
+		t.Fatalf("replayed completed work: requests=%d turns=%d", len(retry.requests), retry.d2Turns)
 	}
 }
 
@@ -249,6 +287,44 @@ func TestCheckpointInvalidatesOnDiffChangeAndRespectsFreshFlag(t *testing.T) {
 	fp2 := ComputeInputFingerprint(BuildCommon(input2, "zh"), Options{Plan: "survey", Language: "zh"})
 	if fp1 == fp2 {
 		t.Fatalf("expected distinct fingerprints when diff changes, both=%s", fp1)
+	}
+}
+
+func TestRecheckRestoresMixedBatchEvidenceFromHistory(t *testing.T) {
+	line := strings.Repeat("guard ", 90)
+	prior := "caller.go (lines 1-2 of 2)\n    1  first\n    2  " + line + "\n"
+	receipt := "[Unchanged in context: caller.go lines 2-2 (of 2 lines) are identical to the earlier read of lines 1-2 above.]\n"
+	call := func(id, name, args string) llm.Message {
+		return llm.Message{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: id, Name: name, Args: json.RawMessage(args)}}}}
+	}
+	result := func(id, output string) llm.Message {
+		return llm.Message{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: id, Content: output}}}}
+	}
+	batch := `{"files":[{"path":"caller.go","start_line":2},{"path":"other.go"},{"path":"caller.go","base":true},{"path":"missing.go"}]}`
+	mixed := "=== [1/4] ===\n" + receipt + "=== [2/4] ===\nother.go (lines 1-1 of 1)\n    1  other\n=== [3/4] ===\nbase version of caller.go (lines 1-1 of 1)\n    1  base only\n=== [4/4] ===\n[error] file missing\n"
+	cp := &agent.TurnCheckpoint{BaseHistoryLen: 2, Messages: []llm.Message{
+		call("s", "read_file", `{"path":"caller.go"}`), result("s", prior),
+		call("b", "read_files", batch), result("b", mixed),
+	}}
+	var reader recheckFileReader
+	reader.seedFromResumedTurnCheckpoint(cp)
+	for _, tc := range []struct {
+		path string
+		line float64
+		want bool
+	}{
+		{"caller.go", 2, true}, {"caller.go", 1, false}, {"other.go", 1, true}, {"missing.go", 1, false},
+	} {
+		got := (rebuttalEvidence{Path: tc.path, Line: tc.line}).readPath(reader.reads)
+		if (got != "") != tc.want {
+			t.Errorf("%s:%v accepted=%v want=%v", tc.path, tc.line, got != "", tc.want)
+		}
+	}
+	cp.Messages[3] = result("b", strings.Replace(mixed, "1-2 above", "1-3 above", 1))
+	var invalid recheckFileReader
+	invalid.seedFromResumedTurnCheckpoint(cp)
+	if (rebuttalEvidence{Path: "caller.go", Line: 2}).readPath(invalid.reads) != "" {
+		t.Fatal("accepted receipt without matching earlier read")
 	}
 }
 

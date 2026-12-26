@@ -206,6 +206,9 @@ func TestResolveReviewFSBackend(t *testing.T) {
 func setupReviewCommandStubs(t *testing.T, cfgFSBackend string) *source.Options {
 	t.Helper()
 	store.IsolateUserDirsForTest(t)
+	// Repository identity is resolved before the source stub. Keep these
+	// tests independent of the host checkout and its remotes.
+	t.Chdir(initRepoWithRemote(t, ""))
 	cfg := store.DefaultConfig()
 	cfg.Providers = []store.ProviderConfig{{Name: "fake", BaseURL: "https://example.invalid/v1", APIKeyEnv: "MARGO_TEST_KEY"}}
 	cfg.Model = "fake/model"
