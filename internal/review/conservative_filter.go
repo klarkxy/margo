@@ -47,7 +47,7 @@ const (
 type FilterAnalysisEntry struct {
 	ID                        string            `json:"id"`
 	ProtectedCategory         ProtectedCategory `json:"protected_category"`
-	RepoGroundedContradiction bool              `json:"repo_grounded_contradiction,omitempty"`
+	RepoGroundedContradiction bool              `json:"repo_grounded_contradiction"`
 	Ground                    RemovalGround     `json:"ground"`
 	Reasoning                 string            `json:"reasoning"`
 }
@@ -175,10 +175,6 @@ func isRemovalGround(g RemovalGround) bool {
 
 func isDowngradeGround(g RemovalGround) bool {
 	return g == GroundUnverifiedDependencyOrAsset || g == GroundPreExistingUntouched
-}
-
-func isExternalDepOrAssetGround(g RemovalGround) bool {
-	return g == GroundSpeculativeExternalDepOrAsset || g == GroundUnverifiedDependencyOrAsset
 }
 
 var externalDepOrAssetPathMarkers = []string{
