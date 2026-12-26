@@ -898,10 +898,10 @@ packages:
     dev: false
 `
 	p5 := parsePnpmLock(v5)
-	if got := p5.importers["."]["foo"]; got != "0.2.3" {
+	if got := p5.importers["."]["foo"].ver; got != "0.2.3" {
 		t.Fatalf("v5 foo = %q", got)
 	}
-	if got := p5.importers["."]["@scope/bar"]; got != "1.0.2" {
+	if got := p5.importers["."]["@scope/bar"].ver; got != "1.0.2" {
 		t.Fatalf("v5 @scope/bar = %q", got)
 	}
 	if got := p5.packages["@scope/bar"]; len(got) != 1 || got[0] != "1.0.2" {
@@ -920,12 +920,219 @@ packages:
     resolution: {}
 `
 	p6 := parsePnpmLock(v6)
-	if got := p6.importers["."]["foo"]; got != "0.2.3" {
+	if got := p6.importers["."]["foo"].ver; got != "0.2.3" {
 		t.Fatalf("v6 foo = %q", got)
 	}
 	if got := p6.packages["@scope/baz"]; len(got) != 1 || got[0] != "2.1.0" {
 		t.Fatalf("v6 packages @scope/baz = %v", got)
 	}
+}
+
+func TestPR418ReviewRegressions(t *testing.T) {
+	t.Run("workspace and nested node_modules do not inherit root lockfile version", func(t *testing.T) {
+		isolateDepCacheEnv(t)
+		repo := t.TempDir()
+		writeFile(t, repo, "package.json", `{"dependencies":{"foo":"1.0.0"}}`)
+		writeFile(t, repo, "package-lock.json", `{
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/foo": {"version": "1.0.0"}
+  },
+  "dependencies": {
+    "foo": {"version": "1.0.0"}
+  }
+}`)
+		writeFile(t, repo, "packages/app/package.json", `{"dependencies":{"foo":"^2.0.0"}}`)
+		writeFile(t, repo, "packages/app/node_modules/foo/package.json", `{"name":"foo","version":"2.0.0"}`)
+		writeFile(t, repo, "packages/app/node_modules/foo/index.js", "exports.v = 2;\n")
+		writeFile(t, repo, "node_modules/outer/node_modules/foo/package.json", `{"name":"foo","version":"3.0.0"}`)
+		writeFile(t, repo, "node_modules/outer/node_modules/foo/index.js", "exports.v = 3;\n")
+
+		env := Env{RepoDir: repo, MainDir: repo, Worktree: true}.WithReadCache()
+		if out := callTool(t, env, "read_file", `{"path":"packages/app/node_modules/foo/index.js"}`); strings.Contains(out, "version mismatch") {
+			t.Fatalf("workspace package falsely compared against root package-lock: %q", out)
+		}
+		if out := callTool(t, env, "read_file", `{"path":"node_modules/outer/node_modules/foo/index.js"}`); strings.Contains(out, "version mismatch") {
+			t.Fatalf("nested package falsely compared against root package-lock: %q", out)
+		}
+	})
+
+	t.Run("pnpm workspace importer does not fall back to root importer", func(t *testing.T) {
+		isolateDepCacheEnv(t)
+		repo := t.TempDir()
+		writeFile(t, repo, "pnpm-lock.yaml", `lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      foo:
+        specifier: 1.0.0
+        version: 1.0.0
+  packages/app:
+    dependencies:
+      other:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+  foo@1.0.0:
+    resolution: {}
+  foo@2.0.0:
+    resolution: {}
+`)
+		writeFile(t, repo, "packages/app/node_modules/foo/package.json", `{"name":"foo","version":"2.0.0"}`)
+		writeFile(t, repo, "packages/app/node_modules/foo/index.js", "exports.ws = 2;\n")
+
+		env := Env{RepoDir: repo, MainDir: repo, Worktree: true}.WithReadCache()
+		if out := callTool(t, env, "read_file", `{"path":"packages/app/node_modules/foo/index.js"}`); strings.Contains(out, "version mismatch") {
+			t.Fatalf("workspace pnpm package falsely compared against root importer: %q", out)
+		}
+	})
+
+	t.Run("pnpm exact peer-suffix selection and zero-match local glob upgrade", func(t *testing.T) {
+		isolateDepCacheEnv(t)
+		repo := t.TempDir()
+		writeFile(t, repo, "pnpm-lock.yaml", `lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      react-dom:
+        specifier: 18.2.0
+        version: 18.2.0(react@19.0.0)
+      dsh:
+        specifier: 0.2.3
+        version: 0.2.3
+`)
+		writeFile(t, repo, "node_modules/.pnpm/react-dom@18.2.0_react@18.2.0/node_modules/react-dom/package.json", `{"name":"react-dom","version":"18.2.0"}`)
+		writeFile(t, repo, "node_modules/.pnpm/react-dom@18.2.0_react@18.2.0/node_modules/react-dom/index.js", "exports.peer = 18;\n")
+		writeFile(t, repo, "node_modules/.pnpm/react-dom@18.2.0_react@19.0.0/node_modules/react-dom/package.json", `{"name":"react-dom","version":"18.2.0"}`)
+		writeFile(t, repo, "node_modules/.pnpm/react-dom@18.2.0_react@19.0.0/node_modules/react-dom/index.js", "exports.peer = 19;\n")
+
+		// Stale top-level node_modules/dsh has only index.js (no .d.ts), while .pnpm has new.d.ts.
+		writeFile(t, repo, "node_modules/dsh/package.json", `{"name":"dsh","version":"0.2.2"}`)
+		writeFile(t, repo, "node_modules/dsh/index.js", "exports.old = true;\n")
+		writeFile(t, repo, "node_modules/.pnpm/dsh@0.2.3/node_modules/dsh/package.json", `{"name":"dsh","version":"0.2.3"}`)
+		writeFile(t, repo, "node_modules/.pnpm/dsh@0.2.3/node_modules/dsh/new.d.ts", "export declare const fresh: number;\n")
+
+		env := Env{RepoDir: repo, MainDir: repo, Worktree: true}.WithReadCache()
+		if out := callTool(t, env, "read_file", `{"path":"node_modules/react-dom/index.js"}`); !strings.Contains(out, "exports.peer = 19") {
+			t.Fatalf("expected exact peer-suffix .pnpm dir (react@19.0.0), got %q", out)
+		}
+		if out := callTool(t, env, "find_files", `{"glob":"node_modules/dsh/**/*.d.ts"}`); !strings.Contains(out, "node_modules/dsh/new.d.ts") || !strings.Contains(out, "[system cache: dsh@0.2.3]") {
+			t.Fatalf("expected .pnpm upgrade on zero-match stale local glob, got %q", out)
+		}
+		if out := callTool(t, env, "grep", `{"pattern":"fresh","glob":"node_modules/dsh/**/*.d.ts"}`); !strings.Contains(out, "node_modules/dsh/new.d.ts:1:") {
+			t.Fatalf("expected .pnpm grep upgrade on zero-match stale local glob, got %q", out)
+		}
+	})
+
+	t.Run("existing vendor dir prevents mixing GOMODCACHE into vendor/", func(t *testing.T) {
+		isolateDepCacheEnv(t)
+		modCache := t.TempDir()
+		t.Setenv("GOMODCACHE", modCache)
+		writeFile(t, modCache, "example.com/good@v1.0.0/good.go", "package good\nconst FromCache = 1\n")
+
+		repo := t.TempDir()
+		writeFile(t, repo, "go.mod", "module example.com/app\n\nrequire example.com/good v1.0.0\n")
+		writeFile(t, repo, "vendor/example.com/other/other.go", "package other\n")
+
+		env := Env{RepoDir: repo, MainDir: repo, Worktree: true}.WithReadCache()
+		if out, err := All(env)[0].Call(t.Context(), json.RawMessage(`{"path":"vendor/example.com/good/good.go"}`)); err == nil || out != "" {
+			t.Fatalf("vendor/ read mixed GOMODCACHE despite existing vendor/: out=%q err=%v", out, err)
+		}
+		if out := callTool(t, env, "find_files", `{"glob":"vendor/example.com/good/**/*.go"}`); strings.TrimSpace(out) != "" {
+			t.Fatalf("vendor/ find_files mixed GOMODCACHE despite existing vendor/: %q", out)
+		}
+		// Explicit gomod/ still reads GOMODCACHE cleanly.
+		if out := callTool(t, env, "read_file", `{"path":"gomod/example.com/good/good.go"}`); !strings.Contains(out, "FromCache") {
+			t.Fatalf("explicit gomod/ should still work when vendor/ exists: %q", out)
+		}
+	})
+
+	t.Run("grep skips system cache binary with NUL byte after 8KB", func(t *testing.T) {
+		isolateDepCacheEnv(t)
+		modCache := t.TempDir()
+		t.Setenv("GOMODCACHE", modCache)
+		payload := strings.Repeat("a", 9000) + "\nneedle_after_9kb\x00binary\n"
+		writeFile(t, modCache, "example.com/bin@v1.0.0/data.go", payload)
+		writeFile(t, modCache, "example.com/bin@v1.0.0/text.go", "package bin\nconst S = \"needle_text\"\n")
+
+		repo := t.TempDir()
+		writeFile(t, repo, "go.mod", "module example.com/app\n\nrequire example.com/bin v1.0.0\n")
+
+		env := Env{RepoDir: repo, MainDir: repo, Worktree: true}.WithReadCache()
+		out := callTool(t, env, "grep", `{"pattern":"needle","glob":"gomod/example.com/bin/**/*.go"}`)
+		if !strings.Contains(out, "text.go") || strings.Contains(out, "data.go") || strings.Contains(out, "needle_after_9kb") {
+			t.Fatalf("grep did not skip binary file with NUL after 8KB: %q", out)
+		}
+	})
+
+	t.Run("go.mod repo-root local replace, standalone versioned replace, and multi-GOPATH", func(t *testing.T) {
+		isolateDepCacheEnv(t)
+		gp1 := t.TempDir()
+		gp2 := t.TempDir()
+		writeFile(t, gp2, "pkg/mod/example.com/second@v1.0.0/s.go", "package second\n")
+		writeFile(t, gp1, "pkg/mod/example.com/rep@v2.0.0/r.go", "package rep\nconst StandaloneRep = true\n")
+		t.Setenv("GOPATH", gp1+string(os.PathListSeparator)+gp2)
+
+		repo := t.TempDir()
+		writeFile(t, repo, "rootfile.go", "package root\nconst RootTarget = true\n")
+		writeFile(t, repo, "go.mod", "module example.com/app\n\nreplace example.com/self => ./\nreplace example.com/trans v1.0.0 => example.com/rep v2.0.0\nrequire example.com/second v1.0.0\n")
+		writeFile(t, repo, "sub/go.mod", "module example.com/app/sub\n\nreplace example.com/rootmod => ..\n")
+
+		env := Env{RepoDir: repo, MainDir: repo, Worktree: true}.WithReadCache()
+		if out := callTool(t, env, "read_file", `{"path":"gomod/example.com/self/rootfile.go"}`); !strings.Contains(out, "RootTarget") {
+			t.Fatalf("repo-root local replace failed: %q", out)
+		}
+		if out := callTool(t, env, "read_file", `{"path":"sub/gomod/example.com/rootmod/rootfile.go"}`); !strings.Contains(out, "RootTarget") {
+			t.Fatalf("submod repo-root local replace (..) failed: %q", out)
+		}
+		if out := callTool(t, env, "read_file", `{"path":"gomod/example.com/trans/r.go"}`); !strings.Contains(out, "StandaloneRep") {
+			t.Fatalf("standalone versioned replace failed: %q", out)
+		}
+		// Multi-GOPATH must only check the first GOPATH entry (matching Go toolchain).
+		if _, err := All(env)[0].Call(t.Context(), json.RawMessage(`{"path":"gomod/example.com/second/s.go"}`)); err == nil || !strings.Contains(err.Error(), "not present in local Go module cache") {
+			t.Fatalf("expected second GOPATH entry not to be used, got %v", err)
+		}
+	})
+
+	t.Run("Cargo sparse+ registry and source-scoped index selection", func(t *testing.T) {
+		isolateDepCacheEnv(t)
+		cargoHome := t.TempDir()
+		t.Setenv("CARGO_HOME", cargoHome)
+		writeFile(t, cargoHome, "registry/src/index.crates.io-aaa/shared-1.0.0/src/lib.rs", "pub const SRC: &str = \"crates-io\";\n")
+		writeFile(t, cargoHome, "registry/src/my-registry.example-bbb/shared-1.0.0/src/lib.rs", "pub const SRC: &str = \"private-sparse\";\n")
+
+		repo := t.TempDir()
+		writeFile(t, repo, "Cargo.lock", `version = 3
+
+[[package]]
+name = "shared"
+version = "1.0.0"
+source = "sparse+https://my-registry.example/index/"
+`)
+		env := Env{RepoDir: repo, MainDir: repo, Worktree: true}.WithReadCache()
+		out := callTool(t, env, "read_file", `{"path":"cargo/shared/src/lib.rs"}`)
+		if !strings.Contains(out, "private-sparse") || strings.Contains(out, "crates-io") {
+			t.Fatalf("sparse registry selected wrong Cargo index dir: %q", out)
+		}
+	})
+
+	t.Run("SemVer prerelease exclusion and full range validation", func(t *testing.T) {
+		if semverSatisfies("1.2.0-beta.1", "^1.0.0") {
+			t.Fatal("^1.0.0 must not accept prerelease 1.2.0-beta.1")
+		}
+		if !semverSatisfies("1.2.0-beta.1", "^1.2.0-beta.0") {
+			t.Fatal("^1.2.0-beta.0 must accept 1.2.0-beta.1")
+		}
+		if isComparableSemverRange("1.2.3 || not-a-version") {
+			t.Fatal("malformed range should not be marked comparable")
+		}
+		if !isComparableSemverRange("1.2.3 - 2.0.0") {
+			t.Fatal("valid hyphen range should be marked comparable")
+		}
+	})
 }
 
 func TestPnpmEntryLinkToGitDirRejected(t *testing.T) {

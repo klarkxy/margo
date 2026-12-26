@@ -275,8 +275,9 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 			} else if ok {
 				return pnpmRes, nil
 			}
-			// Fallback vendor/<module>/... to read-only Go module cache when declared in head go.mod.
-			if baseDir, restGlob, ok := vendorNamespace(cleanGlob); ok {
+			// Fallback vendor/<module>/... to read-only Go module cache only when no
+			// repo/local/base vendor/ directory exists and module is declared in head go.mod.
+			if baseDir, restGlob, ok := vendorNamespace(cleanGlob); ok && !env.hasVendorDir(ctx, baseDir) {
 				if goRes, gerr := env.walkGoModGlob(ctx, baseDir, "vendor", restGlob, cleanGlob, true); gerr != nil {
 					return out, gerr
 				} else if len(goRes.files) > 0 || len(goRes.notes) > 0 {
@@ -493,26 +494,20 @@ func (env Env) grepWalkResult(ctx context.Context, res depWalkResult, o grepOpti
 			r = f
 			closeFile = func() { _ = f.Close() }
 		}
-		if skipBinary {
-			br := bufio.NewReader(r)
-			peek, _ := br.Peek(8192)
-			if bytes.IndexByte(peek, 0) >= 0 {
-				if closeFile != nil {
-					closeFile()
-				}
-				continue
-			}
-			r = br
-		}
 		scanner := bufio.NewScanner(r)
 		scanner.Buffer(make([]byte, 4096), 1024*1024)
 		var lines []string
+		isBinary := false
 		for scanner.Scan() {
 			if err := ctx.Err(); err != nil {
 				if closeFile != nil {
 					closeFile()
 				}
 				return grepResult{}, err
+			}
+			if skipBinary && bytes.IndexByte(scanner.Bytes(), 0) >= 0 {
+				isBinary = true
+				break
 			}
 			lines = append(lines, scanner.Text())
 		}
@@ -521,6 +516,9 @@ func (env Env) grepWalkResult(ctx context.Context, res depWalkResult, o grepOpti
 		}
 		if err := ctx.Err(); err != nil {
 			return grepResult{}, err
+		}
+		if isBinary {
+			continue
 		}
 		if scanErr := scanner.Err(); scanErr != nil {
 			if file.oid != "" && !errors.Is(scanErr, bufio.ErrTooLong) {

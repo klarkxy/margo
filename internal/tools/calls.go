@@ -373,7 +373,7 @@ func (env Env) readHeadUncached(ctx context.Context, rel string) (cachedHeadFile
 	if err == nil {
 		// In git-tree snapshot mode with MainDir set, prefer local MainDir
 		// dependency over committed-base fallback (consistent with LayerFS and find_files/grep).
-		if blob.FromBase && !env.isStrictWorktreeFS() && env.FS != nil && env.FS.Name() == "git-tree" && env.MainDir != "" && dependencyPath(rel) {
+		if blob.FromBase && !env.systemDepCacheDisabled() && env.FS != nil && env.FS.Name() == "git-tree" && env.MainDir != "" && dependencyPath(rel) {
 			if localEntry, ok, lerr := env.tryLocalMainDirDependencyRead(ctx, rel); lerr != nil {
 				return cachedHeadFile{}, lerr
 			} else if ok {
@@ -381,7 +381,7 @@ func (env Env) readHeadUncached(ctx context.Context, rel string) (cachedHeadFile
 			}
 		}
 		// Verify installed JS node_modules version against PR head when served from local disk.
-		if !blob.FromBase && !env.isStrictWorktreeFS() && (!env.usesSnapshotFS() || blob.Local) {
+		if !blob.FromBase && !env.systemDepCacheDisabled() && (!env.usesSnapshotFS() || blob.Local) {
 			if entry, handled, cerr := env.checkJSNodeModulesRead(ctx, rel, blob, true); cerr != nil {
 				return cachedHeadFile{}, cerr
 			} else if handled {
@@ -391,7 +391,7 @@ func (env Env) readHeadUncached(ctx context.Context, rel string) (cachedHeadFile
 		return cachedHeadFile{blob: blob, origin: env.dependencyOrigin(blob)}, nil
 	}
 
-	if env.isStrictWorktreeFS() || isPolicyError(err) || env.strictErr() != nil || ctx.Err() != nil {
+	if env.systemDepCacheDisabled() || isPolicyError(err) || env.strictErr() != nil || ctx.Err() != nil {
 		return cachedHeadFile{}, err
 	}
 	if !errors.Is(err, os.ErrNotExist) && !layerfs.IsCode(err, "NotFound") {

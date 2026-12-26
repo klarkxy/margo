@@ -41,6 +41,7 @@ type fileReadCache struct {
 	pnpmLocks    map[string]*parsedPnpmLock
 	pkgJSONs     map[string]*parsedPackageJSON
 	goEnvs       map[string]map[string]string
+	vendorDirs   map[string]bool
 }
 
 func newFileReadCache() *fileReadCache {
@@ -56,6 +57,7 @@ func newFileReadCache() *fileReadCache {
 		pnpmLocks:    map[string]*parsedPnpmLock{},
 		pkgJSONs:     map[string]*parsedPackageJSON{},
 		goEnvs:       map[string]map[string]string{},
+		vendorDirs:   map[string]bool{},
 	}
 }
 
@@ -170,6 +172,25 @@ func (c *fileReadCache) putGoEnv(path string, v map[string]string) {
 	}
 	c.mu.Lock()
 	c.goEnvs[path] = v
+	c.mu.Unlock()
+}
+
+func (c *fileReadCache) getVendorDir(prefix string) (bool, bool) {
+	if c == nil {
+		return false, false
+	}
+	c.mu.RLock()
+	v, ok := c.vendorDirs[prefix]
+	c.mu.RUnlock()
+	return v, ok
+}
+
+func (c *fileReadCache) putVendorDir(prefix string, exists bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.vendorDirs[prefix] = exists
 	c.mu.Unlock()
 }
 
