@@ -613,7 +613,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport, plannerWarm)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
-					if !endpointBlocksFallback(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
+					if !providerFailure(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
 						err = nil
 						plannerFallback = true
 						result.Warnings = append(result.Warnings, "Review planner failed and fell back to a single general review direction; architectural direction assessment is unavailable.")
@@ -663,6 +663,12 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 						result.IncompleteDirections = append(result.IncompleteDirections, failure.Direction)
 					}
 				}
+				// Early timeout and retry exits may skip finding collection.
+				for _, outcome := range reviewers {
+					if outcome.err == nil && isTruncatedStop(outcome.stats) && outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
+						result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
+					}
+				}
 			}
 		}
 	}
@@ -688,6 +694,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 	}
 	var recheckErr error
+	var recheckClass store.FailureClass
 	if recheckStarted {
 		var recheck recheckOutcome
 		select {
@@ -701,11 +708,12 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		result.Rechecks = recheck.rechecks
 		result.Agents = append(result.Agents, recheck.report)
 		recheckErr = recheck.err
+		recheckClass = recheckFailureClass(recheckErr, recheck.report.Stats)
 		if recheck.failure != nil {
 			result.Failures = append(result.Failures, *recheck.failure)
 		}
 	} else if endpointBlocksFallback(err) && len(opts.Input.Prior) > 0 {
-		if saved, report, ok := cp.recheckState(); ok {
+		if saved, report, ok := cp.completedRecheck(opts.Input.Prior); ok {
 			result.Rechecks = saved
 			result.Agents = append(result.Agents, report)
 		}
@@ -727,38 +735,37 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		writeFailures()
 		return result, snapErr
 	}
-	retryableDirectionErr := func(dirErr error) bool {
-		if dirErr == nil {
+	if recheckErr != nil && err == nil && ctx.Err() == nil && !budgetFired() {
+		// A failed follow-up cannot erase the work of completed reviewers.
+		_ = manifestBuilder.setRunFailure(recheckClass, recheckErr.Error(), true)
+		if !errors.Is(recheckErr, errTruncatedRecheck) {
+			result.Warnings = append(result.Warnings, store.RecheckIncompleteWarning)
+		}
+	}
+	// An upstream failure invalidates the pass even at the last endpoint.
+	// Preserve its type so the runner and policy can decide whether to retry.
+	incompleteAgent := func(agentErr error, direction bool) bool {
+		if agentErr == nil {
 			return false
 		}
-		var breakerErr *llm.StreamBreakerError
-		if errors.As(dirErr, &breakerErr) {
-			return false
-		}
-		var httpErr *llm.HTTPError
-		if errors.As(dirErr, &httpErr) {
-			return httpErr.Retryable()
-		}
-		var streamErr *llm.StreamError
-		if errors.As(dirErr, &streamErr) {
-			return streamErr.Retryable()
-		}
-		switch classifyFailure(dirErr) {
-		case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
+		if providerFailure(agentErr) {
 			return true
+		}
+		switch classifyFailure(agentErr) {
+		case store.FailureProvider:
+			return true
+		case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
+			return direction && opts.RetryIncomplete
 		default:
 			return false
 		}
 	}
-	collectRetryableIncomplete := func() *IncompleteRetryableError {
-		if !opts.RetryIncomplete && !opts.FailoverIncomplete {
-			return nil
-		}
+	collectIncomplete := func() *IncompleteRetryableError {
 		var failedAgents []string
 		var retryCauses []error
 		for _, outcome := range reviewers {
 			switch {
-			case outcome.err != nil && (opts.shouldRetryIncomplete(outcome.err) || (opts.RetryIncomplete && retryableDirectionErr(outcome.err))):
+			case incompleteAgent(outcome.err, true):
 				failedAgents = append(failedAgents, outcome.agentName)
 				retryCauses = append(retryCauses, outcome.err)
 			case outcome.err == nil && opts.RetryIncomplete && isTruncatedStop(outcome.stats):
@@ -766,7 +773,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				retryCauses = append(retryCauses, errors.New(truncationFailureReason(outcome.stats)))
 			}
 		}
-		if recheckErr != nil && opts.shouldRetryIncomplete(recheckErr) {
+		if incompleteAgent(recheckErr, false) || (opts.RetryIncomplete && (errors.Is(recheckErr, errTruncatedRecheck) || recheckClass == store.FailureFormat)) {
 			failedAgents = append(failedAgents, "recheck")
 			retryCauses = append(retryCauses, recheckErr)
 		}
@@ -809,9 +816,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			// Once retries are exhausted, drop directions that still failed or hit
 			// budget/turn limits instead of mixing truncated output into the review.
 			if outcome.err != nil || isTruncatedStop(outcome.stats) {
-				if outcome.err == nil && outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
-					result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
-				}
 				continue
 			}
 			for _, c := range outcome.candidates {
@@ -850,25 +854,27 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 
 	if budgetFired() && parent.Err() == nil {
+		result.TimedOut = true
 		timeoutReason := (&reviewTimeoutError{timeout: opts.Timeout}).Error()
-		succeeded := 0
-		for _, outcome := range reviewers {
-			if outcome.err == nil {
-				succeeded++
-			}
-		}
-		if succeeded == 0 {
-			if inc := collectRetryableIncomplete(); inc != nil {
-				writeFailures()
-				return result, inc
-			}
+		if completedDirectionCount() == 0 {
+			// Record the active budget independently of the error returned for
+			// failover or retry. Endpoint limits stay attached to agent reports.
 			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
+			if opts.RetryIncomplete || opts.FailoverIncomplete {
+				if inc := collectIncomplete(); inc != nil {
+					writeFailures()
+					return result, inc
+				}
+			}
 			writeFailures()
 			return result, fmt.Errorf("%w: no reviewer finished within %s of active review time (timeout)", ErrReviewTimeout, opts.Timeout)
 		}
+		if recheckErr != nil || (!recheckStarted && (len(opts.Input.Prior) > 0 || opts.RefreshPrior != nil)) {
+			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
+			result.Warnings = append(result.Warnings, "The active review budget expired before recheck completed.")
+		}
 		_ = manifestBuilder.OverridePendingFailureCause(store.FailureTimeout, timeoutReason)
-		result.TimedOut = true
-		if inc := collectRetryableIncomplete(); inc != nil {
+		if inc := collectIncomplete(); inc != nil {
 			if completed := completedDirectionCount(); completed > 0 {
 				populateCompletedFindings()
 				_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
@@ -878,8 +884,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			return result, inc
 		}
 	} else if err != nil {
-		if parent.Err() == nil && errors.Is(err, errEveryReviewerFailed) {
-			if inc := collectRetryableIncomplete(); inc != nil {
+		// A terminal all-failed error already carries every cause. Only narrow
+		// it to the retry set if another pass is available.
+		if parent.Err() == nil && errors.Is(err, errEveryReviewerFailed) && (opts.RetryIncomplete || opts.FailoverIncomplete) {
+			if inc := collectIncomplete(); inc != nil {
 				writeFailures()
 				return result, inc
 			}
@@ -930,22 +938,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 
 	if !result.TimedOut {
-		if inc := collectRetryableIncomplete(); inc != nil {
-			if completedDirectionCount() > 0 {
-				populateCompletedFindings()
-				_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
-			}
-			writeFailures()
-			return result, inc
-		}
-	}
-
-	candidates, anchored := populateCompletedFindings()
-	if result.TimedOut {
-		if completed := completedDirectionCount(); completed > 0 && len(result.IncompleteDirections) > 0 {
-			appendPartialPreservationWarning("timed out", completed)
-		}
-	} else {
 		var breakerStopped []string
 		for _, outcome := range reviewers {
 			var breakerErr *llm.StreamBreakerError
@@ -964,6 +956,21 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			} else {
 				result.Warnings = append(result.Warnings, fmt.Sprintf("%s stopped after repeated empty/truncated model stream drops; review coverage is incomplete.", strings.Join(breakerStopped, ", ")))
 			}
+		}
+		if inc := collectIncomplete(); inc != nil {
+			if completedDirectionCount() > 0 {
+				populateCompletedFindings()
+				_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
+			}
+			writeFailures()
+			return result, inc
+		}
+	}
+
+	candidates, anchored := populateCompletedFindings()
+	if result.TimedOut {
+		if completed := completedDirectionCount(); completed > 0 && len(result.IncompleteDirections) > 0 {
+			appendPartialPreservationWarning("timed out", completed)
 		}
 	}
 	evCtx, cancelEv := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

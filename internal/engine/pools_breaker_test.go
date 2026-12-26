@@ -236,6 +236,15 @@ func TestSingleModelTransientFailureCountsOnceTowardBreaker(t *testing.T) {
 }
 
 func TestIncompleteDraftDoesNotResetEndpointBreaker(t *testing.T) {
+	checkDraftBreakerReset(t, false)
+}
+
+func TestPendingRecheckDoesNotMaskSuccessfulWorkers(t *testing.T) {
+	checkDraftBreakerReset(t, true)
+}
+
+func checkDraftBreakerReset(t *testing.T, pendingOnly bool) {
+	t.Helper()
 	h := newHarness(t)
 	h.cfg.Concurrency = 1
 	h.cfg.Watch.Debounce = "1ms"
@@ -271,24 +280,58 @@ func TestIncompleteDraftDoesNotResetEndpointBreaker(t *testing.T) {
 		t.Fatal("p1/flaky should remain healthy after 2 failures")
 	}
 
-	// An incomplete draft must NOT clear the 2 accumulated transient failures.
+	// A new pending request blocks publication independently of worker success.
 	att3 := h.awaitStarted()
 	partial := draftFor(att3.PR.Owner, att3.PR.Repo, att3.PR.Number, att3.Head)
-	partial.IncompleteDirections = []string{"2. edge"}
+	if pendingOnly {
+		partial.PendingRechecks = []string{"queued"}
+	} else {
+		partial.IncompleteDirections = []string{"2. edge"}
+	}
 	h.finishAndWait(att3.ID, ExecResult{Model: "p1/flaky", Draft: partial})
 	if !h.engine.IsEndpointHealthy("p1/flaky") {
 		t.Fatal("p1/flaky should still be healthy after partial draft")
 	}
 
-	// A 3rd transient failure must now open the breaker.
+	// The next failure trips the breaker only if the previous review failed.
 	att4 := h.awaitStarted()
 	h.finishAndWait(att4.ID, ExecResult{
 		Model: "p1/flaky",
 		Err:   &llm.HTTPError{StatusCode: 503, Body: "overloaded"},
 	})
-	if h.engine.IsEndpointHealthy("p1/flaky") {
-		t.Fatal("p1/flaky breaker should open on 3rd transient failure after incomplete draft")
+	if h.engine.IsEndpointHealthy("p1/flaky") != pendingOnly {
+		t.Fatalf("unexpected breaker state for pendingOnly=%t", pendingOnly)
 	}
+}
+
+func TestMixedTimeoutAndRejectionStopsRetryAndAccountsForEachWorker(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Model = "p1/home"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "h1"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	a := h.awaitStarted()
+	auth := &llm.HTTPError{StatusCode: 401}
+	view := h.finishAndWait(a.ID, ExecResult{
+		Model: "p1/home",
+		Err: &review.IncompleteRetryableError{FailedAgents: []string{"slow", "denied"}, Cause: errors.Join(
+			review.ErrReviewTimeout, &review.EndpointError{Endpoint: "p2/denied", Err: auth})},
+		endpointLimits: map[string]error{"p2/denied": auth, "p3/other": &llm.HTTPError{StatusCode: 402, Body: "credits exhausted"}},
+	})
+	if view.ErrorClass != policy.ErrClassProviderRejected || policy.Transient(view.ErrorClass) || view.Outcome != state.OutcomeFailed {
+		t.Fatalf("non-retryable rejection lost: %+v", view)
+	}
+	if !h.engine.IsEndpointHealthy("p1/home") || h.engine.IsEndpointHealthy("p2/denied") || h.engine.IsEndpointHealthy("p3/other") {
+		t.Fatal("wrong cooldown attribution")
+	}
+	h.advance(policy.DefaultAuthCooldown + time.Second)
+	if !h.engine.IsEndpointHealthy("p2/denied") || h.engine.IsEndpointHealthy("p3/other") {
+		t.Fatal("cooldowns not isolated")
+	}
+	h.expectNoStart()
 }
 
 func TestIncompleteRetryPreservesOtherWorkersLimits(t *testing.T) {

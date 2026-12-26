@@ -290,9 +290,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			unread = nil
 			consumed = nil
 		}
-		// Persist the hold with the draft finish so a crash before the publication
-		// journal entry cannot strand a completed watch review.
-		if !suppressPost && !draftCoverageFailed(&draft) && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
+		// The book retains this hold atomically with the draft only if the
+		// bound requests can complete it. Mirror that decision after saving.
+		if !suppressPost && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
 		checked.closedRequests = result.closedRequests
@@ -316,9 +316,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		} else {
 			draftID = draft.ID
 			ev.DraftID = draftID
-			if len(draft.PendingRechecks) == 0 {
+			result.Draft = &draft
+			if !draft.CanWaitForRechecks() {
 				ev.Publish = nil
-			} else {
+			}
+			if len(draft.PendingRechecks) > 0 {
 				pr.rechecks = e.pendingRechecks(key)
 			}
 		}
@@ -345,7 +347,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	switch outcome {
 	case state.OutcomeSucceeded:
 		failures = result.endpointLimits
-		if failures[endpoint] == nil && (result.Draft == nil || !result.Draft.IsIncomplete()) {
+		if failures[endpoint] == nil && (result.Draft == nil || !result.Draft.HasReviewFailures()) {
 			e.breakers.Record(endpoint, "", now)
 		}
 	case state.OutcomeFailed, state.OutcomeTimedOut:
@@ -476,15 +478,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 				why = ReasonHeadChanged
 			}
 			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: why})
-		case draftCoverageFailed(result.Draft):
-			if ok {
-				e.recordPublication(pr, id, draftID, state.Publication{
-					Status:   "skipped",
-					Warnings: []string{incompleteAutoPostWarning(draftID)},
-				})
-			}
 		case ev.Publish != nil:
 			e.queueDeferred(pr, id, draftID, head, ra.attempt.Trigger, *ev.Publish)
+		case result.Draft != nil && result.Draft.BlocksAutoPost():
+			if ok || deferrableAutoPostReason(reason) {
+				e.recordPublication(pr, id, draftID, incompletePublication(draftID, len(result.Draft.PendingRechecks) > 0))
+			}
 		case !ok:
 			// A hold that can clear later keeps the draft queued for a retry.
 			if deferrableAutoPostReason(reason) {

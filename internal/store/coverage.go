@@ -67,6 +67,9 @@ type CoverageFailure struct {
 // RunFailure records why the entire review run stopped. Its presence forces the
 // coverage status to failed while keeping completed outcomes intact.
 type RunFailure struct {
+	// RecheckOnly identifies a recheck failure that a bound target can repair.
+	// Older records and unrelated run stops must remain blocking.
+	RecheckOnly    bool         `json:"recheck_only,omitempty"`
 	Classification FailureClass `json:"classification"`
 	Reason         string       `json:"reason,omitempty"`
 }

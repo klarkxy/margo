@@ -1,0 +1,259 @@
+package review
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/sink"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestRecheckLimitRejectsResolvedAndRetriesCleanly(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		input := recheckOnlyInput(t)
+		read := toolCallEvents("r", "read_file", `{"path":"a.go"}`)
+		read = append(read[:len(read)-1], llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950}}, llm.Event{Kind: llm.EventDone, StopReason: "tool_use"})
+		client := &sequenceStreamer{responses: [][]llm.Event{
+			read, terminalEvents("", `{"rechecks":[{"id":"f1","status":"resolved","note":"unsafe decision"}]}`),
+		}}
+		opts := Options{Input: input, Client: client, Model: "fake", ContextWindow: 1000, Language: "en", RetryIncomplete: retry, Checkpoints: NewCheckpointStore(t.TempDir())}
+		key := ComputeInputFingerprint(BuildCommonWithBudget(input, "en", 1000), opts)
+		res, err := Run(t.Context(), opts)
+		var inc *IncompleteRetryableError
+		if retry && (!errors.As(err, &inc) || !slices.Equal(inc.FailedAgents, []string{"recheck"})) || !retry && err != nil {
+			t.Fatalf("retry=%v: %v", retry, err)
+		}
+		if len(res.Rechecks) != 1 || !res.Rechecks[0].ExecutionFailed || res.Rechecks[0].Status != finding.RecheckUnclear || res.Rechecks[0].Note != "" ||
+			len(res.Failures) != 1 || !res.Agents[0].Failed || res.Coverage.RunFailure == nil || res.Coverage.RunFailure.Classification != store.FailureBudget {
+			t.Fatalf("unsafe result: rechecks=%+v reports=%+v coverage=%+v", res.Rechecks, res.Agents, res.Coverage)
+		}
+		saved, err := opts.Checkpoints.Load(key)
+		if err != nil || saved == nil || saved.RecheckDone || saved.RecheckReport != nil || len(saved.Rechecks) != 0 || len(saved.InProgressAgents) != 0 {
+			t.Fatalf("polluted recheck checkpoint: %+v err=%v", saved, err)
+		}
+		next := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[{"id":"f1","status":"open","note":"checked"}]}`)}}
+		opts.Client = next
+		fresh, err := Run(t.Context(), opts)
+		if err != nil || len(next.requests) != 1 || next.requests[0].ToolChoice != "" || fresh.Rechecks[0].Status != finding.RecheckOpen {
+			t.Fatalf("retry did not restart cleanly: %+v err=%v", fresh.Rechecks, err)
+		}
+	}
+}
+
+func TestRecheckPartialBatchKeepsCompletedWorkAndRetriesOnlyRecheck(t *testing.T) {
+	input := truncationTestInput(t)
+	input.Prior = []source.PriorFinding{{Finding: findingForTest("good")}, {Finding: findingForTest("missing")}, {Finding: findingForTest("duplicate")}}
+	opts := Options{Input: input, Model: "fake", Language: "en", Checkpoints: NewCheckpointStore(t.TempDir())}
+	opts.Client = &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		task := lastText(req)
+		switch {
+		case strings.Contains(task, "plan the review"):
+			return terminalEvents("", directionsJSON(1))
+		case strings.Contains(task, "review direction"):
+			return terminalEvents("", `{"findings":[{"kind":"bug","severity":"info","path":"a.go","start_line":1,"end_line":1,"title":"retained","scenario":"retained scenario","evidence":[]}]}`)
+		case strings.Contains(task, "rechecker"):
+			return terminalEvents("", `{"rechecks":[{"id":"good","status":"resolved","note":"fixed"},{"id":"duplicate","status":"open"},{"id":"duplicate","status":"resolved"}]}`)
+		default:
+			return terminalEvents("", "Survey facts.")
+		}
+	}}
+	res, err := Run(t.Context(), opts)
+	if err != nil || len(res.Rechecks) != 3 || len(res.Findings) != 1 || res.Coverage.CompletedDirections != 1 || !res.Coverage.IsIncomplete() {
+		t.Fatalf("err=%v rechecks=%+v findings=%+v coverage=%+v", err, res.Rechecks, res.Findings, res.Coverage)
+	}
+	if good := res.Rechecks[0]; good.ExecutionFailed || good.Status != finding.RecheckResolved || good.Note != "fixed" {
+		t.Fatalf("lost completed decision %+v", good)
+	}
+	for _, missing := range res.Rechecks[1:] {
+		if !missing.ExecutionFailed || missing.Status != finding.RecheckUnclear {
+			t.Fatalf("unsafe incomplete decision %+v", missing)
+		}
+	}
+	draft := store.Draft{Rechecks: res.Rechecks}
+	if !draft.BlocksAutoPost() || sink.Verdict(draft, nil) == sink.VerdictApproved {
+		t.Fatal("failed placeholders alone must prevent approval and auto-post")
+	}
+	next := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[{"id":"good","status":"resolved"},{"id":"missing","status":"unclear"},{"id":"duplicate","status":"open"}]}`)}}
+	opts.Client = next
+	fresh, err := Run(t.Context(), opts)
+	if err != nil || len(next.requests) != 1 || !strings.Contains(lastText(next.requests[0]), "rechecker") || fresh.Coverage.ReusedDirections != 1 ||
+		fresh.Coverage.IsIncomplete() || fresh.Rechecks[1].ExecutionFailed || len(fresh.Findings) != 1 {
+		t.Fatalf("bad retry: err=%v calls=%d coverage=%+v rechecks=%+v", err, len(next.requests), fresh.Coverage, fresh.Rechecks)
+	}
+}
+
+func TestRecheckDiscardsInvalidSavedDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stats  agent.Stats
+		failed bool
+		status string
+	}{
+		{"turn limit", agent.Stats{StopReason: agent.StopReasonTurns}, false, finding.RecheckResolved},
+		{"limit reminder", agent.Stats{LimitReminderFired: true}, false, finding.RecheckResolved},
+		{"execution failed", agent.Stats{}, true, finding.RecheckUnclear},
+		{"failed stats", agent.Stats{Failed: true}, false, finding.RecheckResolved},
+		{"invalid decision", agent.Stats{}, false, "pending"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := recheckOnlyInput(t)
+			cp := newCheckpointCoordinator(NewCheckpointStore(t.TempDir()), strings.Repeat("c", 64), "fake", false)
+			cp.recordRecheckDone([]finding.Recheck{{ID: "f1", Status: tc.status, ExecutionFailed: tc.failed}}, AgentReport{Name: "recheck", Stats: tc.stats})
+			client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[{"id":"f1","status":"open"}]}`)}}
+			opts := Options{Input: input, Client: client, Model: "fake", Pool: NewWorkerPool(1)}
+			for range 2 {
+				out := runRecheckWithCheckpoint(t.Context(), opts, CommonPrompts{}, nil, nil, cp, nil, func(string, llm.Usage) {}, nil)
+				if out.err != nil || len(out.rechecks) != 1 || out.rechecks[0].Status != finding.RecheckOpen || len(client.requests) != 1 {
+					t.Fatalf("recheck result=%+v calls=%d", out, len(client.requests))
+				}
+			}
+		})
+	}
+}
+
+func TestIdenticalRecheckResponsesCollapse(t *testing.T) {
+	for _, target := range []bool{false, true} {
+		const answer = `{"id":"f1","status":"open","note":"still open","evidence":{"path":"a.go","line":1}}`
+		client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[`+answer+","+answer+`]}`)}}
+		res, err := Run(t.Context(), Options{TargetOnly: target, Input: recheckOnlyInput(t), Client: client, Model: "fake"})
+		if err != nil || len(res.Failures) != 0 || len(res.Rechecks) != 1 || res.Rechecks[0].ExecutionFailed || res.Rechecks[0].Note != "still open" {
+			t.Fatalf("target=%v got %+v, %v", target, res.Rechecks, err)
+		}
+	}
+}
+
+func TestIncompleteRecheckAttributedToOverflow(t *testing.T) {
+	pool := NewWorkerPool(2)
+	pool.SetPolicy(2, nil, func(string) int { return 1 })
+	release := pool.TryAcquire("home")
+	if release == nil {
+		t.Fatal("could not occupy home endpoint")
+	}
+	defer release()
+	spare := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[]}`)}}
+	opts := Options{
+		Input: recheckOnlyInput(t), Pool: pool, Model: "home", Client: &errorStreamer{err: errors.New("unexpected home request")},
+		Overflow: []Endpoint{{Name: "spare", Model: "spare", Client: spare}},
+	}
+	out := runRecheckWithCheckpoint(t.Context(), opts, CommonPrompts{}, nil, nil, nil, nil, func(string, llm.Usage) {}, nil)
+	failures := EndpointFailures(out.err, "home")
+	if !errors.Is(failures["spare"], errIncompleteRecheck) || len(failures) != 1 || len(spare.requests) != 1 {
+		t.Fatalf("recheck was not attributed to the worker endpoint: %+v, %v", out, failures)
+	}
+}
+
+func TestPlannerProviderFailureCannotFallBackToApprovedReview(t *testing.T) {
+	for _, cause := range []error{
+		&llm.StreamBreakerError{Drops: 3},
+		&llm.StreamError{Type: "invalid_request_error"},
+		&llm.TransportError{Err: context.DeadlineExceeded},
+	} {
+		client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			if strings.Contains(lastText(req), "plan the review") {
+				return nil, cause
+			}
+			if strings.Contains(lastText(req), "review direction") {
+				t.Error("planner failure was converted to a generic direction")
+			}
+			return terminalEvents("", "## Facts\nCode changed.\n## Risks\nBoundary cases.\n## Open questions\nNone."), nil
+		}}
+		res, err := Run(t.Context(), Options{Input: surveyTestInput(t), Client: client, Model: "fake"})
+		if !errors.Is(err, cause) || res.Coverage == nil || !res.Coverage.IsIncomplete() {
+			t.Fatalf("cause=%v error=%v coverage=%+v", cause, err, res.Coverage)
+		}
+	}
+}
+
+func TestRecheckValidationSurvivesRestartAndRejectsLegacyDecisions(t *testing.T) {
+	// A matching version still needs a report proving completion.
+	for _, version := range []int{0, recheckValidationVersion, recheckValidationVersion + 1} {
+		for _, status := range []string{finding.RecheckUnclear, finding.RecheckResolved} {
+			input := recheckOnlyInput(t)
+			store := NewCheckpointStore(t.TempDir())
+			key := strings.Repeat("d", 64)
+			old := &Checkpoint{Version: checkpointFormatVersion, Key: key, RecheckDone: true, RecheckValidationVersion: version,
+				Rechecks: []finding.Recheck{{ID: "f1", Status: status}}, SurveyDone: true, SurveyText: "keep survey",
+				CompletedReviewers: map[string]CompletedReviewer{"d:1": {Report: AgentReport{Name: "reviewer-d1"}}}}
+			if version != recheckValidationVersion {
+				old.RecheckReport = &AgentReport{Name: "recheck"}
+			}
+			if err := store.Save(old); err != nil {
+				t.Fatal(err)
+			}
+			cp := newCheckpointCoordinator(store, key, "fake", false)
+			if _, _, ok := cp.completedRecheck(input.Prior); ok {
+				t.Fatal("unverified legacy decision reused")
+			}
+			saved, err := store.Load(key)
+			if err != nil || saved == nil || saved.RecheckDone || !saved.SurveyDone || len(saved.CompletedReviewers) != 1 {
+				t.Fatalf("unrelated progress lost: %+v err=%v", saved, err)
+			}
+			cp.recordRecheckDone([]finding.Recheck{{ID: "f1", Status: finding.RecheckUnclear}}, AgentReport{Name: "recheck"})
+			restarted := newCheckpointCoordinator(store, key, "fake", false)
+			if got, _, ok := restarted.completedRecheck(input.Prior); !ok || len(got) != 1 || got[0].Status != finding.RecheckUnclear {
+				t.Fatalf("new checked decision not reusable after restart: %+v", got)
+			}
+		}
+	}
+}
+
+func TestTargetOnlyMissingOrAmbiguousDecisionFails(t *testing.T) {
+	for _, reply := range []string{
+		`{"rechecks":[]}`,
+		`{"rechecks":[{"id":"wrong","status":"resolved"}]}`,
+		`{"rechecks":[{"id":"f1","status":"resolved"},{"id":"f1","status":"open"},{"id":"f1","status":"resolved"}]}`,
+		`{"rechecks":[{"id":"f1","status":"open","note":"a"},{"id":"f1","status":"open","note":"b"}]}`,
+		`{"rechecks":[{"id":"f1","status":"resolved","evidence":{"path":"x.go","line":1}},{"id":"f1","status":"resolved","evidence":{"path":"x.go","line":2}}]}`,
+	} {
+		input := recheckOnlyInput(t)
+		client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", reply)}}
+		result, err := Run(t.Context(), Options{TargetOnly: true, Input: input, Model: "fake", Client: client})
+		if !errors.Is(err, errIncompleteRecheck) || len(result.Rechecks) != 0 || result.Coverage.RunFailure == nil ||
+			result.Coverage.RunFailure.Classification != store.FailureFormat || len(result.Failures) != 1 {
+			t.Fatalf("reply=%s err=%v rechecks=%+v coverage=%+v", reply, err, result.Rechecks, result.Coverage)
+		}
+	}
+}
+
+func TestProviderDeadlineRetainsRecheckProgress(t *testing.T) {
+	for _, cause := range []error{
+		&llm.TransportError{Err: context.DeadlineExceeded},
+		&llm.StreamClosedError{Err: context.DeadlineExceeded},
+		&llm.StreamIdleError{},
+	} {
+		cp := newCheckpointCoordinator(NewCheckpointStore(t.TempDir()), strings.Repeat("e", 64), "fake", false)
+		cp.cp.InProgressAgents = map[string]agent.TurnCheckpoint{"recheck": {CompletedTurns: 3}}
+		stats := agent.Stats{StopReason: agent.StopReasonDeadline}
+		resetFailedRecheck(cp, cause, stats)
+		if cp.cp.InProgressAgents["recheck"].CompletedTurns != 3 {
+			t.Fatalf("lost resumable provider interruption %v", cause)
+		}
+		resetFailedRecheck(cp, errTruncatedRecheck, stats)
+		if _, ok := cp.cp.InProgressAgents["recheck"]; ok {
+			t.Fatal("retained exhausted recheck")
+		}
+	}
+}
+
+func TestUpstreamRecheckFailureSurvivesLastEndpoint(t *testing.T) {
+	for _, cause := range []error{
+		&llm.HTTPError{StatusCode: 400},
+		&llm.StreamError{Type: "invalid_request_error", Summary: "rejected"},
+		&llm.StreamIdleError{},
+		&llm.StreamBreakerError{Drops: 3},
+		&llm.TransportError{Err: context.DeadlineExceeded},
+		&llm.StreamClosedError{Err: context.DeadlineExceeded},
+	} {
+		res, err := Run(context.Background(), Options{Input: recheckOnlyInput(t), Client: &errorStreamer{err: cause}, Model: "fake"})
+		if !errors.Is(err, cause) || len(res.Failures) != 1 || !res.Coverage.IsIncomplete() {
+			t.Fatalf("cause=%v error=%v failures=%v coverage=%+v", cause, err, res.Failures, res.Coverage)
+		}
+	}
+}

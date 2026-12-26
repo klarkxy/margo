@@ -822,20 +822,43 @@ func watchAccess(in Input) (bool, Reason) {
 	return true, ReasonReady
 }
 
+// Terminal provider failures take precedence over a sibling's timeout or
+// retryable failure, regardless of arrival order. Endpoint cooldowns still
+// use the individual causes, not the aggregate class.
+func classifyJoined(causes []error) ErrorClass {
+	priority := map[ErrorClass]int{
+		ErrClassProviderQuota: 10, ErrClassProviderRejected: 9, ErrClassProviderStreamBreaker: 8,
+		ErrClassCanceled: 7, ErrClassRefused: 6, ErrClassTooLarge: 5,
+		ErrClassProviderTransient: 4, ErrClassGitHubTransient: 3, ErrClassIncompleteRetry: 2,
+		ErrClassTimeout: 1,
+	}
+	best := ErrClassInternal
+	for _, cause := range causes {
+		if class := ClassifyError(cause); priority[class] > priority[best] {
+			best = class
+		}
+	}
+	return best
+}
+
 func ClassifyError(err error) ErrorClass {
+	// Inspect the wrapper before its children. errors.As on the whole
+	// tree would let the first worker hide a sibling's terminal rejection.
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		switch e := current.(type) {
+		case *review.IncompleteRetryableError:
+			switch class := ClassifyError(e.Unwrap()); class {
+			case ErrClassInternal, ErrClassTimeout:
+				return ErrClassIncompleteRetry
+			default:
+				return class
+			}
+		case interface{ Unwrap() []error }:
+			return classifyJoined(e.Unwrap())
+		}
+	}
 	if errors.Is(err, context.Canceled) {
 		return ErrClassCanceled
-	}
-	var incompleteErr *review.IncompleteRetryableError
-	if errors.As(err, &incompleteErr) {
-		if incompleteErr.Cause != nil {
-			switch c := ClassifyError(incompleteErr.Cause); c {
-			case ErrClassProviderQuota, ErrClassProviderStreamBreaker, ErrClassProviderTransient, ErrClassGitHubTransient,
-				ErrClassProviderRejected, ErrClassRefused, ErrClassTooLarge:
-				return c
-			}
-		}
-		return ErrClassIncompleteRetry
 	}
 	if failure, ok := gh.ReadFailureOf(err); ok && failure.Kind == gh.ReadTimeout {
 		return ErrClassGitHubTransient
@@ -1048,6 +1071,7 @@ func clampRateLimitCooldown(retryAfter, fallback time.Duration) time.Duration {
 // hide another worker's authentication failure, quota or rate limit.
 type providerLimits struct {
 	auth, quota, rateLimited bool
+	transient                bool
 	rateUntil                time.Time
 }
 
@@ -1088,6 +1112,11 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 		}
 		if multi, ok := e.(interface{ Unwrap() []error }); ok {
 			for _, child := range multi.Unwrap() {
+				// A terminal sibling stops job retries, but a transient
+				// failure still counts once toward this endpoint's breaker.
+				if !limits.transient && TripsBreaker(ClassifyError(child)) {
+					limits.transient = true
+				}
 				walk(child)
 			}
 			return
@@ -1207,6 +1236,9 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 	if limits.rateLimited {
 		b.recordRateLimitUntil(at, limits.rateUntil)
 		return
+	}
+	if limits.transient && class == ErrClassProviderRejected {
+		class = ErrClassProviderTransient
 	}
 	b.Record(class, at)
 }

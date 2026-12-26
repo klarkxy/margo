@@ -41,7 +41,6 @@ func TestEngineRepoAutoPostOverrideEnablesWhenGlobalFalse(t *testing.T) {
 	h.releasePoll()
 	h.advance(2 * time.Millisecond)
 
-	posted := map[string]bool{}
 	var onCompleteDraftID, onIncompleteDraftID string
 	for range 3 {
 		a := h.awaitStarted()
@@ -58,16 +57,13 @@ func TestEngineRepoAutoPostOverrideEnablesWhenGlobalFalse(t *testing.T) {
 		}
 	}
 
-	for range 2 {
-		select {
-		case id := <-h.publisher.posts:
-			posted[id] = true
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for auto-post on repo with auto_post=true")
+	select {
+	case id := <-h.publisher.posts:
+		if id != onCompleteDraftID || id == onIncompleteDraftID {
+			t.Fatalf("posted draft = %s, want only %s", id, onCompleteDraftID)
 		}
-	}
-	if !posted[onCompleteDraftID] || !posted[onIncompleteDraftID] {
-		t.Fatalf("posted drafts = %v, want %s and %s", posted, onCompleteDraftID, onIncompleteDraftID)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for auto-post on repo with auto_post=true")
 	}
 	h.barrier()
 	select {
@@ -168,8 +164,7 @@ func TestRunnerPublisherAutoPostEnforcesPerRepoOverride(t *testing.T) {
 		t.Fatal("GitHub API should not be called when repo auto_post=false")
 	}
 
-	// 2. Global false + repo auto_post=true + incomplete draft -> passes repo gate and attempts auto-post
-	// (hits the 500 test server -> deferred), while o/off (inherits global false) stays skipped without calling GitHub.
+	// A repo override enables auto-post but cannot bypass the coverage gate.
 	cfgGlobalOffRepoOn := store.DefaultConfig()
 	cfgGlobalOffRepoOn.GitHub.User = "me"
 	cfgGlobalOffRepoOn.Watch.AutoPost = false
@@ -183,8 +178,8 @@ func TestRunnerPublisherAutoPostEnforcesPerRepoOverride(t *testing.T) {
 		t.Fatal("GitHub API should not be called when repo inherits global auto_post=false")
 	}
 	res := pub.AutoPost(context.Background(), onIncompleteID, nil)
-	if !ghCalled || res.Status == "skipped" {
-		t.Fatalf("global=false repo=true incomplete AutoPost = %+v (ghCalled=%v), want auto-post attempt", res, ghCalled)
+	if ghCalled || res.Status != "skipped" || len(res.Warnings) == 0 {
+		t.Fatalf("global=false repo=true incomplete AutoPost = %+v (ghCalled=%v), want skipped with warning", res, ghCalled)
 	}
 
 	// 3. No Book + global false + repo auto_post=true -> skipped defensively.

@@ -83,8 +83,10 @@ func TestReviewPreservesCompletedFindingsWhenDirectionTripsStreamBreaker(t *test
 			Model:           "fake",
 			RetryIncomplete: true,
 		})
-		if err != nil {
-			t.Fatalf("single-endpoint stream breaker should preserve completed direction findings instead of failing/retrying, got err=%v", err)
+		var inc *IncompleteRetryableError
+		var breaker *llm.StreamBreakerError
+		if !errors.As(err, &inc) || !errors.As(err, &breaker) {
+			t.Fatalf("single endpoint must report its stream breaker alongside completed findings, got err=%v", err)
 		}
 		if flakyCalls.Load() != 3 {
 			t.Fatalf("expected broken direction to trip breaker after exactly 3 drops, got %d calls", flakyCalls.Load())

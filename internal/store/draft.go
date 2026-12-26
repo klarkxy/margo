@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -120,8 +121,79 @@ type Draft struct {
 	InlineMinSeverity string `json:"-"`
 }
 
+// HasReviewFailures excludes newly queued requests that have not run yet.
+// They block publishing without changing the completed workers' outcome.
+func (d Draft) HasReviewFailures() bool {
+	return d.Coverage.HasFailures() || len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0 ||
+		slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ExecutionFailed })
+}
+
 func (d Draft) IsIncomplete() bool {
-	return d.Coverage.HasFailures() || len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0
+	return len(d.PendingRechecks) > 0 || d.HasReviewFailures()
+}
+
+// BlocksAutoPost keeps failed work and ambiguous partial summaries local.
+// An explicit scope limit may leave files unselected without a failed agent.
+func (d Draft) BlocksAutoPost() bool {
+	if d.IsIncomplete() {
+		return true
+	}
+	c := d.Coverage
+	if !c.IsIncomplete() {
+		return false
+	}
+	return c.SkippedFiles == 0 || c.ReviewedFiles()+c.SkippedFiles != c.SelectedFiles ||
+		c.ReviewedDirections() != c.SelectedDirections
+}
+
+// CanWaitForRechecks allows a publication hold only when the bound requests
+// could actually complete the draft. Never assume an unbound failure will heal.
+func (d Draft) CanWaitForRechecks() bool {
+	if len(d.PendingRechecks) == 0 {
+		return false
+	}
+	repair := false
+	for _, r := range d.Rechecks {
+		if r.ExecutionFailed {
+			if !slices.Contains(d.PendingRechecks, r.ID) {
+				return false
+			}
+			repair = true
+		}
+	}
+	d.Rechecks, d.PendingRechecks = nil, nil
+	if repair {
+		d.ClearRecheckFailure()
+	}
+	return !d.BlocksAutoPost()
+}
+
+const RecheckIncompleteWarning = "Recheck incomplete. Failed decisions were not applied."
+
+// ClearRecheckFailure updates only the draft after a failed item
+// has been replaced. Leave the run artifact and independent failures intact.
+func (d *Draft) ClearRecheckFailure() {
+	c := d.Coverage
+	if c == nil || c.RunFailure == nil || !c.RunFailure.RecheckOnly || c.Status != CoverageFailed ||
+		slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ExecutionFailed }) ||
+		c.ReviewedFiles() != c.SelectedFiles || c.ReviewedDirections() != c.SelectedDirections ||
+		c.SkippedFiles != 0 || len(c.UnreviewedFiles) != 0 || len(c.SkipReasons) != 0 {
+		return
+	}
+	clean := *c
+	clean.RunFailure = nil
+	clean.Status = CoverageComplete
+	if clean.SelectedFiles == 0 {
+		clean.Status = CoverageSkipped
+	}
+	if clean.HasFailures() || len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0 {
+		return
+	}
+	d.Coverage = &clean
+	d.Warnings = slices.DeleteFunc(slices.Clone(d.Warnings), func(w string) bool {
+		return w == RecheckIncompleteWarning ||
+			strings.HasPrefix(w, "recheck stopped at ") && strings.HasSuffix(w, " before completing; review coverage may be incomplete.")
+	})
 }
 
 // FailedPaths lists files left unreviewed because their review agent failed,

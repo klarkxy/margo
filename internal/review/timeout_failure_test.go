@@ -12,6 +12,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 const timeoutText = "timed out after %s of active review time"
@@ -100,6 +101,77 @@ func TestBudgetTimeoutNamesTimeoutWhileWaitingForSlot(t *testing.T) {
 	}
 	for _, failure := range result.Failures {
 		assertTimeoutFailure(t, failure.Agent, failure.Error, timeout)
+	}
+}
+
+func TestBudgetTimeoutWithOnlyTruncatedAndBlockedDirections(t *testing.T) {
+	client := &scriptedStreamer{fn: func(ctx context.Context, req llm.Request) ([]llm.Event, error) {
+		task := lastText(req)
+		switch {
+		case strings.Contains(task, "plan the review"):
+			return terminalEvents("", directionsJSON(2)), nil
+		case strings.Contains(task, "review direction 1"):
+			read := toolCallEvents("read", "read_file", `{"path":"a.go"}`)
+			return append(read[:len(read)-1], llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950}}, llm.Event{Kind: llm.EventDone, StopReason: "tool_use"}), nil
+		case strings.Contains(task, "review direction 2"):
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case req.ToolChoice == llm.ToolChoiceNone:
+			return terminalEvents("", `{"findings":[]}`), nil
+		default:
+			return terminalEvents("", "Survey facts."), nil
+		}
+	}}
+	res, err := Run(t.Context(), Options{Input: truncationTestInput(t), Client: client, Model: "fake", ContextWindow: 1000, Timeout: 500 * time.Millisecond})
+	if !errors.Is(err, ErrReviewTimeout) || !res.TimedOut || res.Coverage == nil || res.Coverage.RunFailure == nil ||
+		res.Coverage.RunFailure.Classification != store.FailureTimeout || res.Coverage.ReviewedDirections() != 0 || res.Coverage.FailedDirections != 2 ||
+		len(res.IncompleteDirections) != 2 || !isTruncatedStop(agentReportByName(t, res, "reviewer-d1").Stats) || agentReportByName(t, res, "reviewer-d1").Failed {
+		t.Fatalf("timeout after a valid but truncated reply: err=%v agents=%+v coverage=%+v", err, res.Agents, res.Coverage)
+	}
+}
+
+type mixedTimeoutStreamer struct{ blockBothDirectionsStreamer }
+
+func (s *mixedTimeoutStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	if strings.Contains(lastText(req), "review direction 1") {
+		return func(yield func(llm.Event, error) bool) {
+			yield(llm.Event{}, &llm.HTTPError{StatusCode: 401})
+		}
+	}
+	return s.blockBothDirectionsStreamer.Stream(ctx, req)
+}
+
+func TestFinalBudgetTimeoutKeepsRunFailureAlongsideProviderRejection(t *testing.T) {
+	result, err := Run(t.Context(), Options{
+		Input: surveyTestInput(t), Client: &mixedTimeoutStreamer{}, Model: "fake",
+		Plan: "survey", Timeout: 400 * time.Millisecond,
+	})
+	if !result.TimedOut || !errors.Is(err, ErrReviewTimeout) || result.Coverage == nil || result.Coverage.RunFailure == nil ||
+		result.Coverage.RunFailure.Classification != store.FailureTimeout || len(result.EndpointLimits()) == 0 {
+		t.Fatalf("lost timeout or provider failure: coverage=%+v limits=%v err=%v", result.Coverage, result.EndpointLimits(), err)
+	}
+}
+
+func TestRetryableBudgetTimeoutKeepsRunFailureAndEndpointLimit(t *testing.T) {
+	for _, mode := range []string{"retry", "failover", "both"} {
+		t.Run(mode, func(t *testing.T) {
+			result, err := Run(t.Context(), Options{
+				Input: surveyTestInput(t), Client: &mixedTimeoutStreamer{}, Model: "fake", EndpointModel: "home",
+				Timeout: 400 * time.Millisecond, RetryIncomplete: mode != "failover", FailoverIncomplete: mode != "retry",
+			})
+			// The runner assigns the selected home endpoint after Run returns.
+			result.Model = "home"
+			var inc *IncompleteRetryableError
+			var rejection *llm.HTTPError
+			if !errors.As(err, &inc) || !errors.As(err, &rejection) || rejection.StatusCode != 401 {
+				t.Fatalf("lost retry or provider cause: %v", err)
+			}
+			if !result.TimedOut || result.Coverage == nil || result.Coverage.RunFailure == nil || result.Coverage.RunFailure.Classification != store.FailureTimeout ||
+				result.Manifest.RunFailure == nil || result.Manifest.RunFailure.Classification != store.FailureTimeout ||
+				len(result.EndpointLimits()) != 1 || !errors.Is(result.EndpointLimits()["home"], rejection) {
+				t.Fatalf("coverage=%+v limits=%v err=%v", result.Coverage, result.EndpointLimits(), err)
+			}
+		})
 	}
 }
 

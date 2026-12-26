@@ -511,7 +511,7 @@ func (s *routeErrStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq
 	}
 }
 
-func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *testing.T) {
+func TestSingleModelRetryIncompletePreservesFindingsOnNonTransient4xx(t *testing.T) {
 	cpDir := t.TempDir()
 	cpStore := NewCheckpointStore(cpDir)
 	input := surveyTestInput(t)
@@ -535,7 +535,7 @@ func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *tes
 	}}
 
 	// Single model (FailoverIncomplete=false, RetryIncomplete=true): non-transient 400 on d2
-	// must NOT discard d1's completed findings; it returns a partial result and retains checkpoint.
+	// must retain the completed work and report why the review is incomplete.
 	res, err := Run(context.Background(), Options{
 		Input:              input,
 		Client:             streamer,
@@ -546,8 +546,10 @@ func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *tes
 		FailoverIncomplete: false,
 		RetryIncomplete:    true,
 	})
-	if err != nil {
-		t.Fatalf("expected partial review without error on single-model 400, got %v", err)
+	var incomplete *IncompleteRetryableError
+	var rejected *llm.HTTPError
+	if !errors.As(err, &incomplete) || !errors.As(err, &rejected) || rejected.StatusCode != 400 {
+		t.Fatalf("expected incomplete review with single-model 400, got %v", err)
 	}
 	if len(res.Findings) != 1 || res.Findings[0].Title != "d1 bug" {
 		t.Fatalf("findings = %+v, want d1 bug preserved", res.Findings)
