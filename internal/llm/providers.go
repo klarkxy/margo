@@ -489,11 +489,21 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 			}
 			contextWindow = item.ContextWindow
 		}
+		// A gateway can serve a configured direct Codex model while listing
+		// only its auto and group routes. Use the native standard window for
+		// this exact route, never a sibling route's extended-context limit.
+		if contextWindow <= 0 && modelID == magpieCodexAstra {
+			contextWindow = 272_000
+		}
 		if err != nil {
 			if protocol == "" {
 				return nil, fmt.Errorf("magpie model list unavailable: %w (set the provider protocol explicitly to bypass)", err)
 			}
-			warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; context window unknown", err))
+			if contextWindow > 0 {
+				warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; using fallback context window %d", err, contextWindow))
+			} else {
+				warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; context window unknown", err))
+			}
 		}
 	} else {
 		contextWindow = cachedRemoteProviderContextWindow(provider, modelID)
