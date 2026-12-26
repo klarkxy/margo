@@ -150,6 +150,15 @@ func (w contextReadWindow) numberedExcerpt(first, last int) (string, bool) {
 			if want != w.first {
 				break
 			}
+			switch {
+			case strings.HasPrefix(line, "[adjusted:"), strings.HasPrefix(line, w.prefix+" (lines "):
+				// The excerpt already has its own narrowed header.
+			case IsDependencySourceNote(line) && strings.HasSuffix(line, "]\n"):
+				out.WriteString(line)
+			default:
+				// Do not silently turn unknown provenance into a head read.
+				return "", false
+			}
 			continue
 		}
 		if want >= first {

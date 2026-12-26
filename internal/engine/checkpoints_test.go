@@ -23,9 +23,14 @@ func (x checkpointExecutor) checkpointStore() *review.CheckpointStore { return x
 
 func seedPRCheckpoint(t *testing.T, dir, ch, pr, head string) string {
 	t.Helper()
+	return seedPRCheckpointAt(t, dir, ch, pr, head, time.Now())
+}
+
+func seedPRCheckpointAt(t *testing.T, dir, ch, pr, head string, when time.Time) string {
+	t.Helper()
 	key := strings.Repeat(ch, 64)
 	s := review.NewCheckpointStore(dir)
-	if err := s.Save(&review.Checkpoint{Key: key, Version: 1, PR: pr, Head: head, SurveyDone: true, SurveyText: strings.Repeat("data", 5000)}); err != nil {
+	if err := s.Save(&review.Checkpoint{Key: key, Version: 1, PR: pr, Head: head, UpdatedAt: when, SurveyDone: true, SurveyText: strings.Repeat("data", 5000)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, key+".leftover.tmp"), []byte("unused"), 0600); err != nil {
@@ -133,6 +138,7 @@ func TestCheckpointFinishUsesActualRevision(t *testing.T) {
 			completed := seedPRCheckpoint(t, dir, "b", "o/r#1", "actual")
 			other := seedPRCheckpoint(t, dir, "c", "o/r#2", "actual")
 			pull := openPull(1, "me", "actual")
+			newer := seedPRCheckpoint(t, dir, "d", "o/r#1", "newer")
 			result := ExecResult{Model: "m", Pull: &pull, SkippedNoOp: outcome == "noop"}
 			if !result.SkippedNoOp {
 				result.Draft = draftFor("o", "r", 1, "actual")
@@ -147,6 +153,7 @@ func TestCheckpointFinishUsesActualRevision(t *testing.T) {
 			h.engine.bgWG.Wait()
 			checkPRCheckpoint(t, dir, old, false)
 			checkPRCheckpoint(t, dir, completed, false)
+			checkPRCheckpoint(t, dir, newer, true)
 			checkPRCheckpoint(t, dir, other, true)
 			if result.SkippedNoOp {
 				heads := h.book.CoveredHeads(a.PR)

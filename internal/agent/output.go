@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -75,7 +76,7 @@ func (s *OutputStore) save(ctx context.Context, call *llm.ToolUse, text string) 
 		os.Remove(f.Name())
 		return ""
 	}
-	s.files.Store(id, savedResult{f.Name(), s.Head, windows})
+	s.files.Store(id, savedResult{name: f.Name(), head: s.Head, windows: windows})
 	return id
 }
 
@@ -199,9 +200,17 @@ func modelOutput(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out stri
 // ResultSource keeps host file paths out of checkpoint data. Only host-issued result IDs
 // are resolved inside the checkpoint directory.
 type ResultSource struct {
+	CopyID      string       `json:"copy_id,omitempty"`     // Private payload for a v7 import without hard links.
 	Unavailable bool         `json:"unavailable,omitempty"` // Evidence only, even if a file appears later.
 	Head        string       `json:"head"`
 	Windows     []ReadWindow `json:"windows,omitempty"`
+}
+
+func (src ResultSource) payloadID(id string) string {
+	if src.CopyID != "" {
+		return src.CopyID
+	}
+	return id
 }
 
 func (s *OutputStore) resultPath(id string) string {
@@ -215,24 +224,75 @@ func validResultID(id string) bool {
 func ResumeOutputs(dir, key, head string, sources map[string]ResultSource) *OutputStore {
 	s := &OutputStore{Dir: dir, Head: head, checkpoint: key}
 	for id, src := range sources {
-		if src.Head != head || !validResultID(id) {
+		if src.Head != head || !validResultID(id) || !validResultID(src.payloadID(id)) {
 			continue
 		}
-		name := s.resultPath(id)
+		name := s.resultPath(src.payloadID(id))
 		if info, err := os.Lstat(name); src.Unavailable || err != nil || !info.Mode().IsRegular() || info.Size() > maxToolResult {
 			// History can still establish delivered evidence after the payload expires.
 			name = ""
 		}
-		s.files.Store(id, savedResult{name, head, src.Windows})
+		s.files.Store(id, savedResult{name: name, head: head, windows: src.Windows, copyID: src.CopyID})
 	}
 	return s
+}
+
+// ReferencesFoldedDiff recognizes the read_file/read_files and grep
+// shorthands. Partial previews may lack a header, so an unknown path is
+// unsafe when a smaller window has hidden parts of the diff.
+func ReferencesFoldedDiff(text string, folded map[string]bool) bool {
+	const read = "[Same as diff: head lines "
+	const grep = "[Matches in diff at head lines "
+	if len(folded) == 0 || !strings.Contains(text, read) && !strings.Contains(text, grep) {
+		return false
+	}
+	var path string
+	header := true
+	for line := range strings.Lines(text) {
+		switch {
+		case strings.Contains(line, read), strings.Contains(line, grep):
+			if path == "" || folded[path] {
+				return true
+			}
+		case strings.HasPrefix(line, "File "):
+			path, _ = strconv.Unquote(strings.TrimSpace(line[len("File "):]))
+		case strings.HasPrefix(line, "=== ["):
+			path, header = "", true
+			continue
+		case header && strings.HasPrefix(line, "[adjusted:"):
+			continue
+		case header:
+			// A numbered source line can itself end in a fake read header.
+			path, _, _, _, _ = parseReadHeader(line)
+		}
+		header = false
+	}
+	return false
+}
+
+// Check only validated, bounded payloads on a window reduction. The
+// transcript's head/tail preview can omit a shorthand in the middle.
+// Unavailable sources still attest to pages that were already delivered.
+func (s *OutputStore) SourcesAfterFolding(folded map[string]bool) map[string]ResultSource {
+	sources := s.Sources()
+	for id, source := range sources {
+		if source.Unavailable {
+			continue
+		}
+		data, err := os.ReadFile(s.resultPath(source.payloadID(id)))
+		if err != nil || ReferencesFoldedDiff(string(data), folded) {
+			source.Unavailable = true
+			sources[id] = source
+		}
+	}
+	return sources
 }
 
 func (s *OutputStore) Sources() map[string]ResultSource {
 	sources := make(map[string]ResultSource)
 	s.files.Range(func(key, value any) bool {
 		saved := value.(savedResult)
-		sources[key.(string)] = ResultSource{Head: saved.head, Windows: saved.windows, Unavailable: saved.name == ""}
+		sources[key.(string)] = ResultSource{Head: saved.head, Windows: saved.windows, CopyID: saved.copyID, Unavailable: saved.name == ""}
 		return true
 	})
 	return sources
@@ -240,9 +300,9 @@ func (s *OutputStore) Sources() map[string]ResultSource {
 
 func DeleteResults(dir, key string, sources map[string]ResultSource) {
 	s := OutputStore{Dir: dir, checkpoint: key}
-	for id := range sources {
-		if validResultID(id) {
-			os.Remove(s.resultPath(id))
+	for id, src := range sources {
+		if validResultID(id) && validResultID(src.payloadID(id)) {
+			os.Remove(s.resultPath(src.payloadID(id)))
 		}
 	}
 }

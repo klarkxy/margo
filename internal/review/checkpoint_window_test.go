@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -60,6 +62,47 @@ func TestCheckpointFoldedDiffDoesNotReplayDanglingReferences(t *testing.T) {
 		cp.refreshMessages(current, Options{})
 		if len(cp.SurveyMessages) != 0 || cp.SurveyText == "" || !cp.SurveyDone || len(cp.InProgressAgents) != 1 || cp.InProgressAgents["planner"].CompletedTurns != 1 {
 			t.Fatal("folded evidence survived, or unaffected work was dropped")
+		}
+	}
+}
+
+func TestCheckpointWindowShrinkChecksEntirePagedOutput(t *testing.T) {
+	opts, common, _, key := legacyFixture(t)
+	s := opts.Checkpoints
+	first, second, grep := strings.Repeat("A", 26), strings.Repeat("B", 26), strings.Repeat("C", 26)
+	cp := Checkpoint{Version: checkpointFormatVersion, Key: key, DiffBudget: 160000, SurveyDone: true, SurveyText: "kept",
+		Outputs: map[string]agent.ResultSource{}}
+	padding := strings.Repeat("x", 70<<10) + "\n"
+	for id, middle := range map[string]string{
+		first:  "=== [2/3] ===\na.go (lines 1-20 of 20)\n    1  fake.go (lines 1-5 of 5)\n[Same as diff: head lines 2-20]\n",
+		second: "=== [2/3] ===\nb.go (lines 1-20 of 20)\n[Same as diff: head lines 1-20]\n",
+		grep:   "File \"a.go\"\n[Matches in diff at head lines 1-20]\n",
+	} {
+		if err := os.WriteFile(filepath.Join(s.dir, key+"."+id+".tmp"), []byte(padding+middle+padding), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cp.Outputs[id] = agent.ResultSource{Head: opts.Input.Head, Windows: []agent.ReadWindow{{Path: "e.go", First: 1, Bounds: []int{0, 3}}}}
+	}
+	if err := s.Save(&cp); err != nil {
+		t.Fatal(err)
+	}
+	common.DiffBudget = 100000
+	common.FoldedFiles = map[string]bool{"a.go": true}
+	c, release := beginCheckpoint(opts, common, key)
+	defer release()
+	if c == nil || !c.cp.SurveyDone || c.cp.Outputs[second].Unavailable {
+		t.Fatal("lost independent work")
+	}
+	outputs := agent.ResumeOutputs(s.dir, key, opts.Input.Head, c.cp.Outputs)
+	defer outputs.CloseKeeping(c.cp.Outputs)
+	for _, id := range []string{first, second, grep} {
+		args := json.RawMessage(`{"id":"` + id + `"}`)
+		_, err := outputs.Call(t.Context(), args)
+		if (err == nil) != (id == second) {
+			t.Fatalf("unexpected paging for %s: %v", id, err)
+		}
+		if page, ok := outputs.DeliveredPage(args, `{"body":"xxx"}`); !ok || len(page.Windows) != 1 {
+			t.Fatal("lost delivered evidence")
 		}
 	}
 }

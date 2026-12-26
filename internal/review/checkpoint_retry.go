@@ -81,7 +81,7 @@ func (c *checkpointCoordinator) agentHooks(name string, cfg agent.RunConfig) (*a
 		}
 	}
 	return resume, func(next agent.TurnCheckpoint) {
-		if next.CompletedTurns == 0 && next.DisabledToolTurns == 0 {
+		if next.CompletedTurns == 0 && !next.ValidFor(next.Model, next.BaseHistoryLen) {
 			c.clearInProgressAgent(name)
 			return
 		}

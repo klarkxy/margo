@@ -108,11 +108,15 @@ func beginCheckpoint(opts Options, common CommonPrompts, key string) (*checkpoin
 	c.logf = opts.Logf
 	c.cp.setOwner(opts.Input)
 
-	c.cp.refreshMessages(common, opts)
+	if c.cp.refreshMessages(common, opts) && len(c.cp.Outputs) != 0 {
+		outputs := agent.ResumeOutputs(s.dir, key, opts.Input.Head, c.cp.Outputs)
+		c.cp.Outputs = outputs.SourcesAfterFolding(common.FoldedFiles)
+	}
 	return c, release
 }
 
-func (cp *Checkpoint) refreshMessages(common CommonPrompts, opts Options) {
+// refreshMessages reports whether paged outputs also need validation.
+func (cp *Checkpoint) refreshMessages(common CommonPrompts, opts Options) bool {
 	// Refresh both sides of each shared prefix before starting any worker.
 	// Only locally loaded snapshots are mutated, never the caller's input.
 	refresh := func(msgs []llm.Message) {
@@ -126,14 +130,14 @@ func (cp *Checkpoint) refreshMessages(common CommonPrompts, opts Options) {
 	// shorthand referring to lines no longer supplied in the common diff.
 	mayHide := len(common.FoldedFiles) > 0 && (cp.DiffBudget == 0 || common.DiffBudget < cp.DiffBudget)
 	cp.DiffBudget = common.DiffBudget
-	if mayHide && hasHiddenDiffReferences(cp.SurveyMessages, 0, common.Change) {
+	if mayHide && hasHiddenDiffReferences(cp.SurveyMessages, 0, common) {
 		// Keep the summary, plan and completed directions. Workers with a
 		// clean tail can rebase onto the resulting synthetic survey.
 		cp.SurveyMessages, cp.SurveyCache = nil, nil
 	}
 	refresh(cp.SurveyMessages)
 	for name, turn := range cp.InProgressAgents {
-		if mayHide && hasHiddenDiffReferences(turn.Messages, turn.BaseHistoryLen, common.Change) {
+		if mayHide && hasHiddenDiffReferences(turn.Messages, turn.BaseHistoryLen, common) {
 			delete(cp.InProgressAgents, name)
 			continue
 		}
@@ -146,16 +150,17 @@ func (cp *Checkpoint) refreshMessages(common CommonPrompts, opts Options) {
 			}
 		}
 	}
+	return mayHide
 }
 
-func hasHiddenDiffReferences(msgs []llm.Message, start int, change string) bool {
-	if start < 0 || start >= len(msgs) || len(msgs[0].Parts) < 2 || msgs[0].Parts[1].Text == change {
+func hasHiddenDiffReferences(msgs []llm.Message, start int, common CommonPrompts) bool {
+	if start < 0 || start >= len(msgs) || len(msgs[0].Parts) < 2 || msgs[0].Parts[1].Text == common.Change {
 		return false
 	}
 	for _, msg := range msgs[start:] {
 		for _, part := range msg.Parts {
 			if result := part.ToolResult; result != nil && !result.IsError &&
-				(strings.Contains(result.Content, "[Same as diff: head lines ") || strings.Contains(result.Content, "[Matches in diff at head lines ")) {
+				agent.ReferencesFoldedDiff(result.Content, common.FoldedFiles) {
 				return true
 			}
 		}
@@ -226,9 +231,14 @@ func (c *checkpointCoordinator) finish(opts Options) {
 		// can still fail after the model returns a complete or partial result.
 		return
 	}
+	now := time.Now()
+	// A standalone finish also retires v7 variants whose different
+	// rendering makes them undiscoverable until a later window change.
+	if err := c.store.RecordFinish(pr, head, now); err != nil && c.logf != nil {
+		c.logf("record checkpoint finish for %s: %v", pr, err)
+	}
 	c.clear()
 	if pr != "" && head != "" {
-		now := time.Now()
 		err := c.store.Prune(func(owner, revision string, modified time.Time) bool {
 			return strings.EqualFold(owner, pr) && strings.EqualFold(revision, head) && modified.Before(now)
 		})

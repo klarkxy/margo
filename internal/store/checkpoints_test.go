@@ -99,6 +99,18 @@ func TestCheckpointGraceSurvivesCapacityAndExpiry(t *testing.T) {
 	checkCheckpointFiles(t, false, pending, record, old, atomicFile, recent, prior)
 }
 
+func TestCheckpointSweepKeepsOnlyPublishedMigrationCopy(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	key := strings.Repeat("a", 64)
+	when := now.Add(-8 * time.Hour)
+	putCheckpointFile(t, dir, key+".json", `{"outputs":{"handle":{"copy_id":"published"}}}`, when)
+	published := putCheckpointFile(t, dir, key+".published.tmp", "complete", when)
+	abandoned := putCheckpointFile(t, dir, key+".abandoned.tmp", "partial", when)
+	cleanupCheckpoints(dir, now, checkpointCacheBytes)
+	checkCheckpointFiles(t, true, published)
+	checkCheckpointFiles(t, false, abandoned)
+}
+
 func TestCheckpointImportMarkerLifetime(t *testing.T) {
 	dir, key, now := t.TempDir(), strings.Repeat("f", 64), time.Now()
 	old := now.Add(-6 * time.Hour)
@@ -130,6 +142,57 @@ func TestCheckpointFinishMarkerExpiresWithCache(t *testing.T) {
 	cleanupCheckpoints(dir, time.Now(), 0)
 	checkCheckpointFiles(t, false, expired)
 	checkCheckpointFiles(t, true, recent)
+}
+
+func TestCheckpointEvictionExcludesOtherProcesses(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	older := putCheckpointFile(t, dir, strings.Repeat("a", 64)+".json", "12345678", now.Add(-12*time.Hour))
+	newer := putCheckpointFile(t, dir, strings.Repeat("b", 64)+".json", "12345678", now.Add(-8*time.Hour))
+	// Hold an independent OS handle, outside the in-process key registry.
+	release, err := lockCheckpointFile(filepath.Join(dir, checkpointEvictionLock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(release)
+	defer release()
+	cleanupCheckpoints(dir, now, 8)
+	checkCheckpointFiles(t, true, older, newer)
+	release()
+	cleanupCheckpoints(dir, now, 8)
+	checkCheckpointFiles(t, false, older)
+	checkCheckpointFiles(t, true, newer)
+}
+
+func TestCheckpointLegacyReplacementAfterLeaseSurvivesRemoval(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	key := strings.Repeat("e", 64)
+	old := now.Add(-2 * CheckpointTTL)
+	record := putCheckpointFile(t, dir, key+".json", "old", old)
+	output := putCheckpointFile(t, dir, key+".output.tmp", "evidence", old)
+	groups, err := checkpointInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := groups[key]
+	release := group.acquire(dir)
+	if release == nil {
+		t.Fatal("missing maintenance lease")
+	}
+	defer release()
+	// Legacy writers can replace the record after the lease check, even
+	// with identical size and a coarse filesystem timestamp.
+	replacement := putCheckpointFile(t, dir, "replacement", "{}\n", old)
+	if err := os.Rename(replacement, record); err != nil {
+		t.Fatal(err)
+	}
+	if err := group.remove(dir); !errors.Is(err, ErrCheckpointBusy) {
+		t.Fatalf("stale group removal: %v", err)
+	}
+	group.pruneOrphans(dir, now)
+	checkCheckpointFiles(t, true, record, output)
+	if b, err := os.ReadFile(record); err != nil || string(b) != "{}\n" {
+		t.Fatal("lost replacement")
+	}
 }
 
 func TestCheckpointEvictionAccountsForOverlappingCleanup(t *testing.T) {

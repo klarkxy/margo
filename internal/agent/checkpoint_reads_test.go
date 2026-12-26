@@ -8,6 +8,31 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 )
 
+func TestRebaseReadReceiptsPreservesDependencySource(t *testing.T) {
+	const path = "vendor/example.com/lib/a.go"
+	for _, note := range []string{"[system cache: example.com/lib@v1.4.0]", "[dependency replace: example.com/lib -> local/lib]", "[dependency fallback: local installation]", "[unknown source]"} {
+		text := path + " (lines 1-2 of 2)\n" + note + "\n    1  hidden\n    2  " + strings.Repeat("x", 450) + "\n"
+		w, ok := extractReadWindow("read_file", path, false, text)
+		if !ok {
+			t.Fatal("invalid fixture")
+		}
+		got, ok := w.numberedExcerpt(2, 2)
+		if strings.HasPrefix(note, "[dependency fallback:") || note == "[unknown source]" {
+			if ok {
+				t.Fatal("reconstructed unverified source")
+			}
+			continue
+		}
+		if !ok || !strings.Contains(got, note+"\n    2  ") || strings.Contains(got, "hidden") {
+			t.Fatalf("lost origin: %q", got)
+		}
+		call := &llm.ToolUse{Name: "read_file", Args: json.RawMessage(`{"path":"vendor/example.com/lib/a.go"}`)}
+		if len(sourceWindows(call, got)) != 0 {
+			t.Fatal("dependency credited as head evidence")
+		}
+	}
+}
+
 func TestRebaseReadReceiptsUsesEarlierResultsInDeliveryOrder(t *testing.T) {
 	const path = "file.go"
 	raw := json.RawMessage(`{"path":"file.go"}`)

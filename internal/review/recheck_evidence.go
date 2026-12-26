@@ -260,7 +260,7 @@ func (r recheckRead) containsLine(number int) bool {
 	}
 	numbered := fmt.Sprintf("%5d  ", number)
 	for line := range strings.Lines(r.output) {
-		if strings.HasPrefix(line, "[dependency fallback:") {
+		if agent.IsDependencySourceNote(line) {
 			return false
 		} else if strings.HasPrefix(line, numbered) {
 			return true

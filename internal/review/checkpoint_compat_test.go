@@ -71,6 +71,42 @@ func TestCheckpointFinishBlocksReuseBeforeSweep(t *testing.T) {
 	}
 }
 
+func TestCheckpointStandaloneFinishRetiresOtherLegacyWindow(t *testing.T) {
+	opts, _, _, _ := legacyFixture(t)
+	opts.Input.Diff = checkpointInputDiff(strings.Repeat("large", 20000))
+	opts.checklists = newChecklistSnapshot(t.Context(), opts.Input, false, 0)
+	opts.ContextWindow = 32_000
+	small := BuildCommonWithBudget(opts.Input, opts.Language, opts.ContextWindow)
+	smallKey := checkpointFingerprint(small, opts, opts.checklists, true)
+	s := opts.Checkpoints
+	if err := s.Save(&Checkpoint{Version: checkpointFormatVersion, Key: smallKey,
+		UpdatedAt: time.Now().Add(-time.Minute), SurveyDone: true, SurveyText: "obsolete"}); err != nil {
+		t.Fatal(err)
+	}
+	opts.ContextWindow = 256_000
+	large := BuildCommonWithBudget(opts.Input, opts.Language, opts.ContextWindow)
+	key := ComputeInputFingerprint(large, opts)
+	if checkpointFingerprint(large, opts, opts.checklists, true) == smallKey || ComputeInputFingerprint(small, opts) != key {
+		t.Fatal("fixture must have two v7 variants and one stable v8 key")
+	}
+	opts.Fresh = true
+	c, release := beginCheckpoint(opts, large, key)
+	if c == nil {
+		t.Fatal("fresh lease unavailable")
+	}
+	c.finish(opts)
+	release()
+	opts.Fresh, opts.ContextWindow = false, 32_000
+	next, release := beginCheckpoint(opts, small, key)
+	defer release()
+	if next == nil || next.cp.SurveyDone {
+		t.Fatal("restored obsolete small-window result")
+	}
+	if legacy, err := s.Load(smallKey); err != nil || legacy == nil || legacy.SurveyText != "obsolete" {
+		t.Fatal("standalone finish changed the legacy writer's files")
+	}
+}
+
 func TestCheckpointV7RawLineEndingsAndLegacyExcerpts(t *testing.T) {
 	opts, _, _, _ := legacyFixture(t)
 	in := opts.Input

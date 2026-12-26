@@ -17,7 +17,8 @@ import (
 )
 
 const (
-	CheckpointTTL = 48 * time.Hour
+	CheckpointTTL          = 48 * time.Hour
+	checkpointEvictionLock = ".eviction.lock"
 	// Logical size of independent checkpoint namespaces. During migration
 	// a v7 and v8 payload each count, whether copied or hard-linked.
 	checkpointCacheBytes   = 200 << 20
@@ -206,17 +207,33 @@ func (g *checkpointFiles) acquire(dir string) func() {
 	if err != nil {
 		return nil
 	}
-	info, err := os.Lstat(filepath.Join(dir, g.key+".json"))
-	if (g.record == nil && errors.Is(err, os.ErrNotExist)) ||
-		(g.record != nil && err == nil && info.ModTime().Equal(g.record.ModTime()) &&
-			info.Size() == g.record.Size() && os.SameFile(info, g.record)) {
+	if g.currentRecord(dir) {
 		return release
 	}
 	release()
 	return nil
 }
 
+func unchangedCheckpointFile(dir string, saved os.FileInfo) bool {
+	info, err := os.Lstat(filepath.Join(dir, saved.Name()))
+	return err == nil && info.ModTime().Equal(saved.ModTime()) &&
+		info.Size() == saved.Size() && os.SameFile(info, saved)
+}
+
+func (g *checkpointFiles) currentRecord(dir string) bool {
+	if g.record != nil {
+		return unchangedCheckpointFile(dir, g.record)
+	}
+	_, err := os.Lstat(filepath.Join(dir, g.key+".json"))
+	return errors.Is(err, os.ErrNotExist)
+}
+
 func (g *checkpointFiles) remove(dir string) error {
+	// A v7 writer can publish a replacement without acquiring our lock,
+	// e.g. while the eviction pass is counting the other groups.
+	if !g.currentRecord(dir) {
+		return ErrCheckpointBusy
+	}
 	var errs []error
 	if g.record != nil {
 		if err := os.Remove(filepath.Join(dir, g.record.Name())); err != nil && !os.IsNotExist(err) {
@@ -224,6 +241,9 @@ func (g *checkpointFiles) remove(dir string) error {
 		}
 	}
 	for _, tmp := range g.temps {
+		if !unchangedCheckpointFile(dir, tmp) {
+			continue
+		}
 		if err := os.Remove(filepath.Join(dir, tmp.Name())); err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err)
 		}
@@ -336,6 +356,13 @@ func evictCheckpoints(dir string, groups map[string]*checkpointFiles, now time.T
 	if total <= limit {
 		return
 	}
+	// Per-key leases alone allow two processes to choose different
+	// victims against the same excess. Only one capacity sweep is needed.
+	unlock, err := lockCheckpointFile(filepath.Join(dir, checkpointEvictionLock))
+	if err != nil {
+		return
+	}
+	defer unlock()
 	sort.Slice(retained, func(i, j int) bool {
 		a, b := retained[i], retained[j]
 		if a.modified.Equal(b.modified) {
@@ -405,10 +432,13 @@ func CheckpointFinishMarker(key string) string { return "." + key + ".finished" 
 // Keep the orphan grace periods for older writers without leases.
 func (g *checkpointFiles) pruneOrphans(dir string, now time.Time) {
 	var record struct {
-		Outputs map[string]struct{} `json:"outputs"`
+		Outputs map[string]struct {
+			CopyID string `json:"copy_id"`
+		} `json:"outputs"`
 	}
 	read := false
 	var readErr error
+	var copied map[string]bool
 	for _, tmp := range g.temps {
 		name := tmp.Name()
 		if g.record != nil && name == CheckpointImportMarker(g.key) {
@@ -424,14 +454,27 @@ func (g *checkpointFiles) pruneOrphans(dir string, now time.Time) {
 				data, readErr = os.ReadFile(filepath.Join(dir, g.record.Name()))
 				if readErr == nil {
 					readErr = json.Unmarshal(data, &record)
+					// A fallback copy has a private ID distinct from the
+					// read_result handle in the original conversation.
+					for _, src := range record.Outputs {
+						if src.CopyID != "" {
+							if copied == nil {
+								copied = make(map[string]bool)
+							}
+							copied[src.CopyID] = true
+						}
+					}
 				}
 			}
 			id := strings.TrimSuffix(strings.TrimPrefix(name, g.key+"."), ".tmp")
-			if _, ok := record.Outputs[id]; ok || readErr != nil {
+			if _, ok := record.Outputs[id]; ok || copied[id] || readErr != nil {
 				continue
 			}
 		}
-		if os.Remove(filepath.Join(dir, name)) == nil {
+		if !g.currentRecord(dir) {
+			return
+		}
+		if unchangedCheckpointFile(dir, tmp) && os.Remove(filepath.Join(dir, name)) == nil {
 			g.size -= tmp.Size()
 		}
 	}

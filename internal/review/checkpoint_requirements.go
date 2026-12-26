@@ -34,6 +34,9 @@ func (cp *Checkpoint) updateRequirements(pr *source.PRRef, compare bool) bool {
 		return true
 	}
 	next := &requirementLinks{Incomplete: pr.DiscoveryNote != "", Kinds: make(map[int]string), Titles: make(map[int]string)}
+	// The catalog cap can hide an issue but cannot downgrade one that
+	// was returned. A partial closing-link query can do both.
+	closingIncomplete := next.Incomplete && pr.DiscoveryNote != gh.IssueCatalogTruncated
 	digests := make(map[int]string)
 	if next.Incomplete && compare {
 		maps.Copy(digests, cp.Requirements)
@@ -49,7 +52,13 @@ func (cp *Checkpoint) updateRequirements(pr *source.PRRef, compare bool) bool {
 		if !issue.IsRequirement() {
 			// A failed closing-link lookup can leave only the PR's mention.
 			// Its independently fetched title and body are still authoritative.
-			if !compare || !next.Incomplete || !exists || kind != "mention" {
+			if !compare || !exists {
+				continue
+			}
+			if !closingIncomplete {
+				return false
+			}
+			if kind != "mention" {
 				continue
 			}
 			kind = next.Kinds[n]
@@ -62,7 +71,7 @@ func (cp *Checkpoint) updateRequirements(pr *source.PRRef, compare bool) bool {
 		}
 		if compare && cp.RequirementLinks != nil {
 			if old := cp.RequirementLinks.Kinds[n]; old != "" && old != kind {
-				if issue.ReadError == "" && (!next.Incomplete || kind == "closing") {
+				if issue.ReadError == "" && (!closingIncomplete || kind == "closing") {
 					return false
 				}
 				kind = old

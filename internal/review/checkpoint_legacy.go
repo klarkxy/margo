@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"io"
 	"os"
@@ -88,12 +89,16 @@ func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key 
 		if err != nil {
 			return err
 		}
-		created, err := importPayload(src, dst, info, os.Link)
+		createdID, err := s.importPayload(src, key, id, info, os.Link)
 		if err != nil {
 			return err
 		}
-		if created {
-			createdPaths = append(createdPaths, dst)
+		if createdID != "" {
+			createdPaths = append(createdPaths, filepath.Join(s.dir, key+"."+createdID+".tmp"))
+			if createdID != id {
+				source.CopyID = createdID
+				cp.Outputs[id] = source
+			}
 		}
 	}
 	if err := s.save(context.Background(), cp); err != nil {
@@ -140,37 +145,41 @@ func markImported(marker string) error {
 	return f.Close()
 }
 
-// Prefer a link, but cache volumes need not support one. Only roll back
-// paths created by this attempt, never an existing destination.
-func importPayload(src, dst string, info os.FileInfo, link func(string, string) error) (bool, error) {
+// A hard link can be verified by file identity after a crash. A copied
+// file cannot. Give each copy a new host ID and publish the mapping only
+// with the atomic checkpoint. An interrupted copy is an ordinary orphan.
+func (s *CheckpointStore) importPayload(src, key, id string, info os.FileInfo, link func(string, string) error) (string, error) {
+	dst := filepath.Join(s.dir, key+"."+id+".tmp")
 	if err := link(src, dst); err == nil {
-		return true, nil
+		return id, nil
 	} else if other, statErr := os.Lstat(dst); !errors.Is(statErr, os.ErrNotExist) {
 		if statErr == nil && os.SameFile(info, other) {
-			return false, nil
+			return "", nil
 		}
-		return false, err
+		return "", err
 	}
 	in, err := os.Open(src)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	defer in.Close()
 	current, err := in.Stat()
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if !os.SameFile(info, current) || !current.Mode().IsRegular() || current.Size() != info.Size() {
-		return false, os.ErrInvalid
+		return "", os.ErrInvalid
 	}
+	copyID := rand.Text()
+	dst = filepath.Join(s.dir, key+"."+copyID+".tmp")
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	_, copyErr := io.CopyN(out, in, info.Size())
 	if err := errors.Join(copyErr, out.Close()); err != nil {
 		_ = os.Remove(dst)
-		return false, err
+		return "", err
 	}
-	return true, nil
+	return copyID, nil
 }

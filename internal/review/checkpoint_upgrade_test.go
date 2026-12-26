@@ -116,7 +116,10 @@ func TestLegacyCheckpointUpgradeOwnsBothKeysAndPreservesOutputs(t *testing.T) {
 
 func TestCheckpointImportWithoutHardLinksIsExclusive(t *testing.T) {
 	dir := t.TempDir()
-	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "target")
+	s := NewCheckpointStore(dir)
+	key, id := strings.Repeat("b", 64), strings.Repeat("A", 26)
+	path := func(id string) string { return filepath.Join(dir, key+"."+id+".tmp") }
+	src, dst := filepath.Join(dir, "source"), path(id)
 	if err := os.WriteFile(src, []byte("original"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -125,16 +128,36 @@ func TestCheckpointImportWithoutHardLinksIsExclusive(t *testing.T) {
 		t.Fatal(err)
 	}
 	noLinks := func(string, string) error { return errors.ErrUnsupported }
-	if created, err := importPayload(src, dst, info, noLinks); err != nil || !created {
-		t.Fatalf("copy failed: created=%v err=%v", created, err)
+	orphan, err := s.importPayload(src, key, id, info, noLinks)
+	if err != nil || orphan == "" || orphan == id {
+		t.Fatalf("first copy: %s %v", orphan, err)
 	}
-	if data, err := os.ReadFile(dst); err != nil || string(data) != "original" {
-		t.Fatal("copy lost payload")
+	// Simulate an interruption before the record was published.
+	if err := os.Truncate(path(orphan), 2); err != nil {
+		t.Fatal(err)
+	}
+	copyID, err := s.importPayload(src, key, id, info, noLinks)
+	if err != nil || copyID == "" || copyID == orphan {
+		t.Fatalf("retry: %s %v", copyID, err)
+	}
+	sources := map[string]agent.ResultSource{id: {Head: "h", CopyID: copyID}}
+	outputs := agent.ResumeOutputs(dir, key, "h", sources)
+	page, err := outputs.Call(t.Context(), json.RawMessage(`{"id":"`+id+`"}`))
+	if err != nil || !strings.Contains(page, "original") || outputs.Sources()[id].CopyID != copyID {
+		t.Fatalf("lost original handle: %s %v", page, err)
+	}
+	outputs.CloseKeeping(sources)
+	agent.DeleteResults(dir, key, sources)
+	if _, err := os.Stat(path(copyID)); !os.IsNotExist(err) {
+		t.Fatal("retained copy")
+	}
+	if b, err := os.ReadFile(path(orphan)); err != nil || string(b) != "or" {
+		t.Fatal("adopted or replaced earlier copy")
 	}
 	if err := os.WriteFile(dst, []byte("unrelated"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if created, err := importPayload(src, dst, info, noLinks); err == nil || created {
+	if created, err := s.importPayload(src, key, id, info, noLinks); err == nil || created != "" {
 		t.Fatal("accepted unrelated copy")
 	}
 	for path, want := range map[string]string{src: "original", dst: "unrelated"} {

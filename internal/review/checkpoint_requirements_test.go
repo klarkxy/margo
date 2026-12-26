@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/source"
 )
 
@@ -43,6 +44,28 @@ func TestCheckpointRequirementIdentity(t *testing.T) {
 				t.Fatal("failed check modified saved requirements")
 			}
 		})
+	}
+}
+
+func TestCheckpointCatalogLimitDoesNotHideConfirmedDowngrade(t *testing.T) {
+	original := source.LinkedIssue{Number: 50, Relation: "closing", Title: "title", Body: "same"}
+	var cp Checkpoint
+	cp.refreshRequirements(&source.PRRef{Issues: []source.LinkedIssue{original}})
+	// Omission alone cannot prove the link was removed.
+	if !cp.refreshRequirements(&source.PRRef{DiscoveryNote: gh.IssueCatalogTruncated}) || cp.Requirements[50] == "" {
+		t.Fatal("lost omitted requirement")
+	}
+	for _, kind := range []string{"mention", "requirement"} {
+		current := original
+		current.Relation = kind
+		pr := &source.PRRef{Issues: []source.LinkedIssue{current}, DiscoveryNote: "closing query incomplete. " + gh.IssueCatalogTruncated}
+		if !cp.refreshRequirements(pr) || cp.RequirementLinks.Kinds[50] != "closing" {
+			t.Fatal("lost confirmed identity during outage")
+		}
+		pr.DiscoveryNote = gh.IssueCatalogTruncated
+		if cp.refreshRequirements(pr) {
+			t.Fatalf("accepted confirmed downgrade to %s", kind)
+		}
 	}
 }
 

@@ -33,10 +33,10 @@ type checkpointEvent struct {
 // Coalesce observations and serialize scans. An empty current head without
 // a finish means confirmed closure. A finish applies only to its revision.
 func (e *Engine) pruneCheckpoints(key state.PRKey, current, finished string) {
-	e.queueCheckpointCleanup(key, current, finished, finished != "")
+	e.queueCheckpointCleanup(key, current, finished, finished != "", time.Now())
 }
 
-func (e *Engine) queueCheckpointCleanup(key state.PRKey, current, finished string, durable bool) {
+func (e *Engine) queueCheckpointCleanup(key state.PRKey, current, finished string, durable bool, cutoff time.Time) {
 	provider, ok := e.executor.(interface {
 		checkpointStore() *review.CheckpointStore
 	})
@@ -45,11 +45,10 @@ func (e *Engine) queueCheckpointCleanup(key state.PRKey, current, finished strin
 	}
 	s := provider.checkpointStore()
 	pr := key.String()
-	// Use the writer's clock, not the scheduler clock. Only durable
-	// completions invalidate future loads before the sweep has run.
-	now := time.Now()
+	// Recovery replays the original finish time. A later checkpoint can
+	// already belong to a different review of the same revision.
 	if durable {
-		if err := s.RecordFinish(pr, finished, now); err != nil {
+		if err := s.RecordFinish(pr, finished, cutoff); err != nil {
 			e.logf("record checkpoint finish for %s: %v", pr, err)
 		}
 	}
@@ -61,12 +60,15 @@ func (e *Engine) queueCheckpointCleanup(key state.PRKey, current, finished strin
 	}
 	event := gc.pending[pr]
 	if finished == "" {
-		event.current, event.observed = current, now
+		event.current, event.observed = current, cutoff
 	} else {
 		if event.finished == nil {
 			event.finished = make(map[string]time.Time)
 		}
-		event.finished[strings.ToLower(finished)] = now
+		head := strings.ToLower(finished)
+		if cutoff.After(event.finished[head]) {
+			event.finished[head] = cutoff
+		}
 	}
 	gc.pending[pr] = event
 	if gc.running {

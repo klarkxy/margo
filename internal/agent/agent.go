@@ -164,8 +164,13 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 
 	degradedEffortCap := ""
 
-	cfg.Resume = cfg.Resume.ForRetry(cfg.MaxTurns, cfg.MaxTokens)
-	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) && cfg.CheckpointFits(cfg.Resume) {
+	// A fallback's limits do not apply to another endpoint's history.
+	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
+		cfg.Resume = cfg.Resume.ForRetry(cfg.MaxTurns, cfg.MaxTokens)
+	} else {
+		cfg.Resume = nil
+	}
+	if cfg.CheckpointFits(cfg.Resume) {
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
 		progress.last = cfg.Resume
 		progress.budgetOutput = cfg.Resume.PriorBudgetOutput()
@@ -361,7 +366,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		})
 		deltaUsage.Add(retryUsage)
 		if err != nil && retryUsage != (llm.Usage{}) {
-			progress.updateUsage(cumulativeUsage(), false)
+			progress.updateUsage(cfg, initial, cumulativeUsage(), false)
 		}
 		if elapsed := time.Since(reqStart); elapsed > slowest {
 			slowest = elapsed
@@ -446,7 +451,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			// Charge the unusable answer even if the next request returns
 			// no usage, or this was the final correction attempt.
-			progress.updateUsage(cumulativeUsage(), false)
+			progress.updateUsage(cfg, initial, cumulativeUsage(), false)
 			if stats.FormatRetries >= maxFormatRetries {
 				if cfg.Observer != nil {
 					cfg.Observer.OnTurn(TurnEvent{
@@ -520,11 +525,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if turnToolChoice == llm.ToolChoiceNone {
 			// Account for the request as sent, before this turn can newly
 			// trigger a limit reminder. Expired budgets keep only usage.
-			if !contextFuseActive && !timeNear && !tokenNear && stats.StopReason != StopReasonDeadline && stats.StopReason != StopReasonTokens {
-				progress.rejectToolTurn(cfg, initial, cumAfter)
-			} else {
-				progress.updateUsage(cumAfter, false)
-			}
+			rejected := !contextFuseActive && !timeNear && !tokenNear && stats.StopReason != StopReasonDeadline && stats.StopReason != StopReasonTokens
+			progress.updateUsage(cfg, initial, cumAfter, rejected)
 		} else {
 			searchCheckpoint.recordRound(cfg.Tools, calls)
 		}
@@ -591,6 +593,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				cause = injectedCause
 			}
 			progress.save(*snapshot, cause, limitReason == StopReasonDeadline || limitReason == StopReasonTokens)
+		} else if ctx.Err() != nil && turnToolChoice != llm.ToolChoiceNone {
+			// The model was already billed before tool execution was canceled.
+			// Keep the previous turn, never the interrupted tool results.
+			progress.updateUsage(cfg, initial, cumAfter, false)
 		}
 		if cfg.Observer != nil {
 			cfg.Observer.OnTurn(TurnEvent{

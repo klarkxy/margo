@@ -11,6 +11,70 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 )
 
+func TestCheckpointCanceledToolOnlyAdvancesUsage(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	count := 0
+	tool := callbackTool{name: "grep", schema: `{"type":"object"}`, fn: func(ctx context.Context, _ json.RawMessage) (string, error) {
+		count++
+		if count == 2 {
+			cancel()
+			return "", ctx.Err()
+		}
+		return "first evidence", nil
+	}}
+	var saved TurnCheckpoint
+	cfg := RunConfig{Model: "m", MaxTurns: 10, Tools: []Tool{tool}, OnCheckpoint: func(cp TurnCheckpoint) { saved = cp }}
+	second := toolEvents("grep", "{}")
+	second[3].Usage = &llm.Usage{Reasoning: 500}
+	stream := &fakeStreamer{responses: [][]llm.Event{toolEvents("grep", "{}"), second, nil}, errs: []error{nil, nil, context.Canceled}}
+	res, err := Run(ctx, stream, cfg, []llm.Part{{Text: "task"}})
+	if !errors.Is(err, context.Canceled) || count != 2 || saved.PriorUsage != res.Usage || saved.PriorBudgetOutput() != 502 ||
+		saved.CompletedTurns != 1 || saved.ToolCalls["grep"] != 1 || len(saved.Messages) != 3 || saved.Messages[2].Parts[0].ToolResult.Content != "first evidence" {
+		t.Fatalf("err=%v usage=%+v saved=%+v", err, res.Usage, saved)
+	}
+}
+
+func TestCheckpointBilledFailureBeforeFirstTool(t *testing.T) {
+	for _, invalid := range []bool{true, false} {
+		var saved TurnCheckpoint
+		cfg := RunConfig{Model: "m", MaxTurns: 12, OnCheckpoint: func(cp TurnCheckpoint) { saved = cp },
+			Finish: func(text string) (json.RawMessage, error) {
+				if text != "{}" {
+					return nil, errors.New("schema")
+				}
+				return json.RawMessage(text), nil
+			}}
+		interrupt := &llm.HTTPError{StatusCode: 503, RetryAfter: time.Hour}
+		bill := llm.Usage{Reasoning: 900}
+		first := &retrySequenceStreamer{attempts: []func(func(llm.Event, error) bool){
+			func(yield func(llm.Event, error) bool) {
+				yield(llm.Event{Kind: llm.EventUsage, Usage: &bill}, nil)
+				if !invalid {
+					yield(llm.Event{}, interrupt)
+					return
+				}
+				yield(llm.Event{Kind: llm.EventTextDelta, Text: "invalid"}, nil)
+				yield(llm.Event{Kind: llm.EventDone, StopReason: "stop"}, nil)
+			},
+			func(yield func(llm.Event, error) bool) { yield(llm.Event{}, interrupt) },
+		}}
+		task := []llm.Part{{Text: "task", Cache: true}}
+		res, err := Run(t.Context(), first, cfg, task)
+		if !errors.Is(err, interrupt) || saved.CompletedTurns != 0 || saved.DisabledToolTurns != 0 || saved.FormatRetries != 0 ||
+			saved.PriorUsage != bill || res.Usage != bill || len(saved.Messages) != 1 || saved.ForRetry(12, 0) == nil {
+			t.Fatalf("invalid=%t err=%v usage=%+v saved=%+v", invalid, err, res.Usage, saved)
+		}
+		cfg.Resume = &saved
+		next := &fakeStreamer{responses: [][]llm.Event{toolEvents("read_file", "{}"), textEvents("{}", "stop")}}
+		res, err = Run(t.Context(), next, cfg, task)
+		if err != nil || saved.CompletedTurns != 1 || saved.PriorBudgetOutput() != 902 || res.Usage.Reasoning != 0 || res.Usage.Output != 4 ||
+			len(next.requests[0].Messages) != 1 || next.requests[0].ToolChoice == llm.ToolChoiceNone {
+			t.Fatalf("incorrect retry: %v %+v %+v", err, res.Usage, saved)
+		}
+	}
+}
+
 func TestCheckpointBilledCorrectionBeforeUnbilledFailure(t *testing.T) {
 	for _, wantRefusals := range []int{0, 1, 2} {
 		var saved TurnCheckpoint

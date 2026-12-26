@@ -340,6 +340,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		errText = "could not save attempt completion; restart the service to recover"
 		e.recoveryFailed = true
 	} else if draftID != "" || (ra.target != nil && outcome == state.OutcomeSucceeded) {
+		// Publish the cutoff before acknowledging the replayable handoff.
+		if ra.target == nil && outcome == state.OutcomeSucceeded && result.Draft != nil && result.Draft.HeadSHA != "" {
+			e.pruneCheckpoints(key, "", result.Draft.HeadSHA)
+		}
 		if err := e.book.AcknowledgeAttemptFinish(key, id); err != nil {
 			e.logf("acknowledge finish %s: %v", id, err)
 		}
@@ -456,18 +460,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	} else if errClass == policy.ErrClassUnverified && (current || (ra.version.requested && ra.version.requestID == e.pullVersion(key).requestID)) {
 		pr.requireVerification("execution_unverified")
 	} else if current && result.Pull != nil && result.Pull.Number == key.Number && result.Pull.State == "open" && result.Pull.HeadSHA != "" {
-		e.observeOpenPull(key, *result.Pull, now)
+		// Preparation fetched this pull before the model ran. A different
+		// process may already have observed and checkpointed a newer push.
+		e.updateOpenPull(key, *result.Pull, now)
 	}
 	// The original observation may have skipped this worker's leased key.
 	// Only revisit its revision. Replaying a stale observation with a new
 	// cutoff could delete a newer head already saved by another process.
-	if head != "" && pr.obs != nil && (pr.obs.State == "closed" ||
-		(pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, head))) {
-		e.queueCheckpointCleanup(key, "", head, false)
-	}
-	// A head change and a successful finish can both apply to this event.
-	if outcome == state.OutcomeSucceeded && draftID != "" && result.Draft != nil && result.Draft.HeadSHA != "" {
-		e.pruneCheckpoints(key, "", result.Draft.HeadSHA)
+	if scheduled := ra.attempt.Head; scheduled != "" && pr.obs != nil && (pr.obs.State == "closed" ||
+		(pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, scheduled))) {
+		e.queueCheckpointCleanup(key, "", scheduled, false, time.Now())
 	}
 	if !e.shutdown && e.cleaningLogs.CompareAndSwap(false, true) {
 		logSettings := e.settings.Logs

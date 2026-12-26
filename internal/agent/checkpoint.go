@@ -51,9 +51,9 @@ func (cp *TurnCheckpoint) ValidFor(model string, baseHistoryLen int) bool {
 		return false
 	}
 	if cp.CompletedTurns == 0 {
-		// An interrupted format correction may have only retry accounting.
+		// A billed failure or refusal can precede the first useful turn.
 		// No tool history, evidence or completed work can be claimed here.
-		if cp.DisabledToolTurns <= 0 || len(cp.Messages) != baseHistoryLen+1 {
+		if (cp.DisabledToolTurns <= 0 && cp.PriorUsage == (llm.Usage{})) || len(cp.Messages) != baseHistoryLen+1 {
 			return false
 		}
 		task := cp.Messages[baseHistoryLen]
@@ -156,6 +156,9 @@ func (cp *TurnCheckpoint) ForRetry(maxTurns, maxTokens int) *TurnCheckpoint {
 	clean.Messages = slices.Clip(msgs)
 	clean.CacheMarks = ExtractCacheMarks(msgs)
 	if cp.StopReason != StopReasonNone || cp.LimitReminderUsed || cp.LimitReminderActive || cp.LimitReminderFired {
+		if clean.CompletedTurns == 0 {
+			return nil
+		}
 		clean.DisabledToolTurns = 0
 		clean.WrapUpCauses = nil
 	}
@@ -269,24 +272,19 @@ func (p *retryProgress) save(turn TurnCheckpoint, cause string, expired bool) {
 	p.publish(turn)
 }
 
-// Before the first tool round, refusals can still consume a retry allowance.
-// Keep only the initial task so there is no rejected conversation to replay.
-func (p *retryProgress) rejectToolTurn(cfg RunConfig, initial []llm.Part, usage llm.Usage) {
+// Billed failures and rejected calls advance accounting, not history.
+// Before any completed tool turn, keep just the original task and prefix.
+func (p *retryProgress) updateUsage(cfg RunConfig, initial []llm.Part, usage llm.Usage, rejected bool) {
 	if p.publish == nil {
 		return
 	}
-	if p.last == nil && len(initial) > 0 {
+	if p.last == nil {
+		if len(initial) == 0 || !rejected && usage == (llm.Usage{}) {
+			return
+		}
 		prefix := append(slices.Clone(cfg.History), llm.Message{Role: "user", Parts: initial})
 		messages, marks := CheckpointMessages(prefix)
 		p.last = &TurnCheckpoint{Model: cfg.checkpointIdentity(), BaseHistoryLen: len(cfg.History), Messages: messages, CacheMarks: marks}
-	}
-	p.updateUsage(usage, true)
-}
-
-// Billed failures and rejected calls advance accounting, not history.
-func (p *retryProgress) updateUsage(usage llm.Usage, rejected bool) {
-	if p.last == nil || p.publish == nil {
-		return
 	}
 	if !rejected && p.last.PriorUsage == usage && p.last.PriorBudgetOutput() == p.budgetOutput {
 		return
@@ -302,7 +300,15 @@ func (p *retryProgress) updateUsage(usage llm.Usage, rejected bool) {
 }
 
 func (p *retryProgress) expire() {
-	if p.last != nil && (p.last.DisabledToolTurns != 0 || len(p.last.WrapUpCauses) > 0) {
+	if p.last == nil || p.publish == nil {
+		return
+	}
+	if p.last.CompletedTurns == 0 {
+		// With a new budget and no useful work, start from the current task.
+		p.publish(TurnCheckpoint{})
+		return
+	}
+	if p.last.DisabledToolTurns != 0 || len(p.last.WrapUpCauses) > 0 {
 		turn := *p.last
 		turn.DisabledToolTurns = 0
 		turn.WrapUpCauses = nil

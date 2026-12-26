@@ -204,6 +204,27 @@ func TestCheckpointFourStagesKeepCleanTurnAcrossTimeout(t *testing.T) {
 	}
 }
 
+func TestCheckpointModelOwnershipBeforeRetryLimits(t *testing.T) {
+	s := NewCheckpointStore(t.TempDir())
+	key := strings.Repeat("e", 64)
+	c := newCheckpointCoordinator(s, key, "home", false)
+	c.saveTurn("recheck", agent.TurnCheckpoint{Model: "home", CompletedTurns: 4, PriorUsage: llm.Usage{Output: 40},
+		Messages: []llm.Message{llm.TextMessage("user", "original")}})
+	for _, cfg := range []agent.RunConfig{
+		{Model: "home", CheckpointModel: "backup", MaxTurns: 3},
+		{Model: "backup", MaxTokens: 20},
+	} {
+		if turn, _ := c.agentHooks("recheck", cfg); turn != nil {
+			t.Fatal("foreign endpoint resumed the record")
+		}
+	}
+	reopened := newCheckpointCoordinator(s, key, "home", false)
+	turn, _ := reopened.agentHooks("recheck", agent.RunConfig{Model: "other", CheckpointModel: "home", MaxTurns: 10, MaxTokens: 100})
+	if turn == nil || turn.CompletedTurns != 4 || turn.PriorUsage.Output != 40 {
+		t.Fatalf("foreign retry limits cleared owner progress: %+v", turn)
+	}
+}
+
 func TestCheckpointRejectedFallbackCannotClaimPinnedProgress(t *testing.T) {
 	for _, end := range []error{errors.New("interrupted"), context.DeadlineExceeded, &llm.HTTPError{StatusCode: 400, Body: "context_length_exceeded"}} {
 		s := NewCheckpointStore(t.TempDir())

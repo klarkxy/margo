@@ -469,6 +469,14 @@ func (e *Engine) hasOpenWork(key state.PRKey) bool {
 }
 
 func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
+	if e.updateOpenPull(key, pull, now) && pull.HeadSHA != "" {
+		e.pruneCheckpoints(key, pull.HeadSHA, "")
+	}
+}
+
+// Return whether the observed revision changed. Only a fresh observation
+// can authorize sweeping all other revisions.
+func (e *Engine) updateOpenPull(key state.PRKey, pull gh.Pull, now time.Time) bool {
 	pr := e.pr(key)
 	pr.observationSeq++
 	pr.verificationPending = false
@@ -478,10 +486,8 @@ func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
 		pr.cleanup.cancelRef()
 	}
 	pr.cleanup = nil
-	if pr.obs == nil || pr.obs.State != "open" || !strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA) {
-		if pull.HeadSHA != "" {
-			e.pruneCheckpoints(key, pull.HeadSHA, "")
-		}
+	changed := pr.obs == nil || pr.obs.State != "open" || !strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA)
+	if changed {
 		pr.invalidateChecks()
 		pr.cancelDetail()
 		pr.gen++
@@ -494,6 +500,7 @@ func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
 		pr.htmlURL = pull.HTMLURL
 	}
 	pr.dirty = true
+	return changed
 }
 
 func openObservation(previous *policy.Observation, pull gh.Pull, now time.Time) *policy.Observation {

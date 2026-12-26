@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -199,6 +200,10 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 				e.logf("recover finish %s: conflicting journal entry", ev.ID)
 				recoverFailed = true
 				continue
+			}
+			if view.Trigger != triggerRecheck && ev.Outcome == state.OutcomeSucceeded && ev.DraftID != "" &&
+				ev.Head != "" && strings.EqualFold(view.Head, ev.Head) && !ev.At.IsZero() {
+				e.queueCheckpointCleanup(key, "", ev.Head, true, ev.At)
 			}
 			if err := e.book.AcknowledgeAttemptFinish(key, ev.ID); err != nil {
 				e.logf("acknowledge recovered finish %s: %v", ev.ID, err)
