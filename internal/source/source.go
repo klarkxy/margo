@@ -554,7 +554,13 @@ func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input
 	}
 	if reason != "" {
 		if rebased {
-			if restoredSizePath(opts.SinceSizeExcluded, input.Diff, nil) {
+			restored, err := restoredSizeAfterRebase(ctx, abs, opts, input.Diff)
+			if err != nil {
+				// Without a trustworthy rename comparison, retain the full PR.
+				input.FullReason = reason
+				return ctx.Err()
+			}
+			if restored {
 				input.FullReason = recoveredSize
 				return nil
 			}
@@ -677,7 +683,8 @@ func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROption
 
 // Compare patch content without line offsets or copies of oversized deletions.
 func sameRebasedPatch(a, b *diff.File) bool {
-	if a.Status != b.Status || a.OldPath != b.OldPath || a.Path != b.Path || a.Added != b.Added || a.Deleted != b.Deleted {
+	if a.Status != b.Status || a.OldPath != b.OldPath || a.Path != b.Path ||
+		a.OldMode != b.OldMode || a.NewMode != b.NewMode || a.Added != b.Added || a.Deleted != b.Deleted {
 		return false
 	}
 	return slices.EqualFunc(a.Hunks, b.Hunks, func(x, y *diff.Hunk) bool {

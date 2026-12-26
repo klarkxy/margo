@@ -667,9 +667,10 @@ func directionChecklistPlan(d Direction, reviewed []*diff.File) ([]string, func(
 	haystack := strings.Join(parts, "\n")
 
 	tokens := extractCandidatePathTokens(haystack)
+	explicit := make(map[string]bool, len(d.Files))
 	for _, raw := range d.Files {
 		if norm := normalizeCandidateToken(raw); norm != "" {
-			tokens[norm] = true
+			explicit[norm] = true
 		}
 	}
 
@@ -683,9 +684,19 @@ func directionChecklistPlan(d Direction, reviewed []*diff.File) ([]string, func(
 		}
 	}
 
+	// Only an explicit file reference may use an extensionless basename.
+	// Keep ordinary prose from narrowing a direction to an unrelated file.
+	matches := func(path string) bool {
+		if path == "" {
+			return false
+		}
+		base := pathpkg.Base(path)
+		return tokens[path] || explicit[path] || baseCounts[base] == 1 &&
+			(explicit[base] || strings.Contains(base, ".") && tokens[base])
+	}
 	var matched []string
 	for _, f := range reviewed {
-		if matchesDirectionFile(f, tokens, baseCounts) {
+		if matches(f.Path) || matches(f.OldPath) {
 			matched = append(matched, f.Path)
 		}
 	}
@@ -702,25 +713,6 @@ func directionChecklistPlan(d Direction, reviewed []*diff.File) ([]string, func(
 		return directionDomainRelevance(lowerText, rule)
 	}
 	return all, priority
-}
-
-func matchesDirectionFile(f *diff.File, tokens map[string]bool, baseCounts map[string]int) bool {
-	if tokens[f.Path] {
-		return true
-	}
-	if f.OldPath != "" && tokens[f.OldPath] {
-		return true
-	}
-	for _, candidate := range []string{f.Path, f.OldPath} {
-		if candidate == "" {
-			continue
-		}
-		base := pathpkg.Base(candidate)
-		if baseCounts[base] == 1 && strings.Contains(base, ".") && tokens[base] {
-			return true
-		}
-	}
-	return false
 }
 
 func extractCandidatePathTokens(text string) map[string]bool {

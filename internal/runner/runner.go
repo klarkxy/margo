@@ -504,8 +504,10 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		GeneratedGlobs: store.GeneratedGlobsFor(d.Config, repoEntry),
 	}
 	if incremental {
-		opts.Since, opts.SinceMergeBase = baseline.HeadSHA, baseline.BaseSHA
 		opts.SinceSizeExcluded = postedSizeExclusions(baseline)
+		if opts.SinceSizeExcluded != nil {
+			opts.Since, opts.SinceMergeBase = baseline.HeadSHA, baseline.BaseSHA
+		}
 	}
 	input, cleanup, err := source.PreparePR(ctx, opts)
 	if err != nil {
@@ -521,6 +523,9 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if input.MergeStatus != source.MergeStatusZeroDiff &&
 		((pr.Mergeable != nil && !*pr.Mergeable) || strings.EqualFold(pr.MergeableState, "dirty")) {
 		input.MergeStatus = source.MergeStatusConflict
+	}
+	if incremental && opts.SinceSizeExcluded == nil {
+		input.FullReason = "last incremental review did not record full PR size exclusions"
 	}
 	if skippedFiles {
 		reasons := skippedUnreviewedReasons(baseline)
@@ -549,24 +554,25 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			excluded = append(excluded, store.DraftExcluded{Path: item.Path, Reason: item.Reason})
 		}
 		out.Draft = store.Draft{
-			Owner:      req.Owner,
-			Repo:       req.Repo,
-			Number:     req.Number,
-			Title:      pr.Title,
-			HTMLURL:    pr.HTMLURL,
-			BaseSHA:    input.MergeBase,
-			HeadSHA:    input.Head,
-			Model:      out.Model,
-			Effort:     out.Effort,
-			Plan:       plan,
-			Intensity:  settings.Intensity,
-			Language:   settings.Language,
-			Assessment: finding.CloneAssessment(result.Assessment),
-			Findings:   result.Findings,
-			Excluded:   excluded,
-			Warnings:   result.Warnings,
-			Since:      input.Since,
-			FullReason: input.FullReason,
+			Owner:              req.Owner,
+			Repo:               req.Repo,
+			Number:             req.Number,
+			Title:              pr.Title,
+			HTMLURL:            pr.HTMLURL,
+			BaseSHA:            input.MergeBase,
+			HeadSHA:            input.Head,
+			Model:              out.Model,
+			Effort:             out.Effort,
+			Plan:               plan,
+			Intensity:          settings.Intensity,
+			Language:           settings.Language,
+			Assessment:         finding.CloneAssessment(result.Assessment),
+			Findings:           result.Findings,
+			Excluded:           excluded,
+			AnchorSizeExcluded: anchorSizeExclusions(input.Anchor),
+			Warnings:           result.Warnings,
+			Since:              input.Since,
+			FullReason:         input.FullReason,
 		}
 		if d.Tracker != nil {
 			d.Tracker.Stage("save")

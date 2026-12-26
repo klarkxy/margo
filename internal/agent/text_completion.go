@@ -40,7 +40,14 @@ func prepareTextCompletion(client Streamer, cfg *RunConfig, turn, tokens, report
 	// stream-recovery downgrade. Never change an effort-scoped cache key.
 	if wire, ok := client.(interface {
 		EffectiveMaxTokens(model, effort string, limit int) int
-	}); ok && wire.EffectiveMaxTokens(req.Model, req.Effort, limit) > room {
+	}); ok {
+		// A stream retry can switch an unrecognized effort to low, enabling
+		// thinking where the first request did not reserve any.
+		current := wire.EffectiveMaxTokens(req.Model, req.Effort, limit)
+		retry := wire.EffectiveMaxTokens(req.Model, stepDownEffort(req.Effort), limit)
+		if max(current, retry) <= room {
+			return StopReasonNone
+		}
 		if EffortScopedCache(client, req.Model) || wire.EffectiveMaxTokens(req.Model, "", limit) > room {
 			return StopReasonContextWindow
 		}

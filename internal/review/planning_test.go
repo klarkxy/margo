@@ -375,3 +375,25 @@ func TestDirectionScopeResolutionMatchesChecklistAndTask(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectionExplicitExtensionlessAliases(t *testing.T) {
+	files := []*diff.File{{Path: "deploy/Dockerfile", OldPath: "ci/Containerfile"}, {Path: "pkg/cache.go"}}
+	d := Direction{Name: "image", Focus: "build", Questions: []string{"Safe?"}, Files: []string{"deploy/Dockerfile"}}
+	for _, alias := range []string{"Dockerfile", "Containerfile"} {
+		other := d
+		other.Files = []string{alias}
+		if paths := directionChecklistPaths(other, files); !slices.Equal(paths, d.Files) {
+			t.Errorf("alias=%q selected %v", alias, paths)
+		}
+		if _, err := checkedDirections(reviewScaleBudgetForSize(2, 1201, ""), []Direction{d, other}, files); err == nil {
+			t.Errorf("accepted alias %q as independent work", alias)
+		}
+	}
+	if paths := directionChecklistPaths(Direction{Focus: "Check Dockerfile builds"}, files); len(paths) != 2 {
+		t.Fatalf("inferred scope from an ordinary word: %v", paths)
+	}
+	files = append(files, &diff.File{Path: "test/Dockerfile"})
+	if paths := directionChecklistPaths(Direction{Files: []string{"Dockerfile"}}, files); len(paths) != 3 {
+		t.Fatalf("ambiguous basename narrowed the review: %v", paths)
+	}
+}

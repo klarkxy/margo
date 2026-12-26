@@ -1,7 +1,9 @@
 package source
 
 import (
+	"context"
 	"sort"
+	"strings"
 
 	"github.com/klarkxy/margo/internal/diff"
 )
@@ -63,4 +65,44 @@ func restoredSizePath(previous map[string]bool, full, delta *diff.Set) bool {
 		}
 	}
 	return false
+}
+
+// Both PR patches can describe a renamed file as an addition. Only ask Git
+// for rename metadata when an earlier exclusion disappeared and a current
+// file could take its place. No second copy of the patch is needed.
+func restoredSizeAfterRebase(ctx context.Context, dir string, opts PROptions, full *diff.Set) (bool, error) {
+	previous := opts.SinceSizeExcluded
+	if len(previous) == 0 {
+		return false, nil
+	}
+	if restoredSizePath(previous, full, nil) {
+		return true, nil
+	}
+	missing := len(previous)
+	eligible := false
+	for _, f := range full.Files {
+		if previous[f.Path] {
+			missing--
+		}
+		if f.ExcludedReason == "" {
+			eligible = true
+		}
+	}
+	if missing == 0 || !eligible {
+		return false, nil
+	}
+	raw, err := gitRun(ctx, dir, "diff", "--raw", "-z", "--find-renames", "--diff-filter=R", "--no-relative", "--no-ext-diff", opts.Since, opts.HeadSHA)
+	if err != nil {
+		return false, err
+	}
+	renames, _, err := rawReviewPaths(strings.TrimSuffix(raw, "\x00"))
+	if err != nil {
+		return false, err
+	}
+	for _, f := range full.Files {
+		if f.ExcludedReason == "" && previous[renames[rawKey{path: f.Path, move: 'R'}]] {
+			return true, nil
+		}
+	}
+	return false, nil
 }

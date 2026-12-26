@@ -12,7 +12,7 @@ import (
 )
 
 var (
-	surveyHeading       = regexp.MustCompile(`(?im)^[ \t#>*_-]*(?:[123][.)][ \t*_]*)?(facts|open[ \t]+questions?)[ \t*_]*(?:[:：—–(（]|-(?:[ \t]|\r?$)|\r?$)`)
+	surveyHeading       = regexp.MustCompile(`(?i)^[ \t#*_-]*(?:[123][.)][ \t*_]*)?(facts|open[ \t]+questions?)[ \t*_]*(?:[:：—–(（]|-(?:[ \t]|$)|(?:[ \t]+#+)?$)`)
 	danglingSurveyEnd   = regexp.MustCompile(`(?i)(?:[,(:]|(?:^|\s)a|\b(?:and|or|the|an|to|with|from|into|because|when|if|returns?))$`)
 	errIncompleteSurvey = errors.New("survey could not be completed within its limits")
 )
@@ -24,21 +24,35 @@ func incompleteSurvey(text string, zeroUsage bool) bool {
 	if text == "" {
 		return true
 	}
-	facts, questions := false, -1
-	for _, heading := range surveyHeading.FindAllStringSubmatchIndex(text, -1) {
-		if strings.EqualFold(text[heading[2]:heading[3]], "facts") {
-			facts = true
+	facts, questions, answered := false, false, false
+	var fence string
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSpace(line)
+		// Headings in fenced evidence or block quotes are not part of the
+		// survey outline. A quoted answer to a real heading still counts.
+		if fence != "" {
+			if strings.HasPrefix(line, fence) && strings.Trim(line[len(fence):], fence[:1]) == "" {
+				fence = ""
+			}
 			continue
 		}
-		// The last questions heading starts the final answer. A subsequent
-		// bullet labelled "Facts:" belongs to that answer.
-		questions = heading[1]
-	}
-	if questions >= 0 {
-		if !strings.ContainsFunc(text[questions:], unicode.IsLetter) {
-			return true
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			fence = line[:len(line)-len(strings.TrimLeft(line, line[:1]))]
+			continue
 		}
-	} else if facts && strings.Contains(text, "\n") {
+		if heading := surveyHeading.FindStringSubmatchIndex(line); heading != nil {
+			if strings.EqualFold(line[heading[2]:heading[3]], "facts") {
+				facts = true
+			} else {
+				questions, answered = true, false
+				line = line[heading[1]:]
+			}
+		}
+		if questions && !answered {
+			answered = strings.ContainsFunc(line, unicode.IsLetter)
+		}
+	}
+	if questions && !answered || !questions && facts && strings.Contains(text, "\n") {
 		return true
 	}
 	return zeroUsage && (strings.Count(text, "`")%2 != 0 || danglingSurveyEnd.MatchString(text))

@@ -467,3 +467,27 @@ func TestSurveyCompletionFitsAnthropicWireBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestSurveyDistinguishesHeadingsFromQuotedEvidence(t *testing.T) {
+	const prefix = "## Facts\nChanged the cache.\n"
+	for _, tc := range []struct {
+		ending     string
+		incomplete bool
+	}{
+		{"### Open questions ###\nNone.", false},
+		{"### 3. **Open questions** ###\r\n> Nothing outstanding.", false},
+		{"### Open questions ###\n-", true},
+		{"> ## Open questions\n> Original discussion only.", true},
+		{"   > Open questions: see prior review.", true},
+		{"```md\n## Open questions\nOriginal discussion.\n```", true},
+		{"~~~~md\n~~~\nOpen questions: example\n~~~~", true},
+		{"```md\nOpen questions: example\n```\n## Open questions\n> None.", false},
+		{"## Open questions\n- Facts: is the cache safe?", false},
+	} {
+		for _, zero := range []bool{true, false} {
+			if got := incompleteSurvey(prefix+tc.ending, zero); got != tc.incomplete {
+				t.Errorf("ending=%q zero=%t incomplete=%t", tc.ending, zero, got)
+			}
+		}
+	}
+}

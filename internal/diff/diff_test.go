@@ -364,14 +364,14 @@ func TestParseMergesTypeChangeDeleteAddPairs(t *testing.T) {
 		t.Fatalf("got %d files, want 4: %#v", len(set.Files), set.Files)
 	}
 	link := set.Files[0]
-	if link.Path != "link.txt" || link.Status != StatusModified || link.Deleted != 2 || link.Added != 1 || len(link.Hunks) != 2 {
+	if link.Path != "link.txt" || link.Status != StatusModified || link.OldMode != "100644" || link.NewMode != "120000" || link.Deleted != 2 || link.Added != 1 || len(link.Hunks) != 2 {
 		t.Fatalf("file->symlink merge wrong: %#v", link)
 	}
 	if link.Hunks[1].Lines[0].HeadLine != 1 || link.Hunks[1].Lines[0].Text != "target/file.txt" {
 		t.Fatalf("merged head hunk wrong: %#v", link.Hunks[1])
 	}
 	reg := set.Files[1]
-	if reg.Path != "regular.txt" || reg.Status != StatusModified || reg.Deleted != 1 || reg.Added != 2 || len(reg.Hunks) != 2 {
+	if reg.Path != "regular.txt" || reg.Status != StatusModified || reg.OldMode != "120000" || reg.NewMode != "100644" || reg.Deleted != 1 || reg.Added != 2 || len(reg.Hunks) != 2 {
 		t.Fatalf("symlink->file merge wrong: %#v", reg)
 	}
 	if set.Files[2].Path != "gone.txt" || set.Files[2].Status != StatusDeleted {
@@ -427,5 +427,16 @@ func TestParseCQuotedNonUTF8CopyAndRenamePaths(t *testing.T) {
 	f := set.Files[0]
 	if f.Status != StatusCopied || f.OldPath != rawOld || f.Path != rawNew {
 		t.Fatalf("non-UTF-8 C-quoted copy corrupted: got old=%x new=%x want old=%x new=%x", f.OldPath, f.Path, rawOld, rawNew)
+	}
+}
+
+func TestParseModeOnlyChange(t *testing.T) {
+	set, err := Parse([]byte("diff --git a/build.sh b/build.sh\nold mode 100644\nnew mode 100755\n"))
+	if err != nil || len(set.Files) != 1 {
+		t.Fatalf("mode-only patch: %v %v", set, err)
+	}
+	f := set.Files[0]
+	if f.OldMode != "100644" || f.NewMode != "100755" || f.ChangedLines() != 0 {
+		t.Fatalf("mode-only change lost: %+v", f)
 	}
 }

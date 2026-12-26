@@ -117,7 +117,9 @@ type Draft struct {
 	PendingRechecks      []string            `json:"pending_rechecks,omitempty"`
 	// AnchorSizeExcluded retains oversized full PR patches across incremental
 	// drafts, even when a small delta on the same path was reviewed.
-	AnchorSizeExcluded []string `json:"anchor_size_excluded,omitempty"`
+	// Persist [] for known empty coverage. A missing list on an incremental
+	// draft predates this tracking and cannot certify coverage.
+	AnchorSizeExcluded []string `json:"anchor_size_excluded,omitzero"`
 	// InlineMinSeverity is the resolved threshold used when rendering this
 	// draft. It is derived per read and is not persisted on the draft itself.
 	InlineMinSeverity string `json:"-"`

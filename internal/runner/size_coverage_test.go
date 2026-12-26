@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -86,11 +87,13 @@ func TestSizeCoverageAcrossPostedPushes(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name   string
+		legacy bool
 		pushes []push
 	}{
-		{"partial then fits then incremental", []push{{small, "feature.go", false}, {restored, "feature.go", true}, {after, "next.go", false}}},
-		{"rename and shrink", []push{{renamed, "renamed.go", true}}},
-		{"rename while oversized", []push{{small, "feature.go", false}, {stillLarge, "renamed.go", false}, {renamedFits, "renamed.go", true}}},
+		{"partial then fits then incremental", false, []push{{small, "feature.go", false}, {restored, "feature.go", true}, {after, "next.go", false}}},
+		{"rename and shrink", false, []push{{renamed, "renamed.go", true}}},
+		{"legacy incremental without anchor history", true, []push{{restored, "feature.go", true}, {after, "next.go", false}}},
+		{"rename while oversized", false, []push{{small, "feature.go", false}, {stillLarge, "renamed.go", false}, {renamedFits, "renamed.go", true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -115,8 +118,14 @@ func TestSizeCoverageAcrossPostedPushes(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			post(open(), store.Draft{Owner: "o", Repo: "r", Number: 7, BaseSHA: base, HeadSHA: start, Model: "fake",
-				Excluded: []store.DraftExcluded{{Path: "feature.go", Reason: diff.ExclusionSizeLimit}}}, 1)
+			baseline := store.Draft{Owner: "o", Repo: "r", Number: 7, BaseSHA: base, HeadSHA: start, Model: "fake",
+				Excluded: []store.DraftExcluded{{Path: "feature.go", Reason: diff.ExclusionSizeLimit}}}
+			if tc.legacy {
+				// Before anchor coverage was stored, the last incremental draft
+				// reported its selected file without its full-patch exclusion.
+				baseline.Since, baseline.HeadSHA, baseline.Excluded = start, small, nil
+			}
+			post(open(), baseline, 1)
 			for i, p := range tc.pushes {
 				runRunnerGit(t, remote, "update-ref", "refs/pull/7/head", p.head)
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -166,5 +175,23 @@ func TestPostedSizeScopeDistinguishesKnownEmptyAndHiddenPaths(t *testing.T) {
 	}}
 	if got := postedSizeExclusions(draft); len(got) != 2 || !got["partial.go"] || !got["other.go"] {
 		t.Fatalf("wrong posted exclusions: %v", got)
+	}
+}
+
+func TestSizeCoverageEmptyAnchorSurvivesJSON(t *testing.T) {
+	d := store.Draft{Since: "old", AnchorSizeExcluded: anchorSizeExclusions(&diff.Set{})}
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored store.Draft
+	if err := json.Unmarshal(raw, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored.AnchorSizeExcluded == nil || postedSizeExclusions(restored) == nil {
+		t.Fatal("an explicitly empty anchor became unknown after saving the draft")
+	}
+	if postedSizeExclusions(store.Draft{Since: "old"}) != nil {
+		t.Fatal("legacy incremental coverage must not be assumed complete")
 	}
 }

@@ -3,6 +3,7 @@ package source
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -117,5 +118,64 @@ func TestSmallDeletionInLiveCodeOutranksDocumentation(t *testing.T) {
 	ExcludeDiffSet(set)
 	if code.ExcludedReason != "" || doc.ExcludedReason != diff.ExclusionSizeLimit {
 		t.Fatalf("single deletion priority: code=%q doc=%q", code.ExcludedReason, doc.ExcludedReason)
+	}
+}
+
+func TestRebasedOversizedFileScope(t *testing.T) {
+	dir := initRepo(t)
+	commit := func(subject string) string {
+		t.Helper()
+		runGit(t, dir, "commit", "-m", subject)
+		return gitOutput(t, dir, "rev-parse", "HEAD")
+	}
+	writeFile(t, dir, "base.go", "package base\n")
+	runGit(t, dir, "add", ".")
+	base := commit("base")
+	body := strings.Repeat("echo hello\n", 3000)
+	writeFile(t, dir, "old.sh", body+"echo extra\n")
+	writeFile(t, dir, "feature.go", "package feature\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "update-index", "--chmod=-x", "old.sh")
+	previous := commit("original feature")
+	runGit(t, dir, "checkout", "--detach", base)
+	writeFile(t, dir, "other.go", "package other\n")
+	runGit(t, dir, "add", ".")
+	tip := commit("advance main")
+	runGit(t, dir, "checkout", previous, "--", "feature.go", "old.sh")
+	pure := commit("same patch")
+	runGit(t, dir, "update-index", "--chmod=+x", "old.sh")
+	executable := commit("executable")
+	runGit(t, dir, "mv", "old.sh", "new.sh")
+	writeFile(t, dir, "new.sh", body)
+	runGit(t, dir, "add", "new.sh")
+	renamed := commit("rename and shrink")
+	for _, tc := range []struct {
+		name, head    string
+		full, blocked bool
+	}{
+		{"pure", pure, false, false},
+		{"mode only", executable, false, true},
+		{"rename and shrink", renamed, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, err := committedInput(t.Context(), dir, dir, tip, PROptions{PR: &PRRef{Owner: "o", Repo: "r", Number: 1}, BaseSHA: tip, HeadSHA: tc.head, Since: previous, SinceMergeBase: base, SinceSizeExcluded: map[string]bool{"old.sh": true}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.full {
+				reviewed := in.Diff.Reviewed()
+				if in.Anchor != nil || in.Since != "" || !strings.Contains(in.FullReason, "size") || len(reviewed) != 2 || reviewed[0].Path != "feature.go" || reviewed[1].Path != "new.sh" || reviewed[1].Added != 3000 {
+					t.Fatalf("want full PR after rename: since=%q reason=%q files=%d", in.Since, in.FullReason, len(reviewed))
+				}
+				return
+			}
+			if in.Anchor == nil || in.Since != previous || len(in.Diff.Reviewed()) != 0 {
+				t.Fatalf("unexpected rebase scope: since=%q full=%q", in.Since, in.FullReason)
+			}
+			excluded := in.Diff.Excluded()
+			if tc.blocked && (len(excluded) != 1 || excluded[0].Path != "old.sh" || excluded[0].ExcludedReason != diff.ExclusionSizeLimit) || !tc.blocked && len(excluded) != 0 {
+				t.Fatalf("excluded=%v want blocker=%t", excluded, tc.blocked)
+			}
+		})
 	}
 }
