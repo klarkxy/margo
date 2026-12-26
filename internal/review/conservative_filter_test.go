@@ -181,6 +181,34 @@ func TestApplyConservativeFilterDecisionProtectedVetoAndGrounds(t *testing.T) {
 	}
 }
 
+type scopedRouteStreamer struct{ *routeStreamer }
+
+func (s scopedRouteStreamer) EffortScopedCache(model string) bool {
+	return model == "codex/gpt-6.3-astra"
+}
+
+func TestEffortScopedStagesUseActualEndpoint(t *testing.T) {
+	home := &llm.Client{Provider: llm.Provider{Name: "magpie"}}
+	other := &llm.Client{Provider: llm.Provider{Name: "other"}}
+	opts := Options{Client: home, Model: "codex/gpt-6.3-astra", EndpointModel: "//codex/gpt-6.3-astra", Intensity: "heavy"}
+	for _, tc := range []struct{ explicit, want string }{{"", "high"}, {"low", "low"}, {"medium", "medium"}} {
+		opts.Effort = tc.explicit
+		for _, stage := range []reviewStage{stageSurvey, stagePlanner, stageReviewer, stageRecheck} {
+			if got := opts.stageEffort(tc.explicit, stage); got != tc.want {
+				t.Fatalf("stage %s with %q got %s, want %s", stage, tc.explicit, got, tc.want)
+			}
+		}
+		slot := agentSlot{Endpoint: opts.homeEndpoint()}
+		if got := opts.filterEffort(slot); got != tc.want {
+			t.Fatalf("filter with %q got %s, want %s", tc.explicit, got, tc.want)
+		}
+		slot.Client = other
+		if got := opts.filterEffort(slot); got != "low" {
+			t.Fatalf("other provider inherited cache policy: %q", got)
+		}
+	}
+}
+
 func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 	input := testInput()
 	input.RepoDir = t.TempDir()
@@ -266,10 +294,9 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 		res, err := Run(t.Context(), Options{
 			Input:         input,
 			Plan:          "groups",
-			Client:        stream,
+			Client:        scopedRouteStreamer{stream},
 			Model:         "codex/gpt-6.3-astra",
-			EndpointModel: "magpie/codex/gpt-6.3-astra",
-			Effort:        "medium",
+			EndpointModel: "//codex/gpt-6.3-astra",
 			Experiments:   Experiments{ConservativeFilter: true},
 		})
 		if err != nil {

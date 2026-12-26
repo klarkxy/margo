@@ -30,6 +30,13 @@ type Streamer interface {
 	Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error]
 }
 
+// EffortScopedCache reports whether this provider partitions cache entries
+// by reasoning effort. Other streamers keep the ordinary stage policy.
+func EffortScopedCache(client Streamer, model string) bool {
+	c, ok := client.(interface{ EffortScopedCache(string) bool })
+	return ok && c.EffortScopedCache(model)
+}
+
 type RunConfig struct {
 	Model                     string
 	CheckpointModel           string
@@ -249,9 +256,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			turnToolChoice = llm.ToolChoiceNone
 		}
 		if contextFuseActive {
-			// Changing the effort on direct Astra invalidates the whole
-			// prompt cache. The output cap still bounds the final response.
-			if !llm.EffortScopedCache(cfg.checkpointIdentity()) {
+			// The output cap still bounds the final response. Preserve any
+			// effort reduction from stream-drop recovery.
+			if !EffortScopedCache(client, cfg.Model) {
 				turnEffort = ""
 			}
 			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)

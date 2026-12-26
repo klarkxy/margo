@@ -43,6 +43,22 @@ func TestDirectAstraUsesStandardWindowOnlyWhenUndeclared(t *testing.T) {
 			if err != nil || resolved.ContextWindow != tc.want || resolved.Model != tc.route || resolved.Protocol != ProtocolOpenAIResponses {
 				t.Fatalf("route %s: resolution error %v or incorrect window (want %d)", tc.route, err, tc.want)
 			}
+			alias, err := ClientForModel(t.Context(), cfg, "//"+tc.route)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range []*ResolvedModel{resolved, alias} {
+				if r.ContextWindow != tc.want || r.Client.EffortScopedCache(r.Model) != (tc.route == magpieCodexAstra) {
+					t.Fatalf("mismatched cache policy for %q", r.Model)
+				}
+			}
 		})
+	}
+}
+
+func TestAstraRouteDoesNotAffectOtherProviders(t *testing.T) {
+	c := Client{Provider: Provider{Name: "other"}}
+	if c.EffortScopedCache(magpieCodexAstra) {
+		t.Fatal("inherited Magpie policy from model name alone")
 	}
 }

@@ -398,11 +398,9 @@ func effectiveFilterEffort(slotEffort string) string {
 }
 
 func (opts Options) filterEffort(slot agentSlot) string {
-	// Direct Codex Astra partitions cached prefixes by reasoning effort.
-	// The filter starts at L2, so use the same effort as the initial survey.
-	// Keep tool_choice=none and the local tool execution guard intact.
-	if llm.EffortScopedCache(slot.Name) {
-		return opts.stageEffort(slot.Effort, stageSurvey)
+	// Match the endpoint that actually received this task, including spillover.
+	if agent.EffortScopedCache(slot.Client, slot.Model) {
+		return opts.stageEffort(slot.Effort, stageReviewer)
 	}
 	return effectiveFilterEffort(opts.stageEffort(slot.Effort, stageConservativeFilter))
 }

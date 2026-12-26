@@ -138,7 +138,7 @@ GitHub credentials are required for `margo pr` and `margo post`; `margo serve` a
 
 For automatic screening, omitted or null `watch.authors` uses `OWNER`, `MEMBER` and `COLLABORATOR`. `CONTRIBUTOR` is valid but not a default. An explicit empty list matches nobody. An unknown role or surrounding whitespace pauses automatic screening until the list is corrected and confirmed; the tray never silently drops a role.
 
-For `magpie/codex/gpt-6.3-astra`, switching reasoning effort can invalidate the prompt cache. The filter uses the survey effort and context-limit wrap-up retains the current effort. Both still disable tools. An exact catalog entry takes precedence. When the gateway omits this route's window, Margo uses the standard 272,000-token window and ignores extended windows advertised for other routes.
+For `magpie/codex/gpt-6.3-astra`, switching reasoning effort can invalidate the prompt cache. Survey, planner and filter use the same effort as the reviewer by default. Context-limit wrap-up retains the current effort. Tools remain disabled in the filter and during forced wrap-up. An exact catalog entry takes precedence. When the gateway omits this route's window, Margo uses the standard 272,000-token window and ignores extended windows advertised for other routes.
 
 ## Inline Recheck Commands and Requirement Discussions
 
