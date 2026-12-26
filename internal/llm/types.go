@@ -343,6 +343,19 @@ func (e *StreamError) Error() string {
 	return prefix + ": " + e.Summary
 }
 
+// ReasoningOnlyTruncation recognizes gateways that send a typed stream
+// error instead of a completion when reasoning consumed the entire output.
+// Keep ordinary length finishes, validation errors and endpoint limits on
+// their existing paths. Only the sanitized provider summary is needed.
+func (e *StreamError) ReasoningOnlyTruncation() bool {
+	if e == nil || e.status != nil || !strings.EqualFold(e.Type, "api_error") ||
+		(e.Code != "" && !strings.EqualFold(e.Code, "api_error")) {
+		return false
+	}
+	s := strings.ToLower(e.Summary)
+	return strings.Contains(s, "an empty reply") && strings.Contains(s, "the whole output spent on reasoning")
+}
+
 func (e *StreamError) Retryable() bool {
 	if e == nil {
 		return false
