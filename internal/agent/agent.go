@@ -283,7 +283,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached token limit without a final reply")
 		}
-		turnStopReason := stats.StopReason
 		turnToolChoice := cfg.ToolChoice
 		turnEffort := cfg.Effort
 		if degradedEffortCap != "" {
@@ -395,8 +394,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		})
 		deltaUsage.Add(retryUsage)
 		// A billed failure advances the budget but never the conversation.
-		// Refresh only the last accepted snapshot, including on repeated retries.
-		if err != nil && retryUsage != (llm.Usage{}) && committed != nil && cfg.OnCheckpoint != nil && ctx.Err() == nil {
+		// Cancellation during backoff still owes this usage to the last
+		// committed turn. The caller decides whether the turn is reusable.
+		if err != nil && retryUsage != (llm.Usage{}) && committed != nil && cfg.OnCheckpoint != nil {
 			saved := *committed
 			saved.PriorUsage = cumulativeUsage()
 			saved.BudgetOutputTokens = budgetOutput
@@ -622,7 +622,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if turnToolChoice == llm.ToolChoiceNone {
 			disabledToolTurns++
 			if disabledToolTurns > maxFormatRetries {
-				return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, &DisabledToolsError{Reason: turnStopReason}
+				// The final refusal can itself trigger the first hard limit.
+				return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, &DisabledToolsError{Reason: stats.StopReason}
 			}
 		}
 		emitCheckpoint(turn)
