@@ -397,6 +397,14 @@ func effectiveFilterEffort(slotEffort string) string {
 	}
 }
 
+func (opts Options) filterEffort(slot agentSlot) string {
+	// Match the endpoint that actually received this task, including spillover.
+	if agent.EffortScopedCache(slot.Client, slot.Model) {
+		return opts.stageEffort(slot.Effort, stageReviewer)
+	}
+	return effectiveFilterEffort(opts.stageEffort(slot.Effort, stageConservativeFilter))
+}
+
 func rangeTouchesDiffHunk(path string, start, end int, input *source.ReviewInput, diffIdx diffEvidenceIndex) bool {
 	if input == nil {
 		return false
@@ -996,7 +1004,7 @@ func runConservativeFilter(
 	}
 	defer slot.release()
 	slot.report(&report)
-	filterEffort := effectiveFilterEffort(opts.stageEffort(slot.Effort, stageConservativeFilter))
+	filterEffort := opts.filterEffort(slot)
 	obs.SetModel(slotMetricsModel(slot), filterEffort, slot.spilled)
 
 	cfg := agent.RunConfig{

@@ -56,6 +56,7 @@ To run an offline evaluation case: `go run ./cmd/margo-eval run eval/cases/CASE.
 
 ## Evaluation & Acceptance Records
 
+- [Code Review Benchmark](benchmarks.md) — Margo, Codex, Pi and Doro on 20 public pull requests, with fixed budgets and a separate Margo retry analysis.
 - [Offline Evaluation & Experiment Switches](../eval/EXPERIMENTS.md) — paired A/B evaluation workflow (`--conservative-filter`, `--reasoning-first`, `--search-checkpoint`) and decision criteria.
 - [GitHub Recovery & PR Scheduling Acceptance (G01-G12)](github-recovery-acceptance.md) — PR lifecycle state machine, backoff curves, restart recovery, and offline lifecycle verification.
 - [Repository Settings Acceptance (R01-R11)](repo-settings-acceptance.md) — tray repository discovery, auto-review scope, external repository walkthrough, and regression commands.
