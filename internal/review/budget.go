@@ -34,8 +34,10 @@ const (
 // caller/config did not specify an explicit effort override.
 func defaultStageEffort(stage reviewStage, intensity string) string {
 	switch stage {
-	case stageSurvey, stagePlanner, stageAssessment, stageConservativeFilter:
+	case stageSurvey, stageAssessment, stageConservativeFilter:
 		return "low"
+	case stagePlanner:
+		return "medium"
 	case stageReviewer, stageRecheck:
 		if strings.EqualFold(strings.TrimSpace(intensity), store.IntensityHeavy) {
 			return "high"

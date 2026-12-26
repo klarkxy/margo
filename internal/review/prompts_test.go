@@ -345,18 +345,15 @@ func TestSingleDirectionTaskListsNoOtherDirection(t *testing.T) {
 	}
 }
 
-func TestPlanTaskCarriesChangeScaleAndFreeCount(t *testing.T) {
+func TestPlanTaskCarriesChangeScaleAndTarget(t *testing.T) {
 	input := testInput()
 	input.Diff.Files = append(input.Diff.Files, &diff.File{Path: "y.go", Status: diff.StatusAdded, Added: 4, Deleted: 2})
 	task := PlanTask(input, "en")
 	if !strings.Contains(task, "Change scale: 2 files changed, 5 lines added, 2 lines deleted") {
 		t.Fatalf("change scale missing:\n%s", task)
 	}
-	if strings.Contains(task, "2 to 5") {
-		t.Fatalf("plan task still fixes the direction count:\n%s", task)
-	}
-	if !strings.Contains(task, "The count is your call") {
-		t.Fatalf("plan task does not leave the count to the planner:\n%s", task)
+	if !strings.Contains(task, "Aim for 1-2 directions") {
+		t.Fatalf("small change target missing:\n%s", task)
 	}
 }
 
