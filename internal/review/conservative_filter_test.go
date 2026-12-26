@@ -852,3 +852,131 @@ func TestConservativeFilterHardGuardProtectsRepoGroundedBugs(t *testing.T) {
 		t.Error("pr18-bin should have been removed via Ground C")
 	}
 }
+
+func TestConservativeFilterHardGuardBlocksModelMislabeledRepoBugs(t *testing.T) {
+	findings := []finding.Finding{
+		// Repo-internal security bug whose scenario casually mentions "dependency",
+		// when the model wrongly sets repo_grounded_contradiction=false and writes
+		// "External dependency not vendored" in its own reasoning.
+		{
+			ID: "pr10-n4-rm", Kind: finding.KindSecurity, Severity: finding.SeverityError,
+			Path: "modules/caddyhttp/urlpatternmatcher.go", StartLine: 91, EndLine: 96,
+			Title:    "url_pattern matches raw uncleaned RequestURI unlike MatchPath and file_server",
+			Scenario: "Passes r.URL.RequestURI() instead of CleanPath(r.URL.Path); exact external dependency normalization is unverified.",
+			Evidence: []finding.Ref{
+				{Path: "modules/caddyhttp/urlpatternmatcher.go", StartLine: 91, EndLine: 96, Note: "passes RequestURI"},
+				{Path: "modules/caddyhttp/matchers.go", StartLine: 714, EndLine: 722, Note: "MatchPathRE uses cleanPath"},
+			},
+		},
+		{
+			ID: "pr10-n4-dg", Kind: finding.KindSecurity, Severity: finding.SeverityError,
+			Path: "modules/caddyhttp/urlpatternmatcher.go", StartLine: 91, EndLine: 96,
+			Title:    "url_pattern matches raw uncleaned RequestURI unlike MatchPath and file_server (downgrade)",
+			Scenario: "Passes r.URL.RequestURI() instead of CleanPath(r.URL.Path); exact external dependency normalization is unverified.",
+			Evidence: []finding.Ref{
+				{Path: "modules/caddyhttp/urlpatternmatcher.go", StartLine: 91, EndLine: 96, Note: "passes RequestURI"},
+				{Path: "modules/caddyhttp/matchers.go", StartLine: 714, EndLine: 722, Note: "MatchPathRE uses cleanPath"},
+			},
+		},
+		// Repo-owned manifest bugs (package.json, go.mod) must NOT be treated as external deps.
+		{
+			ID: "pkg-json-bug", Kind: finding.KindBug, Severity: finding.SeverityError,
+			Path: "package.json", StartLine: 12, EndLine: 15,
+			Title:    "build script points to deleted entry file src/legacy.ts",
+			Scenario: "scripts.build references src/legacy.ts which was deleted in this PR.",
+			Evidence: []finding.Ref{{Path: "package.json", StartLine: 12, EndLine: 15, Note: "scripts.build entry"}},
+		},
+		{
+			ID: "go-mod-bug", Kind: finding.KindBug, Severity: finding.SeverityError,
+			Path: "go.mod", StartLine: 3, EndLine: 3,
+			Title:    "go directive downgraded below stdlib features used in diff",
+			Scenario: "go.mod sets go 1.21 while the PR uses slices.Values from Go 1.23.",
+			Evidence: []finding.Ref{{Path: "go.mod", StartLine: 3, EndLine: 3, Note: "go directive"}},
+		},
+		// Repo-internal bugs mentioning broad generic words ("binary asset", "third-party", "第三方", "二进制")
+		// must NOT bypass the guard when the model hallucinates external reasoning.
+		{
+			ID: "generic-kw-bug", Kind: finding.KindSecurity, Severity: finding.SeverityError,
+			Path: "internal/upload/handler.go", StartLine: 40, EndLine: 55,
+			Title:    "Uploaded binary asset skips size limit and third-party webhook signature uses ==",
+			Scenario: "处理第三方回调和二进制上传时跳过校验。",
+			Evidence: []finding.Ref{{Path: "internal/upload/handler.go", StartLine: 40, EndLine: 55, Note: "missing size check"}},
+		},
+		// Cross-file repo-internal bug that even contains an explicit external phrase in passing
+		// must still be blocked from destructive Ground C deletion.
+		{
+			ID: "cross-file-bug", Kind: finding.KindBug, Severity: finding.SeverityError,
+			Path: "internal/router/match.go", StartLine: 20, EndLine: 30,
+			Title:    "Router normalizes path differently from auth middleware",
+			Scenario: "match.go uses raw path while auth.go cleans it; helper dependency source is not installed.",
+			Evidence: []finding.Ref{
+				{Path: "internal/router/match.go", StartLine: 20, EndLine: 30, Note: "raw path"},
+				{Path: "internal/router/auth.go", StartLine: 12, EndLine: 18, Note: "cleaned path"},
+			},
+		},
+		// Deterministic vendored path speculation -> still allowed to remove via Ground C.
+		{
+			ID: "vendored-spec", Kind: finding.KindBug, Severity: finding.SeverityWarning,
+			Path: "vendor/example.com/lib/client.go", StartLine: 10, EndLine: 12,
+			Title:    "Unverified behavior in vendored library",
+			Scenario: "Assumes upstream server behavior.",
+		},
+		// Genuine investigate speculation with explicit uninspectable phrase -> still allowed to remove.
+		{
+			ID: "inv-spec", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning,
+			Path: "ds-bot/src/host/dsh-tools-compat.js", StartLine: 11, EndLine: 21,
+			Title:    "If DSH 0.2.3 getAll returns wrapped objects, masking fails",
+			Scenario: "仓库未安装依赖，0.2.3 的返回形状无法在本地核对。",
+		},
+	}
+
+	decision := ConservativeFilterDecision{
+		Analysis: []FilterAnalysisEntry{
+			{ID: "pr10-n4-rm", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "External dependency not vendored"},
+			{ID: "pr10-n4-dg", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "External dependency not vendored"},
+			{ID: "pkg-json-bug", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "External dependency not vendored"},
+			{ID: "go-mod-bug", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "External dependency not vendored"},
+			{ID: "generic-kw-bug", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "External dependency not vendored"},
+			{ID: "cross-file-bug", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "External dependency not vendored"},
+			{ID: "vendored-spec", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "Pure external vendored library speculation."},
+			{ID: "inv-spec", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "Pure unseen external DSH 0.2.3 speculation."},
+		},
+		CommentIDs:             []string{"pr10-n4-rm", "pkg-json-bug", "generic-kw-bug", "cross-file-bug", "vendored-spec", "inv-spec"},
+		DowngradeToInvestigate: []string{"pr10-n4-dg", "go-mod-bug"},
+	}
+
+	kept, rep := applyConservativeFilterDecisionWithContext(findings, decision, nil, nil, true, nil)
+	if len(rep.Downgraded) != 0 {
+		t.Fatalf("expected 0 downgraded when model mislabels repo bugs, got %+v", rep.Downgraded)
+	}
+	if len(rep.Removed) != 2 {
+		t.Fatalf("expected only vendored-spec and inv-spec removed, got %+v", rep.Removed)
+	}
+	byID := map[string]finding.Finding{}
+	for _, f := range kept {
+		byID[f.ID] = f
+	}
+	for _, wantKept := range []struct {
+		id   string
+		kind finding.Kind
+	}{
+		{"pr10-n4-rm", finding.KindSecurity},
+		{"pr10-n4-dg", finding.KindSecurity},
+		{"pkg-json-bug", finding.KindBug},
+		{"go-mod-bug", finding.KindBug},
+		{"generic-kw-bug", finding.KindSecurity},
+		{"cross-file-bug", finding.KindBug},
+	} {
+		got, ok := byID[wantKept.id]
+		if !ok {
+			t.Errorf("expected %q to be kept, but it was removed", wantKept.id)
+		} else if got.Kind != wantKept.kind {
+			t.Errorf("%q kind = %q, want %q", wantKept.id, got.Kind, wantKept.kind)
+		}
+	}
+	for _, wantRemoved := range []string{"vendored-spec", "inv-spec"} {
+		if _, ok := byID[wantRemoved]; ok {
+			t.Errorf("expected %q to be removed via Ground C", wantRemoved)
+		}
+	}
+}

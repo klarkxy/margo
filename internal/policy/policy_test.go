@@ -1235,3 +1235,51 @@ func TestBreakerImmediateRateLimitCooldown(t *testing.T) {
 		t.Fatalf("quota 429 RecordError OpenUntil = %v, want %v", got, at.Add(DefaultQuotaCooldown))
 	}
 }
+
+func TestStreamBreakerErrorClassificationNoAutoRetryAndTripsBreaker(t *testing.T) {
+	closedBreaker := &llm.StreamBreakerError{Drops: 3, Cause: &llm.StreamClosedError{Truncated: true}}
+	if got := ClassifyError(closedBreaker); got != ErrClassProviderStreamBreaker {
+		t.Fatalf("ClassifyError(closed StreamBreakerError) = %q, want %q", got, ErrClassProviderStreamBreaker)
+	}
+	idleBreaker := &llm.StreamBreakerError{Drops: 3, Cause: &llm.StreamIdleError{Idle: time.Minute}}
+	if got := ClassifyError(idleBreaker); got != ErrClassProviderStreamBreaker {
+		t.Fatalf("ClassifyError(idle StreamBreakerError) = %q, want %q", got, ErrClassProviderStreamBreaker)
+	}
+	incBreaker := &review.IncompleteRetryableError{
+		FailedAgents: []string{"reviewer-d1"},
+		Cause:        closedBreaker,
+	}
+	if got := ClassifyError(incBreaker); got != ErrClassProviderStreamBreaker {
+		t.Fatalf("ClassifyError(IncompleteRetryableError wrapping StreamBreakerError) = %q, want %q", got, ErrClassProviderStreamBreaker)
+	}
+	if Transient(ErrClassProviderStreamBreaker) {
+		t.Fatal("ErrClassProviderStreamBreaker must not be transient (must not trigger automatic single-endpoint job retries)")
+	}
+	if !TripsBreaker(ErrClassProviderStreamBreaker) {
+		t.Fatal("ErrClassProviderStreamBreaker must trip endpoint breaker")
+	}
+
+	// Single-endpoint analyzeSequence must terminate without scheduling 1m/2m/4m retries.
+	seq := analyzeSequence([]AttemptSummary{{
+		Trigger:    TriggerManual,
+		Head:       "abc123",
+		Outcome:    state.OutcomeFailed,
+		ErrorClass: ErrClassProviderStreamBreaker,
+		Retry:      0,
+		StartedAt:  testNow.Add(-time.Minute),
+		FinishedAt: testNow,
+	}}, MaxRetries)
+	if !seq.terminal || seq.retryPending {
+		t.Fatalf("analyzeSequence(ErrClassProviderStreamBreaker) = %+v, want terminal without retry", seq)
+	}
+
+	// Endpoint breaker must record StreamBreakerError failures and open at threshold.
+	set := NewBreakerSet()
+	at := testNow
+	for i := range 3 {
+		set.RecordError("p1/flaky", closedBreaker, ClassifyError(closedBreaker), at.Add(time.Duration(i)*time.Minute))
+	}
+	if set.IsHealthy("p1/flaky", at.Add(3*time.Minute)) {
+		t.Fatal("expected endpoint breaker to open after threshold StreamBreakerError failures")
+	}
+}

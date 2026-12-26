@@ -996,16 +996,19 @@ func classifyFailure(err error) store.FailureClass {
 		return store.FailureInternal
 	}
 	msg := strings.ToLower(err.Error())
+	if errors.Is(err, context.Canceled) {
+		return store.FailureCancelled
+	}
+	if errors.Is(err, ErrReviewTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		return store.FailureTimeout
+	}
 	var breakerErr *llm.StreamBreakerError
 	if errors.As(err, &breakerErr) {
 		return store.FailureProvider
 	}
 	var idleErr *llm.StreamIdleError
-	if errors.Is(err, ErrReviewTimeout) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &idleErr) {
+	if errors.As(err, &idleErr) {
 		return store.FailureTimeout
-	}
-	if errors.Is(err, context.Canceled) {
-		return store.FailureCancelled
 	}
 	if errors.Is(err, llm.ErrMissingAPIKey) || missingModelEndpoint(err) {
 		return store.FailureConfiguration

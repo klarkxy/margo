@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -116,4 +117,60 @@ func TestIterateSSEPrematureEOFSetsTruncated(t *testing.T) {
 	if !errors.As(streamErr, &closedErr) || !closedErr.Truncated {
 		t.Fatalf("err = %v, want Truncated *StreamClosedError", streamErr)
 	}
+}
+
+type cancelReadCloser struct {
+	cancel context.CancelFunc
+	err    error
+}
+
+func (r *cancelReadCloser) Read(p []byte) (int, error) {
+	r.cancel()
+	return 0, r.err
+}
+
+func (r *cancelReadCloser) Close() error { return nil }
+
+func TestIterateSSEContextCancelDoesNotWrapAsTruncatedStreamClosed(t *testing.T) {
+	t.Run("scanner read error on canceled context yields context.Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       &cancelReadCloser{cancel: cancel, err: errors.New("read on closed body")},
+		}
+		var streamErr error
+		for _, err := range iterateSSE(ctx, resp, time.Second, func() bool { return false }, func(sseMessage, func(Event, error) bool) bool { return true }) {
+			if err != nil {
+				streamErr = err
+			}
+		}
+		if !errors.Is(streamErr, context.Canceled) {
+			t.Fatalf("err = %T(%v), want context.Canceled", streamErr, streamErr)
+		}
+		var closedErr *StreamClosedError
+		if errors.As(streamErr, &closedErr) {
+			t.Fatalf("canceled read must not wrap *StreamClosedError: %v", streamErr)
+		}
+	})
+
+	t.Run("premature EOF on canceled context yields context.Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       &cancelReadCloser{cancel: cancel, err: io.EOF},
+		}
+		var streamErr error
+		for _, err := range iterateSSE(ctx, resp, time.Second, func() bool { return false }, func(sseMessage, func(Event, error) bool) bool { return true }) {
+			if err != nil {
+				streamErr = err
+			}
+		}
+		if !errors.Is(streamErr, context.Canceled) {
+			t.Fatalf("err = %T(%v), want context.Canceled", streamErr, streamErr)
+		}
+		var closedErr *StreamClosedError
+		if errors.As(streamErr, &closedErr) {
+			t.Fatalf("canceled EOF must not wrap *StreamClosedError: %v", streamErr)
+		}
+	})
 }

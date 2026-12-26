@@ -540,11 +540,25 @@ func TestOpenAIChatTruncatedMidReasoningAndMidToolCallDetection(t *testing.T) {
 		}
 	})
 
-	t.Run("reasoning with explicit finish_reason or usage succeeds", func(t *testing.T) {
+	t.Run("reasoning with explicit finish_reason and usage succeeds", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			writeSSE(w, `{"choices":[{"delta":{"reasoning_content":"done thinking"},"finish_reason":"length"}]}`)
 			writeSSE(w, `{"usage":{"prompt_tokens":10,"completion_tokens":5}}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+		events := collectEvents(t, c, Request{Model: "m1", Messages: []Message{TextMessage("user", "hi")}})
+		if len(events) == 0 || events[len(events)-1].Kind != EventDone || events[len(events)-1].StopReason != "length" {
+			t.Fatalf("unexpected events: %#v", events)
+		}
+	})
+
+	t.Run("reasoning with explicit finish_reason without usage succeeds", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"reasoning_content":"done thinking"},"finish_reason":"length"}]}`)
 			writeSSE(w, `[DONE]`)
 		}))
 		defer srv.Close()

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"iter"
 	"testing"
@@ -251,4 +252,178 @@ func TestStreamBreakerRespectsCustomLimitAndContextCancel(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStreamBreakerCheckpointResumePreservesDegradedEffortCapAndDrops(t *testing.T) {
+	origBase, origJitter := retryBaseDelay, retryJitter
+	retryBaseDelay = time.Millisecond
+	retryJitter = func(time.Duration) time.Duration { return 0 }
+	t.Cleanup(func() {
+		retryBaseDelay = origBase
+		retryJitter = origJitter
+	})
+
+	// Run 1: Turn 1 drops once at "high", steps down to "low", succeeds with a tool call,
+	// saves TurnCheckpoint, then Turn 2 fails with a non-retryable error so Run 1 stops.
+	var saved *TurnCheckpoint
+	run1Streamer := &scriptedDropStreamer{
+		handlers: []func(int, llm.Request, func(llm.Event, error) bool){
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				yield(llm.Event{}, &llm.StreamClosedError{Truncated: true, Reason: "turn 1 drop"})
+			},
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				for _, ev := range toolEvents("read_file", `{"path":"a.go"}`) {
+					yield(ev, nil)
+				}
+			},
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				yield(llm.Event{}, &llm.HTTPError{StatusCode: 400, Body: "stop for resume"})
+			},
+		},
+	}
+	cfg1 := runCfg()
+	cfg1.Effort = "high"
+	cfg1.OnCheckpoint = func(cp TurnCheckpoint) {
+		raw, err := json.Marshal(cp)
+		if err != nil {
+			t.Fatalf("marshal checkpoint: %v", err)
+		}
+		var roundTrip TurnCheckpoint
+		if err := json.Unmarshal(raw, &roundTrip); err != nil {
+			t.Fatalf("unmarshal checkpoint: %v", err)
+		}
+		saved = &roundTrip
+	}
+
+	_, err := Run(context.Background(), run1Streamer, cfg1, []llm.Part{{Kind: llm.PartText, Text: "review"}})
+	if err == nil {
+		t.Fatal("expected run 1 to stop on turn 2 error")
+	}
+	if saved == nil {
+		t.Fatal("expected checkpoint saved after turn 1")
+	}
+	if saved.DegradedEffortCap != "low" || saved.StreamDrops != 1 {
+		t.Fatalf("checkpoint degradedEffortCap=%q streamDrops=%d, want low and 1", saved.DegradedEffortCap, saved.StreamDrops)
+	}
+
+	// Run 2: Resume from checkpoint with cfg.Effort="high". Turn 2 must stay capped at "low"
+	// and preserve cumulative StreamDrops across resume.
+	run2Streamer := &scriptedDropStreamer{
+		handlers: []func(int, llm.Request, func(llm.Event, error) bool){
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				yield(llm.Event{}, &llm.StreamClosedError{Truncated: true, Reason: "turn 2 drop"})
+			},
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				for _, ev := range textEvents("resumed ok", "stop") {
+					yield(ev, nil)
+				}
+			},
+		},
+	}
+	cfg2 := runCfg()
+	cfg2.Effort = "high"
+	cfg2.Resume = saved
+	res2, err := Run(context.Background(), run2Streamer, cfg2, []llm.Part{{Kind: llm.PartText, Text: "review"}})
+	if err != nil {
+		t.Fatalf("resumed Run failed: %v", err)
+	}
+	if res2.Text != "resumed ok" {
+		t.Fatalf("text = %q, want resumed ok", res2.Text)
+	}
+	wantEfforts := []string{"low", ""}
+	if len(run2Streamer.calls) != len(wantEfforts) {
+		t.Fatalf("resumed calls = %d, want %d", len(run2Streamer.calls), len(wantEfforts))
+	}
+	for i, want := range wantEfforts {
+		if got := run2Streamer.calls[i].req.Effort; got != want {
+			t.Errorf("resumed call %d effort = %q, want %q", i, got, want)
+		}
+	}
+	if res2.Stats.StreamDrops != 2 {
+		t.Fatalf("resumed Stats.StreamDrops = %d, want 2 (1 before checkpoint + 1 after resume)", res2.Stats.StreamDrops)
+	}
+}
+
+func TestStreamBreakerContextCancelOnThirdAttemptDoesNotTripBreaker(t *testing.T) {
+	origBase, origJitter := retryBaseDelay, retryJitter
+	retryBaseDelay = time.Millisecond
+	retryJitter = func(time.Duration) time.Duration { return 0 }
+	t.Cleanup(func() {
+		retryBaseDelay = origBase
+		retryJitter = origJitter
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	streamer := &scriptedDropStreamer{
+		handlers: []func(int, llm.Request, func(llm.Event, error) bool){
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				yield(llm.Event{}, &llm.StreamClosedError{Truncated: true, Reason: "drop 1"})
+			},
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				yield(llm.Event{}, &llm.StreamClosedError{Truncated: true, Reason: "drop 2"})
+			},
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				cancel()
+				// Simulate body-read error racing with ctx cancellation.
+				yield(llm.Event{}, &llm.StreamClosedError{Truncated: true, Err: errors.New("use of closed network connection")})
+			},
+		},
+	}
+
+	res, err := Run(ctx, streamer, runCfg(), []llm.Part{{Kind: llm.PartText, Text: "review"}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	var breakerErr *llm.StreamBreakerError
+	if errors.As(err, &breakerErr) {
+		t.Fatalf("cancellation after 2 drops must not return StreamBreakerError: %v", err)
+	}
+	if res.Stats.StreamDrops != 2 {
+		t.Fatalf("StreamDrops = %d, want 2 (cancel on attempt 3 must not count as a drop)", res.Stats.StreamDrops)
+	}
+}
+
+func TestConsumeStreamReasoningOnlyWithExplicitFinishReasonWithoutUsageDoesNotDrop(t *testing.T) {
+	streamer := &scriptedDropStreamer{
+		handlers: []func(int, llm.Request, func(llm.Event, error) bool){
+			// Upstream omits EventUsage but returns reasoning + explicit finish_reason="length".
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				if !yield(llm.Event{
+					Kind:      llm.EventReasoningDelta,
+					Text:      "reasoning hit output token limit",
+					Reasoning: &llm.ReasoningBlock{Protocol: llm.ProtocolOpenAIChat, TextDelta: "reasoning hit output token limit"},
+				}, nil) {
+					return
+				}
+				yield(llm.Event{Kind: llm.EventDone, StopReason: "length"}, nil)
+			},
+			// After truncatedStop compact-reply feedback, model produces final text.
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				for _, ev := range textEvents("compact final answer", "stop") {
+					yield(ev, nil)
+				}
+			},
+		},
+	}
+	cfg := runCfg()
+	cfg.Effort = "high"
+
+	res, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "review"}})
+	if err != nil {
+		t.Fatalf("expected truncatedStop recovery rather than stream drop failure, got %v", err)
+	}
+	if res.Text != "compact final answer" {
+		t.Fatalf("text = %q, want compact final answer", res.Text)
+	}
+	if res.Stats.StreamDrops != 0 {
+		t.Fatalf("StreamDrops = %d, want 0", res.Stats.StreamDrops)
+	}
+	if res.Stats.FormatRetries != 1 {
+		t.Fatalf("FormatRetries = %d, want 1 (truncatedStop feedback)", res.Stats.FormatRetries)
+	}
+	if len(streamer.calls) != 2 || streamer.calls[0].req.Effort != "high" || streamer.calls[1].req.Effort != "high" {
+		t.Fatalf("expected effort preserved across truncatedStop (not stepped down as stream drop), calls=%+v", streamer.calls)
+	}
 }

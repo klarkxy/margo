@@ -168,12 +168,14 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		stats.StopReason = cfg.Resume.StopReason
 		stats.FormatRetries = cfg.Resume.FormatRetries
 		stats.SearchCheckpointFired = cfg.Resume.SearchCheckpointFired
+		stats.StreamDrops = cfg.Resume.StreamDrops
 		streaks = newToolFailureStreak(cfg.Resume.ToolFailureStreaks)
 		limitReminderUsed = cfg.Resume.LimitReminderUsed
 		limitReminderActive = cfg.Resume.LimitReminderActive
 		contextFuseActive = cfg.Resume.ContextFuseActive || cfg.Resume.StopReason == StopReasonContextWindow
 		priorSearchRounds = cfg.Resume.SearchCheckpointRounds
 		priorSearchFired = cfg.Resume.SearchCheckpointFired
+		degradedEffortCap = cfg.Resume.DegradedEffortCap
 		startTurn = cfg.Resume.CompletedTurns + 1
 	} else {
 		messages = append([]llm.Message(nil), cfg.History...)
@@ -219,6 +221,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			contextFuseActive,
 		)
 		cp.SearchCheckpointRounds, cp.SearchCheckpointFired = searchCheckpoint.state()
+		cp.DegradedEffortCap = degradedEffortCap
 		cfg.OnCheckpoint(cp)
 	}
 
@@ -799,8 +802,14 @@ func capEffortToLow(effort string) string {
 	}
 }
 
-func isEmptyOrTruncatedStreamDrop(err error, attemptUsage llm.Usage) bool {
+func isEmptyOrTruncatedStreamDrop(ctx context.Context, err error, attemptUsage llm.Usage) bool {
 	if err == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	var closedErr *llm.StreamClosedError
@@ -854,7 +863,13 @@ func callWithRetriesTracked(
 		}
 		failedUsage.Add(attemptUsage)
 		last = err
-		if isEmptyOrTruncatedStreamDrop(err, attemptUsage) {
+		if ctx.Err() != nil {
+			if errors.Is(err, ctx.Err()) {
+				return nil, failedUsage, err
+			}
+			return nil, failedUsage, ctx.Err()
+		}
+		if isEmptyOrTruncatedStreamDrop(ctx, err, attemptUsage) {
 			if totalDrops != nil {
 				*totalDrops++
 			}
@@ -903,11 +918,27 @@ func callWithRetriesTracked(
 	return nil, failedUsage, last
 }
 
+func eventHasReasoningContent(ev llm.Event) bool {
+	if strings.TrimSpace(ev.Text) != "" {
+		return true
+	}
+	if ev.Reasoning == nil {
+		return false
+	}
+	return strings.TrimSpace(ev.Reasoning.Text) != "" ||
+		strings.TrimSpace(ev.Reasoning.TextDelta) != "" ||
+		strings.TrimSpace(ev.Reasoning.EncryptedContent) != "" ||
+		strings.TrimSpace(ev.Reasoning.Signature) != "" ||
+		strings.TrimSpace(ev.Reasoning.SignatureDelta) != "" ||
+		len(ev.Reasoning.Raw) > 0
+}
+
 func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func(), onStreamEvent func(llm.Event)) ([]llm.Event, llm.Usage, error) {
 	var events []llm.Event
 	var usage llm.Usage
 	var streamErr error
 	hasText := false
+	hasReasoning := false
 	hasToolCall := false
 	hasUsage := false
 	for ev, err := range client.Stream(ctx, req) {
@@ -927,6 +958,10 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 			if strings.TrimSpace(ev.Text) != "" {
 				hasText = true
 			}
+		case llm.EventReasoningDelta:
+			if eventHasReasoningContent(ev) {
+				hasReasoning = true
+			}
 		case llm.EventToolCallStart:
 			hasToolCall = true
 		case llm.EventUsage:
@@ -939,7 +974,7 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 		}
 		events = append(events, ev)
 		if ev.Kind == llm.EventDone {
-			if !hasText && !hasToolCall && !hasUsage {
+			if !hasText && !hasReasoning && !hasToolCall && !hasUsage {
 				return nil, usage, &llm.StreamClosedError{Truncated: true, Reason: "stream returned empty response with no usage"}
 			}
 			return events, usage, nil
@@ -948,7 +983,7 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 	if streamErr != nil {
 		return nil, usage, streamErr
 	}
-	return nil, usage, &llm.StreamClosedError{Truncated: !hasText && !hasToolCall && !hasUsage}
+	return nil, usage, &llm.StreamClosedError{Truncated: !hasText && !hasReasoning && !hasToolCall && !hasUsage}
 }
 
 func retryable(err error) bool {

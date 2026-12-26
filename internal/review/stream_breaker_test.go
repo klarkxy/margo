@@ -141,4 +141,12 @@ func TestClassifyFailureStreamBreakerIsProviderNotTimeout(t *testing.T) {
 	if got := classifyFailure(closedBreaker); got != store.FailureProvider {
 		t.Fatalf("classifyFailure(closed-caused StreamBreakerError) = %q, want %q", got, store.FailureProvider)
 	}
+	canceledBreaker := &llm.StreamBreakerError{Drops: 3, Cause: context.Canceled}
+	if got := classifyFailure(canceledBreaker); got != store.FailureCancelled {
+		t.Fatalf("classifyFailure(canceled) = %q, want %q", got, store.FailureCancelled)
+	}
+	deadlineBreaker := &llm.StreamBreakerError{Drops: 3, Cause: context.DeadlineExceeded}
+	if got := classifyFailure(deadlineBreaker); got != store.FailureTimeout {
+		t.Fatalf("classifyFailure(deadline) = %q, want %q", got, store.FailureTimeout)
+	}
 }
