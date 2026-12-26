@@ -1,8 +1,11 @@
 package review
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +42,60 @@ func TestReasoningFirstDefaultOffIsByteIdentical(t *testing.T) {
 	}
 }
 
+func TestReasoningFirstFindingsParity(t *testing.T) {
+	// Only the ordering of properties and the corresponding required list
+	// may change. Compare the entire schema, including nested constraints.
+	schema := func(first bool) map[string]any {
+		t.Helper()
+		raw := findingsSchemaFor(first)
+		var root map[string]any
+		if err := json.Unmarshal(raw, &root); err != nil {
+			t.Fatal(err)
+		}
+		items := root["properties"].(map[string]any)["findings"].(map[string]any)["items"].(map[string]any)
+		props := items["properties"].(map[string]any)
+		required := items["required"].([]any)
+		if !reflect.DeepEqual(props["existing_code"], map[string]any{"type": "string"}) || slices.Contains(required, any("existing_code")) {
+			t.Errorf("reasoning_first=%t: existing_code must be an optional string", first)
+		}
+		slices.SortFunc(required, func(a, b any) int { return strings.Compare(a.(string), b.(string)) })
+		return root
+	}
+	if !reflect.DeepEqual(schema(false), schema(true)) {
+		t.Error("reasoning-first findings schema differs from the default beyond field order")
+	}
+
+	// Compare the actual rendered tasks, so a stale example or an unrelated
+	// change to the surrounding instructions cannot skew the comparison.
+	task := func(first bool) (string, map[string]any) {
+		t.Helper()
+		dirs := []Direction{{Name: "review", Focus: "edge cases", Questions: []string{"what breaks?"}}}
+		prompt := directionTaskWithBudget(dirs, 1, "en", "checklist", first, 7)
+		before, block, ok := strings.Cut(prompt, "```json\n")
+		if !ok {
+			t.Fatal("missing direction task JSON")
+		}
+		example, after, ok := strings.Cut(block, "\n```")
+		if !ok {
+			t.Fatal("unterminated direction task JSON")
+		}
+		var root map[string]any
+		if err := json.Unmarshal([]byte(example), &root); err != nil {
+			t.Fatal(err)
+		}
+		item := root["findings"].([]any)[0].(map[string]any)
+		if code, ok := item["existing_code"].(string); !ok || code == "" {
+			t.Errorf("reasoning_first=%t: missing existing_code example", first)
+		}
+		return before + "\n" + after, root
+	}
+	a, x := task(false)
+	b, y := task(true)
+	if a != b || !reflect.DeepEqual(x, y) {
+		t.Error("reasoning-first task differs from the default beyond example field order")
+	}
+}
+
 func TestReasoningFirstOrderingAndL0L2CachePreservation(t *testing.T) {
 	input := testInput()
 	common := BuildCommon(input, "en")
@@ -47,8 +104,10 @@ func TestReasoningFirstOrderingAndL0L2CachePreservation(t *testing.T) {
 
 	// Check schema field orders.
 	fs := string(findingsSchemaFor(true))
-	if strings.Index(fs, `"scenario"`) >= strings.Index(fs, `"kind"`) ||
-		strings.Index(fs, `"evidence"`) >= strings.Index(fs, `"severity"`) {
+	// Check properties themselves, even if the required list stays reordered.
+	if strings.LastIndex(fs, `"scenario"`) >= strings.LastIndex(fs, `"kind"`) ||
+		strings.LastIndex(fs, `"evidence"`) >= strings.LastIndex(fs, `"kind"`) ||
+		strings.LastIndex(fs, `"evidence"`) >= strings.LastIndex(fs, `"severity"`) {
 		t.Fatalf("reasoning-first findings schema must put scenario/evidence before kind/severity:\n%s", fs)
 	}
 
@@ -68,7 +127,9 @@ func TestReasoningFirstOrderingAndL0L2CachePreservation(t *testing.T) {
 	// Check task prompt JSON examples.
 	dTask := directionTaskWithOptions(dirs, 1, "en", "", true)
 	dJSON := dTask[strings.Index(dTask, "```json"):]
-	if strings.Index(dJSON, `"scenario"`) >= strings.Index(dJSON, `"kind"`) {
+	if strings.Index(dJSON, `"scenario"`) >= strings.Index(dJSON, `"kind"`) ||
+		strings.Index(dJSON, `"evidence"`) >= strings.Index(dJSON, `"kind"`) ||
+		strings.Index(dJSON, `"evidence"`) >= strings.Index(dJSON, `"severity"`) {
 		t.Fatalf("reasoning-first direction task example wrong order:\n%s", dJSON)
 	}
 
@@ -135,6 +196,7 @@ func TestRunReasoningFirstParsesFindingsAndAssessment(t *testing.T) {
 			return terminalEvents("", `{
 				"findings": [{
 					"path": "x.go", "start_line": 1, "end_line": 1,
+					"existing_code": "fmt.Println(1)",
 					"title": "Reasoning first bug", "scenario": "Explained before verdict",
 					"evidence": [{"path": "x.go", "start_line": 1, "end_line": 1, "note": "line 1"}],
 					"kind": "bug", "severity": "error"
@@ -154,6 +216,9 @@ func TestRunReasoningFirstParsesFindingsAndAssessment(t *testing.T) {
 	}
 	if len(res.Findings) != 1 || res.Findings[0].Kind != finding.KindBug || res.Findings[0].Severity != finding.SeverityError {
 		t.Fatalf("unexpected findings: %+v", res.Findings)
+	}
+	if got := res.Findings[0].ExistingCode; got != "fmt.Println(1)" {
+		t.Fatalf("existing_code did not survive review: %q", got)
 	}
 	if res.Assessment == nil || res.Assessment.Verdict != finding.AssessmentChangesRequested || res.Assessment.Summary != "Summary before verdict" {
 		t.Fatalf("unexpected assessment: %+v", res.Assessment)

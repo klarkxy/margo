@@ -59,6 +59,20 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
+// An explicitly empty path or sample must never silently opt into fetching,
+// case setup, or evaluating the whole corpus.
+func nonBlankFlag(fs *flag.FlagSet, name, usage string) *string {
+	var value string
+	fs.Func(name, usage, func(s string) error {
+		if strings.TrimSpace(s) == "" {
+			return fmt.Errorf("--%s cannot be empty", name)
+		}
+		value = s
+		return nil
+	})
+	return &value
+}
+
 func run(args []string) int {
 	if len(args) >= 1 {
 		switch args[0] {
@@ -80,8 +94,13 @@ func run(args []string) int {
 	planFlag := fs.String("plan", "", "planning mode")
 	timeoutFlag := fs.String("timeout", "", "active review time limit (time waiting for a worker slot does not count)")
 	outFlag := fs.String("out", "", "output directory")
+	localRepo := nonBlankFlag(fs, "local-repo", "use only local Git objects and skip clone, fetch, checkout and setup")
 	expFlags := bindExperimentFlags(fs)
 	if err := fs.Parse(args[2:]); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 || expFlags.SearchCheckpointRounds < 0 {
+		fs.Usage()
 		return 2
 	}
 	evalCase, err := loadCase(casePath)
@@ -115,7 +134,16 @@ func run(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	repoDir, err := prepareRepo(ctx, evalCase)
+	var repoDir string
+	if *localRepo == "" {
+		repoDir, err = prepareRepo(ctx, evalCase)
+	} else {
+		var cleanup func()
+		repoDir, cleanup, err = localSnapshot(ctx, *localRepo, "", &evalCase)
+		if err == nil {
+			defer cleanup()
+		}
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -340,33 +368,38 @@ type UnmatchedActual struct {
 }
 
 type Report struct {
-	Case            string                             `json:"case"`
-	Model           string                             `json:"model"`
-	Effort          string                             `json:"effort"`
-	Plan            string                             `json:"plan"`
-	Experiments     review.Experiments                 `json:"experiments,omitempty"`
-	Error           string                             `json:"error,omitempty"`
-	Duration        string                             `json:"duration"`
-	DurationMs      int64                              `json:"duration_ms"`
-	LogDir          string                             `json:"log_dir"`
-	Expected        []ExpectedReport                   `json:"expected"`
-	KnownFalseHits  []KnownFalseHit                    `json:"known_false_hits"`
-	UnmatchedActual []UnmatchedActual                  `json:"unmatched_actual"`
-	Usage           llmUsage                           `json:"usage"`
-	TotalTokens     int                                `json:"total_tokens"`
-	Agents          []review.AgentReport               `json:"agents"`
-	Failures        []review.Failure                   `json:"failures"`
-	EvidenceCheck   *review.EvidenceVerificationReport `json:"evidence_check,omitempty"`
-	FilterReport    *review.ConservativeFilterReport   `json:"filter_report,omitempty"`
-	CacheHitRate    float64                            `json:"cache_hit_rate"`
-	Precision       float64                            `json:"precision"`
-	Recall          float64                            `json:"recall"`
-	F1              float64                            `json:"f1"`
-	AutoRecall      float64                            `json:"auto_recall"`
-	MatchedExpected int                                `json:"matched_expected"`
-	TotalExpected   int                                `json:"total_expected"`
-	TotalActual     int                                `json:"total_actual"`
-	KnownFalseTotal int                                `json:"known_false_total"`
+	Case                 string                             `json:"case"`
+	Base                 string                             `json:"base,omitempty"`
+	Head                 string                             `json:"head,omitempty"`
+	Verdict              string                             `json:"verdict,omitempty"`
+	TimedOut             bool                               `json:"timed_out,omitempty"`
+	IncompleteDirections []string                           `json:"incomplete_directions,omitempty"`
+	Model                string                             `json:"model"`
+	Effort               string                             `json:"effort"`
+	Plan                 string                             `json:"plan"`
+	Experiments          review.Experiments                 `json:"experiments,omitempty"`
+	Error                string                             `json:"error,omitempty"`
+	Duration             string                             `json:"duration"`
+	DurationMs           int64                              `json:"duration_ms"`
+	LogDir               string                             `json:"log_dir"`
+	Expected             []ExpectedReport                   `json:"expected"`
+	KnownFalseHits       []KnownFalseHit                    `json:"known_false_hits"`
+	UnmatchedActual      []UnmatchedActual                  `json:"unmatched_actual"`
+	Usage                llmUsage                           `json:"usage"`
+	TotalTokens          int                                `json:"total_tokens"`
+	Agents               []review.AgentReport               `json:"agents"`
+	Failures             []review.Failure                   `json:"failures"`
+	EvidenceCheck        *review.EvidenceVerificationReport `json:"evidence_check,omitempty"`
+	FilterReport         *review.ConservativeFilterReport   `json:"filter_report,omitempty"`
+	CacheHitRate         float64                            `json:"cache_hit_rate"`
+	Precision            float64                            `json:"precision"`
+	Recall               float64                            `json:"recall"`
+	F1                   float64                            `json:"f1"`
+	AutoRecall           float64                            `json:"auto_recall"`
+	MatchedExpected      int                                `json:"matched_expected"`
+	TotalExpected        int                                `json:"total_expected"`
+	TotalActual          int                                `json:"total_actual"`
+	KnownFalseTotal      int                                `json:"known_false_total"`
 }
 
 type llmUsage = struct {
@@ -417,6 +450,12 @@ func distinctKnownFalseHits(hits []KnownFalseHit) int {
 
 func buildReport(evalCase Case, model, effort, plan string, duration time.Duration, result review.Result) Report {
 	report := Report{Case: evalCase.Name, Model: model, Effort: effort, Plan: plan, Duration: duration.String(), LogDir: result.LogDir, TotalExpected: len(evalCase.Expected), TotalActual: len(result.Findings), KnownFalseTotal: len(evalCase.KnownFalse)}
+	report.Base, report.Head = evalCase.Base, evalCase.Head
+	report.TimedOut = result.TimedOut
+	report.IncompleteDirections = result.IncompleteDirections
+	if result.Assessment != nil {
+		report.Verdict = result.Assessment.Verdict
+	}
 	assigned := make([]bool, len(result.Findings))
 	for _, expected := range evalCase.Expected {
 		entry := ExpectedReport{Expected: expected, Status: "MISSED"}
@@ -513,6 +552,12 @@ func writeReports(dir string, report Report) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Eval report: %s\n\n", report.Case)
 	fmt.Fprintf(&b, "- model: `%s`\n- effort: `%s`\n- plan: `%s`\n- duration: %s\n- log artifacts: `%s`\n- precision: %.1f%% (%d/%d)\n- auto recall: %d/%d (%.1f%%)\n- F1: %.1f%%\n- actual findings: %d\n- known false positives hit: %d/%d\n- total tokens: %d\n- cache hit rate: %.1f%%\n", report.Model, report.Effort, report.Plan, report.Duration, report.LogDir, report.Precision*100, report.MatchedExpected, report.TotalActual, report.MatchedExpected, report.TotalExpected, report.AutoRecall*100, report.F1*100, report.TotalActual, distinctKnownFalseHits(report.KnownFalseHits), report.KnownFalseTotal, report.TotalTokens, report.CacheHitRate*100)
+	if report.Verdict != "" {
+		fmt.Fprintf(&b, "- planner verdict: %s\n", report.Verdict)
+	}
+	if report.incomplete() {
+		b.WriteString("- incomplete run (excluded by strict comparison)\n")
+	}
 	if report.Experiments.Any() {
 		fmt.Fprintf(&b, "- experiments: conservative_filter=%v, reasoning_first=%v, search_checkpoint=%d\n",
 			report.Experiments.ConservativeFilter, report.Experiments.ReasoningFirst, report.Experiments.SearchCheckpointRounds)
@@ -547,6 +592,9 @@ func writeReports(dir string, report Report) error {
 	for _, a := range report.Agents {
 		calls, _ := json.Marshal(a.Stats.ToolCalls)
 		reminders := ""
+		if a.Stats.SearchCheckpointFired {
+			reminders += "search checkpoint "
+		}
 		if a.Stats.LimitReminderFired || a.Stats.StopReason != "" {
 			if a.Stats.StopReason != "" {
 				reminders += "limit(" + string(a.Stats.StopReason) + ") "
