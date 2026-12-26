@@ -39,7 +39,7 @@ func TestPeerWrapUpNotifiesStragglerOnceAfterMajorityFinish(t *testing.T) {
 
 	select {
 	case msg := <-coord.Signal(2):
-		if !strings.Contains(msg, "Sibling reviewers") {
+		if !strings.Contains(msg.Text, "Sibling reviewers") {
 			t.Fatalf("unexpected wrap-up message: %q", msg)
 		}
 	case <-time.After(500 * time.Millisecond):
@@ -127,7 +127,7 @@ func TestSoftOutputBudgetWrapUpNotifiesSingleAndMultipleWorkersOnce(t *testing.T
 			for i := 0; i < total; i++ {
 				select {
 				case msg := <-coord.Signal(i):
-					if !strings.Contains(msg, "output-token budget") {
+					if !strings.Contains(msg.Text, "output-token budget") {
 						t.Fatalf("worker %d unexpected message: %q", i, msg)
 					}
 				case <-time.After(500 * time.Millisecond):
@@ -176,7 +176,7 @@ func TestSoftTimeBudgetWrapUpNotifiesAt75PercentElapsed(t *testing.T) {
 	coord.NotifyBudget()
 	select {
 	case msg := <-coord.Signal(0):
-		if !strings.Contains(msg, "time budget") {
+		if !strings.Contains(msg.Text, "time budget") {
 			t.Fatalf("unexpected time wrap-up message: %q", msg)
 		}
 	case <-time.After(500 * time.Millisecond):
@@ -208,7 +208,7 @@ func TestSoftTurnBudgetWrapUpFiresPerWorkerBeforeHardLimit(t *testing.T) {
 	coord.RecordTurn(0, 12)
 	select {
 	case msg := <-coord.Signal(0):
-		if !strings.Contains(msg, "turn budget") {
+		if !strings.Contains(msg.Text, "turn budget") {
 			t.Fatalf("unexpected turn wrap-up message: %q", msg)
 		}
 	case <-time.After(500 * time.Millisecond):
