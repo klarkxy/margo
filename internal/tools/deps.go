@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -77,12 +78,17 @@ type depWalkResult struct {
 	root  string
 	base  bool
 	hit   bool
+	notes []string
 }
 
 type dependencyFile struct {
 	path         string
 	oid          string
 	fromSnapshot bool
+	root         string
+	subRel       string
+	repoRel      string
+	tag          string
 }
 
 func (env Env) canFallbackDependency(path string) bool {
@@ -224,33 +230,54 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 		}
 	}
 	if st, statErr := os.Stat(root); statErr != nil || !st.IsDir() {
-		if len(out.files) > 0 || !os.IsNotExist(statErr) || !env.canFallbackDependency(prefix) {
-			return out, nil
-		}
-		if snapshotFS {
-			if gitDir == "" || baseSHA == "" {
-				return out, nil
+		if len(out.files) == 0 && (os.IsNotExist(statErr) || root == "") {
+			// Check committed base fallback first when available.
+			if env.canFallbackDependency(prefix) {
+				baseEnv := env
+				canQueryBase := !snapshotFS
+				if snapshotFS && gitDir != "" && baseSHA != "" {
+					baseEnv.RepoDir, baseEnv.Base = gitDir, baseSHA
+					canQueryBase = true
+				}
+				if canQueryBase {
+					files, err := baseEnv.baseDependencyBlobs(ctx, prefix, true)
+					if err != nil {
+						return out, err
+					}
+					for i, file := range files {
+						if err := ctx.Err(); err != nil {
+							return out, err
+						}
+						if i >= walkEntryCap {
+							out.hit = true
+							break
+						}
+						if matchGlobSegments(glob, file.path) {
+							out.files = append(out.files, file)
+						}
+					}
+					if len(out.files) > 0 {
+						out.base = true
+						sort.Slice(out.files, func(i, j int) bool { return out.files[i].path < out.files[j].path })
+						return out, nil
+					}
+				}
 			}
-			env.RepoDir, env.Base = gitDir, baseSHA
-		}
-		files, err := env.baseDependencyBlobs(ctx, prefix, true)
-		if err != nil {
-			return out, err
-		}
-		out.base = true
-		for i, file := range files {
-			if err := ctx.Err(); err != nil {
-				return out, err
+			// Try repo-local .pnpm exact-version lookup for non-hoisted JS deps.
+			if pnpmRes, ok, perr := env.tryNodeModulesPnpmWalk(ctx, cleanGlob); perr != nil {
+				return out, perr
+			} else if ok {
+				return pnpmRes, nil
 			}
-			if i >= walkEntryCap {
-				out.hit = true
-				break
-			}
-			if matchGlobSegments(glob, file.path) {
-				out.files = append(out.files, file)
+			// Fallback vendor/<module>/... to read-only Go module cache when declared in head go.mod.
+			if baseDir, restGlob, ok := vendorNamespace(cleanGlob); ok {
+				if goRes, gerr := env.walkGoModGlob(ctx, baseDir, "vendor", restGlob, cleanGlob, true); gerr != nil {
+					return out, gerr
+				} else if len(goRes.files) > 0 || len(goRes.notes) > 0 {
+					return goRes, nil
+				}
 			}
 		}
-		sort.Slice(out.files, func(i, j int) bool { return out.files[i].path < out.files[j].path })
 		return out, nil
 	}
 	count := len(pinned)
@@ -321,6 +348,10 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 		return out, err
 	}
 	sort.Slice(out.files, func(i, j int) bool { return out.files[i].path < out.files[j].path })
+	out, err = env.enrichNodeModulesWalk(ctx, cleanGlob, out)
+	if err != nil {
+		return out, err
+	}
 	return out, nil
 }
 
@@ -337,10 +368,15 @@ func (env Env) renderDependencyFiles(res depWalkResult) string {
 	if res.base {
 		b.WriteString(env.dependencyFallbackNote() + "\n")
 	}
+	for _, note := range res.notes {
+		b.WriteString(note + "\n")
+	}
 	snapshotFS := env.usesSnapshotFS()
 	for _, file := range res.files {
 		b.WriteString(file.path)
-		if snapshotFS && file.oid == "" && !file.fromSnapshot {
+		if file.tag != "" {
+			b.WriteString(" " + file.tag)
+		} else if snapshotFS && file.oid == "" && !file.fromSnapshot && file.root == "" {
 			b.WriteString(" " + localDependencyNote)
 		}
 		b.WriteByte('\n')
@@ -364,6 +400,14 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 		o.base = false
 		return env.queryGrep(ctx, o, notes)
 	}
+	res, err := env.dependencyFiles(ctx, o.glob)
+	if err != nil {
+		return grepResult{}, err
+	}
+	return env.grepWalkResult(ctx, res, o, notes)
+}
+
+func (env Env) grepWalkResult(ctx context.Context, res depWalkResult, o grepOptions, notes []string) (grepResult, error) {
 	pattern := o.pattern
 	if o.ignoreCase {
 		pattern = "(?i)" + pattern
@@ -371,10 +415,6 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return grepResult{}, newInvalidRegexError(o.pattern, err)
-	}
-	res, err := env.dependencyFiles(ctx, o.glob)
-	if err != nil {
-		return grepResult{}, err
 	}
 	result := grepResult{hit: res.hit}
 	adaptive := o.mode == "content" && !o.contextExplicit
@@ -392,10 +432,11 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 		}
 		rel := file.path
 		label := rel
-		if snapshotFS && file.oid == "" {
+		if snapshotFS && file.oid == "" && !file.fromSnapshot && file.root == "" {
 			label = localDependencyNote + " " + rel
 		}
 		var f io.ReadCloser
+		skipBinary := false
 		if file.oid != "" {
 			dir := env.RepoDir
 			if gitDir != "" {
@@ -406,8 +447,19 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 				return grepResult{}, err
 			}
 			f = io.NopCloser(strings.NewReader(content))
+		} else if file.repoRel != "" {
+			blob, err := env.backend().ReadHead(ctx, file.repoRel)
+			if err != nil || blob.Binary {
+				continue
+			}
+			f = io.NopCloser(strings.NewReader(blob.Content))
 		} else {
-			full, err := env.secureJoin(res.root, rel)
+			openRoot, openRel := res.root, rel
+			if file.root != "" {
+				openRoot, openRel = file.root, file.subRel
+				skipBinary = true
+			}
+			full, err := env.secureJoin(openRoot, openRel)
 			if err != nil {
 				continue
 			}
@@ -416,7 +468,17 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 				continue
 			}
 		}
-		scanner := bufio.NewScanner(f)
+		var r io.Reader = f
+		if skipBinary {
+			br := bufio.NewReader(f)
+			peek, _ := br.Peek(8192)
+			if bytes.IndexByte(peek, 0) >= 0 {
+				_ = f.Close()
+				continue
+			}
+			r = br
+		}
+		scanner := bufio.NewScanner(r)
 		scanner.Buffer(make([]byte, 4096), 1024*1024)
 		var lines []string
 		for scanner.Scan() {
@@ -465,6 +527,7 @@ func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []s
 	if res.base {
 		notes = append(notes, env.dependencyFallbackNote())
 	}
+	notes = append(notes, res.notes...)
 	if res.hit {
 		notes = append(notes, fmt.Sprintf("[stopped after %d entries]", walkEntryCap))
 	}
