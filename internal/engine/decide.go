@@ -527,12 +527,12 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			pr := prepared[i]
 			e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
 			if pr.decision.Action != policy.ActionRun || !e.isPriorityPR(pr) || !e.priorityDetailReady(pr) {
-				e.pool.ReleaseLane(lane)
+				e.pool.RollbackPriority(lane)
 				continue
 			}
 			delete(e.preparedPriority, pr.key)
 			if !e.startAttemptWithLane(pr, now, nil, lane) {
-				e.pool.ReleaseLane(lane)
+				e.pool.RollbackPriority(lane)
 				pr.ready = false
 			}
 			continue
@@ -540,7 +540,13 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		// A completed read already waiting on the same endpoints covers the
 		// next opening. Let a different model prepare even if that one is full.
 		for _, pr := range priorityReads {
-			if len(waiting) != 0 && waitingForEndpoints(waiting, e.admissionEndpointsForPR(pr)) {
+			endpoints := e.admissionEndpointsForPR(pr)
+			if waitingForEndpoints(waiting, endpoints) {
+				continue
+			}
+			// First reads may run ahead even on capped models. Don't let
+			// slow reads refresh each other's expired details indefinitely.
+			if _, refresh := e.preparedPriority[pr.key]; refresh && !e.pool.CanRefreshPriority(endpoints...) {
 				continue
 			}
 			if pick == nil || e.beforeCandidate(pr, pick) {

@@ -37,7 +37,7 @@ func (e *Engine) priorityPreflight(pr *prState) *watch.ProbedPR {
 	if pr.probeFact != nil {
 		cached = priorityPreflight{version: version, fact: pr.probeFact}
 	}
-	if cached.version != version || cached.fact.Detail == nil || !runner.PreparePRFresh(cached.fact.Started, time.Now()) {
+	if cached.version != version || cached.fact.Detail == nil {
 		delete(e.preparedPriority, pr.key)
 		pr.probeFact = nil
 		return nil
@@ -47,6 +47,12 @@ func (e *Engine) priorityPreflight(pr *prState) *watch.ProbedPR {
 			e.preparedPriority = make(map[state.PRKey]priorityPreflight)
 		}
 		e.preparedPriority[pr.key] = cached
+	}
+	if !runner.PreparePRFresh(cached.fact.Started, time.Now()) {
+		// Keep the version-matched entry to distinguish a refresh from
+		// first contact. Never offer the expired detail for admission.
+		pr.probeFact = nil
+		return nil
 	}
 	return cached.fact
 }
@@ -63,7 +69,6 @@ func (e *Engine) priorityDetailReady(pr *prState) bool {
 	}
 	if pr.preparedDetail() == nil || !runner.PreparePRFresh(pr.probeFact.Started, time.Now()) {
 		pr.probeFact = nil
-		delete(e.preparedPriority, pr.key)
 		return false
 	}
 	return true

@@ -243,7 +243,7 @@ func TestPriorityAdmissionBeforeBackgroundFanout(t *testing.T) {
 }
 
 func TestPriorityAdmissionPreflightUnderLoad(t *testing.T) {
-	for _, action := range []string{"start", "cancel", "shutdown"} {
+	for _, action := range []string{"start", "refresh", "cancel", "shutdown"} {
 		admissionTest(t, action, func(t *testing.T) {
 			started, respond := make(chan struct{}), make(chan struct{})
 			var reads atomic.Int32
@@ -307,10 +307,19 @@ func TestPriorityAdmissionPreflightUnderLoad(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			wantReads := int32(1)
+			if action == "refresh" {
+				// Only the global pool is full. Refresh ahead of the next
+				// release so a queued background direction cannot take it.
+				time.Sleep(5 * time.Second)
+				h.engine.DocChanged(key)
+				synctest.Wait()
+				wantReads = 2
+			}
 			close(second.release)
-			if action == "start" {
+			if action == "start" || action == "refresh" {
 				c := x.next(t, key.Repo)
-				if !c.attempt.Priority || c.attempt.Preflight == nil || c.attempt.Preflight.HeadSHA != "abc" || reads.Load() != 1 {
+				if !c.attempt.Priority || c.attempt.Preflight == nil || c.attempt.Preflight.HeadSHA != "abc" || reads.Load() != wantReads {
 					t.Fatalf("unexpected preflight: %+v GETs=%d", c.attempt.Preflight, reads.Load())
 				}
 				if err := h.engine.Cancel(h.ctx, key); err != nil {

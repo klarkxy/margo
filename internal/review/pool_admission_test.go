@@ -333,6 +333,28 @@ func TestWorkerPoolPriorityAdmissionKeepsBothEarlierModels(t *testing.T) {
 	})
 }
 
+func TestWorkerPoolPriorityAdmissionFailoverProtectsOldest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewWorkerPool(3)
+		p.SetPolicy(3, nil, func(string) int { return 1 })
+		normal := p.TryReserveLane("c")
+		defer p.ReleaseLane(normal)
+		a, b := p.TryAcquire("a"), p.TryAcquire("b")
+		waiting := [][]string{{"a"}, {"b"}}
+		p.SetPriorityWaiters(waiting, 2)
+		// Both manual requests become feasible before the actor wakes up.
+		// C fails during setup, and either replacement costs one admission.
+		a()
+		b()
+		home := p.BindLaneEndpoint(WithPoolLane(t.Context(), normal), []string{"a", "b"})
+		i, lane := p.TryAdmitPriority(waiting, 2)
+		defer p.ReleaseLane(lane)
+		if home != "b" || i != 0 || lane == nil {
+			t.Fatalf("home=%s admission=%d, want B and the older A", home, i)
+		}
+	})
+}
+
 func TestWorkerPoolPriorityAdmissionBindRespectsOtherHomes(t *testing.T) {
 	for _, kind := range []string{"idle", "pending"} {
 		t.Run(kind, func(t *testing.T) {

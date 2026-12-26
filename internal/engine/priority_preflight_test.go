@@ -32,6 +32,90 @@ func queuedManual(t *testing.T, h *harness, repo, model string) state.PRKey {
 	return key
 }
 
+func TestPriorityAdmissionFailedHandoffKeepsNextPR(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, x, bg := startAdmissionFanout(t, 1, 1, nil, 2)
+		first := queuedManual(t, h, "first", "up/a")
+		h.advance(time.Millisecond)
+		next := queuedManual(t, h, "next", "up/b")
+		// Make the first PR fail the handoff policy check without rescanning
+		// the actor's ready queue before the worker release.
+		h.watcher.mu.Lock()
+		scope := h.watcher.scopes[first.FullName()]
+		scope.Blocked = true
+		h.watcher.scopes[first.FullName()] = scope
+		h.watcher.mu.Unlock()
+		close(bg[0].release)
+		manual := x.next(t, next.Repo)
+		if err := h.engine.Cancel(h.ctx, next); err != nil {
+			t.Fatal(err)
+		}
+		h.waitFinish(manual.attempt.ID)
+		tail := x.next(t, "bg")
+		close(tail.release)
+		h.waitFinish(tail.attempt.ID)
+	})
+}
+
+func TestPriorityPreflightSlowReadsDoNotCycleOnBusyModels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPriorityHarness(t)
+		h.cfg.Concurrency, h.cfg.WorkerConcurrency = 1, 3
+		h.cfg.Providers = []store.ProviderConfig{{Name: "up"}}
+		h.cfg.Models = map[string]store.ModelSettings{"up/a": {MaxConcurrency: 1}, "up/b": {MaxConcurrency: 1}}
+		var reads [3]atomic.Int32
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /repos/o/{repo}/pulls/1", func(w http.ResponseWriter, r *http.Request) {
+			repo := r.PathValue("repo")
+			n := reads[repo[0]-'a'].Add(1)
+			if repo != "c" {
+				select {
+				case <-time.After(6 * time.Second):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			fmt.Fprintf(w, `{"number":1,"state":"open","head":{"sha":"h%d"},"user":{"login":"me"},"base":{"repo":{"full_name":"o/%s"}}}`, n, repo)
+		})
+		h.engine.executor = queueExecutor{h.exec, admissionClient(mux)}
+		h.start()
+		defer h.stop()
+		h.releasePoll()
+		a, b := h.engine.pool.TryAcquire("up/a"), h.engine.pool.TryAcquire("up/b")
+		defer a()
+		defer b()
+		for _, repo := range []string{"a", "b", "c"} {
+			queuedManual(t, h, repo, "up/"+repo)
+			h.advance(time.Millisecond)
+		}
+		// B finishes after A's detail has expired. A and B are both capped.
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		if reads[0].Load() != 1 || reads[1].Load() != 1 || reads[2].Load() != 1 {
+			t.Fatalf("want one read per model, got %d/%d/%d", reads[0].Load(), reads[1].Load(), reads[2].Load())
+		}
+		c := h.awaitStarted()
+		if c.PR.Repo != "c" {
+			t.Fatalf("started %s, want C", c.PR)
+		}
+		h.finishAndWait(c.ID, successResult(c.Head))
+		synctest.Wait()
+		if reads[0].Load() != 1 {
+			t.Fatal("refreshed A while it was still capped")
+		}
+		a()
+		synctest.Wait()
+		time.Sleep(6 * time.Second)
+		first := h.awaitStarted()
+		if first.PR.Repo != "a" || first.Head != "h2" {
+			t.Fatalf("expected refreshed A, got %+v", first)
+		}
+		h.finishAndWait(first.ID, successResult(first.Head))
+	})
+}
+
 func TestPriorityPreflightAgeAtAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
