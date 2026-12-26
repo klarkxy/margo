@@ -111,6 +111,53 @@ func TestOpenAIResponsesIncomplete(t *testing.T) {
 	}
 }
 
+func TestResponsesToolArgumentSnapshots(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w, `{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`)
+		writeSSE(w, `{"type":"response.output_item.added","output_index":3,"item":{"id":"fc_2","type":"function_call","call_id":"call_2","name":"grep"}}`)
+		writeSSE(w, `{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\"path\":"}`)
+		writeSSE(w, `{"type":"response.output_item.done","output_index":3,"item":{"id":"fc_2","type":"function_call","arguments":"{\"pattern\":\"y\"}"}}`)
+		writeSSE(w, `{"type":"response.function_call_arguments.done","output_index":1,"item_id":"fc_1","arguments":"{\"path\":\"x\"}"}`)
+		writeSSE(w, `{"type":"response.output_item.done","output_index":1,"item":{"id":"fc_1","type":"function_call","arguments":"{\"path\":\"x\"}"}}`)
+		writeSSE(w, `{"type":"response.completed"}`)
+	}))
+	defer server.Close()
+	client := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: server.URL, APIKey: "test-key"}}
+	req := Request{Model: "model"}
+	var ends []*ToolCallDelta
+	for _, ev := range collectEvents(t, client, req) {
+		if ev.Kind == EventToolCallEnd {
+			ends = append(ends, ev.ToolCall)
+		}
+	}
+	if len(ends) != 2 || ends[0].Index != 3 || ends[0].Args != `{"pattern":"y"}` || ends[1].Index != 1 || ends[1].Args != `{"path":"x"}` {
+		t.Fatalf("unexpected completed calls: %+v", ends)
+	}
+	got, err := completeOnce(t.Context(), client, req)
+	if err != nil || got.ToolArgs["grep"] != `{"pattern":"y"}` || got.ToolArgs["read_file"] != `{"path":"x"}` {
+		t.Fatalf("probe arguments %+v, %v", got, err)
+	}
+}
+
+func TestResponsesRejectsMismatchedToolItem(t *testing.T) {
+	for _, kind := range []string{"delta", "done"} {
+		t.Run(kind, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"a","type":"function_call","name":"read_file"}}`)
+				writeSSE(w, fmt.Sprintf(`{"type":"response.function_call_arguments.%s","output_index":0,"item_id":"b","arguments":"{}","delta":"{}"}`, kind))
+				writeSSE(w, `{"type":"response.completed"}`)
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: server.URL, APIKey: "test-key"}}
+			if _, err := completeOnce(t.Context(), client, Request{Model: "model"}); err == nil || !strings.Contains(err.Error(), "mismatched function call") {
+				t.Fatalf("mismatched tool event: %v", err)
+			}
+		})
+	}
+}
+
 func TestOpenAIResponsesStreamErrorTypedRetryability(t *testing.T) {
 	cases := []struct {
 		name      string

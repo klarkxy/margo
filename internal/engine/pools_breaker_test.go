@@ -291,6 +291,38 @@ func TestIncompleteDraftDoesNotResetEndpointBreaker(t *testing.T) {
 	}
 }
 
+func TestPartialDraftPreservesEndpointLimits(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Model = "p1/home"
+	h.watcher.results = []watch.Result{{
+		Me: "me", Outcome: &watch.PollOutcome{},
+		Repos: []watch.RepoPulls{{Repo: "o/r", Owner: "o", RepoName: "r", Pulls: []gh.Pull{openPull(1, "me", "h1")}}},
+	}}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	att := h.awaitStarted()
+	partial := draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head)
+	partial.IncompleteDirections = []string{"2. edge"}
+	view := h.finishAndWait(att.ID, ExecResult{Model: "p1/home", Draft: partial, endpointLimits: map[string]error{
+		"p1/home": &llm.HTTPError{StatusCode: 401},
+		"p2/peer": &llm.HTTPError{StatusCode: 429, Body: "credits exhausted"},
+	}})
+	if view.Outcome != state.OutcomeSucceeded || view.DraftID == "" {
+		t.Fatalf("partial draft was lost: %+v", view)
+	}
+	if h.engine.IsEndpointHealthy("p1/home") || h.engine.IsEndpointHealthy("p2/peer") || !h.engine.IsEndpointHealthy("p3/other") {
+		t.Fatal("cooldowns did not isolate failed endpoints")
+	}
+	h.advance(policy.DefaultAuthCooldown + time.Second)
+	if !h.engine.IsEndpointHealthy("p1/home") || h.engine.IsEndpointHealthy("p2/peer") {
+		t.Fatal("billing and authentication cooldowns should expire independently")
+	}
+}
+
 func TestPoolImmediate429CooldownMarksEndpointUnhealthy(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.Concurrency = 1
@@ -341,6 +373,17 @@ func TestPoolImmediate429CooldownMarksEndpointUnhealthy(t *testing.T) {
 	h.advance(policy.DefaultRateLimitCooldown)
 	if !h.engine.IsEndpointHealthy("p1/kimi") {
 		t.Fatal("p1/kimi should recover after 429 cooldown")
+	}
+
+	h.engine.RecordEndpointFailure("p1/kimi", &llm.HTTPError{StatusCode: http.StatusUnauthorized})
+	h.engine.RecordEndpointFailure("p2/deepseek", &llm.HTTPError{StatusCode: http.StatusBadRequest})
+	h.barrier()
+	if h.engine.IsEndpointHealthy("p1/kimi") || !h.engine.IsEndpointHealthy("p2/deepseek") {
+		t.Fatal("only the endpoint that rejected authentication should be cooling down")
+	}
+	h.advance(policy.DefaultAuthCooldown)
+	if !h.engine.IsEndpointHealthy("p1/kimi") {
+		t.Fatal("primary should become eligible for a fresh login after the auth cooldown")
 	}
 }
 

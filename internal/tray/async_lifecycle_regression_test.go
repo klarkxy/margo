@@ -134,6 +134,48 @@ func (c *asyncLifecycleClient) DraftPreview(ctx context.Context, id string, drop
 	return store.Draft{ID: id}, "preview", nil
 }
 
+func TestPassiveModelListPreservesErrorsAndRecoversAfterOffline(t *testing.T) {
+	f := &fakeClient{
+		providerModelsErr: map[string]error{"gateway": api.ErrNotRunning},
+		providerModels:    map[string][]llm.ProviderModel{"gateway": {{ID: "available"}}},
+	}
+	c := &countingClient{fakeClient: f}
+	m := NewModel(c)
+	pending := errors.New("previous action failed")
+	m.actionErr = pending
+	done := make(chan struct{}, 4)
+	m.Redraw = func() { done <- struct{}{} }
+	load := func() {
+		t.Helper()
+		m.ensureProviderModels("gateway", false)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("model list did not complete")
+		}
+	}
+	load()
+	if _, err, loading := m.providerModelsSnapshot("gateway"); loading || !errors.Is(err, api.ErrNotRunning) {
+		t.Fatalf("offline lookup: loading=%v err=%v", loading, err)
+	}
+	m.mu.Lock()
+	got := m.actionErr
+	m.mu.Unlock()
+	if got != pending || c.metricsCalls.Load() != 0 || c.configCalls.Load() != 0 {
+		t.Fatalf("passive list changed action error or polled the service: error=%v metrics=%d config=%d", got, c.metricsCalls.Load(), c.configCalls.Load())
+	}
+	f.mu.Lock()
+	delete(f.providerModelsErr, "gateway")
+	f.mu.Unlock()
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	load()
+	if models, err, loading := m.providerModelsSnapshot("gateway"); err != nil || loading || len(models) != 1 || models[0].ID != "available" {
+		t.Fatalf("model list did not recover: %v, %v, loading=%v", models, err, loading)
+	}
+}
+
 func TestEnsureProviderModelsIgnoresStaleResponse(t *testing.T) {
 	c := &asyncLifecycleClient{
 		firstStarted:  make(chan struct{}),
@@ -159,7 +201,7 @@ func TestEnsureProviderModelsIgnoresStaleResponse(t *testing.T) {
 
 	close(c.releaseFirst)
 	<-c.firstReturned
-	// Wait for the stale goroutine to finish its Redraw call as well.
+	// Only the current generation should request a redraw.
 	<-redraws
 
 	models, err, loading := m.providerModelsSnapshot("openai")

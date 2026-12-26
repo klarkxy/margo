@@ -134,6 +134,21 @@ func TestInvalidLegacySelectionNoticeAndOneClickFix(t *testing.T) {
 	waitPhaseB(t, func() bool { return f.cfgSnapshot().Model == fixed })
 }
 
+func openPhaseBDiagnostics(t *testing.T, m *Model, provider string) *ui.Tester {
+	t.Helper()
+	m.SetConfigSubPage(ConfigSubModel)
+	// Connection errors expand the gateway editor above this button. Wait
+	// for its final bounds before sending a coordinate-based click.
+	m.ensureProviderStatuses()
+	waitPhaseB(t, m.providerStatusReady)
+	view := ui.NewTester(m.View, 1180, 1100)
+	clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
+	if !m.IsExpanded("model-diagnostics:" + provider) {
+		t.Fatal("diagnostics did not open")
+	}
+	return view
+}
+
 func TestProbeProviderRendersResults(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
@@ -150,9 +165,7 @@ func TestProbeProviderRendersResults(t *testing.T) {
 		t.Fatalf("probe calls %#v", f.probeCallsSnapshot())
 	}
 	f.providerModels = map[string][]llm.ProviderModel{"magpie": {{ID: "model-a"}}}
-	m.SetConfigSubPage(ConfigSubModel)
-	view := ui.NewTester(m.View, 1180, 1100)
-	clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
+	view := openPhaseBDiagnostics(t, m, "magpie")
 	waitPhaseB(t, func() bool {
 		models, _, loading := m.providerModelsSnapshot("magpie")
 		return !loading && len(models) == 1
@@ -333,9 +346,7 @@ func TestModelSettingsMasterDetailFriendlyNotFoundAndNoDuplicateLabel(t *testing
 	cfg.Providers = []store.ProviderConfig{{Name: "magpie", BaseURL: "http://127.0.0.1:3425/v1"}}
 	m, f := phaseBFixture(t, cfg)
 	f.providerModelsErr = map[string]error{"magpie": errors.New("Not Found")}
-	m.SetConfigSubPage(ConfigSubModel)
-	view := ui.NewTester(m.View, 1180, 1100)
-	clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
+	view := openPhaseBDiagnostics(t, m, "magpie")
 	waitPhaseB(t, func() bool {
 		_, err, loading := m.providerModelsSnapshot("magpie")
 		return !loading && err != nil
@@ -374,9 +385,7 @@ func TestModelSettingsProbeDetailsFoldedUntilExpanded(t *testing.T) {
 		results, _, _, running := m.probeSnapshot("magpie", "model-a")
 		return !running && len(results) == 2
 	})
-	m.SetConfigSubPage(ConfigSubModel)
-	view := ui.NewTester(m.View, 1180, 1100)
-	clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
+	view := openPhaseBDiagnostics(t, m, "magpie")
 	waitPhaseB(t, func() bool {
 		models, _, loading := m.providerModelsSnapshot("magpie")
 		return !loading && len(models) == 1
@@ -422,12 +431,10 @@ func TestProbeUnmatchedFixedProtocolShowsNotProbed(t *testing.T) {
 		},
 	}
 	m.mu.Unlock()
-	m.SetConfigSubPage(ConfigSubModel)
-	view := ui.NewTester(m.View, 1180, 1100)
-	clickAccessByName(t, view, m.Text("providerTestDiagnostics"))
+	view := openPhaseBDiagnostics(t, m, "openai")
 	waitPhaseB(t, func() bool {
-		_, _, loading := m.providerModelsSnapshot("openai")
-		return !loading
+		models, _, loading := m.providerModelsSnapshot("openai")
+		return !loading && len(models) == 1
 	})
 	view.Frame()
 	if !view.HasText(m.Text("probeNone")) {

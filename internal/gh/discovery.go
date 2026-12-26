@@ -73,6 +73,10 @@ func ReadErrorCode(err error) string {
 		return "timeout"
 	case errors.Is(err, ErrResponseTooLarge):
 		return "response_too_large"
+	case errors.Is(err, errReplyLink):
+		return "invalid_reply_link"
+	case errors.Is(err, errReplyPage):
+		return "invalid_reply_page"
 	case errors.As(err, &api):
 		if api.RateLimited {
 			return "rate_limited"

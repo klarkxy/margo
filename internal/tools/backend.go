@@ -351,6 +351,7 @@ var (
 // committed reviews at baseSHA..headSHA inside gitDir.
 func NewGitTreeBackend(gitDir, baseSHA, headSHA string, sensitive []string) codefs.Backend {
 	env := Env{
+		trees:          newTreeCache(),
 		RepoDir:        gitDir,
 		MainDir:        gitDir,
 		Base:           baseSHA,
@@ -381,11 +382,7 @@ func (b *gitTreeBackend) withSensitive(paths []string) codefs.Backend {
 	if slices.Equal(b.env.SensitivePaths, paths) {
 		return b
 	}
-	env := b.env
-	env.SensitivePaths = slices.Clone(paths)
-	env.sensitive = nil
-	env = env.withSensitivePaths()
-	return &gitTreeBackend{env: env, headSHA: b.headSHA}
+	return NewGitTreeBackend(b.env.RepoDir, b.env.Base, b.headSHA, paths)
 }
 
 func (b *gitTreeBackend) getPreloadedBase(rel string) (FileBlob, bool) {
@@ -482,17 +479,7 @@ func (b *gitTreeBackend) FindFiles(ctx context.Context, glob string) ([]string, 
 	if b.headSHA == "" {
 		return nil, fmt.Errorf("no head revision is available")
 	}
-	blobs, err := b.env.treeBlobs(ctx, b.headSHA, true)
-	if err != nil {
-		return nil, err
-	}
-	var files []string
-	for _, blob := range blobs {
-		if matchGlobSegments(glob, blob.path) {
-			files = append(files, blob.path)
-		}
-	}
-	return files, nil
+	return findGitTreeFiles(ctx, b.env, b.headSHA, glob)
 }
 
 func (b *gitTreeBackend) FindBaseFiles(ctx context.Context, glob string) ([]string, error) {

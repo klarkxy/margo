@@ -174,7 +174,9 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 	}
 	nextHealthyCandidate := func(after int) int {
 		for j := after + 1; j < len(candidates); j++ {
-			if !isFailed(candidates[j]) {
+			// The ordered list retains degraded members for manual attempts.
+			// Recheck their breaker before offering a failover or retry.
+			if !isFailed(candidates[j]) && (opts.IsEndpointHealthy == nil || opts.IsEndpointHealthy(candidates[j])) {
 				return j
 			}
 		}

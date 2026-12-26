@@ -25,6 +25,52 @@ func collectEvents(t *testing.T, client *Client, req Request) []Event {
 	return events
 }
 
+func TestChatToolIdentityCanArriveInSeparateDeltas(t *testing.T) {
+	for _, end := range []string{"finish", "done"} {
+		t.Run(end, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":2,"type":"function"},{"index":0,"id":"x","function":{"arguments":"{"}},{"index":1,"function":{"name":"grep"}}]}}]}`)
+				writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"y","function":{"arguments":"{}"}},{"index":0,"function":{"name":"read_file","arguments":"}"}}]}}]}`)
+				writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"y","function":{"name":"grep"}}]}}]}`)
+				if end == "finish" {
+					writeSSE(w, `{"choices":[{"finish_reason":"tool_calls"}]}`)
+				}
+				writeSSE(w, "[DONE]")
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: server.URL, APIKey: "test-key"}, IdleTimeout: time.Second}
+			starts := map[int]ToolCallDelta{}
+			args := map[int]string{}
+			ends := map[int]int{}
+			for _, ev := range collectEvents(t, client, Request{Model: "model"}) {
+				call := ev.ToolCall
+				switch ev.Kind {
+				case EventToolCallStart:
+					if call.Index != len(starts) {
+						t.Fatalf("expected first-seen order, received call %d after %d starts", call.Index, len(starts))
+					}
+					if _, seen := starts[call.Index]; seen {
+						t.Fatal("duplicate call start")
+					}
+					starts[call.Index] = *call
+				case EventToolCallArgsDelta:
+					if _, seen := starts[call.Index]; !seen {
+						t.Fatal("argument before call start")
+					}
+					args[call.Index] += call.Args
+				case EventToolCallEnd:
+					ends[call.Index]++
+				}
+			}
+			if len(starts) != 2 || starts[0].Name != "read_file" || starts[0].ID != "x" || starts[1].Name != "grep" || starts[1].ID != "y" ||
+				args[0] != "{}" || args[1] != "{}" || ends[0] != 1 || ends[1] != 1 {
+				t.Fatalf("lost or repeated tool fragments: %+v args=%v ends=%v", starts, args, ends)
+			}
+		})
+	}
+}
+
 func TestOpenAIChatRequestAndStream(t *testing.T) {
 	var body map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -105,6 +151,80 @@ func writeSSE(w http.ResponseWriter, data string) {
 	_, _ = w.Write([]byte("data: " + data + "\n\n"))
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
+	}
+}
+
+func TestChatStreamReportsGatewayErrorsBeforeDone(t *testing.T) {
+	const key = "synthetic-provider-secret"
+	for _, tc := range []struct {
+		name, event, payload, code string
+		retry                      bool
+	}{
+		{"overloaded", "", `{"error":{"type":"overloaded_error","code":503,"message":"` + key + ` busy"}}`, "503", true},
+		{"bad request", "", `{"error":{"type":"invalid_request_error","code":"bad_request","message":"request rejected"}}`, "bad_request", false},
+		{"explicit event", "error", `{"type":"server_error","code":"timeout","message":"timed out"}`, "timeout", true},
+		{"string", "", `{"error":"` + key + ` unavailable"}`, "", false},
+		{"non-json", "error", key, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"error":null,"choices":[{"delta":{"content":"partial"}}]}`)
+				if tc.event != "" {
+					fmt.Fprintf(w, "event: %s\n", tc.event)
+				}
+				writeSSE(w, tc.payload)
+				writeSSE(w, "[DONE]")
+			}))
+			defer srv.Close()
+			client := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: key}}
+			var got error
+			var content string
+			for ev, err := range client.Stream(t.Context(), Request{Model: "model"}) {
+				if err != nil {
+					got = err
+					continue
+				}
+				if ev.Kind == EventDone {
+					t.Fatal("upstream error accepted as a completed answer")
+				}
+				content += ev.Text
+			}
+			var se *StreamError
+			if !errors.As(got, &se) || content != "partial" || se.Code != tc.code || IsTransientError(got) != tc.retry {
+				t.Fatalf("content=%q, error=%+v", content, got)
+			}
+			if strings.Contains(se.Error()+se.Type+se.Code, key) {
+				t.Fatal("stream error leaked the provider key")
+			}
+		})
+	}
+}
+
+func TestChatGatewayPromptCacheCounters(t *testing.T) {
+	for _, tc := range []struct {
+		name, counters string
+		hit, miss      int
+	}{
+		{"native", `"prompt_cache_hit_tokens":768,"prompt_cache_miss_tokens":32`, 768, 32},
+		{"total", `"prompt_tokens":800,"prompt_cache_hit_tokens":768`, 768, 32},
+		{"both", `"prompt_tokens":800,"prompt_tokens_details":{"cached_tokens":750},"prompt_cache_hit_tokens":768,"prompt_cache_miss_tokens":32`, 750, 50},
+		{"explicit zero", `"prompt_tokens":800,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":768`, 0, 800},
+		{"impossible", `"prompt_tokens":800,"prompt_cache_hit_tokens":900`, 800, 0},
+		{"negative", `"prompt_tokens":800,"prompt_cache_hit_tokens":-100`, 0, 800},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeSSE(w, `{"usage":{`+tc.counters+`,"completion_tokens":20}}`)
+				writeSSE(w, "[DONE]")
+			}))
+			defer srv.Close()
+			client := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}}
+			events := collectEvents(t, client, Request{Model: "model"})
+			if len(events) != 2 || events[0].Usage == nil || *events[0].Usage != (Usage{CacheRead: tc.hit, UncachedInput: tc.miss, Output: 20}) {
+				t.Fatalf("events = %+v", events)
+			}
+		})
 	}
 }
 

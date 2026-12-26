@@ -340,9 +340,19 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		endpoint = e.targetSelectionForPR(pr)
 	}
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
+	breakerChanged := false
 	if outcome == state.OutcomeSucceeded {
-		if result.Draft == nil || !result.Draft.IsIncomplete() {
+		if result.endpointLimits[endpoint] == nil && (result.Draft == nil || !result.Draft.IsIncomplete()) {
 			e.breakers.Record(endpoint, "", now)
+		}
+		// Keep partial work even when a peer or optional filter hit a
+		// provider limit. Only cool down the endpoint that rejected it.
+		for name, cause := range result.endpointLimits {
+			before := e.breakers.OpenUntil(name, now)
+			e.breakers.RecordError(name, cause, policy.ClassifyError(cause), now)
+			if !e.breakers.OpenUntil(name, now).Equal(before) {
+				breakerChanged = true
+			}
 		}
 	} else if outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut {
 		failures := review.EndpointFailures(result.Err, endpoint)
@@ -352,7 +362,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			e.breakers.RecordError(endpoint, result.Err, errClass, now)
 		}
 	}
-	breakerChanged := !e.breakers.OpenUntil(endpoint, now).Equal(prevBreaker)
+	breakerChanged = breakerChanged || !e.breakers.OpenUntil(endpoint, now).Equal(prevBreaker)
 
 	if view.login == "" && finishLogin != "" {
 		view.login = finishLogin

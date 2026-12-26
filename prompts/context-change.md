@@ -8,4 +8,4 @@
 
 ## Diff
 
-{{DIFF}}{{KNOWN_FINDINGS}}
+{{DIFF}}{{REVISION}}{{KNOWN_FINDINGS}}

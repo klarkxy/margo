@@ -526,18 +526,30 @@ func (m *Model) ensureProviderModels(name string, refresh bool) {
 	m.providerModelRequested[name] = true
 	m.providerModelLoading[name] = true
 	m.providerModelErrs[name] = nil
+	wasOnline := m.online
 	m.mu.Unlock()
-	m.Run(func(ctx context.Context) error {
-		models, err := m.client.ProviderModels(ctx, name, refresh)
+	// Listing models is a read. The local API client already bounds this
+	// request. Run would clear the last action error and poll the whole
+	// workbench again for each provider displayed.
+	go func() {
+		models, err := m.client.ProviderModels(context.Background(), name, refresh)
 		m.mu.Lock()
-		if m.providerModelGen[name] == gen {
-			delete(m.providerModelLoading, name)
-			m.providerModelCache[name] = models
-			m.providerModelErrs[name] = err
+		if m.providerModelGen[name] != gen {
+			m.mu.Unlock()
+			return
+		}
+		delete(m.providerModelLoading, name)
+		m.providerModelCache[name] = models
+		m.providerModelErrs[name] = err
+		if !wasOnline && m.online && errors.Is(err, api.ErrNotRunning) {
+			// The service came back while this request was in flight.
+			delete(m.providerModelRequested, name)
 		}
 		m.mu.Unlock()
-		return err
-	})
+		if m.Redraw != nil {
+			m.Redraw()
+		}
+	}()
 }
 
 func (m *Model) probeModel(provider, modelID string) {

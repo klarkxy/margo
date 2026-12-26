@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,6 +15,17 @@ func TestAnthropicMessageStartNestedAndFlatUsage(t *testing.T) {
 		events []string
 		want   Usage
 	}{
+		{
+			name: "multiple cumulative snapshots include output and reasoning",
+			events: []string{
+				`{"type":"message_start","message":{"usage":{"input_tokens":15,"output_tokens":1}}}`,
+				`{"type":"message_delta","usage":{"output_tokens":20,"output_tokens_details":{"thinking_tokens":3}}}`,
+				`{"type":"message_delta","usage":{"output_tokens":20,"output_tokens_details":{"thinking_tokens":3}}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":25,"output_tokens_details":{"thinking_tokens":4}}}`,
+				`{"type":"message_stop"}`,
+			},
+			want: Usage{UncachedInput: 15, Output: 25, Reasoning: 4},
+		},
 		{
 			name: "standard nested message.usage",
 			events: []string{
@@ -89,6 +101,80 @@ func TestAnthropicMessageStartNestedAndFlatUsage(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("usage = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestChatUsageCountsEachRequestOnce(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSE(w, `{"choices":[{"delta":{"content":"ok"}}],"usage":{"prompt_tokens":50,"completion_tokens":2}}`)
+		writeSSE(w, `{"usage":{"prompt_tokens":50,"prompt_cache_hit_tokens":40,"completion_tokens":6}}`)
+		writeSSE(w, `{"usage":{"prompt_tokens":50,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens":6}}`)
+		writeSSE(w, `{"usage":{"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":3}}}`)
+		writeSSE(w, `{"usage":{"prompt_tokens":50,"completion_tokens":8}}`)
+		writeSSE(w, "[DONE]")
+	}))
+	defer server.Close()
+	client := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: server.URL}}
+	for range 2 {
+		var got Usage
+		for _, ev := range collectEvents(t, client, Request{Model: "m"}) {
+			if ev.Kind == EventUsage {
+				got.Add(*ev.Usage)
+				if got.UncachedInput < 0 || got.UncachedInput+got.CacheRead != 50 {
+					t.Fatalf("invalid intermediate totals: %+v", got)
+				}
+			}
+		}
+		if want := (Usage{UncachedInput: 10, CacheRead: 40, Output: 8, Reasoning: 3}); got != want {
+			t.Fatalf("usage=%+v, want %+v", got, want)
+		}
+	}
+}
+
+func TestFailedStreamReportsUsageBeforeError(t *testing.T) {
+	for _, tc := range []struct {
+		protocol string
+		prelude  string
+		payload  string
+		status   int
+		quota    bool
+	}{
+		{ProtocolOpenAIChat, "data: {\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":1}}\n\nevent: error\n", `{"error":{"type":"rate_limit_error","code":"insufficient_quota"},"usage":{"prompt_tokens":50,"prompt_cache_hit_tokens":40,"completion_tokens":6}}`, 429, true},
+		{ProtocolOpenAIResponses, "", `{"type":"response.failed","response":{"error":{"code":"invalid_api_key"},"usage":{"input_tokens":50,"input_tokens_details":{"cached_tokens":40},"output_tokens":6}}}`, 401, false},
+		{ProtocolAnthropic, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":40,\"output_tokens\":1}}}\n\n", `{"type":"error","error":{"type":"authentication_error","message":"invalid key"},"usage":{"input_tokens":10,"output_tokens":6}}`, 401, false},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(tc.prelude))
+				writeSSE(w, tc.payload)
+				writeSSE(w, "[DONE]")
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Name: "test", Protocol: tc.protocol, BaseURL: server.URL}, IdleTimeout: time.Second}
+			var got Usage
+			var fail error
+			for ev, err := range client.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "x")}}) {
+				if fail != nil {
+					t.Fatal("stream continued after error")
+				}
+				if err != nil {
+					fail = err
+					continue
+				}
+				if ev.Kind != EventUsage || ev.Usage == nil {
+					t.Fatalf("unexpected event %+v", ev)
+				}
+				got.Add(*ev.Usage)
+			}
+			if want := (Usage{UncachedInput: 10, CacheRead: 40, Output: 6}); got != want {
+				t.Fatalf("usage=%+v, want %+v", got, want)
+			}
+			var status *HTTPError
+			if !errors.As(fail, &status) || status.StatusCode != tc.status || status.IsQuotaExhausted() != tc.quota || !IsFailoverEligibleError(fail) || IsTransientError(fail) {
+				t.Fatalf("signal=%v, status=%+v", fail, status)
 			}
 		})
 	}

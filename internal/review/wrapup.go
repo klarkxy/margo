@@ -19,6 +19,11 @@ const (
 	defaultSoftBudgetWrapUpMessage = "The review is approaching its output-token budget. Finish your current verification and return your final JSON findings now; avoid starting broad new searches."
 	defaultSoftTimeWrapUpMessage   = "The review is approaching its time budget. Finish your current verification and return your final JSON findings now; avoid starting broad new searches."
 	defaultSoftTurnWrapUpMessage   = "You have used most of your turn budget for this direction. Finish your current verification and return your final JSON findings soon; avoid starting broad new searches."
+
+	// Leave room for the survey answer, planner, reviewers and final checks.
+	// The survey can still investigate an outstanding material question.
+	surveyTimeFraction = 0.25
+	surveyTimeMessage  = "The survey has used a quarter of the review time. Summarize the facts and open questions now, with paths and line numbers. Use another tool only if a key fact is missing. Leave the remaining checks to the reviewers."
 )
 
 type peerWrapUpConfig struct {

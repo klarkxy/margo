@@ -21,7 +21,20 @@ type gitError struct {
 
 func (e *gitError) Error() string { return e.Output }
 
+// Only a real exit status 1 means "no matches" to git grep. A process
+// that never started or was killed must not populate the search cache.
+func gitExitCode(err error) int {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
 func (env Env) git(ctx context.Context, dir string, args ...string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	cmd, err := gitx.Command(ctx, dir, args...)
 	if err != nil {
 		return "", err
@@ -37,16 +50,17 @@ func (env Env) git(ctx context.Context, dir string, args ...string) (string, err
 	err = perf.Run(ctx, cmd)
 	out := stdout.String()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = strings.TrimSpace(out)
 		}
-		code := 1
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			code = exitErr.ExitCode()
+		if msg == "" {
+			msg = err.Error()
 		}
-		return out, &gitError{ExitCode: code, Output: env.sanitize(msg)}
+		return out, &gitError{ExitCode: gitExitCode(err), Output: env.sanitize(msg)}
 	}
 	return out, nil
 }
@@ -95,9 +109,20 @@ func splitLines(text string) []string {
 	if text == "" {
 		return nil
 	}
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = strings.TrimSuffix(text, "\n")
-	return strings.Split(text, "\n")
+	// Keep views into the original blob even for CRLF. A final bare CR
+	// without a newline is part of the last line.
+	text, terminated := strings.CutSuffix(text, "\n")
+	lines := strings.Split(text, "\n")
+	if strings.Contains(text, "\r") {
+		n := len(lines)
+		if !terminated {
+			n--
+		}
+		for i := range n {
+			lines[i] = strings.TrimSuffix(lines[i], "\r")
+		}
+	}
+	return lines
 }
 
 func trimIncompleteUTF8(s string, end int) int {

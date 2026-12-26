@@ -421,12 +421,8 @@ func runRecheckWithCheckpoint(
 			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, ExecutionFailed: err != nil, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
 		}
 		if err != nil {
-			text := llm.SanitizeErrorText(err.Error())
-			out.failure = &Failure{Agent: "recheck", Error: text}
-			report.Failed = true
-			report.Stats.Failed = true
-			markTimeoutStop(&report, err)
-			report.Error = text
+			report.fail(err)
+			out.failure = &Failure{Agent: "recheck", Error: report.Error}
 		}
 		out.report = report
 	}
@@ -484,6 +480,7 @@ func runRecheckWithCheckpoint(
 		MaxTurns:        60,
 		ContextWindow:   slot.ContextWindow,
 		IdleTimeout:     slot.IdleTimeout,
+		CanFailover:     opts.FailoverIncomplete,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),

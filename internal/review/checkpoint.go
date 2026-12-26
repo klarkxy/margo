@@ -127,14 +127,14 @@ func (s *CheckpointStore) Load(key string) (*Checkpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	var cp Checkpoint
-	if err := json.Unmarshal(data, &cp); err != nil {
+	var record checkpointRecord
+	if err := json.Unmarshal(data, &record); err != nil {
 		return nil, nil
 	}
-	if cp.Version != checkpointFormatVersion || cp.Key != key {
+	if record.Version != checkpointFormatVersion || record.Key != key || !record.restoreHistories() {
 		return nil, nil
 	}
-	return &cp, nil
+	return &record.Checkpoint, nil
 }
 
 func (s *CheckpointStore) Save(cp *Checkpoint) error {
@@ -152,7 +152,7 @@ func (s *CheckpointStore) save(ctx context.Context, cp *Checkpoint) error {
 		return err
 	}
 	_ = os.Chmod(s.dir, 0o700)
-	data, err := json.Marshal(cp)
+	data, err := marshalCheckpoint(cp)
 	if err != nil {
 		return err
 	}

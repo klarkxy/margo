@@ -25,7 +25,8 @@ type completion struct {
 
 func completeOnce(ctx context.Context, c *Client, req Request) (completion, error) {
 	out := completion{ToolArgs: map[string]string{}}
-	toolArgs := map[string]string{}
+	var text strings.Builder
+	toolArgs := map[int][]byte{}
 	toolNames := map[int]string{}
 	var streamErr error
 	for ev, err := range c.Stream(ctx, req) {
@@ -35,28 +36,31 @@ func completeOnce(ctx context.Context, c *Client, req Request) (completion, erro
 		}
 		switch ev.Kind {
 		case EventTextDelta:
-			out.Text += ev.Text
+			text.WriteString(ev.Text)
+			out.Text = text.String()
 		case EventToolCallStart:
 			if ev.ToolCall != nil {
 				toolNames[ev.ToolCall.Index] = ev.ToolCall.Name
 			}
-		case EventToolCallArgsDelta:
-			if ev.ToolCall != nil {
-				key := fmt.Sprintf("%d", ev.ToolCall.Index)
-				toolArgs[key] += ev.ToolCall.Args
+		case EventToolCallArgsDelta, EventToolCallEnd:
+			if call := ev.ToolCall; call != nil && call.Args != "" {
+				args := toolArgs[call.Index]
+				if ev.Kind == EventToolCallEnd {
+					args = args[:0]
+				}
+				toolArgs[call.Index] = append(args, call.Args...)
 			}
 		case EventUsage:
 			if ev.Usage != nil {
 				out.Usage.Add(*ev.Usage)
 			}
 		case EventDone:
-			for key, args := range toolArgs {
-				idx, _ := strconv.Atoi(key)
+			for idx, args := range toolArgs {
 				name := toolNames[idx]
 				if name == "" {
-					name = key
+					name = strconv.Itoa(idx)
 				}
-				out.ToolArgs[name] = args
+				out.ToolArgs[name] = string(args)
 			}
 			return out, nil
 		}

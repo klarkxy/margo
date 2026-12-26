@@ -197,7 +197,17 @@ func (c *Client) newRequest(ctx context.Context, protocol string, payload any, s
 	return req, nil
 }
 
-func (c *Client) post(ctx context.Context, protocol string, payload any, sessionID string) (*http.Response, error) {
+type streamBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *streamBody) Close() error {
+	defer b.cancel()
+	return b.ReadCloser.Close()
+}
+
+func (c *Client) post(ctx context.Context, protocol string, payload any, sessionID string, idle time.Duration) (*http.Response, error) {
 	req, err := c.newRequest(ctx, protocol, payload, sessionID)
 	if err != nil {
 		return nil, err
@@ -208,21 +218,46 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 			return nil, fmt.Errorf("provider %q: %w", c.Provider.Name, err)
 		}
 	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
+	// The SSE reader cannot detect silence before the first response
+	// headers. Stop this timer at handoff so active streams have no fixed
+	// lifetime beyond their caller's deadline.
+	sendCtx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(idle, cancel)
+	resp, err := httpClient.Do(req.WithContext(sendCtx))
+	expired := !timer.Stop()
+	if err != nil || expired {
+		cancel()
+		if err == nil {
+			resp.Body.Close()
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if expired {
+			return nil, &StreamIdleError{Idle: idle, BeforeHeaders: true}
+		}
 		if isTransientTransportError(err) {
 			return nil, &TransportError{Err: err}
 		}
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// A stalled error body must not conceal an explicit rejection or
+		// move a Retry-After deadline forward by the time spent reading it.
+		received := time.Now()
+		defer cancel()
 		defer resp.Body.Close()
+		bodyTimer := time.AfterFunc(idle, cancel)
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		bodyTimer.Stop()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		e := &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBodyWithSecrets(string(b), apiKey(c.Provider))}
-		if resp.StatusCode == http.StatusTooManyRequests {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusPaymentRequired {
 			e.quotaExhausted = isQuotaExhaustedBody(string(b))
 		}
-		setRetryAfter(e, resp.Header, time.Now())
+		setRetryAfter(e, resp.Header, received)
 		if resp.StatusCode == 400 || resp.StatusCode == 422 {
 			lowerBody := strings.ToLower(e.Body)
 			switch protocol {
@@ -241,6 +276,7 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 		}
 		return nil, e
 	}
+	resp.Body = &streamBody{ReadCloser: resp.Body, cancel: cancel}
 	return resp, nil
 }
 
@@ -248,7 +284,11 @@ func setRetryAfter(e *HTTPError, header http.Header, now time.Time) {
 	if e == nil || !e.Retryable() {
 		return
 	}
-	if d := parseRetryAfter(header, now); d > 0 {
+	d := parseRetryAfter(header, now)
+	if d == 0 && e.StatusCode == http.StatusTooManyRequests {
+		d = usageResetDelay(e.Body, now)
+	}
+	if d > 0 {
 		e.RetryAfter = d
 		e.RetryAfterAt = now.Add(d)
 	}

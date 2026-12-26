@@ -109,6 +109,14 @@ func TestRetryDelayForRateLimitsAndJitter(t *testing.T) {
 	if d, ok := retryDelayFor(&llm.HTTPError{StatusCode: http.StatusTooManyRequests}, 3); !ok || d != 20*time.Second {
 		t.Fatalf("429 default attempt 3 = %v, %v, want 20s", d, ok)
 	}
+	window := &llm.HTTPError{StatusCode: http.StatusTooManyRequests, Body: "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends."}
+	if d, ok := retryDelayFor(window, 1); ok || d != 0 || !llm.IsFailoverEligibleError(window) {
+		t.Fatalf("long usage window should fail over without in-turn retries, got %v, %v", d, ok)
+	}
+	window.RetryAfter = 8 * time.Second
+	if d, ok := retryDelayFor(window, 1); !ok || d != 8*time.Second {
+		t.Fatalf("explicit retry delay should win, got %v, %v", d, ok)
+	}
 	if d, ok := retryDelayFor(&llm.HTTPError{StatusCode: http.StatusServiceUnavailable}, 2); !ok || d != 4*time.Second {
 		t.Fatalf("503 attempt 2 = %v, %v, want 4s", d, ok)
 	}
@@ -146,7 +154,7 @@ func TestCallWithRetriesShortCircuitsLongRetryAfterAndHonorsShortRetryAfter(t *t
 				},
 			},
 		}
-		_, _, err := callWithRetries(context.Background(), streamer, llm.Request{Model: "m1"}, nil, nil, nil)
+		_, _, err := callWithRetries(context.Background(), streamer, llm.Request{Model: "m1"}, streamOptions{})
 		var httpErr *llm.HTTPError
 		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusTooManyRequests {
 			t.Fatalf("err = %v, want 429 HTTPError", err)
@@ -171,12 +179,12 @@ func TestCallWithRetriesShortCircuitsLongRetryAfterAndHonorsShortRetryAfter(t *t
 			},
 		}
 		start := time.Now()
-		events, _, err := callWithRetries(context.Background(), streamer, llm.Request{Model: "m1"}, nil, nil, nil)
+		reply, _, err := callWithRetries(context.Background(), streamer, llm.Request{Model: "m1"}, streamOptions{})
 		if err != nil {
 			t.Fatalf("callWithRetries failed: %v", err)
 		}
-		if streamer.calls != 2 || len(events) == 0 {
-			t.Fatalf("calls=%d events=%d, want 2 attempts and non-empty events", streamer.calls, len(events))
+		if streamer.calls != 2 || assistantText(reply.message) != "ok" {
+			t.Fatalf("calls=%d reply=%+v, want 2 attempts and the successful reply", streamer.calls, reply.message)
 		}
 		if elapsed := time.Since(start); elapsed < 10*time.Millisecond {
 			t.Fatalf("elapsed = %v, expected Retry-After wait", elapsed)

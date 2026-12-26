@@ -9,7 +9,9 @@ import (
 func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, done func() bool, handle func(sseMessage, func(Event, error) bool) bool) func(func(Event, error) bool) {
 	return func(yield func(Event, error) bool) {
 		defer resp.Body.Close()
-		ch := sseMessages(resp.Body)
+		stop := make(chan struct{})
+		defer close(stop)
+		ch := sseMessages(resp.Body, stop)
 		timer := time.NewTimer(idle)
 		defer timer.Stop()
 		for {
@@ -41,7 +43,9 @@ func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, do
 					yield(Event{}, &StreamClosedError{Err: r.Err})
 					return
 				}
-				if !handle(r.Message, yield) {
+				// A proxy may leave the connection open after the terminal
+				// event. Do not report a second, spurious EOF or idle error.
+				if !handle(r.Message, yield) || done() {
 					return
 				}
 			}

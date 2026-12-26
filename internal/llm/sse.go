@@ -17,10 +17,20 @@ type sseResult struct {
 	Keepalive bool
 }
 
-func sseMessages(r io.Reader) <-chan sseResult {
+func sseMessages(r io.Reader, stop <-chan struct{}) <-chan sseResult {
 	out := make(chan sseResult, 8)
 	go func() {
 		defer close(out)
+		// Closing the response body unblocks a read, but not a send to
+		// a full queue after the consumer has already returned.
+		send := func(result sseResult) bool {
+			select {
+			case out <- result:
+				return true
+			case <-stop:
+				return false
+			}
+		}
 		sc := bufio.NewScanner(r)
 		sc.Buffer(make([]byte, 64*1024), 32*1024*1024)
 		var event string
@@ -29,19 +39,24 @@ func sseMessages(r io.Reader) <-chan sseResult {
 			if len(data) == 0 && event == "" {
 				return true
 			}
-			out <- sseResult{Message: sseMessage{Event: event, Data: strings.Join(data, "\n")}}
+			ok := send(sseResult{Message: sseMessage{Event: event, Data: strings.Join(data, "\n")}})
 			event = ""
-			data = nil
-			return true
+			clear(data)
+			data = data[:0]
+			return ok
 		}
 		for sc.Scan() {
 			line := sc.Text()
 			if line == "" {
-				flush()
+				if !flush() {
+					return
+				}
 				continue
 			}
 			if strings.HasPrefix(line, ":") {
-				out <- sseResult{Keepalive: true}
+				if !send(sseResult{Keepalive: true}) {
+					return
+				}
 				continue
 			}
 			if strings.HasPrefix(line, "event:") {
@@ -54,11 +69,11 @@ func sseMessages(r io.Reader) <-chan sseResult {
 				data = append(data, d)
 			}
 		}
-		if len(data) != 0 || event != "" {
-			flush()
+		if !flush() {
+			return
 		}
 		if err := sc.Err(); err != nil {
-			out <- sseResult{Err: err}
+			send(sseResult{Err: err})
 		}
 	}()
 	return out

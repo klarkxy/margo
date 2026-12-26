@@ -47,6 +47,7 @@ type missingEndpointStreamer struct {
 	calls        atomic.Int32
 	allowSurvey  bool
 	expireBudget bool
+	rejection    *llm.HTTPError
 }
 
 func (s *missingEndpointStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
@@ -57,7 +58,11 @@ func (s *missingEndpointStreamer) Stream(ctx context.Context, req llm.Request) i
 		if s.expireBudget {
 			ctx.Value(budgetKey{}).(*timeBudget).fire()
 		}
-		yield(llm.Event{}, &llm.HTTPError{StatusCode: 404})
+		if s.rejection != nil {
+			yield(llm.Event{}, s.rejection)
+		} else {
+			yield(llm.Event{}, &llm.HTTPError{StatusCode: 404})
+		}
 	}
 }
 
@@ -79,6 +84,24 @@ func TestMissingModelStopsBeforeFanout(t *testing.T) {
 				t.Fatalf("got %d requests, want %d", client.calls.Load(), want)
 			}
 		})
+	}
+}
+
+func TestPlannerEndpointRejectionStopsBeforeFallback(t *testing.T) {
+	for _, rejection := range []*llm.HTTPError{
+		{StatusCode: 401},
+		{StatusCode: 402},
+		{StatusCode: 429, Body: "credits exhausted"},
+		{StatusCode: 429, Body: "5-hour usage limit. Your quota will reset when the current 5-hour window ends."},
+	} {
+		client := &missingEndpointStreamer{allowSurvey: true, rejection: rejection}
+		_, err := Run(t.Context(), Options{Input: surveyTestInput(t), Client: client, Model: "fake", Plan: "survey"})
+		if !errors.Is(err, rejection) || client.calls.Load() != 2 {
+			t.Fatalf("planner rejection %v: got %v after %d calls, expected original failure after survey and planner", rejection, err, client.calls.Load())
+		}
+	}
+	if endpointBlocksFallback(&llm.HTTPError{StatusCode: 400}) {
+		t.Fatal("task-specific errors should still allow the general reviewer")
 	}
 }
 

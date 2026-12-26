@@ -207,6 +207,18 @@ func TestExecuteReviewOnFailoverAvoidsDoubleCountingTerminalCandidate(t *testing
 	if len(poolFailovers) != 1 || poolFailovers[0] != "p1/m1" {
 		t.Fatalf("pool OnFailover = %v, want [p1/m1] only", poolFailovers)
 	}
+
+	// A sorted pool still contains the cooled member at the end. Losing the
+	// only healthy member must not route to that cooled member.
+	poolFailovers = nil
+	res, err = ExecuteReview(t.Context(), cfg, ReviewOptions{
+		Model: "@pair", Plan: "groups",
+		IsEndpointHealthy: func(m string) bool { return m == "p2/m2" },
+		OnFailover:        func(m string, err error) { poolFailovers = append(poolFailovers, m) },
+	}, input)
+	if err == nil || res.Model != "p2/m2" || len(poolFailovers) != 0 {
+		t.Fatalf("cooled primary was reconsidered: model=%q, failovers=%v, err=%v", res.Model, poolFailovers, err)
+	}
 }
 
 func TestPreparePRReviewRecordsSelectedMemberEffort(t *testing.T) {

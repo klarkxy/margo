@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -192,10 +193,7 @@ func TestLiveTrackerChunksLargeDeltasAndClearsRetryTail(t *testing.T) {
 	}
 
 	// Huge single delta (>64KB) must be split into bounded UTF-8 chunks and trimmed to <=64KB.
-	huge := ""
-	for i := 0; i < 40000; i++ {
-		huge += "中" // 3 bytes each => 120,000 bytes
-	}
+	huge := strings.Repeat("中", 40000) // 3 bytes each => 120,000 bytes
 	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: huge})
 	_, replay2, _, unsub2, ok := tracker.Subscribe("att-1:survey")
 	if !ok {
@@ -213,4 +211,77 @@ func TestLiveTrackerChunksLargeDeltasAndClearsRetryTail(t *testing.T) {
 		t.Fatalf("total buffered bytes %d exceeds cap %d", totalBytes, liveWorkerMaxBytes)
 	}
 	w.Finish(nil)
+}
+
+func TestLiveTrackerReplayIsImmutableAcrossAppendsAndRetries(t *testing.T) {
+	tracker := NewLiveTracker()
+	w := tracker.StartWorker("att", "o/r#1", "survey", "survey", "", "p/m")
+	w.SlotAcquired("p/m", false)
+	add := func(kind agent.LiveEventKind, text string) {
+		w.OnAgentEvent(agent.LiveEvent{Kind: kind, Turn: 1, Text: text})
+	}
+	add(agent.LiveEventTurnStart, "")
+	add(agent.LiveEventTextDelta, "first")
+	add(agent.LiveEventTextDelta, " reply")
+	_, replay, ch, release, ok := tracker.Subscribe("att:survey")
+	if !ok || len(replay) == 0 {
+		t.Fatal("missing initial replay")
+	}
+	defer release()
+	add(agent.LiveEventTextDelta, " more")
+	add(agent.LiveEventTurnRetry, "")
+	add(agent.LiveEventReasoningDelta, "new")
+	add(agent.LiveEventReasoningDelta, " reasoning")
+	add(agent.LiveEventTextDelta, "next")
+	add(agent.LiveEventTextDelta, " answer")
+	if last := replay[len(replay)-1]; last.Text != "first reply" {
+		t.Fatalf("old replay changed: %q", last.Text)
+	}
+	select {
+	case pkt := <-ch:
+		if pkt.Op != "append" || pkt.Entry == nil || pkt.Entry.Text != " more" {
+			t.Fatalf("append packet: %+v", pkt)
+		}
+	default:
+		t.Fatal("missing append")
+	}
+	_, entries, _, release2, ok := tracker.Subscribe("att:survey")
+	if !ok || len(entries) < 2 {
+		t.Fatal("missing new replay")
+	}
+	defer release2()
+	if entries[len(entries)-2].Text != "new reasoning" || entries[len(entries)-1].Text != "next answer" {
+		t.Fatalf("stale or interleaved deltas: %+v", entries)
+	}
+}
+
+func BenchmarkLiveTrackerFragments(b *testing.B) {
+	for _, name := range []string{"idle", "subscribed"} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				tracker := NewLiveTracker()
+				h := tracker.StartWorker("att", "o/r#1", "survey", "survey", "", "p/m")
+				h.SlotAcquired("p/m", false)
+				h.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTurnStart, Turn: 1})
+				var ch <-chan LiveStreamPacket
+				var unsub func()
+				if name == "subscribed" {
+					_, _, ch, unsub, _ = tracker.Subscribe("att:survey")
+				}
+				for i := range 4096 {
+					h.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: "abcd"})
+					if ch != nil && i%64 == 63 {
+						for len(ch) > 0 {
+							<-ch
+						}
+					}
+				}
+				if unsub != nil {
+					unsub()
+				}
+				h.Finish(nil)
+			}
+		})
+	}
 }

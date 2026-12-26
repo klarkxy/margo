@@ -134,7 +134,9 @@ type ToolCallDelta struct {
 	Index int    `json:"index"`
 	ID    string `json:"id,omitempty"`
 	Name  string `json:"name,omitempty"`
-	Args  string `json:"args,omitempty"`
+	// A fragment on EventToolCallArgsDelta. A nonempty value on
+	// EventToolCallEnd is a complete snapshot replacing all fragments.
+	Args string `json:"args,omitempty"`
 }
 
 type Event struct {
@@ -173,10 +175,10 @@ func (e *HTTPError) Error() string {
 }
 
 // IsQuotaExhausted reports whether this error represents an account/billing
-// quota exhaustion (HTTP 429 with quota/credit exhaustion indicators) rather
-// than a transient RPM/TPM rate limit.
+// quota exhaustion. Require an explicit billing signal on both 402 and 429.
+// A request-specific paid feature or a short rate limit is not enough.
 func (e *HTTPError) IsQuotaExhausted() bool {
-	if e == nil || e.StatusCode != 429 {
+	if e == nil || (e.StatusCode != 402 && e.StatusCode != 429) {
 		return false
 	}
 	return e.quotaExhausted || isQuotaExhaustedBody(e.Body)
@@ -222,6 +224,7 @@ func isQuotaExhaustedBody(body string) bool {
 		"credits_exhausted",
 		"credits exhausted",
 		"insufficient balance",
+		"insufficient_balance",
 		"out of credits",
 		"billing hard limit",
 	} {
@@ -263,7 +266,10 @@ func (e *StreamClosedError) Error() string {
 	return "model stream closed before completion: " + e.Err.Error()
 }
 
-type StreamIdleError struct{ Idle time.Duration }
+type StreamIdleError struct {
+	Idle          time.Duration
+	BeforeHeaders bool
+}
 
 func (e *StreamIdleError) Error() string {
 	return fmt.Sprintf("model stream idle for %s", e.Idle)
@@ -274,6 +280,16 @@ type StreamError struct {
 	Type    string
 	Code    string
 	Summary string
+	status  *HTTPError
+}
+
+// Preserve the original stream diagnostic while letting the existing retry,
+// failover and endpoint policies recognize explicit provider rejections.
+func (e *StreamError) Unwrap() error {
+	if e == nil || e.status == nil {
+		return nil
+	}
+	return e.status
 }
 
 func (e *StreamError) Error() string {
@@ -290,6 +306,9 @@ func (e *StreamError) Error() string {
 func (e *StreamError) Retryable() bool {
 	if e == nil {
 		return false
+	}
+	if e.status != nil {
+		return e.status.Retryable()
 	}
 	for _, token := range []string{e.Code, e.Type} {
 		switch strings.ToLower(strings.TrimSpace(token)) {

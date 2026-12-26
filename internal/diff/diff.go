@@ -449,61 +449,160 @@ func NewAddedFile(path string, data []byte) *File {
 		return f
 	}
 	h := &Hunk{BaseStart: 0, BaseCount: 0, HeadStart: 1}
-	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		h.Lines = append(h.Lines, Line{Kind: LineAdded, Text: strings.TrimSuffix(line, "\r"), HeadLine: i + 1})
+	h.Lines = make([]Line, 0, strings.Count(text, "\n")+1)
+	for line := range strings.SplitSeq(text, "\n") {
 		f.Added++
+		h.Lines = append(h.Lines, Line{Kind: LineAdded, Text: strings.TrimSuffix(line, "\r"), HeadLine: f.Added})
 	}
-	h.HeadCount = len(lines)
+	h.HeadCount = len(h.Lines)
 	f.Hunks = append(f.Hunks, h)
 	return f
 }
 
+const deletedNote = "(file deleted; read the old version with read_base_file)\n"
+
+func decimalBytes(n int) int {
+	var buf [24]byte
+	return len(strconv.AppendInt(buf[:0], int64(n), 10))
+}
+
+// NumberedHeaderSize includes the deletion notice for a deleted file.
+func (f *File) NumberedHeaderSize() int {
+	n := len("=== ") + len(f.Path) + len(" (") + len(f.DisplayStatus()) + len(", +") + decimalBytes(f.Added) + len(" -") + decimalBytes(f.Deleted) + len(") ===\n")
+	if f.Status == StatusDeleted {
+		n += len(deletedNote)
+	}
+	return n
+}
+
+func (h *Hunk) NumberedHeaderSize() int {
+	if h.HeadCount == 0 {
+		return len("@@ head after ") + decimalBytes(h.HeadStart) + len(" (deletion only) @@\n")
+	}
+	return len("@@ head ") + decimalBytes(h.HeadStart) + 1 + decimalBytes(h.HeadStart+h.HeadCount-1) + len(" @@\n")
+}
+
+func (l Line) NumberedSize() int {
+	switch l.Kind {
+	case LineContext, LineAdded:
+		width := 5
+		if l.HeadLine < 0 || l.HeadLine >= 100000 {
+			width = max(width, decimalBytes(l.HeadLine))
+		}
+		return width + 3 + len(l.Text) + 1
+	case LineRemoved:
+		return len("      - ") + len(l.Text) + len("  [base ") + decimalBytes(l.BaseLine) + len("]\n")
+	}
+	return 0
+}
+
+// NumberedSize measures the exact output of NumberedFile(f, nil) without
+// formatting or copying the contents of files that will be folded.
+func (f *File) NumberedSize() int {
+	return f.numberedSize(nil)
+}
+
+// NumberedOffsets returns the byte boundaries of the hunks in NumberedFile.
+// The first offset is the header length, the last is the full file length.
+func (f *File) NumberedOffsets() []int {
+	n := len(f.Hunks)
+	if f.Status == StatusDeleted {
+		n = 0
+	}
+	offsets := make([]int, n+1)
+	offsets[n] = f.numberedSize(offsets)
+	return offsets
+}
+
+func (f *File) numberedSize(offsets []int) int {
+	n := f.NumberedHeaderSize()
+	if f.Status == StatusDeleted {
+		return n
+	}
+	for i, h := range f.Hunks {
+		if offsets != nil {
+			offsets[i] = n
+		}
+		if h == nil {
+			continue
+		}
+		n += h.NumberedHeaderSize()
+		for _, l := range h.Lines {
+			n += l.NumberedSize()
+		}
+	}
+	return n
+}
+
 func NumberedFile(f *File, hunkIndexes []int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "=== %s (%s, +%d -%d) ===\n", f.Path, f.DisplayStatus(), f.Added, f.Deleted)
+	AppendNumberedFile(&b, f, hunkIndexes)
+	return b.String()
+}
+
+// AppendNumberedFile writes all hunks (nil indexes) or just the selected
+// hunks to a shared output buffer in the requested order.
+func AppendNumberedFile(b *strings.Builder, f *File, hunkIndexes []int) {
+	fmt.Fprintf(b, "=== %s (%s, +%d -%d) ===\n", f.Path, f.DisplayStatus(), f.Added, f.Deleted)
 	if f.Status == StatusDeleted {
-		b.WriteString("(file deleted; read the old version with read_base_file)\n")
-		return b.String()
+		b.WriteString(deletedNote)
+		return
 	}
-	writeHunks := func(idx int) {
+	writeHunk := func(idx int) {
 		h := f.Hunks[idx]
-		if h.HeadCount == 0 {
-			fmt.Fprintf(&b, "@@ head after %d (deletion only) @@\n", h.HeadStart)
-		} else {
-			end := h.HeadStart + h.HeadCount - 1
-			fmt.Fprintf(&b, "@@ head %d-%d @@\n", h.HeadStart, end)
+		if h == nil {
+			return
 		}
+		if h.HeadCount == 0 {
+			fmt.Fprintf(b, "@@ head after %d (deletion only) @@\n", h.HeadStart)
+		} else {
+			fmt.Fprintf(b, "@@ head %d-%d @@\n", h.HeadStart, h.HeadStart+h.HeadCount-1)
+		}
+		var buf [24]byte
 		for _, l := range h.Lines {
 			switch l.Kind {
-			case LineContext:
-				fmt.Fprintf(&b, "%5d   %s\n", l.HeadLine, l.Text)
-			case LineAdded:
-				fmt.Fprintf(&b, "%5d + %s\n", l.HeadLine, l.Text)
+			case LineContext, LineAdded:
+				num := strconv.AppendInt(buf[:0], int64(l.HeadLine), 10)
+				if len(num) < 5 {
+					b.WriteString("     "[:5-len(num)])
+				}
+				b.Write(num)
+				if l.Kind == LineAdded {
+					b.WriteString(" + ")
+				} else {
+					b.WriteString("   ")
+				}
+				b.WriteString(l.Text)
+				b.WriteByte('\n')
 			case LineRemoved:
-				fmt.Fprintf(&b, "      - %s  [base %d]\n", l.Text, l.BaseLine)
+				b.WriteString("      - ")
+				b.WriteString(l.Text)
+				b.WriteString("  [base ")
+				b.Write(strconv.AppendInt(buf[:0], int64(l.BaseLine), 10))
+				b.WriteString("]\n")
 			}
 		}
 	}
 	if hunkIndexes == nil {
 		for i := range f.Hunks {
-			writeHunks(i)
+			writeHunk(i)
 		}
 	} else {
 		for _, i := range hunkIndexes {
 			if i >= 0 && i < len(f.Hunks) {
-				writeHunks(i)
+				writeHunk(i)
 			}
 		}
 	}
-	return b.String()
 }
 
 func Numbered(files []*File) string {
 	var b strings.Builder
-	for _, f := range files {
-		b.WriteString(NumberedFile(f, nil))
-		b.WriteByte('\n')
+	for i, f := range files {
+		if i != 0 {
+			b.WriteByte('\n')
+		}
+		AppendNumberedFile(&b, f, nil)
 	}
-	return strings.TrimSuffix(b.String(), "\n")
+	return b.String()
 }

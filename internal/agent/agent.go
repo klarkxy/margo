@@ -48,6 +48,7 @@ type RunConfig struct {
 	SearchCheckpointText  string
 	WrapUpSignal          <-chan string
 	IdleTimeout           time.Duration
+	CanFailover           bool // A healthy alternative can resume a failed agent.
 	RemainingTime         func() (remaining time.Duration, total time.Duration, ok bool)
 	History               []llm.Message
 	Resume                *TurnCheckpoint
@@ -134,6 +135,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	cpModel := cfg.checkpointIdentity()
 
 	var messages []llm.Message
+	var reads contextReads
 	var deltaUsage llm.Usage
 	var priorUsage llm.Usage
 	stats := Stats{ToolCalls: map[string]int{}}
@@ -211,6 +213,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		cfg.OnCheckpoint(cp)
 	}
 
+	defs := toolDefs(cfg.Tools)
 	var slowest time.Duration
 	for turn := startTurn; ; turn++ {
 		if turn > cfg.MaxTurns {
@@ -240,7 +243,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			Model:       cfg.Model,
 			System:      cfg.System,
 			Messages:    append([]llm.Message(nil), messages...),
-			Tools:       toolDefs(cfg.Tools),
+			Tools:       defs,
 			ToolChoice:  turnToolChoice,
 			MaxTokens:   turnMaxTokens,
 			Effort:      turnEffort,
@@ -268,7 +271,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			})
 		}
 		var onStreamEvent func(llm.Event)
-		var onStreamRetry func(error)
+		var onStreamRetry func(error, retryInfo)
 		releaseFirstResp := func() {
 			if cfg.OnFirstResponse != nil {
 				fn := cfg.OnFirstResponse
@@ -276,7 +279,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				fn()
 			}
 		}
-		if cfg.OnLiveEvent != nil || cfg.OnFirstResponse != nil {
+		if cfg.OnLiveEvent != nil || cfg.OnFirstResponse != nil || cfg.Logger != nil {
 			currentTurn := turn
 			if cfg.OnLiveEvent != nil {
 				onStreamEvent = func(ev llm.Event) {
@@ -301,8 +304,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 					}
 				}
 			}
-			onStreamRetry = func(retryErr error) {
+			onStreamRetry = func(retryErr error, info retryInfo) {
 				releaseFirstResp()
+				if cfg.Logger != nil {
+					log(cfg.Logger, "stream_retry", info.fields(currentTurn, retryErr))
+				}
 				if cfg.OnLiveEvent != nil {
 					errText := ""
 					if retryErr != nil {
@@ -313,7 +319,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 		}
 		reqMsgCount := len(req.Messages)
-		events, retryUsage, err := callWithRetries(ctx, client, req, fireFirstResp, onStreamEvent, onStreamRetry)
+		reply, retryUsage, err := callWithRetries(ctx, client, req, streamOptions{
+			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
+		})
 		deltaUsage.Add(retryUsage)
 		if elapsed := time.Since(reqStart); elapsed > slowest {
 			slowest = elapsed
@@ -331,15 +339,17 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
 		}
 		fireFirstResp()
-		assistant, usage, stopReason := assembleAssistant(events)
+		assistant, usage, stopReason := reply.message, reply.usage, reply.stopReason
 		deltaUsage.Add(usage)
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 		estPromptTokens := 0
-		if cfg.Observer != nil {
+		if cfg.Observer != nil && lastPromptTokens == 0 {
 			estPromptTokens = EstimatePromptTokens(cfg.System, req.Tools, req.Messages)
 		}
 		calls := toolUses(assistant)
-		log(cfg.Logger, "stream_result", map[string]any{"turn": turn, "assistant": assistant, "usage": usage})
+		if cfg.Logger != nil {
+			log(cfg.Logger, "stream_result", map[string]any{"turn": turn, "assistant": loggableAssistant(assistant), "usage": usage})
+		}
 		if cfg.OnLiveEvent != nil {
 			u := usage
 			cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTurnDone, Turn: turn, StopReason: stopReason, Usage: &u})
@@ -426,7 +436,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			stats.ToolCalls[call.Name]++
 		}
 		toolStart := time.Now()
-		results, toolDurations := executeCallsTimedForTurn(ctx, cfg, turn, messages, calls, streaks)
+		toolCfg := cfg
+		toolCfg.ToolChoice = turnToolChoice
+		results, toolDurations := executeCallsTimedForTurn(ctx, toolCfg, turn, messages, calls, streaks, &reads)
 		toolWallDur := time.Since(toolStart)
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
 		turnsLeft := cfg.MaxTurns - turn
@@ -466,6 +478,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 		}
 		if contextNear {
+			// The fuse can replace or remove previous tool results.
+			reads = contextReads{}
 			contextFuseActive = true
 			win := effectiveSafetyContextWindow(cfg.ContextWindow)
 			maxIn := maxInputBudget(win)
@@ -563,17 +577,16 @@ func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, ca
 }
 
 func executeCallsWithStreaks(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak) []llm.Part {
-	results, _ := executeCallsTimedForTurn(ctx, cfg, 0, messages, calls, streaks)
+	results, _ := executeCallsTimedForTurn(ctx, cfg, 0, messages, calls, streaks, &contextReads{})
 	return results
 }
 
-func executeCallsTimedForTurn(ctx context.Context, cfg RunConfig, turn int, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak) ([]llm.Part, []time.Duration) {
-	priorReads := collectContextReads(messages)
+func executeCallsTimedForTurn(ctx context.Context, cfg RunConfig, turn int, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak, reads *contextReads) ([]llm.Part, []time.Duration) {
 	execs := make([]callExecution, len(calls))
 	results := make([]llm.Part, len(calls))
 	durations := make([]time.Duration, len(calls))
 	ctx = readlimit.WithLimit(ctx, maxParallelToolCalls)
-	scheduleCalls(cfg.Tools, calls, func(i int) {
+	scheduleCalls(cfg.Tools, calls, func(i int, group *readGroup) {
 		call := calls[i]
 		if err := ctx.Err(); err != nil {
 			execs[i] = callExecution{part: toolResultPart(*call, err.Error(), true), exemptFromStreak: true}
@@ -596,7 +609,7 @@ func executeCallsTimedForTurn(ctx context.Context, cfg RunConfig, turn int, mess
 				ArgsSummary: summary,
 			})
 		}
-		execs[i] = executeOneResult(ctx, cfg, call)
+		execs[i] = executeOneResult(ctx, cfg, call, group)
 		if cfg.OnLiveEvent != nil {
 			part := execs[i].part
 			isErr := part.ToolResult != nil && part.ToolResult.IsError
@@ -622,6 +635,11 @@ func executeCallsTimedForTurn(ctx context.Context, cfg RunConfig, turn int, mess
 		durations[i] = execs[i].duration
 		if len(execs[i].normalizedArgs) > 0 {
 			call.Args = execs[i].normalizedArgs
+		} else if !json.Valid(call.Args) {
+			// Rejected calls still need a paired history entry. A truncated
+			// RawMessage would break every subsequent checkpoint. Only replace
+			// it after execution has failed, keeping the error for the model.
+			call.Args = json.RawMessage(`{}`)
 		}
 		part := execs[i].part
 		if part.ToolResult == nil {
@@ -648,7 +666,7 @@ func executeCallsTimedForTurn(ctx context.Context, cfg RunConfig, turn int, mess
 		part := execs[i].part
 		if part.ToolResult != nil {
 			if !part.ToolResult.IsError {
-				part.ToolResult.Content, priorReads = dedupAndRecordCallResult(call, part.ToolResult.Content, priorReads)
+				part.ToolResult.Content = reads.dedup(messages, call, part.ToolResult.Content)
 			} else if count, ok := roundCounts[call.Name]; ok && !execs[i].exemptFromStreak {
 				part.ToolResult.Content = formatFailureEscalation(call.Name, count, part.ToolResult.Content)
 			}
@@ -659,10 +677,15 @@ func executeCallsTimedForTurn(ctx context.Context, cfg RunConfig, turn int, mess
 }
 
 func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) llm.Part {
-	return executeOneResult(ctx, cfg, call).part
+	return executeOneResult(ctx, cfg, call, nil).part
 }
 
-func executeOneResult(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (res callExecution) {
+func executeOneResult(ctx context.Context, cfg RunConfig, call *llm.ToolUse, group *readGroup) (res callExecution) {
+	// Some gateways still emit tool calls with tool_choice=none. Keep the
+	// call/result pair intact without performing any more work on their behalf.
+	if cfg.ToolChoice == llm.ToolChoiceNone {
+		return callExecution{part: toolResultPart(*call, "Tools are disabled for this turn. Give your final reply now using the evidence already provided.", true)}
+	}
 	tool := findTool(cfg.Tools, call.Name)
 	if tool == nil {
 		return callExecution{part: toolResultPart(*call, "unknown tool: "+call.Name, true)}
@@ -685,6 +708,7 @@ func executeOneResult(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (re
 		defer release()
 	}
 	started := time.Now()
+	group.preload(ctx, tool)
 	var page ReadPage
 	var out string
 	if store, ok := tool.(*OutputStore); ok {
@@ -752,6 +776,9 @@ func retryDelayFor(err error, retryNum int) (time.Duration, bool) {
 			return min(httpErr.RetryAfter+retryJitter(extra), retryMaxDelay), true
 		}
 		if httpErr.StatusCode == http.StatusTooManyRequests {
+			if httpErr.UsageWindowLimited() {
+				return 0, false
+			}
 			delay := min(time.Duration(1<<uint(retryNum-1))*retryRateLimitBaseDelay, retryMaxDelay)
 			return min(delay+retryJitter(delay/4), retryMaxDelay), true
 		}
@@ -760,161 +787,61 @@ func retryDelayFor(err error, retryNum int) (time.Duration, bool) {
 	return min(delay+retryJitter(delay/4), retryMaxDelay), true
 }
 
-func callWithRetries(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func(), onStreamEvent func(llm.Event), onRetry func(error)) ([]llm.Event, llm.Usage, error) {
+type streamOptions struct {
+	canFailover bool
+	first       func()
+	event       func(llm.Event)
+	retry       func(error, retryInfo)
+}
+
+func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts streamOptions) (streamReply, llm.Usage, error) {
 	var last error
 	var failedUsage llm.Usage
+	var failedTime time.Duration
 	for attempt := 0; attempt < 4; attempt++ {
-		events, attemptUsage, err := consumeStream(ctx, client, req, onFirstEvent, onStreamEvent)
-		if err == nil {
-			return events, failedUsage, nil
+		observe := opts.event
+		info := retryInfo{start: time.Now(), attempt: attempt + 1}
+		if opts.retry != nil {
+			observe = info.observe(observe)
 		}
-		failedUsage.Add(attemptUsage)
+		reply, err := consumeStream(ctx, client, req, opts.first, observe)
+		if err == nil {
+			return reply, failedUsage, nil
+		}
+		failedUsage.Add(reply.usage)
+		info.elapsed = time.Since(info.start)
+		failedTime += info.elapsed
 		last = err
-		if attempt == 3 {
+		// Empty gateway responses can each consume an entire upstream
+		// timeout. Allow one clean replay before handing off to failover.
+		// Two slow, failed streams can consume most of a review budget.
+		// Preserve the full retry allowance for short blips or a lone
+		// endpoint. Exclude backoff from the measured provider time.
+		slow := opts.canFailover && req.IdleTimeout > 0 && failedTime >= req.IdleTimeout
+		if attempt == 3 || attempt >= 1 && (err == emptyStream || slow) {
 			break
 		}
 		delay, ok := retryDelayFor(err, attempt+1)
 		if !ok {
-			return nil, failedUsage, err
+			return streamReply{}, failedUsage, err
 		}
-		if onRetry != nil {
-			onRetry(last)
+		if opts.retry != nil {
+			info.delay = delay
+			opts.retry(last, info)
 		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, failedUsage, ctx.Err()
+			return streamReply{}, failedUsage, ctx.Err()
 		case <-timer.C:
 		}
 	}
-	return nil, failedUsage, last
-}
-
-func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func(), onStreamEvent func(llm.Event)) ([]llm.Event, llm.Usage, error) {
-	var events []llm.Event
-	var usage llm.Usage
-	var streamErr error
-	for ev, err := range client.Stream(ctx, req) {
-		if err != nil {
-			streamErr = err
-			break
-		}
-		if onFirstEvent != nil {
-			onFirstEvent()
-			onFirstEvent = nil
-		}
-		if onStreamEvent != nil {
-			onStreamEvent(ev)
-		}
-		if ev.Kind == llm.EventUsage && ev.Usage != nil {
-			usage.Add(*ev.Usage)
-		}
-		events = append(events, ev)
-		if ev.Kind == llm.EventDone {
-			return events, usage, nil
-		}
-	}
-	if streamErr != nil {
-		return nil, usage, streamErr
-	}
-	return nil, usage, &llm.StreamClosedError{}
+	return streamReply{}, failedUsage, last
 }
 
 func retryable(err error) bool {
 	return llm.IsTransientError(err)
-}
-
-func assembleAssistant(events []llm.Event) (llm.Message, llm.Usage, string) {
-	msg := llm.Message{Role: "assistant"}
-	var usage llm.Usage
-	var stopReason string
-	toolIndex := map[int]int{}
-	reasoningIndex := map[int]int{}
-	for _, ev := range events {
-		switch ev.Kind {
-		case llm.EventTextDelta:
-			if len(msg.Parts) > 0 && msg.Parts[len(msg.Parts)-1].Kind == llm.PartText {
-				msg.Parts[len(msg.Parts)-1].Text += ev.Text
-			} else if ev.Text != "" {
-				msg.Parts = append(msg.Parts, llm.Part{Kind: llm.PartText, Text: ev.Text})
-			}
-		case llm.EventReasoningDelta:
-			if ev.Reasoning == nil {
-				continue
-			}
-			idx := ev.Reasoning.Index
-			pos, ok := reasoningIndex[idx]
-			if !ok {
-				msg.Parts = append(msg.Parts, llm.Part{Kind: llm.PartReasoning, Reasoning: &llm.ReasoningBlock{Index: idx, Protocol: ev.Reasoning.Protocol}})
-				pos = len(msg.Parts) - 1
-				reasoningIndex[idx] = pos
-			}
-			r := msg.Parts[pos].Reasoning
-			if ev.Reasoning.TextDelta != "" {
-				r.Text += ev.Reasoning.TextDelta
-			} else if ev.Text != "" {
-				r.Text += ev.Text
-			}
-			r.Signature += ev.Reasoning.SignatureDelta
-			if ev.Reasoning.EncryptedContent != "" {
-				r.EncryptedContent = ev.Reasoning.EncryptedContent
-			}
-			if len(ev.Reasoning.Raw) > 0 {
-				r.Raw = append(json.RawMessage(nil), ev.Reasoning.Raw...)
-			}
-			if ev.Reasoning.Complete {
-				if ev.Reasoning.Text != "" {
-					r.Text = ev.Reasoning.Text
-				}
-				if ev.Reasoning.Signature != "" {
-					r.Signature = ev.Reasoning.Signature
-				}
-			}
-		case llm.EventToolCallStart:
-			if ev.ToolCall == nil {
-				continue
-			}
-			tu := &llm.ToolUse{Index: ev.ToolCall.Index, ID: ev.ToolCall.ID, Name: ev.ToolCall.Name, Args: json.RawMessage{}}
-			msg.Parts = append(msg.Parts, llm.Part{Kind: llm.PartToolUse, ToolUse: tu})
-			toolIndex[ev.ToolCall.Index] = len(msg.Parts) - 1
-		case llm.EventToolCallArgsDelta:
-			if ev.ToolCall == nil {
-				continue
-			}
-			pos, ok := toolIndex[ev.ToolCall.Index]
-			if !ok {
-				tu := &llm.ToolUse{Index: ev.ToolCall.Index, Args: json.RawMessage{}}
-				msg.Parts = append(msg.Parts, llm.Part{Kind: llm.PartToolUse, ToolUse: tu})
-				pos = len(msg.Parts) - 1
-				toolIndex[ev.ToolCall.Index] = pos
-			}
-			tu := msg.Parts[pos].ToolUse
-			tu.Args = append(tu.Args, ev.ToolCall.Args...)
-		case llm.EventToolCallEnd:
-			if ev.ToolCall == nil {
-				continue
-			}
-			if pos, ok := toolIndex[ev.ToolCall.Index]; ok {
-				tu := msg.Parts[pos].ToolUse
-				if len(tu.Args) == 0 {
-					tu.Args = json.RawMessage(`{}`)
-				}
-			}
-		case llm.EventUsage:
-			if ev.Usage != nil {
-				usage.Add(*ev.Usage)
-			}
-		case llm.EventDone:
-			stopReason = ev.StopReason
-		}
-	}
-	for i := range msg.Parts {
-		if msg.Parts[i].Kind == llm.PartToolUse && msg.Parts[i].ToolUse != nil && len(msg.Parts[i].ToolUse.Args) == 0 {
-			msg.Parts[i].ToolUse.Args = json.RawMessage(`{}`)
-		}
-	}
-	return msg, usage, stopReason
 }
 
 func assistantText(msg llm.Message) string {

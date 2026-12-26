@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"unicode/utf8"
 
@@ -58,7 +59,7 @@ func (env Env) fileStatsData(ctx context.Context, raw json.RawMessage) (metadata
 		d.summary = fmt.Sprintf("%s: binary file, %d bytes", rel, blob.Size)
 		return d, nil
 	}
-	d.lines = splitLines(blob.Content)
+	d.lines = env.cache.sourceLines(rel, false, blob.Content)
 	longest := 0
 	for _, line := range d.lines {
 		longest = max(longest, utf8.RuneCountInString(line))
@@ -142,7 +143,7 @@ func (env Env) blameData(ctx context.Context, raw json.RawMessage) (metadataData
 	if origin != "" {
 		return metadataData{}, fmt.Errorf("blame %s: file is missing from the reviewed head", rel)
 	}
-	lines := splitLines(content)
+	lines := env.cache.sourceLines(rel, false, content)
 	total := len(lines)
 	if total == 0 {
 		return metadataData{}, fmt.Errorf("blame %s: the file has no lines", rel)
@@ -240,7 +241,10 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 	}
 	var entries []grepEntry
 	counts := map[string]int{}
-	matchRe := compileGrepRegex(o.pattern, o.ignoreCase)
+	var matchRe *regexp.Regexp
+	if o.mode == "content" {
+		matchRe = compileGrepRegex(o.pattern, o.ignoreCase)
+	}
 	for _, m := range matches {
 		if err := ctx.Err(); err != nil {
 			return grepResult{}, err
@@ -256,7 +260,12 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 			if m.IsHit && !m.Binary {
 				col, matchLen = locateGrepMatch(matchRe, m.Text, col)
 			}
-			entries = append(entries, grepEntry{path: m.Path, line: m.Line, column: col, matchLen: matchLen, text: m.Text, binary: m.Binary, match: m.IsHit})
+			inDiff := false
+			if !o.base && m.IsHit && !m.Binary && len(m.Text) <= maxGrepSnippetBytes {
+				text, ok := env.VisibleHead[m.Path][m.Line]
+				inDiff = ok && text == m.Text
+			}
+			entries = append(entries, grepEntry{path: m.Path, line: m.Line, column: col, matchLen: matchLen, text: m.Text, binary: m.Binary, match: m.IsHit, inDiff: inDiff})
 		} else if m.IsHit {
 			counts[m.Path] += max(1, m.Count)
 		}

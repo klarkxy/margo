@@ -80,6 +80,77 @@ func TestReplyPageRejectsInvalidData(t *testing.T) {
 		if err == nil || !reflect.DeepEqual(page, ReplyPage{}) {
 			t.Fatalf("accepted %+v: %+v", tc, page)
 		}
+		want := "invalid_reply_page"
+		if tc.link != "" {
+			want = "invalid_reply_link"
+		}
+		if got := ReadErrorCode(err); got != want {
+			t.Fatalf("reply diagnostic %q, want %q", got, want)
+		}
+	}
+}
+
+func TestReplyPageUsesNumericLinkOnlyForPagination(t *testing.T) {
+	// GitHub returns a /repositories/{id}/... Link even for a named request.
+	// Only its page number is useful. Keep every request on the original repo.
+	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const alias = "https://api.github.com/repositories/12345/pulls/comments?" + replyQuery + "&page=2"
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if r.URL.Path != "/repos/o/r/pulls/comments" || r.Method != "GET" {
+			t.Errorf("unexpected destination: %s %s", r.Method, r.URL)
+		}
+		if n == 1 {
+			w.Header().Set("Link", "<"+alias+`>; rel="next", <`+alias+`>; rel="last"`)
+			fmt.Fprint(w, "["+replyRow+"]")
+			return
+		}
+		if r.URL.Query().Get("page") != "2" || r.URL.Query().Get("per_page") != "100" {
+			t.Errorf("unexpected continuation: %s", r.URL)
+		}
+		fmt.Fprint(w, "[]")
+	}))
+	defer server.Close()
+	client := realHostTestClient(t, server)
+	page, err := client.ReplyPage(t.Context(), "o/r", since, "", "")
+	if err != nil || page.Next != "https://api.github.com"+replyNext || len(page.Comments) != 1 {
+		t.Fatalf("first page=%+v err=%v", page, err)
+	}
+	last, err := client.ReplyPage(t.Context(), "o/r", since, page.Next, "")
+	if err != nil || last.Next != "" || len(last.Comments) != 0 {
+		t.Fatalf("last page=%+v err=%v", last, err)
+	}
+	if _, err := client.ReplyPage(t.Context(), "o/r", since, alias, ""); err == nil || calls.Load() != 2 {
+		t.Fatal("caller-supplied numeric repo was followed")
+	}
+}
+
+func TestReplyPageRejectsInvalidNumericLinks(t *testing.T) {
+	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const alias = "https://api.github.com/repositories/123/pulls/comments?" + replyQuery + "&page=2"
+	for _, bad := range []string{
+		strings.Replace(alias, "123/", "0/", 1),
+		strings.Replace(alias, "123/", "00123/", 1),
+		strings.Replace(alias, "123/", "-1/", 1),
+		strings.Replace(alias, "123/", "123/other/", 1),
+		strings.Replace(alias, "123/", "123%2F/", 1),
+		strings.Replace(alias, "github.com", "example.invalid", 1),
+		strings.Replace(alias, "api.github.com", "user@api.github.com", 1),
+		strings.Replace(alias, "asc", "desc", 1),
+		strings.Replace(alias, "page=100", "page=25", 1),
+		strings.Replace(alias, "page=2", "page=3", 1),
+		alias + "&page=2", alias + "#part",
+	} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Link", "<"+bad+`>; rel="next"`)
+			fmt.Fprint(w, "["+replyRow+"]")
+		}))
+		page, err := realHostTestClient(t, s).ReplyPage(t.Context(), "o/r", since, "", "")
+		s.Close()
+		if err == nil || page.Next != "" {
+			t.Errorf("accepted %q: %+v", bad, page)
+		}
 	}
 }
 
@@ -96,7 +167,7 @@ func TestReplyPageRejectsChangedScope(t *testing.T) {
 		_, linkErr := c.ReplyPage(t.Context(), "o/r", since, "", "")
 		_, resumeErr := c.ReplyPage(t.Context(), "o/r", since, next, "")
 		s.Close()
-		if linkErr == nil || resumeErr == nil || calls.Load() != 1 {
+		if ReadErrorCode(linkErr) != "invalid_reply_link" || ReadErrorCode(resumeErr) != "invalid_reply_link" || calls.Load() != 1 {
 			t.Fatalf("next=%s link=%v resume=%v calls=%d", next, linkErr, resumeErr, calls.Load())
 		}
 	}

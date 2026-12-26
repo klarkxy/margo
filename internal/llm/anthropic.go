@@ -156,7 +156,8 @@ func anthropicMessagesWithOptions(messages []Message, includeThinking bool) []an
 
 type anthropicBlockState struct {
 	typeName  string
-	reasoning ReasoningBlock
+	text      strings.Builder
+	signature strings.Builder
 }
 
 type anthropicUsage struct {
@@ -178,13 +179,14 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 	}
 	payload := anthropicPayloadWithOptions(payloadReq, !thinkingRejected)
 	session := effectiveSessionID(req)
-	resp, err := c.post(ctx, ProtocolAnthropic, payload, session)
+	idle := c.idleTimeout(req.IdleTimeout)
+	resp, err := c.post(ctx, ProtocolAnthropic, payload, session, idle)
 	var e *HTTPError
 	if withThinking && errors.As(err, &e) && e.anthropicThinkingRejected {
 		noEffortReq := req
 		noEffortReq.Effort = ""
 		payload = anthropicPayloadWithOptions(noEffortReq, false)
-		resp, err = c.post(ctx, ProtocolAnthropic, payload, session)
+		resp, err = c.post(ctx, ProtocolAnthropic, payload, session, idle)
 		if err == nil {
 			c.markFieldRejected(ProtocolAnthropic, "thinking", req.Model)
 		}
@@ -194,8 +196,8 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 	}
 	blocks := map[int]*anthropicBlockState{}
 	finished := false
-	var sentInput, sentCacheRead, sentCacheWrite int
-	return iterateSSE(ctx, resp, c.idleTimeout(req.IdleTimeout), func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
+	var sent Usage
+	return iterateSSE(ctx, resp, idle, func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
 		if msg.Data == "" || msg.Data == "[DONE]" {
 			return true
 		}
@@ -214,36 +216,41 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 			} `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(msg.Data), &ev); err != nil {
-			return yield(Event{}, fmt.Errorf("decode anthropic stream event: %w", err))
-		}
-		if ev.Error != nil {
-			yield(Event{}, &StreamError{
-				Prefix:  "anthropic stream error",
-				Type:    ev.Error.Type,
-				Summary: SanitizeErrorTextWithSecrets(ev.Error.Message, apiKey(c.Provider)),
-			})
+			yield(Event{}, fmt.Errorf("decode anthropic stream event: %w", err))
 			return false
 		}
-		switch ev.Type {
-		case "message_start":
-			startUsage := ev.Usage
+		// message_start and message_delta report cumulative counts. A
+		// gateway can repeat these in an error record or supply a subset.
+		if ev.Type == "message_start" || ev.Type == "message_delta" || ev.Error != nil {
+			u := ev.Usage
 			if ev.Message != nil && ev.Message.Usage != nil {
-				startUsage.InputTokens = max(startUsage.InputTokens, ev.Message.Usage.InputTokens)
-				startUsage.CacheReadInputTokens = max(startUsage.CacheReadInputTokens, ev.Message.Usage.CacheReadInputTokens)
-				startUsage.CacheCreationInputTokens = max(startUsage.CacheCreationInputTokens, ev.Message.Usage.CacheCreationInputTokens)
+				nested := ev.Message.Usage
+				u.InputTokens = max(u.InputTokens, nested.InputTokens)
+				u.CacheReadInputTokens = max(u.CacheReadInputTokens, nested.CacheReadInputTokens)
+				u.CacheCreationInputTokens = max(u.CacheCreationInputTokens, nested.CacheCreationInputTokens)
+				u.OutputTokens = max(u.OutputTokens, nested.OutputTokens)
+				u.OutputTokensDetails.ThinkingTokens = max(u.OutputTokensDetails.ThinkingTokens, nested.OutputTokensDetails.ThinkingTokens)
 			}
-			deltaIn := max(0, startUsage.InputTokens-sentInput)
-			deltaRead := max(0, startUsage.CacheReadInputTokens-sentCacheRead)
-			deltaWrite := max(0, startUsage.CacheCreationInputTokens-sentCacheWrite)
-			if deltaIn != 0 || deltaRead != 0 || deltaWrite != 0 {
-				sentInput += deltaIn
-				sentCacheRead += deltaRead
-				sentCacheWrite += deltaWrite
-				u := &Usage{UncachedInput: deltaIn, CacheRead: deltaRead, CacheWrite: deltaWrite}
-				if !yield(Event{Kind: EventUsage, Usage: u}, nil) {
+			delta := Usage{
+				UncachedInput: max(0, u.InputTokens-sent.UncachedInput),
+				CacheRead:     max(0, u.CacheReadInputTokens-sent.CacheRead),
+				CacheWrite:    max(0, u.CacheCreationInputTokens-sent.CacheWrite),
+				Output:        max(0, u.OutputTokens-sent.Output),
+				Reasoning:     max(0, u.OutputTokensDetails.ThinkingTokens-sent.Reasoning),
+			}
+			if delta != (Usage{}) {
+				sent.Add(delta)
+				if !yield(Event{Kind: EventUsage, Usage: &delta}, nil) {
 					return false
 				}
 			}
+		}
+		if ev.Error != nil {
+			key := apiKey(c.Provider)
+			yield(Event{}, newStreamError("anthropic stream error", ev.Error.Type, "", SanitizeErrorTextWithSecrets(ev.Error.Message, key), key))
+			return false
+		}
+		switch ev.Type {
 		case "content_block_start":
 			var block struct {
 				Type string `json:"type"`
@@ -252,9 +259,6 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 			}
 			_ = json.Unmarshal(ev.ContentBlock, &block)
 			st := &anthropicBlockState{typeName: block.Type}
-			if block.Type == "thinking" {
-				st.reasoning = ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic}
-			}
 			if block.Type == "redacted_thinking" {
 				r := &ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic, Raw: append([]byte(nil), ev.ContentBlock...), Complete: true}
 				return yield(Event{Kind: EventReasoningDelta, Reasoning: r}, nil)
@@ -278,12 +282,12 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 				return yield(Event{Kind: EventTextDelta, Text: delta.Text}, nil)
 			case "thinking_delta":
 				if st != nil {
-					st.reasoning.Text += delta.Thinking
+					st.text.WriteString(delta.Thinking)
 				}
 				return yield(Event{Kind: EventReasoningDelta, Text: delta.Thinking, Reasoning: &ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic, TextDelta: delta.Thinking}}, nil)
 			case "signature_delta":
 				if st != nil {
-					st.reasoning.Signature += delta.Signature
+					st.signature.WriteString(delta.Signature)
 				}
 				return yield(Event{Kind: EventReasoningDelta, Reasoning: &ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic, SignatureDelta: delta.Signature}}, nil)
 			case "input_json_delta":
@@ -299,8 +303,7 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 				return yield(Event{Kind: EventToolCallEnd, ToolCall: &ToolCallDelta{Index: ev.Index}}, nil)
 			}
 			if st.typeName == "thinking" {
-				r := st.reasoning
-				r.Complete = true
+				r := ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic, Text: st.text.String(), Signature: st.signature.String(), Complete: true}
 				return yield(Event{Kind: EventReasoningDelta, Reasoning: &r}, nil)
 			}
 		case "message_delta":
@@ -308,27 +311,9 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 				StopReason string `json:"stop_reason"`
 			}
 			_ = json.Unmarshal(ev.Delta, &delta)
-			deltaIn := max(0, ev.Usage.InputTokens-sentInput)
-			deltaRead := max(0, ev.Usage.CacheReadInputTokens-sentCacheRead)
-			deltaWrite := max(0, ev.Usage.CacheCreationInputTokens-sentCacheWrite)
-			if deltaIn != 0 || deltaRead != 0 || deltaWrite != 0 {
-				sentInput += deltaIn
-				sentCacheRead += deltaRead
-				sentCacheWrite += deltaWrite
-				u := &Usage{UncachedInput: deltaIn, CacheRead: deltaRead, CacheWrite: deltaWrite}
-				if !yield(Event{Kind: EventUsage, Usage: u}, nil) {
-					return false
-				}
-			}
-			if ev.Usage.OutputTokens != 0 || ev.Usage.OutputTokensDetails.ThinkingTokens != 0 {
-				if !yield(Event{Kind: EventUsage, Usage: &Usage{Output: ev.Usage.OutputTokens, Reasoning: ev.Usage.OutputTokensDetails.ThinkingTokens}}, nil) {
-					return false
-				}
-			}
 			if delta.StopReason != "" {
-				if !yield(Event{Kind: EventDone, StopReason: delta.StopReason}, nil) {
-					return false
-				}
+				finished = true
+				return yield(Event{Kind: EventDone, StopReason: delta.StopReason}, nil)
 			}
 		case "message_stop":
 			finished = true

@@ -29,6 +29,11 @@ type ReplyComment struct {
 
 var replyRepo = regexp.MustCompile(`^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$`)
 
+var (
+	errReplyLink = errors.New("invalid GitHub reply link")
+	errReplyPage = errors.New("invalid GitHub reply page")
+)
+
 func replyQueryValues(since time.Time, perPage int) url.Values {
 	return url.Values{
 		"since":     {since.UTC().Format(time.RFC3339)},
@@ -54,14 +59,13 @@ func (c *Client) ReplyPage(ctx context.Context, repo string, since time.Time, ne
 		var err error
 		page, perPage, err = c.parseReplyNext(next, path, baseQuery)
 		if err != nil {
-			return ReplyPage{}, err
+			return ReplyPage{}, fmt.Errorf("%w: %w", errReplyLink, err)
 		}
 		request = next
 	}
 	offset := (page - 1) * perPage
 	activePerPage := perPage
 	activePage := page
-	activeQuery := replyQueryValues(since, activePerPage)
 	activeETag := etag
 	var (
 		status int
@@ -93,7 +97,6 @@ func (c *Client) ReplyPage(ctx context.Context, repo string, since time.Time, ne
 		}
 		activePerPage = nextSize
 		activePage = offset/activePerPage + 1
-		activeQuery = replyQueryValues(since, activePerPage)
 		reqQuery := replyQueryValues(since, activePerPage)
 		if activePage > 1 {
 			reqQuery.Set("page", strconv.Itoa(activePage))
@@ -122,18 +125,19 @@ func (c *Client) ReplyPage(ctx context.Context, repo string, since time.Time, ne
 		for _, part := range strings.Split(line, ",") {
 			target, attrs, ok := strings.Cut(strings.TrimSpace(part), ">")
 			if !ok || !strings.HasPrefix(strings.TrimSpace(attrs), ";") || !strings.HasPrefix(target, "<") || len(target) < 2 {
-				return ReplyPage{}, fmt.Errorf("invalid GitHub reply link")
+				return ReplyPage{}, errReplyLink
 			}
 			switch strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(attrs), ";")) {
 			case `rel="prev"`, `rel="first"`, `rel="last"`:
 			case `rel="next"`:
-				n, err := c.replyPageNumber(target[1:], path, activeQuery)
-				if err != nil || n != activePage+1 || result.Next != "" {
-					return ReplyPage{}, fmt.Errorf("invalid GitHub reply continuation")
+				next := c.namedReplyLink(target[1:], path)
+				n, size, err := c.parseReplyNext(next, path, baseQuery)
+				if err != nil || n != activePage+1 || size != activePerPage || result.Next != "" {
+					return ReplyPage{}, fmt.Errorf("%w: invalid continuation", errReplyLink)
 				}
-				result.Next = target[1:]
+				result.Next = next
 			default:
-				return ReplyPage{}, fmt.Errorf("invalid GitHub reply link relation")
+				return ReplyPage{}, fmt.Errorf("%w: unsupported relation", errReplyLink)
 			}
 		}
 	}
@@ -142,17 +146,17 @@ func (c *Client) ReplyPage(ctx context.Context, repo string, since time.Time, ne
 		PullURL string `json:"pull_request_url"`
 	}
 	if err := json.Unmarshal(data, &rows); err != nil {
-		return ReplyPage{}, fmt.Errorf("decode GitHub reply page: %w", err)
+		return ReplyPage{}, fmt.Errorf("%w: decode: %w", errReplyPage, err)
 	}
 	if rows == nil || len(rows) > activePerPage || len(rows) == 0 && result.Next != "" {
-		return ReplyPage{}, fmt.Errorf("invalid GitHub reply page")
+		return ReplyPage{}, errReplyPage
 	}
 	prefix := strings.TrimSuffix(c.BaseURL, "/") + "/repos/" + repo + "/pulls/"
 	for i, row := range rows {
 		text := row.PullURL[strings.LastIndexByte(row.PullURL, '/')+1:]
 		number, err := strconv.Atoi(text)
 		if err != nil || number <= 0 || !strings.EqualFold(row.PullURL, prefix+strconv.Itoa(number)) || row.ID <= 0 || row.InReplyToID < 0 || row.CreatedAt.IsZero() || row.UpdatedAt.Before(row.CreatedAt) || i > 0 && row.UpdatedAt.Before(rows[i-1].UpdatedAt) {
-			return ReplyPage{}, fmt.Errorf("invalid GitHub reply comment at index %d", i)
+			return ReplyPage{}, fmt.Errorf("%w: comment at index %d", errReplyPage, i)
 		}
 		result.Comments = append(result.Comments, ReplyComment{PullComment: pullCommentFromPayload(row.pullCommentPayload), UpdatedAt: row.UpdatedAt, Number: number})
 	}
@@ -189,24 +193,19 @@ func (c *Client) parseReplyNext(next, path string, baseQuery url.Values) (int, i
 	return n, perPage, nil
 }
 
-func (c *Client) replyPageNumber(next, path string, query url.Values) (int, error) {
-	u, err := url.Parse(next)
-	if err != nil || u.User != nil || strings.Contains(next, "#") {
-		return 0, fmt.Errorf("invalid GitHub reply URL")
-	}
+// GitHub can return a numeric repository alias in Link for a named request.
+// Only borrow its query. The caller validates all parameters and always
+// requests the original named repository, never the ID from the header.
+func (c *Client) namedReplyLink(next, path string) string {
 	base := strings.TrimSuffix(c.BaseURL, "/")
-	target, _, err := c.requestURL(next)
-	if err != nil || !strings.HasPrefix(target, base+path+"?") {
-		return 0, fmt.Errorf("unexpected GitHub reply endpoint")
+	alias, ok := strings.CutPrefix(next, base+"/repositories/")
+	if !ok {
+		return next
 	}
-	q, err := url.ParseQuery(u.RawQuery)
-	n, e := strconv.Atoi(q.Get("page"))
-	if err != nil || e != nil || n < 2 || len(q["page"]) != 1 || q.Get("page") != strconv.Itoa(n) {
-		return 0, fmt.Errorf("invalid GitHub reply page number")
+	idText, query, ok := strings.Cut(alias, "/pulls/comments?")
+	id, err := strconv.ParseInt(idText, 10, 64)
+	if !ok || err != nil || id <= 0 || strconv.FormatInt(id, 10) != idText {
+		return next
 	}
-	q.Del("page")
-	if q.Encode() != query.Encode() {
-		return 0, fmt.Errorf("unexpected GitHub reply query")
-	}
-	return n, nil
+	return base + path + "?" + query
 }

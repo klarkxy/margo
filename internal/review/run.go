@@ -80,16 +80,17 @@ type Failure struct {
 }
 
 type AgentReport struct {
-	Name      string      `json:"name"`
-	Kind      string      `json:"kind"`
-	Group     int         `json:"group"`
-	Direction string      `json:"direction,omitempty"`
-	Files     []string    `json:"files"`
-	Model     string      `json:"model,omitempty"`
-	Stats     agent.Stats `json:"stats"`
-	Findings  int         `json:"findings,omitempty"`
-	Failed    bool        `json:"failed"`
-	Error     string      `json:"error,omitempty"`
+	Name      string         `json:"name"`
+	Kind      string         `json:"kind"`
+	Group     int            `json:"group"`
+	Direction string         `json:"direction,omitempty"`
+	Files     []string       `json:"files"`
+	Model     string         `json:"model,omitempty"`
+	Stats     agent.Stats    `json:"stats"`
+	Findings  int            `json:"findings,omitempty"`
+	Failed    bool           `json:"failed"`
+	Error     string         `json:"error,omitempty"`
+	limit     *llm.HTTPError // In-memory signal only, never restored from a checkpoint.
 }
 
 type Result struct {
@@ -122,12 +123,6 @@ func normalizePlan(plan string) string {
 		return "survey"
 	default:
 		return plan
-	}
-}
-
-func markTimeoutStop(report *AgentReport, err error) {
-	if errors.Is(err, ErrReviewTimeout) && report.Stats.StopReason == agent.StopReasonNone {
-		report.Stats.StopReason = agent.StopReasonDeadline
 	}
 }
 
@@ -481,30 +476,13 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	recheckStarted := false
 	recheckCtx, cancelRecheck := context.WithCancel(ctx)
 	defer cancelRecheck()
-	var (
-		deferredSurvey      *agent.Result
-		deferredWorkerCount int
-		deferredPlannerWarm bool
-	)
+	var historyFor func(Endpoint) []llm.Message
 	recheckCP := cp
-	startRecheck := func(survey *agent.Result, workerCount int, plannerWarm bool) {
-		if opts.RefreshPrior != nil {
-			deferredSurvey = survey
-			deferredWorkerCount = workerCount
-			deferredPlannerWarm = plannerWarm
-			return
-		}
-		if len(opts.Input.Prior) == 0 || recheckStarted {
+	startRecheck := func() {
+		if opts.RefreshPrior != nil || len(opts.Input.Prior) == 0 || recheckStarted {
 			return
 		}
 		recheckStarted = true
-		historyFor := func(Endpoint) []llm.Message { return nil }
-		if survey != nil {
-			s := *survey
-			historyFor = func(ep Endpoint) []llm.Message {
-				return buildDirectionHistory(opts, common, s, ep, workerCount, plannerWarm)
-			}
-		}
 		go func() {
 			// Rebuttals require a direct numbered read of the current head.
 			recheckEnv := env
@@ -584,7 +562,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	switch {
 	case len(reviewed) == 0:
 		progress("recheck")
-		startRecheck(nil, 1, true)
+		startRecheck()
 	default:
 		var surveyRes agent.Result
 		var surveyReport AgentReport
@@ -625,7 +603,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
-					if !missingModelEndpoint(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
+					if !endpointBlocksFallback(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
 						err = nil
 						plannerFallback = true
 						result.Warnings = append(result.Warnings, "Review planner failed and fell back to a single general review direction; architectural direction assessment is unavailable.")
@@ -645,6 +623,13 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				if len(opts.Input.Prior) > 0 && opts.RefreshPrior == nil {
 					workerCount++
 				}
+				var verbatim bool
+				historyFor, verbatim = directionHistory(opts, common, surveyRes, workerCount, plannerWarm)
+				// A successful, single-turn Planner just warmed this exact prefix.
+				// Keep the barrier for new prefixes, spillover and unknown usage.
+				if verbatim && plannerWarm && plannerUsage.CacheRead > 0 && plannerReport.Stats.Turns == 1 && len(opts.Overflow) == 0 {
+					gate = nil
+				}
 				for i, direction := range directions {
 					k := i + 1
 					_ = manifestBuilder.RegisterDirection(fmt.Sprintf("d:%d", k), fmt.Sprintf("%d. %s", k, direction.Name))
@@ -652,8 +637,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				_ = manifestBuilder.SealDirections()
 				activeDirections = directions
 				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewersWithCheckpoint(
-					ctx, opts, common, directions, surveyRes, toolset, artifacts, cp, !plannerFallback, gate, workerCount, plannerWarm, addUsage, progress,
-					func() { startRecheck(&surveyRes, workerCount, plannerWarm) },
+					ctx, opts, common, directions, historyFor, toolset, artifacts, cp, !plannerFallback, gate, addUsage, progress, startRecheck,
 				)
 				for i, dir := range directions {
 					if i >= len(reviewers) {
@@ -690,7 +674,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			input.Prior = fresh
 			opts.Input = &input
 			opts.RefreshPrior = nil
-			startRecheck(deferredSurvey, deferredWorkerCount, deferredPlannerWarm)
+			startRecheck()
 		}
 	}
 	var recheckErr error
@@ -710,7 +694,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		if recheck.failure != nil {
 			result.Failures = append(result.Failures, *recheck.failure)
 		}
-	} else if missingModelEndpoint(err) && len(opts.Input.Prior) > 0 {
+	} else if endpointBlocksFallback(err) && len(opts.Input.Prior) > 0 {
 		if saved, report, ok := cp.recheckState(); ok {
 			result.Rechecks = saved
 			result.Agents = append(result.Agents, report)
@@ -1234,10 +1218,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	obs.RecordQueueWait(time.Since(queueStart))
 	if err != nil {
 		err = timeoutError(ctx, err, opts.Timeout)
-		report.Failed = true
-		report.Stats.Failed = true
-		markTimeoutStop(&report, err)
-		report.Error = llm.SanitizeErrorText(err.Error())
+		report.fail(err)
 		return agent.Result{}, report, err
 	}
 	defer release()
@@ -1251,9 +1232,21 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	}
 	surveyEndpoint := opts.checkpointEndpoint()
 	resume, onCheckpoint := cp.agentHooks("survey", 0, surveyEndpoint)
+	var wrapUp *peerWrapUpCoordinator
+	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
+		wrapUp = newPeerWrapUpCoordinator(ctx, peerWrapUpConfig{
+			Total:            1,
+			RemainingTime:    budget.remaining,
+			SoftTimeFraction: surveyTimeFraction,
+			TimeMessage:      surveyTimeMessage,
+		})
+		defer wrapUp.Close()
+		wrapUp.MarkStarted(0)
+	}
 	cfg := agent.RunConfig{
 		Model:           opts.Model,
 		CheckpointModel: surveyEndpoint,
+		WrapUpSignal:    wrapUp.Signal(0),
 		Effort:          effort,
 		SessionID:       opts.sessionID,
 		System:          common.System,
@@ -1261,6 +1254,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		MaxTurns:        scaleBudget.SurveyMaxTurns,
 		ContextWindow:   contextWindow,
 		IdleTimeout:     opts.IdleTimeout,
+		CanFailover:     opts.FailoverIncomplete,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
@@ -1278,10 +1272,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	addUsage("survey", res.Usage)
 	if err != nil {
 		err = timeoutError(ctx, err, opts.Timeout)
-		report.Failed = true
-		report.Stats.Failed = true
-		markTimeoutStop(&report, err)
-		report.Error = llm.SanitizeErrorText(err.Error())
+		report.fail(err)
 	}
 	return res, report, err
 }
@@ -1311,10 +1302,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	obs.RecordQueueWait(time.Since(queueStart))
 	if err != nil {
 		err = timeoutError(ctx, err, opts.Timeout)
-		report.Failed = true
-		report.Stats.Failed = true
-		markTimeoutStop(&report, err)
-		report.Error = llm.SanitizeErrorText(err.Error())
+		report.fail(err)
 		return nil, nil, report, llm.Usage{}, err
 	}
 	defer release()
@@ -1332,6 +1320,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		MaxTurns:        3,
 		ContextWindow:   opts.ContextWindow,
 		IdleTimeout:     opts.IdleTimeout,
+		CanFailover:     opts.FailoverIncomplete,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
@@ -1347,10 +1336,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	addUsage("planner", res.Usage)
 	if runErr != nil {
 		err = timeoutError(ctx, runErr, opts.Timeout)
-		report.Failed = true
-		report.Stats.Failed = true
-		markTimeoutStop(&report, err)
-		report.Error = llm.SanitizeErrorText(err.Error())
+		report.fail(err)
 		return nil, nil, report, res.Usage, err
 	}
 	directions, assessment, err = decodeDirectionsPlanWithMax(res.Raw, scaleBudget.MaxDirections)
@@ -1368,14 +1354,12 @@ func runDirectionReviewersWithCheckpoint(
 	opts Options,
 	common CommonPrompts,
 	directions []Direction,
-	survey agent.Result,
+	historyFor func(Endpoint) []llm.Message,
 	toolset []agent.Tool,
 	artifacts *Artifacts,
 	cp *checkpointCoordinator,
 	persistCheckpoints bool,
 	gate *launchGate,
-	workerCount int,
-	plannerWarm bool,
 	addUsage func(string, llm.Usage),
 	progress func(string),
 	afterFirstGate func(),
@@ -1495,12 +1479,8 @@ func runDirectionReviewersWithCheckpoint(
 			reports[i] = AgentReport{Name: name, Kind: "reviewer", Group: k, Direction: directionLabel}
 			fail := func(err error) {
 				err = timeoutError(ctx, err, opts.Timeout)
-				text := llm.SanitizeErrorText(err.Error())
-				reports[i].Failed = true
-				reports[i].Stats.Failed = true
-				markTimeoutStop(&reports[i], err)
-				reports[i].Error = text
-				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: text}
+				reports[i].fail(err)
+				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: reports[i].Error}
 				errs[i] = err
 				outcomes[i].err = err
 				var idleErr *llm.StreamIdleError
@@ -1558,7 +1538,10 @@ func runDirectionReviewersWithCheckpoint(
 			wrapUp.MarkStarted(liveIdx)
 			defer wrapUp.MarkFinished(liveIdx)
 
-			history := buildDirectionHistory(opts, common, survey, slot.Endpoint, workerCount, plannerWarm)
+			var history []llm.Message
+			if historyFor != nil {
+				history = historyFor(slot.Endpoint)
+			}
 			var resume *agent.TurnCheckpoint
 			var onCheckpoint func(agent.TurnCheckpoint)
 			if persistCheckpoints {
@@ -1593,6 +1576,7 @@ func runDirectionReviewersWithCheckpoint(
 				SearchCheckpointAfter: searchCheckpointAfter,
 				WrapUpSignal:          wrapUp.Signal(liveIdx),
 				IdleTimeout:           slot.IdleTimeout,
+				CanFailover:           opts.FailoverIncomplete,
 				Logger:                logger,
 				Observer:              agentObserverInterface(obs),
 				OnLiveEvent:           onDirLiveEvent,

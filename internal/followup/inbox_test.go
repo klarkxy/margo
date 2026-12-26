@@ -122,6 +122,57 @@ func TestReplyRestartAndMovingPages(t *testing.T) {
 	t.Logf("GETs %d: initial 1, interrupted 2 (one 503), restart 2 (one page-two retry) + moving-page verification 4", requests.Load())
 }
 
+func TestReplyVerificationRevalidatesOnlyInteriorPages(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := start.Add(time.Hour)
+	var calls, unchanged atomic.Int32
+	c := replyClient(t, func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if r.URL.Path != "/repos/o/r/pulls/comments" {
+			t.Errorf("request left original repo: %s", r.URL.Path)
+		}
+		q := r.URL.Query()
+		page, _ := strconv.Atoi(q.Get("page"))
+		if page == 0 {
+			page = 1
+		}
+		tag := fmt.Sprintf(`"page-%d"`, page)
+		wantTag := ""
+		if n == 3 || n == 6 || n == 7 {
+			wantTag = tag
+		}
+		if got := r.Header.Get("If-None-Match"); got != wantTag {
+			t.Errorf("request %d page %d validator %q, want %q", n, page, got, wantTag)
+		}
+		w.Header().Set("Date", at.Format(http.TimeFormat))
+		if wantTag != "" {
+			unchanged.Add(1)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", tag)
+		// Page two has the same body across passes, but gains a next link.
+		if page == 1 || (page == 2 && n >= 4) {
+			q.Set("page", strconv.Itoa(page+1))
+			w.Header().Set("Link", "<http://"+r.Host+"/repositories/12345/pulls/comments?"+q.Encode()+`>; rel="next"`)
+		}
+		json.NewEncoder(w).Encode([]map[string]any{{"id": 900 + page, "in_reply_to_id": 11, "created_at": at, "updated_at": at, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7"}})
+	})
+	doc, _ := fixture()
+	idx := Registered(registeredBook(t, doc), 9, func(state.PRKey) bool { return true })["o/r"]
+	db, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Poll(t.Context(), db, c, "me", "o/r", idx, start); err != nil {
+		t.Fatal(err)
+	}
+	b, err := LoadInbox(db, c.BaseURL, 9, "o/r")
+	if err != nil || calls.Load() != 8 || unchanged.Load() != 3 || len(b.Pending) != 3 || len(b.Pending[903]) != 1 || !b.Since.Equal(at.Add(-overlap)) {
+		t.Fatalf("poll: err=%v calls=%d unchanged=%d pending=%d cursor=%v", err, calls.Load(), unchanged.Load(), len(b.Pending), b.Since)
+	}
+}
+
 func TestReplyFilterAndETag(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	var calls atomic.Int32

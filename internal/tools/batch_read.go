@@ -59,7 +59,7 @@ func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedB
 	}
 
 	items := make([]validatedBatchItem, len(a.Files))
-	var uncachedBase []string
+	var uncachedBase, uncachedHead []string
 	seenBase := map[string]bool{}
 	baseRev := env.baseRevision()
 	for i, item := range a.Files {
@@ -68,6 +68,11 @@ func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedB
 			return nil, nil, err
 		}
 		items[i] = validatedBatchItem{raw: item, rel: rel, pathNote: pathNote}
+		if !item.Base && !env.Worktree {
+			if _, ok := env.cache.getHead(rel); !ok {
+				uncachedHead = append(uncachedHead, rel)
+			}
+		}
 		if item.Base && baseRev != "" && !strings.ContainsAny(rel, "\r\n") && !seenBase[rel] {
 			seenBase[rel] = true
 			if _, ok := env.cache.getBase(rel); !ok {
@@ -77,6 +82,18 @@ func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedB
 	}
 
 	ctx = readlimit.WithLimit(ctx, readlimit.RoundLimit)
+	if len(uncachedHead) >= 2 {
+		if b, ok := env.backend().(*gitTreeBackend); ok {
+			release, err := readlimit.Acquire(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			func() {
+				defer release()
+				b.preloadReads(ctx, env.cache, false, uncachedHead)
+			}()
+		}
+	}
 	var preloadedErrs map[string]error
 	if len(uncachedBase) >= 2 {
 		b := env.backend()
@@ -223,6 +240,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 		body := failures[i]
 		if o.err == nil {
 			o.prepared.complete = sizes[i] <= budgets[i]
+			o.prepared.measured = sizes[i] - len(header)
 			body = o.prepared.render(limit)
 		}
 		out.WriteString(fitBudget(body, limit))
@@ -236,49 +254,6 @@ func sumBudgets(budgets []int) int {
 		total += n
 	}
 	return total
-}
-
-// Count the complete section before water filling. A continuation footer is
-// needed only when the allocated share cannot hold that section.
-func (p preparedRead) renderBudget(limit int) int {
-	size := len(notesText(p.notes))
-	for _, note := range p.extra {
-		size += len(note) + 1
-	}
-	prefix := p.prefix
-	if p.outline {
-		prefix += " [outline]"
-	}
-	total := len(p.lines)
-	if total == 0 {
-		return size + len(prefix) + len(" (0 lines)\n(End of file - total 0 lines)\n")
-	}
-	size += len(fmt.Sprintf("%s (lines %d-%d of %d)\n", prefix, p.lo, p.hi, total))
-	if p.outline {
-		matched := 0
-		for no, line := range outlineLines(p.prefix, p.lines, p.lo, p.hi) {
-			size += max(5, len(strconv.Itoa(no))) + 3 + len(line)
-			matched++
-			if size >= limit {
-				return limit
-			}
-		}
-		return size + len(outlineFooter(p.lo, p.hi, total, matched, p.hi, p.hi < total && p.hi-p.lo+1 >= defaultReadLines, false))
-	}
-	size += len(p.footer(p.hi))
-	for no := p.lo; no <= p.hi && size < limit; no++ {
-		if end, marker := p.foldAt(no); marker != "" {
-			size += len(marker)
-			no = end
-			continue
-		}
-		text := p.lines[no-1]
-		if !p.wide {
-			text = clipLine(text)
-		}
-		size += len(text) + max(5, len(strconv.Itoa(no))) + 3
-	}
-	return min(size, limit)
 }
 
 func waterFillBudgets(sizes []int, budget int) []int {

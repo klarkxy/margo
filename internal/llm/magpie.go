@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -40,31 +41,42 @@ func magpieSettingsPath() string {
 var magpieCacheTTL = 5 * time.Minute
 
 type magpieModelsCacheKey struct {
-	baseURL string
-	apiKey  string
+	baseURL    string
+	instanceID string
+	keyHash    [sha256.Size]byte
 }
 
+// Entries are immutable after publication. Internal consumers can borrow
+// the catalog. ListMagpieModels returns a deep copy to external callers.
 type magpieModelsCacheEntry struct {
 	models  []MagpieModel
+	index   map[string]int
 	expires time.Time
 }
 
+func (entry magpieModelsCacheEntry) lookup(id string) (MagpieModel, bool) {
+	if i, ok := entry.index[id]; ok {
+		return entry.models[i], true
+	}
+	return MagpieModel{}, false
+}
+
 type magpieModelsCall struct {
-	done   chan struct{}
-	models []MagpieModel
-	err    error
+	done    chan struct{}
+	entry   magpieModelsCacheEntry
+	err     error
+	cancel  context.CancelFunc
+	waiters int
 }
 
 var (
 	magpieCacheMu   sync.Mutex
-	magpieCacheGen  uint64
 	magpieModelsMap = map[magpieModelsCacheKey]magpieModelsCacheEntry{}
 	magpieModelsFly = map[magpieModelsCacheKey]*magpieModelsCall{}
 )
 
 func ResetMagpieCache() {
 	magpieCacheMu.Lock()
-	magpieCacheGen++
 	clear(magpieModelsMap)
 	clear(magpieModelsFly)
 	magpieCacheMu.Unlock()
@@ -205,76 +217,97 @@ func cloneMagpieModels(src []MagpieModel) []MagpieModel {
 }
 
 func ListMagpieModels(ctx context.Context, provider Provider) ([]MagpieModel, error) {
-	models, _, err := listMagpieModels(ctx, provider, false)
-	return models, err
+	entry, err := listMagpieModelsFor(ctx, provider, false, "")
+	if err != nil {
+		return nil, err
+	}
+	return cloneMagpieModels(entry.models), nil
 }
 
-func listMagpieModels(ctx context.Context, provider Provider, forceRefresh bool) ([]MagpieModel, bool, error) {
+// A cached catalog missing the requested model is stale for that caller.
+// Join any ongoing read for such misses. Only explicit refreshes supersede it.
+func listMagpieModelsFor(ctx context.Context, provider Provider, forceRefresh bool, modelID string) (magpieModelsCacheEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return magpieModelsCacheEntry{}, err
+	}
+	provider.APIKey = apiKey(provider)
 	if err := validateProviderCredentials(provider); err != nil {
-		return nil, false, err
+		return magpieModelsCacheEntry{}, err
 	}
 	if _, err := ValidateBaseURL(provider.BaseURL); err != nil {
-		return nil, false, fmt.Errorf("provider %q: %w", provider.Name, err)
+		return magpieModelsCacheEntry{}, fmt.Errorf("provider %q: %w", provider.Name, err)
 	}
 	key := magpieModelsCacheKey{
-		baseURL: strings.TrimRight(provider.BaseURL, "/"),
-		apiKey:  apiKey(provider),
+		baseURL:    strings.TrimRight(provider.BaseURL, "/"),
+		instanceID: provider.InstanceID,
+		keyHash:    sha256.Sum256([]byte(provider.APIKey)),
 	}
 	now := time.Now()
 	magpieCacheMu.Lock()
 	if !forceRefresh {
 		if entry, ok := magpieModelsMap[key]; ok && now.Before(entry.expires) {
-			models := cloneMagpieModels(entry.models)
-			magpieCacheMu.Unlock()
-			return models, true, nil
-		}
-	}
-	if !forceRefresh {
-		if call, ok := magpieModelsFly[key]; ok {
-			magpieCacheMu.Unlock()
-			select {
-			case <-ctx.Done():
-				return nil, false, ctx.Err()
-			case <-call.done:
-				if call.err != nil {
-					return nil, false, call.err
-				}
-				return cloneMagpieModels(call.models), false, nil
+			if _, found := entry.index[modelID]; modelID == "" || found {
+				magpieCacheMu.Unlock()
+				return entry, nil
 			}
 		}
 	}
-	gen := magpieCacheGen
-	call := &magpieModelsCall{done: make(chan struct{})}
-	magpieModelsFly[key] = call
+	call := magpieModelsFly[key]
+	if call == nil || forceRefresh {
+		loadCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		call = &magpieModelsCall{done: make(chan struct{}), cancel: cancel}
+		magpieModelsFly[key] = call
+		go call.fetch(loadCtx, provider, key)
+	}
+	call.waiters++
 	magpieCacheMu.Unlock()
-
-	go func() {
-		models, err := fetchMagpieModelsWithRetry(context.WithoutCancel(ctx), provider)
-		magpieCacheMu.Lock()
-		if magpieModelsFly[key] == call {
-			delete(magpieModelsFly, key)
-		}
-		if err == nil && magpieCacheGen == gen {
-			magpieModelsMap[key] = magpieModelsCacheEntry{
-				models:  cloneMagpieModels(models),
-				expires: time.Now().Add(magpieCacheTTL),
-			}
-		}
-		call.models = models
-		call.err = err
-		close(call.done)
-		magpieCacheMu.Unlock()
-	}()
-
 	select {
 	case <-ctx.Done():
-		return nil, false, ctx.Err()
-	case <-call.done:
-		if call.err != nil {
-			return nil, false, call.err
+		magpieCacheMu.Lock()
+		call.waiters--
+		if call.waiters == 0 {
+			if magpieModelsFly[key] == call {
+				delete(magpieModelsFly, key)
+			}
+			call.cancel()
 		}
-		return cloneMagpieModels(call.models), false, nil
+		magpieCacheMu.Unlock()
+		return magpieModelsCacheEntry{}, ctx.Err()
+	case <-call.done:
+		return call.entry, call.err
 	}
+}
+
+func (call *magpieModelsCall) fetch(ctx context.Context, provider Provider, key magpieModelsCacheKey) {
+	defer call.cancel()
+	models, err := fetchMagpieModelsWithRetry(ctx, provider)
+	call.err = err
+	if err == nil {
+		index := make(map[string]int, len(models))
+		for i, m := range models {
+			if _, seen := index[m.ID]; !seen {
+				index[m.ID] = i
+			}
+		}
+		call.entry = magpieModelsCacheEntry{models: models, index: index}
+	}
+	magpieCacheMu.Lock()
+	// A reset or a newer refresh invalidates this flight for future callers.
+	if magpieModelsFly[key] == call {
+		delete(magpieModelsFly, key)
+		if err == nil {
+			now := time.Now()
+			for k, entry := range magpieModelsMap {
+				if !now.Before(entry.expires) {
+					delete(magpieModelsMap, k)
+				}
+			}
+			call.entry.expires = now.Add(magpieCacheTTL)
+			magpieModelsMap[key] = call.entry
+		}
+	}
+	close(call.done)
+	magpieCacheMu.Unlock()
 }
 
 func fetchMagpieModelsWithRetry(ctx context.Context, provider Provider) ([]MagpieModel, error) {
@@ -295,6 +328,12 @@ func fetchMagpieModelsWithRetry(ctx context.Context, provider Provider) ([]Magpi
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		// A catalog retry cannot resolve an account rejection or a long
+		// provider cooldown. Keep the short retry for transient failures.
+		var httpErr *HTTPError
+		if errors.As(err, &httpErr) && (!httpErr.Retryable() || httpErr.StatusCode == http.StatusTooManyRequests || httpErr.RetryAfter > listModelsRetryBackoff) {
+			return nil, err
 		}
 		lastErr = err
 	}
@@ -384,6 +423,7 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 			out = append(out, m)
 		}
 	}
+	clear(payload.Data[len(out):])
 	return out, nil
 }
 

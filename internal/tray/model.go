@@ -779,6 +779,11 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		if m.providerStatusesErr != nil {
 			m.providerStatusLoaded = false
 		}
+		for name, err := range m.providerModelErrs {
+			if errors.Is(err, api.ErrNotRunning) {
+				delete(m.providerModelRequested, name)
+			}
+		}
 	}
 	if len(m.pendingEvents) > 0 {
 		combined := make([]Event, 0, len(m.pendingEvents)+len(events))
