@@ -79,6 +79,9 @@ func TestAACRBadSelectionAndFlagsStopBeforeDispatch(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"aacr", path, "--sample", "unknown"},
+		{"aacr", path, "--sample="},
+		{"aacr", path, "--repo-root", " "},
+		{"run", "unused", "--local-repo="},
 		{"aacr", path, "--limit", "-1"},
 		{"aacr", path, "--search-checkpoint", "-1"},
 		{"run", "unused", "--search-checkpoint", "-1"},
@@ -145,6 +148,49 @@ func TestAACRSamplePathsStayLocalAndDistinct(t *testing.T) {
 	}
 }
 
+func TestAACRRootBoundsSeparateGitDirectory(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "no-config"))
+	root := t.TempDir()
+	dir := filepath.Join(root, "checkout")
+	metadata := filepath.Join(t.TempDir(), "metadata")
+	if err := git(t.Context(), root, "init", "--quiet", "--template=", "--separate-git-dir="+metadata, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := git(t.Context(), dir, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	s := AACRSample{ID: "linked", LocalRepo: "checkout", Base: "HEAD", Head: "HEAD"}
+	_, err := runAACRSample(t.Context(), s, root, "fake", t.TempDir(), review.Options{
+		Client: fixtureModel{text: `{"findings":[]}`}, Model: "fake", Plan: "survey",
+	}, store.LogSettings{})
+	if err == nil || !strings.Contains(err.Error(), "outside --repo-root") {
+		t.Fatalf("expected external Git data to be rejected, got %v", err)
+	}
+}
+
+func TestOfflineSnapshotsRejectGitDirectoryOverrides(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	for _, key := range []string{"GIT_INDEX_FILE", "GIT_DIR", "GIT_OBJECT_DIRECTORY"} {
+		t.Run(key, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "untouched")
+			t.Setenv(key, target)
+			_, _, err := localSnapshot(t.Context(), t.TempDir(), "", &Case{Base: "HEAD^", Head: "HEAD"})
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("local snapshot: %v", err)
+			}
+			_, _, err = BuildOfflineInputFromAACR(t.Context(), AACRSample{ID: "inline", Patch: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"})
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("inline patch: %v", err)
+			}
+			if _, err := os.Stat(target); !os.IsNotExist(err) {
+				t.Fatalf("unexpected redirected Git output: %v", err)
+			}
+		})
+	}
+}
+
 func TestLocalSnapshotBorrowsOnlyGitObjects(t *testing.T) {
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -172,7 +218,7 @@ func TestLocalSnapshotBorrowsOnlyGitObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := run("worktree", "list", "--porcelain")
-	dir, release, err := localSnapshot(ctx, repo, base, head)
+	dir, release, err := localSnapshot(ctx, repo, "", &Case{Base: base, Head: head})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +242,7 @@ func TestLocalSnapshotBorrowsOnlyGitObjects(t *testing.T) {
 	if got := run("worktree", "list", "--porcelain"); got != before {
 		t.Fatal("mutated source worktrees")
 	}
-	if _, _, err := localSnapshot(ctx, repo, base, "--help"); err == nil {
+	if _, _, err := localSnapshot(ctx, repo, "", &Case{Base: base, Head: "--help"}); err == nil {
 		t.Fatal("accepted a flag as a revision")
 	}
 }

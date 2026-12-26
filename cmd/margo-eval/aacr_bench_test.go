@@ -402,6 +402,18 @@ func TestAACRLocalRepoMissingCommitsFallsBackToPatchAndPureGitNormalizesBPrefix(
 		t.Fatalf("b/ prefix was not normalized against git diff: %+v", rep)
 	}
 
+	// Legacy local exports can use Git refs. Pin their commits before entering
+	// the private snapshot, which deliberately has no refs of its own.
+	runGit("tag", "baseline", base)
+	named := pureGitSample
+	named.Base, named.Head = "refs/tags/baseline", "HEAD"
+	namedReport, err := runAACRSample(t.Context(), named, "", "fake", t.TempDir(), review.Options{
+		Client: fixtureModel{text: `{"findings":[]}`}, Model: "fake", Plan: "survey",
+	}, store.LogSettings{})
+	if err != nil || namedReport.Base != base || namedReport.Head != head || namedReport.TotalExpected != 1 {
+		t.Fatalf("local revisions not pinned: base=%q head=%q error=%v", namedReport.Base, namedReport.Head, err)
+	}
+
 	// 2. Local repo missing Base/Head commits with inline Patch must fall back to Patch instead of failing!
 	fallbackSample := AACRSample{
 		ID:        "missing-sha-fallback",

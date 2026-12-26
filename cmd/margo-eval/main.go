@@ -59,6 +59,20 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
+// An explicitly empty path or sample must never silently opt into fetching,
+// case setup, or evaluating the whole corpus.
+func nonBlankFlag(fs *flag.FlagSet, name, usage string) *string {
+	var value string
+	fs.Func(name, usage, func(s string) error {
+		if strings.TrimSpace(s) == "" {
+			return fmt.Errorf("--%s cannot be empty", name)
+		}
+		value = s
+		return nil
+	})
+	return &value
+}
+
 func run(args []string) int {
 	if len(args) >= 1 {
 		switch args[0] {
@@ -80,7 +94,7 @@ func run(args []string) int {
 	planFlag := fs.String("plan", "", "planning mode")
 	timeoutFlag := fs.String("timeout", "", "active review time limit (time waiting for a worker slot does not count)")
 	outFlag := fs.String("out", "", "output directory")
-	localRepo := fs.String("local-repo", "", "use only local Git objects and skip clone, fetch, checkout and setup")
+	localRepo := nonBlankFlag(fs, "local-repo", "use only local Git objects and skip clone, fetch, checkout and setup")
 	expFlags := bindExperimentFlags(fs)
 	if err := fs.Parse(args[2:]); err != nil {
 		return 2
@@ -125,7 +139,7 @@ func run(args []string) int {
 		repoDir, err = prepareRepo(ctx, evalCase)
 	} else {
 		var cleanup func()
-		repoDir, cleanup, err = localSnapshot(ctx, *localRepo, evalCase.Base, evalCase.Head)
+		repoDir, cleanup, err = localSnapshot(ctx, *localRepo, "", &evalCase)
 		if err == nil {
 			defer cleanup()
 		}

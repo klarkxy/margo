@@ -557,6 +557,9 @@ func gitOutput(ctx context.Context, dir string, args ...string) (string, error) 
 // Git repository with base and head commits so read_file/grep/find_files never
 // touch the caller's working directory or GitHub.
 func BuildOfflineInputFromAACR(ctx context.Context, sample AACRSample) (*source.ReviewInput, func(), error) {
+	if err := checkSnapshotEnv(); err != nil {
+		return nil, nil, err
+	}
 	if strings.TrimSpace(sample.Patch) == "" {
 		return nil, nil, fmt.Errorf("AACR sample %q has no inline patch for offline mode", sample.ID)
 	}
@@ -663,25 +666,6 @@ func BuildOfflineInputFromAACR(ctx context.Context, sample AACRSample) (*source.
 	return input, cleanup, nil
 }
 
-func hasGitCommits(ctx context.Context, dir string, shas ...string) bool {
-	if dir == "" {
-		return false
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
-		return false
-	}
-	for _, sha := range shas {
-		if strings.TrimSpace(sha) == "" {
-			return false
-		}
-		cmd, err := gitx.Command(ctx, dir, "cat-file", "-e", sha+"^{commit}")
-		if err != nil || cmd.Run() != nil {
-			return false
-		}
-	}
-	return true
-}
-
 func buildFailureReport(evalCase Case, model, effort, plan string, exp review.Experiments, duration time.Duration, err error) Report {
 	rep := buildReport(evalCase, model, effort, plan, duration, review.Result{})
 	rep.Experiments = exp
@@ -721,7 +705,7 @@ func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outD
 		return rep, err
 	}
 
-	repoDir, release, localErr := localSnapshot(ctx, evalCase.Repo, evalCase.Base, evalCase.Head)
+	repoDir, release, localErr := localSnapshot(ctx, evalCase.Repo, repoRoot, &evalCase)
 	if strings.TrimSpace(sample.Patch) != "" && localErr != nil {
 		input, cleanup, err := BuildOfflineInputFromAACR(ctx, sample)
 		if err != nil {
@@ -791,9 +775,9 @@ func runAACRCommand(args []string) int {
 	datasetPath := args[0]
 	fs := flag.NewFlagSet("aacr", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	sampleFlag := fs.String("sample", "", "run just this case ID, after grouping flat comments by PR and revisions")
+	sampleFlag := nonBlankFlag(fs, "sample", "run just this case ID, after grouping flat comments by PR and revisions")
 	limitFlag := fs.Int("limit", 0, "maximum number of samples to run (0 = all)")
-	repoRootFlag := fs.String("repo-root", "", "local directory root containing cloned repositories for offline AACR evaluation")
+	repoRootFlag := nonBlankFlag(fs, "repo-root", "local directory root containing cloned repositories for offline AACR evaluation")
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
 	planFlag := fs.String("plan", "", "planning mode")
