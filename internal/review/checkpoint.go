@@ -72,6 +72,7 @@ type Checkpoint struct {
 	PlannerReport      *AgentReport        `json:"planner_report,omitempty"`
 	PlannerCold        bool                `json:"planner_cold,omitempty"`
 	PlannerPrefixInput int                 `json:"planner_prefix_input,omitempty"`
+	PlannerFullHistory *bool               `json:"planner_full_history,omitempty"`
 
 	CompletedReviewers map[string]CompletedReviewer `json:"completed_reviewers,omitempty"`
 
@@ -589,13 +590,18 @@ func (c *checkpointCoordinator) directionsState() *savedPlan {
 	// Preserve the handoff that determined the worker's base history.
 	// Older checkpoints default to warm, as before. A different endpoint
 	// always receives a synthetic history without the original tool turns.
+	cache := plannerCache{warm: !c.cp.PlannerCold && c.cp.SurveyEndpoint == c.endpoint}
+	if cache.warm {
+		cache.verifiedInput = c.cp.PlannerPrefixInput
+		cache.restoredFull = c.cp.PlannerFullHistory
+	}
 	return &savedPlan{
 		directions: dirs, assessment: finding.CloneAssessment(c.cp.Assessment), report: report,
-		cache: plannerCache{warm: !c.cp.PlannerCold && c.cp.SurveyEndpoint == c.endpoint, verifiedInput: c.cp.PlannerPrefixInput},
+		cache: cache,
 	}
 }
 
-func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, assessment *finding.Assessment, report AgentReport, cache plannerCache) {
+func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, assessment *finding.Assessment, report AgentReport, cache plannerCache, full bool) {
 	if c == nil || len(directions) == 0 {
 		return
 	}
@@ -617,8 +623,14 @@ func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, ass
 	c.cp.Directions = dirs
 	c.cp.Assessment = clonedAssessment
 	c.cp.PlannerReport = &repCopy
-	c.cp.PlannerCold = !cache.warm
-	c.cp.PlannerPrefixInput = cache.verifiedInput
+	// A planner that inherited a synthetic survey on a backup cannot
+	// establish warmth of the original survey on a later switch back.
+	c.cp.PlannerCold = !cache.warm || c.cp.SurveyEndpoint != c.endpoint
+	c.cp.PlannerPrefixInput, c.cp.PlannerFullHistory = 0, nil
+	if !c.cp.PlannerCold && cache.verifiedInput > 0 {
+		c.cp.PlannerPrefixInput = cache.verifiedInput
+		c.cp.PlannerFullHistory = &full
+	}
 	delete(c.cp.InProgressAgents, "planner")
 	seq := c.markDirtyLocked()
 	c.mu.Unlock()

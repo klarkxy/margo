@@ -596,7 +596,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			var plannerUsage llm.Usage
 			var cache plannerCache
 			plannerFallback := false
-			if saved := cp.directionsState(); saved != nil {
+			saved := cp.directionsState()
+			if saved != nil {
 				directions = saved.directions
 				plannerAssessment = saved.assessment
 				plannerReport = saved.report
@@ -609,8 +610,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				plannerDur := time.Since(planStarted)
 				result.Agents = append(result.Agents, plannerReport)
 				if err == nil {
-					cache = surveyCache(isPlannerCacheWarm(plannerUsage, plannerDur, false), plannerReport.Stats.Turns, plannerUsage)
-					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport, cache)
+					cache = opts.surveyCache(isPlannerCacheWarm(plannerUsage, plannerDur, false), plannerReport.Stats, plannerUsage)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
 					if !endpointBlocksFallback(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
@@ -635,6 +635,9 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				}
 				var verbatim bool
 				historyFor, verbatim = directionHistory(opts, common, surveyRes, workerCount, cache)
+				if saved == nil && !plannerFallback {
+					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport, cache, verbatim)
+				}
 				// A successful, single-turn Planner just warmed this exact prefix.
 				// Keep the barrier for new prefixes, spillover and unknown usage.
 				if verbatim && cache.warm && plannerUsage.CacheRead > 0 && plannerReport.Stats.Turns == 1 && len(opts.Overflow) == 0 {

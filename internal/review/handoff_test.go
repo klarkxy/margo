@@ -204,7 +204,13 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		llm.TextMessage("assistant", survey.Text),
 	}
 	measured := llm.Usage{CacheRead: 52_000, UncachedInput: 3_000}
-	warm := surveyCache(true, 1, measured)
+	astra := Options{Model: "codex/gpt-6.3-astra", Client: &llm.Client{Provider: llm.Provider{Name: "magpie"}}}
+	surveyCache := astra.surveyCache
+	oneTurn := agent.Stats{Turns: 1}
+	if (Options{}).surveyCache(true, agent.Stats{Turns: 1, StreamDrops: 1}, measured) != (plannerCache{warm: true}) {
+		t.Fatal("other endpoints inherited the Astra policy")
+	}
+	warm := surveyCache(true, oneTurn, measured)
 	for _, tc := range []struct {
 		name, provider string
 		window         int
@@ -214,10 +220,11 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		{"hot", "magpie", 272_000, warm, true},
 		{"other provider", "other", 272_000, warm, false},
 		{"no fresh usage", "magpie", 272_000, plannerCache{warm: true}, false},
-		{"expired", "magpie", 272_000, surveyCache(false, 1, measured), false},
-		{"multiple planner turns", "magpie", 272_000, surveyCache(true, 2, measured), false},
-		{"low reuse", "magpie", 272_000, surveyCache(true, 1, llm.Usage{CacheRead: 32_000, UncachedInput: 23_000}), false},
-		{"reported prompt too large", "magpie", 272_000, surveyCache(true, 1, llm.Usage{CacheRead: 95_000}), false},
+		{"expired", "magpie", 272_000, surveyCache(false, oneTurn, measured), false},
+		{"multiple planner turns", "magpie", 272_000, surveyCache(true, agent.Stats{Turns: 2}, measured), false},
+		{"different effort on retry", "magpie", 272_000, surveyCache(true, agent.Stats{Turns: 1, StreamDrops: 1}, measured), false},
+		{"low reuse", "magpie", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 32_000, UncachedInput: 23_000}), false},
+		{"reported prompt too large", "magpie", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 95_000}), false},
 		{"window too small", "magpie", 100_000, warm, false},
 		{"reported input exceeds share", "magpie", 120_000, warm, false},
 	} {
@@ -242,7 +249,7 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		key := strings.Repeat("e", 64)
 		cp := newCheckpointCoordinator(cps, key, opts.Model, false)
 		cp.recordSurveyDone(survey, AgentReport{Name: "survey"}, "task")
-		cp.recordDirectionsDone([]Direction{{Name: "checks"}}, nil, AgentReport{Name: "planner"}, warm)
+		cp.recordDirectionsDone([]Direction{{Name: "checks"}}, nil, AgentReport{Name: "planner"}, warm, true)
 		base := len(survey.Messages)
 		progress := agent.TurnCheckpoint{Model: opts.Model, BaseHistoryLen: base, CompletedTurns: 1}
 		progress.Messages = append(append([]llm.Message(nil), survey.Messages...), llm.TextMessage("user", "review"), survey.Messages[1], survey.Messages[2])
@@ -251,7 +258,7 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		retry := newCheckpointCoordinator(cps, key, opts.Model, false)
 		plan := retry.directionsState()
 		restored, _, ok := retry.surveyState(common, "task")
-		if !ok || plan == nil || plan.cache != warm {
+		if !ok || plan == nil || !plan.cache.warm || plan.cache.verifiedInput != warm.verifiedInput || plan.cache.restoredFull == nil || !*plan.cache.restoredFull {
 			t.Fatal("lost measured handoff on restart")
 		}
 		history, full := directionHistory(opts, common, restored, 7, plan.cache)
@@ -259,9 +266,24 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		if !full || resume == nil || resume.CompletedTurns != 1 {
 			t.Fatal("restored plan invalidated a completed tool turn")
 		}
+		// An estimate beyond the original threshold must not flip the
+		// layout after serialization. A smaller actual window still wins.
+		restored.Messages[1].Parts[0].ToolUse.Args = json.RawMessage(`{"escaped":"` + strings.Repeat("\\u003e", 2_000) + `"}`)
+		if _, full := directionHistory(opts, common, restored, 7, plan.cache); !full {
+			t.Fatal("recomputed layout from serialized argument length")
+		}
+		opts.ContextWindow = 96_000
+		if _, full := directionHistory(opts, common, restored, 7, plan.cache); full {
+			t.Fatal("restored history exceeded the new window share")
+		}
 		other := newCheckpointCoordinator(cps, key, "other", false)
 		if saved := other.directionsState(); saved == nil || saved.cache.warm {
 			t.Fatal("reused the original endpoint's cache on failover")
+		}
+		other.recordDirectionsDone([]Direction{{Name: "fallback"}}, nil, AgentReport{Name: "planner"}, warm, true)
+		back := newCheckpointCoordinator(cps, key, opts.Model, false)
+		if saved := back.directionsState(); saved == nil || saved.cache.warm || saved.cache.verifiedInput != 0 {
+			t.Fatal("applied the backup planner's measurement to the original endpoint")
 		}
 	})
 }

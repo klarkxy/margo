@@ -66,16 +66,25 @@ func shouldSlimSurveyHistory(opts Options, survey agent.Result, ep Endpoint, wor
 	return false
 }
 
-// Save only the measurement needed to reproduce the handoff on resume.
-// Old usage is never billed again or taken as a live cache hit.
+// Restore the handoff choice without counting the earlier measurement
+// as a live cache hit. JSON encoding may change the size of raw tool args.
 type plannerCache struct {
 	warm          bool
 	verifiedInput int
+	restoredFull  *bool
 }
 
-func surveyCache(warm bool, turns int, usage llm.Usage) plannerCache {
+func (opts Options) surveyCache(warm bool, stats agent.Stats, usage llm.Usage) plannerCache {
+	if !agent.EffortScopedCache(opts.Client, opts.Model) {
+		return plannerCache{warm: warm}
+	}
+	// A replay can change the effort, hence the prefix partition. The
+	// response then says nothing about the original reviewers' cache.
+	if stats.StreamDrops > 0 {
+		return plannerCache{}
+	}
 	p := plannerCache{warm: warm}
-	if warm && turns == 1 && usage.CacheHitRate() >= 0.8 {
+	if warm && stats.Turns == 1 && usage.CacheHitRate() >= 0.8 {
 		p.verifiedInput = usage.CacheRead + usage.UncachedInput + usage.CacheWrite
 	}
 	return p
@@ -124,10 +133,15 @@ func directionHistory(opts Options, common CommonPrompts, survey agent.Result, w
 	}
 	// Only relax the aggregate fan-out threshold. Keep the per-worker
 	// window and transcript limits, including the observed input size.
-	if !verbatim && planner.warm && planner.verifiedInput > 0 && agent.EffortScopedCache(home.Client, home.Model) &&
-		planner.verifiedInput <= min(handoffSlimSurveyTokens, home.ContextWindow*45/100) &&
-		!shouldSlimSurveyHistory(opts, survey, home, 1, true) {
-		verbatim = worthKeepingSurvey(survey.Messages, historyFor(home))
+	if planner.warm && planner.verifiedInput > 0 && agent.EffortScopedCache(home.Client, home.Model) {
+		fits := planner.verifiedInput <= min(handoffSlimSurveyTokens, home.ContextWindow*45/100)
+		if !fits {
+			verbatim = false
+		} else if planner.restoredFull != nil {
+			verbatim = *planner.restoredFull
+		} else if !verbatim && !shouldSlimSurveyHistory(opts, survey, home, 1, true) {
+			verbatim = worthKeepingSurvey(survey.Messages, historyFor(home))
+		}
 	}
 	return historyFor, verbatim
 }
