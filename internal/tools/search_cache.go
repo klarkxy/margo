@@ -59,7 +59,7 @@ func (env Env) cachedSearch(ctx context.Context, key searchKey, load func(contex
 	// Only the frozen backend and policy in this read scope are stable.
 	// Installed dependencies may live outside the snapshot.
 	if env.cache == nil || env.FS == nil || env.Worktree || !stableSearch(env.FS, key.base) ||
-		(!key.base && env.localDependencyGlob(key.glob)) || len(key.pattern)+len(key.glob) > maxSearchKey {
+		(!key.base && (env.localDependencyGlob(key.glob) || env.systemCacheGlob(key.glob))) || len(key.pattern)+len(key.glob) > maxSearchKey {
 		return load(ctx)
 	}
 	if err := env.strictErr(); err != nil {

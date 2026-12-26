@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,34 +38,158 @@ func (env Env) readBaseContent(ctx context.Context, rel string) (string, error) 
 	})
 }
 
-func (env Env) headBlob(ctx context.Context, rel string) (FileBlob, error) {
-	// A cached workspace name may now resolve through a different link.
-	if _, cached := env.cache.getHead(rel); cached && env.RepoDir != "" && (env.FS == nil || (env.FS.Name() == "local" && !env.FS.IsFrozen())) {
-		root, err := fileRoot(env.RepoDir)
-		if err != nil {
-			return FileBlob{}, err
-		}
-		if _, err := env.secureJoin(root, rel); err != nil {
-			return FileBlob{}, err
+func (env Env) headEntry(ctx context.Context, rel string) (cachedHeadFile, error) {
+	// A cached workspace or cache path may now resolve through a different link.
+	if cachedEntry, cached := env.cache.getHead(rel); cached {
+		if cachedEntry.cacheRoot != "" {
+			if _, err := env.secureJoin(cachedEntry.cacheRoot, cachedEntry.cacheSubRel); err != nil {
+				return cachedHeadFile{}, sanitizeCacheError(err, cachedEntry.cacheRoot)
+			}
+		} else if env.RepoDir != "" && (env.FS == nil || (env.FS.Name() == "local" && !env.FS.IsFrozen())) {
+			root, err := fileRoot(env.RepoDir)
+			if err != nil {
+				return cachedHeadFile{}, err
+			}
+			if _, err := env.secureJoin(root, rel); err != nil {
+				return cachedHeadFile{}, err
+			}
 		}
 	}
-	return env.cache.loadHead(ctx, rel, func(lctx context.Context) (FileBlob, error) {
-		return env.backend().ReadHead(lctx, rel)
+	return env.cache.loadHead(ctx, rel, func(lctx context.Context) (cachedHeadFile, error) {
+		return env.readHeadUncached(lctx, rel)
 	})
 }
 
-func (env Env) readHeadFile(ctx context.Context, rel string) (string, string, error) {
-	blob, err := env.headBlob(ctx, rel)
-	if err == nil && blob.Binary {
-		return "", "", fmt.Errorf("read %s: binary file (%d bytes)", rel, blob.Size)
+func (env Env) readHeadUncached(ctx context.Context, rel string) (cachedHeadFile, error) {
+	blob, err := env.backend().ReadHead(ctx, rel)
+	if err == nil {
+		// In git-tree snapshot mode with MainDir set, prefer local MainDir
+		// dependency over committed-base fallback (consistent with LayerFS and find_files/grep).
+		if blob.FromBase && !env.systemDepCacheDisabled() && env.FS != nil && env.FS.Name() == "git-tree" && env.MainDir != "" && dependencyPath(rel) {
+			if localEntry, ok, lerr := env.tryLocalMainDirDependencyRead(ctx, rel); lerr != nil {
+				return cachedHeadFile{}, lerr
+			} else if ok {
+				return localEntry, nil
+			}
+		}
+		// Verify installed JS node_modules version against PR head when served from local disk.
+		if !blob.FromBase && !env.systemDepCacheDisabled() && (!env.usesSnapshotFS() || blob.Local) {
+			if entry, handled, cerr := env.checkJSNodeModulesRead(ctx, rel, blob, true); cerr != nil {
+				return cachedHeadFile{}, cerr
+			} else if handled {
+				return entry, nil
+			}
+		}
+		return cachedHeadFile{blob: blob, origin: env.dependencyOrigin(blob)}, nil
 	}
-	return blob.Content, env.dependencyOrigin(blob), err
+
+	if env.systemDepCacheDisabled() || isPolicyError(err) || env.strictErr() != nil || ctx.Err() != nil {
+		return cachedHeadFile{}, err
+	}
+	if !errors.Is(err, os.ErrNotExist) && !layerfs.IsCode(err, "NotFound") {
+		return cachedHeadFile{}, err
+	}
+
+	// Snapshot git-tree fallback to local MainDir for node_modules/ and vendor/.
+	if env.FS != nil && env.FS.Name() == "git-tree" && env.MainDir != "" && dependencyPath(rel) {
+		if localEntry, ok, lerr := env.tryLocalMainDirDependencyRead(ctx, rel); lerr != nil {
+			return cachedHeadFile{}, lerr
+		} else if ok {
+			return localEntry, nil
+		}
+	}
+
+	// Non-hoisted repo-local .pnpm exact-version lookup for node_modules/<pkg>/...
+	if entry, handled, cerr := env.checkJSNodeModulesRead(ctx, rel, FileBlob{}, false); cerr != nil {
+		return cachedHeadFile{}, cerr
+	} else if handled {
+		return entry, nil
+	}
+
+	// Explicit gomod/... or cargo/... system cache lookup.
+	if entry, handled, cerr := env.readSystemDepCacheFile(ctx, rel, false); handled {
+		return entry, cerr
+	}
+
+	// Fallback vendor/<module>/... to Go module cache when declared in PR head go.mod.
+	if entry, handled, cerr := env.readSystemDepCacheFile(ctx, rel, true); handled {
+		return entry, cerr
+	}
+
+	return cachedHeadFile{}, err
+}
+
+func (env Env) tryLocalMainDirDependencyRead(ctx context.Context, rel string) (cachedHeadFile, bool, error) {
+	root, err := fileRoot(env.MainDir)
+	if err != nil {
+		return cachedHeadFile{}, false, err
+	}
+	target, err := env.secureJoin(root, rel)
+	if err != nil {
+		return cachedHeadFile{}, false, err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return cachedHeadFile{}, false, nil
+		}
+		return cachedHeadFile{}, false, fmt.Errorf("read %s: %s", rel, env.sanitize(err.Error()))
+	}
+	if !info.Mode().IsRegular() {
+		return cachedHeadFile{}, false, fmt.Errorf("read %s: not a regular file", rel)
+	}
+	if info.Size() > maxBatchBlobBytes {
+		return cachedHeadFile{}, false, fmt.Errorf("read %s: file size %d exceeds %d-byte limit", rel, info.Size(), maxBatchBlobBytes)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return cachedHeadFile{}, false, nil
+		}
+		return cachedHeadFile{}, false, fmt.Errorf("read %s: %s", rel, env.sanitize(err.Error()))
+	}
+	blob := FileBlob{Size: int64(len(data)), Local: true}
+	if bytes.IndexByte(data, 0) >= 0 {
+		blob.Binary = true
+	} else {
+		blob.Content = string(data)
+	}
+	if entry, handled, cerr := env.checkJSNodeModulesRead(ctx, rel, blob, true); cerr != nil {
+		return cachedHeadFile{}, false, cerr
+	} else if handled {
+		return entry, true, nil
+	}
+	return cachedHeadFile{blob: blob, origin: env.dependencyOrigin(blob)}, true, nil
+}
+
+func (env Env) headEntryOrigin(entry cachedHeadFile) string {
+	if entry.origin != "" {
+		return entry.origin
+	}
+	return env.dependencyOrigin(entry.blob)
+}
+
+func (env Env) headEntryNotes(entry cachedHeadFile) []string {
+	var out []string
+	if origin := env.headEntryOrigin(entry); origin != "" {
+		out = append(out, origin)
+	}
+	out = append(out, entry.extraNotes...)
+	return out
+}
+
+func (env Env) readHeadFile(ctx context.Context, rel string) (string, string, []string, error) {
+	entry, err := env.headEntry(ctx, rel)
+	if err == nil && entry.blob.Binary {
+		return "", "", nil, fmt.Errorf("read %s: binary file (%d bytes)", rel, entry.blob.Size)
+	}
+	return entry.blob.Content, env.headEntryOrigin(entry), entry.extraNotes, err
 }
 
 // ReadHeadContent returns the head-side text content of path when available.
 // It returns os.ErrNotExist when the file does not exist on the head side (or
-// is binary / base-only), and returns another non-nil error on read or policy
-// failure so callers can distinguish absent files from unreadable ones.
+// is binary / base-only / system-cache), and returns another non-nil error on
+// read or policy failure so callers can distinguish absent files from unreadable ones.
 func (env Env) ReadHeadContent(ctx context.Context, path string) (string, error) {
 	if env.RepoDir == "" && env.FS == nil {
 		return "", os.ErrNotExist
@@ -76,23 +201,23 @@ func (env Env) ReadHeadContent(ctx context.Context, path string) (string, error)
 	}
 	// Check already-completed head cache before applying any caller IO deadline
 	// so cached files remain readable even after a shared timeout expires.
-	if blob, ok := env.cache.getHead(rel); ok {
-		if blob.Binary || blob.FromBase || strings.ContainsRune(blob.Content, 0) {
+	if entry, ok := env.cache.getHead(rel); ok {
+		if entry.blob.Binary || entry.blob.FromBase || entry.systemCache || strings.ContainsRune(entry.blob.Content, 0) {
 			return "", os.ErrNotExist
 		}
-		return blob.Content, nil
+		return entry.blob.Content, nil
 	}
-	blob, err := env.headBlob(ctx, rel)
+	entry, err := env.headEntry(ctx, rel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || layerfs.IsCode(err, "NotFound") {
 			return "", os.ErrNotExist
 		}
 		return "", err
 	}
-	if blob.Binary || blob.FromBase || strings.ContainsRune(blob.Content, 0) {
+	if entry.blob.Binary || entry.blob.FromBase || entry.systemCache || strings.ContainsRune(entry.blob.Content, 0) {
 		return "", os.ErrNotExist
 	}
-	return blob.Content, nil
+	return entry.blob.Content, nil
 }
 
 func (env Env) dependencyOrigin(blob FileBlob) string {
@@ -112,13 +237,19 @@ func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, erro
 	}
 	rel, blob, notes := d.path, d.blob, d.notes
 	if blob.Binary {
-		return capOutput(notesText(notes)+fmt.Sprintf("%s: binary file, %d bytes\n", rel, blob.Size), env.cap()), nil
+		var b strings.Builder
+		b.WriteString(notesText(notes))
+		b.WriteString(fmt.Sprintf("%s: binary file, %d bytes\n", rel, blob.Size))
+		for _, n := range d.extraNotes {
+			b.WriteString(n + "\n")
+		}
+		return capOutput(b.String(), env.cap()), nil
 	}
 	var b strings.Builder
 	b.WriteString(notesText(notes))
 	b.WriteString(d.summary + "\n")
-	if origin := env.dependencyOrigin(blob); origin != "" {
-		b.WriteString(origin + "\n")
+	for _, n := range d.extraNotes {
+		b.WriteString(n + "\n")
 	}
 	limit := env.cap()
 	for i := d.start; i > 0 && i <= d.end; i++ {

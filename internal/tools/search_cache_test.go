@@ -215,6 +215,50 @@ func TestLayerSearchRecoversFromLiveFallback(t *testing.T) {
 	}
 }
 
+func TestPinnedGitSearchSeparatesSystemDependencyResults(t *testing.T) {
+	isolateDepCacheEnv(t)
+	dir, base := treeCacheFixture(t, 2)
+	modCache, cargoHome := t.TempDir(), t.TempDir()
+	t.Setenv("GOMODCACHE", modCache)
+	t.Setenv("CARGO_HOME", cargoHome)
+	writeFile(t, dir, "go.mod", "module example.com/root\n\nrequire example.com/library v1.0.0\n")
+	writeFile(t, dir, "Cargo.lock", `version = 3
+
+[[package]]
+name = "serde"
+version = "1.0.210"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+`)
+	gitRun(t, dir, "add", ".")
+	gitRun(t, dir, "commit", "-m", "pin dependencies")
+	head := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+	env := Env{RepoDir: dir, MainDir: dir, Base: base, FS: NewGitTreeBackend(dir, base, head, nil)}.WithReadCache()
+	for _, tc := range []struct{ root, physical, logical, ext string }{
+		{modCache, "example.com/library@v1.0.0/", "gomod/example.com/library/", ".go"},
+		{cargoHome, "registry/src/index.crates.io-6f17d22bba15001f/serde-1.0.210/src/", "cargo/serde/src/", ".rs"},
+	} {
+		writeFile(t, tc.root, tc.physical+"first"+tc.ext, "// marker from dependency\n")
+		result := runTreeReads(t, t.Context(), env, "read_file", []string{"go.mod", "Cargo.lock", tc.logical + "first" + tc.ext})[2].ToolResult
+		if result.IsError || !strings.Contains(result.Content, "[system cache:") || !strings.Contains(result.Content, "marker from dependency") {
+			t.Fatalf("missing dependency origin after grouped Git read: %.250s", result.Content)
+		}
+		for _, added := range []bool{false, true} {
+			if added {
+				writeFile(t, tc.root, tc.physical+"second"+tc.ext, "// marker from dependency\n")
+			}
+			for name, args := range map[string]string{
+				"find_files": fmt.Sprintf(`{"glob":"%s*%s"}`, tc.logical, tc.ext),
+				"grep":       fmt.Sprintf(`{"pattern":"marker","glob":"%s*%s"}`, tc.logical, tc.ext),
+			} {
+				out := callTool(t, env, name, args)
+				if !strings.Contains(out, "first"+tc.ext) || strings.Contains(out, "second"+tc.ext) != added {
+					t.Errorf("%s added=%t: %.300s", name, added, out)
+				}
+			}
+		}
+	}
+}
+
 func TestSearchCacheTracksMovingGitRefs(t *testing.T) {
 	dir, _ := treeCacheFixture(t, 2)
 	env := Env{FS: NewGitTreeBackend(dir, "HEAD", "HEAD", nil)}.WithReadCache()

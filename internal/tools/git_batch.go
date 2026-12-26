@@ -100,7 +100,7 @@ func (b *gitTreeBackend) preloadReads(ctx context.Context, cache *fileReadCache,
 			}
 		} else {
 			cache.mu.Lock()
-			cache.head[f.path] = blob
+			cache.head[f.path] = cachedHeadFile{blob: blob}
 			cache.mu.Unlock()
 		}
 	}

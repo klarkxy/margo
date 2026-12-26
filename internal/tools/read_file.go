@@ -305,7 +305,7 @@ func (env Env) buildPreparedRead(rel, content, pathNote string, a rangeArgs, bas
 }
 
 func (env Env) prepareHeadRead(ctx context.Context, rel, pathNote string, a rangeArgs) (preparedRead, error) {
-	content, origin, err := env.readHeadFile(ctx, rel)
+	content, origin, extraNotes, err := env.readHeadFile(ctx, rel)
 	if err != nil {
 		return preparedRead{}, err
 	}
@@ -313,6 +313,7 @@ func (env Env) prepareHeadRead(ctx context.Context, rel, pathNote string, a rang
 	if origin != "" {
 		extra = append(extra, origin)
 	}
+	extra = append(extra, extraNotes...)
 	p, err := env.buildPreparedRead(rel, content, pathNote, a, false, extra)
 	p.wide = env.cap() == agent.ProgramOutputCap
 	if err == nil && origin == "" && !p.outline {
