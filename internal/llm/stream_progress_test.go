@@ -70,6 +70,57 @@ func TestProgressBeforeToolIdentityAndRedactedReasoning(t *testing.T) {
 	}
 }
 
+func TestEndFramesOnlyCountNewContent(t *testing.T) {
+	const thought = `{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}`
+	const tool = `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc","name":"read","call_id":"call"}}`
+	const args = `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc","delta":"{}"}`
+	for _, tc := range []struct {
+		name, protocol, start, delta, end string
+		fresh                             bool
+	}{
+		{"thinking", ProtocolAnthropic, thought, `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"analysis"}}`, `{"type":"content_block_stop","index":0}`, false},
+		{"signature", ProtocolAnthropic, thought, `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"part"}}`, `{"type":"content_block_stop","index":0}`, false},
+		{"id only", ProtocolOpenAIResponses, tool, args, `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc","type":"function_call"}}`, false},
+		{"same arguments", ProtocolOpenAIResponses, tool, args, `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc","arguments":"{}"}`, false},
+		{"new arguments", ProtocolOpenAIResponses, tool, args, `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc","type":"function_call","arguments":"[]"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, w := io.Pipe()
+				defer w.Close()
+				go func() {
+					_, _ = io.WriteString(w, "data: "+tc.start+"\n\n")
+					time.Sleep(10 * time.Second)
+					_, _ = io.WriteString(w, "data: "+tc.delta+"\n\n")
+					time.Sleep(55 * time.Second)
+					_, _ = io.WriteString(w, "data: "+tc.end+"\n\n")
+				}()
+				client := timeoutTestClient(tc.protocol, func(*http.Request) (*http.Response, error) { return &http.Response{StatusCode: 200, Body: r}, nil })
+				start := time.Now()
+				var got error
+				closed := false
+				for ev, err := range client.Stream(t.Context(), Request{Model: "m"}) {
+					if err != nil {
+						got = err
+						break
+					}
+					if ev.Kind == EventToolCallEnd || ev.Reasoning != nil && ev.Reasoning.Complete {
+						closed = true
+					}
+				}
+				want := 70 * time.Second
+				if tc.fresh {
+					want = 125 * time.Second
+				}
+				var idle *StreamIdleError
+				if !closed || !errors.As(got, &idle) || time.Since(start) != want {
+					t.Fatalf("closed=%v elapsed=%v want=%v err=%v", closed, time.Since(start), want, got)
+				}
+			})
+		})
+	}
+}
+
 func TestResponsesCompleteReasoningProgress(t *testing.T) {
 	const first = `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"a","summary":[{"type":"summary_text","text":"first"}]}}`
 	for _, tc := range []struct {

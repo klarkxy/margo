@@ -4,11 +4,123 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
 )
+
+func TestManualFailureBackoffAfterClosingAndReopening(t *testing.T) {
+	h := newHarness(t)
+	key := state.NewPRKey("o", "r", 1)
+	now := h.clock.Now()
+	if err := h.book.SetRequest(key, state.Request{ID: "manual", Head: "same", RequestedAt: now.Add(-2 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range []state.AttemptEvent{
+		{Ev: state.EvStarted, ID: "long", RequestID: "manual", Login: "me", PR: key.String(), Head: "same", Trigger: "manual", At: now.Add(-time.Hour)},
+		{Ev: state.EvFinished, ID: "long", Outcome: state.OutcomeFailed, ErrorClass: string(policy.ErrClassProviderTransient), At: now},
+	} {
+		if err := h.store.AppendAttempt(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e, _ := recoverFinishForTest(t, h)
+	e.watcher = h.watcher
+	e.me = "me"
+	e.settings.JobTimeout = 90 * time.Minute
+	e.settings.Debounce = 10 * time.Second
+	e.observeOpenPull(key, openPull(1, "me", "same"), now)
+	pr := e.prs[key]
+	if d := policy.Decide(e.input(pr, now)); d.Reason != policy.ReasonRetryBackoff || d.Trigger != policy.TriggerManual {
+		t.Fatal(d)
+	}
+	if err := e.closePull(key); err != nil {
+		t.Fatal(err)
+	}
+	e.bgWG.Wait()
+	if e.book.Request(key) != nil {
+		t.Fatal("closed PR kept request")
+	}
+	e.observeOpenPull(key, openPull(1, "me", "same"), now)
+	d := policy.Decide(e.input(pr, now.Add(11*time.Second)))
+	if d.Action != policy.ActionWait || d.Reason != policy.ReasonRetryBackoff || !d.At.Equal(now.Add(10*time.Minute)) || d.Retry != 0 {
+		t.Fatalf("unprotected first watch: %+v", d)
+	}
+	pr.decision = d
+	if got := e.buildPRView(pr).Current; got.State != "retry" || !got.NextAt.Equal(d.At) || got.LastFailure == nil || got.LastFailure.ID != "long" {
+		t.Fatalf("hidden first watch backoff: %+v", got)
+	}
+	e.me = "other"
+	if got := e.buildPRView(pr).Current; got.LastFailure != nil || !got.NextAt.IsZero() || got.State != "unknown" {
+		t.Fatalf("another account saw backoff evidence: %+v", got)
+	}
+	e.me = "me"
+	if d := policy.Decide(e.input(pr, now.Add(10*time.Minute))); d.Action != policy.ActionRun || d.Trigger != policy.TriggerWatch || d.Retry != 0 || d.RetryTimeLimit != 75*time.Minute {
+		t.Fatalf("wrong first watch allowance: %+v", d)
+	}
+}
+
+func TestShortenedAttemptSettlesAtActualTimeLimit(t *testing.T) {
+	for _, elapsed := range []time.Duration{8 * time.Second, 10 * time.Second} {
+		t.Run(elapsed.String(), func(t *testing.T) {
+			h := newHarness(t)
+			h.cfg.Watch.AutoPost = true
+			h.cfg.Watch.Debounce = "1ms"
+			h.cfg.Watch.JobTimeout = "8m"
+			h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "same"))}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			h.advance(2 * time.Millisecond)
+			for i, spent := range []time.Duration{6 * time.Minute, 5*time.Minute + 50*time.Second} {
+				a := h.awaitStarted()
+				h.advance(spent)
+				h.finishAndWait(a.ID, ExecResult{Err: &llm.HTTPError{StatusCode: 503}})
+				h.advance(policy.Backoff(i+1) + time.Second)
+			}
+			a := h.awaitStarted()
+			if a.Retry != 2 || a.JobTimeout != 10*time.Second {
+				t.Fatalf("last allowance: %+v", a)
+			}
+			d := draftFor("o", "r", 1, "same")
+			d.Findings = []finding.Finding{{ID: "kept", Title: "verified"}}
+			d.IncompleteDirections = []string{"2. blocked"}
+			d.Coverage = &store.CoverageSummary{Status: store.CoveragePartial, CompletedDirections: 1, FailedDirections: 1}
+			h.advance(elapsed)
+			v := h.finishAndWait(a.ID, ExecResult{Draft: d, retryIfTime: &review.IncompleteRetryableError{FailedAgents: []string{"reviewer-d2"}, Cause: review.ErrReviewTimeout}})
+			if elapsed < a.JobTimeout {
+				if v.Outcome != state.OutcomeFailed || v.ErrorClass != policy.ErrClassIncompleteRetry || v.DraftID != "" {
+					t.Fatalf("premature fallback: %+v", v)
+				}
+				h.advance(policy.Backoff(3) + time.Second)
+				next := h.awaitStarted()
+				if next.Retry != 3 || next.JobTimeout != 2*time.Second {
+					t.Fatalf("lost remaining retry: %+v", next)
+				}
+				h.finishAndWait(next.ID, ExecResult{Err: &llm.HTTPError{StatusCode: 401}})
+				return
+			}
+			if v.Outcome != state.OutcomeSucceeded || v.DraftID == "" || v.Publish == nil || v.Publish.Status != "skipped" || v.Publish.Reason != ReasonDraftIncomplete {
+				t.Fatalf("terminal partial not saved locally: %+v", v)
+			}
+			saved, err := h.book.LoadDraft(v.DraftID)
+			if err != nil || !saved.IsIncomplete() || saved.Status != store.DraftOpen || saved.PublishIntent != nil || len(saved.Findings) != 1 || saved.Findings[0].Title != "verified" {
+				t.Fatalf("partial draft lost: %+v %v", saved, err)
+			}
+			h.advance(5 * time.Minute)
+			h.expectNoStart()
+			select {
+			case id := <-h.publisher.posts:
+				t.Fatalf("partial draft posted: %s", id)
+			default:
+			}
+		})
+	}
+}
 
 func TestWatchRetryShortensActualJobDeadline(t *testing.T) {
 	h := newHarness(t)

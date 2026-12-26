@@ -237,7 +237,11 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 				i = nextIdx - 1
 				continue
 			}
-			return review.Result{Model: candidate, ModelSource: activeSource, Usage: cumulativeUsage}, err
+			res := review.Result{Model: candidate, ModelSource: activeSource, Usage: cumulativeUsage, ActiveTime: activeTime}
+			if opts.shareTimeout {
+				res.ActiveTimeRemaining = passTimeout
+			}
+			return res, err
 		}
 		for _, warning := range resolved.Warnings {
 			fmt.Fprintf(stderr, "warning: %s\n", warning)

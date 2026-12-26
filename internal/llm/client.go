@@ -209,10 +209,16 @@ func (b *streamBody) Close() error {
 
 type unauthorizedKey struct{}
 
-// WithUnauthorized reports a model's 401 at header receipt, before a slow
-// error body or caller cancellation can delay or hide the rejection.
+// WithUnauthorized reports a model's 401 at header receipt or when
+// decoded in a stream, before a slow body or cancellation can hide it.
 func WithUnauthorized(ctx context.Context, notify func()) context.Context {
 	return context.WithValue(ctx, unauthorizedKey{}, notify)
+}
+
+func notifyUnauthorized(ctx context.Context) {
+	if notify, _ := ctx.Value(unauthorizedKey{}).(func()); notify != nil {
+		notify()
+	}
 }
 
 func (c *Client) post(ctx context.Context, protocol string, payload any, sessionID string, idle time.Duration) (*http.Response, error) {
@@ -255,9 +261,7 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 		defer cancel()
 		defer resp.Body.Close()
 		if resp.StatusCode == http.StatusUnauthorized {
-			if notify, _ := ctx.Value(unauthorizedKey{}).(func()); notify != nil {
-				notify()
-			}
+			notifyUnauthorized(ctx)
 		}
 		bodyTimer := time.AfterFunc(idle, cancel)
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))

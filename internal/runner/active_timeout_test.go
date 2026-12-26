@@ -17,6 +17,28 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestFailedBackupResolutionPreservesPriorTime(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	secret.UseMemoryForTest(t)
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	if err := secret.Set("home", "test"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.DefaultConfig()
+	t.Setenv("MARGO_TEST_EMPTY_CREDENTIAL", "")
+	cfg.Providers = []store.ProviderConfig{{Name: "home", Protocol: store.ProtocolOpenAIChat, BaseURL: server.URL + "/v1"}, {Name: "backup", Protocol: store.ProtocolOpenAIChat, BaseURL: server.URL + "/v1", APIKeyEnv: "MARGO_TEST_EMPTY_CREDENTIAL"}}
+	cfg.Pools = map[string]store.PoolConfig{"daily": {Strategy: store.PoolStrategyFailover, Models: []string{"home/gpt-4.1", "backup/gpt-4.1"}}}
+	calls := 0
+	res, err := executeReviewPasses(t.Context(), cfg, ReviewOptions{Model: "@daily", Timeout: 8 * time.Minute, shareTimeout: true}, nil, func(context.Context, review.Options) (review.Result, error) {
+		calls++
+		return review.Result{ActiveTime: 2 * time.Minute, ActiveTimeRemaining: 5 * time.Minute, Usage: llm.Usage{Output: 17}}, &llm.HTTPError{StatusCode: 401}
+	})
+	if !errors.Is(err, llm.ErrMissingAPIKey) || calls != 1 || res.Model != "backup/gpt-4.1" || res.Usage.Output != 17 || res.ActiveTime != 2*time.Minute || res.ActiveTimeRemaining != 5*time.Minute {
+		t.Fatalf("calls=%d model=%s usage=%d active=%s remaining=%s err=%v", calls, res.Model, res.Usage.Output, res.ActiveTime, res.ActiveTimeRemaining, err)
+	}
+}
+
 func TestActiveTimeoutAcrossOverflowRetryAndHomeFailover(t *testing.T) {
 	store.IsolateUserDirsForTest(t)
 	secret.UseMemoryForTest(t)

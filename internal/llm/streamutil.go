@@ -25,11 +25,18 @@ func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, do
 		// after generation stalls. Only model output extends the idle window.
 		snapshots := make(map[int]reasoningSnapshot)
 		emit := func(ev Event, err error) bool {
-			if err == nil && ev.Kind == eventBufferedOutput {
+			if err != nil {
+				var rejection *HTTPError
+				if errors.As(err, &rejection) && rejection.StatusCode == http.StatusUnauthorized {
+					notifyUnauthorized(ctx)
+				}
+				return yield(ev, err)
+			}
+			if ev.Kind == eventBufferedOutput {
 				timer.Reset(idle)
 				return true
 			}
-			if err == nil && streamProgress(ev, snapshots) {
+			if streamProgress(ev, snapshots) {
 				timer.Reset(idle)
 			}
 			return yield(ev, err)
@@ -117,7 +124,12 @@ func streamProgress(ev Event, snapshots map[int]reasoningSnapshot) bool {
 		if b.Protocol == ProtocolOpenAIResponses && len(b.Raw) != 0 {
 			s.readResponses(b.Raw)
 		}
-		if b.Protocol == ProtocolAnthropic && len(b.Raw) != 0 {
+		if b.Protocol == ProtocolAnthropic {
+			// content_block_stop only replays the thinking and signature
+			// deltas. A redacted block instead arrives as new raw data.
+			if len(b.Raw) == 0 {
+				return false
+			}
 			var block struct{ Type, Data string }
 			if json.Unmarshal(b.Raw, &block) == nil && block.Type == "redacted_thinking" {
 				s.encrypted = block.Data
@@ -130,7 +142,7 @@ func streamProgress(ev Event, snapshots map[int]reasoningSnapshot) bool {
 		return true
 	case EventToolCallArgsDelta:
 		return ev.ToolCall != nil && ev.ToolCall.Args != ""
-	case EventToolCallStart, EventToolCallEnd:
+	case EventToolCallStart:
 		return ev.ToolCall != nil && (ev.ToolCall.Args != "" || ev.ToolCall.Name != "" || ev.ToolCall.ID != "")
 	}
 	return false

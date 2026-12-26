@@ -283,7 +283,7 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 	case v.Reason == policy.ReasonRetryBackoff || pr.decision.Retry > 0:
 		// Policy retains attempts across identity changes. Only expose a retry
 		// when the failure that drove that sequence belongs to this run.
-		if s.LastFailure == nil || !retryFromFailure(pr.summaries, v, s.LastFailure.ID) {
+		if s.LastFailure == nil || !retryFromFailure(pr.summaries, v, s.LastFailure.ID, pr.decision.FailedAttemptID) {
 			s.Reason, s.NextAt = "", time.Time{}
 			break
 		}
@@ -294,7 +294,12 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 	return s
 }
 
-func retryFromFailure(history []policy.AttemptSummary, v *PRView, id string) bool {
+func retryFromFailure(history []policy.AttemptSummary, v *PRView, id, explicitID string) bool {
+	// A cleared manual request can delay the first watch. Bind that
+	// wait to the same owner's failure rather than a nonexistent watch.
+	if explicitID != "" {
+		return id == explicitID
+	}
 	for i := len(history) - 1; i >= 0; i-- {
 		a := history[i]
 		if req := v.Request; req != nil {

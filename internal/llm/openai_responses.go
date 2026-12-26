@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"iter"
 	"strings"
 )
@@ -123,6 +124,7 @@ type responseCalls map[int]*responseCall
 type responseCall struct {
 	itemID, callID, name string
 	pending              strings.Builder
+	fragments            maphash.Hash // Compare final arguments without retaining a second copy.
 	closed               map[string]bool
 	awaitingSnapshot     bool
 }
@@ -198,9 +200,18 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 		if c.closed == nil {
 			c.closed = make(map[string]bool)
 		}
+		// The end event still replaces the consumer's arguments. Only a
+		// different snapshot extends the idle window.
+		if args != "" && c.fragments.Sum64() != maphash.String(c.fragments.Seed(), args) && !yield(Event{Kind: eventBufferedOutput}, nil) {
+			return false
+		}
+		c.fragments.Reset()
 		c.closed[c.itemID] = true
 		c.awaitingSnapshot = false
 		c.callID, c.name, c.itemID = "", "", ""
+	}
+	if kind == EventToolCallArgsDelta {
+		c.fragments.WriteString(args)
 	}
 	return yield(Event{Kind: kind, ToolCall: &ToolCallDelta{Index: index, ID: itemID, Args: args}}, nil)
 }

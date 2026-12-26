@@ -330,6 +330,86 @@ func TestIncompleteRetryPreservesOtherWorkersLimits(t *testing.T) {
 	}
 }
 
+func TestDistinctUnnamedAndNamedModelBreakers(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Providers = []store.ProviderConfig{{BaseURL: "https://one.invalid"}, {Name: "p2", BaseURL: "https://two.invalid"}}
+	if err := store.ValidateProviders(h.cfg.Providers); err != nil {
+		t.Fatal(err)
+	}
+	const escaped, qualified = "//p2/model", "p2/model"
+	providers := []llm.Provider{{}, {Name: "p2"}}
+	p1, m1, err1 := llm.ResolveModel(escaped, providers)
+	p2, m2, err2 := llm.ResolveModel(qualified, providers)
+	if err1 != nil || err2 != nil || p1.Name == p2.Name || m1 != "p2/model" || m2 != "model" {
+		t.Fatal("invalid endpoint fixture")
+	}
+	h.cfg.Pools = map[string]store.PoolConfig{"daily": {Models: []string{escaped, qualified}}}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	e := h.engine
+	e.RecordEndpointFailure(escaped, &llm.HTTPError{StatusCode: 401})
+	h.barrier()
+	if e.IsEndpointHealthy(escaped) || !e.IsEndpointHealthy(qualified) {
+		t.Fatal("escaped model cooled down a different provider")
+	}
+	if err := e.call(h.ctx, func() error {
+		if !e.breakerOpenUntilForSelection("@daily", h.clock.Now()).IsZero() {
+			t.Error("healthy named candidate was blocked")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.recordEndpointAuth(store.CanonicalModelEndpoint(h.cfg, qualified), true)
+	if e.IsEndpointHealthy(escaped) {
+		t.Fatal("unrelated success reset authentication")
+	}
+	single := store.Config{Providers: h.cfg.Providers[:1]}
+	if store.CanonicalModelEndpoint(single, escaped) != store.CanonicalModelEndpoint(single, qualified) {
+		t.Fatal("split aliases on one unnamed provider")
+	}
+}
+
+func TestDispatchKeysSurviveProviderReload(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Providers = []store.ProviderConfig{{BaseURL: "https://old.invalid"}}
+	rx := &RunnerExecutor{Book: h.book}
+	e, err := New(Options{Store: h.store, Book: h.book, Watcher: h.watcher, Executor: rx, Clock: h.clock, LoadConfig: func() (store.Config, error) { return h.cfg, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.engine = e
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	key := store.CanonicalModelEndpoint(h.cfg, "model")
+	if err := e.call(h.ctx, func() error {
+		h.cfg.Providers = []store.ProviderConfig{{Name: "p2", BaseURL: "https://new.invalid"}}
+		e.reloadConfig()
+		e.publishSnapshot("")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.recordEndpointAuth(key, false)
+	if rx.IsEndpointHealthy(key) || !e.IsEndpointHealthy("model") {
+		t.Fatal("old rejection applied to new provider")
+	}
+	e.recordEndpointAuth(key, true)
+	rx.OnFailover(key, &llm.HTTPError{StatusCode: 429})
+	h.barrier()
+	if rx.IsEndpointHealthy(key) || !e.IsEndpointHealthy("p2/model") {
+		t.Fatal("failover re-resolved a dispatch key")
+	}
+	e.RecordEndpointFailure("model", &llm.HTTPError{StatusCode: 401})
+	h.barrier()
+	e.recordEndpointAuth(key, true)
+	if e.IsEndpointHealthy("model") {
+		t.Fatal("old success reset new provider")
+	}
+}
+
 func TestAliasBreakerAccounting(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.Model = "model"
@@ -343,7 +423,7 @@ func TestAliasBreakerAccounting(t *testing.T) {
 	h.advance(2 * time.Millisecond)
 	att := h.awaitStarted()
 	e := h.engine
-	e.recordEndpointAuth("model", false)
+	e.RecordEndpointFailure("model", &llm.HTTPError{StatusCode: 401})
 	h.barrier()
 	if e.IsEndpointHealthy("p1/model") || !e.IsEndpointHealthy("p2/model") {
 		t.Fatal("alias split or providers merged")

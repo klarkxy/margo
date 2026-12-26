@@ -10,6 +10,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 // A missing model or endpoint cannot be repaired by changing the review
@@ -31,6 +32,31 @@ func endpointBlocksFallback(err error) bool {
 		return true
 	}
 	return false
+}
+
+// Only local review limits or invalid output permit a fallback. In
+// particular, stream idle errors are provider failures even when their
+// coverage classification is timeout.
+func canKeepCompletedDirections(outcomes []reviewerOutcome) bool {
+	complete := false
+	for _, o := range outcomes {
+		if o.err == nil {
+			complete = complete || !isTruncatedStop(o.stats)
+			continue
+		}
+		if llm.IsFailoverEligibleError(o.err) {
+			return false
+		}
+		if errors.Is(o.err, ErrReviewTimeout) {
+			continue
+		}
+		switch classifyFailure(o.err) {
+		case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat:
+		default:
+			return false
+		}
+	}
+	return complete
 }
 
 type Endpoint struct {

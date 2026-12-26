@@ -179,7 +179,7 @@ type Input struct {
 }
 
 type Decision struct {
-	FailedAttemptID     string // Evidence for ReasonFailed in the current PR snapshot.
+	FailedAttemptID     string // Evidence for failure or a first watch delayed by an explicit failure.
 	InterruptedBudgetID string // Exhausted on an interruption with no failed attempt to cite.
 
 	Action           Action
@@ -664,17 +664,25 @@ func Decide(in Input) Decision {
 	if watchSeq.retryPending {
 		d.Trigger, d.Retry = TriggerWatch, watchSeq.nextRetry
 		waitUntil(watchSeq.due, ReasonRetryBackoff)
-		// Explicit retries do not advance the watch ordinal. A costly
-		// failure still sets a minimum wait before automatic work resumes.
-		for _, a := range onHead {
-			if (a.Trigger == TriggerBatchRetry || a.Trigger == TriggerManual) && (a.Outcome == state.OutcomeFailed || a.Outcome == state.OutcomeTimedOut) {
-				if delay := longFailureDelay(a); delay > 0 {
-					waitUntil(a.FinishedAt.Add(delay), ReasonRetryBackoff)
-				}
-			}
-		}
 	} else {
 		waitUntil(in.Pull.HeadSeenAt.Add(in.Settings.Debounce), ReasonDebounce)
+	}
+	// A costly explicit failure delays even the first watch after a PR
+	// reopens. It does not advance the automatic retry ordinal.
+	for _, a := range onHead {
+		if a.Trigger != TriggerBatchRetry && a.Trigger != TriggerManual {
+			continue
+		}
+		if a.Outcome != state.OutcomeFailed && a.Outcome != state.OutcomeTimedOut {
+			continue
+		}
+		if delay := longFailureDelay(a); delay > 0 {
+			due := a.FinishedAt.Add(delay)
+			waitUntil(due, ReasonRetryBackoff)
+			if !watchSeq.retryPending && d.Reason == ReasonRetryBackoff && d.At.Equal(due) {
+				d.FailedAttemptID = a.ID
+			}
+		}
 	}
 	watchLimits(in, waitUntil)
 	if d.Action == ActionWait {

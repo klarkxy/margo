@@ -191,6 +191,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		return
 	}
 	ra := pr.running
+	now := e.clock.Now()
+	// A shortened job can still finish early. Keep its local fallback only
+	// if it reached its deadline at the timestamp written to the journal.
+	if result.retryIfTime != nil && result.Err == nil {
+		spent := ra.attempt.JobTimeout > 0 && now.Sub(ra.startedAt) >= ra.attempt.JobTimeout
+		if (!spent && !errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded)) || ra.cause != "" || result.Draft == nil {
+			result.Err = result.retryIfTime
+			result.Draft = nil
+		}
+	}
 	if result.Err == nil && ra.cause == "" && e.replies.writing[key.FullName()] {
 		// Whole-review execution is complete. A later cancellation can stop
 		// publication but cannot revoke the draft while the inbox drains.
@@ -202,7 +212,6 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	e.pool.ReleaseLane(ra.lane)
 	defer ra.cancel()
 	pr.dirty = true
-	now := e.clock.Now()
 	view := e.attempts[id]
 
 	var outcome, errText string
@@ -300,7 +309,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 		// Persist the hold with the draft finish so a crash before the publication
 		// journal entry cannot strand a completed watch review.
-		if !suppressPost && !draftCoverageFailed(&draft) && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
+		if result.retryIfTime == nil && !suppressPost && !draftCoverageFailed(&draft) && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
 		checked.closedRequests = result.closedRequests
@@ -495,6 +504,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 				why = ReasonHeadChanged
 			}
 			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: why})
+		case result.retryIfTime != nil:
+			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: ReasonDraftIncomplete, Warnings: []string{"The job deadline expired. Completed directions are saved locally for manual review."}})
 		case draftCoverageFailed(result.Draft):
 			if ok {
 				e.recordPublication(pr, id, draftID, state.Publication{

@@ -491,6 +491,17 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		t.Fatalf("attempt 1 calls: d1=%d d2=%d", d1Calls, d2Calls)
 	}
 
+	// When the service may run out of time during handoff, the checkpoint
+	// must support both outcomes: keep the verified partial locally now,
+	// or retry again without re-running the clean direction.
+	fallback, err := Run(t.Context(), Options{
+		Input: input, Client: makeClient(), Model: "fake", Plan: "survey", Language: "en",
+		AttemptID: "shortened", ContextWindow: 1000, Checkpoints: NewCheckpointStore(cpDir), RetryIncomplete: true,
+	})
+	if err != nil || fallback.RetryIfTime == nil || fallback.EvidenceCheck == nil || d1Calls != 1 || len(fallback.Findings) != 1 || fallback.Findings[0].Title != "clean bug" || len(fallback.IncompleteDirections) != 1 || fallback.Coverage.ReusedDirections != 1 {
+		t.Fatalf("unusable checkpoint fallback: clean calls=%d retry=%v coverage=%+v findings=%v err=%v", d1Calls, fallback.RetryIfTime, fallback.Coverage, fallback.Findings, err)
+	}
+
 	// Final attempt with RetryIncomplete=false: dir-clean is reused from checkpoint (d1Calls stays 1),
 	// dir-truncated runs again, still hits budget limit, and is dropped cleanly without polluting findings.
 	d2Before := d2Calls

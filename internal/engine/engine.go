@@ -66,6 +66,7 @@ type Attempt struct {
 type Progress struct{ Stage, Head string }
 
 type ExecResult struct {
+	retryIfTime    *review.IncompleteRetryableError
 	endpointLimits map[string]error
 	rejected       map[state.RecheckKey]bool
 	closedRequests map[int64]bool
@@ -456,10 +457,10 @@ func New(opts Options) (*Engine, error) {
 				rx.Pool = e.pool
 			}
 			if rx.IsEndpointHealthy == nil {
-				rx.IsEndpointHealthy = e.IsEndpointHealthy
+				rx.IsEndpointHealthy = e.healthyKey
 			}
 			if rx.OnFailover == nil {
-				rx.OnFailover = e.RecordEndpointFailure
+				rx.OnFailover = e.recordFailureForKey
 			}
 		}
 	case RunnerExecutor:
@@ -467,10 +468,10 @@ func New(opts Options) (*Engine, error) {
 			rx.Pool = e.pool
 		}
 		if rx.IsEndpointHealthy == nil {
-			rx.IsEndpointHealthy = e.IsEndpointHealthy
+			rx.IsEndpointHealthy = e.healthyKey
 		}
 		if rx.OnFailover == nil {
-			rx.OnFailover = e.RecordEndpointFailure
+			rx.OnFailover = e.recordFailureForKey
 		}
 		e.executor = rx
 	}
@@ -521,20 +522,29 @@ func (e *Engine) breakerKey(endpoint string) string {
 }
 
 func (e *Engine) IsEndpointHealthy(endpoint string) bool {
-	return e.breakers.IsHealthy(e.breakerKey(endpoint), e.clock.Now())
+	return e.healthyKey(e.breakerKey(endpoint))
 }
 
-func (e *Engine) recordEndpointAuth(endpoint string, success bool) {
-	if e.breakers.RecordAuth(e.breakerKey(endpoint), success, e.clock.Now()) {
+// Worker callbacks already resolved the key with the dispatch config.
+// Reinterpreting a bare key after a reload could affect a new provider.
+func (e *Engine) healthyKey(key string) bool {
+	return e.breakers.IsHealthy(key, e.clock.Now())
+}
+
+func (e *Engine) recordEndpointAuth(key string, success bool) {
+	if e.breakers.RecordAuth(key, success, e.clock.Now()) {
 		e.send(func() { e.decideAndDispatch(nil) })
 	}
 }
 
 func (e *Engine) RecordEndpointFailure(endpoint string, err error) {
+	e.recordFailureForKey(e.breakerKey(endpoint), err)
+}
+
+func (e *Engine) recordFailureForKey(endpoint string, err error) {
 	if err == nil {
 		return
 	}
-	endpoint = e.breakerKey(endpoint)
 	class := policy.ClassifyError(err)
 	// Rejections can contain a typed HTTP 401 that affects the endpoint.
 	// RecordError keeps other request-specific rejections out of the breaker.

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/klarkxy/margo/internal/llm"
 )
 
 func TestServiceReviewWindowWithBusyPool(t *testing.T) {
@@ -50,6 +52,27 @@ func TestServiceReviewWindowWithBusyPool(t *testing.T) {
 				assertTimeoutFailure(t, "blocked reviewer", failureByAgent(t, res, "reviewer-d2").Error, tc.wantActive)
 			})
 		})
+	}
+}
+
+func TestServicePreparesOnlyLocalIncompleteDirections(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		job, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		opts := Options{AttemptID: "service", Input: testInput(), Model: "m", Client: &blockDirectionStreamer{}, RetryIncomplete: true, Timeout: 8 * time.Second, Artifacts: &Artifacts{Dir: dir}}
+		res, err := Run(job, opts)
+		if err != nil || !res.TimedOut || res.EvidenceCheck == nil || res.Coverage.ReviewedDirections() != 1 || len(res.IncompleteDirections) != 1 || res.RetryIfTime == nil || !errors.Is(res.RetryIfTime, ErrReviewTimeout) {
+			t.Fatalf("fallback not ready: timeout=%v incomplete=%v retry=%v err=%v", res.TimedOut, res.IncompleteDirections, res.RetryIfTime, err)
+		}
+	})
+	for _, err := range []error{&llm.HTTPError{StatusCode: 401}, &llm.StreamIdleError{Idle: time.Minute}, &llm.StreamBreakerError{}, context.Canceled} {
+		if canKeepCompletedDirections([]reviewerOutcome{{}, {err: err}, {err: ErrReviewTimeout}}) {
+			t.Errorf("nonlocal error became a draft: %T", err)
+		}
+	}
+	if canKeepCompletedDirections([]reviewerOutcome{{err: ErrReviewTimeout}}) {
+		t.Fatal("allowed an empty draft")
 	}
 }
 

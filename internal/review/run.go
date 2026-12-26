@@ -109,8 +109,9 @@ type Result struct {
 	UsageByAgent         map[string]llm.Usage
 	LogDir               string
 	Duration             time.Duration
-	ActiveTime           time.Duration `json:"-"` // Time charged to Timeout while at least one slot was active.
-	ActiveTimeRemaining  time.Duration `json:"-"` // Remainder after job deadline adjustments, for failover.
+	ActiveTime           time.Duration             `json:"-"` // Time charged to Timeout while at least one slot was active.
+	ActiveTimeRemaining  time.Duration             `json:"-"` // Remainder after job deadline adjustments, for failover.
+	RetryIfTime          *IncompleteRetryableError `json:"-"` // A local fallback is ready if the service cannot retry at settlement.
 	IncompleteDirections []string
 	Warnings             []string
 	Rechecks             []finding.Recheck
@@ -805,10 +806,14 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		if len(failedAgents) == 0 {
 			return nil
 		}
-		return &IncompleteRetryableError{
-			FailedAgents: failedAgents,
-			Cause:        errors.Join(retryCauses...),
+		retry := &IncompleteRetryableError{FailedAgents: failedAgents, Cause: errors.Join(retryCauses...)}
+		// The service can exhaust its last seconds during evidence checks
+		// or the handoff. Finish a usable local result before it decides.
+		if opts.AttemptID != "" && opts.RetryIncomplete && err == nil && recheckErr == nil && canKeepCompletedDirections(reviewers) {
+			result.RetryIfTime = retry
+			return nil
 		}
+		return retry
 	}
 
 	completedDirectionCount := func() int {
@@ -1063,7 +1068,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		_ = artifacts.WriteJSON("failures.json", result.Failures)
 	}
 	_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
-	if len(result.Failures) == 0 && !result.TimedOut {
+	if len(result.Failures) == 0 && !result.TimedOut && result.RetryIfTime == nil {
 		cp.clear()
 	}
 	finalize()
