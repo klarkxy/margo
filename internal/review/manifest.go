@@ -1015,8 +1015,12 @@ func classifyFailure(err error) store.FailureClass {
 	}
 	var httpErr *llm.HTTPError
 	var transportErr *llm.TransportError
-	var streamErr *llm.StreamClosedError
-	if errors.As(err, &httpErr) || errors.As(err, &transportErr) || errors.As(err, &streamErr) || llm.IsFailoverEligibleError(err) {
+	var closed *llm.StreamClosedError
+	var streamErr *llm.StreamError
+	// A non-retryable stream rejection can mention a provider setting
+	// such as budget_tokens. It says nothing about the agent's local limits.
+	if errors.As(err, &httpErr) || errors.As(err, &transportErr) || errors.As(err, &closed) ||
+		errors.As(err, &streamErr) || llm.IsFailoverEligibleError(err) {
 		return store.FailureProvider
 	}
 	switch {
@@ -1024,7 +1028,7 @@ func classifyFailure(err error) store.FailureClass {
 		return store.FailureTurnLimit
 	case strings.Contains(msg, "reached token limit") || strings.Contains(msg, "budget"):
 		return store.FailureBudget
-	case strings.Contains(msg, "invalid findings json") ||
+	case errors.Is(err, errIncompleteSurvey) || strings.Contains(msg, "invalid findings json") ||
 		strings.Contains(msg, "final reply unusable") ||
 		strings.Contains(msg, "final reply was empty") ||
 		strings.Contains(msg, "final reply was cut off"):

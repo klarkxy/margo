@@ -2,10 +2,12 @@ package review
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
@@ -163,8 +165,11 @@ func TestSurveyCorrectionDistinguishesTruncationFromProviderFailure(t *testing.T
 				}
 				return tc.reply, tc.failure
 			}}
-			_, err := runSurveyWithCompletion(t.Context(), client, agent.RunConfig{Model: "fake"}, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
+			res, err := runSurveyWithCompletion(t.Context(), client, agent.RunConfig{Model: "fake"}, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
 			var retry *IncompleteRetryableError
+			if tc.failure == nil && res.Stats.StopReason != agent.StopReasonTurns {
+				t.Errorf("missing correction stop reason: %+v", res.Stats)
+			}
 			if !errors.Is(err, tc.want) || client.calls != 2 || errors.As(err, &retry) != (tc.failure == nil) {
 				t.Fatalf("calls=%d err=%v", client.calls, err)
 			}
@@ -182,5 +187,180 @@ func TestSurveyCompletionRespectsCancellation(t *testing.T) {
 	_, err := runSurveyWithCompletion(ctx, client, agent.RunConfig{Model: "fake"}, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
 	if !errors.Is(err, context.Canceled) || client.calls != 1 {
 		t.Fatalf("continued canceled survey: calls=%d err=%v", client.calls, err)
+	}
+}
+
+func TestSurveyQuestionSectionRequiresContent(t *testing.T) {
+	const prefix = "1. Purpose: trace writes.\n2. Facts: cache is shared.\n"
+	for _, heading := range []string{
+		"Open questions (none)", "Open questions — none", "3) Open questions – none.",
+		"### 3. **Open questions** (none)", "Open questions - Is the cache invalidated?",
+		"Open questions:\n- 1. Check handling of A.", "Open questions:\n> **None.**",
+	} {
+		if incompleteSurvey(prefix+heading, true) {
+			t.Errorf("valid ending rejected: %q", heading)
+		}
+	}
+	for _, heading := range []string{
+		"Open questions:\n-", "Open questions:\n1.", "Open questions:\n  - ** \n  2) ",
+		"Open questions: > _ _", "Open questions —", "Open questions ()", "Open questions (",
+		"Open questions:\n- [ ]", "Open questions:\n---", "Open questionsExtra: text.", "Open questions are pending.",
+	} {
+		for _, zero := range []bool{false, true} {
+			if !incompleteSurvey(prefix+heading, zero) {
+				t.Errorf("missing or empty final section accepted: %q (zero usage %t)", heading, zero)
+			}
+		}
+	}
+}
+
+func TestSurveyCompletionUsesCorrectedTurnUsage(t *testing.T) {
+	const same = "Check the behavior of variant A"
+	withoutUsage := []llm.Event{{Kind: llm.EventTextDelta, Text: same}, {Kind: llm.EventDone, StopReason: "stop"}}
+	for _, tc := range []struct {
+		name    string
+		reply   []llm.Event
+		wantErr bool
+	}{
+		{"confirmed", terminalEvents("", same), false},
+		{"still uncertain", withoutUsage, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &sequenceStreamer{responses: [][]llm.Event{withoutUsage, tc.reply}}
+			res, err := runSurveyWithCompletion(t.Context(), client, agent.RunConfig{Model: "fake"}, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
+			if (err != nil) != tc.wantErr || len(client.requests) != 2 || (!tc.wantErr && res.Text != same) {
+				t.Fatalf("calls=%d result=%q err=%v", len(client.requests), res.Text, err)
+			}
+		})
+	}
+}
+
+func TestSurveyCompletionSharesTurnCeiling(t *testing.T) {
+	for _, resume := range []*agent.TurnCheckpoint{nil, {
+		Model: "fake", CompletedTurns: 2,
+		Messages: []llm.Message{llm.TextMessage("user", "Survey.")},
+	}} {
+		limit := 1
+		if resume != nil {
+			limit += resume.CompletedTurns
+		}
+		client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", cutSurvey), terminalEvents("", completeSurvey)}}
+		res, err := runSurveyWithCompletion(t.Context(), client, agent.RunConfig{Model: "fake", MaxTurns: limit, Resume: resume}, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
+		var retry *IncompleteRetryableError
+		if !errors.As(err, &retry) || !errors.Is(err, errIncompleteSurvey) || len(client.requests) != 1 ||
+			res.Stats.Turns != limit || res.Stats.StopReason != agent.StopReasonTurns || res.Stats.FormatRetries != 0 {
+			t.Errorf("ceiling=%d calls=%d stats=%+v err=%v", limit, len(client.requests), res.Stats, err)
+		}
+	}
+}
+
+func TestSurveyCompletionPreservesContextFuseBehindDeadline(t *testing.T) {
+	tool := toolCallEvents("one", "read_file", `{"path":"x.go"}`)
+	tool = append([]llm.Event{{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 3500}}}, tool...)
+	for _, failure := range []bool{false, true} {
+		reply := terminalEvents("", completeSurvey)
+		if failure {
+			reply = terminalEvents("", "")
+		}
+		client := &sequenceStreamer{responses: [][]llm.Event{tool, terminalEvents("", cutSurvey), reply}}
+		cfg := agent.RunConfig{
+			Model: "fake", MaxTurns: 8, Effort: "high", ContextWindow: 4000,
+			Tools:         []agent.Tool{staticReadTool{out: "contents"}},
+			RemainingTime: func() (time.Duration, time.Duration, bool) { return time.Second, time.Minute, true },
+		}
+		res, err := runSurveyWithCompletion(t.Context(), client, cfg, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
+		if errors.Is(err, errIncompleteSurvey) != failure || (!failure && err != nil) || len(client.requests) != 3 ||
+			!res.Stats.LimitReminderFired || res.Stats.StopReason != agent.StopReasonDeadline {
+			t.Fatalf("calls=%d err=%v stats=%+v", len(client.requests), err, res.Stats)
+		}
+		first, repair := client.requests[1], client.requests[2]
+		if first.MaxTokens <= 0 || repair.MaxTokens <= 0 || repair.MaxTokens > first.MaxTokens ||
+			repair.Effort != first.Effort || repair.ToolChoice != llm.ToolChoiceNone ||
+			agent.EstimatePromptTokens(repair.System, repair.Tools, repair.Messages)+repair.MaxTokens >= cfg.ContextWindow {
+			t.Fatalf("correction lost limits: first=%d repair=%d effort=%q", first.MaxTokens, repair.MaxTokens, repair.Effort)
+		}
+	}
+}
+
+func TestSurveyCompletionRejectsOversizedHistory(t *testing.T) {
+	for _, reported := range []bool{true, false} {
+		cut := terminalEvents("", cutSurvey)
+		if reported {
+			cut[1].Usage.UncachedInput = 1020
+		} else {
+			cut[0].Text += strings.Repeat("x", 5000)
+			cut = []llm.Event{cut[0], cut[2]}
+		}
+		client := &sequenceStreamer{responses: [][]llm.Event{cut, terminalEvents("", completeSurvey)}}
+		cfg := agent.RunConfig{Model: "fake", MaxTurns: 6, ContextWindow: 1024}
+		res, err := runSurveyWithCompletion(t.Context(), client, cfg, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
+		if !errors.Is(err, errIncompleteSurvey) || len(client.requests) != 1 || res.Stats.StopReason != agent.StopReasonContextWindow {
+			t.Fatalf("reported=%t calls=%d stats=%+v err=%v", reported, len(client.requests), res.Stats, err)
+		}
+	}
+}
+
+func TestSurveyFinalSectionAllowsLabeledListItems(t *testing.T) {
+	for _, text := range []string{
+		"1. Purpose: index.\n2. Facts: shared.\n3. Open questions:\n- Facts: are concurrent reads safe?",
+		"## Facts\nUses a map.\n## Open questions\n* **Facts:** Does the map have a lock?",
+		"- **Purpose:** index.\n- **Facts:** shared.\n- **Open questions:**\n  - Facts: does it persist?",
+		"**2. Facts**: shared.\n**3. Open questions** — none.",
+		"2) **Facts**: index.\r\n3) **Open questions (none)**",
+	} {
+		if incompleteSurvey(text, false) {
+			t.Errorf("list item mistaken for a new section: %q", text)
+		}
+	}
+}
+
+func TestSurveyCompletionPreservesResumedEffortAndTokenBudget(t *testing.T) {
+	for _, maxTokens := range []int{0, 100} {
+		client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", cutSurvey), terminalEvents("", completeSurvey)}}
+		cfg := agent.RunConfig{
+			Model: "fake", Effort: "high", MaxTurns: 6, MaxTokens: maxTokens,
+			Resume: &agent.TurnCheckpoint{Model: "fake", CompletedTurns: 2, DegradedEffortCap: "low",
+				PriorUsage: llm.Usage{Output: 90}, Messages: []llm.Message{llm.TextMessage("user", "Survey.")}},
+		}
+		res, err := runSurveyWithCompletion(t.Context(), client, cfg, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
+		if maxTokens > 0 {
+			if !errors.Is(err, errIncompleteSurvey) || len(client.requests) != 1 || res.Stats.StopReason != agent.StopReasonTokens {
+				t.Fatalf("exceeded token budget: err=%v requests=%d stats=%+v", err, len(client.requests), res.Stats)
+			}
+		} else if err != nil || len(client.requests) != 2 || client.requests[1].Effort != "low" || client.requests[1].ToolChoice != llm.ToolChoiceNone ||
+			res.Stats.Turns != 4 || res.Usage.Output != 4 {
+			t.Fatalf("lost resumed state: err=%v calls=%d stats=%+v usage=%+v", err, len(client.requests), res.Stats, res.Usage)
+		}
+	}
+}
+
+type forbiddenSurveyTool struct {
+	staticReadTool
+	called bool
+}
+
+func (s *forbiddenSurveyTool) Call(context.Context, json.RawMessage) (string, error) {
+	s.called = true
+	return "unexpected read", nil
+}
+
+func TestSurveyCompletionRejectsToolCallsWithoutCheckpointing(t *testing.T) {
+	tool := &forbiddenSurveyTool{}
+	client := &sequenceStreamer{responses: [][]llm.Event{
+		terminalEvents("", cutSurvey),
+		toolCallEvents("unexpected", "read_file", `{"path":"x.go"}`),
+	}}
+	cfg := agent.RunConfig{
+		Model: "fake", Tools: []agent.Tool{tool},
+		OnCheckpoint: func(agent.TurnCheckpoint) { t.Fatal("incomplete exchange was checkpointed") },
+	}
+	res, err := runSurveyWithCompletion(t.Context(), client, cfg, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
+	if !errors.Is(err, errIncompleteSurvey) || len(client.requests) != 2 || tool.called || res.Stats.ToolCalls["read_file"] != 1 ||
+		res.Stats.StopReason != agent.StopReasonTurns || res.Stats.FormatRetries != 1 {
+		t.Fatalf("unexpected correction: calls=%d executed=%t stats=%+v err=%v", len(client.requests), tool.called, res.Stats, err)
+	}
+	last := res.Messages[len(res.Messages)-1]
+	if len(last.Parts) == 0 || last.Parts[0].ToolResult == nil || !last.Parts[0].ToolResult.IsError || last.Parts[0].ToolResult.ToolUseID != "unexpected" {
+		t.Fatalf("missing paired rejection: %+v", last)
 	}
 }

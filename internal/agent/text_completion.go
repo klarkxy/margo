@@ -1,0 +1,70 @@
+package agent
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/klarkxy/margo/internal/llm"
+)
+
+// TextCompletion allows one tool-free correction of a plain-text reply within
+// the original run. Incomplete sees the usage of the reply it is checking.
+type TextCompletion struct {
+	Prompt     string
+	Incomplete func(text string, usage llm.Usage) bool
+}
+
+var ErrIncompleteText = errors.New("could not complete the final text within the agent limits")
+
+// Keep the original limit reason if the agent was already wrapping up. The
+// context fuse is independent of that reason (a deadline can take precedence).
+func textCompletionLimit(cfg RunConfig, turn, tokens, reportedInput int, req llm.Request, messages []llm.Message) StopReason {
+	if turn >= cfg.MaxTurns {
+		return StopReasonTurns
+	}
+	if cfg.MaxTokens > 0 && tokens >= cfg.MaxTokens {
+		return StopReasonTokens
+	}
+	// Providers can omit usage or report a larger prompt than our estimate.
+	// Reserve room for both the assistant reply and the correction instruction.
+	win := effectiveSafetyContextWindow(cfg.ContextWindow)
+	input := max(EstimatePromptTokens(req.System, req.Tools, messages),
+		reportedInput+EstimateMessagesTokens(messages[len(req.Messages):]))
+	if input+wrapUpMaxTokens(win)+32 > win {
+		return StopReasonContextWindow
+	}
+	return StopReasonNone
+}
+
+// finishReply selects the validation and retry instruction for the configured
+// output format.
+func (cfg *RunConfig) finishReply(text string, reply streamReply, retries int) (json.RawMessage, string, error) {
+	if check := cfg.TextCompletion; check != nil {
+		if truncatedStop(reply.stopReason) || text == "" || (check.Incomplete != nil && check.Incomplete(text, reply.usage)) {
+			return nil, check.Prompt, ErrIncompleteText
+		}
+		return nil, "", nil
+	}
+	if truncatedStop(reply.stopReason) {
+		feedback := "Your final reply was cut off at the output length limit. Reply again with the complete text, written more briefly so it fits."
+		if cfg.Finish != nil {
+			feedback = "Your final reply was cut off at the output length limit. Reply again with the complete JSON, and keep the text fields short so it fits."
+		}
+		return nil, feedback, errors.New("final reply was cut off at the output length limit")
+	}
+	if text == "" {
+		return nil, "Your reply was empty. Give your final reply as your task describes.", errors.New("final reply was empty")
+	}
+	if cfg.Finish == nil {
+		return nil, "", nil
+	}
+	raw, err := cfg.Finish(text)
+	if err == nil && cfg.RetryFinish != nil && retries < maxFormatRetries {
+		err = cfg.RetryFinish(raw)
+	}
+	if err != nil {
+		return raw, fmt.Sprintf("Your final reply could not be used: %v. Reply again with only the JSON, in the format your task asks for.", err), err
+	}
+	return raw, "", nil
+}

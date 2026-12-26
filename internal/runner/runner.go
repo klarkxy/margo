@@ -505,6 +505,14 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	if incremental {
 		opts.Since, opts.SinceMergeBase = baseline.HeadSHA, baseline.BaseSHA
+		for _, item := range baseline.Excluded {
+			if item.Reason == diff.ExclusionSizeLimit && item.Path != "" {
+				if opts.SinceSizeExcluded == nil {
+					opts.SinceSizeExcluded = make(map[string]bool)
+				}
+				opts.SinceSizeExcluded[item.Path] = true
+			}
+		}
 	}
 	input, cleanup, err := source.PreparePR(ctx, opts)
 	if err != nil {

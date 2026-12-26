@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/llm"
@@ -24,8 +25,46 @@ func directionTarget(tier string, maxDirs int) string {
 	return fmt.Sprintf("Aim for %d-%d directions for this %s change.", min(low, maxDirs), min(high, maxDirs), tier)
 }
 
-func undersplitPlan(b reviewScaleBudget, count int) bool {
-	return b.Tier == "xlarge" && b.MaxDirections > 1 && count == 1
+// A renamed task or a reordered list of the same checks does not create a
+// second risk axis. Keep the first occurrence and its original wording.
+func distinctDirections(dirs []Direction) []Direction {
+	normalize := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	list := func(items []string, normalize func(string) string) []string {
+		var sorted []string
+		for _, s := range items {
+			if s = normalize(s); s != "" {
+				sorted = append(sorted, s)
+			}
+		}
+		slices.Sort(sorted)
+		return slices.Compact(sorted)
+	}
+	var work, distinct []Direction
+	for _, d := range dirs {
+		key := Direction{Focus: normalize(d.Focus), Questions: list(d.Questions, normalize), Files: list(d.Files, strings.TrimSpace)}
+		if strings.TrimSpace(d.Name) == "" || (key.Focus == "" && len(key.Questions) == 0) {
+			continue
+		}
+		if slices.ContainsFunc(work, func(other Direction) bool {
+			return other.Focus == key.Focus && slices.Equal(other.Questions, key.Questions) && slices.Equal(other.Files, key.Files)
+		}) {
+			continue
+		}
+		work = append(work, key)
+		distinct = append(distinct, d)
+	}
+	return distinct
+}
+
+func checkedDirections(b reviewScaleBudget, dirs []Direction) ([]Direction, error) {
+	if b.Tier != "xlarge" || b.MaxDirections <= 1 || len(dirs) == 0 {
+		return dirs, nil
+	}
+	dirs = distinctDirections(dirs)
+	if len(dirs) < 2 {
+		return nil, errors.New("an xlarge change needs at least two distinct directions covering independent subsystems or failure modes")
+	}
+	return dirs, nil
 }
 
 // A new plan can reuse the same d:N identifiers for entirely different work.
@@ -37,9 +76,12 @@ func (c *checkpointCoordinator) validatePlanningState(b reviewScaleBudget) {
 	c.mu.Lock()
 	cp := &c.cp
 	badSurvey := cp.SurveyDone && incompleteSurvey(cp.SurveyText, false)
-	if !badSurvey && !undersplitPlan(b, len(cp.Directions)) && len(cp.Directions) <= b.MaxDirections {
-		c.mu.Unlock()
-		return
+	// Removing a duplicate would shift d:N keys, so never compact a saved plan in place.
+	if !badSurvey && len(cp.Directions) <= b.MaxDirections {
+		if distinct, err := checkedDirections(b, cp.Directions); err == nil && len(distinct) == len(cp.Directions) {
+			c.mu.Unlock()
+			return
+		}
 	}
 	if badSurvey {
 		cp.SurveyDone = false

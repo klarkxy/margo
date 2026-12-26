@@ -194,3 +194,115 @@ func TestGeneralReviewOnlyOnSmallOrMediumFormatFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestXlargeDuplicateDirectionsCannotResumeOrStartReviewers(t *testing.T) {
+	opts, key := planningCheckpoint(t, 1201)
+	d := Direction{Name: "State", Focus: "Cache writes", Questions: []string{"Is the key stable?", "Can a write race?"}}
+	dup := Direction{Name: "Other name", Focus: " Cache  writes ", Questions: []string{"Can a write race?", "Is the key stable?"}}
+	if err := opts.Checkpoints.Save(&Checkpoint{
+		Key: key, Version: checkpointFormatVersion, SurveyDone: true, SurveyText: "Survey ready.",
+		Directions:         []Direction{d, dup},
+		CompletedReviewers: map[string]CompletedReviewer{"d:1": {Report: AgentReport{Name: "obsolete"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	duplicate := `{"directions":[{"name":"State","focus":"writes","questions":["race?"]},{"name":"State","focus":"writes","questions":["race?"]}]}`
+	distinct := `{"directions":[{"name":"State","focus":"writes","questions":["race?"]},{"name":"State","focus":"writes","questions":["wrong key?"]}]}`
+	client := &sequenceStreamer{responses: [][]llm.Event{
+		terminalEvents("", duplicate), terminalEvents("", distinct), terminalEvents("", `{"findings":[]}`),
+	}}
+	opts.Client = client
+	res, err := Run(t.Context(), opts)
+	if err != nil || len(client.requests) != 4 || len(res.Manifest.Coverage.CompletedDirections) != 2 || len(res.Manifest.Coverage.ReusedDirections) != 0 {
+		t.Fatalf("duplicate plan or stale results accepted: calls=%d err=%v coverage=%+v", len(client.requests), err, res.Coverage)
+	}
+	feedback := client.requests[1].Messages
+	if !strings.Contains(feedback[len(feedback)-1].Parts[0].Text, "distinct") || client.requests[1].ToolChoice != llm.ToolChoiceNone {
+		t.Fatal("planner did not receive duplicate-direction feedback")
+	}
+	for _, rf := range []bool{false, true} {
+		validate := directionsFinishForBudget(rf, reviewScaleBudgetFor(opts.Input, opts.Intensity), nil)
+		for _, invalid := range []string{duplicate, strings.Replace(duplicate, "State", "Race", 1)} {
+			if _, err := validate(invalid); err == nil {
+				t.Errorf("accepted duplicate directions with reasoning-first=%t", rf)
+			}
+		}
+		if _, err := validate(distinct); err != nil {
+			t.Errorf("distinct questions rejected: %v", err)
+		}
+	}
+}
+
+func TestPlannerStreamRejectionPreservesProgress(t *testing.T) {
+	opts, key := planningCheckpoint(t, 401)
+	reject := &llm.StreamError{Type: "invalid_request_error", Summary: "max_tokens must be greater than thinking.budget_tokens"}
+	client := &routedTestStreamer{handler: func(call int, req llm.Request) ([]llm.Event, error) {
+		switch call {
+		case 1:
+			return terminalEvents("", "A complete survey."), nil
+		case 2:
+			return toolCallEvents("check", "read_file", `{"path":"x.go"}`), nil
+		default:
+			return nil, fmt.Errorf("upstream rejected request: %w", reject)
+		}
+	}}
+	opts.Client = client
+	res, err := Run(t.Context(), opts)
+	var retry *IncompleteRetryableError
+	if !errors.Is(err, reject) || errors.As(err, &retry) || classifyFailure(err) != store.FailureProvider ||
+		client.calls != 3 || len(res.Manifest.Coverage.Directions) != 0 {
+		t.Fatalf("wrong provider rejection handling: err=%v class=%v calls=%d", err, classifyFailure(err), client.calls)
+	}
+	saved, err := opts.Checkpoints.Load(key)
+	if err != nil || saved == nil || !saved.SurveyDone || saved.InProgressAgents["planner"].CompletedTurns != 1 {
+		t.Fatalf("planner progress lost: err=%v saved=%v", err, saved != nil)
+	}
+	next := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", directionsJSON(2)), terminalEvents("", `{"findings":[]}`)}}
+	opts.Client = next
+	res, err = Run(t.Context(), opts)
+	if err != nil || len(next.requests) != 3 || agentReportByName(t, res, "planner").Stats.Turns != 2 {
+		t.Fatalf("did not resume the saved planner: err=%v requests=%d", err, len(next.requests))
+	}
+	last := next.requests[0].Messages
+	if len(last) == 0 || last[len(last)-1].Parts[0].ToolResult == nil {
+		t.Fatal("planner lost the completed tool call")
+	}
+}
+
+func TestXlargeDispatchDropsBlankAndRepeatedDirections(t *testing.T) {
+	opts, _ := planningCheckpoint(t, 1201)
+	const mixed = `{"directions":[
+		{"name":"A","focus":"Cache","questions":["Flush?"]},
+		{"name":" ","focus":"  ","questions":["  "]},
+		{"name":"Renamed","focus":" Cache ","questions":["Flush?","Flush?"]},
+		{"name":"B","focus":"Cache","questions":["Eviction?"]}
+	]}`
+	client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", "Survey facts."), terminalEvents("", mixed), terminalEvents("", `{"findings":[]}`)}}
+	opts.Client = client
+	res, err := Run(t.Context(), opts)
+	if err != nil || len(client.requests) != 4 || len(res.Manifest.Coverage.CompletedDirections) != 2 ||
+		!strings.Contains(agentReportByName(t, res, "reviewer-d2").Direction, "B") {
+		t.Fatalf("unexpected dispatch: calls=%d err=%v coverage=%+v", len(client.requests), err, res.Coverage)
+	}
+}
+
+func TestXlargeBlankDirectionDoesNotCount(t *testing.T) {
+	b := reviewScaleBudgetForSize(1, 1201, "")
+	valid := Direction{Name: "Review", Focus: "File lifetimes", Questions: []string{"Leak?"}}
+	for _, blank := range []Direction{{}, {Name: "Placeholder", Focus: " ", Questions: []string{"\t"}}} {
+		if _, err := checkedDirections(b, []Direction{valid, blank}); err == nil {
+			t.Fatalf("blank work counted: %+v", blank)
+		}
+	}
+}
+
+func TestXlargeDirectionFileScopeIsSignificant(t *testing.T) {
+	a := Direction{Name: "A", Focus: "Cache", Questions: []string{"Leak?"}, Files: []string{"a b.go", "x.go"}}
+	b, c := a, a
+	b.Files = []string{"x.go", "a b.go"}
+	c.Files = []string{"x.go", "a  b.go"}
+	got, err := checkedDirections(reviewScaleBudgetForSize(26, 10, ""), []Direction{a, b, c})
+	if err != nil || len(got) != 2 || !slices.Equal(got[0].Files, a.Files) || !slices.Equal(got[1].Files, c.Files) {
+		t.Fatalf("lost distinct paths or reordered the plan: %+v err=%v", got, err)
+	}
+}

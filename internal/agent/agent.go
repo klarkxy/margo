@@ -47,6 +47,7 @@ type RunConfig struct {
 	ToolChoice                string
 	Finish                    func(text string) (json.RawMessage, error)
 	RetryFinish               func(json.RawMessage) error
+	TextCompletion            *TextCompletion
 	MaxTurns                  int
 	MaxTokens                 int
 	ContextWindow             int
@@ -232,12 +233,17 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 
 	defs := toolDefs(cfg.Tools)
 	var slowest time.Duration
+	completingText := false
 	for turn := startTurn; ; turn++ {
 		if turn > cfg.MaxTurns {
 			if stats.StopReason == StopReasonNone {
 				stats.StopReason = StopReasonTurns
 			}
-			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without a final reply")
+			err := errors.New("agent reached turn limit without a final reply")
+			if completingText {
+				err = ErrIncompleteText
+			}
+			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
 		}
 		cum := cumulativeUsage()
 		if cfg.MaxTokens > 0 && cum.Total() >= cfg.MaxTokens && !limitReminderActive {
@@ -261,6 +267,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			if !EffortScopedCache(client, cfg.Model) {
 				turnEffort = ""
 			}
+		}
+		if contextFuseActive || completingText {
 			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)
 		}
 		req := llm.Request{
@@ -391,74 +399,61 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if len(calls) == 0 {
 			text := strings.TrimSpace(assistantText(assistant))
 			log(cfg.Logger, "final", map[string]any{"turn": turn, "text": text})
-			var raw json.RawMessage
-			var finishErr error
-			var feedback string
-			switch {
-			case truncatedStop(stopReason):
-				finishErr = errors.New("final reply was cut off at the output length limit")
-				if cfg.Finish == nil {
-					feedback = "Your final reply was cut off at the output length limit. Reply again with the complete text, written more briefly so it fits."
-				} else {
-					feedback = "Your final reply was cut off at the output length limit. Reply again with the complete JSON, and keep the text fields short so it fits."
-				}
-			case text == "":
-				finishErr = errors.New("final reply was empty")
-				feedback = "Your reply was empty. Give your final reply as your task describes."
-			case cfg.Finish != nil:
-				raw, finishErr = cfg.Finish(text)
-				if finishErr == nil && cfg.RetryFinish != nil && stats.FormatRetries < maxFormatRetries {
-					finishErr = cfg.RetryFinish(raw)
-				}
-				if finishErr != nil {
-					feedback = fmt.Sprintf("Your final reply could not be used: %v. Reply again with only the JSON, in the format your task asks for.", finishErr)
+			raw, feedback, finishErr := cfg.finishReply(text, reply, stats.FormatRetries)
+			observeFinal := func(injected string) {
+				if cfg.Observer != nil {
+					cfg.Observer.OnTurn(TurnEvent{
+						Turn:                  turn,
+						TTFT:                  turnTTFT,
+						ActiveDuration:        time.Since(reqStart),
+						Usage:                 usage,
+						PromptTokens:          lastPromptTokens,
+						EstimatedPromptTokens: estPromptTokens,
+						StopReason:            stats.StopReason,
+						InjectedCause:         injected,
+						Timestamp:             time.Now(),
+					})
 				}
 			}
 			if finishErr == nil {
-				if cfg.Observer != nil {
-					cfg.Observer.OnTurn(TurnEvent{
-						Turn:                  turn,
-						TTFT:                  turnTTFT,
-						ActiveDuration:        time.Since(reqStart),
-						Usage:                 usage,
-						PromptTokens:          lastPromptTokens,
-						EstimatedPromptTokens: estPromptTokens,
-						StopReason:            stats.StopReason,
-						Timestamp:             time.Now(),
-					})
+				observeFinal("")
+				if completingText {
+					// Keep the evidence but omit the partial answer and repair
+					// request from the history inherited by later agents.
+					messages = append(messages[:len(messages)-3], assistant)
 				}
 				return Result{Text: text, Raw: append(json.RawMessage(nil), raw...), Usage: deltaUsage, Messages: messages, Stats: resultStats()}, nil
 			}
-			if stats.FormatRetries >= maxFormatRetries {
-				if cfg.Observer != nil {
-					cfg.Observer.OnTurn(TurnEvent{
-						Turn:                  turn,
-						TTFT:                  turnTTFT,
-						ActiveDuration:        time.Since(reqStart),
-						Usage:                 usage,
-						PromptTokens:          lastPromptTokens,
-						EstimatedPromptTokens: estPromptTokens,
-						StopReason:            stats.StopReason,
-						Timestamp:             time.Now(),
-					})
+			if cfg.TextCompletion != nil {
+				if ctx.Err() != nil {
+					observeFinal("")
+					return Result{Messages: messages, Stats: resultStats()}, ctx.Err()
 				}
+				next := append(messages, llm.TextMessage("user", feedback))
+				if reason := textCompletionLimit(cfg, turn, cumulativeUsage().Total(), lastPromptTokens, req, next); reason != StopReasonNone {
+					if stats.StopReason == StopReasonNone {
+						stats.StopReason = reason
+					}
+					observeFinal("")
+					return Result{Messages: messages, Stats: resultStats()}, ErrIncompleteText
+				}
+				// Allow one remaining turn. If the provider ignores the tool
+				// restriction, pair its calls with errors as usual, then stop.
+				// Never checkpoint the incomplete exchange.
+				cfg.MaxTurns, cfg.OnCheckpoint = turn+1, nil
+				completingText = true
+				stats.FormatRetries++
+				messages = next
+				observeFinal("format_retry")
+				continue
+			}
+			if stats.FormatRetries >= maxFormatRetries {
+				observeFinal("")
 				return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("final reply unusable after %d retries: %v", maxFormatRetries, finishErr)
 			}
 			stats.FormatRetries++
 			messages = append(messages, llm.TextMessage("user", feedback))
-			if cfg.Observer != nil {
-				cfg.Observer.OnTurn(TurnEvent{
-					Turn:                  turn,
-					TTFT:                  turnTTFT,
-					ActiveDuration:        time.Since(reqStart),
-					Usage:                 usage,
-					PromptTokens:          lastPromptTokens,
-					EstimatedPromptTokens: estPromptTokens,
-					StopReason:            stats.StopReason,
-					InjectedCause:         "format_retry",
-					Timestamp:             time.Now(),
-				})
-			}
+			observeFinal("format_retry")
 			emitCheckpoint(turn)
 			continue
 		}

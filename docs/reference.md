@@ -140,6 +140,18 @@ For automatic screening, omitted or null `watch.authors` uses `OWNER`, `MEMBER` 
 
 For `magpie/codex/gpt-6.3-astra`, switching reasoning effort can invalidate the prompt cache. Survey, planner and filter use the same effort as the reviewer by default. Context-limit wrap-up retains the current effort. Tools remain disabled in the filter and during forced wrap-up. An exact catalog entry takes precedence. When the gateway omits this route's window, Margo uses the standard 272,000-token window and ignores extended windows advertised for other routes.
 
+## Review scope and planning
+
+Margo counts added and deleted lines together. It excludes files over 3,000 changed lines. When the remaining changes exceed 20,000 lines, it prioritizes implementation code over tests, documentation, data and bulk removals. These limits apply to manual and automatic reviews. The separate `max_lines` setting controls automatic screening.
+
+After a rebase, a new or changed size exclusion prevents Margo from skipping the review as unchanged. An identical excluded patch alone does not trigger a review. On either a regular push or a rebase, Margo runs a full review if a file that the last published review excluded for size now fits. This includes the entire patch even when the latest push left that file untouched.
+
+If the survey ends with an empty **Open questions** section or appears cut off, Margo allows one tool-free correction within the remaining turn and context limits. Stating that there are no open questions is valid. If the correction cannot fit or the result is still incomplete, the review returns a retryable error before planning.
+
+The planner normally uses `medium` reasoning effort, subject to explicit overrides and model-specific cache rules. It lists directions before the assessment and aims for 1–2, 2–4, 4–8 or 6–10 directions for small, medium, large or extra-large changes, respectively. The intensity setting caps these targets. Each direction should cover one risk with up to three focused questions.
+
+Above 1,200 changed lines or 25 reviewed files, the plan must contain at least two distinct directions. Blank or repeated work does not count. Margo replans if a saved plan would need to drop or renumber directions. Only small and medium changes can fall back to a single **Full Change Review** after an invalid planner response. Cancellation, timeouts and provider errors never trigger this fallback.
+
 ## Inline Recheck Commands and Requirement Discussions
 
 When `margo serve` publishes inline findings on a monitored open PR, authorized participants can ask Margo to verify a single finding on the current commit without pushing an empty commit. Reply in Margo's original inline thread with `/margo recheck` on its own line, optionally followed by counter-evidence or a code pointer on the next line:

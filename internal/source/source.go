@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -177,6 +178,9 @@ type PROptions struct {
 	BaseSHA        string
 	BaseRef        string
 	GeneratedGlobs []string
+
+	// Actual size exclusions of the last published review.
+	SinceSizeExcluded map[string]bool
 }
 
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -511,6 +515,17 @@ func prepareRecheckHead(ctx context.Context, dir, remote, sha string) error {
 }
 
 func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input *ReviewInput) error {
+	// Recomputing the last diff under today's selection policy cannot tell
+	// us what was reviewed. A newly eligible file needs its entire PR patch,
+	// even on a linear push where the file itself was left untouched.
+	if len(opts.SinceSizeExcluded) != 0 {
+		for _, f := range input.Diff.Files {
+			if f.ExcludedReason == "" && (opts.SinceSizeExcluded[f.Path] || opts.SinceSizeExcluded[f.OldPath]) {
+				input.FullReason = "a file skipped by the last published review now fits the size limits"
+				return nil
+			}
+		}
+	}
 	reason := ""
 	rebased := false
 	switch {
@@ -641,9 +656,14 @@ func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROption
 		oldByPath[f.Path] = f
 	}
 	changed := &diff.Set{}
-	for _, f := range newSet.Reviewed() {
-		old, ok := oldByPath[f.Path]
-		if !ok || old.ExcludedReason != "" || normalizedPatch(old) != normalizedPatch(f) {
+	for _, f := range newSet.Files {
+		// Keep changed approval blockers visible to incremental no-op detection.
+		// A pure rebase with the same excluded patch still has no new work.
+		if f.ExcludedReason != "" && !f.ExcludedReason.BlocksApproval() {
+			continue
+		}
+		old := oldByPath[f.Path]
+		if old == nil || old.ExcludedReason != f.ExcludedReason || !sameRebasedPatch(old, f) {
 			changed.Files = append(changed.Files, f)
 		}
 	}
@@ -651,21 +671,16 @@ func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROption
 	return changed, nil
 }
 
-func normalizedPatch(f *diff.File) string {
-	var b strings.Builder
-	b.WriteString(string(f.Status))
-	b.WriteByte(0)
-	b.WriteString(f.OldPath)
-	b.WriteByte(0)
-	b.WriteString(f.Path)
-	for _, h := range f.Hunks {
-		for _, line := range h.Lines {
-			b.WriteByte(0)
-			b.WriteByte(byte(line.Kind))
-			b.WriteString(line.Text)
-		}
+// Compare patch content without line offsets or copies of oversized deletions.
+func sameRebasedPatch(a, b *diff.File) bool {
+	if a.Status != b.Status || a.OldPath != b.OldPath || a.Path != b.Path || a.Added != b.Added || a.Deleted != b.Deleted {
+		return false
 	}
-	return b.String()
+	return slices.EqualFunc(a.Hunks, b.Hunks, func(x, y *diff.Hunk) bool {
+		return slices.EqualFunc(x.Lines, y.Lines, func(l, r diff.Line) bool {
+			return l.Kind == r.Kind && l.Text == r.Text && l.NoEOL == r.NoEOL
+		})
+	})
 }
 
 func commitExists(ctx context.Context, dir, sha string) bool {

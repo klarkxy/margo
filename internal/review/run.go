@@ -1201,10 +1201,8 @@ func directionsFinishForBudget(reasoningFirst bool, budget reviewScaleBudget, lo
 		if err != nil {
 			return raw, err
 		}
-		if undersplitPlan(budget, len(directions)) {
-			return raw, errors.New("an xlarge change needs at least two directions covering independent subsystems or failure modes")
-		}
-		return raw, nil
+		_, err = checkedDirections(budget, directions)
+		return raw, err
 	}
 }
 
@@ -1410,6 +1408,9 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		return nil, nil, report, res.Usage, err
 	}
 	directions, assessment, err = decodeDirectionsPlanWithMax(res.Raw, scaleBudget.MaxDirections)
+	if err == nil {
+		directions, err = checkedDirections(scaleBudget, directions)
+	}
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true

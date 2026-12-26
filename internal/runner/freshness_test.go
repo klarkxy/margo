@@ -319,3 +319,165 @@ func TestPreparePRReviewPassesBaseRefAndGeneratedGlobsAndDetectsConflict(t *test
 		t.Fatalf("sink.Verdict = %q, want %q", got, sink.VerdictNeedsDecision)
 	}
 }
+
+func TestRebaseWithOnlyOversizedDeletionIsNotANoOp(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	dir := t.TempDir()
+	git := func(args ...string) string { return runRunnerGit(t, dir, args...) }
+	git("init", "--quiet")
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(subject string) string {
+		t.Helper()
+		git("add", "-A")
+		git("-c", "user.name=test", "-c", "user.email=test@example.test", "commit", "-m", subject)
+		return git("rev-parse", "HEAD")
+	}
+	bulk := strings.Repeat("var _ = 1\n", 3000)
+	write("legacy.go", "package legacy\n"+bulk)
+	base := commit("base")
+	write("feature.go", "package feature\n")
+	feature := commit("feature")
+	git("rm", "legacy.go")
+	deleted := commit("remove legacy")
+	for _, tc := range []struct {
+		name, since           string
+		changedBase, wantSkip bool
+	}{
+		{"new deletion", feature, false, false},
+		{"same deletion after pure rebase", deleted, false, true},
+		{"different deletion of the same size", deleted, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			git("checkout", "--detach", base)
+			write("unrelated.go", "package unrelated\n")
+			if tc.changedBase {
+				write("legacy.go", "package other\n"+bulk)
+			}
+			newBase := commit("advance base")
+			write("feature.go", "package feature\n")
+			git("rm", "legacy.go")
+			head := commit("rebased feature with deletion")
+			git("update-ref", "refs/pull/7/head", head)
+			input, cleanup, err := source.PreparePR(t.Context(), source.PROptions{
+				RepoDir: dir, Remote: ".", PR: &source.PRRef{Owner: "o", Repo: "r", Number: 7},
+				BaseSHA: newBase, HeadSHA: head, Since: tc.since, SinceMergeBase: base,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			if input.IncrementalReason == "" || input.Anchor == nil || !hasBlockingExclusion(input.Anchor) || len(input.Diff.Reviewed()) != 0 {
+				t.Fatalf("not an exclusion-only incremental review: reason=%q diff=%+v", input.IncrementalReason, input.Diff)
+			}
+			if got := isNoOpIncremental(t.Context(), PRRequest{SkipNoOp: true}, input, nil, false); got != tc.wantSkip {
+				t.Fatalf("skipped=%v, want %v, exclusions=%v", got, tc.wantSkip, input.Diff.Excluded())
+			}
+			excluded := input.Diff.Excluded()
+			if tc.wantSkip {
+				if len(excluded) != 0 {
+					t.Fatalf("unchanged exclusion was reopened: %v", excluded)
+				}
+			} else if len(excluded) != 1 || excluded[0].Path != "legacy.go" || excluded[0].Deleted != 3001 || excluded[0].ExcludedReason != diff.ExclusionSizeLimit {
+				t.Fatalf("missing size exclusion: %v", excluded)
+			}
+		})
+	}
+}
+
+func TestPostedSizeExclusionReopensNewlyEligibleFile(t *testing.T) {
+	// Under the old path-order rule, seven 2,800-line documents left only
+	// 400 lines for z.go. The current selector gives z.go priority.
+	local, base, _ := setupReviewPRRepo(t)
+	remote := repoCloneURL("o", "r")
+	git := func(args ...string) string { return runRunnerGit(t, local, args...) }
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(local, path), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(subject string) string {
+		t.Helper()
+		git("add", "-A")
+		git("-c", "user.name=test", "-c", "user.email=test@example.test", "commit", "-m", subject)
+		return git("rev-parse", "HEAD")
+	}
+	git("fetch", remote, "refs/heads/main")
+	git("checkout", "--detach", base)
+	for i := range 7 {
+		write(fmt.Sprintf("doc%d.md", i), strings.Repeat("reference\n", 2800))
+	}
+	write("z.go", "package z\n"+strings.Repeat("var _ = 1\n", 499))
+	posted := commit("original PR")
+	runRunnerGit(t, remote, "fetch", local, posted+":refs/heads/previous")
+	write("delta.go", "package delta\n")
+	linear := commit("new push")
+	git("checkout", "--detach", base)
+	write("outside.go", "package outside\n")
+	newBase := commit("advance base")
+	git("-c", "user.name=test", "-c", "user.email=test@example.test", "cherry-pick", posted)
+	rebased := git("rev-parse", "HEAD")
+	runRunnerGit(t, remote, "fetch", local, newBase+":refs/heads/main")
+	oldExec := executeReview
+	t.Cleanup(func() { executeReview = oldExec })
+	for _, tc := range []struct {
+		name, tip, head, excludedPath string
+		wantFull                      bool
+	}{
+		{"linear", base, linear, "z.go", true},
+		{"pure rebase", newBase, rebased, "z.go", true},
+		{"still excluded", base, linear, "doc6.md", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runRunnerGit(t, remote, "fetch", local, "+"+tc.head+":refs/pull/7/head")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/repos/o/r/pulls/7" {
+					http.NotFound(w, r)
+					return
+				}
+				fmt.Fprintf(w, `{"number":7,"state":"open","title":"Feature","html_url":"https://example.test/o/r/pull/7","user":{"login":"alice"},"head":{"sha":%q},"base":{"repo":{"full_name":"o/r"},"sha":%q,"ref":"main"}}`, tc.head, tc.tip)
+			}))
+			defer server.Close()
+			book := openBookLedger(t)
+			baseline := store.Draft{Owner: "o", Repo: "r", Number: 7, BaseSHA: base, HeadSHA: posted, Model: "fake",
+				Excluded: []store.DraftExcluded{{Path: tc.excludedPath, Reason: diff.ExclusionSizeLimit}}}
+			if err := book.SaveDraft(&baseline); err != nil {
+				t.Fatal(err)
+			}
+			if err := book.MarkDraftPosted(baseline.ID, store.PostRecord{ReviewID: 1, PostedAt: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			var captured *source.ReviewInput
+			executeReview = func(_ context.Context, _ store.Config, _ ReviewOptions, input *source.ReviewInput) (review.Result, error) {
+				captured = input
+				return review.Result{}, nil
+			}
+			deps := Deps{Config: store.Config{Model: "fake", Language: "en", Repos: []store.RepoConfig{{Name: "o/r"}}}, Ledger: book, GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}}
+			res, err := PreparePRReview(t.Context(), deps, PRRequest{Owner: "o", Repo: "r", Number: 7, SkipNoOp: true})
+			if err != nil || res.SkippedNoOp || captured == nil {
+				t.Fatalf("skipped=%t err=%v", res.SkippedNoOp, err)
+			}
+			full := captured.Anchor == nil && captured.Since == "" && captured.Base == tc.tip && strings.Contains(captured.FullReason, "size")
+			if full != tc.wantFull {
+				t.Fatalf("wrong scope: since=%q full=%q", captured.Since, captured.FullReason)
+			}
+			found := false
+			for _, file := range captured.Diff.Reviewed() {
+				if file.Path == "z.go" && file.Added == 500 {
+					found = true
+				}
+			}
+			if found != tc.wantFull {
+				t.Fatalf("reviewed full z.go patch=%t want %t", found, tc.wantFull)
+			}
+			if !tc.wantFull && (captured.Since != posted || captured.Anchor == nil) {
+				t.Fatal("unchanged size exclusion forced a full review")
+			}
+		})
+	}
+}
