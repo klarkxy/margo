@@ -373,6 +373,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	var openCalls chatToolStream
 	finishReason := ""
 	finished := false
+	var hasContent, hasReasoning bool
 	var usage chatUsageAccumulator
 	return iterateSSE(ctx, resp, idle, func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
 		if msg.Event == "error" && (msg.Data == "" || msg.Data == "[DONE]") {
@@ -383,10 +384,20 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 			return true
 		}
 		if msg.Data == "[DONE]" {
+			finished = true
+			if finishReason == "" && usage.sent == (Usage{}) {
+				if len(openCalls.order) > 0 {
+					yield(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-tool-call without finish_reason or usage"})
+					return false
+				}
+				if hasReasoning && !hasContent {
+					yield(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-reasoning without finish_reason or usage"})
+					return false
+				}
+			}
 			if !openCalls.flush(true, yield) {
 				return false
 			}
-			finished = true
 			stop := finishReason
 			if stop == "" {
 				stop = "stop"
@@ -437,11 +448,13 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 		}
 		for _, choice := range chunk.Choices {
 			if choice.Delta.Content != "" {
+				hasContent = true
 				if !yield(Event{Kind: EventTextDelta, Text: choice.Delta.Content}, nil) {
 					return false
 				}
 			}
 			if choice.Delta.ReasoningContent != "" {
+				hasReasoning = true
 				r := &ReasoningBlock{Protocol: ProtocolOpenAIChat, TextDelta: choice.Delta.ReasoningContent}
 				if !yield(Event{Kind: EventReasoningDelta, Text: choice.Delta.ReasoningContent, Reasoning: r}, nil) {
 					return false

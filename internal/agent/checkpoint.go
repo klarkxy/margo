@@ -24,6 +24,8 @@ type TurnCheckpoint struct {
 	FormatRetries          int            `json:"format_retries,omitempty"`
 	SearchCheckpointRounds int            `json:"search_checkpoint_rounds,omitempty"`
 	SearchCheckpointFired  bool           `json:"search_checkpoint_fired,omitempty"`
+	DegradedEffortCap      string         `json:"degraded_effort_cap,omitempty"`
+	StreamDrops            int            `json:"stream_drops,omitempty"`
 }
 
 func (cp *TurnCheckpoint) ValidFor(model string, baseHistoryLen int) bool {
@@ -118,5 +120,6 @@ func buildTurnCheckpoint(
 		StopReason:          stats.StopReason,
 		ToolFailureStreaks:  maps.Clone(toolFailureStreaks),
 		FormatRetries:       stats.FormatRetries,
+		StreamDrops:         stats.StreamDrops,
 	}
 }

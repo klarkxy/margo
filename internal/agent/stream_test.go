@@ -158,7 +158,7 @@ func TestBareDoneReplaysRequestWithoutPoisoningHistory(t *testing.T) {
 		if recover {
 			stream.responses = append(stream.responses, textEvents("ok", "stop"))
 		}
-		res, err := Run(t.Context(), stream, RunConfig{Model: "test", Tools: []Tool{dummyTool{}}}, []llm.Part{{Text: "task"}})
+		res, err := Run(t.Context(), stream, RunConfig{Model: "test", Tools: []Tool{dummyTool{}}, CanFailover: func() bool { return true }}, []llm.Part{{Text: "task"}})
 		if len(stream.requests) != 2 || !reflect.DeepEqual(stream.requests[0], stream.requests[1]) ||
 			res.Stats.Turns != 1 || res.Stats.FormatRetries != 0 {
 			t.Fatalf("replay changed request or turn accounting: %+v, %+v", stream.requests, res.Stats)

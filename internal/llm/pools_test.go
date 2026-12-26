@@ -79,6 +79,9 @@ func TestPoolValidateAndCandidateOrdering(t *testing.T) {
 	if !IsFailoverEligibleError(&StreamError{Prefix: "openai responses stream error", Type: "server_error", Summary: "the reply ended before it was complete"}) {
 		t.Fatal("stream error should be failover-eligible")
 	}
+	if !IsFailoverEligibleError(&StreamBreakerError{Drops: 3, Cause: &StreamClosedError{Truncated: true}}) {
+		t.Fatal("stream breaker error should be failover-eligible")
+	}
 	if IsFailoverEligibleError(context.Canceled) || IsFailoverEligibleError(context.DeadlineExceeded) {
 		t.Fatal("context cancellation/deadline must not fail over")
 	}
@@ -109,6 +112,8 @@ func TestIsTransientError(t *testing.T) {
 		&HTTPError{StatusCode: 404, Body: "not found"},
 		&HTTPError{StatusCode: 422, Body: "unprocessable"},
 		&StreamError{Code: "invalid_request_error", Summary: "bad request"},
+		&StreamBreakerError{Drops: 3, Cause: &StreamClosedError{Truncated: true}},
+		&StreamBreakerError{Drops: 3, Cause: &StreamIdleError{Idle: time.Second}},
 		errors.New("other"),
 	} {
 		if IsTransientError(err) {

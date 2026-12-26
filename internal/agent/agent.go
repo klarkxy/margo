@@ -31,36 +31,40 @@ type Streamer interface {
 }
 
 type RunConfig struct {
-	Model                 string
-	CheckpointModel       string
-	Effort                string
-	SessionID             string
-	System                string
-	Tools                 []Tool
-	ToolChoice            string
-	Finish                func(text string) (json.RawMessage, error)
-	RetryFinish           func(json.RawMessage) error
-	MaxTurns              int
-	MaxTokens             int
-	ContextWindow         int
-	ToolOutputCap         int
-	SearchCheckpointAfter int
-	SearchCheckpointText  string
-	WrapUpSignal          <-chan string
-	IdleTimeout           time.Duration
-	CanFailover           func() bool // Recheck availability before cutting short a slow retry.
-	RemainingTime         func() (remaining time.Duration, total time.Duration, ok bool)
-	History               []llm.Message
-	Resume                *TurnCheckpoint
-	OnCheckpoint          func(TurnCheckpoint)
-	Logger                Logger
-	Observer              Observer
-	OnFirstResponse       func()
-	OnReadPage            func(ReadPage)
-	OnLiveEvent           func(LiveEvent)
+	Model                     string
+	CheckpointModel           string
+	Effort                    string
+	SessionID                 string
+	System                    string
+	Tools                     []Tool
+	ToolChoice                string
+	Finish                    func(text string) (json.RawMessage, error)
+	RetryFinish               func(json.RawMessage) error
+	MaxTurns                  int
+	MaxTokens                 int
+	ContextWindow             int
+	ToolOutputCap             int
+	SearchCheckpointAfter     int
+	SearchCheckpointText      string
+	WrapUpSignal              <-chan string
+	IdleTimeout               time.Duration
+	CanFailover               func() bool // Recheck availability before cutting short a slow retry.
+	MaxConsecutiveStreamDrops int
+	RemainingTime             func() (remaining time.Duration, total time.Duration, ok bool)
+	History                   []llm.Message
+	Resume                    *TurnCheckpoint
+	OnCheckpoint              func(TurnCheckpoint)
+	Logger                    Logger
+	Observer                  Observer
+	OnFirstResponse           func()
+	OnReadPage                func(ReadPage)
+	OnLiveEvent               func(LiveEvent)
 }
 
-const maxFormatRetries = 2
+const (
+	maxFormatRetries                 = 2
+	defaultMaxConsecutiveStreamDrops = 3
+)
 
 type Logger interface {
 	Log(kind string, value any)
@@ -99,6 +103,7 @@ type Stats struct {
 	LimitReminderFired    bool           `json:"limit_reminder_fired"`
 	StopReason            StopReason     `json:"stop_reason,omitempty"`
 	FormatRetries         int            `json:"format_retries"`
+	StreamDrops           int            `json:"stream_drops,omitempty"`
 	SearchCheckpointFired bool           `json:"search_checkpoint_fired,omitempty"`
 	Failed                bool           `json:"failed"`
 }
@@ -148,6 +153,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	priorSearchFired := false
 	startTurn := 1
 
+	degradedEffortCap := ""
+
 	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
 		priorUsage = cfg.Resume.PriorUsage
@@ -159,12 +166,14 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		stats.StopReason = cfg.Resume.StopReason
 		stats.FormatRetries = cfg.Resume.FormatRetries
 		stats.SearchCheckpointFired = cfg.Resume.SearchCheckpointFired
+		stats.StreamDrops = cfg.Resume.StreamDrops
 		streaks = newToolFailureStreak(cfg.Resume.ToolFailureStreaks)
 		limitReminderUsed = cfg.Resume.LimitReminderUsed
 		limitReminderActive = cfg.Resume.LimitReminderActive
 		contextFuseActive = cfg.Resume.ContextFuseActive || cfg.Resume.StopReason == StopReasonContextWindow
 		priorSearchRounds = cfg.Resume.SearchCheckpointRounds
 		priorSearchFired = cfg.Resume.SearchCheckpointFired
+		degradedEffortCap = cfg.Resume.DegradedEffortCap
 		startTurn = cfg.Resume.CompletedTurns + 1
 	} else {
 		messages = append([]llm.Message(nil), cfg.History...)
@@ -210,6 +219,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			contextFuseActive,
 		)
 		cp.SearchCheckpointRounds, cp.SearchCheckpointFired = searchCheckpoint.state()
+		cp.DegradedEffortCap = degradedEffortCap
 		cfg.OnCheckpoint(cp)
 	}
 
@@ -231,6 +241,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		turnToolChoice := cfg.ToolChoice
 		turnEffort := cfg.Effort
+		if degradedEffortCap != "" {
+			turnEffort = capEffortToLow(turnEffort)
+		}
 		turnMaxTokens := 0
 		if limitReminderActive || contextFuseActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns) {
 			turnToolChoice = llm.ToolChoiceNone
@@ -325,7 +338,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		reqMsgCount := len(req.Messages)
 		reply, retryUsage, err := callWithRetries(ctx, client, req, streamOptions{
 			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
-			failedUsage: onFailedUsage,
+			failedUsage: onFailedUsage, logger: cfg.Logger, totalDrops: &stats.StreamDrops,
+			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
 		})
 		deltaUsage.Add(retryUsage)
 		if elapsed := time.Since(reqStart); elapsed > slowest {
@@ -796,15 +810,70 @@ func retryDelayFor(err error, retryNum int) (time.Duration, bool) {
 	return min(delay+retryJitter(delay/4), retryMaxDelay), true
 }
 
+func stepDownEffort(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "xhigh", "high", "medium":
+		return "low"
+	case "low", "minimal":
+		return ""
+	case "none":
+		return "none"
+	default:
+		return ""
+	}
+}
+
+func capEffortToLow(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "xhigh", "high", "medium":
+		return "low"
+	default:
+		return effort
+	}
+}
+
+func isEmptyOrTruncatedStreamDrop(ctx context.Context, err error, attemptUsage llm.Usage) bool {
+	if err == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var closedErr *llm.StreamClosedError
+	if errors.As(err, &closedErr) {
+		return closedErr.Truncated || (attemptUsage.Total() == 0 && attemptUsage.Reasoning == 0)
+	}
+	var idleErr *llm.StreamIdleError
+	if errors.As(err, &idleErr) {
+		return attemptUsage.Total() == 0 && attemptUsage.Reasoning == 0
+	}
+	return false
+}
+
 type streamOptions struct {
-	canFailover func() bool
-	first       func()
-	event       func(llm.Event)
-	retry       func(error, retryInfo)
-	failedUsage func(llm.Usage)
+	canFailover         func() bool
+	first               func()
+	event               func(llm.Event)
+	retry               func(error, retryInfo)
+	failedUsage         func(llm.Usage)
+	logger              Logger
+	totalDrops          *int
+	maxConsecutiveDrops int
+	degradedEffortCap   *string
 }
 
 func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts streamOptions) (streamReply, llm.Usage, error) {
+	maxConsecutiveDrops := opts.maxConsecutiveDrops
+	if maxConsecutiveDrops <= 0 {
+		maxConsecutiveDrops = defaultMaxConsecutiveStreamDrops
+	}
+	// A successful turn ends this retry loop and resets the consecutive count.
+	drops := 0
+	origEffort := req.Effort
+	steppedDownToLow := false
 	var last error
 	var failedUsage llm.Usage
 	var failedTime time.Duration
@@ -816,6 +885,9 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		}
 		reply, err := consumeStream(ctx, client, req, opts.first, observe)
 		if err == nil {
+			if steppedDownToLow && opts.degradedEffortCap != nil && *opts.degradedEffortCap == "" {
+				*opts.degradedEffortCap = "low"
+			}
 			return reply, failedUsage, nil
 		}
 		failedUsage.Add(reply.usage)
@@ -827,13 +899,40 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		info.elapsed = time.Since(info.start)
 		failedTime += info.elapsed
 		last = err
-		// Empty gateway responses can each consume an entire upstream
-		// timeout. Allow one clean replay before handing off to failover.
-		// Two slow, failed streams can consume most of a review budget.
-		// Preserve the full retry allowance for short blips or a lone
-		// endpoint. Exclude backoff from the measured provider time.
-		slow := attempt >= 1 && req.IdleTimeout > 0 && failedTime >= req.IdleTimeout && opts.canFailover != nil && opts.canFailover()
-		if attempt == 3 || attempt >= 1 && (err == emptyStream || slow) {
+		if ctx.Err() != nil {
+			if errors.Is(err, ctx.Err()) {
+				return streamReply{}, failedUsage, err
+			}
+			return streamReply{}, failedUsage, ctx.Err()
+		}
+		if isEmptyOrTruncatedStreamDrop(ctx, err, reply.usage) {
+			drops++
+			if opts.totalDrops != nil {
+				*opts.totalDrops++
+			}
+			nextEffort := stepDownEffort(req.Effort)
+			log(opts.logger, "stream_drop", map[string]any{
+				"attempt":           attempt + 1,
+				"consecutive_drops": drops,
+				"max_drops":         maxConsecutiveDrops,
+				"effort":            req.Effort,
+				"next_effort":       nextEffort,
+				"error":             llm.SanitizeErrorText(err.Error()),
+			})
+			if drops >= maxConsecutiveDrops {
+				return streamReply{}, failedUsage, &llm.StreamBreakerError{Drops: drops, Cause: last}
+			}
+			if nextEffort != req.Effort {
+				if nextEffort == "low" && capEffortToLow(origEffort) == "low" && strings.ToLower(strings.TrimSpace(origEffort)) != "low" {
+					steppedDownToLow = true
+				}
+				req.Effort = nextEffort
+			}
+		}
+		// Hand off empty or slow responses after one replay only when
+		// another endpoint is available. Exclude backoff from provider time.
+		slow := req.IdleTimeout > 0 && failedTime >= req.IdleTimeout
+		if attempt == 3 || attempt >= 1 && (err == emptyStream || slow) && opts.canFailover != nil && opts.canFailover() {
 			break
 		}
 		delay, ok := retryDelayFor(err, attempt+1)

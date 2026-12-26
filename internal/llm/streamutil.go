@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 )
@@ -25,7 +26,11 @@ func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, do
 			case r, ok := <-ch:
 				if !ok {
 					if !done() {
-						yield(Event{}, &StreamClosedError{})
+						if err := ctx.Err(); err != nil {
+							yield(Event{}, err)
+							return
+						}
+						yield(Event{}, &StreamClosedError{Truncated: true})
 					}
 					return
 				}
@@ -40,7 +45,15 @@ func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, do
 					continue
 				}
 				if r.Err != nil {
-					yield(Event{}, &StreamClosedError{Err: r.Err})
+					if err := ctx.Err(); err != nil {
+						yield(Event{}, err)
+						return
+					}
+					if errors.Is(r.Err, context.Canceled) || errors.Is(r.Err, context.DeadlineExceeded) {
+						yield(Event{}, r.Err)
+						return
+					}
+					yield(Event{}, &StreamClosedError{Err: r.Err, Truncated: true})
 					return
 				}
 				// A proxy may leave the connection open after the terminal

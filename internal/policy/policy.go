@@ -85,17 +85,18 @@ const (
 type ErrorClass string
 
 const (
-	ErrClassProviderTransient ErrorClass = "provider_transient"
-	ErrClassProviderQuota     ErrorClass = "provider_quota"
-	ErrClassGitHubTransient   ErrorClass = "github_transient"
-	ErrClassIncompleteRetry   ErrorClass = "incomplete_retry"
-	ErrClassProviderRejected  ErrorClass = "provider_rejected"
-	ErrClassTimeout           ErrorClass = "timeout"
-	ErrClassUnverified        ErrorClass = "pr_unverified"
-	ErrClassRefused           ErrorClass = "refused"
-	ErrClassTooLarge          ErrorClass = "too_large"
-	ErrClassCanceled          ErrorClass = "canceled"
-	ErrClassInternal          ErrorClass = "internal"
+	ErrClassProviderTransient     ErrorClass = "provider_transient"
+	ErrClassProviderQuota         ErrorClass = "provider_quota"
+	ErrClassProviderStreamBreaker ErrorClass = "provider_stream_breaker"
+	ErrClassGitHubTransient       ErrorClass = "github_transient"
+	ErrClassIncompleteRetry       ErrorClass = "incomplete_retry"
+	ErrClassProviderRejected      ErrorClass = "provider_rejected"
+	ErrClassTimeout               ErrorClass = "timeout"
+	ErrClassUnverified            ErrorClass = "pr_unverified"
+	ErrClassRefused               ErrorClass = "refused"
+	ErrClassTooLarge              ErrorClass = "too_large"
+	ErrClassCanceled              ErrorClass = "canceled"
+	ErrClassInternal              ErrorClass = "internal"
 )
 
 type RepoScope struct {
@@ -829,7 +830,7 @@ func ClassifyError(err error) ErrorClass {
 	if errors.As(err, &incompleteErr) {
 		if incompleteErr.Cause != nil {
 			switch c := ClassifyError(incompleteErr.Cause); c {
-			case ErrClassProviderQuota, ErrClassProviderTransient, ErrClassGitHubTransient,
+			case ErrClassProviderQuota, ErrClassProviderStreamBreaker, ErrClassProviderTransient, ErrClassGitHubTransient,
 				ErrClassProviderRejected, ErrClassRefused, ErrClassTooLarge:
 				return c
 			}
@@ -857,6 +858,10 @@ func ClassifyError(err error) ErrorClass {
 			return ErrClassProviderTransient
 		}
 		return ErrClassProviderRejected
+	}
+	var streamBreaker *llm.StreamBreakerError
+	if errors.As(err, &streamBreaker) {
+		return ErrClassProviderStreamBreaker
 	}
 	var closed *llm.StreamClosedError
 	if errors.As(err, &closed) {
@@ -934,7 +939,7 @@ func Transient(c ErrorClass) bool {
 }
 
 func TripsBreaker(c ErrorClass) bool {
-	return c == ErrClassProviderTransient || c == ErrClassProviderQuota
+	return c == ErrClassProviderTransient || c == ErrClassProviderQuota || c == ErrClassProviderStreamBreaker
 }
 
 func Backoff(retry int) time.Duration {
@@ -1001,7 +1006,7 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 		}
 		return
 	}
-	if class != ErrClassProviderTransient {
+	if class != ErrClassProviderTransient && class != ErrClassProviderStreamBreaker {
 		return
 	}
 	b.failures = append(b.failures, at)

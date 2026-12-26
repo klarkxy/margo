@@ -63,6 +63,10 @@ func IsTransientError(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	var breakerErr *StreamBreakerError
+	if errors.As(err, &breakerErr) {
+		return false
+	}
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) {
 		return httpErr.Retryable()
@@ -92,6 +96,10 @@ func IsFailoverEligibleError(err error) bool {
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
+	}
+	var breakerErr *StreamBreakerError
+	if errors.As(err, &breakerErr) {
+		return true
 	}
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) {

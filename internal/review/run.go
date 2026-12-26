@@ -728,6 +728,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		if dirErr == nil {
 			return false
 		}
+		var breakerErr *llm.StreamBreakerError
+		if errors.As(dirErr, &breakerErr) {
+			return false
+		}
 		var httpErr *llm.HTTPError
 		if errors.As(dirErr, &httpErr) {
 			return httpErr.Retryable()
@@ -937,6 +941,26 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if result.TimedOut {
 		if completed := completedDirectionCount(); completed > 0 && len(result.IncompleteDirections) > 0 {
 			appendPartialPreservationWarning("timed out", completed)
+		}
+	} else {
+		var breakerStopped []string
+		for _, outcome := range reviewers {
+			var breakerErr *llm.StreamBreakerError
+			if outcome.err != nil && errors.As(outcome.err, &breakerErr) {
+				label := outcome.agentName
+				if outcome.direction != "" {
+					label = fmt.Sprintf("%s (%s)", outcome.agentName, outcome.direction)
+				}
+				breakerStopped = append(breakerStopped, label)
+			}
+		}
+		if len(breakerStopped) > 0 {
+			completed := completedDirectionCount()
+			if completed > 0 {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("%s stopped after repeated empty/truncated model stream drops; preserved findings from %d completed %s.", strings.Join(breakerStopped, ", "), completed, plural(completed, "direction")))
+			} else {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("%s stopped after repeated empty/truncated model stream drops; review coverage is incomplete.", strings.Join(breakerStopped, ", ")))
+			}
 		}
 	}
 	evCtx, cancelEv := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

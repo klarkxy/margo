@@ -13,7 +13,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 )
 
-var emptyStream = &llm.StreamClosedError{Err: errors.New("empty response without usage")}
+var emptyStream = &llm.StreamClosedError{Truncated: true, Err: errors.New("empty response without usage")}
 
 type retryInfo struct {
 	attempt                             int

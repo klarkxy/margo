@@ -26,7 +26,7 @@ func collectEvents(t *testing.T, client *Client, req Request) []Event {
 }
 
 func TestChatToolIdentityCanArriveInSeparateDeltas(t *testing.T) {
-	for _, end := range []string{"finish", "done"} {
+	for _, end := range []string{"finish", "usage", "unconfirmed"} {
 		t.Run(end, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -35,11 +35,30 @@ func TestChatToolIdentityCanArriveInSeparateDeltas(t *testing.T) {
 				writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"y","function":{"name":"grep"}}]}}]}`)
 				if end == "finish" {
 					writeSSE(w, `{"choices":[{"finish_reason":"tool_calls"}]}`)
+				} else if end == "usage" {
+					writeSSE(w, `{"usage":{"completion_tokens":12}}`)
 				}
 				writeSSE(w, "[DONE]")
 			}))
 			defer server.Close()
 			client := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: server.URL, APIKey: "test-key"}, IdleTimeout: time.Second}
+			if end == "unconfirmed" {
+				// Valid arguments alone do not prove that the provider finished
+				// emitting all the calls before the connection closed.
+				var closed *StreamClosedError
+				for ev, err := range client.Stream(t.Context(), Request{Model: "model"}) {
+					if err != nil {
+						if !errors.As(err, &closed) || !closed.Truncated {
+							t.Fatal(err)
+						}
+						return
+					}
+					if ev.Kind == EventDone || ev.Kind == EventToolCallEnd {
+						t.Fatalf("premature completion: %v", ev.Kind)
+					}
+				}
+				t.Fatal("missing truncation error")
+			}
 			starts := map[int]ToolCallDelta{}
 			args := map[int]string{}
 			ends := map[int]int{}
@@ -603,4 +622,89 @@ func TestOpenAIChatInvalidEffortValueDoesNotPoisonCache(t *testing.T) {
 	if calls.Load() != 2 {
 		t.Fatalf("total calls = %d, want 2", calls.Load())
 	}
+}
+
+func TestOpenAIChatTruncatedMidReasoningAndMidToolCallDetection(t *testing.T) {
+	t.Run("mid-reasoning DONE without finish_reason or usage yields Truncated StreamClosedError", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"reasoning_content":"Let me check fields | private_attributes"}}],"model":"deepseek-v4.1-flash"}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+		var gotErr error
+		for _, err := range c.Stream(context.Background(), Request{Model: "m1", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				gotErr = err
+			}
+		}
+		var closedErr *StreamClosedError
+		if !errors.As(gotErr, &closedErr) || !closedErr.Truncated {
+			t.Fatalf("err = %v, want Truncated *StreamClosedError", gotErr)
+		}
+	})
+
+	t.Run("mid-tool-call DONE without finish_reason or usage yields Truncated StreamClosedError", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a"}}]}}],"model":"deepseek-v4.1-flash"}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+		var gotErr error
+		for _, err := range c.Stream(context.Background(), Request{Model: "m1", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				gotErr = err
+			}
+		}
+		var closedErr *StreamClosedError
+		if !errors.As(gotErr, &closedErr) || !closedErr.Truncated {
+			t.Fatalf("err = %v, want Truncated *StreamClosedError", gotErr)
+		}
+	})
+
+	t.Run("content DONE without finish_reason still succeeds", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"content":"hello"}}]}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+		events := collectEvents(t, c, Request{Model: "m1", Messages: []Message{TextMessage("user", "hi")}})
+		if len(events) < 2 || events[len(events)-1].Kind != EventDone {
+			t.Fatalf("unexpected events: %#v", events)
+		}
+	})
+
+	t.Run("reasoning with explicit finish_reason and usage succeeds", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"reasoning_content":"done thinking"},"finish_reason":"length"}]}`)
+			writeSSE(w, `{"usage":{"prompt_tokens":10,"completion_tokens":5}}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+		events := collectEvents(t, c, Request{Model: "m1", Messages: []Message{TextMessage("user", "hi")}})
+		if len(events) == 0 || events[len(events)-1].Kind != EventDone || events[len(events)-1].StopReason != "length" {
+			t.Fatalf("unexpected events: %#v", events)
+		}
+	})
+
+	t.Run("reasoning with explicit finish_reason without usage succeeds", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"reasoning_content":"done thinking"},"finish_reason":"length"}]}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+		events := collectEvents(t, c, Request{Model: "m1", Messages: []Message{TextMessage("user", "hi")}})
+		if len(events) == 0 || events[len(events)-1].Kind != EventDone || events[len(events)-1].StopReason != "length" {
+			t.Fatalf("unexpected events: %#v", events)
+		}
+	})
 }

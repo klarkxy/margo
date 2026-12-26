@@ -95,7 +95,7 @@ func TestStageTieredDefaultEffortAndExplicitOverrides(t *testing.T) {
 			case strings.Contains(task, "conservative secondary verification filter"):
 				seen["filter"] = req.Effort
 				mu.Unlock()
-				return terminalEvents("", `{"analysis":[{"id":"c1","protected_category":"none","ground":"keep","reasoning":"valid"}],"comment_ids":[]}`)
+				return terminalEvents("", `{"analysis":[{"id":"c1","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"valid"}],"comment_ids":[]}`)
 			default:
 				seen["recheck"] = req.Effort
 				mu.Unlock()

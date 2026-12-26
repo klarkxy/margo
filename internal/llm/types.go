@@ -259,13 +259,51 @@ func (e *TransportError) Error() string {
 }
 func (e *TransportError) Unwrap() error { return e.Err }
 
-type StreamClosedError struct{ Err error }
+type StreamClosedError struct {
+	Err       error
+	Truncated bool
+	Reason    string
+}
 
 func (e *StreamClosedError) Error() string {
-	if e.Err == nil {
+	switch {
+	case e.Err != nil && e.Reason != "":
+		return "model stream closed before completion (" + e.Reason + "): " + e.Err.Error()
+	case e.Err != nil:
+		return "model stream closed before completion: " + e.Err.Error()
+	case e.Reason != "":
+		return "model stream closed before completion: " + e.Reason
+	default:
 		return "model stream closed before completion"
 	}
-	return "model stream closed before completion: " + e.Err.Error()
+}
+
+func (e *StreamClosedError) Unwrap() error { return e.Err }
+
+// StreamBreakerError reports that an agent tripped its consecutive empty or
+// truncated SSE stream drop circuit breaker and stopped retrying the same
+// endpoint. It is non-transient for same-endpoint retries, but remains
+// failover-eligible so a pool with healthy backup endpoints can switch over.
+type StreamBreakerError struct {
+	Drops int
+	Cause error
+}
+
+func (e *StreamBreakerError) Error() string {
+	if e == nil {
+		return "model stream circuit breaker tripped"
+	}
+	if e.Cause == nil {
+		return fmt.Sprintf("model stream circuit breaker tripped after %d consecutive empty/truncated SSE drops", e.Drops)
+	}
+	return fmt.Sprintf("model stream circuit breaker tripped after %d consecutive empty/truncated SSE drops: %v", e.Drops, e.Cause)
+}
+
+func (e *StreamBreakerError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
 }
 
 type StreamIdleError struct {
