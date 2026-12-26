@@ -63,6 +63,7 @@ type AgentMetrics struct {
 	ZeroUsageTurns       int         `json:"zero_usage_turns"`
 	MaxPromptTokens      int         `json:"max_prompt_tokens"`
 	Turn1CacheHitRate    float64     `json:"turn1_cache_hit_rate"`
+	PromptReuse          PromptReuse `json:"prompt_reuse,omitzero"`
 	CacheDrops           []CacheDrop `json:"cache_drops,omitempty"`
 	QueuedMs             int64       `json:"queued_ms"`
 	TTFTMs               int64       `json:"ttft_ms"`
@@ -401,6 +402,7 @@ type AgentMetricsCollector struct {
 	maxPromptTokens   int
 	turn1Recorded     bool
 	turn1CacheHitRate float64
+	promptReuse       promptReuseTracker
 	cacheDrops        []CacheDrop
 
 	prevReportedPrompt int
@@ -514,6 +516,7 @@ func (a *AgentMetricsCollector) OnTurn(ev agent.TurnEvent) {
 	}
 
 	a.usage.Add(ev.Usage)
+	a.promptReuse.observe(turnNum, ev.Usage)
 
 	reportedPrompt := ev.PromptTokens
 	if reportedPrompt <= 0 {
@@ -672,6 +675,7 @@ func (a *AgentMetricsCollector) snapshot() agentSnapshot {
 			ZeroUsageTurns:       a.zeroUsageTurns,
 			MaxPromptTokens:      a.maxPromptTokens,
 			Turn1CacheHitRate:    a.turn1CacheHitRate,
+			PromptReuse:          a.promptReuse.metrics,
 			CacheDrops:           drops,
 			QueuedMs:             durationToMs(a.queuedWait),
 			TTFTMs:               durationToMs(a.ttft),
