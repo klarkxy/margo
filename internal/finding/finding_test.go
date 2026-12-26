@@ -576,6 +576,7 @@ func TestCloneFindingClearsTransientFields(t *testing.T) {
 		Evidence:     []Ref{{Path: "a.go", StartLine: 10, EndLine: 12, Note: "orig"}},
 		rawStartLine: 9,
 		mergedCodes:  []string{"use(cfg.Field)"},
+		sourceGroup:  2,
 	}
 	cloned := CloneFinding(orig)
 	if cloned.rawStartLine != 0 {
@@ -583,6 +584,9 @@ func TestCloneFindingClearsTransientFields(t *testing.T) {
 	}
 	if cloned.mergedCodes != nil {
 		t.Fatalf("mergedCodes = %#v, want nil", cloned.mergedCodes)
+	}
+	if cloned.sourceGroup != 0 {
+		t.Fatalf("sourceGroup = %d, want 0", cloned.sourceGroup)
 	}
 	cloned.Evidence[0].Note = "mutated"
 	if orig.Evidence[0].Note != "orig" {

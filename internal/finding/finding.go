@@ -165,6 +165,7 @@ func CloneFinding(f Finding) Finding {
 	f.Evidence = slices.Clone(f.Evidence)
 	f.rawStartLine = 0
 	f.mergedCodes = nil
+	f.sourceGroup = 0
 	return f
 }
 
