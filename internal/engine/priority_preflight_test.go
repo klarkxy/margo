@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -57,27 +58,33 @@ func TestPriorityAdmissionFailedHandoffKeepsNextPR(t *testing.T) {
 	})
 }
 
+// A and B each take longer than the detail lifetime. C responds immediately.
+func slowPriorityReads(h *harness) *[3]atomic.Int32 {
+	var reads [3]atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repos/o/{repo}/pulls/1", func(w http.ResponseWriter, r *http.Request) {
+		repo := r.PathValue("repo")
+		n := reads[repo[0]-'a'].Add(1)
+		if repo != "c" {
+			select {
+			case <-time.After(6 * time.Second):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		fmt.Fprintf(w, `{"number":1,"state":"open","head":{"sha":"h%d"},"user":{"login":"me"},"base":{"repo":{"full_name":"o/%s"}}}`, n, repo)
+	})
+	h.engine.executor = queueExecutor{h.exec, admissionClient(mux)}
+	return &reads
+}
+
 func TestPriorityPreflightSlowReadsDoNotCycleOnBusyModels(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newPriorityHarness(t)
 		h.cfg.Concurrency, h.cfg.WorkerConcurrency = 1, 3
 		h.cfg.Providers = []store.ProviderConfig{{Name: "up"}}
 		h.cfg.Models = map[string]store.ModelSettings{"up/a": {MaxConcurrency: 1}, "up/b": {MaxConcurrency: 1}}
-		var reads [3]atomic.Int32
-		mux := http.NewServeMux()
-		mux.HandleFunc("GET /repos/o/{repo}/pulls/1", func(w http.ResponseWriter, r *http.Request) {
-			repo := r.PathValue("repo")
-			n := reads[repo[0]-'a'].Add(1)
-			if repo != "c" {
-				select {
-				case <-time.After(6 * time.Second):
-				case <-r.Context().Done():
-					return
-				}
-			}
-			fmt.Fprintf(w, `{"number":1,"state":"open","head":{"sha":"h%d"},"user":{"login":"me"},"base":{"repo":{"full_name":"o/%s"}}}`, n, repo)
-		})
-		h.engine.executor = queueExecutor{h.exec, admissionClient(mux)}
+		reads := slowPriorityReads(h)
 		h.start()
 		defer h.stop()
 		h.releasePoll()
@@ -113,6 +120,57 @@ func TestPriorityPreflightSlowReadsDoNotCycleOnBusyModels(t *testing.T) {
 			t.Fatalf("expected refreshed A, got %+v", first)
 		}
 		h.finishAndWait(first.ID, successResult(first.Head))
+	})
+}
+
+func TestPriorityPreflightFullPoolBoundsSlowRefreshes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPriorityHarness(t)
+		h.cfg.Concurrency, h.cfg.WorkerConcurrency = 1, 1
+		reads := slowPriorityReads(h)
+		h.start()
+		defer h.stop()
+		h.releasePoll()
+		release := h.engine.pool.TryAcquire("other")
+		defer release()
+		first := state.NewPRKey("o", "a", 1)
+		for _, repo := range []string{"a", "b", "c"} {
+			queuedManual(t, h, repo, "up/"+repo)
+			h.advance(time.Millisecond)
+		}
+		advance := func(d time.Duration) {
+			time.Sleep(d)
+			synctest.Wait()
+		}
+		check := func(a, b, c int32) {
+			t.Helper()
+			if reads[0].Load() != a || reads[1].Load() != b || reads[2].Load() != c {
+				t.Fatalf("reads=%d/%d/%d, want %d/%d/%d", reads[0].Load(), reads[1].Load(), reads[2].Load(), a, b, c)
+			}
+		}
+		// A expires while B is being read. C still gets its first turn,
+		// and completions alone cannot keep the refresh loop running.
+		advance(6 * time.Second)
+		advance(6 * time.Second)
+		advance(30 * time.Second)
+		check(1, 1, 1)
+		// An independent dispatch can refresh one stale result ahead of
+		// release. The next such opportunity goes to the oldest response.
+		h.engine.DocChanged(first)
+		synctest.Wait()
+		advance(6 * time.Second)
+		check(2, 1, 1)
+		advance(6 * time.Second)
+		h.engine.DocChanged(first)
+		synctest.Wait()
+		advance(6 * time.Second)
+		check(2, 2, 1)
+		release()
+		got := h.awaitStarted()
+		if got.PR.Repo != "b" || got.Head != "h2" {
+			t.Fatalf("want the fresh B, got %+v", got)
+		}
+		h.finishAndWait(got.ID, successResult(got.Head))
 	})
 }
 
@@ -200,24 +258,67 @@ func TestPriorityPreflightHeadMovesDuringRunnerSetup(t *testing.T) {
 		h.start()
 		defer h.stop()
 		h.releasePoll()
-		queuedManual(t, h, "local", "up/a")
+		key := state.NewPRKey("o", "local", 1)
+		if _, err := h.engine.Request(h.ctx, key, state.ReviewParams{Model: "up/a", Fresh: true}, "cli"); err != nil {
+			t.Fatal(err)
+		}
 		a := h.awaitStarted()
-		if a.ExpectedHead != "h1" {
+		if a.ExpectedHead != "h1" || !a.Params.Fresh {
 			t.Fatalf("missing execution guard: %+v", a)
 		}
 		// The response expired after admission. The runner's live GET found h2
 		// and refused the guarded commit before starting a review.
 		live := openPull(1, "me", "h2")
 		got := h.finishAndWait(a.ID, ExecResult{Err: runner.ErrRefused, Pull: &live})
-		if got.Outcome != state.OutcomeSuperseded {
+		if got.Outcome != state.OutcomeSuperseded || got.ErrorClass != policy.ErrClassRefused {
 			t.Fatalf("first attempt=%+v", got)
 		}
 		b := h.awaitStarted()
-		if b.RequestID != a.RequestID || b.Head != "h2" || b.ExpectedHead != "h2" || b.Retry != 0 || reads.Load() != 2 {
+		if b.RequestID != a.RequestID || b.Head != "h2" || b.ExpectedHead != "h2" || !b.Params.Fresh || b.Retry != 0 || reads.Load() != 2 {
 			t.Fatalf("did not re-evaluate the original request on h2: %+v reads=%d", b, reads.Load())
 		}
 		h.finishAndWait(b.ID, successResult("h2"))
 	})
+}
+
+func TestPriorityPreflightFreshOnReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name, outcome    string
+		class            policy.ErrorClass
+		priorFresh, want bool
+	}{
+		{"guard", state.OutcomeSuperseded, policy.ErrClassRefused, true, true},
+		{"already-consumed", state.OutcomeSuperseded, policy.ErrClassRefused, false, false},
+		{"running", state.OutcomeSuperseded, "", true, false},
+		{"interrupted", state.OutcomeInterrupted, "", true, false},
+	} {
+		admissionTest(t, tc.name, func(t *testing.T) {
+			h := newPriorityHarness(t)
+			key := state.NewPRKey("o", "local", 1)
+			req := state.Request{ID: "queued", RequestedAt: h.clock.Now(), Via: "cli", Params: state.ReviewParams{Fresh: true}}
+			if err := h.book.SetRequest(key, req); err != nil {
+				t.Fatal(err)
+			}
+			start := state.AttemptEvent{Ev: state.EvStarted, ID: "0000000000001aaaa", At: h.clock.Now(), PR: key.String(), Head: "h1", Trigger: "manual", RequestID: req.ID, Params: &state.ReviewParams{Fresh: tc.priorFresh}}
+			if err := h.store.AppendAttempt(start); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.store.AppendAttempt(state.AttemptEvent{Ev: state.EvFinished, ID: start.ID, At: h.clock.Now(), Head: "h1", Outcome: tc.outcome, ErrorClass: string(tc.class)}); err != nil {
+				t.Fatal(err)
+			}
+			h.engine.executor = queueExecutor{h.exec, admissionClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `{"number":1,"state":"open","head":{"sha":"h2"},"user":{"login":"me"},"base":{"repo":{"full_name":"o/local"}}}`)
+			}))}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			a := h.awaitStarted()
+			if a.RequestID != req.ID || a.Head != "h2" || a.Params.Fresh != tc.want {
+				t.Fatalf("replayed attempt=%+v, want fresh=%t", a, tc.want)
+			}
+			h.finishAndWait(a.ID, successResult(a.Head))
+		})
+	}
 }
 
 func TestPriorityAdmissionCountsOutstandingReads(t *testing.T) {

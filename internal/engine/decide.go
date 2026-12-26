@@ -539,19 +539,34 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		}
 		// A completed read already waiting on the same endpoints covers the
 		// next opening. Let a different model prepare even if that one is full.
+		var refresh *prState
+		var oldest time.Time
 		for _, pr := range priorityReads {
 			endpoints := e.admissionEndpointsForPR(pr)
 			if waitingForEndpoints(waiting, endpoints) {
 				continue
 			}
-			// First reads may run ahead even on capped models. Don't let
-			// slow reads refresh each other's expired details indefinitely.
-			if _, refresh := e.preparedPriority[pr.key]; refresh && !e.pool.CanRefreshPriority(endpoints...) {
-				continue
+			if cached, ok := e.preparedPriority[pr.key]; ok {
+				if !e.pool.CanRefreshPriority(endpoints...) {
+					continue
+				}
+				// With no free worker, give first reads the next turn. One
+				// fresh waiter is enough: completing a slow refresh must
+				// not immediately trigger another expired request's GET.
+				if workerSlots == 0 {
+					at := cached.fact.Started
+					if len(waiting) == 0 && (refresh == nil || at.Before(oldest) || at.Equal(oldest) && e.comparePriority(pr, refresh) < 0) {
+						refresh, oldest = pr, at
+					}
+					continue
+				}
 			}
 			if pick == nil || e.beforeCandidate(pr, pick) {
 				pick = pr
 			}
+		}
+		if pick == nil {
+			pick = refresh
 		}
 		if pick == nil {
 			break

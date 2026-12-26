@@ -55,6 +55,16 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	}
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
+		// A guarded head mismatch is refused before the runner opens a
+		// checkpoint. Carry only an unused --fresh across that handoff.
+		// Both the refusal and the original flags survive journal replay.
+		if attempt.Priority && req.ID != "" && req.Params.Fresh && attempt.Retry == 0 && len(pr.summaries) > 0 {
+			last := pr.summaries[len(pr.summaries)-1]
+			if last.RequestID == req.ID && last.Outcome == state.OutcomeSuperseded && last.ErrorClass == policy.ErrClassRefused {
+				prior := e.attempts[last.ID]
+				attempt.Params.Fresh = prior != nil && prior.Params != nil && prior.Params.Fresh
+			}
+		}
 	}
 	// An unpinned manual request follows the PR, but an individual attempt
 	// must never produce a draft on a different head than its start event.
@@ -220,8 +230,6 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		switch {
 		case ra.cause == causeStopped || ra.cause == causeUserCanceled:
 			outcome = state.OutcomeStopped
-		case ra.cause == causeSuperseded:
-			outcome = state.OutcomeSuperseded
 		case ra.cause == causeShutdown:
 			outcome = state.OutcomeInterrupted
 		case ra.attempt.Priority && errors.Is(result.Err, runner.ErrRefused) &&
@@ -229,6 +237,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			ra.attempt.ExpectedHead != "" && !strings.EqualFold(result.Pull.HeadSHA, ra.attempt.ExpectedHead):
 			// The fact expired during executor setup. Record the old attempt
 			// as superseded and let policy re-evaluate the live observation.
+			outcome, errClass = state.OutcomeSuperseded, policy.ErrClassRefused
+		case ra.cause == causeSuperseded:
 			outcome = state.OutcomeSuperseded
 		case errors.Is(result.Err, gh.ErrReadHeld):
 			outcome, errClass = state.OutcomeInterrupted, readHeldClass
