@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 type slotPriority int
@@ -24,6 +25,7 @@ type slotRequest struct {
 type PoolLane struct {
 	owner     *WorkerPool
 	active    int
+	queued    int
 	urgent    bool
 	endpoints []string
 }
@@ -75,6 +77,10 @@ type WorkerPool struct {
 	lanes          map[*PoolLane]struct{}
 	waiters        []*poolWaiter
 	seq            uint64
+
+	priorityWait [][]string
+	starting     *PoolLane
+	startTimer   *time.Timer
 }
 
 func NewWorkerPool(limit int) *WorkerPool {
@@ -105,13 +111,7 @@ func (p *WorkerPool) SetPolicy(globalLimit int, keyFor func(endpoint string) str
 	}
 	p.keyFor = keyFor
 	p.limitFor = limitFor
-	p.wakeLocked()
-	notify := p.availableSlotsLocked() > 0
-	cb := p.onAvailable
-	p.mu.Unlock()
-	if notify && cb != nil {
-		cb()
-	}
+	p.scheduleAndUnlock(true)
 }
 
 func (p *WorkerPool) SetDefaultBuckets(buckets []string) {
@@ -157,26 +157,20 @@ func (p *WorkerPool) modelFreeLocked(endpoint string) bool {
 	return limit <= 0 || p.inUse[bucket] < limit
 }
 
-func (p *WorkerPool) freeLocked(endpoint string) bool {
-	return p.total < p.globalLimit && p.modelFreeLocked(endpoint)
+// A queued worker competes with express admission. An idle lane between
+// stages still keeps its reservation, as do all lanes for normal admission.
+func (p *WorkerPool) reservesLocked(lane *PoolLane, urgent bool) bool {
+	return lane.active == 0 && (!urgent || lane.urgent || lane.queued == 0)
 }
 
-func (p *WorkerPool) idleLanesLocked() int {
-	n := 0
+func (p *WorkerPool) availableSlotsLocked(urgent bool) int {
+	free := p.globalLimit - p.total
 	for lane := range p.lanes {
-		if lane.active == 0 {
-			n++
+		if p.reservesLocked(lane, urgent) {
+			free--
 		}
 	}
-	return n
-}
-
-func (p *WorkerPool) availableSlotsLocked() int {
-	demand := p.total + p.idleLanesLocked()
-	if demand >= p.globalLimit {
-		return 0
-	}
-	return p.globalLimit - demand
+	return max(0, free)
 }
 
 func (p *WorkerPool) normalizedBucketsLocked(endpoints []string) map[string]bool {
@@ -198,10 +192,13 @@ func (p *WorkerPool) normalizedBucketsLocked(endpoints []string) map[string]bool
 	return seen
 }
 
-func (p *WorkerPool) canReserveLaneLocked(endpoints []string) bool {
-	if p.availableSlotsLocked() <= 0 {
-		return false
-	}
+func (p *WorkerPool) canReserveLaneLocked(endpoints []string, urgent bool) bool {
+	return p.total < p.globalLimit && p.availableSlotsLocked(urgent) > 0 && p.modelsFitLocked(endpoints, urgent, "")
+}
+
+// afterBucket accounts for a proposed worker grant without changing live
+// counters. Use the same matching rules for admission and for preserving it.
+func (p *WorkerPool) modelsFitLocked(endpoints []string, urgent bool, afterBucket string) bool {
 	seen := p.normalizedBucketsLocked(endpoints)
 	if len(seen) == 0 {
 		return true
@@ -217,11 +214,10 @@ func (p *WorkerPool) canReserveLaneLocked(endpoints []string) bool {
 			return
 		}
 		if lim := p.modelLimitLocked(b); lim > 0 {
-			if free := lim - p.inUse[b]; free > 0 {
-				rem[b] = free
-			} else {
-				rem[b] = 0
+			if b == afterBucket {
+				lim--
 			}
+			rem[b] = max(0, lim-p.inUse[b])
 		}
 	}
 	incoming := make([]string, 0, len(seen))
@@ -236,7 +232,7 @@ func (p *WorkerPool) canReserveLaneLocked(endpoints []string) bool {
 	}
 	var existing [][]string
 	for lane := range p.lanes {
-		if lane.active > 0 || len(lane.endpoints) == 0 {
+		if len(lane.endpoints) == 0 || !p.reservesLocked(lane, urgent) {
 			continue
 		}
 		lb := p.normalizedBucketsLocked(lane.endpoints)
@@ -310,31 +306,140 @@ func (p *WorkerPool) HasModelCapacity(endpoint string) bool {
 // CanReserveLane reports whether the pool currently has enough global and
 // per-model worker capacity to admit a new PR targeting endpoints.
 func (p *WorkerPool) CanReserveLane(endpoints ...string) bool {
+	return p.CanAdmit(false, endpoints...)
+}
+
+// CanAdmit includes priority when accounting for idle reservations.
+func (p *WorkerPool) CanAdmit(urgent bool, endpoints ...string) bool {
 	if p == nil {
 		return true
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.canReserveLaneLocked(endpoints)
+	return p.canReserveLaneLocked(endpoints, urgent)
 }
 
-// TryReserveLane atomically admits a new PR attempt if worker capacity is
-// available, tracking its reservation until it finishes (ReleaseLane).
+// TryReserveLane atomically admits a normal PR until ReleaseLane.
 func (p *WorkerPool) TryReserveLane(endpoints ...string) *PoolLane {
+	return p.TryAdmit(false, endpoints...)
+}
+
+// TryAdmit checks capacity and reserves a lane under the same lock as grants.
+func (p *WorkerPool) TryAdmit(urgent bool, endpoints ...string) *PoolLane {
 	if p == nil {
-		return &PoolLane{endpoints: slices.Clone(endpoints)}
+		return &PoolLane{endpoints: slices.Clone(endpoints), urgent: urgent}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.canReserveLaneLocked(endpoints) {
+	if !urgent && p.priorityReadyLocked() || !p.canReserveLaneLocked(endpoints, urgent) {
 		return nil
 	}
 	if p.lanes == nil {
 		p.lanes = map[*PoolLane]struct{}{}
 	}
-	lane := &PoolLane{owner: p, endpoints: slices.Clone(endpoints)}
+	lane := &PoolLane{owner: p, endpoints: slices.Clone(endpoints), urgent: urgent}
 	p.lanes[lane] = struct{}{}
+	if urgent && (len(p.priorityWait) > 0 || len(p.waiters) > 0) {
+		p.priorityWait = nil
+		if p.starting == nil {
+			p.starting = lane
+			p.startTimer = time.AfterFunc(firstWorkerGrace, func() {
+				p.mu.Lock()
+				if p.starting != lane {
+					p.mu.Unlock()
+					return
+				}
+				p.clearStartLocked(lane)
+				p.scheduleAndUnlock(true)
+			})
+		}
+		p.wakeLocked()
+	}
 	return lane
+}
+
+// SetPriorityWaiters replaces the engine's preflight-complete candidates. Each
+// entry lists alternative endpoints for one PR. Recheck under the grant lock
+// to close the race between a failed admission and registering interest.
+// The caller passes ownership of the slices to the pool.
+// The engine retries immediately on true, otherwise SetOnAvailable wakes it.
+func (p *WorkerPool) SetPriorityWaiters(candidates [][]string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(candidates) == 0 && len(p.priorityWait) == 0 {
+		return false
+	}
+	p.priorityWait = candidates
+	return p.wakeLocked()
+}
+
+func (p *WorkerPool) priorityReadyLocked() bool {
+	return len(p.priorityWait) != 0 && p.total < p.globalLimit &&
+		p.availableSlotsLocked(true) > 0 && p.priorityFitsLocked("")
+}
+
+func (p *WorkerPool) priorityFitsLocked(afterBucket string) bool {
+	for _, endpoints := range p.priorityWait {
+		if p.modelsFitLocked(endpoints, true, afterBucket) {
+			return true
+		}
+	}
+	return false
+}
+
+// Bridge the short interval from dispatch to the lane's first acquire. Slow
+// executor setup must not strand a worker. After expiry the real waiter still
+// has normal urgent ordering. No worker is held during engine preflight.
+const firstWorkerGrace = time.Second
+
+func (p *WorkerPool) clearStartLocked(lane *PoolLane) {
+	if p.starting == lane {
+		p.startTimer.Stop()
+		p.starting, p.startTimer = nil, nil
+	}
+}
+
+// Preserve capacity for one admission until the actor wakes. After admission
+// the idle lane already counts toward PR capacity, so only its first worker
+// needs protection until the actual endpoint is known.
+func (p *WorkerPool) freeLocked(endpoint string, priorityReady bool) bool {
+	if p.total >= p.globalLimit || !p.modelFreeLocked(endpoint) {
+		return false
+	}
+	if priorityReady {
+		if p.availableSlotsLocked(true) <= 1 {
+			return false
+		}
+		bucket := p.bucketLocked(endpoint)
+		if p.modelLimitLocked(bucket) > 0 && !p.priorityFitsLocked(bucket) {
+			return false
+		}
+	}
+	if p.starting == nil {
+		return true
+	}
+	if len(p.starting.endpoints) == 0 {
+		return p.total+1 < p.globalLimit
+	}
+	usable := false
+	for _, candidate := range p.starting.endpoints {
+		if !p.modelFreeLocked(candidate) {
+			continue
+		}
+		usable = true
+		if p.total+1 >= p.globalLimit {
+			return false
+		}
+		bucket := p.bucketLocked(candidate)
+		limit := p.modelLimitLocked(bucket)
+		if limit == 0 || p.bucketLocked(endpoint) != bucket || p.inUse[bucket]+1 < limit {
+			return true
+		}
+	}
+	return !usable
 }
 
 // ReleaseLane removes a finished PR attempt's lane and notifies waiters if
@@ -345,12 +450,8 @@ func (p *WorkerPool) ReleaseLane(lane *PoolLane) {
 	}
 	p.mu.Lock()
 	delete(p.lanes, lane)
-	notify := p.availableSlotsLocked() > 0
-	cb := p.onAvailable
-	p.mu.Unlock()
-	if notify && cb != nil {
-		cb()
-	}
+	p.clearStartLocked(lane)
+	p.scheduleAndUnlock(true)
 }
 
 // AvailableSlots returns how many new PRs could currently be admitted under
@@ -361,7 +462,7 @@ func (p *WorkerPool) AvailableSlots() int {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.availableSlotsLocked()
+	return p.availableSlotsLocked(false)
 }
 
 func (p *WorkerPool) acquire(ctx context.Context, req slotRequest) (string, error) {
@@ -375,8 +476,9 @@ func (p *WorkerPool) acquire(ctx context.Context, req slotRequest) (string, erro
 	w := &poolWaiter{req: req, seq: p.seq, ch: make(chan struct{})}
 	p.seq++
 	p.waiters = append(p.waiters, w)
-	p.wakeLocked()
-	p.mu.Unlock()
+	req.lane.queued++
+	p.clearStartLocked(req.lane)
+	p.scheduleAndUnlock(false)
 	select {
 	case <-w.ch:
 		if err := ctx.Err(); err != nil {
@@ -386,19 +488,13 @@ func (p *WorkerPool) acquire(ctx context.Context, req slotRequest) (string, erro
 		return w.endpoint, nil
 	case <-ctx.Done():
 		p.mu.Lock()
-		released := false
 		if w.granted {
 			p.releaseLocked(req.lane, w.endpoint)
-			released = true
 		} else {
 			p.waiters = slices.DeleteFunc(p.waiters, func(c *poolWaiter) bool { return c == w })
+			req.lane.queued--
 		}
-		notify := released && p.availableSlotsLocked() > 0
-		cb := p.onAvailable
-		p.mu.Unlock()
-		if notify && cb != nil {
-			cb()
-		}
+		p.scheduleAndUnlock(w.granted)
 		return "", ctx.Err()
 	}
 }
@@ -406,12 +502,7 @@ func (p *WorkerPool) acquire(ctx context.Context, req slotRequest) (string, erro
 func (p *WorkerPool) release(lane *PoolLane, endpoint string) {
 	p.mu.Lock()
 	p.releaseLocked(lane, endpoint)
-	notify := p.availableSlotsLocked() > 0
-	cb := p.onAvailable
-	p.mu.Unlock()
-	if notify && cb != nil {
-		cb()
-	}
+	p.scheduleAndUnlock(true)
 }
 
 // TryAcquire attempts to acquire an extra non-blocking concurrency slot for
@@ -422,7 +513,7 @@ func (p *WorkerPool) TryAcquire(endpoint string) func() {
 		return func() {}
 	}
 	p.mu.Lock()
-	if !p.freeLocked(endpoint) {
+	if !p.freeLocked(endpoint, p.priorityReadyLocked()) {
 		p.mu.Unlock()
 		return nil
 	}
@@ -451,22 +542,39 @@ func (p *WorkerPool) releaseLocked(lane *PoolLane, endpoint string) {
 	if lane != nil && lane.active > 0 {
 		lane.active--
 	}
-	p.wakeLocked()
 }
 
-func (p *WorkerPool) wakeLocked() {
-	for len(p.waiters) > 0 {
-		w, endpoint := p.pickLocked(false)
+// Never call the engine with the pool locked. An express admission can be
+// possible even when AvailableSlots is zero for ordinary PRs.
+func (p *WorkerPool) scheduleAndUnlock(released bool) {
+	priorityReady := p.wakeLocked()
+	notify := priorityReady || released && p.availableSlotsLocked(false) > 0
+	cb := p.onAvailable
+	p.mu.Unlock()
+	if notify && cb != nil {
+		cb()
+	}
+}
+
+// Return whether the actor can admit a ready priority PR after these grants.
+func (p *WorkerPool) wakeLocked() bool {
+	for {
+		ready := p.priorityReadyLocked()
+		if len(p.waiters) == 0 || ready && p.availableSlotsLocked(true) == 1 {
+			return ready
+		}
+		w, endpoint := p.pickLocked(false, ready)
 		if w == nil {
-			w, endpoint = p.pickLocked(true)
+			w, endpoint = p.pickLocked(true, ready)
 		}
 		if w == nil {
-			return
+			return ready
 		}
 		bucket := p.bucketLocked(endpoint)
 		p.waiters = slices.DeleteFunc(p.waiters, func(c *poolWaiter) bool { return c == w })
 		p.inUse[bucket]++
 		p.total++
+		w.req.lane.queued--
 		w.req.lane.active++
 		w.granted = true
 		w.endpoint = endpoint
@@ -474,7 +582,7 @@ func (p *WorkerPool) wakeLocked() {
 	}
 }
 
-func (p *WorkerPool) pickLocked(overflow bool) (*poolWaiter, string) {
+func (p *WorkerPool) pickLocked(overflow, priorityReady bool) (*poolWaiter, string) {
 	if p.total >= p.globalLimit {
 		return nil, ""
 	}
@@ -488,13 +596,13 @@ func (p *WorkerPool) pickLocked(overflow bool) (*poolWaiter, string) {
 				if p.bucketLocked(candidate) == homeBucket {
 					continue
 				}
-				if p.modelFreeLocked(candidate) {
+				if p.freeLocked(candidate, priorityReady) {
 					endpoint, ok = candidate, true
 					break
 				}
 			}
 		} else {
-			ok = p.modelFreeLocked(endpoint)
+			ok = p.freeLocked(endpoint, priorityReady)
 		}
 		if ok && (best == nil || waiterBefore(w, best)) {
 			best, bestEndpoint = w, endpoint

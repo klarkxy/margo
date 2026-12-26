@@ -3,13 +3,34 @@ package engine
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/watch"
 )
+
+type priorityPreflight struct {
+	version pullVersion
+	fact    *watch.ProbedPR
+}
+
+func (e *Engine) keepPriorityPreflight(pr *prState) {
+	if pr.probeFact == nil {
+		return
+	}
+	if e.preparedPriority == nil {
+		e.preparedPriority = make(map[state.PRKey]priorityPreflight)
+	}
+	e.preparedPriority[pr.key] = priorityPreflight{version: e.pullVersion(pr.key), fact: pr.probeFact}
+}
+
+func waitingForEndpoints(waiting [][]string, endpoints []string) bool {
+	return slices.ContainsFunc(waiting, func(other []string) bool { return slices.Equal(other, endpoints) })
+}
 
 func (e *Engine) preflightClient() *gh.Client {
 	if x, ok := e.executor.(interface{ PreflightClient() *gh.Client }); ok {
