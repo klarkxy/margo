@@ -471,15 +471,22 @@ func (c *checkpointCoordinator) clear() {
 	_ = c.store.Delete(key)
 }
 
-func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int, endpoint string) (*agent.TurnCheckpoint, func(agent.TurnCheckpoint)) {
+func (c *checkpointCoordinator) agentHooks(agentName string, history []llm.Message, endpoint string) (*agent.TurnCheckpoint, func(agent.TurnCheckpoint)) {
 	if c == nil {
 		return nil, nil
 	}
 	c.mu.Lock()
 	var resume *agent.TurnCheckpoint
-	if existing, ok := c.cp.InProgressAgents[agentName]; ok && existing.ValidFor(strings.TrimSpace(endpoint), baseHistoryLen) {
+	if existing, ok := c.cp.InProgressAgents[agentName]; ok && existing.ValidFor(strings.TrimSpace(endpoint), len(history)) {
 		copyCP := existing
 		copyCP.Messages = agent.CloneMessagesWithCacheMarks(existing.Messages, existing.CacheMarks)
+		// A compact summary and the raw survey may have the same message
+		// count. Always use the prefix selected for the current window, even
+		// when the worker's own turns remain valid at the same offsets.
+		if len(history) > 0 {
+			copy(copyCP.Messages, history)
+			copyCP.CacheMarks = agent.ExtractCacheMarks(copyCP.Messages)
+		}
 		resume = &copyCP
 	}
 	c.mu.Unlock()

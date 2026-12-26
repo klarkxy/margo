@@ -253,7 +253,7 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		base := len(survey.Messages)
 		progress := agent.TurnCheckpoint{Model: opts.Model, BaseHistoryLen: base, CompletedTurns: 1}
 		progress.Messages = append(append([]llm.Message(nil), survey.Messages...), llm.TextMessage("user", "review"), survey.Messages[1], survey.Messages[2])
-		_, save := cp.agentHooks("reviewer-d1", base, opts.Model)
+		_, save := cp.agentHooks("reviewer-d1", survey.Messages, opts.Model)
 		save(progress)
 		retry := newCheckpointCoordinator(cps, key, opts.Model, false)
 		plan := retry.directionsState()
@@ -262,7 +262,7 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 			t.Fatal("lost measured handoff on restart")
 		}
 		history, full := directionHistory(opts, common, restored, 7, plan.cache)
-		resume, _ := retry.agentHooks("reviewer-d1", len(history(opts.homeEndpoint())), opts.Model)
+		resume, _ := retry.agentHooks("reviewer-d1", history(opts.homeEndpoint()), opts.Model)
 		if !full || resume == nil || resume.CompletedTurns != 1 {
 			t.Fatal("restored plan invalidated a completed tool turn")
 		}
@@ -294,6 +294,34 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 			t.Fatal("applied the backup planner's measurement to the original endpoint")
 		}
 	})
+}
+
+func TestResumeRefreshesEqualLengthSurveyPrefix(t *testing.T) {
+	common := CommonPrompts{Repository: "repo", Change: "diff"}
+	raw := []llm.Message{
+		{Role: "user", Parts: surveyInitialParts(common, "task")},
+		{Role: "assistant", Parts: []llm.Part{
+			{Kind: llm.PartReasoning, Reasoning: &llm.ReasoningBlock{Text: "old reasoning"}},
+			{Kind: llm.PartText, Text: "facts", Cache: true},
+		}},
+	}
+	short := slimSurveyHistory(common, "task", agent.Result{Messages: raw, Text: "facts"}, 128_000, true)
+	for _, name := range []string{"reviewer-d1", "recheck"} {
+		cp := newCheckpointCoordinator(NewCheckpointStore(t.TempDir()), strings.Repeat("a", 64), "home", false)
+		_, save := cp.agentHooks(name, raw, "home")
+		msgs := append(append([]llm.Message(nil), raw...), llm.TextMessage("user", "worker task"), llm.TextMessage("assistant", "answer"))
+		msgs[3].Parts[0].Cache = true
+		save(agent.TurnCheckpoint{Model: "home", BaseHistoryLen: len(raw), CompletedTurns: 1, Messages: msgs, CacheMarks: agent.ExtractCacheMarks(msgs)})
+		resume, _ := cp.agentHooks(name, short, "home")
+		if resume == nil || len(short) != len(raw) || !reflect.DeepEqual(resume.Messages[:2], short) ||
+			!reflect.DeepEqual(resume.Messages[2:], msgs[2:]) || !reflect.DeepEqual(resume.CacheMarks, agent.ExtractCacheMarks(resume.Messages)) {
+			t.Fatalf("invalid %s history after window change: %+v", name, resume)
+		}
+		again, _ := cp.agentHooks(name, raw, "home")
+		if again == nil || !reflect.DeepEqual(again.Messages, msgs) {
+			t.Fatal("changed the stored worker history")
+		}
+	}
 }
 
 func TestWarmSurveyDoesNotRetainLargeUncitedOutput(t *testing.T) {

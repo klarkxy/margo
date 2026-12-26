@@ -1268,7 +1268,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		contextWindow /= 2
 	}
 	surveyEndpoint := opts.checkpointEndpoint()
-	resume, onCheckpoint := cp.agentHooks("survey", 0, surveyEndpoint)
+	resume, onCheckpoint := cp.agentHooks("survey", nil, surveyEndpoint)
 	var wrapUp *peerWrapUpCoordinator
 	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
 		wrapUp = newPeerWrapUpCoordinator(ctx, peerWrapUpConfig{
@@ -1346,7 +1346,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	obs.SetModel(model, effort, false)
 	plannerEndpoint := opts.checkpointEndpoint()
 	liveWorker.SlotAcquired(plannerEndpoint, false)
-	resume, onCheckpoint := cp.agentHooks("planner", len(survey.Messages), plannerEndpoint)
+	resume, onCheckpoint := cp.agentHooks("planner", survey.Messages, plannerEndpoint)
 	// Only the completed request tells us whether the shared prefix was
 	// warm. The review total still includes all failed, billable attempts.
 	onPlannerEvent := func(ev agent.LiveEvent) {
@@ -1591,7 +1591,7 @@ func runDirectionReviewersWithCheckpoint(
 			var resume *agent.TurnCheckpoint
 			var onCheckpoint func(agent.TurnCheckpoint)
 			if persistCheckpoints {
-				resume, onCheckpoint = cp.agentHooks(name, len(history), slot.Name)
+				resume, onCheckpoint = cp.agentHooks(name, history, slot.Name)
 			}
 			searchCheckpointAfter := 0
 			if opts.Experiments.SearchCheckpointRounds > 0 && len(reviewed) > 1 {
