@@ -372,6 +372,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	view.LogDir = result.LogDir
 	view.Usage = result.Usage
 	view.Perf = result.Perf
+	e.syncAttemptIndex(view)
 	e.recordTokenSpend(now, key.FullName(), ev.Usage, now)
 	if e.recoveryFailed && (ra.target != nil || errClass == readHeldClass) {
 		e.publishSnapshot("recovery_failed")
