@@ -341,25 +341,24 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
 	breakerChanged := false
-	if outcome == state.OutcomeSucceeded {
-		if result.endpointLimits[endpoint] == nil && (result.Draft == nil || !result.Draft.IsIncomplete()) {
+	var failures map[string]error
+	switch outcome {
+	case state.OutcomeSucceeded:
+		failures = result.endpointLimits
+		if failures[endpoint] == nil && (result.Draft == nil || !result.Draft.IsIncomplete()) {
 			e.breakers.Record(endpoint, "", now)
 		}
-		// Keep partial work even when a peer or optional filter hit a
-		// provider limit. Only cool down the endpoint that rejected it.
-		for name, cause := range result.endpointLimits {
-			before := e.breakers.OpenUntil(name, now)
-			e.breakers.RecordError(name, cause, policy.ClassifyError(cause), now)
-			if !e.breakers.OpenUntil(name, now).Equal(before) {
-				breakerChanged = true
-			}
-		}
-	} else if outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut {
-		failures := review.EndpointFailures(result.Err, endpoint)
-		if cause, ok := failures[endpoint]; ok {
-			e.breakers.RecordError(endpoint, cause, policy.ClassifyError(cause), now)
-		} else if len(failures) == 0 {
+	case state.OutcomeFailed, state.OutcomeTimedOut:
+		failures = review.EndpointFailuresWithLimits(result.Err, endpoint, result.endpointLimits)
+		if len(failures) == 0 {
 			e.breakers.RecordError(endpoint, result.Err, errClass, now)
+		}
+	}
+	for name, cause := range failures {
+		before := e.breakers.OpenUntil(name, now)
+		e.breakers.RecordError(name, cause, policy.ClassifyError(cause), now)
+		if !e.breakers.OpenUntil(name, now).Equal(before) {
+			breakerChanged = true
 		}
 	}
 	breakerChanged = breakerChanged || !e.breakers.OpenUntil(endpoint, now).Equal(prevBreaker)

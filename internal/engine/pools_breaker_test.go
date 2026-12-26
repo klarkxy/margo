@@ -291,6 +291,40 @@ func TestIncompleteDraftDoesNotResetEndpointBreaker(t *testing.T) {
 	}
 }
 
+func TestIncompleteRetryPreservesOtherWorkersLimits(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Model = "p1/home"
+	h.watcher.results = []watch.Result{{
+		Me: "me", Outcome: &watch.PollOutcome{},
+		Repos: []watch.RepoPulls{{Repo: "o/r", Owner: "o", RepoName: "r", Pulls: []gh.Pull{openPull(1, "me", "h1")}}},
+	}}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	att := h.awaitStarted()
+	view := h.finishAndWait(att.ID, ExecResult{
+		Model: "p1/home",
+		Err:   &review.IncompleteRetryableError{FailedAgents: []string{"transient"}, Cause: &llm.HTTPError{StatusCode: 503}},
+		endpointLimits: map[string]error{
+			"p1/home": &llm.HTTPError{StatusCode: 401},
+			"p2/peer": &llm.HTTPError{StatusCode: 402, Body: "credits exhausted"},
+		},
+	})
+	if view.Outcome != state.OutcomeFailed || view.ErrorClass != policy.ErrClassProviderTransient {
+		t.Fatalf("changed retry cause: %+v", view)
+	}
+	if h.engine.IsEndpointHealthy("p1/home") || h.engine.IsEndpointHealthy("p2/peer") || !h.engine.IsEndpointHealthy("p3/other") {
+		t.Fatal("lost a worker rejection or cooled down an unrelated endpoint")
+	}
+	h.advance(policy.DefaultAuthCooldown + time.Second)
+	if !h.engine.IsEndpointHealthy("p1/home") || h.engine.IsEndpointHealthy("p2/peer") {
+		t.Fatal("worker-specific cooldowns expired together")
+	}
+}
+
 func TestPartialDraftPreservesEndpointLimits(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.Concurrency = 1
@@ -417,6 +451,9 @@ func TestFinishAttemptDoesNotMisattributeOverflow429ToPrimary(t *testing.T) {
 			&review.EndpointError{Endpoint: "p2/overflow", Err: &llm.HTTPError{StatusCode: 429, Body: "rate limit"}},
 		),
 	})
+	if h.engine.IsEndpointHealthy("p2/overflow") {
+		t.Fatal("overflow rejection did not reach the overflow breaker")
+	}
 	// Single 503 on primary must NOT trigger immediate 429 cooldown on p1/primary.
 	if !h.engine.IsEndpointHealthy("p1/primary") {
 		t.Fatal("p1/primary should remain healthy after single 503 when 429 came from overflow endpoint")

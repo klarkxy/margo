@@ -60,8 +60,9 @@ func (report *AgentReport) fail(err error) {
 	}
 }
 
-// EndpointLimits preserves explicit provider limits for a usable partial
-// result or a failed optional filter. An error string alone is not a signal.
+// EndpointLimits preserves explicit provider limits even when a worker's
+// error was omitted from the retryable causes or the review still succeeded.
+// An error string alone is not a signal.
 func (r Result) EndpointLimits() map[string]error {
 	var limits map[string]error
 	for _, report := range r.Agents {
@@ -101,6 +102,12 @@ func hasNestedEndpointOrJoin(e error) bool {
 }
 
 func EndpointFailures(err error, home string) map[string]error {
+	return EndpointFailuresWithLimits(err, home, nil)
+}
+
+// EndpointFailuresWithLimits groups all causes before touching a breaker.
+// The same rejection may appear in both a worker report and the final error.
+func EndpointFailuresWithLimits(err error, home string, limits map[string]error) map[string]error {
 	out := map[string]error{}
 	add := func(ep string, cause error) {
 		if cause == nil {
@@ -133,6 +140,9 @@ func EndpointFailures(err error, home string) map[string]error {
 		}
 	}
 	walk(err)
+	for name, limit := range limits {
+		add(name, limit)
+	}
 	return out
 }
 
