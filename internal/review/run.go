@@ -595,13 +595,14 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			var plannerAssessment *finding.Assessment
 			var plannerReport AgentReport
 			var plannerUsage llm.Usage
-			var plannerWarm bool
+			var cache plannerCache
 			plannerFallback := false
-			if saved := cp.directionsState(); saved != nil {
+			saved := cp.directionsState()
+			if saved != nil {
 				directions = saved.directions
 				plannerAssessment = saved.assessment
 				plannerReport = saved.report
-				plannerWarm = saved.warm
+				cache = saved.cache
 				result.Agents = append(result.Agents, plannerReport)
 			} else {
 				progress("plan")
@@ -610,8 +611,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				plannerDur := time.Since(planStarted)
 				result.Agents = append(result.Agents, plannerReport)
 				if err == nil {
-					plannerWarm = isPlannerCacheWarm(plannerUsage, plannerDur, false)
-					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport, plannerWarm)
+					cache = opts.surveyCache(isPlannerCacheWarm(plannerUsage, plannerDur, false), plannerReport.Stats, plannerUsage)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
 					if !budgetFired() {
@@ -636,10 +636,13 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					workerCount++
 				}
 				var verbatim bool
-				historyFor, verbatim = directionHistory(opts, common, surveyRes, workerCount, plannerWarm)
+				historyFor, verbatim = directionHistory(opts, common, surveyRes, workerCount, cache)
+				if saved == nil && !plannerFallback {
+					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport, cache, verbatim)
+				}
 				// A successful, single-turn Planner just warmed this exact prefix.
 				// Keep the barrier for new prefixes, spillover and unknown usage.
-				if verbatim && plannerWarm && plannerUsage.CacheRead > 0 && plannerReport.Stats.Turns == 1 && len(opts.Overflow) == 0 {
+				if verbatim && cache.warm && plannerUsage.CacheRead > 0 && plannerReport.Stats.Turns == 1 && len(opts.Overflow) == 0 {
 					gate = nil
 				}
 				for i, direction := range directions {
@@ -1270,7 +1273,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		contextWindow /= 2
 	}
 	surveyEndpoint := opts.checkpointEndpoint()
-	resume, onCheckpoint := cp.agentHooks("survey", 0, surveyEndpoint)
+	resume, onCheckpoint := cp.agentHooks("survey", nil, surveyEndpoint)
 	var wrapUp *peerWrapUpCoordinator
 	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
 		wrapUp = newPeerWrapUpCoordinator(ctx, peerWrapUpConfig{
@@ -1351,7 +1354,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	obs.SetModel(model, effort, false)
 	plannerEndpoint := opts.checkpointEndpoint()
 	liveWorker.SlotAcquired(plannerEndpoint, false)
-	resume, onCheckpoint := cp.agentHooks("planner", len(survey.Messages), plannerEndpoint)
+	resume, onCheckpoint := cp.agentHooks("planner", survey.Messages, plannerEndpoint)
 	validate := directionsFinishForBudget(opts.Experiments.ReasoningFirst, scaleBudget, reviewed, logger)
 	var invalidOutput bool
 	onPlannerEvent := func(ev agent.LiveEvent) {
@@ -1617,7 +1620,7 @@ func runDirectionReviewersWithCheckpoint(
 			var resume *agent.TurnCheckpoint
 			var onCheckpoint func(agent.TurnCheckpoint)
 			if persistCheckpoints {
-				resume, onCheckpoint = cp.agentHooks(name, len(history), slot.Name)
+				resume, onCheckpoint = cp.agentHooks(name, history, slot.Name)
 			}
 			searchCheckpointAfter := 0
 			if opts.Experiments.SearchCheckpointRounds > 0 && len(reviewed) > 1 {

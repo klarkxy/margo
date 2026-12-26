@@ -104,6 +104,23 @@ func TestXlargeReplansWithoutReusingOldDirectionWork(t *testing.T) {
 	}
 }
 
+func TestReplanningClearsSavedHandoff(t *testing.T) {
+	opts, key := planningCheckpoint(t, 1201)
+	cp := newCheckpointCoordinator(opts.Checkpoints, key, opts.Model, false)
+	cp.recordSurveyDone(agent.Result{Text: "Survey ready."}, AgentReport{Name: "survey"}, "task")
+	cp.recordDirectionsDone([]Direction{{Name: "State", Focus: "Writes"}}, nil, AgentReport{Name: "planner"},
+		plannerCache{warm: true, verifiedInput: 55_000}, true)
+
+	cp.validatePlanningState(reviewScaleBudgetFor(opts.Input, opts.Intensity), opts.Input.Diff.Reviewed())
+	saved, err := opts.Checkpoints.Load(key)
+	if err != nil || saved == nil || !saved.SurveyDone || len(saved.Directions) != 0 {
+		t.Fatalf("expected only the survey to survive replanning: checkpoint=%+v err=%v", saved, err)
+	}
+	if saved.PlannerCold || saved.PlannerPrefixInput != 0 || saved.PlannerFullHistory != nil {
+		t.Fatal("discarded plan retained its cache measurement or handoff choice")
+	}
+}
+
 func TestLargePlannerFailureRetriesFreshWithSurvey(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

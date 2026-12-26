@@ -114,7 +114,7 @@ func (c *checkpointCoordinator) validatePlanningState(b reviewScaleBudget, revie
 		cp.RecheckDone, cp.Rechecks, cp.RecheckReport = false, nil, nil
 	}
 	cp.Directions, cp.Assessment, cp.PlannerReport = nil, nil, nil
-	cp.PlannerCold = false
+	cp.PlannerCold, cp.PlannerPrefixInput, cp.PlannerFullHistory = false, 0, nil
 	clear(cp.CompletedReviewers)
 	delete(cp.InProgressAgents, "planner")
 	for name := range cp.InProgressAgents {
