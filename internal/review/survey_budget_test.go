@@ -16,6 +16,32 @@ type timedSurveyStreamer struct {
 	delay time.Duration
 }
 
+func TestSurveyGetsPlainTextTurnHintWithoutDeadline(t *testing.T) {
+	client := &sequenceStreamer{}
+	for i := range 7 {
+		client.responses = append(client.responses, toolCallEvents(string(rune('a'+i)), "read_file", `{"path":"a.go"}`))
+	}
+	client.responses = append(client.responses, terminalEvents("", "1. Purpose\nSurvey.\n2. Facts\nA fact.\n3. Open questions\nNone."))
+	opts := Options{Client: client, Model: "flash", Pool: NewWorkerPool(1), surveyTaskText: "survey", scaleBudget: reviewScaleBudget{SurveyMaxTurns: 12, MaxDirections: 3, DirectionMaxTurns: 16}}
+	res, _, err := runSurvey(t.Context(), opts, CommonPrompts{Repository: "repo", Change: "diff"}, []agent.Tool{staticReadTool{out: "contents"}}, nil, nil, func(string, llm.Usage) {})
+	if err != nil || len(client.requests) != 8 || res.Stats.LimitReminderFired {
+		t.Fatalf("stats=%+v requests=%d err=%v", res.Stats, len(client.requests), err)
+	}
+	for i, req := range client.requests {
+		n := 0
+		for _, msg := range req.Messages {
+			for _, p := range msg.Parts {
+				if p.Text == surveyTurnMessage {
+					n++
+				}
+			}
+		}
+		if (i < 6 && n != 0) || (i >= 6 && n != 1) || req.ToolChoice == llm.ToolChoiceNone {
+			t.Fatalf("turn %d hint count %d, choice=%s", i+1, n, req.ToolChoice)
+		}
+	}
+}
+
 func (s *timedSurveyStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
 	time.Sleep(s.delay)
 	return s.sequenceStreamer.Stream(ctx, req)

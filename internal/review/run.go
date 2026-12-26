@@ -1266,17 +1266,22 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	}
 	surveyEndpoint := opts.checkpointEndpoint()
 	resume, onCheckpoint := cp.agentHooks("survey", 0, surveyEndpoint)
-	var wrapUp *peerWrapUpCoordinator
-	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
-		wrapUp = newPeerWrapUpCoordinator(ctx, peerWrapUpConfig{
-			Total:            1,
-			RemainingTime:    budget.remaining,
-			SoftTimeFraction: surveyTimeFraction,
-			TimeMessage:      surveyTimeMessage,
-		})
-		defer wrapUp.Close()
-		wrapUp.MarkStarted(0)
+	// A fast model can exhaust every survey turn before a time-based hint.
+	// Keep enough turns for a concise handoff even without a wall-clock limit.
+	wrapUpCfg := peerWrapUpConfig{
+		Total:            1,
+		SoftTurnBudget:   scaleBudget.SurveyMaxTurns,
+		SoftTurnFraction: 0.5,
+		TurnMessage:      surveyTurnMessage,
+		SoftTimeFraction: surveyTimeFraction,
+		TimeMessage:      surveyTimeMessage,
 	}
+	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
+		wrapUpCfg.RemainingTime = budget.remaining
+	}
+	wrapUp := newPeerWrapUpCoordinator(ctx, wrapUpCfg)
+	defer wrapUp.Close()
+	wrapUp.MarkStarted(0)
 	cfg := agent.RunConfig{
 		Model:           opts.Model,
 		CheckpointModel: surveyEndpoint,
@@ -1291,7 +1296,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		CanFailover:     opts.canFailover,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
-		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
+		OnLiveEvent:     wrapUp.observe(0, wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)),
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
 	}
@@ -1594,25 +1599,7 @@ func runDirectionReviewersWithCheckpoint(
 			if opts.Experiments.SearchCheckpointRounds > 0 && len(reviewed) > 1 {
 				searchCheckpointAfter = opts.Experiments.SearchCheckpointRounds
 			}
-			onDirLiveEvent := wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)
-			if wrapUp != nil {
-				baseLive := onDirLiveEvent
-				onDirLiveEvent = func(ev agent.LiveEvent) {
-					if baseLive != nil {
-						baseLive(ev)
-					}
-					if ev.Kind == agent.LiveEventTurnDone || ev.Kind == agent.LiveEventFailedUsage {
-						turn, output := 0, 0
-						if ev.Kind == agent.LiveEventTurnDone {
-							turn = ev.Turn
-						}
-						if ev.Usage != nil {
-							output = usageOutputTokens(*ev.Usage)
-						}
-						wrapUp.recordProgress(liveIdx, turn, output)
-					}
-				}
-			}
+			onDirLiveEvent := wrapUp.observe(liveIdx, wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker))
 			cfg := agent.RunConfig{
 				Model:                 slot.Model,
 				CheckpointModel:       slot.Name,

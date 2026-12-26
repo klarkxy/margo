@@ -27,6 +27,7 @@ const (
 	// The survey can still investigate an outstanding material question.
 	surveyTimeFraction = 0.25
 	surveyTimeMessage  = "The survey has used a quarter of the review time. Summarize the facts and open questions now, with paths and line numbers. Use another tool only if a key fact is missing. Leave the remaining checks to the reviewers."
+	surveyTurnMessage  = "The survey has used half its turns. Finish the shared map now. Return Purpose, Facts and Open questions as plain text. Hand off unresolved questions with exact locations instead of starting new searches."
 )
 
 type peerWrapUpConfig struct {
@@ -229,6 +230,28 @@ func (c *peerWrapUpCoordinator) MarkFinished(idx int) {
 // immediately if it has reached the soft per-direction turn threshold.
 func (c *peerWrapUpCoordinator) RecordTurn(idx, turn int) {
 	c.recordProgress(idx, turn, 0)
+}
+
+func (c *peerWrapUpCoordinator) observe(idx int, next func(agent.LiveEvent)) func(agent.LiveEvent) {
+	if c == nil {
+		return next
+	}
+	return func(ev agent.LiveEvent) {
+		if next != nil {
+			next(ev)
+		}
+		if ev.Kind != agent.LiveEventTurnDone && ev.Kind != agent.LiveEventFailedUsage {
+			return
+		}
+		turn, output := 0, 0
+		if ev.Kind == agent.LiveEventTurnDone {
+			turn = ev.Turn
+		}
+		if ev.Usage != nil {
+			output = usageOutputTokens(*ev.Usage)
+		}
+		c.recordProgress(idx, turn, output)
+	}
 }
 
 // Failed streams can carry billed output without completing a turn.
