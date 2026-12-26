@@ -533,12 +533,13 @@ func TestConfigLoadersDuringAtomicReplacement(t *testing.T) {
 		return store.GitHubConfig{User: "verified"}
 	})
 
-	// Write outside the loader mutex, as an independent CLI invocation would.
-	// Each individual read may see either complete revision.
-	start := make(chan struct{})
+	// Observe both revisions while the writer is active, then race the
+	// remaining raw, snapshot and strict reads against independent saves.
+	written := make(chan struct{}, 2)
+	advance := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		<-start
+		defer close(written)
 		current := revision
 		for i := range 16 {
 			next, err := store.SaveConfigAtRevision(configs[i%2], current)
@@ -547,16 +548,25 @@ func TestConfigLoadersDuringAtomicReplacement(t *testing.T) {
 				return
 			}
 			current = next
+			if i < 2 {
+				written <- struct{}{}
+				<-advance
+			}
 		}
 		done <- nil
 	}()
-	close(start)
 	defer func() {
+		close(advance)
 		if err := <-done; err != nil {
 			t.Errorf("atomic save: %v", err)
 		}
 	}()
-	for range 64 {
+	for i := range 64 {
+		if i < 2 {
+			if _, ok := <-written; !ok {
+				return // The deferred check reports the writer's error.
+			}
+		}
 		cfg, rev, active, err := file.LoadSnapshot()
 		if err != nil || rev != active || versions[rev] != cfg.Model || cfg.GitHub.User != "disk-"+cfg.Model {
 			t.Fatalf("snapshot: model=%q user=%q rev=%q active=%q err=%v", cfg.Model, cfg.GitHub.User, rev, active, err)
@@ -568,6 +578,12 @@ func TestConfigLoadersDuringAtomicReplacement(t *testing.T) {
 		live, err := strict()
 		if err != nil || live.GitHub.User != "verified" {
 			t.Fatalf("strict load: user=%q err=%v", live.GitHub.User, err)
+		}
+		if i < 2 {
+			if cfg.Model != configs[i].Model {
+				t.Fatalf("observed %q after writing %q", cfg.Model, configs[i].Model)
+			}
+			advance <- struct{}{}
 		}
 	}
 }

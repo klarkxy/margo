@@ -32,15 +32,16 @@ func readConfigBytes(path string) ([]byte, error) {
 
 func replaceConfigFile(tmp, target string, checkRevision func() error) error {
 	for attempt := 0; ; attempt++ {
-		// An external edit can land during backoff. Check outside the mutex
-		// because the revision check is itself a configuration read.
-		if err := checkRevision(); err != nil {
-			return err
-		}
+		// Check after waiting for existing readers on every attempt. The
+		// revision probe reads directly, without acquiring a shared lock.
 		configReplaceMu.Lock()
-		err := os.Rename(tmp, target)
+		err := checkRevision()
+		replacing := err == nil
+		if replacing {
+			err = os.Rename(tmp, target)
+		}
 		configReplaceMu.Unlock()
-		if err == nil || !retryConfigIO(err, attempt, true) {
+		if err == nil || !retryConfigIO(err, attempt, replacing) {
 			return err
 		}
 	}

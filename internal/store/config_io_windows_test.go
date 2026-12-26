@@ -113,6 +113,102 @@ func TestWindowsConfigReadDoesNotRetryOtherErrors(t *testing.T) {
 	})
 }
 
+func TestWindowsConfigRechecksRevisionAfterWaitingForReaders(t *testing.T) {
+	path, cfg, rev := windowsConfigFixture(t)
+	cfg.Model = "replacement"
+	configReplaceMu.RLock()
+	held := true
+	defer func() {
+		if held {
+			configReplaceMu.RUnlock()
+		}
+	}()
+	done := make(chan error, 1)
+	go func() {
+		_, err := SaveConfigAtRevision(cfg, rev)
+		done <- err
+	}()
+	// A queued writer excludes new readers. Hold the first reader until
+	// the writer demonstrably reached the final replacement lock.
+	deadline := time.Now().Add(10 * time.Second)
+	for configReplaceMu.TryRLock() {
+		configReplaceMu.RUnlock()
+		select {
+		case err := <-done:
+			t.Fatalf("writer bypassed the reader: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("writer never reached the replacement lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	const edit = `{"model":"external"}`
+	err := os.WriteFile(path, []byte(edit), 0600)
+	configReplaceMu.RUnlock()
+	held = false
+	writeErr := <-done
+	if err != nil || !errors.Is(writeErr, ErrConfigConflict) {
+		t.Fatalf("edit=%v replacement=%v", err, writeErr)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != edit {
+		t.Fatalf("external edit lost: %v", err)
+	}
+}
+
+func TestWindowsConfigDetectsSymlinkRetargetOnRetry(t *testing.T) {
+	path, cfg, rev := windowsConfigFixture(t)
+	old := filepath.Join(filepath.Dir(path), "old.json")
+	next := filepath.Join(filepath.Dir(path), "new.json")
+	if err := os.Rename(path, old); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(next, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(old, path); err != nil {
+		if errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
+			t.Skip("creating a symlink requires Windows developer mode or privilege")
+		}
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		reader, err := os.Open(old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		cfg.Model = "replacement"
+		result := make(chan error, 1)
+		go func() {
+			_, err := SaveConfigAtRevision(cfg, rev)
+			result <- err
+		}()
+		synctest.Wait()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(next, path); err != nil {
+			t.Fatal(err)
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-result; !errors.Is(err, ErrConfigConflict) {
+			t.Fatalf("save after retarget = %v", err)
+		}
+		for _, target := range []string{old, next} {
+			if got, err := os.ReadFile(target); err != nil || string(got) != string(raw) {
+				t.Errorf("retargeted config modified: %s, %v", target, err)
+			}
+		}
+	})
+}
+
 func TestWindowsConfigReplacementWithOpenReader(t *testing.T) {
 	for _, action := range []string{"release", "edit", "held"} {
 		t.Run(action, func(t *testing.T) {
