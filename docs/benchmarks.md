@@ -2,11 +2,15 @@
 
 **Last updated** 2026-12-26 · **Margo commit** [`395a6768`](https://github.com/klarkxy/margo/commit/395a6768bcac1dc102b4adfa0261a86ec2a83ae1) · **Requested model** `deepseek-v4.1-flash`
 
-Margo, Codex, Pi and Doro each reviewed the same 20 historical pull requests under fixed per-PR limits. We scored their findings against a frozen set of known defects and an expanded set that includes defects confirmed during adjudication. A separate experiment retried the five Margo reviews that hit token limits.
+We scored reviews of 20 historical pull requests against a frozen set of known defects and an expanded set that includes defects confirmed during adjudication. The fixed-budget comparison covers Margo, Codex, Pi and Doro. A separate analysis replaces five Margo reviews with higher-budget retries.
 
 ## Fixed budget
 
-Each review could run for **30 minutes**, make **150 model requests**, and use **6,000,000 input tokens** and **100,000 output tokens** cumulatively. The first limit reached stopped the run. A final request could take usage past a token threshold.
+The initial blind comparison assigned labels A–D to Codex, Pi, Doro and an earlier Margo build in random order for each PR. These tables retain the Codex, Pi and Doro results and omit the earlier Margo results. **The Margo rows in both score tables and the timing table come from a separate 20-PR run at `395a6768`.** Judges could identify Margo in that run and in the five retries below.
+
+Each review had limits of **30 minutes**, **150 model requests**, **6,000,000 input tokens** and **100,000 output tokens**.
+
+An external benchmark driver enforced both the fixed and higher budgets per PR. It tracked elapsed time, counted requests including internal retries, and accumulated reported input (including cache reads) and output tokens. It stopped the review and recorded a truncation on timeout, on a request beyond the limit or when reported usage reached a token limit. A response could take usage past a token threshold before the driver received the count.
 
 Margo completed 15 reviews and found 5 of the 29 frozen defects. On the expanded set, Pi found the most defects (25 of 60) and Codex had the highest precision (14 hits and 2 wrong reports). All four harnesses finished just 8 PRs in common. The tables include all 20 PRs.
 
@@ -34,7 +38,7 @@ Adjudication added 24 distinct defects from the initial blind review, one from t
 
 ### Completion, time and cost
 
-Both score tables use the same runs. Times are per-PR wall-clock durations across all 20 attempts, including truncations and failures. Cost is the estimated total in USD for those 20 reviews.
+Both score tables use the same runs. Timing statistics cover all 20 per-PR wall-clock durations, including truncations and failures. For each harness and the mixed-budget result below, the scorer sorts the durations in ascending order and linearly interpolates P90 at zero-based index `0.90 × (20 − 1) = 17.1`. This gives 90% of the 18th duration plus 10% of the 19th, rounded to 0.1 seconds.
 
 | Harness | Completed | Truncated | Failed | Median | P90 | Cost |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -43,7 +47,9 @@ Both score tables use the same runs. Times are per-PR wall-clock durations acros
 | Pi | 19/20 (95%) | 1 | 0 | 255.4 s | 535.0 s | $0.4056 |
 | Doro | 16/20 (80%) | 0 | 4 | 218.1 s | 393.1 s | $0.3599 |
 
-The estimate sums per-run costs at USD 0.15 per million uncached input tokens, USD 0.003 per million cached input tokens and USD 0.60 per million output tokens. It excludes adjudication and superseded attempts. The experiment allowed one retry each for Doro on samples 14 and 20 after stream interruptions. Both retries count among the four failures.
+Costs are estimates for the 20 scored reviews using the rates recorded by the benchmark meter. The rates per million tokens were USD 0.15 for uncached input, USD 0.003 for cached input reads and USD 0.60 for output, with no separate charge for cache writes or reasoning. The meter rounded each run's cost to six decimal places in USD. The scorer summed those costs and rounded the total to four places.
+
+Totals exclude adjudication and superseded attempts. The experiment allowed one retry each for Doro on samples 14 and 20 after stream interruptions. Both retries count among the four failures.
 
 ## Margo with higher limits on five PRs
 
@@ -61,8 +67,8 @@ Under this mixed budget, Margo found 12 more defects in the expanded set and mad
 ## How the reviews were scored
 
 - **Review inputs.** Each run used an isolated copy of the frozen base and head without later commits. Margo and Codex used their review commands. Pi and Doro received the same short instruction to review the change from base to head.
-- **Blind review.** In the initial comparison, each PR had a fresh random assignment of labels A–D. Four judge agents split the 20 PRs, checked anonymized findings against code, tests and available fixes, and locked their decisions before the labels were revealed. The Codex, Pi and Doro rows come from that comparison.
-- **Margo follow-up.** The Margo commit above ran separately. Its adjudication packets identified Margo and included the frozen defects and the 24 additions from the blind review. Both `bug` and `investigate` findings were eligible. The follow-up therefore lacked the original four-way blinding.
+- **Initial blind review.** Four judge agents split the 20 PRs, checked anonymized findings against code, tests and available fixes, and locked their decisions before the labels were revealed. The 24 additions from that round remain in the expanded reference set.
+- **Margo follow-up.** The adjudication packets for all 20 fixed-budget reviews at `395a6768` and all five higher-budget retries named Margo and included the frozen defects and the 24 additions from the blind review. Both `bug` and `investigate` findings were eligible.
 - **Counting.** Scores pool findings across PRs. Each distinct reference defect earns at most one hit per harness. Wrong reports include false claims, pre-existing issues and intended behavior. Duplicates, suggestions and uncertain findings are excluded. Newly confirmed defects count only in the expanded scores and incur no penalty in the frozen scores.
 - **Metrics.** Precision is `hits / (hits + wrong reports)`. Recall is `hits / reference defects`. F1 is their harmonic mean. Weighted recall divides the weight of matched defects by total reference weight, using P0 = 8, P1 = 4, P2 = 2 and P3 = 1. The final column shows the weights used.
 
@@ -72,7 +78,10 @@ The sample covers 20 selected PRs from 15 repositories. All runs requested the s
 
 ## Appendix — Frozen pull requests
 
-The PR links provide context. Each `base..head` link contains the full commit IDs used for the review, even if the PR later changed.
+This independent experiment froze its own commit ranges. Each `base..head` link contains the full commit IDs used for review. The benchmark pinned the base to the Git merge base of the original base and head. Samples 01 and 02 share their heads with the corresponding `eval/cases` fixtures but use different bases.
+
+- **01** — The [DS-Bot #2705 fixture](../eval/cases/ds-bot-pr2705-efced870.json) uses base `dd984a6d`. Its merge base with head `efced870` is `bdfe7bb0`.
+- **02** — The [DS-Bot #2724 fixture](../eval/cases/ds-bot-pr2724-b4fc2ba8.json) uses base `d230c303`. Its merge base with head `b4fc2ba8` is `5805fb9c`.
 
 | Sample | Repository | PR | Frozen `base..head` |
 | ---: | --- | ---: | --- |
