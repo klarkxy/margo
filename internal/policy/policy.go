@@ -190,6 +190,7 @@ type Decision struct {
 	RequestID        string
 	Params           state.ReviewParams
 	Retry            int
+	RetryTimeLimit   time.Duration // Remaining execution time when shorter than the job timeout.
 	At               time.Time
 
 	NeedChecks   bool
@@ -360,7 +361,7 @@ func analyzeSequence(seq []AttemptSummary, maxRetries int) seqAnalysis {
 		// retried, and a new head is judged again.
 		if (Transient(last.ErrorClass) || last.ErrorClass == ErrClassUnverified) && last.Retry < maxRetries {
 			next := last.Retry + 1
-			return seqAnalysis{retryPending: true, nextRetry: next, due: last.FinishedAt.Add(Backoff(next))}
+			return seqAnalysis{retryPending: true, nextRetry: next, due: last.FinishedAt.Add(retryBackoff(last, next))}
 		}
 		return seqAnalysis{terminal: true, outcome: last.Outcome}
 	case state.OutcomeTimedOut:
@@ -479,6 +480,16 @@ func Decide(in Input) Decision {
 	if in.Request != nil {
 		manualSeq := manualAttempts(in.Attempts, in.Request)
 		seq := analyzeSequence(manualSeq, maxRetries)
+		if !seq.terminal && len(manualSeq) > 0 {
+			limit, exhausted := retryTimeLimit(manualSeq, in.Settings.JobTimeout)
+			if exhausted {
+				d.ClearRequest = true
+				d.Action, d.Reason = ActionIdle, ReasonFailed
+				d.FailedAttemptID = manualSeq[len(manualSeq)-1].ID
+				return d
+			}
+			d.RetryTimeLimit = limit
+		}
 		params := in.Request.Params
 		if len(manualSeq) > 0 {
 			params.Fresh = false
@@ -600,6 +611,15 @@ func Decide(in Input) Decision {
 			d.FailedAttemptID = watched[len(watched)-1].ID
 		}
 		return d
+	}
+	if len(onHead) > 0 {
+		limit, exhausted := retryTimeLimit(onHead, in.Settings.JobTimeout)
+		if exhausted {
+			d.Action, d.Reason = ActionIdle, ReasonFailed
+			d.FailedAttemptID = onHead[len(onHead)-1].ID
+			return d
+		}
+		d.RetryTimeLimit = limit
 	}
 
 	if in.Paused {
@@ -969,6 +989,8 @@ type Breaker struct {
 	RateLimitCooldown time.Duration
 
 	failures      []time.Time
+	authCooldown  time.Duration
+	authUntil     time.Time
 	lastFailure   time.Time
 	open          bool
 	openUntil     time.Time
@@ -988,6 +1010,8 @@ func NewBreaker() *Breaker {
 func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	if class == "" {
 		b.failures = nil
+		b.authCooldown = 0
+		b.authUntil = time.Time{}
 		b.lastFailure = time.Time{}
 		b.open = false
 		b.openUntil = time.Time{}
@@ -1201,8 +1225,8 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 		b.Record(ErrClassProviderQuota, at)
 		return
 	}
-	if until := at.Add(DefaultAuthCooldown); limits.auth && until.After(b.cooldownUntil) {
-		b.cooldownUntil = until
+	if limits.auth {
+		b.recordAuthFailure(at)
 	}
 	if limits.rateLimited {
 		b.recordRateLimitUntil(at, limits.rateUntil)

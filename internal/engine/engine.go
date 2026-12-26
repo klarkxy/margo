@@ -52,6 +52,7 @@ type Attempt struct {
 	Head               string
 	Trigger            policy.Trigger
 	Priority           bool
+	JobTimeout         time.Duration
 	Retry              int
 	RequestID          string
 	Params             state.ReviewParams

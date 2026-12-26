@@ -219,8 +219,7 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 		}
 	}
 	// The SSE reader cannot detect silence before the first response
-	// headers. Stop this timer at handoff so active streams have no fixed
-	// lifetime beyond their caller's deadline.
+	// headers. The caller's turn deadline still covers the response body.
 	sendCtx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(idle, cancel)
 	resp, err := httpClient.Do(req.WithContext(sendCtx))

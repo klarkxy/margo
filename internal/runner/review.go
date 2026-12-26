@@ -46,6 +46,20 @@ type ReviewOptions struct {
 	OnFailover         func(failedModel string, err error)
 }
 
+// Leave time to persist the result before the service's wall-clock deadline.
+// Use the time remaining after preparation, and preserve explicit zero values.
+func activeReviewTimeout(ctx context.Context, settings store.ResolvedRun, serviceAttempt bool) time.Duration {
+	if !serviceAttempt || settings.TimeoutSource != "default" {
+		return settings.Timeout
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	left := max(time.Until(deadline), 0)
+	return left - left/5
+}
+
 func ResolvePlan(configPlan, flagPlan string) string {
 	plan := configPlan
 	if flagPlan != "" {

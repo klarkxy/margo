@@ -881,7 +881,25 @@ type streamOptions struct {
 	degradedEffortCap   *string
 }
 
+// Bound the entire model turn, including retries and backoff. An endpoint
+// trickling real tokens can evade the shorter output-idle timeout.
+const maxModelTurn = 8 * time.Minute
+
+var errModelTurnLimit = &llm.StreamError{Code: "timeout", Summary: "model turn exceeded " + maxModelTurn.String()}
+
 func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts streamOptions) (streamReply, llm.Usage, error) {
+	turn, cancel := context.WithTimeoutCause(ctx, maxModelTurn, errModelTurnLimit)
+	defer cancel()
+	reply, usage, err := retryStream(turn, client, req, opts)
+	if err != nil && context.Cause(turn) == errModelTurnLimit {
+		// This is a provider timeout, not cancellation of the whole review.
+		// Preserve billed usage and allow the runner to switch endpoints.
+		return streamReply{}, usage, errModelTurnLimit
+	}
+	return reply, usage, err
+}
+
+func retryStream(ctx context.Context, client Streamer, req llm.Request, opts streamOptions) (streamReply, llm.Usage, error) {
 	maxConsecutiveDrops := opts.maxConsecutiveDrops
 	if maxConsecutiveDrops <= 0 {
 		maxConsecutiveDrops = defaultMaxConsecutiveStreamDrops
@@ -945,10 +963,15 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 				req.Effort = nextEffort
 			}
 		}
-		// Hand off empty or slow responses after one replay only when
-		// another endpoint is available. Exclude backoff from provider time.
-		slow := req.IdleTimeout > 0 && failedTime >= req.IdleTimeout
-		if attempt == 3 || attempt >= 1 && (err == emptyStream || slow) && opts.canFailover != nil && opts.canFailover() {
+		// Allow one replay after a slow failure, even on a single endpoint.
+		// Exclude backoff from provider time. Fast empty streams retain the
+		// consecutive-drop breaker when no backup is available.
+		idle := req.IdleTimeout
+		if idle <= 0 {
+			idle = 2 * time.Minute
+		}
+		slow := failedTime >= idle
+		if attempt == 3 || attempt >= 1 && (slow || err == emptyStream && opts.canFailover != nil && opts.canFailover()) {
 			break
 		}
 		delay, ok := retryDelayFor(err, attempt+1)

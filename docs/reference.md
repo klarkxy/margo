@@ -155,6 +155,14 @@ Callers already acquire s.mu.Lock() before calling writeLocked.
 - **Publishing behavior**: Targeted rechecks update only the requested finding (`rebutted`, `resolved`, `open`, or `unclear` with current code/test evidence), leaving other open blockers and the whole-PR review baseline intact. Replies follow the effective auto-post policy (matching `routes[].auto_post`, then `repos[].auto_post`, then global `watch.auto_post`), current publishing identity, and review language, and re-verify PR state, `HEAD`, identity, authorization, and thread status before running and before posting. When auto-post is disabled or the thread is already resolved, Margo keeps the pending reply draft locally (`margo drafts preview`, `margo post`, `margo discard`) and never closes or reopens GitHub threads automatically. Publish intents and markers reconcile after timeouts or restarts so each request produces at most one reply.
 - **Requirement context**: PR reviews merge formal GitHub closing-issue links with same-repository description references into a bounded requirement catalog and expose a read-only `read_discussion` tool for paging through authorized linked issues and current PR comments on demand.
 
+## Review deadlines and retries
+
+The service limits each job to `watch.job_timeout` (45 minutes by default). Unless a flag, route, repository or global setting supplies `timeout`, the active review budget uses 80% of the time left after preparation. An explicit `0s` disables this inner timer. The job deadline still applies while waiting for workers.
+
+The output idle timer (`idle_timeout`, normally two minutes) advances on text, reasoning and tool output. Heartbeats and usage updates cannot keep a stalled stream alive. A model turn has eight minutes in total, including replays and backoff. After two failed requests that together take at least one idle interval, the agent stops replaying that turn on the current endpoint.
+
+Automatic attempts for one PR head share a wall-clock allowance of 1.5 times the job timeout. Only failed, timed-out and interrupted attempts count. A new manual request gets its own allowance. Failures lasting at least 30 minutes raise the usual retry delay to at least one sixth of that duration, capped at 15 minutes. Repeated HTTP 401 responses cool down the endpoint for 2, 4, 8 and then 16 minutes. A successful request clears the streak.
+
 ## CLI examples
 
 ```sh
