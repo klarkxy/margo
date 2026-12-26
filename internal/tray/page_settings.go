@@ -141,7 +141,9 @@ func (a *App) sections(c *ui.Context) []settingsSection {
 			{"set.retries", func() { a.retryField(c) }},
 			{"set.ci", func() { optBool(c, a, a.T("set.ci"), "", &w.WaitForChecks, true) }},
 			duration("set.jobTimeout", &w.JobTimeout, "45m"),
-			{"set.follow", func() { optBool(c, a, a.T("set.follow"), "", &w.FollowUp, true) }},
+			{"set.follow", func() {
+				ui.Column(c).FillWidth().Disabled(!a.snap.Status.Workbench).Children(func() { optBool(c, a, a.T("set.follow"), "", &w.FollowUp, true) })
+			}},
 			{"set.priority", func() { optChoice(c, a, a.T("set.priority"), "", &cfg.ProcessPriority, a.choices("low", "normal"), "") }},
 		}},
 		{"limits", []settingsField{

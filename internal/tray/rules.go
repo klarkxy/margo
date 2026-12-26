@@ -160,7 +160,7 @@ func (a *App) rulesView(c *ui.Context) {
 				e.result = nil
 				e.errorText = ""
 			}
-			if ui.PrimaryButton(c, a.T("rule.run")).Disabled(!a.snap.Online || a.isBusy("rule.test") || strings.TrimSpace(e.ref) == "").Clicked() {
+			if ui.PrimaryButton(c, a.T("rule.run")).Disabled(!a.snap.Online || !a.snap.Status.Workbench || a.isBusy("rule.test") || strings.TrimSpace(e.ref) == "").Clicked() {
 				a.testRule()
 			}
 		})

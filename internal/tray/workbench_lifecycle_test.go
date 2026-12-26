@@ -195,6 +195,7 @@ func (f olderClient) Timeline(context.Context, state.PRKey, string) (api.Timelin
 
 func TestOlderServiceAndUnknownNotificationTarget(t *testing.T) {
 	f := sampleClient()
+	f.status.Workbench = false
 	a := NewApp(olderClient{f})
 	a.SetWindowVisible(true)
 	if _, err := a.Refresh(t.Context()); err != nil {
@@ -202,6 +203,9 @@ func TestOlderServiceAndUnknownNotificationTarget(t *testing.T) {
 	}
 	tt := ui.NewTester(a.View, 1180, 760)
 	framesUntil(t, tt, func() bool { return a.prs.detail != nil && !a.prs.detail.loading })
+	if !tt.HasText(a.T("alert.oldDesktop")) {
+		t.Fatal("missing service compatibility notice")
+	}
 	if len(a.prs.detail.timeline.Events) != 2 || a.prs.detail.timelineErr != nil {
 		t.Fatal("per-PR fallback lost history")
 	}
@@ -217,6 +221,19 @@ func TestOlderServiceAndUnknownNotificationTarget(t *testing.T) {
 	}
 }
 
+func TestStatusCompatibilityIncludesStateFormat(t *testing.T) {
+	f := sampleClient()
+	f.status.FormatVersion = state.FormatVersion + 1
+	a := newTestApp(f)
+	a.drain()
+	if a.canAct() || a.configReady() {
+		t.Fatal("newer data format was writable")
+	}
+	alerts := a.collectAlerts()
+	if len(alerts) == 0 || alerts[0].text != a.T("alert.format") {
+		t.Fatal("no data format warning")
+	}
+}
 func TestTimeDisplayAndReceiptLinks(t *testing.T) {
 	if got := fmtDuration(179900 * time.Millisecond); got != "3m" {
 		t.Fatal(got)

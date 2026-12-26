@@ -51,12 +51,15 @@ func (d *prDetails) expanded(key string) *bool {
 }
 
 type manualForm struct {
-	open         bool
-	repo, number string
-	params       state.ReviewParams
+	retryID, head, account string
+	open                   bool
+	repo, number           string
+	params                 state.ReviewParams
 }
 
 type batchView struct {
+	revision string
+	excluded map[string]bool
 	open     bool
 	preview  engine.BatchPreview
 	progress engine.BatchProgress
@@ -68,6 +71,7 @@ func (b batchView) running() bool {
 }
 
 type reviewDialog struct {
+	requestID, attemptID                              string
 	open                                              bool
 	action, key, id, intent, head, identity, revision string
 	drops                                             []string

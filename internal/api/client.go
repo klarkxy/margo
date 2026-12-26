@@ -42,6 +42,7 @@ func (e *Error) Error() string { return e.Message }
 func (e *Error) ConfigPath() string { return e.configPath }
 
 type Status struct {
+	Workbench        bool          `json:"workbench,omitempty"`
 	Alerts           []Alert       `json:"alerts,omitempty"`
 	InventoryVersion string        `json:"inventory_version,omitempty"`
 	SnapshotVersion  uint64        `json:"snapshot_version,omitempty"`

@@ -148,7 +148,7 @@ func (f *fakeClient) CancelReview(_ context.Context, pr string) error {
 
 func (f *fakeClient) PreviewBatchRetry(context.Context, engine.BatchFilter) (engine.BatchPreview, error) {
 	f.record("batch preview")
-	return engine.BatchPreview{ID: "batch-preview", Retryable: 2}, nil
+	return engine.BatchPreview{ID: "batch-preview", Retryable: 2, Account: "margorita"}, nil
 }
 
 func (f *fakeClient) CommitBatchRetry(_ context.Context, commit engine.BatchCommit) (engine.BatchProgress, error) {
@@ -345,7 +345,8 @@ func sampleClient() *fakeClient {
 	}
 	poll := ago(40 * time.Second)
 	f.status = api.Status{
-		Version: "v0.9.0", APIVersion: 3, Language: "zh-CN", Readiness: api.DaemonReady,
+		Workbench: true,
+		Version:   "v0.9.0", APIVersion: 3, Language: "zh-CN", Readiness: api.DaemonReady,
 		InventoryVersion: "inv-1", Concurrency: 10, Running: 2,
 		Health: &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &poll},
 	}

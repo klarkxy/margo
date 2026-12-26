@@ -97,7 +97,7 @@ func TestWorkbenchLocalHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err := client.Status(t.Context())
-	if err != nil || !reflect.DeepEqual(st.Alerts, alerts) {
+	if err != nil || !st.Workbench || !reflect.DeepEqual(st.Alerts, alerts) {
 		t.Fatal("different alert semantics", err)
 	}
 	cfg := store.DefaultConfig()
@@ -127,6 +127,15 @@ func TestWorkbenchLocalHTTP(t *testing.T) {
 		if w := f.request(t, v.method, v.path, "Bearer "+f.token, f.addr, v.body); w.Code != 400 {
 			t.Errorf("%s should reject invalid input, got %d", v.path, w.Code)
 		}
+	}
+}
+
+func TestPostRequiresConfirmedAccount(t *testing.T) {
+	f := newAPIFixture(t)
+	f.backend.GitHub = nil
+	w := f.request(t, "POST", "/api/drafts/d-example/post", "Bearer "+f.token, f.addr, `{"confirm":true,"expected_login":"alice","expected_head":"old"}`)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("missing account accepted: %d %s", w.Code, w.Body.String())
 	}
 }
 

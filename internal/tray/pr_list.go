@@ -294,9 +294,17 @@ func (a *App) stage(s string) string {
 	}
 	return strings.ReplaceAll(s, "_", " ")
 }
+func (a *App) schemaCompatible() bool {
+	switch a.snap.Status.Compatibility() {
+	case api.ServiceSchemaOlder, api.ServiceSchemaNewer:
+		return false
+	default:
+		return true
+	}
+}
 func (a *App) canAct() bool {
 	s := a.snap
-	return s.Online && !s.PRsStale && s.PRsErr == nil && s.DraftErr == nil && (s.Status.Readiness == "" || s.Status.Readiness == api.DaemonReady) && (s.Status.APIVersion == 0 || s.Status.APIVersion == api.APIVersion)
+	return s.Online && a.schemaCompatible() && !s.PRsStale && s.PRsErr == nil && s.DraftErr == nil && (s.Status.Readiness == "" || s.Status.Readiness == api.DaemonReady)
 }
 
 func (a *App) identity() string {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -28,6 +29,15 @@ func TestWorkbenchShots(t *testing.T) {
 		{"draft", PagePRs, "en", func(a *App) { a.openPR("klarkxy/dorothy", 7) }},
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
 		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("klarkxy/margo", 414) }},
+		{"retry", PagePRs, "zh", func(a *App) {
+			for _, it := range a.snap.Items {
+				if it.Attention == attnFailed {
+					a.reviewAgain(it)
+					break
+				}
+			}
+		}},
+		{"batch", PagePRs, "zh", func(a *App) { a.prs.batch = sampleBatch(a) }},
 		{"rules", PageRepos, "zh", func(a *App) { a.repos.tab = 1 }},
 		{"edit-rule", PageRepos, "en", func(a *App) { a.repos.tab = 1; a.editRule(0) }},
 		{"editor", PageRepos, "zh", func(a *App) { a.repos.selected = "Fei-Craft/DS-Bot" }},
@@ -77,6 +87,14 @@ func TestWorkbenchShots(t *testing.T) {
 		})
 	}
 }
+func sampleBatch(a *App) batchView {
+	return batchView{open: true, revision: a.snap.Config.Revision, id: "sample", excluded: map[string]bool{}, preview: engine.BatchPreview{ID: "sample-preview", Account: a.identity(), Retryable: 1, Verify: 1, Items: []engine.BatchItem{
+		{Key: mustKey("fei-craft/ds-bot#4616"), Status: "ready", AttemptID: "one", Head: "aaa111"},
+		{Key: mustKey("klarkxy/doro#12"), Status: "verify", AttemptID: "two", Head: "bbb222"},
+		{Key: mustKey("klarkxy/margo#414"), Status: "skipped", Reason: "head_changed", AttemptID: "three", Head: "ccc333"},
+	}}}
+}
+
 func init() {
 	extraShots["repo-open"] = func(a *App) { a.page = string(PageRepos); a.repos.selected = "Fei-Craft/DS-Bot" }
 	extraShots["pr-draft"] = func(a *App) { a.openPR("klarkxy/dorothy", 7); a.OpenURL = func(string) error { return nil } }

@@ -3,7 +3,10 @@
 Build the tray and service from the same checkout. The tray can start the
 service if it is offline. A running service stays on its original build
 until restarted. Check **Settings → About** and `margo serve status` when
-a newly installed control is unavailable.
+a newly installed control is unavailable. The tray can read PR history
+from the previous service. A warning appears when the service lacks
+workbench support. Update it to enable guarded publication, rule testing,
+follow-up and fork controls, and full trend data.
 
 ## Start a review
 
@@ -20,8 +23,10 @@ a newly installed control is unavailable.
    including queued and CI waits. **All** adds history in pages.
 4. Select a PR to see its current revision, findings and timeline. Expand
    an attempt to inspect its failure or open its log directory. An older
-   review is read-only. The batch retry dialog previews the failed attempts
-   that match the current filter and search.
+   review is read-only. A single retry creates a local draft. The batch retry
+   dialog previews failures matching the current filter and search. Uncheck
+   rows to exclude them. Batch retries use watch rules, including automatic
+   publication when enabled.
 5. Choose which findings to include and inspect the rendered publication,
    account and inline comments. Publishing requires a separate click.
    If a previous write is uncertain, use **Check publication** before

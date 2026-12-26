@@ -27,11 +27,14 @@ func (a *App) loadTimeline(d *prDetails, key state.PRKey, before string) {
 	d.loading = true
 	d.timelineErr = nil
 	var page api.Timeline
+	legacy := !a.snap.Status.Workbench
 	a.query("", func(ctx context.Context) error {
 		var err error
-		page, err = a.client.Timeline(ctx, key, before)
+		if !legacy {
+			page, err = a.client.Timeline(ctx, key, before)
+		}
 		var apiErr *api.Error
-		if before == "" && errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+		if before == "" && (legacy || errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound) {
 			records, legacyErr := a.client.PRAttempts(ctx, key, 200)
 			page = api.BuildTimeline(nil, records, 0)
 			return legacyErr

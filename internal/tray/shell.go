@@ -118,12 +118,7 @@ func (a *App) serviceBlock(c *ui.Context) {
 		}
 		ui.Popover(c, row, &a.settings.statusOpen, func() { a.serviceDetails(c) })
 		if s.Online {
-			running := 0
-			for _, it := range s.Items {
-				if it.Kind == kindRunning {
-					running++
-				}
-			}
+			running := s.Status.Running
 			muted(c, a.Tf("service.reviewing", running, max(s.Status.Concurrency, running)))
 			key := "service.pause"
 			if s.Status.Paused {
@@ -236,8 +231,25 @@ func (a *App) collectAlerts() []alert {
 		out = append(out, al)
 	}
 	st := s.Status
-	if st.APIVersion != 0 && st.APIVersion != api.APIVersion {
-		out = append(out, alert{tone: toneDanger, text: a.Tf("alert.mismatch", st.APIVersion, api.APIVersion), action: a.T("alert.view"), run: func() { a.jumpSettings("about") }})
+	compatibility := st.Compatibility()
+	warning := ""
+	switch compatibility {
+	case api.ServiceSchemaOlder, api.ServiceSchemaNewer:
+		warning = a.Tf("alert.mismatch", st.APIVersion, api.APIVersion)
+		if st.APIVersion == api.APIVersion {
+			warning = a.T("alert.format")
+		}
+	case api.LegacyServiceBuild:
+		warning = a.T("alert.legacy")
+	case api.ServiceBuildUnreported:
+		warning = a.T("alert.unreported")
+	default:
+		if !st.Workbench {
+			warning = a.T("alert.oldDesktop")
+		}
+	}
+	if warning != "" {
+		out = append(out, alert{tone: toneWarning, text: warning, action: a.T("alert.view"), run: func() { a.jumpSettings("about") }})
 	}
 	list := st.Alerts
 	if list == nil {
@@ -308,8 +320,10 @@ func (a *App) startService() {
 }
 
 func (a *App) jumpSettings(id string) {
-	a.setup.force = false
-	a.setup.hidden = true
+	if a.setup.force || a.setup.started {
+		a.setup.force = false
+		a.setup.hidden = true
+	}
 	a.navigate(PageSettings)
 	a.settings.jump = id
 }

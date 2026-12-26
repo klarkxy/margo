@@ -10,6 +10,21 @@ type msg struct{ zh, en, ja string }
 
 var catalog = map[string]msg{}
 
+func init() {
+	register(map[string]msg{
+		"alert.legacy":     {"后台服务使用旧版构建，建议更新并重启服务。", "Legacy service build. Update and restart the service.", "旧バージョンのサービスです。更新して再起動してください。"},
+		"alert.unreported": {"后台服务没有报告构建版本。", "The service did not report a build version.", "サービスのビルド情報がありません。"},
+		"alert.format":     {"数据格式版本不兼容，请使用配套版本。", "Incompatible data format. Use matching builds.", "データ形式が異なります。対応するバージョンを使用してください。"},
+		"alert.oldDesktop": {"当前服务缺少工作台功能。请在任务结束后更新并重启服务。", "Some features need a newer service. Update and restart it after active reviews finish.", "一部の機能には新しいサービスが必要です。処理完了後に更新して再起動してください。"},
+	})
+}
+
+func init() {
+	register(map[string]msg{
+		"usage.noTrend": {"服务未返回趋势数据", "Trend data unavailable", "推移データはありません"},
+	})
+}
+
 // register adds strings to the catalog. Each page file registers its own
 // strings from init; a duplicate key is a programming error.
 func register(m map[string]msg) {

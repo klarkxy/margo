@@ -23,7 +23,7 @@ type saveProposal struct {
 
 func (a *App) configReady() bool {
 	return a.cfg.loaded && a.snap.Online && a.snap.ConfigErr == nil && a.cfg.remoteRev == "" && !a.isBusy("config.save") && !a.isBusy("github.action") &&
-		(a.snap.Status.APIVersion == 0 || a.snap.Status.APIVersion == api.APIVersion)
+		a.schemaCompatible()
 }
 
 func (d *configDraft) changes() int {

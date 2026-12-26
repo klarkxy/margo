@@ -302,18 +302,16 @@ func (a *App) publish(s *Snapshot) {
 }
 
 func summarize(s *Snapshot) traySummary {
-	sum := traySummary{online: s.Online, paused: s.Status.Paused}
+	sum := traySummary{online: s.Online, paused: s.Status.Paused, running: s.Status.Running}
 	if !s.Online {
 		sum.state = StateOffline
 		return sum
 	}
-	if h := s.Status.Health; h != nil {
+	sum.readiness = s.Status.Readiness
+	if h := s.Status.Health; h != nil && h.Readiness != "" {
 		sum.readiness = h.Readiness
 	}
 	for _, it := range s.Items {
-		if it.Kind == kindRunning {
-			sum.running++
-		}
 		if it.Attention != attnNone {
 			sum.attention++
 		}

@@ -69,7 +69,11 @@ func (a *App) usageView(c *ui.Context) {
 			}
 			headline(a.T("usage.rate"), rate, a.Tf("usage.avg", fmtDuration(time.Duration(m.AvgDurationSec)*time.Second)))
 		})
-		a.usagePlot(c, m.Trend)
+		if len(m.Trend) == 0 && m.TotalJobs > 0 {
+			muted(c, a.T("usage.noTrend"))
+		} else {
+			a.usagePlot(c, m.Trend)
+		}
 		repo := func() {
 			sectionTitle(c, a.T("usage.repos"), nil)
 			rows := make([]usageRow, 0, len(m.ByRepo))

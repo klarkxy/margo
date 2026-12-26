@@ -413,6 +413,7 @@ func NewServer(b Backend) *Handler {
 		}
 		now := time.Now()
 		status := Status{
+			Workbench:        true,
 			InventoryVersion: snap.Watch.InventoryVersion,
 			SnapshotVersion:  snap.Version,
 			Version:          buildVersion,

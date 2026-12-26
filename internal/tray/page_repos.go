@@ -356,7 +356,7 @@ func (a *App) repoModals(c *ui.Context) {
 	})
 	a.formDialog(c.Key("discover"), a.T("repo.auto"), &p.discovery, func() {
 		a.tokensField(c, "repo.owners", &p.owners, nil)
-		ui.Checkbox(c, &p.forks, a.T("repo.forks"))
+		ui.Checkbox(c, &p.forks, a.T("repo.forks")).Disabled(!a.snap.Status.Workbench)
 		if ui.Button(c, a.T("repo.authorRules")).Clicked() {
 			cfg.Watch.Owners = slices.Clone(p.owners)
 			cfg.Watch.IncludeForks = p.forks

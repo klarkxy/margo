@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -32,7 +33,7 @@ func (a *App) prActions(c *ui.Context, it PRItem, d *prDetails) {
 				a.askReview(it, "stop")
 			}
 		case it.Draft != nil && it.Draft.Status == store.DraftOpen && it.Kind != kindClosed:
-			if ui.PrimaryButton(c, a.T("pr.publish")).Disabled(disabled || d.draft.ID != it.Draft.ID || d.draftErr != nil || it.View.Head == "").Clicked() {
+			if ui.PrimaryButton(c, a.T("pr.publish")).Disabled(disabled || !a.snap.Status.Workbench || d.draft.ID != it.Draft.ID || d.draftErr != nil || it.View.Head == "").Clicked() {
 				a.previewPublication(it, d)
 			}
 			if dangerButton(c, a.T("pr.discard")).Disabled(disabled).Clicked() {
@@ -40,11 +41,7 @@ func (a *App) prActions(c *ui.Context, it PRItem, d *prDetails) {
 			}
 		case it.Kind == kindFailed && it.Attention == attnFailed:
 			if ui.PrimaryButton(c, a.T("common.retry")).Disabled(disabled).Clicked() {
-				if ids := failedIDs([]PRItem{it}); len(ids) > 0 {
-					a.previewRetry(ids)
-				} else {
-					a.reviewAgain(it)
-				}
+				a.reviewAgain(it)
 			}
 		case it.Kind != kindClosed:
 			if ui.Button(c, a.T("pr.review")).Disabled(disabled).Clicked() {
@@ -58,8 +55,14 @@ func (a *App) prActions(c *ui.Context, it PRItem, d *prDetails) {
 }
 func (a *App) reviewAgain(it PRItem) {
 	m := manualForm{open: true, repo: it.Repo, number: strconv.Itoa(it.Number)}
-	if at := it.failureAttempt(); at != nil && at.Params != nil {
-		m.params = *at.Params
+	// A single retry is a manual request, like "margo jobs retry".
+	// Batch retries use watch publication policy and require a separate preview.
+	if at := it.failureAttempt(); at != nil && it.Attention == attnFailed {
+		m.retryID, m.head, m.account = at.ID, it.View.Head, a.identity()
+		if at.Params != nil {
+			m.params = *at.Params
+			m.params.Fresh = false
+		}
 	}
 	a.prs.manual = m
 }
@@ -74,18 +77,27 @@ func (a *App) manualDialog(c *ui.Context) {
 					names = append(names, r.Name)
 				}
 			}
-			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Disabled(m.retryID != "").Children(func() {
 				ui.Combobox(c, &m.repo, names).Grow(1).Placeholder("owner/repo").Label(a.T("nav.repos"))
 				ui.Text(c, "#")
 				ui.TextInput(c, &m.number).Width(100).Placeholder("123").Label(a.T("pr.number"))
 			})
-			fieldRow(c, a.T("pr.model"), "", func() { a.modelPicker(c, "manual.model", &m.params.Model, a.cfg.work.Model) })
-			effortField(c, a, &m.params.Effort, a.cfg.work.Effort)
+			fieldRow(c, a.T("pr.model"), "", func() { a.modelPicker(c, "manual.model", &m.params.Model, a.cfg.base.Model) })
+			effortField(c, a, &m.params.Effort, a.cfg.base.Effort)
 			ui.Checkbox(c, &m.params.Full, a.T("pr.full"))
 			ui.Checkbox(c, &m.params.Fresh, a.T("pr.fresh"))
 			repo := strings.TrimSpace(m.repo)
 			num, err := strconv.Atoi(strings.TrimSpace(m.number))
 			ok := store.ValidRepoName(repo) && err == nil && num > 0 && a.canAct()
+			if m.retryID != "" {
+				it, found := a.selectedPR()
+				if !found || m.head != it.View.Head || m.account != a.identity() || it.Key != prKey(repo, num) || it.View.Request != nil || it.View.Running != nil || !slices.Contains(failedIDs([]PRItem{it}), m.retryID) {
+					ui.Text(c, a.T("pr.changed")).TextColor(pal(c).Danger)
+					ok = false
+				} else {
+					muted(c, a.T("pr.retryLocal")).FillWidth()
+				}
+			}
 			if a.dialogButtons(c, &m.open, a.T("pr.start"), ok && !a.isBusy("pr.action"), false) {
 				params := m.params
 				want := prRef(repo, num)
@@ -109,6 +121,12 @@ func (a *App) manualDialog(c *ui.Context) {
 
 func (a *App) askReview(it PRItem, action string) {
 	dialog := reviewDialog{open: true, action: action, key: it.Key, head: it.View.Head, identity: a.identity(), revision: a.snap.Config.Revision}
+	if it.View.Request != nil {
+		dialog.requestID = it.View.Request.ID
+	}
+	if it.View.Running != nil {
+		dialog.attemptID = it.View.Running.ID
+	}
 	if it.Draft != nil {
 		dialog.id, dialog.intent = it.Draft.ID, it.Draft.PublishIntentID
 	}
@@ -161,7 +179,13 @@ func (a *App) reviewValid(q reviewDialog) bool {
 		return false
 	}
 	if q.action == "stop" {
-		return !it.View.Publishing && (it.View.Request != nil || it.Kind == kindRunning)
+		if it.View.Publishing || it.Draft != nil && it.Draft.Posting {
+			return false
+		}
+		if q.requestID != "" {
+			return it.View.Request != nil && it.View.Request.ID == q.requestID
+		}
+		return q.attemptID != "" && it.View.Running != nil && it.View.Running.ID == q.attemptID
 	}
 	d := it.Draft
 	if d == nil || d.ID != q.id || d.Posting || it.View.Publishing || d.PublishIntentID != q.intent {
@@ -176,7 +200,7 @@ func (a *App) reviewValid(q reviewDialog) bool {
 	if q.action == "discard" {
 		return true
 	}
-	return q.action == "publish" && q.identity != "" && a.snap.AuthErr == nil && a.snap.Auth.IdentityError == "" && q.head != "" &&
+	return q.action == "publish" && a.snap.Status.Workbench && q.identity != "" && a.snap.AuthErr == nil && a.snap.Auth.IdentityError == "" && q.head != "" &&
 		q.head == q.preview.HeadSHA && q.head == d.HeadSHA && prKey(q.preview.Owner+"/"+q.preview.Repo, q.preview.Number) == q.key
 }
 
@@ -297,6 +321,7 @@ func (a *App) previewRetry(ids []string) {
 		return
 	}
 	var preview engine.BatchPreview
+	rev, login := a.snap.Config.Revision, a.identity()
 	filter := engine.BatchFilter{AttemptIDs: slices.Clone(ids)}
 	a.query("batch", func(ctx context.Context) error {
 		var err error
@@ -307,13 +332,34 @@ func (a *App) previewRetry(ids []string) {
 			a.toastErr(err)
 			return
 		}
-		a.prs.batch = batchView{open: true, preview: preview, id: "tray-" + preview.ID}
+		if login != a.identity() || rev != a.snap.Config.Revision {
+			a.toast(a.T("pr.changed"))
+			return
+		}
+		a.prs.batch = batchView{open: true, preview: preview, id: "tray-" + preview.ID, revision: rev, excluded: map[string]bool{}}
 	})
 }
 
 func (a *App) retryBatch(action string) {
 	b := a.prs.batch
 	commit := engine.BatchCommit{PreviewID: b.preview.ID, Account: b.preview.Account, BatchID: b.id, All: true}
+	if action == "commit" {
+		if !a.batchValid(b) {
+			a.toast(a.T("pr.changed"))
+			return
+		}
+		if len(b.excluded) > 0 {
+			commit.All = false
+			for _, item := range b.preview.Items {
+				if item.Status != "skipped" && !b.excluded[item.AttemptID] {
+					commit.AttemptIDs = append(commit.AttemptIDs, item.AttemptID)
+				}
+			}
+			if len(commit.AttemptIDs) == 0 {
+				return
+			}
+		}
+	}
 	var result engine.BatchProgress
 	a.do("batch", func(ctx context.Context) error {
 		var err error
@@ -331,10 +377,15 @@ func (a *App) retryBatch(action string) {
 			a.toastErr(err)
 			return
 		}
-		a.prs.batch.progress = result
+		if a.prs.batch.id == b.id {
+			a.prs.batch.progress = result
+		}
 	})
 }
 
+func (a *App) batchValid(b batchView) bool {
+	return a.canAct() && b.revision == a.snap.Config.Revision && b.preview.Account != "" && strings.EqualFold(b.preview.Account, a.identity()) && (b.preview.ExpiresAt.IsZero() || time.Now().Before(b.preview.ExpiresAt))
+}
 func (a *App) batchDialog(c *ui.Context) {
 	b := &a.prs.batch
 	ui.Modal(c.Key("batch"), &b.open, func() {
@@ -344,14 +395,33 @@ func (a *App) batchDialog(c *ui.Context) {
 			items := b.progress.Items
 			if preview {
 				items = b.preview.Items
-				ui.Text(c, a.Tf("pr.batchConfirm", b.preview.Retryable, b.preview.Verify, b.preview.Account)).Bold()
+				ui.Text(c, a.Tf("pr.batchConfirm", b.preview.Retryable+b.preview.Verify-len(b.excluded), b.preview.Retryable+b.preview.Verify, b.preview.Account)).Bold()
+				ui.Text(c, a.T("pr.batchWarning")).TextColor(pal(c).Warning).FillWidth()
+				if !a.batchValid(*b) {
+					ui.Text(c, a.T("pr.changed")).TextColor(pal(c).Danger)
+				}
 			} else {
 				ui.Text(c, a.T("pr.batch")).Bold()
 			}
-			ui.Scroll(c).Height(min(330, h-220)).FillWidth().Children(func() {
+			ui.Scroll(c).MaxHeight(min(330, h-290)).FillWidth().Children(func() {
 				ui.Column(c).FillWidth().Gap(sp2).Children(func() {
 					for _, it := range items {
-						ui.Text(c, prID(it.Key)+"  "+shortHead(it.Head)+"  "+a.stage(it.Status)+"  "+it.Reason).Selectable().FillWidth()
+						line := prID(it.Key) + "  " + shortHead(it.Head) + "  " + a.stage(it.Status)
+						if it.Reason != "" && it.Reason != it.Status {
+							line += "  " + a.stage(it.Reason)
+						}
+						if preview && it.Status != "skipped" {
+							include := !b.excluded[it.AttemptID]
+							if ui.Checkbox(c.Key(it.AttemptID), &include, line).Changed() {
+								if include {
+									delete(b.excluded, it.AttemptID)
+								} else {
+									b.excluded[it.AttemptID] = true
+								}
+							}
+						} else {
+							ui.Text(c, line).Selectable().FillWidth()
+						}
 					}
 				})
 			})
@@ -361,7 +431,7 @@ func (a *App) batchDialog(c *ui.Context) {
 					b.open = false
 				}
 				if preview {
-					if ui.PrimaryButton(c, a.T("common.retry")).Disabled(busy || b.preview.Retryable+b.preview.Verify == 0).Clicked() {
+					if ui.PrimaryButton(c, a.T("common.retry")).Disabled(busy || !a.batchValid(*b) || b.preview.Retryable+b.preview.Verify <= len(b.excluded)).Clicked() {
 						a.retryBatch("commit")
 					}
 				} else if b.running() {
@@ -376,6 +446,33 @@ func (a *App) batchDialog(c *ui.Context) {
 				}
 			})
 		})
+	})
+}
+
+func init() {
+	register(map[string]msg{
+		"stage.ready":          {"可重试", "Ready", "再試行可能"},
+		"stage.verify":         {"待核实", "Needs verification", "要確認"},
+		"stage.deferred":       {"等待处理", "Deferred", "保留"},
+		"stage.paused":         {"已暂停", "Paused", "一時停止"},
+		"stage.stale":          {"已失效", "Outdated", "期限切れ"},
+		"stage.head_changed":   {"已有新提交", "New revision", "新しいリビジョン"},
+		"stage.no_permission":  {"权限不足", "No permission", "権限不足"},
+		"stage.closed":         {"已关闭", "Closed", "終了"},
+		"stage.rate_limit":     {"等待额度", "Waiting for quota", "上限待ち"},
+		"stage.retrying":       {"正在重试", "Retrying", "再試行中"},
+		"stage.draft":          {"已有草稿", "Draft exists", "下書きあり"},
+		"stage.publish_failed": {"发布失败", "Publication failed", "公開失敗"},
+		"stage.missing_head":   {"缺少提交版本", "Missing revision", "リビジョン不明"},
+		"stage.stopped":        {"已停止", "Stopped", "停止済み"},
+		"stage.submitted":      {"已提交", "Submitted", "送信済み"},
+	})
+}
+
+func init() {
+	register(map[string]msg{
+		"pr.retryLocal":   {"这次重试会生成本地草稿，发布需另行确认。", "This retry creates a local draft. Publishing requires confirmation.", "再試行の結果は下書きに保存され、公開には確認が必要です。"},
+		"pr.batchWarning": {"批量重试遵循监控规则，符合自动发布条件的结果会直接发到 GitHub。", "Batch retries follow watch rules. Eligible reviews will be published to GitHub automatically.", "一括再試行では監視ルールに従い、対象のレビューは GitHub に自動公開されます。"},
 	})
 }
 
@@ -396,7 +493,7 @@ func init() {
 		"pr.ask.discard":   {"草稿将被丢弃，无法恢复。", "This will permanently discard the draft.", "この下書きを破棄すると元に戻せません。"},
 		"pr.ask.reconcile": {"核对上次提交到 GitHub 的结果，再决定是否需要重试。", "Check the previous GitHub submission before retrying.", "再試行の前に GitHub への前回の送信結果を確認します。"},
 		"pr.publishAs":     {"以 @%s 发布，行内评论 %d 条，已排除 %d 条", "Posting as @%s · %d inline · %d excluded", "@%s として公開、行内 %d 件、除外 %d 件"},
-		"pr.batchConfirm":  {"重试 %d 个，待核实 %d 个 · @%s", "Retry %d and verify %d · @%s", "再試行 %d 件、確認 %d 件 · @%s"},
+		"pr.batchConfirm":  {"已选 %d / %d 个重试任务 · @%s", "Selected %d of %d retries · @%s", "再試行 %d / %d 件選択 · @%s"},
 		"pr.stopBatch":     {"停止剩余任务", "Stop remaining jobs", "残りを停止"},
 	})
 }
