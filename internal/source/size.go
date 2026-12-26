@@ -17,9 +17,10 @@ func limitReviewLines(set *diff.Set, remaining int) {
 	files := make([]candidate, 0, len(set.Files))
 	for _, f := range set.Files {
 		if f.ExcludedReason == "" {
-			// A small forwarding stub can survive a bulk deletion. Treat up
-			// to one added line per ten removals like a deleted file.
-			removal := f.Status == diff.StatusDeleted || (f.Deleted > 0 && f.Added <= f.Deleted/10)
+			// Keep ordinary deletions in live code at implementation priority.
+			// A forwarding stub counts as a bulk removal only past the
+			// medium change tier and with at most one addition per ten removals.
+			removal := f.Status == diff.StatusDeleted || (f.Deleted > 400 && f.Added <= f.Deleted/10)
 			files = append(files, candidate{file: f, secondary: removal || diff.IsSecondaryPath(f.Path)})
 		}
 	}
@@ -40,4 +41,26 @@ func limitReviewLines(set *diff.Set, remaining int) {
 			c.file.ExcludedReason = diff.ExclusionSizeLimit
 		}
 	}
+}
+
+// A PR-added file renamed later still looks like an addition relative to
+// the merge base. The previous-head diff supplies the missing rename edge.
+func restoredSizePath(previous map[string]bool, full, delta *diff.Set) bool {
+	if len(previous) == 0 {
+		return false
+	}
+	renamed := make(map[string]bool)
+	if delta != nil {
+		for _, file := range delta.Files {
+			if file.OldPath != "" && previous[file.OldPath] {
+				renamed[file.Path] = true
+			}
+		}
+	}
+	for _, file := range full.Files {
+		if file.ExcludedReason == "" && (previous[file.Path] || previous[file.OldPath] || renamed[file.Path]) {
+			return true
+		}
+	}
+	return false
 }

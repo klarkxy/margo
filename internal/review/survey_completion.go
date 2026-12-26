@@ -13,7 +13,7 @@ import (
 
 var (
 	surveyHeading       = regexp.MustCompile(`(?im)^[ \t#>*_-]*(?:[123][.)][ \t*_]*)?(facts|open[ \t]+questions?)[ \t*_]*(?:[:：—–(（]|-(?:[ \t]|\r?$)|\r?$)`)
-	danglingSurveyEnd   = regexp.MustCompile(`(?i)(?:[,(:]|\b(?:and|or|the|a|an|to|with|from|into|because|when|if|returns?))$`)
+	danglingSurveyEnd   = regexp.MustCompile(`(?i)(?:[,(:]|(?:^|\s)a|\b(?:and|or|the|an|to|with|from|into|because|when|if|returns?))$`)
 	errIncompleteSurvey = errors.New("survey could not be completed within its limits")
 )
 
@@ -24,21 +24,24 @@ func incompleteSurvey(text string, zeroUsage bool) bool {
 	if text == "" {
 		return true
 	}
-	facts := false
+	facts, questions := false, -1
 	for _, heading := range surveyHeading.FindAllStringSubmatchIndex(text, -1) {
 		if strings.EqualFold(text[heading[2]:heading[3]], "facts") {
-			facts = strings.Contains(text, "\n")
+			facts = true
 			continue
 		}
-		// A list marker, number or Markdown decoration alone is not an
-		// answer. An explicit "none" in any language is sufficient.
-		if !strings.ContainsFunc(text[heading[1]:], unicode.IsLetter) {
+		// The last questions heading starts the final answer. A subsequent
+		// bullet labelled "Facts:" belongs to that answer.
+		questions = heading[1]
+	}
+	if questions >= 0 {
+		if !strings.ContainsFunc(text[questions:], unicode.IsLetter) {
 			return true
 		}
-		facts = false
-		break
+	} else if facts && strings.Contains(text, "\n") {
+		return true
 	}
-	return facts || zeroUsage && (strings.Count(text, "`")%2 != 0 || danglingSurveyEnd.MatchString(text))
+	return zeroUsage && (strings.Count(text, "`")%2 != 0 || danglingSurveyEnd.MatchString(text))
 }
 
 const surveyCompletionTask = "The survey appears cut off. Reply once with the complete, concise plain-text survey in English, including Purpose, Facts, and Open questions. If there are no open questions, say so. Use only the evidence already gathered."

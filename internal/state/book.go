@@ -126,6 +126,7 @@ func cloneDraft(d store.Draft) store.Draft {
 		d.Findings = findings
 	}
 	d.Excluded = slices.Clone(d.Excluded)
+	d.AnchorSizeExcluded = slices.Clone(d.AnchorSizeExcluded)
 	d.IncompleteDirections = slices.Clone(d.IncompleteDirections)
 	d.Coverage = store.CloneCoverageSummary(d.Coverage)
 	d.Warnings = slices.Clone(d.Warnings)

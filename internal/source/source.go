@@ -179,7 +179,7 @@ type PROptions struct {
 	BaseRef        string
 	GeneratedGlobs []string
 
-	// Actual size exclusions of the last published review.
+	// Size exclusions of the last published review. Nil means unknown.
 	SinceSizeExcluded map[string]bool
 }
 
@@ -515,17 +515,7 @@ func prepareRecheckHead(ctx context.Context, dir, remote, sha string) error {
 }
 
 func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input *ReviewInput) error {
-	// Recomputing the last diff under today's selection policy cannot tell
-	// us what was reviewed. A newly eligible file needs its entire PR patch,
-	// even on a linear push where the file itself was left untouched.
-	if len(opts.SinceSizeExcluded) != 0 {
-		for _, f := range input.Diff.Files {
-			if f.ExcludedReason == "" && (opts.SinceSizeExcluded[f.Path] || opts.SinceSizeExcluded[f.OldPath]) {
-				input.FullReason = "a file skipped by the last published review now fits the size limits"
-				return nil
-			}
-		}
-	}
+	const recoveredSize = "a file skipped by the last published review now fits the size limits"
 	reason := ""
 	rebased := false
 	switch {
@@ -564,6 +554,10 @@ func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input
 	}
 	if reason != "" {
 		if rebased {
+			if restoredSizePath(opts.SinceSizeExcluded, input.Diff, nil) {
+				input.FullReason = recoveredSize
+				return nil
+			}
 			if incremental, incErr := interdiffAfterRebase(ctx, abs, remote, opts, input.Diff); incErr == nil && incremental != nil {
 				propagateSensitiveExclusions(incremental, input.Diff, false)
 				propagateSensitiveExclusions(input.Diff, incremental, true)
@@ -587,6 +581,10 @@ func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input
 	}
 	propagateSensitiveExclusions(set, input.Diff, false)
 	propagateSensitiveExclusions(input.Diff, set, true)
+	if restoredSizePath(opts.SinceSizeExcluded, input.Diff, set) {
+		input.FullReason = recoveredSize
+		return nil
+	}
 	input.Anchor = input.Diff
 	input.Diff = set
 	input.Base = opts.Since
@@ -663,7 +661,13 @@ func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROption
 			continue
 		}
 		old := oldByPath[f.Path]
-		if old == nil || old.ExcludedReason != f.ExcludedReason || !sameRebasedPatch(old, f) {
+		sameScope := old != nil && old.ExcludedReason == f.ExcludedReason
+		// Reapplying today's policy to both patches can hide a newly
+		// blocking exclusion. Prefer the scope actually published.
+		if f.ExcludedReason == diff.ExclusionSizeLimit && opts.SinceSizeExcluded != nil {
+			sameScope = opts.SinceSizeExcluded[f.Path]
+		}
+		if old == nil || !sameScope || !sameRebasedPatch(old, f) {
 			changed.Files = append(changed.Files, f)
 		}
 	}

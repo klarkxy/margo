@@ -347,10 +347,13 @@ func TestRebaseWithOnlyOversizedDeletionIsNotANoOp(t *testing.T) {
 	for _, tc := range []struct {
 		name, since           string
 		changedBase, wantSkip bool
+		previous              map[string]bool
 	}{
-		{"new deletion", feature, false, false},
-		{"same deletion after pure rebase", deleted, false, true},
-		{"different deletion of the same size", deleted, true, false},
+		{"new deletion", feature, false, false, nil},
+		{"same deletion after pure rebase", deleted, false, true, nil},
+		{"previously included under old policy", deleted, false, false, map[string]bool{}},
+		{"already reported size exclusion", deleted, false, true, map[string]bool{"legacy.go": true}},
+		{"different deletion of the same size", deleted, true, false, map[string]bool{"legacy.go": true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			git("checkout", "--detach", base)
@@ -365,7 +368,7 @@ func TestRebaseWithOnlyOversizedDeletionIsNotANoOp(t *testing.T) {
 			git("update-ref", "refs/pull/7/head", head)
 			input, cleanup, err := source.PreparePR(t.Context(), source.PROptions{
 				RepoDir: dir, Remote: ".", PR: &source.PRRef{Owner: "o", Repo: "r", Number: 7},
-				BaseSHA: newBase, HeadSHA: head, Since: tc.since, SinceMergeBase: base,
+				BaseSHA: newBase, HeadSHA: head, Since: tc.since, SinceMergeBase: base, SinceSizeExcluded: tc.previous,
 			})
 			if err != nil {
 				t.Fatal(err)

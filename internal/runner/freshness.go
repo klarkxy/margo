@@ -11,6 +11,7 @@ import (
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func shortSHA(sha string) string {
@@ -105,6 +106,35 @@ func zeroNetDiffReviewResult(input *source.ReviewInput, language, model, effort,
 		Excluded: zeroNetDiffExcluded(input),
 		Warnings: []string{zeroNetDiffWarning(input)},
 	}
+}
+
+// A selected incremental file and its full PR patch can have different
+// coverage. Keep the latter on the draft, outside the public exclusion list.
+func anchorSizeExclusions(anchor *diff.Set) []string {
+	var paths []string
+	if anchor != nil {
+		for _, file := range anchor.Files {
+			if file.ExcludedReason == diff.ExclusionSizeLimit {
+				paths = append(paths, file.Path)
+			}
+		}
+	}
+	return paths
+}
+
+func postedSizeExclusions(draft store.Draft) map[string]bool {
+	// A posted baseline with zero exclusions is distinct from unknown history.
+	paths := make(map[string]bool, len(draft.AnchorSizeExcluded))
+	for _, path := range draft.AnchorSizeExcluded {
+		paths[path] = true
+	}
+	for _, item := range draft.Excluded {
+		if item.Reason == diff.ExclusionSizeLimit {
+			paths[item.Path] = true
+		}
+	}
+	delete(paths, "")
+	return paths
 }
 
 func hasBlockingExclusion(set *diff.Set) bool {

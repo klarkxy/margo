@@ -430,7 +430,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 					return Result{Messages: messages, Stats: resultStats()}, ctx.Err()
 				}
 				next := append(messages, llm.TextMessage("user", feedback))
-				if reason := textCompletionLimit(cfg, turn, cumulativeUsage().Total(), lastPromptTokens, req, next); reason != StopReasonNone {
+				if degradedEffortCap != "" {
+					req.Effort = capEffortToLow(req.Effort)
+				}
+				if reason := prepareTextCompletion(client, &cfg, turn, cumulativeUsage().Total(), lastPromptTokens, req, next); reason != StopReasonNone {
 					if stats.StopReason == StopReasonNone {
 						stats.StopReason = reason
 					}

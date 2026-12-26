@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -362,5 +364,106 @@ func TestSurveyCompletionRejectsToolCallsWithoutCheckpointing(t *testing.T) {
 	last := res.Messages[len(res.Messages)-1]
 	if len(last.Parts) == 0 || last.Parts[0].ToolResult == nil || !last.Parts[0].ToolResult.IsError || last.Parts[0].ToolResult.ToolUseID != "unexpected" {
 		t.Fatalf("missing paired rejection: %+v", last)
+	}
+}
+
+func TestSurveyUsesLastQuestionSectionAndAcceptsNA(t *testing.T) {
+	for _, tc := range []struct {
+		ending     string
+		incomplete bool
+	}{
+		{"Open questions:\nOpen questions:", true},
+		{"Open questions: none.\n### 3. **Open questions:**\n-", true},
+		{"Open questions: answered.\nOpen questions —", true},
+		{"Open questions:\n**Open questions:** N/A", false},
+		{"3. Open questions: N/A", false},
+		{"Open questions:\n- n/a", false},
+		{"Open questions:\n- Facts: Are callers safe?", false},
+		{"Open questions:\n- **Facts:** N/A", false},
+	} {
+		for _, zero := range []bool{true, false} {
+			text := "Facts: shared.\n" + tc.ending
+			if got := incompleteSurvey(text, zero); got != tc.incomplete {
+				t.Errorf("ending=%q zeroUsage=%t incomplete=%t", tc.ending, zero, got)
+			}
+		}
+	}
+	client := &sequenceStreamer{responses: [][]llm.Event{
+		{{Kind: llm.EventTextDelta, Text: "Facts: shared.\nOpen questions: N/A"}, {Kind: llm.EventDone, StopReason: "stop"}},
+	}}
+	if _, err := runSurveyWithCompletion(t.Context(), client, agent.RunConfig{Model: "fake"}, []llm.Part{{Kind: llm.PartText, Text: "Survey."}}); err != nil || len(client.requests) != 1 {
+		t.Fatalf("unnecessary completion for N/A: calls=%d err=%v", len(client.requests), err)
+	}
+}
+
+type surveyWireClient struct {
+	*llm.Client
+	scoped bool
+}
+
+func (c surveyWireClient) EffortScopedCache(string) bool { return c.scoped }
+
+func TestSurveyCompletionFitsAnthropicWireBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		window                          int
+		scoped, wantRetry, wantThinking bool
+	}{
+		{"disable thinking to fit", 32768, false, true, false},
+		{"preserve effort when it fits", 64000, false, true, true},
+		{"cannot change scoped effort", 32768, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type payload struct {
+				MaxTokens int `json:"max_tokens"`
+				Thinking  *struct {
+					Budget int `json:"budget_tokens"`
+				} `json:"thinking"`
+			}
+			requests := make(chan payload, 4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body payload
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					http.Error(w, "bad payload", 400)
+					return
+				}
+				requests <- body
+				text := completeSurvey
+				if len(requests) == 1 {
+					text = cutSurvey + strings.Repeat("x", 500)
+				}
+				part, _ := json.Marshal(text)
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeAnthropicSSE(w, `{"type":"message_start","usage":{"input_tokens":7100}}`)
+				writeAnthropicSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+				writeAnthropicSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":`+string(part)+`}}`)
+				writeAnthropicSSE(w, `{"type":"content_block_stop","index":0}`)
+				writeAnthropicSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":150}}`)
+				writeAnthropicSSE(w, `{"type":"message_stop"}`)
+			}))
+			defer server.Close()
+			client := surveyWireClient{Client: &llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolAnthropic, BaseURL: server.URL}, HTTPClient: server.Client()}, scoped: tc.scoped}
+			res, err := runSurveyWithCompletion(t.Context(), client, agent.RunConfig{Model: "fake", Effort: "high", ContextWindow: tc.window}, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
+			if len(requests) == 0 {
+				t.Fatalf("no model request: %v", err)
+			}
+			if first := <-requests; first.MaxTokens != 25600 || first.Thinking == nil {
+				t.Fatalf("expected high thinking budget: %+v", first)
+			}
+			if !tc.wantRetry {
+				if !errors.Is(err, errIncompleteSurvey) || len(requests) != 0 || res.Stats.StopReason != agent.StopReasonContextWindow {
+					t.Fatalf("scoped effort overflow: err=%v extra=%d stats=%+v", err, len(requests), res.Stats)
+				}
+				return
+			}
+			if err != nil || len(requests) != 1 || res.Text != completeSurvey {
+				t.Fatalf("completion failed: err=%v extra=%d", err, len(requests))
+			}
+			retry := <-requests
+			if retry.MaxTokens <= 0 || retry.MaxTokens+7100+125+32 > tc.window || (retry.Thinking != nil) != tc.wantThinking {
+				t.Fatalf("wire budget for window %d: %+v", tc.window, retry)
+			}
+		})
 	}
 }

@@ -187,6 +187,7 @@ func directionTaskWithBudget(directions []Direction, index int, language, checkl
 		"DIRECTION_COUNT":     fmt.Sprint(len(directions)),
 		"DIRECTION_NAME":      d.Name,
 		"DIRECTION_FOCUS":     d.Focus,
+		"DIRECTION_FILES":     directionFiles(d),
 		"DIRECTION_QUESTIONS": directionQuestions(d),
 		"OTHER_DIRECTIONS":    otherDirections(directions, index),
 		"CHECKLISTS_SECTION":  checklistsSection,

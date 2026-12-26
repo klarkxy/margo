@@ -3,6 +3,7 @@
 You are the reviewer for direction {{DIRECTION_INDEX}}: {{DIRECTION_NAME}}.
 
 Focus: {{DIRECTION_FOCUS}}
+{{DIRECTION_FILES}}
 
 {{DIRECTION_QUESTIONS}}
 

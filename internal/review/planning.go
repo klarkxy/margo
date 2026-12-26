@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -27,9 +28,9 @@ func directionTarget(tier string, maxDirs int) string {
 
 // A renamed task or a reordered list of the same checks does not create a
 // second risk axis. Keep the first occurrence and its original wording.
-func distinctDirections(dirs []Direction) []Direction {
+func distinctDirections(dirs []Direction, fileCount int) []Direction {
 	normalize := func(s string) string { return strings.Join(strings.Fields(s), " ") }
-	list := func(items []string, normalize func(string) string) []string {
+	questions := func(items []string) []string {
 		var sorted []string
 		for _, s := range items {
 			if s = normalize(s); s != "" {
@@ -41,7 +42,11 @@ func distinctDirections(dirs []Direction) []Direction {
 	}
 	var work, distinct []Direction
 	for _, d := range dirs {
-		key := Direction{Focus: normalize(d.Focus), Questions: list(d.Questions, normalize), Files: list(d.Files, strings.TrimSpace)}
+		key := Direction{Focus: normalize(d.Focus), Questions: questions(d.Questions), Files: d.Files}
+		// Listing the entire change is equivalent to an unscoped task.
+		if len(key.Files) == fileCount {
+			key.Files = nil
+		}
 		if strings.TrimSpace(d.Name) == "" || (key.Focus == "" && len(key.Questions) == 0) {
 			continue
 		}
@@ -56,11 +61,26 @@ func distinctDirections(dirs []Direction) []Direction {
 	return distinct
 }
 
-func checkedDirections(b reviewScaleBudget, dirs []Direction) ([]Direction, error) {
+// Resolve aliases with the same rules used by checklist selection. A
+// cross-cutting task needs no repeated copy of the entire file list.
+func scopedDirection(d Direction, reviewed []*diff.File) Direction {
+	paths, fallback := directionChecklistPlan(d, reviewed)
+	d.Files = nil
+	if fallback == nil {
+		d.Files = paths
+	}
+	return d
+}
+
+func checkedDirections(b reviewScaleBudget, dirs []Direction, reviewed []*diff.File) ([]Direction, error) {
+	dirs = slices.Clone(dirs)
+	for i, d := range dirs {
+		dirs[i] = scopedDirection(d, reviewed)
+	}
 	if b.Tier != "xlarge" || b.MaxDirections <= 1 || len(dirs) == 0 {
 		return dirs, nil
 	}
-	dirs = distinctDirections(dirs)
+	dirs = distinctDirections(dirs, len(reviewed))
 	if len(dirs) < 2 {
 		return nil, errors.New("an xlarge change needs at least two distinct directions covering independent subsystems or failure modes")
 	}
@@ -69,7 +89,7 @@ func checkedDirections(b reviewScaleBudget, dirs []Direction) ([]Direction, erro
 
 // A new plan can reuse the same d:N identifiers for entirely different work.
 // Drop both completed and in-flight reviewers before any worker can resume.
-func (c *checkpointCoordinator) validatePlanningState(b reviewScaleBudget) {
+func (c *checkpointCoordinator) validatePlanningState(b reviewScaleBudget, reviewed []*diff.File) {
 	if c == nil {
 		return
 	}
@@ -78,7 +98,8 @@ func (c *checkpointCoordinator) validatePlanningState(b reviewScaleBudget) {
 	badSurvey := cp.SurveyDone && incompleteSurvey(cp.SurveyText, false)
 	// Removing a duplicate would shift d:N keys, so never compact a saved plan in place.
 	if !badSurvey && len(cp.Directions) <= b.MaxDirections {
-		if distinct, err := checkedDirections(b, cp.Directions); err == nil && len(distinct) == len(cp.Directions) {
+		if distinct, err := checkedDirections(b, cp.Directions, reviewed); err == nil && len(distinct) == len(cp.Directions) {
+			cp.Directions = distinct
 			c.mu.Unlock()
 			return
 		}

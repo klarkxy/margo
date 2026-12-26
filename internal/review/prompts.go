@@ -796,6 +796,8 @@ func DirectionTaskForInput(input *source.ReviewInput, directions []Direction, in
 		reviewed = input.Diff.Reviewed()
 	}
 	snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
+	directions = slices.Clone(directions)
+	directions[index-1] = scopedDirection(directions[index-1], reviewed)
 	return directionTask(directions, index, language, snap.RenderDirectionSection(directions[index-1], reviewed), reviewScaleBudgetFor(input, "").DirectionMaxTurns)
 }
 
@@ -809,6 +811,7 @@ func directionTask(directions []Direction, index int, language, checklistsSectio
 		"DIRECTION_COUNT":     fmt.Sprint(len(directions)),
 		"DIRECTION_NAME":      d.Name,
 		"DIRECTION_FOCUS":     d.Focus,
+		"DIRECTION_FILES":     directionFiles(d),
 		"DIRECTION_QUESTIONS": directionQuestions(d),
 		"OTHER_DIRECTIONS":    otherDirections(directions, index),
 		"CHECKLISTS_SECTION":  checklistsSection,
@@ -817,6 +820,13 @@ func directionTask(directions []Direction, index int, language, checklistsSectio
 		"LANGUAGE":            languageName(language),
 	})
 	return collapseBlankLines(task)
+}
+
+func directionFiles(d Direction) string {
+	if len(d.Files) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Files in focus: %q", d.Files)
 }
 
 func directionQuestions(d Direction) string {

@@ -19,7 +19,7 @@ var ErrIncompleteText = errors.New("could not complete the final text within the
 
 // Keep the original limit reason if the agent was already wrapping up. The
 // context fuse is independent of that reason (a deadline can take precedence).
-func textCompletionLimit(cfg RunConfig, turn, tokens, reportedInput int, req llm.Request, messages []llm.Message) StopReason {
+func prepareTextCompletion(client Streamer, cfg *RunConfig, turn, tokens, reportedInput int, req llm.Request, messages []llm.Message) StopReason {
 	if turn >= cfg.MaxTurns {
 		return StopReasonTurns
 	}
@@ -31,8 +31,20 @@ func textCompletionLimit(cfg RunConfig, turn, tokens, reportedInput int, req llm
 	win := effectiveSafetyContextWindow(cfg.ContextWindow)
 	input := max(EstimatePromptTokens(req.System, req.Tools, messages),
 		reportedInput+EstimateMessagesTokens(messages[len(req.Messages):]))
-	if input+wrapUpMaxTokens(win)+32 > win {
+	limit, room := wrapUpMaxTokens(win), win-input-32
+	if limit > room {
 		return StopReasonContextWindow
+	}
+	// Some protocols raise the requested output limit to fit thinking.
+	// Preserve the effective effort whenever it fits, including a previous
+	// stream-recovery downgrade. Never change an effort-scoped cache key.
+	if wire, ok := client.(interface {
+		EffectiveMaxTokens(model, effort string, limit int) int
+	}); ok && wire.EffectiveMaxTokens(req.Model, req.Effort, limit) > room {
+		if EffortScopedCache(client, req.Model) || wire.EffectiveMaxTokens(req.Model, "", limit) > room {
+			return StopReasonContextWindow
+		}
+		cfg.Effort = ""
 	}
 	return StopReasonNone
 }

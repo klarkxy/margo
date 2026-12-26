@@ -28,14 +28,36 @@ func anthropicPayload(req Request) map[string]any {
 	return anthropicPayloadWithOptions(req, true)
 }
 
+func anthropicMaxTokens(limit, budget int) int {
+	if limit == 0 {
+		limit = 16384
+	}
+	if budget > 0 && limit <= budget {
+		return budget + 1024
+	}
+	return limit
+}
+
+// EffectiveMaxTokens reports the output reservation the protocol will send
+// for a bounded request, including any minimum imposed by thinking.
+func (c *Client) EffectiveMaxTokens(model, effort string, limit int) int {
+	if c.Provider.Protocol != ProtocolAnthropic {
+		return limit
+	}
+	if c.isFieldRejected(ProtocolAnthropic, "thinking", model) {
+		effort = ""
+	}
+	return anthropicMaxTokens(limit, effortBudget(effort))
+}
+
 func anthropicPayloadWithOptions(req Request, includeThinking bool) map[string]any {
-	maxTokens := req.MaxTokens
-	if maxTokens == 0 {
-		maxTokens = 16384
+	budget := 0
+	if includeThinking {
+		budget = effortBudget(req.Effort)
 	}
 	payload := map[string]any{
 		"model":      req.Model,
-		"max_tokens": maxTokens,
+		"max_tokens": anthropicMaxTokens(req.MaxTokens, budget),
 		"stream":     true,
 		"system": []any{map[string]any{
 			"type":          "text",
@@ -54,13 +76,8 @@ func anthropicPayloadWithOptions(req Request, includeThinking bool) map[string]a
 			payload["tool_choice"] = map[string]any{"type": "none"}
 		}
 	}
-	if includeThinking {
-		if budget := effortBudget(req.Effort); budget > 0 {
-			payload["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
-			if maxTokens <= budget {
-				payload["max_tokens"] = budget + 1024
-			}
-		}
+	if budget > 0 {
+		payload["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
 	}
 	return payload
 }

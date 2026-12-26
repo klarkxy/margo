@@ -105,3 +105,17 @@ func TestLineBudgetPrefersCodeWithoutReorderingInput(t *testing.T) {
 		}
 	}
 }
+
+func TestSmallDeletionInLiveCodeOutranksDocumentation(t *testing.T) {
+	set := &diff.Set{}
+	for i := range 6 {
+		set.Files = append(set.Files, &diff.File{Path: fmt.Sprintf("src/f%d.go", i), Added: 3000})
+	}
+	doc := &diff.File{Path: "a.md", Added: 1}
+	code := &diff.File{Path: "z.go", Status: diff.StatusModified, Deleted: 1}
+	set.Files = append(set.Files, &diff.File{Path: "core.go", Added: 1999}, doc, code)
+	ExcludeDiffSet(set)
+	if code.ExcludedReason != "" || doc.ExcludedReason != diff.ExclusionSizeLimit {
+		t.Fatalf("single deletion priority: code=%q doc=%q", code.ExcludedReason, doc.ExcludedReason)
+	}
+}

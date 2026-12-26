@@ -221,7 +221,7 @@ func TestXlargeDuplicateDirectionsCannotResumeOrStartReviewers(t *testing.T) {
 		t.Fatal("planner did not receive duplicate-direction feedback")
 	}
 	for _, rf := range []bool{false, true} {
-		validate := directionsFinishForBudget(rf, reviewScaleBudgetFor(opts.Input, opts.Intensity), nil)
+		validate := directionsFinishForBudget(rf, reviewScaleBudgetFor(opts.Input, opts.Intensity), opts.Input.Diff.Reviewed(), nil)
 		for _, invalid := range []string{duplicate, strings.Replace(duplicate, "State", "Race", 1)} {
 			if _, err := validate(invalid); err == nil {
 				t.Errorf("accepted duplicate directions with reasoning-first=%t", rf)
@@ -290,7 +290,7 @@ func TestXlargeBlankDirectionDoesNotCount(t *testing.T) {
 	b := reviewScaleBudgetForSize(1, 1201, "")
 	valid := Direction{Name: "Review", Focus: "File lifetimes", Questions: []string{"Leak?"}}
 	for _, blank := range []Direction{{}, {Name: "Placeholder", Focus: " ", Questions: []string{"\t"}}} {
-		if _, err := checkedDirections(b, []Direction{valid, blank}); err == nil {
+		if _, err := checkedDirections(b, []Direction{valid, blank}, nil); err == nil {
 			t.Fatalf("blank work counted: %+v", blank)
 		}
 	}
@@ -301,8 +301,77 @@ func TestXlargeDirectionFileScopeIsSignificant(t *testing.T) {
 	b, c := a, a
 	b.Files = []string{"x.go", "a b.go"}
 	c.Files = []string{"x.go", "a  b.go"}
-	got, err := checkedDirections(reviewScaleBudgetForSize(26, 10, ""), []Direction{a, b, c})
-	if err != nil || len(got) != 2 || !slices.Equal(got[0].Files, a.Files) || !slices.Equal(got[1].Files, c.Files) {
+	reviewed := []*diff.File{{Path: "a  b.go"}, {Path: "a b.go"}, {Path: "x.go"}}
+	got, err := checkedDirections(reviewScaleBudgetForSize(26, 10, ""), []Direction{a, b, c}, reviewed)
+	if err != nil || len(got) != 2 || !slices.Equal(got[0].Files, a.Files) || !slices.Equal(got[1].Files, []string{"a  b.go", "x.go"}) || !slices.Equal(c.Files, []string{"x.go", "a  b.go"}) {
 		t.Fatalf("lost distinct paths or reordered the plan: %+v err=%v", got, err)
+	}
+}
+
+func TestXlargeFileScopeAliasesAreOneTask(t *testing.T) {
+	opts, _ := planningCheckpoint(t, 1201)
+	files := []*diff.File{{Path: "pkg/cache.go", OldPath: "old/store.go", Status: diff.StatusRenamed, Added: 1201}, {Path: "pkg/other.go", Added: 1}}
+	opts.Input.Diff = &diff.Set{Files: files}
+	common := BuildCommonWithBudget(opts.Input, opts.Language, effectiveContextWindow(opts.Model, 0))
+	key := ComputeInputFingerprint(common, opts)
+	first := Direction{Name: "cache", Focus: "writes", Questions: []string{"Is it safe?"}, Files: []string{"pkg/cache.go"}}
+	alias := first
+	alias.Files = []string{"store.go"}
+	if err := opts.Checkpoints.Save(&Checkpoint{Key: key, Version: checkpointFormatVersion, SurveyDone: true, SurveyText: "Survey ready.",
+		Directions: []Direction{first, alias}, CompletedReviewers: map[string]CompletedReviewer{"d:1": {Report: AgentReport{Name: "stale"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	const duplicate = `{"directions":[{"name":"one","focus":"write","questions":["race?"],"files":["./pkg/cache.go"]},{"name":"two","focus":"write","questions":["race?"],"files":["cache.go"]}]}`
+	valid := strings.Replace(duplicate, `["cache.go"]`, `["other.go"]`, 1)
+	client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", duplicate), terminalEvents("", valid), terminalEvents("", `{"findings":[]}`)}}
+	opts.Client = client
+	res, err := Run(t.Context(), opts)
+	if err != nil || len(client.requests) != 4 || len(res.Manifest.Coverage.ReusedDirections) != 0 {
+		t.Fatalf("aliases reused or dispatched: calls=%d err=%v", len(client.requests), err)
+	}
+	seen := map[string]int{}
+	for _, req := range client.requests[2:] {
+		msg := req.Messages[len(req.Messages)-1]
+		task := msg.Parts[0].Text
+		for _, f := range files {
+			if strings.Contains(task, f.Path) {
+				seen[f.Path]++
+			}
+		}
+	}
+	if seen["pkg/cache.go"] != 1 || seen["pkg/other.go"] != 1 {
+		t.Fatalf("wrong file scopes in reviewer tasks: %v", seen)
+	}
+}
+
+func TestDirectionScopeResolutionMatchesChecklistAndTask(t *testing.T) {
+	reviewed := []*diff.File{
+		{Path: "one/cache.go", OldPath: "old/store.go"},
+		{Path: "two/cache.go"},
+		{Path: "three/main.go"},
+	}
+	b := reviewScaleBudgetForSize(3, 1201, "")
+	dir := func(files ...string) Direction {
+		return Direction{Name: "state", Focus: "writes", Questions: []string{"race?"}, Files: files}
+	}
+	for _, pair := range [][]Direction{
+		{dir("one/cache.go"), dir("store.go")},
+		{dir("one/cache.go"), dir("./old/store.go")},
+		{dir("cache.go"), dir("missing.go")},
+		{dir(), dir("one/cache.go", "two/cache.go", "main.go")},
+	} {
+		if _, err := checkedDirections(b, pair, reviewed); err == nil {
+			t.Errorf("same scope counted twice: %+v", pair)
+		}
+	}
+	dirs, err := checkedDirections(b, []Direction{dir("store.go"), dir("two/cache.go")}, reviewed)
+	if err != nil || len(dirs) != 2 {
+		t.Fatalf("different scopes: %+v err=%v", dirs, err)
+	}
+	for _, rf := range []bool{false, true} {
+		task := directionTaskWithBudget(dirs, 1, "en", "", rf, 10)
+		if !strings.Contains(task, "one/cache.go") || strings.Contains(task, "two/cache.go") || strings.Contains(task, "store.go") || strings.Contains(task, "{{DIRECTION_FILES}}") {
+			t.Errorf("wrong task scope, reasoning-first=%v", rf)
+		}
 	}
 }
