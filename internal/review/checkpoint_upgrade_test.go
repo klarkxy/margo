@@ -1,0 +1,149 @@
+package review
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestLegacyCheckpointUpgradeOwnsBothKeysAndPreservesOutputs(t *testing.T) {
+	dir := t.TempDir()
+	s := NewCheckpointStore(dir)
+	in := surveyTestInput(t)
+	in.Mode = source.ModePR
+	in.PR = &source.PRRef{Owner: "o", Repo: "r", Number: 7}
+	in.Head = "current"
+	opts := Options{Input: in, Model: "m", Language: "en", Plan: "survey", Checkpoints: s}
+	opts.checklists = newChecklistSnapshot(t.Context(), in, false, 0)
+	common := BuildCommon(in, "en")
+	key := ComputeInputFingerprint(common, opts)
+	old := checkpointFingerprint(common, opts, opts.checklists, true)
+	if old == key {
+		t.Fatal("fixture must exercise a key change")
+	}
+	id := strings.Repeat("A", 26)
+	cp := Checkpoint{Key: old, Version: checkpointFormatVersion, SurveyDone: true, SurveyText: "retained",
+		Outputs: map[string]agent.ResultSource{id: {Head: in.Head}, "../invalid": {Head: in.Head}},
+		InProgressAgents: map[string]agent.TurnCheckpoint{"planner": {
+			Model: "m", CompletedTurns: 3, Messages: []llm.Message{llm.TextMessage("user", "bad")},
+		}},
+	}
+	if err := s.Save(&cp); err != nil {
+		t.Fatal(err)
+	}
+	payload := func(k string) string { return filepath.Join(dir, k+"."+id+".tmp") }
+	if err := os.WriteFile(payload(old), []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	hold, err := store.AcquireCheckpoint(dir, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, release := beginCheckpoint(opts, common, key)
+	if busy.cp.SurveyDone {
+		t.Error("adopted active v7 record")
+	}
+	release()
+	hold()
+
+	// A destination collision must leave the old checkpoint readable and
+	// must not overwrite unrelated output bytes.
+	if err := os.WriteFile(payload(key), []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	failed, release := beginCheckpoint(opts, common, key)
+	if failed.cp.SurveyDone {
+		t.Error("published incomplete upgrade")
+	}
+	release()
+	if data, err := os.ReadFile(payload(key)); err != nil || string(data) != "unrelated" {
+		t.Fatal("overwrote colliding output")
+	}
+	if err := os.Remove(payload(key)); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(payload(old)); err != nil || string(data) != "original" {
+		t.Fatal("lost legacy output on failed migration")
+	}
+
+	current, release := beginCheckpoint(opts, common, key)
+	defer release()
+	if !current.cp.SurveyDone || current.cp.PR != "o/r#7" || current.cp.Head != in.Head || len(current.cp.Outputs) != 1 {
+		t.Fatalf("upgrade lost identity or survey: %+v", current.cp)
+	}
+	if got, err := s.Load(old); err != nil || got != nil {
+		t.Fatal("legacy record still visible")
+	}
+	if _, err := os.Stat(payload(old)); !os.IsNotExist(err) {
+		t.Fatal("legacy output still visible")
+	}
+	outputs := agent.ResumeOutputs(dir, key, in.Head, current.cp.Outputs)
+	defer outputs.CloseKeeping(current.cp.Outputs)
+	page, err := outputs.Call(t.Context(), json.RawMessage(`{"id":"`+id+`"}`))
+	if err != nil || !strings.Contains(page, "original") {
+		t.Fatalf("read_result: %s %v", page, err)
+	}
+	turn, _ := current.agentHooks("planner", agent.RunConfig{CheckpointModel: "m", MaxTurns: 3})
+	if turn != nil {
+		t.Fatal("poisoned planner replayed")
+	}
+	saved, err := s.Load(key)
+	if err != nil || saved == nil || len(saved.InProgressAgents) != 0 || !saved.SurveyDone {
+		t.Fatal("worker reset discarded survey")
+	}
+	opts.Fresh = true
+	competing, done := beginCheckpoint(opts, common, key)
+	defer done()
+	if competing != nil {
+		t.Fatal("concurrent fresh review acquired live key")
+	}
+	if err := s.Delete(key); !errors.Is(err, store.ErrCheckpointBusy) {
+		t.Fatalf("delete active: %v", err)
+	}
+	if _, err := os.Stat(payload(key)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckpointRetryAdaptsChangedSurveyHandoffOnlyOnSameEndpoint(t *testing.T) {
+	common := CommonPrompts{Repository: "repo", Change: "diff"}
+	survey := largeCitedSurvey(common)
+	slim := syntheticSurveyHistory(common, "task", survey.Text)
+	for _, fullFirst := range []bool{true, false} {
+		from, to := survey.Messages, slim
+		if !fullFirst {
+			from, to = to, from
+		}
+		msgs := append([]llm.Message(nil), from...)
+		msgs = append(msgs, llm.TextMessage("user", "direction task"), llm.TextMessage("assistant", "investigate"), llm.TextMessage("user", "read evidence"))
+		turn := &agent.TurnCheckpoint{Model: "home", BaseHistoryLen: len(from), CompletedTurns: 4, Messages: msgs, CacheMarks: [][2]int{{len(msgs) - 1, 0}}}
+		cfg := agent.RunConfig{CheckpointModel: "home", History: to}
+		got := workerHistoryForRetry(turn, cfg)
+		if got == nil || got.BaseHistoryLen != len(to) || len(got.Messages) != len(to)+3 ||
+			got.Messages[len(to)].Parts[0].Text != "direction task" || got.CacheMarks[len(got.CacheMarks)-1][0] != len(to)+2 {
+			t.Fatal("failed to preserve worker-only tail and relocate its cache marks")
+		}
+		if turn.BaseHistoryLen != len(from) || turn.CacheMarks[0][0] != len(msgs)-1 {
+			t.Fatal("mutated saved history")
+		}
+		cfg.CheckpointModel = "other"
+		if workerHistoryForRetry(turn, cfg) != nil {
+			t.Fatal("cross-endpoint replay")
+		}
+		cfg.CheckpointModel = "home"
+		cfg.History = agent.CloneMessagesWithCacheMarks(to, nil)
+		cfg.History[0].Parts[2].Text = "different task"
+		if workerHistoryForRetry(turn, cfg) != nil {
+			t.Fatal("incompatible history boundary accepted")
+		}
+	}
+}

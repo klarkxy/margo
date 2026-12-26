@@ -265,7 +265,7 @@ func TestStopReasonTypesOnGraceRoundAndHardLimits(t *testing.T) {
 			t.Fatalf("Run failed: %v", err)
 		}
 		if !res.Stats.LimitReminderFired || res.Stats.StopReason != StopReasonTokens {
-			t.Fatalf("stats = %+v, want LimitReminderFired=true StopReason=tokens", res.Stats)
+			t.Fatalf("stats = %+v, unexpected limit from the previous attempt", res.Stats)
 		}
 	})
 
@@ -328,7 +328,7 @@ func TestStopReasonTypesOnGraceRoundAndHardLimits(t *testing.T) {
 	})
 }
 
-func TestCheckpointPreservesStopReasonAndFailureStreaks(t *testing.T) {
+func TestCheckpointPreservesFailureStreaksWithoutAttemptLimits(t *testing.T) {
 	prev := retryBaseDelay
 	retryBaseDelay = time.Millisecond
 	t.Cleanup(func() { retryBaseDelay = prev })
@@ -356,7 +356,7 @@ func TestCheckpointPreservesStopReasonAndFailureStreaks(t *testing.T) {
 		CheckpointModel: "m1",
 		Tools:           []Tool{readTool()},
 		MaxTurns:        10,
-		MaxTokens:       1000, // hit after turn 2 (1100 >= 900)
+		MaxTokens:       1200, // near the limit after turn 2 (1100 >= 1080)
 		OnCheckpoint: func(cp TurnCheckpoint) {
 			raw, merr := json.Marshal(cp)
 			if merr != nil {
@@ -372,8 +372,8 @@ func TestCheckpointPreservesStopReasonAndFailureStreaks(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected run 1 to fail on turn 3")
 	}
-	if saved == nil || saved.StopReason != StopReasonTokens || saved.ToolFailureStreaks["read_file"] != 2 {
-		t.Fatalf("saved checkpoint = %+v, want StopReason=tokens and read_file streak=2", saved)
+	if saved == nil || saved.StopReason != StopReasonNone || saved.ToolFailureStreaks["read_file"] != 2 {
+		t.Fatalf("saved checkpoint = %+v, want a clean checkpoint and read_file streak=2", saved)
 	}
 
 	var seenReq llm.Request
@@ -397,8 +397,8 @@ func TestCheckpointPreservesStopReasonAndFailureStreaks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run 2 failed: %v", err)
 	}
-	if !res2.Stats.LimitReminderFired || res2.Stats.StopReason != StopReasonTokens {
-		t.Fatalf("resumed stats = %+v, want LimitReminderFired=true StopReason=tokens", res2.Stats)
+	if res2.Stats.LimitReminderFired || res2.Stats.StopReason != StopReasonNone {
+		t.Fatalf("resumed stats = %+v, unexpected limit from the previous attempt", res2.Stats)
 	}
 	results := toolResultsFromReq(seenReq)
 	last := results[len(results)-1]

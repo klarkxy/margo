@@ -135,7 +135,7 @@ func TestCheckpointResumesAfterTruncatedToolArguments(t *testing.T) {
 	cp := newCheckpointCoordinator(store, key, "home", false)
 	initial := []llm.Part{{Kind: llm.PartText, Text: "task"}}
 	cfg := agent.RunConfig{Model: "home", MaxTurns: 10, Tools: []agent.Tool{staticReadTool{out: "ok"}}}
-	cfg.Resume, cfg.OnCheckpoint = cp.agentHooks("survey", 0, "home")
+	cfg.Resume, cfg.OnCheckpoint = cp.agentHooks("survey", cfg)
 	client := &sequenceStreamer{responses: [][]llm.Event{
 		toolCallEvents("broken", "read_file", `{"path":"unterminated`),
 		toolCallEvents("valid", "read_file", `{"path":"a.go"}`),
@@ -148,7 +148,7 @@ func TestCheckpointResumesAfterTruncatedToolArguments(t *testing.T) {
 	// Open a fresh coordinator so an in-memory copy cannot hide a failed
 	// disk write. Neither the rejected call nor its repair should replay.
 	reopened := newCheckpointCoordinator(store, key, "home", false)
-	cfg.Resume, cfg.OnCheckpoint = reopened.agentHooks("survey", 0, "home")
+	cfg.Resume, cfg.OnCheckpoint = reopened.agentHooks("survey", cfg)
 	if cfg.Resume == nil || cfg.Resume.CompletedTurns != 2 {
 		t.Fatalf("missing persisted turn after malformed tool arguments: %+v", cfg.Resume)
 	}

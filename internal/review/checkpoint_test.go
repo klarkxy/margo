@@ -535,7 +535,7 @@ func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *tes
 	}}
 
 	// Single model (FailoverIncomplete=false, RetryIncomplete=true): non-transient 400 on d2
-	// must NOT discard d1's completed findings; it returns a partial result and retains checkpoint.
+	// must NOT discard d1's completed findings; the partial result is terminal without a failover.
 	res, err := Run(context.Background(), Options{
 		Input:              input,
 		Client:             streamer,
@@ -556,8 +556,8 @@ func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *tes
 		t.Fatalf("incomplete directions = %v, want 1", res.IncompleteDirections)
 	}
 	entries, _ := os.ReadDir(cpDir)
-	if len(entries) != 1 {
-		t.Fatalf("expected checkpoint retained after partial failure, got %d files", len(entries))
+	if len(entries) != 0 {
+		t.Fatalf("expected terminal partial review to retire its checkpoint, got %d files", len(entries))
 	}
 
 	// Pool mode (FailoverIncomplete=true): the same 400 MUST return IncompleteRetryableError
@@ -591,7 +591,7 @@ func TestCheckpointCoordinatorConcurrentPersistAndErrorLogging(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			name := fmt.Sprintf("reviewer-d%d", i+1)
-			_, onCP := cp.agentHooks(name, 0, "p1/m1")
+			_, onCP := cp.agentHooks(name, agent.RunConfig{CheckpointModel: "p1/m1"})
 			for turn := 1; turn <= 5; turn++ {
 				onCP(agent.TurnCheckpoint{
 					Model:          "p1/m1",

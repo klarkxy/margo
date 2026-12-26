@@ -448,6 +448,15 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	} else if current && result.Pull != nil && result.Pull.Number == key.Number && result.Pull.State == "open" && result.Pull.HeadSHA != "" {
 		e.observeOpenPull(key, *result.Pull, now)
 	}
+	// The old worker could still hold its lease at the time of a push or
+	// closure. Revisit that observation now that its outputs are closed.
+	if pr.obs != nil && pr.obs.State == "closed" {
+		e.pruneCheckpoints(key, "", "")
+	} else if pr.obs != nil && pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, head) {
+		e.pruneCheckpoints(key, pr.obs.HeadSHA, "")
+	} else if outcome == state.OutcomeSucceeded && draftID != "" && head != "" {
+		e.pruneCheckpoints(key, "", head)
+	}
 	if !e.shutdown && e.cleaningLogs.CompareAndSwap(false, true) {
 		logSettings := e.settings.Logs
 		e.bgWG.Add(1)
@@ -461,6 +470,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if outcome == state.OutcomeSucceeded && result.SkippedNoOp && draftID == "" {
 		if err := e.book.RecordCoveredHead(key, head); err != nil {
 			e.logf("record covered head %s: %v", key, err)
+		} else if head != "" {
+			e.pruneCheckpoints(key, "", head)
 		}
 		e.recordPublication(pr, id, "", state.Publication{
 			Status:   "skipped",

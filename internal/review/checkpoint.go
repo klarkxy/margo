@@ -54,10 +54,13 @@ type CompletedReviewer struct {
 }
 
 type Checkpoint struct {
-	DiscussionIncomplete bool      `json:"discussion_incomplete,omitempty"`
-	Version              int       `json:"version"`
-	Key                  string    `json:"key"`
-	UpdatedAt            time.Time `json:"updated_at"`
+	PR                   string         `json:"pr,omitempty"`
+	Head                 string         `json:"head,omitempty"`
+	DiscussionIncomplete bool           `json:"discussion_incomplete,omitempty"`
+	Version              int            `json:"version"`
+	Key                  string         `json:"key"`
+	UpdatedAt            time.Time      `json:"updated_at"`
+	Requirements         map[int]string `json:"requirements,omitempty"`
 
 	SurveyDone     bool          `json:"survey_done,omitempty"`
 	SurveyEndpoint string        `json:"survey_endpoint,omitempty"`
@@ -101,27 +104,25 @@ func NewDefaultCheckpointStore() (*CheckpointStore, error) {
 	return NewCheckpointStore(dir), nil
 }
 
-func validateCheckpointKey(key string) error {
-	if len(key) != 64 {
-		return fmt.Errorf("invalid checkpoint key %q", key)
-	}
-	for i := 0; i < len(key); i++ {
-		c := key[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return fmt.Errorf("invalid checkpoint key %q", key)
-		}
-	}
-	return nil
-}
-
 func (s *CheckpointStore) Load(key string) (*Checkpoint, error) {
 	if s == nil {
 		return nil, nil
 	}
-	if err := validateCheckpointKey(key); err != nil {
+	if err := store.ValidateCheckpointKey(key); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(filepath.Join(s.dir, key+".json"))
+	path := filepath.Join(s.dir, key+".json")
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.ModTime().Before(time.Now().Add(-store.CheckpointTTL)) {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -139,6 +140,14 @@ func (s *CheckpointStore) Load(key string) (*Checkpoint, error) {
 }
 
 func (s *CheckpointStore) Save(cp *Checkpoint) error {
+	if s == nil || cp == nil {
+		return nil
+	}
+	release, err := store.AcquireCheckpoint(s.dir, cp.Key)
+	if err != nil {
+		return err
+	}
+	defer release()
 	return s.save(context.Background(), cp)
 }
 
@@ -146,7 +155,7 @@ func (s *CheckpointStore) save(ctx context.Context, cp *Checkpoint) error {
 	if s == nil || cp == nil {
 		return nil
 	}
-	if err := validateCheckpointKey(cp.Key); err != nil {
+	if err := store.ValidateCheckpointKey(cp.Key); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
@@ -183,18 +192,19 @@ func (s *CheckpointStore) Delete(key string) error {
 	if s == nil {
 		return nil
 	}
-	if err := validateCheckpointKey(key); err != nil {
+	release, err := store.AcquireCheckpoint(s.dir, key)
+	if err != nil {
 		return err
 	}
-	cp, _ := s.Load(key)
-	err := os.Remove(filepath.Join(s.dir, key+".json"))
-	if err == nil && cp != nil {
-		agent.DeleteResults(s.dir, key, cp.Outputs)
-	}
-	if errors.Is(err, os.ErrNotExist) {
+	defer release()
+	return store.DeleteCheckpointFiles(s.dir, key)
+}
+
+func (s *CheckpointStore) Prune(remove func(pr, head string, modified time.Time) bool) error {
+	if s == nil {
 		return nil
 	}
-	return err
+	return store.PruneCheckpoints(s.dir, remove)
 }
 
 func ComputeInputFingerprint(common CommonPrompts, opts Options) string {
@@ -206,6 +216,11 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options) string {
 }
 
 func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, snap *checklistSnapshot) string {
+	return checkpointFingerprint(common, opts, snap, false)
+}
+
+// The old layout is used only for an exact, one-way upgrade on a cache miss.
+func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSnapshot, legacy bool) string {
 	h := sha256.New()
 	writePart := func(val string) {
 		_, _ = fmt.Fprintf(h, "%d:", len(val))
@@ -213,7 +228,11 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, sna
 		_, _ = h.Write([]byte{'\n'})
 	}
 	// Version the identity separately from the persisted checkpoint layout.
-	writePart("v7")
+	if legacy {
+		writePart("v7")
+	} else {
+		writePart("v8")
+	}
 	writeToolContract(writePart)
 	if in := opts.Input; in != nil {
 		writePart("input")
@@ -238,9 +257,14 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, sna
 		writePart(in.Base)
 		writePart(in.Head)
 		writePart(in.MergeBase)
-		writePart(in.BaseTip)
-		writePart(in.BaseRef)
-		writePart(string(in.MergeStatus))
+		if legacy {
+			writePart(in.BaseTip)
+			writePart(in.BaseRef)
+			writePart(string(in.MergeStatus))
+		} else {
+			writePart(strconv.FormatBool(in.IsFrozen()))
+			writePart(strconv.FormatBool(in.Since != "" && in.IncrementalReason != ""))
+		}
 		writePart(in.Since)
 		if in.PR == nil {
 			writePart("no-pr")
@@ -256,8 +280,21 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, sna
 		writePart("no-input")
 	}
 	writePart(common.System)
-	writePart(common.Repository)
-	writePart(common.Change)
+	// A PR description, merge probe, discussion outage or model-dependent
+	// folding can change L1/L2 without changing the reviewed snapshot.
+	// Bind the templates and rules independently of the rendering budget.
+	if in := opts.Input; in != nil && !legacy {
+		writePart(template("context-repo.md"))
+		writePart(template("context-change.md"))
+		writePart(strconv.Itoa(len(in.Rules)))
+		for _, rule := range in.Rules {
+			writePart(rule.Path)
+			writePart(rule.Content)
+		}
+	} else {
+		writePart(common.Repository)
+		writePart(common.Change)
+	}
 	hints := common.changeHintsFor(opts.Input)
 	scaleBudget := opts.effectiveScaleBudget()
 	writePart(surveyTaskForOpts(common, opts, snap))
@@ -279,7 +316,9 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, sna
 	writePart(template("task-direction.md"))
 	writePart(template("format-findings.md"))
 	writePart(assessmentInstructions(opts.Language))
-	writePart(strconv.FormatBool(common.FullDiff))
+	if legacy {
+		writePart(strconv.FormatBool(common.FullDiff))
+	}
 	if opts.Experiments.Any() {
 		writePart("experiments")
 		writePart(strconv.FormatBool(opts.Experiments.ConservativeFilter))
@@ -361,16 +400,16 @@ func writeToolContract(write func(string)) {
 	}
 }
 
-func newCheckpointCoordinator(store *CheckpointStore, key, endpoint string, fresh bool) *checkpointCoordinator {
-	if store == nil {
+func newCheckpointCoordinator(s *CheckpointStore, key, endpoint string, fresh bool) *checkpointCoordinator {
+	if s == nil {
 		return nil
 	}
 	if fresh {
-		_ = store.Delete(key)
+		_ = store.DeleteCheckpointFiles(s.dir, key)
 	}
 	var cp Checkpoint
 	if !fresh {
-		if loaded, err := store.Load(key); err == nil && loaded != nil {
+		if loaded, err := s.Load(key); err == nil && loaded != nil {
 			cp = *loaded
 		}
 	}
@@ -387,7 +426,7 @@ func newCheckpointCoordinator(store *CheckpointStore, key, endpoint string, fres
 		cp.InProgressAgents = map[string]agent.TurnCheckpoint{}
 	}
 	return &checkpointCoordinator{
-		store:    store,
+		store:    s,
 		retained: cp.Outputs,
 		endpoint: strings.TrimSpace(endpoint),
 		cp:       cp,
@@ -466,34 +505,9 @@ func (c *checkpointCoordinator) clear() {
 	clear(c.cp.InProgressAgents)
 	key := c.cp.Key
 	c.mu.Unlock()
-	_ = c.store.Delete(key)
-}
-
-func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int, endpoint string) (*agent.TurnCheckpoint, func(agent.TurnCheckpoint)) {
-	if c == nil {
-		return nil, nil
+	if err := store.DeleteCheckpointFiles(c.store.dir, key); err != nil && c.logf != nil {
+		c.logf("delete checkpoint %s: %v", key, err)
 	}
-	c.mu.Lock()
-	var resume *agent.TurnCheckpoint
-	if existing, ok := c.cp.InProgressAgents[agentName]; ok && existing.ValidFor(strings.TrimSpace(endpoint), baseHistoryLen) {
-		copyCP := existing
-		copyCP.Messages = agent.CloneMessagesWithCacheMarks(existing.Messages, existing.CacheMarks)
-		resume = &copyCP
-	}
-	c.mu.Unlock()
-
-	onCheckpoint := func(next agent.TurnCheckpoint) {
-		c.mu.Lock()
-		if c.closed {
-			c.mu.Unlock()
-			return
-		}
-		c.cp.InProgressAgents[agentName] = next
-		seq := c.markDirtyLocked()
-		c.mu.Unlock()
-		c.persist(seq)
-	}
-	return resume, onCheckpoint
 }
 
 func (c *checkpointCoordinator) surveyState(common CommonPrompts, surveyTaskText string) (agent.Result, AgentReport, bool) {

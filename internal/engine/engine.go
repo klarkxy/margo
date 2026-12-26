@@ -315,6 +315,7 @@ type Engine struct {
 	book              *state.Book
 	watcher           Watcher
 	executor          Executor
+	checkpointGC      checkpointCleanup
 	publisher         Publisher
 	loadConfig        func() (store.Config, error)
 	pool              *review.WorkerPool

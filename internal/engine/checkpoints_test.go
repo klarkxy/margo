@@ -1,0 +1,103 @@
+package engine
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
+)
+
+type checkpointExecutor struct {
+	*fakeExecutor
+	store *review.CheckpointStore
+}
+
+func (x checkpointExecutor) checkpointStore() *review.CheckpointStore { return x.store }
+
+func seedPRCheckpoint(t *testing.T, dir, ch, pr, head string) string {
+	t.Helper()
+	key := strings.Repeat(ch, 64)
+	s := review.NewCheckpointStore(dir)
+	if err := s.Save(&review.Checkpoint{Key: key, Version: 1, PR: pr, Head: head, SurveyDone: true, SurveyText: strings.Repeat("data", 5000)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, key+".leftover.tmp"), []byte("unused"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func checkPRCheckpoint(t *testing.T, dir, key string, want bool) {
+	t.Helper()
+	for _, suffix := range []string{".json", ".leftover.tmp"} {
+		_, err := os.Stat(filepath.Join(dir, key+suffix))
+		if want && err != nil || !want && !os.IsNotExist(err) {
+			t.Errorf("%s%s present=%v: %v", key[:1], suffix, want, err)
+		}
+	}
+}
+
+func TestCheckpointCleanupOnObservedPushAndConfirmedClose(t *testing.T) {
+	h := newHarness(t)
+	defer h.cancel()
+	dir := t.TempDir()
+	e := h.engine
+	e.executor = &RunnerExecutor{Checkpoints: review.NewCheckpointStore(dir)}
+	key := state.NewPRKey("o", "r", 7)
+	old := seedPRCheckpoint(t, dir, "a", "O/R#7", "old")
+	current := seedPRCheckpoint(t, dir, "b", key.String(), "NEW")
+	other := seedPRCheckpoint(t, dir, "c", "o/other#7", "old")
+	legacy := seedPRCheckpoint(t, dir, "d", "", "")
+	active := seedPRCheckpoint(t, dir, "e", key.String(), "older")
+	release, err := store.AcquireCheckpoint(dir, active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.observeOpenPull(key, openPull(7, "me", "new"), time.Now())
+	e.bgWG.Wait()
+	checkPRCheckpoint(t, dir, old, false)
+	for _, k := range []string{active, current, other, legacy} {
+		checkPRCheckpoint(t, dir, k, true)
+	}
+	release()
+	if err := e.closePull(key); err != nil {
+		t.Fatal(err)
+	}
+	e.bgWG.Wait()
+	checkPRCheckpoint(t, dir, active, false)
+	checkPRCheckpoint(t, dir, current, false)
+	checkPRCheckpoint(t, dir, other, true)
+	checkPRCheckpoint(t, dir, legacy, true)
+}
+
+func TestCheckpointCleanupAfterDurablePartialDraft(t *testing.T) {
+	h := newHarness(t)
+	dir := t.TempDir()
+	h.engine.executor = checkpointExecutor{h.exec, review.NewCheckpointStore(dir)}
+	h.cfg.Watch.Debounce = "1ms"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "rev"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	a := h.awaitStarted()
+	one := seedPRCheckpoint(t, dir, "a", "o/r#1", "rev")
+	two := seedPRCheckpoint(t, dir, "b", "o/r#1", "rev")
+	other := seedPRCheckpoint(t, dir, "c", "o/r#2", "rev")
+	draft := draftFor("o", "r", 1, "rev")
+	draft.IncompleteDirections = []string{"2. concurrency"}
+	v := h.finishAndWait(a.ID, ExecResult{Model: "m", Draft: draft})
+	if v.DraftID == "" || v.Outcome != state.OutcomeSucceeded {
+		t.Fatalf("finish: %+v", v)
+	}
+	h.stop()
+	checkPRCheckpoint(t, dir, one, false)
+	checkPRCheckpoint(t, dir, two, false)
+	checkPRCheckpoint(t, dir, other, true)
+}
