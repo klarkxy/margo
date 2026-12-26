@@ -3,7 +3,6 @@ package state
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -13,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -24,7 +24,8 @@ type bookClaim struct {
 }
 
 type Book struct {
-	mu         sync.Mutex
+	writeMu    sync.Mutex
+	mu         sync.RWMutex
 	store      *Store
 	now        func() time.Time
 	docs       map[PRKey]*PRDoc
@@ -66,41 +67,153 @@ func OpenBook(s *Store, now func() time.Time) (*Book, error) {
 	return b, nil
 }
 
-func clonePRDoc(doc *PRDoc) *PRDoc {
-	raw, err := json.Marshal(doc)
-	if err != nil {
-		panic(err)
-	}
-	var out PRDoc
-	if err := json.Unmarshal(raw, &out); err != nil {
-		panic(err)
-	}
-	out.Key = doc.Key
-	return &out
-}
-
-func cloneDraft(d store.Draft) store.Draft {
-	raw, err := json.Marshal(d)
-	if err != nil {
-		panic(err)
-	}
-	var out store.Draft
-	if err := json.Unmarshal(raw, &out); err != nil {
-		panic(err)
-	}
-	out.Posting = d.Posting
-	return out
+func cloneFinding(f finding.Finding) finding.Finding {
+	return finding.CloneFinding(f)
 }
 
 func clonePRFinding(p store.PRFinding) store.PRFinding {
-	raw, err := json.Marshal(p)
-	if err != nil {
-		panic(err)
+	p.Finding = cloneFinding(p.Finding)
+	return p
+}
+
+func cloneFindingEntry(e FindingEntry) FindingEntry {
+	e.PRFinding = clonePRFinding(e.PRFinding)
+	if e.Recheck != nil {
+		rc := *e.Recheck
+		e.Recheck = &rc
 	}
-	var out store.PRFinding
-	if err := json.Unmarshal(raw, &out); err != nil {
-		panic(err)
+	return e
+}
+
+func clonePostRecord(r store.PostRecord) store.PostRecord {
+	r.ReplyIDs = maps.Clone(r.ReplyIDs)
+	r.RootCommentIDs = maps.Clone(r.RootCommentIDs)
+	r.ReviewIDs = slices.Clone(r.ReviewIDs)
+	r.Quarantined = slices.Clone(r.Quarantined)
+	r.Dropped = slices.Clone(r.Dropped)
+	r.Rechecks = slices.Clone(r.Rechecks)
+	r.RecheckCommentIDs = maps.Clone(r.RecheckCommentIDs)
+	return r
+}
+
+func clonePublishIntent(p store.PublishIntent) store.PublishIntent {
+	p.Dropped = slices.Clone(p.Dropped)
+	p.Rechecks = slices.Clone(p.Rechecks)
+	p.RecheckCommentIDs = maps.Clone(p.RecheckCommentIDs)
+	p.ResolutionCommentIDs = maps.Clone(p.ResolutionCommentIDs)
+	return p
+}
+
+func cloneReplyDraft(r *store.ReplyDraft) *store.ReplyDraft {
+	if r == nil {
+		return nil
 	}
+	cp := *r
+	cp.Triggers = slices.Clone(r.Triggers)
+	return &cp
+}
+
+func cloneDraft(d store.Draft) store.Draft {
+	d.ReplyDraftIDs = slices.Clone(d.ReplyDraftIDs)
+	d.Reply = cloneReplyDraft(d.Reply)
+	d.ReplyRequests = maps.Clone(d.ReplyRequests)
+	d.Assessment = finding.CloneAssessment(d.Assessment)
+	if d.Findings != nil {
+		findings := make([]finding.Finding, len(d.Findings))
+		for i := range d.Findings {
+			findings[i] = cloneFinding(d.Findings[i])
+		}
+		d.Findings = findings
+	}
+	d.Excluded = slices.Clone(d.Excluded)
+	d.IncompleteDirections = slices.Clone(d.IncompleteDirections)
+	d.Coverage = store.CloneCoverageSummary(d.Coverage)
+	d.Warnings = slices.Clone(d.Warnings)
+	if d.Posted != nil {
+		posted := clonePostRecord(*d.Posted)
+		d.Posted = &posted
+	}
+	if d.PublishIntent != nil {
+		intent := clonePublishIntent(*d.PublishIntent)
+		d.PublishIntent = &intent
+	}
+	d.RetryDrops = slices.Clone(d.RetryDrops)
+	d.Rechecks = slices.Clone(d.Rechecks)
+	d.PendingRechecks = slices.Clone(d.PendingRechecks)
+	d.Posting = false
+	d.InlineMinSeverity = ""
+	return d
+}
+
+func cloneAttemptEvent(ev AttemptEvent) AttemptEvent {
+	if ev.Params != nil {
+		p := *ev.Params
+		ev.Params = &p
+	}
+	ev.Stages = maps.Clone(ev.Stages)
+	if ev.Usage != nil {
+		u := *ev.Usage
+		ev.Usage = &u
+	}
+	if ev.Perf != nil {
+		p := *ev.Perf
+		ev.Perf = &p
+	}
+	if ev.Legacy != nil {
+		l := *ev.Legacy
+		l.PublishWarnings = slices.Clone(l.PublishWarnings)
+		ev.Legacy = &l
+	}
+	if ev.Publish != nil {
+		p := *ev.Publish
+		p.Warnings = slices.Clone(p.Warnings)
+		ev.Publish = &p
+	}
+	return ev
+}
+
+func cloneDrafts(src []store.Draft) []store.Draft {
+	if src == nil {
+		return nil
+	}
+	out := make([]store.Draft, len(src))
+	for i := range src {
+		out[i] = cloneDraft(src[i])
+	}
+	return out
+}
+
+func cloneFindingEntries(src []FindingEntry) []FindingEntry {
+	if src == nil {
+		return nil
+	}
+	out := make([]FindingEntry, len(src))
+	for i := range src {
+		out[i] = cloneFindingEntry(src[i])
+	}
+	return out
+}
+
+func clonePRDocMeta(doc *PRDoc) *PRDoc {
+	out := *doc
+	out.CoveredHeads = slices.Clone(doc.CoveredHeads)
+	if doc.Request != nil {
+		req := *doc.Request
+		out.Request = &req
+	}
+	if doc.PendingAttemptFinishes != nil {
+		out.PendingAttemptFinishes = make(map[string]AttemptEvent, len(doc.PendingAttemptFinishes))
+		for k, v := range doc.PendingAttemptFinishes {
+			out.PendingAttemptFinishes[k] = cloneAttemptEvent(v)
+		}
+	}
+	return &out
+}
+
+func clonePRDoc(doc *PRDoc) *PRDoc {
+	out := clonePRDocMeta(doc)
+	out.Drafts = cloneDrafts(doc.Drafts)
+	out.Findings = cloneFindingEntries(doc.Findings)
 	return out
 }
 
@@ -125,30 +238,81 @@ func newBookToken() (string, error) {
 }
 
 type bookTx struct {
-	book  *Book
-	docs  map[PRKey]*PRDoc
-	dirty map[PRKey]bool
+	book           *Book
+	docs           map[PRKey]*PRDoc
+	dirty          map[PRKey]bool
+	clonedDrafts   map[PRKey]bool
+	clonedFindings map[PRKey]bool
 }
 
 func (b *Book) tx() *bookTx {
 	return &bookTx{book: b, docs: map[PRKey]*PRDoc{}, dirty: map[PRKey]bool{}}
 }
 
-func (t *bookTx) doc(key PRKey) *PRDoc {
+// docMeta returns a mutable copy of PRDoc metadata while sharing unchanged
+// immutable Drafts and Findings slice headers. Callers must not mutate
+// Drafts or Findings through the returned pointer.
+func (t *bookTx) docMeta(key PRKey) *PRDoc {
 	if doc, ok := t.docs[key]; ok {
 		return doc
 	}
 	var doc *PRDoc
 	if orig, ok := t.book.docs[key]; ok {
-		doc = clonePRDoc(orig)
+		doc = clonePRDocMeta(orig)
 	} else {
 		doc = &PRDoc{Key: key, Repo: key.FullName(), Number: key.Number, Drafts: []store.Draft{}, Findings: []FindingEntry{}}
+		if t.clonedDrafts == nil {
+			t.clonedDrafts = map[PRKey]bool{}
+		}
+		if t.clonedFindings == nil {
+			t.clonedFindings = map[PRKey]bool{}
+		}
+		t.clonedDrafts[key] = true
+		t.clonedFindings[key] = true
 	}
 	t.docs[key] = doc
 	return doc
 }
 
+func (t *bookTx) docDrafts(key PRKey) *PRDoc {
+	doc := t.docMeta(key)
+	if !t.clonedDrafts[key] {
+		doc.Drafts = cloneDrafts(doc.Drafts)
+		if t.clonedDrafts == nil {
+			t.clonedDrafts = map[PRKey]bool{}
+		}
+		t.clonedDrafts[key] = true
+	}
+	return doc
+}
+
+func (t *bookTx) docFindings(key PRKey) *PRDoc {
+	doc := t.docMeta(key)
+	if !t.clonedFindings[key] {
+		doc.Findings = cloneFindingEntries(doc.Findings)
+		if t.clonedFindings == nil {
+			t.clonedFindings = map[PRKey]bool{}
+		}
+		t.clonedFindings[key] = true
+	}
+	return doc
+}
+
+func (t *bookTx) doc(key PRKey) *PRDoc {
+	t.docDrafts(key)
+	return t.docFindings(key)
+}
+
 func (t *bookTx) commit() error {
+	return t.commitWith(nil)
+}
+
+// commitWith persists all dirty PR documents while holding only b.writeMu,
+// then acquires b.mu.Lock() once to publish all saved documents and run apply
+// atomically. If a multi-PR batch fails mid-way, any PRs already persisted to
+// disk are still published to keep memory consistent with disk, apply is
+// skipped, and the save error is returned.
+func (t *bookTx) commitWith(apply func()) error {
 	keys := make([]PRKey, 0, len(t.docs))
 	for key := range t.docs {
 		if t.dirty[key] {
@@ -161,17 +325,37 @@ func (t *bookTx) commit() error {
 		}
 		return keys[i].Number < keys[j].Number
 	})
-	for _, key := range keys {
-		doc := t.docs[key]
-		if err := t.book.store.SavePR(*doc); err != nil {
-			return err
+	if len(keys) == 0 {
+		if apply != nil {
+			t.book.mu.Lock()
+			apply()
+			t.book.mu.Unlock()
 		}
-		saved := clonePRDoc(doc)
-		t.book.draftIndex.replaceDocument(t.book.docs[key], saved)
-		t.book.docs[key] = saved
-		t.book.version++
+		return nil
 	}
-	return nil
+	nSaved := 0
+	var saveErr error
+	for _, key := range keys {
+		if err := t.book.store.SavePR(*t.docs[key]); err != nil {
+			saveErr = err
+			break
+		}
+		nSaved++
+	}
+	if nSaved > 0 {
+		t.book.mu.Lock()
+		for _, key := range keys[:nSaved] {
+			doc := t.docs[key]
+			t.book.draftIndex.replaceDocument(t.book.docs[key], doc)
+			t.book.docs[key] = doc
+			t.book.version++
+		}
+		if saveErr == nil && apply != nil {
+			apply()
+		}
+		t.book.mu.Unlock()
+	}
+	return saveErr
 }
 
 func sortDocDrafts(doc *PRDoc) {
@@ -227,8 +411,8 @@ func (b *Book) LoadDraft(id string) (store.Draft, error) {
 	if err := validBookDraftID(id); err != nil {
 		return store.Draft{}, err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	_, doc, idx := b.findDraft(id)
 	if doc == nil {
 		return store.Draft{}, fmt.Errorf("%w: %s", store.ErrDraftNotFound, id)
@@ -239,8 +423,8 @@ func (b *Book) LoadDraft(id string) (store.Draft, error) {
 }
 
 func (b *Book) PRFindings(repo string, number int) ([]store.PRFinding, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	out := []store.PRFinding{}
 	doc, ok := b.docs[findingKey(repo, number)]
 	if !ok {
@@ -261,8 +445,8 @@ func (b *Book) HasTrackedPostedDraft(owner, repo string, number int) bool {
 }
 
 func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, bool, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	doc, ok := b.docs[NewPRKey(owner, repo, number)]
 	if !ok {
 		return store.Draft{}, false, nil
@@ -315,11 +499,22 @@ func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consume
 	if d == nil {
 		return fmt.Errorf("draft is nil")
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	saved := cloneDraft(*d)
-	staged := slices.Clone(replies)
-	if err := b.saveDraft(&saved, finish, consumed, unread, staged, rejected); err != nil {
+	var staged []store.Draft
+	if len(replies) > 0 {
+		staged = make([]store.Draft, len(replies))
+		for i := range replies {
+			staged[i] = cloneDraft(replies[i])
+		}
+	}
+	var finishCopy *AttemptEvent
+	if finish != nil {
+		fc := cloneAttemptEvent(*finish)
+		finishCopy = &fc
+	}
+	if err := b.saveDraft(&saved, finishCopy, consumed, unread, staged, rejected); err != nil {
 		return err
 	}
 	copy(replies, staged)
@@ -372,7 +567,7 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 		existing := existingDoc.Drafts[existingIdx]
 		d.Status = existing.Status
 		if existing.Posted != nil {
-			posted := *existing.Posted
+			posted := clonePostRecord(*existing.Posted)
 			d.Posted = &posted
 		} else {
 			d.Posted = nil
@@ -423,31 +618,29 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 		doc.stageAttemptFinish(*finish)
 	}
 	tx.dirty[key] = true
-	if err := tx.commit(); err != nil {
-		return err
-	}
-	b.ids[d.ID] = key
-	for _, r := range replies {
-		b.ids[r.ID] = key
-	}
-	return nil
+	return tx.commitWith(func() {
+		b.ids[d.ID] = key
+		for _, r := range replies {
+			b.ids[r.ID] = key
+		}
+	})
 }
 
 func (doc *PRDoc) stageAttemptFinish(finish AttemptEvent) {
 	if doc.PendingAttemptFinishes == nil {
 		doc.PendingAttemptFinishes = make(map[string]AttemptEvent)
 	}
-	doc.PendingAttemptFinishes[finish.ID] = finish
+	doc.PendingAttemptFinishes[finish.ID] = cloneAttemptEvent(finish)
 }
 
 // PendingAttemptFinishes returns draft and recheck completions awaiting journal acknowledgment.
 func (b *Book) PendingAttemptFinishes() []AttemptEvent {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	var events []AttemptEvent
 	for _, doc := range b.docs {
 		for _, event := range doc.PendingAttemptFinishes {
-			events = append(events, event)
+			events = append(events, cloneAttemptEvent(event))
 		}
 	}
 	sort.Slice(events, func(i, j int) bool {
@@ -460,8 +653,8 @@ func (b *Book) PendingAttemptFinishes() []AttemptEvent {
 }
 
 func (b *Book) AcknowledgeAttemptFinish(key PRKey, id string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	doc := b.docs[key]
 	if doc == nil {
 		return nil
@@ -470,7 +663,7 @@ func (b *Book) AcknowledgeAttemptFinish(key PRKey, id string) error {
 		return nil
 	}
 	tx := b.tx()
-	delete(tx.doc(key).PendingAttemptFinishes, id)
+	delete(tx.docMeta(key).PendingAttemptFinishes, id)
 	tx.dirty[key] = true
 	return tx.commit()
 }
@@ -483,8 +676,8 @@ func (b *Book) ClaimDraft(id string) (store.Draft, string, error) {
 	if err != nil {
 		return store.Draft{}, "", err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	nowMs := b.now().UnixMilli()
 	reclaimBefore := nowMs - bookPostingLease.Milliseconds()
 	_, doc, idx := b.findDraft(id)
@@ -497,8 +690,10 @@ func (b *Book) ClaimDraft(id string) (store.Draft, string, error) {
 		c, claimed := b.claims[id]
 		active := claimed && c.at >= reclaimBefore
 		if (draft.Status == store.DraftOpen || draft.PublishIntent != nil) && !active {
+			b.mu.Lock()
 			b.claims[id] = bookClaim{token: token, at: nowMs}
 			b.version++
+			b.mu.Unlock()
 			out := cloneDraft(draft)
 			out.Posting = true
 			return out, token, nil
@@ -524,11 +719,13 @@ func (b *Book) RenewClaim(id, token string) error {
 	if err := validBookDraftID(id); err != nil {
 		return err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	if c, ok := b.claims[id]; ok && c.token == token {
+		b.mu.Lock()
 		b.claims[id] = bookClaim{token: token, at: b.now().UnixMilli()}
 		b.version++
+		b.mu.Unlock()
 		return nil
 	}
 	if _, doc, _ := b.findDraft(id); doc == nil {
@@ -541,11 +738,13 @@ func (b *Book) ReleaseDraft(id, token string) error {
 	if err := validBookDraftID(id); err != nil {
 		return err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	if c, ok := b.claims[id]; ok && c.token == token {
+		b.mu.Lock()
 		delete(b.claims, id)
 		b.version++
+		b.mu.Unlock()
 	}
 	return nil
 }
@@ -554,8 +753,8 @@ func (b *Book) MarkDraftStale(id string) error {
 	if err := validBookDraftID(id); err != nil {
 		return err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	key, doc, idx := b.findDraft(id)
 	if doc == nil {
 		return fmt.Errorf("%w: %s", store.ErrDraftNotFound, id)
@@ -565,7 +764,7 @@ func (b *Book) MarkDraftStale(id string) error {
 		return nil
 	}
 	tx := b.tx()
-	clone := tx.doc(key)
+	clone := tx.docDrafts(key)
 	for i := range clone.Drafts {
 		if clone.Drafts[i].ID == id {
 			clone.Drafts[i].Status = store.DraftStale
@@ -576,8 +775,8 @@ func (b *Book) MarkDraftStale(id string) error {
 }
 
 func (b *Book) MarkPRDraftsStale(owner, repo string, number int) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	key := NewPRKey(owner, repo, number)
 	doc, ok := b.docs[key]
 	if !ok {
@@ -593,7 +792,7 @@ func (b *Book) MarkPRDraftsStale(owner, repo string, number int) error {
 		return nil
 	}
 	tx := b.tx()
-	clone := tx.doc(key)
+	clone := tx.docDrafts(key)
 	for i := range clone.Drafts {
 		if clone.Drafts[i].Status == store.DraftOpen && clone.Drafts[i].PublishIntent == nil {
 			clone.Drafts[i].Status = store.DraftStale
@@ -607,34 +806,33 @@ func (b *Book) MarkDraftPosted(id string, record store.PostRecord) error {
 	if err := validBookDraftID(id); err != nil {
 		return err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	key, doc, _ := b.findDraft(id)
 	if doc == nil {
 		return fmt.Errorf("%w: %s", store.ErrDraftNotFound, id)
 	}
 	tx := b.tx()
-	clone := tx.doc(key)
+	clone := tx.docDrafts(key)
 	for i := range clone.Drafts {
 		if clone.Drafts[i].ID == id {
-			clone.Drafts[i].Posted = &record
+			rec := clonePostRecord(record)
+			clone.Drafts[i].Posted = &rec
 			clone.Drafts[i].Status = store.DraftPosted
 		}
 	}
 	tx.dirty[key] = true
-	if err := tx.commit(); err != nil {
-		return err
-	}
-	delete(b.claims, id)
-	return nil
+	return tx.commitWith(func() {
+		delete(b.claims, id)
+	})
 }
 
 func (b *Book) DiscardDraft(id string) error {
 	if err := validBookDraftID(id); err != nil {
 		return err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	nowMs := b.now().UnixMilli()
 	key, doc, idx := b.findDraft(id)
 	if doc != nil {
@@ -642,18 +840,16 @@ func (b *Book) DiscardDraft(id string) error {
 		claimActive := b.claimActive(id, nowMs)
 		if (draft.Status == store.DraftOpen || draft.Status == store.DraftStale) && !claimActive && draft.PublishIntent == nil {
 			tx := b.tx()
-			clone := tx.doc(key)
+			clone := tx.docDrafts(key)
 			for i := range clone.Drafts {
 				if clone.Drafts[i].ID == id {
 					clone.Drafts[i].Status = store.DraftDiscarded
 				}
 			}
 			tx.dirty[key] = true
-			if err := tx.commit(); err != nil {
-				return err
-			}
-			delete(b.claims, id)
-			return nil
+			return tx.commitWith(func() {
+				delete(b.claims, id)
+			})
 		}
 	}
 	if doc == nil {
@@ -693,8 +889,8 @@ func (b *Book) BeginPublish(id, token string, intent store.PublishIntent) (store
 	if intent.StartedAt.IsZero() {
 		intent.StartedAt = b.now().UTC()
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	key, draft, err := b.claimedBookDraft(id, token)
 	if err != nil {
 		return store.PublishIntent{}, err
@@ -720,10 +916,10 @@ func (b *Book) BeginPublish(id, token string, intent store.PublishIntent) (store
 		return store.PublishIntent{}, &store.PublishPendingError{DraftID: pendingID, Cause: errors.New("reconcile before publishing this head again")}
 	}
 	tx := b.tx()
-	clone := tx.doc(key)
+	clone := tx.docDrafts(key)
 	for i := range clone.Drafts {
 		if clone.Drafts[i].ID == id {
-			intentCopy := intent
+			intentCopy := clonePublishIntent(intent)
 			clone.Drafts[i].PublishIntent = &intentCopy
 		}
 	}
@@ -731,12 +927,12 @@ func (b *Book) BeginPublish(id, token string, intent store.PublishIntent) (store
 	if err := tx.commit(); err != nil {
 		return store.PublishIntent{}, err
 	}
-	return intent, nil
+	return clonePublishIntent(intent), nil
 }
 
 func (b *Book) updateUnconfirmedPublish(id, token, publishID string, fn func(draft *store.Draft)) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	key, doc, idx := b.findDraft(id)
 	mismatch := true
 	if doc != nil {
@@ -749,7 +945,7 @@ func (b *Book) updateUnconfirmedPublish(id, token, publishID string, fn func(dra
 		return fmt.Errorf("unconfirmed publish intent is not held: %s", id)
 	}
 	tx := b.tx()
-	clone := tx.doc(key)
+	clone := tx.docDrafts(key)
 	for i := range clone.Drafts {
 		if clone.Drafts[i].ID == id {
 			fn(&clone.Drafts[i])
@@ -796,6 +992,7 @@ func tupleLessEqual(aU, aR, bU, bR int64) bool {
 }
 
 func upsertFindingEntry(doc *PRDoc, entry store.PRFinding, updatedAtMs, reviewID int64) {
+	entry = clonePRFinding(entry)
 	entry.Repo = strings.ToLower(entry.Repo)
 	for i := range doc.Findings {
 		row := &doc.Findings[i]
@@ -853,8 +1050,8 @@ func setFindingStatus(doc *PRDoc, findingID, status, head string, updatedAtMs, r
 }
 
 func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries []store.PRFinding, keepIntent bool) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	key, draft, err := b.claimedBookDraft(id, token)
 	if err != nil {
 		return err
@@ -886,9 +1083,7 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 				setFindingStatus(clone, recheck.ID, recheck.Status, work.HeadSHA, publishedAt, record.ReviewID)
 			}
 		}
-		rec := record
-		rec.ReviewIDs = slices.Clone(record.ReviewIDs)
-		rec.Quarantined = slices.Clone(record.Quarantined)
+		rec := clonePostRecord(record)
 		work.Posted = &rec
 		if work.Reply != nil {
 			work.Reply.AutoPending = false
@@ -962,8 +1157,8 @@ func repairBookComment(doc *PRDoc, draftID string, entry store.PRFinding) error 
 }
 
 func (b *Book) SavePublishEffects(id, token, publishID string, labelsSynced bool, pendingReplies map[string]int64, replies map[int64]int64, complete bool) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	key, draft, err := b.claimedBookDraft(id, token)
 	if err != nil {
 		return err
@@ -972,7 +1167,7 @@ func (b *Book) SavePublishEffects(id, token, publishID string, labelsSynced bool
 		return fmt.Errorf("publish intent does not match saved receipt: %s", id)
 	}
 	tx := b.tx()
-	clone := tx.doc(key)
+	clone := tx.docDrafts(key)
 	for i := range clone.Drafts {
 		if clone.Drafts[i].ID == id {
 			work := &clone.Drafts[i]
@@ -1004,13 +1199,13 @@ func (b *Book) UpsertPRFindings(entries []store.PRFinding) error {
 		}
 		keys[i] = key
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	updatedAtMs := b.now().UnixMilli()
 	tx := b.tx()
 	for i, entry := range entries {
 		key := keys[i]
-		doc := tx.doc(key)
+		doc := tx.docFindings(key)
 		upsertFindingEntry(doc, entry, updatedAtMs, 0)
 		tx.dirty[key] = true
 	}
@@ -1021,8 +1216,8 @@ func (b *Book) UpsertPRFindings(entries []store.PRFinding) error {
 }
 
 func (b *Book) SetPRFindingStatus(repo string, number int, findingID, status, head string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	key := findingKey(repo, number)
 	doc, ok := b.docs[key]
 	if !ok {
@@ -1038,7 +1233,7 @@ func (b *Book) SetPRFindingStatus(repo string, number int, findingID, status, he
 		return nil
 	}
 	tx := b.tx()
-	clone := tx.doc(key)
+	clone := tx.docFindings(key)
 	setFindingStatus(clone, findingID, status, head, b.now().UnixMilli(), 0)
 	tx.dirty[key] = true
 	return tx.commit()
@@ -1082,8 +1277,8 @@ func summarizeDraftPage(rows []draftPageRow) []store.DraftSummary {
 }
 
 func (b *Book) DraftsVersion() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	nowMs := b.now().UnixMilli()
 	activeCount := 0
 	for id := range b.claims {
@@ -1095,8 +1290,8 @@ func (b *Book) DraftsVersion() string {
 }
 
 func (b *Book) Request(k PRKey) *Request {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	doc, ok := b.docs[k]
 	if !ok || doc.Request == nil {
 		return nil
@@ -1109,10 +1304,10 @@ func (b *Book) SetRequest(k PRKey, r Request) error {
 	if err := ValidatePRKey(k); err != nil {
 		return err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	t := b.tx()
-	doc := t.doc(k)
+	doc := t.docMeta(k)
 	req := r
 	doc.Request = &req
 	doc.CanceledHead = ""
@@ -1121,8 +1316,8 @@ func (b *Book) SetRequest(k PRKey, r Request) error {
 }
 
 func (b *Book) CanceledHead(k PRKey) string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	if doc, ok := b.docs[k]; ok {
 		return doc.CanceledHead
 	}
@@ -1136,10 +1331,10 @@ func (b *Book) CancelRequest(k PRKey, head string) error {
 	if err := ValidatePRKey(k); err != nil {
 		return err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	t := b.tx()
-	doc := t.doc(k)
+	doc := t.docMeta(k)
 	doc.Request = nil
 	doc.CanceledHead = head
 	t.dirty[k] = true
@@ -1147,28 +1342,28 @@ func (b *Book) CancelRequest(k PRKey, head string) error {
 }
 
 func (b *Book) ClearRequest(k PRKey) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	existing, ok := b.docs[k]
 	if !ok || existing.Request == nil {
 		return nil
 	}
 	t := b.tx()
-	doc := t.doc(k)
+	doc := t.docMeta(k)
 	doc.Request = nil
 	t.dirty[k] = true
 	return t.commit()
 }
 
 func (b *Book) SetTracked(k PRKey) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	existing, ok := b.docs[k]
 	if !ok || existing.Tracked {
 		return nil
 	}
 	t := b.tx()
-	doc := t.doc(k)
+	doc := t.docMeta(k)
 	doc.Tracked = true
 	t.dirty[k] = true
 	return t.commit()
@@ -1181,13 +1376,13 @@ func (b *Book) RecordCoveredHead(k PRKey, head string) error {
 	if head == "" {
 		return nil
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	if existing, ok := b.docs[k]; ok && existing.Tracked && slices.Contains(existing.CoveredHeads, head) {
 		return nil
 	}
 	t := b.tx()
-	doc := t.doc(k)
+	doc := t.docMeta(k)
 	doc.Tracked = true
 	if !slices.Contains(doc.CoveredHeads, head) {
 		doc.CoveredHeads = append(doc.CoveredHeads, head)
@@ -1200,8 +1395,8 @@ func (b *Book) RecordCoveredHead(k PRKey, head string) error {
 }
 
 func (b *Book) CoveredHeads(k PRKey) map[string]bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	covered := map[string]bool{}
 	doc, ok := b.docs[k]
 	if !ok {
@@ -1216,8 +1411,8 @@ func (b *Book) CoveredHeads(k PRKey) map[string]bool {
 }
 
 func (b *Book) Facts(k PRKey) (tracked, hasPostedDraft bool, reviewedHeads map[string]bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	reviewedHeads = map[string]bool{}
 	doc, ok := b.docs[k]
 	if !ok {
@@ -1239,8 +1434,8 @@ func (b *Book) Facts(k PRKey) (tracked, hasPostedDraft bool, reviewedHeads map[s
 }
 
 func (b *Book) Keys() []PRKey {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	keys := make([]PRKey, 0, len(b.docs))
 	for k := range b.docs {
 		keys = append(keys, k)
@@ -1255,8 +1450,8 @@ func (b *Book) Keys() []PRKey {
 }
 
 func (b *Book) PendingIntents() []string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	var ids []string
 	for _, doc := range b.docs {
 		for _, d := range doc.Drafts {
@@ -1281,8 +1476,8 @@ func (b *Book) HasPendingDraft(k PRKey) bool {
 }
 
 func (b *Book) hasMatchingDraft(k PRKey, matches func(*store.Draft) bool) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	doc, ok := b.docs[k]
 	if !ok {
 		return false
@@ -1297,8 +1492,8 @@ func (b *Book) hasMatchingDraft(k PRKey, matches func(*store.Draft) bool) bool {
 
 // PendingAutoReplies omits uncertain writes: only intent reconciliation owns those.
 func (b *Book) PendingAutoReplies(parent string) []store.Draft {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	var out []store.Draft
 	collect := func(doc *PRDoc) {
 		for _, d := range doc.Drafts {
@@ -1321,8 +1516,8 @@ func (b *Book) PendingAutoReplies(parent string) []store.Draft {
 }
 
 func (b *Book) RecordAutoReply(id string, p Publication) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	k, doc, i := b.findDraft(id)
 	if doc == nil {
 		return store.ErrDraftNotFound
@@ -1332,7 +1527,7 @@ func (b *Book) RecordAutoReply(id string, p Publication) error {
 		return nil
 	}
 	tx := b.tx()
-	r := tx.doc(k).Drafts[i].Reply
+	r := tx.docDrafts(k).Drafts[i].Reply
 	r.AutoPending = p.Status == "deferred"
 	r.RetryAt = p.RetryAt
 	r.LocalReason = p.Reason

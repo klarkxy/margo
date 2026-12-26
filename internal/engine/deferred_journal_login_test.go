@@ -43,7 +43,7 @@ func TestDeferredAutoPostResumesUsingTheJournaledLogin(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("a deferred publication without an account field did not use the journaled login")
 	}
-	h.barrier()
+	h.waitPubsIdle()
 	v, _ := h.engine.Attempt(id)
 	if v.Publish == nil || v.Publish.Status != "posted" {
 		t.Fatalf("publication after restart = %+v, want posted", v.Publish)

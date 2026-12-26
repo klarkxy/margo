@@ -276,8 +276,9 @@ type ScanReport struct {
 }
 
 type Store struct {
-	dir string
-	mu  sync.Mutex
+	dir      string
+	mu       sync.Mutex
+	onSavePR func() // optional test hook invoked inside SavePR while holding mu
 }
 
 // ReadPRFacts reads tracked and posted top-level draft facts for one PR directly
@@ -465,6 +466,9 @@ func (s *Store) SavePR(doc PRDoc) error {
 	data = append(data, '\n')
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.onSavePR != nil {
+		s.onSavePR()
+	}
 	dir := filepath.Join(s.dir, "prs")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

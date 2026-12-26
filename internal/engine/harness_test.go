@@ -484,6 +484,24 @@ func (h *harness) barrier() {
 	}
 }
 
+func (h *harness) waitPubsIdle() {
+	h.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		idle, err := callActor(h.engine, h.ctx, func() (bool, error) {
+			return h.engine.inFlightPubs == 0, nil
+		})
+		if err != nil {
+			h.t.Fatalf("waitPubsIdle: %v", err)
+		}
+		if idle {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.t.Fatal("in-flight publications did not settle")
+}
+
 func (h *harness) releasePoll() {
 	h.t.Helper()
 	select {

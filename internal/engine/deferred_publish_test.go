@@ -107,7 +107,7 @@ func TestDeferredAutoPostPublishesOnceAfterHoldClears(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("deferred draft was never auto-posted after the hold cleared")
 	}
-	h.barrier()
+	h.waitPubsIdle()
 	v := h.waitFinish(id)
 	if v.Publish == nil || v.Publish.Status != "posted" || v.Publish.ReviewID != 42 {
 		t.Fatalf("publication after retry = %+v, want posted", v.Publish)

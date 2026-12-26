@@ -159,6 +159,16 @@ type Finding struct {
 	sourceGroup  int
 }
 
+// CloneFinding returns a deep copy of f with transient unexported deduplication
+// fields cleared, matching the persisted JSON representation.
+func CloneFinding(f Finding) Finding {
+	f.Evidence = slices.Clone(f.Evidence)
+	f.rawStartLine = 0
+	f.mergedCodes = nil
+	f.sourceGroup = 0
+	return f
+}
+
 type Candidate struct {
 	ID           string   `json:"id"`
 	Kind         Kind     `json:"kind"`

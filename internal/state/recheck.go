@@ -249,20 +249,14 @@ func (doc *PRDoc) recheckIndex(key RecheckKey) int {
 }
 
 func (b *Book) RecheckTarget(k PRKey, key RecheckKey) (FindingEntry, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	doc := b.docs[k]
 	i := doc.recheckIndex(key)
 	if i < 0 {
 		return FindingEntry{}, false
 	}
-	row := doc.Findings[i]
-	row.PRFinding = clonePRFinding(row.PRFinding)
-	if row.Recheck != nil {
-		copy := *row.Recheck
-		row.Recheck = &copy
-	}
-	return row, true
+	return cloneFindingEntry(doc.Findings[i]), true
 }
 
 func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result finding.Recheck, finish AttemptEvent, included ...RecheckKey) (bool, error) {
@@ -270,8 +264,8 @@ func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result
 }
 
 func (b *Book) ApplyRecheckWithReplies(k PRKey, key RecheckKey, before FindingEntry, result finding.Recheck, finish AttemptEvent, replies []store.Draft, included ...RecheckKey) (bool, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	doc := b.docs[k]
 	i := doc.recheckIndex(key)
 	if i < 0 || !reflect.DeepEqual(doc.Findings[i], before) {
@@ -303,7 +297,13 @@ func (b *Book) ApplyRecheckWithReplies(k PRKey, key RecheckKey, before FindingEn
 	}
 	tx := b.tx()
 	doc = tx.doc(k)
-	staged := slices.Clone(replies)
+	var staged []store.Draft
+	if len(replies) > 0 {
+		staged = make([]store.Draft, len(replies))
+		for j := range replies {
+			staged[j] = cloneDraft(replies[j])
+		}
+	}
 	if err := b.stageReplies(doc, finish.Head, staged, []RecheckKey{key, also}); err != nil {
 		return false, err
 	}
@@ -332,11 +332,12 @@ func (b *Book) ApplyRecheckWithReplies(k PRKey, key RecheckKey, before FindingEn
 	}
 	doc.stageAttemptFinish(finish)
 	tx.dirty[k] = true
-	if err := tx.commit(); err != nil {
+	if err := tx.commitWith(func() {
+		for _, r := range staged {
+			b.ids[r.ID] = k
+		}
+	}); err != nil {
 		return false, err
-	}
-	for _, r := range staged {
-		b.ids[r.ID] = k
 	}
 	copy(replies, staged)
 	return true, nil
@@ -425,8 +426,8 @@ func (doc *PRDoc) linkReplies(d *store.Draft, replies []store.Draft) {
 }
 
 func (b *Book) RecheckResult(k PRKey, key RecheckKey) (finding.Recheck, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	key.UpdatedAt = key.UpdatedAt.UTC()
 	if doc := b.docs[k]; doc != nil {
 		for _, row := range doc.Findings {
@@ -443,14 +444,14 @@ func (b *Book) RecheckResult(k PRKey, key RecheckKey) (finding.Recheck, bool) {
 }
 
 func (b *Book) CancelRecheck(k PRKey, key RecheckKey) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 	i := b.docs[k].recheckIndex(key)
 	if i < 0 {
 		return nil
 	}
 	tx := b.tx()
-	doc := tx.doc(k)
+	doc := tx.docFindings(k)
 	if r := doc.Findings[i].Recheck; r != nil && r.Handoff.DraftID != "" {
 		// Invalidate the canceled attempt's snapshot while the draft waits for a retry.
 		r.Handoff.Generation++
