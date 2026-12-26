@@ -272,6 +272,14 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		if _, full := directionHistory(opts, common, restored, 7, plan.cache); !full {
 			t.Fatal("recomputed layout from serialized argument length")
 		}
+		// The measured planner prompt fits, but the current transcript
+		// estimate is over 45% of the smaller window.
+		opts.ContextWindow = 128_000
+		restored.Messages[1].Parts[0].ToolUse.Args = json.RawMessage(`{"escaped":"` + strings.Repeat("\\u003e", 8_000) + `"}`)
+		if _, full := directionHistory(opts, common, restored, 7, plan.cache); full {
+			t.Fatal("restored layout bypassed current per-worker transcript limit")
+		}
+		restored.Messages[1].Parts[0].ToolUse.Args = json.RawMessage(`{}`)
 		opts.ContextWindow = 96_000
 		if _, full := directionHistory(opts, common, restored, 7, plan.cache); full {
 			t.Fatal("restored history exceeded the new window share")

@@ -135,11 +135,11 @@ func directionHistory(opts Options, common CommonPrompts, survey agent.Result, w
 	// window and transcript limits, including the observed input size.
 	if planner.warm && planner.verifiedInput > 0 && agent.EffortScopedCache(home.Client, home.Model) {
 		fits := planner.verifiedInput <= min(handoffSlimSurveyTokens, home.ContextWindow*45/100)
-		if !fits {
+		if !fits || shouldSlimSurveyHistory(opts, survey, home, 1, true) {
 			verbatim = false
 		} else if planner.restoredFull != nil {
 			verbatim = *planner.restoredFull
-		} else if !verbatim && !shouldSlimSurveyHistory(opts, survey, home, 1, true) {
+		} else if !verbatim {
 			verbatim = worthKeepingSurvey(survey.Messages, historyFor(home))
 		}
 	}
