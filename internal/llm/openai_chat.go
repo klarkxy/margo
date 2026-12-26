@@ -509,6 +509,7 @@ func (s *chatToolStream) delta(index int, id, name, args string, yield func(Even
 		return false
 	}
 	if !c.started {
+		newIdentity := c.start.ID == "" && id != "" || c.start.Name == "" && name != ""
 		if c.start.ID == "" {
 			c.start.ID = id
 		}
@@ -520,7 +521,7 @@ func (s *chatToolStream) delta(index int, id, name, args string, yield func(Even
 		}
 		if !c.started {
 			c.pending.WriteString(args)
-			return true
+			return !newIdentity && args == "" || yield(Event{Kind: eventBufferedOutput}, nil)
 		}
 	}
 	return args == "" || yield(Event{Kind: EventToolCallArgsDelta, ToolCall: &ToolCallDelta{Index: index, Args: args}}, nil)

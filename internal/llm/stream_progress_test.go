@@ -9,6 +9,93 @@ import (
 	"time"
 )
 
+func TestProgressBeforeToolIdentityAndRedactedReasoning(t *testing.T) {
+	for _, tc := range []struct {
+		protocol, first, rest string
+	}{
+		{ProtocolOpenAIChat,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read"}}]},"finish_reason":"tool_calls"}]}` + "\n\ndata: [DONE]"},
+		{ProtocolOpenAIResponses,
+			`{"type":"response.function_call_arguments.delta","item_id":"a","delta":"{}"}`,
+			`{"type":"response.output_item.added","item":{"type":"function_call","id":"a","call_id":"c","name":"read"}}` +
+				"\n\ndata: " + `{"type":"response.completed","response":{}}`},
+		{ProtocolAnthropic,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}`,
+			`{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, w := io.Pipe()
+				go func() {
+					defer w.Close()
+					for _, frame := range []string{tc.first, tc.rest} {
+						time.Sleep(40 * time.Second)
+						if _, err := io.WriteString(w, "data: "+frame+"\n\n"); err != nil {
+							return
+						}
+					}
+				}()
+				client := timeoutTestClient(tc.protocol, func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: r}, nil
+				})
+				start := time.Now()
+				var done, started, data bool
+				for ev, err := range client.Stream(t.Context(), Request{Model: "m"}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					switch ev.Kind {
+					case EventToolCallStart:
+						started = true
+					case EventToolCallArgsDelta:
+						if !started || data || ev.ToolCall.Args != "{}" {
+							t.Fatal("misordered or duplicated buffered arguments")
+						}
+						data = true
+					case EventReasoningDelta:
+						data = len(ev.Reasoning.Raw) > 0
+					case EventDone:
+						done = true
+					case EventToolCallEnd:
+					default:
+						t.Fatalf("unexpected event kind %d", ev.Kind)
+					}
+				}
+				if !done || !data || time.Since(start) != 80*time.Second {
+					t.Fatalf("done=%v data=%v elapsed=%s", done, data, time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+func TestRepeatedReasoningSnapshotsDoNotExtendOutputDeadline(t *testing.T) {
+	for _, block := range []ReasoningBlock{
+		{Complete: true, Text: "thought", Signature: "sig"},
+		{Complete: true, EncryptedContent: "opaque"},
+		{Complete: true, Protocol: ProtocolAnthropic, Raw: []byte(`{"type":"redacted_thinking","data":"opaque"}`)},
+	} {
+		seen := make(map[int]reasoningSnapshot)
+		frame := Event{Kind: EventReasoningDelta, Reasoning: &block}
+		if !streamProgress(frame, seen) || streamProgress(frame, seen) {
+			t.Fatal("only the first snapshot should count as progress")
+		}
+		block.Index++
+		if !streamProgress(frame, seen) {
+			t.Fatal("a different block is new progress")
+		}
+		block.Index--
+		if streamProgress(frame, seen) {
+			t.Fatal("interleaving allowed a repeated snapshot")
+		}
+		block.Text += "extra"
+		if !streamProgress(frame, seen) {
+			t.Fatal("snapshot changed")
+		}
+	}
+}
+
 func TestOutputIdleDeadlineTracksOnlyGeneration(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

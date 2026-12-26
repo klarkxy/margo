@@ -189,7 +189,7 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 	case EventToolCallArgsDelta:
 		if c.callID == "" {
 			c.pending.WriteString(args)
-			return true
+			return args == "" || yield(Event{Kind: eventBufferedOutput}, nil)
 		}
 	case EventToolCallEnd:
 		if c.callID == "" || callID != "" && callID != c.callID {

@@ -13,6 +13,61 @@ import (
 
 type trickleStreamer struct{ calls int }
 
+func TestSlowRepeatedDropsOpenBreakerWithoutReplayingJob(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			idle := func(yield func(llm.Event, error) bool) {
+				time.Sleep(time.Minute)
+				yield(llm.Event{}, &llm.StreamIdleError{Idle: time.Minute})
+			}
+			first := idle
+			if mixed {
+				first = func(yield func(llm.Event, error) bool) {
+					yield(llm.Event{}, &llm.HTTPError{StatusCode: 503})
+				}
+			}
+			s := &retrySequenceStreamer{attempts: []func(func(llm.Event, error) bool){first, idle}}
+			res, err := Run(t.Context(), s, RunConfig{Model: "m", IdleTimeout: time.Minute}, []llm.Part{{Text: "review"}})
+			var breaker *llm.StreamBreakerError
+			if s.calls != 2 || !llm.IsFailoverEligibleError(err) || llm.IsTransientError(err) != mixed ||
+				errors.As(err, &breaker) == mixed || !mixed && (breaker.Drops != 2 || res.Stats.StreamDrops != 2) {
+				t.Fatalf("mixed=%v calls=%d drops=%d err=%v", mixed, s.calls, res.Stats.StreamDrops, err)
+			}
+		})
+	}
+}
+
+func TestLateSuccessfulReplyStillChargesUsage(t *testing.T) {
+	for _, parentFirst := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
+			want := error(errModelTurnLimit)
+			if parentFirst {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Minute)
+				defer cancel()
+				want = context.DeadlineExceeded
+			}
+			stream := &retrySequenceStreamer{attempts: []func(func(llm.Event, error) bool){
+				func(yield func(llm.Event, error) bool) {
+					time.Sleep(maxModelTurn + time.Second)
+					for _, ev := range textEvents("late answer", "stop") {
+						if !yield(ev, nil) {
+							return
+						}
+					}
+				},
+			}}
+			var billed llm.Usage
+			reply, usage, err := callWithRetries(ctx, stream, llm.Request{}, streamOptions{failedUsage: func(u llm.Usage) { billed.Add(u) }})
+			if !errors.Is(err, want) || stream.calls != 1 || assistantText(reply.message) != "" || billed != usage ||
+				usage != (llm.Usage{UncachedInput: 10, Output: 2}) {
+				t.Fatalf("calls=%d reply=%+v billed=%+v usage=%+v err=%v", stream.calls, reply, billed, usage, err)
+			}
+		})
+	}
+}
+
 func TestReasoningOnlyGatewayErrorReplaysWithoutChangingHistory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		streamer := &scriptedDropStreamer{handlers: []func(int, llm.Request, func(llm.Event, error) bool){
