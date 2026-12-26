@@ -197,20 +197,26 @@ func verifyMagpieIdentityWithTimeout(ctx context.Context, baseURL, expectedInsta
 		status := newProviderHTTPError(resp.StatusCode, resp.Header, time.Now(), "", "")
 		return fmt.Errorf("verify local magpie identity: %w", status)
 	}
-	var hello struct {
-		Name       string `json:"name"`
-		InstanceID string `json:"instance_id"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&hello); err != nil {
+	// Separate transport truncation from a fully delivered but invalid
+	// identity document. A JSON decoder can report unexpected EOF for both.
+	const maxHello = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHello+1))
+	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if errors.Is(err, context.DeadlineExceeded) || probeCtx.Err() == context.DeadlineExceeded {
 			return &TransportError{Err: magpieProbeTimeoutError{timeout: timeout}}
 		}
-		return &MagpieIdentityError{Err: errors.New("endpoint is not a trusted magpie gateway")}
+		if isTransientTransportError(err) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return &TransportError{Err: fmt.Errorf("verify local magpie identity: %w", err)}
+		}
 	}
-	if hello.Name != "magpie" {
+	var hello struct {
+		Name       string `json:"name"`
+		InstanceID string `json:"instance_id"`
+	}
+	if err != nil || len(body) > maxHello || json.Unmarshal(body, &hello) != nil || hello.Name != "magpie" {
 		return &MagpieIdentityError{Err: errors.New("endpoint is not a trusted magpie gateway")}
 	}
 	actual := strings.TrimSpace(hello.InstanceID)

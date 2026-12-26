@@ -115,6 +115,18 @@ func EndpointFailures(err error, home string) map[string]error {
 	return EndpointFailuresWithLimits(err, home, nil)
 }
 
+// FailoverEndpoints excludes task-only failures from pool member selection.
+// Keep those errors in the original review result for retry policy and attribution.
+func (r Result) FailoverEndpoints(err error) map[string]error {
+	failures := EndpointFailuresWithLimits(err, r.Model, r.EndpointLimits())
+	for name, cause := range failures {
+		if !providerFailure(cause) {
+			delete(failures, name)
+		}
+	}
+	return failures
+}
+
 // EndpointFailuresWithLimits groups all causes before touching a breaker.
 // The same rejection may appear in both a worker report and the final error.
 func EndpointFailuresWithLimits(err error, home string, limits map[string]error) map[string]error {

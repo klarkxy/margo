@@ -32,6 +32,8 @@ type batchReviewServer struct {
 	failListComments   bool
 	loseReviewResponse bool
 	hiddenPrimaryReads int
+	reviewLookupStatus int
+	reviewLookups      int
 	addedLabels        []string
 	quarantineLine     int
 	reviewAttempts     int
@@ -199,6 +201,17 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 			s.mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/101":
+			s.mu.Lock()
+			s.reviewLookups++
+			status := s.reviewLookupStatus
+			s.mu.Unlock()
+			if status != http.StatusOK {
+				http.Error(w, "unavailable", status)
+				return
+			}
+			// A detail lookup alone must not authorize deletion.
+			_, _ = fmt.Fprint(w, `{"id":101,"state":"PENDING"}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
 			s.mu.Lock()
 			reviews := append([]storedReview(nil), s.reviews...)
@@ -788,7 +801,7 @@ func TestPostPartsPreflightReviewNotSentPreservesPendingIntent(t *testing.T) {
 }
 
 func TestReconcileConfirmedPrimaryCleansOnlyItsPendingReviews(t *testing.T) {
-	for _, mode := range []string{"first read", "second read", "delete failure", "changed before retry"} {
+	for _, mode := range []string{"first read", "second read", "delete failure", "changed before retry", "temporarily hidden", "lookup denied", "already deleted"} {
 		t.Run(mode, func(t *testing.T) {
 			head := strings.Repeat("a", 40)
 			ts := newBatchReviewServer(t, head)
@@ -832,12 +845,15 @@ func TestReconcileConfirmedPrimaryCleansOnlyItsPendingReviews(t *testing.T) {
 			if mode != "first read" {
 				ts.hiddenPrimaryReads = 1
 			}
-			retry := mode == "delete failure" || mode == "changed before retry"
+			lookup := map[string]int{"temporarily hidden": http.StatusOK, "lookup denied": http.StatusForbidden, "already deleted": http.StatusNotFound}[mode]
+			retry := mode == "delete failure" || mode == "changed before retry" || lookup != 0
 			if retry {
 				ts.failDeleteID = 101
 			}
 			deps := Deps{Ledger: db, GitHub: &gh.Client{BaseURL: ts.server.URL, HTTP: ts.server.Client(), Token: "test"}}
-			deps.Config.Labels = store.LabelsConfig{Approved: "approved"}
+			if lookup == 0 {
+				deps.Config.Labels = store.LabelsConfig{Approved: "approved"}
+			}
 			result, err := Reconcile(t.Context(), deps, d.ID, intent.ID)
 			wantDeletes := []int64{100, 101}
 			if retry {
@@ -857,7 +873,13 @@ func TestReconcileConfirmedPrimaryCleansOnlyItsPendingReviews(t *testing.T) {
 				// The primary becomes temporarily invisible again. Neither
 				// submitted review may be deleted or posted a second time.
 				ts.reviews = slices.DeleteFunc(ts.reviews, func(r storedReview) bool { return r.ID == 99 || (r.State == "PENDING" && r.ID == 98) })
-				if mode == "changed before retry" {
+				if lookup != 0 {
+					ts.hiddenPrimaryReads = 1
+					ts.reviewLookupStatus = lookup
+				}
+				if mode == "already deleted" {
+					ts.reviews = slices.DeleteFunc(ts.reviews, func(r storedReview) bool { return r.ID == 101 })
+				} else if mode == "changed before retry" {
 					for i, r := range ts.reviews {
 						if r.ID == 101 {
 							ts.reviews[i].Body = publishPartMarker("different")
@@ -872,6 +894,20 @@ func TestReconcileConfirmedPrimaryCleansOnlyItsPendingReviews(t *testing.T) {
 					storedReview{ID: 106, CommitID: strings.Repeat("b", 40), State: "PENDING", Body: primary})
 				ts.mu.Unlock()
 				result, err = Reconcile(t.Context(), deps, d.ID, intent.ID)
+				if lookup != 0 && lookup != http.StatusNotFound {
+					held, readErr := db.LoadDraft(d.ID)
+					if !errors.Is(err, store.ErrPublishPending) || readErr != nil || held.PublishIntent == nil || held.PublishIntent.ID != intent.ID ||
+						held.Posted == nil || held.Posted.ReviewID != 99 || !slices.Equal(held.Posted.PendingReviewIDs, []int64{101}) {
+						t.Fatalf("lost temporarily hidden cleanup: receipt=%+v intent=%+v err=%v read=%v", held.Posted, held.PublishIntent, err, readErr)
+					}
+					ts.mu.Lock()
+					deletes := slices.Clone(ts.deletedReviewIDs)
+					ts.mu.Unlock()
+					if !slices.Equal(deletes, []int64{100, 101}) {
+						t.Fatalf("deleted without revalidation: %v", deletes)
+					}
+					result, err = Reconcile(t.Context(), deps, d.ID, intent.ID)
+				}
 			}
 			saved, loadErr := db.LoadDraft(d.ID)
 			if err != nil || loadErr != nil || !result.Reconciled || result.ReviewID != 99 || saved.Posted == nil ||
@@ -880,9 +916,32 @@ func TestReconcileConfirmedPrimaryCleansOnlyItsPendingReviews(t *testing.T) {
 			}
 			ts.mu.Lock()
 			defer ts.mu.Unlock()
-			if !slices.Equal(ts.deletedReviewIDs, wantDeletes) || ts.reviewAttempts != 0 || !slices.Equal(ts.addedLabels, []string{"approved"}) {
-				t.Fatalf("deletes=%v want=%v posts=%d labels=%v", ts.deletedReviewIDs, wantDeletes, ts.reviewAttempts, ts.addedLabels)
+			wantLabels, wantLookups := []string{"approved"}, 0
+			if lookup != 0 {
+				wantLabels, wantLookups = nil, 1
+			}
+			if !slices.Equal(ts.deletedReviewIDs, wantDeletes) || ts.reviewAttempts != 0 || !slices.Equal(ts.addedLabels, wantLabels) || ts.reviewLookups != wantLookups {
+				t.Fatalf("deletes=%v want=%v posts=%d labels=%v lookups=%d", ts.deletedReviewIDs, wantDeletes, ts.reviewAttempts, ts.addedLabels, ts.reviewLookups)
 			}
 		})
+	}
+}
+
+func TestMissingPendingReviewRequiresVisibleReceipt(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newBatchReviewServer(t, head)
+	ts.reviewLookupStatus = http.StatusNotFound
+	ts.reviews = []storedReview{{ID: 99, CommitID: head, Author: "other", SubmittedAt: time.Now(), Body: publishMarker("intent")}}
+	draft := store.Draft{
+		Owner: "o", Repo: "r", Number: 7, HeadSHA: head,
+		Posted:        &store.PostRecord{ReviewID: 99, ReviewIDs: []int64{99}, PendingReviewIDs: []int64{101}},
+		PublishIntent: &store.PublishIntent{ID: "intent"},
+	}
+	client := &gh.Client{BaseURL: ts.server.URL, HTTP: ts.server.Client(), Token: "test"}
+	_, err := findIntentReviews(t.Context(), client, draft)
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if err == nil || ts.reviewLookups != 0 || len(ts.deletedReviewIDs) > 0 || ts.reviewAttempts != 0 {
+		t.Fatalf("unverified receipt: err=%v lookups=%d deletes=%v posts=%d", err, ts.reviewLookups, ts.deletedReviewIDs, ts.reviewAttempts)
 	}
 }

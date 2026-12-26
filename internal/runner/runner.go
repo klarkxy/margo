@@ -1133,6 +1133,27 @@ func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft
 		}
 		out.primary = review
 	}
+	// A list gap is not evidence of a successful DELETE. Confirm absence
+	// only when we can still see a verified review from the saved receipt.
+	if record := draft.Posted; record != nil && len(record.PendingReviewIDs) > 0 {
+		receiptVisible := out.primary.ID > 0 && out.primary.ID == record.ReviewID ||
+			slices.ContainsFunc(out.parts, func(p gh.PullReview) bool { return slices.Contains(record.ReviewIDs, p.ID) })
+		for _, id := range record.PendingReviewIDs {
+			if slices.ContainsFunc(reviews, func(r gh.PullReview) bool { return r.ID == id }) {
+				continue // Visible records still go through the normal ownership and marker checks.
+			}
+			if !receiptVisible {
+				return intentReviews{}, fmt.Errorf("cannot verify the publisher of missing pending review %d", id)
+			}
+			deleted, err := client.PullReviewDeleted(ctx, draft.Owner, draft.Repo, draft.Number, id)
+			if err != nil {
+				return intentReviews{}, fmt.Errorf("check missing pending review %d: %w", id, err)
+			}
+			if !deleted {
+				return intentReviews{}, fmt.Errorf("pending review %d still exists but is missing from the review list", id)
+			}
+		}
+	}
 	if out.primary.ID > 0 || len(out.parts) > 0 {
 		return out, nil
 	}

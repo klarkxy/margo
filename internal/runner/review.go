@@ -295,7 +295,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				return res, nil
 			}
 			if ctx.Err() == nil && !errors.Is(err, review.ErrReviewTimeout) && llm.IsFailoverEligibleError(err) {
-				failures := review.EndpointFailuresWithLimits(err, candidate, res.EndpointLimits())
+				failures := res.FailoverEndpoints(err)
 				failedNames := make([]string, 0, len(failures))
 				for endpoint := range failures {
 					failedNames = append(failedNames, endpoint)

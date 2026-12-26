@@ -336,3 +336,22 @@ func TestMixedDirectionStreamFailuresAllowFailoverInEitherOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestFailoverEndpointsKeepOnlyProviderFailuresAndLimits(t *testing.T) {
+	rejection := &llm.HTTPError{StatusCode: 401}
+	limit := &llm.HTTPError{StatusCode: 429}
+	for _, task := range []error{errIncompleteRecheck, errTruncatedRecheck, errors.New("reviewer reached turn limit")} {
+		spill := &EndpointError{Endpoint: "backup", Err: rejection}
+		for _, cause := range []error{errors.Join(task, spill), errors.Join(spill, task)} {
+			err := &IncompleteRetryableError{Cause: cause}
+			res := Result{Model: "home"}
+			if got := res.FailoverEndpoints(err); len(got) != 1 || !errors.Is(got["backup"], rejection) || !errors.Is(err, task) {
+				t.Fatalf("failover=%v, original=%v", got, err)
+			}
+			res.Agents = []AgentReport{{Name: "recheck", limit: limit}}
+			if got := res.FailoverEndpoints(err); len(got) != 2 || !errors.Is(got["home"], limit) {
+				t.Fatalf("lost explicit home limit: %v", got)
+			}
+		}
+	}
+}
