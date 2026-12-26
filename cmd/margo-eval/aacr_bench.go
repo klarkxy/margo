@@ -343,8 +343,27 @@ func (s AACRSample) ToCase(repoRoot string) (Case, error) {
 		}
 	}
 
-	expSeq := 0
-	fpSeq := 0
+	// Generated IDs must not collide with explicit IDs later in the export.
+	reserved := make(map[string]bool)
+	for _, group := range [][]AACRComment{s.Comments, s.KnownFalse} {
+		for _, cm := range group {
+			reserved[strings.TrimSpace(cm.ID)] = true
+		}
+	}
+	sequence := make(map[string]int)
+	labelID := func(id, prefix string) string {
+		sequence[prefix]++
+		if strings.TrimSpace(id) != "" {
+			return id
+		}
+		for {
+			next := fmt.Sprintf("%s%d", prefix, sequence[prefix])
+			if !reserved[next] {
+				return next
+			}
+			sequence[prefix]++
+		}
+	}
 	addExpected := func(cm AACRComment) error {
 		commentPath := normalizeAACRCommentPath(cm.Path, patchPaths)
 		if commentPath == "" {
@@ -358,13 +377,8 @@ func (s AACRSample) ToCase(repoRoot string) (Case, error) {
 			endLine = cm.StartLine
 		}
 		if cm.FalsePositive {
-			fpSeq++
-			id := cm.ID
-			if id == "" {
-				id = fmt.Sprintf("FP%d", fpSeq)
-			}
 			c.KnownFalse = append(c.KnownFalse, Expected{
-				ID:        id,
+				ID:        labelID(cm.ID, "FP"),
 				Kind:      cm.Kind,
 				Path:      commentPath,
 				StartLine: cm.StartLine,
@@ -374,13 +388,8 @@ func (s AACRSample) ToCase(repoRoot string) (Case, error) {
 			})
 			return nil
 		}
-		expSeq++
-		id := cm.ID
-		if id == "" {
-			id = fmt.Sprintf("A%d", expSeq)
-		}
 		c.Expected = append(c.Expected, Expected{
-			ID:        id,
+			ID:        labelID(cm.ID, "A"),
 			Kind:      cm.Kind,
 			Path:      commentPath,
 			StartLine: cm.StartLine,

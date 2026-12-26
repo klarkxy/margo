@@ -140,10 +140,16 @@ func (r Report) validateInput() error {
 	if (r.missingLabels || r.ExpectedSHA256 != "") && !validSHA256(r.ExpectedSHA256) {
 		return fmt.Errorf("missing or invalid expected label identity for %q", r.Case)
 	}
+	seen := make(map[string]bool, len(r.Expected))
 	for _, e := range r.Expected {
-		if strings.TrimSpace(e.ID) == "" || strings.TrimSpace(e.Path) == "" || e.StartLine < 1 || e.EndLine < e.StartLine {
+		id := strings.TrimSpace(e.ID)
+		if id == "" || strings.TrimSpace(e.Path) == "" || e.StartLine < 1 || e.EndLine < e.StartLine {
 			return fmt.Errorf("missing or invalid reference ID or location for %q", r.Case)
 		}
+		if seen[id] {
+			return fmt.Errorf("duplicate reference ID %q in %q", id, r.Case)
+		}
+		seen[id] = true
 	}
 	if r.Coverage != store.CoverageComplete || r.ReviewedFiles <= 0 {
 		return fmt.Errorf("no complete reviewed input for %q", r.Case)

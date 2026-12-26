@@ -96,6 +96,37 @@ func TestStrictKnownNegativeIdentity(t *testing.T) {
 	}
 }
 
+func TestStrictReferenceIDsMustBeUniqueWithinCase(t *testing.T) {
+	r := comparisonFixture("same", "approved", false)
+	duplicate := r.Expected[0]
+	duplicate.Matched = nil
+	duplicate.ID = " " + duplicate.ID + " "
+	duplicate.Path = "other.go"
+	r.Expected = append(r.Expected, duplicate)
+	r.TotalExpected++
+	s := loadEditedReport(t, r, func(map[string]any) {})
+	if err := validatePair(s, s); err == nil || !strings.Contains(err.Error(), "duplicate reference ID") {
+		t.Fatalf("strict pairing counted the same reference twice: %v", err)
+	}
+	r.Expected[1].ID = "other"
+	s = comparisonSuite(r, comparisonFixture("different", "approved", false))
+	if err := validatePair(s, s); err != nil {
+		t.Fatalf("different cases may reuse a local reference ID: %v", err)
+	}
+}
+
+func TestAACRGeneratedIDsAvoidLaterExplicitReferences(t *testing.T) {
+	s := AACRSample{ID: "mixed", LocalRepo: "repo", Base: "base", Head: "head",
+		Comments: []AACRComment{{Path: "a.go", StartLine: 1}, {ID: "A1", Path: "a.go", StartLine: 2},
+			{Path: "b.go", StartLine: 1, FalsePositive: true}},
+		KnownFalse: []AACRComment{{ID: "FP1", Path: "b.go", StartLine: 2}}}
+	c, err := s.ToCase("")
+	if err != nil || len(c.Expected) != 2 || len(c.KnownFalse) != 2 ||
+		c.Expected[0].ID != "A2" || c.Expected[1].ID != "A1" || c.KnownFalse[0].ID != "FP2" || c.KnownFalse[1].ID != "FP1" {
+		t.Fatalf("generated IDs collided with supplied references: %+v, %v", c, err)
+	}
+}
+
 func TestStrictCompactLabelIdentity(t *testing.T) {
 	r := comparisonFixture("compact", "approved", false)
 	compact := func(digest string) SuiteReport {
