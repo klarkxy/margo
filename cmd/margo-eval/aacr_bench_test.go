@@ -504,8 +504,16 @@ func TestAACRR2Hardening(t *testing.T) {
 			"+new",
 		}, "\n") + "\n",
 	}
-	if _, _, err := BuildOfflineInputFromAACR(t.Context(), hugeLineSample); err == nil {
-		t.Fatal("expected error when hunk line exceeds synthesis bound")
+	hugeLineSample.LocalRepo, hugeLineSample.Base, hugeLineSample.Head = t.TempDir(), "HEAD^", "HEAD"
+	out := t.TempDir()
+	failed, err := runAACRSample(t.Context(), hugeLineSample, "", "fake", out, review.Options{}, store.LogSettings{})
+	if err == nil || !strings.Contains(err.Error(), "synthesis limit") || failed.Error != err.Error() {
+		t.Fatalf("expected patch synthesis error, got %v", err)
+	}
+	saved, err := loadSuiteOrReport(out)
+	if err != nil || !strings.Contains(failed.SnapshotWarning, "offline snapshot unavailable") ||
+		saved.Cases[0].SnapshotWarning != failed.SnapshotWarning || saved.Cases[0].Error != failed.Error {
+		t.Fatalf("lost the original snapshot or fallback error: %q %v", failed.SnapshotWarning, err)
 	}
 
 	// 4. Renamed file removes OldPath from temp head worktree, and sensitive/lockfile paths are excluded.

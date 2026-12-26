@@ -116,6 +116,12 @@ func TestAACROfflineNoRemoteFallback(t *testing.T) {
 	if got := resolveAACRRepoPath(s, root); got != filepath.Join(root, "example", "repo") {
 		t.Fatalf("nested path: %q", got)
 	}
+	// An invalid path gives a deterministic lookup error even when the
+	// test process can read every directory. Only absence allows fallback.
+	invalid := root + "\x00"
+	if got := resolveAACRRepoPath(s, invalid); got != filepath.Join(invalid, "example", "repo") {
+		t.Fatal("lookup error silently selected the archive layout")
+	}
 	s.Repo = "../other"
 	if got := resolveAACRRepoPath(s, root); got != "" {
 		t.Fatalf("escaped root: %q", got)
@@ -236,6 +242,9 @@ func TestLocalSnapshotBorrowsOnlyGitObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("GIT_TRACE", "1")
+	if got := run("-c", "test.path=metadata ", "config", "--get", "test.path"); got != "metadata " {
+		t.Errorf("lost trailing whitespace in Git output: %q", got)
+	}
 	if got := run("rev-parse", "HEAD"); got != head {
 		t.Fatalf("Git diagnostics contaminated revision: %q", got)
 	}

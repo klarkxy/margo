@@ -140,6 +140,11 @@ func (r Report) validateInput() error {
 	if (r.missingLabels || r.ExpectedSHA256 != "") && !validSHA256(r.ExpectedSHA256) {
 		return fmt.Errorf("missing or invalid expected label identity for %q", r.Case)
 	}
+	for _, e := range r.Expected {
+		if strings.TrimSpace(e.ID) == "" || strings.TrimSpace(e.Path) == "" || e.StartLine < 1 || e.EndLine < e.StartLine {
+			return fmt.Errorf("missing or invalid reference ID or location for %q", r.Case)
+		}
+	}
 	if r.Coverage != store.CoverageComplete || r.ReviewedFiles <= 0 {
 		return fmt.Errorf("no complete reviewed input for %q", r.Case)
 	}
@@ -163,8 +168,20 @@ func (r Report) validateMeasurements() error {
 	if len(r.Agents) == 0 || u.Total() <= 0 {
 		return fmt.Errorf("missing agent or usage measurements for %q", r.Case)
 	}
+	if u.UncachedInput+u.CacheRead+u.CacheWrite <= 0 {
+		return fmt.Errorf("missing input usage for %q", r.Case)
+	}
+	rounds := r.Experiments.SearchCheckpointRounds
+	if rounds < 0 {
+		return fmt.Errorf("invalid search checkpoint threshold for %q", r.Case)
+	}
 	var survey, reviewer, filter bool
 	for _, a := range r.Agents {
+		// The reminder follows N tool rounds. A successful reviewer still
+		// needs a subsequent turn to submit its final response.
+		if a.Stats.SearchCheckpointFired && (rounds == 0 || a.Kind != "reviewer" || r.ReviewedFiles < 2 || a.Stats.Turns <= rounds) {
+			return fmt.Errorf("search checkpoint inconsistent with run settings or turns for %q", r.Case)
+		}
 		switch a.Kind {
 		case "survey":
 			survey = true

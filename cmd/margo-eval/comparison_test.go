@@ -26,9 +26,9 @@ func comparisonFixture(name, verdict string, checkpoint bool) Report {
 		},
 		Usage: llm.Usage{UncachedInput: 10, CacheRead: 30, Output: 12, Reasoning: 5},
 	})
-	r.InputKind, r.MergeBase, r.ReviewedFiles, r.Coverage = gitInput, r.Base, 1, store.CoverageComplete
+	r.InputKind, r.MergeBase, r.ReviewedFiles, r.Coverage = gitInput, r.Base, 2, store.CoverageComplete
 	if checkpoint {
-		r.Experiments.SearchCheckpointRounds = 5
+		r.Experiments.SearchCheckpointRounds = 4
 	}
 	return r
 }
@@ -115,14 +115,32 @@ func TestStrictAccountingAndPlannerEvidence(t *testing.T) {
 		"missing agents":           func(x *Report) { x.Agents = nil },
 		"missing turns":            func(x *Report) { x.Agents[0].Stats.Turns = 0 },
 		"zero usage on active run": func(x *Report) { x.Usage = llmUsage{}; x.TotalTokens = 0 },
-		"negative cost":            func(x *Report) { x.Usage.CacheWrite = -1 },
-		"negative duration":        func(x *Report) { x.DurationMs = -1 },
-		"wrong token total":        func(x *Report) { x.TotalTokens++ },
+		"output only":              func(x *Report) { x.Usage = llmUsage{Output: 12}; x.TotalTokens = 12 },
+		"disabled checkpoint":      func(x *Report) { x.Agents[1].Stats.SearchCheckpointFired = true },
+		"planner checkpoint": func(x *Report) {
+			x.Experiments.SearchCheckpointRounds = 1
+			x.Agents[0].Stats.Turns = 3
+			x.Agents[0].Stats.SearchCheckpointFired = true
+		},
+		"single file checkpoint": func(x *Report) {
+			x.Experiments.SearchCheckpointRounds = 2
+			x.ReviewedFiles = 1
+			x.Agents[1].Stats.SearchCheckpointFired = true
+		},
+		"too few turns": func(x *Report) {
+			x.Experiments.SearchCheckpointRounds = 8
+			x.Agents[1].Stats.SearchCheckpointFired = true
+		},
+		"negative cost":     func(x *Report) { x.Usage.CacheWrite = -1 },
+		"negative duration": func(x *Report) { x.DurationMs = -1 },
+		"wrong token total": func(x *Report) { x.TotalTokens++ },
 	} {
 		t.Run(name, func(t *testing.T) {
 			bad := comparisonFixture("case", "approved", false)
 			mutate(&bad)
-			if err := validatePair(base, comparisonSuite(bad)); err == nil {
+			// Both reports may have been produced by the same faulty exporter.
+			s := comparisonSuite(bad)
+			if err := validatePair(s, s); err == nil {
 				t.Fatal("accepted invalid measurement")
 			}
 		})
@@ -195,6 +213,18 @@ func TestStrictFindingIDs(t *testing.T) {
 				t.Fatalf("invalid IDs accepted or wrong failure: %v", err)
 			}
 		})
+	}
+}
+
+func TestStrictReferenceLocations(t *testing.T) {
+	r := comparisonFixture("case", "approved", false)
+	for _, field := range []string{"id", "path", "start_line", "end_line"} {
+		s := loadEditedReport(t, r, func(raw map[string]any) {
+			delete(raw["expected"].([]any)[0].(map[string]any), field)
+		})
+		if validatePair(s, s) == nil {
+			t.Errorf("both reports missing expected %s", field)
+		}
 	}
 }
 

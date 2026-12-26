@@ -68,7 +68,8 @@ func gitOutput(ctx context.Context, dir string, args ...string) (string, error) 
 		}
 		return "", fmt.Errorf("git %s: %w", args[0], err)
 	}
-	return strings.TrimSpace(string(out)), nil
+	// The last record can be a path ending in spaces.
+	return strings.TrimSuffix(strings.TrimSuffix(string(out), "\n"), "\r"), nil
 }
 
 // Pin legacy branch and tag names before dropping the source's refs.

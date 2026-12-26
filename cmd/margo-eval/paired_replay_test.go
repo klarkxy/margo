@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/csv"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -58,6 +59,7 @@ func TestPaired368Replay(t *testing.T) {
 		if cmp.ComparableVerdicts != 6 || cmp.Treatment.TotalExpected != len(audit) || cmp.Treatment.KnownFalseTotal != 2 {
 			t.Fatalf("%s: incomplete comparisons or denominators", arm)
 		}
+		remaining := maps.Clone(audit)
 		var hits int
 		for _, r := range suite.Cases {
 			actual, err := r.findingIDs()
@@ -66,10 +68,11 @@ func TestPaired368Replay(t *testing.T) {
 			}
 			for _, e := range r.Expected {
 				key := reference{r.Case, e.ID}
-				byArm, ok := audit[key]
+				byArm, ok := remaining[key]
 				if !ok {
-					t.Fatalf("missing audit for %v", key)
+					t.Fatalf("%s: unknown or repeated reference %v", arm, key)
 				}
+				delete(remaining, key)
 				if id := byArm[i]; id != "" {
 					if !actual[id] {
 						t.Fatalf("%s %v: absent or reused finding %s", arm, key, id)
@@ -78,6 +81,9 @@ func TestPaired368Replay(t *testing.T) {
 					hits++
 				}
 			}
+		}
+		if len(remaining) != 0 {
+			t.Fatalf("%s: %d unvisited references", arm, len(remaining))
 		}
 		m := cmp.Treatment
 		audited := computeEvalMetrics(hits, m.TotalExpected, m.TotalActual, 0, 0, 0, llmUsage{})

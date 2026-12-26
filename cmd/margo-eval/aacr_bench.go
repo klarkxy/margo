@@ -405,6 +405,13 @@ func (s AACRSample) ToCase(repoRoot string) (Case, error) {
 	return c, nil
 }
 
+// Only an absent .git permits trying another layout. Leave inaccessible
+// entries and dangling links for snapshotSource to diagnose in place.
+func missingCheckout(repo string) bool {
+	_, err := os.Lstat(filepath.Join(repo, ".git"))
+	return os.IsNotExist(err)
+}
+
 func resolveAACRRepoPath(s AACRSample, repoRoot string) string {
 	if local := strings.TrimSpace(s.LocalRepo); local != "" {
 		if repoRoot == "" {
@@ -422,7 +429,7 @@ func resolveAACRRepoPath(s AACRSample, repoRoot string) string {
 		// An absolute checkout may use the physical path of a linked root.
 		rel, err := filepath.Rel(root, cwdPath)
 		if err == nil && filepath.IsLocal(rel) {
-			if _, err := os.Stat(filepath.Join(cwdPath, ".git")); err == nil || filepath.IsAbs(local) {
+			if filepath.IsAbs(local) || !missingCheckout(cwdPath) {
 				return filepath.Join(repoRoot, rel)
 			}
 		}
@@ -448,7 +455,7 @@ func resolveAACRRepoPath(s AACRSample, repoRoot string) string {
 			return ""
 		}
 		candidate := filepath.Join(repoRoot, filepath.FromSlash(slug))
-		if _, err := os.Stat(filepath.Join(candidate, ".git")); err == nil {
+		if !missingCheckout(candidate) {
 			return candidate
 		}
 		// The official snapshot tarballs use owner__repo as their top directory.
@@ -725,9 +732,14 @@ func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outD
 		_, localErr = snapshotSource(ctx, evalCase.Repo, repoRoot)
 	}
 	if repoDir == "" && strings.TrimSpace(sample.Patch) != "" && (localErr == nil || errors.Is(localErr, errSnapshotUnavailable)) {
+		var warning string
+		if localErr != nil {
+			warning = "inline patch fallback: " + localErr.Error()
+		}
 		input, cleanup, err := BuildOfflineInputFromAACR(ctx, sample)
 		if err != nil {
 			rep := buildFailureReport(evalCase, model, opts.Effort, opts.Plan, opts.Experiments, time.Since(started), err)
+			rep.SnapshotWarning = warning
 			writeFailureReportIfDir(outDir, rep)
 			return rep, err
 		}
@@ -736,9 +748,7 @@ func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outD
 		opts.Input = input
 		opts.DebugLogs = logSettings.Debug
 		report, reviewErr := measureReview(ctx, evalCase, model, opts, sample.Patch)
-		if localErr != nil {
-			report.SnapshotWarning = "using inline patch: " + localErr.Error()
-		}
+		report.SnapshotWarning = warning
 		if outDir != "" {
 			if err := os.MkdirAll(outDir, 0o755); err != nil {
 				return report, err

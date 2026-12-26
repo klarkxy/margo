@@ -119,6 +119,13 @@ type Result struct {
 	Coverage             *store.CoverageSummary
 }
 
+func (r *Result) finalizeMetrics(metrics *MetricsCollector, artifacts *Artifacts) {
+	for _, a := range metrics.Finalize(r.Duration).Agents {
+		r.ZeroUsageTurns += a.ZeroUsageTurns
+	}
+	_ = metrics.WriteTo(artifacts)
+}
+
 func normalizePlan(plan string) string {
 	switch plan {
 	case "", "survey", "groups":
@@ -528,10 +535,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				result.Coverage = &summary
 				_ = artifacts.WriteJSON("manifest.json", result.Manifest)
 			}
-			for _, a := range metrics.Finalize(result.Duration).Agents {
-				result.ZeroUsageTurns += a.ZeroUsageTurns
-			}
-			_ = metrics.WriteTo(artifacts)
+			result.finalizeMetrics(metrics, artifacts)
 		})
 	}
 	defer finalize()
