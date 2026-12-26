@@ -140,6 +140,12 @@ For automatic screening, omitted or null `watch.authors` uses `OWNER`, `MEMBER` 
 
 For `magpie/codex/gpt-6.3-astra`, switching reasoning effort can invalidate the prompt cache. Survey, planner and filter use the same effort as the reviewer by default. Context-limit wrap-up retains the current effort. Tools remain disabled in the filter and during forced wrap-up. An exact catalog entry takes precedence. When the gateway omits this route's window, Margo uses the standard 272,000-token window and ignores extended windows advertised for other routes.
 
+### Reading prompt-cache metrics
+
+For each agent, `metrics.json` records `prompt_reuse` for completed model turns with reported input usage. Each bucket contains `input` (including cache writes) and `cache_read`. `first` is the first turn. For adjacent measured turns, `prior_sized` covers the smaller of their two input sizes and `growth` covers any increase. Cache reads count toward the earlier portion first. The size comparison cannot prove identical content. `unpaired` covers a resumed turn or a gap in usage data. Use `usage.json` for billed totals including failed requests.
+
+Planner and direction tasks can refer to change hints and matching checklists already present in the inherited survey. Different or missing instructions are included in full.
+
 ## Review scope and planning
 
 Margo counts added and deleted lines together. It excludes files over 3,000 changed lines. When the remaining changes exceed 20,000 lines, it prioritizes implementation code over tests, documentation, data and bulk removals. These limits apply to manual and automatic reviews. The separate `max_lines` setting controls automatic screening.
