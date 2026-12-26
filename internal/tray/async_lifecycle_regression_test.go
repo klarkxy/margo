@@ -3,7 +3,9 @@ package tray
 import (
 	"context"
 	"errors"
+	"net/url"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -88,6 +90,7 @@ type asyncLifecycleClient struct {
 	providersStarted chan struct{}
 	providersErrOnce atomic.Bool
 	modelsCalls      atomic.Int32
+	firstModelsErr   error
 	firstStarted     chan struct{}
 	releaseFirst     chan struct{}
 	firstReturned    chan struct{}
@@ -115,6 +118,9 @@ func (c *asyncLifecycleClient) ProviderModels(ctx context.Context, name string, 
 		close(c.firstStarted)
 		<-c.releaseFirst
 		defer close(c.firstReturned)
+		if c.firstModelsErr != nil {
+			return nil, c.firstModelsErr
+		}
 		return nil, errors.New("401 unauthorized (stale)")
 	}
 	defer close(c.secondDone)
@@ -173,6 +179,71 @@ func TestPassiveModelListPreservesErrorsAndRecoversAfterOffline(t *testing.T) {
 	load()
 	if models, err, loading := m.providerModelsSnapshot("gateway"); err != nil || loading || len(models) != 1 || models[0].ID != "available" {
 		t.Fatalf("model list did not recover: %v, %v, loading=%v", models, err, loading)
+	}
+}
+
+func TestPassiveModelsRecoverAcrossServiceRestart(t *testing.T) {
+	transport := &url.Error{Op: "Get", URL: "http://127.0.0.1/models", Err: syscall.ECONNREFUSED}
+	for _, tc := range []struct {
+		name                   string
+		failure                error
+		late, reconnect, retry bool
+	}{
+		{"refused", transport, false, true, true},
+		{"late refusal", transport, true, true, true},
+		{"late offline", api.ErrNotRunning, true, true, true},
+		{"API failure", &api.Error{Status: 502, Message: "upstream unavailable"}, false, true, false},
+		{"late API failure", &api.Error{Status: 401, Message: "unauthorized"}, true, true, false},
+		{"no reconnect", transport, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &asyncLifecycleClient{firstModelsErr: tc.failure, firstStarted: make(chan struct{}), releaseFirst: make(chan struct{}), firstReturned: make(chan struct{}), secondDone: make(chan struct{})}
+			m := NewModel(c)
+			refresh := func() {
+				t.Helper()
+				if _, err := m.Refresh(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			refresh()
+			done := make(chan struct{}, 4)
+			m.Redraw = func() { done <- struct{}{} }
+			wait := func() {
+				t.Helper()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					t.Fatal("model list did not complete")
+				}
+			}
+			m.ensureProviderModels("gateway", false)
+			<-c.firstStarted
+			if tc.reconnect {
+				m.setOffline(transport)
+			}
+			if tc.late {
+				refresh()
+			}
+			close(c.releaseFirst)
+			wait()
+			if !tc.late && tc.reconnect {
+				refresh()
+			}
+			m.mu.Lock()
+			marked := m.providerModelRequested["gateway"]
+			m.mu.Unlock()
+			if marked == tc.retry {
+				t.Fatalf("requested=%v want retry=%v", marked, tc.retry)
+			}
+			if !tc.retry {
+				return
+			}
+			m.ensureProviderModels("gateway", false)
+			wait()
+			if models, err, loading := m.providerModelsSnapshot("gateway"); err != nil || loading || len(models) != 1 || c.modelsCalls.Load() != 2 {
+				t.Fatalf("retry: %v %v loading=%v", models, err, loading)
+			}
+		})
 	}
 }
 

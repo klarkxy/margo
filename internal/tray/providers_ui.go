@@ -526,7 +526,7 @@ func (m *Model) ensureProviderModels(name string, refresh bool) {
 	m.providerModelRequested[name] = true
 	m.providerModelLoading[name] = true
 	m.providerModelErrs[name] = nil
-	wasOnline := m.online
+	connectionGen := m.connectionGen
 	m.mu.Unlock()
 	// Listing models is a read. The local API client already bounds this
 	// request. Run would clear the last action error and poll the whole
@@ -541,8 +541,9 @@ func (m *Model) ensureProviderModels(name string, refresh bool) {
 		delete(m.providerModelLoading, name)
 		m.providerModelCache[name] = models
 		m.providerModelErrs[name] = err
-		if !wasOnline && m.online && errors.Is(err, api.ErrNotRunning) {
-			// The service came back while this request was in flight.
+		if m.online && connectionGen != m.connectionGen && isServiceConnectionError(err) {
+			// A request can span an entire disconnect and reconnect, even
+			// if the tray was online at both ends.
 			delete(m.providerModelRequested, name)
 		}
 		m.mu.Unlock()

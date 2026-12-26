@@ -1180,7 +1180,7 @@ func (m *Model) reloadConfig(ctx context.Context, editRev uint64) error {
 	return m.record(err)
 }
 
-func isConfigConnectionError(err error) bool {
+func isServiceConnectionError(err error) bool {
 	var netErr net.Error
 	return errors.Is(err, api.ErrNotRunning) || errors.Is(err, context.Canceled) ||
 		errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
@@ -1192,7 +1192,7 @@ func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, reload
 		// is authoritative. Never replace a dirty form mid-transaction.
 		return false
 	}
-	if isConfigConnectionError(err) {
+	if isServiceConnectionError(err) {
 		m.configConnectionErr = err
 		return false
 	}
