@@ -1236,6 +1236,7 @@ func ExcludeDiffSet(set *diff.Set) {
 }
 
 func excludeFiles(set *diff.Set, generated map[string]bool) error {
+	const maxFileLines, maxReviewLines = 3000, 20000
 	total := 0
 	for _, f := range set.Files {
 		switch {
@@ -1250,14 +1251,15 @@ func excludeFiles(set *diff.Set, generated map[string]bool) error {
 		case generated[f.Path] || f.Generated:
 			f.Generated = true
 			f.ExcludedReason = diff.ExclusionGenerated
-		case f.Added > 3000:
-			f.ExcludedReason = diff.ExclusionSizeLimit
-		case total+f.ChangedLines() > 20000:
+		case f.ChangedLines() > maxFileLines:
 			f.ExcludedReason = diff.ExclusionSizeLimit
 		}
 		if f.ExcludedReason == "" {
 			total += f.ChangedLines()
 		}
+	}
+	if total > maxReviewLines {
+		limitReviewLines(set, maxReviewLines)
 	}
 	return nil
 }

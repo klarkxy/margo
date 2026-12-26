@@ -70,6 +70,10 @@ func directionsSchema() json.RawMessage {
 }
 
 func directionsSchemaWithMax(maxDirs int) json.RawMessage {
+	return planSchema(maxDirs, assessmentPropertyJSON)
+}
+
+func planSchema(maxDirs int, assessment string) json.RawMessage {
 	if maxDirs <= 0 {
 		maxDirs = maxDirections
 	}
@@ -77,7 +81,6 @@ func directionsSchemaWithMax(maxDirs int) json.RawMessage {
   "type": "object",
   "required": ["directions"],
   "properties": {
-    "assessment": %s,
     "directions": {
       "type": "array",
       "minItems": 1,
@@ -92,9 +95,10 @@ func directionsSchemaWithMax(maxDirs int) json.RawMessage {
           "files": { "type": "array", "items": { "type": "string" } }
         }
       }
-    }
+    },
+    "assessment": %s
   }
-}`, assessmentPropertyJSON, maxDirs))
+}`, maxDirs, assessment))
 }
 
 func rechecksSchema() json.RawMessage {

@@ -63,41 +63,6 @@ func diffBudgetBytes(contextWindow int) int {
 	return min(maxDiffBudgetCap, max(midDiffBudgetCap, midDiffBudgetCap+extra))
 }
 
-var foldPreferredDirs = map[string]bool{
-	"test": true, "tests": true, "testdata": true, "__tests__": true,
-	"__snapshots__": true, "fixture": true, "fixtures": true,
-	"mock": true, "mocks": true, "doc": true, "docs": true,
-	"example": true, "examples": true, "bench": true, "benchmarks": true,
-}
-
-var foldPreferredExts = map[string]bool{
-	".snap": true, ".golden": true, ".json": true, ".jsonl": true,
-	".yaml": true, ".yml": true, ".toml": true, ".xml": true,
-	".csv": true, ".tsv": true, ".svg": true, ".md": true,
-	".mdx": true, ".rst": true, ".txt": true, ".sql": true,
-	".lock": true, ".map": true,
-}
-
-func isFoldPreferredPath(p string) bool {
-	lower := strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
-	for _, seg := range strings.Split(pathpkg.Dir(lower), "/") {
-		if foldPreferredDirs[seg] {
-			return true
-		}
-	}
-	base := pathpkg.Base(lower)
-	if strings.HasSuffix(base, ".pb.go") || strings.HasSuffix(base, ".min.js") || strings.HasSuffix(base, ".min.css") {
-		return true
-	}
-	if strings.HasPrefix(base, "test_") || strings.HasPrefix(base, "tests_") || strings.HasPrefix(base, "spec_") || strings.HasPrefix(base, "mock_") {
-		return true
-	}
-	if strings.Contains(base, "_test.") || strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") || strings.Contains(base, "_spec.") || strings.Contains(base, "_mock.") {
-		return true
-	}
-	return foldPreferredExts[pathpkg.Ext(base)]
-}
-
 func renderBudgetedDiff(files []*diff.File, budget int) (diffText string, totalBytes int, folded map[string]bool) {
 	if len(files) == 0 {
 		return "", 0, nil
@@ -149,7 +114,7 @@ func renderBudgetedDiff(files []*diff.File, budget int) (diffText string, totalB
 		}
 		candidates = append(candidates, foldCandidate{
 			idx:       i,
-			preferred: isFoldPreferredPath(f.Path),
+			preferred: diff.IsSecondaryPath(f.Path),
 			savings:   savings,
 			path:      f.Path,
 			stub:      stub,
@@ -783,9 +748,11 @@ func planTaskWithHintsAndMax(input *source.ReviewInput, hints, language string, 
 	if maxDirs <= 0 {
 		maxDirs = maxDirections
 	}
+	scale, tier := changeScale(input)
 	return collapseBlankLines(render(template("task-plan.md"), map[string]string{
 		"LANGUAGE":                languageName(language),
-		"CHANGE_SCALE":            changeScale(input),
+		"CHANGE_SCALE":            scale,
+		"DIRECTION_TARGET":        directionTarget(tier, maxDirs),
 		"CHANGE_HINTS":            hints,
 		"MAX_DIRECTIONS":          fmt.Sprint(maxDirs),
 		"ASSESSMENT_INSTRUCTIONS": assessmentInstructions(language),
@@ -799,7 +766,7 @@ func renderChangeHints(input *source.ReviewInput) string {
 	return plan.ChangeHints(input.Diff.Reviewed(), plan.DefaultHintMaxBytes)
 }
 
-func changeScale(input *source.ReviewInput) string {
+func changeScale(input *source.ReviewInput) (summary, tier string) {
 	files, added, deleted := 0, 0, 0
 	if input != nil && input.Diff != nil {
 		for _, f := range input.Diff.Reviewed() {
@@ -808,7 +775,8 @@ func changeScale(input *source.ReviewInput) string {
 			deleted += f.Deleted
 		}
 	}
-	return fmt.Sprintf("%d %s changed, %d %s added, %d %s deleted", files, plural(files, "file"), added, plural(added, "line"), deleted, plural(deleted, "line"))
+	summary = fmt.Sprintf("%d %s changed, %d %s added, %d %s deleted", files, plural(files, "file"), added, plural(added, "line"), deleted, plural(deleted, "line"))
+	return summary, reviewScaleBudgetForSize(files, added+deleted, "").Tier
 }
 
 func plural(n int, word string) string {
