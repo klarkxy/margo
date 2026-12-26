@@ -591,7 +591,7 @@ func TestCheckpointCoordinatorConcurrentPersistAndErrorLogging(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			name := fmt.Sprintf("reviewer-d%d", i+1)
-			_, onCP := cp.agentHooks(name, 0, "p1/m1")
+			_, onCP := cp.agentHooks(name, nil, "p1/m1")
 			for turn := 1; turn <= 5; turn++ {
 				onCP(agent.TurnCheckpoint{
 					Model:          "p1/m1",
