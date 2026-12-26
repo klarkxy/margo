@@ -402,9 +402,10 @@ func runRecheckWithCheckpoint(
 	})
 	out := recheckOutcome{report: report}
 	prior := opts.Input.Prior
+	var slot agentSlot
 	finish := func(err error) {
 		err = timeoutError(ctx, err, opts.Timeout)
-		out.err = err
+		out.err = slot.wrap(err)
 		if opts.TargetOnly {
 			// A failed target must not update the ledger or produce a reply.
 			out.rechecks = nil
@@ -440,7 +441,7 @@ func runRecheckWithCheckpoint(
 	defer gateRelease()
 
 	slotStart := time.Now()
-	slot, err := acquireAgentSlot(ctx, opts, cp, "recheck", priorityFanout, true)
+	slot, err = acquireAgentSlot(ctx, opts, cp, "recheck", priorityFanout, true)
 	obs.RecordQueueWait(time.Since(slotStart))
 	if err != nil {
 		finish(err)
@@ -498,7 +499,7 @@ func runRecheckWithCheckpoint(
 	report.Stats = res.Stats
 	addUsage("recheck", res.Usage)
 	if err != nil {
-		finish(slot.wrap(err))
+		finish(err)
 		return out
 	}
 	if ctx.Err() != nil {

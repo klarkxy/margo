@@ -5,7 +5,6 @@ import (
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/finding"
-	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -39,7 +38,7 @@ func (c *checkpointCoordinator) completedRecheck(prior []source.PriorFinding) ([
 		}
 	}
 	c.mu.Lock()
-	if valid && c.cp.RecheckValidationVersion == recheckValidationVersion {
+	if valid && c.cp.RecheckReport != nil && c.cp.RecheckValidationVersion == recheckValidationVersion {
 		c.mu.Unlock()
 		return saved, report, true
 	}
@@ -66,12 +65,11 @@ func recheckFailureClass(err error, stats agent.Stats) store.FailureClass {
 // Keep a provider interruption resumable, but start over after an unusable
 // decision or a terminal limit instead of replaying the exhausted turn.
 func resetFailedRecheck(c *checkpointCoordinator, err error, stats agent.Stats) {
-	if isTruncatedStop(stats) {
-		c.clearInProgressAgent("recheck")
+	if providerFailure(err) && (stats.StopReason == agent.StopReasonNone || stats.StopReason == agent.StopReasonDeadline) {
 		return
 	}
-	var idle *llm.StreamIdleError
-	if errors.As(err, &idle) {
+	if isTruncatedStop(stats) {
+		c.clearInProgressAgent("recheck")
 		return
 	}
 	switch recheckFailureClass(err, stats) {

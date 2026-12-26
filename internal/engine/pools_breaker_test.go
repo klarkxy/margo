@@ -236,6 +236,15 @@ func TestSingleModelTransientFailureCountsOnceTowardBreaker(t *testing.T) {
 }
 
 func TestIncompleteDraftDoesNotResetEndpointBreaker(t *testing.T) {
+	checkDraftBreakerReset(t, false)
+}
+
+func TestPendingRecheckDoesNotMaskSuccessfulWorkers(t *testing.T) {
+	checkDraftBreakerReset(t, true)
+}
+
+func checkDraftBreakerReset(t *testing.T, pendingOnly bool) {
+	t.Helper()
 	h := newHarness(t)
 	h.cfg.Concurrency = 1
 	h.cfg.Watch.Debounce = "1ms"
@@ -271,23 +280,27 @@ func TestIncompleteDraftDoesNotResetEndpointBreaker(t *testing.T) {
 		t.Fatal("p1/flaky should remain healthy after 2 failures")
 	}
 
-	// An incomplete draft must NOT clear the 2 accumulated transient failures.
+	// A new pending request blocks publication independently of worker success.
 	att3 := h.awaitStarted()
 	partial := draftFor(att3.PR.Owner, att3.PR.Repo, att3.PR.Number, att3.Head)
-	partial.IncompleteDirections = []string{"2. edge"}
+	if pendingOnly {
+		partial.PendingRechecks = []string{"queued"}
+	} else {
+		partial.IncompleteDirections = []string{"2. edge"}
+	}
 	h.finishAndWait(att3.ID, ExecResult{Model: "p1/flaky", Draft: partial})
 	if !h.engine.IsEndpointHealthy("p1/flaky") {
 		t.Fatal("p1/flaky should still be healthy after partial draft")
 	}
 
-	// A 3rd transient failure must now open the breaker.
+	// The next failure trips the breaker only if the previous review failed.
 	att4 := h.awaitStarted()
 	h.finishAndWait(att4.ID, ExecResult{
 		Model: "p1/flaky",
 		Err:   &llm.HTTPError{StatusCode: 503, Body: "overloaded"},
 	})
-	if h.engine.IsEndpointHealthy("p1/flaky") {
-		t.Fatal("p1/flaky breaker should open on 3rd transient failure after incomplete draft")
+	if h.engine.IsEndpointHealthy("p1/flaky") != pendingOnly {
+		t.Fatalf("unexpected breaker state for pendingOnly=%t", pendingOnly)
 	}
 }
 

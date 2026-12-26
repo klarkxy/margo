@@ -129,8 +129,51 @@ func TestIdenticalRecheckResponsesCollapse(t *testing.T) {
 	}
 }
 
+func TestIncompleteRecheckAttributedToOverflow(t *testing.T) {
+	pool := NewWorkerPool(2)
+	pool.SetPolicy(2, nil, func(string) int { return 1 })
+	release := pool.TryAcquire("home")
+	if release == nil {
+		t.Fatal("could not occupy home endpoint")
+	}
+	defer release()
+	spare := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[]}`)}}
+	opts := Options{
+		Input: recheckOnlyInput(t), Pool: pool, Model: "home", Client: &errorStreamer{err: errors.New("unexpected home request")},
+		Overflow: []Endpoint{{Name: "spare", Model: "spare", Client: spare}},
+	}
+	out := runRecheckWithCheckpoint(t.Context(), opts, CommonPrompts{}, nil, nil, nil, nil, func(string, llm.Usage) {}, nil)
+	failures := EndpointFailures(out.err, "home")
+	if !errors.Is(failures["spare"], errIncompleteRecheck) || len(failures) != 1 || len(spare.requests) != 1 {
+		t.Fatalf("recheck was not attributed to the worker endpoint: %+v, %v", out, failures)
+	}
+}
+
+func TestPlannerProviderFailureCannotFallBackToApprovedReview(t *testing.T) {
+	for _, cause := range []error{
+		&llm.StreamBreakerError{Drops: 3},
+		&llm.StreamError{Type: "invalid_request_error"},
+		&llm.TransportError{Err: context.DeadlineExceeded},
+	} {
+		client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			if strings.Contains(lastText(req), "plan the review") {
+				return nil, cause
+			}
+			if strings.Contains(lastText(req), "review direction") {
+				t.Error("planner failure was converted to a generic direction")
+			}
+			return terminalEvents("", "## Facts\nCode changed.\n## Risks\nBoundary cases.\n## Open questions\nNone."), nil
+		}}
+		res, err := Run(t.Context(), Options{Input: surveyTestInput(t), Client: client, Model: "fake"})
+		if !errors.Is(err, cause) || res.Coverage == nil || !res.Coverage.IsIncomplete() {
+			t.Fatalf("cause=%v error=%v coverage=%+v", cause, err, res.Coverage)
+		}
+	}
+}
+
 func TestRecheckValidationSurvivesRestartAndRejectsLegacyDecisions(t *testing.T) {
-	for _, version := range []int{0, recheckValidationVersion + 1} {
+	// A matching version still needs a report proving completion.
+	for _, version := range []int{0, recheckValidationVersion, recheckValidationVersion + 1} {
 		for _, status := range []string{finding.RecheckUnclear, finding.RecheckResolved} {
 			input := recheckOnlyInput(t)
 			store := NewCheckpointStore(t.TempDir())
@@ -138,6 +181,9 @@ func TestRecheckValidationSurvivesRestartAndRejectsLegacyDecisions(t *testing.T)
 			old := &Checkpoint{Version: checkpointFormatVersion, Key: key, RecheckDone: true, RecheckValidationVersion: version,
 				Rechecks: []finding.Recheck{{ID: "f1", Status: status}}, SurveyDone: true, SurveyText: "keep survey",
 				CompletedReviewers: map[string]CompletedReviewer{"d:1": {Report: AgentReport{Name: "reviewer-d1"}}}}
+			if version != recheckValidationVersion {
+				old.RecheckReport = &AgentReport{Name: "recheck"}
+			}
 			if err := store.Save(old); err != nil {
 				t.Fatal(err)
 			}
@@ -172,6 +218,26 @@ func TestTargetOnlyMissingOrAmbiguousDecisionFails(t *testing.T) {
 		if !errors.Is(err, errIncompleteRecheck) || len(result.Rechecks) != 0 || result.Coverage.RunFailure == nil ||
 			result.Coverage.RunFailure.Classification != store.FailureFormat || len(result.Failures) != 1 {
 			t.Fatalf("reply=%s err=%v rechecks=%+v coverage=%+v", reply, err, result.Rechecks, result.Coverage)
+		}
+	}
+}
+
+func TestProviderDeadlineRetainsRecheckProgress(t *testing.T) {
+	for _, cause := range []error{
+		&llm.TransportError{Err: context.DeadlineExceeded},
+		&llm.StreamClosedError{Err: context.DeadlineExceeded},
+		&llm.StreamIdleError{},
+	} {
+		cp := newCheckpointCoordinator(NewCheckpointStore(t.TempDir()), strings.Repeat("e", 64), "fake", false)
+		cp.cp.InProgressAgents = map[string]agent.TurnCheckpoint{"recheck": {CompletedTurns: 3}}
+		stats := agent.Stats{StopReason: agent.StopReasonDeadline}
+		resetFailedRecheck(cp, cause, stats)
+		if cp.cp.InProgressAgents["recheck"].CompletedTurns != 3 {
+			t.Fatalf("lost resumable provider interruption %v", cause)
+		}
+		resetFailedRecheck(cp, errTruncatedRecheck, stats)
+		if _, ok := cp.cp.InProgressAgents["recheck"]; ok {
+			t.Fatal("retained exhausted recheck")
 		}
 	}
 }

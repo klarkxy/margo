@@ -29,6 +29,7 @@ type batchReviewServer struct {
 	leavePendingOn422  bool
 	failListComments   bool
 	loseReviewResponse bool
+	hideLastReviewOnce bool
 	addedLabels        []string
 	quarantineLine     int
 	reviewAttempts     int
@@ -192,6 +193,10 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
 			s.mu.Lock()
 			reviews := append([]storedReview(nil), s.reviews...)
+			if s.hideLastReviewOnce && len(reviews) > 0 {
+				reviews = reviews[:len(reviews)-1]
+				s.hideLastReviewOnce = false
+			}
 			s.mu.Unlock()
 			out := make([]map[string]any, 0, len(reviews))
 			for _, rev := range reviews {
@@ -263,8 +268,31 @@ func makeRunnerBatchFindings(n int) []finding.Finding {
 	return out
 }
 
+func TestPublicationDraftKeepsKnownBlockerWhenRecheckFailed(t *testing.T) {
+	db := openBookLedger(t)
+	f := finding.Finding{ID: "prior", Title: "Previously confirmed", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "a.go", StartLine: 5}
+	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: f, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, Language: "en",
+		Rechecks: []finding.Recheck{{ID: f.ID, ExecutionFailed: true, Status: finding.RecheckUnclear}}}
+	pub, ids, err := publicationDraft(db, d)
+	if err != nil || ids[f.ID] != 42 || len(pub.Rechecks) != 1 || pub.Rechecks[0].Status != finding.RecheckOpen ||
+		!pub.Rechecks[0].ExecutionFailed || sink.Verdict(pub, nil) != sink.VerdictChangesRequested || !pub.BlocksAutoPost() {
+		t.Fatalf("lost open blocker: %+v IDs=%v err=%v", pub, ids, err)
+	}
+	if d.Rechecks[0].Status != finding.RecheckUnclear {
+		t.Fatal("mutated the saved draft")
+	}
+	d.Rechecks[0].ExecutionFailed = false
+	pub, _, err = publicationDraft(db, d)
+	if err != nil || len(pub.Rechecks) != 1 || pub.Rechecks[0].Status != finding.RecheckUnclear {
+		t.Fatalf("overwrote explicit decision: %+v, %v", pub, err)
+	}
+}
+
 func TestReconcileLegacyPartialVerdictMatchesPrimaryAndLabels(t *testing.T) {
-	for _, mode := range []string{"resume", "lost-response", "already-submitted"} {
+	for _, mode := range []string{"resume", "lost-response", "already-submitted", "visible-during-cleanup"} {
 		t.Run(mode, func(t *testing.T) {
 			head := strings.Repeat("a", 40)
 			ts := newBatchReviewServer(t, head)
@@ -288,7 +316,8 @@ func TestReconcileLegacyPartialVerdictMatchesPrimaryAndLabels(t *testing.T) {
 			ts.reviews = []storedReview{{ID: 98, CommitID: head, Body: publishPartMarker(intent.ID), SubmittedAt: time.Now().UTC()}}
 			want := sink.VerdictNeedsDecision
 			wantPosts := 1
-			if mode == "already-submitted" {
+			if mode == "already-submitted" || mode == "visible-during-cleanup" {
+				ts.hideLastReviewOnce = mode == "visible-during-cleanup"
 				want, wantPosts = sink.VerdictApproved, 0
 				ts.reviews = append(ts.reviews, storedReview{ID: 99, CommitID: head, Body: "Review: approved\n" + publishMarker(intent.ID), SubmittedAt: time.Now().UTC()})
 			}

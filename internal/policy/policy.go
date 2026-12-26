@@ -1071,6 +1071,7 @@ func clampRateLimitCooldown(retryAfter, fallback time.Duration) time.Duration {
 // hide another worker's authentication failure, quota or rate limit.
 type providerLimits struct {
 	auth, quota, rateLimited bool
+	transient                bool
 	rateUntil                time.Time
 }
 
@@ -1111,6 +1112,11 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 		}
 		if multi, ok := e.(interface{ Unwrap() []error }); ok {
 			for _, child := range multi.Unwrap() {
+				// A terminal sibling stops job retries, but a transient
+				// failure still counts once toward this endpoint's breaker.
+				if !limits.transient && TripsBreaker(ClassifyError(child)) {
+					limits.transient = true
+				}
 				walk(child)
 			}
 			return
@@ -1230,6 +1236,9 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 	if limits.rateLimited {
 		b.recordRateLimitUntil(at, limits.rateUntil)
 		return
+	}
+	if limits.transient && class == ErrClassProviderRejected {
+		class = ErrClassProviderTransient
 	}
 	b.Record(class, at)
 }

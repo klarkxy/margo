@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -120,9 +121,15 @@ type Draft struct {
 	InlineMinSeverity string `json:"-"`
 }
 
-func (d Draft) IsIncomplete() bool {
+// HasReviewFailures excludes newly queued requests that have not run yet.
+// They block publishing without changing the completed workers' outcome.
+func (d Draft) HasReviewFailures() bool {
 	return d.Coverage.HasFailures() || len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0 ||
-		len(d.PendingRechecks) > 0 || slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ExecutionFailed })
+		slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ExecutionFailed })
+}
+
+func (d Draft) IsIncomplete() bool {
+	return len(d.PendingRechecks) > 0 || d.HasReviewFailures()
 }
 
 // BlocksAutoPost keeps failed work and ambiguous partial summaries local.
@@ -161,7 +168,9 @@ func (d Draft) CanWaitForRechecks() bool {
 	return !d.BlocksAutoPost()
 }
 
-// ClearRecheckFailure updates only the draft's coverage after a failed item
+const RecheckIncompleteWarning = "Recheck incomplete. Failed decisions were not applied."
+
+// ClearRecheckFailure updates only the draft after a failed item
 // has been replaced. Leave the run artifact and independent failures intact.
 func (d *Draft) ClearRecheckFailure() {
 	c := d.Coverage
@@ -181,6 +190,10 @@ func (d *Draft) ClearRecheckFailure() {
 		return
 	}
 	d.Coverage = &clean
+	d.Warnings = slices.DeleteFunc(slices.Clone(d.Warnings), func(w string) bool {
+		return w == RecheckIncompleteWarning ||
+			strings.HasPrefix(w, "recheck stopped at ") && strings.HasSuffix(w, " before completing; review coverage may be incomplete.")
+	})
 }
 
 // FailedPaths lists files left unreviewed because their review agent failed,

@@ -347,7 +347,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	switch outcome {
 	case state.OutcomeSucceeded:
 		failures = result.endpointLimits
-		if failures[endpoint] == nil && (result.Draft == nil || !result.Draft.IsIncomplete()) {
+		if failures[endpoint] == nil && (result.Draft == nil || !result.Draft.HasReviewFailures()) {
 			e.breakers.Record(endpoint, "", now)
 		}
 	case state.OutcomeFailed, state.OutcomeTimedOut:

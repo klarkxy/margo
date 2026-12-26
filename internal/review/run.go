@@ -613,7 +613,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport, plannerWarm)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
-					if !endpointBlocksFallback(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
+					if !providerFailure(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
 						err = nil
 						plannerFallback = true
 						result.Warnings = append(result.Warnings, "Review planner failed and fell back to a single general review direction; architectural direction assessment is unavailable.")
@@ -661,6 +661,12 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				for _, failure := range reviewerFailures {
 					if failure.Direction != "" {
 						result.IncompleteDirections = append(result.IncompleteDirections, failure.Direction)
+					}
+				}
+				// Early timeout and retry exits may skip finding collection.
+				for _, outcome := range reviewers {
+					if outcome.err == nil && isTruncatedStop(outcome.stats) && outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
+						result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
 					}
 				}
 			}
@@ -733,7 +739,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		// A failed follow-up cannot erase the work of completed reviewers.
 		_ = manifestBuilder.setRunFailure(recheckClass, recheckErr.Error(), true)
 		if !errors.Is(recheckErr, errTruncatedRecheck) {
-			result.Warnings = append(result.Warnings, "Recheck incomplete. Failed decisions were not applied.")
+			result.Warnings = append(result.Warnings, store.RecheckIncompleteWarning)
 		}
 	}
 	// An upstream failure invalidates the pass even at the last endpoint.
@@ -742,14 +748,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		if agentErr == nil {
 			return false
 		}
-		// An endpoint transport can wrap its own deadline. Such an error
-		// still invalidates the pass even when it cannot trigger failover.
-		var streamErr *llm.StreamError
-		var transportErr *llm.TransportError
-		var closedErr *llm.StreamClosedError
-		var breakerErr *llm.StreamBreakerError
-		if llm.IsFailoverEligibleError(agentErr) || errors.As(agentErr, &streamErr) || errors.As(agentErr, &transportErr) ||
-			errors.As(agentErr, &closedErr) || errors.As(agentErr, &breakerErr) || errors.Is(agentErr, llm.ErrMissingAPIKey) {
+		if providerFailure(agentErr) {
 			return true
 		}
 		switch classifyFailure(agentErr) {
@@ -817,9 +816,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			// Once retries are exhausted, drop directions that still failed or hit
 			// budget/turn limits instead of mixing truncated output into the review.
 			if outcome.err != nil || isTruncatedStop(outcome.stats) {
-				if outcome.err == nil && outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
-					result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
-				}
 				continue
 			}
 			for _, c := range outcome.candidates {

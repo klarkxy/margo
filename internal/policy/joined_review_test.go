@@ -4,10 +4,27 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 )
+
+func TestJoinedRejectionCountsOneTransientFailurePerAttempt(t *testing.T) {
+	b := NewBreakerSet()
+	for i := range 3 {
+		at := testNow.Add(time.Duration(i) * time.Minute)
+		cause := errors.Join(&llm.HTTPError{StatusCode: 400}, &llm.HTTPError{StatusCode: 503}, &llm.HTTPError{StatusCode: 502})
+		class := ClassifyError(cause)
+		if class != ErrClassProviderRejected {
+			t.Fatalf("job class = %s", class)
+		}
+		b.RecordError("mixed", cause, class, at)
+		if b.IsHealthy("mixed", at) != (i < 2) {
+			t.Fatalf("incorrect breaker state after %d attempts", i+1)
+		}
+	}
+}
 
 func TestJoinedReviewFailurePriority(t *testing.T) {
 	auth := &llm.HTTPError{StatusCode: 401}

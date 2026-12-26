@@ -12,6 +12,7 @@ func TestRecheckRepairCannotClearOtherFailures(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			d := bookTestDraft()
 			d.ID = "review"
+			d.Warnings = []string{store.RecheckIncompleteWarning, "recheck stopped at budget limit before completing; review coverage may be incomplete.", "other warning"}
 			d.Coverage = &store.CoverageSummary{Status: store.CoverageFailed, SelectedFiles: 1, CompletedFiles: 1, SelectedDirections: 2, CompletedDirections: 1, ReusedDirections: 1,
 				RunFailure: &store.RunFailure{Classification: store.FailureFormat, RecheckOnly: true}}
 			d.PendingRechecks = []string{"a", "b"}
@@ -47,6 +48,11 @@ func TestRecheckRepairCannotClearOtherFailures(t *testing.T) {
 			fix("b")
 			fix("other")
 			got := doc.Drafts[0]
+			if len(d.Warnings) != 3 || d.Warnings[0] != store.RecheckIncompleteWarning ||
+				(mode == "all-bound" && (len(got.Warnings) != 1 || got.Warnings[0] != "other warning")) ||
+				(mode != "all-bound" && len(got.Warnings) != 3) {
+				t.Fatalf("wrong warning cleanup: original=%v draft=%v", d.Warnings, got.Warnings)
+			}
 			if got.BlocksAutoPost() != (mode != "all-bound") || (got.Coverage.RunFailure == nil) != (mode == "all-bound") || d.Coverage.RunFailure == nil {
 				t.Fatalf("wrong final gate or original history mutated: %+v", got)
 			}

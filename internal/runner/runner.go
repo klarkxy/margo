@@ -810,9 +810,9 @@ func publicationDraft(ledger Ledger, draft store.Draft) (store.Draft, map[string
 	if err != nil {
 		return draft, commentIDs, err
 	}
-	rechecked := make(map[string]bool, len(draft.Rechecks))
-	for _, recheck := range draft.Rechecks {
-		rechecked[recheck.ID] = true
+	rechecked := make(map[string]int, len(draft.Rechecks))
+	for i, recheck := range draft.Rechecks {
+		rechecked[recheck.ID] = i
 	}
 	draft.Rechecks = slices.Clone(draft.Rechecks)
 	for _, row := range rows {
@@ -820,13 +820,23 @@ func publicationDraft(ledger Ledger, draft store.Draft) (store.Draft, map[string
 		if row.CommentID != 0 {
 			commentIDs[f.ID] = row.CommentID
 		}
-		if draft.Posted != nil || rechecked[f.ID] || (row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear) {
+		if draft.Posted != nil || (row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear) {
 			continue
 		}
-		draft.Rechecks = append(draft.Rechecks, finding.Recheck{
+		prior := finding.Recheck{
 			ID: f.ID, Status: row.Status, Kind: f.Kind, Severity: f.Severity,
 			Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine,
-		})
+		}
+		if i, ok := rechecked[f.ID]; ok {
+			if draft.Rechecks[i].ExecutionFailed {
+				// Keep the prior blocker in the summary and verdict without
+				// treating this failed attempt as a new ledger decision.
+				prior.ExecutionFailed = true
+				draft.Rechecks[i] = prior
+			}
+			continue
+		}
+		draft.Rechecks = append(draft.Rechecks, prior)
 	}
 	return draft, commentIDs, nil
 }
@@ -1134,12 +1144,14 @@ func deletePendingReviews(ctx context.Context, client *gh.Client, draft store.Dr
 	return nil
 }
 
+func findReviewsForCleanup(ctx context.Context, client *gh.Client, draft store.Draft, intent store.PublishIntent) (intentReviews, error) {
+	intent.Rejected422 = true
+	draft.PublishIntent = &intent
+	return findIntentReviews(ctx, client, draft)
+}
+
 func cleanupPendingIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft, intent store.PublishIntent) error {
-	probe := draft
-	intentCopy := intent
-	intentCopy.Rejected422 = true
-	probe.PublishIntent = &intentCopy
-	found, err := findIntentReviews(ctx, client, probe)
+	found, err := findReviewsForCleanup(ctx, client, draft, intent)
 	if err != nil {
 		return err
 	}
@@ -1338,6 +1350,20 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 	if err != nil {
 		return store.PostRecord{}, err
 	}
+	if found.primary.ID == 0 && len(found.parts) > 0 {
+		// A lost primary response can become visible in the cleanup read.
+		// Reconcile everything submitted in either read before resuming.
+		latest, err := findReviewsForCleanup(ctx, client, draft, *intent)
+		if err != nil {
+			return store.PostRecord{}, err
+		}
+		found.primary, found.unsubmitted = latest.primary, latest.unsubmitted
+		for _, part := range latest.parts {
+			if !slices.ContainsFunc(found.parts, func(p gh.PullReview) bool { return p.ID == part.ID }) {
+				found.parts = append(found.parts, part)
+			}
+		}
+	}
 	if found.primary.ID > 0 && found.primary.State != "PENDING" && !found.primary.SubmittedAt.IsZero() {
 		reviewIDs := make([]int64, 0, len(found.parts)+1)
 		for _, part := range found.parts {
@@ -1362,7 +1388,7 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 		// intent even when earlier part reviews have already landed and
 		// Rejected422 was not previously recorded (for example after a crash
 		// or timeout mid-batch).
-		if err := cleanupPendingIntentReviews(ctx, client, draft, *intent); err != nil {
+		if err := deletePendingReviews(ctx, client, draft, found.unsubmitted); err != nil {
 			return store.PostRecord{}, err
 		}
 		if intent.Rejected422 || intent.RejectedWithoutReview {

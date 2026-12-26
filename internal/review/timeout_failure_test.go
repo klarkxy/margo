@@ -125,7 +125,7 @@ func TestBudgetTimeoutWithOnlyTruncatedAndBlockedDirections(t *testing.T) {
 	res, err := Run(t.Context(), Options{Input: truncationTestInput(t), Client: client, Model: "fake", ContextWindow: 1000, Timeout: 500 * time.Millisecond})
 	if !errors.Is(err, ErrReviewTimeout) || !res.TimedOut || res.Coverage == nil || res.Coverage.RunFailure == nil ||
 		res.Coverage.RunFailure.Classification != store.FailureTimeout || res.Coverage.ReviewedDirections() != 0 || res.Coverage.FailedDirections != 2 ||
-		!isTruncatedStop(agentReportByName(t, res, "reviewer-d1").Stats) || agentReportByName(t, res, "reviewer-d1").Failed {
+		len(res.IncompleteDirections) != 2 || !isTruncatedStop(agentReportByName(t, res, "reviewer-d1").Stats) || agentReportByName(t, res, "reviewer-d1").Failed {
 		t.Fatalf("timeout after a valid but truncated reply: err=%v agents=%+v coverage=%+v", err, res.Agents, res.Coverage)
 	}
 }
