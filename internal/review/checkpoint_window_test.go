@@ -39,12 +39,33 @@ func TestCheckpointRestoredSurveyFitsPlannerRequest(t *testing.T) {
 		t.Fatal("planner did not receive a compact survey")
 	}
 	opts.ContextWindow = 512_000
-	if got := restoredPlannerHistory(opts, common, nil, survey); len(got) != len(survey.Messages) {
+	if got, compacted := restoredPlannerHistory(opts, common, nil, survey); compacted || len(got) != len(survey.Messages) {
 		t.Fatal("unnecessary compaction")
 	}
 	common.System = strings.Repeat("system ", 400_000)
-	if restoredPlannerHistory(opts, common, nil, survey) != nil {
+	if got, _ := restoredPlannerHistory(opts, common, nil, survey); got != nil {
 		t.Fatal("system text alone exceeds window")
+	}
+}
+
+func TestCheckpointCompactPlannerMeasurementDoesNotWarmRawSurvey(t *testing.T) {
+	opts, common, _, key := legacyFixture(t)
+	opts.ContextWindow = 32_000
+	opts.surveyTaskText = "task"
+	original := largeCitedSurvey(common)
+	s := opts.Checkpoints
+	c := newCheckpointCoordinator(s, key, "m", false)
+	c.recordSurveyDone(original, AgentReport{Name: "survey"}, "task")
+	short, _, ok := c.surveyState(common, opts, nil)
+	if !ok || len(short.Messages) >= len(original.Messages) {
+		t.Fatal("expected compact planner handoff")
+	}
+	c.recordDirectionsDone([]Direction{{Name: "checks"}}, nil, AgentReport{Name: "planner"}, plannerCache{warm: true, verifiedInput: 8_000}, true)
+	retry := newCheckpointCoordinator(s, key, "m", false)
+	plan := retry.directionsState()
+	if plan == nil || plan.cache.warm || retry.cp.PlannerFullHistory != nil || retry.cp.PlannerPrefixInput != 0 ||
+		len(retry.cp.SurveyMessages) != len(original.Messages) {
+		t.Fatal("applied short-prefix measurement to original history or discarded progress")
 	}
 }
 
@@ -59,7 +80,12 @@ func TestCheckpointFoldedDiffDoesNotReplayDanglingReferences(t *testing.T) {
 				"survey":  {CompletedTurns: 1, Messages: agent.CloneMessagesWithCacheMarks(survey.Messages[:3], nil)},
 				"planner": {BaseHistoryLen: len(survey.Messages), CompletedTurns: 1, Messages: append(agent.CloneMessagesWithCacheMarks(survey.Messages, nil), llm.TextMessage("user", "plan"))},
 			}}
+		full := true
+		cp.PlannerFullHistory, cp.PlannerPrefixInput = &full, 16_000
 		cp.refreshMessages(current, Options{})
+		if !cp.PlannerCold || cp.PlannerFullHistory != nil || cp.PlannerPrefixInput != 0 {
+			t.Fatal("reused a planner measurement after the measured prefix was removed")
+		}
 		if len(cp.SurveyMessages) != 0 || cp.SurveyText == "" || !cp.SurveyDone || len(cp.InProgressAgents) != 1 || cp.InProgressAgents["planner"].CompletedTurns != 1 {
 			t.Fatal("folded evidence survived, or unaffected work was dropped")
 		}
@@ -198,6 +224,34 @@ func TestCheckpointProviderRejectsResume(t *testing.T) {
 	}
 }
 
+func TestCheckpointInvalidPlannerDoesNotRetireOtherProgress(t *testing.T) {
+	s := NewCheckpointStore(t.TempDir())
+	key := strings.Repeat("a", 64)
+	common := CommonPrompts{Repository: "repo", Change: "diff"}
+	current := syntheticSurveyHistory(common, "current survey", "facts")
+	old := syntheticSurveyHistory(common, "obsolete survey", "facts")
+	c := newCheckpointCoordinator(s, key, "home", false)
+	c.recordSurveyDone(agent.Result{Text: "facts", Messages: current}, AgentReport{Name: "survey"}, "current survey")
+	c.saveTurn("planner", agent.TurnCheckpoint{Model: "home", BaseHistoryLen: len(old), CompletedTurns: 1,
+		Messages: append(old, llm.TextMessage("user", "plan"), llm.TextMessage("assistant", "old work"))})
+	c.saveTurn("recheck", agent.TurnCheckpoint{Model: "home", CompletedTurns: 1, Messages: []llm.Message{llm.TextMessage("user", "kept")}})
+	cfg := agent.RunConfig{CheckpointModel: "backup", History: current, MaxTurns: 3}
+	if got, _ := c.agentHooks("planner", cfg); got != nil {
+		t.Fatal("backup adopted a foreign planner")
+	}
+	if cp, err := s.Load(key); err != nil || cp == nil || cp.InProgressAgents["planner"].CompletedTurns != 1 {
+		t.Fatal("backup cleared a foreign planner")
+	}
+	cfg.CheckpointModel = "home"
+	if got, _ := c.agentHooks("planner", cfg); got != nil {
+		t.Fatal("reused a planner with a different survey task")
+	}
+	cp, err := s.Load(key)
+	if err != nil || cp == nil || !cp.SurveyDone || len(cp.InProgressAgents) != 1 || cp.InProgressAgents["recheck"].CompletedTurns != 1 {
+		t.Fatalf("cleanup crossed the planner boundary: %+v %v", cp, err)
+	}
+}
+
 func TestCheckpointRebaseRestoresOnlyDeliveredReceiptRange(t *testing.T) {
 	common := CommonPrompts{Repository: "repo", Change: "change"}
 	prefix := syntheticSurveyHistory(common, "task", "summary")
@@ -239,9 +293,24 @@ func TestCheckpointRebaseRestoresOnlyDeliveredReceiptRange(t *testing.T) {
 		if batch && (rebuttalEvidence{Path: "b.go", Line: 1}).readPath(tracker.reads) == "" {
 			t.Fatal("lost non-receipt batch section")
 		}
+		// A different four-message handoff still has to replace the old
+		// source. The receipt proves only the original requested lines.
+		current := []llm.Message{
+			prefix[0], call("new", "read_file", `{"path":"other.go"}`),
+			output("new", strings.Replace(original, "caller.go", "other.go", 1)), prefix[1],
+		}
+		cfg.History = current
+		equal := workerHistoryForRetry(turn, cfg)
+		if equal == nil || equal.BaseHistoryLen != turn.BaseHistoryLen || equal.Messages[1].Parts[0].ToolUse.ID != "new" ||
+			equal.Messages[6].Parts[0].ToolResult.Content != got || turn.Messages[6].Parts[0].ToolResult.Content != text {
+			t.Fatal("same-length replacement bypassed receipt reconstruction or modified stored evidence")
+		}
 		turn.Messages[2] = output("survey", strings.Replace(original, "caller.go", "other.go", 1))
-		if workerHistoryForRetry(turn, cfg) != nil {
-			t.Fatal("accepted unprovable receipt")
+		for _, history := range [][]llm.Message{prefix, current} {
+			cfg.History = history
+			if workerHistoryForRetry(turn, cfg) != nil {
+				t.Fatal("accepted unprovable receipt")
+			}
 		}
 	}
 }

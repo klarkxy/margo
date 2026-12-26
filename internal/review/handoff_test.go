@@ -34,7 +34,7 @@ func TestWarmCompactHandoffReusesOnlyCompleteHomeTurns(t *testing.T) {
 	opts := Options{Model: "home", ContextWindow: 256_000, surveyTaskText: "task"}
 	common := CommonPrompts{Repository: "repo", Change: "diff"}
 	survey := largeCitedSurvey(common)
-	history, full := directionHistory(opts, common, survey, 5, true)
+	history, full := directionHistory(opts, common, survey, 5, plannerCache{warm: true})
 	if full {
 		t.Fatal("oversized transcript must be compacted")
 	}
@@ -50,7 +50,7 @@ func TestWarmCompactHandoffReusesOnlyCompleteHomeTurns(t *testing.T) {
 	if agent.EstimateMessagesTokens(warm) > handoffTargetMaxTokens {
 		t.Fatal("handoff exceeds budget")
 	}
-	cold, _ := directionHistory(opts, common, survey, 5, false)
+	cold, _ := directionHistory(opts, common, survey, 5, plannerCache{})
 	for _, msgs := range [][]llm.Message{history(Endpoint{Name: "overflow", ContextWindow: home.ContextWindow}), cold(home)} {
 		if len(msgs) != 2 || len(msgs[1].Parts) != 1 || !strings.Contains(msgs[1].Parts[0].Text, "first-source") ||
 			!strings.Contains(msgs[1].Parts[0].Text, "second-source") || strings.Contains(msgs[1].Parts[0].Text, "same-endpoint only") {
@@ -192,6 +192,157 @@ func TestShouldSlimSurveyHistoryGating(t *testing.T) {
 	}
 }
 
+func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
+	common := CommonPrompts{Repository: "repo", Change: strings.Repeat("a", 184_000)}
+	survey := agent.Result{Text: strings.Repeat("facts ", 1_000)}
+	survey.Messages = []llm.Message{
+		{Role: "user", Parts: surveyInitialParts(common, "task")},
+		{Role: "assistant", Parts: []llm.Part{
+			{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "c", Name: "grep", Args: json.RawMessage(`{"pattern":"test"}`)}},
+		}},
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "c", Content: "a.go:10: test"}}}},
+		llm.TextMessage("assistant", survey.Text),
+	}
+	measured := llm.Usage{CacheRead: 52_000, UncachedInput: 3_000}
+	astra := Options{Model: "codex/gpt-6.3-astra", Client: &llm.Client{Provider: llm.Provider{Name: "magpie"}}}
+	surveyCache := astra.surveyCache
+	oneTurn := agent.Stats{Turns: 1}
+	if (Options{}).surveyCache(true, agent.Stats{Turns: 1, StreamDrops: 1}, measured) != (plannerCache{warm: true}) {
+		t.Fatal("other endpoints inherited the Astra policy")
+	}
+	warm := surveyCache(true, oneTurn, measured)
+	for _, tc := range []struct {
+		name, provider string
+		window         int
+		cache          plannerCache
+		wantFull       bool
+	}{
+		{"hot", "magpie", 272_000, warm, true},
+		{"other provider", "other", 272_000, warm, false},
+		{"no fresh usage", "magpie", 272_000, plannerCache{warm: true}, false},
+		{"expired", "magpie", 272_000, surveyCache(false, oneTurn, measured), false},
+		{"multiple planner turns", "magpie", 272_000, surveyCache(true, agent.Stats{Turns: 2}, measured), false},
+		{"different effort on retry", "magpie", 272_000, surveyCache(true, agent.Stats{Turns: 1, StreamDrops: 1}, measured), false},
+		{"low reuse", "magpie", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 32_000, UncachedInput: 23_000}), false},
+		{"reported prompt too large", "magpie", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 95_000}), false},
+		{"window too small", "magpie", 100_000, warm, false},
+		{"reported input exceeds share", "magpie", 120_000, warm, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := Options{Model: "codex/gpt-6.3-astra", EndpointModel: "//codex/gpt-6.3-astra", ContextWindow: tc.window,
+				surveyTaskText: "task", Client: &llm.Client{Provider: llm.Provider{Name: tc.provider}}}
+			history, full := directionHistory(opts, common, survey, 7, tc.cache)
+			home := history(opts.homeEndpoint())
+			overflow := history(Endpoint{Name: "spare", ContextWindow: tc.window})
+			if full != tc.wantFull || (&home[0] == &survey.Messages[0]) != tc.wantFull || len(overflow) != 2 {
+				t.Fatalf("full=%v home=%d overflow=%d", full, len(home), len(overflow))
+			}
+			if !reflect.DeepEqual(home[0], survey.Messages[0]) || !reflect.DeepEqual(overflow[0], survey.Messages[0]) {
+				t.Fatal("changed the common prompt")
+			}
+		})
+	}
+	t.Run("resume without replaying worker turns", func(t *testing.T) {
+		opts := Options{Model: "codex/gpt-6.3-astra", ContextWindow: 272_000, surveyTaskText: "task",
+			Client: &llm.Client{Provider: llm.Provider{Name: "magpie"}}}
+		cps := NewCheckpointStore(t.TempDir())
+		key := strings.Repeat("e", 64)
+		cp := newCheckpointCoordinator(cps, key, opts.Model, false)
+		cp.recordSurveyDone(survey, AgentReport{Name: "survey"}, "task")
+		cp.recordDirectionsDone([]Direction{{Name: "checks"}}, nil, AgentReport{Name: "planner"}, warm, true)
+		base := len(survey.Messages)
+		progress := agent.TurnCheckpoint{Model: opts.Model, BaseHistoryLen: base, CompletedTurns: 1}
+		progress.Messages = append(append([]llm.Message(nil), survey.Messages...), llm.TextMessage("user", "review"), survey.Messages[1], survey.Messages[2])
+		_, save := cp.agentHooks("reviewer-d1", agent.RunConfig{CheckpointModel: opts.Model, History: survey.Messages})
+		save(progress)
+		retry := newCheckpointCoordinator(cps, key, opts.Model, false)
+		plan := retry.directionsState()
+		restored, _, ok := retry.surveyState(common, opts, nil)
+		if !ok || plan == nil || !plan.cache.warm || plan.cache.verifiedInput != warm.verifiedInput || plan.cache.restoredFull == nil || !*plan.cache.restoredFull {
+			t.Fatal("lost measured handoff on restart")
+		}
+		history, full := directionHistory(opts, common, restored, 7, plan.cache)
+		resume, _ := retry.agentHooks("reviewer-d1", agent.RunConfig{CheckpointModel: opts.Model, History: history(opts.homeEndpoint())})
+		if !full || resume == nil || resume.CompletedTurns != 1 {
+			t.Fatal("restored plan invalidated a completed tool turn")
+		}
+		// An estimate beyond the original threshold must not flip the
+		// layout after serialization. A smaller actual window still wins.
+		restored.Messages[1].Parts[0].ToolUse.Args = json.RawMessage(`{"escaped":"` + strings.Repeat("\\u003e", 2_000) + `"}`)
+		if _, full := directionHistory(opts, common, restored, 7, plan.cache); !full {
+			t.Fatal("recomputed layout from serialized argument length")
+		}
+		// The measured planner prompt fits, but the current transcript
+		// estimate is over 45% of the smaller window.
+		opts.ContextWindow = 128_000
+		restored.Messages[1].Parts[0].ToolUse.Args = json.RawMessage(`{"escaped":"` + strings.Repeat("\\u003e", 8_000) + `"}`)
+		if _, full := directionHistory(opts, common, restored, 7, plan.cache); full {
+			t.Fatal("restored layout bypassed current per-worker transcript limit")
+		}
+		restored.Messages[1].Parts[0].ToolUse.Args = json.RawMessage(`{}`)
+		opts.ContextWindow = 96_000
+		if _, full := directionHistory(opts, common, restored, 7, plan.cache); full {
+			t.Fatal("restored history exceeded the new window share")
+		}
+		other := newCheckpointCoordinator(cps, key, "other", false)
+		if saved := other.directionsState(); saved == nil || saved.cache.warm {
+			t.Fatal("reused the original endpoint's cache on failover")
+		}
+		other.recordDirectionsDone([]Direction{{Name: "fallback"}}, nil, AgentReport{Name: "planner"}, warm, true)
+		back := newCheckpointCoordinator(cps, key, opts.Model, false)
+		if saved := back.directionsState(); saved == nil || saved.cache.warm || saved.cache.verifiedInput != 0 {
+			t.Fatal("applied the backup planner's measurement to the original endpoint")
+		}
+	})
+}
+
+func TestResumeRefreshesEqualLengthSurveyPrefix(t *testing.T) {
+	common := CommonPrompts{Repository: "repo", Change: "diff"}
+	raw := []llm.Message{
+		{Role: "user", Parts: surveyInitialParts(common, "task")},
+		{Role: "assistant", Parts: []llm.Part{
+			{Kind: llm.PartReasoning, Reasoning: &llm.ReasoningBlock{Text: "old reasoning"}},
+			{Kind: llm.PartText, Text: "facts", Cache: true},
+		}},
+	}
+	short := slimSurveyHistory(common, "task", agent.Result{Messages: raw, Text: "facts"}, 128_000, true)
+	for _, name := range []string{"planner", "reviewer-d1", "recheck"} {
+		cp := newCheckpointCoordinator(NewCheckpointStore(t.TempDir()), strings.Repeat("a", 64), "home", false)
+		_, save := cp.agentHooks(name, agent.RunConfig{CheckpointModel: "home", History: raw})
+		msgs := append(append([]llm.Message(nil), raw...), llm.TextMessage("user", "worker task"), llm.TextMessage("assistant", "answer"))
+		msgs[3].Parts[0].Cache = true
+		save(agent.TurnCheckpoint{Model: "home", BaseHistoryLen: len(raw), CompletedTurns: 1, Messages: msgs, CacheMarks: agent.ExtractCacheMarks(msgs)})
+		resume, _ := cp.agentHooks(name, agent.RunConfig{CheckpointModel: "home", History: short})
+		if resume == nil || len(short) != len(raw) || !reflect.DeepEqual(resume.Messages[:2], short) ||
+			!reflect.DeepEqual(resume.Messages[2:], msgs[2:]) || !reflect.DeepEqual(resume.CacheMarks, agent.ExtractCacheMarks(resume.Messages)) {
+			t.Fatalf("invalid %s history after window change: %+v", name, resume)
+		}
+		again, _ := cp.agentHooks(name, agent.RunConfig{CheckpointModel: "home", History: raw})
+		if again == nil || !reflect.DeepEqual(again.Messages, msgs) {
+			t.Fatal("changed the stored worker history")
+		}
+	}
+}
+
+func TestWarmSurveyDoesNotRetainLargeUncitedOutput(t *testing.T) {
+	for _, tc := range []struct {
+		summary, overhead int
+		want              bool
+	}{
+		{1_000, 100, true},
+		{1_000, 300, false},
+		{20_000, 2_049, false},
+	} {
+		prefix := llm.TextMessage("user", strings.Repeat("d", 150_000))
+		history := func(n int) []llm.Message {
+			return []llm.Message{prefix, llm.TextMessage("assistant", strings.Repeat("x", 4*n))}
+		}
+		if got := worthKeepingSurvey(history(tc.summary+tc.overhead), history(tc.summary)); got != tc.want {
+			t.Errorf("summary=%d overhead=%d kept=%v", tc.summary, tc.overhead, got)
+		}
+	}
+}
+
 func TestIsPlannerCacheWarm(t *testing.T) {
 	if !isPlannerCacheWarm(llm.Usage{}, 5*time.Second, false) {
 		t.Fatal("zero usage fast planner should default to warm")
@@ -219,7 +370,7 @@ func TestDirectionHistorySharedPerReviewAndWindow(t *testing.T) {
 			llm.TextMessage("assistant", "raw history"),
 		},
 	}
-	historyFor, verbatim := directionHistory(opts, CommonPrompts{}, survey, 4, true)
+	historyFor, verbatim := directionHistory(opts, CommonPrompts{}, survey, 4, plannerCache{warm: true})
 	if !verbatim || &historyFor(opts.homeEndpoint())[0] != &survey.Messages[0] {
 		t.Fatal("worker lost the warm prefix")
 	}
@@ -240,7 +391,7 @@ func TestDirectionHistorySharedPerReviewAndWindow(t *testing.T) {
 	if &other[0] == &results[0][0] {
 		t.Fatal("different windows must have independent budgets")
 	}
-	cold, verbatim := directionHistory(opts, CommonPrompts{}, survey, 4, false)
+	cold, verbatim := directionHistory(opts, CommonPrompts{}, survey, 4, plannerCache{})
 	if verbatim || &cold(opts.homeEndpoint())[0] == &survey.Messages[0] {
 		t.Fatal("cold endpoint used raw history")
 	}

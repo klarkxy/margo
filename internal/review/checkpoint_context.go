@@ -134,6 +134,7 @@ func (cp *Checkpoint) refreshMessages(common CommonPrompts, opts Options) bool {
 		// Keep the summary, plan and completed directions. Workers with a
 		// clean tail can rebase onto the resulting synthetic survey.
 		cp.SurveyMessages, cp.SurveyCache = nil, nil
+		cp.PlannerCold, cp.PlannerPrefixInput, cp.PlannerFullHistory = true, 0, nil
 	}
 	refresh(cp.SurveyMessages)
 	for name, turn := range cp.InProgressAgents {
@@ -176,24 +177,24 @@ func plannerInitial(opts Options, common CommonPrompts, history []llm.Message) [
 
 // A completed survey can outlive the window it was collected in. Check
 // the actual next request, even when the planner has no saved turn yet.
-func restoredPlannerHistory(opts Options, common CommonPrompts, tools []agent.Tool, survey agent.Result) []llm.Message {
+func restoredPlannerHistory(opts Options, common CommonPrompts, tools []agent.Tool, survey agent.Result) (history []llm.Message, compacted bool) {
 	cfg := agent.RunConfig{System: common.System, Tools: tools, ContextWindow: opts.ContextWindow}
 	fits := func(history []llm.Message) bool {
 		task := llm.Message{Role: "user", Parts: plannerInitial(opts, common, history)}
 		return cfg.PromptFits(append(slices.Clip(history), task))
 	}
 	if fits(survey.Messages) {
-		return survey.Messages
+		return survey.Messages, false
 	}
 	if strings.TrimSpace(survey.Text) != "" {
 		if slim := slimSurveyHistory(common, opts.surveyTaskText, survey, opts.ContextWindow, false); fits(slim) {
-			return slim
+			return slim, true
 		}
 		if summary := syntheticSurveyHistory(common, opts.surveyTaskText, survey.Text); fits(summary) {
-			return summary
+			return summary, true
 		}
 	}
-	return nil
+	return nil, false
 }
 
 // Older snapshots predate explicit attempt-only part markers. Only recognize

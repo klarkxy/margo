@@ -73,10 +73,12 @@ type Checkpoint struct {
 	SurveyCache    [][2]int      `json:"survey_cache,omitempty"`
 	SurveyReport   *AgentReport  `json:"survey_report,omitempty"`
 
-	Directions    []Direction         `json:"directions,omitempty"`
-	Assessment    *finding.Assessment `json:"assessment,omitempty"`
-	PlannerReport *AgentReport        `json:"planner_report,omitempty"`
-	PlannerCold   bool                `json:"planner_cold,omitempty"`
+	Directions         []Direction         `json:"directions,omitempty"`
+	Assessment         *finding.Assessment `json:"assessment,omitempty"`
+	PlannerReport      *AgentReport        `json:"planner_report,omitempty"`
+	PlannerCold        bool                `json:"planner_cold,omitempty"`
+	PlannerPrefixInput int                 `json:"planner_prefix_input,omitempty"`
+	PlannerFullHistory *bool               `json:"planner_full_history,omitempty"`
 
 	CompletedReviewers map[string]CompletedReviewer `json:"completed_reviewers,omitempty"`
 
@@ -433,6 +435,7 @@ type checkpointCoordinator struct {
 	outputs              *agent.OutputStore
 	retained             map[string]agent.ResultSource
 	discussionIncomplete func() bool
+	plannerCompacted     bool // This attempt measured a shorter prefix than SurveyMessages.
 	logf                 func(format string, args ...any)
 	store                *CheckpointStore
 	endpoint             string
@@ -585,7 +588,7 @@ func (c *checkpointCoordinator) surveyState(common CommonPrompts, opts Options, 
 		msgs = syntheticSurveyHistory(common, taskText, summaryText)
 	}
 	if len(c.cp.Directions) == 0 {
-		msgs = restoredPlannerHistory(opts, common, toolset, agent.Result{Text: c.cp.SurveyText, Messages: msgs})
+		msgs, c.plannerCompacted = restoredPlannerHistory(opts, common, toolset, agent.Result{Text: c.cp.SurveyText, Messages: msgs})
 		if msgs == nil {
 			return agent.Result{}, AgentReport{}, false
 		}
@@ -613,6 +616,7 @@ func (c *checkpointCoordinator) recordSurveyDone(res agent.Result, report AgentR
 		c.mu.Unlock()
 		return
 	}
+	c.plannerCompacted = false
 	c.cp.SurveyDone = true
 	c.cp.SurveyEndpoint = c.endpoint
 	c.cp.SurveyTask = surveyTaskText
@@ -630,7 +634,7 @@ type savedPlan struct {
 	directions []Direction
 	assessment *finding.Assessment
 	report     AgentReport
-	warm       bool
+	cache      plannerCache
 }
 
 func (c *checkpointCoordinator) directionsState() *savedPlan {
@@ -658,13 +662,18 @@ func (c *checkpointCoordinator) directionsState() *savedPlan {
 	// Preserve the handoff that determined the worker's base history.
 	// Older checkpoints default to warm, as before. A different endpoint
 	// always receives a synthetic history without the original tool turns.
+	cache := plannerCache{warm: !c.cp.PlannerCold && c.cp.SurveyEndpoint == c.endpoint}
+	if cache.warm {
+		cache.verifiedInput = c.cp.PlannerPrefixInput
+		cache.restoredFull = c.cp.PlannerFullHistory
+	}
 	return &savedPlan{
 		directions: dirs, assessment: finding.CloneAssessment(c.cp.Assessment), report: report,
-		warm: !c.cp.PlannerCold && c.cp.SurveyEndpoint == c.endpoint,
+		cache: cache,
 	}
 }
 
-func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, assessment *finding.Assessment, report AgentReport, warm bool) {
+func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, assessment *finding.Assessment, report AgentReport, cache plannerCache, full bool) {
 	if c == nil || len(directions) == 0 {
 		return
 	}
@@ -686,7 +695,14 @@ func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, ass
 	c.cp.Directions = dirs
 	c.cp.Assessment = clonedAssessment
 	c.cp.PlannerReport = &repCopy
-	c.cp.PlannerCold = !warm
+	// A different endpoint or a compacted planner prefix cannot establish
+	// warmth of the original survey on a later switch back.
+	c.cp.PlannerCold = !cache.warm || c.cp.SurveyEndpoint != c.endpoint || c.plannerCompacted
+	c.cp.PlannerPrefixInput, c.cp.PlannerFullHistory = 0, nil
+	if !c.cp.PlannerCold && cache.verifiedInput > 0 {
+		c.cp.PlannerPrefixInput = cache.verifiedInput
+		c.cp.PlannerFullHistory = &full
+	}
 	delete(c.cp.InProgressAgents, "planner")
 	seq := c.markDirtyLocked()
 	c.mu.Unlock()

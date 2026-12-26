@@ -135,6 +135,7 @@ func TestCheckpointResumesAfterTruncatedToolArguments(t *testing.T) {
 	cp := newCheckpointCoordinator(store, key, "home", false)
 	initial := []llm.Part{{Kind: llm.PartText, Text: "task"}}
 	cfg := agent.RunConfig{Model: "home", MaxTurns: 10, Tools: []agent.Tool{staticReadTool{out: "ok"}}}
+	cfg.CheckpointModel = "home"
 	cfg.Resume, cfg.OnCheckpoint = cp.agentHooks("survey", cfg)
 	client := &sequenceStreamer{responses: [][]llm.Event{
 		toolCallEvents("broken", "read_file", `{"path":"unterminated`),

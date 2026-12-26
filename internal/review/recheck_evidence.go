@@ -453,6 +453,8 @@ func runRecheckWithCheckpoint(
 		history = historyFor(slot.Endpoint)
 	}
 	toolset, fileReader := trackRecheckReads(toolset)
+	// runAgent validates this slot's selected history and receipts before
+	// seeding the reader with the accepted worker turns.
 	fileReader.head = opts.Input.Head
 	cfg := agent.RunConfig{
 		Model:           slot.Model,

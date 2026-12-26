@@ -69,15 +69,16 @@ func (c *checkpointCoordinator) agentHooks(name string, cfg agent.RunConfig) (*a
 	var resume *agent.TurnCheckpoint
 	if model := workerCheckpointModel(cfg); ok && (existing.Model == "" || model == "" || existing.Model == model) {
 		clean := existing.ForRetry(cfg.MaxTurns, cfg.MaxTokens)
-		// Repair legacy records even if the next request fails before
-		// generating a new checkpoint. Other workers keep their progress.
-		if clean == nil {
+		resume = workerHistoryForRetry(clean, cfg)
+		// An incompatible planner tail cannot be replayed on the current
+		// survey. Keep an otherwise valid turn rejected only by the window
+		// check in agent.Run, and never retire a fallback's pinned owner.
+		invalidPlanner := name == "planner" && existing.Model == model && model != "" &&
+			inheritedSurveyTask(cfg.History) != "" && resume == nil
+		if clean == nil || invalidPlanner {
 			c.clearInProgressAgent(name)
-		} else {
-			if clean != &existing {
-				c.saveTurn(name, *clean)
-			}
-			resume = workerHistoryForRetry(clean, cfg)
+		} else if clean != &existing {
+			c.saveTurn(name, *clean)
 		}
 	}
 	return resume, func(next agent.TurnCheckpoint) {
@@ -96,16 +97,19 @@ func workerCheckpointModel(cfg agent.RunConfig) string {
 	return strings.TrimSpace(cfg.Model)
 }
 
-// The same endpoint can switch between a verbatim and a slim survey handoff
-// when its reported context window changes. Validate both survey boundaries
-// before joining the current immutable prefix to the saved worker-only tail.
+// A raw survey and its compact replacement can have equal message counts.
+// Always use the currently selected inherited history and revalidate receipts
+// against it. Only a worker with no inherited history needs no rebase.
 func workerHistoryForRetry(turn *agent.TurnCheckpoint, cfg agent.RunConfig) *agent.TurnCheckpoint {
 	model := workerCheckpointModel(cfg)
-	if turn.ValidFor(model, len(cfg.History)) {
-		return turn
+	if turn == nil || !turn.ValidFor(model, turn.BaseHistoryLen) {
+		return nil
 	}
 	n := turn.BaseHistoryLen
-	if turn.Model != model || model == "" || n < 2 || len(cfg.History) < 2 || n >= len(turn.Messages) ||
+	if n == 0 && len(cfg.History) == 0 {
+		return turn
+	}
+	if turn.Model != model || model == "" || n < 2 || len(cfg.History) < 2 ||
 		turn.Messages[n].Role != "user" || turn.Messages[n-1].Role != "assistant" || cfg.History[len(cfg.History)-1].Role != "assistant" {
 		return nil
 	}
