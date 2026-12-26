@@ -370,6 +370,9 @@ func (a *App) attemptRow(c *ui.Context, d *prDetails, at *engine.AttemptView) {
 		ui.Collapsible(c.Key(at.ID), strings.Join(values, "   "), d.expanded("attempt-"+at.ID), func() {
 			ui.Column(c).Gap(sp2).FillWidth().Children(func() {
 				muted(c, strings.Join([]string{a.stage(string(at.Trigger)), shortHead(at.Head), at.ID}, "  ")).Selectable().FillWidth()
+				if reason := a.failureText(at); reason != "" && reason != firstLine(at.Error) {
+					muted(c, reason).FillWidth()
+				}
 				if at.Error != "" {
 					ui.Text(c, at.Error).FillWidth().Selectable().TextColor(pal(c).Danger)
 				}

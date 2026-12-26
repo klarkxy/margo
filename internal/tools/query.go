@@ -23,6 +23,7 @@ type metadataData struct {
 	path, summary, history string
 	notes, lines           []string
 	blob                   FileBlob
+	extraNotes             []string
 	start, end             int
 }
 
@@ -48,11 +49,12 @@ func (env Env) fileStatsData(ctx context.Context, raw json.RawMessage) (metadata
 		return metadataData{}, err
 	}
 	notes = append(notes, rangeNotes...)
-	blob, err := env.headBlob(ctx, rel)
+	entry, err := env.headEntry(ctx, rel)
 	if err != nil {
 		return metadataData{}, err
 	}
-	d := metadataData{path: rel, notes: notes, blob: blob}
+	blob := entry.blob
+	d := metadataData{path: rel, notes: notes, blob: blob, extraNotes: env.headEntryNotes(entry)}
 	if blob.Binary {
 		d.metrics = fileMetrics{Binary: true, Bytes: blob.Size}
 		d.summary = fmt.Sprintf("%s: binary file, %d bytes", rel, blob.Size)
@@ -135,7 +137,7 @@ func (env Env) blameData(ctx context.Context, raw json.RawMessage) (metadataData
 	// The range of a blame must name lines that exist. An end_line of 0
 	// means "to the end of the file", which git does not accept as a line
 	// number, so the range is clamped to the lines of the file.
-	content, origin, readErr := env.readHeadFile(ctx, rel)
+	content, origin, _, readErr := env.readHeadFile(ctx, rel)
 	if readErr != nil {
 		return metadataData{}, fmt.Errorf("blame %s: %s", rel, env.sanitize(readErr.Error()))
 	}
@@ -178,6 +180,20 @@ func (env Env) queryFilesParsed(ctx context.Context, a findArgs) ([]string, *dep
 	if env.localDependencyGlob(a.Glob) {
 		res, err := env.dependencyFiles(ctx, a.Glob)
 		return nil, &res, err
+	}
+	if env.systemCacheGlob(a.Glob) {
+		res, fromRepo, err := env.systemCacheDependencyFiles(ctx, a.Glob)
+		if err != nil {
+			return nil, nil, err
+		}
+		if fromRepo {
+			lines := make([]string, len(res.files))
+			for i, f := range res.files {
+				lines[i] = f.path
+			}
+			return lines, nil, ctx.Err()
+		}
+		return nil, &res, ctx.Err()
 	}
 	lines, err := env.backend().FindFiles(ctx, a.Glob)
 	if err != nil {
@@ -227,6 +243,15 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 	} else {
 		if env.localDependencyGlob(o.glob) {
 			return env.queryDependencyGrep(ctx, o, notes)
+		}
+		if env.systemCacheGlob(o.glob) {
+			res, fromRepo, err := env.systemCacheDependencyFiles(ctx, o.glob)
+			if err != nil {
+				return grepResult{}, err
+			}
+			if !fromRepo {
+				return env.grepWalkResult(ctx, res, o, notes)
+			}
 		}
 		req := GrepRequest{Pattern: o.pattern, Glob: o.glob, IgnoreCase: o.ignoreCase, Context: reqContext, Mode: o.mode, ExcludePath: env.deniedPath}
 		if s, ok := b.(codefs.Searcher); ok {

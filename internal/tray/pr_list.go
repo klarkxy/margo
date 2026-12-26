@@ -250,8 +250,8 @@ func (a *App) reason(it PRItem) string {
 		return a.T("pr.historical")
 	}
 	if it.Attention == attnFailed {
-		if at := it.failureAttempt(); at != nil && at.Error != "" {
-			return firstLine(at.Error)
+		if text := a.failureText(it.failureAttempt()); text != "" {
+			return text
 		}
 	}
 	if it.Attention == attnDraft {

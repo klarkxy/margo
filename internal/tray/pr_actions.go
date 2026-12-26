@@ -40,6 +40,9 @@ func (a *App) prActions(c *ui.Context, it PRItem, d *prDetails) {
 				a.askReview(it, "discard")
 			}
 		case it.Kind == kindFailed && it.Attention == attnFailed:
+			if modelFailure(it.failureAttempt()) && ui.Button(c, a.T("failure.models")).Clicked() {
+				a.jumpSettings("models")
+			}
 			if ui.PrimaryButton(c, a.T("common.retry")).Disabled(disabled).Clicked() {
 				a.reviewAgain(it)
 			}
