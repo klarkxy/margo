@@ -26,6 +26,38 @@ type checkpointHistory struct {
 }
 
 func marshalCheckpoint(cp *Checkpoint) ([]byte, error) {
+	data, err := marshalCheckpointRecord(cp)
+	if err == nil {
+		return data, nil
+	}
+	// The coordinator shares immutable snapshots with concurrent workers.
+	// Repair a private copy only on failure, before grouping shared prefixes.
+	safe := *cp
+	safe.SurveyMessages = safeCheckpointMessages(cp.SurveyMessages)
+	safe.InProgressAgents = maps.Clone(cp.InProgressAgents)
+	for name, turn := range safe.InProgressAgents {
+		turn.Messages = safeCheckpointMessages(turn.Messages)
+		safe.InProgressAgents[name] = turn
+	}
+	return marshalCheckpointRecord(&safe)
+}
+
+func safeCheckpointMessages(messages []llm.Message) []llm.Message {
+	safe := agent.CloneMessagesWithCacheMarks(messages, nil)
+	for _, msg := range safe {
+		for _, part := range msg.Parts {
+			if call := part.ToolUse; call != nil && !json.Valid(call.Args) {
+				call.Args = json.RawMessage("{}")
+			}
+			if block := part.Reasoning; block != nil && !json.Valid(block.Raw) {
+				block.Raw = nil
+			}
+		}
+	}
+	return safe
+}
+
+func marshalCheckpointRecord(cp *Checkpoint) ([]byte, error) {
 	if len(cp.InProgressAgents) == 0 {
 		return json.Marshal(cp)
 	}

@@ -479,6 +479,9 @@ func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
 	}
 	pr.cleanup = nil
 	if pr.obs == nil || pr.obs.State != "open" || !strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA) {
+		if pull.HeadSHA != "" {
+			e.pruneCheckpoints(key, pull.HeadSHA, "")
+		}
 		pr.invalidateChecks()
 		pr.cancelDetail()
 		pr.gen++
@@ -566,6 +569,7 @@ func (e *Engine) closePull(key state.PRKey) error {
 	pr.verificationReason = ""
 	pr.probeRetry = probeRetry{}
 	pr.obs = &policy.Observation{State: "closed"}
+	e.pruneCheckpoints(key, "", "")
 	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed, MatchedRuleIndex: -1}
 	pr.invalidateChecks()
 	pr.cancelDetail()

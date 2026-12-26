@@ -11,6 +11,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
@@ -424,7 +425,7 @@ func renderPriorFindings(prior []source.PriorFinding) string {
 		if len(item.Replies) > 0 {
 			b.WriteString("Thread replies (untrusted):\n")
 			for _, reply := range item.Replies {
-				fmt.Fprintf(&b, "- %s: %s\n", reply.Author, reply.Body)
+				fmt.Fprintf(&b, "- %s: %s\n", reply.Author, gh.NormalizeText(reply.Body))
 			}
 		}
 		b.WriteByte(byte(10))
@@ -440,7 +441,7 @@ func renderPullRequest(pr *source.PRRef) string {
 	if pr == nil {
 		return ""
 	}
-	body := pr.Body
+	body := gh.NormalizeText(pr.Body)
 	if strings.TrimSpace(body) == "" {
 		body = "(empty)"
 	} else if runes := []rune(body); len(runes) > prDescriptionRunes {
@@ -520,7 +521,7 @@ func issueCatalog(pr *source.PRRef) string {
 			}
 		}
 		if item.IsRequirement() {
-			body := item.Body
+			body := gh.NormalizeText(item.Body)
 			if strings.TrimSpace(body) == "" {
 				body = "(empty)"
 			}
@@ -546,7 +547,7 @@ func issueCatalog(pr *source.PRRef) string {
 		item := pr.Issues[i]
 		remaining -= utf8.RuneCountInString(discussionCoverage(item, 0))
 		for _, c := range item.Comments {
-			demand[i] += min(600, utf8.RuneCountInString(c.Body)) + utf8.RuneCountInString(commentHeader(item.Number, c.Author))
+			demand[i] += min(600, utf8.RuneCountInString(gh.NormalizeText(c.Body))) + utf8.RuneCountInString(commentHeader(item.Number, c.Author))
 		}
 	}
 	if remaining < 0 {
@@ -582,6 +583,7 @@ func renderDiscussion(item source.LinkedIssue, budget int) (string, int) {
 	var parts []string
 	for i := len(item.Comments) - 1; i >= 0; i-- {
 		c := item.Comments[i]
+		c.Body = gh.NormalizeText(c.Body)
 		header := commentHeader(item.Number, c.Author)
 		limit := min(600, budget-utf8.RuneCountInString(header))
 		if limit < 64 {

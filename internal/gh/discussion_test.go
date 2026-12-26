@@ -8,6 +8,46 @@ import (
 	"testing"
 )
 
+func TestGitHubReviewTextUsesLF(t *testing.T) {
+	client := issueTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/7", "/repos/o/r/issues/7":
+			fmt.Fprint(w, `{"number":7,"state":"open","body":"a\r\nb\rc","comments":1}`)
+		case "/repos/o/r/issues/7/comments", "/repos/o/r/pulls/7/reviews", "/repos/o/r/pulls/7/comments":
+			fmt.Fprint(w, `[{"id":1,"body":"a\r\nb\rc","in_reply_to_id":2}]`)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	const want = "a\nb\nc"
+	ctx := t.Context()
+	pr, err := client.GetPR(ctx, "o", "r", 7)
+	if err != nil || pr.Body != want {
+		t.Fatalf("pull request: %q %v", pr.Body, err)
+	}
+	issue, err := client.GetIssue(ctx, "o", "r", 7)
+	if err != nil || issue.Body != want || len(issue.Comments) != 1 || issue.Comments[0].Body != want {
+		t.Fatalf("issue: %+v %v", issue, err)
+	}
+	comments, err := client.DiscussionPage(ctx, "o", "r", 7, 1)
+	if err != nil || len(comments) != 1 || comments[0].Body != want {
+		t.Fatalf("comments: %+v %v", comments, err)
+	}
+	reviews, err := client.PullReviewsPage(ctx, "o", "r", 7, 1)
+	if err != nil || len(reviews) != 1 || reviews[0].Body != want {
+		t.Fatalf("reviews: %+v %v", reviews, err)
+	}
+	inline, err := client.PullReviewCommentsPage(ctx, "o", "r", 7, 1)
+	if err != nil || len(inline) != 1 || inline[0].Body != want {
+		t.Fatalf("inline: %+v %v", inline, err)
+	}
+	replies, err := client.ListPullComments(ctx, "o", "r", 7)
+	if err != nil || len(replies) != 1 || replies[0].Body != want {
+		t.Fatalf("replies: %+v %v", replies, err)
+	}
+}
+
 func TestPullReviewsPageAndFilter(t *testing.T) {
 	client := issueTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()

@@ -155,6 +155,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 
 	degradedEffortCap := ""
 
+	cfg.Resume = cfg.Resume.ForRetry(cfg.MaxTurns, cfg.MaxTokens)
 	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
 		priorUsage = cfg.Resume.PriorUsage
@@ -162,15 +163,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		for k, v := range cfg.Resume.ToolCalls {
 			stats.ToolCalls[k] = v
 		}
-		stats.LimitReminderFired = cfg.Resume.LimitReminderFired
-		stats.StopReason = cfg.Resume.StopReason
-		stats.FormatRetries = cfg.Resume.FormatRetries
 		stats.SearchCheckpointFired = cfg.Resume.SearchCheckpointFired
 		stats.StreamDrops = cfg.Resume.StreamDrops
 		streaks = newToolFailureStreak(cfg.Resume.ToolFailureStreaks)
-		limitReminderUsed = cfg.Resume.LimitReminderUsed
-		limitReminderActive = cfg.Resume.LimitReminderActive
-		contextFuseActive = cfg.Resume.ContextFuseActive || cfg.Resume.StopReason == StopReasonContextWindow
 		priorSearchRounds = cfg.Resume.SearchCheckpointRounds
 		priorSearchFired = cfg.Resume.SearchCheckpointFired
 		degradedEffortCap = cfg.Resume.DegradedEffortCap
@@ -203,7 +198,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		return st
 	}
 	emitCheckpoint := func(completedTurn int) {
-		if cfg.OnCheckpoint == nil {
+		if cfg.OnCheckpoint == nil || ctx.Err() != nil || completedTurn >= cfg.MaxTurns ||
+			limitReminderUsed || contextFuseActive || stats.FormatRetries != 0 {
 			return
 		}
 		cp := buildTurnCheckpoint(
@@ -214,9 +210,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			cumulativeUsage(),
 			stats,
 			streaks.clone(),
-			limitReminderUsed,
-			limitReminderActive,
-			contextFuseActive,
 		)
 		cp.SearchCheckpointRounds, cp.SearchCheckpointFired = searchCheckpoint.state()
 		cp.DegradedEffortCap = degradedEffortCap
@@ -448,7 +441,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 					Timestamp:             time.Now(),
 				})
 			}
-			emitCheckpoint(turn)
 			continue
 		}
 		for _, call := range calls {
@@ -495,6 +487,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				stats.SearchCheckpointFired = true
 				injectedCause = "search_checkpoint"
 			}
+		}
+		// Save the completed tool round before injecting attempt-local reminders.
+		// A wrap-up or failed final reply must never replace the last clean turn.
+		if !contextNear && turnToolChoice != llm.ToolChoiceNone && (cfg.MaxTokens <= 0 || cumAfter.Total() < cfg.MaxTokens) {
+			emitCheckpoint(turn)
 		}
 		if contextNear {
 			// The fuse can replace or remove previous tool results.
@@ -551,7 +548,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				Timestamp:             time.Now(),
 			})
 		}
-		emitCheckpoint(turn)
 	}
 }
 

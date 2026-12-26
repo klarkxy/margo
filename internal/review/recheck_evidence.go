@@ -453,9 +453,7 @@ func runRecheckWithCheckpoint(
 		history = historyFor(slot.Endpoint)
 	}
 	toolset, fileReader := trackRecheckReads(toolset)
-	resume, onCheckpoint := cp.agentHooks("recheck", len(history), slot.Name)
 	fileReader.head = opts.Input.Head
-	fileReader.seedFromResumedTurnCheckpoint(resume)
 	cfg := agent.RunConfig{
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
@@ -474,8 +472,6 @@ func runRecheckWithCheckpoint(
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
 		History:         history,
-		Resume:          resume,
-		OnCheckpoint:    onCheckpoint,
 		OnFirstResponse: gateRelease,
 	}
 	task := recheckTaskWithOptions(prior, opts.Language, opts.Experiments.ReasoningFirst)
@@ -487,7 +483,7 @@ func runRecheckWithCheckpoint(
 		initial = []llm.Part{{Kind: llm.PartText, Text: task}}
 	}
 	activeStart := time.Now()
-	res, err := runAgent(ctx, slot.Client, cfg, initial)
+	res, err := cp.runAgent(ctx, "recheck", slot.Client, cfg, initial, fileReader.seedFromResumedTurnCheckpoint)
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("recheck", res.Usage)

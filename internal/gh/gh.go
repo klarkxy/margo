@@ -878,7 +878,7 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		RequestedReviewers: reviewerLogins(payload.RequestedReviewers), BaseRepo: payload.Base.Repo.FullName,
 		Number:            payload.Number,
 		Title:             payload.Title,
-		Body:              payload.Body,
+		Body:              NormalizeText(payload.Body),
 		Author:            payload.User.Login,
 		AuthorID:          payload.User.ID,
 		AuthorAssociation: payload.AuthorAssociation,
@@ -944,6 +944,9 @@ func (c *Client) listReviewsPage(ctx context.Context, path string) ([]PullReview
 		var page []PullReview
 		if err := json.Unmarshal(data, &page); err != nil {
 			return nil, fmt.Errorf("decode GitHub response: %w", err)
+		}
+		for i := range page {
+			page[i].Body = NormalizeText(page[i].Body)
 		}
 		reviews = append(reviews, page...)
 		path = linkNext(header)
@@ -1120,7 +1123,7 @@ func (c *Client) GetIssue(ctx context.Context, owner, repo string, number int) (
 		return Issue{}, fmt.Errorf("GitHub returned issue #%d for #%d", payload.Number, number)
 	}
 	issue := Issue{
-		Number: payload.Number, Title: payload.Title, Body: payload.Body, State: payload.State,
+		Number: payload.Number, Title: payload.Title, Body: NormalizeText(payload.Body), State: payload.State,
 		Author: payload.User.Login, IsPR: payload.PullRequest != nil, CommentCount: -1,
 		CreatedAt: payload.CreatedAt, UpdatedAt: payload.UpdatedAt,
 	}
@@ -1149,7 +1152,7 @@ func (c *Client) GetIssue(ctx context.Context, owner, repo string, number int) (
 		start := max(0, len(comments)+len(issue.Comments)-limit)
 		var earlier []IssueComment
 		for _, comment := range comments[start:] {
-			earlier = append(earlier, IssueComment{Author: comment.User.Login, Body: comment.Body})
+			earlier = append(earlier, IssueComment{Author: comment.User.Login, Body: NormalizeText(comment.Body)})
 		}
 		issue.Comments = append(earlier, issue.Comments...)
 	}
@@ -1202,7 +1205,7 @@ func (c *Client) DiscussionPage(ctx context.Context, owner, repo string, number,
 	comments := make([]DiscussionComment, len(payload))
 	for i, item := range payload {
 		comments[i] = DiscussionComment{
-			ID: item.ID, Author: item.User.Login, Body: item.Body,
+			ID: item.ID, Author: item.User.Login, Body: NormalizeText(item.Body),
 			CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt,
 		}
 	}
@@ -1486,7 +1489,7 @@ type pullCommentPayload struct {
 }
 
 func pullCommentFromPayload(payload pullCommentPayload) PullComment {
-	return PullComment{ID: payload.ID, ReviewID: payload.ReviewID, AuthorID: payload.User.ID, AuthorType: payload.User.Type, InReplyToID: payload.InReplyToID, Author: payload.User.Login, Body: payload.Body, Path: payload.Path, Line: payload.Line, CreatedAt: payload.CreatedAt}
+	return PullComment{ID: payload.ID, ReviewID: payload.ReviewID, AuthorID: payload.User.ID, AuthorType: payload.User.Type, InReplyToID: payload.InReplyToID, Author: payload.User.Login, Body: NormalizeText(payload.Body), Path: payload.Path, Line: payload.Line, CreatedAt: payload.CreatedAt}
 }
 
 var adaptiveCommentPageSizes = []int{100, 25, 10, 5}

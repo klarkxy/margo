@@ -1,0 +1,116 @@
+package review
+
+import (
+	"context"
+	"strings"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+// All four stages validate the same snapshot before replaying messages or
+// crediting read evidence. In particular, an in-flight request timing out says
+// nothing about the health of the preceding completed tool round.
+func (c *checkpointCoordinator) runAgent(ctx context.Context, name string, client agent.Streamer, cfg agent.RunConfig, initial []llm.Part, seed func(*agent.TurnCheckpoint)) (agent.Result, error) {
+	cfg.Resume, cfg.OnCheckpoint = c.agentHooks(name, cfg)
+	// A fallback endpoint can hit its own fuse before it has produced any
+	// checkpoint. It must not erase another endpoint's resumable history.
+	ownsTurn := cfg.Resume != nil
+	if save := cfg.OnCheckpoint; !ownsTurn && save != nil {
+		cfg.OnCheckpoint = func(turn agent.TurnCheckpoint) {
+			ownsTurn = true
+			save(turn)
+		}
+	}
+	if seed != nil {
+		seed(cfg.Resume)
+	}
+	res, err := runAgent(ctx, client, cfg, initial)
+	if ownsTurn {
+		switch res.Stats.StopReason {
+		case agent.StopReasonContextWindow, agent.StopReasonTokens:
+			c.clearInProgressAgent(name)
+		case agent.StopReasonTurns:
+			// A near-limit reminder alone does not mean that the worker
+			// exhausted its turns (notably the short planner stage).
+			if err == nil || classifyFailure(err) == store.FailureTurnLimit {
+				c.clearInProgressAgent(name)
+			}
+		}
+	}
+	return res, err
+}
+
+func (c *checkpointCoordinator) agentHooks(name string, cfg agent.RunConfig) (*agent.TurnCheckpoint, func(agent.TurnCheckpoint)) {
+	if c == nil {
+		return nil, nil
+	}
+	c.mu.Lock()
+	existing, ok := c.cp.InProgressAgents[name]
+	c.mu.Unlock()
+	var resume *agent.TurnCheckpoint
+	if ok {
+		clean := existing.ForRetry(cfg.MaxTurns, cfg.MaxTokens)
+		// Repair legacy records even if the next request fails before
+		// generating a new checkpoint. Other workers keep their progress.
+		if clean == nil {
+			c.clearInProgressAgent(name)
+		} else {
+			if clean != &existing {
+				c.saveTurn(name, *clean)
+			}
+			resume = workerHistoryForRetry(clean, cfg)
+		}
+	}
+	return resume, func(next agent.TurnCheckpoint) { c.saveTurn(name, next) }
+}
+
+// The same endpoint can switch between a verbatim and a slim survey handoff
+// when its reported context window changes. Validate both survey boundaries
+// before joining the current immutable prefix to the saved worker-only tail.
+func workerHistoryForRetry(turn *agent.TurnCheckpoint, cfg agent.RunConfig) *agent.TurnCheckpoint {
+	model := strings.TrimSpace(cfg.CheckpointModel)
+	if model == "" {
+		model = strings.TrimSpace(cfg.Model)
+	}
+	if turn.ValidFor(model, len(cfg.History)) {
+		return turn
+	}
+	n := turn.BaseHistoryLen
+	if turn.Model != model || model == "" || n < 2 || len(cfg.History) < 2 || n >= len(turn.Messages) ||
+		turn.Messages[n].Role != "user" || turn.Messages[n-1].Role != "assistant" || cfg.History[len(cfg.History)-1].Role != "assistant" {
+		return nil
+	}
+	old, current := turn.Messages[0], cfg.History[0]
+	if old.Role != "user" || current.Role != "user" || len(old.Parts) != 3 || len(current.Parts) != 3 {
+		return nil
+	}
+	for i := range old.Parts {
+		if old.Parts[i].Kind != llm.PartText || current.Parts[i].Kind != llm.PartText || old.Parts[i].Text != current.Parts[i].Text {
+			return nil
+		}
+	}
+	rebased := *turn
+	rebased.BaseHistoryLen = len(cfg.History)
+	rebased.Messages = append(append([]llm.Message(nil), cfg.History...), turn.Messages[n:]...)
+	rebased.CacheMarks = agent.ExtractCacheMarks(cfg.History)
+	for _, mark := range turn.CacheMarks {
+		if mark[0] >= n && mark[0] < len(turn.Messages) {
+			rebased.CacheMarks = append(rebased.CacheMarks, [2]int{mark[0] - n + len(cfg.History), mark[1]})
+		}
+	}
+	return &rebased
+}
+
+func (c *checkpointCoordinator) saveTurn(name string, next agent.TurnCheckpoint) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.cp.InProgressAgents[name] = next
+	seq := c.markDirtyLocked()
+	c.mu.Unlock()
+	c.persist(seq)
+}
