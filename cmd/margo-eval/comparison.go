@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 // EvalMetrics holds the unified precision, recall, F1, latency, and token cost
@@ -134,6 +135,7 @@ func WriteSuiteReports(dir string, suite SuiteReport) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Eval suite report: %s\n\n", suite.Dataset)
 	fmt.Fprintf(&b, "- model: `%s`\n- effort: `%s`\n- plan: `%s`\n- cases: %d\n", suite.Model, suite.Effort, suite.Plan, len(suite.Cases))
+	fmt.Fprintf(&b, "- incomplete cases: %d\n", suite.ErrorCases)
 	fmt.Fprintf(&b, "- experiments: conservative_filter=%v, reasoning_first=%v, search_checkpoint=%d\n",
 		suite.Experiments.ConservativeFilter, suite.Experiments.ReasoningFirst, suite.Experiments.SearchCheckpointRounds)
 	fmt.Fprintf(&b, "- precision: %.1f%% (%d/%d)\n- recall: %.1f%% (%d/%d)\n- F1: %.1f%%\n- known false positives hit: %d/%d\n- total latency: %d ms\n- total tokens: %d (cache hit rate: %.1f%%)\n\n",
@@ -144,11 +146,11 @@ func WriteSuiteReports(dir string, suite SuiteReport) error {
 		suite.Metrics.DurationMs,
 		suite.Metrics.TotalTokens, suite.Metrics.CacheHitRate*100)
 	b.WriteString("## Per-case summary\n\n")
-	b.WriteString("| case | precision | recall | F1 | actual | known FP | latency (ms) | tokens | error |\n|---|---|---|---|---|---|---|---|---|\n")
+	b.WriteString("| case | precision | recall | F1 | actual | known FP | latency (ms) | tokens | snapshot warning | error |\n|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, r := range suite.Cases {
-		fmt.Fprintf(&b, "| %s | %.1f%% | %.1f%% | %.1f%% | %d | %d/%d | %d | %d | %s |\n",
+		fmt.Fprintf(&b, "| %s | %.1f%% | %.1f%% | %.1f%% | %d | %d/%d | %d | %d | %s | %s |\n",
 			escapeCell(r.Case), r.Precision*100, r.Recall*100, r.F1*100, r.TotalActual,
-			distinctKnownFalseHits(r.KnownFalseHits), r.KnownFalseTotal, r.DurationMs, r.TotalTokens, escapeCell(r.Error))
+			distinctKnownFalseHits(r.KnownFalseHits), r.KnownFalseTotal, r.DurationMs, r.TotalTokens, escapeCell(r.SnapshotWarning), escapeCell(r.incompleteReason()))
 	}
 	return os.WriteFile(filepath.Join(dir, "suite.md"), []byte(b.String()), 0o600)
 }
@@ -178,6 +180,7 @@ type CaseComparison struct {
 
 // ComparisonReport is the machine-readable paired A/B comparison output.
 type ComparisonReport struct {
+	Diagnostic         string             `json:"diagnostic,omitempty"`
 	LabelA             string             `json:"label_a"`
 	LabelB             string             `json:"label_b"`
 	ExperimentsA       review.Experiments `json:"experiments_a"`
@@ -236,16 +239,29 @@ func diffMetrics(base, treat EvalMetrics) MetricsDelta {
 	}
 }
 
-func (r Report) incomplete() bool {
-	if r.Error != "" || r.TimedOut || len(r.IncompleteDirections) != 0 || len(r.Failures) != 0 || (r.FilterReport != nil && r.FilterReport.Error != "") {
-		return true
+func (r Report) incomplete() bool { return r.incompleteReason() != "" }
+
+func (r Report) incompleteReason() string {
+	switch {
+	case r.Error != "":
+		return r.Error
+	case r.FilterReport != nil && r.FilterReport.Error != "":
+		return "filter: " + r.FilterReport.Error
+	case r.TimedOut:
+		return "timed out"
+	case len(r.IncompleteDirections) > 0:
+		return "incomplete directions"
+	case len(r.Failures) > 0:
+		return "review failure"
+	case r.Coverage != "" && r.Coverage != store.CoverageComplete:
+		return "coverage: " + string(r.Coverage)
 	}
 	for _, a := range r.Agents {
-		if a.Failed || a.Stats.Failed {
-			return true
+		if a.Failed || a.Stats.Failed || a.Error != "" {
+			return "agent failure"
 		}
 	}
-	return false
+	return ""
 }
 
 // Strict comparisons are for controlled experiments. The default still
@@ -260,23 +276,23 @@ func validatePair(a, b SuiteReport) error {
 	byName := map[string]Report{}
 	for _, suite := range []SuiteReport{a, b} {
 		for _, r := range suite.Cases {
-			if r.Case == "" || r.incomplete() || r.Base == "" || r.Head == "" {
-				return fmt.Errorf("missing identity or incomplete run for %q", r.Case)
+			if r.Case == "" {
+				return fmt.Errorf("missing case name")
+			}
+			if reason := r.incompleteReason(); reason != "" {
+				return fmt.Errorf("incomplete run for %q: %s", r.Case, reason)
 			}
 			if r.Model != suite.Model || r.Effort != suite.Effort || r.Plan != suite.Plan || r.Experiments != suite.Experiments {
 				return fmt.Errorf("inconsistent run settings for %q", r.Case)
 			}
-			if r.Experiments.ConservativeFilter != (r.FilterReport != nil && r.FilterReport.Enabled) {
-				return fmt.Errorf("filter execution does not match experiment for %q", r.Case)
+			if err := r.validateInput(); err != nil {
+				return err
 			}
-			matches := 0
-			for _, label := range r.Expected {
-				if label.Matched != nil {
-					matches++
-				}
+			if err := r.validateMeasurements(); err != nil {
+				return err
 			}
-			if r.TotalExpected != len(r.Expected) || r.MatchedExpected != matches || matches > r.TotalActual || distinctKnownFalseHits(r.KnownFalseHits) > r.KnownFalseTotal {
-				return fmt.Errorf("invalid match counts for %q", r.Case)
+			if _, err := r.findingIDs(); err != nil {
+				return err
 			}
 		}
 	}
@@ -289,7 +305,10 @@ func validatePair(a, b SuiteReport) error {
 			return fmt.Errorf("duplicate or unpaired case %q", rb.Case)
 		}
 		delete(byName, rb.Case)
-		if ra.Base != rb.Base || ra.Head != rb.Head || ra.TotalExpected != rb.TotalExpected || ra.KnownFalseTotal != rb.KnownFalseTotal {
+		if ra.InputKind != rb.InputKind || !strings.EqualFold(ra.PatchSHA256, rb.PatchSHA256) || !strings.EqualFold(ra.MergeBase, rb.MergeBase) || ra.ReviewedFiles != rb.ReviewedFiles {
+			return fmt.Errorf("different reviewed inputs for %q", rb.Case)
+		}
+		if !strings.EqualFold(ra.Base, rb.Base) || !strings.EqualFold(ra.Head, rb.Head) || ra.TotalExpected != rb.TotalExpected || ra.KnownFalseTotal != rb.KnownFalseTotal {
 			return fmt.Errorf("different revisions or label counts for %q", rb.Case)
 		}
 		for i := range ra.Expected {
@@ -361,7 +380,7 @@ func CompareSuites(labelA, labelB string, a, b SuiteReport) ComparisonReport {
 		if incompleteB {
 			errB++
 		}
-		if ra.Verdict != "" && rb.Verdict != "" && !incompleteA && !incompleteB {
+		if ra.hasPlannerVerdict() && rb.hasPlannerVerdict() {
 			comparable++
 			if ra.Verdict == rb.Verdict {
 				same++
@@ -405,6 +424,9 @@ func CompareSuites(labelA, labelB string, a, b SuiteReport) ComparisonReport {
 func RenderComparisonMarkdown(c ComparisonReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Paired A/B Eval Comparison: %s vs %s\n\n", c.LabelA, c.LabelB)
+	if c.Diagnostic != "" {
+		fmt.Fprintf(&b, "> Diagnostic only. These scores do not establish accuracy or cost changes. Strict validation failed (%s).\n\n", escapeCell(c.Diagnostic))
+	}
 	fmt.Fprintf(&b, "- paired cases: %d\n", c.PairedCases)
 	if c.ComparableVerdicts > 0 {
 		fmt.Fprintf(&b, "- matching planner verdicts: %d/%d\n", c.MatchingVerdicts, c.ComparableVerdicts)
@@ -506,7 +528,7 @@ func runCompareCommand(args []string) int {
 	fs.SetOutput(os.Stderr)
 	labelA := fs.String("label-a", "baseline", "label for baseline run")
 	labelB := fs.String("label-b", "treatment", "label for treatment run")
-	strict := fs.Bool("strict", false, "require complete, aligned cases with matching revisions, expected labels, negative counts and model settings")
+	strict := fs.Bool("strict", false, "require matching measured inputs, complete costs and agents, aligned labels and model settings")
 	outFlag := fs.String("out", "", "optional output directory for comparison.json and comparison.md")
 	if err := fs.Parse(args[2:]); err != nil {
 		return 2
@@ -525,13 +547,15 @@ func runCompareCommand(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if *strict {
-		if err := validatePair(suiteA, suiteB); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
+	validationErr := validatePair(suiteA, suiteB)
+	if *strict && validationErr != nil {
+		fmt.Fprintln(os.Stderr, validationErr)
+		return 1
 	}
 	comparison := CompareSuites(*labelA, *labelB, suiteA, suiteB)
+	if validationErr != nil {
+		comparison.Diagnostic = validationErr.Error()
+	}
 	if *outFlag != "" {
 		if err := WriteComparisonReports(*outFlag, comparison); err != nil {
 			fmt.Fprintln(os.Stderr, err)

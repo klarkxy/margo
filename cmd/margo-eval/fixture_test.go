@@ -170,7 +170,8 @@ func (m fixtureModel) Stream(_ context.Context, req llm.Request) iter.Seq2[llm.E
 		case strings.Contains(lastText, "review direction"):
 			out = m.text
 		}
-		if yield(llm.Event{Kind: llm.EventTextDelta, Text: out}, nil) {
+		if yield(llm.Event{Kind: llm.EventTextDelta, Text: out}, nil) &&
+			yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 10, Output: 2}}, nil) {
 			yield(llm.Event{Kind: llm.EventDone, StopReason: "stop"}, nil)
 		}
 	}

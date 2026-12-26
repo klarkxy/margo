@@ -211,9 +211,7 @@ func runCaseWithNormalization(ctx context.Context, evalCase Case, repoDir, model
 	}
 	opts.Input = input
 	opts.DebugLogs = logSettings.Debug
-	started := time.Now()
-	result, reviewErr := review.Run(ctx, opts)
-	duration := time.Since(started)
+	report, reviewErr := measureReview(ctx, evalCase, model, opts, "")
 	if outDir == "" {
 		cache, cacheErr := store.CacheDir()
 		if cacheErr != nil {
@@ -224,15 +222,10 @@ func runCaseWithNormalization(ctx context.Context, evalCase Case, repoDir, model
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return "", "", err
 	}
-	report := buildReport(evalCase, model, opts.Effort, opts.Plan, duration, result)
-	report.Experiments = opts.Experiments
-	if reviewErr != nil {
-		report.Error = reviewErr.Error()
-	}
 	if err := writeReports(outDir, report); err != nil {
 		return "", "", err
 	}
-	return outDir, result.LogDir, reviewErr
+	return outDir, report.LogDir, reviewErr
 }
 
 func loadCase(path string) (Case, error) {
@@ -368,6 +361,12 @@ type UnmatchedActual struct {
 }
 
 type Report struct {
+	InputKind            string                             `json:"input_kind,omitempty"`
+	SnapshotWarning      string                             `json:"snapshot_warning,omitempty"`
+	MergeBase            string                             `json:"merge_base,omitempty"`
+	PatchSHA256          string                             `json:"patch_sha256,omitempty"`
+	ReviewedFiles        int                                `json:"reviewed_files"`
+	Coverage             store.CoverageStatus               `json:"coverage,omitempty"`
 	Case                 string                             `json:"case"`
 	Base                 string                             `json:"base,omitempty"`
 	Head                 string                             `json:"head,omitempty"`
@@ -400,6 +399,10 @@ type Report struct {
 	TotalExpected        int                                `json:"total_expected"`
 	TotalActual          int                                `json:"total_actual"`
 	KnownFalseTotal      int                                `json:"known_false_total"`
+
+	missingCost   bool
+	missingCounts bool
+	hasTokenTotal bool
 }
 
 type llmUsage = struct {
@@ -453,7 +456,11 @@ func buildReport(evalCase Case, model, effort, plan string, duration time.Durati
 	report.Base, report.Head = evalCase.Base, evalCase.Head
 	report.TimedOut = result.TimedOut
 	report.IncompleteDirections = result.IncompleteDirections
-	if result.Assessment != nil {
+	if result.Coverage != nil {
+		report.Coverage = result.Coverage.Status
+	}
+	report.Agents = result.Agents
+	if result.Assessment != nil && report.hasPlanner() {
 		report.Verdict = result.Assessment.Verdict
 	}
 	assigned := make([]bool, len(result.Findings))
@@ -515,7 +522,6 @@ func buildReport(evalCase Case, model, effort, plan string, duration time.Durati
 		report.UnmatchedActual = append(report.UnmatchedActual, u)
 	}
 	report.Usage = llmUsage(result.Usage)
-	report.Agents = result.Agents
 	report.Failures = result.Failures
 	report.EvidenceCheck = result.EvidenceCheck
 	report.FilterReport = result.FilterReport
@@ -552,7 +558,19 @@ func writeReports(dir string, report Report) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Eval report: %s\n\n", report.Case)
 	fmt.Fprintf(&b, "- model: `%s`\n- effort: `%s`\n- plan: `%s`\n- duration: %s\n- log artifacts: `%s`\n- precision: %.1f%% (%d/%d)\n- auto recall: %d/%d (%.1f%%)\n- F1: %.1f%%\n- actual findings: %d\n- known false positives hit: %d/%d\n- total tokens: %d\n- cache hit rate: %.1f%%\n", report.Model, report.Effort, report.Plan, report.Duration, report.LogDir, report.Precision*100, report.MatchedExpected, report.TotalActual, report.MatchedExpected, report.TotalExpected, report.AutoRecall*100, report.F1*100, report.TotalActual, distinctKnownFalseHits(report.KnownFalseHits), report.KnownFalseTotal, report.TotalTokens, report.CacheHitRate*100)
-	if report.Verdict != "" {
+	switch report.InputKind {
+	case gitInput:
+		fmt.Fprintf(&b, "- Git base tip: `%s`\n- merge base: `%s`\n- head: `%s`\n", report.Base, report.MergeBase, report.Head)
+	case patchInput:
+		fmt.Fprintf(&b, "- inline patch SHA-256: `%s`\n", report.PatchSHA256)
+	}
+	if report.SnapshotWarning != "" {
+		fmt.Fprintf(&b, "- snapshot warning: %s\n", escapeCell(report.SnapshotWarning))
+	}
+	if report.Coverage != "" {
+		fmt.Fprintf(&b, "- coverage: %s (%d reviewed files)\n", report.Coverage, report.ReviewedFiles)
+	}
+	if report.hasPlannerVerdict() {
 		fmt.Fprintf(&b, "- planner verdict: %s\n", report.Verdict)
 	}
 	if report.incomplete() {
@@ -562,8 +580,8 @@ func writeReports(dir string, report Report) error {
 		fmt.Fprintf(&b, "- experiments: conservative_filter=%v, reasoning_first=%v, search_checkpoint=%d\n",
 			report.Experiments.ConservativeFilter, report.Experiments.ReasoningFirst, report.Experiments.SearchCheckpointRounds)
 	}
-	if report.Error != "" {
-		fmt.Fprintf(&b, "- error: %s\n", report.Error)
+	if reason := report.incompleteReason(); reason != "" {
+		fmt.Fprintf(&b, "- error: %s\n", escapeCell(reason))
 	}
 	b.WriteString("\n")
 	b.WriteString("## Expected findings\n\n")

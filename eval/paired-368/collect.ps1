@@ -12,6 +12,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$Root = (Get-Item -LiteralPath $Root).FullName
 $model = 'magpie/remote-magpie/group/deepseek-v4.1-flash'
 $arms = [ordered]@{
     base = @{}
@@ -27,9 +28,27 @@ function Read-Measurement([string] $CaseName, [string] $Arm) {
     if (-not (Test-Path -LiteralPath $file)) {
         $file = Join-Path $dir "cases/$CaseName/report.json"
     }
-    $r = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json -AsHashtable
+    # Hash the same bytes that are parsed. The archived reports predate
+    # input_kind. Match those exact originals before reusing verified metadata.
+    $bytes = [IO.File]::ReadAllBytes([IO.Path]::GetFullPath($file))
+    $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    $r = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable
+    if (!$r.Contains('input_kind')) {
+        $archive = Get-Content -LiteralPath (Join-Path $PSScriptRoot "$Arm.json") -Raw | ConvertFrom-Json -AsHashtable
+        $verified = @($archive.cases | Where-Object {
+            $_.case -ceq $CaseName -and $_.report_sha256 -ceq $digest -and
+            $_.base -ceq $r.base -and $_.head -ceq $r.head
+        })
+        if ($verified.Count -ne 1) { throw "Unverified historical input for $where" }
+        foreach ($key in 'input_kind','merge_base','reviewed_files','coverage') {
+            $r[$key] = $verified[0][$key]
+        }
+    }
     if ($r.case -cne $CaseName -or $r.model -cne $model -or $r.effort -cne 'low' -or
         $r.plan -cne 'survey' -or !$r.base -or !$r.head -or !$r.verdict -or
+        $r.input_kind -cne 'git' -or !$r.merge_base -or $r.patch_sha256 -or
+        $r.coverage -cne 'complete' -or $r.reviewed_files -le 0 -or
+        $null -eq $r.duration_ms -or $r.duration_ms -lt 0 -or
         $r.error -or $r.timed_out -or $r.incomplete_directions.Count -or $r.failures.Count -or
         $r.filter_report.error -or !$r.evidence_check -or !$r.agents.Count) {
         throw "Unexpected settings or incomplete result for $where"
@@ -44,18 +63,24 @@ function Read-Measurement([string] $CaseName, [string] $Arm) {
     $manifest = Get-Content -LiteralPath (Join-Path $log 'manifest.json') -Raw | ConvertFrom-Json -AsHashtable
     $metrics = Get-Content -LiteralPath (Join-Path $log 'metrics.json') -Raw | ConvertFrom-Json -AsHashtable
     $usage = Get-Content -LiteralPath (Join-Path $log 'usage.json') -Raw | ConvertFrom-Json -AsHashtable
-    if ($manifest.status -cne 'complete' -or $metrics.agents.Count -ne $r.agents.Count) {
+    if ($manifest.status -cne 'complete' -or $manifest.coverage.selected.Count -ne $r.reviewed_files -or
+        $metrics.agents.Count -ne $r.agents.Count -or
+        'planner' -cnotin $r.agents.kind -or 'reviewer' -cnotin $r.agents.kind -or 'survey' -cnotin $r.agents.kind) {
         throw "Coverage or agent mismatch for $where"
     }
     foreach ($a in $metrics.agents) {
         if ("magpie/$($a.model)" -cne $model -or $a.effort -cne 'low') { throw "Agent settings drift for $where" }
+        if ($a.zero_usage_turns -ne 0) { throw "Incomplete agent usage for $where" }
     }
     foreach ($key in 'uncached_input','cache_read','cache_write','output','reasoning') {
-        if ($null -eq $r.usage[$key] -or $r.usage[$key] -ne $usage.total[$key]) { throw "Usage mismatch for $where" }
+        if ($null -eq $r.usage[$key] -or $r.usage[$key] -lt 0 -or $r.usage[$key] -ne $usage.total[$key]) { throw "Usage mismatch for $where" }
     }
 
+    $total = $r.usage.uncached_input + $r.usage.cache_read + $r.usage.cache_write + $r.usage.output
+    if ($total -le 0 -or $total -ne $r.total_tokens) { throw "Invalid token total for $where" }
+
     $row = [ordered]@{}
-    foreach ($key in 'case','base','head','model','effort','plan','experiments','verdict','duration_ms',
+    foreach ($key in 'case','base','head','input_kind','merge_base','reviewed_files','model','effort','plan','experiments','verdict','duration_ms',
                      'matched_expected','total_expected','total_actual','known_false_total','usage') {
         $row[$key] = $r[$key]
     }
@@ -68,11 +93,22 @@ function Read-Measurement([string] $CaseName, [string] $Arm) {
     })
     $row.known_false_hits = @(foreach ($hit in $r.known_false_hits) { [ordered]@{known_id=$hit.known_id; actual_id=$hit.actual_id} })
     $row.unmatched_actual = @(foreach ($actual in $r.unmatched_actual) { @{id=$actual.id} })
-    if ($row.unmatched_actual.Count + $row.known_false_hits.Count + $r.matched_expected -ne $r.total_actual) {
+    if ($row.expected.Count -ne $r.total_expected -or @($row.expected | Where-Object { $_.matched }).Count -ne $r.matched_expected -or
+        $row.unmatched_actual.Count + $row.known_false_hits.Count + $r.matched_expected -ne $r.total_actual) {
         throw "Finding count mismatch for $where"
     }
+    $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $actualIDs = @(
+        foreach ($label in $row.expected) { if ($label.matched) { $label.matched.id } }
+        foreach ($hit in $row.known_false_hits) { $hit.actual_id }
+        foreach ($actual in $row.unmatched_actual) { $actual.id }
+    )
+    foreach ($id in $actualIDs) {
+        if ([string]::IsNullOrWhiteSpace($id) -or !$ids.Add($id)) { throw "Invalid finding ID for $where" }
+    }
+    if ($ids.Count -ne $r.total_actual) { throw "Missing finding ID for $where" }
     $row.agents = @(foreach ($a in $r.agents) {
-        if ($a.failed -or $a.stats.failed) { throw "Failed agent for $where" }
+        if ($a.failed -or $a.stats.failed -or $a.error -or !$a.kind -or $a.stats.turns -le 0) { throw "Failed or unmeasured agent for $where" }
         $stats = [ordered]@{turns=$a.stats.turns}
         foreach ($key in 'search_checkpoint_fired','stop_reason','stream_drops') {
             if ($a.stats[$key]) { $stats[$key] = $a.stats[$key] }
@@ -85,6 +121,11 @@ function Read-Measurement([string] $CaseName, [string] $Arm) {
     }
     if ($r.filter_report) {
         $f = $r.filter_report
+        if ($null -eq $f.evaluated_count -or $null -eq $f.kept_count -or $f.kept_count -ne $r.total_actual -or
+            $f.evaluated_count -ne ($f.kept_count + $f.removed.Count) -or
+            ($f.evaluated_count -gt 0) -ne ('filter' -cin $r.agents.kind)) {
+            throw "Filter measurement mismatch for $where"
+        }
         $row.filter_report = [ordered]@{enabled=$f.enabled; evaluated_count=$f.evaluated_count; kept_count=$f.kept_count}
         foreach ($key in 'removed','downgraded','vetoed') {
             $row.filter_report[$key] = @(foreach ($record in $f[$key]) { @{ground=$record.ground} })
@@ -95,7 +136,7 @@ function Read-Measurement([string] $CaseName, [string] $Arm) {
         }
     }
     $row.coverage = $manifest.status
-    $row.report_sha256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    $row.report_sha256 = $digest
     return $row
 }
 

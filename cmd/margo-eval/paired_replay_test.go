@@ -60,20 +60,9 @@ func TestPaired368Replay(t *testing.T) {
 		}
 		var hits int
 		for _, r := range suite.Cases {
-			actual := map[string]bool{}
-			for _, e := range r.Expected {
-				if e.Matched != nil {
-					actual[e.Matched.ID] = true
-				}
-			}
-			for _, a := range r.UnmatchedActual {
-				actual[a.ID] = true
-			}
-			for _, a := range r.KnownFalseHits {
-				actual[a.ActualID] = true
-			}
-			if actual[""] || len(actual) != r.TotalActual {
-				t.Fatalf("%s/%s: missing or repeated finding IDs", r.Case, arm)
+			actual, err := r.findingIDs()
+			if err != nil {
+				t.Fatalf("%s: %v", arm, err)
 			}
 			for _, e := range r.Expected {
 				key := reference{r.Case, e.ID}

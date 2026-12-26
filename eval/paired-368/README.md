@@ -1,6 +1,6 @@
 # #368 同基线对照评测
 
-2026-12-26 UTC，Windows amd64，Go 1.27.4。审查代码固定在 #421 合并后的 `cde2f5215eb19263e36c2c4e14516412af7f97fd`，使用本次评测入口。六个公开变更各跑四次，全关基线由三项对照共享。24 次覆盖状态均为 complete，共 121 个 Agent、705 轮。逐 Agent 核对到的模型均为 `magpie/remote-magpie/group/deepseek-v4.1-flash`，effort 为 low，没有零用量轮次。
+2026-12-26 UTC，Windows amd64，Go 1.27.4。审查代码固定在 #421 合并后的 `cde2f5215eb19263e36c2c4e14516412af7f97fd`，使用 `8edcc9f7` 收录的评测入口。六个公开变更各跑四次，全关基线由三项对照共享。24 次覆盖状态均为 complete，共 121 个 Agent、705 轮。逐 Agent 核对到的模型均为 `magpie/remote-magpie/group/deepseek-v4.1-flash`，effort 为 low，没有零用量轮次。
 
 **结论**  继续启用确定性引用检查。保守二次核查和推理前置保持可选。放弃把第五轮提醒作为通用默认策略。该轮实测保留了当时的审查代码与默认值。
 
@@ -9,6 +9,10 @@
 | 保守二次核查 | **保持可选**。评测基线关闭，#415 后常规审查默认开启。#419 版本对 24 条候选执行了 6 次核查，删除、降级、否决、失败放行均为 0。直接增加 89,509 token，未展示过滤收益。建议保留配置能力，单独评审常规默认值。 |
 | 推理前置 | **保持可选**。规划器裁决与基线一致 5/6，按故障复核少命中一项，总 token 增加 61.0%。实测版本还改变了可选字段，不能据此认定字段顺序本身有效或有害。 |
 | 第五轮搜索检查点 | **放弃通用默认方案**。17 个审查方向中 8 个触发，覆盖 5/6 病例。位置漏报率仍为 25%，复核漏报率从 25% 升至 37.5%。总轮次从 139 增至 176，耗时合计增加 8.6%。未移除实验开关。 |
+
+### 历史结果的适用范围
+
+下表描述 2026-12-26 UTC 的六个病例。它们使用当时的审查代码和提示词，不能证明后续版本的准确率或成本变化。没有用新运行替换原始测量，也没有将不同修订或不同输入来源的报告拼成一组。
 
 ## 质量
 
@@ -75,7 +79,7 @@
 
 ### 离线复算
 
-在仓库根目录执行。四份 JSON 只保留计数、标签位置、裁决、finding ID、各 Agent 轮次、引用统计、过滤动作及原始报告摘要。汇总不需要模型、数据集、原仓库或 GitHub。以下 PowerShell 命令会将三个比较输出到临时目录。
+在仓库根目录执行。四份 JSON 保留输入标识、计数、标签位置、裁决、finding ID、各 Agent 轮次、引用统计、过滤动作及原始报告摘要。汇总不需要模型、数据集、原仓库或 GitHub。以下 PowerShell 命令会将三个比较输出到临时目录。
 
 ```powershell
 $study = 'eval/paired-368'
@@ -87,15 +91,21 @@ foreach ($arm in 'filter','reason','check') {
 go test -count=1 -v ./cmd/margo-eval -run '^TestPaired368Replay$'
 ```
 
-复算测试对照 [audit.csv](audit.csv) 验证每个引用的 finding ID 确实出现在该次报告中，禁止在同一病例中重复记分，并重算两种口径。表中空单元格表示无可确认命中。原始报告含模型文本和机器路径，只保存在本地。JSON 中的 `report_sha256` 可与相应原件核对。仅凭精简数据可复算数值，无法独立重判全部分析文本。
+复算测试先核对每次审查的完整覆盖状态、实测用量、报告明细与总数。位置命中、已知负标签命中与未匹配项中的 finding ID 必须非空，在同一病例的同一次审查中只能出现一次。随后对照 [audit.csv](audit.csv) 验证引用的 finding ID，禁止重复记分，并重算两种口径。表中空单元格表示无可确认命中。原始报告含模型文本和机器路径，只保存在本地。JSON 中的 `report_sha256` 可与相应原件核对。仅凭精简数据可复算数值，无法独立重判全部分析文本。
+
+### 输入信息的事后核验
+
+原始报告没有单独记录输入来源、合并基点和审查文件数。此次仅在四份简报的每个病例中补录 `input_kind`、`merge_base`、`reviewed_files`。全部 24 份报告的 SHA-256 与留存摘要一致。用留存的 Git 快照按报告中固定的 base 和 head 重新解析共同祖先，并逐份核对当时的覆盖清单、改动行数和差异字节数。三个 AACR 样本的原始记录均无内联补丁，三个 DS-Bot 样本使用本地 Git 范围。四组因此都标为 `git`。原报告、测量日期、耗时、计数、审计表和原件摘要保持不变。
+
+历史数据的 24 次覆盖均为 complete，逐次核对了用量和规划器记录。核对输入只读取本地文件并重建提交范围，没有发起模型请求。采集脚本仅在病例、实验组、修订号和原始文件摘要完全对应时，才为缺少输入标识的原件取回已核验的历史字段。其他旧报告仅可用默认比较模式诊断。
 
 ### 重新运行模型
 
-若要复现当时的实验条件，请使用带评测入口且尚未修正 `existing_code` 的提交 `8edcc9f7`。使用现行版本重跑时，应将结果作为新一轮实验单独记录。
+当时的评测入口见 `8edcc9f7`，该版本尚未修正 `existing_code`，也未记录严格配对所需的输入身份。用现行版本重跑时，请单独归档四组新结果，以下步骤适用于新的采集流程。
 
 1. 从本地公开 DS-Bot 的指定 base、head 和共同祖先准备独立的 Git 快照。本轮只保留三段范围需要的提交、树和文件对象，保留浅历史边界。没有运行病例中的 npm 安装脚本。
 2. 从 [官方标签库](https://huggingface.co/datasets/Alibaba-Aone/aacr-bench) 的 `372237f3c35ef61e3eeb90e1fcb0eb465c19bef2` 取 `data/v2.1/dataset.json`，SHA-256 为 `001c4b1c4f864c9dba72f7b36693e7ad80fc4fc995965c89541f4f198dc125ca`。本地解析得到 863 条评论、148 个 PR。选择事先确定的三个多文件 PR，保留它们的全部五条 Code Defect 标注。
 3. 从 [官方快照库](https://huggingface.co/datasets/Alibaba-Aone/aacr-bench-repos) 的 `6f0a49005a246a3df5369731c7445968052801e2` 取 `repos/browser-use__browser-use.tar.gz`、`repos/gofr-dev__gofr.tar.gz` 和同目录 `SHA256SUMS`。本轮逐件校验，使用干净 Git 目录，仅导入各自的 `.git/objects` 与 `.git/shallow`。保留上游许可，不在这里分发快照或评论原文。
 4. 按 [命令说明](../EXPERIMENTS.md) 构建 `margo-eval`。在独立临时根目录 `$Root` 下放置 `data/dataset.json`、`repos/Fei-Craft/DS-Bot`、`repos/browser-use/browser-use` 和 `repos/gofr-dev/gofr`。对每个病例使用独立进程环境。Windows 下将 `APPDATA`、`LOCALAPPDATA` 分别设为 `$Root/state/<id>/config` 和 `$Root/state/<id>/cache`，将 `TEMP`、`TMP` 指向本轮临时目录。本轮本机 Magpie 未提供自动发现使用的实例标识，核实网关进程后在独立配置中指定回环地址与 openai-chat 协议。输出语言 zh，worker 并发上限 2，模型上下文窗口 1,048,576。Git 仅允许 file 协议，禁用延迟拉取、终端提示及系统与全局 Git 配置。
 5. 对 DS-Bot 使用 `run eval/cases/<id>.json --local-repo "$Root/repos/Fei-Craft/DS-Bot"`，对 AACR 使用 `aacr "$Root/data/dataset.json" --repo-root "$Root/repos" --sample <id>`。统一追加 `--model magpie/remote-magpie/group/deepseek-v4.1-flash --effort low --plan survey --timeout 8m --out "$Root/runs/<id>/<arm>"`。B 不追加实验参数，F、R、C 分别只加 `--conservative-filter`、`--reasoning-first`、`--search-checkpoint 5`。使用新输出目录。单例四臂串行，至多两个病例并行。上游缓存、模型随机性和并行调度均可能导致重跑变化。
-6. 运行 `./eval/paired-368/collect.ps1 -Root $Root -Out "$Root/measurements"`。脚本要求 PowerShell 7.2 以上，仅对本轮目录的同机原始结果运行。它检查逐个 Agent 的模型与 effort、每个实验开关、完整覆盖和用量，导出精简的四套数据。对新数据使用上方的比较命令。重新核对新一轮的故障描述和 ID，旧审计表只适用于这批原始报告。
+6. 运行 `./eval/paired-368/collect.ps1 -Root $Root -Out "$Root/measurements"`。脚本要求 PowerShell 7.2 以上，仅对本轮目录的同机原始结果运行。它检查逐个 Agent 的模型与 effort、每个实验开关、完整覆盖和用量，导出精简的四套数据。比较新数据前把上方的 `$study` 指向新输出目录，仅执行三组 `compare --strict`。重新核对新一轮的故障描述和 ID。旧审计表及 `TestPaired368Replay` 只适用于原来这批报告。

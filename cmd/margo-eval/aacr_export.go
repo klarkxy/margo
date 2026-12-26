@@ -29,6 +29,26 @@ type aacrRow struct {
 
 var aacrPR = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)/?$`)
 
+// Inspect only the record shape before decoding either format. In particular,
+// a flat row's extra id need not be a string, and a legacy PR may retain
+// upstream commit metadata (including null) or have zero annotations.
+func isAACRRow(fields map[string]json.RawMessage) bool {
+	for _, key := range []string{"ground_truth", "expected", "defects", "issues", "comments", "review_comments", "known_false", "false_positives"} {
+		if list := fields[key]; len(list) > 0 && list[0] == '[' {
+			return false
+		}
+	}
+	if fields["from_line"] != nil || fields["to_line"] != nil {
+		return true
+	}
+	for _, key := range []string{"patch", "diff", "unified_diff", "base", "base_sha", "base_commit", "head", "head_sha", "head_commit"} {
+		if val := fields[key]; len(val) > 0 && val[0] == '"' && string(val) != `""` {
+			return false
+		}
+	}
+	return fields["pr_source_commit"] != nil || fields["pr_target_commit"] != nil || fields["pr_url"] != nil || fields["side"] != nil
+}
+
 func (s *AACRSample) decodeRow(data []byte) error {
 	var row aacrRow
 	if err := json.Unmarshal(data, &row); err != nil {
@@ -53,7 +73,7 @@ func (s *AACRSample) decodeRow(data []byte) error {
 	}
 	*s = AACRSample{
 		ID: parts[1] + "#" + parts[2], Repo: parts[1], PRNumber: number,
-		Base: row.Source, Head: row.Target, Language: row.Language, flat: true,
+		Base: strings.ToLower(row.Source), Head: strings.ToLower(row.Target), Language: row.Language, flat: true,
 		Comments: []AACRComment{{
 			Path: row.Path, StartLine: row.From, EndLine: row.To,
 			Summary: row.Note, Kind: row.Category, FalsePositive: *row.Label == 0,

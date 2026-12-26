@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
-	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/review"
@@ -107,6 +106,13 @@ type AACRSample struct {
 }
 
 func (s *AACRSample) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if isAACRRow(fields) {
+		return s.decodeRow(data)
+	}
 	var raw struct {
 		ID             string        `json:"id"`
 		SampleID       string        `json:"sample_id"`
@@ -146,16 +152,11 @@ func (s *AACRSample) UnmarshalJSON(data []byte) error {
 		ReviewComments []AACRComment `json:"review_comments"`
 		KnownFalse     []AACRComment `json:"known_false"`
 		FalsePositives []AACRComment `json:"false_positives"`
-
-		SourceCommit json.RawMessage `json:"pr_source_commit"`
-		TargetCommit json.RawMessage `json:"pr_target_commit"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	if raw.SourceCommit != nil || raw.TargetCommit != nil {
-		return s.decodeRow(data)
-	}
+	*s = AACRSample{}
 	s.Repo = firstNonEmpty(raw.Repo, raw.Repository, raw.RepoURL, raw.RepoName)
 	s.LocalRepo = firstNonEmpty(raw.LocalRepo, raw.RepoDir)
 	s.PRNumber = firstPositive(raw.PRNumber, raw.PullNumber)
@@ -173,7 +174,13 @@ func (s *AACRSample) UnmarshalJSON(data []byte) error {
 	s.Language = firstNonEmpty(raw.Language, raw.Lang)
 	s.Base = firstNonEmpty(raw.Base, raw.BaseCommit, raw.BaseSHA)
 	s.Head = firstNonEmpty(raw.Head, raw.HeadCommit, raw.HeadSHA)
-	s.Patch = firstNonEmpty(raw.Patch, raw.Diff, raw.UnifiedDiff)
+	// Preserve whitespace on the last patch line, including in its digest.
+	for _, patch := range []string{raw.Patch, raw.Diff, raw.UnifiedDiff} {
+		if strings.TrimSpace(patch) != "" {
+			s.Patch = patch
+			break
+		}
+	}
 	for _, list := range [][]AACRComment{raw.GroundTruth, raw.Expected, raw.Defects, raw.Issues, raw.Comments, raw.ReviewComments} {
 		if len(list) > 0 {
 			s.Comments = append([]AACRComment(nil), list...)
@@ -295,6 +302,9 @@ func (s AACRSample) ToCase(repoRoot string) (Case, error) {
 		return Case{}, errors.New("AACR sample missing id")
 	}
 	repo := resolveAACRRepoPath(s, repoRoot)
+	if repo == "" && (strings.TrimSpace(s.LocalRepo) != "" || strings.TrimSpace(s.Repo) != "") {
+		return Case{}, fmt.Errorf("AACR sample %q: invalid repository path or outside --repo-root", name)
+	}
 	if repo == "" && strings.TrimSpace(s.Patch) == "" {
 		return Case{}, fmt.Errorf("AACR sample %q requires either repo/local_repo or inline patch", name)
 	}
@@ -396,15 +406,24 @@ func resolveAACRRepoPath(s AACRSample, repoRoot string) string {
 		if repoRoot == "" {
 			return local
 		}
-		if filepath.IsAbs(local) {
-			root, err := filepath.Abs(repoRoot)
-			if err != nil {
-				return ""
+		root, err := filepath.Abs(repoRoot)
+		if err != nil {
+			return ""
+		}
+		cwdPath, err := filepath.Abs(local)
+		if err != nil {
+			return ""
+		}
+		// Prefer an existing legacy CWD-relative checkout inside the root.
+		// An absolute checkout may use the physical path of a linked root.
+		rel, err := filepath.Rel(root, cwdPath)
+		if err == nil && filepath.IsLocal(rel) {
+			if _, err := os.Stat(filepath.Join(cwdPath, ".git")); err == nil || filepath.IsAbs(local) {
+				return filepath.Join(repoRoot, rel)
 			}
-			local, err = filepath.Rel(root, local)
-			if err != nil {
-				return ""
-			}
+		}
+		if filepath.IsAbs(local) && !strings.HasPrefix(strings.ReplaceAll(local, "\\", "/"), "//") && checkSnapshotPath(root, cwdPath) == nil {
+			return cwdPath
 		}
 		if !filepath.IsLocal(local) {
 			return ""
@@ -538,18 +557,6 @@ func safeRelativePatchPath(p string) (string, bool) {
 		return "", false
 	}
 	return clean, true
-}
-
-func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd, err := gitx.Command(ctx, dir, args...)
-	if err != nil {
-		return "", err
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(out)))
-	}
-	return strings.TrimSpace(string(out)), nil
 }
 
 // BuildOfflineInputFromAACR builds a pure-offline ReviewInput from an AACRSample
@@ -705,8 +712,13 @@ func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outD
 		return rep, err
 	}
 
-	repoDir, release, localErr := localSnapshot(ctx, evalCase.Repo, repoRoot, &evalCase)
-	if strings.TrimSpace(sample.Patch) != "" && localErr != nil {
+	var repoDir string
+	var release func()
+	var localErr error
+	if evalCase.Repo != "" && evalCase.Base != "" && evalCase.Head != "" {
+		repoDir, release, localErr = localSnapshot(ctx, evalCase.Repo, repoRoot, &evalCase)
+	}
+	if repoDir == "" && strings.TrimSpace(sample.Patch) != "" && (localErr == nil || errors.Is(localErr, errSnapshotUnavailable)) {
 		input, cleanup, err := BuildOfflineInputFromAACR(ctx, sample)
 		if err != nil {
 			rep := buildFailureReport(evalCase, model, opts.Effort, opts.Plan, opts.Experiments, time.Since(started), err)
@@ -717,12 +729,9 @@ func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outD
 		evalCase = normalizeCasePathsAgainstDiff(evalCase, input.Diff)
 		opts.Input = input
 		opts.DebugLogs = logSettings.Debug
-		result, reviewErr := review.Run(ctx, opts)
-		duration := time.Since(started)
-		report := buildReport(evalCase, model, opts.Effort, opts.Plan, duration, result)
-		report.Experiments = opts.Experiments
-		if reviewErr != nil {
-			report.Error = reviewErr.Error()
+		report, reviewErr := measureReview(ctx, evalCase, model, opts, sample.Patch)
+		if localErr != nil {
+			report.SnapshotWarning = "using inline patch: " + localErr.Error()
 		}
 		if outDir != "" {
 			if err := os.MkdirAll(outDir, 0o755); err != nil {
@@ -859,6 +868,9 @@ func runAACRCommand(args []string) int {
 			Timeout:       settings.Timeout,
 			Experiments:   *expFlags,
 		}, logSettings)
+		if rep.SnapshotWarning != "" {
+			fmt.Fprintf(os.Stderr, "sample %s warning: %s\n", sample.ID, rep.SnapshotWarning)
+		}
 		if runErr != nil {
 			hadErr = true
 			fmt.Fprintf(os.Stderr, "sample %s error: %v\n", sample.ID, runErr)
