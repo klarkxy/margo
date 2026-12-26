@@ -197,13 +197,28 @@ func (c *peerWrapUpCoordinator) Signal(idx int) <-chan agent.WrapUpHint {
 }
 
 func (c *peerWrapUpCoordinator) MarkStarted(idx int) {
+	c.start(idx, nil)
+}
+
+// Seed only the worker whose checkpoint was accepted. Do this under the
+// evaluation lock before polling, sibling completion or a budget update can
+// enqueue a hint. Never replay prior usage into the review-wide tracker.
+func (c *peerWrapUpCoordinator) start(idx int, resume *agent.TurnCheckpoint) {
 	if c == nil || idx < 0 || idx >= len(c.workers) {
 		return
 	}
 	now := time.Now()
 	c.mu.Lock()
-	if c.workers[idx].started.IsZero() {
-		c.workers[idx].started = now
+	w := &c.workers[idx]
+	if w.started.IsZero() {
+		if resume != nil {
+			w.turns = resume.CompletedTurns
+			w.output = resume.PriorBudgetOutput()
+			for _, cause := range resume.WrapUpCauses {
+				w.sent[cause] = true
+			}
+		}
+		w.started = now
 	}
 	c.evaluateLocked(now)
 	c.mu.Unlock()

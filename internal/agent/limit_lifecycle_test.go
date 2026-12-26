@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
@@ -85,4 +86,93 @@ func TestIndependentWrapUpHintsStaySoft(t *testing.T) {
 			t.Fatal("soft reminder modified the cache prefix or disabled tools")
 		}
 	}
+}
+
+func TestDisabledToolRetryLimitSurvivesCheckpoint(t *testing.T) {
+	tool := &countingTool{name: "read_file"}
+	var saved TurnCheckpoint
+	cfg := RunConfig{
+		Model: "m", MaxTurns: 12, Tools: []Tool{tool},
+		Finish: func(text string) (json.RawMessage, error) {
+			if !json.Valid([]byte(text)) {
+				return nil, errors.New("invalid JSON")
+			}
+			return json.RawMessage(text), nil
+		},
+		OnCheckpoint: func(cp TurnCheckpoint) { saved = cp },
+	}
+	refused := toolEvents("read_file", `{"path":"a.go"}`)
+	interrupted := &llm.HTTPError{StatusCode: 503, RetryAfter: time.Hour}
+	first := &fakeStreamer{
+		responses: [][]llm.Event{textEvents("invalid", "stop"), refused, refused, nil},
+		errs:      []error{nil, nil, nil, interrupted},
+	}
+	initial := []llm.Part{{Kind: llm.PartText, Text: "task"}}
+	if _, err := Run(t.Context(), first, cfg, initial); !errors.Is(err, interrupted) || saved.CompletedTurns != 3 || saved.FormatRetries != 1 {
+		t.Fatalf("unexpected interruption: turn=%d retries=%d err=%v", saved.CompletedTurns, saved.FormatRetries, err)
+	}
+	if got := saved.ToolFailureStreaks["read_file"]; got != 0 {
+		t.Fatalf("disabled tool calls created a failure streak of %d", got)
+	}
+	data, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored TurnCheckpoint
+	if err = json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Resume = &restored
+	second := &fakeStreamer{responses: [][]llm.Event{refused, textEvents(`{}`, "stop")}}
+	res, err := Run(t.Context(), second, cfg, initial)
+	if err == nil || !strings.Contains(err.Error(), "disabled tools") || len(second.requests) != 1 || second.requests[0].ToolChoice != llm.ToolChoiceNone {
+		t.Fatalf("rejected tool retry budget reset: requests=%d err=%v", len(second.requests), err)
+	}
+	if tool.calls != 0 || res.Stats.FormatRetries != 1 || res.Stats.Turns != 4 || res.Usage != (llm.Usage{UncachedInput: 10, Output: 2}) {
+		t.Fatalf("tool calls=%d stats=%+v delta=%+v", tool.calls, res.Stats, res.Usage)
+	}
+	last := res.Messages[len(res.Messages)-1]
+	if last.Role != "user" || len(last.Parts) != 1 || last.Parts[0].ToolResult == nil || !last.Parts[0].ToolResult.IsError {
+		t.Fatalf("missing rejection for resumed tool request: %+v", last)
+	}
+}
+
+func TestBudgetOutputKeepsBilledStreamsAcrossResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tool := &countingTool{name: "read_file"}
+		var saved TurnCheckpoint
+		cfg := RunConfig{Model: "m", MaxTurns: 16, Tools: []Tool{tool}, OnCheckpoint: func(cp TurnCheckpoint) { saved = cp }}
+		fail := func(usage llm.Usage, delay time.Duration) func(func(llm.Event, error) bool) {
+			return func(yield func(llm.Event, error) bool) {
+				if yield(llm.Event{Kind: llm.EventUsage, Usage: &usage}, nil) {
+					yield(llm.Event{}, &llm.HTTPError{StatusCode: 503, RetryAfter: delay})
+				}
+			}
+		}
+		// First request fails within a turn, the retry completes the tool
+		// round, and the next request fails with billed reasoning only.
+		stream := &retrySequenceStreamer{attempts: []func(func(llm.Event, error) bool){
+			fail(llm.Usage{Reasoning: 11}, time.Millisecond),
+			func(yield func(llm.Event, error) bool) {
+				for _, ev := range toolEvents("read_file", `{"path":"a.go"}`) {
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			},
+			fail(llm.Usage{Reasoning: 7}, time.Hour),
+		}}
+		initial := []llm.Part{{Kind: llm.PartText, Text: "review"}}
+		first, err := Run(t.Context(), stream, cfg, initial)
+		want := llm.Usage{UncachedInput: 10, Output: 2, Reasoning: 18}
+		if err == nil || first.Usage != want || saved.CompletedTurns != 1 || saved.PriorUsage != want || saved.PriorBudgetOutput() != 20 || len(saved.Messages) != 3 {
+			t.Fatalf("failed attempts: err=%v usage=%+v turn=%d prior=%+v budget=%d messages=%d", err, first.Usage, saved.CompletedTurns, saved.PriorUsage, saved.PriorBudgetOutput(), len(saved.Messages))
+		}
+		cfg.Resume = &saved
+		next := &fakeStreamer{responses: [][]llm.Event{textEvents("ok", "stop")}}
+		res, err := Run(t.Context(), next, cfg, initial)
+		if err != nil || res.Usage != (llm.Usage{UncachedInput: 10, Output: 2}) || res.Stats.Turns != 2 || tool.calls != 1 {
+			t.Fatalf("resume: err=%v usage=%+v turns=%d tools=%d", err, res.Usage, res.Stats.Turns, tool.calls)
+		}
+	})
 }

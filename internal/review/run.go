@@ -1281,11 +1281,11 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	}
 	wrapUp := newPeerWrapUpCoordinator(ctx, wrapUpCfg)
 	defer wrapUp.Close()
-	wrapUp.MarkStarted(0)
 	cfg := agent.RunConfig{
 		Model:           opts.Model,
 		CheckpointModel: surveyEndpoint,
 		WrapUpSignal:    wrapUp.Signal(0),
+		OnStart:         func(cp *agent.TurnCheckpoint) { wrapUp.start(0, cp) },
 		Effort:          effort,
 		SessionID:       opts.sessionID,
 		System:          common.System,
@@ -1583,7 +1583,6 @@ func runDirectionReviewersWithCheckpoint(
 			effort := opts.stageEffort(slot.Effort, stageReviewer)
 			obs.SetModel(slotMetricsModel(slot), effort, slot.spilled)
 
-			wrapUp.MarkStarted(liveIdx)
 			defer wrapUp.MarkFinished(liveIdx)
 
 			var history []llm.Message
@@ -1612,6 +1611,7 @@ func runDirectionReviewersWithCheckpoint(
 				ContextWindow:         slot.ContextWindow,
 				SearchCheckpointAfter: searchCheckpointAfter,
 				WrapUpSignal:          wrapUp.Signal(liveIdx),
+				OnStart:               func(cp *agent.TurnCheckpoint) { wrapUp.start(liveIdx, cp) },
 				IdleTimeout:           slot.IdleTimeout,
 				CanFailover:           opts.canFailover,
 				Logger:                logger,

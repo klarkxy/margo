@@ -180,7 +180,7 @@ func TestDiffScaleAdaptiveCapsAndIntensityScaling(t *testing.T) {
 	}
 	bXLargeHeavy := reviewScaleBudgetFor(xlarge, store.IntensityHeavy)
 	if bXLargeHeavy.MaxDirections != 12 || bXLargeHeavy.SurveyMaxTurns != 60 || bXLargeHeavy.DirectionMaxTurns != 45 {
-		t.Fatalf("heavy xlarge budget = %+v, want 12/60/60", bXLargeHeavy)
+		t.Fatalf("heavy xlarge budget = %+v, want 12/60/45", bXLargeHeavy)
 	}
 
 	// Verify L3 prompts carry adaptive turn and direction caps while L0-L2 stay byte-identical.

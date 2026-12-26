@@ -194,10 +194,7 @@ func reviewScaleBudgetForSize(files, lines int, intensity string) reviewScaleBud
 }
 
 func usageOutputTokens(u llm.Usage) int {
-	if u.Reasoning > u.Output {
-		return u.Reasoning
-	}
-	return u.Output
+	return u.BudgetOutputTokens()
 }
 
 // softBudgetTracker accumulates review-wide output tokens across all live
