@@ -492,6 +492,7 @@ func runRecheckWithCheckpoint(
 	report.Stats = res.Stats
 	addUsage("recheck", res.Usage)
 	if err != nil {
+		cp.clearExhaustedRefusals("recheck", err)
 		finish(slot.wrap(err))
 		return out
 	}

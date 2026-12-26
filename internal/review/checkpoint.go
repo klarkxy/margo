@@ -663,6 +663,15 @@ func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candid
 	c.persist(seq)
 }
 
+// The final refusal intentionally saves no further turn. Retire the
+// previous refusal too, while keeping interrupted requests resumable.
+func (c *checkpointCoordinator) clearExhaustedRefusals(agentName string, err error) {
+	var disabled *agent.DisabledToolsError
+	if errors.As(err, &disabled) {
+		c.clearInProgressAgent(agentName)
+	}
+}
+
 func (c *checkpointCoordinator) clearInProgressAgent(agentName string) {
 	if c == nil || agentName == "" {
 		return

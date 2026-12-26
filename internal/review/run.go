@@ -1310,12 +1310,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
-		// Exhausted refusals are terminal even during plain-text repair.
-		// A stream interruption alone must keep the last useful turn.
-		var disabled *agent.DisabledToolsError
-		if errors.As(err, &disabled) {
-			cp.clearInProgressAgent("survey")
-		}
+		cp.clearExhaustedRefusals("survey", err)
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.fail(err)
 	}
@@ -1389,6 +1384,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
 	if runErr != nil {
+		cp.clearExhaustedRefusals("planner", runErr)
 		err = timeoutError(ctx, runErr, opts.Timeout)
 		report.fail(err)
 		return nil, nil, report, res.Usage, err

@@ -341,6 +341,34 @@ func TestSurveyRestartAfterDisabledToolsExhausted(t *testing.T) {
 	}
 }
 
+func TestRecheckRestartsAfterExhaustingDisabledToolRequests(t *testing.T) {
+	const key = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	store := NewCheckpointStore(t.TempDir())
+	opts := Options{Input: recheckOnlyInput(t), Model: "home", ContextWindow: 256_000}
+	run := func(s *sequenceStreamer) recheckOutcome {
+		opts.Client = s
+		cp := newCheckpointCoordinator(store, key, opts.Model, false)
+		return runRecheckWithCheckpoint(t.Context(), opts, CommonPrompts{}, nil, nil, cp, nil, func(string, llm.Usage) {}, nil)
+	}
+	first := &sequenceStreamer{responses: [][]llm.Event{truncatedWrapUpReply()}}
+	for i := range 3 {
+		first.responses = append(first.responses, wrapUpRead(fmt.Sprintf("refused-%d", i), llm.Usage{}))
+	}
+	var exhausted *agent.DisabledToolsError
+	if out := run(first); !errors.As(out.err, &exhausted) || len(first.requests) != 4 {
+		t.Fatalf("expected a terminal refusal, got %v after %d calls", out.err, len(first.requests))
+	}
+	next := &sequenceStreamer{responses: [][]llm.Event{
+		truncatedWrapUpReply(), wrapUpRead("refused-once", llm.Usage{}),
+		terminalEvents("", `{"rechecks":[{"id":"f1","status":"open"}]}`),
+	}}
+	out := run(next)
+	if out.err != nil || len(next.requests) != 3 || next.requests[0].ToolChoice == llm.ToolChoiceNone ||
+		!reflect.DeepEqual(next.requests[0].Messages, first.requests[0].Messages) || next.requests[1].ToolChoice != llm.ToolChoiceNone {
+		t.Fatalf("recheck replayed the exhausted checkpoint: err=%v requests=%d", out.err, len(next.requests))
+	}
+}
+
 func TestDisabledToolDirectionFailureClass(t *testing.T) {
 	nearDeadline := func() (time.Duration, time.Duration, bool) { return time.Second, time.Minute, true }
 	for _, tc := range []struct {
