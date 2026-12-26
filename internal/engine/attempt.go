@@ -37,6 +37,10 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		head = pr.obs.HeadSHA
 	}
 	routeCtx := e.routeContextForPR(pr)
+	timeout := e.settings.JobTimeout
+	if d.RetryTimeLimit > 0 && d.RetryTimeLimit < timeout {
+		timeout = d.RetryTimeLimit
+	}
 	attempt := Attempt{
 		Preflight:          pr.preparedDetail(),
 		ID:                 newAttemptID(now),
@@ -44,6 +48,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		Head:               head,
 		Trigger:            d.Trigger,
 		Priority:           target == nil && e.isPriorityDecision(pr, d),
+		JobTimeout:         timeout,
 		Retry:              d.Retry,
 		RequestID:          d.RequestID,
 		Params:             d.Params,
@@ -99,7 +104,6 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	}
 	var attemptCtx context.Context
 	var cancel context.CancelFunc
-	timeout := e.settings.JobTimeout
 	if timeout > 0 {
 		attemptCtx, cancel = context.WithTimeout(context.Background(), timeout)
 	} else {
@@ -227,7 +231,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		case errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded):
 			outcome = state.OutcomeTimedOut
 			errClass = policy.ErrClassTimeout
-			errText = fmt.Sprintf("job timed out after %s", e.settings.JobTimeout)
+			errText = fmt.Sprintf("job timed out after %s", ra.attempt.JobTimeout)
 		default:
 			outcome = state.OutcomeFailed
 			errClass = policy.ClassifyError(result.Err)

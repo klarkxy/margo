@@ -12,9 +12,8 @@ type sseMessage struct {
 }
 
 type sseResult struct {
-	Message   sseMessage
-	Err       error
-	Keepalive bool
+	Message sseMessage
+	Err     error
 }
 
 func sseMessages(r io.Reader, stop <-chan struct{}) <-chan sseResult {
@@ -54,9 +53,6 @@ func sseMessages(r io.Reader, stop <-chan struct{}) <-chan sseResult {
 				continue
 			}
 			if strings.HasPrefix(line, ":") {
-				if !send(sseResult{Keepalive: true}) {
-					return
-				}
 				continue
 			}
 			if strings.HasPrefix(line, "event:") {

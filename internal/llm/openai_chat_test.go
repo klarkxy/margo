@@ -173,6 +173,29 @@ func writeSSE(w http.ResponseWriter, data string) {
 	}
 }
 
+func TestChatReasoningOnlyTruncationRequiresExplicitGatewayFailure(t *testing.T) {
+	const msg = "an empty reply (the model answered nothing) - cut at its length, the whole output spent on reasoning"
+	for _, tt := range []struct {
+		typ, code, message string
+		want               bool
+	}{
+		{"api_error", "", msg, true},
+		{"api_error", "", "an empty reply", false},
+		{"api_error", "", "the whole output spent on reasoning", false},
+		{"api_error", "context_length_exceeded", msg, false},
+		{"invalid_request_error", "", msg, false},
+		{"api_error", "authentication_error", msg, false},
+		{"api_error", "insufficient_quota", msg, false},
+		{"rate_limit_error", "", msg, false},
+	} {
+		data := fmt.Sprintf(`{"error":{"type":%q,"code":%q,"message":%q}}`, tt.typ, tt.code, tt.message)
+		err := chatStreamError(data, "")
+		if got := err.ReasoningOnlyTruncation(); got != tt.want {
+			t.Errorf("%s: reasoning-only drop = %t, want %t", err, got, tt.want)
+		}
+	}
+}
+
 func TestChatStreamReportsGatewayErrorsBeforeDone(t *testing.T) {
 	const key = "synthetic-provider-secret"
 	for _, tc := range []struct {

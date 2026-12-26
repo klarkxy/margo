@@ -1,0 +1,96 @@
+package policy
+
+import (
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/state"
+)
+
+func TestReviewRetriesSpendOneHeadBudget(t *testing.T) {
+	in := baseInput()
+	in.Settings.JobTimeout = 90 * time.Minute
+	add := func(id, head string, elapsed time.Duration, retry int) {
+		in.Attempts = append(in.Attempts, AttemptSummary{
+			ID: id, Trigger: TriggerWatch, Head: head, Retry: retry,
+			StartedAt: in.Now.Add(-elapsed), FinishedAt: in.Now,
+			ErrorClass: ErrClassIncompleteRetry, Outcome: state.OutcomeFailed,
+		})
+	}
+	add("older", "previous", 90*time.Minute, 0)
+	add("one", "ABC123", 78*time.Minute, 0)
+	if d := Decide(in); d.Reason != ReasonRetryBackoff || !d.At.Equal(in.Now.Add(13*time.Minute)) {
+		t.Fatalf("slow failure backoff: %+v", d)
+	}
+	in.Now = in.Now.Add(14 * time.Minute)
+	if d := Decide(in); d.Action != ActionRun || d.Retry != 1 || d.RetryTimeLimit != 57*time.Minute {
+		t.Fatalf("retry remaining: %+v", d)
+	}
+	in.Now = in.Now.Add(57 * time.Minute)
+	add("two", "abc123", 57*time.Minute, 1)
+	if d := Decide(in); d.Action != ActionIdle || d.Reason != ReasonFailed || d.FailedAttemptID != "two" {
+		t.Fatalf("elapsed budget: %+v", d)
+	}
+	in.Request = &state.Request{ID: "fresh", RequestedAt: in.Now}
+	if d := Decide(in); d.Action != ActionRun || d.Trigger != TriggerManual || d.RetryTimeLimit != 0 {
+		t.Fatalf("fresh manual request blocked: %+v", d)
+	}
+	in.Request = nil
+	in.Pull.HeadSHA = "new"
+	if d := Decide(in); d.Action != ActionRun || d.Retry != 0 || d.RetryTimeLimit != 0 {
+		t.Fatalf("new head inherits budget: %+v", d)
+	}
+}
+
+func TestManualRetryDoesNotResetAllowanceOrChargeHolds(t *testing.T) {
+	in := baseInput()
+	in.Settings.JobTimeout = time.Hour
+	in.Request = &state.Request{ID: "request", RequestedAt: testNow.Add(-6 * time.Hour)}
+	in.Attempts = []AttemptSummary{
+		{ID: "unknown", RequestID: "request", Trigger: TriggerManual, Head: "abc123", Outcome: state.OutcomeFailed, FinishedAt: testNow},
+		{ID: "a", RequestID: "request", Trigger: TriggerManual, Head: "abc123", Outcome: state.OutcomeInterrupted, StartedAt: testNow.Add(-4 * time.Hour), FinishedAt: testNow.Add(-3 * time.Hour)},
+		{ID: "b", RequestID: "request", Trigger: TriggerManual, Head: "abc123", Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: testNow.Add(-40 * time.Minute), FinishedAt: testNow.Add(-20 * time.Minute)},
+	}
+	if d := Decide(in); d.Action != ActionRun || d.RetryTimeLimit != 10*time.Minute || d.Trigger != TriggerManual {
+		t.Fatalf("manual remaining: %+v", d)
+	}
+	in.Attempts[2].StartedAt = testNow.Add(-50 * time.Minute)
+	if d := Decide(in); !d.ClearRequest || d.Action != ActionIdle || d.Reason != ReasonFailed {
+		t.Fatalf("exhausted manual retry: %+v", d)
+	}
+	in.Request = nil
+	if d := Decide(in); d.Action != ActionIdle || d.Reason != ReasonFailed {
+		t.Fatalf("watch restarted exhausted manual request: %+v", d)
+	}
+	in.Request = &state.Request{ID: "request", RequestedAt: testNow.Add(-6 * time.Hour)}
+	in.Attempts[2].Outcome = state.OutcomeInterrupted
+	if d := Decide(in); !d.ClearRequest || d.Action != ActionIdle || d.Reason != ReasonFailed {
+		t.Fatalf("restart reset exhausted manual request: %+v", d)
+	}
+}
+
+func TestRepeatedAuthenticationFailuresBackOffPerEndpoint(t *testing.T) {
+	b := NewBreakerSet()
+	auth := &llm.HTTPError{StatusCode: 401}
+	at := testNow
+	for _, m := range []int{2, 4, 8, 16, 16} {
+		b.RecordError("model", auth, ErrClassProviderRejected, at)
+		b.RecordError("model", auth, ErrClassProviderRejected, at.Add(time.Second))
+		until := at.Add(time.Duration(m) * time.Minute)
+		if got := b.OpenUntil("model", at); !got.Equal(until) || !b.IsHealthy("other", at) {
+			t.Fatalf("open until %v want %v", got, until)
+		}
+		at = until
+	}
+	at = at.Add(time.Hour)
+	b.RecordError("model", auth, ErrClassProviderRejected, at)
+	if !b.OpenUntil("model", at).Equal(at.Add(DefaultAuthCooldown)) {
+		t.Fatal("stale auth streak")
+	}
+	b.Record("model", "", at)
+	b.RecordError("model", auth, ErrClassProviderRejected, at)
+	if !b.OpenUntil("model", at).Equal(at.Add(DefaultAuthCooldown)) {
+		t.Fatal("success did not reset auth streak")
+	}
+}
