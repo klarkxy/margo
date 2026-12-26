@@ -686,6 +686,8 @@ func TestSystemPromptPrecisionGuardrailsAndPrefixInvariance(t *testing.T) {
 	common := BuildCommon(input, "en")
 	for _, want := range []string{
 		"Never classify a claim as `bug` or `security` when it depends on unverified third-party dependency internals or uninspected binary/generated assets",
+		"Do not use `investigate` to park pure speculation about unseen third-party dependency contracts or unreadable binary/generated assets; omit such claims entirely",
+		"when the triggering path and contradiction are proven inside inspected repository source, diff, or tests",
 		"inspect sibling implementations and existing unit tests in the repository to verify the behavior is not intentional by design",
 		"Do not report pre-existing defects in untouched code unless the diff directly introduces, exposes, or regresses them",
 	} {

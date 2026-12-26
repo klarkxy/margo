@@ -372,12 +372,26 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	openCalls := map[int]bool{}
 	finishReason := ""
 	finished := false
+	hasContent := false
+	hasReasoning := false
+	hasToolCalls := false
+	hasUsage := false
 	return iterateSSE(ctx, resp, c.idleTimeout(req.IdleTimeout), func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
 		if msg.Data == "" {
 			return true
 		}
 		if msg.Data == "[DONE]" {
 			finished = true
+			if finishReason == "" && !hasUsage {
+				if len(openCalls) > 0 {
+					yield(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-tool-call without finish_reason or usage"})
+					return false
+				}
+				if hasReasoning && !hasContent && !hasToolCalls {
+					yield(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-reasoning without finish_reason or usage"})
+					return false
+				}
+			}
 			stop := finishReason
 			if stop == "" {
 				stop = "stop"
@@ -418,17 +432,20 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 		}
 		for _, choice := range chunk.Choices {
 			if choice.Delta.Content != "" {
+				hasContent = true
 				if !yield(Event{Kind: EventTextDelta, Text: choice.Delta.Content}, nil) {
 					return false
 				}
 			}
 			if choice.Delta.ReasoningContent != "" {
+				hasReasoning = true
 				r := &ReasoningBlock{Protocol: ProtocolOpenAIChat, TextDelta: choice.Delta.ReasoningContent}
 				if !yield(Event{Kind: EventReasoningDelta, Text: choice.Delta.ReasoningContent, Reasoning: r}, nil) {
 					return false
 				}
 			}
 			for _, call := range choice.Delta.ToolCalls {
+				hasToolCalls = true
 				if !openCalls[call.Index] && (call.ID != "" || call.Function.Name != "") {
 					openCalls[call.Index] = true
 					if !yield(Event{Kind: EventToolCallStart, ToolCall: &ToolCallDelta{Index: call.Index, ID: call.ID, Name: call.Function.Name}}, nil) {
@@ -462,6 +479,9 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 				CacheRead:     cached,
 				Output:        chunk.Usage.CompletionTokens,
 				Reasoning:     chunk.Usage.CompletionTokensDetails.ReasoningTokens,
+			}
+			if u.Total() > 0 || u.Reasoning > 0 {
+				hasUsage = true
 			}
 			if !yield(Event{Kind: EventUsage, Usage: u}, nil) {
 				return false

@@ -46,6 +46,11 @@ func TestConservativeFilterSchemaOrdersAnalysisBeforeCommentIDs(t *testing.T) {
 	if aIdx < 0 || cIdx < 0 || dIdx < 0 || aIdx >= cIdx || aIdx >= dIdx {
 		t.Fatalf("analysis must appear before comment_ids and downgrade_to_investigate in properties (aIdx=%d, cIdx=%d, dIdx=%d)", aIdx, cIdx, dIdx)
 	}
+	rgIdx := strings.Index(props, `"repo_grounded_contradiction":`)
+	gIdx := strings.Index(props, `"ground":`)
+	if rgIdx < 0 || gIdx < 0 || rgIdx >= gIdx {
+		t.Fatalf("repo_grounded_contradiction must appear before ground in properties (rgIdx=%d, gIdx=%d)", rgIdx, gIdx)
+	}
 
 	// Verify order in task prompt format example.
 	task := BuildConservativeFilterTask([]finding.Finding{{
@@ -62,12 +67,16 @@ func TestConservativeFilterSchemaOrdersAnalysisBeforeCommentIDs(t *testing.T) {
 		t.Fatalf("filter task JSON example must place analysis before comment_ids and downgrade_to_investigate:\n%s", block)
 	}
 
-	// Verify schema accepts valid payloads (with or without downgrade_to_investigate) and rejects missing fields.
+	// Verify schema accepts valid payloads (with or without downgrade_to_investigate / repo_grounded_contradiction) and rejects missing fields.
 	valid := `{"analysis":[{"id":"f1","protected_category":"none","ground":"ground_a_absent_from_diff","reasoning":"absent"}],"comment_ids":["f1"]}`
 	if err := structured.Validate(json.RawMessage(valid), conservativeFilterSchema()); err != nil {
 		t.Fatalf("valid payload rejected: %v", err)
 	}
-	validDowngrade := `{"analysis":[{"id":"f1","protected_category":"none","ground":"downgrade_unverified_dependency_or_asset","reasoning":"did not inspect asset"},{"id":"f2","protected_category":"memory_safety","ground":"downgrade_pre_existing_untouched","reasoning":"pre-existing in untouched function"}],"comment_ids":[],"downgrade_to_investigate":["f1","f2"]}`
+	validGroundC := `{"analysis":[{"id":"f1","protected_category":"none","repo_grounded_contradiction":false,"ground":"ground_c_unverified_external_speculation","reasoning":"pure external dependency guess"}],"comment_ids":["f1"]}`
+	if err := structured.Validate(json.RawMessage(validGroundC), conservativeFilterSchema()); err != nil {
+		t.Fatalf("valid ground_c payload rejected: %v", err)
+	}
+	validDowngrade := `{"analysis":[{"id":"f1","protected_category":"none","repo_grounded_contradiction":false,"ground":"downgrade_unverified_dependency_or_asset","reasoning":"did not inspect asset"},{"id":"f2","protected_category":"memory_safety","ground":"downgrade_pre_existing_untouched","reasoning":"pre-existing in untouched function"}],"comment_ids":[],"downgrade_to_investigate":["f1","f2"]}`
 	if err := structured.Validate(json.RawMessage(validDowngrade), conservativeFilterSchema()); err != nil {
 		t.Fatalf("valid downgrade payload rejected: %v", err)
 	}
@@ -85,64 +94,83 @@ func TestApplyConservativeFilterDecisionProtectedVetoAndGrounds(t *testing.T) {
 		{ID: "p-compat", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "api.go", StartLine: 4, EndLine: 4, Title: "Backward compatibility break in wire format", Scenario: "clients fail to decode"},
 		{ID: "p-param", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "b.go", StartLine: 5, EndLine: 5, Title: "Unused parameter ctx in handler", Scenario: "ignored parameter"},
 		{ID: "p-model", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "c.go", StartLine: 6, EndLine: 6, Title: "Generic title", Scenario: "model marks protected"},
-		{ID: "inv-1", Kind: finding.KindInvestigate, Severity: finding.SeverityInfo, Path: "d.go", StartLine: 7, EndLine: 7, Title: "Check caller intent", Scenario: "investigate item"},
+		{ID: "p-spec-veto", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning, Path: "c2.go", StartLine: 6, EndLine: 6, Title: "Data race on external callback", Scenario: "speculates about third-party dependency concurrency"},
+		{ID: "inv-keep", Kind: finding.KindInvestigate, Severity: finding.SeverityInfo, Path: "d.go", StartLine: 7, EndLine: 7, Title: "Confirm intentional behavior change", Scenario: "repo-grounded investigate item"},
+		{ID: "inv-spec-rm", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning, Path: "d2.js", StartLine: 11, EndLine: 20, Title: "External dependency getAll return shape unverified", Scenario: "speculates third-party package 0.2.3 might return wrapped entries"},
+		{ID: "inv-lit-rm", Kind: finding.KindInvestigate, Severity: finding.SeverityInfo, Path: "d3.js", StartLine: 143, EndLine: 143, Title: "Object branch unreachable in production", Scenario: "claims object branch is never called"},
 		{ID: "rm-a", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "e.go", StartLine: 8, EndLine: 8, Title: "Wrong constant value", Scenario: "cites code absent from diff"},
 		{ID: "rm-b", Kind: finding.KindSecurity, Severity: finding.SeverityError, Path: "f.go", StartLine: 9, EndLine: 9, Title: "Missing auth check", Scenario: "claims auth not checked"},
+		{ID: "rm-c-bug", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "assets.rs", StartLine: 12, EndLine: 12, Title: "syntaxes.bin may omit diff first_line_match", Scenario: "binary asset cannot be inspected"},
 		{ID: "keep-weak", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "g.go", StartLine: 10, EndLine: 10, Title: "Edge case rounding", Scenario: "borderline bug"},
 	}
 
 	decision := ConservativeFilterDecision{
 		Analysis: []FilterAnalysisEntry{
-			// Model tries to remove ALL protected items — veto must block every one!
+			// Model tries to remove ALL protected items (including via Ground C) — veto must block every one!
 			{ID: "p-mem", ProtectedCategory: ProtectedNone, Ground: GroundLiteralContradiction, Reasoning: "claims safe"},
 			{ID: "p-conc", ProtectedCategory: ProtectedNone, Ground: GroundAbsentFromDiff, Reasoning: "claims absent"},
 			{ID: "p-link", ProtectedCategory: ProtectedNone, Ground: GroundAbsentFromDiff, Reasoning: "claims absent"},
 			{ID: "p-compat", ProtectedCategory: ProtectedNone, Ground: GroundLiteralContradiction, Reasoning: "claims compat ok"},
 			{ID: "p-param", ProtectedCategory: ProtectedNone, Ground: GroundLiteralContradiction, Reasoning: "claims used"},
 			{ID: "p-model", ProtectedCategory: ProtectedConcurrency, Ground: GroundLiteralContradiction, Reasoning: "model flagged concurrency yet put in comment_ids"},
-			// Model tries to remove investigate item — must stay untouched.
-			{ID: "inv-1", ProtectedCategory: ProtectedNone, Ground: GroundAbsentFromDiff, Reasoning: "should not apply to investigate"},
-			// Valid Ground A & Ground B removals.
+			{ID: "p-spec-veto", ProtectedCategory: ProtectedNone, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "speculates about third-party dependency"},
+			// Legitimate repo-grounded investigate item stays kept.
+			{ID: "inv-keep", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: true, Ground: GroundKeep, Reasoning: "Repo-grounded open question survives."},
+			// Pure external-dep speculation investigate item is REMOVED via Ground C.
+			{ID: "inv-spec-rm", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "Only basis is guessing unseen third-party dependency return type with zero repo contradiction."},
+			// Literally contradicted investigate item is REMOVED via Ground B.
+			{ID: "inv-lit-rm", ProtectedCategory: ProtectedNone, Ground: GroundLiteralContradiction, Reasoning: "Line 163 literally calls parseListAgentsResult(parsed) recursively."},
+			// Valid Ground A, B, and C removals on bug/security.
 			{ID: "rm-a", ProtectedCategory: ProtectedNone, Ground: GroundAbsentFromDiff, Reasoning: "Cited symbol does not appear anywhere in the subject diff."},
 			{ID: "rm-b", ProtectedCategory: ProtectedNone, Ground: GroundLiteralContradiction, Reasoning: "Line 8 of the diff literally calls requireAuth(ctx) right before line 9."},
+			{ID: "rm-c-bug", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "Pure speculation about unreadable binary asset syntaxes.bin with zero repo contradiction."},
 			// Model put keep-weak in comment_ids but ground is "keep" — fail-safe keeps it.
 			{ID: "keep-weak", ProtectedCategory: ProtectedNone, Ground: GroundKeep, Reasoning: "probably low impact"},
 		},
-		CommentIDs: []string{"p-mem", "p-conc", "p-link", "p-compat", "p-param", "p-model", "inv-1", "rm-a", "rm-b", "keep-weak"},
+		CommentIDs: []string{"p-mem", "p-conc", "p-link", "p-compat", "p-param", "p-model", "p-spec-veto", "inv-spec-rm", "inv-lit-rm", "rm-a", "rm-b", "rm-c-bug", "keep-weak"},
 	}
 
 	kept, rep := ApplyConservativeFilterDecision(findings, decision)
 	if !rep.Enabled {
 		t.Fatal("expected report.Enabled=true")
 	}
-	if len(rep.SkippedInvestigate) != 1 || rep.SkippedInvestigate[0] != "inv-1" {
-		t.Fatalf("expected inv-1 skipped, got %+v", rep.SkippedInvestigate)
+	if rep.EvaluatedCount != len(findings) {
+		t.Fatalf("expected all %d findings (including investigate) evaluated, got %d", len(findings), rep.EvaluatedCount)
 	}
-	if len(rep.Vetoed) != 6 {
-		t.Fatalf("expected all 6 protected items vetoed, got %d: %+v", len(rep.Vetoed), rep.Vetoed)
+	if len(rep.SkippedInvestigate) != 0 {
+		t.Fatalf("expected no skipped investigate findings, got %+v", rep.SkippedInvestigate)
 	}
-	if len(rep.Removed) != 2 {
-		t.Fatalf("expected exactly 2 removed (rm-a, rm-b), got %d: %+v", len(rep.Removed), rep.Removed)
+	if len(rep.Vetoed) != 7 {
+		t.Fatalf("expected all 7 protected items vetoed, got %d: %+v", len(rep.Vetoed), rep.Vetoed)
 	}
-	if rep.Removed[0].ID != "rm-a" || rep.Removed[0].Ground != GroundAbsentFromDiff {
-		t.Fatalf("unexpected first removal: %+v", rep.Removed[0])
+	if len(rep.Removed) != 5 {
+		t.Fatalf("expected exactly 5 removed (inv-spec-rm, inv-lit-rm, rm-a, rm-b, rm-c-bug), got %d: %+v", len(rep.Removed), rep.Removed)
 	}
-	if rep.Removed[1].ID != "rm-b" || rep.Removed[1].Ground != GroundLiteralContradiction {
-		t.Fatalf("unexpected second removal: %+v", rep.Removed[1])
+	wantRemoved := map[string]RemovalGround{
+		"inv-spec-rm": GroundSpeculativeExternalDepOrAsset,
+		"inv-lit-rm":  GroundLiteralContradiction,
+		"rm-a":        GroundAbsentFromDiff,
+		"rm-b":        GroundLiteralContradiction,
+		"rm-c-bug":    GroundSpeculativeExternalDepOrAsset,
 	}
-	if len(kept) != 8 || rep.KeptCount != 8 {
-		t.Fatalf("expected 8 kept findings, got %d (report=%d)", len(kept), rep.KeptCount)
+	for _, r := range rep.Removed {
+		if want, ok := wantRemoved[r.ID]; !ok || r.Ground != want {
+			t.Fatalf("unexpected removal record: %+v", r)
+		}
+	}
+	if len(kept) != 9 || rep.KeptCount != 9 {
+		t.Fatalf("expected 9 kept findings, got %d (report=%d)", len(kept), rep.KeptCount)
 	}
 	keptIDs := map[string]bool{}
 	for _, f := range kept {
 		keptIDs[f.ID] = true
 	}
-	for _, mustKeep := range []string{"p-mem", "p-conc", "p-link", "p-compat", "p-param", "p-model", "inv-1", "keep-weak"} {
+	for _, mustKeep := range []string{"p-mem", "p-conc", "p-link", "p-compat", "p-param", "p-model", "p-spec-veto", "inv-keep", "keep-weak"} {
 		if !keptIDs[mustKeep] {
 			t.Errorf("expected finding %q to be kept", mustKeep)
 		}
 	}
-	for _, mustDrop := range []string{"rm-a", "rm-b"} {
+	for mustDrop := range wantRemoved {
 		if keptIDs[mustDrop] {
 			t.Errorf("expected finding %q to be removed", mustDrop)
 		}
@@ -211,7 +239,7 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 		}
 	})
 
-	t.Run("opt-in ON filters Ground A, keeps investigate, preserves L0-L2 prefix", func(t *testing.T) {
+	t.Run("opt-in ON evaluates both bug and investigate, keeps repo-grounded investigate, preserves L0-L2 prefix", func(t *testing.T) {
 		var mu sync.Mutex
 		var reqs []llm.Request
 		stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
@@ -221,13 +249,14 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 			if ev, isFilter := reviewStepEvents(req); !isFilter {
 				return ev
 			}
-			// Extract the finding ID from the filter task prompt.
+			// Both bug and investigate findings must appear in the filter task prompt.
 			taskText := req.Messages[0].Parts[2].Text
-			if strings.Contains(taskText, "Check logging") {
-				t.Errorf("investigate finding leaked into conservative filter prompt:\n%s", taskText)
+			if !strings.Contains(taskText, "Check logging") {
+				t.Errorf("investigate finding missing from conservative filter prompt:\n%s", taskText)
 			}
 			bugID := finding.Fingerprint(finding.KindBug, "x.go", "Spurious claim")
-			return terminalEvents("", `{"analysis":[{"id":"`+bugID+`","protected_category":"none","ground":"ground_a_absent_from_diff","reasoning":"Not present in diff."}],"comment_ids":["`+bugID+`"]}`)
+			invID := finding.Fingerprint(finding.KindInvestigate, "x.go", "Check logging")
+			return terminalEvents("", `{"analysis":[{"id":"`+bugID+`","protected_category":"none","ground":"ground_a_absent_from_diff","reasoning":"Not present in diff."},{"id":"`+invID+`","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"Legitimate repo-grounded investigate question."}],"comment_ids":["`+bugID+`"]}`)
 		}}
 
 		res, err := Run(t.Context(), Options{
@@ -265,7 +294,7 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 		if reviewerReq.Messages[0].Parts[1].Text != filterReq.Messages[0].Parts[1].Text {
 			t.Fatal("L2 change prompt differed between reviewer and conservative filter")
 		}
-		if res.FilterReport == nil || len(res.FilterReport.Removed) != 1 || len(res.FilterReport.SkippedInvestigate) != 1 {
+		if res.FilterReport == nil || res.FilterReport.EvaluatedCount != 2 || len(res.FilterReport.Removed) != 1 || len(res.FilterReport.SkippedInvestigate) != 0 {
 			t.Fatalf("unexpected FilterReport: %+v", res.FilterReport)
 		}
 		if len(res.Findings) != 1 || res.Findings[0].Kind != finding.KindInvestigate {
@@ -389,7 +418,7 @@ func TestConservativeFilterEmbedsSubjectDiffWhenNotFullInL2(t *testing.T) {
 			{ID: "f-small", ProtectedCategory: ProtectedNone, Ground: GroundAbsentFromDiff, Reasoning: "absent from complete small diff"},
 		},
 		CommentIDs: []string{"f-huge", "f-small"},
-	}, budgetInput, false, cov)
+	}, budgetInput, nil, false, cov)
 	if len(kept) != 1 || kept[0].ID != "f-huge" || len(rep.Removed) != 1 || rep.Removed[0].ID != "f-small" {
 		t.Fatalf("expected truncated file Ground A drop blocked while full-covered file allowed: kept=%+v removed=%+v", kept, rep.Removed)
 	}
@@ -495,7 +524,7 @@ func TestApplyConservativeFilterDecisionDowngradeToInvestigate(t *testing.T) {
 		DowngradeToInvestigate: []string{"dep-fp", "asset-fp", "pre-untouched", "pre-same-file-outside-hunk", "pre-actually-added", "del-context-regression", "caller-evidence-in-hunk", "bad-ground", "protected-remove-and-downgrade"},
 	}
 
-	kept, rep := applyConservativeFilterDecisionWithContext(findings, decision, input, true, nil)
+	kept, rep := applyConservativeFilterDecisionWithContext(findings, decision, input, nil, true, nil)
 	if len(kept) != len(findings) {
 		t.Fatalf("downgrade must never delete findings: got %d kept, want %d", len(kept), len(findings))
 	}
@@ -554,13 +583,13 @@ func TestConservativeFilterZeroLLMNoopWhenEligibleCountZeroAndLowEffortWhenActiv
 
 	plannerJSON := `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"directions":[{"name":"check","focus":"x.go","questions":["ok?"]}]}`
 
-	t.Run("zero-LLM no-op when only investigate findings exist", func(t *testing.T) {
-		reviewerJSON := `{"findings":[{"kind":"investigate","severity":"info","path":"x.go","start_line":1,"end_line":1,"title":"Confirm intent","scenario":"unknown","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`
+	t.Run("zero-LLM no-op when zero findings exist", func(t *testing.T) {
+		reviewerJSON := `{"findings":[]}`
 		calls := 0
 		stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
 			calls++
 			if req.ToolChoice == llm.ToolChoiceNone {
-				t.Fatal("filter must be zero-LLM no-op when eligibleCount == 0")
+				t.Fatal("filter must be zero-LLM no-op when zero findings exist")
 			}
 			task := req.Messages[len(req.Messages)-1].Parts[len(req.Messages[len(req.Messages)-1].Parts)-1].Text
 			switch {
@@ -586,7 +615,68 @@ func TestConservativeFilterZeroLLMNoopWhenEligibleCountZeroAndLowEffortWhenActiv
 		if calls != 3 {
 			t.Fatalf("expected 3 LLM calls (no filter LLM call), got %d", calls)
 		}
-		if res.FilterReport == nil || !res.FilterReport.Enabled || res.FilterReport.EvaluatedCount != 0 || len(res.FilterReport.SkippedInvestigate) != 1 {
+		if res.FilterReport == nil || !res.FilterReport.Enabled || res.FilterReport.EvaluatedCount != 0 || res.FilterReport.KeptCount != 0 {
+			t.Fatalf("unexpected FilterReport: %+v", res.FilterReport)
+		}
+	})
+
+	t.Run("evaluates investigate-only reviews and removes pure external-dep speculation while keeping repo-grounded investigate", func(t *testing.T) {
+		twoLineInput := testInput()
+		twoLineInput.RepoDir = t.TempDir()
+		twoLineInput.MainDir = twoLineInput.RepoDir
+		if err := os.WriteFile(filepath.Join(twoLineInput.RepoDir, "x.go"), []byte("fmt.Println(1)\nfmt.Println(2)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		twoLineInput.Diff = &diff.Set{Files: []*diff.File{{
+			Path: "x.go", Status: diff.StatusModified, Added: 2,
+			Hunks: []*diff.Hunk{{
+				HeadStart: 1, HeadCount: 2,
+				Lines: []diff.Line{
+					{Kind: diff.LineAdded, HeadLine: 1, Text: "fmt.Println(1)"},
+					{Kind: diff.LineAdded, HeadLine: 2, Text: "fmt.Println(2)"},
+				},
+			}},
+		}}}
+		reviewerJSON := `{"findings":[
+			{"kind":"investigate","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"Unseen third-party SDK return shape","scenario":"speculates about external package internals","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]},
+			{"kind":"investigate","severity":"info","path":"x.go","start_line":2,"end_line":2,"title":"Confirm intentional repo behavior","scenario":"concrete repo question","evidence":[{"path":"x.go","start_line":2,"end_line":2,"note":"line 2"}]}
+		]}`
+		specID := finding.Fingerprint(finding.KindInvestigate, "x.go", "Unseen third-party SDK return shape")
+		keepID := finding.Fingerprint(finding.KindInvestigate, "x.go", "Confirm intentional repo behavior")
+		filterCalled := false
+		stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+			if req.ToolChoice == llm.ToolChoiceNone {
+				filterCalled = true
+				return terminalEvents("", `{"analysis":[{"id":"`+specID+`","protected_category":"none","repo_grounded_contradiction":false,"ground":"ground_c_unverified_external_speculation","reasoning":"Pure speculation about external dependency internals with zero repo contradiction."},{"id":"`+keepID+`","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"Repo-grounded open question."}],"comment_ids":["`+specID+`"]}`)
+			}
+			task := req.Messages[len(req.Messages)-1].Parts[len(req.Messages[len(req.Messages)-1].Parts)-1].Text
+			switch {
+			case strings.Contains(task, "plan the review"):
+				return terminalEvents("", plannerJSON)
+			case strings.Contains(task, "review direction"):
+				return terminalEvents("", reviewerJSON)
+			default:
+				return terminalEvents("", "survey summary")
+			}
+		}}
+		res, err := Run(t.Context(), Options{
+			Input:       twoLineInput,
+			Plan:        "survey",
+			Client:      stream,
+			Model:       "fake",
+			Effort:      "high",
+			Experiments: Experiments{ConservativeFilter: true},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if !filterCalled {
+			t.Fatal("expected conservative filter to evaluate investigate-only findings")
+		}
+		if len(res.Findings) != 1 || res.Findings[0].ID != keepID {
+			t.Fatalf("expected only repo-grounded investigate kept, got %+v", res.Findings)
+		}
+		if res.FilterReport == nil || res.FilterReport.EvaluatedCount != 2 || len(res.FilterReport.Removed) != 1 || res.FilterReport.Removed[0].Ground != GroundSpeculativeExternalDepOrAsset {
 			t.Fatalf("unexpected FilterReport: %+v", res.FilterReport)
 		}
 	})
@@ -631,4 +721,130 @@ func TestConservativeFilterZeroLLMNoopWhenEligibleCountZeroAndLowEffortWhenActiv
 			t.Fatalf("unexpected FilterReport: %+v", res.FilterReport)
 		}
 	})
+}
+
+func TestConservativeFilterHardGuardProtectsRepoGroundedBugs(t *testing.T) {
+	findings := []finding.Finding{
+		// Repo-internal regex bug (like PR-03-D4) with incidental external host mention.
+		{
+			ID: "pr03-d4", Kind: finding.KindBug, Severity: finding.SeverityError,
+			Path: "packages/dsh-editor-shell/src/client/settings-mcp-store.ts", StartLine: 256, EndLine: 258,
+			Title:    "URL validation regex is unanchored and accepts spaces or hostless URLs",
+			Scenario: "isValidHttpUrl uses /^https?:\\/\\/\\S+/i without end anchor, contradicting sibling isValidEndpointBaseURL; whether host mcp-manager rejects it is unknown.",
+			Evidence: []finding.Ref{
+				{Path: "packages/dsh-editor-shell/src/client/settings-mcp-store.ts", StartLine: 256, EndLine: 258, Note: "regex lacks $ anchor"},
+				{Path: "packages/dsh-editor-shell/src/client/settings-models-store.ts", StartLine: 578, EndLine: 585, Note: "sibling uses new URL() + hostname"},
+			},
+		},
+		// Repo-internal RequestURI vs CleanPath mismatch (like PR-10-N4) with external package mention.
+		{
+			ID: "pr10-n4", Kind: finding.KindSecurity, Severity: finding.SeverityError,
+			Path: "modules/caddyhttp/urlpatternmatcher.go", StartLine: 91, EndLine: 96,
+			Title:    "url_pattern matches raw uncleaned RequestURI unlike MatchPath and file_server",
+			Scenario: "Passes r.URL.RequestURI() instead of CleanPath(r.URL.Path); exact external dependency normalization is unverified.",
+			Evidence: []finding.Ref{
+				{Path: "modules/caddyhttp/urlpatternmatcher.go", StartLine: 91, EndLine: 96, Note: "passes RequestURI"},
+				{Path: "modules/caddyhttp/matchers.go", StartLine: 714, EndLine: 722, Note: "MatchPathRE uses cleanPath"},
+			},
+		},
+		// Pure repo-internal WAL checkpoint bug (like PR-08-D1) with zero external dep mention.
+		{
+			ID: "pr08-d1", Kind: finding.KindBug, Severity: finding.SeverityError,
+			Path: "tsdb/head.go", StartLine: 2852, EndLine: 2859,
+			Title:    "Evicting series with newer exemplar causes unknown series references on WAL replay",
+			Scenario: "walExpiries records only maxt and ignores lastExemplarTs, dropping series declarations before exemplar WAL segments expire.",
+			Evidence: []finding.Ref{
+				{Path: "tsdb/head.go", StartLine: 2852, EndLine: 2859, Note: "sets walExpiries to max(maxt, old)"},
+				{Path: "tsdb/head_wal.go", StartLine: 374, EndLine: 385, Note: "replays exemplar records with e.T >= minValidTime"},
+			},
+		},
+		// Pure repo-internal CLI flag scan bug (like PR-17) with zero external dep mention.
+		{
+			ID: "pr17-cli", Kind: finding.KindBug, Severity: finding.SeverityWarning,
+			Path: "src/bin/bat/app.rs", StartLine: 62, EndLine: 67,
+			Title:    "Raw argv scan skips config for positional filenames after --",
+			Scenario: "wild::args_os().any(...) matches --help even after the -- terminator.",
+			Evidence: []finding.Ref{
+				{Path: "src/bin/bat/app.rs", StartLine: 62, EndLine: 67, Note: "scans raw args without stopping at --"},
+			},
+		},
+		// Pure external dependency speculation (like PR-01 DSH 0.2.3) with zero repo contradiction.
+		{
+			ID: "pr01-spec", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning,
+			Path: "ds-bot/src/host/dsh-tools-compat.js", StartLine: 11, EndLine: 21,
+			Title:    "If external DSH 0.2.3 getAll returns wrapped objects, tool masking silently fails",
+			Scenario: "Local repo pins 0.2.2-rc.5 and 0.2.3 dependency source is not installed to verify return shape.",
+			Evidence: []finding.Ref{
+				{Path: "ds-bot/src/host/dsh-tools-compat.js", StartLine: 11, EndLine: 21, Note: "reads tool.name directly"},
+			},
+		},
+		// Pure unreadable binary asset speculation (like PR-18 syntaxes.bin).
+		{
+			ID: "pr18-bin", Kind: finding.KindInvestigate, Severity: finding.SeverityInfo,
+			Path: "tests/integration_tests.rs", StartLine: 100, EndLine: 105,
+			Title:    "Test relies on Diff syntax first_line_match in assets/syntaxes.bin",
+			Scenario: "Binary asset cannot be inspected in repo snapshot.",
+			Evidence: []finding.Ref{
+				{Path: "assets/syntaxes.bin", StartLine: 1, EndLine: 1, Note: "binary asset"},
+			},
+		},
+	}
+
+	evReport := &EvidenceVerificationReport{
+		Findings: []FindingEvidenceCheck{
+			{FindingID: "pr18-bin", Refs: []EvidenceRefCheck{{Reason: EvidenceBinaryFile}}},
+		},
+	}
+
+	decision := ConservativeFilterDecision{
+		Analysis: []FilterAnalysisEntry{
+			// Model sets repo_grounded_contradiction=true yet still tries to downgrade pr03-d4!
+			{ID: "pr03-d4", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: true, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "External host schema not read despite repo regex mismatch."},
+			// Model sets repo_grounded_contradiction=true yet tries to remove pr10-n4 via Ground C!
+			{ID: "pr10-n4", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: true, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "External dependency not vendored despite RequestURI vs CleanPath mismatch."},
+			// Model forgets repo_grounded_contradiction on pr08-d1 (zero external dep signal) and tries to downgrade!
+			{ID: "pr08-d1", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "Checkpoint replay timing uncertain."},
+			// Model forgets repo_grounded_contradiction on pr17-cli (zero external dep signal) and tries Ground C removal!
+			{ID: "pr17-cli", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "CLI parser behavior not checked."},
+			// Genuine pure external-dep speculation -> MUST BE REMOVED.
+			{ID: "pr01-spec", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "Only basis is guessing unseen third-party dependency 0.2.3 return type with zero repo contradiction."},
+			// Genuine pure binary-asset speculation -> MUST BE REMOVED.
+			{ID: "pr18-bin", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "Pure speculation about uninspected binary asset with zero repo contradiction."},
+		},
+		CommentIDs:             []string{"pr10-n4", "pr17-cli", "pr01-spec", "pr18-bin"},
+		DowngradeToInvestigate: []string{"pr03-d4", "pr08-d1"},
+	}
+
+	kept, rep := applyConservativeFilterDecisionWithContext(findings, decision, nil, evReport, true, nil)
+	if len(rep.Downgraded) != 0 {
+		t.Fatalf("hard guard must block downgrade on repo-grounded bugs, got downgraded=%+v", rep.Downgraded)
+	}
+	if len(rep.Removed) != 2 {
+		t.Fatalf("expected only pure external/binary FPs removed (pr01-spec, pr18-bin), got %+v", rep.Removed)
+	}
+	if len(kept) != 4 {
+		t.Fatalf("expected all 4 repo-grounded bugs kept, got %d: %+v", len(kept), kept)
+	}
+	byID := map[string]finding.Finding{}
+	for _, f := range kept {
+		byID[f.ID] = f
+	}
+	if byID["pr03-d4"].Kind != finding.KindBug {
+		t.Errorf("pr03-d4 must remain bug, got %q", byID["pr03-d4"].Kind)
+	}
+	if byID["pr10-n4"].Kind != finding.KindSecurity {
+		t.Errorf("pr10-n4 must remain security, got %q", byID["pr10-n4"].Kind)
+	}
+	if byID["pr08-d1"].Kind != finding.KindBug {
+		t.Errorf("pr08-d1 must remain bug, got %q", byID["pr08-d1"].Kind)
+	}
+	if byID["pr17-cli"].Kind != finding.KindBug {
+		t.Errorf("pr17-cli must remain bug, got %q", byID["pr17-cli"].Kind)
+	}
+	if _, exists := byID["pr01-spec"]; exists {
+		t.Error("pr01-spec should have been removed via Ground C")
+	}
+	if _, exists := byID["pr18-bin"]; exists {
+		t.Error("pr18-bin should have been removed via Ground C")
+	}
 }

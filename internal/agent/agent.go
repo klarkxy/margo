@@ -31,35 +31,39 @@ type Streamer interface {
 }
 
 type RunConfig struct {
-	Model                 string
-	CheckpointModel       string
-	Effort                string
-	SessionID             string
-	System                string
-	Tools                 []Tool
-	ToolChoice            string
-	Finish                func(text string) (json.RawMessage, error)
-	RetryFinish           func(json.RawMessage) error
-	MaxTurns              int
-	MaxTokens             int
-	ContextWindow         int
-	ToolOutputCap         int
-	SearchCheckpointAfter int
-	SearchCheckpointText  string
-	WrapUpSignal          <-chan string
-	IdleTimeout           time.Duration
-	RemainingTime         func() (remaining time.Duration, total time.Duration, ok bool)
-	History               []llm.Message
-	Resume                *TurnCheckpoint
-	OnCheckpoint          func(TurnCheckpoint)
-	Logger                Logger
-	Observer              Observer
-	OnFirstResponse       func()
-	OnReadPage            func(ReadPage)
-	OnLiveEvent           func(LiveEvent)
+	Model                     string
+	CheckpointModel           string
+	Effort                    string
+	SessionID                 string
+	System                    string
+	Tools                     []Tool
+	ToolChoice                string
+	Finish                    func(text string) (json.RawMessage, error)
+	RetryFinish               func(json.RawMessage) error
+	MaxTurns                  int
+	MaxTokens                 int
+	ContextWindow             int
+	ToolOutputCap             int
+	SearchCheckpointAfter     int
+	SearchCheckpointText      string
+	WrapUpSignal              <-chan string
+	IdleTimeout               time.Duration
+	MaxConsecutiveStreamDrops int
+	RemainingTime             func() (remaining time.Duration, total time.Duration, ok bool)
+	History                   []llm.Message
+	Resume                    *TurnCheckpoint
+	OnCheckpoint              func(TurnCheckpoint)
+	Logger                    Logger
+	Observer                  Observer
+	OnFirstResponse           func()
+	OnReadPage                func(ReadPage)
+	OnLiveEvent               func(LiveEvent)
 }
 
-const maxFormatRetries = 2
+const (
+	maxFormatRetries                 = 2
+	defaultMaxConsecutiveStreamDrops = 3
+)
 
 type Logger interface {
 	Log(kind string, value any)
@@ -98,6 +102,7 @@ type Stats struct {
 	LimitReminderFired    bool           `json:"limit_reminder_fired"`
 	StopReason            StopReason     `json:"stop_reason,omitempty"`
 	FormatRetries         int            `json:"format_retries"`
+	StreamDrops           int            `json:"stream_drops,omitempty"`
 	SearchCheckpointFired bool           `json:"search_checkpoint_fired,omitempty"`
 	Failed                bool           `json:"failed"`
 }
@@ -145,6 +150,12 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	priorSearchRounds := 0
 	priorSearchFired := false
 	startTurn := 1
+	maxStreamDrops := cfg.MaxConsecutiveStreamDrops
+	if maxStreamDrops <= 0 {
+		maxStreamDrops = defaultMaxConsecutiveStreamDrops
+	}
+	consecutiveStreamDrops := 0
+	degradedEffortCap := ""
 
 	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
@@ -228,6 +239,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		turnToolChoice := cfg.ToolChoice
 		turnEffort := cfg.Effort
+		if degradedEffortCap != "" {
+			turnEffort = capEffortToLow(turnEffort)
+		}
 		turnMaxTokens := 0
 		if limitReminderActive || contextFuseActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns) {
 			turnToolChoice = llm.ToolChoiceNone
@@ -313,7 +327,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 		}
 		reqMsgCount := len(req.Messages)
-		events, retryUsage, err := callWithRetries(ctx, client, req, fireFirstResp, onStreamEvent, onStreamRetry)
+		events, retryUsage, err := callWithRetriesTracked(
+			ctx, client, req, fireFirstResp, onStreamEvent, onStreamRetry,
+			cfg.Logger, &consecutiveStreamDrops, &stats.StreamDrops, maxStreamDrops, &degradedEffortCap,
+		)
 		deltaUsage.Add(retryUsage)
 		if elapsed := time.Since(reqStart); elapsed > slowest {
 			slowest = elapsed
@@ -760,16 +777,109 @@ func retryDelayFor(err error, retryNum int) (time.Duration, bool) {
 	return min(delay+retryJitter(delay/4), retryMaxDelay), true
 }
 
+func stepDownEffort(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "xhigh", "high", "medium":
+		return "low"
+	case "low", "minimal":
+		return ""
+	default:
+		return ""
+	}
+}
+
+func capEffortToLow(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "xhigh", "high", "medium":
+		return "low"
+	default:
+		return effort
+	}
+}
+
+func isEmptyOrTruncatedStreamDrop(err error, attemptUsage llm.Usage) bool {
+	if err == nil {
+		return false
+	}
+	var closedErr *llm.StreamClosedError
+	if errors.As(err, &closedErr) {
+		return closedErr.Truncated || (attemptUsage.Total() == 0 && attemptUsage.Reasoning == 0)
+	}
+	var idleErr *llm.StreamIdleError
+	if errors.As(err, &idleErr) {
+		return attemptUsage.Total() == 0 && attemptUsage.Reasoning == 0
+	}
+	return false
+}
+
 func callWithRetries(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func(), onStreamEvent func(llm.Event), onRetry func(error)) ([]llm.Event, llm.Usage, error) {
+	drops := 0
+	totalDrops := 0
+	effortCap := ""
+	return callWithRetriesTracked(ctx, client, req, onFirstEvent, onStreamEvent, onRetry, nil, &drops, &totalDrops, defaultMaxConsecutiveStreamDrops, &effortCap)
+}
+
+func callWithRetriesTracked(
+	ctx context.Context,
+	client Streamer,
+	req llm.Request,
+	onFirstEvent func(),
+	onStreamEvent func(llm.Event),
+	onRetry func(error),
+	logger Logger,
+	consecutiveDrops *int,
+	totalDrops *int,
+	maxConsecutiveDrops int,
+	degradedEffortCap *string,
+) ([]llm.Event, llm.Usage, error) {
+	if maxConsecutiveDrops <= 0 {
+		maxConsecutiveDrops = defaultMaxConsecutiveStreamDrops
+	}
 	var last error
 	var failedUsage llm.Usage
+	origEffort := req.Effort
+	steppedDownToLow := false
 	for attempt := 0; attempt < 4; attempt++ {
 		events, attemptUsage, err := consumeStream(ctx, client, req, onFirstEvent, onStreamEvent)
 		if err == nil {
+			if steppedDownToLow && degradedEffortCap != nil && *degradedEffortCap == "" {
+				*degradedEffortCap = "low"
+			}
+			if consecutiveDrops != nil {
+				*consecutiveDrops = 0
+			}
 			return events, failedUsage, nil
 		}
 		failedUsage.Add(attemptUsage)
 		last = err
+		if isEmptyOrTruncatedStreamDrop(err, attemptUsage) {
+			if totalDrops != nil {
+				*totalDrops++
+			}
+			drops := 1
+			if consecutiveDrops != nil {
+				*consecutiveDrops++
+				drops = *consecutiveDrops
+			}
+			nextEffort := stepDownEffort(req.Effort)
+			log(logger, "stream_drop", map[string]any{
+				"attempt":           attempt + 1,
+				"consecutive_drops": drops,
+				"max_drops":         maxConsecutiveDrops,
+				"effort":            req.Effort,
+				"next_effort":       nextEffort,
+				"error":             llm.SanitizeErrorText(err.Error()),
+			})
+			if drops >= maxConsecutiveDrops {
+				return nil, failedUsage, &llm.StreamBreakerError{Drops: drops, Cause: last}
+			}
+			if nextEffort != req.Effort {
+				if nextEffort == "low" && capEffortToLow(origEffort) == "low" && strings.ToLower(strings.TrimSpace(origEffort)) != "low" {
+					steppedDownToLow = true
+				}
+				req.Effort = nextEffort
+			}
+		}
 		if attempt == 3 {
 			break
 		}
@@ -795,6 +905,9 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 	var events []llm.Event
 	var usage llm.Usage
 	var streamErr error
+	hasText := false
+	hasToolCall := false
+	hasUsage := false
 	for ev, err := range client.Stream(ctx, req) {
 		if err != nil {
 			streamErr = err
@@ -807,18 +920,33 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 		if onStreamEvent != nil {
 			onStreamEvent(ev)
 		}
-		if ev.Kind == llm.EventUsage && ev.Usage != nil {
-			usage.Add(*ev.Usage)
+		switch ev.Kind {
+		case llm.EventTextDelta:
+			if strings.TrimSpace(ev.Text) != "" {
+				hasText = true
+			}
+		case llm.EventToolCallStart:
+			hasToolCall = true
+		case llm.EventUsage:
+			if ev.Usage != nil {
+				usage.Add(*ev.Usage)
+				if ev.Usage.Total() > 0 || ev.Usage.Reasoning > 0 {
+					hasUsage = true
+				}
+			}
 		}
 		events = append(events, ev)
 		if ev.Kind == llm.EventDone {
+			if !hasText && !hasToolCall && !hasUsage {
+				return nil, usage, &llm.StreamClosedError{Truncated: true, Reason: "stream returned empty response with no usage"}
+			}
 			return events, usage, nil
 		}
 	}
 	if streamErr != nil {
 		return nil, usage, streamErr
 	}
-	return nil, usage, &llm.StreamClosedError{}
+	return nil, usage, &llm.StreamClosedError{Truncated: !hasText && !hasToolCall && !hasUsage}
 }
 
 func retryable(err error) bool {

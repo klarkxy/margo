@@ -34,20 +34,22 @@ const (
 type RemovalGround string
 
 const (
-	GroundKeep                        RemovalGround = "keep"
-	GroundAbsentFromDiff              RemovalGround = "ground_a_absent_from_diff"
-	GroundLiteralContradiction        RemovalGround = "ground_b_literal_contradiction"
-	GroundUnverifiedDependencyOrAsset RemovalGround = "downgrade_unverified_dependency_or_asset"
-	GroundPreExistingUntouched        RemovalGround = "downgrade_pre_existing_untouched"
+	GroundKeep                          RemovalGround = "keep"
+	GroundAbsentFromDiff                RemovalGround = "ground_a_absent_from_diff"
+	GroundLiteralContradiction          RemovalGround = "ground_b_literal_contradiction"
+	GroundSpeculativeExternalDepOrAsset RemovalGround = "ground_c_unverified_external_speculation"
+	GroundUnverifiedDependencyOrAsset   RemovalGround = "downgrade_unverified_dependency_or_asset"
+	GroundPreExistingUntouched          RemovalGround = "downgrade_pre_existing_untouched"
 )
 
 // FilterAnalysisEntry records the filter's per-finding reasoning BEFORE
 // committing final removal or downgrade IDs.
 type FilterAnalysisEntry struct {
-	ID                string            `json:"id"`
-	ProtectedCategory ProtectedCategory `json:"protected_category"`
-	Ground            RemovalGround     `json:"ground"`
-	Reasoning         string            `json:"reasoning"`
+	ID                        string            `json:"id"`
+	ProtectedCategory         ProtectedCategory `json:"protected_category"`
+	RepoGroundedContradiction bool              `json:"repo_grounded_contradiction,omitempty"`
+	Ground                    RemovalGround     `json:"ground"`
+	Reasoning                 string            `json:"reasoning"`
 }
 
 // ConservativeFilterDecision is the structured JSON reply returned by the
@@ -106,11 +108,13 @@ func conservativeFilterSchema() json.RawMessage {
               "unused_params"
             ]
           },
+          "repo_grounded_contradiction": { "type": "boolean" },
           "ground": {
             "enum": [
               "keep",
               "ground_a_absent_from_diff",
               "ground_b_literal_contradiction",
+              "ground_c_unverified_external_speculation",
               "downgrade_unverified_dependency_or_asset",
               "downgrade_pre_existing_untouched"
             ]
@@ -154,6 +158,8 @@ func normalizeRemovalGround(g RemovalGround) RemovalGround {
 		return GroundAbsentFromDiff
 	case GroundLiteralContradiction:
 		return GroundLiteralContradiction
+	case GroundSpeculativeExternalDepOrAsset:
+		return GroundSpeculativeExternalDepOrAsset
 	case GroundUnverifiedDependencyOrAsset:
 		return GroundUnverifiedDependencyOrAsset
 	case GroundPreExistingUntouched:
@@ -163,8 +169,149 @@ func normalizeRemovalGround(g RemovalGround) RemovalGround {
 	}
 }
 
+func isRemovalGround(g RemovalGround) bool {
+	return g == GroundAbsentFromDiff || g == GroundLiteralContradiction || g == GroundSpeculativeExternalDepOrAsset
+}
+
 func isDowngradeGround(g RemovalGround) bool {
 	return g == GroundUnverifiedDependencyOrAsset || g == GroundPreExistingUntouched
+}
+
+func isExternalDepOrAssetGround(g RemovalGround) bool {
+	return g == GroundSpeculativeExternalDepOrAsset || g == GroundUnverifiedDependencyOrAsset
+}
+
+var externalDepOrAssetPathMarkers = []string{
+	"node_modules/", "vendor/",
+}
+
+var externalDepOrAssetFileNames = map[string]bool{
+	"go.mod":            true,
+	"go.sum":            true,
+	"package.json":      true,
+	"package-lock.json": true,
+	"pnpm-lock.yaml":    true,
+	"yarn.lock":         true,
+	"cargo.toml":        true,
+	"cargo.lock":        true,
+	"setup.py":          true,
+	"pyproject.toml":    true,
+	"requirements.txt":  true,
+	"gemfile":           true,
+	"gemfile.lock":      true,
+	"pom.xml":           true,
+	"build.gradle":      true,
+	"build.gradle.kts":  true,
+}
+
+var externalDepOrAssetExtensions = []string{
+	".bin", ".wasm", ".so", ".dll", ".dylib", ".exe", ".jar", ".pyc", ".o", ".a", ".pb",
+}
+
+var externalDepOrAssetPhrases = []string{
+	// English
+	"third-party", "third party", "3rd-party", "3rd party",
+	"dependency", "dependencies", "lockfile",
+	"external package", "external library", "external api", "external module",
+	"external contract", "external tool", "external runtime", "external service",
+	"unbundled", "not vendored", "not installed", "absent from checkout", "not in checkout",
+	"binary asset", "binary file", "generated asset", "compiled asset", "uninspected asset",
+	"unreadable asset", "unreadable binary", "unverified asset",
+	"unverified library", "unverified package", "unverified upstream", "unverified host",
+	"upstream contract", "upstream schema", "upstream package", "upstream library", "upstream api", "upstream type",
+	"host contract", "host schema", "host service", "host behavior",
+	"package internals", "library internals", "module internals", "sdk internals",
+	"node_modules", "vendor/",
+	// Chinese
+	"第三方", "外部依赖", "外部库", "外部包", "外部契约", "外部接口", "外部工具",
+	"依赖内部", "依赖包", "依赖库", "依赖源码", "依赖行为", "依赖契约",
+	"未安装", "不在仓库", "不在检出", "仓库外", "无对照制品", "无制品源码",
+	"上游契约", "上游类型", "上游包", "上游库", "上游字段", "宿主契约", "宿主服务", "宿主 schema",
+	"二进制", "生成产物", "构建产物", "资产文件", "未检视",
+	"无法核对", "无法在本地核对", "无法在仓库内核实", "无法在仓库内验证", "仓库内无法验证", "仓库内无法核实",
+	// Japanese
+	"サードパーティ", "外部依存", "外部ライブラリ", "外部パッケージ",
+	"バイナリ", "生成物", "アセット", "未検証の依存", "未インストール",
+}
+
+func isExternalDepOrAssetPath(raw string) bool {
+	norm := strings.ToLower(normalizeEvidencePath(raw))
+	if norm == "" {
+		return false
+	}
+	for _, marker := range externalDepOrAssetPathMarkers {
+		if strings.Contains(norm, marker) {
+			return true
+		}
+	}
+	base := norm
+	if idx := strings.LastIndexByte(norm, '/'); idx >= 0 {
+		base = norm[idx+1:]
+	}
+	if externalDepOrAssetFileNames[base] {
+		return true
+	}
+	for _, ext := range externalDepOrAssetExtensions {
+		if strings.HasSuffix(base, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func findingHasBinaryEvidence(findingID string, evidence *EvidenceVerificationReport) bool {
+	if evidence == nil || findingID == "" {
+		return false
+	}
+	for _, fc := range evidence.Findings {
+		if fc.FindingID != findingID {
+			continue
+		}
+		for _, rc := range fc.Refs {
+			if rc.Reason == EvidenceBinaryFile {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasExternalDepOrAssetSignal reports whether the finding, its deterministic
+// evidence check, or the filter's own reasoning actually references an
+// external dependency, third-party package/library/host, or binary/generated
+// asset. This prevents misapplying external-dependency removal or downgrade
+// grounds to purely repo-internal bugs.
+func hasExternalDepOrAssetSignal(f finding.Finding, reasoning string, evidence *EvidenceVerificationReport) bool {
+	if findingHasBinaryEvidence(f.ID, evidence) || isExternalDepOrAssetPath(f.Path) {
+		return true
+	}
+	var b strings.Builder
+	b.WriteString(f.Title)
+	b.WriteByte('\n')
+	b.WriteString(f.Scenario)
+	b.WriteByte('\n')
+	b.WriteString(reasoning)
+	for _, ref := range f.Evidence {
+		if isExternalDepOrAssetPath(ref.Path) {
+			return true
+		}
+		b.WriteByte('\n')
+		b.WriteString(ref.Note)
+	}
+	haystack := strings.ToLower(b.String())
+	for _, phrase := range externalDepOrAssetPhrases {
+		if strings.Contains(haystack, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+func externalDepActionBlocked(f finding.Finding, entry FilterAnalysisEntry, evidence *EvidenceVerificationReport) bool {
+	if entry.RepoGroundedContradiction {
+		return true
+	}
+	return !hasExternalDepOrAssetSignal(f, entry.Reasoning, evidence)
 }
 
 func effectiveFilterEffort(slotEffort string) string {
@@ -337,11 +484,13 @@ func DetectProtectedCategory(f finding.Finding) ProtectedCategory {
 
 // ApplyConservativeFilterDecision applies a parsed filter decision with hard
 // code-level enforcement of:
-//  1. investigate findings are always untouched,
-//  2. protected-subject veto runs BEFORE any correctness/removal check,
-//  3. removal requires an explicit Ground A or Ground B entry with reasoning.
+//  1. protected-subject veto runs BEFORE any removal check (all 5 categories),
+//  2. both bug/security and investigate findings are evaluated against the
+//     three-ground removal bar (Ground A, Ground B, Ground C),
+//  3. repo-grounded contradictions hard-block external-dependency removal and
+//     downgrade grounds, and pre-existing downgrade requires untouched lines.
 func ApplyConservativeFilterDecision(findings []finding.Finding, decision ConservativeFilterDecision) ([]finding.Finding, ConservativeFilterReport) {
-	return applyConservativeFilterDecisionWithContext(findings, decision, nil, true, nil)
+	return applyConservativeFilterDecisionWithContext(findings, decision, nil, nil, true, nil)
 }
 
 type filterDiffCoverage struct {
@@ -364,6 +513,7 @@ func applyConservativeFilterDecisionWithContext(
 	findings []finding.Finding,
 	decision ConservativeFilterDecision,
 	input *source.ReviewInput,
+	evidence *EvidenceVerificationReport,
 	fullInL2 bool,
 	coverage *filterDiffCoverage,
 ) ([]finding.Finding, ConservativeFilterReport) {
@@ -393,11 +543,6 @@ func applyConservativeFilterDecisionWithContext(
 
 	kept := make([]finding.Finding, 0, len(findings))
 	for _, f := range findings {
-		if f.Kind == finding.KindInvestigate {
-			report.SkippedInvestigate = append(report.SkippedInvestigate, f.ID)
-			kept = append(kept, f)
-			continue
-		}
 		report.EvaluatedCount++
 		entry, hasEntry := analysisByID[f.ID]
 		ground := normalizeRemovalGround(entry.Ground)
@@ -418,10 +563,14 @@ func applyConservativeFilterDecisionWithContext(
 			continue
 		}
 
-		// Step 2: Downgrade to investigate (non-destructive conversion of bug/security -> investigate).
-		if requestedDowngrade[f.ID] && !requestedRemove[f.ID] && hasEntry {
+		// Step 2: Downgrade bug/security -> investigate (non-destructive; no-op if already investigate).
+		if f.Kind != finding.KindInvestigate && requestedDowngrade[f.ID] && !requestedRemove[f.ID] && hasEntry {
 			if isDowngradeGround(ground) && reasoning != "" {
 				if ground == GroundPreExistingUntouched && input != nil && (input.Diff != nil || input.Anchor != nil) && findingTouchesDiffHunk(f, input, diffIdx) {
+					kept = append(kept, f)
+					continue
+				}
+				if ground == GroundUnverifiedDependencyOrAsset && externalDepActionBlocked(f, entry, evidence) {
 					kept = append(kept, f)
 					continue
 				}
@@ -439,12 +588,14 @@ func applyConservativeFilterDecisionWithContext(
 			continue
 		}
 
-		// Step 3: 2-ground removal bar (Ground A or Ground B only, never protected).
+		// Step 3: Three-ground removal bar (Ground A, B, or C only, never protected).
+		// Applies to bug, security, AND investigate findings so pure external-dep/binary
+		// speculation or literally contradicted claims cannot survive as investigate noise.
 		if protected != ProtectedNone || !requestedRemove[f.ID] || !hasEntry {
 			kept = append(kept, f)
 			continue
 		}
-		if (ground != GroundAbsentFromDiff && ground != GroundLiteralContradiction) || reasoning == "" {
+		if !isRemovalGround(ground) || reasoning == "" {
 			kept = append(kept, f)
 			continue
 		}
@@ -458,6 +609,13 @@ func applyConservativeFilterDecisionWithContext(
 				kept = append(kept, f)
 				continue
 			}
+		}
+		// Hard repo-internal guard for Ground C: forbid removing a finding as
+		// external-dependency/binary speculation when its triggering path and
+		// contradiction exist inside the repository or no external-dep/asset signal exists.
+		if ground == GroundSpeculativeExternalDepOrAsset && externalDepActionBlocked(f, entry, evidence) {
+			kept = append(kept, f)
+			continue
 		}
 		report.Removed = append(report.Removed, FilteredFindingRecord{
 			ID:        f.ID,
@@ -486,9 +644,9 @@ func BuildConservativeFilterTaskWithDiff(findings []finding.Finding, evidence *E
 func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidence *EvidenceVerificationReport, input *source.ReviewInput, fullInL2 bool, language string) (string, *filterDiffCoverage) {
 	var b strings.Builder
 	b.WriteString("# Next task: conservative secondary verification filter\n\n")
-	b.WriteString("You are reviewing deduplicated bug/security findings before publication.\n\n")
+	b.WriteString("You are reviewing deduplicated findings (`bug`, `security`, and `investigate`) before publication.\n\n")
 	b.WriteString("## Asymmetric loss rule\n\n")
-	b.WriteString("Dropping a real bug is far worse than keeping a borderline finding. Your default decision for every finding is KEEP. Remove a finding ONLY when you can prove beyond reasonable doubt that it meets one of the two exhaustive removal grounds below.\n\n")
+	b.WriteString("Dropping a real bug is far worse than keeping a borderline finding. Your default decision for every finding is KEEP. Remove a finding ONLY when you can prove beyond reasonable doubt that it meets one of the three exhaustive removal grounds below.\n\n")
 	b.WriteString("## Step 1: Protected-subject removal veto (apply BEFORE checking removal)\n\n")
 	b.WriteString("Before evaluating removal, classify `protected_category`. If a finding concerns any of the following five protected subjects, set `protected_category` accordingly and NEVER place its ID in `comment_ids` (never delete it):\n")
 	b.WriteString("1. `memory_safety` (use-after-free, double-free, out-of-bounds, nil/null dereference, memory/resource leak, uninitialized memory)\n")
@@ -496,15 +654,21 @@ func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidenc
 	b.WriteString("3. `declarations_linkage` (declarations, linkage, symbol/ABI/signature/interface/header/visibility breaks)\n")
 	b.WriteString("4. `behavioral_compat` (behavioral or backward-compatibility breaks, API/wire/protocol/schema/serialization compatibility)\n")
 	b.WriteString("5. `unused_params` (unused, ignored, or shadowed parameters/arguments)\n\n")
-	b.WriteString("## Step 2: Exhaustive two-ground removal bar (`comment_ids`)\n\n")
-	b.WriteString("Only when `protected_category` is `none` may you remove a finding via `comment_ids`, and ONLY on one of two grounds:\n")
+	b.WriteString("## Step 2: Check for repository-grounded contradiction (`repo_grounded_contradiction`)\n\n")
+	b.WriteString("Before selecting any external-dependency removal or downgrade ground, determine `repo_grounded_contradiction`:\n")
+	b.WriteString("- Set `repo_grounded_contradiction: true` when the finding's triggering path and contradiction/defect exist inside inspected repository source, diff, or tests (for example, an internal regex/validation bug, sibling implementation or migration mismatch, CLI argument parsing bug, state/control-flow bug, WAL/checkpoint logic bug, or test-versus-code contradiction) — even if the scenario also mentions an external dependency or host as secondary context.\n")
+	b.WriteString("- When `repo_grounded_contradiction` is `true`, you MUST NOT remove it via `ground_c_unverified_external_speculation` and MUST NOT downgrade it via `downgrade_unverified_dependency_or_asset`.\n")
+	b.WriteString("- Set `repo_grounded_contradiction: false` when no repo-internal contradiction is shown and the claim depends solely on guessing an unseen external dependency contract or unreadable binary/generated asset.\n\n")
+	b.WriteString("## Step 3: Exhaustive three-ground removal bar (`comment_ids`)\n\n")
+	b.WriteString("Only when `protected_category` is `none` may you remove a finding (whether `bug`, `security`, or `investigate`) via `comment_ids`, and ONLY on one of three grounds:\n")
 	b.WriteString("- `ground_a_absent_from_diff`: the cited code, symbol, or line does not exist in the subject diff at all.\n")
-	b.WriteString("- `ground_b_literal_contradiction`: a literal line visible in the subject diff directly contradicts the finding's factual claim in a single step with zero speculation.\n\n")
-	b.WriteString("## Step 3: Downgrade to `investigate` (`downgrade_to_investigate`)\n\n")
-	b.WriteString("Instead of deleting a finding, downgrade `bug`/`security` to `investigate` via `downgrade_to_investigate` ONLY on one of two grounds:\n")
-	b.WriteString("- `downgrade_unverified_dependency_or_asset`: the claim relies on unverified third-party dependency internals or uninspected binary/generated assets rather than inspected repository source or lockfiles.\n")
+	b.WriteString("- `ground_b_literal_contradiction`: a literal line visible in the subject diff directly contradicts the finding's factual claim in a single step with zero speculation.\n")
+	b.WriteString("- `ground_c_unverified_external_speculation`: `repo_grounded_contradiction` is `false` AND the claim's ONLY basis is guessing an unseen third-party dependency's API signature, return type, exception, runtime behavior, or an unreadable binary/generated asset, with ZERO repo-internal contradiction. Remove pure external speculation instead of parking it in `investigate`; keep legitimate repo-grounded `investigate` items.\n\n")
+	b.WriteString("## Step 4: Downgrade `bug`/`security` to `investigate` (`downgrade_to_investigate`)\n\n")
+	b.WriteString("For `bug`/`security` findings that are NOT removed, downgrade to `investigate` via `downgrade_to_investigate` ONLY on one of two grounds:\n")
+	b.WriteString("- `downgrade_unverified_dependency_or_asset`: ONLY when `repo_grounded_contradiction` is `false` AND the finding is NOT pure external speculation (if it is pure external speculation, remove it via `ground_c_unverified_external_speculation` instead), yet confirming the `bug`/`security` claim still depends on unverified external dependency or asset behavior.\n")
 	b.WriteString("- `downgrade_pre_existing_untouched`: the finding complains solely about a pre-existing issue in code untouched by the diff (not introduced, exposed, or regressed by the diff).\n")
-	b.WriteString("Do NOT remove or downgrade a finding for low impact, style, speculation, or assumed intent.\n\n")
+	b.WriteString("Do NOT remove or downgrade a finding for low impact, style, or assumed intent, and never remove or downgrade verified repo-internal bugs.\n\n")
 	var cov *filterDiffCoverage
 	if !fullInL2 {
 		var excerpt string
@@ -525,27 +689,25 @@ func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidenc
 	}
 	b.WriteString("## Candidate findings to evaluate\n\n")
 	for _, f := range findings {
-		if f.Kind == finding.KindInvestigate {
-			continue
-		}
 		fmt.Fprintf(&b, "### %s\n[%s/%s] %s:%d-%d\nTitle: %s\nScenario: %s\n", f.ID, f.Kind, f.Severity, f.Path, f.StartLine, f.EndLine, f.Title, f.Scenario)
 		for _, ref := range f.Evidence {
 			fmt.Fprintf(&b, "Evidence: %s:%d-%d %s\n", ref.Path, ref.StartLine, ref.EndLine, ref.Note)
 		}
 		b.WriteByte('\n')
 	}
-	b.WriteString("## Output format\n\nWrite `reasoning` in English. Always emit `analysis` BEFORE `comment_ids` and `downgrade_to_investigate` so you evaluate protected subjects and grounds before selecting action IDs. Reply without calling any tool, with JSON in this exact format and nothing else:\n\n")
+	b.WriteString("## Output format\n\nWrite `reasoning` in English. Always emit `analysis` BEFORE `comment_ids` and `downgrade_to_investigate` so you evaluate protected subjects, repo-grounded contradictions, and grounds before selecting action IDs. Reply without calling any tool, with JSON in this exact format and nothing else:\n\n")
 	b.WriteString("```json\n")
 	b.WriteString(`{
   "analysis": [
     {
       "id": "finding-id",
       "protected_category": "none | memory_safety | concurrency | declarations_linkage | behavioral_compat | unused_params",
-      "ground": "keep | ground_a_absent_from_diff | ground_b_literal_contradiction | downgrade_unverified_dependency_or_asset | downgrade_pre_existing_untouched",
+      "repo_grounded_contradiction": true,
+      "ground": "keep | ground_a_absent_from_diff | ground_b_literal_contradiction | ground_c_unverified_external_speculation | downgrade_unverified_dependency_or_asset | downgrade_pre_existing_untouched",
       "reasoning": "one concise sentence"
     }
   ],
-  "comment_ids": ["id-to-remove-only-when-ground-a-or-b-and-not-protected"],
+  "comment_ids": ["id-to-remove-only-when-ground-a-b-or-c-and-not-protected"],
   "downgrade_to_investigate": ["id-to-downgrade-only-when-downgrade-ground"]
 }`)
 	b.WriteString("\n```\n")
@@ -623,9 +785,6 @@ func renderCandidateSubjectDiff(findings []finding.Finding, input *source.Review
 		}
 	}
 	for _, f := range findings {
-		if f.Kind == finding.KindInvestigate {
-			continue
-		}
 		addLines(f.Path, f.StartLine, f.EndLine)
 		for _, ref := range f.Evidence {
 			addLines(ref.Path, ref.StartLine, ref.EndLine)
@@ -707,21 +866,12 @@ func runConservativeFilter(
 	if !opts.Experiments.ConservativeFilter {
 		return findings, ConservativeFilterReport{Enabled: false, KeptCount: len(findings)}, nil, nil
 	}
-	eligibleCount := 0
-	var skipped []string
-	for _, f := range findings {
-		if f.Kind == finding.KindInvestigate {
-			skipped = append(skipped, f.ID)
-		} else {
-			eligibleCount++
-		}
-	}
+	eligibleCount := len(findings)
 	if eligibleCount == 0 {
 		return findings, ConservativeFilterReport{
-			Enabled:            true,
-			EvaluatedCount:     0,
-			KeptCount:          len(findings),
-			SkippedInvestigate: skipped,
+			Enabled:        true,
+			EvaluatedCount: 0,
+			KeptCount:      0,
 		}, nil, nil
 	}
 
@@ -741,11 +891,10 @@ func runConservativeFilter(
 			retErr = err
 		}
 		return findings, ConservativeFilterReport{
-			Enabled:            true,
-			EvaluatedCount:     eligibleCount,
-			KeptCount:          len(findings),
-			SkippedInvestigate: skipped,
-			Error:              msg,
+			Enabled:        true,
+			EvaluatedCount: eligibleCount,
+			KeptCount:      len(findings),
+			Error:          msg,
 		}, &report, retErr
 	}
 
@@ -792,7 +941,7 @@ func runConservativeFilter(
 	if err != nil {
 		return failOpen(fmt.Errorf("conservative filter returned invalid JSON: %w", err))
 	}
-	filtered, filterReport := applyConservativeFilterDecisionWithContext(findings, decision, opts.Input, common.FullDiff, cov)
+	filtered, filterReport := applyConservativeFilterDecisionWithContext(findings, decision, opts.Input, evidence, common.FullDiff, cov)
 	report.Findings = len(filtered)
 	return filtered, filterReport, &report, nil
 }

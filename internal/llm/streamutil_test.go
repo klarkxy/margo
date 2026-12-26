@@ -93,3 +93,27 @@ func TestIterateSSEKeepaliveResetsIdleTimer(t *testing.T) {
 		t.Fatalf("events %#v", events)
 	}
 }
+
+func TestIterateSSEPrematureEOFSetsTruncated(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: partial\n\n"))
+	}))
+	defer server.Close()
+
+	resp, err := http.Get(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var streamErr error
+	for _, err := range iterateSSE(context.Background(), resp, time.Second, func() bool { return false }, func(sseMessage, func(Event, error) bool) bool { return true }) {
+		if err != nil {
+			streamErr = err
+		}
+	}
+	var closedErr *StreamClosedError
+	if !errors.As(streamErr, &closedErr) || !closedErr.Truncated {
+		t.Fatalf("err = %v, want Truncated *StreamClosedError", streamErr)
+	}
+}

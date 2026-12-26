@@ -23,7 +23,7 @@ func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, do
 			case r, ok := <-ch:
 				if !ok {
 					if !done() {
-						yield(Event{}, &StreamClosedError{})
+						yield(Event{}, &StreamClosedError{Truncated: true})
 					}
 					return
 				}
@@ -38,7 +38,7 @@ func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, do
 					continue
 				}
 				if r.Err != nil {
-					yield(Event{}, &StreamClosedError{Err: r.Err})
+					yield(Event{}, &StreamClosedError{Err: r.Err, Truncated: true})
 					return
 				}
 				if !handle(r.Message, yield) {
