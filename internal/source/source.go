@@ -12,11 +12,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,7 +23,6 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/layerfs"
-	"github.com/klarkxy/margo/internal/pathx"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/store"
@@ -367,54 +364,7 @@ func prepareWorktree(ctx context.Context, dir string, opts Options) (*ReviewInpu
 	return input, func() {}, nil
 }
 
-var (
-	repoLocksMu sync.Mutex
-	repoLocks   = map[string]chan struct{}{}
-	worktreeSeq atomic.Uint64
-)
-
-func canonicalLockKey(dir string) string {
-	key := filepath.Clean(dir)
-	if abs, err := filepath.Abs(key); err == nil {
-		key = abs
-	}
-	if evaluated, err := pathx.EvalLinks(key); err == nil {
-		key = filepath.Clean(evaluated)
-	}
-	if runtime.GOOS == "windows" {
-		key = strings.ToLower(key)
-	}
-	return key
-}
-
-func repoSem(dir string) chan struct{} {
-	key := canonicalLockKey(dir)
-	repoLocksMu.Lock()
-	sem := repoLocks[key]
-	if sem == nil {
-		sem = make(chan struct{}, 1)
-		repoLocks[key] = sem
-	}
-	repoLocksMu.Unlock()
-	return sem
-}
-
-func lockRepo(ctx context.Context, dir string) (func(), error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	sem := repoSem(dir)
-	select {
-	case sem <- struct{}{}:
-		if err := ctx.Err(); err != nil {
-			<-sem
-			return nil, err
-		}
-		return func() { <-sem }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
+var worktreeSeq atomic.Uint64
 
 func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error) {
 	if opts.PR == nil || opts.PR.Number <= 0 {
