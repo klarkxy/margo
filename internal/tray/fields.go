@@ -159,7 +159,7 @@ func init() {
 		"opt.light":  {"轻量", "Light", "軽量"},
 		"opt.heavy":  {"深入", "Thorough", "詳細"},
 		"opt.survey": {"先调研", "Survey", "事前調査"},
-		"opt.groups": {"分组", "Groups", "グループ"},
+		"opt.groups": {"分组（兼容调研）", "Groups (survey alias)", "グループ（調査の旧名）"},
 		"opt.zh":     {"简体中文", "简体中文", "简体中文"},
 		"opt.en":     {"English", "English", "English"},
 		"opt.ja":     {"日本語", "日本語", "日本語"},

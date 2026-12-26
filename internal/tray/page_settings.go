@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -119,11 +120,8 @@ func (a *App) sections(c *ui.Context) []settingsSection {
 			{"field.intensity", func() { intensityField(c, a, &cfg.Intensity, "light") }},
 			{"field.plan", func() { planField(c, a, &cfg.Plan, "survey") }},
 			{"set.groups", func() {
-				n := store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, ""))
-				v := fmt.Sprint(n)
-				if n == 0 {
-					v = a.T("service.unlimited")
-				}
+				lo, hi := review.DirectionLimitRange(cfg.Intensity)
+				v := fmt.Sprintf("%d – %d", lo, hi)
 				fieldRow(c, a.T("set.groups"), a.T("set.byIntensity"), func() { ui.Text(c, v) })
 			}},
 			{"field.lang", func() { languageField(c, a, &cfg.Language, "zh") }},
@@ -307,8 +305,8 @@ func init() {
 		"set.general":      {"通用", "General", "一般"},
 		"set.about":        {"关于", "About", "情報"},
 		"set.defaultModel": {"默认模型", "Default model", "既定のモデル"},
-		"set.groups":       {"分组上限", "Group limit", "グループ上限"},
-		"set.byIntensity":  {"由审查强度决定", "Determined by review intensity", "レビュー強度によって決まります"},
+		"set.groups":       {"审查方向上限", "Review direction cap", "レビュー項目数の上限"},
+		"set.byIntensity":  {"上限随变更大小和审查强度变化，实际方向数可以更少。", "The cap varies by diff size and intensity. A review can use fewer directions.", "差分サイズと強度により上限が変わります。実際の項目数はこれより少なくなります。"},
 		"set.filter":       {"保守过滤", "Conservative filtering", "保守的なフィルター"},
 		"set.interval":     {"轮询间隔", "Poll interval", "ポーリング間隔"},
 		"set.debounce":     {"推送后等待", "Delay after push", "プッシュ後の待機"},

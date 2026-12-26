@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -81,6 +82,16 @@ func diffScaleMetrics(input *source.ReviewInput) (reviewedFiles int, changedLine
 // the review-wide soft output-token budget to diff size and review intensity.
 func reviewScaleBudgetFor(input *source.ReviewInput, intensity string) reviewScaleBudget {
 	files, lines := diffScaleMetrics(input)
+	return reviewScaleBudgetForSize(files, lines, intensity)
+}
+
+// DirectionLimitRange describes the smallest and largest direction caps
+// across diff sizes for the given intensity. Individual plans can use fewer.
+func DirectionLimitRange(intensity string) (int, int) {
+	return reviewScaleBudgetForSize(0, 0, intensity).MaxDirections, reviewScaleBudgetForSize(math.MaxInt, math.MaxInt, intensity).MaxDirections
+}
+
+func reviewScaleBudgetForSize(files, lines int, intensity string) reviewScaleBudget {
 	normIntensity := strings.ToLower(strings.TrimSpace(intensity))
 
 	var b reviewScaleBudget
