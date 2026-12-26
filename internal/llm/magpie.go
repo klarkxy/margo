@@ -21,6 +21,15 @@ import (
 
 const Version = "0.1.0"
 
+// The direct upstream ID is distinct from Magpie's auto and group routes.
+const magpieCodexAstra = "codex/gpt-6.3-astra"
+
+// EffortScopedCache uses the resolved provider and upstream ID. Selection
+// aliases and pool members can have different checkpoint names for this route.
+func (c *Client) EffortScopedCache(model string) bool {
+	return c.Provider.Name == store.LocalMagpieProviderName && model == magpieCodexAstra
+}
+
 func magpieSettingsPath() string {
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
 		return filepath.Join(xdg, "magpie", "settings.json")
