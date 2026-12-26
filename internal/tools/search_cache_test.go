@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/klarkxy/margo/internal/codefs"
+	"github.com/klarkxy/margo/internal/layerfs"
 )
 
 type searchBackend struct {
@@ -167,6 +168,72 @@ func TestGrepStartFailureAndCancellationAreNotMisses(t *testing.T) {
 	}
 	if page, err := frozen.grep(t.Context(), json.RawMessage(`{"pattern":"absent"}`)); err != nil || !strings.Contains(page, "No matches") {
 		t.Fatalf("expected a genuine miss, got %q, %v", page, err)
+	}
+}
+
+func TestLayerSearchRecoversFromLiveFallback(t *testing.T) {
+	dir, base := treeCacheFixture(t, 2)
+	writeFile(t, dir, "pkg/live_only.go", "package pkg\n// live needle\n")
+	down := true
+	var baseCalls int
+	snap := &layerfs.Snapshot{
+		Backend: "layerfs", GitDir: dir, Project: "p", BaseSHA: base, Base: "base", Head: "work",
+		Client: layerStub(func(args []string) (string, error) {
+			if args[3] == "base" {
+				baseCalls++
+			} else if down {
+				return "", errors.New("outage")
+			}
+			switch args[1] {
+			case "glob":
+				return `{"items":[{"type":"file","path":"/pkg/frozen.go"}]}`, nil
+			case "grep":
+				return `{"items":[{"path":"/pkg/frozen.go","line":1,"text":"frozen needle"}]}`, nil
+			}
+			return "", fmt.Errorf("unexpected call %v", args)
+		}),
+	}
+	fs := NewLayerFSBackend(snap, NewLocalBackend(dir, dir, base, true, nil), dir, nil)
+	env := Env{RepoDir: dir, MainDir: dir, Base: base, FS: fs}.WithReadCache()
+	queries := map[string]string{"find_files": `{"glob":"**/*.go"}`, "grep": `{"pattern":"needle","context":0}`}
+	for tool, args := range queries {
+		if got := callTool(t, env, tool, args); !strings.Contains(got, "live_only.go") {
+			t.Fatalf("%s did not use live fallback: %q", tool, got)
+		}
+	}
+	down = false
+	for tool, args := range queries {
+		if got := callTool(t, env, tool, args); !strings.Contains(got, "frozen.go") || strings.Contains(got, "live_only.go") {
+			t.Errorf("%s retained live fallback: %q", tool, got)
+		}
+	}
+	for range 2 {
+		callTool(t, env, "find_files", `{"glob":"**/*.go","base":true}`)
+	}
+	if baseCalls != 1 {
+		t.Errorf("pinned base searches: %d", baseCalls)
+	}
+}
+
+func TestSearchCacheTracksMovingGitRefs(t *testing.T) {
+	dir, _ := treeCacheFixture(t, 2)
+	env := Env{FS: NewGitTreeBackend(dir, "HEAD", "HEAD", nil)}.WithReadCache()
+	for _, want := range []bool{false, true} {
+		if want {
+			writeFile(t, dir, "pkg/new.go", "package pkg\n// recent needle\n")
+			gitRun(t, dir, "add", ".")
+			gitRun(t, dir, "commit", "-m", "move head")
+		}
+		for _, base := range []bool{false, true} {
+			for name, args := range map[string]string{
+				"find_files": fmt.Sprintf(`{"glob":"**/*.go","base":%t}`, base),
+				"grep":       fmt.Sprintf(`{"pattern":"needle","base":%t}`, base),
+			} {
+				if out := callTool(t, env, name, args); strings.Contains(out, "new.go") != want {
+					t.Errorf("%s base=%t want new=%t: %q", name, base, want, out)
+				}
+			}
+		}
 	}
 }
 

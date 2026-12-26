@@ -4,6 +4,8 @@ import (
 	"context"
 	"reflect"
 	"sync"
+
+	"github.com/klarkxy/margo/internal/codefs"
 )
 
 // Cache only rendered pages. A large match set can contain the entire tree,
@@ -33,10 +35,30 @@ func newSearchCache() searchCache {
 	return searchCache{pages: make(map[searchKey]string), inflight: make(map[searchKey]*cacheFlight[string])}
 }
 
+// The rendered page must be stable across all ways a search can succeed.
+// A LayerFS snapshot may use a live worktree during an outage, and a Git
+// backend can also be constructed with a moving revision such as HEAD.
+func stableSearch(fs codefs.Backend, base bool) bool {
+	switch b := fs.(type) {
+	case *layerfsBackend:
+		return b.isStrict() || b.fallback == nil || stableSearch(b.fallback, base)
+	case *gitTreeBackend:
+		if base {
+			return pinnedTreeRevision(b.env.Base)
+		}
+		return pinnedTreeRevision(b.headSHA)
+	case *localBackend:
+		if base {
+			return pinnedTreeRevision(b.env.Base)
+		}
+	}
+	return fs.IsFrozen()
+}
+
 func (env Env) cachedSearch(ctx context.Context, key searchKey, load func(context.Context) (string, error)) (string, error) {
 	// Only the frozen backend and policy in this read scope are stable.
 	// Installed dependencies may live outside the snapshot.
-	if env.cache == nil || env.FS == nil || env.Worktree || !env.FS.IsFrozen() ||
+	if env.cache == nil || env.FS == nil || env.Worktree || !stableSearch(env.FS, key.base) ||
 		(!key.base && env.localDependencyGlob(key.glob)) || len(key.pattern)+len(key.glob) > maxSearchKey {
 		return load(ctx)
 	}
