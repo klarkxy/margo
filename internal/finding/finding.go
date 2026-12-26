@@ -156,6 +156,7 @@ type Finding struct {
 
 	rawStartLine int
 	mergedCodes  []string
+	sourceGroup  int
 }
 
 // CloneFinding returns a deep copy of f with transient unexported deduplication
@@ -239,6 +240,7 @@ func CandidateToFinding(c Candidate) Finding {
 		Example:      c.Example,
 		Fix:          c.Fix,
 		Status:       "open",
+		sourceGroup:  c.Group,
 	}
 }
 
@@ -333,11 +335,29 @@ func sameCrossFileCause(a, b Finding) bool {
 	return aShared && bShared && (aExact || bExact)
 }
 
+func evidenceRichness(f Finding) (refs, noted int) {
+	deduped := DedupeEvidence(f.Evidence)
+	for _, r := range deduped {
+		if strings.TrimSpace(r.Note) != "" {
+			noted++
+		}
+	}
+	return len(deduped), noted
+}
+
+func compareRichness(a, b Finding) int {
+	aRefs, aNoted := evidenceRichness(a)
+	bRefs, bNoted := evidenceRichness(b)
+	return cmp.Or(cmp.Compare(aRefs, bRefs), cmp.Compare(aNoted, bNoted))
+}
+
 func mergeSeparateAnchors(a, b Finding) Finding {
 	severity := cmp.Compare(b.Severity.Rank(), a.Severity.Rank())
-	if severity > 0 || (severity == 0 && a.Inline == b.Inline && compareAnchors(b, a) < 0) {
+	richness := compareRichness(b, a)
+	if severity > 0 || (severity == 0 && (richness > 0 || (richness == 0 && a.Inline == b.Inline && compareAnchors(b, a) < 0))) {
 		a, b = b, a
 	}
+	prevCode := a.ExistingCode
 	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
 	related := []Ref{relatedAnchor(b)}
 	if b.Inline && !a.Inline {
@@ -346,6 +366,7 @@ func mergeSeparateAnchors(a, b Finding) Finding {
 		a.ExistingCode = b.ExistingCode
 		a.rawStartLine = b.rawStartLine
 	}
+	a.mergedCodes = unionMergedCodes(a.mergedCodes, b.mergedCodes, prevCode, b.ExistingCode, a.ExistingCode)
 	for _, ref := range related {
 		if !hasNonEmptyEvidenceAt(a.Evidence, ref.Path, ref.StartLine) {
 			a.Evidence = unionEvidence(a.Evidence, []Ref{ref})
@@ -378,7 +399,8 @@ func mergeFindings(a, b Finding) Finding {
 		return mergeSeparateAnchors(a, b)
 	}
 	prevCode := a.ExistingCode
-	bHigher := b.Severity.Rank() > a.Severity.Rank()
+	sevCmp := cmp.Compare(b.Severity.Rank(), a.Severity.Rank())
+	bHigher := sevCmp > 0 || (sevCmp == 0 && compareRichness(b, a) > 0)
 	if bHigher {
 		a.ID = b.ID
 		a.Severity = b.Severity
@@ -451,6 +473,27 @@ func widenAnchor(anchor *Finding, members []Finding) {
 	}
 }
 
+func groupHasSourceGroup(members []Finding, sourceGroup int) bool {
+	if sourceGroup <= 0 {
+		return false
+	}
+	for _, m := range members {
+		if m.sourceGroup == sourceGroup {
+			return true
+		}
+	}
+	return false
+}
+
+func groupsShareSourceGroup(a, b []Finding) bool {
+	for _, ma := range a {
+		if ma.sourceGroup > 0 && groupHasSourceGroup(b, ma.sourceGroup) {
+			return true
+		}
+	}
+	return false
+}
+
 func Dedupe(in []Finding) []Finding {
 	type group struct {
 		finding Finding
@@ -458,31 +501,70 @@ func Dedupe(in []Finding) []Finding {
 	}
 	groups := make([]group, 0, len(in))
 	for _, f := range in {
-		kept := groups[:0]
-		firstMatch := -1
-		for _, g := range groups {
-			if g.finding.Kind != f.Kind || !slices.ContainsFunc(g.members, func(member Finding) bool {
+		type matchKind uint8
+		const (
+			matchNone matchKind = iota
+			matchSemantic
+			matchStructural
+		)
+		matches := make([]matchKind, len(groups))
+		primary := -1
+		for i, g := range groups {
+			if g.finding.Kind != f.Kind {
+				continue
+			}
+			if slices.ContainsFunc(g.members, func(member Finding) bool {
 				if member.Path == f.Path {
 					return overlaps(member.StartLine, member.EndLine, f.StartLine, f.EndLine)
 				}
 				return sameCrossFileCause(member, f)
 			}) {
+				matches[i] = matchStructural
+				if primary == -1 || matches[primary] != matchStructural {
+					primary = i
+				}
+				continue
+			}
+			if !groupHasSourceGroup(g.members, f.sourceGroup) && slices.ContainsFunc(g.members, func(member Finding) bool {
+				return member.Path == f.Path && sameSemanticCause(member, f)
+			}) {
+				matches[i] = matchSemantic
+				if primary == -1 {
+					primary = i
+				}
+			}
+		}
+		if primary == -1 {
+			groups = append(groups, group{finding: f, members: []Finding{f}})
+			continue
+		}
+		groups[primary].finding = mergeFindings(groups[primary].finding, f)
+		groups[primary].members = append(groups[primary].members, f)
+		primaryStructural := matches[primary] == matchStructural
+
+		kept := make([]group, 0, len(groups))
+		targetIdx := -1
+		for i, g := range groups {
+			if i == primary {
+				targetIdx = len(kept)
 				kept = append(kept, g)
 				continue
 			}
-			if firstMatch == -1 {
-				firstMatch = len(kept)
-				g.finding = mergeFindings(g.finding, f)
-				g.members = append(g.members, f)
+			if matches[i] == matchNone {
 				kept = append(kept, g)
-			} else {
-				target := &kept[firstMatch]
-				target.finding = mergeFindings(target.finding, g.finding)
-				target.members = append(target.members, g.members...)
+				continue
 			}
-		}
-		if firstMatch == -1 {
-			kept = append(kept, group{finding: f, members: []Finding{f}})
+			// Never transitively collapse two groups that share a same-direction
+			// member unless BOTH links to f are structural.
+			if (!primaryStructural || matches[i] != matchStructural) && groupsShareSourceGroup(groups[primary].members, g.members) {
+				kept = append(kept, g)
+				continue
+			}
+			groups[primary].finding = mergeFindings(groups[primary].finding, g.finding)
+			groups[primary].members = append(groups[primary].members, g.members...)
+			if targetIdx >= 0 {
+				kept[targetIdx] = groups[primary]
+			}
 		}
 		groups = kept
 	}

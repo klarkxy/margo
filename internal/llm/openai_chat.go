@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"net/http"
 	"strings"
 )
 
@@ -152,7 +153,7 @@ func openAIChatMessages(req Request) []any {
 	return out
 }
 
-func chatCacheKeyFieldError(body []byte) bool {
+func fieldRejectedError(body []byte, field string) bool {
 	var failure struct {
 		Error struct {
 			Param string `json:"param"`
@@ -164,14 +165,152 @@ func chatCacheKeyFieldError(body []byte) bool {
 	if json.Unmarshal(body, &failure) != nil {
 		return false
 	}
-	if failure.Error.Param == "prompt_cache_key" {
+	if failure.Error.Param == field {
 		return true
 	}
 	for _, detail := range failure.Detail {
-		for _, field := range detail.Loc {
-			if field == "prompt_cache_key" {
+		for _, loc := range detail.Loc {
+			if loc == field {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// isUnsupportedFieldError reports whether an HTTP 400/422 error body indicates
+// that one of fields is unknown/unsupported as a request parameter (rather than
+// an invalid enum value or a combination conflict with another parameter such
+// as tool_choice or max_tokens).
+func isUnsupportedFieldError(body []byte, sanitizedLower string, fields ...string) bool {
+	var failure struct {
+		Error struct {
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+			Param   string `json:"param"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Detail []struct {
+			Type string `json:"type"`
+			Loc  []any  `json:"loc"`
+			Msg  string `json:"msg"`
+		} `json:"detail"`
+	}
+	parsed := json.Unmarshal(body, &failure) == nil
+
+	matchesField := func(s string) bool {
+		lower := strings.ToLower(s)
+		for _, f := range fields {
+			if lower == f || strings.Contains(lower, f) {
+				return true
+			}
+		}
+		return false
+	}
+
+	paramMatch := false
+	locMatch := false
+	locExtra := false
+	locValueErr := false
+	msgLower := sanitizedLower
+	if parsed {
+		if failure.Error.Message != "" {
+			msgLower = strings.ToLower(failure.Error.Message)
+		}
+		if failure.Error.Param != "" && matchesField(failure.Error.Param) {
+			paramMatch = true
+		}
+		for _, detail := range failure.Detail {
+			hit := false
+			for _, loc := range detail.Loc {
+				if s, ok := loc.(string); ok && matchesField(s) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				continue
+			}
+			locMatch = true
+			dType := strings.ToLower(detail.Type)
+			dMsg := strings.ToLower(detail.Msg)
+			if strings.Contains(dType, "enum") || strings.Contains(dType, "literal") || strings.Contains(dType, "value_error") {
+				locValueErr = true
+			}
+			if dType == "extra_forbidden" || containsAnySubstr(dMsg,
+				"extra", "not permitted", "unknown", "unsupported", "unrecognized", "not allowed", "unexpected",
+			) {
+				locExtra = true
+			}
+		}
+	}
+
+	if !paramMatch && !locMatch && !matchesField(msgLower) {
+		return false
+	}
+	if locValueErr {
+		return false
+	}
+	if parsed {
+		switch strings.ToLower(strings.TrimSpace(failure.Error.Code)) {
+		case "invalid_value", "invalid_enum", "enum":
+			return false
+		}
+	}
+	// Reject value/range errors and cross-parameter conflicts so they never
+	// disable effort/thinking permanently for the model.
+	if containsAnySubstr(msgLower,
+		"invalid value",
+		"must be one of",
+		"supported values",
+		"allowed values",
+		"valid values",
+		"expected one of",
+		"tool_choice",
+		"cannot be used with",
+		"cannot be combined",
+		"max_tokens",
+		"must be greater than",
+		"must be less than",
+		"at least",
+		"minimum",
+		"maximum",
+	) {
+		return false
+	}
+
+	if locExtra {
+		return true
+	}
+	if parsed {
+		switch strings.ToLower(strings.TrimSpace(failure.Error.Code)) {
+		case "unknown_parameter", "unsupported_parameter", "extra_forbidden", "unrecognized_request_argument":
+			return true
+		}
+	}
+	return containsAnySubstr(msgLower,
+		"unknown parameter",
+		"unknown field",
+		"unrecognized",
+		"extra field",
+		"extra inputs are not permitted",
+		"unexpected keyword",
+		"unexpected field",
+		"additional properties are not allowed",
+		"unsupported parameter",
+		"unsupported field",
+		"unsupported option",
+		"not supported",
+		"does not support",
+		"not allowed",
+		"not permitted",
+	)
+}
+
+func containsAnySubstr(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
 		}
 	}
 	return false
@@ -187,13 +326,44 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	if withKey {
 		payload["prompt_cache_key"] = session
 	}
-	resp, err := c.post(ctx, ProtocolOpenAIChat, payload, session)
-	var e *HTTPError
-	if withKey && errors.As(err, &e) && e.chatCacheKeyRejected {
-		delete(payload, "prompt_cache_key")
+	withEffort := req.Effort != "" && !c.isFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model)
+	if !withEffort {
+		delete(payload, "reasoning_effort")
+	}
+	var resp *http.Response
+	var err error
+	droppedKey := false
+	droppedEffort := false
+	for attempt := 0; attempt < 3; attempt++ {
 		resp, err = c.post(ctx, ProtocolOpenAIChat, payload, session)
 		if err == nil {
-			c.chatCacheKeyRejected.Store(true)
+			if droppedKey {
+				c.chatCacheKeyRejected.Store(true)
+			}
+			if droppedEffort {
+				c.markFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model)
+			}
+			break
+		}
+		var e *HTTPError
+		if !errors.As(err, &e) {
+			break
+		}
+		retried := false
+		if withKey && e.chatCacheKeyRejected {
+			delete(payload, "prompt_cache_key")
+			withKey = false
+			droppedKey = true
+			retried = true
+		}
+		if withEffort && e.chatReasoningEffortRejected {
+			delete(payload, "reasoning_effort")
+			withEffort = false
+			droppedEffort = true
+			retried = true
+		}
+		if !retried {
+			break
 		}
 	}
 	if err != nil {

@@ -733,7 +733,7 @@ func SurveyTask(input *source.ReviewInput, language string) string {
 		snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
 		checklists = snap.RenderSurveySection(reviewedPaths(input))
 	}
-	return surveyTask(renderChangeHints(input), checklists)
+	return surveyTask(renderChangeHints(input), checklists, reviewScaleBudgetFor(input, "").SurveyMaxTurns)
 }
 
 func surveyTaskForOpts(common CommonPrompts, opts Options, snap *checklistSnapshot) string {
@@ -745,13 +745,17 @@ func surveyTaskForOpts(common CommonPrompts, opts Options, snap *checklistSnapsh
 		}
 		checklists = snap.RenderSurveySection(reviewedPaths(opts.Input))
 	}
-	return surveyTask(hints, checklists)
+	return surveyTask(hints, checklists, opts.effectiveScaleBudget().SurveyMaxTurns)
 }
 
-func surveyTask(hints, checklistsSection string) string {
+func surveyTask(hints, checklistsSection string, maxTurns int) string {
+	if maxTurns <= 0 {
+		maxTurns = defaultSurveyMaxTurns
+	}
 	return collapseBlankLines(render(template("task-survey.md"), map[string]string{
 		"CHANGE_HINTS":       hints,
 		"CHECKLISTS_SECTION": checklistsSection,
+		"SURVEY_MAX_TURNS":   fmt.Sprint(maxTurns),
 	}))
 }
 
@@ -760,10 +764,18 @@ func PlanTask(input *source.ReviewInput, language string) string {
 }
 
 func planTaskWithHints(input *source.ReviewInput, hints, language string) string {
+	return planTaskWithHintsAndMax(input, hints, language, reviewScaleBudgetFor(input, "").MaxDirections)
+}
+
+func planTaskWithHintsAndMax(input *source.ReviewInput, hints, language string, maxDirs int) string {
+	if maxDirs <= 0 {
+		maxDirs = maxDirections
+	}
 	return collapseBlankLines(render(template("task-plan.md"), map[string]string{
 		"LANGUAGE":                languageName(language),
 		"CHANGE_SCALE":            changeScale(input),
 		"CHANGE_HINTS":            hints,
+		"MAX_DIRECTIONS":          fmt.Sprint(maxDirs),
 		"ASSESSMENT_INSTRUCTIONS": assessmentInstructions(language),
 	}))
 }
@@ -795,7 +807,7 @@ func plural(n int, word string) string {
 }
 
 func DirectionTask(directions []Direction, index int, language string) string {
-	return directionTask(directions, index, language, "")
+	return directionTask(directions, index, language, "", defaultDirectionMaxTurns)
 }
 
 func DirectionTaskForInput(input *source.ReviewInput, directions []Direction, index int, language string) string {
@@ -804,10 +816,13 @@ func DirectionTaskForInput(input *source.ReviewInput, directions []Direction, in
 		reviewed = input.Diff.Reviewed()
 	}
 	snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
-	return directionTask(directions, index, language, snap.RenderDirectionSection(directions[index-1], reviewed))
+	return directionTask(directions, index, language, snap.RenderDirectionSection(directions[index-1], reviewed), reviewScaleBudgetFor(input, "").DirectionMaxTurns)
 }
 
-func directionTask(directions []Direction, index int, language, checklistsSection string) string {
+func directionTask(directions []Direction, index int, language, checklistsSection string, maxTurns int) string {
+	if maxTurns <= 0 {
+		maxTurns = defaultDirectionMaxTurns
+	}
 	d := directions[index-1]
 	task := render(template("task-direction.md"), map[string]string{
 		"DIRECTION_INDEX":     fmt.Sprint(index),
@@ -817,6 +832,7 @@ func directionTask(directions []Direction, index int, language, checklistsSectio
 		"DIRECTION_QUESTIONS": directionQuestions(d),
 		"OTHER_DIRECTIONS":    otherDirections(directions, index),
 		"CHECKLISTS_SECTION":  checklistsSection,
+		"DIRECTION_MAX_TURNS": fmt.Sprint(maxTurns),
 		"FINDINGS_FORMAT":     strings.TrimSpace(template("format-findings.md")),
 		"LANGUAGE":            languageName(language),
 	})

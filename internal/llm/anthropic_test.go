@@ -3,9 +3,11 @@ package llm
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -200,6 +202,151 @@ func TestAnthropicStreamErrorTypedRetryability(t *testing.T) {
 			}
 			if !strings.HasPrefix(streamErr.Error(), "anthropic stream error: ") {
 				t.Fatalf("unexpected error text: %q", streamErr.Error())
+			}
+		})
+	}
+}
+
+func TestAnthropicThinkingRejectionFallbackAndCache(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"message_thinking", 400, `{"type":"error","error":{"type":"invalid_request_error","message":"thinking is not supported by this model"}}`},
+		{"param_thinking", 422, `{"error":{"param":"thinking","message":"unsupported field"}}`},
+		{"message_budget_tokens", 400, `{"error":{"message":"budget_tokens is not supported by this model"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				model, _ := body["model"].(string)
+				hasHistoryThinking := func() bool {
+					msgs, _ := body["messages"].([]any)
+					for _, m := range msgs {
+						mm, _ := m.(map[string]any)
+						blocks, _ := mm["content"].([]any)
+						for _, blk := range blocks {
+							bm, _ := blk.(map[string]any)
+							if bm["type"] == "thinking" || bm["type"] == "redacted_thinking" {
+								return true
+							}
+						}
+					}
+					return false
+				}
+				if model == "claude-3-5-sonnet" && n == 1 {
+					if _, has := body["thinking"]; !has {
+						t.Errorf("first request missing thinking block")
+					}
+					if !hasHistoryThinking() {
+						t.Errorf("first request unexpectedly stripped thinking history")
+					}
+					if body["max_tokens"].(float64) != 25600 {
+						t.Errorf("first high-effort request max_tokens = %v, want 25600", body["max_tokens"])
+					}
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				if model == "claude-3-5-sonnet" {
+					if _, has := body["thinking"]; has {
+						t.Errorf("request %d unexpectedly sent thinking after rejection", n)
+					}
+					if hasHistoryThinking() {
+						t.Errorf("request %d did not strip prior thinking/redacted_thinking blocks from assistant history", n)
+					}
+					if body["max_tokens"].(float64) != 16384 {
+						t.Errorf("fallback max_tokens = %v, want default 16384 (not thinking-bumped 25600)", body["max_tokens"])
+					}
+				} else if model == "claude-sonnet-4" {
+					if _, has := body["thinking"]; !has {
+						t.Errorf("claude-sonnet-4 lost thinking after claude-3-5-sonnet rejection")
+					}
+					if !hasHistoryThinking() {
+						t.Errorf("claude-sonnet-4 lost assistant thinking history")
+					}
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`)
+				writeSSE(w, `{"type":"message_stop"}`)
+			}))
+			defer srv.Close()
+			c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+			history := []Message{
+				TextMessage("user", "hi"),
+				{Role: "assistant", Parts: []Part{
+					{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Text: "prior thought", Signature: "sig1"}},
+					{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Raw: json.RawMessage(`{"type":"redacted_thinking","data":"opaque"}`)}},
+					{Kind: PartText, Text: "prior answer"},
+				}},
+				TextMessage("user", "follow up"),
+			}
+			req := Request{Model: "claude-3-5-sonnet", System: "s", Effort: "high", Messages: history}
+			collectEvents(t, c, req)
+			collectEvents(t, c, req)
+			// Distinct model on the same client still receives thinking and history blocks.
+			other := req
+			other.Model = "claude-sonnet-4"
+			collectEvents(t, c, other)
+			if calls.Load() != 4 {
+				t.Fatalf("calls = %d, want 4 (400 + fallback + cached follow-up + claude-sonnet-4)", calls.Load())
+			}
+		})
+	}
+}
+
+func TestAnthropicCombinationErrorDoesNotPoisonThinkingCache(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"tool_choice_conflict", `{"type":"error","error":{"type":"invalid_request_error","message":"thinking may not be enabled when tool_choice is set to none"}}`},
+		{"budget_exceeds_max_tokens", `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens must be greater than thinking.budget_tokens"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if n == 1 {
+					w.WriteHeader(400)
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				if _, has := body["thinking"]; !has {
+					t.Errorf("follow-up request lost thinking after %s error", tc.name)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`)
+				writeSSE(w, `{"type":"message_stop"}`)
+			}))
+			defer srv.Close()
+
+			c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+			var gotErr error
+			for _, err := range c.Stream(t.Context(), Request{Model: "claude-sonnet-4", System: "s", Effort: "low", ToolChoice: ToolChoiceNone, Messages: []Message{TextMessage("user", "hi")}}) {
+				if err != nil {
+					gotErr = err
+				}
+			}
+			if gotErr == nil {
+				t.Fatal("expected HTTP 400 without silent fallback retry")
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("calls = %d, want 1", calls.Load())
+			}
+			collectEvents(t, c, Request{Model: "claude-sonnet-4", System: "s", Effort: "low", Messages: []Message{TextMessage("user", "hi")}})
+			if calls.Load() != 2 {
+				t.Fatalf("total calls = %d, want 2", calls.Load())
 			}
 		})
 	}

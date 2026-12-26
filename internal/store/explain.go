@@ -262,6 +262,13 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("max_lines", maxLines, run.MaxLinesSource, run.MaxLinesExplicit)
 	add("inline_min_severity", run.InlineMinSeverity, run.InlineMinSeveritySource, run.InlineMinSeverityExplicit)
+	cfVal := strconv.FormatBool(cfg.ConservativeFilterEnabled())
+	cfSrc, cfExplicit := "default", ""
+	if cfg.ConservativeFilter != nil {
+		cfSrc = "config"
+		cfExplicit = strconv.FormatBool(*cfg.ConservativeFilter)
+	}
+	add("conservative_filter", cfVal, cfSrc, cfExplicit)
 
 	globs := GeneratedGlobsFor(cfg, scope.Repo)
 	globsVal := "(none)"

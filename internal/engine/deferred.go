@@ -148,6 +148,7 @@ func (e *Engine) recordPublication(pr *prState, attemptID, draftID string, publi
 	if view, ok := e.attempts[attemptID]; ok {
 		pub := publication
 		view.Publish = &pub
+		e.syncAttemptIndex(view)
 		e.draftMetaRev.Add(1)
 	}
 	if pr != nil {

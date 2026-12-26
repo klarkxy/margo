@@ -132,6 +132,8 @@ margo repos set my-org/service --inline-min-severity default
 margo config explain --repo my-org/service
 ```
 
+`conservative_filter` 控制去重后的轻量级保守二次校验，默认开启（`true`）。当不存在 `bug`/`security` 候选意见时不消耗额外模型调用，默认将推理档位限制在 `low`，出错时 fail-open 保留原结果，对核心安全/兼容性类别保留删除否决权，并可将依赖未核实第三方实现/二进制产物或未改动旧代码的意见降级为 `investigate`。可在 `config.json` 中设为 `"conservative_filter": false` 关闭（可通过 `margo config explain` 查看）。
+
 只有 `margo pr` 与 `margo post` 必需预置 GitHub 凭据；`margo serve` 与 `margo-tray` 支持无凭据启动，启动后可在 `margo-tray`（**设置 -> 发布**）或 CLI（`margo github login --web`、`margo github import [login]`、`printf '%s\n' "$TOKEN" | margo github login --token-stdin`）中登录或直接从默认 `gh` 导入专属账号。专属凭据保存在 Margo 独立的系统凭据库命名空间中，不会修改终端默认 `gh` 的当前账号，通过托盘或 `margo github use` 切换账号会实时热生效，无需重启 `margo serve`。未设置 `github.user` 时按 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 顺序读取；设置 `github.user` 且未写入 Margo 凭据库时回退到 `gh auth token --hostname github.com --user <user>`。
 
 自动初筛中，省略 `watch.authors` 或设为 `null` 时，默认允许 `OWNER`、`MEMBER` 和 `COLLABORATOR`。`CONTRIBUTOR` 是合法角色，但并非默认值。显式空列表不匹配任何人。角色未知或首尾带空白时，自动初筛暂停，直至修正并确认；托盘不会静默丢弃角色。

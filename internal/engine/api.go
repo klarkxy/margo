@@ -277,14 +277,14 @@ func (e *Engine) DocChanged(k state.PRKey) {
 	})
 }
 
-func (e *Engine) Attempts(beforeID string, limit int) []AttemptView {
-	reply := make(chan []AttemptView, 1)
+func queryActor[T any](e *Engine, fn func() T) T {
+	reply := make(chan T, 1)
 	select {
 	case e.events <- func() {
-		reply <- e.attemptsPage(beforeID, limit)
+		reply <- fn()
 	}:
 	case <-e.loopDone:
-		return e.attemptsPage(beforeID, limit)
+		return fn()
 	}
 	select {
 	case out := <-reply:
@@ -294,9 +294,27 @@ func (e *Engine) Attempts(beforeID string, limit int) []AttemptView {
 		case out := <-reply:
 			return out
 		default:
-			return e.attemptsPage(beforeID, limit)
+			return fn()
 		}
 	}
+}
+
+func (e *Engine) Attempts(beforeID string, limit int) []AttemptView {
+	return queryActor(e, func() []AttemptView {
+		return e.attemptsPage(beforeID, limit)
+	})
+}
+
+func (e *Engine) StatusSummary(now time.Time) StatusSummary {
+	return queryActor(e, func() StatusSummary {
+		return e.statusSummary(now)
+	})
+}
+
+func (e *Engine) AttemptsInWindow(since, until time.Time) []AttemptView {
+	return queryActor(e, func() []AttemptView {
+		return e.attemptsInWindow(since, until)
+	})
 }
 
 // PRAttempts returns one pull request's attempts from the complete history

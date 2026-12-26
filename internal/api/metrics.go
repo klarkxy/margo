@@ -213,7 +213,7 @@ func filterAttemptsInWindow(attempts []engine.AttemptView, since, until time.Tim
 	if since.IsZero() && until.IsZero() {
 		return attempts
 	}
-	filtered := make([]engine.AttemptView, 0, len(attempts))
+	var filtered []engine.AttemptView
 	for _, a := range attempts {
 		ts := attemptMetricTime(a)
 		if ts.IsZero() {

@@ -3,9 +3,11 @@ package llm
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -164,6 +166,111 @@ func TestOpenAIResponsesStreamErrorTypedRetryability(t *testing.T) {
 			}
 			if !strings.HasPrefix(streamErr.Error(), "openai responses stream error: ") {
 				t.Fatalf("unexpected error text: %q", streamErr.Error())
+			}
+		})
+	}
+}
+
+func TestOpenAIResponsesReasoningRejectionFallbackAndCache(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"param_reasoning_effort", 400, `{"error":{"param":"reasoning.effort","message":"Unsupported parameter: 'reasoning.effort' is not supported with this model."}}`},
+		{"param_reasoning", 400, `{"error":{"param":"reasoning","message":"Unsupported parameter: 'reasoning' is not supported with this model."}}`},
+		{"loc", 422, `{"detail":[{"loc":["body","reasoning","effort"],"msg":"extra field"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				model, _ := body["model"].(string)
+				if model == "gpt-4o" && n == 1 {
+					if rObj, ok := body["reasoning"].(map[string]any); !ok || rObj["effort"] != "low" {
+						t.Errorf("first gpt-4o request missing reasoning.effort=low: %#v", body["reasoning"])
+					}
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				if model == "gpt-4o" {
+					if _, has := body["reasoning"]; has {
+						t.Errorf("gpt-4o request %d unexpectedly sent reasoning after rejection", n)
+					}
+				} else if model == "o3" {
+					if rObj, ok := body["reasoning"].(map[string]any); !ok || rObj["effort"] != "low" {
+						t.Errorf("o3 request lost reasoning after gpt-4o rejection: %#v", body["reasoning"])
+					}
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+			}))
+			defer srv.Close()
+			c := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+			req := Request{Model: "gpt-4o", System: "s", Effort: "low", Messages: []Message{TextMessage("user", "hi")}}
+			collectEvents(t, c, req)
+			collectEvents(t, c, req)
+			// Distinct model on the same client still receives reasoning.effort.
+			other := req
+			other.Model = "o3"
+			collectEvents(t, c, other)
+			if calls.Load() != 4 {
+				t.Fatalf("calls = %d, want 4 (400 + fallback + cached follow-up + o3)", calls.Load())
+			}
+		})
+	}
+}
+
+func TestOpenAIResponsesInvalidValueAndIncludeErrorDoNotPoisonCache(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"invalid_value", `{"error":{"code":"invalid_value","param":"reasoning.effort","message":"Invalid value: 'xhigh' is not supported. Supported values are: 'low', 'medium', 'high'."}}`},
+		{"encrypted_content", `{"error":{"param":"include","message":"include value reasoning.encrypted_content is not supported"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if n == 1 {
+					w.WriteHeader(400)
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				if rObj, ok := body["reasoning"].(map[string]any); !ok || rObj["effort"] != "medium" {
+					t.Errorf("follow-up reasoning = %#v, want effort=medium", body["reasoning"])
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+			}))
+			defer srv.Close()
+
+			c := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+			var gotErr error
+			for _, err := range c.Stream(t.Context(), Request{Model: "o3", System: "s", Effort: "xhigh", Messages: []Message{TextMessage("user", "hi")}}) {
+				if err != nil {
+					gotErr = err
+				}
+			}
+			if gotErr == nil {
+				t.Fatal("expected HTTP 400 without fallback retry")
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("calls = %d, want 1", calls.Load())
+			}
+			collectEvents(t, c, Request{Model: "o3", System: "s", Effort: "medium", Messages: []Message{TextMessage("user", "hi")}})
+			if calls.Load() != 2 {
+				t.Fatalf("total calls = %d, want 2", calls.Load())
 			}
 		})
 	}

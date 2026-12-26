@@ -3,8 +3,8 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/klarkxy/margo/internal/store"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func initRepo(t *testing.T) string {
@@ -1437,5 +1440,383 @@ func TestGrepAdaptiveContextBehavior(t *testing.T) {
 	}
 	if !strings.Contains(tightOut, "needle_small line 4") || !strings.Contains(tightOut, "needle_small line 12") {
 		t.Fatalf("tight adaptive grep lost matches that fit without context:\n%s", tightOut)
+	}
+}
+
+func TestQueryDependencyGrepBatchedCommittedFiles(t *testing.T) {
+	dir := initRepo(t)
+	for i := 0; i < 12; i++ {
+		var body strings.Builder
+		fmt.Fprintf(&body, "line1 pkg %02d\n", i)
+		fmt.Fprintf(&body, "ctx_before_%02d\n", i)
+		if i%3 == 0 {
+			fmt.Fprintf(&body, "target_symbol_%02d\n", i)
+		} else {
+			fmt.Fprintf(&body, "other_line_%02d\n", i)
+		}
+		fmt.Fprintf(&body, "ctx_after_%02d\n", i)
+		writeFile(t, dir, fmt.Sprintf("vendor/pkg%02d/lib.go", i), body.String())
+	}
+	gitRun(t, dir, "add", "-f", "vendor")
+	gitRun(t, dir, "commit", "-m", "add vendor")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+	gitRun(t, dir, "rm", "-r", "vendor")
+	gitRun(t, dir, "commit", "-m", "remove vendor")
+
+	env := Env{RepoDir: dir, Base: base, Worktree: false}
+	o, _, err := parseGrepArgs(json.RawMessage(`{"pattern":"target_symbol_","glob":"vendor/**/*.go"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job perf.Job
+	ctx := perf.WithJob(t.Context(), &job)
+	res, err := env.queryDependencyGrep(ctx, o, nil)
+	if err != nil {
+		t.Fatalf("queryDependencyGrep: %v", err)
+	}
+	if s := job.Summary(); s.Subprocs > 2 {
+		t.Fatalf("expected at most 2 subprocesses, got %d", s.Subprocs)
+	}
+	out := res.render(o, env.cap())
+	if !strings.Contains(out, env.dependencyFallbackNote()) {
+		t.Fatalf("missing fallback note in output:\n%s", out)
+	}
+	for _, i := range []int{0, 3, 6, 9} {
+		wantMatch := fmt.Sprintf("target_symbol_%02d", i)
+		wantBefore := fmt.Sprintf("ctx_before_%02d", i)
+		wantAfter := fmt.Sprintf("ctx_after_%02d", i)
+		if !strings.Contains(out, wantMatch) || !strings.Contains(out, wantBefore) || !strings.Contains(out, wantAfter) {
+			t.Fatalf("missing expected match/context for pkg%02d:\n%s", i, out)
+		}
+	}
+	if len(res.counts) != 4 {
+		t.Fatalf("expected 4 matched files, got %d: %+v", len(res.counts), res.counts)
+	}
+}
+
+func TestQueryDependencyGrepLocalOnlySkipsBatch(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "vendor/local/a.go", "hello local_needle\n")
+	writeFile(t, root, "vendor/local/b.go", "nothing here\n")
+	env := Env{RepoDir: root, MainDir: root, Worktree: true}
+	o, _, err := parseGrepArgs(json.RawMessage(`{"pattern":"local_needle","glob":"vendor/**/*.go"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job perf.Job
+	ctx := perf.WithJob(t.Context(), &job)
+	res, err := env.queryDependencyGrep(ctx, o, nil)
+	if err != nil {
+		t.Fatalf("queryDependencyGrep: %v", err)
+	}
+	if s := job.Summary(); s.Subprocs != 0 {
+		t.Fatalf("local-only dependency grep should spawn 0 subprocesses, got %d", s.Subprocs)
+	}
+	out := res.render(o, env.cap())
+	if !strings.Contains(out, "vendor/local/a.go:1:hello local_needle") {
+		t.Fatalf("unexpected output:\n%s", out)
+	}
+}
+
+func TestQueryDependencyGrepMixedCommittedAndLocal(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "vendor/a_committed/lib.go", "package a\nconst x = \"mixed_needle_a\"\n")
+	writeFile(t, dir, "vendor/c_committed/lib.go", "package c\nconst z = \"mixed_needle_c\"\n")
+	gitRun(t, dir, "add", "-f", "vendor")
+	gitRun(t, dir, "commit", "-m", "committed vendor")
+	head := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+
+	mainDir := t.TempDir()
+	writeFile(t, mainDir, "vendor/b_local/lib.go", "package b\nconst y = \"mixed_needle_b\"\n")
+
+	env := Env{
+		RepoDir: dir,
+		MainDir: mainDir,
+		FS:      NewGitTreeBackend(dir, "", head, nil),
+	}
+	o, _, err := parseGrepArgs(json.RawMessage(`{"pattern":"mixed_needle_","glob":"vendor/**/*.go","context":0}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job perf.Job
+	ctx := perf.WithJob(t.Context(), &job)
+	res, err := env.queryDependencyGrep(ctx, o, nil)
+	if err != nil {
+		t.Fatalf("queryDependencyGrep: %v", err)
+	}
+	if s := job.Summary(); s.Subprocs > 2 {
+		t.Fatalf("expected at most 2 subprocesses, got %d", s.Subprocs)
+	}
+	if len(res.counts) != 3 {
+		t.Fatalf("expected 3 matched files, got %d: %+v", len(res.counts), res.counts)
+	}
+	wantPaths := []string{
+		"vendor/a_committed/lib.go",
+		localDependencyNote + " vendor/b_local/lib.go",
+		"vendor/c_committed/lib.go",
+	}
+	for i, want := range wantPaths {
+		if res.counts[i].path != want {
+			t.Fatalf("count[%d].path = %q, want %q", i, res.counts[i].path, want)
+		}
+	}
+}
+
+func TestQueryDependencyGrepCommittedOver1MiBLineDrainsStream(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "vendor/01_before/a.js", "before_match\n")
+	hugeLine := strings.Repeat("x", 1024*1024+128) + "\nafter_huge_line\n"
+	writeFile(t, dir, "vendor/02_huge/min.js", "first_line_match\n"+hugeLine)
+	writeFile(t, dir, "vendor/03_after/b.js", "after_match\n")
+	gitRun(t, dir, "add", "-f", "vendor")
+	gitRun(t, dir, "commit", "-m", "add vendor with huge line")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+	gitRun(t, dir, "rm", "-r", "vendor")
+	gitRun(t, dir, "commit", "-m", "remove vendor")
+
+	env := Env{RepoDir: dir, Base: base, Worktree: false}
+	o, _, err := parseGrepArgs(json.RawMessage(`{"pattern":"_match","glob":"vendor/**/*.js","context":0}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job perf.Job
+	ctx := perf.WithJob(t.Context(), &job)
+	res, err := env.queryDependencyGrep(ctx, o, nil)
+	if err != nil {
+		t.Fatalf("queryDependencyGrep: %v", err)
+	}
+	if !res.hit {
+		t.Fatalf("expected res.hit=true when encountering >1MiB line")
+	}
+	if s := job.Summary(); s.Subprocs > 2 {
+		t.Fatalf("expected at most 2 subprocesses, got %d", s.Subprocs)
+	}
+	out := res.render(o, env.cap())
+	for _, want := range []string{
+		"vendor/01_before/a.js:1:before_match",
+		"vendor/02_huge/min.js:1:first_line_match",
+		"vendor/03_after/b.js:1:after_match",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in output:\n%s", want, out)
+		}
+	}
+}
+
+func TestQueryDependencyGrepContextCanceledMidStream(t *testing.T) {
+	dir := initRepo(t)
+	var blob strings.Builder
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&blob, "line %03d content payload padding for pipe buffer\n", i)
+	}
+	writeFile(t, dir, "vendor/pkg00/file.txt", blob.String())
+	gitRun(t, dir, "add", "-f", "vendor")
+	gitRun(t, dir, "commit", "-m", "add vendor")
+	head := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+
+	env := Env{RepoDir: dir, Base: head, Worktree: false}
+	files, err := env.treeBlobs(t.Context(), head, true, "vendor")
+	if err != nil || len(files) != 1 {
+		t.Fatalf("treeBlobs: len=%d err=%v", len(files), err)
+	}
+	oids := make([]string, 32)
+	for i := range oids {
+		oids[i] = files[0].oid
+	}
+
+	t.Run("next_after_cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		batch, err := env.openGitBlobBatch(ctx, dir, oids)
+		if err != nil {
+			t.Fatalf("openGitBlobBatch: %v", err)
+		}
+		defer batch.abort()
+
+		r, err := batch.next(oids[0])
+		if err != nil {
+			t.Fatalf("batch.next(0): %v", err)
+		}
+		if _, err := r.Read(make([]byte, 16)); err != nil {
+			t.Fatalf("read first blob: %v", err)
+		}
+		if err := batch.finishBlob(); err != nil {
+			t.Fatalf("finishBlob(0): %v", err)
+		}
+		cancel()
+
+		if _, err := batch.next(oids[1]); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from batch.next after cancel, got %v", err)
+		}
+		if !batch.closed {
+			t.Fatalf("expected batch to be closed after canceled next")
+		}
+	})
+
+	t.Run("finishBlob_after_cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		batch, err := env.openGitBlobBatch(ctx, dir, oids)
+		if err != nil {
+			t.Fatalf("openGitBlobBatch: %v", err)
+		}
+		defer batch.abort()
+
+		r, err := batch.next(oids[0])
+		if err != nil {
+			t.Fatalf("batch.next(0): %v", err)
+		}
+		if _, err := r.Read(make([]byte, 16)); err != nil {
+			t.Fatalf("read first blob: %v", err)
+		}
+		cancel()
+
+		if err := batch.finishBlob(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from batch.finishBlob after cancel, got %v", err)
+		}
+		if !batch.closed {
+			t.Fatalf("expected batch to be closed after canceled finishBlob")
+		}
+	})
+
+	t.Run("queryDependencyGrep_canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		o, _, err := parseGrepArgs(json.RawMessage(`{"pattern":"line","glob":"vendor/**/*.txt"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.queryDependencyGrep(ctx, o, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+}
+
+func TestLimitedBufferCapsStderr(t *testing.T) {
+	b := limitedBuffer{limit: 16}
+	n, err := b.Write([]byte("0123456789"))
+	if err != nil || n != 10 {
+		t.Fatalf("first write: n=%d err=%v", n, err)
+	}
+	n, err = b.Write([]byte("abcdefghij"))
+	if err != nil || n != 10 {
+		t.Fatalf("second write: n=%d err=%v", n, err)
+	}
+	n, err = b.Write([]byte("extra"))
+	if err != nil || n != 5 {
+		t.Fatalf("third write: n=%d err=%v", n, err)
+	}
+	want := "0123456789abcdef\n[stderr truncated]"
+	if got := b.String(); got != want {
+		t.Fatalf("limitedBuffer.String() = %q, want %q", got, want)
+	}
+}
+
+func TestGitBlobBatchErrors(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "vendor/pkg/a.txt", "hello\n")
+	gitRun(t, dir, "add", "-f", "vendor")
+	gitRun(t, dir, "commit", "-m", "add vendor")
+	head := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+	env := Env{RepoDir: dir, Base: head}
+
+	t.Run("missing_oid", func(t *testing.T) {
+		missingOID := strings.Repeat("0", 40)
+		batch, err := env.openGitBlobBatch(t.Context(), dir, []string{missingOID})
+		if err != nil {
+			t.Fatalf("openGitBlobBatch: %v", err)
+		}
+		defer batch.abort()
+		_, err = batch.next(missingOID)
+		var gerr *gitError
+		if !errors.As(err, &gerr) {
+			t.Fatalf("expected *gitError for missing oid, got %T (%v)", err, err)
+		}
+		if !strings.Contains(gerr.Output, "missing") {
+			t.Fatalf("unexpected error output: %q", gerr.Output)
+		}
+	})
+
+	t.Run("non_blob_oid", func(t *testing.T) {
+		batch, err := env.openGitBlobBatch(t.Context(), dir, []string{head})
+		if err != nil {
+			t.Fatalf("openGitBlobBatch: %v", err)
+		}
+		defer batch.abort()
+		_, err = batch.next(head)
+		var gerr *gitError
+		if !errors.As(err, &gerr) {
+			t.Fatalf("expected *gitError for commit oid, got %T (%v)", err, err)
+		}
+		if !strings.Contains(gerr.Output, "unexpected header") {
+			t.Fatalf("unexpected error output: %q", gerr.Output)
+		}
+	})
+}
+
+func BenchmarkQueryDependencyGrepCatFileWaterfall(b *testing.B) {
+	for _, fileCount := range []int{50, 250} {
+		b.Run(fmt.Sprintf("files=%d", fileCount), func(b *testing.B) {
+			dir := b.TempDir()
+			runGit := func(args ...string) string {
+				b.Helper()
+				cmd := exec.Command("git", args...)
+				cmd.Dir = dir
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					b.Fatalf("git %v: %s", args, out)
+				}
+				return string(out)
+			}
+			runGit("init")
+			runGit("config", "user.email", "margo@example.invalid")
+			runGit("config", "user.name", "Margo")
+			for i := 0; i < fileCount; i++ {
+				p := filepath.Join(dir, "vendor", fmt.Sprintf("pkg%03d", i), "lib.go")
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					b.Fatal(err)
+				}
+				var sb strings.Builder
+				fmt.Fprintf(&sb, "package pkg%03d\n", i)
+				for line := 0; line < 20; line++ {
+					if i%10 == 0 && line == 10 {
+						fmt.Fprintf(&sb, "// benchmark_target_symbol_%03d\n", i)
+					} else {
+						fmt.Fprintf(&sb, "var v%d = %d\n", line, line)
+					}
+				}
+				if err := os.WriteFile(p, []byte(sb.String()), 0o600); err != nil {
+					b.Fatal(err)
+				}
+			}
+			runGit("add", "-f", "vendor")
+			runGit("commit", "-m", "add vendor")
+			base := strings.TrimSpace(runGit("rev-parse", "HEAD"))
+			runGit("rm", "-r", "vendor")
+			runGit("commit", "-m", "remove vendor")
+
+			env := Env{RepoDir: dir, Base: base, Worktree: false}
+			o, _, err := parseGrepArgs(json.RawMessage(`{"pattern":"benchmark_target_symbol_","glob":"vendor/**/*.go","context":0}`))
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			var totalSubprocs int64
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var job perf.Job
+				ctx := perf.WithJob(b.Context(), &job)
+				res, err := env.queryDependencyGrep(ctx, o, nil)
+				if err != nil {
+					b.Fatalf("queryDependencyGrep: %v", err)
+				}
+				if len(res.counts) != fileCount/10 {
+					b.Fatalf("got %d matched files, want %d", len(res.counts), fileCount/10)
+				}
+				totalSubprocs += job.Summary().Subprocs
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(totalSubprocs)/float64(b.N), "subprocs/op")
+		})
 	}
 }

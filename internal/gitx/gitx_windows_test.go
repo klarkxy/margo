@@ -4,6 +4,7 @@ package gitx
 
 import (
 	"context"
+	"slices"
 	"syscall"
 	"testing"
 
@@ -11,6 +12,46 @@ import (
 )
 
 var testGetConsoleWindow = syscall.NewLazyDLL("kernel32.dll").NewProc("GetConsoleWindow")
+
+func countCoreLongpaths(args []string) int {
+	n := 0
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-c" && i+1 < len(args) && isCoreLongpathsConfig(args[i+1]) {
+			n++
+			i++
+		}
+	}
+	return n
+}
+
+func TestCommandSetsLongpathsOnWindowsUnlessProvided(t *testing.T) {
+	restore := store.SetCacheDirForTest(t.TempDir())
+	defer restore()
+
+	cmd, err := Command(context.Background(), t.TempDir(), "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := countCoreLongpaths(cmd.Args); got != 1 || !slices.Contains(cmd.Args, "core.longpaths=true") {
+		t.Fatalf("expected single -c core.longpaths=true in %v, count=%d", cmd.Args, got)
+	}
+
+	cmdExplicit, err := Command(context.Background(), t.TempDir(), "-c", "core.longpaths=true", "worktree", "add")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := countCoreLongpaths(cmdExplicit.Args); got != 1 {
+		t.Fatalf("expected no duplicate core.longpaths in %v, count=%d", cmdExplicit.Args, got)
+	}
+
+	cmdFalse, err := Command(context.Background(), t.TempDir(), "-c", "core.longpaths=false", "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := countCoreLongpaths(cmdFalse.Args); got != 1 || slices.Contains(cmdFalse.Args, "core.longpaths=true") {
+		t.Fatalf("expected caller core.longpaths=false to be preserved in %v", cmdFalse.Args)
+	}
+}
 
 func TestCommandHidesWindow(t *testing.T) {
 	restore := store.SetCacheDirForTest(t.TempDir())
