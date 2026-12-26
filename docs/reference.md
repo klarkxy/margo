@@ -138,7 +138,15 @@ GitHub credentials are required for `margo pr` and `margo post`; `margo serve` a
 
 For automatic screening, omitted or null `watch.authors` uses `OWNER`, `MEMBER` and `COLLABORATOR`. `CONTRIBUTOR` is valid but not a default. An explicit empty list matches nobody. An unknown role or surrounding whitespace pauses automatic screening until the list is corrected and confirmed; the tray never silently drops a role.
 
-For `magpie/codex/gpt-6.3-astra`, switching reasoning effort can invalidate the prompt cache. Survey, planner and filter use the same effort as the reviewer by default. Context-limit wrap-up retains the current effort. Tools remain disabled in the filter and during forced wrap-up. An exact catalog entry takes precedence. When the gateway omits this route's window, Margo uses the standard 272,000-token window and ignores extended windows advertised for other routes.
+For `magpie/codex/gpt-6.3-astra`, switching reasoning effort can invalidate the prompt cache. Survey, planner and filter use the same effort as the reviewer by default. Context-limit wrap-up retains the current effort. Tools remain disabled in the filter and during forced wrap-up. An exact catalog entry takes precedence. When the gateway omits this route's window, Margo uses the standard 272,000-token window and ignores extended windows advertised for other routes. When this route uses the Responses protocol, Margo sends the repository and change context together in a separate user message. This lets the filter reuse the same prefix when the task changes.
+
+For large reviews on this route, Margo checks whether a single planner turn reused at least 80% of its input. If compacting the survey saves little, reviewers on the same endpoint can reuse the original history. The per-worker context limits still apply. Other endpoints keep the compact handoff.
+
+### Reading prompt-cache metrics
+
+For each agent, `metrics.json` records `prompt_reuse` for completed model turns with reported input usage. Each bucket contains `input` (including cache writes) and `cache_read`. `first` is the first turn. For adjacent measured turns, `prior_sized` covers the smaller of their two input sizes and `growth` covers any increase. Cache reads count toward the earlier portion first. The size comparison cannot prove identical content. `unpaired` covers a resumed turn or a gap in usage data. Use `usage.json` for billed totals including failed requests.
+
+Planner and direction tasks can refer to change hints and matching checklists already present in the inherited survey. Different or missing instructions are included in full.
 
 ## Inline Recheck Commands and Requirement Discussions
 

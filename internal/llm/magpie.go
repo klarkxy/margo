@@ -27,6 +27,10 @@ const magpieCodexAstra = "codex/gpt-6.3-astra"
 // EffortScopedCache uses the resolved provider and upstream ID. Selection
 // aliases and pool members can have different checkpoint names for this route.
 func (c *Client) EffortScopedCache(model string) bool {
+	return c.directMagpieAstra(model)
+}
+
+func (c *Client) directMagpieAstra(model string) bool {
 	return c.Provider.Name == store.LocalMagpieProviderName && model == magpieCodexAstra
 }
 
