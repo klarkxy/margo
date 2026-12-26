@@ -436,6 +436,19 @@ func (env Env) tryLocalMainDirDependencyRead(ctx context.Context, rel string) (c
 	if err != nil {
 		return cachedHeadFile{}, false, err
 	}
+	info, err := os.Stat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return cachedHeadFile{}, false, nil
+		}
+		return cachedHeadFile{}, false, fmt.Errorf("read %s: %s", rel, env.sanitize(err.Error()))
+	}
+	if !info.Mode().IsRegular() {
+		return cachedHeadFile{}, false, fmt.Errorf("read %s: not a regular file", rel)
+	}
+	if info.Size() > maxBatchBlobBytes {
+		return cachedHeadFile{}, false, fmt.Errorf("read %s: file size %d exceeds %d-byte limit", rel, info.Size(), maxBatchBlobBytes)
+	}
 	data, err := os.ReadFile(target)
 	if err != nil {
 		if os.IsNotExist(err) {

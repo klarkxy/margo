@@ -1133,6 +1133,34 @@ source = "sparse+https://my-registry.example/index/"
 			t.Fatal("valid hyphen range should be marked comparable")
 		}
 	})
+
+	t.Run("defensive entry guards and oversized cache file rejection", func(t *testing.T) {
+		isolateDepCacheEnv(t)
+		modCache := t.TempDir()
+		t.Setenv("GOMODCACHE", modCache)
+		writeFile(t, modCache, "example.com/big@v1.0.0/big.go", strings.Repeat("x", 128))
+		repo := t.TempDir()
+		writeFile(t, repo, "go.mod", "module example.com/app\n\nrequire example.com/big v1.0.0\n")
+
+		prevLimit := maxBatchBlobBytes
+		maxBatchBlobBytes = 64
+		defer func() { maxBatchBlobBytes = prevLimit }()
+
+		env := Env{RepoDir: repo, MainDir: repo, Worktree: true}.WithReadCache()
+		if _, err := All(env)[0].Call(t.Context(), json.RawMessage(`{"path":"gomod/example.com/big/big.go"}`)); err == nil || !strings.Contains(err.Error(), "exceeds 64-byte limit") {
+			t.Fatalf("expected oversized cache file error, got %v", err)
+		}
+
+		// Direct walkGoModGlob / walkCargoGlob calls must fail closed under strict worktree FS.
+		strictSnap := &layerfs.Snapshot{Backend: "layerfs-strict", Head: "wt_1", HeadSHA: ""}
+		strictEnv := Env{RepoDir: repo, MainDir: repo, Worktree: true, FS: NewLayerFSBackend(strictSnap, nil, repo, nil)}
+		if res, err := strictEnv.walkGoModGlob(t.Context(), "", "gomod", "example.com/big/**", "gomod/example.com/big/**", false); err != nil || len(res.files) != 0 || len(res.notes) != 0 {
+			t.Fatalf("walkGoModGlob leaked in strict worktree mode: res=%+v err=%v", res, err)
+		}
+		if res, err := strictEnv.walkCargoGlob(t.Context(), "", "serde/**", "cargo/serde/**"); err != nil || len(res.files) != 0 || len(res.notes) != 0 {
+			t.Fatalf("walkCargoGlob leaked in strict worktree mode: res=%+v err=%v", res, err)
+		}
+	})
 }
 
 func TestPnpmEntryLinkToGitDirRejected(t *testing.T) {

@@ -300,6 +300,9 @@ func (env Env) readPackageFile(pkgRoot, subRel, logicalRel, cacheRoot string) (F
 	if !info.Mode().IsRegular() {
 		return FileBlob{}, fmt.Errorf("read %s: not a regular file", logicalRel)
 	}
+	if info.Size() > maxBatchBlobBytes {
+		return FileBlob{}, fmt.Errorf("read %s: file size %d exceeds %d-byte limit", logicalRel, info.Size(), maxBatchBlobBytes)
+	}
 	data, err := os.ReadFile(target)
 	if err != nil {
 		return FileBlob{}, fmt.Errorf("read %s: %s", logicalRel, sanitizeCachePath(env.sanitize(err.Error()), cacheRoot, pkgRoot))

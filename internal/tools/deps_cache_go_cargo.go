@@ -597,6 +597,9 @@ func (env Env) readGoModCacheFile(ctx context.Context, baseDir, rest, logicalRel
 }
 
 func (env Env) walkGoModGlob(ctx context.Context, baseDir, ns, restGlob, fullGlob string, silentIfUndeclared bool) (depWalkResult, error) {
+	if env.systemDepCacheDisabled() {
+		return depWalkResult{}, nil
+	}
 	cleanFull, err := env.validateDepGlob(fullGlob)
 	if err != nil {
 		return depWalkResult{}, err
@@ -1306,6 +1309,9 @@ func (env Env) readCargoCacheFile(ctx context.Context, baseDir, rest, logicalRel
 }
 
 func (env Env) walkCargoGlob(ctx context.Context, baseDir, restGlob, fullGlob string) (depWalkResult, error) {
+	if env.systemDepCacheDisabled() {
+		return depWalkResult{}, nil
+	}
 	cl, err := env.loadCargoLock(ctx, baseDir)
 	if err != nil {
 		return depWalkResult{}, err
