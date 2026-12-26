@@ -137,7 +137,6 @@ func (a *App) sections(c *ui.Context) []settingsSection {
 			duration("set.interval", &w.Interval, "2m"),
 			duration("set.debounce", &w.Debounce, "5m"),
 			number("set.concurrent", &cfg.Concurrency, "2"),
-			number("set.maxJobs", &w.MaxJobs, fmt.Sprint(max(1, defaultInt(cfg.Concurrency, 2)))),
 			number("set.workers", &cfg.WorkerConcurrency, a.T("set.automatic")),
 			{"set.retries", func() { a.retryField(c) }},
 			{"set.ci", func() { optBool(c, a, a.T("set.ci"), "", &w.WaitForChecks, true) }},
@@ -221,13 +220,6 @@ func (a *App) sections(c *ui.Context) []settingsSection {
 			{"service.version set.configPath set.logs set.copy", func() { a.about(c) }},
 		}},
 	}
-}
-
-func defaultInt(n, def int) int {
-	if n == 0 {
-		return def
-	}
-	return n
 }
 
 func (a *App) retryField(c *ui.Context) {
@@ -319,7 +311,6 @@ func init() {
 		"set.interval":     {"轮询间隔", "Poll interval", "ポーリング間隔"},
 		"set.debounce":     {"推送后等待", "Delay after push", "プッシュ後の待機"},
 		"set.concurrent":   {"并行审查上限", "Concurrent reviews", "同時レビュー上限"},
-		"set.maxJobs":      {"后台审查上限", "Background reviews", "バックグラウンド上限"},
 		"set.workers":      {"Worker 并发", "Worker concurrency", "ワーカー数"},
 		"set.automatic":    {"自动", "Automatic", "自動"},
 		"set.retries":      {"自动重试次数", "Automatic retries", "自動再試行回数"},
