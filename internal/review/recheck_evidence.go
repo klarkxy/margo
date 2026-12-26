@@ -376,8 +376,7 @@ func runTargetOnlyRecheck(
 		_ = artifacts.WriteJSON("failures.json", result.Failures)
 	}
 	_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
-	metrics.Finalize(result.Duration)
-	_ = metrics.WriteTo(artifacts)
+	result.finalizeMetrics(metrics, artifacts)
 	return result, retErr
 }
 

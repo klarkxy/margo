@@ -106,6 +106,7 @@ type Result struct {
 	Excluded             []sink.ExcludedFile
 	Usage                llm.Usage
 	UsageByAgent         map[string]llm.Usage
+	ZeroUsageTurns       int `json:"-"` // Completed turns without reported input usage.
 	LogDir               string
 	Duration             time.Duration
 	IncompleteDirections []string
@@ -116,6 +117,13 @@ type Result struct {
 	FilterReport         *ConservativeFilterReport
 	Manifest             *CoverageManifest
 	Coverage             *store.CoverageSummary
+}
+
+func (r *Result) finalizeMetrics(metrics *MetricsCollector, artifacts *Artifacts) {
+	for _, a := range metrics.Finalize(r.Duration).Agents {
+		r.ZeroUsageTurns += a.ZeroUsageTurns
+	}
+	_ = metrics.WriteTo(artifacts)
 }
 
 func normalizePlan(plan string) string {
@@ -527,8 +535,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				result.Coverage = &summary
 				_ = artifacts.WriteJSON("manifest.json", result.Manifest)
 			}
-			metrics.Finalize(result.Duration)
-			_ = metrics.WriteTo(artifacts)
+			result.finalizeMetrics(metrics, artifacts)
 		})
 	}
 	defer finalize()

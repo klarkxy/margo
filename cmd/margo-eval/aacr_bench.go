@@ -12,70 +12,17 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
-	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
 )
-
-// EvalMetrics holds the unified precision, recall, F1, latency, and token cost
-// schema shared between eval/cases and AACR-Bench runs.
-type EvalMetrics struct {
-	MatchedExpected int     `json:"matched_expected"`
-	TotalExpected   int     `json:"total_expected"`
-	TotalActual     int     `json:"total_actual"`
-	KnownFalseHits  int     `json:"known_false_hits"`
-	KnownFalseTotal int     `json:"known_false_total"`
-	Precision       float64 `json:"precision"`
-	Recall          float64 `json:"recall"`
-	F1              float64 `json:"f1"`
-	DurationMs      int64   `json:"duration_ms"`
-	TotalTokens     int     `json:"total_tokens"`
-	UncachedInput   int     `json:"uncached_input"`
-	CacheRead       int     `json:"cache_read"`
-	CacheWrite      int     `json:"cache_write"`
-	OutputTokens    int     `json:"output_tokens"`
-	ReasoningTokens int     `json:"reasoning_tokens"`
-	CacheHitRate    float64 `json:"cache_hit_rate"`
-}
-
-func computeEvalMetrics(matched, totalExpected, totalActual, knownFalseHits, knownFalseTotal int, durationMs int64, usage llmUsage) EvalMetrics {
-	m := EvalMetrics{
-		MatchedExpected: matched,
-		TotalExpected:   totalExpected,
-		TotalActual:     totalActual,
-		KnownFalseHits:  knownFalseHits,
-		KnownFalseTotal: knownFalseTotal,
-		DurationMs:      durationMs,
-		UncachedInput:   usage.UncachedInput,
-		CacheRead:       usage.CacheRead,
-		CacheWrite:      usage.CacheWrite,
-		OutputTokens:    usage.Output,
-		ReasoningTokens: usage.Reasoning,
-		TotalTokens:     usage.UncachedInput + usage.CacheRead + usage.CacheWrite + usage.Output,
-	}
-	if totalActual > 0 {
-		m.Precision = float64(matched) / float64(totalActual)
-	}
-	if totalExpected > 0 {
-		m.Recall = float64(matched) / float64(totalExpected)
-	}
-	if m.Precision+m.Recall > 0 {
-		m.F1 = 2 * m.Precision * m.Recall / (m.Precision + m.Recall)
-	}
-	if totalInput := usage.UncachedInput + usage.CacheRead + usage.CacheWrite; totalInput > 0 {
-		m.CacheHitRate = float64(usage.CacheRead) / float64(totalInput)
-	}
-	return m
-}
 
 // AACRComment represents a single ground-truth or negative review comment
 // exported from Alibaba-Aone/aacr-bench.
@@ -155,9 +102,21 @@ type AACRSample struct {
 	Patch      string        `json:"patch,omitempty"`
 	Comments   []AACRComment `json:"comments"`
 	KnownFalse []AACRComment `json:"known_false,omitempty"`
+	flat       bool
 }
 
 func (s *AACRSample) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	flat, err := isAACRRow(fields)
+	if err != nil {
+		return err
+	}
+	if flat {
+		return s.decodeRow(data)
+	}
 	var raw struct {
 		ID             string        `json:"id"`
 		SampleID       string        `json:"sample_id"`
@@ -201,6 +160,7 @@ func (s *AACRSample) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	*s = AACRSample{}
 	s.Repo = firstNonEmpty(raw.Repo, raw.Repository, raw.RepoURL, raw.RepoName)
 	s.LocalRepo = firstNonEmpty(raw.LocalRepo, raw.RepoDir)
 	s.PRNumber = firstPositive(raw.PRNumber, raw.PullNumber)
@@ -218,7 +178,13 @@ func (s *AACRSample) UnmarshalJSON(data []byte) error {
 	s.Language = firstNonEmpty(raw.Language, raw.Lang)
 	s.Base = firstNonEmpty(raw.Base, raw.BaseCommit, raw.BaseSHA)
 	s.Head = firstNonEmpty(raw.Head, raw.HeadCommit, raw.HeadSHA)
-	s.Patch = firstNonEmpty(raw.Patch, raw.Diff, raw.UnifiedDiff)
+	// Preserve whitespace on the last patch line, including in its digest.
+	for _, patch := range []string{raw.Patch, raw.Diff, raw.UnifiedDiff} {
+		if strings.TrimSpace(patch) != "" {
+			s.Patch = patch
+			break
+		}
+	}
 	for _, list := range [][]AACRComment{raw.GroundTruth, raw.Expected, raw.Defects, raw.Issues, raw.Comments, raw.ReviewComments} {
 		if len(list) > 0 {
 			s.Comments = append([]AACRComment(nil), list...)
@@ -301,30 +267,33 @@ func finalizeAACRSamples(datasetPath string, samples []AACRSample) ([]AACRSample
 	if len(samples) == 0 {
 		return nil, fmt.Errorf("%s: no AACR-Bench samples found", datasetPath)
 	}
+	samples = groupAACRRows(samples)
 	usedSanitized := map[string]int{}
 	for i := range samples {
 		if strings.TrimSpace(samples[i].ID) == "" {
 			samples[i].ID = fmt.Sprintf("aacr-%d", i+1)
 		}
 		key := sanitize(samples[i].ID)
-		if key == "" {
+		if key == "" || !filepath.IsLocal(key) || strings.HasSuffix(key, ".") {
 			key = fmt.Sprintf("aacr-%d", i+1)
 			samples[i].ID = key
 		}
-		if usedSanitized[key] > 0 {
-			n := usedSanitized[key] + 1
+		// Avoid overwriting case directories on case-insensitive filesystems.
+		folded := strings.ToLower(key)
+		if usedSanitized[folded] > 0 {
+			n := usedSanitized[folded] + 1
 			for {
 				candidate := fmt.Sprintf("%s-%d", key, n)
-				if usedSanitized[candidate] == 0 {
+				if usedSanitized[strings.ToLower(candidate)] == 0 {
 					samples[i].ID = candidate
-					usedSanitized[key] = n
-					usedSanitized[candidate] = 1
+					usedSanitized[folded] = n
+					usedSanitized[strings.ToLower(candidate)] = 1
 					break
 				}
 				n++
 			}
 		} else {
-			usedSanitized[key] = 1
+			usedSanitized[folded] = 1
 		}
 	}
 	return samples, nil
@@ -337,6 +306,9 @@ func (s AACRSample) ToCase(repoRoot string) (Case, error) {
 		return Case{}, errors.New("AACR sample missing id")
 	}
 	repo := resolveAACRRepoPath(s, repoRoot)
+	if repo == "" && (strings.TrimSpace(s.LocalRepo) != "" || strings.TrimSpace(s.Repo) != "") {
+		return Case{}, fmt.Errorf("AACR sample %q: invalid repository path or outside --repo-root", name)
+	}
 	if repo == "" && strings.TrimSpace(s.Patch) == "" {
 		return Case{}, fmt.Errorf("AACR sample %q requires either repo/local_repo or inline patch", name)
 	}
@@ -371,8 +343,27 @@ func (s AACRSample) ToCase(repoRoot string) (Case, error) {
 		}
 	}
 
-	expSeq := 0
-	fpSeq := 0
+	// Generated IDs must not collide with explicit IDs later in the export.
+	reserved := make(map[string]bool)
+	for _, group := range [][]AACRComment{s.Comments, s.KnownFalse} {
+		for _, cm := range group {
+			reserved[strings.TrimSpace(cm.ID)] = true
+		}
+	}
+	sequence := make(map[string]int)
+	labelID := func(id, prefix string) string {
+		sequence[prefix]++
+		if strings.TrimSpace(id) != "" {
+			return id
+		}
+		for {
+			next := fmt.Sprintf("%s%d", prefix, sequence[prefix])
+			if !reserved[next] {
+				return next
+			}
+			sequence[prefix]++
+		}
+	}
 	addExpected := func(cm AACRComment) error {
 		commentPath := normalizeAACRCommentPath(cm.Path, patchPaths)
 		if commentPath == "" {
@@ -386,13 +377,8 @@ func (s AACRSample) ToCase(repoRoot string) (Case, error) {
 			endLine = cm.StartLine
 		}
 		if cm.FalsePositive {
-			fpSeq++
-			id := cm.ID
-			if id == "" {
-				id = fmt.Sprintf("FP%d", fpSeq)
-			}
 			c.KnownFalse = append(c.KnownFalse, Expected{
-				ID:        id,
+				ID:        labelID(cm.ID, "FP"),
 				Kind:      cm.Kind,
 				Path:      commentPath,
 				StartLine: cm.StartLine,
@@ -402,13 +388,8 @@ func (s AACRSample) ToCase(repoRoot string) (Case, error) {
 			})
 			return nil
 		}
-		expSeq++
-		id := cm.ID
-		if id == "" {
-			id = fmt.Sprintf("A%d", expSeq)
-		}
 		c.Expected = append(c.Expected, Expected{
-			ID:        id,
+			ID:        labelID(cm.ID, "A"),
 			Kind:      cm.Kind,
 			Path:      commentPath,
 			StartLine: cm.StartLine,
@@ -433,9 +414,41 @@ func (s AACRSample) ToCase(repoRoot string) (Case, error) {
 	return c, nil
 }
 
+// Only an absent .git permits trying another layout. Leave inaccessible
+// entries and dangling links for snapshotSource to diagnose in place.
+func missingCheckout(repo string) bool {
+	_, err := os.Lstat(filepath.Join(repo, ".git"))
+	return os.IsNotExist(err)
+}
+
 func resolveAACRRepoPath(s AACRSample, repoRoot string) string {
-	if strings.TrimSpace(s.LocalRepo) != "" {
-		return strings.TrimSpace(s.LocalRepo)
+	if local := strings.TrimSpace(s.LocalRepo); local != "" {
+		if repoRoot == "" {
+			return local
+		}
+		root, err := filepath.Abs(repoRoot)
+		if err != nil {
+			return ""
+		}
+		cwdPath, err := filepath.Abs(local)
+		if err != nil {
+			return ""
+		}
+		// Prefer an existing legacy CWD-relative checkout inside the root.
+		// An absolute checkout may use the physical path of a linked root.
+		rel, err := filepath.Rel(root, cwdPath)
+		if err == nil && filepath.IsLocal(rel) {
+			if filepath.IsAbs(local) || !missingCheckout(cwdPath) {
+				return filepath.Join(repoRoot, rel)
+			}
+		}
+		if filepath.IsAbs(local) && !strings.HasPrefix(strings.ReplaceAll(local, "\\", "/"), "//") && checkSnapshotPath(root, cwdPath) == nil {
+			return cwdPath
+		}
+		if !filepath.IsLocal(local) {
+			return ""
+		}
+		return filepath.Join(repoRoot, local)
 	}
 	repo := strings.TrimSpace(s.Repo)
 	if repo == "" {
@@ -447,12 +460,15 @@ func resolveAACRRepoPath(s AACRSample, repoRoot string) string {
 		slug = strings.TrimPrefix(slug, "http://github.com/")
 		slug = strings.TrimPrefix(slug, "git@github.com:")
 		slug = strings.Trim(slug, "/")
-		if slug != "" {
-			candidate := filepath.Join(repoRoot, filepath.FromSlash(slug))
-			if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-				return candidate
-			}
+		if !filepath.IsLocal(slug) || slug == "." || strings.Contains(slug, "\\") || path.Clean(slug) != slug {
+			return ""
 		}
+		candidate := filepath.Join(repoRoot, filepath.FromSlash(slug))
+		if !missingCheckout(candidate) {
+			return candidate
+		}
+		// The official snapshot tarballs use owner__repo as their top directory.
+		return filepath.Join(repoRoot, strings.ReplaceAll(slug, "/", "__"))
 	}
 	return repo
 }
@@ -563,23 +579,14 @@ func safeRelativePatchPath(p string) (string, bool) {
 	return clean, true
 }
 
-func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd, err := gitx.Command(ctx, dir, args...)
-	if err != nil {
-		return "", err
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(out)))
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
 // BuildOfflineInputFromAACR builds a pure-offline ReviewInput from an AACRSample
 // carrying an inline unified diff/patch. It materializes an isolated temporary
 // Git repository with base and head commits so read_file/grep/find_files never
 // touch the caller's working directory or GitHub.
 func BuildOfflineInputFromAACR(ctx context.Context, sample AACRSample) (*source.ReviewInput, func(), error) {
+	if err := checkSnapshotEnv(); err != nil {
+		return nil, nil, err
+	}
 	if strings.TrimSpace(sample.Patch) == "" {
 		return nil, nil, fmt.Errorf("AACR sample %q has no inline patch for offline mode", sample.ID)
 	}
@@ -686,25 +693,6 @@ func BuildOfflineInputFromAACR(ctx context.Context, sample AACRSample) (*source.
 	return input, cleanup, nil
 }
 
-func hasGitCommits(ctx context.Context, dir string, shas ...string) bool {
-	if dir == "" {
-		return false
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
-		return false
-	}
-	for _, sha := range shas {
-		if strings.TrimSpace(sha) == "" {
-			return false
-		}
-		cmd, err := gitx.Command(ctx, dir, "cat-file", "-e", sha+"^{commit}")
-		if err != nil || cmd.Run() != nil {
-			return false
-		}
-	}
-	return true
-}
-
 func buildFailureReport(evalCase Case, model, effort, plan string, exp review.Experiments, duration time.Duration, err error) Report {
 	rep := buildReport(evalCase, model, effort, plan, duration, review.Result{})
 	rep.Experiments = exp
@@ -725,7 +713,7 @@ func writeFailureReportIfDir(outDir string, rep Report) {
 
 // runAACRSample executes one AACR sample using a local repo when both Base and
 // Head commits exist locally, falling back cleanly to an isolated temp Git repo
-// built from inline sample.Patch (or prepareRepo when Patch is absent).
+// built from inline sample.Patch. Never clone or fetch an external dataset URL.
 func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outDir string, opts review.Options, logSettings store.LogSettings) (Report, error) {
 	started := time.Now()
 	evalCase, err := sample.ToCase(repoRoot)
@@ -744,11 +732,23 @@ func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outD
 		return rep, err
 	}
 
-	hasLocalCommits := hasGitCommits(ctx, evalCase.Repo, evalCase.Base, evalCase.Head)
-	if strings.TrimSpace(sample.Patch) != "" && !hasLocalCommits {
+	var repoDir string
+	var release func()
+	var localErr error
+	if evalCase.Repo != "" && evalCase.Base != "" && evalCase.Head != "" {
+		repoDir, release, localErr = localSnapshot(ctx, evalCase.Repo, repoRoot, &evalCase)
+	} else if repoRoot != "" && evalCase.Repo != "" {
+		_, localErr = snapshotSource(ctx, evalCase.Repo, repoRoot)
+	}
+	if repoDir == "" && strings.TrimSpace(sample.Patch) != "" && (localErr == nil || errors.Is(localErr, errSnapshotUnavailable)) {
+		var warning string
+		if localErr != nil {
+			warning = "inline patch fallback: " + localErr.Error()
+		}
 		input, cleanup, err := BuildOfflineInputFromAACR(ctx, sample)
 		if err != nil {
 			rep := buildFailureReport(evalCase, model, opts.Effort, opts.Plan, opts.Experiments, time.Since(started), err)
+			rep.SnapshotWarning = warning
 			writeFailureReportIfDir(outDir, rep)
 			return rep, err
 		}
@@ -756,13 +756,8 @@ func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outD
 		evalCase = normalizeCasePathsAgainstDiff(evalCase, input.Diff)
 		opts.Input = input
 		opts.DebugLogs = logSettings.Debug
-		result, reviewErr := review.Run(ctx, opts)
-		duration := time.Since(started)
-		report := buildReport(evalCase, model, opts.Effort, opts.Plan, duration, result)
-		report.Experiments = opts.Experiments
-		if reviewErr != nil {
-			report.Error = reviewErr.Error()
-		}
+		report, reviewErr := measureReview(ctx, evalCase, model, opts, sample.Patch)
+		report.SnapshotWarning = warning
 		if outDir != "" {
 			if err := os.MkdirAll(outDir, 0o755); err != nil {
 				return report, err
@@ -774,15 +769,12 @@ func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outD
 		return report, reviewErr
 	}
 
-	repoDir := evalCase.Repo
-	if !hasLocalCommits {
-		repoDir, err = prepareRepo(ctx, evalCase)
-		if err != nil {
-			rep := buildFailureReport(evalCase, model, opts.Effort, opts.Plan, opts.Experiments, time.Since(started), err)
-			writeFailureReportIfDir(outDir, rep)
-			return rep, err
-		}
+	if localErr != nil {
+		rep := buildFailureReport(evalCase, model, opts.Effort, opts.Plan, opts.Experiments, time.Since(started), localErr)
+		writeFailureReportIfDir(outDir, rep)
+		return rep, localErr
 	}
+	defer release()
 	writtenDir, _, reviewErr := runCaseWithNormalization(ctx, evalCase, repoDir, model, outDir, opts, logSettings, true)
 	if writtenDir == "" {
 		rep := buildFailureReport(evalCase, model, opts.Effort, opts.Plan, opts.Experiments, time.Since(started), reviewErr)
@@ -801,334 +793,6 @@ func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outD
 	return report, reviewErr
 }
 
-// SuiteReport aggregates metrics across multiple eval/cases or AACR-Bench samples.
-type SuiteReport struct {
-	Dataset     string             `json:"dataset"`
-	Source      string             `json:"source,omitempty"`
-	Model       string             `json:"model"`
-	Effort      string             `json:"effort"`
-	Plan        string             `json:"plan"`
-	Experiments review.Experiments `json:"experiments"`
-	ErrorCases  int                `json:"error_cases,omitempty"`
-	Metrics     EvalMetrics        `json:"metrics"`
-	Cases       []Report           `json:"cases"`
-}
-
-func AggregateSuite(dataset, src, model, effort, plan string, exp review.Experiments, reports []Report) SuiteReport {
-	var (
-		matched, totalExp, totalAct, knownHits, knownTot, errorCases int
-		durationMs                                                   int64
-		usage                                                        llmUsage
-	)
-	for _, r := range reports {
-		if r.Error != "" {
-			errorCases++
-		}
-		matched += r.MatchedExpected
-		totalExp += r.TotalExpected
-		totalAct += r.TotalActual
-		knownHits += distinctKnownFalseHits(r.KnownFalseHits)
-		knownTot += r.KnownFalseTotal
-		durationMs += metricsFromReport(r).DurationMs
-		usage.UncachedInput += r.Usage.UncachedInput
-		usage.CacheRead += r.Usage.CacheRead
-		usage.CacheWrite += r.Usage.CacheWrite
-		usage.Output += r.Usage.Output
-		usage.Reasoning += r.Usage.Reasoning
-	}
-	return SuiteReport{
-		Dataset:     dataset,
-		Source:      src,
-		Model:       model,
-		Effort:      effort,
-		Plan:        plan,
-		Experiments: exp,
-		ErrorCases:  errorCases,
-		Metrics:     computeEvalMetrics(matched, totalExp, totalAct, knownHits, knownTot, durationMs, usage),
-		Cases:       reports,
-	}
-}
-
-func WriteSuiteReports(dir string, suite SuiteReport) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(suite, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	if err := os.WriteFile(filepath.Join(dir, "suite.json"), data, 0o600); err != nil {
-		return err
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "# Eval suite report: %s\n\n", suite.Dataset)
-	fmt.Fprintf(&b, "- model: `%s`\n- effort: `%s`\n- plan: `%s`\n- cases: %d\n", suite.Model, suite.Effort, suite.Plan, len(suite.Cases))
-	fmt.Fprintf(&b, "- experiments: conservative_filter=%v, reasoning_first=%v, search_checkpoint=%d\n",
-		suite.Experiments.ConservativeFilter, suite.Experiments.ReasoningFirst, suite.Experiments.SearchCheckpointRounds)
-	fmt.Fprintf(&b, "- precision: %.1f%% (%d/%d)\n- recall: %.1f%% (%d/%d)\n- F1: %.1f%%\n- known false positives hit: %d/%d\n- total latency: %d ms\n- total tokens: %d (cache hit rate: %.1f%%)\n\n",
-		suite.Metrics.Precision*100, suite.Metrics.MatchedExpected, suite.Metrics.TotalActual,
-		suite.Metrics.Recall*100, suite.Metrics.MatchedExpected, suite.Metrics.TotalExpected,
-		suite.Metrics.F1*100,
-		suite.Metrics.KnownFalseHits, suite.Metrics.KnownFalseTotal,
-		suite.Metrics.DurationMs,
-		suite.Metrics.TotalTokens, suite.Metrics.CacheHitRate*100)
-	b.WriteString("## Per-case summary\n\n")
-	b.WriteString("| case | precision | recall | F1 | actual | known FP | latency (ms) | tokens | error |\n|---|---|---|---|---|---|---|---|---|\n")
-	for _, r := range suite.Cases {
-		fmt.Fprintf(&b, "| %s | %.1f%% | %.1f%% | %.1f%% | %d | %d/%d | %d | %d | %s |\n",
-			escapeCell(r.Case), r.Precision*100, r.Recall*100, r.F1*100, r.TotalActual,
-			distinctKnownFalseHits(r.KnownFalseHits), r.KnownFalseTotal, r.DurationMs, r.TotalTokens, escapeCell(r.Error))
-	}
-	return os.WriteFile(filepath.Join(dir, "suite.md"), []byte(b.String()), 0o600)
-}
-
-// MetricsDelta captures treatment minus baseline differences for paired A/B evaluation.
-type MetricsDelta struct {
-	Precision      float64 `json:"delta_precision"`
-	Recall         float64 `json:"delta_recall"`
-	F1             float64 `json:"delta_f1"`
-	KnownFalseHits int     `json:"delta_known_false_hits"`
-	DurationMs     int64   `json:"delta_duration_ms"`
-	TotalTokens    int     `json:"delta_total_tokens"`
-	CacheHitRate   float64 `json:"delta_cache_hit_rate"`
-}
-
-// CaseComparison pairs a single case's baseline and treatment metrics.
-type CaseComparison struct {
-	Case      string       `json:"case"`
-	Baseline  EvalMetrics  `json:"baseline"`
-	Treatment EvalMetrics  `json:"treatment"`
-	Delta     MetricsDelta `json:"delta"`
-}
-
-// ComparisonReport is the machine-readable paired A/B comparison output.
-type ComparisonReport struct {
-	LabelA           string             `json:"label_a"`
-	LabelB           string             `json:"label_b"`
-	ExperimentsA     review.Experiments `json:"experiments_a"`
-	ExperimentsB     review.Experiments `json:"experiments_b"`
-	PairedCases      int                `json:"paired_cases"`
-	ErrorCasesA      int                `json:"error_cases_a,omitempty"`
-	ErrorCasesB      int                `json:"error_cases_b,omitempty"`
-	Baseline         EvalMetrics        `json:"baseline"`
-	Treatment        EvalMetrics        `json:"treatment"`
-	Delta            MetricsDelta       `json:"delta"`
-	Cases            []CaseComparison   `json:"cases"`
-	UnmatchedInAOnly []string           `json:"unmatched_in_a_only,omitempty"`
-	UnmatchedInBOnly []string           `json:"unmatched_in_b_only,omitempty"`
-	DuplicateInA     []string           `json:"duplicate_in_a,omitempty"`
-	DuplicateInB     []string           `json:"duplicate_in_b,omitempty"`
-}
-
-func metricsFromReport(r Report) EvalMetrics {
-	durMs := r.DurationMs
-	if durMs == 0 && r.Duration != "" {
-		if d, err := time.ParseDuration(r.Duration); err == nil {
-			durMs = d.Milliseconds()
-		}
-	}
-	return computeEvalMetrics(
-		r.MatchedExpected,
-		r.TotalExpected,
-		r.TotalActual,
-		distinctKnownFalseHits(r.KnownFalseHits),
-		r.KnownFalseTotal,
-		durMs,
-		r.Usage,
-	)
-}
-
-func diffMetrics(base, treat EvalMetrics) MetricsDelta {
-	return MetricsDelta{
-		Precision:      treat.Precision - base.Precision,
-		Recall:         treat.Recall - base.Recall,
-		F1:             treat.F1 - base.F1,
-		KnownFalseHits: treat.KnownFalseHits - base.KnownFalseHits,
-		DurationMs:     treat.DurationMs - base.DurationMs,
-		TotalTokens:    treat.TotalTokens - base.TotalTokens,
-		CacheHitRate:   treat.CacheHitRate - base.CacheHitRate,
-	}
-}
-
-// CompareSuites pairs cases present in both baseline and treatment suites and
-// computes aggregate and per-case deltas.
-func CompareSuites(labelA, labelB string, a, b SuiteReport) ComparisonReport {
-	if labelA == "" {
-		labelA = "baseline"
-	}
-	if labelB == "" {
-		labelB = "treatment"
-	}
-	byA := make(map[string]Report, len(a.Cases))
-	var dupA []string
-	for _, r := range a.Cases {
-		if _, exists := byA[r.Case]; exists {
-			dupA = append(dupA, r.Case)
-			continue
-		}
-		byA[r.Case] = r
-	}
-	byB := make(map[string]Report, len(b.Cases))
-	var dupB []string
-	for _, r := range b.Cases {
-		if _, exists := byB[r.Case]; exists {
-			dupB = append(dupB, r.Case)
-			continue
-		}
-		byB[r.Case] = r
-	}
-	sort.Strings(dupA)
-	sort.Strings(dupB)
-	var pairedNames []string
-	var onlyA, onlyB []string
-	for name := range byA {
-		if _, ok := byB[name]; ok {
-			pairedNames = append(pairedNames, name)
-		} else {
-			onlyA = append(onlyA, name)
-		}
-	}
-	for name := range byB {
-		if _, ok := byA[name]; !ok {
-			onlyB = append(onlyB, name)
-		}
-	}
-	sort.Strings(pairedNames)
-	sort.Strings(onlyA)
-	sort.Strings(onlyB)
-
-	var pairedA, pairedB []Report
-	cases := make([]CaseComparison, 0, len(pairedNames))
-	errA, errB := 0, 0
-	for _, name := range pairedNames {
-		ra, rb := byA[name], byB[name]
-		if ra.Error != "" {
-			errA++
-		}
-		if rb.Error != "" {
-			errB++
-		}
-		pairedA = append(pairedA, ra)
-		pairedB = append(pairedB, rb)
-		ma, mb := metricsFromReport(ra), metricsFromReport(rb)
-		cases = append(cases, CaseComparison{
-			Case:      name,
-			Baseline:  ma,
-			Treatment: mb,
-			Delta:     diffMetrics(ma, mb),
-		})
-	}
-	aggA := AggregateSuite(a.Dataset, a.Source, a.Model, a.Effort, a.Plan, a.Experiments, pairedA).Metrics
-	aggB := AggregateSuite(b.Dataset, b.Source, b.Model, b.Effort, b.Plan, b.Experiments, pairedB).Metrics
-	return ComparisonReport{
-		LabelA:           labelA,
-		LabelB:           labelB,
-		ExperimentsA:     a.Experiments,
-		ExperimentsB:     b.Experiments,
-		PairedCases:      len(pairedNames),
-		ErrorCasesA:      errA,
-		ErrorCasesB:      errB,
-		Baseline:         aggA,
-		Treatment:        aggB,
-		Delta:            diffMetrics(aggA, aggB),
-		Cases:            cases,
-		UnmatchedInAOnly: onlyA,
-		UnmatchedInBOnly: onlyB,
-		DuplicateInA:     dupA,
-		DuplicateInB:     dupB,
-	}
-}
-
-func RenderComparisonMarkdown(c ComparisonReport) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "# Paired A/B Eval Comparison: %s vs %s\n\n", c.LabelA, c.LabelB)
-	fmt.Fprintf(&b, "- paired cases: %d\n", c.PairedCases)
-	if c.ErrorCasesA > 0 || c.ErrorCasesB > 0 {
-		fmt.Fprintf(&b, "- error cases: %s=%d, %s=%d\n", c.LabelA, c.ErrorCasesA, c.LabelB, c.ErrorCasesB)
-	}
-	if len(c.DuplicateInA) > 0 || len(c.DuplicateInB) > 0 {
-		fmt.Fprintf(&b, "- duplicate case names ignored: %s=%d, %s=%d\n", c.LabelA, len(c.DuplicateInA), c.LabelB, len(c.DuplicateInB))
-	}
-	fmt.Fprintf(&b, "- %s experiments: conservative_filter=%v, reasoning_first=%v, search_checkpoint=%d\n",
-		c.LabelA, c.ExperimentsA.ConservativeFilter, c.ExperimentsA.ReasoningFirst, c.ExperimentsA.SearchCheckpointRounds)
-	fmt.Fprintf(&b, "- %s experiments: conservative_filter=%v, reasoning_first=%v, search_checkpoint=%d\n\n",
-		c.LabelB, c.ExperimentsB.ConservativeFilter, c.ExperimentsB.ReasoningFirst, c.ExperimentsB.SearchCheckpointRounds)
-
-	b.WriteString("## Aggregate metrics\n\n")
-	fmt.Fprintf(&b, "| metric | %s | %s | delta (%s - %s) |\n|---|---|---|---|\n", c.LabelA, c.LabelB, c.LabelB, c.LabelA)
-	fmt.Fprintf(&b, "| Precision | %.1f%% | %.1f%% | %+.1f%% |\n", c.Baseline.Precision*100, c.Treatment.Precision*100, c.Delta.Precision*100)
-	fmt.Fprintf(&b, "| Recall | %.1f%% | %.1f%% | %+.1f%% |\n", c.Baseline.Recall*100, c.Treatment.Recall*100, c.Delta.Recall*100)
-	fmt.Fprintf(&b, "| F1 | %.1f%% | %.1f%% | %+.1f%% |\n", c.Baseline.F1*100, c.Treatment.F1*100, c.Delta.F1*100)
-	fmt.Fprintf(&b, "| Known FP hits | %d/%d | %d/%d | %+d |\n", c.Baseline.KnownFalseHits, c.Baseline.KnownFalseTotal, c.Treatment.KnownFalseHits, c.Treatment.KnownFalseTotal, c.Delta.KnownFalseHits)
-	fmt.Fprintf(&b, "| Latency (ms) | %d | %d | %+d |\n", c.Baseline.DurationMs, c.Treatment.DurationMs, c.Delta.DurationMs)
-	fmt.Fprintf(&b, "| Total tokens | %d | %d | %+d |\n", c.Baseline.TotalTokens, c.Treatment.TotalTokens, c.Delta.TotalTokens)
-	fmt.Fprintf(&b, "| Cache hit rate | %.1f%% | %.1f%% | %+.1f%% |\n", c.Baseline.CacheHitRate*100, c.Treatment.CacheHitRate*100, c.Delta.CacheHitRate*100)
-
-	b.WriteString("\n## Per-case paired breakdown\n\n")
-	fmt.Fprintf(&b, "| case | %s F1 | %s F1 | delta F1 | delta P | delta R | delta tokens | delta latency (ms) |\n|---|---|---|---|---|---|---|---|\n", c.LabelA, c.LabelB)
-	for _, row := range c.Cases {
-		fmt.Fprintf(&b, "| %s | %.1f%% | %.1f%% | %+.1f%% | %+.1f%% | %+.1f%% | %+d | %+d |\n",
-			escapeCell(row.Case), row.Baseline.F1*100, row.Treatment.F1*100,
-			row.Delta.F1*100, row.Delta.Precision*100, row.Delta.Recall*100,
-			row.Delta.TotalTokens, row.Delta.DurationMs)
-	}
-	return b.String()
-}
-
-func WriteComparisonReports(dir string, c ComparisonReport) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	if err := os.WriteFile(filepath.Join(dir, "comparison.json"), data, 0o600); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, "comparison.md"), []byte(RenderComparisonMarkdown(c)), 0o600)
-}
-
-func loadSuiteOrReport(target string) (SuiteReport, error) {
-	info, err := os.Stat(target)
-	if err != nil {
-		return SuiteReport{}, err
-	}
-	if info.IsDir() {
-		suiteFile := filepath.Join(target, "suite.json")
-		if _, err := os.Stat(suiteFile); err == nil {
-			target = suiteFile
-		} else {
-			target = filepath.Join(target, "report.json")
-		}
-	}
-	data, err := os.ReadFile(target)
-	if err != nil {
-		return SuiteReport{}, err
-	}
-	var probe struct {
-		Dataset string            `json:"dataset"`
-		Cases   []json.RawMessage `json:"cases"`
-	}
-	if err := json.Unmarshal(data, &probe); err == nil && (probe.Cases != nil || probe.Dataset != "") {
-		var suite SuiteReport
-		if err := json.Unmarshal(data, &suite); err != nil {
-			return SuiteReport{}, err
-		}
-		return suite, nil
-	}
-	var single Report
-	if err := json.Unmarshal(data, &single); err != nil {
-		return SuiteReport{}, err
-	}
-	if single.Case == "" {
-		return SuiteReport{}, fmt.Errorf("%s: unrecognized eval report JSON", target)
-	}
-	return AggregateSuite("single", target, single.Model, single.Effort, single.Plan, single.Experiments, []Report{single}), nil
-}
-
 func bindExperimentFlags(fs *flag.FlagSet) *review.Experiments {
 	var exp review.Experiments
 	fs.BoolVar(&exp.ConservativeFilter, "conservative-filter", false, "enable conservative secondary filter after dedupe in eval runs (default off for A/B baselines; default on in normal reviews)")
@@ -1139,14 +803,15 @@ func bindExperimentFlags(fs *flag.FlagSet) *review.Experiments {
 
 func runAACRCommand(args []string) int {
 	if len(args) < 1 {
-		fmt.Fprint(os.Stderr, "usage: margo-eval aacr <dataset.json|jsonl> [--limit N] [--repo-root DIR] [--model M] [--effort E] [--plan survey|groups] [--timeout DURATION] [--out DIR] [--conservative-filter] [--reasoning-first] [--search-checkpoint N]\n")
+		fmt.Fprint(os.Stderr, "usage: margo-eval aacr <dataset.json|jsonl> [--sample ID] [--limit N] [--repo-root DIR] [--model M] [--effort E] [--plan survey|groups] [--timeout DURATION] [--out DIR] [--conservative-filter] [--reasoning-first] [--search-checkpoint N]\n")
 		return 2
 	}
 	datasetPath := args[0]
 	fs := flag.NewFlagSet("aacr", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	sampleFlag := nonBlankFlag(fs, "sample", "run just this case ID, after grouping flat comments by PR and revisions")
 	limitFlag := fs.Int("limit", 0, "maximum number of samples to run (0 = all)")
-	repoRootFlag := fs.String("repo-root", "", "local directory root containing cloned repositories for offline AACR evaluation")
+	repoRootFlag := nonBlankFlag(fs, "repo-root", "local directory root containing cloned repositories for offline AACR evaluation")
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
 	planFlag := fs.String("plan", "", "planning mode")
@@ -1156,10 +821,19 @@ func runAACRCommand(args []string) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
+	if fs.NArg() != 0 || *limitFlag < 0 || expFlags.SearchCheckpointRounds < 0 {
+		fs.Usage()
+		return 2
+	}
 	samples, err := LoadAACRSamples(datasetPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
+	}
+	samples, err = selectAACRSample(samples, *sampleFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
 	}
 	if *limitFlag > 0 && *limitFlag < len(samples) {
 		samples = samples[:*limitFlag]
@@ -1219,6 +893,9 @@ func runAACRCommand(args []string) int {
 			Timeout:       settings.Timeout,
 			Experiments:   *expFlags,
 		}, logSettings)
+		if rep.SnapshotWarning != "" {
+			fmt.Fprintf(os.Stderr, "sample %s warning: %s\n", sample.ID, rep.SnapshotWarning)
+		}
 		if runErr != nil {
 			hadErr = true
 			fmt.Fprintf(os.Stderr, "sample %s error: %v\n", sample.ID, runErr)
@@ -1234,43 +911,6 @@ func runAACRCommand(args []string) int {
 	if hadErr {
 		return 1
 	}
-	return 0
-}
-
-func runCompareCommand(args []string) int {
-	if len(args) < 2 {
-		fmt.Fprint(os.Stderr, "usage: margo-eval compare <baseline-report-or-dir> <treatment-report-or-dir> [--label-a baseline] [--label-b treatment] [--out DIR]\n")
-		return 2
-	}
-	pathA, pathB := args[0], args[1]
-	fs := flag.NewFlagSet("compare", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	labelA := fs.String("label-a", "baseline", "label for baseline run")
-	labelB := fs.String("label-b", "treatment", "label for treatment run")
-	outFlag := fs.String("out", "", "optional output directory for comparison.json and comparison.md")
-	if err := fs.Parse(args[2:]); err != nil {
-		return 2
-	}
-	suiteA, err := loadSuiteOrReport(pathA)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	suiteB, err := loadSuiteOrReport(pathB)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	comparison := CompareSuites(*labelA, *labelB, suiteA, suiteB)
-	if *outFlag != "" {
-		if err := WriteComparisonReports(*outFlag, comparison); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		fmt.Printf("comparison report: %s\n", *outFlag)
-		return 0
-	}
-	fmt.Print(RenderComparisonMarkdown(comparison))
 	return 0
 }
 
