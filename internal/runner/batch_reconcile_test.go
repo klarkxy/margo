@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/sink"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -34,6 +36,7 @@ type batchReviewServer struct {
 	quarantineLine     int
 	reviewAttempts     int
 	deletedReviewIDs   []int64
+	failDeleteID       int64
 	nextReviewID       int64
 	nextCommentID      int64
 	reviews            []storedReview
@@ -42,6 +45,7 @@ type batchReviewServer struct {
 
 type storedReview struct {
 	ID          int64
+	Author      string
 	Body        string
 	CommitID    string
 	State       string
@@ -180,6 +184,11 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 			_, _ = fmt.Sscanf(r.URL.Path, "/repos/o/r/pulls/7/reviews/%d", &reviewID)
 			s.mu.Lock()
 			s.deletedReviewIDs = append(s.deletedReviewIDs, reviewID)
+			if reviewID == s.failDeleteID {
+				s.mu.Unlock()
+				http.Error(w, "cleanup failure", http.StatusForbidden)
+				return
+			}
 			kept := s.reviews[:0]
 			for _, rev := range s.reviews {
 				if rev.ID != reviewID {
@@ -194,7 +203,7 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 			s.mu.Lock()
 			reviews := append([]storedReview(nil), s.reviews...)
 			if s.hiddenPrimaryReads > 0 && len(reviews) > 0 {
-				reviews = reviews[:len(reviews)-1]
+				reviews = reviews[:1] // Only the first submitted part is visible.
 				s.hiddenPrimaryReads--
 			}
 			s.mu.Unlock()
@@ -204,13 +213,17 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 				if state == "" {
 					state = "COMMENTED"
 				}
+				login := rev.Author
+				if login == "" {
+					login = "Margo"
+				}
 				item := map[string]any{
 					"id":        rev.ID,
 					"html_url":  fmt.Sprintf("https://github.com/o/r/pull/7#pullrequestreview-%d", rev.ID),
 					"body":      rev.Body,
 					"commit_id": rev.CommitID,
 					"state":     state,
-					"user":      map[string]any{"login": "Margo"},
+					"user":      map[string]any{"login": login},
 				}
 				if !rev.SubmittedAt.IsZero() {
 					item["submitted_at"] = rev.SubmittedAt
@@ -771,5 +784,105 @@ func TestPostPartsPreflightReviewNotSentPreservesPendingIntent(t *testing.T) {
 	res, err := Post(ctx, deps, draft.ID, nil, nil)
 	if err != nil || res.ReviewID == 0 {
 		t.Fatalf("subsequent reconcile after transient ReviewNotSentError failed: res=%#v err=%v", res, err)
+	}
+}
+
+func TestReconcileConfirmedPrimaryCleansOnlyItsPendingReviews(t *testing.T) {
+	for _, mode := range []string{"first read", "second read", "delete failure", "changed before retry"} {
+		t.Run(mode, func(t *testing.T) {
+			head := strings.Repeat("a", 40)
+			ts := newBatchReviewServer(t, head)
+			st, err := state.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err := state.OpenBook(st, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: head, Language: "en"}
+			if err := db.SaveDraft(&d); err != nil {
+				t.Fatal(err)
+			}
+			_, claim, err := db.ClaimDraft(d.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent, err := db.BeginPublish(d.ID, claim, store.PublishIntent{Verdict: sink.VerdictApproved})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.ReleaseDraft(d.ID, claim); err != nil {
+				t.Fatal(err)
+			}
+			primary, part := publishMarker(intent.ID), publishPartMarker(intent.ID)
+			at := time.Now().UTC()
+			ts.reviews = []storedReview{
+				{ID: 98, CommitID: head, Body: part, SubmittedAt: at},
+				{ID: 99, CommitID: head, Body: "Review: approved\n" + primary, SubmittedAt: at},
+				{ID: 100, CommitID: head, Body: primary, State: "PENDING"},
+				{ID: 100, CommitID: head, Body: primary, State: "PENDING"}, // overlapping pages
+				{ID: 101, CommitID: head, Body: part, State: "PENDING"},
+				{ID: 102, CommitID: head, Body: primary, State: "PENDING", Author: "other"},
+				{ID: 103, CommitID: head, Body: publishMarker("other"), State: "PENDING"},
+				{ID: 104, CommitID: head, Body: primary + "\nquoted", State: "PENDING"},
+				{ID: 98, CommitID: head, Body: part, State: "PENDING"}, // stale snapshots of submitted IDs
+				{ID: 99, CommitID: head, Body: primary, State: "PENDING"},
+			}
+			if mode != "first read" {
+				ts.hiddenPrimaryReads = 1
+			}
+			retry := mode == "delete failure" || mode == "changed before retry"
+			if retry {
+				ts.failDeleteID = 101
+			}
+			deps := Deps{Ledger: db, GitHub: &gh.Client{BaseURL: ts.server.URL, HTTP: ts.server.Client(), Token: "test"}}
+			deps.Config.Labels = store.LabelsConfig{Approved: "approved"}
+			result, err := Reconcile(t.Context(), deps, d.ID, intent.ID)
+			wantDeletes := []int64{100, 101}
+			if retry {
+				// Exercise the persisted receipt rather than the in-memory book.
+				reopened, openErr := state.OpenBook(st, nil)
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+				db, deps.Ledger = reopened, reopened
+				saved, loadErr := db.LoadDraft(d.ID)
+				if !errors.Is(err, store.ErrPublishPending) || loadErr != nil || saved.Posted == nil || saved.Posted.ReviewID != 99 ||
+					!slices.Equal(saved.Posted.PendingReviewIDs, []int64{101}) || saved.PublishIntent == nil || saved.PublishIntent.ID != intent.ID {
+					t.Fatalf("cleanup failure lost primary or retry intent: posted=%+v intent=%+v err=%v load=%v", saved.Posted, saved.PublishIntent, err, loadErr)
+				}
+				ts.mu.Lock()
+				ts.failDeleteID = 0
+				// The primary becomes temporarily invisible again. Neither
+				// submitted review may be deleted or posted a second time.
+				ts.reviews = slices.DeleteFunc(ts.reviews, func(r storedReview) bool { return r.ID == 99 || (r.State == "PENDING" && r.ID == 98) })
+				if mode == "changed before retry" {
+					for i, r := range ts.reviews {
+						if r.ID == 101 {
+							ts.reviews[i].Body = publishPartMarker("different")
+						}
+					}
+				} else {
+					wantDeletes = append(wantDeletes, 101)
+				}
+				ts.reviews = append(ts.reviews,
+					storedReview{ID: 100, CommitID: head, State: "PENDING", Body: primary}, // stale after successful delete
+					storedReview{ID: 105, CommitID: head, State: "PENDING", Body: primary},
+					storedReview{ID: 106, CommitID: strings.Repeat("b", 40), State: "PENDING", Body: primary})
+				ts.mu.Unlock()
+				result, err = Reconcile(t.Context(), deps, d.ID, intent.ID)
+			}
+			saved, loadErr := db.LoadDraft(d.ID)
+			if err != nil || loadErr != nil || !result.Reconciled || result.ReviewID != 99 || saved.Posted == nil ||
+				!slices.Equal(saved.Posted.ReviewIDs, []int64{98, 99}) || len(saved.Posted.PendingReviewIDs) != 0 || saved.PublishIntent != nil {
+				t.Fatalf("receipt=%+v result=%+v err=%v load=%v", saved.Posted, result, err, loadErr)
+			}
+			ts.mu.Lock()
+			defer ts.mu.Unlock()
+			if !slices.Equal(ts.deletedReviewIDs, wantDeletes) || ts.reviewAttempts != 0 || !slices.Equal(ts.addedLabels, []string{"approved"}) {
+				t.Fatalf("deletes=%v want=%v posts=%d labels=%v", ts.deletedReviewIDs, wantDeletes, ts.reviewAttempts, ts.addedLabels)
+			}
+		})
 	}
 }

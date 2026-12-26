@@ -520,3 +520,34 @@ func TestMagpieDialAndProbeErrorsAreTransportErrors(t *testing.T) {
 		t.Fatalf("ListMagpieModels dial error = %T (%v), want TransportError", listErr, listErr)
 	}
 }
+
+func TestMagpieCatalogRejectsUnverifiedGatewayWithoutRetry(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusForbidden, http.StatusTooManyRequests} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.URL.Path != "/api/hello" || r.Header.Get("Authorization") != "" {
+					t.Error("unverified catalog request")
+				}
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `{"name":"magpie","instance_id":"other","error":"insufficient_quota"}`)
+			}))
+			defer srv.Close()
+			_, err := ListMagpieModels(t.Context(), Provider{Name: "magpie", BaseURL: srv.URL, InstanceID: "expected", APIKey: "test-key"})
+			if err == nil || requests.Load() != 1 || strings.Contains(err.Error(), "insufficient_quota") {
+				t.Fatalf("requests=%d, err=%v", requests.Load(), err)
+			}
+			if status == http.StatusOK {
+				if !errors.As(err, new(*MagpieIdentityError)) || IsTransientError(err) || IsFailoverEligibleError(err) {
+					t.Fatalf("untrusted instance: %v", err)
+				}
+				return
+			}
+			var rejection *HTTPError
+			if !errors.As(err, &rejection) || rejection.StatusCode != status || rejection.IsQuotaExhausted() || IsTransientError(err) != (status == http.StatusTooManyRequests) {
+				t.Fatalf("unexpected gateway rejection: %v", err)
+			}
+		})
+	}
+}

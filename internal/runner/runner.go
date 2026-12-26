@@ -1036,6 +1036,24 @@ type intentReviews struct {
 	unsubmitted []gh.PullReview
 }
 
+// cleanupIDs selects only pending reviews verified by findIntentReviews.
+// Across pages or successive reads a submitted observation wins. On retry,
+// never expand the set of IDs captured with the primary receipt.
+func (found intentReviews) cleanupIDs(record store.PostRecord) []int64 {
+	var ids []int64
+	for _, r := range found.unsubmitted {
+		if r.State != "PENDING" || !r.SubmittedAt.IsZero() || r.ID <= 0 ||
+			r.ID == record.ReviewID || slices.Contains(record.ReviewIDs, r.ID) ||
+			slices.ContainsFunc(found.parts, func(p gh.PullReview) bool { return p.ID == r.ID }) {
+			continue
+		}
+		if len(record.PendingReviewIDs) == 0 || slices.Contains(record.PendingReviewIDs, r.ID) {
+			ids = append(ids, r.ID)
+		}
+	}
+	return ids
+}
+
 func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft) (intentReviews, error) {
 	intent := draft.PublishIntent
 	reviews, err := client.ListReviews(ctx, draft.Owner, draft.Repo, draft.Number)
@@ -1343,7 +1361,18 @@ func validateRecoveryPR(ctx context.Context, d Deps, client *gh.Client, draft st
 
 func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publication store.Draft, drop map[string]bool, commentIDs map[string]int64, expectedInline []gh.ReviewComment, token string) (store.PostRecord, error) {
 	if draft.Posted != nil {
-		return *draft.Posted, nil
+		record := *draft.Posted
+		if len(record.PendingReviewIDs) != 0 {
+			found, err := findIntentReviews(ctx, client, draft)
+			if err != nil {
+				return store.PostRecord{}, err
+			}
+			if found.primary.ID != 0 && found.primary.ID != record.ReviewID {
+				return store.PostRecord{}, errors.New("multiple GitHub reviews match the publish intent")
+			}
+			record.PendingReviewIDs = found.cleanupIDs(record)
+		}
+		return record, nil
 	}
 	intent := draft.PublishIntent
 	found, err := findIntentReviews(ctx, client, draft)
@@ -1378,7 +1407,7 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 			verdict = sent
 			intent.LabelsSynced = false
 		}
-		return store.PostRecord{
+		record := store.PostRecord{
 			ReviewID:          found.primary.ID,
 			ReviewIDs:         reviewIDs,
 			Quarantined:       quarantined,
@@ -1388,7 +1417,9 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 			PublishID:         intent.ID,
 			Verdict:           verdict,
 			InlineMinSeverity: intent.InlineMinSeverity,
-		}, nil
+		}
+		record.PendingReviewIDs = found.cleanupIDs(record)
+		return record, nil
 	}
 	if len(found.parts) > 0 {
 		// Always clean up any unsubmitted PENDING review belonging to this
@@ -1962,11 +1993,26 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	}
 	labelsSynced := !labelsConfigured(d.Config.Labels) || (draft.PublishIntent != nil && draft.PublishIntent.LabelsSynced)
 	effectsPending := !labelsSynced || len(resolutionCommentIDs) != 0
-	markErr := retryPublishWrite(func() error {
-		return finishPublish(d.Ledger, draftID, token, record, entries, commentsErr != nil || effectsPending)
-	})
-	if markErr != nil {
-		return result, reconciliationError(draftID, fmt.Errorf("review was posted at %s, but saving the draft record failed: %w", record.HTMLURL, markErr))
+	// Persist the confirmed primary before cleanup. A failed DELETE must not
+	// lead to another submission if the primary disappears from a later list.
+	saveReceipt := func(rows []store.PRFinding) error {
+		keep := commentsErr != nil || effectsPending || len(record.PendingReviewIDs) > 0
+		return retryPublishWrite(func() error {
+			return finishPublish(d.Ledger, draftID, token, record, rows, keep)
+		})
+	}
+	if err := saveReceipt(entries); err != nil {
+		return result, reconciliationError(draftID, fmt.Errorf("review was posted at %s, but saving the draft record failed: %w", record.HTMLURL, err))
+	}
+	for len(record.PendingReviewIDs) > 0 {
+		id := record.PendingReviewIDs[0]
+		if err := client.DeletePendingReview(ctx, draft.Owner, draft.Repo, draft.Number, id); err != nil {
+			return result, reconciliationError(draftID, fmt.Errorf("clean up pending review %d: %w", id, err))
+		}
+		record.PendingReviewIDs = record.PendingReviewIDs[1:]
+		if err := saveReceipt(nil); err != nil {
+			return result, reconciliationError(draftID, fmt.Errorf("save pending review cleanup: %w", err))
+		}
 	}
 	if effectsPending {
 		permanentWriteError := permanentPublishEffectError

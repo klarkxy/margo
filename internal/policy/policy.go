@@ -872,6 +872,9 @@ func ClassifyError(err error) ErrorClass {
 	if errors.Is(err, runner.ErrRefused) || errors.Is(err, runner.ErrUsage) {
 		return ErrClassRefused
 	}
+	if errors.As(err, new(*llm.MagpieIdentityError)) {
+		return ErrClassProviderRejected
+	}
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) {
 		if httpErr.IsQuotaExhausted() {

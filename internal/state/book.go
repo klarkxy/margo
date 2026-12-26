@@ -89,6 +89,7 @@ func clonePostRecord(r store.PostRecord) store.PostRecord {
 	r.ReplyIDs = maps.Clone(r.ReplyIDs)
 	r.RootCommentIDs = maps.Clone(r.RootCommentIDs)
 	r.ReviewIDs = slices.Clone(r.ReviewIDs)
+	r.PendingReviewIDs = slices.Clone(r.PendingReviewIDs)
 	r.Quarantined = slices.Clone(r.Quarantined)
 	r.Dropped = slices.Clone(r.Dropped)
 	r.Rechecks = slices.Clone(r.Rechecks)
@@ -1120,6 +1121,7 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 			work.Posted.PublisherID = record.PublisherID
 			work.Posted.RootCommentIDs = maps.Clone(record.RootCommentIDs)
 		}
+		work.Posted.PendingReviewIDs = slices.Clone(record.PendingReviewIDs)
 		if len(record.ReviewIDs) > 0 {
 			work.Posted.ReviewIDs = slices.Clone(record.ReviewIDs)
 		}

@@ -38,6 +38,7 @@ type PostRecord struct {
 	RootCommentIDs    map[string]int64  `json:"root_comment_ids,omitempty"`
 	ReviewID          int64             `json:"review_id"`
 	ReviewIDs         []int64           `json:"review_ids,omitempty"`
+	PendingReviewIDs  []int64           `json:"pending_review_ids,omitempty"` // Verified leftovers awaiting cleanup, never submitted IDs.
 	Quarantined       []string          `json:"quarantined,omitempty"`
 	Partial           bool              `json:"partial,omitempty"`
 	HTMLURL           string            `json:"html_url"`
