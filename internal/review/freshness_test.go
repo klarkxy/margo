@@ -44,6 +44,23 @@ func TestBuildCommonIncludesRevisionMetadataDeterministically(t *testing.T) {
 	}
 }
 
+func TestRevisionOnlyChangesPreserveSharedDiffPrefix(t *testing.T) {
+	patch, err := diff.Parse([]byte("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-var X = 1\n+var X = 2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := &source.ReviewInput{Mode: source.ModePR, Diff: patch, BaseRef: "main", BaseTip: "aaaa", Head: "bbbb",
+		PR: &source.PRRef{Number: 7, Body: strings.Repeat("stable description ", 500)}}
+	before := BuildCommon(in, "en")
+	in.BaseTip, in.Head = "cccc", "dddd"
+	after := BuildCommon(in, "en")
+	prefix, _, ok := strings.Cut(before.Change, "## Revision metadata")
+	if !ok || !strings.Contains(prefix, "var X = 2") || !strings.HasPrefix(after.Change, prefix) ||
+		!strings.Contains(after.Change, "Head: `dddd`") || strings.Contains(after.Change, "Head: `bbbb`") {
+		t.Fatal("the shared change must include the diff and retain the new revision at the end")
+	}
+}
+
 func TestIncrementalReviewPreservesBlockingAnchorExclusionsAndAllowsGenerated(t *testing.T) {
 	incremental := &diff.Set{Files: []*diff.File{
 		{Path: "app.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{

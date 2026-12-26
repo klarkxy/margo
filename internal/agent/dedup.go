@@ -17,12 +17,31 @@ const baseVersionPrefix = "base version of "
 const hardTruncatedSuffix = "\n[output truncated]\n"
 
 type contextReadWindow struct {
-	tool   string
-	prefix string
-	first  int
-	last   int
-	total  int
-	bytes  int
+	tool    string
+	prefix  string
+	first   int
+	last    int
+	total   int
+	content string
+}
+
+// Each run owns its index. Parse inherited or resumed history only when a
+// successful source read needs it, then add subsequent results in call order.
+type contextReads struct {
+	initialized bool
+	windows     []contextReadWindow
+}
+
+func (r *contextReads) dedup(messages []llm.Message, call *llm.ToolUse, content string) string {
+	if call == nil || (!isSingleDedupReadTool(call.Name) && call.Name != "read_files") {
+		return content
+	}
+	if !r.initialized {
+		r.windows = collectContextReads(messages)
+		r.initialized = true
+	}
+	content, r.windows = dedupAndRecordCallResult(call, content, r.windows)
+	return content
 }
 
 func isSingleDedupReadTool(name string) bool {
@@ -191,12 +210,12 @@ func extractReadWindow(toolName, rawPath string, outline bool, body string) (con
 		return contextReadWindow{}, false
 	}
 	return contextReadWindow{
-		tool:   toolName,
-		prefix: prefix,
-		first:  first,
-		last:   last,
-		total:  total,
-		bytes:  len(body),
+		tool:    toolName,
+		prefix:  prefix,
+		first:   first,
+		last:    last,
+		total:   total,
+		content: body,
 	}, true
 }
 
@@ -209,15 +228,27 @@ func HeadReadWindow(raw json.RawMessage, output string) (path string, first, las
 	return path, first, last, ok && headerMatchesCall("read_file", args.Path, path)
 }
 
-type HeadReadSection struct {
+type ReadSection struct {
 	Offset int
 	Path   string
 	Output string
 	First  int
 	Last   int
+	Base   bool
 }
 
-func BatchHeadReadWindows(raw json.RawMessage, output string) []HeadReadSection {
+// BatchHeadReadWindows is the evidence boundary for inline findings.
+// Base-side lines are never eligible to substantiate a current-head claim.
+func BatchHeadReadWindows(raw json.RawMessage, output string) []ReadSection {
+	return batchReadWindows(raw, output, false)
+}
+
+// BatchReadWindows includes both sides for the shared survey handoff.
+func BatchReadWindows(raw json.RawMessage, output string) []ReadSection {
+	return batchReadWindows(raw, output, true)
+}
+
+func batchReadWindows(raw json.RawMessage, output string, includeBase bool) []ReadSection {
 	args, ok := parseBatchReadCallArgs(raw)
 	if !ok {
 		return nil
@@ -226,18 +257,18 @@ func BatchHeadReadWindows(raw json.RawMessage, output string) []HeadReadSection 
 	if !ok {
 		return nil
 	}
-	var out []HeadReadSection
+	var out []ReadSection
 	pos := 0
 	for i, sec := range sections {
 		start := pos + len(fmt.Sprintf("=== [%d/%d] ===\n", i+1, len(sections)))
 		pos = start + len(sec)
 		item := args.Files[i]
-		if item.Base || item.Outline {
+		if item.Base && !includeBase || item.Outline {
 			continue
 		}
 		path, first, last, _, ok := parseReadHeader(sec)
-		if ok && headerMatchesCall("read_file", item.Path, path) {
-			out = append(out, HeadReadSection{Offset: start, Path: path, Output: sec, First: first, Last: last})
+		if ok && headerMatchesCall(effectiveReadToolName(item.Base), item.Path, path) {
+			out = append(out, ReadSection{Offset: start, Path: strings.TrimPrefix(path, baseVersionPrefix), Output: sec, First: first, Last: last, Base: item.Base})
 		}
 	}
 	return out
@@ -307,16 +338,100 @@ func collectContextReads(messages []llm.Message) []contextReadWindow {
 	return reads
 }
 
+// Matching paths, ranges and line counts do not prove that the displayed
+// text is identical. A live file or an installed dependency may have changed.
+func identicalReadLines(prev, next contextReadWindow) bool {
+	if prev.content == next.content {
+		return true
+	}
+	// Exclude headers and pagination footers when comparing a subrange.
+	start := fmt.Sprintf("\n%5d  ", next.first)
+	_, a, foundA := strings.Cut(prev.content, start)
+	_, b, foundB := strings.Cut(next.content, start)
+	if !foundA || !foundB {
+		return false
+	}
+	for n := next.last - next.first; n >= 0; n-- {
+		left, restA, completeA := strings.Cut(a, "\n")
+		right, restB, completeB := strings.Cut(b, "\n")
+		if !completeA || !completeB || left != right {
+			return false
+		}
+		a, b = restA, restB
+	}
+	return true
+}
+
+func (w contextReadWindow) receipt(first, last int) string {
+	return fmt.Sprintf("[Unchanged in context: %s lines %d-%d (of %d lines) are identical to the earlier read of lines %d-%d above.]\n", w.prefix, first, last, w.total, w.first, w.last)
+}
+
+// ResolveHeadReadReceipts recovers only the numbered ranges that a resumed
+// worker actually requested. Its inherited history alone is not evidence.
+// A fresh disk read could produce a different answer from the saved one.
+func ResolveHeadReadReceipts(prior []llm.Message, call *llm.ToolUse, output string) []ReadSection {
+	if call == nil || !strings.Contains(output, dedupReceiptPrefix) || strings.HasSuffix(output, hardTruncatedSuffix) {
+		return nil
+	}
+	var reads []contextReadWindow
+	var restored []ReadSection
+	resolve := func(path, body string) {
+		first, last, ok := parseDedupReceiptSpan(body)
+		if !ok {
+			return
+		}
+		if reads == nil {
+			reads = collectContextReads(prior)
+		}
+		for i := len(reads) - 1; i >= 0; i-- {
+			w := reads[i]
+			if w.tool != "read_file" || w.first > last || w.last < first || !strings.HasPrefix(body, dedupReceiptPrefix+" "+w.prefix+" lines ") || !headerMatchesCall(w.tool, path, w.prefix) {
+				continue
+			}
+			if w.first <= first && last <= w.last && body == w.receipt(first, last) {
+				restored = append(restored, ReadSection{Path: w.prefix, First: first, Last: last, Output: w.content})
+			}
+			break
+		}
+	}
+	switch call.Name {
+	case "read_file":
+		if args, ok := parseReadCallArgs(call.Args); ok && !args.Outline {
+			resolve(args.Path, output)
+		}
+	case "read_files":
+		args, ok := parseBatchReadCallArgs(call.Args)
+		if !ok {
+			return nil
+		}
+		sections, ok := splitBatchReadSections(output, len(args.Files))
+		if !ok {
+			return nil
+		}
+		for i, item := range args.Files {
+			if !item.Base && !item.Outline {
+				resolve(item.Path, sections[i])
+			}
+		}
+	}
+	return restored
+}
+
 func dedupSingleSection(toolName, rawPath string, outline bool, body string, prior []contextReadWindow) (string, []contextReadWindow) {
 	w, ok := extractReadWindow(toolName, rawPath, outline, body)
 	if !ok {
 		return body, prior
 	}
-	for _, prev := range prior {
-		if prev.tool == toolName && prev.prefix == w.prefix && prev.total == w.total && prev.first <= w.first && w.last <= prev.last {
-			receipt := fmt.Sprintf("[Unchanged in context: %s lines %d-%d (of %d lines) are identical to the earlier read of lines %d-%d above.]\n", w.prefix, w.first, w.last, w.total, prev.first, prev.last)
-			return receipt, prior
+	for i := len(prior) - 1; i >= 0; i-- {
+		prev := prior[i]
+		if prev.tool != toolName || prev.prefix != w.prefix || prev.last < w.first || prev.first > w.last {
+			continue
 		}
+		if prev.total == w.total && prev.first <= w.first && w.last <= prev.last && identicalReadLines(prev, w) {
+			return prev.receipt(w.first, w.last), prior
+		}
+		// Do not skip over a more recent conflicting range.
+		break
 	}
 	return body, append(prior, w)
 }

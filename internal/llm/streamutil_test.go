@@ -6,9 +6,91 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestSSEEarlyExitUnblocksQueuedWriter(t *testing.T) {
+	for _, input := range []string{": ping\n\n", "data: text\n\n"} {
+		synctest.Test(t, func(t *testing.T) {
+			resp := &http.Response{Body: io.NopCloser(strings.NewReader("data: first\n\n" + strings.Repeat(input, 50)))}
+			for ev, err := range iterateSSE(t.Context(), resp, time.Second, func() bool { return false },
+				func(msg sseMessage, yield func(Event, error) bool) bool {
+					synctest.Wait() // Scanner is blocked on the full queue.
+					return yield(Event{Kind: EventTextDelta, Text: msg.Data}, nil)
+				}) {
+				if err != nil || ev.Text != "first" {
+					t.Fatalf("first event = %+v, %v", ev, err)
+				}
+				break
+			}
+			// The bubble cannot exit with a goroutine stuck on a send.
+		})
+	}
+}
+
+func TestSSETerminalDoesNotWaitForEOF(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, w := io.Pipe()
+		defer w.Close()
+		go func() { _, _ = io.WriteString(w, "data: done\n\n") }()
+		done := false
+		start := time.Now()
+		for ev, err := range iterateSSE(t.Context(), &http.Response{Body: r}, time.Minute, func() bool { return done },
+			func(msg sseMessage, yield func(Event, error) bool) bool {
+				done = true
+				return yield(Event{Kind: EventDone}, nil)
+			}) {
+			if err != nil || ev.Kind != EventDone {
+				t.Fatalf("unexpected event: %+v, %v", ev, err)
+			}
+		}
+		if !done || time.Since(start) != 0 {
+			t.Fatalf("terminal event waited %s", time.Since(start))
+		}
+	})
+}
+
+func TestMalformedSSEIsTerminal(t *testing.T) {
+	for _, protocol := range allProtocols {
+		t.Run(protocol, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, "{")
+				writeSSE(w, "[DONE]")
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Protocol: protocol, BaseURL: server.URL, APIKey: "test-key"}}
+			var count int
+			for ev, err := range client.Stream(t.Context(), Request{Model: "model"}) {
+				count++
+				if err == nil || !strings.Contains(err.Error(), "decode") {
+					t.Fatalf("unexpected event: %+v, %v", ev, err)
+				}
+			}
+			if count != 1 {
+				t.Fatalf("got %d events", count)
+			}
+		})
+	}
+}
+
+func TestSSEMultilineAndFinalUnterminatedEvent(t *testing.T) {
+	stop := make(chan struct{})
+	defer close(stop)
+	input := "event: chunk\r\ndata: a\r\ndata: b\r\n\r\ndata: final"
+	ch := sseMessages(strings.NewReader(input), stop)
+	for _, want := range []sseMessage{{Event: "chunk", Data: "a\nb"}, {Data: "final"}} {
+		if got, ok := <-ch; !ok || got.Err != nil || got.Message != want {
+			t.Fatalf("event = %+v, want %+v", got, want)
+		}
+	}
+	if _, ok := <-ch; ok {
+		t.Fatal("extra event after EOF")
+	}
+}
 
 func TestIterateSSEIdleTimeoutErrorType(t *testing.T) {
 	unblock := make(chan struct{})

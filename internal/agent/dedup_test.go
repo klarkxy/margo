@@ -45,6 +45,57 @@ func makeBodyRead(prefix string, first, last, total int) string {
 	return b.String()
 }
 
+func BenchmarkToolTurnsWithReadHistory(b *testing.B) {
+	body := makeBodyRead("pkg/foo.go", 1, 90, 150)
+	history := make([]llm.Message, 0, 80)
+	for i := range 40 {
+		id := fmt.Sprint(i)
+		history = append(history,
+			llm.Message{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: id, Name: "read_file", Args: json.RawMessage(`{"path":"pkg/foo.go"}`)}}}},
+			llm.Message{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: id, Content: body}}}},
+		)
+	}
+	cfg := RunConfig{Model: "frozen", History: history, ContextWindow: 512000, MaxTurns: 45, Tools: []Tool{stubTool{name: "read_file", out: body}, stubTool{name: "grep", out: "match"}}}
+	for _, name := range []string{"grep", "read_file"} {
+		b.Run(name, func(b *testing.B) {
+			events := make([][]llm.Event, 0, 41)
+			for range 40 {
+				events = append(events, toolEvents(name, `{"path":"pkg/foo.go"}`))
+			}
+			events = append(events, textEvents("ok", "stop"))
+			b.ReportAllocs()
+			for b.Loop() {
+				got, err := Run(b.Context(), &fakeStreamer{responses: events}, cfg, []llm.Part{{Text: "task"}})
+				if err != nil || got.Text != "ok" || got.Stats.Turns != 41 {
+					b.Fatalf("turn count %d, err %v", got.Stats.Turns, err)
+				}
+			}
+		})
+	}
+}
+
+func TestDedupVerifiesDisplayedLinesAcrossEdits(t *testing.T) {
+	full := makeBodyRead("a.go", 1, 50, 100)
+	sub := makeBodyRead("a.go", 10, 30, 100)
+	edited := strings.Replace(sub, "   19  xxx", "   19  yyy", 1)
+	if edited == sub || len(edited) != len(sub) {
+		t.Fatal("test edit failed")
+	}
+	call := &llm.ToolUse{Name: "read_file", Args: json.RawMessage(`{"path":"a.go"}`)}
+	_, prior := dedupAndRecordCallResult(call, full, nil)
+	for _, text := range []string{edited, sub} {
+		got, updated := dedupAndRecordCallResult(call, text, prior)
+		if got != text {
+			t.Fatalf("suppressed changed lines: %q", got)
+		}
+		got, _ = dedupAndRecordCallResult(call, text, updated)
+		if !strings.HasPrefix(got, "[Unchanged in context:") {
+			t.Fatal("identical reread was not deduplicated")
+		}
+		prior = updated
+	}
+}
+
 func TestExecuteCallsDeduplicatesOverlappingReadFromHistory(t *testing.T) {
 	priorBody := makeBodyRead("pkg/foo.go", 1, 50, 100)
 	subBody := makeBodyRead("pkg/foo.go", 10, 30, 100)
@@ -277,7 +328,9 @@ func TestDedupIgnoresTruncatedSectionAndNumberedMarkerLineInReadFiles(t *testing
 	}
 
 	aSub := makeBodyRead("pkg/a.go", 20, 40, 50)
-	bSub := makeBodyRead("pkg/b.go", 1, 15, 20)
+	// Read back the actual numbered source, including the marker-looking
+	// fifth line. Different text at the same coordinates must stay visible.
+	bSub := strings.Replace(bBody[:strings.Index(bBody, "   16  ")], "1-20 of", "1-15 of", 1)
 	cfg := RunConfig{
 		ToolOutputCap: 20000,
 		Tools: []Tool{
@@ -298,6 +351,30 @@ func TestDedupIgnoresTruncatedSectionAndNumberedMarkerLineInReadFiles(t *testing
 	}
 	if !strings.HasPrefix(res[1].ToolResult.Content, "[Unchanged in context: pkg/b.go lines 1-15") {
 		t.Fatalf("valid pkg/b.go section with numbered marker line should deduplicate, got: %q", res[1].ToolResult.Content)
+	}
+	bSub = makeBodyRead("pkg/b.go", 1, 15, 20)
+	changed := executeCalls(t.Context(), cfg, history, []*llm.ToolUse{
+		{ID: "r3", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/b.go","start_line":1,"end_line":15}`)},
+	})
+	if changed[0].ToolResult.Content != bSub {
+		t.Fatal("overlapping read of changed text was suppressed")
+	}
+}
+
+func TestResolveHeadReadReceiptsUsesExactPath(t *testing.T) {
+	for _, path := range []string{"docs/long lines example.md", "pkg/config.go"} {
+		var history []llm.Message
+		for _, p := range []string{path, "config.go"} {
+			call := &llm.ToolUse{ID: p, Name: "read_file", Args: json.RawMessage(`{"path":"` + p + `"}`)}
+			output := p + " (lines 1-1 of 1)\n    1  " + strings.Repeat("a", 500) + "\n"
+			history = append(history, llm.Message{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: call}}}, llm.Message{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: p, Content: output}}}})
+		}
+		raw := json.RawMessage(`{"path":"/repo/` + path + `"}`)
+		saved := collectContextReads(history)
+		windows := ResolveHeadReadReceipts(history, &llm.ToolUse{Name: "read_file", Args: raw}, saved[0].receipt(1, 1))
+		if len(windows) != 1 || windows[0].Path != path {
+			t.Errorf("lost evidence for %q", path)
+		}
 	}
 }
 

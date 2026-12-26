@@ -370,7 +370,11 @@ func parseDedupReceiptSpan(content string) (first, last int, ok bool) {
 		return 0, 0, false
 	}
 	const marker = " lines "
-	idx := strings.Index(trimmed, marker)
+	end := strings.LastIndex(trimmed, " (of ")
+	if end < 0 {
+		return 0, 0, false
+	}
+	idx := strings.LastIndex(trimmed[:end], marker)
 	if idx < 0 {
 		return 0, 0, false
 	}

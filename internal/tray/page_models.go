@@ -12,6 +12,7 @@ import (
 )
 
 type modelsState struct {
+	retry                      *catalogRead
 	provider                   providerForm
 	catalog                    map[string][]llm.ProviderModel
 	poolOpen, individualOpen   bool

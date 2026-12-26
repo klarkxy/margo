@@ -287,7 +287,11 @@ func (b *localBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, er
 	default:
 		entries, ambiguous := parseGrepContent(out, nil)
 		if ambiguous {
-			entries, _ = parseGrepContent(out, b.knownPaths(ctx, o.Glob))
+			paths, err := b.knownPaths(ctx, o.Glob)
+			if err != nil {
+				return nil, fmt.Errorf("resolve grep paths: %w", err)
+			}
+			entries, _ = parseGrepContent(out, paths)
 		}
 		for _, e := range entries {
 			matches = append(matches, GrepMatch{Path: e.path, Line: e.line, Column: e.column, Text: e.text, Binary: e.binary, IsHit: e.match})
@@ -296,20 +300,21 @@ func (b *localBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, er
 	return matches, nil
 }
 
-func (b *localBackend) knownPaths(ctx context.Context, glob string) map[string]bool {
+func (b *localBackend) knownPaths(ctx context.Context, glob string) (map[string]bool, error) {
 	args := []string{"ls-files", "--cached", "--others", "--exclude-standard"}
 	if glob != "" {
 		args = append(args, "--", ":(glob)"+glob)
 	}
 	out, err := b.env.git(ctx, b.env.RepoDir, append([]string{"-c", "core.quotePath=false"}, args...)...)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	known := map[string]bool{}
 	for _, p := range splitLines(out) {
 		known[p] = true
 	}
-	return known
+	return known, nil
+
 }
 
 func (b *localBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, base bool) (string, bool) {
@@ -351,6 +356,7 @@ var (
 // committed reviews at baseSHA..headSHA inside gitDir.
 func NewGitTreeBackend(gitDir, baseSHA, headSHA string, sensitive []string) codefs.Backend {
 	env := Env{
+		trees:          newTreeCache(),
 		RepoDir:        gitDir,
 		MainDir:        gitDir,
 		Base:           baseSHA,
@@ -381,11 +387,7 @@ func (b *gitTreeBackend) withSensitive(paths []string) codefs.Backend {
 	if slices.Equal(b.env.SensitivePaths, paths) {
 		return b
 	}
-	env := b.env
-	env.SensitivePaths = slices.Clone(paths)
-	env.sensitive = nil
-	env = env.withSensitivePaths()
-	return &gitTreeBackend{env: env, headSHA: b.headSHA}
+	return NewGitTreeBackend(b.env.RepoDir, b.env.Base, b.headSHA, paths)
 }
 
 func (b *gitTreeBackend) getPreloadedBase(rel string) (FileBlob, bool) {
@@ -482,17 +484,7 @@ func (b *gitTreeBackend) FindFiles(ctx context.Context, glob string) ([]string, 
 	if b.headSHA == "" {
 		return nil, fmt.Errorf("no head revision is available")
 	}
-	blobs, err := b.env.treeBlobs(ctx, b.headSHA, true)
-	if err != nil {
-		return nil, err
-	}
-	var files []string
-	for _, blob := range blobs {
-		if matchGlobSegments(glob, blob.path) {
-			files = append(files, blob.path)
-		}
-	}
-	return files, nil
+	return findGitTreeFiles(ctx, b.env, b.headSHA, glob)
 }
 
 func (b *gitTreeBackend) FindBaseFiles(ctx context.Context, glob string) ([]string, error) {

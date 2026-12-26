@@ -955,6 +955,7 @@ func Backoff(retry int) time.Duration {
 
 const (
 	DefaultQuotaCooldown     = 20 * time.Minute
+	DefaultAuthCooldown      = 2 * time.Minute
 	DefaultRateLimitCooldown = 2 * time.Minute
 	MinRateLimitCooldown     = 30 * time.Second
 	MaxRateLimitCooldown     = 10 * time.Minute
@@ -1043,28 +1044,45 @@ func clampRateLimitCooldown(retryAfter, fallback time.Duration) time.Duration {
 	return cooldown
 }
 
-// rateLimitCooldownUntil walks err (including wrapped/joined error trees) and
-// computes the latest effective cooldown deadline anchored at each 429's
-// response time (falling back to at when RetryAfterAt is unset).
-func rateLimitCooldownUntil(err error, at time.Time, defaultCooldown time.Duration) (time.Time, bool) {
+// Inspect all failures for one endpoint. A joined error's first status can
+// hide another worker's authentication failure, quota or rate limit.
+type providerLimits struct {
+	auth, quota, rateLimited bool
+	rateUntil                time.Time
+}
+
+func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) providerLimits {
 	var (
-		found  bool
-		latest time.Time
+		limits providerLimits
 		walk   func(error)
 	)
 	walk = func(e error) {
 		if e == nil {
 			return
 		}
-		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr.StatusCode == http.StatusTooManyRequests && !httpErr.IsQuotaExhausted() {
-			found = true
+		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr != nil {
+			if httpErr.StatusCode == http.StatusUnauthorized {
+				limits.auth = true
+				return
+			}
+			if httpErr.IsQuotaExhausted() {
+				limits.quota = true
+				return
+			}
+			if httpErr.StatusCode != http.StatusTooManyRequests {
+				return
+			}
+			limits.rateLimited = true
 			cooldown := clampRateLimitCooldown(httpErr.RetryAfter, defaultCooldown)
+			if httpErr.UsageWindowLimited() {
+				cooldown = MaxRateLimitCooldown
+			}
 			origin := at
 			if !httpErr.RetryAfterAt.IsZero() && httpErr.RetryAfter > 0 {
 				origin = httpErr.RetryAfterAt.Add(-httpErr.RetryAfter)
 			}
-			if until := origin.Add(cooldown); until.After(latest) {
-				latest = until
+			if until := origin.Add(cooldown); until.After(limits.rateUntil) {
+				limits.rateUntil = until
 			}
 			return
 		}
@@ -1079,7 +1097,7 @@ func rateLimitCooldownUntil(err error, at time.Time, defaultCooldown time.Durati
 		}
 	}
 	walk(err)
-	return latest, found
+	return limits
 }
 
 // RecordRateLimit puts the endpoint into an immediate short cooldown on HTTP 429
@@ -1164,31 +1182,8 @@ func (s *BreakerSet) RecordRateLimit(endpoint string, at time.Time, retryAfter t
 	b.RecordRateLimit(at, retryAfter)
 }
 
-func hasQuotaExhaustedError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if httpErr, ok := err.(*llm.HTTPError); ok && httpErr.IsQuotaExhausted() {
-		return true
-	}
-	if multi, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, child := range multi.Unwrap() {
-			if hasQuotaExhaustedError(child) {
-				return true
-			}
-		}
-		return false
-	}
-	if single, ok := err.(interface{ Unwrap() error }); ok {
-		return hasQuotaExhaustedError(single.Unwrap())
-	}
-	return false
-}
-
-// RecordError updates the endpoint breaker, applying an immediate short cooldown
-// for HTTP 429 rate-limit responses (anchored at response time when available),
-// an immediate long quota cooldown for quota-exhausted responses, and standard
-// threshold counting otherwise.
+// RecordError cools down a rejected login without scheduling a retry of the
+// rejected request. Rate limits keep their response-time anchor when known.
 func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, at time.Time) {
 	if s == nil {
 		return
@@ -1201,12 +1196,16 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 		b = NewBreaker()
 		s.breakers[key] = b
 	}
-	if class == ErrClassProviderQuota || hasQuotaExhaustedError(err) {
+	limits := endpointLimits(err, at, b.RateLimitCooldown)
+	if class == ErrClassProviderQuota || limits.quota {
 		b.Record(ErrClassProviderQuota, at)
 		return
 	}
-	if until, is429 := rateLimitCooldownUntil(err, at, b.RateLimitCooldown); is429 {
-		b.recordRateLimitUntil(at, until)
+	if until := at.Add(DefaultAuthCooldown); limits.auth && until.After(b.cooldownUntil) {
+		b.cooldownUntil = until
+	}
+	if limits.rateLimited {
+		b.recordRateLimitUntil(at, limits.rateUntil)
 		return
 	}
 	b.Record(class, at)

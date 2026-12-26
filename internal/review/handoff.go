@@ -3,7 +3,9 @@ package review
 import (
 	"encoding/json"
 	pathpkg "path"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
@@ -64,31 +66,53 @@ func shouldSlimSurveyHistory(opts Options, survey agent.Result, ep Endpoint, wor
 	return false
 }
 
-// buildDirectionHistory selects either the verbatim Survey transcript (when
-// home KV cache is warm and size/fanout stays compact) or a deterministic,
-// zero-LLM slimmed 2-message handoff that keeps L0-L2 byte-identical, preserves
-// full survey.Text plus deduplicated cited source reads, and strips reasoning
-// blocks, 0-match greps, errored retries, and superseded reads.
-func buildDirectionHistory(opts Options, common CommonPrompts, survey agent.Result, ep Endpoint, workerCount int, plannerWarm bool) []llm.Message {
-	if !shouldSlimSurveyHistory(opts, survey, ep, workerCount, plannerWarm) {
-		return survey.Messages
+// The agent treats its inherited history as frozen. Share it across workers
+// in this review, building a compact transcript once per distinct window.
+func directionHistory(opts Options, common CommonPrompts, survey agent.Result, workerCount int, plannerWarm bool) (func(Endpoint) []llm.Message, bool) {
+	home := opts.homeEndpoint()
+	verbatim := !shouldSlimSurveyHistory(opts, survey, home, workerCount, plannerWarm)
+	var mu sync.Mutex
+	type variant struct {
+		window   int
+		warmHome bool
 	}
-	taskText := opts.surveyTaskText
-	if taskText == "" {
-		taskText = surveyTaskForOpts(common, opts, opts.checklists)
-	}
-	return slimSurveyHistory(common, taskText, survey, ep.ContextWindow)
+	compact := make(map[variant][]llm.Message)
+	return func(ep Endpoint) []llm.Message {
+		if verbatim && ep.Name == home.Name {
+			return survey.Messages
+		}
+		key := variant{ep.ContextWindow, plannerWarm && ep.Name == home.Name}
+		mu.Lock()
+		defer mu.Unlock()
+		if history, ok := compact[key]; ok {
+			return history
+		}
+		taskText := opts.surveyTaskText
+		if taskText == "" {
+			taskText = surveyTaskForOpts(common, opts, opts.checklists)
+		}
+		history := slimSurveyHistory(common, taskText, survey, key.window, key.warmHome)
+		compact[key] = history
+		return history
+	}, verbatim
 }
 
 type surveySourceRead struct {
-	path   string
-	first  int
-	last   int
-	isBase bool
-	output string
+	path    string
+	first   int
+	last    int
+	isBase  bool
+	output  string
+	message int
 }
 
-func slimSurveyHistory(common CommonPrompts, surveyTaskText string, survey agent.Result, contextWindow int) []llm.Message {
+type citedExcerpt struct {
+	message int
+	text    string
+	tokens  int
+}
+
+func slimSurveyHistory(common CommonPrompts, surveyTaskText string, survey agent.Result, contextWindow int, warmHome bool) []llm.Message {
 	var msg0 llm.Message
 	if len(survey.Messages) > 0 && survey.Messages[0].Role == "user" {
 		msg0 = agent.CloneMessagesWithCacheMarks(survey.Messages[:1], agent.ExtractCacheMarks(survey.Messages[:1]))[0]
@@ -108,36 +132,136 @@ func slimSurveyHistory(common CommonPrompts, surveyTaskText string, survey agent
 	budget := targetTokens - agent.EstimateMessageTokens(msg0) - agent.EstimateTextTokens(summary) - 64
 
 	assistantText := summary
+	history := []llm.Message{msg0}
 	if len(reads) > 0 && budget > 0 {
-		var b strings.Builder
-		b.WriteString(summary)
-		var included []string
-		used := 0
-		for _, r := range reads {
-			label := r.path
-			if r.isBase {
-				label += " (base)"
+		included, used := selectCitedExcerpts(reads, budget)
+		slices.SortStableFunc(included, func(a, b citedExcerpt) int { return a.message - b.message })
+		if warmHome {
+			end, covered := cachedSurveyPrefix(survey.Messages, included, budget-used)
+			if end > 1 {
+				history = append(history, survey.Messages[1:end]...)
+				included = included[covered:]
 			}
-			entry := "### " + label + "\n" + strings.TrimSpace(r.output)
-			tok := agent.EstimateTextTokens(entry) + 4
-			if used+tok > budget {
-				continue
-			}
-			used += tok
-			included = append(included, entry)
 		}
 		if len(included) > 0 {
+			var b strings.Builder
+			b.WriteString(summary)
 			b.WriteString("\n\n<survey_cited_context>\n")
-			b.WriteString(strings.Join(included, "\n\n"))
+			for i, entry := range included {
+				if i > 0 {
+					b.WriteString("\n\n")
+				}
+				b.WriteString(entry.text)
+			}
 			b.WriteString("\n</survey_cited_context>")
 			assistantText = b.String()
 		}
 	}
 
-	return markLastPartCache([]llm.Message{
-		msg0,
-		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartText, Text: assistantText}}},
-	})
+	return markLastPartCache(append(history, llm.TextMessage("assistant", assistantText)))
+}
+
+func (r surveySourceRead) covers(other surveySourceRead) bool {
+	return r.path == other.path && r.isBase == other.isBase && r.first <= other.first && r.last >= other.last
+}
+
+// Keep a narrower citation until its replacement actually fits. Reserve
+// space for current code before considering historical comparisons.
+func selectCitedExcerpts(reads []surveySourceRead, budget int) ([]citedExcerpt, int) {
+	type selection struct {
+		read    surveySourceRead
+		excerpt citedExcerpt
+	}
+	var chosen []selection
+	used := 0
+	for _, base := range []bool{false, true} {
+	nextRead:
+		for _, r := range reads {
+			if r.isBase != base {
+				continue
+			}
+			reclaim := 0
+			for _, prev := range chosen {
+				if prev.read.covers(r) {
+					continue nextRead
+				}
+				if r.covers(prev.read) {
+					reclaim += prev.excerpt.tokens
+				}
+			}
+			label := r.path
+			if base {
+				label += " (base)"
+			}
+			entry := "### " + label + "\n" + strings.TrimSpace(r.output)
+			cost := agent.EstimateTextTokens(entry) + 4
+			if used-reclaim+cost > budget {
+				continue
+			}
+			if reclaim > 0 {
+				chosen = slices.DeleteFunc(chosen, func(prev selection) bool { return r.covers(prev.read) })
+			}
+			used += cost - reclaim
+			chosen = append(chosen, selection{r, citedExcerpt{r.message, entry, cost}})
+		}
+	}
+	out := make([]citedExcerpt, len(chosen))
+	for i, s := range chosen {
+		out[i] = s.excerpt
+	}
+	return out, used
+}
+
+// Keep complete, consecutive tool turns that the planner has already read
+// on this endpoint. Replace only excerpts already carried by those turns.
+// The selected evidence and the total context budget stay unchanged. Limit
+// incidental content (reasoning, searches, framing) to 1/4 of cited text.
+func cachedSurveyPrefix(messages []llm.Message, cited []citedExcerpt, spare int) (end, covered int) {
+	if len(cited) == 0 || len(messages) < 4 || messages[0].Role != "user" {
+		return 0, 0
+	}
+	raw, replaced, j := 0, 0, 0
+	for i := 1; i+2 < len(messages) && j < len(cited); i += 2 {
+		calls, results := messages[i], messages[i+1]
+		if !completeSurveyTurn(calls, results) {
+			break
+		}
+		raw += agent.EstimateMessageTokens(calls) + agent.EstimateMessageTokens(results)
+		for j < len(cited) && cited[j].message <= i+1 {
+			replaced += cited[j].tokens
+			j++
+		}
+		if j > covered && raw-replaced <= min(spare, replaced/4) {
+			end, covered = i+2, j
+		}
+	}
+	return end, covered
+}
+
+func completeSurveyTurn(calls, results llm.Message) bool {
+	if calls.Role != "assistant" || results.Role != "user" || len(results.Parts) == 0 {
+		return false
+	}
+	n := 0
+	for _, p := range calls.Parts {
+		if p.Kind == llm.PartText || p.Kind == llm.PartReasoning {
+			continue
+		}
+		if p.Kind != llm.PartToolUse || p.ToolUse == nil || p.ToolUse.ID == "" || n >= len(results.Parts) {
+			return false
+		}
+		switch p.ToolUse.Name {
+		case "read_file", "read_base_file", "read_files", "grep", "find_files", "file_stats", "read_diff":
+		default:
+			return false
+		}
+		r := results.Parts[n]
+		if r.Kind != llm.PartToolResult || r.ToolResult == nil || r.ToolResult.IsError || r.ToolResult.ToolUseID != p.ToolUse.ID {
+			return false
+		}
+		n++
+	}
+	return n == len(results.Parts)
 }
 
 func extractSurveyCitedReads(messages []llm.Message, summary string) []surveySourceRead {
@@ -147,7 +271,7 @@ func extractSurveyCitedReads(messages []llm.Message, summary string) []surveySou
 	callsByID := map[string]*llm.ToolUse{}
 	var rawReads []surveySourceRead
 
-	for _, msg := range messages[1:] {
+	for i, msg := range messages[1:] {
 		for _, p := range msg.Parts {
 			switch p.Kind {
 			case llm.PartToolUse:
@@ -169,17 +293,17 @@ func extractSurveyCitedReads(messages []llm.Message, summary string) []surveySou
 				switch tu.Name {
 				case "read_file":
 					if pth, first, last, ok := agent.HeadReadWindow(tu.Args, content); ok {
-						rawReads = append(rawReads, surveySourceRead{path: pth, first: first, last: last, output: content})
+						rawReads = append(rawReads, surveySourceRead{message: i + 1, path: pth, first: first, last: last, output: content})
 					} else if pth, first, last, ok := fallbackReadWindow(tu.Args, content); ok {
-						rawReads = append(rawReads, surveySourceRead{path: pth, first: first, last: last, output: content})
+						rawReads = append(rawReads, surveySourceRead{message: i + 1, path: pth, first: first, last: last, output: content})
 					}
 				case "read_base_file":
 					if pth, first, last, ok := fallbackReadWindow(tu.Args, content); ok {
-						rawReads = append(rawReads, surveySourceRead{path: pth, first: first, last: last, isBase: true, output: content})
+						rawReads = append(rawReads, surveySourceRead{message: i + 1, path: pth, first: first, last: last, isBase: true, output: content})
 					}
 				case "read_files":
-					for _, w := range agent.BatchHeadReadWindows(tu.Args, content) {
-						rawReads = append(rawReads, surveySourceRead{path: w.Path, first: w.First, last: w.Last, output: w.Output})
+					for _, w := range agent.BatchReadWindows(tu.Args, content) {
+						rawReads = append(rawReads, surveySourceRead{message: i + 1, path: w.Path, first: w.First, last: w.Last, isBase: w.Base, output: w.Output})
 					}
 				}
 			}
@@ -189,36 +313,11 @@ func extractSurveyCitedReads(messages []llm.Message, summary string) []surveySou
 		return nil
 	}
 
-	// Deduplicate superseded reads: if a later read covers the same or wider
-	// line range of the same (path, isBase), drop the earlier superseded read;
-	// if an earlier read already strictly covers a later read, drop the later one.
-	deduped := make([]surveySourceRead, 0, len(rawReads))
-	for _, r := range rawReads {
-		coveredByExisting := false
-		kept := deduped[:0]
-		for _, prev := range deduped {
-			if prev.path == r.path && prev.isBase == r.isBase {
-				if prev.first <= r.first && prev.last >= r.last && prev.output != "" {
-					coveredByExisting = true
-					kept = append(kept, prev)
-					continue
-				}
-				if r.first <= prev.first && r.last >= prev.last {
-					continue // prev is superseded by r
-				}
-			}
-			kept = append(kept, prev)
-		}
-		deduped = kept
-		if !coveredByExisting {
-			deduped = append(deduped, r)
-		}
-	}
-
+	// Keep affordable alternatives until the destination's budget is known.
 	// Keep only reads cited in survey.Text so uncited exploratory noise is stripped.
-	lowerSummary := strings.ToLower(summary)
+	lowerSummary := strings.ReplaceAll(strings.ToLower(summary), "\\", "/")
 	var cited []surveySourceRead
-	for _, r := range deduped {
+	for _, r := range rawReads {
 		if readPathCited(lowerSummary, r.path) {
 			cited = append(cited, r)
 		}
@@ -231,11 +330,36 @@ func readPathCited(lowerSummary, p string) bool {
 		return false
 	}
 	norm := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(p, "\\", "/"), "./"))
-	if strings.Contains(lowerSummary, norm) {
+	if strings.Contains(norm, "/") && citesPath(lowerSummary, norm) {
 		return true
 	}
 	base := pathpkg.Base(norm)
-	return len(base) >= 3 && strings.Contains(lowerSummary, base)
+	if len(base) < 3 && norm != base {
+		return false
+	}
+	// A qualified citation to api/types.go should not pull every other
+	// package's types.go into the prompt. Still accept a bare filename.
+	return citesPath(lowerSummary, base)
+}
+
+func citesPath(summary, name string) bool {
+	for {
+		before, after, found := strings.Cut(summary, name)
+		if !found {
+			return false
+		}
+		before = strings.TrimSuffix(before, "./")
+		start := before == "" || !fileNameByte(before[len(before)-1])
+		end := after == "" || !fileNameByte(after[0]) || after[0] == '.' && (len(after) == 1 || !fileNameByte(after[1]))
+		if start && end {
+			return true
+		}
+		summary = after
+	}
+}
+
+func fileNameByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '/' || c == '_' || c == '.' || c == '-'
 }
 
 func fallbackReadWindow(raw json.RawMessage, output string) (string, int, int, bool) {

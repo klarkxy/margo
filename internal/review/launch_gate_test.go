@@ -272,3 +272,63 @@ func TestRecheckDoesNotStartDuringPlannerFirstResponse(t *testing.T) {
 		t.Fatalf("unexpected rechecks: %+v", res.Rechecks)
 	}
 }
+
+type warmPlannerStreamer struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *warmPlannerStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	return func(yield func(llm.Event, error) bool) {
+		task := req.Messages[len(req.Messages)-1].Parts
+		text := task[len(task)-1].Text
+		answer := "survey summary"
+		switch {
+		case strings.Contains(text, "plan the review"):
+			answer = `{"directions":[{"name":"a","focus":"a","questions":["a?"]},{"name":"b","focus":"b","questions":["b?"]}]}`
+		case strings.Contains(text, "review direction"):
+			s.started <- struct{}{}
+			select {
+			case <-s.release:
+			case <-ctx.Done():
+				yield(llm.Event{}, ctx.Err())
+				return
+			}
+			answer = `{"findings":[]}`
+		}
+		events := terminalEvents("", answer)
+		events[1].Usage.CacheRead = 1000
+		for _, ev := range events {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+func TestWarmPlannerDoesNotSerializeVerbatimReviewers(t *testing.T) {
+	st := &warmPlannerStreamer{started: make(chan struct{}, 2), release: make(chan struct{})}
+	input := surveyTestInput(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := Run(ctx, Options{Input: input, Client: st, Model: "fake", Plan: "survey", Concurrency: 2})
+		done <- err
+	}()
+	for range 2 {
+		select {
+		case <-st.started:
+		case err := <-done:
+			t.Fatalf("review finished before both workers started: %v", err)
+		case <-ctx.Done():
+			close(st.release)
+			<-done
+			t.Fatal("reviewers waited for a redundant warmup")
+		}
+	}
+	close(st.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

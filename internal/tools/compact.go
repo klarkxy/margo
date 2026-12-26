@@ -24,7 +24,30 @@ func compactGrepPage(page []grepUnit) string {
 			out.WriteString(header)
 			path = ""
 		}
-		for _, unit := range group {
+		for len(group) > 0 {
+			// Keep context, snippets and short searches verbatim. Only a
+			// file with an explicit header can use the head-line shorthand.
+			n := 0
+			if path == "" {
+				for n < len(group) && len(group[n].entries) == 1 && group[n].entries[0].inDiff {
+					n++
+				}
+			}
+			if n >= 8 {
+				var marker strings.Builder
+				writeVisibleMatches(&marker, group[:n])
+				rawBytes := 0
+				for _, u := range group[:n] {
+					rawBytes += len(strconv.Itoa(u.line)) + len(u.entries[0].text) + 3
+				}
+				if marker.Len() <= rawBytes {
+					out.WriteString(marker.String())
+					group = group[n:]
+					continue
+				}
+			}
+			unit := group[0]
+			group = group[1:]
 			for _, e := range unit.entries {
 				sep := '-'
 				if e.match {
@@ -35,6 +58,26 @@ func compactGrepPage(page []grepUnit) string {
 		}
 	}
 	return out.String()
+}
+
+func writeVisibleMatches(out *strings.Builder, matches []grepUnit) {
+	out.WriteString("[Matches in diff at head lines ")
+	for i := 0; i < len(matches); {
+		first := matches[i].line
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		out.WriteString(strconv.Itoa(first))
+		i++
+		for i < len(matches) && matches[i].line == matches[i-1].line+1 {
+			i++
+		}
+		if last := matches[i-1].line; last > first {
+			out.WriteByte('-')
+			out.WriteString(strconv.Itoa(last))
+		}
+	}
+	out.WriteString("]\n")
 }
 
 // Compare original lines before clipping. Only fold contiguous runs that
@@ -83,7 +126,7 @@ func (p preparedRead) foldAt(first int) (int, string) {
 		if !p.wide {
 			text = clipLine(text)
 		}
-		size += len(text) + max(5, len(strconv.Itoa(no))) + 3
+		size += readLineBytes(no, text)
 	}
 	if size < 256 {
 		return first, ""

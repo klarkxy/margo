@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
@@ -203,7 +202,7 @@ func TestRunKeepsUnverifiedFindings(t *testing.T) {
 	}
 }
 
-type selectiveFailDirectionStreamer struct{}
+type selectiveFailDirectionStreamer struct{ err error }
 
 func (s *selectiveFailDirectionStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
 	last := req.Messages[len(req.Messages)-1]
@@ -221,6 +220,10 @@ func (s *selectiveFailDirectionStreamer) Stream(ctx context.Context, req llm.Req
 				}
 			}
 		case strings.Contains(text, "review direction 2"):
+			if s.err != nil {
+				yield(llm.Event{}, s.err)
+				return
+			}
 			yield(llm.Event{}, errors.New("api down"))
 		case strings.Contains(text, "review direction"):
 			for _, ev := range terminalEvents("", `{"findings":[]}`) {
@@ -235,6 +238,41 @@ func (s *selectiveFailDirectionStreamer) Stream(ctx context.Context, req llm.Req
 				}
 			}
 		}
+	}
+}
+
+func TestPartialReviewProviderSignals(t *testing.T) {
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := &llm.HTTPError{StatusCode: 401}
+	result, err := Run(t.Context(), Options{Input: surveyTestInput(t), Client: &selectiveFailDirectionStreamer{err: auth}, Model: "fake", Plan: "survey", Artifacts: artifacts})
+	if err != nil || len(result.IncompleteDirections) != 1 {
+		t.Fatalf("expected a partial review: %v, %v", result.IncompleteDirections, err)
+	}
+	result.Model = "home"
+	quota := &llm.HTTPError{StatusCode: 429, Body: "credits exhausted"}
+	balance := &llm.HTTPError{StatusCode: 402, Body: "Insufficient Balance"}
+	rate := &llm.HTTPError{StatusCode: 429, RetryAfter: time.Minute}
+	for _, e := range []error{quota, rate, balance, &llm.HTTPError{StatusCode: 400}, errors.New("model HTTP 401")} {
+		report := AgentReport{Model: "overflow"}
+		report.fail(e)
+		result.Agents = append(result.Agents, report)
+	}
+	limits := result.EndpointLimits()
+	if len(limits) != 2 || !errors.Is(limits["home"], auth) || errors.Is(limits["home"], quota) ||
+		!errors.Is(limits["overflow"], quota) || !errors.Is(limits["overflow"], rate) ||
+		!errors.Is(limits["overflow"], balance) || errors.Is(limits["overflow"], auth) {
+		t.Fatalf("limits assigned to wrong endpoint: %v", limits)
+	}
+	encoded, err := json.Marshal(result.Agents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored Result
+	if err := json.Unmarshal(encoded, &restored.Agents); err != nil || len(restored.EndpointLimits()) != 0 {
+		t.Fatalf("historical reports must not impose a cooldown: %v, %v", restored.EndpointLimits(), err)
 	}
 }
 
@@ -420,7 +458,7 @@ func TestDirectionReviewersRespectWorkerPool(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, failures, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, directions, agent.Result{}, nil, artifacts, nil, false, nil, len(directions), true, func(string, llm.Usage) {}, func(string) {}, nil)
+		_, failures, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, directions, nil, nil, artifacts, nil, false, nil, func(string, llm.Usage) {}, func(string) {}, nil)
 		if err != nil {
 			done <- err
 			return
@@ -480,11 +518,11 @@ func TestSharedWorkerPoolMultiJobDirectionsA2B3Cap5(t *testing.T) {
 	defer cancel()
 	errCh := make(chan error, 2)
 	go func() {
-		_, _, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsA, agent.Result{}, nil, artA, nil, false, nil, len(dirsA), true, func(string, llm.Usage) {}, func(string) {}, nil)
+		_, _, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsA, nil, nil, artA, nil, false, nil, func(string, llm.Usage) {}, func(string) {}, nil)
 		errCh <- err
 	}()
 	go func() {
-		_, _, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsB, agent.Result{}, nil, artB, nil, false, nil, len(dirsB), true, func(string, llm.Usage) {}, func(string) {}, nil)
+		_, _, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsB, nil, nil, artB, nil, false, nil, func(string, llm.Usage) {}, func(string) {}, nil)
 		errCh <- err
 	}()
 	select {

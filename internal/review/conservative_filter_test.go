@@ -409,7 +409,7 @@ func TestConservativeFilterEmbedsSubjectDiffWhenNotFullInL2(t *testing.T) {
 		{ID: "f-huge", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "pkg/huge.go", StartLine: 50, EndLine: 50, Title: "Bug in huge"},
 		{ID: "f-small", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "pkg/small.go", StartLine: 2, EndLine: 2, Title: "Bug in small"},
 	}
-	excerpt, cov := renderCandidateSubjectDiff(budgetFindings, budgetInput, 450)
+	excerpt, cov := renderCandidateSubjectDiff(budgetFindings, budgetInput, nil, 450)
 	if !strings.Contains(excerpt, "targetLine()") || !strings.Contains(excerpt, "smallLine()") {
 		t.Fatalf("expected trimmed huge hunk AND subsequent small file to both fit budget:\n%s", excerpt)
 	}

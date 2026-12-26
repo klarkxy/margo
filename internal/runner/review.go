@@ -174,7 +174,9 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 	}
 	nextHealthyCandidate := func(after int) int {
 		for j := after + 1; j < len(candidates); j++ {
-			if !isFailed(candidates[j]) {
+			// The ordered list retains degraded members for manual attempts.
+			// Recheck their breaker before offering a failover or retry.
+			if !isFailed(candidates[j]) && (opts.IsEndpointHealthy == nil || opts.IsEndpointHealthy(candidates[j])) {
 				return j
 			}
 		}
@@ -277,6 +279,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				Checkpoints:        cpStore,
 				Fresh:              runFresh,
 				FailoverIncomplete: len(overflow) > 0 || nextHealthyCandidate(i) >= 0,
+				FailoverAvailable:  func() bool { return nextHealthyCandidate(i) >= 0 },
 				RetryIncomplete:    opts.RetriesRemaining > 0,
 				DebugLogs:          logSettings.Debug,
 				Experiments: review.Experiments{
@@ -292,7 +295,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				return res, nil
 			}
 			if ctx.Err() == nil && !errors.Is(err, review.ErrReviewTimeout) && llm.IsFailoverEligibleError(err) {
-				failures := review.EndpointFailures(err, candidate)
+				failures := review.EndpointFailuresWithLimits(err, candidate, res.EndpointLimits())
 				failedNames := make([]string, 0, len(failures))
 				for endpoint := range failures {
 					failedNames = append(failedNames, endpoint)
@@ -312,9 +315,14 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 						}
 					} else {
 						overflowFailed = append(overflowFailed, endpoint)
-						if opts.OnFailover != nil {
-							opts.OnFailover(endpoint, cause)
-						}
+					}
+				}
+				// Only report failures here when continuing to a new pass.
+				// The caller records all endpoints of the terminal pass.
+				nextIdx := nextHealthyCandidate(i)
+				if opts.OnFailover != nil && (!homeFailed || nextIdx >= 0) {
+					for _, endpoint := range overflowFailed {
+						opts.OnFailover(endpoint, failures[endpoint])
 					}
 				}
 				if !homeFailed && len(overflowFailed) > 0 {
@@ -324,7 +332,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 						poolKey, strings.Join(overflowFailed, ", "), llm.SanitizeErrorText(err.Error()), candidate)
 					continue
 				}
-				if nextIdx := nextHealthyCandidate(i); nextIdx >= 0 {
+				if nextIdx >= 0 {
 					failoverWait += time.Since(phaseStart)
 					if homeFailed && opts.OnFailover != nil {
 						opts.OnFailover(candidate, homeCause)

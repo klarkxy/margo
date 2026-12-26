@@ -14,6 +14,9 @@ import (
 	"github.com/klarkxy/margo/internal/state"
 )
 
+// ErrReplyPagesChanged leaves the cursor in place for the next poll.
+var ErrReplyPagesChanged = errors.New("reply pages changed during scan")
+
 // PRFailure tracks consecutive ListPullComments failures for one PR so a single
 // poison-pill PR backs off and is isolated from other PRs in the same repo.
 type PRFailure struct {
@@ -125,13 +128,23 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 		ID      int64
 		Updated time.Time
 	}
+	type verifiedPage struct {
+		etag, next string
+		start, end int
+	}
 	var previous []stamp
+	var validators map[string]verifiedPage
 	for pass := 0; pass < 3; pass++ {
 		var current []stamp
+		pages := make(map[string]verifiedPage)
 		next, tag := "", b.ETag
 		for {
 			if ctx.Err() != nil || c.ViewerID(login) != viewer {
 				return context.Canceled
+			}
+			cached, revalidate := validators[next]
+			if revalidate {
+				tag = cached.etag
 			}
 			page, err := c.ReplyPage(ctx, repo, since, next, tag)
 			if err != nil {
@@ -140,8 +153,23 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 			if pass == 0 && next == "" {
 				cutoff = page.Date.Add(-overlap)
 			}
+			start := len(current)
 			if page.NotModified {
-				return nil
+				if !revalidate {
+					if page.Next != "" {
+						// A cached empty page cannot account for a continuation.
+						// Read it unconditionally before moving the cursor.
+						tag = ""
+						continue
+					}
+					return nil // persisted validator for an empty single page
+				}
+				// A 304 verifies just this page. Keep checking the chain,
+				// even if the response omitted the original Link header.
+				current = append(current, previous[cached.start:cached.end]...)
+				if page.Next == "" {
+					page.Next = cached.next
+				}
 			}
 			dirty := false
 			for _, r := range page.Comments {
@@ -161,6 +189,12 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 				if err := save(); err != nil {
 					return err
 				}
+			}
+			// Scope validators to the exact request in the previous pass.
+			// Always refetch the last page: the body may be unchanged even
+			// though a newly appended page now follows it.
+			if page.Next != "" && page.ETag != "" {
+				pages[next] = verifiedPage{page.ETag, page.Next, start, len(current)}
 			}
 			if page.Next == "" {
 				single := next == "" && pass == 0
@@ -182,11 +216,12 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 					return save()
 				}
 				previous = current
+				validators = pages
 				b.ETag = ""
 				break
 			}
 			next, tag = page.Next, ""
 		}
 	}
-	return errors.New("reply pages changed during scan")
+	return ErrReplyPagesChanged
 }

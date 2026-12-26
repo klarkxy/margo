@@ -2,6 +2,9 @@ package tray
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
 	"slices"
 	"strings"
 
@@ -125,19 +128,56 @@ func (a *App) editProvider(index int) {
 	a.models.provider = g
 }
 
-func (a *App) fetchModels(name string) {
+type catalogRead struct {
+	name, rev  string
+	generation uint64
+}
+
+func serviceDisconnected(err error) bool {
+	var n net.Error
+	return errors.Is(err, api.ErrNotRunning) || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &n)
+}
+
+// Model lists are fetched on demand. Repeat only an interrupted read once
+// after the service reconnects. Never repeat a probe or a credential write.
+func (a *App) recoverModelList() {
+	prev := a.models.retry
+	if prev == nil || !a.snap.Online || prev.generation == a.snap.generation {
+		return
+	}
+	a.models.retry = nil
+	if a.cfg.revision == prev.rev && a.providerMatches(prev.name) && !a.isBusy("provider.discover") {
+		a.loadModelList(prev.name, false)
+	}
+}
+
+func (a *App) fetchModels(name string) { a.loadModelList(name, true) }
+
+func (a *App) loadModelList(name string, manual bool) {
+	if a.isBusy("provider.discover") || !a.providerMatches(name) {
+		return
+	}
+	req := catalogRead{name: name, rev: a.cfg.revision, generation: a.snap.generation}
+	a.models.retry = nil
 	var list []llm.ProviderModel
-	rev := a.cfg.revision
 	a.query("provider.discover", func(ctx context.Context) error {
 		var err error
-		list, err = a.client.ProviderModels(ctx, name, true)
+		list, err = a.client.ProviderModels(ctx, name, manual)
 		return err
 	}, func(err error) {
-		if err != nil {
-			a.toastErr(err)
+		if req.rev != a.cfg.revision || !a.providerMatches(name) {
 			return
 		}
-		if rev != a.cfg.revision || !a.providerMatches(name) {
+		restarted := !a.snap.Online || req.generation != a.snap.generation
+		if manual && (serviceDisconnected(err) || restarted && err == nil) {
+			a.models.retry = &req
+			a.recoverModelList()
+		}
+		if restarted {
+			return
+		}
+		if err != nil {
+			a.toastErr(err)
 			return
 		}
 		if a.models.catalog == nil {
@@ -183,6 +223,7 @@ func (a *App) changeKey(name, secret string, remove bool) {
 func (a *App) testProvider() {
 	g := &a.models.provider
 	name, model, rev := g.name, strings.TrimSpace(g.model), g.rev
+	generation := a.snap.generation
 	if model == "" || !a.providerMatches(name) {
 		return
 	}
@@ -198,7 +239,7 @@ func (a *App) testProvider() {
 			a.toastErr(err)
 			return
 		}
-		if g.name == name && rev == a.cfg.revision {
+		if g.name == name && g.test && rev == a.cfg.revision && generation == a.snap.generation && a.snap.Online {
 			g.results, g.selected, g.testedModel = results, selected, model
 		}
 	})

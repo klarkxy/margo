@@ -2,13 +2,153 @@ package review
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
 )
+
+func largeCitedSurvey(common CommonPrompts) agent.Result {
+	survey := agent.Result{Text: "See a.go and b.go for the two call sites.", Messages: []llm.Message{{Role: "user", Parts: surveyInitialParts(common, "task")}}}
+	add := func(id, tool, args, content string) {
+		survey.Messages = append(survey.Messages,
+			llm.Message{Role: "assistant", Parts: []llm.Part{
+				{Kind: llm.PartReasoning, Reasoning: &llm.ReasoningBlock{Text: "same-endpoint only", Signature: "opaque"}},
+				{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: id, Name: tool, Args: json.RawMessage(args)}},
+			}},
+			llm.Message{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: id, Content: content}}}},
+		)
+	}
+	add("one", "read_file", `{"path":"a.go"}`, "a.go (lines 1-1 of 1)\n    1  first-source "+strings.Repeat("content ", 1500)+"\n")
+	add("two", "grep", `{"pattern":"noise"}`, strings.Repeat("noise ", 70_000))
+	add("three", "read_file", `{"path":"b.go"}`, "b.go (lines 1-1 of 1)\n    1  second-source\n")
+	survey.Messages = append(survey.Messages, llm.TextMessage("assistant", survey.Text))
+	return survey
+}
+
+func TestWarmCompactHandoffReusesOnlyCompleteHomeTurns(t *testing.T) {
+	opts := Options{Model: "home", ContextWindow: 256_000, surveyTaskText: "task"}
+	common := CommonPrompts{Repository: "repo", Change: "diff"}
+	survey := largeCitedSurvey(common)
+	history, full := directionHistory(opts, common, survey, 5, true)
+	if full {
+		t.Fatal("oversized transcript must be compacted")
+	}
+	home := opts.homeEndpoint()
+	warm := history(home)
+	if len(warm) != 4 || !reflect.DeepEqual(warm[:3], survey.Messages[:3]) || !warm[3].Parts[0].Cache {
+		t.Fatalf("expected a complete, byte-identical read turn and a cache-marked summary, length %d", len(warm))
+	}
+	tail := warm[3].Parts[0].Text
+	if !strings.Contains(tail, survey.Text) || strings.Contains(tail, "first-source") || strings.Contains(tail, "noise") || !strings.Contains(tail, "second-source") {
+		t.Fatal("cited evidence was duplicated, dropped, or polluted by raw search output")
+	}
+	if agent.EstimateMessagesTokens(warm) > handoffTargetMaxTokens {
+		t.Fatal("handoff exceeds budget")
+	}
+	cold, _ := directionHistory(opts, common, survey, 5, false)
+	for _, msgs := range [][]llm.Message{history(Endpoint{Name: "overflow", ContextWindow: home.ContextWindow}), cold(home)} {
+		if len(msgs) != 2 || len(msgs[1].Parts) != 1 || !strings.Contains(msgs[1].Parts[0].Text, "first-source") ||
+			!strings.Contains(msgs[1].Parts[0].Text, "second-source") || strings.Contains(msgs[1].Parts[0].Text, "same-endpoint only") {
+			t.Fatal("cold or overflow endpoint saw a raw turn or lost cited evidence")
+		}
+	}
+	if end, _ := cachedSurveyPrefix(survey.Messages, []citedExcerpt{{message: 2, tokens: 3000}}, 0); end != 0 {
+		t.Fatal("prefix retention must fit in the spare token budget")
+	}
+	survey.Messages[2].Parts[0].ToolResult.ToolUseID = "wrong"
+	if end, _ := cachedSurveyPrefix(survey.Messages, []citedExcerpt{{message: 2, tokens: 3000}}, 9000); end != 0 {
+		t.Fatal("unpaired tool results cannot cross the cut")
+	}
+}
+
+func TestCompactHandoffRetainsAffordableBaseRead(t *testing.T) {
+	summary := "Check api/types.go:105 against the base."
+	narrow := "base version of api/types.go (lines 105-105 of 1000)\n  105  narrow evidence\n"
+	wide := "base version of api/types.go (lines 1-1000 of 1000)\n    1  wide evidence " + strings.Repeat("data ", 14000) + "\n  105  narrow evidence\n 1000  last\n"
+	for _, reverse := range []bool{false, true} {
+		survey := agent.Result{Text: summary, Messages: []llm.Message{llm.TextMessage("user", "task")}}
+		add := func(id, name, args, output string) {
+			survey.Messages = append(survey.Messages,
+				llm.Message{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: id, Name: name, Args: json.RawMessage(args)}}}},
+				llm.Message{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: id, Content: output}}}})
+		}
+		direct := func() { add("a", "read_base_file", `{"path":"api/types.go","start_line":105,"end_line":105}`, narrow) }
+		if !reverse {
+			direct()
+		}
+		add("b", "read_files", `{"files":[{"path":"api/types.go","base":true}]}`, "=== [1/1] ===\n"+wide)
+		if reverse {
+			direct()
+		}
+		for _, window := range []int{32000, 256000} {
+			msgs := slimSurveyHistory(CommonPrompts{}, "task", survey, window, false)
+			text := msgs[1].Parts[0].Text
+			if strings.Count(text, "narrow evidence") != 1 || strings.Contains(text, "wide evidence") != (window == 256000) || !strings.Contains(text, "### api/types.go (base)") || agent.EstimateMessagesTokens(msgs) > window*45/100 {
+				t.Errorf("window=%d reverse=%v handoff: %.200s", window, reverse, text)
+			}
+		}
+	}
+}
+
+func TestCompactHandoffPreservesMixedBatchAndHeadEvidence(t *testing.T) {
+	raw := json.RawMessage(`{"files":[{"path":"api/types.go","base":true},{"path":"api/types.go"},{"path":"other/types.go"}]}`)
+	output := "=== [1/3] ===\nbase version of api/types.go (lines 1-1 of 1)\n    1  previous " + strings.Repeat("base ", 400) + "\n" +
+		"=== [2/3] ===\napi/types.go (lines 1-1 of 1)\n    1  current " + strings.Repeat("head ", 400) + "\n" +
+		"=== [3/3] ===\nother/types.go (lines 1-1 of 1)\n    1  unrelated\n"
+	summary := "Compare api/types.go:1 with its previous definition."
+	survey := agent.Result{Text: summary, Messages: []llm.Message{
+		llm.TextMessage("user", "task"),
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "batch", Name: "read_files", Args: raw}}}},
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "batch", Content: output}}}},
+		llm.TextMessage("assistant", summary),
+	}}
+	heads := agent.BatchHeadReadWindows(raw, output)
+	if len(heads) != 2 || heads[0].Base || heads[0].Path != "api/types.go" || strings.Contains(heads[0].Output, "previous") {
+		t.Fatalf("base exposed as head: %+v", heads)
+	}
+	full := slimSurveyHistory(CommonPrompts{}, "task", survey, 256000, false)
+	body := full[1].Parts[0].Text
+	if len(full) != 2 || !strings.Contains(body, "### api/types.go (base)") || !strings.Contains(body, "1  previous") || !strings.Contains(body, "1  current") || strings.Contains(body, "unrelated") {
+		t.Fatalf("mixed batch citation mismatch: %.160s", body)
+	}
+	small := slimSurveyHistory(CommonPrompts{}, "task", survey, 1800, false)
+	if body := small[1].Parts[0].Text; !strings.Contains(body, "1  current") || strings.Contains(body, "1  previous") {
+		t.Fatalf("base displaced head under tight budget: %.160s", body)
+	}
+	warm := slimSurveyHistory(CommonPrompts{}, "task", survey, 256000, true)
+	if len(warm) != 4 || !reflect.DeepEqual(warm[:3], survey.Messages[:3]) || warm[3].Parts[0].Text != summary {
+		t.Fatalf("cached mixed batch was not reused exactly once (%d messages)", len(warm))
+	}
+}
+
+func TestHandoffCitationRequiresAnIndependentFilename(t *testing.T) {
+	for _, tc := range []struct {
+		summary, path string
+		want          bool
+	}{
+		{"api/types.go:23", "other/types.go", false},
+		{"see \u0060types.go\u0060", "other/types.go", true},
+		{"compare ./types.go.", "types.go", true},
+		{"api/types.go and types.go:8", "other/types.go", true},
+		{"extra_types.go:42", "types.go", false},
+		{"types.go.orig", "types.go", false},
+		{"pkg/a.go", "pkg/a.go", true},
+		{"pkg/a.go.old", "pkg/a.go", false},
+		{"otherpkg/a.go:1", "pkg/a.go", false},
+		{"nested/pkg/a.go:1", "pkg/a.go", false},
+		{"nested/pkg/a.go:1 and ./pkg/a.go:2", "pkg/a.go", true},
+		{"called from pkg/a.go.", "pkg/a.go", true},
+	} {
+		if got := readPathCited(tc.summary, tc.path); got != tc.want {
+			t.Errorf("citation %q for %q = %v", tc.summary, tc.path, got)
+		}
+	}
+}
 
 func TestShouldSlimSurveyHistoryGating(t *testing.T) {
 	opts := Options{Model: "home-model", EndpointModel: "home"}
@@ -70,6 +210,42 @@ func TestIsPlannerCacheWarm(t *testing.T) {
 	}
 }
 
+func TestDirectionHistorySharedPerReviewAndWindow(t *testing.T) {
+	opts := Options{Model: "home", ContextWindow: 256_000, surveyTaskText: "task"}
+	survey := agent.Result{
+		Text: "facts",
+		Messages: []llm.Message{
+			llm.TextMessage("user", "shared prefix"),
+			llm.TextMessage("assistant", "raw history"),
+		},
+	}
+	historyFor, verbatim := directionHistory(opts, CommonPrompts{}, survey, 4, true)
+	if !verbatim || &historyFor(opts.homeEndpoint())[0] != &survey.Messages[0] {
+		t.Fatal("worker lost the warm prefix")
+	}
+	results := make([][]llm.Message, 12)
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Go(func() {
+			results[i] = historyFor(Endpoint{Name: "other", ContextWindow: 128_000})
+		})
+	}
+	wg.Wait()
+	for _, history := range results {
+		if len(history) != 2 || history[1].Parts[0].Text != "facts" || &history[0] != &results[0][0] {
+			t.Fatalf("overflow history was rebuilt or unsanitized: %+v", history)
+		}
+	}
+	other := historyFor(Endpoint{Name: "small", ContextWindow: 32_000})
+	if &other[0] == &results[0][0] {
+		t.Fatal("different windows must have independent budgets")
+	}
+	cold, verbatim := directionHistory(opts, CommonPrompts{}, survey, 4, false)
+	if verbatim || &cold(opts.homeEndpoint())[0] == &survey.Messages[0] {
+		t.Fatal("cold endpoint used raw history")
+	}
+}
+
 func TestSlimSurveyHistoryPreservesL0L2StripsNoiseAndKeepsCitedReads(t *testing.T) {
 	common := CommonPrompts{
 		System:     "L0 system",
@@ -114,7 +290,7 @@ func TestSlimSurveyHistoryPreservesL0L2StripsNoiseAndKeepsCitedReads(t *testing.
 		},
 	}
 
-	slim := slimSurveyHistory(common, "survey task", survey, 256_000)
+	slim := slimSurveyHistory(common, "survey task", survey, 256_000, false)
 	if len(slim) != 2 {
 		t.Fatalf("expected 2-message slimmed history, got %d", len(slim))
 	}

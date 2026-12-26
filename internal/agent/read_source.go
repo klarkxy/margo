@@ -26,14 +26,14 @@ type ReadWindow struct {
 }
 
 func sourceWindows(call *llm.ToolUse, text string) []ReadWindow {
-	var sections []HeadReadSection
+	var sections []ReadSection
 	switch call.Name {
 	case "read_file":
 		path, first, last, ok := HeadReadWindow(call.Args, text)
 		if !ok {
 			return nil
 		}
-		sections = []HeadReadSection{{Path: path, First: first, Last: last, Output: text}}
+		sections = []ReadSection{{Path: path, First: first, Last: last, Output: text}}
 	case "read_files":
 		sections = BatchHeadReadWindows(call.Args, text)
 	}

@@ -86,6 +86,7 @@ type liveWorkerRecord struct {
 	meta        LiveWorker
 	activeTools map[string]string // toolID -> toolName
 	entries     []LiveStreamEntry
+	tail        strings.Builder // append-only backing for the current text block
 	totalBytes  int
 	nextSeq     uint64
 	subs        map[uint64]chan LiveStreamPacket
@@ -122,6 +123,7 @@ func (r *liveWorkerRecord) broadcastLocked(pkt LiveStreamPacket) {
 func (r *liveWorkerRecord) trimLocked() {
 	for len(r.entries) > liveWorkerMaxEvents || (len(r.entries) > 1 && r.totalBytes > liveWorkerMaxBytes) {
 		removed := r.entries[0]
+		r.entries[0] = LiveStreamEntry{}
 		r.entries = r.entries[1:]
 		r.totalBytes -= len(removed.Text) + len(removed.ArgsSummary)
 		if r.totalBytes < 0 {
@@ -141,29 +143,8 @@ func clampUTF8Bytes(s string, maxBytes int) string {
 	return s[:cut]
 }
 
-func splitUTF8Chunks(s string, maxBytes int) []string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return []string{s}
-	}
-	var chunks []string
-	for len(s) > maxBytes {
-		cut := maxBytes
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		if cut == 0 {
-			_, cut = utf8.DecodeRuneInString(s)
-		}
-		chunks = append(chunks, s[:cut])
-		s = s[cut:]
-	}
-	if len(s) > 0 {
-		chunks = append(chunks, s)
-	}
-	return chunks
-}
-
 func (r *liveWorkerRecord) addEntryLocked(entry LiveStreamEntry) {
+	r.tail.Reset()
 	if len(entry.Text) > liveSingleEntryMaxBytes {
 		entry.Text = clampUTF8Bytes(entry.Text, liveSingleEntryMaxBytes-3) + "..."
 	}
@@ -173,22 +154,42 @@ func (r *liveWorkerRecord) addEntryLocked(entry LiveStreamEntry) {
 	r.entries = append(r.entries, entry)
 	r.totalBytes += len(entry.Text) + len(entry.ArgsSummary)
 	r.trimLocked()
-	e := entry
-	r.broadcastLocked(LiveStreamPacket{Op: "add", Entry: &e})
+	if len(r.subs) != 0 {
+		e := entry
+		r.broadcastLocked(LiveStreamPacket{Op: "add", Entry: &e})
+	}
 }
 
 func (r *liveWorkerRecord) appendDeltaLocked(kind string, turn int, delta string, at time.Time) {
-	if delta == "" {
-		return
-	}
-	for _, chunk := range splitUTF8Chunks(delta, liveDeltaBlockMaxBytes) {
+	large := len(delta) > liveWorkerMaxBytes
+	for len(delta) > 0 {
+		chunk := clampUTF8Bytes(delta, liveDeltaBlockMaxBytes)
+		if len(chunk) == 0 {
+			_, n := utf8.DecodeRuneInString(delta)
+			chunk = delta[:n]
+		}
+		delta = delta[len(chunk):]
+		if large {
+			// A retained tail must not keep an entire oversized event alive.
+			chunk = strings.Clone(chunk)
+		}
 		if n := len(r.entries); n > 0 {
 			last := &r.entries[n-1]
 			if last.Kind == kind && last.Turn == turn && len(last.Text)+len(chunk) <= liveDeltaBlockMaxBytes {
-				last.Text += chunk
+				// Published replay strings remain immutable as this builder
+				// grows. A new entry or a retry starts a fresh buffer.
+				if r.tail.Len() == 0 {
+					r.tail.Grow(liveDeltaBlockMaxBytes)
+					r.tail.WriteString(last.Text)
+				}
+				r.tail.WriteString(chunk)
+				last.Text = r.tail.String()
 				last.At = at
 				r.totalBytes += len(chunk)
 				r.trimLocked()
+				if len(r.subs) == 0 {
+					continue
+				}
 				e := LiveStreamEntry{
 					Seq:  last.Seq,
 					At:   at,
@@ -210,11 +211,13 @@ func (r *liveWorkerRecord) appendDeltaLocked(kind string, turn int, delta string
 }
 
 func (r *liveWorkerRecord) discardTurnStreamTailLocked(turn int) {
+	r.tail.Reset()
 	for len(r.entries) > 0 {
 		last := r.entries[len(r.entries)-1]
 		if last.Turn != turn || (last.Kind != "reasoning" && last.Kind != "text") {
 			break
 		}
+		r.entries[len(r.entries)-1] = LiveStreamEntry{}
 		r.entries = r.entries[:len(r.entries)-1]
 		r.totalBytes -= len(last.Text) + len(last.ArgsSummary)
 		if r.totalBytes < 0 {
@@ -427,7 +430,7 @@ func (h *LiveWorkerHandle) OnAgentEvent(ev agent.LiveEvent) {
 			IsError:     ev.IsError,
 			Text:        ev.Error,
 		})
-	case agent.LiveEventTurnDone:
+	case agent.LiveEventTurnDone, agent.LiveEventFailedUsage:
 		if ev.Usage != nil {
 			if rec.meta.Usage == nil {
 				u := *ev.Usage
@@ -437,6 +440,9 @@ func (h *LiveWorkerHandle) OnAgentEvent(ev agent.LiveEvent) {
 			}
 			metaChanged = true
 		}
+		if ev.Kind == agent.LiveEventFailedUsage {
+			break
+		}
 		rec.addEntryLocked(LiveStreamEntry{
 			At:   now,
 			Kind: "turn_done",
@@ -444,7 +450,7 @@ func (h *LiveWorkerHandle) OnAgentEvent(ev agent.LiveEvent) {
 			Text: ev.StopReason,
 		})
 	}
-	if metaChanged {
+	if metaChanged && len(rec.subs) > 0 {
 		snap := rec.snapshotLocked()
 		rec.broadcastLocked(LiveStreamPacket{Op: "worker", Worker: &snap})
 	}

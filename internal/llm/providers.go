@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -128,18 +129,35 @@ type ProviderModel struct {
 
 func ListProviderModels(ctx context.Context, provider Provider, refresh bool) ([]ProviderModel, error) {
 	if provider.Name == store.LocalMagpieProviderName {
-		models, _, err := listMagpieModels(ctx, provider, refresh)
+		entry, err := listMagpieModelsFor(ctx, provider, refresh, "")
 		if err != nil {
 			return nil, err
 		}
-		out := make([]ProviderModel, 0, len(models))
-		for _, model := range models {
+		out := make([]ProviderModel, 0, len(entry.models))
+		for _, model := range entry.models {
 			toolCall := model.ToolCall
 			out = append(out, ProviderModel{ID: model.ID, ContextWindow: model.ContextWindow, ToolCall: &toolCall})
 		}
 		return out, nil
 	}
-	return listRemoteProviderModels(ctx, provider)
+	mode := catalogList
+	if refresh {
+		mode = catalogRefresh
+	}
+	models, err := loadRemoteCatalog(ctx, provider, mode)
+	if err != nil {
+		return nil, err
+	}
+	// Only internal lookups can borrow the immutable catalog. Public
+	// callers may reorder it or change the optional tool support flag.
+	out := slices.Clone(models)
+	for i := range out {
+		if flag := out[i].ToolCall; flag != nil {
+			value := *flag
+			out[i].ToolCall = &value
+		}
+	}
+	return out, nil
 }
 
 var (
@@ -148,20 +166,29 @@ var (
 	remoteModelsCacheMu              sync.Mutex
 	remoteModelsCache                = map[string]remoteModelsCacheEntry{}
 	remoteModelsFly                  = map[string]*remoteModelsCall{}
-	remoteModelsCacheGen             uint64
 )
 
 type remoteModelsCacheEntry struct {
-	startedAt time.Time
 	fetchedAt time.Time
 	models    []ProviderModel
 	failed    bool
 }
 
+type catalogMode uint8
+
+const (
+	catalogList catalogMode = iota
+	catalogRefresh
+	catalogWindow
+)
+
 type remoteModelsCall struct {
-	done   chan struct{}
-	models []ProviderModel
-	err    error
+	mode    catalogMode
+	waiters int
+	cancel  context.CancelFunc
+	done    chan struct{}
+	models  []ProviderModel
+	err     error
 }
 
 const (
@@ -212,7 +239,6 @@ func remoteModelsCacheKey(provider Provider) string {
 
 func ResetRemoteModelsCacheForTest() {
 	remoteModelsCacheMu.Lock()
-	remoteModelsCacheGen++
 	remoteModelsCache = map[string]remoteModelsCacheEntry{}
 	remoteModelsFly = map[string]*remoteModelsCall{}
 	remoteModelsCacheMu.Unlock()
@@ -249,108 +275,136 @@ func LookupRemoteContextWindow(ctx context.Context, provider Provider, modelID s
 	if provider.Name == store.LocalMagpieProviderName || strings.TrimSpace(provider.BaseURL) == "" || modelID == "" {
 		return 0
 	}
-	cacheKey := remoteModelsCacheKey(provider)
-	now := time.Now()
+	// A lookup may join a longer catalog fetch started by the tray. Keep
+	// the shorter deadline even when this caller did not start the read.
+	ctx, cancel := context.WithTimeout(ctx, remoteContextWindowLookupTimeout)
+	defer cancel()
+	models, err := loadRemoteCatalog(ctx, provider, catalogWindow)
+	if err != nil {
+		return 0
+	}
+	return lookupModelContextWindow(models, modelID)
+}
+
+// Share only successful catalogs between model listing and best-effort
+// context sizing. A failed short lookup never hides a full listing error.
+// The caller may read the returned slice but must not mutate it.
+func loadRemoteCatalog(ctx context.Context, provider Provider, mode catalogMode) ([]ProviderModel, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	provider.APIKey = apiKey(provider)
+	if err := validateProviderCredentials(provider); err != nil {
+		return nil, err
+	}
+	if _, err := ValidateBaseURL(provider.BaseURL); err != nil {
+		return nil, fmt.Errorf("provider %q: %w", provider.Name, err)
+	}
+	key := remoteModelsCacheKey(provider)
 	remoteModelsCacheMu.Lock()
-	if entry, ok := remoteModelsCache[cacheKey]; ok {
-		ttl := remoteModelsCacheTTL
-		if entry.failed {
-			ttl = remoteModelsNegativeTTL
-		}
-		if now.Sub(entry.fetchedAt) <= ttl {
-			models := entry.models
-			failed := entry.failed
-			remoteModelsCacheMu.Unlock()
-			if failed {
-				return 0
+	if mode != catalogRefresh {
+		if entry, ok := remoteModelsCache[key]; ok {
+			age := time.Since(entry.fetchedAt)
+			if !entry.failed && age <= remoteModelsCacheTTL {
+				remoteModelsCacheMu.Unlock()
+				return entry.models, nil
 			}
-			return lookupModelContextWindow(models, modelID)
+			if entry.failed && mode == catalogWindow && age <= remoteModelsNegativeTTL {
+				remoteModelsCacheMu.Unlock()
+				return nil, nil
+			}
 		}
 	}
-	if call, ok := remoteModelsFly[cacheKey]; ok {
-		remoteModelsCacheMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return 0
-		case <-call.done:
-			if call.err != nil {
-				return 0
-			}
-			return lookupModelContextWindow(call.models, modelID)
-		}
+	call := remoteModelsFly[key]
+	// Full catalog reads get their own timeout. Refresh always supersedes
+	// an older flight, which can still complete for its original callers.
+	if call == nil || mode == catalogRefresh || mode == catalogList && call.mode == catalogWindow {
+		loadCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		call = &remoteModelsCall{done: make(chan struct{}), mode: mode, cancel: cancel}
+		remoteModelsFly[key] = call
+		go call.fetch(loadCtx, provider, key)
 	}
-	gen := remoteModelsCacheGen
-	startedAt := time.Now()
-	call := &remoteModelsCall{done: make(chan struct{})}
-	remoteModelsFly[cacheKey] = call
+	call.waiters++
 	remoteModelsCacheMu.Unlock()
-
-	go func() {
-		models, err := fetchRemoteProviderModels(context.WithoutCancel(ctx), provider, remoteContextWindowLookupTimeout)
-		fetchedAt := time.Now()
-		remoteModelsCacheMu.Lock()
-		if remoteModelsFly[cacheKey] == call {
-			delete(remoteModelsFly, cacheKey)
-		}
-		if remoteModelsCacheGen == gen {
-			existing, hasExisting := remoteModelsCache[cacheKey]
-			if !hasExisting || !existing.startedAt.After(startedAt) {
-				if err == nil {
-					remoteModelsCache[cacheKey] = remoteModelsCacheEntry{
-						startedAt: startedAt,
-						fetchedAt: fetchedAt,
-						models:    models,
-					}
-				} else if !hasExisting || existing.failed || fetchedAt.Sub(existing.fetchedAt) > remoteModelsCacheTTL {
-					remoteModelsCache[cacheKey] = remoteModelsCacheEntry{
-						startedAt: startedAt,
-						fetchedAt: fetchedAt,
-						failed:    true,
-					}
-				}
-			}
-		}
-		call.models = models
-		call.err = err
-		close(call.done)
-		remoteModelsCacheMu.Unlock()
-	}()
-
 	select {
 	case <-ctx.Done():
-		return 0
-	case <-call.done:
-		if call.err != nil {
-			return 0
+		remoteModelsCacheMu.Lock()
+		call.waiters--
+		// A best-effort lookup has its own short lifetime. Let it finish
+		// recording a negative result even if the caller's timer wins.
+		if call.waiters == 0 && call.mode != catalogWindow {
+			if remoteModelsFly[key] == call {
+				delete(remoteModelsFly, key)
+			}
+			call.cancel()
 		}
-		return lookupModelContextWindow(call.models, modelID)
+		remoteModelsCacheMu.Unlock()
+		return nil, ctx.Err()
+	case <-call.done:
+		return call.models, call.err
 	}
 }
 
-func listRemoteProviderModels(ctx context.Context, provider Provider) ([]ProviderModel, error) {
-	startedAt := time.Now()
+func (call *remoteModelsCall) fetch(ctx context.Context, provider Provider, key string) {
+	defer call.cancel()
+	if call.mode == catalogWindow {
+		call.models, call.err = fetchRemoteProviderModels(ctx, provider, remoteContextWindowLookupTimeout)
+	} else {
+		call.models, call.err = listRemoteProviderModels(ctx, provider)
+	}
 	remoteModelsCacheMu.Lock()
-	gen := remoteModelsCacheGen
+	if remoteModelsFly[key] == call {
+		delete(remoteModelsFly, key)
+		if call.err == nil || call.mode == catalogWindow {
+			remoteModelsCache[key] = remoteModelsCacheEntry{fetchedAt: time.Now(), models: call.models, failed: call.err != nil}
+		}
+	}
+	close(call.done)
 	remoteModelsCacheMu.Unlock()
-	out, err := fetchRemoteProviderModels(ctx, provider, listProviderModelsTimeout)
-	if err != nil {
+}
+
+func listRemoteProviderModels(ctx context.Context, provider Provider) ([]ProviderModel, error) {
+	return fetchRemoteProviderModels(ctx, provider, listProviderModelsTimeout)
+}
+
+// An HTTP 200 with a missing or null data field is not an empty catalog.
+// Never let an error envelope seed the successful model-list cache.
+func readModelCatalog[T any](ctx, child context.Context, resp *http.Response, provider Provider, timeout time.Duration) ([]T, error) {
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		received := time.Now()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, fmt.Errorf("list models: %w", newProviderHTTPError(resp.StatusCode, resp.Header, received, string(body), apiKey(provider)))
+	}
+	var payload struct {
+		Data  []T             `json:"data"`
+		Error json.RawMessage `json:"error"`
+	}
+	const maxModelsResponseBytes = 8 << 20
+	lr := &io.LimitedReader{R: resp.Body, N: maxModelsResponseBytes + 1}
+	dec := json.NewDecoder(lr)
+	if err := dec.Decode(&payload); err != nil {
+		if lr.N <= 0 {
+			return nil, fmt.Errorf("list models: response exceeded %d bytes limit", maxModelsResponseBytes)
+		}
+		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || child.Err() == context.DeadlineExceeded) {
+			return nil, &TransportError{Err: listModelsTimeoutError{timeout}}
+		}
+		if isTransientTransportError(err) || (ctx.Err() == nil && errors.Is(err, io.ErrUnexpectedEOF)) {
+			return nil, &TransportError{Err: err}
+		}
 		return nil, err
 	}
-	if strings.TrimSpace(provider.BaseURL) != "" {
-		cacheKey := remoteModelsCacheKey(provider)
-		remoteModelsCacheMu.Lock()
-		if remoteModelsCacheGen == gen {
-			if existing, ok := remoteModelsCache[cacheKey]; !ok || !existing.startedAt.After(startedAt) {
-				remoteModelsCache[cacheKey] = remoteModelsCacheEntry{
-					startedAt: startedAt,
-					fetchedAt: time.Now(),
-					models:    out,
-				}
-			}
-		}
-		remoteModelsCacheMu.Unlock()
+	// Only a single JSON document followed by whitespace is a catalog.
+	// Read to EOF within the same byte bound, including trailing bytes.
+	endErr := dec.Decode(new(json.RawMessage))
+	if lr.N <= 0 {
+		return nil, fmt.Errorf("list models: response exceeded %d bytes limit", maxModelsResponseBytes)
 	}
-	return out, nil
+	if endErr != io.EOF || payload.Data == nil || len(payload.Error) > 0 && string(payload.Error) != "null" {
+		return nil, errors.New("list models: invalid catalog response")
+	}
+	return payload.Data, nil
 }
 
 func fetchRemoteProviderModels(ctx context.Context, provider Provider, timeout time.Duration) ([]ProviderModel, error) {
@@ -386,35 +440,12 @@ func fetchRemoteProviderModels(ctx context.Context, provider Provider, timeout t
 		}
 		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		httpErr := &HTTPError{
-			StatusCode: resp.StatusCode,
-			Body:       SanitizeErrorBodyWithSecrets(string(body), apiKey(provider)),
-		}
-		setRetryAfter(httpErr, resp.Header, time.Now())
-		return nil, fmt.Errorf("list models: %w", httpErr)
-	}
-	var payload struct {
-		Data []rawProviderModel `json:"data"`
-	}
-	const maxModelsResponseBytes = 8 << 20
-	lr := &io.LimitedReader{R: resp.Body, N: maxModelsResponseBytes + 1}
-	if err := json.NewDecoder(lr).Decode(&payload); err != nil {
-		if lr.N <= 0 {
-			return nil, fmt.Errorf("list models: response exceeded %d bytes limit", maxModelsResponseBytes)
-		}
-		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || child.Err() == context.DeadlineExceeded) {
-			return nil, &TransportError{Err: listModelsTimeoutError{timeout}}
-		}
-		if isTransientTransportError(err) || (ctx.Err() == nil && errors.Is(err, io.ErrUnexpectedEOF)) {
-			return nil, &TransportError{Err: err}
-		}
+	models, err := readModelCatalog[rawProviderModel](ctx, child, resp, provider, timeout)
+	if err != nil {
 		return nil, err
 	}
-	out := make([]ProviderModel, len(payload.Data))
-	for i, item := range payload.Data {
+	out := make([]ProviderModel, len(models))
+	for i, item := range models {
 		out[i] = item.toProviderModel()
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -451,34 +482,12 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 	contextWindow := 0
 	var warnings []string
 	if provider.Name == "magpie" {
-		models, fromCache, err := listMagpieModels(ctx, provider, false)
-		if err == nil {
-			found := false
-			for _, item := range models {
-				if item.ID == modelID {
-					if protocol == "" {
-						protocol = nativeProtocol(modelID, item.NativeEndpoints)
-					}
-					contextWindow = item.ContextWindow
-					found = true
-					break
-				}
+		catalog, err := listMagpieModelsFor(ctx, provider, false, modelID)
+		if item, found := catalog.lookup(modelID); found {
+			if protocol == "" {
+				protocol = nativeProtocol(modelID, item.NativeEndpoints)
 			}
-			if !found && fromCache {
-				var fresh []MagpieModel
-				fresh, _, err = listMagpieModels(ctx, provider, true)
-				if err == nil {
-					for _, item := range fresh {
-						if item.ID == modelID {
-							if protocol == "" {
-								protocol = nativeProtocol(modelID, item.NativeEndpoints)
-							}
-							contextWindow = item.ContextWindow
-							break
-						}
-					}
-				}
-			}
+			contextWindow = item.ContextWindow
 		}
 		if err != nil {
 			if protocol == "" {

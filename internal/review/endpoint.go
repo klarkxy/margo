@@ -19,6 +19,20 @@ func missingModelEndpoint(err error) bool {
 	return errors.As(err, &e) && e.StatusCode == http.StatusNotFound
 }
 
+// A generic review can recover from an unusable plan. It cannot fix an
+// endpoint rejection or a rate limit that survived the stream retry policy.
+func endpointBlocksFallback(err error) bool {
+	var e *llm.HTTPError
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch e.StatusCode {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusNotFound, http.StatusTooManyRequests:
+		return true
+	}
+	return false
+}
+
 type Endpoint struct {
 	Name          string
 	Client        agent.Streamer
@@ -31,6 +45,40 @@ type Endpoint struct {
 type EndpointError struct {
 	Endpoint string
 	Err      error
+}
+
+func (report *AgentReport) fail(err error) {
+	report.Failed = true
+	report.Stats.Failed = true
+	report.Error = llm.SanitizeErrorText(err.Error())
+	if errors.Is(err, ErrReviewTimeout) && report.Stats.StopReason == agent.StopReasonNone {
+		report.Stats.StopReason = agent.StopReasonDeadline
+	}
+	var e *llm.HTTPError
+	if errors.As(err, &e) && (e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusTooManyRequests || e.IsQuotaExhausted()) {
+		report.limit = e
+	}
+}
+
+// EndpointLimits preserves explicit provider limits even when a worker's
+// error was omitted from the retryable causes or the review still succeeded.
+// An error string alone is not a signal.
+func (r Result) EndpointLimits() map[string]error {
+	var limits map[string]error
+	for _, report := range r.Agents {
+		if report.limit == nil {
+			continue
+		}
+		name := report.Model
+		if name == "" {
+			name = r.Model
+		}
+		if limits == nil {
+			limits = make(map[string]error)
+		}
+		limits[name] = errors.Join(limits[name], report.limit)
+	}
+	return limits
 }
 
 func (e *EndpointError) Error() string { return e.Err.Error() }
@@ -54,6 +102,12 @@ func hasNestedEndpointOrJoin(e error) bool {
 }
 
 func EndpointFailures(err error, home string) map[string]error {
+	return EndpointFailuresWithLimits(err, home, nil)
+}
+
+// EndpointFailuresWithLimits groups all causes before touching a breaker.
+// The same rejection may appear in both a worker report and the final error.
+func EndpointFailuresWithLimits(err error, home string, limits map[string]error) map[string]error {
 	out := map[string]error{}
 	add := func(ep string, cause error) {
 		if cause == nil {
@@ -86,6 +140,9 @@ func EndpointFailures(err error, home string) map[string]error {
 		}
 	}
 	walk(err)
+	for name, limit := range limits {
+		add(name, limit)
+	}
 	return out
 }
 

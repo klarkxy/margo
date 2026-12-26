@@ -29,35 +29,85 @@ type cacheFlight[T any] struct {
 }
 
 type fileReadCache struct {
-	mu           sync.RWMutex
-	head         map[string]cachedHeadFile
-	base         map[string]string
-	headInflight map[string]*cacheFlight[cachedHeadFile]
-	preloading   map[string]chan struct{}
-	baseInflight map[string]*cacheFlight[string]
-	goMods       map[string]*goModFile
-	cargoLocks   map[string]*cargoLockFile
-	pkgLocks     map[string]*parsedPackageLock
-	pnpmLocks    map[string]*parsedPnpmLock
-	pkgJSONs     map[string]*parsedPackageJSON
-	goEnvs       map[string]map[string]string
-	vendorDirs   map[string]bool
+	mu             sync.RWMutex
+	search         searchCache
+	lineIndex      map[lineIndexKey]indexedText
+	lineIndexBytes int
+	head           map[string]cachedHeadFile
+	base           map[string]string
+	headInflight   map[string]*cacheFlight[cachedHeadFile]
+	headPreloading map[string]chan struct{}
+	preloading     map[string]chan struct{}
+	baseInflight   map[string]*cacheFlight[string]
+	goMods         map[string]*goModFile
+	cargoLocks     map[string]*cargoLockFile
+	pkgLocks       map[string]*parsedPackageLock
+	pnpmLocks      map[string]*parsedPnpmLock
+	pkgJSONs       map[string]*parsedPackageJSON
+	goEnvs         map[string]map[string]string
+	vendorDirs     map[string]bool
+}
+
+type lineIndexKey struct {
+	path string
+	base bool
+}
+
+type indexedText struct {
+	text  string
+	lines []string
+}
+
+const maxLineIndexBytes = 4 << 20
+
+// Reuse immutable line views only after a normal authorized read. The text
+// is already owned by the file cache. Include the text in the comparison so
+// rebinding or replacing a blob never serves lines from a different version.
+func (c *fileReadCache) sourceLines(path string, base bool, text string) []string {
+	if c == nil || len(text) < 1024 {
+		return splitLines(text)
+	}
+	key := lineIndexKey{path, base}
+	c.mu.RLock()
+	entry, ok := c.lineIndex[key]
+	c.mu.RUnlock()
+	if ok && entry.text == text {
+		return entry.lines
+	}
+	lines := splitLines(text)
+	// Each string header needs at most 16 bytes. Include the map entry
+	// and key, but not a second copy of the underlying text.
+	cost := len(path) + 96 + 16*cap(lines)
+	if cost <= maxLineIndexBytes {
+		c.mu.Lock()
+		if _, exists := c.lineIndex[key]; !exists && cost+c.lineIndexBytes <= maxLineIndexBytes {
+			if c.lineIndex == nil {
+				c.lineIndex = make(map[lineIndexKey]indexedText)
+			}
+			c.lineIndex[key] = indexedText{text, lines}
+			c.lineIndexBytes += cost
+		}
+		c.mu.Unlock()
+	}
+	return lines
 }
 
 func newFileReadCache() *fileReadCache {
 	return &fileReadCache{
-		head:         map[string]cachedHeadFile{},
-		base:         map[string]string{},
-		headInflight: map[string]*cacheFlight[cachedHeadFile]{},
-		preloading:   map[string]chan struct{}{},
-		baseInflight: map[string]*cacheFlight[string]{},
-		goMods:       map[string]*goModFile{},
-		cargoLocks:   map[string]*cargoLockFile{},
-		pkgLocks:     map[string]*parsedPackageLock{},
-		pnpmLocks:    map[string]*parsedPnpmLock{},
-		pkgJSONs:     map[string]*parsedPackageJSON{},
-		goEnvs:       map[string]map[string]string{},
-		vendorDirs:   map[string]bool{},
+		search:         newSearchCache(),
+		head:           map[string]cachedHeadFile{},
+		base:           map[string]string{},
+		headInflight:   map[string]*cacheFlight[cachedHeadFile]{},
+		headPreloading: map[string]chan struct{}{},
+		preloading:     map[string]chan struct{}{},
+		baseInflight:   map[string]*cacheFlight[string]{},
+		goMods:         map[string]*goModFile{},
+		cargoLocks:     map[string]*cargoLockFile{},
+		pkgLocks:       map[string]*parsedPackageLock{},
+		pnpmLocks:      map[string]*parsedPnpmLock{},
+		pkgJSONs:       map[string]*parsedPackageJSON{},
+		goEnvs:         map[string]map[string]string{},
+		vendorDirs:     map[string]bool{},
 	}
 }
 
@@ -228,7 +278,7 @@ func (c *fileReadCache) loadHead(ctx context.Context, rel string, loader func(co
 		readlimit.Record(ctx, false)
 		return loader(ctx)
 	}
-	return loadFlight(ctx, &c.mu, c.head, c.headInflight, nil, rel, loader)
+	return loadFlight(ctx, &c.mu, c.head, c.headInflight, c.headPreloading, rel, loader)
 }
 
 func (c *fileReadCache) loadBase(ctx context.Context, rel string, loader func(context.Context) (string, error)) (string, error) {
@@ -247,6 +297,21 @@ func loadFlight[T any](
 	preloading map[string]chan struct{},
 	key string,
 	loader func(context.Context) (T, error),
+) (T, error) {
+	return loadFlightIf(ctx, mu, entries, inflight, preloading, key, loader, nil)
+}
+
+// admit runs under mu after a successful load. A rejected value is still
+// delivered to current waiters, but won't be retained for the next request.
+func loadFlightIf[K comparable, T any](
+	ctx context.Context,
+	mu *sync.RWMutex,
+	entries map[K]T,
+	inflight map[K]*cacheFlight[T],
+	preloading map[K]chan struct{},
+	key K,
+	loader func(context.Context) (T, error),
+	admit func(T) bool,
 ) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
@@ -325,7 +390,7 @@ func loadFlight[T any](
 				mu.Lock()
 				flight.val = val
 				flight.err = err
-				if err == nil && !flight.canceled {
+				if err == nil && !flight.canceled && (admit == nil || admit(val)) {
 					entries[key] = val
 				}
 				if inflight[key] == flight {
@@ -366,22 +431,26 @@ func (c *fileReadCache) reserveBase(paths []string) ([]string, func()) {
 	if c == nil {
 		return paths, func() {}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	return reserveMisses(&c.mu, c.base, c.baseInflight, c.preloading, paths)
+}
+
+func reserveMisses[T any](mu *sync.RWMutex, entries map[string]T, inflight map[string]*cacheFlight[T], pending map[string]chan struct{}, paths []string) ([]string, func()) {
+	mu.Lock()
+	defer mu.Unlock()
 	done := make(chan struct{})
 	var owned []string
 	for _, path := range paths {
-		if _, ok := c.base[path]; ok || c.baseInflight[path] != nil || c.preloading[path] != nil {
+		if _, ok := entries[path]; ok || inflight[path] != nil || pending[path] != nil {
 			continue
 		}
 		owned = append(owned, path)
-		c.preloading[path] = done
+		pending[path] = done
 	}
 	return owned, func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
+		mu.Lock()
+		defer mu.Unlock()
 		for _, path := range owned {
-			delete(c.preloading, path)
+			delete(pending, path)
 		}
 		close(done)
 	}

@@ -570,7 +570,7 @@ type filterDiffCoverage struct {
 
 func (c *filterDiffCoverage) hasFullDiffFor(f finding.Finding) bool {
 	if c == nil {
-		return true
+		return false
 	}
 	norm := normalizeEvidencePath(f.Path)
 	if norm == "" {
@@ -590,7 +590,7 @@ func applyConservativeFilterDecisionWithContext(
 	report := ConservativeFilterReport{
 		Enabled: true,
 	}
-	diffIdx := buildDiffEvidenceIndex(input)
+	var diffIdx *diffEvidenceIndex
 	requestedRemove := make(map[string]bool, len(decision.CommentIDs))
 	for _, id := range decision.CommentIDs {
 		if trimmed := strings.TrimSpace(id); trimmed != "" {
@@ -636,9 +636,15 @@ func applyConservativeFilterDecisionWithContext(
 		// Step 2: Downgrade bug/security -> investigate (non-destructive; no-op if already investigate).
 		if f.Kind != finding.KindInvestigate && requestedDowngrade[f.ID] && !requestedRemove[f.ID] && hasEntry {
 			if isDowngradeGround(ground) && reasoning != "" {
-				if ground == GroundPreExistingUntouched && input != nil && (input.Diff != nil || input.Anchor != nil) && findingTouchesDiffHunk(f, input, diffIdx) {
-					kept = append(kept, f)
-					continue
+				if ground == GroundPreExistingUntouched && input != nil && (input.Diff != nil || input.Anchor != nil) {
+					if diffIdx == nil {
+						idx := buildDiffEvidenceIndex(input)
+						diffIdx = &idx
+					}
+					if findingTouchesDiffHunk(f, input, *diffIdx) {
+						kept = append(kept, f)
+						continue
+					}
 				}
 				if ground == GroundUnverifiedDependencyOrAsset && externalDepActionBlocked(f, ground, entry, evidence) {
 					kept = append(kept, f)
@@ -669,16 +675,10 @@ func applyConservativeFilterDecisionWithContext(
 			kept = append(kept, f)
 			continue
 		}
-		// Deterministic Ground-A guard when L2 omitted the full diff: refuse
-		// Ground A removal if the filter did not receive the complete diff for
-		// this finding's file, or if the file/hunk is actually present in input.Diff
-		// without complete excerpt coverage.
-		if ground == GroundAbsentFromDiff && !fullInL2 {
-			norm := normalizeEvidencePath(f.Path)
-			if !coverage.hasFullDiffFor(f) || (input != nil && input.Diff != nil && diffIdx.inDiff[norm] && diffIdx.overlapsHunk(norm, f.StartLine, f.EndLine) && !coverage.hasFullDiffFor(f)) {
-				kept = append(kept, f)
-				continue
-			}
+		// Missing text only proves absence when the complete file diff was shown.
+		if ground == GroundAbsentFromDiff && !fullInL2 && !coverage.hasFullDiffFor(f) {
+			kept = append(kept, f)
+			continue
 		}
 		// Hard repo-internal guard for Ground C: forbid removing a finding as
 		// external-dependency/binary speculation when its triggering path and
@@ -707,14 +707,14 @@ func BuildConservativeFilterTask(findings []finding.Finding, evidence *EvidenceV
 // L2 omitted the full diff (!fullInL2), embeds numbered diffs for the files
 // referenced by candidate findings so Ground A/B checks have the subject diff.
 func BuildConservativeFilterTaskWithDiff(findings []finding.Finding, evidence *EvidenceVerificationReport, input *source.ReviewInput, fullInL2 bool, language string) string {
-	task, _ := buildConservativeFilterTaskWithCoverage(findings, evidence, input, fullInL2, language)
+	task, _ := buildConservativeFilterTaskWithCoverage(findings, evidence, input, CommonPrompts{FullDiff: fullInL2}, language)
 	return task
 }
 
-func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidence *EvidenceVerificationReport, input *source.ReviewInput, fullInL2 bool, language string) (string, *filterDiffCoverage) {
+func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidence *EvidenceVerificationReport, input *source.ReviewInput, common CommonPrompts, language string) (string, *filterDiffCoverage) {
 	var b strings.Builder
 	b.WriteString("# Next task: conservative secondary verification filter\n\n")
-	b.WriteString("You are reviewing deduplicated findings (`bug`, `security`, and `investigate`) before publication.\n\n")
+	b.WriteString("You are reviewing deduplicated findings (`bug`, `security`, and `investigate`) before publication. Use only the evidence in this message and the visible diff. Tools are disabled. If a fact is missing, keep the finding unless one of the rules below applies.\n\n")
 	b.WriteString("## Asymmetric loss rule\n\n")
 	b.WriteString("Dropping a real bug is far worse than keeping a borderline finding. Your default decision for every finding is KEEP. Remove a finding ONLY when you can prove beyond reasonable doubt that it meets one of the three exhaustive removal grounds below.\n\n")
 	b.WriteString("## Step 1: Protected-subject removal veto (apply BEFORE checking removal)\n\n")
@@ -740,12 +740,16 @@ func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidenc
 	b.WriteString("- `downgrade_pre_existing_untouched`: the finding complains solely about a pre-existing issue in code untouched by the diff (not introduced, exposed, or regressed by the diff).\n")
 	b.WriteString("Do NOT remove or downgrade a finding for low impact, style, or assumed intent, and never remove or downgrade verified repo-internal bugs.\n\n")
 	var cov *filterDiffCoverage
-	if !fullInL2 {
+	if !common.FullDiff {
 		var excerpt string
-		excerpt, cov = renderCandidateSubjectDiff(findings, input, fullDiffCap)
+		budget := fullDiffCap
+		if common.DiffBudget > 0 {
+			budget = min(budget, common.DiffBudget)
+		}
+		excerpt, cov = renderCandidateSubjectDiff(findings, input, common.FoldedFiles, budget)
 		if excerpt != "" {
 			b.WriteString("## Subject diff for candidate findings (partial excerpt)\n\n")
-			b.WriteString("Note: Because the full PR diff was omitted from L2, only the candidate-file excerpts shown below are included. Do NOT use `ground_a_absent_from_diff` for any file whose diff is omitted or truncated below.\n\n")
+			b.WriteString("Use these excerpts together with the visible diff above. Do NOT use `ground_a_absent_from_diff` for any file whose diff is omitted or truncated.\n\n")
 			b.WriteString(excerpt)
 			b.WriteString("\n\n")
 		} else {
@@ -788,13 +792,21 @@ func trimDiffFileToBudget(f *diff.File, targetLines map[int]bool, budget int) (s
 	if f == nil || budget <= 0 {
 		return "", false
 	}
-	full := diff.Numbered([]*diff.File{f})
-	if len(full) <= budget {
-		return full, false
+	offsets := f.NumberedOffsets()
+	if size := offsets[len(offsets)-1]; size <= budget {
+		var out strings.Builder
+		out.Grow(size)
+		diff.AppendNumberedFile(&out, f, nil)
+		return out.String(), false
+	}
+	const marker = "\n[file diff truncated to fit filter budget]"
+	remaining := budget - len(marker) - offsets[0]
+	if remaining <= 0 || len(offsets) == 1 {
+		return "", true
 	}
 	// Prioritize hunks overlapping candidate findings' lines, then fit remaining hunks.
-	var primary, secondary []*diff.Hunk
-	for _, h := range f.Hunks {
+	var primary, secondary []int
+	for i, h := range f.Hunks {
 		if h == nil {
 			continue
 		}
@@ -806,30 +818,31 @@ func trimDiffFileToBudget(f *diff.File, targetLines map[int]bool, budget int) (s
 			}
 		}
 		if overlaps {
-			primary = append(primary, h)
+			primary = append(primary, i)
 		} else {
-			secondary = append(secondary, h)
+			secondary = append(secondary, i)
 		}
 	}
 	ordered := append(primary, secondary...)
-	var kept []*diff.Hunk
-	for _, h := range ordered {
-		trial := *f
-		trial.Hunks = append(append([]*diff.Hunk(nil), kept...), h)
-		rendered := diff.Numbered([]*diff.File{&trial})
-		if len(rendered) <= budget {
-			kept = append(kept, h)
+	selected := ordered[:0]
+	for _, i := range ordered {
+		size := offsets[i+1] - offsets[i]
+		if size <= remaining {
+			selected = append(selected, i)
+			remaining -= size
 		}
 	}
-	if len(kept) == 0 {
+	if len(selected) == 0 {
 		return "", true
 	}
-	trial := *f
-	trial.Hunks = kept
-	return diff.Numbered([]*diff.File{&trial}) + "\n[file diff truncated to fit filter budget]", true
+	var out strings.Builder
+	out.Grow(budget - remaining)
+	diff.AppendNumberedFile(&out, f, selected)
+	out.WriteString(marker)
+	return out.String(), true
 }
 
-func renderCandidateSubjectDiff(findings []finding.Finding, input *source.ReviewInput, budget int) (string, *filterDiffCoverage) {
+func renderCandidateSubjectDiff(findings []finding.Finding, input *source.ReviewInput, folded map[string]bool, budget int) (string, *filterDiffCoverage) {
 	cov := &filterDiffCoverage{
 		fullCovered: map[string]bool{},
 		truncated:   map[string]bool{},
@@ -866,6 +879,12 @@ func renderCandidateSubjectDiff(findings []finding.Finding, input *source.Review
 	var selected []*diff.File
 	for _, f := range input.Diff.Reviewed() {
 		if f != nil && wanted[normalizeEvidencePath(f.Path)] {
+			// When L2 is partially folded the remaining files are already
+			// present verbatim. Keep the excerpt budget for missing hunks.
+			if len(folded) > 0 && !folded[f.Path] {
+				cov.fullCovered[normalizeEvidencePath(f.Path)] = true
+				continue
+			}
 			selected = append(selected, f)
 		}
 	}
@@ -902,8 +921,9 @@ func renderCandidateSubjectDiff(findings []finding.Finding, input *source.Review
 			cov.fullCovered[norm] = true
 		}
 	}
-	if omittedAny && out.Len() > 0 {
-		out.WriteString("\n[some candidate diffs were truncated or omitted due to size limit]")
+	const omitted = "\n[some candidate diffs were truncated or omitted due to size limit]"
+	if omittedAny && out.Len() > 0 && out.Len()+len(omitted) <= budget {
+		out.WriteString(omitted)
 	}
 	return strings.TrimSpace(out.String()), cov
 }
@@ -951,11 +971,7 @@ func runConservativeFilter(
 		Kind: "filter",
 	})
 	failOpen := func(err error) ([]finding.Finding, ConservativeFilterReport, *AgentReport, error) {
-		msg := llm.SanitizeErrorText(err.Error())
-		report.Failed = true
-		report.Stats.Failed = true
-		markTimeoutStop(&report, err)
-		report.Error = msg
+		report.fail(err)
 		var retErr error
 		if isCancelOrTimeoutError(ctx, err) {
 			retErr = err
@@ -964,7 +980,7 @@ func runConservativeFilter(
 			Enabled:        true,
 			EvaluatedCount: eligibleCount,
 			KeptCount:      len(findings),
-			Error:          msg,
+			Error:          report.Error,
 		}, &report, retErr
 	}
 
@@ -998,7 +1014,7 @@ func runConservativeFilter(
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
 	}
-	task, cov := buildConservativeFilterTaskWithCoverage(findings, evidence, opts.Input, common.FullDiff, opts.Language)
+	task, cov := buildConservativeFilterTaskWithCoverage(findings, evidence, opts.Input, common, opts.Language)
 	activeStart := time.Now()
 	res, err := runAgent(ctx, slot.Client, cfg, initialParts(common, task))
 	obs.RecordTiming(activeStart, time.Now())

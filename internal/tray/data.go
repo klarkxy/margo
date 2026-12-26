@@ -22,9 +22,10 @@ const (
 
 // Snapshot is one immutable read of the service. Views never mutate it.
 type Snapshot struct {
-	Online    bool
-	Err       error // why the service is unreachable, when offline
-	FetchedAt time.Time
+	generation uint64 // advances on reconnect, including between hidden frames
+	Online     bool
+	Err        error // why the service is unreachable, when offline
+	FetchedAt  time.Time
 
 	Status api.Status
 
@@ -139,6 +140,10 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 		return nil, err
 	}
 	next.Online, next.Err = true, nil
+	if !prev.Online {
+		next.generation++
+		reload = reloadFlags{config: true, inventory: true, auth: true, providers: true, metrics: true}
+	}
 	next.Status = status
 
 	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
@@ -277,8 +282,15 @@ func (a *App) publish(s *Snapshot) {
 			next = &copy
 		}
 		previousAccount := a.identity()
+		if next.generation != a.snap.generation || next.Config.Revision != a.snap.Config.Revision {
+			a.models.catalog = nil
+			a.models.provider.results = nil
+			a.models.provider.selected = ""
+			a.models.provider.testedModel = ""
+		}
 		a.snap = next
 		a.cfg.sync(next)
+		a.recoverModelList()
 		if login := a.identity(); previousAccount != login {
 			a.prs.history = historyPage{account: login}
 			a.prs.dialog = reviewDialog{}

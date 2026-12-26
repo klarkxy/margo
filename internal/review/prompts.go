@@ -105,20 +105,28 @@ func renderBudgetedDiff(files []*diff.File, budget int) (diffText string, totalB
 	if budget <= 0 {
 		budget = fullDiffCap
 	}
-	parts := make([]string, len(files))
+	sizes := make([]int, len(files))
+	totalBytes = len(files) - 1 // one newline between numbered files
 	for i, f := range files {
-		parts[i] = diff.NumberedFile(f, nil)
-		totalBytes += len(parts[i]) + 1
+		sizes[i] = f.NumberedSize()
+		totalBytes += sizes[i]
 	}
-	totalBytes-- // matches diff.Numbered trailing newline trim
+	currentBytes := totalBytes
+	var stubs []string
 	joinParts := func() string {
 		var b strings.Builder
-		b.Grow(totalBytes + 1)
-		for _, p := range parts {
-			b.WriteString(p)
-			b.WriteByte('\n')
+		b.Grow(currentBytes)
+		for i, f := range files {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			if stubs != nil && stubs[i] != "" {
+				b.WriteString(stubs[i])
+			} else {
+				diff.AppendNumberedFile(&b, f, nil)
+			}
 		}
-		return strings.TrimSuffix(b.String(), "\n")
+		return b.String()
 	}
 	if totalBytes <= budget {
 		return joinParts(), totalBytes, nil
@@ -134,8 +142,8 @@ func renderBudgetedDiff(files []*diff.File, budget int) (diffText string, totalB
 	candidates := make([]foldCandidate, 0, len(files))
 	for i, f := range files {
 		stub := fmt.Sprintf("=== %s (%s, +%d -%d) ===\n[large diff omitted (+%d -%d lines, %d bytes); use read_diff]\n",
-			f.Path, f.DisplayStatus(), f.Added, f.Deleted, f.Added, f.Deleted, len(parts[i]))
-		savings := len(parts[i]) - len(stub)
+			f.Path, f.DisplayStatus(), f.Added, f.Deleted, f.Added, f.Deleted, sizes[i])
+		savings := sizes[i] - len(stub)
 		if savings <= 0 {
 			continue
 		}
@@ -157,13 +165,13 @@ func renderBudgetedDiff(files []*diff.File, budget int) (diffText string, totalB
 		return candidates[i].path < candidates[j].path
 	})
 
-	currentBytes := totalBytes
+	stubs = make([]string, len(files))
 	folded = map[string]bool{}
 	for _, c := range candidates {
 		if currentBytes <= budget {
 			break
 		}
-		parts[c.idx] = c.stub
+		stubs[c.idx] = c.stub
 		currentBytes -= c.savings
 		folded[c.path] = true
 	}
@@ -246,14 +254,18 @@ func BuildCommonWithBudget(input *source.ReviewInput, language string, contextWi
 	} else if input.Since != "" {
 		description = "Incremental review: the diff below covers only the commits pushed since Margo's last published review of this pull request. The file list covers the whole pull request."
 	}
-	if meta := renderRevisionContext(input); meta != "" {
-		description += "\n\n" + meta
+	// A push or rebase can update the SHAs without changing the PR body
+	// or the patch. Keep this volatile metadata after the shared diff.
+	revision := renderRevisionContext(input)
+	if revision != "" {
+		revision = "\n\n## " + revision
 	}
 	change := render(template("context-change.md"), map[string]string{
 		"CHANGE_DESCRIPTION": description,
 		"PULL_REQUEST":       renderPullRequest(input.PR),
 		"MANIFEST":           manifest(manifestSet),
 		"DIFF":               diffText,
+		"REVISION":           revision,
 		"KNOWN_FINDINGS":     renderKnownFindings(input.Known),
 	})
 	return CommonPrompts{
