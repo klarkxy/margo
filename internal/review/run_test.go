@@ -1040,7 +1040,9 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 		finding.RecheckUnclear, finding.RecheckUnclear, finding.RecheckUnclear, finding.RecheckUnclear,
 		finding.RecheckRebutted,
 	}
-	if len(result.Rechecks) != len(want) || len(result.Failures) != 0 {
+	// The final batch omits both IDs from the rejected attempts. Preserve
+	// every other decision, but do not record those omissions as completed.
+	if len(result.Rechecks) != len(want) || len(result.Failures) != 1 || result.Failures[0].Agent != "recheck" {
 		t.Fatalf("rechecks %#v, failures %#v", result.Rechecks, result.Failures)
 	}
 	if len(result.Agents) != 1 || result.Agents[0].Stats.FormatRetries != 2 {
@@ -1050,6 +1052,10 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 		got := result.Rechecks[i]
 		if got.ID != input.Prior[i].Finding.ID || got.Status != status || got.Severity != finding.SeverityError {
 			t.Errorf("recheck %d: got %#v, want status %q", i, got, status)
+		}
+		omitted := got.ID == "no-note" || got.ID == "no-evidence"
+		if got.ExecutionFailed != omitted {
+			t.Errorf("recheck %s: execution_failed=%v, omitted=%v", got.ID, got.ExecutionFailed, omitted)
 		}
 	}
 	if note := result.Rechecks[0].Note; !strings.Contains(note, "caller.go:12") {
@@ -1595,7 +1601,8 @@ func TestRecheckBudgetBeforeRefresh(t *testing.T) {
 		t.Error("unexpected refresh after budget expired")
 		return input.Prior, nil
 	}})
-	if err != nil || !res.TimedOut || len(res.Rechecks) != 0 {
-		t.Fatalf("partial result: timedOut=%v rechecks=%v err=%v", res.TimedOut, res.Rechecks, err)
+	if err != nil || !res.TimedOut || len(res.Rechecks) != 0 || res.Coverage.RunFailure == nil ||
+		res.Coverage.RunFailure.Classification != store.FailureTimeout || !(store.Draft{Coverage: res.Coverage}).BlocksAutoPost() {
+		t.Fatalf("partial result: timedOut=%v rechecks=%v coverage=%+v err=%v", res.TimedOut, res.Rechecks, res.Coverage, err)
 	}
 }

@@ -141,6 +141,7 @@ type PostResult struct {
 	Warnings        []string `json:"warnings,omitempty"`
 	Reconciled      bool     `json:"reconciled,omitempty"`
 	ReviewAttempted bool     `json:"-"`
+	DraftIncomplete bool     `json:"-"`
 }
 
 var ErrRefused = errors.New("refused")
@@ -1565,7 +1566,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	// Recheck new automatic posts on the claimed copy. Startup reconciliation
 	// must still be able to recover a receipt for an existing, pinned intent.
 	if d.SkipDraft && intentID == "" && draft.BlocksAutoPost() {
-		return PostResult{}, ErrAutoPostSkipped
+		return PostResult{DraftIncomplete: true}, ErrAutoPostSkipped
 	}
 	if d.CanWriteReview != nil {
 		if err := d.CanWriteReview(draft.Owner, draft.Repo); err != nil {
@@ -1665,7 +1666,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 		resolutionCommentIDs = make(map[string]int64)
 		for _, recheck := range draft.Rechecks {
-			if _, requested := draft.ReplyRequests[recheck.ID]; requested {
+			if _, requested := draft.ReplyRequests[recheck.ID]; requested || recheck.ExecutionFailed {
 				continue
 			}
 			if commentID := commentIDs[recheck.ID]; recheck.Status == finding.RecheckResolved && commentID > 0 {
@@ -1998,7 +1999,7 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 	}
 	for _, recheck := range draft.Rechecks {
 		commentID := pending[recheck.ID]
-		if recheck.Status != finding.RecheckResolved || commentID == 0 {
+		if recheck.ExecutionFailed || recheck.Status != finding.RecheckResolved || commentID == 0 {
 			continue
 		}
 		body := sink.ResolvedReply(draft.Language, recheck.ID, draft.HeadSHA, recheck.Note)

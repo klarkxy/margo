@@ -41,7 +41,7 @@ Start with one repository and local drafts. In **Repositories**, include that re
 | --- | --- |
 | Manual request from the tray or `margo pr` | Any resulting draft stays local until you explicitly post it, even if auto-post is enabled. |
 | Background watch, auto-post off for that PR | The service can run the review and save a local draft. |
-| Background watch, auto-post on for that PR | The service posts an eligible review if the account can publish. Drafts with failed, timed-out or truncated work stay local even after retries end. |
+| Background watch, auto-post on for that PR | Eligible reviews post automatically if the account can publish. Upstream failures, including a stalled model stream (`StreamIdle`), fail the attempt without a draft. If active review time runs out after some directions finish, Margo may keep an incomplete draft locally. |
 
 Enable auto-post only after confirming the scope and publishing identity. Where applicable, a matching rule's `auto_post` overrides the repository setting (`repos[].auto_post`), which overrides the global default (`watch.auto_post`). To stay draft-only, check all three levels. `margo config explain` can show effective settings and their sources. Targeted replies triggered by `/margo recheck` have separate eligibility checks; see the [advanced reference](reference.md#inline-recheck-commands-and-requirement-discussions).
 

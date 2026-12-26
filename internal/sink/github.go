@@ -1307,7 +1307,7 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	}
 	resolvedCount := 0
 	for _, recheck := range d.Rechecks {
-		if recheck.Status == finding.RecheckResolved {
+		if !recheck.ExecutionFailed && recheck.Status == finding.RecheckResolved {
 			resolvedCount++
 		}
 	}
@@ -1366,6 +1366,9 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	var rebuttedBody strings.Builder
 	prURL := recheckPRURL(d)
 	for _, recheck := range d.Rechecks {
+		if recheck.ExecutionFailed {
+			continue
+		}
 		if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] == 0 {
 			if resolvedBody.Len() == 0 {
 				fmt.Fprintf(&resolvedBody, "## %s\n", labels.resolved)
@@ -2034,7 +2037,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		fmt.Fprintf(&b, "\n%s:\n", l.Text("Thread replies", "评论回复", "スレッドへの返信"))
 		anyReplies := false
 		for _, recheck := range d.Rechecks {
-			if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] != 0 {
+			if !recheck.ExecutionFailed && recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] != 0 {
 				fmt.Fprintf(&b, "- %s: %s\n", recheck.ID, recheck.Title)
 				anyReplies = true
 			}

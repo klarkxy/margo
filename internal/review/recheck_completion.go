@@ -1,0 +1,75 @@
+package review
+
+import (
+	"errors"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+var (
+	errIncompleteRecheck = errors.New("recheck did not return one decision per requested finding")
+	errTruncatedRecheck  = errors.New("recheck stopped at a review limit")
+)
+
+// A checkpoint may predate the final-turn limit checks. A synthetic unclear
+// placeholder must never be mistaken for a completed model decision.
+func (c *checkpointCoordinator) completedRecheck(prior []source.PriorFinding) ([]finding.Recheck, AgentReport, bool) {
+	saved, report, ok := c.recheckState()
+	if !ok {
+		return nil, AgentReport{}, false
+	}
+	valid := !report.Failed && !report.Stats.Failed && !isTruncatedStop(report.Stats) && len(saved) == len(prior)
+	for i, r := range saved {
+		if !valid || r.ExecutionFailed || r.ID != prior[i].Finding.ID {
+			valid = false
+			break
+		}
+		switch r.Status {
+		case finding.RecheckOpen, finding.RecheckUnclear, finding.RecheckResolved, finding.RecheckRebutted:
+		default:
+			valid = false
+		}
+	}
+	if valid {
+		return saved, report, true
+	}
+	c.mu.Lock()
+	c.cp.RecheckDone = false
+	c.cp.Rechecks, c.cp.RecheckReport = nil, nil
+	delete(c.cp.InProgressAgents, "recheck")
+	seq := c.markDirtyLocked()
+	c.mu.Unlock()
+	c.persist(seq)
+	return nil, AgentReport{}, false
+}
+
+func recheckFailureClass(err error, stats agent.Stats) store.FailureClass {
+	if errors.Is(err, errIncompleteRecheck) {
+		return store.FailureFormat
+	}
+	if errors.Is(err, errTruncatedRecheck) {
+		return classifyStopReason(stats)
+	}
+	return classifyFailure(err)
+}
+
+// Keep a provider interruption resumable, but start over after an unusable
+// decision or a terminal limit instead of replaying the exhausted turn.
+func resetFailedRecheck(c *checkpointCoordinator, err error, stats agent.Stats) {
+	if isTruncatedStop(stats) {
+		c.clearInProgressAgent("recheck")
+		return
+	}
+	var idle *llm.StreamIdleError
+	if errors.As(err, &idle) {
+		return
+	}
+	switch recheckFailureClass(err, stats) {
+	case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
+		c.clearInProgressAgent("recheck")
+	}
+}

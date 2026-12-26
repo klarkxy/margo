@@ -121,7 +121,8 @@ type Draft struct {
 }
 
 func (d Draft) IsIncomplete() bool {
-	return d.Coverage.HasFailures() || len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0
+	return d.Coverage.HasFailures() || len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0 ||
+		len(d.PendingRechecks) > 0 || slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ExecutionFailed })
 }
 
 // BlocksAutoPost keeps failed work and ambiguous partial summaries local.

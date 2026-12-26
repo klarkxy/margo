@@ -685,6 +685,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 	}
 	var recheckErr error
+	var recheckClass store.FailureClass
 	if recheckStarted {
 		var recheck recheckOutcome
 		select {
@@ -698,11 +699,12 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		result.Rechecks = recheck.rechecks
 		result.Agents = append(result.Agents, recheck.report)
 		recheckErr = recheck.err
+		recheckClass = recheckFailureClass(recheckErr, recheck.report.Stats)
 		if recheck.failure != nil {
 			result.Failures = append(result.Failures, *recheck.failure)
 		}
 	} else if endpointBlocksFallback(err) && len(opts.Input.Prior) > 0 {
-		if saved, report, ok := cp.recheckState(); ok {
+		if saved, report, ok := cp.completedRecheck(opts.Input.Prior); ok {
 			result.Rechecks = saved
 			result.Agents = append(result.Agents, report)
 		}
@@ -724,14 +726,27 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		writeFailures()
 		return result, snapErr
 	}
+	if recheckErr != nil && err == nil && ctx.Err() == nil && !budgetFired() {
+		// A failed follow-up cannot erase the work of completed reviewers.
+		_ = manifestBuilder.SetRunFailure(recheckClass, recheckErr.Error())
+		if !errors.Is(recheckErr, errTruncatedRecheck) {
+			result.Warnings = append(result.Warnings, "Recheck incomplete. Failed decisions were not applied.")
+		}
+	}
 	// An upstream failure invalidates the pass even at the last endpoint.
 	// Preserve its type so the runner and policy can decide whether to retry.
 	incompleteAgent := func(agentErr error, direction bool) bool {
 		if agentErr == nil {
 			return false
 		}
+		// An endpoint transport can wrap its own deadline. Such an error
+		// still invalidates the pass even when it cannot trigger failover.
 		var streamErr *llm.StreamError
-		if llm.IsFailoverEligibleError(agentErr) || errors.As(agentErr, &streamErr) || errors.Is(agentErr, llm.ErrMissingAPIKey) {
+		var transportErr *llm.TransportError
+		var closedErr *llm.StreamClosedError
+		var breakerErr *llm.StreamBreakerError
+		if llm.IsFailoverEligibleError(agentErr) || errors.As(agentErr, &streamErr) || errors.As(agentErr, &transportErr) ||
+			errors.As(agentErr, &closedErr) || errors.As(agentErr, &breakerErr) || errors.Is(agentErr, llm.ErrMissingAPIKey) {
 			return true
 		}
 		switch classifyFailure(agentErr) {
@@ -756,7 +771,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				retryCauses = append(retryCauses, errors.New(truncationFailureReason(outcome.stats)))
 			}
 		}
-		if incompleteAgent(recheckErr, false) {
+		if incompleteAgent(recheckErr, false) || (opts.RetryIncomplete && (errors.Is(recheckErr, errTruncatedRecheck) || recheckClass == store.FailureFormat)) {
 			failedAgents = append(failedAgents, "recheck")
 			retryCauses = append(retryCauses, recheckErr)
 		}
@@ -841,22 +856,22 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 
 	if budgetFired() && parent.Err() == nil {
 		timeoutReason := (&reviewTimeoutError{timeout: opts.Timeout}).Error()
-		succeeded := 0
-		for _, outcome := range reviewers {
-			if outcome.err == nil {
-				succeeded++
-			}
-		}
-		if succeeded == 0 {
+		if completedDirectionCount() == 0 {
+			// Record the active budget independently of the error returned for
+			// failover or retry. Endpoint limits stay attached to agent reports.
+			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
 			if opts.RetryIncomplete || opts.FailoverIncomplete {
 				if inc := collectIncomplete(); inc != nil {
 					writeFailures()
 					return result, inc
 				}
 			}
-			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
 			writeFailures()
 			return result, fmt.Errorf("%w: no reviewer finished within %s of active review time (timeout)", ErrReviewTimeout, opts.Timeout)
+		}
+		if recheckErr != nil || (!recheckStarted && (len(opts.Input.Prior) > 0 || opts.RefreshPrior != nil)) {
+			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
+			result.Warnings = append(result.Warnings, "The active review budget expired before recheck completed.")
 		}
 		_ = manifestBuilder.OverridePendingFailureCause(store.FailureTimeout, timeoutReason)
 		result.TimedOut = true

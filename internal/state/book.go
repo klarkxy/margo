@@ -1080,6 +1080,11 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 		}
 		if work.Reply == nil && !record.Partial {
 			for _, recheck := range work.Rechecks {
+				// Manual publication can include placeholders. They are not
+				// observations of the finding on this head.
+				if recheck.ExecutionFailed {
+					continue
+				}
 				setFindingStatus(clone, recheck.ID, recheck.Status, work.HeadSHA, publishedAt, record.ReviewID)
 			}
 		}

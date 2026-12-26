@@ -292,7 +292,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 		// Persist the hold with the draft finish so a crash before the publication
 		// journal entry cannot strand a completed watch review.
-		if !suppressPost && !draft.BlocksAutoPost() && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
+		// A bound follow-up can replace a failed recheck. Only retain this
+		// hold if the book actually binds pending work below. The publisher
+		// checks the complete draft again when that work finishes.
+		reviewWork := draft
+		reviewWork.Rechecks, reviewWork.PendingRechecks = nil, nil
+		if !suppressPost && !reviewWork.BlocksAutoPost() && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
 		checked.closedRequests = result.closedRequests
@@ -476,15 +481,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 				why = ReasonHeadChanged
 			}
 			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: why})
-		case result.Draft != nil && result.Draft.BlocksAutoPost():
-			if ok {
-				e.recordPublication(pr, id, draftID, state.Publication{
-					Status:   "skipped",
-					Warnings: []string{incompleteAutoPostWarning(draftID)},
-				})
-			}
 		case ev.Publish != nil:
 			e.queueDeferred(pr, id, draftID, head, ra.attempt.Trigger, *ev.Publish)
+		case result.Draft != nil && result.Draft.BlocksAutoPost():
+			if ok || deferrableAutoPostReason(reason) {
+				e.recordPublication(pr, id, draftID, incompletePublication(draftID))
+			}
 		case !ok:
 			// A hold that can clear later keeps the draft queued for a retry.
 			if deferrableAutoPostReason(reason) {

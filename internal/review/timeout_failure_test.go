@@ -126,6 +126,29 @@ func TestFinalBudgetTimeoutKeepsRunFailureAlongsideProviderRejection(t *testing.
 	}
 }
 
+func TestRetryableBudgetTimeoutKeepsRunFailureAndEndpointLimit(t *testing.T) {
+	for _, mode := range []string{"retry", "failover", "both"} {
+		t.Run(mode, func(t *testing.T) {
+			result, err := Run(t.Context(), Options{
+				Input: surveyTestInput(t), Client: &mixedTimeoutStreamer{}, Model: "fake", EndpointModel: "home",
+				Timeout: 400 * time.Millisecond, RetryIncomplete: mode != "failover", FailoverIncomplete: mode != "retry",
+			})
+			// The runner assigns the selected home endpoint after Run returns.
+			result.Model = "home"
+			var inc *IncompleteRetryableError
+			var rejection *llm.HTTPError
+			if !errors.As(err, &inc) || !errors.As(err, &rejection) || rejection.StatusCode != 401 {
+				t.Fatalf("lost retry or provider cause: %v", err)
+			}
+			if result.Coverage == nil || result.Coverage.RunFailure == nil || result.Coverage.RunFailure.Classification != store.FailureTimeout ||
+				result.Manifest.RunFailure == nil || result.Manifest.RunFailure.Classification != store.FailureTimeout ||
+				len(result.EndpointLimits()) != 1 || !errors.Is(result.EndpointLimits()["home"], rejection) {
+				t.Fatalf("coverage=%+v limits=%v err=%v", result.Coverage, result.EndpointLimits(), err)
+			}
+		})
+	}
+}
+
 type blockDirectionStreamer struct{}
 
 func (s *blockDirectionStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {

@@ -236,7 +236,7 @@ func TestBudgetTimeoutSetsDeadlineStopReason(t *testing.T) {
 	}
 }
 
-func TestTargetOnlyContextLimitWritesAgentsAndWarnings(t *testing.T) {
+func TestTargetOnlyContextLimitRejectsDecisionAndWritesAgentsAndWarnings(t *testing.T) {
 	input := truncationTestInput(t)
 	input.Head = "headsha"
 	input.Prior = []source.PriorFinding{{
@@ -256,7 +256,7 @@ func TestTargetOnlyContextLimitWritesAgentsAndWarnings(t *testing.T) {
 				}, nil
 			}
 			return []llm.Event{
-				{Kind: llm.EventTextDelta, Text: `{"rechecks":[{"id":"f1","status":"open","note":"still fails"}]}`},
+				{Kind: llm.EventTextDelta, Text: `{"rechecks":[{"id":"f1","status":"resolved","note":"fixed","evidence":{"path":"a.go","line":1}}]}`},
 				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 100, Output: 20}},
 				{Kind: llm.EventDone, StopReason: "end_turn"},
 			}, nil
@@ -277,8 +277,9 @@ func TestTargetOnlyContextLimitWritesAgentsAndWarnings(t *testing.T) {
 		ContextWindow: 1000,
 		Artifacts:     artifacts,
 	})
-	if err != nil {
-		t.Fatalf("TargetOnly Run failed: %v", err)
+	if !errors.Is(err, errTruncatedRecheck) || len(res.Rechecks) != 0 || len(res.Failures) != 1 ||
+		res.Coverage == nil || res.Coverage.RunFailure == nil || res.Coverage.RunFailure.Classification != store.FailureBudget {
+		t.Fatalf("truncated target decision escaped: err=%v rechecks=%+v coverage=%+v", err, res.Rechecks, res.Coverage)
 	}
 	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "context window limit") {
 		t.Fatalf("TargetOnly warnings = %#v, want context window limit warning", res.Warnings)
