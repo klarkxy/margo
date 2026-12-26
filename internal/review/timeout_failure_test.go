@@ -12,6 +12,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 const timeoutText = "timed out after %s of active review time"
@@ -100,6 +101,28 @@ func TestBudgetTimeoutNamesTimeoutWhileWaitingForSlot(t *testing.T) {
 	}
 	for _, failure := range result.Failures {
 		assertTimeoutFailure(t, failure.Agent, failure.Error, timeout)
+	}
+}
+
+type mixedTimeoutStreamer struct{ blockBothDirectionsStreamer }
+
+func (s *mixedTimeoutStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	if strings.Contains(lastText(req), "review direction 1") {
+		return func(yield func(llm.Event, error) bool) {
+			yield(llm.Event{}, &llm.HTTPError{StatusCode: 401})
+		}
+	}
+	return s.blockBothDirectionsStreamer.Stream(ctx, req)
+}
+
+func TestFinalBudgetTimeoutKeepsRunFailureAlongsideProviderRejection(t *testing.T) {
+	result, err := Run(t.Context(), Options{
+		Input: surveyTestInput(t), Client: &mixedTimeoutStreamer{}, Model: "fake",
+		Plan: "survey", Timeout: 400 * time.Millisecond,
+	})
+	if !errors.Is(err, ErrReviewTimeout) || result.Coverage == nil || result.Coverage.RunFailure == nil ||
+		result.Coverage.RunFailure.Classification != store.FailureTimeout || len(result.EndpointLimits()) == 0 {
+		t.Fatalf("lost timeout or provider failure: coverage=%+v limits=%v err=%v", result.Coverage, result.EndpointLimits(), err)
 	}
 }
 

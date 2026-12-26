@@ -1562,8 +1562,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		stopRenewal()
 		_ = d.Ledger.ReleaseDraft(draftID, token)
 	}()
-	// Recheck the claimed copy even if the publisher's preliminary read failed.
-	if d.SkipDraft && draft.BlocksAutoPost() {
+	// Recheck new automatic posts on the claimed copy. Startup reconciliation
+	// must still be able to recover a receipt for an existing, pinned intent.
+	if d.SkipDraft && intentID == "" && draft.BlocksAutoPost() {
 		return PostResult{}, ErrAutoPostSkipped
 	}
 	if d.CanWriteReview != nil {

@@ -848,9 +848,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			}
 		}
 		if succeeded == 0 {
-			if inc := collectIncomplete(); inc != nil {
-				writeFailures()
-				return result, inc
+			if opts.RetryIncomplete || opts.FailoverIncomplete {
+				if inc := collectIncomplete(); inc != nil {
+					writeFailures()
+					return result, inc
+				}
 			}
 			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
 			writeFailures()
