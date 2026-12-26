@@ -203,7 +203,8 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "c", Content: "a.go:10: test"}}}},
 		llm.TextMessage("assistant", survey.Text),
 	}
-	warm := plannerCache{warm: true, singleTurn: llm.Usage{CacheRead: 52_000, UncachedInput: 3_000}}
+	measured := llm.Usage{CacheRead: 52_000, UncachedInput: 3_000}
+	warm := surveyCache(true, 1, measured)
 	for _, tc := range []struct {
 		name, provider string
 		window         int
@@ -213,9 +214,10 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		{"hot", "magpie", 272_000, warm, true},
 		{"other provider", "other", 272_000, warm, false},
 		{"no fresh usage", "magpie", 272_000, plannerCache{warm: true}, false},
-		{"expired", "magpie", 272_000, plannerCache{singleTurn: warm.singleTurn}, false},
-		{"low reuse", "magpie", 272_000, plannerCache{warm: true, singleTurn: llm.Usage{CacheRead: 32_000, UncachedInput: 23_000}}, false},
-		{"reported prompt too large", "magpie", 272_000, plannerCache{warm: true, singleTurn: llm.Usage{CacheRead: 95_000}}, false},
+		{"expired", "magpie", 272_000, surveyCache(false, 1, measured), false},
+		{"multiple planner turns", "magpie", 272_000, surveyCache(true, 2, measured), false},
+		{"low reuse", "magpie", 272_000, surveyCache(true, 1, llm.Usage{CacheRead: 32_000, UncachedInput: 23_000}), false},
+		{"reported prompt too large", "magpie", 272_000, surveyCache(true, 1, llm.Usage{CacheRead: 95_000}), false},
 		{"window too small", "magpie", 100_000, warm, false},
 		{"reported input exceeds share", "magpie", 120_000, warm, false},
 	} {
@@ -233,6 +235,35 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 			}
 		})
 	}
+	t.Run("resume without replaying worker turns", func(t *testing.T) {
+		opts := Options{Model: "codex/gpt-6.3-astra", ContextWindow: 272_000, surveyTaskText: "task",
+			Client: &llm.Client{Provider: llm.Provider{Name: "magpie"}}}
+		cps := NewCheckpointStore(t.TempDir())
+		key := strings.Repeat("e", 64)
+		cp := newCheckpointCoordinator(cps, key, opts.Model, false)
+		cp.recordSurveyDone(survey, AgentReport{Name: "survey"}, "task")
+		cp.recordDirectionsDone([]Direction{{Name: "checks"}}, nil, AgentReport{Name: "planner"}, warm)
+		base := len(survey.Messages)
+		progress := agent.TurnCheckpoint{Model: opts.Model, BaseHistoryLen: base, CompletedTurns: 1}
+		progress.Messages = append(append([]llm.Message(nil), survey.Messages...), llm.TextMessage("user", "review"), survey.Messages[1], survey.Messages[2])
+		_, save := cp.agentHooks("reviewer-d1", base, opts.Model)
+		save(progress)
+		retry := newCheckpointCoordinator(cps, key, opts.Model, false)
+		plan := retry.directionsState()
+		restored, _, ok := retry.surveyState(common, "task")
+		if !ok || plan == nil || plan.cache != warm {
+			t.Fatal("lost measured handoff on restart")
+		}
+		history, full := directionHistory(opts, common, restored, 7, plan.cache)
+		resume, _ := retry.agentHooks("reviewer-d1", len(history(opts.homeEndpoint())), opts.Model)
+		if !full || resume == nil || resume.CompletedTurns != 1 {
+			t.Fatal("restored plan invalidated a completed tool turn")
+		}
+		other := newCheckpointCoordinator(cps, key, "other", false)
+		if saved := other.directionsState(); saved == nil || saved.cache.warm {
+			t.Fatal("reused the original endpoint's cache on failover")
+		}
+	})
 }
 
 func TestWarmSurveyDoesNotRetainLargeUncitedOutput(t *testing.T) {

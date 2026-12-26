@@ -66,15 +66,19 @@ func shouldSlimSurveyHistory(opts Options, survey agent.Result, ep Endpoint, wor
 	return false
 }
 
-// The single-turn planner reads the same transcript as the home reviewers.
-// A restored plan or a format retry cannot establish that exact prefix.
+// Save only the measurement needed to reproduce the handoff on resume.
+// Old usage is never billed again or taken as a live cache hit.
 type plannerCache struct {
-	warm       bool
-	singleTurn llm.Usage
+	warm          bool
+	verifiedInput int
 }
 
-func (p plannerCache) measuredWarm() bool {
-	return p.warm && p.singleTurn.CacheRead > 0
+func surveyCache(warm bool, turns int, usage llm.Usage) plannerCache {
+	p := plannerCache{warm: warm}
+	if warm && turns == 1 && usage.CacheHitRate() >= 0.8 {
+		p.verifiedInput = usage.CacheRead + usage.UncachedInput + usage.CacheWrite
+	}
+	return p
 }
 
 // Avoid rewriting a large warm prefix for negligible savings. Count the
@@ -120,10 +124,8 @@ func directionHistory(opts Options, common CommonPrompts, survey agent.Result, w
 	}
 	// Only relax the aggregate fan-out threshold. Keep the per-worker
 	// window and transcript limits, including the observed input size.
-	u := planner.singleTurn
-	input := u.CacheRead + u.UncachedInput + u.CacheWrite
-	if !verbatim && planner.measuredWarm() && agent.EffortScopedCache(home.Client, home.Model) &&
-		u.CacheHitRate() >= 0.8 && input <= min(handoffSlimSurveyTokens, home.ContextWindow*45/100) &&
+	if !verbatim && planner.warm && planner.verifiedInput > 0 && agent.EffortScopedCache(home.Client, home.Model) &&
+		planner.verifiedInput <= min(handoffSlimSurveyTokens, home.ContextWindow*45/100) &&
 		!shouldSlimSurveyHistory(opts, survey, home, 1, true) {
 		verbatim = worthKeepingSurvey(survey.Messages, historyFor(home))
 	}

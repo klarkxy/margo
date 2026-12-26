@@ -67,10 +67,11 @@ type Checkpoint struct {
 	SurveyCache    [][2]int      `json:"survey_cache,omitempty"`
 	SurveyReport   *AgentReport  `json:"survey_report,omitempty"`
 
-	Directions    []Direction         `json:"directions,omitempty"`
-	Assessment    *finding.Assessment `json:"assessment,omitempty"`
-	PlannerReport *AgentReport        `json:"planner_report,omitempty"`
-	PlannerCold   bool                `json:"planner_cold,omitempty"`
+	Directions         []Direction         `json:"directions,omitempty"`
+	Assessment         *finding.Assessment `json:"assessment,omitempty"`
+	PlannerReport      *AgentReport        `json:"planner_report,omitempty"`
+	PlannerCold        bool                `json:"planner_cold,omitempty"`
+	PlannerPrefixInput int                 `json:"planner_prefix_input,omitempty"`
 
 	CompletedReviewers map[string]CompletedReviewer `json:"completed_reviewers,omitempty"`
 
@@ -560,7 +561,7 @@ type savedPlan struct {
 	directions []Direction
 	assessment *finding.Assessment
 	report     AgentReport
-	warm       bool
+	cache      plannerCache
 }
 
 func (c *checkpointCoordinator) directionsState() *savedPlan {
@@ -590,11 +591,11 @@ func (c *checkpointCoordinator) directionsState() *savedPlan {
 	// always receives a synthetic history without the original tool turns.
 	return &savedPlan{
 		directions: dirs, assessment: finding.CloneAssessment(c.cp.Assessment), report: report,
-		warm: !c.cp.PlannerCold && c.cp.SurveyEndpoint == c.endpoint,
+		cache: plannerCache{warm: !c.cp.PlannerCold && c.cp.SurveyEndpoint == c.endpoint, verifiedInput: c.cp.PlannerPrefixInput},
 	}
 }
 
-func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, assessment *finding.Assessment, report AgentReport, warm bool) {
+func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, assessment *finding.Assessment, report AgentReport, cache plannerCache) {
 	if c == nil || len(directions) == 0 {
 		return
 	}
@@ -616,7 +617,8 @@ func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, ass
 	c.cp.Directions = dirs
 	c.cp.Assessment = clonedAssessment
 	c.cp.PlannerReport = &repCopy
-	c.cp.PlannerCold = !warm
+	c.cp.PlannerCold = !cache.warm
+	c.cp.PlannerPrefixInput = cache.verifiedInput
 	delete(c.cp.InProgressAgents, "planner")
 	seq := c.markDirtyLocked()
 	c.mu.Unlock()

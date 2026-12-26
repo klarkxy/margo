@@ -594,13 +594,13 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			var plannerAssessment *finding.Assessment
 			var plannerReport AgentReport
 			var plannerUsage llm.Usage
-			var plannerWarm bool
+			var cache plannerCache
 			plannerFallback := false
 			if saved := cp.directionsState(); saved != nil {
 				directions = saved.directions
 				plannerAssessment = saved.assessment
 				plannerReport = saved.report
-				plannerWarm = saved.warm
+				cache = saved.cache
 				result.Agents = append(result.Agents, plannerReport)
 			} else {
 				progress("plan")
@@ -609,8 +609,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				plannerDur := time.Since(planStarted)
 				result.Agents = append(result.Agents, plannerReport)
 				if err == nil {
-					plannerWarm = isPlannerCacheWarm(plannerUsage, plannerDur, false)
-					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport, plannerWarm)
+					cache = surveyCache(isPlannerCacheWarm(plannerUsage, plannerDur, false), plannerReport.Stats.Turns, plannerUsage)
+					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport, cache)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
 					if !endpointBlocksFallback(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
@@ -634,14 +634,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					workerCount++
 				}
 				var verbatim bool
-				cache := plannerCache{warm: plannerWarm}
-				if plannerReport.Stats.Turns == 1 {
-					cache.singleTurn = plannerUsage
-				}
 				historyFor, verbatim = directionHistory(opts, common, surveyRes, workerCount, cache)
 				// A successful, single-turn Planner just warmed this exact prefix.
 				// Keep the barrier for new prefixes, spillover and unknown usage.
-				if verbatim && cache.measuredWarm() && len(opts.Overflow) == 0 {
+				if verbatim && cache.warm && plannerUsage.CacheRead > 0 && plannerReport.Stats.Turns == 1 && len(opts.Overflow) == 0 {
 					gate = nil
 				}
 				for i, direction := range directions {
