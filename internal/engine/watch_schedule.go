@@ -172,6 +172,7 @@ func (e *Engine) reconfigureWatch(previous store.Config, hadConfig bool) {
 	// A repaired legacy issue or spelling change affects the inventory
 	// even when no new enumeration is needed.
 	if len(store.ConfigIssues(previous)) != len(store.ConfigIssues(e.cfg)) ||
+		previous.Watch.IncludeForks != e.cfg.Watch.IncludeForks ||
 		!slices.Equal(previous.Watch.Owners, e.cfg.Watch.Owners) ||
 		!slices.EqualFunc(previous.Repos, e.cfg.Repos, func(a, b store.RepoConfig) bool { return a.Name == b.Name }) {
 		e.rebuildInventory(d.awaitingCoverage || e.paused, d.inventory.State == "failed" || d.inventory.State == "stale")

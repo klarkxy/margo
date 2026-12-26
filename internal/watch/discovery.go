@@ -188,7 +188,7 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 						outcome.Summary.FailureKind = "open_pulls"
 					}
 				} else {
-					err = w.recordOwnerVisibility(check, owner, repos, byOwner[key], wasAuthoritative)
+					err = w.recordOwnerVisibility(check, owner, repos, byOwner[key], wasAuthoritative, cfg.Watch.IncludeForks)
 					if err != nil {
 						row.Persistence = "failed"
 						if outcome != nil {
@@ -213,7 +213,7 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 					}
 				}
 				for _, repo := range repos {
-					if !repo.Fork && !repo.Archived && !repo.Disabled {
+					if (cfg.Watch.IncludeForks || !repo.Fork) && !repo.Archived && !repo.Disabled {
 						w.discovery.confirmed[store.RepoKey(repo.FullName)] = true
 					}
 				}
@@ -250,7 +250,7 @@ const unknownVisibilityGrace = 10 * time.Minute
 
 const UnknownVisibilityGrace = unknownVisibilityGrace
 
-func (w *Watcher) recordOwnerVisibility(check *gh.AccessCheck, owner string, repos []gh.Repo, openRepos []string, wasAuthoritative bool) error {
+func (w *Watcher) recordOwnerVisibility(check *gh.AccessCheck, owner string, repos []gh.Repo, openRepos []string, wasAuthoritative, includeForks bool) error {
 	w.ownersMu.Lock()
 	defer w.ownersMu.Unlock()
 	prior, err := w.owners.LoadOwnerWatchSnapshot(owner)
@@ -266,7 +266,7 @@ func (w *Watcher) recordOwnerVisibility(check *gh.AccessCheck, owner string, rep
 	for _, repo := range repos {
 		name := strings.ToLower(DiscoveredRepoName(owner, repo))
 		seen[name] = true
-		if name != "" && repo.Private && !repo.Fork && !repo.Archived && !repo.Disabled {
+		if name != "" && repo.Private && (includeForks || !repo.Fork) && !repo.Archived && !repo.Disabled {
 			private[name] = true
 		}
 	}
@@ -281,7 +281,7 @@ func (w *Watcher) recordOwnerVisibility(check *gh.AccessCheck, owner string, rep
 	for _, repo := range w.discovered[strings.ToLower(owner)] {
 		name := strings.ToLower(DiscoveredRepoName(owner, repo))
 		if name != "" {
-			known[name] = repo.Private && !repo.Fork && !repo.Archived && !repo.Disabled
+			known[name] = repo.Private && (includeForks || !repo.Fork) && !repo.Archived && !repo.Disabled
 		}
 	}
 	if prior != nil {
@@ -336,7 +336,7 @@ func (w *Watcher) recordOwnerVisibility(check *gh.AccessCheck, owner string, rep
 		delete(w.vanishedUnknown, name)
 	}
 	for _, repo := range repos {
-		if !repo.Fork && !repo.Archived && !repo.Disabled {
+		if (includeForks || !repo.Fork) && !repo.Archived && !repo.Disabled {
 			delete(w.pendingReconcile, strings.ToLower(DiscoveredRepoName(owner, repo)))
 		}
 	}

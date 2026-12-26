@@ -93,7 +93,7 @@ func (w *Watcher) ProbeAccess(ctx context.Context, cfg store.Config) bool {
 	for _, owner := range WatchedOwners(cfg) {
 		owners[strings.ToLower(owner)] = true
 		for _, repo := range w.discovered[strings.ToLower(owner)] {
-			if repo.Private && !repo.Fork && !repo.Archived && !repo.Disabled {
+			if repo.Private && (cfg.Watch.IncludeForks || !repo.Fork) && !repo.Archived && !repo.Disabled {
 				confirmMissing[strings.ToLower(DiscoveredRepoName(owner, repo))] = true
 			}
 		}

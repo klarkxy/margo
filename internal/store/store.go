@@ -230,6 +230,7 @@ type WatchConfig struct {
 	AutoPost      bool              `json:"auto_post"`
 	WaitForChecks *bool             `json:"wait_for_checks,omitempty"`
 	FollowUp      *bool             `json:"followup,omitempty"`
+	IncludeForks  bool              `json:"include_forks,omitempty"`
 	Owners        []string          `json:"owners,omitempty"`
 	Limits        WatchLimitsConfig `json:"limits"`
 }
@@ -245,6 +246,8 @@ func (w WatchConfig) MarshalJSON() ([]byte, error) {
 		MaxRetries    *int              `json:"max_retries,omitempty"`
 		AutoPost      bool              `json:"auto_post"`
 		WaitForChecks *bool             `json:"wait_for_checks,omitempty"`
+		FollowUp      *bool             `json:"followup,omitempty"`
+		IncludeForks  bool              `json:"include_forks,omitempty"`
 		Owners        []string          `json:"owners,omitempty"`
 		Limits        WatchLimitsConfig `json:"limits"`
 	}
@@ -257,8 +260,9 @@ func (w WatchConfig) MarshalJSON() ([]byte, error) {
 		MaxRetries:    w.MaxRetries,
 		AutoPost:      w.AutoPost,
 		WaitForChecks: w.WaitForChecks,
-		Owners:        w.Owners,
-		Limits:        w.Limits,
+		FollowUp:      w.FollowUp, IncludeForks: w.IncludeForks,
+		Owners: w.Owners,
+		Limits: w.Limits,
 	}
 	if w.Authors != nil {
 		authors := w.Authors

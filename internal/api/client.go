@@ -42,6 +42,7 @@ func (e *Error) Error() string { return e.Message }
 func (e *Error) ConfigPath() string { return e.configPath }
 
 type Status struct {
+	Alerts           []Alert       `json:"alerts,omitempty"`
 	InventoryVersion string        `json:"inventory_version,omitempty"`
 	SnapshotVersion  uint64        `json:"snapshot_version,omitempty"`
 	Version          string        `json:"version"`
@@ -487,6 +488,14 @@ func (c *Client) PostDraft(ctx context.Context, id string, drop []string) (runne
 	return c.publishDraft(ctx, "/api/drafts/"+url.PathEscape(id)+"/post", map[string]any{"drop": drop, "confirm": true})
 }
 
+// PostDraftAs carries the account and revision the user saw in the dialog.
+func (c *Client) PostDraftAs(ctx context.Context, id string, drop []string, login, head string) (runner.PostResult, error) {
+	if login == "" || head == "" {
+		return runner.PostResult{}, errors.New("missing publication identity or head")
+	}
+	return c.publishDraft(ctx, "/api/drafts/"+url.PathEscape(id)+"/post", map[string]any{"drop": drop, "confirm": true, "expected_login": login, "expected_head": head})
+}
+
 func (c *Client) ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error) {
 	return c.publishDraft(ctx, "/api/drafts/"+url.PathEscape(id)+"/reconcile", map[string]any{"intent_id": intentID})
 }
@@ -521,6 +530,7 @@ func (c *Client) Resume(ctx context.Context) error {
 }
 
 type ConfigSnapshot struct {
+	LogDir           string              `json:"log_dir,omitempty"`
 	Issues           []store.ConfigIssue `json:"issues"`
 	ActiveRevision   string              `json:"active_revision,omitempty"`
 	Config           store.Config        `json:"config"`
@@ -628,20 +638,27 @@ func (c *Client) Providers(ctx context.Context) ([]ProviderStatus, error) {
 	return out.Providers, nil
 }
 
+func providerPath(name, operation string) string {
+	if name == "" {
+		return "/api/default-provider/" + operation
+	}
+	return "/api/providers/" + url.PathEscape(name) + "/" + operation
+}
+
 func (c *Client) SetProviderKey(ctx context.Context, name, key string) (ProviderStatus, error) {
 	var out ProviderStatus
-	err := c.do(ctx, http.MethodPut, "/api/providers/"+url.PathEscape(name)+"/key", map[string]string{"key": key}, &out)
+	err := c.do(ctx, http.MethodPut, providerPath(name, "key"), map[string]string{"key": key}, &out)
 	return out, err
 }
 
 func (c *Client) DeleteProviderKey(ctx context.Context, name string) (ProviderStatus, error) {
 	var out ProviderStatus
-	err := c.do(ctx, http.MethodDelete, "/api/providers/"+url.PathEscape(name)+"/key", nil, &out)
+	err := c.do(ctx, http.MethodDelete, providerPath(name, "key"), nil, &out)
 	return out, err
 }
 
 func (c *Client) ProviderModels(ctx context.Context, name string, refresh bool) ([]llm.ProviderModel, error) {
-	path := "/api/providers/" + url.PathEscape(name) + "/models"
+	path := providerPath(name, "models")
 	if refresh {
 		path += "?refresh=1"
 	}
@@ -663,7 +680,7 @@ func (c *Client) ProbeProvider(ctx context.Context, name, model string) ([]store
 		Results  []store.DoctorResult `json:"results"`
 		Selected string               `json:"selected"`
 	}
-	err := c.do(ctx, http.MethodPost, "/api/providers/"+url.PathEscape(name)+"/probe", map[string]string{"model": model}, &out)
+	err := c.do(ctx, http.MethodPost, providerPath(name, "probe"), map[string]string{"model": model}, &out)
 	return out.Results, out.Selected, err
 }
 

@@ -186,6 +186,7 @@ type prState struct {
 }
 
 type previewPR struct {
+	Number             int
 	Repo               string
 	Author             string
 	AuthorAssociation  string

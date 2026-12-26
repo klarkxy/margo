@@ -65,7 +65,7 @@ func (r ScopeResolver) Resolve(name string, f RepoFacts) ScopeDecision {
 		d.ScopeReason = "disabled"
 	case f.Listed && f.Archived:
 		d.ScopeReason = "archived"
-	case f.Listed && f.Fork:
+	case f.Listed && f.Fork && !r.cfg.Watch.IncludeForks:
 		d.ScopeReason = "fork"
 	case f.Listed:
 		d.ScopeReason = "owner"

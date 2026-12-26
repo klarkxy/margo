@@ -191,6 +191,9 @@ func AutoPostMayExpand(base, next Config) bool {
 	if !strings.EqualFold(strings.TrimSpace(base.GitHub.User), strings.TrimSpace(next.GitHub.User)) {
 		return true
 	}
+	if next.Watch.IncludeForks && !base.Watch.IncludeForks {
+		return true
+	}
 	if next.Watch.AutoPost && !base.Watch.AutoPost {
 		return true
 	}
