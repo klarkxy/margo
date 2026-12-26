@@ -48,7 +48,7 @@ func (e *Engine) pruneCheckpoints(key state.PRKey, current, finished string) {
 	}
 	pr := key.String()
 	event := gc.pending[pr]
-	// File modification times use the filesystem clock, not the policy clock.
+	// Compare with the UTC timestamp written by the checkpoint writer.
 	now := time.Now()
 	if finished == "" {
 		event.current, event.observed = current, now
@@ -82,11 +82,11 @@ func (e *Engine) pruneCheckpoints(key state.PRKey, current, finished string) {
 				if !ok {
 					return false
 				}
-				if !event.observed.IsZero() && !modified.After(event.observed) && !strings.EqualFold(event.current, head) {
+				if !event.observed.IsZero() && modified.Before(event.observed) && !strings.EqualFold(event.current, head) {
 					return true
 				}
 				when, done := event.finished[strings.ToLower(head)]
-				return done && !modified.After(when)
+				return done && modified.Before(when)
 			})
 			if err != nil {
 				e.logf("prune review checkpoints: %v", err)

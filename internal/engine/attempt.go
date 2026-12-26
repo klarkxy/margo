@@ -242,6 +242,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		errClass = policy.ErrClassUnverified
 	}
 	head := ra.attempt.Head
+	// An unpinned attempt may have observed a push between scheduling and
+	// execution. Attribute the durable result to the revision actually read.
+	if ra.target == nil && outcome == state.OutcomeSucceeded {
+		switch {
+		case result.Draft != nil && result.Draft.HeadSHA != "":
+			head = result.Draft.HeadSHA
+		case result.SkippedNoOp && result.Pull != nil && result.Pull.Number == key.Number && result.Pull.HeadSHA != "":
+			head = result.Pull.HeadSHA
+		}
+	}
 	if head == "" && result.Draft != nil {
 		head = result.Draft.HeadSHA
 	}
@@ -454,8 +464,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		e.pruneCheckpoints(key, "", "")
 	} else if pr.obs != nil && pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, head) {
 		e.pruneCheckpoints(key, pr.obs.HeadSHA, "")
-	} else if outcome == state.OutcomeSucceeded && draftID != "" && head != "" {
-		e.pruneCheckpoints(key, "", head)
+	}
+	// A head change and a successful finish can both apply to this event.
+	if outcome == state.OutcomeSucceeded && draftID != "" && result.Draft != nil && result.Draft.HeadSHA != "" {
+		e.pruneCheckpoints(key, "", result.Draft.HeadSHA)
 	}
 	if !e.shutdown && e.cleaningLogs.CompareAndSwap(false, true) {
 		logSettings := e.settings.Logs

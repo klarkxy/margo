@@ -27,6 +27,12 @@ func (u Usage) Total() int {
 	return u.UncachedInput + u.CacheRead + u.CacheWrite + u.Output
 }
 
+// BudgetOutputTokens counts reasoning whether reported separately or as part
+// of output. Apply it per request before adding usage from different requests.
+func (u Usage) BudgetOutputTokens() int {
+	return max(0, u.Output, u.Reasoning)
+}
+
 func (u Usage) CacheHitRate() float64 {
 	den := u.UncachedInput + u.CacheRead + u.CacheWrite
 	if den == 0 {
@@ -81,12 +87,13 @@ const (
 )
 
 type Part struct {
-	Kind       PartKind        `json:"kind"`
-	Text       string          `json:"text,omitempty"`
-	ToolUse    *ToolUse        `json:"tool_use,omitempty"`
-	ToolResult *ToolResult     `json:"tool_result,omitempty"`
-	Reasoning  *ReasoningBlock `json:"reasoning,omitempty"`
-	Cache      bool            `json:"-"`
+	Kind        PartKind        `json:"kind"`
+	Text        string          `json:"text,omitempty"`
+	ToolUse     *ToolUse        `json:"tool_use,omitempty"`
+	ToolResult  *ToolResult     `json:"tool_result,omitempty"`
+	Reasoning   *ReasoningBlock `json:"reasoning,omitempty"`
+	Cache       bool            `json:"-"`
+	AttemptOnly bool            `json:"-"` // A local reminder, never part of a persisted transcript.
 }
 
 type Message struct {

@@ -1,0 +1,205 @@
+package review
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func legacyFixture(t *testing.T) (Options, CommonPrompts, string, string) {
+	t.Helper()
+	in := surveyTestInput(t)
+	in.Mode = source.ModePR
+	in.Head = "revision"
+	in.PR = &source.PRRef{Owner: "o", Repo: "r", Number: 7, Body: "old"}
+	opts := Options{Input: in, Model: "m", Language: "en", ContextWindow: 128000, Plan: "survey", Checkpoints: NewCheckpointStore(t.TempDir())}
+	opts.checklists = newChecklistSnapshot(t.Context(), in, false, 0)
+	common := BuildCommonWithBudget(in, "en", opts.ContextWindow)
+	return opts, common, checkpointFingerprint(common, opts, opts.checklists, true), ComputeInputFingerprint(common, opts)
+}
+
+func TestCheckpointV7RawLineEndingsAndLegacyExcerpts(t *testing.T) {
+	opts, _, _, _ := legacyFixture(t)
+	in := opts.Input
+	// The placeholder has exactly one rune like CR. Restore it only after
+	// the old excerpt and catalog budgets have been applied independently.
+	setText := func(cr string) {
+		in.PR.Body = strings.Repeat("x"+cr+"\n", 3000) + "end"
+		in.PR.Issues = []source.LinkedIssue{{Number: 12, Relation: "closing", Body: strings.Repeat("y"+cr+"\n", 1500),
+			Comments: []source.IssueComment{{Author: "dev", Body: strings.Repeat("z"+cr+"\n", 300)}}}}
+	}
+	setText("§")
+	legacy := BuildCommonWithBudget(in, "en", opts.ContextWindow)
+	legacy.Change = strings.ReplaceAll(legacy.Change, "§", "\r")
+	in.Prior = []source.PriorFinding{{Replies: []source.ThreadReply{{Author: "reviewer", Body: "reason\r\ntext"}}}}
+	v7 := checkpointFingerprint(legacy, opts, opts.checklists, true)
+	setText("\r")
+	in.Prior[0].Replies[0] = source.ThreadReply{Author: "reviewer", Body: "reason\ntext", LegacyBody: "reason\r\ntext"}
+	current := BuildCommonWithBudget(in, "en", opts.ContextWindow)
+	key := ComputeInputFingerprint(current, opts)
+	if !strings.Contains(legacy.Change, "[description truncated]") || strings.Contains(current.Change, "\r") || strings.Contains(current.Change, "[description truncated]") {
+		t.Fatal("fixture must cross a rune truncation boundary")
+	}
+	if got := checkpointFingerprint(current, opts, opts.checklists, true); got != v7 {
+		t.Fatalf("raw v7 key mismatch: %s vs %s", got, v7)
+	}
+	s := opts.Checkpoints
+	history := syntheticSurveyHistory(legacy, "task", "summary")
+	if err := s.Save(&Checkpoint{Key: v7, Version: checkpointFormatVersion, SurveyDone: true, SurveyEndpoint: "m", SurveyText: "summary", SurveyMessages: history}); err != nil {
+		t.Fatal(err)
+	}
+	c, release := beginCheckpoint(opts, current, key)
+	if c == nil || !c.cp.SurveyDone || c.cp.SurveyMessages[0].Parts[1].Text != current.Change {
+		t.Fatal("failed to upgrade and refresh the common prefix")
+	}
+	c.finish(opts)
+	release()
+	again, release := beginCheckpoint(opts, current, key)
+	defer release()
+	if again == nil || again.cp.SurveyDone {
+		t.Fatal("reimported completed work")
+	}
+	if original, err := s.Load(v7); err != nil || original == nil || original.SurveyMessages[0].Parts[1].Text != legacy.Change {
+		t.Fatal("legacy writer's record changed")
+	}
+}
+
+func TestCheckpointUpgradeNeverAdoptsMissingPayload(t *testing.T) {
+	opts, common, old, key := legacyFixture(t)
+	s := opts.Checkpoints
+	id := strings.Repeat("A", 26)
+	legacy := Checkpoint{Key: old, Version: checkpointFormatVersion, SurveyDone: true, SurveyText: "old", Outputs: map[string]agent.ResultSource{
+		id: {Head: opts.Input.Head, Windows: []agent.ReadWindow{{Path: "a.go", First: 1, Bounds: []int{0, 1}}}},
+	}}
+	if err := s.Save(&legacy); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(s.dir, key+"."+id+".tmp")
+	if err := os.WriteFile(dst, []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	conflict, done := beginCheckpoint(opts, common, key)
+	done()
+	if conflict != nil {
+		t.Fatal("unavailable source adopted colliding destination")
+	}
+	if saved, err := s.Load(key); err != nil || saved != nil {
+		t.Fatal("partial migration published")
+	}
+	if saved, err := s.Load(old); err != nil || saved == nil {
+		t.Fatal("lost old record")
+	}
+	if data, err := os.ReadFile(dst); err != nil || string(data) != "unrelated" {
+		t.Fatal("changed collision")
+	}
+	if err := os.Remove(dst); err != nil {
+		t.Fatal(err)
+	}
+	c, release := beginCheckpoint(opts, common, key)
+	defer release()
+	if c == nil || !c.cp.Outputs[id].Unavailable || len(c.cp.Outputs[id].Windows) != 1 {
+		t.Fatal("expected preserved evidence without a payload")
+	}
+	if err := os.WriteFile(dst, []byte("later"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outputs := agent.ResumeOutputs(s.dir, key, opts.Input.Head, c.cp.Outputs)
+	defer outputs.Close()
+	args := json.RawMessage(`{"id":"` + id + `"}`)
+	if _, err := outputs.Call(t.Context(), args); err == nil {
+		t.Fatal("read an unrelated file")
+	}
+	if _, ok := outputs.DeliveredPage(args, `{"body":"a"}`); !ok {
+		t.Fatal("lost previously delivered evidence")
+	}
+}
+
+func TestCheckpointFreshRunSkipsV7AcrossLeaseAndFailover(t *testing.T) {
+	opts, common, old, key := legacyFixture(t)
+	s := opts.Checkpoints
+	if err := s.Save(&Checkpoint{Version: checkpointFormatVersion, Key: old, SurveyDone: true, SurveyText: "legacy"}); err != nil {
+		t.Fatal(err)
+	}
+	releaseOld, err := store.AcquireCheckpoint(s.dir, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseOld()
+	scoped, closeRun := s.ForFreshRun()
+	defer closeRun()
+	opts.Fresh = true
+	opts.Checkpoints = scoped
+	first, release := beginCheckpoint(opts, common, key)
+	if first == nil || first.cp.SurveyDone {
+		t.Fatal("fresh run restored old state")
+	}
+	release() // First model failed before making any progress.
+	releaseOld()
+	if err := s.Delete(key); !errors.Is(err, store.ErrCheckpointBusy) {
+		t.Fatalf("lease gap between candidates: %v", err)
+	}
+	opts.Fresh = false
+	opts.Model = "backup"
+	second, release := beginCheckpoint(opts, common, key)
+	if second == nil || second.cp.SurveyDone {
+		t.Fatal("backup imported pre-run v7 work")
+	}
+	second.recordSurveyDone(agent.Result{Text: "fresh summary"}, AgentReport{}, "task")
+	release()
+	third, release := beginCheckpoint(opts, common, key)
+	if third == nil || third.cp.SurveyText != "fresh summary" {
+		t.Fatal("second failover discarded this run's progress")
+	}
+	release()
+	closeRun()
+	if got, err := s.Load(old); err != nil || got == nil || got.SurveyText != "legacy" {
+		t.Fatal("fresh purge harmed old writer")
+	}
+}
+
+func TestCheckpointFreshRunCannotAdoptBusyV8OnFallback(t *testing.T) {
+	opts, common, _, key := legacyFixture(t)
+	s := opts.Checkpoints
+	if err := s.Save(&Checkpoint{Version: checkpointFormatVersion, Key: key, SurveyDone: true, SurveyText: "competing"}); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := store.AcquireCheckpoint(s.dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner()
+	scoped, closeRun := s.ForFreshRun()
+	defer closeRun()
+	opts.Checkpoints = scoped
+	for _, first := range []bool{true, false} {
+		opts.Fresh = first
+		c, release := beginCheckpoint(opts, common, key)
+		release()
+		if c != nil {
+			t.Fatal("adopted another run's work")
+		}
+		owner()
+	}
+	if cp, err := s.Load(key); err != nil || cp == nil || cp.SurveyText != "competing" {
+		t.Fatal("changed another run's checkpoint")
+	}
+}
+
+func TestCheckpointLegacySoftWrapUpKeepsSearchAndEvidence(t *testing.T) {
+	msgs := []llm.Message{
+		llm.TextMessage("user", surveyTimeMessage),
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{Content: "evidence"}}, {Text: agent.DefaultSearchCheckpointPrompt}, {Text: surveyTimeMessage}}},
+	}
+	stripLegacyWrapUp(msgs)
+	if msgs[0].Parts[0].Text != surveyTimeMessage || len(msgs[1].Parts) != 2 || msgs[1].Parts[1].Text != agent.DefaultSearchCheckpointPrompt {
+		t.Fatal("incorrect legacy soft hint cleanup")
+	}
+}

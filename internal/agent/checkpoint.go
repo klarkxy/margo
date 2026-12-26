@@ -2,8 +2,10 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/klarkxy/margo/internal/llm"
 )
@@ -23,14 +25,23 @@ type TurnCheckpoint struct {
 	StopReason             StopReason     `json:"stop_reason,omitempty"`
 	ToolFailureStreaks     map[string]int `json:"tool_failure_streaks,omitempty"`
 	FormatRetries          int            `json:"format_retries,omitempty"`
+	DisabledToolTurns      int            `json:"disabled_tool_turns,omitempty"`
+	BudgetOutputTokens     int            `json:"budget_output_tokens,omitempty"`
+	WrapUpCauses           []string       `json:"wrap_up_causes,omitempty"`
 	SearchCheckpointRounds int            `json:"search_checkpoint_rounds,omitempty"`
 	SearchCheckpointFired  bool           `json:"search_checkpoint_fired,omitempty"`
 	DegradedEffortCap      string         `json:"degraded_effort_cap,omitempty"`
 	StreamDrops            int            `json:"stream_drops,omitempty"`
 }
 
+// PriorBudgetOutput returns the exact per-request sum for new checkpoints.
+// Legacy checkpoints only have aggregate usage, which gives a lower bound.
+func (cp *TurnCheckpoint) PriorBudgetOutput() int {
+	return max(cp.BudgetOutputTokens, cp.PriorUsage.BudgetOutputTokens())
+}
+
 func (cp *TurnCheckpoint) ValidFor(model string, baseHistoryLen int) bool {
-	if cp == nil || cp.CompletedTurns <= 0 || baseHistoryLen < 0 {
+	if cp == nil || cp.CompletedTurns < 0 || baseHistoryLen < 0 || baseHistoryLen >= len(cp.Messages) {
 		return false
 	}
 	if cp.Model != "" && model != "" && cp.Model != model {
@@ -39,7 +50,18 @@ func (cp *TurnCheckpoint) ValidFor(model string, baseHistoryLen int) bool {
 	if cp.BaseHistoryLen != baseHistoryLen {
 		return false
 	}
-	return len(cp.Messages) > baseHistoryLen
+	if cp.CompletedTurns == 0 {
+		// An interrupted format correction may have only retry accounting.
+		// No tool history, evidence or completed work can be claimed here.
+		if cp.DisabledToolTurns <= 0 || len(cp.Messages) != baseHistoryLen+1 {
+			return false
+		}
+		task := cp.Messages[baseHistoryLen]
+		return task.Role == "user" && len(task.Parts) > 0 && !slices.ContainsFunc(task.Parts, func(p llm.Part) bool {
+			return p.Kind != llm.PartText || p.ToolUse != nil || p.ToolResult != nil || p.Reasoning != nil
+		})
+	}
+	return true
 }
 
 // ForRetry returns a read-only checkpoint suitable for a new attempt, or nil
@@ -107,25 +129,41 @@ func (cp *TurnCheckpoint) ForRetry(maxTurns, maxTokens int) *TurnCheckpoint {
 				continue
 			}
 			clean.CompletedTurns--
+			// Tool calls are counted individually, failure streaks once per
+			// name per assistant turn (including disabled parallel calls).
+			rolledBack := make(map[string]bool)
 			for _, call := range toolUses(msg) {
 				if clean.ToolCalls[call.Name] > 1 {
 					clean.ToolCalls[call.Name]--
 				} else {
 					delete(clean.ToolCalls, call.Name)
 				}
-				delete(clean.ToolFailureStreaks, call.Name)
+				// Writers with an explicit disabled-turn counter already exempt
+				// rejected calls from the tool's execution failure streak.
+				if cp.DisabledToolTurns == 0 && !rolledBack[call.Name] {
+					rolledBack[call.Name] = true
+					if clean.ToolFailureStreaks[call.Name] > 1 {
+						clean.ToolFailureStreaks[call.Name]--
+					} else {
+						delete(clean.ToolFailureStreaks, call.Name)
+					}
+				}
 			}
 		}
 		msgs = msgs[:end]
 	}
-	if clean.CompletedTurns <= 0 || len(msgs) <= cp.BaseHistoryLen {
-		return nil
-	}
 	clean.Messages = slices.Clip(msgs)
 	clean.CacheMarks = ExtractCacheMarks(msgs)
+	if cp.StopReason != StopReasonNone || cp.LimitReminderUsed || cp.LimitReminderActive || cp.LimitReminderFired {
+		clean.DisabledToolTurns = 0
+		clean.WrapUpCauses = nil
+	}
 	clean.StopReason = StopReasonNone
 	clean.LimitReminderUsed, clean.LimitReminderActive, clean.LimitReminderFired = false, false, false
 	clean.FormatRetries = 0
+	if !clean.ValidFor("", clean.BaseHistoryLen) {
+		return nil
+	}
 	return &clean
 }
 
@@ -180,6 +218,128 @@ func CloneMessagesWithCacheMarks(messages []llm.Message, marks [][2]int) []llm.M
 	return out
 }
 
+// retryProgress keeps policy counters separate from the last clean
+// transcript. Updating the counters never commits a rejected tool pair.
+type retryProgress struct {
+	last         *TurnCheckpoint
+	budgetOutput int
+	publish      func(TurnCheckpoint)
+}
+
+func (p *retryProgress) sent(cause string) bool {
+	return p.last != nil && slices.Contains(p.last.WrapUpCauses, cause)
+}
+
+func (p *retryProgress) save(turn TurnCheckpoint, cause string, expired bool) {
+	if p.publish == nil {
+		return
+	}
+	turn.BudgetOutputTokens = p.budgetOutput
+	if !expired {
+		if p.last != nil {
+			turn.DisabledToolTurns = p.last.DisabledToolTurns
+			turn.WrapUpCauses = slices.Clone(p.last.WrapUpCauses)
+		}
+		if cause != "" && !p.sent(cause) {
+			turn.WrapUpCauses = append(turn.WrapUpCauses, cause)
+		}
+	}
+	p.last = &turn
+	p.publish(turn)
+}
+
+// Before the first tool round, refusals can still consume a retry allowance.
+// Keep only the initial task so there is no rejected conversation to replay.
+func (p *retryProgress) rejectToolTurn(cfg RunConfig, initial []llm.Part, usage llm.Usage) {
+	if p.publish == nil {
+		return
+	}
+	if p.last == nil && len(initial) > 0 {
+		prefix := append(slices.Clone(cfg.History), llm.Message{Role: "user", Parts: initial})
+		messages, marks := CheckpointMessages(prefix)
+		p.last = &TurnCheckpoint{Model: cfg.checkpointIdentity(), BaseHistoryLen: len(cfg.History), Messages: messages, CacheMarks: marks}
+	}
+	p.updateUsage(usage, true)
+}
+
+// Billed failures and rejected calls advance accounting, not history.
+func (p *retryProgress) updateUsage(usage llm.Usage, rejected bool) {
+	if p.last == nil || p.publish == nil {
+		return
+	}
+	turn := *p.last
+	turn.PriorUsage = usage
+	turn.BudgetOutputTokens = p.budgetOutput
+	if rejected {
+		turn.DisabledToolTurns++
+	}
+	p.last = &turn
+	p.publish(turn)
+}
+
+func (p *retryProgress) expire() {
+	if p.last != nil && (p.last.DisabledToolTurns != 0 || len(p.last.WrapUpCauses) > 0) {
+		turn := *p.last
+		turn.DisabledToolTurns = 0
+		turn.WrapUpCauses = nil
+		p.save(turn, "", true)
+	}
+}
+
+// A provider's own tokenizer can reject a request below the local estimate.
+// Keep unrelated 400s and timeouts out of this irreversible classification.
+func contextWindowRejected(err error) bool {
+	var stream *llm.StreamError
+	var httpErr *llm.HTTPError
+	var diagnostic string
+	switch {
+	case errors.As(err, &stream):
+		diagnostic = stream.Type + " " + stream.Code + " " + stream.Summary
+	case errors.As(err, &httpErr) && (httpErr.StatusCode == 400 || httpErr.StatusCode == 413 || httpErr.StatusCode == 422):
+		diagnostic = httpErr.Body
+	default:
+		return false
+	}
+	diagnostic = strings.ToLower(diagnostic)
+	for _, marker := range []string{"context_length_exceeded", "maximum context length", "prompt is too long", "exceeds the context window"} {
+		if strings.Contains(diagnostic, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckpointFits uses the same reserve as the live context fuse, including
+// the current endpoint's system text and tool schemas before the first request.
+func (cfg RunConfig) CheckpointFits(cp *TurnCheckpoint) bool {
+	if cp == nil {
+		return false
+	}
+	_, near := checkWindowSafetyFuse(cfg.ContextWindow, 0, cfg.System, toolDefs(cfg.Tools), cp.Messages, 0)
+	return !near
+}
+
+// Wrap-up signals apply only to this attempt. Tag the injected part itself,
+// so a search reminder in the same result and later reads remain replayable.
+func appendAttemptReminder(messages *[]llm.Message, frozenEnd int, text string) bool {
+	if !appendInlineReminder(messages, frozenEnd, text) {
+		return false
+	}
+	last := (*messages)[len(*messages)-1].Parts
+	last[len(last)-1].AttemptOnly = true
+	return true
+}
+
+// CheckpointMessages also handles a survey prefix inherited by another
+// worker. The live request and its provider cache marks are never mutated.
+func CheckpointMessages(messages []llm.Message) ([]llm.Message, [][2]int) {
+	out := CloneMessagesWithCacheMarks(messages, nil)
+	for i := range out {
+		out[i].Parts = slices.DeleteFunc(out[i].Parts, func(p llm.Part) bool { return p.AttemptOnly })
+	}
+	return out, ExtractCacheMarks(out)
+}
+
 func buildTurnCheckpoint(
 	model string,
 	completedTurns int,
@@ -189,12 +349,12 @@ func buildTurnCheckpoint(
 	stats Stats,
 	toolFailureStreaks map[string]int,
 ) TurnCheckpoint {
-	marks := ExtractCacheMarks(messages)
+	clean, marks := CheckpointMessages(messages)
 	return TurnCheckpoint{
 		Model:              model,
 		CompletedTurns:     completedTurns,
 		BaseHistoryLen:     baseHistoryLen,
-		Messages:           CloneMessagesWithCacheMarks(messages, marks),
+		Messages:           clean,
 		CacheMarks:         marks,
 		PriorUsage:         cumulativeUsage,
 		ToolCalls:          maps.Clone(stats.ToolCalls),

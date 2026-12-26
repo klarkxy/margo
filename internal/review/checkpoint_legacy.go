@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/store"
@@ -13,10 +14,11 @@ import (
 // The caller owns the new key. Never infer an old record's identity from
 // prompt text. Only the exact v7 fingerprint can claim its files.
 func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key string) error {
-	if !opts.Fresh {
-		if _, err := os.Lstat(filepath.Join(s.dir, key+".json")); !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+	if s.fresh != nil && !opts.Fresh {
+		return nil
+	}
+	if _, err := os.Lstat(filepath.Join(s.dir, key+".json")); !opts.Fresh && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	snap := opts.checklists
 	if snap == nil {
@@ -34,15 +36,32 @@ func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key 
 		return err
 	}
 	defer release()
-	if opts.Fresh {
-		return store.DeleteCheckpointFiles(s.dir, old)
-	}
-	cp, err := s.Load(old)
-	if err != nil || cp == nil || !cp.refreshRequirements(opts.Input.PR) {
+	marker := filepath.Join(s.dir, store.CheckpointImportMarker(old))
+	if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	// The v7 client still owns the old paths. A separate, empty marker
+	// prevents repeated imports after a fresh run or a completed v8 review.
+	mark := func() error {
+		f, err := os.OpenFile(marker, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	}
+	if opts.Fresh {
+		return mark()
+	}
+	cp, err := s.Load(old)
+	if err != nil || cp == nil {
+		return err
+	}
+	// An exact v7 match already includes this request's rendered issues.
+	cp.updateRequirements(opts.Input.PR, false)
 	cp.Key = key
+	cp.UpdatedAt = time.Now().UTC()
 	cp.setOwner(opts.Input)
+	cp.refreshMessages(common, opts)
 	// Link payloads before publishing the new record. A crash leaves either
 	// the original intact or both records readable. Only host-issued IDs for
 	// this head can become paths. Missing files still carry read evidence.
@@ -54,11 +73,21 @@ func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key 
 			_ = os.Remove(path)
 		}
 	}()
-	for id := range cp.Outputs {
+	for id, source := range cp.Outputs {
 		src := filepath.Join(s.dir, old+"."+id+".tmp")
 		dst := filepath.Join(s.dir, key+"."+id+".tmp")
 		info, err := os.Lstat(src)
-		if errors.Is(err, os.ErrNotExist) || err == nil && !info.Mode().IsRegular() {
+		if source.Unavailable || errors.Is(err, os.ErrNotExist) || err == nil && !info.Mode().IsRegular() {
+			// Missing data may still contribute delivered read evidence. Never
+			// let a pre-existing destination impersonate the missing payload.
+			if _, statErr := os.Lstat(dst); !errors.Is(statErr, os.ErrNotExist) {
+				if statErr != nil {
+					return statErr
+				}
+				return os.ErrExist
+			}
+			source.Unavailable = true
+			cp.Outputs[id] = source
 			continue
 		}
 		if err != nil {
@@ -76,5 +105,7 @@ func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key 
 		return err
 	}
 	linked = nil
-	return store.DeleteCheckpointFiles(s.dir, old)
+	// Old clients do not acquire our leases. Leave their original record,
+	// linked payloads and not-yet-checkpointed output paths intact.
+	return mark()
 }

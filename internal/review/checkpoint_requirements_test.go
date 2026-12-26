@@ -1,0 +1,82 @@
+package review
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/source"
+)
+
+func TestCheckpointRequirementIdentity(t *testing.T) {
+	link := source.LinkedIssue{Number: 12, Relation: "closing", Title: "valid", Body: "first\r\nsecond"}
+	unread := source.LinkedIssue{Number: 12, Relation: "closing", ReadError: "unavailable"}
+	mention := source.LinkedIssue{Number: 12, Relation: "mention", Body: link.Body}
+	for _, tc := range []struct {
+		name     string
+		from, to []source.LinkedIssue
+	}{
+		{"added", nil, []source.LinkedIssue{link}},
+		{"removed", []source.LinkedIssue{link}, nil},
+		{"promoted", []source.LinkedIssue{mention}, []source.LinkedIssue{link}},
+		{"downgraded", []source.LinkedIssue{link}, []source.LinkedIssue{mention}},
+		{"first successful read", []source.LinkedIssue{unread}, []source.LinkedIssue{link}},
+		{"first empty read", []source.LinkedIssue{unread}, []source.LinkedIssue{{Number: 12, Relation: "closing"}}},
+		{"changed relation", []source.LinkedIssue{link}, []source.LinkedIssue{{Number: 12, Relation: "requirement", Title: link.Title, Body: link.Body}}},
+		{"changed title", []source.LinkedIssue{link}, []source.LinkedIssue{{Number: 12, Relation: "closing", Title: "different", Body: link.Body}}},
+		{"changed number", []source.LinkedIssue{link}, []source.LinkedIssue{{Number: 13, Relation: "closing", Title: link.Title, Body: link.Body}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cp Checkpoint
+			if !cp.refreshRequirements(&source.PRRef{Issues: tc.from}) {
+				t.Fatal("initial observation rejected")
+			}
+			encoded, _ := json.Marshal(cp)
+			var loaded Checkpoint
+			if err := json.Unmarshal(encoded, &loaded); err != nil {
+				t.Fatal(err)
+			}
+			if loaded.refreshRequirements(&source.PRRef{Issues: tc.to}) {
+				t.Fatal("stale conclusions reused")
+			}
+			after, _ := json.Marshal(loaded)
+			if string(encoded) != string(after) {
+				t.Fatal("failed check modified saved requirements")
+			}
+		})
+	}
+}
+
+func TestCheckpointRequirementsRetainLastKnownFactsAcrossOutages(t *testing.T) {
+	link := source.LinkedIssue{Number: 12, Relation: "closing", Body: "one\r\ntwo", Title: "test"}
+	pr := &source.PRRef{Issues: []source.LinkedIssue{link}}
+	for _, earlyV8 := range []bool{true, false} {
+		var cp Checkpoint
+		cp.refreshRequirements(pr)
+		if earlyV8 {
+			cp.RequirementLinks = nil
+		}
+		cp.SurveyDone = true
+		outage := &source.PRRef{DiscoveryNote: "incomplete"}
+		if !cp.refreshRequirements(outage) || !cp.RequirementLinks.Incomplete || cp.Requirements[12] == "" {
+			t.Fatal("discovery failure lost facts")
+		}
+		missing := source.LinkedIssue{Number: 12, Relation: "closing", ReadError: "unavailable"}
+		if !cp.refreshRequirements(&source.PRRef{Issues: []source.LinkedIssue{missing}}) {
+			t.Fatal("read failure discarded healthy work")
+		}
+		same := link
+		same.Body = "one\ntwo"
+		same.DiscussionError = "timeout"
+		if !cp.refreshRequirements(&source.PRRef{Issues: []source.LinkedIssue{same}}) {
+			t.Fatal("equivalent body lost progress")
+		}
+		if !cp.refreshRequirements(outage) {
+			t.Fatal("second outage discarded progress")
+		}
+		changed := link
+		changed.Body = "new content"
+		if cp.refreshRequirements(&source.PRRef{Issues: []source.LinkedIssue{changed}}) {
+			t.Fatal("missed edit during outage")
+		}
+	}
+}

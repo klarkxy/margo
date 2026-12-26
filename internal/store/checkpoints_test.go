@@ -68,7 +68,7 @@ func TestCheckpointCapacityCountsPayloadsAndSkipsLeasedKeys(t *testing.T) {
 		return []string{putCheckpointFile(t, dir, key+".json", body, now.Add(-age)),
 			putCheckpointFile(t, dir, key+".payload.tmp", strings.Repeat(ch, 200), now.Add(-12*time.Hour))}
 	}
-	active, old, newest := add("a", 3*time.Hour), add("b", 2*time.Hour), add("c", time.Hour)
+	active, old, newest := add("a", 7*time.Hour), add("b", 6*time.Hour), add("c", 5*time.Hour)
 	release, err := AcquireCheckpoint(dir, strings.Repeat("a", 64))
 	if err != nil {
 		t.Fatal(err)
@@ -78,6 +78,79 @@ func TestCheckpointCapacityCountsPayloadsAndSkipsLeasedKeys(t *testing.T) {
 	checkCheckpointFiles(t, true, active...)
 	checkCheckpointFiles(t, false, old...)
 	checkCheckpointFiles(t, true, newest...)
+}
+
+func TestCheckpointGraceSurvivesCapacityAndExpiry(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	aged := now.Add(-2 * CheckpointTTL)
+	pending := putCheckpointFile(t, dir, strings.Repeat("a", 64)+".pending.tmp", "live", now.Add(-2*time.Hour))
+	key := strings.Repeat("b", 64)
+	record := putCheckpointFile(t, dir, key+".json", `{"outputs":{"old":{}}}`, aged)
+	old := putCheckpointFile(t, dir, key+".old.tmp", "previous", aged)
+	atomicFile := putCheckpointFile(t, dir, "."+key+".atomic.tmp", "partial", now.Add(-30*time.Minute))
+	recentKey := strings.Repeat("c", 64)
+	recent := putCheckpointFile(t, dir, recentKey+".json", `{"outputs":{"prior":{}}}`, now)
+	prior := putCheckpointFile(t, dir, recentKey+".prior.tmp", "retained", now.Add(-8*time.Hour))
+	idle := putCheckpointFile(t, dir, strings.Repeat("d", 64)+".json", "abandoned", now.Add(-12*time.Hour))
+	cleanupCheckpoints(dir, now, 1)
+	checkCheckpointFiles(t, true, pending, record, old, atomicFile, recent, prior)
+	checkCheckpointFiles(t, false, idle)
+	cleanupCheckpoints(dir, now.Add(5*time.Hour), 1)
+	checkCheckpointFiles(t, false, pending, record, old, atomicFile, recent, prior)
+}
+
+func TestCheckpointImportMarkerLifetime(t *testing.T) {
+	dir, key, now := t.TempDir(), strings.Repeat("f", 64), time.Now()
+	old := now.Add(-6 * time.Hour)
+	record := putCheckpointFile(t, dir, key+".json", "{}", old)
+	marker := putCheckpointFile(t, dir, CheckpointImportMarker(key), "", old)
+	cleanupCheckpoints(dir, now, checkpointCacheBytes)
+	checkCheckpointFiles(t, true, record, marker)
+	cleanupCheckpoints(dir, now.Add(CheckpointTTL), checkpointCacheBytes)
+	checkCheckpointFiles(t, false, record, marker)
+	putCheckpointFile(t, dir, CheckpointImportMarker(key), "", old)
+	cleanupCheckpoints(dir, now, checkpointCacheBytes)
+	checkCheckpointFiles(t, false, marker)
+}
+
+func TestCheckpointEvictionAccountsForOverlappingCleanup(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	old := putCheckpointFile(t, dir, strings.Repeat("a", 64)+".json", "12345678", now.Add(-12*time.Hour))
+	newer := putCheckpointFile(t, dir, strings.Repeat("b", 64)+".json", "12345678", now.Add(-8*time.Hour))
+	groups, err := checkpointInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	evictCheckpoints(dir, groups, now, 8)
+	checkCheckpointFiles(t, true, newer)
+}
+
+func TestCheckpointPruneUsesWriterTimeAndRechecksUnderLease(t *testing.T) {
+	dir := t.TempDir()
+	key := strings.Repeat("b", 64)
+	now := time.Now().UTC().Truncate(time.Second)
+	cutoff := now.Add(200 * time.Millisecond)
+	record := func(stamp time.Time) string {
+		return putCheckpointFile(t, dir, key+".json", `{"pr":"o/r#9","head":"a","key":"`+key+`","updated_at":"`+stamp.Format(time.RFC3339Nano)+`"}`, now)
+	}
+	for _, when := range []time.Time{time.Time{}, cutoff, now.Add(600 * time.Millisecond)} {
+		path := record(when)
+		if err := PruneCheckpoints(dir, func(pr, head string, written time.Time) bool { return written.Before(cutoff) }); err != nil {
+			t.Fatal(err)
+		}
+		checkCheckpointFiles(t, true, path)
+	}
+	path := record(now.Add(100 * time.Millisecond))
+	if err := PruneCheckpoints(dir, func(pr, head string, written time.Time) bool {
+		record(now.Add(600 * time.Millisecond))
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkCheckpointFiles(t, true, path)
 }
 
 func TestCheckpointScanCannotDeleteReplacedOrNewlyAdoptedFiles(t *testing.T) {

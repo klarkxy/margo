@@ -54,13 +54,14 @@ type CompletedReviewer struct {
 }
 
 type Checkpoint struct {
-	PR                   string         `json:"pr,omitempty"`
-	Head                 string         `json:"head,omitempty"`
-	DiscussionIncomplete bool           `json:"discussion_incomplete,omitempty"`
-	Version              int            `json:"version"`
-	Key                  string         `json:"key"`
-	UpdatedAt            time.Time      `json:"updated_at"`
-	Requirements         map[int]string `json:"requirements,omitempty"`
+	PR                   string            `json:"pr,omitempty"`
+	Head                 string            `json:"head,omitempty"`
+	DiscussionIncomplete bool              `json:"discussion_incomplete,omitempty"`
+	Version              int               `json:"version"`
+	Key                  string            `json:"key"`
+	UpdatedAt            time.Time         `json:"updated_at"`
+	Requirements         map[int]string    `json:"requirements,omitempty"`
+	RequirementLinks     *requirementLinks `json:"requirement_links,omitempty"`
 
 	SurveyDone     bool          `json:"survey_done,omitempty"`
 	SurveyEndpoint string        `json:"survey_endpoint,omitempty"`
@@ -86,7 +87,8 @@ type Checkpoint struct {
 }
 
 type CheckpointStore struct {
-	dir string
+	dir   string
+	fresh *freshCheckpoints
 }
 
 func NewCheckpointStore(dir string) *CheckpointStore {
@@ -148,6 +150,11 @@ func (s *CheckpointStore) Save(cp *Checkpoint) error {
 		return err
 	}
 	defer release()
+	if cp.PR != "" && cp.Head != "" && cp.UpdatedAt.IsZero() {
+		snap := *cp
+		snap.UpdatedAt = time.Now().UTC()
+		cp = &snap
+	}
 	return s.save(context.Background(), cp)
 }
 
@@ -293,6 +300,13 @@ func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSn
 		}
 	} else {
 		writePart(common.Repository)
+		if legacy && opts.Input != nil && opts.Input.PR != nil {
+			// v7 counted CR and LF separately before applying excerpt limits.
+			raw := renderPullRequestText(opts.Input.PR, func(s string) string { return s })
+			if raw != renderPullRequest(opts.Input.PR) {
+				common.Change = buildCommonWithPullRequest(opts.Input, opts.Language, opts.ContextWindow, raw).Change
+			}
+		}
 		writePart(common.Change)
 	}
 	hints := common.changeHintsFor(opts.Input)
@@ -309,7 +323,7 @@ func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSn
 	writePart(strings.ToLower(strings.TrimSpace(opts.Intensity)))
 	writePart(strconv.Itoa(scaleBudget.DirectionMaxTurns))
 	if opts.Input != nil && len(opts.Input.Prior) > 0 {
-		writePart(RecheckTask(opts.Input.Prior, opts.Language))
+		writePart(recheckTaskText(opts.Input.Prior, opts.Language, legacy))
 	} else {
 		writePart("")
 	}
@@ -403,9 +417,6 @@ func writeToolContract(write func(string)) {
 func newCheckpointCoordinator(s *CheckpointStore, key, endpoint string, fresh bool) *checkpointCoordinator {
 	if s == nil {
 		return nil
-	}
-	if fresh {
-		_ = store.DeleteCheckpointFiles(s.dir, key)
 	}
 	var cp Checkpoint
 	if !fresh {
@@ -547,10 +558,9 @@ func (c *checkpointCoordinator) recordSurveyDone(res agent.Result, report AgentR
 	if c == nil {
 		return
 	}
-	marks := agent.ExtractCacheMarks(res.Messages)
+	clonedMsgs, marks := agent.CheckpointMessages(res.Messages)
 	repCopy := report
 	repCopy.Files = slices.Clone(report.Files)
-	clonedMsgs := agent.CloneMessagesWithCacheMarks(res.Messages, marks)
 
 	c.mu.Lock()
 	if c.closed {

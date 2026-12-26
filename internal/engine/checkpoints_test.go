@@ -76,6 +76,51 @@ func TestCheckpointCleanupOnObservedPushAndConfirmedClose(t *testing.T) {
 	checkPRCheckpoint(t, dir, legacy, true)
 }
 
+func TestCheckpointFinishUsesActualRevision(t *testing.T) {
+	for _, outcome := range []string{"draft", "noop"} {
+		t.Run(outcome, func(t *testing.T) {
+			h := newHarness(t)
+			dir := t.TempDir()
+			h.engine.executor = checkpointExecutor{h.exec, review.NewCheckpointStore(dir)}
+			h.cfg.Watch.Debounce = "1ms"
+			h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "scheduled"))}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			h.advance(2 * time.Millisecond)
+			a := h.awaitStarted()
+			if a.Head != "scheduled" || a.ExpectedHead != "" {
+				t.Fatalf("want unpinned attempt: %+v", a)
+			}
+			old := seedPRCheckpoint(t, dir, "a", "o/r#1", "scheduled")
+			completed := seedPRCheckpoint(t, dir, "b", "o/r#1", "actual")
+			other := seedPRCheckpoint(t, dir, "c", "o/r#2", "actual")
+			pull := openPull(1, "me", "actual")
+			result := ExecResult{Model: "m", Pull: &pull, SkippedNoOp: outcome == "noop"}
+			if !result.SkippedNoOp {
+				result.Draft = draftFor("o", "r", 1, "actual")
+			}
+			v := h.finishAndWait(a.ID, result)
+			if v.Outcome != state.OutcomeSucceeded || v.Head != "actual" {
+				t.Fatalf("wrong durable revision: %+v", v)
+			}
+			h.stop()
+			// The harness bounds graceful shutdown at 100 ms. Wait for the
+			// actual background sweep before inspecting either file.
+			h.engine.bgWG.Wait()
+			checkPRCheckpoint(t, dir, old, false)
+			checkPRCheckpoint(t, dir, completed, false)
+			checkPRCheckpoint(t, dir, other, true)
+			if result.SkippedNoOp {
+				heads := h.book.CoveredHeads(a.PR)
+				if !heads["actual"] || heads["scheduled"] {
+					t.Fatalf("covered %v", heads)
+				}
+			}
+		})
+	}
+}
+
 func TestCheckpointCleanupAfterDurablePartialDraft(t *testing.T) {
 	h := newHarness(t)
 	dir := t.TempDir()
@@ -97,6 +142,7 @@ func TestCheckpointCleanupAfterDurablePartialDraft(t *testing.T) {
 		t.Fatalf("finish: %+v", v)
 	}
 	h.stop()
+	h.engine.bgWG.Wait()
 	checkPRCheckpoint(t, dir, one, false)
 	checkPRCheckpoint(t, dir, two, false)
 	checkPRCheckpoint(t, dir, other, true)

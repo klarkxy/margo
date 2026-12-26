@@ -151,7 +151,7 @@ func checkpointInventory(dir string) (map[string]*checkpointFiles, error) {
 		if !record {
 			var rest string
 			key, rest, _ = strings.Cut(strings.TrimPrefix(name, "."), ".")
-			if !strings.HasSuffix(rest, ".tmp") || ValidateCheckpointKey(key) != nil {
+			if (!strings.HasSuffix(rest, ".tmp") && name != CheckpointImportMarker(key)) || ValidateCheckpointKey(key) != nil {
 				continue
 			}
 		}
@@ -234,7 +234,7 @@ func DeleteCheckpointFiles(dir, key string) error {
 	var errs []error
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.IsDir() && strings.HasPrefix(strings.TrimPrefix(name, "."), key+".") && strings.HasSuffix(name, ".tmp") {
+		if !entry.IsDir() && (name == CheckpointImportMarker(key) || strings.HasPrefix(strings.TrimPrefix(name, "."), key+".") && strings.HasSuffix(name, ".tmp")) {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
 				errs = append(errs, err)
 			}
@@ -243,26 +243,50 @@ func DeleteCheckpointFiles(dir, key string) error {
 	return errors.Join(errs...)
 }
 
+func checkpointTempInGrace(tmp os.FileInfo, now time.Time) bool {
+	age := orphanOutputTmpAge
+	if strings.HasPrefix(tmp.Name(), ".") {
+		age = orphanCheckpointTmpAge
+	}
+	return !tmp.ModTime().Before(now.Add(-age))
+}
+
+// A running v7 writer does not take a lease. Protect recently written old
+// records, atomic writes and outputs, including a result saved before the
+// first JSON. PR metadata identifies lease-aware writers.
+func (g *checkpointFiles) legacyWriterPossible(dir string, now time.Time) bool {
+	if g.record != nil && checkpointOwner(filepath.Join(dir, g.record.Name()), g.key).pr != "" {
+		return false
+	}
+	if g.record != nil && !g.record.ModTime().Before(now.Add(-orphanOutputTmpAge)) {
+		return true
+	}
+	for _, tmp := range g.temps {
+		if tmp.Name() != CheckpointImportMarker(g.key) && checkpointTempInGrace(tmp, now) {
+			return true
+		}
+	}
+	return false
+}
+
 func cleanupCheckpoints(dir string, now time.Time, limit int64) {
 	groups, err := checkpointInventory(dir)
 	if err != nil {
 		return
 	}
 	var total int64
-	var retained []*checkpointFiles
 	for _, group := range groups {
 		expired := group.record != nil && group.modified.Before(now.Add(-CheckpointTTL))
 		needSweep := false
 		for _, tmp := range group.temps {
-			if tmp.ModTime().Before(now.Add(-orphanOutputTmpAge)) ||
-				strings.HasPrefix(tmp.Name(), ".") && tmp.ModTime().Before(now.Add(-orphanCheckpointTmpAge)) {
+			if !checkpointTempInGrace(tmp, now) {
 				needSweep = true
 				break
 			}
 		}
 		if expired || needSweep {
 			if release := group.acquire(dir); release != nil {
-				if expired {
+				if expired && !group.legacyWriterPossible(dir, now) {
 					err := group.remove(dir)
 					release()
 					if err == nil {
@@ -274,6 +298,23 @@ func cleanupCheckpoints(dir string, now time.Time, limit int64) {
 				}
 			}
 		}
+		total += group.size
+	}
+	if total <= limit {
+		return
+	}
+	// TTL and orphan removal (or an overlapping PR event) may have freed
+	// only part of a group. Recount before considering any live records.
+	groups, err = checkpointInventory(dir)
+	if err == nil {
+		evictCheckpoints(dir, groups, now, limit)
+	}
+}
+
+func evictCheckpoints(dir string, groups map[string]*checkpointFiles, now time.Time, limit int64) {
+	var total int64
+	var retained []*checkpointFiles
+	for _, group := range groups {
 		total += group.size
 		if group.size > 0 {
 			retained = append(retained, group)
@@ -294,13 +335,46 @@ func cleanupCheckpoints(dir string, now time.Time, limit int64) {
 			break
 		}
 		if release := group.acquire(dir); release != nil {
-			if group.remove(dir) == nil {
-				total -= group.size
+			if group.legacyWriterPossible(dir, now) {
+				release()
+				continue
 			}
+			err := group.remove(dir)
 			release()
+			if err == nil {
+				total -= group.size
+				continue
+			}
 		}
+		// The group may have disappeared between inventory and acquisition,
+		// or only some removals succeeded. Do not evict a second record on
+		// account of bytes already freed by the first.
+		total -= group.missingBytes(dir)
 	}
 }
+
+func (g *checkpointFiles) missingBytes(dir string) int64 {
+	var freed int64
+	check := func(file os.FileInfo) {
+		current, err := os.Lstat(filepath.Join(dir, file.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			freed += file.Size()
+		} else if err == nil && current.Size() < file.Size() {
+			freed += file.Size() - current.Size()
+		}
+	}
+	if g.record != nil {
+		check(g.record)
+	}
+	for _, tmp := range g.temps {
+		check(tmp)
+	}
+	return freed
+}
+
+// Do not use .tmp: an older client would discard the marker after an hour.
+// Reclaim it with the source, or as an orphan if an older client deletes it.
+func CheckpointImportMarker(key string) string { return "." + key + ".imported" }
 
 // A saved result can predate the latest checkpoint that still refers to it.
 // Keep the orphan grace periods for older writers without leases.
@@ -312,14 +386,13 @@ func (g *checkpointFiles) pruneOrphans(dir string, now time.Time) {
 	var readErr error
 	for _, tmp := range g.temps {
 		name := tmp.Name()
-		if strings.HasPrefix(name, ".") {
-			if !tmp.ModTime().Before(now.Add(-orphanCheckpointTmpAge)) {
-				continue
-			}
-		} else {
-			if !tmp.ModTime().Before(now.Add(-orphanOutputTmpAge)) {
-				continue
-			}
+		if g.record != nil && name == CheckpointImportMarker(g.key) {
+			continue
+		}
+		if checkpointTempInGrace(tmp, now) {
+			continue
+		}
+		if !strings.HasPrefix(name, ".") {
 			if !read && g.record != nil {
 				read = true
 				var data []byte
@@ -341,16 +414,22 @@ func (g *checkpointFiles) pruneOrphans(dir string, now time.Time) {
 
 // Only inspect the small leading identity fields. Older JSON without a PR
 // identity is eligible for TTL/size eviction, never guessed from its contents.
-func checkpointOwner(path, key string) (pr, head string) {
+type checkpointIdentity struct {
+	pr, head string
+	updated  time.Time
+}
+
+func checkpointOwner(path, key string) checkpointIdentity {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", ""
+		return checkpointIdentity{}
 	}
 	defer f.Close()
 	dec := json.NewDecoder(io.LimitReader(f, 4096))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
-		return "", ""
+		return checkpointIdentity{}
 	}
+	var owner checkpointIdentity
 	var savedKey string
 	for dec.More() {
 		field, err := dec.Token()
@@ -363,17 +442,19 @@ func checkpointOwner(path, key string) (pr, head string) {
 		}
 		switch field {
 		case "pr":
-			_ = json.Unmarshal(value, &pr)
+			_ = json.Unmarshal(value, &owner.pr)
 		case "head":
-			_ = json.Unmarshal(value, &head)
+			_ = json.Unmarshal(value, &owner.head)
+		case "updated_at":
+			_ = json.Unmarshal(value, &owner.updated)
 		case "key":
 			_ = json.Unmarshal(value, &savedKey)
 		}
-		if pr != "" && head != "" && savedKey == key {
-			return pr, head
+		if owner.pr != "" && owner.head != "" && !owner.updated.IsZero() && savedKey == key {
+			return owner
 		}
 	}
-	return "", ""
+	return checkpointIdentity{}
 }
 
 // PruneCheckpoints removes whole inactive records matched by an engine event.
@@ -387,12 +468,16 @@ func PruneCheckpoints(dir string, remove func(pr, head string, modified time.Tim
 		if group.record == nil || ValidateCheckpointKey(group.key) != nil {
 			continue
 		}
-		pr, head := checkpointOwner(filepath.Join(dir, group.record.Name()), group.key)
-		if pr == "" || !remove(pr, head, group.modified) {
+		path := filepath.Join(dir, group.record.Name())
+		owner := checkpointOwner(path, group.key)
+		if owner.pr == "" || !remove(owner.pr, owner.head, owner.updated) {
 			continue
 		}
 		if release := group.acquire(dir); release != nil {
-			errs = append(errs, group.remove(dir))
+			// Coarse mtimes cannot distinguish a newer save within the same tick.
+			if checkpointOwner(path, group.key) == owner {
+				errs = append(errs, group.remove(dir))
+			}
 			release()
 		}
 	}

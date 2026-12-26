@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestGitHubReviewTextUsesLF(t *testing.T) {
+func TestGitHubPreservesRawReviewText(t *testing.T) {
 	client := issueTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/o/r/pulls/7", "/repos/o/r/issues/7":
@@ -20,7 +20,7 @@ func TestGitHubReviewTextUsesLF(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	const want = "a\nb\nc"
+	const want = "a\r\nb\rc"
 	ctx := t.Context()
 	pr, err := client.GetPR(ctx, "o", "r", 7)
 	if err != nil || pr.Body != want {

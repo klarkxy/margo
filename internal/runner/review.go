@@ -116,6 +116,11 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			cpStore = defaultStore
 		}
 	}
+	if opts.Fresh && cpStore != nil {
+		var release func()
+		cpStore, release = cpStore.ForFreshRun()
+		defer release()
+	}
 	canonical := func(endpoint string) string { return store.CanonicalModelEndpoint(cfg, endpoint) }
 	pool := opts.Pool
 	if pool == nil {

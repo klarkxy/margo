@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-// NormalizeText canonicalizes GitHub prose before excerpting or comparing it.
-// GitHub's web editor and API clients can submit different line endings.
+// NormalizeText canonicalizes prose for model input. Keep GitHub responses
+// byte-exact for persisted comment identities and legacy checkpoint keys.
 func NormalizeText(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 }
@@ -78,7 +78,7 @@ func (c *Client) PullReviewsPage(ctx context.Context, owner, repo string, number
 			ID:          item.ID,
 			Author:      item.User.Login,
 			State:       item.State,
-			Body:        NormalizeText(item.Body),
+			Body:        item.Body,
 			CommitID:    item.CommitID,
 			SubmittedAt: item.SubmittedAt,
 		}
@@ -121,7 +121,7 @@ func (c *Client) PullReviewCommentsPage(ctx context.Context, owner, repo string,
 			ReviewID:          item.ReviewID,
 			InReplyToID:       item.InReplyToID,
 			Author:            item.User.Login,
-			Body:              NormalizeText(item.Body),
+			Body:              item.Body,
 			Path:              item.Path,
 			Line:              item.Line,
 			StartLine:         item.StartLine,

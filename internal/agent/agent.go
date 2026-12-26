@@ -60,6 +60,7 @@ type RunConfig struct {
 	RemainingTime             func() (remaining time.Duration, total time.Duration, ok bool)
 	History                   []llm.Message
 	Resume                    *TurnCheckpoint
+	OnStart                   func(*TurnCheckpoint) // Validated, read-only checkpoint or nil for a fresh start.
 	OnCheckpoint              func(TurnCheckpoint)
 	Logger                    Logger
 	Observer                  Observer
@@ -156,6 +157,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	limitReminderActive := false
 	contextFuseActive := false
 	peerWrapUpFired := false
+	progress := retryProgress{publish: cfg.OnCheckpoint}
 	priorSearchRounds := 0
 	priorSearchFired := false
 	startTurn := 1
@@ -163,8 +165,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	degradedEffortCap := ""
 
 	cfg.Resume = cfg.Resume.ForRetry(cfg.MaxTurns, cfg.MaxTokens)
-	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
+	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) && cfg.CheckpointFits(cfg.Resume) {
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
+		progress.last = cfg.Resume
+		progress.budgetOutput = cfg.Resume.PriorBudgetOutput()
+		peerWrapUpFired = progress.sent("peer_wrapup")
 		priorUsage = cfg.Resume.PriorUsage
 		stats.Turns = cfg.Resume.CompletedTurns
 		for k, v := range cfg.Resume.ToolCalls {
@@ -184,11 +189,17 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 	}
 
+	if cfg.OnStart != nil {
+		cfg.OnStart(progress.last)
+	}
 	logged := len(messages)
 	frozenEnd := frozenPrefixLen(baseHistoryLen, len(initial), messages)
 	searchCheckpoint := newSearchCheckpointTracker(cfg.SearchCheckpointAfter, cfg.SearchCheckpointText, priorSearchRounds, priorSearchFired)
 	defer func() {
 		res.Usage = deltaUsage
+		if res.Stats.StopReason == StopReasonDeadline || res.Stats.StopReason == StopReasonTokens || errors.Is(runErr, context.DeadlineExceeded) {
+			progress.expire()
+		}
 	}()
 	cumulativeUsage := func() llm.Usage {
 		u := priorUsage
@@ -204,10 +215,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		st.ToolCalls = calls
 		return st
 	}
-	emitCheckpoint := func(completedTurn int) {
+	captureCheckpoint := func(completedTurn int) *TurnCheckpoint {
 		if cfg.OnCheckpoint == nil || ctx.Err() != nil || completedTurn >= cfg.MaxTurns ||
 			limitReminderUsed || contextFuseActive || stats.FormatRetries != 0 {
-			return
+			return nil
 		}
 		cp := buildTurnCheckpoint(
 			cpModel,
@@ -220,7 +231,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		)
 		cp.SearchCheckpointRounds, cp.SearchCheckpointFired = searchCheckpoint.state()
 		cp.DegradedEffortCap = degradedEffortCap
-		cfg.OnCheckpoint(cp)
+		return &cp
 	}
 
 	defs := toolDefs(cfg.Tools)
@@ -297,12 +308,15 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				fn()
 			}
 		}
+		if cfg.OnCheckpoint != nil || cfg.OnLiveEvent != nil {
+			onFailedUsage = func(u llm.Usage) {
+				progress.budgetOutput += u.BudgetOutputTokens()
+				emitLive(cfg.OnLiveEvent, LiveEvent{Kind: LiveEventFailedUsage, Turn: turn, Usage: &u})
+			}
+		}
 		if cfg.OnLiveEvent != nil || cfg.OnFirstResponse != nil || cfg.Logger != nil {
 			currentTurn := turn
 			if cfg.OnLiveEvent != nil {
-				onFailedUsage = func(u llm.Usage) {
-					cfg.OnLiveEvent(LiveEvent{Kind: LiveEventFailedUsage, Turn: currentTurn, Usage: &u})
-				}
 				onStreamEvent = func(ev llm.Event) {
 					switch ev.Kind {
 					case llm.EventReasoningDelta:
@@ -346,12 +360,17 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
 		})
 		deltaUsage.Add(retryUsage)
+		if err != nil && retryUsage != (llm.Usage{}) && ctx.Err() == nil {
+			progress.updateUsage(cumulativeUsage(), false)
+		}
 		if elapsed := time.Since(reqStart); elapsed > slowest {
 			slowest = elapsed
 		}
 		if err != nil {
 			if stats.StopReason == StopReasonNone {
-				if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				if contextWindowRejected(err) {
+					stats.StopReason = StopReasonContextWindow
+				} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					stats.StopReason = StopReasonDeadline
 				} else if cfg.RemainingTime != nil {
 					if rem, _, ok := cfg.RemainingTime(); ok && rem <= 0 {
@@ -364,6 +383,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		fireFirstResp()
 		assistant, usage, stopReason := reply.message, reply.usage, reply.stopReason
 		deltaUsage.Add(usage)
+		progress.budgetOutput += usage.BudgetOutputTokens()
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 		estPromptTokens := 0
 		if cfg.Observer != nil && lastPromptTokens == 0 {
@@ -499,10 +519,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				injectedCause = "search_checkpoint"
 			}
 		}
-		// Save the completed tool round before injecting attempt-local reminders.
+		// Capture the completed tool round before injecting attempt-local reminders.
 		// A wrap-up or failed final reply must never replace the last clean turn.
+		var snapshot *TurnCheckpoint
 		if !contextNear && turnToolChoice != llm.ToolChoiceNone && (cfg.MaxTokens <= 0 || cumAfter.Total() < cfg.MaxTokens) {
-			emitCheckpoint(turn)
+			snapshot = captureCheckpoint(turn)
 		}
 		if contextNear {
 			// The fuse can replace or remove previous tool results.
@@ -542,12 +563,21 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		} else if !peerWrapUpFired && !limitReminderActive && cfg.WrapUpSignal != nil {
 			select {
 			case msg, ok := <-cfg.WrapUpSignal:
-				if ok && appendInlineReminder(&messages, frozenEnd, msg) {
+				if ok && appendAttemptReminder(&messages, frozenEnd, msg) {
 					peerWrapUpFired = true
 					injectedCause = "peer_wrapup"
 				}
 			default:
 			}
+		}
+		if snapshot != nil {
+			cause := ""
+			if injectedCause == "peer_wrapup" {
+				cause = injectedCause
+			}
+			progress.save(*snapshot, cause, limitReason == StopReasonDeadline || limitReason == StopReasonTokens)
+		} else if turnToolChoice == llm.ToolChoiceNone && !limitReminderUsed && !contextFuseActive && ctx.Err() == nil {
+			progress.rejectToolTurn(cfg, initial, cumulativeUsage())
 		}
 		if cfg.Observer != nil {
 			cfg.Observer.OnTurn(TurnEvent{

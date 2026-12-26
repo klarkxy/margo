@@ -61,8 +61,8 @@ func TestLegacyCheckpointUpgradeOwnsBothKeysAndPreservesOutputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed, release := beginCheckpoint(opts, common, key)
-	if failed.cp.SurveyDone {
-		t.Error("published incomplete upgrade")
+	if failed != nil {
+		t.Error("conflicting destination must disable persistence for this attempt")
 	}
 	release()
 	if data, err := os.ReadFile(payload(key)); err != nil || string(data) != "unrelated" {
@@ -80,11 +80,11 @@ func TestLegacyCheckpointUpgradeOwnsBothKeysAndPreservesOutputs(t *testing.T) {
 	if !current.cp.SurveyDone || current.cp.PR != "o/r#7" || current.cp.Head != in.Head || len(current.cp.Outputs) != 1 {
 		t.Fatalf("upgrade lost identity or survey: %+v", current.cp)
 	}
-	if got, err := s.Load(old); err != nil || got != nil {
-		t.Fatal("legacy record still visible")
+	if got, err := s.Load(old); err != nil || got == nil || !got.SurveyDone {
+		t.Fatal("migration removed legacy record")
 	}
-	if _, err := os.Stat(payload(old)); !os.IsNotExist(err) {
-		t.Fatal("legacy output still visible")
+	if data, err := os.ReadFile(payload(old)); err != nil || string(data) != "original" {
+		t.Fatal("legacy reader lost its original output")
 	}
 	outputs := agent.ResumeOutputs(dir, key, in.Head, current.cp.Outputs)
 	defer outputs.CloseKeeping(current.cp.Outputs)

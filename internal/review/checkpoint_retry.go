@@ -16,15 +16,22 @@ func (c *checkpointCoordinator) runAgent(ctx context.Context, name string, clien
 	cfg.Resume, cfg.OnCheckpoint = c.agentHooks(name, cfg)
 	// A fallback endpoint can hit its own fuse before it has produced any
 	// checkpoint. It must not erase another endpoint's resumable history.
-	ownsTurn := cfg.Resume != nil
-	if save := cfg.OnCheckpoint; !ownsTurn && save != nil {
+	ownsTurn := false
+	onStart := cfg.OnStart
+	cfg.OnStart = func(accepted *agent.TurnCheckpoint) {
+		ownsTurn = accepted != nil
+		if onStart != nil {
+			onStart(accepted)
+		}
+		if seed != nil {
+			seed(accepted)
+		}
+	}
+	if save := cfg.OnCheckpoint; save != nil {
 		cfg.OnCheckpoint = func(turn agent.TurnCheckpoint) {
 			ownsTurn = true
 			save(turn)
 		}
-	}
-	if seed != nil {
-		seed(cfg.Resume)
 	}
 	res, err := runAgent(ctx, client, cfg, initial)
 	if ownsTurn {
@@ -63,7 +70,13 @@ func (c *checkpointCoordinator) agentHooks(name string, cfg agent.RunConfig) (*a
 			resume = workerHistoryForRetry(clean, cfg)
 		}
 	}
-	return resume, func(next agent.TurnCheckpoint) { c.saveTurn(name, next) }
+	return resume, func(next agent.TurnCheckpoint) {
+		if next.CompletedTurns == 0 && next.DisabledToolTurns == 0 {
+			c.clearInProgressAgent(name)
+			return
+		}
+		c.saveTurn(name, next)
+	}
 }
 
 // The same endpoint can switch between a verbatim and a slim survey handoff
@@ -99,6 +112,9 @@ func workerHistoryForRetry(turn *agent.TurnCheckpoint, cfg agent.RunConfig) *age
 		if mark[0] >= n && mark[0] < len(turn.Messages) {
 			rebased.CacheMarks = append(rebased.CacheMarks, [2]int{mark[0] - n + len(cfg.History), mark[1]})
 		}
+	}
+	if !agent.RebaseReadReceipts(turn, &rebased) {
+		return nil
 	}
 	return &rebased
 }

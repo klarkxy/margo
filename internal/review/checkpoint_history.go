@@ -69,7 +69,8 @@ func marshalCheckpointRecord(cp *Checkpoint) ([]byte, error) {
 	for _, name := range slices.Sorted(maps.Keys(cp.InProgressAgents)) {
 		worker := cp.InProgressAgents[name]
 		n := worker.BaseHistoryLen
-		if n <= 0 || worker.Model == "" || !worker.ValidFor(worker.Model, n) {
+		// Keep accounting-only entries inline so older readers can ignore them.
+		if n <= 0 || worker.CompletedTurns == 0 || worker.Model == "" || !worker.ValidFor(worker.Model, n) {
 			continue
 		}
 		prefix := worker.Messages[:n]

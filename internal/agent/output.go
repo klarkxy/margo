@@ -199,8 +199,9 @@ func modelOutput(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out stri
 // ResultSource keeps host file paths out of checkpoint data. Only host-issued result IDs
 // are resolved inside the checkpoint directory.
 type ResultSource struct {
-	Head    string       `json:"head"`
-	Windows []ReadWindow `json:"windows,omitempty"`
+	Unavailable bool         `json:"unavailable,omitempty"` // Evidence only, even if a file appears later.
+	Head        string       `json:"head"`
+	Windows     []ReadWindow `json:"windows,omitempty"`
 }
 
 func (s *OutputStore) resultPath(id string) string {
@@ -218,7 +219,7 @@ func ResumeOutputs(dir, key, head string, sources map[string]ResultSource) *Outp
 			continue
 		}
 		name := s.resultPath(id)
-		if info, err := os.Lstat(name); err != nil || !info.Mode().IsRegular() || info.Size() > maxToolResult {
+		if info, err := os.Lstat(name); src.Unavailable || err != nil || !info.Mode().IsRegular() || info.Size() > maxToolResult {
 			// History can still establish delivered evidence after the payload expires.
 			name = ""
 		}
@@ -231,7 +232,7 @@ func (s *OutputStore) Sources() map[string]ResultSource {
 	sources := make(map[string]ResultSource)
 	s.files.Range(func(key, value any) bool {
 		saved := value.(savedResult)
-		sources[key.(string)] = ResultSource{saved.head, saved.windows}
+		sources[key.(string)] = ResultSource{Head: saved.head, Windows: saved.windows, Unavailable: saved.name == ""}
 		return true
 	})
 	return sources
