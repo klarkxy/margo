@@ -199,6 +199,10 @@ func (p *WorkerPool) canReserveLaneLocked(endpoints []string, urgent bool) bool 
 	if p.total >= p.globalLimit || p.availableSlotsLocked(urgent) == 0 {
 		return false
 	}
+	return p.canReserveModelLocked(endpoints, urgent, nil)
+}
+
+func (p *WorkerPool) canReserveModelLocked(endpoints []string, urgent bool, except *PoolLane) bool {
 	incoming := p.normalizedBucketsLocked(endpoints)
 	if len(incoming) == 0 {
 		return true
@@ -210,7 +214,7 @@ func (p *WorkerPool) canReserveLaneLocked(endpoints []string, urgent bool) bool 
 	}
 	match := p.modelMatcherLocked("")
 	for lane := range p.lanes {
-		if p.reservesLocked(lane, urgent) {
+		if lane != except && p.reservesLocked(lane, urgent) {
 			match(p.normalizedBucketsLocked(lane.endpoints))
 		}
 	}
@@ -259,6 +263,51 @@ func (p *WorkerPool) modelMatcherLocked(afterBucket string) func(modelBuckets) b
 	}
 }
 
+// BindLaneEndpoint chooses a home in runner preference order and narrows the
+// admission to that model before client setup. A flexible lane may move to
+// preserve another start or a ready PR. Failover never renews the grace timer.
+func (p *WorkerPool) BindLaneEndpoint(ctx context.Context, choices []string) string {
+	if len(choices) == 0 {
+		return ""
+	}
+	lane := poolLaneFromContext(ctx)
+	p.mu.Lock()
+	_, admitted := p.lanes[lane]
+	if len(choices) == 1 && (!admitted || slices.Equal(lane.endpoints, choices)) {
+		p.mu.Unlock()
+		return choices[0]
+	}
+	keep := p.priorityCapacityLocked(nil)
+	home := ""
+	for _, ep := range choices {
+		if !p.modelFreeLocked(ep) {
+			continue
+		}
+		if home == "" {
+			home = ep
+		}
+		if admitted {
+			lane.endpoints = []string{ep}
+			if !p.canReserveModelLocked(lane.endpoints, lane.urgent, lane) || !p.priorityCapacityLocked(nil).preserves(keep) {
+				continue
+			}
+		}
+		home = ep
+		break
+	}
+	if home == "" {
+		// All choices are busy. Queue on the preferred member as usual.
+		home = choices[0]
+	}
+	if !admitted {
+		p.mu.Unlock()
+		return home
+	}
+	lane.endpoints = []string{home}
+	p.scheduleAndUnlock(true)
+	return home
+}
+
 // HasModelCapacity reports whether endpoint currently has free per-model
 // capacity (ignoring global worker saturation).
 func (p *WorkerPool) HasModelCapacity(endpoint string) bool {
@@ -298,9 +347,34 @@ func (p *WorkerPool) TryAdmit(urgent bool, endpoints ...string) *PoolLane {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.canReserveLaneLocked(endpoints, urgent) || (!urgent && p.priorityCapacityLocked(nil).pending > 0) {
+	if !p.canReserveLaneLocked(endpoints, urgent) || (!urgent && len(p.priorityCapacityLocked(nil).pending) > 0) {
 		return nil
 	}
+	index := -1
+	if urgent && p.priorityLimit > 0 {
+		buckets := p.normalizedBucketsLocked(endpoints)
+		index = slices.IndexFunc(p.priorityWait, func(candidate []string) bool {
+			return maps.Equal(buckets, p.normalizedBucketsLocked(candidate))
+		})
+	}
+	return p.admitLocked(urgent, endpoints, index)
+}
+
+// TryAdmitPriority publishes all prepared requests in FIFO order and reserves
+// the first feasible one under the same lock as releases and worker grants.
+// The returned index refers to the input order. The pool owns candidates.
+func (p *WorkerPool) TryAdmitPriority(candidates [][]string, slots int) (int, *PoolLane) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ready := p.setPriorityWaitersLocked(candidates, slots)
+	if len(ready) == 0 {
+		return -1, nil
+	}
+	i := ready[0]
+	return i, p.admitLocked(true, candidates[i], i)
+}
+
+func (p *WorkerPool) admitLocked(urgent bool, endpoints []string, index int) *PoolLane {
 	if p.lanes == nil {
 		p.lanes = map[*PoolLane]struct{}{}
 	}
@@ -311,12 +385,8 @@ func (p *WorkerPool) TryAdmit(urgent bool, endpoints ...string) *PoolLane {
 		// the engine gets back to dispatchReady to refresh the remaining PRs.
 		if p.priorityLimit > 0 {
 			p.priorityLimit--
-			buckets := p.normalizedBucketsLocked(endpoints)
-			i := slices.IndexFunc(p.priorityWait, func(candidate []string) bool {
-				return maps.Equal(buckets, p.normalizedBucketsLocked(candidate))
-			})
-			if i >= 0 {
-				p.priorityWait = slices.Delete(p.priorityWait, i, i+1)
+			if index >= 0 {
+				p.priorityWait = slices.Delete(p.priorityWait, index, index+1)
 			}
 			if p.priorityLimit == 0 || len(p.priorityWait) == 0 {
 				p.priorityWait, p.priorityLimit = nil, 0
@@ -348,9 +418,13 @@ func (p *WorkerPool) SetPriorityWaiters(candidates [][]string, slots int) bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return len(p.setPriorityWaitersLocked(candidates, slots)) > 0
+}
+
+func (p *WorkerPool) setPriorityWaitersLocked(candidates [][]string, slots int) []int {
 	if len(candidates) == 0 || slots <= 0 {
 		if len(p.priorityWait) == 0 {
-			return false
+			return nil
 		}
 		candidates, slots = nil, 0
 	}
@@ -371,7 +445,21 @@ func (p *WorkerPool) clearStartLocked(lane *PoolLane) {
 
 type priorityCapacity struct {
 	starting int
-	pending  int
+	pending  []int // FIFO positions of the feasible PRs, up to the dispatch limit
+}
+
+// A later PR on another model cannot stand in for an earlier feasible one.
+// A lane becoming active may itself make an earlier request feasible.
+func (c priorityCapacity) preserves(keep priorityCapacity) bool {
+	if c.starting < keep.starting || len(c.pending) < len(keep.pending) {
+		return false
+	}
+	for i, earlier := range keep.pending {
+		if c.pending[i] > earlier {
+			return false
+		}
+	}
+	return true
 }
 
 // Count feasible first workers, then admissions in the remaining PR slots.
@@ -408,26 +496,26 @@ func (p *WorkerPool) priorityCapacityLocked(grant *slotRequest) (capacity priori
 		}
 	}
 	limit := min(free, p.priorityLimit)
-	for _, endpoints := range p.priorityWait {
-		if capacity.pending >= limit {
+	for i, endpoints := range p.priorityWait {
+		if len(capacity.pending) >= limit {
 			break
 		}
 		if match(p.normalizedBucketsLocked(endpoints)) {
-			capacity.pending++
+			capacity.pending = append(capacity.pending, i)
 		}
 	}
 	return capacity
 }
 
 func (p *WorkerPool) freeLocked(endpoint string, lane *PoolLane, keep priorityCapacity) bool {
-	if p.total+keep.starting+keep.pending >= p.globalLimit || !p.modelFreeLocked(endpoint) {
+	if p.total+keep.starting+len(keep.pending) >= p.globalLimit || !p.modelFreeLocked(endpoint) {
 		return false
 	}
-	if keep == (priorityCapacity{}) {
+	if keep.starting == 0 && len(keep.pending) == 0 {
 		return true
 	}
 	after := p.priorityCapacityLocked(&slotRequest{lane: lane, home: endpoint})
-	return after.starting >= keep.starting && after.pending >= keep.pending
+	return after.preserves(keep)
 }
 
 // ReleaseLane removes a finished PR attempt's lane and notifies waiters if
@@ -535,7 +623,7 @@ func (p *WorkerPool) releaseLocked(lane *PoolLane, endpoint string) {
 // Never call the engine with the pool locked. An express admission can be
 // possible even when AvailableSlots is zero for ordinary PRs.
 func (p *WorkerPool) scheduleAndUnlock(released bool) {
-	priorityReady := p.wakeLocked()
+	priorityReady := len(p.wakeLocked()) > 0
 	notify := priorityReady || released && p.availableSlotsLocked(false) > 0
 	cb := p.onAvailable
 	p.mu.Unlock()
@@ -544,19 +632,19 @@ func (p *WorkerPool) scheduleAndUnlock(released bool) {
 	}
 }
 
-// Return whether the actor can admit a ready priority PR after these grants.
-func (p *WorkerPool) wakeLocked() bool {
+// Return the ordered admissions still feasible after granting surplus work.
+func (p *WorkerPool) wakeLocked() []int {
 	for {
 		keep := p.priorityCapacityLocked(nil)
-		if len(p.waiters) == 0 || p.total+keep.starting+keep.pending >= p.globalLimit {
-			return keep.pending > 0
+		if len(p.waiters) == 0 || p.total+keep.starting+len(keep.pending) >= p.globalLimit {
+			return keep.pending
 		}
 		w, endpoint := p.pickLocked(false, keep)
 		if w == nil {
 			w, endpoint = p.pickLocked(true, keep)
 		}
 		if w == nil {
-			return keep.pending > 0
+			return keep.pending
 		}
 		bucket := p.bucketLocked(endpoint)
 		p.waiters = slices.DeleteFunc(p.waiters, func(c *poolWaiter) bool { return c == w })

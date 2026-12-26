@@ -521,7 +521,6 @@ func (e *Engine) runningAttempts() []*runningAttempt {
 
 func (e *Engine) beginShutdown() {
 	e.shutdown = true
-	e.pool.SetPriorityWaiters(nil, 0)
 	e.stopReplies()
 	if e.batchTimer != nil {
 		e.batchTimer()
@@ -544,6 +543,9 @@ func (e *Engine) beginShutdown() {
 			pr.running.cancel()
 		}
 	}
+	// Withdrawing interest wakes queued workers synchronously. Cancel their
+	// attempts first so no newly granted worker can start another call.
+	e.pool.SetPriorityWaiters(nil, 0)
 	if (e.inFlightPubs > 0 || len(e.runningAttempts()) > 0) && e.shutdownGraceTimer == nil {
 		e.shutdownGraceTimer = time.AfterFunc(e.shutdownGrace, func() {
 			e.pubCancel()

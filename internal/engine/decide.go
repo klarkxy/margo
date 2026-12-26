@@ -397,7 +397,10 @@ func (e *Engine) admissionEndpointsForPR(pr *prState) []string {
 	if poolCfg != nil && poolCfg.EffectiveStrategy() == store.PoolStrategyFailover && len(healthy) > 0 {
 		return healthy[:1]
 	}
-	return healthy
+	// Admission compares sets. The runner gets the original order from the
+	// model configuration, including the round-robin cursor and failover order.
+	slices.Sort(healthy)
+	return slices.Compact(healthy)
 }
 
 func (e *Engine) poolCanStartPR(pr *prState) bool {
@@ -433,68 +436,55 @@ func (e *Engine) isPriorityPR(pr *prState) bool {
 	return pr != nil && e.isPriorityDecision(pr, pr.decision)
 }
 
-func (e *Engine) runningBreakdown() (total, priority, background int) {
+func (e *Engine) runningBreakdown() (total, priority int) {
 	for _, pr := range e.prs {
 		if pr.running != nil {
 			total++
 			if pr.running.attempt.Priority {
 				priority++
-			} else {
-				background++
 			}
 		}
 	}
-	return total, priority, background
+	return total, priority
 }
 
 func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
-	// A detail callback normally supplies a fact for one dispatch only. Restore
-	// queued manual facts only for the same request, observation and identity.
-	// Keep their original timestamp so the runner still re-reads stale facts.
-	for key, prepared := range e.preparedPriority {
-		pr := e.prs[key]
-		if pr == nil || !pr.ready || pr.running != nil || pr.probeFact != nil ||
-			!e.isPriorityPR(pr) || e.pullVersion(key) != prepared.version {
-			delete(e.preparedPriority, key)
-			continue
+	for _, k := range keys {
+		pr := e.prs[k]
+		if fact := e.priorityPreflight(pr); fact != nil && pr.probeFact == nil {
+			pr.probeFact = fact
+			defer func() { pr.probeFact = nil }()
 		}
-		pr.probeFact = prepared.fact
-		defer func() { pr.probeFact = nil }()
 	}
 	watchStarted := false
 	for {
 		workerSlots := e.pool.AvailableSlots()
 		base := e.concurrency()
-		total, priorityRunning, bgRunning := e.runningBreakdown()
-		canRunNormal := total < base && workerSlots > 0
-		runLimit := base
-		if bgRunning > 0 {
-			runLimit += expressConcurrency
-		}
-		prioritySlots := min(base-priorityRunning, runLimit-total)
+		total, priorityRunning := e.runningBreakdown()
+		// Reads and running attempts share the PR budget. A cached result
+		// needs a free slot again before it can turn into a running attempt.
+		preparing := len(e.preparing) + len(e.preparingPriority)
+		inFlight := total + preparing
+		priorityActive := priorityRunning + len(e.preparingPriority)
+		// A read-ahead can coexist with a prepared PR, but it cannot
+		// occupy the express slot a second time when background work runs.
+		prioritySlots := min(base-priorityRunning, base+expressConcurrency-inFlight)
 		canRunPriority := prioritySlots > 0
+		canRunNormal := total < base && inFlight < base+min(priorityActive, expressConcurrency) && workerSlots > 0
 		if !canRunNormal && !canRunPriority {
 			e.pool.SetPriorityWaiters(nil, 0)
 			break
 		}
 
 		preflight := e.preflightClient() != nil
-		preparing := len(e.preparing) + len(e.preparingPriority)
-		totalInFlight := total + preparing
-		prioActive := priorityRunning + len(e.preparingPriority)
-		prioPreflightLimit := base
-		if bgRunning+len(e.preparing) > 0 {
-			prioPreflightLimit += expressConcurrency
-		}
-		// One interactive read may run ahead of worker availability. It has
-		// no claim on a worker and cannot consume the last normal read slot.
-		normalReads := len(e.preparing) + max(0, len(e.preparingPriority)-expressConcurrency)
-		canPrepareNormal := totalInFlight < base && normalReads < workerSlots
-		canPreparePriority := prioActive < base && totalInFlight < prioPreflightLimit &&
+		// The single read-ahead can overlap a full pool without consuming
+		// either a normal PR slot or the last worker for an unrelated model.
+		normalReads := preparing - min(len(e.preparingPriority), expressConcurrency)
+		canPrepareNormal := total+normalReads < base && normalReads < workerSlots
+		canPreparePriority := canRunPriority && priorityActive < base &&
 			(preparing < workerSlots || len(e.preparingPriority) < expressConcurrency)
-		var waiting [][]string
-		var priorityReads []*prState
-		var pick, readyPriority *prState
+		var priorityReads, prepared []*prState
+		var pick *prState
 		for _, k := range keys {
 			pr := e.prs[k]
 			if !pr.ready || pr.running != nil || pr.publishing || e.replies.writing[k.FullName()] {
@@ -512,15 +502,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 					}
 					continue
 				}
-				// Include newly prepared requests alongside previous waiters.
-				// Equal endpoint sets may represent separate ready PRs.
-				endpoints := e.admissionEndpointsForPR(pr)
-				waiting = append(waiting, endpoints)
-				if !e.pool.CanAdmit(true, endpoints...) {
-					e.keepPriorityPreflight(pr)
-				} else if readyPriority == nil || e.beforeCandidate(pr, readyPriority) {
-					readyPriority = pr
-				}
+				prepared = append(prepared, pr)
 				continue
 			}
 			if !canRunNormal || needsRead && (!canPrepareNormal || e.preparing[k.FullName()] != nil) {
@@ -536,6 +518,25 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 				pick = pr
 			}
 		}
+		slices.SortFunc(prepared, e.comparePriority)
+		var waiting [][]string
+		for _, pr := range prepared {
+			waiting = append(waiting, e.admissionEndpointsForPR(pr))
+		}
+		if i, lane := e.pool.TryAdmitPriority(waiting, prioritySlots); lane != nil {
+			pr := prepared[i]
+			e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
+			if pr.decision.Action != policy.ActionRun || !e.isPriorityPR(pr) || !e.priorityDetailReady(pr) {
+				e.pool.ReleaseLane(lane)
+				continue
+			}
+			delete(e.preparedPriority, pr.key)
+			if !e.startAttemptWithLane(pr, now, nil, lane) {
+				e.pool.ReleaseLane(lane)
+				pr.ready = false
+			}
+			continue
+		}
 		// A completed read already waiting on the same endpoints covers the
 		// next opening. Let a different model prepare even if that one is full.
 		for _, pr := range priorityReads {
@@ -545,14 +546,6 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			if pick == nil || e.beforeCandidate(pr, pick) {
 				pick = pr
 			}
-		}
-		// Publish the complete set before consuming a slot. If capacity
-		// changed while scanning, reselect before doing lower-priority work.
-		if e.pool.SetPriorityWaiters(waiting, prioritySlots) && readyPriority == nil {
-			continue
-		}
-		if readyPriority != nil {
-			pick = readyPriority
 		}
 		if pick == nil {
 			break
@@ -609,19 +602,20 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 				continue
 			}
 		}
-		lane := e.pool.TryAdmit(prio, e.admissionEndpointsForPR(pick)...)
+		if prio {
+			// A decision that just became ready must join the ordered scan.
+			continue
+		}
+		lane := e.pool.TryReserveLane(e.admissionEndpointsForPR(pick)...)
 		if lane == nil {
 			continue
 		}
-		delete(e.preparedPriority, pick.key)
 		if !e.startAttemptWithLane(pick, now, nil, lane) {
 			e.pool.ReleaseLane(lane)
 			pick.ready = false
 			continue
 		}
-		if !prio {
-			e.lastRepo = repo
-		}
+		e.lastRepo = repo
 		if d.Trigger == policy.TriggerBatchRetry {
 			watchStarted = true
 		}

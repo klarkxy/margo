@@ -43,7 +43,9 @@ func (e *Engine) RecheckByComment(ctx context.Context, key state.PRKey, id int64
 }
 
 func (e *Engine) recheckCapacityBusy() bool {
-	return e.runningCount()+len(e.preparingPriority) >= e.concurrency()
+	// Standalone rechecks cannot borrow the express slot or reuse an
+	// in-flight review's preflight slot.
+	return e.runningCount()+len(e.preparing)+len(e.preparingPriority) >= e.concurrency()
 }
 
 func (e *Engine) recheckStatus(q followup.Recheck, viewer int64) RecheckStatus {

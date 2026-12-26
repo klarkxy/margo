@@ -1,14 +1,17 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/watch"
 )
@@ -18,14 +21,52 @@ type priorityPreflight struct {
 	fact    *watch.ProbedPR
 }
 
-func (e *Engine) keepPriorityPreflight(pr *prState) {
-	if pr.probeFact == nil {
-		return
+// A detail callback lends its fact for one dispatch. Save every valid queued
+// result before checking slots, including a result that lost the last slot.
+// Never renew the response time when the actor revisits the queue.
+func (e *Engine) priorityPreflight(pr *prState) *watch.ProbedPR {
+	cached, ok := e.preparedPriority[pr.key]
+	if !ok && pr.probeFact == nil {
+		return nil
 	}
-	if e.preparedPriority == nil {
-		e.preparedPriority = make(map[state.PRKey]priorityPreflight)
+	if !pr.ready || pr.running != nil || !e.isPriorityPR(pr) {
+		delete(e.preparedPriority, pr.key)
+		return nil
 	}
-	e.preparedPriority[pr.key] = priorityPreflight{version: e.pullVersion(pr.key), fact: pr.probeFact}
+	version := e.pullVersion(pr.key)
+	if pr.probeFact != nil {
+		cached = priorityPreflight{version: version, fact: pr.probeFact}
+	}
+	if cached.version != version || cached.fact.Detail == nil || !runner.PreparePRFresh(cached.fact.Started, time.Now()) {
+		delete(e.preparedPriority, pr.key)
+		pr.probeFact = nil
+		return nil
+	}
+	if pr.probeFact != nil {
+		if e.preparedPriority == nil {
+			e.preparedPriority = make(map[state.PRKey]priorityPreflight)
+		}
+		e.preparedPriority[pr.key] = cached
+	}
+	return cached.fact
+}
+
+// Check again at the handoff in case the fact expired during this dispatch.
+func (e *Engine) priorityDetailReady(pr *prState) bool {
+	client := e.preflightClient()
+	if client == nil {
+		return true
+	}
+	if client != e.readClient() {
+		pr.ready = false
+		return false
+	}
+	if pr.preparedDetail() == nil || !runner.PreparePRFresh(pr.probeFact.Started, time.Now()) {
+		pr.probeFact = nil
+		delete(e.preparedPriority, pr.key)
+		return false
+	}
+	return true
 }
 
 func waitingForEndpoints(waiting [][]string, endpoints []string) bool {
@@ -59,14 +100,7 @@ func (e *Engine) beforeCandidate(a, b *prState) bool {
 		return xa < xb
 	}
 	if xa == 0 {
-		ta, tb := e.priorityOrderTime(a), e.priorityOrderTime(b)
-		if !ta.Equal(tb) {
-			return ta.Before(tb)
-		}
-		if a.key.FullName() != b.key.FullName() {
-			return a.key.FullName() < b.key.FullName()
-		}
-		return a.key.Number < b.key.Number
+		return e.comparePriority(a, b) < 0
 	}
 	x, y := a.key.FullName(), b.key.FullName()
 	if x == y {
@@ -76,6 +110,18 @@ func (e *Engine) beforeCandidate(a, b *prState) bool {
 		return x > e.lastRepo
 	}
 	return x < y
+}
+
+// FIFO applies among prepared, currently admissible requests. A blocked
+// model or an in-flight read must not hold the head of the entire queue.
+func (e *Engine) comparePriority(a, b *prState) int {
+	if c := e.priorityOrderTime(a).Compare(e.priorityOrderTime(b)); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.key.FullName(), b.key.FullName()); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.key.Number, b.key.Number)
 }
 
 func (e *Engine) priorityOrderTime(pr *prState) time.Time {

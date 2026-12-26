@@ -328,14 +328,23 @@ func TestPriorityAdmissionPreflightUnderLoad(t *testing.T) {
 }
 
 func TestPriorityAdmissionCappedEndpointDoesNotBlockAnother(t *testing.T) {
-	synctest.Test(t, testPriorityAdmissionCappedEndpoint)
+	for _, tc := range []struct{ name, a, b string }{
+		{"same-member", "up/busy", "up/busy"},
+		{"equivalent-pools", "@one", "@two"},
+	} {
+		admissionTest(t, tc.name, func(t *testing.T) { testPriorityAdmissionCappedEndpoint(t, tc.a, tc.b) })
+	}
 }
 
-func testPriorityAdmissionCappedEndpoint(t *testing.T) {
-	h := newHarness(t)
-	h.cfg.Concurrency, h.cfg.WorkerConcurrency = 1, 2
+func testPriorityAdmissionCappedEndpoint(t *testing.T, modelA, modelB string) {
+	h := newPriorityHarness(t)
+	h.cfg.Concurrency, h.cfg.WorkerConcurrency = 1, 3
 	h.cfg.Providers = []store.ProviderConfig{{Name: "up"}}
-	h.cfg.Models = map[string]store.ModelSettings{"up/busy": {MaxConcurrency: 1}}
+	h.cfg.Models = map[string]store.ModelSettings{"up/busy": {MaxConcurrency: 1}, "up/other": {MaxConcurrency: 1}}
+	h.cfg.Pools = map[string]store.PoolConfig{
+		"one": {Strategy: store.PoolStrategyRoundRobin, Models: []string{"up/busy", "up/other"}},
+		"two": {Strategy: store.PoolStrategyRoundRobin, Models: []string{"other", "up/busy", "busy"}},
+	}
 	var gets [4]atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/o/{repo}/pulls/1", func(w http.ResponseWriter, r *http.Request) {
@@ -348,27 +357,20 @@ func testPriorityAdmissionCappedEndpoint(t *testing.T) {
 	defer h.stop()
 	h.releasePoll()
 	busy, other := h.engine.pool.TryAcquire("up/busy"), h.engine.pool.TryAcquire("up/other")
-	if busy == nil || other == nil {
+	global := h.engine.pool.TryAcquire("up/extra")
+	if busy == nil || other == nil || global == nil {
 		t.Fatal("could not fill pool")
 	}
 	defer busy()
 	defer other()
-	request := func(repo, model string) state.PRKey {
-		t.Helper()
-		key := state.NewPRKey("o", repo, 1)
-		if id, err := h.engine.Request(h.ctx, key, state.ReviewParams{Model: model}, "tray"); err != nil || id != "" {
-			t.Fatalf("queued %s: id=%q err=%v", repo, id, err)
-		}
-		synctest.Wait()
-		return key
-	}
-	a := request("a", "up/busy")
-	b := request("b", "up/busy")
-	c := request("c", "up/free")
+	defer global()
+	a := queuedManual(t, h, "a", modelA)
+	b := queuedManual(t, h, "b", modelB)
+	c := queuedManual(t, h, "c", "up/free")
 	if gets[0].Load() != 1 || gets[1].Load() != 0 || gets[2].Load() != 1 {
 		t.Fatalf("wanted one read per pending endpoint, got %d/%d/%d", gets[0].Load(), gets[1].Load(), gets[2].Load())
 	}
-	other()
+	global()
 	first := h.awaitStarted()
 	if first.PR != c || !first.Priority || first.Params.Model != "up/free" {
 		t.Fatalf("blocked model held up C: %+v", first)
@@ -383,6 +385,39 @@ func testPriorityAdmissionCappedEndpoint(t *testing.T) {
 		t.Fatalf("unexpected resumed request %+v, reads=%d", next, gets[0].Load())
 	}
 	h.finishAndWait(next.ID, successResult("head1"))
+}
+
+func TestPriorityShutdownCancelsBeforeWithdrawingWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, x, bg := startAdmissionFanout(t, 1, 1, nil, 2)
+		queuedManual(t, h, "local", "up/local")
+		// Hold the actor across the release. Observe the pool synchronously at
+		// cancellation so this test doesn't depend on the woken worker winning a race.
+		resume := make(chan struct{})
+		atCancel := make(chan review.PoolSnapshot, 1)
+		h.engine.send(func() {
+			<-resume
+			ra := h.engine.prs[bg[0].attempt.PR].running
+			cancel := ra.cancel
+			ra.cancel = func() {
+				ra.cancel = cancel
+				atCancel <- x.pool.Snapshot()
+				cancel()
+			}
+			h.engine.beginShutdown()
+		})
+		synctest.Wait()
+		close(bg[0].release)
+		synctest.Wait()
+		close(resume)
+		s := <-atCancel
+		<-bg[0].done
+		h.stop()
+		synctest.Wait()
+		if s.Active != 0 || s.Waiting != 1 || len(x.calls) != 0 || x.pool.AvailableSlots() != 1 {
+			t.Fatalf("at cancellation=%+v calls=%d final=%+v", s, len(x.calls), x.pool.Snapshot())
+		}
+	})
 }
 
 func TestPriorityAdmissionSimultaneousReleases(t *testing.T) {

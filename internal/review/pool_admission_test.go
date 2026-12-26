@@ -297,6 +297,109 @@ func TestWorkerPoolPriorityAdmissionIndependentGrace(t *testing.T) {
 	})
 }
 
+func TestWorkerPoolPriorityAdmissionKeepsBothEarlierModels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := NewWorkerPool(3)
+		p.SetPolicy(3, nil, func(string) int { return 1 })
+		a, b, c := p.TryAcquire("a"), p.TryAcquire("b"), p.TryAcquire("c")
+		if _, lane := p.TryAdmitPriority([][]string{{"a"}, {"b"}, {"c"}}, 2); lane != nil {
+			t.Fatal("full pool admitted a PR")
+		}
+		// B is the older background waiter. Substituting C for the second
+		// ready PR would preserve the count but violate the admission order.
+		bgB := acquireAsync(p, ctx, slotRequest{home: "b"})
+		synctest.Wait()
+		bgC := acquireAsync(p, ctx, slotRequest{home: "c"})
+		synctest.Wait()
+		b()
+		a()
+		c()
+		synctest.Wait()
+		if p.InUseFor("b") != 0 || p.InUseFor("c") != 1 {
+			t.Fatalf("wanted only C to refill: %+v", p.Snapshot())
+		}
+		mustGrant(t, bgC)
+		i, lane := p.TryAdmitPriority([][]string{{"a"}, {"b"}, {"c"}}, 2)
+		if i != 0 || lane == nil {
+			t.Fatalf("first admission=%d, want A", i)
+		}
+		p.SetPriorityWaiters(nil, 0)
+		mustGrant(t, bgB)
+		p.release(nil, "b")
+		p.release(nil, "c")
+		p.ReleaseLane(lane)
+	})
+}
+
+func TestWorkerPoolPriorityAdmissionBindRespectsOtherHomes(t *testing.T) {
+	for _, kind := range []string{"idle", "pending"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := NewWorkerPool(2)
+				p.SetPolicy(2, nil, func(string) int { return 1 })
+				lane := p.TryAdmit(true, "a", "b")
+				defer p.ReleaseLane(lane)
+				if kind == "idle" {
+					other := p.TryReserveLane("a")
+					if other == nil {
+						t.Fatal("missing idle lane")
+					}
+					defer p.ReleaseLane(other)
+				} else {
+					if !p.SetPriorityWaiters([][]string{{"a"}, {"b"}}, 1) {
+						t.Fatal("missing pending admission")
+					}
+					defer p.SetPriorityWaiters(nil, 0)
+				}
+				if got := p.BindLaneEndpoint(WithPoolLane(t.Context(), lane), []string{"a", "b"}); got != "b" {
+					t.Fatalf("home=%s, must leave A for the %s lane", got, kind)
+				}
+			})
+		})
+	}
+}
+
+func TestWorkerPoolPriorityAdmissionBindsBeforeFirstWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewWorkerPool(2)
+		p.SetPolicy(2, nil, func(string) int { return 1 })
+		held := p.TryAcquire("b")
+		defer held()
+		lane := p.TryAdmit(true, "a", "b")
+		if lane == nil {
+			t.Fatal("missing start")
+		}
+		defer p.ReleaseLane(lane)
+		ctx := WithPoolLane(t.Context(), lane)
+		time.Sleep(firstWorkerGrace / 2)
+		if home := p.BindLaneEndpoint(ctx, []string{"b", "a"}); home != "a" {
+			t.Fatalf("home=%s", home)
+		}
+		bg := acquireAsync(p, t.Context(), slotRequest{home: "a", priority: priorityFanout})
+		synctest.Wait()
+		held()
+		synctest.Wait()
+		if s := p.Snapshot(); s.Active != 0 || s.Waiting != 1 {
+			t.Fatalf("released b displaced a: %+v", s)
+		}
+		spare := p.TryAcquire("b")
+		if spare == nil {
+			t.Fatal("unused member held during setup")
+		}
+		defer spare()
+		// Binding must not reset or extend the lane's original grace period.
+		time.Sleep(firstWorkerGrace / 2)
+		synctest.Wait()
+		if p.InUseFor("a") != 1 {
+			t.Fatal("binding extended the grace period")
+		}
+		mustGrant(t, bg)
+		p.release(nil, "a")
+	})
+}
+
 func TestWorkerPoolPriorityAdmissionMixedStarts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := NewWorkerPool(3)
@@ -318,7 +421,12 @@ func TestWorkerPoolPriorityAdmissionMixedStarts(t *testing.T) {
 		if spare == nil {
 			t.Fatal("model protection stranded unrelated capacity")
 		}
-		mustGrant(t, acquireAsync(p, t.Context(), slotRequest{lane: flexible, home: "b"}))
+		ctx := WithPoolLane(t.Context(), flexible)
+		home := p.BindLaneEndpoint(ctx, []string{"a", "b"})
+		if home != "b" {
+			t.Fatalf("flexible home=%s, pinned lane needs a", home)
+		}
+		mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: flexible, home: home}))
 		mustGrant(t, acquireAsync(p, t.Context(), slotRequest{lane: pinned, home: "a"}))
 		if p.InUseFor("alias") != 1 || p.InUseFor("b") != 1 || p.InUse() != 3 {
 			t.Fatal(p.Snapshot())
