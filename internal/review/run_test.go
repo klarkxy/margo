@@ -248,8 +248,9 @@ func TestPartialReviewProviderSignals(t *testing.T) {
 	}
 	auth := &llm.HTTPError{StatusCode: 401}
 	result, err := Run(t.Context(), Options{Input: surveyTestInput(t), Client: &selectiveFailDirectionStreamer{err: auth}, Model: "fake", Plan: "survey", Artifacts: artifacts})
-	if err != nil || len(result.IncompleteDirections) != 1 {
-		t.Fatalf("expected a partial review: %v, %v", result.IncompleteDirections, err)
+	var incomplete *IncompleteRetryableError
+	if !errors.As(err, &incomplete) || !errors.Is(err, auth) || len(result.IncompleteDirections) != 1 {
+		t.Fatalf("expected incomplete review with auth cause: %v, %v", result.IncompleteDirections, err)
 	}
 	result.Model = "home"
 	quota := &llm.HTTPError{StatusCode: 429, Body: "credits exhausted"}
@@ -273,6 +274,27 @@ func TestPartialReviewProviderSignals(t *testing.T) {
 	var restored Result
 	if err := json.Unmarshal(encoded, &restored.Agents); err != nil || len(restored.EndpointLimits()) != 0 {
 		t.Fatalf("historical reports must not impose a cooldown: %v, %v", restored.EndpointLimits(), err)
+	}
+}
+
+func TestProviderFailureCannotSucceedAtLastEndpoint(t *testing.T) {
+	for _, failure := range []error{
+		&llm.HTTPError{StatusCode: 401},
+		&llm.HTTPError{StatusCode: 429, Body: `{"error":{"code":"insufficient_quota"}}`},
+		&llm.HTTPError{StatusCode: 402, Body: "Insufficient Balance"},
+		&llm.HTTPError{StatusCode: 404},
+	} {
+		result, err := Run(t.Context(), Options{
+			Input: surveyTestInput(t), Client: &selectiveFailDirectionStreamer{err: failure},
+			Model: "fake", Plan: "survey",
+		})
+		var inc *IncompleteRetryableError
+		if !errors.As(err, &inc) || !errors.Is(err, failure) || len(inc.FailedAgents) != 1 {
+			t.Fatalf("failure %v: missing typed cause or failed agent: %v", failure, err)
+		}
+		if !result.Coverage.IsIncomplete() || result.Coverage.CompletedDirections != 1 || result.Coverage.FailedDirections != 1 {
+			t.Fatalf("failure %v: lost coverage: %+v", failure, result.Coverage)
+		}
 	}
 }
 

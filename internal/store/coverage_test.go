@@ -151,11 +151,31 @@ func TestDraftGroupLimitOnlySkipIsNotIncompleteOrFailedPath(t *testing.T) {
 	if d.IsIncomplete() {
 		t.Fatal("scope-only group limit skip must not set Draft.IsIncomplete()")
 	}
+	if d.BlocksAutoPost() {
+		t.Fatal("an accounted scope-only skip must not block auto-post")
+	}
 	if failed := d.FailedPaths(); len(failed) != 0 {
 		t.Fatalf("scope-only group limit skip must not appear in FailedPaths(), got %v", failed)
 	}
 	sum := SummarizeDraft(d, false)
 	if sum.Incomplete || sum.CoverageStatus != CoveragePartial {
 		t.Fatalf("unexpected DraftSummary: %+v", sum)
+	}
+}
+
+func TestBlocksAutoPost(t *testing.T) {
+	for _, d := range []Draft{
+		{Coverage: &CoverageSummary{Status: CoverageFailed}},
+		{Coverage: &CoverageSummary{Status: CoveragePartial}},
+		{Coverage: &CoverageSummary{Status: CoveragePartial, FailedDirections: 1}},
+		{Coverage: &CoverageSummary{Status: CoveragePartial, SelectedFiles: 3, CompletedFiles: 1, SkippedFiles: 1}},
+		{Coverage: &CoverageSummary{Status: CoveragePartial, SelectedFiles: 2, CompletedFiles: 1, SkippedFiles: 1, SelectedDirections: 2, CompletedDirections: 1}},
+		{Coverage: &CoverageSummary{Status: CoverageComplete, RunFailure: &RunFailure{Classification: FailureTimeout}}},
+		{IncompleteDirections: []string{"1. slow"}},
+		{Excluded: []DraftExcluded{{Path: "a.go", Reason: "timed out"}}},
+	} {
+		if !d.BlocksAutoPost() {
+			t.Fatalf("incomplete draft must remain local: %+v", d)
+		}
 	}
 }

@@ -187,7 +187,7 @@ margo jobs retry <attempt-id>
 - **可续接检查点**：审查过程按输入指纹持久化双层检查点（包含 `survey`、`planner`、各方向 `reviewer` 与 `recheck` 阶段结果，以及同一模型端点下的多轮工具调用进度）。任务中断、瞬时报错重试、`margo serve` 重启或 `@pool` 跨模型容灾切换时会自动断点续接；在 `margo review`、`margo pr` 或 `margo jobs retry` 中传入 `--fresh` 可强制从头重跑，代码 diff 一旦变化也会自动使旧检查点失效。历史配置中的 `plan: "groups"` 与 `intensity` 仍保持兼容并统一走当前审查流水线。
 - 启用 `watch.wait_for_checks` 后，自动审查会区分「确认没有 CI」和「无法读取 CI」（含 403/404）。CI 失败或无法读取时不会放行。服务运行期间，同一提交从轮询间隔开始按倍数退避重查，间隔最长一小时，最多重查 24 小时；若配置的间隔或限流等待时间更长，则以更长者为准。暂停时停止重查。重查结束后，可手动发起审查或推送新提交。已确认仍在运行的 CI 则沿用原有规则，自首次发现提交起最多等 30 分钟。
 - `watch.who: requested` 只识别对个人的审查请求，不推断团队成员身份。自动发布前若不再符合条件，草稿会保留在本地；重新请求审查不会自动补发已有草稿。
-- 手动 PR 审查生成的草稿会留在本地；当最终生效的自动发布已开启（匹配的 `routes[].auto_post`，其次是 `repos[].auto_post`，最后是全局 `watch.auto_post`）时，符合条件的自动轮询与批量重试审查会自动发布。失败或截断的审查方向会自动通过检查点重试（最多 `watch.max_retries` 次，默认 3 次）；重试耗尽后丢弃未完成方向，剩余方向的审查结果正常自动发布且不在公开 GitHub 评论中暴露内部覆盖率缺口。
+- 手动 PR 审查的草稿保留在本地。后台监控与批量重试依次按匹配的 `routes[].auto_post`、`repos[].auto_post` 和全局 `watch.auto_post` 决定是否自动发布。符合重试条件的后台任务可从检查点续跑，最多重试 `watch.max_retries` 次（默认 3 次）。若模型服务故障导致某个方向未完成，本次尝试记为失败。存在失败或截断任务的草稿只保留在本地。即使手动发布，覆盖状态为 `partial` 或 `failed` 的审查也不会给出 `approved` 结论。
 - 发布中断后若草稿标记为待核对，运行 `margo post <draft-id> --reconcile` 核对原审查结果，不会重复提交。
 - 升级前先停止 `margo serve` 与 `margo-tray` 并备份状态目录，重启后用 `margo serve status` 核对运行版本。
 

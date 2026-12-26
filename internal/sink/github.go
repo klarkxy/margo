@@ -226,11 +226,15 @@ func PostableFindingBlocksApproval(f finding.Finding) bool {
 }
 
 func Verdict(d store.Draft, drop map[string]bool) string {
+	incomplete := d.Coverage.IsIncomplete() || d.IsIncomplete()
 	if d.Posted != nil && d.Posted.Verdict != "" {
+		if incomplete {
+			return stricterVerdict(VerdictNeedsDecision, d.Posted.Verdict)
+		}
 		return d.Posted.Verdict
 	}
 	verdict := VerdictApproved
-	needsDecision := false
+	needsDecision := incomplete
 	for _, f := range d.Findings {
 		if drop[f.ID] {
 			continue
@@ -257,9 +261,6 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 			recheck.Kind != finding.KindInvestigate {
 			return VerdictChangesRequested
 		}
-		needsDecision = true
-	}
-	if !needsDecision && d.Coverage != nil && d.Coverage.Status == store.CoverageFailed {
 		needsDecision = true
 	}
 	if !needsDecision {

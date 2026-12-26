@@ -724,38 +724,31 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		writeFailures()
 		return result, snapErr
 	}
-	retryableDirectionErr := func(dirErr error) bool {
-		if dirErr == nil {
+	// An upstream failure invalidates the pass even at the last endpoint.
+	// Preserve its type so the runner and policy can decide whether to retry.
+	incompleteAgent := func(agentErr error, direction bool) bool {
+		if agentErr == nil {
 			return false
-		}
-		var breakerErr *llm.StreamBreakerError
-		if errors.As(dirErr, &breakerErr) {
-			return false
-		}
-		var httpErr *llm.HTTPError
-		if errors.As(dirErr, &httpErr) {
-			return httpErr.Retryable()
 		}
 		var streamErr *llm.StreamError
-		if errors.As(dirErr, &streamErr) {
-			return streamErr.Retryable()
-		}
-		switch classifyFailure(dirErr) {
-		case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
+		if llm.IsFailoverEligibleError(agentErr) || errors.As(agentErr, &streamErr) || errors.Is(agentErr, llm.ErrMissingAPIKey) {
 			return true
+		}
+		switch classifyFailure(agentErr) {
+		case store.FailureProvider:
+			return true
+		case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
+			return direction && opts.RetryIncomplete
 		default:
 			return false
 		}
 	}
-	collectRetryableIncomplete := func() *IncompleteRetryableError {
-		if !opts.RetryIncomplete && !opts.FailoverIncomplete {
-			return nil
-		}
+	collectIncomplete := func() *IncompleteRetryableError {
 		var failedAgents []string
 		var retryCauses []error
 		for _, outcome := range reviewers {
 			switch {
-			case outcome.err != nil && (opts.shouldRetryIncomplete(outcome.err) || (opts.RetryIncomplete && retryableDirectionErr(outcome.err))):
+			case incompleteAgent(outcome.err, true):
 				failedAgents = append(failedAgents, outcome.agentName)
 				retryCauses = append(retryCauses, outcome.err)
 			case outcome.err == nil && opts.RetryIncomplete && isTruncatedStop(outcome.stats):
@@ -763,7 +756,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				retryCauses = append(retryCauses, errors.New(truncationFailureReason(outcome.stats)))
 			}
 		}
-		if recheckErr != nil && opts.shouldRetryIncomplete(recheckErr) {
+		if incompleteAgent(recheckErr, false) {
 			failedAgents = append(failedAgents, "recheck")
 			retryCauses = append(retryCauses, recheckErr)
 		}
@@ -855,7 +848,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			}
 		}
 		if succeeded == 0 {
-			if inc := collectRetryableIncomplete(); inc != nil {
+			if inc := collectIncomplete(); inc != nil {
 				writeFailures()
 				return result, inc
 			}
@@ -865,7 +858,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 		_ = manifestBuilder.OverridePendingFailureCause(store.FailureTimeout, timeoutReason)
 		result.TimedOut = true
-		if inc := collectRetryableIncomplete(); inc != nil {
+		if inc := collectIncomplete(); inc != nil {
 			if completed := completedDirectionCount(); completed > 0 {
 				populateCompletedFindings()
 				_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
@@ -875,8 +868,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			return result, inc
 		}
 	} else if err != nil {
-		if parent.Err() == nil && errors.Is(err, errEveryReviewerFailed) {
-			if inc := collectRetryableIncomplete(); inc != nil {
+		// A terminal all-failed error already carries every cause. Only narrow
+		// it to the retry set if another pass is available.
+		if parent.Err() == nil && errors.Is(err, errEveryReviewerFailed) && (opts.RetryIncomplete || opts.FailoverIncomplete) {
+			if inc := collectIncomplete(); inc != nil {
 				writeFailures()
 				return result, inc
 			}
@@ -927,22 +922,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 
 	if !result.TimedOut {
-		if inc := collectRetryableIncomplete(); inc != nil {
-			if completedDirectionCount() > 0 {
-				populateCompletedFindings()
-				_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
-			}
-			writeFailures()
-			return result, inc
-		}
-	}
-
-	candidates, anchored := populateCompletedFindings()
-	if result.TimedOut {
-		if completed := completedDirectionCount(); completed > 0 && len(result.IncompleteDirections) > 0 {
-			appendPartialPreservationWarning("timed out", completed)
-		}
-	} else {
 		var breakerStopped []string
 		for _, outcome := range reviewers {
 			var breakerErr *llm.StreamBreakerError
@@ -961,6 +940,21 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			} else {
 				result.Warnings = append(result.Warnings, fmt.Sprintf("%s stopped after repeated empty/truncated model stream drops; review coverage is incomplete.", strings.Join(breakerStopped, ", ")))
 			}
+		}
+		if inc := collectIncomplete(); inc != nil {
+			if completedDirectionCount() > 0 {
+				populateCompletedFindings()
+				_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
+			}
+			writeFailures()
+			return result, inc
+		}
+	}
+
+	candidates, anchored := populateCompletedFindings()
+	if result.TimedOut {
+		if completed := completedDirectionCount(); completed > 0 && len(result.IncompleteDirections) > 0 {
+			appendPartialPreservationWarning("timed out", completed)
 		}
 	}
 	evCtx, cancelEv := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

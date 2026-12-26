@@ -878,13 +878,18 @@ func TestReplyExpandedPush(t *testing.T) {
 				if done := h.finishAndWait(retry.ID, ExecResult{Rechecks: []finding.Recheck{final}}); done.Outcome != state.OutcomeSucceeded {
 					t.Fatal(done)
 				}
-				select {
-				case id := <-h.publisher.posts:
-					if id != v.DraftID {
-						t.Fatal(id)
+				if incomplete {
+					// Resolving a held recheck cannot complete a timed-out file.
+					expectNoPost(h)
+				} else {
+					select {
+					case id := <-h.publisher.posts:
+						if id != v.DraftID {
+							t.Fatal(id)
+						}
+					case <-time.After(3 * time.Second):
+						t.Fatal("missing simulated post")
 					}
-				case <-time.After(3 * time.Second):
-					t.Fatal("missing simulated post")
 				}
 				r.pubWG.Wait()
 				h.barrier()

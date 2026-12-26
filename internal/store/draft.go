@@ -124,6 +124,20 @@ func (d Draft) IsIncomplete() bool {
 	return d.Coverage.HasFailures() || len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0
 }
 
+// BlocksAutoPost keeps failed work and ambiguous partial summaries local.
+// An explicit scope limit may leave files unselected without a failed agent.
+func (d Draft) BlocksAutoPost() bool {
+	if d.IsIncomplete() {
+		return true
+	}
+	c := d.Coverage
+	if !c.IsIncomplete() {
+		return false
+	}
+	return c.SkippedFiles == 0 || c.ReviewedFiles()+c.SkippedFiles != c.SelectedFiles ||
+		c.ReviewedDirections() != c.SelectedDirections
+}
+
 // FailedPaths lists files left unreviewed because their review agent failed,
 // timed out, or stopped early due to a limit. Size and group limits are scope
 // choices, not failures.

@@ -1562,6 +1562,10 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		stopRenewal()
 		_ = d.Ledger.ReleaseDraft(draftID, token)
 	}()
+	// Recheck the claimed copy even if the publisher's preliminary read failed.
+	if d.SkipDraft && draft.BlocksAutoPost() {
+		return PostResult{}, ErrAutoPostSkipped
+	}
 	if d.CanWriteReview != nil {
 		if err := d.CanWriteReview(draft.Owner, draft.Repo); err != nil {
 			return PostResult{}, err

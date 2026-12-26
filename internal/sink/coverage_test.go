@@ -86,8 +86,8 @@ func TestGitHubReviewAndVerdictOmitInternalCoverageSummary(t *testing.T) {
 		},
 	}
 
-	if got := Verdict(partialDraft, nil); got != VerdictApproved {
-		t.Fatalf("Verdict(partialDraft) = %q, want %q", got, VerdictApproved)
+	if got := Verdict(partialDraft, nil); got != VerdictNeedsDecision {
+		t.Fatalf("Verdict(partialDraft) = %q, want %q", got, VerdictNeedsDecision)
 	}
 	failedCovDraft := partialDraft
 	failedCov := *partialDraft.Coverage
@@ -99,8 +99,8 @@ func TestGitHubReviewAndVerdictOmitInternalCoverageSummary(t *testing.T) {
 	}
 
 	body, _, _, _ := GitHubReview(partialDraft, nil, nil)
-	if !strings.Contains(body, "Review: approved") {
-		t.Fatalf("GitHubReview body missing approved verdict:\n%s", body)
+	if !strings.Contains(body, "Review: needs-decision") {
+		t.Fatalf("GitHubReview body missing needs-decision verdict:\n%s", body)
 	}
 	for _, forbidden := range []string{"Coverage:", "## Unreviewed files", "internal/slow.go", "id_rsa", "timeout"} {
 		if strings.Contains(body, forbidden) {
@@ -138,8 +138,8 @@ func TestSinkKeepsLocalCoverageAndHidesItFromGitHubReview(t *testing.T) {
 		Language: "en",
 		Coverage: surveyOnlyCov,
 	}
-	if got := Verdict(d, nil); got != VerdictApproved {
-		t.Fatalf("Verdict = %q, want approved", got)
+	if got := Verdict(d, nil); got != VerdictNeedsDecision {
+		t.Fatalf("Verdict = %q, want needs-decision", got)
 	}
 	body, _, _, _ := GitHubReview(d, nil, nil)
 	for _, forbidden := range []string{"## Unreviewed files", "## Incomplete directions", "2. concurrency", "Coverage:"} {
