@@ -181,6 +181,34 @@ func TestApplyConservativeFilterDecisionProtectedVetoAndGrounds(t *testing.T) {
 	}
 }
 
+type scopedRouteStreamer struct{ *routeStreamer }
+
+func (s scopedRouteStreamer) EffortScopedCache(model string) bool {
+	return model == "codex/gpt-6.3-astra"
+}
+
+func TestEffortScopedStagesUseActualEndpoint(t *testing.T) {
+	home := &llm.Client{Provider: llm.Provider{Name: "magpie"}}
+	other := &llm.Client{Provider: llm.Provider{Name: "other"}}
+	opts := Options{Client: home, Model: "codex/gpt-6.3-astra", EndpointModel: "//codex/gpt-6.3-astra", Intensity: "heavy"}
+	for _, tc := range []struct{ explicit, want string }{{"", "high"}, {"low", "low"}, {"medium", "medium"}} {
+		opts.Effort = tc.explicit
+		for _, stage := range []reviewStage{stageSurvey, stagePlanner, stageReviewer, stageRecheck} {
+			if got := opts.stageEffort(tc.explicit, stage); got != tc.want {
+				t.Fatalf("stage %s with %q got %s, want %s", stage, tc.explicit, got, tc.want)
+			}
+		}
+		slot := agentSlot{Endpoint: opts.homeEndpoint()}
+		if got := opts.filterEffort(slot); got != tc.want {
+			t.Fatalf("filter with %q got %s, want %s", tc.explicit, got, tc.want)
+		}
+		slot.Client = other
+		if got := opts.filterEffort(slot); got != "low" {
+			t.Fatalf("other provider inherited cache policy: %q", got)
+		}
+	}
+}
+
 func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 	input := testInput()
 	input.RepoDir = t.TempDir()
@@ -264,11 +292,12 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 		}}
 
 		res, err := Run(t.Context(), Options{
-			Input:       input,
-			Plan:        "groups",
-			Client:      stream,
-			Model:       "fake",
-			Experiments: Experiments{ConservativeFilter: true},
+			Input:         input,
+			Plan:          "groups",
+			Client:        scopedRouteStreamer{stream},
+			Model:         "codex/gpt-6.3-astra",
+			EndpointModel: "//codex/gpt-6.3-astra",
+			Experiments:   Experiments{ConservativeFilter: true},
 		})
 		if err != nil {
 			t.Fatalf("Run failed: %v", err)
@@ -277,6 +306,11 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 			t.Fatalf("expected 4 LLM calls (survey + planner + direction + filter), got %d", len(reqs))
 		}
 		reviewerReq, filterReq := reqs[2], reqs[3]
+		for i, req := range reqs {
+			if req.Effort != "medium" || req.SessionID == "" || req.SessionID != filterReq.SessionID {
+				t.Fatalf("stage %d changed effort or cache key: %q, %q", i, req.Effort, req.SessionID)
+			}
+		}
 		// Verify L0 (tools + system), L1, and L2 are 100% byte-identical between reviewer and filter!
 		if reviewerReq.System != filterReq.System {
 			t.Fatal("L0 system prompt differed between reviewer and conservative filter")

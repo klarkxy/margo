@@ -15,7 +15,7 @@ The eval baseline disables all three switches. Task prompts and additional turns
 
 | Treatment | What changes |
 | --- | --- |
-| `--conservative-filter` | Runs the post-dedupe filter on bug, security and investigate findings. Normal reviews enable it by default. After #419, the filter includes Ground C for unverified dependency or asset speculation, repo-contradiction guards, protected categories and downgrade decisions. Zero candidates require no model call. An error can fail open. Deterministic citation checks run in **all** arms before filtering. |
+| `--conservative-filter` | Runs the post-dedupe filter on bug, security and investigate findings. Normal reviews enable it by default. Direct Codex Astra uses the reviewer effort for prefix reuse as of #428. The study predates this change. After #419, the filter includes Ground C for unverified dependency or asset speculation, repo-contradiction guards, protected categories and downgrade decisions. Zero candidates require no model call. An error can fail open. Deterministic citation checks run in **all** arms before filtering. |
 | `--reasoning-first` | Requests evidence before classification and a summary before the planner verdict. Range reviews have no prior findings, so this does not exercise the separate recheck path. At the study revision, the alternate findings schema and example also omit the optional `existing_code` property. |
 | `--search-checkpoint 5` | For multi-file reviews, each eligible direction can append a single user reminder after five read-only search rounds. Count actual triggers in agent stats. Survey and planner turns contribute to cost but do not trigger this reminder. |
 
