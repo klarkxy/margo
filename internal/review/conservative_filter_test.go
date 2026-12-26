@@ -67,8 +67,8 @@ func TestConservativeFilterSchemaOrdersAnalysisBeforeCommentIDs(t *testing.T) {
 		t.Fatalf("filter task JSON example must place analysis before comment_ids and downgrade_to_investigate:\n%s", block)
 	}
 
-	// Verify schema accepts valid payloads (with or without downgrade_to_investigate / repo_grounded_contradiction) and rejects missing fields.
-	valid := `{"analysis":[{"id":"f1","protected_category":"none","ground":"ground_a_absent_from_diff","reasoning":"absent"}],"comment_ids":["f1"]}`
+	// Verify schema accepts valid payloads (with or without downgrade_to_investigate) and rejects missing required fields.
+	valid := `{"analysis":[{"id":"f1","protected_category":"none","repo_grounded_contradiction":false,"ground":"ground_a_absent_from_diff","reasoning":"absent"}],"comment_ids":["f1"]}`
 	if err := structured.Validate(json.RawMessage(valid), conservativeFilterSchema()); err != nil {
 		t.Fatalf("valid payload rejected: %v", err)
 	}
@@ -76,9 +76,13 @@ func TestConservativeFilterSchemaOrdersAnalysisBeforeCommentIDs(t *testing.T) {
 	if err := structured.Validate(json.RawMessage(validGroundC), conservativeFilterSchema()); err != nil {
 		t.Fatalf("valid ground_c payload rejected: %v", err)
 	}
-	validDowngrade := `{"analysis":[{"id":"f1","protected_category":"none","repo_grounded_contradiction":false,"ground":"downgrade_unverified_dependency_or_asset","reasoning":"did not inspect asset"},{"id":"f2","protected_category":"memory_safety","ground":"downgrade_pre_existing_untouched","reasoning":"pre-existing in untouched function"}],"comment_ids":[],"downgrade_to_investigate":["f1","f2"]}`
+	validDowngrade := `{"analysis":[{"id":"f1","protected_category":"none","repo_grounded_contradiction":false,"ground":"downgrade_unverified_dependency_or_asset","reasoning":"did not inspect asset"},{"id":"f2","protected_category":"memory_safety","repo_grounded_contradiction":false,"ground":"downgrade_pre_existing_untouched","reasoning":"pre-existing in untouched function"}],"comment_ids":[],"downgrade_to_investigate":["f1","f2"]}`
 	if err := structured.Validate(json.RawMessage(validDowngrade), conservativeFilterSchema()); err != nil {
 		t.Fatalf("valid downgrade payload rejected: %v", err)
+	}
+	missingRepoGrounded := `{"analysis":[{"id":"f1","protected_category":"none","ground":"ground_c_unverified_external_speculation","reasoning":"omitted repo_grounded_contradiction"}],"comment_ids":["f1"]}`
+	if err := structured.Validate(json.RawMessage(missingRepoGrounded), conservativeFilterSchema()); err == nil {
+		t.Fatal("payload omitting repo_grounded_contradiction should be rejected")
 	}
 	missingAnalysis := `{"comment_ids":["f1"]}`
 	if err := structured.Validate(json.RawMessage(missingAnalysis), conservativeFilterSchema()); err == nil {
@@ -256,7 +260,7 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 			}
 			bugID := finding.Fingerprint(finding.KindBug, "x.go", "Spurious claim")
 			invID := finding.Fingerprint(finding.KindInvestigate, "x.go", "Check logging")
-			return terminalEvents("", `{"analysis":[{"id":"`+bugID+`","protected_category":"none","ground":"ground_a_absent_from_diff","reasoning":"Not present in diff."},{"id":"`+invID+`","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"Legitimate repo-grounded investigate question."}],"comment_ids":["`+bugID+`"]}`)
+			return terminalEvents("", `{"analysis":[{"id":"`+bugID+`","protected_category":"none","repo_grounded_contradiction":false,"ground":"ground_a_absent_from_diff","reasoning":"Not present in diff."},{"id":"`+invID+`","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"Legitimate repo-grounded investigate question."}],"comment_ids":["`+bugID+`"]}`)
 		}}
 
 		res, err := Run(t.Context(), Options{
@@ -688,7 +692,7 @@ func TestConservativeFilterZeroLLMNoopWhenEligibleCountZeroAndLowEffortWhenActiv
 		stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
 			if req.ToolChoice == llm.ToolChoiceNone {
 				filterEffort = req.Effort
-				return terminalEvents("", `{"analysis":[{"id":"`+bugID+`","protected_category":"none","ground":"downgrade_unverified_dependency_or_asset","reasoning":"Dependency internals were not read."}],"comment_ids":[],"downgrade_to_investigate":["`+bugID+`"]}`)
+				return terminalEvents("", `{"analysis":[{"id":"`+bugID+`","protected_category":"none","repo_grounded_contradiction":false,"ground":"downgrade_unverified_dependency_or_asset","reasoning":"Dependency internals were not read."}],"comment_ids":[],"downgrade_to_investigate":["`+bugID+`"]}`)
 			}
 			task := req.Messages[len(req.Messages)-1].Parts[len(req.Messages[len(req.Messages)-1].Parts)-1].Text
 			switch {

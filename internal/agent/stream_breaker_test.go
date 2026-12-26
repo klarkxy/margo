@@ -213,4 +213,42 @@ func TestStreamBreakerRespectsCustomLimitAndContextCancel(t *testing.T) {
 			t.Fatalf("cancellation must not wrap StreamBreakerError: %v", err)
 		}
 	})
+
+	t.Run("explicit effort none is preserved across drop retries without escalating to provider default", func(t *testing.T) {
+		if got := stepDownEffort("none"); got != "none" {
+			t.Fatalf("stepDownEffort(\"none\") = %q, want \"none\"", got)
+		}
+		if got := stepDownEffort(" NONE "); got != "none" {
+			t.Fatalf("stepDownEffort(\" NONE \") = %q, want \"none\"", got)
+		}
+		streamer := &scriptedDropStreamer{
+			handlers: []func(int, llm.Request, func(llm.Event, error) bool){
+				func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+					yield(llm.Event{}, &llm.StreamClosedError{Truncated: true, Reason: "drop 1"})
+				},
+				func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+					yield(llm.Event{}, &llm.StreamClosedError{Truncated: true, Reason: "drop 2"})
+				},
+				func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+					for _, ev := range textEvents("ok", "stop") {
+						yield(ev, nil)
+					}
+				},
+			},
+		}
+		cfg := runCfg()
+		cfg.Effort = "none"
+		res, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "review"}})
+		if err != nil {
+			t.Fatalf("expected recovery on 3rd attempt, got %v", err)
+		}
+		if res.Text != "ok" || len(streamer.calls) != 3 {
+			t.Fatalf("text=%q calls=%d, want ok and 3 calls", res.Text, len(streamer.calls))
+		}
+		for i, call := range streamer.calls {
+			if call.req.Effort != "none" {
+				t.Errorf("attempt %d effort = %q, want \"none\"", i, call.req.Effort)
+			}
+		}
+	})
 }

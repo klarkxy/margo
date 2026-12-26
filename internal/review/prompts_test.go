@@ -706,7 +706,7 @@ func TestSystemPromptPrecisionGuardrailsAndPrefixInvariance(t *testing.T) {
 		reqs = append(reqs, req)
 		mu.Unlock()
 		if req.ToolChoice == llm.ToolChoiceNone {
-			return terminalEvents("", `{"analysis":[{"id":"`+bugID+`","protected_category":"none","ground":"keep","reasoning":"ok"}],"comment_ids":[]}`)
+			return terminalEvents("", `{"analysis":[{"id":"`+bugID+`","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"ok"}],"comment_ids":[]}`)
 		}
 		last := req.Messages[len(req.Messages)-1]
 		task := last.Parts[len(last.Parts)-1].Text

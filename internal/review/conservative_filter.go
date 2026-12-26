@@ -95,7 +95,7 @@ func conservativeFilterSchema() json.RawMessage {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "protected_category", "ground", "reasoning"],
+        "required": ["id", "protected_category", "repo_grounded_contradiction", "ground", "reasoning"],
         "properties": {
           "id": { "type": "string" },
           "protected_category": {

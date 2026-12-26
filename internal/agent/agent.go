@@ -783,6 +783,8 @@ func stepDownEffort(effort string) string {
 		return "low"
 	case "low", "minimal":
 		return ""
+	case "none":
+		return "none"
 	default:
 		return ""
 	}
