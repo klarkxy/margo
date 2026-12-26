@@ -292,6 +292,7 @@ type timeBudget struct {
 	elapsed   time.Duration
 	since     time.Time
 	timer     *time.Timer
+	deadline  time.Time
 	expired   bool
 	closed    bool
 	cancel    context.CancelCauseFunc
@@ -315,6 +316,7 @@ func (b *timeBudget) armLocked(delay time.Duration) {
 	if b.timer != nil {
 		b.timer.Stop()
 	}
+	b.deadline = time.Now().Add(delay)
 	var t *time.Timer
 	t = time.AfterFunc(delay, func() {
 		b.mu.Lock()
@@ -336,11 +338,20 @@ func (b *timeBudget) limit(fallback time.Duration) time.Duration {
 	return b.timeout
 }
 
-func (b *timeBudget) start() {
+// A due callback can be waiting for this mutex. Settle the old interval
+// before changing its occupancy or replacing its timer.
+func (b *timeBudget) checkDeadlineLocked() {
+	if b.timer != nil && !time.Now().Before(b.deadline) {
+		b.expireLocked()
+	}
+}
+
+func (b *timeBudget) start() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.checkDeadlineLocked()
 	if b.expired || b.closed {
-		return
+		return false
 	}
 	b.active++
 	if b.active == 1 {
@@ -352,8 +363,14 @@ func (b *timeBudget) start() {
 			remaining = min(remaining, b.jobWindow())
 			b.timeout = b.elapsed + remaining
 		}
+		if remaining <= 0 {
+			b.expireLocked()
+			b.active--
+			return false
+		}
 		b.armLocked(remaining)
 	}
+	return true
 }
 
 func (b *timeBudget) stop() {
@@ -362,6 +379,7 @@ func (b *timeBudget) stop() {
 	if b.active <= 0 {
 		return
 	}
+	b.checkDeadlineLocked()
 	b.active--
 	if b.active == 0 {
 		b.elapsed += time.Since(b.since)

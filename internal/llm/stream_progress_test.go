@@ -70,6 +70,64 @@ func TestProgressBeforeToolIdentityAndRedactedReasoning(t *testing.T) {
 	}
 }
 
+func TestResponsesCompleteReasoningProgress(t *testing.T) {
+	const first = `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"a","summary":[{"type":"summary_text","text":"first"}]}}`
+	for _, tc := range []struct {
+		name, second string
+		progress     bool
+	}{
+		{"new index", `{"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","summary":[{"type":"summary_text","text":"first"}]}}`, true},
+		{"extended summary", `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","summary":[{"type":"summary_text","text":"first"},{"type":"summary_text","text":"next"}]}}`, true},
+		{"reasoning text", `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","content":[{"type":"reasoning_text","text":"detail"}]}}`, true},
+		{"metadata change", `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"b","status":"completed","summary":[{"type":"summary_text","text":"first"}]}}`, false},
+		{"empty", `{"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"c","summary":[{"type":"summary_text","text":" "}]}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, w := io.Pipe()
+				stop := make(chan struct{})
+				defer close(stop)
+				go func() {
+					defer w.Close()
+					for _, frame := range []string{first, tc.second, `{"type":"response.completed","response":{}}`} {
+						select {
+						case <-stop:
+							return
+						case <-time.After(40 * time.Second):
+						}
+						if _, err := io.WriteString(w, "data: "+frame+"\n\n"); err != nil {
+							return
+						}
+					}
+				}()
+				client := timeoutTestClient(ProtocolOpenAIResponses, func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: r}, nil
+				})
+				start := time.Now()
+				var got error
+				var done bool
+				blocks := 0
+				for ev, err := range client.Stream(t.Context(), Request{Model: "m"}) {
+					if err != nil {
+						got = err
+						break
+					}
+					if ev.Kind == EventDone {
+						done = true
+					}
+					if ev.Kind == EventReasoningDelta && ev.Reasoning.Complete && len(ev.Reasoning.Raw) > 0 {
+						blocks++
+					}
+				}
+				var idle *StreamIdleError
+				if blocks != 2 || (tc.progress && (!done || got != nil)) || (!tc.progress && (!errors.As(got, &idle) || time.Since(start) != 100*time.Second || done)) {
+					t.Fatalf("blocks=%d done=%v elapsed=%v err=%v", blocks, done, time.Since(start), got)
+				}
+			})
+		})
+	}
+}
+
 func TestRepeatedReasoningSnapshotsDoNotExtendOutputDeadline(t *testing.T) {
 	for _, block := range []ReasoningBlock{
 		{Complete: true, Text: "thought", Signature: "sig"},

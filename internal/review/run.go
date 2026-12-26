@@ -110,6 +110,7 @@ type Result struct {
 	LogDir               string
 	Duration             time.Duration
 	ActiveTime           time.Duration `json:"-"` // Time charged to Timeout while at least one slot was active.
+	ActiveTimeRemaining  time.Duration `json:"-"` // Remainder after job deadline adjustments, for failover.
 	IncompleteDirections []string
 	Warnings             []string
 	Rechecks             []finding.Recheck
@@ -207,9 +208,12 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 			next(ev)
 		}
 	}
-	res, err := agent.Run(ctx, client, cfg, initial)
+	// Header rejections are observed immediately. A typed in-stream
+	// rejection or a non-HTTP streamer still needs the fallback below.
+	denied := sync.OnceFunc(func() { observe(cfg.CheckpointModel, false) })
+	res, err := agent.Run(llm.WithUnauthorized(ctx, denied), client, cfg, initial)
 	if isUnauthorized(err) {
-		observe(cfg.CheckpointModel, false)
+		denied()
 		err = &ReportedAuthError{err}
 	}
 	return res, err
@@ -336,6 +340,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		defer func() {
 			remaining, total, _ := budget.remaining()
 			out.ActiveTime = total - remaining
+			out.ActiveTimeRemaining = remaining
 			budget.close()
 		}()
 		ctx = context.WithValue(ctx, budgetKey{}, budget)
@@ -1154,8 +1159,9 @@ func acquireWorkerSlot(ctx context.Context, pool *WorkerPool, req slotRequest) (
 		return "", nil, err
 	}
 	budget, _ := ctx.Value(budgetKey{}).(*timeBudget)
-	if budget != nil {
-		budget.start()
+	if budget != nil && !budget.start() {
+		pool.release(req.lane, endpoint)
+		return "", nil, timeoutError(ctx, context.Canceled, budget.limit(0))
 	}
 	return endpoint, func() {
 		if budget != nil {

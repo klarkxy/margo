@@ -10,13 +10,15 @@ import (
 // A short failure keeps the ordinary schedule. A long failure waits for
 // one sixth of its duration, up to a quarter hour.
 func retryBackoff(last AttemptSummary, next int) time.Duration {
-	delay := Backoff(next)
-	if !last.StartedAt.IsZero() {
-		if elapsed := last.FinishedAt.Sub(last.StartedAt); elapsed >= 30*time.Minute {
-			delay = max(delay, min(elapsed/6, 15*time.Minute))
-		}
+	return max(Backoff(next), longFailureDelay(last))
+}
+
+func longFailureDelay(a AttemptSummary) time.Duration {
+	elapsed := a.FinishedAt.Sub(a.StartedAt)
+	if a.StartedAt.IsZero() || elapsed < 30*time.Minute {
+		return 0
 	}
-	return delay
+	return min(elapsed/6, 15*time.Minute)
 }
 
 func latestFailureID(seq []AttemptSummary) string {
@@ -40,15 +42,24 @@ func (d *Decision) exhaustRetryTime(seq []AttemptSummary) {
 // manual request has been cleared. Without an ID we cannot separate legacy
 // requests once their creation timestamps are gone.
 func ManualRetryTimeExhausted(history []AttemptSummary, latestID string, job time.Duration) bool {
+	return len(history) > 0 && history[len(history)-1].ID == latestID && exhaustedManualAttempts(history, job) != nil
+}
+
+// Keep the last request's evidence after clearing it. The per-head budget
+// can include older attempts from different requests and accounts.
+func exhaustedManualAttempts(history []AttemptSummary, job time.Duration) []AttemptSummary {
 	if len(history) == 0 {
-		return false
+		return nil
 	}
 	last := history[len(history)-1]
-	if last.ID != latestID || last.Trigger != TriggerManual || last.RequestID == "" || last.Outcome != state.OutcomeInterrupted {
-		return false
+	if last.Trigger != TriggerManual || last.RequestID == "" || last.Outcome != state.OutcomeInterrupted {
+		return nil
 	}
-	_, exhausted := retryTimeLimit(manualAttempts(history, &state.Request{ID: last.RequestID}), job)
-	return exhausted
+	seq := manualAttempts(history, &state.Request{ID: last.RequestID})
+	if _, exhausted := retryTimeLimit(seq, job); exhausted {
+		return seq
+	}
+	return nil
 }
 
 // A fresh manual request has its own allowance. An explicitly requested

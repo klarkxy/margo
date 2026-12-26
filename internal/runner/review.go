@@ -326,9 +326,9 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 				return res, nil
 			}
 			if opts.shareTimeout && opts.Timeout > 0 {
-				// FailoverWait includes queue waits. Charge only the union of
-				// occupied slot intervals, also when retrying without a peer.
-				passTimeout = opts.Timeout - activeTime
+				// Keep any reduction made after a slot wait. Reconstructing
+				// from the original allowance would restore that time.
+				passTimeout = min(opts.Timeout-activeTime, res.ActiveTimeRemaining)
 				if passTimeout <= 0 {
 					return res, err // Zero would disable the next pass's timeout.
 				}

@@ -384,8 +384,9 @@ func (e *Engine) admissionEndpointsForPR(pr *prState) []string {
 	}
 	healthy := make([]string, 0, len(members))
 	for _, member := range members {
-		if e.IsEndpointHealthy(member) {
-			healthy = append(healthy, store.CanonicalModelEndpoint(e.cfg, member))
+		key := store.CanonicalModelEndpoint(e.cfg, member)
+		if e.breakers.IsHealthy(key, e.clock.Now()) {
+			healthy = append(healthy, key)
 		}
 	}
 	if len(healthy) == 0 {
@@ -668,7 +669,10 @@ func (e *Engine) breakerOpenUntilForSelection(selection string, now time.Time) t
 	}
 	candidates, _, _, err := store.ExpandModelCandidates(e.cfg, selection)
 	if err != nil {
-		return e.breakers.OpenUntil(selection, now)
+		return e.breakers.OpenUntil(store.CanonicalModelEndpoint(e.cfg, selection), now)
+	}
+	for i, name := range candidates {
+		candidates[i] = store.CanonicalModelEndpoint(e.cfg, name)
 	}
 	return e.breakers.OpenUntilForCandidates(candidates, now)
 }

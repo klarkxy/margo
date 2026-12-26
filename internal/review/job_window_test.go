@@ -53,6 +53,65 @@ func TestServiceReviewWindowWithBusyPool(t *testing.T) {
 	}
 }
 
+func TestServiceWindowReturnsReducedRemainderOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		job, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+		defer cancel()
+		deadline, _ := job.Deadline()
+		pool := NewWorkerPool(1)
+		release := pool.TryAcquire("other")
+		defer release()
+		time.AfterFunc(50*time.Second, release)
+		failure := errors.New("model failed")
+		res, err := Run(job, Options{
+			Input: testInput(), Model: "fake", Client: &staticErrStreamer{err: failure}, Pool: pool,
+			Artifacts: &Artifacts{Dir: dir}, Timeout: 80 * time.Second,
+			JobWindow: func() time.Duration { return time.Until(deadline) * 4 / 5 },
+		})
+		if !errors.Is(err, failure) || res.ActiveTime != 0 || res.ActiveTimeRemaining != 40*time.Second {
+			t.Fatalf("wrong remainder after queue wait: used=%v left=%v err=%v", res.ActiveTime, res.ActiveTimeRemaining, err)
+		}
+	})
+}
+
+func TestServiceWindowCannotRearmAfterDeadline(t *testing.T) {
+	for _, phase := range []string{"waiting", "active"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				b := newTimeBudget(t.Context(), 80*time.Second, cancel)
+				defer b.close()
+				b.reserveJobTime(func() time.Duration { return 80 * time.Second })
+				if phase == "active" {
+					b.start()
+				}
+				// Simulate a due callback that has not yet acquired the budget lock.
+				b.timer.Stop()
+				time.Sleep(80 * time.Second)
+				if phase == "waiting" {
+					pool := NewWorkerPool(1)
+					wait := context.WithValue(ctx, budgetKey{}, b)
+					_, release, err := acquireWorkerSlot(wait, pool, slotRequest{home: "model"})
+					if !errors.Is(err, ErrReviewTimeout) || release != nil || pool.InUse() != 0 {
+						t.Fatalf("expired grant retained a slot: busy=%d err=%v", pool.InUse(), err)
+					}
+				} else {
+					b.stop()
+				}
+				if !b.fired() || !errors.Is(context.Cause(ctx), ErrReviewTimeout) {
+					t.Fatal("expired timer replaced at slot boundary")
+				}
+				left, total, _ := b.remaining()
+				if left != 0 || (phase == "waiting" && total != 0) || (phase == "active" && total != 80*time.Second) {
+					t.Fatalf("incorrect active time: left=%v total=%v", left, total)
+				}
+			})
+		})
+	}
+}
+
 func TestServiceWindowDoesNotRestoreActiveTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		job, cancelJob := context.WithTimeout(t.Context(), 100*time.Second)

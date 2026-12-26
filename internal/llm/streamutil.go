@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -80,7 +81,28 @@ func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, do
 
 // Complete snapshots can be repeated verbatim after generation has stalled.
 // Equal deltas, in contrast, append real output and must count every time.
-type reasoningSnapshot struct{ text, signature, encrypted string }
+type reasoningSnapshot struct{ text, signature, encrypted, summary string }
+
+// Responses may send the entire reasoning item without deltas. Compare
+// generated text only, leaving the raw item intact for the next request.
+func (s *reasoningSnapshot) readResponses(raw json.RawMessage) {
+	type part struct{ Type, Text string }
+	var item struct{ Summary, Content []part }
+	if json.Unmarshal(raw, &item) != nil {
+		return
+	}
+	text := func(parts []part, kind string) string {
+		var out strings.Builder
+		for _, p := range parts {
+			if p.Type == kind {
+				out.WriteString(p.Text)
+			}
+		}
+		return strings.TrimSpace(out.String())
+	}
+	s.summary = text(item.Summary, "summary_text")
+	s.text += text(item.Content, "reasoning_text")
+}
 
 func streamProgress(ev Event, snapshots map[int]reasoningSnapshot) bool {
 	switch ev.Kind {
@@ -91,7 +113,10 @@ func streamProgress(ev Event, snapshots map[int]reasoningSnapshot) bool {
 		if b == nil || !b.Complete {
 			return ev.Text != "" || b != nil && (b.TextDelta != "" || b.SignatureDelta != "")
 		}
-		s := reasoningSnapshot{b.Text, b.Signature, b.EncryptedContent}
+		s := reasoningSnapshot{text: b.Text, signature: b.Signature, encrypted: b.EncryptedContent}
+		if b.Protocol == ProtocolOpenAIResponses && len(b.Raw) != 0 {
+			s.readResponses(b.Raw)
+		}
 		if b.Protocol == ProtocolAnthropic && len(b.Raw) != 0 {
 			var block struct{ Type, Data string }
 			if json.Unmarshal(b.Raw, &block) == nil && block.Type == "redacted_thinking" {

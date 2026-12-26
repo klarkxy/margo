@@ -99,6 +99,38 @@ func TestInterruptedBudgetEvidenceAndHistoricalLimits(t *testing.T) {
 	}
 }
 
+func TestLongBatchFailureDelaysPendingWatchRetry(t *testing.T) {
+	in := baseInput()
+	in.Settings.JobTimeout = 90 * time.Minute
+	in.Attempts = []AttemptSummary{
+		{ID: "watch", Trigger: TriggerWatch, Head: "abc123", Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: testNow.Add(-2 * time.Hour), FinishedAt: testNow.Add(-110 * time.Minute)},
+		{ID: "batch", Trigger: TriggerBatchRetry, Head: "ABC123", Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: testNow.Add(-time.Hour), FinishedAt: testNow},
+	}
+	due := testNow.Add(10 * time.Minute)
+	if d := Decide(in); d.Action != ActionWait || d.Reason != ReasonRetryBackoff || d.Retry != 1 || !d.At.Equal(due) || d.RetryTimeLimit != 65*time.Minute {
+		t.Fatalf("long batch: %+v", d)
+	}
+	in.Request = &state.Request{ID: "fresh", Head: "abc123", RequestedAt: testNow}
+	if d := Decide(in); d.Action != ActionRun || d.Trigger != TriggerManual || d.RetryTimeLimit != 0 {
+		t.Fatalf("new manual request delayed: %+v", d)
+	}
+	in.Request = nil
+	in.Now = due
+	if d := Decide(in); d.Action != ActionRun || d.Trigger != TriggerWatch || d.Retry != 1 || d.RetryTimeLimit != 65*time.Minute {
+		t.Fatalf("watch did not resume: %+v", d)
+	}
+	in.Now = testNow
+	in.Attempts[1].StartedAt = testNow.Add(-29 * time.Minute)
+	if d := Decide(in); d.Action != ActionRun || d.Retry != 1 {
+		t.Fatalf("short batch changed original deadline: %+v", d)
+	}
+	in.Attempts[1].Outcome = state.OutcomeInterrupted
+	in.Attempts[1].StartedAt = testNow.Add(-time.Hour)
+	if d := Decide(in); d.Action != ActionRun || d.Retry != 1 {
+		t.Fatalf("charged downtime as backoff: %+v", d)
+	}
+}
+
 func TestExplicitReviewsDoNotRefillWatchTime(t *testing.T) {
 	for _, trigger := range []Trigger{TriggerManual, TriggerBatchRetry} {
 		t.Run(string(trigger), func(t *testing.T) {

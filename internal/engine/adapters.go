@@ -69,20 +69,24 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		retriesRemaining = 0
 	}
 	deps := runner.Deps{
-		Config:            cfg,
-		Ledger:            x.Book,
-		GitHub:            x.githubClient(),
-		NewGitHub:         x.NewGitHub,
-		Pool:              x.Pool,
-		Live:              x.Live,
-		AttemptID:         a.ID,
-		Checkpoints:       x.Checkpoints,
-		RetriesRemaining:  retriesRemaining,
-		Tracker:           progressTracker{progress: progress},
-		Stderr:            &lineWriter{logf: logf, tag: fmt.Sprintf("attempt %s", a.ID)},
-		CanWriteReview:    x.CanWriteReview,
-		IsEndpointHealthy: x.IsEndpointHealthy,
-		OnFailover:        x.OnFailover,
+		Config:           cfg,
+		Ledger:           x.Book,
+		GitHub:           x.githubClient(),
+		NewGitHub:        x.NewGitHub,
+		Pool:             x.Pool,
+		Live:             x.Live,
+		AttemptID:        a.ID,
+		Checkpoints:      x.Checkpoints,
+		RetriesRemaining: retriesRemaining,
+		Tracker:          progressTracker{progress: progress},
+		Stderr:           &lineWriter{logf: logf, tag: fmt.Sprintf("attempt %s", a.ID)},
+		CanWriteReview:   x.CanWriteReview,
+	}
+	if x.IsEndpointHealthy != nil {
+		deps.IsEndpointHealthy = func(name string) bool { return x.IsEndpointHealthy(store.CanonicalModelEndpoint(cfg, name)) }
+	}
+	if x.OnFailover != nil {
+		deps.OnFailover = func(name string, err error) { x.OnFailover(store.CanonicalModelEndpoint(cfg, name), err) }
 	}
 	checks := replyChecks{client: deps.GitHub, attempt: a, closed: map[int64]bool{}, rejected: map[state.RecheckKey]bool{}, excluded: map[int64]bool{}}
 	req := runner.PRRequest{

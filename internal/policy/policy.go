@@ -587,6 +587,10 @@ func Decide(in Input) Decision {
 		d.Action, d.Reason = ActionIdle, ReasonAlreadyReviewed
 		return d
 	}
+	if seq := exhaustedManualAttempts(onHead, in.Settings.JobTimeout); seq != nil {
+		d.exhaustRetryTime(seq)
+		return d
+	}
 	if headSeq.terminal {
 		d.Action = ActionIdle
 		if headSeq.outcome == state.OutcomeStopped {
@@ -660,6 +664,15 @@ func Decide(in Input) Decision {
 	if watchSeq.retryPending {
 		d.Trigger, d.Retry = TriggerWatch, watchSeq.nextRetry
 		waitUntil(watchSeq.due, ReasonRetryBackoff)
+		// Explicit retries do not advance the watch ordinal. A costly
+		// failure still sets a minimum wait before automatic work resumes.
+		for _, a := range onHead {
+			if (a.Trigger == TriggerBatchRetry || a.Trigger == TriggerManual) && (a.Outcome == state.OutcomeFailed || a.Outcome == state.OutcomeTimedOut) {
+				if delay := longFailureDelay(a); delay > 0 {
+					waitUntil(a.FinishedAt.Add(delay), ReasonRetryBackoff)
+				}
+			}
+		}
 	} else {
 		waitUntil(in.Pull.HeadSeenAt.Add(in.Settings.Debounce), ReasonDebounce)
 	}

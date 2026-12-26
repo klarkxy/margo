@@ -110,13 +110,14 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		attemptCtx, cancel = context.WithCancel(context.Background())
 	}
 	ra := &runningAttempt{
-		target:    target,
-		lane:      lane,
-		version:   e.pullVersion(pr.key),
-		attempt:   attempt,
-		cancel:    cancel,
-		startedAt: now,
-		causeCtx:  attemptCtx,
+		endpointConfig: e.cfg,
+		target:         target,
+		lane:           lane,
+		version:        e.pullVersion(pr.key),
+		attempt:        attempt,
+		cancel:         cancel,
+		startedAt:      now,
+		causeCtx:       attemptCtx,
 	}
 	pr.running = ra
 	pr.ready = false
@@ -130,7 +131,9 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	e.indexStartedAttempt(view)
 	cfg := e.cfg
 	execCtx := review.WithPoolLane(e.readContext(attemptCtx), lane)
-	execCtx = review.WithEndpointAuth(execCtx, e.recordEndpointAuth)
+	execCtx = review.WithEndpointAuth(execCtx, func(name string, success bool) {
+		e.recordEndpointAuth(store.CanonicalModelEndpoint(cfg, name), success)
+	})
 	if target != nil {
 		go e.executeTarget(execCtx, cfg, attempt, target)
 		return true
@@ -344,20 +347,31 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if endpoint == "" {
 		endpoint = e.targetSelectionForPR(pr)
 	}
+	endpoint = store.CanonicalModelEndpoint(ra.endpointConfig, endpoint)
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
 	breakerChanged := false
 	var failures map[string]error
 	switch outcome {
 	case state.OutcomeSucceeded:
 		failures = result.endpointLimits
-		if failures[endpoint] == nil && (result.Draft == nil || !result.Draft.IsIncomplete()) {
-			e.breakers.RecordReviewSuccess(endpoint)
-		}
 	case state.OutcomeFailed, state.OutcomeTimedOut:
 		failures = review.EndpointFailuresWithLimits(result.Err, endpoint, result.endpointLimits)
 		if len(failures) == 0 {
 			e.breakers.RecordError(endpoint, result.Err, errClass, now)
 		}
+	}
+	// Aggregate aliases before either resetting or tripping a breaker. The
+	// journal, draft and checkpoint retain the original selection.
+	if len(failures) > 0 {
+		grouped := make(map[string]error, len(failures))
+		for name, cause := range failures {
+			key := store.CanonicalModelEndpoint(ra.endpointConfig, name)
+			grouped[key] = errors.Join(grouped[key], cause)
+		}
+		failures = grouped
+	}
+	if outcome == state.OutcomeSucceeded && failures[endpoint] == nil && (result.Draft == nil || !result.Draft.IsIncomplete()) {
+		e.breakers.RecordReviewSuccess(endpoint)
 	}
 	for name, cause := range failures {
 		before := e.breakers.OpenUntil(name, now)

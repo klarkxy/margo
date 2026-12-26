@@ -43,6 +43,44 @@ func TestWatchRetryShortensActualJobDeadline(t *testing.T) {
 	}
 }
 
+func TestClearedManualInterruptionsKeepOwnEvidence(t *testing.T) {
+	for _, owner := range []string{"me", "other"} {
+		t.Run(owner, func(t *testing.T) {
+			h := newHarness(t)
+			now := h.clock.Now()
+			key := state.NewPRKey("o", "r", 1)
+			if err := h.book.SetRequest(key, state.Request{ID: "B", Head: "abc", RequestedAt: now.Add(-time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			for _, ev := range []state.AttemptEvent{
+				{Ev: state.EvStarted, ID: "old", Login: owner, PR: key.String(), Head: "abc", Trigger: "manual", RequestID: "A", At: now.Add(-3 * time.Hour)},
+				{Ev: state.EvFinished, ID: "old", Outcome: state.OutcomeFailed, ErrorClass: string(policy.ErrClassProviderRejected), At: now.Add(-3*time.Hour + time.Minute)},
+				{Ev: state.EvStarted, ID: "first", Login: "me", PR: key.String(), Head: "abc", Trigger: "manual", RequestID: "B", At: now.Add(-time.Hour), JobTimeout: 8 * time.Minute},
+				{Ev: state.EvFinished, ID: "first", Outcome: state.OutcomeInterrupted, At: now.Add(-52 * time.Minute)},
+				{Ev: state.EvStarted, ID: "last", Login: "me", PR: key.String(), Head: "abc", Trigger: "manual", RequestID: "B", At: now.Add(-30 * time.Minute), JobTimeout: 4 * time.Minute},
+			} {
+				if err := h.store.AppendAttempt(ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e, _ := recoverFinishForTest(t, h)
+			e.watcher = h.watcher
+			e.me = "me"
+			e.settings.JobTimeout = 8 * time.Minute
+			e.observeOpenPull(key, openPull(1, "me", "abc"), now)
+			pr := e.prs[key]
+			for i := range 2 {
+				e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
+				v := e.buildPRView(pr)
+				s := v.Current
+				if v.Request != nil || s.State != "failed" || s.Reason != "retry_time_exhausted" || s.Latest == nil || s.Latest.ID != "last" || s.LastFailure != nil || s.Attempts != 2 {
+					t.Fatalf("decision %d: current=%+v evidence=%+v", i, s, pr.decision)
+				}
+			}
+		})
+	}
+}
+
 func TestRecoveredBudgetFailureCurrentRun(t *testing.T) {
 	for _, tc := range []struct {
 		trigger           policy.Trigger

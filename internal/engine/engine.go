@@ -134,6 +134,7 @@ const (
 )
 
 type runningAttempt struct {
+	endpointConfig  store.Config // Resolve shorthand against the provider selected at dispatch.
 	stopAfterHold   bool
 	awaitingHandoff bool
 	target          *targetJob
@@ -513,12 +514,18 @@ func prKeyOrder(keys []state.PRKey) {
 	})
 }
 
+// Callbacks can run outside the actor. Read the published configuration
+// for bare names, never the actor's mutable config.
+func (e *Engine) breakerKey(endpoint string) string {
+	return store.CanonicalModelEndpoint(e.Snapshot().config, endpoint)
+}
+
 func (e *Engine) IsEndpointHealthy(endpoint string) bool {
-	return e.breakers.IsHealthy(endpoint, e.clock.Now())
+	return e.breakers.IsHealthy(e.breakerKey(endpoint), e.clock.Now())
 }
 
 func (e *Engine) recordEndpointAuth(endpoint string, success bool) {
-	if e.breakers.RecordAuth(endpoint, success, e.clock.Now()) {
+	if e.breakers.RecordAuth(e.breakerKey(endpoint), success, e.clock.Now()) {
 		e.send(func() { e.decideAndDispatch(nil) })
 	}
 }
@@ -527,6 +534,7 @@ func (e *Engine) RecordEndpointFailure(endpoint string, err error) {
 	if err == nil {
 		return
 	}
+	endpoint = e.breakerKey(endpoint)
 	class := policy.ClassifyError(err)
 	// Rejections can contain a typed HTTP 401 that affects the endpoint.
 	// RecordError keeps other request-specific rejections out of the breaker.

@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/secret"
@@ -38,6 +39,8 @@ func TestActiveTimeoutAcrossOverflowRetryAndHomeFailover(t *testing.T) {
 		want    []time.Duration
 	}{
 		{"service", true, 8 * time.Minute, []time.Duration{8 * time.Minute, 6 * time.Minute, 2 * time.Minute}},
+		{"queue cap", true, 8 * time.Minute, []time.Duration{8 * time.Minute, 5 * time.Minute, time.Minute}},
+		{"queue exhausted", true, 8 * time.Minute, []time.Duration{8 * time.Minute, 4 * time.Minute}},
 		{"exhausted", true, 6 * time.Minute, []time.Duration{6 * time.Minute, 4 * time.Minute}},
 		{"explicit", false, 8 * time.Minute, []time.Duration{8 * time.Minute, 8 * time.Minute, 8 * time.Minute}},
 		{"disabled", false, 0, []time.Duration{0, 0, 0}},
@@ -66,12 +69,26 @@ func TestActiveTimeoutAcrossOverflowRetryAndHomeFailover(t *testing.T) {
 						t.Fatalf("first pass %s, peers=%d", pass.EndpointModel, len(pass.Overflow))
 					}
 					res.ActiveTime = 2 * time.Minute
+					res.ActiveTimeRemaining = max(0, pass.Timeout-res.ActiveTime)
+					switch tc.name {
+					case "queue cap":
+						res.ActiveTimeRemaining = 5 * time.Minute
+					case "queue exhausted":
+						res.ActiveTimeRemaining = 4 * time.Minute
+					}
 					return res, &review.EndpointError{Endpoint: peer, Err: rejection}
 				case 2:
 					if pass.EndpointModel != home || len(pass.Overflow) != 1 || pass.Overflow[0].Name != backup {
 						t.Fatal("failed peer was not removed")
 					}
 					res.ActiveTime = 4 * time.Minute
+					res.ActiveTimeRemaining = max(0, pass.Timeout-res.ActiveTime)
+					if tc.name == "queue exhausted" {
+						res.Findings = []finding.Finding{{ID: "complete"}}
+						res.IncompleteDirections = []string{"rejected", "timeout"}
+						res.TimedOut = true
+						return res, &review.IncompleteRetryableError{FailedAgents: []string{"d2", "d3"}, Cause: errors.Join(rejection, review.ErrReviewTimeout)}
+					}
 					return res, rejection
 				default:
 					if pass.EndpointModel != backup {
@@ -84,7 +101,13 @@ func TestActiveTimeoutAcrossOverflowRetryAndHomeFailover(t *testing.T) {
 			if !slices.Equal(limits, tc.want) || res.Usage.Output != len(tc.want) || res.ActiveTime != 6*time.Minute {
 				t.Fatalf("pass budgets=%v usage=%v active=%v", limits, res.Usage, res.ActiveTime)
 			}
-			if tc.name == "exhausted" {
+			if tc.name == "queue exhausted" {
+				var incomplete *review.IncompleteRetryableError
+				if !errors.As(err, &incomplete) || !errors.Is(err, review.ErrReviewTimeout) || !res.TimedOut || len(res.Findings) != 1 || res.Findings[0].ID != "complete" || len(res.IncompleteDirections) != 2 {
+					t.Fatalf("lost mixed failure or completed evidence: result=%+v err=%v", res, err)
+				}
+			}
+			if len(tc.want) == 2 {
 				if !errors.Is(err, rejection) || res.Model != home || !slices.Equal(failures, []string{peer}) {
 					t.Fatalf("lost terminal failure or counted twice: %s %v %v", res.Model, err, failures)
 				}
