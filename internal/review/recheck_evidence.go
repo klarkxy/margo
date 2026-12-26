@@ -460,7 +460,7 @@ func runRecheckWithCheckpoint(
 		history = historyFor(slot.Endpoint)
 	}
 	toolset, fileReader := trackRecheckReads(toolset)
-	resume, onCheckpoint := cp.agentHooks("recheck", len(history), slot.Name)
+	resume, onCheckpoint := cp.agentHooks("recheck", history, slot.Name)
 	// A crash can leave a forced final turn on disk before failure cleanup.
 	// Do not reuse its deadline or seed evidence from a discarded transcript.
 	if resume != nil && resume.LimitReminderFired {
