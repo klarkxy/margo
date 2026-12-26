@@ -248,8 +248,7 @@ func TestGoModCacheFallbackToGOPATHAndGoEnv(t *testing.T) {
 		t.Fatalf("GOPATH fallback failed: %q", out)
 	}
 
-	// Test GOENV file fallback when GOMODCACHE and GOPATH env vars are unset.
-	t.Setenv("GOPATH", "")
+	// Test GOENV GOMODCACHE takes precedence over GOPATH/pkg/mod (matching Go's precedence).
 	goEnvCache := t.TempDir()
 	writeFile(t, goEnvCache, "example.com/lib@v1.2.3/lib.go", "package lib\nconst FromGoEnv = true\n")
 	goEnvFile := filepath.Join(t.TempDir(), "go-env")
@@ -257,10 +256,21 @@ func TestGoModCacheFallbackToGOPATHAndGoEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("GOENV", goEnvFile)
+	// GOPATH is still set here; GOENV's GOMODCACHE must win over GOPATH/pkg/mod.
 	env2 := Env{RepoDir: repo, MainDir: repo, Worktree: true}
 	out2 := callTool(t, env2, "read_file", `{"path":"gomod/example.com/lib/lib.go"}`)
 	if !strings.Contains(out2, "FromGoEnv") {
-		t.Fatalf("GOENV fallback failed: %q", out2)
+		t.Fatalf("GOENV GOMODCACHE should take precedence over GOPATH: %q", out2)
+	}
+
+	// Process GOMODCACHE env var still overrides GOENV GOMODCACHE.
+	procCache := t.TempDir()
+	writeFile(t, procCache, "example.com/lib@v1.2.3/lib.go", "package lib\nconst FromProcEnv = true\n")
+	t.Setenv("GOMODCACHE", procCache)
+	env3 := Env{RepoDir: repo, MainDir: repo, Worktree: true}
+	out3 := callTool(t, env3, "read_file", `{"path":"gomod/example.com/lib/lib.go"}`)
+	if !strings.Contains(out3, "FromProcEnv") {
+		t.Fatalf("process GOMODCACHE should override GOENV: %q", out3)
 	}
 }
 
@@ -696,10 +706,11 @@ func TestDepCacheSecurityContainmentAndDeniedPaths(t *testing.T) {
 		}
 	}
 
-	// Traversal globs rejected.
+	// Traversal globs rejected consistently across gomod/, cargo/, and .pnpm node_modules/.
 	for _, badGlob := range []string{
 		"gomod/example.com/good/*/../../outside*",
 		"cargo/safe/*/../../outside*",
+		"node_modules/jsgood/*/../../outside*",
 	} {
 		if out, err := All(env)[3].Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"glob":%q}`, badGlob))); err == nil || out != "" {
 			t.Errorf("find_files accepted traversal glob %q: out=%q err=%v", badGlob, out, err)
@@ -914,5 +925,77 @@ packages:
 	}
 	if got := p6.packages["@scope/baz"]; len(got) != 1 || got[0] != "2.1.0" {
 		t.Fatalf("v6 packages @scope/baz = %v", got)
+	}
+}
+
+func TestPnpmEntryLinkToGitDirRejected(t *testing.T) {
+	isolateDepCacheEnv(t)
+	repo := initRepo(t)
+	writeFile(t, repo, "pnpm-lock.yaml", `lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      evilpkg:
+        specifier: 1.0.0
+        version: 1.0.0
+`)
+	// Create a .pnpm entry whose package dir is a link pointing to the repo's .git directory.
+	linkPath := filepath.Join(repo, "node_modules", ".pnpm", "evilpkg@1.0.0", "node_modules", "evilpkg")
+	if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := linkDir(filepath.Join(repo, ".git"), linkPath); err != nil {
+		t.Skipf("cannot create directory link: %v", err)
+	}
+
+	env := Env{RepoDir: repo, MainDir: repo, Worktree: true}.WithReadCache()
+	for _, tc := range []struct {
+		idx  int
+		name string
+		args string
+	}{
+		{0, "read_file", `{"path":"node_modules/evilpkg/config"}`},
+		{2, "grep", `{"pattern":"repositoryformatversion","glob":"node_modules/evilpkg/**"}`},
+		{3, "find_files", `{"glob":"node_modules/evilpkg/**"}`},
+	} {
+		out, err := All(env)[tc.idx].Call(t.Context(), json.RawMessage(tc.args))
+		if err == nil || !isPolicyError(err) || out != "" {
+			t.Fatalf("%s accepted .pnpm link targeting .git: out=%q err=%v", tc.name, out, err)
+		}
+	}
+}
+
+func TestCachedLocalReplaceRevalidatesSymlinkEscape(t *testing.T) {
+	isolateDepCacheEnv(t)
+	baseTmp := t.TempDir()
+	outsideDir := filepath.Join(baseTmp, "outside")
+	writeFile(t, outsideDir, "lib.go", "package outside\nconst Secret = true\n")
+
+	repo := filepath.Join(baseTmp, "repo")
+	writeFile(t, repo, "go.mod", "module example.com/app\n\nrequire example.com/local v0.0.0\nreplace example.com/local => ./third_party/local\n")
+	writeFile(t, repo, "third_party/local/sub/lib.go", "package local\nconst Safe = true\n")
+
+	env := Env{RepoDir: repo, MainDir: repo, Worktree: true}.WithReadCache()
+	readTool := All(env)[0]
+
+	// First read populates head cache.
+	out, err := readTool.Call(t.Context(), json.RawMessage(`{"path":"gomod/example.com/local/sub/lib.go"}`))
+	if err != nil || !strings.Contains(out, "Safe = true") {
+		t.Fatalf("initial local replace read failed: out=%q err=%v", out, err)
+	}
+
+	// Swap third_party/local/sub for a directory link escaping the repository.
+	subDir := filepath.Join(repo, "third_party", "local", "sub")
+	if err := os.RemoveAll(subDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := linkDir(outsideDir, subDir); err != nil {
+		t.Skipf("cannot create directory link: %v", err)
+	}
+
+	// Second (cached) read must re-validate the real target path and fail closed.
+	out2, err2 := readTool.Call(t.Context(), json.RawMessage(`{"path":"gomod/example.com/local/sub/lib.go"}`))
+	if err2 == nil || !isPolicyError(err2) || out2 != "" {
+		t.Fatalf("cached local replace failed to re-validate escaping link: out=%q err=%v", out2, err2)
 	}
 }

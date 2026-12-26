@@ -171,20 +171,6 @@ func sanitizeCacheError(err error, roots ...string) error {
 	return errors.New(sanitizeCachePath(err.Error(), roots...))
 }
 
-func isWithinRoot(canonRoot, canonTarget string) bool {
-	rel, err := filepath.Rel(canonRoot, canonTarget)
-	if err != nil {
-		return false
-	}
-	if rel == "." {
-		return true
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return false
-	}
-	return true
-}
-
 // readHeadManifest reads a manifest/lockfile strictly from PR head via env.FS
 // (never live disk in snapshot mode and never committed-base fallback).
 func (env Env) readHeadManifest(ctx context.Context, rel string) (string, bool, error) {
@@ -597,6 +583,13 @@ func (env Env) goModCacheDirs() []string {
 		add(v)
 		return dirs
 	}
+	// Check Go's user env file ($GOENV or <UserConfigDir>/go/env) with zero subprocesses.
+	// In Go, GOMODCACHE configured in go/env takes precedence over GOPATH/pkg/mod.
+	goEnvMap := env.readGoEnvFile()
+	if v := strings.TrimSpace(goEnvMap["GOMODCACHE"]); v != "" {
+		add(v)
+		return dirs
+	}
 	if gp := strings.TrimSpace(os.Getenv("GOPATH")); gp != "" {
 		for _, p := range filepath.SplitList(gp) {
 			if strings.TrimSpace(p) != "" {
@@ -606,12 +599,6 @@ func (env Env) goModCacheDirs() []string {
 		if len(dirs) > 0 {
 			return dirs
 		}
-	}
-	// Check Go's user env file ($GOENV or <UserConfigDir>/go/env) with zero subprocesses.
-	goEnvMap := env.readGoEnvFile()
-	if v := strings.TrimSpace(goEnvMap["GOMODCACHE"]); v != "" {
-		add(v)
-		return dirs
 	}
 	if gp := strings.TrimSpace(goEnvMap["GOPATH"]); gp != "" {
 		for _, p := range filepath.SplitList(gp) {
@@ -699,8 +686,8 @@ func (env Env) locateGoModDir(mod, ver string) (cacheRoot, pkgRoot string, found
 		if rerr != nil {
 			continue
 		}
-		if !isWithinRoot(canonCache, canonPkg) {
-			return canonCache, "", false, policyErrorf("dependency path escapes module cache")
+		if _, err := env.allowedTarget(canonCache, canonPkg); err != nil {
+			return canonCache, "", false, err
 		}
 		pkgSt, pkgErr := os.Stat(canonPkg)
 		if pkgErr != nil || !pkgSt.IsDir() {
@@ -1073,8 +1060,8 @@ func (env Env) locateCargoCrateDir(name, version string) (cacheRoot, pkgRoot str
 		if rerr != nil {
 			continue
 		}
-		if !isWithinRoot(canonReg, canonPkg) {
-			return canonReg, "", false, policyErrorf("dependency path escapes Cargo registry cache")
+		if _, err := env.allowedTarget(canonReg, canonPkg); err != nil {
+			return canonReg, "", false, err
 		}
 		pkgSt, pkgErr := os.Stat(canonPkg)
 		if pkgErr != nil || !pkgSt.IsDir() {
@@ -1291,11 +1278,18 @@ func (env Env) readGoModCacheFile(ctx context.Context, baseDir, rest, logicalRel
 		if err != nil {
 			return cachedHeadFile{}, true, err
 		}
-		return cachedHeadFile{
+		entry := cachedHeadFile{
 			blob:        blob,
 			origin:      fmt.Sprintf("[dependency replace: %s -> %s]", res.origMod, res.localDir),
 			systemCache: true,
-		}, true, nil
+		}
+		if !env.usesSnapshotFS() && env.RepoDir != "" && (env.FS == nil || !env.FS.IsFrozen()) {
+			if root, rerr := fileRoot(env.RepoDir); rerr == nil {
+				entry.cacheRoot = root
+				entry.cacheSubRel = repoRel
+			}
+		}
+		return entry, true, nil
 	}
 	cacheRoot, pkgRoot, found, err := env.locateGoModDir(res.cacheMod, res.cacheVer)
 	if err != nil {
@@ -2449,16 +2443,16 @@ func matchesJSHeadVersion(installed string, head jsHeadVersion) bool {
 	return true
 }
 
-func (env Env) resolveLocalPnpmPackage(fsRoot, nmParentDir, pkgName, exactVer string) (string, bool) {
+func (env Env) resolveLocalPnpmPackage(fsRoot, nmParentDir, pkgName, exactVer string) (string, bool, error) {
 	if fsRoot == "" || pkgName == "" || exactVer == "" || strings.Contains(pkgName, "..") || strings.ContainsAny(pkgName, "\\:\r\n\x00") {
-		return "", false
+		return "", false, nil
 	}
 	if err := validateCacheSegment(exactVer); err != nil {
-		return "", false
+		return "", false, nil
 	}
 	canonFSRoot, err := fileRoot(fsRoot)
 	if err != nil {
-		return "", false
+		return "", false, nil
 	}
 	escapedPkg := strings.ReplaceAll(pkgName, "/", "+")
 	var pnpmRels []string
@@ -2467,23 +2461,26 @@ func (env Env) resolveLocalPnpmPackage(fsRoot, nmParentDir, pkgName, exactVer st
 	}
 	pnpmRels = append(pnpmRels, "node_modules/.pnpm")
 
-	checkEntry := func(pnpmDir, entryName string) (string, bool) {
+	checkEntry := func(pnpmDir, entryName string) (string, bool, error) {
 		cand := filepath.Join(pnpmDir, entryName, "node_modules", filepath.FromSlash(pkgName))
 		canonPkg, rerr := resolvePathStrict(cand)
 		if rerr != nil {
-			return "", false
+			return "", false, nil
 		}
-		if !isWithinRoot(canonFSRoot, canonPkg) {
-			return "", false
+		if _, aerr := env.allowedTarget(pnpmDir, canonPkg); aerr != nil {
+			return "", false, sanitizeCacheError(aerr, canonFSRoot, pnpmDir)
+		}
+		if _, aerr := env.allowedTarget(canonFSRoot, canonPkg); aerr != nil {
+			return "", false, sanitizeCacheError(aerr, canonFSRoot, pnpmDir)
 		}
 		st, serr := os.Stat(canonPkg)
 		if serr != nil || !st.IsDir() {
-			return "", false
+			return "", false, nil
 		}
 		if v := env.readPackageJSONVersion(canonPkg); v != "" && strings.TrimPrefix(v, "v") != strings.TrimPrefix(exactVer, "v") {
-			return "", false
+			return "", false, nil
 		}
-		return canonPkg, true
+		return canonPkg, true, nil
 	}
 
 	for _, pnpmRel := range pnpmRels {
@@ -2500,8 +2497,12 @@ func (env Env) resolveLocalPnpmPackage(fsRoot, nmParentDir, pkgName, exactVer st
 			if direct == "" {
 				continue
 			}
-			if pkgRoot, ok := checkEntry(pnpmDir, direct); ok {
-				return pkgRoot, true
+			pkgRoot, ok, perr := checkEntry(pnpmDir, direct)
+			if perr != nil {
+				return "", false, perr
+			}
+			if ok {
+				return pkgRoot, true, nil
 			}
 		}
 		// 2. Peer-suffixed match: <escapedPkg>@<ver>_... or <escapedPkg>@<ver>(...
@@ -2518,13 +2519,17 @@ func (env Env) resolveLocalPnpmPackage(fsRoot, nmParentDir, pkgName, exactVer st
 		prefParen := escapedPkg + "@" + exactVer + "("
 		for _, name := range names {
 			if strings.HasPrefix(name, prefUnder) || strings.HasPrefix(name, prefParen) {
-				if pkgRoot, ok := checkEntry(pnpmDir, name); ok {
-					return pkgRoot, true
+				pkgRoot, ok, perr := checkEntry(pnpmDir, name)
+				if perr != nil {
+					return "", false, perr
+				}
+				if ok {
+					return pkgRoot, true, nil
 				}
 			}
 		}
 	}
-	return "", false
+	return "", false, nil
 }
 
 // localNodeModulesRoot returns the filesystem root used for local node_modules
@@ -2565,7 +2570,11 @@ func (env Env) checkJSNodeModulesRead(ctx context.Context, rel string, blob File
 		}
 		// Stale local install: check if repo-local .pnpm has exact head version.
 		if headVer.exact != "" {
-			if pnpmPkgRoot, ok := env.resolveLocalPnpmPackage(fsRoot, t.nmParentDir, t.pkgName, headVer.exact); ok {
+			pnpmPkgRoot, found, perr := env.resolveLocalPnpmPackage(fsRoot, t.nmParentDir, t.pkgName, headVer.exact)
+			if perr != nil {
+				return cachedHeadFile{}, true, perr
+			}
+			if found {
 				pnpmBlob, rerr := env.readPackageFile(pnpmPkgRoot, t.subPath, rel, fsRoot)
 				if rerr != nil {
 					return cachedHeadFile{}, true, rerr
@@ -2588,7 +2597,11 @@ func (env Env) checkJSNodeModulesRead(ctx context.Context, rel string, blob File
 
 	// Not found directly in node_modules/<pkg>: try repo-local .pnpm exact version.
 	if headVer.exact != "" {
-		if pnpmPkgRoot, ok := env.resolveLocalPnpmPackage(fsRoot, t.nmParentDir, t.pkgName, headVer.exact); ok {
+		pnpmPkgRoot, found, perr := env.resolveLocalPnpmPackage(fsRoot, t.nmParentDir, t.pkgName, headVer.exact)
+		if perr != nil {
+			return cachedHeadFile{}, true, perr
+		}
+		if found {
 			pnpmBlob, rerr := env.readPackageFile(pnpmPkgRoot, t.subPath, rel, fsRoot)
 			if rerr != nil {
 				return cachedHeadFile{}, true, rerr
@@ -2617,6 +2630,11 @@ func (env Env) tryNodeModulesPnpmWalk(ctx context.Context, cleanGlob string) (de
 	if env.isStrictWorktreeFS() {
 		return depWalkResult{}, false, nil
 	}
+	validated, err := env.validateDepGlob(cleanGlob)
+	if err != nil {
+		return depWalkResult{}, true, err
+	}
+	cleanGlob = validated
 	lit, _ := splitGlobLiteralPrefix(cleanGlob)
 	t, ok := parseNodeModulesTarget(lit)
 	if !ok || t.isDirectPnpm {
@@ -2633,7 +2651,10 @@ func (env Env) tryNodeModulesPnpmWalk(ctx context.Context, cleanGlob string) (de
 	if headVer.exact == "" {
 		return depWalkResult{}, false, nil
 	}
-	pnpmPkgRoot, found := env.resolveLocalPnpmPackage(fsRoot, t.nmParentDir, t.pkgName, headVer.exact)
+	pnpmPkgRoot, found, perr := env.resolveLocalPnpmPackage(fsRoot, t.nmParentDir, t.pkgName, headVer.exact)
+	if perr != nil {
+		return depWalkResult{}, true, perr
+	}
 	if !found {
 		return depWalkResult{}, false, nil
 	}
@@ -2686,7 +2707,11 @@ func (env Env) enrichNodeModulesWalk(ctx context.Context, cleanGlob string, res 
 			return res, nil
 		}
 		if headVer.exact != "" {
-			if pnpmPkgRoot, found := env.resolveLocalPnpmPackage(fsRoot, t.nmParentDir, t.pkgName, headVer.exact); found {
+			pnpmPkgRoot, found, perr := env.resolveLocalPnpmPackage(fsRoot, t.nmParentDir, t.pkgName, headVer.exact)
+			if perr != nil {
+				return res, perr
+			}
+			if found {
 				count := 0
 				pnpmFiles, hit, werr := env.walkPackageRoot(ctx, pnpmPkgRoot, t.pkgDirRel, t.subPath, cleanGlob, "", fsRoot, &count)
 				if werr != nil {
