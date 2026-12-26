@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/finding"
@@ -235,6 +236,13 @@ func TestProviderDeadlineRetainsRecheckProgress(t *testing.T) {
 		if cp.cp.InProgressAgents["recheck"].CompletedTurns != 3 {
 			t.Fatalf("lost resumable provider interruption %v", cause)
 		}
+		// A checkpoint writer can retain the last clean tool turn instead
+		// of persisting the forced wrap-up that hit the provider error.
+		stats.LimitReminderFired = true
+		resetFailedRecheck(cp, cause, stats)
+		if cp.cp.InProgressAgents["recheck"].CompletedTurns != 3 {
+			t.Fatalf("cleared a clean turn preceding the failed wrap-up: %v", cause)
+		}
 		resetFailedRecheck(cp, errTruncatedRecheck, stats)
 		if _, ok := cp.cp.InProgressAgents["recheck"]; ok {
 			t.Fatal("retained exhausted recheck")
@@ -246,6 +254,7 @@ func TestUpstreamRecheckFailureSurvivesLastEndpoint(t *testing.T) {
 	for _, cause := range []error{
 		&llm.HTTPError{StatusCode: 400},
 		&llm.StreamError{Type: "invalid_request_error", Summary: "rejected"},
+		&llm.StreamProtocolError{Err: errors.New("invalid recheck stream")},
 		&llm.StreamIdleError{},
 		&llm.StreamBreakerError{Drops: 3},
 		&llm.TransportError{Err: context.DeadlineExceeded},
@@ -255,5 +264,75 @@ func TestUpstreamRecheckFailureSurvivesLastEndpoint(t *testing.T) {
 		if !errors.Is(err, cause) || len(res.Failures) != 1 || !res.Coverage.IsIncomplete() {
 			t.Fatalf("cause=%v error=%v failures=%v coverage=%+v", cause, err, res.Failures, res.Coverage)
 		}
+	}
+}
+
+func TestRecheckAfterLimitedProviderFailure(t *testing.T) {
+	for _, mode := range []string{"provider failure", "restart before cleanup"} {
+		t.Run(mode, func(t *testing.T) {
+			checkpoints := NewCheckpointStore(t.TempDir())
+			key := strings.Repeat("d", 64)
+			expired := agent.TurnCheckpoint{
+				Model: "fake", CompletedTurns: 3, StopReason: agent.StopReasonDeadline,
+				LimitReminderFired: true, LimitReminderActive: true, LimitReminderUsed: true,
+				Messages: []llm.Message{llm.TextMessage("user", "recheck")},
+			}
+			if err := checkpoints.Save(&Checkpoint{Version: checkpointFormatVersion, Key: key,
+				InProgressAgents: map[string]agent.TurnCheckpoint{"recheck": expired}}); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "provider failure" {
+				cp := newCheckpointCoordinator(checkpoints, key, "fake", false)
+				resetFailedRecheck(cp, &llm.StreamIdleError{}, agent.Stats{StopReason: agent.StopReasonDeadline, LimitReminderFired: true})
+				if _, ok := cp.cp.InProgressAgents["recheck"]; ok {
+					t.Fatal("kept a forced wrap-up after an upstream interruption")
+				}
+			}
+			restarted := newCheckpointCoordinator(checkpoints, key, "fake", false)
+			client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[{"id":"f1","status":"open"}]}`)}}
+			opts := Options{Input: recheckOnlyInput(t), Client: client, Model: "fake"}
+			out := runRecheckWithCheckpoint(t.Context(), opts, CommonPrompts{}, nil, nil, restarted, nil, func(string, llm.Usage) {}, nil)
+			if out.err != nil || len(out.rechecks) != 1 || out.rechecks[0].ExecutionFailed || out.rechecks[0].Status != finding.RecheckOpen ||
+				len(client.requests) != 1 || client.requests[0].ToolChoice == llm.ToolChoiceNone || isTruncatedStop(out.report.Stats) {
+				t.Fatalf("retry inherited the expired wrap-up: %+v, err=%v", out.report, out.err)
+			}
+		})
+	}
+}
+
+func TestMixedDirectionStreamFailuresAllowFailoverInEitherOrder(t *testing.T) {
+	rejected := &llm.StreamError{Type: "invalid_request_error", Summary: "bad request"}
+	unavailable := &llm.StreamError{Type: "server_error", Summary: "server failure"}
+	for _, pair := range [][2]*llm.StreamError{{rejected, unavailable}, {unavailable, rejected}} {
+		t.Run(pair[0].Type+" first", func(t *testing.T) {
+			input := surveyTestInput(t)
+			synctest.Test(t, func(t *testing.T) {
+				client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+					task := lastText(req)
+					switch {
+					case strings.Contains(task, "plan the review"):
+						return terminalEvents("", directionsJSON(3)), nil
+					case strings.Contains(task, "review direction 1"):
+						return terminalEvents("", `{"findings":[]}`), nil
+					case strings.Contains(task, "review direction 2"):
+						return nil, pair[0]
+					case strings.Contains(task, "review direction 3"):
+						return nil, pair[1]
+					default:
+						return terminalEvents("", "Survey facts."), nil
+					}
+				}}
+				res, err := Run(t.Context(), Options{Input: input, Client: client, Model: "home", Plan: "survey", FailoverIncomplete: true})
+				var incomplete *IncompleteRetryableError
+				if !errors.As(err, &incomplete) || !llm.IsFailoverEligibleError(err) || len(incomplete.FailedAgents) != 2 ||
+					res.Coverage == nil || res.Coverage.CompletedDirections != 1 || res.Coverage.FailedDirections != 2 {
+					t.Fatalf("mixed failure: %v, coverage=%+v", err, res.Coverage)
+				}
+				home := EndpointFailures(err, "home")["home"]
+				if !errors.Is(home, rejected) || !errors.Is(home, unavailable) {
+					t.Fatalf("lost endpoint causes: %v", home)
+				}
+			})
+		})
 	}
 }

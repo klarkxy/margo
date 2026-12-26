@@ -1018,10 +1018,7 @@ func classifyFailure(err error) store.FailureClass {
 	if errors.Is(err, llm.ErrMissingAPIKey) || missingModelEndpoint(err) {
 		return store.FailureConfiguration
 	}
-	var httpErr *llm.HTTPError
-	var transportErr *llm.TransportError
-	var streamErr *llm.StreamClosedError
-	if errors.As(err, &httpErr) || errors.As(err, &transportErr) || errors.As(err, &streamErr) || llm.IsFailoverEligibleError(err) {
+	if providerFailure(err) {
 		return store.FailureProvider
 	}
 	switch {

@@ -91,35 +91,33 @@ func IsTransientError(err error) bool {
 }
 
 func IsFailoverEligibleError(err error) bool {
-	if err == nil {
-		return false
-	}
+	// Cancellation or an expired deadline still stops the whole operation.
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	var breakerErr *StreamBreakerError
-	if errors.As(err, &breakerErr) {
-		return true
-	}
-	var httpErr *HTTPError
-	if errors.As(err, &httpErr) {
-		return true
-	}
-	var transportErr *TransportError
-	if errors.As(err, &transportErr) {
-		return true
-	}
-	var closedErr *StreamClosedError
-	if errors.As(err, &closedErr) {
-		return true
-	}
-	var idleErr *StreamIdleError
-	if errors.As(err, &idleErr) {
-		return true
-	}
-	var streamErr *StreamError
-	if errors.As(err, &streamErr) {
-		return streamErr.Retryable()
+	return hasFailoverCause(err)
+}
+
+// A rejected request from one worker must not hide a sibling whose endpoint
+// failed. Keep the complete error tree for classification and breaker updates.
+func hasFailoverCause(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch e := err.(type) {
+		case *StreamBreakerError, *HTTPError, *TransportError, *StreamClosedError, *StreamIdleError, *StreamProtocolError:
+			return true
+		case *StreamError:
+			if e.Retryable() {
+				return true
+			}
+			// A non-retryable stream error can still wrap an HTTP rejection.
+		case interface{ Unwrap() []error }:
+			for _, child := range e.Unwrap() {
+				if hasFailoverCause(child) {
+					return true
+				}
+			}
+			return false
+		}
 	}
 	return false
 }

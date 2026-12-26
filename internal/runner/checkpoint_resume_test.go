@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -337,5 +338,28 @@ func TestExecuteReviewFreshPurgesFirstRunningCandidateAndPreservesLaterFailover(
 	defer mu.Unlock()
 	if primarySurvey != 1 || backupSurvey != 0 {
 		t.Fatalf("primarySurvey=%d backupSurvey=%d, want 1 and 0 (Fresh purges first running candidate and preserves later failover)", primarySurvey, backupSurvey)
+	}
+}
+
+func TestMalformedPlannerStreamCannotBecomeGenericReview(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case bytes.Contains(body, []byte("# Next task: plan the review")):
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {broken\n\n")
+		case bytes.Contains(body, []byte("# Next task: review direction 1")):
+			t.Error("a damaged provider stream triggered a generic reviewer")
+			writeOpenAIChatTextSSE(w, `{"findings":[]}`, 10, 2)
+		default:
+			writeOpenAIChatTextSSE(w, "Survey facts.", 10, 2)
+		}
+	}))
+	defer server.Close()
+	client := &llm.Client{Provider: llm.Provider{BaseURL: server.URL, Protocol: llm.ProtocolOpenAIChat, APIKey: "test-key"}}
+	res, err := review.Run(t.Context(), review.Options{Client: client, Model: "fake", Plan: "survey", Input: multiFileSurveyInput(t)})
+	var protocol *llm.StreamProtocolError
+	if !errors.As(err, &protocol) || !llm.IsFailoverEligibleError(err) || res.Coverage == nil || res.Coverage.RunFailure == nil || res.Coverage.RunFailure.Classification != store.FailureProvider {
+		t.Fatalf("damaged planner response: err=%v, coverage=%+v", err, res.Coverage)
 	}
 }

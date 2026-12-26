@@ -259,6 +259,17 @@ func (e *TransportError) Error() string {
 }
 func (e *TransportError) Unwrap() error { return e.Err }
 
+// StreamProtocolError identifies a malformed provider event, before the
+// model's completed reply is available for application-level validation.
+type StreamProtocolError struct{ Err error }
+
+func (e *StreamProtocolError) Error() string { return e.Err.Error() }
+func (e *StreamProtocolError) Unwrap() error { return e.Err }
+
+func streamProtocolErrorf(format string, args ...any) error {
+	return &StreamProtocolError{Err: fmt.Errorf(format, args...)}
+}
+
 type StreamClosedError struct {
 	Err       error
 	Truncated bool

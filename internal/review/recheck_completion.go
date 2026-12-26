@@ -65,8 +65,21 @@ func recheckFailureClass(err error, stats agent.Stats) store.FailureClass {
 // Keep a provider interruption resumable, but start over after an unusable
 // decision or a terminal limit instead of replaying the exhausted turn.
 func resetFailedRecheck(c *checkpointCoordinator, err error, stats agent.Stats) {
-	if providerFailure(err) && (stats.StopReason == agent.StopReasonNone || stats.StopReason == agent.StopReasonDeadline) {
+	if c == nil {
 		return
+	}
+	if providerFailure(err) && (stats.StopReason == agent.StopReasonNone || stats.StopReason == agent.StopReasonDeadline) {
+		if !stats.LimitReminderFired {
+			return
+		}
+		// An interrupted wrap-up can still have a clean, earlier tool round
+		// on disk. Only invalidate a snapshot that carries the limit itself.
+		c.mu.Lock()
+		limited := c.cp.InProgressAgents["recheck"].LimitReminderFired
+		c.mu.Unlock()
+		if !limited {
+			return
+		}
 	}
 	if isTruncatedStop(stats) {
 		c.clearInProgressAgent("recheck")

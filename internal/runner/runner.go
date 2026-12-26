@@ -1371,6 +1371,13 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 		}
 		reviewIDs = append(reviewIDs, found.primary.ID)
 		quarantined := inferredBodyQuarantined(found.primary.Body, expectedInline)
+		// Both earlier reads may have missed an already submitted primary.
+		// Its verified header takes precedence over a later provisional pin.
+		verdict := intent.Verdict
+		if sent, ok := sink.ParseReviewVerdict(found.primary.Body, draft.HeadSHA); ok && sent != verdict {
+			verdict = sent
+			intent.LabelsSynced = false
+		}
 		return store.PostRecord{
 			ReviewID:          found.primary.ID,
 			ReviewIDs:         reviewIDs,
@@ -1379,7 +1386,7 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 			PostedAt:          found.primary.SubmittedAt,
 			Dropped:           intent.Dropped,
 			PublishID:         intent.ID,
-			Verdict:           intent.Verdict,
+			Verdict:           verdict,
 			InlineMinSeverity: intent.InlineMinSeverity,
 		}, nil
 	}

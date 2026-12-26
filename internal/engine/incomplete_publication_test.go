@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -90,5 +91,61 @@ func TestPublisherReportsIncompleteDraftAtPreflightAndClaim(t *testing.T) {
 		if err != nil || saved.Posting || saved.PublishIntent != nil || saved.Posted != nil {
 			t.Fatalf("blocked post changed publication state: draft=%+v err=%v", saved, err)
 		}
+	}
+}
+
+func TestRestoredDeferredPublicationWithPendingRecheck(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		independent bool
+	}{
+		{"bound recheck only", false},
+		{"independent direction failure", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.cfg.Watch.AutoPost = true
+			d := draftFor("o", "r", 1, "aaa111")
+			d.PendingRechecks = []string{"f2"}
+			d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckUnclear, ExecutionFailed: true}}
+			if tc.independent {
+				d.IncompleteDirections = []string{"1. flow"}
+			}
+			if err := h.book.SaveDraft(d); err != nil {
+				t.Fatal(err)
+			}
+			const id = "0000000000001dddd"
+			at := h.clock.Now()
+			for _, ev := range []state.AttemptEvent{
+				{Ev: state.EvStarted, ID: id, At: at.Add(-2 * time.Minute), PR: "o/r#1", Head: d.HeadSHA, Trigger: "watch"},
+				{Ev: state.EvFinished, ID: id, At: at.Add(-time.Minute), Head: d.HeadSHA, Outcome: state.OutcomeSucceeded, DraftID: d.ID},
+				{Ev: state.EvPublished, ID: id, At: at, DraftID: d.ID, Publish: &state.Publication{Status: PublicationDeferred, Account: "me"}},
+			} {
+				if err := h.store.AppendAttempt(ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.start()
+			defer h.stop()
+			// A terminal local failure needs no fresh observation or completed handoff.
+			decideAll(h)
+			h.barrier()
+			v, ok := h.engine.Attempt(id)
+			if !ok || v.Publish == nil {
+				t.Fatalf("missing restored attempt: %+v", v)
+			}
+			if tc.independent {
+				requireIncompleteSkip(t, v.Publish)
+				if !strings.Contains(v.Publish.Warnings[0], "pending rechecks") || strings.Contains(v.Publish.Warnings[0], "margo post") {
+					t.Fatal(v.Publish.Warnings)
+				}
+			} else if v.Publish.Status != PublicationDeferred {
+				t.Fatalf("repairable draft should stay deferred: %+v", v.Publish)
+			}
+			saved, err := h.book.LoadDraft(d.ID)
+			if err != nil || saved.Status != store.DraftOpen || len(saved.PendingRechecks) != 1 || saved.PendingRechecks[0] != "f2" || saved.Posted != nil || saved.PublishIntent != nil {
+				t.Fatalf("changed handoff: %+v, %v", saved, err)
+			}
+		})
 	}
 }

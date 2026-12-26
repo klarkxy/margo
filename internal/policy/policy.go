@@ -887,7 +887,8 @@ func ClassifyError(err error) ErrorClass {
 		return ErrClassProviderStreamBreaker
 	}
 	var closed *llm.StreamClosedError
-	if errors.As(err, &closed) {
+	var protocol *llm.StreamProtocolError
+	if errors.As(err, &closed) || errors.As(err, &protocol) {
 		return ErrClassProviderTransient
 	}
 	var idle *llm.StreamIdleError

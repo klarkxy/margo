@@ -23,7 +23,8 @@ func missingModelEndpoint(err error) bool {
 // deadline. Neither is a valid model answer or a failed format check.
 func providerFailure(err error) bool {
 	return err != nil && (llm.IsFailoverEligibleError(err) || errors.Is(err, llm.ErrMissingAPIKey) ||
-		errors.As(err, new(*llm.StreamError)) || errors.As(err, new(*llm.TransportError)) ||
+		errors.As(err, new(*llm.StreamError)) || errors.As(err, new(*llm.StreamProtocolError)) ||
+		errors.As(err, new(*llm.TransportError)) ||
 		errors.As(err, new(*llm.StreamClosedError)) || errors.As(err, new(*llm.StreamIdleError)) ||
 		errors.As(err, new(*llm.StreamBreakerError)) || errors.As(err, new(*llm.HTTPError)))
 }

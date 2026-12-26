@@ -29,7 +29,7 @@ type batchReviewServer struct {
 	leavePendingOn422  bool
 	failListComments   bool
 	loseReviewResponse bool
-	hideLastReviewOnce bool
+	hiddenPrimaryReads int
 	addedLabels        []string
 	quarantineLine     int
 	reviewAttempts     int
@@ -193,9 +193,9 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
 			s.mu.Lock()
 			reviews := append([]storedReview(nil), s.reviews...)
-			if s.hideLastReviewOnce && len(reviews) > 0 {
+			if s.hiddenPrimaryReads > 0 && len(reviews) > 0 {
 				reviews = reviews[:len(reviews)-1]
-				s.hideLastReviewOnce = false
+				s.hiddenPrimaryReads--
 			}
 			s.mu.Unlock()
 			out := make([]map[string]any, 0, len(reviews))
@@ -291,8 +291,18 @@ func TestPublicationDraftKeepsKnownBlockerWhenRecheckFailed(t *testing.T) {
 	}
 }
 
+// Simulate interruption after the pin is durable, before sending a new primary.
+type interruptAfterVerdictPin struct{ Ledger }
+
+func (l interruptAfterVerdictPin) SetUnconfirmedVerdict(id, token, publishID, verdict string) error {
+	if err := l.Ledger.SetUnconfirmedVerdict(id, token, publishID, verdict); err != nil {
+		return err
+	}
+	return errors.New("interrupted after verdict pin")
+}
+
 func TestReconcileLegacyPartialVerdictMatchesPrimaryAndLabels(t *testing.T) {
-	for _, mode := range []string{"resume", "lost-response", "already-submitted", "visible-during-cleanup"} {
+	for _, mode := range []string{"resume", "lost-response", "already-submitted", "visible-during-cleanup", "visible-after-interruption"} {
 		t.Run(mode, func(t *testing.T) {
 			head := strings.Repeat("a", 40)
 			ts := newBatchReviewServer(t, head)
@@ -316,13 +326,31 @@ func TestReconcileLegacyPartialVerdictMatchesPrimaryAndLabels(t *testing.T) {
 			ts.reviews = []storedReview{{ID: 98, CommitID: head, Body: publishPartMarker(intent.ID), SubmittedAt: time.Now().UTC()}}
 			want := sink.VerdictNeedsDecision
 			wantPosts := 1
-			if mode == "already-submitted" || mode == "visible-during-cleanup" {
-				ts.hideLastReviewOnce = mode == "visible-during-cleanup"
+			if mode == "already-submitted" || mode == "visible-during-cleanup" || mode == "visible-after-interruption" {
+				body := "Review: approved\n"
+				switch mode {
+				case "visible-during-cleanup":
+					ts.hiddenPrimaryReads = 1
+				case "visible-after-interruption":
+					ts.hiddenPrimaryReads = 2
+					body = "<!-- margo {\"head\":\"" + head + "\"} -->\r\nReview: approved\r\nReviewer: Margo\r\n\r\nReview: changes-requested\r\n"
+				}
 				want, wantPosts = sink.VerdictApproved, 0
-				ts.reviews = append(ts.reviews, storedReview{ID: 99, CommitID: head, Body: "Review: approved\n" + publishMarker(intent.ID), SubmittedAt: time.Now().UTC()})
+				ts.reviews = append(ts.reviews, storedReview{ID: 99, CommitID: head, Body: body + publishMarker(intent.ID), SubmittedAt: time.Now().UTC()})
 			}
 			deps := Deps{Ledger: db, GitHub: &gh.Client{BaseURL: ts.server.URL, HTTP: ts.server.Client(), Token: "test"}}
 			deps.Config.Labels = store.LabelsConfig{Approved: "approved", NeedsDecision: "needs-decision"}
+			if mode == "visible-after-interruption" {
+				interrupted := deps
+				interrupted.Ledger = interruptAfterVerdictPin{db}
+				if _, err := Reconcile(t.Context(), interrupted, d.ID, intent.ID); !errors.Is(err, store.ErrPublishPending) {
+					t.Fatalf("expected interrupted publish, got %v", err)
+				}
+				pending, err := db.LoadDraft(d.ID)
+				if err != nil || pending.Posted != nil || pending.PublishIntent == nil || pending.PublishIntent.Verdict != sink.VerdictNeedsDecision {
+					t.Fatalf("failed to simulate durable pin: %+v, %v", pending, err)
+				}
+			}
 			if mode == "lost-response" {
 				ts.loseReviewResponse = true
 				if _, err := Reconcile(t.Context(), deps, d.ID, intent.ID); err == nil {
