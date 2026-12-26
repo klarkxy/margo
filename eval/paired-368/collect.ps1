@@ -33,7 +33,8 @@ function Read-Measurement([string] $CaseName, [string] $Arm) {
     $bytes = [IO.File]::ReadAllBytes([IO.Path]::GetFullPath($file))
     $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
     $r = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable
-    if (!$r.Contains('input_kind')) {
+    $historical = !$r.Contains('input_kind')
+    if ($historical) {
         $archive = Get-Content -LiteralPath (Join-Path $PSScriptRoot "$Arm.json") -Raw | ConvertFrom-Json -AsHashtable
         $verified = @($archive.cases | Where-Object {
             $_.case -ceq $CaseName -and $_.report_sha256 -ceq $digest -and
@@ -68,9 +69,14 @@ function Read-Measurement([string] $CaseName, [string] $Arm) {
         'planner' -cnotin $r.agents.kind -or 'reviewer' -cnotin $r.agents.kind -or 'survey' -cnotin $r.agents.kind) {
         throw "Coverage or agent mismatch for $where"
     }
+    $zeroUsageTurns = 0
     foreach ($a in $metrics.agents) {
         if ("magpie/$($a.model)" -cne $model -or $a.effort -cne 'low') { throw "Agent settings drift for $where" }
-        if ($a.zero_usage_turns -ne 0) { throw "Incomplete agent usage for $where" }
+        if ($null -eq $a.zero_usage_turns -or $a.zero_usage_turns -ne 0) { throw "Incomplete agent usage for $where" }
+        $zeroUsageTurns += $a.zero_usage_turns
+    }
+    if (!$historical -and ($null -eq $r.zero_usage_turns -or $r.zero_usage_turns -ne $zeroUsageTurns)) {
+        throw "Missing or inconsistent usage coverage for $where"
     }
     foreach ($key in 'uncached_input','cache_read','cache_write','output','reasoning') {
         if ($null -eq $r.usage[$key] -or $r.usage[$key] -lt 0 -or $r.usage[$key] -ne $usage.total[$key]) { throw "Usage mismatch for $where" }
@@ -91,7 +97,10 @@ function Read-Measurement([string] $CaseName, [string] $Arm) {
         }
         $item
     })
-    $row.known_false_hits = @(foreach ($hit in $r.known_false_hits) { [ordered]@{known_id=$hit.known_id; actual_id=$hit.actual_id} })
+    $row.known_false_hits = @(foreach ($hit in $r.known_false_hits) {
+        if ([string]::IsNullOrWhiteSpace($hit.known_id)) { throw "Missing known negative ID for $where" }
+        [ordered]@{known_id=$hit.known_id; actual_id=$hit.actual_id}
+    })
     $row.unmatched_actual = @(foreach ($actual in $r.unmatched_actual) { @{id=$actual.id} })
     if ($row.expected.Count -ne $r.total_expected -or @($row.expected | Where-Object { $_.matched }).Count -ne $r.matched_expected -or
         $row.unmatched_actual.Count + $row.known_false_hits.Count + $r.matched_expected -ne $r.total_actual) {
@@ -137,15 +146,35 @@ function Read-Measurement([string] $CaseName, [string] $Arm) {
     }
     $row.coverage = $manifest.status
     $row.report_sha256 = $digest
+    $row.zero_usage_turns = $zeroUsageTurns
+    # Hash the ordered reference fields before discarding the comment text.
+    # The model's matches and per-arm status are intentionally excluded.
+    $labels = @(foreach ($label in $r.expected) {
+        $ref = [ordered]@{}
+        foreach ($key in 'id','kind','path','start_line','end_line','summary','source') {
+            if ($null -eq $label[$key]) { throw "Missing reference field $key for $where" }
+            $ref[$key] = $label[$key]
+        }
+        $ref
+    })
+    $json = ConvertTo-Json -InputObject $labels -Compress -Depth 4
+    $hash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($json))
+    $row.expected_sha256 = [Convert]::ToHexString($hash).ToLowerInvariant()
     return $row
 }
 
 if (!$Cases.Count -or @($Cases | Sort-Object -Unique).Count -ne $Cases.Count) { throw 'Use distinct case IDs' }
 $files = @{}
+$references = @{}
 foreach ($arm in $arms.Keys) {
     $lines = foreach ($id in $Cases) {
         if ($id -cnotmatch '^[a-z0-9-]+$') { throw 'Invalid case ID' }
-        Read-Measurement $id $arm | ConvertTo-Json -Compress -Depth 12
+        $row = Read-Measurement $id $arm
+        if ($references.ContainsKey($id) -and $references[$id] -cne $row.expected_sha256) {
+            throw "Reference labels differ for $id/$arm"
+        }
+        $references[$id] = $row.expected_sha256
+        $row | ConvertTo-Json -Compress -Depth 12
     }
     $header = [ordered]@{dataset='paired-368'; model=$model; effort='low'; plan='survey'; experiments=$arms[$arm]}
     $headerJSON = $header | ConvertTo-Json -Compress

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -202,35 +201,26 @@ func TestStrictFindingIDs(t *testing.T) {
 func TestStrictCostFieldsFromJSON(t *testing.T) {
 	r := comparisonFixture("case", "approved", false)
 	base := comparisonSuite(r)
-	b, err := json.Marshal(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, field := range []string{"usage", "agents", "usage.uncached_input", "usage.cache_read", "usage.cache_write", "usage.output", "usage.reasoning", "duration_ms", "coverage", "reviewed_files", "known_false_total", "total_actual", "total_expected", "matched_expected"} {
+	for _, field := range []string{
+		"usage", "agents", "usage.uncached_input", "usage.cache_read", "usage.cache_write", "usage.output", "usage.reasoning",
+		"duration_ms", "zero_usage_turns", "coverage", "reviewed_files", "known_false_total", "total_actual", "total_expected", "matched_expected",
+	} {
 		t.Run(field, func(t *testing.T) {
-			var raw map[string]any
-			if err := json.Unmarshal(b, &raw); err != nil {
-				t.Fatal(err)
-			}
-			if key, ok := strings.CutPrefix(field, "usage."); ok {
-				delete(raw["usage"].(map[string]any), key)
-			} else {
-				delete(raw, field)
-			}
-			data, err := json.Marshal(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			p := filepath.Join(t.TempDir(), "report.json")
-			if err := os.WriteFile(p, data, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			other, err := loadSuiteOrReport(p)
-			if err != nil {
-				t.Fatalf("diagnostic loading: %v", err)
-			}
-			if validatePair(base, other) == nil {
-				t.Fatal("missing cost measurement accepted")
+			for _, null := range []bool{false, true} {
+				other := loadEditedReport(t, r, func(raw map[string]any) {
+					key := field
+					if k, ok := strings.CutPrefix(field, "usage."); ok {
+						raw, key = raw["usage"].(map[string]any), k
+					}
+					if null {
+						raw[key] = nil
+					} else {
+						delete(raw, key)
+					}
+				})
+				if validatePair(base, other) == nil {
+					t.Errorf("accepted missing measurement (null=%v)", null)
+				}
 			}
 		})
 	}
@@ -244,6 +234,10 @@ func TestStrictCoverageAndSuiteFailureText(t *testing.T) {
 		bad.Coverage = status
 		if validatePair(base, comparisonSuite(bad)) == nil {
 			t.Errorf("accepted coverage %q", status)
+		}
+		cmp := CompareSuites("base", "other", base, comparisonSuite(bad))
+		if cmp.PairedCases != 1 || cmp.ComparableVerdicts != 0 || cmp.MatchingVerdicts != 0 {
+			t.Errorf("invalid diagnostic agreement for coverage %q: %d/%d", status, cmp.MatchingVerdicts, cmp.ComparableVerdicts)
 		}
 	}
 	filter := r

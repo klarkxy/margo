@@ -110,7 +110,11 @@ func (s *AACRSample) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
-	if isAACRRow(fields) {
+	flat, err := isAACRRow(fields)
+	if err != nil {
+		return err
+	}
+	if flat {
 		return s.decodeRow(data)
 	}
 	var raw struct {
@@ -717,6 +721,8 @@ func runAACRSample(ctx context.Context, sample AACRSample, repoRoot, model, outD
 	var localErr error
 	if evalCase.Repo != "" && evalCase.Base != "" && evalCase.Head != "" {
 		repoDir, release, localErr = localSnapshot(ctx, evalCase.Repo, repoRoot, &evalCase)
+	} else if repoRoot != "" && evalCase.Repo != "" {
+		_, localErr = snapshotSource(ctx, evalCase.Repo, repoRoot)
 	}
 	if repoDir == "" && strings.TrimSpace(sample.Patch) != "" && (localErr == nil || errors.Is(localErr, errSnapshotUnavailable)) {
 		input, cleanup, err := BuildOfflineInputFromAACR(ctx, sample)

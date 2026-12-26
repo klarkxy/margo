@@ -95,7 +95,12 @@ go test -count=1 -v ./cmd/margo-eval -run '^TestPaired368Replay$'
 
 ### 输入信息的事后核验
 
-原始报告没有单独记录输入来源、合并基点和审查文件数。此次仅在四份简报的每个病例中补录 `input_kind`、`merge_base`、`reviewed_files`。全部 24 份报告的 SHA-256 与留存摘要一致。用留存的 Git 快照按报告中固定的 base 和 head 重新解析共同祖先，并逐份核对当时的覆盖清单、改动行数和差异字节数。三个 AACR 样本的原始记录均无内联补丁，三个 DS-Bot 样本使用本地 Git 范围。四组因此都标为 `git`。原报告、测量日期、耗时、计数、审计表和原件摘要保持不变。
+原始报告没有单独记录输入来源、合并基点和审查文件数。第一轮核验在四份简报的每个病例中补录 `input_kind`、`merge_base`、`reviewed_files`。全部 24 份报告的 SHA-256 与留存摘要一致。用留存的 Git 快照按报告中固定的 base 和 head 重新解析共同祖先，并逐份核对当时的覆盖清单、改动行数和差异字节数。三个 AACR 样本的原始记录均无内联补丁，三个 DS-Bot 样本使用本地 Git 范围。四组因此都标为 `git`。原报告、测量日期、耗时、计数、审计表和原件摘要保持不变。
+
+随后逐份核验原始报告和同次运行的 `metrics.json`，仅追加两项可从原件直接核验的信息。
+
+- `zero_usage_turns` 汇总各 Agent 未报告输入用量的轮数。121 个 Agent 的原始计数均明确为零，共核对 705 轮。缺少计数时不能按零处理。
+- `expected_sha256` 取自原始正标签。按原顺序将每个标签的 `id`、`kind`、`path`、`start_line`、`end_line`、`summary`、`source` 依次写入紧凑 JSON 数组，对无换行的 UTF-8 字节计算 SHA-256。命中项和模型输出不参与摘要。六个病例各自的四组摘要完全一致。简报保留位置和摘要，省略评论原文。负标签只能核对数量及命中时的标识，原始报告没有记录完整负标签表。
 
 历史数据的 24 次覆盖均为 complete，逐次核对了用量和规划器记录。核对输入只读取本地文件并重建提交范围，没有发起模型请求。采集脚本仅在病例、实验组、修订号和原始文件摘要完全对应时，才为缺少输入标识的原件取回已核验的历史字段。其他旧报告仅可用默认比较模式诊断。
 
@@ -108,4 +113,4 @@ go test -count=1 -v ./cmd/margo-eval -run '^TestPaired368Replay$'
 3. 从 [官方快照库](https://huggingface.co/datasets/Alibaba-Aone/aacr-bench-repos) 的 `6f0a49005a246a3df5369731c7445968052801e2` 取 `repos/browser-use__browser-use.tar.gz`、`repos/gofr-dev__gofr.tar.gz` 和同目录 `SHA256SUMS`。本轮逐件校验，使用干净 Git 目录，仅导入各自的 `.git/objects` 与 `.git/shallow`。保留上游许可，不在这里分发快照或评论原文。
 4. 按 [命令说明](../EXPERIMENTS.md) 构建 `margo-eval`。在独立临时根目录 `$Root` 下放置 `data/dataset.json`、`repos/Fei-Craft/DS-Bot`、`repos/browser-use/browser-use` 和 `repos/gofr-dev/gofr`。对每个病例使用独立进程环境。Windows 下将 `APPDATA`、`LOCALAPPDATA` 分别设为 `$Root/state/<id>/config` 和 `$Root/state/<id>/cache`，将 `TEMP`、`TMP` 指向本轮临时目录。本轮本机 Magpie 未提供自动发现使用的实例标识，核实网关进程后在独立配置中指定回环地址与 openai-chat 协议。输出语言 zh，worker 并发上限 2，模型上下文窗口 1,048,576。Git 仅允许 file 协议，禁用延迟拉取、终端提示及系统与全局 Git 配置。
 5. 对 DS-Bot 使用 `run eval/cases/<id>.json --local-repo "$Root/repos/Fei-Craft/DS-Bot"`，对 AACR 使用 `aacr "$Root/data/dataset.json" --repo-root "$Root/repos" --sample <id>`。统一追加 `--model magpie/remote-magpie/group/deepseek-v4.1-flash --effort low --plan survey --timeout 8m --out "$Root/runs/<id>/<arm>"`。B 不追加实验参数，F、R、C 分别只加 `--conservative-filter`、`--reasoning-first`、`--search-checkpoint 5`。使用新输出目录。单例四臂串行，至多两个病例并行。上游缓存、模型随机性和并行调度均可能导致重跑变化。
-6. 运行 `./eval/paired-368/collect.ps1 -Root $Root -Out "$Root/measurements"`。脚本要求 PowerShell 7.2 以上，仅对本轮目录的同机原始结果运行。它检查逐个 Agent 的模型与 effort、每个实验开关、完整覆盖和用量，导出精简的四套数据。比较新数据前把上方的 `$study` 指向新输出目录，仅执行三组 `compare --strict`。重新核对新一轮的故障描述和 ID。旧审计表及 `TestPaired368Replay` 只适用于原来这批报告。
+6. 运行 `./eval/paired-368/collect.ps1 -Root $Root -Out "$Root/measurements"`。脚本要求 PowerShell 7.2 以上，仅对本轮目录的同机原始结果运行。它检查逐个 Agent 的模型与 effort、每个实验开关、完整覆盖和用量。四组正标签摘要一致才会导出精简数据。比较新数据前把上方的 `$study` 指向新输出目录，仅执行三组 `compare --strict`。重新核对新一轮的故障描述和 ID。旧审计表及 `TestPaired368Replay` 只适用于原来这批报告。

@@ -382,10 +382,12 @@ type Report struct {
 	DurationMs           int64                              `json:"duration_ms"`
 	LogDir               string                             `json:"log_dir"`
 	Expected             []ExpectedReport                   `json:"expected"`
+	ExpectedSHA256       string                             `json:"expected_sha256,omitempty"`
 	KnownFalseHits       []KnownFalseHit                    `json:"known_false_hits"`
 	UnmatchedActual      []UnmatchedActual                  `json:"unmatched_actual"`
 	Usage                llmUsage                           `json:"usage"`
 	TotalTokens          int                                `json:"total_tokens"`
+	ZeroUsageTurns       int                                `json:"zero_usage_turns"`
 	Agents               []review.AgentReport               `json:"agents"`
 	Failures             []review.Failure                   `json:"failures"`
 	EvidenceCheck        *review.EvidenceVerificationReport `json:"evidence_check,omitempty"`
@@ -400,9 +402,11 @@ type Report struct {
 	TotalActual          int                                `json:"total_actual"`
 	KnownFalseTotal      int                                `json:"known_false_total"`
 
-	missingCost   bool
-	missingCounts bool
-	hasTokenTotal bool
+	missingSettings bool
+	missingLabels   bool
+	missingCost     bool
+	missingCounts   bool
+	hasTokenTotal   bool
 }
 
 type llmUsage = struct {
@@ -522,6 +526,7 @@ func buildReport(evalCase Case, model, effort, plan string, duration time.Durati
 		report.UnmatchedActual = append(report.UnmatchedActual, u)
 	}
 	report.Usage = llmUsage(result.Usage)
+	report.ZeroUsageTurns = result.ZeroUsageTurns
 	report.Failures = result.Failures
 	report.EvidenceCheck = result.EvidenceCheck
 	report.FilterReport = result.FilterReport

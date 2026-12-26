@@ -131,6 +131,17 @@ func TestLocalCaseReports(t *testing.T) {
 		}
 	})
 
+	t.Run("planner omitted usage", func(t *testing.T) {
+		r, markdown, err := runFixture(t, fixtureModel{text: `{"findings":[]}`, omitPlannerUsage: true})
+		if err != nil || r.Coverage != store.CoverageComplete || r.TotalTokens <= 0 || len(r.Agents) < 3 {
+			t.Fatalf("expected a successful review with some usage: %v, coverage=%q tokens=%d", err, r.Coverage, r.TotalTokens)
+		}
+		suite := AggregateSuite("test", "", r.Model, r.Effort, r.Plan, r.Experiments, []Report{r})
+		if err := validatePair(suite, suite); err == nil || !strings.Contains(err.Error(), "missing input usage") || !strings.Contains(markdown, "missing input usage") {
+			t.Fatalf("incomplete usage must be diagnosed: %v", err)
+		}
+	})
+
 	t.Run("review error", func(t *testing.T) {
 		modelErr := errors.New("scripted model failure")
 		report, markdown, err := runFixture(t, fixtureModel{err: modelErr})
@@ -147,8 +158,9 @@ func TestLocalCaseReports(t *testing.T) {
 }
 
 type fixtureModel struct {
-	text string
-	err  error
+	text             string
+	err              error
+	omitPlannerUsage bool
 }
 
 func (m fixtureModel) Stream(_ context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
@@ -170,9 +182,14 @@ func (m fixtureModel) Stream(_ context.Context, req llm.Request) iter.Seq2[llm.E
 		case strings.Contains(lastText, "review direction"):
 			out = m.text
 		}
-		if yield(llm.Event{Kind: llm.EventTextDelta, Text: out}, nil) &&
-			yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 10, Output: 2}}, nil) {
-			yield(llm.Event{Kind: llm.EventDone, StopReason: "stop"}, nil)
+		if !yield(llm.Event{Kind: llm.EventTextDelta, Text: out}, nil) {
+			return
 		}
+		if !m.omitPlannerUsage || !strings.Contains(lastText, "plan the review") {
+			if !yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 10, Output: 2}}, nil) {
+				return
+			}
+		}
+		yield(llm.Event{Kind: llm.EventDone, StopReason: "stop"}, nil)
 	}
 }

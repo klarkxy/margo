@@ -29,24 +29,38 @@ type aacrRow struct {
 
 var aacrPR = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)/?$`)
 
-// Inspect only the record shape before decoding either format. In particular,
-// a flat row's extra id need not be a string, and a legacy PR may retain
-// upstream commit metadata (including null) or have zero annotations.
-func isAACRRow(fields map[string]json.RawMessage) bool {
+// Inspect the shape before typed decoding. A PR export may retain upstream
+// metadata, including null or unrelated coordinates. A complete flat label
+// and a second, substantive PR input in one record would lose data either way.
+func isAACRRow(fields map[string]json.RawMessage) (bool, error) {
+	has := func(key string) bool {
+		v := fields[key]
+		return len(v) != 0 && string(v) != "null" && string(v) != `""`
+	}
+	hasString := func(keys ...string) bool {
+		for _, key := range keys {
+			if v := fields[key]; len(v) > 2 && v[0] == '"' {
+				return true
+			}
+		}
+		return false
+	}
+	legacy := hasString("patch", "diff", "unified_diff") ||
+		(hasString("base", "base_sha", "base_commit") && hasString("head", "head_sha", "head_commit"))
 	for _, key := range []string{"ground_truth", "expected", "defects", "issues", "comments", "review_comments", "known_false", "false_positives"} {
 		if list := fields[key]; len(list) > 0 && list[0] == '[' {
-			return false
+			legacy = true
+			break
 		}
 	}
-	if fields["from_line"] != nil || fields["to_line"] != nil {
-		return true
-	}
-	for _, key := range []string{"patch", "diff", "unified_diff", "base", "base_sha", "base_commit", "head", "head_sha", "head_commit"} {
-		if val := fields[key]; len(val) > 0 && val[0] == '"' && string(val) != `""` {
-			return false
+	if legacy {
+		if has("pr_url") && has("pr_source_commit") && has("pr_target_commit") && has("path") &&
+			has("side") && has("from_line") && has("to_line") && has("label") {
+			return false, fmt.Errorf("ambiguous AACR record: both a PR sample and a flat comment")
 		}
+		return false, nil
 	}
-	return fields["pr_source_commit"] != nil || fields["pr_target_commit"] != nil || fields["pr_url"] != nil || fields["side"] != nil
+	return has("pr_url") || has("pr_source_commit") || has("pr_target_commit") || has("side") || has("from_line") || has("to_line"), nil
 }
 
 func (s *AACRSample) decodeRow(data []byte) error {

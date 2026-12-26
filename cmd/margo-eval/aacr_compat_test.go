@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -49,6 +51,33 @@ func TestAACRLegacyShapeWithExtraRevisionMetadata(t *testing.T) {
 	}
 	if err := json.Unmarshal(b, &AACRSample{}); err == nil {
 		t.Fatal("flat comment without revisions silently became a PR")
+	}
+}
+
+func TestAACRMixedExportWithCoordinateMetadata(t *testing.T) {
+	rows := []string{
+		`{"id":"range","local_repo":"example","base":"main","head":"feature","from_line":null,"to_line":null}`,
+		`{"id":"patch","patch":"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n","from_line":1,"to_line":2,"pr_source_commit":null}`,
+		flatComment,
+	}
+	p := filepath.Join(t.TempDir(), "mixed.jsonl")
+	if err := os.WriteFile(p, []byte(strings.Join(rows, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	all, err := LoadAACRSamples(p)
+	if err != nil || len(all) != 3 || all[0].flat || all[1].flat || !all[2].flat {
+		t.Fatalf("mixed export: %d records, %v", len(all), err)
+	}
+	for _, row := range all {
+		if _, err := row.ToCase(""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, extra := range []string{`"base":"main","head":"feature"`, `"patch":"some diff"`, `"comments":[{"path":"file","line":1}]`} {
+		both := strings.Replace(flatComment, "{", "{"+extra+",", 1)
+		if err := json.Unmarshal([]byte(both), &AACRSample{}); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Errorf("silently chose a format for %s: %v", extra, err)
+		}
 	}
 }
 
@@ -108,7 +137,22 @@ func TestAACRRootDiagnostics(t *testing.T) {
 	}
 }
 
+func checkPatchBoundaryWithoutRange(t *testing.T, root, local, want string) {
+	t.Helper()
+	for _, refs := range [][2]string{{}, {"HEAD", ""}, {"", "HEAD"}} {
+		s := AACRSample{ID: "boundary", LocalRepo: local, Base: refs[0], Head: refs[1],
+			Patch: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"}
+		r, err := runAACRSample(t.Context(), s, root, "fake", t.TempDir(), review.Options{
+			Model: "fake", Client: fixtureModel{err: errors.New("unexpected dispatch")},
+		}, store.LogSettings{})
+		if err == nil || !strings.Contains(err.Error(), want) || r.InputKind != "" || len(r.Agents) != 0 {
+			t.Errorf("refs %q: patch bypassed %s, got %v", refs, want, err)
+		}
+	}
+}
+
 func TestAACRRootCanBeALink(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	parent := t.TempDir()
 	physical := filepath.Join(parent, "physical")
 	repo := filepath.Join(physical, "checkout")
@@ -142,6 +186,48 @@ func TestAACRRootCanBeALink(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "outside --repo-root") {
 		t.Fatalf("checkout via external directory link: %v", err)
 	}
+	checkPatchBoundaryWithoutRange(t, links, filepath.Join("link", "checkout"), "outside --repo-root")
+}
+
+func TestAACRInlinePatchWithoutGitRange(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "no-config"))
+	root := t.TempDir()
+	if err := git(t.Context(), root, "init", "--quiet", "--template=", "local"); err != nil {
+		t.Fatal(err)
+	}
+	for _, repo := range []string{"", "missing", "local"} {
+		s := AACRSample{ID: "inline", LocalRepo: repo,
+			Patch: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"}
+		r, err := runAACRSample(t.Context(), s, root, "fake", t.TempDir(), review.Options{
+			Model: "fake", Plan: "survey", Client: fixtureModel{text: `{"findings":[]}`},
+		}, store.LogSettings{})
+		if err != nil || r.InputKind != patchInput || (r.SnapshotWarning != "") != (repo == "missing") {
+			t.Errorf("repo %q: kind=%q warning=%q err=%v", repo, r.InputKind, r.SnapshotWarning, err)
+		}
+	}
+}
+
+func TestLocalCommitDistinguishesExitStatus(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	dir := t.TempDir()
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, "no-config"))
+	t.Setenv("LC_ALL", "C")
+	_, err := localCommit(t.Context(), dir, "HEAD")
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 128 || errors.Is(err, errSnapshotUnavailable) || !strings.Contains(err.Error(), "fatal:") {
+		t.Fatalf("fatal Git error must not allow a fallback: %v", err)
+	}
+	if err := git(t.Context(), dir, "init", "--quiet", "--template="); err != nil {
+		t.Fatal(err)
+	}
+	_, err = localCommit(t.Context(), dir, "missing")
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || !errors.Is(err, errSnapshotUnavailable) {
+		t.Fatalf("missing revision should allow a fallback: %v", err)
+	}
 }
 
 func TestAACRRootRejectsSharedObjectDatabase(t *testing.T) {
@@ -173,6 +259,7 @@ func TestAACRRootRejectsSharedObjectDatabase(t *testing.T) {
 		}
 	}
 	check()
+	checkPatchBoundaryWithoutRange(t, root, "local", "alternates")
 	// A relative alternate is interpreted from the source object directory.
 	objects := filepath.Join(dir, ".git", "objects")
 	relative, err := filepath.Rel(objects, filepath.Join(src, ".git", "objects"))
@@ -225,4 +312,5 @@ func TestAACRRootChecksPerWorktreeGitDirectory(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "outside --repo-root") {
 		t.Fatalf("external worktree metadata not rejected: %v", err)
 	}
+	checkPatchBoundaryWithoutRange(t, root, "linked", "outside --repo-root")
 }

@@ -76,13 +76,15 @@ func localCommit(ctx context.Context, repo, rev string) (string, error) {
 	if rev == "" || strings.HasPrefix(rev, "-") {
 		return "", fmt.Errorf("invalid local revision %q", rev)
 	}
-	id, err := gitOutput(ctx, repo, "rev-parse", "--verify", "--end-of-options", rev+"^{commit}")
+	id, err := gitOutput(ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", rev+"^{commit}")
 	if err != nil {
 		var exit *exec.ExitError
-		if errors.As(err, &exit) && ctx.Err() == nil {
-			return "", fmt.Errorf("%w: resolve revision %q: %w", errSnapshotUnavailable, rev, err)
+		// Only a quiet verify miss permits an inline fallback. Fatal
+		// diagnostics, signals and cancellation remain execution errors.
+		if errors.As(err, &exit) && exit.ExitCode() == 1 && ctx.Err() == nil {
+			return "", fmt.Errorf("%w: unresolved revision %q: %w", errSnapshotUnavailable, rev, err)
 		}
-		return "", err
+		return "", fmt.Errorf("resolve revision %q: %w", rev, err)
 	}
 	if !commitID.MatchString(id) || (len(id) != 40 && len(id) != 64) {
 		return "", fmt.Errorf("invalid local commit output for %q", rev)
@@ -118,42 +120,41 @@ func checkSnapshotPath(root, name string) error {
 	return nil
 }
 
-// localSnapshot borrows objects only. source.Prepare can prune or create
-// worktrees, even for a range. Keep its refs, worktree metadata and hooks
-// separate from the supplied repository. No remote or setup command is copied.
-func localSnapshot(ctx context.Context, repo, repoRoot string, c *Case) (string, func(), error) {
+// Check the source before choosing a Git range or an inline patch. Even
+// a sample without revisions can name a checkout or linked Git directory.
+func snapshotSource(ctx context.Context, repo, repoRoot string) (string, error) {
 	if err := checkSnapshotEnv(); err != nil {
-		return "", nil, err
+		return "", err
 	}
 	if repo == "" || strings.Contains(repo, "://") {
-		return "", nil, fmt.Errorf("%w: a local repository is required", errSnapshotUnavailable)
+		return "", fmt.Errorf("%w: a local repository is required", errSnapshotUnavailable)
 	}
 	if strings.ContainsAny(repo, "\r\n") || strings.HasPrefix(strings.ReplaceAll(repo, "\\", "/"), "//") {
-		return "", nil, fmt.Errorf("invalid offline repository path")
+		return "", fmt.Errorf("invalid offline repository path")
 	}
 	if err := checkSnapshotPath(repoRoot, repo); err != nil && !os.IsNotExist(err) {
-		return "", nil, err
+		return "", err
 	}
-	if _, err := os.Stat(filepath.Join(repo, ".git")); err != nil {
+	if _, err := os.Lstat(filepath.Join(repo, ".git")); err != nil {
 		if os.IsNotExist(err) {
-			return "", nil, fmt.Errorf("%w: %w", errSnapshotUnavailable, err)
+			return "", fmt.Errorf("%w: %w", errSnapshotUnavailable, err)
 		}
-		return "", nil, err
+		return "", err
 	}
 	if err := checkSnapshotPath(repoRoot, filepath.Join(repo, ".git")); err != nil {
-		return "", nil, err
+		return "", err
 	}
 	dirs, err := gitOutput(ctx, repo, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir")
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
 	admin, common, ok := strings.Cut(strings.ReplaceAll(dirs, "\r\n", "\n"), "\n")
 	if !ok || !filepath.IsAbs(admin) || !filepath.IsAbs(common) || strings.ContainsAny(admin+common, "\r\n") {
-		return "", nil, fmt.Errorf("invalid local Git directory")
+		return "", fmt.Errorf("invalid local Git directory")
 	}
 	for _, p := range []string{admin, common, filepath.Join(common, "objects")} {
 		if err := checkSnapshotPath(repoRoot, p); err != nil {
-			return "", nil, err
+			return "", err
 		}
 	}
 	if repoRoot != "" {
@@ -161,10 +162,29 @@ func localSnapshot(ctx context.Context, repo, repoRoot string, c *Case) (string,
 		// before resolving any revisions, even if an alternate is relative.
 		alternates := filepath.Join(common, "objects", "info", "alternates")
 		if _, err := os.Lstat(alternates); err == nil {
-			return "", nil, fmt.Errorf("--repo-root requires a self-contained Git object store (found objects/info/alternates)")
+			return "", fmt.Errorf("--repo-root requires a self-contained Git object store (found objects/info/alternates)")
 		} else if !os.IsNotExist(err) {
-			return "", nil, err
+			return "", err
 		}
+	}
+	shallow := filepath.Join(common, "shallow")
+	if _, err := os.Lstat(shallow); err == nil {
+		if err := checkSnapshotPath(repoRoot, shallow); err != nil {
+			return "", err
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	return common, nil
+}
+
+// localSnapshot borrows objects only. source.Prepare can prune or create
+// worktrees, even for a range. Keep its refs, worktree metadata and hooks
+// separate from the supplied repository. No remote or setup command is copied.
+func localSnapshot(ctx context.Context, repo, repoRoot string, c *Case) (string, func(), error) {
+	common, err := snapshotSource(ctx, repo, repoRoot)
+	if err != nil {
+		return "", nil, err
 	}
 	base, err := localCommit(ctx, repo, c.Base)
 	if err != nil {
@@ -196,13 +216,7 @@ func localSnapshot(ctx context.Context, repo, repoRoot string, c *Case) (string,
 	}
 	// The official AACR snapshots have truncated history. Without the shallow
 	// boundaries, merge-base may walk beyond the objects in the archive.
-	shallowPath := filepath.Join(common, "shallow")
-	if _, err := os.Lstat(shallowPath); err == nil {
-		if err := checkSnapshotPath(repoRoot, shallowPath); err != nil {
-			return fail(err)
-		}
-	}
-	shallow, err := os.ReadFile(shallowPath)
+	shallow, err := os.ReadFile(filepath.Join(common, "shallow"))
 	if err == nil {
 		if err := os.WriteFile(filepath.Join(dir, ".git", "shallow"), shallow, 0o600); err != nil {
 			return fail(err)

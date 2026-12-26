@@ -69,15 +69,16 @@ func computeEvalMetrics(matched, totalExpected, totalActual, knownFalseHits, kno
 
 // SuiteReport aggregates metrics across multiple eval/cases or AACR-Bench samples.
 type SuiteReport struct {
-	Dataset     string             `json:"dataset"`
-	Source      string             `json:"source,omitempty"`
-	Model       string             `json:"model"`
-	Effort      string             `json:"effort"`
-	Plan        string             `json:"plan"`
-	Experiments review.Experiments `json:"experiments"`
-	ErrorCases  int                `json:"error_cases,omitempty"`
-	Metrics     EvalMetrics        `json:"metrics"`
-	Cases       []Report           `json:"cases"`
+	Dataset         string             `json:"dataset"`
+	Source          string             `json:"source,omitempty"`
+	Model           string             `json:"model"`
+	Effort          string             `json:"effort"`
+	Plan            string             `json:"plan"`
+	Experiments     review.Experiments `json:"experiments"`
+	ErrorCases      int                `json:"error_cases,omitempty"`
+	Metrics         EvalMetrics        `json:"metrics"`
+	Cases           []Report           `json:"cases"`
+	missingSettings bool
 }
 
 func AggregateSuite(dataset, src, model, effort, plan string, exp review.Experiments, reports []Report) SuiteReport {
@@ -255,6 +256,8 @@ func (r Report) incompleteReason() string {
 		return "review failure"
 	case r.Coverage != "" && r.Coverage != store.CoverageComplete:
 		return "coverage: " + string(r.Coverage)
+	case r.ZeroUsageTurns != 0:
+		return fmt.Sprintf("missing input usage (turns: %d)", r.ZeroUsageTurns)
 	}
 	for _, a := range r.Agents {
 		if a.Failed || a.Stats.Failed || a.Error != "" {
@@ -270,7 +273,10 @@ func validatePair(a, b SuiteReport) error {
 	if len(a.Cases) == 0 || len(a.Cases) != len(b.Cases) {
 		return fmt.Errorf("expected equal, nonempty case sets")
 	}
-	if a.Model == "" || a.Model != b.Model || a.Effort != b.Effort || a.Plan != b.Plan {
+	if a.missingSettings || b.missingSettings || strings.TrimSpace(a.Model) == "" || strings.TrimSpace(a.Plan) == "" {
+		return fmt.Errorf("missing run settings")
+	}
+	if a.Model != b.Model || a.Effort != b.Effort || a.Plan != b.Plan {
 		return fmt.Errorf("model, effort or plan mismatch")
 	}
 	byName := map[string]Report{}
@@ -282,7 +288,7 @@ func validatePair(a, b SuiteReport) error {
 			if reason := r.incompleteReason(); reason != "" {
 				return fmt.Errorf("incomplete run for %q: %s", r.Case, reason)
 			}
-			if r.Model != suite.Model || r.Effort != suite.Effort || r.Plan != suite.Plan || r.Experiments != suite.Experiments {
+			if r.missingSettings || r.Model != suite.Model || r.Effort != suite.Effort || r.Plan != suite.Plan || r.Experiments != suite.Experiments {
 				return fmt.Errorf("inconsistent run settings for %q", r.Case)
 			}
 			if err := r.validateInput(); err != nil {
@@ -310,6 +316,9 @@ func validatePair(a, b SuiteReport) error {
 		}
 		if !strings.EqualFold(ra.Base, rb.Base) || !strings.EqualFold(ra.Head, rb.Head) || ra.TotalExpected != rb.TotalExpected || ra.KnownFalseTotal != rb.KnownFalseTotal {
 			return fmt.Errorf("different revisions or label counts for %q", rb.Case)
+		}
+		if !strings.EqualFold(ra.ExpectedSHA256, rb.ExpectedSHA256) {
+			return fmt.Errorf("different expected label identities for %q", rb.Case)
 		}
 		for i := range ra.Expected {
 			if ra.Expected[i].Expected != rb.Expected[i].Expected {
@@ -498,6 +507,7 @@ func loadSuiteOrReport(target string) (SuiteReport, error) {
 		return SuiteReport{}, err
 	}
 	var probe struct {
+		settingFields
 		Dataset string            `json:"dataset"`
 		Cases   []json.RawMessage `json:"cases"`
 	}
@@ -506,6 +516,7 @@ func loadSuiteOrReport(target string) (SuiteReport, error) {
 		if err := json.Unmarshal(data, &suite); err != nil {
 			return SuiteReport{}, err
 		}
+		suite.missingSettings = probe.missing()
 		return suite, nil
 	}
 	var single Report

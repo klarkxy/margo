@@ -44,6 +44,17 @@ func measureReview(ctx context.Context, c Case, model string, opts review.Option
 	return r, err
 }
 
+// Empty effort is a legitimate provider default, and {} is an explicit
+// baseline. Neither can be inferred from an absent or null field.
+type settingFields struct {
+	Effort      *string             `json:"effort"`
+	Experiments *review.Experiments `json:"experiments"`
+}
+
+func (f settingFields) missing() bool {
+	return f.Effort == nil || f.Experiments == nil
+}
+
 // Preserve the distinction between an observed zero and an omitted or null
 // counter. Legacy reports still load for non-strict diagnostics.
 func (r *Report) UnmarshalJSON(data []byte) error {
@@ -54,6 +65,11 @@ func (r *Report) UnmarshalJSON(data []byte) error {
 	}
 	*r = Report(v)
 	var fields struct {
+		settingFields
+		ZeroUsageTurns *int `json:"zero_usage_turns"`
+		Labels         []struct {
+			Kind, Summary, Source *string
+		} `json:"expected"`
 		Duration  *int64 `json:"duration_ms"`
 		Total     *int   `json:"total_tokens"`
 		Expected  *int   `json:"total_expected"`
@@ -75,14 +91,29 @@ func (r *Report) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
+	r.missingSettings = fields.missing()
+	for _, label := range fields.Labels {
+		if label.Kind == nil || label.Summary == nil || label.Source == nil {
+			r.missingLabels = true
+			break
+		}
+	}
 	u := fields.Usage
-	r.missingCost = fields.Duration == nil || u.Input == nil || u.Read == nil || u.Write == nil || u.Output == nil || u.Reasoning == nil
+	r.missingCost = fields.ZeroUsageTurns == nil || fields.Duration == nil || u.Input == nil || u.Read == nil || u.Write == nil || u.Output == nil || u.Reasoning == nil
 	r.missingCounts = fields.Expected == nil || fields.Matched == nil || fields.Actual == nil || fields.Negatives == nil
 	if r.FilterReport != nil && r.FilterReport.Enabled && (fields.Filter.Evaluated == nil || fields.Filter.Kept == nil) {
 		r.missingCounts = true
 	}
 	r.hasTokenTotal = fields.Total != nil
 	return nil
+}
+
+func validSHA256(value string) bool {
+	if len(value) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
 }
 
 func (r Report) validateInput() error {
@@ -98,11 +129,16 @@ func (r Report) validateInput() error {
 			}
 		}
 	case patchInput:
-		if _, err := hex.DecodeString(r.PatchSHA256); err != nil || len(r.PatchSHA256) != sha256.Size*2 || r.Base != "" || r.Head != "" || r.MergeBase != "" {
+		if !validSHA256(r.PatchSHA256) || r.Base != "" || r.Head != "" || r.MergeBase != "" {
 			return fmt.Errorf("invalid inline patch identity for %q", r.Case)
 		}
 	default:
 		return fmt.Errorf("missing or unknown input kind for %q", r.Case)
+	}
+	// Compact studies omit the reference text. Require its digest before
+	// comparing otherwise identical locations from separate exports.
+	if (r.missingLabels || r.ExpectedSHA256 != "") && !validSHA256(r.ExpectedSHA256) {
+		return fmt.Errorf("missing or invalid expected label identity for %q", r.Case)
 	}
 	if r.Coverage != store.CoverageComplete || r.ReviewedFiles <= 0 {
 		return fmt.Errorf("no complete reviewed input for %q", r.Case)
@@ -180,6 +216,9 @@ func (r Report) findingIDs() (map[string]bool, error) {
 	}
 	matches := len(ids)
 	for _, hit := range r.KnownFalseHits {
+		if strings.TrimSpace(hit.KnownID) == "" {
+			return nil, fmt.Errorf("missing known negative ID in %q", r.Case)
+		}
 		if err := add(hit.ActualID); err != nil {
 			return nil, err
 		}
@@ -197,7 +236,7 @@ func (r Report) findingIDs() (map[string]bool, error) {
 }
 
 func (r Report) hasPlannerVerdict() bool {
-	return strings.TrimSpace(r.Verdict) != "" && !r.incomplete() && r.hasPlanner()
+	return r.Coverage == store.CoverageComplete && strings.TrimSpace(r.Verdict) != "" && !r.incomplete() && r.hasPlanner()
 }
 
 func (r Report) hasPlanner() bool {

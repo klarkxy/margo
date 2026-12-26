@@ -109,7 +109,7 @@ func TestMeasuredGitAndPatchInputs(t *testing.T) {
 	t.Setenv("LC_ALL", "C")
 	sample.Base = "unavailable-branch"
 	missing := runSample()
-	if warning := missing.Cases[0].SnapshotWarning; !strings.Contains(warning, "unavailable-branch") || !strings.Contains(warning, "fatal:") {
+	if warning := missing.Cases[0].SnapshotWarning; !strings.Contains(warning, "unavailable-branch") || !strings.Contains(warning, "unresolved") {
 		t.Fatalf("lost revision or Git diagnostic: %q", warning)
 	}
 	sample.Base = base
