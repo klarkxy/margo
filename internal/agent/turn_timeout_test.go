@@ -13,6 +13,30 @@ import (
 
 type trickleStreamer struct{ calls int }
 
+func TestSlowRepeatedDropsOpenBreakerWithoutReplayingJob(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			idle := func(yield func(llm.Event, error) bool) {
+				time.Sleep(time.Minute)
+				yield(llm.Event{}, &llm.StreamIdleError{Idle: time.Minute})
+			}
+			first := idle
+			if mixed {
+				first = func(yield func(llm.Event, error) bool) {
+					yield(llm.Event{}, &llm.HTTPError{StatusCode: 503})
+				}
+			}
+			s := &retrySequenceStreamer{attempts: []func(func(llm.Event, error) bool){first, idle}}
+			res, err := Run(t.Context(), s, RunConfig{Model: "m", IdleTimeout: time.Minute}, []llm.Part{{Text: "review"}})
+			var breaker *llm.StreamBreakerError
+			if s.calls != 2 || !llm.IsFailoverEligibleError(err) || llm.IsTransientError(err) != mixed ||
+				errors.As(err, &breaker) == mixed || !mixed && (breaker.Drops != 2 || res.Stats.StreamDrops != 2) {
+				t.Fatalf("mixed=%v calls=%d drops=%d err=%v", mixed, s.calls, res.Stats.StreamDrops, err)
+			}
+		})
+	}
+}
+
 func TestLateSuccessfulReplyStillChargesUsage(t *testing.T) {
 	for _, parentFirst := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {

@@ -174,6 +174,13 @@ func retryStream(ctx context.Context, client Streamer, req llm.Request, opts str
 			}
 			return streamReply{}, failedUsage, ctx.Err()
 		}
+		// Exclude backoff from provider time. Give even a slow request one
+		// replay, then stop the turn when the failures consumed an idle window.
+		idle := req.IdleTimeout
+		if idle <= 0 {
+			idle = 2 * time.Minute
+		}
+		slow := attempt >= 1 && failedTime >= idle
 		if isEmptyOrTruncatedStreamDrop(ctx, err, reply.usage) {
 			drops++
 			if opts.totalDrops != nil {
@@ -188,7 +195,9 @@ func retryStream(ctx context.Context, client Streamer, req llm.Request, opts str
 				"next_effort":       nextEffort,
 				"error":             llm.SanitizeErrorText(err.Error()),
 			})
-			if drops >= maxConsecutiveDrops {
+			// An early stop after repeated slow drops must also prevent
+			// replaying the entire job on the same endpoint.
+			if drops >= maxConsecutiveDrops || slow && drops >= 2 {
 				return streamReply{}, failedUsage, &llm.StreamBreakerError{Drops: drops, Cause: last}
 			}
 			if nextEffort != req.Effort {
@@ -197,16 +206,10 @@ func retryStream(ctx context.Context, client Streamer, req llm.Request, opts str
 				}
 				req.Effort = nextEffort
 			}
+		} else {
+			drops = 0
 		}
-		// Allow one replay after a slow failure, even on a single endpoint.
-		// Exclude backoff from provider time. Fast empty streams retain the
-		// consecutive-drop breaker when no backup is available.
-		idle := req.IdleTimeout
-		if idle <= 0 {
-			idle = 2 * time.Minute
-		}
-		slow := failedTime >= idle
-		if attempt == 3 || attempt >= 1 && (slow || err == emptyStream && opts.canFailover != nil && opts.canFailover()) {
+		if attempt == 3 || slow || attempt >= 1 && err == emptyStream && opts.canFailover != nil && opts.canFailover() {
 			break
 		}
 		delay, ok := retryDelayFor(err, attempt+1)

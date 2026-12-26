@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -21,12 +22,13 @@ func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, do
 		defer timer.Stop()
 		// Gateways can stream pings, empty chunks or accounting events long
 		// after generation stalls. Only model output extends the idle window.
+		snapshots := make(map[int]reasoningSnapshot)
 		emit := func(ev Event, err error) bool {
 			if err == nil && ev.Kind == eventBufferedOutput {
 				timer.Reset(idle)
 				return true
 			}
-			if err == nil && streamProgress(ev) {
+			if err == nil && streamProgress(ev, snapshots) {
 				timer.Reset(idle)
 			}
 			return yield(ev, err)
@@ -76,14 +78,31 @@ func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, do
 	}
 }
 
-func streamProgress(ev Event) bool {
+// Complete snapshots can be repeated verbatim after generation has stalled.
+// Equal deltas, in contrast, append real output and must count every time.
+type reasoningSnapshot struct{ text, signature, encrypted string }
+
+func streamProgress(ev Event, snapshots map[int]reasoningSnapshot) bool {
 	switch ev.Kind {
 	case EventTextDelta:
 		return ev.Text != ""
 	case EventReasoningDelta:
 		b := ev.Reasoning
-		return ev.Text != "" || b != nil && (b.TextDelta != "" || b.SignatureDelta != "" ||
-			b.Text != "" || b.Signature != "" || b.EncryptedContent != "")
+		if b == nil || !b.Complete {
+			return ev.Text != "" || b != nil && (b.TextDelta != "" || b.SignatureDelta != "")
+		}
+		s := reasoningSnapshot{b.Text, b.Signature, b.EncryptedContent}
+		if b.Protocol == ProtocolAnthropic && len(b.Raw) != 0 {
+			var block struct{ Type, Data string }
+			if json.Unmarshal(b.Raw, &block) == nil && block.Type == "redacted_thinking" {
+				s.encrypted = block.Data
+			}
+		}
+		if s == (reasoningSnapshot{}) || snapshots[b.Index] == s {
+			return false
+		}
+		snapshots[b.Index] = s
+		return true
 	case EventToolCallArgsDelta:
 		return ev.ToolCall != nil && ev.ToolCall.Args != ""
 	case EventToolCallStart, EventToolCallEnd:

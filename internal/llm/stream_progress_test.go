@@ -70,6 +70,32 @@ func TestProgressBeforeToolIdentityAndRedactedReasoning(t *testing.T) {
 	}
 }
 
+func TestRepeatedReasoningSnapshotsDoNotExtendOutputDeadline(t *testing.T) {
+	for _, block := range []ReasoningBlock{
+		{Complete: true, Text: "thought", Signature: "sig"},
+		{Complete: true, EncryptedContent: "opaque"},
+		{Complete: true, Protocol: ProtocolAnthropic, Raw: []byte(`{"type":"redacted_thinking","data":"opaque"}`)},
+	} {
+		seen := make(map[int]reasoningSnapshot)
+		frame := Event{Kind: EventReasoningDelta, Reasoning: &block}
+		if !streamProgress(frame, seen) || streamProgress(frame, seen) {
+			t.Fatal("only the first snapshot should count as progress")
+		}
+		block.Index++
+		if !streamProgress(frame, seen) {
+			t.Fatal("a different block is new progress")
+		}
+		block.Index--
+		if streamProgress(frame, seen) {
+			t.Fatal("interleaving allowed a repeated snapshot")
+		}
+		block.Text += "extra"
+		if !streamProgress(frame, seen) {
+			t.Fatal("snapshot changed")
+		}
+	}
+}
+
 func TestOutputIdleDeadlineTracksOnlyGeneration(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
