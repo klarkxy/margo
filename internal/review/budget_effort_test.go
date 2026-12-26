@@ -179,7 +179,7 @@ func TestDiffScaleAdaptiveCapsAndIntensityScaling(t *testing.T) {
 		t.Fatalf("heavy intensity should relax small caps: default=%+v heavy=%+v", bSmall, bSmallHeavy)
 	}
 	bXLargeHeavy := reviewScaleBudgetFor(xlarge, store.IntensityHeavy)
-	if bXLargeHeavy.MaxDirections != 12 || bXLargeHeavy.SurveyMaxTurns != 60 || bXLargeHeavy.DirectionMaxTurns != 60 {
+	if bXLargeHeavy.MaxDirections != 12 || bXLargeHeavy.SurveyMaxTurns != 60 || bXLargeHeavy.DirectionMaxTurns != 45 {
 		t.Fatalf("heavy xlarge budget = %+v, want 12/60/60", bXLargeHeavy)
 	}
 

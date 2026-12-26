@@ -89,8 +89,8 @@ func TestWindowSafetyFuseFallbackWhenUsageOmitted(t *testing.T) {
 }
 
 func TestPeerWrapUpSignalInlinesSoftReminderOnce(t *testing.T) {
-	sig := make(chan string, 1)
-	sig <- "Peer reviewers finished. Please wrap up soon."
+	sig := make(chan WrapUpHint, 1)
+	sig <- WrapUpHint{Cause: "peer_sibling", Text: "Peer reviewers finished. Please wrap up soon."}
 
 	streamer := &fakeStreamer{responses: [][]llm.Event{
 		toolEvents("read_file", `{"path":"a.go"}`),

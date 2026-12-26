@@ -174,8 +174,8 @@ func TestAgentObserverCapturesCausesTimingsAndToolRecords(t *testing.T) {
 		}
 
 		// peer_wrapup
-		wrapCh := make(chan string, 1)
-		wrapCh <- "Peers finished; please wrap up."
+		wrapCh := make(chan WrapUpHint, 1)
+		wrapCh <- WrapUpHint{Cause: "peer_sibling", Text: "Peers finished. Please wrap up."}
 		var wrapEvents []TurnEvent
 		_, err = Run(context.Background(), &observerScriptedStreamer{
 			turns: [][]llm.Event{toolTurn(llm.Usage{UncachedInput: 100, Output: 10}), finalTurn},
@@ -189,7 +189,7 @@ func TestAgentObserverCapturesCausesTimingsAndToolRecords(t *testing.T) {
 		if err != nil {
 			t.Fatalf("peer_wrapup run failed: %v", err)
 		}
-		if len(wrapEvents) != 2 || wrapEvents[0].InjectedCause != "peer_wrapup" {
+		if len(wrapEvents) != 2 || wrapEvents[0].InjectedCause != "peer_sibling" {
 			t.Fatalf("unexpected peer_wrapup events: %+v", wrapEvents)
 		}
 

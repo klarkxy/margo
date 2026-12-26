@@ -53,7 +53,7 @@ type RunConfig struct {
 	ToolOutputCap             int
 	SearchCheckpointAfter     int
 	SearchCheckpointText      string
-	WrapUpSignal              <-chan string
+	WrapUpSignal              <-chan WrapUpHint
 	IdleTimeout               time.Duration
 	CanFailover               func() bool // Recheck availability before cutting short a slow retry.
 	MaxConsecutiveStreamDrops int
@@ -66,6 +66,13 @@ type RunConfig struct {
 	OnFirstResponse           func()
 	OnReadPage                func(ReadPage)
 	OnLiveEvent               func(LiveEvent)
+}
+
+// WrapUpHint is a soft request to finish. It never disables tools or
+// marks a valid final answer as truncated.
+type WrapUpHint struct {
+	Cause string
+	Text  string
 }
 
 const (
@@ -155,7 +162,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	limitReminderUsed := false
 	limitReminderActive := false
 	contextFuseActive := false
-	peerWrapUpFired := false
+	disabledToolTurns := 0
 	priorSearchRounds := 0
 	priorSearchFired := false
 	startTurn := 1
@@ -385,9 +392,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTurnDone, Turn: turn, StopReason: stopReason, Usage: &u})
 		}
 		messages = append(messages, assistant)
-		if limitReminderActive {
-			limitReminderActive = false
-		}
 		if len(calls) == 0 {
 			text := strings.TrimSpace(assistantText(assistant))
 			log(cfg.Logger, "final", map[string]any{"turn": turn, "text": text})
@@ -542,12 +546,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			} else {
 				injectedCause = "limit_reminder"
 			}
-		} else if !peerWrapUpFired && !limitReminderActive && cfg.WrapUpSignal != nil {
+		} else if !limitReminderActive && cfg.WrapUpSignal != nil {
 			select {
-			case msg, ok := <-cfg.WrapUpSignal:
-				if ok && appendInlineReminder(&messages, frozenEnd, msg) {
-					peerWrapUpFired = true
-					injectedCause = "peer_wrapup"
+			case hint, ok := <-cfg.WrapUpSignal:
+				if ok && appendInlineReminder(&messages, frozenEnd, hint.Text) {
+					injectedCause = hint.Cause
 				}
 			default:
 			}
@@ -566,6 +569,15 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				InjectedCause:         injectedCause,
 				Timestamp:             time.Now(),
 			})
+		}
+		// Keep a hard limit latched until the agent exits. Give a provider
+		// that ignored tool_choice a bounded chance to submit final text.
+		// The rejected calls above still receive paired error results.
+		if turnToolChoice == llm.ToolChoiceNone {
+			disabledToolTurns++
+			if disabledToolTurns > maxFormatRetries {
+				return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("final reply unusable: model repeatedly requested disabled tools")
+			}
 		}
 		emitCheckpoint(turn)
 	}

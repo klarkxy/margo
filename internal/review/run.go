@@ -385,8 +385,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	opts.scaleBudget = reviewScaleBudgetFor(opts.Input, opts.Intensity)
 	if opts.SoftOutputTokenBudget > 0 {
 		opts.scaleBudget.SoftOutputTokenLimit = opts.SoftOutputTokenBudget
+		opts.budgetTracker = newSoftBudgetTracker()
 	}
-	opts.budgetTracker = newSoftBudgetTracker()
 	if opts.TargetOnly {
 		return runTargetOnlyRecheck(ctx, opts, artifacts, started, budgetFired, snapshotErr, earlyFailResult, progress)
 	}
@@ -1439,8 +1439,9 @@ func runDirectionReviewersWithCheckpoint(
 
 	scaleBudget := opts.effectiveScaleBudget()
 	wrapUpCfg := peerWrapUpConfig{
-		Total:          liveCount,
-		SoftTurnBudget: scaleBudget.DirectionMaxTurns,
+		Total:                 liveCount,
+		SoftTurnBudget:        scaleBudget.DirectionMaxTurns,
+		DirectionOutputBudget: scaleBudget.DirectionOutputBudget(),
 	}
 	if opts.budgetTracker != nil && scaleBudget.SoftOutputTokenLimit > 0 {
 		wrapUpCfg.SoftOutputTokenBudget = scaleBudget.SoftOutputTokenLimit
@@ -1600,8 +1601,15 @@ func runDirectionReviewersWithCheckpoint(
 					if baseLive != nil {
 						baseLive(ev)
 					}
-					if ev.Kind == agent.LiveEventTurnDone && ev.Turn > 0 {
-						wrapUp.RecordTurn(liveIdx, ev.Turn)
+					if ev.Kind == agent.LiveEventTurnDone || ev.Kind == agent.LiveEventFailedUsage {
+						turn, output := 0, 0
+						if ev.Kind == agent.LiveEventTurnDone {
+							turn = ev.Turn
+						}
+						if ev.Usage != nil {
+							output = usageOutputTokens(*ev.Usage)
+						}
+						wrapUp.recordProgress(liveIdx, turn, output)
 					}
 				}
 			}

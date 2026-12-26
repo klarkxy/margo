@@ -27,7 +27,7 @@ const (
 	stageRecheck            reviewStage = "recheck"
 
 	defaultSurveyMaxTurns    = 60
-	defaultDirectionMaxTurns = 60
+	defaultDirectionMaxTurns = 45
 )
 
 // defaultStageEffort returns the stage-tiered reasoning effort used when the
@@ -64,6 +64,12 @@ type reviewScaleBudget struct {
 	SoftOutputTokenLimit int
 }
 
+// A direction can spend at most 48k output or reasoning tokens before
+// the 75% reminder. Shorter tasks retain their lower thresholds.
+func (b reviewScaleBudget) DirectionOutputBudget() int {
+	return min(64_000, b.SoftOutputTokenLimit)
+}
+
 func diffScaleMetrics(input *source.ReviewInput) (reviewedFiles int, changedLines int) {
 	if input == nil || input.Diff == nil {
 		return 0, 0
@@ -79,7 +85,7 @@ func diffScaleMetrics(input *source.ReviewInput) (reviewedFiles int, changedLine
 }
 
 // reviewScaleBudgetFor adapts maxDirections, survey/direction turn caps, and
-// the review-wide soft output-token budget to diff size and review intensity.
+// the soft output-token budget to diff size and review intensity.
 func reviewScaleBudgetFor(input *source.ReviewInput, intensity string) reviewScaleBudget {
 	files, lines := diffScaleMetrics(input)
 	return reviewScaleBudgetForSize(files, lines, intensity)
@@ -151,7 +157,7 @@ func reviewScaleBudgetForSize(files, lines int, intensity string) reviewScaleBud
 		default:
 			b.MaxDirections = 12
 			b.SurveyMaxTurns = 50
-			b.DirectionMaxTurns = 55
+			b.DirectionMaxTurns = 45
 			b.SoftOutputTokenLimit = 150_000
 		}
 	case store.IntensityHeavy:
@@ -169,12 +175,12 @@ func reviewScaleBudgetForSize(files, lines int, intensity string) reviewScaleBud
 		case "large":
 			b.MaxDirections = 12
 			b.SurveyMaxTurns = 50
-			b.DirectionMaxTurns = 55
+			b.DirectionMaxTurns = 45
 			b.SoftOutputTokenLimit = 160_000
 		default:
 			b.MaxDirections = 12
 			b.SurveyMaxTurns = 60
-			b.DirectionMaxTurns = 60
+			b.DirectionMaxTurns = 45
 			b.SoftOutputTokenLimit = 220_000
 		}
 	}

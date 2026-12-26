@@ -5,6 +5,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/klarkxy/margo/internal/agent"
 )
 
 const (
@@ -16,7 +18,8 @@ const (
 	defaultSoftOutputFraction      = 0.75
 	defaultSoftTimeFraction        = 0.75
 	defaultSoftTurnFraction        = 0.75
-	defaultSoftBudgetWrapUpMessage = "The review is approaching its output-token budget. Finish your current verification and return your final JSON findings now; avoid starting broad new searches."
+	defaultSoftBudgetWrapUpMessage = "The review is approaching its output-token budget. Finish your current verification and return your final JSON findings now. Avoid starting broad new searches."
+	directionOutputMessage         = "This direction is approaching its output-token budget, including reasoning. Finish your current check and return the verified findings as JSON now."
 	defaultSoftTimeWrapUpMessage   = "The review is approaching its time budget. Finish your current verification and return your final JSON findings now; avoid starting broad new searches."
 	defaultSoftTurnWrapUpMessage   = "You have used most of your turn budget for this direction. Finish your current verification and return your final JSON findings soon; avoid starting broad new searches."
 
@@ -34,6 +37,7 @@ type peerWrapUpConfig struct {
 	Message      string
 
 	SoftOutputTokenBudget int
+	DirectionOutputBudget int
 	SoftOutputFraction    float64
 	OutputTokens          func() int
 	BudgetMessage         string
@@ -52,42 +56,43 @@ type peerWorkerState struct {
 	finished bool
 	duration time.Duration
 	turns    int
-	nudged   bool
-	ch       chan string
+	output   int
+	sent     map[string]bool
+	ch       chan agent.WrapUpHint
 }
 
-// peerWrapUpCoordinator monitors active direction reviewers and sends a single
-// non-blocking soft wrap-up reminder when either:
+// The coordinator sends at most one non-blocking reminder per cause:
 //  1. the review reaches the soft output-token or soft time budget threshold,
 //  2. a direction reaches its soft turn-budget threshold (strictly before the
 //     hard turnsLeft <= 2 truncation fuse), or
 //  3. a majority of sibling directions have completed and a straggler exceeds
 //     max(Ratio*median, MinElapsed).
 type peerWrapUpCoordinator struct {
-	mu                  sync.Mutex
-	workers             []peerWorkerState
-	ratio               float64
-	minElapsed          time.Duration
-	pollInterval        time.Duration
-	message             string
-	softOutputThreshold int
-	outputTokens        func() int
-	budgetMessage       string
-	remainingTime       func() (time.Duration, time.Duration, bool)
-	softTimeFraction    float64
-	timeMessage         string
-	softTurnThreshold   int
-	turnMessage         string
-	stopCh              chan struct{}
-	doneCh              chan struct{}
-	closeOnce           sync.Once
+	mu                       sync.Mutex
+	workers                  []peerWorkerState
+	ratio                    float64
+	minElapsed               time.Duration
+	pollInterval             time.Duration
+	message                  string
+	softOutputThreshold      int
+	directionOutputThreshold int
+	outputTokens             func() int
+	budgetMessage            string
+	remainingTime            func() (time.Duration, time.Duration, bool)
+	softTimeFraction         float64
+	timeMessage              string
+	softTurnThreshold        int
+	turnMessage              string
+	stopCh                   chan struct{}
+	doneCh                   chan struct{}
+	closeOnce                sync.Once
 }
 
 func newPeerWrapUpCoordinator(ctx context.Context, cfg peerWrapUpConfig) *peerWrapUpCoordinator {
 	hasOutputBudget := cfg.SoftOutputTokenBudget > 0 && cfg.OutputTokens != nil
 	hasTimeBudget := cfg.RemainingTime != nil
 	hasTurnBudget := cfg.SoftTurnBudget > 0
-	hasReviewBudget := hasOutputBudget || hasTimeBudget || hasTurnBudget
+	hasReviewBudget := hasOutputBudget || hasTimeBudget || hasTurnBudget || cfg.DirectionOutputBudget > 0
 	if cfg.Total <= 0 || (cfg.Total <= 1 && !hasReviewBudget) {
 		return nil
 	}
@@ -122,6 +127,10 @@ func newPeerWrapUpCoordinator(ctx context.Context, cfg peerWrapUpConfig) *peerWr
 	if hasOutputBudget {
 		softOutputThreshold = max(1, int(float64(cfg.SoftOutputTokenBudget)*outFrac))
 	}
+	directionOutputThreshold := 0
+	if cfg.DirectionOutputBudget > 0 {
+		directionOutputThreshold = max(1, int(float64(cfg.DirectionOutputBudget)*outFrac))
+	}
 	budgetMsg := cfg.BudgetMessage
 	if budgetMsg == "" {
 		budgetMsg = defaultSoftBudgetWrapUpMessage
@@ -154,30 +163,32 @@ func newPeerWrapUpCoordinator(ctx context.Context, cfg peerWrapUpConfig) *peerWr
 	}
 	workers := make([]peerWorkerState, cfg.Total)
 	for i := range workers {
-		workers[i].ch = make(chan string, 1)
+		workers[i].ch = make(chan agent.WrapUpHint, 1)
+		workers[i].sent = make(map[string]bool)
 	}
 	c := &peerWrapUpCoordinator{
-		workers:             workers,
-		ratio:               ratio,
-		minElapsed:          minElapsed,
-		pollInterval:        pollInterval,
-		message:             msg,
-		softOutputThreshold: softOutputThreshold,
-		outputTokens:        cfg.OutputTokens,
-		budgetMessage:       budgetMsg,
-		remainingTime:       cfg.RemainingTime,
-		softTimeFraction:    timeFrac,
-		timeMessage:         timeMsg,
-		softTurnThreshold:   softTurnThreshold,
-		turnMessage:         turnMsg,
-		stopCh:              make(chan struct{}),
-		doneCh:              make(chan struct{}),
+		workers:                  workers,
+		ratio:                    ratio,
+		minElapsed:               minElapsed,
+		pollInterval:             pollInterval,
+		message:                  msg,
+		softOutputThreshold:      softOutputThreshold,
+		directionOutputThreshold: directionOutputThreshold,
+		outputTokens:             cfg.OutputTokens,
+		budgetMessage:            budgetMsg,
+		remainingTime:            cfg.RemainingTime,
+		softTimeFraction:         timeFrac,
+		timeMessage:              timeMsg,
+		softTurnThreshold:        softTurnThreshold,
+		turnMessage:              turnMsg,
+		stopCh:                   make(chan struct{}),
+		doneCh:                   make(chan struct{}),
 	}
 	go c.loop(ctx)
 	return c
 }
 
-func (c *peerWrapUpCoordinator) Signal(idx int) <-chan string {
+func (c *peerWrapUpCoordinator) Signal(idx int) <-chan agent.WrapUpHint {
 	if c == nil || idx < 0 || idx >= len(c.workers) {
 		return nil
 	}
@@ -217,7 +228,12 @@ func (c *peerWrapUpCoordinator) MarkFinished(idx int) {
 // RecordTurn updates the completed turn count for worker idx and nudges it
 // immediately if it has reached the soft per-direction turn threshold.
 func (c *peerWrapUpCoordinator) RecordTurn(idx, turn int) {
-	if c == nil || idx < 0 || idx >= len(c.workers) || turn <= 0 {
+	c.recordProgress(idx, turn, 0)
+}
+
+// Failed streams can carry billed output without completing a turn.
+func (c *peerWrapUpCoordinator) recordProgress(idx, turn, output int) {
+	if c == nil || idx < 0 || idx >= len(c.workers) || (turn <= 0 && output <= 0) {
 		return
 	}
 	now := time.Now()
@@ -225,6 +241,7 @@ func (c *peerWrapUpCoordinator) RecordTurn(idx, turn int) {
 	if turn > c.workers[idx].turns {
 		c.workers[idx].turns = turn
 	}
+	c.workers[idx].output += max(0, output)
 	c.evaluateLocked(now)
 	c.mu.Unlock()
 }
@@ -269,47 +286,39 @@ func (c *peerWrapUpCoordinator) loop(ctx context.Context) {
 	}
 }
 
-func (c *peerWrapUpCoordinator) nudgeAllActiveLocked(msg string) {
-	for i := range c.workers {
-		w := &c.workers[i]
-		if w.started.IsZero() || w.finished || w.nudged {
-			continue
-		}
-		w.nudged = true
-		select {
-		case w.ch <- msg:
-		default:
-		}
+func (w *peerWorkerState) nudge(cause, msg string) {
+	if w.started.IsZero() || w.finished || w.sent[cause] {
+		return
+	}
+	select {
+	case w.ch <- agent.WrapUpHint{Cause: cause, Text: msg}:
+		w.sent[cause] = true
+	default:
+		// Retry this cause when the previous hint has been consumed.
 	}
 }
 
 func (c *peerWrapUpCoordinator) evaluateLocked(now time.Time) {
-	if c.softOutputThreshold > 0 && c.outputTokens != nil && c.outputTokens() >= c.softOutputThreshold {
-		c.nudgeAllActiveLocked(c.budgetMessage)
-		return
-	}
+	globalOutput := c.softOutputThreshold > 0 && c.outputTokens != nil && c.outputTokens() >= c.softOutputThreshold
+	timeNear := false
 	if c.remainingTime != nil {
 		if rem, total, ok := c.remainingTime(); ok && total > 0 {
 			remainingCutoff := time.Duration(float64(total) * (1.0 - c.softTimeFraction))
-			if rem <= remainingCutoff {
-				c.nudgeAllActiveLocked(c.timeMessage)
-				return
-			}
+			timeNear = rem <= remainingCutoff
 		}
 	}
-	if c.softTurnThreshold > 0 {
-		for i := range c.workers {
-			w := &c.workers[i]
-			if w.started.IsZero() || w.finished || w.nudged {
-				continue
-			}
-			if w.turns >= c.softTurnThreshold {
-				w.nudged = true
-				select {
-				case w.ch <- c.turnMessage:
-				default:
-				}
-			}
+	for i := range c.workers {
+		w := &c.workers[i]
+		if timeNear {
+			w.nudge("soft_time", c.timeMessage)
+		}
+		if c.softTurnThreshold > 0 && w.turns >= c.softTurnThreshold {
+			w.nudge("soft_turn", c.turnMessage)
+		}
+		if c.directionOutputThreshold > 0 && w.output >= c.directionOutputThreshold {
+			w.nudge("soft_output", directionOutputMessage)
+		} else if globalOutput {
+			w.nudge("soft_output", c.budgetMessage)
 		}
 	}
 	total := len(c.workers)
@@ -335,15 +344,8 @@ func (c *peerWrapUpCoordinator) evaluateLocked(now time.Time) {
 	threshold := max(time.Duration(float64(median)*c.ratio), c.minElapsed)
 	for i := range c.workers {
 		w := &c.workers[i]
-		if w.started.IsZero() || w.finished || w.nudged {
-			continue
-		}
 		if now.Sub(w.started) >= threshold {
-			w.nudged = true
-			select {
-			case w.ch <- c.message:
-			default:
-			}
+			w.nudge("peer_sibling", c.message)
 		}
 	}
 }
