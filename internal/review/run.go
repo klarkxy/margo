@@ -731,7 +731,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 	if recheckErr != nil && err == nil && ctx.Err() == nil && !budgetFired() {
 		// A failed follow-up cannot erase the work of completed reviewers.
-		_ = manifestBuilder.SetRunFailure(recheckClass, recheckErr.Error())
+		_ = manifestBuilder.setRunFailure(recheckClass, recheckErr.Error(), true)
 		if !errors.Is(recheckErr, errTruncatedRecheck) {
 			result.Warnings = append(result.Warnings, "Recheck incomplete. Failed decisions were not applied.")
 		}
@@ -858,6 +858,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 
 	if budgetFired() && parent.Err() == nil {
+		result.TimedOut = true
 		timeoutReason := (&reviewTimeoutError{timeout: opts.Timeout}).Error()
 		if completedDirectionCount() == 0 {
 			// Record the active budget independently of the error returned for
@@ -877,7 +878,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			result.Warnings = append(result.Warnings, "The active review budget expired before recheck completed.")
 		}
 		_ = manifestBuilder.OverridePendingFailureCause(store.FailureTimeout, timeoutReason)
-		result.TimedOut = true
 		if inc := collectIncomplete(); inc != nil {
 			if completed := completedDirectionCount(); completed > 0 {
 				populateCompletedFindings()

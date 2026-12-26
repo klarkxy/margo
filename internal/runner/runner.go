@@ -40,6 +40,7 @@ type Ledger interface {
 	ReleaseDraft(id, token string) error
 	MarkDraftStale(id string) error
 	BeginPublish(id, token string, intent store.PublishIntent) (store.PublishIntent, error)
+	SetUnconfirmedVerdict(id, token, publishID, verdict string) error
 	MarkPublishRejected422(id, token, publishID string) error
 	MarkPublishRejectedWithoutReview(id, token, publishID string) error
 	MarkPublishRateLimited(id, token, publishID string) error
@@ -1399,6 +1400,15 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 					skipInline[id] = true
 				}
 			}
+		}
+		// Only parts have landed. Pin the verdict used to render the new
+		// primary before sending it, including when its response is lost.
+		// An existing primary above keeps the original intent's verdict.
+		if verdict := sink.Verdict(publication, drop); verdict != intent.Verdict {
+			if err := d.Ledger.SetUnconfirmedVerdict(draft.ID, token, intent.ID, verdict); err != nil {
+				return store.PostRecord{}, fmt.Errorf("save resumed review verdict: %w", err)
+			}
+			intent.Verdict, intent.LabelsSynced = verdict, false
 		}
 		pub, pubErr := sink.PublishGitHubReview(ctx, client, sink.PublishOptions{
 			Owner:          draft.Owner,

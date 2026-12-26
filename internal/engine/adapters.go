@@ -218,12 +218,14 @@ type RunnerPublisher struct {
 	Now                  func() time.Time
 }
 
-func incompletePublication(draftID string) state.Publication {
-	return state.Publication{
-		Status:   "skipped",
-		Reason:   ReasonDraftIncomplete,
-		Warnings: []string{fmt.Sprintf("Auto-post skipped because draft %s is incomplete. Use margo post %s to preview and confirm a manual publication.", draftID, draftID)},
+func incompletePublication(draftID string, pending bool) state.Publication {
+	warning := fmt.Sprintf("Auto-post skipped because draft %s is incomplete. ", draftID)
+	if pending {
+		warning += "Wait for pending rechecks to finish before publishing manually."
+	} else {
+		warning += fmt.Sprintf("Use margo post %s to preview and confirm a manual publication.", draftID)
 	}
+	return state.Publication{Status: "skipped", Reason: ReasonDraftIncomplete, Warnings: []string{warning}}
 }
 
 func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication {
@@ -242,7 +244,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 				return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 			}
 			if draft.BlocksAutoPost() {
-				return incompletePublication(draftID)
+				return incompletePublication(draftID, len(draft.PendingRechecks) > 0)
 			}
 		}
 	} else if !cfg.Watch.AutoPost {
@@ -274,7 +276,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		return state.Publication{Status: "skipped", Reason: "thread_closed"}
 	}
 	if posted.DraftIncomplete || errors.Is(err, store.ErrRecheckPending) {
-		return incompletePublication(draftID)
+		return incompletePublication(draftID, errors.Is(err, store.ErrRecheckPending))
 	}
 	if errors.Is(err, runner.ErrAutoPostSkipped) {
 		return state.Publication{Status: "skipped", Warnings: []string{"Auto-post skipped: review eligibility could not be confirmed. The draft remains local."}}

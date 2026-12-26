@@ -118,11 +118,53 @@ func TestRecheckDiscardsInvalidSavedDecision(t *testing.T) {
 	}
 }
 
+func TestIdenticalRecheckResponsesCollapse(t *testing.T) {
+	for _, target := range []bool{false, true} {
+		const answer = `{"id":"f1","status":"open","note":"still open","evidence":{"path":"a.go","line":1}}`
+		client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[`+answer+","+answer+`]}`)}}
+		res, err := Run(t.Context(), Options{TargetOnly: target, Input: recheckOnlyInput(t), Client: client, Model: "fake"})
+		if err != nil || len(res.Failures) != 0 || len(res.Rechecks) != 1 || res.Rechecks[0].ExecutionFailed || res.Rechecks[0].Note != "still open" {
+			t.Fatalf("target=%v got %+v, %v", target, res.Rechecks, err)
+		}
+	}
+}
+
+func TestRecheckValidationSurvivesRestartAndRejectsLegacyDecisions(t *testing.T) {
+	for _, version := range []int{0, recheckValidationVersion + 1} {
+		for _, status := range []string{finding.RecheckUnclear, finding.RecheckResolved} {
+			input := recheckOnlyInput(t)
+			store := NewCheckpointStore(t.TempDir())
+			key := strings.Repeat("d", 64)
+			old := &Checkpoint{Version: checkpointFormatVersion, Key: key, RecheckDone: true, RecheckValidationVersion: version,
+				Rechecks: []finding.Recheck{{ID: "f1", Status: status}}, SurveyDone: true, SurveyText: "keep survey",
+				CompletedReviewers: map[string]CompletedReviewer{"d:1": {Report: AgentReport{Name: "reviewer-d1"}}}}
+			if err := store.Save(old); err != nil {
+				t.Fatal(err)
+			}
+			cp := newCheckpointCoordinator(store, key, "fake", false)
+			if _, _, ok := cp.completedRecheck(input.Prior); ok {
+				t.Fatal("unverified legacy decision reused")
+			}
+			saved, err := store.Load(key)
+			if err != nil || saved == nil || saved.RecheckDone || !saved.SurveyDone || len(saved.CompletedReviewers) != 1 {
+				t.Fatalf("unrelated progress lost: %+v err=%v", saved, err)
+			}
+			cp.recordRecheckDone([]finding.Recheck{{ID: "f1", Status: finding.RecheckUnclear}}, AgentReport{Name: "recheck"})
+			restarted := newCheckpointCoordinator(store, key, "fake", false)
+			if got, _, ok := restarted.completedRecheck(input.Prior); !ok || len(got) != 1 || got[0].Status != finding.RecheckUnclear {
+				t.Fatalf("new checked decision not reusable after restart: %+v", got)
+			}
+		}
+	}
+}
+
 func TestTargetOnlyMissingOrAmbiguousDecisionFails(t *testing.T) {
 	for _, reply := range []string{
 		`{"rechecks":[]}`,
 		`{"rechecks":[{"id":"wrong","status":"resolved"}]}`,
-		`{"rechecks":[{"id":"f1","status":"resolved"},{"id":"f1","status":"open"}]}`,
+		`{"rechecks":[{"id":"f1","status":"resolved"},{"id":"f1","status":"open"},{"id":"f1","status":"resolved"}]}`,
+		`{"rechecks":[{"id":"f1","status":"open","note":"a"},{"id":"f1","status":"open","note":"b"}]}`,
+		`{"rechecks":[{"id":"f1","status":"resolved","evidence":{"path":"x.go","line":1}},{"id":"f1","status":"resolved","evidence":{"path":"x.go","line":2}}]}`,
 	} {
 		input := recheckOnlyInput(t)
 		client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", reply)}}

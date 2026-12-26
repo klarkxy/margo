@@ -258,7 +258,7 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		case len(draft.PendingRechecks) == 0 && draft.BlocksAutoPost():
 			// A completed handoff cannot repair a different failed agent.
 			delete(e.deferred, id)
-			e.recordPublication(pr, id, d.draftID, incompletePublication(d.draftID))
+			e.recordPublication(pr, id, d.draftID, incompletePublication(d.draftID, false))
 			continue
 		}
 		// An emergency stop or an account switch disables auto-post for

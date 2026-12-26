@@ -291,6 +291,36 @@ func TestIncompleteDraftDoesNotResetEndpointBreaker(t *testing.T) {
 	}
 }
 
+func TestMixedTimeoutAndRejectionStopsRetryAndAccountsForEachWorker(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Model = "p1/home"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "h1"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	a := h.awaitStarted()
+	auth := &llm.HTTPError{StatusCode: 401}
+	view := h.finishAndWait(a.ID, ExecResult{
+		Model: "p1/home",
+		Err: &review.IncompleteRetryableError{FailedAgents: []string{"slow", "denied"}, Cause: errors.Join(
+			review.ErrReviewTimeout, &review.EndpointError{Endpoint: "p2/denied", Err: auth})},
+		endpointLimits: map[string]error{"p2/denied": auth, "p3/other": &llm.HTTPError{StatusCode: 402, Body: "credits exhausted"}},
+	})
+	if view.ErrorClass != policy.ErrClassProviderRejected || policy.Transient(view.ErrorClass) || view.Outcome != state.OutcomeFailed {
+		t.Fatalf("non-retryable rejection lost: %+v", view)
+	}
+	if !h.engine.IsEndpointHealthy("p1/home") || h.engine.IsEndpointHealthy("p2/denied") || h.engine.IsEndpointHealthy("p3/other") {
+		t.Fatal("wrong cooldown attribution")
+	}
+	h.advance(policy.DefaultAuthCooldown + time.Second)
+	if !h.engine.IsEndpointHealthy("p2/denied") || h.engine.IsEndpointHealthy("p3/other") {
+		t.Fatal("cooldowns not isolated")
+	}
+	h.expectNoStart()
+}
+
 func TestIncompleteRetryPreservesOtherWorkersLimits(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.Concurrency = 1

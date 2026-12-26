@@ -228,7 +228,9 @@ func PostableFindingBlocksApproval(f finding.Finding) bool {
 func Verdict(d store.Draft, drop map[string]bool) string {
 	incomplete := d.Coverage.IsIncomplete() || d.IsIncomplete()
 	if d.Posted != nil && d.Posted.Verdict != "" {
-		if incomplete {
+		// Previewing an unconfirmed intent uses a synthetic record. A
+		// submitted review's historical verdict belongs to its receipt.
+		if incomplete && d.Posted.ReviewID == 0 && d.Status != store.DraftPosted {
 			return stricterVerdict(VerdictNeedsDecision, d.Posted.Verdict)
 		}
 		return d.Posted.Verdict

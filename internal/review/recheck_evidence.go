@@ -515,16 +515,17 @@ func runRecheckWithCheckpoint(
 		finish(err)
 		return out
 	}
-	if opts.TargetOnly && len(rechecks) != 1 {
-		rechecks = nil
-	}
 	for _, raw := range rechecks {
-		if _, duplicate := byID[raw.ID]; duplicate {
-			// Conflicting decisions for one ID cannot close that finding.
+		if previous, duplicate := byID[raw.ID]; duplicate && previous != raw {
+			// A conflicting ID stays invalid even if a later entry repeats
+			// the original. Identical decisions carry no extra information.
 			byID[raw.ID] = recheckResponse{}
 			continue
 		}
 		byID[raw.ID] = raw
+	}
+	if opts.TargetOnly && len(byID) != 1 {
+		byID = nil
 	}
 	incomplete := false
 	for _, item := range prior {

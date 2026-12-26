@@ -587,7 +587,7 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 	if finish != nil {
 		doc.consumeRechecks(consumed, unread...)
 		doc.handoffRechecks(d, unread, rejected)
-		if len(d.PendingRechecks) == 0 {
+		if !d.CanWaitForRechecks() {
 			finish.Publish = nil
 		}
 	}
@@ -953,6 +953,15 @@ func (b *Book) updateUnconfirmedPublish(id, token, publishID string, fn func(dra
 	}
 	tx.dirty[key] = true
 	return tx.commit()
+}
+
+// SetUnconfirmedVerdict pins the verdict for a resumed primary submission.
+// The active claim and intent must still match and no receipt may exist.
+func (b *Book) SetUnconfirmedVerdict(id, token, publishID, verdict string) error {
+	return b.updateUnconfirmedPublish(id, token, publishID, func(draft *store.Draft) {
+		draft.PublishIntent.Verdict = verdict
+		draft.PublishIntent.LabelsSynced = false
+	})
 }
 
 func (b *Book) MarkPublishRejected422(id, token, publishID string) error {

@@ -74,9 +74,10 @@ type Checkpoint struct {
 
 	CompletedReviewers map[string]CompletedReviewer `json:"completed_reviewers,omitempty"`
 
-	RecheckDone   bool              `json:"recheck_done,omitempty"`
-	Rechecks      []finding.Recheck `json:"rechecks,omitempty"`
-	RecheckReport *AgentReport      `json:"recheck_report,omitempty"`
+	RecheckValidationVersion int               `json:"recheck_validation_version,omitempty"`
+	RecheckDone              bool              `json:"recheck_done,omitempty"`
+	Rechecks                 []finding.Recheck `json:"rechecks,omitempty"`
+	RecheckReport            *AgentReport      `json:"recheck_report,omitempty"`
 
 	Outputs          map[string]agent.ResultSource   `json:"outputs,omitempty"`
 	InProgressAgents map[string]agent.TurnCheckpoint `json:"in_progress_agents,omitempty"`
@@ -714,6 +715,7 @@ func (c *checkpointCoordinator) recordRecheckDone(rechecks []finding.Recheck, re
 		c.mu.Unlock()
 		return
 	}
+	c.cp.RecheckValidationVersion = recheckValidationVersion
 	c.cp.RecheckDone = true
 	c.cp.Rechecks = clonedRechecks
 	c.cp.RecheckReport = &repCopy

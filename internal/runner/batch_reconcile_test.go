@@ -28,6 +28,8 @@ type batchReviewServer struct {
 	failReview422Msg   string
 	leavePendingOn422  bool
 	failListComments   bool
+	loseReviewResponse bool
+	addedLabels        []string
 	quarantineLine     int
 	reviewAttempts     int
 	deletedReviewIDs   []int64
@@ -57,6 +59,21 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/labels":
+			_, _ = w.Write([]byte(`[{"name":"approved"},{"name":"needs-decision"}]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/issues/7/labels":
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/issues/7/labels":
+			var in struct {
+				Labels []string `json:"labels"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				t.Error(err)
+			}
+			s.mu.Lock()
+			s.addedLabels = append(s.addedLabels, in.Labels...)
+			s.mu.Unlock()
+			_, _ = w.Write([]byte("[]"))
 		case r.Method == http.MethodGet && r.URL.Path == "/user":
 			_ = json.NewEncoder(w).Encode(map[string]string{"login": "Margo"})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
@@ -146,7 +163,12 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 					AuthorID: 77,
 				})
 			}
+			lose := s.loseReviewResponse
 			s.mu.Unlock()
+			if lose {
+				http.Error(w, "lost response", http.StatusInternalServerError)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":           id,
 				"html_url":     fmt.Sprintf("https://github.com/o/r/pull/7#pullrequestreview-%d", id),
@@ -239,6 +261,66 @@ func makeRunnerBatchFindings(n int) []finding.Finding {
 		}
 	}
 	return out
+}
+
+func TestReconcileLegacyPartialVerdictMatchesPrimaryAndLabels(t *testing.T) {
+	for _, mode := range []string{"resume", "lost-response", "already-submitted"} {
+		t.Run(mode, func(t *testing.T) {
+			head := strings.Repeat("a", 40)
+			ts := newBatchReviewServer(t, head)
+			db := openBookLedger(t)
+			d := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: head, Language: "en",
+				Coverage: &store.CoverageSummary{Status: store.CoveragePartial, FailedDirections: 1}}
+			if err := db.SaveDraft(&d); err != nil {
+				t.Fatal(err)
+			}
+			_, claim, err := db.ClaimDraft(d.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent, err := db.BeginPublish(d.ID, claim, store.PublishIntent{Verdict: sink.VerdictApproved})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.ReleaseDraft(d.ID, claim); err != nil {
+				t.Fatal(err)
+			}
+			ts.reviews = []storedReview{{ID: 98, CommitID: head, Body: publishPartMarker(intent.ID), SubmittedAt: time.Now().UTC()}}
+			want := sink.VerdictNeedsDecision
+			wantPosts := 1
+			if mode == "already-submitted" {
+				want, wantPosts = sink.VerdictApproved, 0
+				ts.reviews = append(ts.reviews, storedReview{ID: 99, CommitID: head, Body: "Review: approved\n" + publishMarker(intent.ID), SubmittedAt: time.Now().UTC()})
+			}
+			deps := Deps{Ledger: db, GitHub: &gh.Client{BaseURL: ts.server.URL, HTTP: ts.server.Client(), Token: "test"}}
+			deps.Config.Labels = store.LabelsConfig{Approved: "approved", NeedsDecision: "needs-decision"}
+			if mode == "lost-response" {
+				ts.loseReviewResponse = true
+				if _, err := Reconcile(t.Context(), deps, d.ID, intent.ID); err == nil {
+					t.Fatal("expected an interrupted primary response")
+				}
+				pending, err := db.LoadDraft(d.ID)
+				if err != nil || pending.PublishIntent == nil || pending.PublishIntent.Verdict != want || pending.Posted != nil {
+					t.Fatalf("lost verdict pin: %+v, %v", pending, err)
+				}
+				ts.mu.Lock()
+				ts.loseReviewResponse = false
+				ts.mu.Unlock()
+			}
+			if _, err := Reconcile(t.Context(), deps, d.ID, intent.ID); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := db.LoadDraft(d.ID)
+			if err != nil || saved.Posted == nil || saved.Posted.Verdict != want || sink.Verdict(saved, nil) != want || saved.PublishIntent != nil {
+				t.Fatalf("invalid receipt: %+v, %v", saved, err)
+			}
+			ts.mu.Lock()
+			defer ts.mu.Unlock()
+			if ts.reviewAttempts != wantPosts || len(ts.reviews) != 2 || !strings.Contains(ts.reviews[1].Body, "Review: "+want) || len(ts.addedLabels) != 1 || ts.addedLabels[0] != want {
+				t.Fatalf("posts=%d reviews=%+v labels=%v want=%s", ts.reviewAttempts, ts.reviews, ts.addedLabels, want)
+			}
+		})
+	}
 }
 
 func TestPostMultiBatchFailureKeepsPendingIntentAndResumesWithoutDuplicates(t *testing.T) {

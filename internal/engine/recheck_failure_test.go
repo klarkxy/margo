@@ -182,8 +182,17 @@ func independentGroupHandoff(t *testing.T) (*harness, func(func()), func(int32),
 		t.Fatal(push)
 	}
 	d := draftFor("o", "r", 7, "next")
-	d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckUnclear, ExecutionFailed: true}, {ID: "f1", Status: finding.RecheckOpen}}
+	input := &source.ReviewInput{Mode: source.ModePR, Head: push.Head, RepoDir: t.TempDir(), Diff: &diff.Set{Files: []*diff.File{{Path: "x.go", Status: diff.StatusModified, Added: 1}}}, Prior: []source.PriorFinding{{Finding: before.Findings[1].Finding}}}
+	res, err := review.Run(t.Context(), review.Options{Input: input, Client: pushRecheckStream{errors.New("recheck failed")}, Model: "fake", Artifacts: &review.Artifacts{Dir: t.TempDir()}})
+	if err != nil || res.Coverage == nil || res.Coverage.RunFailure == nil || !res.Coverage.RunFailure.RecheckOnly || res.Coverage.CompletedDirections != 1 {
+		t.Fatalf("expected a real recheck-only failure, got %+v, %v", res.Coverage, err)
+	}
+	d.Coverage = res.Coverage
+	d.Rechecks = append(res.Rechecks, finding.Recheck{ID: "f1", Status: finding.RecheckOpen})
 	v := h.finishAndWait(push.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 17}})
+	if v.Publish == nil || v.Publish.Status != PublicationDeferred || v.Publish.Reason != ReasonRecheckPending {
+		t.Fatal(v.Publish)
+	}
 	scan(21)
 	actor(func() {
 		if len(e.pendingRechecks(k)) != 2 {
@@ -254,6 +263,9 @@ func TestRecheckIndependentGroupHandoff(t *testing.T) {
 	saved, err := book.LoadDraft(v.DraftID)
 	if err != nil || len(saved.PendingRechecks) != 0 || len(saved.Rechecks) != 2 || saved.Rechecks[0] != final || saved.Rechecks[1].ID != "f1" {
 		t.Fatalf("draft stranded: pending=%v results=%v err=%v", saved.PendingRechecks, saved.Rechecks, err)
+	}
+	if saved.Coverage == nil || saved.Coverage.RunFailure != nil || saved.Coverage.Status != store.CoverageComplete || saved.BlocksAutoPost() {
+		t.Fatal("repaired coverage still blocked", saved.Coverage)
 	}
 	select {
 	case posted := <-h.publisher.posts:

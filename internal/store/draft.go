@@ -139,6 +139,50 @@ func (d Draft) BlocksAutoPost() bool {
 		c.ReviewedDirections() != c.SelectedDirections
 }
 
+// CanWaitForRechecks allows a publication hold only when the bound requests
+// could actually complete the draft. Never assume an unbound failure will heal.
+func (d Draft) CanWaitForRechecks() bool {
+	if len(d.PendingRechecks) == 0 {
+		return false
+	}
+	repair := false
+	for _, r := range d.Rechecks {
+		if r.ExecutionFailed {
+			if !slices.Contains(d.PendingRechecks, r.ID) {
+				return false
+			}
+			repair = true
+		}
+	}
+	d.Rechecks, d.PendingRechecks = nil, nil
+	if repair {
+		d.ClearRecheckFailure()
+	}
+	return !d.BlocksAutoPost()
+}
+
+// ClearRecheckFailure updates only the draft's coverage after a failed item
+// has been replaced. Leave the run artifact and independent failures intact.
+func (d *Draft) ClearRecheckFailure() {
+	c := d.Coverage
+	if c == nil || c.RunFailure == nil || !c.RunFailure.RecheckOnly || c.Status != CoverageFailed ||
+		slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ExecutionFailed }) ||
+		c.ReviewedFiles() != c.SelectedFiles || c.ReviewedDirections() != c.SelectedDirections ||
+		c.SkippedFiles != 0 || len(c.UnreviewedFiles) != 0 || len(c.SkipReasons) != 0 {
+		return
+	}
+	clean := *c
+	clean.RunFailure = nil
+	clean.Status = CoverageComplete
+	if clean.SelectedFiles == 0 {
+		clean.Status = CoverageSkipped
+	}
+	if clean.HasFailures() || len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0 {
+		return
+	}
+	d.Coverage = &clean
+}
+
 // FailedPaths lists files left unreviewed because their review agent failed,
 // timed out, or stopped early due to a limit. Size and group limits are scope
 // choices, not failures.

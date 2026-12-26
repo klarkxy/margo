@@ -355,6 +355,10 @@ func (b *ManifestBuilder) SealDirections() error {
 // a fatal invariant error). Its presence forces Status to CoverageFailed while
 // leaving already-completed outcomes intact. First recorded cause wins.
 func (b *ManifestBuilder) SetRunFailure(class store.FailureClass, reason string) error {
+	return b.setRunFailure(class, reason, false)
+}
+
+func (b *ManifestBuilder) setRunFailure(class store.FailureClass, reason string, recheckOnly bool) error {
 	if b == nil {
 		return errNilManifest
 	}
@@ -373,6 +377,7 @@ func (b *ManifestBuilder) SetRunFailure(class store.FailureClass, reason string)
 		return fmt.Errorf("manifest: run_failure already set to %q, cannot change to %q", b.runFailure.Classification, class)
 	}
 	b.runFailure = &store.RunFailure{
+		RecheckOnly:    recheckOnly,
 		Classification: class,
 		Reason:         sanitizeManifestReason(reason),
 	}

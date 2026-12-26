@@ -10,6 +10,10 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+// Version completed decisions separately from the input fingerprint. Earlier
+// writers turned omissions into unclear and silently kept the last duplicate.
+const recheckValidationVersion = 1
+
 var (
 	errIncompleteRecheck = errors.New("recheck did not return one decision per requested finding")
 	errTruncatedRecheck  = errors.New("recheck stopped at a review limit")
@@ -34,10 +38,12 @@ func (c *checkpointCoordinator) completedRecheck(prior []source.PriorFinding) ([
 			valid = false
 		}
 	}
-	if valid {
+	c.mu.Lock()
+	if valid && c.cp.RecheckValidationVersion == recheckValidationVersion {
+		c.mu.Unlock()
 		return saved, report, true
 	}
-	c.mu.Lock()
+	c.cp.RecheckValidationVersion = 0
 	c.cp.RecheckDone = false
 	c.cp.Rechecks, c.cp.RecheckReport = nil, nil
 	delete(c.cp.InProgressAgents, "recheck")

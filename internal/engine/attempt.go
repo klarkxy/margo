@@ -290,14 +290,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			unread = nil
 			consumed = nil
 		}
-		// Persist the hold with the draft finish so a crash before the publication
-		// journal entry cannot strand a completed watch review.
-		// A bound follow-up can replace a failed recheck. Only retain this
-		// hold if the book actually binds pending work below. The publisher
-		// checks the complete draft again when that work finishes.
-		reviewWork := draft
-		reviewWork.Rechecks, reviewWork.PendingRechecks = nil, nil
-		if !suppressPost && !reviewWork.BlocksAutoPost() && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
+		// The book retains this hold atomically with the draft only if the
+		// bound requests can complete it. Mirror that decision after saving.
+		if !suppressPost && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
 		checked.closedRequests = result.closedRequests
@@ -321,9 +316,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		} else {
 			draftID = draft.ID
 			ev.DraftID = draftID
-			if len(draft.PendingRechecks) == 0 {
+			result.Draft = &draft
+			if !draft.CanWaitForRechecks() {
 				ev.Publish = nil
-			} else {
+			}
+			if len(draft.PendingRechecks) > 0 {
 				pr.rechecks = e.pendingRechecks(key)
 			}
 		}
@@ -485,7 +482,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			e.queueDeferred(pr, id, draftID, head, ra.attempt.Trigger, *ev.Publish)
 		case result.Draft != nil && result.Draft.BlocksAutoPost():
 			if ok || deferrableAutoPostReason(reason) {
-				e.recordPublication(pr, id, draftID, incompletePublication(draftID))
+				e.recordPublication(pr, id, draftID, incompletePublication(draftID, len(result.Draft.PendingRechecks) > 0))
 			}
 		case !ok:
 			// A hold that can clear later keeps the draft queued for a retry.
