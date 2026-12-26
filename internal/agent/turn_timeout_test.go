@@ -13,6 +13,37 @@ import (
 
 type trickleStreamer struct{ calls int }
 
+func TestLateSuccessfulReplyStillChargesUsage(t *testing.T) {
+	for _, parentFirst := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
+			want := error(errModelTurnLimit)
+			if parentFirst {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Minute)
+				defer cancel()
+				want = context.DeadlineExceeded
+			}
+			stream := &retrySequenceStreamer{attempts: []func(func(llm.Event, error) bool){
+				func(yield func(llm.Event, error) bool) {
+					time.Sleep(maxModelTurn + time.Second)
+					for _, ev := range textEvents("late answer", "stop") {
+						if !yield(ev, nil) {
+							return
+						}
+					}
+				},
+			}}
+			var billed llm.Usage
+			reply, usage, err := callWithRetries(ctx, stream, llm.Request{}, streamOptions{failedUsage: func(u llm.Usage) { billed.Add(u) }})
+			if !errors.Is(err, want) || stream.calls != 1 || assistantText(reply.message) != "" || billed != usage ||
+				usage != (llm.Usage{UncachedInput: 10, Output: 2}) {
+				t.Fatalf("calls=%d reply=%+v billed=%+v usage=%+v err=%v", stream.calls, reply, billed, usage, err)
+			}
+		})
+	}
+}
+
 func TestReasoningOnlyGatewayErrorReplaysWithoutChangingHistory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		streamer := &scriptedDropStreamer{handlers: []func(int, llm.Request, func(llm.Event, error) bool){

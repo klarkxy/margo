@@ -256,6 +256,7 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 				Type string `json:"type"`
 				ID   string `json:"id"`
 				Name string `json:"name"`
+				Data string `json:"data"`
 			}
 			_ = json.Unmarshal(ev.ContentBlock, &block)
 			if prev := blocks[ev.Index]; prev != nil && (prev.typeName == "tool_use" || block.Type == "tool_use") {
@@ -264,6 +265,9 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 			}
 			st := &anthropicBlockState{typeName: block.Type}
 			if block.Type == "redacted_thinking" {
+				if block.Data != "" && !yield(Event{Kind: eventBufferedOutput}, nil) {
+					return false
+				}
 				r := &ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic, Raw: append([]byte(nil), ev.ContentBlock...), Complete: true}
 				return yield(Event{Kind: EventReasoningDelta, Reasoning: r}, nil)
 			}

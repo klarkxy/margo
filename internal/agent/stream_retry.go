@@ -148,6 +148,11 @@ func retryStream(ctx context.Context, client Streamer, req llm.Request, opts str
 			observe = info.observe(observe)
 		}
 		reply, err := consumeStream(ctx, client, req, opts.first, observe)
+		// A terminal frame may arrive concurrently with the deadline.
+		// Account for its usage but never append a late answer to history.
+		if err == nil {
+			err = ctx.Err()
+		}
 		if err == nil {
 			if steppedDownToLow && opts.degradedEffortCap != nil && *opts.degradedEffortCap == "" {
 				*opts.degradedEffortCap = "low"
