@@ -341,6 +341,45 @@ func TestSurveyRestartAfterDisabledToolsExhausted(t *testing.T) {
 	}
 }
 
+func TestPlannerRestartsAfterLastTurnRefusal(t *testing.T) {
+	const key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	store := NewCheckpointStore(t.TempDir())
+	opts := Options{Input: makeDiffInput(t, 1, 20), Model: "home", ContextWindow: 256_000}
+	survey := agent.Result{Messages: []llm.Message{llm.TextMessage("user", "task"), llm.TextMessage("assistant", "survey")}}
+	run := func(s agent.Streamer) (AgentReport, error) {
+		opts.Client = s
+		cp := newCheckpointCoordinator(store, key, opts.Model, false)
+		_, _, report, _, err := runPlanner(t.Context(), opts, CommonPrompts{}, survey, nil, nil, cp, func(string, llm.Usage) {})
+		return report, err
+	}
+	// The first tool turn already sets StopReasonTurns. A provider
+	// interruption still leaves two turns in the planner's allowance.
+	first := &wrapUpScript{sequenceStreamer{responses: [][]llm.Event{wrapUpRead("tool", llm.Usage{Output: 1}), nil}}}
+	if report, err := run(first); err == nil || report.Stats.StopReason != agent.StopReasonTurns || len(first.requests) != 2 {
+		t.Fatalf("expected an interrupted planner: %+v, %v", report.Stats, err)
+	}
+	// Two refusals now exhaust the planner before a third refusal.
+	last := &sequenceStreamer{responses: [][]llm.Event{wrapUpRead("a", llm.Usage{}), wrapUpRead("b", llm.Usage{})}}
+	if report, err := run(last); !errors.Is(err, agent.ErrTurnLimit) || report.Stats.Turns != 3 || len(last.requests) != 2 {
+		t.Fatalf("expected two remaining turns: requests=%d stats=%+v err=%v", len(last.requests), report.Stats, err)
+	}
+	cp := newCheckpointCoordinator(store, key, opts.Model, false)
+	if saved, _ := cp.agentHooks("planner", survey.Messages, opts.Model); saved != nil {
+		t.Error("terminal planner progress was not retired")
+	}
+
+	// Older checkpoints can already contain the final allowed turn.
+	_, save := cp.agentHooks("planner", survey.Messages, opts.Model)
+	save(agent.TurnCheckpoint{Model: opts.Model, BaseHistoryLen: len(survey.Messages), CompletedTurns: 3,
+		Messages: last.requests[1].Messages, LimitReminderActive: true, StopReason: agent.StopReasonTurns})
+	next := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", directionsJSON(1))}}
+	report, err := run(next)
+	if err != nil || report.Stats.Turns != 1 || len(next.requests) != 1 || next.requests[0].ToolChoice == llm.ToolChoiceNone ||
+		!reflect.DeepEqual(next.requests[0].Messages, first.requests[0].Messages) {
+		t.Fatalf("failed to restart planner with survey history: stats=%+v err=%v", report.Stats, err)
+	}
+}
+
 func TestRecheckRestartsAfterExhaustingDisabledToolRequests(t *testing.T) {
 	const key = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 	store := NewCheckpointStore(t.TempDir())

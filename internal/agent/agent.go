@@ -113,6 +113,9 @@ func (r StopReason) Description() string {
 	}
 }
 
+// ErrTurnLimit means no further turn is allowed, even for a final reply.
+var ErrTurnLimit = errors.New("agent reached turn limit without a final reply")
+
 // DisabledToolsError reports repeated tool requests after tools were disabled.
 // A hard wrap-up has a limit to report. Format repair alone does not.
 type DisabledToolsError struct {
@@ -188,7 +191,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 
 	degradedEffortCap := ""
 
-	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
+	// A previous attempt may have saved its final allowed turn. Never
+	// seed this attempt's history, evidence or budgets from that state.
+	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) && cfg.Resume.CompletedTurns < cfg.MaxTurns {
 		committed = cfg.Resume
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
 		priorUsage = cfg.Resume.PriorUsage
@@ -274,7 +279,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			if stats.StopReason == StopReasonNone {
 				stats.StopReason = StopReasonTurns
 			}
-			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without a final reply")
+			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, ErrTurnLimit
 		}
 		cum := cumulativeUsage()
 		if cfg.MaxTokens > 0 && cum.Total() >= cfg.MaxTokens && !limitReminderActive {

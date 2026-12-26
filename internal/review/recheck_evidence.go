@@ -453,10 +453,10 @@ func runRecheckWithCheckpoint(
 		history = historyFor(slot.Endpoint)
 	}
 	toolset, fileReader := trackRecheckReads(toolset)
-	resume, onCheckpoint := cp.agentHooks("recheck", len(history), slot.Name)
+	resume, onCheckpoint := cp.agentHooks("recheck", history, slot.Name)
 	fileReader.head = opts.Input.Head
-	fileReader.seedFromResumedTurnCheckpoint(resume)
 	cfg := agent.RunConfig{
+		OnStart:         fileReader.seedFromResumedTurnCheckpoint,
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
 		Effort:          effort,
@@ -492,7 +492,7 @@ func runRecheckWithCheckpoint(
 	report.Stats = res.Stats
 	addUsage("recheck", res.Usage)
 	if err != nil {
-		cp.clearExhaustedRefusals("recheck", err)
+		cp.clearExhaustedProgress("recheck", err)
 		finish(slot.wrap(err))
 		return out
 	}

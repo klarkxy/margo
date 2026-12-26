@@ -67,10 +67,12 @@ type Checkpoint struct {
 	SurveyCache    [][2]int      `json:"survey_cache,omitempty"`
 	SurveyReport   *AgentReport  `json:"survey_report,omitempty"`
 
-	Directions    []Direction         `json:"directions,omitempty"`
-	Assessment    *finding.Assessment `json:"assessment,omitempty"`
-	PlannerReport *AgentReport        `json:"planner_report,omitempty"`
-	PlannerCold   bool                `json:"planner_cold,omitempty"`
+	Directions         []Direction         `json:"directions,omitempty"`
+	Assessment         *finding.Assessment `json:"assessment,omitempty"`
+	PlannerReport      *AgentReport        `json:"planner_report,omitempty"`
+	PlannerCold        bool                `json:"planner_cold,omitempty"`
+	PlannerPrefixInput int                 `json:"planner_prefix_input,omitempty"`
+	PlannerFullHistory *bool               `json:"planner_full_history,omitempty"`
 
 	CompletedReviewers map[string]CompletedReviewer `json:"completed_reviewers,omitempty"`
 
@@ -469,15 +471,22 @@ func (c *checkpointCoordinator) clear() {
 	_ = c.store.Delete(key)
 }
 
-func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int, endpoint string) (*agent.TurnCheckpoint, func(agent.TurnCheckpoint)) {
+func (c *checkpointCoordinator) agentHooks(agentName string, history []llm.Message, endpoint string) (*agent.TurnCheckpoint, func(agent.TurnCheckpoint)) {
 	if c == nil {
 		return nil, nil
 	}
 	c.mu.Lock()
 	var resume *agent.TurnCheckpoint
-	if existing, ok := c.cp.InProgressAgents[agentName]; ok && existing.ValidFor(strings.TrimSpace(endpoint), baseHistoryLen) {
+	if existing, ok := c.cp.InProgressAgents[agentName]; ok && existing.ValidFor(strings.TrimSpace(endpoint), len(history)) {
 		copyCP := existing
 		copyCP.Messages = agent.CloneMessagesWithCacheMarks(existing.Messages, existing.CacheMarks)
+		// A compact summary and the raw survey may have the same message
+		// count. Always use the prefix selected for the current window, even
+		// when the worker's own turns remain valid at the same offsets.
+		if len(history) > 0 {
+			copy(copyCP.Messages, history)
+			copyCP.CacheMarks = agent.ExtractCacheMarks(copyCP.Messages)
+		}
 		resume = &copyCP
 	}
 	c.mu.Unlock()
@@ -560,7 +569,7 @@ type savedPlan struct {
 	directions []Direction
 	assessment *finding.Assessment
 	report     AgentReport
-	warm       bool
+	cache      plannerCache
 }
 
 func (c *checkpointCoordinator) directionsState() *savedPlan {
@@ -588,13 +597,18 @@ func (c *checkpointCoordinator) directionsState() *savedPlan {
 	// Preserve the handoff that determined the worker's base history.
 	// Older checkpoints default to warm, as before. A different endpoint
 	// always receives a synthetic history without the original tool turns.
+	cache := plannerCache{warm: !c.cp.PlannerCold && c.cp.SurveyEndpoint == c.endpoint}
+	if cache.warm {
+		cache.verifiedInput = c.cp.PlannerPrefixInput
+		cache.restoredFull = c.cp.PlannerFullHistory
+	}
 	return &savedPlan{
 		directions: dirs, assessment: finding.CloneAssessment(c.cp.Assessment), report: report,
-		warm: !c.cp.PlannerCold && c.cp.SurveyEndpoint == c.endpoint,
+		cache: cache,
 	}
 }
 
-func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, assessment *finding.Assessment, report AgentReport, warm bool) {
+func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, assessment *finding.Assessment, report AgentReport, cache plannerCache, full bool) {
 	if c == nil || len(directions) == 0 {
 		return
 	}
@@ -616,7 +630,14 @@ func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, ass
 	c.cp.Directions = dirs
 	c.cp.Assessment = clonedAssessment
 	c.cp.PlannerReport = &repCopy
-	c.cp.PlannerCold = !warm
+	// A planner that inherited a synthetic survey on a backup cannot
+	// establish warmth of the original survey on a later switch back.
+	c.cp.PlannerCold = !cache.warm || c.cp.SurveyEndpoint != c.endpoint
+	c.cp.PlannerPrefixInput, c.cp.PlannerFullHistory = 0, nil
+	if !c.cp.PlannerCold && cache.verifiedInput > 0 {
+		c.cp.PlannerPrefixInput = cache.verifiedInput
+		c.cp.PlannerFullHistory = &full
+	}
 	delete(c.cp.InProgressAgents, "planner")
 	seq := c.markDirtyLocked()
 	c.mu.Unlock()
@@ -663,11 +684,11 @@ func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candid
 	c.persist(seq)
 }
 
-// The final refusal intentionally saves no further turn. Retire the
-// previous refusal too, while keeping interrupted requests resumable.
-func (c *checkpointCoordinator) clearExhaustedRefusals(agentName string, err error) {
+// A short task can exhaust its turns before the final refusal. Retire
+// both terminal states, but keep a near-limit turn on stream interruption.
+func (c *checkpointCoordinator) clearExhaustedProgress(agentName string, err error) {
 	var disabled *agent.DisabledToolsError
-	if errors.As(err, &disabled) {
+	if errors.Is(err, agent.ErrTurnLimit) || errors.As(err, &disabled) {
 		c.clearInProgressAgent(agentName)
 	}
 }

@@ -66,22 +66,58 @@ func shouldSlimSurveyHistory(opts Options, survey agent.Result, ep Endpoint, wor
 	return false
 }
 
+// Restore the handoff choice without counting the earlier measurement
+// as a live cache hit. JSON encoding may change the size of raw tool args.
+type plannerCache struct {
+	warm          bool
+	verifiedInput int
+	restoredFull  *bool
+}
+
+func (opts Options) surveyCache(warm bool, stats agent.Stats, usage llm.Usage) plannerCache {
+	if !agent.EffortScopedCache(opts.Client, opts.Model) {
+		return plannerCache{warm: warm}
+	}
+	// A replay can change the effort, hence the prefix partition. The
+	// response then says nothing about the original reviewers' cache.
+	if stats.StreamDrops > 0 {
+		return plannerCache{}
+	}
+	p := plannerCache{warm: warm}
+	if warm && stats.Turns == 1 && usage.CacheHitRate() >= 0.8 {
+		p.verifiedInput = usage.CacheRead + usage.UncachedInput + usage.CacheWrite
+	}
+	return p
+}
+
+// Avoid rewriting a large warm prefix for negligible savings. Count the
+// removable part of the transcript only, so a large diff never authorizes
+// replaying an equally large amount of uncited tool output.
+func worthKeepingSurvey(raw, compact []llm.Message) bool {
+	if len(raw) < 2 || len(compact) < 2 {
+		return false
+	}
+	short := agent.EstimateMessagesTokens(compact[1:])
+	extra := agent.EstimateMessagesTokens(raw[1:]) - short
+	return extra <= min(2_048, short/4)
+}
+
 // The agent treats its inherited history as frozen. Share it across workers
 // in this review, building a compact transcript once per distinct window.
-func directionHistory(opts Options, common CommonPrompts, survey agent.Result, workerCount int, plannerWarm bool) (func(Endpoint) []llm.Message, bool) {
+func directionHistory(opts Options, common CommonPrompts, survey agent.Result, workerCount int, planner plannerCache) (func(Endpoint) []llm.Message, bool) {
 	home := opts.homeEndpoint()
-	verbatim := !shouldSlimSurveyHistory(opts, survey, home, workerCount, plannerWarm)
+	verbatim := !shouldSlimSurveyHistory(opts, survey, home, workerCount, planner.warm)
 	var mu sync.Mutex
 	type variant struct {
 		window   int
 		warmHome bool
 	}
 	compact := make(map[variant][]llm.Message)
-	return func(ep Endpoint) []llm.Message {
+	historyFor := func(ep Endpoint) []llm.Message {
 		if verbatim && ep.Name == home.Name {
 			return survey.Messages
 		}
-		key := variant{ep.ContextWindow, plannerWarm && ep.Name == home.Name}
+		key := variant{ep.ContextWindow, planner.warm && ep.Name == home.Name}
 		mu.Lock()
 		defer mu.Unlock()
 		if history, ok := compact[key]; ok {
@@ -94,7 +130,20 @@ func directionHistory(opts Options, common CommonPrompts, survey agent.Result, w
 		history := slimSurveyHistory(common, taskText, survey, key.window, key.warmHome)
 		compact[key] = history
 		return history
-	}, verbatim
+	}
+	// Only relax the aggregate fan-out threshold. Keep the per-worker
+	// window and transcript limits, including the observed input size.
+	if planner.warm && planner.verifiedInput > 0 && agent.EffortScopedCache(home.Client, home.Model) {
+		fits := planner.verifiedInput <= min(handoffSlimSurveyTokens, home.ContextWindow*45/100)
+		if !fits || shouldSlimSurveyHistory(opts, survey, home, 1, true) {
+			verbatim = false
+		} else if planner.restoredFull != nil {
+			verbatim = *planner.restoredFull
+		} else if !verbatim {
+			verbatim = worthKeepingSurvey(survey.Messages, historyFor(home))
+		}
+	}
+	return historyFor, verbatim
 }
 
 type surveySourceRead struct {
