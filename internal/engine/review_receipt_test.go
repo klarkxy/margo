@@ -282,6 +282,46 @@ func TestReviewReceiptReplayBeyondLatestPage(t *testing.T) {
 	}
 }
 
+type receiptStartupWatcher struct {
+	*retryIdentityWatcher
+	client *gh.Client
+}
+
+func (w *receiptStartupWatcher) GitHub() *gh.Client { return w.client }
+
+func TestReviewReceiptInitialLoginCannotFollowSwappedClient(t *testing.T) {
+	h := newHarness(t)
+	e := h.engine
+	w := &receiptStartupWatcher{retryIdentityWatcher: &retryIdentityWatcher{fakeWatcher: h.watcher}, client: &gh.Client{User: "me", Token: "synthetic"}}
+	e.watcher, e.initialLogin = w, "me"
+	h.watcher.scopes["o/r"] = policy.RepoScope{Blocked: true}
+	h.start()
+	defer h.stop()
+	k := state.NewPRKey("o", "r", 7)
+	r, err := e.RequestReceipt(h.ctx, k, state.ReviewParams{}, "cli", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.ReviewRequest(h.ctx, r.RequestID)
+	if err != nil || p.Target == nil || p.Account != "me" {
+		t.Fatalf("unusable initial receipt: %+v %v", p, err)
+	}
+	for _, user := range []string{"other", ""} {
+		if err = e.call(h.ctx, func() error { w.client = &gh.Client{User: user, Token: "replacement"}; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = e.ReviewRequest(h.ctx, r.RequestID); !errors.Is(err, ErrRequestGone) {
+			t.Fatalf("read across startup switch: %v", err)
+		}
+		if err = e.CancelTarget(h.ctx, k, *p.Target); !errors.Is(err, ErrReviewChanged) {
+			t.Fatalf("canceled across startup switch: %v", err)
+		}
+	}
+	if req := h.book.Request(k); req == nil || req.ID != r.RequestID {
+		t.Fatal("lost original pending request")
+	}
+}
+
 func TestReviewReceiptPinsCLIAccountThroughExecution(t *testing.T) {
 	for _, via := range []string{"cli", ViaCLIRetry} {
 		t.Run(via, func(t *testing.T) {

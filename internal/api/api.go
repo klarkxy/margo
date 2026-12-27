@@ -680,6 +680,10 @@ func NewServer(b Backend) *Handler {
 			return
 		}
 		progress, err := eng.ReviewRequest(r.Context(), id)
+		if errors.Is(err, engine.ErrReviewIdentityPending) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "identity_pending", "error": err.Error()})
+			return
+		}
 		if err != nil {
 			writeError(w, err)
 			return

@@ -151,10 +151,11 @@ func runPRContext(parent context.Context, args []string) int {
 	if receipt.RequestID != "" && !*asJSON {
 		fmt.Fprintf(os.Stderr, "Track with margo jobs wait %s\n", receipt.RequestID)
 	}
-	attempt, err := waitForReview(ctx, client, &receipt, reviewProgress(os.Stderr, *asJSON))
+	wait := reviewWait{client: client, receipt: receipt}
+	attempt, err := wait.wait(ctx, reviewProgress(os.Stderr, *asJSON))
 	if err != nil {
 		if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
-			stopReview(client, receipt)
+			stopReview(wait.client, wait.receipt)
 			return 3
 		}
 		fmt.Fprintln(os.Stderr, err)
@@ -166,7 +167,7 @@ func runPRContext(parent context.Context, args []string) int {
 			fmt.Fprintln(os.Stderr, "Review finished without a draft.")
 			return 1
 		}
-		return printPRResult(ctx, client, attempt, *asJSON, *verbose)
+		return printPRResult(ctx, &wait, attempt, *asJSON, *verbose)
 	case state.OutcomeSuperseded, state.OutcomeInterrupted, state.OutcomeStopped:
 		fmt.Fprintf(os.Stderr, "Review attempt %s (%s).\n", attempt.Outcome, attempt.ID)
 		return 3

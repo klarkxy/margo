@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -45,7 +46,9 @@ func (e *Engine) receiptAccountMatches(account string) bool {
 		DiscoveryIdentityExpired() bool
 	}); ok {
 		login := w.DiscoveryLogin()
-		return !w.DiscoveryIdentityExpired() && (login == "" || strings.EqualFold(login, e.initialLogin)) && e.readClient() != nil
+		client := e.readClient()
+		return !w.DiscoveryIdentityExpired() && (login == "" || strings.EqualFold(login, e.initialLogin)) &&
+			client != nil && (e.initialLogin == "" || strings.EqualFold(client.User, e.initialLogin))
 	}
 	return true
 }
@@ -119,6 +122,8 @@ type ReviewProgress struct {
 	Target      *ReviewTarget `json:"target,omitempty"`
 }
 
+var ErrReviewIdentityPending = errors.New("review account verification pending")
+
 var ErrRequestGone = fmt.Errorf("%w: review request was cleared, replaced or belongs to another account", runner.ErrRefused)
 
 // ReviewRequest reads the durable pending request and the most recently
@@ -146,7 +151,18 @@ func (e *Engine) ReviewRequest(ctx context.Context, id string) (ReviewProgress, 
 			}
 		}
 		pr := e.prs[key]
-		if pr == nil || !e.receiptAccountMatches("") || last != nil && !e.currentOwner(pr, last) {
+		if pr == nil || e.recoveryFailed {
+			return ReviewProgress{}, ErrRequestGone
+		}
+		req := e.book.Request(key)
+		// Default credentials may have no verified login yet, even when
+		// journal replay is complete. Reveal no work or cancellation target
+		// until discovery confirms the owner of this exact receipt.
+		if e.displayLogin() == "" && (last != nil && last.login != "" ||
+			req != nil && req.ID == id && req.ReviewAccount() != "") {
+			return ReviewProgress{}, ErrReviewIdentityPending
+		}
+		if !e.receiptAccountMatches("") || last != nil && !e.currentOwner(pr, last) {
 			return ReviewProgress{}, ErrRequestGone
 		}
 		out := ReviewProgress{PR: key, RequestID: id, Account: e.displayLogin()}
@@ -154,7 +170,6 @@ func (e *Engine) ReviewRequest(ctx context.Context, id string) (ReviewProgress, 
 			copy := *last
 			out.Attempt = &copy
 		}
-		req := e.book.Request(key)
 		// A repository hold can delay clearing an already settled request.
 		settled := last != nil && (last.Outcome == state.OutcomeSucceeded || last.Outcome == state.OutcomeTimedOut)
 		if req == nil || req.ID != id || settled {

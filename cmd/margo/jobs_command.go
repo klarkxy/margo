@@ -297,7 +297,8 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 	kind := "attempt"
 	if byRequest {
 		kind = "request"
-		attempt, err = waitForReview(ctx, client, &engine.ReviewReceipt{RequestID: id}, reviewProgress(os.Stderr, *asJSON))
+		wait := reviewWait{client: client, receipt: engine.ReviewReceipt{RequestID: id}}
+		attempt, err = wait.wait(ctx, reviewProgress(os.Stderr, *asJSON))
 	} else {
 		attempt, err = waitForAttempt(ctx, client, id)
 	}

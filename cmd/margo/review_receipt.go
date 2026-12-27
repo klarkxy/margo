@@ -79,14 +79,25 @@ func readReview(ctx context.Context, client *api.Client, r *engine.ReviewReceipt
 	return p, nil
 }
 
-func waitForReview(ctx context.Context, client *api.Client, r *engine.ReviewReceipt, progress func(string)) (engine.AttemptView, error) {
+func (w *reviewWait) wait(ctx context.Context, progress func(string)) (engine.AttemptView, error) {
 	var lastStage, lastID string
 	failures := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return engine.AttemptView{}, err
 		}
-		p, err := readReview(ctx, client, r)
+		p, err := w.read(ctx, w.client)
+		if ctx.Err() == nil && w.receipt.RequestID != "" && reviewConnectionLost(err) {
+			progress(helpText{
+				"Service interrupted. Reconnecting to the same review request.",
+				"服务中断，正在重新连接以跟踪原审查请求。",
+				"サービスが中断しました。同じレビューリクエストを追跡するため再接続しています。",
+			}[cliHelpLanguage()])
+			p, err = w.reconnect(ctx)
+			if err != nil {
+				return engine.AttemptView{}, err
+			}
+		}
 		if ctx.Err() != nil {
 			return engine.AttemptView{}, ctx.Err()
 		}
@@ -102,6 +113,7 @@ func waitForReview(ctx context.Context, client *api.Client, r *engine.ReviewRece
 				if _, ok := attemptTerminalExit(a.Outcome); !ok {
 					return engine.AttemptView{}, fmt.Errorf("unknown review outcome %q", a.Outcome)
 				}
+				w.receipt.AttemptID = a.ID
 				return *a, nil
 			}
 			stage := describeRequest(p)
@@ -131,7 +143,7 @@ func waitForReview(ctx context.Context, client *api.Client, r *engine.ReviewRece
 // A duplicate submission attaches as an observer. Never cancel an existing
 // request or fall back to the unconditional PR endpoint.
 func stopReview(client *api.Client, r engine.ReviewReceipt) {
-	if r.RequestID == "" || r.Reused {
+	if client == nil || r.RequestID == "" || r.Reused {
 		fmt.Fprintln(os.Stderr, "Stopped waiting. No cancellation sent.")
 		return
 	}

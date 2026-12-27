@@ -452,7 +452,7 @@ var helpPages = map[string]helpPage{
 		args:     "<attempt-id | request-id> [options]",
 		summary:  helpText{"Wait for one attempt or follow a request through retries.", "等待单次执行，或按请求 ID 跟踪后续重试。", "1 回の試行の完了を待つか、リクエスト ID で再試行も追跡します。"},
 		examples: []string{"margo jobs wait " + requestExample + " --timeout 2h --json", "margo jobs wait " + attemptExample + " --timeout 10m --json"},
-		note:     helpText{"A timeout (exit 4) or Ctrl-C stops waiting without canceling the review.", "超时（退出码 4）或按 Ctrl-C 会停止等待，任务会继续运行。", "タイムアウト（終了コード 4）または Ctrl-C で待機を終了しても、試行は継続します。"},
+		note:     helpText{"A timeout (exit 4) or Ctrl-C stops waiting without canceling the review. A request ID follows service restarts. An attempt ID always selects that one attempt.", "超时（退出码 4）或按 Ctrl-C 会停止等待，任务会继续运行。按请求 ID 等待可跨服务重启，按执行 ID 仅查询该次执行。", "タイムアウト（終了コード 4）または Ctrl-C で待機を終了しても、試行は継続します。リクエスト ID ならサービス再起動後も追跡し、試行 ID なら指定した試行だけを確認します。"},
 	},
 	"jobs retry": {
 		args:     "<attempt-id> [options]",
