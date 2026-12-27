@@ -283,6 +283,15 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 	case v.Action == policy.ActionRun && pr.detail != nil && !pr.detail.canceled:
 		s.State, s.Reason = "verify", string(policy.ReasonVerificationPending)
 	case v.Reason == policy.ReasonRetryBackoff || pr.decision.Retry > 0:
+		// A replayed failure without a login can delay the first watch,
+		// but it cannot establish ownership. Older clients also read Last.
+		if e.legacyWatchDelay(pr, v, s.NextAt) {
+			v.Last = nil
+			if e.retryLogin() != "" {
+				return &RunStatus{State: "retry", Reason: s.Reason, NextAt: s.NextAt}
+			}
+			return &RunStatus{State: "unknown"}
+		}
 		// Policy retains attempts across identity changes. Only expose a retry
 		// when the failure that drove that sequence belongs to this run.
 		if s.LastFailure == nil || !retryFromFailure(pr.summaries, v, s.LastFailure.ID, pr.decision.FailedAttemptID) {
@@ -294,6 +303,20 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 		s.State = "candidate"
 	}
 	return s
+}
+
+func (e *Engine) legacyWatchDelay(pr *prState, v *PRView, next time.Time) bool {
+	d := pr.decision
+	if v.Reason != policy.ReasonRetryBackoff || next.IsZero() || d.Retry != 0 || d.FailedAttemptID == "" ||
+		v.Request != nil || v.Running != nil || v.Head == "" {
+		return false
+	}
+	pos, ok := e.attemptPositions[d.FailedAttemptID]
+	a := e.attempts[d.FailedAttemptID]
+	return ok && pos >= pr.runs.first && pos < e.replayedAttempts && legacyUntagged(a) && a.boundLogin == "" &&
+		strings.EqualFold(a.PR, pr.key.String()) && strings.EqualFold(a.Head, v.Head) &&
+		(a.Trigger == policy.TriggerManual || a.Trigger == policy.TriggerBatchRetry) &&
+		(a.Outcome == state.OutcomeFailed || a.Outcome == state.OutcomeTimedOut)
 }
 
 func retryFromFailure(history []policy.AttemptSummary, v *PRView, id, explicitID string) bool {

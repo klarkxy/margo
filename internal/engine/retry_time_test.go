@@ -100,6 +100,69 @@ func TestFirstWatchBackoffSelectsEarlierManualFailure(t *testing.T) {
 	}
 }
 
+func TestLegacyFirstWatchBackoffShowsOnlySchedule(t *testing.T) {
+	for _, trigger := range []policy.Trigger{policy.TriggerManual, policy.TriggerBatchRetry} {
+		t.Run(string(trigger), func(t *testing.T) {
+			h := newHarness(t)
+			key := state.NewPRKey("o", "r", 1)
+			now := h.clock.Now()
+			for _, ev := range []state.AttemptEvent{
+				{Ev: state.EvStarted, ID: "legacy", Trigger: string(trigger), PR: key.String(), Head: "same", At: now.Add(-time.Hour)},
+				{Ev: state.EvFinished, ID: "legacy", Outcome: state.OutcomeFailed, ErrorClass: string(policy.ErrClassProviderTransient), Error: "private failure", At: now},
+			} {
+				if err := h.store.AppendAttempt(ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if trigger == policy.TriggerBatchRetry {
+				// A batch alone is terminal. A later superseded request makes
+				// the head eligible again while the earlier delay still applies.
+				for _, ev := range []state.AttemptEvent{
+					{Ev: state.EvStarted, ID: "later", Trigger: "manual", PR: key.String(), Head: "same", At: now},
+					{Ev: state.EvFinished, ID: "later", Outcome: state.OutcomeSuperseded, At: now},
+				} {
+					if err := h.store.AppendAttempt(ev); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			e, _ := recoverFinishForTest(t, h)
+			e.watcher, e.initialLogin = h.watcher, "me"
+			e.settings.JobTimeout, e.settings.Debounce = 90*time.Minute, time.Second
+			e.observeOpenPull(key, openPull(1, "me", "same"), now)
+			pr := e.prs[key]
+			pr.decision = policy.Decide(e.input(pr, now.Add(2*time.Second)))
+			want := now.Add(10 * time.Minute)
+			if d := pr.decision; d.Reason != policy.ReasonRetryBackoff || d.FailedAttemptID != "legacy" || !d.At.Equal(want) || d.Retry != 0 {
+				t.Fatalf("expected first-watch delay: %+v", d)
+			}
+			hidden := func() {
+				t.Helper()
+				if s := e.buildPRView(pr).Current; s.State != "unknown" || s.Reason != "" || !s.NextAt.IsZero() || s.LastFailure != nil || s.Latest != nil {
+					t.Fatalf("unverified or unrelated retry: %+v", s)
+				}
+			}
+			hidden()
+			e.me = "me"
+			v := e.buildPRView(pr)
+			s := v.Current
+			if s.State != "retry" || s.Reason != string(policy.ReasonRetryBackoff) || !s.NextAt.Equal(want) ||
+				s.Attempts != 0 || s.Latest != nil || s.LastFailure != nil || v.Last != nil || s.RetryEligible != nil {
+				t.Fatalf("expected only the schedule, got %+v", s)
+			}
+			if e.matchesFailure(key, ReviewTarget{Head: "same", Account: "me", AttemptID: "legacy"}) || e.currentOwner(pr, e.attempts["legacy"]) {
+				t.Fatal("schedule granted ownership or retry authority")
+			}
+			pr.obs.HeadSHA = "new"
+			hidden()
+			pr.obs.HeadSHA = "same"
+			e.clearReviewerFacts()
+			e.me = "other"
+			hidden()
+		})
+	}
+}
+
 func TestShortenedAttemptSettlesAtActualTimeLimit(t *testing.T) {
 	for _, elapsed := range []time.Duration{8 * time.Second, 10 * time.Second} {
 		t.Run(elapsed.String(), func(t *testing.T) {
