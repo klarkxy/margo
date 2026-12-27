@@ -146,6 +146,8 @@ type AttemptSummary struct {
 	ErrorClass   ErrorClass
 	StartedAt    time.Time
 	FinishedAt   time.Time
+
+	PreflightOnly bool // EvPreflightFailed has no corresponding review start.
 }
 
 type TokenBudget struct {
@@ -480,7 +482,9 @@ func Decide(in Input) Decision {
 		manualSeq := manualAttempts(in.Attempts, in.Request)
 		seq := analyzeSequence(manualSeq, maxRetries)
 		params := in.Request.Params
-		if len(manualSeq) > 0 {
+		// Preflight failures count toward backoff. Consume Fresh only
+		// after this request has started a review with its own checkpoint.
+		if params.Fresh && slices.ContainsFunc(manualSeq, func(a AttemptSummary) bool { return !a.PreflightOnly }) {
 			params.Fresh = false
 		}
 		switch {

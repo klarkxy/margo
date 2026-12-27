@@ -196,7 +196,8 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 	secret.UseMemoryForTest(t)
 
 	_, baseSHA, headSHA := setupEngineCheckpointRepo(t)
-	cpStore := review.NewCheckpointStore(t.TempDir())
+	cpDir := t.TempDir()
+	cpStore := review.NewCheckpointStore(cpDir)
 
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -357,6 +358,16 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 		t.Fatalf("attempt 0 usage = %+v, want 185 tokens (survey 60 + planner 50 + d1 75)", att0.Usage)
 	}
 
+	// Keep a copy for a separate fresh request after the normal retry completes.
+	files, err := filepath.Glob(filepath.Join(cpDir, "*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("checkpoint files = %v, err=%v", files, err)
+	}
+	saved, err := cpStore.Load(strings.TrimSuffix(filepath.Base(files[0]), ".json"))
+	if err != nil || saved == nil || len(saved.CompletedReviewers) != 1 {
+		t.Fatalf("missing partial checkpoint: %v", err)
+	}
+
 	// Flip d2 to succeed and advance clock past Retry 1 backoff (1m); Fresh must NOT wipe checkpoint!
 	mu.Lock()
 	failD2 = false
@@ -395,5 +406,24 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 	savedDraft, err := book.LoadDraft(att1.DraftID)
 	if err != nil || len(savedDraft.Findings) != 2 || savedDraft.IsIncomplete() {
 		t.Fatalf("saved draft = %+v err=%v, want 2 complete findings", savedDraft, err)
+	}
+
+	// Retry 1 can also be the first actual review after a failed preflight.
+	// In that case the policy still requests a fresh run of all four stages.
+	freshExec := realExec
+	freshExec.Checkpoints = review.NewCheckpointStore(t.TempDir())
+	if err := freshExec.Checkpoints.Save(saved); err != nil {
+		t.Fatal(err)
+	}
+	fresh := freshExec.Run(ctx, cfg, Attempt{
+		PR: key, Head: headSHA, Trigger: policy.TriggerManual, Retry: 1,
+		Params: state.ReviewParams{Fresh: true},
+	}, func(Progress) {})
+	if fresh.Err != nil || fresh.Draft == nil || fresh.Draft.Coverage == nil {
+		t.Fatalf("missing fresh review after preflight: %v", fresh.Err)
+	}
+	if fresh.Usage == nil || fresh.Usage.UncachedInput+fresh.Usage.Output != 185+90 ||
+		fresh.Draft.Coverage.ReusedDirections != 0 || fresh.Draft.Coverage.CompletedDirections != 2 {
+		t.Fatalf("first review after preflight reused old work: usage=%+v coverage=%+v", fresh.Usage, fresh.Draft.Coverage)
 	}
 }

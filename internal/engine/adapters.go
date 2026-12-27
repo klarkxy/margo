@@ -90,7 +90,8 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		Me: a.Me, ReviewersKnown: a.ReviewersKnown, RequestedReviewers: a.RequestedReviewers, HasPostedDraft: a.HasPostedDraft, HasPostedDraftKnown: true,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
-		Fresh: a.Params.Fresh && a.Retry == 0, Priority: a.Priority, Intensity: a.Params.Intensity, FSBackend: a.Params.FSBackend,
+		// Policy accounts for preflight retries before the first review.
+		Fresh: a.Params.Fresh, Priority: a.Priority, Intensity: a.Params.Intensity, FSBackend: a.Params.FSBackend,
 	}
 	if err := checks.prepare(ctx, &req, target); err != nil {
 		return ExecResult{Err: err, PRUnverified: true}

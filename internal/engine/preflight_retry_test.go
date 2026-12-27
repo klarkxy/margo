@@ -125,7 +125,7 @@ func TestPreflightUnverifiedManualWaitsForConfirmation(t *testing.T) {
 				h.start()
 				defer h.stop()
 				h.releasePoll()
-				if _, err := h.engine.Request(h.ctx, key, state.ReviewParams{}, "tray"); err != nil {
+				if _, err := h.engine.Request(h.ctx, key, state.ReviewParams{Fresh: true}, "tray"); err != nil {
 					t.Fatal(err)
 				}
 				req := h.book.Request(key)
@@ -176,7 +176,7 @@ func TestPreflightUnverifiedManualWaitsForConfirmation(t *testing.T) {
 					return
 				}
 				a := h.awaitStarted()
-				if a.Trigger != policy.TriggerManual || a.RequestID != req.ID || a.Head != "abc" || a.Retry != 1 {
+				if a.Trigger != policy.TriggerManual || a.RequestID != req.ID || a.Head != "abc" || a.Retry != 1 || !a.Params.Fresh {
 					t.Fatalf("resumed attempt=%+v", a)
 				}
 				h.finishAndWait(a.ID, successResult("abc"))

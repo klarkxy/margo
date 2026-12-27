@@ -1020,6 +1020,27 @@ func TestDecideClearsFreshAfterFirstAttemptAndClassifiesIncompleteError(t *testi
 	}
 }
 
+func TestFreshSurvivesOnlyPreflightFailures(t *testing.T) {
+	in := baseInput()
+	in.Request = &state.Request{ID: "fresh", Params: state.ReviewParams{Fresh: true}}
+	for i := range 2 {
+		in.Attempts = append(in.Attempts, AttemptSummary{
+			Trigger: TriggerManual, RequestID: in.Request.ID, Head: in.Pull.HeadSHA, Retry: i,
+			Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient, FinishedAt: in.Now,
+			PreflightOnly: true,
+		})
+		in.Now = in.Now.Add(Backoff(i + 1))
+	}
+	if d := Decide(in); d.Action != ActionRun || d.Retry != 2 || !d.Params.Fresh {
+		t.Fatalf("preflight consumed fresh request: %+v", d)
+	}
+	// A later preflight failure must not discard an earlier review's checkpoint.
+	in.Attempts[0].PreflightOnly = false
+	if d := Decide(in); d.Action != ActionRun || d.Retry != 2 || d.Params.Fresh {
+		t.Fatalf("preflight reset review progress: %+v", d)
+	}
+}
+
 func TestVerificationRetryBudget(t *testing.T) {
 	for _, trigger := range []Trigger{TriggerWatch, TriggerManual} {
 		in := baseInput()
