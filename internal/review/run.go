@@ -621,6 +621,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		progress("recheck")
 		startRecheck()
 	default:
+		cp.validatePlanningState(opts.scaleBudget, reviewed)
 		var surveyRes agent.Result
 		var surveyReport AgentReport
 		var surveyRestored bool
@@ -656,16 +657,17 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			} else {
 				progress("plan")
 				planStarted := time.Now()
-				directions, plannerAssessment, plannerReport, plannerUsage, err = runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, cp, addUsage)
+				directions, plannerAssessment, plannerReport, plannerUsage, err = runPlanner(ctx, opts, common, surveyRes, reviewed, toolset, artifacts, cp, addUsage)
 				plannerDur := time.Since(planStarted)
 				result.Agents = append(result.Agents, plannerReport)
 				if err == nil {
 					cache = opts.surveyCache(isPlannerCacheWarm(plannerUsage, plannerDur, false), plannerReport.Stats, plannerUsage)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
-					if !providerFailure(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
-						err = nil
-						plannerFallback = true
+					if !budgetFired() && !providerFailure(err) && !opts.shouldRetryIncomplete(err) {
+						plannerFallback, err = plannerFailure(ctx, opts.scaleBudget.Tier, err)
+					}
+					if plannerFallback {
 						result.Warnings = append(result.Warnings, "Review planner failed and fell back to a single general review direction; architectural direction assessment is unavailable.")
 						plannerAssessment = nil
 						directions = []Direction{{
@@ -1243,19 +1245,22 @@ func directionsFinishFor(reasoningFirst bool, logger agent.Logger) func(string) 
 }
 
 func directionsFinishForMax(reasoningFirst bool, maxDirs int, logger agent.Logger) func(string) (json.RawMessage, error) {
-	if maxDirs <= 0 {
-		maxDirs = maxDirections
-	}
-	base := jsonFinish(directionsSchemaForMax(reasoningFirst, maxDirs), logger)
+	return directionsFinishForBudget(reasoningFirst, reviewScaleBudget{MaxDirections: maxDirs}, nil, logger)
+}
+
+func directionsFinishForBudget(reasoningFirst bool, budget reviewScaleBudget, reviewed []*diff.File, logger agent.Logger) func(string) (json.RawMessage, error) {
+	base := jsonFinish(directionsSchemaForMax(reasoningFirst, budget.MaxDirections), logger)
 	return func(text string) (json.RawMessage, error) {
 		raw, err := base(text)
 		if err != nil {
 			return raw, err
 		}
-		if _, _, err := decodeDirectionsPlanWithMax(raw, maxDirs); err != nil {
+		directions, _, err := decodeDirectionsPlanWithMax(raw, budget.MaxDirections)
+		if err != nil {
 			return raw, err
 		}
-		return raw, nil
+		_, err = checkedDirections(budget, directions, reviewed)
+		return raw, err
 	}
 }
 
@@ -1371,7 +1376,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	return res, report, err
 }
 
-func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (directions []Direction, assessment *finding.Assessment, report AgentReport, usage llm.Usage, err error) {
+func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, reviewed []*diff.File, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (directions []Direction, assessment *finding.Assessment, report AgentReport, usage llm.Usage, err error) {
 	report = AgentReport{Name: "planner", Kind: "planner"}
 	model := optsMetricsModel(opts)
 	effort := opts.stageEffort(opts.Effort, stagePlanner)
@@ -1403,9 +1408,15 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	obs.SetModel(model, effort, false)
 	plannerEndpoint := opts.checkpointEndpoint()
 	liveWorker.SlotAcquired(plannerEndpoint, false)
-	// Only the completed request tells us whether the shared prefix was
-	// warm. The review total still includes all failed, billable attempts.
+	validate := directionsFinishForBudget(opts.Experiments.ReasoningFirst, scaleBudget, reviewed, logger)
+	var invalidOutput bool
 	onPlannerEvent := func(ev agent.LiveEvent) {
+		// A later provider error must not inherit an earlier format failure.
+		if ev.Kind == agent.LiveEventTurnStart {
+			invalidOutput = false
+		}
+		// Only the completed request tells us whether the shared prefix was
+		// warm. The review total still includes all failed, billable attempts.
 		if ev.Kind == agent.LiveEventTurnDone && ev.Usage != nil {
 			usage = *ev.Usage
 		}
@@ -1426,7 +1437,11 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(onPlannerEvent, opts.budgetTracker),
 		History:         survey.Messages,
-		Finish:          directionsFinishForMax(opts.Experiments.ReasoningFirst, scaleBudget.MaxDirections, logger),
+		Finish: func(text string) (json.RawMessage, error) {
+			raw, err := validate(text)
+			invalidOutput = err != nil
+			return raw, err
+		},
 	}
 	activeStart := time.Now()
 	res, runErr := cp.runAgent(ctx, "planner", opts.Client, cfg, plannerInitial(opts, common, survey.Messages), nil)
@@ -1435,10 +1450,16 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	addUsage("planner", res.Usage)
 	if runErr != nil {
 		err = timeoutError(ctx, runErr, opts.Timeout)
+		if invalidOutput {
+			err = fmt.Errorf("%w: %w", errInvalidPlan, err)
+		}
 		report.fail(err)
 		return nil, nil, report, res.Usage, err
 	}
 	directions, assessment, err = decodeDirectionsPlanWithMax(res.Raw, scaleBudget.MaxDirections)
+	if err == nil {
+		directions, err = checkedDirections(scaleBudget, directions, reviewed)
+	}
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true

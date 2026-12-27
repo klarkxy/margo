@@ -17,10 +17,22 @@ import (
 var configReplaceMu sync.RWMutex
 
 func readConfigBytes(path string) ([]byte, error) {
-	for attempt := 0; ; attempt++ {
+	return readWithSharingRetry(path, func(path string) ([]byte, error) {
 		configReplaceMu.RLock()
-		data, err := os.ReadFile(path)
-		configReplaceMu.RUnlock()
+		defer configReplaceMu.RUnlock()
+		return os.ReadFile(path)
+	})
+}
+
+// ReadSnapshotFile tolerates the short sharing conflict while a writer
+// atomically replaces a checkpoint, without acquiring the config lock.
+func ReadSnapshotFile(path string) ([]byte, error) {
+	return readWithSharingRetry(path, os.ReadFile)
+}
+
+func readWithSharingRetry(path string, read func(string) ([]byte, error)) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		data, err := read(path)
 		if err == nil {
 			return data, nil
 		}

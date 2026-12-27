@@ -129,6 +129,12 @@ type Draft struct {
 	FullReason           string              `json:"full_reason,omitempty"`
 	Rechecks             []finding.Recheck   `json:"rechecks,omitempty"`
 	PendingRechecks      []string            `json:"pending_rechecks,omitempty"`
+	// AnchorSizeExcluded retains pending full patches across partial reviews
+	// and temporary exclusions. A NUL prefix marks a Go-quoted Git path
+	// whose original bytes cannot be distinguished after JSON conversion.
+	// Persist [] for known empty coverage. A missing list on an incremental
+	// draft predates this tracking and cannot certify coverage.
+	AnchorSizeExcluded []string `json:"anchor_size_excluded,omitzero"`
 	// Only a successful handoff may undo this coverage-based downgrade.
 	RecheckApprovalWithheld bool `json:"recheck_approval_withheld,omitempty"`
 	// InlineMinSeverity is the resolved threshold used when rendering this

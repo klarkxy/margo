@@ -1354,7 +1354,7 @@ func TestUniquifyFindingIDsLeavesUniqueIDsAlone(t *testing.T) {
 func directionsJSON(count int) string {
 	parts := make([]string, 0, count)
 	for i := 0; i < count; i++ {
-		parts = append(parts, fmt.Sprintf(`{"name":"d%d","focus":"focus","questions":["q"]}`, i+1))
+		parts = append(parts, fmt.Sprintf(`{"name":"d%d","focus":"risk %d","questions":["q"]}`, i+1, i+1))
 	}
 	return `{"directions":[` + strings.Join(parts, ",") + `]}`
 }

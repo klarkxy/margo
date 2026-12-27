@@ -1033,7 +1033,7 @@ func classifyFailure(err error) store.FailureClass {
 		return store.FailureTurnLimit
 	case strings.Contains(msg, "reached token limit") || strings.Contains(msg, "budget"):
 		return store.FailureBudget
-	case strings.Contains(msg, "invalid findings json") ||
+	case errors.Is(err, errIncompleteSurvey) || strings.Contains(msg, "invalid findings json") ||
 		strings.Contains(msg, "final reply unusable") ||
 		strings.Contains(msg, "final reply was empty") ||
 		strings.Contains(msg, "final reply was cut off"):
