@@ -71,11 +71,11 @@ func (f *fakeClient) DraftReview(ctx context.Context, id string, drop []string) 
 	return api.DraftReview{Owner: d.Owner, Repo: d.Repo, Number: d.Number, HeadSHA: d.HeadSHA, Body: body}, err
 }
 func (f *fakeClient) BatchRetryProgress(_ context.Context, id string) (engine.BatchProgress, error) {
-	return engine.BatchProgress{BatchID: id, Done: true}, nil
+	return engine.BatchProgress{BatchID: id, Account: "margorita", Done: true}, nil
 }
 func (f *fakeClient) StopBatchRetry(_ context.Context, id string) (engine.BatchProgress, error) {
 	f.record("stop " + id)
-	return engine.BatchProgress{BatchID: id, Stopped: true}, nil
+	return engine.BatchProgress{BatchID: id, Account: "margorita", Stopped: true}, nil
 }
 
 func (f *fakeClient) record(call string) {
@@ -153,7 +153,7 @@ func (f *fakeClient) PreviewBatchRetry(context.Context, engine.BatchFilter) (eng
 
 func (f *fakeClient) CommitBatchRetry(_ context.Context, commit engine.BatchCommit) (engine.BatchProgress, error) {
 	f.record("batch commit")
-	return engine.BatchProgress{BatchID: "batch-1"}, nil
+	return engine.BatchProgress{BatchID: commit.BatchID, Account: commit.Account}, nil
 }
 
 func (f *fakeClient) Drafts(context.Context) ([]store.DraftSummary, error) {
@@ -452,13 +452,16 @@ func sampleClient() *fakeClient {
 
 	f.metrics = api.Metrics{TotalJobs: 516, DoneJobs: 455, ErrorJobs: 20, RunningJobs: 2, QueuedJobs: 4, CanceledJobs: 39,
 		SuccessRate: 0.958, UsageJobs: 351, FinishedUsageJobs: 351, MissingUsageJobs: 124, AvgDurationSec: 650,
-		Usage: llm.Usage{UncachedInput: 5_295_930_000, Output: 63_740_000},
+		Usage: llm.Usage{CacheRead: 4_766_337_000, UncachedInput: 529_593_000, Output: 63_740_000},
 		ByRepo: []api.RepoMetrics{
-			{Repo: "fei-craft/ds-bot", Runs: 402, Usage: llm.Usage{UncachedInput: 4_100_000_000, Output: 57_730_000}, AvgDuration: 637},
-			{Repo: "klarkxy/bunny-acp-conductor", Runs: 44, Usage: llm.Usage{UncachedInput: 510_000_000, Output: 4_180_000}, AvgDuration: 718},
-			{Repo: "klarkxy/doro", Runs: 27, Usage: llm.Usage{UncachedInput: 410_000_000, Output: 3_120_000}, AvgDuration: 822},
+			{Repo: "fei-craft/ds-bot", Runs: 402, UsageRuns: 301, Errors: 19, Usage: llm.Usage{UncachedInput: 4_100_000_000, Output: 57_730_000}, AvgDuration: 637},
+			{Repo: "klarkxy/bunny-acp-conductor", Runs: 44, UsageRuns: 30, Errors: 1, Usage: llm.Usage{UncachedInput: 510_000_000, Output: 4_180_000}, AvgDuration: 718},
+			{Repo: "klarkxy/doro", Runs: 27, UsageRuns: 20, Usage: llm.Usage{UncachedInput: 410_000_000, Output: 3_120_000}, AvgDuration: 822},
 		},
-		ByModel: []api.ModelMetrics{{Model: "deepseek/deepseek-chat", Runs: 470, Usage: llm.Usage{UncachedInput: 5_295_930_000, Output: 63_740_000}}},
+		ByModel: []api.ModelMetrics{
+			{Model: "magpie/remote-magpie/group/deepseek-v4.1-flash", Runs: 366, UsageRuns: 260, Errors: 14, Usage: llm.Usage{CacheRead: 3_854_337_000, UncachedInput: 441_593_000, Output: 50_000_000}},
+			{Model: "magpie/codex/gpt-6.3-astra", Runs: 109, UsageRuns: 91, Errors: 6, Usage: llm.Usage{CacheRead: 912_000_000, UncachedInput: 88_000_000, Output: 13_740_000}},
+		},
 	}
 	f.full["draft-dorothy-7"] = store.Draft{ID: "draft-dorothy-7", Owner: "klarkxy", Repo: "dorothy", Number: 7, HeadSHA: p3.Head, Title: p3.Title, Status: store.DraftOpen, Assessment: &finding.Assessment{Verdict: "changes_requested", Summary: "流式回复的重试路径需要处理连接中断。"}, Findings: []finding.Finding{
 		{ID: "c1", Kind: finding.KindBug, Path: "internal/stream/flush.go", StartLine: 120, Severity: finding.SeverityCritical, Title: "连接关闭后仍然写入响应", Scenario: "连接中断时，写入循环没有退出。", Fix: "监听请求上下文的取消事件。"},

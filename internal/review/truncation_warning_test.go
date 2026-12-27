@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -473,7 +474,17 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 
 	// Attempt 1 with RetryIncomplete=true: dir-truncated triggers IncompleteRetryableError,
 	// while dir-clean is checkpointed.
+	live := NewLiveTracker()
+	var stages []string
+	progress := func(stage string) {
+		if strings.HasPrefix(stage, "directions ") {
+			stages = append(stages, stage)
+		}
+	}
 	_, err := Run(context.Background(), Options{
+		AttemptID:       "partial",
+		Live:            live,
+		Progress:        progress,
 		Input:           input,
 		Client:          makeClient(),
 		Model:           "fake",
@@ -490,11 +501,21 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 	if d1Calls != 1 || d2Calls == 0 {
 		t.Fatalf("attempt 1 calls: d1=%d d2=%d", d1Calls, d2Calls)
 	}
+	if !slices.Equal(stages, []string{"directions 0/2", "directions 1/2"}) {
+		t.Fatalf("truncated direction counted as complete: %v", stages)
+	}
+	if !slices.ContainsFunc(live.Snapshot(), func(w LiveWorker) bool {
+		return w.Name == "reviewer-d2" && w.State == WorkerFailed && strings.Contains(w.Error, "wrapped up early")
+	}) {
+		t.Fatalf("live activity omitted truncation: %+v", live.Snapshot())
+	}
 
 	// Final attempt with RetryIncomplete=false: dir-clean is reused from checkpoint (d1Calls stays 1),
 	// dir-truncated runs again, still hits budget limit, and is dropped cleanly without polluting findings.
 	d2Before := d2Calls
+	stages = nil
 	res, err := Run(context.Background(), Options{
+		Progress:        progress,
 		Input:           input,
 		Client:          makeClient(),
 		Model:           "fake",
@@ -512,6 +533,9 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 	}
 	if d2Calls <= d2Before {
 		t.Fatalf("expected dir-truncated to re-run on retry, d2Calls=%d before=%d", d2Calls, d2Before)
+	}
+	if !slices.Equal(stages, []string{"directions 1/2"}) {
+		t.Fatalf("expected only the restored direction to count: %v", stages)
 	}
 	if len(res.Findings) != 1 || res.Findings[0].Title != "clean bug" {
 		t.Fatalf("expected truncated direction findings to be dropped and clean findings kept, got %+v", res.Findings)

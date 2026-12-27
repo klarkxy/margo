@@ -19,9 +19,24 @@ import (
 )
 
 func runServe(args []string) int {
+	if len(args) == 1 && args[0] == "restart" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runServeRestart(ctx, os.Stdout, os.Stderr)
+	}
+	// Only the detached replacement receives this argument. It is an
+	// instance identifier, never a command, a PID to signal or a credential.
+	if len(args) == 1 && strings.HasPrefix(args[0], "--handoff=") {
+		id := strings.TrimPrefix(args[0], "--handoff=")
+		if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+			fmt.Fprintln(os.Stderr, "invalid service handoff identifier")
+			return 2
+		}
+		return serveForeground(id)
+	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "Usage: margo serve [status]\n\nPausing discovery in the tray stops polling for new PR work. It does not stop the service or cancel requested or running review attempts.")
+		fmt.Fprintln(fs.Output(), "Usage: margo serve [status|restart]\n\nPausing discovery in the tray stops polling for new PR work. It does not stop the service or cancel requested or running review attempts.")
 	}
 	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
@@ -33,12 +48,33 @@ func runServe(args []string) int {
 		fs.Usage()
 		return 2
 	}
+	return serveForeground("")
+}
+
+func serveForeground(predecessor string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := serve.Run(ctx, os.Stderr); err != nil {
+	if err := serve.RunReplacing(ctx, os.Stderr, predecessor); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}
+	return 0
+}
+
+func runServeRestart(ctx context.Context, stdout, stderr io.Writer) int {
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	s, err := api.RestartService(ctx, exe)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Service ready (%s). Running: %d, ready: %d, discovery paused: %t\n", s.Version, s.Running, s.Ready, s.Paused)
 	return 0
 }
 
@@ -46,6 +82,7 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 	if path, err := api.ServeLogPath(); err == nil {
 		fmt.Fprintf(stdout, "Log file: %s\n", path)
 	}
+	fmt.Fprintf(stdout, "CLI build: %s\n", api.BuildVersion())
 	client, err := api.DiscoverContext(ctx)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -196,6 +233,8 @@ func printDaemonHealth(w io.Writer, health *api.DaemonHealth) {
 			fmt.Fprint(w, " GitHub identity lookup failed;")
 		case "open_pulls":
 			fmt.Fprint(w, " could not read open pull requests;")
+		case "timeout":
+			fmt.Fprint(w, " scan timed out;")
 		}
 		fmt.Fprintf(w, " failed owners: %d, failed repos: %d, skipped repos: %d", summary.FailedOwners, summary.FailedRepos, summary.SkippedRepos)
 		if summary.RateLimited {

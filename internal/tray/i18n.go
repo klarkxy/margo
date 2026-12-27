@@ -79,16 +79,16 @@ func init() {
 
 		// Service state.
 		"service.online":         {"运行中", "Running", "稼働中"},
-		"service.paused":         {"已暂停", "Paused", "一時停止中"},
-		"service.offline":        {"服务未运行", "Service not running", "サービス停止中"},
+		"service.paused":         {"监控已暂停", "Watch paused", "監視を停止中"},
+		"service.offline":        {"未连接", "Disconnected", "未接続"},
 		"service.starting":       {"正在启动服务", "Starting service", "サービスを起動中"},
 		"service.startFailed":    {"服务启动失败", "Service failed to start", "サービスの起動に失敗"},
 		"service.recovering":     {"服务正在恢复", "Service is recovering", "サービスを復旧中"},
 		"service.recoveryFailed": {"服务恢复失败，请查看日志", "Service recovery failed; check the log", "サービスの復旧に失敗しました。ログを確認してください"},
 		"service.degraded":       {"部分数据未能刷新", "Some data failed to refresh", "一部のデータを更新できませんでした"},
 		"service.start":          {"启动服务", "Start service", "サービスを起動"},
-		"service.pause":          {"暂停", "Pause", "一時停止"},
-		"service.resume":         {"恢复", "Resume", "再開"},
+		"service.pause":          {"暂停监控", "Pause watch", "監視を休止"},
+		"service.resume":         {"恢复监控", "Resume watch", "監視を再開"},
 		"service.reviewing":      {"审查 %d/%d", "Reviewing %d/%d", "レビュー中 %d/%d"},
 		"service.lastPoll":       {"上次轮询", "Last poll", "前回のポーリング"},
 		"service.workers":        {"Worker", "Workers", "ワーカー"},
@@ -99,7 +99,7 @@ func init() {
 		"service.unlimited":      {"不限", "No limit", "無制限"},
 
 		// Tray icon and menu.
-		"tray.counts":      {"审查中 %d · 需处理 %d", "Reviewing %d · Needs you %d", "レビュー中 %d · 要対応 %d"},
+		"tray.counts":      {"审查中 %d · 等待中 %d · 需处理 %d", "Reviewing %d · Waiting %d · Needs you %d", "レビュー中 %d · 待機中 %d · 要対応 %d"},
 		"tray.open":        {"打开 Margo", "Open Margo", "Margo を開く"},
 		"tray.pause":       {"暂停监控", "Pause watching", "監視を一時停止"},
 		"tray.resume":      {"恢复监控", "Resume watching", "監視を再開"},
