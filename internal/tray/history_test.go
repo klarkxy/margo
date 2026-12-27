@@ -44,9 +44,11 @@ type runBrowserClient struct {
 	wait    chan struct{}
 	err     error
 	repeat  bool
+	limits  []int
 }
 
 func (f *runBrowserClient) Attempts(ctx context.Context, count int, before string) ([]engine.AttemptView, error) {
+	f.limits = append(f.limits, count)
 	if f.wait != nil {
 		select {
 		case <-ctx.Done():
@@ -68,6 +70,91 @@ func (f *runBrowserClient) Attempts(ctx context.Context, count int, before strin
 		}
 	}
 	return slices.Clone(f.entries[start:min(len(f.entries), start+count)]), nil
+}
+
+func TestHistoryRefreshKeepsLoadedRangeAcrossLargeBursts(t *testing.T) {
+	entries := make([]engine.AttemptView, 1151)
+	for i := range entries {
+		entries[i] = engine.AttemptView{ID: fmt.Sprintf("r-%d", i), PR: "acme/tool#1", Head: "abc", Outcome: state.OutcomeSucceeded}
+	}
+	a, f := newBrowser(t, slices.Clone(entries[151:]))
+	p := &a.prs.history
+	read := func(more bool) {
+		t.Helper()
+		a.loadHistory(more)
+		settle(t, a, func() bool { return !a.isBusy("history") })
+		if p.err != nil {
+			t.Fatal(p.err)
+		}
+	}
+	read(false)
+	f.entries = slices.Clone(entries)
+	read(false)
+	if p.done || len(p.attempts) != 251 || p.before != "r-250" {
+		t.Fatalf("lost first page after a burst: %d %s done=%v", len(p.attempts), p.before, p.done)
+	}
+	f.entries = slices.Clone(entries[151:])
+	read(false)
+	for i := 0; i < 10; i++ {
+		read(true)
+	}
+	if len(p.attempts) != 1000 || !p.done {
+		t.Fatal("missing confirmed end of journal")
+	}
+	read(false)
+	if len(p.attempts) != 1000 || !p.done || slices.Max(f.limits) > historyPageSize {
+		t.Fatalf("unexpected page size or tail: %v %v", f.limits, p.done)
+	}
+	f.limits = nil
+	f.entries = slices.Clone(entries)
+	s := *a.snap
+	s.FetchedAt = s.FetchedAt.Add(15 * time.Second)
+	s.Status.Attempts = map[string]int{"succeeded": 1151}
+	a.snap = &s
+	a.ensureHistory()
+	settle(t, a, func() bool { return !a.isBusy("history") })
+	if len(p.attempts) != 1151 || !p.done || len(f.limits) != 2 || p.before != "r-1150" {
+		t.Fatalf("incremental refresh lost rows or reloaded stable history: %d %v", len(p.attempts), f.limits)
+	}
+	f.entries = f.entries[:12]
+	read(false)
+	if len(p.attempts) != 12 || !p.done || p.before != "r-11" {
+		t.Fatal("a rotated journal retained stale records")
+	}
+}
+
+func TestHistoryRefreshUpdatesEarlierInFlightAttemptAndSameHeadTimeline(t *testing.T) {
+	entries := make([]engine.AttemptView, 215)
+	for i := range entries {
+		entries[i] = engine.AttemptView{ID: fmt.Sprint(i), PR: "acme/tool#1", Head: "abc", Outcome: state.OutcomeFailed}
+	}
+	entries[132].Outcome = ""
+	a, f := newBrowser(t, entries)
+	p := &a.prs.history
+	for _, more := range []bool{false, true, true} {
+		a.loadHistory(more)
+		settle(t, a, func() bool { return !a.isBusy("history") })
+	}
+	old := a.details(p.rows[0])
+	settle(t, a, func() bool { return !old.loading })
+	f.entries[132].Outcome = state.OutcomeTimedOut
+	next := entries[0]
+	next.ID = "replacement"
+	f.entries = append([]engine.AttemptView{next}, entries...)
+	s := *a.snap
+	s.FetchedAt = s.FetchedAt.Add(12 * time.Second)
+	s.Status.Attempts = map[string]int{"timeouts": 1}
+	a.snap = &s
+	a.ensureHistory()
+	settle(t, a, func() bool { return !a.isBusy("history") })
+	if len(p.attempts) != 216 || p.attempts[133].Outcome != state.OutcomeTimedOut || !p.done {
+		t.Fatal("an older active row did not finish during refresh")
+	}
+	current := a.details(p.rows[0])
+	if current == old || !current.loading || p.rows[0].View.Last.ID != next.ID {
+		t.Fatal("same head and outcome kept a stale timeline")
+	}
+	settle(t, a, func() bool { return !current.loading })
 }
 
 func newBrowser(t *testing.T, entries []engine.AttemptView) (*App, *runBrowserClient) {
@@ -143,6 +230,10 @@ func TestRunBrowserNavigationAndSearch(t *testing.T) {
 	framesUntil(t, tt, func() bool { return !a.isBusy("history") })
 	if !tt.HasText("HTTP 429") || !tt.HasText("90.0%") || tt.HasText(a.T("pr.publish")) || len(a.prs.history.matches()) != 4 {
 		t.Fatalf("missing attempt details: %q", tt.Texts())
+	}
+	click(t, tt, a.T("history.succeeded"))
+	if a.prs.history.selected != "run-41" || a.prs.history.index != 0 {
+		t.Fatal("filtering out the first row lost the selection at the same index")
 	}
 	click(t, tt, a.T("history.failures"))
 	if len(a.prs.history.matches()) != 2 {

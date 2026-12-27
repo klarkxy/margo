@@ -80,7 +80,7 @@ func (a *App) historyView(c *ui.Context) {
 				p.list.Label = func(i int) string {
 					return rows[i].PR + " " + a.outcomeLabel(rows[i]) + " " + fmtClock(rows[i].StartedAt)
 				}
-				if i != p.index || p.selected == "" {
+				if i != p.index || p.selected != rows[i].ID {
 					p.list.Choose(i)
 					p.list.ScrollIntoView(i)
 				}
@@ -167,7 +167,7 @@ func (a *App) historyDetail(c *ui.Context, at *engine.AttemptView) {
 				ui.Text(c, at.Model).FillWidth().Selectable()
 			}
 			if at.Usage != nil {
-				kv(c, "Token", fmtTokens(at.Usage.Total()))
+				kv(c, a.T("history.tokens"), fmtTokens(at.Usage.Total()))
 				in := int64(at.Usage.CacheRead) + int64(at.Usage.UncachedInput) + int64(at.Usage.CacheWrite)
 				if in > 0 {
 					kv(c, a.T("history.hit"), fmt.Sprintf("%.1f%%", 100*float64(at.Usage.CacheRead)/float64(in)))
@@ -217,6 +217,8 @@ func init() {
 		"history.commit":      {"提交", "Commit", "コミット"},
 		"history.stage":       {"阶段", "Stage", "段階"},
 		"history.hit":         {"输入缓存命中率", "Input cache hits", "入力キャッシュ命中率"},
+		"history.tokens":      {"Token 用量", "Tokens", "トークン使用量"},
+		"stage.batch_retry":   {"批量重试", "Batch retry", "一括再試行"},
 		"history.publication": {"发布状态", "Publication", "公開状況"},
 		"history.openPR":      {"查看 PR", "View PR", "PR を表示"},
 		"history.failedRead":  {"加载历史失败。%s", "Could not read runs. %s", "履歴を取得できません。%s"},

@@ -30,7 +30,8 @@ type historyPage struct {
 
 	pending                      *Snapshot
 	generation                   uint64
-	checked                      time.Time
+	revision                     uint64
+	checked, fullRead            time.Time
 	lastCounts, lastPublications map[string]int
 	retryMore                    bool
 
@@ -62,23 +63,37 @@ func (a *App) ensureHistory() {
 		return
 	}
 	age := s.FetchedAt.Sub(p.checked)
-	if p.checked.IsZero() || s.generation != p.generation || age >= time.Minute ||
-		age >= 10*time.Second && (!maps.Equal(s.Status.Attempts, p.lastCounts) || !maps.Equal(s.Status.Publish, p.lastPublications)) {
+	if p.checked.IsZero() || s.generation != p.generation || age >= time.Minute {
 		a.loadHistory(false)
+	} else if age >= 10*time.Second {
+		if p.err != nil || s.FetchedAt.Sub(p.fullRead) >= time.Minute || !maps.Equal(s.Status.Publish, p.lastPublications) {
+			a.loadHistory(false)
+		} else if !maps.Equal(s.Status.Attempts, p.lastCounts) {
+			// The live journal appends attempts in start order. Only the
+			// newest entries and previously unfinished attempts can change
+			// here. Manual refresh, publication updates and reconnects
+			// always re-read the complete loaded range.
+			a.fetchHistory(false, true)
+		}
 	}
 }
 
-// readHistory refreshes the visible depth in batches supported by the API.
-// Reaching the old cursor preserves earlier pages when newer runs arrive.
-// A missing cursor (e.g. journal rotation) cannot cause an unbounded read.
-func (a *App) readHistory(ctx context.Context, before, stop string, limit int) ([]engine.AttemptView, bool, error) {
+// Refresh through the previous tail using the same page size as the initial
+// load. Combining several pages in one response can exceed the API byte cap.
+// A rotated tail stops at the end of the journal. Reject a cycling cursor.
+func (a *App) readHistory(ctx context.Context, before, stop string, endKnown bool) ([]engine.AttemptView, bool, error) {
 	var rows []engine.AttemptView
 	seen := map[string]bool{before: true}
-	for len(rows) < limit {
-		size := min(1000, limit-len(rows))
-		page, err := a.client.Attempts(ctx, size, before)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		page, err := a.client.Attempts(ctx, historyPageSize, before)
 		if err != nil {
 			return nil, false, err
+		}
+		if len(page) > historyPageSize {
+			return nil, false, errAttemptCursor
 		}
 		for i, at := range page {
 			if at.ID == "" || seen[at.ID] {
@@ -87,18 +102,21 @@ func (a *App) readHistory(ctx context.Context, before, stop string, limit int) (
 			seen[at.ID] = true
 			rows = append(rows, at)
 			if at.ID == stop {
-				return rows, len(page) < size && i == len(page)-1, nil
+				return rows, i == len(page)-1 && (len(page) < historyPageSize || endKnown), nil
 			}
 		}
-		if len(page) < size {
-			return rows, true, nil
+		if len(page) < historyPageSize || stop == "" {
+			return rows, len(page) < historyPageSize, nil
 		}
 		before = page[len(page)-1].ID
 	}
-	return rows, false, nil
 }
 
 func (a *App) loadHistory(more bool) {
+	a.fetchHistory(more, false)
+}
+
+func (a *App) fetchHistory(more, incremental bool) {
 	p, s := &a.prs.history, a.snap
 	if !s.Online || a.isBusy("history") || more && p.done {
 		return
@@ -106,18 +124,25 @@ func (a *App) loadHistory(more bool) {
 	account := p.account
 	p.pending = s
 	before, stop := "", ""
-	limit := historyPageSize
+	endKnown := p.done
+	var tail []engine.AttemptView
 	if more {
 		before = p.before
 	} else if len(p.attempts) > 0 {
 		stop = p.before
-		limit += len(p.attempts)
+		if incremental {
+			i := len(p.attempts) - 1
+			for i > 0 && p.attempts[i].Outcome != "" {
+				i--
+			}
+			stop, tail = p.attempts[i].ID, p.attempts[i+1:]
+		}
 	}
 	var rows []engine.AttemptView
 	var done bool
 	a.query("history", func(ctx context.Context) error {
 		var err error
-		rows, done, err = a.readHistory(ctx, before, stop, limit)
+		rows, done, err = a.readHistory(ctx, before, stop, endKnown)
 		return err
 	}, func(err error) {
 		if p.pending != s {
@@ -130,10 +155,18 @@ func (a *App) loadHistory(more bool) {
 		p.err, p.retryMore = err, more
 		if !more {
 			p.checked, p.generation = s.FetchedAt, s.generation
-			p.lastCounts, p.lastPublications = s.Status.Attempts, s.Status.Publish
 		}
 		if err != nil {
 			return
+		}
+		if !more {
+			p.lastCounts, p.lastPublications = s.Status.Attempts, s.Status.Publish
+			if !incremental {
+				p.fullRead = s.FetchedAt
+			}
+		}
+		if len(tail) > 0 && len(rows) > 0 && rows[len(rows)-1].ID == stop {
+			rows, done = append(rows, tail...), endKnown
 		}
 		if more {
 			existing := make(map[string]bool, len(p.attempts))
@@ -151,6 +184,7 @@ func (a *App) loadHistory(more bool) {
 }
 
 func (p *historyPage) setAttempts(entries []engine.AttemptView, done bool) {
+	p.revision++
 	p.before, p.done, p.attempts = "", done, entries
 	if len(entries) > 0 {
 		p.before = entries[len(entries)-1].ID
@@ -165,7 +199,7 @@ func (p *historyPage) setAttempts(entries []engine.AttemptView, done bool) {
 		}
 		seen[key.String()] = true
 		// A past attempt is never eligible for a current action.
-		v := engine.PRView{Key: key, Last: at, Head: at.Head, Current: &engine.RunStatus{Latest: at, State: "filtered"}}
+		v := engine.PRView{Key: key, Last: at, Head: at.Head, AttemptsRevision: p.revision, Current: &engine.RunStatus{Latest: at, State: "filtered"}}
 		switch at.Outcome {
 		case state.OutcomeSucceeded:
 			v.Current.State = "done"
