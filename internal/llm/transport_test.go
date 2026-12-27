@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/klarkxy/margo/internal/store"
@@ -492,6 +493,14 @@ func TestRedirectPolicyAndCertErrorsAreNotTransportErrors(t *testing.T) {
 	if errors.As(certErr, &te) {
 		t.Fatalf("x509 cert error wrapped in TransportError: %v", certErr)
 	}
+	for _, err := range []error{redirectErr, certErr} {
+		if !errors.As(err, new(*RequestError)) || IsTransientError(err) || IsFailoverEligibleError(err) {
+			t.Errorf("wrong permanent request failure: %T %v", err, err)
+		}
+	}
+	if !errors.Is(redirectErr, errRedirectBlocked) {
+		t.Fatal("lost redirect policy cause")
+	}
 }
 
 func TestMagpieDialAndProbeErrorsAreTransportErrors(t *testing.T) {
@@ -518,5 +527,105 @@ func TestMagpieDialAndProbeErrorsAreTransportErrors(t *testing.T) {
 	_, listErr := ListMagpieModels(context.Background(), Provider{Name: "magpie", BaseURL: "http://" + addr})
 	if !errors.As(listErr, &te) {
 		t.Fatalf("ListMagpieModels dial error = %T (%v), want TransportError", listErr, listErr)
+	}
+}
+
+func TestMagpieCatalogRejectsUnverifiedGatewayWithoutRetry(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusForbidden, http.StatusTooManyRequests} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.URL.Path != "/api/hello" || r.Header.Get("Authorization") != "" {
+					t.Error("unverified catalog request")
+				}
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `{"name":"magpie","instance_id":"other","error":"insufficient_quota"}`)
+			}))
+			defer srv.Close()
+			_, err := ListMagpieModels(t.Context(), Provider{Name: "magpie", BaseURL: srv.URL, InstanceID: "expected", APIKey: "test-key"})
+			if err == nil || requests.Load() != 1 || strings.Contains(err.Error(), "insufficient_quota") {
+				t.Fatalf("requests=%d, err=%v", requests.Load(), err)
+			}
+			if status == http.StatusOK {
+				if !errors.As(err, new(*MagpieIdentityError)) || IsTransientError(err) || IsFailoverEligibleError(err) {
+					t.Fatalf("untrusted instance: %v", err)
+				}
+				return
+			}
+			var rejection *HTTPError
+			if !errors.As(err, &rejection) || rejection.StatusCode != status || rejection.IsQuotaExhausted() || IsTransientError(err) != (status == http.StatusTooManyRequests) {
+				t.Fatalf("unexpected gateway rejection: %v", err)
+			}
+		})
+	}
+}
+
+func TestMagpieHelloReadFailureClassification(t *testing.T) {
+	reset := &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset")}
+	for _, tc := range []struct {
+		name    string
+		body    string
+		readErr error
+	}{
+		{"reset", `{"name":"magpie","instance_id":"sensitive`, reset},
+		{"short HTTP body", `{"name":"magpie","instance_id":"sensitive`, io.ErrUnexpectedEOF},
+		{"invalid JSON in a complete body", `{"name":"magpie","instance_id":"sensitive`, nil},
+		{"oversize", `{"name":"magpie","instance_id":"` + strings.Repeat("a", 64<<10), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var body io.Reader = strings.NewReader(tc.body)
+				if tc.readErr != nil {
+					body = io.MultiReader(body, iotest.ErrReader(tc.readErr))
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
+			})}
+			err := verifyMagpieIdentity(t.Context(), "http://127.0.0.1", "expected", client)
+			if err == nil || strings.Contains(err.Error(), "sensitive") {
+				t.Fatalf("unsafe result: %v", err)
+			}
+			if tc.readErr == nil {
+				if !errors.As(err, new(*MagpieIdentityError)) || IsTransientError(err) {
+					t.Fatalf("identity error: %T %v", err, err)
+				}
+			} else if !errors.As(err, new(*TransportError)) || !errors.Is(err, tc.readErr) || !IsTransientError(err) {
+				t.Fatalf("lost transport cause: %T %v", err, err)
+			}
+		})
+	}
+}
+
+func TestMagpieCatalogRetriesTruncatedHelloBeforeSendingKey(t *testing.T) {
+	previous := listModelsRetryBackoff
+	listModelsRetryBackoff = 0
+	t.Cleanup(func() { listModelsRetryBackoff = previous })
+	var probes, catalogs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/hello":
+			if r.Header.Get("Authorization") != "" {
+				t.Error("credential sent before verification")
+			}
+			if probes.Add(1) == 1 {
+				w.Header().Set("Content-Length", "200")
+				_, _ = io.WriteString(w, `{"name":"magpie","instance_id":"par`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"name":"magpie","instance_id":"home"}`)
+		case "/v1/models":
+			catalogs.Add(1)
+			if probes.Load() != 2 || r.Header.Get("Authorization") != "Bearer test-key" {
+				t.Error("unexpected catalog request")
+			}
+			_, _ = io.WriteString(w, `{"data":[{"id":"m","tool_call":true}]}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	models, err := ListMagpieModels(t.Context(), Provider{Name: "magpie", BaseURL: srv.URL, InstanceID: "home", APIKey: "test-key"})
+	if err != nil || probes.Load() != 2 || catalogs.Load() != 1 || len(models) != 1 || models[0].ID != "m" {
+		t.Fatalf("probes=%d catalogs=%d models=%v err=%v", probes.Load(), catalogs.Load(), models, err)
 	}
 }

@@ -20,6 +20,8 @@ import (
 
 const acceptInvitationServerTimeout = 20 * time.Second
 
+var errInvitationAccountChanged = errors.New("GitHub account changed; refresh the invitation")
+
 type AcceptInvitationResult struct {
 	Repo    string        `json:"repo"`
 	Refresh *WatchRefresh `json:"refresh,omitempty"`
@@ -112,9 +114,10 @@ func (h *Handler) registerWatch() {
 		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"refresh_id": refresh.RefreshID, "coalesced": refresh.Coalesced, "mode": refresh.Mode, "state": refresh.State})
 	})
-	h.mux.HandleFunc("POST /api/watch/invitations/accept", func(w http.ResponseWriter, r *http.Request) {
+	acceptInvitation := func(w http.ResponseWriter, r *http.Request) {
 		body := decodeWatch[struct {
-			Repo string `json:"repo"`
+			Repo          string `json:"repo"`
+			ExpectedLogin string `json:"expected_login"`
 		}](w, r)
 		if body == nil {
 			return
@@ -122,6 +125,11 @@ func (h *Handler) registerWatch() {
 		repo := strings.TrimSpace(body.Repo)
 		if !store.ValidRepoName(repo) {
 			invalidWatchInput(w, "repo", "invalid_repo", "expected owner/repo")
+			return
+		}
+		expected := strings.TrimSpace(body.ExpectedLogin)
+		if r.URL.Path == acceptInvitationAsPath && expected == "" {
+			invalidWatchInput(w, "expected_login", "missing_login", "a verified GitHub login is required")
 			return
 		}
 		ghClient := h.currentGitHub()
@@ -134,7 +142,37 @@ func (h *Handler) registerWatch() {
 		}
 		acceptCtx, cancel := context.WithTimeout(r.Context(), acceptInvitationServerTimeout)
 		defer cancel()
-		accepted, err := ghClient.AcceptRepositoryInvitation(acceptCtx, repo)
+		var guard func() (func(), error)
+		if expected != "" {
+			// Pin the credential as well as the client: a default account may
+			// rotate its token during the paginated invitation lookup.
+			token := ghClient.CurrentToken()
+			acceptCtx = ghClient.BindWrite(acceptCtx)
+			login, err := ghClient.VerifyIdentity(acceptCtx)
+			if err != nil {
+				writeAcceptInvitationError(w, err)
+				return
+			}
+			current := func() bool { return h.currentGitHub() == ghClient && ghClient.CurrentToken() == token }
+			if !current() || !strings.EqualFold(login, expected) {
+				writeAcceptInvitationError(w, errInvitationAccountChanged)
+				return
+			}
+			// Serialize only the final check and PATCH with account changes.
+			guard = func() (func(), error) {
+				h.authOpMu.Lock()
+				if err := acceptCtx.Err(); err != nil {
+					h.authOpMu.Unlock()
+					return nil, err
+				}
+				if !current() {
+					h.authOpMu.Unlock()
+					return nil, errInvitationAccountChanged
+				}
+				return h.authOpMu.Unlock, nil
+			}
+		}
+		accepted, err := ghClient.AcceptRepositoryInvitationGuarded(acceptCtx, repo, guard)
 		if err != nil {
 			writeAcceptInvitationError(w, err)
 			return
@@ -146,11 +184,17 @@ func (h *Handler) registerWatch() {
 			}
 		}
 		writeJSON(w, http.StatusOK, out)
-	})
+	}
+	h.mux.HandleFunc("POST /api/watch/invitations/accept", acceptInvitation)
+	h.mux.HandleFunc("POST "+acceptInvitationAsPath, acceptInvitation)
 }
 
 func writeAcceptInvitationError(w http.ResponseWriter, err error) {
 	msg := llm.SanitizeErrorText(err.Error())
+	if errors.Is(err, errInvitationAccountChanged) {
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "account_changed", "error": msg})
+		return
+	}
 	if errors.Is(err, gh.ErrInvitationNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"code": "invitation_not_found", "error": msg})
 		return

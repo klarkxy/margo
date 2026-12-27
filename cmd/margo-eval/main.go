@@ -465,7 +465,7 @@ func buildReport(evalCase Case, model, effort, plan string, duration time.Durati
 	}
 	report.Agents = result.Agents
 	if result.Assessment != nil && report.hasPlanner() {
-		report.Verdict = result.Assessment.Verdict
+		report.Verdict = result.Coverage.ReportAssessment(result.Assessment).Verdict
 	}
 	assigned := make([]bool, len(result.Findings))
 	for _, expected := range evalCase.Expected {

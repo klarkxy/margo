@@ -354,6 +354,9 @@ func (a *App) publish(s *Snapshot) {
 			next = &copy
 		}
 		previousAccount := a.identity()
+		if next.generation != a.snap.generation {
+			a.invalidateTargets()
+		}
 		// A hidden frame may have coalesced the switch and a subsequent
 		// verification of the same login with different credentials.
 		changedCredentials := !strings.EqualFold(a.snap.Config.ActiveGitHubUser, next.Config.ActiveGitHubUser)
@@ -367,6 +370,7 @@ func (a *App) publish(s *Snapshot) {
 		a.cfg.sync(next)
 		a.recoverModelList()
 		if login := a.identity(); previousAccount != login || changedCredentials {
+			a.invalidateTargets()
 			a.prs.history = historyPage{account: login}
 			a.prs.dialog = reviewDialog{}
 			a.prs.batch = batchView{}

@@ -13,12 +13,13 @@ import (
 // RunStatus describes the current decision independently of paged history.
 // Attempts includes durable preflight failures and a matching live execution.
 type RunStatus struct {
-	State       string       `json:"state"`
-	Attempts    int          `json:"attempts"`
-	LastFailure *AttemptView `json:"last_failure,omitempty"`
-	Latest      *AttemptView `json:"latest,omitempty"`
-	NextAt      time.Time    `json:"next_at,omitempty,omitzero"`
-	Reason      string       `json:"reason,omitempty"`
+	RetryEligible *bool        `json:"retry_eligible,omitempty"` // Only set for a failed run.
+	State         string       `json:"state"`
+	Attempts      int          `json:"attempts"`
+	LastFailure   *AttemptView `json:"last_failure,omitempty"`
+	Latest        *AttemptView `json:"latest,omitempty"`
+	NextAt        time.Time    `json:"next_at,omitempty,omitzero"`
+	Reason        string       `json:"reason,omitempty"`
 }
 
 type runKey struct {

@@ -53,6 +53,54 @@ func TestBatchRetryPacesPendingPreflights(t *testing.T) {
 	}
 }
 
+func TestBatchPreflightExemptionEndsWithCompletionDispatch(t *testing.T) {
+	q := newPrepareQueue(t, nil, false)
+	q.online.Store(true)
+	e := q.engine
+	k := state.NewPRKey("o", "delayed", 1)
+	var done <-chan struct{}
+	if err := e.call(q.ctx, func() error {
+		now := q.clock.Now()
+		e.indexPreflightFailure(e.pr(k), state.AttemptEvent{ID: "failed", At: now, PR: k.String(), Head: "abc", Outcome: state.OutcomeFailed, Trigger: "manual"})
+		if err := e.book.SetRequest(k, state.Request{ID: "retry", Via: "batch_retry", RequestedAt: now, Head: "abc", BatchAttemptID: "failed", BatchAccount: "me"}); err != nil {
+			return err
+		}
+		e.decideAndDispatch(nil)
+		if e.pr(k).detail == nil {
+			return fmt.Errorf("missing batch preflight")
+		}
+		done = e.pr(k).detail.done
+		// A write in this repo wins the slot before the detail read returns.
+		e.replies.writing = map[string]bool{k.FullName(): true}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("detail completion timed out")
+	}
+	if err := e.call(q.ctx, func() error {
+		pr := e.pr(k)
+		if pr.preflight == nil {
+			return fmt.Errorf("missing cached detail")
+		}
+		delete(e.replies.writing, k.FullName())
+		e.decideAndDispatch([]state.PRKey{k})
+		if pr.running != nil {
+			return fmt.Errorf("delayed review bypassed batch pacing")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	q.advance(batchStartInterval)
+	if a := q.awaitStarted(); a.PR != k || a.Trigger != policy.TriggerBatchRetry {
+		t.Fatalf("wrong review: %+v", a)
+	}
+}
+
 func TestBatchRetryDiscardsChangedHeadBeforeStart(t *testing.T) {
 	q := newPrepareQueue(t, nil, false)
 	e := q.engine

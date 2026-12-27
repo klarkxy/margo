@@ -141,8 +141,14 @@ func (f *fakeClient) RequestReview(_ context.Context, pr string, _ state.ReviewP
 	return key, "req-1", err
 }
 
-func (f *fakeClient) CancelReview(_ context.Context, pr string) error {
-	f.record("cancel " + pr)
+func (f *fakeClient) RetryReview(_ context.Context, pr string, _ state.ReviewParams, target engine.ReviewTarget) (state.PRKey, string, error) {
+	f.record("retry " + pr + " " + target.AttemptID + " " + target.Head + " " + target.Account)
+	key, err := state.ParsePRKey(pr)
+	return key, "retry-1", err
+}
+
+func (f *fakeClient) CancelReviewTarget(_ context.Context, pr string, target engine.ReviewTarget) error {
+	f.record("cancel " + pr + " " + target.RequestID + " " + target.AttemptID + " " + target.Head)
 	return nil
 }
 
@@ -180,7 +186,17 @@ func (f *fakeClient) PostDraftAs(_ context.Context, id string, _ []string, login
 	return runner.PostResult{ReviewID: 1, HTMLURL: "https://github.com/o/r/pull/1#review"}, nil
 }
 
-func (f *fakeClient) ReconcileDraft(_ context.Context, id, _ string) (runner.PostResult, error) {
+func (f *fakeClient) PostDraftConfirmed(ctx context.Context, id string, drop []string, login, head, digest string) (runner.PostResult, error) {
+	f.record("confirmed " + digest)
+	return f.PostDraftAs(ctx, id, drop, login, head)
+}
+
+func (f *fakeClient) TakeOverDraft(_ context.Context, id, head, login string) error {
+	f.record("takeover " + id)
+	return nil
+}
+
+func (f *fakeClient) ReconcileDraftAs(_ context.Context, id, _, _ string) (runner.PostResult, error) {
 	f.record("reconcile " + id)
 	return runner.PostResult{Reconciled: true}, nil
 }
@@ -204,8 +220,8 @@ func (f *fakeClient) RefreshWatch(context.Context) (api.WatchRefresh, error) {
 	return api.WatchRefresh{RefreshID: "r1", State: "running"}, nil
 }
 
-func (f *fakeClient) AcceptRepoInvitation(_ context.Context, repo string) (api.AcceptInvitationResult, error) {
-	f.record("accept " + repo)
+func (f *fakeClient) AcceptRepoInvitationAs(_ context.Context, repo, login string) (api.AcceptInvitationResult, error) {
+	f.record("accept " + repo + " " + login)
 	return api.AcceptInvitationResult{Repo: repo}, nil
 }
 
@@ -345,8 +361,8 @@ func sampleClient() *fakeClient {
 	}
 	poll := ago(40 * time.Second)
 	f.status = api.Status{
-		Workbench: true,
-		Version:   "v0.9.0", APIVersion: 3, Language: "zh-CN", Readiness: api.DaemonReady,
+		Workbench: true, TargetedActions: true,
+		Version: "v0.9.0", APIVersion: 3, Language: "zh-CN", Readiness: api.DaemonReady,
 		InventoryVersion: "inv-1", Concurrency: 10, Running: 2,
 		Health: &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &poll},
 	}
@@ -454,9 +470,9 @@ func sampleClient() *fakeClient {
 		},
 	}
 	f.full["draft-dorothy-7"] = store.Draft{ID: "draft-dorothy-7", Owner: "klarkxy", Repo: "dorothy", Number: 7, HeadSHA: p3.Head, Title: p3.Title, Status: store.DraftOpen, Assessment: &finding.Assessment{Verdict: "changes_requested", Summary: "流式回复的重试路径需要处理连接中断。"}, Findings: []finding.Finding{
-		{ID: "c1", Path: "internal/stream/flush.go", StartLine: 120, Severity: finding.SeverityCritical, Title: "连接关闭后仍然写入响应", Scenario: "连接中断时，写入循环没有退出。", Fix: "监听请求上下文的取消事件。"},
-		{ID: "e1", Path: "internal/stream/session.go", StartLine: 54, Severity: finding.SeverityError, Title: "重试后消息重复发送"},
-		{ID: "w1", Path: "cmd/server/main.go", StartLine: 22, Severity: finding.SeverityWarning, Title: "响应超时未配置"},
+		{ID: "c1", Kind: finding.KindBug, Path: "internal/stream/flush.go", StartLine: 120, Severity: finding.SeverityCritical, Title: "连接关闭后仍然写入响应", Scenario: "连接中断时，写入循环没有退出。", Fix: "监听请求上下文的取消事件。"},
+		{ID: "e1", Kind: finding.KindBug, Path: "internal/stream/session.go", StartLine: 54, Severity: finding.SeverityError, Title: "重试后消息重复发送"},
+		{ID: "w1", Kind: finding.KindBug, Path: "cmd/server/main.go", StartLine: 22, Severity: finding.SeverityWarning, Title: "响应超时未配置"},
 	}}
 	for j, v := range []int{10, 9, 8, 22, 31, 12, 23, 27, 19, 42, 26, 46, 35, 52, 33, 40, 38, 50, 35, 45, 29, 38, 33, 24} {
 		f.metrics.Trend = append(f.metrics.Trend, api.MetricBucket{Start: ago(time.Duration(23-j) * time.Hour).Truncate(time.Hour), Reviews: v/2 + j%9, Tokens: int64(v) * 7_000_000})

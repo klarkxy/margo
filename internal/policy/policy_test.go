@@ -1020,6 +1020,39 @@ func TestDecideClearsFreshAfterFirstAttemptAndClassifiesIncompleteError(t *testi
 	}
 }
 
+func TestFreshSurvivesOnlyPreflightFailures(t *testing.T) {
+	in := baseInput()
+	in.Request = &state.Request{ID: "fresh", Params: state.ReviewParams{Fresh: true}}
+	for i := range 2 {
+		in.Attempts = append(in.Attempts, AttemptSummary{
+			Trigger: TriggerManual, RequestID: in.Request.ID, Head: in.Pull.HeadSHA, Retry: i,
+			Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient, FinishedAt: in.Now,
+			PreflightOnly: true,
+		})
+		in.Now = in.Now.Add(Backoff(i + 1))
+	}
+	if d := Decide(in); d.Action != ActionRun || d.Retry != 2 || !d.Params.Fresh {
+		t.Fatalf("preflight consumed fresh request: %+v", d)
+	}
+	// A handoff after two failed preflights still precedes the first save.
+	handoff := AttemptSummary{Trigger: TriggerManual, RequestID: in.Request.ID, Retry: 2,
+		Outcome: state.OutcomeInterrupted, ErrorClass: ErrClassHandoff, FreshPending: true}
+	in.Attempts = append(in.Attempts, handoff)
+	if d := Decide(in); d.Action != ActionRun || !d.Params.Fresh {
+		t.Fatalf("handoff lost pending fresh request: %+v", d)
+	}
+	in.Attempts[2].FreshPending = false
+	if d := Decide(in); d.Action != ActionRun || d.Params.Fresh {
+		t.Fatalf("handoff discarded saved progress: %+v", d)
+	}
+	in.Attempts = in.Attempts[:2]
+	// A later preflight failure must not discard an earlier review's checkpoint.
+	in.Attempts[0].PreflightOnly = false
+	if d := Decide(in); d.Action != ActionRun || d.Retry != 2 || d.Params.Fresh {
+		t.Fatalf("preflight reset review progress: %+v", d)
+	}
+}
+
 func TestFreshHandoffRequiresMatchingUnusedRequest(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

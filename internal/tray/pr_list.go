@@ -196,6 +196,10 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 		return a.T("pr.historical")
 	}
 	if it.Attention == attnFailed {
+		if current := it.View.Current; current != nil && current.State == "failed" && current.LastFailure != nil &&
+			current.Attempts == 0 && (current.RetryEligible == nil || !*current.RetryEligible) {
+			return a.T("target.unowned")
+		}
 		if text := a.failureText(it.failureAttempt()); text != "" {
 			return text
 		}
@@ -213,7 +217,7 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 		return a.stage(it.View.Running.Stage)
 	}
 	if it.Kind == kindDone && it.Draft != nil && it.Draft.Status == store.DraftPosted {
-		return a.T("pr.posted")
+		return a.postedLabel(it.Draft)
 	}
 	r := it.Reason
 	if r == "" {

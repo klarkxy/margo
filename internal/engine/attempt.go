@@ -55,6 +55,15 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	}
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
+		attempt.cliRetry = req.Via == ViaCLIRetry
+		if req.RetryAccount != "" {
+			// Capture before rechecking the watcher. A client swap can occur
+			// independently of the actor, even before the executor starts.
+			attempt.retryBinding = e.readClient().PinReads(req.RetryAccount)
+			if !strings.EqualFold(req.RetryAccount, e.retryLogin()) {
+				return false
+			}
+		}
 	}
 	// An unpinned manual request follows the PR, but an individual attempt
 	// must never produce a draft on a different head than its start event.
@@ -110,7 +119,8 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	} else {
 		attemptCtx, cancel = context.WithCancel(context.Background())
 	}
-	if attempt.Trigger == policy.TriggerManual && attempt.RequestID != "" && attempt.Params.Fresh && attempt.Retry == 0 {
+	// A first review can have a nonzero retry after failed preflights.
+	if attempt.Trigger == policy.TriggerManual && attempt.RequestID != "" && attempt.Params.Fresh {
 		attemptCtx = review.TrackFreshCheckpoint(attemptCtx)
 	}
 	ra := &runningAttempt{
@@ -262,6 +272,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		errClass = policy.ErrClassUnverified
 	}
 	head := ra.attempt.Head
+	// An unpinned attempt may have observed a push between scheduling and
+	// execution. Attribute the durable result to the revision actually read.
+	if ra.target == nil && outcome == state.OutcomeSucceeded {
+		switch {
+		case result.Draft != nil && result.Draft.HeadSHA != "":
+			head = result.Draft.HeadSHA
+		case result.SkippedNoOp && result.Pull != nil && result.Pull.Number == key.Number && result.Pull.HeadSHA != "":
+			head = result.Pull.HeadSHA
+		}
+	}
 	if head == "" && result.Draft != nil {
 		head = result.Draft.HeadSHA
 	}
@@ -313,9 +333,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			unread = nil
 			consumed = nil
 		}
-		// Persist the hold with the draft finish so a crash before the publication
-		// journal entry cannot strand a completed watch review.
-		if !suppressPost && !draftCoverageFailed(&draft) && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
+		// The book retains this hold atomically with the draft only if the
+		// bound requests can complete it. Mirror that decision after saving.
+		if !suppressPost && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
 		checked.closedRequests = result.closedRequests
@@ -339,9 +359,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		} else {
 			draftID = draft.ID
 			ev.DraftID = draftID
-			if len(draft.PendingRechecks) == 0 {
+			result.Draft = &draft
+			if !draft.CanWaitForRechecks() {
 				ev.Publish = nil
-			} else {
+			}
+			if len(draft.PendingRechecks) > 0 {
 				pr.rechecks = e.pendingRechecks(key)
 			}
 		}
@@ -353,7 +375,15 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		errText = "could not save attempt completion; restart the service to recover"
 		e.recoveryFailed = true
 	} else if draftID != "" || (ra.target != nil && outcome == state.OutcomeSucceeded) {
-		if err := e.book.AcknowledgeAttemptFinish(key, id); err != nil {
+		// Publish the cutoff before acknowledging the replayable handoff.
+		var markerErr error
+		if ra.target == nil && outcome == state.OutcomeSucceeded {
+			markerErr = e.finishDraftCheckpoint(key, ev)
+		}
+		if markerErr != nil {
+			e.logf("record checkpoint finish %s: %v", id, markerErr)
+			e.recoveryFailed = true
+		} else if err := e.book.AcknowledgeAttemptFinish(key, id); err != nil {
 			e.logf("acknowledge finish %s: %v", id, err)
 		}
 	}
@@ -368,7 +398,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	switch outcome {
 	case state.OutcomeSucceeded:
 		failures = result.endpointLimits
-		if failures[endpoint] == nil && (result.Draft == nil || !result.Draft.IsIncomplete()) {
+		if failures[endpoint] == nil && (result.Draft == nil || !result.Draft.HasReviewFailures()) {
 			e.breakers.Record(endpoint, "", now)
 		}
 	case state.OutcomeFailed, state.OutcomeTimedOut:
@@ -469,7 +499,22 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	} else if errClass == policy.ErrClassUnverified && (current || (ra.version.requested && ra.version.requestID == e.pullVersion(key).requestID)) {
 		pr.requireVerification("execution_unverified")
 	} else if current && result.Pull != nil && result.Pull.Number == key.Number && result.Pull.State == "open" && result.Pull.HeadSHA != "" {
-		e.observeOpenPull(key, *result.Pull, now)
+		// Preparation fetched this pull before the model ran. A different
+		// process may already have observed and checkpointed a newer push.
+		e.updateOpenPull(key, *result.Pull, now)
+	}
+	// The original observation may have skipped this worker's leased key.
+	// Only revisit its revision. Replaying a stale observation with a new
+	// cutoff could delete a newer head already saved by another process.
+	if scheduled := ra.attempt.Head; scheduled != "" && pr.obs != nil && (pr.obs.State == "closed" ||
+		(pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, scheduled))) {
+		cutoff := ra.obsoleteAt
+		if cutoff.IsZero() {
+			// Preparation may have fetched another revision before the
+			// model ran. Its response is not a fresh observation at exit.
+			cutoff = ra.startedAt
+		}
+		_ = e.queueCheckpointCleanup(key, "", scheduled, false, cutoff)
 	}
 	if !e.shutdown && e.cleaningLogs.CompareAndSwap(false, true) {
 		logSettings := e.settings.Logs
@@ -484,6 +529,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if outcome == state.OutcomeSucceeded && result.SkippedNoOp && draftID == "" {
 		if err := e.book.RecordCoveredHead(key, head); err != nil {
 			e.logf("record covered head %s: %v", key, err)
+		} else if head != "" {
+			if err := e.queueCheckpointCleanup(key, "", head, true, ev.At); err != nil {
+				e.logf("record checkpoint finish %s: %v", id, err)
+			}
 		}
 		e.recordPublication(pr, id, "", state.Publication{
 			Status:   "skipped",
@@ -499,15 +548,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 				why = ReasonHeadChanged
 			}
 			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: why})
-		case draftCoverageFailed(result.Draft):
-			if ok {
-				e.recordPublication(pr, id, draftID, state.Publication{
-					Status:   "skipped",
-					Warnings: []string{incompleteAutoPostWarning(draftID)},
-				})
-			}
 		case ev.Publish != nil:
 			e.queueDeferred(pr, id, draftID, head, ra.attempt.Trigger, *ev.Publish)
+		case result.Draft != nil && result.Draft.BlocksAutoPost():
+			if ok || deferrableAutoPostReason(reason) {
+				e.recordPublication(pr, id, draftID, incompletePublication(draftID, len(result.Draft.PendingRechecks) > 0))
+			}
 		case !ok:
 			// A hold that can clear later keeps the draft queued for a retry.
 			if deferrableAutoPostReason(reason) {
@@ -563,11 +609,14 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 		}
 		if _, waiting := e.deferred[attemptID]; !waiting {
 			e.deferAutoPost(pr, attemptID, draftID, head, trigger, "github_read_"+status.Reason)
+		} else {
+			e.updateDeferredHold(pr, attemptID, "github_read_"+status.Reason, status.Until)
 		}
 		return
 	}
 	delete(e.deferred, attemptID)
 	pr.publishing = true
+	e.draftMetaRev.Add(1) // withdrawal is no longer possible before the publisher claims the draft
 	pr.dirty = true
 	version := e.pullVersion(key)
 	e.inFlightPubs++
@@ -618,6 +667,7 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 			}
 			if p, ok := e.prs[key]; ok {
 				p.publishing = false
+				e.draftMetaRev.Add(1)
 				p.dirty = true
 			}
 			switch {

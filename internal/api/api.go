@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -46,8 +48,7 @@ type metricsCacheState struct {
 	version      uint64
 	doctorHash   [32]byte
 	doctorExists bool
-	etag         string
-	metrics      Metrics
+	response     metricsResponse
 }
 
 type RepoInfo interface {
@@ -101,9 +102,13 @@ type Handler struct {
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
+	_ = encodeJSON(w, value)
+}
+
+func encodeJSON(w io.Writer, value any) error {
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
-	_ = enc.Encode(value)
+	return enc.Encode(value)
 }
 
 func checkETagMatch(w http.ResponseWriter, r *http.Request, etag string) bool {
@@ -134,11 +139,12 @@ func writePostResult(w http.ResponseWriter, result runner.PostResult, err error)
 
 type draftResponse struct {
 	store.Draft
-	Posting bool `json:"posting"`
+	Posting          bool     `json:"posting"`
+	PreviouslyPosted []string `json:"previously_posted,omitempty"`
 }
 
 func draftForAPI(draft store.Draft) draftResponse {
-	return draftResponse{Draft: draft, Posting: draft.Posting}
+	return draftResponse{Draft: draft.ForReport(), Posting: draft.Posting, PreviouslyPosted: draft.PreviouslyPosted}
 }
 
 // inlineMinSeverityForPreview resolves the live threshold for an open draft.
@@ -158,8 +164,10 @@ func inlineMinSeverityForPreview(draft *store.Draft, cfg func() (store.Config, e
 }
 
 func (d draftResponse) toDraft() store.Draft {
-	draft := d.Draft
+	// Clients may be reading drafts from a service predating this guard.
+	draft := d.Draft.ForReport()
 	draft.Posting = d.Posting
+	draft.PreviouslyPosted = d.PreviouslyPosted
 	return draft
 }
 
@@ -212,22 +220,28 @@ func readDoctorRaw() ([]byte, bool, store.DoctorState, error) {
 	return raw, true, doc, nil
 }
 
-func cloneMetrics(m Metrics) Metrics {
-	out := m
-	if m.RangeSince != nil {
-		s := *m.RangeSince
-		out.RangeSince = &s
+// Discovery and worker availability can advance the snapshot without
+// changing metrics. Validate the exact bytes served on misses and hits.
+type metricsResponse struct {
+	etag string
+	body []byte
+}
+
+func newMetricsResponse(m Metrics) (metricsResponse, error) {
+	var buf bytes.Buffer
+	if err := encodeJSON(&buf, m); err != nil {
+		return metricsResponse{}, err
 	}
-	if m.RangeUntil != nil {
-		u := *m.RangeUntil
-		out.RangeUntil = &u
+	body := buf.Bytes()
+	return metricsResponse{etag: fmt.Sprintf(`"m-%x"`, sha256.Sum256(body)), body: body}, nil
+}
+
+func (resp metricsResponse) write(w http.ResponseWriter, r *http.Request) {
+	if checkETagMatch(w, r, resp.etag) {
+		return
 	}
-	out.Trend = slices.Clone(m.Trend)
-	out.ByModel = append([]ModelMetrics(nil), m.ByModel...)
-	out.ByRepo = append([]RepoMetrics(nil), m.ByRepo...)
-	out.Recent = append([]RunMetric(nil), m.Recent...)
-	out.Doctor = append([]store.DoctorResult(nil), m.Doctor...)
-	return out
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(resp.body)
 }
 
 type ConfigFile struct {
@@ -418,6 +432,7 @@ func NewServer(b Backend) *Handler {
 		status := Status{
 			HandoffID:        h.handoff.id,
 			Workbench:        true,
+			TargetedActions:  true,
 			InventoryVersion: snap.Watch.InventoryVersion,
 			SnapshotVersion:  snap.Version,
 			Version:          buildVersion,
@@ -591,20 +606,25 @@ func NewServer(b Backend) *Handler {
 		writeJSON(w, 200, map[string]any{"attempts": eng.PRAttempts(key, before, limit)})
 	})
 
-	h.mux.HandleFunc("POST /api/reviews", func(w http.ResponseWriter, r *http.Request) {
+	requestReview := func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			PR        string `json:"pr"`
-			Model     string `json:"model"`
-			Effort    string `json:"effort"`
-			Plan      string `json:"plan"`
-			Timeout   string `json:"timeout"`
-			Full      bool   `json:"full"`
-			Fresh     bool   `json:"fresh"`
-			Intensity string `json:"intensity"`
-			FSBackend string `json:"fs_backend"`
-			Via       string `json:"via"`
+			Target    *engine.ReviewTarget `json:"target"`
+			PR        string               `json:"pr"`
+			Model     string               `json:"model"`
+			Effort    string               `json:"effort"`
+			Plan      string               `json:"plan"`
+			Timeout   string               `json:"timeout"`
+			Full      bool                 `json:"full"`
+			Fresh     bool                 `json:"fresh"`
+			Intensity string               `json:"intensity"`
+			FSBackend string               `json:"fs_backend"`
+			Via       string               `json:"via"`
 		}
 		if !decode(w, r, &body) {
+			return
+		}
+		if (r.URL.Path == retryReviewPath) != (body.Target != nil) {
+			writeError(w, fmt.Errorf("%w: retry requires a review target", runner.ErrUsage))
 			return
 		}
 		if body.FSBackend == "layerfs-strict" {
@@ -654,7 +674,7 @@ func NewServer(b Backend) *Handler {
 				break
 			}
 		}
-		if knownClosed {
+		if knownClosed && body.Target == nil {
 			if cur := h.currentGitHub(); cur != nil {
 				prCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 				err := eng.RecheckClosed(prCtx, key, cur)
@@ -666,17 +686,25 @@ func NewServer(b Backend) *Handler {
 			}
 		}
 		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, FSBackend: body.FSBackend}
-		id, err := eng.Request(r.Context(), key, params, via)
+		var id string
+		if body.Target != nil {
+			id, err = eng.RetryFailed(r.Context(), key, params, *body.Target)
+		} else {
+			id, err = eng.Request(r.Context(), key, params, via)
+		}
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		writeJSON(w, 200, map[string]any{"pr": key.String(), "attempt_id": id})
-	})
+	}
+	h.mux.HandleFunc("POST /api/reviews", requestReview)
+	h.mux.HandleFunc("POST "+retryReviewPath, requestReview)
 
-	h.mux.HandleFunc("POST /api/reviews/cancel", func(w http.ResponseWriter, r *http.Request) {
+	cancelReview := func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			PR string `json:"pr"`
+			PR     string               `json:"pr"`
+			Target *engine.ReviewTarget `json:"target"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -686,12 +714,24 @@ func NewServer(b Backend) *Handler {
 			writeError(w, fmt.Errorf("%w: %v", runner.ErrUsage, err))
 			return
 		}
-		if err := eng.Cancel(r.Context(), state.NewPRKey(owner, repo, number)); err != nil {
+		key := state.NewPRKey(owner, repo, number)
+		if (r.URL.Path == cancelTargetPath) != (body.Target != nil) {
+			writeError(w, fmt.Errorf("%w: cancellation requires a review target", runner.ErrUsage))
+			return
+		}
+		if body.Target != nil {
+			err = eng.CancelTarget(r.Context(), key, *body.Target)
+		} else {
+			err = eng.Cancel(r.Context(), key)
+		}
+		if err != nil {
 			writeError(w, err)
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
-	})
+	}
+	h.mux.HandleFunc("POST /api/reviews/cancel", cancelReview)
+	h.mux.HandleFunc("POST "+cancelTargetPath, cancelReview)
 
 	h.mux.HandleFunc("GET /api/attempts", func(w http.ResponseWriter, r *http.Request) {
 		limit := 200
@@ -782,6 +822,7 @@ func NewServer(b Backend) *Handler {
 			}
 			byDraft := eng.AttemptsByDraftIDs(r.Context(), ids)
 			for i := range summaries {
+				summaries[i].TakeoverSupported = true
 				a, ok := byDraft[summaries[i].ID]
 				if !ok {
 					continue
@@ -790,6 +831,8 @@ func NewServer(b Backend) *Handler {
 				if a.Publish != nil {
 					summaries[i].PublishStatus = a.Publish.Status
 					summaries[i].PublishReason = a.Publish.Reason
+					summaries[i].PublishRetryAt = a.Publish.RetryAt
+					summaries[i].CanTakeOver = a.CanTakeOver && !summaries[i].Posting && !summaries[i].HasPublishIntent && summaries[i].Status == store.DraftOpen
 					summaries[i].PublishError = a.Publish.Error
 					summaries[i].PublishWarnings = slices.Clone(a.Publish.Warnings)
 				}
@@ -843,11 +886,12 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
-		preview, err := runner.PreviewDraft(book, draft, drop)
+		preview, previouslyPosted, err := runner.PreviewDraftDetails(book, draft, drop)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
+		draft.PreviouslyPosted = previouslyPosted
 		writeJSON(w, 200, map[string]any{"draft": draftForAPI(draft), "preview": preview})
 	})
 
@@ -870,7 +914,7 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
-		review, err := runner.PreviewDraftReview(book, draft, drop)
+		review, err := runner.PreviewReviewPlan(book, draft, drop)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -879,15 +923,33 @@ func NewServer(b Backend) *Handler {
 		if comments == nil {
 			comments = []gh.ReviewComment{}
 		}
-		writeJSON(w, 200, map[string]any{"owner": draft.Owner, "repo": draft.Repo, "number": draft.Number, "head_sha": review.CommitID, "body": review.Body, "comments": comments})
+		digest := reviewDigest(draft, review)
+		if digest == "" {
+			writeError(w, errors.New("could not fingerprint review"))
+			return
+		}
+		out := DraftReview{
+			Owner: draft.Owner, Repo: draft.Repo, Number: draft.Number, HeadSHA: review.CommitID,
+			Body: review.Body, Comments: comments, Digest: digest,
+			BodyTruncated: review.UntruncatedBody != "", ResolutionReplies: len(review.ResolutionCommentIDs),
+			Rechecks: draft.ReviewRechecks(), PendingRechecks: len(draft.PendingRechecks), PendingRecheckIDs: append([]string{}, draft.PendingRechecks...),
+			Incomplete: draft.IsIncomplete() || draft.Coverage.IsIncomplete(),
+		}
+		if draft.Posted != nil && draft.Posted.Partial {
+			out.Partial = true
+			out.PlannedVerdict = draft.Posted.Verdict
+		}
+		writeJSON(w, 200, out)
 	})
 
+	h.mux.HandleFunc("POST /api/drafts/{id}/manual", h.takeOverDraft)
 	h.mux.HandleFunc("POST /api/drafts/{id}/post", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Drop          []string
-			Confirm       bool
-			ExpectedLogin string `json:"expected_login"`
-			ExpectedHead  string `json:"expected_head"`
+			Drop           []string
+			Confirm        bool
+			ExpectedLogin  string `json:"expected_login"`
+			ExpectedHead   string `json:"expected_head"`
+			ExpectedReview string `json:"expected_review"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -903,22 +965,19 @@ func NewServer(b Backend) *Handler {
 		}
 		draftID := r.PathValue("id")
 		d := deps(config)
-		if body.ExpectedLogin != "" || body.ExpectedHead != "" {
+		if body.ExpectedLogin != "" || body.ExpectedHead != "" || body.ExpectedReview != "" {
 			// Bind the confirmation to this exact client, even if a new default
 			// GitHub account is selected between the preview and the click.
 			if d.GitHub == nil || body.ExpectedLogin == "" || body.ExpectedHead == "" {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "incomplete publication identity"})
 				return
 			}
-			login, err := d.GitHub.VerifyIdentity(r.Context())
-			if err != nil || !strings.EqualFold(login, body.ExpectedLogin) {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": "publication identity changed, preview the draft again"})
+			if !checkPublicationLogin(w, r.Context(), d.GitHub, body.ExpectedLogin) {
 				return
 			}
+			d.ReviewGuard = reviewGuard(body.ExpectedHead, body.ExpectedReview)
 		}
-		result, err := runner.Post(r.Context(), d, draftID, body.Drop, func(draft store.Draft, _ string) bool {
-			return body.ExpectedHead == "" || strings.EqualFold(draft.HeadSHA, body.ExpectedHead)
-		})
+		result, err := runner.Post(r.Context(), d, draftID, body.Drop, func(store.Draft, string) bool { return true })
 		if draft, derr := book.LoadDraft(draftID); derr == nil {
 			docChanged(draft)
 		}
@@ -942,7 +1001,8 @@ func NewServer(b Backend) *Handler {
 
 	h.mux.HandleFunc("POST /api/drafts/{id}/reconcile", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			IntentID string `json:"intent_id"`
+			IntentID      string  `json:"intent_id"`
+			ExpectedLogin *string `json:"expected_login,omitempty"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -953,7 +1013,11 @@ func NewServer(b Backend) *Handler {
 			return
 		}
 		draftID := r.PathValue("id")
-		result, err := runner.Reconcile(r.Context(), deps(config), draftID, body.IntentID)
+		d := deps(config)
+		if body.ExpectedLogin != nil && !checkPublicationLogin(w, r.Context(), d.GitHub, *body.ExpectedLogin) {
+			return
+		}
+		result, err := runner.Reconcile(r.Context(), d, draftID, body.IntentID)
 		if draft, derr := book.LoadDraft(draftID); derr == nil {
 			docChanged(draft)
 		}
@@ -1258,13 +1322,9 @@ func NewServer(b Backend) *Handler {
 		if docErr == nil && rangeName == MetricsRangeAll {
 			h.metricsCache.mu.Lock()
 			if h.metricsCache.valid && h.metricsCache.version == snap.Version && h.metricsCache.doctorExists == docExists && h.metricsCache.doctorHash == docHash {
-				etag := h.metricsCache.etag
-				cached := cloneMetrics(h.metricsCache.metrics)
+				resp := h.metricsCache.response
 				h.metricsCache.mu.Unlock()
-				if checkETagMatch(w, r, etag) {
-					return
-				}
-				writeJSON(w, 200, cached)
+				resp.write(w, r)
 				return
 			}
 			h.metricsCache.mu.Unlock()
@@ -1278,20 +1338,22 @@ func NewServer(b Backend) *Handler {
 		}
 		computed := buildMetricsForWindow(attempts, snap, doc.Results, docErr, rangeName, since, until)
 		if docErr == nil && rangeName == MetricsRangeAll && computed.RunningJobs == 0 {
-			etag := fmt.Sprintf(`"m-%d-%x"`, snap.Version, docHash[:8])
+			resp, err := newMetricsResponse(computed)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
 			h.metricsCache.mu.Lock()
 			if !h.metricsCache.valid || snap.Version >= h.metricsCache.version {
 				h.metricsCache.valid = true
 				h.metricsCache.version = snap.Version
 				h.metricsCache.doctorExists = docExists
 				h.metricsCache.doctorHash = docHash
-				h.metricsCache.etag = etag
-				h.metricsCache.metrics = cloneMetrics(computed)
+				h.metricsCache.response = resp
 			}
 			h.metricsCache.mu.Unlock()
-			if checkETagMatch(w, r, etag) {
-				return
-			}
+			resp.write(w, r)
+			return
 		}
 		writeJSON(w, 200, computed)
 	})

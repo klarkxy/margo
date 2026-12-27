@@ -83,8 +83,9 @@ type RuleFile struct {
 }
 
 type ThreadReply struct {
-	Author string
-	Body   string
+	Author     string
+	Body       string
+	LegacyBody string `json:"-"` // Exact v7 excerpt when normalizing before truncation changes it.
 }
 
 type PriorFinding struct {

@@ -1005,7 +1005,7 @@ func TestDrafts304CacheDoesNotSharePublishIntent(t *testing.T) {
 func TestPublicationErrorsReturnKnownReceipt(t *testing.T) {
 	f := newAPIFixture(t)
 	ctx := context.Background()
-	var posts atomic.Int32
+	var posts, reads atomic.Int32
 	const reviewURL = "https://example.test/review/123"
 	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1018,7 +1018,14 @@ func TestPublicationErrorsReturnKnownReceipt(t *testing.T) {
 			posts.Add(1)
 			fmt.Fprintf(w, `{"id":123,"html_url":%q,"submitted_at":"2026-01-03T03:04:05Z"}`, reviewURL)
 		case "/repos/o/r/pulls/7/reviews/123/comments":
-			http.Error(w, "comments not available", http.StatusServiceUnavailable)
+			if r.Method != http.MethodGet {
+				t.Errorf("unexpected comment request: %s", r.Method)
+			}
+			if reads.Add(1) <= 2 {
+				http.Error(w, "comments not available", http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, `[{"id":456,"pull_request_review_id":123,"body":"<!-- margo {\"id\":\"f1\"} -->"}]`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1036,28 +1043,36 @@ func TestPublicationErrorsReturnKnownReceipt(t *testing.T) {
 	if err := f.harness.Book.SaveDraft(&draft); err != nil {
 		t.Fatal(err)
 	}
+	var intentID string
 	for _, reconcile := range []bool{false, true} {
-		var intentID string
+		var result runner.PostResult
+		var err error
 		if reconcile {
-			loaded, err := f.harness.Book.LoadDraft(draft.ID)
-			if err != nil || loaded.PublishIntent == nil {
-				t.Fatalf("persisted intent: %#v, %v", loaded.PublishIntent, err)
-			}
-			intentID = loaded.PublishIntent.ID
+			result, err = client.ReconcileDraft(ctx, draft.ID, intentID)
+		} else {
+			result, err = client.PostDraft(ctx, draft.ID, nil)
 		}
-		publish := func() (int64, string, []string, error) {
-			if reconcile {
-				result, err := client.ReconcileDraft(ctx, draft.ID, intentID)
-				return result.ReviewID, result.HTMLURL, result.Warnings, err
-			}
-			result, err := client.PostDraft(ctx, draft.ID, nil)
-			return result.ReviewID, result.HTMLURL, result.Warnings, err
-		}
-		id, link, warnings, err := publish()
 		var apiErr *Error
-		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict || id != 123 || link != reviewURL || len(warnings) != 1 {
-			t.Fatalf("reconcile=%v: %d %q %v %v", reconcile, id, link, warnings, err)
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict || result.Reconciled ||
+			result.ReviewID != 123 || result.HTMLURL != reviewURL || len(result.Warnings) != 1 {
+			t.Fatalf("reconcile=%v: %+v %v", reconcile, result, err)
 		}
+		held, err := f.harness.Book.LoadDraft(draft.ID)
+		if err != nil || held.PublishIntent == nil || held.PublishIntent.ID == "" || held.Posted == nil ||
+			held.Posted.PublishID != held.PublishIntent.ID || !held.Posted.ReviewIDsComplete ||
+			(reconcile && held.PublishIntent.ID != intentID) {
+			t.Fatalf("reconcile=%v: lost pending receipt: %+v, %v", reconcile, held.Posted, err)
+		}
+		intentID = held.PublishIntent.ID
+	}
+	// The original intent can finish as soon as the comment is readable.
+	result, err := client.ReconcileDraft(ctx, draft.ID, intentID)
+	if err != nil || !result.Reconciled || result.ReviewID != 123 || result.HTMLURL != reviewURL || len(result.Warnings) != 0 {
+		t.Fatalf("recovered receipt: %+v, %v", result, err)
+	}
+	saved, err := f.harness.Book.LoadDraft(draft.ID)
+	if err != nil || saved.PublishIntent != nil || saved.Posted == nil || saved.Posted.RootCommentIDs["f1"] != 456 {
+		t.Fatalf("comment repair: %+v, %v", saved.Posted, err)
 	}
 	if posts.Load() != 1 {
 		t.Fatalf("review POSTs: %d", posts.Load())

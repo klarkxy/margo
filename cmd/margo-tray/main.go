@@ -135,12 +135,19 @@ func (h *clientHolder) RequestReview(ctx context.Context, pr string, params stat
 	}
 	return c.RequestReview(ctx, pr, params, via)
 }
-func (h *clientHolder) CancelReview(ctx context.Context, pr string) error {
+func (h *clientHolder) RetryReview(ctx context.Context, pr string, params state.ReviewParams, target engine.ReviewTarget) (state.PRKey, string, error) {
+	c, err := h.get()
+	if err != nil {
+		return state.PRKey{}, "", err
+	}
+	return c.RetryReview(ctx, pr, params, target)
+}
+func (h *clientHolder) CancelReviewTarget(ctx context.Context, pr string, target engine.ReviewTarget) error {
 	c, e := h.get()
 	if e != nil {
 		return e
 	}
-	return c.CancelReview(ctx, pr)
+	return c.CancelReviewTarget(ctx, pr, target)
 }
 func (h *clientHolder) Drafts(ctx context.Context) ([]store.DraftSummary, error) {
 	c, e := h.get()
@@ -163,12 +170,28 @@ func (h *clientHolder) PostDraftAs(ctx context.Context, id string, drop []string
 	}
 	return c.PostDraftAs(ctx, id, drop, login, head)
 }
-func (h *clientHolder) ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error) {
+func (h *clientHolder) PostDraftConfirmed(ctx context.Context, id string, drop []string, login, head, digest string) (runner.PostResult, error) {
+	c, err := h.get()
+	if err != nil {
+		return runner.PostResult{}, err
+	}
+	return c.PostDraftConfirmed(ctx, id, drop, login, head, digest)
+}
+
+func (h *clientHolder) TakeOverDraft(ctx context.Context, id, head, login string) error {
+	c, err := h.get()
+	if err != nil {
+		return err
+	}
+	return c.TakeOverDraft(ctx, id, head, login)
+}
+
+func (h *clientHolder) ReconcileDraftAs(ctx context.Context, id, intentID, login string) (runner.PostResult, error) {
 	c, e := h.get()
 	if e != nil {
 		return runner.PostResult{}, e
 	}
-	return c.ReconcileDraft(ctx, id, intentID)
+	return c.ReconcileDraftAs(ctx, id, intentID, login)
 }
 func (h *clientHolder) DiscardDraft(ctx context.Context, id string) error {
 	c, e := h.get()
@@ -205,12 +228,12 @@ func (h *clientHolder) RefreshWatch(ctx context.Context) (api.WatchRefresh, erro
 	}
 	return c.RefreshWatch(ctx)
 }
-func (h *clientHolder) AcceptRepoInvitation(ctx context.Context, repo string) (api.AcceptInvitationResult, error) {
+func (h *clientHolder) AcceptRepoInvitationAs(ctx context.Context, repo, login string) (api.AcceptInvitationResult, error) {
 	c, err := h.get()
 	if err != nil {
 		return api.AcceptInvitationResult{}, err
 	}
-	return c.AcceptRepoInvitation(ctx, repo)
+	return c.AcceptRepoInvitationAs(ctx, repo, login)
 }
 func (h *clientHolder) PreviewWatch(ctx context.Context, cfg store.Config, revision string) (api.WatchPreview, error) {
 	c, err := h.get()

@@ -412,7 +412,7 @@ const expressConcurrency = 1
 
 func isDirectLocalVia(via string) bool {
 	switch strings.ToLower(strings.TrimSpace(via)) {
-	case "cli", "tray", "api", "legacy":
+	case "cli", ViaCLIRetry, "tray", "api", "legacy":
 		return true
 	default:
 		return false

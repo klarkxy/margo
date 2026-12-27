@@ -125,6 +125,8 @@ func TestBudgetLimitGraceRoundEmitsTruncationWarning(t *testing.T) {
 }
 
 func TestCleanReviewEmitsNoTruncationWarnings(t *testing.T) {
+	input := truncationTestInput(t)
+	input.Diff.Files = append(input.Diff.Files, &diff.File{Path: "generated.go", ExcludedReason: diff.ExclusionGenerated})
 	streamer := &sequenceStreamer{responses: [][]llm.Event{
 		{
 			{Kind: llm.EventTextDelta, Text: "Survey summary."},
@@ -143,7 +145,7 @@ func TestCleanReviewEmitsNoTruncationWarnings(t *testing.T) {
 		},
 	}}
 	res, err := Run(context.Background(), Options{
-		Input:         truncationTestInput(t),
+		Input:         input,
 		Client:        streamer,
 		Model:         "fake",
 		Plan:          "groups",
@@ -155,6 +157,10 @@ func TestCleanReviewEmitsNoTruncationWarnings(t *testing.T) {
 	}
 	if len(res.Warnings) != 0 {
 		t.Fatalf("expected no warnings on clean review, got %#v", res.Warnings)
+	}
+	if res.Coverage == nil || res.Coverage.Status != store.CoverageComplete || len(res.Excluded) != 1 ||
+		res.Assessment == nil || res.Assessment.Verdict != finding.AssessmentApproved {
+		t.Fatalf("legitimate exclusion changed the assessment: coverage=%+v assessment=%+v", res.Coverage, res.Assessment)
 	}
 }
 
@@ -237,7 +243,7 @@ func TestBudgetTimeoutSetsDeadlineStopReason(t *testing.T) {
 	}
 }
 
-func TestTargetOnlyContextLimitWritesAgentsAndWarnings(t *testing.T) {
+func TestTargetOnlyContextLimitRejectsDecisionAndWritesAgentsAndWarnings(t *testing.T) {
 	input := truncationTestInput(t)
 	input.Head = "headsha"
 	input.Prior = []source.PriorFinding{{
@@ -257,7 +263,7 @@ func TestTargetOnlyContextLimitWritesAgentsAndWarnings(t *testing.T) {
 				}, nil
 			}
 			return []llm.Event{
-				{Kind: llm.EventTextDelta, Text: `{"rechecks":[{"id":"f1","status":"open","note":"still fails"}]}`},
+				{Kind: llm.EventTextDelta, Text: `{"rechecks":[{"id":"f1","status":"resolved","note":"fixed","evidence":{"path":"a.go","line":1}}]}`},
 				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 100, Output: 20}},
 				{Kind: llm.EventDone, StopReason: "end_turn"},
 			}, nil
@@ -278,8 +284,9 @@ func TestTargetOnlyContextLimitWritesAgentsAndWarnings(t *testing.T) {
 		ContextWindow: 1000,
 		Artifacts:     artifacts,
 	})
-	if err != nil {
-		t.Fatalf("TargetOnly Run failed: %v", err)
+	if !errors.Is(err, errTruncatedRecheck) || len(res.Rechecks) != 0 || len(res.Failures) != 1 ||
+		res.Coverage == nil || res.Coverage.RunFailure == nil || res.Coverage.RunFailure.Classification != store.FailureBudget {
+		t.Fatalf("truncated target decision escaped: err=%v rechecks=%+v coverage=%+v", err, res.Rechecks, res.Coverage)
 	}
 	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "context window limit") {
 		t.Fatalf("TargetOnly warnings = %#v, want context window limit warning", res.Warnings)
@@ -406,6 +413,9 @@ func (s *scriptedStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq
 }
 
 func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.T) {
+	// The real worker prefix must fit on resume. Trigger the fuse with
+	// reported usage after the tool call, keeping the original 95% ratio.
+	const window, nearLimit = 32000, 30400
 	cpDir := t.TempDir()
 	input := truncationTestInput(t)
 	d1Calls := 0
@@ -453,7 +463,7 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 						{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "c1", Name: "read_file"}},
 						{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go"}`}},
 						{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
-						{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950, Output: 20}},
+						{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: nearLimit, Output: 20}},
 						{Kind: llm.EventDone, StopReason: "tool_use"},
 					}, nil
 				}
@@ -481,7 +491,7 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 			stages = append(stages, stage)
 		}
 	}
-	_, err := Run(context.Background(), Options{
+	partial, err := Run(context.Background(), Options{
 		AttemptID:       "partial",
 		Live:            live,
 		Progress:        progress,
@@ -490,7 +500,7 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		Model:           "fake",
 		Plan:            "survey",
 		Language:        "en",
-		ContextWindow:   1000,
+		ContextWindow:   window,
 		Checkpoints:     NewCheckpointStore(cpDir),
 		RetryIncomplete: true,
 	})
@@ -503,6 +513,13 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 	}
 	if !slices.Equal(stages, []string{"directions 0/2", "directions 1/2"}) {
 		t.Fatalf("truncated direction counted as complete: %v", stages)
+	}
+	if partial.Coverage == nil || partial.Coverage.ReviewedDirections() != 1 || partial.Coverage.FailedDirections != 1 ||
+		!slices.Equal(partial.IncompleteDirections, []string{"2. dir-truncated"}) ||
+		len(partial.Findings) != 1 || partial.Findings[0].Title != "clean bug" ||
+		partial.Assessment == nil || partial.Assessment.Verdict != finding.AssessmentNeedsDecision {
+		t.Fatalf("retry lost partial coverage or allowed approval: coverage=%+v incomplete=%v findings=%+v assessment=%+v",
+			partial.Coverage, partial.IncompleteDirections, partial.Findings, partial.Assessment)
 	}
 	if !slices.ContainsFunc(live.Snapshot(), func(w LiveWorker) bool {
 		return w.Name == "reviewer-d2" && w.State == WorkerFailed && strings.Contains(w.Error, "wrapped up early")
@@ -521,7 +538,7 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		Model:           "fake",
 		Plan:            "survey",
 		Language:        "en",
-		ContextWindow:   1000,
+		ContextWindow:   window,
 		Checkpoints:     NewCheckpointStore(cpDir),
 		RetryIncomplete: false,
 	})
@@ -592,7 +609,7 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 						{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "c1", Name: "read_file"}},
 						{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go"}`}},
 						{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
-						{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950, Output: 20}},
+						{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: nearLimit, Output: 20}},
 						{Kind: llm.EventDone, StopReason: "tool_use"},
 					}, nil
 				}
@@ -616,20 +633,22 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		Model:           "fake",
 		Plan:            "survey",
 		Language:        "en",
-		ContextWindow:   1000,
+		ContextWindow:   window,
 		Checkpoints:     NewCheckpointStore(cpDirRecover),
 		RetryIncomplete: true,
 	}); !errors.As(err, &incErr) {
 		t.Fatalf("recovery attempt 1 err = %v, want *IncompleteRetryableError", err)
 	}
 	truncateD2 = false
+	stages = nil
 	recovered, err := Run(context.Background(), Options{
+		Progress:        progress,
 		Input:           input,
 		Client:          makeRecoverClient(),
 		Model:           "fake",
 		Plan:            "survey",
 		Language:        "en",
-		ContextWindow:   1000,
+		ContextWindow:   window,
 		Checkpoints:     NewCheckpointStore(cpDirRecover),
 		RetryIncomplete: true,
 	})
@@ -639,12 +658,21 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 	if d1RecoverCalls != 1 || d2RecoverCalls < 2 {
 		t.Fatalf("expected d1 reused and d2 retried cleanly: d1=%d d2=%d", d1RecoverCalls, d2RecoverCalls)
 	}
+	if !slices.Equal(stages, []string{"directions 1/2", "directions 2/2"}) || recovered.Coverage == nil ||
+		recovered.Coverage.ReusedDirections != 1 || recovered.Coverage.CompletedDirections != 1 ||
+		recovered.Coverage.Status != store.CoverageComplete || len(recovered.IncompleteDirections) != 0 {
+		t.Fatalf("recovery progress=%v coverage=%+v incomplete=%v", stages, recovered.Coverage, recovered.IncompleteDirections)
+	}
 	if len(recovered.Findings) != 2 {
 		t.Fatalf("expected both clean and recovered findings, got %+v", recovered.Findings)
 	}
 
-	// Verify that when EVERY direction truncates on the final attempt (0 surviving directions),
-	// Run returns an error instead of producing a bogus 0-finding approved draft.
+	if res.Assessment == nil || res.Assessment.Verdict != finding.AssessmentNeedsDecision ||
+		recovered.Assessment == nil || recovered.Assessment.Verdict != finding.AssessmentApproved {
+		t.Fatalf("partial=%+v recovered=%+v", res.Assessment, recovered.Assessment)
+	}
+
+	// A valid final answer after hard wrap-up still returns a local result.
 	allTruncClient := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
 		hasToolResult := false
 		isPlanner := false
@@ -709,7 +737,10 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 	if allTruncRes.Coverage == nil || allTruncRes.Coverage.Status != store.CoverageFailed {
 		t.Fatalf("all-truncated coverage = %+v, want CoverageFailed", allTruncRes.Coverage)
 	}
-	if got := sink.Verdict(store.Draft{Coverage: allTruncRes.Coverage, Findings: allTruncRes.Findings}, nil); got != sink.VerdictNeedsDecision {
+	if allTruncRes.Assessment == nil || allTruncRes.Assessment.Verdict != finding.AssessmentNeedsDecision {
+		t.Fatalf("all-truncated assessment = %+v", allTruncRes.Assessment)
+	}
+	if got := sink.Verdict(store.Draft{Coverage: allTruncRes.Coverage, Findings: allTruncRes.Findings, Assessment: allTruncRes.Assessment}, nil); got != sink.VerdictNeedsDecision {
 		t.Fatalf("all-truncated verdict = %q, want %q", got, sink.VerdictNeedsDecision)
 	}
 

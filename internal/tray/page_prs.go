@@ -52,13 +52,16 @@ func (d *prDetails) expanded(key string) *bool {
 }
 
 type manualForm struct {
-	retryID, head, account string
-	open                   bool
-	repo, number           string
-	params                 state.ReviewParams
+	retryID, lastAttemptID, head, account string
+	open                                  bool
+	repo, number                          string
+	params                                state.ReviewParams
 }
 
 type reviewDialog struct {
+	draftHead, findingID                              string
+	detail                                            *prDetails
+	exclude                                           bool
 	requestID, attemptID                              string
 	open                                              bool
 	action, key, id, intent, head, identity, revision string
