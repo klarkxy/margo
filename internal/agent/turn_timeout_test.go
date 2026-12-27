@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"reflect"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -93,6 +95,64 @@ func TestReasoningOnlyGatewayErrorReplaysWithoutChangingHistory(t *testing.T) {
 		}
 		if want := (llm.Usage{UncachedInput: 130, Output: 44, Reasoning: 42}); res.Usage != want {
 			t.Fatalf("usage = %+v, want %+v", res.Usage, want)
+		}
+	})
+}
+
+func TestFlashRecoveryAtTurnDeadlineKeepsUsageAndToolHistory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cut := &llm.StreamError{Type: "api_error", Summary: reasoningCut}
+		s := scriptedFlash{&scriptedDropStreamer{handlers: []func(int, llm.Request, func(llm.Event, error) bool){
+			func(n int, _ llm.Request, yield func(llm.Event, error) bool) {
+				var events []llm.Event
+				switch n {
+				case 0:
+					events = toolEvents("read_file", `{"path":"x"}`)
+				case 1:
+					time.Sleep(time.Minute)
+					yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{CacheRead: 40, Output: 60, Reasoning: 60}}, nil)
+					yield(llm.Event{}, cut)
+					return
+				default:
+					// The answer would fit a fresh deadline. The first attempt
+					// and backoff have already spent part of this turn.
+					time.Sleep(maxModelTurn - time.Minute)
+					events = textEvents("late", "stop")
+				}
+				for _, ev := range events {
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			},
+		}}}
+		var saved TurnCheckpoint
+		cfg := runCfg()
+		cfg.Model, cfg.Effort, cfg.MaxTokens = flashModel, "low", 512
+		cfg.OnCheckpoint = func(cp TurnCheckpoint) { saved = cp }
+		task := []llm.Part{{Text: "review", Cache: true}}
+		res, err := Run(t.Context(), s, cfg, task)
+		if !errors.Is(err, errModelTurnLimit) || !llm.IsFailoverEligibleError(err) || res.Text != "" ||
+			len(s.calls) != 3 || res.Stats.StreamDrops != 1 || res.Stats.ToolCalls["read_file"] != 1 {
+			t.Fatalf("calls=%d stats=%+v text=%q err=%v", len(s.calls), res.Stats, res.Text, err)
+		}
+		before, replay := s.calls[1].req, s.calls[2].req
+		if before.MaxTokens != 500 || replay.MaxTokens != 400 || !strings.Contains(lastUserText(t, replay), "Output limit reached") {
+			t.Fatalf("replay escaped the remaining budget: before=%d replay=%d", before.MaxTokens, replay.MaxTokens)
+		}
+		want := llm.Usage{UncachedInput: 20, CacheRead: 40, Output: 64, Reasoning: 60}
+		if res.Usage != want || saved.PriorUsage != want || saved.PriorBudgetOutput() != 64 ||
+			!saved.FlashRecoveryUsed || saved.CompletedTurns != 1 || !reflect.DeepEqual(saved.Messages, before.Messages) ||
+			!reflect.DeepEqual(res.Messages, before.Messages) {
+			t.Fatalf("late response altered history or lost usage: result=%+v checkpoint=%+v used=%v", res.Usage, saved.PriorUsage, saved.FlashRecoveryUsed)
+		}
+
+		cfg.Resume = &saved
+		next := flashStreamer{&fakeStreamer{responses: [][]llm.Event{nil, textEvents("ok", "stop")}, errs: []error{cut}}}
+		got, err := Run(t.Context(), next, cfg, task)
+		if err != nil || got.Text != "ok" || got.Usage.Total() != 12 || len(next.requests) != 2 ||
+			next.requests[1].MaxTokens != cfg.MaxTokens-want.Total() || !reflect.DeepEqual(next.requests[1].Messages, before.Messages) {
+			t.Fatalf("resume reused the recovery or lost its charges: calls=%d usage=%+v err=%v", len(next.requests), got.Usage, err)
 		}
 	})
 }

@@ -219,6 +219,12 @@ func retryStream(ctx context.Context, client Streamer, req llm.Request, opts str
 		if !ok {
 			return streamReply{}, failedUsage, err
 		}
+		if flash, ok := client.(*flashRecovery); ok {
+			flash.observeInput(req, reply.usage)
+			if limitErr := flash.boundOutput(&req, failedUsage.Total()); limitErr != nil {
+				return streamReply{}, failedUsage, limitErr
+			}
+		}
 		if opts.retry != nil {
 			info.delay = delay
 			opts.retry(last, info)

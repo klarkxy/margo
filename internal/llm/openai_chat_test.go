@@ -243,6 +243,52 @@ func TestChatStreamReportsGatewayErrorsBeforeDone(t *testing.T) {
 	}
 }
 
+func TestChatReasoningCutRespectsBufferedOutput(t *testing.T) {
+	const key = "synthetic-provider-secret"
+	const cut = "an empty reply - cut at its length, the whole output spent on reasoning"
+	for _, tc := range []struct {
+		name, delta   string
+		onlyReasoning bool
+	}{
+		{"empty stub", `{"tool_calls":[{"index":0,"type":"function"}]}`, true},
+		{"reasoning", `{"reasoning_content":"partial"}`, true},
+		{"text", `{"content":"answer"}`, false},
+		{"pending id", `{"tool_calls":[{"index":0,"id":"call"}]}`, false},
+		{"pending name", `{"tool_calls":[{"index":0,"function":{"name":"read_file"}}]}`, false},
+		{"pending arguments", `{"tool_calls":[{"index":0,"function":{"arguments":"{"}}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"choices":[{"delta":`+tc.delta+`}]}`)
+				writeSSE(w, `{"error":{"type":"api_error","code":"api_error","message":"`+cut+" "+key+`"},"usage":{"completion_tokens":17}}`)
+			}))
+			defer srv.Close()
+			client := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: key}}
+			var failure *StreamError
+			var usage Usage
+			for ev, err := range client.Stream(t.Context(), Request{Model: "deepseek-v4.1-flash"}) {
+				if err != nil {
+					if !errors.As(err, &failure) || usage.Output != 17 {
+						t.Fatalf("missing diagnostic or prior usage: %+v, %v", usage, err)
+					}
+					break
+				}
+				switch ev.Kind {
+				case EventToolCallStart, EventToolCallArgsDelta, EventToolCallEnd, EventDone:
+					t.Fatalf("premature event %v", ev.Kind)
+				case EventUsage:
+					usage.Add(*ev.Usage)
+				}
+			}
+			if failure == nil || failure.Type != "api_error" || failure.Code != "api_error" || !failure.Retryable() ||
+				failure.ReasoningOnlyTruncation() != tc.onlyReasoning || !strings.Contains(failure.Summary, cut) || strings.Contains(failure.Error(), key) {
+				t.Fatalf("wrong stream diagnostic: %+v", failure)
+			}
+		})
+	}
+}
+
 func TestChatGatewayPromptCacheCounters(t *testing.T) {
 	for _, tc := range []struct {
 		name, counters string

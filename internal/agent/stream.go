@@ -113,6 +113,9 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 	reasoning := make(map[int]*reasoningDelta)
 	for ev, err := range client.Stream(ctx, req) {
 		if err != nil {
+			if flash, ok := client.(*flashRecovery); ok && !hasAnswer(msg.Parts) {
+				err = flash.failed(ctx, err, reply.usage)
+			}
 			return streamReply{usage: reply.usage}, err
 		}
 		if onFirstEvent != nil {
