@@ -3,6 +3,7 @@ package policy
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -51,5 +52,57 @@ func TestJoinedReviewFailurePriority(t *testing.T) {
 				t.Errorf("%v classified %s, want %s", err, got, tc.want)
 			}
 		}
+	}
+}
+
+func TestIncompleteReviewAllowanceAndBreakerAccounting(t *testing.T) {
+	const endpoint = "up/limited"
+	for _, tc := range []struct {
+		name  string
+		reset time.Duration
+		trips bool
+		other []error
+	}{
+		{"dated", 3 * time.Minute, false, nil},
+		{"expired", time.Minute, false, nil},
+		{"expired with permanent refusal", time.Minute, false, []error{&llm.RequestError{Err: errors.New("certificate rejected")}}},
+		{"expired with independent transient failures", time.Minute, true, []error{&llm.HTTPError{StatusCode: 503}, &llm.StreamProtocolError{Err: errors.New("bad event")}}},
+		{"future with independent transient failures", 3 * time.Minute, true, []error{&llm.HTTPError{StatusCode: 503}}},
+		{"longer allowance wins", 2 * time.Hour, true, []error{&llm.HTTPError{StatusCode: 503}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewBreakerSet()
+			for i := range 3 {
+				received := testNow.Add(time.Duration(i) * time.Minute)
+				at := received.Add(2 * time.Minute)
+				quota := &llm.HTTPError{StatusCode: 429, Body: "usage_limit_reached", RetryAfter: tc.reset, RetryAfterAt: received.Add(tc.reset)}
+				// The same limit can arrive in both the worker report and the
+				// joined failure. Neither the job nor the breaker may replay it.
+				causes := append([]error{quota}, tc.other...)
+				if i == 1 {
+					slices.Reverse(causes)
+				}
+				err := &review.IncompleteRetryableError{Cause: errors.Join(
+					review.ErrReviewTimeout,
+					&review.EndpointError{Endpoint: endpoint, Err: errors.Join(causes...)},
+				)}
+				if class := ClassifyError(err); class != ErrClassProviderQuota || Transient(class) {
+					t.Fatalf("attempt %d: unexpected retry policy %s", i+1, class)
+				}
+				for name, cause := range review.EndpointFailuresWithLimits(err, "up/home", map[string]error{endpoint: quota}) {
+					b.RecordError(name, cause, ClassifyError(cause), at)
+				}
+				var want time.Time
+				if tc.reset > 2*time.Minute {
+					want = received.Add(tc.reset)
+				}
+				if i == 2 && tc.trips && at.Add(NewBreaker().Cooldown).After(want) {
+					want = at.Add(NewBreaker().Cooldown)
+				}
+				if got := b.OpenUntil(endpoint, at); !got.Equal(want) || !b.IsHealthy("up/home", at) {
+					t.Fatalf("attempt %d: endpoint cooldown = %v, want %v; home = %v", i+1, got, want, b.OpenUntil("up/home", at))
+				}
+			}
+		})
 	}
 }

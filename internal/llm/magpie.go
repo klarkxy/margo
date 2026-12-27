@@ -21,17 +21,22 @@ import (
 
 const Version = "0.1.0"
 
-// The direct upstream ID is distinct from Magpie's auto and group routes.
-const magpieCodexAstra = "codex/gpt-6.3-astra"
+const (
+	magpieCodexAstra = "codex/gpt-6.3-astra"
+	magpieAutoAstra  = "auto/gpt-6.3-astra"
+)
 
 // EffortScopedCache uses the resolved provider and upstream ID. Selection
 // aliases and pool members can have different checkpoint names for this route.
 func (c *Client) EffortScopedCache(model string) bool {
-	return c.directMagpieAstra(model)
+	return c.magpieAstraCache(model)
 }
 
-func (c *Client) directMagpieAstra(model string) bool {
-	return c.Provider.Name == store.LocalMagpieProviderName && model == magpieCodexAstra
+// Auto has the same task and effort boundaries on Responses, but can
+// advertise a different window. Never infer either from an ID suffix.
+func (c *Client) magpieAstraCache(model string) bool {
+	return c.Provider.Name == store.LocalMagpieProviderName &&
+		(model == magpieCodexAstra || model == magpieAutoAstra && c.Provider.Protocol == ProtocolOpenAIResponses)
 }
 
 func magpieSettingsPath() string {

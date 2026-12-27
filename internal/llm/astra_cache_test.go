@@ -22,6 +22,7 @@ func TestDirectAstraUsesStandardWindowOnlyWhenUndeclared(t *testing.T) {
 		{"no window", magpieCodexAstra, 0, 272000},
 		{"respect smaller upstream limit", magpieCodexAstra, 96000, 96000},
 		{"explicit extended window", magpieCodexAstra, 1050000, 1050000},
+		{"auto route uses catalog window", "auto/gpt-6.3-astra", -1, 1050000},
 		{"unknown direct model", "codex/other", -1, 0},
 		{"another provider route", "custom/gpt-6.3-astra", -1, 0},
 	} {
@@ -50,11 +51,31 @@ func TestDirectAstraUsesStandardWindowOnlyWhenUndeclared(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, r := range []*ResolvedModel{resolved, alias} {
-				if r.ContextWindow != tc.want || r.Client.EffortScopedCache(r.Model) != (tc.route == magpieCodexAstra) {
+				wantEffort := tc.route == magpieCodexAstra || tc.route == "auto/gpt-6.3-astra"
+				if r.ContextWindow != tc.want || r.Client.EffortScopedCache(r.Model) != wantEffort {
 					t.Fatalf("mismatched cache policy for %q", r.Model)
 				}
 			}
 		})
+	}
+}
+
+func TestAutoAstraCacheRequiresMagpieResponses(t *testing.T) {
+	const model = "auto/gpt-6.3-astra"
+	for _, tc := range []struct {
+		name, protocol string
+		want           bool
+	}{
+		{"magpie", ProtocolOpenAIResponses, true},
+		{"magpie", ProtocolOpenAIChat, false},
+		{"magpie", ProtocolAnthropic, false},
+		{"magpie", "", false},
+		{"external", ProtocolOpenAIResponses, false},
+	} {
+		c := Client{Provider: Provider{Name: tc.name, Protocol: tc.protocol}}
+		if got := c.EffortScopedCache(model); got != tc.want {
+			t.Errorf("provider %q protocol %q cache policy = %v, want %v", tc.name, tc.protocol, got, tc.want)
+		}
 	}
 }
 
@@ -72,7 +93,10 @@ func TestAstraReviewTaskBoundaryOnWire(t *testing.T) {
 	}{
 		{"direct", "magpie", magpieCodexAstra, true},
 		{"other provider", "other", magpieCodexAstra, false},
-		{"auto route", "magpie", "auto/gpt-6.3-astra", false},
+		{"auto route", "magpie", "auto/gpt-6.3-astra", true},
+		{"auto on other provider", "other", "auto/gpt-6.3-astra", false},
+		{"other auto model", "magpie", "auto/gpt-6.3-astra-other", false},
+		{"group route", "magpie", "remote-magpie/group/gpt-6.3-astra", false},
 		{"other model", "magpie", "codex/other", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

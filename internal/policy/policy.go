@@ -981,7 +981,7 @@ func Backoff(retry int) time.Duration {
 }
 
 const (
-	DefaultQuotaCooldown     = 20 * time.Minute
+	DefaultQuotaCooldown     = llm.DefaultQuotaCooldown
 	DefaultAuthCooldown      = 2 * time.Minute
 	DefaultRateLimitCooldown = 2 * time.Minute
 	MinRateLimitCooldown     = 30 * time.Second
@@ -1074,9 +1074,9 @@ func clampRateLimitCooldown(retryAfter, fallback time.Duration) time.Duration {
 // Inspect all failures for one endpoint. A joined error's first status can
 // hide another worker's authentication failure, quota or rate limit.
 type providerLimits struct {
-	auth, quota, rateLimited bool
-	transient                bool
-	rateUntil                time.Time
+	auth, undatedQuota, rateLimited bool
+	transient                       bool
+	rateUntil, quotaUntil           time.Time
 }
 
 func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) providerLimits {
@@ -1094,7 +1094,18 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 				return
 			}
 			if httpErr.IsQuotaExhausted() {
-				limits.quota = true
+				until := httpErr.QuotaResetAt(at)
+				if until.IsZero() {
+					limits.undatedQuota = true
+					return
+				}
+				// Apply the same floor as ordinary 429s, anchored at receipt.
+				if d := httpErr.RetryAfter; d > 0 && d < MinRateLimitCooldown {
+					until = until.Add(MinRateLimitCooldown - d)
+				}
+				if until.After(limits.quotaUntil) {
+					limits.quotaUntil = until
+				}
 				return
 			}
 			if httpErr.StatusCode != http.StatusTooManyRequests {
@@ -1116,10 +1127,14 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 		}
 		if multi, ok := e.(interface{ Unwrap() []error }); ok {
 			for _, child := range multi.Unwrap() {
-				// A terminal sibling stops job retries, but a transient
-				// failure still counts once toward this endpoint's breaker.
-				if !limits.transient && TripsBreaker(ClassifyError(child)) {
-					limits.transient = true
+				// Quota has its own deadline and can be reported twice, by
+				// both the worker and the review. Count independent transient
+				// failures at most once per endpoint and attempt.
+				if !limits.transient {
+					switch ClassifyError(child) {
+					case ErrClassProviderTransient, ErrClassProviderStreamBreaker:
+						limits.transient = true
+					}
 				}
 				walk(child)
 			}
@@ -1230,7 +1245,12 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 		s.breakers[key] = b
 	}
 	limits := endpointLimits(err, at, b.RateLimitCooldown)
-	if class == ErrClassProviderQuota || limits.quota {
+	// A delayed report must not restart an elapsed wait or hide another
+	// worker's independent rejection on this endpoint.
+	if limits.quotaUntil.After(at) && limits.quotaUntil.After(b.cooldownUntil) {
+		b.cooldownUntil = limits.quotaUntil
+	}
+	if limits.undatedQuota || class == ErrClassProviderQuota && limits.quotaUntil.IsZero() {
 		b.Record(ErrClassProviderQuota, at)
 		return
 	}
@@ -1241,10 +1261,12 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 		b.recordRateLimitUntil(at, limits.rateUntil)
 		return
 	}
-	if limits.transient && class == ErrClassProviderRejected {
-		class = ErrClassProviderTransient
+	if limits.transient && (class == ErrClassProviderRejected || class == ErrClassProviderQuota) {
+		// A terminal job can still have a separate failure on this endpoint.
+		b.Record(ErrClassProviderTransient, at)
+	} else if limits.quotaUntil.IsZero() {
+		b.Record(class, at)
 	}
-	b.Record(class, at)
 }
 
 func (s *BreakerSet) OpenUntil(endpoint string, now time.Time) time.Time {
