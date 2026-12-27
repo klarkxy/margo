@@ -103,6 +103,9 @@ func (a *App) ensureAssistantStream() {
 func (a *App) applyAssistantEvent(ev assistant.StreamEvent) {
 	as := &a.assistant
 	as.streamErr = ""
+	if ev.Snapshot != nil {
+		as.streamErr = ev.Snapshot.Error
+	}
 	switch ev.Op {
 	case "snapshot", "cleared":
 		if ev.Snapshot != nil {
@@ -129,12 +132,18 @@ func (a *App) applyAssistantEvent(ev assistant.StreamEvent) {
 		}
 		as.scrollDirty = true
 	case "delta":
+		if ev.BlockIndex < 0 {
+			return
+		}
 		for i := len(as.snap.Messages) - 1; i >= 0; i-- {
 			if as.snap.Messages[i].ID != ev.MessageID {
 				continue
 			}
 			blocks := as.snap.Messages[i].Blocks
-			for len(blocks) <= ev.BlockIndex {
+			if ev.BlockIndex > len(blocks) {
+				return
+			}
+			if len(blocks) == ev.BlockIndex {
 				blocks = append(blocks, assistant.Block{Kind: assistant.BlockText})
 			}
 			blocks[ev.BlockIndex].Kind = assistant.BlockText

@@ -3,16 +3,69 @@ package api
 import (
 	"context"
 	"iter"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/assistant"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/engine/enginetest"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+func TestAssistantPostPreviewKeepsWholeCharacters(t *testing.T) {
+	for _, prefix := range []string{"", "a", "ab"} {
+		body := prefix + strings.Repeat("审査", 60)
+		preview := assistantPostPreview(body)
+		if !utf8.ValidString(preview) || len(preview) > 223 || !strings.HasSuffix(preview, "...") ||
+			!strings.HasPrefix(body, strings.TrimSuffix(preview, "...")) {
+			t.Fatalf("broken preview %q", preview)
+		}
+	}
+	if assistantPostPreview("  审查  ") != "审查" {
+		t.Fatal("short review was truncated")
+	}
+}
+
+func TestAssistantBatchRespectsTrimmedRepo(t *testing.T) {
+	fixture := newAPIFixtureOpts(t, enginetest.Options{NoAutoStart: true}, stubRepoInfo{})
+	harness := fixture.harness
+	base := harness.Clock.Now().Add(-time.Hour)
+	for _, name := range []string{"first", "second"} {
+		for _, event := range []state.AttemptEvent{
+			{Ev: state.EvStarted, ID: name, At: base, PR: "o/" + name + "#1", Head: "h", Trigger: "manual"},
+			{Ev: state.EvFinished, ID: name, At: base.Add(time.Second), Outcome: state.OutcomeFailed, Stage: "review", ErrorClass: "transient"},
+		} {
+			if err := harness.Store.AppendAttempt(event); err != nil {
+				t.Fatal(err)
+			}
+		}
+		harness.Watcher.Results = append(harness.Watcher.Results, enginetest.PullResult("o/"+name, "o", name, enginetest.OpenPull(1, "me", "h")))
+	}
+	harness.Start()
+	harness.ReleasePoll()
+	backend := &apiAssistantBackend{h: &Handler{engine: harness.Engine}}
+	result, err := backend.BatchRetryFailed(t.Context(), "  O/first ")
+	progress, ok := result.(engine.BatchProgress)
+	if err != nil || !ok || len(progress.Items) != 1 || progress.Items[0].AttemptID != "first" {
+		t.Fatalf("batch scope: %+v, %v", result, err)
+	}
+}
+
+func TestAssistantRequiresCurrentInvitation(t *testing.T) {
+	inv := engine.WatchInventory{Login: "alice", InventoryVersion: "one", Repos: []engine.WatchRepo{{Name: "O/R", Sources: []string{"invitation"}}}}
+	if !hasAssistantInvitation(inv, "o/r", "Alice") || hasAssistantInvitation(inv, "o/other", "alice") || hasAssistantInvitation(inv, "o/r", "bob") {
+		t.Fatal("invitation did not match its account and repository")
+	}
+	inv.Repos[0].Sources = []string{"owner"}
+	if hasAssistantInvitation(inv, "o/r", "alice") {
+		t.Fatal("accepted an expired invitation")
+	}
+}
 
 func TestAssistantEndpointsAndSSEStream(t *testing.T) {
 	store.IsolateUserDirsForTest(t)

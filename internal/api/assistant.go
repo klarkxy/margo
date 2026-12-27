@@ -68,6 +68,9 @@ func (b *apiAssistantBackend) SaveConfig(ctx context.Context, next store.Config,
 			next.DisableAllAutoPost()
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return store.Config{}, "", err
+	}
 	newRev, err := b.configFile.Save(next, revision)
 	if err != nil {
 		return store.Config{}, "", err
@@ -454,9 +457,7 @@ func (b *apiAssistantBackend) BatchRetryFailed(ctx context.Context, repo string)
 	var ids []string
 	for _, it := range preview.Items {
 		if it.Status == "ready" && it.AttemptID != "" {
-			if repo == "" || strings.EqualFold(it.Key.FullName(), repo) {
-				ids = append(ids, it.AttemptID)
-			}
+			ids = append(ids, it.AttemptID)
 		}
 	}
 	if len(ids) == 0 {
@@ -534,10 +535,6 @@ func (b *apiAssistantBackend) PreparePostDraft(ctx context.Context, draftID stri
 			kept++
 		}
 	}
-	previewLine := strings.TrimSpace(plan.Body)
-	if len(previewLine) > 220 {
-		previewLine = previewLine[:220] + "..."
-	}
 	return &assistant.PreparedPost{
 		DraftID:        draft.ID,
 		PR:             state.NewPRKey(draft.Owner, draft.Repo, draft.Number).String(),
@@ -548,8 +545,16 @@ func (b *apiAssistantBackend) PreparePostDraft(ctx context.Context, draftID stri
 		FindingsCount:  kept,
 		InlineCount:    len(plan.Comments),
 		Incomplete:     draft.IsIncomplete() || draft.Coverage.IsIncomplete(),
-		BodyPreview:    previewLine,
+		BodyPreview:    assistantPostPreview(plan.Body),
 	}, nil
+}
+
+func assistantPostPreview(body string) string {
+	text := strings.TrimSpace(body)
+	if len(text) <= 220 {
+		return text
+	}
+	return strings.ToValidUTF8(text[:220], "") + "..."
 }
 
 func (b *apiAssistantBackend) ExecutePostDraft(ctx context.Context, p assistant.PreparedPost) (any, error) {
@@ -589,10 +594,13 @@ func (b *apiAssistantBackend) PrepareDiscardDraft(_ context.Context, draftID str
 	}, nil
 }
 
-func (b *apiAssistantBackend) ExecuteDiscardDraft(_ context.Context, draftID string) error {
+func (b *apiAssistantBackend) ExecuteDiscardDraft(ctx context.Context, draftID string) error {
 	book := b.h.engine.Book()
 	draft, err := book.LoadDraft(draftID)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := book.DiscardDraft(draftID); err != nil {
@@ -616,10 +624,7 @@ func (b *apiAssistantBackend) PrepareAcceptInvitation(ctx context.Context, repo 
 		return nil, fmt.Errorf("cannot verify GitHub identity: %v", err)
 	}
 	inv := b.h.engine.Snapshot().Watch
-	found := slices.ContainsFunc(inv.Repos, func(r engine.WatchRepo) bool {
-		return strings.EqualFold(r.Name, repo) && slices.Contains(r.Sources, "invitation")
-	})
-	if !found {
+	if !hasAssistantInvitation(inv, repo, login) {
 		return nil, fmt.Errorf("%w: no pending invitation found for %s", errNotFound, repo)
 	}
 	return &assistant.PreparedInvitation{
@@ -627,6 +632,13 @@ func (b *apiAssistantBackend) PrepareAcceptInvitation(ctx context.Context, repo 
 		ExpectedLogin:    login,
 		InventoryVersion: inv.InventoryVersion,
 	}, nil
+}
+
+func hasAssistantInvitation(inv engine.WatchInventory, repo, login string) bool {
+	return inv.InventoryVersion != "" && login != "" && strings.EqualFold(inv.Login, login) &&
+		slices.ContainsFunc(inv.Repos, func(row engine.WatchRepo) bool {
+			return strings.EqualFold(row.Name, repo) && slices.Contains(row.Sources, "invitation")
+		})
 }
 
 func (b *apiAssistantBackend) ExecuteAcceptInvitation(ctx context.Context, p assistant.PreparedInvitation) (any, error) {
@@ -642,7 +654,11 @@ func (b *apiAssistantBackend) ExecuteAcceptInvitation(ctx context.Context, p ass
 	if err != nil {
 		return nil, err
 	}
-	current := func() bool { return b.h.currentGitHub() == ghClient && ghClient.CurrentToken() == token }
+	current := func() bool {
+		inv := b.h.engine.Snapshot().Watch
+		return b.h.currentGitHub() == ghClient && ghClient.CurrentToken() == token &&
+			inv.InventoryVersion == p.InventoryVersion && hasAssistantInvitation(inv, p.Repo, p.ExpectedLogin)
+	}
 	if !current() || !strings.EqualFold(login, p.ExpectedLogin) {
 		return nil, errInvitationAccountChanged
 	}

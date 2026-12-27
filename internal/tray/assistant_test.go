@@ -1,8 +1,12 @@
 package tray
 
 import (
+	"context"
+	"io"
 	"testing"
+	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/assistant"
 )
 
@@ -61,6 +65,40 @@ func TestAssistantSendConfirmAndClear(t *testing.T) {
 	framesUntil(t, tt, func() bool { return !a.isBusy("assistant.clear") && len(a.assistant.snap.Messages) == 0 })
 	if !f.called("assistant clear") {
 		t.Fatal("clear did not reach service")
+	}
+}
+
+type disconnectedAssistant struct {
+	*fakeClient
+}
+
+func (client disconnectedAssistant) StreamAssistant(context.Context, func(assistant.StreamEvent)) error {
+	return io.ErrUnexpectedEOF
+}
+
+func TestAssistantDisconnectWaitsBeforeReconnecting(t *testing.T) {
+	app := NewApp(disconnectedAssistant{sampleClient()})
+	app.SetWindowVisible(true)
+	if _, err := app.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	app.navigate(PageAssistant)
+	tester := ui.NewTester(app.View, 1180, 760)
+	tester.Frame()
+	framesUntil(t, tester, func() bool { return !app.assistant.streamActive })
+	retry := app.assistant.retryAfter
+	if !retry.After(time.Now()) {
+		t.Fatal("disconnect did not set a reconnect delay")
+	}
+	for range 5 {
+		tester.Frame()
+	}
+	if app.assistant.streamActive || app.assistant.retryAfter != retry {
+		t.Fatal("idle frames retried the failed stream immediately")
+	}
+	app.applyAssistantEvent(assistant.StreamEvent{Op: "done", Snapshot: &assistant.Snapshot{Error: "turn failed"}})
+	if app.assistant.streamErr != "turn failed" {
+		t.Fatal("final snapshot lost the stream error")
 	}
 }
 

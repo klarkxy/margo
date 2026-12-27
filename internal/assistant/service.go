@@ -186,15 +186,15 @@ func (s *Service) broadcastLocked(ev StreamEvent) {
 		select {
 		case ch <- ev:
 		default:
-			// Slow consumer: drop oldest non-terminal delta or replace with latest snapshot.
 			select {
 			case <-ch:
 			default:
 			}
-			snap := s.snapshotLocked()
-			select {
-			case ch <- StreamEvent{Op: "snapshot", Snapshot: &snap}:
-			default:
+			if ev.Snapshot == nil {
+				snap := s.snapshotLocked()
+				ch <- StreamEvent{Op: "snapshot", Snapshot: &snap}
+			} else {
+				ch <- ev
 			}
 		}
 	}
@@ -309,6 +309,9 @@ func (s *Service) SendMessage(text, modelOverride string) (Snapshot, error) {
 
 // Confirm approves or rejects a pending high-risk action and resumes the assistant turn.
 func (s *Service) Confirm(ctx context.Context, confirmID string, approved bool) (Snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
 	s.mu.Lock()
 	if s.running {
 		s.mu.Unlock()
@@ -321,12 +324,17 @@ func (s *Service) Confirm(ctx context.Context, confirmID string, approved bool) 
 	}
 	pendingCopy := *pending
 	s.running = true
+	s.activeRuns++
 	s.statusText = "executing"
 	s.lastErr = ""
 	s.runSeq++
 	seq := s.runSeq
 	runCtx, cancel := context.WithCancel(context.Background())
-	s.cancelRun = cancel
+	execCtx, cancelExec := context.WithCancel(ctx)
+	s.cancelRun = func() {
+		cancelExec()
+		cancel()
+	}
 	s.mu.Unlock()
 
 	var (
@@ -340,7 +348,7 @@ func (s *Service) Confirm(ctx context.Context, confirmID string, approved bool) 
 		summary = "Canceled by user"
 		output = `{"status":"canceled_by_user"}`
 	} else {
-		execSummary, execOut, execErr := s.executeConfirmed(ctx, pendingCopy)
+		execSummary, execOut, execErr := s.executeConfirmed(execCtx, pendingCopy)
 		if execErr != nil {
 			outcomeStatus = ToolStatusError
 			isError = true
@@ -353,12 +361,15 @@ func (s *Service) Confirm(ctx context.Context, confirmID string, approved bool) 
 		}
 	}
 
+	cancelExec()
 	s.mu.Lock()
 	if s.runSeq != seq {
+		s.activeRuns--
 		s.mu.Unlock()
 		cancel()
 		return s.Snapshot(), nil
 	}
+	s.cancelRun = cancel
 	resolved := "approved"
 	if !approved {
 		resolved = "rejected"
@@ -368,7 +379,6 @@ func (s *Service) Confirm(ctx context.Context, confirmID string, approved bool) 
 	s.persistLocked()
 	snap := s.snapshotLocked()
 	s.broadcastLocked(StreamEvent{Op: "snapshot", Snapshot: &snap})
-	s.activeRuns++
 	s.mu.Unlock()
 
 	go s.runLoop(runCtx, seq, pendingCopy.MessageID)
@@ -376,6 +386,9 @@ func (s *Service) Confirm(ctx context.Context, confirmID string, approved bool) 
 }
 
 func (s *Service) executeConfirmed(ctx context.Context, p pendingAction) (string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
 	switch p.Action {
 	case ConfirmActionConfigAutoPost:
 		if p.Config == nil || p.Preview == nil {

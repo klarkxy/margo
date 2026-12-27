@@ -545,6 +545,89 @@ func TestClearKeepsDrainingRunActiveUntilItExits(t *testing.T) {
 	}
 }
 
+type blockingPostBackend struct {
+	*fakeBackend
+	started chan struct{}
+}
+
+func (backend *blockingPostBackend) ExecutePostDraft(ctx context.Context, _ PreparedPost) (any, error) {
+	close(backend.started)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestConfirmRespectsStopAndClear(t *testing.T) {
+	for _, action := range []string{"stop", "clear"} {
+		t.Run(action, func(t *testing.T) {
+			backend := &blockingPostBackend{fakeBackend: newFakeBackend(), started: make(chan struct{})}
+			service := NewService(Options{
+				Backend: backend,
+				Stream: scriptedStream([]llm.Event{{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{
+					ID: "post", Name: "manage_draft", Args: `{"action":"post","draft_id":"draft-1"}`,
+				}}}),
+			})
+			if _, err := service.SendMessage("Post draft-1", ""); err != nil {
+				t.Fatal(err)
+			}
+			confirm := waitIdle(t, service).Messages[1].Blocks[0].Tool.Confirm
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := service.Confirm(ctx, confirm.ID, true)
+				done <- err
+			}()
+			select {
+			case <-backend.started:
+			case <-ctx.Done():
+				t.Fatal("confirmed action did not start")
+			}
+			if action == "stop" {
+				service.Stop()
+			} else {
+				service.Clear()
+			}
+			select {
+			case err := <-done:
+				if err != nil || ctx.Err() != nil {
+					t.Fatalf("cancellation did not reach backend: %v, %v", err, ctx.Err())
+				}
+			case <-ctx.Done():
+				t.Fatal("canceled confirmation still executing")
+			}
+			snap := waitIdle(t, service)
+			if service.Active() || action == "clear" && len(snap.Messages) != 0 {
+				t.Fatal("canceled action leaked into the next conversation")
+			}
+			if action == "stop" && snap.Messages[1].Blocks[0].Tool.Status != ToolStatusError {
+				t.Fatal("interrupted publication shown as successful")
+			}
+		})
+	}
+}
+
+func TestSlowAssistantSubscriberKeepsTerminalEvents(t *testing.T) {
+	for _, op := range []string{"done", "error", "cleared"} {
+		service := NewService(Options{})
+		_, events, unsubscribe := service.Subscribe()
+		service.mu.Lock()
+		for range cap(events) {
+			service.broadcastLocked(StreamEvent{Op: "delta", Text: "chunk"})
+		}
+		snapshot := service.snapshotLocked()
+		service.broadcastLocked(StreamEvent{Op: op, Snapshot: &snapshot, Error: "test"})
+		service.mu.Unlock()
+		unsubscribe()
+		var last StreamEvent
+		for event := range events {
+			last = event
+		}
+		if last.Op != op || last.Snapshot == nil || last.Error != "test" {
+			t.Fatalf("lost terminal %s: %+v", op, last)
+		}
+	}
+}
+
 func TestBuildLLMMessagesValidJSONArgs(t *testing.T) {
 	msgs := []Message{
 		{Role: "user", Blocks: []Block{{Kind: BlockText, Text: "hi"}}},
