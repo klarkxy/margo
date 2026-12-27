@@ -19,7 +19,7 @@ func (a *App) visiblePRs() []PRItem {
 	p := &a.prs
 	q := strings.ToLower(strings.TrimSpace(p.query))
 	items := a.snap.Items
-	if p.filter == prFilterAll && len(p.history.rows) > 0 {
+	if p.showHistory() && len(p.history.rows) > 0 {
 		seen := make(map[string]bool, len(items))
 		for _, it := range items {
 			seen[it.Key] = true
@@ -34,10 +34,13 @@ func (a *App) visiblePRs() []PRItem {
 	}
 	out := make([]PRItem, 0, len(items))
 	for _, it := range items {
-		if p.filter == prFilterAttention && it.Attention == attnNone {
+		if p.scope != "" && queueFor(it) != p.scope {
 			continue
 		}
-		if p.filter == prFilterActive && it.Kind != kindQueued && it.Kind != kindRunning && it.Kind != kindCI {
+		if p.scope == "" && p.filter == prFilterAttention && it.Attention == attnNone {
+			continue
+		}
+		if p.scope == "" && p.filter == prFilterActive && it.Kind != kindQueued && it.Kind != kindRunning && it.Kind != kindCI {
 			continue
 		}
 		if !matchesPRQuery(it, q) {
@@ -45,7 +48,7 @@ func (a *App) visiblePRs() []PRItem {
 		}
 		out = append(out, it)
 	}
-	if p.target != "" && p.filter == prFilterAll && q == "" {
+	if p.target != "" && p.showHistory() && q == "" {
 		if slices.ContainsFunc(out, func(it PRItem) bool { return it.Key == p.target }) {
 			p.target = ""
 		} else if it, ok := a.pendingTarget(); ok {
@@ -72,7 +75,14 @@ func (a *App) prList(c *ui.Context) {
 	p := &a.prs
 	ui.Column(c).Fill().Children(func() {
 		ui.Column(c).FillWidth().Gap(sp2).Padding(sp4, sp3, sp3, sp3).Children(func() {
-			if ui.Segmented(c, &p.filter, a.T("pr.attention"), a.T("pr.active"), a.T("pr.all")).FillEqually().FillWidth().Label(a.T("nav.prs")).Changed() {
+			if p.scope != "" {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+					ui.Text(c, a.T(string(p.scope))).Bold().FontSize(fsSection).Grow(1)
+					if ui.Button(c, a.T("queue.back")).Clicked() {
+						p.scope, p.scrollToSelected = "", true
+					}
+				})
+			} else if ui.Segmented(c, &p.filter, a.T("pr.attention"), a.T("pr.active"), a.T("pr.all")).FillEqually().FillWidth().Label(a.T("nav.prs")).Changed() {
 				p.filterChosen = true
 				p.scrollToSelected = true
 			}
@@ -85,11 +95,11 @@ func (a *App) prList(c *ui.Context) {
 				}
 			})
 		})
-		if p.filter == prFilterAll {
+		if p.showHistory() {
 			a.ensureHistory()
 		}
 		list := a.visiblePRs()
-		if p.filter == prFilterAttention {
+		if p.scope == queueFailed || p.scope == "" && p.filter == prFilterAttention {
 			ids := failedIDs(list)
 			if len(ids) > 1 {
 				ui.Row(c).FillWidth().Padding(sp1, sp3, sp2, sp3).AlignItems(ui.Center).Children(func() {
@@ -126,21 +136,18 @@ func (a *App) prList(c *ui.Context) {
 			if p.row == i {
 				secondary = pal(c).AccentText
 			}
-			ui.Column(c).FillWidth().Height(58).Padding(8, 12).Gap(3).Children(func() {
+			ui.Column(c).FillWidth().Height(76).Padding(8, 12).Gap(3).Children(func() {
 				ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
 					dot(c, kindTone(it.Kind)).Tooltip(a.T(kindKey(it.Kind)))
 					ui.Text(c, prRef(it.Repo, it.Number)).Grow(1).SingleLine().TruncateMiddle().FontSize(fsBody).FontWeight(600)
-					label := a.relTime(it.Activity)
-					if it.Kind == kindRunning || it.Kind == kindCI || label == "" {
-						label = a.T(kindKey(it.Kind))
-					}
-					muted(c, label).TextColor(secondary).SingleLine().Shrink(0)
+					muted(c, a.rowTime(it)).TextColor(secondary).SingleLine().Shrink(0)
 				})
 				title := it.Title
 				if title == "" {
 					title = a.reason(it)
 				}
-				muted(c, title).TextColor(secondary).SingleLine().FillWidth().Tooltip(title)
+				ui.Text(c, title).FontSize(fsBody).SingleLine().FillWidth().Tooltip(title)
+				a.queueLine(c, it, p.row == i)
 			})
 		}).FillWidth().Grow(1).Children(func() {
 			if len(list) == 0 {
@@ -155,7 +162,7 @@ func (a *App) prList(c *ui.Context) {
 		if p.selected != p.target {
 			p.target = ""
 		}
-		if p.filter == prFilterAll {
+		if p.showHistory() {
 			a.historyFooter(c)
 		}
 	})
@@ -167,7 +174,7 @@ func (a *App) selectedPR() (PRItem, bool) {
 			return it, true
 		}
 	}
-	if a.prs.filter == prFilterAll {
+	if a.prs.showHistory() {
 		for _, it := range a.prs.history.rows {
 			if it.Key == a.prs.selected {
 				return it, true
@@ -181,6 +188,10 @@ func (a *App) selectedPR() (PRItem, bool) {
 }
 
 func (a *App) reason(it PRItem) string {
+	return a.prReason(it, true)
+}
+
+func (a *App) prReason(it PRItem, includeTime bool) string {
 	if it.Historical {
 		return a.T("pr.historical")
 	}
@@ -217,8 +228,8 @@ func (a *App) reason(it PRItem) string {
 	if rule := it.View.MatchedRuleName; rule != "" {
 		r += " · " + rule
 	}
-	if cur := it.View.Current; cur != nil && cur.NextAt.After(time.Now()) {
-		r += " · " + a.relTime(cur.NextAt)
+	if cur := it.View.Current; includeTime && cur != nil && cur.NextAt.After(time.Now()) {
+		r = strings.TrimSpace(r + "  " + a.Tf("queue.next", fmtClock(cur.NextAt)))
 	}
 	return strings.TrimSpace(r)
 }
@@ -226,6 +237,9 @@ func (a *App) reason(it PRItem) string {
 func (a *App) stage(s string) string {
 	if _, ok := catalog["stage."+s]; ok {
 		return a.T("stage." + s)
+	}
+	if progress, ok := strings.CutPrefix(s, "directions "); ok {
+		return a.T("stage.directions") + " " + progress
 	}
 	return strings.ReplaceAll(s, "_", " ")
 }
@@ -253,7 +267,7 @@ func (a *App) identity() string {
 	return s.Config.ActiveGitHubUser
 }
 
-func (a *App) prsView(c *ui.Context) {
+func (a *App) chooseDefaultFilter() {
 	p := &a.prs
 	if !p.filterChosen && len(a.snap.Items) > 0 {
 		p.filter = prFilterAll
@@ -266,14 +280,21 @@ func (a *App) prsView(c *ui.Context) {
 				p.filter = prFilterActive
 			}
 		}
-		p.filterChosen = true
+		// Show available rows during a partial first poll. Let a complete
+		// snapshot choose again unless the user has picked a filter.
+		p.filterChosen = a.snap.workbenchCurrent()
 	}
+}
+
+func (a *App) prsView(c *ui.Context) {
+	p := &a.prs
+	a.chooseDefaultFilter()
 	w, _ := c.Size()
 	if p.split == 0 {
 		p.split = 342
 	}
 	p.split = max(242, min(p.split, w-navWidth(c)-348))
-	if a.snap.PRsErr != nil || a.snap.DraftErr != nil || a.snap.PRsStale {
+	if a.snap.Online && !a.snap.workbenchCurrent() {
 		if banner(c, toneWarning, a.T("pr.stale"), a.T("common.refresh")) {
 			a.wake()
 		}
@@ -298,20 +319,28 @@ func prID(v state.PRKey) string { return fmt.Sprintf("%s#%d", v.FullName(), v.Nu
 
 func init() {
 	register(map[string]msg{
-		"pr.attention":   {"需处理", "Inbox", "要対応"},
-		"pr.active":      {"进行中", "Active", "進行中"},
-		"pr.all":         {"全部", "All", "すべて"},
-		"pr.search":      {"搜索 PR、仓库或作者", "Search PRs, repos, authors", "PR、リポジトリ、作成者"},
-		"pr.manual":      {"手动审查", "Review a PR", "手動レビュー"},
-		"pr.failures":    {"%d 个失败", "%d failed", "失敗 %d 件"},
-		"pr.retryAll":    {"全部重试", "Retry all", "すべて再試行"},
-		"pr.batch":       {"批量重试进度", "Batch progress", "一括再試行の進捗"},
-		"pr.noMatches":   {"没有匹配的 PR", "No matching PRs", "一致する PR はありません"},
-		"pr.noSelection": {"选择一个 PR 查看详情", "Select a PR to see details", "PR を選んで詳細を表示"},
-		"pr.history":     {"加载更早的审查", "Load older reviews", "過去のレビューを読み込む"},
-		"pr.historical":  {"历史记录，当前状态未知", "Past review, current state unknown", "履歴、現在の状態は不明"},
-		"pr.posted":      {"已发布", "Published", "公開済み"},
-		"pr.stale":       {"PR 或草稿信息未更新，操作已暂停", "PR or draft data is stale. Actions are paused.", "PR または下書きの更新に失敗しました。操作は停止中です。"},
+		"queue.next":       {"下次检查 %s", "Next check %s", "次回の確認 %s"},
+		"stage.prepare":    {"准备变更", "Preparing changes", "変更を準備中"},
+		"stage.survey":     {"调查变更", "Surveying changes", "変更を調査中"},
+		"stage.plan":       {"规划审查", "Planning review", "レビューを計画中"},
+		"stage.directions": {"审查方向", "Directions", "レビュー観点"},
+		"stage.recheck":    {"复核历史意见", "Rechecking findings", "以前の指摘を再確認中"},
+		"stage.filter":     {"筛选意见", "Filtering findings", "指摘を選別中"},
+		"stage.save":       {"保存草稿", "Saving draft", "下書きを保存中"},
+		"pr.attention":     {"需处理", "Inbox", "要対応"},
+		"pr.active":        {"进行中", "Active", "進行中"},
+		"pr.all":           {"全部", "All", "すべて"},
+		"pr.search":        {"搜索 PR、仓库或作者", "Search PRs, repos, authors", "PR、リポジトリ、作成者"},
+		"pr.manual":        {"手动审查", "Review a PR", "手動レビュー"},
+		"pr.failures":      {"%d 个失败", "%d failed", "失敗 %d 件"},
+		"pr.retryAll":      {"全部重试", "Retry all", "すべて再試行"},
+		"pr.batch":         {"批量重试进度", "Batch progress", "一括再試行の進捗"},
+		"pr.noMatches":     {"没有匹配的 PR", "No matching PRs", "一致する PR はありません"},
+		"pr.noSelection":   {"选择一个 PR 查看详情", "Select a PR to see details", "PR を選んで詳細を表示"},
+		"pr.history":       {"加载更早的审查", "Load older reviews", "過去のレビューを読み込む"},
+		"pr.historical":    {"历史记录，当前状态未知", "Past review, current state unknown", "履歴、現在の状態は不明"},
+		"pr.posted":        {"已发布", "Published", "公開済み"},
+		"pr.stale":         {"PR 或草稿信息未更新，操作已暂停", "PR or draft data is stale. Actions are paused.", "PR または下書きの更新に失敗しました。操作は停止中です。"},
 	})
 }
 
