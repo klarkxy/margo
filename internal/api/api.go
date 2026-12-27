@@ -594,7 +594,7 @@ func NewServer(b Backend) *Handler {
 		if !decode(w, r, &body) {
 			return
 		}
-		if (r.URL.Path == retryReviewPath) != (body.Target != nil) {
+		if (r.URL.Path == retryReviewPath || r.URL.Path == retryAttemptPath) != (body.Target != nil) {
 			writeError(w, fmt.Errorf("%w: retry requires a review target", runner.ErrUsage))
 			return
 		}
@@ -657,20 +657,35 @@ func NewServer(b Backend) *Handler {
 			}
 		}
 		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, FSBackend: body.FSBackend}
-		var id string
-		if body.Target != nil {
-			id, err = eng.RetryFailed(r.Context(), key, params, *body.Target)
-		} else {
-			id, err = eng.Request(r.Context(), key, params, via)
+		switch r.URL.Path {
+		case retryReviewPath:
+			via = "tray"
+		case retryAttemptPath:
+			via = engine.ViaCLIRetry
 		}
+		receipt, err := eng.RequestReceipt(r.Context(), key, params, via, body.Target)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"pr": key.String(), "attempt_id": id})
+		writeJSON(w, 200, receipt)
 	}
 	h.mux.HandleFunc("POST /api/reviews", requestReview)
 	h.mux.HandleFunc("POST "+retryReviewPath, requestReview)
+	h.mux.HandleFunc("POST "+retryAttemptPath, requestReview)
+	h.mux.HandleFunc("GET "+requestProgressPath+"{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if !state.ValidRequestID(id) {
+			writeError(w, fmt.Errorf("%w: invalid request ID", runner.ErrUsage))
+			return
+		}
+		progress, err := eng.ReviewRequest(r.Context(), id)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, 200, progress)
+	})
 
 	cancelReview := func(w http.ResponseWriter, r *http.Request) {
 		var body struct {

@@ -171,6 +171,7 @@ type prState struct {
 	checksHeldUntil     time.Time
 	checksCancel        context.CancelFunc
 
+	requestOrigin  *pullVersion // in-process identity until a CLI request has a verified login
 	runs           runIndex
 	historyRev     uint64
 	summaries      []policy.AttemptSummary
@@ -249,6 +250,7 @@ type AttemptView struct {
 	client      *gh.Client          // Live GitHub client when started before identity discovery.
 	token       string              // Active client token snapshot when client was captured.
 	ID          string              `json:"id"`
+	RequestID   string              `json:"request_id,omitempty"`
 	PR          string              `json:"pr"`
 	Head        string              `json:"head,omitempty"`
 	Trigger     policy.Trigger      `json:"trigger,omitempty"`
@@ -347,6 +349,7 @@ type Engine struct {
 	maxWatchDay          int64
 	replayedAttempts     int
 	lastByDraft          map[string]string
+	lastByRequest        map[string]string // latest manual attempt in start order, including preflight failures
 	deferred             map[string]deferredPublication
 	watchStarts          []time.Time
 	tokenSpends          []tokenSpend

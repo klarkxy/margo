@@ -18,22 +18,28 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+const receiptID = "0000000000001aaaaaaaaaaaaaaaa"
+
 type prStubService struct {
-	mu           sync.Mutex
-	server       *httptest.Server
-	attempt      engine.AttemptView
-	attempts     map[string]engine.AttemptView
-	view         engine.PRView
-	attemptID    string
-	params       state.ReviewParams
-	onReview     func()
-	onPull       func(w http.ResponseWriter) bool
-	onAttempt    func(id string, w http.ResponseWriter) bool
-	cancelled    atomic.Int32
-	reviewCalls  atomic.Int32
-	pullCalls    atomic.Int32
-	attemptCalls atomic.Int32
-	draftPreview string
+	mu            sync.Mutex
+	server        *httptest.Server
+	attempt       engine.AttemptView
+	requestID     string
+	reused        bool
+	progressCalls atomic.Int32
+	progress      func(n int32) engine.ReviewProgress
+	targeted      atomic.Int32
+	conflict      bool
+	view          engine.PRView
+	attemptID     string
+	params        state.ReviewParams
+	onReview      func()
+	onAttempt     func(id string, w http.ResponseWriter) bool
+	cancelled     atomic.Int32
+	reviewCalls   atomic.Int32
+	pullCalls     atomic.Int32
+	attemptCalls  atomic.Int32
+	draftPreview  string
 }
 
 func newPRStubService(t *testing.T) *prStubService {
@@ -42,7 +48,6 @@ func newPRStubService(t *testing.T) *prStubService {
 	svc := &prStubService{
 		draftPreview: "preview-body\n",
 		view:         engine.PRView{Key: state.NewPRKey("o", "r", 7)},
-		attempts:     map[string]engine.AttemptView{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/reviews", func(w http.ResponseWriter, r *http.Request) {
@@ -52,12 +57,40 @@ func newPRStubService(t *testing.T) *prStubService {
 			t.Errorf("decode review request: %v", err)
 		}
 		onReview := svc.onReview
-		id := svc.attemptID
+		id, request, reused := svc.attemptID, svc.requestID, svc.reused
 		svc.mu.Unlock()
 		if onReview != nil {
 			onReview()
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"pr": "o/r#7", "attempt_id": id})
+		if request == "" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"pr": "o/r#7", "attempt_id": id})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(engine.ReviewReceipt{PR: state.NewPRKey("o", "r", 7), RequestID: request, AttemptID: id, Reused: reused, Account: "me"})
+	})
+	mux.HandleFunc("GET /api/reviews/requests/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("id") != receiptID || svc.progress == nil {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(svc.progress(svc.progressCalls.Add(1)))
+	})
+	mux.HandleFunc("POST /api/reviews/cancel-target", func(w http.ResponseWriter, r *http.Request) {
+		svc.targeted.Add(1)
+		var body struct {
+			PR     string
+			Target engine.ReviewTarget
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.PR != "o/r#7" ||
+			body.Target != (engine.ReviewTarget{RequestID: receiptID, Head: "head", Account: "me"}) {
+			t.Errorf("wrong conditional cancellation %+v: %v", body, err)
+		}
+		if svc.conflict {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "changed"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("POST /api/reviews/cancel", func(w http.ResponseWriter, r *http.Request) {
 		svc.cancelled.Add(1)
@@ -66,12 +99,8 @@ func newPRStubService(t *testing.T) *prStubService {
 	mux.HandleFunc("GET /api/pulls/o/r/7", func(w http.ResponseWriter, r *http.Request) {
 		svc.pullCalls.Add(1)
 		svc.mu.Lock()
-		onPull := svc.onPull
 		view := svc.view
 		svc.mu.Unlock()
-		if onPull != nil && onPull(w) {
-			return
-		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"pull": view})
 	})
 	mux.HandleFunc("GET /api/attempts/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -79,10 +108,7 @@ func newPRStubService(t *testing.T) *prStubService {
 		id := r.PathValue("id")
 		svc.mu.Lock()
 		onAttempt := svc.onAttempt
-		attempt, ok := svc.attempts[id]
-		if !ok {
-			attempt = svc.attempt
-		}
+		attempt := svc.attempt
 		svc.mu.Unlock()
 		if onAttempt != nil && onAttempt(id, w) {
 			return
@@ -123,17 +149,23 @@ func TestPRQueueJSONWithStubService(t *testing.T) {
 	}
 }
 
-func TestPRFastAttemptFoundThroughLastAndPrintsPreview(t *testing.T) {
+func requestProgress(status string, attempt *engine.AttemptView) engine.ReviewProgress {
+	p := engine.ReviewProgress{PR: state.NewPRKey("o", "r", 7), Account: "me", RequestID: receiptID, State: status}
+	if attempt != nil {
+		a := *attempt
+		a.RequestID = receiptID
+		p.Attempt = &a
+	}
+	return p
+}
+
+func TestPRFastAttemptFoundByReceiptAndPrintsPreview(t *testing.T) {
 	svc := newPRStubService(t)
 	started := time.Now().Add(-150 * time.Millisecond)
 	svc.attempt = manualAttempt("0000000000001aaaaaaaa", state.OutcomeSucceeded, started)
 	svc.attempt.DraftID = "d1"
-	svc.onReview = func() {
-		svc.mu.Lock()
-		a := svc.attempt
-		svc.view.Last = &a
-		svc.mu.Unlock()
-	}
+	svc.requestID = receiptID
+	svc.progress = func(int32) engine.ReviewProgress { return requestProgress("finished", &svc.attempt) }
 	var code int
 	out, stderr := captureOutput(t, func() { code = runPR([]string{"o/r#7"}) })
 	if code != 0 {
@@ -172,18 +204,43 @@ func TestPRExitCodesForFailureAndRefusal(t *testing.T) {
 }
 
 func TestPRCancelCancelsReviewRequest(t *testing.T) {
-	svc := newPRStubService(t)
-	svc.view.Request = &state.Request{Via: "cli"}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan int, 1)
-	go func() { done <- runPRContext(ctx, []string{"o/r#7"}) }()
-	for svc.reviewCalls.Load() == 0 || svc.pullCalls.Load() < 2 {
-		time.Sleep(time.Millisecond)
-	}
-	cancel()
-	code := <-done
-	if code != 3 || svc.cancelled.Load() != 1 {
-		t.Fatalf("exit=%d cancel calls=%d", code, svc.cancelled.Load())
+	for _, mode := range []string{"queued", "reused", "replaced", "conflict", "lost", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			svc := newPRStubService(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			svc.requestID = receiptID
+			svc.reused, svc.conflict = mode == "reused", mode == "conflict"
+			svc.progress = func(n int32) engine.ReviewProgress {
+				if n == 1 {
+					cancel()
+				}
+				p := requestProgress("queued", nil)
+				p.Target = &engine.ReviewTarget{RequestID: receiptID, Head: "head", Account: "me"}
+				if mode == "replaced" {
+					p.Target.RequestID = "0000000000002bbbbbbbbbbbbbbbb"
+				}
+				return p
+			}
+			switch mode {
+			case "lost":
+				svc.onReview = func() { cancel(); panic(http.ErrAbortHandler) }
+			case "legacy":
+				svc.requestID = ""
+				svc.attemptID = "0000000000001aaaaaaaa"
+				svc.onAttempt = func(string, http.ResponseWriter) bool { cancel(); return true }
+			}
+			var code int
+			_, stderr := captureOutput(t, func() { code = runPRContext(ctx, []string{"o/r#7"}) })
+			want := int32(0)
+			if mode == "queued" || mode == "conflict" {
+				want = 1
+			}
+			if code != 3 || svc.reviewCalls.Load() != 1 || svc.cancelled.Load() != 0 || svc.targeted.Load() != want ||
+				strings.Contains(stderr, "Canceled review request.") != (mode == "queued") {
+				t.Fatalf("code=%d reviews=%d blind=%d targeted=%d stderr=%s", code, svc.reviewCalls.Load(), svc.cancelled.Load(), svc.targeted.Load(), stderr)
+			}
+		})
 	}
 }
 
@@ -210,25 +267,12 @@ func TestPRDoesNotHijackPreExistingFinishedAttempt(t *testing.T) {
 	next := manualAttempt("0000000000002aaaaaaaa", state.OutcomeSucceeded, now)
 	next.DraftID = "d1"
 	svc.view.Last = &prior
-	svc.attempts[prior.ID] = prior
-	svc.attempts[next.ID] = next
-	var polls atomic.Int32
-	svc.onReview = func() {
-		svc.mu.Lock()
-		svc.view.Request = &state.Request{Via: "cli"}
-		svc.mu.Unlock()
-	}
-	svc.onPull = func(w http.ResponseWriter) bool {
-		if svc.reviewCalls.Load() == 0 {
-			return false
+	svc.requestID = receiptID
+	svc.progress = func(n int32) engine.ReviewProgress {
+		if n < 3 {
+			return requestProgress("queued", nil)
 		}
-		if polls.Add(1) >= 3 {
-			svc.mu.Lock()
-			svc.view.Last = &next
-			svc.view.Request = nil
-			svc.mu.Unlock()
-		}
-		return false
+		return requestProgress("finished", &next)
 	}
 	var code int
 	out, stderr := captureOutput(t, func() { code = runPR([]string{"o/r#7"}) })
@@ -248,29 +292,16 @@ func TestPRSupersededAttemptNoSpamAndStageDeduplicated(t *testing.T) {
 	done.DraftID = "d1"
 
 	svc.attemptID = superseded.ID
-	svc.attempts[superseded.ID] = superseded
-	svc.view.Request = &state.Request{Via: "cli"}
-	svc.view.Last = &superseded
-
-	var pollsAfterSupersede atomic.Int32
-	var secondAttemptPolls atomic.Int32
-	svc.onPull = func(w http.ResponseWriter) bool {
-		if svc.attemptCalls.Load() > 0 && pollsAfterSupersede.Add(1) >= 4 {
-			svc.mu.Lock()
-			r := running
-			svc.view.Running = &r
-			svc.attempts[running.ID] = running
-			svc.mu.Unlock()
+	svc.requestID = receiptID
+	svc.progress = func(n int32) engine.ReviewProgress {
+		switch {
+		case n < 4:
+			return requestProgress("retry", &superseded)
+		case n < 7:
+			return requestProgress("running", &running)
+		default:
+			return requestProgress("finished", &done)
 		}
-		return false
-	}
-	svc.onAttempt = func(id string, w http.ResponseWriter) bool {
-		if id == running.ID && secondAttemptPolls.Add(1) >= 3 {
-			svc.mu.Lock()
-			svc.attempts[running.ID] = done
-			svc.mu.Unlock()
-		}
-		return false
 	}
 
 	var code int

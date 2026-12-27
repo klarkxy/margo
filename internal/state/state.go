@@ -123,14 +123,24 @@ type ReviewParams struct {
 }
 
 type Request struct {
-	RetryAccount   string       `json:"retry_account,omitempty"`
-	BatchAccount   string       `json:"batch_account,omitempty"`
-	BatchAttemptID string       `json:"batch_attempt_id,omitempty"`
-	Head           string       `json:"head,omitempty"`
-	ID             string       `json:"id,omitempty"`
-	Params         ReviewParams `json:"params"`
-	RequestedAt    time.Time    `json:"requested_at"`
-	Via            string       `json:"via"`
+	Account         string       `json:"account,omitempty"` // CLI identity at admission or first discovery.
+	AwaitingAccount bool         `json:"awaiting_account,omitempty"`
+	RetryAttemptID  string       `json:"retry_attempt_id,omitempty"`
+	RetryAccount    string       `json:"retry_account,omitempty"`
+	BatchAccount    string       `json:"batch_account,omitempty"`
+	BatchAttemptID  string       `json:"batch_attempt_id,omitempty"`
+	Head            string       `json:"head,omitempty"`
+	ID              string       `json:"id,omitempty"`
+	Params          ReviewParams `json:"params"`
+	RequestedAt     time.Time    `json:"requested_at"`
+	Via             string       `json:"via"`
+}
+
+func (r *Request) ReviewAccount() string {
+	if r.RetryAccount != "" {
+		return r.RetryAccount
+	}
+	return r.Account
 }
 
 type FindingEntry struct {

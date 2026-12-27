@@ -34,7 +34,7 @@ func isFatalPollError(err error) bool {
 	var apiErr *api.Error
 	if errors.As(err, &apiErr) {
 		switch apiErr.Status {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict:
 			return true
 		}
 	}
@@ -132,135 +132,55 @@ func runPRContext(parent context.Context, args []string) int {
 	if client == nil {
 		return code
 	}
-	seenAttempts := map[string]bool{}
-	if !*queue {
-		if preView, preErr := client.PR(ctx, state.NewPRKey(owner, repo, number)); preErr == nil {
-			if preView.Last != nil && preView.Last.ID != "" {
-				seenAttempts[preView.Last.ID] = true
-			}
-			if preView.Running != nil && preView.Running.ID != "" {
-				seenAttempts[preView.Running.ID] = true
-			}
-		}
-	}
-	requestedAt := time.Now()
-	key, attemptID, err := client.RequestReview(ctx, ref, params, "cli")
+	receipt, err := client.RequestReviewReceipt(ctx, ref, params, "cli")
 	if err != nil {
 		if ctx.Err() != nil {
-			cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = client.CancelReview(cancelCtx, state.NewPRKey(owner, repo, number).String())
-			cancelTimeout()
-			fmt.Fprintln(os.Stderr, "Canceled review request.")
+			fmt.Fprintln(os.Stderr, "Submission unconfirmed. The review may still run. No cancellation sent.")
 			return 3
 		}
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}
 	if *queue {
-		if *asJSON {
-			if err := writeJSON(map[string]string{"pr": key.String(), "attempt_id": attemptID}); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				return 1
-			}
-		} else {
-			fmt.Printf("Queued review of %s\n", key.String())
-		}
-		return 0
+		return printReceipt(receipt, "Queued review of", *asJSON)
 	}
-
-	progress := reviewProgress(os.Stderr, *asJSON)
-	lastStage := ""
-	pollErrors := 0
-	for {
-		if ctx.Err() != nil {
-			cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = client.CancelReview(cancelCtx, key.String())
-			cancelTimeout()
-			fmt.Fprintln(os.Stderr, "Canceled review request.")
+	if receipt.RequestID == "" && receipt.AttemptID == "" {
+		fmt.Fprintln(os.Stderr, missingReceipt)
+		return 3
+	}
+	if receipt.RequestID != "" && !*asJSON {
+		fmt.Fprintf(os.Stderr, "Track with margo jobs wait %s\n", receipt.RequestID)
+	}
+	attempt, err := waitForReview(ctx, client, &receipt, reviewProgress(os.Stderr, *asJSON))
+	if err != nil {
+		if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+			stopReview(client, receipt)
 			return 3
 		}
-		if attemptID == "" {
-			view, err := client.PR(ctx, key)
-			if err != nil {
-				if ctx.Err() != nil {
-					continue
-				}
-				pollErrors++
-				if isFatalPollError(err) || pollErrors >= maxPRPollErrors {
-					fmt.Fprintln(os.Stderr, err)
-					return exitCode(err)
-				}
-			} else {
-				pollErrors = 0
-				matchesRequest := func(attempt *engine.AttemptView) bool {
-					return attempt != nil && !seenAttempts[attempt.ID] && attempt.Trigger == "manual" && !attempt.StartedAt.Before(requestedAt.Add(-time.Second))
-				}
-				if matchesRequest(view.Running) {
-					attemptID = view.Running.ID
-				} else if matchesRequest(view.Last) {
-					attemptID = view.Last.ID
-				}
-				if attemptID == "" && view.Request == nil && view.Running == nil {
-					fmt.Fprintln(os.Stderr, "Review request was cleared before an attempt started (the PR may be closed).")
-					return 3
-				}
-			}
-		} else {
-			attempt, err := client.Attempt(ctx, attemptID)
-			if err != nil {
-				if ctx.Err() != nil {
-					continue
-				}
-				pollErrors++
-				if isFatalPollError(err) || pollErrors >= maxPRPollErrors {
-					fmt.Fprintln(os.Stderr, err)
-					return exitCode(err)
-				}
-			} else {
-				pollErrors = 0
-				if attempt.Stage != "" && attempt.Stage != lastStage {
-					progress(attempt.Stage)
-					lastStage = attempt.Stage
-				}
-				if !attempt.FinishedAt.IsZero() {
-					switch attempt.Outcome {
-					case state.OutcomeSucceeded:
-						if attempt.DraftID == "" {
-							fmt.Fprintln(os.Stderr, "Review finished without a draft.")
-							return 1
-						}
-						return printPRResult(ctx, client, attempt, *asJSON, *verbose)
-					case state.OutcomeSuperseded, state.OutcomeInterrupted, state.OutcomeStopped:
-						seenAttempts[attempt.ID] = true
-						view, viewErr := client.PR(ctx, key)
-						if viewErr == nil && view.Request != nil {
-							fmt.Fprintf(os.Stderr, "Attempt %s ended (%s); waiting for the next attempt.\n", attempt.ID, attempt.Outcome)
-							attemptID = ""
-							lastStage = ""
-							break
-						}
-						fmt.Fprintf(os.Stderr, "Review attempt %s (%s).\n", attempt.Outcome, attemptID)
-						return 3
-					default:
-						message := attemptErrorText(attempt, cfg.Language)
-						if message != "" {
-							fmt.Fprintln(os.Stderr, message)
-						}
-						if attempt.ErrorClass == "refused" {
-							return 3
-						}
-						if attempt.ErrorClass == "usage" {
-							return 2
-						}
-						return 1
-					}
-				}
-			}
+		fmt.Fprintln(os.Stderr, err)
+		return exitCode(err)
+	}
+	switch attempt.Outcome {
+	case state.OutcomeSucceeded:
+		if attempt.DraftID == "" {
+			fmt.Fprintln(os.Stderr, "Review finished without a draft.")
+			return 1
 		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(prPollInterval):
+		return printPRResult(ctx, client, attempt, *asJSON, *verbose)
+	case state.OutcomeSuperseded, state.OutcomeInterrupted, state.OutcomeStopped:
+		fmt.Fprintf(os.Stderr, "Review attempt %s (%s).\n", attempt.Outcome, attempt.ID)
+		return 3
+	default:
+		if message := attemptErrorText(attempt, cfg.Language); message != "" {
+			fmt.Fprintln(os.Stderr, message)
 		}
+		switch attempt.ErrorClass {
+		case "refused":
+			return 3
+		case "usage":
+			return 2
+		}
+		return 1
 	}
 }
 
@@ -272,17 +192,23 @@ func printPRResult(ctx context.Context, client interface {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}
+	if draft.ID != attempt.DraftID || attempt.PR != "" && state.NewPRKey(draft.Owner, draft.Repo, draft.Number).String() != attempt.PR ||
+		attempt.Head != "" && !strings.EqualFold(draft.HeadSHA, attempt.Head) {
+		fmt.Fprintln(os.Stderr, "Draft does not match the review attempt.")
+		return 3
+	}
 	meta := sink.Metadata{Model: attempt.Model, Usage: llmUsage(attempt.Usage), Assessment: finding.CloneAssessment(draft.Assessment), Excluded: sinkExcluded(draft.Excluded), IncompleteDirections: draft.IncompleteDirections, Coverage: store.CloneCoverageSummary(draft.Coverage), Warnings: draft.Warnings, LogDir: attempt.LogDir}
 	if asJSON {
 		payload := struct {
 			DraftID    string            `json:"draft_id"`
+			RequestID  string            `json:"request_id,omitempty"`
 			AttemptID  string            `json:"attempt_id"`
 			Findings   []finding.Finding `json:"findings"`
 			Metadata   sink.Metadata     `json:"metadata"`
 			Since      string            `json:"since,omitempty"`
 			FullReason string            `json:"full_reason,omitempty"`
 			Rechecks   []finding.Recheck `json:"rechecks,omitempty"`
-		}{DraftID: draft.ID, AttemptID: attempt.ID, Findings: draft.Findings, Metadata: meta, Since: draft.Since, FullReason: draft.FullReason, Rechecks: draft.Rechecks}
+		}{DraftID: draft.ID, RequestID: attempt.RequestID, AttemptID: attempt.ID, Findings: draft.Findings, Metadata: meta, Since: draft.Since, FullReason: draft.FullReason, Rechecks: draft.Rechecks}
 		data, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)

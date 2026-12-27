@@ -734,6 +734,18 @@ func TestConcurrentSaveAndAppend(t *testing.T) {
 	}
 }
 
+func TestValidRequestID(t *testing.T) {
+	const id = "0000000000001aaaaaaaaaaaaaaaa"
+	if !ValidRequestID(id) || ValidAttemptID(id) {
+		t.Fatal("request ID not distinguished from attempt ID")
+	}
+	for _, invalid := range []string{"", "legacy-1", id[:21], id[:28], id + "a", id[:28] + "G", id[:28] + "/"} {
+		if ValidRequestID(invalid) {
+			t.Errorf("accepted request ID %q", invalid)
+		}
+	}
+}
+
 func TestValidAttemptID(t *testing.T) {
 	for _, tc := range []struct {
 		id   string

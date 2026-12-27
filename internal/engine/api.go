@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"strings"
 	"time"
 
@@ -108,49 +107,81 @@ func (e *Engine) RecheckClosed(ctx context.Context, k state.PRKey, client *gh.Cl
 }
 
 func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParams, via string) (string, error) {
-	return e.requestReview(ctx, k, p, via, nil)
+	receipt, err := e.RequestReceipt(ctx, k, p, via, nil)
+	return receipt.AttemptID, err
 }
 
-func (e *Engine) requestReview(ctx context.Context, k state.PRKey, p state.ReviewParams, via string, retry *ReviewTarget) (string, error) {
+// RequestReceipt returns the ID persisted or reused on this actor turn.
+// A later snapshot may already belong to another request for the same PR.
+func (e *Engine) RequestReceipt(ctx context.Context, k state.PRKey, p state.ReviewParams, via string, retry *ReviewTarget) (ReviewReceipt, error) {
 	if via == string(policy.TriggerBatchRetry) {
-		return "", ErrBatchInvalid
+		return ReviewReceipt{}, ErrBatchInvalid
 	}
-	return callActor(e, ctx, func() (string, error) {
-		if retry != nil && !e.matchesFailure(k, *retry) {
-			return "", ErrReviewChanged
+	return callActor(e, ctx, func() (ReviewReceipt, error) {
+		pr := e.prs[k]
+		if pr != nil && pr.obs != nil && pr.obs.State == "closed" {
+			return ReviewReceipt{}, fmt.Errorf("%w: PR %s is closed; only open PRs can be reviewed", runner.ErrRefused, k)
 		}
-		if existing, ok := e.prs[k]; ok && existing.obs != nil && existing.obs.State == "closed" {
-			return "", fmt.Errorf("%w: PR %s is closed; only open PRs can be reviewed", runner.ErrRefused, k)
+		pending := e.book.Request(k)
+		cli := via == "cli" || via == ViaCLIRetry
+		if cli && !e.receiptAccountMatches("") {
+			return ReviewReceipt{}, ErrReviewChanged
 		}
-		if pending := e.book.Request(k); pending != nil && pending.RetryAccount == "" && reflect.DeepEqual(pending.Params, p) && pending.Via == via {
-			if pr := e.prs[k]; pr != nil && pr.running != nil && pr.running.attempt.RequestID == pending.ID {
-				return pr.running.attempt.ID, nil
+		var source string
+		if retry != nil {
+			if via == ViaCLIRetry {
+				if !e.matchesCLIRetry(k, *retry, p) {
+					return ReviewReceipt{}, ErrReviewChanged
+				}
+				source = retry.AttemptID
+			} else if !e.matchesFailure(k, *retry) {
+				return ReviewReceipt{}, ErrReviewChanged
 			}
-			return "", nil
+		}
+		if pending != nil && pending.RetryAccount == "" && pending.RetryAttemptID == source &&
+			pending.Params == p && pending.Via == via {
+			if cli && (!state.ValidRequestID(pending.ID) || !e.matchesRequestOwner(pr, pending)) {
+				return ReviewReceipt{}, ErrReviewChanged
+			}
+			return e.receipt(k, pending.ID, true), nil
+		}
+		if source != "" && (pending != nil || pr.running != nil || pr.publishing || pr.ready) {
+			return ReviewReceipt{}, ErrReviewChanged
 		}
 		now := e.clock.Now()
 		req := state.Request{ID: newRequestID(now), Params: p, RequestedAt: now, Via: via}
+		var origin *pullVersion
+		if cli {
+			req.Account, req.RetryAttemptID = e.displayLogin(), source
+			if req.Account == "" {
+				v := e.pullVersion(k)
+				if v.identity != "" {
+					v.requestID = req.ID
+					origin, req.AwaitingAccount = &v, true
+				}
+			}
+		}
 		if retry != nil {
-			req.Head, req.RetryAccount = retry.Head, retry.Account
+			req.Head = retry.Head
+			if !cli {
+				req.RetryAccount = retry.Account
+			}
 		}
 		if err := e.book.SetRequest(k, req); err != nil {
 			e.logf("request %s: %v", k, err)
-			return "", err
+			return ReviewReceipt{}, err
 		}
-		pr := e.pr(k)
+		pr = e.pr(k)
+		pr.requestOrigin = origin
 		pr.cancelChecks()
 		pr.cancelDetail()
 		pr.dirty = true
-		prevRunning := pr.running
 		if pr.running != nil && pr.running.cause == "" {
 			pr.running.cause = causeSuperseded
 			pr.running.cancel()
 		}
 		e.decideAndDispatch([]state.PRKey{k})
-		if pr.running != nil && pr.running != prevRunning && pr.running.attempt.Trigger == policy.TriggerManual {
-			return pr.running.attempt.ID, nil
-		}
-		return "", nil
+		return e.receipt(k, req.ID, false), nil
 	})
 }
 

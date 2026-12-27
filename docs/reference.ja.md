@@ -192,8 +192,13 @@ margo discard <draft-id>
 margo serve
 margo serve status
 margo jobs
+margo pr 'owner/repo#123' --queue --json
+margo jobs <request-id> --json
+margo jobs wait <request-id> --timeout 2h --json
 margo jobs retry <attempt-id>
 ```
+
+キュー待ちで `attempt_id` が空でも、`pr --queue --json` と `jobs retry --json` は `request_id` を返します。`jobs` で状態を確認し、`jobs wait` で同じリクエストの自動再試行を追跡できます。同じオプションで再送して既存のリクエストを再利用した場合、Ctrl-C で待機だけを終了します。旧サービスでは、明示的に返された試行 ID のみ追跡できます。
 
 コマンド一覧は `margo --help`、個別のフラグや例は `margo help <command> [<subcommand>]`、実際に適用される既定値と優先順位は `margo config explain` で確認できます。
 

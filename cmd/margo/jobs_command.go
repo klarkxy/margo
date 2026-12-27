@@ -47,16 +47,16 @@ func runJobs(args []string) int {
 	fs.SetOutput(os.Stderr)
 	asJSON := fs.Bool("json", false, "write JSON")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "Usage: margo jobs [attempt ID] [--json]\n       margo jobs <wait|retry> --help")
+		fmt.Fprintln(fs.Output(), "Usage: margo jobs [attempt ID or request ID] [--json]\n       margo jobs <wait|retry> --help")
 		fs.PrintDefaults()
 	}
 	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() > 1 {
-		return reportJobError(*asJSON, "", "", 2, errors.New("expected at most one attempt ID"))
+		return reportJobError(*asJSON, "", "", 2, errors.New("expected at most one attempt ID or request ID"))
 	}
-	if fs.NArg() == 1 && !state.ValidAttemptID(fs.Arg(0)) {
+	if fs.NArg() == 1 && !state.ValidAttemptID(fs.Arg(0)) && !state.ValidRequestID(fs.Arg(0)) {
 		return reportJobError(*asJSON, fs.Arg(0), "", 2, fmt.Errorf("invalid attempt ID %q", fs.Arg(0)))
 	}
 	ctx := context.Background()
@@ -67,6 +67,20 @@ func runJobs(args []string) int {
 	client, err := serviceClient(ctx)
 	if err != nil {
 		return reportJobError(*asJSON, reqID, "", 1, serviceStartError(err))
+	}
+	if state.ValidRequestID(reqID) {
+		p, err := client.ReviewRequest(ctx, reqID)
+		if err != nil {
+			return reportJobError(*asJSON, reqID, "", exitCode(err), err)
+		}
+		if *asJSON {
+			return writeJobJSON(p, 0)
+		}
+		fmt.Printf("Request %s for %s: %s\n", reqID, p.PR, describeRequest(p))
+		if p.Attempt != nil {
+			printAttemptDetail(*p.Attempt, cliLanguage())
+		}
+		return 0
 	}
 	if fs.NArg() == 1 {
 		attempt, err := client.Attempt(ctx, fs.Arg(0))
@@ -195,7 +209,8 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 	var timeoutFlag *string
 	var freshFlag *bool
 	if action == "wait" {
-		timeoutFlag = fs.String("timeout", defaultJobWaitTimeout.String(), "maximum time polling for the attempt (e.g. 10m)")
+		usage = "Usage: margo jobs wait <attempt ID or request ID> [--json]"
+		timeoutFlag = fs.String("timeout", defaultJobWaitTimeout.String(), "maximum time polling for the review (e.g. 10m)")
 		usage += " [--timeout DURATION]\n\nTimeout (exit 4) or Ctrl-C stops waiting without canceling the attempt."
 	} else if action == "retry" {
 		freshFlag = fs.Bool("fresh", false, "ignore any saved review checkpoint and start from scratch")
@@ -214,10 +229,14 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 		defer stop()
 	}
 	if fs.NArg() != 1 {
+		if action == "wait" {
+			return reportJobError(*asJSON, "", "", 2, errors.New("expected one attempt ID or request ID"))
+		}
 		return reportJobError(*asJSON, "", "", 2, errors.New("expected one attempt ID"))
 	}
 	id := fs.Arg(0)
-	if !state.ValidAttemptID(id) {
+	byRequest := action == "wait" && state.ValidRequestID(id)
+	if !byRequest && !state.ValidAttemptID(id) {
 		return reportJobError(*asJSON, id, "", 2, fmt.Errorf("invalid attempt ID %q", id))
 	}
 	var timeout time.Duration
@@ -238,6 +257,9 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 		if err != nil {
 			return reportJobError(*asJSON, id, "", exitCode(err), err)
 		}
+		if attempt.ID != id {
+			return reportJobError(*asJSON, id, "", 3, engine.ErrReviewChanged)
+		}
 		if attempt.Outcome == "" {
 			return reportJobError(*asJSON, id, "", exitCode(runner.ErrRefused), fmt.Errorf("%w: attempt %s is still running", runner.ErrRefused, id))
 		}
@@ -253,33 +275,35 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 			params = *attempt.Params
 		}
 		params.Fresh = freshFlag != nil && *freshFlag
-		key, attemptID, err := client.RequestReview(ctx, attempt.PR, params, engine.ViaCLIRetry)
+		receipt, err := client.RetryAttempt(ctx, attempt, params)
 		if err != nil {
 			return reportJobError(*asJSON, id, "", exitCode(err), err)
 		}
-		if *asJSON {
-			return writeJobJSON(map[string]string{"pr": key.String(), "attempt_id": attemptID}, 0)
-		}
-		fmt.Printf("Retried %s", attempt.PR)
-		if attemptID != "" {
-			fmt.Printf(" (attempt %s)", attemptID)
-		}
-		fmt.Println()
-		return 0
+		return printReceipt(receipt, "Retried", *asJSON)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	attempt, err := waitForAttempt(ctx, client, id)
+	var attempt engine.AttemptView
+	kind := "attempt"
+	if byRequest {
+		kind = "request"
+		attempt, err = waitForReview(ctx, client, &engine.ReviewReceipt{RequestID: id}, reviewProgress(os.Stderr, *asJSON))
+	} else {
+		attempt, err = waitForAttempt(ctx, client, id)
+	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		return reportJobError(*asJSON, id, "timeout", jobWaitTimeoutExit, fmt.Errorf("timed out waiting for attempt %s", id))
+		return reportJobError(*asJSON, id, "timeout", jobWaitTimeoutExit, fmt.Errorf("timed out waiting for %s %s", kind, id))
 	case errors.Is(err, context.Canceled):
-		return reportJobError(*asJSON, id, "interrupted", 3, fmt.Errorf("stopped waiting for attempt %s", id))
+		return reportJobError(*asJSON, id, "interrupted", 3, fmt.Errorf("stopped waiting for %s %s", kind, id))
 	case err != nil:
 		return reportJobError(*asJSON, id, "", exitCode(err), err)
 	}
-	code, _ := attemptTerminalExit(attempt.Outcome)
+	code, terminal := attemptTerminalExit(attempt.Outcome)
+	if !terminal {
+		return reportJobError(*asJSON, id, "", 1, fmt.Errorf("unknown review outcome %q", attempt.Outcome))
+	}
 	nextStep := ""
 	if attempt.Outcome == state.OutcomeSucceeded && attempt.DraftID != "" {
 		nextStep = "margo drafts "
@@ -294,7 +318,7 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 			NextStep string `json:"next_step,omitempty"`
 		}{attempt, nextStep}, code)
 	}
-	fmt.Printf("Attempt %s %s\n", id, emptyDash(attempt.Outcome))
+	fmt.Printf("Attempt %s %s\n", attempt.ID, emptyDash(attempt.Outcome))
 	printPublication(attempt)
 	if attempt.Error != "" {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", attemptErrorText(attempt, cliLanguage()))
@@ -320,6 +344,9 @@ func waitForAttempt(ctx context.Context, client interface {
 		}
 		if err != nil {
 			return engine.AttemptView{}, err
+		}
+		if attempt.ID != id {
+			return engine.AttemptView{}, engine.ErrReviewChanged
 		}
 		if !attempt.FinishedAt.IsZero() {
 			return attempt, nil

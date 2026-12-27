@@ -45,7 +45,6 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	started := map[string]*AttemptView{}
 	finished := map[string]state.AttemptEvent{}
 	published := map[string]*state.Publication{}
-	requestIDs := map[string]string{}
 	appliedFinish := map[string]bool{}
 	recoverFailed := false
 
@@ -99,7 +98,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		e.indexFinishedAttempt(pr, view)
 		pr.summaries = append(pr.summaries, policy.AttemptSummary{
 			ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
-			RequestID: requestIDs[view.ID],
+			RequestID: view.RequestID,
 			Outcome:   view.Outcome, UserCanceled: ev.UserCanceled, ErrorClass: view.ErrorClass,
 			StartedAt: view.StartedAt, FinishedAt: view.FinishedAt,
 		})
@@ -128,6 +127,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			view := &AttemptView{
 				login:     ev.Login,
 				ID:        ev.ID,
+				RequestID: ev.RequestID,
 				PR:        ev.PR,
 				Head:      ev.Head,
 				Trigger:   trigger,
@@ -137,7 +137,6 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			}
 			started[ev.ID] = view
 			e.indexStartedAttempt(view)
-			requestIDs[ev.ID] = ev.RequestID
 			pr := e.pr(key)
 			pr.gen = 0
 			if trigger == policy.TriggerBatchRetry && ev.At.After(e.lastBatchStart) {

@@ -13,6 +13,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine/enginetest"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 func seedAttemptEvents(t *testing.T, h *enginetest.Harness, attempt engine.AttemptView) {
@@ -23,6 +24,7 @@ func seedAttemptEvents(t *testing.T, h *enginetest.Harness, attempt engine.Attem
 	}
 	if err := h.Store.AppendAttempt(state.AttemptEvent{
 		Ev: state.EvStarted, ID: attempt.ID, At: started, PR: attempt.PR, Head: attempt.Head,
+		Login: "me", RequestID: attempt.RequestID,
 		Trigger: string(attempt.Trigger), Retry: attempt.Retry, Params: attempt.Params,
 	}); err != nil {
 		t.Fatal(err)
@@ -53,9 +55,12 @@ func seedAttemptEvents(t *testing.T, h *enginetest.Harness, attempt engine.Attem
 
 func seedJobFixture(t *testing.T, attempt engine.AttemptView) *cliServiceFixture {
 	t.Helper()
-	return newCLIServiceFixtureSeeded(t, nil, nil, func(h *enginetest.Harness) {
+	f := newCLIServiceFixtureSeeded(t, nil, nil, func(h *enginetest.Harness) {
+		h.Watcher.Results = []watch.Result{{Me: "me"}}
 		seedAttemptEvents(t, h, attempt)
 	})
+	f.harness.ReleasePoll()
+	return f
 }
 
 func TestJobsLegacyIDRachesServiceAndShowsPublicationSeparately(t *testing.T) {
@@ -280,7 +285,7 @@ func TestJobsRetryDoesNotOverrideTooLarge(t *testing.T) {
 func TestJobsRetryPreservesParamsAndRefusesRunningAttempt(t *testing.T) {
 	origParams := state.ReviewParams{Model: "m", Effort: "high", Full: true, Intensity: "heavy"}
 	finished := engine.AttemptView{
-		ID: "0000000000005aaaaaaaa", PR: "o/r#3", Head: "abc", Trigger: "manual",
+		ID: "0000000000005aaaaaaaa", RequestID: receiptID, PR: "o/r#3", Head: "abc", Trigger: "manual",
 		StartedAt: time.Now().Add(-time.Minute), FinishedAt: time.Now(), Outcome: state.OutcomeFailed,
 		Params: &origParams,
 	}
@@ -293,16 +298,17 @@ func TestJobsRetryPreservesParamsAndRefusesRunningAttempt(t *testing.T) {
 	}
 	var retried struct {
 		PR        string `json:"pr"`
+		RequestID string `json:"request_id"`
 		AttemptID string `json:"attempt_id"`
 	}
-	if err := json.Unmarshal([]byte(out), &retried); err != nil || retried.PR != "o/r#3" || retried.AttemptID == "" {
+	if err := json.Unmarshal([]byte(out), &retried); err != nil || retried.PR != "o/r#3" || !state.ValidRequestID(retried.RequestID) || retried.RequestID == finished.RequestID || retried.AttemptID == "" {
 		t.Fatalf("retry json = %q err=%v", out, err)
 	}
-	if r := fixture.harness.Book.Request(state.NewPRKey("o", "r", 3)); r == nil || r.Via != engine.ViaCLIRetry {
+	if r := fixture.harness.Book.Request(state.NewPRKey("o", "r", 3)); r == nil || r.Via != engine.ViaCLIRetry || r.ID != retried.RequestID || r.RetryAttemptID != finished.ID {
 		t.Fatalf("retry not identified: %+v", r)
 	}
 	newAttempt, ok := fixture.harness.Engine.Attempt(retried.AttemptID)
-	if !ok || newAttempt.Params == nil || *newAttempt.Params != origParams {
+	if !ok || newAttempt.RequestID != retried.RequestID || newAttempt.Params == nil || *newAttempt.Params != origParams {
 		t.Fatalf("retried attempt params = %+v (ok=%v), want %+v", newAttempt.Params, ok, origParams)
 	}
 

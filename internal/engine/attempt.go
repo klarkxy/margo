@@ -121,7 +121,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	client, token := e.liveClient()
 	view := &AttemptView{
 		login: ev.Login, client: client, token: token,
-		ID: attempt.ID, PR: pr.key.String(), Head: head, Trigger: attempt.Trigger,
+		ID: attempt.ID, RequestID: attempt.RequestID, PR: pr.key.String(), Head: head, Trigger: attempt.Trigger,
 		Retry: attempt.Retry, Params: paramsCopy, StartedAt: now,
 	}
 	e.indexStartedAttempt(view)

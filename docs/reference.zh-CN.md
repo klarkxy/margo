@@ -186,8 +186,13 @@ margo discard <draft-id>
 margo serve
 margo serve status
 margo jobs
+margo pr 'owner/repo#123' --queue --json
+margo jobs <request-id> --json
+margo jobs wait <request-id> --timeout 2h --json
 margo jobs retry <attempt-id>
 ```
+
+即使排队时 `attempt_id` 为空，`pr --queue --json` 和 `jobs retry --json` 也会返回 `request_id`。用 `jobs` 查询排队状态，或用 `jobs wait` 跟踪同一请求的自动重试。同参数重复提交可能复用待处理请求，此时按 Ctrl-C 只会停止等待。连接旧服务时，CLI 只能跟踪服务明确返回的执行 ID。
 
 命令列表见 `margo --help`，具体参数及示例可用 `margo help <command> [<subcommand>]` 查看，当前生效默认值与覆盖来源见 `margo config explain`。
 

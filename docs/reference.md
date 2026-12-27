@@ -186,8 +186,13 @@ margo discard <draft-id>
 margo serve
 margo serve status
 margo jobs
+margo pr 'owner/repo#123' --queue --json
+margo jobs <request-id> --json
+margo jobs wait <request-id> --timeout 2h --json
 margo jobs retry <attempt-id>
 ```
+
+`pr --queue --json` and `jobs retry --json` return a `request_id` even when `attempt_id` is still empty. Pass it to `jobs` to check the queue or to `jobs wait` to follow automatic retries. A repeated submission with the same options can reuse a pending request. Ctrl-C stops waiting for a reused request without canceling it. With an older service, the CLI can only follow an explicitly returned attempt ID.
 
 Run `margo --help` for the command list, or `margo help <command> [<subcommand>]` for flags and examples, and `margo config explain` for effective defaults and precedence.
 

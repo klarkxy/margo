@@ -162,7 +162,14 @@ func ValidAttemptID(id string) bool {
 		}
 		return true
 	}
-	if len(id) != 21 {
+	return validHexID(id, 21)
+}
+
+// Request IDs use the same millisecond prefix as attempts, with 8 random bytes.
+func ValidRequestID(id string) bool { return validHexID(id, 29) }
+
+func validHexID(id string, size int) bool {
+	if len(id) != size {
 		return false
 	}
 	for _, c := range id {
