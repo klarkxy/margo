@@ -30,7 +30,7 @@ func reviewPlan(d store.Draft, body string, comments []gh.ReviewComment, comment
 		id = d.Posted.PublishID
 	default:
 		for _, r := range d.Rechecks {
-			if _, requested := d.ReplyRequests[r.ID]; requested {
+			if _, requested := d.ReplyRequests[r.ID]; requested || r.ExecutionFailed {
 				continue
 			}
 			if root := commentIDs[r.ID]; r.Status == finding.RecheckResolved && root > 0 {

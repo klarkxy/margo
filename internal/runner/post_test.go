@@ -247,6 +247,11 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 				reviews = append([]map[string]any{{"id": 122, "body": otherBody, "commit_id": request.CommitID, "state": "PENDING", "user": map[string]string{"login": "margo"}}}, reviews...)
 			}
 			_ = json.NewEncoder(w).Encode(reviews)
+		case r.Method == http.MethodDelete && r.URL.Path == "/repos/o/r/pulls/7/reviews/122":
+			ts.mu.Lock()
+			ts.omitPendingListItem = true
+			ts.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodDelete && r.URL.Path == "/repos/o/r/pulls/7/reviews/125":
 			ts.mu.Lock()
 			defer ts.mu.Unlock()
