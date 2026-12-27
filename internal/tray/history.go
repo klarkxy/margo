@@ -21,8 +21,11 @@ var errAttemptCursor = errors.New("invalid attempt cursor")
 // The attempt browser and the PR list share one journal read. Only the
 // latter collapses attempts by PR, and the live PR always takes precedence.
 type historyPage struct {
-	rows     []PRItem
-	attempts []engine.AttemptView
+	rows []PRItem
+	// Keep the complete cursor order, including ID-only placeholders for
+	// filtered attempts. Both views use only the visible records below.
+	journal  []engine.AttemptView
+	attempts []*engine.AttemptView
 	before   string
 	done     bool
 	err      error
@@ -57,9 +60,14 @@ func matchesPRQuery(it PRItem, q string) bool {
 	return strings.Contains(strings.ToLower(it.Key+" "+it.Title+" @"+it.Author), q)
 }
 
+func (a *App) canLoadHistory() bool {
+	return a.snap.Online && !a.snap.accountPending && a.currentAccount(a.snap.accountEpoch) &&
+		!a.isBusy("github.action") && !a.isBusy("history")
+}
+
 func (a *App) ensureHistory() {
 	p, s := &a.prs.history, a.snap
-	if !s.Online || a.isBusy("history") {
+	if !a.canLoadHistory() {
 		return
 	}
 	age := s.FetchedAt.Sub(p.checked)
@@ -118,7 +126,7 @@ func (a *App) loadHistory(more bool) {
 
 func (a *App) fetchHistory(more, incremental bool) {
 	p, s := &a.prs.history, a.snap
-	if !s.Online || a.isBusy("history") || more && p.done {
+	if !a.canLoadHistory() || more && p.done {
 		return
 	}
 	account := p.account
@@ -128,14 +136,14 @@ func (a *App) fetchHistory(more, incremental bool) {
 	var tail []engine.AttemptView
 	if more {
 		before = p.before
-	} else if len(p.attempts) > 0 {
+	} else if len(p.journal) > 0 {
 		stop = p.before
 		if incremental {
-			i := len(p.attempts) - 1
-			for i > 0 && p.attempts[i].Outcome != "" {
+			i := len(p.journal) - 1
+			for i > 0 && (p.journal[i].PR == "" || p.journal[i].Outcome != "") {
 				i--
 			}
-			stop, tail = p.attempts[i].ID, p.attempts[i+1:]
+			stop, tail = p.journal[i].ID, p.journal[i+1:]
 		}
 	}
 	var rows []engine.AttemptView
@@ -169,32 +177,37 @@ func (a *App) fetchHistory(more, incremental bool) {
 			rows, done = append(rows, tail...), endKnown
 		}
 		if more {
-			existing := make(map[string]bool, len(p.attempts))
-			for _, at := range p.attempts {
+			existing := make(map[string]bool, len(p.journal))
+			for _, at := range p.journal {
 				existing[at.ID] = true
 			}
 			if slices.ContainsFunc(rows, func(at engine.AttemptView) bool { return existing[at.ID] }) {
 				p.err, p.retryMore = errAttemptCursor, false
 				return
 			}
-			rows = append(slices.Clone(p.attempts), rows...)
+			rows = append(slices.Clone(p.journal), rows...)
 		}
-		p.setAttempts(rows, done)
+		p.setAttempts(rows, done, a.snap.reviewScope())
 	})
 }
 
-func (p *historyPage) setAttempts(entries []engine.AttemptView, done bool) {
+func (p *historyPage) setAttempts(entries []engine.AttemptView, done bool, scope reviewScope) {
 	p.revision++
-	p.before, p.done, p.attempts = "", done, entries
+	p.before, p.done, p.journal = "", done, entries
 	if len(entries) > 0 {
 		p.before = entries[len(entries)-1].ID
 	}
-	p.rows = nil
+	p.rows, p.attempts = nil, nil
 	seen := map[string]bool{}
 	for i := range entries {
 		at := &entries[i]
 		key, err := state.ParsePRKey(at.PR)
-		if err != nil || seen[key.String()] {
+		if err != nil || !scope.includes(key.FullName(), attemptLogin(at)) {
+			*at = engine.AttemptView{ID: at.ID}
+			continue
+		}
+		p.attempts = append(p.attempts, at)
+		if seen[key.String()] {
 			continue
 		}
 		seen[key.String()] = true
@@ -215,7 +228,7 @@ func (p *historyPage) setAttempts(entries []engine.AttemptView, done bool) {
 
 func (a *App) historyFooter(c *ui.Context) {
 	p := &a.prs.history
-	disabled := a.isBusy("history") || !a.snap.Online
+	disabled := !a.canLoadHistory()
 	if p.err != nil {
 		message := firstLine(errText(p.err))
 		if errors.Is(p.err, errAttemptCursor) {

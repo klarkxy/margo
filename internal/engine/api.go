@@ -404,7 +404,7 @@ func (e *Engine) attemptsByDraftIDsLocked(ids []string) map[string]DraftAttempt 
 			continue
 		}
 		if view := e.attempts[attemptID]; view != nil {
-			item := DraftAttempt{AttemptView: *view}
+			item := DraftAttempt{AttemptView: view.displayAttempt()}
 			if view.Publish != nil && view.Publish.Status == PublicationDeferred {
 				if d, ok := e.takeoverCandidate(draftID, owners[draftID]); ok {
 					item.CanTakeOver = e.book.CanTakeOverDraft(draftID, d.key, d.head)

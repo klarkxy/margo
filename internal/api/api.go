@@ -817,6 +817,7 @@ func NewServer(b Backend) *Handler {
 				if !ok {
 					continue
 				}
+				summaries[i].ReviewLogin = a.ReviewLogin
 				summaries[i].Trigger = string(a.Trigger)
 				if a.Publish != nil {
 					summaries[i].PublishStatus = a.Publish.Status

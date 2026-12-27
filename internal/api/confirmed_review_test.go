@@ -301,14 +301,14 @@ func TestDraftTakeoverUpdatesWarmSummaryAndClearsRetry(t *testing.T) {
 		return items[0]
 	}
 	before := fetch()
-	if before.PublishStatus != engine.PublicationDeferred || !before.TakeoverSupported || !before.CanTakeOver || !before.PublishRetryAt.Equal(retry) {
+	if before.ReviewLogin != "me" || before.PublishStatus != engine.PublicationDeferred || !before.TakeoverSupported || !before.CanTakeOver || !before.PublishRetryAt.Equal(retry) {
 		t.Fatalf("missing plan: %+v", before)
 	}
 	if err := client.TakeOverDraft(t.Context(), d.ID, d.HeadSHA, "me"); err != nil {
 		t.Fatal(err)
 	}
 	after := fetch()
-	if after.Status != store.DraftOpen || after.CanTakeOver || after.PublishStatus != "skipped" || after.PublishReason != engine.ReasonManualTakeover || !after.PublishRetryAt.IsZero() {
+	if after.ReviewLogin != "me" || after.Status != store.DraftOpen || after.CanTakeOver || after.PublishStatus != "skipped" || after.PublishReason != engine.ReasonManualTakeover || !after.PublishRetryAt.IsZero() {
 		t.Fatalf("stale auto-post plan: %+v", after)
 	}
 }
