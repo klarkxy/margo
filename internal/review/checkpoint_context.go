@@ -268,3 +268,30 @@ func (c *checkpointCoordinator) finish(opts Options) {
 		}
 	}
 }
+
+var errWorkerWindow = errors.New("survey prefix and worker task exceed the context window input budget")
+
+// A saved plan skips the planner's window check. Validate the actual slot,
+// tools and task before rebasing a worker tail. Even if the tail is rejected,
+// the fresh request must fit. Never edit the shared prefix or saved summary.
+func (opts Options) fitRestoredWorker(cfg *agent.RunConfig, initial []llm.Part) error {
+	if opts.restoredSurvey == nil || len(cfg.History) < 2 {
+		return nil
+	}
+	task := llm.Message{Role: "user", Parts: initial}
+	if cfg.PromptFits(append(slices.Clip(cfg.History), task)) {
+		return nil
+	}
+	summary := strings.TrimSpace(opts.restoredSurvey.Text)
+	request := []llm.Message{cfg.History[0], llm.TextMessage("assistant", summary), task}
+	const notice = "\n[Survey summary shortened to fit the context window. Verify details in the code.]"
+	for !cfg.PromptFits(request) {
+		if len(summary) == 0 {
+			return errWorkerWindow
+		}
+		summary = clipUTF8(summary, len(summary)/2)
+		request[1].Parts[0].Text = summary + notice
+	}
+	cfg.History = markLastPartCache(request[:2])
+	return nil
+}

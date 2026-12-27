@@ -483,6 +483,10 @@ func runRecheckWithCheckpoint(
 	if history != nil {
 		initial = []llm.Part{{Kind: llm.PartText, Text: task}}
 	}
+	if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
+		finish(slot.wrap(err))
+		return out
+	}
 	activeStart := time.Now()
 	res, err := cp.runAgent(ctx, "recheck", slot.Client, cfg, initial, fileReader.seedFromResumedTurnCheckpoint)
 	obs.RecordTiming(activeStart, time.Now())

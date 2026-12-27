@@ -9,9 +9,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
 )
 
 func TestCheckpointRestoredSurveyFitsPlannerRequest(t *testing.T) {
@@ -312,5 +314,78 @@ func TestCheckpointRebaseRestoresOnlyDeliveredReceiptRange(t *testing.T) {
 				t.Fatal("accepted unprovable receipt")
 			}
 		}
+	}
+}
+
+func TestCheckpointRestoredPlanBoundsWorkerRequest(t *testing.T) {
+	for _, endpoint := range []string{"m", "backup"} {
+		t.Run(endpoint, func(t *testing.T) {
+			opts, common, _, key := legacyFixture(t)
+			task := surveyTaskForOpts(common, opts, opts.checklists)
+			summary := "Verify locking. " + strings.Repeat("并发路径需核对。", 6000)
+			history := syntheticSurveyHistory(common, task, summary)
+			c, release := beginCheckpoint(opts, common, key)
+			c.recordSurveyDone(agent.Result{Text: summary, Messages: history}, AgentReport{Name: "survey"}, task)
+			c.recordDirectionsDone([]Direction{{Name: "done", Focus: "a.go"}, {Name: "pending", Focus: "x.go"}}, nil, AgentReport{Name: "planner"}, plannerCache{warm: true}, true)
+			c.recordReviewerDone("d:1", "reviewer-d1", nil, nil, AgentReport{Name: "reviewer-d1"})
+			if endpoint == "m" {
+				tail := append(history, llm.TextMessage("user", "review direction 2"), llm.TextMessage("assistant", strings.Repeat("oversized tail", 16000)), llm.TextMessage("user", "old turn"))
+				c.saveTurn("reviewer-d2", agent.TurnCheckpoint{Model: "m", CompletedTurns: 1, BaseHistoryLen: 2, Messages: tail})
+			}
+			release()
+			opts.ContextWindow, opts.Model = 32_000, endpoint
+			current := BuildCommonWithBudget(opts.Input, opts.Language, opts.ContextWindow)
+			client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
+			opts.Client = client
+			_, err := Run(t.Context(), opts)
+			if err != nil || len(client.requests) != 1 {
+				t.Fatalf("want only pending worker, requests=%d err=%v", len(client.requests), err)
+			}
+			req := client.requests[0]
+			if got := agent.EstimatePromptTokens(req.System, req.Tools, req.Messages); got >= opts.ContextWindow*7/8 {
+				t.Fatalf("worker sent %d tokens into a %d window", got, opts.ContextWindow)
+			}
+			if len(req.Messages) != 3 || req.Messages[0].Parts[0].Text != current.Repository || req.Messages[0].Parts[1].Text != current.Change || !strings.Contains(req.Messages[2].Parts[0].Text, "review direction 2") {
+				t.Fatal("lost prefix, replayed rejected worker or repeated a completed stage")
+			}
+			got := req.Messages[1].Parts[0].Text
+			if !utf8.ValidString(got) || !strings.HasPrefix(got, "Verify locking.") || !strings.Contains(got, "shortened") {
+				t.Fatal("worker did not receive an explicitly bounded summary")
+			}
+		})
+	}
+}
+
+func TestCheckpointRestoredWorkerFitsSlotAndLeavesSharedHistoryIntact(t *testing.T) {
+	common := CommonPrompts{Repository: "repo", Change: "change"}
+	summary := strings.Repeat("原文", 1000)
+	history := syntheticSurveyHistory(common, "survey task", summary)
+	opts := Options{ContextWindow: 128000, FailoverIncomplete: true, restoredSurvey: &agent.Result{Text: summary, Messages: history}}
+	initial := []llm.Part{{Kind: llm.PartText, Text: strings.Repeat("task", 200)}}
+	cfg := agent.RunConfig{ContextWindow: 2500, History: history, System: strings.Repeat("sys ", 300), Tools: []agent.Tool{staticReadTool{out: "example"}}}
+	if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.PromptFits(append(cfg.History, llm.Message{Role: "user", Parts: initial})) || cfg.History[1].Parts[0].Text == summary || history[1].Parts[0].Text != summary {
+		t.Fatal("used the home window, omitted the live task, or mutated shared history")
+	}
+	cfg.History = history
+	cfg.System = strings.Repeat("system", 5000)
+	if err := opts.fitRestoredWorker(&cfg, initial); !errors.Is(err, errWorkerWindow) || !opts.shouldRetryIncomplete(err) {
+		t.Fatalf("unshrinkable worker should permit failover: %v", err)
+	}
+}
+
+func TestCheckpointRestoredRecheckRejectsImpossibleSlotBeforeSending(t *testing.T) {
+	opts, common, _, _ := legacyFixture(t)
+	opts.Input.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
+	history := syntheticSurveyHistory(common, "survey", "summary")
+	client := &sequenceStreamer{}
+	opts.Client = client
+	opts.restoredSurvey = &agent.Result{Text: "summary", Messages: history}
+	opts.ContextWindow = 128
+	result := runRecheckWithCheckpoint(t.Context(), opts, common, nil, &Artifacts{}, nil, nil, func(string, llm.Usage) {}, func(Endpoint) []llm.Message { return history })
+	if !errors.Is(result.err, errWorkerWindow) || len(client.requests) != 0 {
+		t.Fatalf("requests=%d err=%v", len(client.requests), result.err)
 	}
 }

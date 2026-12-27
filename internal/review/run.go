@@ -67,6 +67,7 @@ type Options struct {
 	sessionID      string
 	checklists     *checklistSnapshot
 	surveyTaskText string
+	restoredSurvey *agent.Result
 	metrics        *MetricsCollector
 	scaleBudget    reviewScaleBudget
 	budgetTracker  *softBudgetTracker
@@ -236,7 +237,7 @@ func (opts Options) shouldRetryIncomplete(err error) bool {
 	if err == nil {
 		return false
 	}
-	if opts.FailoverIncomplete && llm.IsFailoverEligibleError(err) {
+	if opts.FailoverIncomplete && (errors.Is(err, errWorkerWindow) || llm.IsFailoverEligibleError(err)) {
 		return true
 	}
 	if opts.RetryIncomplete && llm.IsTransientError(err) {
@@ -583,6 +584,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var surveyReport AgentReport
 		var surveyRestored bool
 		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts, toolset); surveyRestored {
+			opts.restoredSurvey = &surveyRes
 			result.Agents = append(result.Agents, surveyReport)
 		} else {
 			progress("survey")
@@ -1614,6 +1616,10 @@ func runDirectionReviewersWithCheckpoint(
 			}
 			checklistsSection := snap.directionChecklistForHistory(directions[k-1], reviewed, history)
 			initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithBudget(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst, scaleBudget.DirectionMaxTurns)}}
+			if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
+				fail(fmt.Errorf("direction %d: %w", k, slot.wrap(err)))
+				return
+			}
 			activeStart := time.Now()
 			res, err := workerCP.runAgent(ctx, name, slot.Client, cfg, initial, nil)
 			activeEnd := time.Now()
