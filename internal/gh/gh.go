@@ -612,6 +612,12 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	} else {
 		token = c.currentToken()
 	}
+	if bound, ok := ctx.Value(readBindingKey{}).(*ReadBinding); ok && read && (bound.client != c || bound.life.Err() != nil) {
+		return 0, nil, nil, ErrReadHeld
+	}
+	if bound, ok := ctx.Value(writeCredential{}).(string); ok && !read && token != bound {
+		return 0, nil, nil, errors.New("GitHub identity changed before write")
+	}
 	if err := checkPublicationCredential(ctx, token); err != nil {
 		return 0, nil, nil, err
 	}
@@ -1542,6 +1548,13 @@ func (c *Client) ListPullComments(ctx context.Context, owner, repo string, numbe
 		return nil, err
 	}
 	return comments, nil
+}
+
+type writeCredential struct{}
+
+// BindWrite pins the credential used for the live checks to the final HTTP write.
+func (c *Client) BindWrite(ctx context.Context) context.Context {
+	return context.WithValue(ctx, writeCredential{}, c.currentToken())
 }
 
 type publicationCredential struct{}

@@ -108,7 +108,7 @@ margo config explain --repo my-org/service
 margo serve status
 ```
 
-`max_lines` 按变更行数限制审查范围。可在 `config.json` 中全局设置，也可在 `repos[]` 为单个仓库覆盖；仓库级覆盖全局。两层的 `0` 含义不同：全局 `0` 或不填表示不限；仓库级 `0`、`default`、`unlimited` 表示清除单仓覆盖、跟随全局。负数在任一层都会被判为非法配置。该上限只作用于自动轮询审查，托盘或 CLI 手动触发的审查不受限制。行数只统计 Margo 实际会审查的 diff（新增 + 删除行），lockfile、生成文件、二进制等已排除的文件不计入。超限的 PR 在调用模型之前就被跳过并记为 `too_large`，同一 head 不再重试，PR 有新提交后重新判断：
+`max_lines` 按变更行数限制审查范围。可在 `config.json` 中全局设置，也可在 `repos[]` 为单个仓库覆盖；仓库级覆盖全局。两层的 `0` 含义不同：全局 `0` 或不填表示不限；仓库级 `0`、`default`、`unlimited` 表示清除单仓覆盖、跟随全局。负数在任一层都会被判为非法配置。自动轮询审查、托盘单次重试、批量重试和 `margo jobs retry` 都遵守该上限。通过托盘新建手动审查或执行 `margo pr` 时不受该上限限制。行数只统计 Margo 实际会审查的 diff（新增 + 删除行），lockfile、生成文件、二进制等已排除的文件不计入。超限的 PR 在调用模型之前就被跳过并记为 `too_large`，同一 head 不再重试，PR 有新提交后重新判断：
 
 ```sh
 # 自动审查跳过变更超过 5000 行的 PR
@@ -118,6 +118,8 @@ margo repos set my-org/service --max-lines 5000
 margo repos set my-org/service --max-lines unlimited
 margo config explain --repo my-org/service
 ```
+
+即使 PR 有了新提交或行数上限已调整，`margo jobs retry` 仍拒绝原来标记为 `too_large` 的执行 ID。自动监视会重新判断新提交。若要明确跳过行数上限审查当前提交，可用 `margo pr` 新建手动审查。
 
 `--max-lines unlimited`、`--max-lines default` 与 `--max-lines 0` 都是清除单仓覆盖、让该仓库跟随全局 `max_lines`，都不是让该仓库豁免全局上限。全局为 100、单仓覆盖为 5000 时，清除覆盖后该仓库回到 100，`margo config explain --repo` 显示 `source=config`。
 

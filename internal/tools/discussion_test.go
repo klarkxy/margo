@@ -68,6 +68,24 @@ func TestDiscussionCanceledWait(t *testing.T) {
 	}
 }
 
+func TestDiscussionNormalizesOnlyModelText(t *testing.T) {
+	const body = "first\r\nsecond\rthird"
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "body": body}})
+	}))
+	defer s.Close()
+	d := NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, map[int]gh.DiscussionComment{7: {Body: body}})
+	for _, kind := range []string{"body", "comments"} {
+		out, err := (Env{Discussions: d}).readDiscussion(t.Context(), json.RawMessage(fmt.Sprintf(`{"number":7,"kind":%q}`, kind)))
+		if err != nil || !strings.Contains(out, `first\nsecond\nthird`) {
+			t.Fatalf("model %s: %s %v", kind, out, err)
+		}
+	}
+	if d.bodies[7].Body != body {
+		t.Fatal("modified cached input")
+	}
+}
+
 func TestDiscussionCommentCursor(t *testing.T) {
 	long := strings.Repeat("a", 20000) + " tail"
 	snapshot := func(id int, body string) *Discussions {

@@ -34,9 +34,10 @@ func (a *App) repoEditor(c *ui.Context) {
 						continue
 					}
 					if slices.Contains(r.Sources, "invitation") {
-						if ui.Button(c, a.T("repo.accept")).Disabled(a.isBusy("invitation") || !a.snap.Online).Clicked() {
+						login := a.invitationLogin()
+						if a.targetButton(ui.Button(c, a.T("repo.accept")), a.isBusy("invitation") || login == "").Clicked() {
 							p.inviteRepo = r.Name
-							p.inviteIdentity = a.identity()
+							p.inviteIdentity = login
 							p.invite = true
 						}
 					}

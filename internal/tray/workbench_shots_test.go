@@ -151,6 +151,17 @@ func TestWorkbenchShots(t *testing.T) {
 			a.repos.owners = []string{"klarkxy"}
 			a.repos.discovery = true
 		}},
+		{"invite", PageRepos, "zh", func(a *App) {
+			repo := &a.snap.Inventory.Repos[0]
+			repo.Sources = []string{"invitation"}
+			a.repos.selected, a.repos.inviteRepo = repo.Name, repo.Name
+			a.repos.inviteIdentity, a.repos.invite = a.invitationLogin(), true
+		}},
+		{"cancel-review", PagePRs, "ja", func(a *App) {
+			a.openPR("klarkxy/margo", 414)
+			it, _ := a.selectedPR()
+			a.askReview(it, "stop")
+		}},
 		{"usage-small", PageUsage, "en", func(a *App) {}},
 		{"usage-cache", PageUsage, "ja", func(a *App) {
 			a.usage.rangeIdx = len(metricWindows) - 1

@@ -11,6 +11,32 @@ import (
 
 var ErrReadHeld = errors.New("GitHub read waiting for permission")
 
+// ReadBinding keeps a confirmed operation on the same client and credential
+// from scheduling through its last GitHub read. It is never persisted.
+type ReadBinding struct {
+	client *Client
+	life   context.Context // Retired when the client or its credential changes.
+	login  string
+}
+
+type readBindingKey struct{}
+
+func (c *Client) PinReads(login string) *ReadBinding {
+	b := &ReadBinding{client: c, login: login}
+	if c != nil {
+		b.life = c.readLifetime(c.currentToken())
+	}
+	return b
+}
+
+func (b *ReadBinding) Bind(ctx context.Context, c *Client, login string) (context.Context, error) {
+	if c == nil || b.client != c || !strings.EqualFold(b.login, login) ||
+		c.User != "" && !strings.EqualFold(c.User, b.login) || b.life.Err() != nil {
+		return ctx, ErrReadHeld
+	}
+	return context.WithValue(ctx, readBindingKey{}, b), nil
+}
+
 type readAdmissionKey struct{}
 type readAdmission func(ctx context.Context, host, identity, repo, operation string) (record func(error), err error)
 

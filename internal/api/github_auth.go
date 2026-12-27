@@ -575,6 +575,11 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 			return
 		}
 		h.authOpMu.Lock()
+		if err := r.Context().Err(); err != nil {
+			h.authOpMu.Unlock()
+			writeError(w, err)
+			return
+		}
 		if targetLogin != "" {
 			err = h.activateDedicatedAccountLocked(r.Context(), configFile, targetLogin, "", false)
 		} else {
@@ -585,6 +590,11 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 				verified, _ = client.CurrentUser(verifyCtx)
 			}
 			cancel()
+			if err := r.Context().Err(); err != nil {
+				h.authOpMu.Unlock()
+				writeError(w, err)
+				return
+			}
 			var saved store.Config
 			saved, err = h.saveGitHubConfigLocked(configFile, func(cfg *store.Config) {
 				if strings.TrimSpace(cfg.GitHub.User) != "" && cfg.AnyAutoPostEnabled() {
@@ -625,6 +635,13 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 		if existing, gerr := secret.GetGitHub(targetLogin); gerr == nil {
 			hadPrevSecret = true
 			prevSecret = existing
+		}
+		// A logout may have expired while waiting for an invitation PATCH
+		// or reading the rollback secret. Do not start a canceled mutation.
+		if err := r.Context().Err(); err != nil {
+			h.authOpMu.Unlock()
+			writeError(w, err)
+			return
 		}
 		if derr := secret.DeleteGitHub(targetLogin); derr != nil && !errors.Is(derr, secret.ErrNotFound) {
 			h.authOpMu.Unlock()

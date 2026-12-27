@@ -15,7 +15,7 @@ import (
 )
 
 func TestVerifyReply(t *testing.T) {
-	for _, name := range []string{"open", "account", "head", "root", "edit", "body", "quoted", "revoked", "resolved", "forbidden", "missing permission", "missing resolution", "missing thread", "partial", "stalled"} {
+	for _, name := range []string{"open", "legacy CRLF", "account", "head", "root", "edit", "body", "quoted", "revoked", "resolved", "forbidden", "missing permission", "missing resolution", "missing thread", "partial", "stalled"} {
 		t.Run(name, func(t *testing.T) {
 			at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 			q := Recheck{ID: 10, RootID: 9, PR: state.NewPRKey("o", "r", 7), Head: "abc", Triggers: []Trigger{
@@ -29,6 +29,10 @@ func TestVerifyReply(t *testing.T) {
 				q.Triggers[1].Body += "\nreason"
 			}
 			body := "/margo recheck"
+			if name == "legacy CRLF" {
+				body = "/margo recheck\r\nFixed the issue."
+				q.Triggers[1].Body = body
+			}
 			if name == "quoted" {
 				body = "> /margo recheck"
 				q.Triggers[1].Body = body
@@ -98,7 +102,7 @@ func TestVerifyReply(t *testing.T) {
 				identity = `{"login":"bot","id":5}`
 			}
 			err := VerifyReply(t.Context(), c, "bot", 1, q)
-			if (err == nil) != (name == "open") || errors.Is(err, ErrThreadClosed) != (name == "resolved") {
+			if (err == nil) != (name == "open" || name == "legacy CRLF") || errors.Is(err, ErrThreadClosed) != (name == "resolved") {
 				t.Fatalf("VerifyReply returned %v", err)
 			}
 			if c.ViewerID("bot") != 1 {

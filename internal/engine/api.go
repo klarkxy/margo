@@ -108,14 +108,21 @@ func (e *Engine) RecheckClosed(ctx context.Context, k state.PRKey, client *gh.Cl
 }
 
 func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParams, via string) (string, error) {
+	return e.requestReview(ctx, k, p, via, nil)
+}
+
+func (e *Engine) requestReview(ctx context.Context, k state.PRKey, p state.ReviewParams, via string, retry *ReviewTarget) (string, error) {
 	if via == string(policy.TriggerBatchRetry) {
 		return "", ErrBatchInvalid
 	}
 	return callActor(e, ctx, func() (string, error) {
+		if retry != nil && !e.matchesFailure(k, *retry) {
+			return "", ErrReviewChanged
+		}
 		if existing, ok := e.prs[k]; ok && existing.obs != nil && existing.obs.State == "closed" {
 			return "", fmt.Errorf("%w: PR %s is closed; only open PRs can be reviewed", runner.ErrRefused, k)
 		}
-		if pending := e.book.Request(k); pending != nil && reflect.DeepEqual(pending.Params, p) && pending.Via == via {
+		if pending := e.book.Request(k); pending != nil && pending.RetryAccount == "" && reflect.DeepEqual(pending.Params, p) && pending.Via == via {
 			if pr := e.prs[k]; pr != nil && pr.running != nil && pr.running.attempt.RequestID == pending.ID {
 				return pr.running.attempt.ID, nil
 			}
@@ -123,6 +130,9 @@ func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParam
 		}
 		now := e.clock.Now()
 		req := state.Request{ID: newRequestID(now), Params: p, RequestedAt: now, Via: via}
+		if retry != nil {
+			req.Head, req.RetryAccount = retry.Head, retry.Account
+		}
 		if err := e.book.SetRequest(k, req); err != nil {
 			e.logf("request %s: %v", k, err)
 			return "", err
@@ -166,7 +176,7 @@ func (e *Engine) RegisterRetries(ctx context.Context, intents []RetryIntent) (in
 				continue
 			}
 			last := e.attempts[intent.AttemptID]
-			if last == nil || !strings.EqualFold(last.Head, intent.Head) || (last.Outcome != state.OutcomeFailed && last.Outcome != state.OutcomeTimedOut) {
+			if last == nil || last.ErrorClass == policy.ErrClassTooLarge || !strings.EqualFold(last.Head, intent.Head) || (last.Outcome != state.OutcomeFailed && last.Outcome != state.OutcomeTimedOut) {
 				continue
 			}
 			// A scheduled retry already represents this intent.
@@ -191,10 +201,17 @@ func (e *Engine) RegisterRetries(ctx context.Context, intents []RetryIntent) (in
 }
 
 func (e *Engine) Cancel(ctx context.Context, k state.PRKey) error {
+	return e.cancelReview(ctx, k, nil)
+}
+
+func (e *Engine) cancelReview(ctx context.Context, k state.PRKey, target *ReviewTarget) error {
 	return e.call(ctx, func() error {
 		head := ""
 		if pr := e.prs[k]; pr != nil && pr.obs != nil {
 			head = pr.obs.HeadSHA
+		}
+		if target != nil && !e.matchesCancel(k, *target, head) {
+			return ErrReviewChanged
 		}
 		if pr := e.prs[k]; pr != nil && pr.running != nil && pr.running.target != nil && pr.running.cause == "" {
 			if err := e.book.CancelRecheck(k, targetKey(pr.running.target.request)); err != nil {
@@ -213,7 +230,8 @@ func (e *Engine) Cancel(ctx context.Context, k state.PRKey) error {
 			pr.observationSeq++
 			pr.cancelChecks()
 			pr.cancelDetail()
-			if pr.running != nil && pr.running.cause != causeShutdown {
+			// Canceling a replacement must not rewrite the outgoing attempt's outcome.
+			if pr.running != nil && pr.running.cause != causeShutdown && !(target != nil && pr.running.cause == causeSuperseded) {
 				pr.running.cause = causeUserCanceled
 				pr.running.cancel()
 			}
