@@ -67,8 +67,9 @@ func TestVersionIsLocalEvenWithUnreadableConfig(t *testing.T) {
 			t.Fatalf("%s exit=%d stdout=%q stderr=%q", arg, code, out, stderr)
 		}
 	}
-	if !strings.Contains(captureCLIHelp(t, "version", "--help"), "--version") {
-		t.Fatal("missing version help")
+	help := captureCLIHelp(t, "version", "--help")
+	if !strings.Contains(help, "--version") || captureCLIHelp(t, "--version", "--help") != help || captureCLIHelp(t, "--version", "-h") != help {
+		t.Fatal("version aliases must use the same help")
 	}
 	var code int
 	out, _ := captureOutput(t, func() { code = run([]string{"version", "extra"}) })

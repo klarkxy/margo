@@ -231,7 +231,9 @@ func dispatchCLIHelp(args []string, w io.Writer) (int, bool) {
 		return 0, false
 	}
 	path := command
-	if strings.HasPrefix(command, "-") { // Implicit review, e.g. margo --json --help.
+	if command == "--version" {
+		path = "version"
+	} else if strings.HasPrefix(command, "-") { // Implicit review, e.g. margo --json --help.
 		path, rest = "review", args
 	}
 	if len(rest) != 0 {
