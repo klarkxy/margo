@@ -293,6 +293,11 @@ func TestRecheckCapacityBusyMatchesPreparingPriority(t *testing.T) {
 			return fmt.Errorf("expected busy capacity while preparingPriority fills concurrency")
 		}
 		delete(h.engine.preparingPriority, k)
+		h.engine.preparing = map[string]*detailRead{"o/bg": {}}
+		if !h.engine.recheckCapacityBusy() {
+			return fmt.Errorf("recheck would reuse a pending review's slot")
+		}
+		delete(h.engine.preparing, "o/bg")
 		return nil
 	}); err != nil {
 		t.Fatal(err)
