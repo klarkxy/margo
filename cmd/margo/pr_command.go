@@ -73,6 +73,10 @@ func runPRContext(parent context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+	if *draftOnly && !*queue {
+		fmt.Fprintln(os.Stderr, "--draft-only requires --queue")
+		return 2
+	}
 	if *queue && *backend == "layerfs-strict" {
 		fmt.Fprintln(os.Stderr, "--fs=layerfs-strict cannot be used with --queue")
 		return 2

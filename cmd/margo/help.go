@@ -427,8 +427,8 @@ var helpPages = map[string]helpPage{
 	"pr": {
 		args:     "<owner/repo#N | PR URL> [options]",
 		summary:  helpText{"Review a GitHub pull request or queue it for the service.", "审查 GitHub 拉取请求，或将其加入服务队列。", "GitHub のプルリクエストをレビューするか、サービスのキューに追加します。"},
-		examples: []string{`margo pr "owner/repo#42" --queue --json`, `margo pr "owner/repo#42" --json`},
-		note:     helpText{"Use the request_id from --queue --json with margo jobs wait to follow a queued review and its retries. --fs=layerfs-strict runs in the foreground and cannot be combined with --queue.", "用 margo jobs wait 跟踪 --queue --json 返回的 request_id，可跨排队和重试持续等待。--fs=layerfs-strict 在前台运行，不能与 --queue 合用。", "--queue --json が返す request_id を margo jobs wait に渡すと、キュー待ちから再試行まで追跡できます。--fs=layerfs-strict はフォアグラウンドで実行され、--queue とは併用できません。"},
+		examples: []string{`margo pr "owner/repo#42" --queue --draft-only --json`, `margo pr "owner/repo#42" --json`},
+		note:     helpText{"Use the request_id from --queue --json with margo jobs wait. Watched PRs follow automatic posting rules. Add --draft-only to keep this queued result local. Foreground reviews and manual retries remain drafts. --fs=layerfs-strict cannot be combined with --queue.", "用 margo jobs wait 跟踪 --queue --json 返回的 request_id。监控范围内的 PR 沿用自动发布规则。加 --draft-only 只保留本地草稿。前台审查与手动重试仍保留为草稿。--fs=layerfs-strict 不能与 --queue 合用。", "--queue --json の request_id は margo jobs wait で追跡できます。監視中の PR には自動投稿ルールが適用されます。今回をローカルの下書きにするには --draft-only を指定します。フォアグラウンド実行と手動再試行は引き続き下書きです。--fs=layerfs-strict は --queue と併用できません。"},
 	},
 	"drafts": {
 		args:     "[draft-id] [options]",
