@@ -345,15 +345,15 @@ func TestSingleDirectionTaskListsNoOtherDirection(t *testing.T) {
 	}
 }
 
-func TestPlanTaskCarriesChangeScaleAndTarget(t *testing.T) {
+func TestPlanTaskCarriesChangeScaleAndTierWithoutCap(t *testing.T) {
 	input := testInput()
 	input.Diff.Files = append(input.Diff.Files, &diff.File{Path: "y.go", Status: diff.StatusAdded, Added: 4, Deleted: 2})
 	task := PlanTask(input, "en")
-	if !strings.Contains(task, "Change scale: 2 files changed, 5 lines added, 2 lines deleted") {
-		t.Fatalf("change scale missing:\n%s", task)
+	if !strings.Contains(task, "Change scale: 2 files changed, 5 lines added, 2 lines deleted (small).") {
+		t.Fatalf("change scale or tier missing:\n%s", task)
 	}
-	if !strings.Contains(task, "Aim for 1-2 directions") {
-		t.Fatalf("small change target missing:\n%s", task)
+	if strings.Contains(task, "Return at most") || strings.Contains(task, "Aim for") {
+		t.Fatalf("unexpected direction cap or numeric range:\n%s", task)
 	}
 }
 

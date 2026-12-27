@@ -158,9 +158,8 @@ func isOutlineLine(line string, allowMarkdownHeading bool) bool {
 	return false
 }
 
-func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extra []string, complete bool) string {
+func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extra []string, complete, limited bool) string {
 	total := len(lines)
-	limited := hi < total && hi-lo+1 >= defaultReadLines
 	if total == 0 {
 		var out strings.Builder
 		out.WriteString(notesText(notes))

@@ -1382,7 +1382,7 @@ func TestDirectionsRejectEmptyPlan(t *testing.T) {
 	if err == nil {
 		t.Fatal("empty plan accepted")
 	}
-	if !strings.Contains(err.Error(), "between 1 and 12") {
+	if !strings.Contains(err.Error(), "at least 1") {
 		t.Fatalf("unclear error: %v", err)
 	}
 	if _, err := directionsFinish(nil)(raw); err == nil {
@@ -1390,17 +1390,17 @@ func TestDirectionsRejectEmptyPlan(t *testing.T) {
 	}
 }
 
-func TestDirectionsRejectTooManyDirections(t *testing.T) {
-	raw := directionsJSON(13)
-	_, err := decodeDirections(json.RawMessage(raw))
-	if err == nil {
-		t.Fatal("13 directions accepted")
+func TestDirectionsAcceptManyDirections(t *testing.T) {
+	raw := directionsJSON(20)
+	directions, err := decodeDirections(json.RawMessage(raw))
+	if err != nil {
+		t.Fatalf("20 directions rejected: %v", err)
 	}
-	if !strings.Contains(err.Error(), "between 1 and 12") {
-		t.Fatalf("unclear error: %v", err)
+	if len(directions) != 20 {
+		t.Fatalf("got %d directions, want 20", len(directions))
 	}
-	if _, err := directionsFinish(nil)(raw); err == nil {
-		t.Fatal("finish accepted 13 directions")
+	if _, err := directionsFinish(nil)(raw); err != nil {
+		t.Fatalf("finish rejected 20 directions: %v", err)
 	}
 }
 

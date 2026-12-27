@@ -370,7 +370,7 @@ func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSn
 	hints := common.changeHintsFor(opts.Input)
 	scaleBudget := opts.effectiveScaleBudget()
 	writePart(surveyTaskForOpts(common, opts, snap))
-	writePart(planTaskWithHintsAndMax(opts.Input, hints, opts.Language, scaleBudget.MaxDirections))
+	writePart(planTaskWithHints(opts.Input, hints, opts.Language))
 	if snap != nil {
 		writePart(snap.canonicalHash)
 	} else {

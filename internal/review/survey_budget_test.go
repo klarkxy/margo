@@ -22,7 +22,7 @@ func TestSurveyGetsPlainTextTurnHintWithoutDeadline(t *testing.T) {
 		client.responses = append(client.responses, toolCallEvents(string(rune('a'+i)), "read_file", `{"path":"a.go"}`))
 	}
 	client.responses = append(client.responses, terminalEvents("", "1. Purpose\nSurvey.\n2. Facts\nA fact.\n3. Open questions\nNone."))
-	opts := Options{Client: client, Model: "flash", Pool: NewWorkerPool(1), surveyTaskText: "survey", scaleBudget: reviewScaleBudget{SurveyMaxTurns: 12, MaxDirections: 3, DirectionMaxTurns: 16}}
+	opts := Options{Client: client, Model: "flash", Pool: NewWorkerPool(1), surveyTaskText: "survey", scaleBudget: reviewScaleBudget{SurveyMaxTurns: 12, DirectionMaxTurns: 16}}
 	res, _, err := runSurvey(t.Context(), opts, CommonPrompts{Repository: "repo", Change: "diff"}, []agent.Tool{staticReadTool{out: "contents"}}, nil, nil, func(string, llm.Usage) {})
 	if err != nil || len(client.requests) != 8 || res.Stats.LimitReminderFired {
 		t.Fatalf("stats=%+v requests=%d err=%v", res.Stats, len(client.requests), err)
@@ -106,5 +106,36 @@ func TestSurveyWrapUpReservesActiveTime(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+type boundedSurveyStreamer struct {
+	sequenceStreamer
+}
+
+func (*boundedSurveyStreamer) NeedsBoundedOutput(string) bool { return true }
+
+func TestSurveyKeepsFullOutputLimitWhileCappingInputAt45Percent(t *testing.T) {
+	client := &boundedSurveyStreamer{}
+	client.responses = [][]llm.Event{
+		terminalEvents("", "1. Purpose\nSurvey.\n2. Facts\na.go:1.\n3. Open questions\nNone."),
+	}
+	opts := Options{
+		Client:         client,
+		Model:          "deepseek-v4.1-flash",
+		Pool:           NewWorkerPool(1),
+		ContextWindow:  128_000,
+		surveyTaskText: "survey",
+		scaleBudget:    reviewScaleBudget{SurveyMaxTurns: 12, DirectionMaxTurns: 16},
+	}
+	_, _, err := runSurvey(t.Context(), opts, CommonPrompts{Repository: "repo", Change: "diff"}, nil, nil, nil, func(string, llm.Usage) {})
+	if err != nil || len(client.requests) != 1 {
+		t.Fatalf("requests=%d err=%v", len(client.requests), err)
+	}
+	// On a 128k window, halving ContextWindow to 64k used to shrink Flash's
+	// MaxTokens down to ~6-7k. Keeping full ContextWindow + MaxInputTokens=45%
+	// preserves the full 25,600 output budget.
+	if got := client.requests[0].MaxTokens; got != 25_600 {
+		t.Fatalf("survey MaxTokens = %d, want 25600", got)
 	}
 }

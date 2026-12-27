@@ -17,15 +17,15 @@ import (
 
 func TestPlanTargetsAndDirectionsFirst(t *testing.T) {
 	for _, tc := range []struct {
-		files, lines      int
-		intensity, target string
+		files, lines    int
+		intensity, tier string
 	}{
-		{1, 100, "", "1-2 directions for this small"},
-		{1, 101, "", "2-4 directions for this medium"},
-		{1, 401, "", "4-6 directions for this large"},
-		{1, 1200, store.IntensityHeavy, "4-8 directions for this large"},
-		{1, 1201, "", "6-8 directions for this xlarge"},
-		{26, 1, store.IntensityHeavy, "6-10 directions for this xlarge"},
+		{1, 100, "", "small"},
+		{1, 101, "", "medium"},
+		{1, 401, "", "large"},
+		{1, 1200, store.IntensityHeavy, "large"},
+		{1, 1201, "", "xlarge"},
+		{26, 1, store.IntensityHeavy, "xlarge"},
 	} {
 		input := testInput()
 		input.Diff.Files = nil
@@ -34,23 +34,56 @@ func TestPlanTargetsAndDirectionsFirst(t *testing.T) {
 		}
 		input.Diff.Files = append(input.Diff.Files, &diff.File{Path: "ignored", Added: 9999, ExcludedReason: diff.ExclusionSizeLimit})
 		b := reviewScaleBudgetFor(input, tc.intensity)
+		if b.Tier != tc.tier {
+			t.Fatalf("tier for %+v = %q, want %q", tc, b.Tier, tc.tier)
+		}
 		for _, rf := range []bool{false, true} {
-			task := planTaskWithOptionsAndMax(input, "", "en", rf, b.MaxDirections)
-			if !strings.Contains(task, tc.target) || !strings.Contains(task, fmt.Sprintf("Return at most %d directions", b.MaxDirections)) ||
+			task := planTaskWithOptions(input, "", "en", rf)
+			if !strings.Contains(task, fmt.Sprintf("(%s).", tc.tier)) ||
+				strings.Contains(task, "Return at most") || strings.Contains(task, "Aim for") ||
 				!strings.Contains(task, "at most 3 focused questions") || !strings.Contains(task, "optional `files` array with exact paths") {
-				t.Fatalf("wrong target for %+v (reasoning first %v): %s", tc, rf, task)
+				t.Fatalf("wrong plan guidance for %+v (reasoning first %v): %s", tc, rf, task)
 			}
 			_, example, ok := strings.Cut(task, "```json")
 			if !ok {
 				t.Fatal("missing plan example")
 			}
-			for _, s := range []string{example, string(directionsSchemaForMax(rf, b.MaxDirections))} {
+			schema := string(directionsSchemaFor(rf))
+			if strings.Contains(schema, `"maxItems"`) {
+				t.Fatalf("directions schema must not set maxItems: %s", schema)
+			}
+			for _, s := range []string{example, schema} {
 				d, a := strings.Index(s, `"directions":`), strings.Index(s, `"assessment":`)
 				if d < 0 || a < d {
 					t.Fatalf("directions must precede assessment: %s", s)
 				}
 			}
 		}
+	}
+}
+
+func TestXlargePlanAcceptsManyDirectionsAndPreservesCheckpoint(t *testing.T) {
+	opts, key := planningCheckpoint(t, 1201)
+	b := reviewScaleBudgetFor(opts.Input, opts.Intensity)
+	const count = 18
+	for _, rf := range []bool{false, true} {
+		validate := directionsFinishForBudget(rf, b, opts.Input.Diff.Reviewed(), nil)
+		if _, err := validate(directionsJSON(count)); err != nil {
+			t.Fatalf("reasoning-first=%t rejected %d directions: %v", rf, count, err)
+		}
+	}
+	dirs := make([]Direction, count)
+	for i := range count {
+		dirs[i] = Direction{Name: fmt.Sprintf("d%d", i+1), Focus: fmt.Sprintf("risk %d", i+1), Questions: []string{fmt.Sprintf("q%d?", i+1)}}
+	}
+	cp := newCheckpointCoordinator(opts.Checkpoints, key, opts.Model, false)
+	cp.recordSurveyDone(agent.Result{Text: "Survey ready."}, AgentReport{Name: "survey"}, "task")
+	cp.recordDirectionsDone(dirs, nil, AgentReport{Name: "planner"}, plannerCache{warm: true}, true)
+
+	cp.validatePlanningState(b, opts.Input.Diff.Reviewed())
+	saved, err := opts.Checkpoints.Load(key)
+	if err != nil || saved == nil || len(saved.Directions) != count {
+		t.Fatalf("validatePlanningState dropped valid %d-direction plan: saved=%+v err=%v", count, saved, err)
 	}
 }
 

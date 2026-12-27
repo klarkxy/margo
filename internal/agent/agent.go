@@ -36,6 +36,14 @@ func EffortScopedCache(client Streamer, model string) bool {
 	return ok && c.EffortScopedCache(model)
 }
 
+// StableToolChoiceCache reports whether switching tool_choice to "none"
+// invalidates the provider's prompt cache. When true, the agent enforces
+// disabled tools client-side while keeping wire tool_choice stable.
+func StableToolChoiceCache(client Streamer, model string) bool {
+	c, ok := client.(interface{ ToolChoiceNoneBreaksCache(string) bool })
+	return ok && c.ToolChoiceNoneBreaksCache(model)
+}
+
 type RunConfig struct {
 	Model                     string
 	CheckpointModel           string
@@ -50,7 +58,9 @@ type RunConfig struct {
 	MaxTurns                  int
 	MaxTokens                 int
 	ContextWindow             int
+	MaxInputTokens            int
 	ToolOutputCap             int
+	TurnOutputCap             int
 	SearchCheckpointAfter     int
 	SearchCheckpointText      string
 	WrapUpSignal              <-chan WrapUpHint
@@ -66,6 +76,7 @@ type RunConfig struct {
 	Observer                  Observer
 	OnFirstResponse           func()
 	OnReadPage                func(ReadPage)
+	OnToolResults             func(prior []llm.Message, calls []*llm.ToolUse, results []llm.Part)
 	OnLiveEvent               func(LiveEvent)
 }
 
@@ -285,6 +296,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 
 	defs := toolDefs(cfg.Tools)
 	outputLimit := defaultOutputLimit(client, cfg.ContextWindow, cfg.Model)
+	stableToolChoice := StableToolChoiceCache(client, cfg.Model)
 	streamClient := client
 	if outputLimit > 0 {
 		flash.Streamer, flash.structured = client, cfg.Finish != nil
@@ -307,22 +319,28 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, errTokenLimit
 		}
-		turnToolChoice := cfg.ToolChoice
+		toolsDisabled := cfg.ToolChoice == llm.ToolChoiceNone || limitReminderActive || contextFuseActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns)
+		wireToolChoice := cfg.ToolChoice
+		if stableToolChoice && wireToolChoice == llm.ToolChoiceNone {
+			wireToolChoice = ""
+		}
+		if toolsDisabled && !stableToolChoice {
+			wireToolChoice = llm.ToolChoiceNone
+		}
 		turnEffort := cfg.Effort
 		if degradedEffortCap != "" {
 			turnEffort = capEffortToLow(turnEffort)
 		}
 		turnMaxTokens := outputLimit
-		if limitReminderActive || contextFuseActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns) {
-			turnToolChoice = llm.ToolChoiceNone
-		}
 		if contextFuseActive {
-			// The output cap still bounds the final response. Preserve any
-			// effort reduction from stream-drop recovery.
-			if outputLimit > 0 {
-				turnEffort = capEffortToLow(turnEffort)
-			} else if !EffortScopedCache(client, cfg.Model) {
-				turnEffort = ""
+			// Preserve effort on effort-scoped caches; otherwise reduce it
+			// while keeping bounded output limits.
+			if !EffortScopedCache(client, cfg.Model) {
+				if outputLimit > 0 {
+					turnEffort = capEffortToLow(turnEffort)
+				} else {
+					turnEffort = ""
+				}
 			}
 		}
 		if contextFuseActive || completingText {
@@ -333,14 +351,14 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			System:      cfg.System,
 			Messages:    append([]llm.Message(nil), messages...),
 			Tools:       defs,
-			ToolChoice:  turnToolChoice,
+			ToolChoice:  wireToolChoice,
 			MaxTokens:   turnMaxTokens,
 			Effort:      turnEffort,
 			SessionID:   cfg.SessionID,
 			IdleTimeout: cfg.IdleTimeout,
 		}
 		if outputLimit > 0 {
-			if err := flash.beginTurn(&req, cfg.MaxTokens, cum.Total(), stats.FormatRetries > 0); err != nil {
+			if err := flash.beginTurn(&req, cfg.MaxTokens, cum.Total(), stats.FormatRetries > 0, toolsDisabled); err != nil {
 				stats.StopReason = StopReasonContextWindow
 				return Result{Messages: messages, Stats: resultStats()}, err
 			}
@@ -368,20 +386,13 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		var onStreamEvent func(llm.Event)
 		var onStreamRetry func(error, retryInfo)
 		var onFailedUsage func(llm.Usage)
-		releaseFirstResp := func() {
-			if cfg.OnFirstResponse != nil {
-				fn := cfg.OnFirstResponse
-				cfg.OnFirstResponse = nil
-				fn()
-			}
-		}
 		if cfg.OnCheckpoint != nil || cfg.OnLiveEvent != nil {
 			onFailedUsage = func(u llm.Usage) {
 				progress.budgetOutput += u.BudgetOutputTokens()
 				emitLive(cfg.OnLiveEvent, LiveEvent{Kind: LiveEventFailedUsage, Turn: turn, Usage: &u})
 			}
 		}
-		if cfg.OnLiveEvent != nil || cfg.OnFirstResponse != nil || cfg.Logger != nil {
+		if cfg.OnLiveEvent != nil || cfg.Logger != nil {
 			currentTurn := turn
 			if cfg.OnLiveEvent != nil {
 				onStreamEvent = func(ev llm.Event) {
@@ -407,7 +418,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				}
 			}
 			onStreamRetry = func(retryErr error, info retryInfo) {
-				releaseFirstResp()
 				if cfg.Logger != nil {
 					log(cfg.Logger, "stream_retry", info.fields(currentTurn, retryErr))
 				}
@@ -477,7 +487,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				// truncated draft or its reasoning on a bounded request.
 				messages[len(messages)-1] = llm.TextMessage("assistant", "[Incomplete reply omitted at the output limit.]")
 				compact := compactReplyFeedback(cfg.Finish != nil, stats.FormatRetries+1)
-				if flash.low && !flash.used && !completingText && stats.FormatRetries < maxFormatRetries && (stopReason == "length" || stopReason == "max_tokens") {
+				if !flash.disabled && !flash.used && !completingText && stats.FormatRetries < maxFormatRetries && (stopReason == "length" || stopReason == "max_tokens") {
 					compact = flash.feedback(false)
 					useRecovery = true
 				}
@@ -556,9 +566,16 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		toolStart := time.Now()
 		toolCfg := cfg
-		toolCfg.ToolChoice = turnToolChoice
-		results, toolDurations := executeCallsTimedForTurn(ctx, toolCfg, turn, messages, calls, streaks, &reads)
+		if toolsDisabled {
+			toolCfg.ToolChoice = llm.ToolChoiceNone
+		} else {
+			toolCfg.ToolChoice = wireToolChoice
+		}
+		results, toolDurations := executeCallsTimedForTurn(ctx, toolCfg, turn, frozenEnd, messages, calls, streaks, &reads)
 		toolWallDur := time.Since(toolStart)
+		if !toolsDisabled && cfg.OnToolResults != nil {
+			cfg.OnToolResults(messages, calls, results)
+		}
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
 		turnsLeft := cfg.MaxTurns - turn
 		checkTimeNear := func() bool {
@@ -576,7 +593,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		cumAfter := cumulativeUsage()
 		tokenNear := cfg.MaxTokens > 0 && float64(cumAfter.Total()) >= 0.9*float64(cfg.MaxTokens)
 		timeNear := checkTimeNear()
-		estNextTokens, contextNear := checkWindowSafetyFuse(cfg.ContextWindow, lastPromptTokens, cfg.System, req.Tools, messages, reqMsgCount)
+		estNextTokens, contextNear := checkWindowSafetyFuseWithCap(cfg.ContextWindow, cfg.MaxInputTokens, lastPromptTokens, cfg.System, req.Tools, messages, reqMsgCount)
 		var limitReason StopReason
 		switch {
 		case timeNear:
@@ -589,7 +606,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			limitReason = StopReasonTurns
 		}
 		var injectedCause, wrapUpCause string
-		if turnToolChoice == llm.ToolChoiceNone {
+		if toolsDisabled {
 			// Account for the request as sent, before this turn can newly
 			// trigger a limit reminder. Expired budgets keep only usage.
 			rejected := !contextFuseActive && !timeNear && !tokenNear && stats.StopReason != StopReasonDeadline && stats.StopReason != StopReasonTokens
@@ -597,7 +614,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		} else {
 			searchCheckpoint.recordRound(cfg.Tools, calls)
 		}
-		if turnToolChoice != llm.ToolChoiceNone && searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || limitReason != StopReasonNone) {
+		if !toolsDisabled && searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || limitReason != StopReasonNone) {
 			if searchCheckpoint.apply(&messages, frozenEnd) {
 				stats.SearchCheckpointFired = true
 				injectedCause = "search_checkpoint"
@@ -606,7 +623,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		// Capture the completed tool round before injecting attempt-local reminders.
 		// A wrap-up or failed final reply must never replace the last clean turn.
 		var snapshot *TurnCheckpoint
-		if !contextNear && turnToolChoice != llm.ToolChoiceNone && (cfg.MaxTokens <= 0 || cumAfter.Total() < cfg.MaxTokens) {
+		if !contextNear && !toolsDisabled && (cfg.MaxTokens <= 0 || cumAfter.Total() < cfg.MaxTokens) {
 			snapshot = captureCheckpoint(turn)
 		}
 		if contextNear {
@@ -614,7 +631,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			reads = contextReads{}
 			contextFuseActive = true
 			win := effectiveSafetyContextWindow(cfg.ContextWindow)
-			maxIn := maxInputBudget(win)
+			maxIn := effectiveMaxInputBudget(cfg.ContextWindow, cfg.MaxInputTokens)
 			reminderOverhead := EstimateTextTokens(limitReminderText)
 			saved := 0
 			if need := estNextTokens + reminderOverhead + 64 - maxIn; need > 0 {
@@ -658,7 +675,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		if snapshot != nil {
 			progress.save(*snapshot, wrapUpCause, limitReason == StopReasonDeadline || limitReason == StopReasonTokens)
-		} else if ctx.Err() != nil && turnToolChoice != llm.ToolChoiceNone {
+		} else if ctx.Err() != nil && !toolsDisabled {
 			// The model was already billed before tool execution was canceled.
 			// Keep the previous turn, never the interrupted tool results.
 			progress.updateUsage(cfg, initial, cumAfter, false)
@@ -686,7 +703,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		// Keep a hard limit latched until the agent exits. Give a provider
 		// that ignored tool_choice a bounded chance to submit final text.
 		// The rejected calls above still receive paired error results.
-		if turnToolChoice == llm.ToolChoiceNone {
+		if toolsDisabled {
 			disabledToolTurns++
 			if disabledToolTurns > maxFormatRetries {
 				// The final refusal can itself trigger the first hard limit.
@@ -727,6 +744,8 @@ const maxParallelToolCalls = readlimit.RoundLimit
 
 type callExecution struct {
 	part             llm.Part
+	rawOut           string
+	compactable      bool
 	normalizedArgs   json.RawMessage
 	exemptFromStreak bool
 	duration         time.Duration
@@ -737,11 +756,11 @@ func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, ca
 }
 
 func executeCallsWithStreaks(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak) []llm.Part {
-	results, _ := executeCallsTimedForTurn(ctx, cfg, 0, messages, calls, streaks, &contextReads{})
+	results, _ := executeCallsTimedForTurn(ctx, cfg, 0, 0, messages, calls, streaks, &contextReads{})
 	return results
 }
 
-func executeCallsTimedForTurn(ctx context.Context, cfg RunConfig, turn int, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak, reads *contextReads) ([]llm.Part, []time.Duration) {
+func executeCallsTimedForTurn(ctx context.Context, cfg RunConfig, turn, frozenEnd int, messages []llm.Message, calls []*llm.ToolUse, streaks *toolFailureStreak, reads *contextReads) ([]llm.Part, []time.Duration) {
 	execs := make([]callExecution, len(calls))
 	results := make([]llm.Part, len(calls))
 	durations := make([]time.Duration, len(calls))
@@ -822,18 +841,155 @@ func executeCallsTimedForTurn(ctx context.Context, cfg RunConfig, turn int, mess
 			}
 		}
 	}
-	for i, call := range calls {
-		part := execs[i].part
-		if part.ToolResult != nil {
-			if !part.ToolResult.IsError {
-				part.ToolResult.Content = reads.dedup(messages, call, part.ToolResult.Content)
-			} else if count, ok := roundCounts[call.Name]; ok && !execs[i].exemptFromStreak {
-				part.ToolResult.Content = formatFailureEscalation(call.Name, count, part.ToolResult.Content)
-			}
+	snap := reads.snapshot()
+	clonePart := func(p llm.Part) llm.Part {
+		if p.ToolResult != nil {
+			tr := *p.ToolResult
+			p.ToolResult = &tr
 		}
-		results[i] = part
+		return p
+	}
+	applyDedup := func(parts []llm.Part) {
+		for i, call := range calls {
+			part := clonePart(parts[i])
+			if part.ToolResult != nil {
+				if !part.ToolResult.IsError {
+					part.ToolResult.Content = reads.dedup(messages, frozenEnd, call, part.ToolResult.Content)
+				} else if count, ok := roundCounts[call.Name]; ok && !execs[i].exemptFromStreak {
+					part.ToolResult.Content = formatFailureEscalation(call.Name, count, part.ToolResult.Content)
+				}
+			}
+			parts[i] = part
+		}
+	}
+	for i := range calls {
+		results[i] = clonePart(execs[i].part)
+	}
+	applyDedup(results)
+	if cfg.TurnOutputCap > 0 && len(calls) > 0 {
+		applyTurnOutputCap(ctx, cfg, frozenEnd, messages, calls, execs, results, reads, snap)
 	}
 	return results, durations
+}
+
+func applyTurnOutputCap(ctx context.Context, cfg RunConfig, frozenEnd int, messages []llm.Message, calls []*llm.ToolUse, execs []callExecution, results []llm.Part, reads *contextReads, snap readsSnapshot) {
+	clonePart := func(p llm.Part) llm.Part {
+		if p.ToolResult != nil {
+			tr := *p.ToolResult
+			p.ToolResult = &tr
+		}
+		return p
+	}
+	compacted := make([]bool, len(calls))
+	capLimits := make([]int, len(calls))
+	for iter := 0; iter <= len(calls); iter++ {
+		total := 0
+		fixed := 0
+		var idxs []int
+		var sizes []int
+		for i, part := range results {
+			if part.ToolResult == nil {
+				continue
+			}
+			n := len(part.ToolResult.Content)
+			total += n
+			if !execs[i].compactable || part.ToolResult.IsError {
+				fixed += n
+				continue
+			}
+			idxs = append(idxs, i)
+			sizes = append(sizes, n)
+		}
+		if total <= cfg.TurnOutputCap || len(idxs) == 0 {
+			return
+		}
+		rem := max(0, cfg.TurnOutputCap-fixed)
+		if rem == 0 {
+			return
+		}
+		budgets := waterFillBytes(sizes, rem)
+		changed := false
+		for k, i := range idxs {
+			b := budgets[k]
+			if b <= 0 || len(results[i].ToolResult.Content) <= b {
+				continue
+			}
+			if !compacted[i] || b < capLimits[i] {
+				compacted[i] = true
+				capLimits[i] = b
+				changed = true
+			}
+		}
+		if !changed {
+			return
+		}
+		// Rebuild all compactable results and this turn's dedup index from scratch
+		// so no whole-read, inline-partial, or batch-section intra-turn receipt
+		// can refer to a newly compacted sibling, and any restored receipt is
+		// re-evaluated against TurnOutputCap on the next iteration.
+		reads.restore(snap)
+		for i, call := range calls {
+			if !execs[i].compactable || execs[i].part.ToolResult == nil || execs[i].part.ToolResult.IsError {
+				continue
+			}
+			var part llm.Part
+			if compacted[i] {
+				normalizedCall := *call
+				if len(execs[i].normalizedArgs) > 0 {
+					normalizedCall.Args = execs[i].normalizedArgs
+				}
+				part = modelOutputWithLimit(ctx, cfg, &normalizedCall, execs[i].rawOut, capLimits[i])
+			} else {
+				part = clonePart(execs[i].part)
+			}
+			if part.ToolResult != nil && !part.ToolResult.IsError {
+				part.ToolResult.Content = reads.dedup(messages, frozenEnd, call, part.ToolResult.Content)
+			}
+			results[i] = part
+		}
+	}
+}
+
+func waterFillBytes(sizes []int, budget int) []int {
+	n := len(sizes)
+	out := make([]int, n)
+	if n == 0 || budget <= 0 {
+		return out
+	}
+	fixed := make([]bool, n)
+	remBudget := budget
+	remCount := n
+	for remCount > 0 {
+		share := remBudget / remCount
+		progressed := false
+		for i, sz := range sizes {
+			if !fixed[i] && sz <= share {
+				fixed[i] = true
+				out[i] = sz
+				remBudget -= sz
+				remCount--
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	if remCount > 0 && remBudget > 0 {
+		share := remBudget / remCount
+		extra := remBudget % remCount
+		for i := range sizes {
+			if fixed[i] {
+				continue
+			}
+			out[i] = share
+			if extra > 0 {
+				out[i]++
+				extra--
+			}
+		}
+	}
+	return out
 }
 
 func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) llm.Part {
@@ -874,6 +1030,7 @@ func executeOneResult(ctx context.Context, cfg RunConfig, call *llm.ToolUse, gro
 	group.preload(ctx, tool)
 	var page ReadPage
 	var out string
+	_, isOutputStore := tool.(*OutputStore)
 	if store, ok := tool.(*OutputStore); ok {
 		out, err = store.readPage(ctx, args, cfg.outputLimit(), &page)
 	} else {
@@ -900,6 +1057,8 @@ func executeOneResult(ctx context.Context, cfg RunConfig, call *llm.ToolUse, gro
 	part := modelOutput(ctx, cfg, &normalizedCall, out)
 	return callExecution{
 		part:             part,
+		rawOut:           out,
+		compactable:      !isOutputStore && part.ToolResult != nil && !part.ToolResult.IsError,
 		normalizedArgs:   args,
 		exemptFromStreak: ctx.Err() != nil,
 		duration:         toolDur,

@@ -129,15 +129,11 @@ func findingsSchemaFor(reasoningFirst bool) json.RawMessage {
 }
 
 func directionsSchemaFor(reasoningFirst bool) json.RawMessage {
-	return directionsSchemaForMax(reasoningFirst, maxDirections)
-}
-
-func directionsSchemaForMax(reasoningFirst bool, maxDirs int) json.RawMessage {
 	assessment := assessmentPropertyJSON
 	if reasoningFirst {
 		assessment = reasoningFirstAssessmentPropertyJSON
 	}
-	return planSchema(maxDirs, assessment)
+	return planSchema(assessment)
 }
 
 func rechecksSchemaFor(reasoningFirst bool) json.RawMessage {
@@ -201,11 +197,7 @@ func directionTaskWithBudget(directions []Direction, index int, language, checkl
 }
 
 func planTaskWithOptions(input *source.ReviewInput, hints, language string, reasoningFirst bool) string {
-	return planTaskWithOptionsAndMax(input, hints, language, reasoningFirst, reviewScaleBudgetFor(input, "").MaxDirections)
-}
-
-func planTaskWithOptionsAndMax(input *source.ReviewInput, hints, language string, reasoningFirst bool, maxDirs int) string {
-	base := planTaskWithHintsAndMax(input, hints, language, maxDirs)
+	base := planTaskWithHints(input, hints, language)
 	if !reasoningFirst {
 		return base
 	}

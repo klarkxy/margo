@@ -149,41 +149,34 @@ func TestDiffScaleAdaptiveCapsAndIntensityScaling(t *testing.T) {
 	large := makeDiffInput(t, 12, 60)  // 12 files, 720 lines
 	xlarge := makeDiffInput(t, 30, 60) // 30 files, 1800 lines
 
-	for _, level := range []string{"", store.IntensityLight, store.IntensityMedium, store.IntensityHeavy} {
-		lo, hi := DirectionLimitRange(level)
-		if lo != reviewScaleBudgetFor(small, level).MaxDirections || hi != reviewScaleBudgetFor(xlarge, level).MaxDirections {
-			t.Fatalf("direction caps for %q: %d–%d", level, lo, hi)
-		}
-	}
-
 	bSmall := reviewScaleBudgetFor(small, "")
 	bMed := reviewScaleBudgetFor(medium, "")
 	bLarge := reviewScaleBudgetFor(large, "")
 	bXLarge := reviewScaleBudgetFor(xlarge, "")
 
-	if bSmall.MaxDirections != 3 || bSmall.SurveyMaxTurns > 12 || bSmall.DirectionMaxTurns > 20 {
+	if bSmall.Tier != "small" || bSmall.SurveyMaxTurns > 12 || bSmall.DirectionMaxTurns > 20 {
 		t.Fatalf("small budget not tight enough: %+v", bSmall)
 	}
-	if bMed.MaxDirections <= bSmall.MaxDirections || bMed.SurveyMaxTurns <= bSmall.SurveyMaxTurns || bMed.DirectionMaxTurns <= bSmall.DirectionMaxTurns {
+	if bMed.Tier != "medium" || bMed.SurveyMaxTurns <= bSmall.SurveyMaxTurns || bMed.DirectionMaxTurns <= bSmall.DirectionMaxTurns || bMed.SoftOutputTokenLimit <= bSmall.SoftOutputTokenLimit {
 		t.Fatalf("medium budget should exceed small: small=%+v med=%+v", bSmall, bMed)
 	}
-	if bLarge.MaxDirections <= bMed.MaxDirections || bLarge.SurveyMaxTurns <= bMed.SurveyMaxTurns {
+	if bLarge.Tier != "large" || bLarge.SurveyMaxTurns <= bMed.SurveyMaxTurns || bLarge.SoftOutputTokenLimit <= bMed.SoftOutputTokenLimit {
 		t.Fatalf("large budget should exceed medium: med=%+v large=%+v", bMed, bLarge)
 	}
-	if bXLarge.MaxDirections <= bLarge.MaxDirections || bXLarge.SurveyMaxTurns <= bLarge.SurveyMaxTurns {
+	if bXLarge.Tier != "xlarge" || bXLarge.SurveyMaxTurns <= bLarge.SurveyMaxTurns || bXLarge.SoftOutputTokenLimit <= bLarge.SoftOutputTokenLimit {
 		t.Fatalf("xlarge budget should exceed large: large=%+v xlarge=%+v", bLarge, bXLarge)
 	}
 
 	bSmallHeavy := reviewScaleBudgetFor(small, store.IntensityHeavy)
-	if bSmallHeavy.MaxDirections <= bSmall.MaxDirections || bSmallHeavy.SurveyMaxTurns <= bSmall.SurveyMaxTurns || bSmallHeavy.DirectionMaxTurns <= bSmall.DirectionMaxTurns {
+	if bSmallHeavy.SurveyMaxTurns <= bSmall.SurveyMaxTurns || bSmallHeavy.DirectionMaxTurns <= bSmall.DirectionMaxTurns || bSmallHeavy.SoftOutputTokenLimit <= bSmall.SoftOutputTokenLimit {
 		t.Fatalf("heavy intensity should relax small caps: default=%+v heavy=%+v", bSmall, bSmallHeavy)
 	}
 	bXLargeHeavy := reviewScaleBudgetFor(xlarge, store.IntensityHeavy)
-	if bXLargeHeavy.MaxDirections != 12 || bXLargeHeavy.SurveyMaxTurns != 60 || bXLargeHeavy.DirectionMaxTurns != 45 {
-		t.Fatalf("heavy xlarge budget = %+v, want 12/60/45", bXLargeHeavy)
+	if bXLargeHeavy.SurveyMaxTurns != 60 || bXLargeHeavy.DirectionMaxTurns != 45 || bXLargeHeavy.SoftOutputTokenLimit != 220_000 {
+		t.Fatalf("heavy xlarge budget = %+v, want 60/45/220000", bXLargeHeavy)
 	}
 
-	// Verify L3 prompts carry adaptive turn and direction caps while L0-L2 stay byte-identical.
+	// Verify L3 prompts carry adaptive turn caps and change tier without direction caps while L0-L2 stay byte-identical.
 	common := BuildCommon(small, "en")
 	survPrompt := SurveyTask(small, "en")
 	planPrompt := PlanTask(small, "en")
@@ -191,8 +184,11 @@ func TestDiffScaleAdaptiveCapsAndIntensityScaling(t *testing.T) {
 	if !strings.Contains(survPrompt, fmt.Sprintf("The ceiling is %d model turns.", bSmall.SurveyMaxTurns)) {
 		t.Fatalf("survey prompt missing adaptive turn cap:\n%s", survPrompt)
 	}
-	if !strings.Contains(planPrompt, fmt.Sprintf("Return at most %d directions for this change.", bSmall.MaxDirections)) {
-		t.Fatalf("plan prompt missing adaptive direction cap:\n%s", planPrompt)
+	if !strings.Contains(planPrompt, "(small).") {
+		t.Fatalf("plan prompt missing change tier:\n%s", planPrompt)
+	}
+	if strings.Contains(planPrompt, "Return at most") || strings.Contains(planPrompt, "Aim for") {
+		t.Fatalf("plan prompt must not contain a direction cap or numeric range:\n%s", planPrompt)
 	}
 	if !strings.Contains(dirPrompt, fmt.Sprintf("You have up to %d model turns for this task.", bSmall.DirectionMaxTurns)) {
 		t.Fatalf("direction prompt missing adaptive turn cap:\n%s", dirPrompt)
@@ -204,9 +200,10 @@ func TestDiffScaleAdaptiveCapsAndIntensityScaling(t *testing.T) {
 	}
 }
 
-func TestPlannerEnforcesAdaptiveMaxDirectionsOnSmallDiff(t *testing.T) {
-	input := makeDiffInput(t, 1, 20) // small: max 3 directions
-	plannerCalls := 0
+func TestPlannerAllowsArbitraryDirectionCount(t *testing.T) {
+	input := makeDiffInput(t, 1, 20)
+	const wantDirections = 16
+	var plannerCalls atomic.Int32
 	streamer := &routeStreamer{handler: func(req llm.Request) []llm.Event {
 		last := req.Messages[len(req.Messages)-1]
 		task := ""
@@ -215,14 +212,10 @@ func TestPlannerEnforcesAdaptiveMaxDirectionsOnSmallDiff(t *testing.T) {
 		}
 		switch {
 		case strings.Contains(task, "# Your task: survey the change"):
-			return terminalEvents("", "1. Purpose: small.\n2. Facts: f1.go:1.\n3. Open questions: none.")
+			return terminalEvents("", "1. Purpose: test.\n2. Facts: f1.go:1.\n3. Open questions: none.")
 		case strings.Contains(task, "# Next task: plan the review"), strings.Contains(task, "could not be used"):
-			plannerCalls++
-			if plannerCalls == 1 {
-				// Exceeds small cap (3) -> Finish validator rejects and triggers format retry.
-				return terminalEvents("", directionsJSON(5))
-			}
-			return terminalEvents("", directionsJSON(2))
+			plannerCalls.Add(1)
+			return terminalEvents("", directionsJSON(wantDirections))
 		default:
 			return terminalEvents("", `{"findings":[]}`)
 		}
@@ -237,12 +230,15 @@ func TestPlannerEnforcesAdaptiveMaxDirectionsOnSmallDiff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
-	if plannerCalls != 2 {
-		t.Fatalf("plannerCalls = %d, want 2 (rejected 5 directions, accepted 2)", plannerCalls)
+	if plannerCalls.Load() != 1 {
+		t.Fatalf("plannerCalls = %d, want 1", plannerCalls.Load())
 	}
 	planner := agentReportByName(t, res, "planner")
-	if planner.Stats.FormatRetries != 1 {
-		t.Fatalf("planner FormatRetries = %d, want 1", planner.Stats.FormatRetries)
+	if planner.Stats.FormatRetries != 0 {
+		t.Fatalf("planner FormatRetries = %d, want 0", planner.Stats.FormatRetries)
+	}
+	if res.Manifest == nil || len(res.Manifest.Coverage.CompletedDirections) != wantDirections {
+		t.Fatalf("completed directions = %d, want %d", len(res.Manifest.Coverage.CompletedDirections), wantDirections)
 	}
 }
 
