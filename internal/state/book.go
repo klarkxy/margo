@@ -230,7 +230,7 @@ func validBookDraftID(id string) error {
 }
 
 func newBookToken() (string, error) {
-	var token [16]byte
+	var token [store.PublishIDLength / 2]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return "", err
 	}

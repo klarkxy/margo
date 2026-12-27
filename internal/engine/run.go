@@ -163,10 +163,10 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			}
 		case state.EvPublished:
 			if view, ok := e.attempts[ev.ID]; ok {
-				view.Publish = ev.Publish
+				view.Publish = replayPublication(view.Publish, ev.Publish)
 				e.syncAttemptIndex(view)
 			} else {
-				published[ev.ID] = ev.Publish
+				published[ev.ID] = replayPublication(published[ev.ID], ev.Publish)
 			}
 		}
 		return nil

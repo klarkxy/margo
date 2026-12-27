@@ -213,7 +213,7 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 		return a.stage(it.View.Running.Stage)
 	}
 	if it.Kind == kindDone && it.Draft != nil && it.Draft.Status == store.DraftPosted {
-		return a.T("pr.posted")
+		return a.postedLabel(it.Draft)
 	}
 	r := it.Reason
 	if r == "" {

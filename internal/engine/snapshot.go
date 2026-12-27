@@ -69,6 +69,9 @@ func (e *Engine) publishSnapshot(readiness string) {
 		BreakerOpenUntil: e.breakerOpenUntilForSelection(e.cfg.Model, e.clock.Now()),
 		PRs:              views,
 	}
+	if len(e.deferred) > 0 && (previous == nil || previous.Me != snap.Me || prevReadiness != readiness) {
+		e.draftMetaRev.Add(1)
+	}
 	e.snapshot.Store(snap)
 }
 

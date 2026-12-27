@@ -369,8 +369,14 @@ func (e *Engine) Attempt(id string) (AttemptView, bool) {
 	}
 }
 
-func (e *Engine) attemptsByDraftIDsLocked(ids []string) map[string]AttemptView {
-	out := make(map[string]AttemptView, len(ids))
+type DraftAttempt struct {
+	AttemptView
+	CanTakeOver bool
+}
+
+func (e *Engine) attemptsByDraftIDsLocked(ids []string) map[string]DraftAttempt {
+	out := make(map[string]DraftAttempt, len(ids))
+	owners := e.deferredOwners()
 	for _, draftID := range ids {
 		if draftID == "" {
 			continue
@@ -380,7 +386,13 @@ func (e *Engine) attemptsByDraftIDsLocked(ids []string) map[string]AttemptView {
 			continue
 		}
 		if view := e.attempts[attemptID]; view != nil {
-			out[draftID] = view.displayAttempt()
+			item := DraftAttempt{AttemptView: view.displayAttempt()}
+			if view.Publish != nil && view.Publish.Status == PublicationDeferred {
+				if d, ok := e.takeoverCandidate(draftID, owners[draftID]); ok {
+					item.CanTakeOver = e.book.CanTakeOverDraft(draftID, d.key, d.head)
+				}
+			}
+			out[draftID] = item
 		}
 	}
 	return out
@@ -397,14 +409,14 @@ func (e *Engine) Now() time.Time {
 	return e.clock.Now()
 }
 
-func (e *Engine) AttemptsByDraftIDs(ctx context.Context, ids []string) map[string]AttemptView {
+func (e *Engine) AttemptsByDraftIDs(ctx context.Context, ids []string) map[string]DraftAttempt {
 	if len(ids) == 0 {
 		return nil
 	}
 	if snap := e.Snapshot(); snap != nil && snap.Readiness == "starting" {
 		return nil
 	}
-	reply := make(chan map[string]AttemptView, 1)
+	reply := make(chan map[string]DraftAttempt, 1)
 	select {
 	case e.events <- func() {
 		reply <- e.attemptsByDraftIDsLocked(ids)
