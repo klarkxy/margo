@@ -31,6 +31,15 @@ func ServiceAlerts(st Status, now time.Time) []Alert {
 			alerts = append(alerts, Alert{Code: "rate_limited", Until: ps.RateLimitResetAt})
 		} else if n := ps.FailedOwners + ps.FailedRepos; n > 0 {
 			alerts = append(alerts, Alert{Code: "scan_failed", Count: n})
+		} else if ps.FailureKind != "" {
+			// Identity and deadline failures can happen before any repository
+			// has been enumerated. A zero failure count is then inconclusive.
+			code := "poll_failed"
+			switch ps.FailureKind {
+			case "identity", "timeout":
+				code = "poll_" + ps.FailureKind
+			}
+			alerts = append(alerts, Alert{Code: code})
 		}
 	}
 	if st.BreakerOpenUntil != nil && st.BreakerOpenUntil.After(now) {

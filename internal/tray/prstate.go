@@ -8,6 +8,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -74,6 +75,18 @@ func classifyPRs(prs []engine.PRView, drafts []store.DraftSummary) []PRItem {
 	return inbox(rows, drafts)
 }
 
+// Only reinterpret known older API v3 classifications. A newer service
+// may use the same state and attention for a different reason.
+func legacyReviewState(reason policy.Reason, r api.ReviewState) bool {
+	switch reason {
+	case policy.ReasonAccessBlocked:
+		return r.Attention == "verify" || r.State == "skipped" && r.Attention == "blocked"
+	case policy.ReasonQuotaHour, policy.ReasonQuotaDay, policy.ReasonTokenBudgetGlobal, policy.ReasonTokenBudgetRepo, policy.ReasonRuleSkip:
+		return r.State == "skipped" && r.Attention == "blocked"
+	}
+	return false
+}
+
 func inbox(rows []api.WorkbenchPull, drafts []store.DraftSummary) []PRItem {
 	byPR := make(map[state.PRKey][]store.DraftSummary)
 	for _, d := range drafts {
@@ -84,7 +97,7 @@ func inbox(rows []api.WorkbenchPull, drafts []store.DraftSummary) []PRItem {
 	}
 	items := make([]PRItem, 0, len(rows))
 	add := func(v engine.PRView, r api.ReviewState, d *store.DraftSummary) {
-		if r.State == "" || d != nil || r.DraftID != "" {
+		if r.State == "" || d != nil || r.DraftID != "" || legacyReviewState(v.Reason, r) {
 			r = api.DescribePull(v, d)
 		}
 		repo := v.Key.FullName()

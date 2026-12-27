@@ -22,6 +22,17 @@ func serveStatusFixture(t *testing.T, version string, schema int) string {
 	return serveStatusResponseFixture(t, fmt.Sprintf(`{"version":%q,"schema_version":%d}`, version, schema))
 }
 
+func TestServeRestartRefusesLegacyDaemon(t *testing.T) {
+	serveStatusResponseFixture(t, `{"version":"old","api_version":3,"format_version":1,"readiness":"ready"}`)
+	var stdout, stderr bytes.Buffer
+	if code := runServeRestart(t.Context(), &stdout, &stderr); code == 0 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "does not support checkpoint restart") {
+		t.Fatalf("legacy restart code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	if code := runServe([]string{"--handoff=invalid"}); code != 2 {
+		t.Fatalf("invalid target returned %d", code)
+	}
+}
+
 func serveStatusResponseFixture(t *testing.T, body string) string {
 	t.Helper()
 	cache := t.TempDir()
@@ -81,6 +92,14 @@ func TestServeStatusDaemonHealth(t *testing.T) {
 		if !strings.Contains(stdout.String(), want) {
 			t.Errorf("serve status output %q missing %q", stdout.String(), want)
 		}
+	}
+}
+
+func TestServeStatusExplainsScanTimeoutBeforeEnumeration(t *testing.T) {
+	serveStatusResponseFixture(t, `{"version":"test","api_version":3,"health":{"poll_summary":{"failure_kind":"timeout"}}}`)
+	var stdout, stderr bytes.Buffer
+	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Poll summary: scan timed out;") {
+		t.Fatalf("status=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
 

@@ -25,6 +25,9 @@ func (a *App) MenuStatus() (string, string) {
 	} else if s.paused {
 		key = "service.paused"
 	}
+	if !s.online || s.queueUnknown {
+		return tr(lang, key), tr(lang, "tray.inboxUnknown")
+	}
 	return tr(lang, key), trf(lang, "tray.inbox", s.attention)
 }
 
@@ -42,6 +45,7 @@ func (a *App) OpenInbox() {
 
 func init() {
 	register(map[string]msg{
-		"tray.inbox": {"需处理 %d", "Needs attention %d", "要対応 %d 件"},
+		"tray.inbox":        {"需处理 %d", "Needs attention %d", "要対応 %d 件"},
+		"tray.inboxUnknown": {"需处理（数量未知）", "Needs attention (count unknown)", "要対応（件数不明）"},
 	})
 }
