@@ -1,12 +1,14 @@
 package llm
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -105,8 +107,19 @@ func TestAnthropicRequestAndStream(t *testing.T) {
 }
 
 func TestAnthropicReasoningRoundTripEncoding(t *testing.T) {
-	messages := anthropicMessages([]Message{{Role: "assistant", Parts: []Part{{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Text: "thinking text", Signature: "signature"}}}}})
-	blocks := messages[0].(map[string]any)["content"].([]any)
+	body := captureWireRequest(t, ProtocolAnthropic, Request{
+		Model: "claude-sonnet-4",
+		Messages: []Message{
+			TextMessage("user", "hi"),
+			{Role: "assistant", Parts: []Part{
+				{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Text: "thinking text", Signature: "signature"}},
+				{Kind: PartText, Text: "answer"},
+			}},
+			TextMessage("user", "follow up"),
+		},
+	})
+	messages := body["messages"].([]any)
+	blocks := messages[1].(map[string]any)["content"].([]any)
 	block := blocks[0].(map[string]any)
 	if block["type"] != "thinking" || block["thinking"] != "thinking text" || block["signature"] != "signature" {
 		t.Fatalf("thinking block not round-tripped: %#v", block)
@@ -133,7 +146,14 @@ func TestAnthropicRedactedThinkingAndEmptyMessages(t *testing.T) {
 	if raw != `{"type":"redacted_thinking","data":"opaque"}` {
 		t.Fatalf("redacted raw %q", raw)
 	}
-	messages := anthropicMessages([]Message{{Role: "assistant", Parts: []Part{{Kind: PartText, Text: ""}}}, {Role: "user", Parts: []Part{{Kind: PartText, Text: "x"}}}})
+	body := captureWireRequest(t, ProtocolAnthropic, Request{
+		Model: "claude-sonnet-4",
+		Messages: []Message{
+			{Role: "assistant", Parts: []Part{{Kind: PartText, Text: ""}}},
+			{Role: "user", Parts: []Part{{Kind: PartText, Text: "x"}}},
+		},
+	})
+	messages := body["messages"].([]any)
 	if len(messages) != 1 {
 		t.Fatalf("empty message was not omitted: %#v", messages)
 	}
@@ -141,13 +161,17 @@ func TestAnthropicRedactedThinkingAndEmptyMessages(t *testing.T) {
 
 func TestAnthropicRedactedThinkingRoundTrip(t *testing.T) {
 	raw := json.RawMessage(`{"type":"redacted_thinking","data":"opaque"}`)
-	messages := anthropicMessages([]Message{{
-		Role: "assistant",
-		Parts: []Part{
-			{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Raw: raw}},
-			{Kind: PartText, Text: "answer"},
-		},
-	}})
+	body := captureWireRequest(t, ProtocolAnthropic, Request{
+		Model: "claude-sonnet-4",
+		Messages: []Message{{
+			Role: "assistant",
+			Parts: []Part{
+				{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Raw: raw}},
+				{Kind: PartText, Text: "answer"},
+			},
+		}},
+	})
+	messages := body["messages"].([]any)
 	blocks := messages[0].(map[string]any)["content"].([]any)
 	if blocks[0].(map[string]any)["type"] != "redacted_thinking" || blocks[0].(map[string]any)["data"] != "opaque" {
 		t.Fatalf("redacted block not round-tripped: %#v", blocks[0])
@@ -360,9 +384,9 @@ func TestEffectiveMaxTokensFollowsThinkingAndRejection(t *testing.T) {
 	}{
 		{"low", 2048}, {"medium", 8193}, {"high", 4096}, {"high", 26000}, {"", 3000},
 	} {
-		req := Request{Model: "fake", Effort: tc.effort, MaxTokens: tc.limit}
+		req := Request{Model: "fake", Effort: tc.effort, MaxTokens: tc.limit, Messages: []Message{TextMessage("user", "hi")}}
 		got := client.EffectiveMaxTokens(req.Model, req.Effort, req.MaxTokens)
-		if want := anthropicPayload(req)["max_tokens"].(int); got != want {
+		if want := int(captureWireRequest(t, ProtocolAnthropic, req)["max_tokens"].(float64)); got != want {
 			t.Errorf("effort=%s limit=%d reserve=%d payload=%d", tc.effort, tc.limit, got, want)
 		}
 	}
@@ -374,4 +398,246 @@ func TestEffectiveMaxTokensFollowsThinkingAndRejection(t *testing.T) {
 	if got := client.EffectiveMaxTokens("other", "high", 3072); got != 3072 {
 		t.Fatalf("chat reservation=%d", got)
 	}
+}
+
+func TestAnthropicCustomPrefixZeroRetriesAndConcurrentIsolation(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "ambient-anthropic-secret")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://ambient.invalid")
+
+	t.Run("custom prefix and /v1 appended once", func(t *testing.T) {
+		for _, tc := range []struct {
+			baseSuffix string
+			wantPath   string
+		}{
+			{"", "/v1/messages"},
+			{"/v1", "/v1/messages"},
+			{"/v1/", "/v1/messages"},
+			{"/custom/api", "/custom/api/v1/messages"},
+			{"/custom/api/v1", "/custom/api/v1/messages"},
+			{"/custom/api/v1/", "/custom/api/v1/messages"},
+		} {
+			var gotPath string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`)
+				writeSSE(w, `{"type":"message_stop"}`)
+			}))
+			c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL + tc.baseSuffix, APIKey: "k"}, HTTPClient: srv.Client()}
+			collectEvents(t, c, Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}})
+			srv.Close()
+			if gotPath != tc.wantPath {
+				t.Errorf("baseSuffix=%q path=%q, want %q", tc.baseSuffix, gotPath, tc.wantPath)
+			}
+		}
+	})
+
+	t.Run("zero hidden SDK retries on 429 and 500", func(t *testing.T) {
+		for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError} {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(status)
+				fmt.Fprint(w, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
+			}))
+			c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+			var gotErr error
+			for _, err := range c.Stream(t.Context(), Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}}) {
+				if err != nil {
+					gotErr = err
+				}
+			}
+			srv.Close()
+			var httpErr *HTTPError
+			if !errors.As(gotErr, &httpErr) || httpErr.StatusCode != status {
+				t.Fatalf("status=%d err=%v", status, gotErr)
+			}
+			if hits.Load() != 1 {
+				t.Fatalf("status=%d received %d requests, want 1 (no hidden SDK retries)", status, hits.Load())
+			}
+		}
+	})
+
+	t.Run("concurrent clients isolate URL and credentials", func(t *testing.T) {
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("x-api-key") != "ant-key-a" || r.Header.Get("anthropic-version") != "2023-06-01" {
+				t.Errorf("srvA wrong headers: x-api-key=%q version=%q", r.Header.Get("x-api-key"), r.Header.Get("anthropic-version"))
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+			writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A"}}`)
+			writeSSE(w, `{"type":"content_block_stop","index":0}`)
+			writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`)
+			writeSSE(w, `{"type":"message_stop"}`)
+		}))
+		defer srvA.Close()
+		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("x-api-key") != "" || r.Header.Get("Authorization") != "" {
+				t.Errorf("srvB keyless client leaked credentials: x-api-key=%q auth=%q", r.Header.Get("x-api-key"), r.Header.Get("Authorization"))
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+			writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"B"}}`)
+			writeSSE(w, `{"type":"content_block_stop","index":0}`)
+			writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`)
+			writeSSE(w, `{"type":"message_stop"}`)
+		}))
+		defer srvB.Close()
+
+		cA := &Client{Provider: Provider{Name: "a", Protocol: ProtocolAnthropic, BaseURL: srvA.URL, APIKey: "ant-key-a"}, HTTPClient: srvA.Client()}
+		cB := &Client{Provider: Provider{Name: "b", Protocol: ProtocolAnthropic, BaseURL: srvB.URL}, HTTPClient: srvB.Client()}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				gotA, err := completeOnce(t.Context(), cA, Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}})
+				if err != nil || gotA.Text != "A" {
+					t.Errorf("cA got %+v, %v", gotA, err)
+				}
+			})
+			wg.Go(func() {
+				gotB, err := completeOnce(t.Context(), cB, Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}})
+				if err != nil || gotB.Text != "B" {
+					t.Errorf("cB got %+v, %v", gotB, err)
+				}
+			})
+		}
+		wg.Wait()
+	})
+}
+
+func TestAnthropicToolSchemaRequiredAndByteIdenticalPrefix(t *testing.T) {
+	tools := []ToolDef{{
+		Name:        "read_file",
+		Description: "read a file",
+		Schema:      json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}`),
+	}}
+	req1 := Request{
+		Model:  "claude-sonnet-4",
+		System: "L0 system prompt",
+		Tools:  tools,
+		Messages: []Message{{Role: "user", Parts: []Part{
+			{Kind: PartText, Text: "L1 repo context", Cache: true},
+			{Kind: PartText, Text: "L2 change diff", Cache: true},
+			{Kind: PartText, Text: "L3 role A task"},
+		}}},
+	}
+	req2 := req1
+	req2.Messages = []Message{{Role: "user", Parts: []Part{
+		{Kind: PartText, Text: "L1 repo context", Cache: true},
+		{Kind: PartText, Text: "L2 change diff", Cache: true},
+		{Kind: PartText, Text: "L3 role B task"},
+	}}}
+	b1 := captureWireRequest(t, ProtocolAnthropic, req1)
+	b2 := captureWireRequest(t, ProtocolAnthropic, req2)
+
+	// Tool schema preserves required fields.
+	toolObj := b1["tools"].([]any)[0].(map[string]any)
+	schema := toolObj["input_schema"].(map[string]any)
+	reqFields, _ := schema["required"].([]any)
+	if len(reqFields) != 1 || reqFields[0] != "path" {
+		t.Fatalf("anthropic tool input_schema lost required: %#v", schema)
+	}
+
+	// L0 (tools + system) and L1/L2 prefix blocks remain byte-identical across roles.
+	mustJSON := func(v any) string {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	if mustJSON(b1["tools"]) != mustJSON(b2["tools"]) || mustJSON(b1["system"]) != mustJSON(b2["system"]) {
+		t.Fatalf("L0 tools/system drifted between roles")
+	}
+	m1 := b1["messages"].([]any)[0].(map[string]any)["content"].([]any)
+	m2 := b2["messages"].([]any)[0].(map[string]any)["content"].([]any)
+	if mustJSON(m1[:2]) != mustJSON(m2[:2]) {
+		t.Fatalf("L1/L2 prefix blocks drifted: %s vs %s", mustJSON(m1[:2]), mustJSON(m2[:2]))
+	}
+}
+
+func TestAnthropicToolExecutionGatingOnAbnormalStreams(t *testing.T) {
+	t.Run("valid JSON missing terminal returns truncated error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file"}}`)
+			writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.go\"}"}}`)
+			writeSSE(w, `{"type":"content_block_stop","index":0}`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		var gotErr error
+		var sawDone bool
+		for ev, err := range c.Stream(t.Context(), Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+			if ev.Kind == EventDone {
+				sawDone = true
+			}
+		}
+		var closedErr *StreamClosedError
+		if sawDone || !errors.As(gotErr, &closedErr) || !closedErr.Truncated {
+			t.Fatalf("sawDone=%v err=%v, want truncated StreamClosedError", sawDone, gotErr)
+		}
+	})
+
+	t.Run("truncated tool call at max_tokens returns truncated error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file"}}`)
+			writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a"}}`)
+			writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":10}}`)
+			writeSSE(w, `{"type":"message_stop"}`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		var gotErr error
+		var sawDone, sawEnd bool
+		for ev, err := range c.Stream(t.Context(), Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+			if ev.Kind == EventDone {
+				sawDone = true
+			}
+			if ev.Kind == EventToolCallEnd {
+				sawEnd = true
+			}
+		}
+		var closedErr *StreamClosedError
+		if sawDone || sawEnd || !errors.As(gotErr, &closedErr) || !closedErr.Truncated {
+			t.Fatalf("sawDone=%v sawEnd=%v err=%v, want truncated StreamClosedError", sawDone, sawEnd, gotErr)
+		}
+	})
+
+	t.Run("canceled stream yields context.Canceled without EventDone", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file"}}`)
+			writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`)
+			cancel()
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		var gotErr error
+		for ev, err := range c.Stream(ctx, Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+			if ev.Kind == EventDone || ev.Kind == EventToolCallEnd {
+				t.Fatalf("canceled stream emitted terminal event %v", ev.Kind)
+			}
+		}
+		if !errors.Is(gotErr, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", gotErr)
+		}
+	})
 }

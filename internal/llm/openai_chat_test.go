@@ -665,7 +665,7 @@ func TestOpenAIChatInlinesTrailingTextIntoLastToolResult(t *testing.T) {
 	}
 
 	// Anthropic protocol keeps mixed tool_result + text blocks inside user message untouched.
-	anth := anthropicPayload(req)
+	anth := captureWireRequest(t, ProtocolAnthropic, req)
 	anthMsgs := anth["messages"].([]any)
 	mixedAnth := anthMsgs[2].(map[string]any)
 	if mixedAnth["role"] != "user" {

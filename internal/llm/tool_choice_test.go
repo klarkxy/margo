@@ -36,7 +36,7 @@ func TestToolChoiceNonePreservesToolsAcrossProtocols(t *testing.T) {
 		t.Fatalf("expected openai responses tool_choice=none, got %v", r2["tool_choice"])
 	}
 
-	a1, a2 := anthropicPayload(baseReq), anthropicPayload(noneReq)
+	a1, a2 := captureWireRequest(t, ProtocolAnthropic, baseReq), captureWireRequest(t, ProtocolAnthropic, noneReq)
 	if !reflect.DeepEqual(a1["tools"], a2["tools"]) {
 		t.Fatalf("anthropic tools changed when ToolChoice=none")
 	}

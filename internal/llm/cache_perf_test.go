@@ -66,7 +66,7 @@ func TestAnthropicCacheBreakpointBudgetWithSurveyHistory(t *testing.T) {
 			}},
 		},
 	}
-	payload := anthropicPayload(req)
+	payload := captureWireRequest(t, ProtocolAnthropic, req)
 	if got := countAnthropicBreakpoints(payload); got != 4 {
 		t.Fatalf("expected 4 breakpoints (system + L2 + survey tail + rolling last), got %d", got)
 	}
@@ -81,7 +81,7 @@ func TestAnthropicCacheBreakpointBudgetWithSurveyHistory(t *testing.T) {
 
 	req.Messages[0].Parts[0].Cache = true
 	req.Messages[0].Parts[2].Cache = true
-	payload2 := anthropicPayload(req)
+	payload2 := captureWireRequest(t, ProtocolAnthropic, req)
 	if got := countAnthropicBreakpoints(payload2); got > 4 {
 		t.Fatalf("expected at most 4 breakpoints even with extra Cache flags, got %d", got)
 	}
