@@ -448,7 +448,6 @@ func NewServer(b Backend) *Handler {
 		if h.handoff.accepted.Load() {
 			status.Readiness = DaemonRestarting
 		}
-		status.DirectionLimits = directionLimits()
 		if h.pool != nil {
 			ps := h.pool.Snapshot()
 			status.Workers = &ps

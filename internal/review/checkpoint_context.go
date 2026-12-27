@@ -185,7 +185,7 @@ func hasHiddenDiffReferences(msgs []llm.Message, start int, common CommonPrompts
 
 func plannerInitial(opts Options, common CommonPrompts, history []llm.Message) []llm.Part {
 	hints := plannerHints(common.changeHintsFor(opts.Input), history)
-	task := planTaskWithOptionsAndMax(opts.Input, hints, opts.Language, opts.Experiments.ReasoningFirst, opts.effectiveScaleBudget().MaxDirections)
+	task := planTaskWithOptions(opts.Input, hints, opts.Language, opts.Experiments.ReasoningFirst)
 	return []llm.Part{{Kind: llm.PartText, Text: task}}
 }
 

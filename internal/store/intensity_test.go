@@ -15,13 +15,6 @@ func TestResolveIntensity(t *testing.T) {
 	}
 }
 
-func TestIntensityMaxGroups(t *testing.T) {
-	light, medium, heavy := IntensityMaxGroups(IntensityLight), IntensityMaxGroups(IntensityMedium), IntensityMaxGroups(IntensityHeavy)
-	if light <= 0 || medium <= light || heavy != 0 {
-		t.Fatalf("caps light=%d medium=%d heavy=%d", light, medium, heavy)
-	}
-}
-
 func TestValidateRejectsUnknownIntensity(t *testing.T) {
 	if ValidIntensity("extreme") {
 		t.Fatal("extreme accepted")

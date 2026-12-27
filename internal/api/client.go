@@ -42,26 +42,20 @@ func (e *Error) Error() string { return e.Message }
 
 func (e *Error) ConfigPath() string { return e.configPath }
 
-type DirectionRange struct {
-	Min int `json:"min"`
-	Max int `json:"max"`
-}
-
 type Status struct {
-	TargetedActions  bool                      `json:"targeted_actions,omitempty"`
-	HandoffID        string                    `json:"handoff_id,omitempty"`
-	DirectionLimits  map[string]DirectionRange `json:"direction_limits,omitempty"`
-	Workbench        bool                      `json:"workbench,omitempty"`
-	Alerts           []Alert                   `json:"alerts,omitempty"`
-	InventoryVersion string                    `json:"inventory_version,omitempty"`
-	SnapshotVersion  uint64                    `json:"snapshot_version,omitempty"`
-	Version          string                    `json:"version"`
-	APIVersion       int                       `json:"api_version,omitempty"`
-	FormatVersion    int                       `json:"format_version,omitempty"`
-	Paused           bool                      `json:"paused"`
-	Language         string                    `json:"language"`
-	Readiness        string                    `json:"readiness"`
-	Health           *DaemonHealth             `json:"health,omitempty"`
+	TargetedActions  bool          `json:"targeted_actions,omitempty"`
+	HandoffID        string        `json:"handoff_id,omitempty"`
+	Workbench        bool          `json:"workbench,omitempty"`
+	Alerts           []Alert       `json:"alerts,omitempty"`
+	InventoryVersion string        `json:"inventory_version,omitempty"`
+	SnapshotVersion  uint64        `json:"snapshot_version,omitempty"`
+	Version          string        `json:"version"`
+	APIVersion       int           `json:"api_version,omitempty"`
+	FormatVersion    int           `json:"format_version,omitempty"`
+	Paused           bool          `json:"paused"`
+	Language         string        `json:"language"`
+	Readiness        string        `json:"readiness"`
+	Health           *DaemonHealth `json:"health,omitempty"`
 	Watch            struct {
 		Hour          int              `json:"hour"`
 		HourLimit     int              `json:"hour_limit"`

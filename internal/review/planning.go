@@ -3,7 +3,6 @@ package review
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -11,20 +10,6 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
-
-// Tier is independent of intensity. Intensity still owns the hard cap.
-func directionTarget(tier string, maxDirs int) string {
-	low, high := 1, 2
-	switch tier {
-	case "medium":
-		low, high = 2, 4
-	case "large":
-		low, high = 4, 8
-	case "xlarge":
-		low, high = 6, 10
-	}
-	return fmt.Sprintf("Aim for %d-%d directions for this %s change.", min(low, maxDirs), min(high, maxDirs), tier)
-}
 
 // A renamed task or a reordered list of the same checks does not create a
 // second risk axis. Keep the first occurrence and its original wording.
@@ -77,7 +62,7 @@ func checkedDirections(b reviewScaleBudget, dirs []Direction, reviewed []*diff.F
 	for i, d := range dirs {
 		dirs[i] = scopedDirection(d, reviewed)
 	}
-	if b.Tier != "xlarge" || b.MaxDirections <= 1 || len(dirs) == 0 {
+	if b.Tier != "xlarge" || len(dirs) == 0 {
 		return dirs, nil
 	}
 	dirs = distinctDirections(dirs, len(reviewed))
@@ -97,7 +82,7 @@ func (c *checkpointCoordinator) validatePlanningState(b reviewScaleBudget, revie
 	cp := &c.cp
 	badSurvey := cp.SurveyDone && incompleteSurvey(cp.SurveyText, false)
 	// Removing a duplicate would shift d:N keys, so never compact a saved plan in place.
-	if !badSurvey && len(cp.Directions) <= b.MaxDirections {
+	if !badSurvey {
 		if distinct, err := checkedDirections(b, cp.Directions, reviewed); err == nil && len(distinct) == len(cp.Directions) {
 			cp.Directions = distinct
 			c.mu.Unlock()
