@@ -109,6 +109,10 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 	msg := &reply.message
 	msg.Role = "assistant"
 	var text strings.Builder
+	activeTextPart := -1
+	textByMsgID := make(map[string]int)
+	textByIdx := make(map[int]int)
+	namedTextParts := make(map[int]struct{})
 	tools := make(map[int]*llm.ToolUse)
 	reasoning := make(map[int]*reasoningDelta)
 	for ev, err := range client.Stream(ctx, req) {
@@ -127,15 +131,117 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 		}
 		switch ev.Kind {
 		case llm.EventTextDelta:
+			applyTextMeta := func(partIdx int) {
+				p := &msg.Parts[partIdx]
+				if ev.Phase != "" && p.Phase == "" {
+					p.Phase = ev.Phase
+				}
+				if ev.PhaseModel != "" && p.PhaseModel == "" {
+					p.PhaseModel = ev.PhaseModel
+				}
+				if ev.PhaseProto != "" && p.PhaseProto == "" {
+					p.PhaseProto = ev.PhaseProto
+				}
+				if ev.HasIndex && !p.HasIndex {
+					p.Index = ev.Index
+					p.HasIndex = true
+					textByIdx[ev.Index] = partIdx
+				} else if ev.Index > 0 && p.Index == 0 {
+					p.Index = ev.Index
+					p.HasIndex = true
+					textByIdx[ev.Index] = partIdx
+				}
+			}
 			if ev.Text == "" {
+				if ev.Phase != "" || ev.HasIndex || ev.Index > 0 {
+					target := -1
+					if ev.MessageID != "" {
+						if idx, ok := textByMsgID[ev.MessageID]; ok {
+							target = idx
+						}
+					}
+					if target < 0 && ev.HasIndex {
+						if idx, ok := textByIdx[ev.Index]; ok {
+							if _, named := namedTextParts[idx]; ev.MessageID == "" || !named {
+								target = idx
+							}
+						}
+					}
+					if target < 0 {
+						for i := len(msg.Parts) - 1; i >= 0; i-- {
+							if msg.Parts[i].Kind == llm.PartText {
+								if _, named := namedTextParts[i]; ev.MessageID == "" || !named {
+									target = i
+									break
+								}
+							}
+						}
+					}
+					if target >= 0 {
+						if ev.MessageID != "" {
+							if _, named := namedTextParts[target]; !named {
+								textByMsgID[ev.MessageID] = target
+								namedTextParts[target] = struct{}{}
+							}
+						}
+						applyTextMeta(target)
+					}
+				}
 				continue
 			}
-			if len(msg.Parts) == 0 || msg.Parts[len(msg.Parts)-1].Kind != llm.PartText {
-				text.Reset()
-				msg.Parts = append(msg.Parts, llm.Part{Kind: llm.PartText})
+			target := -1
+			if ev.MessageID != "" {
+				if idx, ok := textByMsgID[ev.MessageID]; ok {
+					target = idx
+				} else if ev.HasIndex {
+					if idx, ok := textByIdx[ev.Index]; ok {
+						if _, named := namedTextParts[idx]; !named {
+							target = idx
+							textByMsgID[ev.MessageID] = idx
+							namedTextParts[idx] = struct{}{}
+						}
+					}
+				}
+			} else if len(msg.Parts) > 0 && msg.Parts[len(msg.Parts)-1].Kind == llm.PartText {
+				last := &msg.Parts[len(msg.Parts)-1]
+				sameIdx := !ev.HasIndex || !last.HasIndex || last.Index == ev.Index
+				samePhase := ev.Phase == "" || last.Phase == "" || last.Phase == ev.Phase
+				if sameIdx && samePhase {
+					target = len(msg.Parts) - 1
+				}
 			}
-			text.WriteString(ev.Text)
-			msg.Parts[len(msg.Parts)-1].Text = text.String()
+			if target < 0 {
+				target = len(msg.Parts)
+				msg.Parts = append(msg.Parts, llm.Part{
+					Kind:       llm.PartText,
+					Index:      ev.Index,
+					HasIndex:   ev.HasIndex || ev.Index > 0,
+					Phase:      ev.Phase,
+					PhaseModel: ev.PhaseModel,
+					PhaseProto: ev.PhaseProto,
+				})
+				if ev.MessageID != "" {
+					textByMsgID[ev.MessageID] = target
+					namedTextParts[target] = struct{}{}
+				}
+				if ev.HasIndex || ev.Index > 0 {
+					textByIdx[ev.Index] = target
+				}
+			} else {
+				applyTextMeta(target)
+			}
+			if target == activeTextPart {
+				text.WriteString(ev.Text)
+				msg.Parts[target].Text = text.String()
+			} else if target == len(msg.Parts)-1 {
+				text.Reset()
+				text.WriteString(msg.Parts[target].Text)
+				text.WriteString(ev.Text)
+				msg.Parts[target].Text = text.String()
+				activeTextPart = target
+			} else {
+				msg.Parts[target].Text += ev.Text
+			}
 		case llm.EventReasoningDelta:
 			r := ev.Reasoning
 			if r == nil {
@@ -143,9 +249,11 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 			}
 			d := reasoning[r.Index]
 			if d == nil {
-				d = &reasoningDelta{block: &llm.ReasoningBlock{Index: r.Index, Protocol: r.Protocol}}
+				d = &reasoningDelta{block: &llm.ReasoningBlock{Index: r.Index, Protocol: r.Protocol, Model: r.Model}}
 				reasoning[r.Index] = d
 				msg.Parts = append(msg.Parts, llm.Part{Kind: llm.PartReasoning, Reasoning: d.block})
+			} else if r.Model != "" && d.block.Model == "" {
+				d.block.Model = r.Model
 			}
 			if r.Complete && r.Text != "" {
 				d.text.Reset()

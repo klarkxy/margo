@@ -118,6 +118,7 @@ func TestAstraReviewTaskBoundaryOnWire(t *testing.T) {
 			}))
 			defer server.Close()
 			client := &Client{Provider: Provider{Name: tc.provider, Protocol: ProtocolOpenAIResponses, BaseURL: server.URL, APIKey: "test-key"}}
+			var surveyPrefix json.RawMessage
 			for _, filter := range []bool{false, true} {
 				task := "survey"
 				if filter {
@@ -131,22 +132,59 @@ func TestAstraReviewTaskBoundaryOnWire(t *testing.T) {
 				if !filter {
 					history = append(history, TextMessage("assistant", "answer"), TextMessage("user", "plan"))
 				}
-				want := history
-				if tc.split {
-					want = append([]Message{
-						{Role: "user", Parts: []Part{{Kind: PartText, Text: "repo\n"}, {Kind: PartText, Text: "change\n"}}},
-						TextMessage("user", task),
-					}, history[1:]...)
-				}
 				req := Request{System: "system", Model: tc.model, Messages: history, Tools: []ToolDef{{Name: "read", Schema: json.RawMessage(`{"type":"object"}`)}}}
 				if filter {
 					req.ToolChoice = ToolChoiceNone
 				}
 				collectEvents(t, client, req)
 				p := <-bodies
-				expected, err := json.Marshal(openAIResponsesInput(want))
-				if err != nil || string(p.Input) != string(expected) {
-					t.Errorf("request input = %s, want %s (error %v)", p.Input, expected, err)
+				var inputItems []json.RawMessage
+				if err := json.Unmarshal(p.Input, &inputItems); err != nil {
+					t.Fatalf("unmarshal input: %v (%s)", err, p.Input)
+				}
+				wantLen := 1
+				if tc.split {
+					wantLen++
+				}
+				if !filter {
+					wantLen += 2
+				}
+				if len(inputItems) != wantLen {
+					t.Fatalf("len(input) = %d, want %d (%s)", len(inputItems), wantLen, p.Input)
+				}
+				var firstMsg struct {
+					Role    string `json:"role"`
+					Content []struct {
+						Type string `json:"type"`
+						Text string `json:"text"`
+					} `json:"content"`
+				}
+				if err := json.Unmarshal(inputItems[0], &firstMsg); err != nil {
+					t.Fatalf("unmarshal input[0]: %v", err)
+				}
+				if tc.split {
+					if firstMsg.Role != "user" || len(firstMsg.Content) != 2 || firstMsg.Content[0].Text != "repo\n" || firstMsg.Content[1].Text != "change\n" {
+						t.Errorf("split input[0] = %s", inputItems[0])
+					}
+					if !filter {
+						surveyPrefix = inputItems[0]
+					} else if string(inputItems[0]) != string(surveyPrefix) {
+						t.Errorf("split prefix diverged between survey and filter: %s vs %s", surveyPrefix, inputItems[0])
+					}
+					var taskMsg struct {
+						Role    string `json:"role"`
+						Content []struct {
+							Type string `json:"type"`
+							Text string `json:"text"`
+						} `json:"content"`
+					}
+					if err := json.Unmarshal(inputItems[1], &taskMsg); err != nil || taskMsg.Role != "user" || len(taskMsg.Content) != 1 || taskMsg.Content[0].Text != task {
+						t.Errorf("split task input[1] = %s (err %v)", inputItems[1], err)
+					}
+				} else {
+					if firstMsg.Role != "user" || len(firstMsg.Content) != 3 || firstMsg.Content[0].Text != "repo\n" || firstMsg.Content[1].Text != "change\n" || firstMsg.Content[2].Text != task {
+						t.Errorf("unsplit input[0] = %s", inputItems[0])
+					}
 				}
 				if p.Choice != req.ToolChoice || p.Key != PromptCacheKey("system", "repo\n") || p.Instructions != "system" {
 					t.Errorf("unexpected tool choice, cache key or instructions: %+v", p)

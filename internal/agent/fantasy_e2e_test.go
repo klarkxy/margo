@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ func writeTestSSE(w http.ResponseWriter, data string) {
 func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 	t.Run("openai chat multi-turn tools with DeepSeek reasoning_content and usage", func(t *testing.T) {
 		var reqCount atomic.Int32
+		var mu sync.Mutex
 		var secondReq map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			n := reqCount.Add(1)
@@ -43,7 +45,9 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 				writeTestSSE(w, `[DONE]`)
 				return
 			}
+			mu.Lock()
 			secondReq = body
+			mu.Unlock()
 			writeTestSSE(w, `{"choices":[{"delta":{"reasoning_content":"ready to answer"}}]}`)
 			writeTestSSE(w, `{"choices":[{"delta":{"content":"final chat answer"},"finish_reason":"stop"}]}`)
 			writeTestSSE(w, `{"usage":{"prompt_tokens":260,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":200},"completion_tokens_details":{"reasoning_tokens":5}}}`)
@@ -92,7 +96,10 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 		if saved.CompletedTurns != 1 {
 			t.Fatalf("checkpoint completed turns = %d, want 1", saved.CompletedTurns)
 		}
-		msgs := secondReq["messages"].([]any)
+		mu.Lock()
+		gotSecond := secondReq
+		mu.Unlock()
+		msgs := gotSecond["messages"].([]any)
 		assistant := msgs[2].(map[string]any)
 		if assistant["reasoning_content"] != "check both files" {
 			t.Fatalf("turn 2 did not round-trip DeepSeek reasoning_content: %#v", assistant)
@@ -101,6 +108,7 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 
 	t.Run("anthropic multi-turn tools with thinking signature, redacted_thinking and cache usage", func(t *testing.T) {
 		var reqCount atomic.Int32
+		var mu sync.Mutex
 		var secondReq map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			n := reqCount.Add(1)
@@ -124,7 +132,9 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 				writeTestSSE(w, `{"type":"message_stop"}`)
 				return
 			}
+			mu.Lock()
 			secondReq = body
+			mu.Unlock()
 			writeTestSSE(w, `{"type":"message_start","message":{"id":"msg_2","usage":{"input_tokens":10,"cache_read_input_tokens":220,"cache_creation_input_tokens":5}}}`)
 			writeTestSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
 			writeTestSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"final anthropic answer"}}`)
@@ -165,7 +175,10 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 		if res.Usage != wantUsage {
 			t.Fatalf("usage = %+v, want %+v", res.Usage, wantUsage)
 		}
-		msgs := secondReq["messages"].([]any)
+		mu.Lock()
+		gotSecond := secondReq
+		mu.Unlock()
+		msgs := gotSecond["messages"].([]any)
 		assistantBlocks := msgs[1].(map[string]any)["content"].([]any)
 		if len(assistantBlocks) < 3 {
 			t.Fatalf("turn 2 assistant blocks = %#v, want thinking + redacted_thinking + tool_use", assistantBlocks)
@@ -177,6 +190,175 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 		}
 		if b1["type"] != "redacted_thinking" || b1["data"] != "opaque-1" {
 			t.Fatalf("turn 2 redacted_thinking block not round-tripped: %#v", b1)
+		}
+	})
+
+	t.Run("openai responses multi-turn interleaved tools with stateless encrypted_content, phase, restart recovery, and usage", func(t *testing.T) {
+		var reqCount atomic.Int32
+		var mu sync.Mutex
+		var bodies []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := reqCount.Add(1)
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode req %d: %v", n, err)
+			}
+			mu.Lock()
+			bodies = append(bodies, body)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			if n == 1 {
+				// Reasoning arrives only in response.completed with no summary; commentary phase arrives in output_item.done;
+				// two tools interleave across output_index 2 and 3.
+				writeTestSSE(w, `{"type":"response.output_text.delta","output_index":1,"item_id":"msg_1","delta":"checking both"}`)
+				writeTestSSE(w, `{"type":"response.output_item.done","output_index":1,"item":{"id":"msg_1","type":"message","phase":"commentary","content":[{"type":"output_text","text":"checking both"}]}}`)
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":2,"item":{"id":"fc_a","type":"function_call","call_id":"call_a","name":"lookup"}}`)
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":3,"item":{"id":"fc_b","type":"function_call","call_id":"call_b","name":"lookup"}}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.delta","output_index":3,"item_id":"fc_b","delta":"{\"key\":\"b\"}"}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.delta","output_index":2,"item_id":"fc_a","delta":"{\"key\":"}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.delta","output_index":2,"item_id":"fc_a","delta":"\"a\"}"}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.done","output_index":2,"item_id":"fc_a","arguments":"{\"key\":\"a\"}"}`)
+				writeTestSSE(w, `{"type":"response.output_item.done","output_index":3,"item":{"id":"fc_b","type":"function_call","arguments":"{\"key\":\"b\"}"}}`)
+				writeTestSSE(w, `{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"id":"rs_1","type":"reasoning","encrypted_content":"enc_turn1"},{"id":"msg_1","type":"message","phase":"commentary","content":[{"type":"output_text","text":"checking both"}]},{"id":"fc_a","type":"function_call","call_id":"call_a","name":"lookup","arguments":"{\"key\":\"a\"}"},{"id":"fc_b","type":"function_call","call_id":"call_b","name":"lookup","arguments":"{\"key\":\"b\"}"}],"usage":{"input_tokens":300,"input_tokens_details":{"cached_tokens":200},"output_tokens":40,"output_tokens_details":{"reasoning_tokens":15}}}}`)
+				writeTestSSE(w, `{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":300,"input_tokens_details":{"cached_tokens":200},"output_tokens":40,"output_tokens_details":{"reasoning_tokens":15}}}}`)
+				return
+			}
+			writeTestSSE(w, `{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_2","type":"reasoning","encrypted_content":"enc_turn2"}}`)
+			writeTestSSE(w, `{"type":"response.output_text.delta","output_index":1,"item_id":"msg_2","delta":"final responses answer"}`)
+			writeTestSSE(w, `{"type":"response.output_item.done","output_index":1,"item":{"id":"msg_2","type":"message","phase":"final_answer","content":[{"type":"output_text","text":"final responses answer"}]}}`)
+			writeTestSSE(w, `{"type":"response.completed","response":{"id":"resp_2","status":"completed","usage":{"input_tokens":400,"input_tokens_details":{"cached_tokens":320},"output_tokens":25,"output_tokens_details":{"reasoning_tokens":6}}}}`)
+		}))
+		defer srv.Close()
+
+		var toolRuns atomic.Int32
+		seenKeys := map[string]int{}
+		lookup := callbackTool{
+			name:   "lookup",
+			schema: `{"type":"object","required":["key"],"properties":{"key":{"type":"string"}}}`,
+			fn: func(_ context.Context, args json.RawMessage) (string, error) {
+				var p struct{ Key string }
+				if err := json.Unmarshal(args, &p); err != nil {
+					return "", err
+				}
+				toolRuns.Add(1)
+				seenKeys[p.Key]++
+				return "val:" + p.Key, nil
+			},
+		}
+		var saved TurnCheckpoint
+		client := &llm.Client{
+			Provider:    llm.Provider{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"},
+			HTTPClient:  srv.Client(),
+			IdleTimeout: 5 * time.Second,
+		}
+		res, err := Run(t.Context(), client, RunConfig{
+			Model:        "codex/gpt-6.3-astra",
+			System:       "system L0",
+			Effort:       "medium",
+			Tools:        []Tool{lookup},
+			MaxTurns:     5,
+			OnCheckpoint: func(cp TurnCheckpoint) { saved = cp },
+		}, []llm.Part{{Kind: llm.PartText, Text: "L1"}, {Kind: llm.PartText, Text: "L2", Cache: true}, {Kind: llm.PartText, Text: "L3"}})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if res.Text != "final responses answer" || toolRuns.Load() != 2 || seenKeys["a"] != 1 || seenKeys["b"] != 1 {
+			t.Fatalf("text=%q runs=%d keys=%v", res.Text, toolRuns.Load(), seenKeys)
+		}
+		wantUsage := llm.Usage{UncachedInput: 180, CacheRead: 520, Output: 65, Reasoning: 21}
+		if res.Usage != wantUsage {
+			t.Fatalf("usage = %+v, want %+v", res.Usage, wantUsage)
+		}
+		if saved.CompletedTurns != 1 {
+			t.Fatalf("checkpoint completed turns = %d, want 1", saved.CompletedTurns)
+		}
+		mu.Lock()
+		gotBodies := append([]map[string]any(nil), bodies...)
+		mu.Unlock()
+		if len(gotBodies) != 2 {
+			t.Fatalf("captured %d requests, want 2", len(gotBodies))
+		}
+		turn2 := gotBodies[1]
+		if turn2["store"] != false {
+			t.Fatalf("turn 2 store = %#v, want false", turn2["store"])
+		}
+		input := turn2["input"].([]any)
+		// Astra split: input[0]=(L1,L2), input[1]=(L3), input[2]=reasoning(rs_1), input[3]=commentary msg, input[4..5]=function_calls, input[6..7]=function_call_outputs
+		var foundReasIdx, foundFCIdx, foundMsgIdx int
+		foundReasIdx, foundFCIdx, foundMsgIdx = -1, -1, -1
+		for i, item := range input {
+			m := item.(map[string]any)
+			if m["type"] == "reasoning" && m["id"] == "rs_1" && m["encrypted_content"] == "enc_turn1" {
+				foundReasIdx = i
+			}
+			if m["type"] == "function_call" && foundFCIdx == -1 {
+				foundFCIdx = i
+			}
+			if m["role"] == "assistant" && m["phase"] == "commentary" {
+				foundMsgIdx = i
+			}
+		}
+		if foundReasIdx < 0 || foundMsgIdx < 0 || foundFCIdx < 0 || foundReasIdx >= foundMsgIdx || foundMsgIdx >= foundFCIdx {
+			t.Fatalf("turn 2 input missing ordered reasoning -> commentary -> tools (reas=%d msg=%d fc=%d): %#v", foundReasIdx, foundMsgIdx, foundFCIdx, input)
+		}
+
+		// Verify checkpoint JSON restart recovery + cross-model isolation.
+		cpBytes, err := json.Marshal(saved)
+		if err != nil {
+			t.Fatalf("marshal checkpoint: %v", err)
+		}
+		var restored TurnCheckpoint
+		if err := json.Unmarshal(cpBytes, &restored); err != nil {
+			t.Fatalf("unmarshal checkpoint: %v", err)
+		}
+		var resumeMu sync.Mutex
+		var resumeBodies []map[string]any
+		resumeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode resume req: %v", err)
+			}
+			resumeMu.Lock()
+			resumeBodies = append(resumeBodies, body)
+			resumeMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeTestSSE(w, `{"type":"response.output_text.delta","delta":"resumed"}`)
+			writeTestSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+		}))
+		defer resumeSrv.Close()
+		resumeClient := &llm.Client{
+			Provider:    llm.Provider{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: resumeSrv.URL, APIKey: "k"},
+			HTTPClient:  resumeSrv.Client(),
+			IdleTimeout: 5 * time.Second,
+		}
+		// Same model resumes with inline encrypted_content preserved.
+		for _, err := range resumeClient.Stream(t.Context(), llm.Request{Model: "codex/gpt-6.3-astra", System: "system L0", Messages: restored.Messages}) {
+			if err != nil {
+				t.Fatalf("same-model resume stream failed: %v", err)
+			}
+		}
+		// Switched model drops incompatible encrypted_content.
+		for _, err := range resumeClient.Stream(t.Context(), llm.Request{Model: "o3", System: "system L0", Messages: restored.Messages}) {
+			if err != nil {
+				t.Fatalf("cross-model resume stream failed: %v", err)
+			}
+		}
+		hasEncrypted := func(body map[string]any) bool {
+			for _, item := range body["input"].([]any) {
+				if m, ok := item.(map[string]any); ok && m["type"] == "reasoning" && m["encrypted_content"] == "enc_turn1" {
+					return true
+				}
+			}
+			return false
+		}
+		resumeMu.Lock()
+		gotResumeBodies := append([]map[string]any(nil), resumeBodies...)
+		resumeMu.Unlock()
+		if !hasEncrypted(gotResumeBodies[0]) {
+			t.Fatalf("same-model checkpoint recovery dropped encrypted_content: %#v", gotResumeBodies[0]["input"])
+		}
+		if hasEncrypted(gotResumeBodies[1]) {
+			t.Fatalf("cross-model switch leaked incompatible encrypted_content: %#v", gotResumeBodies[1]["input"])
 		}
 	})
 }
@@ -373,6 +555,135 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				writeTestSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"side_effect"}}`)
 				writeTestSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"ok\":true}"}}`)
+				cancel()
+				<-r.Context().Done()
+			},
+			wantErr: func(err error) bool { return errors.Is(err, context.Canceled) },
+		},
+		{
+			name:     "responses valid JSON missing terminal",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"ok\":true}"}`)
+			},
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "responses truncated tool args at incomplete",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"ok\":"}`)
+				writeTestSSE(w, `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":20,"output_tokens":5}}}`)
+			},
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "responses valid JSON tool call at incomplete",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"ok\":true}"}`)
+				writeTestSSE(w, `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`)
+			},
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "responses completed with incomplete status and valid JSON tool call",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"ok\":true}"}`)
+				writeTestSSE(w, `{"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`)
+			},
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "responses function_call item status incomplete",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect","status":"incomplete","arguments":"{\"ok\":true}"}}`)
+				writeTestSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+			},
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "responses cancelled mid-tool",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"ok\":true}"}`)
+				writeTestSSE(w, `{"type":"response.cancelled","response":{"status":"cancelled"}}`)
+			},
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "responses truncated tool args at completed",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"ok\":"}`)
+				writeTestSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+			},
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "responses failed mid-tool",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"ok\":true}"}`)
+				writeTestSSE(w, `{"type":"response.failed","response":{"error":{"type":"invalid_request_error","code":"invalid_request_error","message":"failed"}}}`)
+			},
+			wantErr: func(err error) bool {
+				var se *llm.StreamError
+				return errors.As(err, &se)
+			},
+		},
+		{
+			name:     "responses mismatched tool item",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_other","delta":"{\"ok\":true}"}`)
+				writeTestSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+			},
+			wantErr: func(err error) bool {
+				var pe *llm.StreamProtocolError
+				return errors.As(err, &pe)
+			},
+		},
+		{
+			name:     "responses rate limit 429",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Retry-After", "120")
+				w.WriteHeader(http.StatusTooManyRequests)
+				fmt.Fprint(w, `{"error":{"type":"rate_limit_error","message":"too many requests"}}`)
+			},
+			wantErr: func(err error) bool {
+				var he *llm.HTTPError
+				return errors.As(err, &he) && he.StatusCode == http.StatusTooManyRequests
+			},
+		},
+		{
+			name:     "responses canceled mid-tool",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, cancel context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"ok\":true}"}`)
 				cancel()
 				<-r.Context().Done()
 			},

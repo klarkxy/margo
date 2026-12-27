@@ -325,7 +325,7 @@ func TestOpenAIOutputTokenLimits(t *testing.T) {
 		payload func(Request) map[string]any
 	}{
 		{"max_completion_tokens", func(req Request) map[string]any { return captureWireRequest(t, ProtocolOpenAIChat, req) }},
-		{"max_output_tokens", openAIResponsesPayload},
+		{"max_output_tokens", func(req Request) map[string]any { return captureWireRequest(t, ProtocolOpenAIResponses, req) }},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			const limit = 256
