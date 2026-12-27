@@ -10,13 +10,13 @@ func TestFlashChatOutputFields(t *testing.T) {
 		wantMax, wantCompletion, wantEffort any
 	}{
 		{"unset probe", model, "", 0, nil, nil, nil},
-		{"explicit small limit", model, "none", 64, 64, nil, "none"},
-		{"explicit large limit", model, "high", 48_000, 48_000, nil, "high"},
-		{"bounded replay", model, "", 8192, 8192, nil, "low"},
-		{"other model", "group/another-model", "", 2048, nil, 2048, nil},
+		{"explicit small limit", model, "none", 64, float64(64), nil, "none"},
+		{"explicit large limit", model, "high", 48_000, float64(48_000), nil, "high"},
+		{"bounded replay", model, "", 8192, float64(8192), nil, "low"},
+		{"other model", "group/another-model", "", 2048, nil, float64(2048), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := openAIChatPayload(Request{Model: tc.model, Effort: tc.effort, MaxTokens: tc.limit})
+			body := captureWireRequest(t, ProtocolOpenAIChat, Request{Model: tc.model, Effort: tc.effort, MaxTokens: tc.limit})
 			if body["max_tokens"] != tc.wantMax || body["max_completion_tokens"] != tc.wantCompletion || body["reasoning_effort"] != tc.wantEffort {
 				t.Errorf("max_tokens=%v max_completion_tokens=%v effort=%v", body["max_tokens"], body["max_completion_tokens"], body["reasoning_effort"])
 			}

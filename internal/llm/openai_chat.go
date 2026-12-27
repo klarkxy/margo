@@ -1,13 +1,24 @@
 package llm
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"iter"
-	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 
+	"charm.land/fantasy"
+	"charm.land/fantasy/providers/openai"
+	"charm.land/fantasy/providers/openaicompat"
+	openaisdk "github.com/charmbracelet/openai-go"
+	"github.com/charmbracelet/openai-go/packages/param"
+	"github.com/charmbracelet/openai-go/packages/ssestream"
+	"github.com/charmbracelet/openai-go/shared"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -36,76 +47,46 @@ func supportsChatCacheKey(p Provider, model string) bool {
 		p.Name == store.LocalMagpieProviderName
 }
 
-func openAIChatPayload(req Request) map[string]any {
-	payload := map[string]any{
-		"model":    req.Model,
-		"stream":   true,
-		"messages": openAIChatMessages(req),
-		"stream_options": map[string]any{
-			"include_usage": true,
+const (
+	fantasyPartChatEvent     fantasy.StreamPartType = "margo_chat_event"
+	fantasyPartChatUsagePing fantasy.StreamPartType = "margo_chat_usage_ping"
+	chatEventMetaKey                                = "margo_chat_event"
+)
+
+type chatEventOptionData struct {
+	Event Event
+}
+
+func (*chatEventOptionData) Options()                        {}
+func (chatEventOptionData) MarshalJSON() ([]byte, error)     { return []byte("{}"), nil }
+func (*chatEventOptionData) UnmarshalJSON(data []byte) error { return nil }
+
+func chatEventPart(ev Event) fantasy.StreamPart {
+	return fantasy.StreamPart{
+		Type: fantasyPartChatEvent,
+		ProviderMetadata: fantasy.ProviderMetadata{
+			chatEventMetaKey: &chatEventOptionData{Event: ev},
 		},
 	}
-	if len(req.Tools) > 0 {
-		tools := make([]any, 0, len(req.Tools))
-		for _, t := range req.Tools {
-			tools = append(tools, map[string]any{
-				"type": "function",
-				"function": map[string]any{
-					"name":        t.Name,
-					"description": t.Description,
-					"parameters":  rawSchema(t.Schema),
-				},
-			})
-		}
-		payload["tools"] = tools
-		if req.ToolChoice == ToolChoiceNone {
-			payload["tool_choice"] = "none"
-		}
-	}
-	if req.Effort != "" {
-		payload["reasoning_effort"] = req.Effort
-	}
-	if req.MaxTokens > 0 {
-		if isDeepSeekFlash(req.Model) {
-			// DeepSeek Chat uses max_tokens for reasoning and visible text.
-			payload["max_tokens"] = req.MaxTokens
-			// A stream replay can clear low effort. Omitting it would
-			// select the upstream high default on a bounded turn.
-			if req.Effort == "" {
-				payload["reasoning_effort"] = "low"
-			}
-		} else {
-			payload["max_completion_tokens"] = req.MaxTokens
-		}
-	}
-	return payload
 }
 
-func textPartsContent(parts []Part) []any {
-	content := make([]any, 0, len(parts))
-	for _, p := range parts {
-		if p.Kind == PartText {
-			content = append(content, map[string]any{"type": "text", "text": p.Text})
-		}
+func toOpenAIChatFantasyPrompt(req Request) fantasy.Prompt {
+	prompt := make(fantasy.Prompt, 0, len(req.Messages)+1)
+	if req.System != "" {
+		prompt = append(prompt, fantasy.NewSystemMessage(req.System))
 	}
-	return content
-}
-
-func openAIChatMessages(req Request) []any {
-	out := []any{map[string]any{"role": "system", "content": req.System}}
 	for _, m := range req.Messages {
 		if m.Role == "assistant" {
-			msg := map[string]any{"role": "assistant"}
-			var text string
-			var reasoning string
-			var calls []any
+			var text strings.Builder
+			var reasoning strings.Builder
+			var calls []fantasy.ToolCallPart
 			for _, p := range m.Parts {
 				switch p.Kind {
 				case PartText:
-					text += p.Text
+					text.WriteString(p.Text)
 				case PartReasoning:
 					if p.Reasoning != nil && (p.Reasoning.Protocol == "" || p.Reasoning.Protocol == ProtocolOpenAIChat) {
-						reasoning += p.Reasoning.Text
+						reasoning.WriteString(p.Reasoning.Text)
 					}
 				case PartToolUse:
 					if p.ToolUse != nil {
@@ -113,29 +94,30 @@ func openAIChatMessages(req Request) []any {
 						if len(p.ToolUse.Args) > 0 {
 							args = string(p.ToolUse.Args)
 						}
-						calls = append(calls, map[string]any{
-							"id":   p.ToolUse.ID,
-							"type": "function",
-							"function": map[string]any{
-								"name":      p.ToolUse.Name,
-								"arguments": args,
-							},
+						calls = append(calls, fantasy.ToolCallPart{
+							ToolCallID: p.ToolUse.ID,
+							ToolName:   p.ToolUse.Name,
+							Input:      args,
 						})
 					}
 				}
 			}
-			if text == "" {
-				msg["content"] = nil
-			} else {
-				msg["content"] = text
+			parts := make([]fantasy.MessagePart, 0, 2+len(calls))
+			if text.Len() > 0 {
+				parts = append(parts, fantasy.TextPart{Text: text.String()})
 			}
-			if reasoning != "" {
-				msg["reasoning_content"] = reasoning
+			if reasoning.Len() > 0 {
+				parts = append(parts, fantasy.ReasoningPart{Text: reasoning.String()})
 			}
-			if len(calls) > 0 {
-				msg["tool_calls"] = calls
+			for _, call := range calls {
+				parts = append(parts, call)
 			}
-			out = append(out, msg)
+			if len(parts) > 0 {
+				prompt = append(prompt, fantasy.Message{
+					Role:    fantasy.MessageRoleAssistant,
+					Content: parts,
+				})
+			}
 			continue
 		}
 		allText := true
@@ -146,19 +128,30 @@ func openAIChatMessages(req Request) []any {
 			}
 		}
 		if allText {
-			out = append(out, map[string]any{"role": "user", "content": textPartsContent(m.Parts)})
+			parts := make([]fantasy.MessagePart, 0, len(m.Parts))
+			for _, p := range m.Parts {
+				parts = append(parts, fantasy.TextPart{Text: p.Text})
+			}
+			if len(parts) > 0 {
+				prompt = append(prompt, fantasy.Message{
+					Role:    fantasy.MessageRoleUser,
+					Content: parts,
+				})
+			}
 			continue
 		}
-		var toolMsgs []map[string]any
+		// Fold trailing/leading reminder texts into the last tool result so
+		// Chat Completions tool loops never inject a synthetic user turn that
+		// clears DeepSeek reasoning_content across tool steps.
+		var toolResults []fantasy.ToolResultPart
 		var texts []string
 		for _, p := range m.Parts {
 			switch p.Kind {
 			case PartToolResult:
 				if p.ToolResult != nil {
-					toolMsgs = append(toolMsgs, map[string]any{
-						"role":         "tool",
-						"tool_call_id": p.ToolResult.ToolUseID,
-						"content":      p.ToolResult.Content,
+					toolResults = append(toolResults, fantasy.ToolResultPart{
+						ToolCallID: p.ToolResult.ToolUseID,
+						Output:     fantasy.ToolResultOutputContentText{Text: p.ToolResult.Content},
 					})
 				}
 			case PartText:
@@ -167,289 +160,122 @@ func openAIChatMessages(req Request) []any {
 				}
 			}
 		}
-		if len(toolMsgs) > 0 {
+		if len(toolResults) > 0 {
 			if len(texts) > 0 {
 				joined := strings.Join(texts, "\n\n")
-				last := toolMsgs[len(toolMsgs)-1]
-				if existing, _ := last["content"].(string); existing != "" {
-					last["content"] = existing + "\n\n" + joined
+				last := &toolResults[len(toolResults)-1]
+				existing := last.Output.(fantasy.ToolResultOutputContentText).Text
+				if existing != "" {
+					last.Output = fantasy.ToolResultOutputContentText{Text: existing + "\n\n" + joined}
 				} else {
-					last["content"] = joined
+					last.Output = fantasy.ToolResultOutputContentText{Text: joined}
 				}
 			}
-			for _, tm := range toolMsgs {
-				out = append(out, tm)
+			parts := make([]fantasy.MessagePart, len(toolResults))
+			for i, tr := range toolResults {
+				parts[i] = tr
 			}
+			prompt = append(prompt, fantasy.Message{
+				Role:    fantasy.MessageRoleTool,
+				Content: parts,
+			})
 			continue
 		}
 		if len(texts) > 0 {
-			out = append(out, map[string]any{"role": "user", "content": textPartsContent(m.Parts)})
-		}
-	}
-	return out
-}
-
-func fieldRejectedError(body []byte, field string) bool {
-	var failure struct {
-		Error struct {
-			Param string `json:"param"`
-		} `json:"error"`
-		Detail []struct {
-			Loc []any `json:"loc"`
-		} `json:"detail"`
-	}
-	if json.Unmarshal(body, &failure) != nil {
-		return false
-	}
-	if failure.Error.Param == field {
-		return true
-	}
-	for _, detail := range failure.Detail {
-		for _, loc := range detail.Loc {
-			if loc == field {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// isUnsupportedFieldError reports whether an HTTP 400/422 error body indicates
-// that one of fields is unknown/unsupported as a request parameter (rather than
-// an invalid enum value or a combination conflict with another parameter such
-// as tool_choice or max_tokens).
-func isUnsupportedFieldError(body []byte, sanitizedLower string, fields ...string) bool {
-	var failure struct {
-		Error struct {
-			Type    string `json:"type"`
-			Code    string `json:"code"`
-			Param   string `json:"param"`
-			Message string `json:"message"`
-		} `json:"error"`
-		Detail []struct {
-			Type string `json:"type"`
-			Loc  []any  `json:"loc"`
-			Msg  string `json:"msg"`
-		} `json:"detail"`
-	}
-	parsed := json.Unmarshal(body, &failure) == nil
-
-	matchesField := func(s string) bool {
-		lower := strings.ToLower(s)
-		for _, f := range fields {
-			if lower == f || strings.Contains(lower, f) {
-				return true
-			}
-		}
-		return false
-	}
-
-	paramMatch := false
-	locMatch := false
-	locExtra := false
-	locValueErr := false
-	msgLower := sanitizedLower
-	if parsed {
-		if failure.Error.Message != "" {
-			msgLower = strings.ToLower(failure.Error.Message)
-		}
-		if failure.Error.Param != "" && matchesField(failure.Error.Param) {
-			paramMatch = true
-		}
-		for _, detail := range failure.Detail {
-			hit := false
-			for _, loc := range detail.Loc {
-				if s, ok := loc.(string); ok && matchesField(s) {
-					hit = true
-					break
+			parts := make([]fantasy.MessagePart, 0, len(m.Parts))
+			for _, p := range m.Parts {
+				if p.Kind == PartText {
+					parts = append(parts, fantasy.TextPart{Text: p.Text})
 				}
 			}
-			if !hit {
-				continue
-			}
-			locMatch = true
-			dType := strings.ToLower(detail.Type)
-			dMsg := strings.ToLower(detail.Msg)
-			if strings.Contains(dType, "enum") || strings.Contains(dType, "literal") || strings.Contains(dType, "value_error") {
-				locValueErr = true
-			}
-			if dType == "extra_forbidden" || containsAnySubstr(dMsg,
-				"extra", "not permitted", "unknown", "unsupported", "unrecognized", "not allowed", "unexpected",
-			) {
-				locExtra = true
-			}
+			prompt = append(prompt, fantasy.Message{
+				Role:    fantasy.MessageRoleUser,
+				Content: parts,
+			})
 		}
 	}
-
-	if !paramMatch && !locMatch && !matchesField(msgLower) {
-		return false
-	}
-	if locValueErr {
-		return false
-	}
-	if parsed {
-		switch strings.ToLower(strings.TrimSpace(failure.Error.Code)) {
-		case "invalid_value", "invalid_enum", "enum":
-			return false
-		}
-	}
-	// Reject value/range errors and cross-parameter conflicts so they never
-	// disable effort/thinking permanently for the model.
-	if containsAnySubstr(msgLower,
-		"invalid value",
-		"must be one of",
-		"supported values",
-		"allowed values",
-		"valid values",
-		"expected one of",
-		"tool_choice",
-		"cannot be used with",
-		"cannot be combined",
-		"max_tokens",
-		"must be greater than",
-		"must be less than",
-		"at least",
-		"minimum",
-		"maximum",
-	) {
-		return false
-	}
-
-	if locExtra {
-		return true
-	}
-	if parsed {
-		switch strings.ToLower(strings.TrimSpace(failure.Error.Code)) {
-		case "unknown_parameter", "unsupported_parameter", "extra_forbidden", "unrecognized_request_argument":
-			return true
-		}
-	}
-	return containsAnySubstr(msgLower,
-		"unknown parameter",
-		"unknown field",
-		"unrecognized",
-		"extra field",
-		"extra inputs are not permitted",
-		"unexpected keyword",
-		"unexpected field",
-		"additional properties are not allowed",
-		"unsupported parameter",
-		"unsupported field",
-		"unsupported option",
-		"not supported",
-		"does not support",
-		"not allowed",
-		"not permitted",
-	)
+	return prompt
 }
 
-func containsAnySubstr(s string, subs ...string) bool {
-	for _, sub := range subs {
-		if strings.Contains(s, sub) {
-			return true
-		}
-	}
-	return false
+// chatSSEBoundary adapts github.com/charmbracelet/openai-go
+// v0.0.0-20260921175203-216db9e71b83 ssestream and apijson gaps at the wire
+// boundary:
+//  1. ssestream.Next treats `"error": null` as an error because gjson.Exists is
+//     true for JSON null; strip top-level null error fields.
+//  2. ssestream.Next ignores `event: error` frames whose payload lacks a top-
+//     level "error" field (or is non-JSON/[DONE]); capture the raw payload and
+//     surface a sentinel JSON error (then close with io.EOF) so ssestream
+//     returns *ssestream.StreamError without hanging on keep-alive connections.
+//  3. ssestream.Next returns (false, nil) for both `data: [DONE]` and premature
+//     EOF; record sawDone and return io.EOF after [DONE] so missing [DONE] is
+//     always distinguished from a clean terminal stream.
+//  4. apijson decodes chunks leniently (e.g. number -> string, bool -> int);
+//     strictly validate typed Chat chunk fields and reject type mismatches or
+//     negative tool indices as *StreamProtocolError.
+//
+// Removable once upstream openai-go fixes null error handling, event:error
+// dispatch, [DONE] vs EOF signaling, and strict JSON decoding.
+type chatSSEBoundary struct {
+	sawDone atomic.Bool
+
+	mu       sync.Mutex
+	rawError string
 }
 
-func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Event, error] {
-	payload := openAIChatPayload(req)
-	session := effectiveSessionID(req)
-	idle := c.idleTimeout(req.IdleTimeout)
-	// Grok, DeepSeek Flash, and local Magpie routes support prompt_cache_key
-	// for sticky cache affinity on Chat Completions. Other compatible endpoints
-	// can reject unknown fields, so keep their request shape intact.
-	withKey := supportsChatCacheKey(c.Provider, req.Model) && !c.isFieldRejected(ProtocolOpenAIChat, "prompt_cache_key", req.Model)
-	if withKey {
-		payload["prompt_cache_key"] = session
-	}
-	withEffort := payload["reasoning_effort"] != nil && !c.isFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model)
-	if !withEffort {
-		delete(payload, "reasoning_effort")
-	}
-	var resp *http.Response
-	var err error
-	droppedKey := false
-	droppedEffort := false
-	for attempt := 0; attempt < 3; attempt++ {
-		resp, err = c.post(ctx, ProtocolOpenAIChat, payload, session, idle)
-		if err == nil {
-			if droppedKey {
-				c.markFieldRejected(ProtocolOpenAIChat, "prompt_cache_key", req.Model)
+func (b *chatSSEBoundary) setRawError(data string) {
+	b.mu.Lock()
+	b.rawError = data
+	b.mu.Unlock()
+}
+
+func (b *chatSSEBoundary) takeRawError() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	raw := b.rawError
+	b.rawError = ""
+	return raw
+}
+
+func (b *chatSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
+	return newSSEFramePipe(rc, func(event string, data []byte, emit func(string, []byte) error) error {
+		trimmed := bytes.TrimSpace(data)
+		if event == "error" {
+			b.setRawError(string(data))
+			if err := emit("", []byte(`{"error":"margo_sse_error"}`)); err != nil {
+				return err
 			}
-			if droppedEffort {
-				c.markFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model)
+			return io.EOF
+		}
+		if len(trimmed) == 0 {
+			return nil
+		}
+		if bytes.Equal(trimmed, []byte("[DONE]")) {
+			b.sawDone.Store(true)
+			if err := emit("", trimmed); err != nil {
+				return err
 			}
-			break
+			return io.EOF
 		}
-		var e *HTTPError
-		if !errors.As(err, &e) {
-			break
-		}
-		retried := false
-		if withKey && e.chatCacheKeyRejected {
-			delete(payload, "prompt_cache_key")
-			withKey = false
-			droppedKey = true
-			retried = true
-		}
-		if withEffort && e.chatReasoningEffortRejected {
-			delete(payload, "reasoning_effort")
-			withEffort = false
-			droppedEffort = true
-			retried = true
-		}
-		if !retried {
-			break
-		}
-	}
-	if err != nil {
-		return func(yield func(Event, error) bool) { yield(Event{}, err) }
-	}
-	var openCalls chatToolStream
-	finishReason := ""
-	finished := false
-	var hasContent, hasReasoning, answerStarted bool
-	// A partially identified call is output, but is not a callable tool.
-	// Carry that fact on the diagnostic without flushing arguments or
-	// emitting a synthetic event to stream consumers.
-	failure := func(data string) *StreamError {
-		err := chatStreamError(data, apiKey(c.Provider))
-		err.answerStarted = answerStarted
-		return err
-	}
-	var usage chatUsageAccumulator
-	return iterateSSE(ctx, resp, idle, func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
-		if msg.Event == "error" && (msg.Data == "" || msg.Data == "[DONE]") {
-			yield(Event{}, failure(msg.Data))
-			return false
-		}
-		if msg.Data == "" {
-			return true
-		}
-		if msg.Data == "[DONE]" {
-			finished = true
-			if finishReason == "" && usage.sent == (Usage{}) {
-				if len(openCalls.order) > 0 {
-					yield(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-tool-call without finish_reason or usage"})
-					return false
-				}
-				if hasReasoning && !hasContent {
-					yield(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-reasoning without finish_reason or usage"})
-					return false
+		if bytes.Contains(trimmed, []byte(`"error"`)) {
+			var probe map[string]json.RawMessage
+			if json.Unmarshal(trimmed, &probe) == nil {
+				if rawErr, ok := probe["error"]; ok {
+					if bytes.Equal(bytes.TrimSpace(rawErr), []byte("null")) {
+						delete(probe, "error")
+						if cleaned, err := json.Marshal(probe); err == nil {
+							trimmed = cleaned
+						}
+					} else {
+						b.setRawError(string(trimmed))
+						if err := emit(event, trimmed); err != nil {
+							return err
+						}
+						return io.EOF
+					}
 				}
 			}
-			if !openCalls.flush(true, yield) {
-				return false
-			}
-			stop := finishReason
-			if stop == "" {
-				stop = "stop"
-			}
-			return yield(Event{Kind: EventDone, StopReason: stop}, nil)
 		}
-		var chunk struct {
-			Error   json.RawMessage `json:"error"`
+		var check struct {
 			Choices []struct {
 				Index int `json:"index"`
 				Delta struct {
@@ -469,57 +295,414 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 			} `json:"choices"`
 			Usage *chatUsage `json:"usage"`
 		}
-		if err := json.Unmarshal([]byte(msg.Data), &chunk); err != nil {
-			if msg.Event == "error" {
-				yield(Event{}, failure(msg.Data))
-				return false
-			}
-			yield(Event{}, streamProtocolErrorf("decode openai chat stream event: %w", err))
-			return false
+		if err := json.Unmarshal(trimmed, &check); err != nil {
+			return streamProtocolErrorf("decode openai chat stream event: %w", err)
 		}
-		// Even a failed request can carry a final usage record. Report it
-		// before the terminal error and never emit choices from that record.
-		if chunk.Usage != nil {
-			if delta := usage.add(*chunk.Usage); delta != (Usage{}) {
-				if !yield(Event{Kind: EventUsage, Usage: &delta}, nil) {
-					return false
+		for _, ch := range check.Choices {
+			for _, tc := range ch.Delta.ToolCalls {
+				if tc.Index < 0 {
+					return streamProtocolErrorf("openai chat: negative tool call index %d", tc.Index)
 				}
 			}
 		}
-		if msg.Event == "error" || len(chunk.Error) > 0 && string(chunk.Error) != "null" {
-			yield(Event{}, failure(msg.Data))
-			return false
-		}
-		for _, choice := range chunk.Choices {
-			if choice.Delta.Content != "" {
-				hasContent = true
-				answerStarted = answerStarted || strings.TrimSpace(choice.Delta.Content) != ""
-				if !yield(Event{Kind: EventTextDelta, Text: choice.Delta.Content}, nil) {
-					return false
-				}
-			}
-			if choice.Delta.ReasoningContent != "" {
-				hasReasoning = true
-				r := &ReasoningBlock{Protocol: ProtocolOpenAIChat, TextDelta: choice.Delta.ReasoningContent}
-				if !yield(Event{Kind: EventReasoningDelta, Text: choice.Delta.ReasoningContent, Reasoning: r}, nil) {
-					return false
-				}
-			}
-			for _, call := range choice.Delta.ToolCalls {
-				if !openCalls.delta(call.Index, call.ID, call.Function.Name, call.Function.Arguments, yield) {
-					return false
-				}
-				answerStarted = answerStarted || len(openCalls.order) > 0
-			}
-			if choice.FinishReason != "" {
-				finishReason = choice.FinishReason
-				if !openCalls.flush(true, yield) {
-					return false
-				}
-			}
-		}
-		return true
+		return emit(event, trimmed)
 	})
+}
+
+type chatStreamState struct {
+	openCalls     chatToolStream
+	usageMu       sync.Mutex
+	usage         chatUsageAccumulator
+	usageDirty    bool
+	finishReason  string
+	hasContent    bool
+	hasReasoning  bool
+	sawToolCalls  bool
+	answerStarted bool
+}
+
+func (s *chatStreamState) recordUsage(u chatUsage) Usage {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	if delta := s.usage.add(u); delta != (Usage{}) {
+		s.usageDirty = true
+	}
+	return s.usage.sent
+}
+
+func (s *chatStreamState) consumeUsageDirty() bool {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	dirty := s.usageDirty
+	s.usageDirty = false
+	return dirty
+}
+
+func (s *chatStreamState) parsedUsage() Usage {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	return s.usage.sent
+}
+
+func usageDelta(cur, prev Usage) Usage {
+	return Usage{
+		UncachedInput: cur.UncachedInput - prev.UncachedInput,
+		CacheRead:     cur.CacheRead - prev.CacheRead,
+		CacheWrite:    cur.CacheWrite - prev.CacheWrite,
+		Output:        cur.Output - prev.Output,
+		Reasoning:     cur.Reasoning - prev.Reasoning,
+	}
+}
+
+func chatUsageFromSDK(u openaisdk.CompletionUsage) chatUsage {
+	var out chatUsage
+	if raw := u.RawJSON(); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	return out
+}
+
+func isAbnormalChatFinish(reason string) bool {
+	switch reason {
+	case "length", "content_filter", "insufficient_system_resource":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Event, error] {
+	session := effectiveSessionID(req)
+	idle := c.idleTimeout(req.IdleTimeout)
+
+	// Grok, DeepSeek Flash, and local Magpie routes support prompt_cache_key
+	// for sticky cache affinity on Chat Completions. Other compatible endpoints
+	// can reject unknown fields, so keep their request shape intact.
+	withKey := supportsChatCacheKey(c.Provider, req.Model) && !c.isFieldRejected(ProtocolOpenAIChat, "prompt_cache_key", req.Model)
+	effort := req.Effort
+	if req.MaxTokens > 0 && isDeepSeekFlash(req.Model) && effort == "" {
+		// A stream replay can clear low effort. Omitting it would select the
+		// upstream high default on a bounded Flash turn.
+		effort = "low"
+	}
+	if effort != "" && c.isFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model) {
+		effort = ""
+	}
+
+	tools, toolErr := toFantasyTools(req.Tools)
+	if toolErr != nil {
+		return errorStreamSeq(&RequestError{Err: toolErr})
+	}
+	call := fantasy.Call{
+		Prompt:     toOpenAIChatFantasyPrompt(req),
+		Tools:      tools,
+		ToolChoice: toFantasyToolChoice(req.Tools, req.ToolChoice),
+	}
+
+	var (
+		stream        fantasy.StreamResponse
+		state         *fantasyHTTPState
+		boundary      *chatSSEBoundary
+		streamState   *chatStreamState
+		apiSecret     string
+		err           error
+		droppedKey    bool
+		droppedEffort bool
+	)
+
+	for attempt := 0; attempt < 3; attempt++ {
+		boundary = &chatSSEBoundary{}
+		streamState = &chatStreamState{}
+
+		var baseURL string
+		var doer *fantasyHTTPClient
+		baseURL, apiSecret, doer, state, err = c.prepareFantasyCall(ctx, ProtocolOpenAIChat, session, idle, boundary.wrap)
+		if err != nil {
+			return errorStreamSeq(err)
+		}
+
+		curEffort := effort
+		curWithKey := withKey
+		st := streamState
+
+		prepareCall := func(_ fantasy.LanguageModel, params *openaisdk.ChatCompletionNewParams, _ fantasy.Call) ([]fantasy.CallWarning, error) {
+			if curEffort != "" {
+				params.ReasoningEffort = shared.ReasoningEffort(curEffort)
+			}
+			if req.MaxTokens > 0 {
+				if isDeepSeekFlash(req.Model) {
+					// DeepSeek Chat uses max_tokens for reasoning and visible text.
+					params.MaxTokens = param.NewOpt(int64(req.MaxTokens))
+				} else {
+					params.MaxCompletionTokens = param.NewOpt(int64(req.MaxTokens))
+				}
+			}
+			if curWithKey && session != "" {
+				params.PromptCacheKey = param.NewOpt(session)
+			}
+			return nil, nil
+		}
+
+		streamUsage := func(chunk openaisdk.ChatCompletionChunk, _ map[string]any, metadata fantasy.ProviderMetadata) (fantasy.Usage, fantasy.ProviderMetadata) {
+			if !chunk.JSON.Usage.Valid() {
+				return fantasy.Usage{}, metadata
+			}
+			cur := st.recordUsage(chatUsageFromSDK(chunk.Usage))
+			return fantasy.Usage{
+				InputTokens:     int64(cur.UncachedInput),
+				OutputTokens:    int64(cur.Output),
+				TotalTokens:     int64(cur.Total()),
+				ReasoningTokens: int64(cur.Reasoning),
+				CacheReadTokens: int64(cur.CacheRead),
+			}, metadata
+		}
+
+		streamExtra := func(chunk openaisdk.ChatCompletionChunk, yield func(fantasy.StreamPart) bool, extraCtx map[string]any) (map[string]any, bool) {
+			if st.consumeUsageDirty() {
+				if !yield(fantasy.StreamPart{Type: fantasyPartChatUsagePing}) {
+					return extraCtx, false
+				}
+			}
+			wrappedYield := func(part fantasy.StreamPart) bool {
+				if part.Type == fantasy.StreamPartTypeReasoningDelta && part.Delta != "" {
+					st.hasReasoning = true
+				}
+				return yield(part)
+			}
+			// Fantasy openaicompat.StreamExtraFunc v0.48.6 fails json.Unmarshal
+			// when a finish-only choice omits the "delta" key (RawJSON == "").
+			// Filter to choices with a delta object before delegating to it.
+			deltaChunk := chunk
+			deltaChunk.Choices = nil
+			for _, ch := range chunk.Choices {
+				if ch.Delta.RawJSON() != "" {
+					deltaChunk.Choices = append(deltaChunk.Choices, ch)
+				}
+			}
+			if len(deltaChunk.Choices) > 0 {
+				var ok bool
+				extraCtx, ok = openaicompat.StreamExtraFunc(deltaChunk, wrappedYield, extraCtx)
+				if !ok {
+					return extraCtx, false
+				}
+			}
+			emitPart := func(ev Event, evErr error) bool {
+				if evErr != nil {
+					yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: evErr})
+					return false
+				}
+				return yield(chatEventPart(ev))
+			}
+			for _, choice := range chunk.Choices {
+				if choice.Delta.Content != "" {
+					st.hasContent = true
+					st.answerStarted = st.answerStarted || strings.TrimSpace(choice.Delta.Content) != ""
+				}
+				for _, tc := range choice.Delta.ToolCalls {
+					if !st.openCalls.delta(int(tc.Index), tc.ID, tc.Function.Name, tc.Function.Arguments, emitPart) {
+						return extraCtx, false
+					}
+					if len(st.openCalls.order) > 0 {
+						st.sawToolCalls = true
+						st.answerStarted = true
+					}
+				}
+				if choice.FinishReason != "" {
+					// Record finish_reason and defer tool-call flushing and
+					// abnormal-finish checks until [DONE] so trailing usage-only
+					// frames are still billed and missing [DONE] fails cleanly.
+					st.finishReason = choice.FinishReason
+				}
+			}
+			return extraCtx, true
+		}
+
+		providerOpts := []openaicompat.Option{
+			openaicompat.WithBaseURL(baseURL),
+			openaicompat.WithAPIKey(fantasySDKKey(apiSecret)),
+			openaicompat.WithHTTPClient(doer),
+			openaicompat.WithLanguageModelOptions(
+				openai.WithLanguageModelPrepareCallFunc(prepareCall),
+				openai.WithLanguageModelStreamUsageFunc(streamUsage),
+				openai.WithLanguageModelStreamExtraFunc(streamExtra),
+			),
+		}
+		if c.UserAgent != "" {
+			providerOpts = append(providerOpts, openaicompat.WithUserAgent(c.UserAgent))
+		}
+		prov, provErr := openaicompat.New(providerOpts...)
+		if provErr != nil {
+			state.abort()
+			return errorStreamSeq(&RequestError{Err: provErr})
+		}
+		model, modelErr := prov.LanguageModel(ctx, req.Model)
+		if modelErr != nil {
+			state.abort()
+			return errorStreamSeq(&RequestError{Err: modelErr})
+		}
+		stream, err = model.Stream(ctx, call)
+		if err == nil && doer.lastErr != nil {
+			err = doer.lastErr
+		}
+		if err == nil {
+			if droppedKey {
+				c.markFieldRejected(ProtocolOpenAIChat, "prompt_cache_key", req.Model)
+			}
+			if droppedEffort {
+				c.markFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model)
+			}
+			break
+		}
+		state.abort()
+		var httpErr *HTTPError
+		if !errors.As(err, &httpErr) {
+			break
+		}
+		retried := false
+		if withKey && httpErr.chatCacheKeyRejected {
+			withKey = false
+			droppedKey = true
+			retried = true
+		}
+		if effort != "" && httpErr.chatReasoningEffortRejected {
+			effort = ""
+			droppedEffort = true
+			retried = true
+		}
+		if !retried {
+			break
+		}
+	}
+	if err != nil {
+		return errorStreamSeq(err)
+	}
+
+	consumer := &openAIChatConsumer{
+		ctx:      ctx,
+		apiKey:   apiSecret,
+		boundary: boundary,
+		state:    streamState,
+	}
+	return runFantasyStream(ctx, stream, idle, state, consumer)
+}
+
+type openAIChatConsumer struct {
+	ctx          context.Context
+	apiKey       string
+	boundary     *chatSSEBoundary
+	state        *chatStreamState
+	emittedUsage Usage
+}
+
+func (c *openAIChatConsumer) FlushUsage(emit func(Event, error) bool) bool {
+	return c.flushUsage(emit)
+}
+
+func (c *openAIChatConsumer) flushUsage(emit func(Event, error) bool) bool {
+	target := c.state.parsedUsage()
+	delta := usageDelta(target, c.emittedUsage)
+	if delta == (Usage{}) {
+		return true
+	}
+	c.emittedUsage = target
+	return emit(Event{Kind: EventUsage, Usage: &delta}, nil)
+}
+
+func (c *openAIChatConsumer) HandlePart(part fantasy.StreamPart, emit func(Event, error) bool) bool {
+	switch part.Type {
+	case fantasyPartChatUsagePing:
+		return c.flushUsage(emit)
+	case fantasyPartChatEvent:
+		if data, ok := part.ProviderMetadata[chatEventMetaKey].(*chatEventOptionData); ok {
+			return emit(data.Event, nil)
+		}
+	case fantasy.StreamPartTypeTextDelta:
+		if part.Delta != "" {
+			return emit(Event{Kind: EventTextDelta, Text: part.Delta}, nil)
+		}
+	case fantasy.StreamPartTypeReasoningDelta:
+		if part.Delta != "" {
+			r := &ReasoningBlock{Protocol: ProtocolOpenAIChat, TextDelta: part.Delta}
+			return emit(Event{Kind: EventReasoningDelta, Text: part.Delta, Reasoning: r}, nil)
+		}
+	case fantasy.StreamPartTypeFinish:
+		return c.complete(emit)
+	}
+	return true
+}
+
+func (c *openAIChatConsumer) Finish(emit func(Event, error) bool) {
+	c.complete(emit)
+}
+
+func (c *openAIChatConsumer) complete(emit func(Event, error) bool) bool {
+	if !c.flushUsage(emit) {
+		return false
+	}
+	if !c.boundary.sawDone.Load() {
+		emit(Event{}, &StreamClosedError{Truncated: true})
+		return false
+	}
+	parsed := c.state.parsedUsage()
+	if c.state.finishReason == "" {
+		if len(c.state.openCalls.order) > 0 && (parsed == (Usage{}) || c.state.openCalls.hasIncompleteOrInvalidArgs()) {
+			emit(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-tool-call without finish_reason"})
+			return false
+		}
+		if parsed == (Usage{}) && c.state.hasReasoning && !c.state.hasContent {
+			emit(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-reasoning without finish_reason or usage"})
+			return false
+		}
+	}
+	if isAbnormalChatFinish(c.state.finishReason) && (c.state.sawToolCalls || len(c.state.openCalls.order) > 0) {
+		emit(Event{}, &StreamClosedError{Truncated: true, Reason: "tool call turn ended abnormally (" + c.state.finishReason + ")"})
+		return false
+	}
+	if len(c.state.openCalls.order) > 0 && c.state.openCalls.hasInvalidToolJSON() {
+		emit(Event{}, &StreamClosedError{Truncated: true, Reason: "tool call arguments are not valid JSON"})
+		return false
+	}
+	if !c.state.openCalls.flush(true, emit) {
+		return false
+	}
+	stop := cmp.Or(c.state.finishReason, "stop")
+	return emit(Event{Kind: EventDone, StopReason: stop}, nil)
+}
+
+func (c *openAIChatConsumer) MapError(err error, emit func(Event, error) bool) error {
+	if !c.flushUsage(emit) {
+		return nil
+	}
+	// Fantasy emits NewIncompleteStreamError (wrapping io.ErrUnexpectedEOF)
+	// whenever [DONE] arrived without finish_reason. Distinguish a genuine
+	// [DONE] terminator from an unexpected EOF using boundary.sawDone.
+	var providerErr *fantasy.ProviderError
+	if errors.As(err, &providerErr) && errors.Is(providerErr.Cause, io.ErrUnexpectedEOF) && c.boundary.sawDone.Load() {
+		c.complete(emit)
+		return nil
+	}
+	var sseErr *ssestream.StreamError
+	if errors.As(err, &sseErr) {
+		raw := c.boundary.takeRawError()
+		if raw == "" {
+			raw = string(sseErr.Event.Data)
+		}
+		// Even a failed stream event can carry a final usage record. Report it
+		// before the terminal error and never emit choices from that record.
+		var usageEnvelope struct {
+			Usage *chatUsage `json:"usage"`
+		}
+		if json.Unmarshal([]byte(raw), &usageEnvelope) == nil && usageEnvelope.Usage != nil {
+			c.state.recordUsage(*usageEnvelope.Usage)
+			if !c.flushUsage(emit) {
+				return nil
+			}
+		}
+		se := chatStreamError(raw, c.apiKey)
+		se.answerStarted = c.state.answerStarted
+		return se
+	}
+	return mapFantasyStreamError(c.ctx, "openai chat", err)
 }
 
 // A gateway can split a tool's ID, name and arguments across chunks.
@@ -534,7 +717,34 @@ type chatToolStream struct {
 type chatTool struct {
 	start   ToolCallDelta
 	pending strings.Builder
+	allArgs strings.Builder
 	started bool
+}
+
+func (s *chatToolStream) hasIncompleteOrInvalidArgs() bool {
+	for _, c := range s.order {
+		if c.start.ID == "" || c.start.Name == "" {
+			return true
+		}
+		raw := strings.TrimSpace(c.allArgs.String())
+		if raw == "" || !json.Valid([]byte(raw)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *chatToolStream) hasInvalidToolJSON() bool {
+	for _, c := range s.order {
+		if c.start.ID == "" || c.start.Name == "" {
+			return true
+		}
+		raw := strings.TrimSpace(c.allArgs.String())
+		if raw != "" && !json.Valid([]byte(raw)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *chatToolStream) delta(index int, id, name, args string, yield func(Event, error) bool) bool {
@@ -553,6 +763,9 @@ func (s *chatToolStream) delta(index int, id, name, args string, yield func(Even
 	if id != "" && c.start.ID != "" && id != c.start.ID || name != "" && c.start.Name != "" && name != c.start.Name {
 		yield(Event{}, streamProtocolErrorf("openai chat: conflicting tool call identity"))
 		return false
+	}
+	if args != "" {
+		c.allArgs.WriteString(args)
 	}
 	if !c.started {
 		newIdentity := c.start.ID == "" && id != "" || c.start.Name == "" && name != ""
