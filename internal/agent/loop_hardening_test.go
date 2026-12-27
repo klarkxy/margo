@@ -376,12 +376,13 @@ func TestCheckpointPreservesStopReasonAndFailureStreaks(t *testing.T) {
 		t.Fatalf("saved checkpoint = %+v, want StopReason=tokens and read_file streak=2", saved)
 	}
 
+	var resumed TurnCheckpoint
 	var seenReq llm.Request
 	run2 := &scriptedTurnStreamer{
 		fn: func(call int, req llm.Request) ([]llm.Event, error) {
 			seenReq = req
 			if call == 1 {
-				return toolEvents("read_file", `{}`), nil // 3rd consecutive failure after resume
+				return toolEvents("read_file", `{}`), nil // Rejected before execution by the restored hard limit.
 			}
 			return textEvents("done", "stop"), nil
 		},
@@ -393,6 +394,7 @@ func TestCheckpointPreservesStopReasonAndFailureStreaks(t *testing.T) {
 		MaxTurns:        10,
 		MaxTokens:       5000,
 		Resume:          saved,
+		OnCheckpoint:    func(cp TurnCheckpoint) { resumed = cp },
 	}, []llm.Part{{Kind: llm.PartText, Text: "task"}})
 	if err != nil {
 		t.Fatalf("run 2 failed: %v", err)
@@ -402,8 +404,11 @@ func TestCheckpointPreservesStopReasonAndFailureStreaks(t *testing.T) {
 	}
 	results := toolResultsFromReq(seenReq)
 	last := results[len(results)-1]
-	if !strings.Contains(last.Content, "3 consecutive times") || !strings.Contains(last.Content, "Stop retrying") {
-		t.Fatalf("resumed 3rd failure did not escalate from checkpointed streak: %q", last.Content)
+	if !last.IsError || !strings.Contains(last.Content, "Tools are disabled") || strings.Contains(last.Content, "consecutive") || strings.Contains(last.Content, "retrying") {
+		t.Fatalf("unexpected guidance for rejected call: %q", last.Content)
+	}
+	if got := resumed.ToolFailureStreaks["read_file"]; got != 2 {
+		t.Fatalf("rejection changed the checkpointed tool failure streak to %d", got)
 	}
 }
 

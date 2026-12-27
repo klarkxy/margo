@@ -527,11 +527,7 @@ func configLoadersWithGitHub(startup store.Config, startupRevision string, logw 
 		Raw: func() ([]byte, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			path, err := store.ConfigPath()
-			if err != nil {
-				return nil, err
-			}
-			return os.ReadFile(path)
+			return store.ReadConfigFile()
 		},
 	}
 	loader := func(strict bool) func() (store.Config, error) {
