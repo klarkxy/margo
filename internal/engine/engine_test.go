@@ -57,13 +57,13 @@ func TestDebounceRunDraftAndAutoPost(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("no auto-post")
 	}
-	h.barrier()
+	// posts reports entry into AutoPost. The publisher goroutine can still
+	// be between that send and the actor event that records its receipt.
+	h.waitPubsIdle()
 	view, ok := h.engine.Attempt(attempt.ID)
 	if !ok || view.Outcome != state.OutcomeSucceeded {
 		t.Fatalf("attempt view: %+v", view)
 	}
-	h.barrier()
-	view, _ = h.engine.Attempt(attempt.ID)
 	if view.Publish == nil || view.Publish.Status != "posted" || view.Publish.ReviewID != 42 {
 		t.Fatalf("publish: %+v", view.Publish)
 	}
