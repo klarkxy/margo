@@ -297,6 +297,7 @@ func (d Draft) ReviewRechecks() []finding.Recheck {
 
 type DraftSummary struct {
 	Kind             DraftKind        `json:"kind,omitempty"`
+	ReviewLogin      string           `json:"review_login,omitempty"` // Optional journal attribution supplied by the service.
 	ID               string           `json:"id"`
 	Owner            string           `json:"owner"`
 	Repo             string           `json:"repo"`

@@ -69,6 +69,10 @@ func TestShotsReplyNamedReview(t *testing.T) {
 		reply := store.Draft{ID: state.ReplyID(91, 105), Owner: key.Owner, Repo: key.Repo, Number: key.Number, HeadSHA: review.HeadSHA, Status: store.DraftOpen, Reply: &store.ReplyDraft{RootID: 91, RequestID: 105}, PublishIntent: &store.PublishIntent{ID: "check-reply"}}
 		f.full[review.ID], f.full[reply.ID] = review, reply
 		f.drafts = []store.DraftSummary{store.SummarizeDraft(reply, false), store.SummarizeDraft(review, false)}
+		for i := range f.drafts {
+			f.drafts[i].ReviewLogin = f.auth.VerifiedLogin
+		}
+		f.inventory.Repos = append(f.inventory.Repos, engine.WatchRepo{Name: key.FullName(), ReadPulls: "ok"})
 		f.prs = []engine.PRView{{Key: key, Title: review.Title, Head: review.HeadSHA, State: "open"}}
 		a := newTestApp(f)
 		a.OpenURL = func(string) error { return nil }

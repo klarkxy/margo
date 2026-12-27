@@ -18,14 +18,15 @@ import (
 // edits work, and a single bar at the bottom of the window saves or discards
 // all pending edits together.
 type configDraft struct {
-	loaded    bool
-	base      store.Config // as last read or saved
-	work      store.Config // edited copy
-	revision  string
-	remoteRev string // a newer revision seen while edits were pending
-	saveErr   string
-	savedAt   time.Time
-	confirm   *saveProposal
+	loaded      bool
+	base        store.Config // as last read or saved
+	work        store.Config // edited copy
+	revision    string
+	remoteRev   string // a newer revision seen while edits were pending
+	saveErr     string
+	savedAt     time.Time
+	confirm     *saveProposal
+	pendingSave *configReceipt
 }
 
 func cloneConfig(cfg store.Config) store.Config {
@@ -47,6 +48,18 @@ func (d *configDraft) sync(s *Snapshot) {
 		return
 	}
 	rev := s.Config.Revision
+	if receipt := d.pendingSave; receipt != nil {
+		// An old service response cannot replace the active account's
+		// configuration. Only a matching current read proves this write.
+		if rev != "" && rev == receipt.revision {
+			d.acceptSave(s.Config, receipt)
+			return
+		}
+		if s.FetchedAt.Before(receipt.completed) {
+			return
+		}
+		d.pendingSave = nil
+	}
 	if !d.loaded || (!d.dirty() && rev != d.revision) {
 		d.base = cloneConfig(s.Config.Config)
 		d.work = cloneConfig(s.Config.Config)
@@ -68,6 +81,7 @@ func (d *configDraft) dirty() bool {
 }
 
 func (d *configDraft) discard() {
+	d.pendingSave = nil
 	d.work = cloneConfig(d.base)
 	d.confirm = nil
 	d.saveErr = ""

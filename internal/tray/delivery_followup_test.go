@@ -103,6 +103,25 @@ func TestDeliveryTakeoverAfterRefresh(t *testing.T) {
 				t.Fatal(err)
 			}
 			tt.Frame()
+			if mode == "other-account" {
+				// An auth response alone must retire the old details, not
+				// authorize edits with the previous account's inventory.
+				if !a.snap.accountPending || a.canAct() || a.prs.detail != nil {
+					t.Fatal("pending switch exposed the previous draft")
+				}
+				f.mu.Lock()
+				f.config.ActiveGitHubUser, f.config.Config.GitHub.User = "another", "another"
+				f.auth.ActiveUser, f.auth.ConfiguredUser, f.inventory.Login = "another", "another", "another"
+				f.status.InventoryVersion, f.inventory.InventoryVersion = "inv-2", "inv-2"
+				f.mu.Unlock()
+				refreshIdentity(t, a)
+				refreshIdentity(t, a)
+				a.openPR("klarkxy/dorothy", 7)
+				tt.Frame()
+				if !a.canAct() || a.identity() != "another" {
+					t.Fatal("confirmed account did not regain its own actions")
+				}
+			}
 			if a.prs.detail == nil || a.prs.detail == old {
 				t.Fatal("refresh did not replace details")
 			}

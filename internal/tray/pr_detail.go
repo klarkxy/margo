@@ -48,6 +48,7 @@ func (a *App) loadTimeline(d *prDetails, key state.PRKey, before string) {
 		d.loading = false
 		d.timelineErr = err
 		if err == nil {
+			page = a.snap.reviewScope().timeline(key.FullName(), page)
 			if before == "" {
 				d.timeline = page
 			} else {

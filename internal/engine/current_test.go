@@ -109,6 +109,39 @@ func TestCurrentRunScope(t *testing.T) {
 	}
 }
 
+func TestCurrentRunDoesNotRestoreAnotherReviewersBoundFailure(t *testing.T) {
+	h := newHarness(t)
+	e, now := h.engine, h.clock.Now()
+	e.reloadConfig()
+	key := state.NewPRKey("o", "r", 1)
+	e.observeOpenPull(key, openPull(1, "author", "abc"), now)
+	pr := e.pr(key)
+	fail := func(id, login string, trigger policy.Trigger) {
+		e.indexPreflightFailure(pr, state.AttemptEvent{
+			ID: id, Login: login, At: now, PR: key.String(), Head: "abc", Trigger: string(trigger),
+			Outcome: state.OutcomeFailed, ErrorClass: string(policy.ErrClassInternal),
+		})
+	}
+	// Discovery bound the initially untagged failure to the first viewer.
+	fail("old-watch", "", policy.TriggerWatch)
+	e.bindUntaggedAttempts("alice")
+	e.me = "alice"
+	e.clearReviewerFacts()
+	e.me = "bob"
+	e.observeOpenPull(key, openPull(1, "author", "abc"), now)
+	fail("new-manual", "bob", policy.TriggerManual)
+	fail("new-batch", "bob", policy.TriggerBatchRetry)
+	pr.decision = policy.Decide(e.input(pr, now))
+	if pr.decision.FailedAttemptID != "old-watch" {
+		t.Fatalf("expected the earlier watch failure to explain the policy hold: %+v", pr.decision)
+	}
+	got := e.buildPRView(pr).Current
+	if got.State != "unknown" || got.Latest == nil || got.Latest.ID != "new-batch" ||
+		got.LastFailure == nil || got.LastFailure.ID != "new-batch" || got.LastFailure.ReviewLogin != "bob" {
+		t.Fatalf("old watch failure displaced the current viewer's evidence: %+v", got)
+	}
+}
+
 func TestCurrentRunReplayUnknownOwner(t *testing.T) {
 	h := newHarness(t)
 	key := state.NewPRKey("o", "r", 1)

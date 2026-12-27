@@ -257,18 +257,13 @@ func (a *App) schemaCompatible() bool {
 }
 func (a *App) canAct() bool {
 	s := a.snap
-	return s.Online && a.schemaCompatible() && !s.PRsStale && s.PRsErr == nil && s.DraftErr == nil && (s.Status.Readiness == "" || s.Status.Readiness == api.DaemonReady)
+	return s.workbenchCurrent() && !a.isBusy("github.action") && a.currentAccount(s.accountEpoch) &&
+		a.schemaCompatible() &&
+		(s.Status.Readiness == "" || s.Status.Readiness == api.DaemonReady)
 }
 
 func (a *App) identity() string {
-	s := a.snap
-	if s.AuthLoaded && s.Auth.VerifiedLogin != "" {
-		return s.Auth.VerifiedLogin
-	}
-	if s.Auth.ActiveUser != "" {
-		return s.Auth.ActiveUser
-	}
-	return s.Config.ActiveGitHubUser
+	return a.snap.login()
 }
 
 func (a *App) chooseDefaultFilter() {
