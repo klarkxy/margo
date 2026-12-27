@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"errors"
+	"reflect"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
 )
@@ -67,5 +70,48 @@ func TestTextCompletionStreamRecoveryRespectsCacheScope(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestTextCompletionFailureChargesOnlyTheLastCleanCheckpoint(t *testing.T) {
+	for _, billed := range []llm.Usage{{}, {Reasoning: 11}} {
+		var saved []TurnCheckpoint
+		cfg := runCfg()
+		cfg.OnCheckpoint = func(cp TurnCheckpoint) { saved = append(saved, cp) }
+		cfg.TextCompletion = &TextCompletion{Prompt: "Finish.", Incomplete: func(text string, _ llm.Usage) bool { return text == "cut" }}
+		interrupted := &llm.HTTPError{StatusCode: 503, RetryAfter: time.Hour}
+		events := func(reply []llm.Event) func(func(llm.Event, error) bool) {
+			return func(yield func(llm.Event, error) bool) {
+				for _, ev := range reply {
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			}
+		}
+		stream := &retrySequenceStreamer{attempts: []func(func(llm.Event, error) bool){
+			events(toolEvents("read_file", `{"path":"x.go"}`)), events(textEvents("cut", "stop")),
+			func(yield func(llm.Event, error) bool) {
+				if yield(llm.Event{Kind: llm.EventUsage, Usage: &billed}, nil) {
+					yield(llm.Event{}, interrupted)
+				}
+			},
+		}}
+		res, err := Run(t.Context(), stream, cfg, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
+		if !errors.Is(err, interrupted) || len(saved) != 2 || stream.calls != 3 {
+			t.Fatalf("failed correction: err=%v checkpoints=%d calls=%d", err, len(saved), stream.calls)
+		}
+		want := saved[0]
+		want.PriorUsage = llm.Usage{UncachedInput: 20, Output: 4, Reasoning: billed.Reasoning}
+		want.BudgetOutputTokens = 4 + billed.Reasoning
+		if !reflect.DeepEqual(saved[1], want) || res.Usage != want.PriorUsage || saved[1].CompletedTurns != 1 {
+			t.Fatalf("partial reply leaked or missing usage: turn=%d usage=%+v budget=%d", saved[1].CompletedTurns, saved[1].PriorUsage, saved[1].BudgetOutputTokens)
+		}
+		cfg.Resume = &saved[1]
+		next := &fakeStreamer{responses: [][]llm.Event{textEvents("complete", "stop")}}
+		res, err = Run(t.Context(), next, cfg, nil)
+		if err != nil || res.Stats.Turns != 2 || res.Usage.Output != 2 || len(next.requests) != 1 || next.requests[0].ToolChoice != "" {
+			t.Fatalf("wrong restart after interrupted correction: stats=%+v usage=%+v err=%v", res.Stats, res.Usage, err)
+		}
 	}
 }

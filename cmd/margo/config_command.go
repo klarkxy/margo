@@ -45,11 +45,7 @@ func runConfig(args []string) int {
 }
 
 func readRawConfig() ([]byte, error) {
-	path, err := store.ConfigPath()
-	if err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(path)
+	data, err := store.ReadConfigFile()
 	if os.IsNotExist(err) {
 		return []byte(`{}`), nil
 	}

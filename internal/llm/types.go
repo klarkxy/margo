@@ -27,6 +27,12 @@ func (u Usage) Total() int {
 	return u.UncachedInput + u.CacheRead + u.CacheWrite + u.Output
 }
 
+// BudgetOutputTokens counts reasoning whether reported separately or as part
+// of output. Apply it per request before adding usage from different requests.
+func (u Usage) BudgetOutputTokens() int {
+	return max(0, u.Output, u.Reasoning)
+}
+
 func (u Usage) CacheHitRate() float64 {
 	den := u.UncachedInput + u.CacheRead + u.CacheWrite
 	if den == 0 {

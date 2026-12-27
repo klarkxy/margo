@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,6 +75,9 @@ exit 1
 			t.Fatal(err)
 		}
 		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	} else {
+		// Windows uses the fixture token and memory keyring only.
+		t.Setenv("PATH", t.TempDir())
 	}
 	t.Setenv("GH_TOKEN", "tok-default-same")
 	t.Setenv("GITHUB_TOKEN", "")
@@ -92,14 +96,14 @@ exit 1
 	}
 
 	harness := enginetest.New(t, enginetest.Options{})
-	var liveChanges int
+	var liveChanges atomic.Int32
 	h := NewServer(Backend{
 		Engine:        harness.Engine,
 		GitHubBaseURL: githubSrv.URL,
 		GitHubHTTP:    githubSrv.Client(),
 		WebLogin:      webMgr,
 		OnGitHubChanged: func(_ context.Context, _ *gh.Client, _ store.GitHubConfig) {
-			liveChanges++
+			liveChanges.Add(1)
 		},
 	})
 	addr, stop, err := Listen(context.Background(), h, "")
@@ -164,6 +168,7 @@ exit 1
 	if err != nil {
 		t.Fatalf("StartGitHubWebLogin: %v", err)
 	}
+	defer webMgr.Cancel(started.WebLogin.SessionID)
 	if started.WebLogin.State != gh.WebLoginAwaiting || started.WebLogin.UserCode != "ABCD-9999" {
 		t.Fatalf("WebLogin start snapshot = %+v", started.WebLogin)
 	}
@@ -174,8 +179,11 @@ exit 1
 		if err != nil {
 			t.Fatal(err)
 		}
+		if cur.WebLogin.State == gh.WebLoginFailed || cur.WebLogin.State == gh.WebLoginCanceled {
+			t.Fatalf("web login ended in %s: %s", cur.WebLogin.State, cur.WebLogin.Error)
+		}
 		if cur.WebLogin.State == gh.WebLoginSucceeded {
-			if cur.ActiveUser != "margo-web" || cur.VerifiedLogin != "margo-web" || cur.Source != "keyring" {
+			if cur.ConfiguredUser != "margo-web" || cur.ActiveUser != "margo-web" || cur.VerifiedLogin != "margo-web" || cur.Source != "keyring" || cur.RestartRequired {
 				t.Fatalf("post-web-login status = %+v", cur)
 			}
 			break
@@ -209,8 +217,8 @@ exit 1
 	if _, kerr := secret.GetGitHub("margo-web"); !errors.Is(kerr, secret.ErrNotFound) {
 		t.Fatalf("expected margo-web keyring entry deleted, got %v", kerr)
 	}
-	if liveChanges < 4 {
-		t.Fatalf("expected OnGitHubChanged hook to fire across live switches, got %d", liveChanges)
+	if got := liveChanges.Load(); got < 4 {
+		t.Fatalf("expected OnGitHubChanged hook to fire across live switches, got %d", got)
 	}
 }
 

@@ -684,6 +684,22 @@ func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candid
 	c.persist(seq)
 }
 
+// Retire terminal attempts, but preserve a near-limit turn on provider
+// interruption so a retry can reuse its evidence and billed usage.
+func (c *checkpointCoordinator) clearExhaustedProgress(agentName string, err error) {
+	var disabled *agent.DisabledToolsError
+	if errors.Is(err, agent.ErrTurnLimit) || errors.As(err, &disabled) || errors.Is(err, errIncompleteSurvey) {
+		c.clearInProgressAgent(agentName)
+		return
+	}
+	if agentName == "planner" {
+		switch classifyFailure(err) {
+		case store.FailureFormat, store.FailureTurnLimit, store.FailureBudget:
+			c.clearInProgressAgent(agentName)
+		}
+	}
+}
+
 func (c *checkpointCoordinator) clearInProgressAgent(agentName string) {
 	if c == nil || agentName == "" {
 		return

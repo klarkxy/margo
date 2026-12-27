@@ -351,18 +351,10 @@ func deleteRemovedProviderKeys(previous, next store.Config) {
 	}
 }
 
-func readConfigFile() ([]byte, error) {
-	path, err := store.ConfigPath()
-	if err != nil {
-		return nil, err
-	}
-	return os.ReadFile(path)
-}
-
 func NewServer(b Backend) *Handler {
 	configFile := b.ConfigFile
 	if configFile == nil {
-		configFile = &ConfigFile{Load: store.LoadConfigRevision, Save: store.SaveConfigAtRevision, Raw: readConfigFile}
+		configFile = &ConfigFile{Load: store.LoadConfigRevision, Save: store.SaveConfigAtRevision, Raw: store.ReadConfigFile}
 	}
 	eng := b.Engine
 	cfg := b.Config
