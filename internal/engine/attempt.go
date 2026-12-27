@@ -55,6 +55,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	}
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
+		attempt.cliRetry = req.Via == ViaCLIRetry
 	}
 	if target != nil {
 		attempt.ExpectedHead = head

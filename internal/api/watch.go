@@ -112,9 +112,10 @@ func (h *Handler) registerWatch() {
 		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"refresh_id": refresh.RefreshID, "coalesced": refresh.Coalesced, "mode": refresh.Mode, "state": refresh.State})
 	})
-	h.mux.HandleFunc("POST /api/watch/invitations/accept", func(w http.ResponseWriter, r *http.Request) {
+	acceptInvitation := func(w http.ResponseWriter, r *http.Request) {
 		body := decodeWatch[struct {
-			Repo string `json:"repo"`
+			Repo          string `json:"repo"`
+			ExpectedLogin string `json:"expected_login"`
 		}](w, r)
 		if body == nil {
 			return
@@ -122,6 +123,11 @@ func (h *Handler) registerWatch() {
 		repo := strings.TrimSpace(body.Repo)
 		if !store.ValidRepoName(repo) {
 			invalidWatchInput(w, "repo", "invalid_repo", "expected owner/repo")
+			return
+		}
+		expected := strings.TrimSpace(body.ExpectedLogin)
+		if r.URL.Path == acceptInvitationAsPath && expected == "" {
+			invalidWatchInput(w, "expected_login", "missing_login", "a verified GitHub login is required")
 			return
 		}
 		ghClient := h.currentGitHub()
@@ -134,6 +140,23 @@ func (h *Handler) registerWatch() {
 		}
 		acceptCtx, cancel := context.WithTimeout(r.Context(), acceptInvitationServerTimeout)
 		defer cancel()
+		if expected != "" {
+			// Pin the credential as well as the client: a default account may
+			// rotate its token during the paginated invitation lookup.
+			acceptCtx = ghClient.BindWrite(acceptCtx)
+			login, err := ghClient.VerifyIdentity(acceptCtx)
+			if err != nil {
+				writeAcceptInvitationError(w, err)
+				return
+			}
+			// Serialize acceptance with account selection, including web login.
+			h.authOpMu.Lock()
+			defer h.authOpMu.Unlock()
+			if h.currentGitHub() != ghClient || !strings.EqualFold(login, expected) {
+				writeJSON(w, http.StatusConflict, map[string]string{"code": "account_changed", "error": "GitHub account changed; refresh the invitation"})
+				return
+			}
+		}
 		accepted, err := ghClient.AcceptRepositoryInvitation(acceptCtx, repo)
 		if err != nil {
 			writeAcceptInvitationError(w, err)
@@ -146,7 +169,9 @@ func (h *Handler) registerWatch() {
 			}
 		}
 		writeJSON(w, http.StatusOK, out)
-	})
+	}
+	h.mux.HandleFunc("POST /api/watch/invitations/accept", acceptInvitation)
+	h.mux.HandleFunc("POST "+acceptInvitationAsPath, acceptInvitation)
 }
 
 func writeAcceptInvitationError(w http.ResponseWriter, err error) {

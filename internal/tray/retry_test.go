@@ -68,8 +68,8 @@ func TestSingleRetryStaysManualEvenWithAutoPost(t *testing.T) {
 	}
 	click(t, tt, a.T("pr.start"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("pr.action") })
-	if !f.called("review fei-craft/ds-bot#4616") || f.called("batch preview") || f.called("batch commit") {
-		t.Fatal("single retry did not use the manual review path")
+	if !f.called("retry fei-craft/ds-bot#4616 att-fail aaa111 margorita") || f.called("review fei-craft/ds-bot#4616") || f.called("batch preview") || f.called("batch commit") {
+		t.Fatal("single retry did not bind the selected failure")
 	}
 }
 

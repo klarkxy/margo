@@ -406,6 +406,7 @@ func NewServer(b Backend) *Handler {
 		now := time.Now()
 		status := Status{
 			Workbench:        true,
+			TargetedActions:  true,
 			InventoryVersion: snap.Watch.InventoryVersion,
 			SnapshotVersion:  snap.Version,
 			Version:          buildVersion,
@@ -576,20 +577,25 @@ func NewServer(b Backend) *Handler {
 		writeJSON(w, 200, map[string]any{"attempts": eng.PRAttempts(key, before, limit)})
 	})
 
-	h.mux.HandleFunc("POST /api/reviews", func(w http.ResponseWriter, r *http.Request) {
+	requestReview := func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			PR        string `json:"pr"`
-			Model     string `json:"model"`
-			Effort    string `json:"effort"`
-			Plan      string `json:"plan"`
-			Timeout   string `json:"timeout"`
-			Full      bool   `json:"full"`
-			Fresh     bool   `json:"fresh"`
-			Intensity string `json:"intensity"`
-			FSBackend string `json:"fs_backend"`
-			Via       string `json:"via"`
+			Target    *engine.ReviewTarget `json:"target"`
+			PR        string               `json:"pr"`
+			Model     string               `json:"model"`
+			Effort    string               `json:"effort"`
+			Plan      string               `json:"plan"`
+			Timeout   string               `json:"timeout"`
+			Full      bool                 `json:"full"`
+			Fresh     bool                 `json:"fresh"`
+			Intensity string               `json:"intensity"`
+			FSBackend string               `json:"fs_backend"`
+			Via       string               `json:"via"`
 		}
 		if !decode(w, r, &body) {
+			return
+		}
+		if (r.URL.Path == retryReviewPath) != (body.Target != nil) {
+			writeError(w, fmt.Errorf("%w: retry requires a review target", runner.ErrUsage))
 			return
 		}
 		if body.FSBackend == "layerfs-strict" {
@@ -639,7 +645,7 @@ func NewServer(b Backend) *Handler {
 				break
 			}
 		}
-		if knownClosed {
+		if knownClosed && body.Target == nil {
 			if cur := h.currentGitHub(); cur != nil {
 				prCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 				err := eng.RecheckClosed(prCtx, key, cur)
@@ -651,17 +657,25 @@ func NewServer(b Backend) *Handler {
 			}
 		}
 		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, FSBackend: body.FSBackend}
-		id, err := eng.Request(r.Context(), key, params, via)
+		var id string
+		if body.Target != nil {
+			id, err = eng.RetryFailed(r.Context(), key, params, *body.Target)
+		} else {
+			id, err = eng.Request(r.Context(), key, params, via)
+		}
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		writeJSON(w, 200, map[string]any{"pr": key.String(), "attempt_id": id})
-	})
+	}
+	h.mux.HandleFunc("POST /api/reviews", requestReview)
+	h.mux.HandleFunc("POST "+retryReviewPath, requestReview)
 
-	h.mux.HandleFunc("POST /api/reviews/cancel", func(w http.ResponseWriter, r *http.Request) {
+	cancelReview := func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			PR string `json:"pr"`
+			PR     string               `json:"pr"`
+			Target *engine.ReviewTarget `json:"target"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -671,12 +685,24 @@ func NewServer(b Backend) *Handler {
 			writeError(w, fmt.Errorf("%w: %v", runner.ErrUsage, err))
 			return
 		}
-		if err := eng.Cancel(r.Context(), state.NewPRKey(owner, repo, number)); err != nil {
+		key := state.NewPRKey(owner, repo, number)
+		if (r.URL.Path == cancelTargetPath) != (body.Target != nil) {
+			writeError(w, fmt.Errorf("%w: cancellation requires a review target", runner.ErrUsage))
+			return
+		}
+		if body.Target != nil {
+			err = eng.CancelTarget(r.Context(), key, *body.Target)
+		} else {
+			err = eng.Cancel(r.Context(), key)
+		}
+		if err != nil {
 			writeError(w, err)
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
-	})
+	}
+	h.mux.HandleFunc("POST /api/reviews/cancel", cancelReview)
+	h.mux.HandleFunc("POST "+cancelTargetPath, cancelReview)
 
 	h.mux.HandleFunc("GET /api/attempts", func(w http.ResponseWriter, r *http.Request) {
 		limit := 200

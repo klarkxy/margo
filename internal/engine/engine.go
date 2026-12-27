@@ -40,6 +40,7 @@ type PRProber interface {
 var ErrStopped = errors.New("engine stopped")
 
 type Attempt struct {
+	cliRetry           bool
 	replyLogin         string
 	replyViewer        int64
 	RefreshPending     func(context.Context) ([]followup.Recheck, error)

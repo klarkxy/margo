@@ -24,6 +24,19 @@ func TestRequestMaxLinesFollowsTriggerAndLayers(t *testing.T) {
 	if got := requestMaxLines(cfg, Attempt{PR: state.NewPRKey("o", "s", 2), Trigger: policy.TriggerWatch}); got != 5000 {
 		t.Fatalf("global = %d, want 5000", got)
 	}
+	for _, a := range []Attempt{
+		{PR: state.NewPRKey("o", "r", 1), Trigger: policy.TriggerBatchRetry},
+		{PR: state.NewPRKey("o", "r", 1), Trigger: policy.TriggerManual, ExpectedHead: "abc"},
+		{PR: state.NewPRKey("o", "r", 1), Trigger: policy.TriggerManual, cliRetry: true},
+	} {
+		if got := requestMaxLines(cfg, a); got != 800 {
+			t.Fatalf("retry %s bypassed repository limit: %d", a.Trigger, got)
+		}
+		a.PR = state.NewPRKey("o", "s", 2)
+		if got := requestMaxLines(cfg, a); got != 5000 {
+			t.Fatalf("retry %s bypassed global limit: %d", a.Trigger, got)
+		}
+	}
 	if got := requestMaxLines(cfg, Attempt{PR: state.NewPRKey("o", "r", 1), Trigger: policy.TriggerManual}); got != 0 {
 		t.Fatalf("manual = %d, want 0", got)
 	}

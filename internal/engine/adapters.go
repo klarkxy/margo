@@ -147,11 +147,11 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	return out
 }
 
-// requestMaxLines resolves the review-scope line limit for one attempt. Only
-// automatic reviews carry a limit; the runner never decides how a review was
-// triggered.
+// Watch and retry attempts honor the current repository limit, even if the
+// limit changed after a different failure. A new manual review is unpinned.
 func requestMaxLines(cfg store.Config, a Attempt) int {
-	if a.Trigger != policy.TriggerWatch {
+	if a.Trigger != policy.TriggerWatch && a.Trigger != policy.TriggerBatchRetry &&
+		!(a.Trigger == policy.TriggerManual && (a.ExpectedHead != "" || a.cliRetry)) {
 		return 0
 	}
 	return store.MaxLinesFor(cfg, store.FindRepo(cfg, a.PR.FullName()))

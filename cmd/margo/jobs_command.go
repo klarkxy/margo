@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 )
@@ -240,12 +241,19 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 		if attempt.Outcome == "" {
 			return reportJobError(*asJSON, id, "", exitCode(runner.ErrRefused), fmt.Errorf("%w: attempt %s is still running", runner.ErrRefused, id))
 		}
+		if attempt.ErrorClass == policy.ErrClassTooLarge {
+			message := attemptErrorText(attempt, cliLanguage())
+			if message == "" {
+				message = string(policy.ErrClassTooLarge)
+			}
+			return reportJobError(*asJSON, id, string(policy.ErrClassTooLarge), exitCode(runner.ErrRefused), errors.New(message))
+		}
 		var params state.ReviewParams
 		if attempt.Params != nil {
 			params = *attempt.Params
 		}
 		params.Fresh = freshFlag != nil && *freshFlag
-		key, attemptID, err := client.RequestReview(ctx, attempt.PR, params, "cli")
+		key, attemptID, err := client.RequestReview(ctx, attempt.PR, params, engine.ViaCLIRetry)
 		if err != nil {
 			return reportJobError(*asJSON, id, "", exitCode(err), err)
 		}

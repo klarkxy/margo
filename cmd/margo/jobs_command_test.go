@@ -11,6 +11,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/engine/enginetest"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 )
 
@@ -260,6 +261,22 @@ func TestJobsWaitCancellationLeavesAttemptRunning(t *testing.T) {
 	}
 }
 
+func TestJobsRetryDoesNotOverrideTooLarge(t *testing.T) {
+	a := engine.AttemptView{ID: "0000000000005aaaaaaaa", PR: "o/r#3", Head: "abc", Trigger: policy.TriggerWatch, Outcome: state.OutcomeFailed, ErrorClass: policy.ErrClassTooLarge, Error: "too_large: 8000 lines, over the 5000 line limit"}
+	f := seedJobFixture(t, a)
+	var code int
+	out, _ := captureOutput(t, func() { code = runJobs([]string{"retry", a.ID, "--fresh", "--json"}) })
+	var result struct {
+		Status string `json:"status"`
+	}
+	if code != 3 || json.Unmarshal([]byte(out), &result) != nil || result.Status != "too_large" {
+		t.Fatalf("retry exit=%d out=%s", code, out)
+	}
+	if len(f.harness.Engine.Attempts("", 0)) != 1 || f.harness.Book.Request(state.NewPRKey("o", "r", 3)) != nil {
+		t.Fatal("oversize retry submitted")
+	}
+}
+
 func TestJobsRetryPreservesParamsAndRefusesRunningAttempt(t *testing.T) {
 	origParams := state.ReviewParams{Model: "m", Effort: "high", Full: true, Intensity: "heavy"}
 	finished := engine.AttemptView{
@@ -280,6 +297,9 @@ func TestJobsRetryPreservesParamsAndRefusesRunningAttempt(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(out), &retried); err != nil || retried.PR != "o/r#3" || retried.AttemptID == "" {
 		t.Fatalf("retry json = %q err=%v", out, err)
+	}
+	if r := fixture.harness.Book.Request(state.NewPRKey("o", "r", 3)); r == nil || r.Via != engine.ViaCLIRetry {
+		t.Fatalf("retry not identified: %+v", r)
 	}
 	newAttempt, ok := fixture.harness.Engine.Attempt(retried.AttemptID)
 	if !ok || newAttempt.Params == nil || *newAttempt.Params != origParams {

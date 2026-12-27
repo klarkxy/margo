@@ -613,8 +613,8 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	} else {
 		token = c.currentToken()
 	}
-	if bound, ok := ctx.Value(replyCredential{}).(string); ok && !read && token != bound {
-		return 0, nil, nil, errors.New("GitHub identity changed before reply")
+	if bound, ok := ctx.Value(writeCredential{}).(string); ok && !read && token != bound {
+		return 0, nil, nil, errors.New("GitHub identity changed before write")
 	}
 	var reader io.Reader
 	if payload != nil {
@@ -1545,11 +1545,15 @@ func (c *Client) ListPullComments(ctx context.Context, owner, repo string, numbe
 	return comments, nil
 }
 
-type replyCredential struct{}
+type writeCredential struct{}
 
-// BindReply pins the credential used for the live checks to the final HTTP write.
+// BindWrite pins the credential used for the live checks to the final HTTP write.
+func (c *Client) BindWrite(ctx context.Context) context.Context {
+	return context.WithValue(ctx, writeCredential{}, c.currentToken())
+}
+
 func (c *Client) BindReply(ctx context.Context) context.Context {
-	return context.WithValue(ctx, replyCredential{}, c.currentToken())
+	return c.BindWrite(ctx)
 }
 
 func (c *Client) ReplyToComment(ctx context.Context, owner, repo string, number int, commentID int64, body string) (int64, error) {

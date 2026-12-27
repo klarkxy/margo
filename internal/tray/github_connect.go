@@ -69,6 +69,7 @@ func (a *App) accountAction(action, login string) {
 		} else {
 			s := *a.snap
 			if status.VerifiedLogin != a.identity() {
+				a.invalidateTargets()
 				a.prs.detail = nil
 				a.prs.exclusions = nil
 				a.prs.receipts = nil

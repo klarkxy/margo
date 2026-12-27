@@ -282,6 +282,9 @@ func (a *App) publish(s *Snapshot) {
 			next = &copy
 		}
 		previousAccount := a.identity()
+		if next.generation != a.snap.generation {
+			a.invalidateTargets()
+		}
 		if next.generation != a.snap.generation || next.Config.Revision != a.snap.Config.Revision {
 			a.models.catalog = nil
 			a.models.provider.results = nil
@@ -292,6 +295,7 @@ func (a *App) publish(s *Snapshot) {
 		a.cfg.sync(next)
 		a.recoverModelList()
 		if login := a.identity(); previousAccount != login {
+			a.invalidateTargets()
 			a.prs.history = historyPage{account: login}
 			a.prs.dialog = reviewDialog{}
 			a.prs.batch = batchView{}
