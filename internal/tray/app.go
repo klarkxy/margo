@@ -112,7 +112,7 @@ type App struct {
 	startErr        bool
 
 	refreshMu sync.Mutex
-	last      *Snapshot // owned by Refresh
+	last      *Snapshot // protected by mu, also invalidated by account actions
 	notify    notifyTracker
 	prefs     prefsBinding
 
@@ -192,6 +192,7 @@ func (a *App) query(key string, fn func(context.Context) error, done func(error)
 }
 
 func (a *App) runAction(key string, fn func(context.Context) error, done func(error), refresh bool) {
+	epoch := a.snap.accountEpoch
 	if key != "" {
 		if a.busy[key] {
 			return
@@ -209,6 +210,14 @@ func (a *App) runAction(key string, fn func(context.Context) error, done func(er
 		a.post(func() {
 			if key != "" {
 				delete(a.busy, key)
+			}
+			// Ignore account-scoped callbacks even across a reconnect to
+			// the same login. Keep unrelated provider work independent.
+			switch key {
+			case "history", "pr.preview", "pr.action", "invitation", "scan", "config.preview", "config.save", "rule.preview", "rule.test":
+				if epoch != a.snap.accountEpoch || !a.currentAccount(epoch) {
+					return
+				}
 			}
 			if done != nil {
 				done(err)

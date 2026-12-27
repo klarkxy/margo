@@ -23,6 +23,9 @@ type historyPage struct {
 }
 
 func (a *App) moreHistory() {
+	if a.snap.accountPending || !a.currentAccount(a.snap.accountEpoch) {
+		return
+	}
 	p := &a.prs.history
 	before, account := p.before, p.account
 	var ats []engine.AttemptView
@@ -304,18 +307,11 @@ func (a *App) schemaCompatible() bool {
 }
 func (a *App) canAct() bool {
 	s := a.snap
-	return s.Online && a.schemaCompatible() && !s.PRsStale && s.PRsErr == nil && s.DraftErr == nil && (s.Status.Readiness == "" || s.Status.Readiness == api.DaemonReady)
+	return s.Online && !a.isBusy("github.action") && a.currentAccount(s.accountEpoch) && a.schemaCompatible() && !s.PRsStale && s.PRsErr == nil && s.DraftErr == nil && (s.Status.Readiness == "" || s.Status.Readiness == api.DaemonReady)
 }
 
 func (a *App) identity() string {
-	s := a.snap
-	if s.AuthLoaded && s.Auth.VerifiedLogin != "" {
-		return s.Auth.VerifiedLogin
-	}
-	if s.Auth.ActiveUser != "" {
-		return s.Auth.ActiveUser
-	}
-	return s.Config.ActiveGitHubUser
+	return a.snap.login()
 }
 
 func (a *App) prsView(c *ui.Context) {

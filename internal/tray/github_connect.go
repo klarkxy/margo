@@ -31,9 +31,10 @@ func (a *App) uiLanguage(c *ui.Context) {
 }
 
 func (a *App) accountAction(action, login string) {
-	if a.isBusy("github.action") {
+	if a.isBusy("github.action") || a.isBusy("invitation") || !a.snap.Online || !a.currentAccount(a.snap.accountEpoch) {
 		return
 	}
+	epoch := a.snap.accountEpoch
 	g := &a.settings.github
 	token := g.token
 	g.token = ""
@@ -66,18 +67,7 @@ func (a *App) accountAction(action, login string) {
 			} else {
 				a.toastErr(err)
 			}
-		} else {
-			s := *a.snap
-			if status.VerifiedLogin != a.identity() {
-				a.prs.detail = nil
-				a.prs.exclusions = nil
-				a.prs.receipts = nil
-				a.prs.history = historyPage{account: status.VerifiedLogin}
-				a.prs.dialog = reviewDialog{}
-				a.prs.batch = batchView{}
-			}
-			s.Auth, s.AuthLoaded, s.AuthErr = status, true, nil
-			a.snap = &s
+		} else if a.applyAccount(action, status, epoch) {
 			switch action {
 			case "discover":
 				g.importOpen = true
@@ -98,7 +88,7 @@ func (a *App) accountAction(action, login string) {
 func (a *App) githubAccounts(c *ui.Context) {
 	s := a.snap
 	g := &a.settings.github
-	locked := a.isBusy("github.action") || a.cfg.dirty() || !s.Online || s.Auth.WebLogin.InProgress()
+	locked := a.isBusy("github.action") || a.isBusy("invitation") || a.cfg.dirty() || !s.Online || s.Auth.WebLogin.InProgress()
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Padding(sp2, 0).Children(func() {
 		ui.Text(c, a.T("gh.accounts")).FontWeight(600)
 		if login := a.identity(); login != "" {
@@ -157,7 +147,7 @@ func (a *App) githubConnect(c *ui.Context) {
 	if w.State == gh.WebLoginFailed && w.Error != "" {
 		ui.Text(c, firstLine(w.Error)).TextColor(pal(c).Danger).FillWidth()
 	}
-	locked := a.cfg.dirty() || a.isBusy("github.action") || !a.snap.Online || a.isBusy("config.save")
+	locked := a.cfg.dirty() || a.isBusy("github.action") || a.isBusy("invitation") || !a.snap.Online || a.isBusy("config.save")
 	if a.cfg.dirty() {
 		muted(c, a.T("gh.saveFirst")).FillWidth()
 	}

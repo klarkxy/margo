@@ -22,10 +22,12 @@ const (
 
 // Snapshot is one immutable read of the service. Views never mutate it.
 type Snapshot struct {
-	generation uint64 // advances on reconnect, including between hidden frames
-	Online     bool
-	Err        error // why the service is unreachable, when offline
-	FetchedAt  time.Time
+	generation     uint64 // advances on reconnect, including between hidden frames
+	accountEpoch   uint64 // invalidates overlapping reads and queued UI work
+	accountPending bool
+	Online         bool
+	Err            error // why the service is unreachable, when offline
+	FetchedAt      time.Time
 
 	Status api.Status
 
@@ -120,9 +122,9 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	hints := a.hints
 	reload := a.reload
 	a.reload = reloadFlags{}
+	prev := a.last
 	a.mu.Unlock()
 
-	prev := a.last
 	if prev == nil {
 		prev = &Snapshot{}
 	}
@@ -136,6 +138,11 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	if err != nil {
 		next.Online = false
 		next.Err = err
+		next.forgetAuth()
+		next.Config, next.ConfigLoaded = api.ConfigSnapshot{}, false
+		next.forgetInventory()
+		next.forgetPulls()
+		next.accountPending = true
 		a.publish(&next)
 		return nil, err
 	}
@@ -160,7 +167,11 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	wg.Go(func() { prs, pullsVersion, prsErr = a.client.Workbench(ctx) })
 	wg.Go(func() { drafts, draftsErr = a.client.Drafts(ctx) })
 
-	if visible || !prev.ConfigLoaded || reload.config {
+	// Refresh account evidence across reconnects and discovery changes,
+	// even if a hidden window will coalesce several polls into one frame.
+	newInventory := status.InventoryVersion != "" && status.InventoryVersion != prev.Status.InventoryVersion
+	readAccount := visible || prev.accountPending || prev.Online && newInventory
+	if readAccount || !prev.ConfigLoaded || reload.config {
 		wg.Go(func() {
 			cfg, err := a.client.Config(ctx)
 			next.ConfigErr = err
@@ -175,8 +186,9 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 			}
 		})
 	}
-	if visible && (reload.inventory || !prev.InventoryLoaded || now.Sub(prev.inventoryAt) > inventoryMaxAge ||
-		status.InventoryVersion != "" && status.InventoryVersion != prev.Inventory.InventoryVersion) {
+	readInventory := readAccount && (reload.inventory || !prev.InventoryLoaded || now.Sub(prev.inventoryAt) > inventoryMaxAge ||
+		status.InventoryVersion != "" && status.InventoryVersion != prev.Inventory.InventoryVersion)
+	if readInventory {
 		wg.Go(func() {
 			inv, err := a.client.WatchRepos(ctx)
 			next.InventoryErr = err
@@ -186,7 +198,9 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 			}
 		})
 	}
-	if visible && (reload.auth || !prev.AuthLoaded || prev.Auth.WebLogin.InProgress() || now.Sub(prev.authAt) > authMaxAge) {
+	readAuth := readAccount && (reload.auth || !prev.AuthLoaded || prev.Auth.WebLogin.InProgress() ||
+		now.Sub(prev.authAt) > authMaxAge || prev.accountPending && newInventory)
+	if readAuth {
 		wg.Go(func() {
 			auth, err := a.client.GitHubAuth(ctx, false, hints.githubGH)
 			next.AuthErr = err
@@ -253,35 +267,48 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	if draftsErr == nil {
 		next.Drafts = drafts
 	}
+	next.reconcileAccount(prev, readAuth && next.AuthErr == nil, readInventory, pullsVersion)
 	next.Items = inbox(next.PRs, next.Drafts)
-
-	var events []Event
-	if prsErr == nil && draftsErr == nil {
-		events = a.notify.observe(next.Items, next.Drafts)
-	}
-	a.publish(&next)
-	return events, nil
+	return a.publish(&next), nil
 }
 
 // publish stores the snapshot for the next refresh and hands it to the UI.
-func (a *App) publish(s *Snapshot) {
-	a.last = s
-	sum := summarize(s)
+func (a *App) publish(s *Snapshot) []Event {
 	a.mu.Lock()
-	a.summary = sum
+	if prev := a.last; prev != nil {
+		if prev.accountEpoch != s.accountEpoch {
+			a.mu.Unlock()
+			return nil
+		}
+		if accountChanged(prev, s) || s.accountPending && !prev.accountPending {
+			copy := *s
+			copy.accountEpoch++
+			s = &copy
+			a.notify = notifyTracker{}
+		}
+	}
+	a.last = s
+	var events []Event
+	if s.Online && !s.PRsStale && s.PRsErr == nil && s.DraftErr == nil {
+		events = a.notify.observe(s.Items, s.Drafts)
+	}
+	a.summary = summarize(s)
 	if s.Online {
 		a.lang = normalizeLanguage(fallback(a.uiLang, s.Status.Language))
 	}
 	apply := func() {
+		if s.accountEpoch < a.snap.accountEpoch {
+			return
+		}
 		// A GET started before a completed save must not roll it back.
 		next := s
-		if !a.cfg.savedAt.IsZero() && s.FetchedAt.Before(a.cfg.savedAt) {
+		if s.accountEpoch == a.snap.accountEpoch && !a.cfg.savedAt.IsZero() && s.FetchedAt.Before(a.cfg.savedAt) {
 			copy := *s
 			copy.Config = a.snap.Config
 			copy.ConfigLoaded = a.snap.ConfigLoaded
 			next = &copy
 		}
-		previousAccount := a.identity()
+		previous := a.snap
 		if next.generation != a.snap.generation || next.Config.Revision != a.snap.Config.Revision {
 			a.models.catalog = nil
 			a.models.provider.results = nil
@@ -291,14 +318,10 @@ func (a *App) publish(s *Snapshot) {
 		a.snap = next
 		a.cfg.sync(next)
 		a.recoverModelList()
-		if login := a.identity(); previousAccount != login {
-			a.prs.history = historyPage{account: login}
-			a.prs.dialog = reviewDialog{}
-			a.prs.batch = batchView{}
-			a.prs.receipts = nil
-			a.prs.exclusions = nil
-			a.prs.target = ""
-			a.prs.detail = nil
+		if previous.accountEpoch != next.accountEpoch {
+			a.resetAccountUI(next.login())
+		} else if previous.generation == 0 {
+			a.prs.history.account = next.login()
 		}
 	}
 	// A hidden window may not draw a frame for days. Keep the most recent
@@ -311,6 +334,7 @@ func (a *App) publish(s *Snapshot) {
 	a.lastWasSnapshot = true
 	a.mu.Unlock()
 	a.requestRedraw()
+	return events
 }
 
 func summarize(s *Snapshot) traySummary {
