@@ -75,6 +75,21 @@ func (e *Engine) publishSnapshot(readiness string) {
 	e.snapshot.Store(snap)
 }
 
+func (v *AttemptView) reviewLogin() string {
+	login := cmp.Or(v.login, v.boundLogin)
+	if login == "" && v.Publish != nil {
+		return v.Publish.Account
+	}
+	return login
+}
+
+// displayAttempt projects the original owner, never the login currently
+// viewing the journal. Preserve private ownership fields for engine policy.
+func (v AttemptView) displayAttempt() AttemptView {
+	v.ReviewLogin = v.reviewLogin()
+	return v
+}
+
 func (e *Engine) buildPRView(pr *prState) *PRView {
 	view := &PRView{
 		VerificationPending: pr.verificationPending, VerificationReason: pr.verificationReason,
@@ -105,7 +120,7 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 	view.Request = e.book.Request(pr.key)
 	if pr.running != nil {
 		if v, ok := e.attempts[pr.running.attempt.ID]; ok {
-			running := *v
+			running := v.displayAttempt()
 			running.Stage = pr.running.stage
 			running.StageAt = pr.running.stageAt
 			view.Running = &running
@@ -377,6 +392,9 @@ func (e *Engine) indexFinishedAttempt(pr *prState, view *AttemptView) {
 func (e *Engine) indexDraft(view *AttemptView) {
 	position := e.attemptPositions[view.ID]
 	if view.DraftID != "" {
+		if e.book != nil {
+			view.DraftKind = e.book.DraftKind(view.DraftID)
+		}
 		if e.lastByDraft == nil {
 			e.lastByDraft = make(map[string]string)
 		}
@@ -392,7 +410,7 @@ func (e *Engine) lastFinished(key state.PRKey) *AttemptView {
 	if pr == nil || pr.lastFinishedID == "" {
 		return nil
 	}
-	out := *e.attempts[pr.lastFinishedID]
+	out := e.attempts[pr.lastFinishedID].displayAttempt()
 	return &out
 }
 
@@ -411,7 +429,7 @@ func (e *Engine) attemptsPage(beforeID string, limit int) []AttemptView {
 	out := make([]AttemptView, 0, size)
 	for i := end - 1; i >= 0 && (limit <= 0 || len(out) < limit); i-- {
 		if view := e.attempts[e.order[i]]; view != nil {
-			out = append(out, *view)
+			out = append(out, view.displayAttempt())
 		}
 	}
 	return out
@@ -435,7 +453,7 @@ func (e *Engine) prAttemptsPage(key state.PRKey, beforeID string, limit int) []A
 		if view == nil || view.PR != want {
 			continue
 		}
-		out = append(out, *view)
+		out = append(out, view.displayAttempt())
 	}
 	return out
 }
@@ -445,7 +463,7 @@ func (e *Engine) attemptByID(id string) (AttemptView, bool) {
 	if !ok {
 		return AttemptView{}, false
 	}
-	return *view, true
+	return view.displayAttempt(), true
 }
 
 func (e *Engine) statusSummary(now time.Time) StatusSummary {
@@ -605,7 +623,7 @@ func (e *Engine) attemptsInWindow(since, until time.Time) []AttemptView {
 	})
 	out := make([]AttemptView, len(matches))
 	for i, pos := range matches {
-		out[i] = *e.attempts[e.order[pos]]
+		out[i] = e.attempts[e.order[pos]].displayAttempt()
 	}
 	return out
 }

@@ -116,6 +116,7 @@ func (e *Engine) matchesCLIRetry(k state.PRKey, t ReviewTarget, params state.Rev
 		original = *a.Params
 	}
 	original.Fresh = params.Fresh
+	original.FollowAutoPost = false
 	return original == params && e.currentOwner(pr, a)
 }
 

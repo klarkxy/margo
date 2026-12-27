@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"math/rand/v2"
-	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -48,6 +46,7 @@ type RunConfig struct {
 	ToolChoice                string
 	Finish                    func(text string) (json.RawMessage, error)
 	RetryFinish               func(json.RawMessage) error
+	TextCompletion            *TextCompletion
 	MaxTurns                  int
 	MaxTokens                 int
 	ContextWindow             int
@@ -293,6 +292,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		streamClient = flash
 	}
 	var slowest time.Duration
+	completingText := false
 	for turn := startTurn; ; turn++ {
 		if turn > cfg.MaxTurns {
 			if stats.StopReason == StopReasonNone {
@@ -324,6 +324,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			} else if !EffortScopedCache(client, cfg.Model) {
 				turnEffort = ""
 			}
+		}
+		if contextFuseActive || completingText {
 			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)
 		}
 		req := llm.Request{
@@ -423,6 +425,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
 			failedUsage: onFailedUsage, logger: cfg.Logger, totalDrops: &stats.StreamDrops,
 			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
+			keepEffort: completingText && EffortScopedCache(client, req.Model),
 		})
 		deltaUsage.Add(retryUsage)
 
@@ -467,37 +470,21 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if len(calls) == 0 {
 			text := strings.TrimSpace(assistantText(assistant))
 			log(cfg.Logger, "final", map[string]any{"turn": turn, "text": text})
-			var raw json.RawMessage
-			var finishErr error
-			var feedback string
+			raw, feedback, finishErr := cfg.finishReply(text, reply, stats.FormatRetries)
 			useRecovery := false
-			switch {
-			case truncatedStop(stopReason):
-				finishErr = errors.New("final reply was cut off at the output length limit")
-				if outputLimit > 0 {
-					// Omit only the failed draft and its reasoning. Keep the
-					// role pair, tool evidence and billed usage on resume.
-					messages[len(messages)-1] = llm.TextMessage("assistant", "[Incomplete reply omitted at the output limit.]")
-					feedback = compactReplyFeedback(cfg.Finish != nil, stats.FormatRetries+1)
-					if flash.low && !flash.used && stats.FormatRetries < maxFormatRetries && (stopReason == "length" || stopReason == "max_tokens") {
-						feedback = flash.feedback(false)
-						useRecovery = true
-					}
-				} else if cfg.Finish == nil {
-					feedback = "Your final reply was cut off at the output length limit. Reply again with the complete text, written more briefly so it fits."
+			if outputLimit > 0 && truncatedStop(stopReason) {
+				// Keep the role pair and evidence, but never replay the
+				// truncated draft or its reasoning on a bounded request.
+				messages[len(messages)-1] = llm.TextMessage("assistant", "[Incomplete reply omitted at the output limit.]")
+				compact := compactReplyFeedback(cfg.Finish != nil, stats.FormatRetries+1)
+				if flash.low && !flash.used && !completingText && stats.FormatRetries < maxFormatRetries && (stopReason == "length" || stopReason == "max_tokens") {
+					compact = flash.feedback(false)
+					useRecovery = true
+				}
+				if cfg.TextCompletion != nil {
+					feedback += " " + compact
 				} else {
-					feedback = "Your final reply was cut off at the output length limit. Reply again with the complete JSON, and keep the text fields short so it fits."
-				}
-			case text == "":
-				finishErr = errors.New("final reply was empty")
-				feedback = "Your reply was empty. Give your final reply as your task describes."
-			case cfg.Finish != nil:
-				raw, finishErr = cfg.Finish(text)
-				if finishErr == nil && cfg.RetryFinish != nil && stats.FormatRetries < maxFormatRetries {
-					finishErr = cfg.RetryFinish(raw)
-				}
-				if finishErr != nil {
-					feedback = fmt.Sprintf("Your final reply could not be used: %v. Reply again with only the JSON, in the format your task asks for.", finishErr)
+					feedback = compact
 				}
 			}
 			observeFinal := func(injected string) {
@@ -517,9 +504,18 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			if finishErr == nil {
 				observeFinal("")
+				if completingText {
+					// Keep the evidence but omit the partial answer and repair
+					// request from the history inherited by later agents.
+					messages = append(messages[:len(messages)-3], assistant)
+				}
 				return Result{Text: text, Raw: append(json.RawMessage(nil), raw...), Usage: deltaUsage, Messages: messages, Stats: resultStats()}, nil
 			}
-			if stats.FormatRetries >= maxFormatRetries {
+			if cfg.TextCompletion != nil && ctx.Err() != nil {
+				observeFinal("")
+				return Result{Messages: messages, Stats: resultStats()}, ctx.Err()
+			}
+			if cfg.TextCompletion == nil && stats.FormatRetries >= maxFormatRetries {
 				observeFinal("")
 				return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("final reply unusable after %d retries: %v", maxFormatRetries, finishErr)
 			}
@@ -527,7 +523,24 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			if outputLimit > 0 && !flash.prepareRepair(req, next, usage, truncatedStop(stopReason)) {
 				stats.StopReason = StopReasonContextWindow
 				observeFinal("")
+				if cfg.TextCompletion != nil {
+					return Result{Messages: messages, Stats: resultStats()}, ErrIncompleteText
+				}
 				return Result{Messages: messages, Stats: resultStats()}, errRepairWindow
+			}
+			if cfg.TextCompletion != nil {
+				if degradedEffortCap != "" {
+					req.Effort = capEffortToLow(req.Effort)
+				}
+				if reason := prepareTextCompletion(client, &cfg, turn, cumulativeUsage().Total(), lastPromptTokens, req, next); reason != StopReasonNone {
+					if stats.StopReason == StopReasonNone {
+						stats.StopReason = reason
+					}
+					observeFinal("")
+					return Result{Messages: messages, Stats: resultStats()}, ErrIncompleteText
+				}
+				cfg.MaxTurns = turn + 1
+				completingText = true
 			}
 			flash.used = flash.used || useRecovery
 			// Persist accounting and the one-shot recovery decision together.
@@ -664,6 +677,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				InjectedCause:         injectedCause,
 				Timestamp:             time.Now(),
 			})
+		}
+		// A tool call consumed the only text correction. Its paired error
+		// belongs in this result, never in a resumable transcript.
+		if completingText {
+			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, ErrIncompleteText
 		}
 		// Keep a hard limit latched until the agent exits. Give a provider
 		// that ignored tool_choice a bounded chance to submit final text.
@@ -893,201 +911,6 @@ func toolResultPart(call llm.ToolUse, content string, isError bool) llm.Part {
 		content = llm.SanitizeErrorText(content)
 	}
 	return llm.Part{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: call.ID, Content: content, IsError: isError}}
-}
-
-var (
-	retryBaseDelay          = 2 * time.Second
-	retryRateLimitBaseDelay = 5 * time.Second
-	retryMaxDelay           = 60 * time.Second
-	retryJitter             = func(maxExtra time.Duration) time.Duration {
-		if maxExtra <= 0 {
-			return 0
-		}
-		return time.Duration(rand.Int64N(int64(maxExtra) + 1))
-	}
-)
-
-func retryDelayFor(err error, retryNum int) (time.Duration, bool) {
-	if !retryable(err) {
-		return 0, false
-	}
-	var httpErr *llm.HTTPError
-	if errors.As(err, &httpErr) {
-		if httpErr.RetryAfter > 0 || !httpErr.RetryAfterAt.IsZero() {
-			delay := httpErr.RetryAfter
-			if !httpErr.RetryAfterAt.IsZero() {
-				delay = max(0, time.Until(httpErr.RetryAfterAt))
-			}
-			if delay > retryMaxDelay {
-				return 0, false
-			}
-			extra := min(delay/4, 2*time.Second)
-			return min(delay+retryJitter(extra), retryMaxDelay), true
-		}
-		if httpErr.StatusCode == http.StatusTooManyRequests {
-			if httpErr.UsageWindowLimited() {
-				return 0, false
-			}
-			delay := min(time.Duration(1<<uint(retryNum-1))*retryRateLimitBaseDelay, retryMaxDelay)
-			return min(delay+retryJitter(delay/4), retryMaxDelay), true
-		}
-	}
-	delay := min(time.Duration(1<<uint(retryNum-1))*retryBaseDelay, retryMaxDelay)
-	return min(delay+retryJitter(delay/4), retryMaxDelay), true
-}
-
-func stepDownEffort(effort string) string {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "xhigh", "high", "medium":
-		return "low"
-	case "low", "minimal":
-		return ""
-	case "none":
-		return "none"
-	default:
-		return ""
-	}
-}
-
-func capEffortToLow(effort string) string {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "xhigh", "high", "medium":
-		return "low"
-	default:
-		return effort
-	}
-}
-
-func isEmptyOrTruncatedStreamDrop(ctx context.Context, err error, attemptUsage llm.Usage) bool {
-	if err == nil {
-		return false
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	var closedErr *llm.StreamClosedError
-	if errors.As(err, &closedErr) {
-		return closedErr.Truncated || (attemptUsage.Total() == 0 && attemptUsage.Reasoning == 0)
-	}
-	var idleErr *llm.StreamIdleError
-	if errors.As(err, &idleErr) {
-		return attemptUsage.Total() == 0 && attemptUsage.Reasoning == 0
-	}
-	return false
-}
-
-type streamOptions struct {
-	canFailover         func() bool
-	first               func()
-	event               func(llm.Event)
-	retry               func(error, retryInfo)
-	failedUsage         func(llm.Usage)
-	logger              Logger
-	totalDrops          *int
-	maxConsecutiveDrops int
-	degradedEffortCap   *string
-}
-
-func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts streamOptions) (streamReply, llm.Usage, error) {
-	maxConsecutiveDrops := opts.maxConsecutiveDrops
-	if maxConsecutiveDrops <= 0 {
-		maxConsecutiveDrops = defaultMaxConsecutiveStreamDrops
-	}
-	// A successful turn ends this retry loop and resets the consecutive count.
-	drops := 0
-	origEffort := req.Effort
-	steppedDownToLow := false
-	var last error
-	var failedUsage llm.Usage
-	var failedTime time.Duration
-	for attempt := 0; attempt < 4; attempt++ {
-		observe := opts.event
-		info := retryInfo{start: time.Now(), attempt: attempt + 1}
-		if opts.retry != nil {
-			observe = info.observe(observe)
-		}
-		reply, err := consumeStream(ctx, client, req, opts.first, observe)
-		if err == nil {
-			if steppedDownToLow && opts.degradedEffortCap != nil && *opts.degradedEffortCap == "" {
-				*opts.degradedEffortCap = "low"
-			}
-			return reply, failedUsage, nil
-		}
-		failedUsage.Add(reply.usage)
-		// A failed request can still be billed. Publish it once, without
-		// treating the failed response as a completed turn or a cache probe.
-		if opts.failedUsage != nil && reply.usage != (llm.Usage{}) {
-			opts.failedUsage(reply.usage)
-		}
-		info.elapsed = time.Since(info.start)
-		failedTime += info.elapsed
-		last = err
-		if ctx.Err() != nil {
-			if errors.Is(err, ctx.Err()) {
-				return streamReply{}, failedUsage, err
-			}
-			return streamReply{}, failedUsage, ctx.Err()
-		}
-		if isEmptyOrTruncatedStreamDrop(ctx, err, reply.usage) {
-			drops++
-			if opts.totalDrops != nil {
-				*opts.totalDrops++
-			}
-			nextEffort := stepDownEffort(req.Effort)
-			log(opts.logger, "stream_drop", map[string]any{
-				"attempt":           attempt + 1,
-				"consecutive_drops": drops,
-				"max_drops":         maxConsecutiveDrops,
-				"effort":            req.Effort,
-				"next_effort":       nextEffort,
-				"error":             llm.SanitizeErrorText(err.Error()),
-			})
-			if drops >= maxConsecutiveDrops {
-				return streamReply{}, failedUsage, &llm.StreamBreakerError{Drops: drops, Cause: last}
-			}
-			if nextEffort != req.Effort {
-				if nextEffort == "low" && capEffortToLow(origEffort) == "low" && strings.ToLower(strings.TrimSpace(origEffort)) != "low" {
-					steppedDownToLow = true
-				}
-				req.Effort = nextEffort
-			}
-		}
-		// Hand off empty or slow responses after one replay only when
-		// another endpoint is available. Exclude backoff from provider time.
-		slow := req.IdleTimeout > 0 && failedTime >= req.IdleTimeout
-		if attempt == 3 || attempt >= 1 && (err == emptyStream || slow) && opts.canFailover != nil && opts.canFailover() {
-			break
-		}
-		delay, ok := retryDelayFor(err, attempt+1)
-		if !ok {
-			return streamReply{}, failedUsage, err
-		}
-		if flash, ok := client.(*flashRecovery); ok {
-			flash.observeInput(req, reply.usage)
-			if limitErr := flash.boundOutput(&req, failedUsage.Total()); limitErr != nil {
-				return streamReply{}, failedUsage, limitErr
-			}
-		}
-		if opts.retry != nil {
-			info.delay = delay
-			opts.retry(last, info)
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return streamReply{}, failedUsage, ctx.Err()
-		case <-timer.C:
-		}
-	}
-	return streamReply{}, failedUsage, last
-}
-
-func retryable(err error) bool {
-	return llm.IsTransientError(err)
 }
 
 func assistantText(msg llm.Message) string {

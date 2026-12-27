@@ -149,6 +149,25 @@ func TestPRQueueJSONWithStubService(t *testing.T) {
 	}
 }
 
+func TestQueuedCLISelectsWatchDelivery(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		svc := newPRStubService(t)
+		svc.attemptID = "0000000000001aaaaaaaa"
+		args := []string{"o/r#7", "--queue", "--json"}
+		if local {
+			args = append(args, "--draft-only")
+		}
+		var code int
+		captureOutput(t, func() { code = runPR(args) })
+		svc.mu.Lock()
+		got := svc.params.FollowAutoPost
+		svc.mu.Unlock()
+		if code != 0 || got == local {
+			t.Fatalf("local=%v code=%d follow=%v", local, code, got)
+		}
+	}
+}
+
 func requestProgress(status string, attempt *engine.AttemptView) engine.ReviewProgress {
 	p := engine.ReviewProgress{PR: state.NewPRKey("o", "r", 7), Account: "me", RequestID: receiptID, State: status}
 	if attempt != nil {

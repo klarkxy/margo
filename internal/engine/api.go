@@ -114,6 +114,9 @@ func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParam
 // RequestReceipt returns the ID persisted or reused on this actor turn.
 // A later snapshot may already belong to another request for the same PR.
 func (e *Engine) RequestReceipt(ctx context.Context, k state.PRKey, p state.ReviewParams, via string, retry *ReviewTarget) (ReviewReceipt, error) {
+	if p.FollowAutoPost && (via != "cli" || retry != nil) {
+		return ReviewReceipt{}, fmt.Errorf("%w: only new queued CLI reviews may opt into watch publication", runner.ErrUsage)
+	}
 	if via == string(policy.TriggerBatchRetry) {
 		return ReviewReceipt{}, ErrBatchInvalid
 	}
@@ -309,9 +312,19 @@ func (e *Engine) SetPaused(ctx context.Context, paused bool) error {
 	})
 }
 
-func (e *Engine) ConfigChanged() {
+func (e *Engine) ConfigChanged() { e.configChanged(false) }
+
+// GitHubChanged also covers replacing the default client without a
+// change to github.user.
+func (e *Engine) GitHubChanged() { e.configChanged(true) }
+
+func (e *Engine) configChanged(githubChanged bool) {
 	e.send(func() {
+		previous := e.cfg.GitHub.User
 		e.reloadConfig()
+		if githubChanged || !strings.EqualFold(previous, e.cfg.GitHub.User) {
+			e.recheckReceipts = true
+		}
 		e.configSchedule()
 		e.decideAndDispatch(nil)
 	})
@@ -435,7 +448,7 @@ func (e *Engine) attemptsByDraftIDsLocked(ids []string) map[string]DraftAttempt 
 			continue
 		}
 		if view := e.attempts[attemptID]; view != nil {
-			item := DraftAttempt{AttemptView: *view}
+			item := DraftAttempt{AttemptView: view.displayAttempt()}
 			if view.Publish != nil && view.Publish.Status == PublicationDeferred {
 				if d, ok := e.takeoverCandidate(draftID, owners[draftID]); ok {
 					item.CanTakeOver = e.book.CanTakeOverDraft(draftID, d.key, d.head)

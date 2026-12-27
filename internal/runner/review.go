@@ -31,6 +31,7 @@ type ReviewOptions struct {
 	IdleTimeout        time.Duration
 	IdleSource         string
 	Timeout            time.Duration
+	shareTimeout       bool // Only service-derived defaults span all failover passes.
 	Stderr             io.Writer
 	Progress           func(stage string)
 	Pool               *review.WorkerPool
@@ -44,6 +45,24 @@ type ReviewOptions struct {
 	ConservativeFilter *bool
 	IsEndpointHealthy  func(model string) bool
 	OnFailover         func(failedModel string, err error)
+}
+
+// Leave time to persist the result before the service's wall-clock deadline.
+// Use the time remaining after preparation, and preserve explicit zero values.
+func activeReviewTimeout(ctx context.Context, settings store.ResolvedRun, serviceAttempt bool) time.Duration {
+	if !serviceAttempt || settings.TimeoutSource != "default" {
+		return settings.Timeout
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	return serviceReviewWindow(deadline)
+}
+
+func serviceReviewWindow(deadline time.Time) time.Duration {
+	left := max(time.Until(deadline), 0)
+	return left - left/5
 }
 
 func ResolvePlan(configPlan, flagPlan string) string {
@@ -96,6 +115,10 @@ func formatCandidateSource(baseSource, poolKey, candidate string) string {
 }
 
 func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
+	return executeReviewPasses(ctx, cfg, opts, input, review.Run)
+}
+
+func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput, run func(context.Context, review.Options) (review.Result, error)) (review.Result, error) {
 	stderr := writerOrDiscard(opts.Stderr)
 	if opts.Plan == "groups" {
 		fmt.Fprintf(stderr, "warning: plan \"groups\" is deprecated and now aliases \"survey\"\n")
@@ -132,23 +155,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },
 		)
 	}
-	if poolCfg != nil && poolCfg.EffectiveStrategy() == store.PoolStrategyRoundRobin && len(candidates) > 1 {
-		// Prefer round-robin members that currently have free per-model capacity
-		// so a freshly admitted PR does not stall on a saturated member while
-		// another healthy pool member is idle.
-		withCap := make([]string, 0, len(candidates))
-		saturated := make([]string, 0, len(candidates))
-		for _, c := range candidates {
-			if (opts.IsEndpointHealthy == nil || opts.IsEndpointHealthy(c)) && pool.HasModelCapacity(c) {
-				withCap = append(withCap, c)
-			} else {
-				saturated = append(saturated, c)
-			}
-		}
-		if len(withCap) > 0 {
-			candidates = append(withCap, saturated...)
-		}
-	}
+	roundRobin := poolCfg != nil && poolCfg.EffectiveStrategy() == store.PoolStrategyRoundRobin
 	overflowEnabled := poolCfg != nil && poolCfg.Overflow
 	resolvedClients := map[string]*llm.ResolvedModel{}
 	resolve := func(candidate string) (*llm.ResolvedModel, error) {
@@ -177,11 +184,36 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 	isFailed := func(endpoint string) bool {
 		return failedEndpoints[endpoint] || failedEndpoints[canonical(endpoint)]
 	}
+	healthy := func(ep string) bool {
+		return !isFailed(ep) && (opts.IsEndpointHealthy == nil || opts.IsEndpointHealthy(ep))
+	}
+	// Re-evaluate the remaining healthy members just before announcing a
+	// home. Only round-robin pools allow capacity to change that order.
+	bindHome := func(i int) {
+		tail := candidates[i:]
+		choices := tail[:1]
+		if roundRobin && len(tail) > 1 {
+			available := slices.DeleteFunc(slices.Clone(tail), func(ep string) bool { return !healthy(ep) })
+			if len(available) > 0 {
+				choices = available
+			} else if i == 0 {
+				// Manual attempts may try a degraded pool when all breakers
+				// are open. Admission also considers every member then.
+				choices = tail
+			}
+		}
+		home := pool.BindLaneEndpoint(ctx, choices)
+		if j := slices.Index(tail, home); j > 0 {
+			// Leave the other members in order for overflow and failover.
+			copy(tail[1:j+1], tail[:j])
+			tail[0] = home
+		}
+	}
 	nextHealthyCandidate := func(after int) int {
 		for j := after + 1; j < len(candidates); j++ {
 			// The ordered list retains degraded members for manual attempts.
 			// Recheck their breaker before offering a failover or retry.
-			if !isFailed(candidates[j]) && (opts.IsEndpointHealthy == nil || opts.IsEndpointHealthy(candidates[j])) {
+			if healthy(candidates[j]) {
 				return j
 			}
 		}
@@ -192,13 +224,18 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 	if opts.Fresh {
 		ctx = review.TrackFreshCheckpoint(ctx)
 	}
-	var failoverWait time.Duration
+	var failoverWait, activeTime time.Duration
+	passTimeout := opts.Timeout
+	var jobWindow func() time.Duration
+	if deadline, ok := ctx.Deadline(); ok && opts.shareTimeout && opts.Timeout > 0 {
+		jobWindow = func() time.Duration { return serviceReviewWindow(deadline) }
+	}
 
+	if len(candidates) > 0 {
+		bindHome(0)
+	}
 	for i := 0; i < len(candidates); i++ {
 		candidate := candidates[i]
-		if isFailed(candidate) {
-			continue
-		}
 		phaseStart := time.Now()
 		activeSource := formatCandidateSource(opts.ModelSource, poolKey, candidate)
 		fmt.Fprintf(stderr, "model: %s (%s)\n", candidate, activeSource)
@@ -211,12 +248,17 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				if opts.OnFailover != nil {
 					opts.OnFailover(candidate, err)
 				}
+				bindHome(nextIdx)
 				fmt.Fprintf(stderr, "warning: pool @%s member %s unavailable (%s); failing over to %s\n",
 					poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[nextIdx])
 				i = nextIdx - 1
 				continue
 			}
-			return review.Result{Model: candidate, ModelSource: activeSource, Usage: cumulativeUsage}, err
+			res := review.Result{Model: candidate, ModelSource: activeSource, Usage: cumulativeUsage, ActiveTime: activeTime}
+			if opts.shareTimeout {
+				res.ActiveTimeRemaining = passTimeout
+			}
+			return res, err
 		}
 		for _, warning := range resolved.Warnings {
 			fmt.Fprintf(stderr, "warning: %s\n", warning)
@@ -257,7 +299,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			if opts.ConservativeFilter != nil {
 				conservativeFilter = *opts.ConservativeFilter
 			}
-			res, err := review.Run(ctx, review.Options{
+			res, err := run(ctx, review.Options{
 				TargetOnly:         opts.TargetOnly,
 				RefreshPrior:       opts.RefreshPrior,
 				OriginalHead:       opts.OriginalHead,
@@ -278,7 +320,8 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				Overflow:           overflow,
 				ContextWindow:      resolved.ContextWindow,
 				IdleTimeout:        idleTimeout,
-				Timeout:            opts.Timeout,
+				Timeout:            passTimeout,
+				JobWindow:          jobWindow,
 				FailoverWait:       failoverWait,
 				Progress:           opts.Progress,
 				Logf:               func(format string, args ...any) { fmt.Fprintf(stderr, "warning: "+format+"\n", args...) },
@@ -294,11 +337,21 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			})
 			cumulativeUsage.Add(res.Usage)
 			res.Usage = cumulativeUsage
+			activeTime += res.ActiveTime
+			res.ActiveTime = activeTime
 			res.Model = candidate
 			res.Effort = effort
 			res.ModelSource = activeSource
 			if err == nil {
 				return res, nil
+			}
+			if opts.shareTimeout && opts.Timeout > 0 {
+				// Keep any reduction made after a slot wait. Reconstructing
+				// from the original allowance would restore that time.
+				passTimeout = min(opts.Timeout-activeTime, res.ActiveTimeRemaining)
+				if passTimeout <= 0 {
+					return res, err // Zero would disable the next pass's timeout.
+				}
 			}
 			if ctx.Err() == nil && !errors.Is(err, review.ErrReviewTimeout) && llm.IsFailoverEligibleError(err) {
 				failures := res.FailoverEndpoints(err)
@@ -343,6 +396,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 					if homeFailed && opts.OnFailover != nil {
 						opts.OnFailover(candidate, homeCause)
 					}
+					bindHome(nextIdx)
 					fmt.Fprintf(stderr, "warning: pool @%s member %s failed (%s); failing over to %s\n",
 						poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[nextIdx])
 					i = nextIdx - 1

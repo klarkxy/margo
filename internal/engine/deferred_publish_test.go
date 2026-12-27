@@ -88,6 +88,79 @@ func assertAbandoned(t *testing.T, h *harness, id, reason string) {
 	expectNoPost(h)
 }
 
+func TestQueuedCLIAutoPostFollowsWatchRules(t *testing.T) {
+	for _, mode := range []string{"enabled", "disabled", "local", "unwatched", "hold", "incomplete", "other-account"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t)
+			h.cfg.Watch.AutoPost = mode != "disabled"
+			h.cfg.Watch.Debounce = "1h"
+			h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "aaa111"))}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			h.barrier()
+			key := state.NewPRKey("o", "r", 1)
+			req, err := h.engine.RequestReceipt(h.ctx, key, state.ReviewParams{FollowAutoPost: mode != "local"}, "cli", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := h.awaitStarted()
+			if a.Trigger != policy.TriggerManual || a.RequestID != req.RequestID || a.Params.FollowAutoPost != (mode != "local") {
+				t.Fatalf("request mismatch: %+v", a)
+			}
+			draft := draftFor("o", "r", 1, "aaa111")
+			switch mode {
+			case "hold":
+				setAutoHold(h, string(policy.ReasonScanUnverified))
+			case "unwatched":
+				h.watcher.mu.Lock()
+				h.watcher.scopes["o/r"] = policy.RepoScope{Watched: false}
+				h.watcher.mu.Unlock()
+			case "incomplete":
+				draft.IncompleteDirections = []string{"not completed"}
+			case "other-account":
+				if err := h.engine.call(h.ctx, func() error { h.engine.me = "someone-else"; return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			v := h.finishAndWait(a.ID, ExecResult{Draft: draft})
+			if mode == "hold" {
+				if v.Publish == nil || v.Publish.Status != PublicationDeferred {
+					t.Fatalf("hold: %+v", v.Publish)
+				}
+				expectNoPost(h)
+				if err := h.engine.call(h.ctx, func() error {
+					h.engine.deferred = nil
+					h.engine.restoreDeferredPublications()
+					if d, ok := h.engine.deferred[a.ID]; !ok || d.trigger != policy.TriggerWatch {
+						return fmt.Errorf("delivery eligibility lost after replay")
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				setAutoHold(h, "")
+				decideAll(h)
+			}
+			if mode != "enabled" && mode != "hold" {
+				expectNoPost(h)
+				return
+			}
+			select {
+			case id := <-h.publisher.posts:
+				if id != v.DraftID {
+					t.Fatalf("posted %s, expected %s", id, v.DraftID)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("no delivery: %+v", v.Publish)
+			}
+			h.waitPubsIdle()
+			decideAll(h)
+			expectNoPost(h)
+		})
+	}
+}
+
 func TestDeferredAutoPostPublishesOnceAfterHoldClears(t *testing.T) {
 	h := deferredAttempt(t)
 	id := lastAttemptID(h)

@@ -49,6 +49,7 @@ type Options struct {
 	SoftOutputTokenBudget    int
 	IdleTimeout              time.Duration
 	Timeout                  time.Duration
+	JobWindow                func() time.Duration // Optional service cap after preparation, failover or slot waits.
 	FailoverWait             time.Duration
 	Progress                 func(stage string)
 	Logf                     func(format string, args ...any)
@@ -82,17 +83,17 @@ type Failure struct {
 }
 
 type AgentReport struct {
-	Name      string         `json:"name"`
-	Kind      string         `json:"kind"`
-	Group     int            `json:"group"`
-	Direction string         `json:"direction,omitempty"`
-	Files     []string       `json:"files"`
-	Model     string         `json:"model,omitempty"`
-	Stats     agent.Stats    `json:"stats"`
-	Findings  int            `json:"findings,omitempty"`
-	Failed    bool           `json:"failed"`
-	Error     string         `json:"error,omitempty"`
-	limit     *llm.HTTPError // In-memory signal only, never restored from a checkpoint.
+	Name      string      `json:"name"`
+	Kind      string      `json:"kind"`
+	Group     int         `json:"group"`
+	Direction string      `json:"direction,omitempty"`
+	Files     []string    `json:"files"`
+	Model     string      `json:"model,omitempty"`
+	Stats     agent.Stats `json:"stats"`
+	Findings  int         `json:"findings,omitempty"`
+	Failed    bool        `json:"failed"`
+	Error     string      `json:"error,omitempty"`
+	limit     error       // In-memory signal only, never restored from a checkpoint.
 }
 
 type Result struct {
@@ -110,6 +111,9 @@ type Result struct {
 	ZeroUsageTurns       int `json:"-"` // Completed turns without reported input usage.
 	LogDir               string
 	Duration             time.Duration
+	ActiveTime           time.Duration             `json:"-"` // Time charged to Timeout while at least one slot was active.
+	ActiveTimeRemaining  time.Duration             `json:"-"` // Remainder after job deadline adjustments, for failover.
+	RetryIfTime          *IncompleteRetryableError `json:"-"` // A local fallback is ready if the service cannot retry at settlement.
 	IncompleteDirections []string
 	Warnings             []string
 	Rechecks             []finding.Recheck
@@ -227,7 +231,19 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil && cfg.RemainingTime == nil {
 		cfg.RemainingTime = budget.remaining
 	}
-	return agent.Run(ctx, client, cfg, initial)
+	observe, _ := ctx.Value(endpointAuthKey{}).(func(string, bool))
+	if observe == nil {
+		return agent.Run(ctx, client, cfg, initial)
+	}
+	// The header, SSE decoder and stream consumer can all report one 401.
+	denied := sync.OnceFunc(func() { observe(cfg.CheckpointModel, false) })
+	accepted := func() { observe(cfg.CheckpointModel, true) }
+	res, err := agent.Run(llm.WithStreamAuth(ctx, accepted, denied), client, cfg, initial)
+	if isUnauthorized(err) {
+		denied()
+		err = &ReportedAuthError{err}
+	}
+	return res, err
 }
 
 func (opts Options) checkpointEndpoint() string {
@@ -342,7 +358,15 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	var budget *timeBudget
 	if opts.Timeout > 0 {
 		budget = newTimeBudget(parent, opts.Timeout, cancel)
-		defer budget.close()
+		if opts.JobWindow != nil {
+			budget.reserveJobTime(opts.JobWindow)
+		}
+		defer func() {
+			remaining, total, _ := budget.remaining()
+			out.ActiveTime = total - remaining
+			out.ActiveTimeRemaining = remaining
+			budget.close()
+		}()
 		ctx = context.WithValue(ctx, budgetKey{}, budget)
 	}
 	if opts.IdleTimeout == 0 {
@@ -621,6 +645,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		progress("recheck")
 		startRecheck()
 	default:
+		cp.validatePlanningState(opts.scaleBudget, reviewed)
 		var surveyRes agent.Result
 		var surveyReport AgentReport
 		var surveyRestored bool
@@ -656,16 +681,17 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			} else {
 				progress("plan")
 				planStarted := time.Now()
-				directions, plannerAssessment, plannerReport, plannerUsage, err = runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, cp, addUsage)
+				directions, plannerAssessment, plannerReport, plannerUsage, err = runPlanner(ctx, opts, common, surveyRes, reviewed, toolset, artifacts, cp, addUsage)
 				plannerDur := time.Since(planStarted)
 				result.Agents = append(result.Agents, plannerReport)
 				if err == nil {
 					cache = opts.surveyCache(isPlannerCacheWarm(plannerUsage, plannerDur, false), plannerReport.Stats, plannerUsage)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
-					if !providerFailure(err) && !budgetFired() && !opts.shouldRetryIncomplete(err) {
-						err = nil
-						plannerFallback = true
+					if !budgetFired() && !providerFailure(err) && !opts.shouldRetryIncomplete(err) {
+						plannerFallback, err = plannerFailure(ctx, opts.scaleBudget.Tier, err)
+					}
+					if plannerFallback {
 						result.Warnings = append(result.Warnings, "Review planner failed and fell back to a single general review direction; architectural direction assessment is unavailable.")
 						plannerAssessment = nil
 						directions = []Direction{{
@@ -710,7 +736,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					metrics.RecordDirectionResult(dirID, dir.Name, dir.Focus, len(reviewers[i].candidates), nil)
 					metrics.RecordDirectionStats(dirID, reviewers[i].stats.Turns, reviewers[i].duration, reviewers[i].usage)
 				}
-				applyDirectionOutcomes(manifestBuilder, reviewers, budgetFired() && parent.Err() == nil, opts.Timeout)
+				applyDirectionOutcomes(manifestBuilder, reviewers, budgetFired() && parent.Err() == nil, budget.limit(opts.Timeout))
 				for _, failure := range reviewerFailures {
 					if failure.Direction != "" {
 						result.IncompleteDirections = append(result.IncompleteDirections, failure.Direction)
@@ -833,10 +859,14 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		if len(failedAgents) == 0 {
 			return nil
 		}
-		return &IncompleteRetryableError{
-			FailedAgents: failedAgents,
-			Cause:        errors.Join(retryCauses...),
+		retry := &IncompleteRetryableError{FailedAgents: failedAgents, Cause: errors.Join(retryCauses...)}
+		// The service can exhaust its last seconds during evidence checks
+		// or the handoff. Finish a usable local result before it decides.
+		if opts.AttemptID != "" && opts.RetryIncomplete && err == nil && recheckErr == nil && canKeepCompletedDirections(reviewers) {
+			result.RetryIfTime = retry
+			return nil
 		}
+		return retry
 	}
 
 	completedDirectionCount := func() int {
@@ -906,6 +936,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		return candidates, anchored
 	}
 
+	// All reviewers and rechecks have released their slots. Report the cap
+	// they actually received after any waits for service capacity.
+	opts.Timeout = budget.limit(opts.Timeout)
+
 	if budgetFired() && parent.Err() == nil {
 		result.TimedOut = true
 		timeoutReason := (&reviewTimeoutError{timeout: opts.Timeout}).Error()
@@ -920,7 +954,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				}
 			}
 			writeFailures()
-			return result, fmt.Errorf("%w: no reviewer finished within %s of active review time (timeout)", ErrReviewTimeout, opts.Timeout)
+			return result, fmt.Errorf("%w: no reviewer finished (%s)", ErrReviewTimeout, timeoutReason)
 		}
 		if recheckErr != nil || (!recheckStarted && (len(opts.Input.Prior) > 0 || opts.RefreshPrior != nil)) {
 			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
@@ -1084,8 +1118,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		_ = artifacts.WriteJSON("failures.json", result.Failures)
 	}
 	_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
-	// A failed recheck can be repaired without rerunning completed directions.
-	if recheckErr == nil {
+	// Preserve completed directions until both retry and recheck decisions are final.
+	if result.RetryIfTime == nil && recheckErr == nil {
 		cp.finish(opts)
 	}
 	finalize()
@@ -1176,19 +1210,20 @@ func acquireWorkerSlot(ctx context.Context, pool *WorkerPool, req slotRequest) (
 	if req.lane == nil {
 		req.lane = &poolLane{}
 	}
-	endpoint, err := pool.acquire(ctx, req)
+	grant, err := pool.acquire(ctx, req)
 	if err != nil {
 		return "", nil, err
 	}
 	budget, _ := ctx.Value(budgetKey{}).(*timeBudget)
-	if budget != nil {
-		budget.start()
+	if budget != nil && !budget.start() {
+		pool.releaseBucket(req.lane, grant.bucket)
+		return "", nil, timeoutError(ctx, context.Canceled, budget.limit(0))
 	}
-	return endpoint, func() {
+	return grant.endpoint, func() {
 		if budget != nil {
 			budget.stop()
 		}
-		pool.release(req.lane, endpoint)
+		pool.releaseBucket(req.lane, grant.bucket)
 	}, nil
 }
 
@@ -1243,19 +1278,22 @@ func directionsFinishFor(reasoningFirst bool, logger agent.Logger) func(string) 
 }
 
 func directionsFinishForMax(reasoningFirst bool, maxDirs int, logger agent.Logger) func(string) (json.RawMessage, error) {
-	if maxDirs <= 0 {
-		maxDirs = maxDirections
-	}
-	base := jsonFinish(directionsSchemaForMax(reasoningFirst, maxDirs), logger)
+	return directionsFinishForBudget(reasoningFirst, reviewScaleBudget{MaxDirections: maxDirs}, nil, logger)
+}
+
+func directionsFinishForBudget(reasoningFirst bool, budget reviewScaleBudget, reviewed []*diff.File, logger agent.Logger) func(string) (json.RawMessage, error) {
+	base := jsonFinish(directionsSchemaForMax(reasoningFirst, budget.MaxDirections), logger)
 	return func(text string) (json.RawMessage, error) {
 		raw, err := base(text)
 		if err != nil {
 			return raw, err
 		}
-		if _, _, err := decodeDirectionsPlanWithMax(raw, maxDirs); err != nil {
+		directions, _, err := decodeDirectionsPlanWithMax(raw, budget.MaxDirections)
+		if err != nil {
 			return raw, err
 		}
-		return raw, nil
+		_, err = checkedDirections(budget, directions, reviewed)
+		return raw, err
 	}
 }
 
@@ -1371,7 +1409,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	return res, report, err
 }
 
-func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (directions []Direction, assessment *finding.Assessment, report AgentReport, usage llm.Usage, err error) {
+func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, reviewed []*diff.File, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (directions []Direction, assessment *finding.Assessment, report AgentReport, usage llm.Usage, err error) {
 	report = AgentReport{Name: "planner", Kind: "planner"}
 	model := optsMetricsModel(opts)
 	effort := opts.stageEffort(opts.Effort, stagePlanner)
@@ -1403,9 +1441,15 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	obs.SetModel(model, effort, false)
 	plannerEndpoint := opts.checkpointEndpoint()
 	liveWorker.SlotAcquired(plannerEndpoint, false)
-	// Only the completed request tells us whether the shared prefix was
-	// warm. The review total still includes all failed, billable attempts.
+	validate := directionsFinishForBudget(opts.Experiments.ReasoningFirst, scaleBudget, reviewed, logger)
+	var invalidOutput bool
 	onPlannerEvent := func(ev agent.LiveEvent) {
+		// A later provider error must not inherit an earlier format failure.
+		if ev.Kind == agent.LiveEventTurnStart {
+			invalidOutput = false
+		}
+		// Only the completed request tells us whether the shared prefix was
+		// warm. The review total still includes all failed, billable attempts.
 		if ev.Kind == agent.LiveEventTurnDone && ev.Usage != nil {
 			usage = *ev.Usage
 		}
@@ -1426,7 +1470,11 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(onPlannerEvent, opts.budgetTracker),
 		History:         survey.Messages,
-		Finish:          directionsFinishForMax(opts.Experiments.ReasoningFirst, scaleBudget.MaxDirections, logger),
+		Finish: func(text string) (json.RawMessage, error) {
+			raw, err := validate(text)
+			invalidOutput = err != nil
+			return raw, err
+		},
 	}
 	activeStart := time.Now()
 	res, runErr := cp.runAgent(ctx, "planner", opts.Client, cfg, plannerInitial(opts, common, survey.Messages), nil)
@@ -1435,10 +1483,16 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	addUsage("planner", res.Usage)
 	if runErr != nil {
 		err = timeoutError(ctx, runErr, opts.Timeout)
+		if invalidOutput {
+			err = fmt.Errorf("%w: %w", errInvalidPlan, err)
+		}
 		report.fail(err)
 		return nil, nil, report, res.Usage, err
 	}
 	directions, assessment, err = decodeDirectionsPlanWithMax(res.Raw, scaleBudget.MaxDirections)
+	if err == nil {
+		directions, err = checkedDirections(scaleBudget, directions, reviewed)
+	}
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true

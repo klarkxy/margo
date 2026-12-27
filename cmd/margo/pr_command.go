@@ -57,13 +57,14 @@ func runPRContext(parent context.Context, args []string) int {
 	timeoutFlag := fs.String("timeout", "", "active review time limit")
 	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, or heavy")
 	queue := fs.Bool("queue", false, "queue review in margo serve and exit")
+	draftOnly := fs.Bool("draft-only", false, "keep a queued review local even if watch auto-post is enabled")
 	full := fs.Bool("full", false, "force a full review")
 	fresh := fs.Bool("fresh", false, "ignore any saved review checkpoint and start from scratch")
 	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"model": true, "effort": true, "plan": true, "timeout": true, "intensity": true, "fs": true})); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--fs BACKEND] [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh] [--queue] [-v]")
+		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--fs BACKEND] [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh] [--queue] [--draft-only] [-v]")
 		return 2
 	}
 	ref := fs.Arg(0)
@@ -91,7 +92,7 @@ func runPRContext(parent context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}
-	params := state.ReviewParams{Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, FSBackend: *backend}
+	params := state.ReviewParams{FollowAutoPost: *queue && !*draftOnly, Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag, Full: *full, Fresh: *fresh, Intensity: *intensityFlag, FSBackend: *backend}
 
 	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()

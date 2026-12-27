@@ -808,8 +808,8 @@ func TestReviewTimeoutWaitingForSlotDoesNotCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("queueing time counted toward timeout: %v", err)
 	}
-	if result.TimedOut {
-		t.Fatal("review marked timed out")
+	if result.TimedOut || result.ActiveTime >= 150*time.Millisecond {
+		t.Fatalf("queue wait charged to active time: timed out=%v active=%v", result.TimedOut, result.ActiveTime)
 	}
 }
 
@@ -835,7 +835,10 @@ func TestReviewTimeoutAllReviewersBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = Run(context.Background(), Options{Input: testInput(), Client: &blockAllStreamer{}, Model: "fake", Plan: "survey", Timeout: 200 * time.Millisecond, Artifacts: artifacts})
+	result, err := Run(context.Background(), Options{Input: testInput(), Client: &blockAllStreamer{}, Model: "fake", Plan: "survey", Timeout: 200 * time.Millisecond, Artifacts: artifacts})
+	if result.ActiveTime != 200*time.Millisecond {
+		t.Fatalf("failure did not report the exhausted budget: %v", result.ActiveTime)
+	}
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
@@ -1354,7 +1357,7 @@ func TestUniquifyFindingIDsLeavesUniqueIDsAlone(t *testing.T) {
 func directionsJSON(count int) string {
 	parts := make([]string, 0, count)
 	for i := 0; i < count; i++ {
-		parts = append(parts, fmt.Sprintf(`{"name":"d%d","focus":"focus","questions":["q"]}`, i+1))
+		parts = append(parts, fmt.Sprintf(`{"name":"d%d","focus":"risk %d","questions":["q"]}`, i+1, i+1))
 	}
 	return `{"directions":[` + strings.Join(parts, ",") + `]}`
 }

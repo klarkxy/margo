@@ -39,7 +39,8 @@ Start with one repository and local drafts. In **Repositories**, include that re
 
 | How the review starts | What happens when it finishes |
 | --- | --- |
-| Manual request from the tray or `margo pr` | Any resulting draft stays local until you explicitly post it, even if auto-post is enabled. |
+| `margo pr --queue` | Watched PRs follow the configured automatic posting rules. Use `--draft-only` to keep the result local. |
+| Tray or foreground `margo pr` | Drafts stay local until explicitly posted. |
 | Background watch, auto-post off for that PR | The service can run the review and save a local draft. |
 | Background watch, auto-post on for that PR | Eligible reviews post automatically if the account can publish. Upstream failures, including a stalled model stream (`StreamIdle`), fail the attempt without a draft. If active review time runs out after some directions finish, Margo may keep an incomplete draft locally. |
 
@@ -99,11 +100,11 @@ margo review --base main --json
 margo review --base main --head HEAD --json
 ```
 
-For a manual PR review, `margo pr 'owner/repo#123' --json` waits for the attempt. For a queue-based workflow, run the commands below. Substitute the returned `attempt_id` for `ATTEMPT_ID`, then the completed attempt's `draft_id` for `DRAFT_ID`. A successful attempt can have no draft (for example, a no-op incremental review). `jobs wait` exit code `4` means the wait expired, not that the job stopped; inspect or wait on the same ID rather than enqueueing again.
+For a manual PR review, `margo pr 'owner/repo#123' --json` waits for the attempt. For a queue-based workflow, run the commands below. Substitute the returned `request_id` for `REQUEST_ID`, then the completed attempt's `draft_id` for `DRAFT_ID`. A successful attempt can have no draft (for example, a no-op incremental review). `jobs wait` exit code `4` means the wait expired, not that the job stopped; inspect or wait on the same ID rather than enqueueing again.
 
 ```sh
-margo pr 'owner/repo#123' --queue --json
-margo jobs wait ATTEMPT_ID --timeout 20m --json
+margo pr 'owner/repo#123' --queue --draft-only --json
+margo jobs wait REQUEST_ID --timeout 20m --json
 margo drafts preview DRAFT_ID --json
 ```
 
@@ -115,7 +116,7 @@ For automation setup or diagnosis, `margo repos set owner/repo --watch include -
 
 - **The tray is hidden or offline.** Open Margo from the tray menu. If the service cannot start, run `margo serve status` to check the running build and locate the service log. Build the tray and CLI at the same revision. For an upgrade, stop both the tray and the service and back up state before replacing binaries.
 - **The provider check fails.** Verify the base URL, protocol and model ID. Check that the service sees the key and that the model supports tool calls. Use `margo doctor --quick` for connectivity or `margo doctor` for the fuller probe. Use `margo config path` to locate settings and `margo config validate` to check them.
-- **A PR has no result.** Open the attempt in **Runs** (or `margo jobs ATTEMPT_ID --json`). Check GitHub access and, for automatic work, watch scope, matching rules, CI gates, and budgets. For an incomplete attempt, inspect the coverage and failure details before deciding whether to retry or publish.
+- **A PR has no result.** Open the attempt in **Runs** (or `margo jobs REQUEST_ID --json`). Check GitHub access and, for automatic work, watch scope, matching rules, CI gates, and budgets. For an incomplete attempt, inspect the coverage and failure details before deciding whether to retry or publish.
 - **Posting may already have happened.** Reconcile the existing publication from the draft instead of sending a second review.
 
 See the [advanced reference](reference.md) for model pools, routing, limits, checkpoints, and filesystem backends.

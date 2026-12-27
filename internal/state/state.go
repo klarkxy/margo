@@ -112,14 +112,15 @@ func (k PRKey) fileName() string {
 }
 
 type ReviewParams struct {
-	Model     string `json:"model,omitempty"`
-	Effort    string `json:"effort,omitempty"`
-	Plan      string `json:"plan,omitempty"`
-	Timeout   string `json:"timeout,omitempty"`
-	Full      bool   `json:"full,omitempty"`
-	Fresh     bool   `json:"fresh,omitempty"`
-	Intensity string `json:"intensity,omitempty"`
-	FSBackend string `json:"fs_backend,omitempty"`
+	FollowAutoPost bool   `json:"follow_auto_post,omitempty"` // A queued CLI review may follow the normal watch publication policy.
+	Model          string `json:"model,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	Plan           string `json:"plan,omitempty"`
+	Timeout        string `json:"timeout,omitempty"`
+	Full           bool   `json:"full,omitempty"`
+	Fresh          bool   `json:"fresh,omitempty"`
+	Intensity      string `json:"intensity,omitempty"`
+	FSBackend      string `json:"fs_backend,omitempty"`
 }
 
 type Request struct {
@@ -242,6 +243,7 @@ type AttemptEvent struct {
 	Gen          uint64           `json:"gen,omitempty"`
 	Trigger      string           `json:"trigger,omitempty"`
 	Retry        int              `json:"retry,omitempty"`
+	JobTimeout   time.Duration    `json:"job_timeout_ns,omitempty"`
 	RequestID    string           `json:"request_id,omitempty"`
 	Params       *ReviewParams    `json:"params,omitempty"`
 	Outcome      string           `json:"outcome,omitempty"`

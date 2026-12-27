@@ -52,6 +52,37 @@ func holdConfigForReadTest(t *testing.T, path string, lockBytes bool) *os.File {
 	return f
 }
 
+func TestWindowsCheckpointReadContention(t *testing.T) {
+	for _, lockBytes := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "checkpoint.json")
+			const snapshot = `{"version":8}`
+			if err := os.WriteFile(path, []byte(snapshot), 0600); err != nil {
+				t.Fatal(err)
+			}
+			held := holdConfigForReadTest(t, path, lockBytes)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				got, err := ReadSnapshotFile(path)
+				if err != nil || string(got) != snapshot {
+					t.Errorf("snapshot %q, %v", got, err)
+				}
+			}()
+			synctest.Wait()
+			if err := held.Close(); err != nil {
+				t.Fatal(err)
+			}
+			<-done
+			holdConfigForReadTest(t, path, lockBytes)
+			start := time.Now()
+			if data, err := ReadSnapshotFile(path); len(data) != 0 || !(errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_LOCK_VIOLATION)) || time.Since(start) > time.Second {
+				t.Fatalf("persistent contention: %q %v, elapsed=%v", data, err, time.Since(start))
+			}
+		})
+	}
+}
+
 func TestWindowsConfigReadContention(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

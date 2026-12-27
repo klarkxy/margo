@@ -482,8 +482,8 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		}}
 	}
 
-	// Attempt 1 with RetryIncomplete=true: dir-truncated triggers IncompleteRetryableError,
-	// while dir-clean is checkpointed.
+	// A standalone run reports truncation directly. A service attempt
+	// prepares the verified partial for the engine's deadline decision.
 	live := NewLiveTracker()
 	var stages []string
 	progress := func(stage string) {
@@ -491,8 +491,18 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 			stages = append(stages, stage)
 		}
 	}
-	partial, err := Run(context.Background(), Options{
-		AttemptID:       "partial",
+	checkProgress := func(attempt string, want ...string) {
+		t.Helper()
+		if !slices.Equal(stages, want) {
+			t.Fatalf("attempt %q: truncated direction counted as complete: %v, want %v", attempt, stages, want)
+		}
+		if !slices.ContainsFunc(live.Snapshot(), func(w LiveWorker) bool {
+			return w.AttemptID == attempt && w.Name == "reviewer-d2" && w.State == WorkerFailed && strings.Contains(w.Error, "wrapped up early")
+		}) {
+			t.Fatalf("attempt %q: live activity omitted truncation: %+v", attempt, live.Snapshot())
+		}
+	}
+	partial, err := Run(t.Context(), Options{
 		Live:            live,
 		Progress:        progress,
 		Input:           input,
@@ -511,9 +521,7 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 	if d1Calls != 1 || d2Calls == 0 {
 		t.Fatalf("attempt 1 calls: d1=%d d2=%d", d1Calls, d2Calls)
 	}
-	if !slices.Equal(stages, []string{"directions 0/2", "directions 1/2"}) {
-		t.Fatalf("truncated direction counted as complete: %v", stages)
-	}
+	checkProgress("", "directions 0/2", "directions 1/2")
 	if partial.Coverage == nil || partial.Coverage.ReviewedDirections() != 1 || partial.Coverage.FailedDirections != 1 ||
 		!slices.Equal(partial.IncompleteDirections, []string{"2. dir-truncated"}) ||
 		len(partial.Findings) != 1 || partial.Findings[0].Title != "clean bug" ||
@@ -521,10 +529,21 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		t.Fatalf("retry lost partial coverage or allowed approval: coverage=%+v incomplete=%v findings=%+v assessment=%+v",
 			partial.Coverage, partial.IncompleteDirections, partial.Findings, partial.Assessment)
 	}
-	if !slices.ContainsFunc(live.Snapshot(), func(w LiveWorker) bool {
-		return w.Name == "reviewer-d2" && w.State == WorkerFailed && strings.Contains(w.Error, "wrapped up early")
-	}) {
-		t.Fatalf("live activity omitted truncation: %+v", live.Snapshot())
+
+	// When the service may run out of time during handoff, the checkpoint
+	// must support both outcomes: keep the verified partial locally now,
+	// or retry again without re-running the clean direction.
+	stages = nil
+	fallback, err := Run(t.Context(), Options{
+		Input: input, Client: makeClient(), Model: "fake", Plan: "survey", Language: "en",
+		AttemptID: "shortened", Live: live, Progress: progress, ContextWindow: window, Checkpoints: NewCheckpointStore(cpDir), RetryIncomplete: true,
+	})
+	checkProgress("shortened", "directions 1/2")
+	if err != nil || fallback.RetryIfTime == nil || !slices.Equal(fallback.RetryIfTime.FailedAgents, []string{"reviewer-d2"}) ||
+		!slices.Equal(incErr.FailedAgents, fallback.RetryIfTime.FailedAgents) || fallback.EvidenceCheck == nil || d1Calls != 1 ||
+		len(fallback.Findings) != 1 || fallback.Findings[0].Title != "clean bug" || len(fallback.IncompleteDirections) != 1 ||
+		fallback.Coverage == nil || fallback.Coverage.ReusedDirections != 1 {
+		t.Fatalf("unusable checkpoint fallback: clean calls=%d retry=%v coverage=%+v findings=%v err=%v", d1Calls, fallback.RetryIfTime, fallback.Coverage, fallback.Findings, err)
 	}
 
 	// Final attempt with RetryIncomplete=false: dir-clean is reused from checkpoint (d1Calls stays 1),

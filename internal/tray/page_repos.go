@@ -22,6 +22,7 @@ const (
 
 type reposPage struct {
 	inviteIdentity            string
+	inviteVersion             string
 	tab, filter               int
 	query, selected           string
 	table                     sortedTable
@@ -326,13 +327,41 @@ func (a *App) repoTable(c *ui.Context, compact bool) {
 	})
 }
 
+func (p *reposPage) clearInvite() {
+	p.invite, p.inviteRepo, p.inviteIdentity, p.inviteVersion = false, "", "", ""
+}
+
+// Both the opener and the confirmation must refer to an invitation in
+// the current account's own successful inventory read.
+func (s *Snapshot) hasInvitation(name, login, version string) bool {
+	inv := s.Inventory
+	if !s.Online || s.accountPending || !s.InventoryLoaded || s.InventoryErr != nil || s.ConfigErr != nil ||
+		s.AuthErr != nil && !missingEndpoint(s.AuthErr) || s.Auth.IdentityError != "" || s.Auth.WebLogin.InProgress() ||
+		login == "" || !sameLogin(login, s.login()) || !sameLogin(inv.Login, login) || inv.InventoryVersion != version ||
+		version != "" && s.Status.InventoryVersion != "" && version != s.Status.InventoryVersion {
+		return false
+	}
+	return slices.ContainsFunc(inv.Repos, func(r engine.WatchRepo) bool {
+		return strings.EqualFold(r.Name, name) && slices.Contains(r.Sources, "invitation")
+	})
+}
+
+func (a *App) canAcceptInvite(name, login, version string) bool {
+	if a.isBusy("invitation") || !sameLogin(a.invitationLogin(), login) || !a.snap.hasInvitation(name, login, version) {
+		return false
+	}
+	// A refresh can be waiting for the next frame while this frame handles a click.
+	a.mu.Lock()
+	latest := a.last
+	a.mu.Unlock()
+	return latest == nil || latest == a.snap || latest.accountEpoch == a.snap.accountEpoch && latest.hasInvitation(name, login, version)
+}
+
 func (a *App) repoModals(c *ui.Context) {
 	p := &a.repos
 	cfg := &a.cfg.work
-	if p.invite && (p.inviteIdentity == "" || !strings.EqualFold(p.inviteIdentity, a.invitationLogin()) || !strings.EqualFold(p.selected, p.inviteRepo) || !slices.ContainsFunc(a.snap.Inventory.Repos, func(r engine.WatchRepo) bool {
-		return strings.EqualFold(r.Name, p.inviteRepo) && slices.Contains(r.Sources, "invitation")
-	})) {
-		p.invite = false
+	if p.invite && (!strings.EqualFold(p.selected, p.inviteRepo) || !a.canAcceptInvite(p.inviteRepo, p.inviteIdentity, p.inviteVersion)) {
+		p.clearInvite()
 	}
 	if p.editorRev != a.cfg.revision {
 		p.adding = false
@@ -374,8 +403,10 @@ func (a *App) repoModals(c *ui.Context) {
 		cfg.Watch.Owners = slices.Clone(p.owners)
 		cfg.Watch.IncludeForks = p.forks
 	})
-	if confirm(c.Key("invite"), a, &p.invite, a.T("repo.accept"), a.Tf("repo.ask", p.inviteIdentity, p.inviteRepo), a.T("common.confirm"), false) {
+	if confirm(c.Key("invite"), a, &p.invite, a.T("repo.accept"), a.Tf("repo.ask", p.inviteIdentity, p.inviteRepo), a.T("common.confirm"), false) &&
+		a.canAcceptInvite(p.inviteRepo, p.inviteIdentity, p.inviteVersion) {
 		name, login, epoch := p.inviteRepo, p.inviteIdentity, a.targetEpoch
+		p.clearInvite()
 		a.do("invitation", func(ctx context.Context) error {
 			_, err := a.client.AcceptRepoInvitationAs(ctx, name, login)
 			return err

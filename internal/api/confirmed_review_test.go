@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,13 +18,14 @@ import (
 	"github.com/klarkxy/margo/internal/engine/enginetest"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
 )
 
 func TestWorkbenchConfirmedPublication(t *testing.T) {
-	for _, mode := range []string{"unchanged", "legacy", "comment", "body", "different selection", "new intent", "wrong account", "wrong head", "thread changed", "truncated", "tail changed"} {
+	for _, mode := range []string{"unchanged", "legacy", "comment", "body", "different selection", "new intent", "wrong account", "rotated during confirmation", "wrong head", "thread changed", "truncated", "tail changed"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAPIFixtureOpts(t, enginetest.Options{Config: func(cfg *store.Config) {
 				cfg.Watch.AutoPost = false
@@ -48,14 +50,26 @@ func TestWorkbenchConfirmedPublication(t *testing.T) {
 			if err := book.SaveDraft(&d); err != nil {
 				t.Fatal(err)
 			}
-			var writes atomic.Int32
+			var writes, users atomic.Int32
 			var sentBody atomic.Value
+			var remoteClient *gh.Client
 			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet {
 					writes.Add(1)
 				}
 				switch r.Method + " " + r.URL.Path {
 				case "GET /user":
+					if mode == "rotated during confirmation" {
+						if users.Add(1) > 1 {
+							http.Error(w, "refresh", http.StatusUnauthorized)
+							return
+						}
+						// The initial check succeeds with the old credential,
+						// while a second request rotates the shared client.
+						if _, err := remoteClient.CurrentUser(t.Context()); err == nil {
+							t.Error("expected a simulated 401")
+						}
+					}
 					fmt.Fprint(w, `{"login":"reviewer","id":123}`)
 				case "GET /repos/o/r/pulls/7":
 					fmt.Fprint(w, `{"number":7,"base":{"repo":{"full_name":"o/r"}},"state":"open","head":{"sha":"abc123"}}`)
@@ -76,7 +90,12 @@ func TestWorkbenchConfirmedPublication(t *testing.T) {
 			}))
 			defer remote.Close()
 			backend := f.backend
-			backend.GitHub = &gh.Client{BaseURL: remote.URL, HTTP: remote.Client()}
+			remoteClient = &gh.Client{BaseURL: remote.URL, HTTP: remote.Client()}
+			if mode == "rotated during confirmation" {
+				remoteClient.Token = "mock-old"
+				remoteClient.TokenFunc = func(context.Context) (string, error) { return "mock-new", nil }
+			}
+			backend.GitHub = remoteClient
 			server := httptest.NewServer(NewServer(backend).mux)
 			defer server.Close()
 			client := &Client{base: server.URL, http: server.Client()}
@@ -86,6 +105,7 @@ func TestWorkbenchConfirmedPublication(t *testing.T) {
 				t.Fatalf("missing review binding: %+v %v", preview, err)
 			}
 			drops := []string{}
+			var newerID string
 			login, head := "reviewer", d.HeadSHA
 			switch mode {
 			case "comment", "body":
@@ -130,9 +150,11 @@ func TestWorkbenchConfirmedPublication(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err = book.BeginPublish(d.ID, token, store.PublishIntent{}); err != nil {
+				newer, err := book.BeginPublish(d.ID, token, store.PublishIntent{})
+				if err != nil {
 					t.Fatal(err)
 				}
+				newerID = newer.ID
 				if err = book.ReleaseDraft(d.ID, token); err != nil {
 					t.Fatal(err)
 				}
@@ -165,7 +187,8 @@ func TestWorkbenchConfirmedPublication(t *testing.T) {
 				return
 			}
 			var refusal *Error
-			if !errors.As(err, &refusal) || refusal.Status != http.StatusConflict || writes.Load() != 0 || saved.Posted != nil || (saved.PublishIntent != nil) != (mode == "new intent") {
+			if !errors.As(err, &refusal) || refusal.Status != http.StatusConflict || writes.Load() != 0 || saved.Posted != nil || (saved.PublishIntent != nil) != (mode == "new intent") ||
+				saved.PublishIntent != nil && saved.PublishIntent.ID != newerID {
 				t.Fatalf("stale publication: %v, writes=%d, draft=%+v", err, writes.Load(), saved)
 			}
 		})
@@ -194,8 +217,15 @@ func TestConfirmedReconciliationRechecksIdentityWithSavedReceipt(t *testing.T) {
 	if err := book.ReleaseDraft(d.ID, token); err != nil {
 		t.Fatal(err)
 	}
-	var checks atomic.Int32
+	var checks, lists atomic.Int32
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.URL.Path == "/repos/o/r/pulls/7/reviews" {
+			lists.Add(1)
+			// A legacy receipt has no publisher ID. The exact submitted
+			// review must also belong to the confirmed account.
+			fmt.Fprintf(w, `[{"id":123,"user":{"id":123,"login":"bob"},"state":"COMMENTED","commit_id":"h","submitted_at":"2026-01-03T03:04:05Z","body":%q}]`, sink.PublishMarker(intent.ID))
+			return
+		}
 		if r.Method == "GET" && r.URL.Path == "/user" {
 			checks.Add(1)
 			fmt.Fprint(w, `{"login":"bob","id":123}`)
@@ -213,12 +243,12 @@ func TestConfirmedReconciliationRechecksIdentityWithSavedReceipt(t *testing.T) {
 	_, err = client.ReconcileDraftAs(t.Context(), d.ID, intent.ID, "alice")
 	var conflict *Error
 	got, readErr := book.LoadDraft(d.ID)
-	if !errors.As(err, &conflict) || conflict.Status != http.StatusConflict || checks.Load() != 1 ||
+	if !errors.As(err, &conflict) || conflict.Status != http.StatusConflict || checks.Load() != 1 || lists.Load() != 0 ||
 		readErr != nil || got.Posting || got.PublishIntent == nil || got.PublishIntent.ID != intent.ID {
 		t.Fatalf("wrong account could repair saved review: %v %v", err, readErr)
 	}
 	result, err := client.ReconcileDraftAs(t.Context(), d.ID, intent.ID, "BOB")
-	if err != nil || !result.Reconciled || result.ReviewID != 123 || checks.Load() != 2 {
+	if err != nil || !result.Reconciled || result.ReviewID != 123 || checks.Load() != 3 || lists.Load() != 1 {
 		t.Fatalf("correctly confirmed repair: %+v %v", result, err)
 	}
 }
@@ -301,14 +331,14 @@ func TestDraftTakeoverUpdatesWarmSummaryAndClearsRetry(t *testing.T) {
 		return items[0]
 	}
 	before := fetch()
-	if before.PublishStatus != engine.PublicationDeferred || !before.TakeoverSupported || !before.CanTakeOver || !before.PublishRetryAt.Equal(retry) {
+	if before.ReviewLogin != "me" || before.PublishStatus != engine.PublicationDeferred || !before.TakeoverSupported || !before.CanTakeOver || !before.PublishRetryAt.Equal(retry) {
 		t.Fatalf("missing plan: %+v", before)
 	}
 	if err := client.TakeOverDraft(t.Context(), d.ID, d.HeadSHA, "me"); err != nil {
 		t.Fatal(err)
 	}
 	after := fetch()
-	if after.Status != store.DraftOpen || after.CanTakeOver || after.PublishStatus != "skipped" || after.PublishReason != engine.ReasonManualTakeover || !after.PublishRetryAt.IsZero() {
+	if after.ReviewLogin != "me" || after.Status != store.DraftOpen || after.CanTakeOver || after.PublishStatus != "skipped" || after.PublishReason != engine.ReasonManualTakeover || !after.PublishRetryAt.IsZero() {
 		t.Fatalf("stale auto-post plan: %+v", after)
 	}
 }

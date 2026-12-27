@@ -288,6 +288,7 @@ func reviewHelpFlags(path string) *flag.FlagSet {
 	} else {
 		fs.Bool("full", false, "")
 		fs.Bool("queue", false, "")
+		fs.Bool("draft-only", false, "")
 	}
 	return fs
 }
@@ -319,7 +320,8 @@ var helpFlagText = map[string]helpText{
 	"intensity":                {"Review intensity: light, medium, or heavy.", "审查强度：light、medium 或 heavy。", "レビューの強度: light、medium、heavy。"},
 	"timeout":                  {"Active review time limit (e.g. 20m).", "审查运行的时间上限（如 20m）。", "レビューの実行時間の上限（例: 20m）。"},
 	"review/timeout":           {"Active review time limit, excluding time waiting for a worker slot (e.g. 20m).", "审查运行的时间上限，不计等待执行槽位的时间（如 20m）。", "レビューの実行時間の上限。ワーカースロットの待機時間は含みません（例: 20m）。"},
-	"queue":                    {"Queue the review in margo serve and exit.", "将审查加入 margo serve 队列后退出。", "レビューを margo serve のキューに追加して終了します。"},
+	"queue":                    {"Queue the review and exit. Watched PRs follow the automatic posting rules.", "插队后退出。监控范围内的 PR 沿用自动发布规则。", "キューに登録して終了します。監視中の PR には自動投稿ルールが適用されます。"},
+	"draft-only":               {"Keep the queued review local even when automatic posting is enabled.", "此次插队只保留本地草稿，即使已开启自动发布。", "自動投稿が有効でも今回のキュー実行はローカルの下書きに留めます。"},
 	"full":                     {"Force a full review.", "强制执行完整审查。", "完全レビューを強制します。"},
 	"drop":                     {"", "排除指定的问题 ID，以逗号分隔。", "除外する指摘の ID をカンマ区切りで指定します。"},
 	"yes":                      {"", "跳过交互确认，直接发布。", "対話による確認を省略して公開します。"},

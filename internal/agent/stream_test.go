@@ -92,8 +92,8 @@ func TestSlowStreamYieldsToAvailableFailover(t *testing.T) {
 		want     int
 	}{
 		{"slow with backup", true, 750 * time.Millisecond, 2},
-		{"slow without backup", false, 750 * time.Millisecond, 4},
-		{"backup entered cooldown", true, 750 * time.Millisecond, 4},
+		{"slow without backup", false, 750 * time.Millisecond, 2},
+		{"backup entered cooldown", true, 750 * time.Millisecond, 2},
 		{"fast errors despite backoff", true, 50 * time.Millisecond, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

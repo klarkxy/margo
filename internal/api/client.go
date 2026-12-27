@@ -341,6 +341,9 @@ func (c *Client) requestReview(ctx context.Context, pr string, params state.Revi
 		"pr": pr, "model": params.Model, "effort": params.Effort, "plan": params.Plan,
 		"timeout": params.Timeout, "full": params.Full, "fresh": params.Fresh, "intensity": params.Intensity, "fs_backend": params.FSBackend, "via": via,
 	}
+	if params.FollowAutoPost {
+		body["follow_auto_post"] = true
+	}
 	path := "/api/reviews"
 	if target != nil {
 		path = retryReviewPath

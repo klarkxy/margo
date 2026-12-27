@@ -116,6 +116,8 @@ func TestBatchAcceptedTimeoutReconnectAfterExpiryAndDraftFailure(t *testing.T) {
 	}
 	b.open = false
 	b.preview.ExpiresAt = time.Now().Add(-time.Minute)
+	// The server's receipt outlives the disconnected UI's identity.
+	f.receipts[b.id] = engine.BatchProgress{BatchID: b.id, Account: a.identity(), Items: []engine.BatchItem{{Status: "running", AttemptID: "one"}}}
 	f.offline = true
 	if _, err := a.Refresh(t.Context()); !errors.Is(err, api.ErrNotRunning) {
 		t.Fatal(err)
@@ -125,7 +127,6 @@ func TestBatchAcceptedTimeoutReconnectAfterExpiryAndDraftFailure(t *testing.T) {
 	f.config.Revision = "newer"
 	f.draftErr = errors.New("unrelated draft failure")
 	f.progressErr = nil
-	f.receipts[b.id] = engine.BatchProgress{BatchID: b.id, Account: a.identity(), Items: []engine.BatchItem{{Status: "running", AttemptID: "one"}}}
 	if _, err := a.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}

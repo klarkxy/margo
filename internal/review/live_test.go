@@ -31,10 +31,10 @@ func TestWorkerPoolSnapshotReportsBucketsAndWaiters(t *testing.T) {
 
 	lane := &poolLane{}
 	ep1, err := pool.acquire(context.Background(), slotRequest{lane: lane, home: "p/fast"})
-	if err != nil || ep1 != "p/fast" {
-		t.Fatalf("acquire 1 = %q, %v", ep1, err)
+	if err != nil || ep1.endpoint != "p/fast" || ep1.bucket != "p/fast" {
+		t.Fatalf("acquire 1 = %+v, %v", ep1, err)
 	}
-	defer pool.release(lane, ep1)
+	defer pool.releaseBucket(lane, ep1.bucket)
 
 	waitCtx, cancelWait := context.WithCancel(context.Background())
 	defer cancelWait()
@@ -155,10 +155,10 @@ func TestWorkerPoolSnapshotIncludesIdleOverflowPoolMembers(t *testing.T) {
 
 	lane := &poolLane{}
 	ep, err := pool.acquire(context.Background(), slotRequest{lane: lane, home: "p1/m1"})
-	if err != nil || ep != "p1/m1" {
-		t.Fatalf("acquire = %q, %v", ep, err)
+	if err != nil || ep.endpoint != "p1/m1" || ep.bucket != "p1/m1" {
+		t.Fatalf("acquire = %+v, %v", ep, err)
 	}
-	defer pool.release(lane, ep)
+	defer pool.releaseBucket(lane, ep.bucket)
 
 	snap := pool.Snapshot()
 	if snap.Active != 1 || snap.Limit != 16 || len(snap.Buckets) != 2 {

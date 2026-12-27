@@ -34,7 +34,7 @@ func showSampleHistory(a *App) {
 	a.drain()
 	a.navigate(PageHistory)
 	p := &a.prs.history
-	p.setAttempts(sampleAttempts(), true)
+	p.setAttempts(sampleAttempts(), true, a.snap.reviewScope())
 	p.generation, p.checked = a.snap.generation, a.snap.FetchedAt
 }
 
@@ -160,6 +160,8 @@ func TestHistoryRefreshUpdatesEarlierInFlightAttemptAndSameHeadTimeline(t *testi
 func newBrowser(t *testing.T, entries []engine.AttemptView) (*App, *runBrowserClient) {
 	t.Helper()
 	f := &runBrowserClient{fakeClient: sampleClient(), entries: entries}
+	// The pagination fixtures include unlabelled attempts for this repository.
+	f.inventory.Repos = append(f.inventory.Repos, engine.WatchRepo{Name: "acme/tool", ReadPulls: "ok"})
 	a := NewApp(f)
 	a.SetWindowVisible(true)
 	if _, err := a.Refresh(t.Context()); err != nil {
@@ -219,6 +221,49 @@ func TestHistoryPreservesEveryAttemptAndRefreshesClosedPRs(t *testing.T) {
 	settle(t, a, func() bool { return !a.isBusy("history") })
 	if p.err != nil || p.rows[0].Number != 500 {
 		t.Fatal("reconnect did not refresh history")
+	}
+}
+
+func TestHistoryFiltersBothViewsAcrossIncrementalAndFullRefresh(t *testing.T) {
+	entries := sampleAttempts()
+	entries[0].ReviewLogin, entries[3].ReviewLogin = "previous", "previous"
+	entries[2].ReviewLogin = "MARGORITA"
+	a, f := newBrowser(t, entries)
+	p := &a.prs.history
+	check := func(want ...string) {
+		t.Helper()
+		settle(t, a, func() bool { return !a.isBusy("history") })
+		var ids []string
+		for _, at := range p.matches() {
+			ids = append(ids, at.ID)
+		}
+		if p.err != nil || !p.done || p.before != "run-39" || !slices.Equal(ids, want) || len(p.rows) != 2 {
+			t.Fatalf("history=%v rows=%d tail=%q done=%t err=%v", ids, len(p.rows), p.before, p.done, p.err)
+		}
+		for _, row := range p.rows {
+			if row.View.Last.ReviewLogin == "previous" {
+				t.Fatal("foreign attempt displaced visible PR history")
+			}
+		}
+		for _, at := range p.journal {
+			if at.ID == "run-42" || at.ID == "run-39" {
+				if at.PR != "" || at.Model != "" || at.Error != "" || at.Usage != nil {
+					t.Fatal("foreign attempt was cached beyond its cursor")
+				}
+			}
+		}
+	}
+	a.loadHistory(false)
+	check("run-41", "run-40")
+	next := entries[2]
+	next.ID = "run-43"
+	f.entries = append([]engine.AttemptView{next}, entries...)
+	a.fetchHistory(false, true)
+	check("run-43", "run-41", "run-40")
+	a.loadHistory(false)
+	check("run-43", "run-41", "run-40")
+	if entries[0].Error == "" || entries[3].PR == "" {
+		t.Fatal("modified the journal returned by the service")
 	}
 }
 

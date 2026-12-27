@@ -608,17 +608,18 @@ func NewServer(b Backend) *Handler {
 
 	requestReview := func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Target    *engine.ReviewTarget `json:"target"`
-			PR        string               `json:"pr"`
-			Model     string               `json:"model"`
-			Effort    string               `json:"effort"`
-			Plan      string               `json:"plan"`
-			Timeout   string               `json:"timeout"`
-			Full      bool                 `json:"full"`
-			Fresh     bool                 `json:"fresh"`
-			Intensity string               `json:"intensity"`
-			FSBackend string               `json:"fs_backend"`
-			Via       string               `json:"via"`
+			Target         *engine.ReviewTarget `json:"target"`
+			PR             string               `json:"pr"`
+			Model          string               `json:"model"`
+			Effort         string               `json:"effort"`
+			Plan           string               `json:"plan"`
+			Timeout        string               `json:"timeout"`
+			Full           bool                 `json:"full"`
+			Fresh          bool                 `json:"fresh"`
+			Intensity      string               `json:"intensity"`
+			FSBackend      string               `json:"fs_backend"`
+			Via            string               `json:"via"`
+			FollowAutoPost bool                 `json:"follow_auto_post"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -685,7 +686,7 @@ func NewServer(b Backend) *Handler {
 				}
 			}
 		}
-		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, FSBackend: body.FSBackend}
+		params := state.ReviewParams{FollowAutoPost: body.FollowAutoPost, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, FSBackend: body.FSBackend}
 		switch r.URL.Path {
 		case retryReviewPath:
 			via = "tray"
@@ -846,6 +847,7 @@ func NewServer(b Backend) *Handler {
 				if !ok {
 					continue
 				}
+				summaries[i].ReviewLogin = a.ReviewLogin
 				summaries[i].Trigger = string(a.Trigger)
 				if a.Publish != nil {
 					summaries[i].PublishStatus = a.Publish.Status
@@ -984,6 +986,7 @@ func NewServer(b Backend) *Handler {
 		}
 		draftID := r.PathValue("id")
 		d := deps(config)
+		ctx := r.Context()
 		if body.ExpectedLogin != "" || body.ExpectedHead != "" || body.ExpectedReview != "" {
 			// Bind the confirmation to this exact client, even if a new default
 			// GitHub account is selected between the preview and the click.
@@ -991,12 +994,13 @@ func NewServer(b Backend) *Handler {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "incomplete publication identity"})
 				return
 			}
-			if !checkPublicationLogin(w, r.Context(), d.GitHub, body.ExpectedLogin) {
+			var ok bool
+			if ctx, ok = checkPublicationLogin(w, ctx, d.GitHub, body.ExpectedLogin); !ok {
 				return
 			}
 			d.ReviewGuard = reviewGuard(body.ExpectedHead, body.ExpectedReview)
 		}
-		result, err := runner.Post(r.Context(), d, draftID, body.Drop, func(store.Draft, string) bool { return true })
+		result, err := runner.Post(ctx, d, draftID, body.Drop, func(store.Draft, string) bool { return true })
 		if draft, derr := book.LoadDraft(draftID); derr == nil {
 			docChanged(draft)
 		}
@@ -1033,10 +1037,14 @@ func NewServer(b Backend) *Handler {
 		}
 		draftID := r.PathValue("id")
 		d := deps(config)
-		if body.ExpectedLogin != nil && !checkPublicationLogin(w, r.Context(), d.GitHub, *body.ExpectedLogin) {
-			return
+		ctx := r.Context()
+		if body.ExpectedLogin != nil {
+			var ok bool
+			if ctx, ok = checkPublicationLogin(w, ctx, d.GitHub, *body.ExpectedLogin); !ok {
+				return
+			}
 		}
-		result, err := runner.Reconcile(r.Context(), d, draftID, body.IntentID)
+		result, err := runner.Reconcile(ctx, d, draftID, body.IntentID)
 		if draft, derr := book.LoadDraft(draftID); derr == nil {
 			docChanged(draft)
 		}

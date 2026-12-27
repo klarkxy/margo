@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 	"strings"
 
@@ -155,22 +154,18 @@ func needsCommentRepair(record store.PostRecord, comments []gh.ReviewComment) bo
 }
 
 func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft) (intentReviews, error) {
+	viewer, err := verifiedReviewViewer(ctx, client)
+	if err != nil {
+		return intentReviews{}, err
+	}
+	return findIntentReviewsAs(ctx, client, draft, viewer)
+}
+
+func findIntentReviewsAs(ctx context.Context, client *gh.Client, draft store.Draft, viewer reviewViewer) (intentReviews, error) {
 	intent := draft.PublishIntent
 	reviews, err := client.ListReviews(ctx, draft.Owner, draft.Repo, draft.Number)
 	if err != nil {
 		return intentReviews{}, err
-	}
-	login, err := client.VerifyIdentity(ctx)
-	checkViewer := false
-	if err != nil {
-		var apiErr *gh.APIError
-		if client.User != "" || !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden || apiErr.RateLimited {
-			return intentReviews{}, err
-		}
-		checkViewer = true
-	}
-	if login == "" && !checkViewer {
-		return intentReviews{}, errors.New("could not determine the authenticated GitHub review author")
 	}
 	primaryMarker := publishMarker(intent.ID)
 	partMarker := publishPartMarker(intent.ID)
@@ -195,16 +190,13 @@ func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft
 			continue
 		}
 		pending := review.ID > 0 && review.State == "PENDING" && review.SubmittedAt.IsZero() && (matchesCommit || pendingWithoutCommit)
-		eligible := intent.Rejected422 || intent.RateLimited || (review.ID > 0 && submitted && matchesCommit) || (pending && (!checkViewer || review.NodeID != ""))
-		authored := strings.EqualFold(review.User.Login, login)
-		if checkViewer {
-			if !eligible && review.NodeID == "" {
-				continue
-			}
-			authored, err = client.ReviewAuthoredByViewer(ctx, review.NodeID)
-			if err != nil {
-				return intentReviews{}, err
-			}
+		eligible := intent.Rejected422 || intent.RateLimited || (review.ID > 0 && submitted && matchesCommit) || (pending && (!viewer.installation || review.NodeID != ""))
+		if viewer.installation && !eligible && review.NodeID == "" {
+			continue
+		}
+		authored, err := viewer.authored(ctx, client, review)
+		if err != nil {
+			return intentReviews{}, err
 		}
 		if !authored {
 			foreignMarker = &review

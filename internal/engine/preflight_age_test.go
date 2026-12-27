@@ -49,6 +49,9 @@ func TestPreflightResponseAge(t *testing.T) {
 			defer srv.Close()
 			client := &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}
 			h.engine.executor = RunnerExecutor{GitHub: client, Book: h.book}
+			// A canceled Git subprocess can outlive the fake executor's 100ms
+			// grace. Drain its worktree cleanup before restoring the user dirs.
+			h.engine.shutdownGrace = 5 * time.Second
 			h.start()
 			defer h.stop()
 			defer unblock()
@@ -79,14 +82,17 @@ func TestPreflightResponseAge(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			deadline := time.Now().Add(20 * time.Second)
-			for len(h.engine.Attempts("", 2)) == 0 {
-				if time.Now().After(deadline) {
-					t.Fatal("no review started")
+			// Use the existing start window for the whole attempt. The PR age
+			// is checked before Git prepares and removes the local worktree.
+			var v AttemptView
+			waitUntil(t, 20*time.Second, "preflight attempt to finish its size check", func() bool {
+				attempts := h.engine.Attempts("", 2)
+				if len(attempts) == 0 {
+					return false
 				}
-				time.Sleep(time.Millisecond)
-			}
-			v := h.waitFinish(h.engine.Attempts("", 2)[0].ID)
+				v = attempts[0]
+				return v.Outcome != ""
+			})
 			if v.ErrorClass != policy.ErrClassTooLarge {
 				t.Fatalf("expected size check, got %+v", v)
 			}

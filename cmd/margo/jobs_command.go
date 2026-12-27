@@ -282,6 +282,7 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 		var params state.ReviewParams
 		if attempt.Params != nil {
 			params = *attempt.Params
+			params.FollowAutoPost = false
 		}
 		params.Fresh = freshFlag != nil && *freshFlag
 		receipt, err := client.RetryAttempt(ctx, attempt, params)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"iter"
 	"strings"
 )
@@ -123,6 +124,7 @@ type responseCalls map[int]*responseCall
 type responseCall struct {
 	itemID, callID, name string
 	pending              strings.Builder
+	fragments            maphash.Hash // Compare final arguments without retaining a second copy.
 	closed               map[string]bool
 	awaitingSnapshot     bool
 }
@@ -189,7 +191,7 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 	case EventToolCallArgsDelta:
 		if c.callID == "" {
 			c.pending.WriteString(args)
-			return true
+			return args == "" || yield(Event{Kind: eventBufferedOutput}, nil)
 		}
 	case EventToolCallEnd:
 		if c.callID == "" || callID != "" && callID != c.callID {
@@ -198,9 +200,18 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 		if c.closed == nil {
 			c.closed = make(map[string]bool)
 		}
+		// The end event still replaces the consumer's arguments. Only a
+		// different snapshot extends the idle window.
+		if args != "" && c.fragments.Sum64() != maphash.String(c.fragments.Seed(), args) && !yield(Event{Kind: eventBufferedOutput}, nil) {
+			return false
+		}
+		c.fragments.Reset()
 		c.closed[c.itemID] = true
 		c.awaitingSnapshot = false
 		c.callID, c.name, c.itemID = "", "", ""
+	}
+	if kind == EventToolCallArgsDelta {
+		c.fragments.WriteString(args)
 	}
 	return yield(Event{Kind: kind, ToolCall: &ToolCallDelta{Index: index, ID: itemID, Args: args}}, nil)
 }
@@ -292,7 +303,11 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			return yield(Event{Kind: EventTextDelta, Text: ev.Delta}, nil)
 		case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 			r := &ReasoningBlock{Index: ev.OutputIndex, Protocol: ProtocolOpenAIResponses, TextDelta: ev.Delta}
-			return yield(Event{Kind: EventReasoningDelta, Text: ev.Delta, Reasoning: r}, nil)
+			kind := EventReasoningDelta
+			if ev.Type == "response.reasoning_summary_text.delta" {
+				kind = eventReasoningSummaryDelta
+			}
+			return yield(Event{Kind: kind, Text: ev.Delta, Reasoning: r}, nil)
 		case "response.output_item.added", "response.output_item.done":
 			var item struct {
 				ID                string `json:"id"`

@@ -150,6 +150,18 @@ For each agent, `metrics.json` records `prompt_reuse` for completed model turns 
 
 Planner and direction tasks can refer to change hints and matching checklists already present in the inherited survey. Different or missing instructions are included in full.
 
+## Review scope and planning
+
+Margo counts added and deleted lines together. It excludes files over 3,000 changed lines. When the remaining changes exceed 20,000 lines, it prioritizes implementation code over tests, documentation, data and bulk removals. A deletion in a surviving implementation file keeps its priority unless it removes more than 400 lines and adds at most one line per ten removed. These limits apply to manual and automatic reviews. The separate `max_lines` setting controls automatic screening.
+
+After a rebase, a new or changed size exclusion prevents Margo from skipping the review as unchanged. An identical excluded patch alone does not trigger a review. On either a regular push or a rebase, Margo runs a full review if a file that the last published review excluded for size now fits. An incremental review can cover a small edit while the full PR patch still exceeds the limit. Margo tracks the pending patch across published drafts, Git renames and temporary exclusions such as a generated-file label. The next eligible review includes the entire patch. If an older draft lacks reliable coverage information, Margo reviews the full PR to establish coverage. Incremental reviews resume after that review is published.
+
+If the survey ends with an empty **Open questions** section or appears cut off, Margo allows one tool-free correction within the remaining turn and context limits. The last such heading must have content. An explicit `N/A` is valid. The correction reserves space for the provider’s actual output limit, including any required reasoning budget. When the prompt cache depends on reasoning effort, stream retries during correction keep that effort. If the correction cannot fit or the result is still incomplete, the review returns a retryable error before planning.
+
+The planner normally uses `medium` reasoning effort, subject to explicit overrides and model-specific cache rules. It lists directions before the assessment and aims for 1–2, 2–4, 4–8 or 6–10 directions for small, medium, large or extra-large changes, respectively. The intensity setting caps these targets. Each direction should cover one risk with up to three focused questions.
+
+Above 1,200 changed lines or 25 reviewed files, the plan must contain at least two distinct directions. Blank or repeated work does not count. An explicit `files` list takes priority over paths mentioned in the questions when at least one entry resolves. A unique filename, a rename alias and the full path to the same file identify one scope. Margo replans if a saved plan would need to drop or renumber directions. Only small and medium changes can fall back to a single **Full Change Review** after an invalid planner response. Cancellation, timeouts and provider errors never trigger this fallback.
+
 ## Inline Recheck Commands and Requirement Discussions
 
 When `margo serve` publishes inline findings on a monitored open PR, authorized participants can ask Margo to verify a single finding on the current commit without pushing an empty commit. Reply in Margo's original inline thread with `/margo recheck` on its own line, optionally followed by counter-evidence or a code pointer on the next line:
@@ -164,6 +176,14 @@ Callers already acquire s.mu.Lock() before calling writeLocked.
 - **Polling, budgets, and disabling**: Reply discovery polls only monitored repositories with active local Margo threads every 5 minutes via repository-level incremental listing (`GET /repos/{owner}/{repo}/pulls/comments` with conditional `ETag` reuse on empty windows) on a low-priority read queue that yields to normal review reads and stops when paused. Ordinary replies incur zero model calls. Explicit `/margo recheck` requests run only the targeted `Recheck` stage (not Survey, Planner, or full Reviewers), merge short-window triggers in the same thread, ignore edits to already-handled commands, and share automatic watch concurrency, hourly/daily review limits (`watch.limits.per_hour`, `watch.limits.per_day`), and daily token budgets (`watch.limits.tokens_per_day`, `repos[].tokens_per_day`). Set `{"watch":{"followup":false}}` in `config.json` (inspect with `margo config explain`) to disable follow-up polling and command execution while keeping normal push reviews and local history intact.
 - **Publishing behavior**: Targeted rechecks update only the requested finding (`rebutted`, `resolved`, `open`, or `unclear` with current code/test evidence), leaving other open blockers and the whole-PR review baseline intact. Replies follow the effective auto-post policy (matching `routes[].auto_post`, then `repos[].auto_post`, then global `watch.auto_post`), current publishing identity, and review language, and re-verify PR state, `HEAD`, identity, authorization, and thread status before running and before posting. When auto-post is disabled or the thread is already resolved, Margo keeps the pending reply draft locally (`margo drafts preview`, `margo post`, `margo discard`) and never closes or reopens GitHub threads automatically. Publish intents and markers reconcile after timeouts or restarts so each request produces at most one reply.
 - **Requirement context**: PR reviews merge formal GitHub closing-issue links with same-repository description references into a bounded requirement catalog and expose a read-only `read_discussion` tool for paging through authorized linked issues and current PR comments on demand.
+
+## Review deadlines and retries
+
+The service limits each job to `watch.job_timeout` (45 minutes by default). Unless a flag, route, repository or global setting supplies `timeout`, the active review budget uses 80% of the time left after preparation. An explicit `0s` disables this inner timer. The job deadline still applies while waiting for workers.
+
+The output idle timer (`idle_timeout`, normally two minutes) advances on text, reasoning and tool output. Heartbeats and usage updates cannot keep a stalled stream alive. A model turn has eight minutes in total, including replays and backoff. After two failed requests that together take at least one idle interval, the agent stops replaying that turn on the current endpoint.
+
+Automatic attempts for one PR head share a wall-clock allowance of 1.5 times the job timeout. Only failed, timed-out and interrupted attempts count. A planned service handoff preserves the retry count and remaining time allowance. Tokens already used still count. A new manual request gets its own allowance. Failures lasting at least 30 minutes raise the usual retry delay to at least one sixth of that duration, capped at 15 minutes. Repeated HTTP 401 responses cool down the endpoint for 2, 4, 8 and then 16 minutes. A successful request clears the streak.
 
 ## CLI examples
 
@@ -193,6 +213,8 @@ margo jobs <request-id> --json
 margo jobs wait <request-id> --timeout 2h --json
 margo jobs retry <attempt-id>
 ```
+
+A new `margo pr --queue` request keeps manual priority and follows the current auto-post rules for watched PRs. To keep the result local, use `--queue --draft-only`. Foreground reviews, manual retries, existing requests and previously saved drafts do not opt in. A newer CLI and service are both required.
 
 `pr --queue --json` and `jobs retry --json` return a `request_id` even when `attempt_id` is still empty. Pass it to `jobs` to check the queue or to `jobs wait` to follow automatic retries. A repeated submission with the same options can reuse a pending request. Ctrl-C stops waiting for a reused request without canceling it. With an older service, the CLI can only follow an explicitly returned attempt ID.
 

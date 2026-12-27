@@ -58,7 +58,9 @@ func (e *Engine) TakeOverDraft(ctx context.Context, id, head, login string) erro
 		if !ok || !strings.EqualFold(pending.head, head) || !strings.EqualFold(pending.account, login) {
 			return changed
 		}
-		pub := state.Publication{Status: "skipped", Reason: ReasonManualTakeover}
+		// Legacy attempts may carry their only owner in the deferred event.
+		// Keep that verified account when the withdrawal replaces the event.
+		pub := state.Publication{Status: "skipped", Reason: ReasonManualTakeover, Account: pending.account}
 		ev := state.AttemptEvent{Ev: state.EvPublished, ID: attemptID, At: e.clock.Now(), DraftID: id, Publish: &pub}
 		if err := e.book.RecordDraftTakeover(pending.key, head, ev); err != nil {
 			if errors.Is(err, store.ErrDraftBusy) {

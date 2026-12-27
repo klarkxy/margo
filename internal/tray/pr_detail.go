@@ -48,6 +48,7 @@ func (a *App) loadTimeline(d *prDetails, key state.PRKey, before string) {
 		d.loading = false
 		d.timelineErr = err
 		if err == nil {
+			page = a.snap.reviewScope().timeline(key.FullName(), page)
 			if before == "" {
 				d.timeline = page
 			} else {
@@ -75,7 +76,7 @@ func (a *App) loadDraft(d *prDetails) {
 			return
 		}
 		d.fetching = false
-		if err == nil && (draft.ID != id || prKey(draft.Owner+"/"+draft.Repo, draft.Number) != d.key) {
+		if err == nil && (draft.Reply != nil || draft.ID != id || prKey(draft.Owner+"/"+draft.Repo, draft.Number) != d.key) {
 			err = fmt.Errorf("%s", a.T("pr.changed"))
 		}
 		d.draftErr = err
@@ -113,8 +114,8 @@ func (a *App) details(it PRItem) *prDetails {
 		sig += fmt.Sprint(it.Draft.Status, it.Draft.Posting, it.Draft.PublishIntentID, it.Draft.RetryDrops,
 			it.Draft.HeadSHA, it.Draft.PublishStatus, it.Draft.PendingRecheckCount, it.Draft.Incomplete, it.Draft.CoverageStatus, it.View.AttemptsRevision,
 			it.Draft.PostedPartial, a.snap.Config.Revision)
-	} else if it.View.Last != nil && it.View.Last.Head == it.View.Head && !isReplyDraft(it.View.Last.DraftID) && it.Kind == kindDone {
-		id = it.View.Last.DraftID
+	} else if last := it.View.Last; last != nil && last.Head == it.View.Head && api.IsReviewDraft(last.DraftID, last.DraftKind) && it.Kind == kindDone {
+		id = last.DraftID
 	}
 	if cur := it.View.Current; cur != nil {
 		sig += cur.NextAt.String()
@@ -441,7 +442,7 @@ func (a *App) attemptRow(c *ui.Context, d *prDetails, at *engine.AttemptView) {
 						a.toastErr(a.OpenPath(at.LogDir))
 					}
 				}
-				if at.DraftID != "" && at.DraftID != d.draftID && !isReplyDraft(at.DraftID) {
+				if at.DraftID != d.draftID && api.IsReviewDraft(at.DraftID, at.DraftKind) {
 					if ui.Button(c, a.T("pr.older")).Clicked() {
 						a.openHistorical(at.DraftID, d.key)
 					}

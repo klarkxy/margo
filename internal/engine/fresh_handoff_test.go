@@ -14,6 +14,7 @@ import (
 // has saved work of its own. Only the latter checkpoints may be reused.
 func TestFreshHandoffBeforeAndAfterCheckpoint(t *testing.T) {
 	h := newHarness(t)
+	h.cfg.Watch.JobTimeout = "8m"
 	dir, checkpoints := t.TempDir(), review.NewCheckpointStore(t.TempDir())
 	newReview := func() *handoffReview {
 		return &handoffReview{dir: dir, checkpoints: checkpoints, started: make(chan Attempt, 2), direction: make(chan struct{})}
@@ -58,12 +59,20 @@ func TestFreshHandoffBeforeAndAfterCheckpoint(t *testing.T) {
 		if a.RequestID != request.ID || a.Retry != 0 || a.Params.Fresh != wantFresh {
 			t.Errorf("setup attempt %s: request=%s retry=%d fresh=%t, want fresh=%t", a.ID, a.RequestID, a.Retry, a.Params.Fresh, wantFresh)
 		}
+		if wantFresh {
+			// Two intentional transfers before the first save must not
+			// exhaust the fresh request's failed-attempt allowance.
+			h.advance(6 * time.Minute)
+		}
 		if err := h.engine.BeginHandoff(h.ctx); err != nil {
 			t.Fatal(err)
 		}
 		h.exec.waitCanceled(t, a.ID)
 		h.exec.finish(a.ID, ExecResult{Err: context.Canceled})
 		h.stop()
+		if pending := h.book.Request(key); pending == nil || pending.ID != request.ID {
+			t.Fatalf("handoff consumed the manual request: %+v", pending)
+		}
 	}
 	interruptSetup(h, true)
 	second := reopenHandoff(t, h)

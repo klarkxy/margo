@@ -2,18 +2,30 @@ package review
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/klarkxy/margo/internal/store"
 )
+
+// Queue fixtures name their slots directly and use a fixed key function.
+// Reload tests exercise the real release closures from acquireWorkerSlot.
+func (p *WorkerPool) release(lane *PoolLane, endpoint string) {
+	p.mu.Lock()
+	bucket := p.bucketLocked(endpoint)
+	p.mu.Unlock()
+	p.releaseBucket(lane, bucket)
+}
 
 func acquireAsync(p *WorkerPool, ctx context.Context, req slotRequest) chan acquireResult {
 	ch := make(chan acquireResult, 1)
 	go func() {
 		ep, err := p.acquire(ctx, req)
-		ch <- acquireResult{endpoint: ep, err: err}
+		ch <- acquireResult{endpoint: ep.endpoint, err: err}
 	}()
 	return ch
 }
@@ -166,6 +178,104 @@ func TestWorkerPoolOverflowTakesOnlyIdleCapacity(t *testing.T) {
 	mustWait(t, noSpill)
 }
 
+type cancelAfterGrant struct {
+	context.Context
+	onWait func()
+}
+
+func (c cancelAfterGrant) Done() <-chan struct{} {
+	c.onWait()
+	return c.Context.Done()
+}
+
+func TestWorkerPoolReleaseAfterProviderReload(t *testing.T) {
+	const model = "vendor/model"
+	for _, mode := range []string{"worker", "overflow", "extra", "canceled", "budget"} {
+		t.Run(mode, func(t *testing.T) {
+			p := NewWorkerPool(3)
+			configure := func(providers ...store.ProviderConfig) {
+				cfg := store.Config{Providers: providers}
+				p.SetPolicy(3, func(ep string) string { return store.CanonicalModelEndpoint(cfg, ep) }, func(string) int { return 1 })
+			}
+			old := store.ProviderConfig{BaseURL: "https://old.invalid"}
+			configure(old)
+			reload := func() { configure(old, store.ProviderConfig{Name: "vendor", BaseURL: "https://new.invalid"}) }
+			lane := &PoolLane{}
+			req := slotRequest{lane: lane, home: model}
+			if mode == "budget" {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				b := newTimeBudget(t.Context(), time.Minute, cancel)
+				defer b.close()
+				calls := 0
+				b.reserveJobTime(func() time.Duration {
+					calls++
+					if calls == 1 {
+						return time.Minute
+					}
+					// The grant was made but the service window closed
+					// before the worker could start.
+					reload()
+					return 0
+				})
+				_, _, err := acquireWorkerSlot(context.WithValue(ctx, budgetKey{}, b), p, req)
+				if !errors.Is(err, ErrReviewTimeout) || p.InUse() != 0 || lane.active != 0 {
+					t.Fatalf("late grant leaked: err=%v pool=%+v", err, p.Snapshot())
+				}
+				return
+			}
+			if mode == "canceled" {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				// The wait select evaluates Done after the immediate grant.
+				ctx = cancelAfterGrant{ctx, sync.OnceFunc(func() { reload(); cancel() })}
+				_, _, err := acquireWorkerSlot(ctx, p, req)
+				if err != context.Canceled || p.InUse() != 0 || lane.active != 0 {
+					t.Fatalf("canceled grant leaked: err=%v pool=%+v", err, p.Snapshot())
+				}
+				return
+			}
+			var release func()
+			if mode == "extra" {
+				release = p.TryAcquire(model)
+			} else {
+				var hold func()
+				if mode == "overflow" {
+					req.home, req.overflow = "home", []string{model}
+					hold = p.TryAcquire("home")
+					if hold == nil {
+						t.Fatal("could not occupy home")
+					}
+				}
+				ep, done, err := acquireWorkerSlot(t.Context(), p, req)
+				if err != nil || ep != model {
+					t.Fatalf("lost original selection: %q %v", ep, err)
+				}
+				if hold != nil {
+					hold()
+				}
+				release = done
+			}
+			if release == nil || p.InUseFor("//"+model) != 1 {
+				t.Fatal("old bucket was not charged")
+			}
+			reload()
+			next := p.TryAcquire(model)
+			if next == nil {
+				t.Fatal("new provider unexpectedly blocked")
+			}
+			release()
+			if p.InUseFor("//"+model) != 0 || p.InUseFor(model) != 1 || lane.active != 0 {
+				t.Fatalf("released the wrong grant: %+v", p.Snapshot())
+			}
+			next()
+			if p.InUse() != 0 {
+				t.Fatalf("leaked capacity: %+v", p.Snapshot())
+			}
+		})
+	}
+}
+
 func TestWorkerPoolRaisingLimitWakesWaiters(t *testing.T) {
 	p := NewWorkerPool(1)
 	ctx := context.Background()
@@ -220,7 +330,7 @@ func TestWorkerPoolNoSlotLeakUnderCancel(t *testing.T) {
 				return
 			}
 			time.Sleep(time.Millisecond)
-			p.release(lane, ep)
+			p.releaseBucket(lane, ep.bucket)
 		}(i)
 	}
 	wg.Wait()

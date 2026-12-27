@@ -231,8 +231,17 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		if pr == nil || pr.publishing {
 			continue
 		}
-		// Remote facts come first, so a confirmed closure is recorded as such
-		// instead of being masked by the stale-draft cleanup it triggers.
+		// A submitted review predates any new head or closure. Only
+		// reconciliation may settle its remaining effects.
+		draft, err := e.book.LoadDraft(d.draftID)
+		if err == nil && draft.Posted != nil {
+			if draft.PublishIntent == nil {
+				e.recordPostedDeferred(pr, id, d.draftID, *draft.Posted)
+			}
+			continue
+		}
+		// For an unsent draft, report a confirmed closure before the
+		// stale-draft cleanup it triggers.
 		if pr.obs != nil {
 			if pr.obs.State == "closed" {
 				e.abandonDeferred(pr, id, d, string(policy.ReasonClosed))
@@ -262,20 +271,11 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		// Local facts need no observation: a manually handled draft or a
 		// disabled auto-post switch must end the deferral even while paused or
 		// before the first poll, or the draft could be published later.
-		draft, err := e.book.LoadDraft(d.draftID)
 		switch {
 		case err != nil:
 			e.abandonDeferred(pr, id, d, ReasonDraftUnavailable)
 			continue
-		case draft.Posted != nil:
-			// A receipt is final: record it instead of letting a later retry
-			// read the non-open draft as manually handled.
-			e.recordPostedDeferred(pr, id, d.draftID, *draft.Posted)
-			continue
 		case draft.PublishIntent != nil:
-			// A crash-recovery reconciliation or a manual publish owns this
-			// draft. Neither its receipt nor a failed intent may be decided
-			// here.
 			continue
 		case draft.Status != store.DraftOpen:
 			e.abandonDeferred(pr, id, d, ReasonDraftHandled)
@@ -392,6 +392,15 @@ func (e *Engine) markObsoleteDraftStale(draftID, reason string) {
 	}
 }
 
+// Queue priority, quota and retry accounting remain manual. Only delivery
+// uses watch eligibility, and only for requests with a persisted opt-in.
+func publicationTrigger(trigger policy.Trigger, params *state.ReviewParams) policy.Trigger {
+	if trigger == policy.TriggerManual && params != nil && params.FollowAutoPost {
+		return policy.TriggerWatch
+	}
+	return trigger
+}
+
 // restoreDeferredPublications rebuilds the pending set from the attempt event
 // stream so a restart resumes deferred auto-posts.
 func (e *Engine) restoreDeferredPublications() {
@@ -399,7 +408,11 @@ func (e *Engine) restoreDeferredPublications() {
 	for _, id := range e.order {
 		view := e.attempts[id]
 		if view == nil || view.Publish == nil || view.Publish.Status != PublicationDeferred ||
-			view.DraftID == "" || (view.Trigger != policy.TriggerWatch && view.Trigger != policy.TriggerBatchRetry && view.Trigger != triggerRecheck) {
+			view.DraftID == "" {
+			continue
+		}
+		delivery := publicationTrigger(view.Trigger, view.Params)
+		if delivery != policy.TriggerWatch && delivery != policy.TriggerBatchRetry && delivery != triggerRecheck {
 			continue
 		}
 		key, err := state.ParsePRKey(view.PR)
@@ -415,7 +428,7 @@ func (e *Engine) restoreDeferredPublications() {
 			account = e.publishAccount()
 		}
 		e.deferredDrafts()[id] = deferredPublication{
-			key: key, draftID: view.DraftID, head: view.Head, trigger: view.Trigger, account: account,
+			key: key, draftID: view.DraftID, head: view.Head, trigger: delivery, account: account,
 		}
 	}
 }

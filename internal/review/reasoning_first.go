@@ -90,14 +90,14 @@ const reasoningFirstFindingsFormat = `{
 }`
 
 const defaultPlanJSONBlock = "```json\n" + `{
+  "directions": [
+    { "name": "short name", "focus": "what this reviewer looks at, and why", "questions": ["a question this reviewer must answer"] }
+  ],
   "assessment": {
     "verdict": "approved | needs-decision | changes-requested",
     "summary": "...",
     "direction": "..."
-  },
-  "directions": [
-    { "name": "short name", "focus": "what this reviewer looks at, and why", "questions": ["a question this reviewer must answer"] }
-  ]
+  }
 }` + "\n```"
 
 const reasoningFirstPlanJSONBlock = "```json\n" + `{
@@ -133,34 +133,11 @@ func directionsSchemaFor(reasoningFirst bool) json.RawMessage {
 }
 
 func directionsSchemaForMax(reasoningFirst bool, maxDirs int) json.RawMessage {
-	if maxDirs <= 0 {
-		maxDirs = maxDirections
+	assessment := assessmentPropertyJSON
+	if reasoningFirst {
+		assessment = reasoningFirstAssessmentPropertyJSON
 	}
-	if !reasoningFirst {
-		return directionsSchemaWithMax(maxDirs)
-	}
-	return json.RawMessage(fmt.Sprintf(`{
-  "type": "object",
-  "required": ["directions"],
-  "properties": {
-    "directions": {
-      "type": "array",
-      "minItems": 1,
-      "maxItems": %d,
-      "items": {
-        "type": "object",
-        "required": ["name", "focus", "questions"],
-        "properties": {
-          "name": { "type": "string" },
-          "focus": { "type": "string" },
-          "questions": { "type": "array", "items": { "type": "string" } },
-          "files": { "type": "array", "items": { "type": "string" } }
-        }
-      }
-    },
-    "assessment": %s
-  }
-}`, maxDirs, reasoningFirstAssessmentPropertyJSON))
+	return planSchema(maxDirs, assessment)
 }
 
 func rechecksSchemaFor(reasoningFirst bool) json.RawMessage {
@@ -212,6 +189,7 @@ func directionTaskWithBudget(directions []Direction, index int, language, checkl
 		"DIRECTION_COUNT":     fmt.Sprint(len(directions)),
 		"DIRECTION_NAME":      d.Name,
 		"DIRECTION_FOCUS":     d.Focus,
+		"DIRECTION_FILES":     directionFiles(d),
 		"DIRECTION_QUESTIONS": directionQuestions(d),
 		"OTHER_DIRECTIONS":    otherDirections(directions, index),
 		"CHECKLISTS_SECTION":  checklistsSection,

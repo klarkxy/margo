@@ -84,7 +84,11 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 			s.mu.Unlock()
 			_, _ = w.Write([]byte("[]"))
 		case r.Method == http.MethodGet && r.URL.Path == "/user":
-			_ = json.NewEncoder(w).Encode(map[string]string{"login": "Margo"})
+			viewer := gh.Identity{Login: "Margo", ID: 77}
+			if r.Header.Get("Authorization") == "Bearer other-account" {
+				viewer.ID = 88
+			}
+			_ = json.NewEncoder(w).Encode(viewer)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
 			s.mu.Lock()
 			head := s.headSHA
@@ -180,6 +184,7 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":           id,
+				"user":         gh.Identity{Login: "Margo", ID: 77},
 				"html_url":     fmt.Sprintf("https://github.com/o/r/pull/7#pullrequestreview-%d", id),
 				"submitted_at": submitted,
 			})
@@ -241,13 +246,17 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 				if login == "" {
 					login = "Margo"
 				}
+				author := gh.Identity{Login: login}
+				if strings.EqualFold(login, "Margo") {
+					author.ID = 77
+				}
 				item := map[string]any{
 					"id":        rev.ID,
 					"html_url":  fmt.Sprintf("https://github.com/o/r/pull/7#pullrequestreview-%d", rev.ID),
 					"body":      rev.Body,
 					"commit_id": rev.CommitID,
 					"state":     state,
-					"user":      map[string]any{"login": login},
+					"user":      author,
 				}
 				if !rev.SubmittedAt.IsZero() {
 					item["submitted_at"] = rev.SubmittedAt
@@ -529,7 +538,7 @@ func TestPostMultiBatchReconcileReadsCommentsAcrossAllReviewIDsAndPersistsQuaran
 		t.Fatalf("expected pending intent when ListReviewComments fails, got %v", err)
 	}
 	loaded, err := db.LoadDraft(draft.ID)
-	if err != nil || loaded.Posted == nil || !loaded.Posted.ReviewIDsComplete || !slices.Equal(loaded.Posted.ReviewIDs, []int64{100, 101}) {
+	if err != nil || loaded.Posted == nil || loaded.Posted.PublisherID != 77 || !loaded.Posted.ReviewIDsComplete || !slices.Equal(loaded.Posted.ReviewIDs, []int64{100, 101}) {
 		t.Fatalf("expected complete receipt with both ReviewIDs, got %#v, %v", loaded.Posted, err)
 	}
 	if len(loaded.Posted.Quarantined) != 1 || loaded.Posted.Quarantined[0] != "f055" {
@@ -912,6 +921,22 @@ func TestReconcileConfirmedPrimaryCleansOnlyItsPendingReviews(t *testing.T) {
 				if !errors.Is(err, store.ErrPublishPending) || loadErr != nil || saved.Posted == nil || saved.Posted.ReviewID != 99 ||
 					!slices.Equal(saved.Posted.PendingReviewIDs, []int64{101}) || saved.PublishIntent == nil || saved.PublishIntent.ID != intent.ID {
 					t.Fatalf("cleanup failure lost primary or retry intent: posted=%+v intent=%+v err=%v load=%v", saved.Posted, saved.PublishIntent, err, loadErr)
+				}
+				if mode == "delete failure" {
+					// A matching login on another numeric account must not
+					// authorize cleanup, even with the correct saved IDs.
+					foreign := deps
+					foreign.GitHub = &gh.Client{BaseURL: ts.server.URL, HTTP: ts.server.Client(), Token: "other-account"}
+					blocked, err := Reconcile(t.Context(), foreign, d.ID, intent.ID)
+					held, readErr := db.LoadDraft(d.ID)
+					ts.mu.Lock()
+					deletes := slices.Clone(ts.deletedReviewIDs)
+					ts.mu.Unlock()
+					if !errors.Is(err, store.ErrPublishPending) || blocked.ReviewID != 99 || blocked.Reconciled || readErr != nil ||
+						held.Posted == nil || held.Posted.PublisherID != 77 || !slices.Equal(held.Posted.PendingReviewIDs, []int64{101}) ||
+						held.PublishIntent == nil || held.PublishIntent.ID != intent.ID || !slices.Equal(deletes, wantDeletes) {
+						t.Fatalf("foreign cleanup changed receipt: result=%+v err=%v deletes=%v", blocked, err, deletes)
+					}
 				}
 				ts.mu.Lock()
 				ts.failDeleteID = 0

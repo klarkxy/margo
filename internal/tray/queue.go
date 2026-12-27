@@ -48,7 +48,7 @@ func queueFor(it PRItem) queueScope {
 // Cached rows can still be read under the stale-data banner. Only a
 // successful, matching pair of reads can establish current queue counts.
 func (s *Snapshot) workbenchCurrent() bool {
-	return s.Online && s.PRsErr == nil && !s.PRsStale && s.DraftErr == nil
+	return s.Online && !s.accountPending && s.PRsErr == nil && !s.PRsStale && s.DraftErr == nil
 }
 
 type queueStats struct {
