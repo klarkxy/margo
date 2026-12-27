@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -217,9 +218,16 @@ func TestTrendUsesAllAttemptsAndClonesCache(t *testing.T) {
 	if count != 52 || total != int64(m.Usage.Total()) || len(m.Recent) != 20 {
 		t.Fatalf("trend count %d tokens %d recent %d", count, total, len(m.Recent))
 	}
-	copy := cloneMetrics(m)
-	copy.Trend[0].Reviews = 0
-	if m.Trend[0].Reviews != 24 {
+	cached, err := newMetricsResponse(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Trend[0].Reviews = 0
+	var restored Metrics
+	if err := json.Unmarshal(cached.body, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if len(restored.Trend) == 0 || restored.Trend[0].Reviews != 24 {
 		t.Fatal("cache aliases trend")
 	}
 	attempts[0].FinishedAt = base.AddDate(-3, 0, 0)

@@ -303,6 +303,78 @@ func TestMetricsEndpointWindowParityAndOutOfOrderCompletion(t *testing.T) {
 	}
 }
 
+func TestMetricsAllETagTracksResponse(t *testing.T) {
+	f := newAPIFixture(t)
+	f.harness.Barrier()
+	h := f.handler()
+	get := func(tag string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://"+f.addr+"/api/metrics?range=all", nil)
+		req.Header.Set("Authorization", "Bearer "+f.token)
+		if tag != "" {
+			req.Header.Set("If-None-Match", tag)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want || (want == http.StatusNotModified && w.Body.Len() != 0) {
+			t.Fatalf("GET metrics with tag %q: status %d, want %d, body %s", tag, w.Code, want, w.Body)
+		}
+		return w
+	}
+
+	first := get("", http.StatusOK)
+	tag := first.Header().Get("ETag")
+	if tag == "" {
+		t.Fatal("missing initial ETag")
+	}
+	// A discovery snapshot can advance between reads without changing metrics.
+	before := f.harness.Engine.Snapshot().Version
+	f.harness.ReleasePoll()
+	if f.harness.Engine.Snapshot().Version <= before {
+		t.Fatal("empty poll did not advance the snapshot")
+	}
+	for _, read := range []string{"after poll", "cache hit"} {
+		w := get("", http.StatusOK)
+		if !bytes.Equal(w.Body.Bytes(), first.Body.Bytes()) {
+			t.Fatalf("%s changed the response: got %s, want %s", read, w.Body, first.Body)
+		}
+		if got := w.Header().Get("ETag"); got != tag {
+			t.Errorf("%s ETag = %q, want %q for identical bytes", read, got, tag)
+		}
+	}
+	get(tag, http.StatusNotModified)
+
+	// Doctor results can change independently of the engine snapshot.
+	if err := store.SaveDoctorState(store.DoctorState{Results: []store.DoctorResult{{Model: "m", ToolsOK: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	changed := get(tag, http.StatusOK)
+	next := changed.Header().Get("ETag")
+	var m Metrics
+	if err := json.Unmarshal(changed.Body.Bytes(), &m); err != nil {
+		t.Fatal(err)
+	}
+	if next == "" || next == tag || len(m.Doctor) != 1 || !m.Doctor[0].ToolsOK {
+		t.Fatalf("doctor update: ETag %q, body %s", next, changed.Body)
+	}
+	get(next, http.StatusNotModified)
+
+	// An actual completion must invalidate the old response with doctor unchanged.
+	if _, err := f.harness.Engine.Request(t.Context(), state.NewPRKey("o", "r", 1), state.ReviewParams{}, "cli"); err != nil {
+		t.Fatal(err)
+	}
+	a := f.harness.AwaitStarted()
+	f.harness.FinishAndWait(a.ID, engine.ExecResult{Usage: &state.Usage{Output: 17}})
+	done := get(next, http.StatusOK)
+	var updated Metrics
+	if err := json.Unmarshal(done.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if got := done.Header().Get("ETag"); got == "" || got == next || updated.DoneJobs != 1 || updated.Usage.Output != 17 {
+		t.Fatalf("completed job: ETag %q, body %s", got, done.Body)
+	}
+}
+
 func seedLargeAttemptJournal(tb testing.TB, stateDir string, total, recent int, now time.Time) {
 	tb.Helper()
 	dir := filepath.Join(stateDir, "attempts")
