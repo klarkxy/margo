@@ -39,6 +39,9 @@ type PRProber interface {
 
 var ErrStopped = errors.New("engine stopped")
 
+// ErrHandoffBusy means a writer must finish before the caller retries.
+var ErrHandoffBusy = errors.New("engine is completing a publish or reply write")
+
 type Attempt struct {
 	retryBinding       *gh.ReadBinding
 	cliRetry           bool
@@ -365,6 +368,7 @@ type Engine struct {
 	loggedOnce           map[string]string
 	recoveryFailed       bool
 	shutdown             bool
+	handoff              bool
 	shutdownGraceExpired bool
 	shutdownGraceTimer   *time.Timer
 	inFlightPubs         int

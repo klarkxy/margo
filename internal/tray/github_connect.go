@@ -68,7 +68,7 @@ func (a *App) accountAction(action, login string) {
 			}
 		} else {
 			s := *a.snap
-			if status.VerifiedLogin != a.identity() {
+			if status.VerifiedLogin != a.identity() || !strings.EqualFold(s.Auth.ActiveUser, status.ActiveUser) {
 				a.invalidateTargets()
 				a.prs.detail = nil
 				a.prs.exclusions = nil
@@ -76,6 +76,7 @@ func (a *App) accountAction(action, login string) {
 				a.prs.history = historyPage{account: status.VerifiedLogin}
 				a.prs.dialog = reviewDialog{}
 				a.prs.batch = batchView{}
+				a.prs.batchIndex = nil
 			}
 			s.Auth, s.AuthLoaded, s.AuthErr = status, true, nil
 			a.snap = &s

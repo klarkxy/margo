@@ -114,6 +114,9 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	} else {
 		attemptCtx, cancel = context.WithCancel(context.Background())
 	}
+	if attempt.Trigger == policy.TriggerManual && attempt.RequestID != "" && attempt.Params.Fresh && attempt.Retry == 0 {
+		attemptCtx = review.TrackFreshCheckpoint(attemptCtx)
+	}
 	ra := &runningAttempt{
 		target:    target,
 		lane:      lane,
@@ -209,7 +212,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	var outcome, errText string
 	var errClass policy.ErrorClass
 	var draftID string
-	if result.Err == nil {
+	// A complete review may already have retired its checkpoint before
+	// cancellation reached it. Save it through the normal shutdown path,
+	// which defers publication until the successor verifies the live PR.
+	if e.handoff && ra.cause == causeShutdown && !result.completedReview() {
+		outcome, errClass = state.OutcomeInterrupted, policy.ErrClassHandoff
+	} else if result.Err == nil {
 		switch {
 		case ra.awaitingHandoff:
 			outcome = state.OutcomeSucceeded
@@ -270,6 +278,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		ErrorClass: string(errClass), Error: errText,
 		Stage: ra.stage, Model: result.Model, ModelSource: result.ModelSource,
 		LogDir: result.LogDir, Usage: result.Usage, Perf: result.Perf,
+	}
+	if errClass == policy.ErrClassHandoff {
+		ev.FreshPending = review.FreshCheckpointPending(ra.causeCtx)
 	}
 	if ra.target != nil {
 		if userCanceled {
@@ -433,8 +444,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	e.indexFinishedAttempt(pr, view)
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
 		ID: id, Head: head, Trigger: ra.attempt.Trigger, Retry: ra.attempt.Retry,
-		RequestID: ra.attempt.RequestID,
-		Outcome:   outcome, UserCanceled: userCanceled, ErrorClass: errClass,
+		RequestID: ra.attempt.RequestID, FreshPending: ev.FreshPending,
+		Outcome: outcome, UserCanceled: userCanceled, ErrorClass: errClass,
 		StartedAt: ra.startedAt, FinishedAt: now,
 	})
 	if errClass == stoppedHeldClass {
@@ -512,6 +523,25 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	} else {
 		e.decideAndDispatch([]state.PRKey{key})
 	}
+}
+
+func (result *ExecResult) completedReview() bool {
+	if result.Err != nil {
+		return false
+	}
+	d := result.Draft
+	if d == nil {
+		return result.SkippedNoOp
+	}
+	if d.IsIncomplete() || d.Coverage.IsIncomplete() {
+		return false
+	}
+	for _, r := range d.Rechecks {
+		if r.ExecutionFailed {
+			return false
+		}
+	}
+	return true
 }
 
 // startAutoPost publishes a completed draft through the publisher. Eligibility

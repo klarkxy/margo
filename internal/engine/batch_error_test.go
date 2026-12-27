@@ -208,6 +208,23 @@ func TestBatchMissingClaimSaveFailure(t *testing.T) {
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
+	checkIndex := func(active bool) {
+		t.Helper()
+		index, err := h.engine.ActiveBatchRetries(h.ctx)
+		if err != nil || index.Account != c.Account || active && (len(index.IDs) != 1 || index.IDs[0] != c.BatchID) || !active && len(index.IDs) != 0 {
+			t.Fatalf("active=%t, index=%+v, err=%v", active, index, err)
+		}
+	}
+	checkIndex(true)
+	// Discovery must not stage or persist repairs while enumerating IDs.
+	var untouched bool
+	if err := h.engine.call(h.ctx, func() error {
+		got := h.engine.batches[c.BatchID]
+		untouched = len(got.pendingReceipts) == 0 && got.Items[0].Status == "queued" && got.Items[1].Status == "queued"
+		return nil
+	}); err != nil || !untouched {
+		t.Fatalf("discovery changed missing claims: %v", err)
+	}
 	check := func(done bool) {
 		t.Helper()
 		for _, read := range []func() (BatchProgress, error){func() (BatchProgress, error) { return h.engine.BatchRetryProgress(h.ctx, c.BatchID) }, func() (BatchProgress, error) { return h.engine.CommitBatchRetry(h.ctx, c) }} {
@@ -230,8 +247,10 @@ func TestBatchMissingClaimSaveFailure(t *testing.T) {
 		}
 	}
 	check(false)
+	checkIndex(true)
 	h.advance(batchStartInterval)
 	check(false)
+	checkIndex(true)
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -240,6 +259,7 @@ func TestBatchMissingClaimSaveFailure(t *testing.T) {
 	}
 	h.advance(batchStartInterval)
 	check(true)
+	checkIndex(false)
 	h.expectNoStart()
 	data, err := os.ReadFile(path)
 	if err != nil {
