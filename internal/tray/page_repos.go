@@ -347,7 +347,7 @@ func (s *Snapshot) hasInvitation(name, login, version string) bool {
 }
 
 func (a *App) canAcceptInvite(name, login, version string) bool {
-	if a.isBusy("github.action") || a.isBusy("invitation") || !a.schemaCompatible() || !a.snap.hasInvitation(name, login, version) {
+	if a.isBusy("invitation") || !sameLogin(a.invitationLogin(), login) || !a.snap.hasInvitation(name, login, version) {
 		return false
 	}
 	// A refresh can be waiting for the next frame while this frame handles a click.
@@ -360,7 +360,7 @@ func (a *App) canAcceptInvite(name, login, version string) bool {
 func (a *App) repoModals(c *ui.Context) {
 	p := &a.repos
 	cfg := &a.cfg.work
-	if p.invite && !a.canAcceptInvite(p.inviteRepo, p.inviteIdentity, p.inviteVersion) {
+	if p.invite && (!strings.EqualFold(p.selected, p.inviteRepo) || !a.canAcceptInvite(p.inviteRepo, p.inviteIdentity, p.inviteVersion)) {
 		p.clearInvite()
 	}
 	if p.editorRev != a.cfg.revision {
@@ -403,13 +403,18 @@ func (a *App) repoModals(c *ui.Context) {
 		cfg.Watch.Owners = slices.Clone(p.owners)
 		cfg.Watch.IncludeForks = p.forks
 	})
-	if confirm(c.Key("invite"), a, &p.invite, a.T("repo.accept"), a.Tf("repo.ask", p.inviteRepo), a.T("common.confirm"), false) &&
+	if confirm(c.Key("invite"), a, &p.invite, a.T("repo.accept"), a.Tf("repo.ask", p.inviteIdentity, p.inviteRepo), a.T("common.confirm"), false) &&
 		a.canAcceptInvite(p.inviteRepo, p.inviteIdentity, p.inviteVersion) {
-		name := p.inviteRepo
+		name, login, epoch := p.inviteRepo, p.inviteIdentity, a.targetEpoch
 		p.clearInvite()
-		a.do("invitation", func(ctx context.Context) error { _, err := a.client.AcceptRepoInvitation(ctx, name); return err }, func(err error) {
+		a.do("invitation", func(ctx context.Context) error {
+			_, err := a.client.AcceptRepoInvitationAs(ctx, name, login)
+			return err
+		}, func(err error) {
 			if err != nil {
-				a.toastErr(err)
+				if epoch == a.targetEpoch {
+					a.invitationError(err)
+				}
 				return
 			}
 			a.requestReload(func(r *reloadFlags) { r.inventory = true })
@@ -443,6 +448,6 @@ func init() {
 		"repo.authorRules": {"在规则中设置作者筛选", "Set author filters in rules", "ルールで作成者を絞り込む"},
 		"repo.badOwner":    {"无效的账号或组织名 %s", "Invalid account or organization %s", "無効なアカウントまたは組織 %s"},
 		"repo.accept":      {"接受邀请", "Accept invitation", "招待を承諾"},
-		"repo.ask":         {"接受 %s 的 GitHub 仓库邀请？", "Accept the GitHub invitation to %s?", "%s への GitHub 招待を承諾しますか？"},
+		"repo.ask":         {"以 @%s 接受 %s 的 GitHub 仓库邀请？", "Accept the invitation for @%s to join %s on GitHub?", "@%s として %s への GitHub 招待を承諾しますか？"},
 	})
 }

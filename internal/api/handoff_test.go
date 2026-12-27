@@ -81,6 +81,9 @@ func TestHandoffSerializesMutationAndPinsInstance(t *testing.T) {
 	if h.handoff.id == "" || strings.Contains(h.token, h.handoff.id) {
 		t.Fatal("invalid public instance identifier")
 	}
+	if s, err := c.Status(ctx); err != nil || s.HandoffID != h.handoff.id || !s.TargetedActions {
+		t.Fatalf("status lost handoff or targeted actions: id=%q targeted=%t err=%v", s.HandoffID, s.TargetedActions, err)
+	}
 	requireStatus := func(err error, want int) {
 		t.Helper()
 		var e *Error

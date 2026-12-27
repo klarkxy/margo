@@ -260,7 +260,7 @@ func (r recheckRead) containsLine(number int) bool {
 	}
 	numbered := fmt.Sprintf("%5d  ", number)
 	for line := range strings.Lines(r.output) {
-		if strings.HasPrefix(line, "[dependency fallback:") {
+		if agent.IsDependencySourceNote(line) {
 			return false
 		} else if strings.HasPrefix(line, numbered) {
 			return true
@@ -452,10 +452,10 @@ func runRecheckWithCheckpoint(
 		history = historyFor(slot.Endpoint)
 	}
 	toolset, fileReader := trackRecheckReads(toolset)
-	resume, onCheckpoint := cp.agentHooks("recheck", history, slot.Name)
+	// runAgent validates this slot's selected history and receipts before
+	// seeding the reader with the accepted worker turns.
 	fileReader.head = opts.Input.Head
 	cfg := agent.RunConfig{
-		OnStart:         fileReader.seedFromResumedTurnCheckpoint,
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
 		Effort:          effort,
@@ -473,8 +473,6 @@ func runRecheckWithCheckpoint(
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
 		History:         history,
-		Resume:          resume,
-		OnCheckpoint:    onCheckpoint,
 		OnFirstResponse: gateRelease,
 	}
 	task := recheckTaskWithOptions(prior, opts.Language, opts.Experiments.ReasoningFirst)
@@ -485,13 +483,16 @@ func runRecheckWithCheckpoint(
 	if history != nil {
 		initial = []llm.Part{{Kind: llm.PartText, Text: task}}
 	}
+	if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
+		finish(slot.wrap(err))
+		return out
+	}
 	activeStart := time.Now()
-	res, err := runAgent(ctx, slot.Client, cfg, initial)
+	res, err := cp.runAgent(ctx, "recheck", slot.Client, cfg, initial, fileReader.seedFromResumedTurnCheckpoint)
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("recheck", res.Usage)
 	if err != nil {
-		cp.clearExhaustedProgress("recheck", err)
 		finish(slot.wrap(err))
 		return out
 	}

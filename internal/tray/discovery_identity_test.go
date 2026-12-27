@@ -221,18 +221,19 @@ func TestAccountInvitationRequiresMatchingInventory(t *testing.T) {
 			a.prs = prsPage{}
 			a.cfg.confirm = nil
 			a.repos.clearInvite()
+			accept := "accept old/private " + f.auth.VerifiedLogin
 			a.navigate(PageRepos)
 			tt := ui.NewTester(a.View, 1180, 760)
 			tt.Frame()
 			click(t, tt, a.T("repo.accept"))
-			if !a.repos.invite || f.called("accept old/private") {
+			if !a.repos.invite || f.called(accept) {
 				t.Fatal("expected confirmation before the invitation is submitted")
 			}
 			switch change {
 			case "confirm":
 				click(t, tt, a.T("common.confirm"))
 				settle(t, a, func() bool { return !a.isBusy("invitation") })
-				if !f.called("accept old/private") {
+				if !f.called(accept) {
 					t.Fatal("matching invitation did not reach the fake service")
 				}
 				return
@@ -259,7 +260,7 @@ func TestAccountInvitationRequiresMatchingInventory(t *testing.T) {
 			// Click where the confirm button was, before the queued refresh
 			// has had a frame to remove it.
 			click(t, tt, a.T("common.confirm"))
-			if _, shown := tt.Find(a.T("common.confirm")); a.repos.invite || shown || a.isBusy("invitation") || f.called("accept old/private") {
+			if _, shown := tt.Find(a.T("common.confirm")); a.repos.invite || shown || a.isBusy("invitation") || f.called(accept) {
 				t.Fatal("obsolete invitation stayed actionable")
 			}
 		})

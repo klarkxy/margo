@@ -400,6 +400,9 @@ func (a *App) publish(s *Snapshot) []Event {
 			next = &copy
 		}
 		previous := a.snap
+		if previous.generation != next.generation && previous.accountEpoch == next.accountEpoch {
+			a.invalidateTargets()
+		}
 		if next.generation != a.snap.generation || next.Config.Revision != a.snap.Config.Revision {
 			a.models.catalog = nil
 			a.models.provider.results = nil

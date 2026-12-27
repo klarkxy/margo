@@ -10,6 +10,7 @@ import (
 type savedResult struct {
 	name, head string
 	windows    []ReadWindow
+	copyID     string
 }
 
 type ReadPage struct {
@@ -23,6 +24,13 @@ type ReadWindow struct {
 	Path   string
 	First  int
 	Bounds []int
+}
+
+// IsDependencySourceNote identifies reads served from a different source
+// than the requested path in the reviewed head.
+func IsDependencySourceNote(line string) bool {
+	return strings.HasPrefix(line, "[dependency fallback:") || strings.HasPrefix(line, "[system cache:") ||
+		strings.HasPrefix(line, "[dependency replace:")
 }
 
 func sourceWindows(call *llm.ToolUse, text string) []ReadWindow {
@@ -49,7 +57,7 @@ func sourceWindows(call *llm.ToolUse, text string) []ReadWindow {
 			}
 		}
 		for line := range strings.Lines(s.Output) {
-			if strings.HasPrefix(line, "[dependency fallback:") {
+			if IsDependencySourceNote(line) {
 				break
 			}
 			if strings.HasPrefix(line, "[Same as diff: head lines ") {

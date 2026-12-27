@@ -7,6 +7,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/source"
 )
 
@@ -77,10 +78,17 @@ func TestIssueCatalogSharedAcrossReviewPaths(t *testing.T) {
 				}
 			}
 			if path != "empty" {
-				before := ComputeInputFingerprint(common, opts)
+				opts.Checkpoints = NewCheckpointStore(t.TempDir())
+				key := ComputeInputFingerprint(common, opts)
+				first, release := beginCheckpoint(opts, common, key)
+				first.recordSurveyDone(agent.Result{Text: "old summary"}, AgentReport{}, "task")
+				release()
 				in.PR.Issues[0].Body = "changed requirement"
-				if before == ComputeInputFingerprint(BuildCommon(in, "en"), opts) {
-					t.Fatal("reused stale checkpoint")
+				current := BuildCommon(in, "en")
+				second, release := beginCheckpoint(opts, current, ComputeInputFingerprint(current, opts))
+				defer release()
+				if second.cp.SurveyDone {
+					t.Fatal("reused stale checkpoint after requirement edit")
 				}
 			}
 		})

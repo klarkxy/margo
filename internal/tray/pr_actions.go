@@ -13,7 +13,6 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/runner"
-	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -28,7 +27,7 @@ func (a *App) prActions(c *ui.Context, it PRItem, d *prDetails) {
 		case it.Kind == kindRunning && (it.View.Publishing || it.Draft != nil && it.Draft.Posting):
 			muted(c, a.T("stage.publishing"))
 		case it.Kind == kindRunning || it.View.Request != nil:
-			if ui.Button(c, a.T("pr.stop")).Disabled(disabled).Clicked() {
+			if a.targetButton(ui.Button(c, a.T("pr.stop")), disabled).Clicked() {
 				a.askReview(it, "stop")
 			}
 		case it.Draft != nil && it.Draft.Status == store.DraftOpen && it.Kind != kindClosed:
@@ -42,7 +41,8 @@ func (a *App) prActions(c *ui.Context, it PRItem, d *prDetails) {
 			if modelFailure(it.failureAttempt()) && ui.Button(c, a.T("failure.models")).Clicked() {
 				a.jumpSettings("models")
 			}
-			if ui.PrimaryButton(c, a.T("common.retry")).Disabled(disabled).Clicked() {
+			_, retryable := a.retryTarget(it)
+			if a.targetButton(ui.PrimaryButton(c, a.T("common.retry")), disabled || !retryable).Clicked() {
 				a.reviewAgain(it)
 			}
 		case it.Kind != kindClosed:
@@ -57,10 +57,14 @@ func (a *App) prActions(c *ui.Context, it PRItem, d *prDetails) {
 }
 func (a *App) reviewAgain(it PRItem) {
 	m := manualForm{open: true, repo: it.Repo, number: strconv.Itoa(it.Number)}
-	// A single retry is a manual request, like "margo jobs retry".
-	// Batch retries use watch publication policy and require a separate preview.
-	if at := it.failureAttempt(); at != nil && it.Attention == attnFailed {
-		m.retryID, m.head, m.account = at.ID, it.View.Head, a.identity()
+	// Failed attempts never fall back to an unpinned manual submission.
+	if it.Attention == attnFailed {
+		target, ok := a.retryTarget(it)
+		if !ok {
+			return
+		}
+		at := it.failureAttempt()
+		m.retryID, m.lastAttemptID, m.head, m.account = target.AttemptID, target.LastAttemptID, target.Head, target.Account
 		if at.Params != nil {
 			m.params = *at.Params
 			m.params.Fresh = false
@@ -92,8 +96,7 @@ func (a *App) manualDialog(c *ui.Context) {
 			num, err := strconv.Atoi(strings.TrimSpace(m.number))
 			ok := store.ValidRepoName(repo) && err == nil && num > 0 && a.canAct()
 			if m.retryID != "" {
-				it, found := a.selectedPR()
-				if !found || m.head != it.View.Head || m.account != a.identity() || it.Key != prKey(repo, num) || it.View.Request != nil || it.View.Running != nil || !slices.Contains(failedIDs([]PRItem{it}), m.retryID) {
+				if !a.retryCurrent(*m, repo, num) {
 					ui.Text(c, a.T("pr.changed")).TextColor(pal(c).Danger)
 					ok = false
 				} else {
@@ -101,21 +104,7 @@ func (a *App) manualDialog(c *ui.Context) {
 				}
 			}
 			if a.dialogButtons(c, &m.open, a.T("pr.start"), ok && !a.isBusy("pr.action"), false) {
-				params := m.params
-				want := prRef(repo, num)
-				var key state.PRKey
-				a.do("pr.action", func(ctx context.Context) error {
-					var err error
-					key, _, err = a.client.RequestReview(ctx, want, params, "tray")
-					return err
-				}, func(err error) {
-					if err != nil {
-						a.toastErr(err)
-						return
-					}
-					a.openPR(key.FullName(), key.Number)
-					a.toast(a.T("pr.requested"))
-				})
+				a.submitReview(*m, repo, num)
 			}
 		})
 	})
@@ -207,13 +196,13 @@ func (a *App) reviewValid(q reviewDialog) bool {
 		return false
 	}
 	if q.action == "stop" {
-		if it.View.Publishing || it.Draft != nil && it.Draft.Posting {
+		if !a.snap.Status.TargetedActions || Page(a.page) != PagePRs || it.View.Publishing || it.Draft != nil && it.Draft.Posting ||
+			(q.requestID == "" && q.attemptID == "") {
 			return false
 		}
-		if q.requestID != "" {
-			return it.View.Request != nil && it.View.Request.ID == q.requestID
-		}
-		return q.attemptID != "" && it.View.Running != nil && it.View.Running.ID == q.attemptID
+		req, running := it.View.Request, it.View.Running
+		return (req == nil && q.requestID == "" || req != nil && req.ID != "" && req.ID == q.requestID) &&
+			(running == nil && q.attemptID == "" || running != nil && running.ID == q.attemptID)
 	}
 	d := it.Draft
 	if d == nil || d.ID != q.id || d.HeadSHA != q.draftHead || d.Posting || it.View.Publishing || d.PublishIntentID != q.intent {
@@ -315,6 +304,23 @@ func (a *App) executeReview(q reviewDialog) {
 		a.toast(a.T("pr.changed"))
 		return
 	}
+	if q.action == "stop" {
+		epoch := a.targetEpoch
+		target := engine.ReviewTarget{RequestID: q.requestID, AttemptID: q.attemptID, Head: q.head, Account: q.identity}
+		a.do("pr.action", func(ctx context.Context) error {
+			return a.client.CancelReviewTarget(ctx, q.key, target)
+		}, func(err error) {
+			if epoch != a.targetEpoch || a.prs.selected != q.key {
+				return
+			}
+			if err != nil {
+				a.targetError(err)
+			} else {
+				a.toast(a.T("common.done"))
+			}
+		})
+		return
+	}
 	original := a.prs.detail
 	previous, hadEdit := a.prs.exclusions[q.id][q.findingID]
 	var result runner.PostResult
@@ -351,8 +357,6 @@ func (a *App) executeReview(q reviewDialog) {
 			result, err = a.client.ReconcileDraftAs(ctx, q.id, q.intent, q.identity)
 		case "discard":
 			err = a.client.DiscardDraft(ctx, q.id)
-		case "stop":
-			err = a.client.CancelReview(ctx, q.key)
 		default:
 			return changed
 		}
