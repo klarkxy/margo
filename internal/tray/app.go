@@ -119,6 +119,7 @@ type App struct {
 
 	// Main-thread state.
 	targetEpoch uint64
+	frameHints  fetchHints
 
 	snap     *Snapshot
 	page     string
@@ -388,9 +389,6 @@ func (a *App) openPR(repo string, number int) {
 func (a *App) navigate(p Page) {
 	a.invalidateTargets()
 	a.page = string(p)
-	a.mu.Lock()
-	a.hints.page = p
-	a.mu.Unlock()
 }
 
 // View builds the window. It is the window's content function.

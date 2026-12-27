@@ -1,9 +1,11 @@
 package tray
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -29,6 +31,26 @@ func TestWorkbenchShots(t *testing.T) {
 		{"draft", PagePRs, "en", func(a *App) { a.openPR("klarkxy/dorothy", 7) }},
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
 		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("klarkxy/margo", 414) }},
+		{"workers", PagePRs, "zh", func(a *App) {
+			a.openPR("klarkxy/margo", 414)
+			s := *a.snap
+			s.Live, s.LiveLoaded = sampleLiveWorkers(), true
+			a.snap = &s
+		}},
+		{"workers-error", PagePRs, "zh", func(a *App) {
+			a.openPR("klarkxy/margo", 414)
+			s := *a.snap
+			s.LiveErr = errors.New("unavailable")
+			s.Items = append([]PRItem(nil), s.Items...)
+			for i, it := range s.Items {
+				if it.View.Running != nil {
+					at := *it.View.Running
+					at.StageAt = time.Now().Add(-time.Minute)
+					s.Items[i].View.Running = &at
+				}
+			}
+			a.snap = &s
+		}},
 		{"retry", PagePRs, "zh", func(a *App) {
 			for _, it := range a.snap.Items {
 				if it.Attention == attnFailed {
@@ -58,6 +80,13 @@ func TestWorkbenchShots(t *testing.T) {
 			a.askReview(it, "stop")
 		}},
 		{"usage-small", PageUsage, "en", func(a *App) {}},
+		{"usage-cache", PageUsage, "ja", func(a *App) {
+			a.usage.rangeIdx = len(metricWindows) - 1
+			s := *a.snap
+			s.MetricsRange, s.metricsAt = api.MetricsRangeAll, time.Now().Add(-10*time.Minute)
+			s.metricsRequest, s.metricsUnsupported = api.MetricsRange7d, true
+			a.snap = &s
+		}},
 		{"provider", PageSettings, "zh", func(a *App) { a.settings.jump = "models"; a.editProvider(0) }},
 		{"models", PageSettings, "en", func(a *App) { a.settings.jump = "models" }},
 		{"github", PageSettings, "en", func(a *App) { a.settings.jump = "github" }},
