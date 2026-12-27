@@ -89,6 +89,7 @@ const (
 
 type Part struct {
 	Kind        PartKind        `json:"kind"`
+	Index       int             `json:"index,omitempty"`
 	Text        string          `json:"text,omitempty"`
 	Phase       string          `json:"phase,omitempty"`
 	ToolUse     *ToolUse        `json:"tool_use,omitempty"`
@@ -150,6 +151,7 @@ type ToolCallDelta struct {
 
 type Event struct {
 	Kind       EventKind       `json:"kind"`
+	Index      int             `json:"index,omitempty"`
 	Text       string          `json:"text,omitempty"`
 	Phase      string          `json:"phase,omitempty"`
 	Reasoning  *ReasoningBlock `json:"reasoning,omitempty"`

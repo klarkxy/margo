@@ -128,11 +128,14 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 		switch ev.Kind {
 		case llm.EventTextDelta:
 			if ev.Text == "" {
-				if ev.Phase != "" {
+				if ev.Phase != "" || ev.Index > 0 {
 					for i := len(msg.Parts) - 1; i >= 0; i-- {
 						if msg.Parts[i].Kind == llm.PartText {
-							if msg.Parts[i].Phase == "" {
+							if ev.Phase != "" && msg.Parts[i].Phase == "" {
 								msg.Parts[i].Phase = ev.Phase
+							}
+							if ev.Index > 0 && msg.Parts[i].Index == 0 {
+								msg.Parts[i].Index = ev.Index
 							}
 							break
 						}
@@ -143,9 +146,14 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 			if len(msg.Parts) == 0 || msg.Parts[len(msg.Parts)-1].Kind != llm.PartText ||
 				(ev.Phase != "" && msg.Parts[len(msg.Parts)-1].Phase != "" && msg.Parts[len(msg.Parts)-1].Phase != ev.Phase) {
 				text.Reset()
-				msg.Parts = append(msg.Parts, llm.Part{Kind: llm.PartText, Phase: ev.Phase})
-			} else if ev.Phase != "" && msg.Parts[len(msg.Parts)-1].Phase == "" {
-				msg.Parts[len(msg.Parts)-1].Phase = ev.Phase
+				msg.Parts = append(msg.Parts, llm.Part{Kind: llm.PartText, Index: ev.Index, Phase: ev.Phase})
+			} else {
+				if ev.Phase != "" && msg.Parts[len(msg.Parts)-1].Phase == "" {
+					msg.Parts[len(msg.Parts)-1].Phase = ev.Phase
+				}
+				if ev.Index > 0 && msg.Parts[len(msg.Parts)-1].Index == 0 {
+					msg.Parts[len(msg.Parts)-1].Index = ev.Index
+				}
 			}
 			text.WriteString(ev.Text)
 			msg.Parts[len(msg.Parts)-1].Text = text.String()

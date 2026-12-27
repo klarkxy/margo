@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"charm.land/fantasy"
 )
 
 func TestOpenAIResponsesRequestAndStream(t *testing.T) {
@@ -99,11 +101,14 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 			switch ev.Kind {
 			case EventTextDelta:
 				if ev.Text == "" {
-					if ev.Phase != "" {
+					if ev.Phase != "" || ev.Index > 0 {
 						for i := len(msg.Parts) - 1; i >= 0; i-- {
 							if msg.Parts[i].Kind == PartText {
-								if msg.Parts[i].Phase == "" {
+								if ev.Phase != "" && msg.Parts[i].Phase == "" {
 									msg.Parts[i].Phase = ev.Phase
+								}
+								if ev.Index > 0 && msg.Parts[i].Index == 0 {
+									msg.Parts[i].Index = ev.Index
 								}
 								break
 							}
@@ -113,9 +118,14 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 				}
 				if len(msg.Parts) == 0 || msg.Parts[len(msg.Parts)-1].Kind != PartText ||
 					(ev.Phase != "" && msg.Parts[len(msg.Parts)-1].Phase != "" && msg.Parts[len(msg.Parts)-1].Phase != ev.Phase) {
-					msg.Parts = append(msg.Parts, Part{Kind: PartText, Phase: ev.Phase})
-				} else if ev.Phase != "" && msg.Parts[len(msg.Parts)-1].Phase == "" {
-					msg.Parts[len(msg.Parts)-1].Phase = ev.Phase
+					msg.Parts = append(msg.Parts, Part{Kind: PartText, Index: ev.Index, Phase: ev.Phase})
+				} else {
+					if ev.Phase != "" && msg.Parts[len(msg.Parts)-1].Phase == "" {
+						msg.Parts[len(msg.Parts)-1].Phase = ev.Phase
+					}
+					if ev.Index > 0 && msg.Parts[len(msg.Parts)-1].Index == 0 {
+						msg.Parts[len(msg.Parts)-1].Index = ev.Index
+					}
 				}
 				msg.Parts[len(msg.Parts)-1].Text += ev.Text
 			case EventReasoningDelta:
@@ -333,18 +343,18 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 			t.Fatalf("turn 2 store = %#v, want false", bodies[1]["store"])
 		}
 		input := bodies[1]["input"].([]any)
-		var sawReas, sawPhase bool
-		for _, raw := range input {
+		reasIdx, msgIdx := -1, -1
+		for i, raw := range input {
 			m := raw.(map[string]any)
 			if m["type"] == "reasoning" && m["encrypted_content"] == "enc_inc" {
-				sawReas = true
+				reasIdx = i
 			}
 			if m["role"] == "assistant" && m["phase"] == "commentary" && m["content"] == "partial" {
-				sawPhase = true
+				msgIdx = i
 			}
 		}
-		if !sawReas || !sawPhase {
-			t.Fatalf("expected late reasoning + phase in turn 2 input: %#v", input)
+		if reasIdx < 0 || msgIdx < 0 || reasIdx >= msgIdx {
+			t.Fatalf("expected late reasoning before assistant message with phase in turn 2 input (reasIdx=%d msgIdx=%d): %#v", reasIdx, msgIdx, input)
 		}
 	})
 
@@ -696,6 +706,239 @@ func TestResponsesOrdersToolFragmentsByItem(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("duplicate call_id across distinct items rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			frames []string
+		}{
+			{
+				name: "distinct output_index sharing call_id",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"dup_call","name":"first"}}`,
+					`{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"dup_call","name":"second"}}`,
+					`{"type":"response.completed"}`,
+				},
+			},
+			{
+				name: "reused output_index sharing closed call_id",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"dup_call","name":"first"}}`,
+					`{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_0","arguments":"{}"}`,
+					`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"dup_call","name":"second"}}`,
+					`{"type":"response.completed"}`,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					for _, frame := range tc.frames {
+						writeSSE(w, frame)
+					}
+				}))
+				defer server.Close()
+				client := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}}
+				_, err := completeOnce(t.Context(), client, Request{Model: "m"})
+				var protoErr *StreamProtocolError
+				if !errors.As(err, &protoErr) {
+					t.Fatalf("expected *StreamProtocolError for duplicate call_id, got %T (%v)", err, err)
+				}
+			})
+		}
+	})
+
+	t.Run("reasoning index bounds and malformed response.output fail safely without panic or OOM", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			frames  []string
+			wantErr bool
+		}{
+			{
+				name: "negative summary_index rejected",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning"}}`,
+					`{"type":"response.reasoning_summary_text.delta","output_index":0,"item_id":"rs_1","summary_index":-1,"delta":"x"}`,
+					`{"type":"response.completed"}`,
+				},
+				wantErr: true,
+			},
+			{
+				name: "negative content_index rejected",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning"}}`,
+					`{"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_1","content_index":-1,"delta":"x"}`,
+					`{"type":"response.completed"}`,
+				},
+				wantErr: true,
+			},
+			{
+				name: "negative output_index rejected",
+				frames: []string{
+					`{"type":"response.output_text.delta","output_index":-1,"delta":"x"}`,
+					`{"type":"response.completed"}`,
+				},
+				wantErr: true,
+			},
+			{
+				name: "huge content_index does not OOM Fantasy",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning"}}`,
+					`{"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_1","content_index":1000000000,"delta":"thought"}`,
+					`{"type":"response.reasoning_text.done","output_index":0,"item_id":"rs_1","content_index":1000000000,"text":"thought"}`,
+					`{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"enc_1"}}`,
+					`{"type":"response.output_text.delta","output_index":1,"item_id":"msg_1","delta":"ok"}`,
+					`{"type":"response.completed","response":{"status":"completed"}}`,
+				},
+				wantErr: false,
+			},
+			{
+				name: "malformed response.output item returns StreamProtocolError",
+				frames: []string{
+					`{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","name":42}]}}`,
+				},
+				wantErr: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					for _, frame := range tc.frames {
+						writeSSE(w, frame)
+					}
+				}))
+				defer server.Close()
+				client := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}}
+				got, err := completeOnce(t.Context(), client, Request{Model: "m"})
+				if tc.wantErr {
+					var protoErr *StreamProtocolError
+					if !errors.As(err, &protoErr) {
+						t.Fatalf("expected *StreamProtocolError, got %T (%v)", err, err)
+					}
+					return
+				}
+				if err != nil || got.Text != "ok" {
+					t.Fatalf("got %+v, err=%v", got, err)
+				}
+			})
+		}
+	})
+
+	t.Run("abnormal response.completed status, item.status, and response.cancelled gate tool calls", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			frames        []string
+			keepAlive     bool
+			wantStreamErr bool
+			wantUsage     Usage
+		}{
+			{
+				name: "response.completed with status incomplete rejects tool call",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`,
+					`{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"path\":\"a.go\"}"}`,
+					`{"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":50,"input_tokens_details":{"cached_tokens":10},"output_tokens":8}}}`,
+				},
+				wantUsage: Usage{UncachedInput: 40, CacheRead: 10, Output: 8},
+			},
+			{
+				name: "response.completed with incomplete_details.reason rejects tool call",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`,
+					`{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"path\":\"a.go\"}"}`,
+					`{"type":"response.completed","response":{"status":"completed","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":30,"output_tokens":4}}}`,
+				},
+				wantUsage: Usage{UncachedInput: 30, Output: 4},
+			},
+			{
+				name: "response.completed with status failed returns StreamError and preserves usage",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`,
+					`{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"path\":\"a.go\"}"}`,
+					`{"type":"response.completed","response":{"status":"failed","error":{"type":"server_error","code":"server_error","message":"upstream failed"},"usage":{"input_tokens":20,"output_tokens":3}}}`,
+				},
+				wantStreamErr: true,
+				wantUsage:     Usage{UncachedInput: 20, Output: 3},
+			},
+			{
+				name: "function_call output_item.done status incomplete rejects tool call",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`,
+					`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","status":"incomplete","arguments":"{\"path\":\"a.go\"}"}}`,
+					`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":25,"output_tokens":5}}}`,
+				},
+				wantUsage: Usage{UncachedInput: 25, Output: 5},
+			},
+			{
+				name: "function_call response.output status in_progress rejects tool call",
+				frames: []string{
+					`{"type":"response.completed","response":{"status":"completed","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","status":"in_progress","arguments":"{\"path\":\"a.go\"}"}],"usage":{"input_tokens":25,"output_tokens":5}}}`,
+				},
+				wantUsage: Usage{UncachedInput: 25, Output: 5},
+			},
+			{
+				name: "response.cancelled closes keep-alive cleanly and preserves usage",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`,
+					`{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"path\":\"a.go\"}"}`,
+					`{"type":"response.cancelled","response":{"status":"cancelled","usage":{"input_tokens":70,"input_tokens_details":{"cached_tokens":20},"output_tokens":9}}}`,
+				},
+				keepAlive: true,
+				wantUsage: Usage{UncachedInput: 50, CacheRead: 20, Output: 9},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				release := make(chan struct{})
+				defer close(release)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					for _, frame := range tc.frames {
+						writeSSE(w, frame)
+					}
+					if tc.keepAlive {
+						select {
+						case <-release:
+						case <-r.Context().Done():
+						}
+					}
+				}))
+				defer server.Close()
+				client := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}, IdleTimeout: 2 * time.Second}
+				var gotUsage Usage
+				var gotErr error
+				var sawDone bool
+				for ev, err := range client.Stream(t.Context(), Request{Model: "m"}) {
+					if err != nil {
+						gotErr = err
+						break
+					}
+					if ev.Kind == EventUsage && ev.Usage != nil {
+						gotUsage.Add(*ev.Usage)
+					}
+					if ev.Kind == EventDone {
+						sawDone = true
+					}
+				}
+				if sawDone {
+					t.Fatalf("unexpected EventDone on abnormal terminal")
+				}
+				if tc.wantStreamErr {
+					var se *StreamError
+					if !errors.As(gotErr, &se) {
+						t.Fatalf("expected *StreamError, got %T (%v)", gotErr, gotErr)
+					}
+				} else {
+					var closedErr *StreamClosedError
+					if !errors.As(gotErr, &closedErr) || !closedErr.Truncated {
+						t.Fatalf("expected truncated *StreamClosedError, got %T (%v)", gotErr, gotErr)
+					}
+				}
+				if gotUsage != tc.wantUsage {
+					t.Fatalf("usage = %+v, want %+v", gotUsage, tc.wantUsage)
+				}
+			})
+		}
+	})
 }
 
 func TestResponsesRejectsMismatchedToolItem(t *testing.T) {
@@ -877,6 +1120,50 @@ func TestOpenAIResponsesStreamErrorTypedRetryability(t *testing.T) {
 					t.Fatalf("RetryAfter = %v, want 45s", httpErr.RetryAfter)
 				}
 			})
+		}
+	})
+
+	t.Run("zero hidden SDK retries on HTTP 429 500 503", func(t *testing.T) {
+		for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable} {
+			t.Run(fmt.Sprintf("HTTP_%d", status), func(t *testing.T) {
+				var calls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					w.WriteHeader(status)
+					fmt.Fprint(w, `{"error":{"type":"server_error","message":"transient"}}`)
+				}))
+				defer server.Close()
+				client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}, HTTPClient: server.Client(), IdleTimeout: time.Second}
+				var gotErr error
+				for _, err := range client.Stream(t.Context(), Request{Model: "gpt-5.4", Messages: []Message{TextMessage("user", "hi")}}) {
+					if err != nil {
+						gotErr = err
+					}
+				}
+				var httpErr *HTTPError
+				if !errors.As(gotErr, &httpErr) || httpErr.StatusCode != status {
+					t.Fatalf("got %T (%v), want HTTP %d", gotErr, gotErr, status)
+				}
+				if got := calls.Load(); got != 1 {
+					t.Fatalf("HTTP %d triggered %d requests, want 1 (zero SDK retries)", status, got)
+				}
+			})
+		}
+	})
+
+	t.Run("safeFantasyResponsesStream prevents panic when provider ignores yield false", func(t *testing.T) {
+		raw := fantasy.StreamResponse(func(yield func(fantasy.StreamPart) bool) {
+			_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeWarnings})
+			// Deliberately ignore false return and call yield again (Fantasy v0.48.6 bug).
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish})
+		})
+		count := 0
+		for range safeFantasyResponsesStream(raw) {
+			count++
+			break
+		}
+		if count != 1 {
+			t.Fatalf("count = %d, want 1", count)
 		}
 	})
 }

@@ -110,21 +110,22 @@ func buildResponsesFantasyPrompt(req Request) (fantasy.Prompt, responsesRequestP
 					break
 				}
 			}
-			type turnToolPos struct {
+			type turnItemPos struct {
 				baseIdx   int
 				itemIndex int
 			}
-			var turnTools []turnToolPos
+			var turnItems []turnItemPos
 			parts := make([]fantasy.MessagePart, 0, len(m.Parts))
 			for _, p := range m.Parts {
 				switch p.Kind {
 				case PartReasoning:
 					if item, ok := responsesInlineReasoningItem(p.Reasoning, req.Model); ok {
 						insertAt := baseIdx
-						// If reasoning arrived late (e.g. only in response.completed) after
-						// a function_call with a larger output_index, restore output_index order.
+						// If reasoning arrived late (e.g. only in response.completed or
+						// response.incomplete) after an assistant message or function_call
+						// with a larger output_index, restore output_index order.
 						if p.Reasoning.Index >= 0 {
-							for _, tp := range turnTools {
+							for _, tp := range turnItems {
 								if tp.itemIndex > p.Reasoning.Index {
 									insertAt = tp.baseIdx
 									break
@@ -145,6 +146,7 @@ func buildResponsesFantasyPrompt(req Request) (fantasy.Prompt, responsesRequestP
 								phase:       p.Phase,
 							})
 						}
+						turnItems = append(turnItems, turnItemPos{baseIdx: baseIdx, itemIndex: p.Index})
 						baseIdx++
 					}
 				case PartToolUse:
@@ -158,7 +160,7 @@ func buildResponsesFantasyPrompt(req Request) (fantasy.Prompt, responsesRequestP
 							ToolName:   p.ToolUse.Name,
 							Input:      args,
 						})
-						turnTools = append(turnTools, turnToolPos{baseIdx: baseIdx, itemIndex: p.ToolUse.Index})
+						turnItems = append(turnItems, turnItemPos{baseIdx: baseIdx, itemIndex: p.ToolUse.Index})
 						baseIdx++
 					}
 				}
@@ -405,6 +407,27 @@ func (calls responseCalls) freeIndex(preferred int) int {
 	return next
 }
 
+func (calls responseCalls) hasDuplicateCallID(index int, itemID, callID string) bool {
+	if callID == "" {
+		return false
+	}
+	for idx, c := range calls {
+		if idx == index {
+			if c.callID == callID && c.itemID != "" && itemID != "" && c.itemID != itemID {
+				return true
+			}
+			if c.closedCalls[callID] && (itemID == "" || !c.closed[itemID]) {
+				return true
+			}
+			continue
+		}
+		if c.callID == callID || c.closedCalls[callID] {
+			return true
+		}
+	}
+	return false
+}
+
 func (calls responseCalls) validateCompleted() error {
 	for _, call := range calls {
 		if call.pending.Len() != 0 {
@@ -465,6 +488,9 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 			callID = c.itemID
 		}
 		if callID == "" || name == "" {
+			return reject()
+		}
+		if calls.hasDuplicateCallID(index, c.itemID, callID) {
 			return reject()
 		}
 		if c.callID != "" {
@@ -573,6 +599,8 @@ type responsesReasoningSeen struct {
 
 type responsesMessageSeen struct {
 	textSeen     bool
+	outputIndex  int
+	emittedIndex int
 	phase        string
 	phaseEmitted bool
 }
@@ -580,6 +608,7 @@ type responsesMessageSeen struct {
 type responsesOutputItemEnvelope struct {
 	ID                string `json:"id"`
 	Type              string `json:"type"`
+	Status            string `json:"status"`
 	CallID            string `json:"call_id"`
 	Name              string `json:"name"`
 	Arguments         string `json:"arguments"`
@@ -590,6 +619,15 @@ type responsesOutputItemEnvelope struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
+}
+
+func isIncompleteResponsesItemStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "incomplete", "in_progress":
+		return true
+	default:
+		return false
+	}
 }
 
 func (item responsesOutputItemEnvelope) outputText() string {
@@ -618,11 +656,14 @@ func (item responsesOutputItemEnvelope) outputText() string {
 //     and gate tool execution on abnormal/truncated terminal states.
 //  4. Fantasy v0.48.6 drops done.Item.EncryptedContent on reasoning items,
 //     drops standalone reasoning deltas/done without prior output_item.added,
+//     panics/OOMs on negative or huge reasoning summary_index/content_index,
 //     ignores response.completed/incomplete response.output[] (late reasoning
-//     items and message phase), drops usage on response.failed, collapses
-//     missing vs zero usage, and reads past terminal events until EOF; observe
-//     these fields in exact FIFO order via zero-delta sync markers, emit usage
-//     once without double subtraction, and close cleanly on the first terminal.
+//     items and message phase), drops usage on response.failed/cancelled,
+//     collapses missing vs zero usage, and reads past terminal events until EOF;
+//     validate non-negative indices, consume reasoning frames without forwarding
+//     them to Fantasy, observe late fields in exact FIFO order via zero-delta
+//     sync markers, emit usage once without double subtraction, and close
+//     cleanly on the first terminal event.
 //
 // Removable once upstream openai-go and Fantasy v0.48.6+ close these gaps.
 type responsesSSEBoundary struct {
@@ -634,6 +675,7 @@ type responsesSSEBoundary struct {
 	batches             map[uint64][]Event
 	calls               responseCalls
 	sawAnyToolCall      bool
+	incompleteToolCall  bool
 	terminated          bool
 	stopReason          string
 	usageEmitted        bool
@@ -699,6 +741,9 @@ func (b *responsesSSEBoundary) drainPendingUsage() *Usage {
 func (b *responsesSSEBoundary) getOrCreateMessageLocked(itemID string, outputIndex int) *responsesMessageSeen {
 	if itemID != "" {
 		if m := b.messagesByID[itemID]; m != nil {
+			if outputIndex > 0 && m.outputIndex == 0 {
+				m.outputIndex = outputIndex
+			}
 			if b.messagesByIndex[outputIndex] == nil {
 				b.messagesByIndex[outputIndex] = m
 			}
@@ -709,9 +754,12 @@ func (b *responsesSSEBoundary) getOrCreateMessageLocked(itemID string, outputInd
 		if itemID != "" {
 			b.messagesByID[itemID] = m
 		}
+		if outputIndex > 0 && m.outputIndex == 0 {
+			m.outputIndex = outputIndex
+		}
 		return m
 	}
-	m := &responsesMessageSeen{}
+	m := &responsesMessageSeen{outputIndex: outputIndex}
 	if itemID != "" {
 		b.messagesByID[itemID] = m
 	}
@@ -719,18 +767,23 @@ func (b *responsesSSEBoundary) getOrCreateMessageLocked(itemID string, outputInd
 	return m
 }
 
-func (b *responsesSSEBoundary) phaseForTextDelta(itemID string) string {
+func (b *responsesSSEBoundary) metaForTextDelta(itemID string) (phase string, outputIndex int) {
 	if itemID == "" {
-		return ""
+		return "", 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	m := b.messagesByID[itemID]
-	if m == nil || m.phase == "" {
-		return ""
+	if m == nil {
+		return "", 0
 	}
-	m.phaseEmitted = true
-	return m.phase
+	if m.phase != "" {
+		m.phaseEmitted = true
+	}
+	if m.outputIndex > 0 {
+		m.emittedIndex = m.outputIndex
+	}
+	return m.phase, m.outputIndex
 }
 
 func (b *responsesSSEBoundary) terminalState() (stopReason string, streamErr error) {
@@ -798,19 +851,22 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 		}
 
 		var ev struct {
-			Type        string          `json:"type"`
-			Delta       string          `json:"delta"`
-			Arguments   string          `json:"arguments"`
-			ItemID      string          `json:"item_id"`
-			OutputIndex int             `json:"output_index"`
-			Item        json.RawMessage `json:"item"`
-			Response    struct {
-				Output []json.RawMessage `json:"output"`
-				Error  *struct {
-					Type string `json:"type"`
-					Code any    `json:"code"`
-				} `json:"error"`
-				Usage *responsesWireUsage `json:"usage"`
+			Type         string          `json:"type"`
+			Delta        string          `json:"delta"`
+			Arguments    string          `json:"arguments"`
+			ItemID       string          `json:"item_id"`
+			OutputIndex  int             `json:"output_index"`
+			SummaryIndex int             `json:"summary_index"`
+			ContentIndex int             `json:"content_index"`
+			Item         json.RawMessage `json:"item"`
+			Response     struct {
+				Status            string `json:"status"`
+				IncompleteDetails *struct {
+					Reason string `json:"reason"`
+				} `json:"incomplete_details"`
+				Output []json.RawMessage   `json:"output"`
+				Error  json.RawMessage     `json:"error"`
+				Usage  *responsesWireUsage `json:"usage"`
 			} `json:"response"`
 			Usage *responsesWireUsage `json:"usage"`
 			Error json.RawMessage     `json:"error"`
@@ -837,8 +893,11 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 
 		trimmedErr := bytes.TrimSpace(ev.Error)
 		hasTopErr := len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, []byte("null"))
+		trimmedRespErr := bytes.TrimSpace(ev.Response.Error)
+		hasRespErr := len(trimmedRespErr) > 0 && !bytes.Equal(trimmedRespErr, []byte("null"))
+		respStatus := strings.ToLower(strings.TrimSpace(ev.Response.Status))
 
-		if event == "error" || ev.Type == "response.failed" || ev.Type == "error" || hasTopErr {
+		emitStreamFailure := func() error {
 			var usageSeq uint64
 			raw := string(trimmed)
 			summary := SanitizeErrorBodyWithSecrets(raw, b.apiKey)
@@ -846,10 +905,16 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				summary = cmp.Or(ev.Type, "error")
 			}
 			errType, errCode := "", ""
-			if ev.Response.Error != nil {
-				errType = ev.Response.Error.Type
-				if ev.Response.Error.Code != nil {
-					errCode = fmt.Sprint(ev.Response.Error.Code)
+			if hasRespErr {
+				var respErr struct {
+					Type string `json:"type"`
+					Code any    `json:"code"`
+				}
+				if json.Unmarshal(trimmedRespErr, &respErr) == nil {
+					errType = respErr.Type
+					if respErr.Code != nil {
+						errCode = fmt.Sprint(respErr.Code)
+					}
 				}
 			}
 			if hasTopErr {
@@ -898,6 +963,43 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			return io.EOF
 		}
 
+		if event == "error" || ev.Type == "response.failed" || ev.Type == "error" || hasTopErr {
+			return emitStreamFailure()
+		}
+
+		if ev.Type == "response.cancelled" || ev.Type == "response.canceled" {
+			var usageSeq uint64
+			b.mu.Lock()
+			b.terminated = true
+			usage := ev.Response.Usage
+			if usage == nil {
+				usage = ev.Usage
+			}
+			if usage != nil && !b.usageEmitted {
+				b.usageEmitted = true
+				u := normalizeResponsesUsage(usage)
+				b.pendingUsage = &u
+				usageSeq = b.enqueueLocked([]Event{{Kind: EventUsage, Usage: &u}})
+			}
+			b.mu.Unlock()
+			if usageSeq != 0 {
+				if err := emitResponsesSync(emit, usageSeq); err != nil {
+					return err
+				}
+			}
+			return &StreamClosedError{Truncated: true, Reason: "openai responses: response cancelled"}
+		}
+
+		if ev.OutputIndex < 0 {
+			return streamProtocolErrorf("openai responses: negative output_index %d", ev.OutputIndex)
+		}
+		if ev.SummaryIndex < 0 {
+			return streamProtocolErrorf("openai responses: negative summary_index %d", ev.SummaryIndex)
+		}
+		if ev.ContentIndex < 0 {
+			return streamProtocolErrorf("openai responses: negative content_index %d", ev.ContentIndex)
+		}
+
 		cleaned := stripNullTopLevelError(trimmed)
 
 		switch ev.Type {
@@ -928,7 +1030,15 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			if err := emitResponsesSync(emit, seq); err != nil {
 				return err
 			}
-			return emit(event, cleaned)
+			// Consumed via sync marker; do not forward reasoning deltas to Fantasy
+			// v0.48.6 (whose summary_index/content_index slice logic can panic/OOM).
+			return nil
+
+		case "response.reasoning_text.done", "response.reasoning_summary_text.done",
+			"response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
+			// Handled via output_item.done and response.completed; do not forward
+			// to Fantasy v0.48.6 (avoids spurious "\n" and unbounded index loops).
+			return nil
 
 		case "response.output_item.added", "response.output_item.done":
 			var item responsesOutputItemEnvelope
@@ -944,6 +1054,9 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				kind := EventToolCallStart
 				if ev.Type == "response.output_item.done" {
 					kind = EventToolCallEnd
+					if isIncompleteResponsesItemStatus(item.Status) {
+						b.incompleteToolCall = true
+					}
 				}
 				b.calls.event(kind, ev.OutputIndex, item.ID, item.CallID, item.Name, item.Arguments, func(e Event, err error) bool {
 					if err != nil {
@@ -986,10 +1099,18 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 						if msg.phase != "" {
 							msg.phaseEmitted = true
 						}
-						batch = append(batch, Event{Kind: EventTextDelta, Text: text, Phase: msg.phase})
-					} else if msg.textSeen && msg.phase != "" && !msg.phaseEmitted {
-						msg.phaseEmitted = true
-						batch = append(batch, Event{Kind: EventTextDelta, Phase: msg.phase})
+						if msg.outputIndex > 0 {
+							msg.emittedIndex = msg.outputIndex
+						}
+						batch = append(batch, Event{Kind: EventTextDelta, Index: msg.outputIndex, Text: text, Phase: msg.phase})
+					} else if msg.textSeen && ((msg.phase != "" && !msg.phaseEmitted) || (msg.outputIndex > 0 && msg.emittedIndex != msg.outputIndex)) {
+						if msg.phase != "" {
+							msg.phaseEmitted = true
+						}
+						if msg.outputIndex > 0 {
+							msg.emittedIndex = msg.outputIndex
+						}
+						batch = append(batch, Event{Kind: EventTextDelta, Index: msg.outputIndex, Phase: msg.phase})
 					}
 				}
 			}
@@ -1005,6 +1126,9 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			}
 			if protoErr != nil {
 				return protoErr
+			}
+			if item.Type == "reasoning" {
+				return nil
 			}
 			return emit(event, cleaned)
 
@@ -1073,6 +1197,38 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			return emit(event, cleaned)
 
 		case "response.completed", "response.incomplete":
+			if respStatus == "failed" || hasRespErr {
+				return emitStreamFailure()
+			}
+			if respStatus == "cancelled" || respStatus == "canceled" {
+				var usageSeq uint64
+				b.mu.Lock()
+				b.terminated = true
+				usage := ev.Response.Usage
+				if usage == nil {
+					usage = ev.Usage
+				}
+				if usage != nil && !b.usageEmitted {
+					b.usageEmitted = true
+					u := normalizeResponsesUsage(usage)
+					b.pendingUsage = &u
+					usageSeq = b.enqueueLocked([]Event{{Kind: EventUsage, Usage: &u}})
+				}
+				b.mu.Unlock()
+				if usageSeq != 0 {
+					if err := emitResponsesSync(emit, usageSeq); err != nil {
+						return err
+					}
+				}
+				return &StreamClosedError{Truncated: true, Reason: "openai responses: response cancelled"}
+			}
+
+			incompleteReason := ""
+			if ev.Response.IncompleteDetails != nil {
+				incompleteReason = strings.TrimSpace(ev.Response.IncompleteDetails.Reason)
+			}
+			isIncomplete := ev.Type == "response.incomplete" || respStatus == "incomplete" || incompleteReason != ""
+
 			var usageBatch []Event
 			var contentBatch []Event
 			var terminalErr error
@@ -1092,7 +1248,8 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			for idx, rawItem := range ev.Response.Output {
 				var item responsesOutputItemEnvelope
 				if err := json.Unmarshal(rawItem, &item); err != nil {
-					continue
+					terminalErr = streamProtocolErrorf("decode openai responses output item: %w", err)
+					break
 				}
 				switch item.Type {
 				case "reasoning":
@@ -1123,6 +1280,9 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 					}
 				case "message":
 					msg := b.getOrCreateMessageLocked(item.ID, idx)
+					if idx > 0 && msg.outputIndex == 0 {
+						msg.outputIndex = idx
+					}
 					if item.Phase != "" {
 						msg.phase = item.Phase
 					}
@@ -1132,14 +1292,26 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 						if msg.phase != "" {
 							msg.phaseEmitted = true
 						}
-						contentBatch = append(contentBatch, Event{Kind: EventTextDelta, Text: text, Phase: msg.phase})
-					} else if msg.textSeen && msg.phase != "" && !msg.phaseEmitted {
-						msg.phaseEmitted = true
-						contentBatch = append(contentBatch, Event{Kind: EventTextDelta, Phase: msg.phase})
+						if msg.outputIndex > 0 {
+							msg.emittedIndex = msg.outputIndex
+						}
+						contentBatch = append(contentBatch, Event{Kind: EventTextDelta, Index: msg.outputIndex, Text: text, Phase: msg.phase})
+					} else if msg.textSeen && ((msg.phase != "" && !msg.phaseEmitted) || (msg.outputIndex > 0 && msg.emittedIndex != msg.outputIndex)) {
+						if msg.phase != "" {
+							msg.phaseEmitted = true
+						}
+						if msg.outputIndex > 0 {
+							msg.emittedIndex = msg.outputIndex
+						}
+						contentBatch = append(contentBatch, Event{Kind: EventTextDelta, Index: msg.outputIndex, Phase: msg.phase})
 					}
 				case "function_call":
 					b.sawAnyToolCall = true
-					if ev.Type == "response.completed" {
+					if isIncompleteResponsesItemStatus(item.Status) {
+						b.incompleteToolCall = true
+						continue
+					}
+					if !isIncomplete {
 						if openIdx, isOpen := b.calls.openIndexForItem(item.ID, item.CallID); isOpen {
 							if item.Arguments != "" {
 								b.calls.event(EventToolCallEnd, openIdx, item.ID, item.CallID, item.Name, item.Arguments, func(e Event, err error) bool {
@@ -1177,9 +1349,11 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			}
 
 			if terminalErr == nil {
-				if ev.Type == "response.incomplete" && b.sawAnyToolCall {
+				if isIncomplete && b.sawAnyToolCall {
 					terminalErr = &StreamClosedError{Truncated: true, Reason: "openai responses: tool call truncated at incomplete"}
-				} else if ev.Type == "response.completed" {
+				} else if b.incompleteToolCall {
+					terminalErr = &StreamClosedError{Truncated: true, Reason: "openai responses: incomplete function call item"}
+				} else if !isIncomplete {
 					terminalErr = b.calls.validateCompleted()
 				}
 			}
@@ -1198,7 +1372,11 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				return terminalErr
 			}
 
-			b.stopReason = strings.TrimPrefix(ev.Type, "response.")
+			if isIncomplete {
+				b.stopReason = "incomplete"
+			} else {
+				b.stopReason = "completed"
+			}
 			combined := make([]Event, 0, len(contentBatch)+len(usageBatch))
 			combined = append(combined, contentBatch...)
 			combined = append(combined, usageBatch...)
@@ -1222,6 +1400,26 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 	})
 }
 
+// safeFantasyResponsesStream guards against a charm.land/fantasy v0.48.6
+// responses_language_model.go bug where Stream() ignores yield(Warnings)==false
+// and calls yield(Finish) again, which would panic a Go range-over-func loop.
+// Removable once upstream Fantasy checks the return value of yield(Warnings).
+func safeFantasyResponsesStream(raw fantasy.StreamResponse) fantasy.StreamResponse {
+	return func(yield func(fantasy.StreamPart) bool) {
+		stopped := false
+		raw(func(part fantasy.StreamPart) bool {
+			if stopped {
+				return false
+			}
+			if !yield(part) {
+				stopped = true
+				return false
+			}
+			return true
+		})
+	}
+}
+
 type openAIResponsesConsumer struct {
 	ctx      context.Context
 	boundary *responsesSSEBoundary
@@ -1241,13 +1439,17 @@ func (c *openAIResponsesConsumer) HandlePart(part fantasy.StreamPart, emit func(
 			return true
 		}
 		if part.Delta != "" {
-			phase := c.boundary.phaseForTextDelta(part.ID)
-			return emit(Event{Kind: EventTextDelta, Text: part.Delta, Phase: phase}, nil)
+			phase, idx := c.boundary.metaForTextDelta(part.ID)
+			return emit(Event{Kind: EventTextDelta, Index: idx, Text: part.Delta, Phase: phase}, nil)
 		}
 	case fantasy.StreamPartTypeFinish:
 		stopReason, _ := c.boundary.terminalState()
 		if stopReason == "" {
-			stopReason = "completed"
+			if part.FinishReason == fantasy.FinishReasonLength || part.FinishReason == fantasy.FinishReasonContentFilter {
+				stopReason = "incomplete"
+			} else {
+				stopReason = "completed"
+			}
 		}
 		return emit(Event{Kind: EventDone, StopReason: stopReason}, nil)
 	}
@@ -1298,7 +1500,10 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 	idle := c.idleTimeout(req.IdleTimeout)
 
 	prompt, basePlan := buildResponsesFantasyPrompt(payloadReq)
-	tools := toFantasyTools(payloadReq.Tools)
+	tools, toolErr := toFantasyTools(payloadReq.Tools)
+	if toolErr != nil {
+		return errorStreamSeq(&RequestError{Err: toolErr})
+	}
 	toolChoice := toFantasyToolChoice(payloadReq.Tools, payloadReq.ToolChoice)
 	var maxOut *int64
 	if payloadReq.MaxTokens > 0 {
@@ -1400,5 +1605,5 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 		ctx:      ctx,
 		boundary: boundary,
 	}
-	return runFantasyStream(ctx, stream, idle, state, consumer)
+	return runFantasyStream(ctx, safeFantasyResponsesStream(stream), idle, state, consumer)
 }

@@ -264,7 +264,7 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 			t.Fatalf("turn 2 store = %#v, want false", turn2["store"])
 		}
 		input := turn2["input"].([]any)
-		// Astra split: input[0]=(L1,L2), input[1]=(L3), input[2]=commentary msg, input[3]=reasoning(rs_1), input[4..5]=function_calls, input[6..7]=function_call_outputs
+		// Astra split: input[0]=(L1,L2), input[1]=(L3), input[2]=reasoning(rs_1), input[3]=commentary msg, input[4..5]=function_calls, input[6..7]=function_call_outputs
 		var foundReasIdx, foundFCIdx, foundMsgIdx int
 		foundReasIdx, foundFCIdx, foundMsgIdx = -1, -1, -1
 		for i, item := range input {
@@ -279,8 +279,8 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 				foundMsgIdx = i
 			}
 		}
-		if foundReasIdx < 0 || foundFCIdx < 0 || foundReasIdx >= foundFCIdx || foundMsgIdx < 0 {
-			t.Fatalf("turn 2 input missing ordered reasoning/phase/tools (reas=%d fc=%d msg=%d): %#v", foundReasIdx, foundFCIdx, foundMsgIdx, input)
+		if foundReasIdx < 0 || foundMsgIdx < 0 || foundFCIdx < 0 || foundReasIdx >= foundMsgIdx || foundMsgIdx >= foundFCIdx {
+			t.Fatalf("turn 2 input missing ordered reasoning -> commentary -> tools (reas=%d msg=%d fc=%d): %#v", foundReasIdx, foundMsgIdx, foundFCIdx, input)
 		}
 
 		// Verify checkpoint JSON restart recovery + cross-model isolation.
@@ -543,7 +543,7 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
 				writeTestSSE(w, `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"ok\":true}"}`)
 			},
-			wantErr: func(err error) bool { return err != nil },
+			wantErr: wantTruncatedDrop,
 		},
 		{
 			name:     "responses truncated tool args at incomplete",
@@ -554,7 +554,7 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				writeTestSSE(w, `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"ok\":"}`)
 				writeTestSSE(w, `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":20,"output_tokens":5}}}`)
 			},
-			wantErr: func(err error) bool { return err != nil },
+			wantErr: wantTruncatedDrop,
 		},
 		{
 			name:     "responses valid JSON tool call at incomplete",
@@ -565,7 +565,40 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				writeTestSSE(w, `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"ok\":true}"}`)
 				writeTestSSE(w, `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`)
 			},
-			wantErr: func(err error) bool { return err != nil },
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "responses completed with incomplete status and valid JSON tool call",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"ok\":true}"}`)
+				writeTestSSE(w, `{"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`)
+			},
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "responses function_call item status incomplete",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect","status":"incomplete","arguments":"{\"ok\":true}"}}`)
+				writeTestSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+			},
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "responses cancelled mid-tool",
+			protocol: llm.ProtocolOpenAIResponses,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"ok\":true}"}`)
+				writeTestSSE(w, `{"type":"response.cancelled","response":{"status":"cancelled"}}`)
+			},
+			wantErr: wantTruncatedDrop,
 		},
 		{
 			name:     "responses truncated tool args at completed",
@@ -576,7 +609,7 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				writeTestSSE(w, `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"ok\":"}`)
 				writeTestSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
 			},
-			wantErr: func(err error) bool { return err != nil },
+			wantErr: wantTruncatedDrop,
 		},
 		{
 			name:     "responses failed mid-tool",
