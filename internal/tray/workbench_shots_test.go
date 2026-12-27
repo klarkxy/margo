@@ -52,6 +52,11 @@ func TestWorkbenchShots(t *testing.T) {
 			b.notice = "batch.unknown"
 			a.prs.batch = b
 		}},
+		{"batch-unavailable", PagePRs, "en", func(a *App) {
+			items := sampleBatch(a).preview.Items[:2]
+			a.prs.batch = batchView{id: "sample", open: true, notice: "batch.unavailable", others: []string{"other"},
+				progress: engine.BatchProgress{BatchID: "sample", Account: a.identity(), Items: items}}
+		}},
 		{"batch-running", PagePRs, "ja", func(a *App) {
 			items := sampleBatch(a).preview.Items[:2]
 			items[0].Status, items[1].Status = "running", "queued"

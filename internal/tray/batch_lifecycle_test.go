@@ -63,7 +63,7 @@ func batchApp() (*App, *batchTestClient) {
 
 func settleBatch(t *testing.T, a *App) {
 	t.Helper()
-	settle(t, a, func() bool { return !a.isBusy("batch") })
+	settle(t, a, func() bool { return !a.isBusy("batch") && !a.isBusy("batch.index") })
 }
 
 func TestBatchLostResponseClosesReopensAndReplaysOnlyConfirmedSelection(t *testing.T) {

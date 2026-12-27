@@ -245,6 +245,14 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	}
 	wg.Wait()
 
+	// Switching to default credentials clears the configured user, but
+	// the old dedicated login can remain cached for a minute. A concurrent
+	// auth read may also predate the switch. Fetch it again next poll.
+	if next.ConfigLoaded && next.ConfigErr == nil && next.Config.ActiveGitHubUser == "" &&
+		(prev.Config.ActiveGitHubUser != "" || next.Config.Config.GitHub.User == "" && (next.Auth.ActiveUser != "" || next.Auth.ConfiguredUser != "")) {
+		next.Auth, next.AuthLoaded, next.authAt = api.GitHubAuthStatus{}, false, time.Time{}
+	}
+
 	next.PRsErr, next.DraftErr = prsErr, draftsErr
 	if prsErr == nil {
 		next.PRs = prs
@@ -282,6 +290,9 @@ func (a *App) publish(s *Snapshot) {
 			next = &copy
 		}
 		previousAccount := a.identity()
+		// A hidden frame may have coalesced the switch and a subsequent
+		// verification of the same login with different credentials.
+		changedCredentials := !strings.EqualFold(a.snap.Config.ActiveGitHubUser, next.Config.ActiveGitHubUser)
 		if next.generation != a.snap.generation || next.Config.Revision != a.snap.Config.Revision {
 			a.models.catalog = nil
 			a.models.provider.results = nil
@@ -291,10 +302,11 @@ func (a *App) publish(s *Snapshot) {
 		a.snap = next
 		a.cfg.sync(next)
 		a.recoverModelList()
-		if login := a.identity(); previousAccount != login {
+		if login := a.identity(); previousAccount != login || changedCredentials {
 			a.prs.history = historyPage{account: login}
 			a.prs.dialog = reviewDialog{}
 			a.prs.batch = batchView{}
+			a.prs.batchIndex = nil
 			a.prs.receipts = nil
 			a.prs.exclusions = nil
 			a.prs.target = ""

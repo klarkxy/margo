@@ -28,6 +28,7 @@ type prsPage struct {
 	detail           *prDetails
 	manual           manualForm
 	batch            batchView
+	batchIndex       *batchIndexState
 	dialog           reviewDialog
 }
 

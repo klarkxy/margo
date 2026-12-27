@@ -85,15 +85,15 @@ func (a *App) batchDialog(c *ui.Context) {
 					}
 					return
 				}
-				if len(b.others) > 0 && ui.Button(c, a.T("batch.next")).Disabled(busy).Clicked() {
+				if b.pending.BatchID == "" && len(b.others) > 0 && ui.Button(c, a.T("batch.next")).Disabled(busy).Clicked() {
 					a.nextBatch(true)
 					return
 				}
 				if !b.running() {
 					return
 				}
-				if (b.notice == "batch.missing" || b.notice == "batch.unavailable") && ui.Button(c, a.T("batch.forget")).Disabled(a.isBusy("batch")).Clicked() {
-					a.nextBatch(false)
+				if b.canForget() && ui.Button(c, a.T("batch.forget")).Disabled(a.isBusy("batch")).Clicked() {
+					a.forgetBatch()
 					return
 				}
 				if ui.Button(c, a.T("common.refresh")).Disabled(busy).Clicked() {
@@ -113,10 +113,10 @@ func (a *App) batchDialog(c *ui.Context) {
 func init() {
 	register(map[string]msg{
 		"batch.submitting":      {"正在提交已确认的任务…", "Submitting the confirmed jobs…", "確認済みのタスクを送信中…"},
-		"batch.unknown":         {"尚未收到提交回执。请刷新进度，暂勿重复提交。", "No receipt yet. Refresh progress before trying again.", "送信結果を確認できません。再送する前に進捗を更新してください。"},
+		"batch.unknown":         {"提交可能已受理，请刷新进度，勿重复提交。退出跟踪不会停止任务。", "The batch may have been accepted. Refresh before retrying. Jobs can continue after you stop tracking.", "送信済みの可能性があります。再送する前に進捗を更新してください。追跡を終了してもタスクは停止しません。"},
 		"batch.missing":         {"未查到批次。可用原批次和原选择重试，或退出跟踪。退出不会停止任务。", "Batch not found. Retry the same selection or stop tracking. Jobs already running will continue.", "一括処理が見つかりません。同じ ID と選択内容で再送するか、タスクを停止せずに追跡を終了できます。"},
 		"batch.gone":            {"批次已失效或不属于当前账号。可重新预览。", "Batch unavailable for this account. You can preview again.", "このアカウントで一括処理を確認できません。再度プレビューできます。"},
-		"batch.unavailable":     {"进度暂时不可用，请刷新重试。", "Progress unavailable. Refresh to try again.", "進捗を取得できません。更新して再試行してください。"},
+		"batch.unavailable":     {"进度暂时不可用，请刷新重试。退出跟踪不会停止任务。", "Progress unavailable. Refresh to try again. Jobs can continue after you stop tracking.", "進捗を取得できません。更新してください。追跡を終了してもタスクは停止しません。"},
 		"batch.stopping":        {"已停止派发，等待收尾", "Dispatch stopped · finishing", "追加実行を停止・終了待ち"},
 		"batch.next":            {"下一批", "Next batch", "次の一括処理"},
 		"batch.replay":          {"按原选择重试", "Retry selection", "同じ選択で再送"},

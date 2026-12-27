@@ -307,11 +307,15 @@ func (e *Engine) inspectBatch(b *retryBatch, recordMissing bool) BatchProgress {
 				if r := e.book.Request(i.Key); r == nil || r.ID != i.RequestID {
 					// The claim survived, but neither the request nor a matching
 					// outcome did. Later PR activity cannot explain that gap.
-					i.Status, i.Reason = "skipped", "request_missing"
-					if recordMissing {
-						b.stageReceipt(n, i.Status, i.Reason)
-						changed = true
+					if !recordMissing {
+						// Keep the ID discoverable until a progress read has
+						// durably recorded the missing request.
+						p.Done = false
+						continue
 					}
+					i.Status, i.Reason = "skipped", "request_missing"
+					b.stageReceipt(n, i.Status, i.Reason)
+					changed = true
 					continue
 				}
 				if pr != nil && pr.decision.Action == policy.ActionWait {

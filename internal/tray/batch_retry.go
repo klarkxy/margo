@@ -21,10 +21,8 @@ type batchView struct {
 	progress             engine.BatchProgress
 
 	// Only IDs are discovered. Load details for one receipt at a time.
-	others      []string
-	probedAt    time.Time
-	generation  uint64
-	noDiscovery bool
+	others     []string
+	generation uint64
 }
 
 func (b batchView) tracking() bool {
@@ -48,8 +46,15 @@ func (b batchView) account() string {
 // login must not keep the previous account's receipts visible after a switch.
 func (a *App) batchOwner(login string) bool {
 	s := a.snap
-	return login != "" && strings.EqualFold(a.identity(), login) &&
-		(s.Config.ActiveGitHubUser == "" || strings.EqualFold(s.Config.ActiveGitHubUser, login)) &&
+	if login == "" || !strings.EqualFold(a.identity(), login) {
+		return false
+	}
+	if s.ConfigLoaded && s.Config.ActiveGitHubUser == "" {
+		return s.AuthLoaded && (s.Auth.Mode == "" || s.Auth.Mode == "default") &&
+			s.Auth.ActiveUser == "" && s.Auth.ConfiguredUser == "" && s.Auth.IdentityError == "" &&
+			strings.EqualFold(s.Auth.VerifiedLogin, login)
+	}
+	return (s.Config.ActiveGitHubUser == "" || strings.EqualFold(s.Config.ActiveGitHubUser, login)) &&
 		(s.Auth.ActiveUser == "" || strings.EqualFold(s.Auth.ActiveUser, login))
 }
 
@@ -76,18 +81,19 @@ func (a *App) previewRetry(ids []string) {
 	}
 	var preview engine.BatchPreview
 	rev, login, gen := a.snap.Config.Revision, a.identity(), a.snap.generation
+	session := a.batchSession()
 	filter := engine.BatchFilter{AttemptIDs: slices.Clone(ids)}
 	a.query("batch", func(ctx context.Context) error {
 		var err error
 		preview, err = a.client.PreviewBatchRetry(ctx, filter)
 		return err
 	}, func(err error) {
-		if !a.batchOwner(login) || rev != a.snap.Config.Revision || gen != a.snap.generation || a.prs.batch.running() {
+		if session != a.prs.batchIndex || !a.batchOwner(login) || rev != a.snap.Config.Revision || gen != a.snap.generation || a.prs.batch.running() {
 			a.toast(a.T("pr.changed"))
 			return
 		}
 		if err != nil {
-			if batchMissing(err) {
+			if batchEndpointMissing(err) {
 				a.toast(a.T("alert.oldDesktop"))
 			} else {
 				a.toastErr(err)
@@ -98,7 +104,7 @@ func (a *App) previewRetry(ids []string) {
 			a.toast(a.T("pr.changed"))
 			return
 		}
-		a.prs.batch = batchView{open: true, preview: preview, id: "tray-" + preview.ID, revision: rev, excluded: map[string]bool{}}
+		a.prs.batch = batchView{open: true, preview: preview, id: "tray-" + preview.ID, revision: rev, excluded: map[string]bool{}, others: a.prs.batch.others}
 	})
 }
 
@@ -123,8 +129,14 @@ func (b batchView) selection() (ids []string, total int) {
 
 func batchMissing(err error) bool {
 	var e *api.Error
-	return errors.Is(err, engine.ErrBatchNotFound) || errors.As(err, &e) &&
-		(e.Status == http.StatusNotFound || e.Status == http.StatusMethodNotAllowed)
+	return errors.Is(err, engine.ErrBatchNotFound) || errors.As(err, &e) && e.Status == http.StatusNotFound
+}
+
+// A missing method can indicate an old service. It is never proof that a
+// pending submission was not accepted.
+func batchEndpointMissing(err error) bool {
+	var e *api.Error
+	return batchMissing(err) || errors.As(err, &e) && e.Status == http.StatusMethodNotAllowed
 }
 
 func batchRejected(err error) bool {
@@ -172,7 +184,7 @@ func (a *App) retryBatch(action string) {
 	default:
 		return
 	}
-	gen := a.snap.generation
+	gen, session := a.snap.generation, a.batchSession()
 	b.generation = gen
 	commit := b.pending
 	commit.AttemptIDs = slices.Clone(commit.AttemptIDs)
@@ -190,7 +202,7 @@ func (a *App) retryBatch(action string) {
 		return err
 	}, func(err error) {
 		current := &a.prs.batch
-		if current.id != id || !a.batchOwner(account) || !strings.EqualFold(current.account(), account) {
+		if session != a.prs.batchIndex || current.id != id || !a.batchOwner(account) || !strings.EqualFold(current.account(), account) {
 			return
 		}
 		if gen != a.snap.generation || !a.snap.Online {
@@ -208,9 +220,10 @@ func (a *App) retryBatch(action string) {
 			return
 		}
 		switch {
-		case action == "commit" && (batchRejected(err) || batchMissing(err)):
-			a.prs.batch = batchView{}
-			if batchMissing(err) {
+		case action == "commit" && (batchRejected(err) || batchEndpointMissing(err)):
+			current.open = false
+			a.nextBatch(false)
+			if batchEndpointMissing(err) {
 				a.toast(a.T("alert.oldDesktop"))
 			} else {
 				a.toast(a.T("pr.changed"))
@@ -241,10 +254,20 @@ type batchDiscovery interface {
 // syncBatch runs on the UI thread once per visible snapshot, never per
 // frame. Reads do not wake another refresh or depend on PR and draft data.
 func (a *App) syncBatch() {
+	if owner := a.dismissedBatches.account; a.snap.Online && owner != "" && !a.batchOwner(owner) {
+		a.dismissedBatches = batchDismissals{}
+	}
+	if session := a.prs.batchIndex; session != nil && !a.batchOwner(session.account) {
+		a.prs.batchIndex = nil
+	}
 	if owner := a.prs.batch.account(); owner != "" && !a.batchOwner(owner) {
 		a.prs.batch = batchView{}
 	}
-	if !a.WindowVisible() || a.page != string(PagePRs) || !a.batchOnline() || a.isBusy("batch") {
+	if !a.WindowVisible() || a.page != string(PagePRs) || !a.batchOnline() {
+		return
+	}
+	a.discoverBatches()
+	if a.isBusy("batch") {
 		return
 	}
 	b := &a.prs.batch
@@ -256,41 +279,18 @@ func (a *App) syncBatch() {
 		}
 		return
 	}
-	if b.open {
-		return
-	}
-	if len(b.others) > 0 {
+	if !b.open && len(b.others) > 0 {
 		a.nextBatch(false)
-		return
 	}
-	client, ok := a.client.(batchDiscovery)
-	if !ok || b.generation == gen && (b.noDiscovery || time.Since(b.probedAt) < 30*time.Second) {
-		return
-	}
-	login := a.identity()
-	b.generation, b.probedAt = gen, time.Now()
-	var index engine.BatchIndex
-	a.query("batch", func(ctx context.Context) error {
-		var err error
-		index, err = client.ActiveBatchRetries(ctx)
-		return err
-	}, func(err error) {
-		if !a.batchOwner(login) || gen != a.snap.generation || !a.snap.Online {
-			return
-		}
-		a.prs.batch.noDiscovery = batchMissing(err)
-		if err != nil || len(index.IDs) == 0 || !strings.EqualFold(index.Account, login) {
-			return
-		}
-		a.prs.batch.others = slices.Clone(index.IDs)
-		a.nextBatch(false)
-	})
 }
 
 // Rotate among unfinished batches. Never reuse a preview or a selection for
 // another ID. A missing or completed receipt falls out of the rotation.
 func (a *App) nextBatch(keep bool) {
 	b := a.prs.batch
+	if keep && (b.pending.BatchID != "" || len(b.others) == 0) {
+		return
+	}
 	if len(b.others) == 0 {
 		a.prs.batch = batchView{}
 		return
