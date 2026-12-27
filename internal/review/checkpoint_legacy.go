@@ -7,15 +7,32 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/store"
 )
 
+// Local reviews have no revision-wide identity. Only other records can
+// hold a legacy rendering once the current key is cleared. Avoid leaving
+// one marker per local diff in otherwise empty caches.
+func (s *CheckpointStore) recordLocalFinishLocked(key string, now time.Time) error {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if other, ok := strings.CutSuffix(entry.Name(), ".json"); ok && other != key && store.ValidateCheckpointKey(other) == nil {
+			return s.recordFinishLocked(key, now)
+		}
+	}
+	return nil
+}
+
 // The caller owns the new key. Never infer an old record's identity from
 // prompt text. Only the exact v7 fingerprint can claim its files.
-func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key string) error {
+func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key string, cutoff time.Time) error {
 	if s.fresh != nil && !opts.Fresh {
 		return nil
 	}
@@ -50,7 +67,7 @@ func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key 
 		return err
 	}
 	cp.setOwner(opts.Input)
-	if s.finishedBefore(cp.PR, cp.Head, cp.UpdatedAt) {
+	if cp.UpdatedAt.Before(cutoff) || s.finishedBefore(cp.PR, cp.Head, cp.UpdatedAt) {
 		return markImported(marker)
 	}
 	// An exact v7 match already includes this request's rendered issues.

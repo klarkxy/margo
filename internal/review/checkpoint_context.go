@@ -85,7 +85,19 @@ func beginCheckpoint(opts Options, common CommonPrompts, key string) (*checkpoin
 		release()
 		return nil, func() {}
 	}
-	if err := s.upgradeLegacy(opts, common, key); err != nil && !errors.Is(err, store.ErrCheckpointBusy) {
+	// A busy v7 key or a different rendering can hide pre-run work until
+	// a later retry. Publish the boundary before purging, even if the
+	// process never saves a turn. The stable input lease is already held.
+	var cutoff time.Time
+	if opts.Fresh {
+		err = s.recordFinishLocked(key, time.Now())
+	} else {
+		cutoff, err = s.finishCutoff(key)
+	}
+	if err != nil {
+		return skip(err)
+	}
+	if err := s.upgradeLegacy(opts, common, key, cutoff); err != nil && !errors.Is(err, store.ErrCheckpointBusy) {
 		// A collision belongs to someone else. Do not let the normal
 		// success cleanup delete it after a failed import.
 		return skip(err)
@@ -98,7 +110,8 @@ func beginCheckpoint(opts Options, common CommonPrompts, key string) (*checkpoin
 			return skip(err)
 		}
 	}
-	if opts.Fresh || s.finishedBefore(c.cp.PR, c.cp.Head, c.cp.UpdatedAt) || !c.cp.refreshRequirements(opts.Input.PR) {
+	preRun := !c.cp.UpdatedAt.IsZero() && c.cp.UpdatedAt.Before(cutoff)
+	if opts.Fresh || preRun || s.finishedBefore(c.cp.PR, c.cp.Head, c.cp.UpdatedAt) || !c.cp.refreshRequirements(opts.Input.PR) {
 		if err := store.DeleteCheckpointFiles(s.dir, key); err != nil {
 			return skip(err)
 		}
@@ -235,8 +248,14 @@ func (c *checkpointCoordinator) finish(opts Options) {
 	now := time.Now()
 	// A standalone finish also retires v7 variants whose different
 	// rendering makes them undiscoverable until a later window change.
-	if err := c.store.RecordFinish(pr, head, now); err != nil && c.logf != nil {
-		c.logf("record checkpoint finish for %s: %v", pr, err)
+	var err error
+	if pr == "" || head == "" {
+		err = c.store.recordLocalFinishLocked(c.cp.Key, now)
+	} else {
+		err = c.store.RecordFinish(pr, head, now)
+	}
+	if err != nil && c.logf != nil {
+		c.logf("record checkpoint finish for %s: %v", c.cp.Key, err)
 	}
 	c.clear()
 	if pr != "" && head != "" {

@@ -219,21 +219,34 @@ func (s *CheckpointStore) RecordFinish(pr, head string, when time.Time) error {
 		return err
 	}
 	defer release()
-	if !s.finishedBefore(pr, head, when) {
-		return s.writeFile(context.Background(), key, store.CheckpointFinishMarker(key), []byte(when.UTC().Format(time.RFC3339Nano)))
+	return s.recordFinishLocked(key, when)
+}
+
+// The caller holds the lease for either a PR revision or a stable input key.
+func (s *CheckpointStore) recordFinishLocked(key string, when time.Time) error {
+	cutoff, err := s.finishCutoff(key)
+	if err != nil || !when.After(cutoff) {
+		return err
 	}
-	return nil
+	return s.writeFile(context.Background(), key, store.CheckpointFinishMarker(key), []byte(when.UTC().Format(time.RFC3339Nano)))
+}
+
+func (s *CheckpointStore) finishCutoff(key string) (time.Time, error) {
+	data, err := os.ReadFile(filepath.Join(s.dir, store.CheckpointFinishMarker(key)))
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Parse(time.RFC3339Nano, string(data))
 }
 
 func (s *CheckpointStore) finishedBefore(pr, head string, written time.Time) bool {
 	if pr == "" || head == "" {
 		return false
 	}
-	data, err := os.ReadFile(filepath.Join(s.dir, store.CheckpointFinishMarker(finishKey(pr, head))))
-	if err != nil {
-		return false
-	}
-	cutoff, err := time.Parse(time.RFC3339Nano, string(data))
+	cutoff, err := s.finishCutoff(finishKey(pr, head))
 	return err == nil && written.Before(cutoff)
 }
 

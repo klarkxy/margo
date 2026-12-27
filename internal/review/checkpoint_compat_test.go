@@ -72,7 +72,17 @@ func TestCheckpointFinishBlocksReuseBeforeSweep(t *testing.T) {
 }
 
 func TestCheckpointStandaloneFinishRetiresOtherLegacyWindow(t *testing.T) {
+	for _, name := range []string{"pr", "local", "local-fresh"} {
+		t.Run(name, func(t *testing.T) { checkStandaloneFinish(t, name) })
+	}
+}
+
+func checkStandaloneFinish(t *testing.T, name string) {
+	t.Helper()
 	opts, _, _, _ := legacyFixture(t)
+	if name != "pr" {
+		opts.Input.Mode, opts.Input.PR, opts.Input.Head = source.ModeWorktree, nil, ""
+	}
 	opts.Input.Diff = checkpointInputDiff(strings.Repeat("large", 20000))
 	opts.checklists = newChecklistSnapshot(t.Context(), opts.Input, false, 0)
 	opts.ContextWindow = 32_000
@@ -89,7 +99,7 @@ func TestCheckpointStandaloneFinishRetiresOtherLegacyWindow(t *testing.T) {
 	if checkpointFingerprint(large, opts, opts.checklists, true) == smallKey || ComputeInputFingerprint(small, opts) != key {
 		t.Fatal("fixture must have two v7 variants and one stable v8 key")
 	}
-	opts.Fresh = true
+	opts.Fresh = name != "local"
 	c, release := beginCheckpoint(opts, large, key)
 	if c == nil {
 		t.Fatal("fresh lease unavailable")
@@ -310,5 +320,72 @@ func TestLegacyUpgradeStripsAttemptRemindersOnWire(t *testing.T) {
 		if len(got) != 3 || got[0].Parts[0].Text != hint || len(got[2].Parts) != 2 || got[2].Parts[0].ToolResult.Content != "evidence" || got[2].Parts[1].Text != agent.DefaultSearchCheckpointPrompt {
 			t.Fatalf("obsolete hint replayed or useful text lost: %+v", got)
 		}
+	}
+}
+
+func TestCheckpointFreshRetryAfterBusyLegacyLease(t *testing.T) {
+	opts, common, old, key := legacyFixture(t)
+	s := opts.Checkpoints
+	if err := s.Save(&Checkpoint{Key: old, Version: checkpointFormatVersion, SurveyDone: true,
+		UpdatedAt: time.Now().Add(-time.Minute), SurveyText: "pre-fresh"}); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := store.AcquireCheckpoint(s.dir, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	scoped, closeRun := s.ForFreshRun()
+	opts.Checkpoints, opts.Fresh = scoped, true
+	c, release := beginCheckpoint(opts, common, key)
+	release() // The run stops before its first save.
+	closeRun()
+	unlock()
+	if c == nil || c.cp.SurveyDone {
+		t.Fatal("fresh attempt did not start cleanly")
+	}
+	opts.Checkpoints, opts.Fresh = NewCheckpointStore(s.dir), false
+	c, release = beginCheckpoint(opts, common, key)
+	if c == nil || c.cp.SurveyDone {
+		release()
+		t.Fatal("retry after restart adopted pre-fresh progress")
+	}
+	c.recordSurveyDone(agent.Result{Text: "this run"}, AgentReport{}, "task")
+	release()
+	c, release = beginCheckpoint(opts, common, key)
+	defer release()
+	if c == nil || c.cp.SurveyText != "this run" {
+		t.Fatal("retry lost fresh progress")
+	}
+	if cp, err := s.Load(old); err != nil || cp == nil || cp.SurveyText != "pre-fresh" {
+		t.Fatal("modified legacy record")
+	}
+}
+
+func TestCheckpointFreshCutoffIsScopedAndFailClosed(t *testing.T) {
+	opts, common, old, key := legacyFixture(t)
+	s := opts.Checkpoints
+	if err := s.Save(&Checkpoint{Key: old, Version: checkpointFormatVersion, SurveyDone: true, SurveyText: "newer", UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(s.dir, store.CheckpointFinishMarker(key))
+	if err := os.WriteFile(marker, []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, fresh := range []bool{true, false} {
+		opts.Fresh = fresh
+		c, release := beginCheckpoint(opts, common, key)
+		release()
+		if c != nil {
+			t.Fatal("unreadable cutoff permitted destructive purge or legacy import")
+		}
+	}
+	if err := os.WriteFile(marker, []byte(time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, release := beginCheckpoint(opts, common, key)
+	defer release()
+	if c == nil || c.cp.SurveyText != "newer" {
+		t.Fatal("cutoff damaged or rejected newer legacy progress")
 	}
 }

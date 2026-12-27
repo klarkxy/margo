@@ -424,8 +424,8 @@ func checkpointLimitExceeded(dir string, groups []*checkpointFiles, limit int64)
 // Reclaim it with the source, or as an orphan if an older client deletes it.
 func CheckpointImportMarker(key string) string { return "." + key + ".imported" }
 
-// Completion cutoffs cover all input keys for one PR revision. Their lifetime
-// is bounded by the same TTL as the records they invalidate.
+// Cutoffs cover one PR revision or all legacy renderings of one stable
+// input key. They expire with the records they invalidate.
 func CheckpointFinishMarker(key string) string { return "." + key + ".finished" }
 
 // A saved result can predate the latest checkpoint that still refers to it.
