@@ -190,16 +190,29 @@ func setupEngineCheckpointRepo(t *testing.T) (localDir, baseSHA, headSHA string)
 	return local, baseSHA, headSHA
 }
 
+type checkpointResumeMode int
+
+const (
+	resumeAfterFailure checkpointResumeMode = iota
+	resumeAfterHandoff
+	resumeDuringFlashReplay
+)
+
 func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testing.T) {
-	testRunnerCheckpointResume(t, false)
+	testRunnerCheckpointResume(t, resumeAfterFailure)
 }
 
 func TestEngineRunnerExecutorResumesCheckpointAcrossHandoffWithDeltaUsage(t *testing.T) {
-	testRunnerCheckpointResume(t, true)
+	testRunnerCheckpointResume(t, resumeAfterHandoff)
 }
 
-func testRunnerCheckpointResume(t *testing.T, handoff bool) {
+func TestEngineRunnerExecutorHandoffDuringFlashReplay(t *testing.T) {
+	testRunnerCheckpointResume(t, resumeDuringFlashReplay)
+}
+
+func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 	t.Helper()
+	handoff, flash := mode != resumeAfterFailure, mode == resumeDuringFlashReplay
 	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
 	store.IsolateUserDirsForTest(t)
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
@@ -256,7 +269,7 @@ func testRunnerCheckpointResume(t *testing.T, handoff bool) {
 		if stage != "d2" || !shouldFailD2 {
 			stageCalls[stage]++
 		}
-		blockD2 := handoff && stage == "d2" && stageCalls[stage] == 1
+		call := stageCalls[stage]
 		mu.Unlock()
 
 		writeSSE := func(content string, inTok, outTok int) {
@@ -272,8 +285,27 @@ func testRunnerCheckpointResume(t *testing.T, handoff bool) {
 		case "d1":
 			writeSSE(`{"findings":[{"kind":"bug","severity":"error","path":"pkg/f1.go","start_line":2,"end_line":2,"title":"d1 bug","scenario":"bad","evidence":[]}]}`, 60, 15)
 		case "d2":
-			if blockD2 {
-				// Leave the first stream open without sending a result or usage.
+			if flash {
+				// Save a tool turn, bill a reasoning-only failure, and interrupt its
+				// compact replay. After restart the next billed failure can retry
+				// but cannot use a second compact instruction or repeat the tool.
+				if !strings.Contains(body, `"reasoning_effort":"low"`) || !strings.Contains(body, `"max_tokens":`) ||
+					strings.Contains(body, "Output limit reached.") != (call == 3) ||
+					strings.Contains(body, `"tool_call_id":"read-f2"`) != (call > 1) {
+					t.Errorf("unexpected Flash history or request policy on d2 call %d", call)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				switch call {
+				case 1:
+					fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"read-f2","function":{"name":"read_file","arguments":"{\"path\":\"pkg/f2.go\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`+"\n\ndata: [DONE]\n\n")
+					return
+				case 2, 4:
+					fmt.Fprint(w, `data: {"error":{"type":"api_error","message":"an empty reply - cut at its length, the whole output spent on reasoning"},"usage":{"prompt_tokens":20,"prompt_cache_hit_tokens":8,"completion_tokens":14,"completion_tokens_details":{"reasoning_tokens":14}}}`+"\n\n")
+					return
+				}
+			}
+			if handoff && ((!flash && call == 1) || (flash && call == 3)) {
+				// Leave this stream open without sending a result or usage.
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.(http.Flusher).Flush()
 				close(d2Started)
@@ -302,6 +334,9 @@ func testRunnerCheckpointResume(t *testing.T, handoff bool) {
 	cfg.Concurrency = 1
 	cfg.ConservativeFilter = &disableFilter
 	cfg.Model = "up/m1"
+	if flash {
+		cfg.Model, cfg.Effort = "up/deepseek-v4.1-flash", "low"
+	}
 	cfg.Plan = "survey"
 	cfg.Providers = []store.ProviderConfig{
 		{Name: "up", Protocol: store.ProtocolOpenAIChat, BaseURL: llmSrv.URL + "/v1"},
@@ -412,8 +447,15 @@ func testRunnerCheckpointResume(t *testing.T, handoff bool) {
 		att0.Trigger != policy.TriggerManual || att0.Params == nil || !att0.Params.Fresh {
 		t.Fatalf("attempt 0 = %+v, want %s / %s without a draft", att0, wantOutcome, wantClass)
 	}
-	if att0.Usage == nil || *att0.Usage != (state.Usage{UncachedInput: 150, Output: 35}) {
-		t.Fatalf("attempt 0 usage = %+v, want 185 tokens (survey 60 + planner 50 + d1 75)", att0.Usage)
+	firstUsage := state.Usage{UncachedInput: 150, Output: 35} // Survey, planner and d1.
+	nextUsage := state.Usage{UncachedInput: 70, Output: 20}   // Completed d2 only.
+	if flash {
+		wantD2 = 5
+		firstUsage = state.Usage{UncachedInput: 172, CacheRead: 8, Output: 51, Reasoning: 14}
+		nextUsage = state.Usage{UncachedInput: 82, CacheRead: 8, Output: 34, Reasoning: 14}
+	}
+	if att0.Usage == nil || *att0.Usage != firstUsage {
+		t.Fatalf("attempt 0 usage = %+v, want %+v", att0.Usage, firstUsage)
 	}
 
 	var saved *review.Checkpoint
@@ -437,8 +479,8 @@ func testRunnerCheckpointResume(t *testing.T, handoff bool) {
 		att1.Trigger != policy.TriggerManual || att1.Params != nil && att1.Params.Fresh {
 		t.Fatalf("attempt 1 = %+v, want manual continuation retry=%d with draft", att1, wantRetry)
 	}
-	if att1.Usage == nil || *att1.Usage != (state.Usage{UncachedInput: 70, Output: 20}) {
-		t.Fatalf("attempt 1 delta usage = %+v, want 90 tokens (d2 only)", att1.Usage)
+	if att1.Usage == nil || *att1.Usage != nextUsage {
+		t.Fatalf("attempt 1 delta usage = %+v, want %+v", att1.Usage, nextUsage)
 	}
 	if handoff {
 		// AttemptView omits the request ID. Check both durable starts to
@@ -457,8 +499,12 @@ func testRunnerCheckpointResume(t *testing.T, handoff bool) {
 		if pending := eng.Book().Request(key); pending != nil {
 			t.Fatalf("completed request still pending: %+v", pending)
 		}
-		if got := eng.StatusSummary(clock.Now()).DayTokens; got != 275 {
-			t.Fatalf("usage across handoff = %d, want 185 + 90", got)
+		wantTokens := int64(275) // 185 from the first pass and 90 from the second.
+		if flash {
+			wantTokens += 12 + 2*34 // One tool turn and two billed cuts, including reasoning.
+		}
+		if got := eng.StatusSummary(clock.Now()).DayTokens; got != wantTokens {
+			t.Fatalf("usage across handoff = %d, want %d", got, wantTokens)
 		}
 	}
 	mu.Lock()

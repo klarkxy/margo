@@ -129,7 +129,7 @@ func TestIterateSSEIdleTimeoutErrorType(t *testing.T) {
 	}
 }
 
-func TestIterateSSEKeepaliveResetsIdleTimer(t *testing.T) {
+func TestIterateSSEKeepaliveDoesNotResetIdleTimer(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
@@ -169,11 +169,9 @@ func TestIterateSSEKeepaliveResetsIdleTimer(t *testing.T) {
 		}
 		events = append(events, ev)
 	}
-	if streamErr != nil {
-		t.Fatalf("stream error: %T %v", streamErr, streamErr)
-	}
-	if len(events) != 1 || events[0].Text != "hello" {
-		t.Fatalf("events %#v", events)
+	var idle *StreamIdleError
+	if !errors.As(streamErr, &idle) || len(events) != 0 || handled {
+		t.Fatalf("heartbeat extended idle deadline: events %v, error %v", events, streamErr)
 	}
 }
 

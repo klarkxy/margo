@@ -4,16 +4,22 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/secret"
+	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
@@ -365,6 +371,371 @@ func TestIncompleteRetryPreservesOtherWorkersLimits(t *testing.T) {
 	h.advance(policy.DefaultAuthCooldown + time.Second)
 	if !h.engine.IsEndpointHealthy("p1/home") || h.engine.IsEndpointHealthy("p2/peer") {
 		t.Fatal("worker-specific cooldowns expired together")
+	}
+}
+
+func TestDistinctUnnamedAndNamedModelBreakers(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Providers = []store.ProviderConfig{{BaseURL: "https://one.invalid"}, {Name: "p2", BaseURL: "https://two.invalid"}}
+	if err := store.ValidateProviders(h.cfg.Providers); err != nil {
+		t.Fatal(err)
+	}
+	const escaped, qualified = "//p2/model", "p2/model"
+	providers := []llm.Provider{{}, {Name: "p2"}}
+	p1, m1, err1 := llm.ResolveModel(escaped, providers)
+	p2, m2, err2 := llm.ResolveModel(qualified, providers)
+	if err1 != nil || err2 != nil || p1.Name == p2.Name || m1 != "p2/model" || m2 != "model" {
+		t.Fatal("invalid endpoint fixture")
+	}
+	h.cfg.Pools = map[string]store.PoolConfig{"daily": {Models: []string{escaped, qualified}}}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	e := h.engine
+	e.RecordEndpointFailure(escaped, &llm.HTTPError{StatusCode: 401})
+	h.barrier()
+	if e.IsEndpointHealthy(escaped) || !e.IsEndpointHealthy(qualified) {
+		t.Fatal("escaped model cooled down a different provider")
+	}
+	if err := e.call(h.ctx, func() error {
+		if !e.breakerOpenUntilForSelection("@daily", h.clock.Now()).IsZero() {
+			t.Error("healthy named candidate was blocked")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.recordEndpointAuth(e.breakerKey(qualified), true)
+	if e.IsEndpointHealthy(escaped) {
+		t.Fatal("unrelated success reset authentication")
+	}
+	single := store.Config{Providers: h.cfg.Providers[:1]}
+	if store.CanonicalModelEndpoint(single, escaped) != store.CanonicalModelEndpoint(single, qualified) {
+		t.Fatal("split aliases on one unnamed provider")
+	}
+}
+
+func TestDispatchKeysSurviveProviderReload(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Providers = []store.ProviderConfig{{BaseURL: "https://old.invalid"}}
+	rx := &RunnerExecutor{Book: h.book}
+	e, err := New(Options{Store: h.store, Book: h.book, Watcher: h.watcher, Executor: rx, Clock: h.clock, LoadConfig: func() (store.Config, error) { return h.cfg, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.engine = e
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	key := e.breakerKey("model")
+	if err := e.call(h.ctx, func() error {
+		h.cfg.Providers = []store.ProviderConfig{{Name: "p2", BaseURL: "https://new.invalid"}}
+		e.reloadConfig()
+		e.publishSnapshot("")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.recordEndpointAuth(key, false)
+	if rx.IsEndpointHealthy(key) || !e.IsEndpointHealthy("model") {
+		t.Fatal("old rejection applied to new provider")
+	}
+	e.recordEndpointAuth(key, true)
+	rx.OnFailover(key, &llm.HTTPError{StatusCode: 429})
+	h.barrier()
+	if rx.IsEndpointHealthy(key) || !e.IsEndpointHealthy("p2/model") {
+		t.Fatal("failover re-resolved a dispatch key")
+	}
+	e.RecordEndpointFailure("model", &llm.HTTPError{StatusCode: 401})
+	h.barrier()
+	e.recordEndpointAuth(key, true)
+	if e.IsEndpointHealthy("model") {
+		t.Fatal("old success reset new provider")
+	}
+}
+
+func TestSameProviderNewAddressIsolatesRunningAttempt(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Model = "model"
+	h.cfg.Providers = []store.ProviderConfig{{Name: "p", BaseURL: "https://old.invalid/v1"}, {Name: "q", BaseURL: "https://other.invalid"}}
+	h.cfg.Pools = map[string]store.PoolConfig{"daily": {Models: []string{"model", "q/peer"}}}
+	h.cfg.Watch.Debounce = "1ms"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "same"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	a := h.awaitStarted()
+	e := h.engine
+	old := e.breakerKey("model")
+	rx := &RunnerExecutor{}
+	rx.bindEngine(e)
+	dispatched := runner.Deps{Config: e.Snapshot().config}
+	rx.bindEndpoints(&dispatched)
+	e.recordEndpointAuth(old, false)
+	if e.IsEndpointHealthy("p/model") {
+		t.Fatal("old alias did not share the rejection")
+	}
+	if err := e.call(h.ctx, func() error {
+		h.cfg.Providers[0].BaseURL = "https://new.invalid/v1"
+		e.reloadConfig()
+		e.publishSnapshot("")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if dispatched.IsEndpointHealthy("model") || !e.IsEndpointHealthy("p/model") || !e.IsEndpointHealthy("model") {
+		t.Error("old cooldown carried into new address")
+	}
+	e.recordEndpointAuth(old, false)
+	e.RecordEndpointFailure("p/model", &llm.HTTPError{StatusCode: 401})
+	h.barrier()
+	e.recordEndpointAuth(old, true)
+	if e.IsEndpointHealthy("model") {
+		t.Error("old success cleared new rejection")
+	}
+	h.advance(policy.DefaultAuthCooldown + time.Second)
+	dispatched.OnFailover("p/model", &llm.HTTPError{StatusCode: 429})
+	h.barrier()
+	if !e.IsEndpointHealthy("model") {
+		t.Error("late old failure affected new address")
+	}
+	e.recordEndpointAuth(e.breakerKey("p/model"), true)
+	e.RecordEndpointFailure("p/model", &llm.HTTPError{StatusCode: 401})
+	h.barrier()
+	if err := e.call(h.ctx, func() error {
+		now := h.clock.Now()
+		if until := e.breakerOpenUntilForSelection("model", now); !until.Equal(now.Add(policy.DefaultAuthCooldown)) {
+			t.Errorf("scheduler cooldown: %v", until)
+		}
+		e.cfg.Model = "@daily"
+		if endpoints := e.admissionEndpointsForPR(nil); len(endpoints) != 1 || endpoints[0] != "q/peer" {
+			t.Errorf("incorrect worker names or admission: %q", endpoints)
+		}
+		e.cfg.Model = "model"
+		if until := e.breakerOpenUntilForSelection("@daily", now); !until.IsZero() {
+			t.Error("healthy peer was blocked")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(policy.DefaultAuthCooldown + time.Second)
+	view := h.finishAndWait(a.ID, ExecResult{Model: "model", Err: &llm.HTTPError{StatusCode: 401},
+		endpointLimits: map[string]error{"q/peer": &llm.HTTPError{StatusCode: 429}}})
+	if view.Model != "model" || !e.IsEndpointHealthy("p/model") || e.IsEndpointHealthy("q/peer") {
+		t.Fatalf("terminal result crossed addresses or dropped peer limit: model=%s", view.Model)
+	}
+}
+
+func TestEndpointHookNamesAndURLIdentity(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Providers = []store.ProviderConfig{{Name: "p", BaseURL: "https://host.invalid/one/v1/"}}
+	key := breakerKeyFor(h.cfg, "model")
+	h.cfg.Providers[0].BaseURL = "https://host.invalid/one"
+	if key != breakerKeyFor(h.cfg, "p/model") {
+		t.Fatal("equivalent /v1 addresses have separate cooldowns")
+	}
+	h.cfg.Providers[0].BaseURL = "https://host.invalid/two"
+	if key == breakerKeyFor(h.cfg, "model") {
+		t.Fatal("different API paths shared a cooldown")
+	}
+	var health, failed string
+	x := RunnerExecutor{
+		IsEndpointHealthy: func(name string) bool { health = name; return true },
+		OnFailover:        func(name string, _ error) { failed = name },
+	}
+	x.bindEngine(h.engine)
+	deps := runner.Deps{Config: h.cfg}
+	x.bindEndpoints(&deps)
+	if !deps.IsEndpointHealthy("model") {
+		t.Fatal("custom health hook lost")
+	}
+	deps.OnFailover("model", &llm.HTTPError{StatusCode: 429})
+	if health != "p/model" || failed != health {
+		t.Fatalf("private key escaped to a custom hook: %q %q", health, failed)
+	}
+}
+
+func TestAliasBreakerAccounting(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Model = "model"
+	h.cfg.Providers = []store.ProviderConfig{{Name: "p1"}, {Name: "p2"}}
+	h.cfg.Pools = map[string]store.PoolConfig{"daily": {Models: []string{"model", "p2/model"}}}
+	h.cfg.Watch.Debounce = "1ms"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "abc"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	att := h.awaitStarted()
+	e := h.engine
+	e.RecordEndpointFailure("model", &llm.HTTPError{StatusCode: 401})
+	h.barrier()
+	if e.IsEndpointHealthy("p1/model") || !e.IsEndpointHealthy("p2/model") {
+		t.Fatal("alias split or providers merged")
+	}
+	e.recordEndpointAuth("p1/model", true)
+	if !e.IsEndpointHealthy("model") {
+		t.Fatal("qualified success did not reset bare model")
+	}
+	h.advance(policy.DefaultAuthCooldown)
+	e.RecordEndpointFailure("model", &llm.HTTPError{StatusCode: 401})
+	e.RecordEndpointFailure("p2/model", &llm.HTTPError{StatusCode: 401})
+	h.barrier()
+	now := h.clock.Now()
+	want := now.Add(policy.DefaultAuthCooldown)
+	if err := e.call(h.ctx, func() error {
+		for _, selection := range []string{"model", "p1/model", "@daily"} {
+			if got := e.breakerOpenUntilForSelection(selection, now); !got.Equal(want) {
+				t.Errorf("cooldown for %s = %v want %v", selection, got, want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(policy.DefaultAuthCooldown)
+	view := h.finishAndWait(att.ID, ExecResult{Model: "model", Err: &llm.HTTPError{StatusCode: 429, RetryAfter: time.Minute}})
+	if view.Model != "model" || e.IsEndpointHealthy("p1/model") || !e.IsEndpointHealthy("p2/model") {
+		t.Fatalf("terminal result lost display name or endpoint isolation: %q", view.Model)
+	}
+}
+
+func TestSkippedReviewDoesNotResetAuthStreak(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Model = "p1/home"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "head"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	att := h.awaitStarted()
+	h.engine.recordEndpointAuth(h.cfg.Model, false)
+	h.advance(policy.DefaultAuthCooldown)
+	h.finishAndWait(att.ID, ExecResult{Model: h.cfg.Model, SkippedNoOp: true})
+	h.engine.recordEndpointAuth(h.cfg.Model, false)
+	now := h.clock.Now()
+	if got := h.engine.breakers.OpenUntil(h.cfg.Model, now); !got.Equal(now.Add(2 * policy.DefaultAuthCooldown)) {
+		t.Fatalf("no-op reset auth streak, open until %v", got)
+	}
+}
+
+type unauthorizedStream struct{}
+
+func (unauthorizedStream) Stream(context.Context, llm.Request) iter.Seq2[llm.Event, error] {
+	return func(yield func(llm.Event, error) bool) {
+		yield(llm.Event{}, &llm.HTTPError{StatusCode: http.StatusUnauthorized})
+	}
+}
+
+func TestUnauthorizedHeadersPrecedeBodyAndRecovery(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		dir := t.TempDir()
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			set := policy.NewBreakerSet()
+			var denied []time.Time
+			ctx = review.WithEndpointAuth(ctx, func(name string, success bool) {
+				if !success {
+					denied = append(denied, time.Now())
+				}
+				set.RecordAuth(name, success, time.Now())
+			})
+			client := &llm.Client{
+				Provider: llm.Provider{Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://provider.invalid"},
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					r, w := io.Pipe()
+					go func() {
+						defer w.Close()
+						time.Sleep(10 * time.Second)
+						set.RecordAuth("p/home", true, time.Now())
+						if canceled {
+							cancel()
+						}
+						select {
+						case <-req.Context().Done():
+						case <-time.After(30 * time.Second):
+						}
+					}()
+					return &http.Response{StatusCode: http.StatusUnauthorized, Body: r}, nil
+				})},
+			}
+			start := time.Now()
+			res, err := review.Run(ctx, review.Options{Input: authReviewInput(dir), Model: "home", EndpointModel: "p/home", Client: client, Artifacts: &review.Artifacts{Dir: dir}})
+			if len(denied) != 1 || !denied[0].Equal(start) {
+				t.Fatalf("cancel=%v rejection times=%v want only %v", canceled, denied, start)
+			}
+			if canceled {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("lost cancellation: %v", err)
+				}
+			} else if policy.ClassifyError(err) != policy.ErrClassProviderRejected {
+				t.Fatalf("lost typed rejection: %v", err)
+			}
+			for name, cause := range review.EndpointFailuresWithLimits(err, "p/home", res.EndpointLimits()) {
+				set.RecordError(name, cause, policy.ClassifyError(cause), time.Now())
+			}
+			if !set.IsHealthy("p/home", time.Now()) {
+				t.Fatal("late body reopened recovered endpoint")
+			}
+		})
+	}
+}
+
+func authReviewInput(dir string) *source.ReviewInput {
+	return &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Diff: &diff.Set{Files: []*diff.File{
+		{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}},
+	}}}
+}
+
+func TestDelayedWorkerAuthFailureIsCountedOnce(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Model = "p1/home"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "head"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	att := h.awaitStarted()
+	at := h.clock.Now()
+	h.engine.recordEndpointAuth(h.cfg.Model, false)
+	h.advance(time.Second)
+	dir := t.TempDir()
+	input := authReviewInput(dir)
+	observed := 0
+	ctx := review.WithEndpointAuth(t.Context(), func(endpoint string, success bool) {
+		if endpoint != h.cfg.Model || success {
+			t.Errorf("unexpected model response: %s success=%v", endpoint, success)
+		}
+		observed++
+		h.engine.recordEndpointAuth(endpoint, success)
+	})
+	res, err := review.Run(ctx, review.Options{Input: input, Model: "home", EndpointModel: h.cfg.Model, Client: unauthorizedStream{}, Artifacts: &review.Artifacts{Dir: dir}})
+	res.Model = h.cfg.Model
+	limits := res.EndpointLimits()
+	if observed != 1 || policy.ClassifyError(err) != policy.ErrClassProviderRejected || policy.ClassifyError(limits[h.cfg.Model]) != policy.ErrClassProviderRejected {
+		t.Fatalf("observations=%d err=%v limits=%v", observed, err, limits)
+	}
+	if got := h.engine.breakers.OpenUntil(h.cfg.Model, h.clock.Now()); !got.Equal(at.Add(policy.DefaultAuthCooldown)) {
+		t.Fatalf("concurrent rejection changed cooldown: %v", got)
+	}
+	// The other workers outlive the original cooldown. Both the failover
+	// callback and the terminal result must retain the cause without replaying it.
+	h.advance(3 * time.Minute)
+	h.engine.RecordEndpointFailure(h.cfg.Model, err)
+	h.barrier()
+	if !h.engine.IsEndpointHealthy(h.cfg.Model) {
+		t.Fatal("failover replayed a rejection")
+	}
+	h.engine.recordEndpointAuth(h.cfg.Model, true)
+	limits["p2/peer"] = &llm.HTTPError{StatusCode: http.StatusTooManyRequests}
+	view := h.finishAndWait(att.ID, ExecResult{Model: h.cfg.Model, Err: err, endpointLimits: limits})
+	if view.ErrorClass != policy.ErrClassProviderRejected || !h.engine.IsEndpointHealthy(h.cfg.Model) || h.engine.IsEndpointHealthy("p2/peer") {
+		t.Fatalf("late rejection or missing peer limit: %+v", view)
 	}
 }
 

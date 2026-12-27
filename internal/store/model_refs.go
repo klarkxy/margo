@@ -182,12 +182,17 @@ func CanonicalModelEndpoint(cfg Config, selection string) string {
 	}
 	if name != "" {
 		if len(cfg.Providers) == 1 && cfg.Providers[0].Name == "" {
-			return trimmed
+			// ResolveModel treats this entire selection as an upstream ID.
+			return "//" + trimmed
 		}
 		return name + "/" + modelID
 	}
 	if len(cfg.Providers) > 0 {
 		if cfg.Providers[0].Name == "" {
+			// Keep a slash-bearing ID distinct from a named provider/model.
+			if strings.Contains(modelID, "/") {
+				return "//" + modelID
+			}
 			return modelID
 		}
 		return cfg.Providers[0].Name + "/" + modelID

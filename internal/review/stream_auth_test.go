@@ -1,0 +1,96 @@
+package review
+
+import (
+	"context"
+	"errors"
+	"io"
+	"iter"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/llm"
+)
+
+type rejectedUsageStream struct{}
+
+func (rejectedUsageStream) Stream(context.Context, llm.Request) iter.Seq2[llm.Event, error] {
+	return func(yield func(llm.Event, error) bool) {
+		if yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{Output: 11}}, nil) {
+			yield(llm.Event{}, &llm.HTTPError{StatusCode: http.StatusUnauthorized})
+		}
+	}
+}
+
+type resultLogger func()
+
+func (l resultLogger) Log(kind string, _ any) {
+	if kind == "stream_result" {
+		l()
+	}
+}
+
+func TestStreamAuthSuccessPrecedesLogAndNewerDenial(t *testing.T) {
+	var signals []bool
+	ctx := WithEndpointAuth(t.Context(), func(endpoint string, success bool) {
+		if endpoint != "p/model" {
+			t.Errorf("unexpected endpoint %s", endpoint)
+		}
+		signals = append(signals, success)
+	})
+	task := []llm.Part{{Kind: llm.PartText, Text: "test"}}
+	cfg := agent.RunConfig{Model: "model", CheckpointModel: "p/model"}
+	// A second worker returns a rejection while the first writes its log.
+	other := cfg
+	cfg.Logger = resultLogger(func() {
+		_, err := runAgent(ctx, rejectedUsageStream{}, other, task)
+		var reported *ReportedAuthError
+		if !errors.As(err, &reported) {
+			t.Fatalf("unreported rejection: %v", err)
+		}
+	})
+	client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", "ok")}}
+	res, err := runAgent(ctx, client, cfg, task)
+	if err != nil || res.Text != "ok" || len(signals) != 2 || !signals[0] || signals[1] {
+		t.Fatalf("auth events out of response order: %v, err=%v", signals, err)
+	}
+}
+
+func TestStreamAuthObservedBeforeCanceledFailureUsage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"type":"response.failed","response":{"usage":{"output_tokens":11},"error":{"code":"invalid_api_key","message":"rejected"}}}`+"\n\n")
+	}))
+	defer server.Close()
+	client := &llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolOpenAIResponses, BaseURL: server.URL}, HTTPClient: server.Client()}
+	for _, stream := range []agent.Streamer{client, rejectedUsageStream{}} {
+		for _, cancelOnUsage := range []bool{true, false} {
+			ctx, cancel := context.WithCancel(t.Context())
+			denials, usage := 0, 0
+			ctx = WithEndpointAuth(ctx, func(name string, success bool) {
+				if name != "p/model" || success {
+					t.Errorf("unexpected auth signal %s success=%v", name, success)
+				}
+				denials++
+			})
+			cfg := agent.RunConfig{Model: "model", CheckpointModel: "p/model", MaxTurns: 2, OnLiveEvent: func(ev agent.LiveEvent) {
+				if ev.Kind == agent.LiveEventFailedUsage {
+					usage += ev.Usage.Output
+					if denials != 1 {
+						t.Error("authentication signal arrived after failure accounting")
+					}
+					if cancelOnUsage {
+						cancel()
+					}
+				}
+			}}
+			res, err := runAgent(ctx, stream, cfg, []llm.Part{{Kind: llm.PartText, Text: "test"}})
+			cancel()
+			var reported *ReportedAuthError
+			if denials != 1 || usage != 11 || res.Usage.Output != 11 || errors.Is(err, context.Canceled) != cancelOnUsage || errors.As(err, &reported) == cancelOnUsage {
+				t.Fatalf("stream=%T cancel=%v denials=%d usage=%d err=%v", stream, cancelOnUsage, denials, usage, err)
+			}
+		}
+	}
+}

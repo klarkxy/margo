@@ -264,6 +264,9 @@ var ErrReviewTimeout = errors.New("review timeout")
 type reviewTimeoutError struct{ timeout time.Duration }
 
 func (e *reviewTimeoutError) Error() string {
+	if e.timeout == 0 {
+		return "service review timed out before a worker became available"
+	}
 	return fmt.Sprintf("timed out after %s of active review time", e.timeout)
 }
 
@@ -276,43 +279,103 @@ func timeoutError(ctx context.Context, err error, timeout time.Duration) error {
 	if err == nil || !errors.Is(err, context.Canceled) || !errors.Is(context.Cause(ctx), ErrReviewTimeout) {
 		return err
 	}
-	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil && budget.parent.Err() != nil {
+	budget, _ := ctx.Value(budgetKey{}).(*timeBudget)
+	if budget != nil && budget.parent.Err() != nil {
 		return err
 	}
-	return &reviewTimeoutError{timeout: timeout}
+	return &reviewTimeoutError{timeout: budget.limit(timeout)}
 }
 
 type budgetKey struct{}
 
 type timeBudget struct {
-	mu      sync.Mutex
-	parent  context.Context
-	timeout time.Duration
-	active  int
-	elapsed time.Duration
-	since   time.Time
-	timer   *time.Timer
-	expired bool
-	closed  bool
-	cancel  context.CancelCauseFunc
+	mu        sync.Mutex
+	parent    context.Context
+	timeout   time.Duration
+	jobWindow func() time.Duration
+	active    int
+	elapsed   time.Duration
+	since     time.Time
+	timer     *time.Timer
+	deadline  time.Time
+	expired   bool
+	closed    bool
+	cancel    context.CancelCauseFunc
 }
 
 func newTimeBudget(parent context.Context, timeout time.Duration, cancel context.CancelCauseFunc) *timeBudget {
 	return &timeBudget{parent: parent, timeout: timeout, cancel: cancel}
 }
 
-func (b *timeBudget) start() {
+// Use one timer for the entire review. When the last active slot is
+// released, only the service deadline can expire. A newly occupied slot
+// recalculates the cap against the remaining job time.
+func (b *timeBudget) reserveJobTime(window func() time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.jobWindow = window
+	b.armLocked(window())
+}
+
+func (b *timeBudget) armLocked(delay time.Duration) {
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	b.deadline = time.Now().Add(delay)
+	var t *time.Timer
+	t = time.AfterFunc(delay, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		// Stop may race a callback already waiting for this lock.
+		if b.timer == t {
+			b.expireLocked()
+		}
+	})
+	b.timer = t
+}
+
+func (b *timeBudget) limit(fallback time.Duration) time.Duration {
+	if b == nil || b.jobWindow == nil {
+		return fallback
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.timeout
+}
+
+// A due callback can be waiting for this mutex. Settle the old interval
+// before changing its occupancy or replacing its timer.
+func (b *timeBudget) checkDeadlineLocked() {
+	if b.timer != nil && !time.Now().Before(b.deadline) {
+		b.expireLocked()
+	}
+}
+
+func (b *timeBudget) start() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.checkDeadlineLocked()
 	if b.expired || b.closed {
-		return
+		return false
 	}
 	b.active++
 	if b.active == 1 {
 		b.since = time.Now()
 		remaining := b.timeout - b.elapsed
-		b.timer = time.AfterFunc(remaining, b.fire)
+		if b.jobWindow != nil {
+			// A wait costs no active time, but the job deadline kept moving
+			// closer. Never return time spent by earlier workers or passes.
+			remaining = min(remaining, b.jobWindow())
+			b.timeout = b.elapsed + remaining
+		}
+		if remaining <= 0 {
+			b.expireLocked()
+			b.active--
+			return false
+		}
+		b.armLocked(remaining)
 	}
+	return true
 }
 
 func (b *timeBudget) stop() {
@@ -321,10 +384,13 @@ func (b *timeBudget) stop() {
 	if b.active <= 0 {
 		return
 	}
+	b.checkDeadlineLocked()
 	b.active--
 	if b.active == 0 {
 		b.elapsed += time.Since(b.since)
-		if b.timer != nil {
+		if b.jobWindow != nil && !b.expired && !b.closed {
+			b.armLocked(b.jobWindow())
+		} else if b.timer != nil {
 			b.timer.Stop()
 			b.timer = nil
 		}
@@ -333,14 +399,21 @@ func (b *timeBudget) stop() {
 
 func (b *timeBudget) fire() {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.expireLocked()
+}
+
+func (b *timeBudget) expireLocked() {
 	if b.expired || b.closed {
-		b.mu.Unlock()
 		return
 	}
+	if b.active == 0 && b.jobWindow != nil {
+		// We ran out of wall time waiting for a slot. Only charge work
+		// that actually ran, even if this was the first acquisition.
+		b.timeout = b.elapsed
+	}
 	b.expired = true
-	cancel := b.cancel
-	b.mu.Unlock()
-	cancel(ErrReviewTimeout)
+	b.cancel(ErrReviewTimeout)
 }
 
 func (b *timeBudget) fired() bool {

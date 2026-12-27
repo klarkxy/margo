@@ -27,6 +27,9 @@ func (e *Engine) reloadConfig() {
 		return
 	}
 	delete(e.loggedOnce, "config")
+	// Dispatch callbacks and published snapshots retain this list across
+	// reloads, even when the loader reuses its backing array.
+	cfg.Providers = slices.Clone(cfg.Providers)
 	changed := !e.haveConfig || !reflect.DeepEqual(cfg, e.cfg)
 	if changed {
 		for _, pr := range e.prs {
@@ -386,7 +389,7 @@ func (e *Engine) admissionEndpointsForPR(pr *prState) []string {
 	}
 	healthy := make([]string, 0, len(members))
 	for _, member := range members {
-		if e.IsEndpointHealthy(member) {
+		if e.breakers.IsHealthy(breakerKeyFor(e.cfg, member), e.clock.Now()) {
 			healthy = append(healthy, store.CanonicalModelEndpoint(e.cfg, member))
 		}
 	}
@@ -759,7 +762,10 @@ func (e *Engine) breakerOpenUntilForSelection(selection string, now time.Time) t
 	}
 	candidates, _, _, err := store.ExpandModelCandidates(e.cfg, selection)
 	if err != nil {
-		return e.breakers.OpenUntil(selection, now)
+		return e.breakers.OpenUntil(breakerKeyFor(e.cfg, selection), now)
+	}
+	for i, name := range candidates {
+		candidates[i] = breakerKeyFor(e.cfg, name)
 	}
 	return e.breakers.OpenUntilForCandidates(candidates, now)
 }
