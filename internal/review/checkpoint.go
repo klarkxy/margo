@@ -131,7 +131,7 @@ func (s *CheckpointStore) Load(key string) (*Checkpoint, error) {
 	if !info.Mode().IsRegular() || info.ModTime().Before(time.Now().Add(-store.CheckpointTTL)) {
 		return nil, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := store.ReadSnapshotFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -235,7 +235,7 @@ func (s *CheckpointStore) recordFinishLocked(key string, when time.Time) error {
 }
 
 func (s *CheckpointStore) finishCutoff(key string) (time.Time, error) {
-	data, err := os.ReadFile(filepath.Join(s.dir, store.CheckpointFinishMarker(key)))
+	data, err := store.ReadSnapshotFile(filepath.Join(s.dir, store.CheckpointFinishMarker(key)))
 	if errors.Is(err, os.ErrNotExist) {
 		return time.Time{}, nil
 	}
