@@ -101,7 +101,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
 			RequestID: requestIDs[view.ID], FreshPending: ev.FreshPending,
 			Outcome: view.Outcome, UserCanceled: ev.UserCanceled, ErrorClass: view.ErrorClass,
-			StartedAt: view.StartedAt, FinishedAt: view.FinishedAt,
+			StartedAt: view.StartedAt, FinishedAt: view.FinishedAt, JobTimeout: view.jobTimeout,
 		})
 	}
 
@@ -133,7 +133,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 				Trigger:   trigger,
 				Retry:     ev.Retry,
 				Params:    paramsCopy,
-				StartedAt: ev.At,
+				StartedAt: ev.At, jobTimeout: ev.JobTimeout,
 			}
 			started[ev.ID] = view
 			e.indexStartedAttempt(view)
@@ -269,13 +269,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	e.restoreDeferredPublications()
 
 	if readiness != "recovery_failed" && e.publisher != nil {
-		for _, draftID := range e.book.PendingIntents() {
-			draft, err := e.book.LoadDraft(draftID)
-			if err != nil || draft.PublishIntent == nil {
-				continue
-			}
-			e.reconciles = append(e.reconciles, pendingReconcile{draftID: draftID, intentID: draft.PublishIntent.ID, repo: draft.Owner + "/" + draft.Repo})
-		}
+		e.queuePendingReconciles(false)
 		e.resumeReconciles()
 	}
 
@@ -296,10 +290,35 @@ type pendingReconcile struct {
 	notBefore               time.Time
 }
 
+// Startup also recovers ambiguous submissions. An account change only
+// rechecks already submitted reviews, never initiates a new publication.
+func (e *Engine) queuePendingReconciles(receiptsOnly bool) {
+	queued := make(map[string]string, len(e.reconciles))
+	for _, job := range e.reconciles {
+		queued[job.draftID] = job.intentID
+	}
+	for _, id := range e.book.PendingIntents() {
+		draft, err := e.book.LoadDraft(id)
+		if err != nil || draft.PublishIntent == nil || draft.PublishIntent.ID == "" || queued[id] == draft.PublishIntent.ID {
+			continue
+		}
+		if receiptsOnly && (draft.Posted == nil || draft.Posted.Partial || draft.Reply != nil) {
+			continue
+		}
+		e.reconciles = append(e.reconciles, pendingReconcile{draftID: id, intentID: draft.PublishIntent.ID, repo: draft.Owner + "/" + draft.Repo})
+	}
+}
+
 // Leave held drafts unclaimed. Independent repositories can still make progress.
 func (e *Engine) resumeReconciles() {
-	if e.shutdown || e.recoveryFailed || e.reconciling || len(e.reconciles) == 0 {
+	if e.shutdown || e.recoveryFailed || e.reconciling || e.publisher == nil {
 		return
+	}
+	// Coalesce switches during a running reconciliation. Rescan only after
+	// its claim is released and preserve any existing read cooldown.
+	if e.recheckReceipts {
+		e.recheckReceipts = false
+		e.queuePendingReconciles(true)
 	}
 	for i, job := range e.reconciles {
 		status := e.readStatus(job.repo, "get")
@@ -354,9 +373,20 @@ func (e *Engine) reconcilePending(job pendingReconcile) {
 				break
 			}
 		}
-		if errors.Is(err, store.ErrPublishPending) && e.bgCtx.Err() == nil {
-			if draft, loadErr := e.book.LoadDraft(draftID); loadErr == nil && draft.Posted == nil && draft.PublishIntent != nil &&
-				draft.PublishIntent.ID == intentID && !draft.PublishIntent.RateLimited &&
+		if err == nil || e.bgCtx.Err() != nil {
+			break
+		}
+		if errors.Is(err, store.ErrPublishPending) {
+			draft, loadErr := e.book.LoadDraft(draftID)
+			if loadErr != nil || draft.PublishIntent == nil || draft.PublishIntent.ID != intentID {
+				break
+			}
+			// Rebind only for a saved receipt, using the bounded backoffs
+			// above. A rotation cannot authorize resending a review.
+			if draft.Posted != nil && errors.Is(err, gh.ErrPublicationCredentialChanged) {
+				continue
+			}
+			if draft.Posted == nil && !draft.PublishIntent.RateLimited &&
 				!draft.PublishIntent.Rejected422 && !draft.PublishIntent.RejectedWithoutReview {
 				startedAt := draft.PublishIntent.StartedAt
 				if startedAt.IsZero() {
@@ -370,25 +400,21 @@ func (e *Engine) reconcilePending(job pendingReconcile) {
 				}
 			}
 		}
-		if err == nil || !gh.IsTransient(err) || e.bgCtx.Err() != nil {
+		if !gh.IsTransient(err) {
 			break
 		}
 	}
 finish:
-	var posted *store.PostRecord
-	if lastErr == nil {
-		if draft, err := e.book.LoadDraft(draftID); err == nil && draft.Status == store.DraftPosted && draft.Posted != nil {
-			rec := *draft.Posted
-			posted = &rec
-		}
-	}
-	k, kerr := e.draftKey(draftID)
 	e.send(func() {
 		e.inFlightPubs--
 		e.reconciling = false
 		defer e.resumeReconciles()
+		// Another confirmation may have replaced the intent since the
+		// worker released its claim. Check the book at actor delivery.
+		draft, loadErr := e.book.LoadDraft(draftID)
 		var held *heldRead
-		if !e.shutdown && (errors.As(lastErr, &held) || !job.notBefore.IsZero()) {
+		if !e.shutdown && loadErr == nil && draft.PublishIntent != nil && draft.PublishIntent.ID == intentID &&
+			(errors.As(lastErr, &held) || !job.notBefore.IsZero()) {
 			if held != nil {
 				job.blocked = &held.key
 			}
@@ -397,14 +423,16 @@ finish:
 		}
 		if lastErr != nil {
 			e.logf("reconcile publish %s: %v", draftID, lastErr)
-		} else if posted != nil {
-			e.recordReconciledPublish(draftID, *posted)
+		} else if loadErr == nil && draft.Status == store.DraftPosted && draft.PublishIntent == nil &&
+			draft.Posted != nil && draft.Posted.PublishID == intentID {
+			e.recordReconciledPublish(draftID, *draft.Posted)
 			e.enqueueAutoReplies(draftID)
 		}
 		if e.shutdown {
 			return
 		}
-		if kerr == nil {
+		if loadErr == nil {
+			k := state.NewPRKey(draft.Owner, draft.Repo, draft.Number)
 			e.decideAndDispatch([]state.PRKey{k})
 		} else {
 			e.decideAndDispatch(nil)
@@ -456,14 +484,6 @@ func (e *Engine) pr(key state.PRKey) *prState {
 		e.prs[key] = pr
 	}
 	return pr
-}
-
-func (e *Engine) draftKey(id string) (state.PRKey, error) {
-	draft, err := e.book.LoadDraft(id)
-	if err != nil {
-		return state.PRKey{}, err
-	}
-	return state.NewPRKey(draft.Owner, draft.Repo, draft.Number), nil
 }
 
 func (e *Engine) send(fn func()) {

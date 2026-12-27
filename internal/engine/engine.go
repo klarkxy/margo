@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -57,6 +58,7 @@ type Attempt struct {
 	Head               string
 	Trigger            policy.Trigger
 	Priority           bool
+	JobTimeout         time.Duration
 	Retry              int
 	RequestID          string
 	Params             state.ReviewParams
@@ -70,6 +72,7 @@ type Attempt struct {
 type Progress struct{ Stage, Head string }
 
 type ExecResult struct {
+	retryIfTime    *review.IncompleteRetryableError
 	endpointLimits map[string]error
 	rejected       map[state.RecheckKey]bool
 	closedRequests map[int64]bool
@@ -138,6 +141,8 @@ const (
 )
 
 type runningAttempt struct {
+	endpointConfig  store.Config // Resolve shorthand against the provider selected at dispatch.
+	selection       string
 	obsoleteAt      time.Time // First observation superseding this worker, never its exit time.
 	stopAfterHold   bool
 	awaitingHandoff bool
@@ -248,6 +253,7 @@ type PRView struct {
 }
 
 type AttemptView struct {
+	jobTimeout  time.Duration       // Effective execution cap from the start event, including shortened retries.
 	login       string              // Journal owner, used only to scope the current run.
 	boundLogin  string              // In-process owner bound once initial discovery verifies the live client.
 	client      *gh.Client          // Live GitHub client when started before identity discovery.
@@ -267,6 +273,7 @@ type AttemptView struct {
 	ErrorClass  policy.ErrorClass   `json:"error_class,omitempty"`
 	Error       string              `json:"error,omitempty"`
 	DraftID     string              `json:"draft_id,omitempty"`
+	DraftKind   store.DraftKind     `json:"draft_kind,omitempty"`
 	Model       string              `json:"model,omitempty"`
 	ModelSource string              `json:"model_source,omitempty"`
 	LogDir      string              `json:"log_dir,omitempty"`
@@ -376,6 +383,7 @@ type Engine struct {
 	inFlightPubs         int
 	reconciles           []pendingReconcile
 	reconciling          bool
+	recheckReceipts      bool
 	loopDone             chan struct{}
 
 	bgCtx        context.Context
@@ -457,26 +465,10 @@ func New(opts Options) (*Engine, error) {
 	switch rx := opts.Executor.(type) {
 	case *RunnerExecutor:
 		if rx != nil {
-			if rx.Pool == nil {
-				rx.Pool = e.pool
-			}
-			if rx.IsEndpointHealthy == nil {
-				rx.IsEndpointHealthy = e.IsEndpointHealthy
-			}
-			if rx.OnFailover == nil {
-				rx.OnFailover = e.RecordEndpointFailure
-			}
+			rx.bindEngine(e)
 		}
 	case RunnerExecutor:
-		if rx.Pool == nil {
-			rx.Pool = e.pool
-		}
-		if rx.IsEndpointHealthy == nil {
-			rx.IsEndpointHealthy = e.IsEndpointHealthy
-		}
-		if rx.OnFailover == nil {
-			rx.OnFailover = e.RecordEndpointFailure
-		}
+		rx.bindEngine(e)
 		e.executor = rx
 	}
 	e.publishSnapshot("starting")
@@ -519,11 +511,55 @@ func prKeyOrder(keys []state.PRKey) {
 	})
 }
 
+// Breakers follow the actual provider target. Keep its address private
+// and leave the public model name and worker concurrency bucket unchanged.
+func breakerKeyFor(cfg store.Config, selection string) string {
+	key := store.CanonicalModelEndpoint(cfg, selection)
+	if key == "" || store.IsPoolSyntax(key) {
+		return key
+	}
+	name, _, err := store.ParseModelSelection(key)
+	if err != nil {
+		return key
+	}
+	for _, provider := range cfg.Providers {
+		if provider.Name == name && provider.BaseURL != "" {
+			// Match the URL joining rules for /v1 requests.
+			base := strings.TrimSuffix(strings.TrimRight(provider.BaseURL, "/"), "/v1")
+			target := sha256.Sum256([]byte(base))
+			return key + "\x00" + hex.EncodeToString(target[:])
+		}
+	}
+	return key
+}
+
+// Callbacks can run outside the actor. Read the published configuration
+// for bare names, never the actor's mutable config.
+func (e *Engine) breakerKey(endpoint string) string {
+	return breakerKeyFor(e.Snapshot().config, endpoint)
+}
+
 func (e *Engine) IsEndpointHealthy(endpoint string) bool {
-	return e.breakers.IsHealthy(endpoint, e.clock.Now())
+	return e.healthyKey(e.breakerKey(endpoint))
+}
+
+// Worker callbacks already resolved the key with the dispatch config.
+// Reinterpreting a bare key after a reload could affect a new provider.
+func (e *Engine) healthyKey(key string) bool {
+	return e.breakers.IsHealthy(key, e.clock.Now())
+}
+
+func (e *Engine) recordEndpointAuth(key string, success bool) {
+	if e.breakers.RecordAuth(key, success, e.clock.Now()) {
+		e.send(func() { e.decideAndDispatch(nil) })
+	}
 }
 
 func (e *Engine) RecordEndpointFailure(endpoint string, err error) {
+	e.recordFailureForKey(e.breakerKey(endpoint), err)
+}
+
+func (e *Engine) recordFailureForKey(endpoint string, err error) {
 	if err == nil {
 		return
 	}

@@ -124,7 +124,7 @@ func (h *Handler) swapGitHubClient(ctx context.Context, client *gh.Client, ghCfg
 		h.onGitHubChanged(ctx, client, ghCfg)
 	}
 	if h.engine != nil {
-		h.engine.ConfigChanged()
+		h.engine.GitHubChanged()
 		_, _ = h.engine.RefreshWatch(ctx)
 	}
 }

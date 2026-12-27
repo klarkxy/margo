@@ -212,19 +212,27 @@ func TestDirectionWrapUpResumesPendingCause(t *testing.T) {
 
 func TestHeavyDirectionHardCeilingPreservesWrapUpPrefix(t *testing.T) {
 	opts := Options{Input: makeDiffInput(t, 1, 1_300), Model: "home", Plan: "survey", Intensity: store.IntensityHeavy, ContextWindow: 256_000}
-	s := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", "Survey facts."), terminalEvents("", directionsJSON(1))}}
-	for i := range 45 {
+	// Xlarge plans require independent directions. Run them serially so
+	// the script can check exact thresholds for each worker in isolation.
+	opts.Pool = NewWorkerPool(1)
+	s := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", "Survey facts."), terminalEvents("", directionsJSON(2))}}
+	for i := range 2 * 45 {
 		s.responses = append(s.responses, wrapUpRead(fmt.Sprintf("read-%d", i), llm.Usage{Output: 2_000}))
 	}
 	opts.Client = s
 	res, err := Run(t.Context(), opts)
-	report := agentReportByName(t, res, "reviewer-d1")
-	if err == nil || len(s.requests) != 2+45 || report.Stats.Turns != 45 || report.Stats.StopReason != agent.StopReasonTurns || !report.Stats.LimitReminderFired {
-		t.Fatalf("hard limit: requests=%d stats=%+v err=%v", len(s.requests), report.Stats, err)
+	if err == nil || len(s.requests) != 2+2*45 {
+		t.Fatalf("hard limit: requests=%d err=%v", len(s.requests), err)
+	}
+	for _, name := range []string{"reviewer-d1", "reviewer-d2"} {
+		report := agentReportByName(t, res, name)
+		if report.Stats.Turns != 45 || report.Stats.StopReason != agent.StopReasonTurns || !report.Stats.LimitReminderFired {
+			t.Fatalf("hard limit for %s: stats=%+v", name, report.Stats)
+		}
 	}
 	checkWrapUpPrefix(t, s.requests[0], s.requests...)
 	for i, req := range s.requests[2:] {
-		turn := i + 1
+		turn := i%45 + 1
 		wantOutput, wantTurn := 0, 0
 		if turn > 24 {
 			wantOutput = 1
@@ -232,7 +240,8 @@ func TestHeavyDirectionHardCeilingPreservesWrapUpPrefix(t *testing.T) {
 		if turn > 33 {
 			wantTurn = 1
 		}
-		if hintCount(req, directionOutputMessage) != wantOutput || hintCount(req, defaultSoftTurnWrapUpMessage) != wantTurn || (req.ToolChoice == llm.ToolChoiceNone) != (turn > 43) {
+		if hintCount(req, directionOutputMessage) != wantOutput || hintCount(req, defaultSoftTurnWrapUpMessage) != wantTurn ||
+			hintCount(req, defaultSoftBudgetWrapUpMessage) != 0 || (req.ToolChoice == llm.ToolChoiceNone) != (turn > 43) {
 			t.Fatalf("unexpected hint or tool choice at turn %d: output=%d turn=%d tools=%q", turn, hintCount(req, directionOutputMessage), hintCount(req, defaultSoftTurnWrapUpMessage), req.ToolChoice)
 		}
 	}
@@ -302,6 +311,53 @@ func TestHeavySurveyHardCeilingPreservesWrapUpPrefix(t *testing.T) {
 	}
 }
 
+func TestHeavySurveyCorrectionAtTurnCeiling(t *testing.T) {
+	for _, cutAt := range []int{59, 60} {
+		t.Run(fmt.Sprintf("cut at turn %d", cutAt), func(t *testing.T) {
+			opts, key := planningCheckpoint(t, 1300)
+			opts.ContextWindow = 256_000
+			opts.surveyTaskText = "survey"
+			opts.Pool = NewWorkerPool(1)
+			cp := newCheckpointCoordinator(opts.Checkpoints, key, opts.Model, false)
+			s := &sequenceStreamer{}
+			for i := 1; i < cutAt; i++ {
+				s.responses = append(s.responses, toolCallEvents(fmt.Sprintf("read-%d", i), "read_file", `{"path":"x.go"}`))
+			}
+			s.responses = append(s.responses, terminalEvents("", cutSurvey), terminalEvents("", completeSurvey))
+			opts.Client = s
+			common := CommonPrompts{Repository: "repository", Change: "change"}
+			res, _, err := runSurvey(t.Context(), opts, common, []agent.Tool{staticReadTool{out: "contents"}}, nil, cp, func(string, llm.Usage) {})
+			if len(s.requests) != 60 || res.Stats.Turns != 60 || res.Stats.StopReason != agent.StopReasonTurns || !res.Stats.LimitReminderFired {
+				t.Fatalf("survey ceiling: calls=%d stats=%+v err=%v", len(s.requests), res.Stats, err)
+			}
+			for _, req := range s.requests[58:] {
+				if req.ToolChoice != llm.ToolChoiceNone || hintCount(req, surveyTurnMessage) != 1 {
+					t.Fatal("hard wrap-up re-enabled tools or lost the soft reminder")
+				}
+			}
+			if cutAt == 59 {
+				last := s.requests[59]
+				if err != nil || res.Text != completeSurvey || res.Stats.FormatRetries != 1 ||
+					hintCount(last, surveyCompletionTask) != 1 || last.MaxTokens <= 0 {
+					t.Fatalf("missing bounded correction: stats=%+v err=%v", res.Stats, err)
+				}
+				return
+			}
+			var retry *IncompleteRetryableError
+			if !errors.As(err, &retry) || !errors.Is(err, errIncompleteSurvey) || res.Stats.FormatRetries != 0 {
+				t.Fatalf("expected retryable survey failure: stats=%+v err=%v", res.Stats, err)
+			}
+			restored := newCheckpointCoordinator(opts.Checkpoints, key, opts.Model, false)
+			if _, exists := restored.cp.InProgressAgents["survey"]; exists {
+				t.Fatal("exhausted survey was not retired")
+			}
+			if prior, _ := restored.agentHooks("survey", agent.RunConfig{Model: opts.Model, MaxTurns: 60}); prior != nil {
+				t.Fatal("resumed the exhausted survey")
+			}
+		})
+	}
+}
+
 func truncatedWrapUpReply() []llm.Event {
 	events := terminalEvents("", "partial")
 	events[len(events)-1].StopReason = "length"
@@ -310,33 +366,45 @@ func truncatedWrapUpReply() []llm.Event {
 
 func TestSurveyRestartAfterDisabledToolsExhausted(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		first []llm.Event
-		stop  agent.StopReason
+		name     string
+		first    []llm.Event
+		refusals int
 	}{
-		{"context", wrapUpRead("large", llm.Usage{UncachedInput: 127_000}), agent.StopReasonContextWindow},
-		{"format repair", truncatedWrapUpReply(), agent.StopReasonNone},
+		{"context", wrapUpRead("large", llm.Usage{UncachedInput: 127_000}), 3},
+		{"completion", wrapUpRead("before-cut", llm.Usage{Output: 3}), 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := Options{Input: makeDiffInput(t, 1, 20), Model: "home", Plan: "survey", Checkpoints: NewCheckpointStore(t.TempDir()), ContextWindow: 256_000}
 			s := &sequenceStreamer{responses: [][]llm.Event{tc.first}}
-			for i := range 3 {
+			if tc.name == "completion" {
+				s.responses = append(s.responses, truncatedWrapUpReply())
+			}
+			for i := range tc.refusals {
 				s.responses = append(s.responses, wrapUpRead(fmt.Sprintf("refused-%d", i), llm.Usage{}))
 			}
 			opts.Client = s
 			_, err := Run(t.Context(), opts)
-			var disabled *agent.DisabledToolsError
-			if !errors.As(err, &disabled) || disabled.Reason != tc.stop || len(s.requests) != 4 {
-				t.Fatalf("expected exhausted survey, got %v after %d requests", err, len(s.requests))
+			if len(s.requests) != len(s.responses) || s.requests[len(s.requests)-1].ToolChoice != llm.ToolChoiceNone {
+				t.Fatalf("unexpected survey requests: got %d, want %d, err=%v", len(s.requests), len(s.responses), err)
 			}
-			// A clean transcript alone is insufficient. A refusal during
-			// the new repair must still leave room for the final answer.
-			next, result := wrapUpAttempt(t, opts, wrapUpRead("fresh", llm.Usage{Output: 3}),
-				truncatedWrapUpReply(), wrapUpRead("refused-once", llm.Usage{}),
-				terminalEvents("", "Survey facts."), terminalEvents("", directionsJSON(1)), terminalEvents("", `{"findings":[]}`))
+			var disabled *agent.DisabledToolsError
+			var retry *IncompleteRetryableError
+			if tc.name == "completion" {
+				if !errors.As(err, &retry) || !errors.Is(err, errIncompleteSurvey) {
+					t.Fatalf("expected a retryable incomplete survey, got %v", err)
+				}
+			} else if !errors.As(err, &disabled) || disabled.Reason != agent.StopReasonContextWindow {
+				t.Fatalf("expected exhausted context wrap-up, got %v", err)
+			}
+			// The next attempt gets a fresh hard wrap-up allowance. After
+			// one refusal it can still repair a cut-off answer exactly once.
+			next, result := wrapUpAttempt(t, opts, wrapUpRead("fresh", llm.Usage{UncachedInput: 127_000}),
+				wrapUpRead("refused-once", llm.Usage{}), truncatedWrapUpReply(),
+				terminalEvents("", completeSurvey), terminalEvents("", directionsJSON(1)), terminalEvents("", `{"findings":[]}`))
 			stats := agentReportByName(t, result, "survey").Stats
 			if next[0].ToolChoice == llm.ToolChoiceNone || !reflect.DeepEqual(next[0].Messages, s.requests[0].Messages) ||
-				next[2].ToolChoice != llm.ToolChoiceNone || stats.Turns != 4 || stats.FormatRetries != 1 {
+				next[1].ToolChoice != llm.ToolChoiceNone || next[2].ToolChoice != llm.ToolChoiceNone || next[3].ToolChoice != llm.ToolChoiceNone ||
+				stats.Turns != 4 || stats.FormatRetries != 1 || stats.StopReason != agent.StopReasonContextWindow {
 				t.Fatal("replayed exhausted survey progress")
 			}
 		})
@@ -354,7 +422,7 @@ func TestPlannerRestartsAfterLastTurnRefusal(t *testing.T) {
 	run := func(s agent.Streamer) (AgentReport, error) {
 		opts.Client = s
 		cp := newCheckpointCoordinator(store, key, opts.Model, false)
-		_, _, report, _, err := runPlanner(t.Context(), opts, CommonPrompts{}, survey, nil, nil, cp, func(string, llm.Usage) {})
+		_, _, report, _, err := runPlanner(t.Context(), opts, CommonPrompts{}, survey, opts.Input.Diff.Reviewed(), nil, nil, cp, func(string, llm.Usage) {})
 		return report, err
 	}
 	// The first tool turn already sets StopReasonTurns. A provider

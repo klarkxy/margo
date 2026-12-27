@@ -1,0 +1,158 @@
+package policy
+
+import (
+	"math"
+	"time"
+
+	"github.com/klarkxy/margo/internal/state"
+)
+
+// A short failure keeps the ordinary schedule. A long failure waits for
+// one sixth of its duration, up to a quarter hour.
+func retryBackoff(last AttemptSummary, next int) time.Duration {
+	return max(Backoff(next), longFailureDelay(last))
+}
+
+func longFailureDelay(a AttemptSummary) time.Duration {
+	elapsed := a.FinishedAt.Sub(a.StartedAt)
+	if a.StartedAt.IsZero() || elapsed < 30*time.Minute {
+		return 0
+	}
+	return min(elapsed/6, 15*time.Minute)
+}
+
+func latestFailureID(seq []AttemptSummary) string {
+	for i := len(seq) - 1; i >= 0; i-- {
+		if seq[i].Outcome == state.OutcomeFailed || seq[i].Outcome == state.OutcomeTimedOut {
+			return seq[i].ID
+		}
+	}
+	return ""
+}
+
+func (d *Decision) exhaustRetryTime(seq []AttemptSummary) {
+	d.Action, d.Reason = ActionIdle, ReasonFailed
+	d.FailedAttemptID = latestFailureID(seq)
+	if d.FailedAttemptID == "" {
+		d.InterruptedBudgetID = seq[len(seq)-1].ID
+	}
+}
+
+// ManualRetryTimeExhausted reconstructs the result after an unwatched
+// manual request has been cleared. Without an ID we cannot separate legacy
+// requests once their creation timestamps are gone.
+func ManualRetryTimeExhausted(history []AttemptSummary, latestID string, job time.Duration) bool {
+	return len(history) > 0 && history[len(history)-1].ID == latestID && exhaustedManualAttempts(history, job) != nil
+}
+
+// Keep the last request's evidence after clearing it. The per-head budget
+// can include older attempts from different requests and accounts.
+func exhaustedManualAttempts(history []AttemptSummary, job time.Duration) []AttemptSummary {
+	if len(history) == 0 {
+		return nil
+	}
+	last := history[len(history)-1]
+	if last.Trigger != TriggerManual || last.RequestID == "" || last.Outcome != state.OutcomeInterrupted {
+		return nil
+	}
+	seq := manualAttempts(history, &state.Request{ID: last.RequestID})
+	if _, exhausted := retryTimeLimit(seq, job); exhausted {
+		return seq
+	}
+	return nil
+}
+
+// A fresh manual request has its own allowance. An explicitly requested
+// batch retry gets one job. Before launching more automatic work, watch
+// counts failed, timed-out and interrupted PR reviews of the same head.
+// Targeted rechecks and time between attempts are outside this budget.
+func retryTimeLimit(seq []AttemptSummary, job time.Duration) (time.Duration, bool) {
+	if job <= 0 {
+		return 0, false
+	}
+	remaining := job + min(job/2, math.MaxInt64-job)
+	for _, a := range seq {
+		if a.Trigger != TriggerWatch && a.Trigger != TriggerManual && a.Trigger != TriggerBatchRetry {
+			continue
+		}
+		if a.Outcome != state.OutcomeFailed && a.Outcome != state.OutcomeInterrupted && a.Outcome != state.OutcomeTimedOut {
+			continue
+		}
+		if a.StartedAt.IsZero() || !a.FinishedAt.After(a.StartedAt) {
+			continue
+		}
+		elapsed := a.FinishedAt.Sub(a.StartedAt)
+		if a.Outcome == state.OutcomeInterrupted {
+			// An accepted service handoff continues this attempt. It keeps
+			// the previous failures' time charges and all recorded token usage.
+			if a.ErrorClass == ErrClassHandoff {
+				continue
+			}
+			// An orphan's exact stop time is unknown. Charge the upper bound
+			// through restart, including possible downtime before the historical
+			// deadline, so crashes cannot reset retries.
+			limit := a.JobTimeout
+			if limit <= 0 { // Legacy start events did not record the effective cap.
+				limit = job
+			}
+			elapsed = min(elapsed, limit)
+		}
+		remaining -= elapsed
+		if remaining <= 0 {
+			return 0, true
+		}
+	}
+	if remaining >= job {
+		return 0, false
+	}
+	return remaining, false
+}
+
+// RecordAuth observes a completed model request or an authentication rejection.
+// It never clears ordinary failures, quota or rate limits. The return value
+// indicates a change in availability that may require a scheduling update.
+func (s *BreakerSet) RecordAuth(endpoint string, success bool, at time.Time) bool {
+	if s == nil {
+		return false
+	}
+	key := normalizeEndpointKey(endpoint)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.breakers[key]
+	if b == nil {
+		b = NewBreaker()
+		s.breakers[key] = b
+	}
+	before := b.OpenUntil(at)
+	if success {
+		b.recordAuthSuccess(at)
+	} else {
+		b.recordAuthFailure(at)
+	}
+	return !before.Equal(b.OpenUntil(at))
+}
+
+func (b *Breaker) recordAuthSuccess(at time.Time) {
+	if at.Before(b.lastAuth) {
+		return
+	}
+	b.lastAuth = at
+	b.authCooldown = 0
+	b.authUntil = time.Time{}
+}
+
+func (b *Breaker) recordAuthFailure(at time.Time) {
+	if at.Before(b.lastAuth) {
+		return
+	}
+	b.lastAuth = at
+	// Concurrent requests rejected during the same cooldown count once.
+	if at.Before(b.authUntil) {
+		return
+	}
+	if at.Sub(b.authUntil) >= time.Hour {
+		b.authCooldown = 0
+	}
+	b.authCooldown = min(16*time.Minute, max(DefaultAuthCooldown, 2*b.authCooldown))
+	b.authUntil = at.Add(b.authCooldown)
+}

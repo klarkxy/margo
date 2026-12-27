@@ -31,6 +31,7 @@ type ReviewOptions struct {
 	IdleTimeout        time.Duration
 	IdleSource         string
 	Timeout            time.Duration
+	shareTimeout       bool // Only service-derived defaults span all failover passes.
 	Stderr             io.Writer
 	Progress           func(stage string)
 	Pool               *review.WorkerPool
@@ -44,6 +45,24 @@ type ReviewOptions struct {
 	ConservativeFilter *bool
 	IsEndpointHealthy  func(model string) bool
 	OnFailover         func(failedModel string, err error)
+}
+
+// Leave time to persist the result before the service's wall-clock deadline.
+// Use the time remaining after preparation, and preserve explicit zero values.
+func activeReviewTimeout(ctx context.Context, settings store.ResolvedRun, serviceAttempt bool) time.Duration {
+	if !serviceAttempt || settings.TimeoutSource != "default" {
+		return settings.Timeout
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	return serviceReviewWindow(deadline)
+}
+
+func serviceReviewWindow(deadline time.Time) time.Duration {
+	left := max(time.Until(deadline), 0)
+	return left - left/5
 }
 
 func ResolvePlan(configPlan, flagPlan string) string {
@@ -96,6 +115,10 @@ func formatCandidateSource(baseSource, poolKey, candidate string) string {
 }
 
 func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
+	return executeReviewPasses(ctx, cfg, opts, input, review.Run)
+}
+
+func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput, run func(context.Context, review.Options) (review.Result, error)) (review.Result, error) {
 	stderr := writerOrDiscard(opts.Stderr)
 	if opts.Plan == "groups" {
 		fmt.Fprintf(stderr, "warning: plan \"groups\" is deprecated and now aliases \"survey\"\n")
@@ -201,7 +224,12 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 	if opts.Fresh {
 		ctx = review.TrackFreshCheckpoint(ctx)
 	}
-	var failoverWait time.Duration
+	var failoverWait, activeTime time.Duration
+	passTimeout := opts.Timeout
+	var jobWindow func() time.Duration
+	if deadline, ok := ctx.Deadline(); ok && opts.shareTimeout && opts.Timeout > 0 {
+		jobWindow = func() time.Duration { return serviceReviewWindow(deadline) }
+	}
 
 	if len(candidates) > 0 {
 		bindHome(0)
@@ -226,7 +254,11 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				i = nextIdx - 1
 				continue
 			}
-			return review.Result{Model: candidate, ModelSource: activeSource, Usage: cumulativeUsage}, err
+			res := review.Result{Model: candidate, ModelSource: activeSource, Usage: cumulativeUsage, ActiveTime: activeTime}
+			if opts.shareTimeout {
+				res.ActiveTimeRemaining = passTimeout
+			}
+			return res, err
 		}
 		for _, warning := range resolved.Warnings {
 			fmt.Fprintf(stderr, "warning: %s\n", warning)
@@ -267,7 +299,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			if opts.ConservativeFilter != nil {
 				conservativeFilter = *opts.ConservativeFilter
 			}
-			res, err := review.Run(ctx, review.Options{
+			res, err := run(ctx, review.Options{
 				TargetOnly:         opts.TargetOnly,
 				RefreshPrior:       opts.RefreshPrior,
 				OriginalHead:       opts.OriginalHead,
@@ -288,7 +320,8 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				Overflow:           overflow,
 				ContextWindow:      resolved.ContextWindow,
 				IdleTimeout:        idleTimeout,
-				Timeout:            opts.Timeout,
+				Timeout:            passTimeout,
+				JobWindow:          jobWindow,
 				FailoverWait:       failoverWait,
 				Progress:           opts.Progress,
 				Logf:               func(format string, args ...any) { fmt.Fprintf(stderr, "warning: "+format+"\n", args...) },
@@ -304,11 +337,21 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			})
 			cumulativeUsage.Add(res.Usage)
 			res.Usage = cumulativeUsage
+			activeTime += res.ActiveTime
+			res.ActiveTime = activeTime
 			res.Model = candidate
 			res.Effort = effort
 			res.ModelSource = activeSource
 			if err == nil {
 				return res, nil
+			}
+			if opts.shareTimeout && opts.Timeout > 0 {
+				// Keep any reduction made after a slot wait. Reconstructing
+				// from the original allowance would restore that time.
+				passTimeout = min(opts.Timeout-activeTime, res.ActiveTimeRemaining)
+				if passTimeout <= 0 {
+					return res, err // Zero would disable the next pass's timeout.
+				}
 			}
 			if ctx.Err() == nil && !errors.Is(err, review.ErrReviewTimeout) && llm.IsFailoverEligibleError(err) {
 				failures := res.FailoverEndpoints(err)

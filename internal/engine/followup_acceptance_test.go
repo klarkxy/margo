@@ -1146,7 +1146,7 @@ func TestFollowupAcceptanceFourScenariosMetrics(t *testing.T) {
 			case 2:
 				// Survey turn 2: summarize verified discussion requirement.
 				resp = sseScriptedResponse{
-					content:      "1. Purpose\nVerify lock.go against issue #12 comment #37 (accepted).\n2. Facts\nSet holds s.mu.Lock() before writeLocked.",
+					content:      "1. Purpose\nVerify lock.go against issue #12 comment #37 (accepted).\n2. Facts\nSet holds s.mu.Lock() before writeLocked.\n3. Open questions\nDoes every caller hold s.mu.Lock()?",
 					promptTokens: 2150,
 					cachedTokens: 1650,
 					outputTokens: 55,

@@ -232,6 +232,7 @@ type AttemptEvent struct {
 	Gen          uint64           `json:"gen,omitempty"`
 	Trigger      string           `json:"trigger,omitempty"`
 	Retry        int              `json:"retry,omitempty"`
+	JobTimeout   time.Duration    `json:"job_timeout_ns,omitempty"`
 	RequestID    string           `json:"request_id,omitempty"`
 	Params       *ReviewParams    `json:"params,omitempty"`
 	Outcome      string           `json:"outcome,omitempty"`

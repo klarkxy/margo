@@ -104,7 +104,7 @@ func ReviewDraft(v engine.PRView, drafts []store.DraftSummary) *store.DraftSumma
 	bestRank := 0
 	for i := range drafts {
 		d := &drafts[i]
-		if d.ID == "" || strings.HasPrefix(strings.ToLower(d.ID), "reply-") ||
+		if !IsReviewDraft(d.ID, d.Kind) ||
 			state.NewPRKey(d.Owner, d.Repo, d.Number) != v.Key {
 			continue
 		}

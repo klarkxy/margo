@@ -4,6 +4,11 @@ package store
 
 import "os"
 
+// ReadSnapshotFile reads a snapshot that may be atomically replaced.
+func ReadSnapshotFile(path string) ([]byte, error) {
+	return os.ReadFile(path)
+}
+
 func readConfigBytes(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }

@@ -62,6 +62,8 @@ type File struct {
 	Path           string
 	OldPath        string
 	Status         Status
+	OldMode        string
+	NewMode        string
 	Added          int
 	Deleted        int
 	Binary         bool
@@ -125,6 +127,7 @@ func canMergeTypeChange(prev, curr *File) bool {
 
 func mergeTypeChange(dst, added *File) {
 	dst.Status = StatusModified
+	dst.NewMode = added.NewMode
 	dst.Added += added.Added
 	dst.Deleted += added.Deleted
 	dst.Hunks = append(dst.Hunks, added.Hunks...)
@@ -194,14 +197,24 @@ func parseFile(lines []string) (*File, error) {
 			h.Lines = append(h.Lines, Line{Kind: kind, Text: raw[1:]})
 			continue
 		}
-		if strings.HasPrefix(line, "old mode ") || strings.HasPrefix(line, "new mode ") || strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "similarity index ") || strings.HasPrefix(line, "dissimilarity index ") {
+		if mode, ok := strings.CutPrefix(line, "old mode "); ok {
+			f.OldMode = mode
 			continue
 		}
-		if strings.HasPrefix(line, "new file mode ") {
+		if mode, ok := strings.CutPrefix(line, "new mode "); ok {
+			f.NewMode = mode
+			continue
+		}
+		if strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "similarity index ") || strings.HasPrefix(line, "dissimilarity index ") {
+			continue
+		}
+		if mode, ok := strings.CutPrefix(line, "new file mode "); ok {
+			f.NewMode = mode
 			f.Status = StatusAdded
 			continue
 		}
-		if strings.HasPrefix(line, "deleted file mode ") {
+		if mode, ok := strings.CutPrefix(line, "deleted file mode "); ok {
+			f.OldMode = mode
 			f.Status = StatusDeleted
 			continue
 		}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 // A missing model or endpoint cannot be repaired by changing the review
@@ -44,6 +45,31 @@ func endpointBlocksFallback(err error) bool {
 	return false
 }
 
+// Only local review limits or invalid output permit a fallback. In
+// particular, stream idle errors are provider failures even when their
+// coverage classification is timeout.
+func canKeepCompletedDirections(outcomes []reviewerOutcome) bool {
+	complete := false
+	for _, o := range outcomes {
+		if o.err == nil {
+			complete = complete || !isTruncatedStop(o.stats)
+			continue
+		}
+		if llm.IsFailoverEligibleError(o.err) {
+			return false
+		}
+		if errors.Is(o.err, ErrReviewTimeout) {
+			continue
+		}
+		switch classifyFailure(o.err) {
+		case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat:
+		default:
+			return false
+		}
+	}
+	return complete
+}
+
 type Endpoint struct {
 	Name          string
 	Client        agent.Streamer
@@ -51,6 +77,25 @@ type Endpoint struct {
 	Effort        string
 	IdleTimeout   time.Duration
 	ContextWindow int
+}
+
+type endpointAuthKey struct{}
+
+// WithEndpointAuth reports successful model turns and non-retryable 401s
+// as each worker receives them, including overflow workers. Calls may overlap.
+func WithEndpointAuth(ctx context.Context, observe func(endpoint string, success bool)) context.Context {
+	return context.WithValue(ctx, endpointAuthKey{}, observe)
+}
+
+// ReportedAuthError preserves the original rejection for classification and
+// failover without counting it a second time when the review finishes.
+type ReportedAuthError struct{ error }
+
+func (e *ReportedAuthError) Unwrap() error { return e.error }
+
+func isUnauthorized(err error) bool {
+	var e *llm.HTTPError
+	return errors.As(err, &e) && e.StatusCode == http.StatusUnauthorized
 }
 
 type EndpointError struct {
@@ -65,8 +110,11 @@ func (report *AgentReport) fail(err error) {
 	if errors.Is(err, ErrReviewTimeout) && report.Stats.StopReason == agent.StopReasonNone {
 		report.Stats.StopReason = agent.StopReasonDeadline
 	}
+	var reported *ReportedAuthError
 	var e *llm.HTTPError
-	if errors.As(err, &e) && (e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusTooManyRequests || e.IsQuotaExhausted()) {
+	if errors.As(err, &reported) {
+		report.limit = reported
+	} else if errors.As(err, &e) && (e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusTooManyRequests || e.IsQuotaExhausted()) {
 		report.limit = e
 	}
 }

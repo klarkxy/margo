@@ -46,7 +46,7 @@ func TestWorkbenchPullStates(t *testing.T) {
 	older.HeadSHA = "old"
 	older.ID = "stale"
 	reply := draft
-	reply.ID = "reply-1"
+	reply.ID = state.ReplyID(1, 2)
 	v := engine.PRView{Key: key, Head: "current"}
 	got := workbenchPulls([]engine.PRView{v}, []store.DraftSummary{foreign, older, reply, draft})
 	if len(got) != 1 || got[0].Review.Attention != "draft" || got[0].Review.DraftID != "d" {

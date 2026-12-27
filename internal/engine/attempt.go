@@ -37,6 +37,10 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		head = pr.obs.HeadSHA
 	}
 	routeCtx := e.routeContextForPR(pr)
+	timeout := e.settings.JobTimeout
+	if d.RetryTimeLimit > 0 && d.RetryTimeLimit < timeout {
+		timeout = d.RetryTimeLimit
+	}
 	attempt := Attempt{
 		Preflight:          pr.preparedDetail(),
 		ID:                 newAttemptID(now),
@@ -44,6 +48,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		Head:               head,
 		Trigger:            d.Trigger,
 		Priority:           target == nil && e.isPriorityDecision(pr, d),
+		JobTimeout:         timeout,
 		Retry:              d.Retry,
 		RequestID:          d.RequestID,
 		Params:             d.Params,
@@ -85,7 +90,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		Ev: state.EvStarted, ID: attempt.ID, At: now, Login: e.displayLogin(),
 		PR: pr.key.String(), Head: head, Gen: pr.gen,
 		Trigger: string(attempt.Trigger), Retry: attempt.Retry,
-		RequestID: attempt.RequestID,
+		RequestID: attempt.RequestID, JobTimeout: attempt.JobTimeout,
 	}
 	var paramsCopy *state.ReviewParams
 	if attempt.Params != (state.ReviewParams{}) {
@@ -113,7 +118,6 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	}
 	var attemptCtx context.Context
 	var cancel context.CancelFunc
-	timeout := e.settings.JobTimeout
 	if timeout > 0 {
 		attemptCtx, cancel = context.WithTimeout(context.Background(), timeout)
 	} else {
@@ -124,13 +128,15 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		attemptCtx = review.TrackFreshCheckpoint(attemptCtx)
 	}
 	ra := &runningAttempt{
-		target:    target,
-		lane:      lane,
-		version:   e.pullVersion(pr.key),
-		attempt:   attempt,
-		cancel:    cancel,
-		startedAt: now,
-		causeCtx:  attemptCtx,
+		endpointConfig: e.cfg,
+		selection:      e.targetSelectionForPR(pr),
+		target:         target,
+		lane:           lane,
+		version:        e.pullVersion(pr.key),
+		attempt:        attempt,
+		cancel:         cancel,
+		startedAt:      now,
+		causeCtx:       attemptCtx,
 	}
 	pr.running = ra
 	pr.ready = false
@@ -144,6 +150,9 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	e.indexStartedAttempt(view)
 	cfg := e.cfg
 	execCtx := review.WithPoolLane(e.readContext(attemptCtx), lane)
+	execCtx = review.WithEndpointAuth(execCtx, func(name string, success bool) {
+		e.recordEndpointAuth(breakerKeyFor(cfg, name), success)
+	})
 	if target != nil {
 		go e.executeTarget(execCtx, cfg, attempt, target)
 		return true
@@ -202,6 +211,17 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		return
 	}
 	ra := pr.running
+	now := e.clock.Now()
+	// Decide whether the shortened job reached its deadline exactly once.
+	// While waiting for the inbox writer, a cancellation or push can still
+	// suppress publication of the completed draft.
+	if !ra.awaitingHandoff && result.retryIfTime != nil && result.Err == nil {
+		spent := ra.attempt.JobTimeout > 0 && now.Sub(ra.startedAt) >= ra.attempt.JobTimeout
+		if (!spent && !errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded)) || ra.cause != "" || result.Draft == nil {
+			result.Err = result.retryIfTime
+			result.Draft = nil
+		}
+	}
 	if result.Err == nil && ra.cause == "" && e.replies.writing[key.FullName()] {
 		// Whole-review execution is complete. A later cancellation can stop
 		// publication but cannot revoke the draft while the inbox drains.
@@ -213,7 +233,6 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	e.pool.ReleaseLane(ra.lane)
 	defer ra.cancel()
 	pr.dirty = true
-	now := e.clock.Now()
 	view := e.attempts[id]
 
 	var outcome, errText string
@@ -257,7 +276,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		case errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded):
 			outcome = state.OutcomeTimedOut
 			errClass = policy.ErrClassTimeout
-			errText = fmt.Sprintf("job timed out after %s", e.settings.JobTimeout)
+			errText = fmt.Sprintf("job timed out after %s", ra.attempt.JobTimeout)
 		default:
 			outcome = state.OutcomeFailed
 			errClass = policy.ClassifyError(result.Err)
@@ -289,7 +308,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		head = result.Pull.HeadSHA
 	}
 	userCanceled := ra.cause == causeUserCanceled
-	stale := ra.awaitingHandoff && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
+	stale := ra.awaitingHandoff && result.Draft != nil && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
 	suppressPost := ra.awaitingHandoff && (stale || ra.cause == causeUserCanceled || ra.cause == causeSuperseded || ra.cause == causeStopped)
 	var finishLogin string
 	if view.login == "" && e.me != "" && e.currentOwner(pr, view) {
@@ -335,7 +354,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 		// The book retains this hold atomically with the draft only if the
 		// bound requests can complete it. Mirror that decision after saving.
-		if !suppressPost && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
+		if result.retryIfTime == nil && !suppressPost && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
 		checked.closedRequests = result.closedRequests
@@ -388,24 +407,35 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 	}
 
-	endpoint := strings.TrimSpace(result.Model)
-	if endpoint == "" {
-		endpoint = e.targetSelectionForPR(pr)
+	selection := strings.TrimSpace(result.Model)
+	if selection == "" {
+		selection = ra.selection
 	}
+	endpoint := breakerKeyFor(ra.endpointConfig, selection)
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
 	breakerChanged := false
 	var failures map[string]error
 	switch outcome {
 	case state.OutcomeSucceeded:
 		failures = result.endpointLimits
-		if failures[endpoint] == nil && (result.Draft == nil || !result.Draft.HasReviewFailures()) {
-			e.breakers.Record(endpoint, "", now)
-		}
 	case state.OutcomeFailed, state.OutcomeTimedOut:
-		failures = review.EndpointFailuresWithLimits(result.Err, endpoint, result.endpointLimits)
+		failures = review.EndpointFailuresWithLimits(result.Err, selection, result.endpointLimits)
 		if len(failures) == 0 {
 			e.breakers.RecordError(endpoint, result.Err, errClass, now)
 		}
+	}
+	// Aggregate aliases before either resetting or tripping a breaker. The
+	// journal, draft and checkpoint retain the original selection.
+	if len(failures) > 0 {
+		grouped := make(map[string]error, len(failures))
+		for name, cause := range failures {
+			key := breakerKeyFor(ra.endpointConfig, name)
+			grouped[key] = errors.Join(grouped[key], cause)
+		}
+		failures = grouped
+	}
+	if outcome == state.OutcomeSucceeded && failures[endpoint] == nil && (result.Draft == nil || !result.Draft.HasReviewFailures()) {
+		e.breakers.RecordReviewSuccess(endpoint)
 	}
 	for name, cause := range failures {
 		before := e.breakers.OpenUntil(name, now)
@@ -479,7 +509,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		ID: id, Head: head, Trigger: ra.attempt.Trigger, Retry: ra.attempt.Retry,
 		RequestID: ra.attempt.RequestID, FreshPending: ev.FreshPending,
 		Outcome: outcome, UserCanceled: userCanceled, ErrorClass: errClass,
-		StartedAt: ra.startedAt, FinishedAt: now,
+		StartedAt: ra.startedAt, FinishedAt: now, JobTimeout: ra.attempt.JobTimeout,
 	})
 	if errClass == stoppedHeldClass {
 		// Retain the interrupted batch in policy history so it cannot seed a watch.
@@ -548,6 +578,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 				why = ReasonHeadChanged
 			}
 			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: why})
+		case result.retryIfTime != nil:
+			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: ReasonDraftIncomplete, Warnings: []string{"The job deadline expired. Completed directions are saved locally for manual review."}})
 		case ev.Publish != nil:
 			e.queueDeferred(pr, id, draftID, head, ra.attempt.Trigger, *ev.Publish)
 		case result.Draft != nil && result.Draft.BlocksAutoPost():

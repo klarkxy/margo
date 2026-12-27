@@ -207,6 +207,36 @@ func (b *streamBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
+type streamAuthKey struct{}
+type streamAuth struct{ accepted, denied func() }
+
+// WithStreamAuth ties authentication observations to the model response,
+// before logging, usage callbacks or cleanup can reorder them.
+func WithStreamAuth(ctx context.Context, accepted, denied func()) context.Context {
+	return context.WithValue(ctx, streamAuthKey{}, streamAuth{accepted: accepted, denied: denied})
+}
+
+func notifyUnauthorized(ctx context.Context) {
+	if auth, ok := ctx.Value(streamAuthKey{}).(streamAuth); ok && auth.denied != nil {
+		auth.denied()
+	}
+}
+
+// ObserveStreamResult also covers streamers that do not use Client.post.
+// A late completion is billed by the caller but cannot signal recovery.
+func ObserveStreamResult(ctx context.Context, err error) {
+	if err != nil {
+		var rejection *HTTPError
+		if errors.As(err, &rejection) && rejection.StatusCode == http.StatusUnauthorized {
+			notifyUnauthorized(ctx)
+		}
+		return
+	}
+	if auth, ok := ctx.Value(streamAuthKey{}).(streamAuth); ok && auth.accepted != nil && ctx.Err() == nil {
+		auth.accepted()
+	}
+}
+
 func (c *Client) post(ctx context.Context, protocol string, payload any, sessionID string, idle time.Duration) (*http.Response, error) {
 	req, err := c.newRequest(ctx, protocol, payload, sessionID)
 	if err != nil {
@@ -219,8 +249,7 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 		}
 	}
 	// The SSE reader cannot detect silence before the first response
-	// headers. Stop this timer at handoff so active streams have no fixed
-	// lifetime beyond their caller's deadline.
+	// headers. The caller's turn deadline still covers the response body.
 	sendCtx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(idle, cancel)
 	resp, err := httpClient.Do(req.WithContext(sendCtx))
@@ -247,6 +276,9 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 		received := time.Now()
 		defer cancel()
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusUnauthorized {
+			notifyUnauthorized(ctx)
+		}
 		bodyTimer := time.AfterFunc(idle, cancel)
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		bodyTimer.Stop()
