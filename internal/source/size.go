@@ -45,64 +45,77 @@ func limitReviewLines(set *diff.Set, remaining int) {
 	}
 }
 
-// A PR-added file renamed later still looks like an addition relative to
-// the merge base. The previous-head diff supplies the missing rename edge.
-func restoredSizePath(previous map[string]bool, full, delta *diff.Set) bool {
+// SizeExclusions tracks paths still awaiting a full review. A true value
+// means the last review reported a size limit. A false value keeps the
+// pending patch through another exclusion without hiding a new size blocker.
+type SizeExclusions map[string]bool
+
+func (s SizeExclusions) Pending(path string) bool {
+	_, ok := s[path]
+	return ok
+}
+
+// A file added in the PR and renamed on a later push still looks like an
+// addition relative to the base. Use the previous-head diff for that edge.
+func sizeRenames(ctx context.Context, dir, since, head string, delta *diff.Set) (map[rawKey]string, error) {
+	if delta != nil {
+		renames := make(map[rawKey]string)
+		for _, f := range delta.Files {
+			if f.OldPath != "" {
+				renames[rawKey{path: f.Path, move: 'R'}] = f.OldPath
+			}
+		}
+		return renames, nil
+	}
+	raw, err := gitRun(ctx, dir, "diff", "--raw", "-z", "--find-renames", "--diff-filter=R", "--no-relative", "--no-ext-diff", since, head)
+	if err != nil {
+		return nil, err
+	}
+	renames, _, err := rawReviewPaths(strings.TrimSuffix(raw, "\x00"))
+	return renames, err
+}
+
+// Match prior size exclusions against the full PR. Keep an outstanding
+// patch through a temporary change of exclusion reason. Only its current
+// reason belongs in the public review. A vanished patch drops out naturally.
+func (input *ReviewInput) trackSizeExclusions(ctx context.Context, since string, previous SizeExclusions, delta *diff.Set) bool {
 	if len(previous) == 0 {
 		return false
 	}
-	renamed := make(map[string]bool)
-	if delta != nil {
-		for _, file := range delta.Files {
-			if file.OldPath != "" && previous[file.OldPath] {
-				renamed[file.Path] = true
+	missing := len(previous)
+	var candidates []*diff.File
+	restored := false
+	match := func(f *diff.File) {
+		if f.ExcludedReason == "" {
+			restored = true
+		} else {
+			input.DeferredSizePaths = append(input.DeferredSizePaths, f.Path)
+		}
+	}
+	for _, f := range input.Diff.Files {
+		// A rewrite followed by a rename can look like delete/add
+		// against the base, but like a rename between the two heads.
+		// Only a path still present at head rules out that rename.
+		if previous.Pending(f.Path) && f.Status != diff.StatusDeleted {
+			missing--
+		}
+		if f.ExcludedReason == diff.ExclusionSizeLimit {
+			continue // Already recorded by the current review.
+		}
+		if previous.Pending(f.Path) || previous.Pending(f.OldPath) {
+			match(f)
+		} else {
+			candidates = append(candidates, f)
+		}
+	}
+	if missing > 0 && len(candidates) > 0 && since != "" && since != input.Head {
+		renames, err := sizeRenames(ctx, input.MainDir, since, input.Head, delta)
+		for _, f := range candidates {
+			// An unavailable previous head cannot certify partial coverage.
+			if err != nil || previous.Pending(renames[rawKey{path: f.Path, move: 'R'}]) {
+				match(f)
 			}
 		}
 	}
-	for _, file := range full.Files {
-		if file.ExcludedReason == "" && (previous[file.Path] || previous[file.OldPath] || renamed[file.Path]) {
-			return true
-		}
-	}
-	return false
-}
-
-// Both PR patches can describe a renamed file as an addition. Only ask Git
-// for rename metadata when an earlier exclusion disappeared and a current
-// file could take its place. No second copy of the patch is needed.
-func restoredSizeAfterRebase(ctx context.Context, dir string, opts PROptions, full *diff.Set) (bool, error) {
-	previous := opts.SinceSizeExcluded
-	if len(previous) == 0 {
-		return false, nil
-	}
-	if restoredSizePath(previous, full, nil) {
-		return true, nil
-	}
-	missing := len(previous)
-	eligible := false
-	for _, f := range full.Files {
-		if previous[f.Path] {
-			missing--
-		}
-		if f.ExcludedReason == "" {
-			eligible = true
-		}
-	}
-	if missing == 0 || !eligible {
-		return false, nil
-	}
-	raw, err := gitRun(ctx, dir, "diff", "--raw", "-z", "--find-renames", "--diff-filter=R", "--no-relative", "--no-ext-diff", opts.Since, opts.HeadSHA)
-	if err != nil {
-		return false, err
-	}
-	renames, _, err := rawReviewPaths(strings.TrimSuffix(raw, "\x00"))
-	if err != nil {
-		return false, err
-	}
-	for _, f := range full.Files {
-		if f.ExcludedReason == "" && previous[renames[rawKey{path: f.Path, move: 'R'}]] {
-			return true, nil
-		}
-	}
-	return false, nil
+	return restored
 }

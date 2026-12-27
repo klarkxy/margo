@@ -359,6 +359,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
 			failedUsage: onFailedUsage, logger: cfg.Logger, totalDrops: &stats.StreamDrops,
 			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
+			keepEffort: completingText && EffortScopedCache(client, req.Model),
 		})
 		deltaUsage.Add(retryUsage)
 		if elapsed := time.Since(reqStart); elapsed > slowest {
@@ -877,6 +878,7 @@ type streamOptions struct {
 	totalDrops          *int
 	maxConsecutiveDrops int
 	degradedEffortCap   *string
+	keepEffort          bool
 }
 
 func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts streamOptions) (streamReply, llm.Usage, error) {
@@ -924,7 +926,10 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 			if opts.totalDrops != nil {
 				*opts.totalDrops++
 			}
-			nextEffort := stepDownEffort(req.Effort)
+			nextEffort := req.Effort
+			if !opts.keepEffort {
+				nextEffort = stepDownEffort(req.Effort)
+			}
 			log(opts.logger, "stream_drop", map[string]any{
 				"attempt":           attempt + 1,
 				"consecutive_drops": drops,

@@ -483,11 +483,41 @@ func TestSurveyDistinguishesHeadingsFromQuotedEvidence(t *testing.T) {
 		{"~~~~md\n~~~\nOpen questions: example\n~~~~", true},
 		{"```md\nOpen questions: example\n```\n## Open questions\n> None.", false},
 		{"## Open questions\n- Facts: is the cache safe?", false},
+		{"## Open questions\n## Facts\nAdditional evidence.", true},
+		{"### 3. **Open questions**\n## Next steps\nFollow up.", true},
+		{"Open questions:\n# Appendix\nDetails.", true},
+		{"## Open questions\n### Cache\nIs the key stable?", false},
+		{"## Open questions\n### Cache\n## Appendix\nEvidence.", true},
+		{"## Open questions\n#123", true},
+		{"## Open questions\n#123: Is the cache safe?", false},
+		{"Open questions:\n2. Facts: other evidence.", true},
+		{"Open questions:\n**Facts**\nOther evidence.", true},
+		{"## Open questions\n> None.\n## Appendix", false},
+		{"## Open questions\n## Facts\nMore.\n## Open questions\nN/A", false},
 	} {
 		for _, zero := range []bool{true, false} {
 			if got := incompleteSurvey(prefix+tc.ending, zero); got != tc.incomplete {
 				t.Errorf("ending=%q zero=%t incomplete=%t", tc.ending, zero, got)
 			}
+		}
+	}
+}
+
+func TestSurveyCodeDelimitersWithoutUsage(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		cut  bool
+	}{
+		{"## Facts\n~~~go\nconst delimiter = \"`\"\n~~~\n## Open questions\nNone.", false},
+		{"## Facts\n```go\nconst delimiter = \"`\"\n```\n## Open questions\nNone.", false},
+		{"Escaped \\` delimiter.", false},
+		{"The literal ``a`b`` is valid.", false},
+		{"Output is `partial", true},
+		{"Output is ``partial", true},
+		{"Trace:\n~~~go\nfunc example()", true},
+	} {
+		if got := incompleteSurvey(tc.text, true); got != tc.cut {
+			t.Errorf("incompleteSurvey(%q, true) = %t, want %t", tc.text, got, tc.cut)
 		}
 	}
 }

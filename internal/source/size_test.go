@@ -149,6 +149,20 @@ func TestRebasedOversizedFileScope(t *testing.T) {
 	writeFile(t, dir, "new.sh", body)
 	runGit(t, dir, "add", "new.sh")
 	renamed := commit("rename and shrink")
+	for _, full := range []bool{false, true} {
+		opts := PROptions{PR: &PRRef{Owner: "o", Repo: "r", Number: 1}, BaseSHA: tip, HeadSHA: renamed,
+			Since: previous, SinceMergeBase: base, SinceSizeExcluded: map[string]bool{"old.sh": true}, GeneratedGlobs: []string{"new.sh"}}
+		if full {
+			opts.OriginalHead, opts.Since = previous, ""
+		}
+		in, err := committedInput(t.Context(), dir, dir, tip, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(in.DeferredSizePaths, []string{"new.sh"}) || (in.Anchor == nil) != full {
+			t.Fatalf("full=%t since=%q deferred=%v", full, in.Since, in.DeferredSizePaths)
+		}
+	}
 	for _, tc := range []struct {
 		name, head    string
 		full, blocked bool
@@ -177,5 +191,139 @@ func TestRebasedOversizedFileScope(t *testing.T) {
 				t.Fatalf("excluded=%v want blocker=%t", excluded, tc.blocked)
 			}
 		})
+	}
+}
+
+func TestRebasedDeletionTracksLocationAcrossBaseEdits(t *testing.T) {
+	dir := initRepo(t)
+	commit := func(subject, text string) string {
+		t.Helper()
+		writeFile(t, dir, "rules.go", text)
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-m", subject)
+		return gitOutput(t, dir, "rev-parse", "HEAD")
+	}
+	bulk := strings.Repeat("drop()\n", 3001)
+	block := func(name, body string) string {
+		return "func " + name + "() {\nbegin()\nfirst()\nsecond()\n" + body + "end()\nlast()\n}\n"
+	}
+	both := block("a", bulk) + block("b", bulk)
+	first := block("a", "") + block("b", bulk)
+	second := block("a", bulk) + block("b", "")
+	base := commit("base", both)
+	previous := commit("delete from a", first)
+	for _, tc := range []struct {
+		name, upstream, text string
+		moved                bool
+	}{
+		{"moved on unchanged base file", both, second, true},
+		{"shift from upstream only", "// upstream\n" + both, "// upstream\n" + first, false},
+		{"moved after upstream edit", "// upstream\n" + both, "// upstream\n" + second, true},
+		{"different function at original offset", block("b", bulk), block("b", ""), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runGit(t, dir, "checkout", "--detach", base)
+			writeFile(t, dir, "other.go", "package other\n")
+			tip := commit("advance base", tc.upstream)
+			head := commit("rebase", tc.text)
+			in, err := committedInput(t.Context(), dir, dir, tip, PROptions{
+				PR: &PRRef{Owner: "o", Repo: "r", Number: 1}, BaseSHA: tip, HeadSHA: head,
+				Since: previous, SinceMergeBase: base, SinceSizeExcluded: map[string]bool{"rules.go": true},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if in.Anchor == nil || len(in.Diff.Reviewed()) != 0 || (len(in.Diff.Excluded()) != 0) != tc.moved {
+				t.Fatalf("moved=%t since=%q exclusions=%v", tc.moved, in.Since, in.Diff.Excluded())
+			}
+		})
+	}
+}
+
+func TestPureRebaseCanAddAHunkLabel(t *testing.T) {
+	dir := initRepo(t)
+	commit := func(subject, text string) string {
+		t.Helper()
+		writeFile(t, dir, "rules.go", text)
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-m", subject)
+		return gitOutput(t, dir, "rev-parse", "HEAD")
+	}
+	// The old hunk starts on line 1, so there is no preceding label.
+	// Git can use the new upstream line as a label for the shifted hunk.
+	const before, after = "one()\ntwo()\nthree()\n", "four()\nfive()\nsix()\n"
+	const prefix = "package rules\n"
+	bulk := strings.Repeat("drop()\n", 3001)
+	base := commit("base", before+bulk+after)
+	previous := commit("remove block", before+after)
+	runGit(t, dir, "checkout", "--detach", base)
+	tip := commit("prepend line", prefix+before+bulk+after)
+	head := commit("reapply", prefix+before+after)
+	in, err := committedInput(t.Context(), dir, dir, tip, PROptions{
+		PR: &PRRef{Owner: "o", Repo: "r", Number: 1}, BaseSHA: tip, HeadSHA: head,
+		Since: previous, SinceMergeBase: base, SinceSizeExcluded: map[string]bool{"rules.go": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Anchor == nil || len(in.Diff.Files) != 0 {
+		t.Fatalf("pure shift reopened an unchanged size exclusion: since=%q changed=%d", in.Since, len(in.Diff.Files))
+	}
+}
+
+func TestLiveRemovalPriorityBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		deleted, added int
+		secondary      bool
+	}{
+		{400, 0, false},
+		{401, 40, true},
+		{401, 41, false},
+		{410, 41, true},
+	} {
+		code := &diff.File{Path: "z.go", Status: diff.StatusModified, Added: tc.added, Deleted: tc.deleted}
+		doc := &diff.File{Path: "a.md", Added: 1}
+		set := &diff.Set{Files: []*diff.File{doc, code}}
+		limitReviewLines(set, code.ChangedLines())
+		if (code.ExcludedReason == diff.ExclusionSizeLimit) != tc.secondary || (doc.ExcludedReason == "") != tc.secondary {
+			t.Errorf("+%d -%d: code=%q doc=%q", tc.added, tc.deleted, code.ExcludedReason, doc.ExcludedReason)
+		}
+	}
+}
+
+func TestSizeRecoveryWhenOriginalPathStillHasADeletion(t *testing.T) {
+	dir := initRepo(t)
+	commit := func(path, content string) string {
+		t.Helper()
+		writeFile(t, dir, path, content)
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-m", path)
+		return gitOutput(t, dir, "rev-parse", "HEAD")
+	}
+	base := commit("legacy.go", strings.Repeat("old()\n", 3001))
+	rewritten := strings.Repeat("replacement()\n", 3000)
+	previous := commit("legacy.go", rewritten+"extra()\n")
+	runGit(t, dir, "mv", "legacy.go", "replacement.go")
+	head := commit("replacement.go", rewritten)
+
+	// Git sees a rename across pushes but a delete/add against the base.
+	opts := PROptions{PR: &PRRef{Owner: "o", Repo: "r", Number: 1}, BaseSHA: base, HeadSHA: head,
+		Since: previous, SinceMergeBase: base, SinceSizeExcluded: map[string]bool{"legacy.go": true}}
+	in, err := committedInput(t.Context(), dir, dir, base, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := in.Diff.Reviewed()
+	if in.Anchor != nil || in.Since != "" || len(files) != 1 || files[0].Path != "replacement.go" || files[0].Added != 3000 {
+		t.Errorf("rename lost full replacement: since=%q reviewed=%+v", in.Since, files)
+	}
+	opts.Since, opts.OriginalHead = "", previous
+	opts.GeneratedGlobs = []string{"replacement.go"}
+	in, err = committedInput(t.Context(), dir, dir, base, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(in.DeferredSizePaths, []string{"replacement.go"}) {
+		t.Errorf("forced review forgot generated replacement: %v", in.DeferredSizePaths)
 	}
 }

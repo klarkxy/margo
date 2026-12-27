@@ -25,6 +25,7 @@ func incompleteSurvey(text string, zeroUsage bool) bool {
 		return true
 	}
 	facts, questions, answered := false, false, false
+	var questionLevel, ticks int
 	var fence string
 	for line := range strings.SplitSeq(text, "\n") {
 		line = strings.TrimSpace(line)
@@ -40,22 +41,69 @@ func incompleteSurvey(text string, zeroUsage bool) bool {
 			fence = line[:len(line)-len(strings.TrimLeft(line, line[:1]))]
 			continue
 		}
+		if zeroUsage {
+			ticks = surveyCodeSpan(line, ticks)
+		}
+		// A peer or parent heading ends the answer. Bullets, quoted
+		// labels and issue references such as #123 are not headings.
+		level := len(line) - len(strings.TrimLeft(line, "#"))
+		if level > 6 || level < len(line) && line[level] != ' ' && line[level] != '\t' {
+			level = 0
+		}
+		if level > 0 && level <= questionLevel {
+			questionLevel = 0
+		}
 		if heading := surveyHeading.FindStringSubmatchIndex(line); heading != nil {
 			if strings.EqualFold(line[heading[2]:heading[3]], "facts") {
 				facts = true
+				// In a plain numbered outline, a new Facts section also
+				// ends the answer. Keep labels within list items as prose.
+				if level == 0 && !strings.HasPrefix(line, "- ") && !strings.HasPrefix(line, "* ") {
+					questionLevel = 0
+				}
 			} else {
-				questions, answered = true, false
-				line = line[heading[1]:]
+				questions = true
+				answered = strings.ContainsFunc(line[heading[1]:], unicode.IsLetter)
+				questionLevel = level
+				if questionLevel == 0 {
+					questionLevel = 6 // Any Markdown heading ends a plain label.
+				}
+				continue
 			}
 		}
-		if questions && !answered {
+		// A subsection label alone is not an answer.
+		if questionLevel > 0 && !answered && level == 0 {
 			answered = strings.ContainsFunc(line, unicode.IsLetter)
 		}
 	}
 	if questions && !answered || !questions && facts && strings.Contains(text, "\n") {
 		return true
 	}
-	return zeroUsage && (strings.Count(text, "`")%2 != 0 || danglingSurveyEnd.MatchString(text))
+	return zeroUsage && (fence != "" || ticks != 0 || danglingSurveyEnd.MatchString(text))
+}
+
+// An inline code span closes with a run of the same length. Escapes
+// apply only outside code. Fenced lines never reach this scan.
+func surveyCodeSpan(line string, open int) int {
+	for i := 0; i < len(line); {
+		switch {
+		case line[i] == '\\' && open == 0:
+			i += 2
+		case line[i] == '`':
+			start := i
+			for i < len(line) && line[i] == '`' {
+				i++
+			}
+			if open == 0 {
+				open = i - start
+			} else if open == i-start {
+				open = 0
+			}
+		default:
+			i++
+		}
+	}
+	return open
 }
 
 const surveyCompletionTask = "The survey appears cut off. Reply once with the complete, concise plain-text survey in English, including Purpose, Facts, and Open questions. If there are no open questions, say so. Use only the evidence already gathered."

@@ -12,7 +12,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -118,6 +117,8 @@ type ReviewInput struct {
 	Anchor            *diff.Set
 	FullReason        string
 	IncrementalReason string
+	// Previously oversized patches currently excluded for another reason.
+	DeferredSizePaths []string
 }
 
 // IsFrozen reports whether the review input is backed by an immutable snapshot
@@ -162,7 +163,7 @@ type Options struct {
 }
 
 type PROptions struct {
-	OriginalHead   string // Published commit required by a targeted recheck.
+	OriginalHead   string // Previous published head for a targeted recheck or forced full review.
 	TargetOnly     bool
 	FSBackend      string
 	LayerFS        layerfs.Config
@@ -176,8 +177,8 @@ type PROptions struct {
 	BaseRef        string
 	GeneratedGlobs []string
 
-	// Size exclusions of the last published review. Nil means unknown.
-	SinceSizeExcluded map[string]bool
+	// Full patches awaiting review at the last published head. Nil means unknown.
+	SinceSizeExcluded SizeExclusions
 }
 
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -503,18 +504,13 @@ func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input
 		}
 	}
 	if reason != "" {
+		restored := input.trackSizeExclusions(ctx, opts.Since, opts.SinceSizeExcluded, nil)
 		if rebased {
-			restored, err := restoredSizeAfterRebase(ctx, abs, opts, input.Diff)
-			if err != nil {
-				// Without a trustworthy rename comparison, retain the full PR.
-				input.FullReason = reason
-				return ctx.Err()
-			}
 			if restored {
 				input.FullReason = recoveredSize
 				return nil
 			}
-			if incremental, incErr := interdiffAfterRebase(ctx, abs, remote, opts, input.Diff); incErr == nil && incremental != nil {
+			if incremental, incErr := interdiffAfterRebase(ctx, input, opts); incErr == nil && incremental != nil {
 				propagateSensitiveExclusions(incremental, input.Diff, false)
 				propagateSensitiveExclusions(input.Diff, incremental, true)
 				input.Anchor = input.Diff
@@ -537,7 +533,7 @@ func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input
 	}
 	propagateSensitiveExclusions(set, input.Diff, false)
 	propagateSensitiveExclusions(input.Diff, set, true)
-	if restoredSizePath(opts.SinceSizeExcluded, input.Diff, set) {
+	if input.trackSizeExclusions(ctx, opts.Since, opts.SinceSizeExcluded, set) {
 		input.FullReason = recoveredSize
 		return nil
 	}
@@ -578,7 +574,8 @@ func propagateSensitiveExclusions(dst, src *diff.Set, includeMissing bool) {
 	}
 }
 
-func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROptions, newSet *diff.Set) (*diff.Set, error) {
+func interdiffAfterRebase(ctx context.Context, input *ReviewInput, opts PROptions) (*diff.Set, error) {
+	dir, remote := input.MainDir, opts.Remote
 	if opts.SinceMergeBase == "" {
 		return nil, fmt.Errorf("last review merge base is not recorded")
 	}
@@ -610,7 +607,7 @@ func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROption
 		oldByPath[f.Path] = f
 	}
 	changed := &diff.Set{}
-	for _, f := range newSet.Files {
+	for _, f := range input.Diff.Files {
 		// Keep changed approval blockers visible to incremental no-op detection.
 		// A pure rebase with the same excluded patch still has no new work.
 		if f.ExcludedReason != "" && !f.ExcludedReason.BlocksApproval() {
@@ -621,27 +618,14 @@ func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROption
 		// Reapplying today's policy to both patches can hide a newly
 		// blocking exclusion. Prefer the scope actually published.
 		if f.ExcludedReason == diff.ExclusionSizeLimit && opts.SinceSizeExcluded != nil {
-			sameScope = opts.SinceSizeExcluded[f.Path]
+			sameScope = sameScope && opts.SinceSizeExcluded[f.Path]
 		}
-		if old == nil || !sameScope || !sameRebasedPatch(old, f) {
+		if old == nil || !sameScope || !input.sameRebasedPatch(ctx, opts.SinceMergeBase, old, f) {
 			changed.Files = append(changed.Files, f)
 		}
 	}
 	changed.Sort()
 	return changed, nil
-}
-
-// Compare patch content without line offsets or copies of oversized deletions.
-func sameRebasedPatch(a, b *diff.File) bool {
-	if a.Status != b.Status || a.OldPath != b.OldPath || a.Path != b.Path ||
-		a.OldMode != b.OldMode || a.NewMode != b.NewMode || a.Added != b.Added || a.Deleted != b.Deleted {
-		return false
-	}
-	return slices.EqualFunc(a.Hunks, b.Hunks, func(x, y *diff.Hunk) bool {
-		return slices.EqualFunc(x.Lines, y.Lines, func(l, r diff.Line) bool {
-			return l.Kind == r.Kind && l.Text == r.Text && l.NoEOL == r.NoEOL
-		})
-	})
 }
 
 func commitExists(ctx context.Context, dir, sha string) bool {
@@ -859,6 +843,9 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 			if err := prepareSince(ctx, dir, opts.Remote, opts, input); err != nil {
 				return nil, err
 			}
+		} else if len(opts.SinceSizeExcluded) > 0 {
+			// A forced full review still cannot cover generated files.
+			input.trackSizeExclusions(ctx, opts.OriginalHead, opts.SinceSizeExcluded, nil)
 		}
 	}
 	return input, nil

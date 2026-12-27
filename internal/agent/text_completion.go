@@ -36,19 +36,22 @@ func prepareTextCompletion(client Streamer, cfg *RunConfig, turn, tokens, report
 		return StopReasonContextWindow
 	}
 	// Some protocols raise the requested output limit to fit thinking.
-	// Preserve the effective effort whenever it fits, including a previous
-	// stream-recovery downgrade. Never change an effort-scoped cache key.
+	// Use the effective effort, including any earlier stream downgrade.
+	// On effort-scoped routes the correction and its retries share a key.
 	if wire, ok := client.(interface {
 		EffectiveMaxTokens(model, effort string, limit int) int
 	}); ok {
-		// A stream retry can switch an unrecognized effort to low, enabling
-		// thinking where the first request did not reserve any.
-		current := wire.EffectiveMaxTokens(req.Model, req.Effort, limit)
-		retry := wire.EffectiveMaxTokens(req.Model, stepDownEffort(req.Effort), limit)
-		if max(current, retry) <= room {
+		scoped := EffortScopedCache(client, req.Model)
+		required := wire.EffectiveMaxTokens(req.Model, req.Effort, limit)
+		if !scoped {
+			// An ordinary stream retry can enable thinking by switching
+			// an unrecognized effort to low.
+			required = max(required, wire.EffectiveMaxTokens(req.Model, stepDownEffort(req.Effort), limit))
+		}
+		if required <= room {
 			return StopReasonNone
 		}
-		if EffortScopedCache(client, req.Model) || wire.EffectiveMaxTokens(req.Model, "", limit) > room {
+		if scoped || wire.EffectiveMaxTokens(req.Model, "", limit) > room {
 			return StopReasonContextWindow
 		}
 		cfg.Effort = ""

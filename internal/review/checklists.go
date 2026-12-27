@@ -648,10 +648,8 @@ func reviewedPaths(input *source.ReviewInput) []string {
 	return paths
 }
 
-// directionChecklistPaths selects reviewed files explicitly referenced by a
-// direction (by Direction.Files, full path, OldPath rename alias, or unique
-// basename with extension), falling back to all reviewed files when the
-// direction is cross-cutting and names no files.
+// Use the planner's explicit scope when it resolves. Otherwise infer paths
+// from the task text, falling back to all reviewed files for cross-cutting work.
 func directionChecklistPaths(d Direction, reviewed []*diff.File) []string {
 	paths, _ := directionChecklistPlan(d, reviewed)
 	return paths
@@ -661,46 +659,66 @@ func directionChecklistPlan(d Direction, reviewed []*diff.File) ([]string, func(
 	if len(reviewed) == 0 {
 		return nil, nil
 	}
-	var parts []string
-	parts = append(parts, d.Name, d.Focus)
-	parts = append(parts, d.Questions...)
-	haystack := strings.Join(parts, "\n")
-
-	tokens := extractCandidatePathTokens(haystack)
-	explicit := make(map[string]bool, len(d.Files))
-	for _, raw := range d.Files {
-		if norm := normalizeCandidateToken(raw); norm != "" {
-			explicit[norm] = true
-		}
-	}
-
-	baseCounts := make(map[string]int, len(reviewed))
+	// Prefer current paths over rename aliases. A basename can identify
+	// a file only when all occurrences refer to the same reviewed path.
+	paths := make(map[string]string, len(reviewed))
+	bases := make(map[string]string, len(reviewed))
 	for _, f := range reviewed {
-		baseCounts[pathpkg.Base(f.Path)]++
-		if f.OldPath != "" && f.OldPath != f.Path {
-			if oldBase := pathpkg.Base(f.OldPath); oldBase != pathpkg.Base(f.Path) {
-				baseCounts[oldBase]++
+		for _, name := range []string{f.Path, f.OldPath} {
+			if name == "" {
+				continue
+			}
+			if name == f.Path || paths[name] == "" {
+				paths[name] = f.Path
+			}
+			base := pathpkg.Base(name)
+			if prior, ok := bases[base]; ok && prior != f.Path {
+				bases[base] = ""
+			} else {
+				bases[base] = f.Path
 			}
 		}
 	}
 
-	// Only an explicit file reference may use an extensionless basename.
-	// Keep ordinary prose from narrowing a direction to an unrelated file.
-	matches := func(path string) bool {
+	selected := make(map[string]bool)
+	for _, raw := range d.Files {
+		// A Git filename can itself contain spaces or backslashes.
+		path := paths[raw]
 		if path == "" {
-			return false
+			name := normalizeCandidateToken(raw)
+			path = paths[name]
+			if path == "" {
+				path = bases[name]
+			}
 		}
-		base := pathpkg.Base(path)
-		return tokens[path] || explicit[path] || baseCounts[base] == 1 &&
-			(explicit[base] || strings.Contains(base, ".") && tokens[base])
-	}
-	var matched []string
-	for _, f := range reviewed {
-		if matches(f.Path) || matches(f.OldPath) {
-			matched = append(matched, f.Path)
+		if path != "" {
+			selected[path] = true
 		}
 	}
-	if len(matched) > 0 {
+	// A question may mention dependencies outside the assigned scope.
+	var haystack string
+	if len(selected) == 0 {
+		haystack = strings.Join(append([]string{d.Name, d.Focus}, d.Questions...), "\n")
+		for name := range extractCandidatePathTokens(haystack) {
+			var path string
+			switch {
+			case strings.Contains(name, "/"):
+				path = paths[name]
+			case strings.Contains(name, "."):
+				path = bases[name]
+			}
+			if path != "" {
+				selected[path] = true
+			}
+		}
+	}
+	if len(selected) > 0 {
+		matched := make([]string, 0, len(selected))
+		for _, f := range reviewed {
+			if selected[f.Path] {
+				matched = append(matched, f.Path)
+			}
+		}
 		return matched, nil
 	}
 

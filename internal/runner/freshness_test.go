@@ -353,6 +353,12 @@ func TestRebaseWithOnlyOversizedDeletionIsNotANoOp(t *testing.T) {
 		{"same deletion after pure rebase", deleted, false, true, nil},
 		{"previously included under old policy", deleted, false, false, map[string]bool{}},
 		{"already reported size exclusion", deleted, false, true, map[string]bool{"legacy.go": true}},
+		// The last review used a generated glob. Reapplying the current
+		// globs to the old commit would show a size exclusion on both sides.
+		{"deferred under former generated glob", deleted, false, false, postedSizeExclusions(store.Draft{
+			AnchorSizeExcluded: draftSizeExclusions(&source.ReviewInput{DeferredSizePaths: []string{"legacy.go"}}, nil),
+			Excluded:           []store.DraftExcluded{{Path: "legacy.go", Reason: diff.ExclusionGenerated}},
+		})},
 		{"different deletion of the same size", deleted, true, false, map[string]bool{"legacy.go": true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

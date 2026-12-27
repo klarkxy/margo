@@ -503,10 +503,12 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		BaseRef:        pr.BaseRef,
 		GeneratedGlobs: store.GeneratedGlobsFor(d.Config, repoEntry),
 	}
-	if incremental {
+	if baselineOK {
 		opts.SinceSizeExcluded = postedSizeExclusions(baseline)
-		if opts.SinceSizeExcluded != nil {
+		if incremental && opts.SinceSizeExcluded != nil {
 			opts.Since, opts.SinceMergeBase = baseline.HeadSHA, baseline.BaseSHA
+		} else if len(opts.SinceSizeExcluded) > 0 {
+			opts.OriginalHead = baseline.HeadSHA
 		}
 	}
 	input, cleanup, err := source.PreparePR(ctx, opts)
@@ -525,7 +527,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		input.MergeStatus = source.MergeStatusConflict
 	}
 	if incremental && opts.SinceSizeExcluded == nil {
-		input.FullReason = "last incremental review did not record full PR size exclusions"
+		input.FullReason = "last published review lacks reliable full PR size exclusions"
 	}
 	if skippedFiles {
 		reasons := skippedUnreviewedReasons(baseline)
@@ -569,7 +571,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			Assessment:         finding.CloneAssessment(result.Assessment),
 			Findings:           result.Findings,
 			Excluded:           excluded,
-			AnchorSizeExcluded: anchorSizeExclusions(input.Anchor),
+			AnchorSizeExcluded: draftSizeExclusions(input, excluded),
 			Warnings:           result.Warnings,
 			Since:              input.Since,
 			FullReason:         input.FullReason,
@@ -695,7 +697,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		Assessment:           finding.CloneAssessment(result.Assessment),
 		Findings:             result.Findings,
 		Excluded:             excluded,
-		AnchorSizeExcluded:   anchorSizeExclusions(input.Anchor),
+		AnchorSizeExcluded:   draftSizeExclusions(input, excluded),
 		LogDir:               result.LogDir,
 		IncompleteDirections: result.IncompleteDirections,
 		Coverage:             store.CloneCoverageSummary(result.Coverage),

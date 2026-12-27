@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
@@ -108,34 +110,76 @@ func zeroNetDiffReviewResult(input *source.ReviewInput, language, model, effort,
 	}
 }
 
-// A selected incremental file and its full PR patch can have different
-// coverage. Keep the latter on the draft, outside the public exclusion list.
-func anchorSizeExclusions(anchor *diff.Set) []string {
-	if anchor == nil {
-		return nil
+// A selected delta can hide an excluded full patch. Keep that coverage
+// separate from the exclusions shown to reviewers. A non-nil empty list
+// distinguishes a checked incremental scope from an older draft.
+func draftSizeExclusions(input *source.ReviewInput, excluded []store.DraftExcluded) []string {
+	var paths []string
+	if input.Anchor != nil {
+		paths = []string{}
+		for _, f := range input.Anchor.Files {
+			if f.ExcludedReason == diff.ExclusionSizeLimit {
+				paths = append(paths, f.Path)
+			}
+		}
 	}
-	paths := make([]string, 0)
-	for _, file := range anchor.Files {
-		if file.ExcludedReason == diff.ExclusionSizeLimit {
-			paths = append(paths, file.Path)
+	paths = append(paths, input.DeferredSizePaths...)
+
+	// JSON replaces invalid UTF-8 bytes. Encode only ambiguous names,
+	// including literal replacement characters. Git paths cannot contain
+	// NUL, so this prefix cannot collide with an existing path.
+	encoded := make(map[string]bool)
+	for i, path := range paths {
+		if strings.ContainsRune(path, utf8.RuneError) {
+			paths[i] = "\x00" + strconv.Quote(path)
+			encoded[path] = true
+		}
+	}
+	for _, item := range excluded {
+		if item.Reason == diff.ExclusionSizeLimit && strings.ContainsRune(item.Path, utf8.RuneError) && !encoded[item.Path] {
+			paths = append(paths, "\x00"+strconv.Quote(item.Path))
 		}
 	}
 	return paths
 }
 
-func postedSizeExclusions(draft store.Draft) map[string]bool {
-	// A full review already records all size exclusions in Excluded.
-	// Legacy incremental drafts can hide one behind a selected delta.
+func postedSizeExclusions(draft store.Draft) source.SizeExclusions {
 	if draft.Since != "" && draft.AnchorSizeExcluded == nil {
 		return nil
 	}
-	paths := make(map[string]bool, len(draft.AnchorSizeExcluded))
+	paths := make(source.SizeExclusions, len(draft.AnchorSizeExcluded))
+	// Several distinct Git paths can have the same public JSON spelling.
+	rendered := make(map[string][]string)
 	for _, path := range draft.AnchorSizeExcluded {
+		if raw, ok := strings.CutPrefix(path, "\x00"); ok {
+			original, err := strconv.Unquote(raw)
+			if err != nil {
+				return nil
+			}
+			key := string([]rune(original))
+			rendered[key] = append(rendered[key], original)
+			path = original
+		} else if strings.ContainsRune(path, utf8.RuneError) {
+			return nil // A legacy path may have lost bytes on disk.
+		}
 		paths[path] = true
 	}
 	for _, item := range draft.Excluded {
-		if item.Reason == diff.ExclusionSizeLimit {
-			paths[item.Path] = true
+		blocked := item.Reason == diff.ExclusionSizeLimit
+		if strings.ContainsRune(item.Path, utf8.RuneError) {
+			originals := rendered[string([]rune(item.Path))]
+			if blocked && len(originals) == 0 {
+				return nil
+			}
+			// When public names collide, conservatively recheck a new
+			// blocker if any of those paths had a different reason.
+			if !blocked {
+				for _, original := range originals {
+					paths[original] = false
+				}
+			}
+		} else if blocked || paths.Pending(item.Path) {
+			paths[item.Path] = blocked
 		}
 	}
 	delete(paths, "")

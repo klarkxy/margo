@@ -37,7 +37,7 @@ func TestPlanTargetsAndDirectionsFirst(t *testing.T) {
 		for _, rf := range []bool{false, true} {
 			task := planTaskWithOptionsAndMax(input, "", "en", rf, b.MaxDirections)
 			if !strings.Contains(task, tc.target) || !strings.Contains(task, fmt.Sprintf("Return at most %d directions", b.MaxDirections)) ||
-				!strings.Contains(task, "at most 3 focused questions") {
+				!strings.Contains(task, "at most 3 focused questions") || !strings.Contains(task, "optional `files` array with exact paths") {
 				t.Fatalf("wrong target for %+v (reasoning first %v): %s", tc, rf, task)
 			}
 			_, example, ok := strings.Cut(task, "```json")
@@ -412,5 +412,98 @@ func TestDirectionExplicitExtensionlessAliases(t *testing.T) {
 	files = append(files, &diff.File{Path: "test/Dockerfile"})
 	if paths := directionChecklistPaths(Direction{Files: []string{"Dockerfile"}}, files); len(paths) != 3 {
 		t.Fatalf("ambiguous basename narrowed the review: %v", paths)
+	}
+}
+
+func TestDirectionPrefersExplicitFilesToCrossReferences(t *testing.T) {
+	files := []*diff.File{{Path: "client.go", OldPath: "old/request.go"}, {Path: "server.go"}}
+	d := Direction{Name: "Protocol", Focus: "Compatibility", Questions: []string{"Do client.go and server.go agree on missing fields?"}}
+	client, server := d, d
+	client.Files, server.Files = []string{"request.go"}, []string{"server.go"}
+	dirs, err := checkedDirections(reviewScaleBudgetForSize(2, 1201, ""), []Direction{client, server}, files)
+	if err != nil || len(dirs) != 2 {
+		t.Fatalf("cross-references merged independent file scopes: %+v, %v", dirs, err)
+	}
+	for i, f := range files {
+		want := []string{f.Path}
+		if !slices.Equal(dirs[i].Files, want) || !slices.Equal(directionChecklistPaths(dirs[i], files), want) {
+			t.Errorf("wrong scope for %q: %+v", f.Path, dirs[i])
+		}
+		task := directionTaskWithBudget(dirs, i+1, "en", "", false, 10)
+		if !strings.Contains(task, fmt.Sprintf("Files in focus: %q", want)) {
+			t.Errorf("wrong task scope for %q", f.Path)
+		}
+	}
+}
+
+func TestDirectionTextRequiresUnambiguousFileReferences(t *testing.T) {
+	files := []*diff.File{{Path: "build", OldPath: "compile"}, {Path: "pkg/cache.go"}, {Path: "bin/run"}}
+	for _, tc := range []struct {
+		dir  Direction
+		want string
+	}{
+		{Direction{Focus: "Check build failures across modules"}, ""},
+		{Direction{Questions: []string{"Can it compile now?"}}, ""},
+		{Direction{Focus: "Check bin/run:4"}, "bin/run"},
+		{Direction{Files: []string{"build"}, Focus: "Check cache.go"}, "build"},
+		{Direction{Files: []string{"compile"}}, "build"},
+		{Direction{Files: []string{"missing.go"}, Focus: "Check cache.go"}, "pkg/cache.go"},
+	} {
+		got := scopedDirection(tc.dir, files)
+		if strings.Join(got.Files, ",") != tc.want {
+			t.Errorf("%+v selected %q, want %q", tc.dir, got.Files, tc.want)
+		}
+	}
+}
+
+func TestDirectionPrefersExactReviewedPath(t *testing.T) {
+	files := []*diff.File{
+		{Path: "cache.go"}, {Path: "pkg/cache.go"}, {Path: "renamed.go", OldPath: "cache.go"},
+		{Path: "pkg\\cache.go"}, {Path: "cache.go "},
+	}
+	for _, f := range files {
+		d := Direction{Files: []string{f.Path}, Focus: "Compare cache.go with renamed.go"}
+		if got := directionChecklistPaths(d, files); !slices.Equal(got, d.Files) {
+			t.Errorf("explicit %q selected %q", f.Path, got)
+		}
+	}
+	if got := scopedDirection(Direction{Focus: "Check cache.go"}, files); len(got.Files) != 0 {
+		t.Fatalf("ambiguous mention narrowed review to %q", got.Files)
+	}
+}
+
+func TestPlanningBoundariesUseOnlySelectedFilesAndBothLineKinds(t *testing.T) {
+	for _, tc := range []struct {
+		files, added, deleted int
+		tier                  string
+	}{
+		{3, 50, 50, "small"},
+		{4, 1, 0, "medium"},
+		{10, 200, 200, "medium"},
+		{11, 1, 0, "large"},
+		{10, 200, 201, "large"},
+		{25, 600, 600, "large"},
+		{26, 1, 0, "xlarge"},
+		{25, 600, 601, "xlarge"},
+	} {
+		input := testInput()
+		input.Diff.Files = []*diff.File{{Path: "code.go", Added: tc.added, Deleted: tc.deleted},
+			{Path: "excluded.go", Deleted: 3001, ExcludedReason: diff.ExclusionSizeLimit}}
+		for i := 1; i < tc.files; i++ {
+			input.Diff.Files = append(input.Diff.Files, &diff.File{Path: fmt.Sprintf("move%d.go", i), Status: diff.StatusRenamed})
+		}
+		budget := reviewScaleBudgetFor(input, store.IntensityHeavy)
+		_, tier := changeScale(input)
+		if tier != tc.tier || budget.Tier != tc.tier {
+			t.Errorf("%+v: prompt=%q budget=%q", tc, tier, budget.Tier)
+		}
+		_, err := checkedDirections(budget, []Direction{{Name: "review", Focus: "writes"}}, input.Diff.Reviewed())
+		if (err != nil) != (tc.tier == "xlarge") {
+			t.Errorf("%+v: single direction error=%v", tc, err)
+		}
+		fallback, _ := plannerFailure(t.Context(), budget.Tier, errInvalidPlan)
+		if fallback != (tc.tier == "small" || tc.tier == "medium") {
+			t.Errorf("%+v: format fallback=%t", tc, fallback)
+		}
 	}
 }
