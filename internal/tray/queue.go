@@ -93,6 +93,14 @@ func (a *App) queueNavigation(c *ui.Context, counts map[queueScope]int) {
 			ui.SidebarItem(c, string(scope), nil, a.T(string(scope))).Children(func() {
 				if counts == nil {
 					ui.Badge(c, "—")
+				} else if counts[scope] > 0 && (scope == queueFailed || scope == queueDraft || scope == queueRunning) {
+					level := toneInfo
+					if scope == queueFailed {
+						level = toneDanger
+					} else if scope == queueDraft {
+						level = toneAccent
+					}
+					chip(c, fmt.Sprint(counts[scope]), level)
 				} else {
 					ui.Badge(c, fmt.Sprint(counts[scope]))
 				}
@@ -159,18 +167,12 @@ func (a *App) rowStatus(it PRItem) (string, string) {
 	return status, strings.TrimSpace(reason)
 }
 
-func (a *App) queueLine(c *ui.Context, it PRItem, selected bool) {
+func (a *App) queueLine(c *ui.Context, it PRItem) {
 	status, more := a.rowStatus(it)
-	p := pal(c)
-	fg, _ := p.tone(kindTone(it.Kind))
-	detailColor := p.Muted
-	if selected {
-		fg, detailColor = p.AccentText, p.AccentText
-	}
 	ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, status).FontSize(fsSmall).FontWeight(600).TextColor(fg).SingleLine().Shrink(0)
+		chip(c, status, kindTone(it.Kind)).Shrink(0)
 		if more != "" {
-			muted(c, more).TextColor(detailColor).SingleLine().Grow(1).Tooltip(more)
+			muted(c, more).SingleLine().Grow(1).Tooltip(more)
 		}
 	})
 }

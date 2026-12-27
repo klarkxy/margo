@@ -21,6 +21,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -70,6 +71,7 @@ type Client interface {
 	MetricsRange(ctx context.Context, window string) (api.Metrics, error)
 	Perf(ctx context.Context) (perf.Snapshot, error)
 	Live(ctx context.Context) (api.LiveSnapshot, error)
+	StreamWorker(context.Context, string, func(review.LiveStreamPacket)) error
 	Providers(ctx context.Context) ([]api.ProviderStatus, error)
 	SetProviderKey(ctx context.Context, name, key string) (api.ProviderStatus, error)
 	DeleteProviderKey(ctx context.Context, name string) (api.ProviderStatus, error)
@@ -115,6 +117,7 @@ type App struct {
 	pending         []func()
 	lastWasSnapshot bool
 	visible         bool
+	workerFeed      *workerFeed
 	lang            string
 	uiLang          string
 	notifyOn        bool
@@ -135,6 +138,7 @@ type App struct {
 
 	snap      *Snapshot
 	page      string
+	exiting   bool
 	theme     int // 0 system, 1 light, 2 dark
 	busy      map[string]bool
 	toasts    []string
@@ -305,6 +309,9 @@ func firstLine(s string) string {
 func (a *App) SetWindowVisible(v bool) {
 	a.mu.Lock()
 	a.visible = v
+	if !v {
+		a.closeWorkerLocked()
+	}
 	a.mu.Unlock()
 }
 
@@ -423,6 +430,7 @@ func (a *App) openPR(repo string, number int) {
 
 // navigate switches the sidebar page. UI thread only.
 func (a *App) navigate(p Page) {
+	a.closeWorkerStream()
 	a.invalidateTargets()
 	if p == PagePRs {
 		a.prs.scope = ""
@@ -439,4 +447,19 @@ func (a *App) View(c *ui.Context) {
 	}
 	a.toasts = nil
 	a.shell(c)
+}
+
+func (a *App) HasUnsavedInput() bool {
+	return a.cfg.dirty() || a.assistant.input != "" || a.models.provider.secret != "" || a.settings.github.token != "" ||
+		a.models.poolOpen || a.models.individualOpen || a.models.provider.edit || a.repos.rule.edit || a.repos.rule.person ||
+		a.repos.adding && a.repos.name != "" || a.repos.discovery || a.prs.manual.open && (a.prs.manual.repo != "" || a.prs.manual.number != "")
+}
+
+func (a *App) SetExiting(exiting bool) {
+	a.exiting = exiting
+	if exiting {
+		a.closeWorkerStream()
+		a.stopAssistantStream()
+	}
+	a.requestRedraw()
 }

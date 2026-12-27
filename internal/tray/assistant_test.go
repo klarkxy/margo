@@ -16,8 +16,16 @@ func TestAssistantSendConfirmAndClear(t *testing.T) {
 		t.Fatalf("assistant empty state missing: %q", tt.Texts())
 	}
 
-	// Send via prompt suggestion.
 	click(t, tt, a.T("asst.prompt1"))
+	if a.assistant.input != a.T("asst.prompt1") || a.isBusy("assistant.send") || f.called("assistant send "+a.T("asst.prompt1")) {
+		t.Fatal("suggestion was sent without confirmation")
+	}
+	click(t, tt, a.T("asst.prompt4"))
+	click(t, tt, a.T("common.cancel"))
+	if a.assistant.input != a.T("asst.prompt1") || a.assistant.suggestion != "" {
+		t.Fatal("suggestion lost the existing draft")
+	}
+	click(t, tt, a.T("asst.send"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("assistant.send") && len(a.assistant.snap.Messages) == 2 })
 	if !f.called("assistant send "+a.T("asst.prompt1")) || !tt.HasText("Received: "+a.T("asst.prompt1")) {
 		t.Fatalf("message did not render: %q", tt.Texts())
@@ -31,6 +39,10 @@ func TestAssistantSendConfirmAndClear(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText(a.T("asst.confirmAction")) || !tt.HasText("concurrency") {
 		t.Fatalf("missing diff or confirmation card: %q", tt.Texts())
+	}
+	a.sendAssistant("leave the pending action intact")
+	if a.isBusy("assistant.send") || !tt.HasText(a.T("asst.resolveFirst")) {
+		t.Fatal("pending confirmation could be silently discarded")
 	}
 	click(t, tt, a.T("asst.confirmAction"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("assistant.confirm") })

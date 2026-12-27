@@ -15,15 +15,18 @@ import (
 )
 
 const handoffPath = "/api/serve/handoff"
+const stopPath = "/api/serve/stop"
 
 type serviceHandoff struct {
 	id    string
 	begin func(context.Context, HandoffRequest) error
+	stop  func(context.Context) error
 
 	// A configuration save or manual post must finish before the successor
 	// reopens state. Keep ordinary concurrent requests independent.
 	writes   sync.RWMutex
 	accepted atomic.Bool
+	stopping bool
 }
 
 type HandoffRequest struct {
@@ -50,13 +53,24 @@ func (h *serviceHandoff) request(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.writes.Unlock()
+	stopping := r.URL.Path == stopPath
+	if h.accepted.Load() && stopping != h.stopping {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "another service transition is already in progress"})
+		return
+	}
 	if !h.accepted.Load() {
 		if err := r.Context().Err(); err != nil {
 			return
 		}
 		// Once submitted, keep the admission decision even if the client
 		// disconnects while the engine actor is processing the request.
-		err := h.begin(context.WithoutCancel(r.Context()), req)
+		ctx := context.WithoutCancel(r.Context())
+		var err error
+		if stopping {
+			err = h.stop(ctx)
+		} else {
+			err = h.begin(ctx, req)
+		}
 		if errors.Is(err, engine.ErrHandoffBusy) {
 			busy()
 			return
@@ -65,6 +79,7 @@ func (h *serviceHandoff) request(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
+		h.stopping = stopping
 		h.accepted.Store(true)
 	}
 	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
@@ -88,14 +103,18 @@ func HandoffTarget(s Status) (string, error) {
 // RequestHandoff keeps using the original client, including across busy
 // responses. It must never discover and stop a newer service.
 func (c *Client) RequestHandoff(ctx context.Context, request HandoffRequest) error {
+	return c.requestTransition(ctx, handoffPath, request)
+}
+
+func (c *Client) requestTransition(ctx context.Context, path string, request HandoffRequest) error {
 	for {
 		var ack struct {
 			Accepted bool `json:"accepted"`
 		}
-		err := c.do(ctx, http.MethodPost, handoffPath, request, &ack)
+		err := c.do(ctx, http.MethodPost, path, request, &ack)
 		if err == nil {
 			if !ack.Accepted {
-				return errors.New("service did not acknowledge checkpoint restart")
+				return errors.New("service did not acknowledge the request")
 			}
 			return nil
 		}
@@ -107,6 +126,32 @@ func (c *Client) RequestHandoff(ctx context.Context, request HandoffRequest) err
 		case <-ctx.Done():
 			return errors.Join(ctx.Err(), apiErr)
 		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+func (c *Client) StopService(ctx context.Context, status Status) error {
+	if !status.CanStop || status.HandoffID == "" {
+		return errors.New("this service cannot be stopped from the tray, use margo serve stop with an updated CLI")
+	}
+	if err := c.requestTransition(ctx, stopPath, HandoffRequest{ID: status.HandoffID}); err != nil {
+		return err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("stop accepted, still waiting for the service to exit: %w", ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+		current, err := c.Status(ctx)
+		if isConnectionRefused(err) {
+			return nil
+		}
+		if err != nil {
+			continue
+		}
+		if current.HandoffID != status.HandoffID {
+			return errors.New("service instance changed while waiting for shutdown")
 		}
 	}
 }

@@ -15,9 +15,10 @@ type modelsState struct {
 	retry                      *catalogRead
 	provider                   providerForm
 	catalog                    map[string][]llm.ProviderModel
-	poolOpen                   bool
+	poolOpen, individualOpen   bool
 	editing, rev, name, member string
 	pool                       store.PoolConfig
+	single                     store.ModelSettings
 }
 
 func moveItem[T any](rows []T, from, to int) {
@@ -209,19 +210,75 @@ func (a *App) poolDialog(c *ui.Context) {
 	})
 }
 
+func (a *App) openSingle(name string) {
+	m := &a.models
+	m.name, m.editing, m.individualOpen, m.rev = name, name, true, a.cfg.revision
+	m.single = a.cfg.work.Models[name]
+}
+
+func (a *App) individualView(c *ui.Context) {
+	cfg := &a.cfg.work
+	sectionTitle(c, a.T("model.individual"), func() {
+		ui.Spacer(c)
+		if ui.Button(c, a.T("common.add")).Clicked() {
+			a.openSingle("")
+		}
+	})
+	if len(cfg.Models) == 0 {
+		muted(c, a.T("model.emptySingle"))
+	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Models)) {
+		v := cfg.Models[name]
+		ui.Row(c.Key("single-"+name)).FillWidth().Gap(sp2).AlignItems(ui.Center).Padding(sp2, 0).Children(func() {
+			ui.Text(c, name).SingleLine().Tooltip(name).Grow(1)
+			if v.MaxConcurrency > 0 {
+				muted(c, a.Tf("model.max", v.MaxConcurrency))
+			}
+			if v.Effort != "" {
+				muted(c, a.T("opt."+v.Effort))
+			}
+			if ui.Button(c, a.T("common.edit")).Clicked() {
+				a.openSingle(name)
+			}
+			if dangerButton(c, a.T("common.remove")).Clicked() {
+				delete(cfg.Models, name)
+			}
+		})
+	}
+}
+
 func (a *App) modelDialogs(c *ui.Context) {
 	m := &a.models
+	cfg := &a.cfg.work
 	a.providerDialogs(c)
 	if m.rev != a.cfg.revision {
 		m.poolOpen = false
+		m.individualOpen = false
 	}
 	a.poolDialog(c)
+	a.formDialog(c.Key("individual"), a.T("model.individual"), &m.individualOpen, func() {
+		if m.editing != "" {
+			kv(c, a.T("pr.model"), m.name)
+		} else {
+			fieldRow(c, a.T("pr.model"), "", func() { ui.Combobox(c, &m.name, a.modelOptions(false)).Label(a.T("pr.model")).Grow(1) })
+		}
+		optInt(c, a, "model.concurrency", a.T("model.concurrency"), "", "", &m.single.MaxConcurrency, a.T("set.automatic"))
+		effortField(c, a, &m.single.Effort, cfg.Effort)
+		optText(c, a, "model.idle", a.T("field.idle"), a.T("field.duration"), &m.single.IdleTimeout, cfg.IdleTimeout)
+		a.protocolField(c, &m.single.Protocol)
+	}, a.T("common.done"), func() bool {
+		_, dup := cfg.Models[m.name]
+		return (m.editing != "" || !dup) && !store.IsPoolSyntax(m.name) && strings.TrimSpace(m.name) != "" && strings.TrimSpace(m.name) == m.name
+	}, func() {
+		if cfg.Models == nil {
+			cfg.Models = map[string]store.ModelSettings{}
+		}
+		cfg.Models[m.name] = m.single
+	})
 }
 
 func init() {
 	register(map[string]msg{
-		"rule.up":                 {"上移", "Move up", "上へ"},
-		"rule.down":               {"下移", "Move down", "下へ"},
 		"model.choosePlaceholder": {"选择或输入 provider/model 或 @模型池", "Choose provider/model or @pool", "provider/model または @プールを選択"},
 		"model.pools":             {"模型池", "Model pools", "モデルプール"},
 		"model.newPool":           {"添加模型池", "Add pool", "プール追加"},
@@ -235,5 +292,9 @@ func init() {
 		"model.overflowHint":      {"当前模型并发已满时，允许调度到池中其他模型", "Use another member when the current model is at capacity", "現在のモデルが上限に達したら他のモデルを使用"},
 		"model.members":           {"模型顺序", "Model order", "モデル順"},
 		"model.invalid":           {"名称重复或模型池配置无效", "Duplicate name or invalid pool settings", "名前の重複または設定エラー"},
+		"model.individual":        {"单模型设置", "Per-model settings", "モデル別設定"},
+		"model.emptySingle":       {"所有模型使用默认配置", "All models use defaults", "全モデルで既定値を使用"},
+		"model.max":               {"并发 %d", "Concurrency %d", "同時実行 %d"},
+		"model.concurrency":       {"最大并发", "Max concurrency", "最大同時実行数"},
 	})
 }

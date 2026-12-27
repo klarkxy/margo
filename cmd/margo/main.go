@@ -50,6 +50,8 @@ func runCommand(args []string) int {
 		return runPR(args[1:])
 	case "serve":
 		return runServe(args[1:])
+	case "gui":
+		return runGUI(args[1:])
 	case "drafts":
 		return runDrafts(args[1:])
 	case "post":

@@ -89,6 +89,22 @@ func TestPRSelectionAndFilters(t *testing.T) {
 	}
 }
 
+func TestDraftKeepsPlanAndAssessmentAfterWorkerExpiry(t *testing.T) {
+	client := sampleClient()
+	draft := client.full["draft-dorothy-7"]
+	draft.ReviewDirections = []string{"1. Canceling a response", "2. Retry boundaries"}
+	draft.Assessment.Direction = "Keep cancellation scoped to one response."
+	client.full[draft.ID] = draft
+	app, tester := newWindow(client)
+	app.openPR("klarkxy/dorothy", 7)
+	framesUntil(t, tester, func() bool { return tester.HasText(app.T("stream.assessment")) })
+	click(t, tester, app.Tf("stream.planned", 2))
+	click(t, tester, app.T("stream.assessment"))
+	if !tester.HasText("Retry boundaries") || !tester.HasText("Keep cancellation scoped") || app.hints.live {
+		t.Fatal(tester.Texts())
+	}
+}
+
 func TestDraftPreviewGuardsAndPublish(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(f)
@@ -168,10 +184,38 @@ func TestDiscardNeedsConfirmation(t *testing.T) {
 	}
 }
 
+func TestPastePRForSearchAndManualReview(t *testing.T) {
+	for _, input := range []string{"https://github.com/klarkxy/margo/pull/414/files#diff-abcd", "klarkxy/margo#414"} {
+		client := sampleClient()
+		app, tester := newWindow(client)
+		app.prs.filter, app.prs.filterChosen, app.prs.query = prFilterAll, true, input
+		tester.Frame()
+		if rows := app.visiblePRs(); len(rows) != 1 || rows[0].Key != sampleStreamPR {
+			t.Fatalf("unexpected matches for %q", input)
+		}
+		click(t, tester, app.T("pr.manual"))
+		app.prs.manual.repo, app.prs.manual.number = input, "88"
+		tester.Frame()
+		if app.isBusy("pr.action") || client.called("review "+sampleStreamPR) {
+			t.Fatal("paste submitted the review")
+		}
+		click(t, tester, app.T("pr.start"))
+		framesUntil(t, tester, func() bool { return !app.isBusy("pr.action") })
+		if !client.called("review " + sampleStreamPR) {
+			t.Fatal("request did not use the pasted PR")
+		}
+	}
+	for _, input := range []string{"https://example.org/o/r/pull/23", "https://github.com/o/r/issues/23", "o/r#0", "o/r#9999999999999999999999999"} {
+		if _, _, ok := pastedPR(input); ok {
+			t.Fatalf("invalid PR accepted: %q", input)
+		}
+	}
+}
+
 func TestManualReviewAndBatchPreview(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(f)
-	click(t, tt, "+")
+	click(t, tt, a.T("pr.manual"))
 	if !a.prs.manual.open {
 		t.Fatal("manual dialog closed")
 	}
@@ -209,14 +253,14 @@ func TestManualReviewAndBatchPreview(t *testing.T) {
 	}
 }
 
-func TestRepositoryReadOnlyAndAssistantHandoff(t *testing.T) {
+func TestRepositorySummaryAndAssistantHandoff(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(f)
 	defer a.stopAssistantStream()
 	click(t, tt, a.T("nav.repos"))
 	click(t, tt, "Fei-Craft/DS-Bot")
 	if !tt.HasText(a.T("repo.mode")) || !tt.HasText(a.T("repo.adjustOne")) {
-		t.Fatalf("missing read-only repo detail: %q", tt.Texts())
+		t.Fatalf("missing repo detail: %q", tt.Texts())
 	}
 	if a.cfg.dirty() {
 		t.Fatal("opening a repository changed the draft")
@@ -226,7 +270,35 @@ func TestRepositoryReadOnlyAndAssistantHandoff(t *testing.T) {
 		t.Fatalf("adjust button did not hand off to assistant: page=%s input=%q", a.page, a.assistant.input)
 	}
 	if f.called("save config") {
-		t.Fatal("read-only repository view made unexpected service write")
+		t.Fatal("repository handoff made unexpected service write")
+	}
+}
+
+func TestRepositoryAndRuleInteraction(t *testing.T) {
+	client := sampleClient()
+	app, tester := newWindow(client)
+	app.selectQueue(queueRunning)
+	click(t, tester, app.T("nav.repos"))
+	click(t, tester, "Fei-Craft/DS-Bot")
+	click(t, tester, app.T("repo.viewPRs"))
+	if app.page != string(PagePRs) || app.prs.scope != "" || app.prs.filter != prFilterAll || !strings.EqualFold(app.prs.query, "fei-craft/ds-bot#") {
+		t.Fatalf("lost repository filter or kept an old queue filter: %s %s", app.prs.scope, app.prs.query)
+	}
+	click(t, tester, app.T("nav.repos"))
+	click(t, tester, app.T("repo.rules"))
+	click(t, tester, app.T("rule.add"))
+	if !app.repos.rule.edit {
+		t.Fatal("no rule editor")
+	}
+	app.repos.rule.draft.Name = "review changes"
+	tester.Frame()
+	click(t, tester, app.T("common.done"))
+	if len(app.cfg.work.Routes) != 2 || !app.cfg.dirty() {
+		t.Fatal("rule not in draft")
+	}
+	click(t, tester, app.T("common.discard"))
+	if app.cfg.dirty() || len(app.cfg.work.Routes) != 1 || client.called("save config") {
+		t.Fatal("discard lost the original configuration or saved without confirmation")
 	}
 }
 
@@ -248,18 +320,24 @@ func TestUsageDrillDownAndWindowChange(t *testing.T) {
 	}
 }
 
-func TestMinimalSettingsAndLocalTheme(t *testing.T) {
+func TestGroupedSettingsAndLocalTheme(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(f)
 	defer a.stopAssistantStream()
 	click(t, tt, a.T("nav.settings"))
-	if !tt.HasText(a.T("set.models")) || !tt.HasText(a.T("set.github")) || !tt.HasText(a.T("set.dark")) {
-		t.Fatalf("minimal settings missing core sections: %q", tt.Texts())
+	if !tt.HasText(a.T("set.models")) || !tt.HasText(a.T("set.github")) || !tt.HasText(a.T("set.search")) {
+		t.Fatalf("settings missing core sections: %q", tt.Texts())
 	}
 	if tt.HasText(a.T("field.plan")) || tt.HasText(a.T("field.timeout")) || tt.HasText(a.T("field.globs")) {
 		t.Fatalf("hidden review knobs still rendered in settings: %q", tt.Texts())
 	}
-	a.jumpSettings("about")
+	click(t, tt, a.T("set.search"))
+	tt.Type(a.T("set.theme"))
+	tt.Frame()
+	if tt.HasText(a.T("set.defaultModel")) || !tt.HasText(a.T("set.dark")) {
+		t.Fatalf("search did not isolate appearance controls: %q", tt.Texts())
+	}
+	a.jumpSettings("general")
 	tt.Frame()
 	tt.Frame()
 	click(t, tt, a.T("set.dark"))

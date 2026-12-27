@@ -1127,6 +1127,12 @@ func TestRecoveryFailedSkipsPollingAndDispatch(t *testing.T) {
 		t.Fatalf("dispatched attempt %q despite recovery_failed", id)
 	}
 	h.expectNoStart()
+	if err := h.engine.BeginHandoff(h.ctx); err == nil {
+		t.Fatal("restart allowed after failed recovery")
+	}
+	if err := h.engine.BeginStop(h.ctx); err != nil {
+		t.Fatalf("could not stop after failed recovery: %v", err)
+	}
 }
 
 var _ = review.NewWorkerPool

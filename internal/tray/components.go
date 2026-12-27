@@ -23,6 +23,21 @@ func pageHeader(c *ui.Context, title string, actions func()) {
 	})
 }
 
+func selectionPanel(c *ui.Context) ui.Element {
+	colors := pal(c)
+	theme := *c.Theme()
+	theme.Accent, theme.InactiveAccent, theme.AccentText = colors.AccentSoft, colors.AccentSoft, colors.Text
+	return ui.Themed(c, &theme).FillWidth().Grow(1).Background(ui.Transparent)
+}
+
+func listRow(c *ui.Context, selected bool, height float32) ui.Element {
+	row := ui.Column(c).FillWidth().Height(height).Gap(sp1).Padding(sp2, sp3).Justify(ui.Center)
+	if selected {
+		row.BorderWidth(0, 0, 0, 3).BorderColor(pal(c).AccentInk).Padding(sp2, sp3, sp2, sp3-3)
+	}
+	return row
+}
+
 // sectionTitle heads a group of content inside a page.
 func sectionTitle(c *ui.Context, title string, extra func()) {
 	p := pal(c)

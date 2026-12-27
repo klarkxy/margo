@@ -1,0 +1,300 @@
+package tray
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+const sampleStreamPR = "klarkxy/margo#414"
+
+func showSampleDirections(app *App) {
+	app.drain()
+	app.openPR("klarkxy/margo", 414)
+	snapshot := *app.snap
+	snapshot.Live, snapshot.LiveLoaded = sampleLiveWorkers(), true
+	plan := []review.LiveDirection{
+		{WorkerName: "reviewer-d1", Label: "1. 并发调度与槽位回收", Focus: "检查请求取消或超时后，槽位能否及时归还。", Questions: []string{"重试会不会重复占用槽位？"}, Files: []string{"internal/review/pool.go"}},
+		{WorkerName: "reviewer-d2", Label: "2. 等待队列的调度顺序", Focus: "核对并行上限和队列顺序。"},
+		{WorkerName: "reviewer-d3", Label: "3. 中断后的队列恢复", State: "failed"},
+		{WorkerName: "reviewer-d4", Label: "4. 配置向后兼容性", State: "reused"},
+	}
+	for index := range 3 {
+		worker := &snapshot.Live.Workers[index]
+		worker.PR, worker.Kind, worker.Name, worker.Label = sampleStreamPR, "reviewer", plan[index].WorkerName, plan[index].Label
+	}
+	snapshot.Live.PRs = []api.LivePR{{PR: sampleStreamPR, AttemptID: "att-run", Directions: plan}}
+	for index, item := range snapshot.Items {
+		if item.Key == sampleStreamPR {
+			running := *item.View.Running
+			running.Stage = "directions 1/4"
+			snapshot.Items[index].View.Running = &running
+			snapshot.Items[index].Title = "fix: release worker slots on canceled requests"
+		}
+	}
+	app.snap = &snapshot
+}
+
+func showSampleWorkerStream(app *App) {
+	showSampleDirections(app)
+	feed := &workerFeed{pr: sampleStreamPR, cancel: func() {}, epoch: app.snap.accountEpoch, generation: app.snap.generation, viewer: streamViewer{open: true, follow: true}}
+	feed.worker = app.snap.Live.Workers[0]
+	feed.worker.Usage = &llm.Usage{CacheRead: 180000, UncachedInput: 20000, Output: 4200}
+	for index, entry := range []review.LiveStreamEntry{
+		{Kind: "turn_start", Turn: 7},
+		{Kind: "reasoning", Turn: 7, Text: "检查请求取消和重试是否走同一条释放路径，重点核对持有槽位时的提前返回。"},
+		{Kind: "tool_start", Tool: "read_file", ArgsSummary: "internal/review/pool.go  ·  120–185"},
+		{Kind: "tool_done", Tool: "read_file", DurationMs: 42},
+		{Kind: "text", Turn: 7, Text: "正常完成时会释放槽位。接下来核对等待队列收到取消信号的分支。"},
+		{Kind: "turn_done", Turn: 7, Usage: llm.Usage{CacheRead: 35840, UncachedInput: 3400, Output: 574}},
+		{Kind: "turn_start", Turn: 8},
+		{Kind: "tool_start", Tool: "read_file", ArgsSummary: "internal/review/pool_test.go  ·  58–96"},
+	} {
+		entry.Seq, entry.At = uint64(index+1), time.Now().Add(time.Duration(index-8)*time.Second)
+		feed.apply(review.LiveStreamPacket{Op: "add", Entry: &entry})
+	}
+	app.workerFeed = feed
+}
+
+func TestWorkerStreamDirectionsAndSwitch(t *testing.T) {
+	client := sampleClient()
+	stopped := make(chan string, 3)
+	client.streamWorker = func(ctx context.Context, id string, emit func(review.LiveStreamPacket)) error {
+		emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 1, Kind: "turn_start", Turn: 2}})
+		emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 2, Kind: "text", Text: id}})
+		emit(review.LiveStreamPacket{Op: "append", Entry: &review.LiveStreamEntry{Seq: 2, Kind: "text", Text: "-live"}})
+		<-ctx.Done()
+		emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 3, Kind: "text", Text: "obsolete"}})
+		stopped <- id
+		return ctx.Err()
+	}
+	app, tester := newWindow(client)
+	defer app.closeWorkerStream()
+	showSampleDirections(app)
+	tester.Frame()
+	if !tester.HasText("审查方向 1/4") || !tester.HasText("配置向后兼容性") || tester.HasText("Unrelated job") {
+		t.Fatal(tester.Texts())
+	}
+	click(t, tester, app.T("stream.focus"))
+	if !tester.HasText("重试会不会重复占用槽位") || !tester.HasText("internal/review/pool.go") {
+		t.Fatal(tester.Texts())
+	}
+	click(t, tester, app.T("stream.view"))
+	framesUntil(t, tester, func() bool { return tester.HasText("active-live") })
+	click(t, tester, app.T("stream.steps"))
+	if tester.HasText("active-live") || !tester.HasText(app.Tf("stream.turn", 2)) {
+		t.Fatal(tester.Texts())
+	}
+	click(t, tester, app.T("stream.all"))
+	click(t, tester, app.T("stream.switch"))
+	click(t, tester, app.snap.Live.Workers[1].Label)
+	framesUntil(t, tester, func() bool { return tester.HasText("waiting-live") })
+	if tester.HasText("active-live") || tester.HasText("obsolete") {
+		t.Fatal("events crossed workers")
+	}
+	checkStopped := func(want string) {
+		t.Helper()
+		select {
+		case id := <-stopped:
+			if id != want {
+				t.Fatalf("canceled %s, want %s", id, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("stream was not canceled")
+		}
+	}
+	checkStopped("active")
+	click(t, tester, app.T("common.close"))
+	checkStopped("waiting")
+	app.openWorkerStream(sampleStreamPR, app.snap.Live.Workers[2])
+	app.SetWindowVisible(false)
+	checkStopped("failed")
+	if app.activeWorkerFeed() != nil {
+		t.Fatal("hidden window retained stream")
+	}
+}
+
+func TestWorkerStreamThroughLocalAPI(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	dir := t.TempDir()
+	journal, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, err := state.OpenBook(journal, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewer, err := engine.New(engine.Options{Store: journal, Book: book, LoadConfig: func() (store.Config, error) { return store.DefaultConfig(), nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := review.NewLiveTracker()
+	handler := api.NewServer(api.Backend{Engine: reviewer, Live: live, StateDir: dir})
+	_, stop, err := api.ListenIn(t.Context(), handler, "127.0.0.1:0", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	service, err := api.DiscoverIn(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := live.StartWorker("att-run", sampleStreamPR, "reviewer-d1", "reviewer", "1. Stream cleanup", "test/model")
+	worker.SlotAcquired("test/model", false)
+	worker.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTurnStart, Turn: 1})
+	worker.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: "partial response"})
+	client := sampleClient()
+	client.streamWorker = service.StreamWorker
+	app, tester := newWindow(client)
+	defer app.closeWorkerStream()
+	app.openPR("klarkxy/margo", 414)
+	tester.Frame()
+	client.live, err = service.Live(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	tester.Frame()
+	click(t, tester, app.T("stream.view"))
+	framesUntil(t, tester, func() bool { return tester.HasText("partial response") })
+	worker.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTurnRetry, Turn: 1})
+	worker.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: "complete"})
+	worker.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: " response"})
+	worker.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTurnDone, Turn: 1, Usage: &llm.Usage{CacheRead: 650, UncachedInput: 300, CacheWrite: 50, Output: 500}})
+	worker.Finish(nil)
+	framesUntil(t, tester, func() bool { return tester.HasText(app.T("stream.ended")) })
+	if tester.HasText("partial response") || !tester.HasText("complete response") || !tester.HasText("65.0%") {
+		t.Fatal(tester.Texts())
+	}
+	click(t, tester, app.T("common.close"))
+	click(t, tester, app.T("stream.view"))
+	framesUntil(t, tester, func() bool { return tester.HasText(app.T("stream.ended")) })
+	if !tester.HasText("complete response") || tester.HasText("partial response") {
+		t.Fatal("terminal replay differs from live stream")
+	}
+}
+
+func TestWorkerStreamReplayErrorAndIdentity(t *testing.T) {
+	client := sampleClient()
+	count := 0
+	client.streamWorker = func(ctx context.Context, id string, emit func(review.LiveStreamPacket)) error {
+		count++
+		if count == 1 {
+			return errors.New("interrupted")
+		}
+		if count == 2 {
+			return &api.Error{Status: 404}
+		}
+		meta := review.LiveWorker{ID: id, AttemptID: "other", PR: sampleStreamPR}
+		emit(review.LiveStreamPacket{Op: "worker", Worker: &meta})
+		emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 1, Kind: "text", Text: "wrong attempt"}})
+		return ctx.Err()
+	}
+	app, tester := newWindow(client)
+	showSampleDirections(app)
+	app.openWorkerStream(sampleStreamPR, app.snap.Live.Workers[0])
+	framesUntil(t, tester, func() bool { return tester.HasText(app.T("stream.interrupted")) })
+	click(t, tester, app.T("common.retry"))
+	framesUntil(t, tester, func() bool { return tester.HasText(app.T("stream.expired")) })
+	app.openWorkerStream(sampleStreamPR, app.snap.Live.Workers[0])
+	framesUntil(t, tester, func() bool { return tester.HasText(app.T("pr.changed")) })
+	if tester.HasText("wrong attempt") {
+		t.Fatal("mismatched stream accepted")
+	}
+	app.snap.accountEpoch++
+	tester.Frame()
+	if app.activeWorkerFeed() != nil {
+		t.Fatal("old account still subscribed")
+	}
+}
+
+func TestWorkerStreamBufferAndFollow(t *testing.T) {
+	feed := &workerFeed{}
+	push := func(op string, seq uint64, kind, text string) {
+		feed.apply(review.LiveStreamPacket{Op: op, Entry: &review.LiveStreamEntry{Seq: seq, Turn: 1, Kind: kind, Text: text}})
+	}
+	push("add", 1, "text", "one")
+	push("append", 1, "text", "!")
+	push("add", 2, "text", "two")
+	push("append", 4, "text", "orphan")
+	rows := coalesceStreamEntries(feed.entries, false)
+	if len(rows) != 2 || rows[0].Text != "one!two" || !rows[1].gapBefore || rows[1].Text != "orphan" {
+		t.Fatal(rows)
+	}
+	push("truncate_turn", 0, "", "")
+	if len(feed.entries) != 0 {
+		t.Fatal("retried output survived")
+	}
+	for index := range maxStreamEntries + 3 {
+		push("add", uint64(index+5), "status", fmt.Sprintf("event %d", index))
+	}
+	if len(feed.entries) != maxStreamEntries || !feed.truncated {
+		t.Fatal("unbounded stream")
+	}
+	viewer := &feed.viewer
+	viewer.scroll = ui.ScrollState{Y: 100, MaxY: 100}
+	viewer.track(1)
+	viewer.scroll.Y = 55
+	viewer.track(2)
+	if viewer.follow || viewer.scroll.Y != 55 {
+		t.Fatal("scroll jumped while reading")
+	}
+	viewer.scroll.Y = 100
+	viewer.track(3)
+	if !viewer.follow || viewer.scroll.Y <= 100 {
+		t.Fatal("did not resume following")
+	}
+}
+
+func TestWorkerStreamModalScrollAndTranscript(t *testing.T) {
+	app, tester := newWindow(sampleClient())
+	showSampleWorkerStream(app)
+	feed := app.activeWorkerFeed()
+	for index := range 35 {
+		feed.apply(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: uint64(index + 9), Kind: "status", Text: "row"}})
+	}
+	for range 5 {
+		tester.Frame()
+	}
+	scroll := &feed.viewer.scroll
+	if scroll.MaxY == 0 || scroll.Y != scroll.MaxY {
+		t.Fatalf("expected bottom, got %+v", scroll)
+	}
+	scroll.Y = 50
+	tester.Frame()
+	if !tester.HasText(app.T("stream.bottom")) {
+		t.Fatal(tester.Texts())
+	}
+	click(t, tester, app.T("stream.bottom"))
+	if scroll.Y != scroll.MaxY {
+		t.Fatalf("jump to bottom failed: %+v", scroll)
+	}
+	steps := app.streamTranscript(sampleStreamPR, feed.snapshot(), true)
+	if !strings.Contains(steps, "read_file") || strings.Contains(steps, "正常完成") || !strings.Contains(steps, "90.0%") || !strings.Contains(steps, "91.3%") {
+		t.Fatal("expected step details and independent worker and turn cache rates")
+	}
+	feed.apply(review.LiveStreamPacket{Op: "eof"})
+	tester.Frame()
+	if !tester.HasText(app.T("stream.ended")) {
+		t.Fatal(tester.Texts())
+	}
+	app.openPR("klarkxy/dorothy", 7)
+	if app.activeWorkerFeed() != nil {
+		t.Fatal("navigation retained stream")
+	}
+}

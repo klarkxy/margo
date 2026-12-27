@@ -513,6 +513,38 @@ func TestStopCancelsActiveStream(t *testing.T) {
 	}
 }
 
+func TestClearKeepsDrainingRunActiveUntilItExits(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	svc := NewService(Options{
+		StateDir: t.TempDir(), Backend: newFakeBackend(),
+		Stream: func(ctx context.Context, _ store.Config, selection string, _ llm.Request) (string, iter.Seq2[llm.Event, error], error) {
+			return selection, func(yield func(llm.Event, error) bool) {
+				close(started)
+				<-ctx.Done()
+				<-release
+				yield(llm.Event{}, ctx.Err())
+			}, nil
+		},
+	})
+	if _, err := svc.SendMessage("Test shutdown", ""); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if svc.Clear().Running || !svc.Active() {
+		close(release)
+		t.Fatal("clear lost track of a draining turn")
+	}
+	close(release)
+	deadline := time.Now().Add(3 * time.Second)
+	for svc.Active() {
+		if time.Now().After(deadline) {
+			t.Fatal("finished turn still blocks shutdown")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestBuildLLMMessagesValidJSONArgs(t *testing.T) {
 	msgs := []Message{
 		{Role: "user", Blocks: []Block{{Kind: BlockText, Text: "hi"}}},

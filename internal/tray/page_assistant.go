@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/assistant"
@@ -15,6 +16,8 @@ type assistantPage struct {
 	loaded        bool
 	streamErr     string
 	input         string
+	suggestion    string
+	retryAfter    time.Time
 	scroll        ui.ScrollState
 	stickToBottom bool
 	scrollDirty   bool
@@ -31,8 +34,17 @@ type assistantPage struct {
 func (a *App) openAssistant(prefill string) {
 	a.leaveSetup()
 	a.navigate(PageAssistant)
-	if strings.TrimSpace(prefill) != "" {
-		a.assistant.input = prefill
+	a.suggestAssistant(prefill)
+}
+
+func (a *App) suggestAssistant(prompt string) {
+	if strings.TrimSpace(prompt) == "" || a.assistant.input == prompt {
+		return
+	}
+	if strings.TrimSpace(a.assistant.input) != "" {
+		a.assistant.suggestion = prompt
+	} else {
+		a.assistant.input = prompt
 	}
 }
 
@@ -46,14 +58,14 @@ func (a *App) stopAssistantStream() {
 
 func (a *App) ensureAssistantStream() {
 	as := &a.assistant
-	want := a.snap.Online && a.snap.Status.Assistant && (Page(a.page) == PageAssistant || as.snap.Running)
+	want := !a.exiting && a.snap.Online && a.snap.Status.Assistant && (Page(a.page) == PageAssistant || as.snap.Running)
 	if !want {
 		if as.streamActive {
 			a.stopAssistantStream()
 		}
 		return
 	}
-	if as.streamActive && as.streamGen == a.snap.generation {
+	if as.streamGen == a.snap.generation && (as.streamActive || time.Now().Before(as.retryAfter)) {
 		return
 	}
 	a.stopAssistantStream()
@@ -61,24 +73,27 @@ func (a *App) ensureAssistantStream() {
 	as.streamCancel = cancel
 	as.streamGen = a.snap.generation
 	as.streamActive = true
+	as.retryAfter = time.Time{}
 	gen := a.snap.generation
 
 	go func() {
 		err := a.client.StreamAssistant(ctx, func(ev assistant.StreamEvent) {
 			a.post(func() {
-				if a.assistant.streamGen != gen {
+				if ctx.Err() != nil || a.snap.generation != gen {
 					return
 				}
 				a.applyAssistantEvent(ev)
 			})
 		})
 		a.post(func() {
-			if a.assistant.streamGen != gen {
+			if ctx.Err() != nil || a.snap.generation != gen {
 				return
 			}
+			cancel()
 			a.assistant.streamActive = false
 			a.assistant.streamCancel = nil
-			if err != nil && ctx.Err() == nil && !serviceDisconnected(err) {
+			a.assistant.retryAfter = time.Now().Add(2 * time.Second)
+			if err != nil && !serviceDisconnected(err) {
 				a.assistant.streamErr = firstLine(errText(err))
 			}
 		})
@@ -132,14 +147,17 @@ func (a *App) applyAssistantEvent(ev assistant.StreamEvent) {
 }
 
 func (a *App) canSendAssistant() bool {
-	as := &a.assistant
-	return a.snap.Online && a.snap.Status.Assistant && !as.snap.Running &&
-		!a.isBusy("assistant.send") && strings.TrimSpace(as.input) != ""
+	return a.assistantReady() && strings.TrimSpace(a.assistant.input) != ""
+}
+
+func (a *App) assistantReady() bool {
+	return a.snap.Online && a.snap.Status.Assistant && !a.snap.Status.Draining() && !a.assistant.snap.Running &&
+		!a.isBusy("assistant.send") && !a.isBusy("assistant.confirm") && !a.isBusy("assistant.clear") && !a.assistantHasPendingConfirm()
 }
 
 func (a *App) sendAssistant(text string) {
 	text = strings.TrimSpace(text)
-	if text == "" || !a.snap.Online || !a.snap.Status.Assistant || a.assistant.snap.Running {
+	if text == "" || !a.assistantReady() {
 		return
 	}
 	a.assistant.input = ""
@@ -154,7 +172,7 @@ func (a *App) sendAssistant(text string) {
 		return err
 	}, func(err error) {
 		if err != nil {
-			a.assistant.input = text
+			a.suggestAssistant(text)
 			a.toastErr(err)
 			return
 		}
@@ -248,8 +266,6 @@ func (a *App) assistantView(c *ui.Context) {
 		emptyState(c, a.T("nav.assistant"), a.T("asst.unsupported"))
 		return
 	}
-	a.ensureAssistantStream()
-
 	// Track whether the user is near the bottom so streaming only auto-scrolls
 	// when they haven't scrolled up to read earlier messages.
 	if as.scroll.MaxY <= 0 || as.scroll.MaxY-as.scroll.Y <= 48 {
@@ -276,6 +292,9 @@ func (a *App) assistantView(c *ui.Context) {
 	if as.streamErr != "" {
 		banner(c, toneWarning, as.streamErr, "")
 	}
+	if a.cfg.dirty() {
+		banner(c, toneWarning, a.T("asst.unsaved"), "")
+	}
 
 	// Scrollable message area.
 	if as.scrollDirty && as.stickToBottom {
@@ -300,6 +319,15 @@ func (a *App) assistantView(c *ui.Context) {
 
 	// Composer dock.
 	a.assistantComposer(c)
+	if as.suggestion != "" {
+		open := true
+		if confirm(c.Key("replace-message"), a, &open, a.T("asst.replaceAsk"), as.suggestion, a.T("asst.replace"), false) {
+			as.input = as.suggestion
+		}
+		if !open {
+			as.suggestion = ""
+		}
+	}
 
 	if confirm(c.Key("clear-assistant"), a, &as.clearConfirm, a.T("asst.clear"), a.T("asst.clearAsk"), a.T("asst.clear"), true) {
 		a.clearAssistant()
@@ -382,11 +410,7 @@ func (a *App) assistantEmptyState(c *ui.Context) {
 		ui.Row(c).FillWidth().MaxWidth(520).Wrap().Gap(sp2).Justify(ui.Center).Children(func() {
 			for i, prompt := range suggestions {
 				if ui.Button(c.Key(i), prompt).Clicked() {
-					if a.modelReady() {
-						a.sendAssistant(prompt)
-					} else {
-						a.assistant.input = prompt
-					}
+					a.suggestAssistant(prompt)
 				}
 			}
 		})
@@ -587,7 +611,7 @@ func (a *App) assistantComposer(c *ui.Context) {
 				OnTextKey(func(k ui.TextKey) bool {
 					if k.Key == ui.KeyEnter && k.Mods&(ui.Shift|ui.Ctrl|ui.Alt|ui.Super) == 0 {
 						text := strings.TrimSpace(k.Text())
-						if text != "" && a.snap.Online && a.snap.Status.Assistant && !a.assistant.snap.Running && !a.isBusy("assistant.send") {
+						if text != "" && a.assistantReady() {
 							k.SetText("")
 							a.sendAssistant(text)
 						}
@@ -596,7 +620,11 @@ func (a *App) assistantComposer(c *ui.Context) {
 					return false
 				})
 			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-				muted(c, a.T("asst.hint")).Grow(1)
+				if a.assistantHasPendingConfirm() {
+					muted(c, a.T("asst.resolveFirst")).TextColor(p.Warning).Grow(1)
+				} else {
+					muted(c, a.T("asst.hint")).Grow(1)
+				}
 				if as.snap.Running {
 					if dangerButton(c, a.T("asst.stop")).Disabled(a.isBusy("assistant.stop")).Clicked() {
 						a.stopAssistantRun()
@@ -651,6 +679,10 @@ func init() {
 		"asst.placeholder":    {"给 Margo 助手发消息…", "Message Margo Assistant…", "Margo アシスタントにメッセージ…"},
 		"asst.hint":           {"Enter 发送 · Shift+Enter 换行", "Enter to send · Shift+Enter for newline", "Enter で送信 · Shift+Enter で改行"},
 		"asst.send":           {"发送", "Send", "送信"},
+		"asst.unsaved":        {"助手使用已保存的配置。请先保存或放弃本地修改，以免发生冲突。", "The assistant uses saved settings. Save or discard your local edits to avoid conflicts.", "アシスタントは保存済みの設定を使用します。競合を避けるには変更を保存または破棄してください。"},
+		"asst.replaceAsk":     {"用这段文字替换当前输入？", "Replace your current message?", "入力中の内容を置き換えますか？"},
+		"asst.replace":        {"替换输入", "Replace text", "置き換え"},
+		"asst.resolveFirst":   {"请先确认或取消上方的操作，再发送新消息。", "Confirm or cancel the pending action before sending a new message.", "新しいメッセージを送る前に上の操作を承認またはキャンセルしてください。"},
 		"asst.stop":           {"停止", "Stop", "停止"},
 		"asst.clear":          {"清空对话", "Clear chat", "会話をクリア"},
 		"asst.clearAsk":       {"确定清空当前全部对话记录？", "Clear all messages in this conversation?", "この会話の履歴をすべて削除しますか？"},

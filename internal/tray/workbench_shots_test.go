@@ -35,6 +35,8 @@ func TestWorkbenchShots(t *testing.T) {
 		{"history-small", PageHistory, "zh", showSampleHistory},
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
 		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("klarkxy/margo", 414) }},
+		{"directions-small", PagePRs, "zh", showSampleDirections},
+		{"worker-stream-small", PagePRs, "zh", showSampleWorkerStream},
 		{"queue-wait", PagePRs, "zh", func(a *App) {
 			s := *a.snap
 			s.Items = append([]PRItem(nil), s.Items...)
@@ -147,6 +149,18 @@ func TestWorkbenchShots(t *testing.T) {
 		{"assistant-empty", PageAssistant, "zh", func(a *App) {}},
 		{"assistant-chat-small", PageAssistant, "zh", populateSampleAssistantChat},
 		{"repo-detail", PageRepos, "zh", func(a *App) { a.repos.selected = "Fei-Craft/DS-Bot" }},
+		{"repo-expanded", PageRepos, "en", func(a *App) { a.repos.selected, a.repos.reviewOpen = "Fei-Craft/DS-Bot", true }},
+		{"rules", PageRepos, "zh", func(a *App) { a.repos.tab = 1 }},
+		{"edit-rule", PageRepos, "en", func(a *App) { a.repos.tab = 1; a.editRule(0) }},
+		{"discover", PageRepos, "ja", func(a *App) {
+			a.repos.editorRev, a.repos.discovery = a.cfg.revision, true
+			a.repos.owners = []string{"klarkxy"}
+		}},
+		{"settings-review", PageSettings, "zh", func(a *App) { a.settings.jump = "review" }},
+		{"settings-limits", PageSettings, "ja", func(a *App) { a.settings.jump = "limits" }},
+		{"settings-schedule", PageSettings, "en", func(a *App) { a.settings.jump = "schedule" }},
+		{"settings-general", PageSettings, "zh", func(a *App) { a.settings.jump = "general" }},
+		{"settings-search", PageSettings, "zh", func(a *App) { a.settings.search = a.T("field.tokens") }},
 		{"invite", PageRepos, "zh", func(a *App) {
 			repo := &a.snap.Inventory.Repos[0]
 			repo.Sources = []string{"invitation"}
@@ -272,6 +286,8 @@ func populateSampleAssistantChat(a *App) {
 
 func init() {
 	extraShots["history"] = showSampleHistory
+	extraShots["directions"] = showSampleDirections
+	extraShots["worker-stream"] = showSampleWorkerStream
 	extraShots["assistant-chat"] = func(a *App) { a.page = string(PageAssistant); populateSampleAssistantChat(a) }
 	extraShots["repo-open"] = func(a *App) { a.page = string(PageRepos); a.repos.selected = "Fei-Craft/DS-Bot" }
 	extraShots["pr-draft"] = func(a *App) { a.openPR("klarkxy/dorothy", 7); a.OpenURL = func(string) error { return nil } }

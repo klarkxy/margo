@@ -61,7 +61,7 @@ func (d *configDraft) changes() int {
 }
 
 func (a *App) resetEditors() {
-	a.repos = reposPage{filter: a.repos.filter, query: a.repos.query}
+	a.repos = reposPage{tab: a.repos.tab, filter: a.repos.filter, query: a.repos.query}
 	a.models = modelsState{}
 }
 

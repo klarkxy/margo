@@ -15,9 +15,21 @@ import (
 
 func shortHead(head string) string { return head[:min(8, len(head))] }
 
+func (a *App) showRepoPRs(name string) {
+	a.navigate(PagePRs)
+	a.prs.filter, a.prs.filterChosen = prFilterAll, true
+	a.prs.query, a.prs.selected, a.prs.target = name+"#", "", ""
+	a.prs.scrollToSelected = true
+}
+
 func (a *App) visiblePRs() []PRItem {
 	p := &a.prs
 	q := strings.ToLower(strings.TrimSpace(p.query))
+	if strings.HasPrefix(q, "https://") {
+		if repo, number, ok := pastedPR(q); ok {
+			q = prRef(repo, number)
+		}
+	}
 	items := a.snap.Items
 	if p.showHistory() && len(p.history.rows) > 0 {
 		seen := make(map[string]bool, len(items))
@@ -75,6 +87,12 @@ func (a *App) prList(c *ui.Context) {
 	p := &a.prs
 	ui.Column(c).Fill().Children(func() {
 		ui.Column(c).FillWidth().Gap(sp2).Padding(sp4, sp3, sp3, sp3).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+				ui.Text(c, a.T("pr.listTitle")).FontSize(fsTitle).Bold().Grow(1)
+				if ui.PrimaryButton(c, a.T("pr.manual")).Disabled(!a.snap.Online || a.snap.Status.Draining()).Clicked() {
+					p.manual = manualForm{open: true}
+				}
+			})
 			if p.scope != "" {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 					ui.Text(c, a.T(string(p.scope))).Bold().FontSize(fsSection).Grow(1)
@@ -89,9 +107,6 @@ func (a *App) prList(c *ui.Context) {
 			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
 				if ui.SearchField(c, &p.query).Placeholder(a.T("pr.search")).Label(a.T("pr.search")).Grow(1).Changed() {
 					p.scrollToSelected = true
-				}
-				if ui.Button(c, "+").Label(a.T("pr.manual")).Tooltip(a.T("pr.manual")).Disabled(!a.snap.Online).Clicked() {
-					p.manual = manualForm{open: true}
 				}
 			})
 		})
@@ -130,29 +145,31 @@ func (a *App) prList(c *ui.Context) {
 			}
 			p.scrollToSelected = false
 		}
-		ui.List(c, &p.list, len(list), func(i int) {
-			it := list[i]
-			secondary := pal(c).Muted
-			if p.row == i {
-				secondary = pal(c).AccentText
-			}
-			ui.Column(c).FillWidth().Height(76).Padding(8, 12).Gap(3).Children(func() {
-				ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
-					dot(c, kindTone(it.Kind)).Tooltip(a.T(kindKey(it.Kind)))
-					ui.Text(c, prRef(it.Repo, it.Number)).Grow(1).SingleLine().TruncateMiddle().FontSize(fsBody).FontWeight(600)
-					muted(c, a.rowTime(it)).TextColor(secondary).SingleLine().Shrink(0)
+		selectionPanel(c).Children(func() {
+			ui.List(c, &p.list, len(list), func(i int) {
+				it := list[i]
+				listRow(c, p.row == i, 82).Children(func() {
+					ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
+						reference := prRef(it.Repo, it.Number)
+						ui.Text(c, reference).Grow(1).SingleLine().TruncateMiddle().Tooltip(reference).FontSize(fsBody).FontWeight(600)
+						muted(c, a.rowTime(it)).SingleLine().Shrink(0)
+					})
+					title := it.Title
+					if title == "" {
+						title = a.reason(it)
+					}
+					ui.Text(c, title).FontSize(fsBody).SingleLine().FillWidth().Tooltip(title)
+					a.queueLine(c, it)
 				})
-				title := it.Title
-				if title == "" {
-					title = a.reason(it)
+			}).FillWidth().Grow(1).Children(func() {
+				if len(list) == 0 {
+					if a.snap.workbenchCurrent() && p.scope == "" && p.filter == prFilterAttention && p.query == "" {
+						emptyState(c, a.T("pr.caughtUp"), a.T("pr.caughtUpHint"))
+					} else {
+						emptyState(c, a.T("pr.noMatches"), "")
+					}
 				}
-				ui.Text(c, title).FontSize(fsBody).SingleLine().FillWidth().Tooltip(title)
-				a.queueLine(c, it, p.row == i)
 			})
-		}).FillWidth().Grow(1).Children(func() {
-			if len(list) == 0 {
-				emptyState(c, a.T("pr.noMatches"), "")
-			}
 		})
 		if p.row >= 0 && p.row < len(list) {
 			p.selected = list[p.row].Key
@@ -305,6 +322,14 @@ func (a *App) prsView(c *ui.Context) {
 			msg := a.T("pr.noSelection")
 			if a.snap.FetchedAt.IsZero() {
 				msg = a.T("common.loading")
+			} else if a.snap.workbenchCurrent() && len(a.snap.Items) == 0 && p.query == "" && p.scope == "" {
+				emptyState(c, a.T("pr.getStarted"), a.T("pr.startHint"))
+				ui.Row(c).FillWidth().Justify(ui.Center).Children(func() {
+					if ui.Button(c, a.T("pr.pickRepos")).Clicked() {
+						a.jumpRepos(repoFilterAll)
+					}
+				})
+				return
 			}
 			emptyState(c, msg, "")
 		}
@@ -318,6 +343,12 @@ func prID(v state.PRKey) string { return fmt.Sprintf("%s#%d", v.FullName(), v.Nu
 
 func init() {
 	register(map[string]msg{
+		"pr.listTitle":     {"审查列表", "Reviews", "レビュー一覧"},
+		"pr.caughtUp":      {"暂时没有待处理的 PR", "Inbox is clear", "要対応の PR はありません"},
+		"pr.caughtUpHint":  {"切换到「进行中」查看进度，或在「全部」中查找历史记录。", "Check Active for progress or All for earlier reviews.", "進行中の状況や「すべて」の履歴を確認できます。"},
+		"pr.getStarted":    {"开始第一次审查", "Start your first review", "最初のレビューを開始"},
+		"pr.startHint":     {"用「手动审查」指定一个 PR，或选择要自动监控的仓库。", "Use Review a PR for a single request or choose repositories to watch automatically.", "手動で PR を指定するか、自動監視するリポジトリを選択してください。"},
+		"pr.pickRepos":     {"选择监控仓库", "Choose repositories", "監視するリポジトリを選択"},
 		"queue.next":       {"下次检查 %s", "Next check %s", "次回の確認 %s"},
 		"stage.prepare":    {"准备变更", "Preparing changes", "変更を準備中"},
 		"stage.survey":     {"调查变更", "Surveying changes", "変更を調査中"},
@@ -331,6 +362,8 @@ func init() {
 		"pr.all":           {"全部", "All", "すべて"},
 		"pr.search":        {"搜索 PR、仓库或作者", "Search PRs, repos, authors", "PR、リポジトリ、作成者"},
 		"pr.manual":        {"手动审查", "Review a PR", "手動レビュー"},
+		"pr.paste":         {"选择仓库或粘贴 PR 链接", "Choose a repository or paste a PR URL", "リポジトリを選択または PR の URL を貼り付け"},
+		"pr.pasteHint":     {"可直接粘贴 GitHub PR 链接或 owner/repo#123，也可分别填写仓库和编号。", "Paste a GitHub PR URL or owner/repo#123, or enter the repository and number separately.", "GitHub の PR リンクか owner/repo#123 を貼り付けるか、リポジトリと番号を個別に入力してください。"},
 		"pr.failures":      {"%d 个失败", "%d failed", "失敗 %d 件"},
 		"pr.retryAll":      {"全部重试", "Retry all", "すべて再試行"},
 		"pr.batch":         {"批量重试进度", "Batch progress", "一括再試行の進捗"},

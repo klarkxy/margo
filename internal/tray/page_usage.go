@@ -67,6 +67,9 @@ func (a *App) usageView(c *ui.Context) {
 		if !s.metricsAt.IsZero() && s.showMetrics(metricWindows[p.rangeIdx], now) {
 			muted(c, a.Tf("usage.updated", fmtClock(s.metricsAt)))
 		}
+		if ui.Button(c, a.T("service.limits")).Disabled(!a.cfg.loaded).Clicked() {
+			a.jumpLimits()
+		}
 		if ui.Button(c, a.T("common.refresh")).Disabled(!s.Online).Clicked() {
 			a.requestReload(func(r *reloadFlags) { r.metrics = true })
 		}
@@ -90,13 +93,13 @@ func (a *App) usageView(c *ui.Context) {
 		}
 		m := s.Metrics
 		headline := func(label, main, detail string) {
-			ui.Column(c).Grow(1).Gap(sp1).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(sp1).Padding(sp3).Background(pal(c).Surface).Radius(radius).Children(func() {
 				muted(c, label)
 				ui.Text(c, main).FontSize(fsBig).Bold()
-				muted(c, detail).MaxLines(2)
+				muted(c, detail).MaxLines(2).Tooltip(detail)
 			})
 		}
-		ui.Row(c).FillWidth().Gap(sp4).Padding(sp3, 0, sp2, 0).Children(func() {
+		ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Stretch).Padding(sp3, 0, sp2, 0).Children(func() {
 			total := m.Usage.Total()
 			reported := m.UsageJobs > 0 || total > 0
 			headline("Token", reportedTokens(int64(total), reported), a.Tf("usage.io", reportedTokens(int64(total-m.Usage.Output), reported), reportedTokens(int64(m.Usage.Output), reported)))
@@ -320,10 +323,7 @@ func (a *App) usageTable(c *ui.Context, t *sortedTable, rows []usageRow, repos b
 		}
 	}).FillWidth().Height(float32(min(7, len(rows))*32 + 41))
 	if repos && (tab.Changed() || tab.Submitted()) && t.selected >= 0 && t.selected < len(rows) {
-		a.navigate(PagePRs)
-		a.prs.filter, a.prs.filterChosen = prFilterAll, true
-		a.prs.query = rows[t.selected].name + "#"
-		a.prs.selected = ""
+		a.showRepoPRs(rows[t.selected].name)
 		t.list.Choose(-1)
 	}
 }

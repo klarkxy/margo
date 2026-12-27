@@ -28,8 +28,11 @@ import (
 )
 
 type clientHolder struct {
-	mu sync.RWMutex
-	c  *api.Client
+	mu        sync.RWMutex
+	c         *api.Client
+	lifecycle sync.Mutex
+	child     *api.ServiceProcess
+	closing   bool
 }
 
 // The tray asks for a pull request's own history through this holder. Keep the
@@ -476,31 +479,47 @@ func (h *clientHolder) SetAssistantModel(ctx context.Context, model string) (ass
 	return c.SetAssistantModel(ctx, model)
 }
 
-func discoverOrStart(ctx context.Context) (*api.Client, bool, error) {
+func (h *clientHolder) discoverOrStart(ctx context.Context) (bool, error) {
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
+	if h.closing || ctx.Err() != nil {
+		return false, context.Canceled
+	}
 	client, err := api.DiscoverContext(ctx)
-	if err == nil || !errors.Is(err, api.ErrNotRunning) {
-		return client, false, err
+	if err == nil {
+		h.set(client)
+		return false, nil
+	}
+	if !errors.Is(err, api.ErrNotRunning) {
+		return false, err
 	}
 	exe, exeErr := os.Executable()
 	if exeErr != nil {
-		return nil, true, exeErr
+		return true, exeErr
 	}
-	if err := api.StartService(exe); err != nil {
-		return nil, true, err
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		client, err = api.DiscoverContext(ctx)
-		if err == nil {
-			return client, true, nil
+	if !h.child.Running() {
+		h.child, err = api.StartTrayService(exe)
+		if err != nil {
+			return true, err
 		}
-		if time.Now().After(deadline) {
-			return nil, true, err
+	}
+	return true, h.connectChild(ctx)
+}
+
+func (h *clientHolder) connectChild(ctx context.Context) error {
+	for {
+		client, err := api.DiscoverContext(ctx)
+		if err == nil {
+			h.set(client)
+			return nil
+		}
+		if !h.child.Running() || !errors.Is(err, api.ErrNotRunning) {
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			return nil, true, ctx.Err()
-		case <-time.After(500 * time.Millisecond):
+			return ctx.Err()
+		case <-time.After(150 * time.Millisecond):
 		}
 	}
 }
@@ -583,7 +602,7 @@ func main() {
 	}
 	app.OnSecondInstance(func([]string, string) { showWindow() })
 	app.OnWindowAllClosed(func() {})
-	app.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true; stopPoll() })
+	requestQuit := installQuitHandler(app, holder, model, &quitting, stopPoll)
 	app.OnNotificationClick(func(id string) {
 		targetsMu.Lock()
 		event := targets[id]
@@ -610,6 +629,10 @@ func main() {
 		win.OnClose(func(e *mygo.CloseEvent) {
 			if !quitting {
 				e.PreventDefault()
+				if trayIcon == nil {
+					app.Quit()
+					return
+				}
 				model.SetWindowVisible(false)
 				win.Hide()
 			}
@@ -621,6 +644,7 @@ func main() {
 			if paused {
 				pauseLabel = model.Text("tray.resume")
 			}
+			quitItems := holder.quitMenu(model, requestQuit)
 			return mygo.NewMenu([]*mygo.MenuItem{
 				{Label: model.Text("tray.open"), Click: func(*mygo.MenuItem, *mygo.Window) { showWindow() }},
 				{Label: status, Disabled: true},
@@ -638,7 +662,8 @@ func main() {
 					model.SetNotificationsEnabled(item.IsChecked())
 				}},
 				mygo.Separator(),
-				{Label: model.Text("tray.quit"), Click: func(*mygo.MenuItem, *mygo.Window) { app.Quit() }},
+				quitItems[0],
+				quitItems[1],
 			})
 		}
 		menu := makeMenu()
@@ -663,12 +688,9 @@ func main() {
 				return
 			}
 			model.Redraw()
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(pollCtx, 15*time.Second)
 			defer cancel()
-			client, attemptedStart, err := discoverOrStart(ctx)
-			if err == nil {
-				holder.set(client)
-			}
+			attemptedStart, err := holder.discoverOrStart(ctx)
 			model.FinishServiceStart(err, attemptedStart)
 			if err == nil {
 				triggerPoll()
@@ -694,6 +716,9 @@ func main() {
 			})
 		}
 		model.StartService = startService
+		if len(os.Args) == 2 && os.Args[1] == "--show" && trayIcon != nil {
+			showWindow()
+		}
 		go startService()
 		go func() {
 			timer := time.NewTimer(3 * time.Second)

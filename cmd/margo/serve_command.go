@@ -19,6 +19,16 @@ import (
 )
 
 func runServe(args []string) int {
+	if len(args) == 1 && args[0] == "stop" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := serve.Stop(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Fprintln(os.Stdout, "Margo service is stopped.")
+		return 0
+	}
 	if len(args) == 1 && args[0] == "restart" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -36,7 +46,7 @@ func runServe(args []string) int {
 	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "Usage: margo serve [status|restart]\n\nPausing discovery in the tray stops polling for new PR work. It does not stop the service or cancel requested or running review attempts.")
+		fmt.Fprintln(fs.Output(), "Usage: margo serve [status|stop|restart]\n\nPausing discovery in the tray stops polling for new PR work. It does not stop the service or cancel requested or running review attempts.")
 	}
 	if err := parseCLIFlags(fs, interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)

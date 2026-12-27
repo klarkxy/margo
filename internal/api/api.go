@@ -401,12 +401,23 @@ func NewServer(b Backend) *Handler {
 
 	if b.BeginHandoff != nil {
 		h.handoff.begin = func(ctx context.Context, request HandoffRequest) error {
-			if h.webLogin.Snapshot().InProgress() {
+			if h.webLogin.Snapshot().InProgress() || h.assistant.Active() {
 				return engine.ErrHandoffBusy
 			}
 			return b.BeginHandoff(ctx, request)
 		}
+		h.handoff.stop = func(ctx context.Context) error {
+			if h.webLogin.Snapshot().InProgress() || eng.Snapshot().Readiness == DaemonStarting {
+				return engine.ErrHandoffBusy
+			}
+			if h.assistant.Active() {
+				h.assistant.Stop()
+				return engine.ErrHandoffBusy
+			}
+			return eng.BeginStop(ctx)
+		}
 		h.mux.HandleFunc("POST "+handoffPath, h.handoff.request)
+		h.mux.HandleFunc("POST "+stopPath, h.handoff.request)
 	}
 	h.registerWatch()
 	h.registerWorkbench()
@@ -438,8 +449,10 @@ func NewServer(b Backend) *Handler {
 		now := time.Now()
 		status := Status{
 			HandoffID:        h.handoff.id,
+			CanStop:          h.handoff.stop != nil,
 			Workbench:        true,
 			Assistant:        true,
+			AssistantRunning: h.assistant.Active(),
 			TargetedActions:  true,
 			InventoryVersion: snap.Watch.InventoryVersion,
 			SnapshotVersion:  snap.Version,
@@ -455,6 +468,9 @@ func NewServer(b Backend) *Handler {
 		}
 		if h.handoff.accepted.Load() {
 			status.Readiness = DaemonRestarting
+			if h.handoff.stopping {
+				status.Readiness = DaemonStopping
+			}
 		}
 		if h.pool != nil {
 			ps := h.pool.Snapshot()
@@ -1419,7 +1435,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
-	if h.handoff.begin != nil && !(r.Method == http.MethodPost && r.URL.Path == handoffPath) {
+	if h.handoff.begin != nil && !(r.Method == http.MethodPost && (r.URL.Path == handoffPath || r.URL.Path == stopPath)) {
 		// Even a GET can persist config migrations. Only the live stream
 		// may stay open across the switch; it reads from the tracker alone.
 		read := r.Method == http.MethodGet || r.Method == http.MethodHead
@@ -1429,6 +1445,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			defer h.handoff.writes.RUnlock()
 		}
 		if h.handoff.accepted.Load() && !(read && (r.URL.Path == "/api/status" || r.URL.Path == "/api/alerts")) {
+			if h.handoff.stopping {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service is stopping", "code": DaemonStopping})
+				return
+			}
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service is restarting", "code": "restarting"})
 			return
 		}

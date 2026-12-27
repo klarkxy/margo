@@ -13,6 +13,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestModelPoolAndProviderActions(t *testing.T) {
@@ -151,16 +152,47 @@ func TestApprovalInvalidatedByScopeChange(t *testing.T) {
 	}
 }
 
-func TestScopeProjectionFollowsSavedConfig(t *testing.T) {
+func TestScopeProjectionFollowsDraft(t *testing.T) {
 	f := sampleClient()
 	f.inventory.Repos = append(f.inventory.Repos, engine.WatchRepo{Name: "klarkxy/fork", Sources: []string{"owner"}, Flags: []string{"fork"}})
 	a := newTestApp(f)
 	a.drain()
 	_, before := a.repoRows()
-	a.cfg.base.Watch.IncludeForks = true
+	a.cfg.work.Watch.IncludeForks = true
 	_, after := a.repoRows()
 	if before[repoFilterWatched]+1 != after[repoFilterWatched] {
 		t.Fatalf("scope did not update %v -> %v", before, after)
+	}
+	if a.cfg.base.Watch.IncludeForks {
+		t.Fatal("preview changed saved scope")
+	}
+	a.cfg.discard()
+	if _, restored := a.repoRows(); before != restored {
+		t.Fatal("discard did not restore scope")
+	}
+	row := store.RepoConfig{Name: "klarkxy/doro", MaxLines: 42}
+	a.storeRepo(row)
+	if store.FindRepo(a.cfg.work, row.Name) == nil {
+		t.Fatal("no override")
+	}
+	row.MaxLines = 0
+	a.storeRepo(row)
+	if a.cfg.dirty() {
+		t.Fatal("reset left a shadow repository")
+	}
+}
+
+func TestSettingsOmitsDirectionCapRow(t *testing.T) {
+	app, tester := newWindow(sampleClient())
+	app.jumpSettings("review")
+	tester.Frame()
+	if !tester.HasText(app.T("field.intensity")) || !tester.HasText(app.T("field.plan")) {
+		t.Fatal("missing review intensity or plan setting")
+	}
+	for _, removed := range []string{"审查方向上限", "Review direction cap", "レビュー項目数の上限"} {
+		if tester.HasText(removed) {
+			t.Fatalf("unexpected direction cap row %q in settings", removed)
+		}
 	}
 }
 
@@ -198,7 +230,7 @@ func TestOlderServiceAndUnknownNotificationTarget(t *testing.T) {
 	}
 }
 
-func TestQuotaAlertOpensAssistantWithPrefill(t *testing.T) {
+func TestQuotaAlertOpensLimitsWithOptionalAssistant(t *testing.T) {
 	f := sampleClient()
 	f.status.Alerts = []api.Alert{{Code: "dayQuota"}}
 	a, tt := newWindow(f)
@@ -209,6 +241,10 @@ func TestQuotaAlertOpensAssistantWithPrefill(t *testing.T) {
 	}
 	alerts[0].run()
 	tt.Frame()
+	if a.page != string(PageSettings) || !tt.HasText(a.T("field.tokens")) {
+		t.Fatal("quota alert did not open limit controls")
+	}
+	click(t, tt, a.T("set.openAssistant"))
 	if a.page != string(PageAssistant) || a.assistant.input != a.T("asst.prefillLimits") {
 		t.Fatalf("quota alert did not open assistant with prefill: page=%s input=%q", a.page, a.assistant.input)
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -25,23 +26,24 @@ import (
 type fakeClient struct {
 	mu sync.Mutex
 
-	offline   bool
-	status    api.Status
-	prs       []engine.PRView
-	drafts    []store.DraftSummary
-	full      map[string]store.Draft
-	attempts  map[string][]engine.AttemptView // by PR key string
-	config    api.ConfigSnapshot
-	effective api.EffectiveConfig
-	inventory api.WatchInventory
-	auth      api.GitHubAuthStatus
-	providers []api.ProviderStatus
-	models    map[string][]llm.ProviderModel
-	metrics   api.Metrics
-	perfSnap  perf.Snapshot
-	live      api.LiveSnapshot
-	preview   api.WatchPreview
-	assistant assistant.Snapshot
+	offline      bool
+	status       api.Status
+	prs          []engine.PRView
+	drafts       []store.DraftSummary
+	full         map[string]store.Draft
+	attempts     map[string][]engine.AttemptView // by PR key string
+	config       api.ConfigSnapshot
+	effective    api.EffectiveConfig
+	inventory    api.WatchInventory
+	auth         api.GitHubAuthStatus
+	providers    []api.ProviderStatus
+	models       map[string][]llm.ProviderModel
+	metrics      api.Metrics
+	perfSnap     perf.Snapshot
+	live         api.LiveSnapshot
+	streamWorker func(context.Context, string, func(review.LiveStreamPacket)) error
+	preview      api.WatchPreview
+	assistant    assistant.Snapshot
 
 	saveErr error
 	calls   []string
@@ -312,6 +314,13 @@ func (f *fakeClient) Live(context.Context) (api.LiveSnapshot, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.live, nil
+}
+
+func (f *fakeClient) StreamWorker(ctx context.Context, id string, onPacket func(review.LiveStreamPacket)) error {
+	if f.streamWorker != nil {
+		return f.streamWorker(ctx, id, onPacket)
+	}
+	return &api.Error{Status: 404, Message: "expired"}
 }
 
 func (f *fakeClient) Providers(context.Context) ([]api.ProviderStatus, error) {

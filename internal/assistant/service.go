@@ -44,6 +44,7 @@ type Service struct {
 	mu         sync.Mutex
 	conv       persistedConversation
 	running    bool
+	activeRuns int
 	statusText string
 	lastErr    string
 	cancelRun  context.CancelFunc
@@ -228,6 +229,12 @@ func (s *Service) Stop() Snapshot {
 	return s.snapshotLocked()
 }
 
+func (s *Service) Active() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running || s.activeRuns > 0
+}
+
 // Clear stops any active run and resets the persisted conversation.
 func (s *Service) Clear() Snapshot {
 	s.mu.Lock()
@@ -293,6 +300,7 @@ func (s *Service) SendMessage(text, modelOverride string) (Snapshot, error) {
 	s.persistLocked()
 	snap := s.snapshotLocked()
 	s.broadcastLocked(StreamEvent{Op: "snapshot", Snapshot: &snap})
+	s.activeRuns++
 	s.mu.Unlock()
 
 	go s.runLoop(runCtx, seq, asstMsg.ID)
@@ -360,6 +368,7 @@ func (s *Service) Confirm(ctx context.Context, confirmID string, approved bool) 
 	s.persistLocked()
 	snap := s.snapshotLocked()
 	s.broadcastLocked(StreamEvent{Op: "snapshot", Snapshot: &snap})
+	s.activeRuns++
 	s.mu.Unlock()
 
 	go s.runLoop(runCtx, seq, pendingCopy.MessageID)
@@ -477,6 +486,7 @@ func (s *Service) findMessageIndexLocked(msgID string) int {
 func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 	defer func() {
 		s.mu.Lock()
+		s.activeRuns--
 		if s.runSeq == seq {
 			if s.cancelRun != nil {
 				s.cancelRun()

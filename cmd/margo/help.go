@@ -16,11 +16,11 @@ var helpGroups = []struct {
 	{helpText{"Run reviews", "发起审查", "レビューを実行"}, "review pr"},
 	{helpText{"Manage attempts and drafts", "管理任务和草稿", "試行と下書きを管理"}, "jobs drafts post discard"},
 	{helpText{"Set up reviews", "配置审查", "レビューを設定"}, "github providers models pools repos config"},
-	{helpText{"Operate and diagnose", "服务运维和诊断", "運用と診断"}, "serve version doctor state-import"},
+	{helpText{"Operate and diagnose", "服务运维和诊断", "運用と診断"}, "gui serve version doctor state-import"},
 }
 
 var helpSubcommands = map[string]string{
-	"jobs": "wait retry", "drafts": "preview", "serve": "status restart",
+	"jobs": "wait retry", "drafts": "preview", "serve": "status stop restart",
 	"github": "status login import use logout accept", "providers": "list add remove set-key clear-key test",
 	"pools": "list add remove", "repos": "list set clear", "config": "path validate explain limits",
 }
@@ -182,7 +182,7 @@ func parseCLIFlags(fs *flag.FlagSet, args []string) error {
 // are also handled here so their overview is distinct from explicit subhelp.
 func overviewHasNoFlags(path string) bool {
 	switch path {
-	case "github", "pools", "providers", "repos", "config", "config path", "serve", "serve status", "serve restart", "version", "providers clear-key", "jobs discard":
+	case "github", "pools", "providers", "repos", "config", "config path", "gui", "serve", "serve status", "serve stop", "serve restart", "version", "providers clear-key", "jobs discard":
 		return true
 	}
 	return false
@@ -467,15 +467,29 @@ var helpPages = map[string]helpPage{
 	"jobs discard": {
 		summary: helpText{"This action was removed. Use margo discard <draft-id> to discard a draft.", "此操作已移除。请用 margo discard <draft-id> 丢弃草稿。", "この操作は廃止されました。下書きの破棄には margo discard <draft-id> を使います。"},
 	},
+	"gui": {
+		summary: helpText{"Open the Margo desktop window.", "打开 Margo 桌面窗口。", "Margo のウィンドウを開きます。"},
+		note: helpText{
+			"Install margo-tray beside margo. The tray connects to a running service or starts its own. Closing the window hides it. Choose a quit option in the tray menu to stop or keep the service.",
+			"请将 margo-tray 与 margo 放在同一目录。托盘会连接已运行的服务，或自行启动服务。关闭窗口会隐藏到托盘。退出时可在托盘菜单选择停止或保留服务。",
+			"margo-tray を margo と同じ場所に配置してください。既存のサービスに接続するか、新しく開始します。ウィンドウを閉じるとトレイに格納されます。終了時はトレイメニューでサービスの停止または継続を選べます。",
+		},
+		examples: []string{"margo gui"},
+	},
 	"serve": {
-		args:     "[status|restart]",
-		summary:  helpText{"Run, inspect or restart the local review service.", "运行、检查或重启本地审查服务。", "ローカルのレビューサービスを実行、確認、再起動します。"},
+		args:     "[status|stop|restart]",
+		summary:  helpText{"Run, inspect, stop or restart the local review service.", "运行、检查、停止或重启本地审查服务。", "ローカルのレビューサービスを実行、確認、停止、再起動します。"},
 		examples: []string{"margo serve status"},
 		note:     helpText{"Pausing discovery in the tray stops polling for new PR work. The service and existing attempts keep running.", "在托盘中暂停发现会停止轮询新的 PR；服务和已有任务会继续运行。", "トレイで検出を一時停止すると、新しい PR のポーリングが止まります。サービスと既存の試行は継続します。"},
 	},
 	"serve status": {
 		summary:  helpText{"Show service, polling, and queue status.", "显示服务、轮询和队列状态。", "サービス、ポーリング、キューの状態を表示します。"},
 		examples: []string{"margo serve status"},
+	},
+	"serve stop": {
+		summary:  helpText{"Stop the service and keep the review queue and compatible checkpoints.", "停止后台服务，保留审查队列和兼容的检查点。", "キューと互換性のあるチェックポイントを保持してサービスを停止します。"},
+		note:     helpText{"The next review request can start the service again. Unfinished model calls may repeat.", "下一次审查请求可以重新启动服务，未完成的模型调用可能需要重跑。", "次のレビュー要求でサービスが起動し、未完了のモデル呼び出しが再実行される場合があります。"},
+		examples: []string{"margo serve stop"},
 	},
 	"serve restart": {
 		summary:  helpText{"Restart the service with this CLI build and resume compatible checkpoints.", "用当前 CLI 版本重启服务并从兼容的检查点续跑。", "現在の CLI でサービスを再起動し、互換性のあるチェックポイントから再開します。"},

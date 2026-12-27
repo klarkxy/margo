@@ -64,7 +64,7 @@ func (a *App) setupNeeded() bool {
 	if steps[0] && steps[1] {
 		if s.started {
 			s.started = false
-			a.navigate(PageAssistant)
+			a.openSetupDestination()
 		}
 		return false
 	}
@@ -79,7 +79,15 @@ func (a *App) finishSetup() {
 	a.setup.force, a.setup.started = false, false
 	a.setup.skip = [2]bool{}
 	a.setSetupHidden(true)
-	a.navigate(PageAssistant)
+	a.openSetupDestination()
+}
+
+func (a *App) openSetupDestination() {
+	if a.snap.Status.Assistant {
+		a.navigate(PageAssistant)
+	} else {
+		a.jumpRepos(repoFilterAll)
+	}
 }
 
 func (a *App) setupView(c *ui.Context) {
@@ -157,10 +165,10 @@ func init() {
 		"setup.welcome":  {"开始使用 Margo", "Set up Margo", "Margo の初期設定"},
 		"setup.github":   {"连接 GitHub 账号", "Connect GitHub", "GitHub に接続"},
 		"setup.models":   {"配置网关与默认模型", "Set up provider & default model", "プロバイダーと既定モデルを設定"},
-		"setup.nextHint": {"完成后，你可以在「助手」页里直接通过聊天设置监控仓库、审查规则和额度。", "Once connected, use the Assistant page to configure monitored repositories, review rules, and quotas via chat.", "接続後は「アシスタント」ページから会話で監視リポジトリ・ルール・上限を設定できます。"},
+		"setup.nextHint": {"在「仓库」选择监控范围、测试规则，在「设置」调整审查强度和额度。也可以请助手帮你配置。", "Choose repositories and test rules in Repositories. Adjust intensity and limits in Settings or ask the assistant for help.", "「リポジトリ」で監視範囲とルールを確認し、「設定」で強度や上限を調整できます。アシスタントにも依頼できます。"},
 		"setup.later":    {"稍后设置", "Set up later", "後で設定"},
 		"setup.skip":     {"跳过", "Skip", "スキップ"},
 		"setup.continue": {"继续设置", "Continue setup", "設定を続ける"},
-		"setup.enter":    {"进入 Margo 助手", "Open Margo Assistant", "Margo アシスタントへ"},
+		"setup.enter":    {"进入 Margo", "Open Margo", "Margo を開く"},
 	})
 }

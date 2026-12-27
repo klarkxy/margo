@@ -37,6 +37,17 @@ func TestIsTestBinary(t *testing.T) {
 	}
 }
 
+func TestTrayOwnershipRequiresLiveMatchingChild(t *testing.T) {
+	child := &ServiceProcess{pid: 10, done: make(chan struct{})}
+	if !child.Owns(&Client{pid: 10}) || child.Owns(&Client{pid: 11}) || child.Owns(nil) {
+		t.Fatal("wrong ownership when a competing startup wins")
+	}
+	close(child.done)
+	if child.Owns(&Client{pid: 10}) {
+		t.Fatal("a reused PID inherited tray ownership")
+	}
+}
+
 func TestEnsureServiceFailsFastWhenChildExits(t *testing.T) {
 	gitPath, err := exec.LookPath("git")
 	if err != nil {

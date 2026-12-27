@@ -31,7 +31,7 @@ func (a *App) uiLanguage(c *ui.Context) {
 }
 
 func (a *App) canCheckAccount() bool {
-	return a.snap.Online && a.snap.Status.Readiness != api.DaemonRestarting &&
+	return a.snap.Online && !a.snap.Status.Draining() &&
 		!a.isBusy("github.action") && !a.isBusy("invitation") && a.currentAccount(a.snap.accountEpoch)
 }
 
