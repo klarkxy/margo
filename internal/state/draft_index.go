@@ -15,6 +15,17 @@ type draftIndex struct {
 	rows    map[string]*store.Draft
 }
 
+// DraftKind returns only the discriminator for attempt history. Missing
+// documents have no known kind. Avoid copying whole drafts during replay.
+func (b *Book) DraftKind(id string) store.DraftKind {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if d := b.draftIndex.rows[id]; d != nil {
+		return d.Kind()
+	}
+	return ""
+}
+
 type draftPageKey struct {
 	createdAt int64
 	id        string

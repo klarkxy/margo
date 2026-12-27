@@ -273,6 +273,22 @@ func (d Draft) FailedPaths() []string {
 	return paths
 }
 
+// DraftKind is derived from the stored draft, including drafts created before
+// the API exposed a kind. No change to the on-disk draft is required.
+type DraftKind string
+
+const (
+	DraftKindReview DraftKind = "review"
+	DraftKindReply  DraftKind = "reply"
+)
+
+func (d *Draft) Kind() DraftKind {
+	if d.Reply != nil {
+		return DraftKindReply
+	}
+	return DraftKindReview
+}
+
 // ReviewRechecks returns the saved publication decisions when available.
 // A legacy receipt may only have the original draft's rechecks.
 func (d Draft) ReviewRechecks() []finding.Recheck {
@@ -286,6 +302,7 @@ func (d Draft) ReviewRechecks() []finding.Recheck {
 }
 
 type DraftSummary struct {
+	Kind             DraftKind        `json:"kind,omitempty"`
 	ReviewLogin      string           `json:"review_login,omitempty"` // Optional journal attribution supplied by the service.
 	ID               string           `json:"id"`
 	Owner            string           `json:"owner"`
@@ -332,6 +349,7 @@ func NeedsDraftAttention(status string, hasPublishIntent bool) bool {
 
 func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 	sum := DraftSummary{
+		Kind:          draft.Kind(),
 		ID:            draft.ID,
 		Owner:         draft.Owner,
 		Repo:          draft.Repo,
