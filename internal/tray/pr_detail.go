@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -80,19 +81,25 @@ func (a *App) loadDraft(d *prDetails) {
 		d.draftErr = err
 		if err == nil {
 			d.draft = draft
-			d.dropped = a.prs.exclusions[d.draftID]
-			if d.dropped == nil {
-				d.dropped = map[string]bool{}
-				for _, k := range draft.RetryDrops {
-					d.dropped[k] = true
-				}
+			edits := a.prs.exclusions[id]
+			d.dropped = map[string]bool{}
+			for _, k := range draft.RetryDrops {
+				d.dropped[k] = true
 			}
+			maps.Copy(d.dropped, edits)
 			for key := range d.dropped {
-				if !slices.ContainsFunc(draft.Findings, func(f finding.Finding) bool { return f.ID == key }) {
+				if !d.selectableFinding(key) {
 					delete(d.dropped, key)
+					delete(edits, key)
 				}
 			}
 		}
+	})
+}
+
+func (d *prDetails) selectableFinding(id string) bool {
+	return !slices.Contains(d.draft.PreviouslyPosted, id) && slices.ContainsFunc(d.draft.Findings, func(f finding.Finding) bool {
+		return f.ID == id && postableFinding(f)
 	})
 }
 
@@ -103,7 +110,9 @@ func (a *App) details(it PRItem) *prDetails {
 	}
 	if it.Draft != nil {
 		id = it.Draft.ID
-		sig += fmt.Sprint(it.Draft.Status, it.Draft.Posting, it.Draft.PublishIntentID, it.Draft.RetryDrops)
+		sig += fmt.Sprint(it.Draft.Status, it.Draft.Posting, it.Draft.PublishIntentID, it.Draft.RetryDrops,
+			it.Draft.HeadSHA, it.Draft.PublishStatus, it.Draft.PendingRecheckCount, it.Draft.Incomplete, it.Draft.CoverageStatus, it.View.AttemptsRevision,
+			it.Draft.PostedPartial, a.snap.Config.Revision)
 	} else if it.View.Last != nil && it.View.Last.Head == it.View.Head && !isReplyDraft(it.View.Last.DraftID) && it.Kind == kindDone {
 		id = it.View.Last.DraftID
 	}
@@ -147,15 +156,19 @@ func (a *App) prDetail(c *ui.Context, it PRItem) {
 			}
 			muted(c, ref).Selectable().FillWidth()
 			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Margin(sp2, 0, sp1, 0).Children(func() {
-				label := a.T(kindKey(it.Kind))
+				label, statusTone := a.T(kindKey(it.Kind)), kindTone(it.Kind)
 				if it.Kind == kindDone && it.Draft != nil && it.Draft.Status == store.DraftPosted {
-					label = a.T("pr.posted")
+					label = a.postedLabel(it.Draft)
+					if it.Draft.PostedPartial {
+						statusTone = toneWarning
+					}
 				}
-				chip(c, label, kindTone(it.Kind)).Shrink(0)
+				chip(c, label, statusTone).Shrink(0)
 				if reason := a.reason(it); reason != "" && reason != label {
 					ui.Text(c, reason).Grow(1).Selectable().MaxLines(3).Tooltip(reason)
 				}
 			})
+			a.publicationStatus(c, it, d)
 			a.prActions(c, it, d)
 			a.showReceipt(c, it)
 			if it.Kind == kindRunning {
@@ -275,19 +288,19 @@ func (a *App) conclusion(c *ui.Context, d *prDetails, it PRItem) {
 		return
 	}
 	draft := &d.draft
-	if draft.IsIncomplete() {
-		chip(c, a.T("pr.partial"), toneWarning)
-		if len(draft.IncompleteDirections) > 0 {
-			muted(c, strings.Join(draft.IncompleteDirections, ", "))
-		}
+	a.coverageDetails(c, *draft)
+	partial := draft.Posted != nil && draft.Posted.Partial
+	if partial {
+		a.partialPublication(c, draft.Posted.Verdict)
+	} else if draft.Posted != nil && draft.Posted.Verdict != "" {
+		ui.Text(c, a.Tf("delivery.publishedVerdict", a.stage(draft.Posted.Verdict))).FontWeight(600).FillWidth()
+	} else if draft.PublishIntent != nil && draft.PublishIntent.Verdict != "" {
+		ui.Text(c, a.Tf("delivery.plannedVerdict", a.stage(draft.PublishIntent.Verdict))).FontWeight(600).FillWidth()
+	} else if draft.Assessment != nil && draft.Assessment.Verdict != "" {
+		ui.Text(c, a.Tf("delivery.assessment", a.stage(draft.Assessment.Verdict))).FontWeight(600).FillWidth()
 	}
-	if draft.Assessment != nil {
-		if draft.Assessment.Verdict != "" {
-			ui.Text(c, a.stage(draft.Assessment.Verdict)).FontWeight(600)
-		}
-		if draft.Assessment.Summary != "" {
-			renderMD(c, draft.Assessment.Summary)
-		}
+	if draft.Assessment != nil && draft.Assessment.Summary != "" {
+		renderMD(c, draft.Assessment.Summary)
 	}
 	for _, warning := range draft.Warnings {
 		ui.Text(c, warning).TextColor(pal(c).Warning).FillWidth().Selectable()
@@ -295,8 +308,12 @@ func (a *App) conclusion(c *ui.Context, d *prDetails, it PRItem) {
 	if draft.HeadSHA != "" && it.View.Head != "" && !strings.EqualFold(draft.HeadSHA, it.View.Head) {
 		chip(c, a.T("pr.older")+" "+shortHead(draft.HeadSHA), toneWarning)
 	}
+	rechecks := draft.ReviewRechecks()
+	a.recheckDetails(c, rechecks, draft.PendingRechecks, partial)
 	if len(draft.Findings) == 0 {
-		muted(c, a.T("pr.clear"))
+		if len(rechecks) == 0 && len(draft.PendingRechecks) == 0 && !coverageIncomplete(*draft) {
+			muted(c, a.T("pr.clear"))
+		}
 		return
 	}
 	groups := map[string][]finding.Finding{}
@@ -322,16 +339,7 @@ func (a *App) conclusion(c *ui.Context, d *prDetails, it PRItem) {
 							renderMD(c, s)
 						}
 					}
-					if draft.Status == store.DraftOpen && draft.PublishIntent == nil && f.ID != "" {
-						include := !d.dropped[f.ID]
-						if ui.Checkbox(c, &include, a.T("pr.include")).Changed() {
-							d.dropped[f.ID] = !include
-							if a.prs.exclusions == nil {
-								a.prs.exclusions = map[string]map[string]bool{}
-							}
-							a.prs.exclusions[d.draftID] = d.dropped
-						}
-					}
+					a.findingChoice(c, it, d, f)
 				})
 			}
 		}).FillWidth()
@@ -348,6 +356,7 @@ func (a *App) timeline(c *ui.Context, d *prDetails, it PRItem) {
 		ui.Spacer(c)
 		if ui.Button(c, a.T("common.refresh")).Disabled(d.loading || !a.snap.Online).Clicked() {
 			a.loadTimeline(d, it.View.Key, "")
+			a.loadDraft(d)
 		}
 	})
 	if d.timelineErr != nil {
@@ -364,6 +373,9 @@ func (a *App) timeline(c *ui.Context, d *prDetails, it PRItem) {
 			case e.Publication != nil:
 				pub := e.Publication
 				ui.Text(c, fmtClock(e.At)+"    "+a.T("pr.publish")+" · "+a.stage(pub.Status)).FontWeight(600)
+				if plan := a.publicationPlan(*pub); plan != "" {
+					muted(c, plan).FillWidth().Selectable()
+				}
 				if pub.Error != "" {
 					ui.Text(c, pub.Error).Selectable().TextColor(pal(c).Danger)
 				}

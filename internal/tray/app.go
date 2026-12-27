@@ -45,7 +45,9 @@ type Client interface {
 	Drafts(ctx context.Context) ([]store.DraftSummary, error)
 	DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error)
 	PostDraftAs(ctx context.Context, id string, drop []string, login, head string) (runner.PostResult, error)
-	ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error)
+	PostDraftConfirmed(ctx context.Context, id string, drop []string, login, head, digest string) (runner.PostResult, error)
+	TakeOverDraft(ctx context.Context, id, head, login string) error
+	ReconcileDraftAs(ctx context.Context, id, intentID, login string) (runner.PostResult, error)
 	DiscardDraft(ctx context.Context, id string) error
 	Pause(ctx context.Context) error
 	Resume(ctx context.Context) error
