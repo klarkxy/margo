@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -122,6 +123,7 @@ func lockCheckpointFile(path string) (func(), error) {
 type checkpointFiles struct {
 	key      string
 	record   os.FileInfo
+	retired  os.FileInfo
 	temps    []os.FileInfo
 	size     int64
 	modified time.Time
@@ -149,7 +151,7 @@ func checkpointInventory(dir string) (map[string]*checkpointFiles, error) {
 		if !record {
 			var rest string
 			key, rest, _ = strings.Cut(strings.TrimPrefix(name, "."), ".")
-			if (!strings.HasSuffix(rest, ".tmp") && name != CheckpointImportMarker(key)) || ValidateCheckpointKey(key) != nil {
+			if (!strings.HasSuffix(rest, ".tmp") && name != CheckpointImportMarker(key) && name != retirementMarker(key)) || ValidateCheckpointKey(key) != nil {
 				continue
 			}
 		}
@@ -166,6 +168,9 @@ func checkpointInventory(dir string) (map[string]*checkpointFiles, error) {
 			group.record = info
 			group.modified = info.ModTime()
 		} else {
+			if name == retirementMarker(key) {
+				group.retired = info
+			}
 			group.temps = append(group.temps, info)
 			if group.record == nil && info.ModTime().After(group.modified) {
 				group.modified = info.ModTime()
@@ -207,8 +212,17 @@ func (g *checkpointFiles) acquire(dir string) func() {
 	if err != nil {
 		return nil
 	}
+	// A concurrent sweep may have created a grace marker and removed
+	// the record between ReadDir and the record's stat. A stale orphan
+	// inventory must not bypass that new grace period.
 	if g.currentRecord(dir) {
-		return release
+		if g.record != nil {
+			return release
+		}
+		current, err := os.Lstat(filepath.Join(dir, retirementMarker(g.key)))
+		if errors.Is(err, os.ErrNotExist) || err == nil && g.retired != nil && os.SameFile(g.retired, current) {
+			return release
+		}
 	}
 	release()
 	return nil
@@ -228,10 +242,41 @@ func (g *checkpointFiles) currentRecord(dir string) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
+func retirementMarker(key string) string { return "." + key + ".retired" }
+
+// A v7 reader may resume an old record without updating any timestamps.
+// Leave its payloads in place for a full grace period after eviction. A
+// separate empty file avoids touching payload mtimes shared by hard links.
+func (g *checkpointFiles) retireOutputs(dir string) (bool, error) {
+	if g.record == nil || !slices.ContainsFunc(g.temps, func(tmp os.FileInfo) bool {
+		return !strings.HasPrefix(tmp.Name(), ".")
+	}) || checkpointOwner(filepath.Join(dir, g.record.Name()), g.key).pr != "" {
+		return false, nil
+	}
+	path := filepath.Join(dir, retirementMarker(g.key))
+	if g.retired != nil && unchangedCheckpointFile(dir, g.retired) {
+		if err := os.Remove(path); err != nil {
+			return false, err
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return false, err
+	}
+	return true, f.Close()
+}
+
 func (g *checkpointFiles) remove(dir string) error {
 	// A v7 writer can publish a replacement without acquiring our lock,
 	// e.g. while the eviction pass is counting the other groups.
 	if !g.currentRecord(dir) {
+		return ErrCheckpointBusy
+	}
+	deferOutputs, err := g.retireOutputs(dir)
+	if err != nil {
+		return err
+	}
+	if deferOutputs && !g.currentRecord(dir) {
 		return ErrCheckpointBusy
 	}
 	var errs []error
@@ -240,7 +285,14 @@ func (g *checkpointFiles) remove(dir string) error {
 			return err
 		}
 	}
+	absent := checkpointFiles{key: g.key}
 	for _, tmp := range g.temps {
+		if deferOutputs && (!strings.HasPrefix(tmp.Name(), ".") || tmp.Name() == retirementMarker(g.key)) {
+			continue
+		}
+		if !absent.currentRecord(dir) {
+			return ErrCheckpointBusy
+		}
 		if !unchangedCheckpointFile(dir, tmp) {
 			continue
 		}
@@ -271,7 +323,8 @@ func DeleteCheckpointFiles(dir, key string) error {
 	var errs []error
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.IsDir() && (name == CheckpointImportMarker(key) || strings.HasPrefix(strings.TrimPrefix(name, "."), key+".") && strings.HasSuffix(name, ".tmp")) {
+		temp := strings.HasPrefix(strings.TrimPrefix(name, "."), key+".") && strings.HasSuffix(name, ".tmp")
+		if !entry.IsDir() && (name == CheckpointImportMarker(key) || name == retirementMarker(key) || temp) {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
 				errs = append(errs, err)
 			}
@@ -282,7 +335,7 @@ func DeleteCheckpointFiles(dir, key string) error {
 
 func checkpointTempInGrace(tmp os.FileInfo, now time.Time) bool {
 	age := orphanOutputTmpAge
-	if strings.HasPrefix(tmp.Name(), ".") {
+	if strings.HasPrefix(tmp.Name(), ".") && !strings.HasSuffix(tmp.Name(), ".retired") {
 		age = orphanCheckpointTmpAge
 	}
 	return !tmp.ModTime().Before(now.Add(-age))
@@ -313,6 +366,12 @@ func cleanupCheckpoints(dir string, now time.Time, limit int64) {
 	}
 	var total int64
 	for _, group := range groups {
+		// These bytes were already selected for eviction. Do not evict
+		// additional live groups while waiting to recheck their ownership.
+		if group.record == nil && group.retired != nil && checkpointTempInGrace(group.retired, now) {
+			delete(groups, group.key)
+			continue
+		}
 		expired := group.record != nil && group.modified.Before(now.Add(-CheckpointTTL))
 		needSweep := false
 		for _, tmp := range group.temps {

@@ -54,8 +54,10 @@ func TestCheckpointLifetimeIgnoresLogRetentionAndProtectsActiveOutputs(t *testin
 	checkCheckpointFiles(t, true, record, payload, atomicTemp, fresh)
 	release()
 	CleanupLogs(now, LogSettings{KeepDays: 30})
-	checkCheckpointFiles(t, false, record, payload, atomicTemp)
-	CleanupLogs(now, LogSettings{KeepDays: 1})
+	checkCheckpointFiles(t, false, record, atomicTemp)
+	checkCheckpointFiles(t, true, payload)
+	CleanupLogs(now.Add(5*time.Hour), LogSettings{KeepDays: 1})
+	checkCheckpointFiles(t, false, payload)
 	checkCheckpointFiles(t, true, fresh)
 }
 
@@ -76,6 +78,12 @@ func TestCheckpointCapacityCountsPayloadsAndSkipsLeasedKeys(t *testing.T) {
 	defer release()
 	cleanupCheckpoints(dir, now, int64(2*(len(body)+200)))
 	checkCheckpointFiles(t, true, active...)
+	checkCheckpointFiles(t, false, old[0])
+	checkCheckpointFiles(t, true, old[1])
+	// The deferred payload must not displace a second live record.
+	cleanupCheckpoints(dir, now.Add(time.Minute), int64(2*(len(body)+200)))
+	checkCheckpointFiles(t, true, newest...)
+	cleanupCheckpoints(dir, now.Add(5*time.Hour), int64(2*(len(body)+200)))
 	checkCheckpointFiles(t, false, old...)
 	checkCheckpointFiles(t, true, newest...)
 }
@@ -96,7 +104,10 @@ func TestCheckpointGraceSurvivesCapacityAndExpiry(t *testing.T) {
 	checkCheckpointFiles(t, true, pending, record, old, atomicFile, recent, prior)
 	checkCheckpointFiles(t, false, idle)
 	cleanupCheckpoints(dir, now.Add(5*time.Hour), 1)
-	checkCheckpointFiles(t, false, pending, record, old, atomicFile, recent, prior)
+	checkCheckpointFiles(t, false, pending, record, atomicFile, recent)
+	checkCheckpointFiles(t, true, old, prior)
+	cleanupCheckpoints(dir, now.Add(10*time.Hour), 1)
+	checkCheckpointFiles(t, false, old, prior)
 }
 
 func TestCheckpointSweepKeepsOnlyPublishedMigrationCopy(t *testing.T) {
@@ -322,7 +333,10 @@ func TestCheckpointFileLockProtectsFromOtherOwners(t *testing.T) {
 	checkCheckpointFiles(t, true, file, output)
 	release()
 	cleanupCheckpoints(dir, time.Now(), 1)
-	checkCheckpointFiles(t, false, file, output)
+	checkCheckpointFiles(t, false, file)
+	checkCheckpointFiles(t, true, output)
+	cleanupCheckpoints(dir, time.Now().Add(5*time.Hour), 1)
+	checkCheckpointFiles(t, false, output)
 }
 
 func TestCheckpointLeaseExcludesConcurrentOwners(t *testing.T) {
@@ -354,4 +368,77 @@ func TestCheckpointLeaseExcludesConcurrentOwners(t *testing.T) {
 	if acquired.Load() == 0 {
 		t.Fatal("no owner")
 	}
+}
+
+func TestCheckpointReclaimsLegacyPayloadOnlyAfterReadoptionGrace(t *testing.T) {
+	for _, name := range []string{"capacity", "expiry", "abandoned"} {
+		t.Run(name, func(t *testing.T) {
+			dir, now := t.TempDir(), time.Now()
+			key := strings.Repeat("b", 64)
+			old := now.Add(-6 * time.Hour)
+			limit := int64(0)
+			if name == "expiry" {
+				old = now.Add(-2 * CheckpointTTL)
+				limit = checkpointCacheBytes
+			}
+			const body = `{"outputs":{"saved":{}}}`
+			record := putCheckpointFile(t, dir, key+".json", body, old)
+			payload := putCheckpointFile(t, dir, key+".saved.tmp", "original", old)
+			before, err := os.Stat(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cleanupCheckpoints(dir, now, limit)
+			checkCheckpointFiles(t, false, record)
+			checkCheckpointFiles(t, true, payload)
+			// Another capacity sweep may run before a v7 writer publishes
+			// its next JSON. The original result can be many hours old.
+			cleanupCheckpoints(dir, now.Add(time.Minute), 0)
+			checkCheckpointFiles(t, true, payload)
+			if name != "abandoned" {
+				putCheckpointFile(t, dir, key+".json", body, now.Add(2*time.Minute))
+			}
+			cleanupCheckpoints(dir, now.Add(orphanOutputTmpAge+time.Minute), checkpointCacheBytes)
+			if name == "abandoned" {
+				checkCheckpointFiles(t, false, payload)
+				if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+					t.Fatalf("orphan metadata left: %v %v", entries, err)
+				}
+				return
+			}
+			checkCheckpointFiles(t, true, record, payload)
+			after, err := os.Stat(payload)
+			if err != nil || !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) {
+				t.Fatal("rewrote an adopted or hard-linked payload", err)
+			}
+		})
+	}
+}
+
+func TestCheckpointLeaseAwareEvictionReclaimsOutputsImmediately(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	key := strings.Repeat("e", 64)
+	old := now.Add(-6 * time.Hour)
+	record := putCheckpointFile(t, dir, key+".json", `{"pr":"o/r#9","head":"rev","key":"`+key+`","updated_at":"`+old.UTC().Format(time.RFC3339Nano)+`","outputs":{"id":{}}}`, old)
+	payload := putCheckpointFile(t, dir, key+".id.tmp", "saved", old)
+	cleanupCheckpoints(dir, now, 0)
+	checkCheckpointFiles(t, false, record, payload)
+}
+
+func TestCheckpointStaleOrphanScanCannotBypassRetirement(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	key := strings.Repeat("a", 64)
+	old := now.Add(-8 * time.Hour)
+	payload := putCheckpointFile(t, dir, key+".id.tmp", "retained", old)
+	stale, err := checkpointInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putCheckpointFile(t, dir, key+".json", `{"outputs":{"id":{}}}`, old)
+	cleanupCheckpoints(dir, now, 0)
+	if release := stale[key].acquire(dir); release != nil {
+		release()
+		t.Fatal("stale orphan scan ignored new retirement")
+	}
+	checkCheckpointFiles(t, true, payload, filepath.Join(dir, retirementMarker(key)))
 }
