@@ -319,18 +319,26 @@ func DeleteResults(dir, key string, sources map[string]ResultSource) {
 
 // Replay only the bytes actually returned in a completed turn, never the preview.
 func (s *OutputStore) DeliveredPage(args json.RawMessage, content string) (ReadPage, bool) {
+	id, offset, body, ok := decodeDeliveredPage(args, content)
+	if !ok {
+		return ReadPage{}, false
+	}
+	v, ok := s.files.Load(id)
+	if !ok {
+		return ReadPage{}, false
+	}
+	saved := v.(savedResult)
+	return ReadPage{id, saved.head, offset, offset + len(body), saved.windows}, true
+}
+
+func decodeDeliveredPage(args json.RawMessage, content string) (string, int, string, bool) {
 	var request struct {
 		ID     string
 		Offset int
 	}
 	var frame struct{ Body string }
 	if json.Unmarshal(args, &request) != nil || json.Unmarshal([]byte(content), &frame) != nil || len(frame.Body) == 0 || request.Offset < 0 || request.Offset > maxToolResult-len(frame.Body) {
-		return ReadPage{}, false
+		return "", 0, "", false
 	}
-	v, ok := s.files.Load(request.ID)
-	if !ok {
-		return ReadPage{}, false
-	}
-	saved := v.(savedResult)
-	return ReadPage{request.ID, saved.head, request.Offset, request.Offset + len(frame.Body), saved.windows}, true
+	return request.ID, request.Offset, frame.Body, true
 }

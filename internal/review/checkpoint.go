@@ -60,6 +60,7 @@ type Checkpoint struct {
 	Version              int               `json:"version"`
 	Key                  string            `json:"key"`
 	ImportedFrom         string            `json:"imported_from,omitempty"`
+	LegacySourcesChecked bool              `json:"legacy_sources_checked,omitempty"`
 	UpdatedAt            time.Time         `json:"updated_at"`
 	Requirements         map[int]string    `json:"requirements,omitempty"`
 	RequirementLinks     *requirementLinks `json:"requirement_links,omitempty"`

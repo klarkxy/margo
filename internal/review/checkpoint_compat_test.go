@@ -196,8 +196,8 @@ func TestCheckpointUpgradeNeverAdoptsMissingPayload(t *testing.T) {
 	}
 	c, release := beginCheckpoint(opts, common, key)
 	defer release()
-	if c == nil || !c.cp.Outputs[id].Unavailable || len(c.cp.Outputs[id].Windows) != 1 {
-		t.Fatal("expected preserved evidence without a payload")
+	if c == nil || !c.cp.Outputs[id].Unavailable || len(c.cp.Outputs[id].Windows) != 0 {
+		t.Fatal("unverified legacy windows survived without a payload or original call")
 	}
 	if err := os.WriteFile(dst, []byte("later"), 0600); err != nil {
 		t.Fatal(err)
@@ -208,8 +208,8 @@ func TestCheckpointUpgradeNeverAdoptsMissingPayload(t *testing.T) {
 	if _, err := outputs.Call(t.Context(), args); err == nil {
 		t.Fatal("read an unrelated file")
 	}
-	if _, ok := outputs.DeliveredPage(args, `{"body":"a"}`); !ok {
-		t.Fatal("lost previously delivered evidence")
+	if page, ok := outputs.DeliveredPage(args, `{"body":"a"}`); !ok || len(page.Windows) != 0 {
+		t.Fatal("delivered bytes must not establish unverified legacy lines")
 	}
 }
 

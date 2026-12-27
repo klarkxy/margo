@@ -73,11 +73,16 @@ func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key 
 	// An exact v7 match already includes this request's rendered issues.
 	cp.updateRequirements(opts.Input.PR, false)
 	cp.Key, cp.ImportedFrom = key, old
+	cp.LegacySourcesChecked = false
 	cp.UpdatedAt = time.Now().UTC()
 	cp.refreshMessages(common, opts)
 	// Link payloads before publishing the new record. A crash leaves either
 	// the original intact or both records readable. Only host-issued IDs for
-	// this head can become paths. Missing files still carry read evidence.
+	// this head can become paths. v7 had no private copy mappings.
+	for id, src := range cp.Outputs {
+		src.CopyID = ""
+		cp.Outputs[id] = src
+	}
 	outputs := agent.ResumeOutputs(s.dir, old, opts.Input.Head, cp.Outputs)
 	cp.Outputs = outputs.Sources()
 	var createdPaths []string
@@ -118,6 +123,7 @@ func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key 
 			}
 		}
 	}
+	cp.verifyLegacySources(s.dir, opts.Input.Head)
 	if err := s.save(context.Background(), cp); err != nil {
 		return err
 	}
@@ -125,6 +131,17 @@ func (s *CheckpointStore) upgradeLegacy(opts Options, common CommonPrompts, key 
 	// Old clients do not acquire our leases. Leave their original record,
 	// linked payloads and not-yet-checkpointed output paths intact.
 	return markImported(marker)
+}
+
+// Also cover records imported by a previous v8 build. Subsequent native
+// saves keep their own source metadata, including evidence-only results.
+func (cp *Checkpoint) verifyLegacySources(dir, head string) {
+	if cp.ImportedFrom == "" || cp.LegacySourcesChecked {
+		return
+	}
+	outputs := agent.ResumeOutputs(dir, cp.Key, head, cp.Outputs)
+	cp.Outputs = outputs.VerifiedLegacySources(cp.SurveyMessages, cp.InProgressAgents)
+	cp.LegacySourcesChecked = true
 }
 
 // The source key travels with the atomic v8 save. The v7 fingerprint might

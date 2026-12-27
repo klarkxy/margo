@@ -120,6 +120,7 @@ func beginCheckpoint(opts Options, common CommonPrompts, key string) (*checkpoin
 	}
 	c.logf = opts.Logf
 	c.cp.setOwner(opts.Input)
+	c.cp.verifyLegacySources(s.dir, opts.Input.Head)
 
 	if c.cp.refreshMessages(common, opts) && len(c.cp.Outputs) != 0 {
 		outputs := agent.ResumeOutputs(s.dir, key, opts.Input.Head, c.cp.Outputs)
