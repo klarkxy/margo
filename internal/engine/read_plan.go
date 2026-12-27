@@ -192,6 +192,7 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 type detailRead struct {
 	batch        bool
 	priority     bool
+	refreshing   bool
 	updatedTitle string
 	waiters      []context.Context
 	stops        []func() bool
@@ -286,10 +287,18 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 						live.Title = r.updatedTitle
 					}
 					e.observeOpenPull(key, live.Pull(), e.clock.Now())
-					pr.batchPrepared = r.batch
-					defer func() { pr.batchPrepared = false }()
-					pr.probeFact = &watch.ProbedPR{Detail: &live, Started: receivedAt}
-					defer func() { pr.probeFact = nil }()
+					// A normal GET can wait for a worker, including a protected
+					// opening. If a running review already took its PR slot,
+					// revalidate when the PR budget reopens as before.
+					if prepare == nil || r.priority || e.runningCount() < e.concurrency() {
+						pr.preflight = &preparedPull{version: e.pullVersion(key), detail: &live, receivedAt: receivedAt, batch: r.batch}
+						// Only the dispatch triggered by this GET may share its batch slot.
+						// Keep the detail cached if capacity is unavailable.
+						if r.batch {
+							detail := pr.preflight
+							defer func() { detail.batch = false }()
+						}
+					}
 					r.err = nil
 				} else if !reopen && !errors.Is(err, errReadHeld) {
 					if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "closed" {

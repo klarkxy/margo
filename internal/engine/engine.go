@@ -163,8 +163,7 @@ type prState struct {
 	verificationReason  string
 	lastProbe           time.Time
 	probeRetry          probeRetry
-	batchPrepared       bool
-	probeFact           *watch.ProbedPR
+	preflight           *preparedPull
 	cleanup             *closeCleanup
 	key                 state.PRKey
 	title               string
