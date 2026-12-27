@@ -132,6 +132,8 @@ type App struct {
 	models   modelsState
 	setup    setupPage
 	cfg      configDraft
+
+	dismissedBatches batchDismissals
 }
 
 // NewApp creates the window state for a service client.
