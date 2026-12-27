@@ -99,6 +99,7 @@ func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
 		t.Fatalf("serve status exit = %d: %s", code, stderr.String())
 	}
 	want := fmt.Sprintf("Log file: %s\n", filepath.Join(state, "serve.log")) +
+		"CLI build: " + api.BuildVersion() + "\n" +
 		"Service build: 0.1.0\n" +
 		"Load: system 41%, margo 3%, subprocesses 0 active, workers 1/2, memory 57 MB, priority low\n" +
 		"Readiness: \nPaused: no\nRunning: 0/0, ready: 0\n" +

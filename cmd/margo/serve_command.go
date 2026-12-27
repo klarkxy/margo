@@ -46,6 +46,7 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 	if path, err := api.ServeLogPath(); err == nil {
 		fmt.Fprintf(stdout, "Log file: %s\n", path)
 	}
+	fmt.Fprintf(stdout, "CLI build: %s\n", api.BuildVersion())
 	client, err := api.DiscoverContext(ctx)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
