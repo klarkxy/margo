@@ -45,6 +45,7 @@ func (c *checkpointCoordinator) runAgent(ctx context.Context, name string, clien
 	}
 	res, err := runAgent(ctx, client, cfg, initial)
 	if ownsTurn {
+		c.clearExhaustedProgress(name, err)
 		switch res.Stats.StopReason {
 		case agent.StopReasonContextWindow, agent.StopReasonTokens:
 			c.clearInProgressAgent(name)

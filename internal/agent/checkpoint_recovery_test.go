@@ -144,8 +144,8 @@ func TestRetrySavesOnlyCleanToolTurn(t *testing.T) {
 
 func TestCheckpointOmitsOnlyInjectedWrapUp(t *testing.T) {
 	const hint = "Review time is running low."
-	ch := make(chan string, 1)
-	ch <- hint
+	ch := make(chan WrapUpHint, 1)
+	ch <- WrapUpHint{Cause: "peer_wrapup", Text: hint}
 	cfg := RunConfig{Model: "m", MaxTurns: 10, Tools: []Tool{stubSearchTool{name: "grep", readOnly: true}},
 		WrapUpSignal: ch, SearchCheckpointAfter: 1}
 	var saved TurnCheckpoint
@@ -206,8 +206,8 @@ func TestRetryRollbackCountsDisabledToolFailuresPerRound(t *testing.T) {
 
 func TestCheckpointSeparatesRetryCountersFromExpiredBudget(t *testing.T) {
 	for _, expired := range []bool{false, true} {
-		signal := make(chan string, 1)
-		signal <- "finish soon"
+		signal := make(chan WrapUpHint, 1)
+		signal <- WrapUpHint{Cause: "peer_wrapup", Text: "finish soon"}
 		var saved TurnCheckpoint
 		cfg := RunConfig{Model: "m", MaxTurns: 12, Tools: []Tool{stubSearchTool{name: "grep", readOnly: true}},
 			SearchCheckpointAfter: 1, WrapUpSignal: signal,
@@ -257,7 +257,7 @@ func TestCheckpointSeparatesRetryCountersFromExpiredBudget(t *testing.T) {
 			!expired && (loaded.DisabledToolTurns != 1 || !slices.Contains(loaded.WrapUpCauses, "peer_wrapup")) {
 			t.Fatalf("expired=%t count=%d causes=%v", expired, loaded.DisabledToolTurns, loaded.WrapUpCauses)
 		}
-		signal <- "finish soon"
+		signal <- WrapUpHint{Cause: "peer_wrapup", Text: "finish soon"}
 		cfg.Resume = &loaded
 		retry := &fakeStreamer{responses: [][]llm.Event{toolEvents("grep", "{}"), textEvents("{}", "stop")}}
 		res, err := Run(t.Context(), retry, cfg, []llm.Part{{Text: "task"}})
