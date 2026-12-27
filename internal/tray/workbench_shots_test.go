@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -46,6 +47,20 @@ func TestWorkbenchShots(t *testing.T) {
 			s.Status.Concurrency, s.Status.Running = 5, 6
 			a.snap = &s
 			a.selectQueue(queueWaiting)
+		}},
+		{"queue-stale", PagePRs, "ja", func(a *App) {
+			a.selectQueue(queueWaiting)
+			s := *a.snap
+			s.PRsErr, s.Status.Running, s.Status.Paused = context.DeadlineExceeded, 0, true
+			a.snap = &s
+		}},
+		{"queue-poll", PagePRs, "zh", func(a *App) {
+			s := *a.snap
+			last := time.Now().Add(-time.Hour)
+			s.Status.Health = &api.DaemonHealth{PollSummary: &api.PollSummary{FailureKind: "timeout"}, LastSuccessfulPollAt: &last}
+			s.Status.Alerts = []api.Alert{{Code: "dayQuota"}}
+			a.snap = &s
+			a.settings.alertsExpanded = true
 		}},
 		{"queue-error", PagePRs, "en", func(a *App) {
 			for _, it := range a.snap.Items {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -67,28 +68,21 @@ func (a *App) brand(c *ui.Context) {
 }
 
 func (a *App) navigation(c *ui.Context) {
-	attention := 0
-	counts := make(map[queueScope]int, len(queueScopes))
-	for _, it := range a.snap.Items {
-		if it.Attention != attnNone {
-			attention++
-		}
-		counts[queueFor(it)]++
-	}
+	queue := a.snap.queueStats()
 	page := a.page
 	if page == string(PagePRs) && a.prs.scope != "" {
 		page = string(a.prs.scope)
 	}
 	nav := ui.Sidebar(c, &page, func() {
 		ui.SidebarItem(c, string(PagePRs), pullIcon, a.T("nav.prs")).Children(func() {
-			if attention > 0 {
-				ui.Badge(c, fmt.Sprint(attention))
+			if queue.attention > 0 {
+				ui.Badge(c, fmt.Sprint(queue.attention))
 			}
 		})
 		ui.SidebarItem(c, string(PageRepos), repoIcon, a.T("nav.repos"))
 		ui.SidebarItem(c, string(PageUsage), usageIcon, a.T("nav.usage"))
 		ui.SidebarItem(c, string(PageSettings), settingsIcon, a.T("nav.settings"))
-		a.queueNavigation(c, counts)
+		a.queueNavigation(c, queue.counts)
 	}).FillWidth().Grow(1).Background(ui.Transparent).Label("Margo")
 	if nav.Changed() {
 		if a.setupNeeded() {
@@ -239,6 +233,31 @@ func (a *App) alerts(c *ui.Context) {
 	})
 }
 
+// Older services can report a failed poll in Health while only sending
+// unrelated alerts. Keep their alerts and the service's scan precedence.
+func workbenchAlerts(st api.Status) []api.Alert {
+	if st.Alerts == nil {
+		return api.ServiceAlerts(st, time.Now())
+	}
+	isScan := func(issue api.Alert) bool {
+		return issue.Code == "rate_limited" || issue.Code == "scan_failed" || strings.HasPrefix(issue.Code, "poll_")
+	}
+	if !pollFailed(st) || slices.ContainsFunc(st.Alerts, isScan) {
+		return st.Alerts
+	}
+	for _, issue := range api.ServiceAlerts(st, time.Now()) {
+		if isScan(issue) {
+			// Keep startup/recovery ahead of the scan, then breaker and quota.
+			i := 0
+			for i < len(st.Alerts) && (st.Alerts[i].Code == "recovery_failed" || st.Alerts[i].Code == "starting") {
+				i++
+			}
+			return slices.Insert(slices.Clone(st.Alerts), i, issue)
+		}
+	}
+	return st.Alerts
+}
+
 func (a *App) collectAlerts() []alert {
 	s := a.snap
 	var out []alert
@@ -278,11 +297,7 @@ func (a *App) collectAlerts() []alert {
 	if warning != "" {
 		out = append(out, alert{tone: toneWarning, text: warning, action: a.T("alert.view"), run: func() { a.jumpSettings("about") }})
 	}
-	list := st.Alerts
-	if list == nil {
-		list = api.ServiceAlerts(st, time.Now())
-	}
-	for _, issue := range list {
+	for _, issue := range workbenchAlerts(st) {
 		al := alert{tone: toneWarning, action: a.T("alert.view"), run: func() { a.jumpSettings("about") }}
 		switch issue.Code {
 		case "recovery_failed":
@@ -296,7 +311,7 @@ func (a *App) collectAlerts() []alert {
 			}
 		case "scan_failed":
 			al.text = a.Tf("alert.scanFailed", issue.Count)
-			al.run = func() { a.navigate(PageRepos); a.repos.tab = 0; a.repos.filter = repoFilterProblem }
+			al.run = func() { a.jumpRepos(repoFilterProblem) }
 		case "poll_failed", "poll_timeout", "poll_identity":
 			al.text = a.T("alert." + issue.Code)
 			if h := st.Health; h != nil && h.LastSuccessfulPollAt != nil {
@@ -305,7 +320,7 @@ func (a *App) collectAlerts() []alert {
 			if issue.Code == "poll_identity" {
 				al.run = func() { a.jumpSettings("github") }
 			} else {
-				al.run = func() { a.navigate(PageRepos) }
+				al.run = func() { a.jumpRepos(repoFilterAll) }
 			}
 		case "breaker_open":
 			if issue.Until == nil {
@@ -356,11 +371,22 @@ func (a *App) startService() {
 	}
 }
 
-func (a *App) jumpSettings(id string) {
+func (a *App) leaveSetup() {
 	if a.setup.force || a.setup.started {
 		a.setup.force = false
 		a.setup.hidden = true
 	}
+}
+
+func (a *App) jumpRepos(filter int) {
+	a.leaveSetup()
+	a.navigate(PageRepos)
+	a.repos.tab, a.repos.filter = 0, filter
+	a.repos.selected, a.repos.query = "", ""
+}
+
+func (a *App) jumpSettings(id string) {
+	a.leaveSetup()
 	a.navigate(PageSettings)
 	a.settings.jump = id
 }

@@ -85,14 +85,15 @@ type reloadFlags struct {
 }
 
 type traySummary struct {
-	online    bool
-	paused    bool
-	state     State
-	running   int
-	waiting   int
-	attention int
-	degraded  bool
-	readiness string
+	online       bool
+	paused       bool
+	state        State
+	running      int
+	waiting      int
+	attention    int
+	queueUnknown bool
+	degraded     bool
+	readiness    string
 }
 
 // requestReload marks data to read again and wakes the poller.
@@ -257,7 +258,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	next.Items = inbox(next.PRs, next.Drafts)
 
 	var events []Event
-	if prsErr == nil && draftsErr == nil {
+	if next.workbenchCurrent() {
 		events = a.notify.observe(next.Items, next.Drafts)
 	}
 	a.publish(&next)
@@ -332,15 +333,10 @@ func summarize(s *Snapshot) traySummary {
 	if h := s.Status.Health; h != nil && h.Readiness != "" {
 		sum.readiness = h.Readiness
 	}
-	for _, it := range s.Items {
-		if queueFor(it) == queueWaiting {
-			sum.waiting++
-		}
-		if it.Attention != attnNone {
-			sum.attention++
-		}
-	}
-	sum.degraded = s.PRsErr != nil || s.DraftErr != nil || s.ConfigErr != nil || s.PRsStale || pollFailed(s.Status)
+	queue := s.queueStats()
+	sum.waiting, sum.attention = queue.counts[queueWaiting], queue.attention
+	sum.queueUnknown = queue.counts == nil
+	sum.degraded = sum.queueUnknown || s.ConfigErr != nil || pollFailed(s.Status)
 	switch {
 	case sum.readiness == api.DaemonRecoveryFailed:
 		sum.state = StateError
@@ -348,7 +344,7 @@ func summarize(s *Snapshot) traySummary {
 		sum.state = StateOffline
 	case sum.attention > 0:
 		sum.state = StatePending
-	case sum.running > 0 || s.Status.Ready > 0 || !sum.paused && sum.waiting > 0:
+	case sum.running > 0 || s.Status.Ready > 0 || queue.activeWait:
 		sum.state = StateBusy
 	default:
 		sum.state = StateIdle
@@ -394,7 +390,11 @@ func (a *App) Tooltip() string {
 	if sum.paused {
 		lines[0] += " · " + tr(lang, "service.paused")
 	}
-	lines = append(lines, trf(lang, "tray.counts", sum.running, sum.waiting, sum.attention))
+	if sum.queueUnknown {
+		lines = append(lines, trf(lang, "tray.unknownCounts", sum.running))
+	} else {
+		lines = append(lines, trf(lang, "tray.counts", sum.running, sum.waiting, sum.attention))
+	}
 	if sum.readiness == api.DaemonRecoveryFailed {
 		lines = append(lines, tr(lang, "service.recoveryFailed"))
 	}

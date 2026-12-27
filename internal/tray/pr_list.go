@@ -334,7 +334,7 @@ func (a *App) identity() string {
 
 func (a *App) chooseDefaultFilter() {
 	p := &a.prs
-	if !p.filterChosen && len(a.snap.Items) > 0 {
+	if !p.filterChosen && a.snap.workbenchCurrent() && len(a.snap.Items) > 0 {
 		p.filter = prFilterAll
 		for _, it := range a.snap.Items {
 			if it.Attention != attnNone {
@@ -357,7 +357,7 @@ func (a *App) prsView(c *ui.Context) {
 		p.split = 342
 	}
 	p.split = max(242, min(p.split, w-navWidth(c)-348))
-	if a.snap.PRsErr != nil || a.snap.DraftErr != nil || a.snap.PRsStale {
+	if a.snap.Online && !a.snap.workbenchCurrent() {
 		if banner(c, toneWarning, a.T("pr.stale"), a.T("common.refresh")) {
 			a.wake()
 		}

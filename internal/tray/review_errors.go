@@ -1,9 +1,11 @@
 package tray
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
 )
 
@@ -30,7 +32,7 @@ func failureKey(at *engine.AttemptView) string {
 	case policy.ErrClassProviderTransient, policy.ErrClassProviderRejected, policy.ErrClassIncompleteRetry, policy.ErrClassInternal, "":
 		message := strings.ToLower(at.Error)
 		switch {
-		case strings.Contains(message, "usage_limit_reached"), strings.Contains(message, "insufficient_quota"):
+		case legacyProviderQuota(message):
 			return "provider_quota"
 		case strings.Contains(message, "whole output spent on reasoning"):
 			return "reasoning_limit"
@@ -41,6 +43,38 @@ func failureKey(at *engine.AttemptView) string {
 		}
 	}
 	return string(at.ErrorClass)
+}
+
+// Read the outer HTTP status from a saved, lower-case diagnostic. An
+// upstream error mentioned in a 5xx body must not override that status.
+func legacyProviderQuota(message string) bool {
+	_, response, ok := strings.Cut(message, "http ")
+	if !ok {
+		return false
+	}
+	status, body, ok := strings.Cut(response, ":")
+	if !ok {
+		return false
+	}
+	code, err := strconv.Atoi(status)
+	if err != nil {
+		return false
+	}
+	body = strings.TrimSpace(body)
+	// Some older 429s carried only this code. Longer messages may instead
+	// describe short rate limits, so require the normal billing evidence.
+	if code == 429 && body == "usage_limit_reached" {
+		return true
+	}
+	// A truncated message can lose its per-minute qualifier. Only trust
+	// the type/code prefix that precedes the sanitized message in that case.
+	if strings.HasSuffix(body, "...") {
+		body, _, ok = strings.Cut(body, ":")
+		if !ok || strings.Contains(body, " ") {
+			return false
+		}
+	}
+	return (&llm.HTTPError{StatusCode: code, Body: body}).IsQuotaExhausted()
 }
 
 func modelFailure(at *engine.AttemptView) bool {

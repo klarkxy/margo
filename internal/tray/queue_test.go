@@ -1,13 +1,17 @@
 package tray
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestCurrentQueueShortcuts(t *testing.T) {
@@ -98,6 +102,17 @@ func TestReviewFailureDiagnosticsForOldServiceRecords(t *testing.T) {
 		{policy.ErrClassInternal, "final reply unusable after 2 retries: final reply was cut off at the output length limit", "output_limit"},
 		{policy.ErrClassInternal, "agent reached turn limit without a final reply", "turn_limit"},
 		{policy.ErrClassProviderTransient, "model API returned HTTP 429: too many requests", "provider_transient"},
+		{policy.ErrClassProviderTransient, "model API returned HTTP 503: insufficient_quota", "provider_transient"},
+		{policy.ErrClassProviderRejected, "model API returned HTTP 400: insufficient_quota", "provider_rejected"},
+		{policy.ErrClassProviderTransient, "model API returned HTTP 503: upstream HTTP 429: usage_limit_reached", "provider_transient"},
+		{policy.ErrClassProviderQuota, "redacted", "provider_quota"},
+		{policy.ErrClassProviderTransient, "failed: model API returned HTTP 429: insufficient_quota", "provider_quota"},
+		{policy.ErrClassProviderRejected, "model API returned HTTP 402: credits_exhausted", "provider_quota"},
+		{policy.ErrClassProviderTransient, "model API returned HTTP 429: rate_limit_error/insufficient_quota: account...", "provider_quota"},
+		{policy.ErrClassProviderTransient, "model API returned HTTP 429: You exceeded your current quota...", "provider_transient"},
+		{policy.ErrClassProviderTransient, "details unavailable: insufficient_quota", "provider_transient"},
+		{policy.ErrClassProviderTransient, "model API returned HTTP 429: usage_limit_reached: requests per minute, retry in 10s", "provider_transient"},
+		{policy.ErrClassProviderTransient, "model API returned HTTP 429: exceeded your current quota, tokens per minute", "provider_transient"},
 	} {
 		at := &engine.AttemptView{ErrorClass: tc.class, Error: tc.err}
 		for _, lang := range []string{"zh", "en", "ja"} {
@@ -110,6 +125,20 @@ func TestReviewFailureDiagnosticsForOldServiceRecords(t *testing.T) {
 				t.Fatalf("missing link to model settings: %q", tc.want)
 			}
 		}
+	}
+}
+
+func TestQueueTruncatedRateLimitKeepsServiceClass(t *testing.T) {
+	// The service classified the full response before redaction removed
+	// the per-minute qualifier from the saved diagnostic.
+	body := "rate_limit_error: You exceeded your current quota. " + strings.Repeat("x", 310) + " Requests per minute. Retry in 12s."
+	httpErr := &llm.HTTPError{StatusCode: 429, Body: body}
+	at := &engine.AttemptView{ErrorClass: policy.ClassifyError(httpErr), Error: httpErr.Error()}
+	if at.ErrorClass != policy.ErrClassProviderTransient || strings.Contains(at.Error, "per minute") {
+		t.Fatalf("invalid shortened diagnostic: %s %q", at.ErrorClass, at.Error)
+	}
+	if got := failureKey(at); got != string(at.ErrorClass) {
+		t.Fatalf("truncated rate limit reported as %q", got)
 	}
 }
 
@@ -130,5 +159,189 @@ func TestQueueHealthShowsFailedScanAndRecovery(t *testing.T) {
 	tt.Frame()
 	if tt.HasText(a.T("alert.poll_identity")) || summarize(a.snap).degraded {
 		t.Fatal("stale failure after recovery")
+	}
+}
+
+// Fail the workbench independently of Status, as can happen on a partial poll.
+type queueRefreshClient struct {
+	*fakeClient
+	failPulls, failDrafts, mismatch bool
+}
+
+func (f *queueRefreshClient) Workbench(ctx context.Context) ([]api.WorkbenchPull, string, error) {
+	if f.failPulls {
+		return nil, "", context.DeadlineExceeded
+	}
+	rows, version, err := f.fakeClient.Workbench(ctx)
+	if f.mismatch {
+		version = "older"
+	}
+	return rows, version, err
+}
+
+func (f *queueRefreshClient) Drafts(ctx context.Context) ([]store.DraftSummary, error) {
+	if f.failDrafts {
+		return nil, context.DeadlineExceeded
+	}
+	return f.fakeClient.Drafts(ctx)
+}
+
+func TestQueueRefreshRequiresCurrentWorkbench(t *testing.T) {
+	f := &queueRefreshClient{fakeClient: sampleClient()}
+	f.status.Running, f.drafts = 0, nil
+	wait, failure := f.prs[3], f.prs[1]
+	f.prs = []engine.PRView{wait}
+	a := NewApp(f)
+	a.SetWindowVisible(true)
+	refresh := func(want State, current bool) []Event {
+		t.Helper()
+		events, err := a.Refresh(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.drain()
+		if got := a.TrayState(); got != want || a.canAct() != current {
+			t.Errorf("state=%v actions=%v, want %v/%v: %s", got, a.canAct(), want, current, a.Tooltip())
+		}
+		if current {
+			if !strings.Contains(a.Tooltip(), a.Tf("tray.counts", f.status.Running, 1, 0)) {
+				t.Errorf("missing fresh counts: %s", a.Tooltip())
+			}
+		} else if !strings.Contains(a.Tooltip(), a.Tf("tray.unknownCounts", f.status.Running)) || !a.summary.degraded {
+			t.Errorf("stale workbench reported as current: %s", a.Tooltip())
+		}
+		return events
+	}
+	refresh(StateBusy, true)
+	f.prs, f.failPulls = nil, true
+	refresh(StateIdle, false)
+	f.status.Ready = 1
+	refresh(StateBusy, false)
+	f.status.Ready, f.status.Running = 0, 1
+	refresh(StateBusy, false)
+	f.status.Running, f.failPulls, f.mismatch = 0, false, true
+	f.prs = []engine.PRView{wait, failure}
+	if events := refresh(StateIdle, false); len(events) != 0 {
+		t.Errorf("announced mismatched generation: %v", events)
+	}
+	f.mismatch, f.failDrafts = false, true
+	refresh(StateIdle, false)
+	f.failDrafts, f.prs = false, []engine.PRView{wait}
+	refresh(StateBusy, true)
+}
+
+func TestQueuePausedManualRetry(t *testing.T) {
+	watch := engine.PRView{Key: mustKey("owner/repo#1"), Reason: policy.ReasonPaused, Action: policy.ActionWait, Current: &engine.RunStatus{State: "candidate"}}
+	batch := watch
+	batch.Key, batch.Request = mustKey("owner/repo#2"), &state.Request{Via: string(policy.TriggerBatchRetry)}
+	s := &Snapshot{Online: true, Status: api.Status{Paused: true}, Items: classifyPRs([]engine.PRView{watch, batch}, nil)}
+	if got := summarize(s); got.state != StateIdle || got.waiting != 2 {
+		t.Fatalf("paused watch and batch: %+v", got)
+	}
+	manual := engine.PRView{Key: mustKey("owner/repo#3"), Reason: policy.ReasonRetryBackoff, Action: policy.ActionWait,
+		Request: &state.Request{Via: "cli"}, Current: &engine.RunStatus{State: "retry", NextAt: time.Now().Add(time.Minute)}}
+	s.Items = classifyPRs([]engine.PRView{watch, batch, manual}, nil)
+	if got := summarize(s); got.state != StateBusy || got.waiting != 3 {
+		t.Fatalf("manual retry hidden by paused watch: %+v", got)
+	}
+}
+
+func TestQueueLegacyWorkbenchClassifications(t *testing.T) {
+	for _, tc := range []struct {
+		reason           policy.Reason
+		state, attention string
+		wantKind         prKind
+		wantAttention    attnReason
+	}{
+		{policy.ReasonQuotaHour, "skipped", "blocked", kindQueued, attnBlocked},
+		{policy.ReasonQuotaDay, "skipped", "blocked", kindQueued, attnBlocked},
+		{policy.ReasonTokenBudgetRepo, "skipped", "blocked", kindQueued, attnBlocked},
+		{policy.ReasonTokenBudgetGlobal, "skipped", "blocked", kindQueued, attnBlocked},
+		{policy.ReasonRuleSkip, "skipped", "blocked", kindSkipped, attnNone},
+		{"future_reason", "skipped", "blocked", kindSkipped, attnBlocked},
+		{policy.ReasonAccessBlocked, "queued", "verify", kindQueued, attnBlocked},
+		{policy.ReasonAccessBlocked, "skipped", "blocked", kindQueued, attnBlocked},
+	} {
+		v := engine.PRView{Key: mustKey("owner/repo#1"), Action: policy.ActionWait, Reason: tc.reason}
+		if tc.attention == "verify" {
+			v.Current = &engine.RunStatus{State: "verify"}
+		}
+		if tc.reason == policy.ReasonRuleSkip {
+			v.Action = policy.ActionIdle
+		}
+		rows := []api.WorkbenchPull{{PRView: v, Review: api.ReviewState{State: tc.state, Attention: tc.attention, Reason: string(tc.reason)}}}
+		got := inbox(rows, nil)[0]
+		if got.Kind != tc.wantKind || got.Attention != tc.wantAttention {
+			t.Errorf("legacy %s/%s: got %s/%s", tc.reason, tc.state, got.Kind, got.Attention)
+		}
+		drafts := []store.DraftSummary{{ID: "draft", Owner: "owner", Repo: "repo", Number: 1, HasPublishIntent: true}}
+		if got := inbox(rows, drafts)[0]; got.Attention != attnReconcile {
+			t.Errorf("%s hid pending publication", tc.reason)
+		}
+		rows[0].Publishing = true
+		if got := inbox(rows, drafts)[0]; got.Kind != kindRunning {
+			t.Errorf("%s hid publishing", tc.reason)
+		}
+	}
+}
+
+func TestQueueBeforeFirstPollKeepsDefaultFilter(t *testing.T) {
+	f := sampleClient()
+	f.drafts, f.prs = nil, f.prs[:1]
+	a := NewApp(f)
+	a.selectQueue(queueRunning)
+	if _, err := a.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	a.drain()
+	a.chooseDefaultFilter()
+	if a.prs.scope != queueRunning || a.prs.filter != prFilterActive || !a.prs.filterChosen {
+		t.Fatalf("scope=%q filter=%d chosen=%v", a.prs.scope, a.prs.filter, a.prs.filterChosen)
+	}
+	a.prs.filter = prFilterAll
+	a.selectQueue(queueRunning)
+	if a.prs.filter != prFilterAll || a.prs.showHistory() {
+		t.Fatal("shortcut changed explicit filter or included history")
+	}
+}
+
+func TestQueueLegacyScanAlertWithQuota(t *testing.T) {
+	f := sampleClient()
+	last := time.Now().Add(-time.Hour)
+	f.status.Health = &api.DaemonHealth{PollSummary: &api.PollSummary{FailureKind: "identity"}, LastSuccessfulPollAt: &last}
+	f.status.Alerts = []api.Alert{{Code: "dayQuota"}}
+	a := newTestApp(f)
+	a.drain()
+	list := a.collectAlerts()
+	if len(list) != 2 || !strings.Contains(list[0].text, a.T("alert.poll_identity")) || !strings.Contains(list[0].text, fmtClock(last)) || list[1].text != a.T("alert.dayQuota") {
+		t.Fatalf("missing scan or quota: %+v", list)
+	}
+	list[0].run()
+	if a.page != string(PageSettings) || a.settings.jump != "github" {
+		t.Fatal("identity alert did not open account settings")
+	}
+	for _, code := range []string{"rate_limited", "scan_failed", "poll_failed", "poll_identity", "poll_timeout"} {
+		a.snap.Status.Alerts = []api.Alert{{Code: code, Count: 1}, {Code: "dayQuota"}}
+		if got := a.collectAlerts(); len(got) != 2 || got[1].text != a.T("alert.dayQuota") {
+			t.Errorf("duplicate or reordered %s: %+v", code, got)
+		}
+	}
+}
+
+func TestQueueScanAlertOpensRepositoryList(t *testing.T) {
+	a := newTestApp(sampleClient())
+	a.drain()
+	for _, code := range []string{"poll_timeout", "poll_failed", "scan_failed"} {
+		a.snap.Status.Alerts = []api.Alert{{Code: code, Count: 1}}
+		a.setup.force = true
+		a.repos.tab, a.repos.selected, a.repos.query = 1, "old/repo", "old"
+		a.collectAlerts()[0].run()
+		want := repoFilterAll
+		if code == "scan_failed" {
+			want = repoFilterProblem
+		}
+		if a.setupNeeded() || a.page != string(PageRepos) || a.repos.tab != 0 || a.repos.filter != want || a.repos.selected != "" || a.repos.query != "" {
+			t.Errorf("%s left scan details hidden", code)
+		}
 	}
 }

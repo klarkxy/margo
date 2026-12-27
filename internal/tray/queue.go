@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -44,6 +45,44 @@ func queueFor(it PRItem) queueScope {
 	return ""
 }
 
+// Cached rows can still be read under the stale-data banner. Only a
+// successful, matching pair of reads can establish current queue counts.
+func (s *Snapshot) workbenchCurrent() bool {
+	return s.Online && s.PRsErr == nil && !s.PRsStale && s.DraftErr == nil
+}
+
+type queueStats struct {
+	counts     map[queueScope]int // nil when unknown, distinct from an empty queue
+	attention  int
+	activeWait bool
+}
+
+func (s *Snapshot) queueStats() queueStats {
+	if !s.workbenchCurrent() {
+		return queueStats{}
+	}
+	q := queueStats{counts: make(map[queueScope]int, len(queueScopes))}
+	for _, it := range s.Items {
+		if it.Historical {
+			continue
+		}
+		if it.Attention != attnNone {
+			q.attention++
+		}
+		scope := queueFor(it)
+		q.counts[scope]++
+		if scope == queueWaiting {
+			// Manual requests (including backoff) bypass the watch pause.
+			// Batch retries follow the watch policy even with a request ID.
+			req := it.View.Request
+			manual := req != nil && req.Via != string(policy.TriggerBatchRetry) &&
+				it.View.Reason != policy.ReasonPaused && it.View.Reason != policy.ReasonHeld
+			q.activeWait = q.activeWait || !s.Status.Paused || manual
+		}
+	}
+	return q
+}
+
 func (p *prsPage) showHistory() bool {
 	return p.filter == prFilterAll && p.scope == ""
 }
@@ -52,7 +91,11 @@ func (a *App) queueNavigation(c *ui.Context, counts map[queueScope]int) {
 	ui.SidebarSection(c, a.T("queue.title"), nil, func() {
 		for _, scope := range queueScopes {
 			ui.SidebarItem(c, string(scope), nil, a.T(string(scope))).Children(func() {
-				ui.Badge(c, fmt.Sprint(counts[scope]))
+				if counts == nil {
+					ui.Badge(c, "—")
+				} else {
+					ui.Badge(c, fmt.Sprint(counts[scope]))
+				}
 			})
 		}
 	})
@@ -62,7 +105,7 @@ func (a *App) selectQueue(scope queueScope) {
 	a.chooseDefaultFilter()
 	a.navigate(PagePRs)
 	p := &a.prs
-	p.scope, p.filterChosen = scope, true
+	p.scope = scope
 	p.query, p.target, p.scrollToSelected = "", "", true
 }
 
@@ -134,16 +177,17 @@ func (a *App) queueLine(c *ui.Context, it PRItem, selected bool) {
 
 func init() {
 	register(map[string]msg{
-		"queue.title":       {"当前 PR", "Current PRs", "現在の PR"},
-		"queue.running":     {"执行中", "Running", "実行中"},
-		"queue.waiting":     {"等待中", "Waiting", "待機中"},
-		"queue.failed":      {"失败", "Failed", "失敗"},
-		"queue.drafts":      {"草稿", "Drafts", "下書き"},
-		"queue.done":        {"已完成", "Completed", "完了"},
-		"queue.skipped":     {"已跳过", "Skipped", "スキップ"},
-		"queue.back":        {"返回列表", "Back to list", "一覧に戻る"},
-		"queue.retry":       {"等待重试", "Retry pending", "再試行待ち"},
-		"queue.unconfirmed": {"发布待核对", "Check publication", "公開の確認待ち"},
-		"queue.findings":    {"%d 条意见", "%d findings", "指摘 %d 件"},
+		"tray.unknownCounts": {"审查中 %d · 等待和需处理数量未知", "Reviewing %d · Waiting and attention counts unknown", "レビュー中 %d · 待機中・要対応の件数は不明"},
+		"queue.title":        {"当前 PR", "Current PRs", "現在の PR"},
+		"queue.running":      {"执行中", "Running", "実行中"},
+		"queue.waiting":      {"等待中", "Waiting", "待機中"},
+		"queue.failed":       {"失败", "Failed", "失敗"},
+		"queue.drafts":       {"草稿", "Drafts", "下書き"},
+		"queue.done":         {"已完成", "Completed", "完了"},
+		"queue.skipped":      {"已跳过", "Skipped", "スキップ"},
+		"queue.back":         {"返回列表", "Back to list", "一覧に戻る"},
+		"queue.retry":        {"等待重试", "Retry pending", "再試行待ち"},
+		"queue.unconfirmed":  {"发布待核对", "Check publication", "公開の確認待ち"},
+		"queue.findings":     {"%d 条意见", "%d findings", "指摘 %d 件"},
 	})
 }
