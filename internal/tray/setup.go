@@ -1,17 +1,13 @@
 package tray
 
 import (
-	"slices"
-	"strings"
-
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 type setupPage struct {
 	hidden, force, started bool
-	skip                   [3]bool
-	repo                   string
+	skip                   [2]bool
 }
 
 func (a *App) modelReady() bool {
@@ -47,12 +43,10 @@ func (a *App) modelReady() bool {
 	return false
 }
 
-func (a *App) setupSteps() [3]bool {
-	cfg := a.cfg.base
+func (a *App) setupSteps() [2]bool {
 	auth := a.snap.Auth
 	connected := a.snap.AuthLoaded && auth.IdentityError == "" && (auth.VerifiedLogin != "" || auth.ActiveUser != "")
-	hasScope := len(cfg.Watch.Owners) > 0 || slices.ContainsFunc(cfg.Repos, func(r store.RepoConfig) bool { return r.EffectiveWatchMode() == store.RepoWatchInclude })
-	return [3]bool{connected, a.modelReady(), hasScope}
+	return [2]bool{connected, a.modelReady()}
 }
 
 func (a *App) setupNeeded() bool {
@@ -67,10 +61,10 @@ func (a *App) setupNeeded() bool {
 		return false
 	}
 	steps := a.setupSteps()
-	if steps[0] && steps[1] && steps[2] {
+	if steps[0] && steps[1] {
 		if s.started {
 			s.started = false
-			a.navigate(PagePRs)
+			a.navigate(PageAssistant)
 		}
 		return false
 	}
@@ -80,11 +74,12 @@ func (a *App) setupNeeded() bool {
 	}
 	return false
 }
+
 func (a *App) finishSetup() {
 	a.setup.force, a.setup.started = false, false
-	a.setup.skip = [3]bool{}
+	a.setup.skip = [2]bool{}
 	a.setSetupHidden(true)
-	a.navigate(PagePRs)
+	a.navigate(PageAssistant)
 }
 
 func (a *App) setupView(c *ui.Context) {
@@ -98,7 +93,7 @@ func (a *App) setupView(c *ui.Context) {
 	})
 	scrollPage(c, func() {
 		done := true
-		for j, k := range []string{"github", "models", "scope"} {
+		for j, k := range []string{"github", "models"} {
 			ui.Column(c.Key("setup-"+k)).FillWidth().Gap(sp2).Padding(sp3, 0).BorderWidth(0, 0, 1, 0).BorderColor(pal(c).Divider).Children(func() {
 				ui.Row(c).FillWidth().Gap(sp3).AlignItems(ui.Center).Children(func() {
 					t := toneNeutral
@@ -130,34 +125,12 @@ func (a *App) setupView(c *ui.Context) {
 					a.githubConnect(c)
 				case 1:
 					a.providersView(c)
-					a.modelField(c, "setup-model", a.T("set.defaultModel"), &cfg.Model, "provider/model")
-				case 2:
-					a.tokensField(c, "repo.owners", &cfg.Watch.Owners, nil)
-					ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-						ui.TextInput(c, &s.repo).Label(a.T("nav.repos")).Placeholder("owner/repo").Grow(1)
-						if ui.Button(c, a.T("repo.add")).Disabled(!store.ValidRepoName(s.repo)).Clicked() {
-							name := strings.TrimSpace(s.repo)
-							indexes := store.RepoIndices(*cfg, name)
-							if len(indexes) == 0 {
-								cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: name})
-								indexes = []int{len(cfg.Repos) - 1}
-							}
-							if len(indexes) == 1 {
-								cfg.Repos[indexes[0]].SetWatchMode(store.RepoWatchInclude)
-								s.repo = ""
-							} else {
-								a.toast(a.T("repo.duplicate"))
-							}
-						}
-					})
-					for _, r := range cfg.Repos {
-						if r.EffectiveWatchMode() == store.RepoWatchInclude {
-							muted(c, r.Name)
-						}
-					}
+					a.modelField(c, "setup-model", a.T("set.defaultModel"), &cfg.Model, "")
+					a.poolsView(c)
 				}
 			})
 		}
+		muted(c, a.T("setup.nextHint")).FillWidth().Margin(sp2, 0, 0, 0)
 		if done && ui.PrimaryButton(c, a.T("setup.enter")).Clicked() {
 			a.finishSetup()
 		}
@@ -171,7 +144,7 @@ func (a *App) setupReminder() alert {
 		return alert{}
 	}
 	steps := a.setupSteps()
-	for j, k := range []string{"github", "models", "scope"} {
+	for j, k := range []string{"github", "models"} {
 		if !steps[j] {
 			return alert{tone: toneWarning, text: a.T("setup." + k), action: a.T("set.setup"), run: func() { a.setup.force = true }}
 		}
@@ -183,11 +156,11 @@ func init() {
 	register(map[string]msg{
 		"setup.welcome":  {"开始使用 Margo", "Set up Margo", "Margo の初期設定"},
 		"setup.github":   {"连接 GitHub 账号", "Connect GitHub", "GitHub に接続"},
-		"setup.models":   {"配置供应商和默认模型", "Set up a provider and default model", "プロバイダーと既定モデルを設定"},
-		"setup.scope":    {"选择监控范围", "Choose repositories to monitor", "監視対象を選択"},
+		"setup.models":   {"配置网关与默认模型", "Set up provider & default model", "プロバイダーと既定モデルを設定"},
+		"setup.nextHint": {"完成后，你可以在「助手」页里直接通过聊天设置监控仓库、审查规则和额度。", "Once connected, use the Assistant page to configure monitored repositories, review rules, and quotas via chat.", "接続後は「アシスタント」ページから会話で監視リポジトリ・ルール・上限を設定できます。"},
 		"setup.later":    {"稍后设置", "Set up later", "後で設定"},
 		"setup.skip":     {"跳过", "Skip", "スキップ"},
 		"setup.continue": {"继续设置", "Continue setup", "設定を続ける"},
-		"setup.enter":    {"进入 PR 列表", "Open pull requests", "PR 一覧へ"},
+		"setup.enter":    {"进入 Margo 助手", "Open Margo Assistant", "Margo アシスタントへ"},
 	})
 }

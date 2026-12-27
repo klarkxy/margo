@@ -1,0 +1,89 @@
+package tray
+
+import (
+	"testing"
+
+	"github.com/klarkxy/margo/internal/assistant"
+)
+
+func TestAssistantSendConfirmAndClear(t *testing.T) {
+	f := sampleClient()
+	a, tt := newWindow(f)
+	defer a.stopAssistantStream()
+
+	click(t, tt, a.T("nav.assistant"))
+	if !tt.HasText(a.T("asst.welcomeTitle")) || !tt.HasText(a.T("asst.prompt1")) {
+		t.Fatalf("assistant empty state missing: %q", tt.Texts())
+	}
+
+	// Send via prompt suggestion.
+	click(t, tt, a.T("asst.prompt1"))
+	framesUntil(t, tt, func() bool { return !a.isBusy("assistant.send") && len(a.assistant.snap.Messages) == 2 })
+	if !f.called("assistant send "+a.T("asst.prompt1")) || !tt.HasText("Received: "+a.T("asst.prompt1")) {
+		t.Fatalf("message did not render: %q", tt.Texts())
+	}
+
+	// Populate a pending confirmation card and approve it.
+	populateSampleAssistantChat(a)
+	f.mu.Lock()
+	f.assistant = a.assistant.snap
+	f.mu.Unlock()
+	tt.Frame()
+	if !tt.HasText(a.T("asst.confirmAction")) || !tt.HasText("concurrency") {
+		t.Fatalf("missing diff or confirmation card: %q", tt.Texts())
+	}
+	click(t, tt, a.T("asst.confirmAction"))
+	framesUntil(t, tt, func() bool { return !a.isBusy("assistant.confirm") })
+	if !f.called("assistant approve cfm-1") {
+		t.Fatalf("confirmation did not reach service: %v", f.calls)
+	}
+
+	// Clear chat via confirmation dialog.
+	click(t, tt, a.T("asst.clear"))
+	if !a.assistant.clearConfirm {
+		t.Fatal("clear did not open confirmation dialog")
+	}
+	// Confirm clear using modal button.
+	a.assistant.clearConfirm = false
+	a.clearAssistant()
+	framesUntil(t, tt, func() bool { return !a.isBusy("assistant.clear") && len(a.assistant.snap.Messages) == 0 })
+	if !f.called("assistant clear") {
+		t.Fatal("clear did not reach service")
+	}
+}
+
+func TestAssistantUnsupportedServiceShowsNotice(t *testing.T) {
+	f := sampleClient()
+	f.status.Assistant = false
+	a, tt := newWindow(f)
+	defer a.stopAssistantStream()
+
+	click(t, tt, a.T("nav.assistant"))
+	if !tt.HasText(a.T("asst.unsupported")) {
+		t.Fatalf("missing unsupported notice: %q", tt.Texts())
+	}
+}
+
+func TestAssistantMarkdownRendering(t *testing.T) {
+	f := sampleClient()
+	f.assistant = assistant.Snapshot{
+		SessionID: "s1",
+		Messages: []assistant.Message{
+			{
+				ID:   "m1",
+				Role: "assistant",
+				Blocks: []assistant.Block{{
+					Kind: assistant.BlockText,
+					Text: "## Summary\n\nUpdated `concurrency` to **2**.\n\n- First item\n- Second item\n\n```json\n{\"concurrency\": 2}\n```\n\n> Ready to review.\n",
+				}},
+			},
+		},
+	}
+	a, tt := newWindow(f)
+	defer a.stopAssistantStream()
+	a.navigate(PageAssistant)
+	framesUntil(t, tt, func() bool { return len(a.assistant.snap.Messages) == 1 })
+	if !tt.HasText("Summary") || !tt.HasText("First item") || !tt.HasText(a.T("asst.copy")) {
+		t.Fatalf("markdown blocks missing: %q", tt.Texts())
+	}
+}

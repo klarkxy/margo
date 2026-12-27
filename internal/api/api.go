@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/margo/internal/assistant"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
@@ -74,6 +75,8 @@ type Backend struct {
 	Sampler         *perf.Sampler
 	Pool            *review.WorkerPool
 	Live            *review.LiveTracker
+	StateDir        string
+	AssistantStream assistant.StreamFunc
 }
 
 type Handler struct {
@@ -97,6 +100,7 @@ type Handler struct {
 	sampler         *perf.Sampler
 	pool            *review.WorkerPool
 	live            *review.LiveTracker
+	assistant       *assistant.Service
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -174,10 +178,12 @@ func (d draftResponse) toDraft() store.Draft {
 func errorStatus(err error) int {
 	var pendingPublish *store.PublishPendingError
 	switch {
-	case errors.Is(err, engine.ErrBatchInvalid), errors.Is(err, runner.ErrUsage), errors.Is(err, store.ErrInvalidDraftID), errors.Is(err, store.ErrInvalidConfig), errors.Is(err, llm.ErrMissingAPIKey):
+	case errors.Is(err, engine.ErrBatchInvalid), errors.Is(err, runner.ErrUsage), errors.Is(err, store.ErrInvalidDraftID), errors.Is(err, store.ErrInvalidConfig), errors.Is(err, llm.ErrMissingAPIKey), errors.Is(err, assistant.ErrEmptyMessage):
 		return 400
-	case errors.Is(err, engine.ErrBatchNotFound), errors.Is(err, store.ErrDraftNotFound), errors.Is(err, errNotFound):
+	case errors.Is(err, engine.ErrBatchNotFound), errors.Is(err, store.ErrDraftNotFound), errors.Is(err, errNotFound), errors.Is(err, assistant.ErrConfirmNotFound):
 		return 404
+	case errors.Is(err, assistant.ErrBusy):
+		return 409
 	case errors.Is(err, engine.ErrBatchConflict), errors.Is(err, runner.ErrRefused),
 		errors.Is(err, store.ErrDraftBusy),
 		errors.Is(err, store.ErrDraftNotOpen),
@@ -407,6 +413,7 @@ func NewServer(b Backend) *Handler {
 	h.registerBatchRetry()
 	h.registerGitHubAuth(configFile)
 	h.registerLive()
+	h.registerAssistant(configFile, b.StateDir, b.AssistantStream)
 	statusHandler := func(w http.ResponseWriter, r *http.Request) {
 		snap := eng.Snapshot()
 		language, settings, access := snap.WatchStatus()
@@ -432,6 +439,7 @@ func NewServer(b Backend) *Handler {
 		status := Status{
 			HandoffID:        h.handoff.id,
 			Workbench:        true,
+			Assistant:        true,
 			TargetedActions:  true,
 			InventoryVersion: snap.Watch.InventoryVersion,
 			SnapshotVersion:  snap.Version,
@@ -1417,7 +1425,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// may stay open across the switch; it reads from the tracker alone.
 		read := r.Method == http.MethodGet || r.Method == http.MethodHead
 		_, pattern := h.mux.Handler(r)
-		if pattern != "GET /api/live/workers/{id}/stream" {
+		if pattern != "GET /api/live/workers/{id}/stream" && pattern != assistantStreamPattern {
 			h.handoff.writes.RLock()
 			defer h.handoff.writes.RUnlock()
 		}

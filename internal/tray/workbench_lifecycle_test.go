@@ -13,7 +13,6 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/state"
-	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestModelPoolAndProviderActions(t *testing.T) {
@@ -93,30 +92,19 @@ func TestDraftExclusionsSurviveNavigation(t *testing.T) {
 	}
 }
 
-func TestTypedSettingsAndDeferredSave(t *testing.T) {
+func TestPoolAndDefaultModelDeferredSave(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(f)
-	a.jumpSettings("schedule")
+	a.jumpSettings("models")
 	tt.Frame()
 	tt.Frame()
-	a.settings.search = a.T("set.retries")
+	a.cfg.work.Model = "deepseek/deepseek-chat"
 	tt.Frame()
-	if !tt.HasText(a.T("set.retries")) {
-		t.Fatal("missing retry field")
-	}
-	// The first matching text is the field label. Focus its editor to the right.
-	r, ok := tt.Find(a.T("set.retries"))
-	if !ok {
-		t.Fatal("missing field")
-	}
-	tt.ClickAt(r.X+220, r.Y+r.H/2)
-	tt.Type("0")
-	tt.Frame()
-	if a.cfg.work.Watch.MaxRetries == nil || *a.cfg.work.Watch.MaxRetries != 0 || !a.cfg.dirty() {
-		t.Fatalf("explicit zero not retained %q", tt.Texts())
+	if !a.cfg.dirty() {
+		t.Fatal("expected dirty draft after changing default model")
 	}
 	if f.called("save config") {
-		t.Fatal("typing saved configuration")
+		t.Fatal("editing saved configuration immediately")
 	}
 	click(t, tt, a.T("common.save"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("config.save") })
@@ -163,27 +151,16 @@ func TestApprovalInvalidatedByScopeChange(t *testing.T) {
 	}
 }
 
-func TestScopeProjectionAndRemovingLastLocalOverride(t *testing.T) {
+func TestScopeProjectionFollowsSavedConfig(t *testing.T) {
 	f := sampleClient()
 	f.inventory.Repos = append(f.inventory.Repos, engine.WatchRepo{Name: "klarkxy/fork", Sources: []string{"owner"}, Flags: []string{"fork"}})
 	a := newTestApp(f)
 	a.drain()
 	_, before := a.repoRows()
-	a.cfg.work.Watch.IncludeForks = true
+	a.cfg.base.Watch.IncludeForks = true
 	_, after := a.repoRows()
 	if before[repoFilterWatched]+1 != after[repoFilterWatched] {
 		t.Fatalf("scope did not update %v -> %v", before, after)
-	}
-	a.cfg.work.Watch.IncludeForks = false
-	row := store.RepoConfig{Name: "klarkxy/doro", MaxLines: 42}
-	a.storeRepo(row)
-	if store.FindRepo(a.cfg.work, row.Name) == nil {
-		t.Fatal("no override")
-	}
-	row.MaxLines = 0
-	a.storeRepo(row)
-	if a.cfg.dirty() {
-		t.Fatal("reset left a shadow repository")
 	}
 }
 
@@ -221,24 +198,19 @@ func TestOlderServiceAndUnknownNotificationTarget(t *testing.T) {
 	}
 }
 
-func TestSettingsDirectionLimitsFollowService(t *testing.T) {
+func TestQuotaAlertOpensAssistantWithPrefill(t *testing.T) {
 	f := sampleClient()
-	f.status.DirectionLimits = map[string]api.DirectionRange{"light": {Min: 2, Max: 5}, "heavy": {Min: 4, Max: 9}}
+	f.status.Alerts = []api.Alert{{Code: "dayQuota"}}
 	a, tt := newWindow(f)
-	a.navigate(PageSettings)
-	tt.Frame()
-	if !tt.HasText("2 – 5") {
-		t.Fatal("missing service default")
+	defer a.stopAssistantStream()
+	alerts := a.collectAlerts()
+	if len(alerts) != 1 || alerts[0].text != a.T("alert.dayQuota") {
+		t.Fatalf("alerts = %+v", alerts)
 	}
-	a.cfg.work.Intensity = "heavy"
+	alerts[0].run()
 	tt.Frame()
-	if !tt.HasText("4 – 9") || tt.HasText("2 – 5") {
-		t.Fatal("unsaved intensity used the wrong limits")
-	}
-	a.cfg.work.Intensity = "medium"
-	tt.Frame()
-	if !tt.HasText(a.T("set.automatic")) {
-		t.Fatal("no fallback for older service")
+	if a.page != string(PageAssistant) || a.assistant.input != a.T("asst.prefillLimits") {
+		t.Fatalf("quota alert did not open assistant with prefill: page=%s input=%q", a.page, a.assistant.input)
 	}
 }
 

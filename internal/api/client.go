@@ -52,6 +52,7 @@ type Status struct {
 	HandoffID        string                    `json:"handoff_id,omitempty"`
 	DirectionLimits  map[string]DirectionRange `json:"direction_limits,omitempty"`
 	Workbench        bool                      `json:"workbench,omitempty"`
+	Assistant        bool                      `json:"assistant,omitempty"`
 	Alerts           []Alert                   `json:"alerts,omitempty"`
 	InventoryVersion string                    `json:"inventory_version,omitempty"`
 	SnapshotVersion  uint64                    `json:"snapshot_version,omitempty"`

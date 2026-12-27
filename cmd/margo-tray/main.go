@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/assistant"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
@@ -424,6 +425,55 @@ func (h *clientHolder) ProbeProvider(ctx context.Context, name, model string) ([
 		return nil, "", e
 	}
 	return c.ProbeProvider(ctx, name, model)
+}
+func (h *clientHolder) Assistant(ctx context.Context) (assistant.Snapshot, error) {
+	c, e := h.get()
+	if e != nil {
+		return assistant.Snapshot{}, e
+	}
+	return c.Assistant(ctx)
+}
+func (h *clientHolder) StreamAssistant(ctx context.Context, onEvent func(assistant.StreamEvent)) error {
+	c, e := h.get()
+	if e != nil {
+		return e
+	}
+	return c.StreamAssistant(ctx, onEvent)
+}
+func (h *clientHolder) SendAssistantMessage(ctx context.Context, text, model string) (assistant.Snapshot, error) {
+	c, e := h.get()
+	if e != nil {
+		return assistant.Snapshot{}, e
+	}
+	return c.SendAssistantMessage(ctx, text, model)
+}
+func (h *clientHolder) ConfirmAssistantAction(ctx context.Context, id string, approved bool) (assistant.Snapshot, error) {
+	c, e := h.get()
+	if e != nil {
+		return assistant.Snapshot{}, e
+	}
+	return c.ConfirmAssistantAction(ctx, id, approved)
+}
+func (h *clientHolder) StopAssistant(ctx context.Context) (assistant.Snapshot, error) {
+	c, e := h.get()
+	if e != nil {
+		return assistant.Snapshot{}, e
+	}
+	return c.StopAssistant(ctx)
+}
+func (h *clientHolder) ClearAssistant(ctx context.Context) (assistant.Snapshot, error) {
+	c, e := h.get()
+	if e != nil {
+		return assistant.Snapshot{}, e
+	}
+	return c.ClearAssistant(ctx)
+}
+func (h *clientHolder) SetAssistantModel(ctx context.Context, model string) (assistant.Snapshot, error) {
+	c, e := h.get()
+	if e != nil {
+		return assistant.Snapshot{}, e
+	}
+	return c.SetAssistantModel(ctx, model)
 }
 
 func discoverOrStart(ctx context.Context) (*api.Client, bool, error) {

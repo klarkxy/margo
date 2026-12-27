@@ -17,6 +17,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/assistant"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
@@ -74,6 +75,13 @@ type Client interface {
 	DeleteProviderKey(ctx context.Context, name string) (api.ProviderStatus, error)
 	ProviderModels(ctx context.Context, name string, refresh bool) ([]llm.ProviderModel, error)
 	ProbeProvider(ctx context.Context, name, model string) ([]store.DoctorResult, string, error)
+	Assistant(ctx context.Context) (assistant.Snapshot, error)
+	StreamAssistant(ctx context.Context, onEvent func(assistant.StreamEvent)) error
+	SendAssistantMessage(ctx context.Context, text, model string) (assistant.Snapshot, error)
+	ConfirmAssistantAction(ctx context.Context, id string, approved bool) (assistant.Snapshot, error)
+	StopAssistant(ctx context.Context) (assistant.Snapshot, error)
+	ClearAssistant(ctx context.Context) (assistant.Snapshot, error)
+	SetAssistantModel(ctx context.Context, model string) (assistant.Snapshot, error)
 }
 
 var _ Client = (*api.Client)(nil)
@@ -82,11 +90,12 @@ var _ Client = (*api.Client)(nil)
 type Page string
 
 const (
-	PagePRs      Page = "/prs"
-	PageHistory  Page = "/history"
-	PageRepos    Page = "/repos"
-	PageUsage    Page = "/usage"
-	PageSettings Page = "/settings"
+	PagePRs       Page = "/prs"
+	PageAssistant Page = "/assistant"
+	PageHistory   Page = "/history"
+	PageRepos     Page = "/repos"
+	PageUsage     Page = "/usage"
+	PageSettings  Page = "/settings"
 )
 
 const actionTimeout = 30 * time.Second
@@ -124,18 +133,19 @@ type App struct {
 	targetEpoch uint64
 	frameHints  fetchHints
 
-	snap     *Snapshot
-	page     string
-	theme    int // 0 system, 1 light, 2 dark
-	busy     map[string]bool
-	toasts   []string
-	prs      prsPage
-	repos    reposPage
-	usage    usagePage
-	settings settingsPage
-	models   modelsState
-	setup    setupPage
-	cfg      configDraft
+	snap      *Snapshot
+	page      string
+	theme     int // 0 system, 1 light, 2 dark
+	busy      map[string]bool
+	toasts    []string
+	prs       prsPage
+	assistant assistantPage
+	repos     reposPage
+	usage     usagePage
+	settings  settingsPage
+	models    modelsState
+	setup     setupPage
+	cfg       configDraft
 
 	dismissedBatches batchDismissals
 	resumeBatches    engine.BatchIndex

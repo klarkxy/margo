@@ -209,35 +209,24 @@ func TestManualReviewAndBatchPreview(t *testing.T) {
 	}
 }
 
-func TestRepositoryAndRuleInteraction(t *testing.T) {
+func TestRepositoryReadOnlyAndAssistantHandoff(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(f)
+	defer a.stopAssistantStream()
 	click(t, tt, a.T("nav.repos"))
 	click(t, tt, "Fei-Craft/DS-Bot")
-	if !tt.HasText(a.T("repo.mode")) {
-		t.Fatalf("no editor: %q", tt.Texts())
+	if !tt.HasText(a.T("repo.mode")) || !tt.HasText(a.T("repo.adjustOne")) {
+		t.Fatalf("missing read-only repo detail: %q", tt.Texts())
 	}
 	if a.cfg.dirty() {
 		t.Fatal("opening a repository changed the draft")
 	}
-	click(t, tt, a.T("common.close"))
-	click(t, tt, a.T("repo.rules"))
-	click(t, tt, a.T("rule.add"))
-	if !a.repos.rule.edit {
-		t.Fatal("no rule editor")
-	}
-	a.repos.rule.draft.Name = "review changes"
-	tt.Frame()
-	click(t, tt, a.T("common.done"))
-	if len(a.cfg.work.Routes) != 2 || !a.cfg.dirty() {
-		t.Fatal("rule not in draft")
-	}
-	click(t, tt, a.T("common.discard"))
-	if a.cfg.dirty() || len(a.cfg.work.Routes) != 1 {
-		t.Fatal("discard did not clear rule draft")
+	click(t, tt, a.T("repo.adjustOne"))
+	if a.page != string(PageAssistant) || !strings.Contains(a.assistant.input, "Fei-Craft/DS-Bot") {
+		t.Fatalf("adjust button did not hand off to assistant: page=%s input=%q", a.page, a.assistant.input)
 	}
 	if f.called("save config") {
-		t.Fatal("editor made unexpected service write")
+		t.Fatal("read-only repository view made unexpected service write")
 	}
 }
 
@@ -259,16 +248,20 @@ func TestUsageDrillDownAndWindowChange(t *testing.T) {
 	}
 }
 
-func TestSettingsSearchAndLocalTheme(t *testing.T) {
+func TestMinimalSettingsAndLocalTheme(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(f)
+	defer a.stopAssistantStream()
 	click(t, tt, a.T("nav.settings"))
-	click(t, tt, a.T("set.search"))
-	tt.Type(a.T("set.theme"))
-	tt.Frame()
-	if tt.HasText(a.T("field.intensity")) || !tt.HasText(a.T("set.dark")) {
-		t.Fatalf("settings search %q", tt.Texts())
+	if !tt.HasText(a.T("set.models")) || !tt.HasText(a.T("set.github")) || !tt.HasText(a.T("set.dark")) {
+		t.Fatalf("minimal settings missing core sections: %q", tt.Texts())
 	}
+	if tt.HasText(a.T("field.plan")) || tt.HasText(a.T("field.timeout")) || tt.HasText(a.T("field.globs")) {
+		t.Fatalf("hidden review knobs still rendered in settings: %q", tt.Texts())
+	}
+	a.jumpSettings("about")
+	tt.Frame()
+	tt.Frame()
 	click(t, tt, a.T("set.dark"))
 	if a.theme != 2 || a.cfg.dirty() || f.called("save config") {
 		t.Fatal("theme did not remain local")
@@ -396,7 +389,7 @@ func TestNoServiceWritesDuringNavigation(t *testing.T) {
 		for _, dark := range []bool{true, false} {
 			tt.SetDark(dark)
 			tt.SetSize(800, 560)
-			for _, page := range []Page{PagePRs, PageRepos, PageUsage, PageSettings} {
+			for _, page := range []Page{PagePRs, PageAssistant, PageRepos, PageUsage, PageSettings} {
 				a.navigate(page)
 				tt.Frame()
 				if a.cfg.dirty() {
@@ -408,6 +401,7 @@ func TestNoServiceWritesDuringNavigation(t *testing.T) {
 			}
 		}
 	}
+	a.stopAssistantStream()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.calls) != 0 {

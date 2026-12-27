@@ -9,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/assistant"
 )
 
 func navWidth(c *ui.Context) float32 {
@@ -26,6 +27,7 @@ func navWidth(c *ui.Context) float32 {
 func (a *App) shell(c *ui.Context) {
 	p := pal(c)
 	a.frameHints = fetchHints{}
+	a.ensureAssistantStream()
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
 		ui.Column(c).Width(navWidth(c)).Shrink(0).FillHeight().Background(p.Sidebar).
 			BorderWidth(0, 1, 0, 0).BorderColor(p.Divider).Children(func() {
@@ -41,6 +43,8 @@ func (a *App) shell(c *ui.Context) {
 					return
 				}
 				switch Page(a.page) {
+				case PageAssistant:
+					a.assistantView(c)
 				case PageHistory:
 					a.historyView(c)
 				case PageRepos:
@@ -72,7 +76,9 @@ func (a *App) brand(c *ui.Context) {
 func (a *App) navigation(c *ui.Context) {
 	queue := a.snap.queueStats()
 	page := a.page
-	if page == string(PagePRs) && a.prs.scope != "" {
+	if a.setupNeeded() {
+		page = ""
+	} else if page == string(PagePRs) && a.prs.scope != "" {
 		page = string(a.prs.scope)
 	}
 	nav := ui.Sidebar(c, &page, func() {
@@ -81,6 +87,11 @@ func (a *App) navigation(c *ui.Context) {
 				ui.Badge(c, "—")
 			} else if queue.attention > 0 {
 				ui.Badge(c, fmt.Sprint(queue.attention))
+			}
+		})
+		ui.SidebarItem(c, string(PageAssistant), assistantIcon, a.T("nav.assistant")).Children(func() {
+			if a.assistantHasPendingConfirm() {
+				ui.Badge(c, "!")
 			}
 		})
 		ui.SidebarItem(c, string(PageHistory), historyIcon, a.T("nav.history"))
@@ -386,7 +397,7 @@ func (a *App) leaveSetup() {
 func (a *App) jumpRepos(filter int) {
 	a.leaveSetup()
 	a.navigate(PageRepos)
-	a.repos.tab, a.repos.filter = 0, filter
+	a.repos.filter = filter
 	a.repos.selected, a.repos.query = "", ""
 }
 
@@ -396,7 +407,18 @@ func (a *App) jumpSettings(id string) {
 	a.settings.jump = id
 }
 func (a *App) jumpLimits() {
-	a.jumpSettings("limits")
+	a.openAssistant(a.T("asst.prefillLimits"))
+}
+
+func (a *App) assistantHasPendingConfirm() bool {
+	for _, msg := range a.assistant.snap.Messages {
+		for _, blk := range msg.Blocks {
+			if blk.Tool != nil && blk.Tool.Status == assistant.ToolStatusPendingConfirm {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func init() {

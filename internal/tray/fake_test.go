@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/assistant"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
@@ -40,6 +41,7 @@ type fakeClient struct {
 	perfSnap  perf.Snapshot
 	live      api.LiveSnapshot
 	preview   api.WatchPreview
+	assistant assistant.Snapshot
 
 	saveErr error
 	calls   []string
@@ -339,6 +341,87 @@ func (f *fakeClient) ProbeProvider(_ context.Context, name, model string) ([]sto
 	return nil, model, nil
 }
 
+func (f *fakeClient) Assistant(context.Context) (assistant.Snapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.assistant, nil
+}
+
+func (f *fakeClient) StreamAssistant(ctx context.Context, onEvent func(assistant.StreamEvent)) error {
+	f.mu.Lock()
+	snap := f.assistant
+	f.mu.Unlock()
+	if onEvent != nil {
+		onEvent(assistant.StreamEvent{Op: "snapshot", Snapshot: &snap})
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (f *fakeClient) SendAssistantMessage(_ context.Context, text, model string) (assistant.Snapshot, error) {
+	f.record("assistant send " + text)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if model != "" {
+		f.assistant.Model = model
+	}
+	now := time.Now()
+	f.assistant.Messages = append(f.assistant.Messages,
+		assistant.Message{ID: fmt.Sprintf("u-%d", len(f.assistant.Messages)), Role: "user", CreatedAt: now, Blocks: []assistant.Block{{Kind: assistant.BlockText, Text: text}}},
+		assistant.Message{ID: fmt.Sprintf("a-%d", len(f.assistant.Messages)+1), Role: "assistant", CreatedAt: now, Model: "@daily", Blocks: []assistant.Block{{Kind: assistant.BlockText, Text: "Received: " + text}}},
+	)
+	return f.assistant, nil
+}
+
+func (f *fakeClient) ConfirmAssistantAction(_ context.Context, id string, approved bool) (assistant.Snapshot, error) {
+	stateLabel := "reject"
+	if approved {
+		stateLabel = "approve"
+	}
+	f.record("assistant " + stateLabel + " " + id)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.assistant.Messages {
+		for j := range f.assistant.Messages[i].Blocks {
+			tb := f.assistant.Messages[i].Blocks[j].Tool
+			if tb != nil && tb.Confirm != nil && tb.Confirm.ID == id {
+				if approved {
+					tb.Status = assistant.ToolStatusDone
+					tb.Confirm.Resolved = "approved"
+				} else {
+					tb.Status = assistant.ToolStatusRejected
+					tb.Confirm.Resolved = "rejected"
+				}
+			}
+		}
+	}
+	return f.assistant, nil
+}
+
+func (f *fakeClient) StopAssistant(context.Context) (assistant.Snapshot, error) {
+	f.record("assistant stop")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.assistant.Running = false
+	return f.assistant, nil
+}
+
+func (f *fakeClient) ClearAssistant(context.Context) (assistant.Snapshot, error) {
+	f.record("assistant clear")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.assistant.Messages = nil
+	return f.assistant, nil
+}
+
+func (f *fakeClient) SetAssistantModel(_ context.Context, model string) (assistant.Snapshot, error) {
+	f.record("assistant model " + model)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.assistant.Model = model
+	return f.assistant, nil
+}
+
 // Sample data --------------------------------------------------------------
 
 func mustKey(s string) state.PRKey {
@@ -361,7 +444,7 @@ func sampleClient() *fakeClient {
 	}
 	poll := ago(40 * time.Second)
 	f.status = api.Status{
-		Workbench: true, TargetedActions: true,
+		Workbench: true, Assistant: true, TargetedActions: true,
 		Version: "v0.9.0", APIVersion: 3, Language: "zh-CN", Readiness: api.DaemonReady,
 		InventoryVersion: "inv-1", Concurrency: 10, Running: 2,
 		Health: &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &poll},

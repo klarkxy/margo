@@ -206,12 +206,8 @@ func (a *App) resetAccountUI(login string) {
 	p := &a.repos
 	p.selected, p.query, p.table = "", "", sortedTable{}
 	p.clearInvite()
-	p.adding, p.discovery, p.name = false, false, ""
-	p.rule.preview, p.rule.showPreview = api.WatchPreview{}, false
-	p.rule.result, p.rule.resultConfig, p.rule.errorText = nil, nil, ""
 	a.cfg.confirm = nil
 	a.settings.github = accountForm{}
-	a.setup.repo = ""
 }
 
 // Apply an explicit result immediately, and invalidate reads already in
