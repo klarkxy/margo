@@ -43,10 +43,13 @@ func savedReviewOwnerFixture(t *testing.T, db testLedger, publisher int64) store
 }
 
 func TestSavedReviewOwnerVerification(t *testing.T) {
-	for _, mode := range []string{"legacy", "renamed", "foreign", "missing", "wrong review", "wrong head", "part", "pending", "wrong marker", "no author", "app", "foreign app", "unavailable", "rate limited", "wrong account no effects"} {
+	for _, mode := range []string{"legacy", "renamed", "foreign", "missing", "wrong review", "wrong head", "part", "pending", "wrong marker", "no author", "missing numeric identity", "app", "foreign app", "unavailable", "rate limited", "wrong account no effects"} {
 		t.Run(mode, func(t *testing.T) {
 			db := openPostTestDB(t)
 			var publisher int64
+			if mode == "missing numeric identity" {
+				publisher = 11
+			}
 			if mode == "wrong account no effects" {
 				publisher = 22
 			}
@@ -56,6 +59,8 @@ func TestSavedReviewOwnerVerification(t *testing.T) {
 				switch r.Method + " " + r.URL.Path {
 				case "GET /user":
 					switch mode {
+					case "missing numeric identity":
+						fmt.Fprint(w, `{"login":"Alice"}`)
 					case "app", "foreign app":
 						http.Error(w, "installation", http.StatusForbidden)
 					case "rate limited":
@@ -70,7 +75,7 @@ func TestSavedReviewOwnerVerification(t *testing.T) {
 					review := gh.PullReview{ID: 123, NodeID: "review123", Body: publishMarker(d.PublishIntent.ID), CommitID: d.HeadSHA,
 						State: "COMMENTED", SubmittedAt: d.Posted.PostedAt, User: gh.Identity{Login: "alice", ID: 11}}
 					switch mode {
-					case "legacy":
+					case "legacy", "missing numeric identity":
 						review.User.ID = 0
 					case "renamed":
 						review.User.Login = "old-login"

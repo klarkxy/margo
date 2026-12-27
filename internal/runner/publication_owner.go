@@ -71,7 +71,10 @@ func verifySavedReview(ctx context.Context, client *gh.Client, draft store.Draft
 		return rec, fmt.Errorf("could not verify the original publishing account: %w", err)
 	}
 	primary := found.primary
-	if primary.ID != rec.ReviewID || rec.PublisherID > 0 && primary.User.ID > 0 && primary.User.ID != rec.PublisherID {
+	// A recorded numeric author must not degrade to a login-only match.
+	// Installations instead prove authorship on the exact submitted review.
+	unverified := rec.PublisherID > 0 && !viewer.installation && viewer.id == 0 && primary.User.ID == 0
+	if unverified || primary.ID != rec.ReviewID || rec.PublisherID > 0 && primary.User.ID > 0 && primary.User.ID != rec.PublisherID {
 		return rec, errors.New("could not verify the original publishing account for the saved review")
 	}
 	rec.PublishID = draft.PublishIntent.ID
