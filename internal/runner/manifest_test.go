@@ -141,7 +141,8 @@ func TestPreparePRReviewPersistsDraftCoverageWithoutSensitivePaths(t *testing.T)
 			oldExecuteReview := executeReview
 			executeReview = func(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
 				return review.Result{
-					Model: "fake",
+					Model:      "fake",
+					Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "Planner summary."},
 					Coverage: &store.CoverageSummary{
 						Status:          store.CoveragePartial,
 						Mode:            "groups",
@@ -179,6 +180,11 @@ func TestPreparePRReviewPersistsDraftCoverageWithoutSensitivePaths(t *testing.T)
 			loaded, err := db.LoadDraft(prRes.Draft.ID)
 			if err != nil {
 				t.Fatalf("LoadDraft: %v", err)
+			}
+			for _, a := range []*finding.Assessment{prRes.Review.Assessment, prRes.Draft.Assessment, loaded.Assessment} {
+				if a == nil || a.Verdict != finding.AssessmentNeedsDecision || a.Summary != "Planner summary." {
+					t.Fatalf("approval escaped into PR result or persisted draft: %+v", a)
+				}
 			}
 			if loaded.Coverage == nil || loaded.Coverage.Status != store.CoveragePartial || len(loaded.Coverage.UnreviewedFiles) != 1 || loaded.Coverage.UnreviewedFiles[0] != "a.go" {
 				t.Fatalf("loaded draft coverage = %+v", loaded.Coverage)

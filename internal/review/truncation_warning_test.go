@@ -124,6 +124,8 @@ func TestBudgetLimitGraceRoundEmitsTruncationWarning(t *testing.T) {
 }
 
 func TestCleanReviewEmitsNoTruncationWarnings(t *testing.T) {
+	input := truncationTestInput(t)
+	input.Diff.Files = append(input.Diff.Files, &diff.File{Path: "generated.go", ExcludedReason: diff.ExclusionGenerated})
 	streamer := &sequenceStreamer{responses: [][]llm.Event{
 		{
 			{Kind: llm.EventTextDelta, Text: "Survey summary."},
@@ -142,7 +144,7 @@ func TestCleanReviewEmitsNoTruncationWarnings(t *testing.T) {
 		},
 	}}
 	res, err := Run(context.Background(), Options{
-		Input:         truncationTestInput(t),
+		Input:         input,
 		Client:        streamer,
 		Model:         "fake",
 		Plan:          "groups",
@@ -154,6 +156,10 @@ func TestCleanReviewEmitsNoTruncationWarnings(t *testing.T) {
 	}
 	if len(res.Warnings) != 0 {
 		t.Fatalf("expected no warnings on clean review, got %#v", res.Warnings)
+	}
+	if res.Coverage == nil || res.Coverage.Status != store.CoverageComplete || len(res.Excluded) != 1 ||
+		res.Assessment == nil || res.Assessment.Verdict != finding.AssessmentApproved {
+		t.Fatalf("legitimate exclusion changed the assessment: coverage=%+v assessment=%+v", res.Coverage, res.Assessment)
 	}
 }
 
@@ -620,8 +626,12 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		t.Fatalf("expected both clean and recovered findings, got %+v", recovered.Findings)
 	}
 
-	// Verify that when EVERY direction truncates on the final attempt (0 surviving directions),
-	// Run returns an error instead of producing a bogus 0-finding approved draft.
+	if res.Assessment == nil || res.Assessment.Verdict != finding.AssessmentNeedsDecision ||
+		recovered.Assessment == nil || recovered.Assessment.Verdict != finding.AssessmentApproved {
+		t.Fatalf("partial=%+v recovered=%+v", res.Assessment, recovered.Assessment)
+	}
+
+	// A valid final answer after hard wrap-up still returns a local result.
 	allTruncClient := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
 		hasToolResult := false
 		isPlanner := false
@@ -686,7 +696,10 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 	if allTruncRes.Coverage == nil || allTruncRes.Coverage.Status != store.CoverageFailed {
 		t.Fatalf("all-truncated coverage = %+v, want CoverageFailed", allTruncRes.Coverage)
 	}
-	if got := sink.Verdict(store.Draft{Coverage: allTruncRes.Coverage, Findings: allTruncRes.Findings}, nil); got != sink.VerdictNeedsDecision {
+	if allTruncRes.Assessment == nil || allTruncRes.Assessment.Verdict != finding.AssessmentNeedsDecision {
+		t.Fatalf("all-truncated assessment = %+v", allTruncRes.Assessment)
+	}
+	if got := sink.Verdict(store.Draft{Coverage: allTruncRes.Coverage, Findings: allTruncRes.Findings, Assessment: allTruncRes.Assessment}, nil); got != sink.VerdictNeedsDecision {
 		t.Fatalf("all-truncated verdict = %q, want %q", got, sink.VerdictNeedsDecision)
 	}
 

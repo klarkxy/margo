@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"slices"
 	"sort"
+	"strings"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/repopath"
 )
 
@@ -119,6 +121,18 @@ func (c *CoverageSummary) IsIncomplete() bool {
 		return false
 	}
 	return c.Status == CoveragePartial || c.Status == CoverageFailed
+}
+
+// ReportAssessment applies the final coverage to a planner's assessment.
+// Copy only when withholding approval so retries can reuse the original plan.
+// Explicit exclusions outside the selected scope do not imply failed coverage.
+func (c *CoverageSummary) ReportAssessment(a *finding.Assessment) *finding.Assessment {
+	if a == nil || !c.IsIncomplete() || !strings.EqualFold(strings.TrimSpace(a.Verdict), finding.AssessmentApproved) {
+		return a
+	}
+	out := *a
+	out.Verdict = finding.AssessmentNeedsDecision
+	return &out
 }
 
 // HasFailures reports whether the run had failed files, failed directions, or

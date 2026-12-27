@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/klarkxy/margo/internal/finding"
 )
 
 func TestDraftCoverageRoundTripAndIncomplete(t *testing.T) {
@@ -176,6 +178,31 @@ func TestBlocksAutoPost(t *testing.T) {
 	} {
 		if !d.BlocksAutoPost() {
 			t.Fatalf("incomplete draft must remain local: %+v", d)
+		}
+	}
+}
+
+func TestReportAssessmentOnlyWithholdsIncompleteApproval(t *testing.T) {
+	for _, tc := range []struct {
+		coverage   *CoverageSummary
+		from, want string
+	}{
+		{nil, "approved", "approved"},
+		{&CoverageSummary{Status: CoverageComplete}, "approved", "approved"},
+		{&CoverageSummary{Status: CoverageSkipped}, "approved", "approved"},
+		{&CoverageSummary{Status: CoverageFailed}, " APPROVED ", "needs-decision"},
+		{&CoverageSummary{Status: CoveragePartial}, "approved", "needs-decision"},
+		{&CoverageSummary{Status: CoverageFailed}, "needs-decision", "needs-decision"},
+		{&CoverageSummary{Status: CoveragePartial}, "changes-requested", "changes-requested"},
+		{&CoverageSummary{Status: CoverageFailed}, "changes-requested", "changes-requested"},
+		{&CoverageSummary{Status: CoveragePartial}, "", ""},
+	} {
+		a := finding.Assessment{Verdict: tc.from, Summary: "Summary", Direction: "Direction"}
+		want := a
+		want.Verdict = tc.want
+		got := tc.coverage.ReportAssessment(&a)
+		if got == nil || *got != want || a.Verdict != tc.from || tc.coverage.ReportAssessment(nil) != nil {
+			t.Errorf("coverage=%+v input=%+v output=%+v want=%+v", tc.coverage, a, got, want)
 		}
 	}
 }

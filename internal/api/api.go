@@ -136,6 +136,7 @@ type draftResponse struct {
 }
 
 func draftForAPI(draft store.Draft) draftResponse {
+	draft.Assessment = draft.Coverage.ReportAssessment(draft.Assessment)
 	return draftResponse{Draft: draft, Posting: draft.Posting}
 }
 
@@ -157,6 +158,8 @@ func inlineMinSeverityForPreview(draft *store.Draft, cfg func() (store.Config, e
 
 func (d draftResponse) toDraft() store.Draft {
 	draft := d.Draft
+	// Clients may be reading drafts from a service predating this guard.
+	draft.Assessment = draft.Coverage.ReportAssessment(draft.Assessment)
 	draft.Posting = d.Posting
 	return draft
 }

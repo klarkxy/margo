@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestBuildReportMatchingAndDuplicates(t *testing.T) {
@@ -155,5 +157,19 @@ func TestWriteReportsErrorHeader(t *testing.T) {
 	}
 	if strings.Contains(string(mdData), "- error: ") {
 		t.Fatalf("report.md unexpectedly contains error line:\n%s", mdData)
+	}
+}
+
+func TestReportWithIncompleteCoverageCannotApprove(t *testing.T) {
+	for _, status := range []store.CoverageStatus{store.CoverageFailed, store.CoveragePartial} {
+		result := review.Result{
+			Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved},
+			Coverage:   &store.CoverageSummary{Status: status},
+			Agents:     []review.AgentReport{{Kind: "planner", Stats: agent.Stats{Turns: 1}}},
+		}
+		r := buildReport(Case{Name: "case"}, "fake", "", "survey", time.Second, result)
+		if r.Verdict != finding.AssessmentNeedsDecision || r.Coverage != status || r.hasPlannerVerdict() {
+			t.Errorf("coverage=%s verdict=%q", r.Coverage, r.Verdict)
+		}
 	}
 }

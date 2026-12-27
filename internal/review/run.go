@@ -273,9 +273,6 @@ func strictController(input *source.ReviewInput) codefs.StrictController {
 
 func Run(ctx context.Context, opts Options) (Result, error) {
 	result, err := runReview(ctx, opts)
-	if err == nil && !opts.TargetOnly {
-		applyMergeConflictOutcome(&result, opts.Input, opts.Language)
-	}
 	if err == nil && opts.Discussions.Incomplete() {
 		result.Warnings = append(result.Warnings, "Some requirement discussions could not be read; acceptance criteria may be incomplete.")
 	}
@@ -329,7 +326,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 	opts.Plan = normalizePlan(opts.Plan)
 	if opts.Artifacts != nil && opts.Artifacts.Dir != "" {
-		_ = os.Remove(filepath.Join(opts.Artifacts.Dir, "manifest.json"))
+		// A reused directory may contain approval from a previous run.
+		// An early failure or a run without a planner cannot replace it.
+		for _, name := range []string{"manifest.json", "assessment.json"} {
+			_ = os.Remove(filepath.Join(opts.Artifacts.Dir, name))
+		}
 	}
 	snapshotErr := func() error {
 		if sc := strictController(opts.Input); sc != nil {
@@ -389,6 +390,17 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 	}
 	defer artifacts.Close()
+	// Only the finalized manifest knows which directions actually finished.
+	// Return and log the same assessment, including on partial error exits.
+	defer func() {
+		if runErr == nil && !opts.TargetOnly {
+			applyMergeConflictOutcome(&out, opts.Input, opts.Language)
+		}
+		if out.Assessment != nil {
+			out.Assessment = out.Coverage.ReportAssessment(out.Assessment)
+			_ = artifacts.WriteDebugJSON("assessment.json", out.Assessment)
+		}
+	}()
 	opts.ContextWindow = effectiveContextWindow(opts.Model, opts.ContextWindow)
 	opts.scaleBudget = reviewScaleBudgetFor(opts.Input, opts.Intensity)
 	if opts.SoftOutputTokenBudget > 0 {
@@ -1034,9 +1046,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			Verdict: finding.AssessmentNeedsDecision,
 			Summary: sensitiveOnlySummary(opts.Language),
 		}
-	}
-	if result.Assessment != nil {
-		_ = artifacts.WriteDebugJSON("assessment.json", result.Assessment)
 	}
 	_ = artifacts.WriteDebugJSON("rechecks.json", result.Rechecks)
 	_ = artifacts.WriteDebugJSON("findings.json", result.Findings)

@@ -44,6 +44,7 @@ func summaryDisplayStatus(d store.DraftSummary) string {
 }
 
 func draftJSONOutput(draft store.Draft) draftCommandJSON {
+	draft.Assessment = draft.Coverage.ReportAssessment(draft.Assessment)
 	return draftCommandJSON{Draft: draft, DisplayStatus: draftDisplayStatus(draft)}
 }
 

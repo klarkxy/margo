@@ -658,6 +658,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		OnFailover:        d.OnFailover,
 	}, input)
 	out.RecheckInput = recheckInput
+	result.Assessment = result.Coverage.ReportAssessment(result.Assessment)
 	out.Review = result
 	if result.Model != "" {
 		out.Model = result.Model
