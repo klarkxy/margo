@@ -141,8 +141,14 @@ func (f *fakeClient) RequestReview(_ context.Context, pr string, _ state.ReviewP
 	return key, "req-1", err
 }
 
-func (f *fakeClient) CancelReview(_ context.Context, pr string) error {
-	f.record("cancel " + pr)
+func (f *fakeClient) RetryReview(_ context.Context, pr string, _ state.ReviewParams, target engine.ReviewTarget) (state.PRKey, string, error) {
+	f.record("retry " + pr + " " + target.AttemptID + " " + target.Head + " " + target.Account)
+	key, err := state.ParsePRKey(pr)
+	return key, "retry-1", err
+}
+
+func (f *fakeClient) CancelReviewTarget(_ context.Context, pr string, target engine.ReviewTarget) error {
+	f.record("cancel " + pr + " " + target.RequestID + " " + target.AttemptID + " " + target.Head)
 	return nil
 }
 
@@ -214,8 +220,8 @@ func (f *fakeClient) RefreshWatch(context.Context) (api.WatchRefresh, error) {
 	return api.WatchRefresh{RefreshID: "r1", State: "running"}, nil
 }
 
-func (f *fakeClient) AcceptRepoInvitation(_ context.Context, repo string) (api.AcceptInvitationResult, error) {
-	f.record("accept " + repo)
+func (f *fakeClient) AcceptRepoInvitationAs(_ context.Context, repo, login string) (api.AcceptInvitationResult, error) {
+	f.record("accept " + repo + " " + login)
 	return api.AcceptInvitationResult{Repo: repo}, nil
 }
 
@@ -355,8 +361,8 @@ func sampleClient() *fakeClient {
 	}
 	poll := ago(40 * time.Second)
 	f.status = api.Status{
-		Workbench: true,
-		Version:   "v0.9.0", APIVersion: 3, Language: "zh-CN", Readiness: api.DaemonReady,
+		Workbench: true, TargetedActions: true,
+		Version: "v0.9.0", APIVersion: 3, Language: "zh-CN", Readiness: api.DaemonReady,
 		InventoryVersion: "inv-1", Concurrency: 10, Running: 2,
 		Health: &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &poll},
 	}

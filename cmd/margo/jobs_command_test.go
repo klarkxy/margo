@@ -4,13 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/engine/enginetest"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 )
 
@@ -260,6 +264,47 @@ func TestJobsWaitCancellationLeavesAttemptRunning(t *testing.T) {
 	}
 }
 
+func TestJobsRetryRefusesServiceWithoutLineLimitSupport(t *testing.T) {
+	const id = "0000000000005aaaaaaaa"
+	var posts atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]bool{"workbench": true})
+	})
+	mux.HandleFunc("GET /api/attempts/"+id, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"attempt": engine.AttemptView{ID: id, PR: "o/r#1", Outcome: state.OutcomeFailed}})
+	})
+	mux.HandleFunc("POST /api/reviews", func(w http.ResponseWriter, _ *http.Request) { posts.Add(1) })
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	previous := ensureService
+	t.Cleanup(func() { ensureService = previous })
+	ensureService = func(context.Context, string, time.Duration) (*api.Client, error) {
+		return api.NewClient(server.URL, "fake"), nil
+	}
+	var code int
+	out, _ := captureOutput(t, func() { code = runJobs([]string{"retry", id, "--json"}) })
+	if code != 3 || posts.Load() != 0 || !json.Valid([]byte(out)) || !strings.Contains(out, "max_lines") || !strings.Contains(out, "restart") {
+		t.Fatalf("legacy retry: exit=%d writes=%d out=%s", code, posts.Load(), out)
+	}
+}
+
+func TestJobsRetryDoesNotOverrideTooLarge(t *testing.T) {
+	a := engine.AttemptView{ID: "0000000000005aaaaaaaa", PR: "o/r#3", Head: "abc", Trigger: policy.TriggerWatch, Outcome: state.OutcomeFailed, ErrorClass: policy.ErrClassTooLarge, Error: "too_large: 8000 lines, over the 5000 line limit"}
+	f := seedJobFixture(t, a)
+	var code int
+	out, _ := captureOutput(t, func() { code = runJobs([]string{"retry", a.ID, "--fresh", "--json"}) })
+	var result struct {
+		Status string `json:"status"`
+	}
+	if code != 3 || json.Unmarshal([]byte(out), &result) != nil || result.Status != "too_large" {
+		t.Fatalf("retry exit=%d out=%s", code, out)
+	}
+	if len(f.harness.Engine.Attempts("", 0)) != 1 || f.harness.Book.Request(state.NewPRKey("o", "r", 3)) != nil {
+		t.Fatal("oversize retry submitted")
+	}
+}
+
 func TestJobsRetryPreservesParamsAndRefusesRunningAttempt(t *testing.T) {
 	origParams := state.ReviewParams{Model: "m", Effort: "high", Full: true, Intensity: "heavy"}
 	finished := engine.AttemptView{
@@ -280,6 +325,9 @@ func TestJobsRetryPreservesParamsAndRefusesRunningAttempt(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(out), &retried); err != nil || retried.PR != "o/r#3" || retried.AttemptID == "" {
 		t.Fatalf("retry json = %q err=%v", out, err)
+	}
+	if r := fixture.harness.Book.Request(state.NewPRKey("o", "r", 3)); r == nil || r.Via != engine.ViaCLIRetry {
+		t.Fatalf("retry not identified: %+v", r)
 	}
 	newAttempt, ok := fixture.harness.Engine.Attempt(retried.AttemptID)
 	if !ok || newAttempt.Params == nil || *newAttempt.Params != origParams {

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -59,6 +60,27 @@ func TestBatchCurrentSnapshot(t *testing.T) {
 			}
 			if v.Request != nil || v.Reason != policy.ReasonFailed || s.State != "failed" || s.LastFailure == nil || s.LastFailure.ID != want || s.Attempts != 1 {
 				t.Fatalf("want %s: %+v", want, s)
+			}
+			if s.RetryEligible == nil || !*s.RetryEligible || v.Last == nil || v.Last.ID != a.ID {
+				t.Fatalf("missing retry evidence: %+v", v)
+			}
+			if tc.source == "watch" {
+				target := ReviewTarget{AttemptID: want, Head: "abc", Account: "me"}
+				for _, stale := range []string{"", "different"} {
+					target.LastAttemptID = stale
+					if _, err = e.RetryFailed(q.ctx, k, state.ReviewParams{}, target); !errors.Is(err, ErrReviewChanged) {
+						t.Fatalf("stale batch anchor %q: %v", stale, err)
+					}
+				}
+				target.LastAttemptID = a.ID
+				if _, err = e.RetryFailed(q.ctx, k, state.ReviewParams{}, target); err != nil {
+					t.Fatal(err)
+				}
+				retry := q.awaitStarted()
+				if retry.Trigger != policy.TriggerManual || retry.ExpectedHead != "abc" {
+					t.Fatalf("retry: %+v", retry)
+				}
+				q.finishAndWait(retry.ID, ExecResult{})
 			}
 		})
 	}

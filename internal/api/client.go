@@ -48,6 +48,7 @@ type DirectionRange struct {
 }
 
 type Status struct {
+	TargetedActions  bool                      `json:"targeted_actions,omitempty"`
 	HandoffID        string                    `json:"handoff_id,omitempty"`
 	DirectionLimits  map[string]DirectionRange `json:"direction_limits,omitempty"`
 	Workbench        bool                      `json:"workbench,omitempty"`
@@ -297,7 +298,22 @@ func (c *Client) PRAttempts(ctx context.Context, key state.PRKey, limit int) ([]
 	return out.Attempts, nil
 }
 
+// Separate paths prevent old servers from silently ignoring new conditions
+// on the legacy endpoints, even if the service restarts after discovery.
+const (
+	retryReviewPath  = "/api/reviews/retry"
+	cancelTargetPath = "/api/reviews/cancel-target"
+)
+
 func (c *Client) RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
+	return c.requestReview(ctx, pr, params, via, nil)
+}
+
+func (c *Client) RetryReview(ctx context.Context, pr string, params state.ReviewParams, target engine.ReviewTarget) (state.PRKey, string, error) {
+	return c.requestReview(ctx, pr, params, "tray", &target)
+}
+
+func (c *Client) requestReview(ctx context.Context, pr string, params state.ReviewParams, via string, target *engine.ReviewTarget) (state.PRKey, string, error) {
 	var out struct {
 		PR        string `json:"pr"`
 		AttemptID string `json:"attempt_id"`
@@ -306,7 +322,12 @@ func (c *Client) RequestReview(ctx context.Context, pr string, params state.Revi
 		"pr": pr, "model": params.Model, "effort": params.Effort, "plan": params.Plan,
 		"timeout": params.Timeout, "full": params.Full, "fresh": params.Fresh, "intensity": params.Intensity, "fs_backend": params.FSBackend, "via": via,
 	}
-	if err := c.do(ctx, "POST", "/api/reviews", body, &out); err != nil {
+	path := "/api/reviews"
+	if target != nil {
+		path = retryReviewPath
+		body["target"] = target
+	}
+	if err := c.do(ctx, "POST", path, body, &out); err != nil {
 		return state.PRKey{}, "", err
 	}
 	key, err := state.ParsePRKey(out.PR)
@@ -314,6 +335,10 @@ func (c *Client) RequestReview(ctx context.Context, pr string, params state.Revi
 		return state.PRKey{}, "", err
 	}
 	return key, out.AttemptID, nil
+}
+
+func (c *Client) CancelReviewTarget(ctx context.Context, pr string, target engine.ReviewTarget) error {
+	return c.do(ctx, "POST", cancelTargetPath, map[string]any{"pr": pr, "target": target}, nil)
 }
 
 func (c *Client) CancelReview(ctx context.Context, pr string) error {
