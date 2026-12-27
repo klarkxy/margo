@@ -774,4 +774,301 @@ func TestAnthropicMessageStopEndsStreamImmediately(t *testing.T) {
 			t.Fatalf("text=%q doneReason=%q, want ok/end_turn", text.String(), doneReason)
 		}
 	})
+
+	t.Run("keep-alive open after message_delta stop_reason completes without message_stop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, w := io.Pipe()
+			defer w.Close()
+			go func() {
+				_, _ = io.WriteString(w,
+					"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"+
+						"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n"+
+						"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"+
+						"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n")
+			}()
+			c := timeoutTestClient(ProtocolAnthropic, func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       r,
+				}, nil
+			})
+			start := time.Now()
+			var text strings.Builder
+			var doneReason string
+			var usage Usage
+			for ev, err := range c.Stream(t.Context(), Request{Model: "claude-sonnet-4", IdleTimeout: 5 * time.Second, Messages: []Message{TextMessage("user", "hi")}}) {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				switch ev.Kind {
+				case EventTextDelta:
+					text.WriteString(ev.Text)
+				case EventUsage:
+					if ev.Usage != nil {
+						usage.Add(*ev.Usage)
+					}
+				case EventDone:
+					doneReason = ev.StopReason
+				}
+			}
+			if text.String() != "done" || doneReason != "end_turn" || usage.Output != 7 {
+				t.Fatalf("text=%q doneReason=%q usage=%+v", text.String(), doneReason, usage)
+			}
+			if elapsed := time.Since(start); elapsed >= time.Second {
+				t.Fatalf("stream waited %v after stop_reason", elapsed)
+			}
+		})
+	})
+}
+
+func TestAnthropicFantasyBoundaryHardening(t *testing.T) {
+	t.Run("negative content block index returns StreamProtocolError without panicking", func(t *testing.T) {
+		for _, frame := range []string{
+			`{"type":"content_block_start","index":-1,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":-1,"delta":{"type":"text_delta","text":"hi"}}`,
+			`{"type":"content_block_stop","index":-1}`,
+		} {
+			t.Run(frame, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeSSE(w, `{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":1}}}`)
+					writeSSE(w, frame)
+				}))
+				defer srv.Close()
+				c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+				var protoErr *StreamProtocolError
+				for _, err := range c.Stream(t.Context(), Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}}) {
+					if err != nil {
+						if !errors.As(err, &protoErr) {
+							t.Fatalf("err = %T (%v), want StreamProtocolError", err, err)
+						}
+						break
+					}
+				}
+				if protoErr == nil {
+					t.Fatalf("expected StreamProtocolError for %s", frame)
+				}
+			})
+		}
+	})
+
+	t.Run("SSE error on keep-alive returns StreamError immediately and sanitizes bare error frames", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			payload    string
+			wantStatus int
+		}{
+			{"nested error keep-alive", `{"type":"error","error":{"type":"authentication_error","message":"bad synthetic-secret-key"}}`, http.StatusUnauthorized},
+			{"bare error frame without nested error object", `{"type":"error","detail":"synthetic-secret-key"}`, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r, w := io.Pipe()
+					defer w.Close()
+					go func() {
+						_, _ = io.WriteString(w, "event: error\ndata: "+tc.payload+"\n\n")
+					}()
+					c := &Client{
+						Provider: Provider{Name: "a", Protocol: ProtocolAnthropic, BaseURL: "https://provider.invalid", APIKey: "synthetic-secret-key"},
+						HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     http.Header{"Content-Type": {"text/event-stream"}},
+								Body:       r,
+								Request:    req,
+							}, nil
+						})},
+						IdleTimeout: 5 * time.Second,
+					}
+					start := time.Now()
+					var streamErr *StreamError
+					for _, err := range c.Stream(t.Context(), Request{Model: "claude-sonnet-4", IdleTimeout: 5 * time.Second, Messages: []Message{TextMessage("user", "hi")}}) {
+						if err != nil {
+							if !errors.As(err, &streamErr) {
+								t.Fatalf("err = %T (%v), want StreamError", err, err)
+							}
+							break
+						}
+					}
+					if streamErr == nil {
+						t.Fatal("expected StreamError")
+					}
+					if strings.Contains(streamErr.Error(), "synthetic-secret-key") {
+						t.Fatalf("secret leaked in error: %q", streamErr.Error())
+					}
+					if tc.wantStatus != 0 {
+						var httpErr *HTTPError
+						if !errors.As(streamErr, &httpErr) || httpErr.StatusCode != tc.wantStatus {
+							t.Fatalf("unwrapped HTTPError = %v, want status %d", httpErr, tc.wantStatus)
+						}
+					}
+					if elapsed := time.Since(start); elapsed >= time.Second {
+						t.Fatalf("waited %v on keep-alive error frame", elapsed)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("missing or duplicate tool_use ID returns StreamProtocolError", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			frames []string
+		}{
+			{"empty id", []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"","name":"read_file"}}`,
+			}},
+			{"duplicate id across indices", []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"dup","name":"read_file"}}`,
+				`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"dup","name":"read_file"}}`,
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					for _, f := range tc.frames {
+						writeSSE(w, f)
+					}
+				}))
+				defer srv.Close()
+				c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+				var protoErr *StreamProtocolError
+				for _, err := range c.Stream(t.Context(), Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}}) {
+					if err != nil {
+						if !errors.As(err, &protoErr) {
+							t.Fatalf("err = %T (%v), want StreamProtocolError", err, err)
+						}
+						break
+					}
+				}
+				if protoErr == nil {
+					t.Fatal("expected StreamProtocolError")
+				}
+			})
+		}
+	})
+
+	t.Run("server_tool_use blocks are ignored and never dispatched locally", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search"}}`)
+			writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"go\"}"}}`)
+			writeSSE(w, `{"type":"content_block_stop","index":0}`)
+			writeSSE(w, `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`)
+			writeSSE(w, `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"searched"}}`)
+			writeSSE(w, `{"type":"content_block_stop","index":1}`)
+			writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`)
+			writeSSE(w, `{"type":"message_stop"}`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		events := collectEvents(t, c, Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}})
+		var text strings.Builder
+		for _, ev := range events {
+			if ev.Kind == EventToolCallStart || ev.Kind == EventToolCallArgsDelta || ev.Kind == EventToolCallEnd {
+				t.Fatalf("unexpected local tool event for server_tool_use: %+v", ev)
+			}
+			if ev.Kind == EventTextDelta {
+				text.WriteString(ev.Text)
+			}
+		}
+		if text.String() != "searched" {
+			t.Fatalf("text = %q, want searched", text.String())
+		}
+	})
+
+	t.Run("tool_use missing content_block_stop rejects completion", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file"}}`)
+			writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.go\"}"}}`)
+			writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`)
+			writeSSE(w, `{"type":"message_stop"}`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		var closedErr *StreamClosedError
+		var sawEnd, sawDone bool
+		for ev, err := range c.Stream(t.Context(), Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				if !errors.As(err, &closedErr) || !closedErr.Truncated {
+					t.Fatalf("err = %T (%v), want truncated StreamClosedError", err, err)
+				}
+				break
+			}
+			if ev.Kind == EventToolCallEnd {
+				sawEnd = true
+			}
+			if ev.Kind == EventDone {
+				sawDone = true
+			}
+		}
+		if sawEnd || sawDone || closedErr == nil {
+			t.Fatalf("sawEnd=%v sawDone=%v err=%v", sawEnd, sawDone, closedErr)
+		}
+	})
+
+	t.Run("claude-mythos-preview suppresses auto-adaptive thinking when disabled or rejected", func(t *testing.T) {
+		var seenBodies []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			seenBodies = append(seenBodies, body)
+			if _, hasThinking := body["thinking"]; hasThinking {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"error":{"type":"invalid_request_error","message":"thinking is not supported by this model"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+			writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`)
+			writeSSE(w, `{"type":"content_block_stop","index":0}`)
+			writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`)
+			writeSSE(w, `{"type":"message_stop"}`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Name: "mythos", Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+
+		// Effort empty: must never send thinking.
+		collectEvents(t, c, Request{Model: "claude-mythos-preview", Messages: []Message{TextMessage("user", "no effort")}})
+		if len(seenBodies) != 1 {
+			t.Fatalf("no-effort attempts = %d, want 1", len(seenBodies))
+		}
+		if _, hasThinking := seenBodies[0]["thinking"]; hasThinking {
+			t.Fatalf("no-effort request injected thinking: %#v", seenBodies[0]["thinking"])
+		}
+
+		// Effort low: first attempt sends thinking -> 400 -> retry strips thinking and caches rejection.
+		seenBodies = nil
+		collectEvents(t, c, Request{Model: "claude-mythos-preview", Effort: "low", MaxTokens: 8192, Messages: []Message{TextMessage("user", "with effort")}})
+		if len(seenBodies) != 2 {
+			t.Fatalf("fallback attempts = %d, want 2", len(seenBodies))
+		}
+		if _, hasThinking := seenBodies[1]["thinking"]; hasThinking {
+			t.Fatalf("fallback request still contained thinking: %#v", seenBodies[1]["thinking"])
+		}
+	})
+
+	t.Run("preserves additionalProperties false in tool input_schema", func(t *testing.T) {
+		body := captureWireRequest(t, ProtocolAnthropic, Request{
+			Model: "claude-sonnet-4",
+			Tools: []ToolDef{{
+				Name:        "read_discussion",
+				Description: "Read discussion",
+				Schema:      json.RawMessage(`{"type":"object","additionalProperties":false,"required":["number"],"properties":{"number":{"type":"integer"}}}`),
+			}},
+			Messages: []Message{TextMessage("user", "hi")},
+		})
+		tools, ok := body["tools"].([]any)
+		if !ok || len(tools) != 1 {
+			t.Fatalf("tools = %#v", body["tools"])
+		}
+		schema := tools[0].(map[string]any)["input_schema"].(map[string]any)
+		if ap, exists := schema["additionalProperties"]; !exists || ap != false {
+			t.Fatalf("input_schema lost additionalProperties:false: %#v", schema)
+		}
+	})
 }

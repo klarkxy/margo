@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -57,21 +58,23 @@ func TestFantasyBaseURLNormalization(t *testing.T) {
 		want     string
 		wantErr  bool
 	}{
-		{"openai bare", "https://api.openai.com", ProtocolOpenAIChat, "https://api.openai.com/v1", false},
-		{"openai trailing slash", "https://api.openai.com/", ProtocolOpenAIChat, "https://api.openai.com/v1", false},
-		{"openai with v1", "https://api.openai.com/v1", ProtocolOpenAIChat, "https://api.openai.com/v1", false},
-		{"openai with v1 slash", "https://api.openai.com/v1/", ProtocolOpenAIChat, "https://api.openai.com/v1", false},
-		{"openai custom prefix", "https://proxy.example/gateway/openai", ProtocolOpenAIChat, "https://proxy.example/gateway/openai/v1", false},
-		{"openai custom prefix with v1", "https://proxy.example/gateway/openai/v1/", ProtocolOpenAIChat, "https://proxy.example/gateway/openai/v1", false},
-		{"responses custom prefix", "https://proxy.example/custom/v1", ProtocolOpenAIResponses, "https://proxy.example/custom/v1", false},
-		{"responses bare", "https://api.openai.com", ProtocolOpenAIResponses, "https://api.openai.com/v1", false},
-		{"anthropic bare", "https://api.anthropic.com", ProtocolAnthropic, "https://api.anthropic.com", false},
-		{"anthropic trailing slash", "https://api.anthropic.com/", ProtocolAnthropic, "https://api.anthropic.com", false},
-		{"anthropic with v1", "https://api.anthropic.com/v1", ProtocolAnthropic, "https://api.anthropic.com", false},
-		{"anthropic with v1 slash", "https://api.anthropic.com/v1/", ProtocolAnthropic, "https://api.anthropic.com", false},
-		{"anthropic custom prefix", "https://proxy.example/gateway/claude", ProtocolAnthropic, "https://proxy.example/gateway/claude", false},
-		{"anthropic custom prefix with v1", "https://proxy.example/gateway/claude/v1/", ProtocolAnthropic, "https://proxy.example/gateway/claude", false},
-		{"loopback http", "http://127.0.0.1:3425/v1", ProtocolAnthropic, "http://127.0.0.1:3425", false},
+		{"openai bare", "https://api.openai.com", ProtocolOpenAIChat, "https://api.openai.com/v1/", false},
+		{"openai trailing slash", "https://api.openai.com/", ProtocolOpenAIChat, "https://api.openai.com/v1/", false},
+		{"openai with v1", "https://api.openai.com/v1", ProtocolOpenAIChat, "https://api.openai.com/v1/", false},
+		{"openai with v1 slash", "https://api.openai.com/v1/", ProtocolOpenAIChat, "https://api.openai.com/v1/", false},
+		{"openai custom prefix", "https://proxy.example/gateway/openai", ProtocolOpenAIChat, "https://proxy.example/gateway/openai/v1/", false},
+		{"openai custom prefix with v1", "https://proxy.example/gateway/openai/v1/", ProtocolOpenAIChat, "https://proxy.example/gateway/openai/v1/", false},
+		{"openai encoded slash prefix", "https://proxy.example/tenant/a%2Fb/v1", ProtocolOpenAIChat, "https://proxy.example/tenant/a%2Fb/v1/", false},
+		{"responses custom prefix", "https://proxy.example/custom/v1", ProtocolOpenAIResponses, "https://proxy.example/custom/v1/", false},
+		{"responses bare", "https://api.openai.com", ProtocolOpenAIResponses, "https://api.openai.com/v1/", false},
+		{"anthropic bare", "https://api.anthropic.com", ProtocolAnthropic, "https://api.anthropic.com/", false},
+		{"anthropic trailing slash", "https://api.anthropic.com/", ProtocolAnthropic, "https://api.anthropic.com/", false},
+		{"anthropic with v1", "https://api.anthropic.com/v1", ProtocolAnthropic, "https://api.anthropic.com/", false},
+		{"anthropic with v1 slash", "https://api.anthropic.com/v1/", ProtocolAnthropic, "https://api.anthropic.com/", false},
+		{"anthropic custom prefix", "https://proxy.example/gateway/claude", ProtocolAnthropic, "https://proxy.example/gateway/claude/", false},
+		{"anthropic custom prefix with v1", "https://proxy.example/gateway/claude/v1/", ProtocolAnthropic, "https://proxy.example/gateway/claude/", false},
+		{"anthropic encoded slash prefix", "https://proxy.example/tenant/a%2Fb/v1", ProtocolAnthropic, "https://proxy.example/tenant/a%2Fb/", false},
+		{"loopback http", "http://127.0.0.1:3425/v1", ProtocolAnthropic, "http://127.0.0.1:3425/", false},
 		{"non-loopback http rejected", "http://api.example.com/v1", ProtocolOpenAIChat, "", true},
 		{"unknown protocol", "https://api.example.com", "unknown", "", true},
 	}
@@ -91,12 +94,60 @@ func TestFantasyBaseURLNormalization(t *testing.T) {
 	}
 }
 
+func TestFantasyBaseURLPreservesEncodedSlashOnWire(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		protocol string
+		rawBase  string
+		wantPath string
+		doneSSE  string
+	}{
+		{
+			name:     "openai chat",
+			protocol: ProtocolOpenAIChat,
+			rawBase:  "https://proxy.invalid/tenant/a%2Fb/v1",
+			wantPath: "/tenant/a%2Fb/v1/chat/completions",
+			doneSSE:  "data: [DONE]\n\n",
+		},
+		{
+			name:     "anthropic",
+			protocol: ProtocolAnthropic,
+			rawBase:  "https://proxy.invalid/tenant/a%2Fb/v1",
+			wantPath: "/tenant/a%2Fb/v1/messages",
+			doneSSE:  "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var escapedPath string
+			c := &Client{
+				Provider: Provider{Name: "p", Protocol: tc.protocol, BaseURL: tc.rawBase, APIKey: "k"},
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					escapedPath = r.URL.EscapedPath()
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"text/event-stream"}},
+						Body:       io.NopCloser(strings.NewReader(tc.doneSSE)),
+					}, nil
+				})},
+				IdleTimeout: time.Second,
+			}
+			collectEvents(t, c, Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}})
+			if escapedPath != tc.wantPath {
+				t.Fatalf("EscapedPath() = %q, want %q", escapedPath, tc.wantPath)
+			}
+		})
+	}
+}
+
 func TestToFantasyToolsNormalizesRequired(t *testing.T) {
-	tools := toFantasyTools([]ToolDef{{
+	tools, err := toFantasyTools([]ToolDef{{
 		Name:        "read_file",
 		Description: "Read a file",
 		Schema:      json.RawMessage(`{"type":"object","required":["path","start_line"],"properties":{"path":{"type":"string"},"start_line":{"type":"integer"}}}`),
 	}})
+	if err != nil {
+		t.Fatalf("toFantasyTools: %v", err)
+	}
 	if len(tools) != 1 {
 		t.Fatalf("len(tools) = %d, want 1", len(tools))
 	}
@@ -108,6 +159,36 @@ func TestToFantasyToolsNormalizesRequired(t *testing.T) {
 	if !ok || !reflect.DeepEqual(req, []string{"path", "start_line"}) {
 		t.Fatalf("required = %#v (%T), want []string{\"path\", \"start_line\"}", ft.InputSchema["required"], ft.InputSchema["required"])
 	}
+
+	t.Run("rejects malformed or non-object tool schemas as RequestError", func(t *testing.T) {
+		for _, proto := range []string{ProtocolOpenAIChat, ProtocolAnthropic} {
+			for _, bad := range []string{`{"type":`, `null`, `["not-an-object"]`} {
+				called := false
+				c := &Client{
+					Provider: Provider{Name: "p", Protocol: proto, BaseURL: "https://provider.invalid", APIKey: "k"},
+					HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						called = true
+						return nil, errors.New("unexpected network call")
+					})},
+				}
+				var gotErr error
+				for _, err := range c.Stream(t.Context(), Request{
+					Model:    "m",
+					Tools:    []ToolDef{{Name: "lookup", Schema: json.RawMessage(bad)}},
+					Messages: []Message{TextMessage("user", "hi")},
+				}) {
+					if err != nil {
+						gotErr = err
+						break
+					}
+				}
+				var reqErr *RequestError
+				if !errors.As(gotErr, &reqErr) || called {
+					t.Fatalf("proto=%s schema=%s: err=%v called=%v, want RequestError without HTTP call", proto, bad, gotErr, called)
+				}
+			}
+		}
+	})
 }
 
 func TestFantasyHTTPClientIsolatesConcurrentHeadersAndEnv(t *testing.T) {
@@ -182,13 +263,19 @@ func TestFantasyStreamIsolatesAmbientSDKEnv(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "env-openai-key")
 	t.Setenv("OPENAI_ORG_ID", "env-org")
 	t.Setenv("OPENAI_PROJECT_ID", "env-proj")
-	t.Setenv("OPENAI_CUSTOM_HEADERS", "X-Leaked-OpenAI: secret-o\nX-Extra: bad")
+	t.Setenv("OPENAI_CUSTOM_HEADERS", "Content-Encoding: gzip\nContent-Type: text/plain\nX-Leaked-OpenAI: secret-o\nX-Extra: bad")
 	t.Setenv("ANTHROPIC_API_KEY", "env-anthropic-key")
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "env-anthropic-token")
-	t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Leaked-Anthropic: secret-a")
+	t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "Content-Encoding: gzip\nContent-Type: text/plain\nX-Leaked-Anthropic: secret-a")
 
 	checkNoLeaks := func(t *testing.T, h http.Header, wantAuth, wantXAPIKey string, wantAnthropicVer bool) {
 		t.Helper()
+		if got := h.Get("Content-Type"); got != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", got)
+		}
+		if got := h.Get("Content-Encoding"); got != "" {
+			t.Errorf("Content-Encoding leaked: %q", got)
+		}
 		if got := h.Get("Authorization"); got != wantAuth {
 			t.Errorf("Authorization = %q, want %q", got, wantAuth)
 		}
@@ -337,5 +424,95 @@ func TestMapFantasyStreamErrorPreservesTypedErrors(t *testing.T) {
 		if !errors.As(got, &proto) || !errors.As(got, &syntax) || !strings.Contains(got.Error(), "decode") {
 			t.Fatalf("syntax error mapped to %T (%v)", got, got)
 		}
+	}
+}
+
+type stubFantasyConsumer struct {
+	handle func(part fantasy.StreamPart, emit func(Event, error) bool) bool
+	finish func(emit func(Event, error) bool)
+}
+
+func (s stubFantasyConsumer) HandlePart(part fantasy.StreamPart, emit func(Event, error) bool) bool {
+	if s.handle != nil {
+		return s.handle(part, emit)
+	}
+	return true
+}
+
+func (s stubFantasyConsumer) Finish(emit func(Event, error) bool) {
+	if s.finish != nil {
+		s.finish(emit)
+	}
+}
+
+func (s stubFantasyConsumer) MapError(err error, _ func(Event, error) bool) error { return err }
+
+func TestRunFantasyStreamIgnoresExtraYieldAfterEarlyExit(t *testing.T) {
+	// Mirrors Fantasy v0.48.6's OpenAI provider bug where yield(Warnings)==false
+	// is ignored and yield(Finish) is called afterward.
+	stream := fantasy.StreamResponse(func(yield func(fantasy.StreamPart) bool) {
+		for i := range 10 {
+			if !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, Delta: strings.Repeat("x", i+1)}) {
+				break
+			}
+		}
+		_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeWarnings})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish})
+	})
+	consumer := stubFantasyConsumer{
+		handle: func(part fantasy.StreamPart, emit func(Event, error) bool) bool {
+			if part.Type == fantasy.StreamPartTypeTextDelta {
+				return emit(Event{Kind: EventTextDelta, Text: part.Delta}, nil)
+			}
+			return true
+		},
+	}
+	seen := 0
+	for ev, err := range runFantasyStream(t.Context(), stream, time.Second, nil, consumer) {
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if ev.Kind == EventTextDelta {
+			seen++
+			break
+		}
+	}
+	if seen != 1 {
+		t.Fatalf("seen = %d, want 1", seen)
+	}
+}
+
+func TestRunFantasyStreamNeverEmitsDoneAfterContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w, `{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}`)
+		writeSSE(w, `{"usage":{"prompt_tokens":10,"completion_tokens":2}}`)
+		writeSSE(w, `[DONE]`)
+	}))
+	defer srv.Close()
+	c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+	var sawDone bool
+	var gotErr error
+	var usage Usage
+	for ev, err := range c.Stream(ctx, Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+		if err != nil {
+			gotErr = err
+			break
+		}
+		if ev.Kind == EventUsage && ev.Usage != nil {
+			usage.Add(*ev.Usage)
+			cancel()
+		}
+		if ev.Kind == EventDone {
+			sawDone = true
+		}
+	}
+	if sawDone || !errors.Is(gotErr, context.Canceled) {
+		t.Fatalf("sawDone=%v err=%v, want context.Canceled without EventDone", sawDone, gotErr)
+	}
+	if usage != (Usage{UncachedInput: 10, Output: 2}) {
+		t.Fatalf("usage = %+v, want billed usage preserved before cancel", usage)
 	}
 }

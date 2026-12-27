@@ -188,6 +188,12 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 		retryBaseDelay, retryRateLimitBaseDelay = origBase, origRate
 	})
 
+	wantTruncatedDrop := func(err error) bool {
+		var closed *llm.StreamClosedError
+		var breaker *llm.StreamBreakerError
+		return !errors.Is(err, ErrTurnLimit) && errors.As(err, &closed) && closed.Truncated && errors.As(err, &breaker)
+	}
+
 	cases := []struct {
 		name     string
 		protocol string
@@ -202,7 +208,17 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				writeTestSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"side_effect","arguments":"{\"ok\":true}"}}]}}]}`)
 				writeTestSSE(w, `[DONE]`)
 			},
-			wantErr: func(err error) bool { return err != nil },
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "chat missing DONE after finish_reason tool_calls",
+			protocol: llm.ProtocolOpenAIChat,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"side_effect","arguments":"{\"ok\":true}"}}]}}]}`)
+				writeTestSSE(w, `{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`)
+			},
+			wantErr: wantTruncatedDrop,
 		},
 		{
 			name:     "chat truncated tool args at length",
@@ -213,7 +229,7 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				writeTestSSE(w, `{"choices":[{"finish_reason":"length"}]}`)
 				writeTestSSE(w, `[DONE]`)
 			},
-			wantErr: func(err error) bool { return err != nil },
+			wantErr: wantTruncatedDrop,
 		},
 		{
 			name:     "chat valid JSON tool call at length",
@@ -224,7 +240,19 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				writeTestSSE(w, `{"choices":[{"finish_reason":"length"}]}`)
 				writeTestSSE(w, `[DONE]`)
 			},
-			wantErr: func(err error) bool { return err != nil },
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "chat multi-tool batch with malformed JSON",
+			protocol: llm.ProtocolOpenAIChat,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"side_effect","arguments":"{\"ok\":true}"}}]}}]}`)
+				writeTestSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","type":"function","function":{"name":"side_effect","arguments":"{\"ok\":"}}]}}]}`)
+				writeTestSSE(w, `{"choices":[{"finish_reason":"tool_calls"}]}`)
+				writeTestSSE(w, `[DONE]`)
+			},
+			wantErr: wantTruncatedDrop,
 		},
 		{
 			name:     "chat empty tool args after usage without finish_reason",
@@ -235,7 +263,7 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				writeTestSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"side_effect","arguments":""}}]}}]}`)
 				writeTestSSE(w, `[DONE]`)
 			},
-			wantErr: func(err error) bool { return err != nil },
+			wantErr: wantTruncatedDrop,
 		},
 		{
 			name:     "chat rate limit 429",
@@ -270,7 +298,19 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				writeTestSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"ok\":true}"}}`)
 				writeTestSSE(w, `{"type":"content_block_stop","index":0}`)
 			},
-			wantErr: func(err error) bool { return err != nil },
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "anthropic missing content_block_stop",
+			protocol: llm.ProtocolAnthropic,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"ok\":true}"}}`)
+				writeTestSSE(w, `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`)
+				writeTestSSE(w, `{"type":"message_stop"}`)
+			},
+			wantErr: wantTruncatedDrop,
 		},
 		{
 			name:     "anthropic truncated tool args at max_tokens",
@@ -282,7 +322,7 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				writeTestSSE(w, `{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}`)
 				writeTestSSE(w, `{"type":"message_stop"}`)
 			},
-			wantErr: func(err error) bool { return err != nil },
+			wantErr: wantTruncatedDrop,
 		},
 		{
 			name:     "anthropic closed valid JSON tool call at max_tokens",
@@ -295,7 +335,23 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				writeTestSSE(w, `{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}`)
 				writeTestSSE(w, `{"type":"message_stop"}`)
 			},
-			wantErr: func(err error) bool { return err != nil },
+			wantErr: wantTruncatedDrop,
+		},
+		{
+			name:     "anthropic multi-tool batch with malformed JSON",
+			protocol: llm.ProtocolAnthropic,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"ok\":true}"}}`)
+				writeTestSSE(w, `{"type":"content_block_stop","index":0}`)
+				writeTestSSE(w, `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_2","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"ok\":"}}`)
+				writeTestSSE(w, `{"type":"content_block_stop","index":1}`)
+				writeTestSSE(w, `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`)
+				writeTestSSE(w, `{"type":"message_stop"}`)
+			},
+			wantErr: wantTruncatedDrop,
 		},
 		{
 			name:     "anthropic rate limit 429",
@@ -347,7 +403,7 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				HTTPClient:  srv.Client(),
 				IdleTimeout: 2 * time.Second,
 			}
-			_, err := Run(ctx, client, RunConfig{
+			res, err := Run(ctx, client, RunConfig{
 				Model:                     "model",
 				System:                    "sys",
 				Tools:                     []Tool{tool},
@@ -356,6 +412,9 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 			}, []llm.Part{{Kind: llm.PartText, Text: strings.Repeat("x", 10)}})
 			if !tc.wantErr(err) {
 				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.Stats.Turns > 1 {
+				t.Fatalf("abnormal stream progressed past turn 1: turns=%d", res.Stats.Turns)
 			}
 			if got := executions.Load(); got != 0 {
 				t.Fatalf("abnormal stream executed tool %d times, want 0", got)

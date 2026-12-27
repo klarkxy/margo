@@ -1132,4 +1132,223 @@ func TestOpenAIChatToolExecutionGatingOnAbnormalStreams(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("early break on length-terminated stream does not panic", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for range 12 {
+				writeSSE(w, `{"choices":[{"delta":{"content":"a"}}]}`)
+			}
+			writeSSE(w, `{"choices":[{"delta":{},"finish_reason":"length"}]}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		seen := 0
+		for ev, err := range c.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if ev.Kind == EventTextDelta {
+				seen++
+				// Yield briefly so producer fills the buffered channel and hits warnings/finish.
+				time.Sleep(15 * time.Millisecond)
+				break
+			}
+		}
+		if seen != 1 {
+			t.Fatalf("seen = %d, want 1", seen)
+		}
+	})
+
+	t.Run("missing DONE after finish_reason tool_calls rejects completion", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}]}`)
+			writeSSE(w, `{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":30,"completion_tokens":7}}`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		var closedErr *StreamClosedError
+		var sawEnd, sawDone bool
+		var usage Usage
+		for ev, err := range c.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				if !errors.As(err, &closedErr) || !closedErr.Truncated {
+					t.Fatalf("err = %v, want truncated StreamClosedError", err)
+				}
+				break
+			}
+			switch ev.Kind {
+			case EventToolCallEnd:
+				sawEnd = true
+			case EventDone:
+				sawDone = true
+			case EventUsage:
+				if ev.Usage != nil {
+					usage.Add(*ev.Usage)
+				}
+			}
+		}
+		if sawEnd || sawDone || closedErr == nil {
+			t.Fatalf("sawEnd=%v sawDone=%v err=%v", sawEnd, sawDone, closedErr)
+		}
+		if usage != (Usage{UncachedInput: 30, Output: 7}) {
+			t.Fatalf("usage = %+v, want billed usage preserved before truncation error", usage)
+		}
+	})
+
+	t.Run("abnormal finish preserves trailing usage chunk before rejecting tool turn", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}}]}`)
+			writeSSE(w, `{"choices":[{"delta":{},"finish_reason":"length"}]}`)
+			writeSSE(w, `{"choices":[],"usage":{"prompt_tokens":80,"completion_tokens":14}}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		var closedErr *StreamClosedError
+		var sawDone bool
+		var usage Usage
+		for ev, err := range c.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				if !errors.As(err, &closedErr) || !closedErr.Truncated {
+					t.Fatalf("err = %v, want truncated StreamClosedError", err)
+				}
+				break
+			}
+			if ev.Kind == EventDone {
+				sawDone = true
+			}
+			if ev.Kind == EventUsage && ev.Usage != nil {
+				usage.Add(*ev.Usage)
+			}
+		}
+		if sawDone || closedErr == nil || usage != (Usage{UncachedInput: 80, Output: 14}) {
+			t.Fatalf("sawDone=%v err=%v usage=%+v", sawDone, closedErr, usage)
+		}
+	})
+
+	t.Run("multi-tool batch rejects entire turn when any call has invalid JSON", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}]}`)
+			writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}`)
+			writeSSE(w, `{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		var closedErr *StreamClosedError
+		var sawEnd, sawDone bool
+		for ev, err := range c.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				if !errors.As(err, &closedErr) || !closedErr.Truncated {
+					t.Fatalf("err = %v, want truncated StreamClosedError", err)
+				}
+				break
+			}
+			if ev.Kind == EventToolCallEnd {
+				sawEnd = true
+			}
+			if ev.Kind == EventDone {
+				sawDone = true
+			}
+		}
+		if sawEnd || sawDone || closedErr == nil {
+			t.Fatalf("sawEnd=%v sawDone=%v err=%v", sawEnd, sawDone, closedErr)
+		}
+	})
+
+	t.Run("strict JSON field type validation rejects malformed chat chunks", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			frames []string
+		}{
+			{"numeric content", []string{`{"choices":[{"delta":{"content":42},"finish_reason":"stop"}]}`, `[DONE]`}},
+			{"boolean tool index", []string{
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"lookup","arguments":"{\"key\":"}}]}}]}`,
+				`{"choices":[{"delta":{"tool_calls":[{"index":false,"function":{"arguments":"\"x\"}"}}]}}]}`,
+				`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+				`[DONE]`,
+			}},
+			{"negative tool index", []string{`{"choices":[{"delta":{"tool_calls":[{"index":-1,"id":"c1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}`, `[DONE]`}},
+			{"string cache hit tokens", []string{
+				`{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`,
+				`{"usage":{"prompt_tokens":100,"prompt_cache_hit_tokens":"80","completion_tokens":5}}`,
+				`[DONE]`,
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					for _, f := range tc.frames {
+						writeSSE(w, f)
+					}
+				}))
+				defer srv.Close()
+				c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+				var protoErr *StreamProtocolError
+				var sawDone bool
+				for ev, err := range c.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+					if err != nil {
+						if !errors.As(err, &protoErr) {
+							t.Fatalf("err = %T (%v), want StreamProtocolError", err, err)
+						}
+						break
+					}
+					if ev.Kind == EventDone {
+						sawDone = true
+					}
+				}
+				if sawDone || protoErr == nil {
+					t.Fatalf("sawDone=%v err=%v", sawDone, protoErr)
+				}
+			})
+		}
+	})
+
+	t.Run("cancel with buffered usage and cache correction never drops tokens or goes negative", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		r, w := io.Pipe()
+		defer w.Close()
+		secondSent := make(chan struct{})
+		go func() {
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"second\"}}],\"usage\":{\"prompt_tokens\":100}}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n")
+			close(secondSent)
+		}()
+		c := timeoutTestClient(ProtocolOpenAIChat, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       r,
+			}, nil
+		})
+		var usage Usage
+		var gotErr error
+		for ev, err := range c.Stream(ctx, Request{Model: "m", IdleTimeout: 2 * time.Second, Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+			if ev.Kind == EventUsage && ev.Usage != nil {
+				usage.Add(*ev.Usage)
+			}
+			if ev.Kind == EventTextDelta && ev.Text == "first" {
+				<-secondSent
+				time.Sleep(15 * time.Millisecond)
+				cancel()
+			}
+		}
+		if !errors.Is(gotErr, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", gotErr)
+		}
+		if usage.UncachedInput < 0 || usage.UncachedInput+usage.CacheRead != 100 {
+			t.Fatalf("usage = %+v, want non-negative UncachedInput summing to 100", usage)
+		}
+	})
 }

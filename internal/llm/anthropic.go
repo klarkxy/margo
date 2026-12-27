@@ -10,12 +10,14 @@ import (
 	"errors"
 	"io"
 	"iter"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
+	anthoption "github.com/anthropics/anthropic-sdk-go/option"
 )
 
 func effortBudget(effort string) int {
@@ -299,23 +301,30 @@ type anthropicUsage struct {
 //
 // Removable once upstream anthropic-sdk-go and Fantasy cover these invariants.
 type anthropicSSEBoundary struct {
-	mu          sync.Mutex
-	sentUsage   Usage
-	usageDeltas []Usage
-	openBlocks  map[int]string
-	toolIndex   map[string]int
-	sawToolUse  bool
-	stopReason  string
-	sawStop     bool
-	errType     string
-	errMessage  string
-	errRaw      string
+	mu              sync.Mutex
+	sentUsage       Usage
+	usageDeltas     []Usage
+	openBlocks      map[int]string
+	openToolIDs     map[int]string
+	openToolArgs    map[int]*strings.Builder
+	toolIndex       map[string]int
+	closedTools     map[string]bool
+	sawToolUse      bool
+	invalidToolJSON bool
+	stopReason      string
+	sawStop         bool
+	errType         string
+	errMessage      string
+	errRaw          string
 }
 
 func newAnthropicSSEBoundary() *anthropicSSEBoundary {
 	return &anthropicSSEBoundary{
-		openBlocks: make(map[int]string),
-		toolIndex:  make(map[string]int),
+		openBlocks:   make(map[int]string),
+		openToolIDs:  make(map[int]string),
+		openToolArgs: make(map[int]*strings.Builder),
+		toolIndex:    make(map[string]int),
+		closedTools:  make(map[string]bool),
 	}
 }
 
@@ -345,22 +354,32 @@ func (b *anthropicSSEBoundary) drainUsage() []Usage {
 	return out
 }
 
-func (b *anthropicSSEBoundary) lookupToolIndex(id string) int {
+func (b *anthropicSSEBoundary) lookupToolIndex(id string) (int, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.toolIndex[id]
+	idx, ok := b.toolIndex[id]
+	return idx, ok
 }
 
-func (b *anthropicSSEBoundary) terminalInfo() (stopReason string, sawStop, hasOpenTool, sawToolUse bool) {
+func (b *anthropicSSEBoundary) isToolClosed(id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.closedTools[id]
+}
+
+func (b *anthropicSSEBoundary) hasOpenToolLocked() bool {
 	for _, typ := range b.openBlocks {
 		if typ == "tool_use" {
-			hasOpenTool = true
-			break
+			return true
 		}
 	}
-	return b.stopReason, b.sawStop, hasOpenTool, b.sawToolUse
+	return false
+}
+
+func (b *anthropicSSEBoundary) terminalInfo() (stopReason string, sawStop, hasOpenTool, sawToolUse, invalidToolJSON bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.stopReason, b.sawStop, b.hasOpenToolLocked(), b.sawToolUse, b.invalidToolJSON
 }
 
 func (b *anthropicSSEBoundary) streamErrorInfo() (errType, errMsg, raw string) {
@@ -403,7 +422,8 @@ func (b *anthropicSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 		}
 
 		b.mu.Lock()
-		if ev.Type == "message_start" || ev.Type == "message_delta" || ev.Error != nil {
+		isErrFrame := ev.Error != nil || event == "error" || ev.Type == "error"
+		if ev.Type == "message_start" || ev.Type == "message_delta" || isErrFrame {
 			u := ev.Usage
 			if ev.Message != nil && ev.Message.Usage != nil {
 				nested := ev.Message.Usage
@@ -415,16 +435,31 @@ func (b *anthropicSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			}
 			b.recordUsageLocked(u)
 		}
-		if ev.Error != nil {
-			b.errType = ev.Error.Type
-			b.errMessage = ev.Error.Message
+		if isErrFrame {
+			if ev.Error != nil {
+				b.errType = ev.Error.Type
+				b.errMessage = ev.Error.Message
+			} else {
+				b.errType = cmp.Or(ev.Type, "error")
+				b.errMessage = string(trimmed)
+			}
 			b.errRaw = string(trimmed)
 			b.mu.Unlock()
-			return emit("error", trimmed)
+			if err := emit("error", trimmed); err != nil {
+				return err
+			}
+			// End the pipe immediately on terminal SSE errors so anthropic-sdk-go's
+			// DumpResponse(true) never hangs waiting on a keep-alive connection.
+			return io.EOF
 		}
 
+		finishNow := false
 		switch ev.Type {
 		case "content_block_start":
+			if ev.Index < 0 {
+				b.mu.Unlock()
+				return streamProtocolErrorf("anthropic: negative content block index %d", ev.Index)
+			}
 			var block struct {
 				Type string `json:"type"`
 				ID   string `json:"id"`
@@ -442,10 +477,24 @@ func (b *anthropicSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				b.openBlocks[ev.Index] = block.Type
 			}
 			if block.Type == "tool_use" {
+				if block.ID == "" {
+					b.mu.Unlock()
+					return streamProtocolErrorf("anthropic: tool_use block missing id")
+				}
+				if _, dup := b.toolIndex[block.ID]; dup {
+					b.mu.Unlock()
+					return streamProtocolErrorf("anthropic: duplicate tool_use id %q", block.ID)
+				}
 				b.sawToolUse = true
 				b.toolIndex[block.ID] = ev.Index
+				b.openToolIDs[ev.Index] = block.ID
+				b.openToolArgs[ev.Index] = &strings.Builder{}
 			}
 		case "content_block_delta":
+			if ev.Index < 0 {
+				b.mu.Unlock()
+				return streamProtocolErrorf("anthropic: negative content block index %d", ev.Index)
+			}
 			var delta struct {
 				Type        string `json:"type"`
 				Text        string `json:"text"`
@@ -458,13 +507,35 @@ func (b *anthropicSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				return streamProtocolErrorf("decode anthropic content delta: %w", err)
 			}
 			if delta.Type == "input_json_delta" {
-				if b.openBlocks[ev.Index] != "tool_use" {
+				blockType := b.openBlocks[ev.Index]
+				if blockType != "tool_use" && blockType != "server_tool_use" {
 					b.mu.Unlock()
 					return streamProtocolErrorf("anthropic: tool arguments outside a tool block")
 				}
+				if blockType == "tool_use" {
+					if buf := b.openToolArgs[ev.Index]; buf != nil {
+						buf.WriteString(delta.PartialJSON)
+					}
+				}
 			}
 		case "content_block_stop":
+			if ev.Index < 0 {
+				b.mu.Unlock()
+				return streamProtocolErrorf("anthropic: negative content block index %d", ev.Index)
+			}
+			if b.openBlocks[ev.Index] == "tool_use" {
+				if id := b.openToolIDs[ev.Index]; id != "" {
+					b.closedTools[id] = true
+				}
+				if buf := b.openToolArgs[ev.Index]; buf != nil {
+					if raw := strings.TrimSpace(buf.String()); raw != "" && !json.Valid([]byte(raw)) {
+						b.invalidToolJSON = true
+					}
+				}
+			}
 			delete(b.openBlocks, ev.Index)
+			delete(b.openToolIDs, ev.Index)
+			delete(b.openToolArgs, ev.Index)
 		case "message_delta":
 			if len(ev.Delta) > 0 {
 				var delta struct {
@@ -480,6 +551,9 @@ func (b *anthropicSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 						b.mu.Unlock()
 						return &StreamClosedError{Truncated: true, Reason: "anthropic: tool call turn ended abnormally (" + delta.StopReason + ")"}
 					}
+					if !b.hasOpenToolLocked() {
+						finishNow = true
+					}
 				}
 			}
 		case "message_stop":
@@ -493,6 +567,12 @@ func (b *anthropicSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 		}
 		if err := emit(evName, trimmed); err != nil {
 			return err
+		}
+		if finishNow {
+			if err := emit("message_stop", []byte(`{"type":"message_stop"}`)); err != nil {
+				return err
+			}
+			return io.EOF
 		}
 		if ev.Type == "message_stop" {
 			return io.EOF
@@ -625,7 +705,13 @@ func (c *anthropicStreamConsumer) HandlePart(part fantasy.StreamPart, emit func(
 		}
 		return emit(Event{Kind: EventReasoningDelta, Reasoning: &r}, nil)
 	case fantasy.StreamPartTypeToolInputStart:
-		idx := c.boundary.lookupToolIndex(part.ID)
+		if part.ProviderExecuted {
+			return true
+		}
+		idx, ok := c.boundary.lookupToolIndex(part.ID)
+		if !ok {
+			return true
+		}
 		return emit(Event{
 			Kind: EventToolCallStart,
 			ToolCall: &ToolCallDelta{
@@ -635,7 +721,13 @@ func (c *anthropicStreamConsumer) HandlePart(part fantasy.StreamPart, emit func(
 			},
 		}, nil)
 	case fantasy.StreamPartTypeToolInputDelta:
-		idx := c.boundary.lookupToolIndex(part.ID)
+		if part.ProviderExecuted {
+			return true
+		}
+		idx, ok := c.boundary.lookupToolIndex(part.ID)
+		if !ok {
+			return true
+		}
 		return emit(Event{
 			Kind: EventToolCallArgsDelta,
 			ToolCall: &ToolCallDelta{
@@ -644,7 +736,13 @@ func (c *anthropicStreamConsumer) HandlePart(part fantasy.StreamPart, emit func(
 			},
 		}, nil)
 	case fantasy.StreamPartTypeToolInputEnd:
-		idx := c.boundary.lookupToolIndex(part.ID)
+		if part.ProviderExecuted {
+			return true
+		}
+		idx, ok := c.boundary.lookupToolIndex(part.ID)
+		if !ok || !c.boundary.isToolClosed(part.ID) {
+			return true
+		}
 		return emit(Event{
 			Kind:     EventToolCallEnd,
 			ToolCall: &ToolCallDelta{Index: idx},
@@ -653,12 +751,20 @@ func (c *anthropicStreamConsumer) HandlePart(part fantasy.StreamPart, emit func(
 		if !c.flushUsage(emit) {
 			return false
 		}
-		stopReason, _, _, sawToolUse := c.boundary.terminalInfo()
+		stopReason, _, hasOpenTool, sawToolUse, invalidToolJSON := c.boundary.terminalInfo()
 		if stopReason == "" {
 			stopReason = string(part.FinishReason)
 		}
+		if hasOpenTool {
+			emit(Event{}, &StreamClosedError{Truncated: true, Reason: "anthropic: tool block missing content_block_stop"})
+			return false
+		}
 		if isAbnormalAnthropicStop(stopReason) && sawToolUse {
 			emit(Event{}, &StreamClosedError{Truncated: true, Reason: "anthropic: tool call turn ended abnormally (" + stopReason + ")"})
+			return false
+		}
+		if invalidToolJSON {
+			emit(Event{}, &StreamClosedError{Truncated: true, Reason: "anthropic: tool call arguments are not valid JSON"})
 			return false
 		}
 		return emit(Event{Kind: EventDone, StopReason: stopReason}, nil)
@@ -670,16 +776,24 @@ func (c *anthropicStreamConsumer) Finish(emit func(Event, error) bool) {
 	if !c.flushUsage(emit) {
 		return
 	}
-	stopReason, sawStop, hasOpenTool, sawToolUse := c.boundary.terminalInfo()
+	stopReason, sawStop, hasOpenTool, sawToolUse, invalidToolJSON := c.boundary.terminalInfo()
+	if hasOpenTool {
+		emit(Event{}, &StreamClosedError{Truncated: true, Reason: "anthropic: tool block missing content_block_stop"})
+		return
+	}
 	if isAbnormalAnthropicStop(stopReason) && sawToolUse {
 		emit(Event{}, &StreamClosedError{Truncated: true, Reason: "anthropic: tool call turn ended abnormally (" + stopReason + ")"})
 		return
 	}
-	if stopReason != "" && !hasOpenTool {
+	if invalidToolJSON {
+		emit(Event{}, &StreamClosedError{Truncated: true, Reason: "anthropic: tool call arguments are not valid JSON"})
+		return
+	}
+	if stopReason != "" {
 		emit(Event{Kind: EventDone, StopReason: stopReason}, nil)
 		return
 	}
-	if sawStop && !hasOpenTool {
+	if sawStop {
 		return
 	}
 	emit(Event{}, &StreamClosedError{Truncated: true})
@@ -690,29 +804,92 @@ func (c *anthropicStreamConsumer) MapError(err error, emit func(Event, error) bo
 		return nil
 	}
 	if errType, errMsg, raw := c.boundary.streamErrorInfo(); raw != "" {
-		return newStreamError("anthropic stream error", errType, "", SanitizeErrorTextWithSecrets(errMsg, c.apiKey), c.apiKey, errMsg)
+		return newStreamError("anthropic stream error", errType, "", SanitizeErrorTextWithSecrets(errMsg, c.apiKey), c.apiKey, raw)
 	}
 	// Fantasy requires both message_delta(stop_reason) and message_stop before
 	// emitting Finish; when a stream delivered an explicit stop_reason or
 	// message_stop cleanly without open tool blocks, accept that terminal.
 	var providerErr *fantasy.ProviderError
 	if errors.As(err, &providerErr) && errors.Is(providerErr.Cause, io.ErrUnexpectedEOF) {
-		stopReason, sawStop, hasOpenTool, sawToolUse := c.boundary.terminalInfo()
+		stopReason, sawStop, hasOpenTool, sawToolUse, invalidToolJSON := c.boundary.terminalInfo()
+		if hasOpenTool {
+			return &StreamClosedError{Truncated: true, Reason: "anthropic: tool block missing content_block_stop"}
+		}
 		if isAbnormalAnthropicStop(stopReason) && sawToolUse {
 			return &StreamClosedError{Truncated: true, Reason: "anthropic: tool call turn ended abnormally (" + stopReason + ")"}
 		}
-		if stopReason != "" && !hasOpenTool {
+		if invalidToolJSON {
+			return &StreamClosedError{Truncated: true, Reason: "anthropic: tool call arguments are not valid JSON"}
+		}
+		if stopReason != "" {
 			emit(Event{Kind: EventDone, StopReason: stopReason}, nil)
 			return nil
 		}
-		if sawStop && !hasOpenTool {
+		if sawStop {
 			return nil
 		}
 	}
 	return mapFantasyStreamError(c.ctx, "anthropic", err)
 }
 
+type anthropicToolPayload struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema"`
+}
+
+func anthropicToolPayloads(tools []ToolDef) []anthropicToolPayload {
+	out := make([]anthropicToolPayload, 0, len(tools))
+	for _, t := range tools {
+		out = append(out, anthropicToolPayload{
+			Name:        t.Name,
+			Description: t.Description,
+			InputSchema: rawSchema(t.Schema),
+		})
+	}
+	return out
+}
+
+// anthropicStripThinkingDoer wraps fantasyHTTPClient when thinking is disabled
+// or rejected so Fantasy v0.48.6's auto-adaptive thinking default for models
+// like claude-mythos-preview cannot re-inject a top-level "thinking" field.
+type anthropicStripThinkingDoer struct {
+	next anthoption.HTTPClient
+}
+
+func (d anthropicStripThinkingDoer) Do(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		body, err := io.ReadAll(req.Body)
+		_ = req.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Contains(body, []byte(`"thinking"`)) {
+			var top map[string]json.RawMessage
+			if json.Unmarshal(body, &top) == nil {
+				if _, ok := top["thinking"]; ok {
+					delete(top, "thinking")
+					if rewritten, err := json.Marshal(top); err == nil {
+						body = rewritten
+					}
+				}
+			}
+		}
+		req = req.Clone(req.Context())
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		req.ContentLength = int64(len(body))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(body)), nil
+		}
+	}
+	return d.next.Do(req)
+}
+
 func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Event, error] {
+	tools, toolErr := toFantasyTools(req.Tools)
+	if toolErr != nil {
+		return errorStreamSeq(&RequestError{Err: toolErr})
+	}
 	thinkingRejected := c.isFieldRejected(ProtocolAnthropic, "thinking", req.Model)
 	includeThinking := !thinkingRejected
 	budget := 0
@@ -750,18 +927,30 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 		if budget > 0 {
 			anthOpts.Thinking = &anthropic.ThinkingProviderOption{BudgetTokens: int64(budget)}
 		}
+		if len(req.Tools) > 0 {
+			// Preserve full raw tool schemas (e.g. additionalProperties:false),
+			// which Fantasy v0.48.6's anthropic toTools drops when rebuilding
+			// ToolInputSchemaParam from only properties/required.
+			anthOpts.ExtraBody = map[string]any{
+				"tools": anthropicToolPayloads(req.Tools),
+			}
+		}
 		call := fantasy.Call{
 			Prompt:          toAnthropicFantasyPrompt(req, includeThinking),
 			MaxOutputTokens: &maxTokens,
-			Tools:           toFantasyTools(req.Tools),
+			Tools:           tools,
 			ToolChoice:      toFantasyToolChoice(req.Tools, req.ToolChoice),
 			ProviderOptions: anthropic.NewProviderOptions(anthOpts),
 		}
 
+		var httpClient anthoption.HTTPClient = doer
+		if budget == 0 {
+			httpClient = anthropicStripThinkingDoer{next: doer}
+		}
 		providerOpts := []anthropic.Option{
 			anthropic.WithBaseURL(baseURL),
 			anthropic.WithAPIKey(fantasySDKKey(apiSecret)),
-			anthropic.WithHTTPClient(doer),
+			anthropic.WithHTTPClient(httpClient),
 		}
 		if c.UserAgent != "" {
 			providerOpts = append(providerOpts, anthropic.WithUserAgent(c.UserAgent))

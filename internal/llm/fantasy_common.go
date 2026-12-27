@@ -25,8 +25,9 @@ import (
 const fantasyAPIKeySentinel = "margo-no-api-key"
 
 // fantasyBaseURL validates rawURL via ValidateBaseURL and normalizes its /v1
-// suffix so each Fantasy provider appends its endpoint path exactly once
-// without duplicating or dropping custom API prefixes.
+// suffix with a trailing slash so each Fantasy provider appends its endpoint
+// path exactly once without duplicating custom API prefixes or mutating
+// URL.Path and discarding percent-encoded segments in URL.RawPath.
 func fantasyBaseURL(rawURL, protocol string) (string, error) {
 	if _, err := ValidateBaseURL(rawURL); err != nil {
 		return "", err
@@ -37,9 +38,9 @@ func fantasyBaseURL(rawURL, protocol string) (string, error) {
 		if !strings.HasSuffix(base, "/v1") {
 			base += "/v1"
 		}
-		return base, nil
+		return base + "/", nil
 	case ProtocolAnthropic:
-		return strings.TrimSuffix(base, "/v1"), nil
+		return strings.TrimSuffix(base, "/v1") + "/", nil
 	default:
 		return "", fmt.Errorf("unknown protocol %q", protocol)
 	}
@@ -115,16 +116,10 @@ func (d *fantasyHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	out := req.Clone(parentCtx)
 	// Rebuild headers from an explicit allowlist so ambient SDK environment
 	// variables (OPENAI_ORG_ID, OPENAI_PROJECT_ID, OPENAI_CUSTOM_HEADERS,
-	// ANTHROPIC_AUTH_TOKEN, ANTHROPIC_CUSTOM_HEADERS) never leak across clients.
+	// ANTHROPIC_AUTH_TOKEN, ANTHROPIC_CUSTOM_HEADERS) never leak across clients
+	// or override Content-Type / Content-Encoding on JSON requests.
 	headers := make(http.Header, 8)
-	if ct := req.Header.Get("Content-Type"); ct != "" {
-		headers.Set("Content-Type", ct)
-	} else {
-		headers.Set("Content-Type", "application/json")
-	}
-	if ce := req.Header.Get("Content-Encoding"); ce != "" {
-		headers.Set("Content-Encoding", ce)
-	}
+	headers.Set("Content-Type", "application/json")
 	headers.Set("Accept", "text/event-stream")
 	if d.userAgent != "" {
 		headers.Set("User-Agent", d.userAgent)
@@ -196,15 +191,20 @@ func (c *Client) prepareFantasyCall(ctx context.Context, protocol, sessionID str
 // toFantasyTools converts Margo tool definitions to Fantasy function tools.
 // Top-level JSON Schema "required" arrays are normalized from []any to []string
 // because Fantasy's Anthropic provider asserts ft.InputSchema["required"].([]string).
-func toFantasyTools(tools []ToolDef) []fantasy.Tool {
+// Malformed or non-object non-empty schemas fail instead of being silently
+// replaced with an unconstrained object.
+func toFantasyTools(tools []ToolDef) ([]fantasy.Tool, error) {
 	if len(tools) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make([]fantasy.Tool, 0, len(tools))
 	for _, t := range tools {
 		var schemaMap map[string]any
-		if err := json.Unmarshal(rawSchema(t.Schema), &schemaMap); err != nil || schemaMap == nil {
-			schemaMap = map[string]any{"type": "object"}
+		if err := json.Unmarshal(rawSchema(t.Schema), &schemaMap); err != nil {
+			return nil, fmt.Errorf("tool %q schema: %w", t.Name, err)
+		}
+		if schemaMap == nil {
+			return nil, fmt.Errorf("tool %q schema must be a JSON object", t.Name)
 		}
 		normalizeSchemaRequired(schemaMap)
 		out = append(out, fantasy.FunctionTool{
@@ -213,7 +213,7 @@ func toFantasyTools(tools []ToolDef) []fantasy.Tool {
 			InputSchema: schemaMap,
 		})
 	}
-	return out
+	return out, nil
 }
 
 func normalizeSchemaRequired(schemaMap map[string]any) {
@@ -271,13 +271,23 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 		go func() {
 			defer close(producerDone)
 			defer close(parts)
-			for part := range stream {
+			// Invoke the iterator callback directly instead of `for range`
+			// because Fantasy v0.48.6's OpenAI provider ignores a false return
+			// from yield(Warnings) and calls yield(Finish) afterward, which
+			// panics Go's range-over-func runtime on early exit.
+			stopped := false
+			stream(func(part fantasy.StreamPart) bool {
+				if stopped {
+					return false
+				}
 				select {
 				case parts <- part:
+					return true
 				case <-stop:
-					return
+					stopped = true
+					return false
 				}
-			}
+			})
 		}()
 		cleanup := sync.OnceFunc(func() {
 			if state != nil {
@@ -311,6 +321,11 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 				ev.Kind = EventReasoningDelta
 			}
 			if ev.Kind == EventDone {
+				if err := ctx.Err(); err != nil {
+					terminated = true
+					yield(Event{}, err)
+					return false
+				}
 				terminated = true
 			}
 			return yield(ev, nil)
@@ -343,27 +358,20 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 				yield(Event{}, &StreamIdleError{Idle: idle})
 				return
 			case part, ok := <-parts:
+				if err := ctx.Err(); err != nil {
+					if !flushBeforeAbort() {
+						return
+					}
+					yield(Event{}, err)
+					return
+				}
 				if !ok {
 					if !terminated {
-						if err := ctx.Err(); err != nil {
-							if !flushBeforeAbort() {
-								return
-							}
-							yield(Event{}, err)
-							return
-						}
 						consumer.Finish(emit)
 					}
 					return
 				}
 				if part.Type == fantasy.StreamPartTypeError {
-					if err := ctx.Err(); err != nil {
-						if !flushBeforeAbort() {
-							return
-						}
-						yield(Event{}, err)
-						return
-					}
 					cleanup()
 					if mapped := consumer.MapError(part.Error, emit); mapped != nil {
 						emit(Event{}, mapped)

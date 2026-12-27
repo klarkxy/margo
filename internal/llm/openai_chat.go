@@ -48,8 +48,9 @@ func supportsChatCacheKey(p Provider, model string) bool {
 }
 
 const (
-	fantasyPartChatEvent fantasy.StreamPartType = "margo_chat_event"
-	chatEventMetaKey                            = "margo_chat_event"
+	fantasyPartChatEvent     fantasy.StreamPartType = "margo_chat_event"
+	fantasyPartChatUsagePing fantasy.StreamPartType = "margo_chat_usage_ping"
+	chatEventMetaKey                                = "margo_chat_event"
 )
 
 type chatEventOptionData struct {
@@ -196,19 +197,24 @@ func toOpenAIChatFantasyPrompt(req Request) fantasy.Prompt {
 	return prompt
 }
 
-// chatSSEBoundary adapts three github.com/charmbracelet/openai-go
-// v0.0.0-20260921175203-216db9e71b83 ssestream gaps at the wire boundary:
+// chatSSEBoundary adapts github.com/charmbracelet/openai-go
+// v0.0.0-20260921175203-216db9e71b83 ssestream and apijson gaps at the wire
+// boundary:
 //  1. ssestream.Next treats `"error": null` as an error because gjson.Exists is
 //     true for JSON null; strip top-level null error fields.
 //  2. ssestream.Next ignores `event: error` frames whose payload lacks a top-
 //     level "error" field (or is non-JSON/[DONE]); capture the raw payload and
-//     surface a sentinel JSON error so ssestream returns *ssestream.StreamError.
+//     surface a sentinel JSON error (then close with io.EOF) so ssestream
+//     returns *ssestream.StreamError without hanging on keep-alive connections.
 //  3. ssestream.Next returns (false, nil) for both `data: [DONE]` and premature
-//     EOF; record sawDone so missing finish_reason after [DONE] is distinguished
-//     from a truncated socket close.
+//     EOF; record sawDone and return io.EOF after [DONE] so missing [DONE] is
+//     always distinguished from a clean terminal stream.
+//  4. apijson decodes chunks leniently (e.g. number -> string, bool -> int);
+//     strictly validate typed Chat chunk fields and reject type mismatches or
+//     negative tool indices as *StreamProtocolError.
 //
 // Removable once upstream openai-go fixes null error handling, event:error
-// dispatch, and [DONE] vs EOF signaling.
+// dispatch, [DONE] vs EOF signaling, and strict JSON decoding.
 type chatSSEBoundary struct {
 	sawDone atomic.Bool
 
@@ -235,7 +241,10 @@ func (b *chatSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 		trimmed := bytes.TrimSpace(data)
 		if event == "error" {
 			b.setRawError(string(data))
-			return emit("", []byte(`{"error":"margo_sse_error"}`))
+			if err := emit("", []byte(`{"error":"margo_sse_error"}`)); err != nil {
+				return err
+			}
+			return io.EOF
 		}
 		if len(trimmed) == 0 {
 			return nil
@@ -247,26 +256,64 @@ func (b *chatSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			}
 			return io.EOF
 		}
-		if bytes.Contains(data, []byte(`"error"`)) {
+		if bytes.Contains(trimmed, []byte(`"error"`)) {
 			var probe map[string]json.RawMessage
-			if json.Unmarshal(data, &probe) == nil {
-				if rawErr, ok := probe["error"]; ok && bytes.Equal(bytes.TrimSpace(rawErr), []byte("null")) {
-					delete(probe, "error")
-					if cleaned, err := json.Marshal(probe); err == nil {
-						data = cleaned
+			if json.Unmarshal(trimmed, &probe) == nil {
+				if rawErr, ok := probe["error"]; ok {
+					if bytes.Equal(bytes.TrimSpace(rawErr), []byte("null")) {
+						delete(probe, "error")
+						if cleaned, err := json.Marshal(probe); err == nil {
+							trimmed = cleaned
+						}
+					} else {
+						b.setRawError(string(trimmed))
+						if err := emit(event, trimmed); err != nil {
+							return err
+						}
+						return io.EOF
 					}
 				}
 			}
 		}
-		return emit(event, data)
+		var check struct {
+			Choices []struct {
+				Index int `json:"index"`
+				Delta struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					ToolCalls        []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Type     string `json:"type"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *chatUsage `json:"usage"`
+		}
+		if err := json.Unmarshal(trimmed, &check); err != nil {
+			return streamProtocolErrorf("decode openai chat stream event: %w", err)
+		}
+		for _, ch := range check.Choices {
+			for _, tc := range ch.Delta.ToolCalls {
+				if tc.Index < 0 {
+					return streamProtocolErrorf("openai chat: negative tool call index %d", tc.Index)
+				}
+			}
+		}
+		return emit(event, trimmed)
 	})
 }
 
 type chatStreamState struct {
 	openCalls     chatToolStream
-	usage         chatUsageAccumulator
 	usageMu       sync.Mutex
-	pendingUsage  []Usage
+	usage         chatUsageAccumulator
+	usageDirty    bool
 	finishReason  string
 	hasContent    bool
 	hasReasoning  bool
@@ -274,42 +321,37 @@ type chatStreamState struct {
 	answerStarted bool
 }
 
-func (s *chatStreamState) appendUsage(delta Usage) {
-	s.usageMu.Lock()
-	s.pendingUsage = append(s.pendingUsage, delta)
-	s.usageMu.Unlock()
-}
-
-func (s *chatStreamState) drainPendingUsage() []Usage {
+func (s *chatStreamState) recordUsage(u chatUsage) Usage {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
-	if len(s.pendingUsage) == 0 {
-		return nil
+	if delta := s.usage.add(u); delta != (Usage{}) {
+		s.usageDirty = true
 	}
-	out := make([]Usage, len(s.pendingUsage))
-	copy(out, s.pendingUsage)
-	s.pendingUsage = s.pendingUsage[:0]
-	return out
+	return s.usage.sent
 }
 
-func (s *chatStreamState) flushPendingUsageToParts(yield func(fantasy.StreamPart) bool) bool {
-	for _, u := range s.drainPendingUsage() {
-		delta := u
-		if !yield(chatEventPart(Event{Kind: EventUsage, Usage: &delta})) {
-			return false
-		}
-	}
-	return true
+func (s *chatStreamState) consumeUsageDirty() bool {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	dirty := s.usageDirty
+	s.usageDirty = false
+	return dirty
 }
 
-func (s *chatStreamState) flushPendingUsageToEmit(emit func(Event, error) bool) bool {
-	for _, u := range s.drainPendingUsage() {
-		delta := u
-		if !emit(Event{Kind: EventUsage, Usage: &delta}, nil) {
-			return false
-		}
+func (s *chatStreamState) parsedUsage() Usage {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	return s.usage.sent
+}
+
+func usageDelta(cur, prev Usage) Usage {
+	return Usage{
+		UncachedInput: cur.UncachedInput - prev.UncachedInput,
+		CacheRead:     cur.CacheRead - prev.CacheRead,
+		CacheWrite:    cur.CacheWrite - prev.CacheWrite,
+		Output:        cur.Output - prev.Output,
+		Reasoning:     cur.Reasoning - prev.Reasoning,
 	}
-	return true
 }
 
 func chatUsageFromSDK(u openaisdk.CompletionUsage) chatUsage {
@@ -347,9 +389,13 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 		effort = ""
 	}
 
+	tools, toolErr := toFantasyTools(req.Tools)
+	if toolErr != nil {
+		return errorStreamSeq(&RequestError{Err: toolErr})
+	}
 	call := fantasy.Call{
 		Prompt:     toOpenAIChatFantasyPrompt(req),
-		Tools:      toFantasyTools(req.Tools),
+		Tools:      tools,
 		ToolChoice: toFantasyToolChoice(req.Tools, req.ToolChoice),
 	}
 
@@ -401,10 +447,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 			if !chunk.JSON.Usage.Valid() {
 				return fantasy.Usage{}, metadata
 			}
-			if delta := st.usage.add(chatUsageFromSDK(chunk.Usage)); delta != (Usage{}) {
-				st.appendUsage(delta)
-			}
-			cur := st.usage.sent
+			cur := st.recordUsage(chatUsageFromSDK(chunk.Usage))
 			return fantasy.Usage{
 				InputTokens:     int64(cur.UncachedInput),
 				OutputTokens:    int64(cur.Output),
@@ -415,8 +458,10 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 		}
 
 		streamExtra := func(chunk openaisdk.ChatCompletionChunk, yield func(fantasy.StreamPart) bool, extraCtx map[string]any) (map[string]any, bool) {
-			if !st.flushPendingUsageToParts(yield) {
-				return extraCtx, false
+			if st.consumeUsageDirty() {
+				if !yield(fantasy.StreamPart{Type: fantasyPartChatUsagePing}) {
+					return extraCtx, false
+				}
 			}
 			wrappedYield := func(part fantasy.StreamPart) bool {
 				if part.Type == fantasy.StreamPartTypeReasoningDelta && part.Delta != "" {
@@ -463,17 +508,10 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 					}
 				}
 				if choice.FinishReason != "" {
+					// Record finish_reason and defer tool-call flushing and
+					// abnormal-finish checks until [DONE] so trailing usage-only
+					// frames are still billed and missing [DONE] fails cleanly.
 					st.finishReason = choice.FinishReason
-					if isAbnormalChatFinish(choice.FinishReason) && (st.sawToolCalls || len(st.openCalls.order) > 0) {
-						yield(fantasy.StreamPart{
-							Type:  fantasy.StreamPartTypeError,
-							Error: &StreamClosedError{Truncated: true, Reason: "tool call turn ended abnormally (" + choice.FinishReason + ")"},
-						})
-						return extraCtx, false
-					}
-					if !st.openCalls.flush(true, emitPart) {
-						return extraCtx, false
-					}
 				}
 			}
 			return extraCtx, true
@@ -549,18 +587,31 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 }
 
 type openAIChatConsumer struct {
-	ctx      context.Context
-	apiKey   string
-	boundary *chatSSEBoundary
-	state    *chatStreamState
+	ctx          context.Context
+	apiKey       string
+	boundary     *chatSSEBoundary
+	state        *chatStreamState
+	emittedUsage Usage
 }
 
 func (c *openAIChatConsumer) FlushUsage(emit func(Event, error) bool) bool {
-	return c.state.flushPendingUsageToEmit(emit)
+	return c.flushUsage(emit)
+}
+
+func (c *openAIChatConsumer) flushUsage(emit func(Event, error) bool) bool {
+	target := c.state.parsedUsage()
+	delta := usageDelta(target, c.emittedUsage)
+	if delta == (Usage{}) {
+		return true
+	}
+	c.emittedUsage = target
+	return emit(Event{Kind: EventUsage, Usage: &delta}, nil)
 }
 
 func (c *openAIChatConsumer) HandlePart(part fantasy.StreamPart, emit func(Event, error) bool) bool {
 	switch part.Type {
+	case fantasyPartChatUsagePing:
+		return c.flushUsage(emit)
 	case fantasyPartChatEvent:
 		if data, ok := part.ProviderMetadata[chatEventMetaKey].(*chatEventOptionData); ok {
 			return emit(data.Event, nil)
@@ -581,33 +632,34 @@ func (c *openAIChatConsumer) HandlePart(part fantasy.StreamPart, emit func(Event
 }
 
 func (c *openAIChatConsumer) Finish(emit func(Event, error) bool) {
-	if !c.boundary.sawDone.Load() && c.state.finishReason == "" {
-		emit(Event{}, &StreamClosedError{Truncated: true})
-		return
-	}
 	c.complete(emit)
 }
 
 func (c *openAIChatConsumer) complete(emit func(Event, error) bool) bool {
-	if !c.state.flushPendingUsageToEmit(emit) {
+	if !c.flushUsage(emit) {
 		return false
 	}
-	if !c.boundary.sawDone.Load() && c.state.finishReason == "" {
+	if !c.boundary.sawDone.Load() {
 		emit(Event{}, &StreamClosedError{Truncated: true})
 		return false
 	}
+	parsed := c.state.parsedUsage()
 	if c.state.finishReason == "" {
-		if len(c.state.openCalls.order) > 0 && (c.state.usage.sent == (Usage{}) || c.state.openCalls.hasIncompleteOrInvalidArgs()) {
+		if len(c.state.openCalls.order) > 0 && (parsed == (Usage{}) || c.state.openCalls.hasIncompleteOrInvalidArgs()) {
 			emit(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-tool-call without finish_reason"})
 			return false
 		}
-		if c.state.usage.sent == (Usage{}) && c.state.hasReasoning && !c.state.hasContent {
+		if parsed == (Usage{}) && c.state.hasReasoning && !c.state.hasContent {
 			emit(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-reasoning without finish_reason or usage"})
 			return false
 		}
 	}
 	if isAbnormalChatFinish(c.state.finishReason) && (c.state.sawToolCalls || len(c.state.openCalls.order) > 0) {
 		emit(Event{}, &StreamClosedError{Truncated: true, Reason: "tool call turn ended abnormally (" + c.state.finishReason + ")"})
+		return false
+	}
+	if len(c.state.openCalls.order) > 0 && c.state.openCalls.hasInvalidToolJSON() {
+		emit(Event{}, &StreamClosedError{Truncated: true, Reason: "tool call arguments are not valid JSON"})
 		return false
 	}
 	if !c.state.openCalls.flush(true, emit) {
@@ -618,7 +670,7 @@ func (c *openAIChatConsumer) complete(emit func(Event, error) bool) bool {
 }
 
 func (c *openAIChatConsumer) MapError(err error, emit func(Event, error) bool) error {
-	if !c.state.flushPendingUsageToEmit(emit) {
+	if !c.flushUsage(emit) {
 		return nil
 	}
 	// Fantasy emits NewIncompleteStreamError (wrapping io.ErrUnexpectedEOF)
@@ -641,10 +693,9 @@ func (c *openAIChatConsumer) MapError(err error, emit func(Event, error) bool) e
 			Usage *chatUsage `json:"usage"`
 		}
 		if json.Unmarshal([]byte(raw), &usageEnvelope) == nil && usageEnvelope.Usage != nil {
-			if delta := c.state.usage.add(*usageEnvelope.Usage); delta != (Usage{}) {
-				if !emit(Event{Kind: EventUsage, Usage: &delta}, nil) {
-					return nil
-				}
+			c.state.recordUsage(*usageEnvelope.Usage)
+			if !c.flushUsage(emit) {
+				return nil
 			}
 		}
 		se := chatStreamError(raw, c.apiKey)
@@ -677,6 +728,19 @@ func (s *chatToolStream) hasIncompleteOrInvalidArgs() bool {
 		}
 		raw := strings.TrimSpace(c.allArgs.String())
 		if raw == "" || !json.Valid([]byte(raw)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *chatToolStream) hasInvalidToolJSON() bool {
+	for _, c := range s.order {
+		if c.start.ID == "" || c.start.Name == "" {
+			return true
+		}
+		raw := strings.TrimSpace(c.allArgs.String())
+		if raw != "" && !json.Valid([]byte(raw)) {
 			return true
 		}
 	}
