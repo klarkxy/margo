@@ -154,10 +154,11 @@ func (e *Engine) ReviewRequest(ctx context.Context, id string) (ReviewProgress, 
 				return ReviewProgress{}, ErrRequestGone
 			}
 		} else {
-			// No start event yet. Only scan current PRs, never the journal.
-			for _, view := range e.Snapshot().PRs {
-				if view.Request != nil && view.Request.ID == id {
-					key = view.Key
+			// No start event yet. Only scan current in-memory requests, never the journal
+			// or a cloned public snapshot.
+			for candidate, pending := range e.prs {
+				if req := e.book.Request(candidate); req != nil && req.ID == id && pending != nil {
+					key = candidate
 					break
 				}
 			}

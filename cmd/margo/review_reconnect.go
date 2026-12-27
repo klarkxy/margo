@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
@@ -40,7 +41,10 @@ func (w *reviewWait) read(ctx context.Context, c *api.Client) (engine.ReviewProg
 		w.interrupted = a.ID
 		// Only the live actor can supply a checked target for the pending
 		// request. Once confirmed, queue time belongs to the user's wait.
-		if confirmed && p.State == "retry" && p.Target != nil {
+		if confirmed && p.State == "retry" && p.RequestID == w.receipt.RequestID &&
+			strings.EqualFold(p.Account, w.receipt.Account) {
+			// Target controls cancellation only. A valid adopted retry may be
+			// temporarily non-cancellable while its PR is publishing.
 			return p, nil
 		}
 		return engine.ReviewProgress{}, errHandoff

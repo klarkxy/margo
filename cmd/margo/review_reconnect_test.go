@@ -322,7 +322,8 @@ func TestReceiptReconnectServeFileGap(t *testing.T) {
 			_ = enc.Encode(map[string]string{"code": "identity_pending"})
 		case 2:
 			p := transferProgress("retry")
-			p.Target = &engine.ReviewTarget{Account: "me", RequestID: receiptID, Head: "head"}
+			// The replacement has the matching request but cannot cancel it yet.
+			p.Target = nil
 			_ = enc.Encode(p)
 		default:
 			_ = enc.Encode(completedProgress())
