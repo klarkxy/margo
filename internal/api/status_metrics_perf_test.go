@@ -373,6 +373,25 @@ func TestMetricsAllETagTracksResponse(t *testing.T) {
 	if got := done.Header().Get("ETag"); got == "" || got == next || updated.DoneJobs != 1 || updated.Usage.Output != 17 {
 		t.Fatalf("completed job: ETag %q, body %s", got, done.Body)
 	}
+	// Read the populated cache through the HTTP handler. Neither a caller's
+	// local edits nor the next response may alter the bytes kept for reuse.
+	want := bytes.Clone(done.Body.Bytes())
+	h.metricsCache.mu.Lock()
+	stored := h.metricsCache.response
+	h.metricsCache.mu.Unlock()
+	if !bytes.Equal(stored.body, want) || stored.etag != done.Header().Get("ETag") {
+		t.Fatal("non-empty metrics response was not cached")
+	}
+	clear(done.Body.Bytes())
+	hit := get("", http.StatusOK)
+	if !bytes.Equal(hit.Body.Bytes(), want) || hit.Header().Get("ETag") != stored.etag {
+		t.Fatal("cache hit lost the completed job")
+	}
+	clear(hit.Body.Bytes())
+	if !bytes.Equal(stored.body, want) {
+		t.Fatal("response mutated the cached metrics")
+	}
+	get(stored.etag, http.StatusNotModified)
 }
 
 func seedLargeAttemptJournal(tb testing.TB, stateDir string, total, recent int, now time.Time) {

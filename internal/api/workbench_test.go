@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -202,7 +201,7 @@ func TestTimelineIncludesWaitRequestAndPublication(t *testing.T) {
 	}
 }
 
-func TestTrendUsesAllAttemptsAndClonesCache(t *testing.T) {
+func TestTrendUsesAllAttemptsBeyondRecentLimit(t *testing.T) {
 	base := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
 	var attempts []engine.AttemptView
 	for i := range 52 {
@@ -217,18 +216,6 @@ func TestTrendUsesAllAttemptsAndClonesCache(t *testing.T) {
 	}
 	if count != 52 || total != int64(m.Usage.Total()) || len(m.Recent) != 20 {
 		t.Fatalf("trend count %d tokens %d recent %d", count, total, len(m.Recent))
-	}
-	cached, err := newMetricsResponse(m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.Trend[0].Reviews = 0
-	var restored Metrics
-	if err := json.Unmarshal(cached.body, &restored); err != nil {
-		t.Fatal(err)
-	}
-	if len(restored.Trend) == 0 || restored.Trend[0].Reviews != 24 {
-		t.Fatal("cache aliases trend")
 	}
 	attempts[0].FinishedAt = base.AddDate(-3, 0, 0)
 	if n := len(metricTrend(attempts, time.Time{}, time.Time{})); n > 48 || n < 2 {
