@@ -8,19 +8,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/runner"
-	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 func (a *App) prActions(c *ui.Context, it PRItem, d *prDetails) {
 	disabled := !a.canAct() || a.isBusy("pr.action") || a.isBusy("pr.preview")
-	ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Wrap().Gap(sp2).AlignItems(ui.Center).Children(func() {
 		switch {
 		case it.Attention == attnReconcile:
 			if ui.PrimaryButton(c, a.T("pr.reconcile")).Disabled(disabled).Clicked() {
@@ -29,11 +27,11 @@ func (a *App) prActions(c *ui.Context, it PRItem, d *prDetails) {
 		case it.Kind == kindRunning && (it.View.Publishing || it.Draft != nil && it.Draft.Posting):
 			muted(c, a.T("stage.publishing"))
 		case it.Kind == kindRunning || it.View.Request != nil:
-			if ui.Button(c, a.T("pr.stop")).Disabled(disabled).Clicked() {
+			if a.targetButton(ui.Button(c, a.T("pr.stop")), disabled).Clicked() {
 				a.askReview(it, "stop")
 			}
 		case it.Draft != nil && it.Draft.Status == store.DraftOpen && it.Kind != kindClosed:
-			if ui.PrimaryButton(c, a.T("pr.publish")).Disabled(disabled || !a.snap.Status.Workbench || d.draft.ID != it.Draft.ID || d.draftErr != nil || it.View.Head == "").Clicked() {
+			if ui.PrimaryButton(c, a.T("pr.publish")).Disabled(disabled || !a.snap.Status.Workbench || !d.readyToPost(it)).Clicked() {
 				a.previewPublication(it, d)
 			}
 			if dangerButton(c, a.T("pr.discard")).Disabled(disabled).Clicked() {
@@ -43,7 +41,8 @@ func (a *App) prActions(c *ui.Context, it PRItem, d *prDetails) {
 			if modelFailure(it.failureAttempt()) && ui.Button(c, a.T("failure.models")).Clicked() {
 				a.jumpSettings("models")
 			}
-			if ui.PrimaryButton(c, a.T("common.retry")).Disabled(disabled).Clicked() {
+			_, retryable := a.retryTarget(it)
+			if a.targetButton(ui.PrimaryButton(c, a.T("common.retry")), disabled || !retryable).Clicked() {
 				a.reviewAgain(it)
 			}
 		case it.Kind != kindClosed:
@@ -58,10 +57,14 @@ func (a *App) prActions(c *ui.Context, it PRItem, d *prDetails) {
 }
 func (a *App) reviewAgain(it PRItem) {
 	m := manualForm{open: true, repo: it.Repo, number: strconv.Itoa(it.Number)}
-	// A single retry is a manual request, like "margo jobs retry".
-	// Batch retries use watch publication policy and require a separate preview.
-	if at := it.failureAttempt(); at != nil && it.Attention == attnFailed {
-		m.retryID, m.head, m.account = at.ID, it.View.Head, a.identity()
+	// Failed attempts never fall back to an unpinned manual submission.
+	if it.Attention == attnFailed {
+		target, ok := a.retryTarget(it)
+		if !ok {
+			return
+		}
+		at := it.failureAttempt()
+		m.retryID, m.lastAttemptID, m.head, m.account = target.AttemptID, target.LastAttemptID, target.Head, target.Account
 		if at.Params != nil {
 			m.params = *at.Params
 			m.params.Fresh = false
@@ -93,8 +96,7 @@ func (a *App) manualDialog(c *ui.Context) {
 			num, err := strconv.Atoi(strings.TrimSpace(m.number))
 			ok := store.ValidRepoName(repo) && err == nil && num > 0 && a.canAct()
 			if m.retryID != "" {
-				it, found := a.selectedPR()
-				if !found || m.head != it.View.Head || m.account != a.identity() || it.Key != prKey(repo, num) || it.View.Request != nil || it.View.Running != nil || !slices.Contains(failedIDs([]PRItem{it}), m.retryID) {
+				if !a.retryCurrent(*m, repo, num) {
 					ui.Text(c, a.T("pr.changed")).TextColor(pal(c).Danger)
 					ok = false
 				} else {
@@ -102,21 +104,7 @@ func (a *App) manualDialog(c *ui.Context) {
 				}
 			}
 			if a.dialogButtons(c, &m.open, a.T("pr.start"), ok && !a.isBusy("pr.action"), false) {
-				params := m.params
-				want := prRef(repo, num)
-				var key state.PRKey
-				a.do("pr.action", func(ctx context.Context) error {
-					var err error
-					key, _, err = a.client.RequestReview(ctx, want, params, "tray")
-					return err
-				}, func(err error) {
-					if err != nil {
-						a.toastErr(err)
-						return
-					}
-					a.openPR(key.FullName(), key.Number)
-					a.toast(a.T("pr.requested"))
-				})
+				a.submitReview(*m, repo, num)
 			}
 		})
 	})
@@ -130,24 +118,49 @@ func (a *App) askReview(it PRItem, action string) {
 	if it.View.Running != nil {
 		dialog.attemptID = it.View.Running.ID
 	}
-	if it.Draft != nil {
-		dialog.id, dialog.intent = it.Draft.ID, it.Draft.PublishIntentID
+	if it.Draft != nil && action != "stop" {
+		dialog.id, dialog.intent, dialog.draftHead = it.Draft.ID, it.Draft.PublishIntentID, it.Draft.HeadSHA
 	}
 	a.prs.dialog = dialog
 }
 
 func (a *App) openHistorical(id, key string) {
 	var result api.DraftReview
+	legacy, account := !a.snap.Status.Workbench, a.identity()
 	a.query("pr.preview", func(ctx context.Context) error {
-		var err error
-		result, err = a.client.DraftReview(ctx, id, nil)
-		return err
+		if !legacy {
+			var err error
+			result, err = a.client.DraftReview(ctx, id, nil)
+			// A non-nil list, including [], identifies reviews with complete
+			// recheck and partial-receipt metadata.
+			if err != nil || result.PendingRecheckIDs != nil {
+				return err
+			}
+		}
+		d, body, err := a.client.DraftPreview(ctx, id, nil)
+		if err != nil {
+			return err
+		}
+		if d.ID != id {
+			return store.ErrDraftNotFound
+		}
+		if legacy {
+			result = api.DraftReview{Owner: d.Owner, Repo: d.Repo, Number: d.Number, HeadSHA: d.HeadSHA, Body: body}
+		} else if result.HeadSHA != d.HeadSHA || prKey(result.Owner+"/"+result.Repo, result.Number) != prKey(d.Owner+"/"+d.Repo, d.Number) {
+			return store.ErrDraftNotFound
+		}
+		result.Rechecks, result.Incomplete = d.ReviewRechecks(), coverageIncomplete(d)
+		result.PendingRechecks, result.PendingRecheckIDs = len(d.PendingRechecks), d.PendingRechecks
+		if d.Posted != nil && d.Posted.Partial {
+			result.Partial, result.PlannedVerdict = true, d.Posted.Verdict
+		}
+		return nil
 	}, func(err error) {
 		if err != nil {
 			a.toastErr(err)
 			return
 		}
-		if a.prs.selected == key && key == prKey(result.Owner+"/"+result.Repo, result.Number) {
+		if a.identity() == account && a.prs.selected == key && key == prKey(result.Owner+"/"+result.Repo, result.Number) {
 			a.prs.dialog = reviewDialog{open: true, action: "older", key: key, preview: result, head: result.HeadSHA}
 		}
 	})
@@ -157,6 +170,7 @@ func (a *App) previewPublication(it PRItem, d *prDetails) {
 	a.askReview(it, "publish")
 	q := a.prs.dialog
 	a.prs.dialog.open = false
+	q.detail = d
 	q.drops = d.drops()
 	a.query("pr.preview", func(ctx context.Context) error {
 		var err error
@@ -167,7 +181,7 @@ func (a *App) previewPublication(it PRItem, d *prDetails) {
 			a.toastErr(err)
 			return
 		}
-		if !a.reviewValid(q) || a.prs.detail != d || !slices.Equal(d.drops(), q.drops) {
+		if !a.reviewValid(q) {
 			a.toast(a.T("pr.changed"))
 			return
 		}
@@ -182,20 +196,20 @@ func (a *App) reviewValid(q reviewDialog) bool {
 		return false
 	}
 	if q.action == "stop" {
-		if it.View.Publishing || it.Draft != nil && it.Draft.Posting {
+		if !a.snap.Status.TargetedActions || Page(a.page) != PagePRs || it.View.Publishing || it.Draft != nil && it.Draft.Posting ||
+			(q.requestID == "" && q.attemptID == "") {
 			return false
 		}
-		if q.requestID != "" {
-			return it.View.Request != nil && it.View.Request.ID == q.requestID
-		}
-		return q.attemptID != "" && it.View.Running != nil && it.View.Running.ID == q.attemptID
+		req, running := it.View.Request, it.View.Running
+		return (req == nil && q.requestID == "" || req != nil && req.ID != "" && req.ID == q.requestID) &&
+			(running == nil && q.attemptID == "" || running != nil && running.ID == q.attemptID)
 	}
 	d := it.Draft
-	if d == nil || d.ID != q.id || d.Posting || it.View.Publishing || d.PublishIntentID != q.intent {
+	if d == nil || d.ID != q.id || d.HeadSHA != q.draftHead || d.Posting || it.View.Publishing || d.PublishIntentID != q.intent {
 		return false
 	}
 	if q.action == "reconcile" {
-		return q.intent != "" && d.HasPublishIntent
+		return q.intent != "" && d.HasPublishIntent && q.identity != ""
 	}
 	if d.HasPublishIntent || d.Status != store.DraftOpen || it.Kind == kindClosed {
 		return false
@@ -203,8 +217,15 @@ func (a *App) reviewValid(q reviewDialog) bool {
 	if q.action == "discard" {
 		return true
 	}
-	return q.action == "publish" && a.snap.Status.Workbench && q.identity != "" && a.snap.AuthErr == nil && a.snap.Auth.IdentityError == "" && q.head != "" &&
-		q.head == q.preview.HeadSHA && q.head == d.HeadSHA && prKey(q.preview.Owner+"/"+q.preview.Repo, q.preview.Number) == q.key
+	if q.action == "takeover" {
+		return d.CanTakeOver && d.PublishStatus == engine.PublicationDeferred && q.identity != "" && q.draftHead != "" &&
+			(q.head == "" || strings.EqualFold(q.draftHead, q.head)) && (q.detail == nil || q.detail == a.prs.detail)
+	}
+	if q.action != "publish" || q.preview.PendingRechecks > 0 || q.detail == nil || a.prs.detail != q.detail || !q.detail.readyToPost(it) || !slices.Equal(q.detail.drops(), q.drops) {
+		return false
+	}
+	return a.snap.Status.Workbench && q.identity != "" && a.snap.AuthErr == nil && a.snap.Auth.IdentityError == "" &&
+		strings.EqualFold(q.head, q.preview.HeadSHA) && prKey(q.preview.Owner+"/"+q.preview.Repo, q.preview.Number) == q.key
 }
 
 func (a *App) prDialogs(c *ui.Context) {
@@ -213,13 +234,36 @@ func (a *App) prDialogs(c *ui.Context) {
 		w, h := c.Size()
 		ui.Column(c).Width(min(680, w-96)).Gap(sp3).Children(func() {
 			ui.Text(c, a.T("pr."+q.action)).FontSize(fsSection).Bold()
-			ui.Text(c, q.key+"  "+shortHead(q.head)).Selectable()
+			ui.Text(c, q.key+"  "+shortHead(fallback(q.draftHead, q.head))).Selectable()
+			if q.draftHead != "" && q.head != "" && !strings.EqualFold(q.draftHead, q.head) {
+				ui.Text(c, a.Tf("delivery.otherHead", shortHead(q.head))).FillWidth().TextColor(pal(c).Warning)
+			}
 			if q.action == "publish" || q.action == "older" {
 				if q.action == "publish" {
-					ui.Text(c, a.Tf("pr.publishAs", q.identity, len(q.preview.Comments), len(q.drops)))
+					ui.Text(c, a.Tf("pr.publishAs", q.identity, len(q.preview.Comments), len(q.drops))).FillWidth()
 				}
 				ui.Scroll(c).Height(min(470, h-255)).FillWidth().Children(func() {
 					ui.Column(c).FillWidth().Gap(sp2).Padding(sp2).Children(func() {
+						if q.action == "older" {
+							if q.preview.Incomplete {
+								chip(c, a.T("pr.partial"), toneWarning).AlignSelf(ui.Start)
+							}
+							if q.preview.Partial {
+								a.partialPublication(c, q.preview.PlannedVerdict)
+							}
+							if q.preview.PendingRechecks > 0 {
+								ui.Text(c, a.Tf("delivery.pending", q.preview.PendingRechecks)).TextColor(pal(c).Warning).FillWidth()
+							}
+							a.recheckDetails(c, q.preview.Rechecks, q.preview.PendingRecheckIDs, q.preview.Partial)
+						} else if q.preview.Incomplete || q.detail != nil && coverageIncomplete(q.detail.draft) {
+							ui.Text(c, a.T("delivery.confirmPartial")).TextColor(pal(c).Warning).FillWidth()
+						}
+						if q.action == "publish" && q.preview.ResolutionReplies > 0 {
+							muted(c, a.Tf("delivery.resolutions", q.preview.ResolutionReplies)).FillWidth()
+						}
+						if q.preview.BodyTruncated {
+							ui.Text(c, a.T("delivery.truncated")).TextColor(pal(c).Warning).FillWidth()
+						}
 						renderMD(c, q.preview.Body)
 						for _, line := range q.preview.Comments {
 							ui.Text(c, fmt.Sprintf("%s:%d", line.Path, line.Line)).FontWeight(600).FillWidth()
@@ -228,6 +272,9 @@ func (a *App) prDialogs(c *ui.Context) {
 					})
 				})
 			} else {
+				if q.action == "reconcile" && q.identity != "" {
+					ui.Text(c, a.Tf("delivery.account", q.identity)).FillWidth()
+				}
 				ui.Text(c, a.T("pr.ask."+q.action)).FillWidth()
 			}
 			if q.action == "older" {
@@ -240,7 +287,12 @@ func (a *App) prDialogs(c *ui.Context) {
 			if !valid {
 				ui.Text(c, a.T("pr.changed")).TextColor(pal(c).Danger)
 			}
-			if a.dialogButtons(c, &q.open, a.T("pr."+q.action), valid && !a.isBusy("pr.action"), q.action == "discard" || q.action == "stop") {
+			label := a.T("pr." + q.action)
+			switch q.action {
+			case "takeover", "reconcile", "publish":
+				label = a.T("delivery.confirm." + q.action)
+			}
+			if a.dialogButtons(c, &q.open, label, valid && !a.isBusy("pr.action"), q.action == "discard" || q.action == "stop") {
 				a.executeReview(*q)
 			}
 		})
@@ -252,12 +304,30 @@ func (a *App) executeReview(q reviewDialog) {
 		a.toast(a.T("pr.changed"))
 		return
 	}
+	if q.action == "stop" {
+		epoch := a.targetEpoch
+		target := engine.ReviewTarget{RequestID: q.requestID, AttemptID: q.attemptID, Head: q.head, Account: q.identity}
+		a.do("pr.action", func(ctx context.Context) error {
+			return a.client.CancelReviewTarget(ctx, q.key, target)
+		}, func(err error) {
+			if epoch != a.targetEpoch || a.prs.selected != q.key {
+				return
+			}
+			if err != nil {
+				a.targetError(err)
+			} else {
+				a.toast(a.T("common.done"))
+			}
+		})
+		return
+	}
+	original := a.prs.detail
+	previous, hadEdit := a.prs.exclusions[q.id][q.findingID]
 	var result runner.PostResult
 	changed := errors.New(a.T("pr.changed"))
 	a.do("pr.action", func(ctx context.Context) error {
 		var err error
-		switch q.action {
-		case "publish":
+		if q.action == "publish" || q.action == "reconcile" {
 			auth, e := a.client.GitHubAuth(ctx, true, false)
 			if e != nil {
 				return e
@@ -265,6 +335,9 @@ func (a *App) executeReview(q reviewDialog) {
 			if auth.IdentityError != "" || !strings.EqualFold(auth.VerifiedLogin, q.identity) {
 				return changed
 			}
+		}
+		switch q.action {
+		case "publish":
 			latest, e := a.client.DraftReview(ctx, q.id, q.drops)
 			if e != nil {
 				return e
@@ -272,13 +345,18 @@ func (a *App) executeReview(q reviewDialog) {
 			if !reflect.DeepEqual(q.preview, latest) {
 				return changed
 			}
-			result, err = a.client.PostDraftAs(ctx, q.id, q.drops, q.identity, q.head)
+			if q.preview.Digest != "" {
+				result, err = a.client.PostDraftConfirmed(ctx, q.id, q.drops, q.identity, q.draftHead, q.preview.Digest)
+			} else {
+				// Older workbench services still get the account, head and client-side comparison.
+				result, err = a.client.PostDraftAs(ctx, q.id, q.drops, q.identity, q.draftHead)
+			}
+		case "takeover":
+			err = a.client.TakeOverDraft(ctx, q.id, q.draftHead, q.identity)
 		case "reconcile":
-			result, err = a.client.ReconcileDraft(ctx, q.id, q.intent)
+			result, err = a.client.ReconcileDraftAs(ctx, q.id, q.intent, q.identity)
 		case "discard":
 			err = a.client.DiscardDraft(ctx, q.id)
-		case "stop":
-			err = a.client.CancelReview(ctx, q.key)
 		default:
 			return changed
 		}
@@ -289,18 +367,30 @@ func (a *App) executeReview(q reviewDialog) {
 		} else {
 			a.toast(a.T("common.done"))
 		}
-		if err == nil && q.id != "" {
-			delete(a.prs.exclusions, q.id)
+		if err == nil && a.identity() == q.identity {
+			switch q.action {
+			case "takeover":
+				// A poll may already have replaced the deferred draft. Apply
+				// only the requested change, without undoing a newer choice.
+				d := a.prs.detail
+				current, edited := a.prs.exclusions[q.id][q.findingID]
+				if q.detail != nil && q.findingID != "" && d != nil && d.key == q.key && d.head == q.head &&
+					d.draftID == q.id && d.account == q.identity && edited == hadEdit && current == previous {
+					a.excludeFinding(d, q.findingID, q.exclude)
+				}
+			case "publish", "discard", "reconcile":
+				delete(a.prs.exclusions, q.id)
+			}
 		}
 		if q.action == "publish" || q.action == "reconcile" {
 			if a.identity() == q.identity {
 				if a.prs.receipts == nil {
 					a.prs.receipts = map[string]postReceipt{}
 				}
-				a.prs.receipts[q.key] = postReceipt{id: q.id, identity: q.identity, head: q.head, result: result, err: err}
+				a.prs.receipts[q.key] = postReceipt{id: q.id, identity: q.identity, head: q.draftHead, result: result, err: err}
 			}
 		}
-		if a.prs.detail != nil && a.prs.detail.key == q.key {
+		if d := a.prs.detail; d != nil && d.key == q.key && (q.action != "takeover" || d == original) {
 			a.prs.detail = nil
 		}
 	})
@@ -317,152 +407,6 @@ func failedIDs(rows []PRItem) []string {
 		}
 	}
 	return out
-}
-
-func (a *App) previewRetry(ids []string) {
-	if len(ids) == 0 || a.prs.batch.running() {
-		return
-	}
-	var preview engine.BatchPreview
-	rev, login := a.snap.Config.Revision, a.identity()
-	filter := engine.BatchFilter{AttemptIDs: slices.Clone(ids)}
-	a.query("batch", func(ctx context.Context) error {
-		var err error
-		preview, err = a.client.PreviewBatchRetry(ctx, filter)
-		return err
-	}, func(err error) {
-		if err != nil {
-			a.toastErr(err)
-			return
-		}
-		if login != a.identity() || rev != a.snap.Config.Revision {
-			a.toast(a.T("pr.changed"))
-			return
-		}
-		a.prs.batch = batchView{open: true, preview: preview, id: "tray-" + preview.ID, revision: rev, excluded: map[string]bool{}}
-	})
-}
-
-func batchEligible(item engine.BatchItem) bool {
-	return item.AttemptID != "" && (item.Status == "ready" || item.Status == "verify")
-}
-
-// The preview items drive both the checkboxes and the submitted scope.
-// Aggregate counters cannot add a task that wasn't shown as selectable.
-func (b batchView) selection() (ids []string, total int) {
-	for _, item := range b.preview.Items {
-		if !batchEligible(item) {
-			continue
-		}
-		total++
-		if !b.excluded[item.AttemptID] {
-			ids = append(ids, item.AttemptID)
-		}
-	}
-	return ids, total
-}
-
-func (a *App) retryBatch(action string) {
-	b := a.prs.batch
-	commit := engine.BatchCommit{PreviewID: b.preview.ID, Account: b.preview.Account, BatchID: b.id}
-	if action == "commit" {
-		if !a.batchValid(b) {
-			a.toast(a.T("pr.changed"))
-			return
-		}
-		commit.AttemptIDs, _ = b.selection()
-		if len(commit.AttemptIDs) == 0 {
-			return
-		}
-	}
-	var result engine.BatchProgress
-	a.do("batch", func(ctx context.Context) error {
-		var err error
-		switch action {
-		case "commit":
-			result, err = a.client.CommitBatchRetry(ctx, commit)
-		case "stop":
-			result, err = a.client.StopBatchRetry(ctx, b.progress.BatchID)
-		default:
-			result, err = a.client.BatchRetryProgress(ctx, b.progress.BatchID)
-		}
-		return err
-	}, func(err error) {
-		if err != nil {
-			a.toastErr(err)
-			return
-		}
-		if a.prs.batch.id == b.id {
-			a.prs.batch.progress = result
-		}
-	})
-}
-
-func (a *App) batchValid(b batchView) bool {
-	return a.canAct() && b.revision == a.snap.Config.Revision && b.preview.Account != "" && strings.EqualFold(b.preview.Account, a.identity()) && (b.preview.ExpiresAt.IsZero() || time.Now().Before(b.preview.ExpiresAt))
-}
-func (a *App) batchDialog(c *ui.Context) {
-	b := &a.prs.batch
-	ui.Modal(c.Key("batch"), &b.open, func() {
-		_, h := c.Size()
-		ui.Column(c).Width(520).Gap(sp3).Children(func() {
-			preview := b.progress.BatchID == ""
-			selected, total := b.selection()
-			items := b.progress.Items
-			if preview {
-				items = b.preview.Items
-				ui.Text(c, a.Tf("pr.batchConfirm", len(selected), total, b.preview.Account)).Bold()
-				ui.Text(c, a.T("pr.batchWarning")).TextColor(pal(c).Warning).FillWidth()
-				if !a.batchValid(*b) {
-					ui.Text(c, a.T("pr.changed")).TextColor(pal(c).Danger)
-				}
-			} else {
-				ui.Text(c, a.T("pr.batch")).Bold()
-			}
-			ui.Scroll(c).MaxHeight(min(330, h-290)).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Gap(sp2).Children(func() {
-					for _, it := range items {
-						line := prID(it.Key) + "  " + shortHead(it.Head) + "  " + a.stage(it.Status)
-						if it.Reason != "" && it.Reason != it.Status {
-							line += "  " + a.stage(it.Reason)
-						}
-						if preview && batchEligible(it) {
-							include := !b.excluded[it.AttemptID]
-							if ui.Checkbox(c.Key(it.AttemptID), &include, line).Changed() {
-								if include {
-									delete(b.excluded, it.AttemptID)
-								} else {
-									b.excluded[it.AttemptID] = true
-								}
-							}
-						} else {
-							ui.Text(c, line).Selectable().FillWidth()
-						}
-					}
-				})
-			})
-			busy := a.isBusy("batch") || !a.canAct()
-			ui.Row(c).FillWidth().Gap(sp2).Justify(ui.End).Children(func() {
-				if ui.Button(c, a.T("common.close")).Clicked() {
-					b.open = false
-				}
-				if preview {
-					if ui.PrimaryButton(c, a.T("common.retry")).Disabled(busy || !a.batchValid(*b) || len(selected) == 0).Clicked() {
-						a.retryBatch("commit")
-					}
-				} else if b.running() {
-					if ui.Button(c, a.T("common.refresh")).Disabled(busy).Clicked() {
-						a.retryBatch("refresh")
-					}
-					if dangerButton(c, a.T("pr.stopBatch")).Disabled(busy).Clicked() {
-						a.retryBatch("stop")
-					}
-				} else {
-					chip(c, a.T("common.done"), toneNeutral)
-				}
-			})
-		})
-	})
 }
 
 func init() {
@@ -507,7 +451,7 @@ func init() {
 		"pr.reconcile":     {"核对发布结果", "Check publication", "公開結果を照合"},
 		"pr.ask.stop":      {"取消此 PR 的审查请求或正在执行的审查？", "Cancel the request or running review for this PR?", "この PR の依頼または進行中のレビューを中止しますか？"},
 		"pr.ask.discard":   {"草稿将被丢弃，无法恢复。", "This will permanently discard the draft.", "この下書きを破棄すると元に戻せません。"},
-		"pr.ask.reconcile": {"核对上次提交到 GitHub 的结果，再决定是否需要重试。", "Check the previous GitHub submission before retrying.", "再試行の前に GitHub への前回の送信結果を確認します。"},
+		"pr.ask.reconcile": {"将核对上次发布。如果只发出了一部分，Margo 可能继续向 GitHub 发送剩余评论和审查正文，并完成回复、标签同步或清理未提交的审查。继续吗？", "Check the previous publication. If only part was sent, Margo may publish the remaining comments and review to GitHub, finish replies, sync labels or clean up pending reviews. Continue?", "前回の公開結果を照合します。一部のみ送信済みの場合、残りのコメントやレビューを GitHub に送信し、返信、ラベル同期、未送信レビューの削除を行うことがあります。続けますか？"},
 		"pr.publishAs":     {"以 @%s 发布，行内评论 %d 条，已排除 %d 条", "Posting as @%s · %d inline · %d excluded", "@%s として公開、行内 %d 件、除外 %d 件"},
 		"pr.batchConfirm":  {"已选 %d / %d 个重试任务 · @%s", "Selected %d of %d retries · @%s", "再試行 %d / %d 件選択 · @%s"},
 		"pr.stopBatch":     {"停止剩余任务", "Stop remaining jobs", "残りを停止"},

@@ -108,7 +108,7 @@ func TestDisabledToolRetryLimitSurvivesCheckpoint(t *testing.T) {
 		errs:      []error{nil, nil, nil, interrupted},
 	}
 	initial := []llm.Part{{Kind: llm.PartText, Text: "task"}}
-	if _, err := Run(t.Context(), first, cfg, initial); !errors.Is(err, interrupted) || saved.CompletedTurns != 3 || saved.FormatRetries != 1 {
+	if _, err := Run(t.Context(), first, cfg, initial); !errors.Is(err, interrupted) || saved.CompletedTurns != 0 || saved.FormatRetries != 0 || saved.DisabledToolTurns != 2 || len(saved.Messages) != 1 {
 		t.Fatalf("unexpected interruption: turn=%d retries=%d err=%v", saved.CompletedTurns, saved.FormatRetries, err)
 	}
 	if got := saved.ToolFailureStreaks["read_file"]; got != 0 {
@@ -123,12 +123,14 @@ func TestDisabledToolRetryLimitSurvivesCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Resume = &restored
-	second := &fakeStreamer{responses: [][]llm.Event{refused, textEvents(`{}`, "stop")}}
+	// Corrections are attempt-local. A new correction disables tools again,
+	// but it must not grant two more retries to the same worker.
+	second := &fakeStreamer{responses: [][]llm.Event{textEvents("invalid", "stop"), refused, textEvents(`{}`, "stop")}}
 	res, err := Run(t.Context(), second, cfg, initial)
-	if err == nil || !strings.Contains(err.Error(), "disabled tools") || len(second.requests) != 1 || second.requests[0].ToolChoice != llm.ToolChoiceNone {
+	if err == nil || !strings.Contains(err.Error(), "disabled tools") || len(second.requests) != 2 || second.requests[0].ToolChoice == llm.ToolChoiceNone || second.requests[1].ToolChoice != llm.ToolChoiceNone {
 		t.Fatalf("rejected tool retry budget reset: requests=%d err=%v", len(second.requests), err)
 	}
-	if tool.calls != 0 || res.Stats.FormatRetries != 1 || res.Stats.Turns != 4 || res.Usage != (llm.Usage{UncachedInput: 10, Output: 2}) {
+	if tool.calls != 0 || res.Stats.FormatRetries != 1 || res.Stats.Turns != 2 || res.Usage != (llm.Usage{UncachedInput: 20, Output: 4}) {
 		t.Fatalf("tool calls=%d stats=%+v delta=%+v", tool.calls, res.Stats, res.Usage)
 	}
 	last := res.Messages[len(res.Messages)-1]

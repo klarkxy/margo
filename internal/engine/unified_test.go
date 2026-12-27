@@ -186,7 +186,8 @@ func TestUnifiedPullNextAction(t *testing.T) {
 		h.releasePoll()
 		h.advance(time.Millisecond)
 		first := h.awaitStarted()
-		h.finishAndWait(first.ID, tooLargeResult())
+		// Exercise deduplication with a retryable selection. Size refusals are tested separately.
+		h.finishAndWait(first.ID, ExecResult{Err: fmt.Errorf("review failed")})
 		sel := RetryIntent{Key: first.PR, Head: "ABC", AttemptID: first.ID}
 		if n, err := h.engine.RegisterRetries(h.ctx, []RetryIntent{sel, sel}); err != nil || n != 1 {
 			t.Fatalf("accepted=%d err=%v", n, err)

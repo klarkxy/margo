@@ -4,11 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"iter"
 	"net/http"
 	"strings"
 )
+
+// NeedsBoundedOutput identifies Chat routes where the gateway's implicit
+// completion limit can be much larger than a useful review turn. Match the
+// upstream model, including under group prefixes, never the selection alias.
+func (c *Client) NeedsBoundedOutput(model string) bool {
+	return (c.Provider.Protocol == "" || c.Provider.Protocol == ProtocolOpenAIChat) && isDeepSeekFlash(model)
+}
+
+func isDeepSeekFlash(model string) bool {
+	return strings.EqualFold(model[strings.LastIndexByte(model, '/')+1:], "deepseek-v4.1-flash")
+}
 
 func openAIChatPayload(req Request) map[string]any {
 	payload := map[string]any{
@@ -40,7 +50,17 @@ func openAIChatPayload(req Request) map[string]any {
 		payload["reasoning_effort"] = req.Effort
 	}
 	if req.MaxTokens > 0 {
-		payload["max_completion_tokens"] = req.MaxTokens
+		if isDeepSeekFlash(req.Model) {
+			// DeepSeek Chat uses max_tokens for reasoning and visible text.
+			payload["max_tokens"] = req.MaxTokens
+			// A stream replay can clear low effort. Omitting it would
+			// select the upstream high default on a bounded turn.
+			if req.Effort == "" {
+				payload["reasoning_effort"] = "low"
+			}
+		} else {
+			payload["max_completion_tokens"] = req.MaxTokens
+		}
 	}
 	return payload
 }
@@ -327,7 +347,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	if withKey {
 		payload["prompt_cache_key"] = session
 	}
-	withEffort := req.Effort != "" && !c.isFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model)
+	withEffort := payload["reasoning_effort"] != nil && !c.isFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model)
 	if !withEffort {
 		delete(payload, "reasoning_effort")
 	}
@@ -373,11 +393,19 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	var openCalls chatToolStream
 	finishReason := ""
 	finished := false
-	var hasContent, hasReasoning bool
+	var hasContent, hasReasoning, answerStarted bool
+	// A partially identified call is output, but is not a callable tool.
+	// Carry that fact on the diagnostic without flushing arguments or
+	// emitting a synthetic event to stream consumers.
+	failure := func(data string) *StreamError {
+		err := chatStreamError(data, apiKey(c.Provider))
+		err.answerStarted = answerStarted
+		return err
+	}
 	var usage chatUsageAccumulator
 	return iterateSSE(ctx, resp, idle, func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
 		if msg.Event == "error" && (msg.Data == "" || msg.Data == "[DONE]") {
-			yield(Event{}, chatStreamError(msg.Data, apiKey(c.Provider)))
+			yield(Event{}, failure(msg.Data))
 			return false
 		}
 		if msg.Data == "" {
@@ -427,10 +455,10 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 		}
 		if err := json.Unmarshal([]byte(msg.Data), &chunk); err != nil {
 			if msg.Event == "error" {
-				yield(Event{}, chatStreamError(msg.Data, apiKey(c.Provider)))
+				yield(Event{}, failure(msg.Data))
 				return false
 			}
-			yield(Event{}, fmt.Errorf("decode openai chat stream event: %w", err))
+			yield(Event{}, streamProtocolErrorf("decode openai chat stream event: %w", err))
 			return false
 		}
 		// Even a failed request can carry a final usage record. Report it
@@ -443,12 +471,13 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 			}
 		}
 		if msg.Event == "error" || len(chunk.Error) > 0 && string(chunk.Error) != "null" {
-			yield(Event{}, chatStreamError(msg.Data, apiKey(c.Provider)))
+			yield(Event{}, failure(msg.Data))
 			return false
 		}
 		for _, choice := range chunk.Choices {
 			if choice.Delta.Content != "" {
 				hasContent = true
+				answerStarted = answerStarted || strings.TrimSpace(choice.Delta.Content) != ""
 				if !yield(Event{Kind: EventTextDelta, Text: choice.Delta.Content}, nil) {
 					return false
 				}
@@ -464,6 +493,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 				if !openCalls.delta(call.Index, call.ID, call.Function.Name, call.Function.Arguments, yield) {
 					return false
 				}
+				answerStarted = answerStarted || len(openCalls.order) > 0
 			}
 			if choice.FinishReason != "" {
 				finishReason = choice.FinishReason
@@ -505,7 +535,7 @@ func (s *chatToolStream) delta(index int, id, name, args string, yield func(Even
 		s.order = append(s.order, c)
 	}
 	if id != "" && c.start.ID != "" && id != c.start.ID || name != "" && c.start.Name != "" && name != c.start.Name {
-		yield(Event{}, errors.New("openai chat: conflicting tool call identity"))
+		yield(Event{}, streamProtocolErrorf("openai chat: conflicting tool call identity"))
 		return false
 	}
 	if !c.started {
@@ -533,7 +563,7 @@ func (s *chatToolStream) flush(finish bool, yield func(Event, error) bool) bool 
 			if !finish {
 				break
 			}
-			yield(Event{}, errors.New("openai chat: incomplete tool call identity"))
+			yield(Event{}, streamProtocolErrorf("openai chat: incomplete tool call identity"))
 			return false
 		}
 		if !yield(Event{Kind: EventToolCallStart, ToolCall: &c.start}, nil) {

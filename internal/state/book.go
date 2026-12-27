@@ -89,6 +89,7 @@ func clonePostRecord(r store.PostRecord) store.PostRecord {
 	r.ReplyIDs = maps.Clone(r.ReplyIDs)
 	r.RootCommentIDs = maps.Clone(r.RootCommentIDs)
 	r.ReviewIDs = slices.Clone(r.ReviewIDs)
+	r.PendingReviewIDs = slices.Clone(r.PendingReviewIDs)
 	r.Quarantined = slices.Clone(r.Quarantined)
 	r.Dropped = slices.Clone(r.Dropped)
 	r.Rechecks = slices.Clone(r.Rechecks)
@@ -97,6 +98,8 @@ func clonePostRecord(r store.PostRecord) store.PostRecord {
 }
 
 func clonePublishIntent(p store.PublishIntent) store.PublishIntent {
+	p.PartReviewIDs = slices.Clone(p.PartReviewIDs)
+	p.PendingReviewIDs = slices.Clone(p.PendingReviewIDs)
 	p.Dropped = slices.Clone(p.Dropped)
 	p.Rechecks = slices.Clone(p.Rechecks)
 	p.RecheckCommentIDs = maps.Clone(p.RecheckCommentIDs)
@@ -230,7 +233,7 @@ func validBookDraftID(id string) error {
 }
 
 func newBookToken() (string, error) {
-	var token [16]byte
+	var token [store.PublishIDLength / 2]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return "", err
 	}
@@ -587,7 +590,7 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread 
 	if finish != nil {
 		doc.consumeRechecks(consumed, unread...)
 		doc.handoffRechecks(d, unread, rejected)
-		if len(d.PendingRechecks) == 0 {
+		if !d.CanWaitForRechecks() {
 			finish.Publish = nil
 		}
 	}
@@ -955,6 +958,24 @@ func (b *Book) updateUnconfirmedPublish(id, token, publishID string, fn func(dra
 	return tx.commit()
 }
 
+// SaveUnconfirmedReviews preserves partial publish evidence under the same
+// claim and intent checks as the verdict of a resumed submission.
+func (b *Book) SaveUnconfirmedReviews(id, token, publishID string, parts, pending []int64) error {
+	return b.updateUnconfirmedPublish(id, token, publishID, func(draft *store.Draft) {
+		draft.PublishIntent.PartReviewIDs = slices.Clone(parts)
+		draft.PublishIntent.PendingReviewIDs = slices.Clone(pending)
+	})
+}
+
+// SetUnconfirmedVerdict pins the verdict for a resumed primary submission.
+// The active claim and intent must still match and no receipt may exist.
+func (b *Book) SetUnconfirmedVerdict(id, token, publishID, verdict string) error {
+	return b.updateUnconfirmedPublish(id, token, publishID, func(draft *store.Draft) {
+		draft.PublishIntent.Verdict = verdict
+		draft.PublishIntent.LabelsSynced = false
+	})
+}
+
 func (b *Book) MarkPublishRejected422(id, token, publishID string) error {
 	return b.updateUnconfirmedPublish(id, token, publishID, func(draft *store.Draft) {
 		draft.PublishIntent.Rejected422 = true
@@ -1080,6 +1101,11 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 		}
 		if work.Reply == nil && !record.Partial {
 			for _, recheck := range work.Rechecks {
+				// Manual publication can include placeholders. They are not
+				// observations of the finding on this head.
+				if recheck.ExecutionFailed {
+					continue
+				}
 				setFindingStatus(clone, recheck.ID, recheck.Status, work.HeadSHA, publishedAt, record.ReviewID)
 			}
 		}
@@ -1106,6 +1132,7 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 			work.Posted.PublisherID = record.PublisherID
 			work.Posted.RootCommentIDs = maps.Clone(record.RootCommentIDs)
 		}
+		work.Posted.PendingReviewIDs = slices.Clone(record.PendingReviewIDs)
 		if len(record.ReviewIDs) > 0 {
 			work.Posted.ReviewIDs = slices.Clone(record.ReviewIDs)
 		}
@@ -1125,6 +1152,10 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 	work.RetryDrops = nil
 	if !keepIntent {
 		work.PublishIntent = nil
+	} else {
+		// From here the receipt is the sole source of cleanup obligations.
+		work.PublishIntent.PartReviewIDs = nil
+		work.PublishIntent.PendingReviewIDs = nil
 	}
 	sortDocFindings(clone)
 	tx.dirty[key] = true

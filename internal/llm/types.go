@@ -87,12 +87,13 @@ const (
 )
 
 type Part struct {
-	Kind       PartKind        `json:"kind"`
-	Text       string          `json:"text,omitempty"`
-	ToolUse    *ToolUse        `json:"tool_use,omitempty"`
-	ToolResult *ToolResult     `json:"tool_result,omitempty"`
-	Reasoning  *ReasoningBlock `json:"reasoning,omitempty"`
-	Cache      bool            `json:"-"`
+	Kind        PartKind        `json:"kind"`
+	Text        string          `json:"text,omitempty"`
+	ToolUse     *ToolUse        `json:"tool_use,omitempty"`
+	ToolResult  *ToolResult     `json:"tool_result,omitempty"`
+	Reasoning   *ReasoningBlock `json:"reasoning,omitempty"`
+	Cache       bool            `json:"-"`
+	AttemptOnly bool            `json:"-"` // A local reminder, never part of a persisted transcript.
 }
 
 type Message struct {
@@ -166,6 +167,7 @@ type HTTPError struct {
 	anthropicThinkingRejected   bool
 	quotaChecked                bool
 	quotaExhausted              bool
+	quotaHeaderOnly             bool
 	longUsageWindow             bool
 }
 
@@ -182,8 +184,7 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("model API returned HTTP %d: %s", e.StatusCode, body)
 }
 
-// IsQuotaExhausted reports whether this error represents an account/billing
-// quota exhaustion. Require an explicit billing signal on both 402 and 429.
+// IsQuotaExhausted requires an explicit billing or usage allowance signal.
 // A request-specific paid feature or a short rate limit is not enough.
 func (e *HTTPError) IsQuotaExhausted() bool {
 	if e == nil || (e.StatusCode != 402 && e.StatusCode != 429) {
@@ -192,10 +193,16 @@ func (e *HTTPError) IsQuotaExhausted() bool {
 	return e.quotaExhausted || !e.quotaChecked && isQuotaExhaustedBody(e.Body)
 }
 
-func isQuotaExhaustedCode(code string) bool {
-	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "insufficient_quota", "billing_hard_limit_reached", "credits_exhausted", "insufficient_balance":
-		return true
+func quotaCode(typ, code, body string) bool {
+	for _, token := range []string{typ, code} {
+		switch strings.ToLower(strings.TrimSpace(token)) {
+		case "insufficient_quota", "billing_hard_limit_reached", "credits_exhausted", "insufficient_balance":
+			return true
+		case "usage_limit_reached":
+			if !shortUsageRate.MatchString(body) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -208,22 +215,28 @@ func isQuotaExhaustedBody(body string) bool {
 	if strings.HasPrefix(trimmed, "{") {
 		var top map[string]any
 		if json.Unmarshal([]byte(trimmed), &top) == nil {
+			hasQuotaCode := func(fields map[string]any) bool {
+				return quotaCode(stringField(fields, "type"), codeField(fields, "code"), trimmed)
+			}
 			if respObj, ok := top["response"].(map[string]any); ok {
 				if nested, ok := respObj["error"].(map[string]any); ok {
-					if isQuotaExhaustedCode(stringField(nested, "type")) || isQuotaExhaustedCode(codeField(nested, "code")) {
+					if hasQuotaCode(nested) {
 						return true
 					}
 				}
 			}
 			if nested, ok := top["error"].(map[string]any); ok {
-				if isQuotaExhaustedCode(stringField(nested, "type")) || isQuotaExhaustedCode(codeField(nested, "code")) {
+				if hasQuotaCode(nested) {
 					return true
 				}
 			}
-			if isQuotaExhaustedCode(stringField(top, "type")) || isQuotaExhaustedCode(codeField(top, "code")) {
+			if hasQuotaCode(top) {
 				return true
 			}
 		}
+	}
+	if allowanceSummary(trimmed) && !shortUsageRate.MatchString(trimmed) {
+		return true
 	}
 	lower := strings.ToLower(trimmed)
 	for _, phrase := range []string{
@@ -240,8 +253,8 @@ func isQuotaExhaustedBody(body string) bool {
 			return true
 		}
 	}
-	if strings.Contains(lower, "exceeded your current quota") {
-		for _, rateHint := range []string{"per minute", "per_minute", "perminute", "requests per", "tokens per", "retry in "} {
+	if strings.Contains(lower, "exceeded your current quota") && !shortUsageRate.MatchString(lower) {
+		for _, rateHint := range []string{"requests per", "tokens per", "retry in "} {
 			if strings.Contains(lower, rateHint) {
 				return false
 			}
@@ -258,12 +271,30 @@ func (e *HTTPError) Retryable() bool {
 	return e.StatusCode == 429 || e.StatusCode >= 500
 }
 
+// RequestError is a permanent failure to send a model request, such as
+// a certificate or redirect policy rejection. Preserve the underlying cause.
+type RequestError struct{ Err error }
+
+func (e *RequestError) Error() string { return e.Err.Error() }
+func (e *RequestError) Unwrap() error { return e.Err }
+
 type TransportError struct{ Err error }
 
 func (e *TransportError) Error() string {
 	return "model API request failed: " + e.Err.Error()
 }
 func (e *TransportError) Unwrap() error { return e.Err }
+
+// StreamProtocolError identifies a malformed provider event, before the
+// model's completed reply is available for application-level validation.
+type StreamProtocolError struct{ Err error }
+
+func (e *StreamProtocolError) Error() string { return e.Err.Error() }
+func (e *StreamProtocolError) Unwrap() error { return e.Err }
+
+func streamProtocolErrorf(format string, args ...any) error {
+	return &StreamProtocolError{Err: fmt.Errorf(format, args...)}
+}
 
 type StreamClosedError struct {
 	Err       error
@@ -322,11 +353,12 @@ func (e *StreamIdleError) Error() string {
 }
 
 type StreamError struct {
-	Prefix  string
-	Type    string
-	Code    string
-	Summary string
-	status  *HTTPError
+	Prefix        string
+	Type          string
+	Code          string
+	Summary       string
+	status        *HTTPError
+	answerStarted bool // Includes buffered Chat tool deltas not yet safe to emit.
 }
 
 // Preserve the original stream diagnostic while letting the existing retry,
@@ -347,6 +379,19 @@ func (e *StreamError) Error() string {
 		return prefix
 	}
 	return prefix + ": " + e.Summary
+}
+
+// ReasoningOnlyTruncation recognizes gateways that send a typed stream
+// error instead of a completion when reasoning consumed the entire output.
+// Keep ordinary length finishes, validation errors and endpoint limits on
+// their existing paths. Only the sanitized provider summary is needed.
+func (e *StreamError) ReasoningOnlyTruncation() bool {
+	if e == nil || e.answerStarted || e.status != nil || !strings.EqualFold(e.Type, "api_error") ||
+		(e.Code != "" && !strings.EqualFold(e.Code, "api_error")) {
+		return false
+	}
+	s := strings.ToLower(e.Summary)
+	return strings.Contains(s, "an empty reply") && strings.Contains(s, "the whole output spent on reasoning")
 }
 
 func (e *StreamError) Retryable() bool {

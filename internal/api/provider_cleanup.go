@@ -18,6 +18,7 @@ const keyCleanupPath = configSavePath + "/retry-key-cleanup"
 // may include sensitive arguments in errors and must not be echoed here.
 type KeyCleanupResult struct {
 	Failed  []string `json:"failed"`
+	Check   []string `json:"check,omitempty"`
 	RetryID string   `json:"retry_id,omitempty"`
 }
 
@@ -43,7 +44,7 @@ func (s *keyCleanupState) save(file *ConfigFile, cfg store.Config, revision stri
 	}
 	s.pending = pending
 	s.id = ""
-	if pending != nil {
+	if pending != nil && len(pending.Failed()) != 0 {
 		s.id = rand.Text()
 	}
 	return rev, s.result(), nil
@@ -53,7 +54,7 @@ func (s *keyCleanupState) result() *KeyCleanupResult {
 	if s.pending == nil {
 		return &KeyCleanupResult{Failed: []string{}}
 	}
-	return &KeyCleanupResult{Failed: s.pending.Failed(), RetryID: s.id}
+	return &KeyCleanupResult{Failed: s.pending.Failed(), Check: s.pending.Check(), RetryID: s.id}
 }
 
 type cleanupRequest struct {

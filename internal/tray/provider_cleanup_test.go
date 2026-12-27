@@ -16,6 +16,18 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestCaseOnlyProviderChangeAlwaysNeedsManualCheck(t *testing.T) {
+	prior := store.Config{Providers: []store.ProviderConfig{{Name: "Gateway"}}}
+	for _, result := range []*api.KeyCleanupResult{nil, {Failed: []string{}}, {Failed: []string{}, Check: []string{"Gateway"}}} {
+		var notice keyCleanupNotice
+		saved := api.ConfigSnapshot{Config: store.Config{Providers: []store.ProviderConfig{{Name: "gateway"}}}, KeyCleanup: result}
+		notice.record(prior, saved)
+		if !slices.Equal(notice.check, []string{"Gateway"}) || len(notice.failed) != 0 || notice.id != "" {
+			t.Fatalf("unsafe notice: %+v", notice)
+		}
+	}
+}
+
 type cleanupFake struct {
 	*fakeClient
 	saveResult  *api.KeyCleanupResult

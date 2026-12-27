@@ -69,6 +69,9 @@ func (e *Engine) publishSnapshot(readiness string) {
 		BreakerOpenUntil: e.breakerOpenUntilForSelection(e.cfg.Model, e.clock.Now()),
 		PRs:              views,
 	}
+	if len(e.deferred) > 0 && (previous == nil || previous.Me != snap.Me || prevReadiness != readiness) {
+		e.draftMetaRev.Add(1)
+	}
 	e.snapshot.Store(snap)
 }
 
@@ -110,6 +113,10 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 	}
 	view.Last = e.lastFinished(pr.key)
 	view.Current = e.currentRun(pr, view)
+	if view.Current.State == "failed" {
+		eligible := e.retryEligible(pr, view)
+		view.Current.RetryEligible = &eligible
+	}
 	view.AttemptsRevision = pr.historyRev
 	return view
 }

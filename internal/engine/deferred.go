@@ -138,13 +138,20 @@ func (e *Engine) recordPublication(pr *prState, attemptID, draftID string, publi
 		}
 		return
 	}
-	pev := state.AttemptEvent{
-		Ev: state.EvPublished, ID: attemptID, At: e.clock.Now(),
-		DraftID: draftID, Publish: &publication,
-	}
-	if err := e.store.AppendAttempt(pev); err != nil {
+	if err := e.appendPublication(attemptID, draftID, publication); err != nil {
 		e.logf("publish event %s: %v", attemptID, err)
 	}
+	e.applyPublication(pr, attemptID, publication)
+}
+
+func (e *Engine) appendPublication(attemptID, draftID string, publication state.Publication) error {
+	return e.store.AppendAttempt(state.AttemptEvent{
+		Ev: state.EvPublished, ID: attemptID, At: e.clock.Now(),
+		DraftID: draftID, Publish: &publication,
+	})
+}
+
+func (e *Engine) applyPublication(pr *prState, attemptID string, publication state.Publication) {
 	if view, ok := e.attempts[attemptID]; ok {
 		pub := publication
 		view.Publish = &pub
@@ -191,6 +198,24 @@ func (e *Engine) queueDeferred(pr *prState, attemptID, draftID, head string, tri
 		key: pr.key, draftID: draftID, head: head, trigger: trigger, account: pub.Account,
 	}
 	e.logf("attempt %s: auto-post deferred (%s)", attemptID, pub.Reason)
+}
+
+// Keep the displayed hold in step with policy without shortening a
+// previously scheduled backoff or journaling the same decision every tick.
+func (e *Engine) updateDeferredHold(pr *prState, id, reason string, retryAt time.Time) {
+	view := e.attempts[id]
+	if view == nil || view.Publish == nil || view.Publish.Status != PublicationDeferred {
+		return
+	}
+	pub := *view.Publish
+	if pub.RetryAt.After(e.clock.Now()) && pub.RetryAt.After(retryAt) {
+		return
+	}
+	if pub.Reason == reason && pub.RetryAt.Equal(retryAt) {
+		return
+	}
+	pub.Reason, pub.RetryAt = reason, retryAt
+	e.recordPublication(pr, id, view.DraftID, pub)
 }
 
 // retryDeferredPublications re-evaluates every deferred auto-post. A cleared
@@ -255,6 +280,12 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		case draft.Status != store.DraftOpen:
 			e.abandonDeferred(pr, id, d, ReasonDraftHandled)
 			continue
+		case draft.BlocksAutoPost() && !draft.CanWaitForRechecks():
+			// An older journal may have deferred an independent failure.
+			// End only the publication hold, leaving the handoff intact.
+			delete(e.deferred, id)
+			e.recordPublication(pr, id, d.draftID, incompletePublication(d.draftID, len(draft.PendingRechecks) > 0))
+			continue
 		}
 		// An emergency stop or an account switch disables auto-post for
 		// good. Queued drafts must not come back when it is re-enabled.
@@ -288,6 +319,9 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), d.trigger)
 		if !ok {
 			if deferrableAutoPostReason(reason) {
+				if len(draft.PendingRechecks) == 0 {
+					e.updateDeferredHold(pr, id, string(reason), time.Time{})
+				}
 				continue
 			}
 			abandonReason := string(reason)
@@ -298,6 +332,7 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 			continue
 		}
 		if len(draft.PendingRechecks) > 0 {
+			e.updateDeferredHold(pr, id, ReasonRecheckPending, time.Time{})
 			continue
 		}
 		if id == d.draftID && draft.Reply != nil {

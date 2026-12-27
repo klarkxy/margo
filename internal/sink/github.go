@@ -226,11 +226,17 @@ func PostableFindingBlocksApproval(f finding.Finding) bool {
 }
 
 func Verdict(d store.Draft, drop map[string]bool) string {
+	incomplete := d.Coverage.IsIncomplete() || d.IsIncomplete()
 	if d.Posted != nil && d.Posted.Verdict != "" {
+		// Previewing an unconfirmed intent uses a synthetic record. A
+		// submitted review's historical verdict belongs to its receipt.
+		if incomplete && d.Posted.ReviewID == 0 && d.Status != store.DraftPosted {
+			return stricterVerdict(VerdictNeedsDecision, d.Posted.Verdict)
+		}
 		return d.Posted.Verdict
 	}
 	verdict := VerdictApproved
-	needsDecision := false
+	needsDecision := incomplete
 	for _, f := range d.Findings {
 		if drop[f.ID] {
 			continue
@@ -257,9 +263,6 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 			recheck.Kind != finding.KindInvestigate {
 			return VerdictChangesRequested
 		}
-		needsDecision = true
-	}
-	if !needsDecision && d.Coverage != nil && d.Coverage.Status == store.CoverageFailed {
 		needsDecision = true
 	}
 	if !needsDecision {
@@ -1096,6 +1099,19 @@ func foldedBefore(f finding.Finding, commentIDs map[string]int64, threshold find
 	return commentIDs[f.ID] != 0 && belowInlineThreshold(f, threshold)
 }
 
+// PreviouslyPosted returns the IDs that would be folded into this review
+// but already have a root comment, independently of the user's selection.
+func PreviouslyPosted(d store.Draft, commentIDs map[string]int64) []string {
+	threshold := inlineThreshold(d)
+	var ids []string
+	for _, f := range d.Findings {
+		if !skippedByDropOrKind(f, nil) && foldedBefore(f, commentIDs, threshold) {
+			ids = append(ids, f.ID)
+		}
+	}
+	return ids
+}
+
 func reviewDrops(d store.Draft, drop map[string]bool) map[string]bool {
 	if d.Posted == nil || len(drop) > 0 || len(d.Posted.Dropped) == 0 {
 		return drop
@@ -1306,7 +1322,7 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	}
 	resolvedCount := 0
 	for _, recheck := range d.Rechecks {
-		if recheck.Status == finding.RecheckResolved {
+		if !recheck.ExecutionFailed && recheck.Status == finding.RecheckResolved {
 			resolvedCount++
 		}
 	}
@@ -1365,6 +1381,9 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	var rebuttedBody strings.Builder
 	prURL := recheckPRURL(d)
 	for _, recheck := range d.Rechecks {
+		if recheck.ExecutionFailed {
+			continue
+		}
 		if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] == 0 {
 			if resolvedBody.Len() == 0 {
 				fmt.Fprintf(&resolvedBody, "## %s\n", labels.resolved)
@@ -1414,7 +1433,8 @@ type PublishOptions struct {
 	BatchSize          int
 	// CleanupPending, if set, removes any unsubmitted PENDING review belonging
 	// to this publish intent after a 422 before retrying a subset or probe.
-	CleanupPending func(ctx context.Context) error
+	// Already submitted reviews are read-only and must never be deleted.
+	CleanupPending func(ctx context.Context, submitted []gh.ReviewResult) error
 }
 
 // PublishResult reports the reviews and comments submitted by PublishGitHubReview.
@@ -1668,21 +1688,28 @@ func truncateRunesWithNotice(s string, maxRunes int, notice string) string {
 	return strings.TrimRight(head, " \t\r\n") + notice
 }
 
-func appendBodySuffix(body, suffix string) string {
+// ReviewBody returns the visible part of the primary review, reserving
+// space for the exact suffix used by PublishGitHubReview.
+func ReviewBody(body, suffix string) string {
 	body = strings.TrimSpace(body)
 	suffix = strings.TrimSpace(suffix)
-	if suffix == "" {
-		return truncateRunesWithNotice(body, maxGitHubReviewBodyRunes, "\n\n... (truncated to fit GitHub review body limit)")
+	limit := maxGitHubReviewBodyRunes
+	if suffix != "" {
+		limit -= utf8.RuneCountInString("\n\n" + suffix)
 	}
-	const sep = "\n\n"
-	suffixRunes := utf8.RuneCountInString(sep) + utf8.RuneCountInString(suffix)
-	if suffixRunes < maxGitHubReviewBodyRunes {
-		body = truncateRunesWithNotice(body, maxGitHubReviewBodyRunes-suffixRunes, "\n\n... (truncated to fit GitHub review body limit)")
+	return truncateRunesWithNotice(body, limit, "\n\n... (truncated to fit GitHub review body limit)")
+}
+
+func appendBodySuffix(body, suffix string) string {
+	body = ReviewBody(body, suffix)
+	suffix = strings.TrimSpace(suffix)
+	if suffix == "" {
+		return body
 	}
 	if body == "" {
 		return suffix
 	}
-	return body + sep + suffix
+	return body + "\n\n" + suffix
 }
 
 func truncateQuarantinedFinding(f finding.Finding) finding.Finding {
@@ -1820,7 +1847,7 @@ func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts P
 		if opts.CleanupPending == nil {
 			return nil
 		}
-		if err := opts.CleanupPending(ctx); err != nil {
+		if err := opts.CleanupPending(ctx, result.Reviews); err != nil {
 			// Format cause with %v and wrap only the cleanup error with %w so a
 			// transient cleanup failure is not misclassified as a deterministic
 			// 422 rejection from cause.
@@ -2033,7 +2060,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		fmt.Fprintf(&b, "\n%s:\n", l.Text("Thread replies", "评论回复", "スレッドへの返信"))
 		anyReplies := false
 		for _, recheck := range d.Rechecks {
-			if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] != 0 {
+			if !recheck.ExecutionFailed && recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] != 0 {
 				fmt.Fprintf(&b, "- %s: %s\n", recheck.ID, recheck.Title)
 				anyReplies = true
 			}

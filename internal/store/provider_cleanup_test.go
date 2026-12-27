@@ -58,8 +58,26 @@ func TestProviderCleanupUnderWriterLockAndAfterSave(t *testing.T) {
 		t.Fatalf("deleted on failed save: %q", calls)
 	}
 	_, pending, err := SaveConfigWithProviderCleanup(next, rev, remove)
-	if err != nil || pending != nil || !slices.Equal(calls, []string{"", "Removed"}) {
+	if err != nil || pending == nil || len(pending.Failed()) != 0 || !slices.Equal(pending.Check(), []string{"case"}) || !slices.Equal(calls, []string{"", "Removed"}) {
 		t.Fatalf("cleanup: %q %v %v", calls, pending, err)
+	}
+}
+
+func TestCaseVariantsNeverDeleteRetainedCredential(t *testing.T) {
+	for _, names := range [][]string{{"Gateway"}, {"Gateway", "gateway"}} {
+		cfg, rev := savedProviders(t, names...)
+		cfg.Providers = []ProviderConfig{cfg.Providers[len(cfg.Providers)-1]}
+		cfg.Providers[0].Name = "gateway"
+		_, pending, err := SaveConfigWithProviderCleanup(cfg, rev, func(string) error {
+			t.Fatal("cannot safely delete a case alias")
+			return nil
+		})
+		if err != nil || pending == nil || !slices.Equal(pending.Check(), []string{"Gateway"}) || len(pending.Failed()) != 0 {
+			t.Fatalf("names %v: %v %v", names, pending, err)
+		}
+		if err := pending.Retry(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

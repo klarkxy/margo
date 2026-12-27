@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -79,27 +81,38 @@ func (a *App) loadDraft(d *prDetails) {
 		d.draftErr = err
 		if err == nil {
 			d.draft = draft
-			d.dropped = a.prs.exclusions[d.draftID]
-			if d.dropped == nil {
-				d.dropped = map[string]bool{}
-				for _, k := range draft.RetryDrops {
-					d.dropped[k] = true
-				}
+			edits := a.prs.exclusions[id]
+			d.dropped = map[string]bool{}
+			for _, k := range draft.RetryDrops {
+				d.dropped[k] = true
 			}
+			maps.Copy(d.dropped, edits)
 			for key := range d.dropped {
-				if !slices.ContainsFunc(draft.Findings, func(f finding.Finding) bool { return f.ID == key }) {
+				if !d.selectableFinding(key) {
 					delete(d.dropped, key)
+					delete(edits, key)
 				}
 			}
 		}
 	})
 }
 
+func (d *prDetails) selectableFinding(id string) bool {
+	return !slices.Contains(d.draft.PreviouslyPosted, id) && slices.ContainsFunc(d.draft.Findings, func(f finding.Finding) bool {
+		return f.ID == id && postableFinding(f)
+	})
+}
+
 func (a *App) details(it PRItem) *prDetails {
 	id, sig := "", string(it.Kind)+":"+it.Reason
+	if it.Historical && it.View.Last != nil {
+		sig += ":history:" + it.View.Last.ID
+	}
 	if it.Draft != nil {
 		id = it.Draft.ID
-		sig += fmt.Sprint(it.Draft.Status, it.Draft.Posting, it.Draft.PublishIntentID, it.Draft.RetryDrops)
+		sig += fmt.Sprint(it.Draft.Status, it.Draft.Posting, it.Draft.PublishIntentID, it.Draft.RetryDrops,
+			it.Draft.HeadSHA, it.Draft.PublishStatus, it.Draft.PendingRecheckCount, it.Draft.Incomplete, it.Draft.CoverageStatus, it.View.AttemptsRevision,
+			it.Draft.PostedPartial, a.snap.Config.Revision)
 	} else if it.View.Last != nil && it.View.Last.Head == it.View.Head && !isReplyDraft(it.View.Last.DraftID) && it.Kind == kindDone {
 		id = it.View.Last.DraftID
 	}
@@ -143,15 +156,19 @@ func (a *App) prDetail(c *ui.Context, it PRItem) {
 			}
 			muted(c, ref).Selectable().FillWidth()
 			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Margin(sp2, 0, sp1, 0).Children(func() {
-				label := a.T(kindKey(it.Kind))
+				label, statusTone := a.T(kindKey(it.Kind)), kindTone(it.Kind)
 				if it.Kind == kindDone && it.Draft != nil && it.Draft.Status == store.DraftPosted {
-					label = a.T("pr.posted")
+					label = a.postedLabel(it.Draft)
+					if it.Draft.PostedPartial {
+						statusTone = toneWarning
+					}
 				}
-				chip(c, label, kindTone(it.Kind)).Shrink(0)
+				chip(c, label, statusTone).Shrink(0)
 				if reason := a.reason(it); reason != "" && reason != label {
 					ui.Text(c, reason).Grow(1).Selectable().MaxLines(3).Tooltip(reason)
 				}
 			})
+			a.publicationStatus(c, it, d)
 			a.prActions(c, it, d)
 			a.showReceipt(c, it)
 			if it.Kind == kindRunning {
@@ -166,53 +183,96 @@ func (a *App) prDetail(c *ui.Context, it PRItem) {
 }
 
 func (a *App) liveReview(c *ui.Context, it PRItem, d *prDetails) {
-	a.setHints(func(h *fetchHints) { h.live = true })
 	at := it.View.Running
 	if at == nil {
 		return
 	}
+	a.frameHints.live = at.ID != ""
+	sectionTitle(c, a.T("pr.live"), nil)
+	if a.snap.LiveErr != nil {
+		muted(c, a.T("pr.liveUnavailable")).FillWidth().TextColor(pal(c).Warning)
+	}
+	// Attempt timing and aggregate usage come from Workbench independently.
+	var workers []review.LiveWorker
+	if a.snap.LiveLoaded && a.snap.LiveErr == nil {
+		workers = a.snap.Live.Workers
+	}
 	var tokens int64
-	done, total := 0, 0
-	var details []string
-	for _, worker := range a.snap.Live.Workers {
-		if worker.AttemptID != at.ID {
+	active, waiting := 0, 0
+	var details []review.LiveWorker
+	for _, worker := range workers {
+		if at.ID == "" || worker.AttemptID != at.ID {
 			continue
 		}
-		total++
-		if worker.State.Terminal() {
-			done++
+		if worker.State == review.WorkerQueued {
+			waiting++
+		} else if !worker.State.Terminal() {
+			active++
 		}
 		if worker.Usage != nil {
 			tokens += int64(worker.Usage.Total())
 		}
-		label := worker.Label
-		if label == "" {
-			label = worker.Name
-		}
-		details = append(details, strings.Join([]string{label, a.stage(string(worker.State)), worker.Model, strings.Join(worker.ActiveTools, ", ")}, "  "))
+		details = append(details, worker)
 	}
-	if tokens == 0 && at.Usage != nil {
+	// The live service evicts finished workers. Its current list is not
+	// a denominator for progress and its partial usage can shrink.
+	if at.Usage != nil && at.Usage.Total() > 0 {
 		tokens = at.Usage.Total()
 	}
-	sectionTitle(c, a.T("pr.live"), nil)
+	now := time.Now()
 	ui.Row(c).FillWidth().Gap(sp3).Children(func() {
-		if total > 0 {
-			ui.Text(c, a.Tf("pr.progress", done, total))
+		if len(details) > 0 {
+			ui.Text(c, a.Tf("pr.progress", active, waiting))
 		}
-		if !at.StartedAt.IsZero() {
-			muted(c, fmtDuration(time.Since(at.StartedAt)))
+		if !at.StartedAt.IsZero() && !at.StartedAt.After(now) {
+			muted(c, fmtDuration(now.Sub(at.StartedAt)))
 		}
 		if tokens > 0 {
-			muted(c, fmtTokens(tokens)+" Token")
+			muted(c, fmtTokens(tokens)+" Token").Tooltip(a.T("pr.liveUsage"))
 		}
 	})
-	if total > 0 {
-		ui.Collapsible(c, a.T("pr.directions"), d.expanded("workers"), func() {
-			for _, line := range details {
-				ui.Text(c, line).Selectable().FillWidth()
+	if at.StageAt.After(at.StartedAt) && !at.StageAt.After(now) {
+		muted(c, a.Tf("pr.stageElapsed", fmtDuration(now.Sub(at.StageAt))))
+	}
+	if len(details) > 0 {
+		open := d.opened["workers"]
+		if open == nil {
+			open = d.expanded("workers")
+			*open = true
+		}
+		ui.Collapsible(c, a.T("pr.directions"), open, func() {
+			for _, worker := range details {
+				a.workerRow(c.Key(worker.ID), worker)
 			}
 		}).FillWidth()
 	}
+}
+
+func (a *App) workerRow(c *ui.Context, w review.LiveWorker) {
+	p := pal(c)
+	status := a.stage(string(w.State))
+	if w.Turn > 0 {
+		status = a.Tf("pr.workerTurn", w.Turn, status)
+	}
+	label := fallback(w.Label, w.Name)
+	ui.Column(c).FillWidth().Gap(sp1).Padding(sp2, 0).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+			ui.Text(c, label).Grow(1).SingleLine().Tooltip(label).FontWeight(600)
+			ui.Text(c, status).FontSize(fsSmall).Shrink(0)
+		})
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+			muted(c, w.Model).Grow(1).SingleLine().TruncateMiddle().Tooltip(w.Model)
+			if !w.UpdatedAt.IsZero() {
+				muted(c, a.relTime(w.UpdatedAt)).Shrink(0).Tooltip(a.Tf("pr.updated", fmtClock(w.UpdatedAt)))
+			}
+		})
+		if len(w.ActiveTools) > 0 {
+			muted(c, strings.Join(w.ActiveTools, ", ")).FillWidth().Selectable()
+		}
+		if w.Error != "" {
+			ui.Text(c, firstLine(w.Error)).FontSize(fsSmall).TextColor(p.Danger).FillWidth().Selectable().MaxLines(2).Tooltip(w.Error)
+		}
+	})
 }
 
 func (a *App) conclusion(c *ui.Context, d *prDetails, it PRItem) {
@@ -228,19 +288,19 @@ func (a *App) conclusion(c *ui.Context, d *prDetails, it PRItem) {
 		return
 	}
 	draft := &d.draft
-	if draft.IsIncomplete() {
-		chip(c, a.T("pr.partial"), toneWarning)
-		if len(draft.IncompleteDirections) > 0 {
-			muted(c, strings.Join(draft.IncompleteDirections, ", "))
-		}
+	a.coverageDetails(c, *draft)
+	partial := draft.Posted != nil && draft.Posted.Partial
+	if partial {
+		a.partialPublication(c, draft.Posted.Verdict)
+	} else if draft.Posted != nil && draft.Posted.Verdict != "" {
+		ui.Text(c, a.Tf("delivery.publishedVerdict", a.stage(draft.Posted.Verdict))).FontWeight(600).FillWidth()
+	} else if draft.PublishIntent != nil && draft.PublishIntent.Verdict != "" {
+		ui.Text(c, a.Tf("delivery.plannedVerdict", a.stage(draft.PublishIntent.Verdict))).FontWeight(600).FillWidth()
+	} else if draft.Assessment != nil && draft.Assessment.Verdict != "" {
+		ui.Text(c, a.Tf("delivery.assessment", a.stage(draft.Assessment.Verdict))).FontWeight(600).FillWidth()
 	}
-	if draft.Assessment != nil {
-		if draft.Assessment.Verdict != "" {
-			ui.Text(c, a.stage(draft.Assessment.Verdict)).FontWeight(600)
-		}
-		if draft.Assessment.Summary != "" {
-			renderMD(c, draft.Assessment.Summary)
-		}
+	if draft.Assessment != nil && draft.Assessment.Summary != "" {
+		renderMD(c, draft.Assessment.Summary)
 	}
 	for _, warning := range draft.Warnings {
 		ui.Text(c, warning).TextColor(pal(c).Warning).FillWidth().Selectable()
@@ -248,8 +308,12 @@ func (a *App) conclusion(c *ui.Context, d *prDetails, it PRItem) {
 	if draft.HeadSHA != "" && it.View.Head != "" && !strings.EqualFold(draft.HeadSHA, it.View.Head) {
 		chip(c, a.T("pr.older")+" "+shortHead(draft.HeadSHA), toneWarning)
 	}
+	rechecks := draft.ReviewRechecks()
+	a.recheckDetails(c, rechecks, draft.PendingRechecks, partial)
 	if len(draft.Findings) == 0 {
-		muted(c, a.T("pr.clear"))
+		if len(rechecks) == 0 && len(draft.PendingRechecks) == 0 && !coverageIncomplete(*draft) {
+			muted(c, a.T("pr.clear"))
+		}
 		return
 	}
 	groups := map[string][]finding.Finding{}
@@ -275,16 +339,7 @@ func (a *App) conclusion(c *ui.Context, d *prDetails, it PRItem) {
 							renderMD(c, s)
 						}
 					}
-					if draft.Status == store.DraftOpen && draft.PublishIntent == nil && f.ID != "" {
-						include := !d.dropped[f.ID]
-						if ui.Checkbox(c, &include, a.T("pr.include")).Changed() {
-							d.dropped[f.ID] = !include
-							if a.prs.exclusions == nil {
-								a.prs.exclusions = map[string]map[string]bool{}
-							}
-							a.prs.exclusions[d.draftID] = d.dropped
-						}
-					}
+					a.findingChoice(c, it, d, f)
 				})
 			}
 		}).FillWidth()
@@ -301,6 +356,7 @@ func (a *App) timeline(c *ui.Context, d *prDetails, it PRItem) {
 		ui.Spacer(c)
 		if ui.Button(c, a.T("common.refresh")).Disabled(d.loading || !a.snap.Online).Clicked() {
 			a.loadTimeline(d, it.View.Key, "")
+			a.loadDraft(d)
 		}
 	})
 	if d.timelineErr != nil {
@@ -317,6 +373,9 @@ func (a *App) timeline(c *ui.Context, d *prDetails, it PRItem) {
 			case e.Publication != nil:
 				pub := e.Publication
 				ui.Text(c, fmtClock(e.At)+"    "+a.T("pr.publish")+" · "+a.stage(pub.Status)).FontWeight(600)
+				if plan := a.publicationPlan(*pub); plan != "" {
+					muted(c, plan).FillWidth().Selectable()
+				}
 				if pub.Error != "" {
 					ui.Text(c, pub.Error).Selectable().TextColor(pal(c).Danger)
 				}
@@ -405,19 +464,24 @@ func (d *prDetails) drops() []string {
 
 func init() {
 	register(map[string]msg{
-		"pr.timeline":   {"时间线", "Timeline", "タイムライン"},
-		"pr.noEvents":   {"暂无审查记录", "No review history", "レビュー履歴なし"},
-		"pr.next":       {"下次检查", "Next check", "次回確認"},
-		"pr.conclusion": {"审查结论", "Review", "レビュー結果"},
-		"pr.older":      {"查看历史版本", "View previous revision", "過去の版を表示"},
-		"pr.partial":    {"审查覆盖不完整", "Incomplete review coverage", "レビュー範囲が不完全です"},
-		"pr.clear":      {"没有审查意见", "No findings", "指摘なし"},
-		"pr.include":    {"发布这条意见", "Include in review", "この指摘を含める"},
-		"pr.logs":       {"打开日志目录", "Open log folder", "ログフォルダーを開く"},
-		"pr.live":       {"实时进度", "Live progress", "進捗"},
-		"pr.progress":   {"已结束 %d / %d", "Finished %d / %d", "完了 %d / %d"},
-		"pr.directions": {"审查方向", "Review tasks", "レビュー項目"},
-		"pr.changed":    {"PR、草稿或账号已变化，请重新确认", "PR, draft or account changed. Check again.", "PR、下書きまたはアカウントが変更されました。再確認してください。"},
+		"pr.timeline":        {"时间线", "Timeline", "タイムライン"},
+		"pr.noEvents":        {"暂无审查记录", "No review history", "レビュー履歴なし"},
+		"pr.next":            {"下次检查", "Next check", "次回確認"},
+		"pr.conclusion":      {"审查结论", "Review", "レビュー結果"},
+		"pr.older":           {"查看历史版本", "View previous revision", "過去の版を表示"},
+		"pr.partial":         {"审查覆盖不完整", "Incomplete review coverage", "レビュー範囲が不完全です"},
+		"pr.clear":           {"没有审查意见", "No findings", "指摘なし"},
+		"pr.include":         {"发布这条意见", "Include in review", "この指摘を含める"},
+		"pr.logs":            {"打开日志目录", "Open log folder", "ログフォルダーを開く"},
+		"pr.live":            {"实时进度", "Live progress", "進捗"},
+		"pr.progress":        {"执行中 %d，等待中 %d", "%d active, %d waiting", "実行中 %d、待機中 %d"},
+		"pr.directions":      {"当前和最近的任务", "Active and recent tasks", "実行中と最近のタスク"},
+		"pr.stageElapsed":    {"当前阶段已用 %s", "Time in current stage: %s", "現在の段階の経過時間 %s"},
+		"pr.liveUnavailable": {"实时数据暂不可用，任务可能仍在运行。", "Live data unavailable. The review may still be running.", "進捗を取得できません。レビューが続いている可能性があります。"},
+		"pr.liveUsage":       {"实时用量可能只包含当前和最近的任务。", "Live usage may only include active and recent tasks.", "使用量は実行中と最近のタスクに限られる場合があります。"},
+		"pr.workerTurn":      {"第 %d 轮  %s", "Turn %d  %s", "%d ターン目  %s"},
+		"pr.updated":         {"上次活动 %s", "Last activity %s", "最終動作 %s"},
+		"pr.changed":         {"PR、草稿或账号已变化，请重新确认", "PR, draft or account changed. Check again.", "PR、下書きまたはアカウントが変更されました。再確認してください。"},
 	})
 }
 

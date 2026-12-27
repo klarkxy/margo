@@ -25,6 +25,27 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestWatchIdentityDoesNotInventABotOrMissingMatches(t *testing.T) {
+	cfg := store.Config{}
+	cfg.GitHub.User = "named-account"
+	var log strings.Builder
+	logWatchIdentity(&log, cfg, "verified-user")
+	if log.Len() != 0 {
+		t.Fatalf("routes-only setup emitted a legacy warning: %q", log.String())
+	}
+	cfg.Watch.Who = "mine"
+	logWatchIdentity(&log, cfg, "verified-user")
+	if !strings.Contains(log.String(), "verified-user") || strings.Contains(log.String(), "matches nothing") {
+		t.Fatal(log.String())
+	}
+	log.Reset()
+	cfg.Watch.Who = "all"
+	logWatchIdentity(&log, cfg, "verified-user")
+	if log.Len() != 0 {
+		t.Fatalf("all-author rule wrongly restricted: %q", log.String())
+	}
+}
+
 func TestDaemonSmoke(t *testing.T) {
 	configDir := t.TempDir()
 	t.Cleanup(store.SetConfigDirForTest(configDir))

@@ -381,7 +381,7 @@ func TestPublishGitHubReviewQuarantinesSingle422AndKeepsExactPrimarySummary(t *t
 		})
 		res, err := PublishGitHubReview(context.Background(), client, PublishOptions{
 			Draft: draft,
-			CleanupPending: func(context.Context) error {
+			CleanupPending: func(context.Context, []gh.ReviewResult) error {
 				cleanups++
 				return nil
 			},
@@ -393,7 +393,7 @@ func TestPublishGitHubReviewQuarantinesSingle422AndKeepsExactPrimarySummary(t *t
 
 		_, err = PublishGitHubReview(context.Background(), client, PublishOptions{
 			Draft: draft,
-			CleanupPending: func(context.Context) error {
+			CleanupPending: func(context.Context, []gh.ReviewResult) error {
 				return &gh.APIError{Method: "DELETE", Path: "/reviews/1", Status: http.StatusInternalServerError, Message: "delete pending failed"}
 			},
 		})

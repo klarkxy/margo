@@ -3,7 +3,6 @@ package tray
 import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
-	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -18,6 +17,7 @@ type prsPage struct {
 	exclusions       map[string]map[string]bool
 	filter           int
 	filterChosen     bool
+	scope            queueScope
 	query, selected  string
 	target           string
 	receipts         map[string]postReceipt
@@ -29,6 +29,7 @@ type prsPage struct {
 	detail           *prDetails
 	manual           manualForm
 	batch            batchView
+	batchIndex       *batchIndexState
 	dialog           reviewDialog
 }
 
@@ -51,26 +52,16 @@ func (d *prDetails) expanded(key string) *bool {
 }
 
 type manualForm struct {
-	retryID, head, account string
-	open                   bool
-	repo, number           string
-	params                 state.ReviewParams
-}
-
-type batchView struct {
-	revision string
-	excluded map[string]bool
-	open     bool
-	preview  engine.BatchPreview
-	progress engine.BatchProgress
-	id       string
-}
-
-func (b batchView) running() bool {
-	return b.progress.BatchID != "" && !b.progress.Done && !b.progress.Stopped
+	retryID, lastAttemptID, head, account string
+	open                                  bool
+	repo, number                          string
+	params                                state.ReviewParams
 }
 
 type reviewDialog struct {
+	draftHead, findingID                              string
+	detail                                            *prDetails
+	exclude                                           bool
 	requestID, attemptID                              string
 	open                                              bool
 	action, key, id, intent, head, identity, revision string

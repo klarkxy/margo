@@ -96,6 +96,7 @@ const (
 	ErrClassRefused               ErrorClass = "refused"
 	ErrClassTooLarge              ErrorClass = "too_large"
 	ErrClassCanceled              ErrorClass = "canceled"
+	ErrClassHandoff               ErrorClass = "handoff"
 	ErrClassInternal              ErrorClass = "internal"
 )
 
@@ -143,9 +144,12 @@ type AttemptSummary struct {
 	RequestID    string
 	Outcome      string
 	UserCanceled bool
+	FreshPending bool
 	ErrorClass   ErrorClass
 	StartedAt    time.Time
 	FinishedAt   time.Time
+
+	PreflightOnly bool // EvPreflightFailed has no corresponding review start.
 }
 
 type TokenBudget struct {
@@ -410,6 +414,24 @@ func manualAttempts(attempts []AttemptSummary, req *state.Request) []AttemptSumm
 	return out
 }
 
+// A failed preflight consumes a retry without opening a checkpoint. Only
+// those retries and explicit handoffs before the first save preserve Fresh.
+// A regular review or a missing journal marker permanently ends that chain.
+func manualFreshPending(seq []AttemptSummary, requestID string) bool {
+	preflights := 0
+	for _, a := range seq {
+		if a.PreflightOnly {
+			preflights++
+			continue
+		}
+		if requestID == "" || a.Retry != preflights || !a.FreshPending ||
+			a.Outcome != state.OutcomeInterrupted || a.ErrorClass != ErrClassHandoff {
+			return false
+		}
+	}
+	return true
+}
+
 func awaitingAccess(attempts []AttemptSummary, req *state.Request) bool {
 	for i := len(attempts) - 1; i >= 0; i-- {
 		a := attempts[i]
@@ -452,7 +474,7 @@ func Decide(in Input) Decision {
 		return d
 	}
 	if req := in.Request; req != nil && req.Via == string(TriggerBatchRetry) {
-		if req.BatchAttemptID == in.LastFinishedID {
+		if req.BatchAttemptID == in.LastFinishedID || resumesBatchHandoff(in, req) {
 			return batchRetry(in, d)
 		}
 		// A completed retry or newer attempt consumes the pinned request.
@@ -480,9 +502,7 @@ func Decide(in Input) Decision {
 		manualSeq := manualAttempts(in.Attempts, in.Request)
 		seq := analyzeSequence(manualSeq, maxRetries)
 		params := in.Request.Params
-		if len(manualSeq) > 0 {
-			params.Fresh = false
-		}
+		params.Fresh = params.Fresh && manualFreshPending(manualSeq, in.Request.ID)
 		switch {
 		case seq.terminal:
 			d.ClearRequest = true
@@ -694,6 +714,19 @@ func RecheckGate(in Input) (Reason, time.Time) {
 	return reason, at
 }
 
+// A batch is one-shot. Only an explicit handoff of this exact request can
+// continue it after a started attempt. A crash still consumes the attempt.
+func resumesBatchHandoff(in Input, req *state.Request) bool {
+	for i := len(in.Attempts) - 1; i >= 0; i-- {
+		a := in.Attempts[i]
+		if a.ID == in.LastFinishedID {
+			return a.Trigger == TriggerBatchRetry && a.RequestID == req.ID && strings.EqualFold(a.Head, req.Head) &&
+				a.Outcome == state.OutcomeInterrupted && a.ErrorClass == ErrClassHandoff
+		}
+	}
+	return false
+}
+
 func batchRetry(in Input, d Decision) Decision {
 	req := in.Request
 	d.Trigger, d.RequestID, d.Head, d.Params = TriggerBatchRetry, req.ID, req.Head, req.Params
@@ -822,20 +855,43 @@ func watchAccess(in Input) (bool, Reason) {
 	return true, ReasonReady
 }
 
+// Terminal provider failures take precedence over a sibling's timeout or
+// retryable failure, regardless of arrival order. Endpoint cooldowns still
+// use the individual causes, not the aggregate class.
+func classifyJoined(causes []error) ErrorClass {
+	priority := map[ErrorClass]int{
+		ErrClassProviderQuota: 10, ErrClassProviderRejected: 9, ErrClassProviderStreamBreaker: 8,
+		ErrClassCanceled: 7, ErrClassRefused: 6, ErrClassTooLarge: 5,
+		ErrClassProviderTransient: 4, ErrClassGitHubTransient: 3, ErrClassIncompleteRetry: 2,
+		ErrClassTimeout: 1,
+	}
+	best := ErrClassInternal
+	for _, cause := range causes {
+		if class := ClassifyError(cause); priority[class] > priority[best] {
+			best = class
+		}
+	}
+	return best
+}
+
 func ClassifyError(err error) ErrorClass {
+	// Inspect the wrapper before its children. errors.As on the whole
+	// tree would let the first worker hide a sibling's terminal rejection.
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		switch e := current.(type) {
+		case *review.IncompleteRetryableError:
+			switch class := ClassifyError(e.Unwrap()); class {
+			case ErrClassInternal, ErrClassTimeout:
+				return ErrClassIncompleteRetry
+			default:
+				return class
+			}
+		case interface{ Unwrap() []error }:
+			return classifyJoined(e.Unwrap())
+		}
+	}
 	if errors.Is(err, context.Canceled) {
 		return ErrClassCanceled
-	}
-	var incompleteErr *review.IncompleteRetryableError
-	if errors.As(err, &incompleteErr) {
-		if incompleteErr.Cause != nil {
-			switch c := ClassifyError(incompleteErr.Cause); c {
-			case ErrClassProviderQuota, ErrClassProviderStreamBreaker, ErrClassProviderTransient, ErrClassGitHubTransient,
-				ErrClassProviderRejected, ErrClassRefused, ErrClassTooLarge:
-				return c
-			}
-		}
-		return ErrClassIncompleteRetry
 	}
 	if failure, ok := gh.ReadFailureOf(err); ok && failure.Kind == gh.ReadTimeout {
 		return ErrClassGitHubTransient
@@ -848,6 +904,9 @@ func ClassifyError(err error) ErrorClass {
 	}
 	if errors.Is(err, runner.ErrRefused) || errors.Is(err, runner.ErrUsage) {
 		return ErrClassRefused
+	}
+	if errors.As(err, new(*llm.MagpieIdentityError)) || errors.As(err, new(*llm.RequestError)) {
+		return ErrClassProviderRejected
 	}
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) {
@@ -864,7 +923,8 @@ func ClassifyError(err error) ErrorClass {
 		return ErrClassProviderStreamBreaker
 	}
 	var closed *llm.StreamClosedError
-	if errors.As(err, &closed) {
+	var protocol *llm.StreamProtocolError
+	if errors.As(err, &closed) || errors.As(err, &protocol) {
 		return ErrClassProviderTransient
 	}
 	var idle *llm.StreamIdleError
@@ -954,7 +1014,7 @@ func Backoff(retry int) time.Duration {
 }
 
 const (
-	DefaultQuotaCooldown     = 20 * time.Minute
+	DefaultQuotaCooldown     = llm.DefaultQuotaCooldown
 	DefaultAuthCooldown      = 2 * time.Minute
 	DefaultRateLimitCooldown = 2 * time.Minute
 	MinRateLimitCooldown     = 30 * time.Second
@@ -1047,8 +1107,9 @@ func clampRateLimitCooldown(retryAfter, fallback time.Duration) time.Duration {
 // Inspect all failures for one endpoint. A joined error's first status can
 // hide another worker's authentication failure, quota or rate limit.
 type providerLimits struct {
-	auth, quota, rateLimited bool
-	rateUntil                time.Time
+	auth, undatedQuota, rateLimited bool
+	transient                       bool
+	rateUntil, quotaUntil           time.Time
 }
 
 func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) providerLimits {
@@ -1066,7 +1127,18 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 				return
 			}
 			if httpErr.IsQuotaExhausted() {
-				limits.quota = true
+				until := httpErr.QuotaResetAt(at)
+				if until.IsZero() {
+					limits.undatedQuota = true
+					return
+				}
+				// Apply the same floor as ordinary 429s, anchored at receipt.
+				if d := httpErr.RetryAfter; d > 0 && d < MinRateLimitCooldown {
+					until = until.Add(MinRateLimitCooldown - d)
+				}
+				if until.After(limits.quotaUntil) {
+					limits.quotaUntil = until
+				}
 				return
 			}
 			if httpErr.StatusCode != http.StatusTooManyRequests {
@@ -1088,6 +1160,15 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 		}
 		if multi, ok := e.(interface{ Unwrap() []error }); ok {
 			for _, child := range multi.Unwrap() {
+				// Quota has its own deadline and can be reported twice, by
+				// both the worker and the review. Count independent transient
+				// failures at most once per endpoint and attempt.
+				if !limits.transient {
+					switch ClassifyError(child) {
+					case ErrClassProviderTransient, ErrClassProviderStreamBreaker:
+						limits.transient = true
+					}
+				}
 				walk(child)
 			}
 			return
@@ -1197,7 +1278,12 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 		s.breakers[key] = b
 	}
 	limits := endpointLimits(err, at, b.RateLimitCooldown)
-	if class == ErrClassProviderQuota || limits.quota {
+	// A delayed report must not restart an elapsed wait or hide another
+	// worker's independent rejection on this endpoint.
+	if limits.quotaUntil.After(at) && limits.quotaUntil.After(b.cooldownUntil) {
+		b.cooldownUntil = limits.quotaUntil
+	}
+	if limits.undatedQuota || class == ErrClassProviderQuota && limits.quotaUntil.IsZero() {
 		b.Record(ErrClassProviderQuota, at)
 		return
 	}
@@ -1208,7 +1294,12 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 		b.recordRateLimitUntil(at, limits.rateUntil)
 		return
 	}
-	b.Record(class, at)
+	if limits.transient && (class == ErrClassProviderRejected || class == ErrClassProviderQuota) {
+		// A terminal job can still have a separate failure on this endpoint.
+		b.Record(ErrClassProviderTransient, at)
+	} else if limits.quotaUntil.IsZero() {
+		b.Record(class, at)
+	}
 }
 
 func (s *BreakerSet) OpenUntil(endpoint string, now time.Time) time.Time {

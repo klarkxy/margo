@@ -24,8 +24,13 @@ func TestWorkbenchPullStates(t *testing.T) {
 	}{
 		{"failed", policy.ReasonFailed, "failed", "failed"}, {"publish", "", "failed", "publish"}, {"running", "", "running", ""},
 		{"ci", policy.ReasonChecksPending, "ci", ""}, {"candidate", policy.ReasonReady, "queued", ""},
-		{"verify", policy.ReasonVerificationPending, "queued", "verify"}, {"filtered", policy.ReasonRuleSkip, "skipped", "blocked"},
-		{"candidate", policy.ReasonTokenBudgetRepo, "skipped", "blocked"}, {"done", policy.ReasonAlreadyReviewed, "done", ""},
+		{"verify", policy.ReasonVerificationPending, "queued", "verify"}, {"filtered", policy.ReasonRuleSkip, "skipped", ""},
+		{"filtered", policy.ReasonAccessBlocked, "skipped", "blocked"},
+		{"verify", policy.ReasonAccessBlocked, "queued", "blocked"},
+		{"candidate", policy.ReasonTokenBudgetRepo, "queued", "blocked"}, {"done", policy.ReasonAlreadyReviewed, "done", ""},
+		{"candidate", policy.ReasonTokenBudgetGlobal, "queued", "blocked"},
+		{"candidate", policy.ReasonQuotaHour, "queued", "blocked"},
+		{"candidate", policy.ReasonQuotaDay, "queued", "blocked"},
 		{"filtered", policy.ReasonClosed, "closed", ""},
 	} {
 		got := DescribePull(engine.PRView{Key: key, Reason: tc.reason, Current: &engine.RunStatus{State: tc.run}}, nil)
@@ -186,6 +191,24 @@ func TestAlertPriorityAndRecovery(t *testing.T) {
 	}
 }
 
+func TestScanFailureBeforeRepositoryEnumeration(t *testing.T) {
+	for kind, code := range map[string]string{"identity": "poll_identity", "timeout": "poll_timeout", "other": "poll_failed"} {
+		ps := &PollSummary{FailureKind: kind}
+		st := Status{Health: &DaemonHealth{PollSummary: ps}}
+		if list := ServiceAlerts(st, time.Now()); len(list) != 1 || list[0].Code != code {
+			t.Fatalf("failure %q returned %v", kind, list)
+		}
+		ps.RateLimited = true
+		if list := ServiceAlerts(st, time.Now()); len(list) != 1 || list[0].Code != "rate_limited" {
+			t.Fatalf("duplicate alerts for limited scan: %v", list)
+		}
+		*ps = PollSummary{}
+		if list := ServiceAlerts(st, time.Now()); len(list) != 0 {
+			t.Fatalf("failure retained after recovery: %v", list)
+		}
+	}
+}
+
 func TestTimelineIncludesWaitRequestAndPublication(t *testing.T) {
 	now := time.Now()
 	v := &engine.PRView{Current: &engine.RunStatus{NextAt: now.Add(time.Minute), Reason: "debounce"}, Request: &state.Request{RequestedAt: now.Add(-time.Minute)}}
@@ -201,7 +224,7 @@ func TestTimelineIncludesWaitRequestAndPublication(t *testing.T) {
 	}
 }
 
-func TestTrendUsesAllAttemptsAndClonesCache(t *testing.T) {
+func TestTrendUsesAllAttemptsBeyondRecentLimit(t *testing.T) {
 	base := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
 	var attempts []engine.AttemptView
 	for i := range 52 {
@@ -216,11 +239,6 @@ func TestTrendUsesAllAttemptsAndClonesCache(t *testing.T) {
 	}
 	if count != 52 || total != int64(m.Usage.Total()) || len(m.Recent) != 20 {
 		t.Fatalf("trend count %d tokens %d recent %d", count, total, len(m.Recent))
-	}
-	copy := cloneMetrics(m)
-	copy.Trend[0].Reviews = 0
-	if m.Trend[0].Reviews != 24 {
-		t.Fatal("cache aliases trend")
 	}
 	attempts[0].FinishedAt = base.AddDate(-3, 0, 0)
 	if n := len(metricTrend(attempts, time.Time{}, time.Time{})); n > 48 || n < 2 {

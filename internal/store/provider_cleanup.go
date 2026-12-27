@@ -9,6 +9,23 @@ import (
 	"github.com/gofrs/flock"
 )
 
+// ProviderNamesToCheck returns removed spellings that still have a
+// case-insensitive match. Deleting them could erase a retained credential.
+// A case-sensitive store may instead have left the old key behind.
+func ProviderNamesToCheck(previous, next Config) []string {
+	var check []string
+	for _, p := range previous.Providers {
+		if slices.ContainsFunc(next.Providers, func(q ProviderConfig) bool { return p.Name == q.Name }) ||
+			slices.Contains(check, p.Name) {
+			continue
+		}
+		if slices.ContainsFunc(next.Providers, func(q ProviderConfig) bool { return strings.EqualFold(p.Name, q.Name) }) {
+			check = append(check, p.Name)
+		}
+	}
+	return check
+}
+
 // RemovedProviderNames compares saved configurations. A case-only change
 // must not delete the key on a case-insensitive credential store.
 func RemovedProviderNames(previous, next Config) []string {
@@ -26,6 +43,7 @@ func RemovedProviderNames(previous, next Config) []string {
 // credential-store errors. Only names whose deletion failed remain retryable.
 type ProviderKeyCleanup struct {
 	names    []string
+	check    []string
 	remove   func(string) error
 	revision string
 	file     os.FileInfo
@@ -41,14 +59,19 @@ func SaveConfigWithProviderCleanup(cfg Config, revision string, remove func(stri
 	}
 	keys := &ProviderKeyCleanup{remove: remove}
 	rev, err := saveConfigAtRevision(cfg, revision, keys)
-	if err != nil || len(keys.names) == 0 {
+	if err != nil || len(keys.names) == 0 && len(keys.check) == 0 {
 		return rev, nil, err
 	}
 	return rev, keys, nil
 }
 
 func (k *ProviderKeyCleanup) Failed() []string {
-	return slices.Clone(k.names)
+	return append([]string{}, k.names...)
+}
+
+// Check lists ambiguous names that are never authorized for retry.
+func (k *ProviderKeyCleanup) Check() []string {
+	return slices.Clone(k.check)
 }
 
 func (k *ProviderKeyCleanup) deleteKeys() {

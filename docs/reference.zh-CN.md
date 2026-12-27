@@ -108,7 +108,7 @@ margo config explain --repo my-org/service
 margo serve status
 ```
 
-`max_lines` 按变更行数限制审查范围。可在 `config.json` 中全局设置，也可在 `repos[]` 为单个仓库覆盖；仓库级覆盖全局。两层的 `0` 含义不同：全局 `0` 或不填表示不限；仓库级 `0`、`default`、`unlimited` 表示清除单仓覆盖、跟随全局。负数在任一层都会被判为非法配置。该上限只作用于自动轮询审查，托盘或 CLI 手动触发的审查不受限制。行数只统计 Margo 实际会审查的 diff（新增 + 删除行），lockfile、生成文件、二进制等已排除的文件不计入。超限的 PR 在调用模型之前就被跳过并记为 `too_large`，同一 head 不再重试，PR 有新提交后重新判断：
+`max_lines` 按变更行数限制审查范围。可在 `config.json` 中全局设置，也可在 `repos[]` 为单个仓库覆盖；仓库级覆盖全局。两层的 `0` 含义不同：全局 `0` 或不填表示不限；仓库级 `0`、`default`、`unlimited` 表示清除单仓覆盖、跟随全局。负数在任一层都会被判为非法配置。自动轮询审查、托盘单次重试、批量重试和 `margo jobs retry` 都遵守该上限。通过托盘新建手动审查或执行 `margo pr` 时不受该上限限制。行数只统计 Margo 实际会审查的 diff（新增 + 删除行），lockfile、生成文件、二进制等已排除的文件不计入。超限的 PR 在调用模型之前就被跳过并记为 `too_large`，同一 head 不再重试，PR 有新提交后重新判断：
 
 ```sh
 # 自动审查跳过变更超过 5000 行的 PR
@@ -118,6 +118,8 @@ margo repos set my-org/service --max-lines 5000
 margo repos set my-org/service --max-lines unlimited
 margo config explain --repo my-org/service
 ```
+
+即使 PR 有了新提交或行数上限已调整，`margo jobs retry` 仍拒绝原来标记为 `too_large` 的执行 ID。自动监视会重新判断新提交。若要明确跳过行数上限审查当前提交，可用 `margo pr` 新建手动审查。
 
 `--max-lines unlimited`、`--max-lines default` 与 `--max-lines 0` 都是清除单仓覆盖、让该仓库跟随全局 `max_lines`，都不是让该仓库豁免全局上限。全局为 100、单仓覆盖为 5000 时，清除覆盖后该仓库回到 100，`margo config explain --repo` 显示 `source=config`。
 
@@ -138,7 +140,7 @@ margo config explain --repo my-org/service
 
 自动初筛中，省略 `watch.authors` 或设为 `null` 时，默认允许 `OWNER`、`MEMBER` 和 `COLLABORATOR`。`CONTRIBUTOR` 是合法角色，但并非默认值。显式空列表不匹配任何人。角色未知或首尾带空白时，自动初筛暂停，直至修正并确认；托盘不会静默丢弃角色。
 
-在 `magpie/codex/gpt-6.3-astra` 上，切换推理档位可能导致提示缓存失效。调研、规划和二次核查默认使用与主审相同的推理档位，上下文接近上限时保留当前档位。二次核查和强制收尾仍禁用工具。上下文窗口优先采用该路由明确声明的值。网关未提供时，Margo 使用 272,000 token 的常规窗口，不借用其他路由的扩展窗口。当这条路由使用 Responses 协议时，Margo 将仓库和改动上下文放在同一条独立的用户消息中，二次核查切换任务时仍可复用该前缀。
+Magpie 的 `magpie/codex/gpt-6.3-astra` 路由和使用 Responses 协议的 `magpie/auto/gpt-6.3-astra` 路由会按推理档位区分缓存。调研、规划和二次核查默认沿用主审档位，接近上下文上限时保留当前档位。二次核查和强制收尾仍禁用工具。在 Responses 请求中，仓库和改动上下文组成一条独立的用户消息，切换任务时可以复用此前缀。每条路由采用自身声明的窗口大小。仅当直连 `codex` 路由未声明窗口时，Margo 才使用 272,000 token 的常规窗口。
 
 这条路由审查大型改动时，若规划只用一轮且输入缓存命中率达到 80%，压缩调查记录又节省不了多少内容，同一端点上的审查方向可以沿用原始记录。每个方向仍受上下文上限约束，其他端点继续使用压缩记录。
 
@@ -197,9 +199,11 @@ margo jobs retry <attempt-id>
 - **可续接检查点**：审查过程按输入指纹持久化双层检查点（包含 `survey`、`planner`、各方向 `reviewer` 与 `recheck` 阶段结果，以及同一模型端点下的多轮工具调用进度）。任务中断、瞬时报错重试、`margo serve` 重启或 `@pool` 跨模型容灾切换时会自动断点续接；在 `margo review`、`margo pr` 或 `margo jobs retry` 中传入 `--fresh` 可强制从头重跑，代码 diff 一旦变化也会自动使旧检查点失效。历史配置中的 `plan: "groups"` 与 `intensity` 仍保持兼容并统一走当前审查流水线。
 - 启用 `watch.wait_for_checks` 后，自动审查会区分「确认没有 CI」和「无法读取 CI」（含 403/404）。CI 失败或无法读取时不会放行。服务运行期间，同一提交从轮询间隔开始按倍数退避重查，间隔最长一小时，最多重查 24 小时；若配置的间隔或限流等待时间更长，则以更长者为准。暂停时停止重查。重查结束后，可手动发起审查或推送新提交。已确认仍在运行的 CI 则沿用原有规则，自首次发现提交起最多等 30 分钟。
 - `watch.who: requested` 只识别对个人的审查请求，不推断团队成员身份。自动发布前若不再符合条件，草稿会保留在本地；重新请求审查不会自动补发已有草稿。
-- 手动 PR 审查生成的草稿会留在本地；当最终生效的自动发布已开启（匹配的 `routes[].auto_post`，其次是 `repos[].auto_post`，最后是全局 `watch.auto_post`）时，符合条件的自动轮询与批量重试审查会自动发布。失败或截断的审查方向会自动通过检查点重试（最多 `watch.max_retries` 次，默认 3 次）；重试耗尽后丢弃未完成方向，剩余方向的审查结果正常自动发布且不在公开 GitHub 评论中暴露内部覆盖率缺口。
+- 手动 PR 审查的草稿保留在本地。后台监控与批量重试依次按匹配的 `routes[].auto_post`、`repos[].auto_post` 和全局 `watch.auto_post` 决定是否自动发布。符合条件的后台任务可复用检查点中的已完成工作，最多重试 `watch.max_retries` 次（默认 3 次）。
+- 模型服务拒绝请求、流空闲超时（`StreamIdle`）等上游故障会使本次尝试失败，不生成草稿。活动审查时间耗尽时，若没有方向完成，本次尝试失败。已有方向完成时，时间或轮次限制可能使已完成的发现仅保留在本地草稿中。失败或截断的复查不能将问题标记为已解决。不完整草稿不会自动发布。即使手动发布，`partial` 或 `failed` 审查也不会给出 `approved` 结论。
 - 发布中断后若草稿标记为待核对，运行 `margo post <draft-id> --reconcile` 核对原审查结果，不会重复提交。
-- 升级前先停止 `margo serve` 与 `margo-tray` 并备份状态目录，重启后用 `margo serve status` 核对运行版本。
+- 兼容升级时，使用新安装的 CLI 执行 `margo serve restart`。新进程会检查配置，等待进行中的写入结束，在旧服务关闭日志后接管。排队请求和暂停发现的设置都会保留。运行中的尝试会标为中断，随后从兼容的检查点恢复。尚未完成的模型调用可能会重跑。命令会等待新服务就绪，可用 `margo serve status` 核对运行版本。
+- 如需加载界面改动，请单独重开托盘。首次从不支持断点切换的旧服务升级，或 API、状态格式发生变化时，请等任务结束，停止服务和托盘，备份状态目录再升级。
 
 ## 文件系统后端与 LayerFS
 

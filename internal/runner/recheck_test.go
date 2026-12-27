@@ -22,6 +22,18 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestThreadPriorPreservesV7ExcerptAndNormalizesCurrentBudget(t *testing.T) {
+	raw := strings.Repeat("x\r\n", 900) + "tail"
+	prior, _ := threadPrior(PRRequest{}, "", store.PRFinding{CommentID: 1}, []gh.PullComment{{ID: 2, InReplyToID: 1, Body: raw}})
+	if len(prior.Replies) != 1 {
+		t.Fatal("missing reply")
+	}
+	reply := prior.Replies[0]
+	if reply.Body != gh.NormalizeText(raw) || !strings.HasSuffix(reply.LegacyBody, "[reply truncated]") || !strings.Contains(reply.LegacyBody, "\r\n") {
+		t.Fatal("new and legacy reply budgets were not applied independently")
+	}
+}
+
 func TestPreparePRReviewThreadRecheck(t *testing.T) {
 	_, base, head := setupReviewPRRepo(t)
 	body := strings.Repeat("a", 2100) + " guard at caller.go:42"

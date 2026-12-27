@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
@@ -47,6 +48,8 @@ type DirectionRange struct {
 }
 
 type Status struct {
+	TargetedActions  bool                      `json:"targeted_actions,omitempty"`
+	HandoffID        string                    `json:"handoff_id,omitempty"`
 	DirectionLimits  map[string]DirectionRange `json:"direction_limits,omitempty"`
 	Workbench        bool                      `json:"workbench,omitempty"`
 	Alerts           []Alert                   `json:"alerts,omitempty"`
@@ -82,6 +85,7 @@ type Status struct {
 const (
 	DaemonStarting       = "starting"
 	DaemonReady          = "ready"
+	DaemonRestarting     = "restarting"
 	DaemonRecoveryFailed = "recovery_failed"
 )
 
@@ -110,6 +114,7 @@ type clientCachedEntry struct {
 }
 
 type Client struct {
+	pid   int
 	base  string
 	token string
 	http  *http.Client
@@ -146,7 +151,7 @@ func discoverIn(ctx context.Context, stateDir string) (*Client, error) {
 	if err := json.Unmarshal(data, &info); err != nil || info.Addr == "" || info.Token == "" {
 		return nil, ErrNotRunning
 	}
-	client := &Client{base: "http://" + info.Addr, token: info.Token, http: &http.Client{}, etags: map[string]clientCachedEntry{}}
+	client := &Client{pid: info.PID, base: "http://" + info.Addr, token: info.Token, http: &http.Client{}, etags: map[string]clientCachedEntry{}}
 	if _, err := client.Status(ctx); err != nil {
 		if isConnectionRefused(err) {
 			return nil, ErrNotRunning
@@ -293,7 +298,22 @@ func (c *Client) PRAttempts(ctx context.Context, key state.PRKey, limit int) ([]
 	return out.Attempts, nil
 }
 
+// Separate paths prevent old servers from silently ignoring new conditions
+// on the legacy endpoints, even if the service restarts after discovery.
+const (
+	retryReviewPath  = "/api/reviews/retry"
+	cancelTargetPath = "/api/reviews/cancel-target"
+)
+
 func (c *Client) RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
+	return c.requestReview(ctx, pr, params, via, nil)
+}
+
+func (c *Client) RetryReview(ctx context.Context, pr string, params state.ReviewParams, target engine.ReviewTarget) (state.PRKey, string, error) {
+	return c.requestReview(ctx, pr, params, "tray", &target)
+}
+
+func (c *Client) requestReview(ctx context.Context, pr string, params state.ReviewParams, via string, target *engine.ReviewTarget) (state.PRKey, string, error) {
 	var out struct {
 		PR        string `json:"pr"`
 		AttemptID string `json:"attempt_id"`
@@ -302,7 +322,12 @@ func (c *Client) RequestReview(ctx context.Context, pr string, params state.Revi
 		"pr": pr, "model": params.Model, "effort": params.Effort, "plan": params.Plan,
 		"timeout": params.Timeout, "full": params.Full, "fresh": params.Fresh, "intensity": params.Intensity, "fs_backend": params.FSBackend, "via": via,
 	}
-	if err := c.do(ctx, "POST", "/api/reviews", body, &out); err != nil {
+	path := "/api/reviews"
+	if target != nil {
+		path = retryReviewPath
+		body["target"] = target
+	}
+	if err := c.do(ctx, "POST", path, body, &out); err != nil {
 		return state.PRKey{}, "", err
 	}
 	key, err := state.ParsePRKey(out.PR)
@@ -310,6 +335,10 @@ func (c *Client) RequestReview(ctx context.Context, pr string, params state.Revi
 		return state.PRKey{}, "", err
 	}
 	return key, out.AttemptID, nil
+}
+
+func (c *Client) CancelReviewTarget(ctx context.Context, pr string, target engine.ReviewTarget) error {
+	return c.do(ctx, "POST", cancelTargetPath, map[string]any{"pr": pr, "target": target}, nil)
 }
 
 func (c *Client) CancelReview(ctx context.Context, pr string) error {
@@ -471,6 +500,18 @@ func (c *Client) draftPreview(ctx context.Context, id string, drop []string) (st
 }
 
 type DraftReview struct {
+	// Local context for historical drafts and publication warnings. Only Body
+	// and Comments form the GitHub preview.
+	Rechecks          []finding.Recheck `json:"rechecks,omitempty"`
+	Incomplete        bool              `json:"incomplete,omitempty"`
+	PendingRechecks   int               `json:"pending_rechecks,omitempty"`
+	PendingRecheckIDs []string          `json:"pending_recheck_ids"`
+	Partial           bool              `json:"partial,omitempty"`
+	PlannedVerdict    string            `json:"planned_verdict,omitempty"`
+	BodyTruncated     bool              `json:"body_truncated,omitempty"`
+	ResolutionReplies int               `json:"resolution_replies,omitempty"`
+
+	Digest   string             `json:"review_digest,omitempty"`
 	Owner    string             `json:"owner"`
 	Repo     string             `json:"repo"`
 	Number   int                `json:"number"`

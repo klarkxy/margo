@@ -56,11 +56,14 @@ type Snapshot struct {
 	ProvidersLoaded bool
 	providersAt     time.Time
 
-	Metrics       api.Metrics
-	MetricsRange  string
-	MetricsErr    error
-	MetricsLoaded bool
-	metricsAt     time.Time
+	Metrics            api.Metrics
+	MetricsRange       string
+	MetricsErr         error
+	MetricsLoaded      bool
+	metricsAt          time.Time
+	metricsTried       time.Time
+	metricsRequest     string
+	metricsUnsupported bool
 
 	Perf       perf.Snapshot
 	PerfErr    error
@@ -68,6 +71,7 @@ type Snapshot struct {
 
 	Live       api.LiveSnapshot
 	LiveLoaded bool
+	LiveErr    error
 }
 
 // fetchHints tells the poller what the visible page needs.
@@ -85,13 +89,15 @@ type reloadFlags struct {
 }
 
 type traySummary struct {
-	online    bool
-	paused    bool
-	state     State
-	running   int
-	attention int
-	degraded  bool
-	readiness string
+	online       bool
+	paused       bool
+	state        State
+	running      int
+	waiting      int
+	attention    int
+	queueUnknown bool
+	degraded     bool
+	readiness    string
 }
 
 // requestReload marks data to read again and wakes the poller.
@@ -102,11 +108,20 @@ func (a *App) requestReload(apply func(*reloadFlags)) {
 	a.wake()
 }
 
-// setHints publishes what the current frame needs fetched. UI thread.
-func (a *App) setHints(apply func(*fetchHints)) {
+// publishHints runs once at the end of a frame. A concurrent poll sees
+// either complete frame, never a reset followed by individual widgets.
+func (a *App) publishHints() {
+	h := a.frameHints
+	h.page = Page(a.page)
+	h.metricsRange = metricWindows[a.usage.rangeIdx]
 	a.mu.Lock()
-	apply(&a.hints)
+	prev := a.hints
+	a.hints = h
 	a.mu.Unlock()
+	if h.live && !prev.live || h.metricsRange != prev.metricsRange || h.perf != prev.perf ||
+		h.page == PageUsage && prev.page != PageUsage {
+		a.wake()
+	}
 }
 
 // Refresh reads the service once and publishes a new snapshot. It returns
@@ -136,6 +151,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	if err != nil {
 		next.Online = false
 		next.Err = err
+		next.Live, next.LiveLoaded, next.LiveErr = api.LiveSnapshot{}, false, err
 		a.publish(&next)
 		return nil, err
 	}
@@ -210,22 +226,9 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	if hints.page == PageUsage {
 		metricsAge = metricsMaxAge
 	}
-	if visible && (reload.metrics || !prev.MetricsLoaded || prev.MetricsRange != hints.metricsRange || now.Sub(prev.metricsAt) > metricsAge) {
-		window := hints.metricsRange
-		wg.Go(func() {
-			var m api.Metrics
-			var err error
-			if window == "" {
-				m, err = a.client.Metrics(ctx)
-			} else {
-				m, err = a.client.MetricsRange(ctx, window)
-			}
-			next.MetricsErr = err
-			next.metricsAt = now
-			if err == nil {
-				next.Metrics, next.MetricsRange, next.MetricsLoaded = m, window, true
-			}
-		})
+	if visible && (reload.metrics || prev.metricsRequest != hints.metricsRange || prev.metricsTried.IsZero() ||
+		now.Sub(prev.metricsTried) > metricsAge || hints.metricsRange == api.MetricsRangeToday && !sameMetricsDay(prev.metricsTried, now)) {
+		wg.Go(func() { next.readMetrics(ctx, a.client, hints.metricsRange) })
 	}
 	if visible && hints.perf {
 		wg.Go(func() {
@@ -238,12 +241,26 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	}
 	if visible && hints.live {
 		wg.Go(func() {
-			if live, err := a.client.Live(ctx); err == nil {
-				next.Live, next.LiveLoaded = live, true
+			live, err := a.client.Live(ctx)
+			next.LiveErr = err
+			if err != nil {
+				next.Live, next.LiveLoaded = api.LiveSnapshot{}, false
+				return
 			}
+			next.Live, next.LiveLoaded = live, true
 		})
+	} else {
+		next.Live, next.LiveLoaded, next.LiveErr = api.LiveSnapshot{}, false, nil
 	}
 	wg.Wait()
+
+	// Switching to default credentials clears the configured user, but
+	// the old dedicated login can remain cached for a minute. A concurrent
+	// auth read may also predate the switch. Fetch it again next poll.
+	if next.ConfigLoaded && next.ConfigErr == nil && next.Config.ActiveGitHubUser == "" &&
+		(prev.Config.ActiveGitHubUser != "" || next.Config.Config.GitHub.User == "" && (next.Auth.ActiveUser != "" || next.Auth.ConfiguredUser != "")) {
+		next.Auth, next.AuthLoaded, next.authAt = api.GitHubAuthStatus{}, false, time.Time{}
+	}
 
 	next.PRsErr, next.DraftErr = prsErr, draftsErr
 	if prsErr == nil {
@@ -256,11 +273,66 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	next.Items = inbox(next.PRs, next.Drafts)
 
 	var events []Event
-	if prsErr == nil && draftsErr == nil {
+	if next.workbenchCurrent() {
 		events = a.notify.observe(next.Items, next.Drafts)
 	}
 	a.publish(&next)
 	return events, nil
+}
+
+func sameMetricsDay(t, now time.Time) bool {
+	t = t.In(now.Location())
+	return t.Year() == now.Year() && t.YearDay() == now.YearDay()
+}
+
+func (s *Snapshot) unsupportedMetrics(window string) bool {
+	return s.metricsRequest == window && s.metricsUnsupported
+}
+
+func (s *Snapshot) showMetrics(window string, now time.Time) bool {
+	return s.MetricsLoaded && s.MetricsRange == window && !s.unsupportedMetrics(window) &&
+		(window != api.MetricsRangeToday || sameMetricsDay(s.metricsAt, now))
+}
+
+// The server fixes the range before it reads the data. Retry a previous
+// day's reply once within the same deadline, without re-dating the cache
+// or bypassing normal failure throttling on the following poll.
+func (s *Snapshot) readMetrics(ctx context.Context, client Client, window string) {
+	for range 2 {
+		started := time.Now()
+		var m api.Metrics
+		var err error
+		if window == "" {
+			m, err = client.Metrics(ctx)
+		} else {
+			m, err = client.MetricsRange(ctx, window)
+		}
+		s.metricsTried, s.metricsRequest, s.MetricsErr = time.Now(), window, err
+		s.metricsUnsupported = false
+		if err != nil {
+			return
+		}
+		// Services predating range support return an unlabelled all-time set.
+		got := m.Range
+		if got == "" {
+			got = api.MetricsRangeAll
+		}
+		if window != "" && window != got {
+			s.metricsUnsupported = true
+			return
+		}
+		at := started
+		if m.RangeUntil != nil {
+			at = *m.RangeUntil
+		}
+		if got == api.MetricsRangeToday && (!sameMetricsDay(at, s.metricsTried) ||
+			m.RangeSince != nil && !sameMetricsDay(*m.RangeSince, s.metricsTried)) {
+			continue
+		}
+		s.Metrics, s.MetricsRange, s.MetricsLoaded, s.metricsAt = m, got, true, at
+		return
+	}
+	s.metricsUnsupported = true
 }
 
 // publish stores the snapshot for the next refresh and hands it to the UI.
@@ -282,6 +354,12 @@ func (a *App) publish(s *Snapshot) {
 			next = &copy
 		}
 		previousAccount := a.identity()
+		if next.generation != a.snap.generation {
+			a.invalidateTargets()
+		}
+		// A hidden frame may have coalesced the switch and a subsequent
+		// verification of the same login with different credentials.
+		changedCredentials := !strings.EqualFold(a.snap.Config.ActiveGitHubUser, next.Config.ActiveGitHubUser)
 		if next.generation != a.snap.generation || next.Config.Revision != a.snap.Config.Revision {
 			a.models.catalog = nil
 			a.models.provider.results = nil
@@ -291,15 +369,18 @@ func (a *App) publish(s *Snapshot) {
 		a.snap = next
 		a.cfg.sync(next)
 		a.recoverModelList()
-		if login := a.identity(); previousAccount != login {
+		if login := a.identity(); previousAccount != login || changedCredentials {
+			a.invalidateTargets()
 			a.prs.history = historyPage{account: login}
 			a.prs.dialog = reviewDialog{}
 			a.prs.batch = batchView{}
+			a.prs.batchIndex = nil
 			a.prs.receipts = nil
 			a.prs.exclusions = nil
 			a.prs.target = ""
 			a.prs.detail = nil
 		}
+		a.syncBatch()
 	}
 	// A hidden window may not draw a frame for days. Keep the most recent
 	// snapshot, preserving the order of any queued actions and navigation.
@@ -313,6 +394,14 @@ func (a *App) publish(s *Snapshot) {
 	a.requestRedraw()
 }
 
+func pollFailed(st api.Status) bool {
+	if st.Health == nil || st.Health.PollSummary == nil {
+		return false
+	}
+	ps := st.Health.PollSummary
+	return ps.RateLimited || ps.FailureKind != "" || ps.FailedOwners+ps.FailedRepos > 0
+}
+
 func summarize(s *Snapshot) traySummary {
 	sum := traySummary{online: s.Online, paused: s.Status.Paused, running: s.Status.Running}
 	if !s.Online {
@@ -323,12 +412,10 @@ func summarize(s *Snapshot) traySummary {
 	if h := s.Status.Health; h != nil && h.Readiness != "" {
 		sum.readiness = h.Readiness
 	}
-	for _, it := range s.Items {
-		if it.Attention != attnNone {
-			sum.attention++
-		}
-	}
-	sum.degraded = s.PRsErr != nil || s.DraftErr != nil || s.ConfigErr != nil
+	queue := s.queueStats()
+	sum.waiting, sum.attention = queue.counts[queueWaiting], queue.attention
+	sum.queueUnknown = queue.counts == nil
+	sum.degraded = sum.queueUnknown || s.ConfigErr != nil || pollFailed(s.Status)
 	switch {
 	case sum.readiness == api.DaemonRecoveryFailed:
 		sum.state = StateError
@@ -336,7 +423,7 @@ func summarize(s *Snapshot) traySummary {
 		sum.state = StateOffline
 	case sum.attention > 0:
 		sum.state = StatePending
-	case sum.running > 0:
+	case sum.running > 0 || s.Status.Ready > 0 || queue.activeWait:
 		sum.state = StateBusy
 	default:
 		sum.state = StateIdle
@@ -382,7 +469,11 @@ func (a *App) Tooltip() string {
 	if sum.paused {
 		lines[0] += " · " + tr(lang, "service.paused")
 	}
-	lines = append(lines, trf(lang, "tray.counts", sum.running, sum.attention))
+	if sum.queueUnknown {
+		lines = append(lines, trf(lang, "tray.unknownCounts", sum.running))
+	} else {
+		lines = append(lines, trf(lang, "tray.counts", sum.running, sum.waiting, sum.attention))
+	}
 	if sum.readiness == api.DaemonRecoveryFailed {
 		lines = append(lines, tr(lang, "service.recoveryFailed"))
 	}

@@ -356,7 +356,11 @@ func (doc *PRDoc) completeDraftRecheck(h recheckHandoff, result finding.Recheck,
 		d.PendingRechecks = slices.Delete(d.PendingRechecks, pending, pending+1)
 		doc.linkReplies(d, replies)
 		if j := slices.IndexFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == result.ID }); j >= 0 {
+			wasFailed := d.Rechecks[j].ExecutionFailed
 			d.Rechecks[j] = result
+			if wasFailed && !result.ExecutionFailed {
+				d.ClearRecheckFailure()
+			}
 		} else {
 			d.Rechecks = append(d.Rechecks, result)
 		}

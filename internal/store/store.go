@@ -681,6 +681,12 @@ func LoadConfigRevision() (Config, string, error) {
 	return loadConfigRevision(nil)
 }
 
+// InspectConfigRevision validates a candidate's startup configuration while
+// another service owns the state. Do not persist any migrations during this read.
+func InspectConfigRevision() (Config, string, error) {
+	return readConfigRevision(nil, false)
+}
+
 func LoadConfigRevisionWithFallback(lastGood Config) (Config, string, error) {
 	return loadConfigRevision(&lastGood)
 }
@@ -957,6 +963,7 @@ func saveConfigAtRevision(cfg Config, revision string, cleanup *ProviderKeyClean
 	}
 	if cleanup != nil {
 		cleanup.names = RemovedProviderNames(previous, cfg)
+		cleanup.check = ProviderNamesToCheck(previous, cfg)
 	}
 	return saveConfig(cfg, revision, previous.Watch.Authors, cleanup)
 }

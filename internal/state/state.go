@@ -123,6 +123,7 @@ type ReviewParams struct {
 }
 
 type Request struct {
+	RetryAccount   string       `json:"retry_account,omitempty"`
 	BatchAccount   string       `json:"batch_account,omitempty"`
 	BatchAttemptID string       `json:"batch_attempt_id,omitempty"`
 	Head           string       `json:"head,omitempty"`
@@ -235,6 +236,7 @@ type AttemptEvent struct {
 	Params       *ReviewParams    `json:"params,omitempty"`
 	Outcome      string           `json:"outcome,omitempty"`
 	UserCanceled bool             `json:"user_canceled,omitempty"`
+	FreshPending bool             `json:"fresh_pending,omitempty"`
 	ErrorClass   string           `json:"error_class,omitempty"`
 	Error        string           `json:"error,omitempty"`
 	Stage        string           `json:"stage,omitempty"`

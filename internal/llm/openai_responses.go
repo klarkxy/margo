@@ -134,7 +134,7 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 		calls[index] = c
 	}
 	reject := func() bool {
-		yield(Event{}, errors.New("openai responses: mismatched function call item"))
+		yield(Event{}, streamProtocolErrorf("openai responses: mismatched function call item"))
 		return false
 	}
 	if itemID != "" && c.closed[itemID] {
@@ -205,7 +205,7 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 	return yield(Event{Kind: kind, ToolCall: &ToolCallDelta{Index: index, ID: itemID, Args: args}}, nil)
 }
 
-// On direct Magpie Astra a different task in the same user message can
+// On Magpie Astra a different task in the same user message can
 // invalidate the entire change prefix. Give the shared repository and change
 // their own message on the wire. History and checkpoints keep the original
 // three parts, including their cache marks, for other endpoints and retries.
@@ -227,7 +227,7 @@ func splitAstraReviewPrefix(messages []Message) []Message {
 func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	withReasoning := req.Effort != "" && !c.isFieldRejected(ProtocolOpenAIResponses, "reasoning", req.Model)
 	payloadReq := req
-	if c.directMagpieAstra(req.Model) {
+	if c.magpieAstraCache(req.Model) {
 		payloadReq.Messages = splitAstraReviewPrefix(req.Messages)
 	}
 	if !withReasoning {
@@ -284,7 +284,7 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			Code any `json:"code"`
 		}
 		if err := json.Unmarshal([]byte(msg.Data), &ev); err != nil {
-			yield(Event{}, fmt.Errorf("decode openai responses stream event: %w", err))
+			yield(Event{}, streamProtocolErrorf("decode openai responses stream event: %w", err))
 			return false
 		}
 		switch ev.Type {
@@ -303,7 +303,10 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 				EncryptedContent  string `json:"encrypted_content"`
 				EncryptedContents string `json:"encrypted_contents"`
 			}
-			_ = json.Unmarshal(ev.Item, &item)
+			if err := json.Unmarshal(ev.Item, &item); err != nil {
+				yield(Event{}, streamProtocolErrorf("decode openai responses output item: %w", err))
+				return false
+			}
 			if item.Type == "function_call" {
 				kind := EventToolCallStart
 				if ev.Type == "response.output_item.done" {
@@ -347,7 +350,7 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			if ev.Type == "response.completed" || ev.Type == "response.incomplete" {
 				for _, call := range calls {
 					if call.pending.Len() != 0 {
-						yield(Event{}, errors.New("openai responses: function call arguments without a start"))
+						yield(Event{}, streamProtocolErrorf("openai responses: function call arguments without a start"))
 						return false
 					}
 				}

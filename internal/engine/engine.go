@@ -39,7 +39,12 @@ type PRProber interface {
 
 var ErrStopped = errors.New("engine stopped")
 
+// ErrHandoffBusy means a writer must finish before the caller retries.
+var ErrHandoffBusy = errors.New("engine is completing a publish or reply write")
+
 type Attempt struct {
+	retryBinding       *gh.ReadBinding
+	cliRetry           bool
 	replyLogin         string
 	replyViewer        int64
 	RefreshPending     func(context.Context) ([]followup.Recheck, error)
@@ -133,6 +138,7 @@ const (
 )
 
 type runningAttempt struct {
+	obsoleteAt      time.Time // First observation superseding this worker, never its exit time.
 	stopAfterHold   bool
 	awaitingHandoff bool
 	target          *targetJob
@@ -315,6 +321,7 @@ type Engine struct {
 	book              *state.Book
 	watcher           Watcher
 	executor          Executor
+	checkpointGC      checkpointCleanup
 	publisher         Publisher
 	loadConfig        func() (store.Config, error)
 	pool              *review.WorkerPool
@@ -363,6 +370,7 @@ type Engine struct {
 	loggedOnce           map[string]string
 	recoveryFailed       bool
 	shutdown             bool
+	handoff              bool
 	shutdownGraceExpired bool
 	shutdownGraceTimer   *time.Timer
 	inFlightPubs         int

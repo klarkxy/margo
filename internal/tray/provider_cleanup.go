@@ -28,6 +28,16 @@ func (n *keyCleanupNotice) record(previous store.Config, saved api.ConfigSnapsho
 	// Any intervening save expires the prior receipt. Keep the unresolved
 	// names visible, but never transfer their authority to a new receipt.
 	check := append(slices.Clone(n.check), n.failed...)
+	// Older services may suppress case-only removals without a warning.
+	ambiguous := store.ProviderNamesToCheck(previous, saved.Config)
+	if saved.KeyCleanup != nil {
+		ambiguous = append(ambiguous, saved.KeyCleanup.Check...)
+	}
+	for _, name := range ambiguous {
+		if !slices.Contains(check, name) {
+			check = append(check, name)
+		}
+	}
 	*n = keyCleanupNotice{check: slices.DeleteFunc(check, func(name string) bool { return slices.Contains(removed, name) })}
 	if r := saved.KeyCleanup; r != nil && r.Failed != nil {
 		n.failed = slices.Clone(r.Failed)

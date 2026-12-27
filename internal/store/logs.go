@@ -1,7 +1,6 @@
 package store
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -121,100 +120,6 @@ func CheckpointsDir() (string, error) {
 	return filepath.Join(cache, "checkpoints"), nil
 }
 
-const (
-	orphanCheckpointTmpAge = time.Hour
-	orphanOutputTmpAge     = 4 * time.Hour
-)
-
-func cleanupCheckpoints(cache string, now, cutoff time.Time) {
-	cpRoot := filepath.Join(cache, "checkpoints")
-	entries, err := os.ReadDir(cpRoot)
-	if err != nil {
-		return
-	}
-	dotTmpCutoff := now.Add(-orphanCheckpointTmpAge)
-	outputTmpCutoff := now.Add(-orphanOutputTmpAge)
-	live := make(map[string]map[string]struct{})
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		isJSON := strings.HasSuffix(name, ".json")
-		isTmp := strings.HasSuffix(name, ".tmp")
-		if !isJSON && !isTmp {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		if isJSON {
-			if cutoff.IsZero() || !info.ModTime().Before(cutoff) {
-				continue
-			}
-			_ = os.Remove(filepath.Join(cpRoot, name))
-			continue
-		}
-		// Dot-prefixed files are short-lived atomic checkpoint write temps and
-		// are safe to remove once older than orphanCheckpointTmpAge (1h).
-		if strings.HasPrefix(name, ".") {
-			if !info.ModTime().Before(dotTmpCutoff) {
-				continue
-			}
-			_ = os.Remove(filepath.Join(cpRoot, name))
-			continue
-		}
-		// Non-dot <64-char-key>.<id>.tmp files are read_result output payloads
-		// that may be held in memory by an active review before its next
-		// checkpoint save. Only prune unreferenced payloads once older than
-		// orphanOutputTmpAge (4h, well past the review timeout).
-		if !info.ModTime().Before(outputTmpCutoff) {
-			continue
-		}
-		key, rest, ok := strings.Cut(name, ".")
-		if ok && len(key) == 64 && strings.HasSuffix(rest, ".tmp") {
-			ids, seen := live[key]
-			if !seen {
-				ids, err = checkpointOutputs(filepath.Join(cpRoot, key+".json"), cutoff)
-				if err != nil {
-					continue
-				}
-				live[key] = ids
-			}
-			if _, ok := ids[strings.TrimSuffix(rest, ".tmp")]; ok {
-				continue
-			}
-		}
-		_ = os.Remove(filepath.Join(cpRoot, name))
-	}
-}
-
-// A saved result can predate the latest checkpoint that still refers to it.
-func checkpointOutputs(path string, cutoff time.Time) (map[string]struct{}, error) {
-	stamp, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !stamp.Mode().IsRegular() || (!cutoff.IsZero() && stamp.ModTime().Before(cutoff)) {
-		return nil, nil
-	}
-	var cp struct {
-		Outputs map[string]struct{} `json:"outputs"`
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(data, &cp); err != nil {
-		return nil, err
-	}
-	return cp.Outputs, nil
-}
-
 func CleanupLogs(now time.Time, settings LogSettings) {
 	cache, err := CacheDir()
 	if err != nil {
@@ -227,7 +132,7 @@ func CleanupLogs(now time.Time, settings LogSettings) {
 	if settings.KeepDays > 0 {
 		cutoff = now.Add(-time.Duration(settings.KeepDays) * 24 * time.Hour)
 	}
-	cleanupCheckpoints(cache, now, cutoff)
+	cleanupCheckpoints(filepath.Join(cache, "checkpoints"), now, checkpointCacheBytes)
 
 	logsRoot := filepath.Join(cache, "logs")
 	entries, err := os.ReadDir(logsRoot)

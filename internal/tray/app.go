@@ -38,19 +38,22 @@ type Client interface {
 	PRAttempts(ctx context.Context, key state.PRKey, limit int) ([]engine.AttemptView, error)
 	Attempt(ctx context.Context, id string) (engine.AttemptView, error)
 	RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error)
-	CancelReview(ctx context.Context, pr string) error
+	RetryReview(ctx context.Context, pr string, params state.ReviewParams, target engine.ReviewTarget) (state.PRKey, string, error)
+	CancelReviewTarget(ctx context.Context, pr string, target engine.ReviewTarget) error
 	PreviewBatchRetry(ctx context.Context, filter engine.BatchFilter) (engine.BatchPreview, error)
 	CommitBatchRetry(ctx context.Context, commit engine.BatchCommit) (engine.BatchProgress, error)
 	Drafts(ctx context.Context) ([]store.DraftSummary, error)
 	DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error)
 	PostDraftAs(ctx context.Context, id string, drop []string, login, head string) (runner.PostResult, error)
-	ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error)
+	PostDraftConfirmed(ctx context.Context, id string, drop []string, login, head, digest string) (runner.PostResult, error)
+	TakeOverDraft(ctx context.Context, id, head, login string) error
+	ReconcileDraftAs(ctx context.Context, id, intentID, login string) (runner.PostResult, error)
 	DiscardDraft(ctx context.Context, id string) error
 	Pause(ctx context.Context) error
 	Resume(ctx context.Context) error
 	WatchRepos(ctx context.Context) (api.WatchInventory, error)
 	RefreshWatch(ctx context.Context) (api.WatchRefresh, error)
-	AcceptRepoInvitation(ctx context.Context, repo string) (api.AcceptInvitationResult, error)
+	AcceptRepoInvitationAs(ctx context.Context, repo, login string) (api.AcceptInvitationResult, error)
 	PreviewWatch(ctx context.Context, cfg store.Config, revision string) (api.WatchPreview, error)
 	Config(ctx context.Context) (api.ConfigSnapshot, error)
 	ConfigEffective(ctx context.Context) (api.EffectiveConfig, error)
@@ -80,6 +83,7 @@ type Page string
 
 const (
 	PagePRs      Page = "/prs"
+	PageHistory  Page = "/history"
 	PageRepos    Page = "/repos"
 	PageUsage    Page = "/usage"
 	PageSettings Page = "/settings"
@@ -117,6 +121,9 @@ type App struct {
 	prefs     prefsBinding
 
 	// Main-thread state.
+	targetEpoch uint64
+	frameHints  fetchHints
+
 	snap     *Snapshot
 	page     string
 	theme    int // 0 system, 1 light, 2 dark
@@ -129,6 +136,8 @@ type App struct {
 	models   modelsState
 	setup    setupPage
 	cfg      configDraft
+
+	dismissedBatches batchDismissals
 }
 
 // NewApp creates the window state for a service client.
@@ -383,10 +392,11 @@ func (a *App) openPR(repo string, number int) {
 
 // navigate switches the sidebar page. UI thread only.
 func (a *App) navigate(p Page) {
+	a.invalidateTargets()
+	if p == PagePRs {
+		a.prs.scope = ""
+	}
 	a.page = string(p)
-	a.mu.Lock()
-	a.hints.page = p
-	a.mu.Unlock()
 }
 
 // View builds the window. It is the window's content function.
