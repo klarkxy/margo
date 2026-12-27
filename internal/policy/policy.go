@@ -144,6 +144,7 @@ type AttemptSummary struct {
 	RequestID    string
 	Outcome      string
 	UserCanceled bool
+	FreshPending bool
 	ErrorClass   ErrorClass
 	StartedAt    time.Time
 	FinishedAt   time.Time
@@ -481,8 +482,12 @@ func Decide(in Input) Decision {
 		manualSeq := manualAttempts(in.Attempts, in.Request)
 		seq := analyzeSequence(manualSeq, maxRetries)
 		params := in.Request.Params
-		if len(manualSeq) > 0 {
-			params.Fresh = false
+		if n := len(manualSeq); n > 0 {
+			// Only a matching handoff can carry an unused --fresh. Older
+			// journals and ordinary retries keep their existing resume behavior.
+			last := manualSeq[n-1]
+			params.Fresh = params.Fresh && in.Request.ID != "" && last.FreshPending &&
+				last.Outcome == state.OutcomeInterrupted && last.ErrorClass == ErrClassHandoff && last.Retry == 0
 		}
 		switch {
 		case seq.terminal:

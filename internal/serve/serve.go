@@ -59,7 +59,7 @@ func runService(ctx context.Context, logw io.Writer, predecessor string, newGitH
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return err
 	}
-	lock, err := claimService(ctx, stateDir, predecessor)
+	lock, err := claimService(ctx, stateDir, predecessor, newGitHub)
 	if err != nil {
 		return err
 	}
@@ -67,15 +67,17 @@ func runService(ctx context.Context, logw io.Writer, predecessor string, newGitH
 	logw, closeLog := openServeLog(logw, serveLogPath(stateDir), maxServeLogBytes)
 	defer closeLog()
 	cfg, startupRevision := lock.config, lock.revision
-	var startupLogin string
-	github, err := newGitHub(ctx, cfg.GitHub.User)
+	startupLogin, github := lock.login, lock.github
+	if predecessor == "" {
+		github, err = newGitHub(ctx, cfg.GitHub.User)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		fmt.Fprintf(logw, "warning: GitHub credentials unavailable at startup (%v); sign in from Margo or configure gh\n", err)
 		github = nil
-	} else if strings.TrimSpace(cfg.GitHub.User) != "" {
+	} else if predecessor == "" && strings.TrimSpace(cfg.GitHub.User) != "" {
 		login, err := github.VerifyIdentity(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -187,8 +189,9 @@ func runService(ctx context.Context, logw io.Writer, predecessor string, newGitH
 		return err
 	}
 	handler := api.NewServer(api.Backend{
-		BeginHandoff: func(ctx context.Context, expected string) error {
+		BeginHandoff: func(ctx context.Context, req api.HandoffRequest) error {
 			// Called under the local API's exclusive mutation lock.
+			expected := req.Revision
 			onDisk, revision, active, err := configFile.LoadSnapshot()
 			if err != nil {
 				return err
@@ -197,7 +200,14 @@ func runService(ctx context.Context, logw io.Writer, predecessor string, newGitH
 				!strings.EqualFold(onDisk.GitHub.User, getActiveGitHubCfg().User) {
 				return errors.New("configuration changed during restart; check the active account and retry")
 			}
-			return eng.BeginHandoff(ctx)
+			activeViewer, err := handoffIdentity(ctx, getGitHub(), eng.Snapshot().Me)
+			if err != nil {
+				return err
+			}
+			if activeViewer.ID != req.Identity.ID || !strings.EqualFold(activeViewer.Login, req.Identity.Login) {
+				return errors.New("replacement GitHub account differs from the running service")
+			}
+			return eng.BeginHandoffIf(ctx, func() error { return acceptHandoff(stateDir, req.Offer) })
 		},
 		Engine: eng, Watcher: w, GitHub: github, NewGitHub: newGitHub,
 		OnGitHubChanged: func(_ context.Context, client *gh.Client, ghCfg store.GitHubConfig) {

@@ -105,6 +105,9 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	} else {
 		attemptCtx, cancel = context.WithCancel(context.Background())
 	}
+	if attempt.Trigger == policy.TriggerManual && attempt.RequestID != "" && attempt.Params.Fresh && attempt.Retry == 0 {
+		attemptCtx = review.TrackFreshCheckpoint(attemptCtx)
+	}
 	ra := &runningAttempt{
 		target:    target,
 		lane:      lane,
@@ -266,6 +269,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		ErrorClass: string(errClass), Error: errText,
 		Stage: ra.stage, Model: result.Model, ModelSource: result.ModelSource,
 		LogDir: result.LogDir, Usage: result.Usage, Perf: result.Perf,
+	}
+	if errClass == policy.ErrClassHandoff {
+		ev.FreshPending = review.FreshCheckpointPending(ra.causeCtx)
 	}
 	if ra.target != nil {
 		if userCanceled {
@@ -429,8 +435,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	e.indexFinishedAttempt(pr, view)
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
 		ID: id, Head: head, Trigger: ra.attempt.Trigger, Retry: ra.attempt.Retry,
-		RequestID: ra.attempt.RequestID,
-		Outcome:   outcome, UserCanceled: userCanceled, ErrorClass: errClass,
+		RequestID: ra.attempt.RequestID, FreshPending: ev.FreshPending,
+		Outcome: outcome, UserCanceled: userCanceled, ErrorClass: errClass,
 		StartedAt: ra.startedAt, FinishedAt: now,
 	})
 	if errClass == stoppedHeldClass {

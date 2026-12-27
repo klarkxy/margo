@@ -47,14 +47,14 @@ func TestCheckpointHandoffKeepsQueueAndWaitsForPriorOwner(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(cfg), 0700); err != nil {
 		t.Fatal(err)
 	}
-	config := []byte(`{"github":{"user":"smoke-bot"},"concurrency":1,"model":"m","watch":{"who":"all"}}`)
+	config := []byte(`{"concurrency":1,"model":"m","watch":{"who":"all"}}`)
 	if err := os.WriteFile(cfg, config, 0600); err != nil {
 		t.Fatal(err)
 	}
 	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/user":
-			fmt.Fprint(w, `{"login":"smoke-bot"}`)
+			fmt.Fprint(w, `{"login":"smoke-bot","id":123}`)
 		case "/repos/o/r/pulls/1", "/repos/o/r/pulls/2":
 			fmt.Fprintf(w, `{"number":%s,"state":"open","head":{"sha":"abc"},"base":{"repo":{"full_name":"o/r"}}}`, filepath.Base(r.URL.Path))
 		default:
@@ -117,10 +117,17 @@ func TestCheckpointHandoffKeepsQueueAndWaitsForPriorOwner(t *testing.T) {
 	if err := client.Pause(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.RequestHandoff(ctx, status.HandoffID, "old-config"); err == nil {
+	if err := client.RequestHandoff(ctx, api.HandoffRequest{ID: status.HandoffID, Revision: "old-config"}); err == nil {
 		t.Fatal("retired the service after its configuration changed")
 	}
-	if _, err := claimService(ctx, mustStateDir(t), "stale"); err == nil || !strings.Contains(err.Error(), "changed") {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"login":"other-user","id":999}`) }))
+	defer other.Close()
+	if _, err := claimService(ctx, mustStateDir(t), status.HandoffID, func(context.Context, string) (*gh.Client, error) {
+		return &gh.Client{BaseURL: other.URL, Token: "fake", HTTP: other.Client()}, nil
+	}); err == nil || !strings.Contains(err.Error(), "account differs") {
+		t.Fatalf("accepted changed default identity: %v", err)
+	}
+	if _, err := claimService(ctx, mustStateDir(t), "stale", newGitHub); err == nil || !strings.Contains(err.Error(), "changed") {
 		t.Fatalf("stale replacement: %v", err)
 	}
 	if _, _, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Fresh: true}, "cli"); err != nil {
@@ -144,10 +151,10 @@ func TestCheckpointHandoffKeepsQueueAndWaitsForPriorOwner(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("candidate did not initiate handoff")
 	}
-	if _, err := claimService(ctx, mustStateDir(t), ""); !errors.Is(err, ErrAlreadyRunning) {
+	if _, err := claimService(ctx, mustStateDir(t), "", newGitHub); !errors.Is(err, ErrAlreadyRunning) {
 		t.Fatalf("opportunistic start bypassed handoff: %v", err)
 	}
-	if _, err := claimService(ctx, mustStateDir(t), status.HandoffID); !errors.Is(err, ErrAlreadyRunning) {
+	if _, err := claimService(ctx, mustStateDir(t), status.HandoffID, newGitHub); !errors.Is(err, ErrAlreadyRunning) {
 		t.Fatalf("second handoff: %v", err)
 	}
 	if err := client.Resume(ctx); err == nil {
@@ -181,7 +188,9 @@ func TestCheckpointHandoffKeepsQueueAndWaitsForPriorOwner(t *testing.T) {
 	for len(seen) < 2 {
 		select {
 		case a := <-next.Started:
-			if seen[a.PR.Number] || a.ID == initial.ID || a.Params.Fresh || a.Retry != 0 || a.Head != "abc" {
+			// This executor only reported progress. It never wrote a new
+			// checkpoint, so the first request must still ignore old data.
+			if seen[a.PR.Number] || a.ID == initial.ID || a.Params.Fresh != (a.PR.Number == 1) || a.Retry != 0 || a.Head != "abc" {
 				t.Fatalf("unexpected replay: %+v", a)
 			}
 			seen[a.PR.Number] = true

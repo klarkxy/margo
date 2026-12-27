@@ -42,8 +42,14 @@ func TestHandoffRejectsLegacySchemaOrUnhealthyOwner(t *testing.T) {
 func TestHandoffSerializesMutationAndPinsInstance(t *testing.T) {
 	var calls, writes atomic.Int32
 	f := newAPIFixture(t)
-	f.backend.BeginHandoff = func(_ context.Context, revision string) error {
-		if revision != "rev" {
+	var reloads atomic.Int32
+	load := f.backend.Config
+	f.backend.Config = func() (store.Config, error) {
+		reloads.Add(1)
+		return load()
+	}
+	f.backend.BeginHandoff = func(_ context.Context, req HandoffRequest) error {
+		if req.Revision != "rev" {
 			return errors.New("revision mismatch")
 		}
 		if calls.Add(1) == 1 {
@@ -82,8 +88,9 @@ func TestHandoffSerializesMutationAndPinsInstance(t *testing.T) {
 			t.Fatalf("got %v, want HTTP %d", err, want)
 		}
 	}
-	requireStatus(NewClient("http://"+addr, "").RequestHandoff(ctx, h.handoff.id, "rev"), 401)
-	requireStatus(c.RequestHandoff(ctx, "old", "rev"), 409)
+	claim := HandoffRequest{ID: h.handoff.id, Revision: "rev"}
+	requireStatus(NewClient("http://"+addr, "").RequestHandoff(ctx, claim), 401)
+	requireStatus(c.RequestHandoff(ctx, HandoffRequest{ID: "old", Revision: "rev"}), 409)
 	done := make(chan error, 1)
 	go func() { done <- c.do(ctx, http.MethodPost, "/api/example-write", nil, nil) }()
 	select {
@@ -91,7 +98,7 @@ func TestHandoffSerializesMutationAndPinsInstance(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	requireStatus(c.do(ctx, http.MethodPost, handoffPath, handoffRequest{ID: h.handoff.id}, nil), 409)
+	requireStatus(c.do(ctx, http.MethodPost, handoffPath, claim, nil), 409)
 	if calls.Load() != 0 {
 		t.Fatal("handoff began during a write")
 	}
@@ -99,13 +106,19 @@ func TestHandoffSerializesMutationAndPinsInstance(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if err := c.RequestHandoff(ctx, h.handoff.id, "rev"); err != nil {
+	if err := c.RequestHandoff(ctx, claim); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.RequestHandoff(ctx, h.handoff.id, "rev"); err != nil {
+	if err := c.RequestHandoff(ctx, claim); err != nil {
 		t.Fatal(err)
 	}
 	requireStatus(c.do(ctx, http.MethodPost, "/api/example-write", nil, nil), 503)
+	before := reloads.Load()
+	s, err := c.Status(ctx)
+	if err != nil || s.Readiness != DaemonRestarting || reloads.Load() != before {
+		t.Fatalf("old status triggered configuration loading during handoff: %s, %v", s.Readiness, err)
+	}
+	requireStatus(c.do(ctx, http.MethodGet, "/api/config", nil, nil), 503)
 	if calls.Load() != 2 || writes.Load() != 1 {
 		t.Fatalf("unexpected restarts %d or writes %d", calls.Load(), writes.Load())
 	}
@@ -130,7 +143,7 @@ func TestHandoffExcludesLateWebLoginWrites(t *testing.T) {
 		}
 		return nil
 	}}
-	f.backend.BeginHandoff = func(context.Context, string) error { return nil }
+	f.backend.BeginHandoff = func(context.Context, HandoffRequest) error { return nil }
 	h := NewServer(f.backend)
 	h.handoff.id = "owner"
 	go func() { done <- h.webLogin.OnComplete(ctx, "account", "stub") }()
@@ -170,7 +183,7 @@ func TestHandoffBusyOnlyRetriesWhileWaiting(t *testing.T) {
 		cancel()
 	}))
 	defer s.Close()
-	err := NewClient(s.URL, "test").RequestHandoff(ctx, "id", "rev")
+	err := NewClient(s.URL, "test").RequestHandoff(ctx, HandoffRequest{ID: "id", Revision: "rev"})
 	if !errors.Is(err, context.Canceled) || calls.Load() != 1 {
 		t.Fatalf("calls=%d, err=%v", calls.Load(), err)
 	}

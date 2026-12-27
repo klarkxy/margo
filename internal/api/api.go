@@ -59,7 +59,7 @@ type RepoInfo interface {
 }
 
 type Backend struct {
-	BeginHandoff    func(context.Context, string) error
+	BeginHandoff    func(context.Context, HandoffRequest) error
 	Engine          *engine.Engine
 	Watcher         RepoInfo
 	GitHub          *gh.Client
@@ -380,11 +380,11 @@ func NewServer(b Backend) *Handler {
 	}
 
 	if b.BeginHandoff != nil {
-		h.handoff.begin = func(ctx context.Context, revision string) error {
+		h.handoff.begin = func(ctx context.Context, request HandoffRequest) error {
 			if h.webLogin.Snapshot().InProgress() {
 				return engine.ErrHandoffBusy
 			}
-			return b.BeginHandoff(ctx, revision)
+			return b.BeginHandoff(ctx, request)
 		}
 		h.mux.HandleFunc("POST "+handoffPath, h.handoff.request)
 	}
@@ -398,7 +398,7 @@ func NewServer(b Backend) *Handler {
 		language, settings, access := snap.WatchStatus()
 		// CLI edits can predate the next poll. Only display settings come
 		// from the live loader; discovery facts stay on one generation.
-		if b.Config != nil {
+		if b.Config != nil && !h.handoff.accepted.Load() {
 			if live, err := cfg(); err == nil {
 				if current, err := store.ResolveWatch(live); err == nil {
 					language, settings = live.Language, current
@@ -430,13 +430,9 @@ func NewServer(b Backend) *Handler {
 			Concurrency:      snap.Concurrency,
 			Running:          snap.Running,
 		}
-		// A replacement may be checking whether an acknowledgement was
-		// lost. Observe the admission decision after any pending handoff.
-		h.handoff.writes.RLock()
 		if h.handoff.accepted.Load() {
 			status.Readiness = DaemonRestarting
 		}
-		h.handoff.writes.RUnlock()
 		status.DirectionLimits = directionLimits()
 		if h.pool != nil {
 			ps := h.pool.Snapshot()
@@ -1347,11 +1343,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
-	if h.handoff.begin != nil && r.Method != http.MethodGet && r.Method != http.MethodHead &&
-		!(r.Method == http.MethodPost && r.URL.Path == handoffPath) {
-		h.handoff.writes.RLock()
-		defer h.handoff.writes.RUnlock()
-		if h.handoff.accepted.Load() {
+	if h.handoff.begin != nil && !(r.Method == http.MethodPost && r.URL.Path == handoffPath) {
+		// Even a GET can persist config migrations. Only the live stream
+		// may stay open across the switch; it reads from the tracker alone.
+		read := r.Method == http.MethodGet || r.Method == http.MethodHead
+		_, pattern := h.mux.Handler(r)
+		if pattern != "GET /api/live/workers/{id}/stream" {
+			h.handoff.writes.RLock()
+			defer h.handoff.writes.RUnlock()
+		}
+		if h.handoff.accepted.Load() && !(read && (r.URL.Path == "/api/status" || r.URL.Path == "/api/alerts")) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service is restarting", "code": "restarting"})
 			return
 		}

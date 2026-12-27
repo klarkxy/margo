@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -16,12 +19,14 @@ type serviceClaim struct {
 	*flock.Flock
 	config   store.Config
 	revision string
+	github   *gh.Client
+	login    string
 }
 
 // Keep opportunistic CLI and tray starts out of the gap between owners.
 // The startup lock is held only until the normal lifetime lock is acquired.
 // A failed candidate never asks a different instance to stop.
-func claimService(ctx context.Context, dir, predecessor string) (*serviceClaim, error) {
+func claimService(ctx context.Context, dir, predecessor string, newGitHub func(context.Context, string) (*gh.Client, error)) (*serviceClaim, error) {
 	start := flock.New(filepath.Join(dir, "serve.start.lock"))
 	locked, err := start.TryLock()
 	if err != nil {
@@ -46,7 +51,7 @@ func claimService(ctx context.Context, dir, predecessor string) (*serviceClaim, 
 			_ = owner.Unlock()
 			return nil, fmt.Errorf("load startup config: %w", err)
 		}
-		return &serviceClaim{owner, cfg, rev}, nil
+		return &serviceClaim{Flock: owner, config: cfg, revision: rev}, nil
 	}
 	if predecessor == "" {
 		return nil, ErrAlreadyRunning
@@ -74,25 +79,95 @@ func claimService(ctx context.Context, dir, predecessor string) (*serviceClaim, 
 	if err != nil {
 		return nil, fmt.Errorf("check replacement configuration: %w", err)
 	}
-	requestErr := client.RequestHandoff(requestCtx, id, rev)
-	var apiErr *api.Error
-	if errors.As(requestErr, &apiErr) {
-		return nil, requestErr
+	candidate, err := newGitHub(requestCtx, cfg.GitHub.User)
+	if err != nil {
+		if cfg.GitHub.User != "" {
+			return nil, errors.New("cannot verify configured GitHub account for checkpoint restart")
+		}
+		candidate = nil
 	}
-	if err := waitForOwner(ctx, owner, id, requestErr); err != nil {
+	identity, err := handoffIdentity(requestCtx, candidate, cfg.GitHub.User)
+	if err != nil {
 		return nil, err
 	}
-	return &serviceClaim{owner, cfg, rev}, nil
+	req := api.HandoffRequest{ID: id, Revision: rev, Identity: identity}
+	if err := offerHandoff(requestCtx, dir, req, client.RequestHandoff); err != nil {
+		return nil, err
+	}
+	if err := waitForOwner(ctx, owner, id); err != nil {
+		return nil, err
+	}
+	return &serviceClaim{Flock: owner, config: cfg, revision: rev, github: candidate, login: identity.Login}, nil
 }
 
-// A disconnect is ambiguous. An accepted handoff can be draining for longer
-// than the CLI waits. Keep the successor alive until the journal is closed.
+func handoffIdentity(ctx context.Context, client *gh.Client, expected string) (gh.Identity, error) {
+	if client == nil && expected == "" {
+		return gh.Identity{}, nil
+	}
+	if client != nil {
+		if id := client.ViewerID(expected); expected != "" && id > 0 {
+			return gh.Identity{ID: id, Login: expected}, nil
+		}
+		check, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if viewer, err := client.CurrentIdentity(check); err == nil && viewer.ID > 0 && viewer.Login != "" && (expected == "" || strings.EqualFold(viewer.Login, expected)) {
+			return viewer, nil
+		}
+	}
+	return gh.Identity{}, errors.New("cannot verify active GitHub account for checkpoint restart")
+}
+
+const offerPrefix = "serve-handoff-"
+
+// An atomic rename and a withdrawal race on the same private offer. This
+// leaves a local receipt even if the HTTP response and status endpoint both
+// disappear. A delayed request cannot retire a service after withdrawal.
+func offerHandoff(ctx context.Context, dir string, req api.HandoffRequest, send func(context.Context, api.HandoffRequest) error) error {
+	file, err := os.CreateTemp(dir, offerPrefix+"*")
+	if err != nil {
+		return err
+	}
+	path := file.Name()
+	defer os.Remove(path)
+	defer os.Remove(path + ".accepted")
+	if err := file.Close(); err != nil {
+		return err
+	}
+	req.Offer = strings.TrimPrefix(filepath.Base(path), offerPrefix)
+	sendErr := send(ctx, req)
+	if err := os.Remove(path); err == nil {
+		if sendErr != nil {
+			return sendErr
+		}
+		return errors.New("service did not consume the handoff offer")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(sendErr, err)
+	}
+	if _, err := os.Stat(path + ".accepted"); err != nil {
+		return errors.Join(sendErr, err)
+	}
+	return nil
+}
+
+func acceptHandoff(dir, offer string) error {
+	if offer == "" || len(offer) > 20 || strings.Trim(offer, "0123456789") != "" {
+		return errors.New("invalid handoff offer")
+	}
+	path := filepath.Join(dir, offerPrefix+offer)
+	if err := os.Rename(path, path+".accepted"); err != nil {
+		return errors.New("handoff offer no longer pending")
+	}
+	return nil
+}
+
+// An accepted handoff can be draining for longer than the CLI waits.
+// Keep the successor alive until the journal is closed.
 // A legacy auto-start may not honor serve.start.lock, so also watch identity.
-func waitForOwner(ctx context.Context, owner *flock.Flock, id string, requestErr error) error {
+func waitForOwner(ctx context.Context, owner *flock.Flock, id string) error {
 	nextCheck := time.Now().Add(500 * time.Millisecond)
 	for {
 		if err := ctx.Err(); err != nil {
-			return errors.Join(requestErr, err)
+			return err
 		}
 		locked, err := owner.TryLock()
 		if err != nil || locked {
@@ -104,16 +179,13 @@ func waitForOwner(ctx context.Context, owner *flock.Flock, id string, requestErr
 					if s.HandoffID != id {
 						return errors.New("another service acquired the journal during checkpoint handoff")
 					}
-					if requestErr != nil && s.Readiness != api.DaemonRestarting {
-						return requestErr
-					}
 				}
 			}
 			nextCheck = time.Now().Add(time.Second)
 		}
 		select {
 		case <-ctx.Done():
-			return errors.Join(requestErr, ctx.Err())
+			return ctx.Err()
 		case <-time.After(100 * time.Millisecond):
 		}
 	}

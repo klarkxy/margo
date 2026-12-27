@@ -25,7 +25,6 @@ func TestHandoffWithLostAcknowledgement(t *testing.T) {
 		accept          bool
 	}{
 		{"draining", "old", api.DaemonRestarting, true},
-		{"rejected", "old", api.DaemonReady, false},
 		{"other owner", "replacement", api.DaemonReady, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -58,7 +57,7 @@ func TestHandoffWithLostAcknowledgement(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- waitForOwner(ctx, next, "old", io.ErrUnexpectedEOF) }()
+			go func() { done <- waitForOwner(ctx, next, "old") }()
 			select {
 			case <-checked:
 			case err := <-done:
@@ -76,5 +75,30 @@ func TestHandoffWithLostAcknowledgement(t *testing.T) {
 				t.Fatalf("unexpected ownership after lost response: %v, owns=%t", err, next.Locked())
 			}
 		})
+	}
+}
+
+func TestHandoffWithdrawsOnlyUnacceptedOffers(t *testing.T) {
+	for _, accepted := range []bool{false, true} {
+		dir := t.TempDir()
+		var delayed string
+		err := offerHandoff(t.Context(), dir, api.HandoffRequest{}, func(ctx context.Context, request api.HandoffRequest) error {
+			delayed = request.Offer
+			if accepted {
+				if err := acceptHandoff(dir, delayed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return io.ErrUnexpectedEOF
+		})
+		if (err == nil) != accepted || !accepted && !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("accepted=%t err=%v", accepted, err)
+		}
+		if err := acceptHandoff(dir, delayed); err == nil {
+			t.Fatal("late callback consumed a withdrawn or completed offer")
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) > 0 {
+			t.Fatal("handoff file leaked", entries, err)
+		}
 	}
 }

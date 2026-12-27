@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/state"
 )
 
@@ -17,7 +18,7 @@ const handoffPath = "/api/serve/handoff"
 
 type serviceHandoff struct {
 	id    string
-	begin func(context.Context, string) error
+	begin func(context.Context, HandoffRequest) error
 
 	// A configuration save or manual post must finish before the successor
 	// reopens state. Keep ordinary concurrent requests independent.
@@ -25,13 +26,15 @@ type serviceHandoff struct {
 	accepted atomic.Bool
 }
 
-type handoffRequest struct {
-	ID       string `json:"handoff_id"`
-	Revision string `json:"config_revision"`
+type HandoffRequest struct {
+	ID       string      `json:"handoff_id"`
+	Revision string      `json:"config_revision"`
+	Identity gh.Identity `json:"identity"`
+	Offer    string      `json:"offer"`
 }
 
 func (h *serviceHandoff) request(w http.ResponseWriter, r *http.Request) {
-	var req handoffRequest
+	var req HandoffRequest
 	if !decode(w, r, &req) {
 		return
 	}
@@ -53,7 +56,7 @@ func (h *serviceHandoff) request(w http.ResponseWriter, r *http.Request) {
 		}
 		// Once submitted, keep the admission decision even if the client
 		// disconnects while the engine actor is processing the request.
-		err := h.begin(context.WithoutCancel(r.Context()), req.Revision)
+		err := h.begin(context.WithoutCancel(r.Context()), req)
 		if errors.Is(err, engine.ErrHandoffBusy) {
 			busy()
 			return
@@ -84,12 +87,12 @@ func HandoffTarget(s Status) (string, error) {
 
 // RequestHandoff keeps using the original client, including across busy
 // responses. It must never discover and stop a newer service.
-func (c *Client) RequestHandoff(ctx context.Context, id, revision string) error {
+func (c *Client) RequestHandoff(ctx context.Context, request HandoffRequest) error {
 	for {
 		var ack struct {
 			Accepted bool `json:"accepted"`
 		}
-		err := c.do(ctx, http.MethodPost, handoffPath, handoffRequest{ID: id, Revision: revision}, &ack)
+		err := c.do(ctx, http.MethodPost, handoffPath, request, &ack)
 		if err == nil {
 			if !ack.Accepted {
 				return errors.New("service did not acknowledge checkpoint restart")
