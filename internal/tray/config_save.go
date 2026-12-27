@@ -21,9 +21,32 @@ type saveProposal struct {
 	preview            api.WatchPreview
 }
 
+// Keep only what is needed to reconcile a completed write with a new
+// connection. Never replay a save or install the old service's auth state.
+type configReceipt struct {
+	revision  string
+	proposed  store.Config
+	stop      bool
+	completed time.Time
+}
+
+func (d *configDraft) acceptSave(saved api.ConfigSnapshot, receipt *configReceipt) {
+	d.savedAt = receipt.completed
+	d.base = cloneConfig(saved.Config)
+	if receipt.stop {
+		d.work.DisableAllAutoPost()
+	} else if reflect.DeepEqual(cloneConfig(d.work), receipt.proposed) {
+		d.work = cloneConfig(saved.Config)
+	}
+	d.revision, d.remoteRev, d.saveErr = saved.Revision, "", ""
+	d.confirm, d.pendingSave = nil, nil
+}
+
 func (a *App) configReady() bool {
-	return a.cfg.loaded && a.snap.Online && a.snap.ConfigErr == nil && a.cfg.remoteRev == "" && !a.isBusy("config.save") && !a.isBusy("github.action") &&
-		a.schemaCompatible()
+	s := a.snap
+	return a.cfg.loaded && a.cfg.pendingSave == nil && a.cfg.remoteRev == "" &&
+		s.Online && s.ConfigLoaded && s.ConfigErr == nil && s.Config.Revision == a.cfg.revision &&
+		!a.isBusy("config.save") && !a.isBusy("github.action") && a.currentAccount(s.accountEpoch) && a.schemaCompatible()
 }
 
 func (d *configDraft) changes() int {
@@ -163,7 +186,9 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 	if !a.configReady() || (!stop && !a.proposalCurrent(&p)) {
 		return
 	}
+	epoch := a.snap.accountEpoch
 	var saved api.ConfigSnapshot
+	receipt := &configReceipt{proposed: p.config, stop: stop}
 	changed := errors.New(a.T("cfg.changed"))
 	confirmed := p.preview.RequiresConfirmation || store.AutoPostMayExpand(d.base, p.config)
 	a.do("config.save", func(ctx context.Context) error {
@@ -177,28 +202,37 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 				return changed
 			}
 		}
+		// Re-check after the asynchronous confirmation read, before sending
+		// a new write. A returned receipt is handled separately below.
+		if !a.currentAccount(epoch) {
+			return changed
+		}
 		var err error
 		saved, err = a.client.SaveConfig(ctx, p.config, p.revision)
+		receipt.revision, receipt.completed = saved.Revision, time.Now()
 		return err
 	}, func(err error) {
+		current := epoch == a.snap.accountEpoch && a.currentAccount(epoch)
 		if err != nil {
+			if !current {
+				return
+			}
 			d.saveErr = a.configErrorText(err)
 			a.toast(d.saveErr)
 			return
 		}
-		d.savedAt = time.Now()
-		d.base = cloneConfig(saved.Config)
-		if stop {
-			d.work.DisableAllAutoPost()
-		} else if reflect.DeepEqual(cloneConfig(d.work), p.config) {
-			d.work = cloneConfig(saved.Config)
+		if !current || d.remoteRev != "" && d.remoteRev != saved.Revision {
+			d.pendingSave = receipt
+			if a.snap.Online && a.currentAccount(a.snap.accountEpoch) {
+				d.sync(a.snap)
+			}
+		} else {
+			d.acceptSave(saved, receipt)
+			next := *a.snap
+			next.Config = saved
+			a.snap = &next
+			a.toast(a.T("common.saved"))
 		}
-		d.revision, d.remoteRev, d.saveErr = saved.Revision, "", ""
-		d.confirm = nil
-		next := *a.snap
-		next.Config = saved
-		a.snap = &next
-		a.toast(a.T("common.saved"))
 		a.requestReload(func(r *reloadFlags) {
 			r.config, r.inventory, r.metrics, r.providers, r.auth = true, true, true, true, true
 		})

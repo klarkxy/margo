@@ -60,7 +60,8 @@ func (a *App) batchOwner(login string) bool {
 
 func (a *App) batchOnline() bool {
 	s := a.snap
-	return s.Online && a.schemaCompatible() && (s.Status.Readiness == "" || s.Status.Readiness == api.DaemonReady) &&
+	return s.Online && !s.accountPending && a.currentAccount(s.accountEpoch) &&
+		a.schemaCompatible() && (s.Status.Readiness == "" || s.Status.Readiness == api.DaemonReady) &&
 		!a.isBusy("github.action") && a.batchOwner(a.identity())
 }
 
@@ -169,12 +170,13 @@ func (a *App) retryBatch(action string) {
 				return !batchEligible(item) || b.excluded[item.AttemptID]
 			})
 			b.excluded = nil
-		} else if b.notice != "batch.missing" {
+		} else if b.notice != "batch.missing" || b.pending.BatchID != id ||
+			b.pending.PreviewID != b.preview.ID || !sameLogin(b.pending.Account, account) {
 			return
 		}
 		b.notice = "batch.submitting"
 	case "stop":
-		if !b.running() || b.progress.BatchID == "" || b.progress.Stopped {
+		if !b.running() || b.progress.BatchID != id || b.progress.Stopped {
 			return
 		}
 	case "refresh":
@@ -202,16 +204,16 @@ func (a *App) retryBatch(action string) {
 		return err
 	}, func(err error) {
 		current := &a.prs.batch
-		if session != a.prs.batchIndex || current.id != id || !a.batchOwner(account) || !strings.EqualFold(current.account(), account) {
+		if !a.currentAccount(a.snap.accountEpoch) || !a.snap.Online || a.snap.accountPending {
 			return
 		}
-		if gen != a.snap.generation || !a.snap.Online {
-			// An earlier connection cannot retire this receipt. Recover
-			// in the new generation by ID, including for late POSTs.
-			if current.pending.BatchID != "" {
-				current.notice = "batch.unknown"
-			}
-			a.retryBatch("refresh")
+		if session != a.prs.batchIndex || gen != a.snap.generation {
+			// This request occupied the busy slot during reconnect. Only the
+			// new session may decide which receipt to read next.
+			a.syncBatch()
+			return
+		}
+		if current.id != id || !a.batchOwner(account) || !sameLogin(current.account(), account) {
 			return
 		}
 		if err == nil && result.BatchID == id && strings.EqualFold(result.Account, account) {
@@ -254,7 +256,16 @@ type batchDiscovery interface {
 // syncBatch runs on the UI thread once per visible snapshot, never per
 // frame. Reads do not wake another refresh or depend on PR and draft data.
 func (a *App) syncBatch() {
-	if owner := a.dismissedBatches.account; a.snap.Online && owner != "" && !a.batchOwner(owner) {
+	if !a.snap.Online || a.snap.accountPending || !a.currentAccount(a.snap.accountEpoch) {
+		return
+	}
+	if saved := a.resumeBatches; len(saved.IDs) > 0 {
+		if a.batchOwner(saved.Account) {
+			a.prs.batch = batchView{id: saved.IDs[0], preview: engine.BatchPreview{Account: saved.Account}, others: saved.IDs[1:]}
+		}
+		a.resumeBatches = engine.BatchIndex{}
+	}
+	if owner := a.dismissedBatches.account; owner != "" && !a.batchOwner(owner) {
 		a.dismissedBatches = batchDismissals{}
 	}
 	if session := a.prs.batchIndex; session != nil && !a.batchOwner(session.account) {
@@ -288,7 +299,7 @@ func (a *App) syncBatch() {
 // another ID. A missing or completed receipt falls out of the rotation.
 func (a *App) nextBatch(keep bool) {
 	b := a.prs.batch
-	if keep && (b.pending.BatchID != "" || len(b.others) == 0) {
+	if keep && (!a.batchOnline() || a.isBusy("batch") || !a.batchOwner(b.account()) || b.pending.BatchID != "" || len(b.others) == 0) {
 		return
 	}
 	if len(b.others) == 0 {

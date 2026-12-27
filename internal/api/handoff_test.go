@@ -127,6 +127,104 @@ func TestHandoffSerializesMutationAndPinsInstance(t *testing.T) {
 	}
 }
 
+// Exercise the authenticated handler, including both admission gates. An
+// in-flight review must durably finish before the actor accepts the handoff.
+func TestHandoffFencesConfirmedManualPublication(t *testing.T) {
+	f := newAPIFixture(t)
+	f.harness.ReleasePoll()
+	book := f.harness.Book
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: "abc123", Language: "en"}
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{}, 1)
+	var calls, posts, claims atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch r.Method + " " + r.URL.Path {
+		case "GET /user":
+			io.WriteString(w, `{"login":"reviewer","id":123}`)
+		case "GET /repos/o/r/pulls/7":
+			io.WriteString(w, `{"number":7,"base":{"repo":{"full_name":"o/r"}},"state":"open","head":{"sha":"abc123"}}`)
+		case "POST /repos/o/r/pulls/7/reviews":
+			if posts.Add(1) == 1 {
+				close(started)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			io.WriteString(w, `{"id":41,"html_url":"https://example.test/reviews/41","submitted_at":"2026-01-03T03:04:05Z"}`)
+		default:
+			t.Errorf("unexpected mock request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer remote.Close()
+	f.backend.GitHub = &gh.Client{BaseURL: remote.URL, HTTP: remote.Client()}
+	f.backend.BeginHandoff = func(ctx context.Context, _ HandoffRequest) error {
+		claims.Add(1)
+		return f.harness.Engine.BeginHandoff(ctx)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	h := NewServer(f.backend)
+	addr, stop, err := ListenIn(ctx, h, "", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	defer close(release)
+	c := NewClient("http://"+addr, h.token)
+	p, err := c.DraftReview(ctx, d.ID, nil)
+	if err != nil || p.Digest == "" {
+		t.Fatalf("preview: %v", err)
+	}
+	post := func() error {
+		_, err := c.PostDraftConfirmed(ctx, d.ID, nil, "reviewer", d.HeadSHA, p.Digest)
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- post() }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("publication did not reach the mock: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	claim := HandoffRequest{ID: h.handoff.id}
+	var busy *Error
+	err = c.do(ctx, http.MethodPost, handoffPath, claim, nil)
+	if !errors.As(err, &busy) || busy.Status != http.StatusConflict || busy.Code != "handoff_busy" || claims.Load() != 0 {
+		t.Fatalf("handoff crossed an active post: %v, claims=%d", err, claims.Load())
+	}
+	release <- struct{}{}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RequestHandoff(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	before := calls.Load()
+	for _, action := range []func() error{
+		post,
+		func() error { return c.TakeOverDraft(ctx, d.ID, d.HeadSHA, "reviewer") },
+		func() error { _, err := c.ReconcileDraftAs(ctx, d.ID, "old", "reviewer"); return err },
+	} {
+		var retired *Error
+		if err := action(); !errors.As(err, &retired) || retired.Status != http.StatusServiceUnavailable || retired.Code != "restarting" {
+			t.Fatalf("retired service admitted a write: %v", err)
+		}
+	}
+	saved, err := book.LoadDraft(d.ID)
+	if err != nil || saved.Posting || saved.PublishIntent != nil || saved.Posted == nil || saved.Posted.ReviewID != 41 ||
+		saved.Status != store.DraftPosted || posts.Load() != 1 || calls.Load() != before || claims.Load() != 1 {
+		t.Fatalf("publication lost or replayed: %v, posted=%+v, posts=%d, claims=%d", err, saved.Posted, posts.Load(), claims.Load())
+	}
+}
+
 func TestHandoffExcludesLateWebLoginWrites(t *testing.T) {
 	f := newAPIFixture(t)
 	started := make(chan struct{})

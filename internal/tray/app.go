@@ -116,7 +116,7 @@ type App struct {
 	startErr        bool
 
 	refreshMu sync.Mutex
-	last      *Snapshot // owned by Refresh
+	last      *Snapshot // protected by mu, also invalidated by account actions
 	notify    notifyTracker
 	prefs     prefsBinding
 
@@ -138,6 +138,7 @@ type App struct {
 	cfg      configDraft
 
 	dismissedBatches batchDismissals
+	resumeBatches    engine.BatchIndex
 }
 
 // NewApp creates the window state for a service client.
@@ -192,12 +193,32 @@ func (a *App) drain() {
 // it runs so the button that started it can be disabled; done runs on the UI
 // thread with the action's error. A successful action also refreshes data.
 func (a *App) do(key string, fn func(ctx context.Context) error, done func(err error)) {
+	switch key {
+	case "pr.action", "invitation", "scan":
+		done = a.accountCallback(done)
+	}
 	a.runAction(key, fn, done, true)
 }
 
 // query loads one panel without starting another poll on every response.
 func (a *App) query(key string, fn func(context.Context) error, done func(error)) {
+	switch key {
+	case "history", "batch", "batch.index", "pr.preview", "config.preview", "rule.preview", "rule.test":
+		done = a.accountCallback(done)
+	}
 	a.runAction(key, fn, done, false)
+}
+
+// Reject obsolete reads even when the new connection uses the same login.
+// Completed writes such as config saves and batch receipts reconcile their
+// own results. They must not be discarded just because a preview was stale.
+func (a *App) accountCallback(done func(error)) func(error) {
+	epoch := a.snap.accountEpoch
+	return func(err error) {
+		if done != nil && epoch == a.snap.accountEpoch && a.currentAccount(epoch) {
+			done(err)
+		}
+	}
 }
 
 func (a *App) runAction(key string, fn func(context.Context) error, done func(error), refresh bool) {

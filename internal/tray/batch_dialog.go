@@ -92,7 +92,7 @@ func (a *App) batchDialog(c *ui.Context) {
 				if !b.running() {
 					return
 				}
-				if b.canForget() && ui.Button(c, a.T("batch.forget")).Disabled(a.isBusy("batch")).Clicked() {
+				if b.canForget() && ui.Button(c, a.T("batch.forget")).Disabled(busy).Clicked() {
 					a.forgetBatch()
 					return
 				}

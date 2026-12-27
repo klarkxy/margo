@@ -18,8 +18,21 @@ type batchIndexState struct {
 	unsupported bool
 }
 
-// A reconnect resets the page and its callbacks. Only this account's
-// local opt-outs survive, without retaining any selections or PR data.
+// A reconnect resets the page and all in-flight callbacks. Remember only
+// the owner's receipt IDs, never a preview, selection or old PR details.
+func (a *App) rememberBatchIDs() {
+	b := a.prs.batch
+	if !b.running() && len(b.others) == 0 {
+		return
+	}
+	ids := make([]string, 0, 1+len(b.others))
+	if b.running() && b.id != "" {
+		ids = append(ids, b.id)
+	}
+	a.resumeBatches = engine.BatchIndex{Account: b.account(), IDs: append(ids, b.others...)}
+}
+
+// Local opt-outs belong to the account that dismissed the receipt.
 type batchDismissals struct {
 	account string
 	// A lost POST may surface later. Retire an uncertain dismissal only
@@ -36,7 +49,7 @@ func (a *App) batchSession() *batchIndexState {
 
 func (a *App) discoverBatches() {
 	client, ok := a.client.(batchDiscovery)
-	if !ok || a.isBusy("batch.index") {
+	if !ok || !a.batchOnline() || a.isBusy("batch.index") {
 		return
 	}
 	session, gen := a.batchSession(), a.snap.generation
@@ -109,7 +122,7 @@ func (b batchView) canForget() bool {
 
 func (a *App) forgetBatch() {
 	b := &a.prs.batch
-	if a.isBusy("batch") || !b.canForget() || !a.batchOwner(b.account()) {
+	if a.isBusy("batch") || !a.batchOnline() || !b.canForget() || !a.batchOwner(b.account()) {
 		return
 	}
 	d := &a.dismissedBatches
