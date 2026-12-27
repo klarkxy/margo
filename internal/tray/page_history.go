@@ -34,8 +34,7 @@ func attemptFilter(outcome string) int {
 func (h *historyPage) matches() []*engine.AttemptView {
 	q := strings.ToLower(strings.TrimSpace(h.query))
 	var out []*engine.AttemptView
-	for i := range h.attempts {
-		at := &h.attempts[i]
+	for _, at := range h.attempts {
 		if h.filter != historyAll && h.filter != attemptFilter(at.Outcome) {
 			continue
 		}
@@ -52,7 +51,7 @@ func (a *App) historyView(c *ui.Context) {
 	a.ensureHistory()
 	pageHeader(c, a.T("nav.history"), func() {
 		muted(c, a.Tf("history.loaded", len(p.attempts)))
-		if ui.Button(c, a.T("common.refresh")).Disabled(!a.snap.Online || a.isBusy("history")).Clicked() {
+		if ui.Button(c, a.T("common.refresh")).Disabled(!a.canLoadHistory()).Clicked() {
 			a.loadHistory(false)
 		}
 	})
