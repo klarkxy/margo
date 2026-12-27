@@ -189,3 +189,25 @@ func TestCheckpointExplicitDisabledCounterAlreadyExemptsFailureStreaks(t *testin
 		t.Fatalf("bad expired budget: %+v", expired)
 	}
 }
+
+func TestCheckpointDeadlineFinalAnswerPreservesUsage(t *testing.T) {
+	var saved TurnCheckpoint
+	cfg := runCfg()
+	cfg.RemainingTime = func() (time.Duration, time.Duration, bool) { return time.Second, time.Minute, true }
+	cfg.OnCheckpoint = func(cp TurnCheckpoint) { saved = cp }
+	final := textEvents("done", "stop")
+	final[1].Usage = &llm.Usage{UncachedInput: 20, Reasoning: 23}
+	client := &fakeStreamer{responses: [][]llm.Event{toolEvents("read_file", `{"path":"x"}`), final}}
+	task := []llm.Part{{Text: "task"}}
+	res, err := Run(t.Context(), client, cfg, task)
+	if err != nil || res.Stats.StopReason != StopReasonDeadline || saved.PriorUsage != res.Usage || saved.PriorBudgetOutput() != 25 ||
+		saved.CompletedTurns != 1 || len(saved.Messages) != 3 || len(saved.Messages[2].Parts) != 1 || saved.Messages[2].Parts[0].ToolResult == nil {
+		t.Fatalf("deadline result: %+v, checkpoint: %+v err=%v", res.Stats, saved, err)
+	}
+	cfg.Resume, cfg.RemainingTime = &saved, nil
+	retry := &fakeStreamer{responses: [][]llm.Event{textEvents("ok", "stop")}}
+	next, err := Run(t.Context(), retry, cfg, task)
+	if err != nil || next.Usage.Output != 2 || next.Usage.Reasoning != 0 || next.Stats.LimitReminderFired {
+		t.Fatalf("resume rebilled history or inherited deadline: %+v %v", next, err)
+	}
+}

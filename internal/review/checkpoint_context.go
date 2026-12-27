@@ -206,7 +206,7 @@ func stripLegacyWrapUp(messages []llm.Message) {
 			continue
 		}
 		switch msg.Parts[n-1].Text {
-		case defaultPeerWrapUpMessage, defaultSoftBudgetWrapUpMessage, defaultSoftTimeWrapUpMessage, defaultSoftTurnWrapUpMessage, surveyTimeMessage:
+		case defaultPeerWrapUpMessage, defaultSoftBudgetWrapUpMessage, defaultSoftTimeWrapUpMessage, defaultSoftTurnWrapUpMessage, surveyTimeMessage, surveyTurnMessage, directionOutputMessage:
 			messages[i].Parts = msg.Parts[: n-1 : n-1]
 		}
 	}

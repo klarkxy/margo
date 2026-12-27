@@ -284,3 +284,31 @@ func TestCheckpointLegacySoftWrapUpKeepsSearchAndEvidence(t *testing.T) {
 		t.Fatal("incorrect legacy soft hint cleanup")
 	}
 }
+
+func TestLegacyUpgradeStripsAttemptRemindersOnWire(t *testing.T) {
+	for _, hint := range []string{surveyTurnMessage, directionOutputMessage} {
+		opts, common, old, key := legacyFixture(t)
+		msgs := []llm.Message{llm.TextMessage("user", hint),
+			{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "r", Name: "read_file", Args: json.RawMessage("{}")}}}},
+			{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "r", Content: "evidence"}}, {Text: agent.DefaultSearchCheckpointPrompt}, {Text: hint}}},
+		}
+		if err := opts.Checkpoints.Save(&Checkpoint{Key: old, Version: checkpointFormatVersion, InProgressAgents: map[string]agent.TurnCheckpoint{"survey": {Model: "m", CompletedTurns: 1, Messages: msgs}}}); err != nil {
+			t.Fatal(err)
+		}
+		cp, release := beginCheckpoint(opts, common, key)
+		if cp == nil {
+			release()
+			t.Fatal("missing upgrade")
+		}
+		client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", "done")}}
+		_, err := cp.runAgent(t.Context(), "survey", client, agent.RunConfig{Model: "m", MaxTurns: 12}, []llm.Part{{Text: "new"}}, nil)
+		release()
+		if err != nil || len(client.requests) != 1 {
+			t.Fatal(err)
+		}
+		got := client.requests[0].Messages
+		if len(got) != 3 || got[0].Parts[0].Text != hint || len(got[2].Parts) != 2 || got[2].Parts[0].ToolResult.Content != "evidence" || got[2].Parts[1].Text != agent.DefaultSearchCheckpointPrompt {
+			t.Fatalf("obsolete hint replayed or useful text lost: %+v", got)
+		}
+	}
+}

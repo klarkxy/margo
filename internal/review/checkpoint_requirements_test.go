@@ -133,3 +133,24 @@ func TestCheckpointRequirementsRetainLastKnownFactsAcrossOutages(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckpointUnreadRequirementRelation(t *testing.T) {
+	for _, tc := range []struct {
+		before, after, note string
+		reuse               bool
+	}{
+		{"requirement", "closing", "", false},
+		{"requirement", "closing", "incomplete", false},
+		{"closing", "requirement", "", false},
+		{"closing", "requirement", gh.IssueCatalogTruncated, false},
+		{"closing", "requirement", "closing lookup failed", true},
+		{"closing", "closing", "", true},
+	} {
+		var cp Checkpoint
+		cp.refreshRequirements(&source.PRRef{Issues: []source.LinkedIssue{{Number: 12, Relation: tc.before, Title: "known", Body: "facts"}}})
+		pr := &source.PRRef{DiscoveryNote: tc.note, Issues: []source.LinkedIssue{{Number: 12, Relation: tc.after, ReadError: "timeout"}}}
+		if got := cp.refreshRequirements(pr); got != tc.reuse || cp.RequirementLinks.Kinds[12] != tc.before || cp.RequirementLinks.Titles[12] != "known" {
+			t.Errorf("%+v reused=%t links=%+v", tc, got, cp.RequirementLinks)
+		}
+	}
+}

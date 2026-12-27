@@ -248,7 +248,17 @@ func ReferencesFoldedDiff(text string, folded map[string]bool) bool {
 	}
 	var path string
 	header := true
+	compacted := strings.HasSuffix(text, compactedSuffix)
 	for line := range strings.Lines(text) {
+		// The gap in a head/tail preview can swallow a file boundary.
+		// A fragment on either side cannot establish a new header.
+		if compacted && strings.Contains(line, "…") {
+			path, header = "", false
+			if strings.Contains(line, read) || strings.Contains(line, grep) {
+				return true
+			}
+			continue
+		}
 		switch {
 		case strings.Contains(line, read), strings.Contains(line, grep):
 			if path == "" || folded[path] {

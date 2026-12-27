@@ -459,6 +459,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				}
 			}
 			if finishErr == nil {
+				// A valid deadline wrap-up still leaves this worker resumable.
+				// Charge the answer without committing its forced transcript.
+				if stats.StopReason == StopReasonDeadline {
+					progress.updateUsage(cfg, initial, cumulativeUsage(), false)
+				}
 				if cfg.Observer != nil {
 					cfg.Observer.OnTurn(TurnEvent{
 						Turn:                  turn,

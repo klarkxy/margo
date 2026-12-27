@@ -71,7 +71,8 @@ func (cp *Checkpoint) updateRequirements(pr *source.PRRef, compare bool) bool {
 		}
 		if compare && cp.RequirementLinks != nil {
 			if old := cp.RequirementLinks.Kinds[n]; old != "" && old != kind {
-				if issue.ReadError == "" && (!closingIncomplete || kind == "closing") {
+				// Link discovery and the subsequent body read are independent.
+				if !closingIncomplete || kind == "closing" {
 					return false
 				}
 				kind = old

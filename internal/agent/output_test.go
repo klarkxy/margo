@@ -126,3 +126,19 @@ func TestOutputResumeScopesAndExpiredPayload(t *testing.T) {
 		t.Fatal("lost previously delivered evidence")
 	}
 }
+
+func TestFoldedDiffAcrossCompactedGap(t *testing.T) {
+	for _, tc := range []struct{ first, second, reference string }{
+		{"File \"visible.go\"\n", "File \"hidden.go\"\n", "[Matches in diff at head lines 1-4]"},
+		{"=== [1/2] ===\nvisible.go (lines 1-4 of 4)\n", "=== [2/2] ===\nhidden.go (lines 1-4 of 4)\n", "[Same as diff: head lines 1-4]"},
+	} {
+		full := tc.first + strings.Repeat("x", 500) + "\n" + tc.second + strings.Repeat("y", 500) + "\n" + tc.reference
+		preview := compactOutput(full, 220) + compactedSuffix
+		if strings.Contains(preview, "hidden.go") || !strings.Contains(preview, tc.reference) || !ReferencesFoldedDiff(preview, map[string]bool{"hidden.go": true}) {
+			t.Errorf("lost uncertainty across preview gap: %s", preview)
+		}
+		if ReferencesFoldedDiff(full, map[string]bool{"visible.go": true}) || ReferencesFoldedDiff("File \"hidden.go\"\na…b\n"+tc.first+tc.reference, map[string]bool{"hidden.go": true}) {
+			t.Error("explicit second header did not restore the path")
+		}
+	}
+}
