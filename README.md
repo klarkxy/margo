@@ -103,6 +103,15 @@ go build -o margo-tray ./cmd/margo-tray
 
 Place both binaries in the same directory and run `margo gui` to open the window. Choose **Running** and a PR to see its review directions and each worker's live output. Closing the window hides it. The tray menu lets you quit and either stop the service or keep it running. Use `margo serve stop` to stop the service from a terminal.
 
+## Offline model metadata snapshot
+
+Margo embeds a compact, offline snapshot of official provider model limits and capabilities (`context`, `output`, `reasoning`, `tool_call`, `structured_output`) in `internal/llm/models_dev_snapshot.json`, generated from `https://models.dev/api.json`. Normal builds, tests, startup, and reviews never contact `models.dev`. Metadata resolves with strict precedence: explicit per-model `config.json` overrides (`models.<id>.context_window` / `max_output`) > valid provider metadata > embedded snapshot > unknown-model defaults. The snapshot never changes wire protocol, base URL, API key, model availability, billing, default request `max_tokens`, or reasoning effort.
+
+- **Refresh from upstream:** run `go generate ./internal/llm` (or `go run ./internal/llm/cmd/genmodels -out internal/llm/models_dev_snapshot.json`).
+- **Generate offline from a local file:** run `go run ./internal/llm/cmd/genmodels -in /path/to/api.json -out internal/llm/models_dev_snapshot.json`. Identical input produces byte-identical output, and invalid or empty input leaves an existing valid snapshot untouched.
+- **When to refresh:** refresh manually when adding support for newly released official models or when upstream context/output limits change; review the snapshot diff and run `go test -race -count=1 ./...` before committing.
+- **Rollback:** restore the previous snapshot with `git checkout <previous-commit> -- internal/llm/models_dev_snapshot.json` (or `git revert <commit>`), or override a specific model immediately in `config.json` under `models.<provider/model>.context_window` / `max_output`.
+
 ## Next steps
 
 - [CLI for agents and scripts](docs/guide.md#cli-for-agents-and-scripts) — local diffs, queued PR reviews, draft publishing, and JSON output.
