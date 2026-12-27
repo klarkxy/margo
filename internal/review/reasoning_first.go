@@ -45,6 +45,7 @@ const reasoningFirstFindingsItemsJSON = `{
           "path": { "type": "string" },
           "start_line": { "type": "integer", "minimum": 1 },
           "end_line": { "type": "integer", "minimum": 1 },
+          "existing_code": { "type": "string" },
           "title": { "type": "string" },
           "scenario": { "type": "string" },
           "evidence": {
@@ -74,6 +75,7 @@ const reasoningFirstFindingsFormat = `{
       "path": "path/to/file",
       "start_line": 1,
       "end_line": 1,
+      "existing_code": "optional verbatim head-side code line(s) at start_line..end_line",
       "title": "...",
       "scenario": "...",
       "evidence": [

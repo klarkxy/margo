@@ -216,9 +216,31 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 	return yield(Event{Kind: kind, ToolCall: &ToolCallDelta{Index: index, ID: itemID, Args: args}}, nil)
 }
 
+// On direct Magpie Astra a different task in the same user message can
+// invalidate the entire change prefix. Give the shared repository and change
+// their own message on the wire. History and checkpoints keep the original
+// three parts, including their cache marks, for other endpoints and retries.
+func splitAstraReviewPrefix(messages []Message) []Message {
+	if len(messages) == 0 || messages[0].Role != "user" {
+		return messages
+	}
+	p := messages[0].Parts
+	if len(p) != 3 || !p[1].Cache || p[0].Kind != PartText || p[1].Kind != PartText || p[2].Kind != PartText || p[2].Text == "" {
+		return messages
+	}
+	out := make([]Message, len(messages)+1)
+	out[0] = Message{Role: "user", Parts: p[:2:2]}
+	out[1] = Message{Role: "user", Parts: p[2:]}
+	copy(out[2:], messages[1:])
+	return out
+}
+
 func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	withReasoning := req.Effort != "" && !c.isFieldRejected(ProtocolOpenAIResponses, "reasoning", req.Model)
 	payloadReq := req
+	if c.directMagpieAstra(req.Model) {
+		payloadReq.Messages = splitAstraReviewPrefix(req.Messages)
+	}
 	if !withReasoning {
 		payloadReq.Effort = ""
 	}
