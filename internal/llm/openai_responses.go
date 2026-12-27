@@ -11,6 +11,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,17 +39,28 @@ type responsesRequestPlan struct {
 	ensureReasoning string
 }
 
+func isCompatibleResponsesOrigin(protocol, originModel, targetModel string) bool {
+	if protocol != "" && protocol != ProtocolOpenAIResponses {
+		return false
+	}
+	if originModel != "" && targetModel != "" && !strings.EqualFold(strings.TrimSpace(originModel), strings.TrimSpace(targetModel)) {
+		return false
+	}
+	return true
+}
+
 func isCompatibleResponsesReasoningOrigin(r *ReasoningBlock, model string) bool {
 	if r == nil {
 		return false
 	}
-	if r.Protocol != "" && r.Protocol != ProtocolOpenAIResponses {
+	return isCompatibleResponsesOrigin(r.Protocol, r.Model, model)
+}
+
+func isCompatibleResponsesPhaseOrigin(p Part, model string) bool {
+	if p.Phase == "" {
 		return false
 	}
-	if r.Model != "" && model != "" && !strings.EqualFold(strings.TrimSpace(r.Model), strings.TrimSpace(model)) {
-		return false
-	}
-	return true
+	return isCompatibleResponsesOrigin(p.PhaseProto, p.PhaseModel, model)
 }
 
 // responsesInlineReasoningItem builds a stateless inline reasoning item for
@@ -110,59 +122,103 @@ func buildResponsesFantasyPrompt(req Request) (fantasy.Prompt, responsesRequestP
 					break
 				}
 			}
-			type turnItemPos struct {
-				baseIdx   int
-				itemIndex int
+
+			type replayEntry struct {
+				part          Part
+				reasoningItem map[string]any
+				itemIndex     int
+				hasIndex      bool
 			}
-			var turnItems []turnItemPos
-			parts := make([]fantasy.MessagePart, 0, len(m.Parts))
+			entries := make([]replayEntry, 0, len(m.Parts))
+			anyIndexed := false
 			for _, p := range m.Parts {
 				switch p.Kind {
 				case PartReasoning:
 					if item, ok := responsesInlineReasoningItem(p.Reasoning, req.Model); ok {
-						insertAt := baseIdx
-						// If reasoning arrived late (e.g. only in response.completed or
-						// response.incomplete) after an assistant message or function_call
-						// with a larger output_index, restore output_index order.
-						if p.Reasoning.Index >= 0 {
-							for _, tp := range turnItems {
-								if tp.itemIndex > p.Reasoning.Index {
-									insertAt = tp.baseIdx
-									break
-								}
-							}
-						}
-						plan.inserts = append(plan.inserts, responsesInputInsert{
-							atBaseIndex: insertAt,
-							item:        item,
+						entries = append(entries, replayEntry{
+							part:          p,
+							reasoningItem: item,
+							itemIndex:     p.Reasoning.Index,
+							hasIndex:      p.Reasoning.Index >= 0,
 						})
+						if p.Reasoning.Index > 0 || p.Reasoning.Protocol == ProtocolOpenAIResponses {
+							anyIndexed = true
+						}
 					}
 				case PartText:
 					if p.Text != "" {
-						parts = append(parts, fantasy.TextPart{Text: p.Text})
-						if p.Phase != "" && !foreignTurn {
-							plan.patches = append(plan.patches, responsesInputPatch{
-								atBaseIndex: baseIdx,
-								phase:       p.Phase,
-							})
+						hasIdx := p.HasIndex || p.Index > 0
+						if hasIdx {
+							anyIndexed = true
 						}
-						turnItems = append(turnItems, turnItemPos{baseIdx: baseIdx, itemIndex: p.Index})
-						baseIdx++
+						entries = append(entries, replayEntry{
+							part:      p,
+							itemIndex: p.Index,
+							hasIndex:  hasIdx,
+						})
 					}
 				case PartToolUse:
 					if p.ToolUse != nil {
-						args := "{}"
-						if len(p.ToolUse.Args) > 0 {
-							args = string(p.ToolUse.Args)
+						if p.ToolUse.Index > 0 {
+							anyIndexed = true
 						}
-						parts = append(parts, fantasy.ToolCallPart{
-							ToolCallID: p.ToolUse.ID,
-							ToolName:   p.ToolUse.Name,
-							Input:      args,
+						entries = append(entries, replayEntry{
+							part:      p,
+							itemIndex: p.ToolUse.Index,
+							hasIndex:  p.ToolUse.Index > 0,
 						})
-						turnItems = append(turnItems, turnItemPos{baseIdx: baseIdx, itemIndex: p.ToolUse.Index})
-						baseIdx++
 					}
+				}
+			}
+			// When a Responses assistant turn carries explicit output indices (e.g. a
+			// reasoning item recovered only from response.completed/incomplete), sort
+			// stably by output_index so replay preserves exact server item order.
+			if anyIndexed && len(entries) > 1 {
+				allSortable := true
+				for i := range entries {
+					if entries[i].part.Kind == PartToolUse && !entries[i].hasIndex {
+						entries[i].hasIndex = true
+					}
+					if !entries[i].hasIndex {
+						allSortable = false
+						break
+					}
+				}
+				if allSortable {
+					slices.SortStableFunc(entries, func(a, b replayEntry) int {
+						return cmp.Compare(a.itemIndex, b.itemIndex)
+					})
+				}
+			}
+
+			parts := make([]fantasy.MessagePart, 0, len(entries))
+			for _, e := range entries {
+				switch e.part.Kind {
+				case PartReasoning:
+					plan.inserts = append(plan.inserts, responsesInputInsert{
+						atBaseIndex: baseIdx,
+						item:        e.reasoningItem,
+					})
+				case PartText:
+					parts = append(parts, fantasy.TextPart{Text: e.part.Text})
+					if !foreignTurn && isCompatibleResponsesPhaseOrigin(e.part, req.Model) {
+						plan.patches = append(plan.patches, responsesInputPatch{
+							atBaseIndex: baseIdx,
+							phase:       e.part.Phase,
+						})
+					}
+					baseIdx++
+				case PartToolUse:
+					args := "{}"
+					if len(e.part.ToolUse.Args) > 0 {
+						args = string(e.part.ToolUse.Args)
+					}
+					parts = append(parts, fantasy.ToolCallPart{
+						ToolCallID: e.part.ToolUse.ID,
+						ToolName:   e.part.ToolUse.Name,
+						Input:      args,
+					})
+					baseIdx++
 				}
 			}
 			if len(parts) > 0 {
@@ -221,6 +277,19 @@ func buildResponsesFantasyPrompt(req Request) (fantasy.Prompt, responsesRequestP
 
 	plan.expectedBaseLen = baseIdx
 	return prompt, plan
+}
+
+// marshalJSONNoEscapeHTML encodes JSON without HTML-escaping `<`, `>`, `&`,
+// matching openai-go's EscapeHTMLByDefault=false so patched replay requests
+// keep L0/L1/L2 prompt cache prefixes byte-identical with Turn 1 SDK output.
+func marshalJSONNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 // responsesHTTPClient adapts charm.land/fantasy v0.48.6 Responses request
@@ -282,7 +351,7 @@ func patchResponsesRequestBody(rawBody []byte, plan responsesRequestPlan) ([]byt
 	if plan.ensureReasoning != "" {
 		rawReas, hasReas := top["reasoning"]
 		if !hasReas || len(bytes.TrimSpace(rawReas)) == 0 || bytes.Equal(bytes.TrimSpace(rawReas), []byte("null")) {
-			encoded, err := json.Marshal(map[string]string{"effort": plan.ensureReasoning})
+			encoded, err := marshalJSONNoEscapeHTML(map[string]string{"effort": plan.ensureReasoning})
 			if err != nil {
 				return nil, err
 			}
@@ -309,12 +378,12 @@ func patchResponsesRequestBody(rawBody []byte, plan responsesRequestPlan) ([]byt
 			if err := json.Unmarshal(baseInput[patch.atBaseIndex], &item); err != nil {
 				return nil, fmt.Errorf("decode responses assistant message for phase: %w", err)
 			}
-			phaseJSON, err := json.Marshal(patch.phase)
+			phaseJSON, err := marshalJSONNoEscapeHTML(patch.phase)
 			if err != nil {
 				return nil, err
 			}
 			item["phase"] = phaseJSON
-			updated, err := json.Marshal(item)
+			updated, err := marshalJSONNoEscapeHTML(item)
 			if err != nil {
 				return nil, err
 			}
@@ -323,7 +392,7 @@ func patchResponsesRequestBody(rawBody []byte, plan responsesRequestPlan) ([]byt
 		if len(plan.inserts) > 0 {
 			byPos := make(map[int][]json.RawMessage, len(plan.inserts))
 			for _, ins := range plan.inserts {
-				rawItem, err := json.Marshal(ins.item)
+				rawItem, err := marshalJSONNoEscapeHTML(ins.item)
 				if err != nil {
 					return nil, err
 				}
@@ -340,7 +409,7 @@ func patchResponsesRequestBody(rawBody []byte, plan responsesRequestPlan) ([]byt
 			}
 			baseInput = spliced
 		}
-		encodedInput, err := json.Marshal(baseInput)
+		encodedInput, err := marshalJSONNoEscapeHTML(baseInput)
 		if err != nil {
 			return nil, err
 		}
@@ -351,7 +420,7 @@ func patchResponsesRequestBody(rawBody []byte, plan responsesRequestPlan) ([]byt
 	if !changed {
 		return rawBody, nil
 	}
-	return json.Marshal(top)
+	return marshalJSONNoEscapeHTML(top)
 }
 
 // Responses uses item IDs for fragments and call IDs for tool results.
@@ -370,12 +439,15 @@ type responseCall struct {
 	invalidClosedArgs    bool
 }
 
-func (calls responseCalls) hasSeenItem(itemID, callID string) bool {
+func (calls responseCalls) isClosedItem(itemID, callID string) bool {
 	for _, c := range calls {
-		if itemID != "" && (c.itemID == itemID || c.closed[itemID]) {
-			return true
+		if itemID != "" {
+			if c.closed[itemID] {
+				return true
+			}
+			continue
 		}
-		if callID != "" && (c.callID == callID || c.closedCalls[callID]) {
+		if callID != "" && c.closedCalls[callID] {
 			return true
 		}
 	}
@@ -394,8 +466,20 @@ func (calls responseCalls) openIndexForItem(itemID, callID string) (int, bool) {
 	return 0, false
 }
 
+func (calls responseCalls) pendingIndexForItem(itemID string) (int, bool) {
+	if itemID == "" {
+		return 0, false
+	}
+	for idx, c := range calls {
+		if c.callID == "" && c.itemID == itemID && c.pending.Len() > 0 {
+			return idx, true
+		}
+	}
+	return 0, false
+}
+
 func (calls responseCalls) freeIndex(preferred int) int {
-	if c := calls[preferred]; c == nil || (c.callID == "" && len(c.closed) == 0) {
+	if c := calls[preferred]; c == nil || (c.callID == "" && c.pending.Len() == 0 && len(c.closed) == 0) {
 		return preferred
 	}
 	next := preferred + 1
@@ -514,7 +598,7 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 			return args == "" || yield(Event{Kind: eventBufferedOutput}, nil)
 		}
 	case EventToolCallEnd:
-		if c.callID == "" || callID != "" && callID != c.callID {
+		if c.callID == "" || (callID != "" && callID != c.callID) || (name != "" && name != c.name) {
 			return reject()
 		}
 		if c.closed == nil {
@@ -592,17 +676,29 @@ func normalizeResponsesUsage(usage *responsesWireUsage) Usage {
 }
 
 type responsesReasoningSeen struct {
+	itemID      string
 	outputIndex int
 	encrypted   string
-	hasRaw      bool
+	raw         []byte
+	emitted     bool
 }
 
 type responsesMessageSeen struct {
-	textSeen     bool
-	outputIndex  int
-	emittedIndex int
-	phase        string
-	phaseEmitted bool
+	itemID         string
+	textSeen       bool
+	outputIndex    int
+	hasOutputIndex bool
+	emittedIndex   int
+	hasEmittedIdx  bool
+	phase          string
+	phaseEmitted   bool
+}
+
+type responsesTextDeltaSnapshot struct {
+	messageID   string
+	phase       string
+	outputIndex int
+	hasIndex    bool
 }
 
 type responsesOutputItemEnvelope struct {
@@ -621,13 +717,9 @@ type responsesOutputItemEnvelope struct {
 	} `json:"content"`
 }
 
-func isIncompleteResponsesItemStatus(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "incomplete", "in_progress":
-		return true
-	default:
-		return false
-	}
+func isNonCompletedResponsesToolStatus(status string) bool {
+	s := strings.ToLower(strings.TrimSpace(status))
+	return s != "" && s != "completed"
 }
 
 func (item responsesOutputItemEnvelope) outputText() string {
@@ -640,20 +732,87 @@ func (item responsesOutputItemEnvelope) outputText() string {
 	return b.String()
 }
 
+func jsonArrayNonEmpty(raw json.RawMessage) bool {
+	var elems []json.RawMessage
+	return json.Unmarshal(raw, &elems) == nil && len(elems) > 0
+}
+
+func jsonStringValue(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	return ""
+}
+
+// mergeReasoningItemRaw combines partial reasoning item JSON snapshots across
+// output_item.added, output_item.done, and response.completed/incomplete so
+// neither non-empty summary/content nor encrypted_content is clobbered.
+func mergeReasoningItemRaw(prevRaw, nextRaw []byte) ([]byte, string, bool) {
+	if len(prevRaw) == 0 {
+		var next map[string]json.RawMessage
+		if json.Unmarshal(nextRaw, &next) == nil && next != nil {
+			enc := cmp.Or(jsonStringValue(next["encrypted_content"]), jsonStringValue(next["encrypted_contents"]))
+			return bytes.Clone(nextRaw), enc, true
+		}
+		return bytes.Clone(nextRaw), "", true
+	}
+	var merged map[string]json.RawMessage
+	var next map[string]json.RawMessage
+	if json.Unmarshal(prevRaw, &merged) != nil || merged == nil || json.Unmarshal(nextRaw, &next) != nil || next == nil {
+		return bytes.Clone(nextRaw), "", !bytes.Equal(bytes.TrimSpace(prevRaw), bytes.TrimSpace(nextRaw))
+	}
+	modified := false
+	for k, v := range next {
+		trimmed := bytes.TrimSpace(v)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			continue
+		}
+		existing := bytes.TrimSpace(merged[k])
+		switch k {
+		case "encrypted_content", "encrypted_contents":
+			if jsonStringValue(trimmed) != "" && !bytes.Equal(existing, trimmed) {
+				merged[k] = trimmed
+				modified = true
+			}
+		case "summary", "content":
+			if (jsonArrayNonEmpty(trimmed) || len(existing) == 0) && !bytes.Equal(existing, trimmed) {
+				merged[k] = trimmed
+				modified = true
+			}
+		default:
+			if !bytes.Equal(existing, trimmed) {
+				merged[k] = trimmed
+				modified = true
+			}
+		}
+	}
+	enc := cmp.Or(jsonStringValue(merged["encrypted_content"]), jsonStringValue(merged["encrypted_contents"]))
+	if !modified {
+		return bytes.Clone(prevRaw), enc, false
+	}
+	out, err := marshalJSONNoEscapeHTML(merged)
+	if err != nil {
+		return bytes.Clone(nextRaw), enc, true
+	}
+	return out, enc, true
+}
+
 // responsesSSEBoundary adapts charm.land/fantasy v0.48.6 and
 // github.com/charmbracelet/openai-go v0.0.0-20260921175203-216db9e71b83
 // Responses streaming gaps at the wire boundary:
 //  1. openai-go ssestream treats top-level `"error": null` as an error and
 //     ignores `event: error` frames lacking a top-level `"error"` field; strip
-//     null error keys and capture typed *StreamError payloads (with usage first).
+//     null error keys and capture typed *StreamError payloads (with usage first)
+//     without leaking raw prompt/source payloads on malformed error frames.
 //  2. openai-go apijson decodes leniently without returning
 //     *json.UnmarshalTypeError for mismatched field types; strictly validate
-//     envelopes and output items into *StreamProtocolError.
+//     envelopes, output items, and response.output into *StreamProtocolError.
 //  3. Fantasy v0.48.6 ignores response.function_call_arguments.done, drops
-//     pre-start argument deltas, ignores item_id/output_index mismatch and
-//     index reuse, loses output_index on parts, and emits tool calls before
-//     validating terminal completion; enforce responseCalls ordering/validation
-//     and gate tool execution on abnormal/truncated terminal states.
+//     pre-start argument deltas, ignores item_id/output_index/call_id mismatch
+//     and index reuse, loses output_index on parts, and emits tool calls before
+//     validating terminal status; enforce responseCalls ordering/validation and
+//     gate tool execution on abnormal/truncated/incomplete/cancelled states.
 //  4. Fantasy v0.48.6 drops done.Item.EncryptedContent on reasoning items,
 //     drops standalone reasoning deltas/done without prior output_item.added,
 //     panics/OOMs on negative or huge reasoning summary_index/content_index,
@@ -661,9 +820,9 @@ func (item responsesOutputItemEnvelope) outputText() string {
 //     items and message phase), drops usage on response.failed/cancelled,
 //     collapses missing vs zero usage, and reads past terminal events until EOF;
 //     validate non-negative indices, consume reasoning frames without forwarding
-//     them to Fantasy, observe late fields in exact FIFO order via zero-delta
-//     sync markers, emit usage once without double subtraction, and close
-//     cleanly on the first terminal event.
+//     them to Fantasy, merge reasoning snapshots across added/done/completed,
+//     observe late fields in exact FIFO order via zero-delta sync markers, emit
+//     usage once without double subtraction, and close cleanly on the first terminal.
 //
 // Removable once upstream openai-go and Fantasy v0.48.6+ close these gaps.
 type responsesSSEBoundary struct {
@@ -673,6 +832,7 @@ type responsesSSEBoundary struct {
 	mu                  sync.Mutex
 	nextSeq             uint64
 	batches             map[uint64][]Event
+	textDeltaSnapshots  []responsesTextDeltaSnapshot
 	calls               responseCalls
 	sawAnyToolCall      bool
 	incompleteToolCall  bool
@@ -681,8 +841,9 @@ type responsesSSEBoundary struct {
 	usageEmitted        bool
 	pendingUsage        *Usage
 	streamErr           error
-	reasoningByID       map[string]responsesReasoningSeen
-	reasoningByIndex    map[int]responsesReasoningSeen
+	reasoningByID       map[string]*responsesReasoningSeen
+	reasoningByIndex    map[int]*responsesReasoningSeen
+	reasoningAddedOrder []*responsesReasoningSeen
 	reasoningAddedIndex map[string]int
 	messagesByID        map[string]*responsesMessageSeen
 	messagesByIndex     map[int]*responsesMessageSeen
@@ -694,8 +855,8 @@ func newResponsesSSEBoundary(model, apiKey string) *responsesSSEBoundary {
 		apiKey:              apiKey,
 		batches:             make(map[uint64][]Event),
 		calls:               make(responseCalls),
-		reasoningByID:       make(map[string]responsesReasoningSeen),
-		reasoningByIndex:    make(map[int]responsesReasoningSeen),
+		reasoningByID:       make(map[string]*responsesReasoningSeen),
+		reasoningByIndex:    make(map[int]*responsesReasoningSeen),
 		reasoningAddedIndex: make(map[string]int),
 		messagesByID:        make(map[string]*responsesMessageSeen),
 		messagesByIndex:     make(map[int]*responsesMessageSeen),
@@ -709,13 +870,16 @@ func (b *responsesSSEBoundary) enqueueLocked(events []Event) uint64 {
 	return seq
 }
 
-func (b *responsesSSEBoundary) popBatch(seq uint64) []Event {
+func (b *responsesSSEBoundary) popBatch(seq uint64) ([]Event, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	batch := b.batches[seq]
+	batch, ok := b.batches[seq]
+	if !ok {
+		return nil, false
+	}
 	delete(b.batches, seq)
 	if len(batch) == 0 {
-		return nil
+		return nil, true
 	}
 	out := batch[:0]
 	for _, ev := range batch {
@@ -727,7 +891,18 @@ func (b *responsesSSEBoundary) popBatch(seq uint64) []Event {
 		}
 		out = append(out, ev)
 	}
-	return out
+	return out, true
+}
+
+func (b *responsesSSEBoundary) popTextDeltaSnapshot() (responsesTextDeltaSnapshot, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.textDeltaSnapshots) == 0 {
+		return responsesTextDeltaSnapshot{}, false
+	}
+	snap := b.textDeltaSnapshots[0]
+	b.textDeltaSnapshots = b.textDeltaSnapshots[1:]
+	return snap, true
 }
 
 func (b *responsesSSEBoundary) drainPendingUsage() *Usage {
@@ -738,52 +913,53 @@ func (b *responsesSSEBoundary) drainPendingUsage() *Usage {
 	return u
 }
 
-func (b *responsesSSEBoundary) getOrCreateMessageLocked(itemID string, outputIndex int) *responsesMessageSeen {
+func (b *responsesSSEBoundary) getOrCreateMessageLocked(itemID string, outputIndex int, hasOutputIndex bool) *responsesMessageSeen {
 	if itemID != "" {
 		if m := b.messagesByID[itemID]; m != nil {
-			if outputIndex > 0 && m.outputIndex == 0 {
+			if hasOutputIndex && !m.hasOutputIndex {
 				m.outputIndex = outputIndex
-			}
-			if b.messagesByIndex[outputIndex] == nil {
-				b.messagesByIndex[outputIndex] = m
+				m.hasOutputIndex = true
+				if existing := b.messagesByIndex[outputIndex]; existing == nil {
+					b.messagesByIndex[outputIndex] = m
+				}
 			}
 			return m
 		}
-	}
-	if m := b.messagesByIndex[outputIndex]; m != nil {
-		if itemID != "" {
-			b.messagesByID[itemID] = m
+		if hasOutputIndex {
+			if m := b.messagesByIndex[outputIndex]; m != nil && m.itemID == "" {
+				m.itemID = itemID
+				b.messagesByID[itemID] = m
+				return m
+			}
 		}
-		if outputIndex > 0 && m.outputIndex == 0 {
-			m.outputIndex = outputIndex
+		m := &responsesMessageSeen{
+			itemID:         itemID,
+			outputIndex:    outputIndex,
+			hasOutputIndex: hasOutputIndex,
+		}
+		b.messagesByID[itemID] = m
+		if hasOutputIndex {
+			b.messagesByIndex[outputIndex] = m
 		}
 		return m
 	}
-	m := &responsesMessageSeen{outputIndex: outputIndex}
-	if itemID != "" {
-		b.messagesByID[itemID] = m
+	idxKey := 0
+	if hasOutputIndex {
+		idxKey = outputIndex
 	}
-	b.messagesByIndex[outputIndex] = m
+	if m := b.messagesByIndex[idxKey]; m != nil && m.itemID == "" {
+		if hasOutputIndex && !m.hasOutputIndex {
+			m.outputIndex = outputIndex
+			m.hasOutputIndex = true
+		}
+		return m
+	}
+	m := &responsesMessageSeen{
+		outputIndex:    outputIndex,
+		hasOutputIndex: hasOutputIndex,
+	}
+	b.messagesByIndex[idxKey] = m
 	return m
-}
-
-func (b *responsesSSEBoundary) metaForTextDelta(itemID string) (phase string, outputIndex int) {
-	if itemID == "" {
-		return "", 0
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	m := b.messagesByID[itemID]
-	if m == nil {
-		return "", 0
-	}
-	if m.phase != "" {
-		m.phaseEmitted = true
-	}
-	if m.outputIndex > 0 {
-		m.emittedIndex = m.outputIndex
-	}
-	return m.phase, m.outputIndex
 }
 
 func (b *responsesSSEBoundary) terminalState() (stopReason string, streamErr error) {
@@ -802,7 +978,7 @@ func stripNullTopLevelError(data []byte) []byte {
 	}
 	if rawErr, ok := probe["error"]; ok && bytes.Equal(bytes.TrimSpace(rawErr), []byte("null")) {
 		delete(probe, "error")
-		if cleaned, err := json.Marshal(probe); err == nil {
+		if cleaned, err := marshalJSONNoEscapeHTML(probe); err == nil {
 			return cleaned
 		}
 	}
@@ -814,26 +990,96 @@ func emitResponsesSync(emit func(string, []byte) error, seq uint64) error {
 	return emit("", []byte(frame))
 }
 
-func (b *responsesSSEBoundary) recordReasoningLocked(itemID string, outputIndex int, encrypted string, raw []byte) {
-	seen := responsesReasoningSeen{
-		outputIndex: outputIndex,
-		encrypted:   encrypted,
-		hasRaw:      len(raw) > 0,
+func (b *responsesSSEBoundary) lookupReasoningLocked(itemID string, outputIndex int, hasOutputIndex bool) *responsesReasoningSeen {
+	if itemID != "" {
+		if seen := b.reasoningByID[itemID]; seen != nil {
+			return seen
+		}
+		if hasOutputIndex {
+			if seen := b.reasoningByIndex[outputIndex]; seen != nil && seen.itemID == "" {
+				return seen
+			}
+		}
+		return nil
 	}
-	b.reasoningByIndex[outputIndex] = seen
+	if hasOutputIndex {
+		if seen := b.reasoningByIndex[outputIndex]; seen != nil && seen.itemID == "" {
+			return seen
+		}
+	}
+	return nil
+}
+
+func (b *responsesSSEBoundary) upsertReasoningLocked(itemID string, outputIndex int, hasOutputIndex bool, raw []byte, emitted bool) (*responsesReasoningSeen, bool) {
+	prev := b.lookupReasoningLocked(itemID, outputIndex, hasOutputIndex)
+	if prev != nil {
+		mergedRaw, mergedEnc, modified := mergeReasoningItemRaw(prev.raw, raw)
+		changed := !prev.emitted || modified
+		prev.raw = mergedRaw
+		if mergedEnc != "" {
+			prev.encrypted = mergedEnc
+		}
+		if itemID != "" && prev.itemID == "" {
+			prev.itemID = itemID
+			b.reasoningByID[itemID] = prev
+		}
+		if emitted {
+			prev.emitted = true
+		}
+		return prev, changed
+	}
+	mergedRaw, enc, _ := mergeReasoningItemRaw(nil, raw)
+	seen := &responsesReasoningSeen{
+		itemID:      itemID,
+		outputIndex: outputIndex,
+		encrypted:   enc,
+		raw:         mergedRaw,
+		emitted:     emitted,
+	}
 	if itemID != "" {
 		b.reasoningByID[itemID] = seen
 	}
+	if hasOutputIndex {
+		b.reasoningByIndex[outputIndex] = seen
+	}
+	if !emitted {
+		b.reasoningAddedOrder = append(b.reasoningAddedOrder, seen)
+	}
+	return seen, true
 }
 
-func (b *responsesSSEBoundary) lookupReasoningLocked(itemID string, outputIndex int) (responsesReasoningSeen, bool) {
-	if itemID != "" {
-		if seen, ok := b.reasoningByID[itemID]; ok {
-			return seen, true
-		}
+func decodeStructuredErrorObject(raw json.RawMessage) (errType, errCode string, err error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", "", nil
 	}
-	seen, ok := b.reasoningByIndex[outputIndex]
-	return seen, ok
+	switch trimmed[0] {
+	case '{':
+		var obj struct {
+			Type    string `json:"type"`
+			Code    any    `json:"code"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return "", "", err
+		}
+		code := ""
+		if obj.Code != nil {
+			code = fmt.Sprint(obj.Code)
+		}
+		return obj.Type, code, nil
+	case '"':
+		var msg string
+		if err := json.Unmarshal(trimmed, &msg); err != nil {
+			return "", "", err
+		}
+		return "", "", nil
+	default:
+		var obj struct {
+			Type string `json:"type"`
+		}
+		return "", "", json.Unmarshal(trimmed, &obj)
+	}
 }
 
 func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
@@ -855,16 +1101,16 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			Delta        string          `json:"delta"`
 			Arguments    string          `json:"arguments"`
 			ItemID       string          `json:"item_id"`
-			OutputIndex  int             `json:"output_index"`
-			SummaryIndex int             `json:"summary_index"`
-			ContentIndex int             `json:"content_index"`
+			OutputIndex  *int            `json:"output_index"`
+			SummaryIndex *int            `json:"summary_index"`
+			ContentIndex *int            `json:"content_index"`
 			Item         json.RawMessage `json:"item"`
 			Response     struct {
 				Status            string `json:"status"`
 				IncompleteDetails *struct {
 					Reason string `json:"reason"`
 				} `json:"incomplete_details"`
-				Output []json.RawMessage   `json:"output"`
+				Output json.RawMessage     `json:"output"`
 				Error  json.RawMessage     `json:"error"`
 				Usage  *responsesWireUsage `json:"usage"`
 			} `json:"response"`
@@ -874,14 +1120,15 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 		}
 		if err := json.Unmarshal(trimmed, &ev); err != nil {
 			if event == "error" {
-				raw := string(trimmed)
-				summary := SanitizeErrorTextWithSecrets(raw, b.apiKey)
+				// Never pass unparsed raw error frames through SanitizeErrorTextWithSecrets,
+				// which could echo prompt/source fields into public reports.
+				summary := SanitizeErrorBodyWithSecrets(string(trimmed), b.apiKey)
 				if summary == "" {
-					summary = "error"
+					summary = "malformed SSE error frame"
 				}
 				b.mu.Lock()
 				b.terminated = true
-				b.streamErr = newStreamError("openai responses stream error", "", "", summary, b.apiKey, raw)
+				b.streamErr = newStreamError("openai responses stream error", "", "", summary, b.apiKey, "")
 				b.mu.Unlock()
 				if err := emit("error", []byte(`{"type":"error","error":{"message":"margo_sse_error"}}`)); err != nil {
 					return err
@@ -891,51 +1138,20 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			return streamProtocolErrorf("decode openai responses stream event: %w", err)
 		}
 
+		outIdx := 0
+		hasOutIdx := false
+		if ev.OutputIndex != nil {
+			outIdx = *ev.OutputIndex
+			hasOutIdx = true
+		}
+
 		trimmedErr := bytes.TrimSpace(ev.Error)
 		hasTopErr := len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, []byte("null"))
 		trimmedRespErr := bytes.TrimSpace(ev.Response.Error)
 		hasRespErr := len(trimmedRespErr) > 0 && !bytes.Equal(trimmedRespErr, []byte("null"))
 		respStatus := strings.ToLower(strings.TrimSpace(ev.Response.Status))
 
-		emitStreamFailure := func() error {
-			var usageSeq uint64
-			raw := string(trimmed)
-			summary := SanitizeErrorBodyWithSecrets(raw, b.apiKey)
-			if summary == "" {
-				summary = cmp.Or(ev.Type, "error")
-			}
-			errType, errCode := "", ""
-			if hasRespErr {
-				var respErr struct {
-					Type string `json:"type"`
-					Code any    `json:"code"`
-				}
-				if json.Unmarshal(trimmedRespErr, &respErr) == nil {
-					errType = respErr.Type
-					if respErr.Code != nil {
-						errCode = fmt.Sprint(respErr.Code)
-					}
-				}
-			}
-			if hasTopErr {
-				var topErr struct {
-					Type string `json:"type"`
-					Code any    `json:"code"`
-				}
-				if json.Unmarshal(trimmedErr, &topErr) == nil {
-					if errType == "" {
-						errType = topErr.Type
-					}
-					if errCode == "" && topErr.Code != nil {
-						errCode = fmt.Sprint(topErr.Code)
-					}
-				}
-			}
-			if errCode == "" && ev.Code != nil {
-				errCode = fmt.Sprint(ev.Code)
-			}
-			b.mu.Lock()
-			b.terminated = true
+		recordUsageLocked := func() uint64 {
 			usage := ev.Response.Usage
 			if usage == nil {
 				usage = ev.Usage
@@ -944,8 +1160,61 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				b.usageEmitted = true
 				u := normalizeResponsesUsage(usage)
 				b.pendingUsage = &u
-				usageSeq = b.enqueueLocked([]Event{{Kind: EventUsage, Usage: &u}})
+				return b.enqueueLocked([]Event{{Kind: EventUsage, Usage: &u}})
 			}
+			return 0
+		}
+
+		emitStreamFailure := func() error {
+			b.mu.Lock()
+			b.terminated = true
+			usageSeq := recordUsageLocked()
+			b.mu.Unlock()
+
+			var errType, errCode string
+			if hasRespErr {
+				t, c, err := decodeStructuredErrorObject(trimmedRespErr)
+				if err != nil {
+					if usageSeq != 0 {
+						if emitErr := emitResponsesSync(emit, usageSeq); emitErr != nil {
+							return emitErr
+						}
+					}
+					return streamProtocolErrorf("decode openai responses stream error: %w", err)
+				}
+				errType, errCode = t, c
+			}
+			if hasTopErr {
+				t, c, err := decodeStructuredErrorObject(trimmedErr)
+				if err != nil {
+					if usageSeq != 0 {
+						if emitErr := emitResponsesSync(emit, usageSeq); emitErr != nil {
+							return emitErr
+						}
+					}
+					return streamProtocolErrorf("decode openai responses stream error: %w", err)
+				}
+				if errType == "" {
+					errType = t
+				}
+				if errCode == "" {
+					errCode = c
+				}
+			}
+			if errType == "" && ev.Type != "" && ev.Type != "error" && ev.Type != "response.failed" {
+				errType = ev.Type
+			}
+			if errCode == "" && ev.Code != nil {
+				errCode = fmt.Sprint(ev.Code)
+			}
+
+			raw := string(trimmed)
+			summary := SanitizeErrorBodyWithSecrets(raw, b.apiKey)
+			if summary == "" {
+				summary = cmp.Or(errType, ev.Type, "error")
+			}
+
+			b.mu.Lock()
 			b.streamErr = newStreamError("openai responses stream error", errType, errCode, summary, b.apiKey, raw)
 			b.mu.Unlock()
 			if usageSeq != 0 {
@@ -968,19 +1237,9 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 		}
 
 		if ev.Type == "response.cancelled" || ev.Type == "response.canceled" {
-			var usageSeq uint64
 			b.mu.Lock()
 			b.terminated = true
-			usage := ev.Response.Usage
-			if usage == nil {
-				usage = ev.Usage
-			}
-			if usage != nil && !b.usageEmitted {
-				b.usageEmitted = true
-				u := normalizeResponsesUsage(usage)
-				b.pendingUsage = &u
-				usageSeq = b.enqueueLocked([]Event{{Kind: EventUsage, Usage: &u}})
-			}
+			usageSeq := recordUsageLocked()
 			b.mu.Unlock()
 			if usageSeq != 0 {
 				if err := emitResponsesSync(emit, usageSeq); err != nil {
@@ -990,14 +1249,14 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			return &StreamClosedError{Truncated: true, Reason: "openai responses: response cancelled"}
 		}
 
-		if ev.OutputIndex < 0 {
-			return streamProtocolErrorf("openai responses: negative output_index %d", ev.OutputIndex)
+		if hasOutIdx && outIdx < 0 {
+			return streamProtocolErrorf("openai responses: negative output_index %d", outIdx)
 		}
-		if ev.SummaryIndex < 0 {
-			return streamProtocolErrorf("openai responses: negative summary_index %d", ev.SummaryIndex)
+		if ev.SummaryIndex != nil && *ev.SummaryIndex < 0 {
+			return streamProtocolErrorf("openai responses: negative summary_index %d", *ev.SummaryIndex)
 		}
-		if ev.ContentIndex < 0 {
-			return streamProtocolErrorf("openai responses: negative content_index %d", ev.ContentIndex)
+		if ev.ContentIndex != nil && *ev.ContentIndex < 0 {
+			return streamProtocolErrorf("openai responses: negative content_index %d", *ev.ContentIndex)
 		}
 
 		cleaned := stripNullTopLevelError(trimmed)
@@ -1005,8 +1264,23 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 		switch ev.Type {
 		case "response.output_text.delta":
 			b.mu.Lock()
-			msg := b.getOrCreateMessageLocked(ev.ItemID, ev.OutputIndex)
-			msg.textSeen = true
+			msg := b.getOrCreateMessageLocked(ev.ItemID, outIdx, hasOutIdx)
+			if ev.Delta != "" {
+				msg.textSeen = true
+				if msg.phase != "" {
+					msg.phaseEmitted = true
+				}
+				if msg.hasOutputIndex {
+					msg.emittedIndex = msg.outputIndex
+					msg.hasEmittedIdx = true
+				}
+			}
+			b.textDeltaSnapshots = append(b.textDeltaSnapshots, responsesTextDeltaSnapshot{
+				messageID:   ev.ItemID,
+				phase:       msg.phase,
+				outputIndex: msg.outputIndex,
+				hasIndex:    msg.hasOutputIndex,
+			})
 			b.mu.Unlock()
 			return emit(event, cleaned)
 
@@ -1016,14 +1290,14 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				kind = eventReasoningSummaryDelta
 			}
 			r := &ReasoningBlock{
-				Index:     ev.OutputIndex,
+				Index:     outIdx,
 				Protocol:  ProtocolOpenAIResponses,
 				Model:     b.model,
 				TextDelta: ev.Delta,
 			}
 			b.mu.Lock()
-			if ev.ItemID != "" {
-				b.reasoningAddedIndex[ev.ItemID] = ev.OutputIndex
+			if ev.ItemID != "" && hasOutIdx {
+				b.reasoningAddedIndex[ev.ItemID] = outIdx
 			}
 			seq := b.enqueueLocked([]Event{{Kind: kind, Text: ev.Delta, Reasoning: r}})
 			b.mu.Unlock()
@@ -1041,9 +1315,12 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			return nil
 
 		case "response.output_item.added", "response.output_item.done":
-			var item responsesOutputItemEnvelope
+			var item *responsesOutputItemEnvelope
 			if err := json.Unmarshal(ev.Item, &item); err != nil {
 				return streamProtocolErrorf("decode openai responses output item: %w", err)
+			}
+			if item == nil {
+				return streamProtocolErrorf("decode openai responses output item: null item")
 			}
 			var batch []Event
 			var protoErr error
@@ -1054,11 +1331,11 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				kind := EventToolCallStart
 				if ev.Type == "response.output_item.done" {
 					kind = EventToolCallEnd
-					if isIncompleteResponsesItemStatus(item.Status) {
+					if isNonCompletedResponsesToolStatus(item.Status) {
 						b.incompleteToolCall = true
 					}
 				}
-				b.calls.event(kind, ev.OutputIndex, item.ID, item.CallID, item.Name, item.Arguments, func(e Event, err error) bool {
+				b.calls.event(kind, outIdx, item.ID, item.CallID, item.Name, item.Arguments, func(e Event, err error) bool {
 					if err != nil {
 						protoErr = err
 						return false
@@ -1068,17 +1345,18 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				})
 			case "reasoning":
 				if ev.Type == "response.output_item.added" {
-					if item.ID != "" {
-						b.reasoningAddedIndex[item.ID] = ev.OutputIndex
+					if item.ID != "" && hasOutIdx {
+						b.reasoningAddedIndex[item.ID] = outIdx
 					}
+					b.upsertReasoningLocked(item.ID, outIdx, hasOutIdx, ev.Item, false)
 				} else {
-					encrypted := cmp.Or(item.EncryptedContent, item.EncryptedContents)
-					rawCopy := bytes.Clone(ev.Item)
-					b.recordReasoningLocked(item.ID, ev.OutputIndex, encrypted, rawCopy)
+					seen, _ := b.upsertReasoningLocked(item.ID, outIdx, hasOutIdx, ev.Item, true)
+					encrypted := cmp.Or(seen.encrypted, item.EncryptedContent, item.EncryptedContents)
+					rawCopy := bytes.Clone(seen.raw)
 					batch = append(batch, Event{
 						Kind: EventReasoningDelta,
 						Reasoning: &ReasoningBlock{
-							Index:            ev.OutputIndex,
+							Index:            seen.outputIndex,
 							Protocol:         ProtocolOpenAIResponses,
 							Model:            b.model,
 							EncryptedContent: encrypted,
@@ -1088,29 +1366,52 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 					})
 				}
 			case "message":
-				msg := b.getOrCreateMessageLocked(item.ID, ev.OutputIndex)
+				msg := b.getOrCreateMessageLocked(item.ID, outIdx, hasOutIdx)
 				if item.Phase != "" {
 					msg.phase = item.Phase
 				}
 				if ev.Type == "response.output_item.done" {
 					text := item.outputText()
+					phaseModel, phaseProto := "", ""
+					if msg.phase != "" {
+						phaseModel, phaseProto = b.model, ProtocolOpenAIResponses
+					}
 					if !msg.textSeen && text != "" {
 						msg.textSeen = true
 						if msg.phase != "" {
 							msg.phaseEmitted = true
 						}
-						if msg.outputIndex > 0 {
+						if msg.hasOutputIndex {
 							msg.emittedIndex = msg.outputIndex
+							msg.hasEmittedIdx = true
 						}
-						batch = append(batch, Event{Kind: EventTextDelta, Index: msg.outputIndex, Text: text, Phase: msg.phase})
-					} else if msg.textSeen && ((msg.phase != "" && !msg.phaseEmitted) || (msg.outputIndex > 0 && msg.emittedIndex != msg.outputIndex)) {
+						batch = append(batch, Event{
+							Kind:       EventTextDelta,
+							Index:      msg.outputIndex,
+							HasIndex:   msg.hasOutputIndex,
+							MessageID:  msg.itemID,
+							Text:       text,
+							Phase:      msg.phase,
+							PhaseModel: phaseModel,
+							PhaseProto: phaseProto,
+						})
+					} else if msg.textSeen && ((msg.phase != "" && !msg.phaseEmitted) || (msg.hasOutputIndex && (!msg.hasEmittedIdx || msg.emittedIndex != msg.outputIndex))) {
 						if msg.phase != "" {
 							msg.phaseEmitted = true
 						}
-						if msg.outputIndex > 0 {
+						if msg.hasOutputIndex {
 							msg.emittedIndex = msg.outputIndex
+							msg.hasEmittedIdx = true
 						}
-						batch = append(batch, Event{Kind: EventTextDelta, Index: msg.outputIndex, Phase: msg.phase})
+						batch = append(batch, Event{
+							Kind:       EventTextDelta,
+							Index:      msg.outputIndex,
+							HasIndex:   msg.hasOutputIndex,
+							MessageID:  msg.itemID,
+							Phase:      msg.phase,
+							PhaseModel: phaseModel,
+							PhaseProto: phaseProto,
+						})
 					}
 				}
 			}
@@ -1137,7 +1438,7 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			var protoErr error
 			b.mu.Lock()
 			b.sawAnyToolCall = true
-			b.calls.event(EventToolCallArgsDelta, ev.OutputIndex, ev.ItemID, "", "", ev.Delta, func(e Event, err error) bool {
+			b.calls.event(EventToolCallArgsDelta, outIdx, ev.ItemID, "", "", ev.Delta, func(e Event, err error) bool {
 				if err != nil {
 					protoErr = err
 					return false
@@ -1166,14 +1467,14 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			b.mu.Lock()
 			b.sawAnyToolCall = true
 			if ev.Arguments == "" {
-				c := b.calls[ev.OutputIndex]
+				c := b.calls[outIdx]
 				if c != nil && c.callID != "" && (ev.ItemID == "" || ev.ItemID == c.itemID) {
 					c.awaitingSnapshot = true
 					b.mu.Unlock()
 					return emit(event, cleaned)
 				}
 			}
-			b.calls.event(EventToolCallEnd, ev.OutputIndex, ev.ItemID, "", "", ev.Arguments, func(e Event, err error) bool {
+			b.calls.event(EventToolCallEnd, outIdx, ev.ItemID, "", "", ev.Arguments, func(e Event, err error) bool {
 				if err != nil {
 					protoErr = err
 					return false
@@ -1201,19 +1502,9 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				return emitStreamFailure()
 			}
 			if respStatus == "cancelled" || respStatus == "canceled" {
-				var usageSeq uint64
 				b.mu.Lock()
 				b.terminated = true
-				usage := ev.Response.Usage
-				if usage == nil {
-					usage = ev.Usage
-				}
-				if usage != nil && !b.usageEmitted {
-					b.usageEmitted = true
-					u := normalizeResponsesUsage(usage)
-					b.pendingUsage = &u
-					usageSeq = b.enqueueLocked([]Event{{Kind: EventUsage, Usage: &u}})
-				}
+				usageSeq := recordUsageLocked()
 				b.mu.Unlock()
 				if usageSeq != 0 {
 					if err := emitResponsesSync(emit, usageSeq); err != nil {
@@ -1227,7 +1518,7 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 			if ev.Response.IncompleteDetails != nil {
 				incompleteReason = strings.TrimSpace(ev.Response.IncompleteDetails.Reason)
 			}
-			isIncomplete := ev.Type == "response.incomplete" || respStatus == "incomplete" || incompleteReason != ""
+			isIncomplete := ev.Type == "response.incomplete" || (respStatus != "" && respStatus != "completed") || incompleteReason != ""
 
 			var usageBatch []Event
 			var contentBatch []Event
@@ -1245,31 +1536,42 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				usageBatch = append(usageBatch, Event{Kind: EventUsage, Usage: &u})
 			}
 
-			for idx, rawItem := range ev.Response.Output {
-				var item responsesOutputItemEnvelope
+			var outputItems []json.RawMessage
+			trimmedOutput := bytes.TrimSpace(ev.Response.Output)
+			if len(trimmedOutput) > 0 && !bytes.Equal(trimmedOutput, []byte("null")) {
+				if err := json.Unmarshal(trimmedOutput, &outputItems); err != nil {
+					terminalErr = streamProtocolErrorf("decode openai responses output: %w", err)
+				}
+			}
+
+			for idx, rawItem := range outputItems {
+				var item *responsesOutputItemEnvelope
 				if err := json.Unmarshal(rawItem, &item); err != nil {
 					terminalErr = streamProtocolErrorf("decode openai responses output item: %w", err)
 					break
 				}
+				if item == nil {
+					terminalErr = streamProtocolErrorf("decode openai responses output item: null item")
+					break
+				}
 				switch item.Type {
 				case "reasoning":
-					encrypted := cmp.Or(item.EncryptedContent, item.EncryptedContents)
-					prev, seen := b.lookupReasoningLocked(item.ID, idx)
-					outIdx := idx
-					if seen {
-						outIdx = prev.outputIndex
+					resolvedIdx := idx
+					if prev := b.lookupReasoningLocked(item.ID, idx, true); prev != nil {
+						resolvedIdx = prev.outputIndex
 					} else if item.ID != "" {
 						if addedIdx, ok := b.reasoningAddedIndex[item.ID]; ok {
-							outIdx = addedIdx
+							resolvedIdx = addedIdx
 						}
 					}
-					if !seen || (encrypted != "" && prev.encrypted != encrypted) || !prev.hasRaw {
-						rawCopy := bytes.Clone(rawItem)
-						b.recordReasoningLocked(item.ID, outIdx, encrypted, rawCopy)
+					seen, changed := b.upsertReasoningLocked(item.ID, resolvedIdx, true, rawItem, true)
+					if changed {
+						encrypted := cmp.Or(seen.encrypted, item.EncryptedContent, item.EncryptedContents)
+						rawCopy := bytes.Clone(seen.raw)
 						contentBatch = append(contentBatch, Event{
 							Kind: EventReasoningDelta,
 							Reasoning: &ReasoningBlock{
-								Index:            outIdx,
+								Index:            seen.outputIndex,
 								Protocol:         ProtocolOpenAIResponses,
 								Model:            b.model,
 								EncryptedContent: encrypted,
@@ -1279,35 +1581,55 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 						})
 					}
 				case "message":
-					msg := b.getOrCreateMessageLocked(item.ID, idx)
-					if idx > 0 && msg.outputIndex == 0 {
+					msg := b.getOrCreateMessageLocked(item.ID, idx, true)
+					if !msg.hasOutputIndex {
 						msg.outputIndex = idx
+						msg.hasOutputIndex = true
 					}
 					if item.Phase != "" {
 						msg.phase = item.Phase
 					}
 					text := item.outputText()
+					phaseModel, phaseProto := "", ""
+					if msg.phase != "" {
+						phaseModel, phaseProto = b.model, ProtocolOpenAIResponses
+					}
 					if !msg.textSeen && text != "" {
 						msg.textSeen = true
 						if msg.phase != "" {
 							msg.phaseEmitted = true
 						}
-						if msg.outputIndex > 0 {
-							msg.emittedIndex = msg.outputIndex
-						}
-						contentBatch = append(contentBatch, Event{Kind: EventTextDelta, Index: msg.outputIndex, Text: text, Phase: msg.phase})
-					} else if msg.textSeen && ((msg.phase != "" && !msg.phaseEmitted) || (msg.outputIndex > 0 && msg.emittedIndex != msg.outputIndex)) {
+						msg.emittedIndex = msg.outputIndex
+						msg.hasEmittedIdx = true
+						contentBatch = append(contentBatch, Event{
+							Kind:       EventTextDelta,
+							Index:      msg.outputIndex,
+							HasIndex:   true,
+							MessageID:  msg.itemID,
+							Text:       text,
+							Phase:      msg.phase,
+							PhaseModel: phaseModel,
+							PhaseProto: phaseProto,
+						})
+					} else if msg.textSeen && ((msg.phase != "" && !msg.phaseEmitted) || (!msg.hasEmittedIdx || msg.emittedIndex != msg.outputIndex)) {
 						if msg.phase != "" {
 							msg.phaseEmitted = true
 						}
-						if msg.outputIndex > 0 {
-							msg.emittedIndex = msg.outputIndex
-						}
-						contentBatch = append(contentBatch, Event{Kind: EventTextDelta, Index: msg.outputIndex, Phase: msg.phase})
+						msg.emittedIndex = msg.outputIndex
+						msg.hasEmittedIdx = true
+						contentBatch = append(contentBatch, Event{
+							Kind:       EventTextDelta,
+							Index:      msg.outputIndex,
+							HasIndex:   true,
+							MessageID:  msg.itemID,
+							Phase:      msg.phase,
+							PhaseModel: phaseModel,
+							PhaseProto: phaseProto,
+						})
 					}
 				case "function_call":
 					b.sawAnyToolCall = true
-					if isIncompleteResponsesItemStatus(item.Status) {
+					if isNonCompletedResponsesToolStatus(item.Status) {
 						b.incompleteToolCall = true
 						continue
 					}
@@ -1323,7 +1645,26 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 									return true
 								})
 							}
-						} else if !b.calls.hasSeenItem(item.ID, item.CallID) {
+						} else if pendingIdx, isPending := b.calls.pendingIndexForItem(item.ID); isPending {
+							ok := b.calls.event(EventToolCallStart, pendingIdx, item.ID, item.CallID, item.Name, "", func(e Event, err error) bool {
+								if err != nil {
+									terminalErr = err
+									return false
+								}
+								contentBatch = append(contentBatch, e)
+								return true
+							})
+							if ok {
+								b.calls.event(EventToolCallEnd, pendingIdx, item.ID, item.CallID, item.Name, item.Arguments, func(e Event, err error) bool {
+									if err != nil {
+										terminalErr = err
+										return false
+									}
+									contentBatch = append(contentBatch, e)
+									return true
+								})
+							}
+						} else if !b.calls.isClosedItem(item.ID, item.CallID) {
 							callIdx := b.calls.freeIndex(idx)
 							ok := b.calls.event(EventToolCallStart, callIdx, item.ID, item.CallID, item.Name, "", func(e Event, err error) bool {
 								if err != nil {
@@ -1344,6 +1685,27 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 								})
 							}
 						}
+					}
+				}
+			}
+
+			// Emit any encrypted reasoning captured in output_item.added that did
+			// not receive a matching output_item.done or response.output entry.
+			if terminalErr == nil {
+				for _, added := range b.reasoningAddedOrder {
+					if !added.emitted && added.encrypted != "" {
+						added.emitted = true
+						contentBatch = append(contentBatch, Event{
+							Kind: EventReasoningDelta,
+							Reasoning: &ReasoningBlock{
+								Index:            added.outputIndex,
+								Protocol:         ProtocolOpenAIResponses,
+								Model:            b.model,
+								EncryptedContent: added.encrypted,
+								Raw:              bytes.Clone(added.raw),
+								Complete:         true,
+							},
+						})
 					}
 				}
 			}
@@ -1428,19 +1790,35 @@ type openAIResponsesConsumer struct {
 func (c *openAIResponsesConsumer) HandlePart(part fantasy.StreamPart, emit func(Event, error) bool) bool {
 	switch part.Type {
 	case fantasy.StreamPartTypeTextDelta:
-		if strings.HasPrefix(part.ID, responsesSyncItemPrefix) {
+		if part.Delta == "" && strings.HasPrefix(part.ID, responsesSyncItemPrefix) {
 			if seq, err := strconv.ParseUint(strings.TrimPrefix(part.ID, responsesSyncItemPrefix), 10, 64); err == nil {
-				for _, ev := range c.boundary.popBatch(seq) {
-					if !emit(ev, nil) {
-						return false
+				if batch, ok := c.boundary.popBatch(seq); ok {
+					for _, ev := range batch {
+						if !emit(ev, nil) {
+							return false
+						}
 					}
+					return true
 				}
 			}
-			return true
 		}
+		snap, hasSnap := c.boundary.popTextDeltaSnapshot()
 		if part.Delta != "" {
-			phase, idx := c.boundary.metaForTextDelta(part.ID)
-			return emit(Event{Kind: EventTextDelta, Index: idx, Text: part.Delta, Phase: phase}, nil)
+			ev := Event{
+				Kind:      EventTextDelta,
+				MessageID: part.ID,
+				Text:      part.Delta,
+			}
+			if hasSnap {
+				ev.Index = snap.outputIndex
+				ev.HasIndex = snap.hasIndex
+				ev.Phase = snap.phase
+				if snap.phase != "" {
+					ev.PhaseModel = c.boundary.model
+					ev.PhaseProto = ProtocolOpenAIResponses
+				}
+			}
+			return emit(ev, nil)
 		}
 	case fantasy.StreamPartTypeFinish:
 		stopReason, _ := c.boundary.terminalState()

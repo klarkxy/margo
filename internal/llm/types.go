@@ -90,8 +90,11 @@ const (
 type Part struct {
 	Kind        PartKind        `json:"kind"`
 	Index       int             `json:"index,omitempty"`
+	HasIndex    bool            `json:"has_index,omitempty"`
 	Text        string          `json:"text,omitempty"`
 	Phase       string          `json:"phase,omitempty"`
+	PhaseModel  string          `json:"phase_model,omitempty"`
+	PhaseProto  string          `json:"phase_protocol,omitempty"`
 	ToolUse     *ToolUse        `json:"tool_use,omitempty"`
 	ToolResult  *ToolResult     `json:"tool_result,omitempty"`
 	Reasoning   *ReasoningBlock `json:"reasoning,omitempty"`
@@ -152,8 +155,12 @@ type ToolCallDelta struct {
 type Event struct {
 	Kind       EventKind       `json:"kind"`
 	Index      int             `json:"index,omitempty"`
+	HasIndex   bool            `json:"has_index,omitempty"`
+	MessageID  string          `json:"-"`
 	Text       string          `json:"text,omitempty"`
 	Phase      string          `json:"phase,omitempty"`
+	PhaseModel string          `json:"-"`
+	PhaseProto string          `json:"-"`
 	Reasoning  *ReasoningBlock `json:"reasoning,omitempty"`
 	ToolCall   *ToolCallDelta  `json:"tool_call,omitempty"`
 	Usage      *Usage          `json:"usage,omitempty"`

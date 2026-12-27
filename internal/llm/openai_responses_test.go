@@ -1,9 +1,11 @@
 package llm
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -95,39 +97,92 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 	collectTurn := func(t *testing.T, client *Client, req Request) Message {
 		t.Helper()
 		msg := Message{Role: "assistant"}
+		textByMsgID := map[string]int{}
+		textByIdx := map[int]int{}
 		tools := map[int]*ToolUse{}
 		reasoning := map[int]*ReasoningBlock{}
 		for _, ev := range collectEvents(t, client, req) {
 			switch ev.Kind {
 			case EventTextDelta:
+				applyMeta := func(partIdx int) {
+					p := &msg.Parts[partIdx]
+					if ev.Phase != "" && p.Phase == "" {
+						p.Phase = ev.Phase
+					}
+					if ev.PhaseModel != "" && p.PhaseModel == "" {
+						p.PhaseModel = ev.PhaseModel
+					}
+					if ev.PhaseProto != "" && p.PhaseProto == "" {
+						p.PhaseProto = ev.PhaseProto
+					}
+					if ev.HasIndex && !p.HasIndex {
+						p.Index = ev.Index
+						p.HasIndex = true
+						textByIdx[ev.Index] = partIdx
+					} else if ev.Index > 0 && p.Index == 0 {
+						p.Index = ev.Index
+						p.HasIndex = true
+						textByIdx[ev.Index] = partIdx
+					}
+				}
 				if ev.Text == "" {
-					if ev.Phase != "" || ev.Index > 0 {
-						for i := len(msg.Parts) - 1; i >= 0; i-- {
-							if msg.Parts[i].Kind == PartText {
-								if ev.Phase != "" && msg.Parts[i].Phase == "" {
-									msg.Parts[i].Phase = ev.Phase
-								}
-								if ev.Index > 0 && msg.Parts[i].Index == 0 {
-									msg.Parts[i].Index = ev.Index
-								}
-								break
+					if ev.Phase != "" || ev.HasIndex || ev.Index > 0 {
+						target := -1
+						if ev.MessageID != "" {
+							if idx, ok := textByMsgID[ev.MessageID]; ok {
+								target = idx
 							}
+						}
+						if target < 0 && ev.HasIndex {
+							if idx, ok := textByIdx[ev.Index]; ok {
+								target = idx
+							}
+						}
+						if target < 0 {
+							for i := len(msg.Parts) - 1; i >= 0; i-- {
+								if msg.Parts[i].Kind == PartText {
+									target = i
+									break
+								}
+							}
+						}
+						if target >= 0 {
+							applyMeta(target)
 						}
 					}
 					continue
 				}
-				if len(msg.Parts) == 0 || msg.Parts[len(msg.Parts)-1].Kind != PartText ||
-					(ev.Phase != "" && msg.Parts[len(msg.Parts)-1].Phase != "" && msg.Parts[len(msg.Parts)-1].Phase != ev.Phase) {
-					msg.Parts = append(msg.Parts, Part{Kind: PartText, Index: ev.Index, Phase: ev.Phase})
-				} else {
-					if ev.Phase != "" && msg.Parts[len(msg.Parts)-1].Phase == "" {
-						msg.Parts[len(msg.Parts)-1].Phase = ev.Phase
+				target := -1
+				if ev.MessageID != "" {
+					if idx, ok := textByMsgID[ev.MessageID]; ok {
+						target = idx
 					}
-					if ev.Index > 0 && msg.Parts[len(msg.Parts)-1].Index == 0 {
-						msg.Parts[len(msg.Parts)-1].Index = ev.Index
+				} else if len(msg.Parts) > 0 && msg.Parts[len(msg.Parts)-1].Kind == PartText {
+					last := &msg.Parts[len(msg.Parts)-1]
+					if (!ev.HasIndex || !last.HasIndex || last.Index == ev.Index) && (ev.Phase == "" || last.Phase == "" || last.Phase == ev.Phase) {
+						target = len(msg.Parts) - 1
 					}
 				}
-				msg.Parts[len(msg.Parts)-1].Text += ev.Text
+				if target < 0 {
+					target = len(msg.Parts)
+					msg.Parts = append(msg.Parts, Part{
+						Kind:       PartText,
+						Index:      ev.Index,
+						HasIndex:   ev.HasIndex || ev.Index > 0,
+						Phase:      ev.Phase,
+						PhaseModel: ev.PhaseModel,
+						PhaseProto: ev.PhaseProto,
+					})
+					if ev.MessageID != "" {
+						textByMsgID[ev.MessageID] = target
+					}
+					if ev.HasIndex || ev.Index > 0 {
+						textByIdx[ev.Index] = target
+					}
+				} else {
+					applyMeta(target)
+				}
+				msg.Parts[target].Text += ev.Text
 			case EventReasoningDelta:
 				r := ev.Reasoning
 				if r == nil {
@@ -510,6 +565,140 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 			t.Fatalf("compatible o3 phase missing: %#v", m)
 		}
 	})
+
+	t.Run("L0/L1/L2 HTML chars stay byte-identical between unpatched Turn 1 and patched Turn 2", func(t *testing.T) {
+		var turn atomic.Int32
+		var rawBodies [][]byte
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read body: %v", err)
+			}
+			rawBodies = append(rawBodies, raw)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if turn.Add(1) == 1 {
+				writeSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_html","type":"reasoning","encrypted_content":"enc_from_added"}}`)
+				writeSSE(w, `{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_html","type":"reasoning","summary":[{"type":"summary_text","text":"a < b & c > d"}]}}`)
+				writeSSE(w, `{"type":"response.output_text.delta","output_index":1,"item_id":"msg_a","delta":""}`)
+				writeSSE(w, `{"type":"response.output_item.done","output_index":1,"item":{"id":"msg_a","type":"message","phase":"commentary","content":[{"type":"output_text","text":"note <1> & <2>"}]}}`)
+				writeSSE(w, `{"type":"response.completed","response":{"status":"completed","output":[{"id":"rs_html","type":"reasoning","encrypted_content":"enc_from_added","summary":[]}]}}`)
+				return
+			}
+			writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+		}))
+		defer srv.Close()
+
+		sys := "rules: a < b && c > d"
+		l1 := "repo <xml> & friends"
+		l2 := "diff: x < y && z > w"
+		c := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		req1 := Request{
+			Model:  "gpt-5.4",
+			System: sys,
+			Messages: []Message{{Role: "user", Parts: []Part{
+				{Kind: PartText, Text: l1},
+				{Kind: PartText, Text: l2},
+			}}},
+		}
+		assistant := collectTurn(t, c, req1)
+
+		req2 := req1
+		req2.Messages = append(req1.Messages, assistant, TextMessage("user", "follow-up"))
+		collectTurn(t, c, req2)
+
+		if len(rawBodies) != 2 {
+			t.Fatalf("captured %d bodies, want 2", len(rawBodies))
+		}
+		if bytes.Contains(rawBodies[1], []byte(`\u003c`)) || bytes.Contains(rawBodies[1], []byte(`\u003e`)) || bytes.Contains(rawBodies[1], []byte(`\u0026`)) {
+			t.Fatalf("patched Turn 2 HTML-escaped <, >, or &: %s", rawBodies[1])
+		}
+		var top1, top2 map[string]json.RawMessage
+		if err := json.Unmarshal(rawBodies[0], &top1); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(rawBodies[1], &top2); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(top1["instructions"], top2["instructions"]) {
+			t.Fatalf("instructions diverged:\nT1: %s\nT2: %s", top1["instructions"], top2["instructions"])
+		}
+		var in1, in2 []json.RawMessage
+		if err := json.Unmarshal(top1["input"], &in1); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(top2["input"], &in2); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(in1[0], in2[0]) {
+			t.Fatalf("L1/L2 user prefix diverged:\nT1: %s\nT2: %s", in1[0], in2[0])
+		}
+		// Verify merged reasoning kept BOTH encrypted_content from added AND summary from done (not clobbered by completed summary:[]).
+		var reas map[string]any
+		if err := json.Unmarshal(in2[1], &reas); err != nil {
+			t.Fatal(err)
+		}
+		summary, _ := reas["summary"].([]any)
+		if reas["encrypted_content"] != "enc_from_added" || len(summary) != 1 {
+			t.Fatalf("merged reasoning lost encrypted_content or summary: %s", in2[1])
+		}
+		// Verify empty delta did not suppress output_item.done text snapshot.
+		var msg map[string]any
+		if err := json.Unmarshal(in2[2], &msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg["content"] != "note <1> & <2>" || msg["phase"] != "commentary" {
+			t.Fatalf("empty delta suppressed snapshot text or phase: %s", in2[2])
+		}
+	})
+
+	t.Run("cross-model switch drops phase even without reasoning block and keeps adjacent messages distinct", func(t *testing.T) {
+		var turn atomic.Int32
+		var bodies []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			bodies = append(bodies, body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if turn.Add(1) == 1 {
+				// Two adjacent messages (indices 0 and 1), no reasoning block, late phase on both.
+				writeSSE(w, `{"type":"response.output_text.delta","output_index":0,"item_id":"msg_0","delta":"step zero"}`)
+				writeSSE(w, `{"type":"response.output_text.delta","output_index":1,"item_id":"msg_1","delta":"step one"}`)
+				writeSSE(w, `{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_0","type":"message","phase":"commentary","content":[{"type":"output_text","text":"step zero"}]}}`)
+				writeSSE(w, `{"type":"response.output_item.done","output_index":1,"item":{"id":"msg_1","type":"message","phase":"final_answer","content":[{"type":"output_text","text":"step one"}]}}`)
+				writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+				return
+			}
+			writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+		}))
+		defer srv.Close()
+
+		c := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		assistant := collectTurn(t, c, Request{Model: "gpt-5.3-codex", Messages: []Message{TextMessage("user", "hi")}})
+		// Same model keeps both distinct messages with their phases.
+		collectTurn(t, c, Request{Model: "gpt-5.3-codex", Messages: []Message{TextMessage("user", "hi"), assistant, TextMessage("user", "next")}})
+		// Different model drops foreign phase even with no reasoning block in the turn.
+		collectTurn(t, c, Request{Model: "o3", Messages: []Message{TextMessage("user", "hi"), assistant, TextMessage("user", "next")}})
+
+		sameIn := bodies[1]["input"].([]any)
+		if len(sameIn) != 4 {
+			t.Fatalf("same-model input len = %d, want 4: %#v", len(sameIn), sameIn)
+		}
+		if m0 := sameIn[1].(map[string]any); m0["content"] != "step zero" || m0["phase"] != "commentary" {
+			t.Fatalf("same-model msg_0 = %#v", m0)
+		}
+		if m1 := sameIn[2].(map[string]any); m1["content"] != "step one" || m1["phase"] != "final_answer" {
+			t.Fatalf("same-model msg_1 = %#v", m1)
+		}
+		otherIn := bodies[2]["input"].([]any)
+		if m0 := otherIn[1].(map[string]any); m0["phase"] != nil {
+			t.Fatalf("cross-model switch leaked phase on reasoning-less turn: %#v", m0)
+		}
+		if m1 := otherIn[2].(map[string]any); m1["phase"] != nil {
+			t.Fatalf("cross-model switch leaked phase on msg_1: %#v", m1)
+		}
+	})
 }
 
 func TestOpenAIResponsesIncomplete(t *testing.T) {
@@ -799,6 +988,46 @@ func TestResponsesOrdersToolFragmentsByItem(t *testing.T) {
 				},
 				wantErr: true,
 			},
+			{
+				name: "null output_item.done returns StreamProtocolError",
+				frames: []string{
+					`{"type":"response.output_item.done","output_index":0,"item":null}`,
+				},
+				wantErr: true,
+			},
+			{
+				name: "null entry in response.output returns StreamProtocolError",
+				frames: []string{
+					`{"type":"response.completed","response":{"status":"completed","output":[null]}}`,
+				},
+				wantErr: true,
+			},
+			{
+				name: "provider text with sync prefix item_id is not dropped",
+				frames: []string{
+					`{"type":"response.output_text.delta","output_index":0,"item_id":"__margo_seq__:1","delta":"ok"}`,
+					`{"type":"response.completed","response":{"status":"completed"}}`,
+				},
+				wantErr: false,
+			},
+			{
+				name: "early argument delta completed via response.completed.output",
+				frames: []string{
+					`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_early","delta":"{\"x\":1}"}`,
+					`{"type":"response.output_text.delta","output_index":1,"item_id":"msg_ok","delta":"ok"}`,
+					`{"type":"response.completed","response":{"status":"completed","output":[{"id":"fc_early","type":"function_call","call_id":"call_early","name":"read_file","arguments":"{\"x\":1}"}]}}`,
+				},
+				wantErr: false,
+			},
+			{
+				name: "conflicting function_call name on close returns StreamProtocolError",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`,
+					`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"other_tool","arguments":"{}"}}`,
+					`{"type":"response.completed","response":{"status":"completed"}}`,
+				},
+				wantErr: true,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -873,6 +1102,24 @@ func TestResponsesOrdersToolFragmentsByItem(t *testing.T) {
 				name: "function_call response.output status in_progress rejects tool call",
 				frames: []string{
 					`{"type":"response.completed","response":{"status":"completed","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","status":"in_progress","arguments":"{\"path\":\"a.go\"}"}],"usage":{"input_tokens":25,"output_tokens":5}}}`,
+				},
+				wantUsage: Usage{UncachedInput: 25, Output: 5},
+			},
+			{
+				name: "response.completed with status in_progress rejects tool call",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`,
+					`{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"path\":\"a.go\"}"}`,
+					`{"type":"response.completed","response":{"status":"in_progress","usage":{"input_tokens":35,"output_tokens":6}}}`,
+				},
+				wantUsage: Usage{UncachedInput: 35, Output: 6},
+			},
+			{
+				name: "function_call output_item.done status failed rejects tool call",
+				frames: []string{
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`,
+					`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","status":"failed","arguments":"{\"path\":\"a.go\"}"}}`,
+					`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":25,"output_tokens":5}}}`,
 				},
 				wantUsage: Usage{UncachedInput: 25, Output: 5},
 			},
@@ -1039,6 +1286,106 @@ func TestOpenAIResponsesStreamErrorTypedRetryability(t *testing.T) {
 		if strings.Contains(streamErr.Error(), secret) || !strings.Contains(streamErr.Error(), "[REDACTED]") {
 			t.Fatalf("secret not redacted in stream error: %q", streamErr.Error())
 		}
+	})
+
+	t.Run("malformed event error frame never leaks raw prompt or source code", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: error\ndata: {\"prompt\":\"SECRET_SOURCE_CODE\"\n\n")
+		}))
+		defer server.Close()
+		client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}, IdleTimeout: time.Second}
+		var gotErr error
+		for _, err := range client.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "x")}}) {
+			if err != nil {
+				gotErr = err
+			}
+		}
+		var streamErr *StreamError
+		if !errors.As(gotErr, &streamErr) {
+			t.Fatalf("expected *StreamError, got %T (%v)", gotErr, gotErr)
+		}
+		if strings.Contains(streamErr.Error(), "SECRET_SOURCE_CODE") || strings.Contains(streamErr.Summary, "SECRET_SOURCE_CODE") {
+			t.Fatalf("raw malformed error frame leaked into summary: %q", streamErr.Error())
+		}
+		if streamErr.Summary != "malformed SSE error frame" {
+			t.Fatalf("Summary = %q, want %q", streamErr.Summary, "malformed SSE error frame")
+		}
+	})
+
+	t.Run("event error top-level type fallback maps authentication_error to 401 and malformed nested error preserves usage", func(t *testing.T) {
+		t.Run("top-level authentication_error", func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "event: error\ndata: {\"type\":\"authentication_error\",\"message\":\"bad token\"}\n\n")
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}, IdleTimeout: time.Second}
+			var gotErr error
+			for _, err := range client.Stream(t.Context(), Request{Model: "m"}) {
+				if err != nil {
+					gotErr = err
+				}
+			}
+			var httpErr *HTTPError
+			if !errors.As(gotErr, &httpErr) || httpErr.StatusCode != http.StatusUnauthorized || !IsFailoverEligibleError(gotErr) {
+				t.Fatalf("expected HTTP 401 failover-eligible error, got %T (%v)", gotErr, gotErr)
+			}
+		})
+
+		t.Run("malformed nested error type preserves usage and returns StreamProtocolError", func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"type":"response.failed","response":{"error":{"type":42},"usage":{"input_tokens":50,"output_tokens":5}}}`)
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}, IdleTimeout: time.Second}
+			var gotUsage Usage
+			var gotErr error
+			for ev, err := range client.Stream(t.Context(), Request{Model: "m"}) {
+				if err != nil {
+					gotErr = err
+					break
+				}
+				if ev.Kind == EventUsage && ev.Usage != nil {
+					gotUsage.Add(*ev.Usage)
+				}
+			}
+			var protoErr *StreamProtocolError
+			if !errors.As(gotErr, &protoErr) {
+				t.Fatalf("expected *StreamProtocolError, got %T (%v)", gotErr, gotErr)
+			}
+			if want := (Usage{UncachedInput: 50, Output: 5}); gotUsage != want {
+				t.Fatalf("usage = %+v, want %+v", gotUsage, want)
+			}
+		})
+
+		t.Run("malformed response.output object preserves usage and returns StreamProtocolError", func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"type":"response.completed","response":{"status":"completed","output":{},"usage":{"input_tokens":80,"input_tokens_details":{"cached_tokens":20},"output_tokens":7}}}`)
+			}))
+			defer server.Close()
+			client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}, IdleTimeout: time.Second}
+			var gotUsage Usage
+			var gotErr error
+			for ev, err := range client.Stream(t.Context(), Request{Model: "m"}) {
+				if err != nil {
+					gotErr = err
+					break
+				}
+				if ev.Kind == EventUsage && ev.Usage != nil {
+					gotUsage.Add(*ev.Usage)
+				}
+			}
+			var protoErr *StreamProtocolError
+			if !errors.As(gotErr, &protoErr) {
+				t.Fatalf("expected *StreamProtocolError, got %T (%v)", gotErr, gotErr)
+			}
+			if want := (Usage{UncachedInput: 60, CacheRead: 20, Output: 7}); gotUsage != want {
+				t.Fatalf("usage = %+v, want %+v", gotUsage, want)
+			}
+		})
 	})
 
 	t.Run("top-level null error does not abort stream", func(t *testing.T) {
