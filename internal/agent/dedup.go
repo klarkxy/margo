@@ -383,15 +383,8 @@ func ResolveHeadReadReceipts(prior []llm.Message, call *llm.ToolUse, output stri
 		if reads == nil {
 			reads = collectContextReads(prior)
 		}
-		for i := len(reads) - 1; i >= 0; i-- {
-			w := reads[i]
-			if w.tool != "read_file" || w.first > last || w.last < first || !strings.HasPrefix(body, dedupReceiptPrefix+" "+w.prefix+" lines ") || !headerMatchesCall(w.tool, path, w.prefix) {
-				continue
-			}
-			if w.first <= first && last <= w.last && body == w.receipt(first, last) {
-				restored = append(restored, ReadSection{Path: w.prefix, First: first, Last: last, Output: w.content})
-			}
-			break
+		if w, ok := receiptSource(reads, "read_file", path, body, first, last); ok {
+			restored = append(restored, ReadSection{Path: w.prefix, First: first, Last: last, Output: w.content})
 		}
 	}
 	switch call.Name {
