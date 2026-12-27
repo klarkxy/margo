@@ -35,7 +35,9 @@ func TestSymmetricSizeLimitPreservesExclusionReasons(t *testing.T) {
 func TestBulkRemovalsDoNotConsumeReviewBudget(t *testing.T) {
 	set := &diff.Set{}
 	for i := range 4 {
-		set.Files = append(set.Files, &diff.File{Path: fmt.Sprintf("a%d.go", i), Added: 2, Deleted: 4700})
+		// Eligible removals are smaller than each live change. Without
+		// secondary priority they would win the size tie-breaker.
+		set.Files = append(set.Files, &diff.File{Path: fmt.Sprintf("a%d.go", i), Added: 2, Deleted: 430})
 	}
 	for i := range 40 {
 		set.Files = append(set.Files, &diff.File{Path: fmt.Sprintf("z%d.go", i), Added: 500})
@@ -45,7 +47,7 @@ func TestBulkRemovalsDoNotConsumeReviewBudget(t *testing.T) {
 		t.Fatalf("reviewed %d files, excluded %d", len(set.Reviewed()), len(set.Excluded()))
 	}
 	for _, f := range set.Excluded() {
-		if f.Deleted != 4700 || f.ExcludedReason != diff.ExclusionSizeLimit {
+		if f.Deleted != 430 || f.ExcludedReason != diff.ExclusionSizeLimit {
 			t.Errorf("unexpected exclusion: %+v", f)
 		}
 	}
