@@ -38,6 +38,32 @@ func TestWorkbenchShots(t *testing.T) {
 			}
 		}},
 		{"batch", PagePRs, "zh", func(a *App) { a.prs.batch = sampleBatch(a) }},
+		{"batch-missing", PagePRs, "en", func(a *App) {
+			b := sampleBatch(a)
+			b.pending = engine.BatchCommit{Account: a.identity(), BatchID: b.id, PreviewID: b.preview.ID, AttemptIDs: []string{"two"}}
+			b.preview.Items = b.preview.Items[1:2]
+			b.notice = "batch.missing"
+			a.prs.batch = b
+		}},
+		{"batch-unknown", PagePRs, "ja", func(a *App) {
+			b := sampleBatch(a)
+			b.pending = engine.BatchCommit{Account: a.identity(), BatchID: b.id, PreviewID: b.preview.ID, AttemptIDs: []string{"one", "two"}}
+			b.preview.Items = b.preview.Items[:2]
+			b.notice = "batch.unknown"
+			a.prs.batch = b
+		}},
+		{"batch-running", PagePRs, "ja", func(a *App) {
+			items := sampleBatch(a).preview.Items[:2]
+			items[0].Status, items[1].Status = "running", "queued"
+			a.prs.batch = batchView{id: "sample", open: true, others: []string{"other"},
+				progress: engine.BatchProgress{BatchID: "sample", Account: a.identity(), Items: items}}
+		}},
+		{"batch-stopping", PagePRs, "zh", func(a *App) {
+			items := sampleBatch(a).preview.Items[:2]
+			items[0].Status, items[1].Status = "running", "stopped"
+			a.prs.batch = batchView{id: "sample", open: true, others: []string{"other"},
+				progress: engine.BatchProgress{BatchID: "sample", Account: a.identity(), Stopped: true, Items: items}}
+		}},
 		{"rules", PageRepos, "zh", func(a *App) { a.repos.tab = 1 }},
 		{"edit-rule", PageRepos, "en", func(a *App) { a.repos.tab = 1; a.editRule(0) }},
 		{"editor", PageRepos, "zh", func(a *App) { a.repos.selected = "Fei-Craft/DS-Bot" }},

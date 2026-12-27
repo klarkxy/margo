@@ -300,6 +300,7 @@ func (a *App) publish(s *Snapshot) {
 			a.prs.target = ""
 			a.prs.detail = nil
 		}
+		a.syncBatch()
 	}
 	// A hidden window may not draw a frame for days. Keep the most recent
 	// snapshot, preserving the order of any queued actions and navigation.

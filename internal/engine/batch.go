@@ -163,6 +163,29 @@ func (e *Engine) CommitBatchRetry(ctx context.Context, c BatchCommit) (BatchProg
 	})
 }
 
+// BatchIndex is the current account's unfinished receipts. Discovery does
+// not expose PR data or require the tray to persist any part of a commit.
+type BatchIndex struct {
+	Account string   `json:"account"`
+	IDs     []string `json:"ids"`
+}
+
+func (e *Engine) ActiveBatchRetries(ctx context.Context) (BatchIndex, error) {
+	return callActor(e, ctx, func() (BatchIndex, error) {
+		index := BatchIndex{Account: e.me}
+		if e.me == "" || e.recoveryFailed {
+			return index, nil
+		}
+		for id, b := range e.batches {
+			if b.Commit.Account == e.me && !e.inspectBatch(b, false).Done {
+				index.IDs = append(index.IDs, id)
+			}
+		}
+		slices.Sort(index.IDs)
+		return index, nil
+	})
+}
+
 func (e *Engine) BatchRetryProgress(ctx context.Context, id string) (BatchProgress, error) {
 	return callActor(e, ctx, func() (BatchProgress, error) {
 		b := e.batches[id]
@@ -243,6 +266,12 @@ func (e *Engine) clearBatchRequest(key state.PRKey, id string) error {
 }
 
 func (e *Engine) batchProgress(b *retryBatch) BatchProgress {
+	return e.inspectBatch(b, true)
+}
+
+// Listing active IDs observes the same running and cleanup states without
+// repairing claims or writing receipts for unrelated historical batches.
+func (e *Engine) inspectBatch(b *retryBatch, recordMissing bool) BatchProgress {
 	p := BatchProgress{BatchID: b.Commit.BatchID, Account: b.Commit.Account, Stopped: b.Stopped, Done: true, Items: slices.Clone(b.Items)}
 	changed := false
 	for n := range p.Items {
@@ -278,9 +307,11 @@ func (e *Engine) batchProgress(b *retryBatch) BatchProgress {
 				if r := e.book.Request(i.Key); r == nil || r.ID != i.RequestID {
 					// The claim survived, but neither the request nor a matching
 					// outcome did. Later PR activity cannot explain that gap.
-					b.stageReceipt(n, "skipped", "request_missing")
-					*i = b.Items[n]
-					changed = true
+					i.Status, i.Reason = "skipped", "request_missing"
+					if recordMissing {
+						b.stageReceipt(n, i.Status, i.Reason)
+						changed = true
+					}
 					continue
 				}
 				if pr != nil && pr.decision.Action == policy.ActionWait {

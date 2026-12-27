@@ -3,7 +3,6 @@ package tray
 import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
-	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -55,19 +54,6 @@ type manualForm struct {
 	open                   bool
 	repo, number           string
 	params                 state.ReviewParams
-}
-
-type batchView struct {
-	revision string
-	excluded map[string]bool
-	open     bool
-	preview  engine.BatchPreview
-	progress engine.BatchProgress
-	id       string
-}
-
-func (b batchView) running() bool {
-	return b.progress.BatchID != "" && !b.progress.Done && !b.progress.Stopped
 }
 
 type reviewDialog struct {

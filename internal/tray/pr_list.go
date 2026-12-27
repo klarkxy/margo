@@ -154,13 +154,13 @@ func (a *App) prList(c *ui.Context) {
 			if len(ids) > 1 {
 				ui.Row(c).FillWidth().Padding(sp1, sp3, sp2, sp3).AlignItems(ui.Center).Children(func() {
 					muted(c, a.Tf("pr.failures", len(ids))).Grow(1)
-					if ui.Button(c, a.T("pr.retryAll")).Disabled(!a.canAct() || a.isBusy("batch") || p.batch.running()).Clicked() {
+					if ui.Button(c, a.T("pr.retryAll")).Disabled(!a.canPreviewBatch()).Clicked() {
 						a.previewRetry(ids)
 					}
 				})
 			}
 		}
-		if p.batch.progress.BatchID != "" {
+		if p.batch.tracking() {
 			if ui.Button(c, a.T("pr.batch")).Margin(0, sp3, sp2, sp3).Clicked() {
 				p.batch.open = true
 			}
